@@ -1,19 +1,26 @@
-"""`scar_codec` (`v6.3.0`) — Consolidated Zero-PyTorch + Native C/SIMD Biorthogonal Scientific Scar Codec.
+"""`scar_codec` (`v6.5.0`) — Hardened Zero-PyTorch + Native C99/SIMD Biorthogonal Scientific Scar Codec.
 
-Consolidates all industrial & biorthogonal pillars:
-  1. Zero-PyTorch `NumPy` + Multithreaded C99/SIMD `0.376 us` `O(1)` block engine (`numpy_engine.py`, `c_kernels.c`),
-     with active-only `Gate G0` compaction, Conway-Sloane `O(8)` Gosset `E_8`, and `biorthogonal=True` dual scaling.
-  2. Canonical `.scar` on-disk binary container with `CRC32`, zero-copy `ScarMmapFile` (`binary_format.py`),
-     and `numcodecs` / `Zarr` ecosystem plugin `ScarZarrCodec` (`zarr_codec.py`).
-  3. Provable 29-decade deterministic `L_inf` error-bounded mode (`abs_tolerance`) via `2^E` + Dekker `FP16` splitting.
-  4. Native 3D/ND Spectral-Tucker cube codec `ScarCodecND` & `1.000 bpw` Gosset `E_8` `ScarCodecE8` (`nd_e8.py`).
+Consolidates all industrial, security & biorthogonal pillars:
+  1. Zero-PyTorch `NumPy` + Multithreaded C99/SIMD (`dispatch_apply` / POSIX `pthread`) `O(1)` block engine
+     (`numpy_engine.py`, `c_kernels.c`), with bit-identical C99/NumPy decode, active-only `Gate G0` compaction,
+     exact tie-matched Conway-Sloane `O(8)` Gosset `E_8`, and `biorthogonal=True` dual scaling.
+  2. Canonical `.scar` on-disk binary container with full header+payload `CRC32`, strict spike-bounds validation,
+     zero-copy `ScarMmapFile` (`verify_crc=True` default), and authenticated `ScarZarrCodec` (`zarr_codec.py`).
+  3. Provable IEEE-754 `float32` `L_inf` error-bounded mode (`abs_tolerance`) across `45` decades down to `0-ULP`
+     via `float64`-safe `2^E` scaling + Sterbenz-Dekker `float32` residual splitting + raw anti-bloat bypass.
+  4. Native 3D/ND Spectral-Tucker cube codec `ScarCodecND` (`zero_fiber` land/sky masks + `voxel_zero_mask_u64`),
+     `1.000 bpw` `ScarCodecE8`, lossless `NaN` bitmasks, structural contiguity exact-zero policy
+     (`preserve_exact_zeros='auto' | True | False`, `FLAG_HAS_ZERO_MASK = 64`), and strictly `O(1)`
+     constant-space (`Delta = 0 B`, default preset `34,816 B` for `C=64, S=48, R=39`)
+     `SurpriseGatedAnomalySCacheNumPy` (`< 4 us` C99 recall).
 """
 
 from __future__ import annotations
 
-__version__ = "6.3.0"
+__version__ = "6.5.0"
 
 from scar_codec.binary_format import (
+    FLAG_HAS_ZERO_MASK,
     SCARFIELD_MAGIC,
     SCAR_MAGIC,
     ScarFieldMmapContainer,
@@ -66,6 +73,7 @@ except ImportError:  # pragma: no cover - standalone zero-PyTorch runtime!
 
 __all__ = [
     "__version__",
+    "FLAG_HAS_ZERO_MASK",
     "HAS_TORCH",
     "SCARFIELD_MAGIC",
     "SCAR_MAGIC",

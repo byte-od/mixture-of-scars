@@ -1,0 +1,211 @@
+{
+  "meta": {
+    "script": "scripts/benchmark_lean_vs_v11_2.py",
+    "mode": "quick",
+    "device": "cpu",
+    "torch_version": "2.15.0",
+    "mps_available": true,
+    "cuda_available": false,
+    "cuda_device_name": null,
+    "cuda_sm_capability": null,
+    "d_model": 64,
+    "bsz": 4,
+    "seq_len": 96,
+    "n_steps": 10,
+    "seed": 20261130,
+    "timestamp_utc": "2026-12-01T03:22:58Z",
+    "watch_ops_list": [
+      "aten::_local_scalar_dense",
+      "aten::item",
+      "aten::tolist",
+      "aten::nonzero",
+      "aten::quantile",
+      "aten::_linalg_svd",
+      "aten::linalg_svd",
+      "aten::_linalg_eigh",
+      "aten::linalg_eigh",
+      "aten::_linalg_qr_helper",
+      "aten::linalg_solve",
+      "mps::synchronize",
+      "cuda::synchronize"
+    ],
+    "max_mps_driver_bytes_guardrail": 3758096384
+  },
+  "lean_stage_count": 8,
+  "baseline_stage_count": 60,
+  "v11_2": {
+    "arm_id": "A0_full_v11_2",
+    "description": "Full ScarField v11.2 reference baseline (2 macro-cycles, 5-tier SCache, UVV(4,0), spectral+Golden+BS+P1+OOC)",
+    "stage_count": 60,
+    "hooks_applied": [],
+    "effective_shape": {
+      "bsz": 4,
+      "seq_len": 96,
+      "n_steps": 10
+    },
+    "loss_start": 2.26964,
+    "loss_end": 1.48208,
+    "loss_delta": -0.78756,
+    "loss_min": 1.13362,
+    "loss_curve": [
+      2.26964,
+      2.02887,
+      1.80651,
+      1.66006,
+      1.71778,
+      1.58645,
+      1.13362,
+      1.31328,
+      1.41475,
+      1.48208
+    ],
+    "loss_ooc_end": 0.0,
+    "heldout_pt_bpb": 11.7775,
+    "heldout_en_bpb": 13.1337,
+    "heldout_bpb_mean": 12.4556,
+    "bpb": 12.4556,
+    "assoc_recall_short_acc": 0.7812,
+    "assoc_recall_long_acc": 0.1875,
+    "ooc_max_w_cos_gap": 0.023294,
+    "ooc_gap": 0.023294,
+    "ooc_abstain_rate_0x00": 0.0,
+    "scache_bytes": {
+      "32": 88038,
+      "64": 88038,
+      "128": 88038
+    },
+    "scache_bytes_by_t": {
+      "32": 88038,
+      "64": 88038,
+      "128": 88038
+    },
+    "scache_delta_bytes": 0,
+    "s_per_step_steady": 0.63485,
+    "ms_per_step_steady": 634.847,
+    "throughput_tok_s": 604.87,
+    "bytes_per_sec": 604.87,
+    "all_inclusive_bpw": 21.7855,
+    "watch_ops": [],
+    "cpu_native_linalg_ops": [
+      "aten::_local_scalar_dense:90"
+    ],
+    "d2h_copy_count": 0,
+    "total_dispatched_ops": 156464,
+    "zero_gaussian_verified": true,
+    "gaussian_calls": {
+      "randn": 0,
+      "randn_like": 0,
+      "normal": 0,
+      "tensor_normal_": 0
+    },
+    "zero_autograd_verified": true,
+    "max_norm_err": 2.384e-07,
+    "max_norm_err_t0": 2.384e-07,
+    "max_norm_err_end": 2.384e-07,
+    "nan_inf_count": 0,
+    "cur_peak_mb": 0.0,
+    "drv_or_max_peak_mb": 0.0,
+    "driver_allocated_bytes": 0
+  },
+  "scar_lean": {
+    "arm_id": "scar_lean",
+    "description": "Lean 8-stage parallel prototype (E8 + C^1 ternary, O(1) Chunkwise WY SCache, enable_proper_time_phase=False, conditional Top-K MoS inside Cayley-Woodbury, Tsallis-1.5 + 0x00)",
+    "stage_count": 8,
+    "hooks_applied": [
+      "enable_proper_time_phase=False",
+      "conditional_mos_cayley_1x_inv"
+    ],
+    "effective_shape": {
+      "bsz": 4,
+      "seq_len": 96,
+      "n_steps": 10
+    },
+    "loss_start": 2.6036,
+    "loss_end": 1.28474,
+    "loss_delta": -1.31886,
+    "loss_min": 0.9609,
+    "loss_curve": [
+      2.6036,
+      2.4235,
+      1.86048,
+      1.53657,
+      1.57599,
+      1.48912,
+      0.9609,
+      1.33794,
+      1.2137,
+      1.28474
+    ],
+    "loss_ooc_end": 0.45583,
+    "heldout_pt_bpb": 11.1499,
+    "heldout_en_bpb": 11.1411,
+    "heldout_bpb_mean": 11.1455,
+    "bpb": 11.1455,
+    "assoc_recall_short_acc": 0.0625,
+    "assoc_recall_long_acc": 0.0625,
+    "ooc_max_w_cos_gap": -0.022278,
+    "ooc_gap": -0.022278,
+    "ooc_abstain_rate_0x00": 0.0,
+    "scache_bytes": {
+      "32": 16669,
+      "64": 16669,
+      "128": 16669
+    },
+    "scache_bytes_by_t": {
+      "32": 16669,
+      "64": 16669,
+      "128": 16669
+    },
+    "scache_delta_bytes": 0,
+    "s_per_step_steady": 0.17219,
+    "ms_per_step_steady": 172.187,
+    "throughput_tok_s": 2230.14,
+    "bytes_per_sec": 2230.14,
+    "all_inclusive_bpw": 11.7685,
+    "watch_ops": [],
+    "cpu_native_linalg_ops": [
+      "aten::_local_scalar_dense:2"
+    ],
+    "d2h_copy_count": 0,
+    "total_dispatched_ops": 36566,
+    "zero_gaussian_verified": true,
+    "gaussian_calls": {
+      "randn": 0,
+      "randn_like": 0,
+      "normal": 0,
+      "tensor_normal_": 0
+    },
+    "zero_autograd_verified": true,
+    "max_norm_err": 1.788e-07,
+    "max_norm_err_t0": 1.788e-07,
+    "max_norm_err_end": 1.788e-07,
+    "nan_inf_count": 0,
+    "cur_peak_mb": 0.0,
+    "drv_or_max_peak_mb": 0.0,
+    "driver_allocated_bytes": 0
+  },
+  "comparison": {
+    "stage_reduction": "60 -> 8",
+    "stage_reduction_ratio_x": 7.5,
+    "speedup_lean_vs_v11_2_x": 3.687,
+    "ops_reduction_lean_vs_v11_2_x": 4.279,
+    "scache_bytes_v11_2": 88038,
+    "scache_bytes_lean": 16669,
+    "scache_ratio_v11_2_over_lean_x": 5.282,
+    "loss_end_diff_lean_minus_v11_2": -0.19734,
+    "bpb_mean_diff_lean_minus_v11_2": -1.3101,
+    "assoc_recall_short_diff_lean_minus_v11_2": -0.7187,
+    "assoc_recall_long_diff_lean_minus_v11_2": -0.125,
+    "ooc_gap_diff_lean_minus_v11_2": -0.045572
+  },
+  "gate_checks": {
+    "all_arms_learning_descended": true,
+    "all_arms_scache_delta_bytes_zero": true,
+    "all_arms_zero_watch_ops": true,
+    "all_arms_zero_d2h_copy": true,
+    "all_arms_zero_gaussian": true,
+    "all_arms_zero_autograd": true,
+    "all_arms_zero_nan_inf": true,
+    "lean_fewer_stages_than_v11_2": true
+  }
+}

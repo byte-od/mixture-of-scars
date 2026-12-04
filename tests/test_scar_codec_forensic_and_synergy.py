@@ -85,9 +85,12 @@ def test_forensic_nan_inf_rejection_tail_gather_and_header_crc32(tmp_path: Path)
     bad = np.zeros((64, 64), dtype=np.float32)
     bad[3, 7] = np.nan
     with pytest.raises(ValueError, match="NaN or Inf"):
-        NumPyVQ4ScarCodec().encode(bad)
+        NumPyVQ4ScarCodec(preserve_nan=False).encode(bad)
+    pkg_pt_nan = PhysicalVQ4ScarCodec(preserve_nan=False).encode(torch.from_numpy(bad))
+    assert (int(pkg_pt_nan.status_flags) & 4) != 0
     with pytest.raises(ValueError, match="NaN or Inf"):
-        PhysicalVQ4ScarCodec().encode(torch.from_numpy(bad))
+        pkg_pt_nan.to_numpy_package()
+    assert np.array_equal(np.isnan(NumPyVQ4ScarCodec().decode_full(NumPyVQ4ScarCodec().encode(bad))), np.isnan(bad))
     bad[3, 7] = np.inf
     with pytest.raises(ValueError, match="NaN or Inf"):
         ScarCodecE8().encode(bad)

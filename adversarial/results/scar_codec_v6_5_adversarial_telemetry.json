@@ -1,0 +1,86 @@
+{
+  "audit_target": "ScarCodec v6.5.0 & blindagem_scarcoded_v6_5_relatorio.md",
+  "elapsed_s": 1.644,
+  "positive_controls_v6_5": {
+    "scar_codec_version": "6.5.0",
+    "scar_codec_gaussian_ast_calls": 0,
+    "zarr_float64_patch_crc32_fixed": true,
+    "flt_max_2p5e38_0ulp_fixed": true,
+    "zarr_int64_exact_fixed": true,
+    "container_64b_ceiling_fixed": true,
+    "noaa_180x360_2d_and_3d_zero_mask_fixed": true,
+    "single_call_mmap_sub_3p5us_fixed": true
+  },
+  "break_01_option_b_coastal_bleed": {
+    "continent_grid_shape": [
+      64,
+      3328
+    ],
+    "continent_land_fraction_pct": 50.48,
+    "continent_auto_zero_mask_enabled": false,
+    "continent_vq4_max_coastal_bleed_c": 0.79726,
+    "continent_e8_max_coastal_bleed_c": 3.70184,
+    "diagonal_3px_islands_land_fraction_pct": 4.67,
+    "diagonal_3px_auto_zero_mask_enabled": false,
+    "diagonal_3px_vq4_max_bleed_c": 2.43534
+  },
+  "break_02_pbiorth_jammer_injection": {
+    "finite_window_sample_correlation": 0.05505,
+    "raw_jammer_on_us": 849.988,
+    "after_pbiorth_numpy_jammer_on_us": 5347.248,
+    "after_pbiorth_pytorch_jammer_on_us": 5347.249,
+    "jammer_amplification_pct_vs_unfiltered": 629.1,
+    "jammer_free_thermal_noise_amplification_x": 24.302
+  },
+  "break_03_zarr_out_discard_and_f64_collapse": {
+    "non_contiguous_f32_out_silently_left_all_zero": true,
+    "non_contiguous_u8_out_silently_left_all_zero": true,
+    "f64_1e_minus_100_lossy_reconstructed_max": 0.0,
+    "f64_1e_minus_100_wiped_100pct_to_zero": true,
+    "f64_1e50_smooth_wave_compression_ratio_x": 0.9997
+  },
+  "break_04_scache_ligo_ratchet_and_dc_flaws": {
+    "ligo_1e19_plus_1e6x_shock_surprise": 9.999999774538142e-11,
+    "ligo_recorded_slots_count": 0,
+    "post_burst_variance_ratchet_18sigma_surprise": 1.33,
+    "post_burst_18sigma_fault_captured": false,
+    "return_to_normal_after_12step_stuck_valve_surprise": 19.2052,
+    "nominal_zero_falsely_stored_in_fault_slots": true
+  },
+  "break_05_ieee754_neg_zero_0ulp_break": {
+    "raw_bypass_triggered": false,
+    "vq4_gate_g0_signbit_preserved": false,
+    "vq4_mixed_block_signbit_preserved": false,
+    "e8_signbit_preserved": false,
+    "zarr_signbit_preserved": false,
+    "atan2_branch_cut_jump_rad": 6.283185
+  },
+  "break_06_e8_missing_c99_gather_and_full": {
+    "c_kernels_has_e8_gather_fn": false,
+    "c_kernels_has_e8_decode_full_fn": false,
+    "scar_e8_class_has_decode_blocks_gather_o1": false,
+    "vq4_mmap_gather_us_per_blk": 0.3438,
+    "e8_mmap_gather_us_per_blk": 2.0035,
+    "e8_vs_vq4_gather_slowdown_x": 5.83,
+    "vq4_decode_full_ms": 1.347,
+    "e8_decode_full_ms": 36.932,
+    "e8_vs_vq4_decode_full_slowdown_x": 27.42
+  },
+  "break_07_scar_nd_no_container_or_mmap": {
+    "serialize_scar_bytes_crashed": true,
+    "error_message": "AttributeError: 'ScarNDPackage' object has no attribute 'orig_rows'",
+    "zarr_codec_uses_scar_codec_nd": false
+  },
+  "break_08_pytorch_twin_missing_biorthogonal": {
+    "physical_vq4_accepts_biorthogonal_kwarg": false
+  },
+  "break_09_manuscript_and_json_contradictions": {
+    "rosat_17p1x_actual_peak_err_cts": 13.9609,
+    "manuscripts_claim_stale_rosat_7p80_cts": true,
+    "tohoku_vq4_actual_peak_err_cts": 140118.25,
+    "tohoku_linf_actual_byte_savings_pct": 27.0,
+    "main_tex_claims_stale_tohoku_56265_and_38p7pct": true,
+    "v63_json_retains_stale_4p336us_mmap_vs_blosc2": true,
+    "manuscripts_claim_57_tests_vs_report_62": true
+  }
+}

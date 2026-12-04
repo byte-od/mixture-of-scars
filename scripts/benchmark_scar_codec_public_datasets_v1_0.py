@@ -259,7 +259,13 @@ def evaluate_physionet_array_interference_and_compression() -> dict:
     lap_2b = w_lap_c3 @ q_2b
 
     # Baseline C: Unshielded `PhysicalVQ4ScarCodec` (encoding raw blink-dominated array before `P_perp`)
-    codec = PhysicalVQ4ScarCodec(rank=8, max_point_spikes=256, spike_sigma_threshold=4.5)
+    codec = PhysicalVQ4ScarCodec(
+        rank=8,
+        max_point_spikes=256,
+        spike_sigma_threshold=4.5,
+        preserve_nan=False,
+        preserve_exact_zeros=False,
+    )
     pkg_unshielded = codec.encode(heldout_r04)
     rec_unshielded = codec.decode_full(pkg_unshielded)
     arr_unshielded = proj.project_clean(rec_unshielded)
@@ -448,7 +454,13 @@ def _benchmark_single_fits_2d(
     zlib_bytes = len(zlib_comp)
 
     # Proposed: Unmodified `PhysicalVQ4ScarCodec`
-    codec = PhysicalVQ4ScarCodec(rank=16, max_point_spikes=max_point_spikes, spike_sigma_threshold=4.2)
+    codec = PhysicalVQ4ScarCodec(
+        rank=16,
+        max_point_spikes=max_point_spikes,
+        spike_sigma_threshold=4.2,
+        preserve_nan=False,
+        preserve_exact_zeros=False,
+    )
     pkg = codec.encode(img)
     rec_scar = codec.decode_full(pkg)
     scar_bytes = pkg.physical_bytes()
@@ -566,7 +578,7 @@ def evaluate_astrophysical_and_radio_fits_archives() -> dict:
     }
 
 
-def main() -> None:
+def build_public_datasets_audit_report(out_path: Path | None = None) -> dict:
     provenance = ensure_public_datasets_downloaded()
     exp1 = evaluate_physionet_array_interference_and_compression()
     exp2 = evaluate_scache_o1_public_telemetry_streams()
@@ -583,9 +595,15 @@ def main() -> None:
         "experiment_2_scache_o1_public_telemetry": exp2,
         "experiment_3_public_astronomy_fits_vq4_vs_fp16_rfft": exp3,
     }
-    out_path = REPO_ROOT / "results" / "scar_codec_public_datasets_v1_0_audit.json"
-    out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    target = out_path if out_path is not None else Path("/tmp/scar_outputs/scar_codec_public_datasets_v1_0_audit.json")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(report, indent=2), encoding="utf-8")
+    return report
+
+
+def main() -> None:
+    out_path = Path("/tmp/scar_outputs/scar_codec_public_datasets_v1_0_audit.json")
+    report = build_public_datasets_audit_report(out_path=out_path)
     print(json.dumps(report, indent=2))
     print(f"\n✓ Saved real public scientific datasets audit -> {out_path}")
 

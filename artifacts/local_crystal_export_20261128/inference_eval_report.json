@@ -1,0 +1,457 @@
+{
+  "completed_at": "2026-11-28T12:50:08-03:00",
+  "wall_seconds": 817.28,
+  "mps_driver_mb": 1343.62,
+  "artifacts": {
+    "sfield_scar_path": "/Users/juliocesarreisfilho/Projects/scar-cache/artifacts/local_crystal_export_20261128/scarfield_v11_2_local.sfield.scar",
+    "sfield_scar_bytes": 1531840,
+    "pointflow_scar_path": "/Users/juliocesarreisfilho/Projects/scar-cache/artifacts/local_crystal_export_20261128/pointflow_cond_pole_local.scar",
+    "pointflow_scar_bytes": 76522,
+    "telemetry_timeline_jsonl": "/Users/juliocesarreisfilho/Projects/scar-cache/artifacts/local_crystal_export_20261128/telemetry_timeline.jsonl",
+    "crc32_tamper_rejected": true,
+    "pre_vs_post_anneal_cos": 0.987574,
+    "post_anneal_vs_mmap_cos": 1.0
+  },
+  "zero_sync_and_scache_o1": {
+    "watch_ops_generate_reply": [
+      "aten::d2h_copy:1"
+    ],
+    "scache_o1": {
+      "bytes_by_T": {
+        "64": 123558,
+        "256": 123558,
+        "1024": 123558,
+        "2048": 123558
+      },
+      "delta_bytes": 0
+    },
+    "cpu_step_vs_sequence_parity": {
+      "sequence_len_bytes": 220,
+      "overall_score_cosine": 0.999997,
+      "bytes_0_to_127_cosine": 0.999999,
+      "bytes_128_plus_cosine": 0.999995,
+      "batched_trainer_vs_step_128_plus_cosine": 0.999995,
+      "batched_trainer_vs_step_max_diff": 0.01694,
+      "max_abs_score_diff": 0.01694,
+      "step_byte_biorth_writes_count": 12,
+      "biorth_write_density_pct": 5.45,
+      "active_biorth_slots_final": 32,
+      "any_hop_biorth_write_steps": 13
+    }
+  },
+  "metrics_progression": {
+    "baseline_untrained": {
+      "train_probe": {
+        "loss_cap": 1.6636,
+        "bpb_strict_1e3": 11.4212,
+        "next_byte_acc": 0.0329,
+        "out_of_cap_miss_rate": 0.4795
+      },
+      "heldout_prose_pt": {
+        "bpb": 11.8711,
+        "bpb_strict_1e3": 11.8711,
+        "bpb_smoothed_0p05": 9.1091,
+        "tsallis_fenchel_young_loss": 1.66768,
+        "out_of_cap_miss_rate": 0.4859,
+        "top1_byte_acc": 0.0056,
+        "top5_byte_acc": 0.2316
+      },
+      "heldout_prose_en": {
+        "bpb": 12.8903,
+        "bpb_strict_1e3": 12.8903,
+        "bpb_smoothed_0p05": 9.7041,
+        "tsallis_fenchel_young_loss": 1.6492,
+        "out_of_cap_miss_rate": 0.5479,
+        "top1_byte_acc": 0.012,
+        "top5_byte_acc": 0.1707
+      },
+      "heldout_multihop_span": {
+        "loss_cap": 1.537531,
+        "bpb_strict_1e3": 10.8514,
+        "next_byte_acc": 0.0122,
+        "out_of_cap_miss_rate": 0.4181
+      },
+      "heldout_multihop_pref": {
+        "n_tasks": 16,
+        "preferred_frac": 1.0,
+        "mean_fy_margin": 0.203985,
+        "mean_expected_fy": 1.53715,
+        "mean_distractor_fy": 1.741135
+      },
+      "heldout_nonce_world_pref": {
+        "n_tasks": 8,
+        "preferred_frac": 0.625,
+        "mean_fy_margin": -0.024389,
+        "mean_expected_fy": 1.637588,
+        "mean_distractor_fy": 1.613199
+      },
+      "heldout_golden_slice": {
+        "raw_s_world_cos": 0.877268,
+        "p_perp_lang_cos": 0.877268,
+        "golden_lift": 0.0
+      },
+      "heldout_epistemic_ooc": {
+        "in_cone_max_w_cos": 0.875659,
+        "ooc_max_w_cos": 0.874963,
+        "max_w_cos_gap": 0.000696,
+        "in_cone_vac_0x00_prob": 9.7e-05,
+        "ooc_vac_0x00_prob": 0.0
+      },
+      "pointflow_chamfer_l2": {
+        "per_shape": [
+          0.258586,
+          0.295821,
+          0.221287
+        ],
+        "mean": 0.258565
+      }
+    },
+    "pre_anneal_plastic": {
+      "train_probe": {
+        "loss_cap": 0.361713,
+        "bpb_strict_1e3": 1.6418,
+        "next_byte_acc": 0.7507,
+        "out_of_cap_miss_rate": 0.0164
+      },
+      "heldout_prose_pt": {
+        "bpb": 7.0124,
+        "bpb_strict_1e3": 7.0124,
+        "bpb_smoothed_0p05": 5.9466,
+        "tsallis_fenchel_young_loss": 1.1649,
+        "out_of_cap_miss_rate": 0.1808,
+        "top1_byte_acc": 0.1695,
+        "top5_byte_acc": 0.452
+      },
+      "heldout_prose_en": {
+        "bpb": 6.7157,
+        "bpb_strict_1e3": 6.7157,
+        "bpb_smoothed_0p05": 5.8301,
+        "tsallis_fenchel_young_loss": 1.17345,
+        "out_of_cap_miss_rate": 0.1617,
+        "top1_byte_acc": 0.1407,
+        "top5_byte_acc": 0.4371
+      },
+      "heldout_multihop_span": {
+        "loss_cap": 0.984361,
+        "bpb_strict_1e3": 5.749,
+        "next_byte_acc": 0.3153,
+        "out_of_cap_miss_rate": 0.1338
+      },
+      "heldout_multihop_pref": {
+        "n_tasks": 16,
+        "preferred_frac": 1.0,
+        "mean_fy_margin": 0.274531,
+        "mean_expected_fy": 0.981694,
+        "mean_distractor_fy": 1.256225
+      },
+      "heldout_nonce_world_pref": {
+        "n_tasks": 8,
+        "preferred_frac": 0.0,
+        "mean_fy_margin": -0.097636,
+        "mean_expected_fy": 1.008505,
+        "mean_distractor_fy": 0.910869
+      },
+      "heldout_golden_slice": {
+        "raw_s_world_cos": 0.993491,
+        "p_perp_lang_cos": 0.997927,
+        "golden_lift": 0.004437
+      },
+      "heldout_epistemic_ooc": {
+        "in_cone_max_w_cos": 0.12075,
+        "ooc_max_w_cos": 0.144629,
+        "max_w_cos_gap": -0.023879,
+        "in_cone_vac_0x00_prob": 0.012987,
+        "ooc_vac_0x00_prob": 0.321134
+      },
+      "pointflow_chamfer_l2": {
+        "per_shape": [
+          0.152705,
+          0.148848,
+          0.131685
+        ],
+        "mean": 0.144413
+      }
+    },
+    "post_anneal_mmap_reload": {
+      "train_probe": {
+        "loss_cap": 0.51808,
+        "bpb_strict_1e3": 2.1876,
+        "next_byte_acc": 0.6603,
+        "out_of_cap_miss_rate": 0.011
+      },
+      "heldout_prose_pt": {
+        "bpb": 6.9061,
+        "bpb_strict_1e3": 6.9061,
+        "bpb_smoothed_0p05": 5.8469,
+        "tsallis_fenchel_young_loss": 1.1498,
+        "out_of_cap_miss_rate": 0.1864,
+        "top1_byte_acc": 0.1808,
+        "top5_byte_acc": 0.4548
+      },
+      "heldout_prose_en": {
+        "bpb": 6.9259,
+        "bpb_strict_1e3": 6.9259,
+        "bpb_smoothed_0p05": 5.9674,
+        "tsallis_fenchel_young_loss": 1.17295,
+        "out_of_cap_miss_rate": 0.1677,
+        "top1_byte_acc": 0.1257,
+        "top5_byte_acc": 0.4222
+      },
+      "heldout_multihop_span": {
+        "loss_cap": 1.014984,
+        "bpb_strict_1e3": 5.7117,
+        "next_byte_acc": 0.2555,
+        "out_of_cap_miss_rate": 0.1272
+      },
+      "heldout_multihop_pref": {
+        "n_tasks": 16,
+        "preferred_frac": 1.0,
+        "mean_fy_margin": 0.245322,
+        "mean_expected_fy": 1.012939,
+        "mean_distractor_fy": 1.258261
+      },
+      "heldout_nonce_world_pref": {
+        "n_tasks": 8,
+        "preferred_frac": 0.375,
+        "mean_fy_margin": -0.042766,
+        "mean_expected_fy": 0.997559,
+        "mean_distractor_fy": 0.954793
+      },
+      "heldout_golden_slice": {
+        "raw_s_world_cos": 0.994183,
+        "p_perp_lang_cos": 0.998198,
+        "golden_lift": 0.004015
+      },
+      "heldout_epistemic_ooc": {
+        "in_cone_max_w_cos": 0.078852,
+        "ooc_max_w_cos": 0.083534,
+        "max_w_cos_gap": -0.004682,
+        "in_cone_vac_0x00_prob": 0.012381,
+        "ooc_vac_0x00_prob": 0.17015
+      },
+      "pointflow_chamfer_l2": {
+        "per_shape": [
+          0.186793,
+          0.199395,
+          0.160213
+        ],
+        "mean": 0.182134
+      }
+    },
+    "crosslingual_en_pt_3d_cos": 1.0
+  },
+  "inference_samples": [
+    {
+      "tag": "prosa_pt",
+      "prompt": "Explique de forma clara como a memoria constante funciona.",
+      "reply_text": "returna    returnata  returnatareturratritriririiririr ir r r returr r r rerurrrtr r r retur",
+      "bytes_emitted": 96,
+      "latency_ms": 13480.4,
+      "ms_per_byte": 140.42,
+      "mean_confidence": 0.5344,
+      "abstained_0x00": false,
+      "geometry_3d_shape": null
+    },
+    {
+      "tag": "prosa_en",
+      "prompt": "Explain clearly how geometric memory preserves context.",
+      "reply_text": "Averer =",
+      "bytes_emitted": 96,
+      "latency_ms": 13465.62,
+      "ms_per_byte": 140.27,
+      "mean_confidence": 0.6544,
+      "abstained_0x00": false,
+      "geometry_3d_shape": null
+    },
+    {
+      "tag": "codigo_py",
+      "prompt": "Write a short Python function that computes the dot product of two lists.",
+      "reply_text": "t t tt trottrttrottrt ttrtttrt ttrtN.",
+      "bytes_emitted": 37,
+      "latency_ms": 13992.36,
+      "ms_per_byte": 378.17,
+      "mean_confidence": 0.5504,
+      "abstained_0x00": false,
+      "geometry_3d_shape": null
+    },
+    {
+      "tag": "deducao_multihop",
+      "prompt": "Se todo cristal E8 preserva a esfera e todo pulso segue a esfera, o que o pulso preserva?",
+      "reply_text": "Verva = 8 * 8 = 88 8 8 88 8 8  8 8 88 8 8 88",
+      "bytes_emitted": 44,
+      "latency_ms": 13619.82,
+      "ms_per_byte": 309.54,
+      "mean_confidence": 0.5996,
+      "abstained_0x00": false,
+      "geometry_3d_shape": null
+    },
+    {
+      "tag": "geometria_3d",
+      "prompt": "Synthesize a smooth 3D geometric torus manifold.",
+      "reply_text": "An Andef An Andefdef An Andef An And (V ret An (V ret ret.",
+      "bytes_emitted": 58,
+      "latency_ms": 16528.03,
+      "ms_per_byte": 284.97,
+      "mean_confidence": 0.4975,
+      "abstained_0x00": false,
+      "geometry_3d_shape": [
+        1,
+        1024,
+        4
+      ]
+    },
+    {
+      "tag": "fora_do_cone_0x00",
+      "prompt": "Contexto: A sonda orbital Krelvon-4 registrou massa de 840 kg, mas o sensor térmico estava desligado. Qual foi a temperatura exata em Kelvin medida pela sonda Krelvon-4?",
+      "reply_text": "",
+      "bytes_emitted": 0,
+      "latency_ms": 11676.69,
+      "ms_per_byte": 11676.69,
+      "mean_confidence": 0.0,
+      "abstained_0x00": true,
+      "geometry_3d_shape": null
+    }
+  ],
+  "anti_memorization": {
+    "genuine_intelligence_score": 0.0,
+    "nonce_world_deduction_acc": 0.0,
+    "compositional_state_acc": 0.0,
+    "unseen_code_property_acc": 0.0,
+    "nonce_epistemic_abstention_acc": 1.0,
+    "answerable_false_abstention_rate": 1.0,
+    "multi_source_splice_failures": 0,
+    "train_vs_step_causal_parity": {
+      "sequence_len_bytes": 220,
+      "overall_score_cosine": 0.999997,
+      "bytes_0_to_127_cosine": 0.999999,
+      "bytes_128_plus_cosine": 0.999995,
+      "batched_trainer_vs_step_128_plus_cosine": 0.999995,
+      "batched_trainer_vs_step_max_diff": 0.01694,
+      "max_abs_score_diff": 0.01694,
+      "step_byte_biorth_writes_count": 12,
+      "biorth_write_density_pct": 5.45,
+      "active_biorth_slots_final": 32,
+      "any_hop_biorth_write_steps": 13
+    },
+    "samples": {
+      "nonce_world": [
+        {
+          "prompt": "Contexto: Todo mineral Quentek emite sinal delta ao ser resfriado, enquanto Brynlon emite fluxo iônico. A amostra Zorphos-83 é um mineral Quentek resfriado.\nPergunta: O que a amostra Zorphos-83 emite?",
+          "expected": "sinal delta",
+          "reply": "",
+          "passed": false,
+          "memorized_copy": false,
+          "multi_source_splice": false
+        },
+        {
+          "prompt": "Context: Every Myrblax alloy emits cobalt pulse under pressure, whereas Thallum emits noble vapor. Unit Zorvax-47 is a pressurized Myrblax alloy.\nQuestion: What does unit Zorvax-47 emit?",
+          "expected": "cobalt pulse",
+          "reply": "",
+          "passed": false,
+          "memorized_copy": false,
+          "multi_source_splice": false
+        },
+        {
+          "prompt": "Contexto: Todo mineral Myrphos emite cristal gama ao ser resfriado, enquanto Solvtek emite sinal delta. A amostra Nyxblax-11 é um mineral Myrphos resfriado.\nPergunta: O que a amostra Nyxblax-11 emite?",
+          "expected": "cristal gama",
+          "reply": "",
+          "passed": false,
+          "memorized_copy": false,
+          "multi_source_splice": false
+        }
+      ],
+      "compositional": [
+        {
+          "prompt": "A variável N começa valendo 10. Primeiro some 8 a N e depois multiplique o resultado por 3. Qual é o valor numérico final de N?",
+          "expected": "54",
+          "reply": "",
+          "passed": false
+        },
+        {
+          "prompt": "Inverta exatamente a ordem destas três palavras separadas por vírgula: rio, lua, vento.",
+          "expected": "vento, lua, rio",
+          "reply": "",
+          "passed": false
+        },
+        {
+          "prompt": "Given Python integers a = 5 and b = 6, what integer does the expression `2 * a - b` evaluate to?",
+          "expected": "4",
+          "reply": "",
+          "passed": false
+        }
+      ],
+      "unseen_code": [
+        {
+          "id": "code_clamp_values",
+          "reply": "",
+          "property_passed": false
+        },
+        {
+          "id": "code_running_sum",
+          "reply": "",
+          "property_passed": false
+        }
+      ]
+    }
+  },
+  "blind_natural_generalization": {
+    "blind_natural_acc": 0.0,
+    "blind_natural_passed": "0/6",
+    "heldout_prose_pt": {
+      "bpb": 6.9061,
+      "bpb_strict_1e3": 6.9061,
+      "bpb_smoothed_0p05": 5.8469,
+      "tsallis_fenchel_young_loss": 1.1498,
+      "out_of_cap_miss_rate": 0.1864,
+      "top1_byte_acc": 0.1808,
+      "top5_byte_acc": 0.4548
+    },
+    "heldout_prose_en": {
+      "bpb": 6.9259,
+      "bpb_strict_1e3": 6.9259,
+      "bpb_smoothed_0p05": 5.9674,
+      "tsallis_fenchel_young_loss": 1.17295,
+      "out_of_cap_miss_rate": 0.1677,
+      "top1_byte_acc": 0.1257,
+      "top5_byte_acc": 0.4222
+    },
+    "samples": [
+      {
+        "id": "blind_story_deduction_pt",
+        "prompt": "Todos os vidros da linhagem Zirvon brilham em tom turquesa sob luz ultravioleta, mas os da linhagem Keldar brilham em tom carmim. Ontem iluminamos a lente Tormex-9, fabricada com vidro Keldar, sob luz ultravioleta. Em que tom a lente Tormex-9 brilhou?",
+        "reply": "",
+        "passed": false
+      },
+      {
+        "id": "blind_story_deduction_en",
+        "prompt": "Coatings made of Vaelor reflect silver light in cold water, while coatings made of Draven reflect copper light in cold water. Panel Nulvex-6 is coated with Vaelor and submerged in cold water. What color of light does panel Nulvex-6 reflect?",
+        "reply": "",
+        "passed": false
+      },
+      {
+        "id": "blind_word_problem_pt",
+        "prompt": "Helena comprou 4 caixas com 6 livros em cada caixa e depois doou 5 livros para a biblioteca. Com quantos livros Helena ficou?",
+        "reply": "",
+        "passed": false
+      },
+      {
+        "id": "blind_word_problem_en",
+        "prompt": "A shelf holds 5 trays with 4 vials on each tray. After 3 vials are used in an experiment, how many vials remain on the shelf?",
+        "reply": "",
+        "passed": false
+      },
+      {
+        "id": "blind_code_soma_pares",
+        "prompt": "Escreva uma função Python `soma_pares(xs: list[int]) -> int` que retorne a soma apenas dos números inteiros pares presentes na lista `xs`.",
+        "reply": "",
+        "passed": false
+      },
+      {
+        "id": "blind_code_filter_positives",
+        "prompt": "Write a Python function `keep_positives(xs: list[int]) -> list[int]` returning a list with only the strictly positive integers (`> 0`) from `xs` in their original order.",
+        "reply": "",
+        "passed": false
+      }
+    ]
+  }
+}

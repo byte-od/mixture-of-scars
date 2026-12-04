@@ -1,0 +1,356 @@
+{
+  "completed_at_brt": "2026-11-30T05:13:37-03:00",
+  "gpu": "NVIDIA L4",
+  "vram_total_gib": 22.03,
+  "vram_peak_mb": 6804.4,
+  "vram_stats": {
+    "allocated_mb": 2673.4,
+    "reserved_mb": 5116.0,
+    "max_allocated_mb": 6804.4,
+    "max_reserved_mb": 8822.0,
+    "frag_pct": 47.74
+  },
+  "wall_minutes": 151.07,
+  "source_sfield": "/content/out_overnight/scarfield_v11_2_progressive_crystal.sfield.scar",
+  "attach_score_diff": 0.0,
+  "bsz": 16,
+  "max_seq": 320,
+  "crystal_steps": 360,
+  "pole_steps": 60,
+  "winning_crystal_stage": "M3b_deep_poles_60+organ_aligned",
+  "sfield_scar_bytes": 30710400,
+  "pointflow_scar_bytes": 408168,
+  "export_parity": {
+    "max_abs_score_diff": 0.0,
+    "cosine_similarity": 1.0,
+    "crc32_tamper_rejected": true,
+    "scache_o1_mmap": {
+      "bytes_by_T": {
+        "64": 6215154,
+        "256": 6215154,
+        "1024": 6215154,
+        "2048": 6215154
+      },
+      "delta_bytes": 0
+    }
+  },
+  "c0_initial_pure_crystal": {
+    "pt_bpb": 4.0498,
+    "en_bpb": 4.7736,
+    "mean_bpb": 4.4117,
+    "pt_miss": 0.0537,
+    "en_miss": 0.0898
+  },
+  "m3a_deep_checkpoints": [
+    {
+      "step": 45,
+      "e8_lr": 0.002375,
+      "loss_cap": 0.55785,
+      "s_per_step": 19.913,
+      "is_new_best": true,
+      "sample_deduction_pt": "",
+      "vram_stats": {
+        "allocated_mb": 2469.6,
+        "reserved_mb": 8532.0,
+        "max_allocated_mb": 6794.6,
+        "max_reserved_mb": 8532.0,
+        "frag_pct": 71.06
+      },
+      "pt_bpb": 3.8367,
+      "en_bpb": 4.3092,
+      "mean_bpb": 4.0729,
+      "pt_miss": 0.0452,
+      "en_miss": 0.0629
+    },
+    {
+      "step": 90,
+      "e8_lr": 0.00216,
+      "loss_cap": 0.23713,
+      "s_per_step": 19.919,
+      "is_new_best": false,
+      "sample_deduction_pt": "",
+      "vram_stats": {
+        "allocated_mb": 2473.4,
+        "reserved_mb": 8538.0,
+        "max_allocated_mb": 6804.4,
+        "max_reserved_mb": 8538.0,
+        "frag_pct": 71.03
+      },
+      "pt_bpb": 3.8305,
+      "en_bpb": 4.3516,
+      "mean_bpb": 4.0911,
+      "pt_miss": 0.048,
+      "en_miss": 0.0659
+    },
+    {
+      "step": 135,
+      "e8_lr": 0.001836,
+      "loss_cap": 0.5157,
+      "s_per_step": 19.878,
+      "is_new_best": true,
+      "sample_deduction_pt": "",
+      "vram_stats": {
+        "allocated_mb": 2470.0,
+        "reserved_mb": 8578.0,
+        "max_allocated_mb": 6804.4,
+        "max_reserved_mb": 8578.0,
+        "frag_pct": 71.2
+      },
+      "pt_bpb": 3.7807,
+      "en_bpb": 4.2552,
+      "mean_bpb": 4.0179,
+      "pt_miss": 0.0395,
+      "en_miss": 0.0629
+    },
+    {
+      "step": 180,
+      "e8_lr": 0.001453,
+      "loss_cap": 0.29095,
+      "s_per_step": 19.839,
+      "is_new_best": false,
+      "sample_deduction_pt": "",
+      "vram_stats": {
+        "allocated_mb": 2473.4,
+        "reserved_mb": 8738.0,
+        "max_allocated_mb": 6804.4,
+        "max_reserved_mb": 8738.0,
+        "frag_pct": 71.69
+      },
+      "pt_bpb": 3.945,
+      "en_bpb": 4.2613,
+      "mean_bpb": 4.1032,
+      "pt_miss": 0.0508,
+      "en_miss": 0.0509
+    },
+    {
+      "step": 225,
+      "e8_lr": 0.001068,
+      "loss_cap": 0.23036,
+      "s_per_step": 19.844,
+      "is_new_best": false,
+      "sample_deduction_pt": "",
+      "vram_stats": {
+        "allocated_mb": 2473.4,
+        "reserved_mb": 8822.0,
+        "max_allocated_mb": 6804.4,
+        "max_reserved_mb": 8822.0,
+        "frag_pct": 71.96
+      },
+      "pt_bpb": 3.9028,
+      "en_bpb": 4.4812,
+      "mean_bpb": 4.192,
+      "pt_miss": 0.0537,
+      "en_miss": 0.0719
+    },
+    {
+      "step": 270,
+      "e8_lr": 0.000741,
+      "loss_cap": 0.27195,
+      "s_per_step": 19.886,
+      "is_new_best": false,
+      "sample_deduction_pt": "",
+      "vram_stats": {
+        "allocated_mb": 2473.4,
+        "reserved_mb": 8822.0,
+        "max_allocated_mb": 6804.4,
+        "max_reserved_mb": 8822.0,
+        "frag_pct": 71.96
+      },
+      "pt_bpb": 3.9145,
+      "en_bpb": 4.331,
+      "mean_bpb": 4.1227,
+      "pt_miss": 0.0508,
+      "en_miss": 0.0689
+    },
+    {
+      "step": 315,
+      "e8_lr": 0.00052,
+      "loss_cap": 0.2699,
+      "s_per_step": 19.894,
+      "is_new_best": false,
+      "sample_deduction_pt": "",
+      "vram_stats": {
+        "allocated_mb": 2473.0,
+        "reserved_mb": 8822.0,
+        "max_allocated_mb": 6804.4,
+        "max_reserved_mb": 8822.0,
+        "frag_pct": 71.97
+      },
+      "pt_bpb": 3.7837,
+      "en_bpb": 4.318,
+      "mean_bpb": 4.0508,
+      "pt_miss": 0.0424,
+      "en_miss": 0.0689
+    },
+    {
+      "step": 360,
+      "e8_lr": 0.000441,
+      "loss_cap": 0.16564,
+      "s_per_step": 19.904,
+      "is_new_best": false,
+      "sample_deduction_pt": "",
+      "vram_stats": {
+        "allocated_mb": 2473.4,
+        "reserved_mb": 8822.0,
+        "max_allocated_mb": 6804.4,
+        "max_reserved_mb": 8822.0,
+        "frag_pct": 71.96
+      },
+      "pt_bpb": 3.8671,
+      "en_bpb": 4.2761,
+      "mean_bpb": 4.0716,
+      "pt_miss": 0.048,
+      "en_miss": 0.0569
+    }
+  ],
+  "m3b_deep_pole_polish": {
+    "pt_bpb": 3.7387,
+    "en_bpb": 4.2898,
+    "mean_bpb": 4.0142,
+    "pt_miss": 0.0367,
+    "en_miss": 0.0659
+  },
+  "final_mmap_crystal_eval": {
+    "train_probe": {
+      "loss_cap": 0.396482,
+      "bpb_strict_1e3": 1.8798,
+      "next_byte_acc": 0.7199,
+      "out_of_cap_miss_rate": 0.0213
+    },
+    "heldout_prose_pt": {
+      "bpb": 3.7621,
+      "bpb_strict_1e3": 3.7621,
+      "bpb_smoothed_0p05": 3.5983,
+      "tsallis_fenchel_young_loss": 0.83195,
+      "out_of_cap_miss_rate": 0.0367,
+      "top1_byte_acc": 0.3729,
+      "top5_byte_acc": 0.7119
+    },
+    "heldout_prose_en": {
+      "bpb": 4.2258,
+      "bpb_strict_1e3": 4.2258,
+      "bpb_smoothed_0p05": 3.9365,
+      "tsallis_fenchel_young_loss": 0.8988,
+      "out_of_cap_miss_rate": 0.0569,
+      "top1_byte_acc": 0.3024,
+      "top5_byte_acc": 0.6707
+    },
+    "heldout_multihop_span": {
+      "loss_cap": 0.112251,
+      "bpb_strict_1e3": 0.4417,
+      "next_byte_acc": 0.9303,
+      "out_of_cap_miss_rate": 0.0033
+    },
+    "heldout_multihop_pref": {
+      "n_tasks": 16,
+      "preferred_frac": 1.0,
+      "mean_fy_margin": 0.543986,
+      "mean_expected_fy": 0.113649,
+      "mean_distractor_fy": 0.657635
+    },
+    "heldout_nonce_world_pref": {
+      "n_tasks": 8,
+      "preferred_frac": 0.25,
+      "mean_fy_margin": -0.091673,
+      "mean_expected_fy": 0.639697,
+      "mean_distractor_fy": 0.548024
+    },
+    "heldout_golden_slice": {
+      "raw_s_world_cos": 0.989944,
+      "p_perp_lang_cos": 0.995718,
+      "golden_lift": 0.005774
+    },
+    "heldout_epistemic_ooc": {
+      "in_cone_max_w_cos": 0.011545,
+      "ooc_max_w_cos": -0.009734,
+      "max_w_cos_gap": 0.021279,
+      "in_cone_vac_0x00_prob": 0.001864,
+      "ooc_vac_0x00_prob": 0.831597
+    },
+    "pointflow_chamfer_l2": {
+      "per_shape": [
+        0.12875,
+        0.105164,
+        0.109029
+      ],
+      "mean": 0.114314
+    }
+  },
+  "final_mmap_open_generation": {
+    "mean_unique_4gram_ratio": 1.0,
+    "samples": [
+      {
+        "tag": "deduction_pt",
+        "mode": "repulsive_greedy",
+        "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+        "reply": "",
+        "bytes": 0,
+        "abstained_0x00": true,
+        "confidence": 0.0,
+        "unique_4gram_ratio": 1.0
+      },
+      {
+        "tag": "math_pt",
+        "mode": "repulsive_greedy",
+        "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+        "reply": "",
+        "bytes": 0,
+        "abstained_0x00": true,
+        "confidence": 0.0,
+        "unique_4gram_ratio": 1.0
+      },
+      {
+        "tag": "reverse_pt",
+        "mode": "repulsive_greedy",
+        "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+        "reply": "",
+        "bytes": 0,
+        "abstained_0x00": true,
+        "confidence": 0.0,
+        "unique_4gram_ratio": 1.0
+      },
+      {
+        "tag": "code_py",
+        "mode": "repulsive_greedy",
+        "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+        "reply": "",
+        "bytes": 0,
+        "abstained_0x00": true,
+        "confidence": 0.0,
+        "unique_4gram_ratio": 1.0
+      },
+      {
+        "tag": "ooc_abstain",
+        "mode": "repulsive_greedy",
+        "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+        "reply": "",
+        "bytes": 0,
+        "abstained_0x00": true,
+        "confidence": 0.0,
+        "unique_4gram_ratio": 1.0
+      }
+    ],
+    "ghost_jump_samples": [
+      {
+        "tag": "deduction_pt",
+        "mode": "ghost_jump_scouts",
+        "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+        "reply": "",
+        "bytes": 0,
+        "abstained_0x00": true,
+        "confidence": 0.0,
+        "unique_4gram_ratio": 1.0
+      },
+      {
+        "tag": "ooc_abstain",
+        "mode": "ghost_jump_scouts",
+        "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+        "reply": "",
+        "bytes": 0,
+        "abstained_0x00": true,
+        "confidence": 0.0,
+        "unique_4gram_ratio": 1.0
+      }
+    ]
+  }
+}

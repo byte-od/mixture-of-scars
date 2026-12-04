@@ -36,7 +36,7 @@ from scar_codec import (
 )
 
 DATA_DIR = REPO_ROOT / "data" / "public_physical_benchmarks"
-OUT_JSON = REPO_ROOT / "results" / "scar_codec_biorthogonal_v6_1_audit.json"
+OUT_JSON = Path("/tmp/scar_outputs/scar_codec_biorthogonal_v6_1_audit.json")
 
 
 def cosine_sim(a: np.ndarray, b: np.ndarray) -> float:
@@ -136,13 +136,44 @@ def run_ligo_biorthogonal_vs_orthogonal() -> dict:
     }
 
 
+def _harmonic_standard_np(shape: tuple[int, ...], rng: np.random.Generator) -> np.ndarray:
+    """Zero-Gaussian pure-NumPy Weil cubic-phase harmonic synthesis with zero mean and unit RMS."""
+    numel = int(np.prod(shape))
+    if numel == 0:
+        return np.zeros(shape, dtype=np.float32)
+    coeffs = rng.integers(1, 999983, size=16, dtype=np.int64).tolist()
+    idx = np.arange(numel, dtype=np.int64)
+    acc = np.zeros(numel, dtype=np.float32)
+    for p_i, p_mod in enumerate((999983, 1000003)):
+        n = idx % p_mod
+        n2 = (n * n) % p_mod
+        n3 = (n2 * n) % p_mod
+        scale_ang = np.float32((2.0 * np.pi) / float(p_mod))
+        for sub_m in range(2):
+            m = p_i * 2 + sub_m
+            c3, c2, c1, c0 = coeffs[4 * m : 4 * m + 4]
+            ph1 = ((c3 * n3 + c2 * n2 + c1 * n + c0) % p_mod).astype(np.float32) * scale_ang
+            d3 = ((c3 * 7 + c1) % (p_mod - 1)) + 1
+            d2 = ((c2 * 13 + c0) % (p_mod - 1)) + 1
+            d1 = ((c1 * 19 + c3) % (p_mod - 1)) + 1
+            d0 = (c0 * 31 + m * 997) % p_mod
+            ph2 = ((d3 * n3 + d2 * n2 + d1 * n + d0) % p_mod).astype(np.float32) * scale_ang
+            acc += np.cos(ph1) + np.sin(ph2)
+    out = acc * np.float32(0.5)
+    if numel >= 16:
+        out = out - np.mean(out)
+        out = out / np.maximum(np.sqrt(np.mean(out * out)), np.float32(1e-8))
+    return out.reshape(shape).astype(np.float32)
+
+
 def run_oblique_jammer_angle_sweep() -> dict:
     rng = np.random.default_rng(2026061)
     c_dim, t_len = 32, 1024
-    q, _ = np.linalg.qr(rng.standard_normal((c_dim, 2)).astype(np.float32))
+    q, _ = np.linalg.qr(_harmonic_standard_np((c_dim, 2), rng))
     u_s = q[:, 0:1]
     t = np.linspace(0.0, 1.0, t_len, dtype=np.float32)
-    pulsar = np.exp(-((t - 0.50) ** 2) / (2.0 * 0.025**2)) * np.cos(2.0 * np.pi * 24.0 * t)
+    win = np.cos(0.5 * np.pi * np.clip((t - 0.50) / 0.065, -1.0, 1.0)) ** 4
+    pulsar = (win * np.cos(2.0 * np.pi * 24.0 * t)).astype(np.float32)
     sig_clean = u_s @ pulsar[None, :]
     codec = NumPyVQ4ScarCodec(rank=8, max_point_spikes=32)
 
@@ -151,13 +182,13 @@ def run_oblique_jammer_angle_sweep() -> dict:
         u_j = overlap_cos * u_s + np.sqrt(max(0.0, 1.0 - overlap_cos**2)) * q[:, 1:2]
         u_j = u_j / np.linalg.norm(u_j, axis=0, keepdims=True)
 
-        cal = u_j @ (1000.0 * rng.standard_normal((1, t_len)).astype(np.float32)) + 0.01 * rng.standard_normal(
-            (c_dim, t_len)
-        ).astype(np.float32)
+        cal = u_j @ (1000.0 * _harmonic_standard_np((1, t_len), rng)) + 0.01 * _harmonic_standard_np(
+            (c_dim, t_len), rng
+        )
         obs = (
             sig_clean
             + u_j @ (1000.0 * np.sin(2.0 * np.pi * 53.0 * t + 0.3)[None, :]).astype(np.float32)
-            + 0.008 * rng.standard_normal((c_dim, t_len)).astype(np.float32)
+            + 0.008 * _harmonic_standard_np((c_dim, t_len), rng)
         )
 
         p_orth = OrthogonalSubspaceProjectorNumPy.fit_from_interference_calibration(cal, subspace_rank=1)

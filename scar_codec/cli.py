@@ -24,11 +24,11 @@ from scar_codec import (
 
 
 def run_quick_demo() -> dict:
-    rng = np.random.default_rng(2026)
     scache = SurpriseGatedAnomalySCacheNumPy(channels=64)
     b0 = scache.physical_bytes()
+    ch_idx = np.arange(64, dtype=np.float32)
     for t in range(1024):
-        frame = (0.05 * rng.standard_normal(64)).astype(np.float32)
+        frame = (0.05 * np.cos(2.0 * np.pi * ((t * 0.6180339887) % 1.0) * (ch_idx + 0.5))).astype(np.float32)
         if t in (120, 480):
             frame[8:16] += 2.5
         scache.ingest(frame, timestamp=t)
@@ -58,10 +58,15 @@ def run_quick_demo() -> dict:
             mmap_block_us = ((time.perf_counter() - t0) / 200.0) * 1e6
             mmap_diff = float(np.max(np.abs(blk_mm - full[128, 128:192])))
 
+    r16 = np.arange(16, dtype=np.float32)[:, None]
+    c128 = np.arange(128, dtype=np.float32)[None, :]
+    c64 = np.arange(64, dtype=np.float32)[None, :]
+    cal_mat = np.cos(2.0 * np.pi * ((r16 + 1.0) * 0.6180339887) * (c128 + 0.5) / 16.0).astype(np.float32)
+    tst_mat = np.sin(2.0 * np.pi * ((r16 + 1.0) * 0.4142135623) * (c64 + 0.5) / 8.0).astype(np.float32)
     proj = OrthogonalSubspaceProjectorNumPy.fit_from_interference_calibration(
-        rng.standard_normal((16, 128)).astype(np.float32), subspace_rank=2
+        cal_mat, subspace_rank=2
     )
-    clean_test = proj.project_clean(rng.standard_normal((16, 64)).astype(np.float32))
+    clean_test = proj.project_clean(tst_mat)
 
     return {
         "version": __version__,
@@ -91,7 +96,7 @@ def main_cli() -> None:
     parser.add_argument(
         "--demo",
         action="store_true",
-        help="Run a self-contained Zero-PyTorch verification of VQ4/E8 O(1) mmap decode, P_perp RFI nulling & 34.8 KB SCache",
+        help="Run a self-contained Zero-PyTorch verification of VQ4/E8 O(1) mmap decode, P_perp RFI nulling & O(1) SCache (34.8 KB preset)",
     )
     args = parser.parse_args()
     if args.demo:

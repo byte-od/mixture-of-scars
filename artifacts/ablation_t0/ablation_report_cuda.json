@@ -1,0 +1,1701 @@
+{
+  "meta": {
+    "script": "scripts/ablate_t0_components.py",
+    "extends_benchmark_prototypes": "scripts/benchmark_scarfield_v11_2_prototypes.py (T4a/T4b)",
+    "mode": "quick",
+    "device": "cuda",
+    "torch_version": "2.14.1+cu130",
+    "mps_available": false,
+    "cuda_available": true,
+    "cuda_device_name": "NVIDIA L4",
+    "cuda_sm_capability": "8.9",
+    "d_model": 64,
+    "bsz": 8,
+    "seq_len": 128,
+    "n_steps": 20,
+    "seed": 20261130,
+    "timestamp_utc": "2026-12-01T00:43:35Z",
+    "watch_ops_list": [
+      "aten::_local_scalar_dense",
+      "aten::item",
+      "aten::tolist",
+      "aten::nonzero",
+      "aten::quantile",
+      "aten::_linalg_svd",
+      "aten::linalg_svd",
+      "aten::_linalg_eigh",
+      "aten::linalg_eigh",
+      "aten::_linalg_qr_helper",
+      "aten::linalg_solve",
+      "mps::synchronize",
+      "cuda::synchronize"
+    ],
+    "max_mps_driver_bytes_guardrail": 3758096384
+  },
+  "arms": {
+    "A0_full_v11_2": {
+      "group": "baseline",
+      "description": "Full ScarField v11.2 reference baseline (2 macro-cycles, 5-tier SCache, UVV(4,0), spectral+Golden+BS+P1+OOC)",
+      "config_overrides": {},
+      "hooks_applied": [],
+      "effective_shape": {
+        "bsz": 8,
+        "seq_len": 128,
+        "n_steps": 20
+      },
+      "status": "ok",
+      "learning": {
+        "loss_cap_start": 1.81792,
+        "loss_cap_end": 0.81757,
+        "loss_cap_delta": -1.00035,
+        "loss_cap_min": 0.5852,
+        "loss_cap_curve": [
+          1.81792,
+          1.57813,
+          1.51958,
+          1.49685,
+          1.52113,
+          1.36166,
+          1.04481,
+          1.27314,
+          1.10133,
+          1.39857,
+          1.13611,
+          0.71282,
+          1.05389,
+          1.01368,
+          0.6021,
+          0.79692,
+          1.05795,
+          0.90524,
+          0.5852,
+          0.81757
+        ],
+        "heldout_pt_bpb": 10.0499,
+        "heldout_en_bpb": 11.3597,
+        "assoc_recall_short_acc": 0.4688,
+        "assoc_recall_long_acc": 0.1562,
+        "ooc_max_w_cos_gap": -0.026145,
+        "ooc_abstain_rate_0x00": 0.0
+      },
+      "scache_o1": {
+        "bytes_by_T": {
+          "64": 88038,
+          "256": 88038,
+          "1024": 88038
+        },
+        "delta_bytes": 0
+      },
+      "numerical_integrity": {
+        "zero_gaussian_verified": true,
+        "gaussian_calls": {
+          "randn": 0,
+          "randn_like": 0,
+          "normal": 0,
+          "tensor_normal_": 0
+        },
+        "zero_autograd_verified": true,
+        "max_norm_err_t0": 2.384e-07,
+        "max_norm_err_end": 2.384e-07,
+        "nan_inf_count": 0
+      },
+      "performance_and_sync": {
+        "s_per_step_steady": 2.33807,
+        "ms_per_step_steady": 2338.066,
+        "bytes_per_sec": 437.97,
+        "all_inclusive_bpw": 22.7247,
+        "cur_peak_mb": 30.388,
+        "drv_or_max_peak_mb": 182.652,
+        "watch_ops": [],
+        "cpu_native_linalg_ops": [],
+        "d2h_copy_count": 0,
+        "total_dispatched_ops": 163177
+      },
+      "delta_vs_A0": {
+        "loss_cap_end_diff": 0.0,
+        "heldout_bpb_mean_diff": 0.0,
+        "assoc_recall_long_diff": 0.0,
+        "ooc_gap_diff": 0.0,
+        "speedup_vs_A0_x": 1.0
+      }
+    },
+    "A1_minimal_baseline": {
+      "group": "baseline",
+      "description": "Stripped minimal skeleton (1 cycle, no mixers/F2/biorth/ring/Golden/BS/scars/P1/spectral/GJ+Juiz)",
+      "config_overrides": {
+        "num_macro_cycles": 1,
+        "enable_multihop_buses": false,
+        "enable_reversible_harmonic_mixer": false,
+        "wave_lags": [
+          1,
+          2,
+          3
+        ],
+        "enable_repeat_phase": false,
+        "morpheme_span_mix": 0.0,
+        "enable_f2_coalescence": false,
+        "biorth_slots": 0,
+        "biorth_buckets": 1,
+        "ring_len": 0,
+        "enable_kalman_fast": true,
+        "golden_k_lang": 0,
+        "s1_steps": 1,
+        "s2_steps": 1,
+        "enable_post_bus_s2_escalation": false,
+        "scout_g0_theta": 0.0,
+        "num_scars": 0,
+        "antiloop_weight": 0.0,
+        "in_cone_support_weight": 0.0,
+        "vacuum_kappa": 0.18
+      },
+      "hooks_applied": [
+        "B5_zero_symplectic_scars",
+        "G2_no_ghost_jump_juiz"
+      ],
+      "effective_shape": {
+        "bsz": 8,
+        "seq_len": 128,
+        "n_steps": 20
+      },
+      "status": "ok",
+      "learning": {
+        "loss_cap_start": 1.5574,
+        "loss_cap_end": 0.81721,
+        "loss_cap_delta": -0.74019,
+        "loss_cap_min": 0.62826,
+        "loss_cap_curve": [
+          1.5574,
+          1.394,
+          1.47625,
+          1.3138,
+          1.41147,
+          1.34292,
+          0.97098,
+          1.38817,
+          1.07308,
+          1.43465,
+          1.18434,
+          0.66573,
+          1.02003,
+          0.89268,
+          0.63971,
+          0.77494,
+          1.01511,
+          0.86798,
+          0.62826,
+          0.81721
+        ],
+        "heldout_pt_bpb": 10.4225,
+        "heldout_en_bpb": 11.2703,
+        "assoc_recall_short_acc": 0.875,
+        "assoc_recall_long_acc": 0.375,
+        "ooc_max_w_cos_gap": -0.1179,
+        "ooc_abstain_rate_0x00": 0.0
+      },
+      "scache_o1": {
+        "bytes_by_T": {
+          "64": 19283,
+          "256": 19283,
+          "1024": 19283
+        },
+        "delta_bytes": 0
+      },
+      "numerical_integrity": {
+        "zero_gaussian_verified": true,
+        "gaussian_calls": {
+          "randn": 0,
+          "randn_like": 0,
+          "normal": 0,
+          "tensor_normal_": 0
+        },
+        "zero_autograd_verified": true,
+        "max_norm_err_t0": 1.192e-07,
+        "max_norm_err_end": 1.192e-07,
+        "nan_inf_count": 0
+      },
+      "performance_and_sync": {
+        "s_per_step_steady": 0.70876,
+        "ms_per_step_steady": 708.763,
+        "bytes_per_sec": 1444.77,
+        "all_inclusive_bpw": 30.1679,
+        "cur_peak_mb": 21.859,
+        "drv_or_max_peak_mb": 109.564,
+        "watch_ops": [],
+        "cpu_native_linalg_ops": [],
+        "d2h_copy_count": 0,
+        "total_dispatched_ops": 49567
+      },
+      "delta_vs_A0": {
+        "loss_cap_end_diff": -0.00036,
+        "heldout_bpb_mean_diff": 0.1416,
+        "assoc_recall_long_diff": 0.2188,
+        "ooc_gap_diff": -0.091755,
+        "speedup_vs_A0_x": 3.299
+      }
+    },
+    "B1_no_e8_continuous_float": {
+      "group": "scar_operator",
+      "description": "Replace Gosset E8 + ternary quantization with unquantized continuous FWHT-64 unit frame",
+      "config_overrides": {},
+      "hooks_applied": [
+        "B1_continuous_fwht64_unit_sphere"
+      ],
+      "effective_shape": {
+        "bsz": 8,
+        "seq_len": 128,
+        "n_steps": 20
+      },
+      "status": "ok",
+      "learning": {
+        "loss_cap_start": 1.82646,
+        "loss_cap_end": 0.82224,
+        "loss_cap_delta": -1.00422,
+        "loss_cap_min": 0.57398,
+        "loss_cap_curve": [
+          1.82646,
+          1.57903,
+          1.50263,
+          1.50201,
+          1.51572,
+          1.34256,
+          1.04622,
+          1.27645,
+          1.10042,
+          1.39766,
+          1.15936,
+          0.71866,
+          1.04682,
+          1.01333,
+          0.61131,
+          0.81621,
+          1.04298,
+          0.89545,
+          0.57398,
+          0.82224
+        ],
+        "heldout_pt_bpb": 10.026,
+        "heldout_en_bpb": 11.4735,
+        "assoc_recall_short_acc": 0.4062,
+        "assoc_recall_long_acc": 0.125,
+        "ooc_max_w_cos_gap": -0.024733,
+        "ooc_abstain_rate_0x00": 0.0
+      },
+      "scache_o1": {
+        "bytes_by_T": {
+          "64": 88038,
+          "256": 88038,
+          "1024": 88038
+        },
+        "delta_bytes": 0
+      },
+      "numerical_integrity": {
+        "zero_gaussian_verified": true,
+        "gaussian_calls": {
+          "randn": 0,
+          "randn_like": 0,
+          "normal": 0,
+          "tensor_normal_": 0
+        },
+        "zero_autograd_verified": true,
+        "max_norm_err_t0": 2.384e-07,
+        "max_norm_err_end": 2.384e-07,
+        "nan_inf_count": 0
+      },
+      "performance_and_sync": {
+        "s_per_step_steady": 1.50739,
+        "ms_per_step_steady": 1507.387,
+        "bytes_per_sec": 679.32,
+        "all_inclusive_bpw": 81.1385,
+        "cur_peak_mb": 40.441,
+        "drv_or_max_peak_mb": 192.721,
+        "watch_ops": [],
+        "cpu_native_linalg_ops": [],
+        "d2h_copy_count": 0,
+        "total_dispatched_ops": 111165
+      },
+      "delta_vs_A0": {
+        "loss_cap_end_diff": 0.00467,
+        "heldout_bpb_mean_diff": 0.045,
+        "assoc_recall_long_diff": -0.0312,
+        "ooc_gap_diff": 0.001412,
+        "speedup_vs_A0_x": 1.551
+      }
+    },
+    "B2_crystal_only": {
+      "group": "scar_operator",
+      "description": "Disable sub-Voronoi Vernier in forward pass (1.000 bpw E8 + 2-bit ternary crystal_only)",
+      "config_overrides": {
+        "plasticity_forward_mode": "crystal_only"
+      },
+      "hooks_applied": [],
+      "effective_shape": {
+        "bsz": 8,
+        "seq_len": 128,
+        "n_steps": 20
+      },
+      "status": "ok",
+      "learning": {
+        "loss_cap_start": 1.90489,
+        "loss_cap_end": 0.97613,
+        "loss_cap_delta": -0.92876,
+        "loss_cap_min": 0.75219,
+        "loss_cap_curve": [
+          1.90489,
+          1.6315,
+          1.62408,
+          1.64264,
+          1.6871,
+          1.51575,
+          1.29007,
+          1.44626,
+          1.27513,
+          1.49229,
+          1.32673,
+          0.8934,
+          1.17139,
+          1.10685,
+          0.80595,
+          1.04126,
+          1.19611,
+          1.08492,
+          0.75219,
+          0.97613
+        ],
+        "heldout_pt_bpb": 10.5903,
+        "heldout_en_bpb": 11.5185,
+        "assoc_recall_short_acc": 0.25,
+        "assoc_recall_long_acc": 0.0938,
+        "ooc_max_w_cos_gap": -0.030937,
+        "ooc_abstain_rate_0x00": 0.0
+      },
+      "scache_o1": {
+        "bytes_by_T": {
+          "64": 88038,
+          "256": 88038,
+          "1024": 88038
+        },
+        "delta_bytes": 0
+      },
+      "numerical_integrity": {
+        "zero_gaussian_verified": true,
+        "gaussian_calls": {
+          "randn": 0,
+          "randn_like": 0,
+          "normal": 0,
+          "tensor_normal_": 0
+        },
+        "zero_autograd_verified": true,
+        "max_norm_err_t0": 2.384e-07,
+        "max_norm_err_end": 2.384e-07,
+        "nan_inf_count": 0
+      },
+      "performance_and_sync": {
+        "s_per_step_steady": 1.95212,
+        "ms_per_step_steady": 1952.115,
+        "bytes_per_sec": 524.56,
+        "all_inclusive_bpw": 22.7247,
+        "cur_peak_mb": 30.389,
+        "drv_or_max_peak_mb": 186.82,
+        "watch_ops": [],
+        "cpu_native_linalg_ops": [],
+        "d2h_copy_count": 0,
+        "total_dispatched_ops": 137715
+      },
+      "delta_vs_A0": {
+        "loss_cap_end_diff": 0.15856,
+        "heldout_bpb_mean_diff": 0.3496,
+        "assoc_recall_long_diff": -0.0624,
+        "ooc_gap_diff": -0.004792,
+        "speedup_vs_A0_x": 1.198
+      }
+    },
+    "B4_no_ternary_scars": {
+      "group": "scar_operator",
+      "description": "Disable 2-bit C^1 ternary atomic scars (scar_rank=0, gamma_scar=0 across all E8 layers)",
+      "config_overrides": {},
+      "hooks_applied": [
+        "B4_zero_ternary_scars"
+      ],
+      "effective_shape": {
+        "bsz": 8,
+        "seq_len": 128,
+        "n_steps": 20
+      },
+      "status": "ok",
+      "learning": {
+        "loss_cap_start": 1.82973,
+        "loss_cap_end": 0.82126,
+        "loss_cap_delta": -1.00847,
+        "loss_cap_min": 0.5828,
+        "loss_cap_curve": [
+          1.82973,
+          1.58161,
+          1.51178,
+          1.49717,
+          1.5107,
+          1.34348,
+          1.04388,
+          1.27724,
+          1.08435,
+          1.40371,
+          1.14333,
+          0.70471,
+          1.05124,
+          1.01587,
+          0.59847,
+          0.79512,
+          1.05988,
+          0.89852,
+          0.5828,
+          0.82126
+        ],
+        "heldout_pt_bpb": 10.013,
+        "heldout_en_bpb": 11.1391,
+        "assoc_recall_short_acc": 0.3438,
+        "assoc_recall_long_acc": 0.125,
+        "ooc_max_w_cos_gap": -0.02705,
+        "ooc_abstain_rate_0x00": 0.0
+      },
+      "scache_o1": {
+        "bytes_by_T": {
+          "64": 88038,
+          "256": 88038,
+          "1024": 88038
+        },
+        "delta_bytes": 0
+      },
+      "numerical_integrity": {
+        "zero_gaussian_verified": true,
+        "gaussian_calls": {
+          "randn": 0,
+          "randn_like": 0,
+          "normal": 0,
+          "tensor_normal_": 0
+        },
+        "zero_autograd_verified": true,
+        "max_norm_err_t0": 2.384e-07,
+        "max_norm_err_end": 2.384e-07,
+        "nan_inf_count": 0
+      },
+      "performance_and_sync": {
+        "s_per_step_steady": 2.11747,
+        "ms_per_step_steady": 2117.473,
+        "bytes_per_sec": 483.6,
+        "all_inclusive_bpw": 22.6509,
+        "cur_peak_mb": 30.149,
+        "drv_or_max_peak_mb": 182.429,
+        "watch_ops": [],
+        "cpu_native_linalg_ops": [],
+        "d2h_copy_count": 0,
+        "total_dispatched_ops": 153257
+      },
+      "delta_vs_A0": {
+        "loss_cap_end_diff": 0.00369,
+        "heldout_bpb_mean_diff": -0.1288,
+        "assoc_recall_long_diff": -0.0312,
+        "ooc_gap_diff": -0.000905,
+        "speedup_vs_A0_x": 1.104
+      }
+    },
+    "B5_no_symplectic_scars": {
+      "group": "scar_operator",
+      "description": "Disable HorizonCulledSymplecticGenerator localized scars (num_scars=0 in flow & flow_percept)",
+      "config_overrides": {
+        "num_scars": 0
+      },
+      "hooks_applied": [
+        "B5_zero_symplectic_scars"
+      ],
+      "effective_shape": {
+        "bsz": 8,
+        "seq_len": 128,
+        "n_steps": 20
+      },
+      "status": "ok",
+      "learning": {
+        "loss_cap_start": 1.81777,
+        "loss_cap_end": 0.81112,
+        "loss_cap_delta": -1.00665,
+        "loss_cap_min": 0.57971,
+        "loss_cap_curve": [
+          1.81777,
+          1.57893,
+          1.50898,
+          1.49134,
+          1.51987,
+          1.35594,
+          1.04568,
+          1.27259,
+          1.09034,
+          1.41058,
+          1.12871,
+          0.71253,
+          1.04968,
+          1.01428,
+          0.61148,
+          0.80757,
+          1.06503,
+          0.90571,
+          0.57971,
+          0.81112
+        ],
+        "heldout_pt_bpb": 9.9045,
+        "heldout_en_bpb": 11.2869,
+        "assoc_recall_short_acc": 0.4375,
+        "assoc_recall_long_acc": 0.125,
+        "ooc_max_w_cos_gap": -0.02781,
+        "ooc_abstain_rate_0x00": 0.0
+      },
+      "scache_o1": {
+        "bytes_by_T": {
+          "64": 88038,
+          "256": 88038,
+          "1024": 88038
+        },
+        "delta_bytes": 0
+      },
+      "numerical_integrity": {
+        "zero_gaussian_verified": true,
+        "gaussian_calls": {
+          "randn": 0,
+          "randn_like": 0,
+          "normal": 0,
+          "tensor_normal_": 0
+        },
+        "zero_autograd_verified": true,
+        "max_norm_err_t0": 2.384e-07,
+        "max_norm_err_end": 2.384e-07,
+        "nan_inf_count": 0
+      },
+      "performance_and_sync": {
+        "s_per_step_steady": 2.46283,
+        "ms_per_step_steady": 2462.833,
+        "bytes_per_sec": 415.78,
+        "all_inclusive_bpw": 20.8079,
+        "cur_peak_mb": 30.162,
+        "drv_or_max_peak_mb": 133.43,
+        "watch_ops": [],
+        "cpu_native_linalg_ops": [],
+        "d2h_copy_count": 0,
+        "total_dispatched_ops": 136249
+      },
+      "delta_vs_A0": {
+        "loss_cap_end_diff": -0.00645,
+        "heldout_bpb_mean_diff": -0.1091,
+        "assoc_recall_long_diff": -0.0312,
+        "ooc_gap_diff": -0.001665,
+        "speedup_vs_A0_x": 0.949
+      }
+    },
+    "B6_mos_top1": {
+      "group": "scar_operator",
+      "description": "Mount 4-specialist MoSGeodesicDomainBank(top_k=1) on top of A0",
+      "config_overrides": {},
+      "hooks_applied": [],
+      "effective_shape": {
+        "bsz": 8,
+        "seq_len": 128,
+        "n_steps": 20
+      },
+      "status": "ok",
+      "learning": {
+        "loss_cap_start": 1.81792,
+        "loss_cap_end": 0.81182,
+        "loss_cap_delta": -1.0061,
+        "loss_cap_min": 0.57664,
+        "loss_cap_curve": [
+          1.81792,
+          1.578,
+          1.5119,
+          1.49701,
+          1.52096,
+          1.35434,
+          1.04545,
+          1.27174,
+          1.08925,
+          1.3985,
+          1.14019,
+          0.70992,
+          1.06142,
+          1.02791,
+          0.61191,
+          0.79736,
+          1.06435,
+          0.89469,
+          0.57664,
+          0.81182
+        ],
+        "heldout_pt_bpb": 10.1472,
+        "heldout_en_bpb": 11.3288,
+        "assoc_recall_short_acc": 0.375,
+        "assoc_recall_long_acc": 0.125,
+        "ooc_max_w_cos_gap": -0.028141,
+        "ooc_abstain_rate_0x00": 0.0
+      },
+      "scache_o1": {
+        "bytes_by_T": {
+          "64": 88038,
+          "256": 88038,
+          "1024": 88038
+        },
+        "delta_bytes": 0
+      },
+      "numerical_integrity": {
+        "zero_gaussian_verified": true,
+        "gaussian_calls": {
+          "randn": 0,
+          "randn_like": 0,
+          "normal": 0,
+          "tensor_normal_": 0
+        },
+        "zero_autograd_verified": true,
+        "max_norm_err_t0": 2.384e-07,
+        "max_norm_err_end": 2.384e-07,
+        "nan_inf_count": 0
+      },
+      "performance_and_sync": {
+        "s_per_step_steady": 2.89681,
+        "ms_per_step_steady": 2896.813,
+        "bytes_per_sec": 353.49,
+        "all_inclusive_bpw": 22.9727,
+        "cur_peak_mb": 30.427,
+        "drv_or_max_peak_mb": 183.976,
+        "watch_ops": [],
+        "cpu_native_linalg_ops": [],
+        "d2h_copy_count": 0,
+        "total_dispatched_ops": 190524
+      },
+      "delta_vs_A0": {
+        "loss_cap_end_diff": -0.00575,
+        "heldout_bpb_mean_diff": 0.0332,
+        "assoc_recall_long_diff": -0.0312,
+        "ooc_gap_diff": -0.001996,
+        "speedup_vs_A0_x": 0.807
+      }
+    },
+    "C1_no_f2_coalescence": {
+      "group": "phase1_frontend",
+      "description": "Disable F2 causal pulse coalescence (enable_f2_coalescence=False)",
+      "config_overrides": {
+        "enable_f2_coalescence": false
+      },
+      "hooks_applied": [],
+      "effective_shape": {
+        "bsz": 8,
+        "seq_len": 128,
+        "n_steps": 20
+      },
+      "status": "ok",
+      "learning": {
+        "loss_cap_start": 1.81878,
+        "loss_cap_end": 0.8222,
+        "loss_cap_delta": -0.99658,
+        "loss_cap_min": 0.57578,
+        "loss_cap_curve": [
+          1.81878,
+          1.57991,
+          1.50845,
+          1.49415,
+          1.52117,
+          1.35466,
+          1.04216,
+          1.2784,
+          1.08633,
+          1.38986,
+          1.14553,
+          0.7175,
+          1.05455,
+          1.00047,
+          0.61043,
+          0.80254,
+          1.06152,
+          0.903,
+          0.57578,
+          0.8222
+        ],
+        "heldout_pt_bpb": 9.9164,
+        "heldout_en_bpb": 10.9215,
+        "assoc_recall_short_acc": 0.3438,
+        "assoc_recall_long_acc": 0.0938,
+        "ooc_max_w_cos_gap": -0.035697,
+        "ooc_abstain_rate_0x00": 0.0
+      },
+      "scache_o1": {
+        "bytes_by_T": {
+          "64": 88038,
+          "256": 88038,
+          "1024": 88038
+        },
+        "delta_bytes": 0
+      },
+      "numerical_integrity": {
+        "zero_gaussian_verified": true,
+        "gaussian_calls": {
+          "randn": 0,
+          "randn_like": 0,
+          "normal": 0,
+          "tensor_normal_": 0
+        },
+        "zero_autograd_verified": true,
+        "max_norm_err_t0": 2.384e-07,
+        "max_norm_err_end": 2.384e-07,
+        "nan_inf_count": 0
+      },
+      "performance_and_sync": {
+        "s_per_step_steady": 2.46381,
+        "ms_per_step_steady": 2463.815,
+        "bytes_per_sec": 415.62,
+        "all_inclusive_bpw": 22.7247,
+        "cur_peak_mb": 30.389,
+        "drv_or_max_peak_mb": 182.653,
+        "watch_ops": [],
+        "cpu_native_linalg_ops": [],
+        "d2h_copy_count": 0,
+        "total_dispatched_ops": 162998
+      },
+      "delta_vs_A0": {
+        "loss_cap_end_diff": 0.00463,
+        "heldout_bpb_mean_diff": -0.2858,
+        "assoc_recall_long_diff": -0.0624,
+        "ooc_gap_diff": -0.009552,
+        "speedup_vs_A0_x": 0.949
+      }
+    },
+    "C4_no_flow_percept": {
+      "group": "phase1_frontend",
+      "description": "Bypass pre-bus 2-step flow_percept Cayley–Woodbury flow (identity passthrough)",
+      "config_overrides": {},
+      "hooks_applied": [
+        "C4_bypass_flow_percept"
+      ],
+      "effective_shape": {
+        "bsz": 8,
+        "seq_len": 128,
+        "n_steps": 20
+      },
+      "status": "ok",
+      "learning": {
+        "loss_cap_start": 1.81664,
+        "loss_cap_end": 0.8279,
+        "loss_cap_delta": -0.98874,
+        "loss_cap_min": 0.57942,
+        "loss_cap_curve": [
+          1.81664,
+          1.57882,
+          1.51211,
+          1.49822,
+          1.52558,
+          1.36564,
+          1.04836,
+          1.28045,
+          1.08754,
+          1.41106,
+          1.13864,
+          0.71886,
+          1.0626,
+          1.02256,
+          0.61546,
+          0.80739,
+          1.07056,
+          0.90861,
+          0.57942,
+          0.8279
+        ],
+        "heldout_pt_bpb": 10.0134,
+        "heldout_en_bpb": 11.2243,
+        "assoc_recall_short_acc": 0.3438,
+        "assoc_recall_long_acc": 0.125,
+        "ooc_max_w_cos_gap": -0.028989,
+        "ooc_abstain_rate_0x00": 0.0
+      },
+      "scache_o1": {
+        "bytes_by_T": {
+          "64": 88038,
+          "256": 88038,
+          "1024": 88038
+        },
+        "delta_bytes": 0
+      },
+      "numerical_integrity": {
+        "zero_gaussian_verified": true,
+        "gaussian_calls": {
+          "randn": 0,
+          "randn_like": 0,
+          "normal": 0,
+          "tensor_normal_": 0
+        },
+        "zero_autograd_verified": true,
+        "max_norm_err_t0": 2.384e-07,
+        "max_norm_err_end": 2.384e-07,
+        "nan_inf_count": 0
+      },
+      "performance_and_sync": {
+        "s_per_step_steady": 2.04579,
+        "ms_per_step_steady": 2045.792,
+        "bytes_per_sec": 500.54,
+        "all_inclusive_bpw": 22.7247,
+        "cur_peak_mb": 24.512,
+        "drv_or_max_peak_mb": 174.708,
+        "watch_ops": [],
+        "cpu_native_linalg_ops": [],
+        "d2h_copy_count": 0,
+        "total_dispatched_ops": 135390
+      },
+      "delta_vs_A0": {
+        "loss_cap_end_diff": 0.01033,
+        "heldout_bpb_mean_diff": -0.0859,
+        "assoc_recall_long_diff": -0.0312,
+        "ooc_gap_diff": -0.002844,
+        "speedup_vs_A0_x": 1.143
+      }
+    },
+    "D1_no_proper_time": {
+      "group": "phase2_scache",
+      "description": "Disable relativistic ProperTime SO(2) phase rotation",
+      "config_overrides": {},
+      "hooks_applied": [
+        "D1_no_proper_time_phase"
+      ],
+      "effective_shape": {
+        "bsz": 8,
+        "seq_len": 128,
+        "n_steps": 20
+      },
+      "status": "ok",
+      "learning": {
+        "loss_cap_start": 1.85296,
+        "loss_cap_end": 0.69862,
+        "loss_cap_delta": -1.15434,
+        "loss_cap_min": 0.51917,
+        "loss_cap_curve": [
+          1.85296,
+          1.62829,
+          1.47705,
+          1.40117,
+          1.41552,
+          1.28026,
+          0.91728,
+          1.22731,
+          1.00423,
+          1.26692,
+          1.03611,
+          0.63911,
+          0.91488,
+          0.82874,
+          0.53316,
+          0.70712,
+          0.94577,
+          0.75516,
+          0.51917,
+          0.69862
+        ],
+        "heldout_pt_bpb": 9.1689,
+        "heldout_en_bpb": 10.0373,
+        "assoc_recall_short_acc": 0.0938,
+        "assoc_recall_long_acc": 0.1875,
+        "ooc_max_w_cos_gap": -0.042727,
+        "ooc_abstain_rate_0x00": 0.0
+      },
+      "scache_o1": {
+        "bytes_by_T": {
+          "64": 88038,
+          "256": 88038,
+          "1024": 88038
+        },
+        "delta_bytes": 0
+      },
+      "numerical_integrity": {
+        "zero_gaussian_verified": true,
+        "gaussian_calls": {
+          "randn": 0,
+          "randn_like": 0,
+          "normal": 0,
+          "tensor_normal_": 0
+        },
+        "zero_autograd_verified": true,
+        "max_norm_err_t0": 2.384e-07,
+        "max_norm_err_end": 2.384e-07,
+        "nan_inf_count": 0
+      },
+      "performance_and_sync": {
+        "s_per_step_steady": 2.46384,
+        "ms_per_step_steady": 2463.838,
+        "bytes_per_sec": 415.61,
+        "all_inclusive_bpw": 22.7247,
+        "cur_peak_mb": 30.389,
+        "drv_or_max_peak_mb": 182.403,
+        "watch_ops": [],
+        "cpu_native_linalg_ops": [],
+        "d2h_copy_count": 0,
+        "total_dispatched_ops": 162995
+      },
+      "delta_vs_A0": {
+        "loss_cap_end_diff": -0.11895,
+        "heldout_bpb_mean_diff": -1.1017,
+        "assoc_recall_long_diff": 0.0313,
+        "ooc_gap_diff": -0.016582,
+        "speedup_vs_A0_x": 0.949
+      }
+    },
+    "D2_no_kalman_fast_wy": {
+      "group": "phase2_scache",
+      "description": "Disable Chunkwise WY W_fast scan (enable_kalman_fast=False, 1-step fallback)",
+      "config_overrides": {
+        "enable_kalman_fast": false
+      },
+      "hooks_applied": [],
+      "effective_shape": {
+        "bsz": 8,
+        "seq_len": 128,
+        "n_steps": 20
+      },
+      "status": "ok",
+      "learning": {
+        "loss_cap_start": 2.1523,
+        "loss_cap_end": 1.14051,
+        "loss_cap_delta": -1.01179,
+        "loss_cap_min": 0.95915,
+        "loss_cap_curve": [
+          2.1523,
+          2.13397,
+          1.8519,
+          1.80034,
+          1.67648,
+          1.50453,
+          1.5093,
+          1.42701,
+          1.33658,
+          1.28328,
+          1.30979,
+          1.20861,
+          1.19101,
+          1.19753,
+          1.06025,
+          1.13806,
+          1.1801,
+          1.22331,
+          0.95915,
+          1.14051
+        ],
+        "heldout_pt_bpb": 9.9943,
+        "heldout_en_bpb": 9.9853,
+        "assoc_recall_short_acc": 0.0625,
+        "assoc_recall_long_acc": 0.1875,
+        "ooc_max_w_cos_gap": -0.032463,
+        "ooc_abstain_rate_0x00": 0.0
+      },
+      "scache_o1": {
+        "bytes_by_T": {
+          "64": 88038,
+          "256": 88038,
+          "1024": 88038
+        },
+        "delta_bytes": 0
+      },
+      "numerical_integrity": {
+        "zero_gaussian_verified": true,
+        "gaussian_calls": {
+          "randn": 0,
+          "randn_like": 0,
+          "normal": 0,
+          "tensor_normal_": 0
+        },
+        "zero_autograd_verified": true,
+        "max_norm_err_t0": 2.384e-07,
+        "max_norm_err_end": 2.384e-07,
+        "nan_inf_count": 0
+      },
+      "performance_and_sync": {
+        "s_per_step_steady": 2.3727,
+        "ms_per_step_steady": 2372.705,
+        "bytes_per_sec": 431.57,
+        "all_inclusive_bpw": 22.7247,
+        "cur_peak_mb": 30.389,
+        "drv_or_max_peak_mb": 182.528,
+        "watch_ops": [],
+        "cpu_native_linalg_ops": [],
+        "d2h_copy_count": 0,
+        "total_dispatched_ops": 156723
+      },
+      "delta_vs_A0": {
+        "loss_cap_end_diff": 0.32294,
+        "heldout_bpb_mean_diff": -0.715,
+        "assoc_recall_long_diff": 0.0313,
+        "ooc_gap_diff": -0.006318,
+        "speedup_vs_A0_x": 0.985
+      }
+    },
+    "D3_no_biorth_wheel": {
+      "group": "phase2_scache",
+      "description": "Disable BiorthogonalDualWheel & Behrens–Scharf projector (biorth_slots=0)",
+      "config_overrides": {
+        "biorth_slots": 0,
+        "biorth_buckets": 1
+      },
+      "hooks_applied": [],
+      "effective_shape": {
+        "bsz": 8,
+        "seq_len": 128,
+        "n_steps": 20
+      },
+      "status": "ok",
+      "learning": {
+        "loss_cap_start": 1.82733,
+        "loss_cap_end": 0.85889,
+        "loss_cap_delta": -0.96844,
+        "loss_cap_min": 0.62829,
+        "loss_cap_curve": [
+          1.82733,
+          1.5824,
+          1.52578,
+          1.52349,
+          1.54431,
+          1.39236,
+          1.11991,
+          1.3199,
+          1.13546,
+          1.44262,
+          1.21006,
+          0.78105,
+          1.09756,
+          1.06727,
+          0.67483,
+          0.88356,
+          1.09879,
+          0.9619,
+          0.62829,
+          0.85889
+        ],
+        "heldout_pt_bpb": 10.341,
+        "heldout_en_bpb": 11.3596,
+        "assoc_recall_short_acc": 0.375,
+        "assoc_recall_long_acc": 0.125,
+        "ooc_max_w_cos_gap": -0.020789,
+        "ooc_abstain_rate_0x00": 0.0
+      },
+      "scache_o1": {
+        "bytes_by_T": {
+          "64": 54982,
+          "256": 54982,
+          "1024": 54982
+        },
+        "delta_bytes": 0
+      },
+      "numerical_integrity": {
+        "zero_gaussian_verified": true,
+        "gaussian_calls": {
+          "randn": 0,
+          "randn_like": 0,
+          "normal": 0,
+          "tensor_normal_": 0
+        },
+        "zero_autograd_verified": true,
+        "max_norm_err_t0": 1.192e-07,
+        "max_norm_err_end": 2.384e-07,
+        "nan_inf_count": 0
+      },
+      "performance_and_sync": {
+        "s_per_step_steady": 2.23454,
+        "ms_per_step_steady": 2234.543,
+        "bytes_per_sec": 458.26,
+        "all_inclusive_bpw": 22.6733,
+        "cur_peak_mb": 30.381,
+        "drv_or_max_peak_mb": 182.266,
+        "watch_ops": [],
+        "cpu_native_linalg_ops": [],
+        "d2h_copy_count": 0,
+        "total_dispatched_ops": 145727
+      },
+      "delta_vs_A0": {
+        "loss_cap_end_diff": 0.04132,
+        "heldout_bpb_mean_diff": 0.1455,
+        "assoc_recall_long_diff": -0.0312,
+        "ooc_gap_diff": 0.005356,
+        "speedup_vs_A0_x": 1.046
+      }
+    },
+    "E2_s1_only_no_s2": {
+      "group": "phase3_depth_cycles",
+      "description": "Disable S2 deliberation (S1 depth K=1 always)",
+      "config_overrides": {
+        "s1_steps": 1,
+        "s2_steps": 1,
+        "enable_post_bus_s2_escalation": false,
+        "scout_g0_theta": 0.0
+      },
+      "hooks_applied": [],
+      "effective_shape": {
+        "bsz": 8,
+        "seq_len": 128,
+        "n_steps": 20
+      },
+      "status": "ok",
+      "learning": {
+        "loss_cap_start": 1.81677,
+        "loss_cap_end": 0.81386,
+        "loss_cap_delta": -1.00291,
+        "loss_cap_min": 0.57664,
+        "loss_cap_curve": [
+          1.81677,
+          1.57919,
+          1.51124,
+          1.49168,
+          1.52213,
+          1.36061,
+          1.04873,
+          1.2858,
+          1.10192,
+          1.40395,
+          1.14562,
+          0.71169,
+          1.05353,
+          1.00964,
+          0.60011,
+          0.80172,
+          1.06409,
+          0.89513,
+          0.57664,
+          0.81386
+        ],
+        "heldout_pt_bpb": 9.8321,
+        "heldout_en_bpb": 10.999,
+        "assoc_recall_short_acc": 0.375,
+        "assoc_recall_long_acc": 0.125,
+        "ooc_max_w_cos_gap": -0.023421,
+        "ooc_abstain_rate_0x00": 0.0
+      },
+      "scache_o1": {
+        "bytes_by_T": {
+          "64": 88038,
+          "256": 88038,
+          "1024": 88038
+        },
+        "delta_bytes": 0
+      },
+      "numerical_integrity": {
+        "zero_gaussian_verified": true,
+        "gaussian_calls": {
+          "randn": 0,
+          "randn_like": 0,
+          "normal": 0,
+          "tensor_normal_": 0
+        },
+        "zero_autograd_verified": true,
+        "max_norm_err_t0": 2.384e-07,
+        "max_norm_err_end": 2.384e-07,
+        "nan_inf_count": 0
+      },
+      "performance_and_sync": {
+        "s_per_step_steady": 2.17497,
+        "ms_per_step_steady": 2174.971,
+        "bytes_per_sec": 470.81,
+        "all_inclusive_bpw": 22.7247,
+        "cur_peak_mb": 30.389,
+        "drv_or_max_peak_mb": 177.138,
+        "watch_ops": [],
+        "cpu_native_linalg_ops": [],
+        "d2h_copy_count": 0,
+        "total_dispatched_ops": 144007
+      },
+      "delta_vs_A0": {
+        "loss_cap_end_diff": -0.00371,
+        "heldout_bpb_mean_diff": -0.2892,
+        "assoc_recall_long_diff": -0.0312,
+        "ooc_gap_diff": 0.002724,
+        "speedup_vs_A0_x": 1.075
+      }
+    },
+    "E4_no_cycle_mixers": {
+      "group": "phase3_depth_cycles",
+      "description": "Disable ReversibleBlockCayleyHarmonicMixer in all macro-cycles",
+      "config_overrides": {
+        "enable_reversible_harmonic_mixer": false
+      },
+      "hooks_applied": [],
+      "effective_shape": {
+        "bsz": 8,
+        "seq_len": 128,
+        "n_steps": 20
+      },
+      "status": "ok",
+      "learning": {
+        "loss_cap_start": 1.82684,
+        "loss_cap_end": 0.82395,
+        "loss_cap_delta": -1.00289,
+        "loss_cap_min": 0.603,
+        "loss_cap_curve": [
+          1.82684,
+          1.58994,
+          1.51765,
+          1.50646,
+          1.53751,
+          1.36414,
+          1.07657,
+          1.30004,
+          1.09609,
+          1.39822,
+          1.16611,
+          0.74772,
+          1.06741,
+          1.012,
+          0.63659,
+          0.82871,
+          1.08849,
+          0.90865,
+          0.603,
+          0.82395
+        ],
+        "heldout_pt_bpb": 10.195,
+        "heldout_en_bpb": 11.0647,
+        "assoc_recall_short_acc": 0.3438,
+        "assoc_recall_long_acc": 0.0938,
+        "ooc_max_w_cos_gap": -0.026453,
+        "ooc_abstain_rate_0x00": 0.0
+      },
+      "scache_o1": {
+        "bytes_by_T": {
+          "64": 88038,
+          "256": 88038,
+          "1024": 88038
+        },
+        "delta_bytes": 0
+      },
+      "numerical_integrity": {
+        "zero_gaussian_verified": true,
+        "gaussian_calls": {
+          "randn": 0,
+          "randn_like": 0,
+          "normal": 0,
+          "tensor_normal_": 0
+        },
+        "zero_autograd_verified": true,
+        "max_norm_err_t0": 1.192e-07,
+        "max_norm_err_end": 1.192e-07,
+        "nan_inf_count": 0
+      },
+      "performance_and_sync": {
+        "s_per_step_steady": 1.95631,
+        "ms_per_step_steady": 1956.313,
+        "bytes_per_sec": 523.43,
+        "all_inclusive_bpw": 27.3444,
+        "cur_peak_mb": 29.017,
+        "drv_or_max_peak_mb": 174.534,
+        "watch_ops": [],
+        "cpu_native_linalg_ops": [],
+        "d2h_copy_count": 0,
+        "total_dispatched_ops": 130315
+      },
+      "delta_vs_A0": {
+        "loss_cap_end_diff": 0.00638,
+        "heldout_bpb_mean_diff": -0.0749,
+        "assoc_recall_long_diff": -0.0624,
+        "ooc_gap_diff": -0.000308,
+        "speedup_vs_A0_x": 1.195
+      }
+    },
+    "E5_single_macro_cycle": {
+      "group": "phase3_depth_cycles",
+      "description": "Single macro-cycle (num_macro_cycles=1, enable_multihop_buses=False)",
+      "config_overrides": {
+        "num_macro_cycles": 1,
+        "enable_multihop_buses": false
+      },
+      "hooks_applied": [],
+      "effective_shape": {
+        "bsz": 8,
+        "seq_len": 128,
+        "n_steps": 20
+      },
+      "status": "ok",
+      "learning": {
+        "loss_cap_start": 1.742,
+        "loss_cap_end": 0.77591,
+        "loss_cap_delta": -0.96609,
+        "loss_cap_min": 0.54548,
+        "loss_cap_curve": [
+          1.742,
+          1.49525,
+          1.43579,
+          1.2975,
+          1.33901,
+          1.2728,
+          0.96468,
+          1.24725,
+          1.05811,
+          1.36892,
+          1.06656,
+          0.66382,
+          0.90386,
+          0.87692,
+          0.59065,
+          0.79745,
+          0.9893,
+          0.81402,
+          0.54548,
+          0.77591
+        ],
+        "heldout_pt_bpb": 9.2902,
+        "heldout_en_bpb": 9.9054,
+        "assoc_recall_short_acc": 0.625,
+        "assoc_recall_long_acc": 0.5,
+        "ooc_max_w_cos_gap": -0.034519,
+        "ooc_abstain_rate_0x00": 0.0
+      },
+      "scache_o1": {
+        "bytes_by_T": {
+          "64": 44019,
+          "256": 44019,
+          "1024": 44019
+        },
+        "delta_bytes": 0
+      },
+      "numerical_integrity": {
+        "zero_gaussian_verified": true,
+        "gaussian_calls": {
+          "randn": 0,
+          "randn_like": 0,
+          "normal": 0,
+          "tensor_normal_": 0
+        },
+        "zero_autograd_verified": true,
+        "max_norm_err_t0": 1.192e-07,
+        "max_norm_err_end": 1.788e-07,
+        "nan_inf_count": 0
+      },
+      "performance_and_sync": {
+        "s_per_step_steady": 1.51107,
+        "ms_per_step_steady": 1511.071,
+        "bytes_per_sec": 677.67,
+        "all_inclusive_bpw": 27.2896,
+        "cur_peak_mb": 23.338,
+        "drv_or_max_peak_mb": 173.253,
+        "watch_ops": [],
+        "cpu_native_linalg_ops": [],
+        "d2h_copy_count": 0,
+        "total_dispatched_ops": 99763
+      },
+      "delta_vs_A0": {
+        "loss_cap_end_diff": -0.04166,
+        "heldout_bpb_mean_diff": -1.107,
+        "assoc_recall_long_diff": 0.3438,
+        "ooc_gap_diff": -0.008374,
+        "speedup_vs_A0_x": 1.547
+      }
+    },
+    "F2_simple_riemannian_no_halley_ns": {
+      "group": "phase5_optimizer",
+      "description": "Pure Riemannian tangent + momentum + exp_retract without Block-64 Halley whitening or Newton–Schulz",
+      "config_overrides": {},
+      "hooks_applied": [
+        "F2_no_halley_whitening_no_ns"
+      ],
+      "effective_shape": {
+        "bsz": 8,
+        "seq_len": 128,
+        "n_steps": 20
+      },
+      "status": "ok",
+      "learning": {
+        "loss_cap_start": 1.90489,
+        "loss_cap_end": 0.82679,
+        "loss_cap_delta": -1.0781,
+        "loss_cap_min": 0.62778,
+        "loss_cap_curve": [
+          1.90489,
+          1.63295,
+          1.56022,
+          1.44732,
+          1.49418,
+          1.31853,
+          1.042,
+          1.27989,
+          1.09224,
+          1.38905,
+          1.10501,
+          0.77068,
+          1.13825,
+          0.98701,
+          0.62778,
+          0.81696,
+          1.08499,
+          0.91142,
+          0.62801,
+          0.82679
+        ],
+        "heldout_pt_bpb": 10.052,
+        "heldout_en_bpb": 10.8186,
+        "assoc_recall_short_acc": 0.5312,
+        "assoc_recall_long_acc": 0.125,
+        "ooc_max_w_cos_gap": -0.026581,
+        "ooc_abstain_rate_0x00": 0.0
+      },
+      "scache_o1": {
+        "bytes_by_T": {
+          "64": 88038,
+          "256": 88038,
+          "1024": 88038
+        },
+        "delta_bytes": 0
+      },
+      "numerical_integrity": {
+        "zero_gaussian_verified": true,
+        "gaussian_calls": {
+          "randn": 0,
+          "randn_like": 0,
+          "normal": 0,
+          "tensor_normal_": 0
+        },
+        "zero_autograd_verified": true,
+        "max_norm_err_t0": 2.384e-07,
+        "max_norm_err_end": 2.384e-07,
+        "nan_inf_count": 0
+      },
+      "performance_and_sync": {
+        "s_per_step_steady": 34.79923,
+        "ms_per_step_steady": 34799.232,
+        "bytes_per_sec": 29.43,
+        "all_inclusive_bpw": 79.4992,
+        "cur_peak_mb": 40.39,
+        "drv_or_max_peak_mb": 196.703,
+        "watch_ops": [],
+        "cpu_native_linalg_ops": [],
+        "d2h_copy_count": 0,
+        "total_dispatched_ops": 106169
+      },
+      "delta_vs_A0": {
+        "loss_cap_end_diff": 0.00922,
+        "heldout_bpb_mean_diff": -0.2695,
+        "assoc_recall_long_diff": -0.0312,
+        "ooc_gap_diff": -0.000436,
+        "speedup_vs_A0_x": 0.067
+      }
+    },
+    "G1_no_spectral_init": {
+      "group": "phase0_aux_losses",
+      "description": "Skip spectral_init_v10 PPMI-1.5 seeding (pure deterministic harmonic frame from T=0)",
+      "config_overrides": {},
+      "hooks_applied": [],
+      "effective_shape": {
+        "bsz": 8,
+        "seq_len": 128,
+        "n_steps": 20
+      },
+      "status": "ok",
+      "learning": {
+        "loss_cap_start": 1.73768,
+        "loss_cap_end": 0.91474,
+        "loss_cap_delta": -0.82294,
+        "loss_cap_min": 0.627,
+        "loss_cap_curve": [
+          1.73768,
+          1.52995,
+          1.58218,
+          1.53533,
+          1.48089,
+          1.39902,
+          1.02707,
+          1.36929,
+          1.20783,
+          1.50958,
+          1.1746,
+          0.76315,
+          1.08183,
+          0.90929,
+          0.64762,
+          0.82251,
+          1.06551,
+          0.93514,
+          0.627,
+          0.91474
+        ],
+        "heldout_pt_bpb": 10.7557,
+        "heldout_en_bpb": 12.051,
+        "assoc_recall_short_acc": 0.7812,
+        "assoc_recall_long_acc": 0.375,
+        "ooc_max_w_cos_gap": -0.109517,
+        "ooc_abstain_rate_0x00": 0.0
+      },
+      "scache_o1": {
+        "bytes_by_T": {
+          "64": 88038,
+          "256": 88038,
+          "1024": 88038
+        },
+        "delta_bytes": 0
+      },
+      "numerical_integrity": {
+        "zero_gaussian_verified": true,
+        "gaussian_calls": {
+          "randn": 0,
+          "randn_like": 0,
+          "normal": 0,
+          "tensor_normal_": 0
+        },
+        "zero_autograd_verified": true,
+        "max_norm_err_t0": 2.384e-07,
+        "max_norm_err_end": 2.384e-07,
+        "nan_inf_count": 0
+      },
+      "performance_and_sync": {
+        "s_per_step_steady": 2.47159,
+        "ms_per_step_steady": 2471.594,
+        "bytes_per_sec": 414.31,
+        "all_inclusive_bpw": 22.7247,
+        "cur_peak_mb": 29.59,
+        "drv_or_max_peak_mb": 181.854,
+        "watch_ops": [],
+        "cpu_native_linalg_ops": [],
+        "d2h_copy_count": 0,
+        "total_dispatched_ops": 163177
+      },
+      "delta_vs_A0": {
+        "loss_cap_end_diff": 0.09717,
+        "heldout_bpb_mean_diff": 0.6986,
+        "assoc_recall_long_diff": 0.2188,
+        "ooc_gap_diff": -0.083372,
+        "speedup_vs_A0_x": 0.946
+      }
+    },
+    "H1_lean_core_candidate": {
+      "group": "core_candidate",
+      "description": "Minimal Core Candidate (1 cycle, no mixers/flow_percept/biorth/ring/Golden/BS/Tri-Compass/GJ+Juiz/AntiLoop, keeps E8+Ternary+W_fast+Cayley+Tsallis1.5+OOC)",
+      "config_overrides": {
+        "num_macro_cycles": 1,
+        "enable_multihop_buses": false,
+        "enable_reversible_harmonic_mixer": false,
+        "biorth_slots": 0,
+        "biorth_buckets": 1,
+        "ring_len": 0,
+        "golden_k_lang": 0,
+        "enable_kalman_fast": true,
+        "enable_f2_coalescence": true,
+        "s1_steps": 1,
+        "s2_steps": 2,
+        "enable_post_bus_s2_escalation": true,
+        "scout_g0_theta": 0.18,
+        "num_scars": 8,
+        "plasticity_vernier_bits": 4,
+        "plasticity_fast_scar_rank": 0,
+        "in_cone_support_weight": 0.25,
+        "antiloop_weight": 0.0,
+        "vacuum_kappa": 0.18
+      },
+      "hooks_applied": [
+        "C4_bypass_flow_percept",
+        "D7_no_tri_compass",
+        "G2_no_ghost_jump_juiz"
+      ],
+      "effective_shape": {
+        "bsz": 8,
+        "seq_len": 128,
+        "n_steps": 20
+      },
+      "status": "ok",
+      "learning": {
+        "loss_cap_start": 1.74278,
+        "loss_cap_end": 0.82992,
+        "loss_cap_delta": -0.91286,
+        "loss_cap_min": 0.60082,
+        "loss_cap_curve": [
+          1.74278,
+          1.4875,
+          1.50376,
+          1.34261,
+          1.36408,
+          1.34739,
+          1.06409,
+          1.30319,
+          1.11085,
+          1.4011,
+          1.14699,
+          0.7348,
+          0.93813,
+          0.92519,
+          0.64043,
+          0.87948,
+          1.06755,
+          0.88696,
+          0.60082,
+          0.82992
+        ],
+        "heldout_pt_bpb": 9.4438,
+        "heldout_en_bpb": 10.0909,
+        "assoc_recall_short_acc": 0.4688,
+        "assoc_recall_long_acc": 0.1875,
+        "ooc_max_w_cos_gap": -0.030974,
+        "ooc_abstain_rate_0x00": 0.0
+      },
+      "scache_o1": {
+        "bytes_by_T": {
+          "64": 19283,
+          "256": 19283,
+          "1024": 19283
+        },
+        "delta_bytes": 0
+      },
+      "numerical_integrity": {
+        "zero_gaussian_verified": true,
+        "gaussian_calls": {
+          "randn": 0,
+          "randn_like": 0,
+          "normal": 0,
+          "tensor_normal_": 0
+        },
+        "zero_autograd_verified": true,
+        "max_norm_err_t0": 1.192e-07,
+        "max_norm_err_end": 1.192e-07,
+        "nan_inf_count": 0
+      },
+      "performance_and_sync": {
+        "s_per_step_steady": 0.66061,
+        "ms_per_step_steady": 660.611,
+        "bytes_per_sec": 1550.08,
+        "all_inclusive_bpw": 31.6925,
+        "cur_peak_mb": 16.558,
+        "drv_or_max_peak_mb": 145.995,
+        "watch_ops": [],
+        "cpu_native_linalg_ops": [],
+        "d2h_copy_count": 0,
+        "total_dispatched_ops": 43553
+      },
+      "delta_vs_A0": {
+        "loss_cap_end_diff": 0.01235,
+        "heldout_bpb_mean_diff": -0.9374,
+        "assoc_recall_long_diff": 0.0313,
+        "ooc_gap_diff": -0.004829,
+        "speedup_vs_A0_x": 3.539
+      }
+    }
+  },
+  "synthesis": {
+    "essential": [
+      "B1_no_e8_continuous_float",
+      "B2_crystal_only",
+      "B4_no_ternary_scars",
+      "B5_no_symplectic_scars",
+      "C1_no_f2_coalescence",
+      "C4_no_flow_percept",
+      "D2_no_kalman_fast_wy",
+      "D3_no_biorth_wheel",
+      "E2_s1_only_no_s2",
+      "E4_no_cycle_mixers",
+      "F2_simple_riemannian_no_halley_ns",
+      "G1_no_spectral_init"
+    ],
+    "replaceable": [
+      "B6_mos_top1",
+      "D1_no_proper_time"
+    ],
+    "redundant": [
+      "E5_single_macro_cycle"
+    ],
+    "gate_checks": {
+      "all_arms_zero_watch_ops": true,
+      "all_arms_zero_d2h_in_hot_path": true,
+      "all_arms_scache_delta_bytes_zero": true,
+      "all_arms_zero_gaussian": true,
+      "all_arms_zero_autograd": true,
+      "all_arms_zero_nan_inf": true
+    }
+  }
+}

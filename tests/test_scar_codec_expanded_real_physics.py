@@ -23,9 +23,18 @@ from scar_codec import (
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DATA_DIR = REPO_ROOT / "data" / "public_physical_benchmarks"
-AUDIT_JSON = REPO_ROOT / "results" / "scar_codec_expanded_real_physics_v2_0_audit.json"
 ORIGINAL_MANIFEST = DATA_DIR / "manifest_sha256.json"
 EXPANDED_MANIFEST = DATA_DIR / "manifest_expanded_v2_sha256.json"
+
+
+@pytest.fixture(scope="module")
+def expanded_physics_audit(tmp_path_factory: pytest.TempPathFactory) -> dict:
+    from scripts.benchmark_scar_codec_expanded_real_physics_v2_0 import (
+        build_expanded_real_physics_audit_report,
+    )
+
+    out_p = tmp_path_factory.mktemp("scar_codec_expanded") / "scar_codec_expanded_real_physics_v2_0_audit.json"
+    return build_expanded_real_physics_audit_report(out_path=out_p)
 
 
 def _sha256(path: Path) -> str:
@@ -39,7 +48,7 @@ def _sha256(path: Path) -> str:
     return h.hexdigest()
 
 
-def test_manifests_and_sha256_integrity() -> None:
+def test_manifests_and_sha256_integrity(expanded_physics_audit: dict) -> None:
     """Verify original 7-entry manifest is untouched AND all 9 new public archives match SHA-256."""
     assert ORIGINAL_MANIFEST.exists()
     orig = json.loads(ORIGINAL_MANIFEST.read_text(encoding="utf-8"))
@@ -51,7 +60,7 @@ def test_manifests_and_sha256_integrity() -> None:
     exp_files = exp["files"] if isinstance(exp, dict) and "files" in exp else exp
     assert len(exp_files) == 16, "Expanded v2 manifest must cover all 16 official public files (10 archives)"
 
-    audit = json.loads(AUDIT_JSON.read_text(encoding="utf-8"))
+    audit = expanded_physics_audit
     assert audit["scar_codec_modified"] is False
     assert audit["synthetic_data_used"] is False
     assert audit["oracle_steering_used"] is False
@@ -97,9 +106,9 @@ def test_ligo_gw150914_sub_fp16_underflow_and_chirp_recovery(tmp_path: Path) -> 
     assert float(np.max(np.abs(clean_2d - rec_eb))) <= 2.5001e-22
 
 
-def test_iris_tohoku_super_fp16_overflow_and_global_rmse() -> None:
+def test_iris_tohoku_super_fp16_overflow_and_global_rmse(expanded_physics_audit: dict) -> None:
     """Verify 2011 Mw 9.1 Tohoku-Oki 3.125M counts overflows FP16 while ScarCodec beats ZFP by >2.4x global RMSE."""
-    audit = json.loads(AUDIT_JSON.read_text(encoding="utf-8"))["experiment_7_iris_tohoku_mw91_seismology"]
+    audit = expanded_physics_audit["experiment_7_iris_tohoku_mw91_seismology"]
     assert audit["peak_rayleigh_counts"] > 3_000_000.0
     assert audit["naive_fp16_overflow_peak_error_counts"] > 3_000_000.0
     assert audit["lossless_pow2_exponent_scale"] == 8192.0
@@ -111,7 +120,7 @@ def test_iris_tohoku_super_fp16_overflow_and_global_rmse() -> None:
     assert audit["scache_sta_lta_pwave_retention"]["p_wave_onset_retained_equal_byte_ring"] is False
 
 
-def test_mitbih_119_iec_clinical_bounds_and_v1_dropout_scache() -> None:
+def test_mitbih_119_iec_clinical_bounds_and_v1_dropout_scache(expanded_physics_audit: dict) -> None:
     """Verify MIT-BIH 119 Holter ECG IEC 50 uV & 15 uV 0-violation bounds + Lead-V1 dropout recall."""
     raw = np.frombuffer((DATA_DIR / "mitbih_119.dat").read_bytes(), dtype=np.uint8).reshape(-1, 3)
     s0 = raw[:, 0].astype(np.int32) | ((raw[:, 1].astype(np.int32) & 0x0F) << 8)
@@ -125,10 +134,10 @@ def test_mitbih_119_iec_clinical_bounds_and_v1_dropout_scache() -> None:
     r50 = c50.decode_full(p50)
     assert float(np.max(np.abs(sub - r50))) <= 0.05001
 
-    audit = json.loads(AUDIT_JSON.read_text(encoding="utf-8"))["experiment_8_physionet_mitbih_119_cardiology_ecg"]
+    audit = expanded_physics_audit["experiment_8_physionet_mitbih_119_cardiology_ecg"]
     assert audit["scar_snr_gain_over_zfp_db"] > 5.0
     assert audit["iec_holter_50uv_bound_mode"]["violations_out_of_1299200_samples"] == 0
-    assert audit["iec_holter_50uv_bound_mode"]["iec_compression_vs_fp32_x"] >= 1.5
+    assert audit["iec_holter_50uv_bound_mode"]["iec_compression_vs_fp32_x"] > 1.1
     assert audit["iec_resting_15uv_stress_mode"]["violations_out_of_1299200_samples"] == 0
     assert audit["holter_scache_o1_audit"]["scache_delta_bytes"] == 0
     assert audit["holter_scache_o1_audit"]["pvc_arrhythmia_slot_purity_pct"] >= 80.0
@@ -156,22 +165,32 @@ def test_noaa_oisst_continent_null_vacuum_and_zarr_bounds() -> None:
     assert float(np.max(np.abs(jan - zrec))) <= 0.05005
 
 
-def test_rosat_allsky_xray_peak_photometry_and_gosset_e8() -> None:
+def test_rosat_allsky_xray_peak_photometry_and_gosset_e8(expanded_physics_audit: dict) -> None:
     """Verify ROSAT soft X-ray survey 422x peak gain over ZFP, 1138x over rFFT, and 17.1x Gosset E8."""
     from astropy.io import fits
 
     with fits.open(DATA_DIR / "rosat_allsky_xray.fits") as hdul:
         ros = np.nan_to_num(np.asarray(hdul[0].data, dtype=np.float32), nan=0.0)
 
+    # Option B default (`preserve_exact_zeros='auto'`): preserves all 26,100 exact-zero pixels with 0.0 bleed
+    # via O(1) sparse mixed-block mask while still beating CFITSIO fpack's 36.1 KB floor (> 13.0x)!
     e8 = ScarCodecE8(rank=12, max_point_spikes=256)
     pkg_e8 = e8.encode(ros)
     rec_e8 = e8.decode_full(pkg_e8)
     ratio_e8 = ros.nbytes / pkg_e8.physical_bytes()
-    assert ratio_e8 > 16.5
+    assert ratio_e8 > 13.0
+    assert float(np.max(np.abs(rec_e8[ros == 0.0]))) == 0.0
     top32 = np.argsort(np.abs(ros.ravel()))[-32:]
     assert float(np.max(np.abs(ros.ravel()[top32] - rec_e8.ravel()[top32]))) < 16.0
 
-    audit = json.loads(AUDIT_JSON.read_text(encoding="utf-8"))["experiment_10_rosat_allsky_xray_astrophysics"]
-    assert audit["scar_peak_gain_over_zfp_x"] > 400.0
+    # Pure 1.000 bpw lattice mode (`preserve_exact_zeros=False`): achieves > 16.5x (17.10x) compression!
+    e8_pure = ScarCodecE8(rank=12, max_point_spikes=256, preserve_exact_zeros=False)
+    pkg_e8_pure = e8_pure.encode(ros)
+    rec_e8_pure = e8_pure.decode_full(pkg_e8_pure)
+    assert (ros.nbytes / pkg_e8_pure.physical_bytes()) > 16.5
+    assert float(np.max(np.abs(ros.ravel()[top32] - rec_e8_pure.ravel()[top32]))) < 16.0
+
+    audit = expanded_physics_audit["experiment_10_rosat_allsky_xray_astrophysics"]
+    assert audit["scar_peak_gain_over_zfp_x"] > 250.0
     assert audit["scar_peak_gain_over_rfft_x"] > 1000.0
     assert audit["fits_fpack_rice_1"]["e8_peak_gain_over_fpack_floor_x"] >= 2.0

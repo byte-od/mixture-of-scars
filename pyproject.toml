@@ -4,8 +4,8 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "mixture-of-scars"
-version = "6.0.0"
-description = "Scar Architecture Ecosystem (v6.0 / ScarField v7.0): ScarNativeLM v6.0, PointScarFlow 3D, ScarField v7.0 (1.000 bpw E8 Post-Transformer), Mixture of Scars (MoS up to 72.71B), SCache O(1) & ScarCodec v6.0 (Zero-PyTorch C/SIMD + Zarr + E8 + 3D)"
+version = "6.5.0"
+description = "Scar Architecture Ecosystem (v6.5 / ScarField v11.2): ScarField Harmonic Post-Backprop Post-Transformer (1.000 bpw Gosset E8, Cayley Symplectic, SCache O(1), ByteShock), PointScarFlow 3D Geometry, Chunkwise WY & ScarCodec v6.5 (Zero-PyTorch C99/SIMD + Zarr + E8 + 3D)"
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
@@ -13,16 +13,15 @@ authors = [
     { name = "Julio Cesar Reis Filho" }
 ]
 keywords = [
-    "llm",
-    "kv-cache",
-    "mixture-of-experts",
-    "moe",
+    "scarfield",
+    "scache",
     "mixture-of-scars",
-    "transformers",
+    "scar-codec",
+    "gosset-e8",
     "fast-weights",
-    "hebbian-learning",
+    "post-backprop",
     "pytorch",
-    "huggingface"
+    "zero-gaussian"
 ]
 classifiers = [
     "Development Status :: 4 - Beta",
@@ -35,30 +34,17 @@ classifiers = [
     "Topic :: Scientific/Engineering :: Artificial Intelligence",
 ]
 dependencies = [
-    "torch>=2.0.0",
+    "torch>=2.4.0",
     "numpy>=1.22.0",
-    "safetensors>=0.4.0",
-    "transformers>=4.45.0",
 ]
 
 [project.scripts]
-mos-run = "scar_cache.cli_72b:main"
-mos-transcode-sub2bit = "scar_cache.sub2bit_mos:main_cli"
-mos-graft = "scar_cache.scar_grafting:main_cli"
-mos-store = "scar_cache.cli_scar_store:main"
-mos-rebasin = "scar_cache.sinkhorn_rebasin:main_cli"
-mos-webgpu = "scar_cache.webgpu_engine:main_cli"
+scar-codec = "scar_codec.cli:main_cli"
 mos-scar-codec = "scar_codec.cli:main_cli"
-mos-scar-native = "scar_native.cli:main_cli"
 
 [project.optional-dependencies]
 dev = [
     "pytest>=7.0.0",
-    "transformers>=5.0.0",
-    "wgpu>=0.18.0",
-]
-webgpu = [
-    "wgpu>=0.18.0",
 ]
 physics-bench = [
     "blosc2>=4.15.0 ; python_full_version >= '3.11'",
@@ -73,13 +59,20 @@ where = ["."]
 include = ["scar_cache*", "mixture_of_scars*", "scar_codec*", "scar_native*", "scar_field*"]
 
 [tool.setuptools.package-data]
-scar_cache = ["webgpu/*.wgsl", "webgpu/app/*"]
-scar_codec = ["c_kernels.c", "pyproject.standalone.toml"]
-scar_native = ["*.wgsl"]
+scar_codec = ["c_kernels.c", "README.md", "pyproject.standalone.toml"]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
 testpaths = ["tests"]
+markers = [
+    "tier1: Isolated feature verification tests (E2E)",
+    "tier2: Boundary and IEEE-754 corner-case tests (E2E)",
+    "tier3: Integrated pipeline tests (E2E)",
+    "tier4: Full-system lifecycle, Zero-Gaussian, and boundary gates (E2E)",
+    "tier5: Post-M4 white-box coverage and regression tests (E2E)",
+    "mps: Requires Apple Metal MPS (mps:0)",
+    "static_ast: Static AST architecture & Zero-Sync audit",
+]
 
 [dependency-groups]
 dev = [

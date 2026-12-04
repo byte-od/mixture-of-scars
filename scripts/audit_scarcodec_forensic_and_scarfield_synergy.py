@@ -37,11 +37,29 @@ from scar_codec import (
     build_canonical_e8_lut256_np,
     save_scar_file,
 )
+def _build_harmonic_standard_tensor(
+    shape: tuple[int, ...],
+    seed: int = 20261116,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    n = int(np.prod(shape))
+    idx = torch.arange(n, dtype=torch.float64)
+    phi = (1.0 + math.sqrt(5.0)) * 0.5
+    s0 = float(seed % 9973) * 0.137
+    raw = (
+        torch.cos((idx + 1.0) * (2.0 * math.pi * phi) + s0)
+        + 0.5 * torch.sin((idx + 1.0) * (2.0 * math.pi * (phi - 1.0)) + s0 * 1.7)
+        + 0.25 * torch.cos((idx + 1.0) * (math.pi / math.sqrt(2.0)) - s0 * 0.9)
+    )
+    raw = raw - raw.mean()
+    raw = raw / raw.std(unbiased=False).clamp(min=1e-8)
+    return raw.reshape(shape).to(dtype=dtype)
 from scar_field import (
     E8SphericalLinear,
     ScarFieldConfig,
     ScarFieldEngine,
     build_canonical_e8_lut256,
+    build_harmonic_unit_frame,
     project_rows_to_unit_sphere,
 )
 from scripts.benchmark_scar_codec_public_datasets_v1_0 import (
@@ -60,7 +78,7 @@ def main() -> None:
     # PART 1: Forensic Audit of `ScarCodec v6.0`
     # ------------------------------------------------------------------
     rng = np.random.default_rng(20261116)
-    base = rng.standard_normal((128, 256), dtype=np.float32) * 0.4
+    base = _build_harmonic_standard_tensor((128, 256), seed=20261116, dtype=torch.float32).numpy() * 0.4
     base[:16, :] = 0.0
     base[64, 100] = 220.0
 
@@ -108,7 +126,7 @@ def main() -> None:
     # Benchmark largest `E8SphericalLinear` in A100 `ScarField v7.0` (`in=832` padded to `832`, `out=640`)
     torch.manual_seed(202607)
     op = E8SphericalLinear(in_features=704, out_features=640, scar_rank=16)
-    x_step = project_rows_to_unit_sphere(torch.randn(1, 704))
+    x_step = build_harmonic_unit_frame(1, 704, phase_seed=202607)
 
     # Warmup & time: (A) QAT `E8SphericalLinear.forward`, (B) PyTorch Unpack `PackedE8`, (C) `scar_codec` C99/SIMD
     for _ in range(15):
@@ -278,7 +296,8 @@ def main() -> None:
         },
     }
 
-    out_path = SC_ROOT / "results" / "scar_codec_forensic_and_synergy_audit.json"
+    out_path = Path("/tmp/scar_outputs/scar_codec_forensic_and_synergy_audit.json")
+    out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
 

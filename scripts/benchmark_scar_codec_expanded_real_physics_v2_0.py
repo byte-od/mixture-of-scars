@@ -57,7 +57,7 @@ from scar_codec import (
 )
 
 DATA_DIR = REPO_ROOT / "data" / "public_physical_benchmarks"
-RESULTS_JSON = REPO_ROOT / "results" / "scar_codec_expanded_real_physics_v2_0_audit.json"
+RESULTS_JSON = Path("/tmp/scar_outputs/scar_codec_expanded_real_physics_v2_0_audit.json")
 PORTFOLIO_SLICES_JSON = REPO_ROOT.parent / "portfolio" / "src" / "data" / "realPhysicalSlices.json"
 
 NEW_PUBLIC_SOURCES: List[Dict[str, str]] = [
@@ -937,26 +937,13 @@ def run_rosat_xray_allsky_audit() -> Tuple[Dict[str, Any], Dict[str, Any]]:
     return report, slice_export
 
 
-def main() -> None:
-    print("=" * 88)
-    print(f"SCARCODEC v{__version__} — EXPANDED 10-ARCHIVE / 8-SCIENCE REAL-DATA FORENSIC AUDIT")
-    print("=" * 88)
-
+def build_expanded_real_physics_audit_report(out_path: Path | None = None) -> Dict[str, Any]:
     prov_new = ensure_downloaded_and_manifest()
     ligo_rep, ligo_sl = run_ligo_gw150914_audit()
-    print(f"[6/10 LIGO GW150914] Naive FP16 nonzeros={ligo_rep['naive_fp16_nonzero_samples_out_of_131072']} | Scar VQ4 {ligo_rep['scar_vq4_compression_x']}x (chirp cos={ligo_rep['scar_vq4_whitened_merger_chirp_cosine']}) | SCache merger={ligo_rep['scache_dual_detector_coincidence']['gw150914_merger_captured_by_scache']} vs Ring={ligo_rep['scache_dual_detector_coincidence']['gw150914_merger_captured_by_ring']}")
-
     seis_rep, seis_sl = run_iris_tohoku_seismogram_audit()
-    print(f"[7/10 IRIS Mw 9.1 Tohoku] HDR={seis_rep['hdr_dynamic_range_x']}x | Scar {seis_rep['scar_vq4_compression_x']}x GlobalRMSE={seis_rep['scar_rmse_counts']} vs ZFP={seis_rep['zfp_rmse_counts']} ({seis_rep['scar_global_rmse_gain_over_zfp_x']}x, +{seis_rep['scar_snr_gain_over_zfp_db']} dB) | P-wave cos={seis_rep['p_wave_onset_3axis_cosine_scar']}")
-
     ecg_rep, ecg_sl = run_mitbih_holter_ecg_audit()
-    print(f"[8/10 MIT-BIH 119 ECG] VQ4 {ecg_rep['scar_vq4_compression_x']}x (+{ecg_rep['scar_snr_gain_over_zfp_db']} dB > ZFP) | IEC 50uV={ecg_rep['iec_holter_50uv_bound_mode']['measured_max_abs_err_mv']*1000:.1f}uV ({ecg_rep['iec_holter_50uv_bound_mode']['iec_compression_vs_fp32_x']}x) | SCache PVCs={ecg_rep['holter_scache_o1_audit']['pre_horizon_pvcs_retained_scache']} vs Ring=0, V1-dropout cos={ecg_rep['holter_scache_o1_audit']['lead_v1_dropout_pvc_recall_cosine']}")
-
     noaa_rep, noaa_sl = run_noaa_oisst_climate_audit()
-    print(f"[9/10 NOAA OISST 3D] 3D Tucker {noaa_rep['scar_3d_tucker_compression_x']}x (RMSE {noaa_rep['scar_3d_ocean_rmse_c']} C) | Pure Continent Err: Scar={noaa_rep['pure_continent_rows_max_err_c']['scar_codec']} vs rFFT={noaa_rep['pure_continent_rows_max_err_c']['fp16_2d_rfft']} C | Zarr 0.05C max_err={noaa_rep['zarr_metrology_0p05c_mode']['measured_max_abs_err_c']} C")
-
     ros_rep, ros_sl = run_rosat_xray_allsky_audit()
-    print(f"[10/10 ROSAT X-Ray] HDR={ros_rep['hdr_peak_to_median_ratio_x']}x | VQ4 {ros_rep['scar_vq4']['compression_x']}x / E8 {ros_rep['scar_gosset_e8_1bpw']['compression_x']}x | Peak Gain: {ros_rep['scar_peak_gain_over_zfp_x']}x > ZFP, {ros_rep['scar_peak_gain_over_rfft_x']}x > rFFT, {ros_rep['scar_peak_gain_over_fpack_x']}x > fpack")
 
     full_audit = {
         "suite": "scar_codec_expanded_real_physics_v2_0_audit",
@@ -973,25 +960,29 @@ def main() -> None:
         "experiment_9_noaa_oisst_3d_climate_oceanography": noaa_rep,
         "experiment_10_rosat_allsky_xray_astrophysics": ros_rep,
     }
-    RESULTS_JSON.parent.mkdir(parents=True, exist_ok=True)
-    RESULTS_JSON.write_text(json.dumps(full_audit, indent=2), encoding="utf-8")
-    print(f"\n✓ Saved canonical audit -> {RESULTS_JSON}")
+    target = out_path if out_path is not None else RESULTS_JSON
+    target.parent.mkdir(parents=True, exist_ok=True)
+    target.write_text(json.dumps(full_audit, indent=2), encoding="utf-8")
+    return full_audit
 
-    if PORTFOLIO_SLICES_JSON.parent.exists():
-        slices_bundle = {
-            "version": "2.0.0",
-            "synthetic_data_used": False,
-            "note": "Verbatim SHA-256-verified observational slices from LIGO GW150914, MIT-BIH 119 ECG, IRIS Tohoku Mw 9.1, NOAA OISST v2, and ROSAT X-Ray.",
-            "slices": {
-                "ligo_gw150914": ligo_sl,
-                "iris_tohoku_mw91": seis_sl,
-                "mitbih_119_ecg": ecg_sl,
-                "noaa_oisst_gulf_stream": noaa_sl,
-                "rosat_xray_scox1": ros_sl,
-            },
-        }
-        PORTFOLIO_SLICES_JSON.write_text(json.dumps(slices_bundle, separators=(",", ":")), encoding="utf-8")
-        print(f"✓ Exported verbatim real slices -> {PORTFOLIO_SLICES_JSON} ({PORTFOLIO_SLICES_JSON.stat().st_size / 1024:.1f} KB)")
+
+def main() -> None:
+    print("=" * 88)
+    print(f"SCARCODEC v{__version__} — EXPANDED 10-ARCHIVE / 8-SCIENCE REAL-DATA FORENSIC AUDIT")
+    print("=" * 88)
+
+    full_audit = build_expanded_real_physics_audit_report(out_path=RESULTS_JSON)
+    ligo_rep = full_audit["experiment_6_ligo_gw150914_gravitational_waves"]
+    seis_rep = full_audit["experiment_7_iris_tohoku_mw91_seismology"]
+    ecg_rep = full_audit["experiment_8_physionet_mitbih_119_cardiology_ecg"]
+    noaa_rep = full_audit["experiment_9_noaa_oisst_3d_climate_oceanography"]
+    ros_rep = full_audit["experiment_10_rosat_allsky_xray_astrophysics"]
+    print(f"[6/10 LIGO GW150914] Naive FP16 nonzeros={ligo_rep['naive_fp16_nonzero_samples_out_of_131072']} | Scar VQ4 {ligo_rep['scar_vq4_compression_x']}x (chirp cos={ligo_rep['scar_vq4_whitened_merger_chirp_cosine']}) | SCache merger={ligo_rep['scache_dual_detector_coincidence']['gw150914_merger_captured_by_scache']} vs Ring={ligo_rep['scache_dual_detector_coincidence']['gw150914_merger_captured_by_ring']}")
+    print(f"[7/10 IRIS Mw 9.1 Tohoku] HDR={seis_rep['hdr_dynamic_range_x']}x | Scar {seis_rep['scar_vq4_compression_x']}x GlobalRMSE={seis_rep['scar_rmse_counts']} vs ZFP={seis_rep['zfp_rmse_counts']} ({seis_rep['scar_global_rmse_gain_over_zfp_x']}x, +{seis_rep['scar_snr_gain_over_zfp_db']} dB) | P-wave cos={seis_rep['p_wave_onset_3axis_cosine_scar']}")
+    print(f"[8/10 MIT-BIH 119 ECG] VQ4 {ecg_rep['scar_vq4_compression_x']}x (+{ecg_rep['scar_snr_gain_over_zfp_db']} dB > ZFP) | IEC 50uV={ecg_rep['iec_holter_50uv_bound_mode']['measured_max_abs_err_mv']*1000:.1f}uV ({ecg_rep['iec_holter_50uv_bound_mode']['iec_compression_vs_fp32_x']}x) | SCache PVCs={ecg_rep['holter_scache_o1_audit']['pre_horizon_pvcs_retained_scache']} vs Ring=0, V1-dropout cos={ecg_rep['holter_scache_o1_audit']['lead_v1_dropout_pvc_recall_cosine']}")
+    print(f"[9/10 NOAA OISST 3D] 3D Tucker {noaa_rep['scar_3d_tucker_compression_x']}x (RMSE {noaa_rep['scar_3d_ocean_rmse_c']} C) | Pure Continent Err: Scar={noaa_rep['pure_continent_rows_max_err_c']['scar_codec']} vs rFFT={noaa_rep['pure_continent_rows_max_err_c']['fp16_2d_rfft']} C | Zarr 0.05C max_err={noaa_rep['zarr_metrology_0p05c_mode']['measured_max_abs_err_c']} C")
+    print(f"[10/10 ROSAT X-Ray] HDR={ros_rep['hdr_peak_to_median_ratio_x']}x | VQ4 {ros_rep['scar_vq4']['compression_x']}x / E8 {ros_rep['scar_gosset_e8_1bpw']['compression_x']}x | Peak Gain: {ros_rep['scar_peak_gain_over_zfp_x']}x > ZFP, {ros_rep['scar_peak_gain_over_rfft_x']}x > rFFT, {ros_rep['scar_peak_gain_over_fpack_x']}x > fpack")
+    print(f"\n✓ Saved canonical audit -> {RESULTS_JSON}")
 
 
 if __name__ == "__main__":

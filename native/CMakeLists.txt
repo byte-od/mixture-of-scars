@@ -1,0 +1,163 @@
+cmake_minimum_required(VERSION 3.20)
+project(scar_native_titan VERSION 7.0.0 LANGUAGES C CXX)
+
+set(CMAKE_C_STANDARD 11)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+option(SCAR_ENABLE_CUDA  "Build libscar_titan_cuda + scar_train (NVIDIA CUDA Titan)" OFF)
+if(APPLE)
+    option(SCAR_ENABLE_METAL "Build libscar_metal_infer (Apple Silicon Metal Zero-Copy)" ON)
+else()
+    option(SCAR_ENABLE_METAL "Build libscar_metal_infer (Apple Silicon Metal Zero-Copy)" OFF)
+endif()
+
+include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
+
+# Strict IEEE-754 & Native SIMD Flags
+set(SCAR_OPT_FLAG "$<$<NOT:$<CONFIG:Debug>>:-O3>")
+if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
+    set(SCAR_SIMD_FLAGS "${SCAR_OPT_FLAG}" "-ffp-contract=off")
+elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
+    set(SCAR_SIMD_FLAGS "${SCAR_OPT_FLAG}" "-mavx2" "-mfma" "-ffp-contract=off")
+else()
+    set(SCAR_SIMD_FLAGS "${SCAR_OPT_FLAG}" "-ffp-contract=off")
+endif()
+
+# 1. libscar_codec + libscar_corpus (C99/C11 SIMD + Containers + Corpus + CPU Reference Engine)
+add_library(scar_codec SHARED
+    src/c99/scar_codec_simd.c
+    src/c99/scar_container.c
+    src/c99/scar_zarr3_codec.c
+    src/c99/scar_uscar_v2.c
+    src/c99/scar_engine_cpu.c
+    src/c99/scar_lean_cpu.c
+    src/corpus/scar_corpus_ppmi.c
+)
+target_compile_options(scar_codec PRIVATE ${SCAR_SIMD_FLAGS})
+if(UNIX AND NOT APPLE)
+    target_link_libraries(scar_codec PRIVATE m pthread)
+endif()
+
+# CLI, Scar Lean CLI & Isometric Geodesic Expansion Tool
+add_executable(scar-cli src/cli/scar_cli.c)
+target_compile_options(scar-cli PRIVATE ${SCAR_SIMD_FLAGS})
+target_link_libraries(scar-cli PRIVATE scar_codec m)
+
+add_executable(scar_lean_cpu src/cli/scar_lean_main.c)
+target_compile_options(scar_lean_cpu PRIVATE ${SCAR_SIMD_FLAGS})
+target_link_libraries(scar_lean_cpu PRIVATE scar_codec m)
+if(NOT SCAR_ENABLE_CUDA AND NOT (APPLE AND SCAR_ENABLE_METAL))
+    add_custom_command(TARGET scar_lean_cpu POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:scar_lean_cpu> ${CMAKE_CURRENT_BINARY_DIR}/scar_lean
+        COMMENT "Copying scar_lean_cpu -> scar_lean"
+    )
+endif()
+
+add_executable(scar_expand_isometric tools/scar_expand_isometric.c)
+target_compile_options(scar_expand_isometric PRIVATE ${SCAR_SIMD_FLAGS})
+target_link_libraries(scar_expand_isometric PRIVATE scar_codec m)
+
+enable_testing()
+add_executable(test_c99_phase0 tests/test_c99_phase0.c)
+target_compile_options(test_c99_phase0 PRIVATE ${SCAR_SIMD_FLAGS})
+target_link_libraries(test_c99_phase0 PRIVATE scar_codec m)
+add_test(NAME test_c99_phase0 COMMAND test_c99_phase0)
+
+add_executable(test_scar_lean_native tests/test_scar_lean_native.c)
+target_compile_options(test_scar_lean_native PRIVATE ${SCAR_SIMD_FLAGS})
+target_link_libraries(test_scar_lean_native PRIVATE scar_codec m)
+add_test(NAME test_scar_lean_native COMMAND test_scar_lean_native)
+
+# 2. libscar_metal_infer (macOS Apple Silicon Zero-Copy Crystal-Only)
+if(APPLE AND SCAR_ENABLE_METAL)
+    enable_language(OBJCXX)
+    execute_process(COMMAND xcrun -sdk macosx -f metal OUTPUT_VARIABLE SCAR_METAL_COMPILER ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
+    if(SCAR_METAL_COMPILER)
+        add_custom_command(
+            OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/scar.air ${CMAKE_CURRENT_BINARY_DIR}/scar.metallib
+            COMMAND xcrun -sdk macosx metal -fno-fast-math -I${CMAKE_CURRENT_SOURCE_DIR}/include -c ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/scar_infer_shaders.metal -o ${CMAKE_CURRENT_BINARY_DIR}/scar.air
+            COMMAND xcrun -sdk macosx metallib ${CMAKE_CURRENT_BINARY_DIR}/scar.air -o ${CMAKE_CURRENT_BINARY_DIR}/scar.metallib
+            DEPENDS
+                ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/scar_infer_shaders.metal
+                ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_api.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_containers.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_math_2e.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_math_2e_core.inc
+                ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_model_layout.h
+            COMMENT "Compiling AOT scar.metallib with strict IEEE-754 (-fno-fast-math)"
+        )
+        add_custom_target(scar_metallib_aot ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/scar.metallib)
+    endif()
+    add_library(scar_metal_infer SHARED
+        src/metal/scar_metal_infer.mm
+    )
+    if(TARGET scar_metallib_aot)
+        add_dependencies(scar_metal_infer scar_metallib_aot)
+    endif()
+    target_compile_options(scar_metal_infer PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-O3>" -fobjc-arc)
+    target_link_libraries(scar_metal_infer PRIVATE scar_codec "-framework Metal" "-framework Foundation")
+
+    add_executable(test_metal_phase1 tests/test_metal_phase1.mm)
+    target_compile_options(test_metal_phase1 PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-O3>" -fobjc-arc)
+    target_link_libraries(test_metal_phase1 PRIVATE scar_metal_infer scar_codec "-framework Metal" "-framework Foundation")
+    add_test(NAME test_metal_phase1 COMMAND /usr/bin/lockf -k /tmp/scar_mps_gpu.lock $<TARGET_FILE:test_metal_phase1>)
+
+    add_executable(scar_lean_metal src/cli/scar_lean_main.c)
+    target_compile_options(scar_lean_metal PRIVATE ${SCAR_SIMD_FLAGS})
+    target_compile_definitions(scar_lean_metal PRIVATE SCAR_HAS_METAL=1)
+    target_link_libraries(scar_lean_metal PRIVATE scar_metal_infer scar_codec "-framework Metal" "-framework Foundation" m)
+    if(NOT SCAR_ENABLE_CUDA)
+        add_custom_command(TARGET scar_lean_metal POST_BUILD
+            COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:scar_lean_metal> ${CMAKE_CURRENT_BINARY_DIR}/scar_lean
+            COMMENT "Copying scar_lean_metal -> scar_lean"
+        )
+    endif()
+endif()
+
+# 3. libscar_titan_cuda + scar_train (NVIDIA CUDA C++20 / PTX / WMMA Titan Scale)
+if(SCAR_ENABLE_CUDA)
+    set(CMAKE_CUDA_STANDARD 20)
+    set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+    if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
+        set(CMAKE_CUDA_ARCHITECTURES 75 80 86 89 90)
+    endif()
+    enable_language(CUDA)
+
+    add_library(scar_titan_cuda SHARED
+        src/cuda/e8_substrate.cu
+        src/cuda/frontend_f2_scouts.cu
+        src/cuda/cayley_mos_grouped.cu
+        src/cuda/scache_uscar_rrr.cu
+        src/cuda/uvv_titan_engine.cu
+    )
+    target_compile_options(scar_titan_cuda PRIVATE
+        "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-O3>"
+        "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>"
+    )
+    target_link_libraries(scar_titan_cuda PRIVATE scar_codec)
+
+    add_executable(scar_train src/cuda/scar_train_main.cu)
+    target_compile_options(scar_train PRIVATE
+        "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-O3>"
+        "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>"
+    )
+    target_link_libraries(scar_train PRIVATE scar_titan_cuda scar_codec)
+
+    add_executable(scar_lean_cuda src/cli/scar_lean_main.c)
+    target_compile_options(scar_lean_cuda PRIVATE ${SCAR_SIMD_FLAGS})
+    target_compile_definitions(scar_lean_cuda PRIVATE SCAR_HAS_CUDA=1)
+    target_link_libraries(scar_lean_cuda PRIVATE scar_titan_cuda scar_codec m)
+    add_custom_command(TARGET scar_lean_cuda POST_BUILD
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:scar_lean_cuda> ${CMAKE_CURRENT_BINARY_DIR}/scar_lean
+        COMMENT "Copying scar_lean_cuda -> scar_lean"
+    )
+
+    add_executable(test_titan_cuda tests/test_titan_cuda.cu)
+    target_compile_options(test_titan_cuda PRIVATE
+        "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-O3>"
+        "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>"
+    )
+    target_link_libraries(test_titan_cuda PRIVATE scar_titan_cuda scar_codec)
+    add_test(NAME test_titan_cuda COMMAND test_titan_cuda)
+endif()

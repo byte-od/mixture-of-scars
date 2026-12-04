@@ -1,9 +1,9 @@
-"""Exact Parallel Chunkwise WY Widrow-Hoff Delta Scan (`scar_native` v6.0.0).
+"""Exact Parallel Chunkwise WY Widrow-Hoff Delta Scan (`scar_native` post-backprop `@torch.no_grad()`).
 
 Replaces the sequential `O(T)` Python token loop of Pre-RoPE Surprise-Gated Widrow-Hoff
 fast-weight recurrence with Tensor-Core-parallel chunked matrix multiplications (`C = 64` or `128`),
-maintaining **exact mathematical equivalence (`cos > 0.999999`, `max_abs_err < 1e-5`)** on both
-forward activations and backward gradients across CUDA, Apple Metal (MPS), CPU, and WebGPU WGSL.
+maintaining **exact mathematical equivalence (`cos > 0.999999`, `max_abs_err < 1e-5`)** under
+100% Zero-Sync `@torch.no_grad()` execution across CUDA, Apple Metal (MPS), and CPU.
 
 Mathematical Derivation (Exact Compact WY Form):
   Given chunk step `i in 0 .. C-1` with unit key `k_i in R^{d_h}`, value `v_i in R^{d_h}`,
@@ -30,6 +30,20 @@ from typing import Optional, Tuple
 import torch
 import torch.nn.functional as F
 
+try:
+    from scar_field.metal_kernels import (
+        _MSL_FLOAT_DTYPES,
+        _MSL_SUPPORTED,
+        msl_block_unit_tril_inv,
+        msl_pow2_row_scales_2e,
+    )
+
+    _HAS_MSL_KERNELS = True
+except ImportError:
+    _HAS_MSL_KERNELS = False
+    _MSL_SUPPORTED = False
+    _MSL_FLOAT_DTYPES = ()
+
 
 def _next_pow2(n: int) -> int:
     if n <= 1:
@@ -40,10 +54,63 @@ def _next_pow2(n: int) -> int:
     return p
 
 
+@torch.no_grad()
+def _pow2_row_scales_2e(amax: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Sterbenz-Dekker two-step exact power-of-2 row scale factors `(s1, s2, is_zero)` for `amax >= 0`."""
+    if _HAS_MSL_KERNELS and amax.device.type == "mps" and _MSL_SUPPORTED and amax.dtype in _MSL_FLOAT_DTYPES:
+        return msl_pow2_row_scales_2e(amax)
+    is_zero = amax == 0.0
+    if amax.dtype == torch.float32:
+        is_sub = (amax > 0.0) & (amax < 1.17549435e-38)
+        boost = torch.where(is_sub, 18446744073709551616.0, 1.0)
+        amax_n = (amax * boost).contiguous()
+        exp_bits = (amax_n.view(torch.int32) >> 23) & 0xFF
+        valid = (amax_n > 0.0) & (exp_bits > 0) & (exp_bits < 255)
+        e_shift = torch.where(valid, 127 - exp_bits, 0)
+        e1 = torch.div(e_shift, 2, rounding_mode="floor")
+        e2 = e_shift - e1
+        s1 = ((127 + e1).clamp(1, 254).to(torch.int32) << 23).view(torch.float32) * boost
+        s2 = ((127 + e2).clamp(1, 254).to(torch.int32) << 23).view(torch.float32)
+    else:
+        _, exp_p = torch.frexp(amax)
+        tot_exp = -exp_p
+        e1 = torch.div(tot_exp, 2, rounding_mode="floor")
+        e2 = tot_exp - e1
+        ones = torch.ones_like(amax)
+        s1 = torch.ldexp(ones, e1)
+        s2 = torch.ldexp(ones, e2)
+    return s1, s2, is_zero
+
+
+@torch.no_grad()
+def _safe_l2_norm(x: torch.Tensor, dim: int = -1, keepdim: bool = False) -> torch.Tensor:
+    """Sterbenz-Dekker 2^E power-of-2 scaled L2 norm avoiding x^2 overflow at |x| >= 1e20."""
+    if x.numel() == 0:
+        return torch.linalg.vector_norm(x.float(), ord=2, dim=dim, keepdim=keepdim)
+    xf = x.float()
+    amax = xf.detach().abs().amax(dim=dim, keepdim=True)
+    s1, s2, is_zero = _pow2_row_scales_2e(amax)
+    xs = (xf * s1) * s2
+    nrm_s = torch.linalg.vector_norm(xs, ord=2, dim=dim, keepdim=True)
+    fmax = float(torch.finfo(torch.float32).max)
+    step1 = nrm_s / s1
+    max_allowed = fmax * s2
+    nrm = torch.where(
+        is_zero,
+        torch.zeros_like(nrm_s),
+        torch.where(step1 >= max_allowed, torch.full_like(nrm_s, fmax), step1 / s2),
+    )
+    if not keepdim:
+        nrm = nrm.squeeze(dim)
+    return nrm
+
+
+@torch.no_grad()
 def invert_unit_lower_triangular_pow2(l_strict: torch.Tensor) -> torch.Tensor:
     """Inverts `I + l_strict` (`[..., C, C]`, `C = 2^k`) in `log2(C)` parallel batched `matmul` steps.
 
-    Uses well-conditioned Block-2x2 Schur/Triangular recursion:
+    Uses fused Metal `unit_tril_inv_k64_kernel` for `C <= 64` (and batched `64x64` diagonal blocks +
+    bounded Block-2x2 Schur merge starting at `b = 64` for `C > 64`):
         [ M00   0  ]^{-1}   [       M00^{-1}             0     ]
         [ M10  M11 ]      = [ -M11^{-1} M10 M00^{-1}  M11^{-1} ]
     """
@@ -54,8 +121,20 @@ def invert_unit_lower_triangular_pow2(l_strict: torch.Tensor) -> torch.Tensor:
         raise ValueError(f"Chunk dimension must be a power of 2, got {c}")
 
     batch_shape = l_strict.shape[:-2]
-    inv = torch.ones((*batch_shape, c, 1, 1), dtype=l_strict.dtype, device=l_strict.device)
-    b = 1
+    if _HAS_MSL_KERNELS and l_strict.device.type == "mps" and _MSL_SUPPORTED and l_strict.dtype in _MSL_FLOAT_DTYPES:
+        if c <= 64:
+            return msl_block_unit_tril_inv(l_strict)
+        n_blk64 = c // 64
+        l_diag_64 = (
+            l_strict.reshape(*batch_shape, n_blk64, 64, n_blk64, 64)
+            .diagonal(offset=0, dim1=-4, dim2=-2)
+            .movedim(-1, -3)
+        )
+        inv = msl_block_unit_tril_inv(l_diag_64)
+        b = 64
+    else:
+        inv = torch.ones((*batch_shape, c, 1, 1), dtype=l_strict.dtype, device=l_strict.device)
+        b = 1
     while b < c:
         n_pairs = c // (2 * b)
         inv_pairs = inv.reshape(*batch_shape, n_pairs, 2, b, b)
@@ -77,7 +156,12 @@ def invert_unit_lower_triangular_pow2(l_strict: torch.Tensor) -> torch.Tensor:
     return inv.squeeze(-3)
 
 
-def _decay_matrices_from_gamma(gamma: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+@torch.no_grad()
+def _decay_matrices_from_gamma(
+    gamma: torch.Tensor,
+    strict_mask: Optional[torch.Tensor] = None,
+    causal_mask: Optional[torch.Tensor] = None,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Computes exact intra-chunk retention products for `gamma` (`[..., C]` in `(0, 1]`).
 
     Returns:
@@ -98,9 +182,12 @@ def _decay_matrices_from_gamma(gamma: torch.Tensor) -> Tuple[torch.Tensor, torch
     pi_prev = torch.exp(csum_pad)
     pi_incl = torch.exp(csum)
 
-    idx = torch.arange(c, device=dev)
-    strict_mask = idx.unsqueeze(1) > idx.unsqueeze(0)   # [C, C]: i > j
-    causal_mask = idx.unsqueeze(1) >= idx.unsqueeze(0)  # [C, C]: t >= j
+    if strict_mask is None or causal_mask is None:
+        idx = torch.arange(c, device=dev)
+        if strict_mask is None:
+            strict_mask = idx.unsqueeze(1) > idx.unsqueeze(0)   # [C, C]: i > j
+        if causal_mask is None:
+            causal_mask = idx.unsqueeze(1) >= idx.unsqueeze(0)  # [C, C]: t >= j
 
     # For i > j: sum_{p=j+1}^{i-1} log(gamma_p) = csum_pad[i] - csum[j]
     diff_strict = (csum_pad.unsqueeze(-1) - csum.unsqueeze(-2)).masked_fill(~strict_mask, 0.0)
@@ -113,6 +200,7 @@ def _decay_matrices_from_gamma(gamma: torch.Tensor) -> Tuple[torch.Tensor, torch
     return pi_prev, pi_incl, strict_decay, causal_decay
 
 
+@torch.no_grad()
 def sequential_widrow_hoff_reference(
     k_unit: torch.Tensor,
     v: torch.Tensor,
@@ -122,7 +210,7 @@ def sequential_widrow_hoff_reference(
     g_gate: torch.Tensor,
     w_init: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Exact sequential token-by-token reference matching `step_token` & WebGPU Shader #21/#25."""
+    """Exact sequential token-by-token Widrow-Hoff reference scan."""
     bsz, n_kv, n_steps, d_h = k_unit.shape
     n_q = q_unit.shape[1]
     gqa_group = n_q // n_kv
@@ -146,7 +234,7 @@ def sequential_widrow_hoff_reference(
 
         pred = torch.matmul(w_scar, ku_m.unsqueeze(-1)).squeeze(-1)
         err = v_m - pred
-        surprises.append(g_m * err.norm(dim=-1))
+        surprises.append(g_m * _safe_l2_norm(err, dim=-1))
 
         w_scar = (1.0 - lam_v * g_m4) * w_scar + (eta_v * g_m4) * torch.matmul(
             err.unsqueeze(-1), ku_m.unsqueeze(-2)
@@ -164,6 +252,7 @@ def sequential_widrow_hoff_reference(
     return torch.stack(reads, dim=2), torch.stack(surprises, dim=2), w_scar
 
 
+@torch.no_grad()
 def chunkwise_wy_widrow_hoff_forward(
     k_unit: torch.Tensor,
     v: torch.Tensor,
@@ -173,6 +262,7 @@ def chunkwise_wy_widrow_hoff_forward(
     g_gate: torch.Tensor,
     chunk_size: int = 64,
     w_init: Optional[torch.Tensor] = None,
+    lossless_retention: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """Tensor-Core Parallel Chunkwise WY Widrow-Hoff Scan (`cos > 0.999999` vs sequential reference).
 
@@ -217,21 +307,97 @@ def chunkwise_wy_widrow_hoff_forward(
 
     beta_all = eta_b * g_f                           # [B, H_kv, N]
     gamma_all = (1.0 - lam_b * g_f).clamp(min=1e-4)  # [B, H_kv, N]
-    is_lossless_retention = bool(float(lambda_h.detach().abs().max().item()) == 0.0)
+    is_lossless_retention = bool(lossless_retention)
 
     read_chunks = []
     surp_chunks = []
+    fmax_f32 = float(torch.finfo(torch.float32).max)
+    eta_clamped = eta_b.clamp(min=1e-6)
 
-    for start in range(0, n_steps, chunk_size):
-        end = min(start + chunk_size, n_steps)
-        c_valid = end - start
+    n_chunks = n_steps // chunk_size
+    full_len = n_chunks * chunk_size
+    if n_chunks >= 1:
+        idx_full = torch.arange(chunk_size, device=dev)
+        strict_mask_f = idx_full.unsqueeze(1) > idx_full.unsqueeze(0)
+        causal_mask_f = idx_full.unsqueeze(1) >= idx_full.unsqueeze(0)
+        strict_mask_f32 = strict_mask_f.to(torch.float32)
+        causal_mask_f32 = causal_mask_f.to(torch.float32)
+        qu_grouped = qu_f.view(bsz, n_kv, gqa_group, n_steps, d_h)
+
+        for g0 in range(0, n_chunks, 16):
+            g1 = min(n_chunks, g0 + 16)
+            g_cnt = g1 - g0
+            t0_g = g0 * chunk_size
+            t1_g = g1 * chunk_size
+            k_full = ku_f[:, :, t0_g:t1_g, :].reshape(bsz, n_kv, g_cnt, chunk_size, d_h)
+            v_full = v_f[:, :, t0_g:t1_g, :].reshape(bsz, n_kv, g_cnt, chunk_size, d_h)
+            q_full = qu_grouped[:, :, :, t0_g:t1_g, :].reshape(
+                bsz, n_kv, gqa_group, g_cnt, chunk_size, d_h
+            )
+            beta_full = beta_all[:, :, t0_g:t1_g].reshape(bsz, n_kv, g_cnt, chunk_size)
+            gamma_full = gamma_all[:, :, t0_g:t1_g].reshape(bsz, n_kv, g_cnt, chunk_size)
+
+            kk_t_full = torch.matmul(k_full, k_full.transpose(-1, -2))
+            qk_t_full = torch.matmul(q_full, k_full.unsqueeze(2).transpose(-1, -2))
+            if is_lossless_retention:
+                l_strict_full = (beta_full.unsqueeze(-1) * kk_t_full) * strict_mask_f32
+                pi_prev_f = pi_incl_f = causal_decay_f = None
+            else:
+                pi_prev_f, pi_incl_f, strict_decay_f, causal_decay_f = _decay_matrices_from_gamma(
+                    gamma_full, strict_mask=strict_mask_f, causal_mask=causal_mask_f
+                )
+                l_strict_full = beta_full.unsqueeze(-1) * strict_decay_f * kk_t_full
+                del strict_decay_f
+            del kk_t_full
+            m_inv_full = invert_unit_lower_triangular_pow2(l_strict_full)
+            del l_strict_full
+
+            for c_i in range(g_cnt):
+                k_c = k_full[:, :, c_i]
+                v_c = v_full[:, :, c_i]
+                q_g = q_full[:, :, :, c_i]
+                beta_c = beta_full[:, :, c_i]
+                m_inv = m_inv_full[:, :, c_i]
+                qk_t = qk_t_full[:, :, :, c_i]
+
+                if is_lossless_retention:
+                    rhs = beta_c.unsqueeze(-1) * (v_c - torch.matmul(k_c, w_scar.transpose(-1, -2)))
+                    delta = torch.matmul(m_inv, rhs)
+                    surp_c = (_safe_l2_norm(delta, dim=-1) / eta_clamped).clamp(max=fmax_f32)
+                    base_read = torch.matmul(q_g, w_scar.unsqueeze(2).transpose(-1, -2))
+                    read_g = base_read + torch.matmul(qk_t * causal_mask_f32, delta.unsqueeze(2))
+                    w_scar = w_scar + torch.matmul(delta.transpose(-1, -2), k_c)
+                else:
+                    assert pi_prev_f is not None and pi_incl_f is not None and causal_decay_f is not None
+                    pi_prev = pi_prev_f[:, :, c_i]
+                    pi_incl = pi_incl_f[:, :, c_i]
+                    causal_decay = causal_decay_f[:, :, c_i]
+                    rhs = beta_c.unsqueeze(-1) * v_c - (beta_c * pi_prev).unsqueeze(-1) * torch.matmul(
+                        k_c, w_scar.transpose(-1, -2)
+                    )
+                    delta = torch.matmul(m_inv, rhs)
+                    surp_c = (_safe_l2_norm(delta, dim=-1) / eta_clamped).clamp(max=fmax_f32)
+                    base_read = torch.matmul(q_g, w_scar.unsqueeze(2).transpose(-1, -2))
+                    read_g = pi_incl.unsqueeze(2).unsqueeze(-1) * base_read + torch.matmul(
+                        qk_t * causal_decay.unsqueeze(2), delta.unsqueeze(2)
+                    )
+                    end_decay = causal_decay[:, :, chunk_size - 1, :chunk_size].unsqueeze(-1)
+                    total_gamma = pi_incl[:, :, chunk_size - 1].unsqueeze(-1).unsqueeze(-1)
+                    w_scar = total_gamma * w_scar + torch.matmul((delta * end_decay).transpose(-1, -2), k_c)
+
+                surp_chunks.append(surp_c)
+                read_chunks.append(read_g.reshape(bsz, n_q, chunk_size, d_h))
+            del k_full, v_full, q_full, beta_full, gamma_full, qk_t_full, m_inv_full, pi_prev_f, pi_incl_f, causal_decay_f
+
+    if n_steps > full_len:
+        c_valid = n_steps - full_len
         c_pad = _next_pow2(c_valid)
 
-        k_c = ku_f[:, :, start:end, :]
-        v_c = v_f[:, :, start:end, :]
-        q_c = qu_f[:, :, start:end, :]
-        beta_c = beta_all[:, :, start:end]
-        gamma_c = gamma_all[:, :, start:end]
+        k_c = ku_f[:, :, full_len:n_steps, :]
+        v_c = v_f[:, :, full_len:n_steps, :]
+        q_c = qu_f[:, :, full_len:n_steps, :]
+        beta_c = beta_all[:, :, full_len:n_steps]
+        gamma_c = gamma_all[:, :, full_len:n_steps]
 
         if c_pad > c_valid:
             pad_len = c_pad - c_valid
@@ -241,7 +407,6 @@ def chunkwise_wy_widrow_hoff_forward(
             beta_c = F.pad(beta_c, (0, pad_len), value=0.0)
             gamma_c = F.pad(gamma_c, (0, pad_len), value=1.0)
 
-        # 1. Intra-chunk key Gram matrix `K @ K^T` (`[B, H_kv, C, C]`)
         kk_t = torch.matmul(k_c, k_c.transpose(-1, -2))
         idx = torch.arange(c_pad, device=dev)
         strict_mask = idx.unsqueeze(1) > idx.unsqueeze(0)
@@ -251,30 +416,27 @@ def chunkwise_wy_widrow_hoff_forward(
             l_strict = (beta_c.unsqueeze(-1) * kk_t) * strict_mask.to(torch.float32)
             rhs = beta_c.unsqueeze(-1) * (v_c - torch.matmul(k_c, w_scar.transpose(-1, -2)))
         else:
-            pi_prev, pi_incl, strict_decay, causal_decay = _decay_matrices_from_gamma(gamma_c)
+            pi_prev, pi_incl, strict_decay, causal_decay = _decay_matrices_from_gamma(
+                gamma_c, strict_mask=strict_mask, causal_mask=causal_mask
+            )
             l_strict = beta_c.unsqueeze(-1) * strict_decay * kk_t
             rhs = beta_c.unsqueeze(-1) * v_c - (beta_c * pi_prev).unsqueeze(-1) * torch.matmul(
                 k_c, w_scar.transpose(-1, -2)
             )
 
-        # 2. Parallel `log2(C)`-step exact triangular solve `Delta = (I + L)^{-1} rhs` (`[B, H_kv, C, d_h]`)
         m_inv = invert_unit_lower_triangular_pow2(l_strict)
         delta = torch.matmul(m_inv, rhs)
 
-        # Exact surprise `s_i = g_i * ||v_i - W_i k_i||_2 == ||delta_i||_2 / eta_h`!
-        surp_c = delta[:, :, :c_valid, :].norm(dim=-1) / eta_b.clamp(min=1e-6)
+        surp_c = (_safe_l2_norm(delta[:, :, :c_valid, :], dim=-1) / eta_clamped).clamp(max=fmax_f32)
         surp_chunks.append(surp_c)
 
-        # 3. Parallel Intra-Chunk + Cross-Chunk GQA Query Reads (`[B, H_q, C, d_h]`)
-        q_g = q_c.view(bsz, n_kv, gqa_group, c_pad, d_h)  # [B, H_kv, G, C, d_h]
-        base_read = torch.matmul(q_g, w_scar.unsqueeze(2).transpose(-1, -2))  # [B, H_kv, G, C, d_h]
-        qk_t = torch.matmul(q_g, k_c.unsqueeze(2).transpose(-1, -2))          # [B, H_kv, G, C, C]
+        q_g = q_c.view(bsz, n_kv, gqa_group, c_pad, d_h)
+        base_read = torch.matmul(q_g, w_scar.unsqueeze(2).transpose(-1, -2))
+        qk_t = torch.matmul(q_g, k_c.unsqueeze(2).transpose(-1, -2))
 
         if is_lossless_retention:
             qk_masked = qk_t * causal_mask.to(torch.float32)
-            intra_read = torch.matmul(qk_masked, delta.unsqueeze(2))
-            read_g = base_read + intra_read
-            # Update `W_scar` at end of valid chunk
+            read_g = base_read + torch.matmul(qk_masked, delta.unsqueeze(2))
             w_scar = w_scar + torch.matmul(
                 delta[:, :, :c_valid, :].transpose(-1, -2), k_c[:, :, :c_valid, :]
             )
@@ -282,14 +444,14 @@ def chunkwise_wy_widrow_hoff_forward(
             read_g = pi_incl.unsqueeze(2).unsqueeze(-1) * base_read + torch.matmul(
                 qk_t * causal_decay.unsqueeze(2), delta.unsqueeze(2)
             )
-            # Decay weights up to `c_valid - 1` (`prod_{p=j+1}^{c_valid-1} gamma_p`)
-            end_decay = causal_decay[:, :, c_valid - 1, :c_valid].unsqueeze(-1)  # [B, H_kv, c_valid, 1]
+            end_decay = causal_decay[:, :, c_valid - 1, :c_valid].unsqueeze(-1)
             total_gamma = pi_incl[:, :, c_valid - 1].unsqueeze(-1).unsqueeze(-1)
             w_scar = total_gamma * w_scar + torch.matmul(
                 (delta[:, :, :c_valid, :] * end_decay).transpose(-1, -2), k_c[:, :, :c_valid, :]
             )
 
-        read_c = read_g[:, :, :, :c_valid, :].permute(0, 1, 2, 3, 4).reshape(bsz, n_q, c_valid, d_h)
-        read_chunks.append(read_c)
+        read_chunks.append(read_g[:, :, :, :c_valid, :].reshape(bsz, n_q, c_valid, d_h))
 
+    if len(read_chunks) == 1:
+        return read_chunks[0], surp_chunks[0], w_scar
     return torch.cat(read_chunks, dim=2), torch.cat(surp_chunks, dim=2), w_scar

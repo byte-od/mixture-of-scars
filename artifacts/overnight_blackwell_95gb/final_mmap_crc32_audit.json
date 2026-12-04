@@ -1,0 +1,56 @@
+{
+  "sfield_scar_bytes": 30710400,
+  "pointflow_scar_bytes": 379720,
+  "num_container_arrays": 433,
+  "has_mos_mounted": true,
+  "num_uscar_cartridges": 4,
+  "has_behrens_scharf_oblique": true,
+  "mmap_load_crc32_verified": true,
+  "crc32_tamper_rejected": true,
+  "scache_o1_mmap": {
+    "bytes_by_T": {
+      "64": 6215154,
+      "256": 6215154,
+      "1024": 6215154,
+      "2048": 6215154
+    },
+    "delta_bytes": 0
+  },
+  "pure_crystal_replies_no_world_gate": [
+    {
+      "tag": "deduction_pt",
+      "reply": "[] \n] \n= \n:  \n� \n:d \nd   [], \nr \n�l \n2 \n� \n�a \n4 \nL \nl",
+      "bytes": 64,
+      "abstained_0x00": false,
+      "confidence": 0.416
+    },
+    {
+      "tag": "math_pt",
+      "reply": "� \ndldl3) \nl3 \n[l3] \nl\nl3, \n\nlAl323222) \n�l36 \n:\nl33 \n��l32",
+      "bytes": 64,
+      "abstained_0x00": false,
+      "confidence": 0.3767
+    },
+    {
+      "tag": "reverse_pt",
+      "reply": ") \n� \nd\n\n\n�� \n\n[: \n[] \n[[], \n] \n�� \n� \n< \n4 \n� \n: � \n � �",
+      "bytes": 64,
+      "abstained_0x00": false,
+      "confidence": 0.3664
+    },
+    {
+      "tag": "code_py",
+      "reply": "",
+      "bytes": 22,
+      "abstained_0x00": true,
+      "confidence": 0.3577
+    },
+    {
+      "tag": "ooc_abstain",
+      "reply": "� \n\n�� \n)\n\n\n[:d] \n[:] \n]  \n   \n:d \n= \n__a\n\n:Bar \nBaBaS \n�",
+      "bytes": 64,
+      "abstained_0x00": false,
+      "confidence": 0.3199
+    }
+  ]
+}

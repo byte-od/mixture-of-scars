@@ -4,7 +4,6 @@ import torch
 import pytest
 
 from scar_cache.multi_slot import MultiSlotSCache
-from scar_cache.modules import SlotScarLinear
 from scar_cache.projections import project_conflicting_gradients_per_slot, delta_rule_update
 
 
@@ -113,24 +112,3 @@ def test_multi_scale_decay():
     assert torch.norm(cache.read_key(k, slot_index=0)).item() < 0.01
     # No Slot 7, a informação ainda está quase 100% intacta: (0.9999)^10 ≈ 0.999
     assert torch.norm(cache.read_key(k, slot_index=7)).item() > 0.80
-
-
-def test_slot_scar_linear_module():
-    """Testa o módulo SlotScarLinear integrado em um forward/backward pass do PyTorch."""
-    layer = SlotScarLinear(in_features=32, out_features=10, slot_dim=32, num_slots=8)
-    x = torch.randn(4, 32, requires_grad=True)
-
-    out = layer(x)
-    assert out.shape == (4, 10)
-
-    loss = out.sum()
-    loss.backward()
-    assert layer.weight.grad is not None
-    assert x.grad is not None
-
-    # Teste de escrita e leitura de chave
-    k = torch.randn(32)
-    v = torch.randn(32)
-    layer.write_key_value(k, v, slot_index=3)
-    rec = layer.read_key(k, slot_index=3)
-    assert torch.allclose(rec, v, atol=1e-3)

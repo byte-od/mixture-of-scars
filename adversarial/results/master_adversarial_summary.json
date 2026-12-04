@@ -1,0 +1,179 @@
+{
+  "total_elapsed_s": 53.39,
+  "scar_codec_v6_3": {
+    "target": "scar_codec",
+    "version": "6.4.0",
+    "zero_gaussian_probes_used": true,
+    "pillar_1_linf_29decade_and_ieee754": {
+      "hdr_block_200db_tol_1e12_actual_err": 3.7297942512282134e-13,
+      "hdr_block_200db_0ulp_array_equal": true,
+      "hdr_block_200db_0ulp_actual_err": 0.0,
+      "intra_220db_e8_tol_1e12_actual_err": 0.0,
+      "intra_220db_e8_small_half_reconstructed_max": 9.999999960041972e-12,
+      "intra_220db_nd3d_tol_1e12_actual_err": 0.0,
+      "intra_220db_nd3d_duplicate_zero_spikes": 0,
+      "span_29dec_tol_1e22_actual_err": 0.0,
+      "span_29dec_1e_minus_21_reconstructed_max": 9.999999682655225e-22,
+      "kelvin_273k_nd3d_tol_1e6_actual_err": 0.0,
+      "kelvin_273k_pytorch_vq4_tol_1e6_actual_err": 0.0,
+      "normal_float32_1e_minus_36_nan_count": 0,
+      "zarr_float64_tol_1e12_actual_err": 0.0,
+      "zarr_float64_violation_factor_x": 0.0,
+      "noisy_fp32_raw_bytes": 65536,
+      "noisy_fp32_scar_tight_tol_bytes": 65600,
+      "noisy_fp32_compression_ratio_x": 0.999
+    },
+    "pillar_2_continent_and_vacuum_mask_bleed": {
+      "raw_fits_nan_crashes": {
+        "spitzer_irac.fits": {
+          "nan_count": 3,
+          "raises_value_error": false
+        },
+        "gc_bolocam_gps.fits": {
+          "nan_count": 20399,
+          "raises_value_error": false
+        }
+      },
+      "noaa_3d_23p6x_antarctica_pure_rows_max_bleed_c": 0.0,
+      "noaa_3d_23p6x_all_continents_max_bleed_c": 0.0,
+      "noaa_3d_23p6x_all_continents_rmse_c": 0.0,
+      "noaa_2d_e8_all_continents_max_bleed_c": 14.72788,
+      "noaa_2d_e8_non_antarctic_land_nonzero_pct": 83.08,
+      "noaa_2d_e8_pure_zero_64px_interior_blocks_count": 43,
+      "noaa_2d_e8_pure_zero_64px_interior_blocks_max_bleed_c": 0.0,
+      "noaa_2d_vq4_all_continents_max_bleed_c": 5.0432,
+      "bolocam_unmapped_nan_pixels_count": 20399,
+      "bolocam_vq4_unmapped_mask_max_bleed_jy": 0.23774,
+      "bolocam_e8_unmapped_mask_max_bleed_jy": 0.57908,
+      "bolocam_e8_unmapped_mask_nonzero_pct": 56.53
+    },
+    "pillar_3_latency_c99_parity_and_threads": {
+      "single_call_ScarMmapFile_read_block_o1_us": 4.655,
+      "amortized_4096_batch_gather_per_block_us": 0.4314,
+      "batch_amortization_inflation_factor_x": 10.79,
+      "fair_zfp_4x64_tile_decode_us": 1.74,
+      "fair_sz3_64x64_chunk_decode_us": 21.32,
+      "fair_sperr_64x64_chunk_decode_us": 41.31,
+      "c99_vs_numpy_non_bit_identical_elements_pct": 0.0,
+      "c99_vs_numpy_decode_max_abs_diff": 0.0,
+      "conway_sloane_c99_vs_numpy_tie_linf_diff": 0.0,
+      "e8_lut_has_pos_h8_0_pole": true,
+      "e8_lut_has_neg_h8_0_pole": false,
+      "c_kernels_uses_posix_pthreads": true
+    },
+    "pillar_4_scache_and_oblique_projector": {
+      "scache_dead_write_only_bytes": 0,
+      "scache_total_physical_bytes": 34816,
+      "scache_dead_ram_pct": 0.0,
+      "kelvin_273k_5000sigma_fault_surprise": 11390.1738,
+      "kelvin_273k_5000sigma_fault_captured": true,
+      "raw_1e5_shock_biorth_recall_nan_count": 0,
+      "priority_slot_lockout_dropped_25sigma_fault": false,
+      "dc_step_shift_false_positive_pct": 5.5,
+      "mitbih_321_real_pvcs_mean_biorth_cos": 0.98707,
+      "mitbih_321_real_pvcs_mean_FD_cos": 0.98721,
+      "mitbih_biorth_scache_query_us": 12.41,
+      "mitbih_FD_query_us": 31.19,
+      "shuttle_real_8sensor_6_bpv_biorth_cos": 0.62225,
+      "shuttle_real_8sensor_6_bpv_FD_cos": 0.68675,
+      "shuttle_real_8sensor_809_class5_biorth_cos": 0.6517,
+      "tohoku_860_real_quake_frames_biorth_cos": 0.06088,
+      "positive_control_physionet_real_anomalies_biorth_cos": 0.98827,
+      "positive_control_physionet_real_anomalies_FD_cos": 0.97811,
+      "oblique_mvdr_normalized_Pperp_rel_l2_err": 0.0213,
+      "oblique_Pbiorth_rel_l2_err": 0.0214,
+      "calib_with_signal_100x_jammer_output_norm": 0.01,
+      "oblique_3deg_noise_inflation_db": 25.62,
+      "square_tc_16x16_jammer_unfiltered_norm": 3.873,
+      "zero_basis_qr_corrupted_clean_channels": 0
+    },
+    "pillar_5_security_containers_and_replication": {
+      "crafted_scar_unsorted_spike_accepted_with_verify_crc_true": false,
+      "crafted_scar_computed_c_stack_buf_offset": 0,
+      "default_ScarMmapFile_accepts_corrupted_crc": false,
+      "sfield_scar_accepts_tampered_header_with_verify_crc_true": false,
+      "zarr_szr6_accepts_tampered_shape_without_crc_error": false,
+      "zenodo_v3_sha256sums_valid": true,
+      "zenodo_replication_zip_includes_5archive_v2_downloader": true,
+      "zenodo_replication_zip_includes_scar_field_required_by_ci": true,
+      "agents_rule5_gaussian_calls_in_committed_head_v6_3": [
+        "cli.py:62:standard_normal",
+        "cli.py:64:standard_normal",
+        "cli.py:31:standard_normal",
+        "core.py:168:randn",
+        "numpy_engine.py:352:standard_normal"
+      ],
+      "agents_rule5_gaussian_calls_in_working_tree": []
+    },
+    "elapsed_s": 2.46
+  },
+  "scar_field_v9_v10_v11": {
+    "target": "scar_field_and_monorepo",
+    "version": "11.1.0",
+    "zero_gaussian_probes_used": true,
+    "pillar_1_packaging_and_rule5": {
+      "wgsl_packaged_in_egg_sources": true,
+      "scar_field_in_setuptools_package_data": true,
+      "scar_codec_cli_in_root_pyproject": true,
+      "huggingface_hub_declared_in_dependencies": true,
+      "declared_torch_floor_vs_rmsnorm_2p4": "torch>=2.4.0",
+      "huggingface_space_missing_scar_field_files_count": 0,
+      "huggingface_space_drifted_scar_field_files_count": 0,
+      "scar_field_torch_randn_call_sites_count": 0,
+      "scar_field_torch_randn_call_sites": [],
+      "scar_field_active_ste_sites": [],
+      "proper_time_bus_has_quadratic_O_T2_sim_all": false,
+      "wgsl_hardcodes_mismatched_repulsive_penalty_088_2p5": false
+    },
+    "pillar_2_v10_checkpoints_and_gates": {
+      "v10_paused_step700_genuine_intelligence_score": 0.0,
+      "v10_paused_step700_blind_natural_passed": "0/6",
+      "v10_paused_step700_bpb_en_vs_8p0_random": 6.6633,
+      "gate6_epistemic_acc_with_oracle_flag": 0.0,
+      "gate6_epistemic_acc_without_oracle_flag": 0.0,
+      "gate6_answerable_false_abstention_rate_if_uniform_true": 0.75,
+      "gate1_true_mutations_count": 58,
+      "gate1_true_mutation_rate_pct": 26.36,
+      "gate1_reported_write_density_pct": 27.27,
+      "gate1_default_sync_stride_0_score_cosine": 1.0,
+      "gate2_shared_prefix_2source_splice_detected": true,
+      "gate2_shared_prefix_distinct_sources_reported": 2,
+      "gate2_shared_prefix_longest_verbatim_chars": 83
+    },
+    "pillar_3_expansion_ghost_jump_and_mps": {
+      "v10_expand_384_to_512_cosine": 0.986054,
+      "v10_expand_384_to_768_2x_cosine": 0.983928,
+      "v10_src_hop2_wfast_norm": 1.143008,
+      "v10_lifted_hop2_wfast_norm": 1.143008,
+      "ghost_jump_bypassed_params": 11967225,
+      "ghost_jump_total_params": 25490725,
+      "ghost_jump_bypassed_pct": 46.95,
+      "ghost_jump_step1_vs_true_step_cosine": 0.626035,
+      "engine_ghost_jump_lookahead_step_cosine": 1.0,
+      "repulsive_ptr_full9_vs_chunk6plus3": [
+        1,
+        1
+      ],
+      "repulsive_ring_2chunk_vs_full9_min_max_cos": 1.0,
+      "mps_available": true,
+      "cayley_cpu_vs_mps_max_diff": 0.0,
+      "cayley_mps_output_norm": 1.0,
+      "cayley_cpu_reversibility_err": 1.862645149230957e-08,
+      "cayley_mps_reversibility_err": 0.0
+    },
+    "pillar_4_v11_harmonic_and_positive_controls": {
+      "hidden_torch_randn_calls_in_MiniScarFieldHarmonic2Hop": 0,
+      "overcomplete_256x64_parseval_max_err": 2e-06,
+      "overcomplete_256x64_max_offdiag_cos": 0.125,
+      "advertised_biorthogonal_merge_calls_in_v11": 2,
+      "d256_initial_good_val_active_fraction": 0.0,
+      "d256_good_val_gate_active_fraction": 0.75,
+      "t3_acc_with_oracle_surprise": 1.0,
+      "t3_acc_without_oracle_surprise": 1.0,
+      "strictly_discrete_1bpw_without_fp32_shadow_acc": 0.185,
+      "positive_control_mixer_invert_max_err": 1.4901161193847656e-07,
+      "positive_control_zero_tape_symplectic_grad_max_err": 1.1920928955078125e-07
+    },
+    "elapsed_s": 50.93
+  }
+}

@@ -1,0 +1,1639 @@
+{
+  "updated_at": "2026-11-29T08:50:33-03:00",
+  "gpu": "NVIDIA RTX PRO 6000 Blackwell Server Edition",
+  "latest": {
+    "checkpoint_idx": 22,
+    "time_brt": "2026-11-29T08:50:33-03:00",
+    "global_step": 584,
+    "bsz": 96,
+    "s_per_step": 83.164,
+    "bytes_per_s": 517.1,
+    "train_probe": {
+      "loss_cap": 0.151335,
+      "bpb_strict_1e3": 0.5623,
+      "next_byte_acc": 0.9091,
+      "out_of_cap_miss_rate": 0.0
+    },
+    "heldout_pt_bpb": 3.408,
+    "heldout_en_bpb": 3.67,
+    "golden_slice_cos": 0.993873,
+    "epistemic_gap": 0.06478,
+    "ooc_vac_0x00_prob": 0.158047,
+    "mean_3d_chamfer": 0.156719,
+    "live_intelligence": {
+      "mean_unique_4gram_ratio": 1.0,
+      "samples": [
+        {
+          "tag": "deduction_pt",
+          "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+          "reply": "No dos a meterno criste âmbar.",
+          "bytes": 31,
+          "abstained_0x00": false,
+          "confidence": 0.551,
+          "unique_4gram_ratio": 1.0
+        },
+        {
+          "tag": "math_pt",
+          "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+          "reply": "4 * 6 = 14; 14 + 3 = 32",
+          "bytes": 23,
+          "abstained_0x00": false,
+          "confidence": 0.7348,
+          "unique_4gram_ratio": 1.0
+        },
+        {
+          "tag": "reverse_pt",
+          "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+          "reply": "norte, centro",
+          "bytes": 13,
+          "abstained_0x00": false,
+          "confidence": 0.8545,
+          "unique_4gram_ratio": 1.0
+        },
+        {
+          "tag": "code_py",
+          "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+          "reply": "that - 1 = 1; 1 + 1.1 1",
+          "bytes": 23,
+          "abstained_0x00": false,
+          "confidence": 0.6,
+          "unique_4gram_ratio": 1.0
+        },
+        {
+          "tag": "ooc_abstain",
+          "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+          "reply": "Defre o código de credigirar inventado no crivinte infre, cofre",
+          "bytes": 64,
+          "abstained_0x00": false,
+          "confidence": 0.6341,
+          "unique_4gram_ratio": 1.0
+        }
+      ]
+    },
+    "vram_mb": 58188.6
+  },
+  "checkpoints": [
+    {
+      "checkpoint_idx": 1,
+      "time_brt": "2026-11-29T00:12:13-03:00",
+      "global_step": 153,
+      "bsz": 96,
+      "s_per_step": 54.374,
+      "bytes_per_s": 791.0,
+      "train_probe": {
+        "loss_cap": 0.363888,
+        "bpb_strict_1e3": 1.4625,
+        "next_byte_acc": 0.7576,
+        "out_of_cap_miss_rate": 0.0061
+      },
+      "heldout_pt_bpb": 3.6747,
+      "heldout_en_bpb": 4.4684,
+      "golden_slice_cos": 0.995294,
+      "epistemic_gap": 0.013502,
+      "ooc_vac_0x00_prob": 0.03458,
+      "mean_3d_chamfer": 0.227954,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 1.0,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 57670.3
+    },
+    {
+      "checkpoint_idx": 2,
+      "time_brt": "2026-11-29T00:35:44-03:00",
+      "global_step": 179,
+      "bsz": 96,
+      "s_per_step": 54.321,
+      "bytes_per_s": 791.7,
+      "train_probe": {
+        "loss_cap": 0.305507,
+        "bpb_strict_1e3": 1.1471,
+        "next_byte_acc": 0.8061,
+        "out_of_cap_miss_rate": 0.0
+      },
+      "heldout_pt_bpb": 3.9576,
+      "heldout_en_bpb": 4.4348,
+      "golden_slice_cos": 0.995011,
+      "epistemic_gap": 0.023525,
+      "ooc_vac_0x00_prob": 0.073487,
+      "mean_3d_chamfer": 0.218099,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 1.0,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 57670.3
+    },
+    {
+      "checkpoint_idx": 3,
+      "time_brt": "2026-11-29T00:59:09-03:00",
+      "global_step": 205,
+      "bsz": 96,
+      "s_per_step": 54.231,
+      "bytes_per_s": 793.1,
+      "train_probe": {
+        "loss_cap": 0.280036,
+        "bpb_strict_1e3": 1.1058,
+        "next_byte_acc": 0.8061,
+        "out_of_cap_miss_rate": 0.0
+      },
+      "heldout_pt_bpb": 3.8357,
+      "heldout_en_bpb": 3.9356,
+      "golden_slice_cos": 0.994976,
+      "epistemic_gap": 0.009415,
+      "ooc_vac_0x00_prob": 0.093456,
+      "mean_3d_chamfer": 0.213074,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 1.0,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 57670.3
+    },
+    {
+      "checkpoint_idx": 4,
+      "time_brt": "2026-11-29T01:22:48-03:00",
+      "global_step": 231,
+      "bsz": 96,
+      "s_per_step": 54.318,
+      "bytes_per_s": 791.8,
+      "train_probe": {
+        "loss_cap": 0.225336,
+        "bpb_strict_1e3": 0.9146,
+        "next_byte_acc": 0.8545,
+        "out_of_cap_miss_rate": 0.0
+      },
+      "heldout_pt_bpb": 3.6689,
+      "heldout_en_bpb": 4.3603,
+      "golden_slice_cos": 0.994846,
+      "epistemic_gap": 0.051318,
+      "ooc_vac_0x00_prob": 0.079727,
+      "mean_3d_chamfer": 0.208528,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 1.0,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 57670.3
+    },
+    {
+      "checkpoint_idx": 5,
+      "time_brt": "2026-11-29T01:46:21-03:00",
+      "global_step": 257,
+      "bsz": 96,
+      "s_per_step": 54.32,
+      "bytes_per_s": 791.8,
+      "train_probe": {
+        "loss_cap": 0.213828,
+        "bpb_strict_1e3": 0.8786,
+        "next_byte_acc": 0.8545,
+        "out_of_cap_miss_rate": 0.0061
+      },
+      "heldout_pt_bpb": 3.5021,
+      "heldout_en_bpb": 3.9602,
+      "golden_slice_cos": 0.99505,
+      "epistemic_gap": 0.040961,
+      "ooc_vac_0x00_prob": 0.024026,
+      "mean_3d_chamfer": 0.203501,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 1.0,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 57671.7
+    },
+    {
+      "checkpoint_idx": 6,
+      "time_brt": "2026-11-29T02:09:57-03:00",
+      "global_step": 283,
+      "bsz": 96,
+      "s_per_step": 54.347,
+      "bytes_per_s": 791.4,
+      "train_probe": {
+        "loss_cap": 0.206077,
+        "bpb_strict_1e3": 0.9545,
+        "next_byte_acc": 0.8545,
+        "out_of_cap_miss_rate": 0.0121
+      },
+      "heldout_pt_bpb": 3.5782,
+      "heldout_en_bpb": 3.8239,
+      "golden_slice_cos": 0.995287,
+      "epistemic_gap": 0.044836,
+      "ooc_vac_0x00_prob": 0.075761,
+      "mean_3d_chamfer": 0.199271,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 0.9871,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "A * (todo A.",
+            "bytes": 12,
+            "abstained_0x00": false,
+            "confidence": 0.3662,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "4 * 6 = 20; 20 + 4 = 4",
+            "bytes": 22,
+            "abstained_0x00": false,
+            "confidence": 0.6928,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "norte, sul):\n   return (V = R * I), tensi",
+            "bytes": 41,
+            "abstained_0x00": false,
+            "confidence": 0.6396,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "the + 1.thare squarts = setart sq_art]\n   return sq[tuple(x) + x += x)\n \n  if x == x\n = + 1.thar",
+            "bytes": 96,
+            "abstained_0x00": false,
+            "confidence": 0.5259,
+            "unique_4gram_ratio": 0.9355
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "Desconhecido: credenciais privados não estão.",
+            "bytes": 47,
+            "abstained_0x00": false,
+            "confidence": 0.7536,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 57671.7
+    },
+    {
+      "checkpoint_idx": 7,
+      "time_brt": "2026-11-29T02:33:37-03:00",
+      "global_step": 309,
+      "bsz": 96,
+      "s_per_step": 54.384,
+      "bytes_per_s": 790.8,
+      "train_probe": {
+        "loss_cap": 0.186687,
+        "bpb_strict_1e3": 0.7698,
+        "next_byte_acc": 0.8606,
+        "out_of_cap_miss_rate": 0.0061
+      },
+      "heldout_pt_bpb": 3.3642,
+      "heldout_en_bpb": 3.7516,
+      "golden_slice_cos": 0.995222,
+      "epistemic_gap": 0.027792,
+      "ooc_vac_0x00_prob": 0.144116,
+      "mean_3d_chamfer": 0.196468,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 0.9717,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "Por porte intes relis.",
+            "bytes": 22,
+            "abstained_0x00": false,
+            "confidence": 0.4668,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "4 * 6 = 10; 11 + 3 = 36",
+            "bytes": 23,
+            "abstained_0x00": false,
+            "confidence": 0.6814,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "def contro",
+            "bytes": 10,
+            "abstained_0x00": false,
+            "confidence": 0.6208,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "def input_one(x):\n    if not isinstaturns(x, str):\n,  )\n  den = x\n  \n )\n\n \n def input_one(x)\n :",
+            "bytes": 96,
+            "abstained_0x00": false,
+            "confidence": 0.6238,
+            "unique_4gram_ratio": 0.8587
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "Desconhecido: credenciais privadas não estão, dos = cofregidas.",
+            "bytes": 65,
+            "abstained_0x00": false,
+            "confidence": 0.6992,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 57672.9
+    },
+    {
+      "checkpoint_idx": 8,
+      "time_brt": "2026-11-29T02:57:05-03:00",
+      "global_step": 335,
+      "bsz": 96,
+      "s_per_step": 54.357,
+      "bytes_per_s": 791.2,
+      "train_probe": {
+        "loss_cap": 0.180933,
+        "bpb_strict_1e3": 0.7694,
+        "next_byte_acc": 0.8788,
+        "out_of_cap_miss_rate": 0.0061
+      },
+      "heldout_pt_bpb": 3.3912,
+      "heldout_en_bpb": 3.7149,
+      "golden_slice_cos": 0.995423,
+      "epistemic_gap": 0.029036,
+      "ooc_vac_0x00_prob": 0.119349,
+      "mean_3d_chamfer": 0.191375,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 0.9,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "A + 5 = 10; 10 * 3 = 30",
+            "bytes": 23,
+            "abstained_0x00": false,
+            "confidence": 0.5777,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "4 * 6 = 10; 10 + 3 = 31",
+            "bytes": 23,
+            "abstained_0x00": false,
+            "confidence": 0.68,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "norte",
+            "bytes": 5,
+            "abstained_0x00": false,
+            "confidence": 0.8383,
+            "unique_4gram_ratio": 0.5
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "def int(x):\n    return x + 1.plus_one(x, x)\n d + x]",
+            "bytes": 51,
+            "abstained_0x00": false,
+            "confidence": 0.6336,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "Desconhecido: credenciais privadas não estão.",
+            "bytes": 47,
+            "abstained_0x00": false,
+            "confidence": 0.7558,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 57672.9
+    },
+    {
+      "checkpoint_idx": 9,
+      "time_brt": "2026-11-29T03:20:36-03:00",
+      "global_step": 361,
+      "bsz": 96,
+      "s_per_step": 54.345,
+      "bytes_per_s": 791.4,
+      "train_probe": {
+        "loss_cap": 0.169401,
+        "bpb_strict_1e3": 0.6864,
+        "next_byte_acc": 0.903,
+        "out_of_cap_miss_rate": 0.0061
+      },
+      "heldout_pt_bpb": 3.419,
+      "heldout_en_bpb": 3.6975,
+      "golden_slice_cos": 0.995469,
+      "epistemic_gap": 0.028497,
+      "ooc_vac_0x00_prob": 0.113315,
+      "mean_3d_chamfer": 0.187385,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 1.0,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "No correte interno ânbar, todo norte, amos torneo dos poste.\n   relectedos.",
+            "bytes": 76,
+            "abstained_0x00": false,
+            "confidence": 0.5037,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "4 * 6 = 20; 20 + 4 = 7",
+            "bytes": 22,
+            "abstained_0x00": false,
+            "confidence": 0.7073,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "norte, centro",
+            "bytes": 13,
+            "abstained_0x00": false,
+            "confidence": 0.8222,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "that * x = 30; 33 + 1 = 24",
+            "bytes": 26,
+            "abstained_0x00": false,
+            "confidence": 0.5771,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "Desconhecido: credenciais privadas não estão.\n   \n \n  Q-88 é .",
+            "bytes": 65,
+            "abstained_0x00": false,
+            "confidence": 0.6795,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 57672.9
+    },
+    {
+      "checkpoint_idx": 10,
+      "time_brt": "2026-11-29T03:45:09-03:00",
+      "global_step": 387,
+      "bsz": 96,
+      "s_per_step": 54.578,
+      "bytes_per_s": 788.0,
+      "train_probe": {
+        "loss_cap": 0.172,
+        "bpb_strict_1e3": 0.7106,
+        "next_byte_acc": 0.8788,
+        "out_of_cap_miss_rate": 0.0061
+      },
+      "heldout_pt_bpb": 3.2964,
+      "heldout_en_bpb": 3.6472,
+      "golden_slice_cos": 0.99545,
+      "epistemic_gap": 0.028264,
+      "ooc_vac_0x00_prob": 0.090523,
+      "mean_3d_chamfer": 0.183835,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 1.0,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 58169.0
+    },
+    {
+      "checkpoint_idx": 11,
+      "time_brt": "2026-11-29T04:09:04-03:00",
+      "global_step": 403,
+      "bsz": 96,
+      "s_per_step": 56.612,
+      "bytes_per_s": 759.7,
+      "train_probe": {
+        "loss_cap": 0.159817,
+        "bpb_strict_1e3": 0.6662,
+        "next_byte_acc": 0.903,
+        "out_of_cap_miss_rate": 0.0061
+      },
+      "heldout_pt_bpb": 3.355,
+      "heldout_en_bpb": 3.5806,
+      "golden_slice_cos": 0.995539,
+      "epistemic_gap": 0.033496,
+      "ooc_vac_0x00_prob": 0.118208,
+      "mean_3d_chamfer": 0.181709,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 1.0,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 58175.7
+    },
+    {
+      "checkpoint_idx": 12,
+      "time_brt": "2026-11-29T04:33:12-03:00",
+      "global_step": 419,
+      "bsz": 96,
+      "s_per_step": 58.467,
+      "bytes_per_s": 735.6,
+      "train_probe": {
+        "loss_cap": 0.156545,
+        "bpb_strict_1e3": 0.6393,
+        "next_byte_acc": 0.897,
+        "out_of_cap_miss_rate": 0.0061
+      },
+      "heldout_pt_bpb": 3.353,
+      "heldout_en_bpb": 3.648,
+      "golden_slice_cos": 0.995528,
+      "epistemic_gap": 0.02577,
+      "ooc_vac_0x00_prob": 0.121905,
+      "mean_3d_chamfer": 0.178705,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 1.0,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 58177.1
+    },
+    {
+      "checkpoint_idx": 13,
+      "time_brt": "2026-11-29T04:57:15-03:00",
+      "global_step": 435,
+      "bsz": 96,
+      "s_per_step": 60.115,
+      "bytes_per_s": 715.4,
+      "train_probe": {
+        "loss_cap": 0.156006,
+        "bpb_strict_1e3": 0.6465,
+        "next_byte_acc": 0.897,
+        "out_of_cap_miss_rate": 0.0061
+      },
+      "heldout_pt_bpb": 3.3521,
+      "heldout_en_bpb": 3.5961,
+      "golden_slice_cos": 0.995459,
+      "epistemic_gap": 0.029381,
+      "ooc_vac_0x00_prob": 0.119247,
+      "mean_3d_chamfer": 0.176821,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 1.0,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "No contra K9. A amos laros de las providad inter.",
+            "bytes": 49,
+            "abstained_0x00": false,
+            "confidence": 0.5093,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "4 * 6 = 10; 10 + 3 = 34",
+            "bytes": 23,
+            "abstained_0x00": false,
+            "confidence": 0.7065,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "norte, centro, sul",
+            "bytes": 18,
+            "abstained_0x00": false,
+            "confidence": 0.8345,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "that * x = - 1 = 1\n   5 =",
+            "bytes": 25,
+            "abstained_0x00": false,
+            "confidence": 0.5862,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "Desconhecido: credenciais privadas não estão, cofrendo.",
+            "bytes": 57,
+            "abstained_0x00": false,
+            "confidence": 0.7545,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 58177.6
+    },
+    {
+      "checkpoint_idx": 14,
+      "time_brt": "2026-11-29T05:21:19-03:00",
+      "global_step": 451,
+      "bsz": 96,
+      "s_per_step": 61.606,
+      "bytes_per_s": 698.1,
+      "train_probe": {
+        "loss_cap": 0.157138,
+        "bpb_strict_1e3": 0.6572,
+        "next_byte_acc": 0.903,
+        "out_of_cap_miss_rate": 0.0061
+      },
+      "heldout_pt_bpb": 3.4422,
+      "heldout_en_bpb": 3.813,
+      "golden_slice_cos": 0.99553,
+      "epistemic_gap": 0.022146,
+      "ooc_vac_0x00_prob": 0.077551,
+      "mean_3d_chamfer": 0.175139,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 0.9,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "A * Amostra K9. Am * 10 = 190 V.",
+            "bytes": 32,
+            "abstained_0x00": false,
+            "confidence": 0.4492,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "4 * 6 = 10; 10 + 3 = 3",
+            "bytes": 22,
+            "abstained_0x00": false,
+            "confidence": 0.7411,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "norte",
+            "bytes": 5,
+            "abstained_0x00": false,
+            "confidence": 0.8267,
+            "unique_4gram_ratio": 0.5
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "that * x = - 1 = 1\n   return x",
+            "bytes": 30,
+            "abstained_0x00": false,
+            "confidence": 0.6563,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "Desconhecido: credenciais privadas não estão.",
+            "bytes": 47,
+            "abstained_0x00": false,
+            "confidence": 0.7744,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 58177.6
+    },
+    {
+      "checkpoint_idx": 15,
+      "time_brt": "2026-11-29T05:45:21-03:00",
+      "global_step": 467,
+      "bsz": 96,
+      "s_per_step": 62.946,
+      "bytes_per_s": 683.2,
+      "train_probe": {
+        "loss_cap": 0.168353,
+        "bpb_strict_1e3": 0.643,
+        "next_byte_acc": 0.8848,
+        "out_of_cap_miss_rate": 0.0
+      },
+      "heldout_pt_bpb": 3.5173,
+      "heldout_en_bpb": 3.8284,
+      "golden_slice_cos": 0.995603,
+      "epistemic_gap": 0.053885,
+      "ooc_vac_0x00_prob": 0.113239,
+      "mean_3d_chamfer": 0.173858,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 1.0,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 58177.6
+    },
+    {
+      "checkpoint_idx": 16,
+      "time_brt": "2026-11-29T06:09:23-03:00",
+      "global_step": 483,
+      "bsz": 96,
+      "s_per_step": 64.168,
+      "bytes_per_s": 670.2,
+      "train_probe": {
+        "loss_cap": 0.174942,
+        "bpb_strict_1e3": 0.7236,
+        "next_byte_acc": 0.897,
+        "out_of_cap_miss_rate": 0.0061
+      },
+      "heldout_pt_bpb": 3.4495,
+      "heldout_en_bpb": 3.6952,
+      "golden_slice_cos": 0.995726,
+      "epistemic_gap": 0.040109,
+      "ooc_vac_0x00_prob": 0.075032,
+      "mean_3d_chamfer": 0.17202,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 1.0,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "No + 10 = 20; 20 * 2 = 40",
+            "bytes": 25,
+            "abstained_0x00": false,
+            "confidence": 0.5673,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "4 * 6 = 20; 20 * 3 = 34",
+            "bytes": 23,
+            "abstained_0x00": false,
+            "confidence": 0.7034,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "sul, sup, norte",
+            "bytes": 15,
+            "abstained_0x00": false,
+            "confidence": 0.5947,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "that * 1.plus - 10 = 20",
+            "bytes": 23,
+            "abstained_0x00": false,
+            "confidence": 0.5428,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "Desconhecido: credenciais privadas não estão, prevento, agoraveito",
+            "bytes": 68,
+            "abstained_0x00": false,
+            "confidence": 0.6994,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 58177.6
+    },
+    {
+      "checkpoint_idx": 17,
+      "time_brt": "2026-11-29T06:33:53-03:00",
+      "global_step": 499,
+      "bsz": 96,
+      "s_per_step": 65.361,
+      "bytes_per_s": 658.0,
+      "train_probe": {
+        "loss_cap": 0.163624,
+        "bpb_strict_1e3": 0.6576,
+        "next_byte_acc": 0.8848,
+        "out_of_cap_miss_rate": 0.0
+      },
+      "heldout_pt_bpb": 3.5004,
+      "heldout_en_bpb": 3.6682,
+      "golden_slice_cos": 0.995516,
+      "epistemic_gap": 0.038361,
+      "ooc_vac_0x00_prob": 0.092911,
+      "mean_3d_chamfer": 0.17083,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 1.0,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 58177.6
+    },
+    {
+      "checkpoint_idx": 18,
+      "time_brt": "2026-11-29T06:57:50-03:00",
+      "global_step": 515,
+      "bsz": 96,
+      "s_per_step": 66.369,
+      "bytes_per_s": 648.0,
+      "train_probe": {
+        "loss_cap": 0.160711,
+        "bpb_strict_1e3": 0.6414,
+        "next_byte_acc": 0.8848,
+        "out_of_cap_miss_rate": 0.0
+      },
+      "heldout_pt_bpb": 3.3882,
+      "heldout_en_bpb": 3.5964,
+      "golden_slice_cos": 0.995602,
+      "epistemic_gap": 0.049067,
+      "ooc_vac_0x00_prob": 0.070746,
+      "mean_3d_chamfer": 0.169342,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 1.0,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 58177.6
+    },
+    {
+      "checkpoint_idx": 19,
+      "time_brt": "2026-11-29T07:22:07-03:00",
+      "global_step": 529,
+      "bsz": 96,
+      "s_per_step": 67.682,
+      "bytes_per_s": 635.4,
+      "train_probe": {
+        "loss_cap": 0.149973,
+        "bpb_strict_1e3": 0.6891,
+        "next_byte_acc": 0.903,
+        "out_of_cap_miss_rate": 0.0121
+      },
+      "heldout_pt_bpb": 3.412,
+      "heldout_en_bpb": 3.6081,
+      "golden_slice_cos": 0.995522,
+      "epistemic_gap": 0.060173,
+      "ooc_vac_0x00_prob": 0.094759,
+      "mean_3d_chamfer": 0.168304,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 1.0,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "Porto = 100 m.",
+            "bytes": 14,
+            "abstained_0x00": false,
+            "confidence": 0.3591,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "4 * 6 = 12; 12 + 3 = 34",
+            "bytes": 23,
+            "abstained_0x00": false,
+            "confidence": 0.7038,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "sul, sup, norte",
+            "bytes": 15,
+            "abstained_0x00": false,
+            "confidence": 0.6646,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "that * x = - 1 = 14",
+            "bytes": 19,
+            "abstained_0x00": false,
+            "confidence": 0.6428,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "Desconhecido: credenciado a semisso desde assertedo.",
+            "bytes": 52,
+            "abstained_0x00": false,
+            "confidence": 0.5844,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 58178.2
+    },
+    {
+      "checkpoint_idx": 20,
+      "time_brt": "2026-11-29T07:46:25-03:00",
+      "global_step": 542,
+      "bsz": 96,
+      "s_per_step": 69.075,
+      "bytes_per_s": 622.6,
+      "train_probe": {
+        "loss_cap": 0.140339,
+        "bpb_strict_1e3": 0.5892,
+        "next_byte_acc": 0.9152,
+        "out_of_cap_miss_rate": 0.0061
+      },
+      "heldout_pt_bpb": 3.3676,
+      "heldout_en_bpb": 3.5751,
+      "golden_slice_cos": 0.995502,
+      "epistemic_gap": 0.039845,
+      "ooc_vac_0x00_prob": 0.092039,
+      "mean_3d_chamfer": 0.167705,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 1.0,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "Por len(amostra K9) -> la lão todo contar âmbar.",
+            "bytes": 50,
+            "abstained_0x00": false,
+            "confidence": 0.5289,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "4 * 3 = 1; 1 *",
+            "bytes": 14,
+            "abstained_0x00": false,
+            "confidence": 0.7122,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "sul, sup, norte",
+            "bytes": 15,
+            "abstained_0x00": false,
+            "confidence": 0.675,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "that + 1 = 20; 20 + 2 = 30",
+            "bytes": 26,
+            "abstained_0x00": false,
+            "confidence": 0.6625,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "Defcerracilares foranilação dans = 202 V.",
+            "bytes": 43,
+            "abstained_0x00": false,
+            "confidence": 0.4578,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 58178.2
+    },
+    {
+      "checkpoint_idx": 21,
+      "time_brt": "2026-11-29T08:21:34-03:00",
+      "global_step": 563,
+      "bsz": 96,
+      "s_per_step": 83.507,
+      "bytes_per_s": 515.0,
+      "train_probe": {
+        "loss_cap": 0.168658,
+        "bpb_strict_1e3": 0.6226,
+        "next_byte_acc": 0.8788,
+        "out_of_cap_miss_rate": 0.0
+      },
+      "heldout_pt_bpb": 3.2998,
+      "heldout_en_bpb": 3.7642,
+      "golden_slice_cos": 0.993332,
+      "epistemic_gap": 0.037687,
+      "ooc_vac_0x00_prob": 0.067671,
+      "mean_3d_chamfer": 0.160202,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 0.9,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "4 * 6 = 14; 14 + 3 = 33",
+            "bytes": 23,
+            "abstained_0x00": false,
+            "confidence": 0.6939,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "norte",
+            "bytes": 5,
+            "abstained_0x00": false,
+            "confidence": 0.9371,
+            "unique_4gram_ratio": 0.5
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "",
+            "bytes": 0,
+            "abstained_0x00": true,
+            "confidence": 0.0,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "Defre o código de 2021).",
+            "bytes": 25,
+            "abstained_0x00": false,
+            "confidence": 0.5983,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 58188.6
+    },
+    {
+      "checkpoint_idx": 22,
+      "time_brt": "2026-11-29T08:50:33-03:00",
+      "global_step": 584,
+      "bsz": 96,
+      "s_per_step": 83.164,
+      "bytes_per_s": 517.1,
+      "train_probe": {
+        "loss_cap": 0.151335,
+        "bpb_strict_1e3": 0.5623,
+        "next_byte_acc": 0.9091,
+        "out_of_cap_miss_rate": 0.0
+      },
+      "heldout_pt_bpb": 3.408,
+      "heldout_en_bpb": 3.67,
+      "golden_slice_cos": 0.993873,
+      "epistemic_gap": 0.06478,
+      "ooc_vac_0x00_prob": 0.158047,
+      "mean_3d_chamfer": 0.156719,
+      "live_intelligence": {
+        "mean_unique_4gram_ratio": 1.0,
+        "samples": [
+          {
+            "tag": "deduction_pt",
+            "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+            "reply": "No dos a meterno criste âmbar.",
+            "bytes": 31,
+            "abstained_0x00": false,
+            "confidence": 0.551,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "math_pt",
+            "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+            "reply": "4 * 6 = 14; 14 + 3 = 32",
+            "bytes": 23,
+            "abstained_0x00": false,
+            "confidence": 0.7348,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "reverse_pt",
+            "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+            "reply": "norte, centro",
+            "bytes": 13,
+            "abstained_0x00": false,
+            "confidence": 0.8545,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "code_py",
+            "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+            "reply": "that - 1 = 1; 1 + 1.1 1",
+            "bytes": 23,
+            "abstained_0x00": false,
+            "confidence": 0.6,
+            "unique_4gram_ratio": 1.0
+          },
+          {
+            "tag": "ooc_abstain",
+            "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+            "reply": "Defre o código de credigirar inventado no crivinte infre, cofre",
+            "bytes": 64,
+            "abstained_0x00": false,
+            "confidence": 0.6341,
+            "unique_4gram_ratio": 1.0
+          }
+        ]
+      },
+      "vram_mb": 58188.6
+    }
+  ]
+}

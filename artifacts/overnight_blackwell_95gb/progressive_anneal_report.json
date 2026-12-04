@@ -1,0 +1,252 @@
+{
+  "completed_at_brt": "2026-11-29T16:33:35-03:00",
+  "gpu": "NVIDIA L4",
+  "vram_peak_mb": 7966.8,
+  "wall_minutes": 82.4,
+  "source_checkpoint": "/content/out_overnight/best_plastic_mos.pt",
+  "winning_crystal_stage": "M3b_locked_pole_polish",
+  "sfield_scar_bytes": 30710400,
+  "pointflow_scar_bytes": 329680,
+  "export_parity": {
+    "max_abs_score_diff": 0.0,
+    "cosine_similarity": 1.0,
+    "crc32_tamper_rejected": true,
+    "scache_o1_mmap": {
+      "bytes_by_T": {
+        "64": 6215154,
+        "256": 6215154,
+        "1024": 6215154,
+        "2048": 6215154
+      },
+      "delta_bytes": 0
+    }
+  },
+  "m0_plastic_baseline": {
+    "bpb": {
+      "pt_bpb": 3.8583,
+      "en_bpb": 4.4832,
+      "mean_bpb": 4.1707,
+      "pt_miss": 0.0565,
+      "en_miss": 0.0629
+    },
+    "live_intelligence": {
+      "mean_unique_4gram_ratio": 1.0,
+      "sample_deduction_pt": ""
+    }
+  },
+  "m1_zero_step_exact_atls": {
+    "bpb": {
+      "pt_bpb": 7.2706,
+      "en_bpb": 7.6747,
+      "mean_bpb": 7.4726,
+      "pt_miss": 0.2203,
+      "en_miss": 0.1766
+    }
+  },
+  "progressive_stages": [
+    {
+      "stage": "Estágio 1 (30% Cristal | q<=72)",
+      "alpha": 0.3,
+      "q_cap": 72,
+      "fast_rank": 16,
+      "steps": 8,
+      "lr": 0.0028,
+      "last_loss_cap": 0.37753,
+      "pt_bpb": 3.4723,
+      "en_bpb": 3.7987,
+      "mean_bpb": 3.6355,
+      "pt_miss": 0.0282,
+      "en_miss": 0.0329
+    },
+    {
+      "stage": "Estágio 2 (58% Cristal | q<=40)",
+      "alpha": 0.4,
+      "q_cap": 40,
+      "fast_rank": 16,
+      "steps": 8,
+      "lr": 0.0022,
+      "last_loss_cap": 0.29015,
+      "pt_bpb": 4.048,
+      "en_bpb": 4.2915,
+      "mean_bpb": 4.1698,
+      "pt_miss": 0.0678,
+      "en_miss": 0.0599
+    },
+    {
+      "stage": "Estágio 3 (81% Cristal | q<=18)",
+      "alpha": 0.55,
+      "q_cap": 18,
+      "fast_rank": 0,
+      "steps": 8,
+      "lr": 0.0018,
+      "last_loss_cap": 0.36762,
+      "pt_bpb": 4.7487,
+      "en_bpb": 4.9604,
+      "mean_bpb": 4.8545,
+      "pt_miss": 0.0932,
+      "en_miss": 0.0868
+    },
+    {
+      "stage": "Estágio 4 (94% Cristal | q<=6)",
+      "alpha": 0.7,
+      "q_cap": 6,
+      "fast_rank": 0,
+      "steps": 8,
+      "lr": 0.0014,
+      "last_loss_cap": 0.5791,
+      "pt_bpb": 4.9899,
+      "en_bpb": 5.2792,
+      "mean_bpb": 5.1345,
+      "pt_miss": 0.0932,
+      "en_miss": 0.0898
+    },
+    {
+      "stage": "Estágio 5 (100% Trava Cristal)",
+      "alpha": 1.0,
+      "q_cap": null,
+      "fast_rank": 0,
+      "steps": 0,
+      "lr": 0.0,
+      "last_loss_cap": 0.0,
+      "pt_bpb": 5.5408,
+      "en_bpb": 6.0528,
+      "mean_bpb": 5.7968,
+      "pt_miss": 0.113,
+      "en_miss": 0.1287
+    }
+  ],
+  "m3a_direct_crystal_polish": {
+    "bpb": {
+      "pt_bpb": 5.0064,
+      "en_bpb": 5.3645,
+      "mean_bpb": 5.1854,
+      "pt_miss": 0.1017,
+      "en_miss": 0.0988
+    }
+  },
+  "m3b_locked_pole_polish": {
+    "bpb": {
+      "pt_bpb": 4.9233,
+      "en_bpb": 5.3154,
+      "mean_bpb": 5.1194,
+      "pt_miss": 0.0989,
+      "en_miss": 0.0988
+    }
+  },
+  "final_mmap_crystal_eval": {
+    "train_probe": {
+      "loss_cap": 0.685534,
+      "bpb_strict_1e3": 2.9982,
+      "next_byte_acc": 0.4813,
+      "out_of_cap_miss_rate": 0.02
+    },
+    "heldout_prose_pt": {
+      "bpb": 4.8497,
+      "bpb_strict_1e3": 4.8497,
+      "bpb_smoothed_0p05": 4.3676,
+      "tsallis_fenchel_young_loss": 0.96585,
+      "out_of_cap_miss_rate": 0.0932,
+      "top1_byte_acc": 0.2627,
+      "top5_byte_acc": 0.6356
+    },
+    "heldout_prose_en": {
+      "bpb": 5.3028,
+      "bpb_strict_1e3": 5.3028,
+      "bpb_smoothed_0p05": 4.7578,
+      "tsallis_fenchel_young_loss": 1.04047,
+      "out_of_cap_miss_rate": 0.0958,
+      "top1_byte_acc": 0.1287,
+      "top5_byte_acc": 0.6018
+    },
+    "heldout_multihop_span": {
+      "loss_cap": 0.423059,
+      "bpb_strict_1e3": 1.6205,
+      "next_byte_acc": 0.7146,
+      "out_of_cap_miss_rate": 0.0033
+    },
+    "heldout_multihop_pref": {
+      "n_tasks": 16,
+      "preferred_frac": 1.0,
+      "mean_fy_margin": 0.424179,
+      "mean_expected_fy": 0.421651,
+      "mean_distractor_fy": 0.84583
+    },
+    "heldout_nonce_world_pref": {
+      "n_tasks": 8,
+      "preferred_frac": 0.0,
+      "mean_fy_margin": -0.150573,
+      "mean_expected_fy": 0.827393,
+      "mean_distractor_fy": 0.67682
+    },
+    "heldout_golden_slice": {
+      "raw_s_world_cos": 0.994649,
+      "p_perp_lang_cos": 0.997692,
+      "golden_lift": 0.003043
+    },
+    "heldout_epistemic_ooc": {
+      "in_cone_max_w_cos": 0.077571,
+      "ooc_max_w_cos": 0.080759,
+      "max_w_cos_gap": -0.003187,
+      "in_cone_vac_0x00_prob": 0.000197,
+      "ooc_vac_0x00_prob": 0.072286
+    },
+    "pointflow_chamfer_l2": {
+      "per_shape": [
+        0.156144,
+        0.148307,
+        0.130736
+      ],
+      "mean": 0.145062
+    }
+  },
+  "final_mmap_live_intelligence": {
+    "mean_unique_4gram_ratio": 0.8,
+    "samples": [
+      {
+        "tag": "deduction_pt",
+        "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+        "reply": "",
+        "bytes": 6,
+        "abstained_0x00": false,
+        "confidence": 0.392,
+        "unique_4gram_ratio": 0.5
+      },
+      {
+        "tag": "math_pt",
+        "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+        "reply": "4 * 4 = 44 42 47 487 =.",
+        "bytes": 23,
+        "abstained_0x00": false,
+        "confidence": 0.4202,
+        "unique_4gram_ratio": 1.0
+      },
+      {
+        "tag": "reverse_pt",
+        "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+        "reply": "",
+        "bytes": 0,
+        "abstained_0x00": true,
+        "confidence": 0.0,
+        "unique_4gram_ratio": 1.0
+      },
+      {
+        "tag": "code_py",
+        "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+        "reply": "",
+        "bytes": 0,
+        "abstained_0x00": true,
+        "confidence": 0.0,
+        "unique_4gram_ratio": 1.0
+      },
+      {
+        "tag": "ooc_abstain",
+        "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+        "reply": "def",
+        "bytes": 10,
+        "abstained_0x00": false,
+        "confidence": 0.4005,
+        "unique_4gram_ratio": 0.5
+      }
+    ]
+  }
+}

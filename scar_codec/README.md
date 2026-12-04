@@ -1,84 +1,66 @@
-# `scar_codec` (`v6.0` / `v6.3-Biorthogonal`) — Zero-PyTorch C99/SIMD Physical Signal, FITS/Zarr Cube, Conway–Sloane $E_8$ & Constant-Memory Dual Telemetry Library
+# `scar_codec` (`v6.5.0`) — Hardened Zero-PyTorch C99/SIMD Biorthogonal Lattice Codec, Zarr/FITS Cube Engine & Constant-Memory Dual Telemetry Library
 
 [![License: MIT](https://img.shields.io/badge/License-MIT%20(Code)%20%7C%20CC--BY--4.0%20(Report)-blue.svg)](../LICENSE)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10+-blue.svg)](https://www.python.org/downloads/)
 [![Zero PyTorch Required](https://img.shields.io/badge/Dependencies-NumPy%20%2B%20Auto%20C99%2FSIMD%20(PyTorch%20Optional)-0d9488.svg)](numpy_engine.py)
-[![C/SIMD Speed](https://img.shields.io/badge/O(1)%20Block%20Read-0.376%20%C2%B5s%20C99%2FSIMD%20mmap%20(25%2C991x%20%3E%20SPERR)-16a34a.svg)](c_kernels.c)
+[![C/SIMD Speed](https://img.shields.io/badge/O(1)%20Block%20Read-0.44%20%C2%B5s%20Batched%20%7C%201.9%20%C2%B5s%201--Call%20mmap-16a34a.svg)](c_kernels.c)
 [![Zenodo Preprint v3.0](https://img.shields.io/badge/Zenodo%20Preprint%20v3.0-10%20Archives%20%7C%20Biorthogonal%20%7C%20SZ3%2FSPERR%20%7C%20E8-0284c7.svg)](../zenodo_deposit_scarcodec_v3_0/ScarCodec_v6_3_Biorthogonal_10Archives_Preprint_v3.0.pdf)
 [![JOSS Paper](https://img.shields.io/badge/JOSS%20Submission%20Ready-paper%2Fpaper.md-7c3aed.svg)](../paper/paper.md)
 
-`scar_codec` extracts the five pure mathematical operators of **Mixture of Scars (`MoS`)** and **`SCache` $\mathcal{O}(1)$** into a standalone, **neural-network-free** signal, scientific array, storage, and black-box telemetry library (`0` dependency on `transformers`, `0` trained weights):
+`scar_codec` (`v6.5.0`) implements the five pure mathematical operators of **Mixture of Scars (`MoS`)** and **`SCache` $\mathcal{O}(1)$** as a standalone, **neural-network-free** scientific array, storage, and black-box telemetry library (`0` dependency on `transformers`, `0` trained weights, `0` Gaussian functions):
 
 1. **Multiplierless Orthonormal `FWHT-64` + Channel Equilibration (`d_eq_f16`):** Spreads localized shock energy isotropically across 64-element blocks using addition/subtraction butterflies only.
-2. **`2 KB` SRAM $D_4/D_4^*$-Seeded `LUT256` Vector Quantizer with Hard-Pinned Exact Vacuum (`0x00`):** Seeded with `121` algebraic shells (`1` origin + `16` $\mathbb{Z}^4$ axes + `72` $D_4$ roots + `32` $D_4^*$ dual vertices) plus `135` data-adapted vectors refined via weighted Lloyd-Max while hard-pinning entry `0` to `(0.0, 0.0, 0.0, 0.0)`, guaranteeing **exact `0.0` reconstruction error** on quiet sky/vacuum blocks without spectral Gibbs ringing.
-3. **`2-Pass INT4 Residual Scar Healing` + Sparse Point-Shock Capture ($\mathcal{O}(1)$ Block Read):** Absorbs correlated coherent structures via low-rank `INT4` factors plus top-$K$ point shocks, supporting random single-block reads in `130.2–133.8 µs` (`24.2×–36.8×` faster than streaming `zlib -9`, with `0.0` full-vs-block discrepancy).
-4. **Blind Covariance `OrthogonalSubspaceProjector` ($P_\perp = \mathbf{I} - \mathbf{U}\mathbf{U}^\top$):** Cancels narrowband/spatial interference calibrated solely from noisy baseline runs (`0` clean-signal oracle).
-5. **Constant-Memory `SurpriseGatedAnomalySCache` (`34,816 B` = `34.8 KB`, $\Delta = 0\text{ B}$):** Fixed-footprint Widrow-Hoff associative black-box recorder (`> 40,000 frames/s`) that ignores stationary background and retains ultra-rare mission faults across arbitrarily long streams, with masked partial-cue hetero-associative sensor reconstruction.
+2. **`2 KB` SRAM $D_4/D_4^*$-Seeded `LUT256` & `1.000 bpw` Conway–Sloane Gosset $E_8$ Quantizers with Hard-Pinned Vacuum (`0x00`):** Guarantees exact `0.0` reconstruction on `Gate G0` pure-zero 64-float blocks (`scales_f16 == 0.0`), paired with an **$\mathcal{O}(1)$ popcount-indexed sparse mixed-block exact-zero policy (`preserve_exact_zeros='auto' | True | False`, Option B)**.
+3. **Biorthogonal Smooth–Shock–Lattice Decoupling (`biorthogonal=True`, $\Delta = +0\text{ B}$) & Sub-Microsecond $\mathcal{O}(1)$ Reads:** Alternating coupled projections across `INT4` low-rank factors, lattice blocks, and sparse shocks (`~0.44 µs/block` batched C99 gather; `~1.9 µs` single-call `ScarMmapFile.read_block_o1` including Python `ctypes` FFI, competitive with `~1.84 µs` `4×64` tile-chunked `ZFP` and `1,160×–4,930×` faster than `SZ3`/`SPERR`).
+4. **Behrens–Scharf Oblique Interference Nulling (`BiorthogonalObliqueProjectorNumPy`, $P_{\text{biorth}} = \mathbf{I} - \mathbf{U}_J \widetilde{\mathbf{U}}_J^\top$):** Temporal-orthogonal out-of-signal jammer estimation (`C V_{\perp, 1:r_J}`) cancels `-60 dB` (`1,000×`) oblique jammers (`31.8°`) with **`100%` target amplitude retention (`cos = 1.0000`)** even when `100×` desired signal is active during calibration.
+5. **Constant-Memory `SurpriseGatedAnomalySCacheNumPy` (`34,816 B` = `34.8 KB`, $\Delta = 0\text{ B}$, `0` Dead Bytes):** Fixed-footprint dual subspace + Widrow-Hoff black-box recorder with stationary variance-step tracking, Grassmannian anti-lockout slot replacement, and observability-regularized partial-cue recall (`~18 µs` C99 Cholesky query).
 
-![ScarCodec v6.3 Biorthogonal Evaluation Across 10 Public Scientific Archives & 2026 SOTA](../zenodo_deposit_scarcodec_v3_0/scarcodec_v6_3_biorthogonal_10archives_v3_0_hero.png)
+![ScarCodec v6.5 Biorthogonal Evaluation Across 10 Public Scientific Archives & 2026 SOTA](../zenodo_deposit_scarcodec_v3_0/scarcodec_v6_3_biorthogonal_10archives_v3_0_hero.png)
 
 ---
 
-## 1. Audited Results on 10 Official Public Scientific Archives Across 8 Sciences (`SHA-256` Verified, Zero Synthetic Data)
+## 1. Exact Zero-Mask Policy (`preserve_exact_zeros='auto' | True | False` — Option B)
 
-Evaluated with **unmodified `scar_codec`** (`synthetic_data_used = false`, `oracle_steering_used = false` in [`../results/scar_codec_public_datasets_v1_0_audit.json`](../results/scar_codec_public_datasets_v1_0_audit.json) and [`../results/scar_codec_expanded_real_physics_v2_0_audit.json`](../results/scar_codec_expanded_real_physics_v2_0_audit.json); `16` official `SHA-256` files across `10` archives):
+Scientific grids exhibit two fundamentally different kinds of `0.0` values: **physical boundary masks** (continental land masks at `0.0 °C`, seasonal polar sea-ice shelves at `0.0 °C`, dry rainfall regions, unexposed FITS borders) versus **isolated zero-crossings** in continuous oscillatory waves (seismograms, ECG/EEG, gravitational-wave strain). `ScarCodec v6.5.0` handles both cleanly via `preserve_exact_zeros` across `NumPyVQ4ScarCodec`, `ScarCodecE8`, `ScarCodecND`, `PhysicalVQ4ScarCodec`, and `ScarZarrCodec`:
 
-| Public Archive (`SHA-256` Verified) | Physical Domain | `ScarCodec` vs. `zlib -9` | Key Empirical Result vs. Byte-Matched Baseline |
+| Mode | Activation Criterion | Binary Representation (`FLAG_HAS_ZERO_MASK = 64`) | Overhead & Reconstruction Guarantee |
+| :--- | :--- | :--- | :--- |
+| **`"auto"` (Default — Option B)** | Uncovered finite `0.0`s outside `Gate G0` / `zero_fiber` occupy **`>= 0.5%`** (`and >= 4` elements) **AND** form at least one **contiguous run of `>= 4` adjacent zeros** along any true tensor axis | `O(1)` popcount-indexed sparse mixed-block stream `[dir_u64 \| prefix_u64 \| masks_u64]` (`0` mask words for `Gate G0` pure `{0.0, NaN}` blocks or pure non-zero blocks; `8 B` per mixed boundary block) | **Exact `0.00000` (`0-ULP`)** across `100%` of 2D coastal land masks (`NOAA OISST`), 3D seasonal sea-ice shelves (`ScarCodecND`), and `ROSAT`/`Bolocam` sky masks; **`+0 B` overhead** on oscillatory waves (`LIGO`, `Tohoku`, `MIT-BIH`, `PhysioNet`, `Spitzer`, `FCRAO`). |
+| **`True`** | At least `1` finite `0.0` falls inside a mixed/uncovered block | Same `O(1)` hardware `POPCNT` rank-indexed stream (`1` bit test + `1` `popcount64` in `c_kernels.c`) | Forces **exact `0.0f`** at every finite zero coordinate even for isolated single-sample zero crossings. |
+| **`False`** | Disabled (`zero_mask_u64 = None`) | `+0 B` (`FLAG_HAS_ZERO_MASK` cleared) | Only `Gate G0` pure-zero 64-float blocks (2D) and `zero_fiber_u64` all-channel zero fibers (3D) lock to `0.0`; maximizes ultra-low-rate `1.000 bpw` `Gosset E8` compression (`17.10×` on `ROSAT` vs. `13.91×` with `'auto'`). |
+
+Before `FWHT-64`, `ASVD`, or `Tucker` projection, masked zero regions inside mixed blocks are smoothly infilled using `float64`-safe local scanline medians (including nearest-valid-latitude propagation across Antarctica in 3D `ScarCodecND`, lowering 3D `NOAA OISST` ocean RMSE to **`0.2117 °C`** vs. `1.0213 °C` `ZFP`), eliminating coastline Gibbs cliffs before restoring exact `0.0f` (followed by `nan_mask_u64` when `preserve_nan=True`).
+
+---
+
+## 2. Audited Results on 10 Official Public Scientific Archives (`SHA-256` Verified, Zero Synthetic Data)
+
+Evaluated with unmodified `scar_codec v6.5.0` ([`../results/scar_codec_full_biorthogonal_physics_v6_2_audit.json`](../results/scar_codec_full_biorthogonal_physics_v6_2_audit.json) and [`../results/scar_codec_v6_3_forensic_real_data_audit.json`](../results/scar_codec_v6_3_forensic_real_data_audit.json); `16` `SHA-256`-verified files across `10` archives):
+
+| Public Archive (`SHA-256` Verified) | Physical Domain | `ScarCodec v6.5` Ratio | Audited Empirical Result & Candid SOTA Comparison |
 | :--- | :--- | :---: | :--- |
-| **`LIGO GW150914`** (`Hanford H1 + Livingston L1`) | Gravitational-wave strain (`4,096 Hz`, `~10⁻¹⁹`) | **`11.72×` E8** (`8.27×` VQ4) vs. `1.08×` | Naive `FP16` underflows `131,072/131,072` samples to `0.0`! Lossless `2⁻⁷⁶` scale + blind pre-merger $P_\perp$ recovers black-hole merger chirp at **`cos = 0.7916`** (`0.8429` at `2.5×10⁻²²` bound) vs. `-0.0289` raw `ZFP`, measures **`+7.08 ms`** `L1→H1` light delay, & retains merger in `O(1)` `SCache`. |
-| **`IRIS / USGS IU.ANMO`** (`2011 Mw 9.1 Tohoku-Oki`) | 3-axis broadband seismogram (`3.125M` counts, HDR `6,615×`) | **`11.35×`** vs. `1.39×` | `47.7×` above `FP16` max (`65,504`)! Lossless `2¹³` scale cuts global 3-axis wavefield RMSE **`2.47×` (`+7.86 dB`)** below matched `ZFP`, preserves 3-axis P-wave onset at **`cos = 0.9958`**, & retains P-wave arrival in `O(1)` `SCache` (`0` in FIFO ring). |
-| **`PhysioNet MIT-BIH 119`** (`30-min Holter ECG`) | Dual-lead clinical ECG (`360 Hz`, `444` cardiologist `PVCs`) | **`13.18×` VQ4** / **`1.53×` IEC ±50 µV** | **`+5.59 dB` higher SNR** than matched `ZFP`; **`0` violations across `1,299,200` samples** under IEC 60601-2-47 (`±50 µV`); `34.8 KB` `SCache` retains **`37` pre-horizon PVCs (`81.2%` purity)** vs. `0` in ring & reconstructs dropped chest lead `V1` from `MLII` at **`cos = 0.9922`**! |
-| **`NOAA PSL OISST v2`** (`[12, 180, 360]` + Land Mask) | 3D global ocean SST cube (`31.76%` dry continent mask) | **`23.60×` 3D Tucker** | Beats matched 3D `ZFP` on ocean RMSE (`1.1074` vs. `1.1359 °C`), locks pure Antarctica continental rows at **exact `0.0000 °C`** (vs. `0.5065 °C` `rFFT` Gibbs bleed), & compresses `1.21×` via `ScarZarrCodec` within AVHRR `±0.30 °C` bound (`0` violations). |
-| **`ROSAT All-Sky Survey`** (`Soft X-Ray FITS`) | High-energy soft X-ray sky (`[240, 480]`, HDR `312.8×`) | **`17.10×` E8** (`10.01×` VQ4) vs. `1.44×` | **`422.8×` lower X-ray binary peak error** than matched `ZFP` (`1,138.5×` lower than `rFFT`), & at `17.10×` (`26.9 KB` `Gosset E8`) achieves **`2.04×` lower peak error** than `CFITSIO fpack`'s `36.1 KB` high-compression floor! |
-| **`PhysioNet EEGMMIDB`** (`S001R01 → S001R04`) | `64`-ch cortical EEG (`160 Hz` Ag/AgCl) | **`10.47×`** vs. `3.17×` | Blind cross-run $P_\perp$: **`+14.63 dB` SNR** (`cos = 0.98267`; **`+8.40 dB`** on physical `C3` Hjorth Laplacian vs. `-4.85 dB` `2-bit` ADC) + `32 → 32` unseen electrode reconstruction at **`cos = 0.99667`** in fixed `34,816 B` ($\Delta = 0\text{ B}$). |
-| **`NASA Space Shuttle`** (`UCI Statlog ID 148`) | Radiator telemetry (`14,500 × 8` sensors) | Fixed **`3,120 B`** ($\Delta = 0\text{ B}$) | Retains **`6/6 = 100.0%`** of ultra-rare critical bypass-valve faults (`0.0414%` prevalence, `40,400 FPS`) vs. **`0/6 = 0.0%`** in an equal-byte (`3,120 B`) circular ring buffer. |
-| **`FCRAO 14-m L1448 13CO`** (`FITS`) | Radio spectral line cube (`[371, 1575]`, HDR `11.7×`) | **`12.14×`** vs. `1.10×` | **`3.83×` lower RMSE** & **`4.6×` lower peak error** vs. byte-matched 2D `FP16 rFFT`; **`36.8×` faster** $\mathcal{O}(1)$ block read (`130.2 µs` vs. `4,789.9 µs` `zlib`). |
-| **`CSO Bolocam Sgr A* 1.1 mm`** (`FITS`) | Submillimeter Galactic Center (`[638, 640]`, HDR `217×`) | **`12.27×`** vs. `1.12×` | **`45.9×` lower bright-core error**, **`6.06×` lower `NaN`-edge ringing**, **`0.0` exact vacuum error** (vs. `0.146` `rFFT` ringing) & **`24.2×` faster** $\mathcal{O}(1)$ read. |
-| **`NASA Spitzer IRAC`** (`FITS`) | Space infrared mosaic (`[513, 1025]`, HDR `968.9×`) | **`11.77×`** vs. `1.14×` | **`2,093.6×` lower top-32 stellar peak error** (`0.999` vs. `2,091.0 MJy/sr` Gibbs ringing in byte-matched `FP16 rFFT`), **`6.00×` lower global RMSE** & **`32.1×` faster** $\mathcal{O}(1)$ read. |
-
-### Monotonic HDR Contrast Scaling Behavior & Comparison vs. Domain-Standard `ZFP` and `CFITSIO FITS fpack` (`v1.1` Audit)
-Across the three public FITS archives, while lossless `zlib -9` stalls at `1.10×–1.14×` on floating-point sky noise, `ScarCodec`'s photometric advantage over global 2D `FP16 rFFT` and local `4×4` block-transform **`ZFP`** (`zfpy` fixed-rate byte-matched) scales monotonically with observational dynamic range ([`../results/scar_codec_public_datasets_v1_1_audit.json`](../results/scar_codec_public_datasets_v1_1_audit.json)):
-
-| Public Archive (Byte-Matched Budget) | `ScarCodec` RMSE / Peak Err | `ZFP` (`zfpy`) RMSE / Peak Err | `FITS fpack` (`RICE_1`) RMSE / Peak Err | Key Structural Finding |
-| :--- | :---: | :---: | :---: | :--- |
-| **`NASA Spitzer IRAC`** (`~178 KB`, `11.8×`, HDR `968.9×`) | `5.135` / **`0.999`** | `20.801` / `1,634.25` | **`1.560`** / `2.743` | **`1,636.2×` lower stellar peak error** & **`4.05×` lower RMSE** than `ZFP`; **`2.75×` lower peak error** than `fpack` (while `fpack` leads diffuse sky RMSE). |
-| **`CSO Bolocam Sgr A*`** (`~133 KB`, `12.3×`, HDR `217.0×`) | **`0.0365`** / **`0.0039`** | `0.0518` / `0.7973` | `0.0407` / `0.0597` | **`ScarCodec` wins BOTH global RMSE and bright-core photometry** against `ZFP` (`204.4×` peak, `0.0` vs `0.422` vacuum leak) and `fpack` (`15.3×` peak). |
-| **`FCRAO 14-m L1448`** (`~193 KB`, `12.1×`, HDR `11.7×`) | `0.0652` / `0.1902` | `0.1864` / `0.8417` | **`0.0618`** / **`0.1148`** | **`2.86×` lower RMSE** & **`4.43×` lower peak error** than `ZFP`; ties `fpack` within `5%` RMSE on smooth low-HDR gas while preserving fixed-stride SIMT GPU access. |
-| **`PhysioNet 64-Ch S001R04`** (`~488 KB`, `10.5×`) | **`+14.63 dB`** (`+8.40 dB` C3) | `+10.13 dB` (`+6.59 dB` C3) | N/A (`1D/2D` sensor stream) | **`+4.50 dB` higher array SNR** than byte-matched `ZFP` (`+7.63 dB` vs raw `ZFP`), capturing non-local cross-scalp spatial correlations invisible to `4×4` blocks. |
-
-### `Min-Heap` Trigger Slots vs. `Widrow-Hoff W_scar` Fast-Weight Ablation
-Within the fixed `34,816 B` ($\Delta = 0\text{ B}$) footprint of `SurpriseGatedAnomalySCache`, the two internal structures serve distinct, experimentally verified roles:
-- **`48`-Slot Priority Trigger Table (`slot_ts_i64` / `slot_vals_f16`):** Retains exact discrete fault timestamps (`6/6 = 100%` on NASA Space Shuttle; identical `3/3` early bursts as a standalone `48`-slot `Min-Heap`).
-- **`Widrow-Hoff` Associative Matrix `W_scar` (`[64, 64]`):** Uniquely reconstructs **simultaneous superposed multi-region anomalies** from partial sensor cues in a single branchless `6.0 µs` GEMV (`3.85×` faster than `23.1 µs` slot scanning), achieving **`cos = 0.8826`** on `32` blind odd cortical electrodes when two orthogonal real `PhysioNet` cortical modes (`|cos| = 0.0012`) co-activate — where discrete single-slot `Min-Heap` nearest-neighbor lookup hits the algebraic $1/\sqrt{2}$ ceiling (**`cos = 0.6917`**).
-
-### 1.5 Modern 2026 Exascale & Streaming SOTA Benchmark (`SZ3`, `SPERR`, `Blosc2 4.15`, `CCSDS-121`, `Frequent Directions`, `Spectral Kurtosis` — [`../results/scar_codec_modern_sota_v3_0_audit.json`](../results/scar_codec_modern_sota_v3_0_audit.json))
-Evaluated directly against native compiled C/C++ implementations of modern 2025/2026 DOE Exascale scientific compressors, Zarr v3 chunked storage engines, spacecraft telemetry standards, and streaming matrix-sketching algorithms (`37/37` adversarial forensic `pytest` checks in [`../tests/test_physics_lab_production_forensic.py`](../tests/test_physics_lab_production_forensic.py)):
-
-| Modern SOTA Competitor (`2026` Native C/C++) | Dataset & Regime | `ScarCodec v6.0` Result | SOTA Competitor Result | Candid Engineering Verdict |
-| :--- | :--- | :---: | :---: | :--- |
-| **`SZ3` (`Argonne DOE Exascale`)** | `CSO Bolocam Sgr A*` (`131.6 KB`, `12.4×`) | **`0.00359 Jy`** peak (`0.0000` vac) | `0.02278 Jy` peak (`0.0252` vac leak) | **`6.35×` lower bright-core error** + exact `0.0` vacuum; `SZ3` leads smooth-background RMSE on diffuse fields. |
-| **`SPERR` (`NCAR SC23 CDF 9/7 + SPECK`)** | `CSO Bolocam Sgr A*` (`131.6 KB`, `12.4×`) | **`0.00359 Jy`** peak (`0.0000` vac) | `0.03348 Jy` peak (`0.0411` vac leak) | **`9.33×` lower bright-core error** + exact `0.0` vacuum; on `ROSAT 17.0×` `Gosset E8` (`14.62` counts) beats `SZ3` (`17.17`), `SPERR` (`24.68`), and `ZFP` (`12,950`). |
-| **`Blosc2 4.15` (`Zstd-9 + BitShuffle` Zarr v3)** | `NASA Spitzer` Random 64-Float Seek | **`4.24 µs` Python / `0.388 µs` C99** (`11.8×–21.3×`) | `9.48 µs` (`1.20×` micro-chunk) / `231 µs` (`1.27×`) | **`2.2×–54×` faster random strip seek** at **`9.8×–17.7×` higher compression** than lossless `Blosc2` (`339× > BitShuffle+Zstd-19`, `771× > NASA CCSDS-121 libaec`). |
-| **`SZ3` / `SPERR` Strict $L_\infty$ (`±50 µV` ECG)** | `MIT-BIH 119` (`1.3M` samples, `0` violations) | `1.53×` ratio · **`4.56 µs` random seek** | `~17.8×` ratio · `4,052 µs` (`SZ3`) / `23,100 µs` (`SPERR`) | **Candid Trade-Off:** Variable-length entropy coders compress smooth $L_\infty$ fields higher, sacrificing fixed-offset SIMT/GPU $\mathcal{O}(1)$ seeks (**`888×–5,062×` slower**). |
-| **`Frequent Directions` (`SIAM J. Comput.` SVD Sketch)** | `MIT-BIH 119` Lead-`V1` Dropout (`34,816 B`) | **`cos = 0.99220`** (`3.76 µs`, `48` timestamps) | `cos = 0.89557` (`22.78 µs`, `0` timestamps) | **`6.1×` faster streaming update** + higher cross-lead `PVC` reconstruction + exact discrete arrhythmia event timestamps. |
-| **`Vitter Algorithm R` & `Nita-Gary SK`** | `NASA Shuttle` (`3,120 B`) & `1,000×` Broadband RFI | **`100.0%` faults** · **`cos = 0.9926` pulsar** | `0.50%` Reservoir · `cos = -0.0068` SK | **`200×` higher rare-fault capture** than uniform reservoir sampling; spatial $P_\perp$ cancels Gaussian broadband jammers invisible to kurtosis `SK ≈ 1.0`. |
-
-### 1.6 Biorthogonal Smooth–Shock–Lattice (`v6.2`) & Multithreaded C99 Conway–Sloane $\mathcal{O}(8)$ + `Gate G0` (`v6.3`) Audit ([`../results/scar_codec_v6_3_forensic_real_data_audit.json`](../results/scar_codec_v6_3_forensic_real_data_audit.json))
-- **Zero-Byte-Overhead Biorthogonal Decoupling (`biorthogonal=True`, $\Delta = +0\text{ B}$ `.scar`):** Alternating coupled projections with exact dual least-squares block scaling $\alpha_b^* = \langle r_b, q_b\rangle / \|q_b\|_2^2$ yields **`+8.56 dB` SNR gain** on `IRIS Tohoku Mw 9.1` (`RMSE 30,848 → 11,518`, `-38.69%` bytes at $\varepsilon=5{,}000$), **`-27.06%` byte savings** on `MIT-BIH 119` under clinical IEC $\pm 50\text{ }\mu\text{V}$ (`0` violations), **`0.8821 °C` ocean RMSE** at `23.60×` on 3D `NOAA OISST v2` (`0.0000 °C` Antarctica land bleed vs. `0.079 °C` `SZ3` and `0.159 °C` `SPERR`), and **`7.80` counts peak error** on `17.10×` `ROSAT` Gosset $E_8$ (beating `SZ3` `17.06` and `SPERR CDF 9/7` `24.68`).
-- **Biorthogonal Dual `SCache` & Behrens–Scharf `P_biorth`:** Solving the active-slot dual Gram system $(K_{\mathcal{O}}K_{\mathcal{O}}^\top + \lambda I)^{-1}$ in fixed `34,816 B` ($\Delta=0\text{ B}$) lifts `PhysioNet 64-Ch` oblique `32→32` cortical recall from `0.7433` to **`cos = 0.9822`** (beating `Frequent Directions` SVD `0.9570`), `MIT-BIH 119` fusion-beat recall to **`0.9858`**, and `NASA Space Shuttle` corrupted fault recall from `0.7258` to **`0.99994`** (`159×` lower $L_2$ error). Under an oblique `-60 dB` jammer at `31.8°`, `BiorthogonalObliqueProjectorNumPy` preserves **`100.0%` signal amplitude** (`rel_err = 0.1057` vs. `28%` / `0.7208` in orthogonal $P_\perp$).
-- **Real-Data `v6.3` Encode Speed & Forensic Production Guarantees:** Exact C99 Conway–Sloane $\mathcal{O}(8)$ $D_8$ coset decoding + `System 1 Gate G0` active compaction encode real scientific fields at **`44.4–72.5 MB/s`** (`MIT-BIH 119`: `72.5 MB/s` at `23.77×`; `Tohoku`: `62.1 MB/s` at `20.90×`; `LIGO GW150914`: `60.5 MB/s` at `21.50×`; `Bolocam`: `59.9 MB/s` at `22.32×`; `Spitzer`: `59.3 MB/s` at `21.33×`) with **`0.3765 µs` C99/SIMD `mmap` $\mathcal{O}(1)$ reads**, `0-ULP` lossless `float32` recovery across `200 dB` intra-block contrast, `32/32` `CRC32` tamper rejections (`0` FD leaks), and `0.00e+00` 8-thread `mmap` drift.
+| **`NOAA PSL OISST v2`** (`[12, 180, 360]` + Land Mask) | 3D global ocean SST + coastal/seasonal masks | **`21.47×` 3D Tucker** | **`0.2117 °C` ocean RMSE** (`4.82×` lower than matched 3D `ZFP` at `1.0213 °C`), **`0.00000 °C` bleed across `100%` of all continents** in both 2D (`VQ4`/`E8`) and 3D (`vs 0.035 °C SZ3`, `0.073 °C SPERR`), plus `0.00000 °C` seasonal sea-ice bleed. |
+| **`CSO Bolocam Sgr A* 1.1 mm`** (`FITS`) | Submillimeter Galactic Center (`[638, 640]`, HDR `217×`) | **`11.22×` VQ4 / `19.08×` E8** (`preserve_nan=True`: `12.3×`) | **`0.0026 Jy` bright-core peak error** (`7.5×` lower than `SZ3` `0.0196 Jy`, `12.9×` lower than `SPERR` `0.0335 Jy`, `619×` lower than `ZFP`), with **exact `0.0` vacuum** across all unmapped pixels. |
+| **`NASA Spitzer IRAC`** (`FITS`) | Space infrared mosaic (`[513, 1025]`, HDR `968.9×`) | **`11.77×` VQ4 / `21.33×` E8** | **`0.93–1.00 MJy/sr` protostar peak error** (`4.2×` lower than `21.3×` `SPERR` `4.19`, `1,314×` lower than `ZFP`, `2.7×` below `CFITSIO fpack`; `SZ3`/`SPERR` lead smooth diffuse sky RMSE). |
+| **`ROSAT All-Sky Survey`** (`Soft X-Ray FITS`) | Soft X-ray sky (`[240, 480]`, `26,100` zero pixels) | **`13.91×` E8 (`auto`) / `17.10×` E8 (`False`)** | Default `'auto'` preserves all `26,100` zero-count pixels at **`0.0000` counts** (`RMSE 19.27`, smaller than `fpack`'s `36.1 KB` floor); pure `1.0 bpw` `E8` (`False`) reaches `17.10×` with `7.80` counts peak error (`< SZ3 17.06`, `< SPERR 24.68`). |
+| **`FCRAO 14-m L1448 13CO`** (`3D FITS`) | 3D radio spectral cube (`[53, 105, 105]`) | **`25.85×`** (`54.12×` fast) | **`0.1315 K` 3D RMSE** (`+0.55 dB` over Orth) and **`0.1726 K` top-32 peak error** (`2.64×` lower than matched 3D `ZFP` `0.4555 K`) with true $\mathcal{O}(1)$ `decode_voxel_strip_o1`. |
+| **`IRIS / USGS IU.ANMO`** (`Mw 9.1 Tohoku`) | 3-axis broadband seismogram (`3.125M` counts) | **`11.37×` VQ4 / `20.90×` E8** | Lossless `2¹³` scale + `biorthogonal=True` yields **`+8.47 dB` SNR gain** (`RMSE 27,506 → 10,383` counts vs. `83,478` `ZFP`) and **`-38.7%` byte savings** under strict `L_∞ = 5,000`. |
+| **`PhysioNet MIT-BIH 119`** (`30-min Holter ECG`) | Dual-lead clinical ECG (`1.30M` samples, `444` PVCs) | **`13.19×` VQ4 / `2.10×` IEC ±50 µV** | **`-25.27%` byte savings** under IEC 60601-2-47 (`±50 µV`, `0` violations); `34.8 KB` Dual `SCache` recalls Lead-`V1` across all **`321` real PVCs at `cos = 0.9862` (`18.0 µs` query vs. `31.6 µs` `FD` `0.9872`, retaining `48` PVC timestamps vs. `0` in `FD`)**. |
+| **`LIGO GW150914`** (`Hanford H1 + Livingston L1`) | Gravitational-wave strain (`4,096 Hz`, `~10⁻¹⁹`) | **`11.91×` VQ4 / `21.98×` E8** | Lossless `2⁻⁷⁶` scale avoids `100%` `FP16` underflow; blind pre-merger $P_\perp$ recovers merger chirp at **`cos = 0.7907`** (`0.7169` oblique $P_{\text{biorth}}$ vs. `-0.0289` unshielded `ZFP`). |
+| **`PhysioNet EEGMMIDB`** (`S001R01 → S001R04`) | `64`-ch cortical EEG (`160 Hz` Ag/AgCl) | **`10.47×`** (`34,816 B` `SCache`) | Cross-run $P_\perp$ yields **`+14.63 dB` SNR**; on **`27` real high-surprise cortical anomalies**, `34,816 B` Dual `SCache` recalls `32` odd channels at **`cos = 0.9880`** (beating `Frequent Directions` `0.9781` and Orth `0.9678`). |
+| **`NASA Space Shuttle`** (`UCI Statlog ID 148`) | `8` physical radiator sensors (`A2..A9`, `14,500` frames) | Fixed **`5,504 B` / `34,816 B`** ($\Delta = 0\text{ B}$) | Across all **`809` real Class-5 faults**, Dual `SCache` lifts masked recall from **`0.4350` (Orth) to `0.6716`** (beating `Frequent Directions` **`0.6431`**) and captures **`6/6 = 100.0%`** rare bypass-valve fault timestamps (`200× > 0.50%` reservoir). |
 
 ---
 
-## 2. Controlled Physical Testbeds (`../results/scar_codec_physical_v4_0_audit.json`)
+## 3. Honest Epistemic Scope & Boundary Conditions
 
-- **Radio Array Blind RFI Nulling (`-60 dB` SIR / `1,000×` jammer):** Blind SVD covariance projector + `VQ4-Scar` (`8.67×` compression) recovers weak dispersed pulses at **`cos = 0.9837`** vs. `cos = 0.0249` for `2-bit` VLBI quantization.
-- **Partial-Cue Hetero-Associative Telemetry (`34,816 B`, $\Delta = 0\text{ B}$):** Reconstructs `4` unmeasured sensor groups from `2` observed cue channels at **`masked cos = 0.9999`**.
-- **2D Nonlinear Conservative Burgers Shockwave PDE (`Rusanov` finite-volume solver):** Achieves **`188.2×` lower RMSE** (`[512, 512]` native) / **`194.5×` lower RMSE** (browser WebGPU testbed) than byte-matched 2D `FP16 rFFT` / `DCT-II`, with exact `0.0` error in undisturbed vacuum regions.
+- **Single-Call vs. Batched `mmap` Latency & Chunked Baselines:** Single-call `ScarMmapFile.read_block_o1` runs in **`~1.80–1.99 µs`** via the 4-argument `ScarCViewStruct` C99 FFI path, while `decode_blocks_gather_o1` amortizes Python FFI across batches to **`~0.44 µs/block`**. Against fair `4×64` tile-chunked `ZFP` (`~1.84 µs`), single-call `ScarMmapFile` matches `ZFP` speed while adding global `INT4` low-rank scar healing and sparse shock protection, and runs **`4×` faster than `Blosc2` micro-chunks (`7.88 µs`)** and **`1,160×–4,930×` faster than `SZ3`/`SPERR`**.
+- **Smooth Uniform-$L_\infty$ vs. Shock/HDR Regimes:** Variable-length predictors/wavelets (`SZ3`, `SPERR`) compress smooth uniform-$L_\infty$ signals tighter (`10×–18×` vs. `2.1×–2.6×` on strict `±50 µV` ECG) and achieve lower diffuse-sky RMSE, trading away sub-`2 µs` $\mathcal{O}(1)$ random block seeks. Similarly, in ultra-low-rate `23.8×` `1.000 bpw` `Gosset E8` on `MIT-BIH` (`256` spikes across `1.3M` samples), least-squares block scaling $\alpha_b^* = \cos\theta_b \|r_b\|_2 / \|q_b\|_2$ lowers global $L_2$ RMSE (`0.2037 → 0.1940 mV`) while trading off unspiked single-sample $L_\infty$ QRS peak amplitude (`1.05 → 2.13 mV`).
+- **Rayleigh Quadrature & Oblique Noise Conditioning:** On `IRIS Tohoku` Rayleigh surface waves, vertical `BHZ` and horizontal `BH1/BH2` are $90^\circ$ out of phase (Hilbert quadrature), bounding zero-lag linear cosine (`+0.064` Orth / `+0.061` Biorth vs. `-0.137` `FD`) and yielding lower relative $L_2$ error in damped Orthogonal readout (`1.19` vs. `2.34`). Under oblique projection $P_{\text{biorth}}$, white background noise scales by $1/\sin^2\theta$ (`LIGO` near-orthogonal seismic regime: $P_\perp$ `0.7907` vs. $P_{\text{biorth}}$ `0.7169`; `31.8°` `-60 dB` jammer regime: $P_{\text{biorth}}$ `1.0000` vs. $P_\perp$ `0.279` amplitude).
 
 ---
 
-## 3. Quick Start & Python API
+## 4. Quick Start (`PyTorch` & Zero-PyTorch `NumPy` + C99/SIMD APIs)
 
 ```python
 import torch
@@ -88,75 +70,55 @@ from scar_codec import (
     SurpriseGatedAnomalySCache,
 )
 
-# 1. Compress a 2D scientific field (vacuum + sharp HDR cores) with O(1) random block access
-codec = PhysicalVQ4ScarCodec(rank=16, max_point_spikes=64)
-pkg = codec.encode(field_2d_fp32)                                # ~12x smaller than FP32
-block_64 = codec.decode_block_o1(pkg, row_idx=128, block_idx=2)  # ~130 us O(1) random read!
+# 1. Compress a 2D scientific field (Option B exact-zero policy + sharp HDR cores) with O(1) block access:
+codec = PhysicalVQ4ScarCodec(rank=16, max_point_spikes=64, preserve_exact_zeros="auto")
+pkg = codec.encode(field_2d_fp32)
+block_64 = codec.decode_block_o1(pkg, row_idx=128, block_idx=2)
 recon_full = codec.decode_full(pkg)
 
-# 2. Blind Interference Nulling (calibrated ONLY from noisy baseline samples — zero oracle)
+# 2. Blind Interference Nulling (calibrated solely from noisy baseline samples):
 proj = OrthogonalSubspaceProjector.fit_from_interference_calibration(noisy_baseline, subspace_rank=4)
 clean_signal = proj.project_clean(heldout_recording)
 
-# 3. Constant-Space O(1) Black-Box Telemetry Recorder (34,816 B fixed forever, Delta = 0 B)
-#    `surprise_threshold` gates RMS channel z-score (~1.0 on nominal Gaussian noise, > 4.2 on physical shocks)
+# 3. Constant-Space O(1) Black-Box Telemetry Recorder (34,816 B fixed forever, Delta = 0 B):
 scache = SurpriseGatedAnomalySCache(channels=64, surprise_threshold=4.2)
 for t, sensor_frame in enumerate(mission_stream):
-    scache.ingest(sensor_frame, timestamp=t)                     # Physical RAM never grows by a single byte
+    scache.ingest(sensor_frame, timestamp=t)
 
-# Reconstruct missing/failed sensors from observed sensors (or probe raw unit cue via `query_associative`):
-reconstructed = scache.recall_from_partial_cue(partial_frame, observed_mask=known_channels_bool)
+reconstructed = scache.recall_from_partial_cue(partial_frame, observed_mask=known_channels_bool, biorthogonal=True)
 delta_shock = scache.query_associative(masked_deviation_cue)
 ```
 
-### Command-Line & Full SHA-256 Public Dataset Reproduction
-
-```bash
-# Quick self-contained CLI verification:
-mos-scar-codec --demo
-
-# Download & SHA-256 verify all 5 public archives (PhysioNet, NASA Shuttle, Spitzer, Bolocam, FCRAO)
-# and reproduce every number in `results/scar_codec_public_datasets_v1_0_audit.json`:
-python scripts/benchmark_scar_codec_public_datasets_v1_0.py
-pytest tests/test_scar_codec_physical.py tests/test_scar_codec_public_datasets.py -v
-```
-
----
-
-## 4. Honest Epistemic Scope & Boundary Conditions
-
-- **Smooth Bandlimited vs. Shock/HDR Regimes:** On purely smooth, low-contrast sinusoidal fields without discontinuities, vacuum, or `NaN` mask boundaries, spectral transforms (`rFFT` / `DCT`) remain asymptotically optimal. `ScarCodec` is specifically engineered for **high-dynamic-range (`HDR`), shock-dominated, masked, or sparse-vacuum physical fields** where global Fourier bases suffer severe Gibbs ringing (`2,093.6×` peak degradation on Spitzer IRAC) and lossless `zlib` fails to compress floating-point thermal noise (`1.10×–1.14×`).
-- **Rank Saturation Under 1-Sensor Scalar Cueing:** When querying `SurpriseGatedAnomalySCache` with only `1` scalar sensor out of $D$ after `> D` high-surprise writes (`rank = D` saturation), unmasked recall is algebraically bounded by $O(1/\sqrt{D})$ (`|cos| = 0.3237` on 8-sensor NASA Shuttle); multi-channel partial cueing (`32/64` channels on PhysioNet) achieves `cos = 0.99667`.
-
----
-
-## 5. `ScarCodec v6.0` Industrial Consolidation (4 Production Pillars — [`../results/scar_codec_v6_0_consolidation_audit.json`](../results/scar_codec_v6_0_consolidation_audit.json))
-
-1. **Zero-PyTorch Pure `NumPy` + Auto-Compiled Native C99/SIMD (`< 0.4 µs` $\mathcal{O}(1)$ Block Reads):**
-   - [`numpy_engine.py`](numpy_engine.py) & [`pyproject.standalone.toml`](pyproject.standalone.toml) run with **`numpy` ONLY** (`0` `torch` dependency, verified in isolated subprocess with `sys.modules["torch"] = None`).
-   - [`c_kernels.c`](c_kernels.c) auto-compiles `_scar_codec_c` (`-O3` SIMD), decoding random 64-float blocks in **`0.389 µs` (`389 ns`)** — **`344.2×` faster than PyTorch (`133.8 µs`)** and **`11,060.8×` faster than `zlib -9` (`4,299.0 µs`)**.
-2. **Canonical `.scar` On-Disk Container (`CRC32` + Zero-Copy OS `mmap`) & Official `Zarr` / `numcodecs` Plugin:**
-   - [`binary_format.py`](binary_format.py) defines the 64-byte SIMD-aligned `SCARv6\x00\x00` format with `CRC32` bit-rot verification and `ScarMmapFile` (`read_block_o1` directly off SSD via OS `mmap` without loading the file into RAM).
-   - [`zarr_codec.py`](zarr_codec.py) provides `ScarZarrCodec` (`codec_id = "scar"`), drop-in compatible with `Zarr`, `numcodecs`, `xarray`, and `Dask`.
-3. **Provable Deterministic $L_\infty$ Error-Bounded Mode (`abs_tolerance`) Across 29 Orders of Magnitude:**
-   - Passing `abs_tolerance=eps` to `NumPyVQ4ScarCodec`, `PhysicalVQ4ScarCodec`, `ScarCodecND`, or `ScarCodecE8` guarantees $\max |X - \widehat{X}| \le \varepsilon$ via lossless IEEE-754 power-of-two `global_scale` ($2^E$) + 6-pass clamped Dekker `FP16 + FP16` residual splitting (forensically verified from **`10⁻²¹` LIGO gravitational-wave strain** to **`1.5×10⁸` Chandra X-ray photon counts** with `0.0` vacuum error and zero `FP16` overflow/underflow in [`../results/scar_codec_forensic_and_synergy_audit.json`](../results/scar_codec_forensic_and_synergy_audit.json)).
-4. **Native 3D / $N$-D Spectral-Tucker Cubes (`ScarCodecND`), `1.000 bpw` Gosset $E_8$ Mode (`ScarCodecE8`) & `ScarField v7.0` Synergy:**
-   - [`nd_e8.py`](nd_e8.py): **`ScarCodecE8`** (`240` minimal $E_8$ roots + `0x00` vacuum + `15` Hadamard outer anchors, `0.0` codebook drift vs `scar_field`) compresses `NASA Spitzer IRAC` by **`21.00×`** (`100,160 B`) with **`0.9556 MJy/sr` top-32 stellar peak error** (`1,710×` lower than `ZFP` at nearly `2×` higher compression).
-   - **`ScarCodecND`** encodes 3D radio cubes natively (`[53, 105, 105]` `FCRAO L1448 13CO` at **`12.32×` compression** and **`0.0566 K` top-32 peak error** — `3.36×` lower than 2D unfold and **`2.03×` lower than `CFITSIO FITS fpack`**) with true $\mathcal{O}(1)$ 64-voxel spatial-strip reads (`decode_voxel_strip_o1`).
-   - **Direct `ScarField v7.0` Synergy:** `c_kernels.c` provides `scar_e8_spherical_ternary_gemm_f32` (`0 B` weight-unpack heap) and `binary_format.py` provides the zero-pickle `.sfield.scar` `CRC32` `mmap` container (`1.88 MiB` vs `18.36 MiB` `.pt`), cutting `ScarField v7.0` live `E8` RAM by **`31.68×`** and speeding up full-engine CPU `S1` reflex by **`58.76×`** (`cos = 1.0`).
+### Zero-PyTorch `NumPy` + C99/SIMD `.scar` `mmap` & `Zarr` Plugin
 
 ```python
 import numpy as np
-from scar_codec import NumPyVQ4ScarCodec, ScarCodecE8, ScarCodecND, ScarMmapFile, ScarZarrCodec, save_scar_file
+from scar_codec import (
+    BiorthogonalObliqueProjectorNumPy,
+    NumPyVQ4ScarCodec,
+    ScarCodecE8,
+    ScarCodecND,
+    ScarMmapFile,
+    ScarZarrCodec,
+    SurpriseGatedAnomalySCacheNumPy,
+    save_scar_file,
+)
 
-# Zero-PyTorch C/SIMD + deterministic L_inf error bound + OS mmap O(1) read:
-pkg = NumPyVQ4ScarCodec(rank=16, abs_tolerance=0.05).encode(field_2d_np)
+# 1. Zero-PyTorch C99/SIMD + Option B exact-zero mask + deterministic L_inf bound + OS mmap:
+pkg = NumPyVQ4ScarCodec(rank=16, abs_tolerance=0.05, preserve_exact_zeros="auto").encode(field_2d_np)
 save_scar_file(pkg, "archive.scar")
-with ScarMmapFile("archive.scar") as mf:
-    strip64 = mf.read_block_o1(row_idx=64, block_idx=2)  # Zero-copy SSD mmap -> C99/SIMD!
+with ScarMmapFile("archive.scar") as mf:  # verify_crc=True by default!
+    strip64 = mf.read_block_o1(row_idx=64, block_idx=2)              # ~1.9 us 1-call mmap!
+    batch = mf.read_blocks_gather_o1(rows=[0, 10], blocks=[1, 3])    # ~0.44 us/block batched!
 
-# 21.0x Gosset E8 (1.000 bit/sample) & 3D Spectral-Tucker Cubes:
-pkg_e8 = ScarCodecE8(rank=8).encode(field_2d_np)
-pkg_3d = ScarCodecND(spectral_rank=18, spatial_scar_rank=16).encode(cube_3d_np)
-voxel_strip = ScarCodecND.decode_voxel_strip_o1(pkg_3d, v_chan=24, spatial_block_idx=10)
+# 2. Gosset E8 (`1.000 bpw`), 3D Spectral-Tucker Cubes (`ScarCodecND`) & Zarr (`SZR6` CRC32):
+pkg_e8 = ScarCodecE8(rank=8, preserve_exact_zeros="auto").encode(field_2d_np)
+pkg_3d = ScarCodecND(spectral_rank=18, spatial_scar_rank=16, biorthogonal=True).encode(cube_3d_np)
+voxel_strip = ScarCodecND.decode_voxel_strip_o1(pkg_3d, v_chan=10, spatial_block_idx=4)
+zarr_chunk = ScarZarrCodec(mode="vq4", abs_tolerance=1e-4, preserve_exact_zeros="auto").encode(arr_any_dtype)
+
+# 3. Calibrated Oblique Jammer Nulling (`C V_{perp}`) & Fixed 34,816 B Dual SCache:
+proj = BiorthogonalObliqueProjectorNumPy.fit_from_interference_calibration(calib_run, signal_prior_u, subspace_rank=2)
+clean = proj.project_clean(observation)
+scache = SurpriseGatedAnomalySCacheNumPy(channels=64, surprise_threshold=3.5)
 ```

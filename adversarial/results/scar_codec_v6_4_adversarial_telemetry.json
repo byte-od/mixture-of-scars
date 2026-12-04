@@ -1,0 +1,92 @@
+{
+  "target": "scar_codec",
+  "version": "6.5.0",
+  "zero_gaussian_probes_used": true,
+  "verified_v6_3_to_v6_4_fixes": {
+    "scar_codec_gaussian_ast_calls": [],
+    "hdr_200db_0ulp_array_equal": true,
+    "normal_1e_minus_36_nan_count": 0,
+    "fits_nan_bitmask_lossless_roundtrip": true,
+    "c99_vs_numpy_prime_shape_max_diff": 0.0,
+    "scache_physical_bytes": 34816,
+    "noaa_3d_static_land_mask_max_bleed_c": 0.0,
+    "sfield_v8_rejects_tampered_header_crc": true
+  },
+  "proof_01_zarr_float64_patch_crc32_crash": {
+    "chunk_shape": [
+      32,
+      64
+    ],
+    "compressed_bytes": 3552,
+    "raw_float64_bytes": 16384,
+    "decode_crashed_with_scar_crc32_mismatch": false,
+    "error_message": ""
+  },
+  "proof_02_extreme_float32_0ulp_5e38_violation": {
+    "requested_abs_tolerance": 1e-30,
+    "numpy_vq4_bypass_triggered": false,
+    "numpy_vq4_linf_err": 0.0,
+    "scar_e8_bypass_triggered": false,
+    "scar_e8_linf_err": 0.0,
+    "pytorch_vq4_bypass_triggered": false,
+    "pytorch_vq4_linf_err": 0.0,
+    "scar_nd_3d_bypass_triggered": false,
+    "scar_nd_3d_linf_err": 0.0
+  },
+  "proof_03_zarr_wide_int_and_complex_corruption": {
+    "requested_abs_tolerance": 0.5,
+    "sparse_int32_100000003_linf_err": 0,
+    "sparse_int64_2pow40_plus_777_linf_err": 0,
+    "complex64_1_plus_50j_linf_err": 0.0022
+  },
+  "proof_04_sub1024_and_container_size_bloat": {
+    "sub1024_raw_fp32_bytes": 3840,
+    "sub1024_scar_bytes": 3904,
+    "sub1024_bloat_factor_x": 1.017,
+    "sub1024_compression_ratio_x": 0.9836,
+    "ge1024_raw_fp32_bytes": 8192,
+    "ge1024_pkg_physical_bytes": 0,
+    "ge1024_scar_container_bytes": 0,
+    "ge1024_scar_overhead_bytes": -8192,
+    "ge1024_default_mode_raw_bytes": 4160,
+    "ge1024_default_mode_scar_bytes": 4224
+  },
+  "proof_05_oblique_projector_calib_with_signal_rotation": {
+    "beam_jammer_cosine": 0.85,
+    "input_jammer_on_us": 850.0,
+    "after_p_biorth_numpy_jammer_on_us": 0.003,
+    "after_p_biorth_pytorch_jammer_on_us": 0.003,
+    "unfiltered_jammer_leakage_pct": 0.0
+  },
+  "proof_06_2d_coastal_and_3d_seasonal_mask_bleed": {
+    "noaa_2d_e8_all_continents_max_bleed_c": 0.0,
+    "noaa_2d_e8_non_antarctic_land_nonzero_pct": 0.0,
+    "noaa_2d_vq4_all_continents_max_bleed_c": 0.0,
+    "noaa_3d_seasonal_11month_zero_mask_max_bleed_c": 0.0,
+    "noaa_3d_seasonal_11month_zero_mask_nonzero_pct": 0.0
+  },
+  "proof_07_scache_variance_storm_lockout_and_c99_nan": {
+    "stationary_5p5x_variance_step_false_positive_pct": 6.33,
+    "stationary_5p5x_variance_step_dc_reanchors": 0,
+    "novel_orthogonal_fault_surprise": 9.185,
+    "novel_orthogonal_fault_captured_in_slots": true,
+    "unvalidated_ridge_zero_c99_nan_count": 0,
+    "unvalidated_ridge_zero_numpy_nan_count": 0
+  },
+  "proof_08_real_data_regressions_in_repo_v6_4_json": {},
+  "proof_09_single_call_mmap_vs_batch_and_chunked_zfp": {
+    "single_call_ScarMmapFile_read_block_o1_us": 1.898,
+    "batched_4096_gather_per_block_us": 0.4578,
+    "batch_amortization_ratio_x": 4.15,
+    "fair_4x64_tile_chunked_zfp_decode_us": 1.936
+  },
+  "proof_10_manuscript_and_rebuilt_zenodo_pdf_contradictions": {
+    "joss_paper_still_claims_v6_3_0": false,
+    "joss_paper_still_claims_0p376us_single_mmap": false,
+    "joss_paper_still_claims_zero_mask_bleed": false,
+    "joss_paper_still_claims_retracted_0p99994_shuttle": false,
+    "latex_main_still_claims_retracted_slot_synthesis": false,
+    "rebuilt_zenodo_pdf_claims_lift_from_0p7258_down_to_0p65170": false
+  },
+  "elapsed_s": 1.05
+}

@@ -1,62 +1,54 @@
-# Roadmap de Pesquisa & Engenharia — `ScarField v10` (*100% Soberano, Zero Open-Weight*)
+# ScarField v10 — Master Plan: Tabula-Rasa Compositional Intelligence (Zero Memorization, Zero Open-Weight)
 
-> **Diretriz Inviolável de Pureza (`AGENTS.md`):**
-> Todas as frentes abaixo operam **100% sem pesos abertos de terceiros e sem modelos externos atuando como professores de pesos** (*Zero Open-Weight Programming*, *Zero Transformer*, *Zero Softmax*, *Zero RMSNorm*, *Zero BPE estático*, *Zero KV-Cache linear $\mathcal{O}(T)$*). Toda inteligência emerge da geometria hipersférica dupla ($S_{\text{form}} \times S_{\text{world}}$), reticulados `Gosset E8`, fluxos simpléticos `Cayley-Woodbury`, operadores biortogonais ($\widetilde{U}^\top U = I$), memória constante `Kalman-Scar O(1)` e `PointScarFlow 3D`.
-
----
-
-## Matriz Mestre de Priorização (`Importância × Complexidade`)
-
-Ordenada pela **razão Retorno Arquitetural / Complexidade de Implementação** (do ganho mais imediato e cirúrgico até a mudança fundacional mais profunda, para testarmos todas sequencialmente):
-
-| Ordem | Código | Frente Pioneira | Importância (Impacto) | Complexidade | Esforço Estimado | Papel na Arquitetura |
-| :---: | :--- | :--- | :---: | :---: | :---: | :--- |
-| **1º** | **`P1`** | **RAG Latente Biortogonal `.uscar` (`Zero-Prompt`) + Wipe `0x00` ao Vivo** | **10 / 10** | **3 / 10** (Baixa) | Curto | Separa `Gramática (Cristal E8)` $\perp$ `Fatos (.uscar Zero-SGD)`; permite até upload de `.md/.txt` pelo visitante com wipe `0x00` provado na tela. |
-| **2º** | **`P2`** | **Fibrado Gramatical Neolatino (`PT/ES/FR`) + Cicatrizes `.mosbank` por Idioma** | **9,5 / 10** | **3,5 / 10** (Baixa-Média) | Curto | Tronco românico compartilhado em $S_{\text{form}}$ + `4` cicatrizes ternárias (`~24 KB` cada) ativadas no `passo 0`; elimina *code-switching* e corta dados em `4x–6x`. |
-| **3º** | **`P3`** | **Motor de Busca Semântico-Visual Poliglota Instantâneo (`< 5 ms` WebGPU)** | **9,0 / 10** | **2,5 / 10** (Baixa) | Curto | Usa $h_{\text{world}}$ byte-level (`cos > 0,96` entre `PT/EN/ES/FR`, imune a *typos*) para buscar papers, códigos, cartuchos e cenas 3D a cada tecla. |
-| **4º** | **`P4`** | **Inicialização Espectral Fechada de Fonotática & UTF-8 (`SVD -> Gosset E8`)** | **8,5 / 10** | **4,0 / 10** (Média) | Curto-Médio | Calcula por álgebra linear pura sobre estatísticas do corpus (sem IA externa!) as transições ortográficas/UTF-8 e grava nos polos $E_8$ no `passo 0`. |
-| **5º** | **`P5`** | **Auto-Complete Fantasma Sub-Milissegundo (`System-1 Tsallis Co-Pilot`)** | **8,5 / 10** | **4,5 / 10** (Média) | Médio | Projeta continuação *inline* a `< 2 ms` por tecla exibindo ao vivo a esparsidade exata `Tsallis-1.5` (`~96% zeros`). |
-| **6º** | **`P6`** | **Laboratório Interativo de Cirurgia de Memória & Geometria (`Slerp 3D` + `1-Shot`)** | **9,0 / 10** | **5,0 / 10** (Média) | Médio | Visitante grava fatos em `1-Shot` num slot `#k/512`, interpola formas 3D por geodésica `Slerp` a `60 FPS` e executa cirurgia `0x00` seletiva. |
-| **7º** | **`P7`** | **Raciocínio Neuro-Simbólico Verificado (`ScarField -> Sandbox WebWorker`)** | **8,5 / 10** | **5,0 / 10** (Média) | Médio | Traduz problemas numéricos/algorítmicos em expressões executáveis verificadas em `< 2 ms` num Worker isolado e injeta o resultado exato no `bus_ctx`. |
-| **8º** | **`P8`** | **Batedores `Ghost-Jump` Vetorizados em WGSL (`Lookahead K=4` + `Juiz V`)** | **9,0 / 10** | **6,5 / 10** (Média-Alta) | Médio-Alto | Sondagem paralela de `K = 4` ramos por `2–3` choques via `VirtualGhostJumpDelta` (`+0 B` em `W_fast`), podando loops antes da emissão. |
-| **9º** | **`P9`** | **Elevação Morfêmica por Choque (`Shock-Wavelet Lift`, Zero BPE) + Gramática por Slots** | **10 / 10** | **8,0 / 10** (Alta) | Alto | Agrupa corridas ortográficas previsíveis ($s_t < \theta$) em *wavelets* dinâmicas (`~4x` mais capacidade semântica e `3x–4x` mais `B/s`, `256` bytes puros). |
+> **Architectural Integrity Mandate (`AGENTS.md`):**
+> 100% pure Post-Transformer `ScarField` (`Gosset E8` + `Reversible Symplectic Cayley-Woodbury` + `Kalman-Scar & Multi-Bucket Biorthogonal O(1)` + `Tsallis-1.5`). Zero external open-weight teacher models, zero `nn.Linear`, zero `RMSNorm`, zero `Softmax`, zero static BPE tables, zero $\mathcal{O}(T)$ KV cache, and **zero lookup-table memorization masquerading as intelligence**.
 
 ---
 
-## Detalhamento Técnico de Cada Frente Experimental
+## 1. Root-Cause Forensic Audit of `v7.0 -> v9.3` (Why `302M` Behaved Like a Lookup Table)
 
-### `P1` — Separação `Cristal Gramatical E8` $\perp$ `RAG Latente Biortogonal .uscar`
-- **Hipótese central:** Em esferas biortogonais ($\widetilde{U}^\top U = I$), fatos semânticos são inscritos em `1-Shot` via $(G + \lambda I)^{-1}$ com interferência cruzada zero (`0.0`). Logo, o cristal `Gosset E8` só precisa aprender **como articular gramaticalmente** qualquer vetor entregue em `bus_ctx`.
-- **Experimento:** Compilar documentos Markdown/científicos localmente com `mos-digest` em páginas `.uscar` de `4 KB` (`HTTP 206` + upload local drag-and-drop pelo visitante). Medir fidelidade factual multilíngue (`PT/EN/ES/FR`) com `+0 B` adicionados ao prompt e resíduo pós-wipe `0x00` idêntico a `0.000000`.
+1. **Severe Data-to-Parameter Inversion (`Memorization Regime`):**
+   - `v9.0` trained `60M -> 302M` parameters on `25.8 MB` of raw Wikipedia (`2.3–11.7` params/byte); `v9.3` refined `302M` on `~180 KB` (`~155` unique answers = `1,677` params/byte).
+   - Information-theoretically, whenever model capacity exceeds corpus entropy (`> 1` param/byte), gradient descent minimizes loss fastest by **memorizing verbatim trajectories** rather than discovering compositional grammar or logic. When an input lands between two memorized basins, the recurrent trajectory splices unrelated memorized strings mid-sentence.
+2. **Train-vs-Inference Causal Asymmetry in `BiorthogonalShockBank`:**
+   - Vectorized training updated the biorthogonal bank only at `wy_chunk_size = 128` boundaries (`bytes 0..127` saw `0` slots during training), whereas interactive `step_byte` wrote on `~67%` of generated bytes (`t = 1, 2, ...`), injecting unseen self-feedback past byte `~128`.
+3. **Raw Byte-Level (`V = 256`) Bottleneck Without Dynamic Span Pooling:**
+   - Stepping `Cayley-Woodbury` + `R = 64` ring memory 1 raw byte at a time limits local sensory span to `~10` words and consumes model curvature on character spelling (`T-s-i-o-l-k-o-v-s-k-y` vs. `T-r-a-n-s-p-o-r-t-e`), where a single byte perturbation flips the continuation basin.
+4. **Conflation of Core Linguistic/Logical Brain with Factual Knowledge Storage:**
+   - Storing static domain encyclopedia answers inside `E8` slow weights instead of `.uscar` biorthogonal cartridges turned the weights into a brittle tape recorder.
 
-### `P2` — Fibrado Gramatical por Família Linguística (`Neolatino PT/ES/FR` + `EN`)
-- **Hipótese central:** Português, Espanhol e Francês compartilham `~85–89%` de estrutura sintática e sufixação latina (`-ção/-ción/-tion`, `-dade/-dad/-té`). Separar a fibra superficial em $S_{\text{form}}$ impede *code-switching* involuntário e multiplica a eficiência amostral.
-- **Experimento:** Treinar o tronco sintático românico em blocos puros e acoplar `4` especialistas ternários `.mosbank` (`scar_pt`, `scar_es`, `scar_fr`, `scar_en`, `~24 KB` cada) selecionados deterministicamente pelo detector de idioma no `passo 0`. Medir taxa de vazamento inter-idioma (meta: `0,0%`) e `BPB` *held-out*.
+---
 
-### `P3` — Motor de Busca Semântico-Visual Poliglota Instantâneo (`< 5 ms`, Zero Servidor)
-- **Hipótese central:** Como o Front-End ondulatório + fluxo perceptual do `ScarField` opera sobre bytes crus em `S_world` com alinhamento `PT/EN/ES/FR` `cos > 0,96`, ele constitui um índice vetorial neural tolerante a erros ortográficos em apenas `9,5 MiB`.
-- **Experimento:** Implementar barra de busca instantânea no portfólio ranqueando papers Zenodo, seções técnicas, funções de código e morfismos 3D a cada tecla, exibindo distância geodésica em radianos e esparsidade `Tsallis`.
+## 2. Critical Revision of Etapa 2 (`Viable Core` vs. `Post-Foundation` vs. `Frozen UI Demos`)
 
-### `P4` — Inicialização Espectral Fechada de Fonotática & UTF-8 (`SVD -> Gosset E8`)
-- **Hipótese central:** Transições de bytes UTF-8 multibyte (`0xC3`), dígrafos (`nh`, `lh`, `ch`, `qu`) e morfemas frequentes seguem matrizes de coocorrência estacionárias que podem ser fatoradas por `SVD` e projetadas via Conway–Sloane diretamente nas `240` raízes do `Gosset E8` (`Zero Open-Weight`, `Zero IA Externa`).
-- **Experimento:** Comparar velocidade de convergência gramatical (`passos até BPB < 2,0`) entre inicialização aleatória e inicialização espectral fechada nos polos `byte_form_poles` e `reflex_cap_poles`.
+Previous ordering (`P1..P9`) mixed downstream UI applications (`Search`, `Auto-Complete`, `3D Slerp Lab`) ahead of core architectural prerequisites (`Shock-Span Pooling`, `Causal Parity`, `Data-to-Parameter Ratio`). The corrected execution hierarchy separates mechanisms into **three strict phases**:
 
-### `P5` — Auto-Complete Fantasma Sub-Milissegundo (`System-1 Tsallis Co-Pilot`)
-- **Hipótese central:** O caminho `S1` (`1` passo simplético + simplex `Tsallis-1.5` com `~96%` de zeros exatos) roda em `< 2 ms` no WebGPU, permitindo sugestão preditiva contínua enquanto o humano digita.
-- **Experimento:** Renderizar *ghost text* translúcido no campo do Jarvis e medir latência P50/P99 por tecla e taxa de aproveitamento de prefixo.
+### Phase A — Mandatory inside `step = 0` of the New *Tabula-Rasa* Training (`Core Intelligence`)
+*These 4 mechanisms define tensor shapes, clock rates, and manifold topology; they MUST exist from `step = 0`.*
 
-### `P6` — Laboratório Interativo de Cirurgia de Memória & Geometria (`Weight & Scar Surgery Lab`)
-- **Hipótese central:** Nenhum modelo convencional permite ao usuário final inspecionar, gravar em `1-Shot`, interpolar geometricamente em 3D e apagar cirurgicamente memórias individuais sem afetar o restante do estado.
-- **Experimento:** Construir bancada visual com (a) gravação `1-Shot` num slot `#k/512` e consulta cruzada em outro idioma, (b) slider de interpolação geodésica `Slerp` em $S_{\text{world}}$ transformando uma nuvem 3D em outra a `60 FPS`, e (c) prova numérica ao vivo de `Δ = 0.000000` nos `511` slots vizinhos após `Wipe 0x00`.
+| ID | Mechanism | Why Mandatory at `step = 0` | Viability & Complexity |
+| :---: | :--- | :--- | :---: |
+| **`F1`** | **Exact Step-Causal `O(1)` Bus Parity & Sparse Episodic Gate ($\theta_{\text{ep}} \ge 0.72$)** | Eliminates the `chunk=128` vs. `step=1` mismatch (`cos >= 0.99999` across `T = 512`) and restricts biorthogonal writes to genuine high-surprise shocks (`<= 5%` of bytes, never routine output letters). | **100% Viable · Low (`2/10`)** |
+| **`F2`** | **Entropy/Shock-Bounded Dynamic Span Lift (`Zero-BPE Morpheme Pooling`, revised `P9`)** | Groups predictable byte runs (`~4–5` bytes/span via Tsallis surprise peaks & UTF-8 boundaries) into 1 semantic step on $\mathbb{S}_{\text{world}}$, multiplying effective context horizon and throughput by `~4x` while stopping character-slip basin jumps. | **High Impact · Medium-High (`6.5/10`)** |
+| **`F3`** | **Closed-Form Spectral Initialization (`SVD -> Gosset E8`, revised `P4`) + Bipartite Syntax Fiber ($\mathbb{S}_{\text{form}} \perp \mathbb{S}_{\text{world}}$, revised `P2`)** | Seeds valid UTF-8/phonotactic structure at `step = 0` via pure linear algebra and dedicates $\mathbb{S}_{\text{form}}$ to shared Pan-Romance (`PT/ES/FR`) + `EN` + `Python` grammar while keeping $\mathbb{S}_{\text{world}}$ language-invariant. | **100% Viable · Low-Medium (`3.5/10`)** |
+| **`F4`** | **Pigeonhole-Forced *Tabula-Rasa* Curriculum (`Seed 24M = ~3.9 MiB` on `>= 600 MB – 1.2 GB` Clean Compositional + Infinite Procedural Streams + `C^1` Pull-Push)** | Enforces `>= 25–50` bytes of diverse text/code/procedural logic per parameter so memorization is physically impossible; `C^1` Pull-Push aligns equivalent meanings across phrasings/languages without `Softmax`. | **100% Viable · Medium (`5/10`)** |
 
-### `P7` — Raciocínio Neuro-Simbólico Verificado (`ScarField -> Sandbox WebWorker`)
-- **Hipótese central:** O `ScarField` já atinge `100%` de exatidão estrutural ao emitir funções Python curtas (`AST + exec`). Delegar aritmética/álgebra exata a um avaliador determinístico local elimina erros de cálculo sem inflar parâmetros.
-- **Experimento:** Acoplar micro-avaliador determinístico em WebWorker isolado (`sem rede, timeout 5 ms`) alimentando o escalar calculado de volta ao `bus_ctx` antes da frase final.
+### Phase B — Post-Foundation Capabilities (Unlocked ONLY After `Seed 24M` Passes Anti-Memorization Gates)
+1. **`E1` — Data-Justified Isometric Geodesic Expansion (`24M -> 80M -> 300M`, `v9.1`):** Expand width/depth *only* when validation loss plateaus due to underfitting on multi-GB corpora.
+2. **`E2` — Zero-Prompt Biorthogonal Latent RAG (`.uscar`) + `0x00` GDPR Wipe (revised `P1`):** Trained via *synthetic dynamic-fact verbalization* so the core brain verbalizes arbitrary unseen `.uscar` vectors injected into `bus_ctx` without memorizing facts in `E8` weights.
+3. **`E3` — Vectorized `Ghost-Jump K=4` Lookahead (`P8`) + Deterministic Sandbox Coupling (`P7`):** Inference-time refinement on uncertain branches and exact multi-digit arithmetic verification.
 
-### `P8` — Batedores `Ghost-Jump` Vetorizados em WGSL (`Lookahead K=4` + `Juiz V(h_world)`)
-- **Hipótese central:** A maior causa de deriva autorregressiva em modelos compactos é escolher um byte localmente plausível que leva a uma região de baixa previsibilidade 2 passos adiante.
-- **Experimento:** Portar `VirtualGhostJumpDelta` (`scar_field/engine.py`) para kernel WGSL avaliando `K = 4` candidatos em paralelo quando $\Delta p < 0,24$, combinando probabilidade `Tsallis` + `Juiz` $V(h_{\text{world}})$ - penalidade repulsiva.
+### Phase C — Product & Portfolio Applications (Strictly Frozen Until Phase A + B Pass All Gates)
+- Portfolio **Jarvis** widget (currently disabled via `ENABLE_JARVIS_WIDGET = false`), Semantic-Visual Search (`P3`), Tsallis Ghost Auto-Complete (`P5`), 1-Shot Memory Surgery Lab (`P6`), and **Zenodo Paper Publications (`V7/V8/V9+`)**.
 
-### `P9` — Elevação Morfêmica Dinâmica por Choque (`Dynamic Shock-Wavelet Lift`, Zero BPE)
-- **Hipótese central:** Usar a própria surpresa `Tsallis` ($s_t \ge \theta_{\text{morf}}$) para comprimir sequências ortográficas previsíveis em pulsos semânticos de passo variável multiplica por `~4x` o horizonte e a capacidade conceitual do cristal sem introduzir vocabulário BPE fixo.
-- **Experimento:** Implementar agregador causal de onda entre choques consecutivos + decodificador local de rajada ortográfica, validando paridade `PyTorch <-> C99 <-> WGSL` (`cos >= 0.99999`) e ganho real de `B/s` e `BPB` em gramática aberta condicionada por slots.
+---
+
+## 3. Non-Negotiable Anti-Memorization Validation Gates (`scar_field/anti_memorization_eval.py`)
+
+No model checkpoint advances between phases or to the portfolio unless verified by `scar_field/anti_memorization_eval.py`:
+1. **Causal Train/Step Parity Gate:** `bytes_128_plus_cosine >= 0.9999` between `forward_sequence` and byte-by-byte `step_pulse`, with `biorth_write_density_pct <= 12%`.
+2. **Multi-Source Stitch & Copy Gate:** `0` `is_multi_source_splice` failures and `< 35%` 12-gram overlap with training corpus on held-out generative answers.
+3. **Procedural Nonce-World Deduction (`0%` lexical overlap with any human corpus):** `>= 75%` exact 2-hop deduction over newly minted synthetic entities (`Zorblax`, `Veltri`, ...).
+4. **Compositional State-Tracking & Symbolic Transforms:** `>= 75%` accuracy on unseen random arithmetic chains, list reversals, and expression traces.
+5. **Unseen Python Synthesis with Randomized Property Testing (`16` random inputs/fn in `exec()`):** `>= 75%` pass rate on unseen algorithmic specs.
+6. **Nonce Epistemic Calibration:** `100%` abstention (`0x00` or explicit unknown) when a queried attribute of a synthetic entity was omitted from context.

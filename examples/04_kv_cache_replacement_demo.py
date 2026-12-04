@@ -1,19 +1,28 @@
-"""Exemplo 04: Substituição de KV Cache com MultiSlotSCache (34 KB O(1)).
+"""Exemplo 04: Substituição de KV Cache com MultiSlotSCache (Memória O(1)).
 
 Demonstração comparativa prática:
-1. Memória constante O(1) (34 KB) vs KV Cache linear O(T).
+1. Memória estritamente constante O(1) vs KV Cache linear O(T).
 2. Sobrescrita exata de fatos via Regra Delta sem alucinação de fantasmas.
 3. Roteamento competitivo de tokens para 8 slots especializados no L1 Cache.
 """
 
+import math
 import time
 import torch
 from scar_cache import MultiSlotSCache
 
 
+def _harmonic_token(step: int, dim: int) -> torch.Tensor:
+    idx = torch.arange(dim, dtype=torch.float32)
+    phi = (1.0 + math.sqrt(5.0)) * 0.5
+    phase = (step + 1) * 0.371 + idx * (2.0 * math.pi * phi)
+    v = torch.cos(phase) + 0.5 * torch.sin(phase * 1.41421356)
+    return (v / torch.linalg.vector_norm(v).clamp(min=1e-8)).unsqueeze(0)
+
+
 def main():
     print("=" * 70)
-    print(" SCACHE: DEMONSTRAÇÃO DE SUBSTITUIÇÃO DO KV CACHE (34 KB NO L1)")
+    print(" SCACHE: DEMONSTRAÇÃO DE SUBSTITUIÇÃO DO KV CACHE (O(1) CONSTANTE)")
     print("=" * 70)
 
     dim = 32
@@ -21,7 +30,7 @@ def main():
     cache = MultiSlotSCache(slot_dim=dim, num_slots=num_slots, multi_scale_decay=True)
 
     print(f"\n[1] Hardware & Pegada de Memória:")
-    print(f"    Consumo estrito do MultiSlotSCache: {cache.memory_bytes} bytes (~34.8 KB)")
+    print(f"    Consumo estrito do MultiSlotSCache: {cache.memory_bytes} bytes (O(1), preset L1 ~34.8 KB)")
     print(f"    Residência em Hardware: 100% no L1 Data Cache da CPU/GPU")
 
     # 2. Simulação de Sequência Longa (Needle in a Haystack & Memory Growth)
@@ -34,14 +43,14 @@ def main():
     t0 = time.perf_counter()
     with torch.no_grad():
         for t in range(sequence_length):
-            token = torch.randn(1, dim)
+            token = _harmonic_token(t, dim)
             # Leitura / modulação em tempo constante O(1)
             guided, _, affinities = cache.modulate(token)
 
             # A cada 50 tokens, uma chave de contexto é gravada em um slot
             if t % 50 == 0:
                 k = token[0]
-                v = torch.randn(dim)
+                v = _harmonic_token(t + 10007, dim)[0]
                 slot_target = t % num_slots
                 cache.write_key_value(k, v, slot_index=slot_target)
 
@@ -51,7 +60,7 @@ def main():
 
     print(f"    Tempo total para {sequence_length} tokens: {elapsed_ms:.2f} ms")
     print(f"    Latência média por token: {avg_us_per_token:.2f} µs (Microssegundos!)")
-    print(f"    Consumo de memória após {sequence_length} tokens: {cache.memory_bytes} bytes (Permanece 34.8 KB!)")
+    print(f"    Consumo de memória após {sequence_length} tokens: {cache.memory_bytes} bytes (Permanece O(1) constante, delta_bytes = 0!)")
 
     # 3. Teste do Pilar 2: Retificação de Fatos sem Fantasmas (Anti-Ghosting)
     print(f"\n[3] Teste Crítico: Retificação de Conhecimento (Regra Delta):")

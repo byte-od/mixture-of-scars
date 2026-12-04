@@ -133,7 +133,8 @@ def main() -> None:
             },
         },
     }
-    out_p = SC_ROOT / "results" / "scar_codec_v6_0_consolidation_audit.json"
+    out_p = Path("/tmp/scar_outputs/scar_codec_v6_0_consolidation_audit.json")
+    out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
 

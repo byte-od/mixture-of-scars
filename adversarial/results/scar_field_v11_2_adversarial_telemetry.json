@@ -1,0 +1,110 @@
+{
+  "audit_target": "ScarField v11.2.0 & blindagem_scarfield_v11_2_relatorio.md Peer-Review",
+  "scar_field_version": "11.2.0",
+  "positive_controls_v11_2": {
+    "version_is_11_2_0": true,
+    "monorepo_and_hf_gaussian_ast_hits": 0,
+    "audit_script_gaussian_ast_hits": 0,
+    "t0_strict_determinism_max_diff": 0.0,
+    "four_hop_adaptive_g0_inversion_max_err": 3.6e-07,
+    "sandbox_round1_2_exploits_blocked": true
+  },
+  "break_01_flush_shock_gear40_blindness_and_hidden_bpw": {
+    "flush_fast_plasticity_max_score_shock": 0.017502,
+    "blindagem_claimed_zero_export_drift_refuted": false,
+    "gear_4_0_vor_changed_bytes": 2048,
+    "gear_4_0_latent_w_u_chord_move": 0.173725,
+    "gear_4_0_forward_max_diff_across_5_subvoronoi_steps": 0.05331624,
+    "non_heal_step_compute_chunk_calls_per_step": 2,
+    "row_act_ema_f16_used_in_heal_ternary_scars": true,
+    "reported_bpw_gear_4_0": 19.327,
+    "actual_bpw_gear_8_16_post_v1_omitted_in_report": 31.971,
+    "omitted_fp32_pole_updater_bytes": 860672
+  },
+  "break_02_mmap_resave_wipe_expansion_flips_and_zs_crashes": {
+    "zero_shadow_default_cfg_eval_crashed": false,
+    "zero_shadow_heal_all_crashed": false,
+    "zero_shadow_macro_fleet_crashed": false,
+    "zero_shadow_shared_swarm_crashed": true,
+    "zero_shadow_clone_fast_crashed": false,
+    "orig_scar_container_bytes": 526784,
+    "resaved_from_mmap_container_bytes": 526784,
+    "resaved_e8_codes_nbytes": 12288,
+    "resaved_reload_forward_crashed": false,
+    "resaved_reload_error": "",
+    "true_expansion_flipped_e8_codewords_count": 0,
+    "true_expansion_sparse_row_gain_inflation_x": 1.0,
+    "true_expansion_vs_mmap_max_score_diff": 0.0
+  },
+  "break_03_gate6_bus_ctx_defeat_and_loss_vac_zero_bus_grad": {
+    "d64_t0_answerable_false_abstention_rate": 1.0,
+    "head_decide_abstains_at_cos_0p35": false,
+    "engine_step_interactive_abstains_at_cos_0p35": true,
+    "d256_eff_vac_kappa": 0.265625,
+    "d256_max_wcos_with_zero_hworld_and_1_bus_pole": 0.0,
+    "bus_ctx_alone_defeats_0x00_abstention": false,
+    "trainer_loss_vac_updates_gbus": true
+  },
+  "break_04_sandbox_str_format_dunder_bypass_and_gate2_blindspot": {
+    "str_format_dunder_mro_bypass_allowed": false,
+    "sandbox_sets_rlimit_as_memory_cap": true,
+    "three_source_51char_stitch_detected_as_splice": true,
+    "three_source_51char_stitch_detected_as_copy": false
+  },
+  "break_05_dead_expanded_cycles_frozen_qkv_and_mos_break": {
+    "expanded_extra_flow_tau_base_after_train": 0.043513188259968257,
+    "expanded_extra_flow_gamma_scar_after_train": 0.00722921528261135,
+    "expanded_cycle_mixer_output_max_after_train": 0.016394848003983498,
+    "bus_qkv_q_active_grad_ema_max": 0.003479,
+    "bus_qkv_k_raw_grad_ema_max": 0.000988006591796875,
+    "bus_qkv_chan_gate_grad_ema_max": 2.3543834686279297e-05,
+    "qkv_dead_rows_pct": 26.15,
+    "frozen_architectural_params_max_diff": {
+      "frontend.ngram_weights": 0.0006902217864990234,
+      "frontend.reflex_temp": 0.0007405281066894531,
+      "bus.ring_kappa": 3.8743019104003906e-07,
+      "bus.tier_mix": 1.0251998901367188e-05,
+      "cycle_mixers.0.cap_kappa_w": 1.516193151473999e-06,
+      "head.mix_weights": 0.0010513067245483398,
+      "head.temp_scale": 0.00015115737915039062
+    },
+    "mos_bank_invert_reasoning_cycles_err": 0.0,
+    "mos_bank_preserved_in_sfield_scar": false,
+    "uscar_cartridges_preserved_in_sfield_scar": true
+  },
+  "break_06_wgsl_twin_divergences_and_sram_overflows": {
+    "webgpu_dirs_purged": true,
+    "sliding_ring_scaled_query_pytorch_max": 0.0,
+    "biorth_m64_slot45_pytorch_recall": 0.961538,
+    "e8_gemv_scar_rank64_pytorch_finite": true
+  },
+  "break_07_c1_pullback_scale_invariance_refuted_and_ieee754": {
+    "c1_pullback_1e_minus_7_vs_homogeneous_norm_ratio": 1.0,
+    "c1_pullback_1e_minus_7_vs_homogeneous_cosine": 1.0,
+    "c1_pullback_1e20_collapses_to_nan_or_zero": false,
+    "quantize_ternary_scale_1_nonzero_trits": 176,
+    "quantize_ternary_1e_minus_7_nonzero_trits": 176,
+    "quantize_ternary_1e20_nonzero_trits": 176,
+    "pytorch_unit_sphere_1e20_norm": 0.9999999403953552,
+    "pytorch_unit_sphere_1e_minus_12_norm": 1.0
+  },
+  "break_08_tricompass_0x02_degeneracy_and_dead_code": {
+    "unrelated_prompts_h_origin_max_abs_diff": 0.29428040981292725,
+    "multiturn_h_origin_turn2_change": 0.17606449127197266,
+    "proper_time_bus_has_unreachable_bstride_else": false,
+    "roadmap_f2_coalesce_byte_stream_call_sites": 2
+  },
+  "break_09_10_scache_34p8kb_bloat_and_omitted_synergy_matrix": {
+    "v11_4hop_state_bytes_b1": 1376268,
+    "v11_4hop_state_kib_b1": 1344.01,
+    "canonical_scache_34p8kb_bytes": 34816,
+    "state_bloat_vs_34p8kb_x": 39.53,
+    "super_engine_uses_sequential_modulelist_on_v11": false,
+    "s1_to_s2_uses_post_bus_epistemic_margin": false,
+    "scarfield_uses_golden_slice_p_perp_lang": true,
+    "scarfield_uses_sinkhorn_rebasin": true,
+    "voronoi_vernier_cpu_uses_c99_conway_sloane": true,
+    "blindagem_report_audits_14_component_synergy_matrix": false
+  },
+  "elapsed_s": 31.041
+}

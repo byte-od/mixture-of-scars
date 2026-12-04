@@ -461,7 +461,8 @@ def main() -> None:
         "experiment_2_minheap_vs_wscar_telemetry_ablation": exp2,
         "experiment_3_fits_vs_zfp_fpack_rfft_zlib": exp3,
     }
-    out_p = SC_ROOT / "results" / "scar_codec_public_datasets_v1_1_audit.json"
+    out_p = Path("/tmp/scar_outputs/scar_codec_public_datasets_v1_1_audit.json")
+    out_p.parent.mkdir(parents=True, exist_ok=True)
     out_p.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
     print(f"\n✓ Saved peer-review-hardened v1.1 audit -> {out_p}")

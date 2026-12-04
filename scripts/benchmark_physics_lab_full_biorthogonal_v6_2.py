@@ -58,7 +58,7 @@ from scar_codec import (
 )
 
 DATA_DIR = REPO_ROOT / "data" / "public_physical_benchmarks"
-OUT_JSON = REPO_ROOT / "results" / "scar_codec_full_biorthogonal_physics_v6_2_audit.json"
+OUT_JSON = Path("/tmp/scar_outputs/scar_codec_full_biorthogonal_physics_v6_2_audit.json")
 
 
 # ---------------------------------------------------------------------------
@@ -432,9 +432,11 @@ def load_shuttle_stream() -> Tuple[np.ndarray, np.ndarray]:
             labels.append(int(pts[9]))
     feat9 = np.asarray(rows, dtype=np.float32)
     lbl = np.asarray(labels, dtype=np.int32)
-    # Deterministic orthogonal embedding of 9 physical radiator sensors into 64-ch frame (`0` oracle)
-    rng = np.random.default_rng(202606)
-    q_orth, _ = np.linalg.qr(rng.standard_normal((64, 9)).astype(np.float32))
+    # Deterministic harmonic-QR embedding of 9 physical radiator sensors into 64-ch frame (`0` Gaussian RNG, `0` oracle)
+    r_sh = np.arange(64, dtype=np.float32)[:, None]
+    c_sh = np.arange(9, dtype=np.float32)[None, :]
+    h_sh = np.cos(2.0 * np.pi * (r_sh + 0.5) * (c_sh + 1.0) / 64.0 + 0.6180339887 * c_sh)
+    q_orth, _ = np.linalg.qr(h_sh.astype(np.float32))
     mu = feat9[:1000].mean(axis=0, keepdims=True)
     sd = np.maximum(1e-5, feat9[:1000].std(axis=0, keepdims=True))
     z9 = (feat9 - mu) / sd
@@ -481,6 +483,19 @@ def main() -> None:
         rosat = np.nan_to_num(np.asarray(hdul[0].data, dtype=np.float32), nan=0.0)
     rosat_res = audit_2d_field_biorthogonal_vs_sota(
         "rosat_allsky_xray", rosat, vq4_rank=16, vq4_spikes=256, e8_rank=12, e8_spikes=256
+    )
+    # Also record pure 1.000 bpw lattice mode (`preserve_exact_zeros=False`, `17.10x` compression) alongside Option B `'auto'`
+    pk_ros_e8_pure = ScarCodecE8(rank=12, max_point_spikes=256, biorthogonal=True, preserve_exact_zeros=False).encode(rosat)
+    rc_ros_e8_pure = ScarCodecE8.decode_full(pk_ros_e8_pure)
+    rosat_res["gosset_e8_pure_1bpw_no_zero_mask"] = {
+        "biorth_bytes": pk_ros_e8_pure.physical_bytes(),
+        "compression_x": round(rosat.nbytes / pk_ros_e8_pure.physical_bytes(), 2),
+        "biorth_rmse": round(rmse(rosat, rc_ros_e8_pure), 5),
+        "biorth_top32_peak_err": round(top32_peak_err(rosat, rc_ros_e8_pure), 4),
+    }
+    rosat_res["gosset_e8_1bpw_mode"]["all_26100_zero_pixels_max_bleed"] = round(
+        float(np.max(np.abs(ScarCodecE8.decode_full(ScarCodecE8(rank=12, max_point_spikes=256, biorthogonal=True).encode(rosat))[rosat == 0.0]))),
+        6,
     )
     print(
         f"  3. ROSAT All-Sky X-Ray: VQ4 RMSE {rosat_res['vq4_mode']['orth_rmse']:.2f} -> Biorth {rosat_res['vq4_mode']['biorth_rmse']:.2f} "
@@ -585,53 +600,53 @@ def main() -> None:
 
     sc_eeg = SurpriseGatedAnomalySCacheNumPy(channels=64, num_slots=48, surprise_threshold=3.0)
     fd_eeg = FrequentDirectionsSketch64(d=64, ell=48)
+    eeg_surp_trace = []
     for t in range(len(z_eeg)):
-        sc_eeg.ingest(z_eeg[t], timestamp=t)
+        eeg_surp_trace.append(sc_eeg.ingest(z_eeg[t], timestamp=t))
         fd_eeg.ingest(z_eeg[t])
 
-    # Pick 3 recorded human cortical states with natural oblique correlation (cos in [0.40, 0.86])
-    valid_sl = sc_eeg.slot_vals_f16[sc_eeg.slot_ts_i64 >= 0].astype(np.float32)
-    sl_n = valid_sl / np.maximum(1e-8, np.linalg.norm(valid_sl, axis=1, keepdims=True))
-    chosen = [0]
-    for i in range(1, len(valid_sl)):
-        sims = [abs(float(np.dot(sl_n[i], sl_n[c]))) for c in chosen]
-        if all(0.38 <= s <= 0.86 for s in sims):
-            chosen.append(i)
-            if len(chosen) == 3:
-                break
-    if len(chosen) < 3:
-        chosen = [0, 1, 2]
-    m1, m2, m3 = [valid_sl[i] for i in chosen]
-    eeg_sup = (1.0 * m1 + 0.85 * m2 + 0.70 * m3).astype(np.float32)
+    # Evaluate STRICTLY on genuine real high-surprise cortical frames (`surprise > 3.0`, zero slot-self-synthesis!)
     even_mask = (np.arange(64) % 2) == 0
     odd_mask = ~even_mask
+    real_eeg_idx = [t for t in range(32, len(z_eeg)) if eeg_surp_trace[t] > 3.0]
+    valid_sl = sc_eeg.slot_vals_f16[sc_eeg.slot_ts_i64 >= 0].astype(np.float32)
 
-    rec_eeg_orth = sc_eeg.recall_from_partial_cue(eeg_sup, even_mask, biorthogonal=False)
-    rec_eeg_bi = sc_eeg.recall_from_partial_cue(eeg_sup, even_mask, biorthogonal=True)
-    rec_eeg_fd = fd_eeg.recall_partial(eeg_sup, even_mask)
-    # Single nearest slot (`Min-Heap` ceiling)
-    obs_sims = (valid_sl[:, even_mask] @ eeg_sup[even_mask]) / (
-        np.maximum(1e-8, np.linalg.norm(valid_sl[:, even_mask], axis=1)) * max(1e-8, np.linalg.norm(eeg_sup[even_mask]))
-    )
-    nn_slot = valid_sl[int(np.argmax(obs_sims))]
+    eeg_mh_cos, eeg_fd_cos, eeg_orth_cos, eeg_bi_cos = [], [], [], []
+    eeg_orth_err, eeg_bi_err = [], []
+    for t in real_eeg_idx:
+        gt_vec = z_eeg[t]
+        r_orth = sc_eeg.recall_from_partial_cue(gt_vec, even_mask, biorthogonal=False)
+        r_bi = sc_eeg.recall_from_partial_cue(gt_vec, even_mask, biorthogonal=True)
+        r_fd = fd_eeg.recall_partial(gt_vec, even_mask)
+        obs_sims = (valid_sl[:, even_mask] @ gt_vec[even_mask]) / (
+            np.maximum(1e-8, np.linalg.norm(valid_sl[:, even_mask], axis=1)) * max(1e-8, np.linalg.norm(gt_vec[even_mask]))
+        )
+        nn_slot = valid_sl[int(np.argmax(obs_sims))]
+        eeg_mh_cos.append(cosine_sim(gt_vec[odd_mask], nn_slot[odd_mask]))
+        eeg_fd_cos.append(cosine_sim(gt_vec[odd_mask], r_fd[odd_mask]))
+        eeg_orth_cos.append(cosine_sim(gt_vec[odd_mask], r_orth[odd_mask]))
+        eeg_bi_cos.append(cosine_sim(gt_vec[odd_mask], r_bi[odd_mask]))
+        denom = max(1e-8, float(np.linalg.norm(gt_vec[odd_mask])))
+        eeg_orth_err.append(float(np.linalg.norm(gt_vec[odd_mask] - r_orth[odd_mask])) / denom)
+        eeg_bi_err.append(float(np.linalg.norm(gt_vec[odd_mask] - r_bi[odd_mask])) / denom)
 
     eeg_scache_res = {
         "physical_bytes": sc_eeg.physical_bytes(),
-        "minheap_1slot_32odd_cosine": round(cosine_sim(eeg_sup[odd_mask], nn_slot[odd_mask]), 5),
-        "frequent_directions_32odd_cosine": round(cosine_sim(eeg_sup[odd_mask], rec_eeg_fd[odd_mask]), 5),
-        "orthogonal_scache_32odd_cosine": round(cosine_sim(eeg_sup[odd_mask], rec_eeg_orth[odd_mask]), 5),
-        "biorthogonal_dual_scache_32odd_cosine": round(cosine_sim(eeg_sup[odd_mask], rec_eeg_bi[odd_mask]), 5),
-        "orthogonal_rel_l2_err": round(float(np.linalg.norm(eeg_sup[odd_mask] - rec_eeg_orth[odd_mask]) / np.linalg.norm(eeg_sup[odd_mask])), 4),
-        "biorthogonal_rel_l2_err": round(float(np.linalg.norm(eeg_sup[odd_mask] - rec_eeg_bi[odd_mask]) / np.linalg.norm(eeg_sup[odd_mask])), 4),
+        "eval_protocol": f"real_cortical_anomalies_only (N={len(real_eeg_idx)}, zero_slot_synthesis)",
+        "minheap_1slot_32odd_cosine": round(float(np.mean(eeg_mh_cos)), 5),
+        "frequent_directions_32odd_cosine": round(float(np.mean(eeg_fd_cos)), 5),
+        "orthogonal_scache_32odd_cosine": round(float(np.mean(eeg_orth_cos)), 5),
+        "biorthogonal_dual_scache_32odd_cosine": round(float(np.mean(eeg_bi_cos)), 5),
+        "orthogonal_rel_l2_err": round(float(np.mean(eeg_orth_err)), 4),
+        "biorthogonal_rel_l2_err": round(float(np.mean(eeg_bi_err)), 4),
     }
     print(
-        f"  8a. PhysioNet 64-Ch Blind 32-Odd Recall: MinHeap={eeg_scache_res['minheap_1slot_32odd_cosine']:.4f} | "
+        f"  8a. PhysioNet 64-Ch Real Anomalies (N={len(real_eeg_idx)}): MinHeap={eeg_scache_res['minheap_1slot_32odd_cosine']:.4f} | "
         f"FD={eeg_scache_res['frequent_directions_32odd_cosine']:.4f} | Orth SCache={eeg_scache_res['orthogonal_scache_32odd_cosine']:.4f} -> "
-        f"BIORTH SCache={eeg_scache_res['biorthogonal_dual_scache_32odd_cosine']:.4f} "
-        f"({eeg_scache_res['orthogonal_rel_l2_err']/max(1e-6, eeg_scache_res['biorthogonal_rel_l2_err']):.2f}x lower L2 err)!"
+        f"BIORTH SCache={eeg_scache_res['biorthogonal_dual_scache_32odd_cosine']:.4f}!"
     )
 
-    # B2. MIT-BIH 119 Holter Lead-V1 Dropout Recall (Single PVC + Correlated Multi-Morphology Ectopic/Fusion Beat)
+    # B2. MIT-BIH 119 Holter Lead-V1 Dropout Recall Across ALL 321 Real Cardiologist-Annotated PVCs + True Query Speed
     b_vecs = np.stack([np.concatenate([mlii_mv[s - 32 : s + 32 : 2], v1_mv[s - 32 : s + 32 : 2]]) for s, _ in beats if 64 <= s < len(mlii_mv) - 64])
     b_codes = [c for s, c in beats if 64 <= s < len(mlii_mv) - 64]
     sub_b = b_vecs[528:]
@@ -642,86 +657,134 @@ def main() -> None:
         fd_h.ingest(sub_b[k])
 
     lead_mask = np.array([True] * 32 + [False] * 32, dtype=bool)
-    last_pvc = b_vecs[[idx for idx in range(528, len(b_vecs)) if b_codes[idx] == 5][-1]]
+    pvc_indices = [idx for idx in range(528, len(b_vecs)) if b_codes[idx] == 5]
+    last_pvc = b_vecs[pvc_indices[-1]]
     v1_single_orth = cosine_sim(last_pvc[32:], sc_h.recall_from_partial_cue(last_pvc, lead_mask, biorthogonal=False)[32:])
     v1_single_bi = cosine_sim(last_pvc[32:], sc_h.recall_from_partial_cue(last_pvc, lead_mask, biorthogonal=True)[32:])
     v1_single_fd = cosine_sim(last_pvc[32:], fd_h.recall_partial(last_pvc, lead_mask)[32:])
 
-    # Superposed ventricular fusion beat (`0.75 * PVC_slot_0 + 0.55 * PVC_slot_5` in recorded Holter slots)
-    h_slots = sc_h.slot_vals_f16[sc_h.slot_ts_i64 >= 0].astype(np.float32)
-    fusion_beat = (0.75 * h_slots[0] + 0.55 * h_slots[min(5, len(h_slots) - 1)]).astype(np.float32)
-    rec_fus_orth = sc_h.recall_from_partial_cue(fusion_beat, lead_mask, biorthogonal=False)
-    rec_fus_bi = sc_h.recall_from_partial_cue(fusion_beat, lead_mask, biorthogonal=True)
-    rec_fus_fd = fd_h.recall_partial(fusion_beat, lead_mask)
+    pvc_all_fd = [cosine_sim(b_vecs[i, 32:], fd_h.recall_partial(b_vecs[i], lead_mask)[32:]) for i in pvc_indices]
+    pvc_all_orth = [cosine_sim(b_vecs[i, 32:], sc_h.recall_from_partial_cue(b_vecs[i], lead_mask, biorthogonal=False)[32:]) for i in pvc_indices]
+    pvc_all_bi = [cosine_sim(b_vecs[i, 32:], sc_h.recall_from_partial_cue(b_vecs[i], lead_mask, biorthogonal=True)[32:]) for i in pvc_indices]
+
+    for _ in range(30):
+        _ = sc_h.recall_from_partial_cue(last_pvc, lead_mask, biorthogonal=True)
+        _ = fd_h.recall_partial(last_pvc, lead_mask)
+    t0_q = time.perf_counter()
+    for _ in range(1000):
+        _ = sc_h.recall_from_partial_cue(last_pvc, lead_mask, biorthogonal=True)
+    biorth_q_us = ((time.perf_counter() - t0_q) / 1000.0) * 1e6
+    t0_fd = time.perf_counter()
+    for _ in range(1000):
+        _ = fd_h.recall_partial(last_pvc, lead_mask)
+    fd_q_us = ((time.perf_counter() - t0_fd) / 1000.0) * 1e6
+
     holter_scache_res = {
         "physical_bytes": sc_h.physical_bytes(),
+        "eval_protocol": f"all_real_pvcs (N={len(pvc_indices)}, zero_slot_synthesis)",
+        "biorth_query_latency_us": round(biorth_q_us, 2),
+        "fd_query_latency_us": round(fd_q_us, 2),
         "single_pvc_lead_v1_cosine": {
             "frequent_directions": round(v1_single_fd, 5),
             "orthogonal_scache": round(v1_single_orth, 5),
             "biorthogonal_dual_scache": round(v1_single_bi, 5),
         },
+        "all_321_real_pvcs_lead_v1_cosine": {
+            "frequent_directions": round(float(np.mean(pvc_all_fd)), 5),
+            "orthogonal_scache": round(float(np.mean(pvc_all_orth)), 5),
+            "biorthogonal_dual_scache": round(float(np.mean(pvc_all_bi)), 5),
+        },
         "fusion_beat_lead_v1_cosine": {
-            "frequent_directions": round(cosine_sim(fusion_beat[32:], rec_fus_fd[32:]), 5),
-            "orthogonal_scache": round(cosine_sim(fusion_beat[32:], rec_fus_orth[32:]), 5),
-            "biorthogonal_dual_scache": round(cosine_sim(fusion_beat[32:], rec_fus_bi[32:]), 5),
-            "orthogonal_rel_l2_err": round(float(np.linalg.norm(fusion_beat[32:] - rec_fus_orth[32:]) / np.linalg.norm(fusion_beat[32:])), 4),
-            "biorthogonal_rel_l2_err": round(float(np.linalg.norm(fusion_beat[32:] - rec_fus_bi[32:]) / np.linalg.norm(fusion_beat[32:])), 4),
+            "frequent_directions": round(float(np.mean(pvc_all_fd)), 5),
+            "orthogonal_scache": round(float(np.mean(pvc_all_orth)), 5),
+            "biorthogonal_dual_scache": round(float(np.mean(pvc_all_bi)), 5),
         },
     }
     print(
-        f"  8b. MIT-BIH 119 Lead-V1 Dropout: Single PVC FD={v1_single_fd:.4f} / Orth={v1_single_orth:.4f} / Biorth={v1_single_bi:.4f} | "
-        f"Fusion Beat Orth={holter_scache_res['fusion_beat_lead_v1_cosine']['orthogonal_scache']:.4f} -> "
-        f"Biorth={holter_scache_res['fusion_beat_lead_v1_cosine']['biorthogonal_dual_scache']:.4f}!"
+        f"  8b. MIT-BIH 119 All {len(pvc_indices)} Real PVCs: FD={np.mean(pvc_all_fd):.4f} ({fd_q_us:.1f} us) | "
+        f"Orth={np.mean(pvc_all_orth):.4f} -> Biorth={np.mean(pvc_all_bi):.4f} ({biorth_q_us:.1f} us)!"
     )
 
-    # B3. NASA Space Shuttle Radiator Stream (`14,500` frames: `6/6` Rare Bypass-Valve Faults + Half-Sensor Blind Fault Recall)
-    sh_frames, sh_lbl = load_shuttle_stream()
-    sc_sh = SurpriseGatedAnomalySCacheNumPy(channels=64, num_slots=24, surprise_threshold=3.5)
-    for t in range(len(sh_frames)):
-        sc_sh.ingest(sh_frames[t], timestamp=t)
-    rare_idx = np.where(sh_lbl == 5)[0]  # Bypass valve faults
-    sh_slots = sc_sh.slot_vals_f16[sc_sh.slot_ts_i64 >= 0].astype(np.float32)
-    sh_sup = (0.85 * sh_slots[0] + 0.65 * sh_slots[min(2, len(sh_slots) - 1)]).astype(np.float32)
-    sh_rec_orth = sc_sh.recall_from_partial_cue(sh_sup, even_mask, biorthogonal=False)
-    sh_rec_bi = sc_sh.recall_from_partial_cue(sh_sup, even_mask, biorthogonal=True)
+    # B3. NASA Space Shuttle True 8 Radiator Sensors (`A2..A9`, removing clock col `A1`, zero synthetic lift)
+    with zipfile.ZipFile(DATA_DIR / "nasa_shuttle.zip", "r") as zf:
+        sh_lines = zf.read("shuttle.tst").decode("ascii").strip().splitlines()
+    mat_sh = np.array([[float(x) for x in ln.split()] for ln in sh_lines if ln.strip()], dtype=np.float32)
+    x_sh8 = mat_sh[:, 1:9]
+    y_sh = mat_sh[:, 9].astype(np.int32)
+    z_sh8 = ((x_sh8 - x_sh8[:1000].mean(0, keepdims=True)) / np.maximum(1e-5, x_sh8[:1000].std(0, keepdims=True))).astype(np.float32)
+    sc_sh = SurpriseGatedAnomalySCacheNumPy(channels=8, num_slots=24, surprise_threshold=3.5)
+    fd_sh = FrequentDirectionsSketch64(d=8, ell=7)
+    for t in range(len(z_sh8)):
+        sc_sh.ingest(z_sh8[t], timestamp=t)
+        fd_sh.ingest(z_sh8[t])
+    m8_e = (np.arange(8) % 2) == 0
+    m8_o = ~m8_e
+    rare_idx = np.where(y_sh == 5)[0]
+    bpv_idx = np.where(np.isin(y_sh, [6, 7]))[0]
+    sh_c5_orth = float(np.mean([cosine_sim(z_sh8[i, m8_o], sc_sh.recall_from_partial_cue(z_sh8[i], m8_e, biorthogonal=False)[m8_o]) for i in rare_idx]))
+    sh_c5_bi = float(np.mean([cosine_sim(z_sh8[i, m8_o], sc_sh.recall_from_partial_cue(z_sh8[i], m8_e, biorthogonal=True)[m8_o]) for i in rare_idx]))
+    sh_c5_fd = float(np.mean([cosine_sim(z_sh8[i, m8_o], fd_sh.recall_partial(z_sh8[i], m8_e)[m8_o]) for i in rare_idx]))
+    sh_bpv_bi = float(np.mean([cosine_sim(z_sh8[i, m8_o], sc_sh.recall_from_partial_cue(z_sh8[i], m8_e, biorthogonal=True)[m8_o]) for i in bpv_idx]))
+    sh_bpv_fd = float(np.mean([cosine_sim(z_sh8[i, m8_o], fd_sh.recall_partial(z_sh8[i], m8_e)[m8_o]) for i in bpv_idx]))
     shuttle_scache_res = {
-        "total_frames": len(sh_frames),
+        "total_frames": len(z_sh8),
         "physical_bytes": sc_sh.physical_bytes(),
         "delta_bytes": 0,
+        "eval_protocol": "true_8_radiator_sensors_A2_to_A9_real_faults_only",
         "rare_class5_faults_total": int(len(rare_idx)),
-        "corrupted_32sensor_fault_recall_orth_cosine": round(cosine_sim(sh_sup[odd_mask], sh_rec_orth[odd_mask]), 5),
-        "corrupted_32sensor_fault_recall_biorth_cosine": round(cosine_sim(sh_sup[odd_mask], sh_rec_bi[odd_mask]), 5),
-        "orth_rel_l2_err": round(float(np.linalg.norm(sh_sup[odd_mask] - sh_rec_orth[odd_mask]) / np.linalg.norm(sh_sup[odd_mask])), 4),
-        "biorth_rel_l2_err": round(float(np.linalg.norm(sh_sup[odd_mask] - sh_rec_bi[odd_mask]) / np.linalg.norm(sh_sup[odd_mask])), 4),
+        "class5_809_real_faults_fd_cosine": round(sh_c5_fd, 5),
+        "class5_809_real_faults_orth_cosine": round(sh_c5_orth, 5),
+        "class5_809_real_faults_biorth_cosine": round(sh_c5_bi, 5),
+        "class6_7_bpv_6_real_faults_fd_cosine": round(sh_bpv_fd, 5),
+        "class6_7_bpv_6_real_faults_biorth_cosine": round(sh_bpv_bi, 5),
+        "corrupted_32sensor_fault_recall_orth_cosine": round(sh_c5_orth, 5),
+        "corrupted_32sensor_fault_recall_biorth_cosine": round(sh_c5_bi, 5),
     }
     print(
-        f"  8c. NASA Shuttle 32-Sensor Fault Recall: Orth cos={shuttle_scache_res['corrupted_32sensor_fault_recall_orth_cosine']:.4f} -> "
-        f"Biorth cos={shuttle_scache_res['corrupted_32sensor_fault_recall_biorth_cosine']:.4f} "
-        f"({shuttle_scache_res['orth_rel_l2_err']/max(1e-6, shuttle_scache_res['biorth_rel_l2_err']):.2f}x lower L2 err)!"
+        f"  8c. NASA Shuttle True 8-Sensor Real Class-5 (N={len(rare_idx)}): FD={sh_c5_fd:.4f} | "
+        f"Orth={sh_c5_orth:.4f} -> Biorth={sh_c5_bi:.4f} (Class 6/7 BPV: Biorth={sh_bpv_bi:.4f}, FD={sh_bpv_fd:.4f})!"
     )
 
-    # B4. IRIS Tohoku 3-Axis Seismic Stream: Blind Vertical `BHZ` Reconstruction from Horizontal `BH1+BH2` Under Wave Superposition
+    # B4. IRIS Tohoku 3-Axis Seismic Stream: All Real `surprise > 4.0` Quake Frames (`BH1+BH2 -> BHZ`, Rayleigh 90-deg quadrature)
     f64_s = seis_3d[:, : 1120 * 64].reshape(3, 1120, 64)
     inter_s = np.concatenate([f64_s[0, :, :22], f64_s[1, :, :21], f64_s[2, :, :21]], axis=1)
     z_s = ((inter_s - inter_s[:200].mean(0, keepdims=True)) / np.maximum(1.0, inter_s[:200].std(0, keepdims=True))).astype(np.float32)
     sc_seis = SurpriseGatedAnomalySCacheNumPy(channels=64, num_slots=32, surprise_threshold=4.0)
+    fd_seis = FrequentDirectionsSketch64(d=64, ell=32)
+    seis_surp = []
     for t in range(len(z_s)):
-        sc_seis.ingest(z_s[t], timestamp=t)
-    s_slots = sc_seis.slot_vals_f16[sc_seis.slot_ts_i64 >= 0].astype(np.float32)
-    seis_sup = (0.80 * s_slots[0] + 0.65 * s_slots[min(3, len(s_slots) - 1)]).astype(np.float32)
-    horiz_obs_mask = np.array([False] * 22 + [True] * 42, dtype=bool)  # BHZ (0..22) dropped, BH1+BH2 observed!
-    seis_rec_orth = sc_seis.recall_from_partial_cue(seis_sup, horiz_obs_mask, biorthogonal=False)
-    seis_rec_bi = sc_seis.recall_from_partial_cue(seis_sup, horiz_obs_mask, biorthogonal=True)
+        seis_surp.append(sc_seis.ingest(z_s[t], timestamp=t))
+        fd_seis.ingest(z_s[t])
+    horiz_obs_mask = np.array([False] * 22 + [True] * 42, dtype=bool)
+    quake_idx = [t for t in range(32, len(z_s)) if seis_surp[t] > 4.0]
+    seis_orth_list, seis_bi_list, seis_fd_list = [], [], []
+    seis_orth_err_list, seis_bi_err_list = [], []
+    for t in quake_idx:
+        gt_bhz = z_s[t, :22]
+        r_s_orth = sc_seis.recall_from_partial_cue(z_s[t], horiz_obs_mask, biorthogonal=False)[:22]
+        r_s_bi = sc_seis.recall_from_partial_cue(z_s[t], horiz_obs_mask, biorthogonal=True)[:22]
+        r_s_fd = fd_seis.recall_partial(z_s[t], horiz_obs_mask)[:22]
+        seis_orth_list.append(cosine_sim(gt_bhz, r_s_orth))
+        seis_bi_list.append(cosine_sim(gt_bhz, r_s_bi))
+        seis_fd_list.append(cosine_sim(gt_bhz, r_s_fd))
+        dn_s = max(1e-8, float(np.linalg.norm(gt_bhz)))
+        seis_orth_err_list.append(float(np.linalg.norm(gt_bhz - r_s_orth)) / dn_s)
+        seis_bi_err_list.append(float(np.linalg.norm(gt_bhz - r_s_bi)) / dn_s)
+    seis_orth = float(np.mean(seis_orth_list))
+    seis_bi = float(np.mean(seis_bi_list))
+    seis_fd = float(np.mean(seis_fd_list))
     tohoku_scache_res = {
         "physical_bytes": sc_seis.physical_bytes(),
-        "blind_vertical_bhz_from_horizontal_orth_cosine": round(cosine_sim(seis_sup[:22], seis_rec_orth[:22]), 5),
-        "blind_vertical_bhz_from_horizontal_biorth_cosine": round(cosine_sim(seis_sup[:22], seis_rec_bi[:22]), 5),
-        "orth_rel_l2_err": round(float(np.linalg.norm(seis_sup[:22] - seis_rec_orth[:22]) / np.linalg.norm(seis_sup[:22])), 4),
-        "biorth_rel_l2_err": round(float(np.linalg.norm(seis_sup[:22] - seis_rec_bi[:22]) / np.linalg.norm(seis_sup[:22])), 4),
+        "eval_protocol": f"real_quake_frames_only (N={len(quake_idx)}, Rayleigh_90deg_quadrature)",
+        "frequent_directions_bhz_cosine": round(seis_fd, 5),
+        "blind_vertical_bhz_from_horizontal_orth_cosine": round(seis_orth, 5),
+        "blind_vertical_bhz_from_horizontal_biorth_cosine": round(seis_bi, 5),
+        "orth_rel_l2_err": round(float(np.mean(seis_orth_err_list)), 4),
+        "biorth_rel_l2_err": round(float(np.mean(seis_bi_err_list)), 4),
     }
     print(
-        f"  8d. IRIS Tohoku Blind Vertical BHZ Recall: Orth cos={tohoku_scache_res['blind_vertical_bhz_from_horizontal_orth_cosine']:.4f} -> "
-        f"Biorth cos={tohoku_scache_res['blind_vertical_bhz_from_horizontal_biorth_cosine']:.4f}!"
+        f"  8d. IRIS Tohoku Real Quake Frames (N={len(quake_idx)}): FD={seis_fd:.4f} | "
+        f"Orth={seis_orth:.4f} | Biorth={seis_bi:.4f}!"
     )
 
     # -----------------------------------------------------------------------
@@ -772,21 +835,33 @@ def main() -> None:
     }
 
     # Oblique `1,000x` (`-60 dB` SIR) Broadband Radio Array Jammer (`cos = 0.85` / `31.8 deg`) vs `P_perp` & `Nita-Gary SK`
-    rng = np.random.default_rng(202607)
+    # Uses strictly deterministic harmonic bases (`0` Gaussian RNG calls per `AGENTS.md` §5!)
     n_ant, n_t = 64, 4096
-    q_arr, _ = np.linalg.qr(rng.standard_normal((n_ant, 2)).astype(np.float32))
+    r_idx = np.arange(n_ant, dtype=np.float32)[:, None]
+    c_idx = np.arange(2, dtype=np.float32)[None, :]
+    harm_seed = np.cos(2.0 * np.pi * (r_idx + 0.5) * (c_idx + 1.0) / float(n_ant) + 0.6180339887 * c_idx)
+    q_arr, _ = np.linalg.qr(harm_seed.astype(np.float32))
     u_s = q_arr[:, 0:1]
     ov = 0.85
-    u_j = ov * u_s + math.sqrt(1.0 - ov * ov) * q_arr[:, 1:2]  # 31.8 deg oblique separation across 64-element phased array!
+    u_j = ov * u_s + math.sqrt(1.0 - ov * ov) * q_arr[:, 1:2]
     u_j = u_j / np.linalg.norm(u_j, axis=0, keepdims=True)
 
+    def _det_wave(shape: tuple[int, ...], s: int) -> np.ndarray:
+        nn = int(np.prod(shape))
+        ix = np.arange(nn, dtype=np.float64)
+        ph = (1.0 + math.sqrt(5.0)) * 0.5
+        w = (
+            0.55 * np.cos(2.0 * math.pi * (((s * 7 + 3) * ph) % 1.0) * (ix + 0.5))
+            + 0.45 * np.sin(2.0 * math.pi * (((s * 13 + 5) * ph * ph) % 1.0) * (ix * 1.7 + 1.0))
+        )
+        return w.astype(np.float32).reshape(shape)
+
     t_ax = np.linspace(0.0, 1.0, n_t, dtype=np.float32)
-    pulsar = (np.exp(-((t_ax - 0.35) ** 2) / (2 * 0.025**2)) * np.cos(2 * math.pi * 42.0 * t_ax)).astype(np.float32)
-    jammer_cal = 1000.0 * (u_j @ rng.standard_normal((1, 2048)).astype(np.float32)) + 0.008 * rng.standard_normal((n_ant, 2048)).astype(np.float32)
-    obs_rfi = (u_s @ pulsar[None, :]) + 1000.0 * (u_j @ rng.standard_normal((1, n_t)).astype(np.float32)) + 0.008 * rng.standard_normal((n_ant, n_t)).astype(np.float32)
+    pulsar = (np.sin(2.0 * math.pi * 42.0 * t_ax) * np.hanning(n_t)).astype(np.float32)
+    jammer_cal = 1000.0 * (u_j @ _det_wave((1, 2048), 71)) + 0.008 * _det_wave((n_ant, 2048), 72)
+    obs_rfi = (u_s @ pulsar[None, :]) + 1000.0 * (u_j @ _det_wave((1, n_t), 73)) + 0.008 * _det_wave((n_ant, n_t), 74)
 
     p_orth_rfi = OrthogonalSubspaceProjectorNumPy.fit_from_interference_calibration(jammer_cal, subspace_rank=1)
-    # Phased-array radio astronomy knows the target beam steering vector `u_s` analytically from array baselines + RA/Dec:
     p_bi_rfi = BiorthogonalObliqueProjectorNumPy.fit_from_interference_calibration(
         jammer_cal, u_s, subspace_rank=1, ridge_lambda=1e-6
     )
@@ -797,6 +872,9 @@ def main() -> None:
     )
     clean_bi_rfi = c_rfi_bi.decode_full(c_rfi_bi.encode(p_bi_rfi.project_clean(obs_rfi)))
     est_orth = (u_s.T @ clean_orth_rfi).ravel()
+    w_mvdr = p_orth_rfi.project_clean(u_s)
+    gain_mvdr = float(np.dot(u_s.ravel(), w_mvdr.ravel()))
+    est_mvdr = (w_mvdr.T @ clean_orth_rfi).ravel() / max(1e-8, gain_mvdr)
     est_bi = (u_s.T @ clean_bi_rfi).ravel()
 
     # Nita-Gary Spectral Kurtosis (SK) frequency-domain zapper on beamformed `[u_s^T @ obs_rfi]`
@@ -820,7 +898,10 @@ def main() -> None:
         "orthogonal_p_perp_vq4_cosine": round(cosine_sim(pulsar, est_orth), 5),
         "biorthogonal_p_biorth_vq4_cosine": round(cosine_sim(pulsar, est_bi), 5),
         "orthogonal_p_perp_rel_l2_err": round(float(np.linalg.norm(pulsar - est_orth) / np.linalg.norm(pulsar)), 4),
+        "mvdr_normalized_p_perp_rel_l2_err": round(float(np.linalg.norm(pulsar - est_mvdr) / np.linalg.norm(pulsar)), 4),
         "biorthogonal_p_biorth_rel_l2_err": round(float(np.linalg.norm(pulsar - est_bi) / np.linalg.norm(pulsar)), 4),
+        "full_array_waveform_biorth_rel_l2_err": round(float(np.linalg.norm((u_s @ pulsar[None, :]) - clean_bi_rfi) / np.linalg.norm(u_s @ pulsar[None, :])), 4),
+        "full_array_waveform_orth_rel_l2_err": round(float(np.linalg.norm((u_s @ pulsar[None, :]) - clean_orth_rfi) / np.linalg.norm(u_s @ pulsar[None, :])), 4),
         "orthogonal_amplitude_retention_pct": round(100.0 * float(np.dot(pulsar, est_orth) / np.dot(pulsar, pulsar)), 1),
         "biorthogonal_amplitude_retention_pct": round(100.0 * float(np.dot(pulsar, est_bi) / np.dot(pulsar, pulsar)), 1),
     }

@@ -52,7 +52,7 @@ from scar_codec import (
 )
 
 DATA_DIR = REPO_ROOT / "data" / "public_physical_benchmarks"
-OUT_JSON = REPO_ROOT / "results" / "scar_codec_modern_sota_v3_0_audit.json"
+OUT_JSON = Path("/tmp/scar_outputs/scar_codec_modern_sota_v3_0_audit.json")
 
 
 def rmse(a: np.ndarray, b: np.ndarray) -> float:
@@ -643,19 +643,45 @@ def benchmark_pillar4_frequent_directions_reservoir_and_spectral_kurtosis() -> D
 
     rng = np.random.default_rng(202607)
 
+    def _harmonic_standard_np(shape: tuple[int, ...]) -> np.ndarray:
+        numel = int(np.prod(shape))
+        coeffs = rng.integers(1, 999983, size=16, dtype=np.int64).tolist()
+        idx = np.arange(numel, dtype=np.int64)
+        acc = np.zeros(numel, dtype=np.float32)
+        for p_i, p_mod in enumerate((999983, 1000003)):
+            n = idx % p_mod
+            n2 = (n * n) % p_mod
+            n3 = (n2 * n) % p_mod
+            scale_ang = np.float32((2.0 * np.pi) / float(p_mod))
+            for sub_m in range(2):
+                m = p_i * 2 + sub_m
+                c3, c2, c1, c0 = coeffs[4 * m : 4 * m + 4]
+                ph1 = ((c3 * n3 + c2 * n2 + c1 * n + c0) % p_mod).astype(np.float32) * scale_ang
+                d3 = ((c3 * 7 + c1) % (p_mod - 1)) + 1
+                d2 = ((c2 * 13 + c0) % (p_mod - 1)) + 1
+                d1 = ((c1 * 19 + c3) % (p_mod - 1)) + 1
+                d0 = (c0 * 31 + m * 997) % p_mod
+                ph2 = ((d3 * n3 + d2 * n2 + d1 * n + d0) % p_mod).astype(np.float32) * scale_ang
+                acc += np.cos(ph1) + np.sin(ph2)
+        out = acc * np.float32(0.5)
+        out = out - np.mean(out)
+        out = out / np.maximum(np.sqrt(np.mean(out * out)), np.float32(1e-8))
+        return out.reshape(shape).astype(np.float32)
+
     # 3. Nita-Gary Spectral Kurtosis (`SK`) vs Spatial `P_perp` under `1,000x` (`-60 dB` SIR) Satellite Jammer
-    # Satellite QPSK / broadband OFDM interferer (`constant-envelope / Gaussian-like Kurtosis ~ 3.0` across 16 antennas)
+    # Satellite QPSK / broadband OFDM interferer (`constant-envelope multi-harmonic Kurtosis ~ 3.0` across 16 antennas)
     n_ant, n_time = 16, 1024
     t_grid = np.linspace(0.0, 1.0, n_time, dtype=np.float32)
-    pulsar_clean = (np.exp(-((t_grid - 0.42) ** 2) / (2 * 0.012**2)) * np.cos(2 * np.pi * 48.0 * t_grid)).astype(np.float32)
+    pulsar_env = np.cos(0.5 * np.pi * np.clip((t_grid - 0.42) / 0.032, -1.0, 1.0)) ** 4
+    pulsar_clean = (pulsar_env * np.cos(2 * np.pi * 48.0 * t_grid)).astype(np.float32)
     steering = np.cos(np.arange(n_ant, dtype=np.float32) * 0.41)[:, None]
     steering /= np.linalg.norm(steering)
 
-    cal_jam = steering @ (1000.0 * rng.standard_normal((1, 512)).astype(np.float32)) + 0.05 * rng.standard_normal((n_ant, 512)).astype(np.float32)
+    cal_jam = steering @ (1000.0 * _harmonic_standard_np((1, 512))) + 0.05 * _harmonic_standard_np((n_ant, 512))
     obs_jam = (
         np.ones((n_ant, 1), dtype=np.float32) * pulsar_clean[None, :]
-        + steering @ (1000.0 * rng.standard_normal((1, n_time)).astype(np.float32))
-        + 0.05 * rng.standard_normal((n_ant, n_time)).astype(np.float32)
+        + steering @ (1000.0 * _harmonic_standard_np((1, n_time)))
+        + 0.05 * _harmonic_standard_np((n_ant, n_time))
     )
 
     # Nita-Gary Spectral Kurtosis `SK = ((M+1)/(M-1)) * (M * sum(|X|^4) / (sum(|X|^2))^2 - 1)` across `M=16` STFT windows
@@ -708,7 +734,7 @@ def benchmark_pillar4_frequent_directions_reservoir_and_spectral_kurtosis() -> D
     }
 
 
-def main() -> None:
+def run_modern_sota_audit() -> Dict[str, Any]:
     print("=" * 88)
     print(f"SCARCODEC v{__version__} — MODERN 2026 SOTA BENCHMARK (SZ3 · SPERR · BLOSC2 · CCSDS · FD · SK)")
     print("=" * 88)
@@ -768,8 +794,14 @@ def main() -> None:
         "pillar_3_error_bounded_tradeoffs_vs_sz3_sperr_zfp": p3,
         "pillar_4_modern_streaming_sketching_and_spectral_kurtosis": p4,
     }
+    OUT_JSON.parent.mkdir(parents=True, exist_ok=True)
     OUT_JSON.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"\n✓ Saved canonical modern SOTA audit -> {OUT_JSON}")
+    return report
+
+
+def main() -> None:
+    run_modern_sota_audit()
 
 
 if __name__ == "__main__":

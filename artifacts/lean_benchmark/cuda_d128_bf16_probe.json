@@ -1,0 +1,120 @@
+{
+  "meta": {
+    "script": "run_cuda_d128_probe.py",
+    "device": "cuda:0",
+    "cuda_device_name": "NVIDIA L4",
+    "cuda_sm_capability": "sm_89",
+    "torch_version": "2.14.1+cu130",
+    "triton_version": "3.8.0",
+    "tf32_enabled": true,
+    "timestamp_utc": "2026-12-01T03:40:40Z"
+  },
+  "tsallis15_pos_inf_probe": {
+    "k1_hit_loss": 0.0,
+    "k1_hit_prob": 1.0,
+    "k1_lam_pos_inf": true,
+    "k4_hit_loss": 0.666667,
+    "k4_hit_expected": 0.666667,
+    "k2_miss_loss_is_pos_inf": true,
+    "all_1e20_loss": 1.25,
+    "nan_count_on_valid_rows": 0,
+    "watch_ops": [],
+    "cpu_linalg_ops": [],
+    "d2h_copy_count": 0,
+    "total_ops": 74
+  },
+  "fp32_tf32": {
+    "dtype": "float32_tf32",
+    "shape": {
+      "d_model": 128,
+      "num_heads": 8,
+      "bsz": 16,
+      "seq_len": 128,
+      "n_steps": 8
+    },
+    "loss_start": 2.25252,
+    "loss_end": 1.34416,
+    "loss_delta": -0.90836,
+    "loss_curve": [
+      2.25252,
+      1.44401,
+      1.65208,
+      1.48841,
+      1.2052,
+      1.13614,
+      0.99047,
+      1.34416
+    ],
+    "heldout_pt_bpb": 9.3731,
+    "heldout_en_bpb": 9.2223,
+    "heldout_bpb_mean": 9.2977,
+    "ms_per_step_steady": 351.373,
+    "throughput_tok_s": 5828.57,
+    "scache_bytes_by_t": {
+      "32": 66077,
+      "128": 66077,
+      "512": 66077
+    },
+    "scache_delta_bytes": 0,
+    "watch_ops": [],
+    "cpu_native_linalg_ops": [],
+    "d2h_copy_count": 0,
+    "total_dispatched_ops": 24679,
+    "max_norm_err": 1.192e-07,
+    "nan_inf_count": 0,
+    "max_cuda_alloc_mb": 380.543
+  },
+  "bfloat16": {
+    "dtype": "bfloat16",
+    "shape": {
+      "d_model": 128,
+      "num_heads": 8,
+      "bsz": 16,
+      "seq_len": 128,
+      "n_steps": 8
+    },
+    "loss_start": 2.25172,
+    "loss_end": 1.28809,
+    "loss_delta": -0.96363,
+    "loss_curve": [
+      2.25172,
+      1.44326,
+      1.68583,
+      1.44091,
+      1.22161,
+      1.22097,
+      1.06988,
+      1.28809
+    ],
+    "heldout_pt_bpb": 9.2665,
+    "heldout_en_bpb": 9.2084,
+    "heldout_bpb_mean": 9.2374,
+    "ms_per_step_steady": 356.185,
+    "throughput_tok_s": 5749.82,
+    "scache_bytes_by_t": {
+      "32": 66077,
+      "128": 66077,
+      "512": 66077
+    },
+    "scache_delta_bytes": 0,
+    "watch_ops": [],
+    "cpu_native_linalg_ops": [],
+    "d2h_copy_count": 0,
+    "total_dispatched_ops": 24949,
+    "max_norm_err": 0.0008901,
+    "nan_inf_count": 0,
+    "max_cuda_alloc_mb": 381.086
+  },
+  "gate_checks": {
+    "tsallis_zero_nan": true,
+    "tsallis_zero_watch_ops": true,
+    "fp32_tf32_learned": true,
+    "fp32_tf32_zero_watch_ops": true,
+    "fp32_tf32_zero_nan": true,
+    "fp32_tf32_scache_o1": true,
+    "bf16_learned": true,
+    "bf16_zero_watch_ops": true,
+    "bf16_zero_nan": true,
+    "bf16_scache_o1": true
+  }
+}

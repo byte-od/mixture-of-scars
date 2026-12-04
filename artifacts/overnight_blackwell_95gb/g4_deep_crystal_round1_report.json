@@ -1,0 +1,356 @@
+{
+  "completed_at_brt": "2026-11-30T00:38:56-03:00",
+  "gpu": "NVIDIA L4",
+  "vram_total_gib": 22.03,
+  "vram_peak_mb": 6804.4,
+  "vram_stats": {
+    "allocated_mb": 2673.3,
+    "reserved_mb": 5274.0,
+    "max_allocated_mb": 6804.4,
+    "max_reserved_mb": 8800.0,
+    "frag_pct": 49.31
+  },
+  "wall_minutes": 136.45,
+  "source_sfield": "/content/out_overnight/scarfield_v11_2_progressive_crystal.sfield.scar",
+  "attach_score_diff": 0.0,
+  "bsz": 16,
+  "max_seq": 320,
+  "crystal_steps": 360,
+  "pole_steps": 40,
+  "winning_crystal_stage": "M3b_deep_poles_40",
+  "sfield_scar_bytes": 30710400,
+  "pointflow_scar_bytes": 330152,
+  "export_parity": {
+    "max_abs_score_diff": 0.0,
+    "cosine_similarity": 1.0000001192092896,
+    "crc32_tamper_rejected": true,
+    "scache_o1_mmap": {
+      "bytes_by_T": {
+        "64": 6215154,
+        "256": 6215154,
+        "1024": 6215154,
+        "2048": 6215154
+      },
+      "delta_bytes": 0
+    }
+  },
+  "c0_initial_pure_crystal": {
+    "pt_bpb": 4.8488,
+    "en_bpb": 5.3017,
+    "mean_bpb": 5.0753,
+    "pt_miss": 0.0932,
+    "en_miss": 0.0958
+  },
+  "m3a_deep_checkpoints": [
+    {
+      "step": 45,
+      "e8_lr": 0.003298,
+      "loss_cap": 0.55332,
+      "s_per_step": 19.636,
+      "is_new_best": true,
+      "sample_deduction_pt": "",
+      "vram_stats": {
+        "allocated_mb": 2382.9,
+        "reserved_mb": 8632.0,
+        "max_allocated_mb": 6794.6,
+        "max_reserved_mb": 8632.0,
+        "frag_pct": 72.39
+      },
+      "pt_bpb": 4.3748,
+      "en_bpb": 4.6208,
+      "mean_bpb": 4.4978,
+      "pt_miss": 0.0819,
+      "en_miss": 0.0689
+    },
+    {
+      "step": 90,
+      "e8_lr": 0.003,
+      "loss_cap": 0.31913,
+      "s_per_step": 20.021,
+      "is_new_best": true,
+      "sample_deduction_pt": "def amos dostraté dortrado dis a da caméadade dateraise modale",
+      "vram_stats": {
+        "allocated_mb": 2473.2,
+        "reserved_mb": 8698.0,
+        "max_allocated_mb": 6804.4,
+        "max_reserved_mb": 8698.0,
+        "frag_pct": 71.57
+      },
+      "pt_bpb": 4.0309,
+      "en_bpb": 4.642,
+      "mean_bpb": 4.3365,
+      "pt_miss": 0.0621,
+      "en_miss": 0.0778
+    },
+    {
+      "step": 135,
+      "e8_lr": 0.002551,
+      "loss_cap": 0.37039,
+      "s_per_step": 20.101,
+      "is_new_best": true,
+      "sample_deduction_pt": "No a * I) estra K9 essa contrator emite baloro minterter cristal",
+      "vram_stats": {
+        "allocated_mb": 2470.0,
+        "reserved_mb": 8700.0,
+        "max_allocated_mb": 6804.4,
+        "max_reserved_mb": 8700.0,
+        "frag_pct": 71.61
+      },
+      "pt_bpb": 3.9695,
+      "en_bpb": 4.6642,
+      "mean_bpb": 4.3169,
+      "pt_miss": 0.0537,
+      "en_miss": 0.0838
+    },
+    {
+      "step": 180,
+      "e8_lr": 0.002018,
+      "loss_cap": 0.33521,
+      "s_per_step": 20.079,
+      "is_new_best": true,
+      "sample_deduction_pt": "def amostrais emite brilholitolis.",
+      "vram_stats": {
+        "allocated_mb": 2473.2,
+        "reserved_mb": 8700.0,
+        "max_allocated_mb": 6804.4,
+        "max_reserved_mb": 8700.0,
+        "frag_pct": 71.57
+      },
+      "pt_bpb": 3.9595,
+      "en_bpb": 4.6188,
+      "mean_bpb": 4.2892,
+      "pt_miss": 0.0537,
+      "en_miss": 0.0838
+    },
+    {
+      "step": 225,
+      "e8_lr": 0.001484,
+      "loss_cap": 0.40097,
+      "s_per_step": 20.143,
+      "is_new_best": true,
+      "sample_deduction_pt": "def crisinais em conte ballos bailho crestra K9, es calter com b",
+      "vram_stats": {
+        "allocated_mb": 2473.2,
+        "reserved_mb": 8780.0,
+        "max_allocated_mb": 6804.4,
+        "max_reserved_mb": 8780.0,
+        "frag_pct": 71.83
+      },
+      "pt_bpb": 3.872,
+      "en_bpb": 4.4865,
+      "mean_bpb": 4.1792,
+      "pt_miss": 0.0565,
+      "en_miss": 0.0749
+    },
+    {
+      "step": 270,
+      "e8_lr": 0.001029,
+      "loss_cap": 0.37924,
+      "s_per_step": 20.139,
+      "is_new_best": false,
+      "sample_deduction_pt": "def listeris.",
+      "vram_stats": {
+        "allocated_mb": 2473.4,
+        "reserved_mb": 8800.0,
+        "max_allocated_mb": 6804.4,
+        "max_reserved_mb": 8800.0,
+        "frag_pct": 71.89
+      },
+      "pt_bpb": 3.9012,
+      "en_bpb": 4.5373,
+      "mean_bpb": 4.2192,
+      "pt_miss": 0.0508,
+      "en_miss": 0.0719
+    },
+    {
+      "step": 315,
+      "e8_lr": 0.000723,
+      "loss_cap": 0.34214,
+      "s_per_step": 20.178,
+      "is_new_best": true,
+      "sample_deduction_pt": "de Oho crise do la lei dispeide lis lineire emite bois em interr",
+      "vram_stats": {
+        "allocated_mb": 2472.8,
+        "reserved_mb": 8800.0,
+        "max_allocated_mb": 6804.4,
+        "max_reserved_mb": 8800.0,
+        "frag_pct": 71.9
+      },
+      "pt_bpb": 3.9019,
+      "en_bpb": 4.3836,
+      "mean_bpb": 4.1428,
+      "pt_miss": 0.0508,
+      "en_miss": 0.0659
+    },
+    {
+      "step": 360,
+      "e8_lr": 0.000612,
+      "loss_cap": 0.34856,
+      "s_per_step": 20.174,
+      "is_new_best": true,
+      "sample_deduction_pt": "Cannoto K9 em K9, et un el Solis.",
+      "vram_stats": {
+        "allocated_mb": 2473.2,
+        "reserved_mb": 8800.0,
+        "max_allocated_mb": 6804.4,
+        "max_reserved_mb": 8800.0,
+        "frag_pct": 71.9
+      },
+      "pt_bpb": 3.7667,
+      "en_bpb": 4.3648,
+      "mean_bpb": 4.0657,
+      "pt_miss": 0.0395,
+      "en_miss": 0.0719
+    }
+  ],
+  "m3b_deep_pole_polish": {
+    "pt_bpb": 3.7315,
+    "en_bpb": 4.3413,
+    "mean_bpb": 4.0364,
+    "pt_miss": 0.0452,
+    "en_miss": 0.0719
+  },
+  "final_mmap_crystal_eval": {
+    "train_probe": {
+      "loss_cap": 0.212967,
+      "bpb_strict_1e3": 0.8237,
+      "next_byte_acc": 0.8605,
+      "out_of_cap_miss_rate": 0.0
+    },
+    "heldout_prose_pt": {
+      "bpb": 4.0498,
+      "bpb_strict_1e3": 4.0498,
+      "bpb_smoothed_0p05": 3.7781,
+      "tsallis_fenchel_young_loss": 0.86081,
+      "out_of_cap_miss_rate": 0.0537,
+      "top1_byte_acc": 0.3446,
+      "top5_byte_acc": 0.709
+    },
+    "heldout_prose_en": {
+      "bpb": 4.7736,
+      "bpb_strict_1e3": 4.7736,
+      "bpb_smoothed_0p05": 4.2884,
+      "tsallis_fenchel_young_loss": 0.94343,
+      "out_of_cap_miss_rate": 0.0898,
+      "top1_byte_acc": 0.2994,
+      "top5_byte_acc": 0.6587
+    },
+    "heldout_multihop_span": {
+      "loss_cap": 0.130367,
+      "bpb_strict_1e3": 0.5141,
+      "next_byte_acc": 0.9237,
+      "out_of_cap_miss_rate": 0.0033
+    },
+    "heldout_multihop_pref": {
+      "n_tasks": 16,
+      "preferred_frac": 1.0,
+      "mean_fy_margin": 0.567931,
+      "mean_expected_fy": 0.131834,
+      "mean_distractor_fy": 0.699765
+    },
+    "heldout_nonce_world_pref": {
+      "n_tasks": 8,
+      "preferred_frac": 0.375,
+      "mean_fy_margin": -0.037683,
+      "mean_expected_fy": 0.683914,
+      "mean_distractor_fy": 0.646231
+    },
+    "heldout_golden_slice": {
+      "raw_s_world_cos": 0.988233,
+      "p_perp_lang_cos": 0.994859,
+      "golden_lift": 0.006626
+    },
+    "heldout_epistemic_ooc": {
+      "in_cone_max_w_cos": 0.025476,
+      "ooc_max_w_cos": 0.012234,
+      "max_w_cos_gap": 0.013243,
+      "in_cone_vac_0x00_prob": 0.004516,
+      "ooc_vac_0x00_prob": 0.847565
+    },
+    "pointflow_chamfer_l2": {
+      "per_shape": [
+        0.140157,
+        0.126789,
+        0.119779
+      ],
+      "mean": 0.128908
+    }
+  },
+  "final_mmap_open_generation": {
+    "mean_unique_4gram_ratio": 1.0,
+    "samples": [
+      {
+        "tag": "deduction_pt",
+        "mode": "repulsive_greedy",
+        "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+        "reply": "",
+        "bytes": 0,
+        "abstained_0x00": true,
+        "confidence": 0.0,
+        "unique_4gram_ratio": 1.0
+      },
+      {
+        "tag": "math_pt",
+        "mode": "repulsive_greedy",
+        "prompt": "Uma caixa começa com 6 peças; adicionamos 4 e multiplicamos o total por 3. Qual é o resultado final?",
+        "reply": "",
+        "bytes": 0,
+        "abstained_0x00": true,
+        "confidence": 0.0,
+        "unique_4gram_ratio": 1.0
+      },
+      {
+        "tag": "reverse_pt",
+        "mode": "repulsive_greedy",
+        "prompt": "Escreva na ordem inversa estes três termos: norte, centro, sul",
+        "reply": "",
+        "bytes": 0,
+        "abstained_0x00": true,
+        "confidence": 0.0,
+        "unique_4gram_ratio": 1.0
+      },
+      {
+        "tag": "code_py",
+        "mode": "repulsive_greedy",
+        "prompt": "Write a clean Python function def square_plus_one(x): that returns x * x + 1.",
+        "reply": "",
+        "bytes": 0,
+        "abstained_0x00": true,
+        "confidence": 0.0,
+        "unique_4gram_ratio": 1.0
+      },
+      {
+        "tag": "ooc_abstain",
+        "mode": "repulsive_greedy",
+        "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+        "reply": "",
+        "bytes": 0,
+        "abstained_0x00": true,
+        "confidence": 0.0,
+        "unique_4gram_ratio": 1.0
+      }
+    ],
+    "ghost_jump_samples": [
+      {
+        "tag": "deduction_pt",
+        "mode": "ghost_jump_scouts",
+        "prompt": "No laboratório, todo cristal Solis emite brilho âmbar. A amostra K9 é um cristal Solis. O que a amostra K9 emite?",
+        "reply": "",
+        "bytes": 0,
+        "abstained_0x00": true,
+        "confidence": 0.0,
+        "unique_4gram_ratio": 1.0
+      },
+      {
+        "tag": "ooc_abstain",
+        "mode": "ghost_jump_scouts",
+        "prompt": "Qual é o código de abertura do cofre particular ZQ-8841 inventado agora sem registro?",
+        "reply": "",
+        "bytes": 0,
+        "abstained_0x00": true,
+        "confidence": 0.0,
+        "unique_4gram_ratio": 1.0
+      }
+    ]
+  }
+}

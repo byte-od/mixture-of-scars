@@ -1,4 +1,4 @@
-"""ScarField v8.1-Velocity — Pure Post-Transformer Geodesic Scar Intelligence & Vectorized Super-Fleet."""
+"""ScarField v11.2-Harmonic — Pure Post-Transformer Geodesic Scar Intelligence & Zero-Shadow Harmonic Core."""
 
 from scar_field.batched_super_fleet import (
     BatchedE8LinearBank,
@@ -25,12 +25,23 @@ from scar_field.e8_lattice import (
     E8SphericalLinear,
     PackedE8TernaryMatrix,
     build_canonical_e8_lut256,
+    build_harmonic_unit_frame,
     fwht64_rademacher,
     pack_ternary_2bit,
     project_rows_to_unit_sphere,
+    quantize_ternary_pure,
     quantize_ternary_ste,
     rademacher_signs_det,
     unpack_ternary_2bit,
+)
+from scar_field.harmonic_native_learning import (
+    BiorthogonalDualWheelAssociativeBus,
+    Block64KalmanE8Updater,
+    ReversibleBlockCayleyHarmonicMixer,
+    ScarFieldHarmonicNativeTrainer,
+    SphericalPoleGeodesicUpdater,
+    UnifiedVoronoiVernierE8Updater,
+    apply_harmonic_zero_gaussian_init_,
 )
 from scar_field.elastic_mos import (
     ElasticCapacityGear,
@@ -65,6 +76,18 @@ from scar_field.macro_scout_fleet import (
     riemannian_exp_retract_2d,
     riemannian_log_chord_2d,
 )
+from scar_field.point_scar_flow import (
+    ScarFieldPointFlow3D,
+    ScarFieldPointFlowConfig,
+    build_canonical_fibonacci_sphere,
+    build_point_stem_features_64,
+    build_sinusoidal_time_embed_64,
+)
+from scar_field.telemetry import (
+    TelemetryCollector,
+    TelemetryConfig,
+    TelemetryMode,
+)
 from scar_field.proper_time_bus import (
     ChannelSelectiveKalmanScarBus,
     KalmanBusState,
@@ -77,6 +100,7 @@ from scar_field.proper_time_bus import (
     build_spherical_hash_bucket_poles,
     chunkwise_wy_channel_selective_scan,
     compute_proper_time,
+    sliding_ring_spherical_cap_read,
 )
 from scar_field.riemannian_muon import RiemannianMuon, heal_all_e8_scars
 from scar_field.s1_scouts import (
@@ -92,12 +116,14 @@ from scar_field.triton_kernels import (
     tsallis15_spherical_cap_probs_fast,
 )
 
-__version__ = "9.1.0"
+__version__ = "11.2.0"
 
 __all__ = [
     "BatchedE8LinearBank",
     "BatchedRiemannianMuon",
     "BatchedScarFieldSuperEngine",
+    "BiorthogonalDualWheelAssociativeBus",
+    "Block64KalmanE8Updater",
     "ByteShockFrontEnd",
     "ChannelSelectiveKalmanScarBus",
     "E8SphericalLinear",
@@ -112,6 +138,7 @@ __all__ = [
     "MoSGeodesicDomainBank",
     "MoSSymplecticDomainSpecialist",
     "PackedE8TernaryMatrix",
+    "ReversibleBlockCayleyHarmonicMixer",
     "ReversibleSymplecticCayleyFlow",
     "RiemannianMuon",
     "SCARFIELD_ASSISTANT_BYTE",
@@ -120,24 +147,37 @@ __all__ = [
     "ScarFieldChatReply",
     "ScarFieldConfig",
     "ScarFieldEngine",
+    "ScarFieldHarmonicNativeTrainer",
+    "ScarFieldPointFlow3D",
+    "ScarFieldPointFlowConfig",
     "ScarFieldReflexDecision",
     "ScoutBatchTelemetry",
     "SharedCrystalMacroSwarm",
     "SharedCrystalSwarmTelemetry",
     "SphericalCapSimplexHead",
+    "SphericalPoleGeodesicUpdater",
     "System1CorpusScoutFleet",
+    "TelemetryCollector",
+    "TelemetryConfig",
+    "TelemetryMode",
     "UScarPoleCartridge",
+    "UnifiedVoronoiVernierE8Updater",
     "UniversalScarCartridgeStore",
     "VectorizedMacroScoutFleet",
     "VectorizedRoundBatch",
     "VectorizedSharedCrystalSwarm",
     "VirtualGhostJumpDelta",
+    "apply_harmonic_zero_gaussian_init_",
     "apply_relativistic_proper_time_phase",
     "biorthogonal_conflict_free_tangent_merge",
     "biorthogonal_shock_bank_insert_step_",
     "biorthogonal_shock_bank_read",
     "build_canonical_e8_lut256",
+    "build_canonical_fibonacci_sphere",
+    "build_harmonic_unit_frame",
+    "build_point_stem_features_64",
     "build_scout_g0_step_mask",
+    "build_sinusoidal_time_embed_64",
     "build_spherical_hash_bucket_poles",
     "c1_spherical_cap_resonance",
     "cayley_woodbury_step",
@@ -157,10 +197,12 @@ __all__ = [
     "multiscale_wave_superpose_fast",
     "pack_ternary_2bit",
     "project_rows_to_unit_sphere",
+    "quantize_ternary_pure",
     "quantize_ternary_ste",
     "rademacher_signs_det",
     "riemannian_exp_retract_2d",
     "riemannian_log_chord_2d",
+    "sliding_ring_spherical_cap_read",
     "tsallis15_fenchel_young_loss",
     "tsallis15_spherical_cap_probs",
     "tsallis15_spherical_cap_probs_fast",

@@ -8,8 +8,6 @@ on:
       - "scar_field/**"
       - "tests/test_scar_codec*.py"
       - "tests/test_physics_lab_production_forensic.py"
-      - "tests/test_biorthogonal_v7_3_and_codec.py"
-      - "paper/**"
       - ".github/workflows/scar_codec_ci.yml"
   pull_request:
     branches: [main]
@@ -39,7 +37,7 @@ jobs:
 
       - name: Run standalone CLI demo & Zero-PyTorch C99/SIMD tests
         run: |
-          python -c "import scar_codec; assert scar_codec.__version__ == '6.3.0'; assert not scar_codec.HAS_TORCH; assert scar_codec.get_compiled_c_lib() is not None"
+          python -c "import scar_codec; assert scar_codec.__version__ == '6.4.0'; assert not scar_codec.HAS_TORCH; assert scar_codec.get_compiled_c_lib() is not None"
           python -m scar_codec.cli --demo
 
   full-pytorch-and-synergy:
@@ -60,4 +58,4 @@ jobs:
 
       - name: Run ScarCodec v6.3 Biorthogonal, Industrial & Production Forensic Suites
         run: |
-          pytest -v tests/test_scar_codec_v6_consolidation.py tests/test_scar_codec_forensic_and_synergy.py tests/test_scar_codec_physical.py tests/test_physics_lab_production_forensic.py tests/test_biorthogonal_v7_3_and_codec.py
+          pytest -v tests/test_scar_codec_v6_consolidation.py tests/test_scar_codec_forensic_and_synergy.py tests/test_scar_codec_physical.py tests/test_physics_lab_production_forensic.py

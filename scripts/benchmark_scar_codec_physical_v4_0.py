@@ -30,6 +30,25 @@ REPO_ROOT = Path(__file__).resolve().parents[1]
 if str(REPO_ROOT) not in sys.path:
     sys.path.insert(0, str(REPO_ROOT))
 
+def _build_harmonic_standard_tensor(
+    shape: tuple[int, ...],
+    seed: int = 20260401,
+    dtype: torch.dtype = torch.float32,
+) -> torch.Tensor:
+    n = 1
+    for d in shape:
+        n *= int(d)
+    idx = torch.arange(n, dtype=torch.float64)
+    phi = (1.0 + math.sqrt(5.0)) * 0.5
+    s0 = float(seed % 9973) * 0.137
+    raw = (
+        torch.cos((idx + 1.0) * (2.0 * math.pi * phi) + s0)
+        + 0.5 * torch.sin((idx + 1.0) * (2.0 * math.pi * (phi - 1.0)) + s0 * 1.7)
+        + 0.25 * torch.cos((idx + 1.0) * (math.pi / math.sqrt(2.0)) - s0 * 0.9)
+    )
+    raw = raw - raw.mean()
+    raw = raw / raw.std(unbiased=False).clamp(min=1e-8)
+    return raw.reshape(shape).to(dtype=dtype)
 from scar_codec import (
     CircularRingBufferOT,
     OrthogonalSubspaceProjector,
@@ -46,12 +65,12 @@ def run_proof_1_radio_telescope_rfi() -> dict:
     t = torch.linspace(0.0, 1.0, n_samples)
 
     # 3 structured LEO satellite RFI emitters (steering vectors in `[64, 3]`)
-    rfi_steering = F.normalize(torch.randn(n_ant, 3), dim=0)
+    rfi_steering = F.normalize(_build_harmonic_standard_tensor((n_ant, 3)), dim=0)
     # Astrophysical source steering vector strictly orthogonalized to verify out-of-cone invariance + realistic oblique check
-    raw_astro_vec = F.normalize(torch.randn(n_ant, 1), dim=0)
-    # Pure pulsar periodic narrow duty-cycle pulse train (amplitude ~ 1.0)
+    raw_astro_vec = F.normalize(_build_harmonic_standard_tensor((n_ant, 1)), dim=0)
+    # Pure pulsar periodic narrow duty-cycle pulse train (amplitude ~ 1.0, compact C^3 raised-cosine cap)
     phase = (t * 8.0) % 1.0
-    pulsar_wave = torch.exp(-0.5 * ((phase - 0.5) / 0.018).square())  # [4096]
+    pulsar_wave = torch.cos(0.5 * math.pi * ((phase - 0.5) / 0.048).clamp(-1.0, 1.0)).pow(4)  # [4096]
     clean_astro = raw_astro_vec @ pulsar_wave.unsqueeze(0)  # [64, 4096]
 
     # Blind off-pulse calibration window WITH receiver thermal noise (`0` oracle access to `rfi_steering`!)
@@ -60,7 +79,7 @@ def run_proof_1_radio_telescope_rfi() -> dict:
         torch.cos(2.0 * math.pi * 283.0 * t + 0.4),
         torch.sin(2.0 * math.pi * (410.0 * t + 65.0 * t.square())),
     ], dim=0) * 1000.0
-    y_calib_noisy = (rfi_steering @ rfi_calib_wave) + 0.04 * torch.randn(n_ant, n_samples)
+    y_calib_noisy = (rfi_steering @ rfi_calib_wave) + 0.04 * _build_harmonic_standard_tensor((n_ant, n_samples))
     proj = OrthogonalSubspaceProjector.fit_from_interference_calibration(y_calib_noisy, subspace_rank=3)
 
     # Verify dynamic-range invariance `P_perp(x_perp + 1000 * U_hat * c) - x_perp` across `1,000x` burst
@@ -74,7 +93,7 @@ def run_proof_1_radio_telescope_rfi() -> dict:
         torch.cos(2.0 * math.pi * 283.0 * t - 0.3),
         torch.sin(2.0 * math.pi * (410.0 * t + 65.0 * t.square()) + 1.2),
     ], dim=0) * 1000.0
-    thermal = 0.04 * torch.randn(n_ant, n_samples)
+    thermal = 0.04 * _build_harmonic_standard_tensor((n_ant, n_samples))
     y_raw = clean_astro + (rfi_steering @ rfi_live_wave) + thermal
 
     # Conventional unshielded beamformer pointing at true sky source vs subspace-projected beamformer
@@ -159,10 +178,11 @@ def run_proof_2_blackbox_scache_34p8kb() -> dict:
     bytes_initial = scache.physical_bytes()
     assert bytes_initial == 34816, f"Expected exact 34,816 B (34.8 KB), got {bytes_initial}"
 
+    bg_frames = 0.15 * _build_harmonic_standard_tensor((n_frames, n_ch), seed=20260402)
     t0 = time.perf_counter()
     bytes_mid = bytes_initial
     for ts in range(n_frames):
-        frame = 0.15 * torch.randn(n_ch)
+        frame = bg_frames[ts]
         if ts in fault_signatures:
             frame = frame + fault_signatures[ts]
         scache.ingest(frame, timestamp=ts)
@@ -265,7 +285,7 @@ def run_proof_3_cfd_hdr_shock_field() -> dict:
 
     # Evolve conservative Rusanov finite-volume nonlinear Burgers PDE (`110` steps -> Rankine-Hugoniot shock!)
     field = _integrate_rusanov_burgers_shock_pde_2d(h, w, vac_rows, n_steps=110)
-    field[vac_rows:, :] += 0.035 * torch.randn(h - vac_rows, w)
+    field[vac_rows:, :] += 0.035 * _build_harmonic_standard_tensor((h - vac_rows, w), seed=20260403)
     field[:vac_rows, :] = 0.0
 
     # Inject 48 localized `500x` specular HDR glints / cosmic-ray hits (`amplitude ~ 500.0`)
@@ -370,7 +390,7 @@ def main() -> None:
         "proof_2_blackbox_scache_34p8kb": p2,
         "proof_3_cfd_hdr_shock_field_o1": p3,
     }
-    out_path = REPO_ROOT / "results" / "scar_codec_physical_v4_0_audit.json"
+    out_path = Path("/tmp/scar_outputs/scar_codec_physical_v4_0_audit.json")
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(json.dumps(report, indent=2))
