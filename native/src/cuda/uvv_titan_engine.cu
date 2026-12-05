@@ -2162,6 +2162,9 @@ struct ScarOpGearStage {
     __half*  d_nap_f16;
     int      replace_fast;
 
+    float*   d_ntau_gamma;
+    int      replace_tau_gamma;
+
     void*    d_vor_work;
     __half*  d_bp_fold_tmp;
 
@@ -2177,6 +2180,7 @@ static void scar_free_op_gear_stage(ScarOpGearStage* st) {
     if (st->d_nmom_sc_f16) cudaFree(st->d_nmom_sc_f16);
     if (st->d_nbp_f16)     cudaFree(st->d_nbp_f16);
     if (st->d_nap_f16)     cudaFree(st->d_nap_f16);
+    if (st->d_ntau_gamma)  cudaFree(st->d_ntau_gamma);
     if (st->d_vor_work)    cudaFree(st->d_vor_work);
     if (st->d_bp_fold_tmp) cudaFree(st->d_bp_fold_tmp);
     memset(st, 0, sizeof(*st));
@@ -2323,10 +2327,26 @@ static int scar_resize_and_fold_fast_scar(
             fold_vor = st->d_vor_work;
         }
 
+        if (op->d_tau_gamma != nullptr && st->d_ntau_gamma == nullptr) {
+            ce = cudaMalloc((void**)&st->d_ntau_gamma, 2u * sizeof(float));
+            if (ce != cudaSuccess) {
+                st->d_ntau_gamma = nullptr;
+                return -((int)ce);
+            }
+            ce = cudaMemcpyAsync(st->d_ntau_gamma, op->d_tau_gamma, 2u * sizeof(float), cudaMemcpyDeviceToDevice, stream);
+            if (ce != cudaSuccess) {
+                cudaFree(st->d_ntau_gamma);
+                st->d_ntau_gamma = nullptr;
+                return -((int)ce);
+            }
+            st->replace_tau_gamma = 1;
+        }
+
         int frc = cuda_uvv_fold_fast_scar_into_vernier(
             &eng->e8_accum, st->d_ncodes_u8, fold_vor, fold_bits,
             st->d_bp_fold_tmp, op->d_ap_f16, d_flips_stage,
-            (int)op->rows, (int)op->cols, (int)op->fast_scar_rank, step_seed, stream
+            (int)op->rows, (int)op->cols, (int)op->fast_scar_rank, step_seed, stream,
+            st->d_ntau_gamma
         );
         if (frc != 0) return frc;
 
@@ -2485,6 +2505,11 @@ static void scar_commit_op_gear(ScarTitanCudaEngine* eng, ScarOpGearStage* st) {
         op->d_ap_f16 = st->d_nap_f16;
         st->d_nbp_f16 = nullptr;
         st->d_nap_f16 = nullptr;
+    }
+    if (st->replace_tau_gamma) {
+        if (op->d_tau_gamma) cudaFree(op->d_tau_gamma);
+        op->d_tau_gamma = st->d_ntau_gamma;
+        st->d_ntau_gamma = nullptr;
     }
     op->vernier_bits = st->target_bits;
     op->fast_scar_rank = st->target_rfast;

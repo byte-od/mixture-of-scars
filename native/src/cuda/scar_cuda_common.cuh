@@ -32,9 +32,9 @@
 #define SCAR_FULL_WARP_MASK 0xffffffffu
 
 /* Canonical UVV Sub-Voronoi Vernier Radii & Nested 16:1 Dyadic Step Sizes (0.0-ULP 4->8 Upshift!)
- * Per-coordinate Gosset E8 Voronoi cell lies inside [-0.50, +0.50], so delta_4bit = 0.08f spans
- * [-0.64, +0.56] with 4x lower quantization MSE on 8->4 downshifts while preserving exact 16:1 nesting! */
-#define SCAR_VORONOI_DELTA_4BIT 0.08f
+ * Exact IEEE-754 binary powers of two: delta_4bit = 2^{-4} = 0.0625f spans [-0.50, +0.4375]
+ * inside the Gosset E8 Voronoi cell with 39% lower quantization MSE than 0.08f and 0-ULP 4<->8 nesting! */
+#define SCAR_VORONOI_DELTA_4BIT 0.0625f
 #define SCAR_VORONOI_DELTA_8BIT (SCAR_VORONOI_DELTA_4BIT / 16.0f)
 
 /* Strict < 4.5 MiB Streaming Tile Cap (64 rows * max I <= 4096 -> 1.0 MiB/buf) */
@@ -437,7 +437,8 @@ int cuda_uvv_fold_fast_scar_into_vernier(
     int I,
     int r_fast,
     uint64_t step_seed,
-    cudaStream_t stream = 0
+    cudaStream_t stream = 0,
+    float* d_tau_gamma = nullptr
 );
 
 int cuda_uvv_flush_and_heal_crystal_only(

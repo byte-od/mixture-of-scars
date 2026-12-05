@@ -2347,11 +2347,15 @@ int scar_cpu_point_flow_3d_infer(
     float* out_xyz                  /* [num_points, 3] */
 ) {
     if (eng == NULL || z_world == NULL || num_points == 0u || num_steps == 0u || out_xyz == NULL ||
-        (size_t)num_points > SIZE_MAX / (3u * sizeof(float)) ||
         eng->cfg.enable_point_3d == 0u ||
         eng->point3d_poles == NULL || eng->point3d_vel.codes_u8 == NULL) {
         return -1;
     }
+#if SIZE_MAX <= UINT32_MAX * 16ULL
+    if ((size_t)num_points > SIZE_MAX / (3u * sizeof(float))) {
+        return -1;
+    }
+#endif
 
     const uint32_t dw = eng->cfg.d_world;
     const uint32_t in_vel = dw + 64u;

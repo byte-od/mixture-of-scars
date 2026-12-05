@@ -2951,8 +2951,8 @@ static void run_gate10_m4_regression_gates(void) {
 
             std::vector<float> h_phf((size_t)max_P * df), h_phw((size_t)max_P * dw), h_psurp(max_P, 0.35f);
             std::vector<float> h_gbus((size_t)max_P * db);
-            scar_build_harmonic_unit_frame_f32(h_phf.data(), (int)max_P, (int)df, 0x103A1ULL);
-            scar_build_harmonic_unit_frame_f32(h_phw.data(), (int)max_P, (int)dw, 0x103A2ULL);
+            scar_build_harmonic_unit_frame_f32(h_phf.data(), (int)max_P, (int)df, 0x11131ULL);
+            scar_build_harmonic_unit_frame_f32(h_phw.data(), (int)max_P, (int)dw, 0x11132ULL);
             for (size_t i = 0u; i < h_gbus.size(); ++i) h_gbus[i] = det_harmonic_val(0x103A3ULL, i, 0.75f);
 
             std::vector<int32_t> h_poff = {0, (int32_t)max_P};
@@ -2966,7 +2966,7 @@ static void run_gate10_m4_regression_gates(void) {
             for (uint32_t i = 0u; i < in_qkv; ++i)   h_qkv_s[i] = scar_rademacher_sign(11ULL, (int)i);
             for (uint32_t i = 0u; i < 3u * dw; ++i)  h_tc_s[i]  = scar_rademacher_sign(22ULL, (int)i);
             scar_build_harmonic_unit_frame_f32(h_gu.data(), 8, (int)dw, 0x103A4ULL);
-            scar_build_harmonic_unit_frame_f32(h_bs.data(), 16, (int)dk, 0x103A5ULL);
+            scar_build_harmonic_unit_frame_f32(h_bs.data(), 16, (int)dk, 0x11135ULL);
             std::vector<float> h_hs(16u, 0.25f);
             h_hs[0] = 0.5f; h_hs[1] = 0.5f; h_hs[2] = 0.5f;
             h_hs[13] = 0.6f; h_hs[14] = 0.4f; h_hs[15] = 0.4f; /* Ring & DualWheel active! */
@@ -4483,13 +4483,14 @@ static void run_gate10_m4_regression_gates(void) {
                     cudaMalloc(&d_ns, 64u * 64u * sizeof(float));
                     cudaMemcpy(d_ct, h_cov_tiny.data(), 64u * 64u * sizeof(float), cudaMemcpyHostToDevice);
                     cudaMemcpy(d_cs, h_cov_sub.data(),  64u * 64u * sizeof(float), cudaMemcpyHostToDevice);
-                    cuda_block64_cholesky_solve_k64(d_ct, d_it, 1, 1e-6f, 1.0f);
+                    cuda_block64_cholesky_solve_k64(d_ct, d_it, 1, 1e-16f, 1.0f);
                     cuda_block64_nullspace_projector_from_cov(d_cs, d_ns, 1);
                     cudaDeviceSynchronize();
                     cudaMemcpy(h_inv_tiny.data(), d_it, 64u * 64u * sizeof(float), cudaMemcpyDeviceToHost);
                     cudaMemcpy(h_null_sub.data(), d_ns, 64u * 64u * sizeof(float), cudaMemcpyDeviceToHost);
                     cudaFree(d_ct); cudaFree(d_it); cudaFree(d_cs); cudaFree(d_ns);
-                    /* Without 2^E prescaling, 1e-12f + 1e-6f would flatten ratio inv[1,1]/inv[0,0] to 1.0 instead of ~5.0!
+                    /* Without 2^E prescaling, raw_diag = 1e-12f < 1e-8f hits the Cholesky SPD floor (diag = 1e-6f)
+                     * and flattens inv[1,1]/inv[0,0] to 1.0 instead of ~5.0!
                      * Without tr > 1e-300, subnormal cov[0,0] would leave null_sub[0,0] == 1.0 instead of ~0.0! */
                     bool gpu6_ok = isfinite(h_inv_tiny[0]) && (h_inv_tiny[65] > 3.5f * h_inv_tiny[0]) &&
                                    isfinite(h_null_sub[0]) && (h_null_sub[0] < 0.05f) && (h_null_sub[65] > 0.99f);

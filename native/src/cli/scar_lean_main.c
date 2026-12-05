@@ -717,7 +717,7 @@ static int cmd_infer(int argc, char** argv) {
         uint32_t exp_crc = scar_crc32_compute(&h9, offsetof(ScarFieldHeaderV9, hdr_crc32), 0u);
         scar_mmap_close(&hmv);
         if (memcmp(h9.magic, "SCARFDv9", 8u) != 0 || h9.version != 9u || exp_crc != h9.hdr_crc32 ||
-            h9.vocab_size == 0u || h9.vocab_size > 65535u ||
+            h9.vocab_size == 0u ||
             h9.d_world < 64u || h9.d_world > 65472u || (h9.d_world & 63u) != 0u) {
             fprintf(stderr, "Error: corrupt or unsupported SCARFDv9 header in '%s'\n", model_path);
             return 1;
@@ -738,10 +738,14 @@ static int cmd_infer(int argc, char** argv) {
     }
     if (pts_3d == 0u) pts_3d = 192u;
     if (steps_3d == 0u) steps_3d = 8u;
-    if ((size_t)plen > (SIZE_MAX / (size_t)model_vocab) / sizeof(float) ||
-        (want_3d && (size_t)pts_3d > (SIZE_MAX / 3u) / sizeof(float))) {
+    if ((size_t)plen > (SIZE_MAX / (size_t)model_vocab) / sizeof(float)) {
         return 1;
     }
+#if SIZE_MAX <= UINT32_MAX * 16ULL
+    if (want_3d && (size_t)pts_3d > (SIZE_MAX / 3u) / sizeof(float)) {
+        return 1;
+    }
+#endif
 
     uint8_t* gen_out = (uint8_t*)calloc((size_t)gen_bytes + 1u, sizeof(uint8_t));
     float* p_logits  = (float*)malloc((size_t)plen * (size_t)model_vocab * sizeof(float));

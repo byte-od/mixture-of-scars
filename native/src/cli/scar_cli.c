@@ -379,7 +379,7 @@ int main(int argc, char** argv) {
             uint32_t exp_crc = scar_crc32_compute(&h9, offsetof(ScarFieldHeaderV9, hdr_crc32), 0u);
             scar_mmap_close(&hmv);
             if (memcmp(h9.magic, "SCARFDv9", 8u) != 0 || h9.version != 9u || exp_crc != h9.hdr_crc32 ||
-                h9.vocab_size == 0u || h9.vocab_size > 65535u ||
+                h9.vocab_size == 0u ||
                 h9.d_world < 64u || h9.d_world > 65472u || (h9.d_world & 63u) != 0u) {
                 fprintf(stderr, "Error: corrupt or unsupported SCARFDv9 header in '%s'\n", sfield_path);
                 return 1;
@@ -476,10 +476,16 @@ int main(int argc, char** argv) {
         memcpy(&hdr, mv.base_ptr, sizeof(hdr));
         scar_mmap_close(&mv);
 
-        if (hdr.d_world == 0u || n_pts == 0u || (size_t)n_pts > SIZE_MAX / (3u * sizeof(float))) {
+        if (hdr.d_world == 0u || n_pts == 0u) {
             scar_cpu_engine_free(eng);
             return 1;
         }
+#if SIZE_MAX <= UINT32_MAX * 16ULL
+        if ((size_t)n_pts > SIZE_MAX / (3u * sizeof(float))) {
+            scar_cpu_engine_free(eng);
+            return 1;
+        }
+#endif
         float* zw = (float*)malloc((size_t)hdr.d_world * sizeof(float));
         float* xyz = (float*)malloc((size_t)n_pts * 3u * sizeof(float));
         if (!zw || !xyz) {
