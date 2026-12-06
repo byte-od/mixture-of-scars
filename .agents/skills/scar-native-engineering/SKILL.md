@@ -1,23 +1,51 @@
 ---
 name: scar-native-engineering
 description: >-
-  Playbook mecânico e anti-regressão para implementar, refatorar, otimizar ou auditar a stack
-  nativa soberana em `native/` (C99/C11 SIMD, Apple Metal/MSL Zero-Copy, NVIDIA CUDA 80GB C++20/PTX/WMMA
-  e containers binários mmap `.scar v6`, `.sfield.scar v9`, `.uscar v2`, `.scarshard`, `.stel`, `SZR6`).
-  Use OBRIGATORIAMENTE antes de criar ou editar qualquer arquivo dentro de `native/`.
+  Guia arquitetural e playbook mecânico anti-regressão da stack nativa soberana em `native/`
+  (Mixture of Scars MoS, Scar-Cache SCache O(1), C99/C11 SIMD, Apple Metal/MSL Zero-Copy,
+  NVIDIA CUDA 80GB C++20/PTX/WMMA, Gosset E8, UVV/ATLS, Cayley-Woodbury, PointScarFlow 3D
+  e containers mmap `.scar v6`, `.sfield.scar v9`, `.uscar v2`, `.scarshard`, `.stel`, `SZR6`).
+  Use OBRIGATORIAMENTE antes de projetar, criar, editar, otimizar ou auditar qualquer arquivo em `native/`.
 ---
 
-# Engenharia Nativa Soberana (`native/`) — Guia Operacional Anti-Regressão
+# Arquitetura & Engenharia Nativa Soberana (`native/`) — Guia Unificado
 
-## 1. Escopo e Postura Soberana (`AGENTS.md §3`)
-- **Código 100% `native/`:** Todo desenvolvimento e manutenção ocorrem exclusivamente em `native/` (`include/`, `src/cuda/`, `src/metal/`, `src/c99/`, `src/corpus/`, `src/cli/`, `tools/`, `tests/`), sem dependências de Python, PyTorch, NumPy, JSON ou Pickle.
-- **Treino Pesado (`@no_grad` Analítico Reversível):** 100% focado em **`NVIDIA CUDA 80GB`** (`src/cuda/`), cobrindo auto-crescimento `Scar Lean -> Titan`, `UVV(8,16)`, cura `ATLS`, drenagem online `RRR -> .uscar v2` e `Frontier Scouts`.
-- **Inferência Nativa:** **`Apple Metal` Zero-Copy** (`src/metal/`, `MTLBuffer bytesNoCopy`) e **`GPU CUDA`** (`src/cuda/`) sobre cristais `.sfield.scar v9` e cartuchos `.uscar v2`.
-- **Sem Exigência de Paridade FMA CPU/GPU/Metal:** A camada C99 (`src/c99/`, `src/corpus/`) provê containers `mmap` + `CRC32`, codec `Gosset E8`/`2^E`, empacotamento `.scarshard`, expansão geodésica AOT e motor de referência/validação.
+## 1. Divisão Soberana das 4 Camadas Nativas (`AGENTS.md §3`)
+
+| Camada | Diretórios em `native/` | Papel Soberano |
+| :--- | :--- | :--- |
+| **1. `libscar_titan_cuda`** | `src/cuda/` (`*.cu`, `scar_cuda_common.cuh`) | **Treino 100% em `NVIDIA CUDA 80GB` (`@no_grad` analítico reversível)** + inferência `CUDA` cristalizada (auto-crescimento `Scar Lean -> Titan`, `UVV(8,16)`, cura `ATLS`, drenagem online `RRR -> .uscar v2`, `Frontier Scouts`). |
+| **2. `libscar_metal_infer`** | `src/metal/` (`scar_infer_shaders.metal`, `scar_metal_infer.mm`) | **Inferência Zero-Copy em Apple Silicon (`Apple Metal`)** via `MTLBuffer bytesNoCopy` direto sobre `.sfield.scar v9` e `.uscar v2` (`< 1.5 GiB`, despacho indireto em GPU). |
+| **3. `libscar_codec`** | `src/c99/`, `include/`, `tools/` | Aritmética IEEE-754 `2^E` de Sterbenz–Dekker, cristal `Gosset E8` (`1.000 bpw`), containers binários `64B-aligned` + `CRC32` + `mmap` (`.scar v6`, `.sfield.scar v9`, `.uscar v2`, `.stel`, `SZR6` Zarr v3), promoção geodésica isométrica 7-eixos e validador C99. |
+| **4. `libscar_corpus`** | `src/corpus/` (`scar_corpus_ppmi.c`) | Empacotador/amostrador `mmap` `.scarshard` (`2K..32K+` bytes UTF-8), semente espectral bipartida `PPMI-1.5` (`Jacobi-SVD` sem `log()`) e autômato de sufixos linear $\mathcal{O}(N)$. |
+
+> **Postura Soberana:** Zero dependências de Python, PyTorch, NumPy, JSON ou Pickle; zero exigência de paridade FMA bit-a-bit entre CPU, GPU CUDA e Apple Metal; e aproveitamento obrigatório dos 14 componentes canônicos listados em `AGENTS.md §4.2` (Passo 0).
 
 ---
 
-## 2. Matriz Obrigatória de Propagação Cruzada (`Touchpoint Map`)
+## 2. Pipeline Físico End-to-End (Zero-Tokenizador, Zero-Autograd, $\mathcal{O}(1)$ Memória)
+
+1. **`ByteShockFrontEnd` + Sensor Reflexo `Tsallis-1.5` + Compactação `CSR` `F2` (`T -> T_pulsos`):**
+   - Bytes UTF-8 brutos alimentam ondas esféricas multi-escala (`lags = {0,1,2,3,5,8,13}` ponderados por `HEAD_SCALARS[6..12]`), harmônicos de repetição (`rep1..rep3`) e `morpheme_span` mascarado por delimitadores (`% V` na indexação de polos para qualquer `vocab_size`).
+   - O sensor reflexo (`REFLEX_POLES`, temperatura `HEAD_SCALARS[5]`) calcula surpresa causal esparsa via `Tsallis-1.5` (`Entmax-1.5`), fechada por filtro FIR (`0.80`) e particionada fisicamente via prefix-sum `CSR` em pulsos conceituais compactados `[T_pulsos, D]`.
+   - `GoldenSlice` obrigatório (`SCAR_LID_GOLDEN_U_LANG`, `[8, d_world]`): projeta $h_w \leftarrow \text{unit}_{2^E}(h_w - U_{\text{lang}}^T U_{\text{lang}} h_w)$, separando ortogonalmente idioma superficial e memória semântica.
+2. **Barramento Associativo `SCache` Estritamente $\mathcal{O}(1)$ (`ScarBusStateO1`, `delta_bytes == 0`):**
+   - `BUS_QKV_E8` gera `(q, k, v, beta)`, limpos pelo projetor oblíquo de `Behrens–Scharf` (`SCAR_LID_BEHRENS_SCHARF`) e ligados causalmente a `k_prev`.
+   - `Chunkwise WY` varre `w_fast [B, G, d_sub, d_key]` em arena fixa constante em $T$, combinado com `SlidingRing`, `BiorthogonalDualWheel` (polos duais em cache), consulta $\mathcal{O}(1)$ em 2 níveis a cartuchos `.uscar v2` e `Tri-Compass` (`h_w - h_origin`, `h_w - h_prev`), fechando com saturação preservadora de zero $v / \sqrt{1 + \|v\|_2^2}$.
+   - Sob sobrecarga espectral (`rho > rrr_rho_thresh`), `w_fast` drena online via regressão de posto reduzido (`RRR` primal Cholesky ou dual Woodbury + `Jacobi-SVD`) para `.uscar v2` (com apagamento cirúrgico GDPR `0x00` `< 1 ms`).
+3. **Escalonamento `Gate G0 / S1 / S2`, Fluxo Simplético `Cayley–Woodbury` & `MoS` Agrupado `2-bit`:**
+   - Pulsos com `surprise < s1_g0_theta` seguem `Gate G0` (`0` GEMMs de macro-ciclo); `S1` executa apenas `m = 0`; `S2` executa todos os `m = 0 .. num_cycles - 1` via despacho indireto na GPU.
+   - Cada macro-ciclo compõe geradores base `Gosset E8 + 2-bit Ternary` com os `top_k` especialistas ativos `MoS` (calota esférica $C^1$ com `0.0` vazamento fora do cone) e aplica integração simplética ortogonal na hipersfera via complemento de Schur `2x2` + tiling de Strang (`r_tile <= 16`, suportando `r_tot > 16` com inversão exata em `-dt`).
+4. **Readout `SphericalCapSimplexHead`, `cap_gain` (`m_8`), Vácuo `0x00` & `Ghost-Jump`:**
+   - Combina âncoras de forma, mundo e bus (`HEAD_SCALARS[0..2]`), modula $T_{\text{eff}} = T_0 / (1 + \text{clamp}(\text{cap\_gain}, 0, 4) / (1 + 6 m_8))$ usando `HEAD_SCALARS[3..4]`, projeta probabilidades esparsas exatas via `Tsallis-1.5`, abstém nativamente em `0x00` quando o suporte cai abaixo de `vacuum_kappa`, e executa sondagem especulativa `VirtualGhostJumpDelta` com anti-loop repulsivo sem clonar nem mutar `ScarBusStateO1`.
+5. **Síntese Geométrica Opcional `PointScarFlow 3D`:**
+   - Quando `enable_point_3d != 0`, transporta pontos da esfera de Fibonacci $S^2$ condicionados por `z_world` via `POINT3D_POLES` + `POINT3D_VEL_E8` em $\le 4\text{ MiB}$ de workspace (`d_flow3d_ws` disjunto em `__global__`).
+6. **Plasticidade Elástica `UVV(8,16) <-> UVV(4,0) <-> L8`, Promoção Isométrica 7-Eixos & Cura `ATLS`:**
+   - Opera sobre a casca canônica `Gosset E8` (`RMS == 1.000` por coordenada; $H_8$ com `RMS == 1.500`) somada a Vernier sub-Voronoi `4-bit` (`1/16`) ou `8-bit` (`1/256`) em `[-0.50, +0.50)` e cicatriz rápida `bp_f16 @ ap_f16`, cristalizando em 2 passes `ATLS` sobre o `W_tot` verdadeiro.
+
+---
+
+## 3. Matriz Obrigatória de Propagação Cruzada (`Touchpoint Map`)
 Nunca modifique uma constante, escalar, descritor ou contrato de container em apenas um arquivo. Antes de editar código, consulte [contracts_and_lifetimes.md](./references/contracts_and_lifetimes.md) e atualize **todos** os pontos acoplados na mesma entrega:
 
 | Domínio Alterado | Pontos Obrigatórios de Atualização Simultânea |
@@ -31,7 +59,7 @@ Nunca modifique uma constante, escalar, descritor ou contrato de container em ap
 
 ---
 
-## 3. As 10 Leis Mecânicas Anti-Regressão
+## 4. As 10 Leis Mecânicas Anti-Regressão
 
 1. **Ordem Inviolável de Validação em Containers `mmap` Não-Confiáveis:**
    Valide sempre nesta ordem estrita antes de ler payloads, calcular `slot_crc32` ou mutar bytes:
@@ -60,8 +88,8 @@ Nunca modifique uma constante, escalar, descritor ou contrato de container em ap
 
 ---
 
-## 4. Fluxo Obrigatório de Validação Antes da Entrega
+## 5. Fluxo Obrigatório de Validação Antes da Entrega
 1. Adicione testes permanentes cobrindo o caminho feliz **e** as entradas adversariais em `tests/test_c99_phase0.c`, `tests/test_scar_lean_native.c`, `tests/test_metal_phase1.mm` e `tests/test_titan_cuda.cu`.
-2. Execute o script único de verificação (sem flags para gate rápido ou `--full` incluindo `ASan + UBSan + Metal -O3`):
+2. Execute o script único de verificação (`--quick` para gate rápido ou `--full` incluindo `ASan + UBSan + Metal -O3`):
    [verify_native_gates.sh](./scripts/verify_native_gates.sh)
 3. Execute revisão adversarial independente em pares (`AGENTS.md §6`) até ambos os revisores emitirem `VERDICT: CLEAN_ZERO_BUGS`.

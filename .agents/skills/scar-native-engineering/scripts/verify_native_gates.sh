@@ -7,6 +7,7 @@ setopt null_glob
 
 SCRIPT_DIR="${0:A:h}"
 REPO_ROOT="${SCRIPT_DIR:h:h:h:h}"
+[[ -d "${REPO_ROOT}/native" ]] || REPO_ROOT="$(pwd)"
 NATIVE_DIR="${REPO_ROOT}/native"
 CUDA_STUB="${SCRIPT_DIR:h}/resources/cuda_stub"
 MODE="${1:---full}"
