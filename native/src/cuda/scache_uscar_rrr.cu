@@ -58,6 +58,7 @@ SCAR_DEV void scar_dev_spd_cholesky_solve_f64(
     }
     double diag_eps = fmax(dmax * 1e-12, 1e-300);
     double sqrt_eps = sqrt(diag_eps);
+    #pragma unroll 1
     for (int i = 0; i < n; ++i) {
         for (int j = 0; j <= i; ++j) {
             double sum = a_spd[i * n + j];
@@ -71,6 +72,7 @@ SCAR_DEV void scar_dev_spd_cholesky_solve_f64(
             }
         }
     }
+    #pragma unroll 1
     for (int i = 0; i < n; ++i) {
         double inv_d = 1.0 / a_spd[i * n + i];
         for (int c = 0; c < nrhs; ++c) {
@@ -81,6 +83,7 @@ SCAR_DEV void scar_dev_spd_cholesky_solve_f64(
             b_io[i * nrhs + c] = sum * inv_d;
         }
     }
+    #pragma unroll 1
     for (int i = n - 1; i >= 0; --i) {
         double inv_d = 1.0 / a_spd[i * n + i];
         for (int c = 0; c < nrhs; ++c) {
@@ -156,6 +159,7 @@ SCAR_DEV void scar_dev_jacobi_svd_cols16(
         __syncthreads();
     }
 
+    #pragma unroll 1
     for (int sweep = 0; sweep < 10; ++sweep) {
         for (int p = 0; p < cols - 1; ++p) {
             for (int q = p + 1; q < cols; ++q) {
@@ -276,6 +280,7 @@ SCAR_DEV void scar_dev_cholesky_qr2_tall(
     __shared__ double s_gram[16 * 16];
     __shared__ double s_rinv[16 * 16];
 
+    #pragma unroll 1
     for (int pass = 0; pass < 2; ++pass) {
         double eps_reg = (pass == 0) ? 1e-5 : 1e-9;
         for (int i = 0; i < k_cols; ++i) {

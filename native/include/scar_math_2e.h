@@ -36,15 +36,23 @@ extern "C" {
  * ============================================================================ */
 
 SCAR_HD uint32_t scar_f32_to_bits(float x) {
+#ifdef __CUDA_ARCH__
+    return __float_as_uint(x);
+#else
     uint32_t u;
     memcpy(&u, &x, sizeof(uint32_t));
     return u;
+#endif
 }
 
 SCAR_HD float scar_bits_to_f32(uint32_t u) {
+#ifdef __CUDA_ARCH__
+    return __uint_as_float(u);
+#else
     float x;
     memcpy(&x, &u, sizeof(float));
     return x;
+#endif
 }
 
 #define SCAR_M2E_FN          SCAR_HD
@@ -118,6 +126,9 @@ SCAR_HD void scar_pow2_scales_from_amax_2e(
 /* Unit-sphere projection of a D-dimensional row with 2^E dynamic range invariance */
 SCAR_HD float scar_unit_row_2e_f32(const float* x, float* out_u, int d, float eps) {
     float amax = 0.0f;
+#ifdef __CUDA_ARCH__
+    #pragma unroll 1
+#endif
     for (int i = 0; i < d; ++i) {
         float v = scar_sanitize_f32(x[i]);
         float av = fabsf(v);
@@ -127,10 +138,16 @@ SCAR_HD float scar_unit_row_2e_f32(const float* x, float* out_u, int d, float ep
     int e_exp, is_z;
     scar_pow2_scales_from_amax_2e(amax, &s1, &s2, &inv_s1, &inv_s2, &e_exp, &is_z);
     if (is_z) {
+#ifdef __CUDA_ARCH__
+        #pragma unroll 1
+#endif
         for (int i = 0; i < d; ++i) out_u[i] = 0.0f;
         return 0.0f;
     }
     double sum_sq = 0.0;
+#ifdef __CUDA_ARCH__
+    #pragma unroll 1
+#endif
     for (int i = 0; i < d; ++i) {
         float xs = (scar_sanitize_f32(x[i]) * s1) * s2;
         sum_sq += (double)xs * (double)xs;
@@ -138,6 +155,9 @@ SCAR_HD float scar_unit_row_2e_f32(const float* x, float* out_u, int d, float ep
     float nrm_s = (float)sqrt(sum_sq);
     if (nrm_s < eps) nrm_s = eps;
     float inv_nrm = 1.0f / nrm_s;
+#ifdef __CUDA_ARCH__
+    #pragma unroll 1
+#endif
     for (int i = 0; i < d; ++i) {
         float xs = (scar_sanitize_f32(x[i]) * s1) * s2;
         out_u[i] = xs * inv_nrm;
@@ -572,6 +592,9 @@ SCAR_HD int scar_tsallis15_probs_f32(const float* scores, float* probs, float* o
         return 0;
     }
     double zmax = -1e300;
+#ifdef __CUDA_ARCH__
+    #pragma unroll 1
+#endif
     for (int i = 0; i < V; ++i) {
         double z = (double)scar_sanitize_f32(scores[i]);
         if (z > zmax) zmax = z;
@@ -579,9 +602,15 @@ SCAR_HD int scar_tsallis15_probs_f32(const float* scores, float* probs, float* o
     /* Shift z_i' = z_i - zmax <= 0. Solve sum_i [0.5 * (z_i' - tau)]_+^2 = 1 for tau in [-2.0, -2.0/sqrt(V)] */
     double lo = -2.0;
     double hi = -2.0 / sqrt((double)V);
+#ifdef __CUDA_ARCH__
+    #pragma unroll 1
+#endif
     for (int it = 0; it < 32; ++it) {
         double mid = 0.5 * (lo + hi);
         double s = 0.0;
+#ifdef __CUDA_ARCH__
+        #pragma unroll 1
+#endif
         for (int i = 0; i < V; ++i) {
             double zi = (double)scar_sanitize_f32(scores[i]) - zmax;
             if (zi > -4.0) {
@@ -604,6 +633,9 @@ SCAR_HD int scar_tsallis15_probs_f32(const float* scores, float* probs, float* o
     }
     int active_cnt = 0;
     double p_sum = 0.0;
+#ifdef __CUDA_ARCH__
+    #pragma unroll 1
+#endif
     for (int i = 0; i < V; ++i) {
         double zi = (double)scar_sanitize_f32(scores[i]) - zmax;
         double d = 0.5 * (zi - tau);
@@ -618,16 +650,25 @@ SCAR_HD int scar_tsallis15_probs_f32(const float* scores, float* probs, float* o
     }
     if (p_sum > 1e-24) {
         double inv_s = 1.0 / p_sum;
+#ifdef __CUDA_ARCH__
+        #pragma unroll 1
+#endif
         for (int i = 0; i < V; ++i) {
             probs[i] = (float)((double)probs[i] * inv_s);
         }
     } else {
         /* Guaranteed fallback if all scores were identical extreme ties at boundary */
         int n_tie = 0;
+#ifdef __CUDA_ARCH__
+        #pragma unroll 1
+#endif
         for (int i = 0; i < V; ++i) {
             if ((double)scar_sanitize_f32(scores[i]) == zmax) ++n_tie;
         }
         float u = 1.0f / (float)((n_tie > 0) ? n_tie : V);
+#ifdef __CUDA_ARCH__
+        #pragma unroll 1
+#endif
         for (int i = 0; i < V; ++i) {
             probs[i] = ((n_tie == 0) || ((double)scar_sanitize_f32(scores[i]) == zmax)) ? u : 0.0f;
         }

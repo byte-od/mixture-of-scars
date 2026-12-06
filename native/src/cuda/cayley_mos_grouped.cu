@@ -42,6 +42,7 @@ static inline cudaError_t scar_cayley_free_async(void* ptr, cudaStream_t stream)
 
 SCAR_DEV double scar_dev_gauss_jordan_f64(int n, int nrhs, double* mat, double* rhs) {
     double min_piv = 1e300;
+    #pragma unroll 1
     for (int col = 0; col < n; ++col) {
         int piv = col;
         double best = fabs(mat[col * n + col]);

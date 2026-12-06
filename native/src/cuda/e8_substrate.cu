@@ -225,6 +225,7 @@ SCAR_DEV uint8_t scar_dev_encode_e8_lut_f64(const float* x8, int prefer_old, uin
         best_half_n2 = 0.5 * n2_0;
         best_score   = dot0 - best_half_n2;
         best_c       = old_c;
+        #pragma unroll 1
         for (int c = 0; c < 256; ++c) {
             double dot = 0.0;
             double n2  = 0.0;
@@ -244,6 +245,7 @@ SCAR_DEV uint8_t scar_dev_encode_e8_lut_f64(const float* x8, int prefer_old, uin
             }
         }
     } else {
+        #pragma unroll 1
         for (int c = 1; c < 256; ++c) {
             double dot = 0.0;
             double n2  = 0.0;

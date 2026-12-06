@@ -1397,6 +1397,7 @@ __global__ void scar_point_flow3d_infer_init_caps_kernel(
     const float* __restrict__ d_z_in,           /* [dw] */
     const float* __restrict__ d_point3d_poles,  /* [16 * dw + 48] */
     float* __restrict__ d_z_unit_out,           /* [dw] */
+    float* __restrict__ d_ps16_scratch,         /* [16] global scratch (avoids sm_120 SMEM generic ptr ptxas bug) */
     float* __restrict__ d_w_cap16_out,          /* [16] */
     float* __restrict__ d_centroid3_out,        /* [3] */
     uint32_t dw
@@ -1405,8 +1406,6 @@ __global__ void scar_point_flow3d_infer_init_caps_kernel(
     int warp = tid >> 5;
     int lane = tid & 31;
     __shared__ double sd_red[4];
-    __shared__ float s_ps[16];
-    __shared__ float s_wc[16];
 
     double zn2 = 0.0;
     for (uint32_t d = (uint32_t)tid; d < dw; d += 128u) {
@@ -1426,18 +1425,18 @@ __global__ void scar_point_flow3d_infer_init_caps_kernel(
         const float* pw = d_point3d_poles + (size_t)m * dw;
         for (uint32_t d = (uint32_t)tid; d < dw; d += 128u) dp += (double)d_z_unit_out[d] * (double)scar_dev_sanitize(pw[d]);
         dp = scar_warp_reduce_sum_f64(dp); if (lane == 0) sd_red[warp] = dp; __syncthreads();
-        if (tid == 0) s_ps[m] = scar_dev_clamp_f64_to_f32(6.0 * (sd_red[0] + sd_red[1] + sd_red[2] + sd_red[3]));
+        if (tid == 0) d_ps16_scratch[m] = scar_dev_clamp_f64_to_f32(6.0 * (sd_red[0] + sd_red[1] + sd_red[2] + sd_red[3]));
         __syncthreads();
     }
     if (tid == 0) {
-        scar_tsallis15_probs_f32(s_ps, s_wc, nullptr, 16);
+        scar_tsallis15_probs_f32(d_ps16_scratch, d_w_cap16_out, nullptr, 16);
         const float* dirs3 = d_point3d_poles + 16ULL * dw;
         double cx = 0.0, cy = 0.0, cz = 0.0;
         for (int m = 0; m < 16; ++m) {
-            d_w_cap16_out[m] = s_wc[m];
-            cx += (double)s_wc[m] * (double)scar_dev_sanitize(dirs3[m * 3 + 0]);
-            cy += (double)s_wc[m] * (double)scar_dev_sanitize(dirs3[m * 3 + 1]);
-            cz += (double)s_wc[m] * (double)scar_dev_sanitize(dirs3[m * 3 + 2]);
+            float wm = d_w_cap16_out[m];
+            cx += (double)wm * (double)scar_dev_sanitize(dirs3[m * 3 + 0]);
+            cy += (double)wm * (double)scar_dev_sanitize(dirs3[m * 3 + 1]);
+            cz += (double)wm * (double)scar_dev_sanitize(dirs3[m * 3 + 2]);
         }
         d_centroid3_out[0] = scar_dev_clamp_f64_to_f32(cx);
         d_centroid3_out[1] = scar_dev_clamp_f64_to_f32(cy);
@@ -1470,6 +1469,7 @@ __global__ void scar_point_flow3d_train_pool_and_init_kernel(
     const float* __restrict__ d_point3d_poles,  /* [16 * dw + 48] */
     float* __restrict__ d_zw_groups_out,        /* [B_f3d, dw] */
     float* __restrict__ d_invz_groups_out,      /* [B_f3d] */
+    float* __restrict__ d_ps16_scratch,         /* [B_f3d, 16] global scratch (avoids sm_120 SMEM generic ptr ptxas bug) */
     float* __restrict__ d_w_cap16_out,          /* [B_f3d, 16] */
     float* __restrict__ d_centroid3_out,        /* [B_f3d, 3] */
     float* __restrict__ d_pts_xyz_out,          /* [B_f3d * pts_per_grp, 3] */
@@ -1484,8 +1484,6 @@ __global__ void scar_point_flow3d_train_pool_and_init_kernel(
     int warp = tid >> 5;
     int lane = tid & 31;
     __shared__ double sd_red[4];
-    __shared__ float s_ps[16];
-    __shared__ float s_wc[16];
 
     float* zw_dst = d_zw_groups_out + (size_t)g * dw;
     double zn2 = 0.0;
@@ -1531,24 +1529,25 @@ __global__ void scar_point_flow3d_train_pool_and_init_kernel(
         pts_g[i * 3u + 2u] = r * sinf(th);
     }
 
+    float* ps_dst = d_ps16_scratch + (size_t)g * 16u;
     for (int m = 0; m < 16; ++m) {
         double dp = 0.0;
         const float* pw = d_point3d_poles + (size_t)m * dw;
         for (uint32_t d = (uint32_t)tid; d < dw; d += 128u) dp += (double)zw_dst[d] * (double)scar_dev_sanitize(pw[d]);
         dp = scar_warp_reduce_sum_f64(dp); if (lane == 0) sd_red[warp] = dp; __syncthreads();
-        if (tid == 0) s_ps[m] = scar_dev_clamp_f64_to_f32(6.0 * (sd_red[0] + sd_red[1] + sd_red[2] + sd_red[3]));
+        if (tid == 0) ps_dst[m] = scar_dev_clamp_f64_to_f32(6.0 * (sd_red[0] + sd_red[1] + sd_red[2] + sd_red[3]));
         __syncthreads();
     }
     if (tid == 0) {
-        scar_tsallis15_probs_f32(s_ps, s_wc, nullptr, 16);
+        float* wc_dst = d_w_cap16_out + (size_t)g * 16u;
+        scar_tsallis15_probs_f32(ps_dst, wc_dst, nullptr, 16);
         const float* dirs3 = d_point3d_poles + 16ULL * dw;
         double cx = 0.0, cy = 0.0, cz = 0.0;
-        float* wc_dst = d_w_cap16_out + (size_t)g * 16u;
         for (int m = 0; m < 16; ++m) {
-            wc_dst[m] = s_wc[m];
-            cx += (double)s_wc[m] * (double)scar_dev_sanitize(dirs3[m * 3 + 0]);
-            cy += (double)s_wc[m] * (double)scar_dev_sanitize(dirs3[m * 3 + 1]);
-            cz += (double)s_wc[m] * (double)scar_dev_sanitize(dirs3[m * 3 + 2]);
+            float wm = wc_dst[m];
+            cx += (double)wm * (double)scar_dev_sanitize(dirs3[m * 3 + 0]);
+            cy += (double)wm * (double)scar_dev_sanitize(dirs3[m * 3 + 1]);
+            cz += (double)wm * (double)scar_dev_sanitize(dirs3[m * 3 + 2]);
         }
         d_centroid3_out[g * 3u + 0u] = scar_dev_clamp_f64_to_f32(cx);
         d_centroid3_out[g * 3u + 1u] = scar_dev_clamp_f64_to_f32(cy);
@@ -5632,7 +5631,7 @@ extern "C" int scar_titan_cuda_train_step_no_grad(
 
         scar_point_flow3d_train_pool_and_init_kernel<<<B_f3d, 128u, 0, eng->stream>>>(
             d_phw, d_poff, eng->d_point3d_poles,
-            f3d_zw, f3d_invz, f3d_wc, f3d_cen, f3d_pts,
+            f3d_zw, f3d_invz, f3d_vin, f3d_wc, f3d_cen, f3d_pts,
             B, B_f3d, pts_per_grp, dw
         );
 
@@ -6100,7 +6099,7 @@ extern "C" int scar_titan_cuda_point_flow_3d_infer(
         eng->fwd_in_pending = 1;
     }
     scar_point_flow3d_infer_init_caps_kernel<<<1u, 128u, 0, eng->stream>>>(
-        f3d_zin, eng->d_point3d_poles, f3d_zw, f3d_wc, f3d_cen, dw
+        f3d_zin, eng->d_point3d_poles, f3d_zw, f3d_vin, f3d_wc, f3d_cen, dw
     );
 
     float* d_out_xyz_staged = (float*)(void*)eng->d_seq_out_buf;
@@ -6187,6 +6186,7 @@ SCAR_DEV void scar_dev_ghost_step_eval(
     double fn2 = 0.0, wn2 = 0.0;
     for (uint32_t d = (uint32_t)tid; d < df; d += 128u) {
         double acc = 0.0;
+        #pragma unroll 1
         for (int j = 0; j < 7; ++j) {
             if ((uint32_t)j < ctx_len) {
                 uint8_t bv = ctx_ring[ctx_len - 1u - (uint32_t)j] % V;
@@ -6198,6 +6198,7 @@ SCAR_DEV void scar_dev_ghost_step_eval(
     }
     for (uint32_t d = (uint32_t)tid; d < dw; d += 128u) {
         double acc = 0.0;
+        #pragma unroll 1
         for (int j = 0; j < 7; ++j) {
             if ((uint32_t)j < ctx_len) {
                 uint8_t bv = ctx_ring[ctx_len - 1u - (uint32_t)j] % V;
@@ -6216,6 +6217,7 @@ SCAR_DEV void scar_dev_ghost_step_eval(
 
     for (uint32_t d = (uint32_t)tid; d < df; d += 128u) {
         double acc = 0.0;
+        #pragma unroll 1
         for (int j = 0; j < 7; ++j) {
             if ((uint32_t)j < ctx_len) {
                 uint8_t bv = ctx_ring[ctx_len - 1u - (uint32_t)j] % V;
@@ -6227,6 +6229,7 @@ SCAR_DEV void scar_dev_ghost_step_eval(
     }
     for (uint32_t d = (uint32_t)tid; d < dw; d += 128u) {
         double acc = 0.0;
+        #pragma unroll 1
         for (int j = 0; j < 7; ++j) {
             if ((uint32_t)j < ctx_len) {
                 uint8_t bv = ctx_ring[ctx_len - 1u - (uint32_t)j] % V;
