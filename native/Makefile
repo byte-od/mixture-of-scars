@@ -10,7 +10,8 @@ BUILD   := build
 INCLUDES := -Iinclude
 CFLAGS_BASE := -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter $(INCLUDES)
 CXXFLAGS_BASE := -std=c++20 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter $(INCLUDES)
-CUDA_ARCH_FLAGS ?= -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_90,code=compute_90
+CUDA_SM120_FLAGS := $(shell $(NVCC) --list-gpu-arch 2>/dev/null | grep -q compute_120 && echo "-gencode arch=compute_120,code=sm_120 -gencode arch=compute_120,code=compute_120")
+CUDA_ARCH_FLAGS ?= -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_90,code=compute_90 $(CUDA_SM120_FLAGS)
 NVCCFLAGS := -std=c++20 -O3 --expt-relaxed-constexpr $(CUDA_ARCH_FLAGS) $(INCLUDES)
 
 ifeq ($(UNAME_M),x86_64)

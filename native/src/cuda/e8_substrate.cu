@@ -77,6 +77,14 @@ static int scar_cuda_ensure_e8_lut_initialized_on_stream(cudaStream_t stream) {
     }
 
     if (g_e8_lut_events[dev] == nullptr) {
+        size_t cur_stack = 0u;
+        if (cudaDeviceGetLimit(&cur_stack, cudaLimitStackSize) != cudaSuccess) {
+            (void)cudaGetLastError();
+        } else if (cur_stack < 16384u) {
+            if (cudaDeviceSetLimit(cudaLimitStackSize, 16384u) != cudaSuccess) {
+                (void)cudaGetLastError();
+            }
+        }
         SCAR_CUDA_CHECK(cudaEventCreateWithFlags(&g_e8_lut_events[dev], cudaEventDisableTiming));
     }
     SCAR_CUDA_CHECK(cudaMemcpyToSymbolAsync(c_lut_e8, g_e8_host_lut, sizeof(g_e8_host_lut), 0, cudaMemcpyHostToDevice, stream));

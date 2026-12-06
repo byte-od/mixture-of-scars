@@ -1013,27 +1013,50 @@ static void run_gate4_f2_compaction_g0_and_zero_oi_cache(void) {
 
     const uint32_t B = 2u, T = 256u;
     uint8_t* h_batch = nullptr;
-    cudaHostAlloc((void**)&h_batch, B * T, cudaHostAllocDefault);
+    cudaError_t ha_rc = cudaHostAlloc((void**)&h_batch, B * T, cudaHostAllocDefault);
+    SCAR_VERIFY(ha_rc == cudaSuccess && h_batch != nullptr, "Gate 4 cudaHostAlloc succeeded (%d)", (int)ha_rc);
+    if (ha_rc != cudaSuccess || !h_batch) {
+        if (h_batch) cudaFreeHost(h_batch);
+        return;
+    }
     const char* kPat = "aaaaaaaaaaaabbbbbbbbbbbbccccccccccccdddddddddddd Sovereign Gosset E8 Crystal Flow!\n";
     size_t plen = strlen(kPat);
     for (uint32_t i = 0; i < B * T; ++i) h_batch[i] = (uint8_t)kPat[i % plen];
 
     ScarTitanCudaEngine* eng = nullptr;
     int rc = scar_titan_cuda_init_from_t0(&cfg, h_batch, B * T, nullptr, &eng);
-    SCAR_VERIFY(rc == 0 && eng != nullptr, "scar_titan_cuda_init_from_t0 (d=256, E=64) succeeded");
-    if (!eng) {
+    SCAR_VERIFY(rc == 0 && eng != nullptr, "scar_titan_cuda_init_from_t0 (d=256, E=64) succeeded (rc=%d)", rc);
+    if (rc != 0 || !eng) {
+        if (eng) scar_titan_cuda_free(eng);
         cudaFreeHost(h_batch);
         return;
     }
 
     ScarBusStateO1 st;
-    scar_titan_cuda_bus_state_init(eng, B, &st);
+    int st_rc = scar_titan_cuda_bus_state_init(eng, B, &st);
+    SCAR_VERIFY(st_rc == 0, "scar_titan_cuda_bus_state_init succeeded (rc=%d)", st_rc);
+    if (st_rc != 0) {
+        cudaFreeHost(h_batch);
+        scar_titan_cuda_free(eng);
+        return;
+    }
 
+    int step_rc = 0;
     for (int step = 0; step < 3; ++step) {
-        scar_titan_cuda_train_step_no_grad(eng, &st, h_batch, nullptr, B, T, 0.02f, 0.025f, 0, 0);
+        step_rc = scar_titan_cuda_train_step_no_grad(eng, &st, h_batch, nullptr, B, T, 0.02f, 0.025f, 0, 0);
+        if (step_rc != 0) {
+            fprintf(stderr, "[Gate 4] train_step_no_grad failed at step=%d rc=%d (%s)\n",
+                    step, step_rc, cudaGetErrorName((cudaError_t)(-step_rc)));
+            break;
+        }
     }
     ScarTitanStepMetrics m;
-    scar_titan_cuda_flush_metrics(eng, &m);
+    int fl_rc = scar_titan_cuda_flush_metrics(eng, &m);
+    if (fl_rc != 0) {
+        fprintf(stderr, "[Gate 4] flush_metrics failed rc=%d (%s)\n",
+                fl_rc, cudaGetErrorName((cudaError_t)(-fl_rc)));
+    }
+    SCAR_VERIFY(step_rc == 0 && fl_rc == 0, "Gate 4 3-step train_step_no_grad + flush_metrics succeeded (step_rc=%d, fl_rc=%d)", step_rc, fl_rc);
 
     /* Compute what dense FP32 materialization of the M=3 Flow E8 matrices + E=64 MoS banks alone would cost:
      * Flow_F + Flow_W per cycle: 2 * [2*rb*256, 516->576] * 4 bytes = 2 * 4096 * 576 * 4 = 18.0 MiB/cycle -> 54.0 MiB! */
@@ -1600,23 +1623,52 @@ static void run_gate7_remediation_adversarial_suite(void) {
         (void)scar_fmt_tmp_path(t1_org_path, sizeof(t1_org_path), "scar_gate7_t1_org_%d.sfield.scar", (int)getpid());
         (void)scar_fmt_tmp_path(t2_rb_path, sizeof(t2_rb_path), "scar_gate7_t2_rb_%d.sfield.scar",  (int)getpid());
 
-        scar_build_crystal_model_v9(t0_org_path, &cfg_d, (const uint8_t*)seed_org, seed_org_len);
+        int bld_d_rc = scar_build_crystal_model_v9(t0_org_path, &cfg_d, (const uint8_t*)seed_org, seed_org_len);
+        SCAR_VERIFY(bld_d_rc == 0, "Gate 7.3 scar_build_crystal_model_v9 succeeded (rc=%d)", bld_d_rc);
         ScarTitanCudaEngine* eng_d = nullptr;
-        scar_titan_cuda_init_from_t0(&cfg_d, (const uint8_t*)seed_org, seed_org_len, nullptr, &eng_d);
+        int init_d_rc = scar_titan_cuda_init_from_t0(&cfg_d, (const uint8_t*)seed_org, seed_org_len, nullptr, &eng_d);
+        SCAR_VERIFY(init_d_rc == 0 && eng_d != nullptr, "Gate 7.3 scar_titan_cuda_init_from_t0 succeeded (rc=%d)", init_d_rc);
+        if (init_d_rc != 0 || !eng_d) {
+            if (eng_d) scar_titan_cuda_free(eng_d);
+            unlink(t0_org_path);
+            return;
+        }
 
         const uint32_t B = 2u, T = 96u;
         ScarBusStateO1 tr_st;
-        scar_titan_cuda_bus_state_init(eng_d, B, &tr_st);
+        int tr_st_rc = scar_titan_cuda_bus_state_init(eng_d, B, &tr_st);
+        SCAR_VERIFY(tr_st_rc == 0, "Gate 7.3 scar_titan_cuda_bus_state_init succeeded (rc=%d)", tr_st_rc);
+        if (tr_st_rc != 0) {
+            scar_titan_cuda_free(eng_d);
+            unlink(t0_org_path);
+            return;
+        }
 
         uint8_t *h_batch[2] = {nullptr, nullptr};
         uint8_t *h_ooc[2]   = {nullptr, nullptr};
+        bool host_alloc_ok = true;
         for (int k = 0; k < 2; ++k) {
-            cudaHostAlloc((void**)&h_batch[k], (size_t)B * T, cudaHostAllocDefault);
-            cudaHostAlloc((void**)&h_ooc[k],   (size_t)B * T, cudaHostAllocDefault);
+            if (cudaHostAlloc((void**)&h_batch[k], (size_t)B * T, cudaHostAllocDefault) != cudaSuccess ||
+                cudaHostAlloc((void**)&h_ooc[k],   (size_t)B * T, cudaHostAllocDefault) != cudaSuccess ||
+                !h_batch[k] || !h_ooc[k]) {
+                host_alloc_ok = false;
+                break;
+            }
             for (size_t i = 0; i < (size_t)B * T; ++i) {
                 h_batch[k][i] = (uint8_t)seed_org[(i + (size_t)k * 17u) % seed_org_len];
                 h_ooc[k][i]   = ((i % 47u) == 19u) ? 1u : 0u; /* Exercise m-04 & M-04 0x00 OOC targets! */
             }
+        }
+        SCAR_VERIFY(host_alloc_ok, "Gate 7.3 pinned host batch buffers allocated");
+        if (!host_alloc_ok) {
+            for (int k = 0; k < 2; ++k) {
+                if (h_batch[k]) cudaFreeHost(h_batch[k]);
+                if (h_ooc[k])   cudaFreeHost(h_ooc[k]);
+            }
+            scar_titan_cuda_bus_state_free(&tr_st);
+            scar_titan_cuda_free(eng_d);
+            unlink(t0_org_path);
+            return;
         }
 
         /* 12 Zero-Sync steps in UVV(8,16) accumulating real bp_f16 @ ap_f16 fast-scar weights */

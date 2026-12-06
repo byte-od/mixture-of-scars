@@ -17,14 +17,33 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
 
 #include "scar_api.h"
 #include "scar_model_layout.h"
+
+static inline int scar_cuda_verbose_err_enabled(void) {
+    static int s_cached = -1;
+    int v = __atomic_load_n(&s_cached, __ATOMIC_RELAXED);
+    if (v >= 0) return v;
+    const char* env = getenv("SCAR_CUDA_VERBOSE_ERR");
+    v = (env != nullptr && env[0] != '\0' && env[0] != '0') ? 1 : 0;
+    __atomic_store_n(&s_cached, v, __ATOMIC_RELAXED);
+    return v;
+}
 
 #define SCAR_CUDA_CHECK(expr)                                                  \
     do {                                                                       \
         cudaError_t _err = (expr);                                             \
         if (_err != cudaSuccess) {                                             \
+            if (scar_cuda_verbose_err_enabled()) {                             \
+                fprintf(stderr, "[SCAR_CUDA_ERR] %s:%d: %s (%d): %s\n",        \
+                        __FILE__, __LINE__,                                    \
+                        cudaGetErrorName(_err), (int)_err,                     \
+                        cudaGetErrorString(_err));                             \
+                fflush(stderr);                                                \
+            }                                                                  \
             return -((int)_err);                                               \
         }                                                                      \
     } while (0)

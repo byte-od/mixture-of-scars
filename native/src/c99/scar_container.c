@@ -927,10 +927,12 @@ static int scar_stel_validate_layout(const ScarTelemetryHeaderV1* hdr, size_t by
         (hdr->frames_offset & 7ULL) != 0ULL || (hdr->frame_stride_bytes & 7u) != 0u) {
         return -1;
     }
+#if SIZE_MAX < UINT64_MAX
     if ((uint64_t)hdr->num_layers > (uint64_t)SIZE_MAX - 16ULL ||
         (uint64_t)hdr->num_mos_experts > (uint64_t)SIZE_MAX - 16ULL - (uint64_t)hdr->num_layers) {
         return -1;
     }
+#endif
     size_t n_floats = 16u + (size_t)hdr->num_layers + (size_t)hdr->num_mos_experts;
     if (n_floats > (SIZE_MAX - sizeof(uint64_t)) / sizeof(float)) {
         return -1;
@@ -2231,9 +2233,12 @@ int scar_sfield_v9_verify_layout_bytes(const uint8_t* base, size_t byte_len, int
         return -1;
     }
     uint32_t snd = shdr.num_descriptors;
+    _Static_assert(sizeof(ScarSpan64) == 16u, "ScarSpan64 must be 16 bytes");
+#if (SIZE_MAX / 16u) - 2u < UINT32_MAX
     if ((size_t)snd > (SIZE_MAX / sizeof(ScarSpan64)) - 2u) {
         return -1;
     }
+#endif
     ScarSpan64* spans = (ScarSpan64*)malloc(((size_t)snd + 2u) * sizeof(ScarSpan64));
     if (spans == NULL) {
         return -1;

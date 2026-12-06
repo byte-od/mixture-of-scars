@@ -2698,8 +2698,10 @@ __global__ void scar_bus_ring_biorth_fuse_kernel(
         float surp = scar_dev_sanitize(d_pulse_surprise[p]);
         float* bus_dst = d_bus_ctx_out + (size_t)p * db;
 
-        if (d_r_wslot) d_r_wslot[p] = -1;
-        if (d_b_wslot) d_b_wslot[p] = -1;
+        if (tid == 0) {
+            if (d_r_wslot) d_r_wslot[p] = -1;
+            if (d_b_wslot) d_b_wslot[p] = -1;
+        }
 
         /* 1. SlidingRing spherical cap weights (kappa = 0.20f), unbounded rl via 4096-slot tiling */
         if (tid == 0) s_wsum = 0.0f;
@@ -3028,10 +3030,14 @@ __global__ void scar_bus_ring_biorth_fuse_kernel(
                     uint32_t m_bkt = (s_base + slots_per_bkt <= b_lim) ? slots_per_bkt : (b_lim - s_base);
                     double* chol_ptr = (m_bkt <= 64u)
                         ? s_mem.chol
-                        : (d_bio_chol_scratch + (size_t)b * ((size_t)slots_per_bkt * slots_per_bkt + 128ULL * slots_per_bkt));
+                        : (d_bio_chol_scratch
+                            ? (d_bio_chol_scratch + (size_t)b * ((size_t)slots_per_bkt * slots_per_bkt + 128ULL * slots_per_bkt))
+                            : nullptr);
                     double* y_scratch_base = (m_bkt <= 64u)
                         ? nullptr
-                        : (chol_ptr + (size_t)slots_per_bkt * slots_per_bkt + (size_t)tid * slots_per_bkt);
+                        : (chol_ptr
+                            ? (chol_ptr + (size_t)slots_per_bkt * slots_per_bkt + (size_t)tid * slots_per_bkt)
+                            : nullptr);
 
                     if (chol_ptr != nullptr) {
                         for (uint32_t s = (uint32_t)tid; s < m_bkt; s += 128u) {
@@ -3770,12 +3776,17 @@ __global__ void scar_bus_ring_biorth_bwd_kernel(
                 uint32_t s_base = bkt * slots_per_bkt;
                 uint32_t m_bkt  = (s_base + slots_per_bkt <= b_lim) ? slots_per_bkt : (b_lim - s_base);
 
+                double y_loc[64];
                 double* chol_ptr = (m_bkt <= 64u)
                     ? s_chol
-                    : (d_bio_chol_scratch + (size_t)b * ((size_t)slots_per_bkt * slots_per_bkt + 128ULL * slots_per_bkt));
+                    : (d_bio_chol_scratch
+                        ? (d_bio_chol_scratch + (size_t)b * ((size_t)slots_per_bkt * slots_per_bkt + 128ULL * slots_per_bkt))
+                        : nullptr);
                 double* y_scratch_base = (m_bkt <= 64u)
-                    ? nullptr
-                    : (chol_ptr + (size_t)slots_per_bkt * slots_per_bkt + (size_t)tid * slots_per_bkt);
+                    ? y_loc
+                    : (chol_ptr
+                        ? (chol_ptr + (size_t)slots_per_bkt * slots_per_bkt + (size_t)tid * slots_per_bkt)
+                        : nullptr);
 
                 /* Check if gb_duals in this bucket has any non-zero gradient to propagate through A_post = K K^T + 1e-3 I */
                 double gd_sq = 0.0;
@@ -3839,8 +3850,7 @@ __global__ void scar_bus_ring_biorth_bwd_kernel(
 
                     /* 1b. Solve A_post M = G_D in-place inside gb_duals */
                     for (uint32_t d = (uint32_t)tid; d < dk; d += 128u) {
-                        double y_loc[64];
-                        double* y_col = (m_bkt <= 64u) ? y_loc : y_scratch_base;
+                        double* y_col = y_scratch_base;
                         for (uint32_t i = 0u; i < m_bkt; ++i) {
                             double sv = b_val[s_base + i] ? (double)scar_dev_sanitize(gb_duals[(size_t)(s_base + i) * dk + d]) : 0.0;
                             for (uint32_t q = 0u; q < i; ++q) sv -= chol_ptr[i * m_bkt + q] * y_col[q];
@@ -3975,8 +3985,7 @@ __global__ void scar_bus_ring_biorth_bwd_kernel(
                     }
                     __syncthreads();
                     for (uint32_t d = (uint32_t)tid; d < dk; d += 128u) {
-                        double y_loc[64];
-                        double* y_col = (m_bkt <= 64u) ? y_loc : y_scratch_base;
+                        double* y_col = y_scratch_base;
                         for (uint32_t i = 0u; i < m_bkt; ++i) {
                             double sv = b_val[s_base + i] ? (double)scar_dev_sanitize(b_keys[(size_t)(s_base + i) * dk + d]) : 0.0;
                             for (uint32_t q = 0u; q < i; ++q) sv -= chol_ptr[i * m_bkt + q] * y_col[q];

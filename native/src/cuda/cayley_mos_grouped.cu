@@ -259,10 +259,24 @@ __global__ void scar_cayley_schur_strang_fwd_kernel(
             }
         }
 
-        /* 2x2 Schur Complement Solve (r x r, r <= 16) matching scar_cayley_schur_tile16_f32 1-to-1! */
+        /* 2x2 Schur Complement Solve (r x r, r <= 16) matching scar_cayley_schur_tile16_f32 1-to-1!
+         * Shared scratch avoids 14.25 KiB per-thread .local stack frames on sm_120 (CUDA 13.0). */
+        union CayleyFwdSolveSmem {
+            struct {
+                double A_mat[16 * 16];
+                double aug_rhs1[16 * 17];
+                double S_mat[16 * 16];
+                double rhs2[16];
+            } s;
+            struct {
+                double M_full[32 * 32];
+                double b_full[32];
+            } f;
+        };
+        __shared__ CayleyFwdSolveSmem s_cay_fwd;
         if (tid == 0) {
-            double A_mat[16 * 16];
-            double aug_rhs1[16 * 17];
+            double* A_mat    = s_cay_fwd.s.A_mat;
+            double* aug_rhs1 = s_cay_fwd.s.aug_rhs1;
             int nrhs1 = r + 1;
             for (int i = 0; i < r; ++i) {
                 for (int j = 0; j < r; ++j) {
@@ -274,8 +288,8 @@ __global__ void scar_cayley_schur_strang_fwd_kernel(
             double piv_a = scar_dev_gauss_jordan_f64(r, nrhs1, A_mat, aug_rhs1);
             bool solved = false;
             if (piv_a > 1e-8) {
-                double S_mat[16 * 16];
-                double rhs2[16];
+                double* S_mat = s_cay_fwd.s.S_mat;
+                double* rhs2  = s_cay_fwd.s.rhs2;
                 for (int i = 0; i < r; ++i) {
                     double c2_w1 = 0.0;
                     for (int k = 0; k < r; ++k) {
@@ -303,8 +317,8 @@ __global__ void scar_cayley_schur_strang_fwd_kernel(
             }
             if (!solved) {
                 int n2 = 2 * r;
-                double M_full[32 * 32];
-                double b_full[32];
+                double* M_full = s_cay_fwd.f.M_full;
+                double* b_full = s_cay_fwd.f.b_full;
                 for (int i = 0; i < r; ++i) {
                     b_full[i] = s_b1[i];
                     b_full[r + i] = s_b2[i];
@@ -554,10 +568,24 @@ __global__ void scar_cayley_adjoint_halfstep_kernel(
             }
         }
 
-        /* Solve M_rev * [w_y | w_gy] = [Q^T y | Q^T gy] simultaneously via 2x2 Schur (nrhs = r + 2)! */
+        /* Solve M_rev * [w_y | w_gy] = [Q^T y | Q^T gy] simultaneously via 2x2 Schur (nrhs = r + 2)!
+         * Shared scratch avoids 14.75 KiB per-thread .local stack frames on sm_120 (CUDA 13.0). */
+        union CayleyBwdSolveSmem {
+            struct {
+                double A_mat[16 * 16];
+                double aug1[16 * 18];
+                double S_mat[16 * 16];
+                double rhs2[16 * 2];
+            } s;
+            struct {
+                double M_full[32 * 32];
+                double rhs_full[32 * 2];
+            } f;
+        };
+        __shared__ CayleyBwdSolveSmem s_cay_bwd;
         if (tid == 0) {
-            double A_mat[16 * 16];
-            double aug1[16 * 18];
+            double* A_mat = s_cay_bwd.s.A_mat;
+            double* aug1  = s_cay_bwd.s.aug1;
             int nrhs1 = r + 2;
             for (int i = 0; i < r; ++i) {
                 for (int j = 0; j < r; ++j) {
@@ -570,8 +598,8 @@ __global__ void scar_cayley_adjoint_halfstep_kernel(
             double piv_a = scar_dev_gauss_jordan_f64(r, nrhs1, A_mat, aug1);
             bool solved = false;
             if (piv_a > 1e-8) {
-                double S_mat[16 * 16];
-                double rhs2[16 * 2];
+                double* S_mat = s_cay_bwd.s.S_mat;
+                double* rhs2  = s_cay_bwd.s.rhs2;
                 for (int i = 0; i < r; ++i) {
                     double c2_wy1 = 0.0, c2_wg1 = 0.0;
                     for (int k = 0; k < r; ++k) {
@@ -610,8 +638,8 @@ __global__ void scar_cayley_adjoint_halfstep_kernel(
             }
             if (!solved) {
                 int n2 = 2 * r;
-                double M_full[32 * 32];
-                double rhs_full[32 * 2];
+                double* M_full   = s_cay_bwd.f.M_full;
+                double* rhs_full = s_cay_bwd.f.rhs_full;
                 for (int i = 0; i < r; ++i) {
                     rhs_full[i * 2 + 0]       = s_by1[i];
                     rhs_full[i * 2 + 1]       = s_bg1[i];
