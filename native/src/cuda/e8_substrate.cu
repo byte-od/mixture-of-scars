@@ -2623,6 +2623,7 @@ __global__ void scar_l8_velocity_retract_kernel(
 
     /* 1. Project Newton-Schulz direction (with optional V1 nullspace) onto T_{w_old} S^{I-1} */
     double dot_uw = 0.0;
+    double w0_sq = 0.0;
     for (int b = 0; b < n_blk; ++b) {
         int col = (b << 6) + tid;
         float up = scar_dev_sanitize(u_row[col]);
@@ -2635,12 +2636,19 @@ __global__ void scar_l8_velocity_retract_kernel(
             up = scar_dev_sanitize(acc);
             __syncthreads();
         }
-        dot_uw += (double)up * (double)w_row[col];
+        float wc = scar_dev_sanitize(w_row[col]);
+        dot_uw += (double)up * (double)wc;
+        w0_sq  += (double)wc * (double)wc;
     }
     dot_uw = scar_warp_reduce_sum_f64(dot_uw);
     if (lane == 0) sd_red[warp] = dot_uw;
     __syncthreads();
     float f_dot_uw = (float)(sd_red[0] + sd_red[1]);
+    __syncthreads();
+    w0_sq = scar_warp_reduce_sum_f64(w0_sq);
+    if (lane == 0) sd_red[warp] = w0_sq;
+    __syncthreads();
+    bool was_subunit = ((sd_red[0] + sd_red[1]) < 0.25);
     __syncthreads();
 
     double u_sq = 0.0;
@@ -2762,7 +2770,7 @@ __global__ void scar_l8_velocity_retract_kernel(
             mq_row[col] = (int8_t)q_i;
         }
 
-        float wn = scar_dev_sanitize(c_th * w_row[col] + s_th * m_tan);
+        float wn = scar_dev_sanitize(was_subunit ? (w_row[col] + s_th * m_tan) : (c_th * w_row[col] + s_th * m_tan));
         w_row[col] = wn;
         wn_sq += (double)wn * (double)wn;
         __syncthreads();
@@ -2772,9 +2780,11 @@ __global__ void scar_l8_velocity_retract_kernel(
     if (lane == 0) sd_red[warp] = wn_sq;
     __syncthreads();
     double wtot = sd_red[0] + sd_red[1];
-    double inv_w = (wtot > 1e-300) ? (1.0 / sqrt(wtot)) : 0.0;
-    for (int col = tid; col < I; col += 64) {
-        w_row[col] = (float)((double)w_row[col] * inv_w);
+    if (!was_subunit || wtot > 1.0) {
+        double inv_w = (wtot > 1e-300) ? (1.0 / sqrt(wtot)) : 0.0;
+        for (int col = tid; col < I; col += 64) {
+            w_row[col] = (float)((double)w_row[col] * inv_w);
+        }
     }
 }
 
@@ -2836,6 +2846,7 @@ __global__ void scar_uvv_commit_vernier_crystal_kernel(
                              ? (d_res_rot_scratch + (size_t)rr * (size_t)I)
                              : nullptr;
 
+    __shared__ float s_nbp[32];
     if (eff_rf > 0 && eff_rf <= 32) {
         for (int rf = 0; rf < eff_rf; ++rf) bp_delta[rf] = 0.0f;
         for (int b64 = 0; b64 < n_blk64; ++b64) {
@@ -2851,11 +2862,18 @@ __global__ void scar_uvv_commit_vernier_crystal_kernel(
                 __syncthreads();
             }
         }
-        if (tid == 0) {
-            for (int rf = 0; rf < eff_rf; ++rf) {
-                float old_bp = scar_dev_sanitize(__half2float(d_bp_f16[(size_t)go * (size_t)r_fast + (size_t)rf]));
-                d_bp_f16[(size_t)go * (size_t)r_fast + (size_t)rf] = __float2half(scar_dev_clamp_finite(old_bp + bp_delta[rf], -64.0f, 64.0f));
-            }
+        /* Continuous 20% consolidation of old_bp into Gosset E8 + Vernier with 0-ULP FP16 residual conservation */
+        for (int rf = 0; rf < eff_rf; ++rf) {
+            float old_bp = scar_dev_sanitize(__half2float(d_bp_f16[(size_t)go * (size_t)r_fast + (size_t)rf]));
+            float cand_bp = scar_dev_clamp_finite(0.80f * old_bp + bp_delta[rf], -64.0f, 64.0f);
+            __half h_new = __float2half(cand_bp);
+            float new_bp = scar_dev_sanitize(__half2float(h_new));
+            bp_delta[rf] = new_bp - old_bp;
+            if (tid == 0) s_nbp[rf] = new_bp;
+        }
+        __syncthreads();
+        for (int rf = tid; rf < eff_rf; rf += 64) {
+            d_bp_f16[(size_t)go * (size_t)r_fast + (size_t)rf] = __float2half(s_nbp[rf]);
         }
         __syncthreads();
     } else if (eff_rf > 32) {
@@ -2882,13 +2900,29 @@ __global__ void scar_uvv_commit_vernier_crystal_kernel(
                     __syncthreads();
                 }
             }
-            if (tid == 0) {
+            if (res_rot_row != nullptr) {
                 for (int rf = 0; rf < rf_cnt; ++rf) {
                     float old_bp = scar_dev_sanitize(__half2float(d_bp_f16[(size_t)go * (size_t)r_fast + (size_t)(rf0 + rf)]));
-                    d_bp_f16[(size_t)go * (size_t)r_fast + (size_t)(rf0 + rf)] = __float2half(scar_dev_clamp_finite(old_bp + bp_delta[rf], -64.0f, 64.0f));
+                    float cand_bp = scar_dev_clamp_finite(0.80f * old_bp + bp_delta[rf], -64.0f, 64.0f);
+                    __half h_new = __float2half(cand_bp);
+                    float new_bp = scar_dev_sanitize(__half2float(h_new));
+                    bp_delta[rf] = new_bp - old_bp;
+                    if (tid == 0) s_nbp[rf] = new_bp;
                 }
+                __syncthreads();
+                for (int rf = tid; rf < rf_cnt; rf += 64) {
+                    d_bp_f16[(size_t)go * (size_t)r_fast + (size_t)(rf0 + rf)] = __float2half(s_nbp[rf]);
+                }
+                __syncthreads();
+            } else {
+                if (tid == 0) {
+                    for (int rf = 0; rf < rf_cnt; ++rf) {
+                        float old_bp = scar_dev_sanitize(__half2float(d_bp_f16[(size_t)go * (size_t)r_fast + (size_t)(rf0 + rf)]));
+                        d_bp_f16[(size_t)go * (size_t)r_fast + (size_t)(rf0 + rf)] = __float2half(scar_dev_clamp_finite(old_bp + bp_delta[rf], -64.0f, 64.0f));
+                    }
+                }
+                __syncthreads();
             }
-            __syncthreads();
             if (res_rot_row != nullptr) {
                 for (int b64 = 0; b64 < n_blk64; ++b64) {
                     int col = (b64 << 6) + tid;
@@ -3853,15 +3887,9 @@ __global__ void scar_atls_recenter_vernier_or_crystal_kernel(
                 rem_rot_d -= t_sum * sc_tern_rot_d;
             }
         }
-        if (!reassign_e8_and_zero_vernier && r_fast > 0 && d_bp_f16 && d_ap_f16) {
-            const __half* bp_r = d_bp_f16 + (size_t)go * (size_t)r_fast;
-            double f_sum = 0.0;
-            for (int rf = 0; rf < r_fast; ++rf) {
-                f_sum += (double)scar_dev_sanitize(__half2float(bp_r[rf])) *
-                         (double)scar_dev_sanitize(__half2float(d_ap_f16[(size_t)rf * (size_t)I + (size_t)col]));
-            }
-            rem_rot_d -= f_sum * (double)sqrt_i;
-        }
+        (void)d_bp_f16;
+        (void)d_ap_f16;
+        (void)r_fast;
 
         float rem_rot = scar_dev_clamp_f64_to_f32(rem_rot_d);
         s_target_rot[tid] = rem_rot;
@@ -3870,7 +3898,9 @@ __global__ void scar_atls_recenter_vernier_or_crystal_kernel(
         if (tid < 8) {
             int g_byte = (b64 << 3) + tid;
             uint8_t old_c = d_codes_u8[(size_t)go * (size_t)i_bytes + (size_t)g_byte];
-            uint8_t best_c = scar_dev_encode_e8_lut_f64(&s_target_rot[tid << 3], 1, old_c);
+            uint8_t best_c = scar_dev_encode_e8_lut_f64(
+                &s_target_rot[tid << 3], reassign_e8_and_zero_vernier ? 1 : 0, old_c
+            );
             s_new_c[tid] = best_c;
             d_codes_u8[(size_t)go * (size_t)i_bytes + (size_t)g_byte] = best_c;
             if (best_c != old_c) flips += 1u;
@@ -4097,7 +4127,8 @@ static int scar_run_atls_pass_internal(
             if (ce != cudaSuccess) { rc = -((int)ce); goto cleanup; }
         }
     }
-    if (flush_to_crystal_only && r_fast > 0 && d_bp_f16) {
+    /* Drain bp_f16 on BOTH mid-training ATLS heal and crystal export (already absorbed into tern + E8 + vor!) */
+    if (r_fast > 0 && d_bp_f16) {
         ce = cudaMemsetAsync(d_bp_f16, 0, (size_t)O * (size_t)r_fast * sizeof(__half), stream);
         if (ce != cudaSuccess) { rc = -((int)ce); goto cleanup; }
     }

@@ -49,7 +49,7 @@ fi
 
 if [[ "${MODE}" == "--quick" ]]; then
   make clean all test_c99
-  rm -f /tmp/scar_*
+  find /tmp -maxdepth 1 -name 'scar_*' ! -name 'scar_mps_gpu.lock' -exec rm -rf {} + 2>/dev/null || true
   echo "=== QUICK NATIVE GATES PASSED 100% ==="
   exit 0
 fi
@@ -102,5 +102,5 @@ fi
 if command -v nvcc >/dev/null 2>&1; then
   ./build/test_titan_cuda
 fi
-rm -f /tmp/scar_*
+find /tmp -maxdepth 1 -name 'scar_*' ! -name 'scar_mps_gpu.lock' -exec rm -rf {} + 2>/dev/null || true
 echo "=== ALL SOVEREIGN NATIVE GATES PASSED 100% ==="

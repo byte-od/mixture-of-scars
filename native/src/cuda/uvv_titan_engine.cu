@@ -7586,11 +7586,17 @@ extern "C" int scar_titan_cuda_auto_grow_train(
     rep.phase2_vram_bytes     = eng2->model_vram_bytes;
 
     /* ------------------------------------------------------------------------
-     * PHASE 2: Deep Titan Refinement (UVV(8,16) + Frontier Scouts + Sinkhorn + ATLS)
+     * PHASE 2: Deep Titan Refinement + 3-Gear Progressive Crystallization
+     *          UVV(8,16) -> UVV(4,0) -> L8(0,0) (0.0-ULP Export Continuity!)
      * ------------------------------------------------------------------------ */
-    const uint32_t p2_start = s;
-    const uint32_t p2_total = (total_steps > p2_start) ? (total_steps - p2_start) : 0u;
+    const uint32_t p2_start     = s;
+    const uint32_t p2_total     = (total_steps > p2_start) ? (total_steps - p2_start) : 0u;
     const uint32_t rebasin_step = p2_start + (p2_total / 2u);
+    const uint32_t l8_tail      = (p2_total >= 2u) ? ((p2_total >= 16u) ? (p2_total / 8u) : 1u) : 0u;
+    const uint32_t down0_idx    = (l8_tail > 0u) ? (p2_total - l8_tail) : UINT32_MAX;
+    const uint32_t down4_idx    = (p2_total >= 4u)
+        ? (uint32_t)(((uint64_t)p2_total * 5ULL + 7ULL) / 8ULL)
+        : UINT32_MAX;
 
     for (uint32_t idx2 = 0u; rc == 0 && s < total_steps; ++s, ++idx2) {
         uint32_t slot = idx2 & 1u;
@@ -7598,6 +7604,22 @@ extern "C" int scar_titan_cuda_auto_grow_train(
             if (scar_titan_cuda_wait_h2d_copy(eng2) != 0) {
                 rc = -1;
                 break;
+            }
+        }
+        /* Progressive elastic gear cooling: UVV(8,16) -> UVV(4,0) -> L8(0,0) */
+        if (idx2 == down0_idx) {
+            if (eng2->cfg.vernier_bits > 0u || eng2->cfg.fast_scar_rank > 0u) {
+                if (scar_titan_cuda_set_plasticity_gear(eng2, 0u, 0u) != 0) {
+                    rc = -1;
+                    break;
+                }
+            }
+        } else if (idx2 == down4_idx && down4_idx < down0_idx) {
+            if (eng2->cfg.vernier_bits > 4u || eng2->cfg.fast_scar_rank > 0u) {
+                if (scar_titan_cuda_set_plasticity_gear(eng2, 4u, 0u) != 0) {
+                    rc = -1;
+                    break;
+                }
             }
         }
         if (has_valid_shard) {
@@ -7611,7 +7633,9 @@ extern "C" int scar_titan_cuda_auto_grow_train(
 
         const int is_last = (s == total_steps - 1u) ? 1 : 0;
         const int sync_p2 = (((idx2 + 1u) % chk_every) == 0u) || is_last;
-        const int heal_p2 = (((idx2 + 1u) % 25u) == 0u) ? 1 : 0;
+        const int pre_gear_heal = ((idx2 + 1u) == down0_idx) ||
+                                  ((idx2 + 1u) == down4_idx && down4_idx < down0_idx);
+        const int heal_p2 = ((((idx2 + 1u) % 25u) == 0u) || pre_gear_heal) ? 1 : 0;
 
         if (scar_titan_cuda_train_step_no_grad(
                 eng2, &st2, h_batch_pin[slot], h_ooc_pin[slot], B, T,
