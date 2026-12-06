@@ -31,7 +31,8 @@ CU_FILES=(
   tests/test_titan_cuda.cu
 )
 if command -v nvcc >/dev/null 2>&1; then
-  make cuda
+  make -j4 c99
+  make -j8 cuda
 else
   for cu in "${CU_FILES[@]}"; do
     clang++ -std=c++20 -x cuda --cuda-gpu-arch=sm_80 --cuda-device-only -nocudainc -nocudalib -D__CUDACC__ \
