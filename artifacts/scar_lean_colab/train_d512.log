@@ -1,0 +1,50 @@
+[2026-12-06 18:17:56] Starting direct Scar Lean D=512 training: B=16, T=256, steps=450, log_every=15 (note: first ~16s seeds PPMI-1.5 SVD on 128 MiB shard)
+[2026-12-06 18:17:56] >>> stdbuf -oL -eL /content/scar-cache/native/build_fast/scar_train --lean --vernier-bits 0 --d-model 512 --cycles 2 --base-rank 8 --scar-rank 8 --mos-rank 4 --mos-experts 8 --mos-topk 1 --batch-size 16 --seq-len 256 --steps 450 --log-every 15 --lr-e8 0.020 --lr-pole 0.015 --shard /content/scar_lean_runs/corpus_tinystories_train_128mb_L4096.scarshard --uscar /content/scar_lean_runs/scar_lean_d512_tinystories.uscar --stel /content/scar_lean_runs/scar_lean_d512_tinystories.stel --out /content/scar_lean_runs/scar_lean_d512_tinystories.sfield.scar
+[scar_train] Sovereign Titan CUDA Trainer | GPU: NVIDIA RTX PRO 6000 Blackwell Server Edition (SM 12.0, 95.0 GiB VRAM)
+[scar_train] Config (ScarLean L1..L8): d=512 M=2 r=8 rs=8 E=8 K=1 vb=0 pt=0 B=16 T=256 steps=450 | SCache O(1)=8406400 B
+[step    1/450] loss=3.7639 (cap=2.9333 ref=5.5374 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=4095 G0=0) | E8_flips=0 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step   15/450] loss=1.1939 (cap=0.7980 ref=2.6393 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=4096 G0=0) | E8_flips=68029 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step   30/450] loss=0.8267 (cap=0.6468 ref=1.1989 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=4077 G0=0) | E8_flips=27507 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step   45/450] loss=0.7493 (cap=0.6174 ref=0.8793 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=4008 G0=0) | E8_flips=7749 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step   60/450] loss=0.6899 (cap=0.5754 ref=0.7635 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=4013 G0=0) | E8_flips=4287 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step   75/450] loss=0.6666 (cap=0.5606 ref=0.7067 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=4012 G0=0) | E8_flips=1862 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step   90/450] loss=0.7054 (cap=0.5954 ref=0.7338 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3992 G0=0) | E8_flips=1404 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  105/450] loss=0.6670 (cap=0.5612 ref=0.7058 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3990 G0=0) | E8_flips=980 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  120/450] loss=0.6535 (cap=0.5480 ref=0.7033 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3966 G0=0) | E8_flips=686 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  135/450] loss=0.6467 (cap=0.5440 ref=0.6846 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3992 G0=0) | E8_flips=624 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  150/450] loss=0.6543 (cap=0.5502 ref=0.6938 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3970 G0=0) | E8_flips=492 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  165/450] loss=0.6136 (cap=0.5136 ref=0.6672 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3961 G0=0) | E8_flips=458 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  180/450] loss=0.6604 (cap=0.5566 ref=0.6916 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3963 G0=0) | E8_flips=439 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  195/450] loss=0.6574 (cap=0.5523 ref=0.7004 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3969 G0=0) | E8_flips=326 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  210/450] loss=0.6385 (cap=0.5357 ref=0.6857 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3927 G0=0) | E8_flips=383 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  225/450] loss=0.6635 (cap=0.5570 ref=0.7098 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3970 G0=0) | E8_flips=302 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  240/450] loss=0.6446 (cap=0.5411 ref=0.6897 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3932 G0=0) | E8_flips=254 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  255/450] loss=0.6329 (cap=0.5309 ref=0.6797 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3921 G0=0) | E8_flips=246 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  270/450] loss=0.6633 (cap=0.5564 ref=0.7121 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3968 G0=0) | E8_flips=257 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  285/450] loss=0.6511 (cap=0.5449 ref=0.7078 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3993 G0=0) | E8_flips=204 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  300/450] loss=0.6164 (cap=0.5162 ref=0.6678 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3954 G0=0) | E8_flips=255 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  315/450] loss=0.6128 (cap=0.5113 ref=0.6766 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3930 G0=0) | E8_flips=246 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  330/450] loss=0.6117 (cap=0.5113 ref=0.6695 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3909 G0=0) | E8_flips=223 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  345/450] loss=0.6211 (cap=0.5187 ref=0.6829 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3946 G0=0) | E8_flips=175 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  360/450] loss=0.6337 (cap=0.5306 ref=0.6873 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3952 G0=0) | E8_flips=214 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  375/450] loss=0.6055 (cap=0.5059 ref=0.6636 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3887 G0=0) | E8_flips=186 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  390/450] loss=0.6265 (cap=0.5232 ref=0.6888 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3961 G0=0) | E8_flips=168 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  405/450] loss=0.6019 (cap=0.5017 ref=0.6682 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3933 G0=0) | E8_flips=165 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  420/450] loss=0.6264 (cap=0.5236 ref=0.6854 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3929 G0=0) | E8_flips=179 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  435/450] loss=0.6371 (cap=0.5334 ref=0.6912 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3939 G0=0) | E8_flips=180 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[step  450/450] loss=0.6150 (cap=0.5124 ref=0.6839 p1=0.0000 3d=0.0000) | pulses=4096/4096 (S2=3952 G0=0) | E8_flips=163 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[scar_train] Done in 3275.852 s (0.5 KB/s) | loss 3.7639 -> 0.6150 | Exported 0.0-drift SCARFDv9: /content/scar_lean_runs/scar_lean_d512_tinystories.sfield.scar
+[2026-12-06 19:12:36] Training completed in 3280.41s (0.14 steps/s, 0.5 KiB/s)
+[2026-12-06 19:12:36] >>> /content/scar-cache/native/build_fast/scar-cli info /content/scar_lean_runs/scar_lean_d512_tinystories.sfield.scar
+Container: .sfield.scar v9 | bytes=7970496 | dims=(512/512/512, k=256) | cycles=2 | descs=43 | mos=8 | lean=1 | 3d=0 | prop_so2=0 | crc=OK
+[2026-12-06 19:12:36] >>> /content/scar-cache/native/build_fast/scar-cli info /content/scar_lean_runs/scar_lean_d512_tinystories.uscar
+Container: .uscar v2 | bytes=9998400 | dw=512 db=512 | buckets=16 | carts=0 | crc=OK
+[2026-12-06 19:12:36] >>> /content/scar-cache/native/build_fast/scar-cli info /content/scar_lean_runs/scar_lean_d512_tinystories.stel
+Container: .stel v1 | bytes=32832 | cap=256 | layers=5 | mos=8 | logged=31 | crc=OK
+[2026-12-06 19:12:36] >>> /content/scar-cache/native/build_fast/scar_lean_cuda infer --model /content/scar_lean_runs/scar_lean_d512_tinystories.sfield.scar --uscar /content/scar_lean_runs/scar_lean_d512_tinystories.uscar --backend cuda --prompt Once upon a time, there was a little  --gen-bytes 160
+[scar_lean infer | backend=cuda] prompt_len=37 | gen_bytes=160 | vac_0x00=36 | 953.10 ms | SCache=525760 B (delta=0 B)
+Output: Once upon a time, there was a little bird the bird and said, "I was very happy to the bird to the bird to the bird and said, "I was very happy to the bird to the bird and said, "I was very said, "I
+[2026-12-06 19:12:37] >>> /content/scar-cache/native/build_fast/scar_lean_cuda infer --model /content/scar_lean_runs/scar_lean_d512_tinystories.sfield.scar --uscar /content/scar_lean_runs/scar_lean_d512_tinystories.uscar --backend cuda --prompt One sunny morning, Lily found a  --gen-bytes 160
+[scar_lean infer | backend=cuda] prompt_len=32 | gen_bytes=160 | vac_0x00=52 | 957.20 ms | SCache=525760 B (delta=0 B)
+Output: One sunny morning, Lily found a big be care the bird the bird the bird the bird the bird the bird the bird the bird the bird the bird the bird the bird the bird the bird and said, "Thank you f
+[2026-12-06 19:12:38] >>> /content/scar-cache/native/build_fast/scar_lean_cuda bench --d-model 512 --batch 8 --seq-len 512 --steps 20

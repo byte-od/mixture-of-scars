@@ -7,7 +7,9 @@
 
 ## 1. Status Concluído
 - **Estabilização & Revisão Adversarial em Pares (`CLEAN_ZERO_BUGS`):** correções de `§3.1/#6` (`r_s % 4 != 0`), `Flaws A–H`, `GPU-1..GPU-6`, `V4-01..V4-08`, blindagem Lei 1 de containers `mmap` + `scar_spans64_verify_disjoint` + `CRC32`, *tombstones* GDPR multi-espelho em `.uscar v2` e higiene `SCAR_TEST_TMPDIR`.
-- **Notebook Colab 80GB (`Scar Lean L1..L8`):** [Scar_Lean_Train_Colab_80GB.ipynb](./colab/Scar_Lean_Train_Colab_80GB.ipynb) com presets calibrados (`quick_smoke`, `medium_512mb`, `heavy_80gb`, `custom`), estimador *pre-flight* de VRAM e download automático de corpus UTF-8 para `.scarshard`.
+- **Validação `100%` em `NVIDIA RTX PRO 6000 Blackwell` (`sm_120`, `96 GiB VRAM`):** `test_c99_phase0` (`8/8`), `test_scar_lean_native` (`5/5`) e `test_titan_cuda` (**`90/90` checks aprovados**, `0` warnings, `0` crashes CUDA, `Gate 7.3` `logit_cos = 0.999861` com envelope homotético `16:1`).
+- **Cristal `Scar Lean D=512` em `TinyStories` + Paridade Cross-Hardware (`Blackwell CUDA` $\to$ `Apple Metal M2 Zero-Copy`):** treino soberano `@no_grad` (`450` passos em `.scarshard` `128 MiB`, `loss 3.7639 -> 0.6019`, `SCache_dB == 0`, `VRAM = 61.21 MiB`), exportado em [artifacts/scar_lean_colab/](../artifacts/scar_lean_colab/) (`.sfield.scar v9` `7.6 MiB`, `.uscar v2` `9.5 MiB`, `.stel v1` `32 KiB`, `CRC32 = OK`) com geração UTF-8 byte a byte `160/160` idêntica entre `CUDA sm_120` e `Apple Metal M2 Zero-Copy`.
+- **Notebook & Runbook Colab 80GB (`Scar Lean L1..L8`):** [Scar_Lean_Train_Colab_80GB.ipynb](./colab/Scar_Lean_Train_Colab_80GB.ipynb) e [colab_cuda_80gb_runbook.md](../.agents/skills/scar-native-engineering/references/colab_cuda_80gb_runbook.md) com presets calibrados, runner assíncrono e protocolo de desligamento imediato (`0.00/hr`).
 
 ---
 

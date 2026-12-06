@@ -1,0 +1,194 @@
+[2026-12-06 17:21:42] GPU: NVIDIA RTX PRO 6000 Blackwell Server Edition | VRAM: 95.59 GiB | CC: sm_120 | Driver: 580.82.07
+[2026-12-06 17:21:42] NVCC: Build cuda_13.0.r13.0/compiler.36424714_0 | Supported=[75, 80, 86, 87, 88, 89, 90, 100, 103, 110, 120, 121] | ArchFlags='-gencode arch=compute_120,code=sm_120' | CC=gcc
+[2026-12-06 17:21:42] >>> git clone --depth 1 --branch main https://github.com/byte-od/mixture-of-scars.git /content/scar-cache
+Cloning into '/content/scar-cache'...
+[2026-12-06 17:21:44] Cloned HEAD: 75b43bd
+[2026-12-06 17:21:44] >>> make -C /content/scar-cache/native clean
+make: Entering directory '/content/scar-cache/native'
+rm -rf build
+make: Leaving directory '/content/scar-cache/native'
+[2026-12-06 17:21:44] >>> make -C /content/scar-cache/native -j4 CC=gcc c99
+make: Entering directory '/content/scar-cache/native'
+mkdir -p build
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma -shared -Wl,-soname,libscar_codec.so src/c99/scar_codec_simd.c src/c99/scar_container.c src/c99/scar_zarr3_codec.c src/c99/scar_uscar_v2.c src/c99/scar_engine_cpu.c src/c99/scar_lean_cpu.c src/corpus/scar_corpus_ppmi.c -o build/libscar_codec.so -lm -lpthread
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma src/cli/scar_cli.c build/libscar_codec.so -Wl,-rpath,'$ORIGIN' -o build/scar-cli -lm -lpthread
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma src/cli/scar_lean_main.c build/libscar_codec.so -Wl,-rpath,'$ORIGIN' -o build/scar_lean_cpu -lm -lpthread
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma tools/scar_expand_isometric.c build/libscar_codec.so -Wl,-rpath,'$ORIGIN' -o build/scar_expand_isometric -lm -lpthread
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma tests/test_c99_phase0.c build/libscar_codec.so -Wl,-rpath,'$ORIGIN' -o build/test_c99_phase0 -lm -lpthread
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma tests/test_scar_lean_native.c build/libscar_codec.so -Wl,-rpath,'$ORIGIN' -o build/test_scar_lean_native -lm -lpthread
+make: Leaving directory '/content/scar-cache/native'
+[2026-12-06 17:21:57] >>> make -C /content/scar-cache/native -j8 CC=gcc CUDA_ARCH_FLAGS=-gencode arch=compute_120,code=sm_120 cuda
+make: Entering directory '/content/scar-cache/native'
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma -shared -Wl,-soname,libscar_codec.so src/c99/scar_codec_simd.c src/c99/scar_container.c src/c99/scar_zarr3_codec.c src/c99/scar_uscar_v2.c src/c99/scar_engine_cpu.c src/c99/scar_lean_cpu.c src/corpus/scar_corpus_ppmi.c -o build/libscar_codec.so -lm -lpthread
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma src/cli/scar_cli.c build/libscar_codec.so -Wl,-rpath,'$ORIGIN' -o build/scar-cli -lm -lpthread
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma src/cli/scar_lean_main.c build/libscar_codec.so -Wl,-rpath,'$ORIGIN' -o build/scar_lean_cpu -lm -lpthread
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma tools/scar_expand_isometric.c build/libscar_codec.so -Wl,-rpath,'$ORIGIN' -o build/scar_expand_isometric -lm -lpthread
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma tests/test_c99_phase0.c build/libscar_codec.so -Wl,-rpath,'$ORIGIN' -o build/test_c99_phase0 -lm -lpthread
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma tests/test_scar_lean_native.c build/libscar_codec.so -Wl,-rpath,'$ORIGIN' -o build/test_scar_lean_native -lm -lpthread
+nvcc -std=c++20 -O3 --expt-relaxed-constexpr -gencode arch=compute_120,code=sm_120 -Xptxas -O0 -Iinclude --compiler-options '-fPIC' -shared src/cuda/e8_substrate.cu src/cuda/frontend_f2_scouts.cu src/cuda/cayley_mos_grouped.cu src/cuda/scache_uscar_rrr.cu src/cuda/uvv_titan_engine.cu -Lbuild -lscar_codec -Xlinker -soname -Xlinker libscar_titan_cuda.so -Xlinker -rpath -Xlinker '$ORIGIN' -o build/libscar_titan_cuda.so
+nvcc -std=c++20 -O3 --expt-relaxed-constexpr -gencode arch=compute_120,code=sm_120 -Xptxas -O0 -Iinclude src/cuda/scar_train_main.cu -Lbuild -lscar_titan_cuda -lscar_codec -Xlinker -rpath -Xlinker '$ORIGIN' -o build/scar_train
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma -DSCAR_HAS_CUDA=1 src/cli/scar_lean_main.c -Lbuild -lscar_titan_cuda -lscar_codec -Wl,-rpath,'$ORIGIN' -o build/scar_lean_cuda -lm -lpthread
+cp build/scar_lean_cuda build/scar_lean
+nvcc -std=c++20 -O3 --expt-relaxed-constexpr -gencode arch=compute_120,code=sm_120 -Xptxas -O0 -Iinclude tests/test_titan_cuda.cu -Lbuild -lscar_titan_cuda -lscar_codec -Xlinker -rpath -Xlinker '$ORIGIN' -o build/test_titan_cuda
+make: Leaving directory '/content/scar-cache/native'
+[2026-12-06 17:22:36] Sovereignty ldd & static check: CLEAN
+[2026-12-06 17:22:36] >>> stdbuf -oL -eL /content/scar-cache/native/build/test_c99_phase0
+=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===
+[PASS] Gate 1: Sterbenz-Dekker 2^E extremes, tangent pullback, C^1 ternary, Tsallis-1.5 (V=8192)
+[PASS] Gate 2: SIMD FWHT-64, E8+2bit GEMM (max_diff=1.19e-07), O(1) E8 gather + Zero-Bleed
+[PASS] Gate 3: Unbounded SCache Biorthogonal Recall (M=192, D=384, cos=1.000000, 0 malloc)
+[PASS] Gate 4: Harmonic Frames & Schur-Strang Cayley r=4..64 (norm_err=0.00e+00, inv_err=5.39e-08)
+[PASS] Gate 5: CRC32, .scar v6 & SZR6 Zarr v3 (0-ULP subnormals/FLT_MAX/-0.0/NaN), .stel (128L/64MoS)
+[PASS] Gate 6: USCARv2 O(1) Store, RRR Mint (n_obs=640), 0.0 OOC, GDPR 0x00 Wipe (0.251 ms < 1 ms)
+[PASS] Gate 7: .scarshard (8K sample), PPMI-1.5 (max <f,w>=8.59e-08), Suffix Automaton (100KB in 1.23 ms)
+       -> Isometric Edge->Core (64^3 -> 128/192/128, c=2->4): pulses=32==32, logit_cos=1.0000000
+       -> Gate 8b (BUG-19/23/26/29): GOLDEN_U_LANG caps, mmap/rank bounds, base_rank=48 P_perp_lang, d_bus%G
+       -> Gate 8c (V2-06, V3-03..16, V4..V7, V5-01/02): 100% adversarial checks passed
+[PASS] Gate 8: .sfield.scar v9 CPU Engine, F2 CSR, SCache O(1) (delta_bytes==0, 84288 B), 0x00 Vacuum, 3D Flow
+=== ALL 8 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100% ===
+[2026-12-06 17:22:53] >>> stdbuf -oL -eL /content/scar-cache/native/build/test_scar_lean_native
+=== Sovereign Native C99 SIMD Scar Lean (8-Stage L1..L8) Verification Suite ===
+[PASS] Gate 1: Lean SCARFDv9 container verified (431808 B vs Full 609728 B, flags=0x13, CRC32 OK)
+[PASS] Gate 2: SCache O(1) strictly invariant (17088 B < 20 KB, delta_bytes == 0 across T=32..2048)
+[PASS] Gate 3: 20-step @no_grad pure crystal training: loss_total 3.7292 -> 0.0085 | tsallis_cap 2.9495 -> 0.0083 | e8_jumps=109796 | tern_flips=9544 | max_norm_err=1.19e-07
+[PASS] Gate 4: Zero Export Drift verified (logit_cos = 1.0000000, max_abs_diff = 0.00e+00)
+       -> Isometric Lean 64->128 (rank=20): w_fast_err=7.45e-09, pad_err=0.0e+00, act_err=1.45e-07, logit_cos=1.0000000
+[PASS] Gate 5: Rank-20 (>8) Cayley + USCARv2 + Isometric 64->128 + ProperTime SO(2) toggle verified
+=== ALL 5 SOVEREIGN SCAR LEAN C99 GATES PASSED 100% ===
+[2026-12-06 17:23:03] >>> stdbuf -oL -eL /content/scar-cache/native/build/test_titan_cuda
+========================================================================
+  Sovereign Titan CUDA C++20 Verification Suite (Phases 2-4, Gates 1-10)
+========================================================================
+Detected GPU: NVIDIA RTX PRO 6000 Blackwell Server Edition (Compute Capability 12.0, 94.97 GiB VRAM)
+
+=== Gate 1: IEEE-754 2^E Extremes, Block-64 Cholesky-k64, & Conflict-Free Merge ===
+  [PASS] E8+Vernier+Ternary GEMM fwd & bwd_x 0 NaN/Inf across +-FLT_MAX, +-1e20, 1e-42, +-0.0, NaN
+  [PASS] Cayley-Woodbury (r=24) & Tsallis-1.5 (V=512) 0 NaN/Inf on extreme inputs
+  [PASS] Single-launch 16 KiB SMEM Block-64 Cholesky inverse err=6.42e-07 (< 1e-4)
+  [PASS] Conflict-free tangent merge preserves orthogonal magnitude without 1/M dilution (c1=0.1945, |w|=1.000000)
+
+=== Gate 2: Unrestricted-Rank Symplectic Reversibility (r=32 > 16, E=128 2-Bit MoS) ===
+  [PASS] Grouped 2-bit MoS (E=128): 38 active experts executed, 90 idle experts skipped with 0 GEMMs
+  [PASS] Symplectic Cayley-Woodbury Schur+Strang (r=32 > 16): inv_err=3.20e-08, | ||y||-1 |=9.45e-08 (< 1e-5)
+  [PASS] FWHT-64 + BlockCayley Harmonic Mixer exact O(1) inverse err=1.40e-07 (< 1e-5)
+
+=== Gate 3: Central Finite-Difference Adjoint Verification (rel_err < 2e-3) ===
+  [PASS] Cayley-Woodbury Adjoint (r=16): x_prev_err=2.65e-08 (<1e-6), rel_gx=1.61e-05, rel_gUV=2.26e-04 (<2e-3)
+  [PASS] Reverse Chunkwise WY-64 Scan Adjoint (chunk=64, L=96, gamma_i): rel_err=1.02e-04 (< 2e-3)
+  [PASS] Rational C^1 Zero-STE MoS Adjoint: |<gtan,w>|=6.07e-09 (<1e-5), rel_cond=1.14e-04, rel_c1=2.57e-04 (<2e-3)
+  [PASS] Tsallis-1.5 Cap Fenchel-Young Adjoint (V=256): sum(p)=1.000000, rel_err=7.37e-05 (< 2e-3)
+  [PASS] Tsallis-1.5 Cap Fenchel-Young Adjoint (V=8192): sum(p)=1.000000, rel_err=7.37e-05 (< 2e-3)
+
+=== Gate 4: Physical F2 CSR Compaction, Gate G0 Indirect Bypass, & Zero [O,I] Cache ===
+  [PASS] ScarStreamingE8Accum (max_I=1024) workspace = 0.88 MiB (< 4.50 MiB cap)
+  [PASS] System1CorpusScoutFleet enforces record_curriculum=False (ok=0, reject_pollute=-3)
+  [PASS] Gate 4 cudaHostAlloc succeeded (0)
+  [PASS] scar_titan_cuda_init_from_t0 (d=256, E=64) succeeded (rc=0)
+  [PASS] scar_titan_cuda_bus_state_init succeeded (rc=0)
+  [PASS] Gate 4 3-step train_step_no_grad + flush_metrics succeeded (step_rc=0, fl_rc=0)
+  [PASS] Physical F2 CSR Compaction: compacted_pulses=288 < B*T=512 (43.8% reduction)
+  [PASS] Zero-Sync 3-Bucket Dispatch: G0_bypassed=26 (> 0), S2_active=256 (< 288)
+  [PASS] Zero [O,I] Float Weight Cache: total engine+plastic VRAM=30.95 MiB < dense FP32 flow alone (54.00 MiB)
+
+=== Gate 5: Strict SCache O(1) delta_bytes == 0 (T up to 65536) + Online RRR USCARv2 ===
+  [PASS] Created 64B-aligned USCARv2 store (/content/scar_tmp/test_gate5_51721.uscar)
+  [PASS] Initialized Titan CUDA engine with live USCARv2 mirror
+    horizon T=  128: pulses=  256 | SCache state=233280 B | delta_bytes=0
+    horizon T= 1024: pulses= 2048 | SCache state=233280 B | delta_bytes=0
+    horizon T= 8192: pulses=16384 | SCache state=233280 B | delta_bytes=0
+    horizon T=65536: pulses=131072 | SCache state=233280 B | delta_bytes=0
+  [PASS] SCache O(1) strict invariance: delta_bytes == 0 across T in {128, 1024, 8192, 65536}
+  [PASS] Online Episodic RRR Drains + Cholesky-QR2 Orthogonal W_fast Deflation: 76 drains (>= 10)
+  [PASS] USCARv2 mmap synced 76 cartridges + GDPR 0x00 surgical wipe in 0.317 ms (CRC32 valid)
+
+=== Gate 6: Real T=0 Unpruned Titan CUDA Learning (40 Steps) + Gear Shift + CPU/CUDA Parity ===
+  [PASS] Packed structured UTF-8 .scarshard (65536 bytes)
+  [PASS] Initialized T=0 Titan CUDA engine with Tsallis-1.5 PPMI bipartite seed
+  [PASS] Elastic Gear Shift UVV(4,0) -> UVV(8,16) + V1 Consolidation: pre/post logit cos=1.000000 (> 0.9999)
+  [PASS] 40 Zero-Sync @no_grad Steps: loss_total 3.7903 -> 0.5436, loss_tsallis_cap 2.9285 -> 0.5246
+  [PASS] PointScarFlow 3D loss=0.0252 (finite >= 0) & SCache delta_bytes == 0 (465984 B)
+  [PASS] scar_titan_cuda_anneal_and_export_v9 exported /content/scar_tmp/test_gate6_51721.sfield.scar
+  [PASS] Reloaded annealed SCARFDv9 in both ScarCpuEngine & ScarTitanCudaEngine (crystal_only)
+  [PASS] Cross-Backend Export Parity (CPU C99 vs CUDA Crystal): pulses=29/29, logit_cos=1.000000, prob_cos=1.000000 (> 0.9999)
+  [PASS] PointScarFlow 3D infer finite (64 pts) & Suffix-Automaton forensic LCS=192
+
+=== Gate 7: Remediation Suite (d_model=2048, Gear Downshift, Unfrozen Organs, 3D/Ghost/Sinkhorn/USCAR128/Isometric) ===
+  [PASS] ScarStreamingE8Accum max_I=6144: workspace=4.133 MiB (< 4.500 MiB), tile_rows=16
+  [PASS] Initialized plastic ScarTitanCudaEngine at d_model=2048 (M=1, E=16, TRI_COMPASS I=6144, MoS d_in=4096)
+  [PASS] d_model=2048 @no_grad step: loss=1.3828, logit_l2_diff=6.7030e+01, TRI_COMPASS(I=6144) UVV=1, MoS_A(d_in=4096) C^1=1
+  [PASS] BlockCayley Harmonic Mixer Adjoint FD: inv=2.59e-07, err_ht=5.19e-05, err_hc=1.40e-03, err_hb=1.39e-03 (< 2e-3)
+  [PASS] Gate 7.3 scar_build_crystal_model_v9 succeeded (rc=0)
+  [PASS] Gate 7.3 scar_titan_cuda_init_from_t0 succeeded (rc=0)
+  [PASS] Gate 7.3 scar_titan_cuda_bus_state_init succeeded (rc=0)
+  [PASS] Gate 7.3 pinned host batch buffers allocated
+  [PASS] Elastic Gear Downshift UVV(8,16) -> UVV(4,0) after training: pre/post logit_cos=0.999861 (> 0.999)
+  [PASS] All Unfrozen Organs Plastic: MIX_W=1 MIX_F=1 HEAD_SCALARS=1 VALUE_POLE=1 POINT3D=1 V1_CAL=1
+  [PASS] Sinkhorn Re-Basin MoS OT + Conflict-Free Geodesic Merge: rc=0, all specialist poles unit-norm=1
+  [PASS] PointScarFlow 3D CPU <-> CUDA Parity (160 pts, 8 steps): cos=1.0000000 (> 0.99999)
+  [PASS] Stateful 2-Window SCache W_fast CPU <-> CUDA Parity (d=128): cos=1.0000000 (> 0.99999)
+  [PASS] Speculative Ghost-Jump + Anti-Loop: rc=0, footprint=1106176 B, state_drift=0.0e+00, best=[41,32,223]
+  [PASS] USCARv2 d_world=128 Multi-Bucket CPU <-> CUDA Query Parity: cos=1.0000000 (> 0.99999), crc_guard=1
+  [PASS] Isometric 64 -> 128 W_fast Cyclic Channel Expansion: act_err=0.00e+00, pad_err=0.00e+00, w_fast_err=0.00e+00 (< 1e-6)
+
+=== Gate 8: Sovereign Python-Free Scar Lean (L1..L8 Zero-Sync CUDA, 0.0-Drift Pure Crystal L8, D1 ProperTime, Unpruned Rank r=20 & d_model=512) ===
+  [PASS] 8.1 Scar Lean T=0 Init (d=128, vernier_bits=0, lean_mode=1, ring=0, biorth=0, d64_scache=17088 B)
+  [PASS] 8.2 Lean SCache O(1) Invariance (T in {64,512,4096}): bytes=66496 (< 81920 B), delta_bytes=0
+  [PASS] 8.3 24 Zero-Sync @no_grad Scar Lean Steps: loss 3.5130 -> 0.0113, sampled_flips=119814, committed_e8_diff=70631, tern_upd=0
+  [PASS] 8.4 L8 0.0-Drift Export Proof: pre_vs_cuda_cos=1.0000000 (max_diff=0.00e+00), pre_vs_cpu_cos=1.0000000 (> 0.99999), lean_v9_clean=1
+  [PASS] 8.5a D1 ProperTime SO(2) (enable_proper_time_phase=1): train_ok=1, flag_so2=1, CPU<->CUDA cos=1.0000000 (> 0.99999)
+  [PASS] 8.5b Unpruned Scar Lean d_model=512, r_tot=20 (r_b=12 + 2*4) + Online USCARv2: loss 3.5219->0.5266, RRR=12, cos_cuda=1.0000000, cos_cpu=1.0000000
+
+=== Gate 9: Linked Phase 1 (Lean L8) -> Phase 2 (Titan UVV(8,16) + 7-Axis Growth) Auto-Grow ===
+  [PASS] Gate 9 Linked Auto-Grow (64->128, M=1->3, E=4->8, K=1->2): trig=3@8, loss 3.6801->1.3941->0.9969, handoff_cos=1.0000000, export_cos=1.0000000, dB=0
+
+=== Gate 10: M4 Regression Gates (BUG-03/04, 08, 10/11, 12, 13, 17, 18, 19) ===
+  [PASS] 10.1a ScarStreamingE8Accum max_I=12288: rc=0, tile_rows=16, workspace=8.258 MiB
+  [PASS] 10.1b Frontier Scout d_world=4096: rc=0, gvp_norm=2.624e-01 (>0)
+  [PASS] 10.1c WY bwd (d_sub=1024, d_key=2560): rc=0, dk_nrm=1.198e+01, rel_err=6.01e-04
+  [PASS] 10.1d MoS 2-bit bwd (d_target=2560, d_in=5120): rc=(0,0), |<gtan,w>|=1.53e-09, nrm=9.800e+00
+  [PASS] 10.1e [M4B-gated] Engine d_model=2560 train 2 steps: ok=1, loss=2.7749
+  [PASS] 10.2 [M4B-gated] BUG-08 Auto-grow E0=2->E1=8: day0_gamma_1e-4=1, day0_cos=1.0000000, stage2_wake=1
+  [PASS] 10.3a SCache Bus FD (Ring=320, DW=320/80-bkt, -g_c2 h_origin): rc=0, rel_err=1.91e-04 (< 2e-3)
+  [PASS] 10.3b BUG-10 Decoupled RRR Mint: pre_minted=0 (==0), rrr_rc=0, post_minted=1 (>0)
+  [PASS] 10.3c [M4B-gated] Engine RRR+Replay training: ok=1, drains=6, loss 3.6581->1.7907
+  [PASS] 10.4 BUG-12 F2 Bwd FD (T_p=18/32): rel_form=2.27e-05, rel_world=4.30e-05, rel_ngram=7.98e-05 (< 2e-3)
+  [PASS] 10.5 [M4B-gated] BUG-13 PointScarFlow 3D: loss 0.0677->0.0583, fd_rms=1.741e-03, export_cos=1.0000000
+  [PASS] 10.6a BUG-18 r_s=5 CUDA vs CPU GEMM (0xAA poison): rc=(0,0), cos=1.0000000
+  [PASS] 10.6b BUG-18 cuda_uvv_step_local_tiled (r_s=5): rc=0, tg=(0.7523,0.2500)
+  [PASS] 10.6a BUG-18 r_s=13 CUDA vs CPU GEMM (0xAA poison): rc=(0,0), cos=1.0000000
+  [PASS] 10.7 [M4B-gated] BUG-19 GOLDEN_U_LANG round-trip: desc_ok=1, pulses=73/73 (def=65), cos=1.0000000
+  [PASS] 10.8a BUG-17 missing shard: exited=1 status=1 no_export=1
+  [PASS] 10.8b BUG-17 corrupt 4B shard: wrote=1 exited=1 status=1 no_export=1
+  [PASS] 10.8c BUG-17 invalid d-model=65536: exited=1 status=1 no_export=1
+  [PASS] 10.9a V3-01 B=4 strided [B,32,dw] USCARv2 routing parity: match=1
+  [PASS] 10.9b V3-02/V3-10 CUDA Ghost-Jump value_pole delta=0.23323 & distinct tri_compass rank rc=0
+  [PASS] 10.9c V3-12/V4/V5-CUDA-06 state/INT32_MAX/prefix256: r_dev=-2 r_tri=-2 r_sz=-2 r_ovf=-1 r_gj256=0
+  [PASS] 10.9e V5..R4 sig_ok=1 psi_ok=1 r_bq_load=-1 r_nan_lr=-1 r_neg_lr=-1 r_sk36=0 r_ag_bad=-1
+  [PASS] 10.9d V4-CUDA-01 dormant kappa=1.01 expert gated out: sel=0 gate=0.092255
+  [PASS] 10.9f R5-CUDA-02/03/04 high-rank/grid-Y/step-overflow guards: rf=-2 wy=-2 ag=-1
+  [PASS] 10.9g R6-CUDA-01..05 gj_magic=0x53434152474a4d50 bad_cyc=-1 bad_mir=-4 tr=0 loss=2.8877 grad=1.0997
+  [PASS] 10.9h R7-CUDA-01..04 tr=0 loss=2.5821 grad=1.0422 uscar_ver=0 gdpr_wipe=0
+  [PASS] 10.9i R8-CUDA-01..04 g_sl=0.995907 g_sf=0.995907 fw_ok=1 tm_nrm=1.000000 mu_nrm=1.000000
+  [PASS] 10.9j R9-CUDA-01..04 v1=0 e8=(1,241) inv0=0.999990 null0=0.984375
+  [PASS] 10.9k R10-HDR/CUDA rl=0 nrm=3.403e+38 dx1=1.063e+37 fold_cd=241 vor0=127
+  [PASS] 10.9l R11-HDR/CUDA pp=3.0000 guard=(777.0,777.0) r4=(0.00e+00,0.00e+00) sal=3.403e+38 pm0=1.000000 vm1=1.40e-42
+  [PASS] 10.9m V4-01..08 vocab_ok=1 cg_d=2.044e-02 rt_d=2.998e-03 cos=1.0000000 gj_dw=-1 ov=-1
+  [PASS] 10.9n R2..R4 r53=1 cos=1.000000 gpu6=1 gpu4=0 gj4=1 mir_ok=1 tomb=1 remint=1 bio=1(err=1.27e-08) us=(-4,-4,-1,-4) v9=(good=0,-1,-1,-1) v5rank=(good=0,r0=-1,r65535=-1)
+
+========================================================================
+  Summary: 90 PASSED, 0 FAILED
+========================================================================
+[2026-12-06 17:45:53] Streaming 128 MiB from TinyStoriesV2-GPT4-train.txt...
+[2026-12-06 17:45:55]   ... downloaded 32.0 MiB
+[2026-12-06 17:45:55]   ... downloaded 64.0 MiB
+[2026-12-06 17:45:56]   ... downloaded 96.0 MiB
+[2026-12-06 17:45:57]   ... downloaded 128.0 MiB
+[2026-12-06 17:45:57] >>> /content/scar-cache/native/build/scar-cli pack-shard /content/scar_tmp/corpus_128mb.txt /content/scar_lean_runs/corpus_tinystories_train_128mb_L4096.scarshard --seq-len 4096
+Container: .scarshard v1 | bytes=134486912 | seqs=33633 | total_utf8=134217728 | max_seq=4096 | crc=OK
+[2026-12-06 17:45:57] >>> /content/scar-cache/native/build/scar-cli info /content/scar_lean_runs/corpus_tinystories_train_128mb_L4096.scarshard
+Container: .scarshard v1 | bytes=134486912 | seqs=33633 | total_utf8=134217728 | max_seq=4096 | crc=OK
+[2026-12-06 17:45:57] Running 50-step timing & VRAM probe with batch=32...
+[2026-12-06 17:45:57] >>> stdbuf -oL -eL /content/scar-cache/native/build/scar_train --lean --vernier-bits 0 --d-model 512 --cycles 2 --base-rank 8 --scar-rank 8 --mos-rank 4 --mos-experts 8 --mos-topk 1 --batch-size 32 --seq-len 2048 --steps 50 --log-every 10 --lr-e8 0.020 --lr-pole 0.015 --shard /content/scar_lean_runs/corpus_tinystories_train_128mb_L4096.scarshard --out /content/scar_tmp/probe.sfield.scar
+[scar_train] Sovereign Titan CUDA Trainer | GPU: NVIDIA RTX PRO 6000 Blackwell Server Edition (SM 12.0, 95.0 GiB VRAM)
+[scar_train] Config (ScarLean L1..L8): d=512 M=2 r=8 rs=8 E=8 K=1 vb=0 pt=0 B=32 T=2048 steps=50 | SCache O(1)=16812736 B
+[step    1/50] loss=3.7442 (cap=2.9178 ref=5.5095 p1=0.0000 3d=0.0000) | pulses=65536/65536 (S2=65528 G0=0) | E8_flips=0 RRR=0 | SCache_dB=0 VRAM=61.21 MiB

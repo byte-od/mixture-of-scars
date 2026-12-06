@@ -79,6 +79,7 @@ data/public_physical_benchmarks/*
 !artifacts/pointscar_v1/pointscar_v1_shard.bin
 !artifacts/scarnative_v6/*.bin
 !artifacts/scarnative_v6/*.scarstore
+!artifacts/scar_lean_colab/*.log
 artifacts/*.tar.gz
 artifacts/scarfield_v*/
 webgpu_dist/
