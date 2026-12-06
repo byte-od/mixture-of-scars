@@ -2365,6 +2365,7 @@ __global__ void scar_bus_prep_qkv_tricompass_kernel(
         __syncthreads();
 
         if (d_behrens_scharf != nullptr) {
+            #pragma unroll 1
             for (int k = 0; k < 8; ++k) {
                 double dp = 0.0;
                 for (uint32_t d = (uint32_t)tid; d < dk; d += 128u) {
@@ -2405,6 +2406,7 @@ __global__ void scar_bus_prep_qkv_tricompass_kernel(
         __syncthreads();
 
         if (d_behrens_scharf != nullptr) {
+            #pragma unroll 1
             for (int k = 0; k < 8; ++k) {
                 double dp = 0.0;
                 for (uint32_t d = (uint32_t)tid; d < dk; d += 128u) {
@@ -2529,6 +2531,7 @@ __global__ void scar_bus_prep_qkv_tricompass_kernel(
 
             float* t_row = d_tri_in_out + (size_t)p * (size_t)(3u * dw);
             /* Compass 1: GoldenSlice P_perp_lang(hwp) */
+            #pragma unroll 1
             for (int l = 0; l < 8; ++l) {
                 double dp = 0.0;
                 const float* ul = d_golden_u_lang + (size_t)l * dw;
@@ -4276,6 +4279,7 @@ __global__ void scar_bus_prep_and_tricompass_bwd_kernel(
             const float* h_orig = d_orig_saved + (size_t)p * dw;
             const float* h_prev = d_hprev_saved + (size_t)p * dw;
 
+            #pragma unroll 1
             for (int l = 0; l < 8; ++l) {
                 double dp = 0.0;
                 const float* ul = d_golden_u_lang + (size_t)l * dw;
@@ -4322,6 +4326,7 @@ __global__ void scar_bus_prep_and_tricompass_bwd_kernel(
                 g_vec[d] = dc1;
             }
             __syncthreads();
+            #pragma unroll 1
             for (int l = 0; l < 8; ++l) {
                 double dp = 0.0;
                 const float* ul = d_golden_u_lang + (size_t)l * dw;
@@ -4403,6 +4408,7 @@ __global__ void scar_bus_prep_and_tricompass_bwd_kernel(
             __syncthreads();
 
             if (d_behrens_scharf != nullptr) {
+                #pragma unroll 1
                 for (int k = 0; k < 8; ++k) {
                     double dp = 0.0;
                     for (uint32_t d = (uint32_t)tid; d < dk; d += 128u) dp += (double)scar_dev_sanitize(u_tilde[(size_t)k * dk + d]) * (double)g_vec[d];
@@ -4423,6 +4429,7 @@ __global__ void scar_bus_prep_and_tricompass_bwd_kernel(
                 dot_dq = scar_warp_reduce_sum_f64(dot_dq); if (lane == 0) sd_red[warp] = dot_dq; __syncthreads();
                 double f_dq = sd_red[0] + sd_red[1] + sd_red[2] + sd_red[3]; __syncthreads();
 
+                #pragma unroll 1
                 for (int k = 0; k < 8; ++k) {
                     double dp = 0.0;
                     for (uint32_t d = (uint32_t)tid; d < dk; d += 128u) {
@@ -4512,6 +4519,7 @@ __global__ void scar_bus_prep_and_tricompass_bwd_kernel(
             __syncthreads();
 
             if (d_behrens_scharf != nullptr) {
+                #pragma unroll 1
                 for (int k = 0; k < 8; ++k) {
                     double dp = 0.0;
                     for (uint32_t d = (uint32_t)tid; d < dk; d += 128u) dp += (double)scar_dev_sanitize(u_tilde[(size_t)k * dk + d]) * (double)g_vec[d];
@@ -4532,6 +4540,7 @@ __global__ void scar_bus_prep_and_tricompass_bwd_kernel(
                 dot_dkc = scar_warp_reduce_sum_f64(dot_dkc); if (lane == 0) sd_red[warp] = dot_dkc; __syncthreads();
                 double f_dkc = sd_red[0] + sd_red[1] + sd_red[2] + sd_red[3]; __syncthreads();
 
+                #pragma unroll 1
                 for (int k = 0; k < 8; ++k) {
                     double dp = 0.0;
                     for (uint32_t d = (uint32_t)tid; d < dk; d += 128u) {

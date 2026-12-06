@@ -119,10 +119,33 @@ endif()
 if(SCAR_ENABLE_CUDA)
     set(CMAKE_CUDA_STANDARD 20)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
+    set(_SCAR_DEFAULT_CUDA_ARCH OFF)
     if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES OR CMAKE_CUDA_ARCHITECTURES STREQUAL "")
         set(CMAKE_CUDA_ARCHITECTURES 75 80 86 89 90)
+        set(_SCAR_DEFAULT_CUDA_ARCH ON)
     endif()
     enable_language(CUDA)
+    execute_process(
+        COMMAND "${CMAKE_CUDA_COMPILER}" --list-gpu-arch
+        OUTPUT_VARIABLE _SCAR_NVCC_ARCHS
+        ERROR_QUIET
+    )
+    if(_SCAR_DEFAULT_CUDA_ARCH AND "${_SCAR_NVCC_ARCHS}" MATCHES "compute_120")
+        list(APPEND CMAKE_CUDA_ARCHITECTURES 120)
+    endif()
+    set(_SCAR_ARCH_PROBE "${CMAKE_CUDA_ARCHITECTURES}")
+    if("${CMAKE_CUDA_ARCHITECTURES}" MATCHES "native")
+        string(APPEND _SCAR_ARCH_PROBE ";${CMAKE_CUDA_ARCHITECTURES_NATIVE}")
+    endif()
+    if("${CMAKE_CUDA_ARCHITECTURES}" MATCHES "all")
+        string(APPEND _SCAR_ARCH_PROBE ";${CMAKE_CUDA_ARCHITECTURES_ALL};${_SCAR_NVCC_ARCHS}")
+    endif()
+    string(FIND "${_SCAR_ARCH_PROBE}" "120" _SCAR_HAS_SM120)
+    if(NOT _SCAR_HAS_SM120 EQUAL -1)
+        set(SCAR_CUDA_PTXAS_FLAGS "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-Xptxas=-O1>")
+    else()
+        set(SCAR_CUDA_PTXAS_FLAGS "")
+    endif()
 
     add_library(scar_titan_cuda SHARED
         src/cuda/e8_substrate.cu
@@ -134,6 +157,7 @@ if(SCAR_ENABLE_CUDA)
     target_compile_options(scar_titan_cuda PRIVATE
         "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-O3>"
         "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>"
+        ${SCAR_CUDA_PTXAS_FLAGS}
     )
     target_link_libraries(scar_titan_cuda PRIVATE scar_codec)
 
@@ -141,6 +165,7 @@ if(SCAR_ENABLE_CUDA)
     target_compile_options(scar_train PRIVATE
         "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-O3>"
         "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>"
+        ${SCAR_CUDA_PTXAS_FLAGS}
     )
     target_link_libraries(scar_train PRIVATE scar_titan_cuda scar_codec)
 
@@ -157,6 +182,7 @@ if(SCAR_ENABLE_CUDA)
     target_compile_options(test_titan_cuda PRIVATE
         "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-O3>"
         "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>"
+        ${SCAR_CUDA_PTXAS_FLAGS}
     )
     target_link_libraries(test_titan_cuda PRIVATE scar_titan_cuda scar_codec)
     add_test(NAME test_titan_cuda COMMAND test_titan_cuda)

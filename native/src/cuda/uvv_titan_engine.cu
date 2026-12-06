@@ -4187,6 +4187,7 @@ __global__ void scar_golden_slice_hw_fwd_kernel(
     }
     __syncthreads();
 
+    #pragma unroll 1
     for (int l = 0; l < 8; ++l) {
         const float* ul = d_golden_u_lang + (size_t)l * dw;
         double dp = 0.0;
@@ -4260,6 +4261,7 @@ __global__ void scar_golden_slice_hw_bwd_kernel(
     }
     __syncthreads();
 
+    #pragma unroll 1
     for (int l = 0; l < 8; ++l) {
         const float* ul = d_golden_u_lang + (size_t)l * dw;
         double dp = 0.0;
