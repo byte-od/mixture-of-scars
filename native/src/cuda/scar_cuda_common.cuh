@@ -457,7 +457,9 @@ int cuda_uvv_fold_fast_scar_into_vernier(
     int r_fast,
     uint64_t step_seed,
     cudaStream_t stream = 0,
-    float* d_tau_gamma = nullptr
+    float* d_tau_gamma = nullptr,
+    const void* d_src_vor = nullptr,
+    uint32_t src_vernier_bits = 0xFFFFFFFFu
 );
 
 int cuda_uvv_flush_and_heal_crystal_only(

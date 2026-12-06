@@ -46,7 +46,10 @@ description: >-
    - Combina âncoras de forma, mundo e bus (`HEAD_SCALARS[0..2]`), modula a temperatura efetiva $T_{\text{eff}} = T_0 / (1 + \text{clamp}(\text{cap\_gain}, 0, 4) / (1 + 6 m_8))$ usando `HEAD_SCALARS[3..4]`, projeta probabilidades esparsas exatas via `Tsallis-1.5` e abstém nativamente em `0x00` quando o suporte máximo de mundo/bus cai abaixo de `vacuum_kappa`.
    - `VirtualGhostJumpDelta` realiza sondagem especulativa multi-ramo com penalidade repulsiva de ciclo sem clonar nem mutar `ScarBusStateO1`.
 5. **Síntese Geométrica Opcional `PointScarFlow 3D`:**
-   - Quando `enable_point_3d != 0`, transporta deterministicamente pontos da esfera de Fibonacci $S^2$ condicionados por `z_world` via `POINT3D_POLES` + `POINT3D_VEL_E8` em $\le 4\text{ MiB}$ de workspace.
+   - Quando `enable_point_3d != 0`, transporta deterministicamente pontos da esfera de Fibonacci $S^2$ condicionados por `z_world` via `POINT3D_POLES` + `POINT3D_VEL_E8` em $\le 4\text{ MiB}$ de workspace (com scratch `Tsallis-1.5` disjunto em `__global__` `d_flow3d_ws`, imune ao truncamento genérico SMEM de `ptxas` em `sm_120`).
+6. **Plasticidade Elástica `UVV(8,16) <-> UVV(4,0) <-> L8`, Promoção Isométrica 7-Eixos & Cura `ATLS`:**
+   - O substrato canônico `Gosset E8` (`scar_build_canonical_e8_lut256`) opera sobre a casca $\|u\|_2^2 = 8.0$ (**`RMS = 1.000`** por coordenada; casca externa $H_8$ com $\|u\|_2^2 = 18.0$, `RMS = 1.500`) somada a Vernier sub-Voronoi `4-bit` (`1/16`) ou `8-bit` (`1/256`) em `[-0.50, +0.50)` e cicatriz rápida `bp_f16 @ ap_f16`.
+   - Transições de Voronoi avaliam o alvo não-clampado antes de recentrar o Vernier (eliminando aprisionamento em `0x00` ou $D_8$); linhas promovidas `0x00` despertam suavemente na bola $B^D$ (`allow_subunit = 1`) sem choque de normalização; ciclos promovidos `m >= M0` usam semente `tb_bot = -tb_top` com `gamma_scar = 0.0f` (`handoff_logit_cos == 1.0000000` no Dia 0 e acoplamento construtivo no treino/exportação); e o annealing cristalino `ATLS` refina `(A_tern, B_tern, gamma_scar)` e `E8` em 2 passes sobre o `W_tot` verdadeiro antes de zerar `Vernier` e `bp_f16`.
 
 ---
 

@@ -49,3 +49,18 @@ Ao alterar `scar_titan_ensure_seq_ws` ou `scar_titan_cuda_train_step_no_grad`, r
    - `64 <= offsets_off`, `offsets_end = offsets_off + (num_sequences + 1) * 8 <= bytes_off`, offsets monotônicos iniciando em `0` e terminando em `total_bytes`.
 5. **`.stel` (`SCARTEL1`):**
    - `ring_capacity > 0`, `write_head < ring_capacity`, `(total_steps_logged == 0) => (write_head == 0)` e `frame_stride_bytes >= sizeof(uint64_t) + (16 + num_layers + num_mos_experts) * sizeof(float)`.
+
+---
+
+## 4. Mapa de Slots de `ScarStreamingE8Accum::d_scalars` (`[64]` `float32`) e Invariantes `UVV` / `ATLS` (`e8_substrate.cu`)
+
+| Caminho / Função | Slots Usados em `accum->d_scalars` | Papel e Invariante de Disjunção |
+| :--- | :--- | :--- |
+| **`cuda_uvv_step_local_tiled`** | `[0]` (`g_tau`), `[1]` (`g_gam`), `[8 .. 8 + ceil(tile_rows/32) - 1]` (`frob_sq_tile`) | Acumulados no passo tiled antes de `scar_uvv_update_tau_gamma_saddle_kernel`; se `do_heal_atls != 0`, `scar_run_atls_pass_internal` executa estritamente **após** o consumo de `[0..1]`. |
+| **`scar_run_atls_pass_internal`** | `[0..1]` (`{num, den}` de `gamma_scar`), `[4..5]` (`d_tau_gamma_new`), `[6..7]` (`d_tau_gamma_orig`) | `[6..7]` (junto com `d_codes_orig`, `d_a_orig`, `d_b_orig`) é fotografado **uma única vez antes de `p = 0`**; `d_vor` (`d_vor_recenter = nullptr` em `p < passes - 1`) e `d_bp_f16` permanecem intactos até o último passe. |
+| **`cuda_uvv_fold_fast_scar_into_vernier`** | `[2..3]` (`{mean_sq_all, act_frac}`), `[4]` (`alpha`) | Mede `rms_act = sqrt(mean_sq_all / act_frac)` apenas em blocos-8 não-vácuo (`blk8_sq > 1e-10`) sobre a casca canônica `Gosset E8` (`RMS == 1.000`) e aplica `alpha <= 1.0f` **somente** se `rms_act > 1.15` com `r_fast > 0`. |
+
+### Regras Críticas de Transição Discreta e Promoção 7-Eixos
+1. **Escape sem Armadilha de Vácuo (`0x00` / $D_8$):** `scar_uvv_commit_vernier_crystal_kernel` deve codificar `best_code` sobre `w_base_target = c_lut_e8[old_c] + (q_old + dq) * v_del` **sem clampar** `q_old + dq` antes de `scar_dev_encode_e8_lut_f64`; o clamp para `[q_lo, q_hi]` ocorre exclusivamente sobre o resíduo recentrado em `new_c`.
+2. **Downshift `UVV(8, r_fast) -> UVV(4, 0)` em 1 Passo:** `scar_stage_op_gear` converte apenas o momento (`mom_and_alloc_only = 1`, `d_flips_stage = nullptr`) e dobra `(op->d_vor [8-bit] + sqrt(I) * bp @ ap)` diretamente em `st->d_nvor [4-bit]` via busca conjunta Minkowskiana `(E8 + 4-bit Vernier)` Min-MSE. `d_src_vor` e `d_dst_vor` em `scar_uvv_fold_fast_scar_kernel` **não** podem usar `__restrict__` (suporte a fold in-place).
+3. **Ciclos Simpléticos Colineares (`scar_seed_collinear_cayley_flow_e8`, `m >= M0`):** Semeie sempre `codes_bot == codes_top`, **`tb_bot = -tb_top`** (antissimétrico `01 <-> 10`, mascarando `r_idx >= rs` com `00`) e **`gamma_scar = 0.0f`** no Dia 0 ($U \equiv V \implies R(\Delta t) = I$, `handoff_logit_cos == 1.0000000`, evitando cancelamento de $g_\gamma$ e de $b^T \text{res}$ sob gradiente skew $\nabla_V = -\nabla_U$).

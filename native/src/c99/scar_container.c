@@ -2098,11 +2098,32 @@ static int scar_seed_collinear_cayley_flow_e8(
     size_t half_code_bytes = (size_t)half_rows * (size_t)(cols >> 3);
     memcpy(codes + half_code_bytes, codes, half_code_bytes);
     if (tb != NULL && rs > 0u) {
-        size_t half_tb_bytes = (size_t)half_rows * (size_t)((rs + 3u) >> 2);
-        memcpy(tb + half_tb_bytes, tb, half_tb_bytes);
+        /* Anti-symmetric 2-bit ternary seed (tb_bot = -tb_top) with Day-0 gamma_scar == 0.0f:
+         * - Day 0: U === V bit-for-bit -> R(dt) == I (handoff_logit_cos == 1.0000000)
+         * - Phase 2: skew gradient (+dU, -dV) constructively doubles dL/d(gamma_scar) & ATLS projection! */
+        size_t r_q = (size_t)((rs + 3u) >> 2);
+        uint8_t* tb_bot = tb + (size_t)half_rows * r_q;
+        for (uint32_t o = 0u; o < half_rows; ++o) {
+            const uint8_t* src_r = tb + (size_t)o * r_q;
+            uint8_t* dst_r = tb_bot + (size_t)o * r_q;
+            for (size_t q = 0u; q < r_q; ++q) {
+                uint8_t pk = src_r[q];
+                uint8_t neg_pk = 0u;
+                for (uint32_t k = 0u; k < 4u; ++k) {
+                    uint32_t r_idx = (uint32_t)(q << 2) + k;
+                    if (r_idx < rs) {
+                        uint8_t c = (uint8_t)((pk >> (k * 2u)) & 3u);
+                        uint8_t nc = (c == 1u) ? 2u : ((c == 2u) ? 1u : 0u);
+                        neg_pk |= (uint8_t)(nc << (k * 2u));
+                    }
+                }
+                dst_r[q] = neg_pk;
+            }
+        }
     }
+    (void)gam_top;
     d_e8->tau_base   = 0.12f;
-    d_e8->gamma_scar = (rs > 0u) ? (0.5f * gam_top) : 0.0f;
+    d_e8->gamma_scar = 0.0f;
     return 0;
 }
 

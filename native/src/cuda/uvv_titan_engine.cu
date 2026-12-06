@@ -2212,7 +2212,8 @@ static int scar_switch_vernier_bits_only(
     ScarOpGearStage* st,
     uint64_t step_seed,
     cudaStream_t stream,
-    uint32_t* d_flips_stage
+    uint32_t* d_flips_stage,
+    int mom_and_alloc_only = 0
 ) {
     ScarCudaE8PlasticOp* op = st->op;
     uint32_t new_bits = st->target_bits;
@@ -2250,7 +2251,7 @@ static int scar_switch_vernier_bits_only(
     }
 
     uint8_t* codes_arg = nullptr;
-    if (new_bits == 0u || (op->vernier_bits > new_bits && new_bits == 4u)) {
+    if (!mom_and_alloc_only && (new_bits == 0u || (op->vernier_bits > new_bits && new_bits == 4u))) {
         int crc = scar_stage_clone_codes_if_needed(op, st, stream);
         if (crc != 0) {
             if (d_nvor) cudaFree(d_nvor);
@@ -2309,20 +2310,20 @@ static int scar_resize_and_fold_fast_scar(
         if (ce != cudaSuccess) return -((int)ce);
 
         void* fold_vor = nullptr;
+        const void* src_vor_fold = op->d_vor;
+        uint32_t src_bits_fold = op->vernier_bits;
         if (st->replace_vor) {
-            /* Upshift already produced staged st->d_nvor at target_bits */
+            /* Upshift or pre-staged target Vernier buffer already allocated at fold_bits */
             fold_vor = st->d_nvor;
         } else if (fold_bits > 0u && op->d_vor != nullptr) {
-            size_t old_vor_b = (fold_bits == 4u)
+            size_t dst_vor_b = (fold_bits == 4u)
                 ? ((size_t)op->rows * (op->cols >> 1))
                 : ((size_t)op->rows * op->cols);
-            ce = cudaMalloc(&st->d_vor_work, old_vor_b);
+            ce = cudaMalloc(&st->d_vor_work, dst_vor_b);
             if (ce != cudaSuccess) {
                 st->d_vor_work = nullptr;
                 return -((int)ce);
             }
-            ce = cudaMemcpyAsync(st->d_vor_work, op->d_vor, old_vor_b, cudaMemcpyDeviceToDevice, stream);
-            if (ce != cudaSuccess) return -((int)ce);
             fold_vor = st->d_vor_work;
         }
 
@@ -2345,11 +2346,11 @@ static int scar_resize_and_fold_fast_scar(
             &eng->e8_accum, st->d_ncodes_u8, fold_vor, fold_bits,
             st->d_bp_fold_tmp, op->d_ap_f16, d_flips_stage,
             (int)op->rows, (int)op->cols, (int)op->fast_scar_rank, step_seed, stream,
-            st->d_ntau_gamma
+            st->d_ntau_gamma, src_vor_fold, src_bits_fold
         );
         if (frc != 0) return frc;
 
-        if (!st->replace_vor && st->d_vor_work != nullptr && st->target_bits == op->vernier_bits) {
+        if (!st->replace_vor && st->d_vor_work != nullptr && st->target_bits == fold_bits) {
             st->d_nvor = st->d_vor_work;
             st->d_vor_work = nullptr;
             st->replace_vor = 1;
@@ -2426,15 +2427,25 @@ static int scar_stage_op_gear(
     int rc = 0;
     if (new_bits > op->vernier_bits) {
         /* Upshift 0/4 -> 4/8 FIRST, then allocate/fold bp_f16 @ ap_f16 at higher precision! */
-        rc = scar_switch_vernier_bits_only(eng, st, step_seed, eng->stream, d_flips_stage);
+        rc = scar_switch_vernier_bits_only(eng, st, step_seed, eng->stream, nullptr);
         if (rc != 0) return rc;
         rc = scar_resize_and_fold_fast_scar(eng, st, new_bits, step_seed, d_flips_stage);
         if (rc != 0) return rc;
+    } else if (new_bits == 4u && op->vernier_bits == 8u &&
+               op->fast_scar_rank > 0u && new_rfast != op->fast_scar_rank &&
+               op->d_bp_f16 != nullptr && op->d_ap_f16 != nullptr) {
+        /* Direct 1-step Joint (Gosset E8 + 4-bit Vernier) Minkowskian Lattice Min-MSE downshift:
+         * 1. Convert Block-64 momentum 8->4 and allocate st->d_nvor (skipping intermediate 8->4 code search)
+         * 2. Clone op->d_codes_u8 once and fold (old_vor_8bit + bp@ap) directly into 4-bit! */
+        rc = scar_switch_vernier_bits_only(eng, st, step_seed, eng->stream, nullptr, 1);
+        if (rc != 0) return rc;
+        rc = scar_resize_and_fold_fast_scar(eng, st, 4u, step_seed, d_flips_stage);
+        if (rc != 0) return rc;
     } else {
-        /* Fold bp_f16 @ ap_f16 at current precision FIRST, then downshift Vernier! */
+        /* Fold bp_f16 @ ap_f16 at current precision FIRST, then downshift Vernier (including -> 0-bit Zero-Shadow)! */
         rc = scar_resize_and_fold_fast_scar(eng, st, op->vernier_bits, step_seed, d_flips_stage);
         if (rc != 0) return rc;
-        rc = scar_switch_vernier_bits_only(eng, st, step_seed, eng->stream, d_flips_stage);
+        rc = scar_switch_vernier_bits_only(eng, st, step_seed, eng->stream, d_flips_stage, 0);
         if (rc != 0) return rc;
     }
 
