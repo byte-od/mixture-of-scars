@@ -462,28 +462,6 @@ int cuda_uvv_fold_fast_scar_into_vernier(
     uint32_t src_vernier_bits = 0xFFFFFFFFu
 );
 
-int cuda_uvv_atls_fold_downshift(
-    ScarStreamingE8Accum* accum,
-    uint8_t* d_codes_u8,
-    const void* d_src_vor,
-    uint32_t src_vernier_bits,
-    void* d_dst_vor,
-    uint32_t dst_vernier_bits,
-    uint8_t* d_a_tern_2bit,
-    uint8_t* d_b_tern_2bit,
-    __half* d_bp_f16,
-    const __half* d_ap_f16,
-    const float* d_signs_in,
-    float* d_tau_gamma,
-    uint32_t* d_e8_flips_counter,
-    int O,
-    int I,
-    int r_s,
-    int r_fast,
-    int atls_iters,
-    cudaStream_t stream = 0
-);
-
 int cuda_uvv_flush_and_heal_crystal_only(
     ScarStreamingE8Accum* accum,
     uint8_t* d_codes_u8,

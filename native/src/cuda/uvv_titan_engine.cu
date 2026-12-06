@@ -68,7 +68,6 @@ struct ScarCudaE8PlasticOp {
     float    init_tau;
     float    init_gamma;
     int      is_plastic;
-    int      fast_scar_dirty;
     size_t   vram_bytes;
 };
 
@@ -2320,10 +2319,6 @@ struct ScarOpGearStage {
     float*   d_ntau_gamma;
     int      replace_tau_gamma;
 
-    uint8_t* d_nta_2bit;
-    uint8_t* d_ntb_2bit;
-    int      replace_tern;
-
     void*    d_vor_work;
     __half*  d_bp_fold_tmp;
 
@@ -2340,8 +2335,6 @@ static void scar_free_op_gear_stage(ScarOpGearStage* st) {
     if (st->d_nbp_f16)     cudaFree(st->d_nbp_f16);
     if (st->d_nap_f16)     cudaFree(st->d_nap_f16);
     if (st->d_ntau_gamma)  cudaFree(st->d_ntau_gamma);
-    if (st->d_nta_2bit)    cudaFree(st->d_nta_2bit);
-    if (st->d_ntb_2bit)    cudaFree(st->d_ntb_2bit);
     if (st->d_vor_work)    cudaFree(st->d_vor_work);
     if (st->d_bp_fold_tmp) cudaFree(st->d_bp_fold_tmp);
     memset(st, 0, sizeof(*st));
@@ -2504,45 +2497,12 @@ static int scar_resize_and_fold_fast_scar(
             st->replace_tau_gamma = 1;
         }
 
-        int frc = 0;
-        if (new_rfast < op->fast_scar_rank && op->fast_scar_dirty != 0 &&
-            op->rank_scar > 0u && op->d_ta_2bit != nullptr && op->d_tb_2bit != nullptr &&
-            st->d_ntau_gamma != nullptr && op->cols <= eng->e8_accum.max_in_features) {
-            size_t a_bytes = (size_t)op->rank_scar * (size_t)((op->cols + 3u) >> 2);
-            size_t b_bytes = (size_t)op->rows * (size_t)((op->rank_scar + 3u) >> 2);
-            ce = cudaMalloc((void**)&st->d_nta_2bit, a_bytes);
-            if (ce != cudaSuccess) {
-                st->d_nta_2bit = nullptr;
-                return -((int)ce);
-            }
-            ce = cudaMalloc((void**)&st->d_ntb_2bit, b_bytes);
-            if (ce != cudaSuccess) {
-                st->d_ntb_2bit = nullptr;
-                return -((int)ce);
-            }
-            ce = cudaMemcpyAsync(st->d_nta_2bit, op->d_ta_2bit, a_bytes, cudaMemcpyDeviceToDevice, stream);
-            if (ce != cudaSuccess) return -((int)ce);
-            ce = cudaMemcpyAsync(st->d_ntb_2bit, op->d_tb_2bit, b_bytes, cudaMemcpyDeviceToDevice, stream);
-            if (ce != cudaSuccess) return -((int)ce);
-            st->replace_tern = 1;
-
-            frc = cuda_uvv_atls_fold_downshift(
-                &eng->e8_accum, st->d_ncodes_u8,
-                src_vor_fold, src_bits_fold, fold_vor, fold_bits,
-                st->d_nta_2bit, st->d_ntb_2bit,
-                st->d_bp_fold_tmp, op->d_ap_f16,
-                eng->d_signs_shared, st->d_ntau_gamma, d_flips_stage,
-                (int)op->rows, (int)op->cols, (int)op->rank_scar, (int)op->fast_scar_rank,
-                4, stream
-            );
-        } else {
-            frc = cuda_uvv_fold_fast_scar_into_vernier(
-                &eng->e8_accum, st->d_ncodes_u8, fold_vor, fold_bits,
-                st->d_bp_fold_tmp, op->d_ap_f16, d_flips_stage,
-                (int)op->rows, (int)op->cols, (int)op->fast_scar_rank, step_seed, stream,
-                st->d_ntau_gamma, src_vor_fold, src_bits_fold
-            );
-        }
+        int frc = cuda_uvv_fold_fast_scar_into_vernier(
+            &eng->e8_accum, st->d_ncodes_u8, fold_vor, fold_bits,
+            st->d_bp_fold_tmp, op->d_ap_f16, d_flips_stage,
+            (int)op->rows, (int)op->cols, (int)op->fast_scar_rank, step_seed, stream,
+            st->d_ntau_gamma, src_vor_fold, src_bits_fold
+        );
         if (frc != 0) return frc;
 
         if (!st->replace_vor && st->d_vor_work != nullptr && st->target_bits == fold_bits) {
@@ -2710,20 +2670,11 @@ static void scar_commit_op_gear(ScarTitanCudaEngine* eng, ScarOpGearStage* st) {
         op->d_ap_f16 = st->d_nap_f16;
         st->d_nbp_f16 = nullptr;
         st->d_nap_f16 = nullptr;
-        op->fast_scar_dirty = 0;
     }
     if (st->replace_tau_gamma) {
         if (op->d_tau_gamma) cudaFree(op->d_tau_gamma);
         op->d_tau_gamma = st->d_ntau_gamma;
         st->d_ntau_gamma = nullptr;
-    }
-    if (st->replace_tern) {
-        if (op->d_ta_2bit) cudaFree(op->d_ta_2bit);
-        if (op->d_tb_2bit) cudaFree(op->d_tb_2bit);
-        op->d_ta_2bit = st->d_nta_2bit;
-        op->d_tb_2bit = st->d_ntb_2bit;
-        st->d_nta_2bit = nullptr;
-        st->d_ntb_2bit = nullptr;
     }
     op->vernier_bits = st->target_bits;
     op->fast_scar_rank = st->target_rfast;
@@ -3698,7 +3649,6 @@ static int scar_flush_op_crystal(ScarTitanCudaEngine* eng, ScarCudaE8PlasticOp* 
         (int)op->rows, (int)op->cols, (int)op->rank_scar, (int)op->fast_scar_rank,
         3, eng->stream
     );
-    if (rc == 0) op->fast_scar_dirty = 0;
     return rc;
 }
 
@@ -5228,11 +5178,6 @@ static int scar_step_e8_plastic(
         eng->step_count, lr_e8, do_heal_atls, eng->stream,
         d_active_rows, dy_already_scaled
     );
-    if (rc == 0 && lr_e8 > 0.0f && op->fast_scar_rank > 0u && op->d_bp_f16 != nullptr && op->d_ap_f16 != nullptr) {
-        int healed_tern = (do_heal_atls && op->rank_scar > 0u && op->d_ta_2bit != nullptr &&
-                           op->d_tb_2bit != nullptr && op->vernier_bits != 0u) ? 1 : 0;
-        op->fast_scar_dirty = healed_tern ? 0 : 1;
-    }
     return rc;
 }
 
