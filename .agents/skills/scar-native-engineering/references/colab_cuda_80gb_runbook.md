@@ -10,7 +10,7 @@
 
 ---
 
-## 2. Clone Sem LFS, Build Paralelo em 2 Etapas e Execução `90/90`
+## 2. Clone Sem LFS, Build Paralelo em 2 Etapas e Execução `91/91`
 
 1. **Clone Rápido sem Smudge Git LFS:**
    ```bash
@@ -24,8 +24,8 @@
      make -C /content/scar-cache/native -j4 CC=gcc c99
      make -C /content/scar-cache/native -j8 CC=gcc CUDA_ARCH_FLAGS="-gencode arch=compute_120,code=sm_120" cuda
      ```
-3. **Diretório de Trabalho (`cwd = native/`) para Cobertura `90/90`:**
-   - Execute `test_c99_phase0` (`8/8`), `test_scar_lean_native` (`5/5`) e `test_titan_cuda` (**`90/90`**) sempre com **`cwd = /content/scar-cache/native`** e `SCAR_TEST_TMPDIR=/content/scar_tmp` (`Gate 10.8` verifica `./build/scar_train` por caminho relativo a `native/`).
+3. **Diretório de Trabalho (`cwd = native/`) para Cobertura `91/91`:**
+   - Execute `test_c99_phase0` (`8/8`), `test_scar_lean_native` (`5/5`) e `test_titan_cuda` (**`91/91`**) sempre com **`cwd = /content/scar-cache/native`** e `SCAR_TEST_TMPDIR=/content/scar_tmp` (`Gate 10.8` e `Gate 10.9o` verificam `./build/scar_train` por caminho relativo a `native/`).
 
 ---
 

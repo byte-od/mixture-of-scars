@@ -329,11 +329,21 @@ __global__ void scar_uscar_route_e8_buckets_kernel(
     uint32_t d_world,
     uint32_t num_buckets,
     uint32_t top_m,
-    uint32_t row_stride_floats
+    uint32_t row_stride_floats,
+    const uint32_t* __restrict__ d_total_minted = nullptr,
+    const uint32_t* __restrict__ d_gate_nonzero = nullptr
 ) {
     int n = (int)blockIdx.x;
     int n_act = d_N_p_ptr ? (int)d_N_p_ptr[0] : N_p_max;
     if (n >= n_act || n >= N_p_max) return;
+    if ((d_gate_nonzero != nullptr && d_gate_nonzero[0] == 0u) ||
+        (!require_room && d_total_minted != nullptr && d_total_minted[0] == 0u)) {
+        if (threadIdx.x == 0u) {
+            d_top_buckets_out[(size_t)n * 2ULL + 0ULL] = -1;
+            d_top_buckets_out[(size_t)n * 2ULL + 1ULL] = -1;
+        }
+        return;
+    }
 
     int tid = (int)threadIdx.x; /* 64 threads */
     int warp = tid >> 5;
@@ -460,7 +470,9 @@ int cuda_uscar_route_e8_top_buckets(
     uint32_t num_buckets,
     uint32_t top_m,
     cudaStream_t stream,
-    uint32_t row_stride_floats
+    uint32_t row_stride_floats,
+    const uint32_t* d_total_minted,
+    const uint32_t* d_gate_nonzero
 ) {
     if (N_p_max <= 0 || num_buckets == 0u) return 0;
     int rc = scar_cuda_ensure_e8_lut_initialized_on_stream(stream);
@@ -469,7 +481,8 @@ int cuda_uscar_route_e8_top_buckets(
     scar_uscar_route_e8_buckets_kernel<<<N_p_max, 64, 0, stream>>>(
         d_h_world, d_N_p_ptr, d_bucket_cents_e8, d_bucket_counts,
         max_leaf_cap, require_room, d_top_buckets_out,
-        N_p_max, d_world, num_buckets, top_m, eff_stride
+        N_p_max, d_world, num_buckets, top_m, eff_stride,
+        d_total_minted, d_gate_nonzero
     );
     SCAR_CUDA_CHECK(cudaGetLastError());
     return 0;
@@ -2811,7 +2824,8 @@ __global__ void scar_uvv_commit_vernier_crystal_kernel(
     const uint32_t* __restrict__ d_active_rows,
     void* __restrict__ d_mom_q = nullptr,
     __half* __restrict__ d_mom_sc_f16 = nullptr,
-    float* __restrict__ d_res_rot_scratch = nullptr
+    float* __restrict__ d_res_rot_scratch = nullptr,
+    float lr = 0.05f
 ) {
     int rr = (int)blockIdx.x;
     int go = r0 + rr;
@@ -2981,7 +2995,8 @@ __global__ void scar_uvv_commit_vernier_crystal_kernel(
         float w_rot_base = c_lut_e8[old_c][col & 7];
 
         if (vernier_bits == 0u) {
-            float w_base_target = w_rot_base + d_rot + 0.25f * scar_dev_noble8_kronecker_dither(step_count, go, col);
+            float dither_amp = fminf(0.25f, 8.0f * fmaxf(scar_dev_sanitize(lr), 0.0f));
+            float w_base_target = w_rot_base + d_rot + dither_amp * scar_dev_noble8_kronecker_dither(step_count, go, col);
             s_wrot[tid] = w_base_target;
             if (tid == 0) s_blk_jumped = 0;
             __syncthreads();
@@ -3124,82 +3139,6 @@ __global__ void scar_uvv_update_tau_gamma_saddle_kernel(
         }
         float gam_new = scar_dev_clamp_finite(gam_old - 0.25f * lr_c * g_gam, -2.5f, 2.5f);
         d_tau_gamma[1] = gam_new;
-    }
-}
-
-/* Compute scalar gradient g_gamma = (norm_n / sqrt(I * r_s)) * sum((dy @ b_tern) * (x_rot @ a_tern)) */
-__global__ void scar_uvv_gamma_grad_kernel(
-    const float* __restrict__ d_x,
-    const float* __restrict__ d_dy,
-    const uint8_t* __restrict__ d_a_tern_2bit,
-    const uint8_t* __restrict__ d_b_tern_2bit,
-    const float* __restrict__ d_signs,
-    float* __restrict__ d_g_gam_out,
-    int N,
-    int O,
-    int I,
-    int r_s,
-    const uint32_t* __restrict__ d_active_rows,
-    int dy_already_scaled
-) {
-    int n = (int)blockIdx.x;
-    int n_act = d_active_rows ? (int)d_active_rows[0] : N;
-    if (n_act > N) n_act = N;
-    if (n >= n_act) return;
-    int tid = (int)threadIdx.x; /* 64 threads */
-    int warp = tid >> 5;
-    int lane = tid & 31;
-    __shared__ float smem64[64];
-    __shared__ float s_red[2];
-    __shared__ float s_xa[64];
-
-    const float* x_row = d_x + (size_t)n * (size_t)I;
-    const float* dy_row = d_dy + (size_t)n * (size_t)O;
-    int i_q = (I + 3) >> 2;
-    int r_q = (r_s + 3) >> 2;
-    int n_blk64 = I >> 6;
-
-    double n_acc = 0.0;
-    for (int r0_s = 0; r0_s < r_s; r0_s += 64) {
-        int r_chunk = (r0_s + 64 <= r_s) ? 64 : (r_s - r0_s);
-        if (tid < r_chunk) s_xa[tid] = 0.0f;
-        __syncthreads();
-
-        for (int b64 = 0; b64 < n_blk64; ++b64) {
-            int col = (b64 << 6) + tid;
-            float sgn = d_signs ? d_signs[col] : scar_rademacher_sign(0ULL, col & 63);
-            float xc = scar_dev_clamp_finite(x_row[col], -1e15f, 1e15f);
-            float xr = scar_dev_fwht64_2stage_smem(xc, sgn, tid, smem64, 0);
-            for (int rc = 0; rc < r_chunk; ++rc) {
-                int r = r0_s + rc;
-                float av = scar_unpack_ternary_elem(d_a_tern_2bit + (size_t)r * (size_t)i_q, (size_t)col);
-                float p = scar_warp_reduce_sum(xr * av);
-                if (lane == 0) s_red[warp] = p;
-                __syncthreads();
-                if (tid == 0) s_xa[rc] += s_red[0] + s_red[1];
-                __syncthreads();
-            }
-        }
-
-        for (int rc = 0; rc < r_chunk; ++rc) {
-            int r = r0_s + rc;
-            float dyb = 0.0f;
-            for (int o = tid; o < O; o += 64) {
-                dyb += scar_dev_clamp_finite(dy_row[o], -1e15f, 1e15f) *
-                       scar_unpack_ternary_elem(d_b_tern_2bit + (size_t)o * (size_t)r_q, (size_t)r);
-            }
-            dyb = scar_warp_reduce_sum(dyb);
-            if (lane == 0) s_red[warp] = dyb;
-            __syncthreads();
-            float dyb_tot = s_red[0] + s_red[1];
-            if (tid == 0) n_acc += (double)scar_dev_sanitize(s_xa[rc]) * (double)scar_dev_sanitize(dyb_tot);
-            __syncthreads();
-        }
-    }
-    if (tid == 0) {
-        double norm_n = dy_already_scaled ? 1.0 : (1.0 / (double)n_act);
-        double sc = norm_n / sqrt((double)I * (double)r_s);
-        atomicAdd(d_g_gam_out, scar_dev_clamp_finite((float)(n_acc * sc), -1e34f, 1e34f));
     }
 }
 
@@ -3535,100 +3474,286 @@ __global__ void scar_uvv_apply_rational_c1_ternary_rows_kernel(
 }
 
 /* ============================================================================
- * ATLS (Alternating Ternary Least Squares) 2-Bit Scar Healing & Crystal Flush
+ * ATLS (Rank-by-Rank Orthogonalized Deflation Alternating Ternary Least Squares)
+ *   Fits each rank r in 0 .. eff_rs - 1 sequentially against the deflated rotated
+ *   residual R^{(-r)} = R^{(0)} - sum_{k != r} alpha_k b_k a_k^T with zero [O,I] buffer!
  * ============================================================================ */
 
-/* Accumulate a_proj [r_chunk, I] += b_tern[r0:r1]^T @ res_rot[r0:r1] directly in rotated space! */
-__global__ void scar_atls_accum_aproj_kernel(
+__global__ void scar_atls_rank_accum_aproj_kernel(
     const float* __restrict__ d_tile_w_tot,     /* [c_rows, I] std space */
     const uint8_t* __restrict__ d_codes_u8,     /* [O, I/8] */
+    const uint8_t* __restrict__ d_a_tern_2bit,  /* [r_s, (I+3)/4] */
     const uint8_t* __restrict__ d_b_tern_2bit,  /* [O, (r_s+3)/4] */
+    const float* __restrict__ d_alpha_r,        /* [r_s] */
     const float* __restrict__ d_signs,          /* [I] */
-    float* __restrict__ d_a_proj_accum,         /* [r_chunk, I] */
+    float* __restrict__ d_a_proj_accum,         /* [I] */
     int O,
     int I,
     int r_s,
+    int r_target,
     int r0,
-    int c_rows,
-    int r0_s,
-    int r_chunk
+    int c_rows
 ) {
     int rr = (int)blockIdx.x;
     int go = r0 + rr;
-    if (rr >= c_rows || go >= O || r_chunk <= 0) return;
+    if (rr >= c_rows || go >= O || r_target < 0 || r_target >= r_s) return;
+
+    int r_q = (r_s + 3) >> 2;
+    const uint8_t* b_r = d_b_tern_2bit + (size_t)go * (size_t)r_q;
+    float bv_target = scar_unpack_ternary_elem(b_r, (size_t)r_target);
+    if (bv_target == 0.0f) return;
+
     int tid = (int)threadIdx.x; /* 64 threads */
     __shared__ float smem64[64];
 
     int n_blk64 = I >> 6;
     int i_bytes = I >> 3;
-    int r_q = (r_s + 3) >> 2;
+    int i_q = (I + 3) >> 2;
     float sqrt_i = sqrtf((float)I);
+    float inv_sqrt_i = 1.0f / sqrt_i;
     const float* w_tot_row = d_tile_w_tot + (size_t)rr * (size_t)I;
-    const uint8_t* b_r = d_b_tern_2bit + (size_t)go * (size_t)r_q;
 
+    #pragma unroll 1
     for (int b64 = 0; b64 < n_blk64; ++b64) {
         int col = (b64 << 6) + tid;
         uint8_t code = d_codes_u8[(size_t)go * (size_t)i_bytes + (size_t)(col >> 3)];
         float sgn = d_signs ? d_signs[col] : scar_rademacher_sign(0ULL, col & 63);
-        float w_tot_rot = scar_dev_fwht64_2stage_smem(w_tot_row[col], sgn, tid, smem64, 0) * sqrt_i;
-        float res_rot = (w_tot_rot - c_lut_e8[code][col & 7]) / sqrt_i;
+        float w_in = scar_dev_clamp_finite(w_tot_row[col], -1.0e36f, 1.0e36f);
+        float w_tot_rot = scar_dev_fwht64_2stage_smem(w_in, sgn, tid, smem64, 0) * sqrt_i;
+        double res_def = ((double)w_tot_rot - (double)c_lut_e8[code][col & 7]) * (double)inv_sqrt_i;
 
-        for (int rc = 0; rc < r_chunk; ++rc) {
-            int r = r0_s + rc;
-            float bv = scar_unpack_ternary_elem(b_r, (size_t)r);
-            if (bv != 0.0f) {
-                atomicAdd(&d_a_proj_accum[(size_t)rc * (size_t)I + (size_t)col], bv * res_rot);
-            }
+        for (int k = 0; k < r_s; ++k) {
+            if (k == r_target) continue;
+            float ak = scar_dev_sanitize(d_alpha_r[k]);
+            if (ak == 0.0f) continue;
+            float bk = scar_unpack_ternary_elem(b_r, (size_t)k);
+            if (bk == 0.0f) continue;
+            float av = scar_unpack_ternary_elem(d_a_tern_2bit + (size_t)k * (size_t)i_q, (size_t)col);
+            res_def -= (double)ak * (double)bk * (double)av;
+        }
+        float contrib = scar_dev_clamp_f64_to_f32((double)bv_target * res_def);
+        if (contrib != 0.0f) {
+            atomicAdd(&d_a_proj_accum[col], contrib);
         }
     }
 }
 
-/* Quantize [rows, cols] float32 projections into 2-bit ternary at 0.68 * rms */
-__global__ void scar_atls_quantize_2bit_rows_kernel(
-    const float* __restrict__ d_proj,   /* [rows, cols] */
-    uint8_t* __restrict__ d_packed_2bit,/* [rows, (cols+3)/4] */
-    int rows,
-    int cols
+/* Quantize [1, cols] float32 projection into 2-bit ternary at 0.68 * rms (or wake deterministically if zero) */
+__global__ void scar_atls_quantize_or_wake_a_row_kernel(
+    const float* __restrict__ d_proj,   /* [cols] */
+    uint8_t* __restrict__ d_packed_2bit,/* [(cols+3)/4] */
+    int cols,
+    int rank_id
 ) {
-    int r = (int)blockIdx.x;
-    if (r >= rows || cols <= 0) return;
+    if (blockIdx.x != 0 || cols <= 0) return;
     int tid = (int)threadIdx.x; /* 64 threads */
     int warp = tid >> 5;
     int lane = tid & 31;
     __shared__ double sd_red[2];
 
-    const float* row = d_proj + (size_t)r * (size_t)cols;
     double sq = 0.0;
     for (int c = tid; c < cols; c += 64) {
-        float v = scar_dev_sanitize(row[c]);
+        float v = scar_dev_sanitize(d_proj[c]);
         sq += (double)v * (double)v;
     }
     sq = scar_warp_reduce_sum_f64(sq);
     if (lane == 0) sd_red[warp] = sq;
     __syncthreads();
-    float rms = sqrtf((float)((sd_red[0] + sd_red[1]) / (double)cols));
+    double tot_sq = sd_red[0] + sd_red[1];
+    float rms = sqrtf(scar_dev_clamp_f64_to_f32(tot_sq / (double)cols));
     float thresh = 0.68f * rms;
+    bool do_wake = !(tot_sq > 1e-36);
 
     int cols4 = (cols + 3) >> 2;
-    uint8_t* dst = d_packed_2bit + (size_t)r * (size_t)cols4;
     for (int q = tid; q < cols4; q += 64) {
         int base = q << 2;
-        int8_t t0 = (base + 0 < cols) ? scar_quantize_ternary_elem(scar_dev_sanitize(row[base + 0]), thresh) : 0;
-        int8_t t1 = (base + 1 < cols) ? scar_quantize_ternary_elem(scar_dev_sanitize(row[base + 1]), thresh) : 0;
-        int8_t t2 = (base + 2 < cols) ? scar_quantize_ternary_elem(scar_dev_sanitize(row[base + 2]), thresh) : 0;
-        int8_t t3 = (base + 3 < cols) ? scar_quantize_ternary_elem(scar_dev_sanitize(row[base + 3]), thresh) : 0;
-        dst[q] = scar_pack_ternary4(t0, t1, t2, t3);
+        int8_t t_q[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int c = base + j;
+            if (c >= cols) {
+                t_q[j] = 0;
+            } else if (do_wake) {
+                t_q[j] = (int8_t)scar_rademacher_sign(0xA715ULL + (uint64_t)rank_id, c);
+            } else {
+                t_q[j] = scar_quantize_ternary_elem(scar_dev_sanitize(d_proj[c]), thresh);
+            }
+        }
+        d_packed_2bit[q] = scar_pack_ternary4(t_q[0], t_q[1], t_q[2], t_q[3]);
     }
 }
 
-/* Fit b_tern[r0:r1] given new a_tern_2bit + accumulate LS numerator/denominator for gamma_scar! */
-__global__ void scar_atls_fit_b_and_corr_kernel(
+/* Compute deflated row projections b_proj[go] = <R^{(-r_target)}_go, A[r_target, :]> for tile [r0 .. r0+c_rows) */
+__global__ void scar_atls_rank_bproj_tile_kernel(
     const float* __restrict__ d_tile_w_tot,     /* [c_rows, I] */
     const uint8_t* __restrict__ d_codes_u8,     /* [O, I/8] */
-    const uint8_t* __restrict__ d_a_tern_2bit,  /* [r_s, I/4] */
-    uint8_t* __restrict__ d_b_tern_2bit,        /* [O, (r_s+3)/4] updated in-place */
+    const uint8_t* __restrict__ d_a_tern_2bit,  /* [r_s, (I+3)/4] */
+    const uint8_t* __restrict__ d_b_tern_2bit,  /* [O, (r_s+3)/4] */
+    const float* __restrict__ d_alpha_r,        /* [r_s] */
     const float* __restrict__ d_signs,          /* [I] */
-    const float* __restrict__ d_tau_gamma,      /* [2] */
+    float* __restrict__ d_bproj_col_out,        /* [O] */
+    int O,
+    int I,
+    int r_s,
+    int r_target,
+    int r0,
+    int c_rows
+) {
+    int rr = (int)blockIdx.x;
+    int go = r0 + rr;
+    if (rr >= c_rows || go >= O || r_target < 0 || r_target >= r_s) return;
+
+    int tid = (int)threadIdx.x; /* 64 threads */
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    __shared__ float smem64[64];
+    __shared__ double sd2[2];
+
+    float sqrt_i = sqrtf((float)I);
+    float inv_sqrt_i = 1.0f / sqrt_i;
+    int n_blk64 = I >> 6;
+    int i_bytes = I >> 3;
+    int i_q = (I + 3) >> 2;
+    int r_q = (r_s + 3) >> 2;
+    const float* w_tot_row = d_tile_w_tot + (size_t)rr * (size_t)I;
+    const uint8_t* b_r = d_b_tern_2bit + (size_t)go * (size_t)r_q;
+    const uint8_t* a_target = d_a_tern_2bit + (size_t)r_target * (size_t)i_q;
+
+    double row_dot = 0.0;
+    #pragma unroll 1
+    for (int b64 = 0; b64 < n_blk64; ++b64) {
+        int col = (b64 << 6) + tid;
+        uint8_t code = d_codes_u8[(size_t)go * (size_t)i_bytes + (size_t)(col >> 3)];
+        float sgn = d_signs ? d_signs[col] : scar_rademacher_sign(0ULL, col & 63);
+        float w_in = scar_dev_clamp_finite(w_tot_row[col], -1.0e36f, 1.0e36f);
+        float w_tot_rot = scar_dev_fwht64_2stage_smem(w_in, sgn, tid, smem64, 0) * sqrt_i;
+        double res_def = ((double)w_tot_rot - (double)c_lut_e8[code][col & 7]) * (double)inv_sqrt_i;
+
+        for (int k = 0; k < r_s; ++k) {
+            if (k == r_target) continue;
+            float ak = scar_dev_sanitize(d_alpha_r[k]);
+            if (ak == 0.0f) continue;
+            float bk = scar_unpack_ternary_elem(b_r, (size_t)k);
+            if (bk == 0.0f) continue;
+            float av = scar_unpack_ternary_elem(d_a_tern_2bit + (size_t)k * (size_t)i_q, (size_t)col);
+            res_def -= (double)ak * (double)bk * (double)av;
+        }
+        float av_t = scar_unpack_ternary_elem(a_target, (size_t)col);
+        row_dot += res_def * (double)av_t;
+    }
+
+    row_dot = scar_warp_reduce_sum_f64(row_dot);
+    if (lane == 0) sd2[warp] = row_dot;
+    __syncthreads();
+    if (tid == 0) {
+        d_bproj_col_out[go] = scar_dev_clamp_f64_to_f32(sd2[0] + sd2[1]);
+    }
+}
+
+/* Quantize column B[:, r_target] across all O rows and commit LS rank scale alpha_r[r_target]! */
+__global__ void scar_atls_rank_quant_b_and_alpha_kernel(
+    const float* __restrict__ d_bproj_col,      /* [O] */
+    const uint8_t* __restrict__ d_a_row_2bit,   /* [(I+3)/4] */
+    uint8_t* __restrict__ d_b_tern_2bit,        /* [O, (r_s+3)/4] updated at slot r_target */
+    float* __restrict__ d_alpha_r,              /* [r_s] */
+    int O,
+    int I,
+    int r_s,
+    int r_target
+) {
+    if (blockIdx.x != 0 || O <= 0 || I <= 0 || r_target < 0 || r_target >= r_s) return;
+    int tid = (int)threadIdx.x; /* 256 threads */
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    __shared__ double sd_a[8];
+    __shared__ double sd_b[8];
+    __shared__ float s_th_b;
+    __shared__ double s_na2;
+
+    double loc_sq_b = 0.0;
+    for (int o = tid; o < O; o += 256) {
+        double v = (double)scar_dev_sanitize(d_bproj_col[o]);
+        loc_sq_b += v * v;
+    }
+    double loc_na2 = 0.0;
+    for (int c = tid; c < I; c += 256) {
+        float av = scar_unpack_ternary_elem(d_a_row_2bit, (size_t)c);
+        loc_na2 += (double)av * (double)av;
+    }
+    loc_sq_b = scar_warp_reduce_sum_f64(loc_sq_b);
+    loc_na2  = scar_warp_reduce_sum_f64(loc_na2);
+    if (lane == 0) {
+        sd_a[warp] = loc_sq_b;
+        sd_b[warp] = loc_na2;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        double tot_sq_b = 0.0, tot_na2 = 0.0;
+        for (int w = 0; w < 8; ++w) {
+            tot_sq_b += sd_a[w];
+            tot_na2  += sd_b[w];
+        }
+        s_th_b = 0.68f * sqrtf(scar_dev_clamp_f64_to_f32(tot_sq_b / (double)O));
+        s_na2  = tot_na2;
+    }
+    __syncthreads();
+
+    float th_b = s_th_b;
+    int r_q = (r_s + 3) >> 2;
+    int q_idx = r_target >> 2;
+    int sub_idx = r_target & 3;
+    int base_r = q_idx << 2;
+
+    double loc_num = 0.0;
+    double loc_cnt = 0.0;
+    for (int o = tid; o < O; o += 256) {
+        float pv = scar_dev_sanitize(d_bproj_col[o]);
+        int8_t b_new = scar_quantize_ternary_elem(pv, th_b);
+        uint8_t* b_row = d_b_tern_2bit + (size_t)o * (size_t)r_q;
+        int8_t t_q[4];
+        #pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            int rk = base_r + j;
+            if (rk >= r_s) {
+                t_q[j] = 0;
+            } else if (j == sub_idx) {
+                t_q[j] = b_new;
+            } else {
+                float bv = scar_unpack_ternary_elem(b_row, (size_t)rk);
+                t_q[j] = (int8_t)((bv > 0.5f) ? 1 : ((bv < -0.5f) ? -1 : 0));
+            }
+        }
+        b_row[q_idx] = scar_pack_ternary4(t_q[0], t_q[1], t_q[2], t_q[3]);
+        if (b_new != 0) {
+            loc_num += (double)b_new * (double)pv;
+            loc_cnt += 1.0;
+        }
+    }
+    loc_num = scar_warp_reduce_sum_f64(loc_num);
+    loc_cnt = scar_warp_reduce_sum_f64(loc_cnt);
+    if (lane == 0) {
+        sd_a[warp] = loc_num;
+        sd_b[warp] = loc_cnt;
+    }
+    __syncthreads();
+    if (tid == 0) {
+        double tot_num = 0.0, tot_cnt = 0.0;
+        for (int w = 0; w < 8; ++w) {
+            tot_num += sd_a[w];
+            tot_cnt += sd_b[w];
+        }
+        double den_r = tot_cnt * s_na2;
+        d_alpha_r[r_target] = (den_r > 1e-12) ? scar_dev_clamp_f64_to_f32(tot_num / den_r) : 0.0f;
+    }
+}
+
+/* Accumulate shared scalar gamma_scar LS numerator & denominator over tile [r0 .. r0+c_rows) */
+__global__ void scar_atls_accum_gamma_ls_kernel(
+    const float* __restrict__ d_tile_w_tot,     /* [c_rows, I] */
+    const uint8_t* __restrict__ d_codes_u8,     /* [O, I/8] */
+    const uint8_t* __restrict__ d_a_tern_2bit,  /* [r_s, (I+3)/4] */
+    const uint8_t* __restrict__ d_b_tern_2bit,  /* [O, (r_s+3)/4] */
+    const float* __restrict__ d_signs,          /* [I] */
     float* __restrict__ d_num_den_accum,        /* [2] {num, den} */
     int O,
     int I,
@@ -3643,12 +3768,8 @@ __global__ void scar_atls_fit_b_and_corr_kernel(
     int warp = tid >> 5;
     int lane = tid & 31;
     __shared__ float smem64[64];
-    __shared__ float s_bproj[64];
-    __shared__ float s_red[2];
     __shared__ double sd2[2];
 
-    float tau = d_tau_gamma ? scar_dev_sanitize(d_tau_gamma[0]) : 1.0f;
-    float tau_sgn = (tau < 0.0f) ? -1.0f : 1.0f;
     float sqrt_i = sqrtf((float)I);
     float inv_sqrt_i = 1.0f / sqrt_i;
     int n_blk64 = I >> 6;
@@ -3656,154 +3777,37 @@ __global__ void scar_atls_fit_b_and_corr_kernel(
     int i_q = (I + 3) >> 2;
     int r_q = (r_s + 3) >> 2;
     const float* w_tot_row = d_tile_w_tot + (size_t)rr * (size_t)I;
-    uint8_t* b_dst = d_b_tern_2bit + (size_t)go * (size_t)r_q;
+    const uint8_t* b_dst = d_b_tern_2bit + (size_t)go * (size_t)r_q;
 
-    if (r_s <= 64) {
-        if (tid < r_s) s_bproj[tid] = 0.0f;
-        __syncthreads();
-
-        for (int b64 = 0; b64 < n_blk64; ++b64) {
-            int col = (b64 << 6) + tid;
-            uint8_t code = d_codes_u8[(size_t)go * (size_t)i_bytes + (size_t)(col >> 3)];
-            float sgn = d_signs ? d_signs[col] : scar_rademacher_sign(0ULL, col & 63);
-            float w_tot_rot = scar_dev_fwht64_2stage_smem(w_tot_row[col], sgn, tid, smem64, 0) * sqrt_i;
-            float res = (w_tot_rot - c_lut_e8[code][col & 7]) * inv_sqrt_i;
-
-            for (int r = 0; r < r_s; ++r) {
-                float av = scar_unpack_ternary_elem(d_a_tern_2bit + (size_t)r * (size_t)i_q, (size_t)col);
-                float p = scar_warp_reduce_sum(res * av);
-                if (lane == 0) s_red[warp] = p;
-                __syncthreads();
-                if (tid == 0) s_bproj[r] += (s_red[0] + s_red[1]) * tau_sgn;
-                __syncthreads();
-            }
-        }
-
-        if (tid == 0) {
-            float sq = 0.0f;
-            for (int r = 0; r < r_s; ++r) sq += s_bproj[r] * s_bproj[r];
-            float rms = sqrtf(sq / (float)r_s);
-            float th = 0.68f * rms;
-            for (int q = 0; q < r_q; ++q) {
-                int base = q << 2;
-                int8_t t0 = (base + 0 < r_s) ? scar_quantize_ternary_elem(s_bproj[base + 0], th) : 0;
-                int8_t t1 = (base + 1 < r_s) ? scar_quantize_ternary_elem(s_bproj[base + 1], th) : 0;
-                int8_t t2 = (base + 2 < r_s) ? scar_quantize_ternary_elem(s_bproj[base + 2], th) : 0;
-                int8_t t3 = (base + 3 < r_s) ? scar_quantize_ternary_elem(s_bproj[base + 3], th) : 0;
-                b_dst[q] = scar_pack_ternary4(t0, t1, t2, t3);
-                if (base + 0 < r_s) s_bproj[base + 0] = (float)t0;
-                if (base + 1 < r_s) s_bproj[base + 1] = (float)t1;
-                if (base + 2 < r_s) s_bproj[base + 2] = (float)t2;
-                if (base + 3 < r_s) s_bproj[base + 3] = (float)t3;
-            }
-        }
-        __syncthreads();
-    } else {
-        /* 2-pass 64-chunked ATLS fit for arbitrary r_s > 64 without SMEM limits */
-        __shared__ float s_th;
-        double tot_sq = 0.0;
-        for (int r0_s = 0; r0_s < r_s; r0_s += 64) {
-            int r_chunk = (r0_s + 64 <= r_s) ? 64 : (r_s - r0_s);
-            if (tid < r_chunk) s_bproj[tid] = 0.0f;
-            __syncthreads();
-            for (int b64 = 0; b64 < n_blk64; ++b64) {
-                int col = (b64 << 6) + tid;
-                uint8_t code = d_codes_u8[(size_t)go * (size_t)i_bytes + (size_t)(col >> 3)];
-                float sgn = d_signs ? d_signs[col] : scar_rademacher_sign(0ULL, col & 63);
-                float w_tot_rot = scar_dev_fwht64_2stage_smem(w_tot_row[col], sgn, tid, smem64, 0) * sqrt_i;
-                float res = (w_tot_rot - c_lut_e8[code][col & 7]) * inv_sqrt_i;
-                for (int rc = 0; rc < r_chunk; ++rc) {
-                    int r = r0_s + rc;
-                    float av = scar_unpack_ternary_elem(d_a_tern_2bit + (size_t)r * (size_t)i_q, (size_t)col);
-                    float p = scar_warp_reduce_sum(res * av);
-                    if (lane == 0) s_red[warp] = p;
-                    __syncthreads();
-                    if (tid == 0) s_bproj[rc] += (s_red[0] + s_red[1]) * tau_sgn;
-                    __syncthreads();
-                }
-            }
-            if (tid == 0) {
-                for (int rc = 0; rc < r_chunk; ++rc) tot_sq += (double)s_bproj[rc] * (double)s_bproj[rc];
-            }
-            __syncthreads();
-        }
-        if (tid == 0) {
-            float rms = sqrtf((float)(tot_sq / (double)r_s));
-            s_th = 0.68f * rms;
-        }
-        __syncthreads();
-        float th = s_th;
-
-        for (int r0_s = 0; r0_s < r_s; r0_s += 64) {
-            int r_chunk = (r0_s + 64 <= r_s) ? 64 : (r_s - r0_s);
-            if (tid < r_chunk) s_bproj[tid] = 0.0f;
-            __syncthreads();
-            for (int b64 = 0; b64 < n_blk64; ++b64) {
-                int col = (b64 << 6) + tid;
-                uint8_t code = d_codes_u8[(size_t)go * (size_t)i_bytes + (size_t)(col >> 3)];
-                float sgn = d_signs ? d_signs[col] : scar_rademacher_sign(0ULL, col & 63);
-                float w_tot_rot = scar_dev_fwht64_2stage_smem(w_tot_row[col], sgn, tid, smem64, 0) * sqrt_i;
-                float res = (w_tot_rot - c_lut_e8[code][col & 7]) * inv_sqrt_i;
-                for (int rc = 0; rc < r_chunk; ++rc) {
-                    int r = r0_s + rc;
-                    float av = scar_unpack_ternary_elem(d_a_tern_2bit + (size_t)r * (size_t)i_q, (size_t)col);
-                    float p = scar_warp_reduce_sum(res * av);
-                    if (lane == 0) s_red[warp] = p;
-                    __syncthreads();
-                    if (tid == 0) s_bproj[rc] += (s_red[0] + s_red[1]) * tau_sgn;
-                    __syncthreads();
-                }
-            }
-            if (tid == 0) {
-                int q0 = r0_s >> 2;
-                int q_cnt = (r_chunk + 3) >> 2;
-                for (int q = 0; q < q_cnt; ++q) {
-                    int base = q << 2;
-                    int8_t t0 = (base + 0 < r_chunk) ? scar_quantize_ternary_elem(s_bproj[base + 0], th) : 0;
-                    int8_t t1 = (base + 1 < r_chunk) ? scar_quantize_ternary_elem(s_bproj[base + 1], th) : 0;
-                    int8_t t2 = (base + 2 < r_chunk) ? scar_quantize_ternary_elem(s_bproj[base + 2], th) : 0;
-                    int8_t t3 = (base + 3 < r_chunk) ? scar_quantize_ternary_elem(s_bproj[base + 3], th) : 0;
-                    b_dst[q0 + q] = scar_pack_ternary4(t0, t1, t2, t3);
-                }
-            }
-            __syncthreads();
-        }
-    }
-
-    /* Compute row contribution to num = sum(res_rot_u * (b @ a)) and den = ||b @ a||_F^2 */
     double row_num = 0.0;
     double row_den = 0.0;
+    #pragma unroll 1
     for (int b64 = 0; b64 < n_blk64; ++b64) {
         int col = (b64 << 6) + tid;
         uint8_t code = d_codes_u8[(size_t)go * (size_t)i_bytes + (size_t)(col >> 3)];
         float sgn = d_signs ? d_signs[col] : scar_rademacher_sign(0ULL, col & 63);
-        float w_tot_rot = scar_dev_fwht64_2stage_smem(w_tot_row[col], sgn, tid, smem64, 0) * sqrt_i;
-        float res = (w_tot_rot - c_lut_e8[code][col & 7]) * inv_sqrt_i;
+        float w_in = scar_dev_clamp_finite(w_tot_row[col], -1.0e36f, 1.0e36f);
+        float w_tot_rot = scar_dev_fwht64_2stage_smem(w_in, sgn, tid, smem64, 0) * sqrt_i;
+        double res = ((double)w_tot_rot - (double)c_lut_e8[code][col & 7]) * (double)inv_sqrt_i;
 
-        float ba = 0.0f;
-        if (r_s <= 64) {
-            for (int r = 0; r < r_s; ++r) {
-                ba += s_bproj[r] * scar_unpack_ternary_elem(d_a_tern_2bit + (size_t)r * (size_t)i_q, (size_t)col);
-            }
-        } else {
-            for (int r = 0; r < r_s; ++r) {
-                ba += scar_unpack_ternary_elem(b_dst, (size_t)r) *
-                      scar_unpack_ternary_elem(d_a_tern_2bit + (size_t)r * (size_t)i_q, (size_t)col);
-            }
+        double ba = 0.0;
+        for (int r = 0; r < r_s; ++r) {
+            ba += (double)(scar_unpack_ternary_elem(b_dst, (size_t)r) *
+                           scar_unpack_ternary_elem(d_a_tern_2bit + (size_t)r * (size_t)i_q, (size_t)col));
         }
-        row_num += (double)res * (double)ba;
-        row_den += (double)ba * (double)ba;
+        row_num += res * ba;
+        row_den += ba * ba;
     }
     row_num = scar_warp_reduce_sum_f64(row_num);
     if (lane == 0) sd2[warp] = row_num;
     __syncthreads();
-    if (tid == 0) atomicAdd(&d_num_den_accum[0], (float)(sd2[0] + sd2[1]));
+    if (tid == 0) atomicAdd(&d_num_den_accum[0], scar_dev_clamp_f64_to_f32(sd2[0] + sd2[1]));
     __syncthreads();
 
     row_den = scar_warp_reduce_sum_f64(row_den);
     if (lane == 0) sd2[warp] = row_den;
     __syncthreads();
-    if (tid == 0) atomicAdd(&d_num_den_accum[1], (float)(sd2[0] + sd2[1]));
+    if (tid == 0) atomicAdd(&d_num_den_accum[1], scar_dev_clamp_f64_to_f32(sd2[0] + sd2[1]));
 }
 
 __global__ void scar_atls_commit_gamma_kernel(
@@ -4000,6 +4004,9 @@ __global__ void scar_atls_wake_zero_b_rows_kernel(
             int8_t t3 = (base + 3 < r_s) ? (int8_t)scar_rademacher_sign(0xA17EULL + (uint64_t)(base + 3), go) : 0;
             b_row[q] = scar_pack_ternary4(t0, t1, t2, t3);
         }
+    } else if ((r_s & 3) != 0) {
+        uint8_t keep = (uint8_t)((1u << (2u * (uint32_t)(r_s & 3))) - 1u);
+        b_row[r_q - 1] &= keep;
     }
 }
 
@@ -4024,13 +4031,15 @@ static int scar_run_atls_pass_internal(
     cudaStream_t stream
 ) {
     if (!accum || O <= 0 || I <= 0) return 0;
-    if ((uint32_t)I > accum->max_in_features) return -2;
+    if ((I & 63) != 0 || (uint32_t)I > accum->max_in_features) return -2;
 
     int rc = 0;
     cudaError_t ce = cudaSuccess;
     uint8_t* d_codes_orig = nullptr;
     uint8_t* d_a_orig = nullptr;
     uint8_t* d_b_orig = nullptr;
+    float*   d_bproj_col = nullptr;
+    float*   d_alpha_r = nullptr;
     const float* d_tau_gamma_orig = (d_tau_gamma != nullptr) ? (accum->d_scalars + 6) : nullptr;
 
     int tile_rows = (int)accum->tile_rows;
@@ -4057,6 +4066,10 @@ static int scar_run_atls_pass_internal(
         if (ce != cudaSuccess) { rc = -((int)ce); goto cleanup; }
         ce = scar_e8_malloc_async((void**)&d_b_orig, b_bytes, stream);
         if (ce != cudaSuccess) { rc = -((int)ce); goto cleanup; }
+        ce = scar_e8_malloc_async((void**)&d_bproj_col, (size_t)O * sizeof(float), stream);
+        if (ce != cudaSuccess) { rc = -((int)ce); goto cleanup; }
+        ce = scar_e8_malloc_async((void**)&d_alpha_r, (size_t)eff_rs * sizeof(float), stream);
+        if (ce != cudaSuccess) { rc = -((int)ce); goto cleanup; }
         ce = cudaMemcpyAsync(d_a_orig, d_a_tern_2bit, a_bytes, cudaMemcpyDeviceToDevice, stream);
         if (ce != cudaSuccess) { rc = -((int)ce); goto cleanup; }
         ce = cudaMemcpyAsync(d_b_orig, d_b_tern_2bit, b_bytes, cudaMemcpyDeviceToDevice, stream);
@@ -4074,9 +4087,13 @@ static int scar_run_atls_pass_internal(
         const uint8_t* codes_for_recon = (d_codes_orig != nullptr) ? d_codes_orig : d_codes_u8;
 
         if (eff_rs > 0) {
+            ce = cudaMemsetAsync(d_alpha_r, 0, (size_t)eff_rs * sizeof(float), stream);
+            if (ce != cudaSuccess) { rc = -((int)ce); goto cleanup; }
+
             for (int it = 0; it < n_atls; ++it) {
-                if (eff_rs <= tile_rows) {
-                    ce = cudaMemsetAsync(accum->d_tile_look, 0, (size_t)eff_rs * (size_t)I * sizeof(float), stream);
+                for (int r_target = 0; r_target < eff_rs; ++r_target) {
+                    /* 1. Fit A[r_target, :] on deflated rotated residual R^{(-r_target)} */
+                    ce = cudaMemsetAsync(accum->d_tile_look, 0, (size_t)I * sizeof(float), stream);
                     if (ce != cudaSuccess) { rc = -((int)ce); goto cleanup; }
                     for (int r0 = 0; r0 < O; r0 += tile_rows) {
                         int c_rows = (r0 + tile_rows <= O) ? tile_rows : (O - r0);
@@ -4085,51 +4102,51 @@ static int scar_run_atls_pass_internal(
                             d_bp_f16, d_ap_f16, d_signs_in, d_tau_gamma_orig,
                             accum->d_tile_w, O, I, eff_rs, r_fast, r0, c_rows, 0
                         );
-                        scar_atls_accum_aproj_kernel<<<c_rows, 64, 0, stream>>>(
-                            accum->d_tile_w, d_codes_u8, d_b_tern_2bit, d_signs_in,
-                            accum->d_tile_look, O, I, eff_rs, r0, c_rows, 0, eff_rs
+                        scar_atls_rank_accum_aproj_kernel<<<c_rows, 64, 0, stream>>>(
+                            accum->d_tile_w, d_codes_u8, d_a_tern_2bit, d_b_tern_2bit,
+                            d_alpha_r, d_signs_in, accum->d_tile_look,
+                            O, I, eff_rs, r_target, r0, c_rows
                         );
                     }
-                    scar_atls_quantize_2bit_rows_kernel<<<eff_rs, 64, 0, stream>>>(
-                        accum->d_tile_look, d_a_tern_2bit, eff_rs, I
+                    scar_atls_quantize_or_wake_a_row_kernel<<<1u, 64u, 0, stream>>>(
+                        accum->d_tile_look, d_a_tern_2bit + (size_t)r_target * i_q, I, r_target
                     );
-                } else {
-                    for (int r0_s = 0; r0_s < eff_rs; r0_s += tile_rows) {
-                        int r_chunk = (r0_s + tile_rows <= eff_rs) ? tile_rows : (eff_rs - r0_s);
-                        ce = cudaMemsetAsync(accum->d_tile_look, 0, (size_t)r_chunk * (size_t)I * sizeof(float), stream);
-                        if (ce != cudaSuccess) { rc = -((int)ce); goto cleanup; }
-                        for (int r0 = 0; r0 < O; r0 += tile_rows) {
-                            int c_rows = (r0 + tile_rows <= O) ? tile_rows : (O - r0);
-                            scar_uvv_reconstruct_tile_w_kernel<<<c_rows, 64, 0, stream>>>(
-                                codes_for_recon, d_vor, vernier_bits, d_a_orig, d_b_orig,
-                                d_bp_f16, d_ap_f16, d_signs_in, d_tau_gamma_orig,
-                                accum->d_tile_w, O, I, eff_rs, r_fast, r0, c_rows, 0
-                            );
-                            scar_atls_accum_aproj_kernel<<<c_rows, 64, 0, stream>>>(
-                                accum->d_tile_w, d_codes_u8, d_b_tern_2bit, d_signs_in,
-                                accum->d_tile_look, O, I, eff_rs, r0, c_rows, r0_s, r_chunk
-                            );
-                        }
-                        scar_atls_quantize_2bit_rows_kernel<<<r_chunk, 64, 0, stream>>>(
-                            accum->d_tile_look, d_a_tern_2bit + (size_t)r0_s * i_q, r_chunk, I
-                        );
-                    }
-                }
 
-                ce = cudaMemsetAsync(accum->d_scalars, 0, 4 * sizeof(float), stream);
-                if (ce != cudaSuccess) { rc = -((int)ce); goto cleanup; }
-                for (int r0 = 0; r0 < O; r0 += tile_rows) {
-                    int c_rows = (r0 + tile_rows <= O) ? tile_rows : (O - r0);
-                    scar_uvv_reconstruct_tile_w_kernel<<<c_rows, 64, 0, stream>>>(
-                        codes_for_recon, d_vor, vernier_bits, d_a_orig, d_b_orig,
-                        d_bp_f16, d_ap_f16, d_signs_in, d_tau_gamma_orig,
-                        accum->d_tile_w, O, I, eff_rs, r_fast, r0, c_rows, 0
-                    );
-                    scar_atls_fit_b_and_corr_kernel<<<c_rows, 64, 0, stream>>>(
-                        accum->d_tile_w, d_codes_u8, d_a_tern_2bit, d_b_tern_2bit,
-                        d_signs_in, d_tau_gamma, accum->d_scalars, O, I, eff_rs, r0, c_rows
+                    /* 2. Fit B[:, r_target] on R^{(-r_target)} @ A[r_target, :]^T and update d_alpha_r[r_target] */
+                    for (int r0 = 0; r0 < O; r0 += tile_rows) {
+                        int c_rows = (r0 + tile_rows <= O) ? tile_rows : (O - r0);
+                        scar_uvv_reconstruct_tile_w_kernel<<<c_rows, 64, 0, stream>>>(
+                            codes_for_recon, d_vor, vernier_bits, d_a_orig, d_b_orig,
+                            d_bp_f16, d_ap_f16, d_signs_in, d_tau_gamma_orig,
+                            accum->d_tile_w, O, I, eff_rs, r_fast, r0, c_rows, 0
+                        );
+                        scar_atls_rank_bproj_tile_kernel<<<c_rows, 64, 0, stream>>>(
+                            accum->d_tile_w, d_codes_u8, d_a_tern_2bit, d_b_tern_2bit,
+                            d_alpha_r, d_signs_in, d_bproj_col,
+                            O, I, eff_rs, r_target, r0, c_rows
+                        );
+                    }
+                    scar_atls_rank_quant_b_and_alpha_kernel<<<1u, 256u, 0, stream>>>(
+                        d_bproj_col, d_a_tern_2bit + (size_t)r_target * i_q,
+                        d_b_tern_2bit, d_alpha_r, O, I, eff_rs, r_target
                     );
                 }
+            }
+
+            /* 3. Fit shared scalar gamma_scar on total Rank-r_s ternary residual B @ A */
+            ce = cudaMemsetAsync(accum->d_scalars, 0, 4 * sizeof(float), stream);
+            if (ce != cudaSuccess) { rc = -((int)ce); goto cleanup; }
+            for (int r0 = 0; r0 < O; r0 += tile_rows) {
+                int c_rows = (r0 + tile_rows <= O) ? tile_rows : (O - r0);
+                scar_uvv_reconstruct_tile_w_kernel<<<c_rows, 64, 0, stream>>>(
+                    codes_for_recon, d_vor, vernier_bits, d_a_orig, d_b_orig,
+                    d_bp_f16, d_ap_f16, d_signs_in, d_tau_gamma_orig,
+                    accum->d_tile_w, O, I, eff_rs, r_fast, r0, c_rows, 0
+                );
+                scar_atls_accum_gamma_ls_kernel<<<c_rows, 64, 0, stream>>>(
+                    accum->d_tile_w, d_codes_u8, d_a_tern_2bit, d_b_tern_2bit,
+                    d_signs_in, accum->d_scalars, O, I, eff_rs, r0, c_rows
+                );
             }
         }
 
@@ -4184,6 +4201,14 @@ cleanup:
     }
     if (d_b_orig) {
         cudaError_t fe = scar_e8_free_async(d_b_orig, stream);
+        if (rc == 0 && fe != cudaSuccess) rc = -((int)fe);
+    }
+    if (d_bproj_col) {
+        cudaError_t fe = scar_e8_free_async(d_bproj_col, stream);
+        if (rc == 0 && fe != cudaSuccess) rc = -((int)fe);
+    }
+    if (d_alpha_r) {
+        cudaError_t fe = scar_e8_free_async(d_alpha_r, stream);
         if (rc == 0 && fe != cudaSuccess) rc = -((int)fe);
     }
     return rc;
@@ -4316,12 +4341,12 @@ int cuda_uvv_step_local_tiled(
             d_codes_u8, d_vor, d_bp_f16, d_ap_f16, d_signs_in,
             d_e8_flips_counter, vernier_bits, O, I, r_fast, r0, c_rows,
             step_count, fast_blend, d_active_rows,
-            d_mom_q, d_mom_sc_f16, d_free_tile
+            d_mom_q, d_mom_sc_f16, d_free_tile, lr
         );
     }
 
     int has_tern = (r_s > 0 && d_a_tern_2bit && d_b_tern_2bit) ? 1 : 0;
-    int do_step_tern = has_tern && (vernier_bits == 0u);
+    int do_step_tern = has_tern;
     int has_gam_grad = 0;
     if (do_step_tern) {
         has_gam_grad = 1;
@@ -4402,12 +4427,6 @@ int cuda_uvv_step_local_tiled(
             if (gb_buf_async) scar_e8_free_async(gb_buf_async, stream);
         }
         if (d_a_snap_async) scar_e8_free_async(d_a_snap_async, stream);
-    } else if (has_tern && !do_heal_atls) {
-        has_gam_grad = 1;
-        scar_uvv_gamma_grad_kernel<<<N, 64, 0, stream>>>(
-            d_x, d_dy, d_a_tern_2bit, d_b_tern_2bit, d_signs_in, accum->d_scalars + 1,
-            N, O, I, r_s, d_active_rows, dy_already_scaled
-        );
     }
 
     if (d_tau_gamma != nullptr) {
@@ -4421,7 +4440,7 @@ int cuda_uvv_step_local_tiled(
         rc = scar_run_atls_pass_internal(
             accum, d_codes_u8, d_vor, vernier_bits, d_a_tern_2bit, d_b_tern_2bit,
             d_bp_f16, d_ap_f16, d_signs_in, d_tau_gamma, d_e8_flips_counter,
-            O, I, r_s, r_fast, 2, 0, stream
+            O, I, r_s, r_fast, 1, 0, stream
         );
         if (rc != 0) return rc;
     }
@@ -4726,7 +4745,7 @@ int cuda_uvv_flush_and_heal_crystal_only(
 ) {
     (void)d_row_act_ema_f16;
     if (!accum || O <= 0 || I <= 0) return 0;
-    if ((uint32_t)I > accum->max_in_features) return -2;
+    if ((I & 63) != 0 || (uint32_t)I > accum->max_in_features) return -2;
     int rc = scar_cuda_ensure_e8_lut_initialized_on_stream(stream);
     if (rc != 0) return rc;
 
@@ -4783,7 +4802,10 @@ __global__ void scar_uvv_switch_gear_kernel(
     uint64_t step_seed,
     uint8_t* __restrict__ d_codes_u8 = nullptr,
     const float* __restrict__ d_signs_in = nullptr,
-    uint32_t* __restrict__ d_flips_counter = nullptr
+    uint32_t* __restrict__ d_flips_counter = nullptr,
+    const __half* __restrict__ d_old_bp_f16 = nullptr,
+    const __half* __restrict__ d_old_ap_f16 = nullptr,
+    int old_rfast = 0
 ) {
     (void)step_seed;
     int go = (int)blockIdx.x;
@@ -4801,22 +4823,35 @@ __global__ void scar_uvv_switch_gear_kernel(
 
     float new_del = (new_bits == 4u) ? SCAR_VORONOI_DELTA_4BIT : SCAR_VORONOI_DELTA_8BIT;
     int v_lo = (new_bits == 4u) ? -8 : -128;
-    int v_hi = (new_bits == 4u) ?  7 :  127;
+    int v_hi = (new_bits == 4u) ?  7 : ((d_codes_u8 == nullptr) ? 112 : 127);
     int m_lo = (new_bits == 4u) ? -8 : -127;
     int m_hi = (new_bits == 4u) ?  7 :  127;
     int n_blk = I >> 6;
     int i_bytes = I >> 3;
-    float inv_sqrt_i = 1.0f / sqrtf((float)I);
+    float sqrt_i = sqrtf((float)I);
+    float inv_sqrt_i = 1.0f / sqrt_i;
+    const __half* bp_row = (old_rfast > 0 && d_old_bp_f16 != nullptr && d_old_ap_f16 != nullptr)
+                               ? (d_old_bp_f16 + (size_t)go * (size_t)old_rfast)
+                               : nullptr;
     uint32_t row_flips = 0u;
 
+    #pragma unroll 1
     for (int b = 0; b < n_blk; ++b) {
         int col = (b << 6) + tid;
         float r_rot = scar_dev_decode_vernier_elem(d_old_vor, old_bits, (size_t)go, col, I);
+        if (bp_row != nullptr) {
+            double f_add = 0.0;
+            for (int rf = 0; rf < old_rfast; ++rf) {
+                f_add += (double)scar_dev_sanitize(__half2float(bp_row[rf])) *
+                         (double)scar_dev_sanitize(__half2float(d_old_ap_f16[(size_t)rf * (size_t)I + (size_t)col]));
+            }
+            r_rot = scar_dev_clamp_f64_to_f32((double)r_rot + f_add * (double)sqrt_i);
+        }
         float rem_std = 0.0f;
 
         if (new_bits == 0u) {
-            /* Snap old_vor into Gosset E8 crystal if transitioning {4,8} -> 0 and carry sub-Voronoi residual! */
-            if (old_bits != 0u && d_codes_u8 != nullptr) {
+            /* Snap old_vor into Gosset E8 crystal if d_codes_u8 != nullptr; otherwise pure-phase carry into L8 momentum! */
+            if ((old_bits != 0u || bp_row != nullptr) && d_codes_u8 != nullptr) {
                 uint8_t old_c = d_codes_u8[(size_t)go * (size_t)i_bytes + (size_t)(col >> 3)];
                 float w_target = c_lut_e8[old_c][col & 7] + r_rot;
                 s_wrot[tid] = w_target;
@@ -4833,6 +4868,9 @@ __global__ void scar_uvv_switch_gear_kernel(
                 uint8_t nc = s_new_c[tid >> 3];
                 float sgn = d_signs_in ? d_signs_in[col] : scar_rademacher_sign(0ULL, col & 63);
                 rem_std = scar_dev_fwht64_2stage_smem((w_target - c_lut_e8[nc][col & 7]) * inv_sqrt_i, sgn, tid, smem64, 1);
+            } else if (old_bits != 0u || bp_row != nullptr) {
+                float sgn = d_signs_in ? d_signs_in[col] : scar_rademacher_sign(0ULL, col & 63);
+                rem_std = scar_dev_fwht64_2stage_smem(r_rot * inv_sqrt_i, sgn, tid, smem64, 1);
             }
             s_vor64[tid] = 0;
         } else if (old_bits > new_bits && new_bits == 4u && d_codes_u8 != nullptr) {
@@ -4897,8 +4935,9 @@ __global__ void scar_uvv_switch_gear_kernel(
                 m_val = (float)mq[col] * sc_o;
             }
         }
-        if (old_bits != 0u && new_bits == 0u) {
-            m_val = scar_dev_clamp_finite(rem_std - 0.10f * m_val, -2.0f, 2.0f);
+        if ((old_bits != 0u || bp_row != nullptr) && new_bits == 0u) {
+            float carry_m = (old_bits == 0u) ? m_val : (-0.10f * m_val);
+            m_val = scar_dev_clamp_finite(rem_std + carry_m, -2.0f, 2.0f);
         } else if (old_bits == 0u && new_bits != 0u) {
             m_val = -m_val;
         }
@@ -4909,7 +4948,7 @@ __global__ void scar_uvv_switch_gear_kernel(
         float bmax = fmaxf(s_amax[0], s_amax[1]);
         float q_div = (new_bits == 4u) ? 7.0f : 127.0f;
         float sc_n = (bmax > 1e-12f) ? fminf(bmax / q_div, 65504.0f) : 0.0f;
-        if (tid == 0) {
+        if (tid == 0 && d_new_mom_sc != nullptr) {
             d_new_mom_sc[(size_t)go * (size_t)n_blk + (size_t)b] = __float2half(sc_n);
         }
         int q_m = (sc_n > 0.0f) ? scar_dev_quant_clamped_rn(m_val / sc_n, m_lo, m_hi) : 0;
@@ -4922,14 +4961,18 @@ __global__ void scar_uvv_switch_gear_kernel(
                     ((uint8_t*)d_new_vor)[(size_t)go * (size_t)(I >> 1) + (size_t)(b << 5) + (size_t)tid] =
                         scar_pack_s4_pair(s_vor64[2 * tid], s_vor64[2 * tid + 1]);
                 }
-                ((uint8_t*)d_new_mom_q)[(size_t)go * (size_t)(I >> 1) + (size_t)(b << 5) + (size_t)tid] =
-                    scar_pack_s4_pair(s_mom64[2 * tid], s_mom64[2 * tid + 1]);
+                if (d_new_mom_q) {
+                    ((uint8_t*)d_new_mom_q)[(size_t)go * (size_t)(I >> 1) + (size_t)(b << 5) + (size_t)tid] =
+                        scar_pack_s4_pair(s_mom64[2 * tid], s_mom64[2 * tid + 1]);
+                }
             }
         } else {
             if (new_bits == 8u && d_new_vor) {
                 ((int8_t*)d_new_vor)[(size_t)go * (size_t)I + (size_t)(b << 6) + (size_t)tid] = s_vor64[tid];
             }
-            ((int8_t*)d_new_mom_q)[(size_t)go * (size_t)I + (size_t)(b << 6) + (size_t)tid] = s_mom64[tid];
+            if (d_new_mom_q) {
+                ((int8_t*)d_new_mom_q)[(size_t)go * (size_t)I + (size_t)(b << 6) + (size_t)tid] = s_mom64[tid];
+            }
         }
         __syncthreads();
     }
@@ -4959,15 +5002,24 @@ int cuda_uvv_switch_gear_buffers(
     cudaStream_t stream,
     uint8_t* d_codes_u8,
     const float* d_signs_in,
-    uint32_t* d_e8_flips_counter
+    uint32_t* d_e8_flips_counter,
+    const __half* d_old_bp_f16,
+    const __half* d_old_ap_f16,
+    int old_rfast
 ) {
     if (O <= 0 || I <= 0) return 0;
+    if ((I & 63) != 0 ||
+        (old_bits != 0u && old_bits != 4u && old_bits != 8u) ||
+        (new_bits != 0u && new_bits != 4u && new_bits != 8u)) {
+        return -2;
+    }
     int rc = scar_cuda_ensure_e8_lut_initialized_on_stream(stream);
     if (rc != 0) return rc;
     scar_uvv_switch_gear_kernel<<<O, 64, 0, stream>>>(
         d_old_vor, old_bits, d_new_vor,
         d_old_mom_q, d_old_mom_sc, d_new_mom_q, d_new_mom_sc,
-        new_bits, O, I, step_seed, d_codes_u8, d_signs_in, d_e8_flips_counter
+        new_bits, O, I, step_seed, d_codes_u8, d_signs_in, d_e8_flips_counter,
+        d_old_bp_f16, d_old_ap_f16, old_rfast
     );
     SCAR_CUDA_CHECK(cudaGetLastError());
     return 0;

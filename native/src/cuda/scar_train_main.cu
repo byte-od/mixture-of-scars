@@ -99,6 +99,8 @@ static void scar_print_usage(const char* prog) {
     printf("  --batch-size|--batch <u>  Batch size B (default: 4; 32 in --auto-grow on CUDA 80GB)\n");
     printf("  --lr-e8 <float>           Gosset E8 + 2-bit ternary learning rate (default: 0.025)\n");
     printf("  --lr-pole <float>         Riemannian Muon unit-sphere pole learning rate (default: 0.020)\n");
+    printf("  --cosine-lr               Smooth deterministic cosine cooling of lr-e8, lr-pole & Noble-8 QMC dither\n");
+    printf("  --lr-min-scale <float>    Minimum cosine lr ratio in [0.0, 1.0] (default: 0.10)\n");
     printf("  --log-every <uint>        Explicit telemetry flush interval (default: 10)\n");
     printf("  --gear-switch-step <int>  Step to shift UVV(4,0) -> UVV(8,16) + V1 (default: 25, -1 in --lean)\n");
     printf("  --shard <path>            Input .scarshard path (default: auto-synthesized UTF-8 shard)\n");
@@ -150,6 +152,8 @@ int main(int argc, char** argv) {
     float    lr_e8           = 0.025f;
     int      has_lrpole_ovr  = 0;
     float    lr_pole         = 0.020f;
+    int      cosine_lr       = 0;
+    float    lr_min_scale    = 0.10f;
     int      has_log_ovr     = 0;
     uint32_t log_every       = 10u;
     int      has_gear_ovr    = 0;
@@ -164,16 +168,18 @@ int main(int argc, char** argv) {
     const char* out_path     = default_out_path;
 
     auto parse_f32_nonneg = [](const char* flag, const char* s, float* out_v) -> bool {
-        if (!s || s[0] == '\0') {
+        if (!s || s[0] == '\0' || isspace((unsigned char)s[0])) {
             fprintf(stderr, "[scar_train] Invalid numeric value for '%s'.\n", flag);
             return false;
         }
+        errno = 0;
         char* endp = nullptr;
         float v = strtof(s, &endp);
-        if (endp == s || *endp != '\0' || !scar_isfinite_f32(v) || v < 0.0f) {
+        if ((errno == ERANGE && !scar_isfinite_f32(v)) || endp == s || *endp != '\0' || !scar_isfinite_f32(v) || v < 0.0f) {
             fprintf(stderr, "[scar_train] '%s' requires a finite non-negative float (got '%s').\n", flag, s);
             return false;
         }
+        if (v == 0.0f) v = 0.0f;
         *out_v = v;
         return true;
     };
@@ -292,6 +298,14 @@ int main(int argc, char** argv) {
         } else if (strcmp(argv[i], "--lr-pole") == 0 && i + 1 < argc) {
             if (!parse_f32_nonneg("--lr-pole", argv[++i], &lr_pole)) return 1;
             has_lrpole_ovr = 1;
+        } else if (strcmp(argv[i], "--cosine-lr") == 0) {
+            cosine_lr = 1;
+        } else if (strcmp(argv[i], "--lr-min-scale") == 0 && i + 1 < argc) {
+            if (!parse_f32_nonneg("--lr-min-scale", argv[++i], &lr_min_scale) || lr_min_scale > 1.0f) {
+                fprintf(stderr, "[scar_train] '--lr-min-scale' must be in [0.0, 1.0].\n");
+                return 1;
+            }
+            cosine_lr = 1;
         } else if (strcmp(argv[i], "--log-every") == 0 && i + 1 < argc) {
             if (!parse_u32_bounded("--log-every", argv[++i], 1u, UINT32_MAX, &log_every)) return 1;
             has_log_ovr = 1;
@@ -432,6 +446,8 @@ int main(int argc, char** argv) {
             ag.lr_pole_phase1 = lr_pole;
             ag.lr_pole_phase2 = 0.5f * lr_pole;
         }
+        ag.cosine_lr    = (uint32_t)cosine_lr;
+        ag.lr_min_scale = lr_min_scale;
 
         const uint32_t max_cyc_stel = (ag.target_cycles > 0u) ? ag.target_cycles : ((ag.lean_cycles >= 3u) ? (ag.lean_cycles + 2u) : 4u);
         const uint32_t max_exp_stel = (ag.target_mos_experts > 0u) ? ag.target_mos_experts : (ag.lean_experts * 4u);
@@ -618,9 +634,15 @@ int main(int argc, char** argv) {
         }
 
         /* Enqueue step asynchronously on GPU with sync_metrics_to_host = 0 (100% Zero-Sync!) */
+        float lr_scale = 1.0f;
+        if (cosine_lr && steps > 1u) {
+            float prog = (float)((double)step / (double)(steps - 1u));
+            lr_scale = lr_min_scale + (1.0f - lr_min_scale) * 0.5f * (1.0f + cosf(3.14159265358979323846f * prog));
+            lr_scale = fmaxf(0.0f, fminf(1.0f, lr_scale));
+        }
         int rc = scar_titan_cuda_train_step_no_grad(
             eng, &bus_state, h_batch[cur], h_ooc[cur],
-            batch_size, seq_len, lr_e8, lr_pole, do_heal, 0
+            batch_size, seq_len, lr_e8 * lr_scale, lr_pole * lr_scale, do_heal, 0
         );
         if (rc != 0) {
             fprintf(stderr, "[scar_train] Train step %u failed (rc=%d).\n", step, rc);

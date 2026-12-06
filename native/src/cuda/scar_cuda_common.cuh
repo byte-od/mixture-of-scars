@@ -156,7 +156,8 @@ SCAR_DEV float scar_dev_noble8_kronecker_dither(uint64_t step, int row, int col)
     double n = (double)s32 + (double)((int64_t)row * 131LL + (int64_t)(col >> 3) * 17LL);
     double v = n * alphas[col & 7];
     double frac = v - floor(v);
-    return (float)(frac - 0.5);
+    float d = (float)(frac - 0.5);
+    return fminf(fmaxf(d, -0.49999994f), 0.49999994f);
 }
 
 /* Biased signed 4-bit Vernier nibble in [-8 .. +7], 0x88 = (0, 0) */
@@ -308,7 +309,9 @@ int  cuda_uscar_route_e8_top_buckets(
     uint32_t num_buckets,
     uint32_t top_m,
     cudaStream_t stream = 0,
-    uint32_t row_stride_floats = 0u
+    uint32_t row_stride_floats = 0u,
+    const uint32_t* d_total_minted = nullptr,
+    const uint32_t* d_gate_nonzero = nullptr
 );
 int  scar_streaming_e8_accum_init(ScarStreamingE8Accum* acc, uint32_t max_in_features);
 void scar_streaming_e8_accum_free(ScarStreamingE8Accum* acc);
@@ -498,7 +501,10 @@ int cuda_uvv_switch_gear_buffers(
     cudaStream_t stream = 0,
     uint8_t* d_codes_u8 = nullptr,
     const float* d_signs_in = nullptr,
-    uint32_t* d_e8_flips_counter = nullptr
+    uint32_t* d_e8_flips_counter = nullptr,
+    const __half* d_old_bp_f16 = nullptr,
+    const __half* d_old_ap_f16 = nullptr,
+    int old_rfast = 0
 );
 
 /* --- frontend_f2_scouts.cu --- */
@@ -924,7 +930,8 @@ int cuda_uscar_query_o1(
     int N_p_max,
     float* d_out_bus_delta,         /* [N_p_max, d_bus] */
     cudaStream_t stream = 0,
-    int32_t* d_top_bkts_scratch = nullptr
+    int32_t* d_top_bkts_scratch = nullptr,
+    const uint32_t* d_gate_nonzero = nullptr
 );
 
 size_t cuda_scache_bus_workspace_floats(

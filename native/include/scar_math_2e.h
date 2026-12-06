@@ -249,7 +249,8 @@ SCAR_HD float scar_noble8_kronecker_dither(uint64_t step, int row, int col) {
     double n = (double)s32 + (double)((int64_t)row * 131LL + (int64_t)(col >> 3) * 17LL);
     double v = n * alphas[col & 7];
     double frac = v - floor(v);
-    return (float)(frac - 0.5);
+    float d = (float)(frac - 0.5);
+    return fminf(fmaxf(d, -0.49999994f), 0.49999994f);
 }
 
 /* ============================================================================

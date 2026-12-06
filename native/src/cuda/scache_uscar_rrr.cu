@@ -343,6 +343,34 @@ SCAR_DEV void scar_dev_cholesky_qr2_tall(
  *    & 2-Level sqrt(N_chunks) Reverse Chunkwise WY Adjoint (Zero Duplicate Recomputations!)
  * ============================================================================ */
 
+/* Cooperative in-place inversion of unit lower-triangular L [C x C] -> N = L^{-1} in SRAM.
+ * Preserves unit diagonal (N[i][i] = 1.0f) so beta[c] * (v_c - gamma * <W, k_c>) retains full FP64
+ * dynamic range before float32 clamping, while allowing 32-lane warp-parallel triangular apply! */
+SCAR_DEV void scar_dev_wy_invert_unit_lower64_inplace(
+    float s_L[64][65],
+    int C,
+    int tid
+) {
+    #pragma unroll 1
+    for (int row = 0; row < C; ++row) {
+        float n_rc = 0.0f;
+        if (tid < row) {
+            double acc = 0.0;
+            for (int p = tid; p < row; ++p) {
+                acc -= (double)s_L[row][p] * (double)s_L[p][tid];
+            }
+            n_rc = scar_dev_clamp_f64_to_f32(acc);
+        } else if (tid == row) {
+            n_rc = 1.0f;
+        }
+        __syncthreads();
+        if (tid <= row) {
+            s_L[row][tid] = n_rc;
+        }
+        __syncthreads();
+    }
+}
+
 __global__ void scar_wy_fwd_scan_kernel(
     const float* __restrict__ d_q,              /* [total_P, d_key] */
     const float* __restrict__ d_k,              /* [total_P, d_key] */
@@ -374,15 +402,20 @@ __global__ void scar_wy_fwd_scan_kernel(
     uint32_t db = G * d_sub;
     float* w_g = d_w_fast_inout + (((size_t)b * (size_t)G + (size_t)g) * (size_t)d_sub) * (size_t)d_key;
 
-    /* Shared memory for 64-token WY coupling matrices (~33.5 KiB < 48 KiB SMEM limit!) */
+    /* Strictly O(1) Cooperative SRAM for 64-token WY coupling (37.76 KiB < 48 KiB SMEM limit!) */
+    __shared__ double s_cprod[65];
+    __shared__ double s_dec_end[64];
+    __shared__ double s_wq_warp[4][64];
     __shared__ float  s_L[64][65];
     __shared__ float  s_kq[64][65]; /* s_kq[j][c] = (cum_prod[c+1]/cum_prod[j+1]) * <k_j, q_c> for j <= c */
     __shared__ float  s_bet[64];
-    __shared__ double s_cprod[65];
+    __shared__ float  s_rhs_warp[4][64];
+    __shared__ float  s_u_warp[4][64];
 
     /* Sub-chunk in exact tiles of <= 64 (unclamped: if wy_chunk_size == 64, runs full 64!) */
     int step_chunk = (wy_chunk_size > 0u && wy_chunk_size <= 64u) ? (int)wy_chunk_size : 64;
 
+    #pragma unroll 1
     for (int32_t pc = p0; pc < p1; pc += step_chunk) {
         int C = (int)(p1 - pc);
         if (C > step_chunk) C = step_chunk;
@@ -397,6 +430,9 @@ __global__ void scar_wy_fwd_scan_kernel(
             }
         }
         __syncthreads();
+        if (tid < C) {
+            s_dec_end[tid] = s_cprod[C] / s_cprod[tid + 1];
+        }
 
         /* 4 warps cooperatively build s_L[i][j] (j < i) and s_kq[j][c] (j <= c) */
         int total_pairs = C * C;
@@ -415,8 +451,8 @@ __global__ void scar_wy_fwd_scan_kernel(
                     double dec = s_cprod[i + 1] / s_cprod[j + 1];
                     s_L[i][j] = scar_dev_clamp_f64_to_f32((double)s_bet[i] * dec * dot_kk);
                 }
-            } else if (j == i && lane == 0) {
-                s_L[i][i] = 1.0f;
+            } else if (lane == 0) {
+                s_L[i][j] = (i == j) ? 1.0f : 0.0f;
             }
 
             if (i <= j) { /* here row=i <= col=j -> <k_i, q_j> */
@@ -435,10 +471,13 @@ __global__ void scar_wy_fwd_scan_kernel(
         }
         __syncthreads();
 
+        /* Cooperative in-place SRAM inversion: s_L <- L_m^{-1} once per chunk */
+        scar_dev_wy_invert_unit_lower64_inplace(s_L, C, tid);
+
         /* Each warp handles independent rows s = warp, warp + 4, ... of W_g [d_sub, d_key] */
-        __shared__ float s_u_warp[4][64];
         for (uint32_t s = (uint32_t)warp; s < d_sub; s += 4u) {
             float* w_row = w_g + (size_t)s * (size_t)d_key;
+            uint32_t ch = scar_wy_bus_channel(db, G, d_sub, g, s);
 
             for (int c = 0; c < C; ++c) {
                 const float* kc = d_k + (size_t)(pc + c) * (size_t)d_key;
@@ -454,32 +493,40 @@ __global__ void scar_wy_fwd_scan_kernel(
                 w0_q_d = scar_warp_reduce_sum_f64(w0_q_d);
 
                 if (lane == 0) {
-                    uint32_t ch = scar_wy_bus_channel(db, G, d_sub, g, s);
                     double vc_s = (double)scar_dev_sanitize(d_v[(size_t)(pc + c) * (size_t)db + (size_t)ch]);
                     double g_inc = s_cprod[c + 1];
-                    double rhs = (double)s_bet[c] * (vc_s - g_inc * w0_k_d);
-                    for (int j = 0; j < c; ++j) {
-                        rhs -= (double)s_L[c][j] * (double)s_u_warp[warp][j];
-                    }
-                    s_u_warp[warp][c] = scar_dev_clamp_f64_to_f32(rhs);
-
-                    double y_s = g_inc * w0_q_d;
-                    for (int j = 0; j <= c; ++j) {
-                        y_s += (double)s_kq[j][c] * (double)s_u_warp[warp][j];
-                    }
-                    d_wy_out[(size_t)(pc + c) * (size_t)db + (size_t)ch] = scar_dev_clamp_f64_to_f32(y_s);
+                    s_rhs_warp[warp][c] = scar_dev_clamp_f64_to_f32((double)s_bet[c] * (vc_s - g_inc * w0_k_d));
+                    s_wq_warp[warp][c]  = g_inc * w0_q_d;
                 }
-                __syncwarp(SCAR_FULL_WARP_MASK);
+            }
+            __syncwarp(SCAR_FULL_WARP_MASK);
+
+            /* 32-lane warp-parallel triangular apply: u = L^{-1} * rhs */
+            for (int c = lane; c < C; c += 32) {
+                double u_acc = 0.0;
+                for (int j = 0; j <= c; ++j) {
+                    u_acc += (double)s_L[c][j] * (double)s_rhs_warp[warp][j];
+                }
+                s_u_warp[warp][c] = scar_dev_clamp_f64_to_f32(u_acc);
+            }
+            __syncwarp(SCAR_FULL_WARP_MASK);
+
+            /* 32-lane warp-parallel causal readout: y_c = g_inc * <w_0, q_c> + sum_{j<=c} s_kq[j][c] * u_j */
+            for (int c = lane; c < C; c += 32) {
+                double y_s = s_wq_warp[warp][c];
+                for (int j = 0; j <= c; ++j) {
+                    y_s += (double)s_kq[j][c] * (double)s_u_warp[warp][j];
+                }
+                d_wy_out[(size_t)(pc + c) * (size_t)db + (size_t)ch] = scar_dev_clamp_f64_to_f32(y_s);
             }
 
-            /* Commit rank-C WY update to w_row [d_key] */
+            /* Commit rank-C WY update to w_row [d_key] (0-ULP precomputed s_dec_end[j]!) */
             double tot_dec = s_cprod[C];
             for (uint32_t d = (uint32_t)lane; d < d_key; d += 32u) {
                 double wd = (double)scar_dev_sanitize(w_row[d]) * tot_dec;
                 for (int j = 0; j < C; ++j) {
-                    double dec_end = s_cprod[C] / s_cprod[j + 1];
                     double u_j = (double)s_u_warp[warp][j];
-                    wd += (dec_end * u_j) * (double)scar_dev_sanitize(d_k[(size_t)(pc + j) * (size_t)d_key + (size_t)d]);
+                    wd += (s_dec_end[j] * u_j) * (double)scar_dev_sanitize(d_k[(size_t)(pc + j) * (size_t)d_key + (size_t)d]);
                 }
                 w_row[d] = scar_dev_clamp_f64_to_f32(wd);
             }
@@ -508,6 +555,7 @@ int cuda_wy_fwd_scan(
 ) {
     if (B == 0u || G == 0u || d_sub == 0u || d_key == 0u) return 0;
     if (B > (uint32_t)INT32_MAX || G > 65535u) return -2;
+
     dim3 grid(B, G, 1u);
     scar_wy_fwd_scan_kernel<<<grid, 128, 0, stream>>>(
         d_q, d_k, d_v, d_beta, d_pulse_offsets,
@@ -520,7 +568,7 @@ int cuda_wy_fwd_scan(
 
 /*
  * Helper device function: advance W_state [d_sub, d_key] forward over one chunk [pc .. pc + C)
- * using the exact 64-chunk WY formula (used during 2-level sqrt(N_chunks) checkpoint replay!).
+ * using the exact 64-chunk Cooperative SRAM WY formula (used during 2-level sqrt(N_chunks) checkpoint replay!).
  */
 SCAR_DEV void scar_dev_wy_advance_chunk_state(
     const float* d_k,
@@ -537,6 +585,8 @@ SCAR_DEV void scar_dev_wy_advance_chunk_state(
     float s_L[64][65],
     float s_bet[64],
     double s_cprod[65],
+    double s_dec_end[64],
+    float s_rhs_warp[4][64],
     float s_u_warp[4][64],
     int tid
 ) {
@@ -554,6 +604,9 @@ SCAR_DEV void scar_dev_wy_advance_chunk_state(
         }
     }
     __syncthreads();
+    if (tid < C) {
+        s_dec_end[tid] = s_cprod[C] / s_cprod[tid + 1];
+    }
 
     int total_pairs = C * C;
     for (int idx = warp; idx < total_pairs; idx += 4) {
@@ -570,14 +623,17 @@ SCAR_DEV void scar_dev_wy_advance_chunk_state(
             if (lane == 0) {
                 s_L[i][j] = scar_dev_clamp_f64_to_f32((double)s_bet[i] * (s_cprod[i + 1] / s_cprod[j + 1]) * dot_kk);
             }
-        } else if (j == i && lane == 0) {
-            s_L[i][i] = 1.0f;
+        } else if (lane == 0) {
+            s_L[i][j] = (i == j) ? 1.0f : 0.0f;
         }
     }
     __syncthreads();
 
+    scar_dev_wy_invert_unit_lower64_inplace(s_L, C, tid);
+
     for (uint32_t s = (uint32_t)warp; s < d_sub; s += 4u) {
         float* w_row = w_state + (size_t)s * (size_t)d_key;
+        uint32_t ch = scar_wy_bus_channel(db, G, d_sub, g, s);
         for (int c = 0; c < C; ++c) {
             const float* kc = d_k + (size_t)(pc + c) * (size_t)d_key;
             double w0_k_d = 0.0;
@@ -586,19 +642,26 @@ SCAR_DEV void scar_dev_wy_advance_chunk_state(
             }
             w0_k_d = scar_warp_reduce_sum_f64(w0_k_d);
             if (lane == 0) {
-                uint32_t ch = scar_wy_bus_channel(db, G, d_sub, g, s);
                 double vc_s = (double)scar_dev_sanitize(d_v[(size_t)(pc + c) * (size_t)db + (size_t)ch]);
-                double rhs = (double)s_bet[c] * (vc_s - s_cprod[c + 1] * w0_k_d);
-                for (int j = 0; j < c; ++j) rhs -= (double)s_L[c][j] * (double)s_u_warp[warp][j];
-                s_u_warp[warp][c] = scar_dev_clamp_f64_to_f32(rhs);
+                s_rhs_warp[warp][c] = scar_dev_clamp_f64_to_f32((double)s_bet[c] * (vc_s - s_cprod[c + 1] * w0_k_d));
             }
-            __syncwarp(SCAR_FULL_WARP_MASK);
         }
+        __syncwarp(SCAR_FULL_WARP_MASK);
+
+        for (int c = lane; c < C; c += 32) {
+            double u_acc = 0.0;
+            for (int j = 0; j <= c; ++j) {
+                u_acc += (double)s_L[c][j] * (double)s_rhs_warp[warp][j];
+            }
+            s_u_warp[warp][c] = scar_dev_clamp_f64_to_f32(u_acc);
+        }
+        __syncwarp(SCAR_FULL_WARP_MASK);
+
         double tot_dec = s_cprod[C];
         for (uint32_t d = (uint32_t)lane; d < d_key; d += 32u) {
             double wd = (double)scar_dev_sanitize(w_row[d]) * tot_dec;
             for (int j = 0; j < C; ++j) {
-                double coeff = (s_cprod[C] / s_cprod[j + 1]) * (double)s_u_warp[warp][j];
+                double coeff = s_dec_end[j] * (double)s_u_warp[warp][j];
                 wd += coeff * (double)scar_dev_sanitize(d_k[(size_t)(pc + j) * (size_t)d_key + (size_t)d]);
             }
             w_row[d] = scar_dev_clamp_f64_to_f32(wd);
@@ -609,9 +672,9 @@ SCAR_DEV void scar_dev_wy_advance_chunk_state(
 }
 
 /*
- * 2-Level sqrt(N_chunks) Reverse Chunkwise WY Adjoint Kernel:
+ * Strictly O(1) 2-Level sqrt(N_chunks) Reverse Chunkwise WY Adjoint Kernel:
  *   Computes exact (dq, dk, dv, dbeta) across all G subspaces in ONE reverse pass
- *   (dq and dk atomicAdd across G subspaces; dv and dbeta write disjoint slices!).
+ *   with Cooperative SRAM L^{-1} inversion and O(1) u_chunk caching across ALL d_sub channels!
  */
 __global__ void scar_wy_bwd_scan_kernel(
     const float* __restrict__ d_q,
@@ -626,7 +689,7 @@ __global__ void scar_wy_bwd_scan_kernel(
     float* __restrict__ d_dv_out,               /* [total_P, d_bus] */
     float* __restrict__ d_dbeta_out,            /* [total_P, G] */
     float* __restrict__ d_ckpt_arena,           /* [B * G, slots_per_bg, d_sub * d_key] */
-    uint32_t slots_per_bg,                      /* >= 4 (macro + local + w_work + dw_work) */
+    uint32_t slots_per_bg,                      /* >= 8 (macro + local + w_work + dw_work [+ u_ext]) */
     uint32_t B,
     uint32_t L_dense,
     uint32_t G,
@@ -653,14 +716,18 @@ __global__ void scar_wy_bwd_scan_kernel(
     int C_max = (wy_chunk_size > 0u && wy_chunk_size <= 64u) ? (int)wy_chunk_size : 64;
     int n_chunks = (int)((L_b + C_max - 1) / C_max);
 
-    /* Partition per-(b,g) arena: [dw_mat | w_cur_mat | w_c0_mat | ckpt_0 .. ckpt_{K-1}] */
+    /* Partition O(1) per-(b,g) arena:
+     * When d_sub > 64 and d_key >= C_max (slots_per_bg >= 8), reserve 1 slot g_u_ext [C_max, d_sub] <= mat_sz
+     * so s >= 64 channels ALSO have O(1) cached u_chunk[c][s] with ZERO O(C^2) recomputation and ZERO extra VRAM! */
+    bool use_u_ext = (d_sub > 64u) && (d_key >= (uint32_t)C_max) && (slots_per_bg >= 8u);
     float* bg_base = d_ckpt_arena + ((size_t)b * (size_t)G + (size_t)g) * (size_t)slots_per_bg * mat_sz;
     float* g_dw    = bg_base;
     float* g_w_cur = bg_base + mat_sz;
     float* g_w_c0  = bg_base + 2ULL * mat_sz;
-    float* g_ckpts = bg_base + 3ULL * mat_sz;
-    int avail_ckpt = (int)slots_per_bg - 3;
-    if (avail_ckpt < 1) avail_ckpt = 1;
+    float* g_u_ext = use_u_ext ? (bg_base + 3ULL * mat_sz) : nullptr;
+    uint32_t rsv_slots = use_u_ext ? 4u : 3u;
+    float* g_ckpts = bg_base + (size_t)rsv_slots * mat_sz;
+    int avail_ckpt = (slots_per_bg > rsv_slots) ? (int)(slots_per_bg - rsv_slots) : 1;
 
     /* 2-Level sqrt(N_chunks) partition: half of avail_ckpt for macro checkpoints, half for intra-segment! */
     int k_macro = (avail_ckpt >= 4) ? (avail_ckpt / 2) : 1;
@@ -676,15 +743,20 @@ __global__ void scar_wy_bwd_scan_kernel(
     }
     __syncthreads();
 
-    __shared__ float  s_L[64][65];
-    __shared__ float  s_bet[64];
+    /* Strictly O(1) Cooperative SRAM (39.79 KiB < 48 KiB SMEM limit!) */
     __shared__ double s_cprod[65];
-    __shared__ float  s_u_warp[4][64];
-    __shared__ float  s_vec_s[512];  /* supports d_sub <= 512 in SMEM */
-    __shared__ float  s_vec_s2[512];
+    __shared__ double s_dec_end[64];
     __shared__ double sd_red[4];
+    __shared__ float  s_L[64][65];
+    __shared__ float  s_u_chunk[64][65]; /* supports s < 64 directly in 1-cycle SRAM */
+    __shared__ float  s_bet[64];
+    __shared__ float  s_rhs_warp[4][64];
+    __shared__ float  s_u_warp[4][64];
+    __shared__ float  s_vec_s[512];      /* supports d_sub <= 512 in SMEM */
+    __shared__ float  s_vec_s2[512];
 
     /* Level 1: Save macro-checkpoints at chunk indices m * seg_len */
+    #pragma unroll 1
     for (int c_idx = 0; c_idx < n_chunks; ++c_idx) {
         if ((c_idx % seg_len) == 0) {
             int m_slot = c_idx / seg_len;
@@ -701,12 +773,13 @@ __global__ void scar_wy_bwd_scan_kernel(
             int C = ((pc + C_max) <= p1) ? C_max : (int)(p1 - pc);
             scar_dev_wy_advance_chunk_state(
                 d_k, d_v, d_beta, g_w_cur, pc, C, G, g, d_sub, d_key,
-                enable_gamma_decay, s_L, s_bet, s_cprod, s_u_warp, tid
+                enable_gamma_decay, s_L, s_bet, s_cprod, s_dec_end, s_rhs_warp, s_u_warp, tid
             );
         }
     }
 
     /* Level 2: Reverse sweep over macro-segments m = n_macro - 1 .. 0 */
+    #pragma unroll 1
     for (int m_seg = n_macro - 1; m_seg >= 0; --m_seg) {
         int c_start = m_seg * seg_len;
         int c_end = c_start + seg_len;
@@ -721,6 +794,7 @@ __global__ void scar_wy_bwd_scan_kernel(
                 g_w_cur[idx] = src_m[idx];
             }
             __syncthreads();
+            #pragma unroll 1
             for (int off = 0; off < seg_cnt; ++off) {
                 float* dst_loc = g_ckpts + (size_t)(n_macro + off) * mat_sz;
                 for (size_t idx = (size_t)tid; idx < mat_sz; idx += 128ULL) {
@@ -732,13 +806,14 @@ __global__ void scar_wy_bwd_scan_kernel(
                     int C = ((pc + C_max) <= p1) ? C_max : (int)(p1 - pc);
                     scar_dev_wy_advance_chunk_state(
                         d_k, d_v, d_beta, g_w_cur, pc, C, G, g, d_sub, d_key,
-                        enable_gamma_decay, s_L, s_bet, s_cprod, s_u_warp, tid
+                        enable_gamma_decay, s_L, s_bet, s_cprod, s_dec_end, s_rhs_warp, s_u_warp, tid
                     );
                 }
             }
         }
 
         /* Reverse chunks inside segment: c_idx = c_end - 1 .. c_start */
+        #pragma unroll 1
         for (int c_idx = c_end - 1; c_idx >= c_start; --c_idx) {
             if (cached_local) {
                 const float* src_loc = g_ckpts + (size_t)(n_macro + (c_idx - c_start)) * mat_sz;
@@ -752,17 +827,18 @@ __global__ void scar_wy_bwd_scan_kernel(
                     g_w_c0[idx] = src_m[idx];
                 }
                 __syncthreads();
+                #pragma unroll 1
                 for (int r_c = c_start; r_c < c_idx; ++r_c) {
                     int32_t pc_r = p0 + r_c * C_max;
                     int C_r = ((pc_r + C_max) <= p1) ? C_max : (int)(p1 - pc_r);
                     scar_dev_wy_advance_chunk_state(
                         d_k, d_v, d_beta, g_w_c0, pc_r, C_r, G, g, d_sub, d_key,
-                        enable_gamma_decay, s_L, s_bet, s_cprod, s_u_warp, tid
+                        enable_gamma_decay, s_L, s_bet, s_cprod, s_dec_end, s_rhs_warp, s_u_warp, tid
                     );
                 }
             }
 
-            /* Precompute chunk s_L, s_bet, s_cprod for chunk c_idx [pc .. pc + C) */
+            /* Precompute chunk s_L, s_bet, s_cprod, s_dec_end for chunk c_idx [pc .. pc + C) */
             int32_t pc = p0 + c_idx * C_max;
             int C = ((pc + C_max) <= p1) ? C_max : (int)(p1 - pc);
 
@@ -776,6 +852,9 @@ __global__ void scar_wy_bwd_scan_kernel(
                 }
             }
             __syncthreads();
+            if (tid < C) {
+                s_dec_end[tid] = s_cprod[C] / s_cprod[tid + 1];
+            }
 
             int total_pairs = C * C;
             for (int idx = warp; idx < total_pairs; idx += 4) {
@@ -792,28 +871,16 @@ __global__ void scar_wy_bwd_scan_kernel(
                     if (lane == 0) {
                         s_L[i][j] = scar_dev_clamp_f64_to_f32((double)s_bet[i] * (s_cprod[i + 1] / s_cprod[j + 1]) * dot_kk);
                     }
-                } else if (j == i && lane == 0) {
-                    s_L[i][i] = 1.0f;
+                } else if (lane == 0) {
+                    s_L[i][j] = (i == j) ? 1.0f : 0.0f;
                 }
             }
             __syncthreads();
 
-            /* Reverse token loop c = C - 1 .. 0 inside chunk c_idx:
-             * Note: to know exact W^{(c)} without division by gamma_c, we evaluate W^{(c)} directly
-             * from g_w_c0 + rank-c prefix of u_wy! Wait: let's store u_chunk [C, d_sub] in s_L's companion
-             * or recompute W^{(c)} cleanly: since d_sub <= 512, let's check:
-             * Even simpler & O(1) memory: compute u_all [C, d_sub] into s_L? No, C * d_sub = 64 * 32 = 2048 floats = 8 KiB!
-             * And for general d_sub, we can step g_w_cur forward to W^{(C)} AND at each step c = C-1..0
-             * since gamma_c >= 0.5f ALWAYS (never singular!), W^{(c)} = (W^{(c+1)} - u_c k_c^T) / gamma_c
-             * has condition number <= 2.0 (0-bit precision loss in IEEE-754 since 1/gamma_c in [1.0, 2.0]!)!
-             * Let's verify: gamma_c = max(0.5f, 1.0f - 0.02f * beta_c) in [0.5, 1.0]!
-             * Wait: if we compute u_c during the chunk forward sweep into a [64, 64] SMEM buffer when d_sub <= 64,
-             * OR compute u_c from W^{(c)} on the way forward, let's check: with s_u_all[64][64] (16 KiB SMEM,
-             * replacing s_kq which is NOT needed in bwd!), we have BOTH exact u_c[s] AND W^{(C)} in g_w_cur,
-             * so W^{(c)} = (W^{(c+1)} - u_c k_c^T) / gamma_c is exact to ~1e-7 across <= 64 steps! */
-            __shared__ float s_u_chunk[64][65]; /* supports d_sub <= 64 directly in SMEM */
+            /* Cooperative in-place SRAM inversion: s_L <- L_m^{-1} once per chunk */
+            scar_dev_wy_invert_unit_lower64_inplace(s_L, C, tid);
 
-            /* Copy g_w_c0 -> g_w_cur and advance g_w_cur to W^{(C)} while recording s_u_chunk[c][s] (for d_sub <= 64) */
+            /* Copy g_w_c0 -> g_w_cur and advance g_w_cur to W^{(C)} while caching u_chunk[c][s] across ALL s! */
             for (size_t idx = (size_t)tid; idx < mat_sz; idx += 128ULL) {
                 g_w_cur[idx] = g_w_c0[idx];
             }
@@ -821,6 +888,7 @@ __global__ void scar_wy_bwd_scan_kernel(
 
             for (uint32_t s = (uint32_t)warp; s < d_sub; s += 4u) {
                 float* w_row = g_w_cur + (size_t)s * (size_t)d_key;
+                uint32_t ch = scar_wy_bus_channel(db, G, d_sub, g, s);
                 for (int c = 0; c < C; ++c) {
                     const float* kc = d_k + (size_t)(pc + c) * (size_t)d_key;
                     double w0_k_d = 0.0;
@@ -829,21 +897,32 @@ __global__ void scar_wy_bwd_scan_kernel(
                     }
                     w0_k_d = scar_warp_reduce_sum_f64(w0_k_d);
                     if (lane == 0) {
-                        uint32_t ch = scar_wy_bus_channel(db, G, d_sub, g, s);
                         double vc_s = (double)scar_dev_sanitize(d_v[(size_t)(pc + c) * (size_t)db + (size_t)ch]);
-                        double rhs = (double)s_bet[c] * (vc_s - s_cprod[c + 1] * w0_k_d);
-                        for (int j = 0; j < c; ++j) rhs -= (double)s_L[c][j] * (double)s_u_warp[warp][j];
-                        float rhs_f = scar_dev_clamp_f64_to_f32(rhs);
-                        s_u_warp[warp][c] = rhs_f;
-                        if (s < 64u) s_u_chunk[c][s] = rhs_f;
+                        s_rhs_warp[warp][c] = scar_dev_clamp_f64_to_f32((double)s_bet[c] * (vc_s - s_cprod[c + 1] * w0_k_d));
                     }
-                    __syncwarp(SCAR_FULL_WARP_MASK);
                 }
+                __syncwarp(SCAR_FULL_WARP_MASK);
+
+                for (int c = lane; c < C; c += 32) {
+                    double u_acc = 0.0;
+                    for (int j = 0; j <= c; ++j) {
+                        u_acc += (double)s_L[c][j] * (double)s_rhs_warp[warp][j];
+                    }
+                    float u_f = scar_dev_clamp_f64_to_f32(u_acc);
+                    s_u_warp[warp][c] = u_f;
+                    if (s < 64u) {
+                        s_u_chunk[c][s] = u_f;
+                    } else if (g_u_ext != nullptr) {
+                        g_u_ext[(size_t)c * (size_t)d_sub + (size_t)s] = u_f;
+                    }
+                }
+                __syncwarp(SCAR_FULL_WARP_MASK);
+
                 double tot_dec = s_cprod[C];
                 for (uint32_t d = (uint32_t)lane; d < d_key; d += 32u) {
                     double wd = (double)scar_dev_sanitize(w_row[d]) * tot_dec;
                     for (int j = 0; j < C; ++j) {
-                        double coeff = (s_cprod[C] / s_cprod[j + 1]) * (double)s_u_warp[warp][j];
+                        double coeff = s_dec_end[j] * (double)s_u_warp[warp][j];
                         wd += coeff * (double)scar_dev_sanitize(d_k[(size_t)(pc + j) * (size_t)d_key + (size_t)d]);
                     }
                     w_row[d] = scar_dev_clamp_f64_to_f32(wd); /* Now g_w_cur == W^{(C)}! */
@@ -853,6 +932,7 @@ __global__ void scar_wy_bwd_scan_kernel(
             __syncthreads();
 
             /* Step c = C - 1 .. 0 backwards: g_w_cur holds W^{(c+1)}, g_dw holds dW^{(c+1)}! */
+            #pragma unroll 1
             for (int c = C - 1; c >= 0; --c) {
                 int32_t p_abs = pc + c;
                 const float* qc      = d_q + (size_t)p_abs * (size_t)d_key;
@@ -870,25 +950,42 @@ __global__ void scar_wy_bwd_scan_kernel(
                 uint32_t n_s0_tiles     = (d_sub > 0u) ? ((d_sub + 511u) / 512u) : 1u;
                 double wy_atomic_cap_dk = wy_atomic_cap_g / (double)n_s0_tiles;
 
-                /* 1. Compute dq_c += (W^{(c+1)})^T dy_c, and update g_dw -> dW_post = dW_next + dy_c q_c^T */
+                /* 1. Preload dy_c into SRAM (when d_sub <= 512), compute dq_c += (W^{(c+1)})^T dy_c, and update g_dw */
+                if (d_sub <= 512u) {
+                    for (uint32_t s = (uint32_t)tid; s < d_sub; s += 128u) {
+                        uint32_t ch = scar_wy_bus_channel(db, G, d_sub, g, s);
+                        s_vec_s[s] = scar_dev_sanitize(dy_base[ch]);
+                    }
+                    __syncthreads();
+                }
                 for (uint32_t d = (uint32_t)tid; d < d_key; d += 128u) {
                     float qd = scar_dev_sanitize(qc[d]);
                     double dq_acc_d = 0.0;
-                    for (uint32_t s = 0u; s < d_sub; ++s) {
-                        uint32_t ch = scar_wy_bus_channel(db, G, d_sub, g, s);
-                        float dys = scar_dev_sanitize(dy_base[ch]);
-                        dq_acc_d += (double)scar_dev_sanitize(g_w_cur[(size_t)s * (size_t)d_key + (size_t)d]) * (double)dys;
-                        g_dw[(size_t)s * (size_t)d_key + (size_t)d] = scar_dev_clamp_f64_to_f32(
-                            (double)scar_dev_sanitize(g_dw[(size_t)s * (size_t)d_key + (size_t)d]) + (double)dys * (double)qd
-                        );
+                    if (d_sub <= 512u) {
+                        for (uint32_t s = 0u; s < d_sub; ++s) {
+                            float dys = s_vec_s[s];
+                            dq_acc_d += (double)scar_dev_sanitize(g_w_cur[(size_t)s * (size_t)d_key + (size_t)d]) * (double)dys;
+                            g_dw[(size_t)s * (size_t)d_key + (size_t)d] = scar_dev_clamp_f64_to_f32(
+                                (double)scar_dev_sanitize(g_dw[(size_t)s * (size_t)d_key + (size_t)d]) + (double)dys * (double)qd
+                            );
+                        }
+                    } else {
+                        for (uint32_t s = 0u; s < d_sub; ++s) {
+                            uint32_t ch = scar_wy_bus_channel(db, G, d_sub, g, s);
+                            float dys = scar_dev_sanitize(dy_base[ch]);
+                            dq_acc_d += (double)scar_dev_sanitize(g_w_cur[(size_t)s * (size_t)d_key + (size_t)d]) * (double)dys;
+                            g_dw[(size_t)s * (size_t)d_key + (size_t)d] = scar_dev_clamp_f64_to_f32(
+                                (double)scar_dev_sanitize(g_dw[(size_t)s * (size_t)d_key + (size_t)d]) + (double)dys * (double)qd
+                            );
+                        }
                     }
                     double dq_cl = fmin(fmax(dq_acc_d, -wy_atomic_cap_g), wy_atomic_cap_g);
                     atomicAdd(&d_dq_out[(size_t)p_abs * (size_t)d_key + (size_t)d], scar_dev_sanitize((float)dq_cl));
                 }
                 __syncthreads();
 
-                /* 2. Recover u_c[s] (from s_u_chunk if d_sub <= 64, else from g_w_c0), undo g_w_cur -> W^{(c)},
-                 *    compute p_c[s] = (W^{(c)} k_c)[s] and du_c[s] = (dW_post k_c)[s] + dv_c[s]! */
+                /* 2. Recover u_c[s] in O(1) (from s_u_chunk / g_u_ext, or s_L = L^{-1} fallback if d_key < C_max),
+                 *    undo g_w_cur -> W^{(c)}, compute p_c[s] = (W^{(c)} k_c)[s] and du_c[s] = (dW_post k_c)[s]! */
                 double dbeta_part = 0.0;
                 double dgam_part  = 0.0;
                 double udp_part   = 0.0;
@@ -901,6 +998,8 @@ __global__ void scar_wy_bwd_scan_kernel(
                     float uc_s = 0.0f;
                     if (s < 64u) {
                         uc_s = s_u_chunk[c][s];
+                    } else if (g_u_ext != nullptr) {
+                        uc_s = g_u_ext[(size_t)c * (size_t)d_sub + (size_t)s];
                     } else {
                         const float* w0_row = g_w_c0 + (size_t)s * (size_t)d_key;
                         for (int cc = 0; cc <= c; ++cc) {
@@ -912,13 +1011,21 @@ __global__ void scar_wy_bwd_scan_kernel(
                             w0k_d = scar_warp_reduce_sum_f64(w0k_d);
                             if (lane == 0) {
                                 double v_cc = (double)scar_dev_sanitize(d_v[(size_t)(pc + cc) * (size_t)db + (size_t)ch]);
-                                double r_cc = (double)s_bet[cc] * (v_cc - s_cprod[cc + 1] * w0k_d);
-                                for (int j = 0; j < cc; ++j) r_cc -= (double)s_L[cc][j] * (double)s_u_warp[warp][j];
-                                s_u_warp[warp][cc] = scar_dev_clamp_f64_to_f32(r_cc);
+                                s_rhs_warp[warp][cc] = scar_dev_clamp_f64_to_f32(
+                                    (double)s_bet[cc] * (v_cc - s_cprod[cc + 1] * w0k_d)
+                                );
                             }
-                            __syncwarp(SCAR_FULL_WARP_MASK);
                         }
-                        uc_s = __shfl_sync(SCAR_FULL_WARP_MASK, s_u_warp[warp][c], 0);
+                        __syncwarp(SCAR_FULL_WARP_MASK);
+                        float u_loc = 0.0f;
+                        if (lane == 0) {
+                            double u_acc = 0.0;
+                            for (int j = 0; j <= c; ++j) {
+                                u_acc += (double)s_L[c][j] * (double)s_rhs_warp[warp][j];
+                            }
+                            u_loc = scar_dev_clamp_f64_to_f32(u_acc);
+                        }
+                        uc_s = __shfl_sync(SCAR_FULL_WARP_MASK, u_loc, 0);
                     }
 
                     /* Recover W^{(c)}[s, d] = (W^{(c+1)}[s, d] - u_c[s] * k_c[d]) * inv_gam,
@@ -977,31 +1084,46 @@ __global__ void scar_wy_bwd_scan_kernel(
 
                 /* 3. Compute dk_c += (dW_post)^T u_c + (W^{(c)})^T dp_c in 512-ch tiles (zero d_sub <= 512 cap!)
                  *    Notice dW_post = (dW_prev - dp_c k_c^T) / gam_c => dW_post^T u_c = (dW_prev^T u_c - <u_c, dp_c> k_c) / gam_c! */
+                #pragma unroll 1
                 for (uint32_t s0 = 0u; s0 < d_sub; s0 += 512u) {
                     uint32_t s_lim = (s0 + 512u <= d_sub) ? 512u : (d_sub - s0);
                     if (s0 >= 512u) {
-                        for (uint32_t k = (uint32_t)warp; k < s_lim; k += 4u) {
-                            uint32_t s = s0 + k;
-                            uint32_t ch = scar_wy_bus_channel(db, G, d_sub, g, s);
-                            const float* w0_row = g_w_c0 + (size_t)s * (size_t)d_key;
-                            for (int cc = 0; cc <= c; ++cc) {
-                                const float* k_cc = d_k + (size_t)(pc + cc) * (size_t)d_key;
-                                double w0k_d = 0.0;
-                                for (uint32_t d = (uint32_t)lane; d < d_key; d += 32u) {
-                                    w0k_d += (double)scar_dev_sanitize(w0_row[d]) * (double)scar_dev_sanitize(k_cc[d]);
-                                }
-                                w0k_d = scar_warp_reduce_sum_f64(w0k_d);
-                                if (lane == 0) {
-                                    double v_cc = (double)scar_dev_sanitize(d_v[(size_t)(pc + cc) * (size_t)db + (size_t)ch]);
-                                    double r_cc = (double)s_bet[cc] * (v_cc - s_cprod[cc + 1] * w0k_d);
-                                    for (int j = 0; j < cc; ++j) r_cc -= (double)s_L[cc][j] * (double)s_u_warp[warp][j];
-                                    s_u_warp[warp][cc] = scar_dev_clamp_f64_to_f32(r_cc);
+                        if (g_u_ext != nullptr) {
+                            for (uint32_t k = (uint32_t)tid; k < s_lim; k += 128u) {
+                                uint32_t s = s0 + k;
+                                uint32_t ch = scar_wy_bus_channel(db, G, d_sub, g, s);
+                                s_vec_s[k]  = g_u_ext[(size_t)c * (size_t)d_sub + (size_t)s];
+                                s_vec_s2[k] = scar_dev_clamp_f64_to_f32(-(double)gam_c * (double)scar_dev_sanitize(dv_base[ch]));
+                            }
+                        } else {
+                            for (uint32_t k = (uint32_t)warp; k < s_lim; k += 4u) {
+                                uint32_t s = s0 + k;
+                                uint32_t ch = scar_wy_bus_channel(db, G, d_sub, g, s);
+                                const float* w0_row = g_w_c0 + (size_t)s * (size_t)d_key;
+                                for (int cc = 0; cc <= c; ++cc) {
+                                    const float* k_cc = d_k + (size_t)(pc + cc) * (size_t)d_key;
+                                    double w0k_d = 0.0;
+                                    for (uint32_t d = (uint32_t)lane; d < d_key; d += 32u) {
+                                        w0k_d += (double)scar_dev_sanitize(w0_row[d]) * (double)scar_dev_sanitize(k_cc[d]);
+                                    }
+                                    w0k_d = scar_warp_reduce_sum_f64(w0k_d);
+                                    if (lane == 0) {
+                                        double v_cc = (double)scar_dev_sanitize(d_v[(size_t)(pc + cc) * (size_t)db + (size_t)ch]);
+                                        s_rhs_warp[warp][cc] = scar_dev_clamp_f64_to_f32(
+                                            (double)s_bet[cc] * (v_cc - s_cprod[cc + 1] * w0k_d)
+                                        );
+                                    }
                                 }
                                 __syncwarp(SCAR_FULL_WARP_MASK);
-                            }
-                            if (lane == 0) {
-                                s_vec_s[k]  = s_u_warp[warp][c];
-                                s_vec_s2[k] = scar_dev_clamp_f64_to_f32(-(double)gam_c * (double)scar_dev_sanitize(dv_base[ch]));
+                                if (lane == 0) {
+                                    double u_acc = 0.0;
+                                    for (int j = 0; j <= c; ++j) {
+                                        u_acc += (double)s_L[c][j] * (double)s_rhs_warp[warp][j];
+                                    }
+                                    s_vec_s[k]  = scar_dev_clamp_f64_to_f32(u_acc);
+                                    s_vec_s2[k] = scar_dev_clamp_f64_to_f32(-(double)gam_c * (double)scar_dev_sanitize(dv_base[ch]));
+                                }
+                                __syncwarp(SCAR_FULL_WARP_MASK);
                             }
                         }
                         __syncthreads();
@@ -2037,7 +2159,8 @@ __global__ void scar_uscar_eval_top_buckets_kernel(
     uint32_t d_bus,
     uint32_t cap,
     uint16_t max_rank,
-    uint32_t top_m
+    uint32_t top_m,
+    const uint32_t* __restrict__ d_gate_nonzero = nullptr
 ) {
     int n = (int)blockIdx.x;
     int n_act = d_N_p_ptr ? (int)d_N_p_ptr[0] : N_p_max;
@@ -2051,7 +2174,10 @@ __global__ void scar_uscar_eval_top_buckets_kernel(
     for (uint32_t c = (uint32_t)tid; c < d_bus; c += 128u) {
         out_row[c] = 0.0f;
     }
-    if (d_total_minted && d_total_minted[0] == 0u) return;
+    if ((d_gate_nonzero != nullptr && d_gate_nonzero[0] == 0u) ||
+        (d_total_minted != nullptr && d_total_minted[0] == 0u)) {
+        return;
+    }
     __syncthreads();
 
     __shared__ double sd_red[4];
@@ -2151,7 +2277,8 @@ int cuda_uscar_query_o1(
     int N_p_max,
     float* d_out_bus_delta,
     cudaStream_t stream,
-    int32_t* d_top_bkts_scratch
+    int32_t* d_top_bkts_scratch,
+    const uint32_t* d_gate_nonzero
 ) {
     if (N_p_max <= 0) return 0;
     if (m == nullptr || m->num_buckets == 0u) {
@@ -2168,7 +2295,8 @@ int cuda_uscar_query_o1(
     int rc = cuda_uscar_route_e8_top_buckets(
         d_h_world, d_N_p_ptr, m->d_bucket_centroids_e8, m->d_bucket_counts,
         m->max_leaf_cap, 0, top_bkts,
-        N_p_max, m->d_world, m->num_buckets, m->top_m_buckets, stream
+        N_p_max, m->d_world, m->num_buckets, m->top_m_buckets, stream, 0u,
+        m->d_total_minted, d_gate_nonzero
     );
     if (rc != 0) {
         if (tmp_bkts) scar_sc_free_async(tmp_bkts, stream);
@@ -2181,7 +2309,8 @@ int cuda_uscar_query_o1(
         m->d_bucket_self_gain, m->d_bucket_kappa, m->d_bucket_flags, m->d_bucket_r_eff,
         m->d_cart_a, m->d_cart_b, m->d_total_minted,
         d_out_bus_delta, N_p_max, m->d_world, m->d_bus,
-        m->max_leaf_cap, m->max_rank, m->top_m_buckets
+        m->max_leaf_cap, m->max_rank, m->top_m_buckets,
+        d_gate_nonzero
     );
     cudaError_t err = cudaGetLastError();
     if (tmp_bkts) {
@@ -3251,20 +3380,38 @@ __global__ void scar_online_rrr_check_load_and_prep_obs_kernel(
         }
         __syncthreads();
 
-        /* Target Y_bus = W_fast[b] @ k_obs + 0.35 * biorth_val using canonical 16-ch cyclic map (fixes C-06!) */
-        for (uint32_t gs = (uint32_t)tid; gs < db; gs += 128u) {
-            uint32_t g_idx = (d_sub > 0u) ? (gs / d_sub) : 0u;
-            uint32_t s_idx = gs - g_idx * d_sub;
-            uint32_t ch = scar_wy_bus_channel(db, G, d_sub, g_idx, s_idx);
-            const float* w_row = wf_b + (size_t)gs * dk;
+        /* Target Y_bus = W_fast[b] @ k_obs + 0.35 * biorth_val using 256-float SMEM k_obs tiling & full FP64 accumulation! */
+        __shared__ float s_k_tile[256];
+        uint32_t gs_lim = (db > 0u) ? (((db - 1u) & ~127u) + 128u) : 0u;
+        #pragma unroll 1
+        for (uint32_t gs0 = 0u; gs0 < gs_lim; gs0 += 128u) {
+            uint32_t gs = gs0 + (uint32_t)tid;
             double wk = 0.0;
-            for (uint32_t d = 0u; d < dk; ++d) wk += (double)scar_dev_sanitize(w_row[d]) * (double)dst_k[d];
-            if (code >= 0) {
-                wk = 0.65 * wk + 0.35 * (double)scar_dev_sanitize(d_biorth_vals[((size_t)b * bslots + (uint32_t)code) * db + ch]);
+            #pragma unroll 1
+            for (uint32_t d0 = 0u; d0 < dk; d0 += 256u) {
+                uint32_t d_cnt = (d0 + 256u <= dk) ? 256u : (dk - d0);
+                for (uint32_t j = (uint32_t)tid; j < d_cnt; j += 128u) {
+                    s_k_tile[j] = dst_k[d0 + j];
+                }
+                __syncthreads();
+                if (gs < db) {
+                    const float* w_row = wf_b + (size_t)gs * dk + (size_t)d0;
+                    for (uint32_t j = 0u; j < d_cnt; ++j) {
+                        wk += (double)scar_dev_sanitize(w_row[j]) * (double)s_k_tile[j];
+                    }
+                }
+                __syncthreads();
             }
-            dst_y[ch] = scar_dev_clamp_f64_to_f32(wk);
+            if (gs < db) {
+                uint32_t g_idx = (d_sub > 0u) ? (gs / d_sub) : 0u;
+                uint32_t s_idx = gs - g_idx * d_sub;
+                uint32_t ch = scar_wy_bus_channel(db, G, d_sub, g_idx, s_idx);
+                if (code >= 0) {
+                    wk = 0.65 * wk + 0.35 * (double)scar_dev_sanitize(d_biorth_vals[((size_t)b * bslots + (uint32_t)code) * db + ch]);
+                }
+                dst_y[ch] = scar_dev_clamp_f64_to_f32(wk);
+            }
         }
-        __syncthreads();
     }
 }
 
@@ -3286,12 +3433,14 @@ __global__ void scar_online_rrr_mint_and_deflate_kernel(
     uint32_t d_sub,
     uint32_t dk,
     uint32_t db,
-    uint32_t dw
+    uint32_t dw,
+    const uint32_t* __restrict__ d_any_triggered = nullptr
 ) {
     (void)G;
     (void)d_sub;
     /* Run sequentially across B in 1 block if B > 1 so concurrent batches routing to same USCAR bucket never race! */
     if (blockIdx.x != 0) return;
+    if (d_any_triggered != nullptr && d_any_triggered[0] == 0u) return;
     int tid = (int)threadIdx.x; /* 128 threads */
     int warp = tid >> 5;
     int lane = tid & 31;
@@ -5020,20 +5169,21 @@ int cuda_scache_bus_full_fwd_bwd(
         err = cudaGetLastError();
         if (err != cudaSuccess) return fail_ret(-((int)err));
 
-        rc = cuda_uscar_query_o1(uscar, d_obs_q, nullptr, (int)(B * 32u), d_obs_up, stream, d_top_bk);
+        rc = cuda_uscar_query_o1(uscar, d_obs_q, nullptr, (int)(B * 32u), d_obs_up, stream, d_top_bk, d_any_tr);
         if (rc != 0) return fail_ret(rc);
 
         rc = cuda_uscar_route_e8_top_buckets(
             d_obs_q, nullptr, uscar->d_bucket_centroids_e8, uscar->d_bucket_counts,
             uscar->max_leaf_cap, 1, d_rt_bkts,
-            (int)B, dw, uscar->num_buckets, 1u, stream, 32u * dw
+            (int)B, dw, uscar->num_buckets, 1u, stream, 32u * dw,
+            nullptr, d_any_tr
         );
         if (rc != 0) return fail_ret(rc);
 
         scar_online_rrr_mint_and_deflate_kernel<<<1u, 128, 0, stream>>>(
             state->w_fast, state->rrr_drain_count,
             d_obs_q, d_obs_k, d_obs_y, d_obs_up, d_obs_cnt, d_rt_bkts,
-            *uscar, d_svd_work, B, G, d_sub, dk, db, dw
+            *uscar, d_svd_work, B, G, d_sub, dk, db, dw, d_any_tr
         );
         err = cudaGetLastError();
         if (err != cudaSuccess) return fail_ret(-((int)err));
@@ -5290,20 +5440,21 @@ int cuda_scache_online_rrr_mint_and_deflate(
     err = cudaGetLastError();
     if (err != cudaSuccess) return fail_ret(-((int)err));
 
-    int rc = cuda_uscar_query_o1(uscar, d_obs_q, nullptr, (int)(B * 32u), d_obs_up, stream, d_top_bk);
+    int rc = cuda_uscar_query_o1(uscar, d_obs_q, nullptr, (int)(B * 32u), d_obs_up, stream, d_top_bk, d_any_tr);
     if (rc != 0) return fail_ret(rc);
 
     rc = cuda_uscar_route_e8_top_buckets(
         d_obs_q, nullptr, uscar->d_bucket_centroids_e8, uscar->d_bucket_counts,
         uscar->max_leaf_cap, 1, d_rt_bkts,
-        (int)B, dw, uscar->num_buckets, 1u, stream, 32u * dw
+        (int)B, dw, uscar->num_buckets, 1u, stream, 32u * dw,
+        nullptr, d_any_tr
     );
     if (rc != 0) return fail_ret(rc);
 
     scar_online_rrr_mint_and_deflate_kernel<<<1u, 128, 0, stream>>>(
         state->w_fast, state->rrr_drain_count,
         d_obs_q, d_obs_k, d_obs_y, d_obs_up, d_obs_cnt, d_rt_bkts,
-        *uscar, d_svd_work, B, G, d_sub, dk, db, dw
+        *uscar, d_svd_work, B, G, d_sub, dk, db, dw, d_any_tr
     );
     err = cudaGetLastError();
     if (tmp_rrr) {

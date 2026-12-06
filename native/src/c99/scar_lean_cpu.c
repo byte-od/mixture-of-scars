@@ -1176,8 +1176,10 @@ static void scar_lean_l8_update_e8_op(
 
     double g_tau_accum   = 0.0;
     double g_gamma_accum = 0.0;
-    const float lr_lut_step  = fminf(1.25f, 8.0f * lr_e8);
-    const float lr_tern_step = fminf(0.85f, 5.0f * lr_e8);
+    const float lr_e8_c      = fminf(fmaxf(scar_sanitize_f32(lr_e8), 0.0f), 2.0f);
+    const float lr_lut_step  = fminf(1.25f, 8.0f * lr_e8_c);
+    const float lr_tern_step = fminf(0.85f, 5.0f * lr_e8_c);
+    const float qmc_amp      = fminf(0.35f, 10.0f * lr_e8_c);
 
     for (int o = 0; o < O; ++o) {
         memset(g_row, 0, (size_t)I * sizeof(float));
@@ -1236,7 +1238,7 @@ static void scar_lean_l8_update_e8_op(
         float gain   = (g_norm > 0.0f) ? (lr_lut_step * sqrtf((float)I) * (g_norm / (g_norm + 1e-4f))) : 0.0f;
 
         /* Block-64 INT8 residual momentum + Noble-8 QMC + Conway-Sloane E8 re-encode + Sigma-Delta feedback */
-        for (int b64 = 0; lr_e8 > 0.0f && b64 < n_blk64; ++b64) {
+        for (int b64 = 0; lr_e8_c > 0.0f && b64 < n_blk64; ++b64) {
             int8_t* mq = op->mom_q + ((size_t)o * (size_t)I + (size_t)(b64 << 6));
             float old_sc = op->mom_sc[(size_t)o * (size_t)n_blk64 + (size_t)b64];
             float m_blk[64];
@@ -1254,7 +1256,7 @@ static void scar_lean_l8_update_e8_op(
                 float cand8[8];
                 for (int d = 0; d < 8; ++d) {
                     int k = (g8 << 3) + d;
-                    float qmc = 0.35f * scar_noble8_kronecker_dither(step_seed, o, (b64 << 6) + k);
+                    float qmc = qmc_amp * scar_noble8_kronecker_dither(step_seed, o, (b64 << 6) + k);
                     cand8[d] = lu_old[d] + m_blk[k] + qmc;
                 }
                 uint8_t new_code = scar_conway_sloane_encode_vec8_fast(cand8);
@@ -1405,12 +1407,12 @@ static void scar_lean_l8_update_e8_op(
     }
 
     /* Update scalar gains tau_base and gamma_scar inside v9_img descriptor */
-    if (lr_e8 > 0.0f) {
+    if (lr_e8_c > 0.0f) {
         float g_tau_clamped = fmaxf(-2.0f, fminf(2.0f, scar_sanitize_f32((float)g_tau_accum)));
-        op->desc_e8->tau_base = fmaxf(0.10f, fminf(2.50f, tau_base - 0.10f * lr_e8 * g_tau_clamped));
+        op->desc_e8->tau_base = fmaxf(0.10f, fminf(2.50f, tau_base - 0.10f * lr_e8_c * g_tau_clamped));
         if (has_scar) {
             float g_gam_clamped = fmaxf(-2.0f, fminf(2.0f, scar_sanitize_f32((float)g_gamma_accum)));
-            op->desc_e8->gamma_scar = fmaxf(0.01f, fminf(1.50f, gamma_scar - 0.10f * lr_e8 * g_gam_clamped));
+            op->desc_e8->gamma_scar = fmaxf(0.01f, fminf(1.50f, gamma_scar - 0.10f * lr_e8_c * g_gam_clamped));
         }
     }
 

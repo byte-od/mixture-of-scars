@@ -26,6 +26,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 extern int scar_expand_model_v9_isometric(
@@ -1137,6 +1138,122 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
 
         scar_cpu_bus_state_free(&sfrz);
         scar_lean_cpu_free(tfrz);
+    }
+
+    /* 5l. M5 Cosine LR + Noble-8 QMC Dither Cooling & scar_lean CLI --cosine-lr / --lr-min-scale Validation */
+    {
+        /* Verify Noble-8 QMC dither stays strictly inside open (-0.5f, +0.5f) AND upper bound + 0.5f < 1.0f under RN ties-to-even */
+        volatile float qmc_hi = 0.49999994f;
+        CHECK_TRUE((qmc_hi + 0.5f) < 1.0f && (-qmc_hi + 0.5f) > 0.0f, "QMC clamp + 0.5f rounded to boundary!");
+        for (uint64_t ds = 0ULL; ds < 4096ULL; ++ds) {
+            float d = scar_noble8_kronecker_dither(ds * 982451653ULL, (int)(ds & 63ULL), (int)((ds >> 3) & 63ULL));
+            CHECK_TRUE(d >= -0.49999994f && d <= 0.49999994f && (d + 0.5f) < 1.0f && (d + 0.5f) > 0.0f,
+                       "scar_noble8_kronecker_dither rounded to +-0.5f!");
+        }
+
+        ScarEngineConfig c_cos;
+        scar_lean_default_config(&c_cos, 64u);
+        ScarLeanCpuTrainer* t_cos = NULL;
+        CHECK_TRUE(scar_lean_cpu_init_from_t0(&c_cos, (const uint8_t*)seed, strlen(seed), NULL, &t_cos) == 0 && t_cos != NULL,
+                   "M5 cosine+QMC init failed");
+        ScarBusStateO1 s_cos;
+        CHECK_TRUE(scar_lean_cpu_bus_state_init(t_cos, 2u, &s_cos) == 0, "M5 cosine+QMC bus init failed");
+        float l_cos0 = 0.0f, l_cos_end = 0.0f;
+        for (int s = 0; s < 8; ++s) {
+            memset(s_cos.arena_ptr, 0, s_cos.total_allocated_bytes);
+            float prog = (float)s / 7.0f;
+            float sc = 0.10f + 0.90f * 0.5f * (1.0f + cosf(3.14159265358979323846f * prog));
+            ScarLeanStepMetrics mc;
+            CHECK_TRUE(scar_lean_cpu_train_step_no_grad(t_cos, &s_cos, b_seq, NULL, 2u, 32u, 0.08f * sc, 0.08f * sc, &mc) == 0 &&
+                       mc.nan_inf_count == 0u,
+                       "M5 cosine+QMC train_step failed");
+            if (s == 0) l_cos0 = mc.loss_total;
+            l_cos_end = mc.loss_total;
+        }
+        CHECK_TRUE(l_cos_end < l_cos0, "M5 cosine+QMC loss did not descend");
+
+        /* IEEE-754 extremes on lr_e8: subnormal 1.4e-42f and FLT_MAX must stay 100% finite (no 8*FLT_MAX overflow!) */
+        ScarLeanStepMetrics m_sub, m_fmax;
+        CHECK_TRUE(scar_lean_cpu_train_step_no_grad(t_cos, &s_cos, b_seq, NULL, 2u, 32u, 1.4e-42f, 1.4e-42f, &m_sub) == 0 &&
+                   m_sub.nan_inf_count == 0u && scar_isfinite_f32(m_sub.loss_total) && scar_isfinite_f32(m_sub.grad_norm),
+                   "lr_e8=1.4e-42f subnormal failed");
+        CHECK_TRUE(scar_lean_cpu_train_step_no_grad(t_cos, &s_cos, b_seq, NULL, 2u, 32u, FLT_MAX, 0.05f, &m_fmax) == 0 &&
+                   m_fmax.nan_inf_count == 0u && scar_isfinite_f32(m_fmax.loss_total) && scar_isfinite_f32(m_fmax.grad_norm),
+                   "lr_e8=FLT_MAX produced Inf/NaN!");
+        scar_cpu_bus_state_free(&s_cos);
+        scar_lean_cpu_free(t_cos);
+
+        static const char* const kLeanBins[7] = {
+            "build_san/scar_lean_metal",
+            "build/scar_lean_cpu",
+            "build/scar_lean",
+            "./scar_lean_cpu",
+            "./scar_lean",
+            "native/build/scar_lean_cpu",
+            "native/build/scar_lean"
+        };
+        const char* lean_bin = NULL;
+        for (int bi = 0; bi < 7; ++bi) {
+            if (access(kLeanBins[bi], X_OK) == 0) {
+                lean_bin = kLeanBins[bi];
+                break;
+            }
+        }
+        if (lean_bin != NULL) {
+            char p_cli_ok[512], p_cli_bad[512], cmd[2048];
+            (void)scar_fmt_tmp_path(p_cli_ok,  sizeof(p_cli_ok),  "scar_lean_cli_cos_%d.sfield.scar",     pid);
+            (void)scar_fmt_tmp_path(p_cli_bad, sizeof(p_cli_bad), "scar_lean_cli_bad_%d.sfield.scar",     pid);
+            unlink(p_cli_ok);
+            unlink(p_cli_bad);
+
+            /* Positive cases: standard --cosine-lr, --steps 1 boundary (0.0), and --auto-grow with subnormal 1e-42 */
+            static const char* const kGoodArgs[3] = {
+                "--steps 3 --cosine-lr --lr-min-scale 0.20",
+                "--steps 1 --cosine-lr --lr-min-scale -0.0",
+                "--steps 4 --auto-grow --grow-d-world 64 --grow-cycles 1 --grow-experts 4 --cosine-lr --lr-min-scale 1e-42"
+            };
+            for (int gi = 0; gi < 3; ++gi) {
+                unlink(p_cli_ok);
+                snprintf(cmd, sizeof(cmd),
+                         "%s train --d-model 64 --batch 1 --seq-len 16 %s --out %s >/dev/null 2>&1",
+                         lean_bin, kGoodArgs[gi], p_cli_ok);
+                int rc_ok = system(cmd);
+                CHECK_TRUE(rc_ok != -1 && WIFEXITED(rc_ok) && WEXITSTATUS(rc_ok) == 0 && access(p_cli_ok, F_OK) == 0,
+                           "scar_lean positive --cosine-lr / --lr-min-scale CLI failed");
+                ScarCpuEngine* e_cli = NULL;
+                CHECK_TRUE(scar_cpu_engine_load_mmap(p_cli_ok, NULL, &e_cli) == 0 && e_cli != NULL,
+                           "scar_lean --cosine-lr exported invalid v9 container");
+                scar_cpu_engine_free(e_cli);
+                unlink(p_cli_ok);
+            }
+
+            /* Negative cases: > 1.0, < 0.0, nan, inf, leading space, and missing trailing value */
+            static const char* const kBadArgs[5] = {
+                "--lr-min-scale 1.50",
+                "--lr-min-scale -0.10",
+                "--lr-min-scale nan",
+                "--lr-min-scale inf",
+                "--lr-min-scale ' 0.20'"
+            };
+            for (int bi = 0; bi < 5; ++bi) {
+                unlink(p_cli_bad);
+                snprintf(cmd, sizeof(cmd),
+                         "%s train --d-model 64 --steps 2 --batch 1 --seq-len 16 %s --out %s >/dev/null 2>&1",
+                         lean_bin, kBadArgs[bi], p_cli_bad);
+                int rcb = system(cmd);
+                CHECK_TRUE(rcb != -1 && WIFEXITED(rcb) && WEXITSTATUS(rcb) > 0 && WEXITSTATUS(rcb) < 126 &&
+                           access(p_cli_bad, F_OK) != 0,
+                           "scar_lean failed to cleanly reject invalid --lr-min-scale");
+            }
+            snprintf(cmd, sizeof(cmd),
+                     "%s train --d-model 64 --steps 2 --batch 1 --seq-len 16 --out %s --lr-min-scale >/dev/null 2>&1",
+                     lean_bin, p_cli_bad);
+            int rc_miss = system(cmd);
+            CHECK_TRUE(rc_miss != -1 && WIFEXITED(rc_miss) && WEXITSTATUS(rc_miss) > 0 && WEXITSTATUS(rc_miss) < 126 &&
+                       access(p_cli_bad, F_OK) != 0,
+                       "scar_lean failed to reject trailing --lr-min-scale without value");
+            unlink(p_cli_bad);
+        }
     }
 
     scar_cpu_bus_state_free(&st20);

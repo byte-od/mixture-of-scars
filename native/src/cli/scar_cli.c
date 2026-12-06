@@ -120,10 +120,11 @@ static int parse_f32_nonneg(const char* flag, const char* s, float* out_v) {
     errno = 0;
     char* endp = NULL;
     float v = strtof(s, &endp);
-    if (errno == ERANGE || endp == s || *endp != '\0' || !scar_isfinite_f32(v) || v < 0.0f) {
+    if ((errno == ERANGE && !scar_isfinite_f32(v)) || endp == s || *endp != '\0' || !scar_isfinite_f32(v) || v < 0.0f) {
         fprintf(stderr, "Error: '%s' requires a finite non-negative float (got '%s')\n", flag, s);
         return -1;
     }
+    if (v == 0.0f) v = 0.0f;
     *out_v = v;
     return 0;
 }

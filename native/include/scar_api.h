@@ -354,6 +354,8 @@ typedef struct {
     float    lr_pole_phase1;        /* Default: 0.030f */
     float    lr_e8_phase2;          /* Default: 0.020f */
     float    lr_pole_phase2;        /* Default: 0.015f */
+    uint32_t cosine_lr;             /* 1 = deterministic cosine lr + Noble-8 QMC cooling across Phase 1 & Phase 2 */
+    float    lr_min_scale;          /* Floor scale in [0.0, 1.0] when cosine_lr != 0 (default: 0.10f) */
     uint32_t min_lean_steps;        /* Warmup floor before checking Voronoi stall (0 = auto max(4, steps/4)) */
     uint32_t max_lean_steps;        /* Ceiling handoff so Phase 2 always gets budget (0 = auto 3*steps/4) */
     uint32_t check_every;           /* Zero-Sync window evaluation cadence in steps (default: 10) */

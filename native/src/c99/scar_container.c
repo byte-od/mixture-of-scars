@@ -3296,6 +3296,8 @@ void scar_auto_grow_default_config(ScarAutoGrowConfig* cfg, uint32_t d_model_ini
     cfg->lr_pole_phase1       = 0.030f;
     cfg->lr_e8_phase2         = 0.020f;
     cfg->lr_pole_phase2       = 0.015f;
+    cfg->cosine_lr            = 0u;
+    cfg->lr_min_scale         = 0.10f;
     uint32_t three_q_steps = (uint32_t)(((uint64_t)steps * 3ULL) / 4ULL);
     cfg->min_lean_steps       = (steps / 4u >= 4u) ? (steps / 4u) : 2u;
     cfg->max_lean_steps       = (three_q_steps > cfg->min_lean_steps) ? three_q_steps : cfg->min_lean_steps;

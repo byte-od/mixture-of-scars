@@ -86,6 +86,7 @@ static void print_usage(const char* prog) {
     printf("           [--experts 4] [--topk 1] [--grow-d-world 0] [--grow-cycles 0] [--grow-experts 0] [--grow-topk 0]\n");
     printf("           [--min-lean-steps 0] [--max-lean-steps 0] [--voronoi-thresh 0.0025] [--plateau-tol 0.010]\n");
     printf("           [--base-rank 4] [--scar-rank 0] [--mos-rank 4] [--proper-time 0|1] [--enable-3d 0|1] [--shard <path>]\n");
+    printf("           [--lr-e8 0.08] [--lr-pole 0.08] [--cosine-lr] [--lr-min-scale 0.10]\n");
     printf("           [--uscar <path>] [--stel <path>] --out <out.sfield.scar>\n");
     printf("  %s infer --model <path.sfield.scar> [--uscar <path>] [--backend auto|cuda|metal|cpu]\n", prog);
     printf("           [--prompt <utf8>] [--gen-bytes 64] [--3d] [--3d-points 192] [--3d-steps 8] [--3d-out <out.ply>]\n");
@@ -104,10 +105,11 @@ static int parse_f32_nonneg_arg(const char* flag, const char* s, float* out_v) {
     errno = 0;
     char* endp = NULL;
     float v = strtof(s, &endp);
-    if (errno == ERANGE || endp == s || *endp != '\0' || !scar_isfinite_f32(v) || v < 0.0f) {
+    if ((errno == ERANGE && !scar_isfinite_f32(v)) || endp == s || *endp != '\0' || !scar_isfinite_f32(v) || v < 0.0f) {
         fprintf(stderr, "Error: '%s' requires a finite non-negative float (got '%s')\n", flag, s);
         return -1;
     }
+    if (v == 0.0f) v = 0.0f;
     *out_v = v;
     return 0;
 }
@@ -163,6 +165,8 @@ static int cmd_train(int argc, char** argv) {
     uint32_t enable_3d      = 0u;
     float    lr_e8          = 0.08f;
     float    lr_pole        = 0.08f;
+    int      cosine_lr      = 0;
+    float    lr_min_scale   = 0.10f;
     const char* shard_path = NULL;
     const char* uscar_path = NULL;
     const char* stel_path  = NULL;
@@ -200,6 +204,15 @@ static int cmd_train(int argc, char** argv) {
         else if (strcmp(argv[i], "--3d") == 0) { enable_3d = 1u; has_3d_ovr = 1; }
         else if (strcmp(argv[i], "--lr-e8") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_f32_nonneg_arg("--lr-e8", argv[++i], &lr_e8) != 0) return 1; }
         else if (strcmp(argv[i], "--lr-pole") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_f32_nonneg_arg("--lr-pole", argv[++i], &lr_pole) != 0) return 1; }
+        else if (strcmp(argv[i], "--cosine-lr") == 0) { cosine_lr = 1; }
+        else if (strcmp(argv[i], "--lr-min-scale") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; }
+            if (parse_f32_nonneg_arg("--lr-min-scale", argv[++i], &lr_min_scale) != 0 || lr_min_scale > 1.0f) {
+                fprintf(stderr, "Error: '--lr-min-scale' must be in [0.0, 1.0]\n");
+                return 1;
+            }
+            cosine_lr = 1;
+        }
         else if (strcmp(argv[i], "--shard") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } shard_path = argv[++i]; }
         else if (strcmp(argv[i], "--uscar") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } uscar_path = argv[++i]; }
         else if (strcmp(argv[i], "--stel") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } stel_path = argv[++i]; }
@@ -313,6 +326,8 @@ static int cmd_train(int argc, char** argv) {
         ag.lr_pole_phase1       = lr_pole;
         ag.lr_e8_phase2         = 0.5f * lr_e8;
         ag.lr_pole_phase2       = 0.5f * lr_pole;
+        ag.cosine_lr            = (uint32_t)cosine_lr;
+        ag.lr_min_scale         = lr_min_scale;
 
         ScarAutoGrowReport rep;
         int ag_rc = scar_titan_cuda_auto_grow_train(
@@ -374,9 +389,16 @@ static int cmd_train(int argc, char** argv) {
                 fill_synthetic_batch(h_batch_pin[slot], batch, seq_len, (uint64_t)s);
                 memset(h_ooc_pin[slot], 0, bt);
             }
+            float lr_scale = 1.0f;
+            if (cosine_lr && steps > 1u) {
+                float prog = (float)((double)s / (double)(steps - 1u));
+                lr_scale = lr_min_scale + (1.0f - lr_min_scale) * 0.5f * (1.0f + cosf(3.14159265358979323846f * prog));
+                lr_scale = fmaxf(0.0f, fminf(1.0f, lr_scale));
+            }
             int sync_now = (s == 0u || s + 1u == steps) ? 1 : 0;
             if (scar_titan_cuda_train_step_no_grad(
-                    c_eng, &c_st, h_batch_pin[slot], h_ooc_pin[slot], batch, seq_len, lr_e8, lr_pole, 0, sync_now) != 0) {
+                    c_eng, &c_st, h_batch_pin[slot], h_ooc_pin[slot], batch, seq_len,
+                    lr_e8 * lr_scale, lr_pole * lr_scale, 0, sync_now) != 0) {
                 rc = 1;
                 break;
             }
@@ -464,8 +486,16 @@ static int cmd_train(int argc, char** argv) {
             fill_synthetic_batch(batch_buf, batch, seq_len, (uint64_t)s);
             memset(ooc_buf, 0, bt);
         }
+        float lr_scale = 1.0f;
+        uint32_t cos_steps = auto_grow ? max_p1 : steps;
+        if (cosine_lr && cos_steps > 1u) {
+            float prog = (s < cos_steps - 1u) ? (float)((double)s / (double)(cos_steps - 1u)) : 1.0f;
+            lr_scale = lr_min_scale + (1.0f - lr_min_scale) * 0.5f * (1.0f + cosf(3.14159265358979323846f * prog));
+            lr_scale = fmaxf(0.0f, fminf(1.0f, lr_scale));
+        }
         ScarLeanStepMetrics m;
-        if (scar_lean_cpu_train_step_no_grad(tr, &st, batch_buf, ooc_buf, batch, seq_len, lr_e8, lr_pole, &m) != 0) {
+        if (scar_lean_cpu_train_step_no_grad(
+                tr, &st, batch_buf, ooc_buf, batch, seq_len, lr_e8 * lr_scale, lr_pole * lr_scale, &m) != 0) {
             rc = 1;
             break;
         }
