@@ -93,9 +93,13 @@ SCAR_HD double scar_pow2_exact_f64(int e) {
     if (e < -1022) e = -1022;
     if (e > 1023)  e = 1023;
     uint64_t bits = ((uint64_t)(e + 1023)) << 52;
+#ifdef __CUDA_ARCH__
+    return __longlong_as_double((long long)bits);
+#else
     double d;
     memcpy(&d, &bits, sizeof(double));
     return d;
+#endif
 }
 
 SCAR_HD float scar_clamp_f64_to_f32(double v) {
