@@ -21,6 +21,7 @@ extern "C" {
 #endif
 
 #define SCAR_ALIGN64(x) (((size_t)(x) + 63ULL) & ~63ULL)
+#define SCAR_ALIGN64_U64(x) (((uint64_t)(x) + 63ULL) & ~63ULL)
 
 /* ============================================================================
  * 1. Hardware/Table CRC32 & Mmap Handle
@@ -51,7 +52,16 @@ int         scar_fmt_tmp_path(char* out_path, size_t out_cap, const char* fmt, .
 
 /* ============================================================================
  * 2. .scar v6 Block Codec Container ("SCARv6\0\0", 64 bytes)
+ *    + Optional 2D Unified Scar Extension Header ("SC2DSCAR", 64 bytes at offset 64)
  * ============================================================================ */
+
+#define SCAR_V6_FLAG_ZERO_MASK     0x01u
+#define SCAR_V6_FLAG_NAN_MASK      0x02u
+#define SCAR_V6_FLAG_F32_SPIKE     0x04u
+#define SCAR_V6_FLAG_HAS_EXP2E     0x08u
+#define SCAR_V6_FLAG_2D_SCAR       0x10u
+#define SCAR_V6_FLAG_NEG_ZERO_MASK 0x20u
+#define SCAR_V6_FLAG_RAW_BYPASS    0x40u /* Anti-bloat raw IEEE-754 float32 payload (1D .scar v6 & SC2DSCAR v3 only; v2 uses subflags2d) */
 
 typedef struct {
     char     magic[8];          /* "SCARv6\0\0" */
@@ -60,7 +70,7 @@ typedef struct {
     uint32_t num_blocks;        /* Number of 64-float blocks */
     uint32_t orig_numel;        /* Exact float count before 64-padding */
     uint32_t num_spikes;        /* Exact 0-ULP / bounded-error spike count */
-    uint32_t flags;             /* Zero-mask / NaN-mask / F32-spike flags */
+    uint32_t flags;             /* Zero-mask / NaN-mask / F32-spike / 2D-scar flags (low 16b) + exp_u16 (high 16b) */
     float    global_scale_2e;   /* Exact 2^E global power-of-two base */
     uint32_t codes_offset;      /* 64B-aligned offset to codes_u8 / codes_u32 */
     float    max_rel_err;       /* Bounded error contract */
@@ -73,6 +83,28 @@ typedef struct {
 
 /* Static size check: 64 bytes */
 typedef char scar_assert_hdr_v6_64b[(sizeof(ScarContainerHeaderV6) == 64) ? 1 : -1];
+
+/* Named reserved[] slot indices for core SC2DSCAR v3 (version2d == 3u).
+ * Note: version2d == 2u is canonically owned by scar_scientific_2d.c (which uses reserved[0..5]
+ * for subflags/padded_cols/gamma_off/zmask_off/nzero_off/spikes_off); keep reserved[6] intact! */
+#define SCAR_V6_2D_V3_ROW_DEQ_IDX     0u
+#define SCAR_V6_2D_V3_GAMMA_OFF_IDX   1u
+#define SCAR_V6_2D_V3_PADDED_COLS_IDX 2u
+
+typedef struct {
+    char     magic2d[8];        /* "SC2DSCAR" */
+    uint32_t version2d;         /* 1 = legacy col-only, 2 = scientific scar_sci2d, 3 = core bilateral Ruiz+per-rank */
+    uint32_t rows;              /* R >= 1 */
+    uint32_t cols;              /* C >= 1, R * C == hdr.orig_numel */
+    uint32_t scar_rank;         /* r_eff in [0 .. 64] */
+    float    gamma_scar;        /* v1: joint gamma; v2/v3: gamma_ranks[0] (0.0f when scar_rank == 0) */
+    uint32_t deq_offset;        /* 64B-aligned offset to col_deq (v1/v3) or row+col deq (v2) */
+    uint32_t ta_offset;         /* 64B-aligned offset to 2-bit TA [scar_rank, (cols+3)>>2] (0 if scar_rank == 0) */
+    uint32_t tb_offset;         /* 64B-aligned offset to 2-bit TB [rows, (scar_rank+3)>>2] (0 if scar_rank == 0) */
+    uint32_t reserved[6];       /* v1: all 0; v2: sci2d ext offsets; v3: [0]=row_deq_off,[1]=gamma_off,[2]=padded_cols,[3..5]=0 */
+} ScarV6Scar2DHeader;
+
+typedef char scar_assert_v6_2d_hdr_64b[(sizeof(ScarV6Scar2DHeader) == 64) ? 1 : -1];
 
 /* ============================================================================
  * 3. .sfield.scar v9 Model Container ("SCARFDv9", 64B header + 64B descriptors)

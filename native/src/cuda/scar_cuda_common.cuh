@@ -13,6 +13,9 @@
 
 #include <cuda_fp16.h>
 #include <cuda_runtime.h>
+#if defined(__CUDACC__)
+#include <mma.h>
+#endif
 #include <float.h>
 #include <math.h>
 #include <stddef.h>
@@ -21,7 +24,9 @@
 #include <stdlib.h>
 
 #include "scar_api.h"
+#include "scar_codec_internal.h"
 #include "scar_model_layout.h"
+#include "scar_operator_core.h"
 
 static inline int scar_cuda_verbose_err_enabled(void) {
     static int s_cached = -1;
@@ -48,6 +53,25 @@ static inline int scar_cuda_verbose_err_enabled(void) {
         }                                                                      \
     } while (0)
 
+static inline cudaError_t scar_cuda_malloc_async(void** ptr, size_t bytes, cudaStream_t stream) {
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+    return cudaMallocAsync(ptr, bytes, stream);
+#else
+    (void)stream;
+    return cudaMalloc(ptr, bytes);
+#endif
+}
+
+static inline cudaError_t scar_cuda_free_async(void* ptr, cudaStream_t stream) {
+    if (!ptr) return cudaSuccess;
+#if defined(CUDART_VERSION) && (CUDART_VERSION >= 11020)
+    return cudaFreeAsync(ptr, stream);
+#else
+    (void)stream;
+    return cudaFree(ptr);
+#endif
+}
+
 #define SCAR_FULL_WARP_MASK 0xffffffffu
 
 /* Canonical UVV Sub-Voronoi Vernier Radii & Nested 16:1 Dyadic Step Sizes (0.0-ULP 4->8 Upshift!)
@@ -65,32 +89,20 @@ static inline int scar_cuda_verbose_err_enabled(void) {
  * ============================================================================ */
 
 SCAR_DEV uint32_t scar_dev_abs_bits_finite(float x) {
-    uint32_t b = __float_as_uint(x) & 0x7FFFFFFFu;
-    if (b > 0x7F800000u) return 0u;           /* NaN -> 0 */
-    if (b == 0x7F800000u) return 0x7F7FFFFFu; /* Inf -> FLT_MAX */
-    return b;
+    return scar_f32_to_bits(scar_core_sanitize_f32(x)) & 0x7FFFFFFFu;
 }
 
 SCAR_DEV float scar_dev_sanitize(float x) {
-    uint32_t b = __float_as_uint(x);
-    uint32_t mag = b & 0x7FFFFFFFu;
-    if (mag > 0x7F800000u) return 0.0f;
-    if (mag == 0x7F800000u) {
-        return (b & 0x80000000u) ? -FLT_MAX : FLT_MAX;
-    }
-    return x;
+    return scar_core_sanitize_f32(x);
 }
 
 SCAR_DEV float scar_dev_clamp_finite(float x, float lo, float hi) {
-    float s = scar_dev_sanitize(x);
+    float s = scar_core_sanitize_f32(x);
     return fminf(fmaxf(s, lo), hi);
 }
 
 SCAR_DEV float scar_dev_clamp_f64_to_f32(double v) {
-    if (!(v == v)) return 0.0f;
-    if (v >= (double)FLT_MAX)  return FLT_MAX;
-    if (v <= -(double)FLT_MAX) return -FLT_MAX;
-    return (float)v;
+    return scar_clamp_f64_to_f32(v);
 }
 
 SCAR_DEV float scar_dev_scale_2step(float x, int total_exp) {
@@ -126,12 +138,217 @@ SCAR_DEV float scar_warp_reduce_max(float val) {
     return val;
 }
 
+SCAR_DEV double scar_warp_reduce_max_f64(double val) {
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+        int hi = __double2hiint(val);
+        int lo = __double2loint(val);
+        hi = __shfl_xor_sync(SCAR_FULL_WARP_MASK, hi, mask);
+        lo = __shfl_xor_sync(SCAR_FULL_WARP_MASK, lo, mask);
+        double other = __hiloint2double(hi, lo);
+        if (other > val) val = other;
+    }
+    return val;
+}
+
 SCAR_DEV uint32_t scar_warp_reduce_u32_max(uint32_t val) {
     for (int mask = 16; mask >= 1; mask >>= 1) {
         uint32_t other = __shfl_xor_sync(SCAR_FULL_WARP_MASK, val, mask);
         if (other > val) val = other;
     }
     return val;
+}
+
+/* Sign-safe IEEE-754 atomicMax for arbitrary finite positive/negative float32 */
+SCAR_DEV void scar_dev_atomic_max_f32(float* addr, float val) {
+    float s_val = scar_dev_sanitize(val);
+    uint32_t* addr_u = (uint32_t*)addr;
+    uint32_t old_u = *addr_u;
+    while (__uint_as_float(old_u) < s_val) {
+        uint32_t assumed = old_u;
+        old_u = atomicCAS(addr_u, assumed, __float_as_uint(s_val));
+        if (old_u == assumed) break;
+    }
+}
+
+/* ============================================================================
+ * 1B. 2-Slice FP16 Dekker-WMMA + Per-Tile 2^E Tensor Core Engine (128 threads = 4 warps)
+ *     Computes C[32, 32] += A[32, 64] @ B[32, 64]^T in full 24-bit FP32 / FP64-accum
+ *     precision across [1e-42, +-FLT_MAX] with 22.69 KiB SMEM (< 48 KiB, 16B-aligned).
+ * ============================================================================ */
+
+/* 100% trivially-constructible POD union (avoids ISO C++ deleted union ctor when __half has user ctor) */
+union alignas(16) ScarDekkerSlice32x64 {
+    struct {
+        uint16_t hi[32][72];
+        uint16_t lo[32][72];
+    } h;
+    float f_stage[32][65];
+};
+
+struct alignas(16) ScarDekkerWmmaSmem32x32K64 {
+    ScarDekkerSlice32x64 a;
+    ScarDekkerSlice32x64 b;
+    float                 c_tmp[32][36];
+    int16_t               exp_a[32];
+    int16_t               exp_b[32];
+    uint8_t               zero_a[32];
+    uint8_t               zero_b[32];
+};
+
+/* Reads 16 staged floats per thread from u_slot.f_stage[r][0..63] into registers BEFORE
+ * __syncthreads(), then writes 2^E-equilibrated 2-slice FP16 into u_slot.h.{hi,lo}[r][0..63]. */
+SCAR_DEV void scar_dev_dekker_load_reg16(
+    const ScarDekkerSlice32x64& u_slot,
+    float vals16[16],
+    int tid
+) {
+    int r = tid >> 2;
+    int sub = tid & 3;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        vals16[j] = scar_dev_sanitize(u_slot.f_stage[r][j * 4 + sub]);
+    }
+}
+
+SCAR_DEV void scar_dev_dekker_pack_reg16(
+    ScarDekkerSlice32x64& u_slot,
+    const float vals16[16],
+    int16_t s_exp[32],
+    uint8_t s_zero[32],
+    int tid
+) {
+    int r = tid >> 2;
+    int sub = tid & 3;
+    float amax = 0.0f;
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        float av = fabsf(vals16[j]);
+        if (av > amax) amax = av;
+    }
+    amax = fmaxf(amax, __shfl_xor_sync(SCAR_FULL_WARP_MASK, amax, 2));
+    amax = fmaxf(amax, __shfl_xor_sync(SCAR_FULL_WARP_MASK, amax, 1));
+
+    float s1 = 1.0f, s2 = 1.0f, inv1 = 1.0f, inv2 = 1.0f;
+    int e_r = 0, is_z = (amax == 0.0f) ? 1 : 0;
+    if (!is_z) {
+        scar_pow2_scales_from_amax_2e(amax, &s1, &s2, &inv1, &inv2, &e_r, &is_z);
+    }
+    if (sub == 0) {
+        s_exp[r]  = (int16_t)(is_z ? 0 : e_r);
+        s_zero[r] = (uint8_t)is_z;
+    }
+    #pragma unroll
+    for (int j = 0; j < 16; ++j) {
+        float vs = is_z ? 0.0f : ((vals16[j] * s1) * s2);
+        __half hi = __float2half_rn(vs);
+        float rem = vs - __half2float(hi);
+        __half lo = __float2half_rn(rem * 2048.0f);
+        int col = j * 4 + sub;
+        u_slot.h.hi[r][col] = __half_as_ushort(hi);
+        u_slot.h.lo[r][col] = __half_as_ushort(lo);
+    }
+}
+
+/* Executes 1 K-tile (BK=64) after caller writes sm.a.f_stage[32][64] & sm.b.f_stage[32][64]
+ * (or sm.b.h.hi[32][64] when b_is_exact_half != 0, e.g. 0.0-ULP Gosset E8 + Vernier!).
+ * All __syncthreads() barriers inside are 100% CTA-uniform across 128 threads. */
+SCAR_DEV void scar_dev_dekker_wmma_step_32x32_k64(
+    ScarDekkerWmmaSmem32x32K64& sm,
+    double acc8[8],
+    int tid,
+    int b_is_exact_half
+) {
+    __syncthreads();
+    float va[16], vb[16];
+    scar_dev_dekker_load_reg16(sm.a, va, tid);
+    if (!b_is_exact_half) {
+        scar_dev_dekker_load_reg16(sm.b, vb, tid);
+    }
+    __syncthreads();
+    scar_dev_dekker_pack_reg16(sm.a, va, sm.exp_a, sm.zero_a, tid);
+    if (!b_is_exact_half) {
+        scar_dev_dekker_pack_reg16(sm.b, vb, sm.exp_b, sm.zero_b, tid);
+    }
+    __syncthreads();
+
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    {
+        using namespace nvcuda;
+        int warp = tid >> 5;
+        int wm = (warp >> 1) * 16;
+        int wn = (warp & 1) * 16;
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> c_hh, c_lh, c_hl, c_ll;
+        wmma::fill_fragment(c_hh, 0.0f);
+        wmma::fill_fragment(c_lh, 0.0f);
+        if (!b_is_exact_half) {
+            wmma::fill_fragment(c_hl, 0.0f);
+            wmma::fill_fragment(c_ll, 0.0f);
+        }
+        #pragma unroll
+        for (int ks = 0; ks < 64; ks += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa_hi, fa_lo;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb_hi;
+            wmma::load_matrix_sync(fa_hi, reinterpret_cast<const __half*>(&sm.a.h.hi[wm][ks]), 72);
+            wmma::load_matrix_sync(fa_lo, reinterpret_cast<const __half*>(&sm.a.h.lo[wm][ks]), 72);
+            wmma::load_matrix_sync(fb_hi, reinterpret_cast<const __half*>(&sm.b.h.hi[wn][ks]), 72);
+            wmma::mma_sync(c_hh, fa_hi, fb_hi, c_hh);
+            wmma::mma_sync(c_lh, fa_lo, fb_hi, c_lh);
+            if (!b_is_exact_half) {
+                wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb_lo;
+                wmma::load_matrix_sync(fb_lo, reinterpret_cast<const __half*>(&sm.b.h.lo[wn][ks]), 72);
+                wmma::mma_sync(c_hl, fa_hi, fb_lo, c_hl);
+                wmma::mma_sync(c_ll, fa_lo, fb_lo, c_ll);
+            }
+        }
+        if (b_is_exact_half) {
+            #pragma unroll
+            for (int t = 0; t < c_hh.num_elements; ++t) {
+                c_hh.x[t] = c_hh.x[t] + c_lh.x[t] * (1.0f / 2048.0f);
+            }
+        } else {
+            #pragma unroll
+            for (int t = 0; t < c_hh.num_elements; ++t) {
+                c_hh.x[t] = c_hh.x[t]
+                          + (c_lh.x[t] + c_hl.x[t]) * (1.0f / 2048.0f)
+                          + c_ll.x[t] * (1.0f / 4194304.0f);
+            }
+        }
+        wmma::store_matrix_sync(&sm.c_tmp[wm][wn], c_hh, 36, wmma::mem_row_major);
+    }
+#else
+    {
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            int idx = tid + u * 128;
+            int rm = idx >> 5;
+            int cn = idx & 31;
+            float sum = 0.0f;
+            for (int k = 0; k < 64; ++k) {
+                float a_f = __half2float(__ushort_as_half(sm.a.h.hi[rm][k]))
+                          + __half2float(__ushort_as_half(sm.a.h.lo[rm][k])) * (1.0f / 2048.0f);
+                float b_f = b_is_exact_half
+                                ? __half2float(__ushort_as_half(sm.b.h.hi[cn][k]))
+                                : (__half2float(__ushort_as_half(sm.b.h.hi[cn][k]))
+                                 + __half2float(__ushort_as_half(sm.b.h.lo[cn][k])) * (1.0f / 2048.0f));
+                sum += a_f * b_f;
+            }
+            sm.c_tmp[rm][cn] = sum;
+        }
+    }
+#endif
+    __syncthreads();
+
+    #pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        int idx = tid + u * 128;
+        int rm = idx >> 5;
+        int cn = idx & 31;
+        if (!sm.zero_a[rm] && (b_is_exact_half || !sm.zero_b[cn])) {
+            int e_tot = (int)sm.exp_a[rm] + (b_is_exact_half ? 0 : (int)sm.exp_b[cn]);
+            acc8[u] += (double)scar_dev_sanitize(sm.c_tmp[rm][cn]) * scar_pow2_exact_f64(e_tot);
+        }
+    }
+    __syncthreads();
 }
 
 /* ============================================================================
@@ -143,21 +360,9 @@ SCAR_HD float scar_layer_rademacher_sign(uint32_t layer_id, int col_idx) {
     return scar_rademacher_sign(seed, col_idx);
 }
 
-/* Device-safe Noble-8 Kronecker QMC irrational dither in (-0.5, +0.5) (zero static local storage!)
- * Folds wide 64-bit step/seed into 32 bits so |n| < 2^40 preserves >= 13 fractional bits in IEEE-754 double. */
+/* Device-safe Noble-8 Kronecker QMC irrational dither in (-0.5, +0.5) (single source in scar_math_2e.h) */
 SCAR_DEV float scar_dev_noble8_kronecker_dither(uint64_t step, int row, int col) {
-    const double alphas[8] = {
-        0.6180339887498948482, 0.4142135623730950488,
-        0.7320508075688772935, 0.2360679774997896964,
-        0.3166247903553998491, 0.6055512754639892931,
-        0.1231056256176605498, 0.3588989435406735522
-    };
-    uint64_t s32 = ((step ^ (step >> 32)) & 0xFFFFFFFFULL) + 1ULL;
-    double n = (double)s32 + (double)((int64_t)row * 131LL + (int64_t)(col >> 3) * 17LL);
-    double v = n * alphas[col & 7];
-    double frac = v - floor(v);
-    float d = (float)(frac - 0.5);
-    return fminf(fmaxf(d, -0.49999994f), 0.49999994f);
+    return scar_noble8_kronecker_dither(step, row, col);
 }
 
 /* Biased signed 4-bit Vernier nibble in [-8 .. +7], 0x88 = (0, 0) */
@@ -293,6 +498,8 @@ struct ScarStreamingE8Accum {
     uint32_t  tile_rows;
     uint32_t  max_in_features;
     size_t    workspace_bytes;  /* < 4.5 MiB for max_I <= 6144; scales proportionally for larger d_model */
+    void*     d_atls_ws;        /* Pre-allocated ATLS heal scratch (0 cudaMallocAsync on do_heal_atls!) */
+    size_t    atls_ws_bytes;    /* Tracked separately from workspace_bytes to preserve < 4.5 MiB tile gate */
 };
 
 int  scar_cuda_ensure_e8_lut_initialized(void);
@@ -313,8 +520,10 @@ int  cuda_uscar_route_e8_top_buckets(
     const uint32_t* d_total_minted = nullptr,
     const uint32_t* d_gate_nonzero = nullptr
 );
-int  scar_streaming_e8_accum_init(ScarStreamingE8Accum* acc, uint32_t max_in_features);
-void scar_streaming_e8_accum_free(ScarStreamingE8Accum* acc);
+int    scar_streaming_e8_accum_init(ScarStreamingE8Accum* acc, uint32_t max_in_features);
+size_t scar_streaming_e8_accum_atls_ws_bytes(uint32_t O, uint32_t I, uint32_t r_s, uint32_t r_fast);
+int    scar_streaming_e8_accum_ensure_atls_ws(ScarStreamingE8Accum* acc, uint32_t O, uint32_t I, uint32_t r_s, uint32_t r_fast);
+void   scar_streaming_e8_accum_free(ScarStreamingE8Accum* acc);
 
 int cuda_fwht64_rademacher_batch(
     const float* d_x,
@@ -429,7 +638,7 @@ int cuda_uvv_step_local_tiled(
     uint8_t* d_a_tern_2bit,         /* [r_s, I/4] or NULL */
     uint8_t* d_b_tern_2bit,         /* [O, r_s/4] or NULL */
     __half* d_bp_f16,               /* [O, r_fast] or NULL */
-    const __half* d_ap_f16,         /* [r_fast, I] or NULL */
+    __half* d_ap_f16,               /* [r_fast, I] or NULL (live aligned during ATLS when bp==0) */
     const float* d_signs_in,        /* [I] */
     float* d_tau_gamma,             /* [2] {tau_base, gamma_scar} */
     uint32_t* d_e8_flips_counter,   /* [1] device atomic counter */
@@ -444,7 +653,11 @@ int cuda_uvv_step_local_tiled(
     int do_heal_atls,
     cudaStream_t stream = 0,
     const uint32_t* d_active_rows = nullptr,
-    int dy_already_scaled = 0
+    int dy_already_scaled = 0,
+    float* d_ext_work = nullptr,
+    size_t ext_work_floats = 0,
+    float* d_ext_x_rot = nullptr,
+    size_t ext_x_rot_floats = 0
 );
 
 int cuda_uvv_fold_fast_scar_into_vernier(
@@ -573,7 +786,9 @@ int cuda_frontend_f2_csr_fwd(
     int32_t* d_f2_work_i32 = nullptr,    /* [B + B * T] pre-allocated scratch (0 static alloc!) */
     uint32_t vocab_size = 256u,          /* [V >= 2] pole/reflex vocabulary size (fixes V4-01!) */
     float* d_grad_reflex_temp = nullptr, /* [1] analytical grad wrt head_scalars[5] (fixes V4-04!) */
-    float* d_reflex_z_ws = nullptr       /* [B * T, V] optional reflex cosine scratch when V > 2048 */
+    float* d_reflex_z_ws = nullptr,      /* [B * T, V] optional reflex cosine/dz scratch */
+    double* d_reflex_invn_ws = nullptr,  /* [V] optional pre-allocated pole inv-norm f64 scratch */
+    float* d_reflex_gpoles_ws = nullptr  /* [V, d_form] optional unprojected reflex pole grad scratch */
 );
 
 int cuda_frontend_f2_csr_bwd(
@@ -605,7 +820,8 @@ int cuda_frontend_f2_csr_bwd(
     cudaStream_t stream = 0,
     const float* d_prev_f2_s_raw = nullptr,
     const uint32_t* d_prev_f2_patch_len = nullptr,
-    uint32_t vocab_size = 256u          /* [V >= 2] pole vocabulary size (fixes V4-01!) */
+    uint32_t vocab_size = 256u,         /* [V >= 2] pole vocabulary size (fixes V4-01!) */
+    float* d_scratch_byte_gms = nullptr /* [B * T, d_world] optional SMEM-privatized pullback scratch */
 );
 
 int cuda_s1_g0_partition_3way(
@@ -790,7 +1006,8 @@ int cuda_mos_grouped_2bit_bwd(
     float* d_gtan_u_out,
     float* d_gtan_a_out,
     float* d_gtan_b_out,
-    uint64_t step_seed
+    uint64_t step_seed,
+    float* d_mos_gq_ws = nullptr
 );
 
 int cuda_harmonic_block_cayley_mixer_step(
@@ -816,7 +1033,11 @@ int cuda_harmonic_block_cayley_mixer_step(
     cudaStream_t stream = 0,
     float* d_gemm_rot_scratch = nullptr,
     float* d_gemm_xa_scratch = nullptr,
-    const uint32_t* d_N_active = nullptr
+    const uint32_t* d_N_active = nullptr,
+    const uint8_t* d_ta_2bit = nullptr,
+    const uint8_t* d_tb_2bit = nullptr,
+    float host_gamma = 0.0f,
+    int r_s = 0
 );
 
 int cuda_harmonic_block_cayley_mixer_bwd(
@@ -847,7 +1068,11 @@ int cuda_harmonic_block_cayley_mixer_bwd(
     cudaStream_t stream = 0,
     float* d_gemm_rot_scratch = nullptr,
     float* d_gemm_xa_scratch = nullptr,
-    const uint32_t* d_N_active = nullptr
+    const uint32_t* d_N_active = nullptr,
+    const uint8_t* d_ta_2bit = nullptr,
+    const uint8_t* d_tb_2bit = nullptr,
+    float host_gamma = 0.0f,
+    int r_s = 0
 );
 
 /* --- scache_uscar_rrr.cu --- */
@@ -931,7 +1156,8 @@ int cuda_uscar_query_o1(
     float* d_out_bus_delta,         /* [N_p_max, d_bus] */
     cudaStream_t stream = 0,
     int32_t* d_top_bkts_scratch = nullptr,
-    const uint32_t* d_gate_nonzero = nullptr
+    const uint32_t* d_gate_nonzero = nullptr,
+    uint32_t* d_uscar_hits = nullptr
 );
 
 size_t cuda_scache_bus_workspace_floats(
@@ -944,7 +1170,10 @@ size_t cuda_scache_bus_workspace_floats(
     uint32_t G,
     int r_s,
     int r_fast,
-    int need_bwd
+    int need_bwd,
+    uint32_t ring_len = 0u,
+    uint32_t biorth_slots = 0u,
+    uint32_t biorth_buckets = 0u
 );
 
 int cuda_proper_time_so2_rotate_pulses(
@@ -1020,7 +1249,9 @@ int cuda_scache_bus_full_fwd_bwd(
     float* d_pulse_hf_phase_inout = nullptr,
     float* d_out_prop_t_pulse = nullptr,
     int tc_r_s = -1,
-    int tc_r_fast = -1
+    int tc_r_fast = -1,
+    float* d_grad_behrens_scharf = nullptr, /* [16, d_key] optional analytical Behrens-Scharf grad */
+    uint32_t* d_uscar_hits = nullptr        /* [1] optional atomic .uscar v2 hit counter */
 );
 
 /* Stage-7 Online RRR Minting + W_fast Deflation decoupled from Forward (run post-Step 8 Backward, BUG-10) */
@@ -1051,5 +1282,8 @@ int cuda_biorthogonal_conflict_free_tangent_merge(
     float ridge_gram,
     cudaStream_t stream = 0
 );
+
+/* Internal diagnostic for verifying O(1) macro-cycle transient sequence workspace in tests */
+size_t scar_titan_cuda_seq_arena_bytes(const ScarTitanCudaEngine* eng);
 
 #endif /* SCAR_CUDA_COMMON_CUH */

@@ -1,0 +1,42 @@
+[DEEP-CRYSTAL START 2026-11-30T02:42:33-03:00] GPU=NVIDIA L4 (22.0 GiB) src=/content/out_overnight/scarfield_v11_2_progressive_crystal.sfield.scar crystal_steps=360 pole_steps=60 out_dir=/content/out_overnight (stage=/content/out_overnight)
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+[C0 INITIAL PURE CRYSTAL 2026-11-30T02:45:53-03:00] {'pt_bpb': 4.0498, 'en_bpb': 4.7736, 'mean_bpb': 4.4117, 'pt_miss': 0.0537, 'en_miss': 0.0898} | attach_diff=0.00e+00
+W1130 05:46:38.758000 3185 torch/_inductor/utils.py:1806] [0/0] Not enough SMs to use max_autotune_gemm mode
+[AUTOTUNE CRYSTAL BSZ=16] OK! peak_vram=6785.0 MiB (limit=18050.5 MiB)
+[ACTIVE ENVELOPE 2026-11-30T02:48:21-03:00] bsz=16 max_seq=320 tiles=16 tokens/step=5120
+  [M3a step   1/360 2026-11-30T02:49:01-03:00] loss_cap=0.3475 lr=2.45e-03 19.58s/step (262 B/s) vram={'allocated_mb': 2462.3, 'reserved_mb': 8010.0, 'max_allocated_mb': 6793.3, 'max_reserved_mb': 8010.0, 'frag_pct': 69.26}
+  [M3a step  16/360 2026-11-30T02:53:57-03:00] loss_cap=0.4517 lr=2.44e-03 18.53s/step (276 B/s) vram={'allocated_mb': 2463.3, 'reserved_mb': 8532.0, 'max_allocated_mb': 6794.0, 'max_reserved_mb': 8532.0, 'frag_pct': 71.13}
+  [M3a step  32/360 2026-11-30T02:59:05-03:00] loss_cap=0.5579 lr=2.41e-03 19.21s/step (267 B/s) vram={'allocated_mb': 2463.6, 'reserved_mb': 8532.0, 'max_allocated_mb': 6794.6, 'max_reserved_mb': 8532.0, 'frag_pct': 71.13}
+[CKPT M3a 45/360 2026-11-30T03:03:38-03:00] {'pt_bpb': 3.8367, 'en_bpb': 4.3092, 'mean_bpb': 4.0729, 'pt_miss': 0.0452, 'en_miss': 0.0629} ★ NEW BEST! | sample=''
+  [M3a step  48/360 2026-11-30T03:04:51-03:00] loss_cap=0.3037 lr=2.36e-03 3.18s/step (1612 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8536.0, 'max_allocated_mb': 6802.9, 'max_reserved_mb': 8536.0, 'frag_pct': 71.02}
+  [M3a step  64/360 2026-11-30T03:10:00-03:00] loss_cap=0.3689 lr=2.30e-03 19.30s/step (265 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8538.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8538.0, 'frag_pct': 71.03}
+  [M3a step  80/360 2026-11-30T03:15:08-03:00] loss_cap=0.2371 lr=2.22e-03 19.30s/step (265 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8538.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8538.0, 'frag_pct': 71.03}
+[CKPT M3a 90/360 2026-11-30T03:18:34-03:00] {'pt_bpb': 3.8305, 'en_bpb': 4.3516, 'mean_bpb': 4.0911, 'pt_miss': 0.048, 'en_miss': 0.0659}  | sample=''
+  [M3a step  96/360 2026-11-30T03:20:39-03:00] loss_cap=0.3699 lr=2.12e-03 6.83s/step (749 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8538.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8538.0, 'frag_pct': 71.03}
+  [M3a step 112/360 2026-11-30T03:25:47-03:00] loss_cap=0.1509 lr=2.01e-03 19.28s/step (265 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8538.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8538.0, 'frag_pct': 71.03}
+  [M3a step 128/360 2026-11-30T03:30:57-03:00] loss_cap=0.5157 lr=1.89e-03 19.37s/step (264 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8538.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8538.0, 'frag_pct': 71.03}
+[CKPT M3a 135/360 2026-11-30T03:33:25-03:00] {'pt_bpb': 3.7807, 'en_bpb': 4.2552, 'mean_bpb': 4.0179, 'pt_miss': 0.0395, 'en_miss': 0.0629} ★ NEW BEST! | sample=''
+  [M3a step 144/360 2026-11-30T03:36:29-03:00] loss_cap=0.3492 lr=1.76e-03 10.54s/step (486 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8578.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8578.0, 'frag_pct': 71.17}
+  [M3a step 160/360 2026-11-30T03:41:37-03:00] loss_cap=0.2909 lr=1.63e-03 19.26s/step (266 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8578.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8578.0, 'frag_pct': 71.17}
+  [M3a step 176/360 2026-11-30T03:46:46-03:00] loss_cap=0.2909 lr=1.49e-03 19.33s/step (265 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8738.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8738.0, 'frag_pct': 71.69}
+[CKPT M3a 180/360 2026-11-30T03:48:12-03:00] {'pt_bpb': 3.945, 'en_bpb': 4.2613, 'mean_bpb': 4.1032, 'pt_miss': 0.0508, 'en_miss': 0.0509}  | sample=''
+  [M3a step 192/360 2026-11-30T03:52:18-03:00] loss_cap=0.3679 lr=1.35e-03 14.40s/step (356 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8742.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8742.0, 'frag_pct': 71.71}
+  [M3a step 208/360 2026-11-30T03:57:28-03:00] loss_cap=0.3429 lr=1.21e-03 19.37s/step (264 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8762.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8762.0, 'frag_pct': 71.77}
+  [M3a step 224/360 2026-11-30T04:02:39-03:00] loss_cap=0.2304 lr=1.08e-03 19.46s/step (263 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8822.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8822.0, 'frag_pct': 71.96}
+[CKPT M3a 225/360 2026-11-30T04:03:06-03:00] {'pt_bpb': 3.9028, 'en_bpb': 4.4812, 'mean_bpb': 4.192, 'pt_miss': 0.0537, 'en_miss': 0.0719}  | sample=''
+  [M3a step 240/360 2026-11-30T04:08:13-03:00] loss_cap=0.2069 lr=9.50e-04 18.23s/step (281 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8822.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8822.0, 'frag_pct': 71.96}
+  [M3a step 256/360 2026-11-30T04:13:24-03:00] loss_cap=0.2720 lr=8.33e-04 19.41s/step (264 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8822.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8822.0, 'frag_pct': 71.96}
+[CKPT M3a 270/360 2026-11-30T04:18:11-03:00] {'pt_bpb': 3.9145, 'en_bpb': 4.331, 'mean_bpb': 4.1227, 'pt_miss': 0.0508, 'en_miss': 0.0689}  | sample=''
+  [M3a step 272/360 2026-11-30T04:18:57-03:00] loss_cap=0.1262 lr=7.28e-04 1.95s/step (2621 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8822.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8822.0, 'frag_pct': 71.96}
+  [M3a step 288/360 2026-11-30T04:24:08-03:00] loss_cap=0.2621 lr=6.38e-04 19.44s/step (263 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8822.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8822.0, 'frag_pct': 71.96}
+  [M3a step 304/360 2026-11-30T04:29:20-03:00] loss_cap=0.2699 lr=5.62e-04 19.47s/step (263 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8822.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8822.0, 'frag_pct': 71.96}
+[CKPT M3a 315/360 2026-11-30T04:33:08-03:00] {'pt_bpb': 3.7837, 'en_bpb': 4.318, 'mean_bpb': 4.0508, 'pt_miss': 0.0424, 'en_miss': 0.0689}  | sample=''
+  [M3a step 320/360 2026-11-30T04:34:54-03:00] loss_cap=0.0845 lr=5.04e-04 5.68s/step (902 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8822.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8822.0, 'frag_pct': 71.96}
+  [M3a step 336/360 2026-11-30T04:40:07-03:00] loss_cap=0.4757 lr=4.64e-04 19.53s/step (262 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8822.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8822.0, 'frag_pct': 71.96}
+  [M3a step 352/360 2026-11-30T04:45:18-03:00] loss_cap=0.1656 lr=4.44e-04 19.49s/step (263 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8822.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8822.0, 'frag_pct': 71.96}
+[CKPT M3a 360/360 2026-11-30T04:48:07-03:00] {'pt_bpb': 3.8671, 'en_bpb': 4.2761, 'mean_bpb': 4.0716, 'pt_miss': 0.048, 'en_miss': 0.0569}  | sample=''
+[M3b DEEP POLE CO-ADAPTATION 2026-11-30T05:03:30-03:00] {'pt_bpb': 3.7387, 'en_bpb': 4.2898, 'mean_bpb': 4.0142, 'pt_miss': 0.0367, 'en_miss': 0.0659} (15.07s/step)
+[SELECTED WINNING DEEP CRYSTAL 2026-11-30T05:03:46-03:00] winner=M3b_deep_poles_60 mean_bpb=4.0142
+[PHASE 3 ORGAN REALIGN CHECK 2026-11-30T05:10:16-03:00] {'pt_bpb': 3.7621, 'en_bpb': 4.2258, 'mean_bpb': 3.9939, 'pt_miss': 0.0367, 'en_miss': 0.0569} vs best_bpb=4.0142
+
+[DEEP-CRYSTAL COMPLETE 2026-11-30T05:13:37-03:00] winner=M3b_deep_poles_60+organ_aligned PT_BPB=3.7621 (smooth=3.5983) EN_BPB=4.2258 (smooth=3.9365) 3D=0.114314 export_diff=0.00e+00 sfield=30710400B

@@ -1,0 +1,42 @@
+{
+  "stop_reason": "SATURATED_VORONOI_CRYSTAL_LOCK_AND_VAL_PLATEAU",
+  "d_model": 512, "cycles": 2, "base_rank": 8, "scar_rank": 8, "mos_experts": 8, "mos_topk": 1,
+  "batch_size": 32, "seq_len": 512, "steps_run": 880, "max_steps": 1000,
+  "total_bytes_seen": 14417920, "train_sec": 10921.527,
+  "steps_per_sec": 0.0806, "kib_per_sec": 1.29,
+  "scache_bytes": 16812736, "scache_delta_bytes": 0,
+  "val_t0": {"cap_loss": 2.924686, "top1_acc": 1.621, "cap_recall": 1.728, "vac_rate": 0.000},
+  "best_val_cap_loss": 0.073886, "best_val_step": 720,
+  "final": {"train_loss": 0.559752, "train_cap": 0.456928, "grad_norm": 0.046497, "e8_flips": 0, "voronoi_rate": 0.0000000, "ema_voronoi_rate": 0.0000425, "rrr_drains": 0, "val_cap_loss": 0.074647, "val_top1_acc": 65.509, "val_cap_recall": 99.440},
+  "export_0ulp": {"cuda_logit_cos": 1.00000000, "cuda_max_abs_diff": 0.000e+00, "cpu_logit_cos": 1.00000000},
+  "ghost_jump_samples": [
+    {"lcs_bytes": 8, "text": "Once upon a time, there was a little aookst|>\nOnttoonnsm.\n<|entooons annzzooisthenncoo. The at|>\u00e2\u0080\u0099t|>\nOnne toonn.\n<|>\nOneeattoons.\n<|>\nOnetoons.\n<|>\nOnetoons.\n<|>\nOnetooffrizzoo se toons.\n<|>\nOnetooffrizzoo sent|>\nOn"},
+    {"lcs_bytes": 8, "text": "One sunny morning, Lily found a seroooonn.\n<|>\nOnttoons.\n<|>\nOnttoons.\n<|>\nOnttoonssaithooonn.\n<|>\nOnttoonssaithooon. Henksooniss.\n<|eeioo. Tan.\n<|entoooiss.\n<|eee toons.\n<|Jmmoo ss.\n<|emoothe an.zzooo san..\nOnee"},
+    {"lcs_bytes": 10, "text": "Tom and his dog went to the aneloo. TTnne toonns.\n<|e toonnsm.<|>\nOnttoonssm..\nToonss.\n<|endoo ss.\n<|Tmmorns.\n<|endoo. Tineet|>\u00e2\u0080\u0099t|>\nOnne Tookn\u0099sssfftoo s.\n<|The tooffrrz<|>\nOnero<|>\nOnrro<|>\nOnrro<|>\nOnrro<"}
+  ],
+  "history": [
+    {"step": 1, "sec": 12.80, "lr_sc": 1.0000, "tr_loss": 3.75100, "tr_cap": 2.92327, "grad": 0.4151, "flips": 0, "vor": 0.000000, "rrr": 0, "val_cap": 2.45615, "val_acc": 1.62, "val_rec": 3.33},
+    {"step": 40, "sec": 484.71, "lr_sc": 0.9964, "tr_loss": 0.64478, "tr_cap": 0.52051, "grad": 0.0333, "flips": 28602, "vor": 0.410759, "rrr": 0, "val_cap": 0.07496, "val_acc": 60.13, "val_rec": 99.42},
+    {"step": 80, "sec": 993.62, "lr_sc": 0.9851, "tr_loss": 0.57545, "tr_cap": 0.47161, "grad": 0.0433, "flips": 7004, "vor": 0.100586, "rrr": 0, "val_cap": 0.07753, "val_acc": 62.56, "val_rec": 99.47},
+    {"step": 120, "sec": 1488.96, "lr_sc": 0.9664, "tr_loss": 0.55410, "tr_cap": 0.45145, "grad": 0.0466, "flips": 3104, "vor": 0.044577, "rrr": 0, "val_cap": 0.07918, "val_acc": 63.66, "val_rec": 99.47},
+    {"step": 160, "sec": 1978.80, "lr_sc": 0.9406, "tr_loss": 0.55388, "tr_cap": 0.45166, "grad": 0.0591, "flips": 1959, "vor": 0.028134, "rrr": 0, "val_cap": 0.07741, "val_acc": 64.11, "val_rec": 99.47},
+    {"step": 200, "sec": 2464.09, "lr_sc": 0.9081, "tr_loss": 0.55816, "tr_cap": 0.45515, "grad": 0.0501, "flips": 923, "vor": 0.013255, "rrr": 0, "val_cap": 0.07417, "val_acc": 64.45, "val_rec": 99.50},
+    {"step": 240, "sec": 2956.06, "lr_sc": 0.8693, "tr_loss": 0.55583, "tr_cap": 0.45294, "grad": 0.0574, "flips": 475, "vor": 0.006822, "rrr": 0, "val_cap": 0.08142, "val_acc": 64.61, "val_rec": 99.36},
+    {"step": 280, "sec": 3444.72, "lr_sc": 0.8250, "tr_loss": 0.56542, "tr_cap": 0.46181, "grad": 0.0534, "flips": 224, "vor": 0.003217, "rrr": 0, "val_cap": 0.07454, "val_acc": 64.74, "val_rec": 99.44},
+    {"step": 320, "sec": 3934.40, "lr_sc": 0.7758, "tr_loss": 0.53551, "tr_cap": 0.43460, "grad": 0.0493, "flips": 134, "vor": 0.001924, "rrr": 0, "val_cap": 0.07570, "val_acc": 65.01, "val_rec": 99.42},
+    {"step": 360, "sec": 4428.39, "lr_sc": 0.7224, "tr_loss": 0.55183, "tr_cap": 0.44979, "grad": 0.0525, "flips": 56, "vor": 0.000804, "rrr": 0, "val_cap": 0.07964, "val_acc": 64.96, "val_rec": 99.34},
+    {"step": 400, "sec": 4921.77, "lr_sc": 0.6657, "tr_loss": 0.55514, "tr_cap": 0.45188, "grad": 0.0578, "flips": 12, "vor": 0.000172, "rrr": 0, "val_cap": 0.07832, "val_acc": 65.11, "val_rec": 99.41},
+    {"step": 440, "sec": 5418.95, "lr_sc": 0.6067, "tr_loss": 0.53152, "tr_cap": 0.43101, "grad": 0.0532, "flips": 6, "vor": 0.000086, "rrr": 0, "val_cap": 0.07976, "val_acc": 64.96, "val_rec": 99.30},
+    {"step": 480, "sec": 5915.43, "lr_sc": 0.5462, "tr_loss": 0.54771, "tr_cap": 0.44556, "grad": 0.0539, "flips": 2, "vor": 0.000029, "rrr": 0, "val_cap": 0.07882, "val_acc": 65.04, "val_rec": 99.39},
+    {"step": 520, "sec": 6410.51, "lr_sc": 0.4853, "tr_loss": 0.54501, "tr_cap": 0.44303, "grad": 0.0489, "flips": 0, "vor": 0.000000, "rrr": 0, "val_cap": 0.07835, "val_acc": 65.07, "val_rec": 99.38},
+    {"step": 560, "sec": 6906.41, "lr_sc": 0.4248, "tr_loss": 0.53619, "tr_cap": 0.43519, "grad": 0.0484, "flips": 0, "vor": 0.000000, "rrr": 0, "val_cap": 0.07644, "val_acc": 65.28, "val_rec": 99.43},
+    {"step": 600, "sec": 7402.83, "lr_sc": 0.3657, "tr_loss": 0.54361, "tr_cap": 0.44231, "grad": 0.0495, "flips": 0, "vor": 0.000000, "rrr": 0, "val_cap": 0.07748, "val_acc": 65.30, "val_rec": 99.40},
+    {"step": 640, "sec": 7901.30, "lr_sc": 0.3090, "tr_loss": 0.51851, "tr_cap": 0.41885, "grad": 0.0467, "flips": 0, "vor": 0.000000, "rrr": 0, "val_cap": 0.07757, "val_acc": 65.23, "val_rec": 99.41},
+    {"step": 680, "sec": 8405.69, "lr_sc": 0.2555, "tr_loss": 0.55571, "tr_cap": 0.45269, "grad": 0.0480, "flips": 0, "vor": 0.000000, "rrr": 0, "val_cap": 0.07594, "val_acc": 65.38, "val_rec": 99.43},
+    {"step": 720, "sec": 8910.43, "lr_sc": 0.2062, "tr_loss": 0.54786, "tr_cap": 0.44573, "grad": 0.0529, "flips": 0, "vor": 0.000000, "rrr": 0, "val_cap": 0.07389, "val_acc": 65.44, "val_rec": 99.46},
+    {"step": 760, "sec": 9412.76, "lr_sc": 0.1617, "tr_loss": 0.54079, "tr_cap": 0.43914, "grad": 0.0520, "flips": 0, "vor": 0.000000, "rrr": 0, "val_cap": 0.07561, "val_acc": 65.44, "val_rec": 99.44},
+    {"step": 800, "sec": 9915.90, "lr_sc": 0.1228, "tr_loss": 0.53942, "tr_cap": 0.43780, "grad": 0.0482, "flips": 0, "vor": 0.000000, "rrr": 0, "val_cap": 0.07426, "val_acc": 65.53, "val_rec": 99.43},
+    {"step": 840, "sec": 10419.03, "lr_sc": 0.0901, "tr_loss": 0.56389, "tr_cap": 0.46102, "grad": 0.0482, "flips": 0, "vor": 0.000000, "rrr": 0, "val_cap": 0.07461, "val_acc": 65.50, "val_rec": 99.45},
+    {"step": 880, "sec": 10921.53, "lr_sc": 0.0641, "tr_loss": 0.55975, "tr_cap": 0.45693, "grad": 0.0465, "flips": 0, "vor": 0.000000, "rrr": 0, "val_cap": 0.07465, "val_acc": 65.51, "val_rec": 99.44}
+  ]
+}

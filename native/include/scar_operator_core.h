@@ -1,0 +1,443 @@
+/*
+ * native/include/scar_operator_core.h
+ *
+ * Canonical Single-Source DRY Layer for Unified Scar Operators (libscar_codec):
+ *   1. Bit-exact IEEE-754 binary16 (FP16) RNE conversion & 2^E + FP16 column equilibration (d_eq_f16)
+ *   2. Canonical E8 / 2-bit Ternary / UVV / xa_scratch / .sfield.scar v9 sizing contracts
+ *   3. Strict 2-bit ternary matrix validator (rejects 0b11 slots and non-zero trailing tail bits)
+ *   4. Single-source .sfield.scar v9 descriptor validators (F32/E8+Ternary/MoS) shared by CPU/Metal/CUDA/Expander
+ *   5. Deterministic Zero-Gaussian 2D equilibrated ternary scar factorizer & row evaluator (Wave 3 .scar v6 & SZR6)
+ */
+
+#ifndef SCAR_OPERATOR_CORE_H
+#define SCAR_OPERATOR_CORE_H
+
+#include "scar_api.h"
+#include "scar_containers.h"
+#include "scar_math_2e.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ============================================================================
+ * 1. Bit-Exact IEEE-754 Binary16 (FP16) Conversion & 2^E + FP16 Equilibration
+ * ============================================================================ */
+
+SCAR_HD uint16_t scar_f32_to_f16_bits(float x) {
+    uint32_t bits = scar_f32_to_bits(x);
+    uint16_t sign = (uint16_t)((bits >> 16) & 0x8000u);
+    int32_t  exp  = (int32_t)((bits >> 23) & 0xFFu);
+    uint32_t mant = bits & 0x007FFFFFu;
+
+    if (exp == 255) {
+        if (mant == 0u) {
+            return (uint16_t)(sign | 0x7C00u);
+        }
+        uint16_t qnan_payload = (uint16_t)(mant >> 13);
+        return (uint16_t)(sign | 0x7E00u | qnan_payload);
+    }
+
+    int32_t h_exp = exp - 127 + 15;
+    if (h_exp >= 31) {
+        return (uint16_t)(sign | 0x7C00u);
+    }
+    if (h_exp <= 0) {
+        if (h_exp < -10) {
+            return sign;
+        }
+        uint32_t sig      = mant | 0x00800000u;
+        uint32_t shift    = (uint32_t)(14 - h_exp);
+        uint32_t half_ulp = 1u << (shift - 1u);
+        uint32_t rem_mask = (1u << shift) - 1u;
+        uint32_t rem      = sig & rem_mask;
+        uint32_t h_mant   = sig >> shift;
+        if (rem > half_ulp || (rem == half_ulp && (h_mant & 1u) != 0u)) {
+            ++h_mant;
+        }
+        return (uint16_t)(sign | (uint16_t)h_mant);
+    }
+
+    uint32_t rem    = mant & 0x1FFFu;
+    uint32_t h_mant = mant >> 13;
+    if (rem > 0x1000u || (rem == 0x1000u && (h_mant & 1u) != 0u)) {
+        ++h_mant;
+        if (h_mant == 0x0400u) {
+            h_mant = 0u;
+            ++h_exp;
+            if (h_exp >= 31) {
+                return (uint16_t)(sign | 0x7C00u);
+            }
+        }
+    }
+    return (uint16_t)(sign | (uint16_t)((uint32_t)h_exp << 10) | (uint16_t)h_mant);
+}
+
+SCAR_HD float scar_f16_bits_to_f32(uint16_t h) {
+    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
+    uint32_t exp  = (uint32_t)((h >> 10) & 0x1Fu);
+    uint32_t mant = (uint32_t)(h & 0x03FFu);
+
+    if (exp == 0u) {
+        if (mant == 0u) {
+            return scar_bits_to_f32(sign);
+        }
+        int32_t e = -14;
+        while ((mant & 0x0400u) == 0u) {
+            mant <<= 1;
+            --e;
+        }
+        mant &= 0x03FFu;
+        return scar_bits_to_f32(sign | ((uint32_t)(e + 127) << 23) | (mant << 13));
+    }
+    if (exp == 31u) {
+        if (mant == 0u) {
+            return scar_bits_to_f32(sign | 0x7F800000u);
+        }
+        return scar_bits_to_f32(sign | 0x7FC00000u | (mant << 13));
+    }
+    return scar_bits_to_f32(sign | ((exp + (127u - 15u)) << 23) | (mant << 13));
+}
+
+/* Overflow/underflow-immune per-channel 2^E + FP16 equilibration across [1e-45f .. FLT_MAX] */
+SCAR_HD void scar_equilibrate_amax_2e_f16(
+    float amax,
+    uint16_t* out_m_f16,
+    int16_t* out_exp2,
+    float* out_fwd_s1,
+    float* out_fwd_s2,
+    float* out_m_q
+) {
+    float s1 = 1.0f, s2 = 1.0f, inv_s1 = 1.0f, inv_s2 = 1.0f;
+    int e_exp = 0, is_zero = 1;
+    scar_pow2_scales_from_amax_2e(amax, &s1, &s2, &inv_s1, &inv_s2, &e_exp, &is_zero);
+    (void)inv_s1;
+    (void)inv_s2;
+
+    if (is_zero) {
+        if (out_m_f16)  *out_m_f16  = 0x3C00u; /* +1.0f */
+        if (out_exp2)   *out_exp2   = 0;
+        if (out_fwd_s1) *out_fwd_s1 = 1.0f;
+        if (out_fwd_s2) *out_fwd_s2 = 1.0f;
+        if (out_m_q)    *out_m_q    = 1.0f;
+        return;
+    }
+
+    float m = (scar_core_abs_f32(scar_sanitize_f32(amax)) * s1) * s2;
+    if (!(m > 0.0f)) m = 1.0f;
+    uint16_t m_f16 = scar_f32_to_f16_bits(m);
+    if ((m_f16 & 0x8000u) != 0u || (m_f16 & 0x7C00u) == 0x7C00u || (m_f16 & 0x7FFFu) == 0u) {
+        m_f16 = 0x3C00u;
+    }
+    float m_q = scar_f16_bits_to_f32(m_f16);
+    if (out_m_f16)  *out_m_f16  = m_f16;
+    if (out_exp2)   *out_exp2   = (int16_t)e_exp;
+    if (out_fwd_s1) *out_fwd_s1 = s1;
+    if (out_fwd_s2) *out_fwd_s2 = s2;
+    if (out_m_q)    *out_m_q    = m_q;
+}
+
+/* Fail-closed decoder for stored (m_f16, exp2) column equilibration factors */
+SCAR_HD int scar_decode_equilibration_2e_f16(
+    uint16_t m_f16,
+    int16_t exp2,
+    float* out_m_q,
+    float* out_inv_s1,
+    float* out_inv_s2
+) {
+    if ((m_f16 & 0x8000u) != 0u || (m_f16 & 0x7C00u) == 0x7C00u || (m_f16 & 0x7FFFu) == 0u) {
+        return -1;
+    }
+    if (exp2 < -160 || exp2 > 130) {
+        return -1;
+    }
+    int e_int = (int)exp2;
+    int e1 = e_int / 2;
+    int e2 = e_int - e1;
+    if (out_m_q)    *out_m_q    = scar_f16_bits_to_f32(m_f16);
+    if (out_inv_s1) *out_inv_s1 = scar_pow2_exact_f32(e1);
+    if (out_inv_s2) *out_inv_s2 = scar_pow2_exact_f32(e2);
+    return 0;
+}
+
+/* ============================================================================
+ * 2. Canonical Single-Source Operator & Workspace Sizing Contracts
+ * ============================================================================ */
+
+SCAR_HD uint64_t scar_op_e8_bytes(uint32_t rows, uint32_t cols) {
+    return (uint64_t)rows * (uint64_t)(cols >> 3);
+}
+
+SCAR_HD uint64_t scar_op_ta_bytes(uint32_t rank_scar, uint32_t cols) {
+    return (uint64_t)rank_scar * (uint64_t)scar_ternary_row_bytes(cols);
+}
+
+SCAR_HD uint64_t scar_op_tb_bytes(uint32_t rows, uint32_t rank_scar) {
+    return (uint64_t)rows * (uint64_t)scar_ternary_row_bytes(rank_scar);
+}
+
+/* Per-row float stride for cuda_e8_ternary_gemm_fwd xa_scratch: reserves +2 trailing slots for (d_row_exp, d_row_zero) */
+SCAR_HD uint32_t scar_op_xa_scratch_per_row_floats(uint32_t r_tot) {
+    uint32_t need = r_tot + 2u;
+    return (need < 4u) ? 4u : need;
+}
+
+SCAR_HD size_t scar_op_uvv_vor_bytes(uint32_t rows, uint32_t cols, uint32_t vernier_bits) {
+    if (vernier_bits == 8u) return (size_t)rows * (size_t)cols;
+    if (vernier_bits == 4u) return (size_t)rows * (size_t)(cols >> 1);
+    return 0u;
+}
+
+SCAR_HD size_t scar_op_uvv_mom_bytes(uint32_t rows, uint32_t cols, uint32_t vernier_bits) {
+    if (vernier_bits == 4u) return (size_t)rows * (size_t)(cols >> 1);
+    return (size_t)rows * (size_t)cols;
+}
+
+SCAR_HD uint32_t scar_sfield_v9_max_descriptors(uint32_t num_cycles) {
+    return 40u + 26u * num_cycles;
+}
+
+/* ============================================================================
+ * 3. Strict 2-Bit Ternary Matrix & .sfield.scar v9 Single-Source Validators
+ * ============================================================================ */
+
+int scar_ternary_matrix_validate_2bit(const uint8_t* packed, uint32_t rows, uint32_t logical_cols);
+
+const ScarTensorDescV9* scar_sfield_v9_find_desc(
+    const ScarTensorDescV9* descs,
+    uint32_t n_descs,
+    uint16_t lid
+);
+
+/* Validates an F32 pole/buffer descriptor (POLE_F32 or BUF_F32).
+ * Fail-closed: if the descriptor is present in `descs` (even when required == 0),
+ * any kind/dim/alignment/bounds/NaN/Inf violation returns -1. */
+int scar_sfield_v9_validate_f32_desc(
+    const uint8_t* base,
+    size_t file_len,
+    const ScarTensorDescV9* descs,
+    uint32_t n_descs,
+    uint16_t lid,
+    uint16_t exp_kind,
+    uint32_t min_rows,
+    uint32_t min_cols,
+    uint64_t min_bytes,
+    int required,
+    const ScarTensorDescV9** out_desc_opt,
+    const float** out_ptr_opt
+);
+
+/* Validates a unified E8 + 2-bit ternary scar operator (E8_CODES + optional TERN_PACKED TA/TB).
+ * When de->rank == 0 and allow_dormant_tri_ta_tb != 0, validates V3-10 dormant TRI_COMPASS TA/TB
+ * against hdr_scar_rank while outputting *out_da_opt = NULL and *out_db_opt = NULL. */
+int scar_sfield_v9_validate_e8_scar_op(
+    const uint8_t* base,
+    size_t file_len,
+    const ScarTensorDescV9* descs,
+    uint32_t n_descs,
+    uint16_t lid_e8,
+    uint16_t lid_ta,
+    uint16_t lid_tb,
+    uint32_t min_rows,
+    uint32_t max_rows,
+    uint32_t min_cols,
+    uint32_t max_cols,
+    uint32_t hdr_scar_rank,
+    int required,
+    int allow_dormant_tri_ta_tb,
+    const ScarTensorDescV9** out_de_opt,
+    const ScarTensorDescV9** out_da_opt,
+    const ScarTensorDescV9** out_db_opt
+);
+
+/* Validates a 5-descriptor MoS expert bank (MOS_P, MOS_KG, MOS_U, MOS_A, MOS_B). */
+int scar_sfield_v9_validate_mos_bank(
+    const uint8_t* base,
+    size_t file_len,
+    const ScarTensorDescV9* descs,
+    uint32_t n_descs,
+    uint16_t lid_p,
+    uint16_t lid_kg,
+    uint16_t lid_u,
+    uint16_t lid_a,
+    uint16_t lid_b,
+    uint32_t num_experts,
+    uint32_t d_cond,
+    uint32_t d_in,
+    uint32_t d_target,
+    uint32_t* out_mos_rank,
+    const ScarTensorDescV9** out_dp_opt,
+    const ScarTensorDescV9** out_dkg_opt,
+    const ScarTensorDescV9** out_du_opt,
+    const ScarTensorDescV9** out_da_opt,
+    const ScarTensorDescV9** out_db_opt
+);
+
+/* ============================================================================
+ * 4. Deterministic Zero-Gaussian 2D Equilibrated Ternary Scar Factorizer
+ *    (Used by Wave 3 2D .scar v6 & SZR6 Zarr v3 Codec)
+ * ============================================================================ */
+
+size_t scar_fit_2d_scratch_bytes(uint32_t rows, uint32_t cols, uint32_t max_scar_rank);
+
+int scar_fit_2d_equilibrated_scar_f32_with_arena(
+    const float* src,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t max_scar_rank,
+    uint16_t* out_deq_f16,      /* [cols] */
+    int16_t* out_col_exp2,      /* [cols] */
+    float* out_col_amax,        /* [cols] optional */
+    uint8_t* out_ta_2bit,       /* [max_scar_rank, (cols+3)>>2] when max_scar_rank > 0 */
+    uint8_t* out_tb_2bit,       /* [rows, (max_scar_rank+3)>>2] when max_scar_rank > 0 */
+    uint32_t* out_eff_rank,     /* <= max_scar_rank */
+    float* out_gamma_scar,
+    float* out_residual_eq,     /* [rows * cols] deflated equilibrated residual (0.0f on zero/NaN/Inf slots) */
+    ScarScratchArena* arena     /* Optional pre-allocated 64B arena (zero malloc!) */
+);
+
+int scar_fit_2d_equilibrated_scar_f32(
+    const float* src,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t max_scar_rank,
+    uint16_t* out_deq_f16,      /* [cols] */
+    int16_t* out_col_exp2,      /* [cols] */
+    float* out_col_amax,        /* [cols] optional */
+    uint8_t* out_ta_2bit,       /* [max_scar_rank, (cols+3)>>2] when max_scar_rank > 0 */
+    uint8_t* out_tb_2bit,       /* [rows, (max_scar_rank+3)>>2] when max_scar_rank > 0 */
+    uint32_t* out_eff_rank,     /* <= max_scar_rank */
+    float* out_gamma_scar,
+    float* out_residual_eq      /* [rows * cols] deflated equilibrated residual (0.0f on zero/NaN/Inf slots) */
+);
+
+void scar_eval_2d_ternary_scar_row_f32(
+    const uint8_t* ta_2bit,
+    const uint8_t* tb_2bit,
+    uint32_t row_idx,
+    uint32_t cols,
+    uint32_t eff_rank,
+    float gamma_scar,
+    float* out_row_f32          /* [cols] */
+);
+
+/* Bilateral Ruiz 2^E + FP16 & Per-Rank gamma_ranks[eff_rank] 2D Scar Factorizer (Stage A3 / SC2DSCAR v3) */
+size_t scar_fit_2d_bilateral_scratch_bytes(uint32_t rows, uint32_t cols, uint32_t max_scar_rank);
+
+int scar_fit_2d_bilateral_scar_f32_with_arena(
+    const float* src,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t max_scar_rank,
+    uint16_t* out_col_f16,      /* [cols] */
+    int16_t* out_col_exp2,      /* [cols] */
+    float* out_col_amax,        /* [cols] optional */
+    uint16_t* out_row_f16,      /* [rows] */
+    int16_t* out_row_exp2,      /* [rows] */
+    uint8_t* out_ta_2bit,       /* [max_scar_rank, (cols+3)>>2] when max_scar_rank > 0 */
+    uint8_t* out_tb_2bit,       /* [rows, (max_scar_rank+3)>>2] when max_scar_rank > 0 */
+    float* out_gamma_ranks,     /* [max_scar_rank] descending positive per-rank scales when max_scar_rank > 0 */
+    uint32_t* out_eff_rank,     /* <= max_scar_rank */
+    float* out_residual_eq,     /* [rows * cols] deflated equilibrated residual (0.0f on zero/NaN/Inf slots) */
+    ScarScratchArena* arena     /* Optional pre-allocated 64B arena (zero malloc!) */
+);
+
+void scar_eval_2d_ternary_scar_row_ranks_f32(
+    const uint8_t* ta_2bit,
+    const uint8_t* tb_2bit,
+    const float* gamma_ranks,   /* [eff_rank] */
+    uint32_t row_idx,
+    uint32_t cols,
+    uint32_t eff_rank,
+    float* out_row_f32          /* [cols] */
+);
+
+/* Single-source 2-sweep transactional ALS/ICM 5x5 per-rank deflated 2-bit ternary scar factorizer
+ * on an already equilibrated float32 matrix `x_fit [rows, cols]` (with optional `nz_mask [rows*cols]`).
+ * Writes packed `out_ta_2bit`, `out_tb_2bit`, descending `out_gamma_ranks`, `*out_eff_rank`,
+ * and optionally exact FP64 residual `out_residual_opt [rows, cols]` against `x_orig_for_res_opt` (or `x_fit`). */
+int scar_extract_2d_deflated_ternary_ranks_f32(
+    const float* x_fit,
+    const float* x_orig_for_res_opt,
+    const uint8_t* nz_mask_opt,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t max_scar_rank,
+    uint8_t* out_ta_2bit,
+    uint8_t* out_tb_2bit,
+    float* out_gamma_ranks,
+    uint32_t* out_eff_rank,
+    float* out_residual_opt,
+    ScarScratchArena* arena
+);
+
+/* Single-source FP64 SPD Cholesky solver A x = b (in-place lower factor in `a_mat [n*n]`,
+ * solution written to `x_out [n]`, zero malloc). Returns 0 on success, -1 if non-SPD/non-finite. */
+int scar_spd_cholesky_solve_f64(
+    double* a_mat,
+    const double* b_rhs,
+    double* x_out,
+    uint32_t n
+);
+
+/* ============================================================================
+ * 5. Single-Source O(1) ScarBusStateO1 Arena Layout (CPU / Metal / CUDA)
+ * ============================================================================ */
+
+typedef struct {
+    uint32_t batch_size;
+    uint32_t d_bus;
+    uint32_t d_key;
+    uint32_t d_world;
+    uint32_t num_subspaces;
+    uint32_t ring_len;
+    uint32_t biorth_slots;
+    uint32_t biorth_buckets; /* Canonicalized: (raw_bbk > 0 && bs >= raw_bbk) ? raw_bbk : 1u */
+    int      has_ring;
+    int      has_biorth;
+    int      has_tri_hist;
+    size_t   prefix_bytes;   /* 64B-aligned prefix (64 on Metal, 0 on CPU/CUDA) */
+    size_t   total_bytes;    /* Strictly O(1) in sequence length T */
+    size_t   off_w_fast;
+    size_t   off_k_prev;
+    size_t   off_has_prev_key;
+    size_t   off_proper_time;
+    size_t   off_ring_keys;
+    size_t   off_ring_vals;
+    size_t   off_ring_valid;
+    size_t   off_ring_head;
+    size_t   off_biorth_keys;
+    size_t   off_biorth_dual_keys;
+    size_t   off_biorth_vals;
+    size_t   off_biorth_world_anchors;
+    size_t   off_biorth_salience;
+    size_t   off_biorth_valid;
+    size_t   off_h_origin;
+    size_t   off_h_prev;
+    size_t   off_recent_bytes;
+    size_t   off_recent_len;
+    size_t   off_rrr_drain_count;
+    size_t   off_f2_prev_s_raw;
+    size_t   off_f2_patch_len;
+} ScarBusArenaLayout;
+
+int scar_bus_state_compute_layout(
+    const ScarEngineConfig* cfg,
+    uint32_t batch_size,
+    size_t prefix_bytes,
+    int has_tri_compass_op,
+    ScarBusArenaLayout* out_lay
+);
+
+void scar_bus_state_bind_arena(
+    ScarBusStateO1* out_st,
+    void* arena_base,
+    int on_device,
+    const ScarBusArenaLayout* lay
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SCAR_OPERATOR_CORE_H */

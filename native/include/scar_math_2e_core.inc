@@ -14,6 +14,7 @@
  *   SCAR_M2E_F32_BITS(x) : bit-exact float -> u32 reinterpretation
  *   SCAR_M2E_BITS_F32(u) : bit-exact u32 -> float reinterpretation
  *   SCAR_M2E_FLT_MAX     : maximum finite IEEE-754 binary32 (3.402823466e+38f)
+ *   SCAR_M2E_SQRTF(x)    : single-precision square root (sqrtf in C/CUDA, sqrt in MSL)
  */
 
 SCAR_M2E_FN int scar_core_isfinite_f32(float x) {
@@ -119,4 +120,59 @@ SCAR_M2E_FN SCAR_M2E_U8 scar_core_vocab_token_to_nonvac_byte(SCAR_M2E_U32 v) {
     return (v <= (SCAR_M2E_U32)255u)
         ? (SCAR_M2E_U8)v
         : (SCAR_M2E_U8)((SCAR_M2E_U32)1u + ((v - (SCAR_M2E_U32)1u) % (SCAR_M2E_U32)255u));
+}
+
+/* Single-source active-gate for unified E8 + 2-bit ternary scar operators */
+SCAR_M2E_FN int scar_core_op_is_active(float tau_base, SCAR_M2E_U32 rank_scar, float gamma_scar) {
+    float t = scar_core_sanitize_f32(tau_base);
+    float g = scar_core_sanitize_f32(gamma_scar);
+    return (t != 0.0f) || (rank_scar > (SCAR_M2E_U32)0u && g != 0.0f);
+}
+
+/* Overflow-safe packed 2-bit ternary row byte width: ceil(logical_cols / 4) */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_ternary_row_bytes(SCAR_M2E_U32 logical_cols) {
+    return (logical_cols >> (SCAR_M2E_U32)2u) + (((logical_cols & (SCAR_M2E_U32)3u) != (SCAR_M2E_U32)0u) ? (SCAR_M2E_U32)1u : (SCAR_M2E_U32)0u);
+}
+
+/* Exact mask of active low 2-bit slots in the final packed byte of a ternary row */
+SCAR_M2E_FN SCAR_M2E_U8 scar_core_ternary_tail_mask(SCAR_M2E_U32 logical_cols) {
+    SCAR_M2E_U32 rem = logical_cols & (SCAR_M2E_U32)3u;
+    return (rem == (SCAR_M2E_U32)0u)
+        ? (SCAR_M2E_U8)0xFFu
+        : (SCAR_M2E_U8)(((SCAR_M2E_U32)1u << ((SCAR_M2E_U32)2u * rem)) - (SCAR_M2E_U32)1u);
+}
+
+/* Branchless SWAR detector: returns 1 iff any of the 4 2-bit slots in byte b equals invalid 0b11 */
+SCAR_M2E_FN int scar_core_ternary_byte_has_invalid_11(SCAR_M2E_U8 b) {
+    SCAR_M2E_U32 u = (SCAR_M2E_U32)b;
+    return (((u & (SCAR_M2E_U32)0x55u) & ((u >> (SCAR_M2E_U32)1u) & (SCAR_M2E_U32)0x55u)) != (SCAR_M2E_U32)0u) ? 1 : 0;
+}
+
+/* Single-source ASCII/control delimiter byte classifier for ByteShockFrontEnd */
+SCAR_M2E_FN int scar_core_is_delimiter_byte(SCAR_M2E_U8 b) {
+    SCAR_M2E_U32 u = (SCAR_M2E_U32)b;
+    if (u <= (SCAR_M2E_U32)0x2Fu) return 1;
+    if ((u >= (SCAR_M2E_U32)0x3Au && u <= (SCAR_M2E_U32)0x40u) ||
+        (u >= (SCAR_M2E_U32)0x5Bu && u <= (SCAR_M2E_U32)0x60u) ||
+        (u >= (SCAR_M2E_U32)0x7Bu && u <= (SCAR_M2E_U32)0x7Eu)) {
+        return 1;
+    }
+    return 0;
+}
+
+/* Overflow-free algebraic sigmoid 0.5 * (1 + x / sqrt(1 + x^2)) in [0, 1] across +-FLT_MAX */
+SCAR_M2E_FN float scar_core_algebraic_sigmoid_f32(float x) {
+    float sx = scar_core_sanitize_f32(x);
+    if (scar_core_abs_f32(sx) > 1.0e6f) {
+        return (sx >= 0.0f) ? 1.0f : 0.0f;
+    }
+    return 0.5f * (1.0f + sx / SCAR_M2E_SQRTF(1.0f + sx * sx));
+}
+
+/* Single-source 2-bit packed ternary element decoder: 0b01 -> +1.0f, 0b10 -> -1.0f, else 0.0f */
+SCAR_M2E_FN float scar_core_unpack_ternary_elem(SCAR_M2E_U8 byte_val, SCAR_M2E_U32 sub_idx) {
+    SCAR_M2E_U32 code = ((SCAR_M2E_U32)byte_val >> ((sub_idx & (SCAR_M2E_U32)3u) << (SCAR_M2E_U32)1u)) & (SCAR_M2E_U32)3u;
+    if (code == (SCAR_M2E_U32)1u) return 1.0f;
+    if (code == (SCAR_M2E_U32)2u) return -1.0f;
+    return 0.0f;
 }

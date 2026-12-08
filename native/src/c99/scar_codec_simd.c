@@ -29,6 +29,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "scar_codec_internal.h"
 #include "scar_model_layout.h"
 
 #include <float.h>
@@ -63,11 +64,13 @@
 #endif
 
 /* ============================================================================
- * 1. Canonical Shared LUTs (8 KiB Gosset E8 + 4 KiB 2-Bit Ternary Unpack)
+ * 1. Canonical Shared LUTs (8 KiB Gosset E8 + 4 KiB 2-Bit Ternary + 4 KiB D4 VQ4)
  * ============================================================================ */
 
 SCAR_ALIGN32 static float g_scar_e8_lut[256][8];
 SCAR_ALIGN32 static float g_scar_tern_lut4[256][4];
+SCAR_ALIGN32 static float g_scar_d4_lut256[256][4];
+SCAR_ALIGN32 static float g_scar_d4_half_n2[256];
 static int g_scar_luts_state = 0; /* 0 = uninit, 1 = building, 2 = ready */
 
 void scar_ensure_global_luts(void) {
@@ -83,6 +86,53 @@ void scar_ensure_global_luts(void) {
                 g_scar_tern_lut4[pk][k] = (c == 1u) ? 1.0f : ((c == 2u) ? -1.0f : 0.0f);
             }
         }
+        /* Canonical D4 / F4 24-cell 5-shell VQ4 LUT256 (Index 0 = 0x00 Vacuum) */
+        memset(g_scar_d4_lut256, 0, sizeof(g_scar_d4_lut256));
+        int idx = 1;
+        static const float shells[5] = {0.08f, 0.22f, 0.55f, 1.25f, 2.60f};
+        for (int sh = 0; sh < 5 && idx < 256; ++sh) {
+            float sc = shells[sh];
+            for (int i = 0; i < 4 && idx < 256; ++i) {
+                for (int j = i + 1; j < 4 && idx < 256; ++j) {
+                    for (int s0 = -1; s0 <= 1 && idx < 256; s0 += 2) {
+                        for (int s1 = -1; s1 <= 1 && idx < 256; s1 += 2) {
+                            g_scar_d4_lut256[idx][i] = (float)s0 * sc;
+                            g_scar_d4_lut256[idx][j] = (float)s1 * sc;
+                            ++idx;
+                        }
+                    }
+                }
+            }
+            for (int m = 0; m < 16 && idx < 256; ++m) {
+                for (int d = 0; d < 4; ++d) {
+                    g_scar_d4_lut256[idx][d] = ((m >> d) & 1) ? (-0.70710678f * sc) : (0.70710678f * sc);
+                }
+                ++idx;
+            }
+            for (int d = 0; d < 4 && idx < 256; ++d) {
+                g_scar_d4_lut256[idx][d] = 1.41421356f * sc;
+                ++idx;
+                if (idx < 256) {
+                    g_scar_d4_lut256[idx][d] = -1.41421356f * sc;
+                    ++idx;
+                }
+            }
+        }
+        while (idx < 256) {
+            double ph = 0.618033988749895 * (double)idx;
+            for (int d = 0; d < 4; ++d) {
+                g_scar_d4_lut256[idx][d] = (float)cos(6.283185307179586 * (ph * (double)(d + 1)));
+            }
+            ++idx;
+        }
+        for (int c = 0; c < 256; ++c) {
+            double n2 = 0.0;
+            for (int d = 0; d < 4; ++d) {
+                double u = (double)g_scar_d4_lut256[c][d];
+                n2 += u * u;
+            }
+            g_scar_d4_half_n2[c] = (float)(0.5 * n2);
+        }
         __atomic_store_n(&g_scar_luts_state, 2, __ATOMIC_RELEASE);
     } else {
         while (__atomic_load_n(&g_scar_luts_state, __ATOMIC_ACQUIRE) != 2) {
@@ -94,6 +144,123 @@ void scar_ensure_global_luts(void) {
 const float (*scar_get_canonical_e8_lut(void))[8] {
     scar_ensure_global_luts();
     return (const float (*)[8])g_scar_e8_lut;
+}
+
+const float (*scar_get_d4_lut256(void))[4] {
+    scar_ensure_global_luts();
+    return (const float (*)[4])g_scar_d4_lut256;
+}
+
+uint8_t scar_encode_d4_vec4_with_lut(
+    const float x[4],
+    const float d4_lut[256][4],
+    const float d4_half_n2[256]
+) {
+    if (x == NULL) {
+        return 0u;
+    }
+    scar_ensure_global_luts();
+    const float (*lut)[4] = (d4_lut != NULL) ? d4_lut : (const float (*)[4])g_scar_d4_lut256;
+    float local_half_n2[256];
+    const float* half_n2 = d4_half_n2;
+    if (half_n2 == NULL) {
+        if (d4_lut == NULL) {
+            half_n2 = g_scar_d4_half_n2;
+        } else {
+            local_half_n2[0] = 0.0f;
+            for (int c = 1; c < 256; ++c) {
+                double u0 = (double)scar_sanitize_f32(lut[c][0]);
+                double u1 = (double)scar_sanitize_f32(lut[c][1]);
+                double u2 = (double)scar_sanitize_f32(lut[c][2]);
+                double u3 = (double)scar_sanitize_f32(lut[c][3]);
+                local_half_n2[c] = scar_clamp_f64_to_f32(0.5 * (u0 * u0 + u1 * u1 + u2 * u2 + u3 * u3));
+            }
+            half_n2 = local_half_n2;
+        }
+    }
+
+    float xs[4];
+    float amax = 0.0f;
+    for (int d = 0; d < 4; ++d) {
+        xs[d] = scar_sanitize_f32(x[d]);
+        float av = fabsf(xs[d]);
+        if (av > amax) amax = av;
+    }
+    if (amax == 0.0f) {
+        return 0u;
+    }
+    /* Maximize <xs, u_c> - 0.5 * ||u_c||^2 (exact algebraic equivalent to minimizing ||xs - u_c||^2):
+     * immune to ||xs||^2 FP32 overflow (>=1.84e19f) and absorption (>=2^27) collapse to Vacuum 0x00. */
+    if (amax > 256.0f) {
+        double xd0 = (double)xs[0], xd1 = (double)xs[1], xd2 = (double)xs[2], xd3 = (double)xs[3];
+        double best_score = 0.0;
+        uint8_t best_c = 0u;
+        for (int c = 1; c < 256; ++c) {
+            double u0 = (double)scar_sanitize_f32(lut[c][0]);
+            double u1 = (double)scar_sanitize_f32(lut[c][1]);
+            double u2 = (double)scar_sanitize_f32(lut[c][2]);
+            double u3 = (double)scar_sanitize_f32(lut[c][3]);
+            double score = (xd0 * u0 + xd1 * u1 + xd2 * u2 + xd3 * u3)
+                         - 0.5 * (u0 * u0 + u1 * u1 + u2 * u2 + u3 * u3);
+            if (score > best_score) {
+                best_score = score;
+                best_c = (uint8_t)c;
+            }
+        }
+        return best_c;
+    }
+    float best_score = 0.0f;
+    uint8_t best_c = 0u;
+#if defined(SCAR_USE_NEON)
+    float32x4_t vx = vld1q_f32(xs);
+    for (int c = 1; c < 256; ++c) {
+        float32x4_t pr = vmulq_f32(vx, vld1q_f32(lut[c]));
+        float32x2_t pair = vadd_f32(vget_low_f32(pr), vget_high_f32(pr));
+        float score = vget_lane_f32(vpadd_f32(pair, pair), 0) - half_n2[c];
+        if (score > best_score) {
+            best_score = score;
+            best_c = (uint8_t)c;
+        }
+    }
+#elif defined(SCAR_USE_AVX2)
+    __m128 vx4 = _mm_loadu_ps(xs);
+    __m256 vx8 = _mm256_insertf128_ps(_mm256_castps128_ps256(vx4), vx4, 1);
+    for (int c = 0; c < 256; c += 2) {
+        __m256 lu8 = _mm256_loadu_ps(lut[c]);
+        __m256 pr = _mm256_mul_ps(vx8, lu8);
+        __m128 lo = _mm256_castps256_ps128(pr);
+        __m128 hi = _mm256_extractf128_ps(pr, 1);
+        if (c > 0) {
+            __m128 s_lo = _mm_add_ps(lo, _mm_movehdup_ps(lo));
+            float sc0 = _mm_cvtss_f32(_mm_add_ss(s_lo, _mm_movehl_ps(s_lo, s_lo))) - half_n2[c];
+            if (sc0 > best_score) { best_score = sc0; best_c = (uint8_t)c; }
+        }
+        __m128 s_hi = _mm_add_ps(hi, _mm_movehdup_ps(hi));
+        float sc1 = _mm_cvtss_f32(_mm_add_ss(s_hi, _mm_movehl_ps(s_hi, s_hi))) - half_n2[c + 1];
+        if (sc1 > best_score) { best_score = sc1; best_c = (uint8_t)(c + 1); }
+    }
+#else
+    for (int c = 1; c < 256; ++c) {
+        float score = xs[0] * lut[c][0]
+                    + xs[1] * lut[c][1]
+                    + xs[2] * lut[c][2]
+                    + xs[3] * lut[c][3]
+                    - half_n2[c];
+        if (score > best_score) {
+            best_score = score;
+            best_c = (uint8_t)c;
+        }
+    }
+#endif
+    return best_c;
+}
+
+uint8_t scar_encode_d4_vec4(const float x[4]) {
+    if (x == NULL) {
+        return 0u;
+    }
+    scar_ensure_global_luts();
+    return scar_encode_d4_vec4_with_lut(x, (const float (*)[4])g_scar_d4_lut256, g_scar_d4_half_n2);
 }
 
 /* Fast O(8) Conway-Sloane encoder matching scar_build_canonical_e8_lut256 1-to-1 (FP64 immune to +-FLT_MAX) */
@@ -682,10 +849,11 @@ void scar_simd_e8_ternary_gemm_f32(
  * 5. O(1) Random 64-Float Gosset E8 Block Gather + Zero-Bleed Mask
  * ============================================================================ */
 
-void scar_e8_blocks_gather_f32(
+void scar_e8_blocks_gather_bounded_f32(
     const uint8_t* codes_u8,
     const float* block_scales,
     const uint64_t* zero_masks,
+    size_t num_blocks,
     const int64_t* block_indices,
     size_t num_indices,
     float* out_blocks64
@@ -702,7 +870,7 @@ void scar_e8_blocks_gather_f32(
     for (size_t q = 0; q < num_indices; ++q) {
         float* dst = out_blocks64 + (q << 6);
         int64_t blk = block_indices[q];
-        if (blk < 0) {
+        if (blk < 0 || (uint64_t)blk >= (uint64_t)num_blocks) {
             memset(dst, 0, 64u * sizeof(float));
             continue;
         }
@@ -753,6 +921,635 @@ void scar_e8_blocks_gather_f32(
             }
         }
     }
+}
+
+void scar_d4_blocks_gather_bounded_f32(
+    const uint8_t* codes_u8,
+    const float* block_scales,
+    const uint64_t* zero_masks,
+    size_t num_blocks,
+    const int64_t* block_indices,
+    size_t num_indices,
+    float* out_blocks64
+) {
+    if (out_blocks64 == NULL || num_indices == 0u) {
+        return;
+    }
+    if (codes_u8 == NULL || block_indices == NULL) {
+        memset(out_blocks64, 0, num_indices * 64u * sizeof(float));
+        return;
+    }
+    scar_ensure_global_luts();
+
+    for (size_t q = 0u; q < num_indices; ++q) {
+        float* dst = out_blocks64 + (q << 6);
+        int64_t blk = block_indices[q];
+        if (blk < 0 || (uint64_t)blk >= (uint64_t)num_blocks) {
+            memset(dst, 0, 64u * sizeof(float));
+            continue;
+        }
+        float sc = (block_scales != NULL) ? scar_sanitize_f32(block_scales[blk]) : 1.0f;
+        uint64_t zm = (zero_masks != NULL) ? zero_masks[blk] : 0ULL;
+        if (sc == 0.0f || zm == ~0ULL) {
+            memset(dst, 0, 64u * sizeof(float));
+            continue;
+        }
+
+        int post_scale = (fabsf(sc) > 1e35f) ? 1 : 0;
+        float sc_pre = post_scale ? 1.0f : sc;
+        const uint8_t* c16 = codes_u8 + ((size_t)blk << 4);
+        int any_nz = 0;
+        for (int g = 0; g < 16; ++g) {
+            uint8_t c = c16[g];
+            if (c != 0u) {
+                any_nz = 1;
+                const float* u = g_scar_d4_lut256[c];
+                float* d4 = dst + (g << 2);
+#if defined(SCAR_USE_NEON)
+                vst1q_f32(d4, vmulq_f32(vld1q_f32(u), vdupq_n_f32(sc_pre)));
+#elif defined(SCAR_USE_AVX2)
+                _mm_storeu_ps(d4, _mm_mul_ps(_mm_loadu_ps(u), _mm_set1_ps(sc_pre)));
+#else
+                for (int d = 0; d < 4; ++d) d4[d] = u[d] * sc_pre;
+#endif
+            } else {
+                memset(dst + (g << 2), 0, 4u * sizeof(float));
+            }
+        }
+
+        if (any_nz) {
+            scar_fwht64_block_simd(dst, NULL);
+            if (post_scale) {
+                for (int i = 0; i < 64; ++i) {
+                    dst[i] = scar_sanitize_f32(dst[i] * sc);
+                }
+            }
+        }
+        if (zm != 0ULL) {
+            for (int i = 0; i < 64; ++i) {
+                if ((zm >> i) & 1ULL) {
+                    dst[i] = 0.0f;
+                }
+            }
+        }
+    }
+}
+
+/* Single-pass E8/D4 candidate quantizer returning exact FP64 L2 error on z_rot */
+static inline double scar_quant_eval_cand_64(
+    const float z_rot[64],
+    int use_e8,
+    const float (*d4_lut)[4],
+    const float* d4_hn2,
+    float sc_try,
+    uint8_t* out_codes,
+    float out_u_hat[64],
+    double* out_sc_eq_d
+) {
+    float inv_sc = (sc_try > 1e-35f && scar_isfinite_f32(sc_try)) ? (1.0f / sc_try) : 1.0f;
+    double dot_zu = 0.0, dot_uu = 0.0;
+    if (use_e8) {
+        for (int g = 0; g < 8; ++g) {
+            float v8[8];
+            for (int d = 0; d < 8; ++d) {
+                v8[d] = z_rot[(g << 3) + d] * inv_sc;
+            }
+            uint8_t code = scar_conway_sloane_encode_vec8_fast(v8);
+            out_codes[g] = code;
+            const float* lu = g_scar_e8_lut[code];
+            for (int d = 0; d < 8; ++d) {
+                out_u_hat[(g << 3) + d] = lu[d];
+                dot_zu += (double)z_rot[(g << 3) + d] * (double)lu[d];
+                dot_uu += (double)lu[d] * (double)lu[d];
+            }
+        }
+    } else {
+        for (int g = 0; g < 16; ++g) {
+            float v4[4];
+            for (int d = 0; d < 4; ++d) {
+                v4[d] = z_rot[(g << 2) + d] * inv_sc;
+            }
+            uint8_t code = scar_encode_d4_vec4_with_lut(v4, d4_lut, d4_hn2);
+            out_codes[g] = code;
+            const float* lu = d4_lut[code];
+            for (int d = 0; d < 4; ++d) {
+                out_u_hat[(g << 2) + d] = lu[d];
+                dot_zu += (double)z_rot[(g << 2) + d] * (double)lu[d];
+                dot_uu += (double)lu[d] * (double)lu[d];
+            }
+        }
+    }
+    double sc_d = (dot_uu > 0.0 && dot_zu > 0.0) ? (dot_zu / dot_uu) : 0.0;
+    *out_sc_eq_d = sc_d;
+    double err = 0.0;
+    for (int i = 0; i < 64; ++i) {
+        double di = (double)z_rot[i] - sc_d * (double)out_u_hat[i];
+        err += di * di;
+    }
+    return err;
+}
+
+void scar_quantize_block64_custom_f32(
+    const float x_in[64],
+    int use_e8,
+    int init_by_rms,
+    int biorthogonal,
+    int post_scale_rec,
+    const float (*d4_lut_opt)[4],
+    const float* d4_half_n2_opt,
+    const float* signs64_opt,
+    uint8_t* out_codes,
+    float* out_scale,
+    float out_rec[64]
+) {
+    if (x_in == NULL || out_codes == NULL || out_scale == NULL) {
+        return;
+    }
+    scar_ensure_global_luts();
+
+    float z_rot[64];
+    float max_in = 0.0f;
+    for (int i = 0; i < 64; ++i) {
+        float xi = scar_sanitize_f32(x_in[i]);
+        z_rot[i] = xi;
+        float ax = fabsf(xi);
+        if (ax > max_in) max_in = ax;
+    }
+    if (max_in == 0.0f) {
+        *out_scale = 0.0f;
+        memset(out_codes, 0, use_e8 ? 8u : 16u);
+        if (out_rec != NULL) {
+            memset(out_rec, 0, 64u * sizeof(float));
+        }
+        return;
+    }
+    /* Exact Sterbenz-Dekker 2^E pre-scaling for subnormal/tiny (<1e-28f) or extreme (>1e28f) blocks:
+     * FWHT64 is strictly linear so pre-scaling prevents subnormal erasure & FLT_MAX overflow
+     * while staying 0-ULP untouched for normal blocks in [1e-28f, 1e28f]. */
+    int be_exp = 0;
+    if (max_in < 1e-28f || max_in > 1e28f) {
+        float bs1 = 1.0f, bs2 = 1.0f, binv1 = 1.0f, binv2 = 1.0f;
+        int bis_z = 0;
+        scar_pow2_scales_from_amax_2e(max_in, &bs1, &bs2, &binv1, &binv2, &be_exp, &bis_z);
+        (void)binv1;
+        (void)binv2;
+        if (bis_z) {
+            *out_scale = 0.0f;
+            memset(out_codes, 0, use_e8 ? 8u : 16u);
+            if (out_rec != NULL) {
+                memset(out_rec, 0, 64u * sizeof(float));
+            }
+            return;
+        }
+        for (int i = 0; i < 64; ++i) {
+            z_rot[i] = (z_rot[i] * bs1) * bs2;
+        }
+    }
+    scar_fwht64_block_simd(z_rot, signs64_opt);
+
+    const float (*d4_lut)[4] = (d4_lut_opt != NULL) ? d4_lut_opt : (const float (*)[4])g_scar_d4_lut256;
+    float d4_hn2_local[256];
+    const float* d4_hn2 = NULL;
+    if (!use_e8) {
+        if (d4_half_n2_opt != NULL) {
+            d4_hn2 = d4_half_n2_opt;
+        } else if (d4_lut_opt == NULL) {
+            d4_hn2 = g_scar_d4_half_n2;
+        } else {
+            d4_hn2_local[0] = 0.0f;
+            for (int c = 1; c < 256; ++c) {
+                double u0 = (double)scar_sanitize_f32(d4_lut[c][0]);
+                double u1 = (double)scar_sanitize_f32(d4_lut[c][1]);
+                double u2 = (double)scar_sanitize_f32(d4_lut[c][2]);
+                double u3 = (double)scar_sanitize_f32(d4_lut[c][3]);
+                d4_hn2_local[c] = scar_clamp_f64_to_f32(0.5 * (u0 * u0 + u1 * u1 + u2 * u2 + u3 * u3));
+            }
+            d4_hn2 = d4_hn2_local;
+        }
+    }
+
+    float u_hat[64];
+    double sc_eq_d = 0.0;
+    const size_t code_bytes = use_e8 ? 8u : 16u;
+
+    if (biorthogonal != 0) {
+        double sum_sq = 0.0;
+        float max_z = 0.0f;
+        for (int i = 0; i < 64; ++i) {
+            double zi = (double)z_rot[i];
+            sum_sq += zi * zi;
+            float az = fabsf(z_rot[i]);
+            if (az > max_z) max_z = az;
+        }
+        float rms = (float)sqrt(sum_sq / 64.0);
+        /* Variational multi-scale candidate tournament (strictly <= legacy L2 error):
+         * Gosset E8 has RMS == 1.000 (Law 5, no 0.5 inner shell), so evaluating {peak, rms, 0.75*rms}
+         * prevents medium-octad vacuum starvation on harmonic blocks while preserving sparse peaks. */
+        float cands[3];
+        int n_cands = 0;
+        if (use_e8) {
+            cands[0] = fmaxf(max_z / 2.25f, rms * 1.15f);
+            cands[1] = rms;
+            cands[2] = 0.75f * rms;
+            n_cands = 3;
+        } else {
+            cands[0] = fmaxf(max_z / 2.15f, rms * 1.10f);
+            cands[1] = rms;
+            cands[2] = max_z / 3.67695526f;
+            n_cands = 3;
+        }
+        double best_err = scar_quant_eval_cand_64(z_rot, use_e8, d4_lut, d4_hn2,
+                                                  cands[0], out_codes, u_hat, &sc_eq_d);
+        for (int ci = 1; ci < n_cands; ++ci) {
+            if (!(cands[ci] > 1e-35f) || !scar_isfinite_f32(cands[ci])) continue;
+            uint8_t codes_t[16];
+            float u_hat_t[64];
+            double sc_t = 0.0;
+            double err_t = scar_quant_eval_cand_64(z_rot, use_e8, d4_lut, d4_hn2,
+                                                   cands[ci], codes_t, u_hat_t, &sc_t);
+            if (err_t < best_err) {
+                best_err = err_t;
+                memcpy(out_codes, codes_t, code_bytes);
+                memcpy(u_hat, u_hat_t, sizeof(u_hat));
+                sc_eq_d = sc_t;
+            }
+        }
+        /* Pass-2 coupled dual-LS refinement from best candidate */
+        if (sc_eq_d > 1e-35 && isfinite(sc_eq_d)) {
+            float sc2 = scar_clamp_f64_to_f32(sc_eq_d);
+            if (sc2 > 1e-35f && scar_isfinite_f32(sc2)) {
+                uint8_t codes2[16];
+                float u_hat2[64];
+                double sc_eq_d2 = 0.0;
+                double err2 = scar_quant_eval_cand_64(z_rot, use_e8, d4_lut, d4_hn2,
+                                                      sc2, codes2, u_hat2, &sc_eq_d2);
+                if (err2 < best_err) {
+                    memcpy(out_codes, codes2, code_bytes);
+                    memcpy(u_hat, u_hat2, sizeof(u_hat));
+                    sc_eq_d = sc_eq_d2;
+                }
+            }
+        }
+    } else {
+        float sc_init = 1.0f;
+        if (use_e8 && init_by_rms) {
+            double sum_sq = 0.0;
+            for (int i = 0; i < 64; ++i) {
+                sum_sq += (double)z_rot[i] * (double)z_rot[i];
+            }
+            float rms = (float)sqrt(sum_sq / 64.0);
+            sc_init = (rms > 1e-35f) ? rms : 1.0f;
+        } else if (!use_e8 && init_by_rms && d4_lut_opt != NULL) {
+            double sum_sq = 0.0;
+            float max_z = 0.0f;
+            for (int i = 0; i < 64; ++i) {
+                double zi = (double)z_rot[i];
+                sum_sq += zi * zi;
+                float az = fabsf(z_rot[i]);
+                if (az > max_z) max_z = az;
+            }
+            float rms = (float)sqrt(sum_sq / 64.0);
+            sc_init = fmaxf(max_z / 2.15f, rms * 1.10f);
+            if (!(sc_init > 1e-35f) || !scar_isfinite_f32(sc_init)) {
+                sc_init = 1.0f;
+            }
+        } else {
+            float max_z = 0.0f;
+            for (int i = 0; i < 64; ++i) {
+                float az = fabsf(z_rot[i]);
+                if (az > max_z) max_z = az;
+            }
+            sc_init = (max_z > 1e-35f) ? (max_z / 3.67695526f) : 1.0f;
+        }
+        (void)scar_quant_eval_cand_64(z_rot, use_e8, d4_lut, d4_hn2,
+                                      sc_init, out_codes, u_hat, &sc_eq_d);
+    }
+
+    float sc_opt = (sc_eq_d > 0.0) ? scar_clamp_f64_to_f32((be_exp != 0) ? ldexp(sc_eq_d, be_exp) : sc_eq_d) : 0.0f;
+    *out_scale = sc_opt;
+    /* Reconstruct strictly from stored sc_opt matching scar_{e8,d4}_blocks_gather_bounded_f32 bit-for-bit
+     * so lossless (max_rel_err == 0) spike emission never diverges from decode on subnormals or FLT_MAX! */
+    if (sc_opt == 0.0f) {
+        memset(out_codes, 0, use_e8 ? 8u : 16u);
+        if (out_rec != NULL) {
+            memset(out_rec, 0, 64u * sizeof(float));
+        }
+    } else if (out_rec != NULL) {
+        if (post_scale_rec != 0 || fabsf(sc_opt) > 1e35f) {
+            memcpy(out_rec, u_hat, 64u * sizeof(float));
+            scar_fwht64_block_simd(out_rec, NULL);
+            for (int i = 0; i < 64; ++i) {
+                float s_lat = (signs64_opt != NULL)
+                    ? scar_sanitize_f32(out_rec[i] * scar_sanitize_f32(signs64_opt[i]))
+                    : out_rec[i];
+                if (fabsf(sc_opt) > 1e35f) {
+                    const float s_half = sc_opt * (1.0f / 1024.0f);
+                    out_rec[i] = scar_sanitize_f32((s_lat * s_half) * 1024.0f);
+                } else {
+                    out_rec[i] = scar_sanitize_f32(s_lat * sc_opt);
+                }
+            }
+        } else {
+            for (int i = 0; i < 64; ++i) {
+                out_rec[i] = u_hat[i] * sc_opt;
+            }
+            scar_fwht64_block_simd(out_rec, NULL);
+            if (signs64_opt != NULL) {
+                for (int i = 0; i < 64; ++i) {
+                    out_rec[i] = scar_sanitize_f32(out_rec[i] * scar_sanitize_f32(signs64_opt[i]));
+                }
+            }
+        }
+    }
+}
+
+void scar_quantize_block64_f32(
+    const float x_in[64],
+    int use_e8,
+    int init_by_rms,
+    uint8_t* out_codes,
+    float* out_scale,
+    float out_rec[64]
+) {
+    if (out_rec == NULL) {
+        return;
+    }
+    scar_quantize_block64_custom_f32(
+        x_in, use_e8, init_by_rms, 0, 0, NULL, NULL, NULL, out_codes, out_scale, out_rec
+    );
+}
+
+void scar_unpack_ternary_row_f32(
+    const uint8_t* packed,
+    uint32_t cols,
+    float* out_f32
+) {
+    if (packed == NULL || out_f32 == NULL || cols == 0u) {
+        return;
+    }
+    scar_ensure_global_luts();
+    uint32_t c = 0u;
+    const uint32_t c_vec = cols & ~3u;
+    for (; c < c_vec; c += 4u) {
+        const float* t4 = g_scar_tern_lut4[packed[c >> 2]];
+        out_f32[c + 0u] = t4[0];
+        out_f32[c + 1u] = t4[1];
+        out_f32[c + 2u] = t4[2];
+        out_f32[c + 3u] = t4[3];
+    }
+    if (c < cols) {
+        const float* t4 = g_scar_tern_lut4[packed[c >> 2]];
+        uint32_t rem = cols - c;
+        for (uint32_t r = 0u; r < rem; ++r) {
+            out_f32[c + r] = t4[r];
+        }
+    }
+}
+
+void scar_simd_add_scaled_ternary_row_f32(
+    float alpha,
+    const uint8_t* packed_row,
+    uint32_t cols,
+    float* acc_f32
+) {
+    if (packed_row == NULL || acc_f32 == NULL || cols == 0u || alpha == 0.0f) {
+        return;
+    }
+    scar_ensure_global_luts();
+    uint32_t c = 0u;
+    const uint32_t c_vec = cols & ~3u;
+#if defined(SCAR_USE_NEON)
+    float32x4_t valpha = vdupq_n_f32(alpha);
+    for (; c < c_vec; c += 4u) {
+        float32x4_t vt = vld1q_f32(g_scar_tern_lut4[packed_row[c >> 2]]);
+        float32x4_t va = vld1q_f32(acc_f32 + c);
+        vst1q_f32(acc_f32 + c, vfmaq_f32(va, vt, valpha));
+    }
+#elif defined(SCAR_USE_AVX2)
+    __m128 valpha = _mm_set1_ps(alpha);
+    for (; c < c_vec; c += 4u) {
+        __m128 vt = _mm_loadu_ps(g_scar_tern_lut4[packed_row[c >> 2]]);
+        __m128 va = _mm_loadu_ps(acc_f32 + c);
+        _mm_storeu_ps(acc_f32 + c, SCAR_MM_FMADD_PS(valpha, vt, va));
+    }
+#else
+    for (; c < c_vec; c += 4u) {
+        const float* t4 = g_scar_tern_lut4[packed_row[c >> 2]];
+        acc_f32[c + 0u] += alpha * t4[0];
+        acc_f32[c + 1u] += alpha * t4[1];
+        acc_f32[c + 2u] += alpha * t4[2];
+        acc_f32[c + 3u] += alpha * t4[3];
+    }
+#endif
+    if (c < cols) {
+        const float* t4 = g_scar_tern_lut4[packed_row[c >> 2]];
+        uint32_t rem = cols - c;
+        for (uint32_t r = 0u; r < rem; ++r) {
+            acc_f32[c + r] += alpha * t4[r];
+        }
+    }
+}
+
+int scar_biorth_refresh_duals_2e_f32(
+    const float* poles,
+    const uint8_t* active_mask,
+    uint32_t m,
+    uint32_t dim,
+    double lambda_reg,
+    float* duals_out,
+    float* chol_out,
+    uint32_t chol_stride,
+    float* self_gains_out,
+    double* scratch_f64
+) {
+    if (poles == NULL || duals_out == NULL || dim == 0u) {
+        return -1;
+    }
+    if (m == 0u) {
+        return 0;
+    }
+    if (m > 64u && scratch_f64 == NULL) {
+        return -1;
+    }
+    if (chol_out != NULL &&
+        (chol_stride < m ||
+         (size_t)chol_stride > SIZE_MAX / sizeof(float) ||
+         (size_t)m > SIZE_MAX / ((size_t)chol_stride * sizeof(float)))) {
+        return -1;
+    }
+    if ((size_t)dim > SIZE_MAX / sizeof(float) ||
+        (size_t)m > SIZE_MAX / ((size_t)dim * sizeof(float)) ||
+        (size_t)m > 65536u ||
+        (size_t)m > (SIZE_MAX / sizeof(double) - 2u * (size_t)m) / (size_t)m) {
+        return -1;
+    }
+
+    memset(duals_out, 0, (size_t)m * (size_t)dim * sizeof(float));
+    if (chol_out != NULL) {
+        for (uint32_t i = 0u; i < m; ++i) {
+            memset(chol_out + (size_t)i * (size_t)chol_stride, 0, (size_t)chol_stride * sizeof(float));
+        }
+    }
+    if (self_gains_out != NULL) {
+        for (uint32_t i = 0u; i < m; ++i) {
+            self_gains_out[i] = 0.0f;
+        }
+    }
+
+    double stack_L[64 * 64];
+    double stack_y[64];
+    double stack_exp[64];
+    double* L = (m <= 64u) ? stack_L : scratch_f64;
+    double* y = (m <= 64u) ? stack_y : (scratch_f64 + (size_t)m * (size_t)m);
+    double* row_exp_d = (m <= 64u) ? stack_exp : (scratch_f64 + (size_t)m * (size_t)m + (size_t)m);
+    memset(L, 0, (size_t)m * (size_t)m * sizeof(double));
+
+    const double lam = (isfinite(lambda_reg) && lambda_reg > 1e-12) ? lambda_reg : 1e-3;
+    const double kInactiveExp = -1.0e9;
+
+    /* Per-row Sterbenz-Dekker 2^E norm exponent: exact e_i = 0 for near-unit ||P_i|| in [0.25, 8.0),
+     * and exact power-of-2 equilibration ||Q_i|| in [1.0, 2.0) for extreme 1e-42 .. FLT_MAX rows! */
+    for (uint32_t i = 0u; i < m; ++i) {
+        if (active_mask != NULL && active_mask[i] == 0u) {
+            row_exp_d[i] = kInactiveExp;
+            continue;
+        }
+        const float* pi = poles + (size_t)i * (size_t)dim;
+        float amax = 0.0f;
+        for (uint32_t d = 0u; d < dim; ++d) {
+            float av = fabsf(scar_sanitize_f32(pi[d]));
+            if (av > amax) amax = av;
+        }
+        if (amax <= 0.0f) {
+            row_exp_d[i] = kInactiveExp;
+            continue;
+        }
+        float s1 = 1.0f, s2 = 1.0f, inv1 = 1.0f, inv2 = 1.0f;
+        int e_amax = 0, is_z = 0;
+        scar_pow2_scales_from_amax_2e(amax, &s1, &s2, &inv1, &inv2, &e_amax, &is_z);
+        if (is_z) {
+            row_exp_d[i] = kInactiveExp;
+            continue;
+        }
+        double n2_sc = 0.0;
+        for (uint32_t d = 0u; d < dim; ++d) {
+            double vd = (double)((scar_sanitize_f32(pi[d]) * s1) * s2);
+            n2_sc += vd * vd;
+        }
+        if (!(n2_sc > 0.0) || !isfinite(n2_sc)) {
+            row_exp_d[i] = kInactiveExp;
+            continue;
+        }
+        int e_ns = 0;
+        (void)frexp(sqrt(n2_sc), &e_ns);
+        int e_norm = e_amax + e_ns - 1;
+        if (e_norm >= -2 && e_norm <= 2) {
+            e_norm = 0;
+        }
+        row_exp_d[i] = (double)e_norm;
+    }
+
+    /* Assemble equilibrated Gram G = Q Q^T + lam I and Cholesky factor L in FP64 */
+    for (uint32_t i = 0u; i < m; ++i) {
+        int act_i = (row_exp_d[i] > -1.0e8) ? 1 : 0;
+        int ei = act_i ? (int)row_exp_d[i] : 0;
+        const float* pi = poles + (size_t)i * (size_t)dim;
+        for (uint32_t j = 0u; j <= i; ++j) {
+            int act_j = (row_exp_d[j] > -1.0e8) ? 1 : 0;
+            double g_ij = 0.0;
+            if (act_i && act_j) {
+                int ej = (int)row_exp_d[j];
+                const float* pj = poles + (size_t)j * (size_t)dim;
+                for (uint32_t d = 0u; d < dim; ++d) {
+                    double qi = ldexp((double)scar_sanitize_f32(pi[d]), -ei);
+                    double qj = ldexp((double)scar_sanitize_f32(pj[d]), -ej);
+                    g_ij += qi * qj;
+                }
+                if (i == j) g_ij += lam;
+            } else if (i == j) {
+                g_ij = 1.0;
+            }
+            double sum = g_ij;
+            for (uint32_t p = 0u; p < j; ++p) {
+                sum -= L[(size_t)i * (size_t)m + (size_t)p] * L[(size_t)j * (size_t)m + (size_t)p];
+            }
+            if (i == j) {
+                L[(size_t)i * (size_t)m + (size_t)i] = (sum > 1e-12) ? sqrt(sum) : 1e-6;
+            } else {
+                L[(size_t)i * (size_t)m + (size_t)j] = sum / L[(size_t)j * (size_t)m + (size_t)j];
+            }
+            if (chol_out != NULL) {
+                double lv = L[(size_t)i * (size_t)m + (size_t)j];
+                if (act_i && ei != 0) {
+                    lv = ldexp(lv, ei);
+                }
+                chol_out[(size_t)i * (size_t)chol_stride + (size_t)j] = scar_clamp_f64_to_f32(lv);
+            }
+        }
+    }
+
+    /* Solve (L L^T) Y = Q across d = 0 .. dim - 1, then scale back P_tilde_i = 2^{-e_i} Y_i */
+    for (uint32_t d = 0u; d < dim; ++d) {
+        for (uint32_t i = 0u; i < m; ++i) {
+            int act_i = (row_exp_d[i] > -1.0e8) ? 1 : 0;
+            double s = act_i ? ldexp((double)scar_sanitize_f32(poles[(size_t)i * (size_t)dim + (size_t)d]), -(int)row_exp_d[i]) : 0.0;
+            for (uint32_t p = 0u; p < i; ++p) {
+                s -= L[(size_t)i * (size_t)m + (size_t)p] * y[p];
+            }
+            y[i] = s / L[(size_t)i * (size_t)m + (size_t)i];
+        }
+        for (uint32_t ii = m; ii > 0u; --ii) {
+            uint32_t ui = ii - 1u;
+            double s = y[ui];
+            for (uint32_t p = ui + 1u; p < m; ++p) {
+                s -= L[(size_t)p * (size_t)m + (size_t)ui] * y[p];
+            }
+            y[ui] = s / L[(size_t)ui * (size_t)m + (size_t)ui];
+            int act_i = (row_exp_d[ui] > -1.0e8) ? 1 : 0;
+            if (act_i) {
+                double yd = ldexp(y[ui], -(int)row_exp_d[ui]);
+                duals_out[(size_t)ui * (size_t)dim + (size_t)d] = scar_clamp_f64_to_f32(yd);
+            } else {
+                duals_out[(size_t)ui * (size_t)dim + (size_t)d] = 0.0f;
+            }
+        }
+    }
+
+    if (self_gains_out != NULL) {
+        for (uint32_t i = 0u; i < m; ++i) {
+            int act_i = (row_exp_d[i] > -1.0e8) ? 1 : 0;
+            if (act_i) {
+                int ei = (int)row_exp_d[i];
+                const float* pi = poles + (size_t)i * (size_t)dim;
+                const float* di = duals_out + (size_t)i * (size_t)dim;
+                double sg64 = 0.0;
+                for (uint32_t d = 0u; d < dim; ++d) {
+                    /* Compute <2^{-ei} P_i, 2^{+ei} P_tilde_i> = <P_i, P_tilde_i> immune to intermediate overflow/underflow */
+                    double qi = ldexp((double)scar_sanitize_f32(pi[d]), -ei);
+                    double yi = ldexp((double)scar_sanitize_f32(di[d]),  ei);
+                    sg64 += qi * yi;
+                }
+                float sg = scar_clamp_f64_to_f32(sg64);
+                self_gains_out[i] = (sg > 1e-6f) ? sg : 1e-6f;
+            } else {
+                self_gains_out[i] = 0.0f;
+            }
+        }
+    }
+    return 0;
+}
+
+void scar_e8_blocks_gather_f32(
+    const uint8_t* codes_u8,
+    const float* block_scales,
+    const uint64_t* zero_masks,
+    const int64_t* block_indices,
+    size_t num_indices,
+    float* out_blocks64
+) {
+    scar_e8_blocks_gather_bounded_f32(
+        codes_u8, block_scales, zero_masks, SIZE_MAX, block_indices, num_indices, out_blocks64
+    );
 }
 
 /* ============================================================================
@@ -1556,6 +2353,147 @@ void scar_jacobi_svd_tall_f64(
                     v_out[(size_t)r * (size_t)cols + (size_t)i] = v_out[(size_t)r * (size_t)cols + (size_t)best];
                     v_out[(size_t)r * (size_t)cols + (size_t)best] = tv;
                 }
+            }
+        }
+    }
+}
+
+/* ============================================================================
+ * 10. Canonical Zero-Gaussian FP64 Cyclic Jacobi Symmetric Eigensolver
+ *     Computes A = V diag(evals) V^T with descending eigenvalues & unit columns,
+ *     exact 2^E scale normalization immune to overflow, underflow, and NaN/Inf.
+ * ============================================================================ */
+
+void scar_sym_jacobi_eig_f64(
+    uint32_t n,
+    double* a_in_out,
+    double* evals_out,
+    double* evecs_out
+) {
+    if (n == 0u || a_in_out == NULL || evals_out == NULL || evecs_out == NULL) {
+        return;
+    }
+    const size_t ns = (size_t)n;
+    if (ns > (SIZE_MAX / sizeof(double)) / ns) {
+        return;
+    }
+    memset(evecs_out, 0, ns * ns * sizeof(double));
+    for (size_t i = 0u; i < ns; ++i) {
+        evecs_out[i * ns + i] = 1.0;
+    }
+
+    /* Sanitize non-finite entries, enforce exact symmetry, and capture amax */
+    double amax = 0.0;
+    for (size_t i = 0u; i < ns; ++i) {
+        double di = a_in_out[i * ns + i];
+        if (!isfinite(di)) di = 0.0;
+        a_in_out[i * ns + i] = di;
+        double ad = fabs(di);
+        if (ad > amax) amax = ad;
+        for (size_t j = i + 1u; j < ns; ++j) {
+            double aij = a_in_out[i * ns + j];
+            double aji = a_in_out[j * ns + i];
+            if (!isfinite(aij)) aij = 0.0;
+            if (!isfinite(aji)) aji = 0.0;
+            double sym = 0.5 * aij + 0.5 * aji;
+            a_in_out[i * ns + j] = sym;
+            a_in_out[j * ns + i] = sym;
+            double as = fabs(sym);
+            if (as > amax) amax = as;
+        }
+    }
+
+    if (n == 1u) {
+        evals_out[0] = a_in_out[0];
+        return;
+    }
+    if (!(amax > 0.0) || !isfinite(amax)) {
+        memset(evals_out, 0, ns * sizeof(double));
+        return;
+    }
+
+    /* Exact Sterbenz-Dekker 2^E scale normalization: every entry mapped into [-1.0, 1.0] */
+    int e_scale = 0;
+    (void)frexp(amax, &e_scale);
+    if (e_scale != 0) {
+        for (size_t idx = 0u; idx < ns * ns; ++idx) {
+            a_in_out[idx] = ldexp(a_in_out[idx], -e_scale);
+        }
+    }
+
+    const int max_sweeps = 64;
+    for (int sweep = 0; sweep < max_sweeps; ++sweep) {
+        double max_off = 0.0;
+        for (size_t p = 0u; p + 1u < ns; ++p) {
+            for (size_t q = p + 1u; q < ns; ++q) {
+                double apq = a_in_out[p * ns + q];
+                double abs_apq = fabs(apq);
+                if (abs_apq > max_off) max_off = abs_apq;
+                if (abs_apq <= 1e-15) continue;
+
+                double app = a_in_out[p * ns + p];
+                double aqq = a_in_out[q * ns + q];
+                double tau = (aqq - app) / (2.0 * apq);
+                double t = (tau >= 0.0)
+                    ? (1.0 / (tau + hypot(1.0, tau)))
+                    : (-1.0 / (-tau + hypot(1.0, tau)));
+                double cs = 1.0 / hypot(1.0, t);
+                double sn = t * cs;
+
+                a_in_out[p * ns + p] = app - t * apq;
+                a_in_out[q * ns + q] = aqq + t * apq;
+                a_in_out[p * ns + q] = 0.0;
+                a_in_out[q * ns + p] = 0.0;
+
+                for (size_t r = 0u; r < ns; ++r) {
+                    if (r == p || r == q) continue;
+                    double arp = a_in_out[r * ns + p];
+                    double arq = a_in_out[r * ns + q];
+                    double np = cs * arp - sn * arq;
+                    double nq = sn * arp + cs * arq;
+                    a_in_out[r * ns + p] = np;
+                    a_in_out[p * ns + r] = np;
+                    a_in_out[r * ns + q] = nq;
+                    a_in_out[q * ns + r] = nq;
+                }
+                for (size_t r = 0u; r < ns; ++r) {
+                    double vp = evecs_out[r * ns + p];
+                    double vq = evecs_out[r * ns + q];
+                    evecs_out[r * ns + p] = cs * vp - sn * vq;
+                    evecs_out[r * ns + q] = sn * vp + cs * vq;
+                }
+            }
+        }
+        if (max_off <= 1e-13) {
+            break;
+        }
+    }
+
+    for (size_t i = 0u; i < ns; ++i) {
+        double ev = (e_scale != 0) ? ldexp(a_in_out[i * ns + i], e_scale) : a_in_out[i * ns + i];
+        if (!isfinite(ev)) {
+            ev = (a_in_out[i * ns + i] >= 0.0) ? DBL_MAX : -DBL_MAX;
+        }
+        evals_out[i] = ev;
+        a_in_out[i * ns + i] = ev;
+    }
+
+    /* Sort eigenvalues descending and permute eigenvector columns identically */
+    for (size_t i = 0u; i + 1u < ns; ++i) {
+        size_t best = i;
+        for (size_t j = i + 1u; j < ns; ++j) {
+            if (evals_out[j] > evals_out[best]) {
+                best = j;
+            }
+        }
+        if (best != i) {
+            double te = evals_out[i];
+            evals_out[i] = evals_out[best];
+            evals_out[best] = te;
+            for (size_t r = 0u; r < ns; ++r) {
+                double tv = evecs_out[r * ns + i];
+                evecs_out[r * ns + i] = evecs_out[r * ns + best];
+                evecs_out[r * ns + best] = tv;
             }
         }
     }

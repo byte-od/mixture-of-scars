@@ -1,0 +1,15 @@
+[PROG-ANNEAL START 2026-11-29T15:11:11-03:00] GPU=NVIDIA L4 ckpt=/content/out_overnight/best_plastic_mos.pt bsz=16 seq=320
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+[M0 PLASTIC BASELINE 2026-11-29T15:13:31-03:00] {'pt_bpb': 3.8583, 'en_bpb': 4.4832, 'mean_bpb': 4.1707, 'pt_miss': 0.0565, 'en_miss': 0.0629} | uniq4g=1.0
+[M1 ZERO-STEP EXACT ATLS CRYSTAL 2026-11-29T15:14:50-03:00] {'pt_bpb': 7.2706, 'en_bpb': 7.6747, 'mean_bpb': 7.4726, 'pt_miss': 0.2203, 'en_miss': 0.1766}
+[PROG Estágio 1 (30% Cristal | q<=72) 2026-11-29T15:27:02-03:00] {'pt_bpb': 3.4723, 'en_bpb': 3.7987, 'mean_bpb': 3.6355, 'pt_miss': 0.0282, 'en_miss': 0.0329}
+[PROG Estágio 2 (58% Cristal | q<=40) 2026-11-29T15:37:29-03:00] {'pt_bpb': 4.048, 'en_bpb': 4.2915, 'mean_bpb': 4.1698, 'pt_miss': 0.0678, 'en_miss': 0.0599}
+[PROG Estágio 3 (81% Cristal | q<=18) 2026-11-29T15:44:18-03:00] {'pt_bpb': 4.7487, 'en_bpb': 4.9604, 'mean_bpb': 4.8545, 'pt_miss': 0.0932, 'en_miss': 0.0868}
+[PROG Estágio 4 (94% Cristal | q<=6) 2026-11-29T15:51:01-03:00] {'pt_bpb': 4.9899, 'en_bpb': 5.2792, 'mean_bpb': 5.1345, 'pt_miss': 0.0932, 'en_miss': 0.0898}
+[PROG Estágio 5 (100% Trava Cristal) 2026-11-29T15:52:09-03:00] {'pt_bpb': 5.5408, 'en_bpb': 6.0528, 'mean_bpb': 5.7968, 'pt_miss': 0.113, 'en_miss': 0.1287}
+[M2 5-STAGE PROGRESSIVE CRYSTAL 2026-11-29T15:52:35-03:00] pt=5.5408 en=6.0528
+[M3a DIRECT CRYSTAL POLISH 2026-11-29T16:03:18-03:00] {'pt_bpb': 5.0064, 'en_bpb': 5.3645, 'mean_bpb': 5.1854, 'pt_miss': 0.1017, 'en_miss': 0.0988}
+[M3b LOCKED POLE CO-ADAPTATION 2026-11-29T16:10:35-03:00] {'pt_bpb': 4.9233, 'en_bpb': 5.3154, 'mean_bpb': 5.1194, 'pt_miss': 0.0989, 'en_miss': 0.0988}
+[SELECTED WINNING PURE CRYSTAL 2026-11-29T16:11:02-03:00] winner=M3b_locked_pole_polish mean_bpb=5.1194
+
+[PROG-ANNEAL COMPLETE 2026-11-29T16:33:35-03:00] winner=M3b_locked_pole_polish PT_BPB=4.8497 EN_BPB=5.3028 3D=0.145062 export_diff=0.00e+00 sfield=30710400B

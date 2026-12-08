@@ -6,7 +6,7 @@ Environment overrides (all optional):
   SCAR_BRANCH     (default: main)
   SCAR_OUT_DIR    (default: /content/scar_lean_runs)
   SCAR_TMP_DIR    (default: /content/scar_tmp)
-  SCAR_SKIP_TRAIN (default: 0; set 1 to run only the 3 verification suites)
+  SCAR_SKIP_TRAIN (default: 0; set 1 to run only the 4 verification suites)
   SCAR_D_MODEL    (default: 512)
   SCAR_CYCLES     (default: 2)
   SCAR_MAX_STEPS  (default: 8000)
@@ -41,7 +41,7 @@ os.makedirs(TMP_DIR, exist_ok=True)
 if os.path.exists(STATUS_PATH):
     os.remove(STATUS_PATH)
 
-log_fh = open(LOG_PATH, "w", buffering=1)
+log_fh = open(LOG_PATH, "w", encoding="utf-8", errors="replace", buffering=1)
 
 
 def log(msg):
@@ -55,7 +55,15 @@ def log(msg):
 def sh(cmd, cwd=None, env=None, allow_fail=False):
     log(">>> " + " ".join(cmd))
     p = subprocess.Popen(
-        cmd, cwd=cwd, env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1
+        cmd,
+        cwd=cwd,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+        bufsize=1,
     )
     out_lines = []
     for line in p.stdout:
@@ -72,7 +80,7 @@ def sh(cmd, cwd=None, env=None, allow_fail=False):
 
 def write_status(data):
     tmp_p = STATUS_PATH + ".tmp"
-    with open(tmp_p, "w") as f:
+    with open(tmp_p, "w", encoding="utf-8") as f:
         json.dump(data, f, indent=2)
     os.replace(tmp_p, STATUS_PATH)
 
@@ -117,13 +125,19 @@ def main():
     q = subprocess.check_output(
         ["nvidia-smi", "--query-gpu=name,memory.total,compute_cap,driver_version", "--format=csv,noheader,nounits"],
         text=True,
+        encoding="utf-8",
+        errors="replace",
     ).strip().splitlines()[0]
     gpu_name, mib_s, cc_s, drv_s = [x.strip() for x in q.split(",")]
     vram_gib = float(mib_s) / 1024.0
     target_sm = int(cc_s.replace(".", ""))
 
-    nvcc_ver = subprocess.check_output(["nvcc", "--version"], text=True).strip()
-    arches_raw = subprocess.check_output(["nvcc", "--list-gpu-arch"], text=True)
+    nvcc_ver = subprocess.check_output(
+        ["nvcc", "--version"], text=True, encoding="utf-8", errors="replace"
+    ).strip()
+    arches_raw = subprocess.check_output(
+        ["nvcc", "--list-gpu-arch"], text=True, encoding="utf-8", errors="replace"
+    )
     supported = sorted({int(m.group(1)) for m in re.finditer(r"compute_(\d+)", arches_raw)})
     if target_sm in supported:
         arch_flags = f"-gencode arch=compute_{target_sm},code=sm_{target_sm}"
@@ -145,7 +159,12 @@ def main():
     if os.path.isdir(REPO_DIR):
         shutil.rmtree(REPO_DIR)
     sh(["git", "clone", "--depth", "1", "--branch", BRANCH, REPO_URL, REPO_DIR], env=git_env)
-    head_sha = subprocess.check_output(["git", "-C", REPO_DIR, "rev-parse", "--short", "HEAD"], text=True).strip()
+    head_sha = subprocess.check_output(
+        ["git", "-C", REPO_DIR, "rev-parse", "--short", "HEAD"],
+        text=True,
+        encoding="utf-8",
+        errors="replace",
+    ).strip()
     log(f"Cloned HEAD: {head_sha}")
 
     native_dir = os.path.join(REPO_DIR, "native")
@@ -156,7 +175,12 @@ def main():
 
     forbidden = ("libtorch", "libc10", "libpython", "libcublas", "libcusolver", "libcudnn")
     for art in ("libscar_codec.so", "libscar_titan_cuda.so", "scar_train", "scar_lean_cuda"):
-        out = subprocess.check_output(["ldd", os.path.join(build_dir, art)], text=True)
+        out = subprocess.check_output(
+            ["ldd", os.path.join(build_dir, art)],
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
         for line in out.splitlines():
             if any(f in line.lower() for f in forbidden):
                 raise RuntimeError(f"Forbidden shared lib in {art}: {line}")
@@ -164,15 +188,18 @@ def main():
     gres = subprocess.run(
         [
             "grep", "-rnE",
-            r"(\.backward\(|torch::|torch\.|autograd::|curand_normal|normal_distribution|\brandn\()",
+            r"(\.backward\(|torch::|torch\.|autograd::|curand_normal|normal_distribution|\brandn\(|\berff?\(|\bexpf?\(-)",
             os.path.join(native_dir, "include"),
             os.path.join(native_dir, "src"),
             os.path.join(native_dir, "tools"),
+            os.path.join(native_dir, "tests"),
         ],
-        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
     )
     if gres.returncode == 0:
         raise RuntimeError(f"Forbidden sovereignty token found:\n{gres.stdout}")
+    if gres.returncode != 1:
+        raise RuntimeError(f"Static sovereignty grep failed (rc={gres.returncode}): {gres.stderr}")
     log("Sovereignty ldd & static check: CLEAN")
 
     test_env = os.environ.copy()
@@ -180,11 +207,15 @@ def main():
     test_env["SCAR_CUDA_VERBOSE_ERR"] = "1"
     sh(["stdbuf", "-oL", "-eL", os.path.join(build_dir, "test_c99_phase0")], cwd=native_dir, env=test_env)
     sh(["stdbuf", "-oL", "-eL", os.path.join(build_dir, "test_scar_lean_native")], cwd=native_dir, env=test_env)
+    sh(["stdbuf", "-oL", "-eL", os.path.join(build_dir, "test_scar_scientific_adversarial")], cwd=native_dir, env=test_env)
     sh(["stdbuf", "-oL", "-eL", os.path.join(build_dir, "test_titan_cuda")], cwd=native_dir, env=test_env)
 
     for f in glob.glob(os.path.join(TMP_DIR, "scar_*")):
         try:
-            os.remove(f)
+            if os.path.isdir(f):
+                shutil.rmtree(f)
+            else:
+                os.remove(f)
         except OSError:
             pass
 
@@ -238,8 +269,9 @@ def main():
             env=test_env, allow_fail=True,
         )
         t_p_el = time.time() - t_p0
-        if os.path.exists(probe_model):
-            os.remove(probe_model)
+        for p_probe in (probe_model, probe_model[:-len(".sfield.scar")] + ".best.sfield.scar"):
+            if os.path.exists(p_probe):
+                os.remove(p_probe)
         if rc == 0:
             batch = try_b
             probe_sps = 50.0 / max(t_p_el, 1e-6)
@@ -261,6 +293,11 @@ def main():
     model_out = os.path.join(OUT_DIR, f"scar_lean_d{D_MODEL}_tinystories.sfield.scar")
     uscar_out = os.path.join(OUT_DIR, f"scar_lean_d{D_MODEL}_tinystories.uscar")
     stel_out = os.path.join(OUT_DIR, f"scar_lean_d{D_MODEL}_tinystories.stel")
+    best_model_out = model_out[:-len(".sfield.scar")] + ".best.sfield.scar"
+    best_uscar_out = uscar_out[:-len(".uscar")] + ".best.uscar"
+    for stale_p in (uscar_out, best_uscar_out):
+        if os.path.exists(stale_p):
+            os.remove(stale_p)
     t_tr0 = time.time()
     sh(
         [
@@ -276,19 +313,25 @@ def main():
     train_sec = time.time() - t_tr0
     log(f"Training completed in {train_sec:.2f}s ({steps / max(train_sec, 1e-6):.2f} steps/s)")
 
-    for p in (model_out, uscar_out, stel_out):
-        sh([os.path.join(build_dir, "scar-cli"), "info", p])
+    for p in (model_out, uscar_out, stel_out, best_model_out, best_uscar_out):
+        if os.path.exists(p):
+            sh([os.path.join(build_dir, "scar-cli"), "info", p])
     for prompt in ("Once upon a time, there was a little ", "One sunny morning, Lily found a "):
         sh([os.path.join(build_dir, "scar_lean_cuda"), "infer", "--model", model_out, "--uscar", uscar_out, "--backend", "cuda", "--prompt", prompt, "--gen-bytes", "160"])
-    sh([os.path.join(build_dir, "scar_lean_cuda"), "bench", "--d-model", str(D_MODEL), "--batch", "8", "--seq-len", "2048", "--steps", "20"])
+    sh([os.path.join(build_dir, "scar_lean_cuda"), "bench", "--d-model", "128", "--batch", "2", "--seq-len", "128", "--steps", "4"])
 
     total_sec = time.time() - t0_all
-    write_status({
+    status_payload = {
         "status": "SUCCESS", "gpu_name": gpu_name, "vram_gib": round(vram_gib, 2), "sm_arch": target_sm,
         "arch_flags": arch_flags, "head_sha": head_sha, "corpus": corpus_used, "batch": batch, "steps": steps,
         "probe_sps": round(probe_sps, 3), "train_sec": round(train_sec, 2), "total_sec": round(total_sec, 2),
         "model_bytes": os.path.getsize(model_out), "uscar_bytes": os.path.getsize(uscar_out), "stel_bytes": os.path.getsize(stel_out),
-    })
+    }
+    if os.path.exists(best_model_out):
+        status_payload["best_model_bytes"] = os.path.getsize(best_model_out)
+    if os.path.exists(best_uscar_out):
+        status_payload["best_uscar_bytes"] = os.path.getsize(best_uscar_out)
+    write_status(status_payload)
     log(f"ALL DONE in {total_sec:.2f}s")
 
 

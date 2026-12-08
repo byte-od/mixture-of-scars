@@ -1,0 +1,13 @@
+[DEEP-CRYSTAL START 2026-11-30T11:59:24-03:00] GPU=NVIDIA L4 (22.0 GiB) src=/content/out_overnight/scarfield_v11_2_round3_clean.sfield.scar crystal_steps=0 pole_steps=32 out_dir=/content/out_overnight (stage=/content/out_overnight)
+[C0 INITIAL PURE CRYSTAL 2026-11-30T11:59:53-03:00] {'pt_bpb': 3.7327, 'en_bpb': 4.0091, 'mean_bpb': 3.8709, 'pt_miss': 0.0424, 'en_miss': 0.0329} | gate={'in_cone_spoken': 0, 'ooc_abstained': True, 'gate_score': 2, 'sample_deduction_pt': ''} | attach_diff=0.00e+00
+[AUTOTUNE CRYSTAL BSZ=16] OK! peak_vram=6805.2 MiB (limit=18050.5 MiB)
+[ACTIVE ENVELOPE 2026-11-30T12:00:31-03:00] bsz=16 max_seq=320 tiles=16 tokens/step=5120
+[M3b POLE STEP 8/32 2026-11-30T12:03:06-03:00] {'pt_bpb': 3.7347, 'en_bpb': 4.0321, 'mean_bpb': 3.8834, 'pt_miss': 0.0424, 'en_miss': 0.0329} gate={'in_cone_spoken': 0, 'ooc_abstained': True, 'gate_score': 2, 'sample_deduction_pt': ''} (16.30s/step)
+[M3b POLE STEP 16/32 2026-11-30T12:05:42-03:00] {'pt_bpb': 3.7462, 'en_bpb': 4.0734, 'mean_bpb': 3.9098, 'pt_miss': 0.0452, 'en_miss': 0.0389} gate={'in_cone_spoken': 0, 'ooc_abstained': True, 'gate_score': 2, 'sample_deduction_pt': ''} (17.87s/step)
+[M3b POLE STEP 24/32 2026-11-30T12:08:18-03:00] {'pt_bpb': 3.749, 'en_bpb': 4.0767, 'mean_bpb': 3.9128, 'pt_miss': 0.0452, 'en_miss': 0.0389} gate={'in_cone_spoken': 0, 'ooc_abstained': True, 'gate_score': 2, 'sample_deduction_pt': ''} (18.40s/step)
+[M3b POLE STEP 32/32 2026-11-30T12:10:52-03:00] {'pt_bpb': 3.7411, 'en_bpb': 4.0788, 'mean_bpb': 3.91, 'pt_miss': 0.0452, 'en_miss': 0.0389} gate={'in_cone_spoken': 0, 'ooc_abstained': True, 'gate_score': 2, 'sample_deduction_pt': ''} (18.66s/step)
+[SELECTED WINNING DEEP CRYSTAL 2026-11-30T12:11:08-03:00] winner=C0_initial_progressive_sfield mean_bpb=3.8709 gate=2
+[PHASE 3 ORGAN REALIGN CHECK 2026-11-30T12:17:07-03:00] {'pt_bpb': 3.7874, 'en_bpb': 4.3958, 'mean_bpb': 4.0916, 'pt_miss': 0.048, 'en_miss': 0.0599} gate={'in_cone_spoken': 4, 'ooc_abstained': False, 'gate_score': 4, 'sample_deduction_pt': 'def crise_lis_tis_vis(vis: list[int]) -> in lan(value) if ampo s'} vs best_bpb=3.8709 best_gate=2
+[PHASE 3 MONOTONIC GUARD 2026-11-30T12:17:07-03:00] Restored pre-recalibration projectors & .uscar (mean_bpb=3.8709, gate=2)
+
+[DEEP-CRYSTAL COMPLETE 2026-11-30T12:20:01-03:00] winner=C0_initial_progressive_sfield PT_BPB=3.7327 (smooth=3.55) EN_BPB=4.0091 (smooth=3.8672) 3D=0.10631 export_diff=0.00e+00 sfield=30710464B

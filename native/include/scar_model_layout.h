@@ -14,6 +14,7 @@
 #define SCAR_MODEL_LAYOUT_H
 
 #include "scar_api.h"
+#include "scar_operator_core.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -44,9 +45,11 @@ extern "C" {
 #define SCAR_LID_TRI_COMPASS_TERN_B 212u
 
 #define SCAR_LID_POINT3D_VEL_E8     220u  /* E8 [64, d_world + 64] for PointScarFlow 3D */
+#define SCAR_LID_POINT3D_VEL_TA     221u  /* 2-bit [r_s, (d_world + 64)/4] */
+#define SCAR_LID_POINT3D_VEL_TB     222u  /* 2-bit [64, (r_s + 3)/4] */
 
 /* Per Macro-Cycle m in [0 .. num_cycles-1], base = 300 + m * 32.
- * SCAR_MAX_MACRO_CYCLES = 2038 guarantees 300 + (m * 32) + 21 <= 65505 <= 65535 (zero uint16_t layer_id wraparound!). */
+ * SCAR_MAX_MACRO_CYCLES = 2038 guarantees 300 + (m * 32) + 25 <= 65509 <= 65535 (zero uint16_t layer_id wraparound!). */
 #ifndef SCAR_MAX_MACRO_CYCLES
 #define SCAR_MAX_MACRO_CYCLES       2038u
 #endif
@@ -69,9 +72,13 @@ extern "C" {
 #define SCAR_LID_FLOW_W_MOS_A(m)    (SCAR_CYCLE_BASE(m) + 16u)  /* 2-bit [E * r_m, (d_form + d_bus) / 4] */
 #define SCAR_LID_FLOW_W_MOS_B(m)    (SCAR_CYCLE_BASE(m) + 17u)  /* 2-bit [E * r_m, d_world / 4] */
 
-/* Block-Cayley Harmonic Mixer per cycle m (FWHT-64 + BlockCayley) */
+/* Block-Cayley Harmonic Mixer per cycle m (FWHT-64 + BlockCayley + Unified 2-Bit Ternary Scar) */
 #define SCAR_LID_MIX_W_E8(m)        (SCAR_CYCLE_BASE(m) + 20u)  /* [d_world, d_form + d_bus] */
 #define SCAR_LID_MIX_F_E8(m)        (SCAR_CYCLE_BASE(m) + 21u)  /* [d_form, d_world + d_bus] */
+#define SCAR_LID_MIX_W_TA(m)        (SCAR_CYCLE_BASE(m) + 22u)  /* 2-bit [r_s, (d_form + d_bus)/4] */
+#define SCAR_LID_MIX_W_TB(m)        (SCAR_CYCLE_BASE(m) + 23u)  /* 2-bit [d_world, (r_s + 3)/4] */
+#define SCAR_LID_MIX_F_TA(m)        (SCAR_CYCLE_BASE(m) + 24u)  /* 2-bit [r_s, (d_world + d_bus)/4] */
+#define SCAR_LID_MIX_F_TB(m)        (SCAR_CYCLE_BASE(m) + 25u)  /* 2-bit [d_form, (r_s + 3)/4] */
 
 /* ============================================================================
  * 2. Exact 2-Bit Ternary Packing (4 weights per uint8_t: 00=0, 01=+1, 10=-1)
@@ -86,10 +93,7 @@ SCAR_HD uint8_t scar_pack_ternary4(int8_t t0, int8_t t1, int8_t t2, int8_t t3) {
 }
 
 SCAR_HD float scar_unpack_ternary_elem(const uint8_t* packed, size_t elem_idx) {
-    uint8_t code = (packed[elem_idx >> 2] >> ((elem_idx & 3u) * 2u)) & 3u;
-    if (code == 1u) return 1.0f;
-    if (code == 2u) return -1.0f;
-    return 0.0f;
+    return scar_core_unpack_ternary_elem(packed[elem_idx >> 2], (uint32_t)(elem_idx & 3u));
 }
 
 /* ============================================================================
@@ -173,6 +177,63 @@ void scar_cayley_woodbury_schur_strang_step_f32(
     float dt,               /* +dt for forward, -dt for exact O(1) algebraic inverse! */
     int reverse_strang,     /* 0 on forward, 1 on exact inverse */
     float* y_out            /* [D] unit output */
+);
+
+/* ============================================================================
+ * 6. Shared Backend-Polymorphic Canonical Evaluation Driver (libscar_codec)
+ * ============================================================================ */
+
+typedef struct {
+    uint32_t backend_id;
+    uint32_t vocab_size;
+    uint32_t d_form;
+    uint32_t d_world;
+    uint32_t d_bus;
+    uint32_t d_key;
+    uint32_t num_cycles;
+    uint32_t num_mos_experts;
+    uint32_t lean_mode;
+    int      zero_copy_verified;
+    void*    ctx;
+    int  (*bus_state_init)(void* ctx, uint32_t batch_size, ScarBusStateO1* out_st);
+    void (*bus_state_free)(ScarBusStateO1* st);
+    int  (*forward_sequence)(
+        void* ctx,
+        ScarBusStateO1* state,
+        const uint8_t* byte_ids,
+        uint32_t B,
+        uint32_t T,
+        float* out_logits,
+        float* out_probs,
+        uint8_t* out_actions,
+        uint32_t* out_num_pulses
+    );
+    int  (*speculative_ghost_jump)(
+        void* ctx,
+        const ScarBusStateO1* state,
+        VirtualGhostJumpDelta* gj,
+        const uint8_t* prefix_bytes,
+        uint32_t prefix_len,
+        float anti_loop_penalty,
+        uint8_t* out_best_branch_bytes,
+        float* out_branch_scores
+    );
+    void (*get_last_organ_counts)(
+        void* ctx,
+        uint64_t* out_g0_pulses,
+        uint64_t* out_s1_pulses,
+        uint64_t* out_s2_pulses,
+        uint64_t* out_uscar_hits
+    );
+} ScarCanonicalEvalBackendOps;
+
+int scar_canonical_eval_run_backend(
+    const ScarCanonicalEvalBackendOps* ops,
+    const char* uscar_path,
+    const ScarMmapView* val_shard,
+    const ScarMmapView* ref_corpus_shard,
+    const ScarCanonicalEvalConfig* cfg,
+    ScarCanonicalEvalReport* out_rep
 );
 
 #ifdef __cplusplus

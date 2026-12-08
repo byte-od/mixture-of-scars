@@ -1,0 +1,181 @@
+/*
+ * native/include/scar_physics_lab.h
+ *
+ * Sovereign Zero-Dependency C11 Physics Lab I/O, SHA-256 Provenance,
+ * RFC 1951/1952 DEFLATE/.gz/.zip Inflater, Scientific Format Parsers
+ * (FITS, NetCDF-3 XDR, EDF+C, WFDB-212, GeoCSV), DSP & Zero-Gaussian Generators.
+ */
+
+#ifndef SCAR_PHYSICS_LAB_H
+#define SCAR_PHYSICS_LAB_H
+
+#include "scar_scientific_codec.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+/* ============================================================================
+ * 1. FIPS 180-4 SHA-256 & 16-File Public Manifest Verifier
+ * ============================================================================ */
+
+void scar_sha256_compute(const uint8_t* data, size_t byte_len, uint8_t out_digest[32]);
+void scar_sha256_to_hex(const uint8_t digest[32], char out_hex[65]);
+int  scar_sha256_file_hex(const char* path, char out_hex[65], uint64_t* out_bytes_opt);
+
+typedef struct {
+    uint32_t files_verified;
+    uint32_t files_expected;
+    uint64_t total_verified_bytes;
+    int      all_matched;
+} ScarManifestAuditResult;
+
+int scar_physics_verify_manifest_sha256(
+    const char* data_dir,
+    const char* manifest_json_path,
+    ScarManifestAuditResult* out_res
+);
+
+/* ============================================================================
+ * 2. Pure C11 RFC 1951 DEFLATE / RFC 1952 GZIP / PKZIP Inflater
+ *    (Reuses scar_crc32_compute from libscar_codec)
+ * ============================================================================ */
+
+int scar_deflate_inflate_raw(
+    const uint8_t* src,
+    size_t src_len,
+    uint8_t** out_buf,
+    size_t* out_len,
+    size_t max_output_cap
+);
+
+int scar_gzip_decompress_buf(
+    const uint8_t* gz_buf,
+    size_t gz_len,
+    uint8_t** out_buf,
+    size_t* out_len,
+    size_t max_output_cap
+);
+
+int scar_gzip_decompress_file(
+    const char* path,
+    uint8_t** out_buf,
+    size_t* out_len,
+    size_t max_output_cap
+);
+
+int scar_zip_extract_member_file(
+    const char* zip_path,
+    const char* member_name_substr,
+    uint8_t** out_buf,
+    size_t* out_len,
+    size_t max_output_cap
+);
+
+/* ============================================================================
+ * 3. Zero-Dependency Scientific File Loaders (All 16 Public Archive Files)
+ * ============================================================================ */
+
+typedef struct {
+    float*   data;
+    uint32_t ndim;
+    uint64_t shape[4];
+    size_t   numel;
+} ScarPhysicsTensorF32;
+
+void scar_physics_tensor_free(ScarPhysicsTensorF32* t);
+
+/* FITS (Primary HDU, BITPIX -32/-64/8/16/32, BSCALE/BZERO, 2D & 3D) */
+int scar_io_load_fits_f32(const char* path, int nan_to_zero, ScarPhysicsTensorF32* out_tensor);
+
+/* NetCDF-3 Classic (CDF\x01 / CDF\x02 XDR, fixed & unlimited record vars) */
+int scar_io_load_netcdf3_var_f32(
+    const char* path,
+    const char* var_name,
+    int nan_to_zero,
+    ScarPhysicsTensorF32* out_tensor
+);
+
+/* PhysioNet EDF / EDF+C (returns [n_channels, total_samples]) */
+int scar_io_load_edf_f32(const char* path, uint32_t max_channels, ScarPhysicsTensorF32* out_tensor);
+
+/* MIT-BIH WFDB Format 212 (.hea + .dat + .atr beat/PVC annotations) */
+typedef struct {
+    int32_t sample_idx;
+    int32_t beat_code; /* 1 = Normal, 5 = PVC */
+} ScarWfdbBeat;
+
+typedef struct {
+    float*        mlii;
+    float*        v1;
+    size_t        num_samples;
+    ScarWfdbBeat* beats;
+    size_t        num_beats;
+} ScarWfdbRecord;
+
+void scar_wfdb_record_free(ScarWfdbRecord* rec);
+int  scar_io_load_wfdb212(const char* hea_path, const char* dat_path, const char* atr_path, ScarWfdbRecord* out_rec);
+
+/* IRIS Tohoku 3-axis GeoCSV -> [3, max_per_axis] ordered (BHZ, BH1, BH2) */
+int scar_io_load_geocsv_3axis_f32(
+    const char* path,
+    uint32_t max_per_axis,
+    uint32_t baseline_samples,
+    ScarPhysicsTensorF32* out_tensor
+);
+
+/* LIGO GW150914 .txt.gz ASCII strain -> double[N] */
+int scar_io_load_ligo_gz_f64(const char* gz_path, double** out_samples, size_t* out_count);
+
+/* NASA Space Shuttle .zip ("shuttle.tst") -> feat9[N, 9] + labels[N] */
+typedef struct {
+    float*   feat9;       /* [num_rows, 9] */
+    int32_t* labels;      /* [num_rows] */
+    size_t   num_rows;
+} ScarShuttleDataset;
+
+void scar_shuttle_dataset_free(ScarShuttleDataset* ds);
+int  scar_io_load_shuttle_zip(const char* zip_path, ScarShuttleDataset* out_ds);
+
+/* ============================================================================
+ * 4. Pure C11 DSP (FFT, Welch PSD, Butterworth-4 SOS, STA/LTA) &
+ *    100% Zero-Gaussian PhysicalScarLab Synthetic Generators (AGENTS.md §5)
+ * ============================================================================ */
+
+int  scar_dsp_fft_radix2_f64(double* re, double* im, size_t n_pow2, int inverse);
+int  scar_dsp_welch_psd_f64(const double* x, size_t n, double fs_hz, size_t nperseg, double* out_freqs, double* out_psd);
+int  scar_dsp_butter4_bandpass_sos(double f_lo_hz, double f_hi_hz, double fs_hz, double out_sos[4][6]);
+void scar_dsp_sosfilt_f64(const double sos[][6], size_t n_sections, const double* x, double* y, size_t n);
+int  scar_dsp_ligo_whiten_bandpass_f64(
+    const double* strain,
+    size_t n_samples,
+    const double* psd_ref,
+    size_t nperseg,
+    double fs_hz,
+    double f_lo_hz,
+    double f_hi_hz,
+    float* out_whitened
+);
+int  scar_dsp_stalta_f32(const float* x, size_t n, uint32_t sta_len, uint32_t lta_len, float* out_ratio);
+
+/* Zero-Gaussian deterministic generators */
+int scar_synth_rfi_array_f32(
+    uint32_t n_ant,
+    uint32_t n_cal,
+    uint32_t n_obs,
+    float beam_jammer_cos,
+    float jammer_amp,
+    float* out_u_signal,  /* [n_ant] */
+    float* out_pulsar,    /* [n_obs] */
+    float* out_cal_mat,   /* [n_ant, n_cal] */
+    float* out_obs_mat    /* [n_ant, n_obs] */
+);
+
+int scar_synth_burgers_2d_f32(uint32_t nx, uint32_t ny, uint32_t steps, float* out_field);
+int scar_synth_telemetry_50k_f32(uint32_t channels, uint32_t num_steps, float* out_frames, uint8_t* out_is_fault);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SCAR_PHYSICS_LAB_H */

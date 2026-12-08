@@ -10,6 +10,7 @@
  *   - Delegates directly to canonical `scar_expand_model_v9_isometric` in `libscar_codec` (zero duplication).
  */
 
+#include "scar_cli_args.h"
 #include "scar_model_layout.h"
 
 #include <ctype.h>
@@ -26,23 +27,10 @@ static void print_usage(FILE* out, const char* prog) {
 }
 
 static int parse_u32_arg(const char* flag, const char* str, uint32_t* out_val, int require_mult64) {
-    if (str == NULL || str[0] == '\0' || isspace((unsigned char)str[0]) || str[0] == '-' || str[0] == '+') {
-        fprintf(stderr, "Error: invalid numeric value '%s' for '%s'\n", str ? str : "", flag);
-        return -1;
+    if (require_mult64) {
+        return scar_cli_parse_u32_mult64("Error:", flag, str, 1, out_val);
     }
-    errno = 0;
-    char* end = NULL;
-    unsigned long v = strtoul(str, &end, 10);
-    if (errno == ERANGE || end == str || *end != '\0' || v > 65535UL) {
-        fprintf(stderr, "Error: invalid or out-of-range value '%s' for '%s'\n", str, flag);
-        return -1;
-    }
-    if (require_mult64 && v != 0UL && (v < 64UL || v > 65472UL || (v & 63UL) != 0UL)) {
-        fprintf(stderr, "Error: '%s' (%lu) must be an exact multiple of 64 in [64, 65472]\n", flag, v);
-        return -1;
-    }
-    *out_val = (uint32_t)v;
-    return 0;
+    return scar_cli_parse_u32_bounded("Error:", flag, str, 0u, 65535u, out_val);
 }
 
 int main(int argc, char** argv) {

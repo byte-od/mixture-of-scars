@@ -142,6 +142,26 @@ void scar_e8_blocks_gather_f32(
     float* out_blocks64
 );
 
+void scar_e8_blocks_gather_bounded_f32(
+    const uint8_t* codes_u8,
+    const float* block_scales,
+    const uint64_t* zero_masks,
+    size_t num_blocks,
+    const int64_t* block_indices,
+    size_t num_indices,
+    float* out_blocks64
+);
+
+void scar_d4_blocks_gather_bounded_f32(
+    const uint8_t* codes_u8,
+    const float* block_scales,
+    const uint64_t* zero_masks,
+    size_t num_blocks,
+    const int64_t* block_indices,
+    size_t num_indices,
+    float* out_blocks64
+);
+
 int scar_scache_biorth_recall_unbounded_f32(
     const float* query,             /* [D] */
     const float* slot_keys,         /* [M, D] (no 256ch/128slot cap!) */
@@ -154,8 +174,96 @@ int scar_scache_biorth_recall_unbounded_f32(
     float* scratch_arena            /* Pre-allocated arena: zero malloc! */
 );
 
-/* Zarr v3 bytes-to-bytes C codec entrypoints */
+/* 64-Byte Aligned Bump Scratch Arena (Zero-Malloc Hot-Path Codec & Factorizer Reuse) */
+typedef struct ScarScratchArena {
+    uint8_t* base;
+    size_t   cap;
+    size_t   used;
+    size_t   peak_used;
+    uint64_t alloc_count;
+    int      owned;
+} ScarScratchArena;
+
+int    scar_scratch_arena_init(ScarScratchArena* arena, size_t cap_bytes);
+int    scar_scratch_arena_init_external(ScarScratchArena* arena, void* buf64, size_t cap_bytes);
+void*  scar_scratch_arena_alloc64(ScarScratchArena* arena, size_t bytes);
+void*  scar_scratch_arena_calloc64(ScarScratchArena* arena, size_t count, size_t elem_size);
+size_t scar_scratch_arena_mark(const ScarScratchArena* arena);
+void   scar_scratch_arena_release(ScarScratchArena* arena, size_t mark);
+void   scar_scratch_arena_reset(ScarScratchArena* arena);
+void   scar_scratch_arena_free(ScarScratchArena* arena);
+
+/* .scar v6 1D & 2D Unified Scar Codec & Zarr v3 bytes-to-bytes C codec entrypoints */
+size_t scar_v6_encode_f32_with_arena(
+    const float* src,
+    size_t numel,
+    int codec_mode,
+    float max_rel_err,
+    uint8_t* dst,
+    size_t dst_cap,
+    ScarScratchArena* arena
+);
+size_t scar_v6_max_encoded_2d_bytes(uint32_t rows, uint32_t cols, uint32_t max_scar_rank);
+size_t scar_v6_2d_scratch_bytes(uint32_t rows, uint32_t cols, uint32_t max_scar_rank);
+size_t scar_v6_encode_2d_f32_to_buf(
+    const float* src,
+    uint32_t rows,
+    uint32_t cols,
+    int codec_mode,
+    uint32_t max_scar_rank,
+    float max_rel_err,
+    uint8_t* dst,
+    size_t dst_cap
+);
+size_t scar_v6_encode_2d_f32_with_arena(
+    const float* src,
+    uint32_t rows,
+    uint32_t cols,
+    int codec_mode,
+    uint32_t max_scar_rank,
+    float max_rel_err,
+    uint8_t* dst,
+    size_t dst_cap,
+    ScarScratchArena* arena
+);
+size_t scar_v6_decode_f32_with_arena(
+    const uint8_t* src,
+    size_t src_len,
+    float* dst,
+    size_t dst_numel_cap,
+    ScarScratchArena* arena
+);
+int scar_v6_write_2d_file(
+    const char* path,
+    const float* src,
+    uint32_t rows,
+    uint32_t cols,
+    int codec_mode,
+    uint32_t max_scar_rank,
+    float max_rel_err
+);
 size_t scar_zarr3_encode_f32(const float* src, size_t numel, int use_e8, float max_rel_err, uint8_t* dst, size_t dst_cap);
+size_t scar_zarr3_encode_2d_f32(
+    const float* src,
+    uint32_t rows,
+    uint32_t cols,
+    int use_e8,
+    uint32_t max_scar_rank,
+    float max_rel_err,
+    uint8_t* dst,
+    size_t dst_cap
+);
+size_t scar_zarr3_encode_2d_f32_with_arena(
+    const float* src,
+    uint32_t rows,
+    uint32_t cols,
+    int use_e8,
+    uint32_t max_scar_rank,
+    float max_rel_err,
+    uint8_t* dst,
+    size_t dst_cap,
+    ScarScratchArena* arena
+);
 size_t scar_zarr3_decode_f32(const uint8_t* src, size_t src_len, float* dst, size_t dst_numel_cap);
 
 /* USCARv2 Store O(1) Gosset E8 Lookup, Online RRR Minting, and <1ms GDPR 0x00 Wipe */
@@ -362,6 +470,7 @@ typedef struct {
     float    voronoi_stall_thresh;  /* e8_cell_transitions / num_e8_blocks EMA threshold (default: 0.0025f) */
     float    min_live_grad_norm;    /* Minimum tangent gradient norm proving error remains (default: 1e-3f) */
     float    plateau_rel_tol;       /* Relative Tsallis-1.5 EMA improvement floor (default: 0.010f = 1.0%) */
+    uint32_t frontier_scouts;       /* 0 or 1 = standard shard sampling; 2..16 = algebraic Tsallis-1.5 Frontier Scouts */
 } ScarAutoGrowConfig;
 
 typedef struct {
@@ -387,6 +496,8 @@ typedef struct {
     size_t   phase2_scache_bytes;
     size_t   phase2_vram_bytes;
     size_t   scache_delta_bytes;    /* Invariant: strictly 0 in both phases! */
+    float    loss_best;             /* Best Phase-2 (or Phase-1) rolling loss exported to best_sfield_path */
+    char     best_sfield_path[512]; /* Preserved best crystal path (<out>.best.sfield.scar, AGENTS.md §4.3) */
 } ScarAutoGrowReport;
 
 void scar_auto_grow_default_config(ScarAutoGrowConfig* cfg, uint32_t d_model_init, uint32_t total_steps);
@@ -465,6 +576,7 @@ typedef struct {
     uint32_t rrr_online_drains;     /* Online W_fast -> USCARv2 drains */
     size_t   scache_state_bytes;    /* Invariant: delta_bytes == 0! */
     size_t   vram_allocated_bytes;  /* Zero [O,I] BF16/FP32 cache! */
+    float    mean_scout_salience;   /* Zero-Sync GPU S1 Frontier Scout mean window salience */
 } ScarTitanStepMetrics;
 
 int  scar_titan_cuda_init_from_t0(const ScarEngineConfig* cfg, const uint8_t* seed_utf8, size_t seed_len, const char* uscar_path, ScarTitanCudaEngine** out_eng);
@@ -544,8 +656,107 @@ int scar_titan_cuda_auto_grow_train(
 int scar_shard_pack_utf8(const char* out_shard_path, const uint8_t* raw_corpus, size_t corpus_len, uint32_t target_seq_len);
 int scar_shard_verify_mmap(const ScarMmapView* shard_mmap);
 int scar_shard_sample_batch(const ScarMmapView* shard_mmap, uint64_t step_seed, uint32_t B, uint32_t T, uint8_t* out_batch, uint8_t* out_ooc_mask);
+int scar_shard_sample_frontier_batch(
+    const ScarMmapView* shard_mmap,
+    uint64_t step_seed,
+    uint32_t B,
+    uint32_t T,
+    uint32_t num_candidates,
+    uint8_t* out_batch,
+    uint8_t* out_ooc_mask,
+    float* out_salience_opt /* [B] optional per-row Tsallis-1.5 salience (or NULL) */
+);
 void scar_ppmi15_bipartite_frames_c99(const uint8_t* utf8_data, size_t len, uint32_t d_form, uint32_t d_world, float* out_form_poles, float* out_world_poles);
 uint32_t scar_forensic_longest_common_substring_c99(const uint8_t* generated, size_t gen_len, const uint8_t* corpus, size_t corpus_len);
+
+/* ============================================================================
+ * 6. Sovereign Canonical Evaluation (AGENTS.md §4.3 — Exact Tsallis-1.5 L_FY,
+ *    Multi-Window O(1) SCache Streaming vs Reset, 0x00 OOC Abstention,
+ *    F2 / USCARv2 Telemetry & VirtualGhostJumpDelta + O(N) Suffix Automaton LCS)
+ * ============================================================================ */
+
+typedef enum {
+    SCAR_EVAL_BACKEND_AUTO  = 0u,
+    SCAR_EVAL_BACKEND_CPU   = 1u,
+    SCAR_EVAL_BACKEND_METAL = 2u,
+    SCAR_EVAL_BACKEND_CUDA  = 3u
+} ScarCanonicalEvalBackend;
+
+typedef struct {
+    uint32_t backend;               /* SCAR_EVAL_BACKEND_* */
+    uint32_t batch_size;            /* Default: 4 */
+    uint32_t seq_len;               /* Per-window horizon T (default: 512) */
+    uint32_t num_windows;           /* Consecutive O(1) SCache windows W per stream (default: 4) */
+    uint64_t seed_base;             /* Deterministic shard stream seed (default: 70001ULL) */
+    uint32_t ghost_branches;        /* VirtualGhostJumpDelta branches K in [0..16] (default: 4; 0 = off) */
+    uint32_t ghost_horizon;         /* VirtualGhostJumpDelta horizon H in [1..16] (default: 8) */
+    float    anti_loop_penalty;     /* Repulsive cosine anti-loop weight (default: 0.35f) */
+} ScarCanonicalEvalConfig;
+
+typedef struct {
+    uint32_t backend_used;          /* SCAR_EVAL_BACKEND_CPU | METAL | CUDA */
+    uint32_t vocab_size;
+    uint32_t d_world;
+    uint32_t num_cycles;
+    uint32_t num_mos_experts;
+    uint32_t lean_mode;
+    uint64_t total_eval_bytes;
+    uint64_t total_in_cone_targets;
+    uint64_t total_ooc_targets;
+    uint64_t total_compacted_pulses;
+    double   loss_fy_stream;            /* Continuous multi-window O(1) SCache Tsallis-1.5 Fenchel-Young loss */
+    double   loss_fy_reset;             /* Same windows with ScarBusStateO1 reset before every window */
+    double   context_gain_fy;           /* loss_fy_reset - loss_fy_stream (> 0 => SCache memory helps!) */
+    double   loss_vac_fy;               /* Canonical Tsallis-1.5 L_FY toward y = 0x00 on ooc_mask == 1 */
+    double   top1_acc_stream;           /* In-cone exact top-1 accuracy (continuous O(1) stream) */
+    double   top1_acc_reset;            /* In-cone exact top-1 accuracy (reset baseline) */
+    double   cap_support_recall_stream; /* Fraction of in-cone targets with p_y > 0 inside spherical cap */
+    double   mean_support_size;         /* Mean active Tsallis-1.5 support |{i : p_i > 0}| */
+    double   ooc_abstain_recall;        /* Fraction of ooc_mask == 1 positions where action == 0x00 */
+    double   in_cone_false_vac_rate;    /* Fraction of in-cone targets where action == 0x00 */
+    double   f2_compression_ratio;      /* total_eval_bytes / max(1, total_compacted_pulses) */
+    uint32_t uscar_active_cartridges;   /* Active non-wiped cartridges verified in .uscar v2 (0 if none) */
+    uint32_t ghost_gen_bytes;           /* Bytes produced by VirtualGhostJumpDelta speculative rollout */
+    uint32_t ghost_max_lcs_bytes;       /* O(N) Suffix Automaton LCS vs reference/val shard */
+    uint8_t  ghost_sample_utf8[64];     /* Raw speculative bytes produced (first ghost_gen_bytes <= 64) */
+    size_t   scache_bytes_w1;           /* ScarBusStateO1 bytes after window 1 */
+    size_t   scache_bytes_wN;           /* ScarBusStateO1 bytes after window W */
+    size_t   scache_delta_bytes;        /* Invariant: strictly 0 across all W windows! */
+    int      zero_copy_verified;        /* 1 on Apple Metal MTLBuffer bytesNoCopy, 0 otherwise */
+    uint64_t total_g0_pulses;           /* Dynamic Gate G0 zero-GEMM bypassed pulse count across Pass 1 */
+    uint64_t total_s1_pulses;           /* Dynamic Gate S1 (cycle-0 only) pulse count across Pass 1 */
+    uint64_t total_s2_pulses;           /* Dynamic Gate S2 (deep multi-cycle) pulse count across Pass 1 */
+    uint64_t uscar_query_hits;          /* Dynamic .uscar v2 O(1) query hit count across Pass 1 */
+} ScarCanonicalEvalReport;
+
+void scar_canonical_eval_default_config(ScarCanonicalEvalConfig* cfg);
+
+int scar_cpu_evaluate_canonical(
+    const char* sfield_path,
+    const char* uscar_path,
+    const ScarMmapView* val_shard,
+    const ScarMmapView* ref_corpus_shard,
+    const ScarCanonicalEvalConfig* cfg,
+    ScarCanonicalEvalReport* out_rep
+);
+
+int scar_metal_evaluate_canonical(
+    const char* sfield_path,
+    const char* uscar_path,
+    const ScarMmapView* val_shard,
+    const ScarMmapView* ref_corpus_shard,
+    const ScarCanonicalEvalConfig* cfg,
+    ScarCanonicalEvalReport* out_rep
+);
+
+int scar_titan_cuda_evaluate_canonical(
+    const char* sfield_path,
+    const char* uscar_path,
+    const ScarMmapView* val_shard,
+    const ScarMmapView* ref_corpus_shard,
+    const ScarCanonicalEvalConfig* cfg,
+    ScarCanonicalEvalReport* out_rep
+);
 
 #ifdef __cplusplus
 }

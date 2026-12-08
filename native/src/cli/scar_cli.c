@@ -9,7 +9,10 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "scar_cli_args.h"
+#include "scar_codec_internal.h"
 #include "scar_model_layout.h"
+#include "scar_scientific_codec.h"
 
 #include <ctype.h>
 #include <errno.h>
@@ -21,19 +24,12 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-extern int scar_v6_write_file(const char* path, const float* src, size_t numel, int codec_mode, float max_rel_err);
-extern int scar_v6_read_file_alloc(const char* path, float** out_data, size_t* out_numel);
-extern size_t scar_v6_decode_f32_from_buf(const uint8_t* src, size_t src_len, float* dst, size_t dst_numel_cap);
-extern int scar_sfield_v9_verify_layout_bytes(const uint8_t* base, size_t byte_len, int verify_crc);
-extern int scar_stel_verify_bytes(const uint8_t* base, size_t byte_len);
-extern int scar_write_all_fd(int fd, const void* buf, size_t len);
-extern int uscar_v2_verify_full_bytes(const uint8_t* base, size_t byte_len);
-
 static void print_usage(const char* prog) {
     printf("Usage:\n");
-    printf("  %s compress   <in_f32.bin> <out.scar> [--e8|--vq4] [--rel-err <tol>]\n", prog);
-    printf("  %s decompress <in.scar> <out_f32.bin>\n", prog);
-    printf("  %s build-v9   <out.sfield.scar> [--dim <D>] [--cycles <M>]\n", prog);
+    printf("  %s compress   <in_f32.bin> <out> [--e8|--vq4|--codec e8|d4] [--rel-err|--max-rel-err <tol>] [--abs-tol <f64>]\n", prog);
+    printf("                [--rows <R> --cols <C> [--scar-rank <0..64>] [--sci2d|--o1-gather]] [--nd <D0,D1,D2,...>] [--zarr]\n");
+    printf("  %s decompress <in.scar|.scarnd|.szr6> <out_f32.bin>\n", prog);
+    printf("  %s build-v9   <out.sfield.scar> [--dim <D>] [--cycles <M>] [--scar-rank <R>]\n", prog);
     printf("  %s pack-shard <in_utf8.txt> <out.scarshard> [--seq-len <L>]\n", prog);
     printf("  %s infer      <model.sfield.scar> <prompt_utf8> [--uscar <store.uscar>]\n", prog);
     printf("  %s point3d    <model.sfield.scar> <out_xyz.bin> [--points <N>] [--steps <S>]\n", prog);
@@ -44,7 +40,7 @@ static int cmd_info(const char* path) {
     ScarMmapView mv;
     memset(&mv, 0, sizeof(mv));
     mv.fd = -1;
-    if (scar_mmap_open(path, 0, &mv) != 0 || mv.byte_len < 64u) {
+    if (scar_mmap_open(path, 0, &mv) != 0 || mv.byte_len < 32u) {
         scar_mmap_close(&mv);
         fprintf(stderr, "Error: failed to open container '%s'\n", path);
         return 1;
@@ -52,15 +48,59 @@ static int cmd_info(const char* path) {
     const uint8_t* p = (const uint8_t*)mv.base_ptr;
     int rc = 0;
 
-    if (memcmp(p, "SCARv6\0\0", 8u) == 0) {
+    if (mv.byte_len >= 64u && memcmp(p, "SCARv6\0\0", 8u) == 0) {
         ScarContainerHeaderV6 h;
         memcpy(&h, p, sizeof(h));
         int ok = (scar_v6_decode_f32_from_buf(p, mv.byte_len, NULL, 0) > 0u);
-        printf("Container: .scar v%u (%s) | bytes=%zu | numel=%u | blocks=%u | spikes=%u | crc=%s\n",
-               h.version, h.codec_mode ? "GOSSET_E8" : "D4_VQ4", mv.byte_len,
-               h.orig_numel, h.num_blocks, h.num_spikes, ok ? "OK" : "FAIL");
+        int is_raw = ((h.flags & SCAR_V6_FLAG_RAW_BYPASS) != 0u) ? 1 : 0;
+        const char* raw_tag = is_raw ? ", RAW_BYPASS" : "";
+        if ((h.flags & SCAR_V6_FLAG_2D_SCAR) != 0u && mv.byte_len >= 128u) {
+            ScarV6Scar2DHeader h2d;
+            memcpy(&h2d, p + 64u, sizeof(h2d));
+            printf("Container: .scar v%u (%s%s) | bytes=%zu | numel=%u | 2d=(v%u, %ux%u, rank=%u, gamma=%.4f) | blocks=%u | spikes=%u | crc=%s\n",
+                   h.version, h.codec_mode ? "GOSSET_E8" : "D4_VQ4", raw_tag, mv.byte_len,
+                   h.orig_numel, h2d.version2d, h2d.rows, h2d.cols, h2d.scar_rank, h2d.gamma_scar,
+                   h.num_blocks, h.num_spikes, ok ? "OK" : "FAIL");
+        } else {
+            printf("Container: .scar v%u (%s%s) | bytes=%zu | numel=%u | blocks=%u | spikes=%u | crc=%s\n",
+                   h.version, h.codec_mode ? "GOSSET_E8" : "D4_VQ4", raw_tag, mv.byte_len,
+                   h.orig_numel, h.num_blocks, h.num_spikes, ok ? "OK" : "FAIL");
+        }
         rc = ok ? 0 : 2;
-    } else if (memcmp(p, "SCARFDv9", 8u) == 0) {
+    } else if (mv.byte_len >= 64u && memcmp(p, "SCARNDv1", 8u) == 0) {
+        ScarContainerHeaderNDv1 h;
+        memcpy(&h, p, sizeof(h));
+        uint64_t nd_shape[SCAR_ND_MAX_DIMS];
+        uint32_t nd_ndim = 0u;
+        size_t nd_numel = scar_nd_decode_from_buf(p, mv.byte_len, NULL, NULL, 0u, nd_shape, &nd_ndim);
+        int ok = (nd_numel > 0u);
+        printf("Container: .scarnd v%u | bytes=%zu | ndim=%u | numel=%zu | k_spec=%u | spikes3d=%u | crc=%s\n",
+               h.version, mv.byte_len, h.ndim, nd_numel, h.k_spec, h.num_3d_spikes, ok ? "OK" : "FAIL");
+        rc = ok ? 0 : 2;
+    } else if (memcmp(p, "SZR6", 4u) == 0) {
+        uint16_t zver = 0u;
+        memcpy(&zver, p + 4u, sizeof(uint16_t));
+        if (memcmp(p + 4u, "<f4\0\0\0\0\0", 8u) == 0) {
+            uint32_t ndim = 0u;
+            memcpy(&ndim, p + 12u, sizeof(uint32_t));
+            size_t z_numel = scar_zarr3_decode_f32(p, mv.byte_len, NULL, 0u);
+            int ok = (z_numel > 0u);
+            printf("Container: SZR6 v1 (<f4) | bytes=%zu | ndim=%u | numel=%zu | crc=%s\n",
+                   mv.byte_len, ndim, z_numel, ok ? "OK" : "FAIL");
+            rc = ok ? 0 : 2;
+        } else if (mv.byte_len >= 64u && zver == 2u) {
+            ScarZarr3NdHeaderV2 h;
+            memcpy(&h, p, sizeof(h));
+            int ok = (scar_zarr3_nd_verify_v2_bytes(p, mv.byte_len, &h) == 0);
+            printf("Container: SZR6 v%u | bytes=%zu | dtype=%u | ndim=%u | numel=%llu | raw=%llu | crc=%s\n",
+                   (unsigned)h.version, mv.byte_len, (unsigned)h.dtype_u16, h.ndim,
+                   (unsigned long long)h.numel, (unsigned long long)h.raw_bytes, ok ? "OK" : "FAIL");
+            rc = ok ? 0 : 2;
+        } else {
+            fprintf(stderr, "Invalid SZR6 container header in '%s'\n", path);
+            rc = 2;
+        }
+    } else if (mv.byte_len >= 64u && memcmp(p, "SCARFDv9", 8u) == 0) {
         ScarFieldHeaderV9 h;
         memcpy(&h, p, sizeof(h));
         int ok = (scar_sfield_v9_verify_layout_bytes(p, mv.byte_len, 1) == 0);
@@ -71,14 +111,14 @@ static int cmd_info(const char* path) {
                h.version, mv.byte_len, h.d_form, h.d_world, h.d_bus, h.d_key,
                h.num_cycles, h.num_descriptors, h.num_mos_experts, is_lean, has_3d, prop_so2, ok ? "OK" : "FAIL");
         rc = ok ? 0 : 2;
-    } else if (memcmp(p, "USCARv2\0", 8u) == 0) {
+    } else if (mv.byte_len >= 64u && memcmp(p, "USCARv2\0", 8u) == 0) {
         UScarHeaderV2 h;
         memcpy(&h, p, sizeof(h));
         int ok = (uscar_v2_verify_full_bytes(p, mv.byte_len) == 0);
         printf("Container: .uscar v%u | bytes=%zu | dw=%u db=%u | buckets=%u | carts=%u | crc=%s\n",
                h.version, mv.byte_len, h.d_world, h.d_bus, h.num_buckets, h.num_cartridges, ok ? "OK" : "FAIL");
         rc = ok ? 0 : 2;
-    } else if (memcmp(p, "SCSHARD1", 8u) == 0) {
+    } else if (mv.byte_len >= 64u && memcmp(p, "SCSHARD1", 8u) == 0) {
         ScarShardHeaderV1 h;
         memcpy(&h, p, sizeof(h));
         int ok = (scar_shard_verify_mmap(&mv) == 0);
@@ -86,7 +126,7 @@ static int cmd_info(const char* path) {
                h.version, mv.byte_len, (unsigned long long)h.num_sequences,
                (unsigned long long)h.total_bytes, h.max_seq_len, ok ? "OK" : "FAIL");
         rc = ok ? 0 : 2;
-    } else if (memcmp(p, "SCARTEL1", 8u) == 0) {
+    } else if (mv.byte_len >= 64u && memcmp(p, "SCARTEL1", 8u) == 0) {
         ScarTelemetryHeaderV1 h;
         memcpy(&h, p, sizeof(h));
         int ok = (scar_stel_verify_bytes(p, mv.byte_len) == 0);
@@ -113,20 +153,7 @@ static int has_help_flag(int argc, char** argv) {
 }
 
 static int parse_f32_nonneg(const char* flag, const char* s, float* out_v) {
-    if (s == NULL || s[0] == '\0' || isspace((unsigned char)s[0])) {
-        fprintf(stderr, "Error: invalid numeric value for '%s'\n", flag);
-        return -1;
-    }
-    errno = 0;
-    char* endp = NULL;
-    float v = strtof(s, &endp);
-    if ((errno == ERANGE && !scar_isfinite_f32(v)) || endp == s || *endp != '\0' || !scar_isfinite_f32(v) || v < 0.0f) {
-        fprintf(stderr, "Error: '%s' requires a finite non-negative float (got '%s')\n", flag, s);
-        return -1;
-    }
-    if (v == 0.0f) v = 0.0f;
-    *out_v = v;
-    return 0;
+    return scar_cli_parse_f32_nonneg("Error:", flag, s, out_v);
 }
 
 static int parse_u32_bounded(
@@ -136,22 +163,71 @@ static int parse_u32_bounded(
     uint32_t max_v,
     uint32_t* out_v
 ) {
-    if (s == NULL || s[0] == '\0' || isspace((unsigned char)s[0]) || s[0] == '-' || s[0] == '+') {
-        fprintf(stderr, "Error: '%s' requires an unsigned integer in [%u, %u] (got '%s')\n",
-                flag, min_v, max_v, s ? s : "");
+    return scar_cli_parse_u32_bounded("Error:", flag, s, min_v, max_v, out_v);
+}
+
+static int parse_nd_shape(
+    const char* s,
+    uint64_t out_shape[SCAR_ND_MAX_DIMS],
+    uint32_t* out_ndim,
+    uint64_t* out_prod
+) {
+    if (s == NULL || s[0] == '\0' || out_shape == NULL || out_ndim == NULL || out_prod == NULL) {
+        fprintf(stderr, "Error: '--nd' requires 3..%u comma-separated positive dimensions\n", SCAR_ND_MAX_DIMS);
         return -1;
     }
-    errno = 0;
-    char* endp = NULL;
-    unsigned long v = strtoul(s, &endp, 10);
-    if (errno == ERANGE || endp == s || *endp != '\0' ||
-        v < (unsigned long)min_v || v > (unsigned long)max_v) {
-        fprintf(stderr, "Error: '%s' requires an unsigned integer in [%u, %u] (got '%s')\n",
-                flag, min_v, max_v, s);
+    uint32_t nd = 0u;
+    uint64_t prod = 1ULL;
+    const char* p = s;
+    for (;;) {
+        if (nd >= SCAR_ND_MAX_DIMS) {
+            fprintf(stderr, "Error: '--nd' exceeds maximum %u dimensions\n", SCAR_ND_MAX_DIMS);
+            return -1;
+        }
+        const char* comma = strchr(p, ',');
+        size_t tok_len = (comma != NULL) ? (size_t)(comma - p) : strlen(p);
+        if (tok_len == 0u || tok_len >= 32u) {
+            fprintf(stderr, "Error: invalid dimension token in '--nd' ('%s')\n", s);
+            return -1;
+        }
+        char tok[32];
+        memcpy(tok, p, tok_len);
+        tok[tok_len] = '\0';
+        uint64_t d = 0ULL;
+        if (scar_cli_parse_u64_bounded("Error:", "--nd", tok, 1ULL, 0x7FFFFFFFULL, &d) != 0) {
+            return -1;
+        }
+        if (d > 0x7FFFFFFFULL / prod) {
+            fprintf(stderr, "Error: '--nd' product exceeds maximum float32 count\n");
+            return -1;
+        }
+        out_shape[nd++] = d;
+        prod *= d;
+        if (comma == NULL) {
+            break;
+        }
+        p = comma + 1;
+    }
+    if (nd < 3u) {
+        fprintf(stderr, "Error: '--nd' requires at least 3 dimensions (got %u)\n", nd);
         return -1;
     }
-    *out_v = (uint32_t)v;
+    *out_ndim = nd;
+    *out_prod = prod;
     return 0;
+}
+
+static int write_bytes_to_file(const char* path, const uint8_t* data, size_t len) {
+    if (path == NULL || data == NULL || len == 0u) {
+        return -1;
+    }
+    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0) {
+        return -1;
+    }
+    int rc = scar_write_all_fd(fd, data, len);
+    close(fd);
+    return rc;
 }
 
 int main(int argc, char** argv) {
@@ -187,23 +263,115 @@ int main(int argc, char** argv) {
         const char* out_path = argv[3];
         int use_e8 = 1;
         float rel_err = 0.0f;
+        double abs_tol = 0.0;
+        int has_rows = 0, has_cols = 0, has_scar_rank = 0;
+        int has_abs_tol = 0, is_sci2d = 0, has_nd = 0, is_zarr = 0;
+        uint32_t rows = 0u, cols = 0u, scar_rank = 8u;
+        uint64_t nd_shape[SCAR_ND_MAX_DIMS];
+        uint32_t nd_ndim = 0u;
+        uint64_t nd_prod = 0ULL;
+        memset(nd_shape, 0, sizeof(nd_shape));
         for (int i = 4; i < argc; ++i) {
             if (strcmp(argv[i], "--vq4") == 0) {
                 use_e8 = 0;
             } else if (strcmp(argv[i], "--e8") == 0) {
                 use_e8 = 1;
-            } else if (strcmp(argv[i], "--rel-err") == 0) {
+            } else if (strcmp(argv[i], "--codec") == 0) {
                 if (i + 1 >= argc) {
                     fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
                     return 1;
                 }
-                if (parse_f32_nonneg("--rel-err", argv[++i], &rel_err) != 0) {
+                const char* cval = argv[++i];
+                if (strcmp(cval, "e8") == 0) {
+                    use_e8 = 1;
+                } else if (strcmp(cval, "d4") == 0 || strcmp(cval, "vq4") == 0) {
+                    use_e8 = 0;
+                } else {
+                    fprintf(stderr, "Error: '--codec' expects 'e8' or 'd4' (got '%s')\n", cval);
                     return 1;
                 }
+            } else if (strcmp(argv[i], "--rel-err") == 0 || strcmp(argv[i], "--max-rel-err") == 0) {
+                const char* fl = argv[i];
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: missing value for '%s'\n", fl);
+                    return 1;
+                }
+                if (parse_f32_nonneg(fl, argv[++i], &rel_err) != 0) {
+                    return 1;
+                }
+            } else if (strcmp(argv[i], "--abs-tol") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
+                    return 1;
+                }
+                if (scar_cli_parse_f64_nonneg("Error:", "--abs-tol", argv[++i], &abs_tol) != 0) {
+                    return 1;
+                }
+                has_abs_tol = 1;
+            } else if (strcmp(argv[i], "--sci2d") == 0 || strcmp(argv[i], "--o1-gather") == 0) {
+                is_sci2d = 1;
+            } else if (strcmp(argv[i], "--zarr") == 0) {
+                is_zarr = 1;
+            } else if (strcmp(argv[i], "--nd") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
+                    return 1;
+                }
+                if (parse_nd_shape(argv[++i], nd_shape, &nd_ndim, &nd_prod) != 0) {
+                    return 1;
+                }
+                has_nd = 1;
+            } else if (strcmp(argv[i], "--rows") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
+                    return 1;
+                }
+                if (parse_u32_bounded("--rows", argv[++i], 1u, 0x7FFFFFFFu, &rows) != 0) {
+                    return 1;
+                }
+                has_rows = 1;
+            } else if (strcmp(argv[i], "--cols") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
+                    return 1;
+                }
+                if (parse_u32_bounded("--cols", argv[++i], 1u, 0x7FFFFFFFu, &cols) != 0) {
+                    return 1;
+                }
+                has_cols = 1;
+            } else if (strcmp(argv[i], "--scar-rank") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
+                    return 1;
+                }
+                if (parse_u32_bounded("--scar-rank", argv[++i], 0u, 64u, &scar_rank) != 0) {
+                    return 1;
+                }
+                has_scar_rank = 1;
             } else {
                 fprintf(stderr, "Error: unknown argument '%s'\n", argv[i]);
                 return 1;
             }
+        }
+        if (has_rows != has_cols) {
+            fprintf(stderr, "Error: '--rows' and '--cols' must be specified together\n");
+            return 1;
+        }
+        if (has_nd && (has_rows || is_sci2d)) {
+            fprintf(stderr, "Error: '--nd' cannot be combined with '--rows'/'--cols' or '--sci2d'\n");
+            return 1;
+        }
+        if (is_sci2d && !has_rows) {
+            fprintf(stderr, "Error: '--sci2d'/'--o1-gather' requires both '--rows' and '--cols'\n");
+            return 1;
+        }
+        if (has_scar_rank && !has_rows && !has_nd) {
+            fprintf(stderr, "Error: '--scar-rank' requires '--rows'/'--cols' or '--nd'\n");
+            return 1;
+        }
+        if (has_abs_tol && !is_sci2d && !has_nd && !is_zarr) {
+            fprintf(stderr, "Error: '--abs-tol' requires '--sci2d', '--nd', or '--zarr'\n");
+            return 1;
         }
         ScarMmapView mv;
         memset(&mv, 0, sizeof(mv));
@@ -214,7 +382,111 @@ int main(int argc, char** argv) {
             return 1;
         }
         size_t numel = mv.byte_len / sizeof(float);
-        int rc = scar_v6_write_file(out_path, (const float*)mv.base_ptr, numel, use_e8, rel_err);
+        int rc = 0;
+        if (has_rows && (uint64_t)rows * (uint64_t)cols != (uint64_t)numel) {
+            scar_mmap_close(&mv);
+            fprintf(stderr, "Error: --rows (%u) * --cols (%u) != input float32 count (%zu)\n", rows, cols, numel);
+            return 1;
+        }
+        if (has_nd && nd_prod != (uint64_t)numel) {
+            scar_mmap_close(&mv);
+            fprintf(stderr, "Error: --nd product (%llu) != input float32 count (%zu)\n",
+                    (unsigned long long)nd_prod, numel);
+            return 1;
+        }
+        const uint32_t sci_codec = use_e8 ? SCAR_SCI2D_CODEC_GOSSET_E8 : SCAR_SCI2D_CODEC_D4_VQ4;
+        if (is_zarr) {
+            if (has_nd || is_sci2d || (has_abs_tol && abs_tol > 0.0)) {
+                uint64_t zshape[SCAR_ND_MAX_DIMS];
+                uint32_t zndim = 1u;
+                if (has_nd) {
+                    memcpy(zshape, nd_shape, (size_t)nd_ndim * sizeof(uint64_t));
+                    zndim = nd_ndim;
+                } else if (has_rows) {
+                    zshape[0] = (uint64_t)rows;
+                    zshape[1] = (uint64_t)cols;
+                    zndim = 2u;
+                } else {
+                    zshape[0] = (uint64_t)numel;
+                    zndim = 1u;
+                }
+                ScarStrideView sv;
+                ScarSci2DConfig scfg;
+                scar_sci2d_default_config(&scfg, sci_codec);
+                if (has_scar_rank) scfg.max_scar_rank = scar_rank;
+                scfg.max_rel_err = rel_err;
+                scfg.abs_tolerance = abs_tol;
+                int exact_lossless = ((!has_abs_tol || abs_tol == 0.0) && rel_err == 0.0f) ? 1 : 0;
+                if (scar_stride_view_init_contiguous(&sv, mv.base_ptr, zshape, zndim, SCAR_ZARR_DTYPE_F32, 0) != 0) {
+                    rc = -1;
+                } else {
+                    size_t cap = scar_zarr3_nd_max_encoded_bytes(&sv, &scfg);
+                    uint8_t* out_b = (cap > 0u) ? (uint8_t*)malloc(cap) : NULL;
+                    size_t nw = (out_b != NULL)
+                        ? scar_zarr3_nd_encode_strided(&sv, &scfg, exact_lossless, NULL, out_b, cap)
+                        : 0u;
+                    rc = (nw > 0u) ? write_bytes_to_file(out_path, out_b, nw) : -1;
+                    free(out_b);
+                }
+            } else if (has_rows) {
+                size_t cap = scar_v6_max_encoded_2d_bytes(rows, cols, scar_rank);
+                if (cap == 0u || cap > SIZE_MAX - 64u) {
+                    rc = -1;
+                } else {
+                    cap += 64u;
+                    uint8_t* out_b = (uint8_t*)malloc(cap);
+                    size_t nw = (out_b != NULL)
+                        ? scar_zarr3_encode_2d_f32((const float*)mv.base_ptr, rows, cols, use_e8, scar_rank, rel_err, out_b, cap)
+                        : 0u;
+                    rc = (nw > 0u) ? write_bytes_to_file(out_path, out_b, nw) : -1;
+                    free(out_b);
+                }
+            } else {
+                size_t cap = scar_v6_max_encoded_bytes(numel);
+                if (cap == 0u || cap > SIZE_MAX - 64u) {
+                    rc = -1;
+                } else {
+                    cap += 64u;
+                    uint8_t* out_b = (uint8_t*)malloc(cap);
+                    size_t nw = (out_b != NULL)
+                        ? scar_zarr3_encode_f32((const float*)mv.base_ptr, numel, use_e8, rel_err, out_b, cap)
+                        : 0u;
+                    rc = (nw > 0u) ? write_bytes_to_file(out_path, out_b, nw) : -1;
+                    free(out_b);
+                }
+            }
+        } else if (has_nd) {
+            uint32_t srank = (nd_shape[0] <= 16ULL) ? (uint32_t)nd_shape[0] : 16u;
+            ScarNDConfig ncfg;
+            scar_nd_default_config(&ncfg, srank, sci_codec);
+            if (has_scar_rank) ncfg.spatial_cfg.max_scar_rank = scar_rank;
+            ncfg.spatial_cfg.max_rel_err = rel_err;
+            ncfg.spatial_cfg.abs_tolerance = abs_tol;
+            size_t cap = scar_nd_max_encoded_bytes(nd_shape, nd_ndim, &ncfg);
+            uint8_t* out_b = (cap > 0u) ? (uint8_t*)malloc(cap) : NULL;
+            size_t nw = (out_b != NULL)
+                ? scar_nd_encode_to_buf((const float*)mv.base_ptr, nd_shape, nd_ndim, &ncfg, NULL, out_b, cap)
+                : 0u;
+            rc = (nw > 0u) ? write_bytes_to_file(out_path, out_b, nw) : -1;
+            free(out_b);
+        } else if (is_sci2d) {
+            ScarSci2DConfig scfg;
+            scar_sci2d_default_config(&scfg, sci_codec);
+            if (has_scar_rank) scfg.max_scar_rank = scar_rank;
+            scfg.max_rel_err = rel_err;
+            scfg.abs_tolerance = abs_tol;
+            size_t cap = scar_sci2d_max_encoded_bytes(rows, cols, &scfg);
+            uint8_t* out_b = (cap > 0u) ? (uint8_t*)malloc(cap) : NULL;
+            size_t nw = (out_b != NULL)
+                ? scar_sci2d_encode_to_buf((const float*)mv.base_ptr, rows, cols, &scfg, NULL, out_b, cap)
+                : 0u;
+            rc = (nw > 0u) ? write_bytes_to_file(out_path, out_b, nw) : -1;
+            free(out_b);
+        } else if (has_rows) {
+            rc = scar_v6_write_2d_file(out_path, (const float*)mv.base_ptr, rows, cols, use_e8, scar_rank, rel_err);
+        } else {
+            rc = scar_v6_write_file(out_path, (const float*)mv.base_ptr, numel, use_e8, rel_err);
+        }
         scar_mmap_close(&mv);
         if (rc != 0) {
             fprintf(stderr, "Error: failed writing '%s'\n", out_path);
@@ -229,12 +501,51 @@ int main(int argc, char** argv) {
             return 0;
         }
         if (argc != 4 || strncmp(argv[2], "--", 2) == 0 || strncmp(argv[3], "--", 2) == 0) {
-            fprintf(stderr, "Error: `decompress` requires <in.scar> <out_f32.bin>\n");
+            fprintf(stderr, "Error: `decompress` requires <in.scar|.scarnd|.szr6> <out_f32.bin>\n");
             return 1;
         }
+        ScarMmapView mv;
+        memset(&mv, 0, sizeof(mv));
+        mv.fd = -1;
+        if (scar_mmap_open(argv[2], 0, &mv) != 0 || mv.byte_len < 32u) {
+            scar_mmap_close(&mv);
+            fprintf(stderr, "Error: failed opening container '%s'\n", argv[2]);
+            return 1;
+        }
+        const uint8_t* p = (const uint8_t*)mv.base_ptr;
+        size_t len = mv.byte_len;
         float* data = NULL;
         size_t numel = 0u;
-        if (scar_v6_read_file_alloc(argv[2], &data, &numel) != 0) {
+        int dec_ok = 0;
+
+        if (len >= 64u && memcmp(p, "SCARv6\0\0", 8u) == 0) {
+            numel = scar_v6_decode_f32_from_buf(p, len, NULL, 0u);
+            if (numel > 0u && numel <= SIZE_MAX / sizeof(float)) {
+                data = (float*)malloc(numel * sizeof(float));
+                if (data != NULL && scar_v6_decode_f32_from_buf(p, len, data, numel) == numel) {
+                    dec_ok = 1;
+                }
+            }
+        } else if (len >= 64u && memcmp(p, "SCARNDv1", 8u) == 0) {
+            numel = scar_nd_decode_from_buf(p, len, NULL, NULL, 0u, NULL, NULL);
+            if (numel > 0u && numel <= SIZE_MAX / sizeof(float)) {
+                data = (float*)malloc(numel * sizeof(float));
+                if (data != NULL && scar_nd_decode_from_buf(p, len, NULL, data, numel, NULL, NULL) == numel) {
+                    dec_ok = 1;
+                }
+            }
+        } else if (len > 32u && memcmp(p, "SZR6", 4u) == 0) {
+            numel = scar_zarr3_decode_f32(p, len, NULL, 0u);
+            if (numel > 0u && numel <= SIZE_MAX / sizeof(float)) {
+                data = (float*)malloc(numel * sizeof(float));
+                if (data != NULL && scar_zarr3_decode_f32(p, len, data, numel) == numel) {
+                    dec_ok = 1;
+                }
+            }
+        }
+        scar_mmap_close(&mv);
+        if (!dec_ok || data == NULL || numel == 0u) {
+            free(data);
             fprintf(stderr, "Error: failed decoding '%s'\n", argv[2]);
             return 1;
         }
@@ -264,6 +575,8 @@ int main(int argc, char** argv) {
         const char* out_path = argv[2];
         uint32_t dim = 128u;
         uint32_t cycles = 2u;
+        uint32_t scar_rank = 0u;
+        int      has_scar_rank = 0;
         for (int i = 3; i < argc; ++i) {
             if (strcmp(argv[i], "--dim") == 0) {
                 if (i + 1 >= argc) {
@@ -284,6 +597,15 @@ int main(int argc, char** argv) {
                 if (parse_u32_bounded("--cycles", argv[++i], 1u, SCAR_MAX_MACRO_CYCLES, &cycles) != 0) {
                     return 1;
                 }
+            } else if (strcmp(argv[i], "--scar-rank") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
+                    return 1;
+                }
+                if (parse_u32_bounded("--scar-rank", argv[++i], 1u, 65535u, &scar_rank) != 0) {
+                    return 1;
+                }
+                has_scar_rank = 1;
             } else {
                 fprintf(stderr, "Error: unknown argument '%s'\n", argv[i]);
                 return 1;
@@ -292,6 +614,13 @@ int main(int argc, char** argv) {
         ScarEngineConfig cfg;
         scar_default_config(&cfg, dim);
         cfg.num_cycles = cycles;
+        if (has_scar_rank) {
+            cfg.scar_rank = scar_rank;
+        }
+        if (cfg.scar_rank == 0u) {
+            fprintf(stderr, "Error: '--scar-rank' must be >= 1 for .sfield.scar v9\n");
+            return 1;
+        }
         const char* seed_txt = "Sovereign ScarField v9 Gosset E8 + SCache O(1) + Symplectic Cayley-Woodbury.\n";
         if (scar_build_crystal_model_v9(out_path, &cfg, (const uint8_t*)seed_txt, strlen(seed_txt)) != 0) {
             fprintf(stderr, "Error: failed building model '%s'\n", out_path);

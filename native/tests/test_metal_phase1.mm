@@ -2808,6 +2808,660 @@ int main(void) {
             }
         }
 
+        /* ====================================================================
+         * GATE 16 (Wave 1): Sovereign Canonical Tsallis-1.5 L_FY Evaluator on Apple Metal Zero-Copy
+         * ==================================================================== */
+        {
+            ScopedTempFile g16_sh("g16_eval", ".scarshard");
+            std::vector<uint8_t> g16_corp(2048u);
+            const char* g16_txt =
+                "Apple Metal Zero-Copy Canonical Evaluation: Tsallis-1.5 Fenchel-Young spherical cap loss, "
+                "continuous multi-window O(1) SCache streaming, 0x00 vacuum abstention, and GhostJump LCS.\n";
+            size_t g16_tlen = strlen(g16_txt);
+            for (size_t i = 0u; i < g16_corp.size(); ++i) {
+                g16_corp[i] = static_cast<uint8_t>(g16_txt[i % g16_tlen]);
+            }
+            for (size_t i = 20u; i < g16_corp.size(); i += 64u) {
+                g16_corp[i] = 0x00u; /* explicit 0x00 OOC targets */
+            }
+            if (scar_shard_pack_utf8(g16_sh.path, g16_corp.data(), g16_corp.size(), 256u) != 0) {
+                scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
+                unlink(sfield_path); unlink(uscar_path);
+                return 52;
+            }
+            ScarMmapView sh16 = {nullptr, 0, -1, 0};
+            if (scar_mmap_open(g16_sh.path, 0, &sh16) != 0) {
+                scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
+                unlink(sfield_path); unlink(uscar_path);
+                return 52;
+            }
+            ScarCanonicalEvalConfig ecfg16;
+            scar_canonical_eval_default_config(&ecfg16);
+            ecfg16.batch_size     = 2u;
+            ecfg16.seq_len        = 64u;
+            ecfg16.num_windows    = 3u;
+            ecfg16.ghost_branches = 3u;
+            ecfg16.ghost_horizon  = 4u;
+
+            ScarCanonicalEvalReport r_cpu = {}, r_mtl = {}, r_mtl2 = {};
+            int rc_c16 = scar_cpu_evaluate_canonical(sfield_path, uscar_path, &sh16, &sh16, &ecfg16, &r_cpu);
+            int rc_m16 = scar_metal_evaluate_canonical(sfield_path, uscar_path, &sh16, &sh16, &ecfg16, &r_mtl);
+            size_t alloc_after_1 = scar_metal_allocated_bytes(m_eng);
+            ecfg16.num_windows = 6u;
+            int rc_m16_2 = scar_metal_evaluate_canonical(sfield_path, uscar_path, &sh16, &sh16, &ecfg16, &r_mtl2);
+            size_t alloc_after_2 = scar_metal_allocated_bytes(m_eng);
+            scar_mmap_close(&sh16);
+
+            const uint64_t exp_t16 = (uint64_t)2u * ((uint64_t)3u * 64ULL - 1ULL);
+            bool g16_ok = (rc_c16 == 0 && rc_m16 == 0 && rc_m16_2 == 0 &&
+                           r_mtl.backend_used == SCAR_EVAL_BACKEND_METAL &&
+                           r_mtl.zero_copy_verified == 1 &&
+                           r_mtl.scache_delta_bytes == 0u &&
+                           r_mtl2.scache_delta_bytes == 0u &&
+                           r_mtl2.scache_bytes_wN == r_mtl.scache_bytes_wN &&
+                           alloc_after_2 <= alloc_after_1 + (256ULL * 1024ULL) &&
+                           r_mtl.scache_bytes_w1 > 0u &&
+                           r_mtl.scache_bytes_wN == r_mtl.scache_bytes_w1 &&
+                           r_mtl.total_in_cone_targets + r_mtl.total_ooc_targets == exp_t16 &&
+                           r_mtl.total_in_cone_targets == r_cpu.total_in_cone_targets &&
+                           r_mtl.total_ooc_targets == r_cpu.total_ooc_targets &&
+                           r_mtl.total_ooc_targets > 0ULL &&
+                           r_mtl.total_compacted_pulses == r_cpu.total_compacted_pulses &&
+                           r_mtl.uscar_active_cartridges == r_cpu.uscar_active_cartridges &&
+                           r_mtl.uscar_active_cartridges >= 1u &&
+                           std::isfinite(r_mtl.loss_fy_stream) && std::isfinite(r_mtl.loss_fy_reset) &&
+                           std::isfinite(r_mtl.loss_vac_fy) &&
+                           std::fabs(r_mtl.loss_fy_stream - r_cpu.loss_fy_stream) < 1e-3 &&
+                           std::fabs(r_mtl.loss_fy_reset  - r_cpu.loss_fy_reset)  < 1e-3 &&
+                           std::fabs(r_mtl.loss_vac_fy    - r_cpu.loss_vac_fy)    < 1e-3 &&
+                           r_mtl.ghost_gen_bytes == 16u &&
+                           r_mtl.ghost_max_lcs_bytes <= r_mtl.ghost_gen_bytes);
+
+            /* Tampered shard must fail closed on Metal evaluator too */
+            {
+                ScarMmapView sh16_rw = {nullptr, 0, -1, 0};
+                if (scar_mmap_open(g16_sh.path, 1, &sh16_rw) == 0) {
+                    static_cast<uint8_t*>(sh16_rw.base_ptr)[sh16_rw.byte_len - 1u] ^= 0xFFu;
+                    scar_mmap_close(&sh16_rw);
+                }
+                if (scar_mmap_open(g16_sh.path, 0, &sh16) == 0) {
+                    ScarCanonicalEvalReport r_bad = {};
+                    if (scar_metal_evaluate_canonical(sfield_path, uscar_path, &sh16, nullptr, &ecfg16, &r_bad) == 0) {
+                        g16_ok = false;
+                    }
+                    scar_mmap_close(&sh16);
+                } else {
+                    g16_ok = false;
+                }
+            }
+            printf("[Gate 16] Metal Canonical Eval (Wave 1): zero_copy=%d | L_FY_stream=%.5f (cpu=%.5f) | L_FY_reset=%.5f | F2=%.2fx | USCAR=%u | LCS=%u/%u B | delta=%zu B\n",
+                   r_mtl.zero_copy_verified, r_mtl.loss_fy_stream, r_cpu.loss_fy_stream, r_mtl.loss_fy_reset,
+                   r_mtl.f2_compression_ratio, r_mtl.uscar_active_cartridges,
+                   r_mtl.ghost_max_lcs_bytes, r_mtl.ghost_gen_bytes, r_mtl.scache_delta_bytes);
+            if (!g16_ok) {
+                fprintf(stderr, "FAIL: Gate 16 Metal Canonical Evaluator failed!\n");
+                scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
+                unlink(sfield_path); unlink(uscar_path);
+                return 52;
+            }
+        }
+
+        /* ====================================================================
+         * GATE 17 (Wave 2): Unified Scar Operator on MIX_W, MIX_F, POINT3D_VEL
+         *                   (r_s=5), Pure-Scar Mixer Activation, Orphan Rejection,
+         *                   & Legacy d1024 Zero-Copy Compat
+         * ==================================================================== */
+        {
+            ScopedTempFile g17_f("g17_wave2", ".sfield.scar");
+            ScarEngineConfig cfg17;
+            scar_default_config(&cfg17, 128u);
+            cfg17.num_cycles      = 2u;
+            cfg17.scar_rank       = 5u;
+            cfg17.enable_point_3d = 1u;
+            if (scar_build_crystal_model_v9(g17_f.path, &cfg17,
+                                            reinterpret_cast<const uint8_t*>(seed_corpus), strlen(seed_corpus)) != 0) {
+                scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
+                unlink(sfield_path); unlink(uscar_path);
+                return 53;
+            }
+
+            std::vector<uint8_t> seq17;
+            fill_nonsingular_seq(seq17, 2u, 64u, 1717ULL);
+            std::vector<float> zw17(128u);
+            scar_build_harmonic_unit_frame_f32(zw17.data(), 1, 128, 1729ULL);
+
+            /* 17A: Baseline r_s=5 Titan forward + PointScarFlow 3D parity */
+            double cos_fwd17 = 0.0, cos_3d17 = 0.0;
+            bool ok_17a = false;
+            {
+                ScarCpuEngine*   c17 = nullptr;
+                ScarMetalEngine* m17 = nullptr;
+                if (scar_cpu_engine_load_mmap(g17_f.path, nullptr, &c17) == 0 &&
+                    scar_metal_engine_load_zero_copy(g17_f.path, nullptr, &m17) == 0) {
+                    ScarBusStateO1 cs17 = {}, ms17 = {};
+                    scar_cpu_bus_state_init(c17, 2u, &cs17);
+                    scar_metal_bus_state_init(m17, 2u, &ms17);
+                    std::vector<float> cl(2u * 64u * 256u), ml(2u * 64u * 256u);
+                    std::vector<uint8_t> ca(2u * 64u), ma(2u * 64u);
+                    uint32_t npc = 0u, npm = 0u;
+                    int rfc = scar_cpu_forward_sequence(c17, &cs17, seq17.data(), 2u, 64u, cl.data(), nullptr, ca.data(), &npc);
+                    int rfm = scar_metal_forward_sequence(m17, &ms17, seq17.data(), 2u, 64u, ml.data(), nullptr, ma.data(), &npm);
+                    cos_fwd17 = cosine_similarity_ns_f32(cl.data(), ml.data(), 2u, 64u, 256u);
+                    uint32_t act_m = 0u;
+                    for (size_t i = 0u; i < ca.size(); ++i) if (ca[i] == ma[i]) ++act_m;
+
+                    std::vector<float> xyz_c(256u * 3u), xyz_m(256u * 3u);
+                    int r3c = scar_cpu_point_flow_3d_infer(c17, zw17.data(), 256u, 4u, xyz_c.data());
+                    int r3m = scar_metal_point_flow_3d_infer(m17, zw17.data(), 256u, 4u, xyz_m.data());
+                    cos_3d17 = cosine_similarity_f32(xyz_c.data(), xyz_m.data(), xyz_c.size());
+                    ok_17a = (rfc == 0 && rfm == 0 && r3c == 0 && r3m == 0 &&
+                              npc == npm && act_m == ca.size() &&
+                              all_finite_f32(ml.data(), ml.size()) && all_finite_f32(xyz_m.data(), xyz_m.size()) &&
+                              cos_fwd17 > 0.99999 && cos_3d17 > 0.99999);
+                    scar_cpu_bus_state_free(&cs17);
+                    scar_metal_bus_state_free(&ms17);
+                }
+                if (c17) scar_cpu_engine_free(c17);
+                if (m17) scar_metal_engine_free(m17);
+            }
+
+            /* 17B: Pure-scar mixer activation (tau_base=0.0f, gamma_scar=0.50f vs 0.0f) CPU vs Metal parity */
+            double cos_scar17 = 0.0;
+            float scar_delta17 = 0.0f;
+            bool ok_17b = false;
+            {
+                std::vector<float> ml_off(2u * 64u * 256u), ml_on(2u * 64u * 256u), cl_on(2u * 64u * 256u);
+                for (int pass = 0; pass < 2; ++pass) {
+                    ScarMmapView rw = {nullptr, 0, -1, 0};
+                    if (scar_mmap_open(g17_f.path, 1, &rw) == 0) {
+                        uint8_t* b = static_cast<uint8_t*>(rw.base_ptr);
+                        ScarFieldHeaderV9 h;
+                        memcpy(&h, b, sizeof(h));
+                        ScarTensorDescV9* ds = reinterpret_cast<ScarTensorDescV9*>(b + h.desc_offset);
+                        for (uint32_t i = 0u; i < h.num_descriptors; ++i) {
+                            if (ds[i].layer_id == (uint16_t)SCAR_LID_MIX_W_E8(0) ||
+                                ds[i].layer_id == (uint16_t)SCAR_LID_MIX_F_E8(0)) {
+                                ds[i].tau_base   = 0.0f;
+                                ds[i].gamma_scar = (pass == 0) ? 0.0f : 0.50f;
+                            }
+                        }
+                        recompute_v9_crcs(b, rw.byte_len);
+                        scar_mmap_close(&rw);
+                    }
+                    ScarCpuEngine*   ce = nullptr;
+                    ScarMetalEngine* me = nullptr;
+                    if (scar_cpu_engine_load_mmap(g17_f.path, nullptr, &ce) == 0 &&
+                        scar_metal_engine_load_zero_copy(g17_f.path, nullptr, &me) == 0) {
+                        ScarBusStateO1 cs = {}, ms = {};
+                        scar_cpu_bus_state_init(ce, 2u, &cs);
+                        scar_metal_bus_state_init(me, 2u, &ms);
+                        if (pass == 0) {
+                            scar_metal_forward_sequence(me, &ms, seq17.data(), 2u, 64u, ml_off.data(), nullptr, nullptr, nullptr);
+                        } else {
+                            int r1 = scar_cpu_forward_sequence(ce, &cs, seq17.data(), 2u, 64u, cl_on.data(), nullptr, nullptr, nullptr);
+                            int r2 = scar_metal_forward_sequence(me, &ms, seq17.data(), 2u, 64u, ml_on.data(), nullptr, nullptr, nullptr);
+                            cos_scar17 = cosine_similarity_ns_f32(cl_on.data(), ml_on.data(), 2u, 64u, 256u);
+                            for (size_t i = 0u; i < ml_on.size(); ++i) {
+                                float d = fabsf(ml_on[i] - ml_off[i]);
+                                if (d > scar_delta17) scar_delta17 = d;
+                            }
+                            ok_17b = (r1 == 0 && r2 == 0 && cos_scar17 > 0.99999 && scar_delta17 > 1e-4f);
+                        }
+                        scar_cpu_bus_state_free(&cs);
+                        scar_metal_bus_state_free(&ms);
+                    }
+                    if (ce) scar_cpu_engine_free(ce);
+                    if (me) scar_metal_engine_free(me);
+                }
+            }
+
+            /* 17C: Adversarial -9 rejections (missing MIX_W_TA(0) when rank==5 & orphan POINT3D_VEL_TA) */
+            bool ok_17c = true;
+            {
+                std::vector<uint8_t> base17;
+                {
+                    ScarMmapView mv = {nullptr, 0, -1, 0};
+                    if (scar_mmap_open(g17_f.path, 0, &mv) == 0) {
+                        base17.assign(static_cast<const uint8_t*>(mv.base_ptr),
+                                      static_cast<const uint8_t*>(mv.base_ptr) + mv.byte_len);
+                        scar_mmap_close(&mv);
+                    } else {
+                        ok_17c = false;
+                    }
+                }
+                for (int mode = 0; mode < 2 && ok_17c; ++mode) {
+                    std::vector<uint8_t> mut = base17;
+                    ScarFieldHeaderV9 h;
+                    memcpy(&h, mut.data(), sizeof(h));
+                    ScarTensorDescV9* ds = reinterpret_cast<ScarTensorDescV9*>(mut.data() + h.desc_offset);
+                    if (mode == 1) h.flags &= ~static_cast<uint32_t>(SCAR_SFIELD_FLAG_HAS_3D);
+                    uint32_t out_n = 0u;
+                    for (uint32_t i = 0u; i < h.num_descriptors; ++i) {
+                        uint16_t lid = ds[i].layer_id;
+                        if (mode == 0 && lid == (uint16_t)SCAR_LID_MIX_W_TA(0)) continue;
+                        if (mode == 1 && (lid == (uint16_t)SCAR_LID_POINT3D_VEL_E8 ||
+                                          lid == (uint16_t)SCAR_LID_POINT3D_POLES ||
+                                          lid == (uint16_t)SCAR_LID_POINT3D_VEL_TB)) continue;
+                        ds[out_n++] = ds[i];
+                    }
+                    memset(&ds[out_n], 0, (size_t)(h.num_descriptors - out_n) * sizeof(ScarTensorDescV9));
+                    h.num_descriptors = out_n;
+                    memcpy(mut.data(), &h, sizeof(h));
+                    recompute_v9_crcs(mut.data(), mut.size());
+
+                    ScopedTempFile mf("g17_bad", ".sfield.scar");
+                    FILE* fp = fopen(mf.path, "wb");
+                    if (!fp || fwrite(mut.data(), 1u, mut.size(), fp) != mut.size()) {
+                        if (fp) fclose(fp);
+                        ok_17c = false;
+                        break;
+                    }
+                    fclose(fp);
+                    ScarMetalEngine* mb = nullptr;
+                    int rcb = scar_metal_engine_load_zero_copy(mf.path, nullptr, &mb);
+                    if (mb) scar_metal_engine_free(mb);
+                    if (rcb != -9 || mb != nullptr) ok_17c = false;
+                }
+            }
+
+            /* 17D: Live legacy d1024 Zero-Copy forward compatibility (if crystal exists locally) */
+            bool ok_17d = true;
+            const char* live_leg17 = "artifacts/scar_titan_colab/scar_titan_d1024_autogrow.sfield.scar";
+            if (access(live_leg17, R_OK) != 0) {
+                live_leg17 = "../artifacts/scar_titan_colab/scar_titan_d1024_autogrow.sfield.scar";
+            }
+            if (access(live_leg17, R_OK) == 0) {
+                bool is_lfs_ptr = false;
+                FILE* fl17 = fopen(live_leg17, "rb");
+                if (fl17 != nullptr) {
+                    char hdr42[42];
+                    size_t nr = fread(hdr42, 1u, sizeof(hdr42), fl17);
+                    fclose(fl17);
+                    if (nr == sizeof(hdr42) && memcmp(hdr42, "version https://git-lfs.github.com/spec/v1", 42u) == 0) {
+                        is_lfs_ptr = true;
+                    }
+                }
+                if (!is_lfs_ptr) {
+                    ScarMetalEngine* mlive = nullptr;
+                    ok_17d = false;
+                    if (scar_metal_engine_load_zero_copy(live_leg17, nullptr, &mlive) == 0 && mlive != nullptr) {
+                        ScarBusStateO1 slive = {};
+                        if (scar_metal_bus_state_init(mlive, 1u, &slive) == 0) {
+                            size_t b0 = slive.total_allocated_bytes;
+                            std::vector<float> llive(16u * 256u);
+                            int rfl = scar_metal_forward_sequence(mlive, &slive, seq17.data(), 1u, 16u, llive.data(), nullptr, nullptr, nullptr);
+                            ok_17d = (rfl == 0 && slive.total_allocated_bytes == b0 && all_finite_f32(llive.data(), llive.size()));
+                            scar_metal_bus_state_free(&slive);
+                        }
+                        scar_metal_engine_free(mlive);
+                    }
+                }
+            }
+
+            printf("[Gate 17] Wave 2 Unified Scar Metal (r=5): fwd_cos=%.7f | 3d_cos=%.7f | pure_scar_cos=%.7f (delta=%.3e) | neg=%d | legacy=%d\n",
+                   cos_fwd17, cos_3d17, cos_scar17, scar_delta17, ok_17c ? 1 : 0, ok_17d ? 1 : 0);
+            if (!(ok_17a && ok_17b && ok_17c && ok_17d)) {
+                fprintf(stderr, "FAIL: Gate 17 Wave 2 Metal Unified Scar verification failed!\n");
+                scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
+                unlink(sfield_path); unlink(uscar_path);
+                return 53;
+            }
+        }
+
+        /* ====================================================================
+         * GATE 18 (M7-1B): Full-Fidelity d_key Metal Ghost-Jump (d_key=64 != d_world=128),
+         *                  VirtualGhostJumpDelta Arena Population, Bit-Identical SCache,
+         *                  and Dynamic Gate G0/S1/S2 + .uscar v2 Query Hit Telemetry
+         * ==================================================================== */
+        {
+            struct TestGhostArenaHdr {
+                uint64_t magic;
+                uint32_t d_cap;
+                uint32_t max_branches;
+                uint32_t horizon_steps;
+                uint32_t pad0;
+                size_t   off_cand_bytes;
+                size_t   off_branch_seq;
+                size_t   off_pref_hw_raw;
+                size_t   off_branch_hw_flow;
+                size_t   off_branch_hw_raw;
+                size_t   off_virt_dk;
+                size_t   off_virt_du;
+                size_t   off_virt_gm;
+                size_t   off_work_f32;
+            };
+
+            /* 18A: Full-fidelity d_key != d_world (dw=128, dk=64) Ghost-Jump + arena population + zero mutation */
+            bool ok_18a = false;
+            double cos_gj_vdk = 0.0, cos_gj_vdu = 0.0, cos_gj_pref = 0.0;
+            {
+                ScarBusStateO1 m_st18 = {}, c_st18 = {};
+                if (scar_metal_bus_state_init(m_eng, 1u, &m_st18) == 0 &&
+                    scar_cpu_bus_state_init(c_eng, 1u, &c_st18) == 0) {
+                    std::vector<uint8_t> warm18;
+                    fill_nonsingular_seq(warm18, 1u, 96u, 1801ULL);
+                    int rf_m = scar_metal_forward_sequence(m_eng, &m_st18, warm18.data(), 1u, 96u, nullptr, nullptr, nullptr, nullptr);
+                    int rf_c = scar_cpu_forward_sequence(c_eng, &c_st18, warm18.data(), 1u, 96u, nullptr, nullptr, nullptr, nullptr);
+
+                    /* Snapshot entire Metal ScarBusStateO1 payload (after 64B MetalBusArenaPrefix) */
+                    const size_t snap_len = m_st18.total_allocated_bytes - 64u;
+                    std::vector<uint8_t> st_before(snap_len);
+                    memcpy(st_before.data(), static_cast<const uint8_t*>(m_st18.arena_ptr) + 64u, snap_len);
+
+                    const uint32_t K18 = 4u, H18 = 4u;
+                    VirtualGhostJumpDelta gj_m = {}, gj_c = {};
+                    int ri_m = scar_ghost_jump_init(&gj_m, K18, H18, cfg.d_world);
+                    int ri_c = scar_ghost_jump_init(&gj_c, K18, H18, cfg.d_world);
+
+                    const uint8_t pref18[12] = {'S', 'o', 'v', 'e', 'r', 'e', 'i', 'g', 'n', 'E', '8', '!'};
+                    uint8_t best_m[4] = {}, best_c[4] = {}, best_null[4] = {};
+                    float scores_m[4] = {}, scores_c[4] = {}, scores_null[4] = {};
+
+                    int rg_m = (ri_m == 0) ? scar_metal_speculative_ghost_jump(m_eng, &m_st18, &gj_m, pref18, 12u, 0.35f, best_m, scores_m) : -1;
+                    int rg_c = (ri_c == 0) ? scar_cpu_speculative_ghost_jump(c_eng, &c_st18, &gj_c, pref18, 12u, 0.35f, best_c, scores_c) : -1;
+
+                    /* Verify 100% bit-identical ScarBusStateO1 (zero mutation!) */
+                    const bool zero_mut = (memcmp(st_before.data(), static_cast<const uint8_t*>(m_st18.arena_ptr) + 64u, snap_len) == 0);
+
+                    /* Verify lightweight NULL-arena descriptor produces identical outputs */
+                    VirtualGhostJumpDelta gj_null = {};
+                    gj_null.max_branches  = K18;
+                    gj_null.horizon_steps = H18;
+                    gj_null.d_world       = cfg.d_world;
+                    int rg_null = scar_metal_speculative_ghost_jump(m_eng, &m_st18, &gj_null, pref18, 12u, 0.35f, best_null, scores_null);
+                    bool null_match = (rg_null == 0 && memcmp(best_m, best_null, H18) == 0);
+                    for (uint32_t k = 0u; k < K18 && null_match; ++k) {
+                        if (fabsf(scores_m[k] - scores_null[k]) > 1e-6f) null_match = false;
+                    }
+
+                    /* Inspect every populated VirtualGhostJumpDelta arena slab */
+                    bool slabs_ok = (rf_m == 0 && rf_c == 0 && rg_m == 0 && rg_c == 0 && zero_mut && null_match);
+                    if (slabs_ok) {
+                        TestGhostArenaHdr hm = {}, hc = {};
+                        memcpy(&hm, gj_m.delta_arena, sizeof(hm));
+                        memcpy(&hc, gj_c.delta_arena, sizeof(hc));
+                        const uint8_t* am = static_cast<const uint8_t*>(gj_m.delta_arena);
+                        const uint8_t* ac = static_cast<const uint8_t*>(gj_c.delta_arena);
+
+                        /* 1. Distinct non-zero starter bytes */
+                        const uint8_t* cand_m = am + hm.off_cand_bytes;
+                        for (uint32_t a = 0u; a < K18; ++a) {
+                            if (cand_m[a] == 0u || !scar_isfinite_f32(scores_m[a])) slabs_ok = false;
+                            for (uint32_t b = a + 1u; b < K18; ++b) {
+                                if (cand_m[a] == cand_m[b]) slabs_ok = false;
+                            }
+                        }
+
+                        /* 2. branch_seq populated & matches winning out_best_branch_bytes */
+                        uint32_t best_br = 0u;
+                        for (uint32_t b = 1u; b < K18; ++b) {
+                            if (scores_m[b] > scores_m[best_br]) best_br = b;
+                        }
+                        const uint8_t* bseq_m = am + hm.off_branch_seq;
+                        for (uint32_t b = 0u; b < K18; ++b) {
+                            for (uint32_t s = 0u; s < H18; ++s) {
+                                if (bseq_m[b * hm.horizon_steps + s] == 0u) slabs_ok = false;
+                            }
+                        }
+                        for (uint32_t s = 0u; s < H18; ++s) {
+                            if (best_m[s] == 0u || bseq_m[best_br * hm.horizon_steps + s] != best_m[s]) {
+                                slabs_ok = false;
+                            }
+                        }
+
+                        /* 3. pref_hw_raw & branch_hw_flow / branch_hw_raw unit norms + CPU parity */
+                        auto l2_norm_f32 = [](const float* v, uint32_t n) -> double {
+                            double sq = 0.0;
+                            for (uint32_t i = 0u; i < n; ++i) sq += (double)v[i] * (double)v[i];
+                            return sqrt(sq);
+                        };
+                        const float* pref_m = reinterpret_cast<const float*>(am + hm.off_pref_hw_raw);
+                        const float* pref_c = reinterpret_cast<const float*>(ac + hc.off_pref_hw_raw);
+                        /* Note: CPU stores up to 16 prefix steps; last prefix step is at index min(12,16)-1 = 11 */
+                        cos_gj_pref = cosine_similarity_f32(pref_m, pref_c + (size_t)11u * hc.d_cap, cfg.d_world);
+                        if (fabs(l2_norm_f32(pref_m, cfg.d_world) - 1.0) > 1e-3 || cos_gj_pref < 0.9999) {
+                            slabs_ok = false;
+                        }
+
+                        const float* bflow_m = reinterpret_cast<const float*>(am + hm.off_branch_hw_flow);
+                        const float* braw_m  = reinterpret_cast<const float*>(am + hm.off_branch_hw_raw);
+                        for (uint32_t b = 0u; b < K18 && slabs_ok; ++b) {
+                            for (uint32_t s = 0u; s < H18 && slabs_ok; ++s) {
+                                const float* pf = bflow_m + ((size_t)b * hm.horizon_steps + s) * hm.d_cap;
+                                const float* pr = braw_m  + ((size_t)b * hm.horizon_steps + s) * hm.d_cap;
+                                if (!all_finite_f32(pf, cfg.d_world) || !all_finite_f32(pr, cfg.d_world) ||
+                                    fabs(l2_norm_f32(pf, cfg.d_world) - 1.0) > 1e-2 ||
+                                    fabs(l2_norm_f32(pr, cfg.d_world) - 1.0) > 1e-2) {
+                                    slabs_ok = false;
+                                }
+                            }
+                        }
+
+                        /* 4. virt_dk (dk=64), virt_du (db=128), virt_gm (G=4): true d_key projection & CPU parity */
+                        const float* vdk_m = reinterpret_cast<const float*>(am + hm.off_virt_dk);
+                        const float* vdk_c = reinterpret_cast<const float*>(ac + hc.off_virt_dk);
+                        const float* vdu_m = reinterpret_cast<const float*>(am + hm.off_virt_du);
+                        const float* vdu_c = reinterpret_cast<const float*>(ac + hc.off_virt_du);
+                        const float* vgm_m = reinterpret_cast<const float*>(am + hm.off_virt_gm);
+
+                        cos_gj_vdk = cosine_similarity_f32(vdk_m, vdk_c, cfg.d_key);
+                        cos_gj_vdu = cosine_similarity_f32(vdu_m, vdu_c, cfg.d_bus);
+                        if (cos_gj_vdk < 0.999 || cos_gj_vdu < 0.999) {
+                            slabs_ok = false;
+                        }
+                        /* Prove virt_dk[1] is a true BUS_QKV_E8 d_key=64 projection, NOT hw_flow[0..63] shortcut */
+                        const float* best_hw0 = bflow_m + ((size_t)best_br * hm.horizon_steps) * hm.d_cap;
+                        double cos_vs_shortcut = fabs(cosine_similarity_f32(vdk_m + hm.d_cap, best_hw0, cfg.d_key));
+                        if (cos_vs_shortcut > 0.98) {
+                            slabs_ok = false;
+                        }
+                        for (uint32_t st = 0u; st <= H18 && slabs_ok; ++st) {
+                            const float* dk_s = vdk_m + (size_t)st * hm.d_cap;
+                            const float* du_s = vdu_m + (size_t)st * hm.d_cap;
+                            const float* gm_s = vgm_m + (size_t)st * hm.d_cap;
+                            if (!all_finite_f32(dk_s, cfg.d_key) || fabs(l2_norm_f32(dk_s, cfg.d_key) - 1.0) > 1e-3 ||
+                                !all_finite_f32(du_s, cfg.d_bus) || l2_norm_f32(du_s, cfg.d_bus) < 1e-5) {
+                                slabs_ok = false;
+                            }
+                            for (uint32_t g = 0u; g < cfg.num_subspaces; ++g) {
+                                if (!scar_isfinite_f32(gm_s[g]) || gm_s[g] < 0.5f || gm_s[g] > 1.0f) {
+                                    slabs_ok = false;
+                                }
+                            }
+                        }
+
+                        /* 5. Adversarial: forged MetalGhostArenaHeader cases must fail closed without mutating header */
+                        auto check_forged_hdr = [&](const TestGhostArenaHdr& forged) {
+                            memcpy(gj_m.delta_arena, &forged, sizeof(forged));
+                            int rc_bad = scar_metal_speculative_ghost_jump(
+                                m_eng, &m_st18, &gj_m, pref18, 12u, 0.35f, best_null, scores_null
+                            );
+                            TestGhostArenaHdr after_h = {};
+                            memcpy(&after_h, gj_m.delta_arena, sizeof(after_h));
+                            if (rc_bad == 0 || after_h.magic != forged.magic ||
+                                memcmp(&after_h, &forged, sizeof(forged)) != 0) {
+                                slabs_ok = false;
+                            }
+                            memcpy(gj_m.delta_arena, &hm, sizeof(hm));
+                        };
+                        {
+                            /* 5a. Corrupted magic */
+                            TestGhostArenaHdr bad_h = hm;
+                            bad_h.magic ^= 1ULL;
+                            check_forged_hdr(bad_h);
+                        }
+                        {
+                            /* 5b. Header overwrite attempt (off_cand_bytes = 0) */
+                            TestGhostArenaHdr bad_h = hm;
+                            bad_h.off_cand_bytes = 0u;
+                            check_forged_hdr(bad_h);
+                        }
+                        {
+                            /* 5c. Overlapping slabs (off_virt_dk == off_virt_du) */
+                            TestGhostArenaHdr bad_h = hm;
+                            bad_h.off_virt_dk = bad_h.off_virt_du;
+                            check_forged_hdr(bad_h);
+                        }
+                        {
+                            /* 5d. Unaligned float* slab (sizeof(MetalGhostArenaHeader) + 1 and pure off+1) */
+                            TestGhostArenaHdr bad_h = hm;
+                            bad_h.off_pref_hw_raw = sizeof(TestGhostArenaHdr) + 1u;
+                            check_forged_hdr(bad_h);
+                            bad_h = hm;
+                            bad_h.off_pref_hw_raw = hm.off_pref_hw_raw + 1u;
+                            check_forged_hdr(bad_h);
+                        }
+                        {
+                            /* 5e. 32-bit wrap attempt (horizon_steps = 0xFFFFFFFFu) */
+                            TestGhostArenaHdr bad_h = hm;
+                            bad_h.horizon_steps = 0xFFFFFFFFu;
+                            check_forged_hdr(bad_h);
+                        }
+                        {
+                            /* 5f. Undersized d_cap (< G) */
+                            TestGhostArenaHdr bad_h = hm;
+                            bad_h.d_cap = 0u;
+                            check_forged_hdr(bad_h);
+                        }
+                    }
+
+                    ok_18a = slabs_ok;
+                    scar_ghost_jump_free(&gj_m);
+                    scar_ghost_jump_free(&gj_c);
+                    scar_metal_bus_state_free(&m_st18);
+                    scar_cpu_bus_state_free(&c_st18);
+                }
+            }
+
+            /* 18A-fresh: Unwarmed ScarBusStateO1 (has_prev_key == 0) Metal Ghost-Jump (WAR/non-uniform barrier deadlock guard) */
+            bool ok_18f = false;
+            double cos_gj_vdk_fresh = 0.0;
+            {
+                ScarBusStateO1 m_stf = {}, c_stf = {};
+                if (scar_metal_bus_state_init(m_eng, 1u, &m_stf) == 0 &&
+                    scar_cpu_bus_state_init(c_eng, 1u, &c_stf) == 0) {
+                    const size_t snap_f = m_stf.total_allocated_bytes - 64u;
+                    std::vector<uint8_t> stf_before(snap_f);
+                    memcpy(stf_before.data(), static_cast<const uint8_t*>(m_stf.arena_ptr) + 64u, snap_f);
+
+                    const uint32_t Kf = 4u, Hf = 4u;
+                    VirtualGhostJumpDelta gj_mf = {}, gj_cf = {};
+                    int ri_mf = scar_ghost_jump_init(&gj_mf, Kf, Hf, cfg.d_world);
+                    int ri_cf = scar_ghost_jump_init(&gj_cf, Kf, Hf, cfg.d_world);
+                    const uint8_t pref_f[12] = {'F', 'r', 'e', 's', 'h', 'G', 'J', 'K', 'p', '0', '!', '!'};
+                    uint8_t best_mf[4] = {}, best_cf[4] = {};
+                    float scores_mf[4] = {}, scores_cf[4] = {};
+
+                    const bool was_fresh = (m_stf.has_prev_key[0] == 0u && c_stf.has_prev_key[0] == 0u);
+                    int rg_mf = (ri_mf == 0) ? scar_metal_speculative_ghost_jump(m_eng, &m_stf, &gj_mf, pref_f, 12u, 0.35f, best_mf, scores_mf) : -1;
+                    int rg_cf = (ri_cf == 0) ? scar_cpu_speculative_ghost_jump(c_eng, &c_stf, &gj_cf, pref_f, 12u, 0.35f, best_cf, scores_cf) : -1;
+                    const bool zero_mut_f = (memcmp(stf_before.data(), static_cast<const uint8_t*>(m_stf.arena_ptr) + 64u, snap_f) == 0);
+
+                    if (was_fresh && rg_mf == 0 && rg_cf == 0 && zero_mut_f && m_stf.has_prev_key[0] == 0u) {
+                        bool fin_ok = true;
+                        for (uint32_t k = 0u; k < Kf; ++k) {
+                            if (!scar_isfinite_f32(scores_mf[k])) fin_ok = false;
+                        }
+                        for (uint32_t s = 0u; s < Hf; ++s) {
+                            if (best_mf[s] == 0u) fin_ok = false;
+                        }
+                        TestGhostArenaHdr hmf = {}, hcf = {};
+                        memcpy(&hmf, gj_mf.delta_arena, sizeof(hmf));
+                        memcpy(&hcf, gj_cf.delta_arena, sizeof(hcf));
+                        const float* vdk_mf = reinterpret_cast<const float*>(static_cast<const uint8_t*>(gj_mf.delta_arena) + hmf.off_virt_dk);
+                        const float* vdk_cf = reinterpret_cast<const float*>(static_cast<const uint8_t*>(gj_cf.delta_arena) + hcf.off_virt_dk);
+                        cos_gj_vdk_fresh = cosine_similarity_f32(vdk_mf, vdk_cf, cfg.d_key);
+                        ok_18f = fin_ok && all_finite_f32(vdk_mf, cfg.d_key) && (cos_gj_vdk_fresh > 0.999);
+                    }
+                    scar_ghost_jump_free(&gj_mf);
+                    scar_ghost_jump_free(&gj_cf);
+                    scar_metal_bus_state_free(&m_stf);
+                    scar_cpu_bus_state_free(&c_stf);
+                }
+            }
+
+            /* 18B: Dynamic Gate G0 / S1 / S2 + .uscar v2 query hit telemetry in scar_metal_evaluate_canonical */
+            bool ok_18b = false;
+            ScarCanonicalEvalReport r18 = {}, r18_no_u = {};
+            {
+                ScopedTempFile sh18_f("g18_eval", ".scarshard");
+                ScopedTempFile us18_f("g18_eval", ".uscar");
+                std::vector<uint8_t> corp18(2048u);
+                const char* txt18 =
+                    "Dynamic organ telemetry gate G0 S1 S2 and zero-copy USCARv2 cartridge recall on Apple Metal. "
+                    "aaaaaaaabbbbbbbb predictable runs mixed with sharp concept shocks!\n";
+                const size_t t18_len = strlen(txt18);
+                for (size_t i = 0u; i < corp18.size(); ++i) {
+                    corp18[i] = static_cast<uint8_t>(txt18[i % t18_len]);
+                }
+                if (scar_shard_pack_utf8(sh18_f.path, corp18.data(), corp18.size(), 256u) == 0 &&
+                    uscar_v2_create_file(us18_f.path, cfg.d_world, cfg.d_bus, 4u, 8u, 4u) == 0) {
+                    /* Mint a cartridge aligned to the corpus world embedding so recall hits deterministically */
+                    ScarMmapView uv18 = {nullptr, 0, -1, 0};
+                    if (scar_mmap_open(us18_f.path, 1, &uv18) == 0) {
+                        const int n_obs18 = 8;
+                        std::vector<float> qw18((size_t)n_obs18 * cfg.d_world);
+                        std::vector<float> yb18((size_t)n_obs18 * cfg.d_bus);
+                        for (int oi = 0; oi < n_obs18; ++oi) {
+                            scar_metal_encode_world_prompt(
+                                m_eng,
+                                corp18.data() + (size_t)oi * 16u,
+                                64u,
+                                qw18.data() + (size_t)oi * cfg.d_world
+                            );
+                        }
+                        scar_build_harmonic_unit_frame_f32(yb18.data(), n_obs18, (int)cfg.d_bus, 18009ULL);
+                        for (float& v : yb18) v *= 3.0f;
+                        int rm18 = uscar_v2_mint_rrr_cartridge(
+                            &uv18, 0x18181818AAAABBBBULL, qw18.data(), yb18.data(),
+                            n_obs18, 4u, 0.02f, -0.50f
+                        );
+                        scar_mmap_close(&uv18);
+
+                        ScarMmapView mv18 = {nullptr, 0, -1, 0};
+                        if (rm18 == 0 && scar_mmap_open(sh18_f.path, 0, &mv18) == 0) {
+                            ScarCanonicalEvalConfig ec18;
+                            scar_canonical_eval_default_config(&ec18);
+                            ec18.batch_size     = 2u;
+                            ec18.seq_len        = 64u;
+                            ec18.num_windows    = 3u;
+                            ec18.ghost_branches = 3u;
+                            ec18.ghost_horizon  = 4u;
+
+                            int re_u  = scar_metal_evaluate_canonical(sfield_path, us18_f.path, &mv18, &mv18, &ec18, &r18);
+                            int re_nu = scar_metal_evaluate_canonical(sfield_path, nullptr,     &mv18, &mv18, &ec18, &r18_no_u);
+                            scar_mmap_close(&mv18);
+
+                            ok_18b = (re_u == 0 && re_nu == 0 &&
+                                      r18.total_compacted_pulses > 0ULL &&
+                                      (r18.total_g0_pulses + r18.total_s1_pulses + r18.total_s2_pulses == r18.total_compacted_pulses) &&
+                                      r18.uscar_active_cartridges == 1u &&
+                                      r18.uscar_query_hits > 0ULL &&
+                                      r18_no_u.total_compacted_pulses > 0ULL &&
+                                      (r18_no_u.total_g0_pulses + r18_no_u.total_s1_pulses + r18_no_u.total_s2_pulses == r18_no_u.total_compacted_pulses) &&
+                                      r18_no_u.uscar_query_hits == 0ULL);
+                        }
+                    }
+                }
+            }
+
+            printf("[Gate 18] M7-1B Metal GhostJump(dk=64!=dw=128): ok=%d (vdk_cos=%.6f vdu_cos=%.6f pref_cos=%.6f) | Fresh(has_kp=0): ok=%d (vdk_cos=%.6f) | OrganTel: ok=%d (G0=%llu S1=%llu S2=%llu tot=%llu uscar_hits=%llu)\n",
+                   ok_18a ? 1 : 0, cos_gj_vdk, cos_gj_vdu, cos_gj_pref,
+                   ok_18f ? 1 : 0, cos_gj_vdk_fresh,
+                   ok_18b ? 1 : 0,
+                   (unsigned long long)r18.total_g0_pulses,
+                   (unsigned long long)r18.total_s1_pulses,
+                   (unsigned long long)r18.total_s2_pulses,
+                   (unsigned long long)r18.total_compacted_pulses,
+                   (unsigned long long)r18.uscar_query_hits);
+            if (!(ok_18a && ok_18f && ok_18b)) {
+                fprintf(stderr, "FAIL: Gate 18 M7-1B Metal GhostJump / Organ Telemetry verification failed!\n");
+                scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
+                unlink(sfield_path); unlink(uscar_path);
+                return 54;
+            }
+        }
+
         scar_metal_engine_free(m_eng);
         scar_cpu_engine_free(c_eng);
         unlink(sfield_path);

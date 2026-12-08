@@ -1,0 +1,28 @@
+============================= test session starts ==============================
+platform linux -- Python 3.13.16, pytest-8.4.2, pluggy-1.7.0 -- /usr/bin/python3
+cachedir: .pytest_cache
+rootdir: /content/work
+configfile: pyproject.toml
+plugins: langsmith-0.14.17, anyio-4.16.0, typeguard-4.6.0, platformdirs-4.14.3
+collecting ... collected 18 items
+
+tests/test_scar_lean_t0.py::test_config_validation_rejects_invalid_dims_and_ranks PASSED [  5%]
+tests/test_scar_lean_t0.py::test_engine_zero_legacy_modules_and_requires_grad_false PASSED [ 11%]
+tests/test_scar_lean_t0.py::test_static_ast_zero_sync_autograd_gaussian_legacy PASSED [ 16%]
+tests/test_scar_lean_t0.py::test_sterbenz_2e_extremes_and_zero_preservation PASSED [ 22%]
+tests/test_scar_lean_t0.py::test_e8_lut256_and_c1_rational_ternary_tangent_orthogonality PASSED [ 27%]
+tests/test_scar_lean_t0.py::test_scache_o1_bytes_and_sequential_parity PASSED [ 33%]
+tests/test_scar_lean_t0.py::test_scache_causal_state_persists_across_t2048_prefix PASSED [ 38%]
+tests/test_scar_lean_t0.py::test_mos_cayley_flow_reversibility_2d_and_pair PASSED [ 44%]
+tests/test_scar_lean_t0.py::test_t0_active_learning_ooc_separation_and_param_updates PASSED [ 50%]
+tests/test_scar_lean_t0.py::test_t0_edge_cases_empty_single_clamped_and_zero_mask PASSED [ 55%]
+tests/test_scar_lean_t0.py::test_mps_zero_watch_ops_reversibility_and_learning SKIPPED [ 61%]
+tests/test_scar_lean_t0.py::test_cuda_zero_watch_ops_and_learning_when_available PASSED [ 66%]
+tests/test_scar_lean_t0.py::test_regression_mos_expert_uv_norm_invariance_and_single_param_descent PASSED [ 72%]
+tests/test_scar_lean_t0.py::test_regression_mos_expert_gamma_fd_parity_and_topk2_invert PASSED [ 77%]
+tests/test_scar_lean_t0.py::test_regression_scache_reverse_wy_adjoint_with_has_prev_key PASSED [ 83%]
+tests/test_scar_lean_t0.py::test_regression_b_scar_pullback_axis_and_step_tangent_1e20 PASSED [ 88%]
+tests/test_scar_lean_t0.py::test_regression_3d_cayley_step_mask_and_configs PASSED [ 94%]
+tests/test_scar_lean_t0.py::test_regression_tsallis15_fy_pos_inf_and_extremes PASSED [100%]
+
+=================== 17 passed, 1 skipped in 66.98s (0:01:06) ===================

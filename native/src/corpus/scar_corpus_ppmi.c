@@ -18,6 +18,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "scar_codec_internal.h"
 #include "scar_model_layout.h"
 
 #include <fcntl.h>
@@ -28,10 +29,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-
-extern float scar_simd_dot_f32(const float* a, const float* b, int n);
-extern void scar_jacobi_svd_tall_f64(int rows, int cols, const double* w_in, double* u_out, double* s_out, double* v_out);
-extern int scar_write_all_fd(int fd, const void* buf, size_t len);
 
 /* ============================================================================
  * 1. .scarshard ("SCSHARD1") UTF-8 Shard Packer & Zero-GIL Mmap Sampler
@@ -315,6 +312,134 @@ int scar_shard_sample_batch(
             }
         }
     }
+    return 0;
+}
+
+/* Algebraic Tsallis-1.5 causal byte-window salience scorer (100% Zero-log(), 100% Zero-Gaussian!).
+ * Probes up to 256 strided positions across [0, T) in O(T_probe):
+ *   p_t = (cnt[x_t] + 1) / (seen + 256),  s_t = 1 - sqrt(p_t)  (Tsallis-1.5 algebraic surprise)
+ * Combines causal surprise with adjacent transition diversity so information-dense spans beat
+ * repetitive / constant / null runs deterministically. */
+static float scar_score_span_tsallis15_salience(const uint8_t* span, uint32_t T) {
+    if (span == NULL || T == 0u) return 0.0f;
+    uint32_t cnt[256];
+    memset(cnt, 0, sizeof(cnt));
+    uint32_t n_probe = (T <= 256u) ? T : 256u;
+    double surp_sum = 0.0;
+    uint32_t trans_cnt = 0u;
+    uint32_t nonvac_cnt = 0u;
+    uint8_t prev_b = 0u;
+    for (uint32_t i = 0u; i < n_probe; ++i) {
+        uint32_t idx = (T <= 256u) ? i : (uint32_t)(((uint64_t)i * (uint64_t)T) / (uint64_t)n_probe);
+        uint8_t b = span[idx];
+        double p = (double)(cnt[b] + 1u) / (double)(i + 256u);
+        surp_sum += (1.0 - sqrt(p));
+        cnt[b] += 1u;
+        if (b != 0x00u) ++nonvac_cnt;
+        if (i > 0u && b != prev_b) ++trans_cnt;
+        prev_b = b;
+    }
+    double mean_surp = surp_sum / (double)n_probe;
+    double div_ratio = (n_probe > 1u) ? ((double)trans_cnt / (double)(n_probe - 1u)) : 0.0;
+    double nonvac_ratio = (double)nonvac_cnt / (double)n_probe;
+    double score = (0.70 * mean_surp + 0.30 * div_ratio) * (0.25 + 0.75 * nonvac_ratio);
+    return (float)score;
+}
+
+int scar_shard_sample_frontier_batch(
+    const ScarMmapView* shard_mmap,
+    uint64_t step_seed,
+    uint32_t B,
+    uint32_t T,
+    uint32_t num_candidates,
+    uint8_t* out_batch,
+    uint8_t* out_ooc_mask,
+    float* out_salience_opt
+) {
+    if (shard_mmap == NULL || shard_mmap->base_ptr == NULL || shard_mmap->byte_len < 64u ||
+        B == 0u || T == 0u || num_candidates == 0u || out_batch == NULL ||
+        (size_t)B > SIZE_MAX / (size_t)T) {
+        return -1;
+    }
+    if (num_candidates == 1u) {
+        int rc = scar_shard_sample_batch(shard_mmap, step_seed, B, T, out_batch, out_ooc_mask);
+        if (rc == 0 && out_salience_opt != NULL) {
+            for (uint32_t b = 0u; b < B; ++b) {
+                out_salience_opt[b] = scar_score_span_tsallis15_salience(out_batch + (size_t)b * (size_t)T, T);
+            }
+        }
+        return rc;
+    }
+
+    const uint8_t* base = (const uint8_t*)shard_mmap->base_ptr;
+    ScarShardHeaderV1 hdr;
+    if (scar_shard_validate_layout_and_header(base, shard_mmap->byte_len, &hdr) != 0) {
+        return -1;
+    }
+
+    uint32_t K = (num_candidates > 16u) ? 16u : num_candidates;
+    uint8_t* cand_buf = (uint8_t*)malloc((size_t)T);
+    if (cand_buf == NULL) {
+        return -1;
+    }
+
+    const uint8_t* off_bytes = base + hdr.offsets_off;
+    const uint8_t* corpus = base + hdr.bytes_off;
+    size_t tot = (size_t)hdr.total_bytes;
+
+    for (uint32_t b = 0u; b < B; ++b) {
+        uint8_t* dst = out_batch + (size_t)b * (size_t)T;
+        uint8_t* msk = (out_ooc_mask != NULL) ? (out_ooc_mask + (size_t)b * (size_t)T) : NULL;
+        float best_score = -1.0f;
+
+        for (uint32_t k = 0u; k < K; ++k) {
+            uint64_t k_seed = step_seed ^ ((uint64_t)(k + 1u) * 0x517CC1B727220A95ULL);
+            uint64_t h0 = scar_splitmix64(k_seed ^ ((uint64_t)(b + 1u) * 0x9E3779B97F4A7C15ULL));
+            uint64_t h1 = scar_splitmix64(h0 ^ 0xBF58476D1CE4E5B9ULL);
+            uint64_t seq_id = h0 % hdr.num_sequences;
+            uint64_t s_lo = scar_shard_load_u64(off_bytes, (size_t)seq_id);
+            uint64_t s_hi = scar_shard_load_u64(off_bytes, (size_t)(seq_id + 1ULL));
+            if (s_lo > s_hi || s_hi > hdr.total_bytes) {
+                free(cand_buf);
+                return -1;
+            }
+            uint64_t slen = s_hi - s_lo;
+            if (slen >= (uint64_t)T) {
+                uint64_t span = slen - (uint64_t)T + 1ULL;
+                size_t start_idx = (size_t)(s_lo + (h1 % span));
+                for (int adv = 0; adv < 3 && start_idx + (size_t)T < (size_t)s_hi; ++adv) {
+                    if (!scar_is_utf8_cont(corpus[start_idx])) break;
+                    ++start_idx;
+                }
+                memcpy(cand_buf, corpus + start_idx, (size_t)T);
+            } else {
+                size_t start_idx = (size_t)((slen > 0ULL ? s_lo + (h1 % slen) : (h1 % tot)) % tot);
+                for (int adv = 0; adv < 3 && tot > 4u && scar_is_utf8_cont(corpus[start_idx]); ++adv) {
+                    start_idx = (start_idx + 1u) % tot;
+                }
+                size_t cur = start_idx;
+                for (uint32_t t = 0u; t < T; ++t) {
+                    cand_buf[t] = corpus[cur];
+                    cur = (cur + 1u) % tot;
+                }
+            }
+            float sc = scar_score_span_tsallis15_salience(cand_buf, T);
+            if (k == 0u || sc > best_score) {
+                best_score = sc;
+                memcpy(dst, cand_buf, (size_t)T);
+            }
+        }
+        if (msk != NULL) {
+            for (uint32_t t = 0u; t < T; ++t) {
+                msk[t] = (dst[t] == 0x00u) ? 1u : 0u;
+            }
+        }
+        if (out_salience_opt != NULL) {
+            out_salience_opt[b] = best_score;
+        }
+    }
+
+    free(cand_buf);
     return 0;
 }
 

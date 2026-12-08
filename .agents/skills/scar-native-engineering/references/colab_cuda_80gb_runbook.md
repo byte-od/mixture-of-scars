@@ -24,8 +24,8 @@
      make -C /content/scar-cache/native -j4 CC=gcc c99
      make -C /content/scar-cache/native -j8 CC=gcc CUDA_ARCH_FLAGS="-gencode arch=compute_120,code=sm_120" cuda
      ```
-3. **Diretório de Trabalho (`cwd = native/`) para Cobertura `91/91`:**
-   - Execute `test_c99_phase0` (`8/8`), `test_scar_lean_native` (`5/5`) e `test_titan_cuda` (**`91/91`**) sempre com **`cwd = /content/scar-cache/native`** e `SCAR_TEST_TMPDIR=/content/scar_tmp` (`Gate 10.8` e `Gate 10.9o` verificam `./build/scar_train` por caminho relativo a `native/`).
+3. **Diretório de Trabalho (`cwd = native/`) para Cobertura Completa:**
+   - Execute `test_c99_phase0` (`16/16`, incl. `Gate 9` Avaliação Canônica, `Gate 10` Cicatrizes Unificadas + Frontier Scouts, `Gate 11–14` `scar_operator_core`/DRY/Arena/`SC2DSCAR v3`, `Gate 15–16` `M7-1/M7-2`), `test_scar_lean_native` (`7/7`, incl. `Gate 7` `M=2` inline + Stiefel `GoldenSlice`), `test_scar_scientific_adversarial` (`17/17`, `60.037` asserções), `test_metal_phase1` (`18/18` no macOS) e `test_titan_cuda` (`Gate 11` M7-1/M7-2 + `Gate 10.9r`/`10.9s`) sempre com **`cwd = /content/scar-cache/native`** e `SCAR_TEST_TMPDIR=/content/scar_tmp` (`Gate 10.8` e `Gate 10.9o` verificam `./build/scar_train` por caminho relativo a `native/`).
 
 ---
 
@@ -50,7 +50,7 @@ Antes de enviar qualquer ajuste matemático (`UVV`, `ATLS`, `Gosset E8`, `Cayley
 ## 5. Protocolo Obrigatório de Desligamento Imediato (`Zero Idle Burn`)
 
 Instâncias `G4` (`96 GiB Blackwell`, `~12.35 CU/hr`) e `A100`/`H100` **jamais** podem ficar ociosas após o término do job:
-1. Baixe imediatamente os artefatos para `artifacts/scar_lean_colab/` (`.sfield.scar`, `.uscar`, `.stel`, `STATUS.json`, `train.log`).
+1. Baixe imediatamente **ambos** os pares `best` e `final` (`.sfield.scar` + `.uscar`), `.stel`, `STATUS.json` e `train.log` para `artifacts/scar_titan_colab/` (ou `artifacts/scar_lean_colab/`), e valide *held-out* via `scar_train --val-shard` ou `scar_lean eval` (`L_FY` `Tsallis-1.5` canônica + `SCache delta == 0`).
 2. Encerre a VM e audite o consumo zero na sequência imediata:
    ```bash
    colab stop -s <sessao>

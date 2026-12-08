@@ -35,9 +35,11 @@
 #include <vector>
 
 #include "scar_api.h"
+#include "scar_codec_internal.h"
 #include "scar_containers.h"
 #include "scar_math_2e.h"
 #include "scar_model_layout.h"
+#include "scar_operator_core.h"
 
 namespace {
 
@@ -161,6 +163,30 @@ struct HostPoint3DParams {
     uint32_t pad1;
 };
 
+struct HostUscarQueryParams {
+    uint32_t n_rows;
+    uint32_t d_world;
+    uint32_t d_bus;
+    uint32_t uscar_num_buckets;
+    uint32_t uscar_max_leaf_cap;
+    uint32_t uscar_num_cartridges;
+    uint32_t uscar_top_m;
+    uint32_t count_hits;
+};
+static_assert(sizeof(HostUscarQueryParams) == 32, "HostUscarQueryParams must be 32 bytes");
+
+struct HostGjCayleyParams {
+    uint32_t n_rows;
+    uint32_t D;
+    uint32_t rb;
+    uint32_t do_cayley;
+    float    dt;
+    uint32_t pack_next_cond;
+    uint32_t d_bus;
+    uint32_t next_cond_padded;
+};
+static_assert(sizeof(HostGjCayleyParams) == 32, "HostGjCayleyParams must be 32 bytes");
+
 struct HostGhostJumpParams {
     uint32_t V;
     uint32_t df;
@@ -169,31 +195,47 @@ struct HostGhostJumpParams {
     uint32_t dk;
     uint32_t num_subspaces;
     uint32_t ring_len;
+    uint32_t biorth_slots;
     uint32_t prefix_len;
     uint32_t K_br;
     uint32_t H_st;
+    uint32_t out_qkv;
+    uint32_t step_idx;
+    uint32_t n_rows;
+    uint32_t in_ff_padded;
+    uint32_t in_fw_padded;
     float    anti_loop_penalty;
+    uint32_t lean_mode;
     uint32_t has_golden_u;
+    uint32_t has_behrens_scharf;
+    uint32_t has_tri_compass;
+    uint32_t has_uscar;
     uint32_t has_value_pole;
     uint32_t has_h_prev;
+    uint32_t has_h_origin;
     uint32_t enable_proper_time_phase;
-    uint32_t pad1;
+    uint32_t num_cycles;
+    uint32_t rep_tail_byte;
 };
-static_assert(sizeof(HostGhostJumpParams) == 64, "HostGhostJumpParams must be 64 bytes");
+static_assert(sizeof(HostGhostJumpParams) == 112, "HostGhostJumpParams must be 112 bytes");
 
-extern "C" {
-float scar_simd_dot_f32(const float* a, const float* b, int n);
-void  scar_simd_axpy_f32(float alpha, const float* x, float* y, int n);
-}
-
-static inline void add_rolled64_f32(float* dst, const float* src, uint32_t D, int shift, float scale) {
-    uint32_t sh = (uint32_t)shift & 63u;
-    for (uint32_t base = 0u; base < D; base += 64u) {
-        for (uint32_t d = 0u; d < 64u; ++d) {
-            dst[base + d] += scale * src[base + ((d - sh) & 63u)];
-        }
-    }
-}
+/* Exact binary mirror of ScarGhostArenaHeader in scar_engine_cpu.c (magic 0x53434152474A4D50ULL) */
+struct MetalGhostArenaHeader {
+    uint64_t magic;
+    uint32_t d_cap;
+    uint32_t max_branches;
+    uint32_t horizon_steps;
+    uint32_t pad0;
+    size_t   off_cand_bytes;
+    size_t   off_branch_seq;
+    size_t   off_pref_hw_raw;
+    size_t   off_branch_hw_flow;
+    size_t   off_branch_hw_raw;
+    size_t   off_virt_dk;
+    size_t   off_virt_du;
+    size_t   off_virt_gm;
+    size_t   off_work_f32;
+};
 
 struct MetalBusArenaPrefix {
     uint64_t  magic;
@@ -316,224 +358,11 @@ static int map_file_zero_copy_metal(
 
 static bool verify_uscar_v2_header_and_bounds(const uint8_t* base, size_t byte_len, UScarHeaderV2* out_hdr) {
     if (!base || byte_len < sizeof(UScarHeaderV2)) return false;
+    if (uscar_v2_verify_full_bytes(base, byte_len) != 0) return false;
     UScarHeaderV2 hdr;
     memcpy(&hdr, base, sizeof(hdr));
-    if (memcmp(hdr.magic, "USCARv2\0", 8u) != 0 || hdr.version != 2u) return false;
-    if (scar_crc32_compute(&hdr, offsetof(UScarHeaderV2, hdr_crc32), 0u) != hdr.hdr_crc32) return false;
-    if (hdr.d_world < 8u || (hdr.d_world & 7u) != 0u || hdr.d_bus == 0u ||
-        hdr.num_buckets == 0u || hdr.max_leaf_cap == 0u || hdr.max_leaf_cap > 64u ||
-        hdr.max_rank == 0u || !scar_isfinite_f32(hdr.biorth_lambda)) {
-        return false;
-    }
-    const uint64_t blen = (uint64_t)byte_len;
     const uint64_t max_carts = (uint64_t)hdr.num_buckets * (uint64_t)hdr.max_leaf_cap;
-    if (max_carts > (uint64_t)UINT32_MAX || (uint64_t)hdr.num_cartridges > max_carts) return false;
-
-    if (hdr.dir_offset < 64ULL || (hdr.dir_offset & 7ULL) != 0ULL || hdr.dir_offset > blen ||
-        (uint64_t)hdr.num_buckets > (blen - hdr.dir_offset) / sizeof(UScarBucketDirEntry) ||
-        hdr.meta_offset < 64ULL || (hdr.meta_offset & 7ULL) != 0ULL || hdr.meta_offset > blen ||
-        max_carts > (blen - hdr.meta_offset) / sizeof(UScarCartridgeMeta)) {
-        return false;
-    }
-
-    auto check_range = [&](uint64_t off, uint64_t len, uint64_t align_mask) -> bool {
-        if (off < 64ULL || (off & align_mask) != 0ULL || off > blen) return false;
-        return len <= (blen - off);
-    };
-
-    const uint64_t dw  = (uint64_t)hdr.d_world;
-    const uint64_t db  = (uint64_t)hdr.d_bus;
-    const uint64_t cap = (uint64_t)hdr.max_leaf_cap;
-    const uint64_t cent_bytes  = dw >> 3;
-    const uint64_t poles_bytes = cap * dw * 4ULL;
-    const uint64_t chol_bytes  = cap * cap * 4ULL;
-    const uint64_t gain_bytes  = cap * (4ULL + 4ULL);
-
-    auto load_f32_unaligned = [](const uint8_t* ptr, size_t idx) -> float {
-        float v = 0.0f;
-        memcpy(&v, ptr + idx * sizeof(float), sizeof(float));
-        return v;
-    };
-    auto load_u32_unaligned = [](const uint8_t* ptr, size_t idx) -> uint32_t {
-        uint32_t v = 0u;
-        memcpy(&v, ptr + idx * sizeof(uint32_t), sizeof(uint32_t));
-        return v;
-    };
-
     if (max_carts > 16777216ULL) return false;
-    const uint64_t gain_aligned = SCAR_ALIGN64((size_t)gain_bytes);
-    std::vector<ScarSpan64> spans;
-    spans.reserve(3u + 2u * (size_t)hdr.num_buckets + (size_t)max_carts);
-    spans.push_back(ScarSpan64{0ULL, 64ULL});
-    spans.push_back(ScarSpan64{hdr.dir_offset, hdr.dir_offset + (uint64_t)hdr.num_buckets * sizeof(UScarBucketDirEntry)});
-    spans.push_back(ScarSpan64{hdr.meta_offset, hdr.meta_offset + max_carts * sizeof(UScarCartridgeMeta)});
-    std::vector<uint8_t> slot_used((size_t)max_carts > 0u ? (size_t)max_carts : 1u, 0u);
-    std::vector<uint8_t> mid_seen((size_t)max_carts > 0u ? (size_t)max_carts : 1u, 0u);
-    uint64_t sum_leaves = 0ULL;
-
-    for (uint32_t ub = 0u; ub < hdr.num_buckets; ++ub) {
-        UScarBucketDirEntry bd;
-        memcpy(&bd, base + (size_t)hdr.dir_offset + (size_t)ub * sizeof(UScarBucketDirEntry), sizeof(bd));
-        if (bd.leaf_count > hdr.max_leaf_cap || bd.active_count > bd.leaf_count) {
-            return false;
-        }
-        if (!check_range(bd.centroid_e8_off, cent_bytes,   0ULL) ||
-            !check_range(bd.poles_block_off, poles_bytes,  3ULL) ||
-            !check_range(bd.dual_poles_off,  poles_bytes,  3ULL) ||
-            !check_range(bd.cholesky_l_off,  chol_bytes,   3ULL) ||
-            !check_range(bd.self_gain_off,   gain_aligned, 3ULL) ||
-            bd.poles_block_off + poles_bytes > bd.dual_poles_off ||
-            bd.dual_poles_off + poles_bytes  > bd.cholesky_l_off ||
-            bd.cholesky_l_off + chol_bytes   > bd.self_gain_off) {
-            return false;
-        }
-        spans.push_back(ScarSpan64{bd.centroid_e8_off, bd.centroid_e8_off + cent_bytes});
-        spans.push_back(ScarSpan64{bd.poles_block_off, bd.self_gain_off + gain_aligned});
-
-        sum_leaves += (uint64_t)bd.leaf_count;
-        uint32_t act_in_b = 0u;
-        const uint8_t* b_gains = base + (size_t)bd.self_gain_off;
-        const uint8_t* b_mids  = b_gains + (size_t)cap * sizeof(float);
-        for (uint32_t s = 0u; s < bd.leaf_count; ++s) {
-            uint32_t mid = load_u32_unaligned(b_mids, s);
-            if (mid >= hdr.num_cartridges || mid_seen[mid] != 0u) return false;
-            mid_seen[mid] = 1u;
-            UScarCartridgeMeta smc;
-            memcpy(&smc, base + (size_t)hdr.meta_offset + (size_t)mid * sizeof(UScarCartridgeMeta), sizeof(smc));
-            if (smc.bucket_id != ub || smc.local_slot != (uint16_t)s) {
-                return false;
-            }
-            if ((smc.flags & USCAR_FLAG_WIPED_0X00) == 0u) {
-                if (smc.r_eff == 0u || smc.r_eff > hdr.max_rank) return false;
-                ++act_in_b;
-            } else if (smc.r_eff != 0u || smc.slot_crc32 != 0u || smc.doc_hash != 0ULL) {
-                return false;
-            }
-        }
-        if (act_in_b != bd.active_count) return false;
-    }
-    if (sum_leaves != (uint64_t)hdr.num_cartridges) return false;
-
-    const uint64_t full_pole_len = SCAR_ALIGN64((size_t)(dw * 4ULL));
-    const uint64_t full_a_len    = SCAR_ALIGN64((size_t)((uint64_t)hdr.max_rank * dw * 4ULL));
-    const uint64_t full_b_len    = SCAR_ALIGN64((size_t)(db * (uint64_t)hdr.max_rank * 4ULL));
-    const uint64_t full_slot_len = full_pole_len + full_a_len + full_b_len;
-
-    for (uint32_t cid = 0u; cid < (uint32_t)max_carts; ++cid) {
-        UScarCartridgeMeta cm;
-        memcpy(&cm, base + (size_t)hdr.meta_offset + (size_t)cid * sizeof(UScarCartridgeMeta), sizeof(cm));
-        bool has_geom = (cid < hdr.num_cartridges) || (cm.pole_off != 0ULL || cm.a_off != 0ULL || cm.b_off != 0ULL);
-        if (has_geom) {
-            if (!check_range(cm.pole_off, full_slot_len, 3ULL) ||
-                cm.a_off != cm.pole_off + full_pole_len ||
-                cm.b_off != cm.pole_off + full_pole_len + full_a_len) {
-                return false;
-            }
-            spans.push_back(ScarSpan64{cm.pole_off, cm.pole_off + full_slot_len});
-        }
-        if (cid >= hdr.num_cartridges) {
-            continue;
-        }
-        if (mid_seen[cid] == 0u) return false;
-        if ((cm.flags & USCAR_FLAG_WIPED_0X00) != 0u) {
-            if (cm.r_eff != 0u || cm.slot_crc32 != 0u || cm.doc_hash != 0ULL) return false;
-            continue;
-        }
-        if (cm.bucket_id >= hdr.num_buckets ||
-            cm.local_slot >= hdr.max_leaf_cap ||
-            cm.r_eff == 0u ||
-            cm.r_eff > hdr.max_rank ||
-            !scar_isfinite_f32(cm.horizon_kappa)) {
-            return false;
-        }
-        UScarBucketDirEntry cbkt;
-        memcpy(&cbkt, base + (size_t)hdr.dir_offset + (size_t)cm.bucket_id * sizeof(UScarBucketDirEntry), sizeof(cbkt));
-        if (cm.local_slot >= cbkt.leaf_count) return false;
-        const uint8_t* b_mids = base + (size_t)cbkt.self_gain_off + (size_t)cap * sizeof(float);
-        if (load_u32_unaligned(b_mids, cm.local_slot) != cid) return false;
-        size_t flat_idx = (size_t)cm.bucket_id * (size_t)hdr.max_leaf_cap + (size_t)cm.local_slot;
-        if (slot_used[flat_idx] != 0u) return false;
-        slot_used[flat_idx] = 1u;
-
-        const uint64_t r_eff      = (uint64_t)cm.r_eff;
-        const uint64_t pole_bytes = dw * 4ULL;
-        const uint64_t a_bytes    = r_eff * dw * 4ULL;
-        const uint64_t b_bytes    = db * r_eff * 4ULL;
-        if (!check_range(cm.pole_off, pole_bytes, 3ULL) ||
-            !check_range(cm.a_off,    a_bytes,    3ULL) ||
-            !check_range(cm.b_off,    b_bytes,    3ULL)) {
-            return false;
-        }
-    }
-
-    if (!scar_spans64_verify_disjoint(spans.data(), spans.size())) {
-        return false;
-    }
-
-    /* Verify bucket/slot payload finiteness, wiped 0x00 erasure, & slot_crc32 AFTER global span disjointness is proven */
-    for (uint32_t ub = 0u; ub < hdr.num_buckets; ++ub) {
-        UScarBucketDirEntry bd;
-        memcpy(&bd, base + (size_t)hdr.dir_offset + (size_t)ub * sizeof(UScarBucketDirEntry), sizeof(bd));
-        const uint8_t* b_poles = base + (size_t)bd.poles_block_off;
-        const uint8_t* b_duals = base + (size_t)bd.dual_poles_off;
-        const uint8_t* b_gains = base + (size_t)bd.self_gain_off;
-        const uint8_t* b_mids  = b_gains + (size_t)cap * sizeof(float);
-        for (uint32_t s = 0u; s < bd.leaf_count; ++s) {
-            if (!scar_isfinite_f32(load_f32_unaligned(b_gains, s))) return false;
-            uint32_t mid = load_u32_unaligned(b_mids, s);
-            UScarCartridgeMeta smc;
-            memcpy(&smc, base + (size_t)hdr.meta_offset + (size_t)mid * sizeof(UScarCartridgeMeta), sizeof(smc));
-            if ((smc.flags & USCAR_FLAG_WIPED_0X00) != 0u) {
-                uint8_t nz = 0u;
-                for (size_t bi = 0u; bi < sizeof(float); ++bi) nz |= b_gains[(size_t)s * sizeof(float) + bi];
-                const uint8_t* sp_bytes = b_poles + (size_t)s * (size_t)dw * sizeof(float);
-                const uint8_t* sd_bytes = b_duals + (size_t)s * (size_t)dw * sizeof(float);
-                for (size_t bi = 0u; bi < (size_t)dw * sizeof(float); ++bi) nz |= sp_bytes[bi] | sd_bytes[bi];
-                if (nz != 0u) return false;
-            } else {
-                for (uint64_t d = 0ULL; d < dw; ++d) {
-                    size_t idx = (size_t)s * (size_t)dw + (size_t)d;
-                    if (!scar_isfinite_f32(load_f32_unaligned(b_poles, idx)) ||
-                        !scar_isfinite_f32(load_f32_unaligned(b_duals, idx))) {
-                        return false;
-                    }
-                }
-            }
-        }
-    }
-
-    for (uint32_t cid = 0u; cid < hdr.num_cartridges; ++cid) {
-        UScarCartridgeMeta cm;
-        memcpy(&cm, base + (size_t)hdr.meta_offset + (size_t)cid * sizeof(UScarCartridgeMeta), sizeof(cm));
-        if ((cm.flags & USCAR_FLAG_WIPED_0X00) != 0u) {
-            const uint8_t* w_raw = base + (size_t)cm.pole_off;
-            uint8_t nz = 0u;
-            for (size_t bi = 0u; bi < (size_t)full_slot_len; ++bi) nz |= w_raw[bi];
-            if (nz != 0u) return false;
-            continue;
-        }
-        const uint64_t r_eff      = (uint64_t)cm.r_eff;
-        const uint64_t pole_bytes = dw * 4ULL;
-        const uint64_t a_bytes    = r_eff * dw * 4ULL;
-        const uint64_t b_bytes    = db * r_eff * 4ULL;
-        uint32_t scrc = scar_crc32_compute(base + cm.pole_off, (size_t)pole_bytes, 0u);
-        scrc = scar_crc32_compute(base + cm.a_off, (size_t)a_bytes, scrc);
-        scrc = scar_crc32_compute(base + cm.b_off, (size_t)b_bytes, scrc);
-        if (scrc != cm.slot_crc32) return false;
-        const uint8_t* p_raw = base + (size_t)cm.pole_off;
-        const uint8_t* a_raw = base + (size_t)cm.a_off;
-        const uint8_t* b_raw = base + (size_t)cm.b_off;
-        for (uint64_t d = 0ULL; d < dw; ++d) {
-            if (!scar_isfinite_f32(load_f32_unaligned(p_raw, (size_t)d))) return false;
-        }
-        for (uint64_t k = 0ULL; k < r_eff * dw; ++k) {
-            if (!scar_isfinite_f32(load_f32_unaligned(a_raw, (size_t)k))) return false;
-        }
-        for (uint64_t k = 0ULL; k < db * r_eff; ++k) {
-            if (!scar_isfinite_f32(load_f32_unaligned(b_raw, (size_t)k))) return false;
-        }
-    }
-
     if (out_hdr) *out_hdr = hdr;
     return true;
 }
@@ -703,26 +532,30 @@ struct ScarMetalEngine {
     id<MTLCommandQueue> queue  = nil;
     id<MTLLibrary>      lib    = nil;
 
-    /* 19 Compute Pipeline States */
-    id<MTLComputePipelineState> pso_frontend_waves    = nil;
-    id<MTLComputePipelineState> pso_frontend_reflex   = nil;
-    id<MTLComputePipelineState> pso_f2_scan_batch     = nil;
-    id<MTLComputePipelineState> pso_f2_csr_partition  = nil;
-    id<MTLComputePipelineState> pso_f2_pool_pulses    = nil;
-    id<MTLComputePipelineState> pso_e8_ternary_gemm   = nil;
-    id<MTLComputePipelineState> pso_pack_qkv_in       = nil;
-    id<MTLComputePipelineState> pso_bus_prep_qkv_tri  = nil;
-    id<MTLComputePipelineState> pso_scache_bus_scan   = nil;
-    id<MTLComputePipelineState> pso_prep_flow_cond    = nil;
-    id<MTLComputePipelineState> pso_cayley_mos_step   = nil;
-    id<MTLComputePipelineState> pso_harmonic_mixer    = nil;
-    id<MTLComputePipelineState> pso_update_recent     = nil;
-    id<MTLComputePipelineState> pso_head_tsallis15    = nil;
-    id<MTLComputePipelineState> pso_p3d_init          = nil;
-    id<MTLComputePipelineState> pso_p3d_prep          = nil;
-    id<MTLComputePipelineState> pso_p3d_step          = nil;
-    id<MTLComputePipelineState> pso_gj_seed           = nil;
-    id<MTLComputePipelineState> pso_gj_rollout        = nil;
+    /* 23 Compute Pipeline States */
+    id<MTLComputePipelineState> pso_frontend_waves       = nil;
+    id<MTLComputePipelineState> pso_frontend_reflex      = nil;
+    id<MTLComputePipelineState> pso_f2_scan_batch        = nil;
+    id<MTLComputePipelineState> pso_f2_csr_partition     = nil;
+    id<MTLComputePipelineState> pso_f2_pool_pulses       = nil;
+    id<MTLComputePipelineState> pso_e8_ternary_gemm      = nil;
+    id<MTLComputePipelineState> pso_pack_qkv_in          = nil;
+    id<MTLComputePipelineState> pso_bus_prep_qkv_tri     = nil;
+    id<MTLComputePipelineState> pso_scache_bus_scan      = nil;
+    id<MTLComputePipelineState> pso_uscar_query          = nil;
+    id<MTLComputePipelineState> pso_prep_flow_cond       = nil;
+    id<MTLComputePipelineState> pso_cayley_mos_step      = nil;
+    id<MTLComputePipelineState> pso_harmonic_mixer       = nil;
+    id<MTLComputePipelineState> pso_update_recent        = nil;
+    id<MTLComputePipelineState> pso_head_tsallis15       = nil;
+    id<MTLComputePipelineState> pso_p3d_init             = nil;
+    id<MTLComputePipelineState> pso_p3d_prep             = nil;
+    id<MTLComputePipelineState> pso_p3d_step             = nil;
+    id<MTLComputePipelineState> pso_gj_wave_goldenslice  = nil;
+    id<MTLComputePipelineState> pso_gj_scache_ro_dkey    = nil;
+    id<MTLComputePipelineState> pso_gj_cayley_step       = nil;
+    id<MTLComputePipelineState> pso_gj_readout_step      = nil;
+    id<MTLComputePipelineState> pso_gj_seed_broadcast    = nil;
 
     ZeroCopyMappedFile  sfield_zc;
     ZeroCopyMappedFile  uscar_zc;
@@ -796,6 +629,12 @@ struct ScarMetalEngine {
     /* Pre-allocated / grow-only reusable Frontier Scout Ghost-Jump buffer */
     id<MTLBuffer>       gj_ws_buf      = nil;
     size_t              gj_ws_cap      = 0;
+
+    /* Dynamic organ telemetry accumulated from the last scar_metal_forward_sequence call (0 extra GPU syncs) */
+    uint64_t            last_g0_pulses  = 0;
+    uint64_t            last_s1_pulses  = 0;
+    uint64_t            last_s2_pulses  = 0;
+    uint64_t            last_uscar_hits = 0;
 };
 
 struct Point3DWsLayout {
@@ -1039,12 +878,14 @@ static void bind_sfield_or_zero(
     }
 }
 
-static void encode_e8_ternary_gemm(
+static void encode_e8_ternary_gemm_slice(
     id<MTLComputeCommandEncoder> enc,
     ScarMetalEngine* eng,
     uint16_t lid_e8,
     uint16_t lid_ta,
     uint16_t lid_tb,
+    uint32_t row0,
+    uint32_t num_rows_o,
     id<MTLBuffer> x_buf,
     size_t x_off,
     id<MTLBuffer> y_buf,
@@ -1056,6 +897,7 @@ static void encode_e8_ternary_gemm(
     auto it_e8 = eng->desc_by_lid.find(lid_e8);
     if (it_e8 == eng->desc_by_lid.end()) return;
     const ScarTensorDescV9& d_e8 = it_e8->second;
+    if (num_rows_o == 0u || row0 > d_e8.rows || num_rows_o > (d_e8.rows - row0)) return;
 
     uint32_t r_s = 0;
     auto it_ta = eng->desc_by_lid.find(lid_ta);
@@ -1065,9 +907,14 @@ static void encode_e8_ternary_gemm(
         r_s = d_e8.rank;
     }
 
+    const size_t e8_off = (size_t)d_e8.byte_offset + (size_t)row0 * (size_t)(d_e8.cols >> 3);
+    const size_t tb_off = (r_s > 0u)
+        ? ((size_t)it_tb->second.byte_offset + (size_t)row0 * (size_t)((r_s + 3u) >> 2))
+        : 0ULL;
+
     HostGemmParams gp = {};
     gp.N_max        = N_max;
-    gp.O            = d_e8.rows;
+    gp.O            = num_rows_o;
     gp.I            = d_e8.cols;
     gp.r_s          = r_s;
     gp.tau_base     = d_e8.tau_base;
@@ -1078,10 +925,10 @@ static void encode_e8_ternary_gemm(
     [enc setComputePipelineState:eng->pso_e8_ternary_gemm];
     [enc setBytes:&gp length:sizeof(gp) atIndex:0];
     [enc setBuffer:x_buf offset:(NSUInteger)x_off atIndex:1];
-    [enc setBuffer:eng->sfield_zc.mtl_buf offset:(NSUInteger)d_e8.byte_offset atIndex:2];
+    [enc setBuffer:eng->sfield_zc.mtl_buf offset:(NSUInteger)e8_off atIndex:2];
     if (r_s > 0) {
         [enc setBuffer:eng->sfield_zc.mtl_buf offset:(NSUInteger)it_ta->second.byte_offset atIndex:3];
-        [enc setBuffer:eng->sfield_zc.mtl_buf offset:(NSUInteger)it_tb->second.byte_offset atIndex:4];
+        [enc setBuffer:eng->sfield_zc.mtl_buf offset:(NSUInteger)tb_off atIndex:4];
     } else {
         [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:3];
         [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:4];
@@ -1106,6 +953,53 @@ static void encode_e8_ternary_gemm(
                                indirectBufferOffset:(NSUInteger)ind_off
                               threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
     }
+}
+
+static void encode_e8_ternary_gemm(
+    id<MTLComputeCommandEncoder> enc,
+    ScarMetalEngine* eng,
+    uint16_t lid_e8,
+    uint16_t lid_ta,
+    uint16_t lid_tb,
+    id<MTLBuffer> x_buf,
+    size_t x_off,
+    id<MTLBuffer> y_buf,
+    size_t y_off,
+    uint32_t N_max,
+    uint32_t use_indirect,
+    uint32_t tier_slot
+) {
+    auto it_e8 = eng->desc_by_lid.find(lid_e8);
+    if (it_e8 == eng->desc_by_lid.end()) return;
+    encode_e8_ternary_gemm_slice(
+        enc, eng, lid_e8, lid_ta, lid_tb, 0u, it_e8->second.rows,
+        x_buf, x_off, y_buf, y_off, N_max, use_indirect, tier_slot
+    );
+}
+
+static bool refresh_live_uscar_header(ScarMetalEngine* eng) {
+    if (!eng || !eng->has_uscar || eng->uscar_zc.mmap_ptr == nullptr) {
+        return false;
+    }
+    bool size_ok = true;
+    if (eng->uscar_zc.fd >= 0) {
+        struct stat ust;
+        if (::fstat(eng->uscar_zc.fd, &ust) != 0 ||
+            ust.st_size < 0 ||
+            (size_t)ust.st_size < eng->uscar_zc.file_len) {
+            size_ok = false;
+        }
+    }
+    const uint8_t* ubase = static_cast<const uint8_t*>(eng->uscar_zc.mmap_ptr);
+    UScarHeaderV2 live_hdr;
+    if (size_ok &&
+        verify_uscar_v2_header_and_bounds(ubase, eng->uscar_zc.file_len, &live_hdr) &&
+        live_hdr.d_world == eng->cfg.d_world &&
+        live_hdr.d_bus == eng->cfg.d_bus) {
+        eng->uscar_hdr = live_hdr;
+        return true;
+    }
+    return false;
 }
 
 /* ============================================================================
@@ -1139,29 +1033,14 @@ int scar_metal_engine_load_zero_copy(
             delete eng;
             return -4;
         }
-        if (eng->sfield_zc.file_len < 128u) {
-            scar_metal_engine_free(eng);
-            return -5;
-        }
-
         const uint8_t* base = static_cast<const uint8_t*>(eng->sfield_zc.mmap_ptr);
-        memcpy(&eng->hdr, base, sizeof(ScarFieldHeaderV9));
-        if (memcmp(eng->hdr.magic, "SCARFDv9", 8) != 0 || eng->hdr.version != 9u) {
+        const int rc_v9 = scar_sfield_v9_verify_layout_bytes_ex(base, eng->sfield_zc.file_len, 1);
+        if (rc_v9 == -5 || rc_v9 == -6 || rc_v9 == -7 || rc_v9 == -8) {
             scar_metal_engine_free(eng);
-            return -6;
+            return rc_v9;
         }
 
-        if (scar_crc32_compute(&eng->hdr, offsetof(ScarFieldHeaderV9, hdr_crc32), 0u) != eng->hdr.hdr_crc32 ||
-            scar_crc32_compute(base + 64u, eng->sfield_zc.file_len - 64ULL, 0u) != eng->hdr.payload_crc32) {
-            scar_metal_engine_free(eng);
-            return -7;
-        }
-        if (eng->hdr.desc_offset < 64ULL || (eng->hdr.desc_offset & 7ULL) != 0ULL ||
-            eng->hdr.desc_offset > eng->sfield_zc.file_len ||
-            (uint64_t)eng->hdr.num_descriptors > (eng->sfield_zc.file_len - eng->hdr.desc_offset) / sizeof(ScarTensorDescV9)) {
-            scar_metal_engine_free(eng);
-            return -8;
-        }
+        memcpy(&eng->hdr, base, sizeof(ScarFieldHeaderV9));
         if (eng->hdr.vocab_size == 0u ||
             eng->hdr.d_form == 0u || eng->hdr.d_world == 0u ||
             eng->hdr.d_bus == 0u || eng->hdr.d_key == 0u ||
@@ -1173,6 +1052,10 @@ int scar_metal_engine_load_zero_copy(
             eng->hdr.d_bus > 2048u || eng->hdr.d_key > 1024u) {
             scar_metal_engine_free(eng);
             return -8;
+        }
+        if (rc_v9 != 0) {
+            scar_metal_engine_free(eng);
+            return rc_v9;
         }
 
         const uint32_t init_d = eng->hdr.d_world;
@@ -1200,38 +1083,10 @@ int scar_metal_engine_load_zero_copy(
         eng->cfg.num_mos_experts          = eng->hdr.num_mos_experts;
 
         const ScarTensorDescV9* descs = reinterpret_cast<const ScarTensorDescV9*>(base + eng->hdr.desc_offset);
-        {
-            std::vector<ScarSpan64> v9_spans;
-            v9_spans.reserve((size_t)eng->hdr.num_descriptors + 2u);
-            v9_spans.push_back(ScarSpan64{0ULL, 64ULL});
-            v9_spans.push_back(ScarSpan64{
-                eng->hdr.desc_offset,
-                eng->hdr.desc_offset + (uint64_t)eng->hdr.num_descriptors * sizeof(ScarTensorDescV9)
-            });
-            for (uint32_t i = 0; i < eng->hdr.num_descriptors; ++i) {
-                const ScarTensorDescV9& td = descs[i];
-                if (td.layer_id == 0u ||
-                    eng->desc_by_lid.count(td.layer_id) > 0u ||
-                    td.byte_offset < 64ULL || (td.byte_offset & 63ULL) != 0ULL || td.byte_len == 0ULL ||
-                    td.byte_offset > eng->sfield_zc.file_len ||
-                    td.byte_len > eng->sfield_zc.file_len - td.byte_offset) {
-                    scar_metal_engine_free(eng);
-                    return -9;
-                }
-                v9_spans.push_back(ScarSpan64{td.byte_offset, td.byte_offset + td.byte_len});
-                eng->desc_by_lid[td.layer_id] = td;
-            }
-            if (!scar_spans64_verify_disjoint(v9_spans.data(), v9_spans.size())) {
-                scar_metal_engine_free(eng);
-                return -9;
-            }
-            for (uint32_t i = 0; i < eng->hdr.num_descriptors; ++i) {
-                const ScarTensorDescV9& td = descs[i];
-                if (scar_crc32_compute(base + (size_t)td.byte_offset, (size_t)td.byte_len, 0u) != td.tensor_crc32) {
-                    scar_metal_engine_free(eng);
-                    return -9;
-                }
-            }
+        for (uint32_t i = 0; i < eng->hdr.num_descriptors; ++i) {
+            ScarTensorDescV9 td;
+            memcpy(&td, descs + i, sizeof(td));
+            eng->desc_by_lid[td.layer_id] = td;
         }
 
         const uint32_t V  = eng->cfg.vocab_size;
@@ -1242,56 +1097,34 @@ int scar_metal_engine_load_zero_copy(
         const uint32_t M  = eng->cfg.num_cycles;
         const uint32_t G  = eng->cfg.num_subspaces;
 
-        auto check_desc_min = [&](uint16_t lid, uint32_t min_rows, uint32_t min_cols, uint64_t min_bytes, bool required) -> bool {
-            auto it = eng->desc_by_lid.find(lid);
-            if (it == eng->desc_by_lid.end()) return !required;
-            const ScarTensorDescV9& d = it->second;
-            if (d.rows < min_rows || d.cols < min_cols || d.byte_len < min_bytes || (d.byte_offset & 3ULL) != 0ULL) {
-                return false;
-            }
-            const float* fptr = reinterpret_cast<const float*>(base + d.byte_offset);
-            size_t nf = (size_t)(min_bytes >> 2);
-            for (size_t k = 0u; k < nf; ++k) {
-                if (!scar_isfinite_f32(fptr[k])) return false;
-            }
-            return true;
+        auto check_desc_min = [&](uint16_t lid, uint16_t exp_kind, uint32_t min_rows, uint32_t min_cols, uint64_t min_bytes, bool required) -> bool {
+            return scar_sfield_v9_validate_f32_desc(
+                base, eng->sfield_zc.file_len, descs, eng->hdr.num_descriptors,
+                lid, exp_kind, min_rows, min_cols, min_bytes, required ? 1 : 0,
+                nullptr, nullptr
+            ) == 0;
         };
         auto check_e8_and_tern = [&](uint16_t lid_e8, uint16_t lid_ta, uint16_t lid_tb,
                                      uint32_t min_rows, uint32_t min_cols, bool required) -> bool {
-            auto it_e8 = eng->desc_by_lid.find(lid_e8);
-            if (it_e8 == eng->desc_by_lid.end()) return !required;
-            const ScarTensorDescV9& de = it_e8->second;
-            if (de.rows < min_rows || de.cols < min_cols || de.rows == 0u || de.cols == 0u || (de.cols & 63u) != 0u ||
-                !scar_isfinite_f32(de.tau_base) || !scar_isfinite_f32(de.gamma_scar)) {
-                return false;
-            }
-            uint64_t req_e8 = (uint64_t)de.rows * (uint64_t)(de.cols >> 3);
-            if (de.byte_len < req_e8) return false;
-            if (de.rank > 0u) {
-                if (lid_ta == 0u || lid_tb == 0u) return false;
-                auto it_ta = eng->desc_by_lid.find(lid_ta);
-                auto it_tb = eng->desc_by_lid.find(lid_tb);
-                if (it_ta == eng->desc_by_lid.end() || it_tb == eng->desc_by_lid.end()) return false;
-                uint64_t req_ta = (uint64_t)de.rank * (uint64_t)((de.cols + 3u) >> 2);
-                uint64_t req_tb = (uint64_t)de.rows * (uint64_t)((de.rank + 3u) >> 2);
-                if (it_ta->second.rows < de.rank || it_ta->second.cols < de.cols || it_ta->second.byte_len < req_ta ||
-                    it_tb->second.rows < de.rows || it_tb->second.cols < de.rank || it_tb->second.byte_len < req_tb) {
-                    return false;
-                }
-            }
-            return true;
+            return scar_sfield_v9_validate_e8_scar_op(
+                base, eng->sfield_zc.file_len, descs, eng->hdr.num_descriptors,
+                lid_e8, lid_ta, lid_tb,
+                min_rows, 0u, min_cols, 0u,
+                eng->cfg.scar_rank, required ? 1 : 0, 1,
+                nullptr, nullptr, nullptr
+            ) == 0;
         };
 
         /* Mandatory core descriptors & exact dimension/byte_len bounds */
         const uint32_t max_qkv_rows = ((2u * dk + db + G + 63u) & ~63u);
-        if (!check_desc_min((uint16_t)SCAR_LID_BYTE_FORM_POLES,   V,   df, (uint64_t)V * df * 4ULL, true) ||
-            !check_desc_min((uint16_t)SCAR_LID_BYTE_WORLD_POLES,  V,   dw, (uint64_t)V * dw * 4ULL, true) ||
-            !check_desc_min((uint16_t)SCAR_LID_REFLEX_POLES,      V,   df, (uint64_t)V * df * 4ULL, true) ||
-            !check_desc_min((uint16_t)SCAR_LID_OUT_FORM_ANCHORS,  V,   df, (uint64_t)V * df * 4ULL, true) ||
-            !check_desc_min((uint16_t)SCAR_LID_OUT_WORLD_ANCHORS, V,   dw, (uint64_t)V * dw * 4ULL, true) ||
-            !check_desc_min((uint16_t)SCAR_LID_OUT_BUS_ANCHORS,   V,   db, (uint64_t)V * db * 4ULL, true) ||
-            !check_desc_min((uint16_t)SCAR_LID_GOLDEN_U_LANG,     8u,  dw, 8ULL * dw * 4ULL, true) ||
-            !check_desc_min((uint16_t)SCAR_LID_HEAD_SCALARS,      16u, 1u, 16ULL * 4ULL, true) ||
+        if (!check_desc_min((uint16_t)SCAR_LID_BYTE_FORM_POLES,   SCAR_TKIND_POLE_F32, V,   df, (uint64_t)V * df * 4ULL, true) ||
+            !check_desc_min((uint16_t)SCAR_LID_BYTE_WORLD_POLES,  SCAR_TKIND_POLE_F32, V,   dw, (uint64_t)V * dw * 4ULL, true) ||
+            !check_desc_min((uint16_t)SCAR_LID_REFLEX_POLES,      SCAR_TKIND_POLE_F32, V,   df, (uint64_t)V * df * 4ULL, true) ||
+            !check_desc_min((uint16_t)SCAR_LID_OUT_FORM_ANCHORS,  SCAR_TKIND_POLE_F32, V,   df, (uint64_t)V * df * 4ULL, true) ||
+            !check_desc_min((uint16_t)SCAR_LID_OUT_WORLD_ANCHORS, SCAR_TKIND_POLE_F32, V,   dw, (uint64_t)V * dw * 4ULL, true) ||
+            !check_desc_min((uint16_t)SCAR_LID_OUT_BUS_ANCHORS,   SCAR_TKIND_POLE_F32, V,   db, (uint64_t)V * db * 4ULL, true) ||
+            !check_desc_min((uint16_t)SCAR_LID_GOLDEN_U_LANG,     SCAR_TKIND_BUF_F32,  8u,  dw, 8ULL * dw * 4ULL, true) ||
+            !check_desc_min((uint16_t)SCAR_LID_HEAD_SCALARS,      SCAR_TKIND_BUF_F32,  16u, 1u, 16ULL * 4ULL, true) ||
             !check_e8_and_tern((uint16_t)SCAR_LID_BUS_QKV_E8, (uint16_t)SCAR_LID_BUS_QKV_TERN_A, (uint16_t)SCAR_LID_BUS_QKV_TERN_B,
                                2u * dk + db + G, df + dw, true)) {
             scar_metal_engine_free(eng);
@@ -1307,8 +1140,8 @@ int scar_metal_engine_load_zero_copy(
         }
 
         const bool req_aux = (is_lean_hdr == 0u);
-        if (!check_desc_min((uint16_t)SCAR_LID_VALUE_POLE,     1u,  dw, (uint64_t)dw * 4ULL, req_aux) ||
-            !check_desc_min((uint16_t)SCAR_LID_BEHRENS_SCHARF, 16u, dk, 16ULL * dk * 4ULL, req_aux) ||
+        if (!check_desc_min((uint16_t)SCAR_LID_VALUE_POLE,     SCAR_TKIND_POLE_F32, 1u,  dw, (uint64_t)dw * 4ULL, req_aux) ||
+            !check_desc_min((uint16_t)SCAR_LID_BEHRENS_SCHARF, SCAR_TKIND_BUF_F32,  16u, dk, 16ULL * dk * 4ULL, req_aux) ||
             !check_e8_and_tern((uint16_t)SCAR_LID_TRI_COMPASS_E8, (uint16_t)SCAR_LID_TRI_COMPASS_TERN_A, (uint16_t)SCAR_LID_TRI_COMPASS_TERN_B,
                                db, 3u * dw, req_aux)) {
             scar_metal_engine_free(eng);
@@ -1324,16 +1157,19 @@ int scar_metal_engine_load_zero_copy(
         }
 
         const bool any_3d_desc = (eng->desc_by_lid.count((uint16_t)SCAR_LID_POINT3D_POLES) > 0u) ||
-                                 (eng->desc_by_lid.count((uint16_t)SCAR_LID_POINT3D_VEL_E8) > 0u);
+                                 (eng->desc_by_lid.count((uint16_t)SCAR_LID_POINT3D_VEL_E8) > 0u) ||
+                                 (eng->desc_by_lid.count((uint16_t)SCAR_LID_POINT3D_VEL_TA) > 0u) ||
+                                 (eng->desc_by_lid.count((uint16_t)SCAR_LID_POINT3D_VEL_TB) > 0u);
         eng->cfg.enable_point_3d = (((eng->hdr.flags & SCAR_SFIELD_FLAG_HAS_3D) != 0u) || any_3d_desc) ? 1u : 0u;
         if (eng->cfg.enable_point_3d != 0u) {
-            if (!check_desc_min((uint16_t)SCAR_LID_POINT3D_POLES, 16u, dw + 3u, 16ULL * (dw + 3u) * 4ULL, true) ||
-                !check_e8_and_tern((uint16_t)SCAR_LID_POINT3D_VEL_E8, 0u, 0u, 64u, dw + 64u, true)) {
+            if (!check_desc_min((uint16_t)SCAR_LID_POINT3D_POLES, SCAR_TKIND_POLE_F32, 16u, dw + 3u, 16ULL * (dw + 3u) * 4ULL, true) ||
+                !check_e8_and_tern((uint16_t)SCAR_LID_POINT3D_VEL_E8, (uint16_t)SCAR_LID_POINT3D_VEL_TA, (uint16_t)SCAR_LID_POINT3D_VEL_TB, 64u, dw + 64u, true)) {
                 scar_metal_engine_free(eng);
                 return -9;
             }
             const ScarTensorDescV9& d_p3v = eng->desc_by_lid.at((uint16_t)SCAR_LID_POINT3D_VEL_E8);
-            if (d_p3v.rows != 64u || d_p3v.cols != (dw + 64u)) {
+            if (d_p3v.rows != 64u || d_p3v.cols != (dw + 64u) ||
+                (d_p3v.rank != 0u && d_p3v.rank != eng->cfg.scar_rank)) {
                 scar_metal_engine_free(eng);
                 return -9;
             }
@@ -1397,9 +1233,22 @@ int scar_metal_engine_load_zero_copy(
             if (!check_e8_and_tern((uint16_t)SCAR_LID_FLOW_F_E8(m), (uint16_t)SCAR_LID_FLOW_F_TA(m), (uint16_t)SCAR_LID_FLOW_F_TB(m),
                                    2u * df, dw + db + 4u, true) ||
                 !check_e8_and_tern((uint16_t)SCAR_LID_FLOW_W_E8(m), (uint16_t)SCAR_LID_FLOW_W_TA(m), (uint16_t)SCAR_LID_FLOW_W_TB(m),
-                                   2u * dw, df + db + 4u, true) ||
-                !check_e8_and_tern((uint16_t)SCAR_LID_MIX_W_E8(m), 0u, 0u, dw, df + db, req_aux) ||
-                !check_e8_and_tern((uint16_t)SCAR_LID_MIX_F_E8(m), 0u, 0u, df, dw + db, req_aux)) {
+                                   2u * dw, df + db + 4u, true)) {
+                scar_metal_engine_free(eng);
+                return -9;
+            }
+            if (req_aux) {
+                if (!check_e8_and_tern((uint16_t)SCAR_LID_MIX_W_E8(m), (uint16_t)SCAR_LID_MIX_W_TA(m), (uint16_t)SCAR_LID_MIX_W_TB(m), dw, df + db, true) ||
+                    !check_e8_and_tern((uint16_t)SCAR_LID_MIX_F_E8(m), (uint16_t)SCAR_LID_MIX_F_TA(m), (uint16_t)SCAR_LID_MIX_F_TB(m), df, dw + db, true)) {
+                    scar_metal_engine_free(eng);
+                    return -9;
+                }
+            } else if (eng->desc_by_lid.count((uint16_t)SCAR_LID_MIX_W_E8(m)) > 0u ||
+                       eng->desc_by_lid.count((uint16_t)SCAR_LID_MIX_W_TA(m)) > 0u ||
+                       eng->desc_by_lid.count((uint16_t)SCAR_LID_MIX_W_TB(m)) > 0u ||
+                       eng->desc_by_lid.count((uint16_t)SCAR_LID_MIX_F_E8(m)) > 0u ||
+                       eng->desc_by_lid.count((uint16_t)SCAR_LID_MIX_F_TA(m)) > 0u ||
+                       eng->desc_by_lid.count((uint16_t)SCAR_LID_MIX_F_TB(m)) > 0u) {
                 scar_metal_engine_free(eng);
                 return -9;
             }
@@ -1413,13 +1262,15 @@ int scar_metal_engine_load_zero_copy(
             }
             auto it_mw = eng->desc_by_lid.find((uint16_t)SCAR_LID_MIX_W_E8(m));
             if (it_mw != eng->desc_by_lid.end() &&
-                (it_mw->second.rows > dw || it_mw->second.cols > (df + db))) {
+                (it_mw->second.rows > dw || it_mw->second.cols > (df + db) ||
+                 (it_mw->second.rank != 0u && it_mw->second.rank != eng->cfg.scar_rank))) {
                 scar_metal_engine_free(eng);
                 return -9;
             }
             auto it_mf = eng->desc_by_lid.find((uint16_t)SCAR_LID_MIX_F_E8(m));
             if (it_mf != eng->desc_by_lid.end() &&
-                (it_mf->second.rows > df || it_mf->second.cols > (dw + db))) {
+                (it_mf->second.rows > df || it_mf->second.cols > (dw + db) ||
+                 (it_mf->second.rank != 0u && it_mf->second.rank != eng->cfg.scar_rank))) {
                 scar_metal_engine_free(eng);
                 return -9;
             }
@@ -1467,30 +1318,21 @@ int scar_metal_engine_load_zero_copy(
             }
             uint32_t expected_rm = 0u;
             for (uint32_t m = 0u; m < M; ++m) {
-                auto it_fp  = eng->desc_by_lid.find((uint16_t)SCAR_LID_FLOW_F_MOS_P(m));
-                auto it_fkg = eng->desc_by_lid.find((uint16_t)SCAR_LID_FLOW_F_MOS_KG(m));
-                auto it_fu  = eng->desc_by_lid.find((uint16_t)SCAR_LID_FLOW_F_MOS_U(m));
-                auto it_fa  = eng->desc_by_lid.find((uint16_t)SCAR_LID_FLOW_F_MOS_A(m));
-                auto it_fb  = eng->desc_by_lid.find((uint16_t)SCAR_LID_FLOW_F_MOS_B(m));
-                auto it_wp  = eng->desc_by_lid.find((uint16_t)SCAR_LID_FLOW_W_MOS_P(m));
-                auto it_wkg = eng->desc_by_lid.find((uint16_t)SCAR_LID_FLOW_W_MOS_KG(m));
-                auto it_wu  = eng->desc_by_lid.find((uint16_t)SCAR_LID_FLOW_W_MOS_U(m));
-                auto it_wa  = eng->desc_by_lid.find((uint16_t)SCAR_LID_FLOW_W_MOS_A(m));
-                auto it_wb  = eng->desc_by_lid.find((uint16_t)SCAR_LID_FLOW_W_MOS_B(m));
-                auto end_it = eng->desc_by_lid.end();
-                if (it_fp == end_it || it_fkg == end_it || it_fu == end_it || it_fa == end_it || it_fb == end_it ||
-                    it_wp == end_it || it_wkg == end_it || it_wu == end_it || it_wa == end_it || it_wb == end_it) {
-                    scar_metal_engine_free(eng);
-                    return -9;
-                }
-                if (it_fu->second.rows < E || (it_fu->second.rows % E) != 0u ||
-                    it_wu->second.rows < E || (it_wu->second.rows % E) != 0u) {
-                    scar_metal_engine_free(eng);
-                    return -9;
-                }
-                uint32_t rm_f = it_fu->second.rows / E;
-                uint32_t rm_w = it_wu->second.rows / E;
-                if (rm_f == 0u || rm_f > 65535u || rm_f != rm_w) {
+                uint32_t rm_f = 0u, rm_w = 0u;
+                const ScarTensorDescV9* d_fkg = nullptr;
+                if (scar_sfield_v9_validate_mos_bank(
+                        base, eng->sfield_zc.file_len, descs, eng->hdr.num_descriptors,
+                        (uint16_t)SCAR_LID_FLOW_F_MOS_P(m), (uint16_t)SCAR_LID_FLOW_F_MOS_KG(m),
+                        (uint16_t)SCAR_LID_FLOW_F_MOS_U(m), (uint16_t)SCAR_LID_FLOW_F_MOS_A(m),
+                        (uint16_t)SCAR_LID_FLOW_F_MOS_B(m),
+                        E, dw, dw + db, df, &rm_f, nullptr, &d_fkg, nullptr, nullptr, nullptr) != 0 ||
+                    scar_sfield_v9_validate_mos_bank(
+                        base, eng->sfield_zc.file_len, descs, eng->hdr.num_descriptors,
+                        (uint16_t)SCAR_LID_FLOW_W_MOS_P(m), (uint16_t)SCAR_LID_FLOW_W_MOS_KG(m),
+                        (uint16_t)SCAR_LID_FLOW_W_MOS_U(m), (uint16_t)SCAR_LID_FLOW_W_MOS_A(m),
+                        (uint16_t)SCAR_LID_FLOW_W_MOS_B(m),
+                        E, df, df + db, dw, &rm_w, nullptr, nullptr, nullptr, nullptr, nullptr) != 0 ||
+                    rm_f != rm_w) {
                     scar_metal_engine_free(eng);
                     return -9;
                 }
@@ -1499,58 +1341,8 @@ int scar_metal_engine_load_zero_copy(
                     scar_metal_engine_free(eng);
                     return -9;
                 }
-                uint64_t er = (uint64_t)E * (uint64_t)rm_f;
-                if (it_fp->second.rows < E || it_fp->second.cols < dw || it_fp->second.byte_len < (uint64_t)E * dw * 4ULL ||
-                    it_fkg->second.rows < 2u || it_fkg->second.cols < E || it_fkg->second.byte_len < 2ULL * E * 4ULL ||
-                    it_fu->second.cols < df || it_fu->second.byte_len < er * (uint64_t)((df + 3u) >> 2) ||
-                    it_fa->second.rows != er || it_fa->second.cols < (dw + db) || it_fa->second.byte_len < er * (uint64_t)(((dw + db) + 3u) >> 2) ||
-                    it_fb->second.rows != er || it_fb->second.cols < df || it_fb->second.byte_len < er * (uint64_t)((df + 3u) >> 2) ||
-                    it_wp->second.rows < E || it_wp->second.cols < df || it_wp->second.byte_len < (uint64_t)E * df * 4ULL ||
-                    it_wkg->second.rows < 2u || it_wkg->second.cols < E || it_wkg->second.byte_len < 2ULL * E * 4ULL ||
-                    it_wu->second.cols < dw || it_wu->second.byte_len < er * (uint64_t)((dw + 3u) >> 2) ||
-                    it_wa->second.rows != er || it_wa->second.cols < (df + db) || it_wa->second.byte_len < er * (uint64_t)(((df + db) + 3u) >> 2) ||
-                    it_wb->second.rows != er || it_wb->second.cols < dw || it_wb->second.byte_len < er * (uint64_t)((dw + 3u) >> 2)) {
-                    scar_metal_engine_free(eng);
-                    return -9;
-                }
-                if (!scar_isfinite_f32(it_fkg->second.gamma_scar) ||
-                    !scar_isfinite_f32(it_wkg->second.gamma_scar) ||
-                    it_fkg->second.gamma_scar < 0.0f || it_fkg->second.gamma_scar > 64.0f ||
-                    it_wkg->second.gamma_scar < 0.0f || it_wkg->second.gamma_scar > 64.0f) {
-                    scar_metal_engine_free(eng);
-                    return -9;
-                }
-                {
-                    if ((it_fp->second.byte_offset & 3ULL) != 0ULL || (it_wp->second.byte_offset & 3ULL) != 0ULL ||
-                        (it_fkg->second.byte_offset & 3ULL) != 0ULL || (it_wkg->second.byte_offset & 3ULL) != 0ULL) {
-                        scar_metal_engine_free(eng);
-                        return -9;
-                    }
-                    const float* fp_vals  = reinterpret_cast<const float*>(base + it_fp->second.byte_offset);
-                    const float* wp_vals  = reinterpret_cast<const float*>(base + it_wp->second.byte_offset);
-                    const float* fkg_vals = reinterpret_cast<const float*>(base + it_fkg->second.byte_offset);
-                    const float* wkg_vals = reinterpret_cast<const float*>(base + it_wkg->second.byte_offset);
-                    for (size_t k = 0u; k < (size_t)E * (size_t)dw; ++k) {
-                        if (!scar_isfinite_f32(fp_vals[k])) {
-                            scar_metal_engine_free(eng);
-                            return -9;
-                        }
-                    }
-                    for (size_t k = 0u; k < (size_t)E * (size_t)df; ++k) {
-                        if (!scar_isfinite_f32(wp_vals[k])) {
-                            scar_metal_engine_free(eng);
-                            return -9;
-                        }
-                    }
-                    for (size_t k = 0u; k < 2ULL * (size_t)E; ++k) {
-                        if (!scar_isfinite_f32(fkg_vals[k]) || !scar_isfinite_f32(wkg_vals[k])) {
-                            scar_metal_engine_free(eng);
-                            return -9;
-                        }
-                    }
-                }
-                if (m == 0u && it_fkg->second.gamma_scar >= 1.0f) {
-                    uint32_t tk_m0 = (uint32_t)(it_fkg->second.gamma_scar + 0.5f);
+                if (m == 0u && d_fkg->gamma_scar >= 1.0f) {
+                    uint32_t tk_m0 = (uint32_t)(d_fkg->gamma_scar + 0.5f);
                     eng->cfg.mos_top_k = (tk_m0 > 4u) ? 4u : tk_m0;
                 }
             }
@@ -1615,33 +1407,38 @@ int scar_metal_engine_load_zero_copy(
             memset([eng->zero_pad_buf contents], 0, 65536);
         }
 
-        eng->pso_frontend_waves   = make_pso(dev, eng->lib, "k_frontend_waves");
-        eng->pso_frontend_reflex  = make_pso(dev, eng->lib, "k_frontend_reflex_surprise");
-        eng->pso_f2_scan_batch    = make_pso(dev, eng->lib, "k_f2_scan_boundaries_per_batch");
-        eng->pso_f2_csr_partition = make_pso(dev, eng->lib, "k_f2_csr_offsets_and_map");
-        eng->pso_f2_pool_pulses   = make_pso(dev, eng->lib, "k_f2_pool_compacted_pulses");
-        eng->pso_e8_ternary_gemm  = make_pso(dev, eng->lib, "k_e8_fwht64_ternary_gemm");
-        eng->pso_pack_qkv_in      = make_pso(dev, eng->lib, "k_pack_qkv_in_indirect");
-        eng->pso_bus_prep_qkv_tri = make_pso(dev, eng->lib, "k_bus_prep_qkv_and_tricompass");
-        eng->pso_scache_bus_scan  = make_pso(dev, eng->lib, "k_scache_bus_o1_scan");
-        eng->pso_prep_flow_cond   = make_pso(dev, eng->lib, "k_prep_flow_cond_indirect");
-        eng->pso_cayley_mos_step  = make_pso(dev, eng->lib, "k_cayley_mos_schur_strang_indirect");
-        eng->pso_harmonic_mixer   = make_pso(dev, eng->lib, "k_fwht64_block_cayley_mixer_indirect");
-        eng->pso_update_recent    = make_pso(dev, eng->lib, "k_update_recent_bytes");
-        eng->pso_head_tsallis15   = make_pso(dev, eng->lib, "k_head_tsallis15_readout");
-        eng->pso_p3d_init         = make_pso(dev, eng->lib, "k_point_flow_3d_init");
-        eng->pso_p3d_prep         = make_pso(dev, eng->lib, "k_point_flow_3d_prep");
-        eng->pso_p3d_step         = make_pso(dev, eng->lib, "k_point_flow_3d_step");
-        eng->pso_gj_seed          = make_pso(dev, eng->lib, "k_ghost_jump_seed_topk");
-        eng->pso_gj_rollout       = make_pso(dev, eng->lib, "k_ghost_jump_rollout_branches");
+        eng->pso_frontend_waves      = make_pso(dev, eng->lib, "k_frontend_waves");
+        eng->pso_frontend_reflex     = make_pso(dev, eng->lib, "k_frontend_reflex_surprise");
+        eng->pso_f2_scan_batch       = make_pso(dev, eng->lib, "k_f2_scan_boundaries_per_batch");
+        eng->pso_f2_csr_partition    = make_pso(dev, eng->lib, "k_f2_csr_offsets_and_map");
+        eng->pso_f2_pool_pulses      = make_pso(dev, eng->lib, "k_f2_pool_compacted_pulses");
+        eng->pso_e8_ternary_gemm     = make_pso(dev, eng->lib, "k_e8_fwht64_ternary_gemm");
+        eng->pso_pack_qkv_in         = make_pso(dev, eng->lib, "k_pack_qkv_in_indirect");
+        eng->pso_bus_prep_qkv_tri    = make_pso(dev, eng->lib, "k_bus_prep_qkv_and_tricompass");
+        eng->pso_scache_bus_scan     = make_pso(dev, eng->lib, "k_scache_bus_o1_scan");
+        eng->pso_uscar_query         = make_pso(dev, eng->lib, "k_uscar_v2_query_o1");
+        eng->pso_prep_flow_cond      = make_pso(dev, eng->lib, "k_prep_flow_cond_indirect");
+        eng->pso_cayley_mos_step     = make_pso(dev, eng->lib, "k_cayley_mos_schur_strang_indirect");
+        eng->pso_harmonic_mixer      = make_pso(dev, eng->lib, "k_fwht64_block_cayley_mixer_indirect");
+        eng->pso_update_recent       = make_pso(dev, eng->lib, "k_update_recent_bytes");
+        eng->pso_head_tsallis15      = make_pso(dev, eng->lib, "k_head_tsallis15_readout");
+        eng->pso_p3d_init            = make_pso(dev, eng->lib, "k_point_flow_3d_init");
+        eng->pso_p3d_prep            = make_pso(dev, eng->lib, "k_point_flow_3d_prep");
+        eng->pso_p3d_step            = make_pso(dev, eng->lib, "k_point_flow_3d_step");
+        eng->pso_gj_wave_goldenslice = make_pso(dev, eng->lib, "k_gj_wave_goldenslice");
+        eng->pso_gj_scache_ro_dkey   = make_pso(dev, eng->lib, "k_gj_scache_ro_dkey");
+        eng->pso_gj_cayley_step      = make_pso(dev, eng->lib, "k_gj_cayley_step");
+        eng->pso_gj_readout_step     = make_pso(dev, eng->lib, "k_gj_readout_step");
+        eng->pso_gj_seed_broadcast   = make_pso(dev, eng->lib, "k_gj_seed_broadcast");
 
         if (!eng->pso_frontend_waves || !eng->pso_frontend_reflex || !eng->pso_f2_scan_batch ||
             !eng->pso_f2_csr_partition || !eng->pso_f2_pool_pulses || !eng->pso_e8_ternary_gemm ||
             !eng->pso_pack_qkv_in || !eng->pso_bus_prep_qkv_tri || !eng->pso_scache_bus_scan ||
-            !eng->pso_prep_flow_cond || !eng->pso_cayley_mos_step || !eng->pso_harmonic_mixer ||
-            !eng->pso_update_recent || !eng->pso_head_tsallis15 ||
+            !eng->pso_uscar_query || !eng->pso_prep_flow_cond || !eng->pso_cayley_mos_step ||
+            !eng->pso_harmonic_mixer || !eng->pso_update_recent || !eng->pso_head_tsallis15 ||
             !eng->pso_p3d_init || !eng->pso_p3d_prep || !eng->pso_p3d_step ||
-            !eng->pso_gj_seed || !eng->pso_gj_rollout ||
+            !eng->pso_gj_wave_goldenslice || !eng->pso_gj_scache_ro_dkey ||
+            !eng->pso_gj_cayley_step || !eng->pso_gj_readout_step || !eng->pso_gj_seed_broadcast ||
             !eng->lut_e8_buf || !eng->signs64_buf || !eng->zero_pad_buf) {
             scar_metal_engine_free(eng);
             return -12;
@@ -1707,63 +1504,19 @@ int scar_metal_bus_state_init(
     if (!eng || !out_st || batch_size == 0) return -1;
     memset(out_st, 0, sizeof(ScarBusStateO1));
 
-    const ScarEngineConfig& c = eng->cfg;
-    uint32_t B  = batch_size;
-    uint32_t G  = c.num_subspaces > 0 ? c.num_subspaces : 4u;
-    uint32_t Db = c.d_bus;
-    uint32_t Dk = c.d_key;
-    uint32_t Dw = c.d_world;
-    uint32_t Rl = c.ring_len;
-    uint32_t Ms     = c.biorth_slots;
-    uint32_t raw_Mb = c.biorth_buckets;
-    uint32_t Mb     = (raw_Mb > 0u && Ms >= raw_Mb) ? raw_Mb : 1u;
+    const int has_tri = (eng->desc_by_lid.count((uint16_t)SCAR_LID_TRI_COMPASS_E8) > 0u) ? 1 : 0;
+    ScarBusArenaLayout lay;
+    if (scar_bus_state_compute_layout(
+            &eng->cfg,
+            batch_size,
+            sizeof(MetalBusArenaPrefix),
+            has_tri,
+            &lay) != 0) {
+        return -2;
+    }
 
-    size_t cur = sizeof(MetalBusArenaPrefix);
-    bool slab_ovf = false;
-    auto mul_sz = [&](size_t a, size_t b) -> size_t {
-        if (a != 0ULL && b > SIZE_MAX / a) {
-            slab_ovf = true;
-            return 0ULL;
-        }
-        return a * b;
-    };
-    auto add_slab = [&](size_t bytes) -> size_t {
-        size_t o = cur;
-        if (bytes > 0ULL && !slab_ovf) {
-            if (bytes > SIZE_MAX - 63ULL) {
-                slab_ovf = true;
-            } else {
-                size_t al = SCAR_ALIGN64(bytes);
-                if (cur > SIZE_MAX - al) slab_ovf = true;
-                else cur += al;
-            }
-        }
-        return o;
-    };
-
-    size_t o_wfast   = add_slab(mul_sz((size_t)B, (size_t)Db * Dk * sizeof(float)));
-    size_t o_kprev   = add_slab(mul_sz((size_t)B, (size_t)Dk * sizeof(float)));
-    size_t o_hask    = add_slab(mul_sz((size_t)B, sizeof(uint8_t)));
-    size_t o_ptime   = add_slab(mul_sz((size_t)B, sizeof(float)));
-    size_t o_rkeys   = add_slab(mul_sz((size_t)B, (size_t)Rl * Dk * sizeof(float)));
-    size_t o_rvals   = add_slab(mul_sz((size_t)B, (size_t)Rl * Db * sizeof(float)));
-    size_t o_rvalid  = add_slab(mul_sz((size_t)B, (size_t)Rl * sizeof(uint8_t)));
-    size_t o_rhead   = add_slab(mul_sz((size_t)B, sizeof(uint32_t)));
-    size_t o_bkeys   = add_slab(mul_sz((size_t)B, (size_t)Ms * Dk * sizeof(float)));
-    size_t o_bdkeys  = add_slab(mul_sz((size_t)B, (size_t)Ms * Dk * sizeof(float)));
-    size_t o_bvals   = add_slab(mul_sz((size_t)B, (size_t)Ms * Db * sizeof(float)));
-    size_t o_bwanch  = add_slab(mul_sz((size_t)B, (size_t)Ms * Dw * sizeof(float)));
-    size_t o_bsal    = add_slab(mul_sz((size_t)B, (size_t)Ms * sizeof(float)));
-    size_t o_bvalid  = add_slab(mul_sz((size_t)B, (size_t)Ms * sizeof(uint8_t)));
-    size_t o_horig   = add_slab(c.lean_mode ? 0ULL : mul_sz((size_t)B, (size_t)Dw * sizeof(float)));
-    size_t o_hprev   = add_slab(c.lean_mode ? 0ULL : mul_sz((size_t)B, (size_t)Dw * sizeof(float)));
-    size_t o_rbytes  = add_slab(mul_sz((size_t)B, 64ULL * sizeof(uint8_t)));
-    size_t o_rlen    = add_slab(mul_sz((size_t)B, sizeof(uint32_t)));
-    size_t o_rrr     = add_slab(mul_sz((size_t)B, sizeof(uint32_t)));
-    size_t o_f2_prev = add_slab(mul_sz((size_t)B, sizeof(float)));
-    size_t o_f2_plen = add_slab(mul_sz((size_t)B, sizeof(uint32_t)));
-
-    if (slab_ovf || cur > kMetalHardCapBytes || (scar_metal_allocated_bytes(eng) + cur) > kMetalHardCapBytes) {
+    const size_t cur = lay.total_bytes;
+    if (cur > kMetalHardCapBytes || (scar_metal_allocated_bytes(eng) + cur) > kMetalHardCapBytes) {
         return -2;
     }
 
@@ -1780,39 +1533,7 @@ int scar_metal_bus_state_init(
         pfx->retained_buffer = CFBridgingRetain(buf);
         pfx->total_bytes     = cur;
 
-        out_st->batch_size            = B;
-        out_st->d_bus                 = Db;
-        out_st->d_key                 = Dk;
-        out_st->d_world               = Dw;
-        out_st->num_subspaces         = G;
-        out_st->ring_len              = Rl;
-        out_st->biorth_slots          = Ms;
-        out_st->biorth_buckets        = Mb;
-        out_st->total_allocated_bytes = cur;
-        out_st->arena_ptr             = raw;
-        out_st->on_device             = 1;
-
-        out_st->w_fast               = reinterpret_cast<float*>(raw + o_wfast);
-        out_st->k_prev               = reinterpret_cast<float*>(raw + o_kprev);
-        out_st->has_prev_key         = reinterpret_cast<uint8_t*>(raw + o_hask);
-        out_st->proper_time          = reinterpret_cast<float*>(raw + o_ptime);
-        out_st->ring_keys            = (Rl > 0u) ? reinterpret_cast<float*>(raw + o_rkeys)   : nullptr;
-        out_st->ring_vals            = (Rl > 0u) ? reinterpret_cast<float*>(raw + o_rvals)   : nullptr;
-        out_st->ring_valid           = (Rl > 0u) ? reinterpret_cast<uint8_t*>(raw + o_rvalid): nullptr;
-        out_st->ring_head            = (Rl > 0u) ? reinterpret_cast<uint32_t*>(raw + o_rhead): nullptr;
-        out_st->biorth_keys          = (Ms > 0u) ? reinterpret_cast<float*>(raw + o_bkeys)   : nullptr;
-        out_st->biorth_dual_keys     = (Ms > 0u) ? reinterpret_cast<float*>(raw + o_bdkeys)  : nullptr;
-        out_st->biorth_vals          = (Ms > 0u) ? reinterpret_cast<float*>(raw + o_bvals)   : nullptr;
-        out_st->biorth_world_anchors = (Ms > 0u) ? reinterpret_cast<float*>(raw + o_bwanch)  : nullptr;
-        out_st->biorth_salience      = (Ms > 0u) ? reinterpret_cast<float*>(raw + o_bsal)    : nullptr;
-        out_st->biorth_valid         = (Ms > 0u) ? reinterpret_cast<uint8_t*>(raw + o_bvalid): nullptr;
-        out_st->h_origin             = c.lean_mode ? nullptr : reinterpret_cast<float*>(raw + o_horig);
-        out_st->h_prev               = c.lean_mode ? nullptr : reinterpret_cast<float*>(raw + o_hprev);
-        out_st->recent_bytes         = reinterpret_cast<uint8_t*>(raw + o_rbytes);
-        out_st->recent_len           = reinterpret_cast<uint32_t*>(raw + o_rlen);
-        out_st->rrr_drain_count      = reinterpret_cast<uint32_t*>(raw + o_rrr);
-        out_st->f2_prev_s_raw        = reinterpret_cast<float*>(raw + o_f2_prev);
-        out_st->f2_patch_len         = reinterpret_cast<uint32_t*>(raw + o_f2_plen);
+        scar_bus_state_bind_arena(out_st, raw, 1, &lay);
     }
     return 0;
 }
@@ -1821,20 +1542,24 @@ static int validate_metal_bus_state(
     const ScarMetalEngine* eng,
     const ScarBusStateO1* state,
     uint32_t req_B,
-    id<MTLBuffer>* out_st_buf
+    __strong id<MTLBuffer>* out_st_buf
 ) {
     if (!eng || !state || !state->arena_ptr) return -1;
     if (req_B > 0u && state->batch_size != req_B) return -2;
-    const uint32_t exp_G = (eng->cfg.num_subspaces > 0u) ? eng->cfg.num_subspaces : 4u;
     const uint32_t B  = state->batch_size;
     const uint32_t db = state->d_bus;
     const uint32_t dk = state->d_key;
     const uint32_t dw = state->d_world;
     const uint32_t rl = state->ring_len;
     const uint32_t bs = state->biorth_slots;
+    const int has_tri = (eng->desc_by_lid.count((uint16_t)SCAR_LID_TRI_COMPASS_E8) > 0u) ? 1 : 0;
+    ScarBusArenaLayout lay;
     if (B == 0u || state->on_device != 1 ||
-        db != eng->cfg.d_bus || dk != eng->cfg.d_key ||
-        dw != eng->cfg.d_world || state->num_subspaces != exp_G) {
+        scar_bus_state_compute_layout(&eng->cfg, B, sizeof(MetalBusArenaPrefix), has_tri, &lay) != 0 ||
+        db != lay.d_bus || dk != lay.d_key ||
+        dw != lay.d_world || state->num_subspaces != lay.num_subspaces ||
+        rl != lay.ring_len || bs != lay.biorth_slots ||
+        state->biorth_buckets != lay.biorth_buckets) {
         return -2;
     }
 
@@ -1845,8 +1570,11 @@ static int validate_metal_bus_state(
     if (pfx->magic != 0x534341524D544C31ULL || pfx->retained_buffer == nullptr) return -3;
     id<MTLBuffer> st_buf = (__bridge id<MTLBuffer>)pfx->retained_buffer;
     const size_t buf_len = (size_t)[st_buf length];
-    if (buf_len < state->total_allocated_bytes ||
-        static_cast<const void*>([st_buf contents]) != state->arena_ptr) {
+    const void* buf_contents = nullptr;
+    @autoreleasepool {
+        buf_contents = static_cast<const void*>([st_buf contents]);
+    }
+    if (buf_len < state->total_allocated_bytes || buf_contents != state->arena_ptr) {
         return -3;
     }
 
@@ -2170,6 +1898,7 @@ static void encode_sequence_window(
     }
     [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_bus atIndex:23];
     [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_bio_chol atIndex:24];
+    [enc setBuffer:eng->ws_buf offset:(NSUInteger)(eng->off_tier_counts + 4ULL * sizeof(uint32_t)) atIndex:25];
     [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
     /* 4. Symplectic Macro-Cycles via Hardware GPU Indirect Dispatch */
@@ -2205,7 +1934,7 @@ static void encode_sequence_window(
                 bt, 1u, tier
             );
 
-            uint32_t base_act_f = (it_ff->second.tau_base != 0.0f || it_ff->second.gamma_scar != 0.0f) ? 1u : 0u;
+            uint32_t base_act_f = scar_op_is_active(it_ff->second.tau_base, it_ff->second.rank, it_ff->second.gamma_scar) ? 1u : 0u;
             uint32_t has_mos_f  = (c.num_mos_experts > 0u && c.mos_rank > 0u &&
                                    eng->desc_by_lid.count((uint16_t)SCAR_LID_FLOW_F_MOS_P(m)) &&
                                    eng->desc_by_lid.count((uint16_t)SCAR_LID_FLOW_F_MOS_KG(m)) &&
@@ -2270,7 +1999,7 @@ static void encode_sequence_window(
                 bt, 1u, tier
             );
 
-            uint32_t base_act_w = (it_fw->second.tau_base != 0.0f || it_fw->second.gamma_scar != 0.0f) ? 1u : 0u;
+            uint32_t base_act_w = scar_op_is_active(it_fw->second.tau_base, it_fw->second.rank, it_fw->second.gamma_scar) ? 1u : 0u;
             uint32_t has_mos_w  = (c.num_mos_experts > 0u && c.mos_rank > 0u &&
                                    eng->desc_by_lid.count((uint16_t)SCAR_LID_FLOW_W_MOS_P(m)) &&
                                    eng->desc_by_lid.count((uint16_t)SCAR_LID_FLOW_W_MOS_KG(m)) &&
@@ -2312,7 +2041,8 @@ static void encode_sequence_window(
         /* 4c. Reversible FWHT-64 + Block-64 Rank-1 Cayley Harmonic Mixer (dt_mix = 0.20f, skipped in Scar Lean!) */
         if (!c.lean_mode) {
             auto it_mw = eng->desc_by_lid.find((uint16_t)SCAR_LID_MIX_W_E8(m));
-            if (it_mw != eng->desc_by_lid.end() && it_mw->second.tau_base != 0.0f) {
+            if (it_mw != eng->desc_by_lid.end() &&
+                scar_op_is_active(it_mw->second.tau_base, it_mw->second.rank, it_mw->second.gamma_scar)) {
                 HostFlowPrepParams mpw_in = {c.d_form, c.d_bus, c.d_form + c.d_bus, 0.0f, tier, 0u, 0, 0};
                 [enc setComputePipelineState:eng->pso_prep_flow_cond];
                 [enc setBytes:&mpw_in length:sizeof(mpw_in) atIndex:0];
@@ -2326,7 +2056,7 @@ static void encode_sequence_window(
                                       threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
                 encode_e8_ternary_gemm(
-                    enc, eng, (uint16_t)SCAR_LID_MIX_W_E8(m), 0, 0,
+                    enc, eng, (uint16_t)SCAR_LID_MIX_W_E8(m), (uint16_t)SCAR_LID_MIX_W_TA(m), (uint16_t)SCAR_LID_MIX_W_TB(m),
                     eng->ws_buf, eng->off_flow_cond, eng->ws_buf, eng->off_flow_uv, bt, 1u, tier
                 );
 
@@ -2343,7 +2073,8 @@ static void encode_sequence_window(
             }
 
             auto it_mf = eng->desc_by_lid.find((uint16_t)SCAR_LID_MIX_F_E8(m));
-            if (it_mf != eng->desc_by_lid.end() && it_mf->second.tau_base != 0.0f) {
+            if (it_mf != eng->desc_by_lid.end() &&
+                scar_op_is_active(it_mf->second.tau_base, it_mf->second.rank, it_mf->second.gamma_scar)) {
                 HostFlowPrepParams mpf_in = {c.d_world, c.d_bus, c.d_world + c.d_bus, 0.0f, tier, 0u, 0, 0};
                 [enc setComputePipelineState:eng->pso_prep_flow_cond];
                 [enc setBytes:&mpf_in length:sizeof(mpf_in) atIndex:0];
@@ -2357,7 +2088,7 @@ static void encode_sequence_window(
                                       threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
                 encode_e8_ternary_gemm(
-                    enc, eng, (uint16_t)SCAR_LID_MIX_F_E8(m), 0, 0,
+                    enc, eng, (uint16_t)SCAR_LID_MIX_F_E8(m), (uint16_t)SCAR_LID_MIX_F_TA(m), (uint16_t)SCAR_LID_MIX_F_TB(m),
                     eng->ws_buf, eng->off_flow_cond, eng->ws_buf, eng->off_flow_uv, bt, 1u, tier
                 );
 
@@ -2427,29 +2158,13 @@ int scar_metal_forward_sequence(
     int val_rc = validate_metal_bus_state(eng, state, B, &st_buf);
     if (val_rc != 0) return val_rc;
 
+    eng->last_g0_pulses  = 0ULL;
+    eng->last_s1_pulses  = 0ULL;
+    eng->last_s2_pulses  = 0ULL;
+    eng->last_uscar_hits = 0ULL;
+
     /* Refresh USCARv2 live header if mapped via MAP_SHARED (reflects <1ms GDPR 0x00 wipes & online RRR!) */
-    bool live_uscar_valid = (eng->has_uscar != 0);
-    if (eng->has_uscar && eng->uscar_zc.mmap_ptr != nullptr) {
-        bool size_ok = true;
-        if (eng->uscar_zc.fd >= 0) {
-            struct stat ust;
-            if (::fstat(eng->uscar_zc.fd, &ust) != 0 ||
-                ust.st_size < 0 ||
-                (size_t)ust.st_size < eng->uscar_zc.file_len) {
-                size_ok = false;
-            }
-        }
-        const uint8_t* ubase = static_cast<const uint8_t*>(eng->uscar_zc.mmap_ptr);
-        UScarHeaderV2 live_hdr;
-        if (size_ok &&
-            verify_uscar_v2_header_and_bounds(ubase, eng->uscar_zc.file_len, &live_hdr) &&
-            live_hdr.d_world == eng->cfg.d_world &&
-            live_hdr.d_bus == eng->cfg.d_bus) {
-            eng->uscar_hdr = live_hdr;
-        } else {
-            live_uscar_valid = false;
-        }
-    }
+    const bool live_uscar_valid = refresh_live_uscar_header(eng);
 
     /* Canonical causal 2048-byte macro-window matching scar_cpu_forward_sequence */
     uint32_t max_win_t = 2048u;
@@ -2489,7 +2204,18 @@ int scar_metal_forward_sequence(
 
             const uint8_t* ws_base = static_cast<const uint8_t*>([eng->ws_buf contents]);
             const uint32_t* tier_cnts = reinterpret_cast<const uint32_t*>(ws_base + eng->off_tier_counts);
-            total_pulses_accum = tier_cnts[0];
+            const uint32_t n_tot    = tier_cnts[0];
+            const uint32_t n_s12    = tier_cnts[1];
+            const uint32_t n_s2_raw = tier_cnts[2];
+            const uint32_t n_g0     = tier_cnts[3];
+            const uint32_t n_uscar  = tier_cnts[4];
+            const uint32_t n_s2     = (n_s2_raw <= n_s12) ? n_s2_raw : n_s12;
+            const uint32_t n_s1     = n_s12 - n_s2;
+            total_pulses_accum   = n_tot;
+            eng->last_g0_pulses  = (uint64_t)n_g0;
+            eng->last_s1_pulses  = (uint64_t)n_s1;
+            eng->last_s2_pulses  = (uint64_t)n_s2;
+            eng->last_uscar_hits = (uint64_t)n_uscar;
 
             if (out_logits) {
                 memcpy(out_logits, ws_base + eng->off_logits, (size_t)bt * c.vocab_size * sizeof(float));
@@ -2563,7 +2289,7 @@ int scar_metal_forward_sequence(
                     }
                 }
 
-                size_t pulses_need = (size_t)w_cnt * sizeof(uint32_t);
+                size_t pulses_need = (size_t)w_cnt * 8ULL * sizeof(uint32_t);
                 size_t in_req  = SCAR_ALIGN64(in_total > 0ULL ? in_total : 64ULL);
                 size_t pls_req = SCAR_ALIGN64(pulses_need > 0ULL ? pulses_need : 64ULL);
                 size_t out_req = (out_total > 0ULL) ? SCAR_ALIGN64(out_total) : 0ULL;
@@ -2615,8 +2341,8 @@ int scar_metal_forward_sequence(
                     [blit_out copyFromBuffer:eng->ws_buf
                                 sourceOffset:(NSUInteger)eng->off_tier_counts
                                     toBuffer:eng->seq_pulses_buf
-                           destinationOffset:(NSUInteger)(k * sizeof(uint32_t))
-                                        size:(NSUInteger)sizeof(uint32_t)];
+                           destinationOffset:(NSUInteger)((size_t)k * 8ULL * sizeof(uint32_t))
+                                        size:(NSUInteger)(8ULL * sizeof(uint32_t))];
                     if (out_logits) {
                         [blit_out copyFromBuffer:eng->ws_buf
                                     sourceOffset:(NSUInteger)eng->off_logits
@@ -2651,7 +2377,19 @@ int scar_metal_forward_sequence(
                 const uint8_t*  seq_out_ptr = (out_total > 0ULL) ? static_cast<const uint8_t*>([eng->seq_out_buf contents]) : nullptr;
 
                 for (uint32_t k = 0u; k < w_cnt; ++k) {
-                    total_pulses_accum += pulses_ptr[k];
+                    const uint32_t* tc = pulses_ptr + (size_t)k * 8ULL;
+                    const uint32_t n_tot    = tc[0];
+                    const uint32_t n_s12    = tc[1];
+                    const uint32_t n_s2_raw = tc[2];
+                    const uint32_t n_g0     = tc[3];
+                    const uint32_t n_uscar  = tc[4];
+                    const uint32_t n_s2     = (n_s2_raw <= n_s12) ? n_s2_raw : n_s12;
+                    const uint32_t n_s1     = n_s12 - n_s2;
+                    total_pulses_accum   += n_tot;
+                    eng->last_g0_pulses  += (uint64_t)n_g0;
+                    eng->last_s1_pulses  += (uint64_t)n_s1;
+                    eng->last_s2_pulses  += (uint64_t)n_s2;
+                    eng->last_uscar_hits += (uint64_t)n_uscar;
                     if (seq_out_ptr == nullptr) continue;
 
                     uint32_t t0    = win_t0[k];
@@ -2766,7 +2504,7 @@ int scar_metal_point_flow_3d_infer(
                     [enc dispatchThreadgroups:MTLSizeMake(t_cnt, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
                     encode_e8_ternary_gemm(
-                        enc, eng, SCAR_LID_POINT3D_VEL_E8, 0, 0,
+                        enc, eng, SCAR_LID_POINT3D_VEL_E8, SCAR_LID_POINT3D_VEL_TA, SCAR_LID_POINT3D_VEL_TB,
                         p3d_buf, p3d_l.o_vel_in, p3d_buf, p3d_l.o_vel_out, t_cnt, 0u, 0u
                     );
 
@@ -2825,19 +2563,7 @@ int scar_metal_encode_world_prompt(
     const uint32_t dw = eng->cfg.d_world;
     if (V == 0u || dw == 0u) return -1;
 
-    memset(out_z_world, 0, (size_t)dw * sizeof(float));
-    if (!utf8_bytes || len == 0u) {
-        add_rolled64_f32(out_z_world, byte_world_poles, dw, 0, 1.0f);
-    } else {
-        float w = 1.0f;
-        const uint32_t limit = (len <= 64u) ? len : 64u;
-        for (uint32_t k = 0u; k < limit; ++k) {
-            uint8_t b = utf8_bytes[len - 1u - k] % V;
-            add_rolled64_f32(out_z_world, byte_world_poles + (size_t)b * dw, dw, (int)((k * 5u) & 63u), w);
-            w *= 0.92f;
-        }
-    }
-    scar_unit_row_2e_f32(out_z_world, out_z_world, (int)dw, 1e-12f);
+    scar_encode_world_prompt_f32(byte_world_poles, V, dw, utf8_bytes, (size_t)len, out_z_world);
 
     auto it_gu = eng->desc_by_lid.find((uint16_t)SCAR_LID_GOLDEN_U_LANG);
     if (it_gu != eng->desc_by_lid.end()) {
@@ -2873,8 +2599,9 @@ int scar_metal_speculative_ghost_jump(
     int val_rc = validate_metal_bus_state(eng, state, 0u, &st_buf);
     if (val_rc != 0) return val_rc;
 
-    const uint32_t K_br = (gj->max_branches <= 16u) ? gj->max_branches : 16u;
-    const uint32_t H_st = (gj->horizon_steps <= 16u) ? gj->horizon_steps : 16u;
+    const uint32_t K_br = (gj->max_branches <= 64u) ? gj->max_branches : 64u;
+    const uint32_t H_st = (gj->horizon_steps <= 32u) ? gj->horizon_steps : 32u;
+    const uint32_t H1   = H_st + 1u;
     const ScarEngineConfig& c = eng->cfg;
     const uint32_t V  = c.vocab_size;
     const uint32_t df = c.d_form;
@@ -2883,34 +2610,165 @@ int scar_metal_speculative_ghost_jump(
     const uint32_t dk = c.d_key;
     const uint32_t G  = (c.num_subspaces > 0u) ? c.num_subspaces : 4u;
     const uint32_t rl = state->ring_len;
-    if (V == 0u || df == 0u || dw == 0u || db == 0u || dk == 0u || gj->d_world != dw ||
-        df > 2048u || dw > 2048u || db > 2048u || dk > 1024u || (db % G) != 0u) {
+    const uint32_t bs = state->biorth_slots;
+    if (V == 0u || V > 65535u || df == 0u || dw == 0u || db == 0u || dk == 0u || gj->d_world != dw ||
+        df > 4096u || dw > 4096u || db > 4096u || dk > 4096u || (db % G) != 0u) {
         return -1;
     }
 
-    const uint32_t rl_alloc  = (rl > 0u) ? rl : 1u;
+    auto it_qkv = eng->desc_by_lid.find((uint16_t)SCAR_LID_BUS_QKV_E8);
+    if (it_qkv == eng->desc_by_lid.end() || it_qkv->second.rows < (2u * dk + db + G)) {
+        return -1;
+    }
+    const uint32_t out_qkv = it_qkv->second.rows;
+
+    /* Fail-closed validation of optional host VirtualGhostJumpDelta arena (magic "SCARGJMP") */
+    bool populate_gj_arena = false;
+    MetalGhostArenaHeader gj_hdr = {};
+    if (gj->delta_arena != nullptr) {
+        if (((uintptr_t)gj->delta_arena & 7u) != 0u ||
+            gj->byte_footprint < sizeof(MetalGhostArenaHeader)) {
+            return -1;
+        }
+        memcpy(&gj_hdr, gj->delta_arena, sizeof(gj_hdr));
+        if (gj_hdr.magic != 0x53434152474A4D50ULL ||
+            gj_hdr.max_branches == 0u || gj_hdr.max_branches > 64u ||
+            gj_hdr.horizon_steps == 0u || gj_hdr.horizon_steps > 32u ||
+            gj_hdr.max_branches < K_br || gj_hdr.horizon_steps < H_st ||
+            gj_hdr.d_cap < df || gj_hdr.d_cap < dw || gj_hdr.d_cap < db ||
+            gj_hdr.d_cap < dk || gj_hdr.d_cap < G) {
+            return -1;
+        }
+        ScarSpan64 spans[9];
+        spans[0].lo = 0ULL;
+        spans[0].hi = (uint64_t)sizeof(MetalGhostArenaHeader);
+        auto check_slab = [&](size_t slab_off, size_t n1, size_t n2, size_t n3, size_t esz, size_t align_mask, ScarSpan64& out_sp) -> bool {
+            if (slab_off < sizeof(MetalGhostArenaHeader) || (slab_off & align_mask) != 0u) {
+                return false;
+            }
+            size_t cnt = n1;
+            if (n2 > 0u && cnt > SIZE_MAX / n2) return false;
+            cnt *= n2;
+            if (n3 > 0u && cnt > SIZE_MAX / n3) return false;
+            cnt *= n3;
+            if (cnt > 0u && esz > SIZE_MAX / cnt) return false;
+            size_t nb = cnt * esz;
+            if (slab_off > gj->byte_footprint || nb > gj->byte_footprint - slab_off) {
+                return false;
+            }
+            out_sp.lo = (uint64_t)slab_off;
+            out_sp.hi = (uint64_t)slab_off + (uint64_t)nb;
+            return true;
+        };
+        if (!check_slab(gj_hdr.off_cand_bytes,     gj_hdr.max_branches, 1u, 1u, sizeof(uint8_t), 0u, spans[1]) ||
+            !check_slab(gj_hdr.off_branch_seq,     gj_hdr.max_branches, gj_hdr.horizon_steps, 1u, sizeof(uint8_t), 0u, spans[2]) ||
+            !check_slab(gj_hdr.off_pref_hw_raw,    1u, gj_hdr.d_cap, 1u, sizeof(float), 3u, spans[3]) ||
+            !check_slab(gj_hdr.off_branch_hw_flow, gj_hdr.max_branches, gj_hdr.horizon_steps, gj_hdr.d_cap, sizeof(float), 3u, spans[4]) ||
+            !check_slab(gj_hdr.off_branch_hw_raw,  gj_hdr.max_branches, gj_hdr.horizon_steps, gj_hdr.d_cap, sizeof(float), 3u, spans[5]) ||
+            !check_slab(gj_hdr.off_virt_dk,        (size_t)gj_hdr.horizon_steps + 2u, gj_hdr.d_cap, 1u, sizeof(float), 3u, spans[6]) ||
+            !check_slab(gj_hdr.off_virt_du,        (size_t)gj_hdr.horizon_steps + 2u, gj_hdr.d_cap, 1u, sizeof(float), 3u, spans[7]) ||
+            !check_slab(gj_hdr.off_virt_gm,        (size_t)gj_hdr.horizon_steps + 2u, gj_hdr.d_cap, 1u, sizeof(float), 3u, spans[8]) ||
+            !scar_spans64_verify_disjoint(spans, 9u)) {
+            return -1;
+        }
+        populate_gj_arena = true;
+    }
+
+    const bool live_uscar_valid = refresh_live_uscar_header(eng);
+    const bool has_uscar_live   = live_uscar_valid &&
+                                  (eng->uscar_hdr.num_cartridges > 0u) &&
+                                  (eng->uscar_hdr.num_buckets > 0u) &&
+                                  (eng->uscar_hdr.d_world == dw) &&
+                                  (eng->uscar_hdr.d_bus == db) &&
+                                  (eng->uscar_zc.mtl_buf != nil);
+
+    const bool has_golden_u = (eng->desc_by_lid.count((uint16_t)SCAR_LID_GOLDEN_U_LANG) > 0u);
+    const bool has_bs       = (c.lean_mode == 0u) && (eng->desc_by_lid.count((uint16_t)SCAR_LID_BEHRENS_SCHARF) > 0u);
+    const bool has_tri      = (c.lean_mode == 0u) &&
+                              (eng->desc_by_lid.count((uint16_t)SCAR_LID_TRI_COMPASS_E8) > 0u) &&
+                              has_golden_u && (state->h_origin != nullptr) && (state->h_prev != nullptr);
+    const bool has_val_pole = (c.lean_mode == 0u) && (eng->desc_by_lid.count((uint16_t)SCAR_LID_VALUE_POLE) > 0u);
+    const bool has_h_prev   = (state->h_prev != nullptr);
+    const bool has_h_origin = (state->h_origin != nullptr);
+
+    /* Optional Cycle-0 geodesic lookahead (exact match to scar_engine_cpu.c:2737-2806) */
+    uint32_t full_rb_f = 0u, rb_f = 0u, in_ff_padded = 0u;
+    uint32_t full_rb_w = 0u, rb_w = 0u, in_fw_padded = 0u;
+    bool flow_f_active = false, flow_w_active = false;
+    if (c.num_cycles > 0u) {
+        auto it_ff = eng->desc_by_lid.find((uint16_t)SCAR_LID_FLOW_F_E8(0));
+        if (it_ff != eng->desc_by_lid.end()) {
+            full_rb_f = it_ff->second.rows / (2u * df);
+            rb_f = (c.base_rank <= 8u) ? c.base_rank : 8u;
+            if (rb_f > full_rb_f) rb_f = full_rb_f;
+            in_ff_padded = it_ff->second.cols;
+            flow_f_active = (rb_f > 0u) &&
+                (scar_op_is_active(it_ff->second.tau_base, it_ff->second.rank, it_ff->second.gamma_scar) != 0);
+        }
+        auto it_fw = eng->desc_by_lid.find((uint16_t)SCAR_LID_FLOW_W_E8(0));
+        if (it_fw != eng->desc_by_lid.end()) {
+            full_rb_w = it_fw->second.rows / (2u * dw);
+            rb_w = (c.base_rank <= 8u) ? c.base_rank : 8u;
+            if (rb_w > full_rb_w) rb_w = full_rb_w;
+            in_fw_padded = it_fw->second.cols;
+            flow_w_active = (rb_w > 0u) &&
+                (scar_op_is_active(it_fw->second.tau_base, it_fw->second.rank, it_fw->second.gamma_scar) != 0);
+        }
+    }
+    const uint32_t max_in_flow   = (in_ff_padded > in_fw_padded) ? in_ff_padded : in_fw_padded;
+    const uint32_t max_gen_elems = ((rb_f * df) > (rb_w * dw)) ? (rb_f * df) : (rb_w * dw);
+
     const uint32_t pref_tail = (prefix_len <= 64u) ? prefix_len : 64u;
+    const uint32_t rep_tail_byte = (prefix_len >= 2u && prefix_bytes[prefix_len - 1u] == prefix_bytes[prefix_len - 2u])
+        ? (uint32_t)prefix_bytes[prefix_len - 1u]
+        : 0u;
     const float pen = scar_isfinite_f32(anti_loop_penalty) ? fminf(fmaxf(0.0f, anti_loop_penalty), 1e6f) : 0.0f;
 
+    /* Device workspace inside eng->gj_ws_buf (zero 2048 threadgroup SRAM limits!) */
     size_t off = 0ULL;
     auto push_b = [&](size_t nb) -> size_t {
         size_t o = off;
         off += SCAR_ALIGN64(nb > 0ULL ? nb : 64ULL);
         return o;
     };
-    size_t o_pref    = push_b(64ULL);
-    size_t o_ctx     = push_b(64ULL);
-    size_t o_clen    = push_b(sizeof(uint32_t));
-    size_t o_sbytes  = push_b((size_t)K_br);
-    size_t o_sscores = push_b((size_t)K_br * sizeof(float));
-    size_t o_rw      = push_b((size_t)(K_br + 1u) * rl_alloc * sizeof(float));
-    size_t o_vhw     = push_b((size_t)K_br * H_st * dw * sizeof(float));
-    size_t o_vk      = push_b((size_t)K_br * H_st * dk * sizeof(float));
-    size_t o_vv      = push_b((size_t)K_br * H_st * db * sizeof(float));
-    size_t o_logits  = push_b((size_t)(K_br + 1u) * V * sizeof(float));
-    size_t o_probs   = push_b((size_t)(K_br + 1u) * V * sizeof(float));
-    size_t o_bbytes  = push_b((size_t)K_br * H_st);
-    size_t o_bscores = push_b((size_t)K_br * sizeof(float));
+    const size_t o_pref        = push_b(64ULL);
+    const size_t o_ctx         = push_b((size_t)K_br * 64ULL);
+    const size_t o_clen        = push_b((size_t)K_br * sizeof(uint32_t));
+    const size_t o_cur_byte    = push_b((size_t)K_br * sizeof(uint32_t));
+    const size_t o_cum_score   = push_b((size_t)K_br * sizeof(float));
+    const size_t o_seed_bytes  = push_b((size_t)K_br * sizeof(uint8_t));
+    const size_t o_hf_raw      = push_b((size_t)K_br * df * sizeof(float));
+    const size_t o_hw_raw      = push_b((size_t)K_br * dw * sizeof(float));
+    const size_t o_hf_flow     = push_b((size_t)K_br * df * sizeof(float));
+    const size_t o_hw_flow     = push_b((size_t)K_br * dw * sizeof(float));
+    const size_t o_x_qkv       = push_b((size_t)K_br * (df + dw) * sizeof(float));
+    const size_t o_y_qkv       = push_b((size_t)K_br * out_qkv * sizeof(float));
+    const size_t o_tri_in      = push_b(has_tri ? ((size_t)K_br * 3u * dw * sizeof(float)) : 64ULL);
+    const size_t o_tri_out     = push_b(has_tri ? ((size_t)K_br * db * sizeof(float)) : 64ULL);
+    const size_t o_uscar_y     = push_b(has_uscar_live ? ((size_t)K_br * db * sizeof(float)) : 64ULL);
+    const size_t o_bus_p       = push_b((size_t)K_br * db * sizeof(float));
+    const size_t o_virt_kprev  = push_b((size_t)K_br * dk * sizeof(float));
+    const size_t o_virt_has_kp = push_b((size_t)K_br * sizeof(uint32_t));
+    const size_t o_virt_horig  = push_b((size_t)dw * sizeof(float));
+    const size_t o_virt_hprev  = push_b((size_t)K_br * dw * sizeof(float));
+    const size_t o_virt_dk     = push_b((size_t)K_br * H1 * dk * sizeof(float));
+    const size_t o_virt_du     = push_b((size_t)K_br * H1 * db * sizeof(float));
+    const size_t o_virt_gm     = push_b((size_t)K_br * H1 * G * sizeof(float));
+    const size_t o_q_tmp       = push_b((size_t)K_br * dk * sizeof(float));
+    const size_t o_k_tmp       = push_b((size_t)K_br * dk * sizeof(float));
+    const size_t o_v_tmp       = push_b((size_t)K_br * db * sizeof(float));
+    const size_t o_cond        = push_b((c.num_cycles > 0u && max_in_flow > 0u) ? ((size_t)K_br * max_in_flow * sizeof(float)) : 64ULL);
+    const size_t o_u_gen       = push_b((c.num_cycles > 0u && max_gen_elems > 0u) ? ((size_t)K_br * max_gen_elems * sizeof(float)) : 64ULL);
+    const size_t o_v_gen       = push_b((c.num_cycles > 0u && max_gen_elems > 0u) ? ((size_t)K_br * max_gen_elems * sizeof(float)) : 64ULL);
+    const size_t o_logits      = push_b((size_t)K_br * V * sizeof(float));
+    const size_t o_probs       = push_b((size_t)K_br * V * sizeof(float));
+    const size_t o_root_logits = push_b((size_t)V * sizeof(float));
+    const size_t o_root_probs  = push_b((size_t)V * sizeof(float));
+    const size_t o_root_hw_raw = push_b((size_t)dw * sizeof(float));
+    const size_t o_vhw_flow    = push_b((size_t)K_br * H_st * dw * sizeof(float));
+    const size_t o_vhw_raw     = push_b((size_t)K_br * H_st * dw * sizeof(float));
+    const size_t o_bbytes      = push_b((size_t)K_br * H_st * sizeof(uint8_t));
+    const size_t o_bscores     = push_b((size_t)K_br * sizeof(float));
 
     @autoreleasepool {
         if (ensure_grow_buffer(eng->device, eng->gj_ws_buf, eng->gj_ws_cap, off) != 0) {
@@ -2927,111 +2785,311 @@ int scar_metal_speculative_ghost_jump(
             return (NSUInteger)(static_cast<const uint8_t*>(sub_ptr) - st_raw);
         };
 
-        const bool has_golden_u = eng->desc_by_lid.count((uint16_t)SCAR_LID_GOLDEN_U_LANG) > 0u;
-        const bool has_val_pole = (c.lean_mode == 0u) && (eng->desc_by_lid.count((uint16_t)SCAR_LID_VALUE_POLE) > 0u);
-        const bool has_h_prev   = (c.lean_mode == 0u) && (state->h_prev != nullptr);
+        HostGhostJumpParams gp_base = {};
+        gp_base.V                        = V;
+        gp_base.df                       = df;
+        gp_base.dw                       = dw;
+        gp_base.db                       = db;
+        gp_base.dk                       = dk;
+        gp_base.num_subspaces            = G;
+        gp_base.ring_len                 = rl;
+        gp_base.biorth_slots             = bs;
+        gp_base.prefix_len               = pref_tail;
+        gp_base.K_br                     = K_br;
+        gp_base.H_st                     = H_st;
+        gp_base.out_qkv                  = out_qkv;
+        gp_base.in_ff_padded             = flow_f_active ? in_ff_padded : 0u;
+        gp_base.in_fw_padded             = flow_w_active ? in_fw_padded : 0u;
+        gp_base.anti_loop_penalty        = pen;
+        gp_base.lean_mode                = c.lean_mode ? 1u : 0u;
+        gp_base.has_golden_u             = has_golden_u ? 1u : 0u;
+        gp_base.has_behrens_scharf       = has_bs ? 1u : 0u;
+        gp_base.has_tri_compass          = has_tri ? 1u : 0u;
+        gp_base.has_uscar                = has_uscar_live ? 1u : 0u;
+        gp_base.has_value_pole           = has_val_pole ? 1u : 0u;
+        gp_base.has_h_prev               = has_h_prev ? 1u : 0u;
+        gp_base.has_h_origin             = has_h_origin ? 1u : 0u;
+        gp_base.enable_proper_time_phase = c.enable_proper_time_phase ? 1u : 0u;
+        gp_base.num_cycles               = c.num_cycles;
+        gp_base.rep_tail_byte            = rep_tail_byte;
 
-        HostGhostJumpParams gp = {};
-        gp.V                 = V;
-        gp.df                = df;
-        gp.dw                = dw;
-        gp.db                = db;
-        gp.dk                = dk;
-        gp.num_subspaces     = G;
-        gp.ring_len          = rl;
-        gp.prefix_len        = pref_tail;
-        gp.K_br              = K_br;
-        gp.H_st              = H_st;
-        gp.anti_loop_penalty = pen;
-        gp.has_golden_u             = has_golden_u ? 1u : 0u;
-        gp.has_value_pole           = has_val_pole ? 1u : 0u;
-        gp.has_h_prev               = has_h_prev ? 1u : 0u;
-        gp.enable_proper_time_phase = c.enable_proper_time_phase ? 1u : 0u;
-
+        /* Single MTLCommandBuffer + single MTLComputeCommandEncoder for entire root + H_st rollout (ZERO mid-rollout syncs!) */
         id<MTLCommandBuffer> cmd = [eng->queue commandBuffer];
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
 
-        /* 1. Seed top-K distinct non-vacuum branch starters */
-        [enc setComputePipelineState:eng->pso_gj_seed];
-        [enc setBytes:&gp length:sizeof(gp) atIndex:0];
-        [enc setBuffer:st_buf offset:st_off(state->recent_bytes) atIndex:1];
-        [enc setBuffer:st_buf offset:st_off(state->recent_len) atIndex:2];
-        [enc setBuffer:gj_buf offset:(NSUInteger)o_pref atIndex:3];
-        bind_sfield_or_zero(enc, eng, SCAR_LID_BYTE_FORM_POLES, 4);
-        bind_sfield_or_zero(enc, eng, SCAR_LID_BYTE_WORLD_POLES, 5);
-        bind_sfield_or_zero(enc, eng, SCAR_LID_GOLDEN_U_LANG, 6);
-        bind_sfield_or_zero(enc, eng, SCAR_LID_OUT_FORM_ANCHORS, 7);
-        bind_sfield_or_zero(enc, eng, SCAR_LID_OUT_WORLD_ANCHORS, 8);
-        bind_sfield_or_zero(enc, eng, SCAR_LID_OUT_BUS_ANCHORS, 9);
-        bind_sfield_or_zero(enc, eng, SCAR_LID_HEAD_SCALARS, 10);
-        [enc setBuffer:st_buf offset:st_off(state->w_fast) atIndex:11];
-        if (rl > 0u && state->ring_keys && state->ring_vals && state->ring_valid) {
-            [enc setBuffer:st_buf offset:st_off(state->ring_keys)  atIndex:12];
-            [enc setBuffer:st_buf offset:st_off(state->ring_vals)  atIndex:13];
-            [enc setBuffer:st_buf offset:st_off(state->ring_valid) atIndex:14];
-        } else {
-            [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:12];
-            [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:13];
-            [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:14];
-        }
-        [enc setBuffer:gj_buf offset:(NSUInteger)o_logits  atIndex:15];
-        [enc setBuffer:gj_buf offset:(NSUInteger)o_probs   atIndex:16];
-        [enc setBuffer:gj_buf offset:(NSUInteger)o_rw      atIndex:17];
-        [enc setBuffer:gj_buf offset:(NSUInteger)o_ctx     atIndex:18];
-        [enc setBuffer:gj_buf offset:(NSUInteger)o_clen    atIndex:19];
-        [enc setBuffer:gj_buf offset:(NSUInteger)o_sbytes  atIndex:20];
-        [enc setBuffer:gj_buf offset:(NSUInteger)o_sscores atIndex:21];
-        if (state->proper_time != nullptr) {
-            [enc setBuffer:st_buf offset:st_off(state->proper_time) atIndex:22];
-        } else {
-            [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:22];
-        }
-        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        auto encode_ghost_step = [&](uint32_t step_idx, uint32_t n_rows) {
+            HostGhostJumpParams gp = gp_base;
+            gp.step_idx = step_idx;
+            gp.n_rows   = n_rows;
 
-        /* 2. Parallel K_br branch rollouts over H_st horizon steps */
-        [enc setComputePipelineState:eng->pso_gj_rollout];
-        [enc setBytes:&gp length:sizeof(gp) atIndex:0];
-        [enc setBuffer:gj_buf offset:(NSUInteger)o_ctx     atIndex:1];
-        [enc setBuffer:gj_buf offset:(NSUInteger)o_clen    atIndex:2];
-        [enc setBuffer:gj_buf offset:(NSUInteger)o_sbytes  atIndex:3];
-        [enc setBuffer:gj_buf offset:(NSUInteger)o_sscores atIndex:4];
-        if (has_h_prev) {
-            [enc setBuffer:st_buf offset:st_off(state->h_prev) atIndex:5];
-        } else {
-            [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:5];
+            /* Stage 1: Canonical 7-Tap Fibonacci Wave + Rep + Morpheme Span + GoldenSlice + x_qkv + Tri-Compass Input */
+            [enc setComputePipelineState:eng->pso_gj_wave_goldenslice];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:0];
+            [enc setBuffer:st_buf offset:st_off(state->recent_bytes) atIndex:1];
+            [enc setBuffer:st_buf offset:st_off(state->recent_len)   atIndex:2];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_pref          atIndex:3];
+            if (has_h_origin) {
+                [enc setBuffer:st_buf offset:st_off(state->h_origin) atIndex:4];
+            } else {
+                [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:4];
+            }
+            if (has_h_prev) {
+                [enc setBuffer:st_buf offset:st_off(state->h_prev) atIndex:5];
+            } else {
+                [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:5];
+            }
+            [enc setBuffer:st_buf offset:st_off(state->k_prev)       atIndex:6];
+            [enc setBuffer:st_buf offset:st_off(state->has_prev_key) atIndex:7];
+            bind_sfield_or_zero(enc, eng, SCAR_LID_BYTE_FORM_POLES, 8);
+            bind_sfield_or_zero(enc, eng, SCAR_LID_BYTE_WORLD_POLES, 9);
+            bind_sfield_or_zero(enc, eng, SCAR_LID_GOLDEN_U_LANG, 10);
+            bind_sfield_or_zero(enc, eng, SCAR_LID_HEAD_SCALARS, 11);
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_ctx         atIndex:12];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_clen        atIndex:13];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_cur_byte    atIndex:14];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_virt_kprev  atIndex:15];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_virt_has_kp atIndex:16];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_virt_horig  atIndex:17];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_virt_hprev  atIndex:18];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_hf_raw      atIndex:19];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_hw_raw      atIndex:20];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_hf_flow     atIndex:21];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_hw_flow     atIndex:22];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_x_qkv       atIndex:23];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_tri_in      atIndex:24];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_root_hw_raw atIndex:25];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_vhw_raw     atIndex:26];
+            [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+            /* Stage 2a: Existing BUS_QKV_E8 (+ 2-bit Ternary Scar) GEMM -> True d_key Projection */
+            encode_e8_ternary_gemm(
+                enc, eng,
+                (uint16_t)SCAR_LID_BUS_QKV_E8,
+                (uint16_t)SCAR_LID_BUS_QKV_TERN_A,
+                (uint16_t)SCAR_LID_BUS_QKV_TERN_B,
+                gj_buf, o_x_qkv, gj_buf, o_y_qkv,
+                n_rows, 0u, 0u
+            );
+
+            /* Stage 2b: Optional TRI_COMPASS_E8 (+ 2-bit Ternary Scar) GEMM */
+            if (has_tri) {
+                encode_e8_ternary_gemm(
+                    enc, eng,
+                    (uint16_t)SCAR_LID_TRI_COMPASS_E8,
+                    (uint16_t)SCAR_LID_TRI_COMPASS_TERN_A,
+                    (uint16_t)SCAR_LID_TRI_COMPASS_TERN_B,
+                    gj_buf, o_tri_in, gj_buf, o_tri_out,
+                    n_rows, 0u, 0u
+                );
+            }
+
+            /* Stage 2c: Optional Zero-Copy .uscar v2 O(1) Cartridge Lookup (count_hits = 0 for speculative probe) */
+            if (has_uscar_live) {
+                HostUscarQueryParams up = {};
+                up.n_rows               = n_rows;
+                up.d_world              = dw;
+                up.d_bus                = db;
+                up.uscar_num_buckets    = eng->uscar_hdr.num_buckets;
+                up.uscar_max_leaf_cap   = eng->uscar_hdr.max_leaf_cap;
+                up.uscar_num_cartridges = eng->uscar_hdr.num_cartridges;
+                up.uscar_top_m          = eng->uscar_hdr.top_m_buckets;
+                up.count_hits           = 0u;
+                [enc setComputePipelineState:eng->pso_uscar_query];
+                [enc setBytes:&up length:sizeof(up) atIndex:0];
+                [enc setBuffer:gj_buf offset:(NSUInteger)o_hw_flow atIndex:1];
+                [enc setBuffer:eng->lut_e8_buf offset:0            atIndex:2];
+                [enc setBuffer:eng->uscar_zc.mtl_buf offset:0      atIndex:3];
+                [enc setBuffer:gj_buf offset:(NSUInteger)o_uscar_y atIndex:4];
+                [enc setBuffer:eng->zero_pad_buf offset:0          atIndex:5];
+                [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            }
+
+            /* Stage 3: True d_key Read-Only SCache (Behrens-Scharf + 1-Hop + W_fast/WY + Ring + Biorth + Sat + SO2) */
+            [enc setComputePipelineState:eng->pso_gj_scache_ro_dkey];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:0];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_y_qkv atIndex:1];
+            bind_sfield_or_zero(enc, eng, SCAR_LID_BEHRENS_SCHARF, 2);
+            bind_sfield_or_zero(enc, eng, SCAR_LID_HEAD_SCALARS, 3);
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_tri_out atIndex:4];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_uscar_y atIndex:5];
+            [enc setBuffer:st_buf offset:st_off(state->w_fast) atIndex:6];
+            if (rl > 0u && state->ring_keys && state->ring_vals && state->ring_valid) {
+                [enc setBuffer:st_buf offset:st_off(state->ring_keys)  atIndex:7];
+                [enc setBuffer:st_buf offset:st_off(state->ring_vals)  atIndex:8];
+                [enc setBuffer:st_buf offset:st_off(state->ring_valid) atIndex:9];
+            } else {
+                [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:7];
+                [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:8];
+                [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:9];
+            }
+            if (bs > 0u && state->biorth_keys && state->biorth_dual_keys && state->biorth_vals && state->biorth_valid) {
+                [enc setBuffer:st_buf offset:st_off(state->biorth_keys)      atIndex:10];
+                [enc setBuffer:st_buf offset:st_off(state->biorth_dual_keys) atIndex:11];
+                [enc setBuffer:st_buf offset:st_off(state->biorth_vals)      atIndex:12];
+                [enc setBuffer:st_buf offset:st_off(state->biorth_valid)     atIndex:13];
+            } else {
+                [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:10];
+                [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:11];
+                [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:12];
+                [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:13];
+            }
+            if (state->proper_time != nullptr) {
+                [enc setBuffer:st_buf offset:st_off(state->proper_time) atIndex:14];
+            } else {
+                [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:14];
+            }
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_virt_kprev  atIndex:15];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_virt_has_kp atIndex:16];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_virt_dk     atIndex:17];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_virt_du     atIndex:18];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_virt_gm     atIndex:19];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_q_tmp       atIndex:20];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_k_tmp       atIndex:21];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_v_tmp       atIndex:22];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_hf_flow     atIndex:23];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_hw_flow     atIndex:24];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_bus_p       atIndex:25];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_cond        atIndex:26];
+            [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+            /* Stage 4: Optional Cycle-0 Symplectic Geodesic Step (rb <= 8, honoring v_row0 = full_rb * d!) */
+            if (c.num_cycles > 0u) {
+                if (flow_f_active) {
+                    const uint32_t slice_f = rb_f * df;
+                    const uint32_t vrow0_f = full_rb_f * df;
+                    encode_e8_ternary_gemm_slice(
+                        enc, eng,
+                        (uint16_t)SCAR_LID_FLOW_F_E8(0), (uint16_t)SCAR_LID_FLOW_F_TA(0), (uint16_t)SCAR_LID_FLOW_F_TB(0),
+                        0u, slice_f, gj_buf, o_cond, gj_buf, o_u_gen, n_rows, 0u, 0u
+                    );
+                    encode_e8_ternary_gemm_slice(
+                        enc, eng,
+                        (uint16_t)SCAR_LID_FLOW_F_E8(0), (uint16_t)SCAR_LID_FLOW_F_TA(0), (uint16_t)SCAR_LID_FLOW_F_TB(0),
+                        vrow0_f, slice_f, gj_buf, o_cond, gj_buf, o_v_gen, n_rows, 0u, 0u
+                    );
+                }
+                if (flow_f_active || flow_w_active) {
+                    HostGjCayleyParams cpf = {};
+                    cpf.n_rows           = n_rows;
+                    cpf.D                = df;
+                    cpf.rb               = rb_f;
+                    cpf.do_cayley        = flow_f_active ? 1u : 0u;
+                    cpf.dt               = 0.35f;
+                    cpf.pack_next_cond   = flow_w_active ? 1u : 0u;
+                    cpf.d_bus            = db;
+                    cpf.next_cond_padded = flow_w_active ? in_fw_padded : 0u;
+                    [enc setComputePipelineState:eng->pso_gj_cayley_step];
+                    [enc setBytes:&cpf length:sizeof(cpf) atIndex:0];
+                    [enc setBuffer:gj_buf offset:(NSUInteger)o_hf_flow atIndex:1];
+                    [enc setBuffer:gj_buf offset:(NSUInteger)o_u_gen   atIndex:2];
+                    [enc setBuffer:gj_buf offset:(NSUInteger)o_v_gen   atIndex:3];
+                    [enc setBuffer:gj_buf offset:(NSUInteger)o_bus_p   atIndex:4];
+                    [enc setBuffer:gj_buf offset:(NSUInteger)o_cond    atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
+                if (flow_w_active) {
+                    const uint32_t slice_w = rb_w * dw;
+                    const uint32_t vrow0_w = full_rb_w * dw;
+                    encode_e8_ternary_gemm_slice(
+                        enc, eng,
+                        (uint16_t)SCAR_LID_FLOW_W_E8(0), (uint16_t)SCAR_LID_FLOW_W_TA(0), (uint16_t)SCAR_LID_FLOW_W_TB(0),
+                        0u, slice_w, gj_buf, o_cond, gj_buf, o_u_gen, n_rows, 0u, 0u
+                    );
+                    encode_e8_ternary_gemm_slice(
+                        enc, eng,
+                        (uint16_t)SCAR_LID_FLOW_W_E8(0), (uint16_t)SCAR_LID_FLOW_W_TA(0), (uint16_t)SCAR_LID_FLOW_W_TB(0),
+                        vrow0_w, slice_w, gj_buf, o_cond, gj_buf, o_v_gen, n_rows, 0u, 0u
+                    );
+                    HostGjCayleyParams cpw = {};
+                    cpw.n_rows           = n_rows;
+                    cpw.D                = dw;
+                    cpw.rb               = rb_w;
+                    cpw.do_cayley        = 1u;
+                    cpw.dt               = 0.35f;
+                    cpw.pack_next_cond   = 0u;
+                    cpw.d_bus            = db;
+                    cpw.next_cond_padded = 0u;
+                    [enc setComputePipelineState:eng->pso_gj_cayley_step];
+                    [enc setBytes:&cpw length:sizeof(cpw) atIndex:0];
+                    [enc setBuffer:gj_buf offset:(NSUInteger)o_hw_flow atIndex:1];
+                    [enc setBuffer:gj_buf offset:(NSUInteger)o_u_gen   atIndex:2];
+                    [enc setBuffer:gj_buf offset:(NSUInteger)o_v_gen   atIndex:3];
+                    [enc setBuffer:gj_buf offset:(NSUInteger)o_bus_p   atIndex:4];
+                    [enc setBuffer:gj_buf offset:(NSUInteger)o_cond    atIndex:5];
+                    [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                }
+            }
+
+            /* Stage 5: SphericalCapSimplexHead + cap_gain (m_8) + Tsallis-1.5 + Value Align + Anti-Loop */
+            [enc setComputePipelineState:eng->pso_gj_readout_step];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:0];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_hf_raw  atIndex:1];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_hf_flow atIndex:2];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_hw_flow atIndex:3];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_bus_p   atIndex:4];
+            bind_sfield_or_zero(enc, eng, SCAR_LID_OUT_FORM_ANCHORS, 5);
+            bind_sfield_or_zero(enc, eng, SCAR_LID_OUT_WORLD_ANCHORS, 6);
+            bind_sfield_or_zero(enc, eng, SCAR_LID_OUT_BUS_ANCHORS, 7);
+            bind_sfield_or_zero(enc, eng, SCAR_LID_HEAD_SCALARS, 8);
+            bind_sfield_or_zero(enc, eng, SCAR_LID_VALUE_POLE, 9);
+            bind_sfield_or_zero(enc, eng, SCAR_LID_BYTE_WORLD_POLES, 10);
+            if (has_h_prev) {
+                [enc setBuffer:st_buf offset:st_off(state->h_prev) atIndex:11];
+            } else {
+                [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:11];
+            }
+            if (bs > 0u && state->biorth_world_anchors && state->biorth_valid) {
+                [enc setBuffer:st_buf offset:st_off(state->biorth_world_anchors) atIndex:12];
+                [enc setBuffer:st_buf offset:st_off(state->biorth_valid)         atIndex:13];
+            } else {
+                [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:12];
+                [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:13];
+            }
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_root_hw_raw atIndex:14];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_vhw_flow    atIndex:15];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_vhw_raw     atIndex:16];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_logits      atIndex:17];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_probs       atIndex:18];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_root_logits atIndex:19];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_root_probs  atIndex:20];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_ctx         atIndex:21];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_clen        atIndex:22];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_cur_byte    atIndex:23];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_cum_score   atIndex:24];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_seed_bytes  atIndex:25];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_bbytes      atIndex:26];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_bscores     atIndex:27];
+            [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        };
+
+        /* Root seed evaluation (n_rows = 1) */
+        encode_ghost_step(0xFFFFFFFFu, 1u);
+
+        /* Broadcast root seed state to all K_br parallel branches */
+        {
+            HostGhostJumpParams gp_bc = gp_base;
+            gp_bc.step_idx = 0xFFFFFFFFu;
+            gp_bc.n_rows   = K_br;
+            [enc setComputePipelineState:eng->pso_gj_seed_broadcast];
+            [enc setBytes:&gp_bc length:sizeof(gp_bc) atIndex:0];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_seed_bytes  atIndex:1];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_ctx         atIndex:2];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_clen        atIndex:3];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_cur_byte    atIndex:4];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_cum_score   atIndex:5];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_virt_kprev  atIndex:6];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_virt_has_kp atIndex:7];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_virt_hprev  atIndex:8];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_virt_dk     atIndex:9];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_virt_du     atIndex:10];
+            [enc setBuffer:gj_buf offset:(NSUInteger)o_virt_gm     atIndex:11];
+            [enc dispatchThreadgroups:MTLSizeMake(K_br, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
         }
-        bind_sfield_or_zero(enc, eng, SCAR_LID_BYTE_FORM_POLES, 6);
-        bind_sfield_or_zero(enc, eng, SCAR_LID_BYTE_WORLD_POLES, 7);
-        bind_sfield_or_zero(enc, eng, SCAR_LID_GOLDEN_U_LANG, 8);
-        bind_sfield_or_zero(enc, eng, SCAR_LID_VALUE_POLE, 9);
-        bind_sfield_or_zero(enc, eng, SCAR_LID_OUT_FORM_ANCHORS, 10);
-        bind_sfield_or_zero(enc, eng, SCAR_LID_OUT_WORLD_ANCHORS, 11);
-        bind_sfield_or_zero(enc, eng, SCAR_LID_OUT_BUS_ANCHORS, 12);
-        bind_sfield_or_zero(enc, eng, SCAR_LID_HEAD_SCALARS, 13);
-        [enc setBuffer:st_buf offset:st_off(state->w_fast) atIndex:14];
-        if (rl > 0u && state->ring_keys && state->ring_vals && state->ring_valid) {
-            [enc setBuffer:st_buf offset:st_off(state->ring_keys)  atIndex:15];
-            [enc setBuffer:st_buf offset:st_off(state->ring_vals)  atIndex:16];
-            [enc setBuffer:st_buf offset:st_off(state->ring_valid) atIndex:17];
-        } else {
-            [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:15];
-            [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:16];
-            [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:17];
+
+        /* Horizon rollout steps s = 0 .. H_st - 1 across all K_br branches in parallel */
+        for (uint32_t s = 0u; s < H_st; ++s) {
+            encode_ghost_step(s, K_br);
         }
-        [enc setBuffer:gj_buf offset:(NSUInteger)(o_rw + (size_t)rl_alloc * sizeof(float)) atIndex:18];
-        [enc setBuffer:gj_buf offset:(NSUInteger)o_vhw     atIndex:19];
-        [enc setBuffer:gj_buf offset:(NSUInteger)o_vk      atIndex:20];
-        [enc setBuffer:gj_buf offset:(NSUInteger)o_vv      atIndex:21];
-        [enc setBuffer:gj_buf offset:(NSUInteger)(o_logits + (size_t)V * sizeof(float)) atIndex:22];
-        [enc setBuffer:gj_buf offset:(NSUInteger)(o_probs  + (size_t)V * sizeof(float)) atIndex:23];
-        [enc setBuffer:gj_buf offset:(NSUInteger)o_bbytes  atIndex:24];
-        [enc setBuffer:gj_buf offset:(NSUInteger)o_bscores atIndex:25];
-        if (state->proper_time != nullptr) {
-            [enc setBuffer:st_buf offset:st_off(state->proper_time) atIndex:26];
-        } else {
-            [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:26];
-        }
-        [enc dispatchThreadgroups:MTLSizeMake(K_br, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
         [enc endEncoding];
         [cmd commit];
@@ -3048,16 +3106,143 @@ int scar_metal_speculative_ghost_jump(
         }
         for (uint32_t s = 0u; s < gj->horizon_steps; ++s) {
             out_best_branch_bytes[s] = (s < H_st)
-                ? d_bbytes[best_br * H_st + s]
-                : d_bbytes[best_br * H_st + (H_st - 1u)];
+                ? d_bbytes[(size_t)best_br * H_st + s]
+                : d_bbytes[(size_t)best_br * H_st + (H_st - 1u)];
         }
         if (out_branch_scores) {
             for (uint32_t br = 0u; br < gj->max_branches; ++br) {
                 out_branch_scores[br] = (br < K_br) ? d_bscores[br] : d_bscores[K_br - 1u];
             }
         }
+
+        /* Populate VirtualGhostJumpDelta host arena slabs when caller provided scar_ghost_jump_init arena */
+        if (populate_gj_arena) {
+            uint8_t* abase = static_cast<uint8_t*>(gj->delta_arena);
+            const size_t d_cap_bytes = (size_t)gj_hdr.d_cap * sizeof(float);
+
+            memcpy(abase + gj_hdr.off_cand_bytes, gj_raw + o_seed_bytes, (size_t)K_br);
+            for (uint32_t br = 0u; br < K_br; ++br) {
+                memcpy(abase + gj_hdr.off_branch_seq + (size_t)br * gj_hdr.horizon_steps,
+                       d_bbytes + (size_t)br * H_st,
+                       (size_t)H_st);
+            }
+            memcpy(abase + gj_hdr.off_pref_hw_raw, gj_raw + o_root_hw_raw, (size_t)dw * sizeof(float));
+
+            const uint8_t* src_vhw_flow = gj_raw + o_vhw_flow;
+            const uint8_t* src_vhw_raw  = gj_raw + o_vhw_raw;
+            for (uint32_t br = 0u; br < K_br; ++br) {
+                for (uint32_t s = 0u; s < H_st; ++s) {
+                    const size_t dst_slot = ((size_t)br * gj_hdr.horizon_steps + s) * d_cap_bytes;
+                    const size_t src_slot = ((size_t)br * H_st + s) * (size_t)dw * sizeof(float);
+                    memcpy(abase + gj_hdr.off_branch_hw_flow + dst_slot, src_vhw_flow + src_slot, (size_t)dw * sizeof(float));
+                    memcpy(abase + gj_hdr.off_branch_hw_raw  + dst_slot, src_vhw_raw  + src_slot, (size_t)dw * sizeof(float));
+                }
+            }
+
+            const uint8_t* src_vdk = gj_raw + o_virt_dk;
+            const uint8_t* src_vdu = gj_raw + o_virt_du;
+            const uint8_t* src_vgm = gj_raw + o_virt_gm;
+            for (uint32_t st = 0u; st <= H_st; ++st) {
+                const size_t dst_off = (size_t)st * d_cap_bytes;
+                const size_t br_st   = (size_t)best_br * H1 + st;
+                memcpy(abase + gj_hdr.off_virt_dk + dst_off, src_vdk + br_st * (size_t)dk * sizeof(float), (size_t)dk * sizeof(float));
+                memcpy(abase + gj_hdr.off_virt_du + dst_off, src_vdu + br_st * (size_t)db * sizeof(float), (size_t)db * sizeof(float));
+                memcpy(abase + gj_hdr.off_virt_gm + dst_off, src_vgm + br_st * (size_t)G  * sizeof(float), (size_t)G  * sizeof(float));
+            }
+        }
     }
     return 0;
+}
+
+static int scar_metal_eval_state_init_cb(void* ctx, uint32_t batch_size, ScarBusStateO1* out_st) {
+    return scar_metal_bus_state_init(static_cast<const ScarMetalEngine*>(ctx), batch_size, out_st);
+}
+
+static int scar_metal_eval_forward_cb(
+    void* ctx,
+    ScarBusStateO1* state,
+    const uint8_t* byte_ids,
+    uint32_t B,
+    uint32_t T,
+    float* out_logits,
+    float* out_probs,
+    uint8_t* out_actions,
+    uint32_t* out_num_pulses
+) {
+    return scar_metal_forward_sequence(
+        static_cast<ScarMetalEngine*>(ctx), state, byte_ids, B, T,
+        out_logits, out_probs, out_actions, out_num_pulses
+    );
+}
+
+static int scar_metal_eval_ghost_cb(
+    void* ctx,
+    const ScarBusStateO1* state,
+    VirtualGhostJumpDelta* gj,
+    const uint8_t* prefix_bytes,
+    uint32_t prefix_len,
+    float anti_loop_penalty,
+    uint8_t* out_best_branch_bytes,
+    float* out_branch_scores
+) {
+    return scar_metal_speculative_ghost_jump(
+        static_cast<ScarMetalEngine*>(ctx), state, gj, prefix_bytes, prefix_len,
+        anti_loop_penalty, out_best_branch_bytes, out_branch_scores
+    );
+}
+
+static void scar_metal_get_last_organ_counts(
+    void* ctx,
+    uint64_t* out_g0_pulses,
+    uint64_t* out_s1_pulses,
+    uint64_t* out_s2_pulses,
+    uint64_t* out_uscar_hits
+) {
+    const ScarMetalEngine* eng = static_cast<const ScarMetalEngine*>(ctx);
+    if (out_g0_pulses)  *out_g0_pulses  = eng ? eng->last_g0_pulses  : 0ULL;
+    if (out_s1_pulses)  *out_s1_pulses  = eng ? eng->last_s1_pulses  : 0ULL;
+    if (out_s2_pulses)  *out_s2_pulses  = eng ? eng->last_s2_pulses  : 0ULL;
+    if (out_uscar_hits) *out_uscar_hits = eng ? eng->last_uscar_hits : 0ULL;
+}
+
+int scar_metal_evaluate_canonical(
+    const char* sfield_path,
+    const char* uscar_path,
+    const ScarMmapView* val_shard,
+    const ScarMmapView* ref_corpus_shard,
+    const ScarCanonicalEvalConfig* cfg,
+    ScarCanonicalEvalReport* out_rep
+) {
+    if (!sfield_path || !val_shard || !out_rep) return -1;
+    int rc = -1;
+    @autoreleasepool {
+        ScarMetalEngine* eng = nullptr;
+        if (scar_metal_engine_load_zero_copy(sfield_path, uscar_path, &eng) != 0 || !eng) {
+            return -1;
+        }
+        ScarCanonicalEvalBackendOps ops;
+        memset(&ops, 0, sizeof(ops));
+        ops.backend_id             = SCAR_EVAL_BACKEND_METAL;
+        ops.vocab_size             = eng->cfg.vocab_size;
+        ops.d_form                 = eng->cfg.d_form;
+        ops.d_world                = eng->cfg.d_world;
+        ops.d_bus                  = eng->cfg.d_bus;
+        ops.d_key                  = eng->cfg.d_key;
+        ops.num_cycles             = eng->cfg.num_cycles;
+        ops.num_mos_experts        = eng->cfg.num_mos_experts;
+        ops.lean_mode              = eng->cfg.lean_mode;
+        ops.zero_copy_verified     = scar_metal_is_zero_copy_verified(eng);
+        ops.ctx                    = eng;
+        ops.bus_state_init         = scar_metal_eval_state_init_cb;
+        ops.bus_state_free         = scar_metal_bus_state_free;
+        ops.forward_sequence       = scar_metal_eval_forward_cb;
+        ops.speculative_ghost_jump = scar_metal_eval_ghost_cb;
+        ops.get_last_organ_counts  = scar_metal_get_last_organ_counts;
+
+        rc = scar_canonical_eval_run_backend(&ops, uscar_path, val_shard, ref_corpus_shard, cfg, out_rep);
+        scar_metal_engine_free(eng);
+    }
+    return rc;
 }
 
 } /* extern "C" */

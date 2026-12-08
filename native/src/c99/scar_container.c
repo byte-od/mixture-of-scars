@@ -20,8 +20,11 @@
 
 #include "scar_math_2e.h"
 #include "scar_model_layout.h"
+#include "scar_scientific_codec.h"
 
 #include <fcntl.h>
+#include "scar_codec_internal.h"
+#include <errno.h>
 #include <float.h>
 #include <math.h>
 #include <sched.h>
@@ -38,13 +41,6 @@
 #if defined(__ARM_FEATURE_CRC32)
 #include <arm_acle.h>
 #endif
-
-/* Internal cross-TU helpers in libscar_codec */
-extern void scar_ensure_global_luts(void);
-extern const float (*scar_get_canonical_e8_lut(void))[8];
-extern uint8_t scar_conway_sloane_encode_vec8_fast(const float x_raw[8]);
-extern float scar_simd_dot_f32(const float* a, const float* b, int n);
-extern void scar_jacobi_svd_tall_f64(int rows, int cols, const double* w_in, double* u_out, double* s_out, double* v_out);
 
 /* ============================================================================
  * 1. IEEE 802.3 CRC32 (0xEDB88320) — Hardware ARMv8 CRC32 or 256-Entry Table
@@ -264,7 +260,11 @@ int scar_write_all_fd(int fd, const void* buf, size_t len) {
     size_t rem = len;
     while (rem > 0) {
         ssize_t nw = write(fd, p, rem);
-        if (nw <= 0) return -1;
+        if (nw < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (nw == 0) return -1;
         p += (size_t)nw;
         rem -= (size_t)nw;
     }
@@ -272,92 +272,10 @@ int scar_write_all_fd(int fd, const void* buf, size_t len) {
 }
 
 /* ============================================================================
- * 3. Canonical D4 / F4 24-Cell 4D VQ4 LUT [256][4] (Zero-Gaussian)
+ * 3. .scar v6 Block Codec Container ("SCARv6\0\0") Serialize & Deserialize
+ *    Supports 1D (bit-identical legacy) and 2D Unified Scar ("SC2DSCAR")
+ *    Canonical E8 & D4/F4 LUTs and Block-64 Quantizer live in scar_codec_simd.c
  * ============================================================================ */
-
-static float g_d4_lut256[256][4];
-static int g_d4_state = 0; /* 0 = uninit, 1 = building, 2 = ready */
-
-static void scar_ensure_d4_lut256(void) {
-    if (__atomic_load_n(&g_d4_state, __ATOMIC_ACQUIRE) == 2) return;
-    int expected = 0;
-    if (__atomic_compare_exchange_n(&g_d4_state, &expected, 1, 0, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE)) {
-        memset(g_d4_lut256, 0, sizeof(g_d4_lut256));
-        /* Index 0: Vacuum (0,0,0,0) */
-        int idx = 1;
-        /* 1..240: 24-cell minimal vectors across 5 log-spaced concentric shells (32x intra-block dynamic range) */
-        static const float shells[5] = {0.08f, 0.22f, 0.55f, 1.25f, 2.60f};
-        for (int sh = 0; sh < 5 && idx < 256; ++sh) {
-            float sc = shells[sh];
-            /* 24 D4 roots: two +-1 * sc, two 0 */
-            for (int i = 0; i < 4 && idx < 256; ++i) {
-                for (int j = i + 1; j < 4 && idx < 256; ++j) {
-                    for (int s0 = -1; s0 <= 1 && idx < 256; s0 += 2) {
-                        for (int s1 = -1; s1 <= 1 && idx < 256; s1 += 2) {
-                            g_d4_lut256[idx][i] = (float)s0 * sc;
-                            g_d4_lut256[idx][j] = (float)s1 * sc;
-                            ++idx;
-                        }
-                    }
-                }
-            }
-            /* 16 spinors (+-0.7071 * sc)^4 and 8 axes (+-1.4142 * sc, 0, 0, 0) */
-            for (int m = 0; m < 16 && idx < 256; ++m) {
-                for (int d = 0; d < 4; ++d) {
-                    g_d4_lut256[idx][d] = ((m >> d) & 1) ? (-0.70710678f * sc) : (0.70710678f * sc);
-                }
-                ++idx;
-            }
-            for (int d = 0; d < 4 && idx < 256; ++d) {
-                g_d4_lut256[idx][d] = 1.41421356f * sc;
-                ++idx;
-                if (idx < 256) {
-                    g_d4_lut256[idx][d] = -1.41421356f * sc;
-                    ++idx;
-                }
-            }
-        }
-        while (idx < 256) {
-            double ph = 0.618033988749895 * (double)idx;
-            for (int d = 0; d < 4; ++d) {
-                g_d4_lut256[idx][d] = (float)cos(6.283185307179586 * (ph * (double)(d + 1)));
-            }
-            ++idx;
-        }
-        __atomic_store_n(&g_d4_state, 2, __ATOMIC_RELEASE);
-    } else {
-        while (__atomic_load_n(&g_d4_state, __ATOMIC_ACQUIRE) != 2) {
-            sched_yield();
-        }
-    }
-}
-
-static uint8_t scar_encode_d4_vec4(const float x[4]) {
-    scar_ensure_d4_lut256();
-    float best_d2 = FLT_MAX;
-    uint8_t best_c = 0u;
-    for (int c = 0; c < 256; ++c) {
-        float d0 = x[0] - g_d4_lut256[c][0];
-        float d1 = x[1] - g_d4_lut256[c][1];
-        float d2 = x[2] - g_d4_lut256[c][2];
-        float d3 = x[3] - g_d4_lut256[c][3];
-        float dist2 = d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3;
-        if (dist2 < best_d2) {
-            best_d2 = dist2;
-            best_c = (uint8_t)c;
-        }
-    }
-    return best_c;
-}
-
-/* ============================================================================
- * 4. .scar v6 Block Codec Container ("SCARv6\0\0") Serialize & Deserialize
- * ============================================================================ */
-
-#define SCAR_V6_FLAG_ZERO_MASK 0x01u
-#define SCAR_V6_FLAG_NAN_MASK  0x02u
-#define SCAR_V6_FLAG_F32_SPIKE 0x04u
-#define SCAR_V6_FLAG_HAS_EXP2E 0x08u
 
 typedef struct {
     uint32_t idx;
@@ -370,30 +288,147 @@ size_t scar_v6_max_encoded_bytes(size_t numel) {
     }
     size_t n_blocks = (numel + 63u) >> 6;
     if (n_blocks == 0u) n_blocks = 1u;
-    size_t fixed_part = 64u
-        + SCAR_ALIGN64(n_blocks * 16u)
-        + SCAR_ALIGN64(n_blocks * sizeof(float))
-        + SCAR_ALIGN64(n_blocks * 2u * sizeof(uint64_t))
-        + 128u;
-    if (fixed_part > (size_t)UINT32_MAX) {
+    uint64_t fixed_part64 = 64ULL
+        + SCAR_ALIGN64_U64((uint64_t)n_blocks * 16ULL)
+        + SCAR_ALIGN64_U64((uint64_t)n_blocks * (uint64_t)sizeof(float))
+        + SCAR_ALIGN64_U64((uint64_t)n_blocks * 3ULL * (uint64_t)sizeof(uint64_t))
+        + 128ULL;
+    if (fixed_part64 > (uint64_t)UINT32_MAX || fixed_part64 > (uint64_t)SIZE_MAX - 63ULL) {
         return 0u;
     }
+    size_t fixed_part = (size_t)fixed_part64;
     if (numel > (SIZE_MAX - fixed_part - 63u) / sizeof(ScarSpikeExactV6)) {
         return 0u;
     }
     return fixed_part + SCAR_ALIGN64(numel * sizeof(ScarSpikeExactV6));
 }
 
-size_t scar_v6_encode_f32_to_buf(
+static size_t scar_v6_emit_raw_bypass_1d(
+    const float* src,
+    size_t numel,
+    int use_e8,
+    float max_rel_err,
+    uint8_t* dst,
+    size_t dst_cap
+) {
+    if (numel == 0u || numel > 0x7FFFFFFFULL) {
+        return 0u;
+    }
+    uint64_t raw_bytes64 = (uint64_t)numel * (uint64_t)sizeof(float);
+    uint64_t raw_aligned64 = SCAR_ALIGN64_U64(raw_bytes64);
+    uint64_t raw_total64 = 64ULL + raw_aligned64;
+    if (raw_total64 > (uint64_t)UINT32_MAX || raw_total64 > (uint64_t)dst_cap) {
+        return 0u;
+    }
+    size_t raw_bytes = (size_t)raw_bytes64;
+    size_t raw_aligned = (size_t)raw_aligned64;
+    size_t raw_total = (size_t)raw_total64;
+
+    memcpy(dst + 64u, src, raw_bytes);
+    if (raw_aligned > raw_bytes) {
+        memset(dst + 64u + raw_bytes, 0, raw_aligned - raw_bytes);
+    }
+
+    ScarContainerHeaderV6 hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, "SCARv6\0\0", 8u);
+    hdr.version         = 6u;
+    hdr.codec_mode      = (uint32_t)use_e8;
+    hdr.num_blocks      = (uint32_t)((numel + 63u) >> 6);
+    hdr.orig_numel      = (uint32_t)numel;
+    hdr.num_spikes      = 0u;
+    hdr.flags           = SCAR_V6_FLAG_RAW_BYPASS;
+    hdr.global_scale_2e = 1.0f;
+    hdr.codes_offset    = 64u;
+    hdr.max_rel_err     = max_rel_err;
+    hdr.scales_offset   = 0u;
+    hdr.masks_offset    = 0u;
+    hdr.spikes_offset   = 0u;
+    hdr.payload_crc32   = scar_crc32_compute(dst + 64u, raw_aligned, 0u);
+    hdr.hdr_crc32       = scar_crc32_compute(&hdr, offsetof(ScarContainerHeaderV6, hdr_crc32), 0u);
+
+    memcpy(dst, &hdr, sizeof(hdr));
+    return raw_total;
+}
+
+static size_t scar_v6_emit_raw_bypass_2d_v3(
+    const float* src,
+    uint32_t rows,
+    uint32_t cols,
+    int use_e8,
+    float max_rel_err,
+    uint8_t* dst,
+    size_t dst_cap
+) {
+    uint64_t numel64 = (uint64_t)rows * (uint64_t)cols;
+    if (numel64 == 0ULL || numel64 > 0x7FFFFFFFULL) {
+        return 0u;
+    }
+    uint64_t raw_bytes64 = numel64 * (uint64_t)sizeof(float);
+    uint64_t raw_aligned64 = SCAR_ALIGN64_U64(raw_bytes64);
+    uint64_t raw_total64 = 128ULL + raw_aligned64;
+    if (raw_total64 > (uint64_t)UINT32_MAX || raw_total64 > (uint64_t)dst_cap) {
+        return 0u;
+    }
+    size_t numel = (size_t)numel64;
+    size_t raw_bytes = (size_t)raw_bytes64;
+    size_t raw_aligned = (size_t)raw_aligned64;
+    size_t raw_total = (size_t)raw_total64;
+
+    memcpy(dst + 128u, src, raw_bytes);
+    if (raw_aligned > raw_bytes) {
+        memset(dst + 128u + raw_bytes, 0, raw_aligned - raw_bytes);
+    }
+
+    ScarV6Scar2DHeader h2d;
+    memset(&h2d, 0, sizeof(h2d));
+    memcpy(h2d.magic2d, "SC2DSCAR", 8u);
+    h2d.version2d  = 3u;
+    h2d.rows       = rows;
+    h2d.cols       = cols;
+    h2d.scar_rank  = 0u;
+    h2d.gamma_scar = 0.0f;
+    h2d.deq_offset = 0u;
+    h2d.ta_offset  = 0u;
+    h2d.tb_offset  = 0u;
+    memcpy(dst + 64u, &h2d, sizeof(h2d));
+
+    ScarContainerHeaderV6 hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, "SCARv6\0\0", 8u);
+    hdr.version         = 6u;
+    hdr.codec_mode      = (uint32_t)use_e8;
+    hdr.num_blocks      = (uint32_t)((numel + 63u) >> 6);
+    hdr.orig_numel      = (uint32_t)numel;
+    hdr.num_spikes      = 0u;
+    hdr.flags           = SCAR_V6_FLAG_2D_SCAR | SCAR_V6_FLAG_RAW_BYPASS;
+    hdr.global_scale_2e = 1.0f;
+    hdr.codes_offset    = 128u;
+    hdr.max_rel_err     = max_rel_err;
+    hdr.scales_offset   = 0u;
+    hdr.masks_offset    = 0u;
+    hdr.spikes_offset   = 0u;
+    hdr.payload_crc32   = scar_crc32_compute(dst + 64u, raw_total - 64u, 0u);
+    hdr.hdr_crc32       = scar_crc32_compute(&hdr, offsetof(ScarContainerHeaderV6, hdr_crc32), 0u);
+
+    memcpy(dst, &hdr, sizeof(hdr));
+    return raw_total;
+}
+
+size_t scar_v6_encode_f32_with_arena(
     const float* src,
     size_t numel,
     int codec_mode,
     float max_rel_err,
     uint8_t* dst,
-    size_t dst_cap
+    size_t dst_cap,
+    ScarScratchArena* arena
 ) {
-    if (src == NULL || numel == 0 || numel > 0x7FFFFFFFULL || !scar_isfinite_f32(max_rel_err)) {
+    if (src == NULL || numel == 0 || numel > 0x7FFFFFFFULL || !scar_isfinite_f32(max_rel_err) || max_rel_err < 0.0f) {
         return 0;
+    }
+    if (max_rel_err == 0.0f) {
+        max_rel_err = 0.0f;
     }
     size_t worst = scar_v6_max_encoded_bytes(numel);
     if (worst == 0u) {
@@ -407,21 +442,23 @@ size_t scar_v6_encode_f32_to_buf(
     }
 
     scar_ensure_global_luts();
-    scar_ensure_d4_lut256();
-    const float (*lut_e8)[8] = scar_get_canonical_e8_lut();
 
     const int use_e8 = (codec_mode != 0) ? 1 : 0;
     const size_t num_blocks = (numel + 63u) >> 6;
     const size_t code_bytes_per_blk = use_e8 ? 8u : 16u;
+    const uint64_t raw_total64 = 64ULL + SCAR_ALIGN64_U64((uint64_t)numel * (uint64_t)sizeof(float));
 
     /* Global Sterbenz-Dekker 2^E power-of-two scaling across finite values */
     float amax = 0.0f;
     int any_nan = 0;
+    int any_neg_zero = 0;
     for (size_t i = 0; i < numel; ++i) {
         uint32_t b = scar_f32_to_bits(src[i]);
         uint32_t mag = b & 0x7FFFFFFFu;
         if (mag > 0x7F800000u) {
             any_nan = 1;
+        } else if (b == 0x80000000u) {
+            any_neg_zero = 1;
         } else if (mag < 0x7F800000u) {
             float av = fabsf(src[i]);
             if (av > amax) amax = av;
@@ -434,40 +471,45 @@ size_t scar_v6_encode_f32_to_buf(
 
     size_t codes_bytes = SCAR_ALIGN64(num_blocks * code_bytes_per_blk);
     size_t scales_bytes = SCAR_ALIGN64(num_blocks * sizeof(float));
-    size_t masks_words = num_blocks * (any_nan ? 2u : 1u);
+    size_t mask_planes = 1u + (any_nan ? 1u : 0u) + (any_neg_zero ? 1u : 0u);
+    size_t masks_words = num_blocks * mask_planes;
     size_t masks_bytes = SCAR_ALIGN64(masks_words * sizeof(uint64_t));
 
     size_t codes_off = 64u;
     size_t scales_off = codes_off + codes_bytes;
     size_t masks_off = scales_off + scales_bytes;
     size_t spikes_off = masks_off + masks_bytes;
+    if ((uint64_t)spikes_off >= raw_total64) {
+        return scar_v6_emit_raw_bypass_1d(src, numel, use_e8, max_rel_err, dst, dst_cap);
+    }
     if (spikes_off > dst_cap || spikes_off > (size_t)UINT32_MAX) {
         return 0;
     }
 
-    const int unaligned_dst = (((uintptr_t)dst & 7u) != 0u) ? 1 : 0;
-    void* bounce_raw = NULL;
-    uint8_t* work_dst = dst;
-    size_t work_cap = dst_cap;
-    if (unaligned_dst) {
-        work_cap = (dst_cap < worst) ? dst_cap : worst;
-        if (posix_memalign(&bounce_raw, 64u, work_cap) != 0 || bounce_raw == NULL) {
-            return 0;
-        }
-        work_dst = (uint8_t*)bounce_raw;
-    }
-
-    memset(work_dst, 0, spikes_off);
-    uint8_t* codes_ptr = work_dst + codes_off;
-    float* scales_ptr = (float*)(void*)(work_dst + scales_off);
-    uint64_t* zero_masks = (uint64_t*)(void*)(work_dst + masks_off);
-    uint64_t* nan_masks = any_nan ? (zero_masks + num_blocks) : NULL;
-
-    ScarSpikeExactV6* spikes_tmp = (ScarSpikeExactV6*)malloc(numel * sizeof(ScarSpikeExactV6));
-    if (spikes_tmp == NULL) {
-        free(bounce_raw);
+    ScarScratchArena local_arena;
+    memset(&local_arena, 0, sizeof(local_arena));
+    ScarScratchArena* work_arena = arena;
+    if (numel > SIZE_MAX / sizeof(ScarSpikeExactV6)) {
         return 0;
     }
+    const size_t spikes_tmp_bytes = numel * sizeof(ScarSpikeExactV6);
+    if (work_arena == NULL) {
+        if (spikes_tmp_bytes > SIZE_MAX - 63u ||
+            scar_scratch_arena_init(&local_arena, SCAR_ALIGN64(spikes_tmp_bytes)) != 0) {
+            return 0;
+        }
+        work_arena = &local_arena;
+    }
+    const size_t arena_mark = scar_scratch_arena_mark(work_arena);
+    ScarSpikeExactV6* spikes_tmp = (ScarSpikeExactV6*)scar_scratch_arena_alloc64(work_arena, spikes_tmp_bytes);
+    if (spikes_tmp == NULL) {
+        scar_scratch_arena_release(work_arena, arena_mark);
+        scar_scratch_arena_free(&local_arena);
+        return 0;
+    }
+
+    memset(dst, 0, spikes_off);
+    uint8_t* codes_ptr = dst + codes_off;
     size_t num_spikes = 0;
 
     for (size_t blk = 0; blk < num_blocks; ++blk) {
@@ -478,6 +520,7 @@ size_t scar_v6_encode_f32_to_buf(
         float x_scaled[64];
         uint64_t zm = 0ULL;
         uint64_t nm = 0ULL;
+        uint64_t nzm = 0ULL;
         double sum_sq = 0.0;
 
         for (size_t i = 0; i < 64u; ++i) {
@@ -493,6 +536,9 @@ size_t scar_v6_encode_f32_to_buf(
                     x_scaled[i] = 0.0f;
                 } else if (mag == 0u) {
                     zm |= (1ULL << i);
+                    if (bits == 0x80000000u) {
+                        nzm |= (1ULL << i);
+                    }
                     x_scaled[i] = 0.0f;
                 } else {
                     float xs = is_all_zero ? 0.0f : ((raw * s1) * s2);
@@ -504,93 +550,28 @@ size_t scar_v6_encode_f32_to_buf(
                 x_scaled[i] = 0.0f;
             }
         }
-        zero_masks[blk] = zm;
-        if (nan_masks != NULL) {
-            nan_masks[blk] = nm;
+        memcpy(dst + masks_off + blk * sizeof(uint64_t), &zm, sizeof(uint64_t));
+        if (any_nan) {
+            memcpy(dst + masks_off + (num_blocks + blk) * sizeof(uint64_t), &nm, sizeof(uint64_t));
+        }
+        if (any_neg_zero) {
+            size_t nzm_plane = any_nan ? 2u : 1u;
+            memcpy(dst + masks_off + (nzm_plane * num_blocks + blk) * sizeof(uint64_t), &nzm, sizeof(uint64_t));
         }
 
         float rec_scaled[64];
+        float blk_scale = 0.0f;
         if (sum_sq <= 0.0 || is_all_zero) {
-            scales_ptr[blk] = 0.0f;
+            blk_scale = 0.0f;
             memset(rec_scaled, 0, sizeof(rec_scaled));
-        } else if (use_e8) {
-            float z_rot[64];
-            memcpy(z_rot, x_scaled, sizeof(z_rot));
-            scar_simd_fwht64_batch_f32(z_rot, 1u, NULL);
-
-            float max_z = 0.0f;
-            for (int i = 0; i < 64; ++i) {
-                float az = fabsf(z_rot[i]);
-                if (az > max_z) max_z = az;
-            }
-            float sc_init = (max_z > 1e-30f) ? (max_z / 3.67695526f) : 1.0f;
-            float inv_sc = 1.0f / sc_init;
-
-            uint8_t* c8 = codes_ptr + (blk << 3);
-            float u_hat[64];
-            double dot_zu = 0.0, dot_uu = 0.0;
-            for (int g = 0; g < 8; ++g) {
-                float v8[8];
-                for (int d = 0; d < 8; ++d) {
-                    v8[d] = z_rot[(g << 3) + d] * inv_sc;
-                }
-                uint8_t code = scar_conway_sloane_encode_vec8_fast(v8);
-                c8[g] = code;
-                const float* lu = lut_e8[code];
-                for (int d = 0; d < 8; ++d) {
-                    u_hat[(g << 3) + d] = lu[d];
-                    dot_zu += (double)z_rot[(g << 3) + d] * (double)lu[d];
-                    dot_uu += (double)lu[d] * (double)lu[d];
-                }
-            }
-            float sc_opt = (dot_uu > 0.0 && dot_zu > 0.0) ? (float)(dot_zu / dot_uu) : 0.0f;
-            scales_ptr[blk] = sc_opt;
-            if (sc_opt == 0.0f) {
-                memset(c8, 0, 8u);
-                memset(rec_scaled, 0, sizeof(rec_scaled));
-            } else {
-                for (int i = 0; i < 64; ++i) rec_scaled[i] = u_hat[i] * sc_opt;
-                scar_simd_fwht64_batch_f32(rec_scaled, 1u, NULL);
-            }
         } else {
-            /* Codec mode 0: Canonical D4 / F4 24-cell VQ4 (16 bytes per 64-float block) */
-            float z_rot[64];
-            memcpy(z_rot, x_scaled, sizeof(z_rot));
-            scar_simd_fwht64_batch_f32(z_rot, 1u, NULL);
-
-            float max_z = 0.0f;
-            for (int i = 0; i < 64; ++i) {
-                float az = fabsf(z_rot[i]);
-                if (az > max_z) max_z = az;
-            }
-            float sc_init = (max_z > 1e-30f) ? (max_z / 3.67695526f) : 1.0f;
-            float inv_sc = 1.0f / sc_init;
-
-            uint8_t* c16 = codes_ptr + (blk << 4);
-            float u_hat[64];
-            double dot_zu = 0.0, dot_uu = 0.0;
-            for (int g = 0; g < 16; ++g) {
-                float v4[4];
-                for (int d = 0; d < 4; ++d) v4[d] = z_rot[(g << 2) + d] * inv_sc;
-                uint8_t code = scar_encode_d4_vec4(v4);
-                c16[g] = code;
-                const float* lu = g_d4_lut256[code];
-                for (int d = 0; d < 4; ++d) {
-                    u_hat[(g << 2) + d] = lu[d];
-                    dot_zu += (double)z_rot[(g << 2) + d] * (double)lu[d];
-                    dot_uu += (double)lu[d] * (double)lu[d];
-                }
-            }
-            float sc_opt = (dot_uu > 0.0 && dot_zu > 0.0) ? (float)(dot_zu / dot_uu) : 0.0f;
-            scales_ptr[blk] = sc_opt;
-            if (sc_opt == 0.0f) {
-                memset(c16, 0, 16u);
-                memset(rec_scaled, 0, sizeof(rec_scaled));
-            } else {
-                for (int i = 0; i < 64; ++i) rec_scaled[i] = u_hat[i] * sc_opt;
-                scar_simd_fwht64_batch_f32(rec_scaled, 1u, NULL);
-            }
+            scar_quantize_block64_f32(
+                x_scaled, use_e8, 0,
+                codes_ptr + blk * code_bytes_per_blk,
+                &blk_scale, rec_scaled
+            );
         }
+        memcpy(dst + scales_off + blk * sizeof(float), &blk_scale, sizeof(float));
 
         /* Reconstruct physical values & emit exact 0-ULP / bounded-error spikes */
         for (size_t i = 0; i < valid_len; ++i) {
@@ -603,7 +584,7 @@ size_t scar_v6_encode_f32_to_buf(
 
             float rec_val;
             if ((zm >> i) & 1ULL) {
-                rec_val = 0.0f;
+                rec_val = ((nzm >> i) & 1ULL) ? scar_bits_to_f32(0x80000000u) : 0.0f;
             } else if (is_all_zero) {
                 rec_val = 0.0f;
             } else {
@@ -639,21 +620,30 @@ size_t scar_v6_encode_f32_to_buf(
 
     size_t spikes_bytes = SCAR_ALIGN64(num_spikes * sizeof(ScarSpikeExactV6));
     size_t total_bytes = spikes_off + spikes_bytes;
-    if (total_bytes > work_cap) {
-        free(spikes_tmp);
-        free(bounce_raw);
+    if ((uint64_t)total_bytes >= raw_total64) {
+        scar_scratch_arena_release(work_arena, arena_mark);
+        scar_scratch_arena_free(&local_arena);
+        return scar_v6_emit_raw_bypass_1d(src, numel, use_e8, max_rel_err, dst, dst_cap);
+    }
+    if (total_bytes > dst_cap) {
+        scar_scratch_arena_release(work_arena, arena_mark);
+        scar_scratch_arena_free(&local_arena);
         return 0;
     }
 
-    memset(work_dst + spikes_off, 0, spikes_bytes);
+    memset(dst + spikes_off, 0, spikes_bytes);
     if (num_spikes > 0) {
-        memcpy(work_dst + spikes_off, spikes_tmp, num_spikes * sizeof(ScarSpikeExactV6));
+        memcpy(dst + spikes_off, spikes_tmp, num_spikes * sizeof(ScarSpikeExactV6));
     }
-    free(spikes_tmp);
+    scar_scratch_arena_release(work_arena, arena_mark);
+    scar_scratch_arena_free(&local_arena);
 
     uint32_t flags = SCAR_V6_FLAG_ZERO_MASK | SCAR_V6_FLAG_F32_SPIKE | SCAR_V6_FLAG_HAS_EXP2E;
     if (any_nan) {
         flags |= SCAR_V6_FLAG_NAN_MASK;
+    }
+    if (any_neg_zero) {
+        flags |= SCAR_V6_FLAG_NEG_ZERO_MASK;
     }
     uint16_t exp_u16 = (uint16_t)(int16_t)e_exp;
     flags |= ((uint32_t)exp_u16 << 16);
@@ -673,26 +663,538 @@ size_t scar_v6_encode_f32_to_buf(
     hdr.scales_offset = (uint32_t)scales_off;
     hdr.masks_offset = (uint32_t)masks_off;
     hdr.spikes_offset = (uint32_t)spikes_off;
-    hdr.payload_crc32 = scar_crc32_compute(work_dst + 64u, total_bytes - 64u, 0u);
+    hdr.payload_crc32 = scar_crc32_compute(dst + 64u, total_bytes - 64u, 0u);
     hdr.hdr_crc32 = scar_crc32_compute(&hdr, offsetof(ScarContainerHeaderV6, hdr_crc32), 0u);
+
+    memcpy(dst, &hdr, sizeof(hdr));
+    return total_bytes;
+}
+
+size_t scar_v6_encode_f32_to_buf(
+    const float* src,
+    size_t numel,
+    int codec_mode,
+    float max_rel_err,
+    uint8_t* dst,
+    size_t dst_cap
+) {
+    return scar_v6_encode_f32_with_arena(
+        src, numel, codec_mode, max_rel_err, dst, dst_cap, NULL
+    );
+}
+
+static inline uint32_t scar_v6_2d_v3_padded_cols(uint32_t rows, uint32_t cols) {
+    if (cols >= 16u && (cols & 63u) != 0u && cols <= 0x7FFFFFC0u) {
+        uint32_t pcols = (cols + 63u) & ~63u;
+        if ((uint64_t)rows * (uint64_t)pcols <= 0x7FFFFFFFULL) {
+            return pcols;
+        }
+    }
+    return 0u;
+}
+
+size_t scar_v6_max_encoded_2d_bytes(uint32_t rows, uint32_t cols, uint32_t max_scar_rank) {
+    if (rows == 0u || cols == 0u || max_scar_rank > 64u) {
+        return 0u;
+    }
+    uint64_t numel64 = (uint64_t)rows * (uint64_t)cols;
+    if (numel64 == 0ULL || numel64 > 0x7FFFFFFFULL) {
+        return 0u;
+    }
+    size_t numel = (size_t)numel64;
+    uint32_t padded_cols = scar_v6_2d_v3_padded_cols(rows, cols);
+    uint64_t n_blocks64 = (padded_cols > 0u)
+        ? ((uint64_t)rows * (uint64_t)(padded_cols >> 6))
+        : ((numel64 + 63ULL) >> 6);
+    if (n_blocks64 == 0ULL) n_blocks64 = 1ULL;
+
+    uint64_t col_deq_b = SCAR_ALIGN64_U64((uint64_t)cols * 4ULL);
+    uint64_t row_deq_b = SCAR_ALIGN64_U64((uint64_t)rows * 4ULL);
+    uint64_t gamma_b   = (max_scar_rank > 0u) ? SCAR_ALIGN64_U64((uint64_t)max_scar_rank * (uint64_t)sizeof(float)) : 0ULL;
+    uint64_t ta_b      = (max_scar_rank > 0u) ? SCAR_ALIGN64_U64(scar_op_ta_bytes(max_scar_rank, cols)) : 0ULL;
+    uint64_t tb_b      = (max_scar_rank > 0u) ? SCAR_ALIGN64_U64(scar_op_tb_bytes(rows, max_scar_rank)) : 0ULL;
+    uint64_t fixed_part = 128ULL
+        + col_deq_b + row_deq_b + gamma_b + ta_b + tb_b
+        + SCAR_ALIGN64_U64(n_blocks64 * 16ULL)
+        + SCAR_ALIGN64_U64(n_blocks64 * (uint64_t)sizeof(float))
+        + SCAR_ALIGN64_U64(n_blocks64 * 3ULL * (uint64_t)sizeof(uint64_t))
+        + 128ULL;
+    if (fixed_part > (uint64_t)UINT32_MAX || fixed_part > (uint64_t)SIZE_MAX - 63ULL) {
+        return 0u;
+    }
+    if (numel > (SIZE_MAX - (size_t)fixed_part - 63u) / sizeof(ScarSpikeExactV6)) {
+        return 0u;
+    }
+    return (size_t)fixed_part + SCAR_ALIGN64(numel * sizeof(ScarSpikeExactV6));
+}
+
+static int scar_v6_add_slab64(size_t* total_io, size_t bytes) {
+    if (bytes > SIZE_MAX - 63u) return -1;
+    size_t al = (bytes == 0u) ? 64u : SCAR_ALIGN64(bytes);
+    if (al > SIZE_MAX - *total_io) return -1;
+    *total_io += al;
+    return 0;
+}
+
+size_t scar_v6_2d_scratch_bytes(uint32_t rows, uint32_t cols, uint32_t max_scar_rank) {
+    if (rows == 0u || cols == 0u || max_scar_rank > 64u) {
+        return 0u;
+    }
+    uint64_t numel64 = (uint64_t)rows * (uint64_t)cols;
+    if (numel64 == 0ULL || numel64 > 0x7FFFFFFFULL) {
+        return 0u;
+    }
+    size_t numel = (size_t)numel64;
+    if ((size_t)cols > SIZE_MAX / sizeof(float) ||
+        (size_t)rows > SIZE_MAX / sizeof(float) ||
+        numel > SIZE_MAX / sizeof(ScarSpikeExactV6)) {
+        return 0u;
+    }
+    size_t fit_bytes = scar_fit_2d_bilateral_scratch_bytes(rows, cols, max_scar_rank);
+    if (fit_bytes == 0u) {
+        return 0u;
+    }
+    size_t total = 0u;
+    if (scar_v6_add_slab64(&total, (size_t)cols * sizeof(uint16_t))  != 0 || /* col_f16 */
+        scar_v6_add_slab64(&total, (size_t)cols * sizeof(int16_t))   != 0 || /* col_exp2 */
+        scar_v6_add_slab64(&total, (size_t)cols * sizeof(float))     != 0 || /* col_amax */
+        scar_v6_add_slab64(&total, (size_t)cols * sizeof(float))     != 0 || /* col_mq */
+        scar_v6_add_slab64(&total, (size_t)rows * sizeof(uint16_t))  != 0 || /* row_f16 */
+        scar_v6_add_slab64(&total, (size_t)rows * sizeof(int16_t))   != 0 || /* row_exp2 */
+        scar_v6_add_slab64(&total, (size_t)rows * sizeof(float))     != 0 || /* row_mq */
+        scar_v6_add_slab64(&total, (size_t)cols * sizeof(float))     != 0 || /* scar_row */
+        scar_v6_add_slab64(&total, numel * sizeof(float))            != 0 || /* residual_eq */
+        scar_v6_add_slab64(&total, numel * sizeof(ScarSpikeExactV6)) != 0) { /* spikes_tmp */
+        return 0u;
+    }
+    if (max_scar_rank > 0u) {
+        uint64_t ta_b = scar_op_ta_bytes(max_scar_rank, cols);
+        uint64_t tb_b = scar_op_tb_bytes(rows, max_scar_rank);
+#if SIZE_MAX < UINT64_MAX
+        if (ta_b > (uint64_t)SIZE_MAX || tb_b > (uint64_t)SIZE_MAX) {
+            return 0u;
+        }
+#endif
+        if (scar_v6_add_slab64(&total, (size_t)ta_b) != 0 ||
+            scar_v6_add_slab64(&total, (size_t)tb_b) != 0 ||
+            scar_v6_add_slab64(&total, (size_t)max_scar_rank * sizeof(float)) != 0) {
+            return 0u;
+        }
+    }
+    if (fit_bytes > SIZE_MAX - total) {
+        return 0u;
+    }
+    return total + fit_bytes;
+}
+
+size_t scar_v6_encode_2d_f32_with_arena(
+    const float* src,
+    uint32_t rows,
+    uint32_t cols,
+    int codec_mode,
+    uint32_t max_scar_rank,
+    float max_rel_err,
+    uint8_t* dst,
+    size_t dst_cap,
+    ScarScratchArena* arena
+) {
+    if (src == NULL || rows == 0u || cols == 0u || max_scar_rank > 64u ||
+        !scar_isfinite_f32(max_rel_err) || max_rel_err < 0.0f) {
+        return 0u;
+    }
+    if (max_rel_err == 0.0f) {
+        max_rel_err = 0.0f;
+    }
+    size_t worst = scar_v6_max_encoded_2d_bytes(rows, cols, max_scar_rank);
+    if (worst == 0u) {
+        return 0u;
+    }
+    if (dst == NULL) {
+        return worst;
+    }
+    if (dst_cap < 128u) {
+        return 0u;
+    }
+
+    scar_ensure_global_luts();
+
+    const size_t   numel = (size_t)((uint64_t)rows * (uint64_t)cols);
+    const int      use_e8 = (codec_mode != 0) ? 1 : 0;
+    const uint32_t padded_cols = scar_v6_2d_v3_padded_cols(rows, cols);
+    const uint32_t blocks_per_row = (padded_cols > 0u) ? (padded_cols >> 6) : 0u;
+    const size_t   num_blocks = (padded_cols > 0u)
+        ? ((size_t)rows * (size_t)blocks_per_row)
+        : ((numel + 63u) >> 6);
+    const size_t   code_bytes_per_blk = use_e8 ? 8u : 16u;
+
+    ScarScratchArena local_arena;
+    memset(&local_arena, 0, sizeof(local_arena));
+    ScarScratchArena* work_arena = arena;
+    if (work_arena == NULL) {
+        size_t req = scar_v6_2d_scratch_bytes(rows, cols, max_scar_rank);
+        if (req == 0u || scar_scratch_arena_init(&local_arena, req) != 0) {
+            return 0u;
+        }
+        work_arena = &local_arena;
+    }
+    const size_t arena_mark = scar_scratch_arena_mark(work_arena);
+
+    uint16_t* col_f16     = (uint16_t*)scar_scratch_arena_alloc64(work_arena, (size_t)cols * sizeof(uint16_t));
+    int16_t*  col_exp2    = (int16_t*)scar_scratch_arena_alloc64(work_arena, (size_t)cols * sizeof(int16_t));
+    float*    col_amax    = (float*)scar_scratch_arena_alloc64(work_arena, (size_t)cols * sizeof(float));
+    float*    col_mq      = (float*)scar_scratch_arena_alloc64(work_arena, (size_t)cols * sizeof(float));
+    uint16_t* row_f16     = (uint16_t*)scar_scratch_arena_alloc64(work_arena, (size_t)rows * sizeof(uint16_t));
+    int16_t*  row_exp2    = (int16_t*)scar_scratch_arena_alloc64(work_arena, (size_t)rows * sizeof(int16_t));
+    float*    row_mq      = (float*)scar_scratch_arena_alloc64(work_arena, (size_t)rows * sizeof(float));
+    float*    scar_row    = (float*)scar_scratch_arena_alloc64(work_arena, (size_t)cols * sizeof(float));
+    float*    residual_eq = (float*)scar_scratch_arena_alloc64(work_arena, numel * sizeof(float));
+    uint8_t*  ta_tmp      = (max_scar_rank > 0u) ? (uint8_t*)scar_scratch_arena_alloc64(work_arena, (size_t)scar_op_ta_bytes(max_scar_rank, cols)) : NULL;
+    uint8_t*  tb_tmp      = (max_scar_rank > 0u) ? (uint8_t*)scar_scratch_arena_alloc64(work_arena, (size_t)scar_op_tb_bytes(rows, max_scar_rank)) : NULL;
+    float*    gamma_ranks = (max_scar_rank > 0u) ? (float*)scar_scratch_arena_alloc64(work_arena, (size_t)max_scar_rank * sizeof(float)) : NULL;
+    ScarSpikeExactV6* spikes_tmp = (ScarSpikeExactV6*)scar_scratch_arena_alloc64(work_arena, numel * sizeof(ScarSpikeExactV6));
+
+    if (!col_f16 || !col_exp2 || !col_amax || !col_mq || !row_f16 || !row_exp2 || !row_mq ||
+        !scar_row || !residual_eq || !spikes_tmp ||
+        (max_scar_rank > 0u && (!ta_tmp || !tb_tmp || !gamma_ranks))) {
+        scar_scratch_arena_release(work_arena, arena_mark);
+        scar_scratch_arena_free(&local_arena);
+        return 0u;
+    }
+
+    uint32_t eff_rank = 0u;
+    if (scar_fit_2d_bilateral_scar_f32_with_arena(
+            src, rows, cols, max_scar_rank,
+            col_f16, col_exp2, col_amax,
+            row_f16, row_exp2,
+            ta_tmp, tb_tmp, gamma_ranks, &eff_rank, residual_eq, work_arena) != 0) {
+        scar_scratch_arena_release(work_arena, arena_mark);
+        scar_scratch_arena_free(&local_arena);
+        return 0u;
+    }
+    for (uint32_t c = 0u; c < cols; ++c) {
+        if (scar_decode_equilibration_2e_f16(col_f16[c], col_exp2[c], &col_mq[c], NULL, NULL) != 0) {
+            scar_scratch_arena_release(work_arena, arena_mark);
+            scar_scratch_arena_free(&local_arena);
+            return 0u;
+        }
+    }
+    for (uint32_t r = 0u; r < rows; ++r) {
+        if (scar_decode_equilibration_2e_f16(row_f16[r], row_exp2[r], &row_mq[r], NULL, NULL) != 0) {
+            scar_scratch_arena_release(work_arena, arena_mark);
+            scar_scratch_arena_free(&local_arena);
+            return 0u;
+        }
+    }
+
+    int any_nan = 0;
+    int any_neg_zero = 0;
+    for (size_t i = 0u; i < numel; ++i) {
+        uint32_t sb = scar_f32_to_bits(src[i]);
+        if ((sb & 0x7FFFFFFFu) > 0x7F800000u) {
+            any_nan = 1;
+        } else if (sb == 0x80000000u) {
+            any_neg_zero = 1;
+        }
+    }
+
+    size_t col_deq_raw   = (size_t)cols * 4u;
+    size_t col_deq_bytes = SCAR_ALIGN64(col_deq_raw);
+    size_t row_deq_raw   = (size_t)rows * 4u;
+    size_t row_deq_bytes = SCAR_ALIGN64(row_deq_raw);
+    size_t gamma_raw     = (eff_rank > 0u) ? ((size_t)eff_rank * sizeof(float)) : 0u;
+    size_t gamma_bytes   = (eff_rank > 0u) ? SCAR_ALIGN64(gamma_raw) : 0u;
+    size_t ta_raw        = (eff_rank > 0u) ? (size_t)scar_op_ta_bytes(eff_rank, cols) : 0u;
+    size_t tb_raw        = (eff_rank > 0u) ? (size_t)scar_op_tb_bytes(rows, eff_rank) : 0u;
+    size_t ta_bytes      = (eff_rank > 0u) ? SCAR_ALIGN64(ta_raw) : 0u;
+    size_t tb_bytes      = (eff_rank > 0u) ? SCAR_ALIGN64(tb_raw) : 0u;
+    size_t codes_bytes   = SCAR_ALIGN64(num_blocks * code_bytes_per_blk);
+    size_t scales_bytes  = SCAR_ALIGN64(num_blocks * sizeof(float));
+    size_t mask_planes   = 1u + (any_nan ? 1u : 0u) + (any_neg_zero ? 1u : 0u);
+    size_t masks_bytes   = SCAR_ALIGN64(num_blocks * mask_planes * sizeof(uint64_t));
+
+    size_t cursor      = 128u;
+    size_t col_deq_off = cursor; cursor += col_deq_bytes;
+    size_t row_deq_off = cursor; cursor += row_deq_bytes;
+    size_t gamma_off   = (eff_rank > 0u) ? cursor : 0u; cursor += gamma_bytes;
+    size_t ta_off      = (eff_rank > 0u) ? cursor : 0u; cursor += ta_bytes;
+    size_t tb_off      = (eff_rank > 0u) ? cursor : 0u; cursor += tb_bytes;
+    size_t codes_off   = cursor; cursor += codes_bytes;
+    size_t scales_off  = cursor; cursor += scales_bytes;
+    size_t masks_off   = cursor; cursor += masks_bytes;
+    size_t spikes_off  = cursor;
+    const uint64_t raw_total64 = 128ULL + SCAR_ALIGN64_U64((uint64_t)numel * (uint64_t)sizeof(float));
+    if ((uint64_t)spikes_off >= raw_total64) {
+        scar_scratch_arena_release(work_arena, arena_mark);
+        scar_scratch_arena_free(&local_arena);
+        return scar_v6_emit_raw_bypass_2d_v3(src, rows, cols, use_e8, max_rel_err, dst, dst_cap);
+    }
+    if (spikes_off > dst_cap || spikes_off > (size_t)UINT32_MAX) {
+        scar_scratch_arena_release(work_arena, arena_mark);
+        scar_scratch_arena_free(&local_arena);
+        return 0u;
+    }
+
+    const int unaligned_dst = (((uintptr_t)dst & 7u) != 0u) ? 1 : 0;
+    void* bounce_raw = NULL;
+    uint8_t* work_dst = dst;
+    size_t work_cap = dst_cap;
+    if (unaligned_dst) {
+        work_cap = (dst_cap < worst) ? dst_cap : worst;
+        if (posix_memalign(&bounce_raw, 64u, work_cap) != 0 || bounce_raw == NULL) {
+            scar_scratch_arena_release(work_arena, arena_mark);
+            scar_scratch_arena_free(&local_arena);
+            return 0u;
+        }
+        work_dst = (uint8_t*)bounce_raw;
+    }
+
+    memset(work_dst, 0, spikes_off);
+    memcpy(work_dst + col_deq_off, col_f16, (size_t)cols * sizeof(uint16_t));
+    memcpy(work_dst + col_deq_off + (size_t)cols * sizeof(uint16_t), col_exp2, (size_t)cols * sizeof(int16_t));
+    memcpy(work_dst + row_deq_off, row_f16, (size_t)rows * sizeof(uint16_t));
+    memcpy(work_dst + row_deq_off + (size_t)rows * sizeof(uint16_t), row_exp2, (size_t)rows * sizeof(int16_t));
+    if (eff_rank > 0u) {
+        memcpy(work_dst + gamma_off, gamma_ranks, gamma_raw);
+        memcpy(work_dst + ta_off, ta_tmp, ta_raw);
+        memcpy(work_dst + tb_off, tb_tmp, tb_raw);
+    }
+
+    uint8_t*  codes_ptr      = work_dst + codes_off;
+    float*    scales_ptr     = (float*)(void*)(work_dst + scales_off);
+    uint64_t* zero_masks     = (uint64_t*)(void*)(work_dst + masks_off);
+    uint64_t* nan_masks      = any_nan ? (zero_masks + num_blocks) : NULL;
+    uint64_t* neg_zero_masks = any_neg_zero ? (zero_masks + num_blocks * (any_nan ? 2u : 1u)) : NULL;
+
+    size_t   num_spikes = 0u;
+    uint32_t cached_row = UINT32_MAX;
+    memset(scar_row, 0, (size_t)cols * sizeof(float));
+
+    for (size_t blk = 0u; blk < num_blocks; ++blk) {
+        uint32_t blk_row = 0u;
+        uint32_t col0    = 0u;
+        size_t   base_idx = 0u;
+        size_t   valid_len = 0u;
+        if (padded_cols > 0u) {
+            blk_row = (uint32_t)(blk / (size_t)blocks_per_row);
+            uint32_t blk_cb = (uint32_t)(blk - (size_t)blk_row * (size_t)blocks_per_row);
+            col0 = blk_cb << 6;
+            base_idx = (size_t)blk_row * (size_t)cols + (size_t)col0;
+            valid_len = (size_t)(cols - col0);
+            if (valid_len > 64u) valid_len = 64u;
+        } else {
+            base_idx = blk << 6;
+            valid_len = numel - base_idx;
+            if (valid_len > 64u) valid_len = 64u;
+        }
+
+        float x_scaled[64];
+        memset(x_scaled, 0, sizeof(x_scaled));
+        uint64_t zm = 0ULL;
+        uint64_t nm = 0ULL;
+        uint64_t nzm = 0ULL;
+        int blk_nonzero = 0;
+
+        for (size_t i = 0u; i < valid_len; ++i) {
+            float orig = src[base_idx + i];
+            uint32_t obits = scar_f32_to_bits(orig);
+            uint32_t mag = obits & 0x7FFFFFFFu;
+            if (mag > 0x7F800000u) {
+                nm |= (1ULL << i);
+                x_scaled[i] = 0.0f;
+            } else if (mag == 0x7F800000u) {
+                x_scaled[i] = 0.0f;
+            } else if (mag == 0u) {
+                zm |= (1ULL << i);
+                if (obits == 0x80000000u) {
+                    nzm |= (1ULL << i);
+                }
+                x_scaled[i] = 0.0f;
+            } else {
+                float rv = residual_eq[base_idx + i];
+                x_scaled[i] = rv;
+                if (rv != 0.0f) blk_nonzero = 1;
+            }
+        }
+        for (size_t i = valid_len; i < 64u; ++i) {
+            zm |= (1ULL << i);
+        }
+        zero_masks[blk] = zm;
+        if (nan_masks != NULL) nan_masks[blk] = nm;
+        if (neg_zero_masks != NULL) neg_zero_masks[blk] = nzm;
+
+        float rec_scaled[64];
+        if (!blk_nonzero) {
+            scales_ptr[blk] = 0.0f;
+            memset(codes_ptr + blk * code_bytes_per_blk, 0, code_bytes_per_blk);
+            memset(rec_scaled, 0, sizeof(rec_scaled));
+        } else {
+            scar_quantize_block64_f32(
+                x_scaled, use_e8, 1,
+                codes_ptr + blk * code_bytes_per_blk,
+                &scales_ptr[blk], rec_scaled
+            );
+        }
+
+        /* Reconstruct 2D bilateral equilibrated + per-rank ternary scar + Zero-Bleed & emit spikes */
+        for (size_t i = 0u; i < valid_len; ++i) {
+            size_t flat_idx = base_idx + i;
+            uint32_t row = (padded_cols > 0u) ? blk_row : (uint32_t)(flat_idx / (size_t)cols);
+            uint32_t col = (padded_cols > 0u) ? (col0 + (uint32_t)i) : (uint32_t)(flat_idx - (size_t)row * (size_t)cols);
+            if (row != cached_row) {
+                scar_eval_2d_ternary_scar_row_ranks_f32(
+                    ta_tmp, tb_tmp, gamma_ranks, row, cols, eff_rank, scar_row
+                );
+                cached_row = row;
+            }
+            if ((nm >> i) & 1ULL) {
+                continue;
+            }
+            float orig = src[flat_idx];
+            uint32_t orig_bits = scar_f32_to_bits(orig);
+            uint32_t mag = orig_bits & 0x7FFFFFFFu;
+
+            float rec_val;
+            if ((zm >> i) & 1ULL) {
+                rec_val = ((nzm >> i) & 1ULL) ? scar_bits_to_f32(0x80000000u) : 0.0f;
+            } else {
+                double eq_val = (double)rec_scaled[i] + (double)scar_row[col];
+                double rd = ldexp(eq_val * (double)row_mq[row] * (double)col_mq[col],
+                                  (int)row_exp2[row] + (int)col_exp2[col]);
+                if (rd > (double)FLT_MAX) rd = (double)FLT_MAX;
+                else if (rd < -(double)FLT_MAX) rd = -(double)FLT_MAX;
+                rec_val = (float)rd;
+            }
+
+            int need_spike = 0;
+            if (mag == 0x7F800000u) {
+                need_spike = 1;
+            } else if (max_rel_err <= 0.0f) {
+                if (scar_f32_to_bits(rec_val) != orig_bits) {
+                    need_spike = 1;
+                }
+            } else {
+                double err = fabs((double)rec_val - (double)orig);
+                double col_ref = (col_amax[col] > 0.0f) ? (double)col_amax[col] : 1.0;
+                double elem_ref = col_ref;
+                if (row_f16[row] != 0x3C00u || row_exp2[row] != 0) {
+                    double local_ref = ldexp((double)row_mq[row] * (double)col_mq[col],
+                                             (int)row_exp2[row] + (int)col_exp2[col]);
+                    double loc = fmax(fabs((double)orig), local_ref);
+                    if (loc > 0.0 && loc < elem_ref) {
+                        elem_ref = loc;
+                    }
+                }
+                if (err > (double)max_rel_err * elem_ref) {
+                    need_spike = 1;
+                }
+            }
+            if (need_spike) {
+                spikes_tmp[num_spikes].idx = (uint32_t)flat_idx;
+                spikes_tmp[num_spikes].exact_bits = orig_bits;
+                ++num_spikes;
+            }
+        }
+    }
+
+    size_t spikes_bytes = SCAR_ALIGN64(num_spikes * sizeof(ScarSpikeExactV6));
+    size_t total_bytes  = spikes_off + spikes_bytes;
+    if ((uint64_t)total_bytes >= raw_total64) {
+        free(bounce_raw);
+        scar_scratch_arena_release(work_arena, arena_mark);
+        scar_scratch_arena_free(&local_arena);
+        return scar_v6_emit_raw_bypass_2d_v3(src, rows, cols, use_e8, max_rel_err, dst, dst_cap);
+    }
+    if (total_bytes > work_cap) {
+        free(bounce_raw);
+        scar_scratch_arena_release(work_arena, arena_mark);
+        scar_scratch_arena_free(&local_arena);
+        return 0u;
+    }
+
+    memset(work_dst + spikes_off, 0, spikes_bytes);
+    if (num_spikes > 0u) {
+        memcpy(work_dst + spikes_off, spikes_tmp, num_spikes * sizeof(ScarSpikeExactV6));
+    }
+
+    ScarV6Scar2DHeader h2d;
+    memset(&h2d, 0, sizeof(h2d));
+    memcpy(h2d.magic2d, "SC2DSCAR", 8u);
+    h2d.version2d  = 3u;
+    h2d.rows       = rows;
+    h2d.cols       = cols;
+    h2d.scar_rank  = eff_rank;
+    h2d.gamma_scar = (eff_rank > 0u) ? gamma_ranks[0] : 0.0f;
+    h2d.deq_offset = (uint32_t)col_deq_off;
+    h2d.ta_offset  = (uint32_t)ta_off;
+    h2d.tb_offset  = (uint32_t)tb_off;
+    h2d.reserved[SCAR_V6_2D_V3_ROW_DEQ_IDX]     = (uint32_t)row_deq_off;
+    h2d.reserved[SCAR_V6_2D_V3_GAMMA_OFF_IDX]   = (uint32_t)gamma_off;
+    h2d.reserved[SCAR_V6_2D_V3_PADDED_COLS_IDX] = padded_cols;
+    memcpy(work_dst + 64u, &h2d, sizeof(h2d));
+
+    uint32_t flags = SCAR_V6_FLAG_ZERO_MASK | SCAR_V6_FLAG_F32_SPIKE | SCAR_V6_FLAG_HAS_EXP2E | SCAR_V6_FLAG_2D_SCAR;
+    if (any_nan) {
+        flags |= SCAR_V6_FLAG_NAN_MASK;
+    }
+    if (any_neg_zero) {
+        flags |= SCAR_V6_FLAG_NEG_ZERO_MASK;
+    }
+
+    ScarContainerHeaderV6 hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, "SCARv6\0\0", 8u);
+    hdr.version         = 6u;
+    hdr.codec_mode      = (uint32_t)use_e8;
+    hdr.num_blocks      = (uint32_t)num_blocks;
+    hdr.orig_numel      = (uint32_t)numel;
+    hdr.num_spikes      = (uint32_t)num_spikes;
+    hdr.flags           = flags;
+    hdr.global_scale_2e = 1.0f;
+    hdr.codes_offset    = (uint32_t)codes_off;
+    hdr.max_rel_err     = max_rel_err;
+    hdr.scales_offset   = (uint32_t)scales_off;
+    hdr.masks_offset    = (uint32_t)masks_off;
+    hdr.spikes_offset   = (uint32_t)spikes_off;
+    hdr.payload_crc32   = scar_crc32_compute(work_dst + 64u, total_bytes - 64u, 0u);
+    hdr.hdr_crc32       = scar_crc32_compute(&hdr, offsetof(ScarContainerHeaderV6, hdr_crc32), 0u);
 
     memcpy(work_dst, &hdr, sizeof(hdr));
     if (unaligned_dst) {
         memcpy(dst, work_dst, total_bytes);
         free(bounce_raw);
     }
+
+    scar_scratch_arena_release(work_arena, arena_mark);
+    scar_scratch_arena_free(&local_arena);
     return total_bytes;
 }
 
-size_t scar_v6_decode_f32_from_buf(
+size_t scar_v6_encode_2d_f32_to_buf(
+    const float* src,
+    uint32_t rows,
+    uint32_t cols,
+    int codec_mode,
+    uint32_t max_scar_rank,
+    float max_rel_err,
+    uint8_t* dst,
+    size_t dst_cap
+) {
+    return scar_v6_encode_2d_f32_with_arena(
+        src, rows, cols, codec_mode, max_scar_rank, max_rel_err, dst, dst_cap, NULL
+    );
+}
+
+size_t scar_v6_decode_f32_with_arena(
     const uint8_t* src,
     size_t src_len,
     float* dst,
-    size_t dst_numel_cap
+    size_t dst_numel_cap,
+    ScarScratchArena* arena
 ) {
     if (src == NULL || src_len < 64u) {
         return 0;
     }
+    /* Law 1 Step 1: magic/version -> hdr_crc32 -> flags & codec_mode */
     ScarContainerHeaderV6 hdr;
     memcpy(&hdr, src, sizeof(hdr));
     if (memcmp(hdr.magic, "SCARv6\0\0", 8u) != 0 || hdr.version != 6u) {
@@ -702,47 +1204,351 @@ size_t scar_v6_decode_f32_from_buf(
     if (calc_hdr_crc != hdr.hdr_crc32) {
         return 0;
     }
-    uint32_t calc_pay_crc = scar_crc32_compute(src + 64u, src_len - 64u, 0u);
-    if (calc_pay_crc != hdr.payload_crc32) {
+    if ((hdr.flags & 0xFF80u) != 0u || hdr.codec_mode > 1u) {
         return 0;
     }
 
+    const int is_2d = ((hdr.flags & SCAR_V6_FLAG_2D_SCAR) != 0u) ? 1 : 0;
+    const int is_raw_bypass = ((hdr.flags & SCAR_V6_FLAG_RAW_BYPASS) != 0u) ? 1 : 0;
+    const size_t min_off = is_2d ? 128u : 64u;
+    ScarV6Scar2DHeader h2d;
+    memset(&h2d, 0, sizeof(h2d));
+    size_t deq_bytes = 0u, row_deq_bytes = 0u, gamma_bytes = 0u, ta_bytes = 0u, tb_bytes = 0u;
+    uint32_t row_deq_off = 0u, gamma_off = 0u, padded_cols = 0u, blocks_per_row = 0u;
+    int is_v3 = 0;
+
+    if (is_2d) {
+        if (src_len < 128u || (hdr.flags >> 16) != 0u || hdr.global_scale_2e != 1.0f) {
+            return 0;
+        }
+        memcpy(&h2d, src + 64u, sizeof(h2d));
+        if (memcmp(h2d.magic2d, "SC2DSCAR", 8u) != 0) {
+            return 0;
+        }
+        /* Universal dispatch: version2d == 2u is canonically owned by scar_scientific_2d.c */
+        if (h2d.version2d == 2u) {
+            return scar_sci2d_decode_from_buf(src, src_len, arena, dst, dst_numel_cap, NULL, NULL);
+        }
+        if (h2d.version2d != 1u && h2d.version2d != 3u) {
+            return 0;
+        }
+        is_v3 = (h2d.version2d == 3u) ? 1 : 0;
+    }
+
+    if (hdr.orig_numel == 0u || hdr.orig_numel > 0x7FFFFFFFu ||
+        !scar_isfinite_f32(hdr.max_rel_err) || hdr.max_rel_err < 0.0f ||
+        !scar_isfinite_f32(hdr.global_scale_2e)) {
+        return 0;
+    }
     size_t numel = (size_t)hdr.orig_numel;
     size_t num_blocks = (size_t)hdr.num_blocks;
-    if (numel == 0 || ((numel + 63u) >> 6) != num_blocks ||
-        !scar_isfinite_f32(hdr.max_rel_err) || !scar_isfinite_f32(hdr.global_scale_2e)) {
-        return 0;
+
+    if (is_raw_bypass) {
+        if (hdr.global_scale_2e != 1.0f || hdr.num_spikes != 0u ||
+            hdr.scales_offset != 0u || hdr.masks_offset != 0u || hdr.spikes_offset != 0u ||
+            (((uint64_t)numel + 63ULL) >> 6) != (uint64_t)hdr.num_blocks) {
+            return 0;
+        }
+        if (!is_2d) {
+            if (hdr.flags != SCAR_V6_FLAG_RAW_BYPASS || hdr.codes_offset != 64u) {
+                return 0;
+            }
+        } else {
+            if (!is_v3 ||
+                hdr.flags != (SCAR_V6_FLAG_2D_SCAR | SCAR_V6_FLAG_RAW_BYPASS) ||
+                hdr.codes_offset != 128u ||
+                h2d.rows == 0u || h2d.cols == 0u ||
+                (uint64_t)h2d.rows * (uint64_t)h2d.cols != (uint64_t)numel ||
+                h2d.scar_rank != 0u || h2d.gamma_scar != 0.0f ||
+                h2d.deq_offset != 0u || h2d.ta_offset != 0u || h2d.tb_offset != 0u) {
+                return 0;
+            }
+            for (int ri = 0; ri < 6; ++ri) {
+                if (h2d.reserved[ri] != 0u) {
+                    return 0;
+                }
+            }
+        }
+        uint64_t raw_bytes64 = (uint64_t)numel * (uint64_t)sizeof(float);
+        uint64_t raw_aligned64 = SCAR_ALIGN64_U64(raw_bytes64);
+        if (src_len < min_off || raw_aligned64 != (uint64_t)(src_len - min_off)) {
+            return 0;
+        }
+        uint32_t calc_pay_crc = scar_crc32_compute(src + 64u, src_len - 64u, 0u);
+        if (calc_pay_crc != hdr.payload_crc32) {
+            return 0;
+        }
+        if (dst == NULL) {
+            return numel;
+        }
+        if (dst_numel_cap < numel) {
+            return 0;
+        }
+        memcpy(dst, src + min_off, (size_t)raw_bytes64);
+        return numel;
+    }
+
+    if (!is_2d) {
+        if ((((uint64_t)hdr.orig_numel + 63ULL) >> 6) != (uint64_t)hdr.num_blocks) {
+            return 0;
+        }
+    }
+
+    /* Law 1 Step 2: 2D v1 / v3 header & alignment / bounds without overflow */
+    if (is_2d) {
+        if (h2d.rows == 0u || h2d.cols == 0u ||
+            (uint64_t)h2d.rows * (uint64_t)h2d.cols != (uint64_t)numel ||
+            h2d.scar_rank > 64u ||
+            !scar_isfinite_f32(h2d.gamma_scar) || h2d.gamma_scar < 0.0f) {
+            return 0;
+        }
+        if (!is_v3) {
+            for (int ri = 0; ri < 6; ++ri) {
+                if (h2d.reserved[ri] != 0u) {
+                    return 0;
+                }
+            }
+            if ((((uint64_t)numel + 63ULL) >> 6) != (uint64_t)hdr.num_blocks) {
+                return 0;
+            }
+        } else {
+            for (int ri = 3; ri < 6; ++ri) {
+                if (h2d.reserved[ri] != 0u) {
+                    return 0;
+                }
+            }
+            row_deq_off = h2d.reserved[SCAR_V6_2D_V3_ROW_DEQ_IDX];
+            gamma_off   = h2d.reserved[SCAR_V6_2D_V3_GAMMA_OFF_IDX];
+            padded_cols = h2d.reserved[SCAR_V6_2D_V3_PADDED_COLS_IDX];
+            if (padded_cols == 0u) {
+                if ((((uint64_t)numel + 63ULL) >> 6) != (uint64_t)hdr.num_blocks) {
+                    return 0;
+                }
+            } else {
+                if (h2d.cols < 16u || (h2d.cols & 63u) == 0u || h2d.cols > 0x7FFFFFC0u ||
+                    padded_cols != ((h2d.cols + 63u) & ~63u) ||
+                    (uint64_t)h2d.rows * (uint64_t)padded_cols > 0x7FFFFFFFULL) {
+                    return 0;
+                }
+                blocks_per_row = padded_cols >> 6;
+                if ((uint64_t)h2d.rows * (uint64_t)blocks_per_row != (uint64_t)hdr.num_blocks) {
+                    return 0;
+                }
+            }
+            uint64_t rdeq64 = (uint64_t)h2d.rows * 4ULL;
+            if (rdeq64 == 0ULL || rdeq64 > (uint64_t)src_len) {
+                return 0;
+            }
+            row_deq_bytes = (size_t)rdeq64;
+            if ((size_t)row_deq_off < 128u || (row_deq_off & 63u) != 0u ||
+                (size_t)row_deq_off > src_len || row_deq_bytes > src_len - (size_t)row_deq_off) {
+                return 0;
+            }
+            if (h2d.scar_rank == 0u) {
+                if (gamma_off != 0u) {
+                    return 0;
+                }
+            } else {
+                uint64_t g64 = (uint64_t)h2d.scar_rank * (uint64_t)sizeof(float);
+                if (g64 == 0ULL || g64 > (uint64_t)src_len) {
+                    return 0;
+                }
+                gamma_bytes = (size_t)g64;
+                if ((size_t)gamma_off < 128u || (gamma_off & 63u) != 0u ||
+                    (size_t)gamma_off > src_len || gamma_bytes > src_len - (size_t)gamma_off) {
+                    return 0;
+                }
+            }
+        }
+        uint64_t deq64 = (uint64_t)h2d.cols * 4ULL;
+        if (deq64 == 0ULL || deq64 > (uint64_t)src_len) {
+            return 0;
+        }
+        deq_bytes = (size_t)deq64;
+        if ((size_t)h2d.deq_offset < 128u || (h2d.deq_offset & 63u) != 0u ||
+            (size_t)h2d.deq_offset > src_len || deq_bytes > src_len - (size_t)h2d.deq_offset) {
+            return 0;
+        }
+        if (h2d.scar_rank == 0u) {
+            if (h2d.ta_offset != 0u || h2d.tb_offset != 0u || h2d.gamma_scar != 0.0f) {
+                return 0;
+            }
+        } else {
+            uint64_t ta64 = scar_op_ta_bytes(h2d.scar_rank, h2d.cols);
+            uint64_t tb64 = scar_op_tb_bytes(h2d.rows, h2d.scar_rank);
+            if (ta64 == 0ULL || tb64 == 0ULL || ta64 > (uint64_t)src_len || tb64 > (uint64_t)src_len) {
+                return 0;
+            }
+            ta_bytes = (size_t)ta64;
+            tb_bytes = (size_t)tb64;
+            if ((size_t)h2d.ta_offset < 128u || (h2d.ta_offset & 63u) != 0u ||
+                (size_t)h2d.ta_offset > src_len || ta_bytes > src_len - (size_t)h2d.ta_offset ||
+                (size_t)h2d.tb_offset < 128u || (h2d.tb_offset & 63u) != 0u ||
+                (size_t)h2d.tb_offset > src_len || tb_bytes > src_len - (size_t)h2d.tb_offset) {
+                return 0;
+            }
+        }
     }
 
     int use_e8 = (hdr.codec_mode != 0u) ? 1 : 0;
     size_t code_bytes = num_blocks * (use_e8 ? 8u : 16u);
     size_t scale_bytes = num_blocks * sizeof(float);
     int has_nan = (hdr.flags & SCAR_V6_FLAG_NAN_MASK) != 0u;
-    size_t mask_bytes = num_blocks * (has_nan ? 2u : 1u) * sizeof(uint64_t);
+    int has_neg_zero = (hdr.flags & SCAR_V6_FLAG_NEG_ZERO_MASK) != 0u;
+    size_t mask_planes = 1u + (has_nan ? 1u : 0u) + (has_neg_zero ? 1u : 0u);
+    size_t mask_bytes = num_blocks * mask_planes * sizeof(uint64_t);
+    if ((uint64_t)hdr.num_spikes > (uint64_t)(SIZE_MAX / sizeof(ScarSpikeExactV6))) {
+        return 0;
+    }
     size_t spike_bytes = (size_t)hdr.num_spikes * sizeof(ScarSpikeExactV6);
 
-    if ((size_t)hdr.codes_offset < 64u || (size_t)hdr.codes_offset > src_len || code_bytes > src_len - (size_t)hdr.codes_offset ||
-        (size_t)hdr.scales_offset < 64u || (size_t)hdr.scales_offset > src_len || scale_bytes > src_len - (size_t)hdr.scales_offset ||
-        (size_t)hdr.masks_offset < 64u || (size_t)hdr.masks_offset > src_len || mask_bytes > src_len - (size_t)hdr.masks_offset ||
-        (size_t)hdr.spikes_offset < 64u || (size_t)hdr.spikes_offset > src_len || spike_bytes > src_len - (size_t)hdr.spikes_offset ||
+    if ((size_t)hdr.codes_offset < min_off || (size_t)hdr.codes_offset > src_len || code_bytes > src_len - (size_t)hdr.codes_offset ||
+        (size_t)hdr.scales_offset < min_off || (size_t)hdr.scales_offset > src_len || scale_bytes > src_len - (size_t)hdr.scales_offset ||
+        (size_t)hdr.masks_offset < min_off || (size_t)hdr.masks_offset > src_len || mask_bytes > src_len - (size_t)hdr.masks_offset ||
+        (size_t)hdr.spikes_offset < min_off || (size_t)hdr.spikes_offset > src_len || spike_bytes > src_len - (size_t)hdr.spikes_offset ||
         (hdr.scales_offset & 3u) != 0u || (hdr.masks_offset & 7u) != 0u || (hdr.spikes_offset & 3u) != 0u) {
         return 0;
     }
+    if (is_2d &&
+        ((hdr.codes_offset & 63u) != 0u || (hdr.scales_offset & 63u) != 0u ||
+         (hdr.masks_offset & 63u) != 0u || (hdr.spikes_offset & 63u) != 0u)) {
+        return 0;
+    }
+
+    /* Law 1 Step 3: global disjointness across all header & payload spans (up to 11 spans in v3) */
     {
-        ScarSpan64 v6_spans[5];
-        v6_spans[0].lo = 0ULL;                       v6_spans[0].hi = 64ULL;
-        v6_spans[1].lo = (uint64_t)hdr.codes_offset;  v6_spans[1].hi = (uint64_t)hdr.codes_offset + (uint64_t)code_bytes;
-        v6_spans[2].lo = (uint64_t)hdr.scales_offset; v6_spans[2].hi = (uint64_t)hdr.scales_offset + (uint64_t)scale_bytes;
-        v6_spans[3].lo = (uint64_t)hdr.masks_offset;  v6_spans[3].hi = (uint64_t)hdr.masks_offset + (uint64_t)mask_bytes;
-        v6_spans[4].lo = (uint64_t)hdr.spikes_offset; v6_spans[4].hi = (uint64_t)hdr.spikes_offset + (uint64_t)spike_bytes;
-        if (!scar_spans64_verify_disjoint(v6_spans, 5u)) {
+        ScarSpan64 v6_spans[11];
+        size_t n_sp = 0u;
+        v6_spans[n_sp].lo = 0ULL;                       v6_spans[n_sp].hi = 64ULL; ++n_sp;
+        if (is_2d) {
+            v6_spans[n_sp].lo = 64ULL;                  v6_spans[n_sp].hi = 128ULL; ++n_sp;
+            v6_spans[n_sp].lo = (uint64_t)h2d.deq_offset; v6_spans[n_sp].hi = (uint64_t)h2d.deq_offset + (uint64_t)deq_bytes; ++n_sp;
+            if (is_v3) {
+                v6_spans[n_sp].lo = (uint64_t)row_deq_off; v6_spans[n_sp].hi = (uint64_t)row_deq_off + (uint64_t)row_deq_bytes; ++n_sp;
+            }
+            if (h2d.scar_rank > 0u) {
+                if (is_v3) {
+                    v6_spans[n_sp].lo = (uint64_t)gamma_off; v6_spans[n_sp].hi = (uint64_t)gamma_off + (uint64_t)gamma_bytes; ++n_sp;
+                }
+                v6_spans[n_sp].lo = (uint64_t)h2d.ta_offset; v6_spans[n_sp].hi = (uint64_t)h2d.ta_offset + (uint64_t)ta_bytes; ++n_sp;
+                v6_spans[n_sp].lo = (uint64_t)h2d.tb_offset; v6_spans[n_sp].hi = (uint64_t)h2d.tb_offset + (uint64_t)tb_bytes; ++n_sp;
+            }
+        }
+        v6_spans[n_sp].lo = (uint64_t)hdr.codes_offset;  v6_spans[n_sp].hi = (uint64_t)hdr.codes_offset + (uint64_t)code_bytes; ++n_sp;
+        v6_spans[n_sp].lo = (uint64_t)hdr.scales_offset; v6_spans[n_sp].hi = (uint64_t)hdr.scales_offset + (uint64_t)scale_bytes; ++n_sp;
+        v6_spans[n_sp].lo = (uint64_t)hdr.masks_offset;  v6_spans[n_sp].hi = (uint64_t)hdr.masks_offset + (uint64_t)mask_bytes; ++n_sp;
+        v6_spans[n_sp].lo = (uint64_t)hdr.spikes_offset; v6_spans[n_sp].hi = (uint64_t)hdr.spikes_offset + (uint64_t)spike_bytes; ++n_sp;
+        if (!scar_spans64_verify_disjoint(v6_spans, n_sp)) {
             return 0;
         }
     }
-    for (size_t blk = 0; blk < num_blocks; ++blk) {
+
+    /* Law 1 Step 4: payload_crc32 strictly after structural & disjointness checks */
+    uint32_t calc_pay_crc = scar_crc32_compute(src + 64u, src_len - 64u, 0u);
+    if (calc_pay_crc != hdr.payload_crc32) {
+        return 0;
+    }
+
+    /* Law 1 Step 5: payload numeric & 2-bit integrity (UBSan-safe memcpy reads before dst==NULL return) */
+    for (size_t blk = 0u; blk < num_blocks; ++blk) {
         float sc_chk = 0.0f;
         memcpy(&sc_chk, src + (size_t)hdr.scales_offset + blk * sizeof(float), sizeof(float));
         if (!scar_isfinite_f32(sc_chk)) {
+            return 0;
+        }
+        if (has_neg_zero) {
+            uint64_t zm_chk = 0ULL, nzm_chk = 0ULL;
+            size_t nzm_plane = has_nan ? 2u : 1u;
+            memcpy(&zm_chk,  src + (size_t)hdr.masks_offset + blk * sizeof(uint64_t), sizeof(uint64_t));
+            memcpy(&nzm_chk, src + (size_t)hdr.masks_offset + (nzm_plane * num_blocks + blk) * sizeof(uint64_t), sizeof(uint64_t));
+            if ((nzm_chk & ~zm_chk) != 0ULL) {
+                return 0;
+            }
+        }
+    }
+    if (is_v3 && padded_cols > 0u) {
+        uint32_t valid_in_last = h2d.cols - (blocks_per_row - 1u) * 64u;
+        uint64_t pad_mask = ~((1ULL << valid_in_last) - 1ULL);
+        size_t nzm_plane = has_nan ? 2u : 1u;
+        for (uint32_t r = 0u; r < h2d.rows; ++r) {
+            size_t last_blk = (size_t)r * (size_t)blocks_per_row + (size_t)(blocks_per_row - 1u);
+            uint64_t zm_chk = 0ULL;
+            memcpy(&zm_chk, src + (size_t)hdr.masks_offset + last_blk * sizeof(uint64_t), sizeof(uint64_t));
+            if ((zm_chk & pad_mask) != pad_mask) {
+                return 0;
+            }
+            if (has_nan) {
+                uint64_t nm_chk = 0ULL;
+                memcpy(&nm_chk, src + (size_t)hdr.masks_offset + (num_blocks + last_blk) * sizeof(uint64_t), sizeof(uint64_t));
+                if ((nm_chk & pad_mask) != 0ULL) {
+                    return 0;
+                }
+            }
+            if (has_neg_zero) {
+                uint64_t nzm_chk = 0ULL;
+                memcpy(&nzm_chk, src + (size_t)hdr.masks_offset + (nzm_plane * num_blocks + last_blk) * sizeof(uint64_t), sizeof(uint64_t));
+                if ((nzm_chk & pad_mask) != 0ULL) {
+                    return 0;
+                }
+            }
+        }
+    }
+
+    float gamma_ranks_buf[64];
+    memset(gamma_ranks_buf, 0, sizeof(gamma_ranks_buf));
+    int any_hi_gamma = 0;
+    if (is_2d) {
+        const uint8_t* deq_f16_raw  = src + (size_t)h2d.deq_offset;
+        const uint8_t* col_exp2_raw = deq_f16_raw + (size_t)h2d.cols * sizeof(uint16_t);
+        for (uint32_t c = 0u; c < h2d.cols; ++c) {
+            uint16_t mf16 = 0u;
+            int16_t  cexp = 0;
+            memcpy(&mf16, deq_f16_raw  + (size_t)c * sizeof(uint16_t), sizeof(uint16_t));
+            memcpy(&cexp, col_exp2_raw + (size_t)c * sizeof(int16_t),  sizeof(int16_t));
+            if (scar_decode_equilibration_2e_f16(mf16, cexp, NULL, NULL, NULL) != 0) {
+                return 0;
+            }
+        }
+        if (is_v3) {
+            const uint8_t* rdeq_f16_raw = src + (size_t)row_deq_off;
+            const uint8_t* row_exp2_raw = rdeq_f16_raw + (size_t)h2d.rows * sizeof(uint16_t);
+            for (uint32_t r = 0u; r < h2d.rows; ++r) {
+                uint16_t rf16 = 0u;
+                int16_t  rexp = 0;
+                memcpy(&rf16, rdeq_f16_raw + (size_t)r * sizeof(uint16_t), sizeof(uint16_t));
+                memcpy(&rexp, row_exp2_raw + (size_t)r * sizeof(int16_t),  sizeof(int16_t));
+                if (scar_decode_equilibration_2e_f16(rf16, rexp, NULL, NULL, NULL) != 0) {
+                    return 0;
+                }
+            }
+            if (h2d.scar_rank > 0u) {
+                for (uint32_t k = 0u; k < h2d.scar_rank; ++k) {
+                    float gk = 0.0f;
+                    memcpy(&gk, src + (size_t)gamma_off + (size_t)k * sizeof(float), sizeof(float));
+                    if (!scar_isfinite_f32(gk) || !(gk > 0.0f)) {
+                        return 0;
+                    }
+                    gamma_ranks_buf[k] = gk;
+                    if (gk > 1.0e36f) {
+                        any_hi_gamma = 1;
+                    }
+                }
+                if (scar_f32_to_bits(h2d.gamma_scar) != scar_f32_to_bits(gamma_ranks_buf[0])) {
+                    return 0;
+                }
+            }
+        }
+        if (h2d.scar_rank > 0u) {
+            if (scar_ternary_matrix_validate_2bit(src + (size_t)h2d.ta_offset, h2d.scar_rank, h2d.cols) != 0 ||
+                scar_ternary_matrix_validate_2bit(src + (size_t)h2d.tb_offset, h2d.rows, h2d.scar_rank) != 0) {
+                return 0;
+            }
+        }
+    }
+    for (uint32_t s = 0u; s < hdr.num_spikes; ++s) {
+        ScarSpikeExactV6 sp_chk;
+        memcpy(&sp_chk, src + (size_t)hdr.spikes_offset + (size_t)s * sizeof(ScarSpikeExactV6), sizeof(sp_chk));
+        if ((size_t)sp_chk.idx >= numel) {
             return 0;
         }
     }
@@ -769,11 +1575,97 @@ size_t scar_v6_decode_f32_from_buf(
     const float* scales_ptr = (const float*)(const void*)(work_src + hdr.scales_offset);
     const uint64_t* zero_masks = (const uint64_t*)(const void*)(work_src + hdr.masks_offset);
     const uint64_t* nan_masks = has_nan ? (zero_masks + num_blocks) : NULL;
+    const uint64_t* neg_zero_masks = has_neg_zero ? (zero_masks + num_blocks * (has_nan ? 2u : 1u)) : NULL;
     const ScarSpikeExactV6* spikes = (const ScarSpikeExactV6*)(const void*)(work_src + hdr.spikes_offset);
+
+    float*   col_mq       = NULL;
+    int16_t* col_exp2     = NULL;
+    float*   row_mq       = NULL;
+    int16_t* row_exp2     = NULL;
+    float*   scar_row     = NULL;
+    double*  scar_row_f64 = NULL;
+    const uint8_t* ta_ptr = NULL;
+    const uint8_t* tb_ptr = NULL;
+    uint32_t cached_row = UINT32_MAX;
+
+    ScarScratchArena local_arena;
+    memset(&local_arena, 0, sizeof(local_arena));
+    ScarScratchArena* work_arena = NULL;
+    size_t arena_mark = 0u;
+
+    if (is_2d) {
+        size_t dec_req = 0u;
+        size_t scar_slab = (is_v3 && any_hi_gamma) ? ((size_t)h2d.cols * sizeof(double)) : ((size_t)h2d.cols * sizeof(float));
+        if ((size_t)h2d.cols > SIZE_MAX / sizeof(double) ||
+            (size_t)h2d.rows > SIZE_MAX / sizeof(float) ||
+            scar_v6_add_slab64(&dec_req, (size_t)h2d.cols * sizeof(float))   != 0 ||
+            scar_v6_add_slab64(&dec_req, (size_t)h2d.cols * sizeof(int16_t)) != 0 ||
+            scar_v6_add_slab64(&dec_req, scar_slab)                          != 0 ||
+            (is_v3 && (scar_v6_add_slab64(&dec_req, (size_t)h2d.rows * sizeof(float))   != 0 ||
+                       scar_v6_add_slab64(&dec_req, (size_t)h2d.rows * sizeof(int16_t)) != 0))) {
+            free(aligned_bounce);
+            return 0;
+        }
+        work_arena = arena;
+        if (work_arena == NULL) {
+            if (scar_scratch_arena_init(&local_arena, dec_req) != 0) {
+                free(aligned_bounce);
+                return 0;
+            }
+            work_arena = &local_arena;
+        }
+        arena_mark = scar_scratch_arena_mark(work_arena);
+
+        col_mq   = (float*)scar_scratch_arena_alloc64(work_arena, (size_t)h2d.cols * sizeof(float));
+        col_exp2 = (int16_t*)scar_scratch_arena_alloc64(work_arena, (size_t)h2d.cols * sizeof(int16_t));
+        if (is_v3 && any_hi_gamma) {
+            scar_row_f64 = (double*)scar_scratch_arena_calloc64(work_arena, (size_t)h2d.cols, sizeof(double));
+        } else {
+            scar_row = (float*)scar_scratch_arena_calloc64(work_arena, (size_t)h2d.cols, sizeof(float));
+        }
+        if (is_v3) {
+            row_mq   = (float*)scar_scratch_arena_alloc64(work_arena, (size_t)h2d.rows * sizeof(float));
+            row_exp2 = (int16_t*)scar_scratch_arena_alloc64(work_arena, (size_t)h2d.rows * sizeof(int16_t));
+        }
+        if (!col_mq || !col_exp2 ||
+            ((is_v3 && any_hi_gamma) ? (scar_row_f64 == NULL) : (scar_row == NULL)) ||
+            (is_v3 && (!row_mq || !row_exp2))) {
+            scar_scratch_arena_release(work_arena, arena_mark);
+            scar_scratch_arena_free(&local_arena);
+            free(aligned_bounce);
+            return 0;
+        }
+        const uint8_t* deq_f16_raw  = work_src + (size_t)h2d.deq_offset;
+        const uint8_t* col_exp2_raw = deq_f16_raw + (size_t)h2d.cols * sizeof(uint16_t);
+        for (uint32_t c = 0u; c < h2d.cols; ++c) {
+            uint16_t mf16 = 0u;
+            int16_t  cexp = 0;
+            memcpy(&mf16, deq_f16_raw  + (size_t)c * sizeof(uint16_t), sizeof(uint16_t));
+            memcpy(&cexp, col_exp2_raw + (size_t)c * sizeof(int16_t),  sizeof(int16_t));
+            (void)scar_decode_equilibration_2e_f16(mf16, cexp, &col_mq[c], NULL, NULL);
+            col_exp2[c] = cexp;
+        }
+        if (is_v3) {
+            const uint8_t* rdeq_f16_raw = work_src + (size_t)row_deq_off;
+            const uint8_t* row_exp2_raw = rdeq_f16_raw + (size_t)h2d.rows * sizeof(uint16_t);
+            for (uint32_t r = 0u; r < h2d.rows; ++r) {
+                uint16_t rf16 = 0u;
+                int16_t  rexp = 0;
+                memcpy(&rf16, rdeq_f16_raw + (size_t)r * sizeof(uint16_t), sizeof(uint16_t));
+                memcpy(&rexp, row_exp2_raw + (size_t)r * sizeof(int16_t),  sizeof(int16_t));
+                (void)scar_decode_equilibration_2e_f16(rf16, rexp, &row_mq[r], NULL, NULL);
+                row_exp2[r] = rexp;
+            }
+        }
+        if (h2d.scar_rank > 0u) {
+            ta_ptr = work_src + (size_t)h2d.ta_offset;
+            tb_ptr = work_src + (size_t)h2d.tb_offset;
+        }
+    }
 
     float inv_s1 = hdr.global_scale_2e;
     float inv_s2 = 1.0f;
-    if (hdr.flags & SCAR_V6_FLAG_HAS_EXP2E) {
+    if (!is_2d && (hdr.flags & SCAR_V6_FLAG_HAS_EXP2E)) {
         int e_exp = (int)(int16_t)(uint16_t)(hdr.flags >> 16);
         int e1 = e_exp / 2;
         int e2 = e_exp - e1;
@@ -781,12 +1673,26 @@ size_t scar_v6_decode_f32_from_buf(
         inv_s2 = scar_pow2_exact_f32(e2);
     }
 
-    scar_ensure_d4_lut256();
+    uint32_t ta_row_b = (is_2d && h2d.scar_rank > 0u) ? scar_ternary_row_bytes(h2d.cols) : 0u;
+    uint32_t tb_row_b = (is_2d && h2d.scar_rank > 0u) ? scar_ternary_row_bytes(h2d.scar_rank) : 0u;
 
-    for (size_t blk = 0; blk < num_blocks; ++blk) {
-        size_t base_idx = blk << 6;
-        size_t valid_len = numel - base_idx;
-        if (valid_len > 64u) valid_len = 64u;
+    for (size_t blk = 0u; blk < num_blocks; ++blk) {
+        uint32_t blk_row = 0u;
+        uint32_t col0    = 0u;
+        size_t   base_idx = 0u;
+        size_t   valid_len = 0u;
+        if (is_v3 && padded_cols > 0u) {
+            blk_row = (uint32_t)(blk / (size_t)blocks_per_row);
+            uint32_t blk_cb = (uint32_t)(blk - (size_t)blk_row * (size_t)blocks_per_row);
+            col0 = blk_cb << 6;
+            base_idx = (size_t)blk_row * (size_t)h2d.cols + (size_t)col0;
+            valid_len = (size_t)(h2d.cols - col0);
+            if (valid_len > 64u) valid_len = 64u;
+        } else {
+            base_idx = blk << 6;
+            valid_len = numel - base_idx;
+            if (valid_len > 64u) valid_len = 64u;
+        }
 
         float buf64[64];
         double blk_post_sc = 1.0;
@@ -795,10 +1701,11 @@ size_t scar_v6_decode_f32_from_buf(
             if (fabsf(sc) > 1e35f) {
                 float one_sc = 1.0f;
                 int64_t zero_idx = 0;
-                scar_e8_blocks_gather_f32(
+                scar_e8_blocks_gather_bounded_f32(
                     codes_ptr + (blk << 3),
                     &one_sc,
                     (zero_masks != NULL) ? (zero_masks + blk) : NULL,
+                    1u,
                     &zero_idx,
                     1u,
                     buf64
@@ -806,59 +1713,123 @@ size_t scar_v6_decode_f32_from_buf(
                 blk_post_sc = (double)sc;
             } else {
                 int64_t b_idx = (int64_t)blk;
-                scar_e8_blocks_gather_f32(codes_ptr, scales_ptr, zero_masks, &b_idx, 1u, buf64);
+                scar_e8_blocks_gather_bounded_f32(codes_ptr, scales_ptr, zero_masks, num_blocks, &b_idx, 1u, buf64);
             }
         } else {
             float sc = scales_ptr[blk];
-            uint64_t zm = zero_masks[blk];
-            if (sc == 0.0f || zm == ~0ULL) {
-                memset(buf64, 0, sizeof(buf64));
+            if (fabsf(sc) > 1e35f) {
+                float one_sc = 1.0f;
+                int64_t zero_idx = 0;
+                scar_d4_blocks_gather_bounded_f32(
+                    codes_ptr + (blk << 4),
+                    &one_sc,
+                    (zero_masks != NULL) ? (zero_masks + blk) : NULL,
+                    1u,
+                    &zero_idx,
+                    1u,
+                    buf64
+                );
+                blk_post_sc = (double)sc;
             } else {
-                int post_sc = (fabsf(sc) > 1e35f) ? 1 : 0;
-                float sc_pre = post_sc ? 1.0f : sc;
-                if (post_sc) blk_post_sc = (double)sc;
-                const uint8_t* c16 = codes_ptr + (blk << 4);
-                for (int g = 0; g < 16; ++g) {
-                    const float* lu = g_d4_lut256[c16[g]];
-                    for (int d = 0; d < 4; ++d) {
-                        buf64[(g << 2) + d] = lu[d] * sc_pre;
-                    }
-                }
-                scar_simd_fwht64_batch_f32(buf64, 1u, NULL);
-                if (zm != 0ULL) {
-                    for (int i = 0; i < 64; ++i) {
-                        if ((zm >> i) & 1ULL) buf64[i] = 0.0f;
-                    }
-                }
+                int64_t b_idx = (int64_t)blk;
+                scar_d4_blocks_gather_bounded_f32(codes_ptr, scales_ptr, zero_masks, num_blocks, &b_idx, 1u, buf64);
             }
         }
 
-        uint64_t zm = zero_masks[blk];
-        uint64_t nm = (nan_masks != NULL) ? nan_masks[blk] : 0ULL;
-        for (size_t i = 0; i < valid_len; ++i) {
-            if ((nm >> i) & 1ULL) {
-                dst[base_idx + i] = scar_bits_to_f32(0x7FC00000u);
-            } else if ((zm >> i) & 1ULL) {
-                dst[base_idx + i] = 0.0f;
-            } else {
-                double rd = (((double)buf64[i] * blk_post_sc) * (double)inv_s1) * (double)inv_s2;
-                if (rd > (double)FLT_MAX) rd = (double)FLT_MAX;
-                else if (rd < -(double)FLT_MAX) rd = -(double)FLT_MAX;
-                dst[base_idx + i] = (float)rd;
+        uint64_t zm  = zero_masks[blk];
+        uint64_t nm  = (nan_masks != NULL) ? nan_masks[blk] : 0ULL;
+        uint64_t nzm = (neg_zero_masks != NULL) ? neg_zero_masks[blk] : 0ULL;
+        if (is_2d) {
+            for (size_t i = 0u; i < valid_len; ++i) {
+                size_t flat_idx = base_idx + i;
+                uint32_t row = (is_v3 && padded_cols > 0u) ? blk_row : (uint32_t)(flat_idx / (size_t)h2d.cols);
+                uint32_t col = (is_v3 && padded_cols > 0u) ? (col0 + (uint32_t)i) : (uint32_t)(flat_idx - (size_t)row * (size_t)h2d.cols);
+                if (row != cached_row) {
+                    if (is_v3) {
+                        if (any_hi_gamma) {
+                            memset(scar_row_f64, 0, (size_t)h2d.cols * sizeof(double));
+                            if (h2d.scar_rank > 0u && ta_ptr != NULL && tb_ptr != NULL) {
+                                const uint8_t* tb_row = tb_ptr + (size_t)row * (size_t)tb_row_b;
+                                for (uint32_t k = 0u; k < h2d.scar_rank; ++k) {
+                                    double bv = (double)scar_unpack_ternary_elem(tb_row, (size_t)k);
+                                    if (bv == 0.0) continue;
+                                    double bg = bv * (double)gamma_ranks_buf[k];
+                                    const uint8_t* ta_row = ta_ptr + (size_t)k * (size_t)ta_row_b;
+                                    for (uint32_t c = 0u; c < h2d.cols; ++c) {
+                                        double av = (double)scar_unpack_ternary_elem(ta_row, (size_t)c);
+                                        if (av != 0.0) scar_row_f64[c] += bg * av;
+                                    }
+                                }
+                            }
+                        } else {
+                            scar_eval_2d_ternary_scar_row_ranks_f32(
+                                ta_ptr, tb_ptr, gamma_ranks_buf, row, h2d.cols, h2d.scar_rank, scar_row
+                            );
+                        }
+                    } else {
+                        scar_eval_2d_ternary_scar_row_f32(ta_ptr, tb_ptr, row, h2d.cols, h2d.scar_rank, 1.0f, scar_row);
+                    }
+                    cached_row = row;
+                }
+                if ((nm >> i) & 1ULL) {
+                    dst[flat_idx] = scar_bits_to_f32(0x7FC00000u);
+                } else if ((zm >> i) & 1ULL) {
+                    dst[flat_idx] = ((nzm >> i) & 1ULL) ? scar_bits_to_f32(0x80000000u) : 0.0f;
+                } else {
+                    double rd;
+                    if (is_v3) {
+                        double sc_val = any_hi_gamma ? scar_row_f64[col] : (double)scar_row[col];
+                        double eq_val = (double)buf64[i] * blk_post_sc + sc_val;
+                        rd = ldexp(eq_val * (double)row_mq[row] * (double)col_mq[col],
+                                   (int)row_exp2[row] + (int)col_exp2[col]);
+                    } else {
+                        double eq_val = (double)buf64[i] * blk_post_sc + (double)scar_row[col] * (double)h2d.gamma_scar;
+                        rd = ldexp(eq_val * (double)col_mq[col], (int)col_exp2[col]);
+                    }
+                    if (rd > (double)FLT_MAX) rd = (double)FLT_MAX;
+                    else if (rd < -(double)FLT_MAX) rd = -(double)FLT_MAX;
+                    dst[flat_idx] = (float)rd;
+                }
+            }
+        } else {
+            for (size_t i = 0u; i < valid_len; ++i) {
+                if ((nm >> i) & 1ULL) {
+                    dst[base_idx + i] = scar_bits_to_f32(0x7FC00000u);
+                } else if ((zm >> i) & 1ULL) {
+                    dst[base_idx + i] = ((nzm >> i) & 1ULL) ? scar_bits_to_f32(0x80000000u) : 0.0f;
+                } else {
+                    double rd = (((double)buf64[i] * blk_post_sc) * (double)inv_s1) * (double)inv_s2;
+                    if (rd > (double)FLT_MAX) rd = (double)FLT_MAX;
+                    else if (rd < -(double)FLT_MAX) rd = -(double)FLT_MAX;
+                    dst[base_idx + i] = (float)rd;
+                }
             }
         }
     }
 
-    for (uint32_t s = 0; s < hdr.num_spikes; ++s) {
+    for (uint32_t s = 0u; s < hdr.num_spikes; ++s) {
         uint32_t idx = spikes[s].idx;
         if (idx < numel) {
             dst[idx] = scar_bits_to_f32(spikes[s].exact_bits);
         }
     }
+    if (work_arena != NULL) {
+        scar_scratch_arena_release(work_arena, arena_mark);
+    }
+    scar_scratch_arena_free(&local_arena);
     if (aligned_bounce != NULL) {
         free(aligned_bounce);
     }
     return numel;
+}
+
+size_t scar_v6_decode_f32_from_buf(
+    const uint8_t* src,
+    size_t src_len,
+    float* dst,
+    size_t dst_numel_cap
+) {
+    return scar_v6_decode_f32_with_arena(src, src_len, dst, dst_numel_cap, NULL);
 }
 
 int scar_v6_write_file(const char* path, const float* src, size_t numel, int codec_mode, float max_rel_err) {
@@ -882,12 +1853,42 @@ int scar_v6_write_file(const char* path, const float* src, size_t numel, int cod
     return rc;
 }
 
+int scar_v6_write_2d_file(
+    const char* path,
+    const float* src,
+    uint32_t rows,
+    uint32_t cols,
+    int codec_mode,
+    uint32_t max_scar_rank,
+    float max_rel_err
+) {
+    if (path == NULL || src == NULL || rows == 0u || cols == 0u || max_scar_rank > 64u) return -1;
+    size_t cap = scar_v6_max_encoded_2d_bytes(rows, cols, max_scar_rank);
+    if (cap == 0u) return -1;
+    uint8_t* buf = (uint8_t*)malloc(cap);
+    if (buf == NULL) return -1;
+    size_t len = scar_v6_encode_2d_f32_to_buf(src, rows, cols, codec_mode, max_scar_rank, max_rel_err, buf, cap);
+    if (len == 0u) {
+        free(buf);
+        return -1;
+    }
+    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    if (fd < 0) {
+        free(buf);
+        return -1;
+    }
+    int rc = scar_write_all_fd(fd, buf, len);
+    close(fd);
+    free(buf);
+    return rc;
+}
+
 int scar_v6_read_file_alloc(const char* path, float** out_data, size_t* out_numel) {
     if (path == NULL || out_data == NULL || out_numel == NULL) return -1;
     ScarMmapView mv;
     if (scar_mmap_open(path, 0, &mv) != 0) return -1;
     size_t n = scar_v6_decode_f32_from_buf((const uint8_t*)mv.base_ptr, mv.byte_len, NULL, 0);
-    if (n == 0) {
+    if (n == 0u || n > SIZE_MAX / sizeof(float)) {
         scar_mmap_close(&mv);
         return -1;
     }
@@ -1288,12 +2289,12 @@ static int scar_seed_e8_ternary_operator(
                 for (int o = 0; o < O; ++o) {
                     float bo = b_proj[(size_t)o * (size_t)r_eff + (size_t)k];
                     const float* r_row = w_unit + (size_t)o * (size_t)I;
-                    for (int c = 0; c < I; ++c) vk[c] += bo * r_row[c];
+                    scar_simd_axpy_f32(bo, r_row, vk, I);
                 }
                 for (int j = 0; j < k; ++j) {
                     const float* vj = v_basis + (size_t)j * (size_t)I;
                     float p = scar_simd_dot_f32(vk, vj, I);
-                    for (int c = 0; c < I; ++c) vk[c] -= p * vj[c];
+                    scar_simd_axpy_f32(-p, vj, vk, I);
                 }
                 scar_unit_row_2e_f32(vk, vk, I, 1e-12f);
             }
@@ -1344,16 +2345,12 @@ static int scar_seed_e8_ternary_operator(
         for (int k = 0; k < r_cap; ++k) {
             const uint8_t* ta_row = out_ta_2bit + (size_t)k * (size_t)((I + 3) >> 2);
             float* ak = a_dir + (size_t)k * (size_t)I;
-            for (int c = 0; c < I; ++c) {
-                ak[c] = scar_unpack_ternary_elem(ta_row, (size_t)c);
-            }
+            scar_unpack_ternary_row_f32(ta_row, (uint32_t)I, ak);
         }
         for (int o = 0; o < O; ++o) {
             const uint8_t* tb_row = out_tb_2bit + (size_t)o * (size_t)((r_s + 3) >> 2);
             float* bo = b_dir + (size_t)o * (size_t)r_s;
-            for (int k = 0; k < r_cap; ++k) {
-                bo[k] = scar_unpack_ternary_elem(tb_row, (size_t)k);
-            }
+            scar_unpack_ternary_row_f32(tb_row, (uint32_t)r_cap, bo);
         }
         double num = 0.0, den = 0.0;
         double sc_ba = 1.0 / sqrt((double)I * (double)r_s);
@@ -1468,7 +2465,7 @@ int scar_build_crystal_model_v9_to_alloc(
         cfg.d_form > 65472u || cfg.d_world > 65472u ||
         cfg.d_bus > 65472u || cfg.d_key > 65472u ||
         cfg.num_cycles > SCAR_MAX_MACRO_CYCLES || cfg.num_subspaces > 65535u ||
-        cfg.scar_rank > 65535u || cfg.mos_rank > 65535u || cfg.num_mos_experts > 65535u ||
+        cfg.scar_rank == 0u || cfg.scar_rank > 65535u || cfg.mos_rank > 65535u || cfg.num_mos_experts > 65535u ||
         !scar_isfinite_f32(cfg.f2_coalesce_theta) ||
         !scar_isfinite_f32(cfg.s1_g0_theta) ||
         !scar_isfinite_f32(cfg.s2_surprise_theta) ||
@@ -1515,7 +2512,7 @@ int scar_build_crystal_model_v9_to_alloc(
     uint32_t in_fw   = (df + db + 4u + 63u) & ~63u;
     uint32_t out_fw  = 2u * dw * rb;
 
-    size_t max_descs = 32u + (size_t)M * 20u;
+    size_t max_descs = (size_t)scar_sfield_v9_max_descriptors(M);
     ScarDescBuilderV9 bld;
     bld.descs = (ScarTensorDescV9*)calloc(max_descs, sizeof(ScarTensorDescV9));
     if (bld.descs == NULL) return -1;
@@ -1561,7 +2558,11 @@ int scar_build_crystal_model_v9_to_alloc(
         }
     }
     if (has_3d) {
-        scar_v9_reserve_desc(&bld, SCAR_TKIND_E8_CODES, SCAR_LID_POINT3D_VEL_E8, 64u, dw + 64u, 0u, 0.45f, 0.0f, 64ULL * ((dw + 64u) >> 3), "point3d_vel_e8");
+        scar_v9_reserve_desc(&bld, SCAR_TKIND_E8_CODES, SCAR_LID_POINT3D_VEL_E8, 64u, dw + 64u, rs, 0.45f, 0.0f, 64ULL * ((dw + 64u) >> 3), "point3d_vel_e8");
+        if (rs > 0u) {
+            scar_v9_reserve_desc(&bld, SCAR_TKIND_TERN_PACKED, SCAR_LID_POINT3D_VEL_TA, rs, dw + 64u, rs, 0.0f, 0.0f, (uint64_t)rs * (((dw + 64u) + 3u) >> 2), "point3d_vel_ta");
+            scar_v9_reserve_desc(&bld, SCAR_TKIND_TERN_PACKED, SCAR_LID_POINT3D_VEL_TB, 64u, rs, rs, 0.0f, 0.0f, 64ULL * ((rs + 3u) >> 2), "point3d_vel_tb");
+        }
     }
 
     for (uint32_t m = 0; m < M; ++m) {
@@ -1610,9 +2611,21 @@ int scar_build_crystal_model_v9_to_alloc(
 
         if (!is_lean) {
             snprintf(nm, sizeof(nm), "mix_w_e8_c%u", m);
-            scar_v9_reserve_desc(&bld, SCAR_TKIND_E8_CODES, (uint16_t)SCAR_LID_MIX_W_E8(m), dw, df + db, 0u, 0.40f, 0.0f, (uint64_t)dw * ((df + db) >> 3), nm);
+            scar_v9_reserve_desc(&bld, SCAR_TKIND_E8_CODES, (uint16_t)SCAR_LID_MIX_W_E8(m), dw, df + db, rs, 0.40f, 0.0f, (uint64_t)dw * ((df + db) >> 3), nm);
+            if (rs > 0u) {
+                snprintf(nm, sizeof(nm), "mix_w_ta_c%u", m);
+                scar_v9_reserve_desc(&bld, SCAR_TKIND_TERN_PACKED, (uint16_t)SCAR_LID_MIX_W_TA(m), rs, df + db, rs, 0.0f, 0.0f, (uint64_t)rs * (((df + db) + 3u) >> 2), nm);
+                snprintf(nm, sizeof(nm), "mix_w_tb_c%u", m);
+                scar_v9_reserve_desc(&bld, SCAR_TKIND_TERN_PACKED, (uint16_t)SCAR_LID_MIX_W_TB(m), dw, rs, rs, 0.0f, 0.0f, (uint64_t)dw * ((rs + 3u) >> 2), nm);
+            }
             snprintf(nm, sizeof(nm), "mix_f_e8_c%u", m);
-            scar_v9_reserve_desc(&bld, SCAR_TKIND_E8_CODES, (uint16_t)SCAR_LID_MIX_F_E8(m), df, dw + db, 0u, 0.40f, 0.0f, (uint64_t)df * ((dw + db) >> 3), nm);
+            scar_v9_reserve_desc(&bld, SCAR_TKIND_E8_CODES, (uint16_t)SCAR_LID_MIX_F_E8(m), df, dw + db, rs, 0.40f, 0.0f, (uint64_t)df * ((dw + db) >> 3), nm);
+            if (rs > 0u) {
+                snprintf(nm, sizeof(nm), "mix_f_ta_c%u", m);
+                scar_v9_reserve_desc(&bld, SCAR_TKIND_TERN_PACKED, (uint16_t)SCAR_LID_MIX_F_TA(m), rs, dw + db, rs, 0.0f, 0.0f, (uint64_t)rs * (((dw + db) + 3u) >> 2), nm);
+                snprintf(nm, sizeof(nm), "mix_f_tb_c%u", m);
+                scar_v9_reserve_desc(&bld, SCAR_TKIND_TERN_PACKED, (uint16_t)SCAR_LID_MIX_F_TB(m), df, rs, rs, 0.0f, 0.0f, (uint64_t)df * ((rs + 3u) >> 2), nm);
+            }
         }
     }
 
@@ -1778,9 +2791,16 @@ int scar_build_crystal_model_v9_to_alloc(
     }
     if (has_3d && !seed_err) {
         ScarTensorDescV9* dp3v = FIND_DESC(SCAR_LID_POINT3D_VEL_E8);
+        ScarTensorDescV9* dp3a = (rs > 0u) ? FIND_DESC(SCAR_LID_POINT3D_VEL_TA) : NULL;
+        ScarTensorDescV9* dp3b = (rs > 0u) ? FIND_DESC(SCAR_LID_POINT3D_VEL_TB) : NULL;
         if (dp3v != NULL) {
-            float dummy_g = 0.0f;
-            if (scar_seed_e8_ternary_operator(64, (int)(dw + 64u), 0, dp3v->tau_base, 1409ULL, img + dp3v->byte_offset, NULL, NULL, &dummy_g) != 0) {
+            if (scar_seed_e8_ternary_operator(
+                    64, (int)(dw + 64u), (int)rs, dp3v->tau_base, 1409ULL,
+                    img + dp3v->byte_offset,
+                    dp3a ? (img + dp3a->byte_offset) : NULL,
+                    dp3b ? (img + dp3b->byte_offset) : NULL,
+                    &dp3v->gamma_scar
+                ) != 0) {
                 seed_err = 1;
             }
         }
@@ -1875,17 +2895,32 @@ int scar_build_crystal_model_v9_to_alloc(
         }
 
         if (!is_lean) {
-            ScarTensorDescV9* dmw = FIND_DESC(SCAR_LID_MIX_W_E8(m));
-            ScarTensorDescV9* dmf = FIND_DESC(SCAR_LID_MIX_F_E8(m));
-            float dummy_g = 0.0f;
+            ScarTensorDescV9* dmw  = FIND_DESC(SCAR_LID_MIX_W_E8(m));
+            ScarTensorDescV9* dmwa = (rs > 0u) ? FIND_DESC(SCAR_LID_MIX_W_TA(m)) : NULL;
+            ScarTensorDescV9* dmwb = (rs > 0u) ? FIND_DESC(SCAR_LID_MIX_W_TB(m)) : NULL;
+            ScarTensorDescV9* dmf  = FIND_DESC(SCAR_LID_MIX_F_E8(m));
+            ScarTensorDescV9* dmfa = (rs > 0u) ? FIND_DESC(SCAR_LID_MIX_F_TA(m)) : NULL;
+            ScarTensorDescV9* dmfb = (rs > 0u) ? FIND_DESC(SCAR_LID_MIX_F_TB(m)) : NULL;
             if (dmw != NULL) {
-                if (scar_seed_e8_ternary_operator((int)dw, (int)(df + db), 0, dmw->tau_base, 6007ULL + m * 59ULL, img + dmw->byte_offset, NULL, NULL, &dummy_g) != 0) {
+                if (scar_seed_e8_ternary_operator(
+                        (int)dw, (int)(df + db), (int)rs, dmw->tau_base, 6007ULL + m * 59ULL,
+                        img + dmw->byte_offset,
+                        dmwa ? (img + dmwa->byte_offset) : NULL,
+                        dmwb ? (img + dmwb->byte_offset) : NULL,
+                        &dmw->gamma_scar
+                    ) != 0) {
                     seed_err = 1;
                     break;
                 }
             }
             if (dmf != NULL) {
-                if (scar_seed_e8_ternary_operator((int)df, (int)(dw + db), 0, dmf->tau_base, 6101ULL + m * 61ULL, img + dmf->byte_offset, NULL, NULL, &dummy_g) != 0) {
+                if (scar_seed_e8_ternary_operator(
+                        (int)df, (int)(dw + db), (int)rs, dmf->tau_base, 6101ULL + m * 61ULL,
+                        img + dmf->byte_offset,
+                        dmfa ? (img + dmfa->byte_offset) : NULL,
+                        dmfb ? (img + dmfb->byte_offset) : NULL,
+                        &dmf->gamma_scar
+                    ) != 0) {
                     seed_err = 1;
                     break;
                 }
@@ -2059,14 +3094,20 @@ static void scar_expand_e8_ternary_segmented(
 
         const uint8_t* stb = src_base + s_tb->byte_offset;
         uint8_t* dtb = dst_base + d_tb->byte_offset;
-        uint32_t rb_bytes = (rank + 3u) >> 2;
+        uint32_t rb_bytes = scar_ternary_row_bytes(rank);
+        uint32_t rem_r = rank & 3u;
+        uint8_t tb_tail_mask = scar_ternary_tail_mask(rank);
         for (int rs = 0; rs < n_row_segs; ++rs) {
             for (uint32_t r = 0u; r < row_segs[rs].len; ++r) {
+                uint8_t* drow = dtb + (size_t)(row_segs[rs].dst_off + r) * rb_bytes;
                 memcpy(
-                    dtb + (size_t)(row_segs[rs].dst_off + r) * rb_bytes,
+                    drow,
                     stb + (size_t)(row_segs[rs].src_off + r) * rb_bytes,
                     rb_bytes
                 );
+                if (rem_r != 0u) {
+                    drow[rb_bytes - 1u] &= tb_tail_mask;
+                }
             }
         }
     }
@@ -2127,15 +3168,49 @@ static int scar_seed_collinear_cayley_flow_e8(
     return 0;
 }
 
+/* Deterministic Zero-Gaussian harmonic 2-bit ternary scar directions (gamma_scar = 0.0f on Day 0).
+ * Used when promoting Lean -> Titan or upgrading legacy rank == 0 descriptors into scarred rank = rs
+ * so Day-0 handoff_logit_cos == 1.0000000 is preserved identically while Step 1 wakes gamma_scar & TA/TB! */
+static int scar_seed_ternary_scar_zero_gamma(
+    uint8_t* dst_ta,
+    uint8_t* dst_tb,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t rs,
+    uint64_t seed
+) {
+    if (rs == 0u || dst_ta == NULL || dst_tb == NULL || rows == 0u || cols == 0u) return 0;
+    size_t na = (size_t)rs * (size_t)cols;
+    size_t nb = (size_t)rows * (size_t)rs;
+    float* ta_f = (float*)malloc(na * sizeof(float));
+    float* tb_f = (float*)malloc(nb * sizeof(float));
+    if (ta_f == NULL || tb_f == NULL) {
+        free(ta_f);
+        free(tb_f);
+        return -1;
+    }
+    scar_build_harmonic_unit_frame_f32(ta_f, (int)rs, (int)cols, seed ^ 0xA511E9B3D12C4F67ULL);
+    scar_build_harmonic_unit_frame_f32(tb_f, (int)rows, (int)rs, seed ^ 0x5B2D9C41F8E7A309ULL);
+    scar_quantize_and_pack_ternary_2bit(ta_f, (int)rs, (int)cols, dst_ta);
+    scar_quantize_and_pack_ternary_2bit(tb_f, (int)rows, (int)rs, dst_tb);
+    free(ta_f);
+    free(tb_f);
+    return 0;
+}
+
 /* Periodic-64 Block-Cayley Identity Seed for newly promoted MIX_W_E8 / MIX_F_E8:
- * Seeds 1 harmonic row per 64-row output block and replicates across [b*64 .. b*64+63].
+ * Seeds 1 harmonic row per 64-row output block and replicates across [b*64 .. b*64+63],
+ * plus deterministic harmonic 2-bit ternary TA/TB (when rs > 0) with Day-0 gamma_scar == 0.0f!
  * Day 0: mix_vel is constant on every 64-block -> v64 == u64 -> R_64(dt) == I_64 & H_64^2 == I_64!
- * Step 1 of Phase 2: ||mix_vel|| > 0 (tau_base = 0.40f) -> all 64 rows wake up with distinct frequency gradients! */
+ * Step 1 of Phase 2: ||mix_vel|| > 0 (tau_base = 0.40f) & non-zero TA/TB wake up all 64 rows + gamma_scar! */
 static int scar_seed_periodic64_mixer_e8(
     uint8_t* dst_base,
     ScarTensorDescV9* d_mix,
+    ScarTensorDescV9* d_ta,
+    ScarTensorDescV9* d_tb,
     uint32_t rows,
     uint32_t cols,
+    uint32_t rs,
     uint64_t seed
 ) {
     if (d_mix == NULL || rows < 64u || cols < 64u) return -1;
@@ -2158,6 +3233,14 @@ static int scar_seed_periodic64_mixer_e8(
         }
     }
     free(blk_codes);
+    if (rs > 0u && d_ta != NULL && d_tb != NULL) {
+        if (scar_seed_ternary_scar_zero_gamma(dst_base + d_ta->byte_offset, dst_base + d_tb->byte_offset, rows, cols, rs, seed) != 0) {
+            return -1;
+        }
+        d_mix->rank = rs;
+    } else {
+        d_mix->rank = 0u;
+    }
     d_mix->tau_base   = 0.40f;
     d_mix->gamma_scar = 0.0f;
     return 0;
@@ -2234,35 +3317,35 @@ static int scar_seed_collinear_mos_experts(
     return 0;
 }
 
-int scar_sfield_v9_verify_layout_bytes(const uint8_t* base, size_t byte_len, int verify_crc) {
+int scar_sfield_v9_verify_layout_bytes_ex(const uint8_t* base, size_t byte_len, int verify_crc) {
     if (base == NULL || byte_len < 128u) {
-        return -1;
+        return -5;
     }
     ScarFieldHeaderV9 shdr;
     memcpy(&shdr, base, sizeof(shdr));
     if (memcmp(shdr.magic, "SCARFDv9", 8u) != 0 || shdr.version != 9u) {
-        return -1;
+        return -6;
     }
     if (verify_crc) {
         if (scar_crc32_compute(&shdr, offsetof(ScarFieldHeaderV9, hdr_crc32), 0u) != shdr.hdr_crc32 ||
             scar_crc32_compute(base + 64u, byte_len - 64u, 0u) != shdr.payload_crc32) {
-            return -1;
+            return -7;
         }
     }
     if (shdr.desc_offset < 64ULL || (shdr.desc_offset & 7ULL) != 0ULL || shdr.desc_offset > (uint64_t)byte_len ||
         (uint64_t)shdr.num_descriptors > ((uint64_t)byte_len - shdr.desc_offset) / sizeof(ScarTensorDescV9)) {
-        return -1;
+        return -8;
     }
     uint32_t snd = shdr.num_descriptors;
     _Static_assert(sizeof(ScarSpan64) == 16u, "ScarSpan64 must be 16 bytes");
 #if (SIZE_MAX / 16u) - 2u < UINT32_MAX
     if ((size_t)snd > (SIZE_MAX / sizeof(ScarSpan64)) - 2u) {
-        return -1;
+        return -9;
     }
 #endif
     ScarSpan64* spans = (ScarSpan64*)malloc(((size_t)snd + 2u) * sizeof(ScarSpan64));
     if (spans == NULL) {
-        return -1;
+        return -9;
     }
     uint64_t lid_seen[1024];
     memset(lid_seen, 0, sizeof(lid_seen));
@@ -2276,12 +3359,12 @@ int scar_sfield_v9_verify_layout_bytes(const uint8_t* base, size_t byte_len, int
         memcpy(&td, base + (size_t)shdr.desc_offset + (size_t)i * sizeof(ScarTensorDescV9), sizeof(td));
         if (td.layer_id == 0u) {
             free(spans);
-            return -1;
+            return -9;
         }
         uint64_t bit = 1ULL << (td.layer_id & 63u);
         if ((lid_seen[td.layer_id >> 6] & bit) != 0ULL) {
             free(spans);
-            return -1;
+            return -9;
         }
         lid_seen[td.layer_id >> 6] |= bit;
         if (td.byte_offset < 64ULL ||
@@ -2290,7 +3373,7 @@ int scar_sfield_v9_verify_layout_bytes(const uint8_t* base, size_t byte_len, int
             td.byte_offset > (uint64_t)byte_len ||
             td.byte_len > (uint64_t)byte_len - td.byte_offset) {
             free(spans);
-            return -1;
+            return -9;
         }
         spans[2u + i].lo = td.byte_offset;
         spans[2u + i].hi = td.byte_offset + td.byte_len;
@@ -2298,18 +3381,22 @@ int scar_sfield_v9_verify_layout_bytes(const uint8_t* base, size_t byte_len, int
     int disj_ok = scar_spans64_verify_disjoint(spans, (size_t)snd + 2u);
     free(spans);
     if (!disj_ok) {
-        return -1;
+        return -9;
     }
     if (verify_crc) {
         for (uint32_t i = 0u; i < snd; ++i) {
             ScarTensorDescV9 td;
             memcpy(&td, base + (size_t)shdr.desc_offset + (size_t)i * sizeof(ScarTensorDescV9), sizeof(td));
             if (scar_crc32_compute(base + (size_t)td.byte_offset, (size_t)td.byte_len, 0u) != td.tensor_crc32) {
-                return -1;
+                return -9;
             }
         }
     }
     return 0;
+}
+
+int scar_sfield_v9_verify_layout_bytes(const uint8_t* base, size_t byte_len, int verify_crc) {
+    return (scar_sfield_v9_verify_layout_bytes_ex(base, byte_len, verify_crc) == 0) ? 0 : -1;
 }
 
 static int scar_expand_or_promote_v9_internal(
@@ -2356,7 +3443,7 @@ static int scar_expand_or_promote_v9_internal(
     uint32_t rs  = shdr.scar_rank;
     uint32_t E0  = shdr.num_mos_experts;
     uint32_t E1  = (target_mos_experts >= E0 && target_mos_experts > 0u) ? target_mos_experts : E0;
-    if (df0 == 0u || dw0 == 0u || db0 == 0u || dk0 == 0u || M0 == 0u || V == 0u || G == 0u ||
+    if (df0 == 0u || dw0 == 0u || db0 == 0u || dk0 == 0u || M0 == 0u || V == 0u || G == 0u || rs == 0u ||
         (df0 & 63u) != 0u || (dw0 & 63u) != 0u || (db0 & 63u) != 0u || (dk0 & 63u) != 0u ||
         (db0 % G) != 0u ||
         (target_d_form & 63u) != 0u || (target_d_world & 63u) != 0u ||
@@ -2483,6 +3570,14 @@ static int scar_expand_or_promote_v9_internal(
     const int has_tri = (SRC_DESC(SCAR_LID_TRI_COMPASS_E8) != NULL);
     const int has_p3v = (SRC_DESC(SCAR_LID_POINT3D_VEL_E8) != NULL);
     const int has_mix = (SRC_DESC(SCAR_LID_MIX_W_E8(0)) != NULL && SRC_DESC(SCAR_LID_MIX_F_E8(0)) != NULL);
+    int any_mix = 0;
+    for (uint32_t m_chk = 0u; m_chk < M0; ++m_chk) {
+        if (SRC_DESC(SCAR_LID_MIX_W_E8(m_chk)) != NULL || SRC_DESC(SCAR_LID_MIX_W_TA(m_chk)) != NULL || SRC_DESC(SCAR_LID_MIX_W_TB(m_chk)) != NULL ||
+            SRC_DESC(SCAR_LID_MIX_F_E8(m_chk)) != NULL || SRC_DESC(SCAR_LID_MIX_F_TA(m_chk)) != NULL || SRC_DESC(SCAR_LID_MIX_F_TB(m_chk)) != NULL) {
+            any_mix = 1;
+            break;
+        }
+    }
 
     const int want_vp  = promote_to_titan ? 1 : has_vp;
     const int want_gu  = 1; /* Mandatory GoldenSlice in 100% of models! */
@@ -2492,24 +3587,24 @@ static int scar_expand_or_promote_v9_internal(
     const int want_p3v = (enable_3d_override == 0) ? 0 : ((enable_3d_override > 0) ? 1 : (promote_to_titan ? 1 : has_p3v));
     const int want_mix = promote_to_titan ? 1 : (has_mix && !out_is_lean);
 
-    #define DESC_OK(d_ptr, min_bytes) ((d_ptr) != NULL && (d_ptr)->byte_len >= (uint64_t)(min_bytes))
     {
         uint32_t in_qkv0 = df0 + dw0;
         uint32_t out_qkv0_min = 2u * dk0 + db0 + G;
+        uint32_t out_qkv0_max = (out_qkv0_min + 63u) & ~63u;
         uint32_t in_ff0 = (dw0 + db0 + 4u + 63u) & ~63u;
         uint32_t in_fw0 = (df0 + db0 + 4u + 63u) & ~63u;
-        const ScarTensorDescV9* sqkv = SRC_DESC(SCAR_LID_BUS_QKV_E8);
-        #define E8_SCALES_OK(d) ((d) != NULL && scar_isfinite_f32((d)->tau_base) && scar_isfinite_f32((d)->gamma_scar))
+        const ScarTensorDescV9* sqkv = NULL;
         int bad_src =
-            !DESC_OK(SRC_DESC(SCAR_LID_BYTE_FORM_POLES),   (uint64_t)V * df0 * 4ULL) ||
-            !DESC_OK(SRC_DESC(SCAR_LID_BYTE_WORLD_POLES),  (uint64_t)V * dw0 * 4ULL) ||
-            !DESC_OK(SRC_DESC(SCAR_LID_REFLEX_POLES),      (uint64_t)V * df0 * 4ULL) ||
-            !DESC_OK(SRC_DESC(SCAR_LID_OUT_FORM_ANCHORS),  (uint64_t)V * df0 * 4ULL) ||
-            !DESC_OK(SRC_DESC(SCAR_LID_OUT_WORLD_ANCHORS), (uint64_t)V * dw0 * 4ULL) ||
-            !DESC_OK(SRC_DESC(SCAR_LID_OUT_BUS_ANCHORS),   (uint64_t)V * db0 * 4ULL) ||
-            !DESC_OK(SRC_DESC(SCAR_LID_HEAD_SCALARS),      16ULL * 4ULL) ||
-            !E8_SCALES_OK(sqkv) || sqkv->rows < out_qkv0_min || sqkv->rows > ((out_qkv0_min + 63u) & ~63u) || sqkv->cols != in_qkv0 ||
-            !DESC_OK(sqkv, (uint64_t)sqkv->rows * (in_qkv0 >> 3));
+            (scar_sfield_v9_validate_f32_desc(s_base, mv.byte_len, s_descs, snd, SCAR_LID_BYTE_FORM_POLES,   SCAR_TKIND_POLE_F32, V,  df0, (uint64_t)V * df0 * 4ULL, 1, NULL, NULL) != 0) ||
+            (scar_sfield_v9_validate_f32_desc(s_base, mv.byte_len, s_descs, snd, SCAR_LID_BYTE_WORLD_POLES,  SCAR_TKIND_POLE_F32, V,  dw0, (uint64_t)V * dw0 * 4ULL, 1, NULL, NULL) != 0) ||
+            (scar_sfield_v9_validate_f32_desc(s_base, mv.byte_len, s_descs, snd, SCAR_LID_REFLEX_POLES,      SCAR_TKIND_POLE_F32, V,  df0, (uint64_t)V * df0 * 4ULL, 1, NULL, NULL) != 0) ||
+            (scar_sfield_v9_validate_f32_desc(s_base, mv.byte_len, s_descs, snd, SCAR_LID_OUT_FORM_ANCHORS,  SCAR_TKIND_POLE_F32, V,  df0, (uint64_t)V * df0 * 4ULL, 1, NULL, NULL) != 0) ||
+            (scar_sfield_v9_validate_f32_desc(s_base, mv.byte_len, s_descs, snd, SCAR_LID_OUT_WORLD_ANCHORS, SCAR_TKIND_POLE_F32, V,  dw0, (uint64_t)V * dw0 * 4ULL, 1, NULL, NULL) != 0) ||
+            (scar_sfield_v9_validate_f32_desc(s_base, mv.byte_len, s_descs, snd, SCAR_LID_OUT_BUS_ANCHORS,   SCAR_TKIND_POLE_F32, V,  db0, (uint64_t)V * db0 * 4ULL, 1, NULL, NULL) != 0) ||
+            (scar_sfield_v9_validate_f32_desc(s_base, mv.byte_len, s_descs, snd, SCAR_LID_HEAD_SCALARS,      SCAR_TKIND_BUF_F32,  16u, 1u, 16ULL * 4ULL,             1, NULL, NULL) != 0) ||
+            (scar_sfield_v9_validate_e8_scar_op(s_base, mv.byte_len, s_descs, snd, SCAR_LID_BUS_QKV_E8, SCAR_LID_BUS_QKV_TERN_A, SCAR_LID_BUS_QKV_TERN_B,
+                                                out_qkv0_min, out_qkv0_max, in_qkv0, in_qkv0, rs, 1, 0, &sqkv, NULL, NULL) != 0) ||
+            (sqkv->rank != rs);
         if (!bad_src) {
             /* Reject any NaN / +-Inf in all SCAR_TKIND_POLE_F32 & SCAR_TKIND_BUF_F32 source descriptors */
             for (uint32_t di = 0u; di < shdr.num_descriptors; ++di) {
@@ -2530,112 +3625,86 @@ static int scar_expand_or_promote_v9_internal(
                 }
             }
         }
-        if (!bad_src) {
-            const ScarTensorDescV9* d_hs0 = SRC_DESC(SCAR_LID_HEAD_SCALARS);
-            const float* hs0 = (const float*)(const void*)(s_base + d_hs0->byte_offset);
-            for (int k = 0; k < 16; ++k) {
-                if (!scar_isfinite_f32(hs0[k])) { bad_src = 1; break; }
-            }
-        }
-        /* V5-01: descriptor rank must equal hdr.scar_rank unconditionally.
-         * With rs == 0 a descriptor carrying rank > 0 would otherwise skip this check and
-         * the trained TERN_A/TERN_B scars would be silently dropped by the rewrite below. */
-        if (!bad_src && sqkv->rank != rs) {
-            bad_src = 1;
-        }
-        if (!bad_src && rs > 0u) {
-            const ScarTensorDescV9* sqkv_ta = SRC_DESC(SCAR_LID_BUS_QKV_TERN_A);
-            const ScarTensorDescV9* sqkv_tb = SRC_DESC(SCAR_LID_BUS_QKV_TERN_B);
-            bad_src = !DESC_OK(sqkv_ta, (uint64_t)sqkv->rank * ((in_qkv0 + 3u) >> 2)) ||
-                      !DESC_OK(sqkv_tb, (uint64_t)sqkv->rows * ((sqkv->rank + 3u) >> 2));
-        }
         if (!bad_src && (has_p3d != has_p3v || ((shdr.flags & SCAR_SFIELD_FLAG_HAS_3D) != 0u && (!has_p3d || !has_p3v)))) {
             bad_src = 1;
         }
-        if (!bad_src && has_vp)  bad_src = !DESC_OK(SRC_DESC(SCAR_LID_VALUE_POLE), (uint64_t)dw0 * 4ULL);
-        if (!bad_src && has_gu)  bad_src = !DESC_OK(SRC_DESC(SCAR_LID_GOLDEN_U_LANG), 8ULL * dw0 * 4ULL);
-        if (!bad_src && has_bs)  bad_src = !DESC_OK(SRC_DESC(SCAR_LID_BEHRENS_SCHARF), 16ULL * dk0 * 4ULL);
-        if (!bad_src && has_p3d) bad_src = !DESC_OK(SRC_DESC(SCAR_LID_POINT3D_POLES), (16ULL * dw0 + 48ULL) * 4ULL);
-        if (!bad_src && has_tri) {
-            const ScarTensorDescV9* stri = SRC_DESC(SCAR_LID_TRI_COMPASS_E8);
-            bad_src = !E8_SCALES_OK(stri) || !DESC_OK(stri, (uint64_t)db0 * ((3u * dw0) >> 3)) || stri->rows != db0 || stri->cols != 3u * dw0 ||
-                      stri->rank != rs; /* V5-01: unconditional rank match */
-            if (!bad_src && rs > 0u) {
-                const ScarTensorDescV9* stri_ta = SRC_DESC(SCAR_LID_TRI_COMPASS_TERN_A);
-                const ScarTensorDescV9* stri_tb = SRC_DESC(SCAR_LID_TRI_COMPASS_TERN_B);
-                bad_src = !DESC_OK(stri_ta, (uint64_t)stri->rank * (((3u * dw0) + 3u) >> 2)) ||
-                          !DESC_OK(stri_tb, (uint64_t)db0 * ((stri->rank + 3u) >> 2));
-            }
+        if (!bad_src && ((src_is_lean && any_mix) || (!src_is_lean && (!has_vp || !has_bs || !has_tri || !has_mix)))) {
+            bad_src = 1;
         }
-        if (!bad_src && has_p3v) {
-            const ScarTensorDescV9* sp3v = SRC_DESC(SCAR_LID_POINT3D_VEL_E8);
-            /* V5-01: POINT3D_VEL has no ternary scars (rank must be 0, as in every loader) */
-            bad_src = !E8_SCALES_OK(sp3v) || !DESC_OK(sp3v, 64ULL * ((dw0 + 64u) >> 3)) || sp3v->rows != 64u || sp3v->cols != dw0 + 64u ||
-                      sp3v->rank != 0u;
+        if (!bad_src) {
+            bad_src =
+                (scar_sfield_v9_validate_f32_desc(s_base, mv.byte_len, s_descs, snd, SCAR_LID_VALUE_POLE,     SCAR_TKIND_POLE_F32, 1u,  dw0,      (uint64_t)dw0 * 4ULL,          0, NULL, NULL) != 0) ||
+                (scar_sfield_v9_validate_f32_desc(s_base, mv.byte_len, s_descs, snd, SCAR_LID_GOLDEN_U_LANG,  SCAR_TKIND_BUF_F32,  8u,  dw0,      8ULL * dw0 * 4ULL,             0, NULL, NULL) != 0) ||
+                (scar_sfield_v9_validate_f32_desc(s_base, mv.byte_len, s_descs, snd, SCAR_LID_BEHRENS_SCHARF, SCAR_TKIND_BUF_F32,  16u, dk0,      16ULL * dk0 * 4ULL,            0, NULL, NULL) != 0) ||
+                (scar_sfield_v9_validate_f32_desc(s_base, mv.byte_len, s_descs, snd, SCAR_LID_POINT3D_POLES,  SCAR_TKIND_POLE_F32, 16u, dw0 + 3u, (16ULL * dw0 + 48ULL) * 4ULL,  0, NULL, NULL) != 0);
+        }
+        if (!bad_src) {
+            const ScarTensorDescV9* stri = NULL;
+            bad_src = (scar_sfield_v9_validate_e8_scar_op(
+                s_base, mv.byte_len, s_descs, snd,
+                SCAR_LID_TRI_COMPASS_E8, SCAR_LID_TRI_COMPASS_TERN_A, SCAR_LID_TRI_COMPASS_TERN_B,
+                db0, db0, 3u * dw0, 3u * dw0, rs, 0, 0, &stri, NULL, NULL) != 0) ||
+                (stri != NULL && stri->rank != rs); /* V5-01: unconditional rank match */
+        }
+        if (!bad_src) {
+            const ScarTensorDescV9* sp3v = NULL;
+            /* Accept both legacy unscarred (rank == 0, TA/TB absent) and scarred (rank == rs > 0, TA/TB valid) */
+            bad_src = (scar_sfield_v9_validate_e8_scar_op(
+                s_base, mv.byte_len, s_descs, snd,
+                SCAR_LID_POINT3D_VEL_E8, SCAR_LID_POINT3D_VEL_TA, SCAR_LID_POINT3D_VEL_TB,
+                64u, 64u, dw0 + 64u, dw0 + 64u, rs, 0, 0, &sp3v, NULL, NULL) != 0) ||
+                (sp3v != NULL && sp3v->rank != 0u && sp3v->rank != rs);
         }
         for (uint32_t m = 0u; m < M0 && !bad_src; ++m) {
-            const ScarTensorDescV9* sff = SRC_DESC(SCAR_LID_FLOW_F_E8(m));
-            const ScarTensorDescV9* sfw = SRC_DESC(SCAR_LID_FLOW_W_E8(m));
-            bad_src = !E8_SCALES_OK(sff) || !DESC_OK(sff, (uint64_t)(2u * rb * df0) * (in_ff0 >> 3)) || sff->rows != 2u * rb * df0 || sff->cols != in_ff0 ||
-                      !E8_SCALES_OK(sfw) || !DESC_OK(sfw, (uint64_t)(2u * rb * dw0) * (in_fw0 >> 3)) || sfw->rows != 2u * rb * dw0 || sfw->cols != in_fw0 ||
-                      sff->rank != rs || sfw->rank != rs; /* V5-01: unconditional rank match */
-            if (!bad_src && rs > 0u) {
-                const ScarTensorDescV9* sff_ta = SRC_DESC(SCAR_LID_FLOW_F_TA(m));
-                const ScarTensorDescV9* sff_tb = SRC_DESC(SCAR_LID_FLOW_F_TB(m));
-                const ScarTensorDescV9* sfw_ta = SRC_DESC(SCAR_LID_FLOW_W_TA(m));
-                const ScarTensorDescV9* sfw_tb = SRC_DESC(SCAR_LID_FLOW_W_TB(m));
-                bad_src = !DESC_OK(sff_ta, (uint64_t)sff->rank * ((in_ff0 + 3u) >> 2)) ||
-                          !DESC_OK(sff_tb, (uint64_t)(2u * rb * df0) * ((sff->rank + 3u) >> 2)) ||
-                          !DESC_OK(sfw_ta, (uint64_t)sfw->rank * ((in_fw0 + 3u) >> 2)) ||
-                          !DESC_OK(sfw_tb, (uint64_t)(2u * rb * dw0) * ((sfw->rank + 3u) >> 2));
-            }
+            const ScarTensorDescV9 *sff = NULL, *sfw = NULL;
+            bad_src =
+                (scar_sfield_v9_validate_e8_scar_op(
+                    s_base, mv.byte_len, s_descs, snd,
+                    (uint16_t)SCAR_LID_FLOW_F_E8(m), (uint16_t)SCAR_LID_FLOW_F_TA(m), (uint16_t)SCAR_LID_FLOW_F_TB(m),
+                    2u * rb * df0, 2u * rb * df0, in_ff0, in_ff0, rs, 1, 0, &sff, NULL, NULL) != 0) ||
+                (scar_sfield_v9_validate_e8_scar_op(
+                    s_base, mv.byte_len, s_descs, snd,
+                    (uint16_t)SCAR_LID_FLOW_W_E8(m), (uint16_t)SCAR_LID_FLOW_W_TA(m), (uint16_t)SCAR_LID_FLOW_W_TB(m),
+                    2u * rb * dw0, 2u * rb * dw0, in_fw0, in_fw0, rs, 1, 0, &sfw, NULL, NULL) != 0) ||
+                (sff->rank != rs) || (sfw->rank != rs);
             if (!bad_src && E0 > 0u && rm > 0u) {
-                const ScarTensorDescV9* mf_kg = SRC_DESC(SCAR_LID_FLOW_F_MOS_KG(m));
-                const ScarTensorDescV9* mf_u  = SRC_DESC(SCAR_LID_FLOW_F_MOS_U(m));
-                const ScarTensorDescV9* mf_a  = SRC_DESC(SCAR_LID_FLOW_F_MOS_A(m));
-                const ScarTensorDescV9* mf_b  = SRC_DESC(SCAR_LID_FLOW_F_MOS_B(m));
-                const ScarTensorDescV9* mw_kg = SRC_DESC(SCAR_LID_FLOW_W_MOS_KG(m));
-                const ScarTensorDescV9* mw_u  = SRC_DESC(SCAR_LID_FLOW_W_MOS_U(m));
-                const ScarTensorDescV9* mw_a  = SRC_DESC(SCAR_LID_FLOW_W_MOS_A(m));
-                const ScarTensorDescV9* mw_b  = SRC_DESC(SCAR_LID_FLOW_W_MOS_B(m));
-                bad_src = !DESC_OK(SRC_DESC(SCAR_LID_FLOW_F_MOS_P(m)), (uint64_t)E0 * dw0 * 4ULL) ||
-                          !DESC_OK(mf_kg, 2ULL * E0 * 4ULL) ||
-                          !scar_isfinite_f32(mf_kg->gamma_scar) || mf_kg->gamma_scar < 0.0f || mf_kg->gamma_scar > 64.0f ||
-                          !DESC_OK(mf_u, (uint64_t)(E0 * rm) * ((df0 + 3u) >> 2)) || mf_u->rows != E0 * rm ||
-                          !DESC_OK(mf_a, (uint64_t)(E0 * rm) * (((dw0 + db0) + 3u) >> 2)) || mf_a->rows != E0 * rm ||
-                          !DESC_OK(mf_b, (uint64_t)(E0 * rm) * ((df0 + 3u) >> 2)) || mf_b->rows != E0 * rm ||
-                          !DESC_OK(SRC_DESC(SCAR_LID_FLOW_W_MOS_P(m)), (uint64_t)E0 * df0 * 4ULL) ||
-                          !DESC_OK(mw_kg, 2ULL * E0 * 4ULL) ||
-                          !scar_isfinite_f32(mw_kg->gamma_scar) || mw_kg->gamma_scar < 0.0f || mw_kg->gamma_scar > 64.0f ||
-                          !DESC_OK(mw_u, (uint64_t)(E0 * rm) * ((dw0 + 3u) >> 2)) || mw_u->rows != E0 * rm ||
-                          !DESC_OK(mw_a, (uint64_t)(E0 * rm) * (((df0 + db0) + 3u) >> 2)) || mw_a->rows != E0 * rm ||
-                          !DESC_OK(mw_b, (uint64_t)(E0 * rm) * ((dw0 + 3u) >> 2)) || mw_b->rows != E0 * rm;
-                if (!bad_src) {
-                    const float* fkg0 = (const float*)(const void*)(s_base + mf_kg->byte_offset);
-                    const float* wkg0 = (const float*)(const void*)(s_base + mw_kg->byte_offset);
-                    for (size_t k = 0u; k < 2ULL * (size_t)E0; ++k) {
-                        if (!scar_isfinite_f32(fkg0[k]) || !scar_isfinite_f32(wkg0[k])) {
-                            bad_src = 1;
-                            break;
-                        }
-                    }
-                }
+                uint32_t rm_f = 0u, rm_w = 0u;
+                bad_src =
+                    (scar_sfield_v9_validate_mos_bank(
+                        s_base, mv.byte_len, s_descs, snd,
+                        (uint16_t)SCAR_LID_FLOW_F_MOS_P(m), (uint16_t)SCAR_LID_FLOW_F_MOS_KG(m),
+                        (uint16_t)SCAR_LID_FLOW_F_MOS_U(m), (uint16_t)SCAR_LID_FLOW_F_MOS_A(m),
+                        (uint16_t)SCAR_LID_FLOW_F_MOS_B(m),
+                        E0, dw0, dw0 + db0, df0, &rm_f, NULL, NULL, NULL, NULL, NULL) != 0) ||
+                    (scar_sfield_v9_validate_mos_bank(
+                        s_base, mv.byte_len, s_descs, snd,
+                        (uint16_t)SCAR_LID_FLOW_W_MOS_P(m), (uint16_t)SCAR_LID_FLOW_W_MOS_KG(m),
+                        (uint16_t)SCAR_LID_FLOW_W_MOS_U(m), (uint16_t)SCAR_LID_FLOW_W_MOS_A(m),
+                        (uint16_t)SCAR_LID_FLOW_W_MOS_B(m),
+                        E0, df0, df0 + db0, dw0, &rm_w, NULL, NULL, NULL, NULL, NULL) != 0) ||
+                    (rm_f != rm) || (rm_w != rm);
             }
-            if (!bad_src && !src_is_lean && (has_mix || SRC_DESC(SCAR_LID_MIX_W_E8(m)) != NULL || SRC_DESC(SCAR_LID_MIX_F_E8(m)) != NULL)) {
-                const ScarTensorDescV9* smw = SRC_DESC(SCAR_LID_MIX_W_E8(m));
-                const ScarTensorDescV9* smf = SRC_DESC(SCAR_LID_MIX_F_E8(m));
-                bad_src = !E8_SCALES_OK(smw) || !DESC_OK(smw, (uint64_t)dw0 * ((df0 + db0) >> 3)) || smw->rows != dw0 || smw->cols != df0 + db0 ||
-                          !E8_SCALES_OK(smf) || !DESC_OK(smf, (uint64_t)df0 * ((dw0 + db0) >> 3)) || smf->rows != df0 || smf->cols != dw0 + db0 ||
-                          smw->rank != 0u || smf->rank != 0u; /* V5-01: MIX_* carry no ternary scars */
+            if (!bad_src && !src_is_lean && (has_mix || SRC_DESC(SCAR_LID_MIX_W_E8(m)) != NULL || SRC_DESC(SCAR_LID_MIX_F_E8(m)) != NULL ||
+                                             SRC_DESC(SCAR_LID_MIX_W_TA(m)) != NULL || SRC_DESC(SCAR_LID_MIX_W_TB(m)) != NULL ||
+                                             SRC_DESC(SCAR_LID_MIX_F_TA(m)) != NULL || SRC_DESC(SCAR_LID_MIX_F_TB(m)) != NULL)) {
+                const ScarTensorDescV9 *smw = NULL, *smf = NULL;
+                bad_src =
+                    (scar_sfield_v9_validate_e8_scar_op(
+                        s_base, mv.byte_len, s_descs, snd,
+                        (uint16_t)SCAR_LID_MIX_W_E8(m), (uint16_t)SCAR_LID_MIX_W_TA(m), (uint16_t)SCAR_LID_MIX_W_TB(m),
+                        dw0, dw0, df0 + db0, df0 + db0, rs, 1, 0, &smw, NULL, NULL) != 0) ||
+                    (scar_sfield_v9_validate_e8_scar_op(
+                        s_base, mv.byte_len, s_descs, snd,
+                        (uint16_t)SCAR_LID_MIX_F_E8(m), (uint16_t)SCAR_LID_MIX_F_TA(m), (uint16_t)SCAR_LID_MIX_F_TB(m),
+                        df0, df0, dw0 + db0, dw0 + db0, rs, 1, 0, &smf, NULL, NULL) != 0) ||
+                    (smw->rank != 0u && smw->rank != rs) || (smf->rank != 0u && smf->rank != rs);
             }
         }
-        #undef E8_SCALES_OK
         if (bad_src) {
             scar_mmap_close(&mv);
             return -1;
         }
     }
-    #undef DESC_OK
 
     uint32_t src_f2_pb = src_is_lean ? 1u : 8u;
     uint32_t src_wy_csz = src_is_lean ? 16u : 64u;
@@ -2663,7 +3732,7 @@ static int scar_expand_or_promote_v9_internal(
     }
     uint32_t dst_golden_caps = scar_pack_golden_exec_caps(src_f2_pb, src_wy_csz);
 
-    size_t max_descs = 32u + (size_t)M1 * 20u;
+    size_t max_descs = (size_t)scar_sfield_v9_max_descriptors(M1);
     ScarDescBuilderV9 bld;
     bld.descs = (ScarTensorDescV9*)calloc(max_descs, sizeof(ScarTensorDescV9));
     if (bld.descs == NULL) {
@@ -2700,7 +3769,11 @@ static int scar_expand_or_promote_v9_internal(
         }
     }
     if (want_p3v) {
-        scar_v9_reserve_desc(&bld, SCAR_TKIND_E8_CODES, SCAR_LID_POINT3D_VEL_E8, 64u, cfg_work.d_world + 64u, 0u, 0.45f, 0.0f, 64ULL * ((cfg_work.d_world + 64u) >> 3), "point3d_vel_e8");
+        scar_v9_reserve_desc(&bld, SCAR_TKIND_E8_CODES, SCAR_LID_POINT3D_VEL_E8, 64u, cfg_work.d_world + 64u, rs, 0.45f, 0.0f, 64ULL * ((cfg_work.d_world + 64u) >> 3), "point3d_vel_e8");
+        if (rs > 0u) {
+            scar_v9_reserve_desc(&bld, SCAR_TKIND_TERN_PACKED, SCAR_LID_POINT3D_VEL_TA, rs, cfg_work.d_world + 64u, rs, 0.0f, 0.0f, (uint64_t)rs * (((cfg_work.d_world + 64u) + 3u) >> 2), "point3d_vel_ta");
+            scar_v9_reserve_desc(&bld, SCAR_TKIND_TERN_PACKED, SCAR_LID_POINT3D_VEL_TB, 64u, rs, rs, 0.0f, 0.0f, 64ULL * ((rs + 3u) >> 2), "point3d_vel_tb");
+        }
     }
 
     for (uint32_t m = 0; m < M1; ++m) {
@@ -2749,9 +3822,21 @@ static int scar_expand_or_promote_v9_internal(
 
         if (want_mix) {
             snprintf(nm, sizeof(nm), "mix_w_e8_c%u", m);
-            scar_v9_reserve_desc(&bld, SCAR_TKIND_E8_CODES, (uint16_t)SCAR_LID_MIX_W_E8(m), cfg_work.d_world, df1 + db1, 0u, 0.0f, 0.0f, (uint64_t)cfg_work.d_world * ((df1 + db1) >> 3), nm);
+            scar_v9_reserve_desc(&bld, SCAR_TKIND_E8_CODES, (uint16_t)SCAR_LID_MIX_W_E8(m), cfg_work.d_world, df1 + db1, rs, 0.0f, 0.0f, (uint64_t)cfg_work.d_world * ((df1 + db1) >> 3), nm);
+            if (rs > 0u) {
+                snprintf(nm, sizeof(nm), "mix_w_ta_c%u", m);
+                scar_v9_reserve_desc(&bld, SCAR_TKIND_TERN_PACKED, (uint16_t)SCAR_LID_MIX_W_TA(m), rs, df1 + db1, rs, 0.0f, 0.0f, (uint64_t)rs * (((df1 + db1) + 3u) >> 2), nm);
+                snprintf(nm, sizeof(nm), "mix_w_tb_c%u", m);
+                scar_v9_reserve_desc(&bld, SCAR_TKIND_TERN_PACKED, (uint16_t)SCAR_LID_MIX_W_TB(m), cfg_work.d_world, rs, rs, 0.0f, 0.0f, (uint64_t)cfg_work.d_world * ((rs + 3u) >> 2), nm);
+            }
             snprintf(nm, sizeof(nm), "mix_f_e8_c%u", m);
-            scar_v9_reserve_desc(&bld, SCAR_TKIND_E8_CODES, (uint16_t)SCAR_LID_MIX_F_E8(m), df1, cfg_work.d_world + db1, 0u, 0.0f, 0.0f, (uint64_t)df1 * ((cfg_work.d_world + db1) >> 3), nm);
+            scar_v9_reserve_desc(&bld, SCAR_TKIND_E8_CODES, (uint16_t)SCAR_LID_MIX_F_E8(m), df1, cfg_work.d_world + db1, rs, 0.0f, 0.0f, (uint64_t)df1 * ((cfg_work.d_world + db1) >> 3), nm);
+            if (rs > 0u) {
+                snprintf(nm, sizeof(nm), "mix_f_ta_c%u", m);
+                scar_v9_reserve_desc(&bld, SCAR_TKIND_TERN_PACKED, (uint16_t)SCAR_LID_MIX_F_TA(m), rs, cfg_work.d_world + db1, rs, 0.0f, 0.0f, (uint64_t)rs * (((cfg_work.d_world + db1) + 3u) >> 2), nm);
+                snprintf(nm, sizeof(nm), "mix_f_tb_c%u", m);
+                scar_v9_reserve_desc(&bld, SCAR_TKIND_TERN_PACKED, (uint16_t)SCAR_LID_MIX_F_TB(m), df1, rs, rs, 0.0f, 0.0f, (uint64_t)df1 * ((rs + 3u) >> 2), nm);
+            }
         }
     }
 
@@ -2889,21 +3974,48 @@ static int scar_expand_or_promote_v9_internal(
         }
     }
     if (want_p3v) {
+        ScarTensorDescV9* dp3v = DST_DESC(SCAR_LID_POINT3D_VEL_E8);
+        ScarTensorDescV9* dp3a = (rs > 0u) ? DST_DESC(SCAR_LID_POINT3D_VEL_TA) : NULL;
+        ScarTensorDescV9* dp3b = (rs > 0u) ? DST_DESC(SCAR_LID_POINT3D_VEL_TB) : NULL;
         if (has_p3v) {
+            const ScarTensorDescV9* sp3v = SRC_DESC(SCAR_LID_POINT3D_VEL_E8);
             ScarIsoSegMap r_p3[1] = {{0u, 0u, 64u}};
             ScarIsoSegMap c_p3[2] = {
                 {0u,  0u,               dw0},
                 {dw0, cfg_work.d_world, 64u}
             };
-            scar_expand_e8_ternary_segmented(
-                s_base, SRC_DESC(SCAR_LID_POINT3D_VEL_E8), NULL, NULL,
-                d_base, DST_DESC(SCAR_LID_POINT3D_VEL_E8), NULL, NULL,
-                r_p3, 1, c_p3, 2
-            );
+            if (sp3v->rank > 0u && rs > 0u) {
+                scar_expand_e8_ternary_segmented(
+                    s_base, sp3v, SRC_DESC(SCAR_LID_POINT3D_VEL_TA), SRC_DESC(SCAR_LID_POINT3D_VEL_TB),
+                    d_base, dp3v, dp3a, dp3b,
+                    r_p3, 1, c_p3, 2
+                );
+            } else {
+                scar_expand_e8_ternary_segmented(
+                    s_base, sp3v, NULL, NULL,
+                    d_base, dp3v, NULL, NULL,
+                    r_p3, 1, c_p3, 2
+                );
+                if (rs > 0u && dp3a != NULL && dp3b != NULL) {
+                    if (scar_seed_ternary_scar_zero_gamma(d_base + dp3a->byte_offset, d_base + dp3b->byte_offset,
+                                                          64u, cfg_work.d_world + 64u, rs, 1409ULL) != 0) {
+                        free(d_base);
+                        free(bld.descs);
+                        scar_mmap_close(&mv);
+                        return -1;
+                    }
+                    dp3v->rank = rs;
+                    dp3v->gamma_scar = 0.0f;
+                }
+            }
         } else {
-            ScarTensorDescV9* dp3v = DST_DESC(SCAR_LID_POINT3D_VEL_E8);
-            float dummy_g = 0.0f;
-            if (scar_seed_e8_ternary_operator(64, (int)(cfg_work.d_world + 64u), 0, 0.45f, 1409ULL, d_base + dp3v->byte_offset, NULL, NULL, &dummy_g) != 0) {
+            if (scar_seed_e8_ternary_operator(
+                    64, (int)(cfg_work.d_world + 64u), (int)rs, 0.45f, 1409ULL,
+                    d_base + dp3v->byte_offset,
+                    dp3a ? (d_base + dp3a->byte_offset) : NULL,
+                    dp3b ? (d_base + dp3b->byte_offset) : NULL,
+                    &dp3v->gamma_scar
+                ) != 0) {
                 free(d_base);
                 free(bld.descs);
                 scar_mmap_close(&mv);
@@ -3073,24 +4185,64 @@ static int scar_expand_or_promote_v9_internal(
             }
 
             if (want_mix) {
+                ScarTensorDescV9* dmw  = DST_DESC(SCAR_LID_MIX_W_E8(m));
+                ScarTensorDescV9* dmwa = (rs > 0u) ? DST_DESC(SCAR_LID_MIX_W_TA(m)) : NULL;
+                ScarTensorDescV9* dmwb = (rs > 0u) ? DST_DESC(SCAR_LID_MIX_W_TB(m)) : NULL;
+                ScarTensorDescV9* dmf  = DST_DESC(SCAR_LID_MIX_F_E8(m));
+                ScarTensorDescV9* dmfa = (rs > 0u) ? DST_DESC(SCAR_LID_MIX_F_TA(m)) : NULL;
+                ScarTensorDescV9* dmfb = (rs > 0u) ? DST_DESC(SCAR_LID_MIX_F_TB(m)) : NULL;
                 if (has_mix && !src_is_lean && SRC_DESC(SCAR_LID_MIX_W_E8(m)) != NULL && SRC_DESC(SCAR_LID_MIX_F_E8(m)) != NULL) {
+                    const ScarTensorDescV9* smw = SRC_DESC(SCAR_LID_MIX_W_E8(m));
+                    const ScarTensorDescV9* smf = SRC_DESC(SCAR_LID_MIX_F_E8(m));
                     ScarIsoSegMap r_mw[1] = {{0u, 0u, dw0}};
                     ScarIsoSegMap c_mw[2] = {{0u, 0u, df0}, {df0, df1, db0}};
-                    scar_expand_e8_ternary_segmented(
-                        s_base, SRC_DESC(SCAR_LID_MIX_W_E8(m)), NULL, NULL,
-                        d_base, DST_DESC(SCAR_LID_MIX_W_E8(m)), NULL, NULL,
-                        r_mw, 1, c_mw, 2
-                    );
+                    if (smw->rank > 0u && rs > 0u) {
+                        scar_expand_e8_ternary_segmented(
+                            s_base, smw, SRC_DESC(SCAR_LID_MIX_W_TA(m)), SRC_DESC(SCAR_LID_MIX_W_TB(m)),
+                            d_base, dmw, dmwa, dmwb,
+                            r_mw, 1, c_mw, 2
+                        );
+                    } else {
+                        scar_expand_e8_ternary_segmented(
+                            s_base, smw, NULL, NULL,
+                            d_base, dmw, NULL, NULL,
+                            r_mw, 1, c_mw, 2
+                        );
+                        if (rs > 0u && dmwa != NULL && dmwb != NULL) {
+                            if (scar_seed_ternary_scar_zero_gamma(d_base + dmwa->byte_offset, d_base + dmwb->byte_offset,
+                                                                  cfg_work.d_world, df1 + db1, rs, 6007ULL + m * 59ULL) != 0) {
+                                seed_err = 1;
+                            }
+                            dmw->rank = rs;
+                            dmw->gamma_scar = 0.0f;
+                        }
+                    }
                     ScarIsoSegMap r_mf[1] = {{0u, 0u, df0}};
                     ScarIsoSegMap c_mf[2] = {{0u, 0u, dw0}, {dw0, cfg_work.d_world, db0}};
-                    scar_expand_e8_ternary_segmented(
-                        s_base, SRC_DESC(SCAR_LID_MIX_F_E8(m)), NULL, NULL,
-                        d_base, DST_DESC(SCAR_LID_MIX_F_E8(m)), NULL, NULL,
-                        r_mf, 1, c_mf, 2
-                    );
+                    if (smf->rank > 0u && rs > 0u) {
+                        scar_expand_e8_ternary_segmented(
+                            s_base, smf, SRC_DESC(SCAR_LID_MIX_F_TA(m)), SRC_DESC(SCAR_LID_MIX_F_TB(m)),
+                            d_base, dmf, dmfa, dmfb,
+                            r_mf, 1, c_mf, 2
+                        );
+                    } else if (!seed_err) {
+                        scar_expand_e8_ternary_segmented(
+                            s_base, smf, NULL, NULL,
+                            d_base, dmf, NULL, NULL,
+                            r_mf, 1, c_mf, 2
+                        );
+                        if (rs > 0u && dmfa != NULL && dmfb != NULL) {
+                            if (scar_seed_ternary_scar_zero_gamma(d_base + dmfa->byte_offset, d_base + dmfb->byte_offset,
+                                                                  df1, cfg_work.d_world + db1, rs, 6101ULL + m * 61ULL) != 0) {
+                                seed_err = 1;
+                            }
+                            dmf->rank = rs;
+                            dmf->gamma_scar = 0.0f;
+                        }
+                    }
                 } else {
-                    if (scar_seed_periodic64_mixer_e8(d_base, DST_DESC(SCAR_LID_MIX_W_E8(m)), cfg_work.d_world, df1 + db1, 6007ULL + m * 59ULL) != 0 ||
-                        scar_seed_periodic64_mixer_e8(d_base, DST_DESC(SCAR_LID_MIX_F_E8(m)), df1, cfg_work.d_world + db1, 6101ULL + m * 61ULL) != 0) {
+                    if (scar_seed_periodic64_mixer_e8(d_base, dmw, dmwa, dmwb, cfg_work.d_world, df1 + db1, rs, 6007ULL + m * 59ULL) != 0 ||
+                        scar_seed_periodic64_mixer_e8(d_base, dmf, dmfa, dmfb, df1, cfg_work.d_world + db1, rs, 6101ULL + m * 61ULL) != 0) {
                         seed_err = 1;
                     }
                 }
@@ -3112,8 +4264,16 @@ static int scar_expand_or_promote_v9_internal(
                 seed_err = 1;
             }
             if (!seed_err && want_mix) {
-                if (scar_seed_periodic64_mixer_e8(d_base, DST_DESC(SCAR_LID_MIX_W_E8(m)), cfg_work.d_world, df1 + db1, 6007ULL + m * 59ULL) != 0 ||
-                    scar_seed_periodic64_mixer_e8(d_base, DST_DESC(SCAR_LID_MIX_F_E8(m)), df1, cfg_work.d_world + db1, 6101ULL + m * 61ULL) != 0) {
+                if (scar_seed_periodic64_mixer_e8(
+                        d_base, DST_DESC(SCAR_LID_MIX_W_E8(m)),
+                        rs ? DST_DESC(SCAR_LID_MIX_W_TA(m)) : NULL,
+                        rs ? DST_DESC(SCAR_LID_MIX_W_TB(m)) : NULL,
+                        cfg_work.d_world, df1 + db1, rs, 6007ULL + m * 59ULL) != 0 ||
+                    scar_seed_periodic64_mixer_e8(
+                        d_base, DST_DESC(SCAR_LID_MIX_F_E8(m)),
+                        rs ? DST_DESC(SCAR_LID_MIX_F_TA(m)) : NULL,
+                        rs ? DST_DESC(SCAR_LID_MIX_F_TB(m)) : NULL,
+                        df1, cfg_work.d_world + db1, rs, 6101ULL + m * 61ULL) != 0) {
                     seed_err = 1;
                 }
             }
@@ -3305,4 +4465,5 @@ void scar_auto_grow_default_config(ScarAutoGrowConfig* cfg, uint32_t d_model_ini
     cfg->voronoi_stall_thresh = 0.0025f;
     cfg->min_live_grad_norm   = 1e-3f;
     cfg->plateau_rel_tol      = 0.010f;
+    cfg->frontier_scouts      = 2u;
 }

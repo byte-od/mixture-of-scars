@@ -1,0 +1,151 @@
+[OVERNIGHT A100 START 2026-11-28T22:34:01-03:00] GPU=NVIDIA RTX PRO 6000 Blackwell Server Edition (95.0 GiB) | d_form=512 d_world=768 d_bus=512 cycles=6 wave_lags=(1, 2, 4, 7, 11, 19) | bsz_cands=[144, 120, 96, 72] seq=448 scouts=4x | target_hours=10.43h (until 09:00 BRT) | out_dir=/content/out_overnight
+<unknown>:662: SyntaxWarning: invalid escape sequence '\('
+<unknown>:663: SyntaxWarning: invalid escape sequence '\)'
+<unknown>:1349: SyntaxWarning: invalid escape sequence '\]'
+<unknown>:1352: SyntaxWarning: invalid escape sequence '\]'
+<unknown>:1354: SyntaxWarning: invalid escape sequence '\]'
+<unknown>:1357: SyntaxWarning: invalid escape sequence '\]'
+<unknown>:1541: SyntaxWarning: invalid escape sequence '\ '
+<unknown>:1876: SyntaxWarning: invalid escape sequence '\ '
+<unknown>:37: SyntaxWarning: invalid escape sequence '\Z'
+<unknown>:68: SyntaxWarning: invalid escape sequence '\A'
+<unknown>:31: SyntaxWarning: invalid escape sequence '\s'
+<unknown>:79: SyntaxWarning: invalid escape sequence '\s'
+<unknown>:29: SyntaxWarning: invalid escape sequence '\_'
+<unknown>:212: SyntaxWarning: invalid escape sequence '\d'
+<unknown>:294: SyntaxWarning: invalid escape sequence '\d'
+<unknown>:429: SyntaxWarning: invalid escape sequence '\s'
+<unknown>:957: SyntaxWarning: invalid escape sequence '\?'
+<unknown>:36: SyntaxWarning: invalid escape sequence '\d'
+<unknown>:141: SyntaxWarning: invalid escape sequence '\Z'
+<unknown>:44: SyntaxWarning: invalid escape sequence '\.'
+<unknown>:46: SyntaxWarning: invalid escape sequence '\s'
+<unknown>:78: SyntaxWarning: invalid escape sequence '\.'
+<unknown>:16: SyntaxWarning: invalid escape sequence '\.'
+<unknown>:17: SyntaxWarning: invalid escape sequence '\.'
+<unknown>:18: SyntaxWarning: invalid escape sequence '\s'
+<unknown>:21: SyntaxWarning: invalid escape sequence '\.'
+<unknown>:144: SyntaxWarning: invalid escape sequence '\&'
+<unknown>:9: SyntaxWarning: invalid escape sequence '\s'
+<unknown>:48: SyntaxWarning: invalid escape sequence '\/'
+<unknown>:47: SyntaxWarning: invalid escape sequence '\P'
+<unknown>:294: SyntaxWarning: invalid escape sequence '\d'
+<unknown>:367: SyntaxWarning: invalid escape sequence '\d'
+<unknown>:370: SyntaxWarning: invalid escape sequence '\d'
+<unknown>:191: SyntaxWarning: invalid escape sequence '\/'
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+[CORPUS READY 2026-11-28T22:34:57-03:00] python_funcs=6000 wikimedia={'pt': 2500, 'en': 2500, 'es': 2500, 'fr': 2500}
+[SELECTED OPTIMAL BSZ=96] active_bytes_per_step=43,008 | scout_bytes_per_step=172,032
+[PHASE-0 step=1 2026-11-28T22:37:40-03:00] loss_cap=1.6134 s/st=42.31s vram_mb=57261.2
+[PHASE-0 step=2 2026-11-28T22:38:13-03:00] loss_cap=1.5316 s/st=42.75s vram_mb=57261.2
+[PHASE-0 step=3 2026-11-28T22:38:47-03:00] loss_cap=1.4227 s/st=39.67s vram_mb=57262.4
+[PHASE-0 step=4 2026-11-28T22:39:19-03:00] loss_cap=1.3381 s/st=37.89s vram_mb=57262.4
+[PHASE-0 step=5 2026-11-28T22:39:57-03:00] loss_cap=1.2581 s/st=35.91s vram_mb=57262.4
+[PHASE-0 step=6 2026-11-28T22:40:30-03:00] loss_cap=1.1992 s/st=37.10s vram_mb=57262.4
+[PHASE-0 step=7 2026-11-28T22:41:04-03:00] loss_cap=1.1401 s/st=36.58s vram_mb=57262.4
+[PHASE-0 step=8 2026-11-28T22:41:36-03:00] loss_cap=1.1022 s/st=36.07s vram_mb=57262.4
+[PHASE-0 step=9 2026-11-28T22:42:10-03:00] loss_cap=1.0610 s/st=35.77s vram_mb=57264.2
+[PHASE-0 step=10 2026-11-28T22:42:45-03:00] loss_cap=1.0393 s/st=34.81s vram_mb=57264.2
+[PHASE-0 step=15 2026-11-28T22:45:32-03:00] loss_cap=0.9526 s/st=34.33s vram_mb=57264.2
+[PHASE-0 step=20 2026-11-28T22:48:22-03:00] loss_cap=0.9103 s/st=34.23s vram_mb=57264.2
+[PHASE-0 step=25 2026-11-28T22:51:08-03:00] loss_cap=0.8896 s/st=34.02s vram_mb=57264.2
+[PHASE-0 step=30 2026-11-28T22:53:58-03:00] loss_cap=0.8593 s/st=34.03s vram_mb=57264.2
+[PHASE-0 step=35 2026-11-28T22:56:45-03:00] loss_cap=0.8373 s/st=33.94s vram_mb=57264.9
+[PHASE-0 step=40 2026-11-28T22:59:34-03:00] loss_cap=0.8217 s/st=33.92s vram_mb=57264.9
+[PHASE-0 step=45 2026-11-28T23:02:22-03:00] loss_cap=0.8000 s/st=33.88s vram_mb=57264.9
+[PHASE-0 step=50 2026-11-28T23:05:12-03:00] loss_cap=0.7841 s/st=33.90s vram_mb=57264.9
+[PHASE-0 step=55 2026-11-28T23:08:02-03:00] loss_cap=0.7932 s/st=33.90s vram_mb=57264.9
+[PHASE-0 step=60 2026-11-28T23:10:49-03:00] loss_cap=0.7830 s/st=33.86s vram_mb=57264.9
+[PHASE-0 step=80 2026-11-28T23:21:42-03:00] loss_cap=0.7557 s/st=33.55s vram_mb=57265.0
+[PHASE-0 step=100 2026-11-28T23:32:30-03:00] loss_cap=0.7299 s/st=33.33s vram_mb=57266.1
+[PHASE-0 step=120 2026-11-28T23:43:17-03:00] loss_cap=0.6906 s/st=33.16s vram_mb=57266.7
+[PHASE-0 CHECKPOINT SAVED 2026-11-28T23:47:04-03:00] steps=127
+[OVERNIGHT step=147 (Found)] loss_cap=0.4722 vac=0.0000 s/st=35.00s vram=57670.3MB
+[CHECKPOINT #1 2026-11-29T00:12:13-03:00] pt_bpb=3.6747 en_bpb=4.4684 uniq4g=1.0 vram=57670.3MB
+[OVERNIGHT step=167 (Found)] loss_cap=0.3401 vac=0.0002 s/st=47.52s vram=57670.3MB
+[CHECKPOINT #2 2026-11-29T00:35:44-03:00] pt_bpb=3.9576 en_bpb=4.4348 uniq4g=1.0 vram=57670.3MB
+[OVERNIGHT step=187 (Found)] loss_cap=0.3783 vac=0.0011 s/st=51.72s vram=57670.3MB
+[CHECKPOINT #3 2026-11-29T00:59:09-03:00] pt_bpb=3.8357 en_bpb=3.9356 uniq4g=1.0 vram=57670.3MB
+[OVERNIGHT step=207 (Found)] loss_cap=0.2936 vac=0.0000 s/st=53.80s vram=57670.3MB
+[OVERNIGHT step=227 (Found)] loss_cap=0.3819 vac=0.0000 s/st=50.10s vram=57670.3MB
+[CHECKPOINT #4 2026-11-29T01:22:48-03:00] pt_bpb=3.6689 en_bpb=4.3603 uniq4g=1.0 vram=57670.3MB
+[OVERNIGHT step=247 (Found)] loss_cap=0.2448 vac=0.0006 s/st=51.77s vram=57671.7MB
+[CHECKPOINT #5 2026-11-29T01:46:21-03:00] pt_bpb=3.5021 en_bpb=3.9602 uniq4g=1.0 vram=57671.7MB
+[OVERNIGHT step=267 (Found)] loss_cap=0.4343 vac=0.0000 s/st=52.95s vram=57671.7MB
+[CHECKPOINT #6 2026-11-29T02:09:57-03:00] pt_bpb=3.5782 en_bpb=3.8239 uniq4g=0.9871 vram=57671.7MB
+[OVERNIGHT step=287 (Found)] loss_cap=0.2804 vac=0.0000 s/st=53.86s vram=57671.7MB
+[OVERNIGHT step=307 (Found)] loss_cap=0.3717 vac=0.0000 s/st=51.78s vram=57671.7MB
+[CHECKPOINT #7 2026-11-29T02:33:37-03:00] pt_bpb=3.3642 en_bpb=3.7516 uniq4g=0.9717 vram=57672.9MB
+[OVERNIGHT step=327 (Found)] loss_cap=0.1951 vac=0.0001 s/st=52.62s vram=57672.9MB
+[CHECKPOINT #8 2026-11-29T02:57:05-03:00] pt_bpb=3.3912 en_bpb=3.7149 uniq4g=0.9 vram=57672.9MB
+[OVERNIGHT step=347 (Found)] loss_cap=0.3696 vac=0.0000 s/st=53.30s vram=57672.9MB
+[CHECKPOINT #9 2026-11-29T03:20:36-03:00] pt_bpb=3.419 en_bpb=3.6975 uniq4g=1.0 vram=57672.9MB
+[OVERNIGHT step=367 (Found)] loss_cap=0.2260 vac=0.0000 s/st=53.87s vram=57672.9MB
+[MOS MOUNTED 2026-11-29T03:35:18-03:00] top_k=2 with 4 rank-16 specialists!
+[OVERNIGHT step=387 (MoS)] loss_cap=0.3728 vac=0.0000 s/st=52.53s vram=58169.0MB
+[CHECKPOINT #10 2026-11-29T03:45:09-03:00] pt_bpb=3.2964 en_bpb=3.6472 uniq4g=1.0 vram=58169.0MB
+[CHECKPOINT #11 2026-11-29T04:09:04-03:00] pt_bpb=3.355 en_bpb=3.5806 uniq4g=1.0 vram=58175.7MB
+[OVERNIGHT step=407 (MoS)] loss_cap=0.1769 vac=0.0000 s/st=56.61s vram=58175.7MB
+[CHECKPOINT #12 2026-11-29T04:33:12-03:00] pt_bpb=3.353 en_bpb=3.648 uniq4g=1.0 vram=58177.1MB
+[OVERNIGHT step=427 (MoS)] loss_cap=0.3791 vac=0.0000 s/st=58.41s vram=58177.1MB
+[CHECKPOINT #13 2026-11-29T04:57:15-03:00] pt_bpb=3.3521 en_bpb=3.5961 uniq4g=1.0 vram=58177.6MB
+[OVERNIGHT step=447 (MoS)] loss_cap=0.1502 vac=0.0000 s/st=60.01s vram=58177.6MB
+[CHECKPOINT #14 2026-11-29T05:21:19-03:00] pt_bpb=3.4422 en_bpb=3.813 uniq4g=0.9 vram=58177.6MB
+[OVERNIGHT step=467 (MoS)] loss_cap=0.3574 vac=0.0000 s/st=61.38s vram=58177.6MB
+[CHECKPOINT #15 2026-11-29T05:45:21-03:00] pt_bpb=3.5173 en_bpb=3.8284 uniq4g=1.0 vram=58177.6MB
+[CHECKPOINT #16 2026-11-29T06:09:23-03:00] pt_bpb=3.4495 en_bpb=3.6952 uniq4g=1.0 vram=58177.6MB
+[OVERNIGHT step=487 (MoS)] loss_cap=0.1561 vac=0.0000 s/st=64.12s vram=58177.6MB
+[CHECKPOINT #17 2026-11-29T06:33:53-03:00] pt_bpb=3.5004 en_bpb=3.6682 uniq4g=1.0 vram=58177.6MB
+[OVERNIGHT step=507 (MoS)] loss_cap=0.3650 vac=0.0000 s/st=65.18s vram=58177.6MB
+[CHECKPOINT #18 2026-11-29T06:57:50-03:00] pt_bpb=3.3882 en_bpb=3.5964 uniq4g=1.0 vram=58177.6MB
+[OVERNIGHT step=527 (MoS)] loss_cap=0.1247 vac=0.0000 s/st=66.34s vram=58178.2MB
+[CHECKPOINT #19 2026-11-29T07:22:07-03:00] pt_bpb=3.412 en_bpb=3.6081 uniq4g=1.0 vram=58178.2MB
+[CHECKPOINT #20 2026-11-29T07:46:25-03:00] pt_bpb=3.3676 en_bpb=3.5751 uniq4g=1.0 vram=58178.2MB
+
+=== [HOT-RESUME V2 OBSERVATORY DEPLOYED AT CKPT #20 (STEP 542)] ===
+[OVERNIGHT A100 START 2026-11-29T07:48:41-03:00] GPU=NVIDIA RTX PRO 6000 Blackwell Server Edition (95.0 GiB) | d_form=512 d_world=768 d_bus=512 cycles=6 wave_lags=(1, 2, 4, 7, 11, 19) | bsz_cands=[144, 120, 96, 72] seq=448 scouts=4x | target_hours=1.19h (until 09:00 BRT) | out_dir=/content/out_overnight
+<unknown>:662: SyntaxWarning: invalid escape sequence '\('
+<unknown>:663: SyntaxWarning: invalid escape sequence '\)'
+<unknown>:1349: SyntaxWarning: invalid escape sequence '\]'
+<unknown>:1352: SyntaxWarning: invalid escape sequence '\]'
+<unknown>:1354: SyntaxWarning: invalid escape sequence '\]'
+<unknown>:1357: SyntaxWarning: invalid escape sequence '\]'
+<unknown>:1541: SyntaxWarning: invalid escape sequence '\ '
+<unknown>:1876: SyntaxWarning: invalid escape sequence '\ '
+<unknown>:37: SyntaxWarning: invalid escape sequence '\Z'
+<unknown>:68: SyntaxWarning: invalid escape sequence '\A'
+<unknown>:31: SyntaxWarning: invalid escape sequence '\s'
+<unknown>:79: SyntaxWarning: invalid escape sequence '\s'
+<unknown>:29: SyntaxWarning: invalid escape sequence '\_'
+<unknown>:212: SyntaxWarning: invalid escape sequence '\d'
+<unknown>:294: SyntaxWarning: invalid escape sequence '\d'
+<unknown>:429: SyntaxWarning: invalid escape sequence '\s'
+<unknown>:957: SyntaxWarning: invalid escape sequence '\?'
+<unknown>:36: SyntaxWarning: invalid escape sequence '\d'
+<unknown>:141: SyntaxWarning: invalid escape sequence '\Z'
+<unknown>:44: SyntaxWarning: invalid escape sequence '\.'
+<unknown>:46: SyntaxWarning: invalid escape sequence '\s'
+<unknown>:78: SyntaxWarning: invalid escape sequence '\.'
+<unknown>:16: SyntaxWarning: invalid escape sequence '\.'
+<unknown>:17: SyntaxWarning: invalid escape sequence '\.'
+<unknown>:18: SyntaxWarning: invalid escape sequence '\s'
+<unknown>:21: SyntaxWarning: invalid escape sequence '\.'
+<unknown>:144: SyntaxWarning: invalid escape sequence '\&'
+<unknown>:9: SyntaxWarning: invalid escape sequence '\s'
+<unknown>:48: SyntaxWarning: invalid escape sequence '\/'
+<unknown>:47: SyntaxWarning: invalid escape sequence '\P'
+<unknown>:294: SyntaxWarning: invalid escape sequence '\d'
+<unknown>:367: SyntaxWarning: invalid escape sequence '\d'
+<unknown>:370: SyntaxWarning: invalid escape sequence '\d'
+<unknown>:191: SyntaxWarning: invalid escape sequence '\/'
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+[CORPUS READY 2026-11-29T07:49:25-03:00] python_funcs=6000 wikimedia={'pt': 2500, 'en': 2500, 'es': 2500, 'fr': 2500}
+[SELECTED OPTIMAL BSZ=96] active_bytes_per_step=43,008 | scout_bytes_per_step=172,032
+[OVERNIGHT step=543 (MoS)] loss_cap=0.4589 vac=0.0000 s/st=62.66s vram=56128.8MB
+[OVERNIGHT step=562 (MoS)] loss_cap=0.3671 vac=0.0000 s/st=58.60s vram=58188.6MB
+[CHECKPOINT #21 2026-11-29T08:21:34-03:00] pt_bpb=3.2998 en_bpb=3.7642 uniq4g=0.9 vram=58188.6MB
+[OVERNIGHT step=572 (MoS)] loss_cap=0.3662 vac=0.0000 s/st=75.48s vram=58188.6MB
+[OVERNIGHT step=582 (MoS)] loss_cap=0.1720 vac=0.0000 s/st=71.24s vram=58188.6MB
+[CHECKPOINT #22 2026-11-29T08:50:33-03:00] pt_bpb=3.408 en_bpb=3.67 uniq4g=1.0 vram=58188.6MB
+
+[OVERNIGHT A100 COMPLETE 2026-11-29T09:01:21-03:00] steps=584 sfield=30710400B

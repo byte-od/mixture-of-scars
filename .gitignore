@@ -7,6 +7,10 @@ __pycache__/
 *.so
 *.dylib
 
+# Native C11/Metal/CUDA build outputs
+native/build*/
+legacy/**/__pycache__/
+
 # Distribution / packaging
 .Python
 build/
@@ -76,10 +80,13 @@ models/qwen25_72b_mos_v2/*
 !models/qwen25_72b_mos_v2/mos_manifest.json
 data/public_physical_benchmarks/*
 !data/public_physical_benchmarks/manifest_sha256.json
+!data/public_physical_benchmarks/manifest_expanded_v2_sha256.json
 !artifacts/pointscar_v1/pointscar_v1_shard.bin
 !artifacts/scarnative_v6/*.bin
 !artifacts/scarnative_v6/*.scarstore
 !artifacts/scar_lean_colab/*.log
+!artifacts/scar_titan_colab/*.log
+!legacy/artifacts/**/*.log
 artifacts/*.tar.gz
 artifacts/scarfield_v*/
 webgpu_dist/

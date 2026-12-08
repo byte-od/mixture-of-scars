@@ -24,8 +24,10 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "scar_codec_internal.h"
 #include "scar_math_2e.h"
 #include "scar_model_layout.h"
+#include "scar_operator_core.h"
 
 #include <fcntl.h>
 #include <float.h>
@@ -35,14 +37,6 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
-
-extern void scar_ensure_global_luts(void);
-extern const float (*scar_get_canonical_e8_lut(void))[8];
-extern uint8_t scar_conway_sloane_encode_vec8_fast(const float x_raw[8]);
-extern float scar_simd_dot_f32(const float* a, const float* b, int n);
-extern void scar_simd_axpy_f32(float alpha, const float* x, float* y, int n);
-extern void scar_jacobi_svd_tall_f64(int rows, int cols, const double* w_in, double* u_out, double* s_out, double* v_out);
-extern int scar_write_all_fd(int fd, const void* buf, size_t len);
 
 static inline int uscar_check_range(uint64_t off, size_t len, size_t file_len) {
     if (off < 64ULL || off > (uint64_t)file_len) return 0;
@@ -524,13 +518,19 @@ static int uscar_validate_cartridge_slot(
 }
 
 /* Recomputes ONLY bucket b's Cholesky L_b, cached dual poles P_tilde_b, and self_gain_b (M <= 64) */
-static void uscar_refresh_bucket_duals(
+void uscar_v2_refresh_bucket_duals(
     uint8_t* base,
     const UScarHeaderV2* hdr,
     UScarBucketDirEntry* bkt
 ) {
+    if (base == NULL || hdr == NULL || bkt == NULL) {
+        return;
+    }
     uint32_t dw = (uint32_t)hdr->d_world;
     uint32_t cap = hdr->max_leaf_cap;
+    if (dw == 0u || cap == 0u || cap > 64u) {
+        return;
+    }
     uint32_t m = bkt->leaf_count;
     if (m > cap) m = cap;
 
@@ -559,127 +559,108 @@ static void uscar_refresh_bucket_duals(
         is_act[i] = wiped ? 0u : 1u;
     }
 
-    double L[64 * 64];
-    memset(L, 0, sizeof(L));
-    double lam = (hdr->biorth_lambda > 1e-6f) ? (double)hdr->biorth_lambda : 1e-3;
-
-    for (uint32_t i = 0; i < m; ++i) {
-        for (uint32_t j = 0; j <= i; ++j) {
-            double g_ij = 0.0;
-            if (is_act[i] && is_act[j]) {
-                g_ij = uscar_dot_f64_sanitized(poles + (size_t)i * dw, poles + (size_t)j * dw, dw);
-                if (i == j) g_ij += lam;
-            } else if (i == j) {
-                g_ij = 1.0;
-            }
-            double sum = g_ij;
-            for (uint32_t p = 0; p < j; ++p) {
-                sum -= L[i * m + p] * L[j * m + p];
-            }
-            if (i == j) {
-                L[i * m + i] = (sum > 1e-12) ? sqrt(sum) : 1e-6;
-            } else {
-                L[i * m + j] = sum / L[j * m + j];
-            }
-            chol[i * cap + j] = scar_clamp_f64_to_f32(L[i * m + j]);
-        }
-    }
-
-    /* Solve (L L^T) P_tilde = P_b across d_world columns */
-    for (uint32_t d = 0; d < dw; ++d) {
-        double y[64];
-        for (uint32_t i = 0; i < m; ++i) {
-            double s = is_act[i] ? (double)scar_sanitize_f32(poles[(size_t)i * dw + d]) : 0.0;
-            for (uint32_t p = 0; p < i; ++p) {
-                s -= L[i * m + p] * y[p];
-            }
-            y[i] = s / L[i * m + i];
-        }
-        for (int i = (int)m - 1; i >= 0; --i) {
-            double s = y[i];
-            for (uint32_t p = (uint32_t)i + 1u; p < m; ++p) {
-                s -= L[p * m + (uint32_t)i] * y[p];
-            }
-            y[i] = s / L[(uint32_t)i * m + (uint32_t)i];
-            duals[(size_t)i * dw + d] = is_act[i] ? scar_clamp_f64_to_f32(y[i]) : 0.0f;
-        }
-    }
-
-    for (uint32_t i = 0; i < m; ++i) {
-        if (is_act[i]) {
-            double sg64 = uscar_dot_f64_sanitized(poles + (size_t)i * dw, duals + (size_t)i * dw, dw);
-            float sg = scar_clamp_f64_to_f32(sg64);
-            gains[i] = (sg > 1e-6f) ? sg : 1e-6f;
-        } else {
-            gains[i] = 0.0f;
-        }
-    }
+    double lam = (scar_isfinite_f32(hdr->biorth_lambda) && hdr->biorth_lambda > 1e-6f)
+        ? (double)hdr->biorth_lambda : 1e-3;
+    (void)scar_biorth_refresh_duals_2e_f32(
+        poles, is_act, m, dw, lam, duals, chol, cap, gains, NULL
+    );
 }
 
-/* In-place FP64 SPD Cholesky solver: A [n, n] * X [n, nrhs] = B [n, nrhs] */
+/* In-place FP64 SPD Cholesky solver: A [n, n] * X [n, nrhs] = B [n, nrhs]
+ * Delegates factorization + col 0 to canonical scar_spd_cholesky_solve_f64, then
+ * reuses the in-place lower Cholesky factor L for columns 1..nrhs-1. */
 static int uscar_spd_cholesky_solve_f64(int n, int nrhs, double* a_spd, double* b_io) {
-    size_t sn = (size_t)n;
-    size_t snr = (size_t)nrhs;
-    double max_diag = 0.0;
-    for (int i = 0; i < n; ++i) {
-        double d_ii = a_spd[(size_t)i * sn + (size_t)i];
-        if (!isfinite(d_ii)) return -1;
-        if (fabs(d_ii) > max_diag) max_diag = fabs(d_ii);
+    if (n <= 0 || nrhs <= 0 || a_spd == NULL || b_io == NULL) {
+        return -1;
     }
-    double eps_diag = fmax(1e-12, 1e-12 * max_diag);
+    const size_t sn = (size_t)n;
+    const size_t snr = (size_t)nrhs;
 
-    for (int i = 0; i < n; ++i) {
-        size_t si = (size_t)i;
-        for (int j = 0; j <= i; ++j) {
-            size_t sj = (size_t)j;
-            double sum = a_spd[si * sn + sj];
-            if (!isfinite(sum)) return -1;
-            for (int p = 0; p < j; ++p) {
-                size_t sp = (size_t)p;
-                sum -= a_spd[si * sn + sp] * a_spd[sj * sn + sp];
-            }
-            if (!isfinite(sum)) return -1;
-            if (i == j) {
-                a_spd[si * sn + si] = (sum > eps_diag) ? sqrt(sum) : sqrt(eps_diag);
-            } else {
-                a_spd[si * sn + sj] = sum / a_spd[sj * sn + sj];
-            }
-            if (!isfinite(a_spd[si * sn + sj])) return -1;
-        }
+    double stack_col[256];
+    double* col_buf = (sn <= 256u) ? stack_col : (double*)malloc(sn * sizeof(double));
+    if (col_buf == NULL) {
+        return -1;
     }
-    for (int i = 0; i < n; ++i) {
-        size_t si = (size_t)i;
-        double inv_d = 1.0 / a_spd[si * sn + si];
-        if (!isfinite(inv_d)) return -1;
-        for (int c = 0; c < nrhs; ++c) {
-            size_t sc = (size_t)c;
-            double sum = b_io[si * snr + sc];
+    for (size_t i = 0u; i < sn; ++i) {
+        col_buf[i] = b_io[i * snr];
+    }
+    int rc = scar_spd_cholesky_solve_f64(a_spd, col_buf, col_buf, (uint32_t)n);
+    if (rc != 0) {
+        if (col_buf != stack_col) free(col_buf);
+        return -1;
+    }
+    for (size_t i = 0u; i < sn; ++i) {
+        b_io[i * snr] = col_buf[i];
+    }
+    if (col_buf != stack_col) free(col_buf);
+
+    for (size_t c = 1u; c < snr; ++c) {
+        for (size_t i = 0u; i < sn; ++i) {
+            double sum = b_io[i * snr + c];
             if (!isfinite(sum)) return -1;
-            for (int p = 0; p < i; ++p) {
-                size_t sp = (size_t)p;
-                sum -= a_spd[si * sn + sp] * b_io[sp * snr + sc];
+            for (size_t p = 0u; p < i; ++p) {
+                sum -= a_spd[i * sn + p] * b_io[p * snr + c];
             }
-            double val = sum * inv_d;
+            double val = sum / a_spd[i * sn + i];
             if (!isfinite(val)) return -1;
-            b_io[si * snr + sc] = val;
+            b_io[i * snr + c] = val;
         }
-    }
-    for (int i = n - 1; i >= 0; --i) {
-        size_t si = (size_t)i;
-        double inv_d = 1.0 / a_spd[si * sn + si];
-        if (!isfinite(inv_d)) return -1;
-        for (int c = 0; c < nrhs; ++c) {
-            size_t sc = (size_t)c;
-            double sum = b_io[si * snr + sc];
-            for (int p = i + 1; p < n; ++p) {
-                size_t sp = (size_t)p;
-                sum -= a_spd[sp * sn + si] * b_io[sp * snr + sc];
+        for (size_t ii = sn; ii > 0u; --ii) {
+            size_t i = ii - 1u;
+            double sum = b_io[i * snr + c];
+            for (size_t p = i + 1u; p < sn; ++p) {
+                sum -= a_spd[p * sn + i] * b_io[p * snr + c];
             }
-            double val = sum * inv_d;
+            double val = sum / a_spd[i * sn + i];
             if (!isfinite(val)) return -1;
-            b_io[si * snr + sc] = val;
+            b_io[i * snr + c] = val;
         }
     }
+    return 0;
+}
+
+/* Single-source deterministic Gosset E8 bucket centroid builder [num_buckets, d_world >> 3] */
+int uscar_v2_build_bucket_centroids_e8(
+    uint32_t num_buckets,
+    uint32_t d_world,
+    uint8_t* out_ce8
+) {
+    if (out_ce8 == NULL || num_buckets == 0u || num_buckets > 16777216u ||
+        d_world < 8u || d_world > 65535u || (d_world & 7u) != 0u) {
+        return -1;
+    }
+    if ((size_t)d_world > SIZE_MAX / sizeof(float)) {
+        return -1;
+    }
+    size_t row_bytes = (size_t)d_world * sizeof(float);
+    if ((size_t)num_buckets > SIZE_MAX / row_bytes) {
+        return -1;
+    }
+    scar_ensure_global_luts();
+    float* centroids_f32 = (float*)malloc((size_t)num_buckets * row_bytes);
+    float* rot_buf = (float*)malloc(row_bytes);
+    if (centroids_f32 == NULL || rot_buf == NULL) {
+        free(centroids_f32);
+        free(rot_buf);
+        return -1;
+    }
+    scar_build_harmonic_unit_frame_f32(centroids_f32, (int)num_buckets, (int)d_world, 0x55534341525632ULL);
+    float sqrt_dw = sqrtf((float)d_world);
+    size_t ng8 = (size_t)(d_world >> 3);
+
+    for (uint32_t b = 0u; b < num_buckets; ++b) {
+        uscar_rotate_world_vec(centroids_f32 + (size_t)b * (size_t)d_world, rot_buf, d_world);
+        uint8_t* ce8 = out_ce8 + (size_t)b * ng8;
+        for (size_t g = 0u; g < ng8; ++g) {
+            float v8[8];
+            for (int d = 0; d < 8; ++d) {
+                v8[d] = rot_buf[(g << 3) + (size_t)d] * sqrt_dw;
+            }
+            ce8[g] = scar_conway_sloane_encode_vec8_fast(v8);
+        }
+    }
+    free(centroids_f32);
+    free(rot_buf);
     return 0;
 }
 
@@ -739,16 +720,13 @@ int uscar_v2_create_file(
     UScarBucketDirEntry* dir = (UScarBucketDirEntry*)(void*)(img + dir_off);
     UScarCartridgeMeta* metas = (UScarCartridgeMeta*)(void*)(img + meta_off);
 
-    float* centroids_f32 = (float*)malloc((size_t)num_buckets * d_world * sizeof(float));
-    float* rot_buf = (float*)malloc((size_t)d_world * sizeof(float));
-    if (centroids_f32 == NULL || rot_buf == NULL) {
-        free(centroids_f32);
-        free(rot_buf);
+    size_t ng8 = (size_t)(d_world >> 3);
+    uint8_t* ce8_packed = (uint8_t*)malloc((size_t)num_buckets * ng8);
+    if (ce8_packed == NULL || uscar_v2_build_bucket_centroids_e8(num_buckets, d_world, ce8_packed) != 0) {
+        free(ce8_packed);
         free(img);
         return -1;
     }
-    scar_build_harmonic_unit_frame_f32(centroids_f32, (int)num_buckets, (int)d_world, 0x55534341525632ULL);
-    float sqrt_dw = sqrtf((float)d_world);
 
     for (uint32_t b = 0; b < num_buckets; ++b) {
         dir[b].bucket_id = b;
@@ -760,16 +738,9 @@ int uscar_v2_create_file(
         dir[b].cholesky_l_off  = cur; cur += chol_stride;
         dir[b].self_gain_off   = cur; cur += gain_stride;
 
-        uscar_rotate_world_vec(centroids_f32 + (size_t)b * d_world, rot_buf, d_world);
-        uint8_t* ce8 = img + dir[b].centroid_e8_off;
-        for (uint32_t g = 0; g < (d_world >> 3); ++g) {
-            float v8[8];
-            for (int d = 0; d < 8; ++d) v8[d] = rot_buf[(g << 3) + d] * sqrt_dw;
-            ce8[g] = scar_conway_sloane_encode_vec8_fast(v8);
-        }
+        memcpy(img + dir[b].centroid_e8_off, ce8_packed + (size_t)b * ng8, ng8);
     }
-    free(centroids_f32);
-    free(rot_buf);
+    free(ce8_packed);
 
     /* Pre-assign 64B-aligned payload offsets for every cartridge slot */
     for (uint32_t c = 0; c < max_carts; ++c) {
@@ -929,7 +900,7 @@ static int uscar_wipe_matching_except(
     /* Pass 3: Refresh each dirty bucket once and fold bkt_slab + dir CRC deltas */
     for (uint32_t k = 0u; k < n_dirty; ++k) {
         UScarBucketDirEntry* bkt = &dir[dirty[k].b_id];
-        uscar_refresh_bucket_duals(base, io_hdr, bkt);
+        uscar_v2_refresh_bucket_duals(base, io_hdr, bkt);
         uint32_t h_bslab_new = ~scar_crc32_compute(base + dirty[k].slab_off, dirty[k].slab_len, 0xFFFFFFFFu);
         crc_diff ^= scar_crc32_shift_zeros(dirty[k].h_bslab_old ^ h_bslab_new, file_len - (dirty[k].slab_off + dirty[k].slab_len));
         size_t bkt_dir_off = (size_t)((const uint8_t*)bkt - base);
@@ -1342,7 +1313,7 @@ int uscar_v2_mint_rrr_cartridge(
     free(b_mat);
 
     /* Refresh ONLY best_bkt's Cholesky L_b & cached dual poles P_tilde_b! */
-    uscar_refresh_bucket_duals(base, &hdr, bkt);
+    uscar_v2_refresh_bucket_duals(base, &hdr, bkt);
 
     /* O(1) GF(2) delta CRC32 update over the 4 modified regions */
     uint32_t h_slot_new  = ~scar_crc32_compute(base + slot_off, slot_len, 0xFFFFFFFFu);

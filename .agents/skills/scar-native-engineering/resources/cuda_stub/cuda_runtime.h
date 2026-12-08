@@ -57,12 +57,14 @@ __device__ float ldexpf(float, int);
 __device__ float frexpf(float, int*);
 __device__ float copysignf(float, float);
 }
+#if !defined(__GLIBCXX__) && (__cplusplus < 202302L)
 namespace std {
 __device__ inline bool isfinite(float x) { return (__builtin_fabsf(x) <= 3.402823466e+38f); }
 __device__ inline bool isfinite(double x) { return (__builtin_fabs(x) <= 1.7976931348623157e+308); }
 __device__ inline bool isnan(float x) { return x != x; }
 __device__ inline bool isnan(double x) { return x != x; }
 }
+#endif
 
 struct uint3 { unsigned int x, y, z; };
 struct int3  { int x, y, z; };

@@ -1,0 +1,160 @@
+# native/Makefile.physics
+# Isolated Sovereign Build & 5-Gate Verifier for Scientific ScarCodec (MIG-01..06) & Physics Lab (MIG-07).
+# Strictly writes ONLY inside build_physics/ and build_physics_san/ — ZERO interference with native/build/!
+
+UNAME_S := $(shell uname -s)
+UNAME_M := $(shell uname -m)
+
+CC      ?= clang
+CXX     ?= clang++
+NVCC    ?= nvcc
+
+BUILD     := build_physics
+BUILD_SAN := build_physics_san
+CUDA_STUB := ../.agents/skills/scar-native-engineering/resources/cuda_stub
+
+INCLUDES := -Iinclude
+CFLAGS_BASE   := -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Werror $(INCLUDES)
+CXXFLAGS_BASE := -std=c++20 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Werror $(INCLUDES)
+SAN_FLAGS     := -O1 -g -fPIC -fno-omit-frame-pointer -fsanitize=address,undefined,alignment -fno-sanitize-recover=all -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Werror $(INCLUDES)
+
+ifeq ($(UNAME_M),x86_64)
+    CFLAGS_BASE += -mavx2 -mfma
+endif
+
+ifeq ($(UNAME_S),Darwin)
+    SHARED_EXT     := dylib
+    DYLIB_SCI      := -dynamiclib -Wl,-install_name,@rpath/libscar_scientific.dylib
+    DYLIB_METAL    := -dynamiclib -Wl,-install_name,@rpath/libscar_scientific_metal.dylib
+    RPATH_FLAG     := -Wl,-rpath,@loader_path
+    HOST_LIBS      := -lm
+    METAL_LIBS     := -framework Metal -framework Foundation
+    HAS_METAL_DEF  := -DSCAR_HAS_METAL=1
+else
+    SHARED_EXT     := so
+    DYLIB_SCI      := -shared -Wl,-soname,libscar_scientific.so
+    DYLIB_METAL    := -shared
+    RPATH_FLAG     := -Wl,-rpath,'$$ORIGIN'
+    HOST_LIBS      := -lm -lpthread
+    METAL_LIBS     :=
+    HAS_METAL_DEF  :=
+endif
+
+# Canonical core + scientific codec & Physics Lab sources (zero sed patching, single unified dylib)
+CORE_RO_SRCS := \
+    src/c99/scar_codec_simd.c \
+    src/c99/scar_operator_core.c \
+    src/c99/scar_container.c \
+    src/c99/scar_zarr3_codec.c \
+    src/c99/scar_uscar_v2.c \
+    src/corpus/scar_corpus_ppmi.c
+
+SCI_SRCS := \
+    src/c99/scar_scientific_2d.c \
+    src/c99/scar_scientific_nd_zarr.c \
+    src/c99/scar_scientific_scache_proj.c \
+    src/physics/scar_deflate_sha256.c \
+    src/physics/scar_physics_io.c \
+    src/physics/scar_physics_dsp_synth.c
+
+.PHONY: all build_prod build_san gates clean
+
+all: build_prod
+
+$(BUILD):
+	mkdir -p $(BUILD)
+
+$(BUILD_SAN):
+	mkdir -p $(BUILD_SAN)
+
+build_prod: $(BUILD)
+	$(CC) $(CFLAGS_BASE) $(DYLIB_SCI) $(CORE_RO_SRCS) $(SCI_SRCS) -o $(BUILD)/libscar_scientific.$(SHARED_EXT) $(HOST_LIBS)
+ifeq ($(UNAME_S),Darwin)
+	@if xcrun -sdk macosx -f metal >/dev/null 2>&1; then \
+		xcrun -sdk macosx metal -fno-fast-math $(INCLUDES) -c src/metal/scar_infer_shaders.metal -o $(BUILD)/scar.air && \
+		xcrun -sdk macosx metallib $(BUILD)/scar.air -o $(BUILD)/scar.metallib; \
+	else \
+		rm -f $(BUILD)/scar.air $(BUILD)/scar.metallib; \
+	fi
+	$(CXX) $(CXXFLAGS_BASE) -fobjc-arc $(DYLIB_METAL) src/metal/scar_scientific_metal.mm \
+	    $(BUILD)/libscar_scientific.$(SHARED_EXT) $(RPATH_FLAG) \
+	    $(METAL_LIBS) -o $(BUILD)/libscar_scientific_metal.$(SHARED_EXT)
+	$(CC) $(CFLAGS_BASE) $(HAS_METAL_DEF) tests/test_scar_scientific_adversarial.c \
+	    $(BUILD)/libscar_scientific_metal.$(SHARED_EXT) $(BUILD)/libscar_scientific.$(SHARED_EXT) \
+	    $(RPATH_FLAG) $(METAL_LIBS) -o $(BUILD)/test_scar_scientific_adversarial $(HOST_LIBS)
+else
+	$(CC) $(CFLAGS_BASE) tests/test_scar_scientific_adversarial.c \
+	    $(BUILD)/libscar_scientific.$(SHARED_EXT) \
+	    $(RPATH_FLAG) -o $(BUILD)/test_scar_scientific_adversarial $(HOST_LIBS)
+endif
+	$(CC) $(CFLAGS_BASE) tools/scar_physics_bench.c \
+	    $(BUILD)/libscar_scientific.$(SHARED_EXT) \
+	    $(RPATH_FLAG) -o $(BUILD)/scar-physics-bench $(HOST_LIBS)
+
+build_san: $(BUILD_SAN)
+	$(CC) -std=c11 $(SAN_FLAGS) $(DYLIB_SCI) $(CORE_RO_SRCS) $(SCI_SRCS) -o $(BUILD_SAN)/libscar_scientific.$(SHARED_EXT) $(HOST_LIBS)
+ifeq ($(UNAME_S),Darwin)
+	@if xcrun -sdk macosx -f metal >/dev/null 2>&1; then \
+		xcrun -sdk macosx metal -fno-fast-math $(INCLUDES) -c src/metal/scar_infer_shaders.metal -o $(BUILD_SAN)/scar.air && \
+		xcrun -sdk macosx metallib $(BUILD_SAN)/scar.air -o $(BUILD_SAN)/scar.metallib; \
+	else \
+		rm -f $(BUILD_SAN)/scar.air $(BUILD_SAN)/scar.metallib; \
+	fi
+	$(CXX) -std=c++20 $(SAN_FLAGS) -fobjc-arc $(DYLIB_METAL) src/metal/scar_scientific_metal.mm \
+	    $(BUILD_SAN)/libscar_scientific.$(SHARED_EXT) $(RPATH_FLAG) \
+	    $(METAL_LIBS) -o $(BUILD_SAN)/libscar_scientific_metal.$(SHARED_EXT)
+	$(CC) -std=c11 $(SAN_FLAGS) $(HAS_METAL_DEF) tests/test_scar_scientific_adversarial.c \
+	    $(BUILD_SAN)/libscar_scientific_metal.$(SHARED_EXT) $(BUILD_SAN)/libscar_scientific.$(SHARED_EXT) \
+	    $(RPATH_FLAG) $(METAL_LIBS) -o $(BUILD_SAN)/test_scar_scientific_adversarial $(HOST_LIBS)
+else
+	$(CC) -std=c11 $(SAN_FLAGS) tests/test_scar_scientific_adversarial.c \
+	    $(BUILD_SAN)/libscar_scientific.$(SHARED_EXT) \
+	    $(RPATH_FLAG) -o $(BUILD_SAN)/test_scar_scientific_adversarial $(HOST_LIBS)
+endif
+	$(CC) -std=c11 $(SAN_FLAGS) tools/scar_physics_bench.c \
+	    $(BUILD_SAN)/libscar_scientific.$(SHARED_EXT) \
+	    $(RPATH_FLAG) -o $(BUILD_SAN)/scar-physics-bench $(HOST_LIBS)
+
+gates:
+	@echo "=== [Physics Gate 1/5] Headers C11 & C++20 (-Wall -Wextra -Wconversion -Wshadow -Werror) ==="
+	@for h in include/scar_scientific_codec.h include/scar_physics_lab.h; do \
+	    $(CC) -std=c11 -x c-header $(INCLUDES) -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$$h" || exit 1; \
+	    $(CXX) -std=c++20 -x c++-header $(INCLUDES) -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$$h" || exit 1; \
+	done
+	@echo "=== [Physics Gate 2/5] CUDA sm_80 Device+Host Syntax Check (src/cuda/scar_scientific_cuda.cu) ==="
+	$(CXX) -std=c++20 -x cuda --cuda-gpu-arch=sm_80 --cuda-device-only -nocudainc -nocudalib -D__CUDACC__ \
+	    -I$(CUDA_STUB) $(INCLUDES) -Isrc/cuda -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only src/cuda/scar_scientific_cuda.cu
+	$(CXX) -std=c++20 -x cuda --cuda-gpu-arch=sm_80 --cuda-host-only -nocudainc -nocudalib -D__CUDACC__ \
+	    -I$(CUDA_STUB) $(INCLUDES) -Isrc/cuda -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only src/cuda/scar_scientific_cuda.cu
+	@echo "=== [Physics Gate 3/5] Static Sovereignty Audit (Zero-Autograd / Zero-Gaussian / Zero-Legacy) ==="
+	@if grep -rnE '(\.backward\(|torch::|torch\.|autograd::|curand_normal|normal_distribution|\brandn\(|\berff?\(|\bexpf?\(-)' \
+	    include/scar_scientific_codec.h include/scar_physics_lab.h \
+	    src/c99/scar_scientific_*.c src/physics/ src/metal/scar_scientific_metal.mm \
+	    src/cuda/scar_scientific_cuda.cu tools/scar_physics_bench.c tests/test_scar_scientific_adversarial.c; then \
+	    echo "[FAIL] Forbidden token detected!" >&2; exit 1; \
+	fi
+	@echo "=== [Physics Gate 4/5] ASan + UBSan + Alignment + -Werror Suite ==="
+	$(MAKE) -f Makefile.physics build_san
+ifeq ($(UNAME_S),Darwin)
+	/usr/bin/lockf -k /tmp/scar_mps_gpu.lock env SCAR_REQUIRE_PHYSICS_CORPUS=1 ./$(BUILD_SAN)/test_scar_scientific_adversarial
+else
+	SCAR_REQUIRE_PHYSICS_CORPUS=1 ./$(BUILD_SAN)/test_scar_scientific_adversarial
+endif
+	./$(BUILD_SAN)/scar-physics-bench verify-sha256 --data-dir ../data/public_physical_benchmarks
+	./$(BUILD_SAN)/scar-physics-bench gather-bench --rows 64 --cols 128 --iters 200
+	./$(BUILD_SAN)/scar-physics-bench rfi-filter --n-ant 32 --jammer-amp 1000
+	@if ./$(BUILD_SAN)/scar-physics-bench gather-bench --bad-flag 2>/dev/null; then echo "[FAIL] CLI accepted unknown flag!" >&2; exit 1; fi
+	@if ./$(BUILD_SAN)/scar-physics-bench gather-bench --rows 0 2>/dev/null; then echo "[FAIL] CLI accepted --rows 0!" >&2; exit 1; fi
+	rm -rf $(BUILD_SAN)
+	@echo "=== [Physics Gate 5/5] Production -O3 Suite + Live 16-File SHA-256 Physics Lab Benchmark ==="
+	$(MAKE) -f Makefile.physics build_prod
+ifeq ($(UNAME_S),Darwin)
+	/usr/bin/lockf -k /tmp/scar_mps_gpu.lock env SCAR_REQUIRE_PHYSICS_CORPUS=1 ./$(BUILD)/test_scar_scientific_adversarial
+else
+	SCAR_REQUIRE_PHYSICS_CORPUS=1 ./$(BUILD)/test_scar_scientific_adversarial
+endif
+	./$(BUILD)/scar-physics-bench bench-all --data-dir ../data/public_physical_benchmarks --out $(BUILD)/scar_physics_native_audit.txt --stel $(BUILD)/scar_physics_native_audit.stel
+	@echo "=== ALL 5 SCIENTIFIC & PHYSICS LAB SOVEREIGN GATES PASSED 100% ==="
+
+clean:
+	rm -rf $(BUILD) $(BUILD_SAN)

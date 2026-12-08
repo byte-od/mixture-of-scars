@@ -26,18 +26,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
-
-extern int scar_expand_model_v9_isometric(
-    const char* in_path,
-    const char* out_path,
-    uint32_t target_d_form,
-    uint32_t target_d_world,
-    uint32_t target_d_bus,
-    uint32_t target_d_key,
-    uint32_t target_cycles
-);
 
 #define CHECK_TRUE(cond, msg)                                                              \
     do {                                                                                   \
@@ -1183,18 +1174,20 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         scar_cpu_bus_state_free(&s_cos);
         scar_lean_cpu_free(t_cos);
 
-        static const char* const kLeanBins[7] = {
+        static const char* const kLeanBins[8] = {
             "build_san/scar_lean_metal",
+            "build_san/scar_lean_cpu",
             "build/scar_lean_cpu",
             "build/scar_lean",
-            "./scar_lean_cpu",
-            "./scar_lean",
             "native/build/scar_lean_cpu",
-            "native/build/scar_lean"
+            "native/build/scar_lean",
+            "./scar_lean_cpu",
+            "./scar_lean"
         };
         const char* lean_bin = NULL;
-        for (int bi = 0; bi < 7; ++bi) {
-            if (access(kLeanBins[bi], X_OK) == 0) {
+        for (int bi = 0; bi < 8; ++bi) {
+            struct stat st_bin;
+            if (stat(kLeanBins[bi], &st_bin) == 0 && S_ISREG(st_bin.st_mode) && access(kLeanBins[bi], X_OK) == 0) {
                 lean_bin = kLeanBins[bi];
                 break;
             }
@@ -1209,7 +1202,7 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
             /* Positive cases: standard --cosine-lr, --steps 1 boundary (0.0), and --auto-grow with subnormal 1e-42 */
             static const char* const kGoodArgs[3] = {
                 "--steps 3 --cosine-lr --lr-min-scale 0.20",
-                "--steps 1 --cosine-lr --lr-min-scale -0.0",
+                "--steps 1 --cosine-lr --lr-min-scale 0.0",
                 "--steps 4 --auto-grow --grow-d-world 64 --grow-cycles 1 --grow-experts 4 --cosine-lr --lr-min-scale 1e-42"
             };
             for (int gi = 0; gi < 3; ++gi) {
@@ -1227,15 +1220,17 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
                 unlink(p_cli_ok);
             }
 
-            /* Negative cases: > 1.0, < 0.0, nan, inf, leading space, and missing trailing value */
-            static const char* const kBadArgs[5] = {
+            /* Negative cases: > 1.0, < 0.0, -0.0, -1e-50 (underflow), nan, inf, leading space */
+            static const char* const kBadArgs[7] = {
                 "--lr-min-scale 1.50",
                 "--lr-min-scale -0.10",
+                "--lr-min-scale -0.0",
+                "--lr-min-scale -1e-50",
                 "--lr-min-scale nan",
                 "--lr-min-scale inf",
                 "--lr-min-scale ' 0.20'"
             };
-            for (int bi = 0; bi < 5; ++bi) {
+            for (int bi = 0; bi < 7; ++bi) {
                 unlink(p_cli_bad);
                 snprintf(cmd, sizeof(cmd),
                          "%s train --d-model 64 --steps 2 --batch 1 --seq-len 16 %s --out %s >/dev/null 2>&1",
@@ -1253,6 +1248,60 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
                        access(p_cli_bad, F_OK) != 0,
                        "scar_lean failed to reject trailing --lr-min-scale without value");
             unlink(p_cli_bad);
+
+            /* Wave 1: `scar_lean eval` CLI happy-path & fail-closed negative checks */
+            char p_eval_sh[512];
+            CHECK_TRUE(scar_fmt_tmp_path(p_eval_sh, sizeof(p_eval_sh), "scar_lean_eval_cli_%d.scarshard", pid) == 0,
+                       "scar_lean eval shard tmp path failed");
+            uint8_t eval_corp[1024];
+            for (size_t i = 0u; i < sizeof(eval_corp); ++i) {
+                eval_corp[i] = (uint8_t)("Scar Lean canonical eval CLI check.\n"[i % 36u]);
+            }
+            CHECK_TRUE(scar_shard_pack_utf8(p_eval_sh, eval_corp, sizeof(eval_corp), 128u) == 0,
+                       "scar_lean eval pack shard failed");
+            snprintf(cmd, sizeof(cmd),
+                     "%s eval --model %s --val-shard %s --backend cpu --batch 1 --seq-len 32 --windows 2 --ghost-branches 2 --ghost-horizon 4 >/dev/null 2>&1",
+                     lean_bin, p_lean64, p_eval_sh);
+            int rc_ev_ok = system(cmd);
+            CHECK_TRUE(rc_ev_ok != -1 && WIFEXITED(rc_ev_ok) && WEXITSTATUS(rc_ev_ok) == 0,
+                       "scar_lean eval positive CLI failed");
+
+            snprintf(cmd, sizeof(cmd), "%s eval --model %s --val-shard %s --backend bogus >/dev/null 2>&1",
+                     lean_bin, p_lean64, p_eval_sh);
+            int rc_ev_bad = system(cmd);
+            CHECK_TRUE(rc_ev_bad != -1 && WIFEXITED(rc_ev_bad) && WEXITSTATUS(rc_ev_bad) > 0 && WEXITSTATUS(rc_ev_bad) < 126,
+                       "scar_lean eval failed to reject invalid --backend");
+
+            snprintf(cmd, sizeof(cmd), "%s eval --model %s --val-shard %s --unknown-flag >/dev/null 2>&1",
+                     lean_bin, p_lean64, p_eval_sh);
+            int rc_ev_unk = system(cmd);
+            CHECK_TRUE(rc_ev_unk != -1 && WIFEXITED(rc_ev_unk) && WEXITSTATUS(rc_ev_unk) > 0 && WEXITSTATUS(rc_ev_unk) < 126,
+                       "scar_lean eval failed to reject unknown flag");
+
+            snprintf(cmd, sizeof(cmd), "%s eval --model %s --val-shard %s --backend cpu --batch 1 --seq-len 16 --windows 2 --ghost-branches 0 --ghost-horizon 0 >/dev/null 2>&1",
+                     lean_bin, p_lean64, p_eval_sh);
+            int rc_ev_g0 = system(cmd);
+            CHECK_TRUE(rc_ev_g0 != -1 && WIFEXITED(rc_ev_g0) && WEXITSTATUS(rc_ev_g0) == 0,
+                       "scar_lean eval failed on --ghost-branches 0 --ghost-horizon 0");
+
+            snprintf(cmd, sizeof(cmd), "%s eval --model %s --val-shard %s --ghost-branches 2 --ghost-horizon 0 >/dev/null 2>&1",
+                     lean_bin, p_lean64, p_eval_sh);
+            int rc_ev_gh0 = system(cmd);
+            CHECK_TRUE(rc_ev_gh0 != -1 && WIFEXITED(rc_ev_gh0) && WEXITSTATUS(rc_ev_gh0) > 0 && WEXITSTATUS(rc_ev_gh0) < 126,
+                       "scar_lean eval failed to reject --ghost-branches 2 --ghost-horizon 0");
+
+            snprintf(cmd, sizeof(cmd), "%s eval --model %s --val-shard %s --ref-shard '' >/dev/null 2>&1",
+                     lean_bin, p_lean64, p_eval_sh);
+            int rc_ev_er = system(cmd);
+            CHECK_TRUE(rc_ev_er != -1 && WIFEXITED(rc_ev_er) && WEXITSTATUS(rc_ev_er) > 0 && WEXITSTATUS(rc_ev_er) < 126,
+                       "scar_lean eval failed to reject empty --ref-shard");
+
+            snprintf(cmd, sizeof(cmd), "%s eval --model %s --val-shard %s --uscar '' >/dev/null 2>&1",
+                     lean_bin, p_lean64, p_eval_sh);
+            int rc_ev_eu = system(cmd);
+            CHECK_TRUE(rc_ev_eu != -1 && WIFEXITED(rc_ev_eu) && WEXITSTATUS(rc_ev_eu) > 0 && WEXITSTATUS(rc_ev_eu) < 126,
+                       "scar_lean eval failed to reject empty --uscar");
+            unlink(p_eval_sh);
         }
     }
 
@@ -1268,12 +1317,342 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
     return 0;
 }
 
+/* ============================================================================
+ * Gate 6 (Wave 2): Lean PointScarFlow 3D Unified Scar (scar_rank=5, POINT3D_VEL_TA/TB)
+ * ============================================================================ */
+static int test_gate6_lean_3d_unified_scar_rank5(void) {
+    const int pid = (int)getpid();
+    char p_3d5[512];
+    CHECK_TRUE(scar_fmt_tmp_path(p_3d5, sizeof(p_3d5), "scar_lean_g6_3d_r5_%d.sfield.scar", pid) == 0,
+               "Gate 6: tmp path failed");
+
+    const char* seed6 = "Wave-2 Lean PointScarFlow 3D Unified Scar Operator (scar_rank=5, TA/TB).\n";
+    ScarEngineConfig c6;
+    scar_lean_default_config(&c6, 64u);
+    c6.enable_point_3d = 1u;
+    c6.scar_rank       = 5u;
+
+    ScarLeanCpuTrainer* tr6 = NULL;
+    CHECK_TRUE(scar_lean_cpu_init_from_t0(&c6, (const uint8_t*)seed6, strlen(seed6), NULL, &tr6) == 0 && tr6 != NULL,
+               "Gate 6: init Lean 3D r=5 failed");
+    ScarBusStateO1 st6;
+    CHECK_TRUE(scar_lean_cpu_bus_state_init(tr6, 2u, &st6) == 0, "Gate 6: bus state init failed");
+
+    uint8_t seq6[2 * 32];
+    for (size_t i = 0u; i < sizeof(seq6); ++i) seq6[i] = (uint8_t)seed6[(i + (i / 32u) * 5u) % strlen(seed6)];
+    uint64_t total_tern_flips = 0ULL;
+    float last_loss_3d = 0.0f;
+    for (int s = 0; s < 4; ++s) {
+        memset(st6.arena_ptr, 0, st6.total_allocated_bytes);
+        ScarLeanStepMetrics m6;
+        CHECK_TRUE(scar_lean_cpu_train_step_no_grad(tr6, &st6, seq6, NULL, 2u, 32u, 0.08f, 0.08f, &m6) == 0,
+                   "Gate 6: train step failed");
+        CHECK_TRUE(m6.nan_inf_count == 0u && scar_isfinite_f32(m6.loss_point_flow_3d) && m6.loss_point_flow_3d > 0.0f,
+                   "Gate 6: invalid 3D loss or NaN/Inf");
+        total_tern_flips += m6.ternary_flips;
+        last_loss_3d = m6.loss_point_flow_3d;
+    }
+
+    CHECK_TRUE(scar_lean_cpu_export_v9(tr6, p_3d5) == 0, "Gate 6: export v9 failed");
+
+    /* Verify POINT3D_VEL_E8/TA/TB present with rank == 5 and trailing 2-bit slots masked to 00 */
+    {
+        ScarMmapView mv;
+        CHECK_TRUE(scar_mmap_open(p_3d5, 0, &mv) == 0, "Gate 6: mmap open failed");
+        const uint8_t* b = (const uint8_t*)mv.base_ptr;
+        ScarFieldHeaderV9 h;
+        memcpy(&h, b, sizeof(h));
+        const ScarTensorDescV9* ds = (const ScarTensorDescV9*)(const void*)(b + h.desc_offset);
+        int seen_e8 = 0, seen_ta = 0, seen_tb = 0;
+        for (uint32_t i = 0u; i < h.num_descriptors; ++i) {
+            if (ds[i].layer_id == (uint16_t)SCAR_LID_POINT3D_VEL_E8) {
+                CHECK_TRUE(ds[i].rank == 5u && scar_isfinite_f32(ds[i].gamma_scar), "Gate 6: P3D_E8 rank != 5");
+                seen_e8 = 1;
+            } else if (ds[i].layer_id == (uint16_t)SCAR_LID_POINT3D_VEL_TA) {
+                CHECK_TRUE(ds[i].rows == 5u && ds[i].cols == 128u && ds[i].byte_len == 5u * 32u, "Gate 6: P3D_TA dims invalid");
+                seen_ta = 1;
+            } else if (ds[i].layer_id == (uint16_t)SCAR_LID_POINT3D_VEL_TB) {
+                CHECK_TRUE(ds[i].rows == 64u && ds[i].cols == 5u && ds[i].byte_len == 64u * 2u, "Gate 6: P3D_TB dims invalid");
+                const uint8_t* tb = b + ds[i].byte_offset;
+                for (uint32_t r = 0u; r < 64u; ++r) {
+                    CHECK_TRUE((tb[r * 2u + 1u] & 0xFCu) == 0u, "Gate 6: P3D_TB trailing 2-bit slots unmasked");
+                }
+                seen_tb = 1;
+            }
+        }
+        scar_mmap_close(&mv);
+        CHECK_TRUE(seen_e8 && seen_ta && seen_tb, "Gate 6: missing POINT3D_VEL_E8/TA/TB in exported Lean v9");
+    }
+
+    /* Verify exact 0.0-drift 3D inference parity between live trainer and reloaded CPU engine */
+    ScarCpuEngine* e6 = NULL;
+    CHECK_TRUE(scar_cpu_engine_load_mmap(p_3d5, NULL, &e6) == 0 && e6 != NULL, "Gate 6: reload failed");
+    float zw6[64], xyz_tr[16 * 3], xyz_eng[16 * 3];
+    CHECK_TRUE(scar_cpu_encode_world_prompt(e6, seq6, 32u, zw6) == 0 &&
+               scar_lean_cpu_point_flow_3d_infer(tr6, zw6, 16u, 4u, xyz_tr) == 0 &&
+               scar_cpu_point_flow_3d_infer(e6, zw6, 16u, 4u, xyz_eng) == 0,
+               "Gate 6: 3D infer failed");
+    float max_diff = 0.0f;
+    for (int k = 0; k < 48; ++k) {
+        CHECK_TRUE(scar_isfinite_f32(xyz_tr[k]) && scar_isfinite_f32(xyz_eng[k]), "Gate 6: non-finite 3D output");
+        float d = fabsf(xyz_tr[k] - xyz_eng[k]);
+        if (d > max_diff) max_diff = d;
+    }
+    CHECK_TRUE(max_diff < 1e-5f, "Gate 6: Lean trainer vs exported engine 3D scar parity drifted!");
+
+    scar_cpu_engine_free(e6);
+    scar_cpu_bus_state_free(&st6);
+    scar_lean_cpu_free(tr6);
+    unlink(p_3d5);
+    printf("[PASS] Gate 6: Wave 2 Lean 3D Unified Scar r=5 (loss_3d=%.4f, tern_flips=%llu, max_3d_diff=%.2e)\n",
+           last_loss_3d, (unsigned long long)total_tern_flips, max_diff);
+    return 0;
+}
+
+/* ============================================================================
+ * Gate 7 (Milestone M7-1): O(1)-in-M Cycle Workspace + Analytical GoldenSlice
+ *                          Stiefel Update (U U^T = I_8) + scar_rank>=1 Guard
+ * ============================================================================ */
+static int test_gate7_m71_multicycle_and_goldenslice_adjoint(void) {
+    const int pid = (int)getpid();
+    char p_u0[512], p_u1[512], p_bad[512];
+    CHECK_TRUE(scar_fmt_tmp_path(p_u0, sizeof(p_u0), "scar_lean_g7_u0_%d.sfield.scar", pid) == 0 &&
+               scar_fmt_tmp_path(p_u1, sizeof(p_u1), "scar_lean_g7_u1_%d.sfield.scar", pid) == 0 &&
+               scar_fmt_tmp_path(p_bad, sizeof(p_bad), "scar_lean_g7_bad_%d.sfield.scar", pid) == 0,
+               "Gate 7: tmp path failed");
+
+    const char* seed7 =
+        "Milestone M7-1 Multi-Cycle O(1) Cayley Inline Update & GoldenSlice Analytical Adjoint.\n"
+        "Stiefel manifold U U^T = I_8 preserved via 2-pass FP64 MGS2 orthonormalization.\n";
+
+    /* 7a. scar_lean_cpu_init_from_t0 & CLI reject scar_rank == 0u */
+    {
+        ScarEngineConfig c0;
+        scar_lean_default_config(&c0, 64u);
+        c0.scar_rank = 0u;
+        ScarLeanCpuTrainer* tr0 = NULL;
+        CHECK_TRUE(scar_lean_cpu_init_from_t0(&c0, (const uint8_t*)seed7, strlen(seed7), NULL, &tr0) != 0 && tr0 == NULL,
+                   "Gate 7a: scar_lean_cpu_init_from_t0 accepted scar_rank == 0u!");
+
+        const char* lean_cands[4] = {
+            "./build_san/scar_lean_cpu", "./scar_lean_cpu", "./build/scar_lean_cpu", "./native/build/scar_lean_cpu"
+        };
+        const char* lean_bin = NULL;
+        for (int li = 0; li < 4; ++li) {
+            if (access(lean_cands[li], X_OK) == 0) { lean_bin = lean_cands[li]; break; }
+        }
+        CHECK_TRUE(lean_bin != NULL, "Gate 7a: scar_lean_cpu binary not found!");
+        {
+            char cmd[1024];
+            snprintf(cmd, sizeof(cmd), "%s train --d-model 64 --steps 1 --scar-rank 0 --out %s >/dev/null 2>&1", lean_bin, p_bad);
+            int rc = system(cmd);
+            CHECK_TRUE(rc != -1 && WIFEXITED(rc) && WEXITSTATUS(rc) > 0 && WEXITSTATUS(rc) < 126,
+                       "Gate 7a: scar_lean_cpu train accepted --scar-rank 0!");
+            unlink(p_bad);
+        }
+    }
+
+    /* 7b. M = 2 cycles: inline E8 update (no O(M*m_act) cyc_cache), GoldenSlice updates & stays U U^T = I_8, loss descends */
+    ScarEngineConfig c7;
+    scar_lean_default_config(&c7, 64u);
+    c7.num_cycles      = 2u;
+    c7.scar_rank       = 4u;
+    c7.num_mos_experts = 4u;
+    c7.mos_top_k       = 1u;
+    c7.s2_surprise_theta = 0.05f; /* Ensure cycle m=1 activates along with m=0! */
+
+    ScarLeanCpuTrainer* tr7 = NULL;
+    CHECK_TRUE(scar_lean_cpu_init_from_t0(&c7, (const uint8_t*)seed7, strlen(seed7), NULL, &tr7) == 0 && tr7 != NULL,
+               "Gate 7b: init M=2 trainer failed");
+    CHECK_TRUE(scar_lean_cpu_export_v9(tr7, p_u0) == 0, "Gate 7b: export initial v9 failed");
+
+    float u0[8 * 64], u1[8 * 64];
+    {
+        ScarMmapView mv0;
+        CHECK_TRUE(scar_mmap_open(p_u0, 0, &mv0) == 0, "Gate 7b: mmap u0 failed");
+        const uint8_t* b = (const uint8_t*)mv0.base_ptr;
+        ScarFieldHeaderV9 h;
+        memcpy(&h, b, sizeof(h));
+        const ScarTensorDescV9* ds = (const ScarTensorDescV9*)(const void*)(b + h.desc_offset);
+        const ScarTensorDescV9* dg = scar_sfield_v9_find_desc(ds, h.num_descriptors, SCAR_LID_GOLDEN_U_LANG);
+        CHECK_TRUE(dg != NULL && dg->byte_len == sizeof(u0), "Gate 7b: missing GOLDEN_U_LANG in u0");
+        memcpy(u0, b + dg->byte_offset, sizeof(u0));
+        scar_mmap_close(&mv0);
+    }
+
+    ScarBusStateO1 st7;
+    CHECK_TRUE(scar_lean_cpu_bus_state_init(tr7, 2u, &st7) == 0, "Gate 7b: bus state init failed");
+
+    uint8_t seq7[2 * 64];
+    const size_t sl7 = strlen(seed7);
+    for (size_t i = 0u; i < sizeof(seq7); ++i) {
+        seq7[i] = (uint8_t)seed7[(i + (i / 64u) * 11u) % sl7];
+    }
+
+    float loss_start = 0.0f, loss_end = 0.0f;
+    float u_step1[8 * 64];
+    for (int s = 0; s < 8; ++s) {
+        memset(st7.arena_ptr, 0, st7.total_allocated_bytes);
+        ScarLeanStepMetrics m7;
+        CHECK_TRUE(scar_lean_cpu_train_step_no_grad(tr7, &st7, seq7, NULL, 2u, 64u, 0.08f, 0.08f, &m7) == 0,
+                   "Gate 7b: M=2 train step failed");
+        CHECK_TRUE(m7.nan_inf_count == 0u && scar_isfinite_f32(m7.loss_total) && scar_isfinite_f32(m7.grad_norm) &&
+                   m7.grad_norm > 0.0f && m7.max_norm_err < 1e-4f,
+                   "Gate 7b: invalid M=2 metrics or norm drift");
+        if (s == 0) {
+            loss_start = m7.loss_total;
+            CHECK_TRUE(scar_lean_cpu_export_v9(tr7, p_u1) == 0, "Gate 7b: export step1 v9 failed");
+            ScarMmapView mv_s1;
+            CHECK_TRUE(scar_mmap_open(p_u1, 0, &mv_s1) == 0, "Gate 7b: mmap step1 failed");
+            const uint8_t* bs1 = (const uint8_t*)mv_s1.base_ptr;
+            ScarFieldHeaderV9 hs1;
+            memcpy(&hs1, bs1, sizeof(hs1));
+            const ScarTensorDescV9* ds1 = (const ScarTensorDescV9*)(const void*)(bs1 + hs1.desc_offset);
+            const ScarTensorDescV9* dg1 = scar_sfield_v9_find_desc(ds1, hs1.num_descriptors, SCAR_LID_GOLDEN_U_LANG);
+            CHECK_TRUE(dg1 != NULL && dg1->byte_len == sizeof(u_step1), "Gate 7b: missing GOLDEN_U_LANG in step1");
+            memcpy(u_step1, bs1 + dg1->byte_offset, sizeof(u_step1));
+            scar_mmap_close(&mv_s1);
+        }
+        loss_end = m7.loss_total;
+    }
+    CHECK_TRUE(loss_end < loss_start, "Gate 7b: M=2 loss failed to descend across 8 steps!");
+
+    /* Directional finite-difference check on GOLDEN_U_LANG step1 update: L_FY(U0 + eps*dU) < L_FY(U0 - eps*dU) */
+    double fd_diff = 0.0;
+    {
+        ScarMmapView mv0;
+        CHECK_TRUE(scar_mmap_open(p_u0, 0, &mv0) == 0, "Gate 7b FD: mmap u0 failed");
+        uint8_t* img_copy = NULL;
+        CHECK_TRUE(posix_memalign((void**)&img_copy, 64u, mv0.byte_len) == 0 && img_copy != NULL, "Gate 7b FD: OOM");
+        float* log_fd = (float*)malloc(2u * 64u * 256u * sizeof(float));
+        CHECK_TRUE(log_fd != NULL, "Gate 7b FD: OOM logits");
+        double loss_pm[2] = { 0.0, 0.0 };
+        const double signs_pm[2] = { 0.25, -0.25 };
+        for (int side = 0; side < 2; ++side) {
+            memcpy(img_copy, mv0.base_ptr, mv0.byte_len);
+            ScarFieldHeaderV9 hf;
+            memcpy(&hf, img_copy, sizeof(hf));
+            ScarTensorDescV9* df = (ScarTensorDescV9*)(void*)(img_copy + hf.desc_offset);
+            ScarTensorDescV9* dgf = NULL;
+            for (uint32_t i = 0u; i < hf.num_descriptors; ++i) {
+                if (df[i].layer_id == SCAR_LID_GOLDEN_U_LANG) { dgf = &df[i]; break; }
+            }
+            CHECK_TRUE(dgf != NULL, "Gate 7b FD: missing GOLDEN_U_LANG");
+            float* gu = (float*)(void*)(img_copy + dgf->byte_offset);
+            for (size_t i = 0u; i < 8u * 64u; ++i) {
+                gu[i] = (float)((double)u0[i] + signs_pm[side] * ((double)u_step1[i] - (double)u0[i]));
+            }
+            dgf->tensor_crc32 = scar_crc32_compute(img_copy + dgf->byte_offset, (size_t)dgf->byte_len, 0u);
+            hf.payload_crc32  = scar_crc32_compute(img_copy + sizeof(ScarFieldHeaderV9), mv0.byte_len - sizeof(ScarFieldHeaderV9), 0u);
+            hf.hdr_crc32      = scar_crc32_compute(&hf, offsetof(ScarFieldHeaderV9, hdr_crc32), 0u);
+            memcpy(img_copy, &hf, sizeof(hf));
+
+            FILE* f_fd = fopen(p_bad, "wb");
+            CHECK_TRUE(f_fd != NULL && fwrite(img_copy, 1u, mv0.byte_len, f_fd) == mv0.byte_len,
+                       "Gate 7b FD: write perturbed v9 failed");
+            fclose(f_fd);
+
+            ScarCpuEngine* efd = NULL;
+            CHECK_TRUE(scar_cpu_engine_load_mmap(p_bad, NULL, &efd) == 0 && efd != NULL,
+                       "Gate 7b FD: load perturbed v9 failed");
+            ScarBusStateO1 sfd;
+            CHECK_TRUE(scar_cpu_bus_state_init(efd, 2u, &sfd) == 0, "Gate 7b FD: bus state init failed");
+            CHECK_TRUE(scar_cpu_forward_sequence(efd, &sfd, seq7, 2u, 64u, log_fd, NULL, NULL, NULL) == 0,
+                       "Gate 7b FD: forward failed");
+            double sum_l = 0.0;
+            for (uint32_t b = 0u; b < 2u; ++b) {
+                for (uint32_t t = 0u; t + 1u < 64u; ++t) {
+                    uint32_t tgt = (uint32_t)seq7[b * 64u + t + 1u];
+                    sum_l += scar_tsallis15_fenchel_young_loss_f64(log_fd + (b * 64u + t) * 256u, 256u, tgt, NULL, NULL);
+                }
+            }
+            loss_pm[side] = sum_l / (2.0 * 63.0);
+            scar_cpu_bus_state_free(&sfd);
+            scar_cpu_engine_free(efd);
+            unlink(p_bad);
+        }
+        fd_diff = loss_pm[0] - loss_pm[1];
+        CHECK_TRUE(fd_diff < 0.0, "Gate 7b FD: GoldenSlice analytical update did not descend exact Tsallis-1.5 L_FY!");
+        free(log_fd);
+        free(img_copy);
+        scar_mmap_close(&mv0);
+    }
+
+    CHECK_TRUE(scar_lean_cpu_export_v9(tr7, p_u1) == 0, "Gate 7b: export updated v9 failed");
+    {
+        ScarMmapView mv1;
+        CHECK_TRUE(scar_mmap_open(p_u1, 0, &mv1) == 0, "Gate 7b: mmap u1 failed");
+        const uint8_t* b = (const uint8_t*)mv1.base_ptr;
+        ScarFieldHeaderV9 h;
+        memcpy(&h, b, sizeof(h));
+        const ScarTensorDescV9* ds = (const ScarTensorDescV9*)(const void*)(b + h.desc_offset);
+        const ScarTensorDescV9* dg = scar_sfield_v9_find_desc(ds, h.num_descriptors, SCAR_LID_GOLDEN_U_LANG);
+        CHECK_TRUE(dg != NULL && dg->byte_len == sizeof(u1), "Gate 7b: missing GOLDEN_U_LANG in u1");
+        memcpy(u1, b + dg->byte_offset, sizeof(u1));
+        scar_mmap_close(&mv1);
+    }
+
+    float max_delta_u = 0.0f;
+    for (size_t i = 0u; i < 8u * 64u; ++i) {
+        CHECK_TRUE(scar_isfinite_f32(u1[i]), "Gate 7b: non-finite element in updated golden_u_lang");
+        float d = fabsf(u1[i] - u0[i]);
+        if (d > max_delta_u) max_delta_u = d;
+    }
+    CHECK_TRUE(max_delta_u > 1e-4f, "Gate 7b: golden_u_lang did NOT update analytically!");
+
+    double max_ortho_err = 0.0;
+    for (int l = 0; l < 8; ++l) {
+        for (int k = 0; k < 8; ++k) {
+            double dot = 0.0;
+            for (int d = 0; d < 64; ++d) {
+                dot += (double)u1[l * 64 + d] * (double)u1[k * 64 + d];
+            }
+            double target = (l == k) ? 1.0 : 0.0;
+            double err = fabs(dot - target);
+            if (err > max_ortho_err) max_ortho_err = err;
+        }
+    }
+    CHECK_TRUE(max_ortho_err < 1e-4, "Gate 7b: golden_u_lang violated Stiefel orthonormality U U^T = I_8!");
+
+    /* Verify zero-drift forward parity after inline M=2 + GoldenSlice update */
+    ScarCpuEngine* eng7 = NULL;
+    CHECK_TRUE(scar_cpu_engine_load_mmap(p_u1, NULL, &eng7) == 0 && eng7 != NULL, "Gate 7b: reload M=2 crystal failed");
+    ScarBusStateO1 st_e7;
+    CHECK_TRUE(scar_cpu_bus_state_init(eng7, 2u, &st_e7) == 0, "Gate 7b: eng7 bus state init failed");
+    memset(st7.arena_ptr, 0, st7.total_allocated_bytes);
+    float* log_tr = (float*)malloc(2u * 64u * 256u * sizeof(float));
+    float* log_eg = (float*)malloc(2u * 64u * 256u * sizeof(float));
+    CHECK_TRUE(log_tr && log_eg, "Gate 7b: OOM logits");
+    CHECK_TRUE(scar_lean_cpu_forward_sequence(tr7, &st7, seq7, 2u, 64u, log_tr, NULL, NULL, NULL) == 0 &&
+               scar_cpu_forward_sequence(eng7, &st_e7, seq7, 2u, 64u, log_eg, NULL, NULL, NULL) == 0,
+               "Gate 7b: parity forward failed");
+    float max_ld = 0.0f;
+    for (size_t i = 0u; i < 2u * 64u * 256u; ++i) {
+        float d = fabsf(log_tr[i] - log_eg[i]);
+        if (d > max_ld) max_ld = d;
+    }
+    CHECK_TRUE(max_ld < 1e-5f, "Gate 7b: live M=2 trainer vs exported engine drifted!");
+
+    free(log_tr); free(log_eg);
+    scar_cpu_bus_state_free(&st_e7);
+    scar_cpu_engine_free(eng7);
+    scar_cpu_bus_state_free(&st7);
+    scar_lean_cpu_free(tr7);
+    unlink(p_u0); unlink(p_u1);
+
+    printf("[PASS] Gate 7: M7-1 M=2 O(1)-in-M inline cycle + GoldenSlice Stiefel adjoint (loss %.4f->%.4f, fd_dL=%.2e, dU=%.4f, ortho_err=%.2e, export_diff=%.2e)\n",
+           loss_start, loss_end, fd_diff, max_delta_u, max_ortho_err, max_ld);
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99 SIMD Scar Lean (8-Stage L1..L8) Verification Suite ===\n");
     if (test_gate1_lean_config_and_container() != 0) return 1;
     if (test_gate2_scache_o1_invariance() != 0) return 1;
     if (test_gate3_and_gate4_training_and_zero_drift_export() != 0) return 1;
     if (test_gate5_high_rank_uscar_isometric_and_proper_time() != 0) return 1;
-    printf("=== ALL 5 SOVEREIGN SCAR LEAN C99 GATES PASSED 100%% ===\n");
+    if (test_gate6_lean_3d_unified_scar_rank5() != 0) return 1;
+    if (test_gate7_m71_multicycle_and_goldenslice_adjoint() != 0) return 1;
+    printf("=== ALL 7 SOVEREIGN SCAR LEAN C99 GATES PASSED 100%% ===\n");
     return 0;
 }

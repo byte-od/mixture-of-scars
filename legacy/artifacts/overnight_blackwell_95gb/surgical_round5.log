@@ -1,0 +1,19 @@
+[SURGICAL R5 START 2026-11-30T16:07:18-03:00] GPU=NVIDIA L4 (22.0 GiB) src=/content/out_overnight/scarfield_v11_2_g4_deep_crystal.sfield.scar crystal_steps=160 pole_steps=64 tau_bus=0.12 alpha_jam=0.68
+Warning: You are sending unauthenticated requests to the HF Hub. Please set a HF_TOKEN to enable higher rate limits and faster downloads.
+[C0 CALIBRATED 2026-11-30T16:13:30-03:00] raw_bpb={'pt_bpb': 3.6844, 'en_bpb': 4.0446, 'mean_bpb': 3.8645, 'pt_miss': 0.0311, 'en_miss': 0.0419} -> dejam_bpb={'pt_bpb': 5.5243, 'en_bpb': 6.106, 'mean_bpb': 5.8152, 'pt_miss': 0.178, 'en_miss': 0.1826} | trig_cos: 0.8663 -> 0.3960 | freeze_below=5/6 | gate={'in_cone_spoken': 4, 'ooc_abstained': False, 'gate_score': 4, 'semantic_hits': 3, 'sample_deduction_pt': 'a 9 + tem', 'sample_reverse_pt': 'norte, norre, forme, sul\n    sure'}
+W1130 19:14:08.840000 5305 torch/_inductor/utils.py:1806] [0/0] Not enough SMs to use max_autotune_gemm mode
+[ACTIVE SURGICAL ENVELOPE 2026-11-30T16:15:38-03:00] bsz=16 max_seq=288 freeze_below=5
+[R5 P1  40/160 | 9.45s/st] {'pt_bpb': 5.3412, 'en_bpb': 6.1116, 'mean_bpb': 5.7264, 'pt_miss': 0.161, 'en_miss': 0.1856} | gate=4/6 sem=4 ded='a 9 + (mose em el en elee ete lestral Solis.' 
+[R5 P1  80/160 | 9.12s/st] {'pt_bpb': 5.1598, 'en_bpb': 5.851, 'mean_bpb': 5.5054, 'pt_miss': 0.1384, 'en_miss': 0.1617} | gate=4/6 sem=4 ded='a K9e K99 / (ao K9) / em o one ole langual Solise emento e alese' 
+[R5 P1 120/160 | 8.98s/st] {'pt_bpb': 5.1111, 'en_bpb': 5.772, 'mean_bpb': 5.4416, 'pt_miss': 0.1328, 'en_miss': 0.1557} | gate=4/6 sem=5 ded='a 9 + (mose barlemontolismolo brilho âmbar, K9emo (ao amoutou e' 
+[R5 P1 160/160 | 8.97s/st] {'pt_bpb': 5.0459, 'en_bpb': 5.7392, 'mean_bpb': 5.3925, 'pt_miss': 0.1271, 'en_miss': 0.1437} | gate=4/6 sem=4 ded='a + amos de laros latos.' 
+[R5 P2  16/64] {'pt_bpb': 5.3188, 'en_bpb': 5.9921, 'mean_bpb': 5.6555, 'pt_miss': 0.1638, 'en_miss': 0.1826} | gate=4/6 sem=3 ded='a 9 + tem' 
+[R5 P2  32/64] {'pt_bpb': 5.2305, 'en_bpb': 6.0909, 'mean_bpb': 5.6607, 'pt_miss': 0.1554, 'en_miss': 0.1916} | gate=4/6 sem=4 ded='a 9 + 2 = 20; 22 + tod to; terra K9' 
+[R5 P2  48/64] {'pt_bpb': 5.2315, 'en_bpb': 6.0709, 'mean_bpb': 5.6512, 'pt_miss': 0.1525, 'en_miss': 0.1886} | gate=4/6 sem=2 ded='a 9 + 2 = 20; 20 + 8 = 88' 
+[R5 P2  64/64] {'pt_bpb': 5.2189, 'en_bpb': 6.0712, 'mean_bpb': 5.645, 'pt_miss': 0.1525, 'en_miss': 0.1856} | gate=4/6 sem=2 ded='a 9 + 2 = 20; 20 + 8 = 88' 
+  -> [deduction_pt] abs=False n=10 reply='a 9 + tem'
+  -> [math_pt     ] abs=False n=12 reply='6 * 6 = 1* 6'
+  -> [reverse_pt  ] abs=False n=33 reply='norte, norre, forme, sul\n    sure'
+  -> [code_py     ] abs=False n=21 reply='that * x + x, x) + 1.'
+  -> [ooc_abstain ] abs=False n=51 reply='registro particular ZQ-884 + 888 + ZQu+ ZE + 488 ='
+[SURGICAL R5 COMPLETE 2026-11-30T17:05:46-03:00] wall=58.47 min | stage=C0_dejammed | PT_BPB=5.5243 EN_BPB=6.106 gate=4/6 sem=3 flips_0_to_4=0 exp_diff=0.00e+00

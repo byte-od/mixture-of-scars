@@ -52,7 +52,9 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "scar_codec_internal.h"
 #include "scar_model_layout.h"
+#include "scar_operator_core.h"
 
 #include <float.h>
 #include <math.h>
@@ -60,11 +62,6 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
-
-extern float scar_simd_dot_f32(const float* a, const float* b, int n);
-extern void scar_simd_axpy_f32(float alpha, const float* x, float* y, int n);
-extern int uscar_v2_verify_full_bytes(const uint8_t* base, size_t byte_len);
-extern int scar_sfield_v9_verify_layout_bytes(const uint8_t* base, size_t byte_len, int verify_crc);
 
 /* ============================================================================
  * 1. Zero-Copy Mmap Engine Descriptors & Layer Pointers
@@ -130,6 +127,12 @@ struct ScarCpuEngine {
     ScarE8OpView     tri_compass;
     ScarE8OpView     point3d_vel;
     ScarCycleView*   cycles;            /* [num_cycles] */
+
+    /* Per-call organ counters updated by scar_cpu_forward_sequence */
+    uint64_t         last_g0_pulses;
+    uint64_t         last_s1_pulses;
+    uint64_t         last_s2_pulses;
+    uint64_t         last_uscar_hits;
 };
 
 static const ScarTensorDescV9* scar_find_v9_desc(
@@ -137,61 +140,7 @@ static const ScarTensorDescV9* scar_find_v9_desc(
     uint32_t n_descs,
     uint16_t lid
 ) {
-    for (uint32_t i = 0; i < n_descs; ++i) {
-        if (descs[i].layer_id == lid) {
-            return &descs[i];
-        }
-    }
-    return NULL;
-}
-
-static int scar_bind_e8_view(
-    const uint8_t* base,
-    size_t file_len,
-    const ScarTensorDescV9* descs,
-    uint32_t n_descs,
-    uint16_t lid_e8,
-    uint16_t lid_ta,
-    uint16_t lid_tb,
-    ScarE8OpView* out_op
-) {
-    memset(out_op, 0, sizeof(*out_op));
-    const ScarTensorDescV9* de = scar_find_v9_desc(descs, n_descs, lid_e8);
-    if (de == NULL || de->byte_offset < 64ULL || (de->byte_offset & 63ULL) != 0ULL ||
-        de->byte_offset > file_len || de->byte_len > file_len - de->byte_offset ||
-        de->rows == 0u || de->cols == 0u || (de->cols & 63u) != 0u ||
-        !scar_isfinite_f32(de->tau_base) || !scar_isfinite_f32(de->gamma_scar) ||
-        de->byte_len < (uint64_t)de->rows * (uint64_t)(de->cols >> 3)) {
-        return -1;
-    }
-    out_op->codes_u8 = base + de->byte_offset;
-    out_op->rows = de->rows;
-    out_op->cols = de->cols;
-    out_op->rank = de->rank;
-    out_op->tau_base = de->tau_base;
-    out_op->gamma_scar = de->gamma_scar;
-
-    if (de->rank > 0u) {
-        if (lid_ta == 0u || lid_tb == 0u) {
-            return -1;
-        }
-        const ScarTensorDescV9* da = scar_find_v9_desc(descs, n_descs, lid_ta);
-        const ScarTensorDescV9* db = scar_find_v9_desc(descs, n_descs, lid_tb);
-        uint64_t req_ta = (uint64_t)de->rank * (uint64_t)((de->cols + 3u) >> 2);
-        uint64_t req_tb = (uint64_t)de->rows * (uint64_t)((de->rank + 3u) >> 2);
-        if (da == NULL || db == NULL ||
-            da->byte_offset < 64ULL || (da->byte_offset & 63ULL) != 0ULL ||
-            db->byte_offset < 64ULL || (db->byte_offset & 63ULL) != 0ULL ||
-            da->byte_offset > file_len || da->byte_len > file_len - da->byte_offset ||
-            db->byte_offset > file_len || db->byte_len > file_len - db->byte_offset ||
-            da->rows < de->rank || da->cols < de->cols || da->byte_len < req_ta ||
-            db->rows < de->rows || db->cols < de->rank || db->byte_len < req_tb) {
-            return -1;
-        }
-        out_op->tern_a = base + da->byte_offset;
-        out_op->tern_b = base + db->byte_offset;
-    }
-    return 0;
+    return scar_sfield_v9_find_desc(descs, n_descs, lid);
 }
 
 static int scar_bind_optional_e8_view(
@@ -202,39 +151,47 @@ static int scar_bind_optional_e8_view(
     uint16_t lid_e8,
     uint16_t lid_ta,
     uint16_t lid_tb,
+    uint32_t hdr_scar_rank,
     int required,
     ScarE8OpView* out_op
 ) {
     memset(out_op, 0, sizeof(*out_op));
-    if (scar_find_v9_desc(descs, n_descs, lid_e8) == NULL) {
-        return required ? -1 : 0;
+    const ScarTensorDescV9 *de = NULL, *da = NULL, *db = NULL;
+    if (scar_sfield_v9_validate_e8_scar_op(
+            base, file_len, descs, n_descs,
+            lid_e8, lid_ta, lid_tb,
+            1u, 0u, 64u, 0u, hdr_scar_rank, required, 1,
+            &de, &da, &db) != 0) {
+        return -1;
     }
-    return scar_bind_e8_view(base, file_len, descs, n_descs, lid_e8, lid_ta, lid_tb, out_op);
+    if (de == NULL) {
+        return 0;
+    }
+    out_op->codes_u8   = base + de->byte_offset;
+    out_op->rows       = de->rows;
+    out_op->cols       = de->cols;
+    out_op->rank       = de->rank;
+    out_op->tau_base   = de->tau_base;
+    out_op->gamma_scar = de->gamma_scar;
+    if (da != NULL && db != NULL) {
+        out_op->tern_a = base + da->byte_offset;
+        out_op->tern_b = base + db->byte_offset;
+    }
+    return 0;
 }
 
-static const float* scar_bind_f32_view(
+static int scar_bind_e8_view(
     const uint8_t* base,
     size_t file_len,
     const ScarTensorDescV9* descs,
     uint32_t n_descs,
-    uint16_t lid,
-    size_t min_bytes
+    uint16_t lid_e8,
+    uint16_t lid_ta,
+    uint16_t lid_tb,
+    uint32_t hdr_scar_rank,
+    ScarE8OpView* out_op
 ) {
-    const ScarTensorDescV9* d = scar_find_v9_desc(descs, n_descs, lid);
-    if (d == NULL || d->byte_offset < 64ULL || (d->byte_offset & 63ULL) != 0ULL ||
-        (min_bytes & 3ULL) != 0ULL ||
-        d->byte_len < min_bytes || d->byte_offset > file_len ||
-        d->byte_len > file_len - d->byte_offset) {
-        return NULL;
-    }
-    const float* ptr = (const float*)(const void*)(base + d->byte_offset);
-    size_t n_f32 = min_bytes / sizeof(float);
-    for (size_t i = 0u; i < n_f32; ++i) {
-        if (!scar_isfinite_f32(ptr[i])) {
-            return NULL;
-        }
-    }
-    return ptr;
+    return scar_bind_optional_e8_view(base, file_len, descs, n_descs, lid_e8, lid_ta, lid_tb, hdr_scar_rank, 1, out_op);
 }
 
 /* Cross-TU helper used by scar_cpu_engine_load_mmap & ScarLeanCpuTrainer (0.0-drift in-memory v9 sharing!) */
@@ -282,7 +239,9 @@ int scar_cpu_engine_bind_v9_image(
     }
 
     const int any_3d_desc = (scar_find_v9_desc(descs, nd, SCAR_LID_POINT3D_POLES) != NULL ||
-                             scar_find_v9_desc(descs, nd, SCAR_LID_POINT3D_VEL_E8) != NULL) ? 1 : 0;
+                             scar_find_v9_desc(descs, nd, SCAR_LID_POINT3D_VEL_E8) != NULL ||
+                             scar_find_v9_desc(descs, nd, SCAR_LID_POINT3D_VEL_TA) != NULL ||
+                             scar_find_v9_desc(descs, nd, SCAR_LID_POINT3D_VEL_TB) != NULL) ? 1 : 0;
     eng->cfg.lean_mode = is_lean_hdr;
     eng->cfg.enable_proper_time_phase = (hdr.flags & SCAR_SFIELD_FLAG_PROPER_TIME_SO2) ? 1u : 0u;
     eng->cfg.enable_point_3d = ((hdr.flags & SCAR_SFIELD_FLAG_HAS_3D) != 0u || any_3d_desc) ? 1u : 0u;
@@ -310,17 +269,22 @@ int scar_cpu_engine_bind_v9_image(
         return -1;
     }
 
-    eng->byte_form_poles   = scar_bind_f32_view(base, flen, descs, nd, SCAR_LID_BYTE_FORM_POLES,   (size_t)V * df * 4u);
-    eng->byte_world_poles  = scar_bind_f32_view(base, flen, descs, nd, SCAR_LID_BYTE_WORLD_POLES,  (size_t)V * dw * 4u);
-    eng->reflex_poles      = scar_bind_f32_view(base, flen, descs, nd, SCAR_LID_REFLEX_POLES,      (size_t)V * df * 4u);
-    eng->out_form_anchors  = scar_bind_f32_view(base, flen, descs, nd, SCAR_LID_OUT_FORM_ANCHORS,  (size_t)V * df * 4u);
-    eng->out_world_anchors = scar_bind_f32_view(base, flen, descs, nd, SCAR_LID_OUT_WORLD_ANCHORS, (size_t)V * dw * 4u);
-    eng->out_bus_anchors   = scar_bind_f32_view(base, flen, descs, nd, SCAR_LID_OUT_BUS_ANCHORS,   (size_t)V * db * 4u);
-    eng->value_pole        = scar_bind_f32_view(base, flen, descs, nd, SCAR_LID_VALUE_POLE,        (size_t)dw * 4u);
-    eng->golden_u_lang     = scar_bind_f32_view(base, flen, descs, nd, SCAR_LID_GOLDEN_U_LANG,     8u * dw * 4u);
-    eng->behrens_scharf    = scar_bind_f32_view(base, flen, descs, nd, SCAR_LID_BEHRENS_SCHARF,    16u * dk * 4u);
-    eng->head_scalars      = scar_bind_f32_view(base, flen, descs, nd, SCAR_LID_HEAD_SCALARS,      16u * 4u);
-    eng->point3d_poles     = scar_bind_f32_view(base, flen, descs, nd, SCAR_LID_POINT3D_POLES,     16u * (dw + 3u) * 4u);
+    const int req_aux = (eng->cfg.lean_mode == 0u) ? 1 : 0;
+    const int req_3d  = (eng->cfg.enable_point_3d != 0u) ? 1 : 0;
+    if (scar_sfield_v9_validate_f32_desc(base, flen, descs, nd, SCAR_LID_BYTE_FORM_POLES,   SCAR_TKIND_POLE_F32, V,   df,      (uint64_t)V * df * 4ULL,        1,       NULL, &eng->byte_form_poles) != 0 ||
+        scar_sfield_v9_validate_f32_desc(base, flen, descs, nd, SCAR_LID_BYTE_WORLD_POLES,  SCAR_TKIND_POLE_F32, V,   dw,      (uint64_t)V * dw * 4ULL,        1,       NULL, &eng->byte_world_poles) != 0 ||
+        scar_sfield_v9_validate_f32_desc(base, flen, descs, nd, SCAR_LID_REFLEX_POLES,      SCAR_TKIND_POLE_F32, V,   df,      (uint64_t)V * df * 4ULL,        1,       NULL, &eng->reflex_poles) != 0 ||
+        scar_sfield_v9_validate_f32_desc(base, flen, descs, nd, SCAR_LID_OUT_FORM_ANCHORS,  SCAR_TKIND_POLE_F32, V,   df,      (uint64_t)V * df * 4ULL,        1,       NULL, &eng->out_form_anchors) != 0 ||
+        scar_sfield_v9_validate_f32_desc(base, flen, descs, nd, SCAR_LID_OUT_WORLD_ANCHORS, SCAR_TKIND_POLE_F32, V,   dw,      (uint64_t)V * dw * 4ULL,        1,       NULL, &eng->out_world_anchors) != 0 ||
+        scar_sfield_v9_validate_f32_desc(base, flen, descs, nd, SCAR_LID_OUT_BUS_ANCHORS,   SCAR_TKIND_POLE_F32, V,   db,      (uint64_t)V * db * 4ULL,        1,       NULL, &eng->out_bus_anchors) != 0 ||
+        scar_sfield_v9_validate_f32_desc(base, flen, descs, nd, SCAR_LID_VALUE_POLE,        SCAR_TKIND_POLE_F32, 1u,  dw,      (uint64_t)dw * 4ULL,            req_aux, NULL, &eng->value_pole) != 0 ||
+        scar_sfield_v9_validate_f32_desc(base, flen, descs, nd, SCAR_LID_GOLDEN_U_LANG,     SCAR_TKIND_BUF_F32,  8u,  dw,      8ULL * dw * 4ULL,               1,       NULL, &eng->golden_u_lang) != 0 ||
+        scar_sfield_v9_validate_f32_desc(base, flen, descs, nd, SCAR_LID_BEHRENS_SCHARF,    SCAR_TKIND_BUF_F32,  16u, dk,      16ULL * dk * 4ULL,              req_aux, NULL, &eng->behrens_scharf) != 0 ||
+        scar_sfield_v9_validate_f32_desc(base, flen, descs, nd, SCAR_LID_HEAD_SCALARS,      SCAR_TKIND_BUF_F32,  16u, 1u,      16ULL * 4ULL,                   1,       NULL, &eng->head_scalars) != 0 ||
+        scar_sfield_v9_validate_f32_desc(base, flen, descs, nd, SCAR_LID_POINT3D_POLES,     SCAR_TKIND_POLE_F32, 16u, dw + 3u, 16ULL * (dw + 3u) * 4ULL,       req_3d,  NULL, &eng->point3d_poles) != 0) {
+        scar_cpu_engine_free(eng);
+        return -1;
+    }
 
     {
         const ScarTensorDescV9* d_hs_meta = scar_find_v9_desc(descs, nd, SCAR_LID_HEAD_SCALARS);
@@ -338,7 +302,7 @@ int scar_cpu_engine_bind_v9_image(
             }
             scar_unpack_sfield_bus_caps(d_hs_meta->rank, hdr.flags, &eng->cfg.ring_len, &eng->cfg.biorth_slots);
         }
-        const ScarTensorDescV9* d_vp_meta = scar_find_v9_desc(descs, nd, SCAR_LID_VALUE_POLE);
+        const ScarTensorDescV9* d_vp_meta = (eng->value_pole != NULL) ? scar_find_v9_desc(descs, nd, SCAR_LID_VALUE_POLE) : NULL;
         if (d_vp_meta != NULL &&
             scar_isfinite_f32(d_vp_meta->tau_base) && d_vp_meta->tau_base >= 0.0f && d_vp_meta->tau_base <= 2.0f &&
             scar_isfinite_f32(d_vp_meta->gamma_scar) && d_vp_meta->gamma_scar > 0.0f && d_vp_meta->gamma_scar <= 2.0f) {
@@ -359,32 +323,9 @@ int scar_cpu_engine_bind_v9_image(
         }
     }
 
-    const int req_aux = (eng->cfg.lean_mode == 0u) ? 1 : 0;
-    const int req_3d  = (eng->cfg.enable_point_3d != 0u) ? 1 : 0;
-    if (!eng->byte_form_poles || !eng->byte_world_poles || !eng->reflex_poles ||
-        !eng->out_form_anchors || !eng->out_world_anchors || !eng->out_bus_anchors ||
-        !eng->golden_u_lang || !eng->head_scalars) {
-        scar_cpu_engine_free(eng);
-        return -1;
-    }
-    for (int k = 0; k < 16; ++k) {
-        if (!scar_isfinite_f32(eng->head_scalars[k])) {
-            scar_cpu_engine_free(eng);
-            return -1;
-        }
-    }
-    if (req_aux && (!eng->value_pole || !eng->behrens_scharf)) {
-        scar_cpu_engine_free(eng);
-        return -1;
-    }
-    if (req_3d && !eng->point3d_poles) {
-        scar_cpu_engine_free(eng);
-        return -1;
-    }
-
-    if (scar_bind_e8_view(base, flen, descs, nd, SCAR_LID_BUS_QKV_E8, SCAR_LID_BUS_QKV_TERN_A, SCAR_LID_BUS_QKV_TERN_B, &eng->bus_qkv) != 0 ||
-        scar_bind_optional_e8_view(base, flen, descs, nd, SCAR_LID_TRI_COMPASS_E8, SCAR_LID_TRI_COMPASS_TERN_A, SCAR_LID_TRI_COMPASS_TERN_B, req_aux, &eng->tri_compass) != 0 ||
-        scar_bind_optional_e8_view(base, flen, descs, nd, SCAR_LID_POINT3D_VEL_E8, 0u, 0u, req_3d, &eng->point3d_vel) != 0) {
+    if (scar_bind_e8_view(base, flen, descs, nd, SCAR_LID_BUS_QKV_E8, SCAR_LID_BUS_QKV_TERN_A, SCAR_LID_BUS_QKV_TERN_B, eng->cfg.scar_rank, &eng->bus_qkv) != 0 ||
+        scar_bind_optional_e8_view(base, flen, descs, nd, SCAR_LID_TRI_COMPASS_E8, SCAR_LID_TRI_COMPASS_TERN_A, SCAR_LID_TRI_COMPASS_TERN_B, eng->cfg.scar_rank, req_aux, &eng->tri_compass) != 0 ||
+        scar_bind_optional_e8_view(base, flen, descs, nd, SCAR_LID_POINT3D_VEL_E8, SCAR_LID_POINT3D_VEL_TA, SCAR_LID_POINT3D_VEL_TB, eng->cfg.scar_rank, req_3d, &eng->point3d_vel) != 0) {
         scar_cpu_engine_free(eng);
         return -1;
     }
@@ -392,7 +333,8 @@ int scar_cpu_engine_bind_v9_image(
     if (eng->bus_qkv.cols != df + dw ||
         eng->bus_qkv.rows < 2u * dk + db + G || eng->bus_qkv.rows > max_qkv_rows ||
         (eng->tri_compass.codes_u8 != NULL && (eng->tri_compass.cols != 3u * dw || eng->tri_compass.rows != db)) ||
-        (req_3d && (eng->point3d_vel.cols != dw + 64u || eng->point3d_vel.rows != 64u))) {
+        (eng->point3d_vel.codes_u8 != NULL && (eng->point3d_vel.cols != dw + 64u || eng->point3d_vel.rows != 64u ||
+                                               (eng->point3d_vel.rank != 0u && eng->point3d_vel.rank != eng->cfg.scar_rank)))) {
         scar_cpu_engine_free(eng);
         return -1;
     }
@@ -446,10 +388,23 @@ int scar_cpu_engine_bind_v9_image(
 
     for (uint32_t m = 0; m < M; ++m) {
         ScarCycleView* cv = &eng->cycles[m];
-        if (scar_bind_e8_view(base, flen, descs, nd, (uint16_t)SCAR_LID_FLOW_F_E8(m), (uint16_t)SCAR_LID_FLOW_F_TA(m), (uint16_t)SCAR_LID_FLOW_F_TB(m), &cv->flow_f) != 0 ||
-            scar_bind_e8_view(base, flen, descs, nd, (uint16_t)SCAR_LID_FLOW_W_E8(m), (uint16_t)SCAR_LID_FLOW_W_TA(m), (uint16_t)SCAR_LID_FLOW_W_TB(m), &cv->flow_w) != 0 ||
-            scar_bind_optional_e8_view(base, flen, descs, nd, (uint16_t)SCAR_LID_MIX_W_E8(m), 0u, 0u, req_aux, &cv->mix_w) != 0 ||
-            scar_bind_optional_e8_view(base, flen, descs, nd, (uint16_t)SCAR_LID_MIX_F_E8(m), 0u, 0u, req_aux, &cv->mix_f) != 0) {
+        if (scar_bind_e8_view(base, flen, descs, nd, (uint16_t)SCAR_LID_FLOW_F_E8(m), (uint16_t)SCAR_LID_FLOW_F_TA(m), (uint16_t)SCAR_LID_FLOW_F_TB(m), eng->cfg.scar_rank, &cv->flow_f) != 0 ||
+            scar_bind_e8_view(base, flen, descs, nd, (uint16_t)SCAR_LID_FLOW_W_E8(m), (uint16_t)SCAR_LID_FLOW_W_TA(m), (uint16_t)SCAR_LID_FLOW_W_TB(m), eng->cfg.scar_rank, &cv->flow_w) != 0) {
+            scar_cpu_engine_free(eng);
+            return -1;
+        }
+        if (req_aux) {
+            if (scar_bind_e8_view(base, flen, descs, nd, (uint16_t)SCAR_LID_MIX_W_E8(m), (uint16_t)SCAR_LID_MIX_W_TA(m), (uint16_t)SCAR_LID_MIX_W_TB(m), eng->cfg.scar_rank, &cv->mix_w) != 0 ||
+                scar_bind_e8_view(base, flen, descs, nd, (uint16_t)SCAR_LID_MIX_F_E8(m), (uint16_t)SCAR_LID_MIX_F_TA(m), (uint16_t)SCAR_LID_MIX_F_TB(m), eng->cfg.scar_rank, &cv->mix_f) != 0) {
+                scar_cpu_engine_free(eng);
+                return -1;
+            }
+        } else if (scar_find_v9_desc(descs, nd, (uint16_t)SCAR_LID_MIX_W_E8(m)) != NULL ||
+                   scar_find_v9_desc(descs, nd, (uint16_t)SCAR_LID_MIX_W_TA(m)) != NULL ||
+                   scar_find_v9_desc(descs, nd, (uint16_t)SCAR_LID_MIX_W_TB(m)) != NULL ||
+                   scar_find_v9_desc(descs, nd, (uint16_t)SCAR_LID_MIX_F_E8(m)) != NULL ||
+                   scar_find_v9_desc(descs, nd, (uint16_t)SCAR_LID_MIX_F_TA(m)) != NULL ||
+                   scar_find_v9_desc(descs, nd, (uint16_t)SCAR_LID_MIX_F_TB(m)) != NULL) {
             scar_cpu_engine_free(eng);
             return -1;
         }
@@ -471,35 +426,32 @@ int scar_cpu_engine_bind_v9_image(
             cv->flow_f.rank != eng->cfg.scar_rank || cv->flow_w.rank != eng->cfg.scar_rank || /* V5-02 */
             cv->flow_f.cols < dw + db + 4u || cv->flow_f.cols > max_ff_cols ||
             cv->flow_w.cols < df + db + 4u || cv->flow_w.cols > max_fw_cols ||
-            (cv->mix_w.codes_u8 != NULL && (cv->mix_w.cols != df + db || cv->mix_w.rows != dw)) ||
-            (cv->mix_f.codes_u8 != NULL && (cv->mix_f.cols != dw + db || cv->mix_f.rows != df))) {
+            (cv->mix_w.codes_u8 != NULL && (cv->mix_w.cols != df + db || cv->mix_w.rows != dw ||
+                                            (cv->mix_w.rank != 0u && cv->mix_w.rank != eng->cfg.scar_rank))) ||
+            (cv->mix_f.codes_u8 != NULL && (cv->mix_f.cols != dw + db || cv->mix_f.rows != df ||
+                                            (cv->mix_f.rank != 0u && cv->mix_f.rank != eng->cfg.scar_rank)))) {
             scar_cpu_engine_free(eng);
             return -1;
         }
 
         if (eng->cfg.num_mos_experts > 0u) {
             uint32_t E = eng->cfg.num_mos_experts;
-            const ScarTensorDescV9* d_uf  = scar_find_v9_desc(descs, nd, (uint16_t)SCAR_LID_FLOW_F_MOS_U(m));
-            const ScarTensorDescV9* d_kgf = scar_find_v9_desc(descs, nd, (uint16_t)SCAR_LID_FLOW_F_MOS_KG(m));
-            const ScarTensorDescV9* d_af  = scar_find_v9_desc(descs, nd, (uint16_t)SCAR_LID_FLOW_F_MOS_A(m));
-            const ScarTensorDescV9* d_bf  = scar_find_v9_desc(descs, nd, (uint16_t)SCAR_LID_FLOW_F_MOS_B(m));
-            const ScarTensorDescV9* d_uw  = scar_find_v9_desc(descs, nd, (uint16_t)SCAR_LID_FLOW_W_MOS_U(m));
-            const ScarTensorDescV9* d_kgw = scar_find_v9_desc(descs, nd, (uint16_t)SCAR_LID_FLOW_W_MOS_KG(m));
-            const ScarTensorDescV9* d_aw  = scar_find_v9_desc(descs, nd, (uint16_t)SCAR_LID_FLOW_W_MOS_A(m));
-            const ScarTensorDescV9* d_bw  = scar_find_v9_desc(descs, nd, (uint16_t)SCAR_LID_FLOW_W_MOS_B(m));
-            cv->mos_f.poles_f32 = scar_bind_f32_view(base, flen, descs, nd, (uint16_t)SCAR_LID_FLOW_F_MOS_P(m), (size_t)E * dw * 4u);
-            cv->mos_f.kg_f32    = scar_bind_f32_view(base, flen, descs, nd, (uint16_t)SCAR_LID_FLOW_F_MOS_KG(m), 2u * E * 4u);
-            cv->mos_w.poles_f32 = scar_bind_f32_view(base, flen, descs, nd, (uint16_t)SCAR_LID_FLOW_W_MOS_P(m), (size_t)E * df * 4u);
-            cv->mos_w.kg_f32    = scar_bind_f32_view(base, flen, descs, nd, (uint16_t)SCAR_LID_FLOW_W_MOS_KG(m), 2u * E * 4u);
-            if (!d_uf || !d_kgf || !d_af || !d_bf || !d_uw || !d_kgw || !d_aw || !d_bw ||
-                !cv->mos_f.poles_f32 || !cv->mos_f.kg_f32 || !cv->mos_w.poles_f32 || !cv->mos_w.kg_f32 ||
-                d_uf->rows < E || (d_uf->rows % E) != 0u || d_uw->rows < E || (d_uw->rows % E) != 0u) {
-                scar_cpu_engine_free(eng);
-                return -1;
-            }
-            uint32_t rm_f = d_uf->rows / E;
-            uint32_t rm_w = d_uw->rows / E;
-            if (rm_f == 0u || rm_f > 65535u || rm_f != rm_w) {
+            uint32_t rm_f = 0u, rm_w = 0u;
+            const ScarTensorDescV9 *d_pf = NULL, *d_kgf = NULL, *d_uf = NULL, *d_af = NULL, *d_bf = NULL;
+            const ScarTensorDescV9 *d_pw = NULL, *d_kgw = NULL, *d_uw = NULL, *d_aw = NULL, *d_bw = NULL;
+            if (scar_sfield_v9_validate_mos_bank(
+                    base, flen, descs, nd,
+                    (uint16_t)SCAR_LID_FLOW_F_MOS_P(m), (uint16_t)SCAR_LID_FLOW_F_MOS_KG(m),
+                    (uint16_t)SCAR_LID_FLOW_F_MOS_U(m), (uint16_t)SCAR_LID_FLOW_F_MOS_A(m),
+                    (uint16_t)SCAR_LID_FLOW_F_MOS_B(m),
+                    E, dw, dw + db, df, &rm_f, &d_pf, &d_kgf, &d_uf, &d_af, &d_bf) != 0 ||
+                scar_sfield_v9_validate_mos_bank(
+                    base, flen, descs, nd,
+                    (uint16_t)SCAR_LID_FLOW_W_MOS_P(m), (uint16_t)SCAR_LID_FLOW_W_MOS_KG(m),
+                    (uint16_t)SCAR_LID_FLOW_W_MOS_U(m), (uint16_t)SCAR_LID_FLOW_W_MOS_A(m),
+                    (uint16_t)SCAR_LID_FLOW_W_MOS_B(m),
+                    E, df, df + db, dw, &rm_w, &d_pw, &d_kgw, &d_uw, &d_aw, &d_bw) != 0 ||
+                rm_f != rm_w) {
                 scar_cpu_engine_free(eng);
                 return -1;
             }
@@ -513,40 +465,21 @@ int scar_cpu_engine_bind_v9_image(
                 scar_cpu_engine_free(eng);
                 return -1;
             }
-            uint64_t er = (uint64_t)E * (uint64_t)rm_f;
-            uint64_t req_ut = er * (uint64_t)((df + 3u) >> 2);
-            uint64_t req_af = er * (uint64_t)(((dw + db) + 3u) >> 2);
-            uint64_t req_uw = er * (uint64_t)((dw + 3u) >> 2);
-            uint64_t req_aw = er * (uint64_t)(((df + db) + 3u) >> 2);
-            if (d_uf->cols < df || d_uf->byte_len < req_ut ||
-                d_af->rows != er || d_af->cols < (dw + db) || d_af->byte_len < req_af ||
-                d_bf->rows != er || d_bf->cols < df || d_bf->byte_len < req_ut ||
-                d_uw->cols < dw || d_uw->byte_len < req_uw ||
-                d_aw->rows != er || d_aw->cols < (df + db) || d_aw->byte_len < req_aw ||
-                d_bw->rows != er || d_bw->cols < dw || d_bw->byte_len < req_uw ||
-                !scar_isfinite_f32(d_kgf->gamma_scar) || !scar_isfinite_f32(d_kgw->gamma_scar) ||
-                d_kgf->gamma_scar < 0.0f || d_kgf->gamma_scar > 64.0f ||
-                d_kgw->gamma_scar < 0.0f || d_kgw->gamma_scar > 64.0f) {
-                scar_cpu_engine_free(eng);
-                return -1;
-            }
-            for (uint32_t i = 0u; i < 2u * E; ++i) {
-                if (!scar_isfinite_f32(cv->mos_f.kg_f32[i]) || !scar_isfinite_f32(cv->mos_w.kg_f32[i])) {
-                    scar_cpu_engine_free(eng);
-                    return -1;
-                }
-            }
             cv->mos_f.num_experts = E;
-            cv->mos_f.mos_rank = rm_f;
-            cv->mos_f.u_2bit = base + d_uf->byte_offset;
-            cv->mos_f.a_2bit = base + d_af->byte_offset;
-            cv->mos_f.b_2bit = base + d_bf->byte_offset;
+            cv->mos_f.mos_rank    = rm_f;
+            cv->mos_f.poles_f32   = (const float*)(const void*)(base + d_pf->byte_offset);
+            cv->mos_f.kg_f32      = (const float*)(const void*)(base + d_kgf->byte_offset);
+            cv->mos_f.u_2bit      = base + d_uf->byte_offset;
+            cv->mos_f.a_2bit      = base + d_af->byte_offset;
+            cv->mos_f.b_2bit      = base + d_bf->byte_offset;
 
             cv->mos_w.num_experts = E;
-            cv->mos_w.mos_rank = rm_w;
-            cv->mos_w.u_2bit = base + d_uw->byte_offset;
-            cv->mos_w.a_2bit = base + d_aw->byte_offset;
-            cv->mos_w.b_2bit = base + d_bw->byte_offset;
+            cv->mos_w.mos_rank    = rm_w;
+            cv->mos_w.poles_f32   = (const float*)(const void*)(base + d_pw->byte_offset);
+            cv->mos_w.kg_f32      = (const float*)(const void*)(base + d_kgw->byte_offset);
+            cv->mos_w.u_2bit      = base + d_uw->byte_offset;
+            cv->mos_w.a_2bit      = base + d_aw->byte_offset;
+            cv->mos_w.b_2bit      = base + d_bw->byte_offset;
         }
     }
     if (eng->cfg.num_mos_experts > 0u && eng->cfg.mos_rank > 0u) {
@@ -582,7 +515,7 @@ int scar_cpu_engine_bind_v9_image(
         eng->cfg.vacuum_kappa = fminf(fmaxf(cfg_override->vacuum_kappa, -2.0f), 2.0f);
         eng->cfg.rrr_rho_thresh = fmaxf(cfg_override->rrr_rho_thresh, 0.0f);
         eng->cfg.enable_proper_time_phase = cfg_override->enable_proper_time_phase;
-        eng->cfg.lean_mode = cfg_override->lean_mode;
+        eng->cfg.lean_mode = (is_lean_hdr != 0u || cfg_override->lean_mode != 0u) ? 1u : 0u;
     }
 
     eng->max_in_dim = (max_in + 63u) & ~63u;
@@ -661,10 +594,6 @@ void scar_cpu_engine_sync_e8_scales(ScarCpuEngine* eng) {
     }
 }
 
-const ScarEngineConfig* scar_cpu_engine_get_config(const ScarCpuEngine* eng) {
-    return (eng != NULL) ? &eng->cfg : NULL;
-}
-
 const ScarMmapView* scar_cpu_engine_get_uscar_mmap(const ScarCpuEngine* eng) {
     return (eng != NULL && eng->has_uscar) ? &eng->uscar_mmap : NULL;
 }
@@ -716,114 +645,28 @@ static inline int scar_cpu_mul_sz(size_t a, size_t b, size_t* out) {
     return 0;
 }
 
-static inline int scar_cpu_push_slab(size_t* off_io, size_t nb, size_t* out_off) {
-    *out_off = *off_io;
-    if (nb == 0u) return 0;
-    if (nb > SIZE_MAX - 63u) return -1;
-    size_t al = SCAR_ALIGN64(nb);
-    if (*off_io > SIZE_MAX - al) return -1;
-    *off_io += al;
-    return 0;
-}
-
 int scar_cpu_bus_state_init(const ScarCpuEngine* eng, uint32_t batch_size, ScarBusStateO1* out_st) {
     if (eng == NULL || batch_size == 0u || out_st == NULL) {
         return -1;
     }
     memset(out_st, 0, sizeof(*out_st));
 
-    uint32_t B   = batch_size;
-    uint32_t db  = eng->cfg.d_bus;
-    uint32_t dk  = eng->cfg.d_key;
-    uint32_t dw  = eng->cfg.d_world;
-    uint32_t G   = eng->cfg.num_subspaces;
-    uint32_t rl  = eng->cfg.ring_len;
-    uint32_t bs      = eng->cfg.biorth_slots;
-    uint32_t raw_bbk = eng->cfg.biorth_buckets;
-    uint32_t bbk     = (raw_bbk > 0u && bs >= raw_bbk) ? raw_bbk : 1u;
-    const int need_tri_hist = (eng->cfg.lean_mode == 0u && eng->tri_compass.codes_u8 != NULL) ? 1 : 0;
-
-    size_t off = 0u;
-    size_t o_wfast = 0u, o_kprev = 0u, o_hasprev = 0u, o_ptime = 0u;
-    size_t o_rkeys = 0u, o_rvals = 0u, o_rvalid = 0u, o_rhead = 0u;
-    size_t o_bkeys = 0u, o_bduals = 0u, o_bvals = 0u, o_bworld = 0u, o_bsal = 0u, o_bvalid = 0u;
-    size_t o_horig = 0u, o_hprev = 0u, o_rbytes = 0u, o_rlen = 0u, o_rrr_cnt = 0u, o_f2_prev = 0u, o_f2_plen = 0u;
-    size_t nb = 0u;
-
-    if (scar_cpu_mul_sz((size_t)B, (size_t)db * (size_t)dk * sizeof(float), &nb) != 0 || scar_cpu_push_slab(&off, nb, &o_wfast) != 0) return -1;
-    if (scar_cpu_mul_sz((size_t)B, (size_t)dk * sizeof(float), &nb) != 0              || scar_cpu_push_slab(&off, nb, &o_kprev) != 0) return -1;
-    if (scar_cpu_mul_sz((size_t)B, sizeof(uint8_t), &nb) != 0                         || scar_cpu_push_slab(&off, nb, &o_hasprev) != 0) return -1;
-    if (scar_cpu_mul_sz((size_t)B, sizeof(float), &nb) != 0                           || scar_cpu_push_slab(&off, nb, &o_ptime) != 0) return -1;
-    o_rkeys = off;
-    if (rl > 0u && (scar_cpu_mul_sz((size_t)B, (size_t)rl * (size_t)dk * sizeof(float), &nb) != 0 || scar_cpu_push_slab(&off, nb, &o_rkeys) != 0)) return -1;
-    o_rvals = off;
-    if (rl > 0u && (scar_cpu_mul_sz((size_t)B, (size_t)rl * (size_t)db * sizeof(float), &nb) != 0 || scar_cpu_push_slab(&off, nb, &o_rvals) != 0)) return -1;
-    o_rvalid = off;
-    if (rl > 0u && (scar_cpu_mul_sz((size_t)B, (size_t)rl * sizeof(uint8_t), &nb) != 0            || scar_cpu_push_slab(&off, nb, &o_rvalid) != 0)) return -1;
-    o_rhead = off;
-    if (rl > 0u && (scar_cpu_mul_sz((size_t)B, sizeof(uint32_t), &nb) != 0                        || scar_cpu_push_slab(&off, nb, &o_rhead) != 0)) return -1;
-    o_bkeys = off;
-    if (bs > 0u && (scar_cpu_mul_sz((size_t)B, (size_t)bs * (size_t)dk * sizeof(float), &nb) != 0 || scar_cpu_push_slab(&off, nb, &o_bkeys) != 0)) return -1;
-    o_bduals = off;
-    if (bs > 0u && (scar_cpu_mul_sz((size_t)B, (size_t)bs * (size_t)dk * sizeof(float), &nb) != 0 || scar_cpu_push_slab(&off, nb, &o_bduals) != 0)) return -1;
-    o_bvals = off;
-    if (bs > 0u && (scar_cpu_mul_sz((size_t)B, (size_t)bs * (size_t)db * sizeof(float), &nb) != 0 || scar_cpu_push_slab(&off, nb, &o_bvals) != 0)) return -1;
-    o_bworld = off;
-    if (bs > 0u && (scar_cpu_mul_sz((size_t)B, (size_t)bs * (size_t)dw * sizeof(float), &nb) != 0 || scar_cpu_push_slab(&off, nb, &o_bworld) != 0)) return -1;
-    o_bsal = off;
-    if (bs > 0u && (scar_cpu_mul_sz((size_t)B, (size_t)bs * sizeof(float), &nb) != 0              || scar_cpu_push_slab(&off, nb, &o_bsal) != 0)) return -1;
-    o_bvalid = off;
-    if (bs > 0u && (scar_cpu_mul_sz((size_t)B, (size_t)bs * sizeof(uint8_t), &nb) != 0            || scar_cpu_push_slab(&off, nb, &o_bvalid) != 0)) return -1;
-    o_horig = off;
-    if (need_tri_hist && (scar_cpu_mul_sz((size_t)B, (size_t)dw * sizeof(float), &nb) != 0        || scar_cpu_push_slab(&off, nb, &o_horig) != 0)) return -1;
-    o_hprev = off;
-    if (need_tri_hist && (scar_cpu_mul_sz((size_t)B, (size_t)dw * sizeof(float), &nb) != 0        || scar_cpu_push_slab(&off, nb, &o_hprev) != 0)) return -1;
-    if (scar_cpu_mul_sz((size_t)B, 64u * sizeof(uint8_t), &nb) != 0                               || scar_cpu_push_slab(&off, nb, &o_rbytes) != 0) return -1;
-    if (scar_cpu_mul_sz((size_t)B, sizeof(uint32_t), &nb) != 0                                    || scar_cpu_push_slab(&off, nb, &o_rlen) != 0) return -1;
-    if (scar_cpu_mul_sz((size_t)B, sizeof(uint32_t), &nb) != 0                                    || scar_cpu_push_slab(&off, nb, &o_rrr_cnt) != 0) return -1;
-    if (scar_cpu_mul_sz((size_t)B, sizeof(float), &nb) != 0                                       || scar_cpu_push_slab(&off, nb, &o_f2_prev) != 0) return -1;
-    if (scar_cpu_mul_sz((size_t)B, sizeof(uint32_t), &nb) != 0                                    || scar_cpu_push_slab(&off, nb, &o_f2_plen) != 0) return -1;
-
-    void* arena = NULL;
-    if (posix_memalign(&arena, 64u, off) != 0 || arena == NULL) {
+    ScarBusArenaLayout lay;
+    if (scar_bus_state_compute_layout(
+            &eng->cfg,
+            batch_size,
+            0u,
+            (eng->tri_compass.codes_u8 != NULL) ? 1 : 0,
+            &lay) != 0) {
         return -1;
     }
-    memset(arena, 0, off);
-    uint8_t* p = (uint8_t*)arena;
 
-    out_st->batch_size = B;
-    out_st->d_bus = db;
-    out_st->d_key = dk;
-    out_st->d_world = dw;
-    out_st->num_subspaces = G;
-    out_st->ring_len = rl;
-    out_st->biorth_slots = bs;
-    out_st->biorth_buckets = bbk;
-    out_st->total_allocated_bytes = off;
-    out_st->arena_ptr = arena;
-    out_st->on_device = 0;
-
-    out_st->w_fast               = (float*)(void*)(p + o_wfast);
-    out_st->k_prev               = (float*)(void*)(p + o_kprev);
-    out_st->has_prev_key         = (uint8_t*)(p + o_hasprev);
-    out_st->proper_time          = (float*)(void*)(p + o_ptime);
-    out_st->ring_keys            = (rl > 0u) ? (float*)(void*)(p + o_rkeys) : NULL;
-    out_st->ring_vals            = (rl > 0u) ? (float*)(void*)(p + o_rvals) : NULL;
-    out_st->ring_valid           = (rl > 0u) ? (uint8_t*)(p + o_rvalid) : NULL;
-    out_st->ring_head            = (rl > 0u) ? (uint32_t*)(void*)(p + o_rhead) : NULL;
-    out_st->biorth_keys          = (bs > 0u) ? (float*)(void*)(p + o_bkeys) : NULL;
-    out_st->biorth_dual_keys     = (bs > 0u) ? (float*)(void*)(p + o_bduals) : NULL;
-    out_st->biorth_vals          = (bs > 0u) ? (float*)(void*)(p + o_bvals) : NULL;
-    out_st->biorth_world_anchors = (bs > 0u) ? (float*)(void*)(p + o_bworld) : NULL;
-    out_st->biorth_salience      = (bs > 0u) ? (float*)(void*)(p + o_bsal) : NULL;
-    out_st->biorth_valid         = (bs > 0u) ? (uint8_t*)(p + o_bvalid) : NULL;
-    out_st->h_origin             = need_tri_hist ? (float*)(void*)(p + o_horig) : NULL;
-    out_st->h_prev               = need_tri_hist ? (float*)(void*)(p + o_hprev) : NULL;
-    out_st->recent_bytes         = (uint8_t*)(p + o_rbytes);
-    out_st->recent_len           = (uint32_t*)(void*)(p + o_rlen);
-    out_st->rrr_drain_count      = (uint32_t*)(void*)(p + o_rrr_cnt);
-    out_st->f2_prev_s_raw        = (float*)(void*)(p + o_f2_prev);
-    out_st->f2_patch_len         = (uint32_t*)(void*)(p + o_f2_plen);
+    void* arena = NULL;
+    if (posix_memalign(&arena, 64u, lay.total_bytes) != 0 || arena == NULL) {
+        return -1;
+    }
+    memset(arena, 0, lay.total_bytes);
+    scar_bus_state_bind_arena(out_st, arena, 0, &lay);
     return 0;
 }
 
@@ -838,14 +681,21 @@ void scar_cpu_bus_state_free(ScarBusStateO1* st) {
  *    Chunkwise WY, MoS In-Generator Routing, FWHT-64 + BlockCayley Mixer)
  * ============================================================================ */
 
-static inline void scar_add_rolled64(float* dst, const float* src, uint32_t D, int shift, float scale) {
+void scar_add_rolled64_f32(float* dst, const float* src, uint32_t D, int shift, float scale) {
+    if (dst == NULL || src == NULL || D == 0u || (D & 63u) != 0u) {
+        return;
+    }
     uint32_t sh = (uint32_t)shift & 63u;
-    for (uint32_t base = 0; base < D; base += 64u) {
-        for (uint32_t d = 0; d < 64u; ++d) {
+    for (uint32_t base = 0u; base < D; base += 64u) {
+        for (uint32_t d = 0u; d < 64u; ++d) {
             float sv = scar_sanitize_f32(src[base + ((d - sh) & 63u)]);
             dst[base + d] = scar_sanitize_f32(dst[base + d] + scar_sanitize_f32(scale * sv));
         }
     }
+}
+
+static inline void scar_add_rolled64(float* dst, const float* src, uint32_t D, int shift, float scale) {
+    scar_add_rolled64_f32(dst, src, D, shift, scale);
 }
 
 /* Repairs non-finite or super-unit state vectors onto the Sterbenz 2^E unit sphere (0-ULP no-op on normal unit vectors) */
@@ -868,26 +718,18 @@ static inline float scar_sanitize_state_unit_vec_f32(float* vec, uint32_t D) {
     return scar_simd_dot_f32(vec, vec, (int)D);
 }
 
-/* Safe cosine against state keys/anchors: 0-ULP SIMD dot on normal finite vectors, FP64-normalized on poisoned/FLT_MAX state */
+/* Safe cosine against state keys/anchors: single-pass FP64-normalized cosine exact across [FLT_TRUE_MIN, FLT_MAX] and poisoned state */
 static inline float scar_safe_state_cos_f32(const float* u_unit, const float* k_state, uint32_t D) {
     if (u_unit == NULL || k_state == NULL || D == 0u) return 0.0f;
     double dp = 0.0;
     double kn2 = 0.0;
-    int all_fin = 1;
     for (uint32_t d = 0; d < D; ++d) {
-        float kv = k_state[d];
-        if (!scar_isfinite_f32(kv)) {
-            all_fin = 0;
-            kv = scar_sanitize_f32(kv);
-        }
-        double dk_v = (double)kv;
+        double dk_v = (double)scar_sanitize_f32(k_state[d]);
         dp  += (double)scar_sanitize_f32(u_unit[d]) * dk_v;
         kn2 += dk_v * dk_v;
     }
-    if (all_fin && kn2 <= 4.0) {
-        return scar_sanitize_f32(scar_simd_dot_f32(u_unit, k_state, (int)D));
-    }
-    return (kn2 > 1e-300) ? scar_sanitize_f32((float)(dp / sqrt(kn2))) : 0.0f;
+    if (!(kn2 > 1e-300) || !isfinite(kn2) || !isfinite(dp)) return 0.0f;
+    return scar_sanitize_f32((float)(dp / sqrt(kn2)));
 }
 
 static inline float scar_safe_state_dot_f32(const float* u_unit, const float* v_state, uint32_t D) {
@@ -916,15 +758,6 @@ static inline void scar_axpy_sanitized_f32(float alpha, const float* x, float* y
     }
 }
 
-static inline int scar_is_delimiter_byte(uint8_t b) {
-    if (b <= 0x20u) return 1;
-    if ((b >= 0x21u && b <= 0x2Fu) || (b >= 0x3Au && b <= 0x40u) ||
-        (b >= 0x5Bu && b <= 0x60u) || (b >= 0x7Bu && b <= 0x7Eu)) {
-        return 1;
-    }
-    return 0;
-}
-
 /* Behrens-Scharf oblique jammer nulling: u_clean = unit_2e(u - U_J^T (U_tilde_J @ u)) */
 static void scar_behrens_scharf_clean(const float* bs_mat, uint32_t dk, const float* u_in, float* u_out) {
     const float* u_tilde = bs_mat;              /* [8, dk] */
@@ -942,69 +775,28 @@ static void scar_behrens_scharf_clean(const float* bs_mat, uint32_t dk, const fl
     scar_unit_row_2e_f32(u_out, u_out, (int)dk, 1e-12f);
 }
 
-/* Refreshes CACHED biorth_dual_keys ONLY for bucket bkt (unbounded slots_per_bkt) */
+/* Refreshes CACHED biorth_dual_keys ONLY for bucket bkt via single-source 2^E FP64 Cholesky solver */
 static void scar_refresh_biorth_bucket_duals(
     float* b_keys,
     float* b_duals,
     const uint8_t* b_valid,
     uint32_t slots_per_bkt,
     uint32_t dk,
-    double* bio_chol_scratch /* [slots_per_bkt^2 + slots_per_bkt] when > 64u, else NULL */
+    double* bio_chol_scratch /* [slots_per_bkt^2 + 2*slots_per_bkt] when > 64u, else NULL */
 ) {
     uint32_t m = slots_per_bkt;
     memset(b_duals, 0, (size_t)slots_per_bkt * dk * sizeof(float));
     if (m == 0u) return;
     if (m > 64u && bio_chol_scratch == NULL) return;
 
-    double stack_L[64 * 64];
-    double stack_y[64];
-    double* L = (m <= 64u) ? stack_L : bio_chol_scratch;
-    double* y = (m <= 64u) ? stack_y : (bio_chol_scratch + (size_t)m * (size_t)m);
-    memset(L, 0, (size_t)m * (size_t)m * sizeof(double));
-    const double lam = 1e-3;
-
     for (uint32_t i = 0; i < m; ++i) {
         if (b_valid[i]) {
             (void)scar_sanitize_state_unit_vec_f32(b_keys + (size_t)i * dk, dk);
         }
     }
-
-    for (uint32_t i = 0; i < m; ++i) {
-        for (uint32_t j = 0; j <= i; ++j) {
-            double g = 0.0;
-            if (b_valid[i] && b_valid[j]) {
-                const float* ki = b_keys + (size_t)i * dk;
-                const float* kj = b_keys + (size_t)j * dk;
-                for (uint32_t d = 0; d < dk; ++d) {
-                    g += (double)scar_sanitize_f32(ki[d]) * (double)scar_sanitize_f32(kj[d]);
-                }
-                if (i == j) g += lam;
-            } else if (i == j) {
-                g = 1.0;
-            }
-            double sum = g;
-            for (uint32_t p = 0; p < j; ++p) sum -= L[(size_t)i * m + p] * L[(size_t)j * m + p];
-            L[(size_t)i * m + j] = (i == j)
-                ? ((sum > 1e-12) ? sqrt(sum) : 1e-6)
-                : (sum / L[(size_t)j * m + j]);
-        }
-    }
-
-    for (uint32_t d = 0; d < dk; ++d) {
-        for (uint32_t i = 0; i < m; ++i) {
-            double s = b_valid[i] ? (double)scar_sanitize_f32(b_keys[(size_t)i * dk + d]) : 0.0;
-            for (uint32_t p = 0; p < i; ++p) s -= L[(size_t)i * m + p] * y[p];
-            y[i] = s / L[(size_t)i * m + i];
-        }
-        for (int i = (int)m - 1; i >= 0; --i) {
-            uint32_t ui = (uint32_t)i;
-            double s = y[ui];
-            for (uint32_t p = ui + 1u; p < m; ++p) s -= L[(size_t)p * m + ui] * y[p];
-            y[ui] = s / L[(size_t)ui * m + ui];
-            float y_clamped = scar_sanitize_f32((float)fmax(-(double)FLT_MAX, fmin((double)FLT_MAX, y[ui])));
-            b_duals[(size_t)ui * dk + d] = b_valid[ui] ? y_clamped : 0.0f;
-        }
-    }
+    (void)scar_biorth_refresh_duals_2e_f32(
+        b_keys, b_valid, m, dk, 1e-3, b_duals, NULL, 0u, NULL, bio_chol_scratch
+    );
 }
 
 /* Exact Chunkwise WY Scan (wy_chunk_size <= 64) with channel retention gamma_i = 1.0f - 0.02f * beta:
@@ -1160,8 +952,10 @@ static int scar_append_mos_in_generator_factors(
 
     int r_added = 0;
     float inv_sqrt_ab = 1.0f / sqrtf((float)d_ab);
-    uint32_t u_row_bytes = (d_target + 3u) >> 2;
-    uint32_t a_row_bytes = (d_ab + 3u) >> 2;
+    uint32_t u_row_bytes = scar_ternary_row_bytes(d_target);
+    uint32_t a_row_bytes = scar_ternary_row_bytes(d_ab);
+    float a_stack[1024];
+    float* a_tmp = (d_ab <= 1024u) ? a_stack : (float*)malloc((size_t)d_ab * sizeof(float));
 
     for (uint32_t slot = 0; slot < k_cap; ++slot) {
         int e = best_e[slot];
@@ -1176,17 +970,20 @@ static int scar_append_mos_in_generator_factors(
             const uint8_t* b_pk = mos->b_2bit + row_idx * u_row_bytes;
 
             float s_j = 0.0f;
-            for (uint32_t c = 0; c < d_ab; ++c) {
-                s_j += cond_ab[c] * scar_unpack_ternary_elem(a_pk, c);
+            if (a_tmp != NULL) {
+                scar_unpack_ternary_row_f32(a_pk, d_ab, a_tmp);
+                s_j = scar_simd_dot_f32(cond_ab, a_tmp, (int)d_ab) * inv_sqrt_ab;
+            } else {
+                for (uint32_t c = 0; c < d_ab; ++c) {
+                    s_j += cond_ab[c] * scar_unpack_ternary_elem(a_pk, c);
+                }
+                s_j *= inv_sqrt_ab;
             }
-            s_j *= inv_sqrt_ab;
 
             float* u_dst = u_append + (size_t)r_added * d_target;
             float* v_dst = v_append + (size_t)r_added * d_target;
-            for (uint32_t d = 0; d < d_target; ++d) {
-                u_dst[d] = scar_unpack_ternary_elem(u_pk, d);
-                v_dst[d] = scar_unpack_ternary_elem(b_pk, d);
-            }
+            scar_unpack_ternary_row_f32(u_pk, d_target, u_dst);
+            scar_unpack_ternary_row_f32(b_pk, d_target, v_dst);
             scar_unit_row_2e_f32(u_dst, u_dst, (int)d_target, 1e-12f);
             scar_unit_row_2e_f32(v_dst, v_dst, (int)d_target, 1e-12f);
             for (uint32_t d = 0; d < d_target; ++d) {
@@ -1195,6 +992,9 @@ static int scar_append_mos_in_generator_factors(
             }
             ++r_added;
         }
+    }
+    if (a_tmp != NULL && a_tmp != a_stack) {
+        free(a_tmp);
     }
     return r_added;
 }
@@ -1252,11 +1052,23 @@ static int scar_cpu_validate_bus_state(const ScarCpuEngine* eng, const ScarBusSt
     uint32_t dw = state->d_world;
     uint32_t rl = state->ring_len;
     uint32_t bs = state->biorth_slots;
+    ScarBusArenaLayout lay;
+    if (scar_bus_state_compute_layout(
+            &eng->cfg,
+            B,
+            0u,
+            (eng->tri_compass.codes_u8 != NULL) ? 1 : 0,
+            &lay) != 0) {
+        return -1;
+    }
     if (B == 0u ||
-        db != eng->cfg.d_bus ||
-        dk != eng->cfg.d_key ||
-        dw != eng->cfg.d_world ||
-        state->num_subspaces != eng->cfg.num_subspaces) {
+        db != lay.d_bus ||
+        dk != lay.d_key ||
+        dw != lay.d_world ||
+        state->num_subspaces != lay.num_subspaces ||
+        rl != lay.ring_len ||
+        bs != lay.biorth_slots ||
+        state->biorth_buckets != lay.biorth_buckets) {
         return -1;
     }
     if (!state->w_fast || !state->k_prev || !state->has_prev_key || !state->proper_time ||
@@ -1279,39 +1091,49 @@ static int scar_cpu_validate_bus_state(const ScarCpuEngine* eng, const ScarBusSt
 
     const void* ap = state->arena_ptr;
     const size_t tot = state->total_allocated_bytes;
+    size_t db_b = 0u, dk_b = 0u, dw_b = 0u, brl = 0u, bbs = 0u;
     size_t req_wf = 0u, req_kp = 0u, req_rk = 0u, req_rv = 0u, req_rvl = 0u;
     size_t req_bk = 0u, req_bv = 0u, req_bw = 0u, req_bs = 0u, req_bvl = 0u, req_ho = 0u;
-    if (scar_cpu_mul_sz((size_t)B, (size_t)db * (size_t)dk * sizeof(float), &req_wf) != 0 ||
-        scar_cpu_mul_sz((size_t)B, (size_t)dk * sizeof(float), &req_kp) != 0 ||
-        scar_cpu_mul_sz((size_t)B, (size_t)dw * sizeof(float), &req_ho) != 0 ||
-        !scar_cpu_ptr_in_arena(ap, tot, state->w_fast,          req_wf,                              4u) ||
-        !scar_cpu_ptr_in_arena(ap, tot, state->k_prev,          req_kp,                              4u) ||
-        !scar_cpu_ptr_in_arena(ap, tot, state->has_prev_key,    (size_t)B * sizeof(uint8_t),         1u) ||
-        !scar_cpu_ptr_in_arena(ap, tot, state->proper_time,     (size_t)B * sizeof(float),           4u) ||
-        !scar_cpu_ptr_in_arena(ap, tot, state->recent_bytes,    (size_t)B * 64u * sizeof(uint8_t),   1u) ||
-        !scar_cpu_ptr_in_arena(ap, tot, state->recent_len,      (size_t)B * sizeof(uint32_t),        4u) ||
-        !scar_cpu_ptr_in_arena(ap, tot, state->rrr_drain_count, (size_t)B * sizeof(uint32_t),        4u) ||
-        !scar_cpu_ptr_in_arena(ap, tot, state->f2_prev_s_raw,   (size_t)B * sizeof(float),           4u) ||
-        !scar_cpu_ptr_in_arena(ap, tot, state->f2_patch_len,    (size_t)B * sizeof(uint32_t),        4u)) {
+    size_t req_pt = 0u, req_rb = 0u, req_u32 = 0u;
+    if (scar_cpu_mul_sz((size_t)db, sizeof(float), &db_b) != 0 ||
+        scar_cpu_mul_sz((size_t)dk, sizeof(float), &dk_b) != 0 ||
+        scar_cpu_mul_sz((size_t)dw, sizeof(float), &dw_b) != 0 ||
+        scar_cpu_mul_sz((size_t)B, dk_b, &req_kp) != 0 ||
+        scar_cpu_mul_sz((size_t)db, req_kp, &req_wf) != 0 ||
+        scar_cpu_mul_sz((size_t)B, dw_b, &req_ho) != 0 ||
+        scar_cpu_mul_sz((size_t)B, sizeof(float), &req_pt) != 0 ||
+        scar_cpu_mul_sz((size_t)B, 64u * sizeof(uint8_t), &req_rb) != 0 ||
+        scar_cpu_mul_sz((size_t)B, sizeof(uint32_t), &req_u32) != 0 ||
+        !scar_cpu_ptr_in_arena(ap, tot, state->w_fast,          req_wf,                   4u) ||
+        !scar_cpu_ptr_in_arena(ap, tot, state->k_prev,          req_kp,                   4u) ||
+        !scar_cpu_ptr_in_arena(ap, tot, state->has_prev_key,    (size_t)B,                1u) ||
+        !scar_cpu_ptr_in_arena(ap, tot, state->proper_time,     req_pt,                   4u) ||
+        !scar_cpu_ptr_in_arena(ap, tot, state->recent_bytes,    req_rb,                   1u) ||
+        !scar_cpu_ptr_in_arena(ap, tot, state->recent_len,      req_u32,                  4u) ||
+        !scar_cpu_ptr_in_arena(ap, tot, state->rrr_drain_count, req_u32,                  4u) ||
+        !scar_cpu_ptr_in_arena(ap, tot, state->f2_prev_s_raw,   req_pt,                   4u) ||
+        !scar_cpu_ptr_in_arena(ap, tot, state->f2_patch_len,    req_u32,                  4u)) {
         return -1;
     }
     if (rl > 0u) {
-        if (scar_cpu_mul_sz((size_t)B, (size_t)rl * (size_t)dk * sizeof(float), &req_rk) != 0 ||
-            scar_cpu_mul_sz((size_t)B, (size_t)rl * (size_t)db * sizeof(float), &req_rv) != 0 ||
-            scar_cpu_mul_sz((size_t)B, (size_t)rl * sizeof(uint8_t), &req_rvl) != 0 ||
-            !scar_cpu_ptr_in_arena(ap, tot, state->ring_keys,  req_rk,                       4u) ||
-            !scar_cpu_ptr_in_arena(ap, tot, state->ring_vals,  req_rv,                       4u) ||
-            !scar_cpu_ptr_in_arena(ap, tot, state->ring_valid, req_rvl,                      1u) ||
-            !scar_cpu_ptr_in_arena(ap, tot, state->ring_head,  (size_t)B * sizeof(uint32_t), 4u)) {
+        if (scar_cpu_mul_sz((size_t)B, (size_t)rl, &brl) != 0 ||
+            scar_cpu_mul_sz(brl, dk_b, &req_rk) != 0 ||
+            scar_cpu_mul_sz(brl, db_b, &req_rv) != 0 ||
+            scar_cpu_mul_sz(brl, sizeof(uint8_t), &req_rvl) != 0 ||
+            !scar_cpu_ptr_in_arena(ap, tot, state->ring_keys,  req_rk,  4u) ||
+            !scar_cpu_ptr_in_arena(ap, tot, state->ring_vals,  req_rv,  4u) ||
+            !scar_cpu_ptr_in_arena(ap, tot, state->ring_valid, req_rvl, 1u) ||
+            !scar_cpu_ptr_in_arena(ap, tot, state->ring_head,  req_u32, 4u)) {
             return -1;
         }
     }
     if (bs > 0u) {
-        if (scar_cpu_mul_sz((size_t)B, (size_t)bs * (size_t)dk * sizeof(float), &req_bk) != 0 ||
-            scar_cpu_mul_sz((size_t)B, (size_t)bs * (size_t)db * sizeof(float), &req_bv) != 0 ||
-            scar_cpu_mul_sz((size_t)B, (size_t)bs * (size_t)dw * sizeof(float), &req_bw) != 0 ||
-            scar_cpu_mul_sz((size_t)B, (size_t)bs * sizeof(float), &req_bs) != 0 ||
-            scar_cpu_mul_sz((size_t)B, (size_t)bs * sizeof(uint8_t), &req_bvl) != 0 ||
+        if (scar_cpu_mul_sz((size_t)B, (size_t)bs, &bbs) != 0 ||
+            scar_cpu_mul_sz(bbs, dk_b, &req_bk) != 0 ||
+            scar_cpu_mul_sz(bbs, db_b, &req_bv) != 0 ||
+            scar_cpu_mul_sz(bbs, dw_b, &req_bw) != 0 ||
+            scar_cpu_mul_sz(bbs, sizeof(float), &req_bs) != 0 ||
+            scar_cpu_mul_sz(bbs, sizeof(uint8_t), &req_bvl) != 0 ||
             !scar_cpu_ptr_in_arena(ap, tot, state->biorth_keys,          req_bk,  4u) ||
             !scar_cpu_ptr_in_arena(ap, tot, state->biorth_dual_keys,     req_bk,  4u) ||
             !scar_cpu_ptr_in_arena(ap, tot, state->biorth_vals,          req_bv,  4u) ||
@@ -1597,6 +1419,18 @@ static int scar_cpu_forward_window(
         }
     }
 
+    uint64_t win_g0 = 0ULL, win_s1 = 0ULL, win_s2 = 0ULL, win_uscar_hits = 0ULL;
+    for (uint32_t p = 0u; p < T_pulsos; ++p) {
+        float surp = pulse_surprise[p];
+        if (surp < eng->cfg.s1_g0_theta) {
+            ++win_g0;
+        } else if (surp < eng->cfg.s2_surprise_theta) {
+            ++win_s1;
+        } else {
+            ++win_s2;
+        }
+    }
+
     free(surprise_bt);
     free(is_break_bt);
 
@@ -1647,6 +1481,17 @@ static int scar_cpu_forward_window(
         memcpy(&uhdr, eng->uscar_mmap.base_ptr, sizeof(uhdr));
         if (uhdr.d_world == dw && uhdr.d_bus == db) {
             uscar_v2_query_o1_cpu(&eng->uscar_mmap, hw_p, (int)T_pulsos, uscar_d, NULL);
+            for (uint32_t p = 0u; p < T_pulsos; ++p) {
+                const float* ur = uscar_d + (size_t)p * db;
+                double norm2 = 0.0;
+                for (uint32_t d = 0u; d < db; ++d) {
+                    double v = (double)ur[d];
+                    norm2 += v * v;
+                }
+                if (norm2 > 0.0) {
+                    ++win_uscar_hits;
+                }
+            }
         }
     }
 
@@ -1663,8 +1508,8 @@ static int scar_cpu_forward_window(
     double* bio_chol_scratch = NULL;
     if (slots_per_bkt > 64u) {
         size_t spb = (size_t)slots_per_bkt;
-        if (spb <= (SIZE_MAX / sizeof(double) - 1u) / (spb + 1u)) {
-            bio_chol_scratch = (double*)malloc((spb * spb + spb) * sizeof(double));
+        if (spb <= (SIZE_MAX / sizeof(double)) / (spb + 2u)) {
+            bio_chol_scratch = (double*)malloc((spb * spb + 2u * spb) * sizeof(double));
         }
     }
     if (!k_clean_tmp || !ring_rd_tmp || !biorth_rd_tmp || (slots_per_bkt > 64u && !bio_chol_scratch)) {
@@ -2035,7 +1880,7 @@ static int scar_cpu_forward_window(
             uint32_t p = act_idx[a];
             const float* g_row = gen_out + (size_t)a * out_ff;
             int r_cur = 0;
-            if (cv->flow_f.tau_base != 0.0f || cv->flow_f.gamma_scar != 0.0f) {
+            if (scar_op_is_active(cv->flow_f.tau_base, cv->flow_f.rank, cv->flow_f.gamma_scar)) {
                 for (uint32_t r = 0; r < rb; ++r) {
                     scar_unit_row_2e_f32(g_row + (size_t)r * df, u_tot + (size_t)r * df, (int)df, 1e-12f);
                     scar_unit_row_2e_f32(g_row + (size_t)(rb + r) * df, v_tot + (size_t)r * df, (int)df, 1e-12f);
@@ -2076,7 +1921,7 @@ static int scar_cpu_forward_window(
             uint32_t p = act_idx[a];
             const float* g_row = gen_out + (size_t)a * out_fw;
             int r_cur = 0;
-            if (cv->flow_w.tau_base != 0.0f || cv->flow_w.gamma_scar != 0.0f) {
+            if (scar_op_is_active(cv->flow_w.tau_base, cv->flow_w.rank, cv->flow_w.gamma_scar)) {
                 for (uint32_t r = 0; r < rb; ++r) {
                     scar_unit_row_2e_f32(g_row + (size_t)r * dw, u_tot + (size_t)r * dw, (int)dw, 1e-12f);
                     scar_unit_row_2e_f32(g_row + (size_t)(rb + r) * dw, v_tot + (size_t)r * dw, (int)dw, 1e-12f);
@@ -2099,7 +1944,8 @@ static int scar_cpu_forward_window(
         }
 
         /* 3c. Reversible FWHT-64 + BlockCayley Harmonic Mixer (skipped in lean_mode or when absent!) */
-        if (eng->cfg.lean_mode == 0u && cv->mix_w.codes_u8 != NULL && cv->mix_w.tau_base != 0.0f) {
+        if (eng->cfg.lean_mode == 0u && cv->mix_w.codes_u8 != NULL &&
+            scar_op_is_active(cv->mix_w.tau_base, cv->mix_w.rank, cv->mix_w.gamma_scar)) {
             for (uint32_t a = 0; a < m_act; ++a) {
                 uint32_t p = act_idx[a];
                 float* c_row = cond_buf + (size_t)a * (df + db);
@@ -2107,9 +1953,9 @@ static int scar_cpu_forward_window(
                 memcpy(c_row + df, bus_p + (size_t)p * db, db * sizeof(float));
             }
             scar_simd_e8_ternary_gemm_f32(
-                cond_buf, cv->mix_w.codes_u8, NULL, NULL,
-                eng->signs_in, cv->mix_w.tau_base, 0.0f,
-                gen_out, (int)m_act, (int)dw, (int)(df + db), 0
+                cond_buf, cv->mix_w.codes_u8, cv->mix_w.tern_a, cv->mix_w.tern_b,
+                eng->signs_in, cv->mix_w.tau_base, cv->mix_w.gamma_scar,
+                gen_out, (int)m_act, (int)dw, (int)(df + db), (int)cv->mix_w.rank
             );
             for (uint32_t a = 0; a < m_act; ++a) {
                 uint32_t p = act_idx[a];
@@ -2117,7 +1963,8 @@ static int scar_cpu_forward_window(
             }
         }
 
-        if (eng->cfg.lean_mode == 0u && cv->mix_f.codes_u8 != NULL && cv->mix_f.tau_base != 0.0f) {
+        if (eng->cfg.lean_mode == 0u && cv->mix_f.codes_u8 != NULL &&
+            scar_op_is_active(cv->mix_f.tau_base, cv->mix_f.rank, cv->mix_f.gamma_scar)) {
             for (uint32_t a = 0; a < m_act; ++a) {
                 uint32_t p = act_idx[a];
                 float* c_row = cond_buf + (size_t)a * (dw + db);
@@ -2125,9 +1972,9 @@ static int scar_cpu_forward_window(
                 memcpy(c_row + dw, bus_p + (size_t)p * db, db * sizeof(float));
             }
             scar_simd_e8_ternary_gemm_f32(
-                cond_buf, cv->mix_f.codes_u8, NULL, NULL,
-                eng->signs_in, cv->mix_f.tau_base, 0.0f,
-                gen_out, (int)m_act, (int)df, (int)(dw + db), 0
+                cond_buf, cv->mix_f.codes_u8, cv->mix_f.tern_a, cv->mix_f.tern_b,
+                eng->signs_in, cv->mix_f.tau_base, cv->mix_f.gamma_scar,
+                gen_out, (int)m_act, (int)df, (int)(dw + db), (int)cv->mix_f.rank
             );
             for (uint32_t a = 0; a < m_act; ++a) {
                 uint32_t p = act_idx[a];
@@ -2217,6 +2064,13 @@ static int scar_cpu_forward_window(
 
     free(hf_p); free(hw_p); free(bus_p); free(pulse_surprise); free(pulse_ctrl);
     free(hf_raw); free(hw_raw); free(byte_to_pulse); free(pulse_offsets);
+    {
+        ScarCpuEngine* mut_eng = (ScarCpuEngine*)(uintptr_t)eng;
+        mut_eng->last_g0_pulses  += win_g0;
+        mut_eng->last_s1_pulses  += win_s1;
+        mut_eng->last_s2_pulses  += win_s2;
+        mut_eng->last_uscar_hits += win_uscar_hits;
+    }
     return 0;
 }
 
@@ -2234,6 +2088,14 @@ int scar_cpu_forward_sequence(
         (uint64_t)B * (uint64_t)T > (uint64_t)INT32_MAX ||
         scar_cpu_validate_bus_state(eng, state, B) != 0) {
         return -1;
+    }
+
+    {
+        ScarCpuEngine* mut_eng = (ScarCpuEngine*)(uintptr_t)eng;
+        mut_eng->last_g0_pulses  = 0ULL;
+        mut_eng->last_s1_pulses  = 0ULL;
+        mut_eng->last_s2_pulses  = 0ULL;
+        mut_eng->last_uscar_hits = 0ULL;
     }
 
     const uint32_t kMaxWindowT = 2048u;
@@ -2303,6 +2165,41 @@ int scar_cpu_forward_sequence(
  * 5. PointScarFlow 3D Deterministic Fibonacci S^2 -> Crystal Inference (<= 4 MiB)
  * ============================================================================ */
 
+void scar_encode_world_prompt_f32(
+    const float* byte_world_poles,
+    uint32_t vocab_size,
+    uint32_t d_world,
+    const uint8_t* bytes,
+    size_t len,
+    float* out_world_unit
+) {
+    if (out_world_unit == NULL || d_world == 0u) {
+        return;
+    }
+    memset(out_world_unit, 0, (size_t)d_world * sizeof(float));
+    if (byte_world_poles == NULL || vocab_size == 0u || (d_world & 63u) != 0u) {
+        return;
+    }
+    if (bytes == NULL || len == 0u) {
+        scar_add_rolled64_f32(out_world_unit, byte_world_poles, d_world, 0, 1.0f);
+    } else {
+        float w = 1.0f;
+        size_t limit = (len <= 64u) ? len : 64u;
+        for (size_t k = 0u; k < limit; ++k) {
+            uint32_t b = (uint32_t)bytes[len - 1u - k] % vocab_size;
+            scar_add_rolled64_f32(
+                out_world_unit,
+                byte_world_poles + (size_t)b * (size_t)d_world,
+                d_world,
+                (int)((k * 5u) & 63u),
+                w
+            );
+            w *= 0.92f;
+        }
+    }
+    scar_unit_row_2e_f32(out_world_unit, out_world_unit, (int)d_world, 1e-12f);
+}
+
 int scar_cpu_encode_world_prompt(
     const ScarCpuEngine* eng,
     const uint8_t* utf8_bytes,
@@ -2310,22 +2207,10 @@ int scar_cpu_encode_world_prompt(
     float* out_z_world
 ) {
     if (eng == NULL || out_z_world == NULL) return -1;
-    const uint32_t V  = eng->cfg.vocab_size;
     const uint32_t dw = eng->cfg.d_world;
-    memset(out_z_world, 0, (size_t)dw * sizeof(float));
-
-    if (utf8_bytes == NULL || len == 0u) {
-        scar_add_rolled64(out_z_world, eng->byte_world_poles, dw, 0, 1.0f);
-    } else {
-        float w = 1.0f;
-        uint32_t limit = (len <= 64u) ? len : 64u;
-        for (uint32_t k = 0u; k < limit; ++k) {
-            uint8_t b = utf8_bytes[len - 1u - k] % V;
-            scar_add_rolled64(out_z_world, eng->byte_world_poles + (size_t)b * dw, dw, (int)((k * 5u) & 63u), w);
-            w *= 0.92f;
-        }
-    }
-    scar_unit_row_2e_f32(out_z_world, out_z_world, (int)dw, 1e-12f);
+    scar_encode_world_prompt_f32(
+        eng->byte_world_poles, eng->cfg.vocab_size, dw, utf8_bytes, (size_t)len, out_z_world
+    );
     if (eng->golden_u_lang != NULL) {
         float proj8[8];
         for (int l = 0; l < 8; ++l) {
@@ -2440,9 +2325,9 @@ int scar_cpu_point_flow_3d_infer(
             }
 
             scar_simd_e8_ternary_gemm_f32(
-                vel_in, eng->point3d_vel.codes_u8, NULL, NULL,
-                eng->signs_in, eng->point3d_vel.tau_base, 0.0f,
-                vel_out, (int)cnt, 64, (int)in_vel, 0
+                vel_in, eng->point3d_vel.codes_u8, eng->point3d_vel.tern_a, eng->point3d_vel.tern_b,
+                eng->signs_in, eng->point3d_vel.tau_base, eng->point3d_vel.gamma_scar,
+                vel_out, (int)cnt, 64, (int)in_vel, (int)eng->point3d_vel.rank
             );
 
             for (uint32_t k = 0; k < cnt; ++k) {
@@ -2936,7 +2821,7 @@ static void scar_ghost_eval_virtual_step(
         memcpy(cond_buf, out_hw_flow, dw * sizeof(float));
         memcpy(cond_buf + dw, bus_p, db * sizeof(float));
         memcpy(cond_buf + dw + db, tau4, 4u * sizeof(float));
-        if (rb_f > 0u && (cv->flow_f.tau_base != 0.0f || cv->flow_f.gamma_scar != 0.0f)) {
+        if (rb_f > 0u && scar_op_is_active(cv->flow_f.tau_base, cv->flow_f.rank, cv->flow_f.gamma_scar)) {
             uint32_t slice_rows_f = rb_f * df;
             size_t v_row0_f = (size_t)full_rb_f * df;
             const uint8_t* v_codes_f = cv->flow_f.codes_u8 + v_row0_f * (size_t)(cv->flow_f.cols >> 3);
@@ -2969,7 +2854,7 @@ static void scar_ghost_eval_virtual_step(
         memcpy(cond_buf, out_hf_flow, df * sizeof(float));
         memcpy(cond_buf + df, bus_p, db * sizeof(float));
         memcpy(cond_buf + df + db, tau4, 4u * sizeof(float));
-        if (rb_w > 0u && (cv->flow_w.tau_base != 0.0f || cv->flow_w.gamma_scar != 0.0f)) {
+        if (rb_w > 0u && scar_op_is_active(cv->flow_w.tau_base, cv->flow_w.rank, cv->flow_w.gamma_scar)) {
             uint32_t slice_rows_w = rb_w * dw;
             size_t v_row0_w = (size_t)full_rb_w * dw;
             const uint8_t* v_codes_w = cv->flow_w.codes_u8 + v_row0_w * (size_t)(cv->flow_w.cols >> 3);
@@ -3039,33 +2924,84 @@ int scar_cpu_speculative_ghost_jump(
         return -1;
     }
 
-    ScarGhostArenaHeader* hdr = (ScarGhostArenaHeader*)gj->delta_arena;
-    if (hdr->magic != 0x53434152474A4D50ULL) {
+    ScarGhostArenaHeader hdr;
+    memcpy(&hdr, gj->delta_arena, sizeof(hdr));
+    if (hdr.magic != 0x53434152474A4D50ULL) {
         return -1;
     }
-    const uint32_t d_cap = hdr->d_cap;
+    const uint32_t d_cap = hdr.d_cap;
     const uint32_t V     = eng->cfg.vocab_size;
     const uint32_t df    = eng->cfg.d_form;
     const uint32_t dw    = eng->cfg.d_world;
     const uint32_t db    = eng->cfg.d_bus;
     const uint32_t dk    = eng->cfg.d_key;
+    const uint32_t G     = eng->cfg.num_subspaces;
     const uint32_t K     = gj->max_branches;
     const uint32_t H     = gj->horizon_steps;
-    if (gj->d_world != dw || K > hdr->max_branches || H > hdr->horizon_steps ||
-        df > d_cap || dw > d_cap || db > d_cap || dk > d_cap || V == 0u || V > 65535u) {
+    if (hdr.max_branches == 0u || hdr.max_branches > 64u ||
+        hdr.horizon_steps == 0u || hdr.horizon_steps > 32u ||
+        d_cap < 64u || d_cap > 4096u ||
+        gj->d_world != dw || K > hdr.max_branches || H > hdr.horizon_steps ||
+        df > d_cap || dw > d_cap || db > d_cap || dk > d_cap || G > d_cap ||
+        eng->bus_qkv.cols > 2u * d_cap || eng->bus_qkv.rows > 4u * d_cap ||
+        (eng->cfg.num_cycles > 0u &&
+         (eng->cycles[0].flow_f.cols > 3u * d_cap || eng->cycles[0].flow_w.cols > 3u * d_cap)) ||
+        V == 0u || V > 65535u) {
         return -1;
     }
 
+    /* Fail-closed Law-1 validation of all 9 ghost-jump arena slabs (alignment, overflow-free bounds, disjointness) */
+    {
+        const uint64_t fp_bytes = (uint64_t)gj->byte_footprint;
+        const uint64_t hdr_sz   = (uint64_t)sizeof(ScarGhostArenaHeader);
+        const uint64_t hb_u64   = (uint64_t)hdr.max_branches;
+        const uint64_t hh_u64   = (uint64_t)hdr.horizon_steps;
+        const uint64_t dc_u64   = (uint64_t)d_cap;
+        const uint64_t work_floats = 72ULL * dc_u64 + 16384ULL;
+        const struct {
+            uint64_t off;
+            uint64_t nb;
+            uint64_t align_mask;
+        } slabs[9] = {
+            { (uint64_t)hdr.off_cand_bytes,     hb_u64 * (uint64_t)sizeof(uint8_t),                 0ULL },
+            { (uint64_t)hdr.off_branch_seq,     hb_u64 * hh_u64 * (uint64_t)sizeof(uint8_t),        0ULL },
+            { (uint64_t)hdr.off_pref_hw_raw,    16ULL * dc_u64 * (uint64_t)sizeof(float),           3ULL },
+            { (uint64_t)hdr.off_branch_hw_flow, hb_u64 * hh_u64 * dc_u64 * (uint64_t)sizeof(float), 3ULL },
+            { (uint64_t)hdr.off_branch_hw_raw,  hb_u64 * hh_u64 * dc_u64 * (uint64_t)sizeof(float), 3ULL },
+            { (uint64_t)hdr.off_virt_dk,        (hh_u64 + 2ULL) * dc_u64 * (uint64_t)sizeof(float), 3ULL },
+            { (uint64_t)hdr.off_virt_du,        (hh_u64 + 2ULL) * dc_u64 * (uint64_t)sizeof(float), 3ULL },
+            { (uint64_t)hdr.off_virt_gm,        (hh_u64 + 2ULL) * dc_u64 * (uint64_t)sizeof(float), 3ULL },
+            { (uint64_t)hdr.off_work_f32,       work_floats * (uint64_t)sizeof(float),              3ULL }
+        };
+        ScarSpan64 spans[10];
+        spans[0].lo = 0ULL;
+        spans[0].hi = hdr_sz;
+        for (int si = 0; si < 9; ++si) {
+            if (slabs[si].off < hdr_sz ||
+                (slabs[si].off & slabs[si].align_mask) != 0ULL ||
+                slabs[si].nb == 0ULL ||
+                slabs[si].off > fp_bytes ||
+                slabs[si].nb > fp_bytes - slabs[si].off) {
+                return -1;
+            }
+            spans[si + 1].lo = slabs[si].off;
+            spans[si + 1].hi = slabs[si].off + slabs[si].nb;
+        }
+        if (!scar_spans64_verify_disjoint(spans, 10u)) {
+            return -1;
+        }
+    }
+
     uint8_t* base = (uint8_t*)gj->delta_arena;
-    uint8_t* cand_bytes     = base + hdr->off_cand_bytes;
-    uint8_t* branch_seq     = base + hdr->off_branch_seq;
-    float*   pref_hw_raw    = (float*)(void*)(base + hdr->off_pref_hw_raw);
-    float*   branch_hw_flow = (float*)(void*)(base + hdr->off_branch_hw_flow);
-    float*   branch_hw_raw  = (float*)(void*)(base + hdr->off_branch_hw_raw);
-    float*   virt_dk        = (float*)(void*)(base + hdr->off_virt_dk);
-    float*   virt_du        = (float*)(void*)(base + hdr->off_virt_du);
-    float*   virt_gm        = (float*)(void*)(base + hdr->off_virt_gm);
-    float*   work_all       = (float*)(void*)(base + hdr->off_work_f32);
+    uint8_t* cand_bytes     = base + hdr.off_cand_bytes;
+    uint8_t* branch_seq     = base + hdr.off_branch_seq;
+    float*   pref_hw_raw    = (float*)(void*)(base + hdr.off_pref_hw_raw);
+    float*   branch_hw_flow = (float*)(void*)(base + hdr.off_branch_hw_flow);
+    float*   branch_hw_raw  = (float*)(void*)(base + hdr.off_branch_hw_raw);
+    float*   virt_dk        = (float*)(void*)(base + hdr.off_virt_dk);
+    float*   virt_du        = (float*)(void*)(base + hdr.off_virt_du);
+    float*   virt_gm        = (float*)(void*)(base + hdr.off_virt_gm);
+    float*   work_all       = (float*)(void*)(base + hdr.off_work_f32);
 
     float* acc_f     = work_all;
     float* acc_w     = acc_f + d_cap;
@@ -3242,7 +3178,7 @@ int scar_cpu_speculative_ghost_jump(
                 if (cs2 > max_loop_cos) max_loop_cos = cs2;
             }
 
-            float val_align = (eng->value_pole != NULL)
+            float val_align = (eng->cfg.lean_mode == 0u && eng->value_pole != NULL)
                 ? (0.25f * scar_sanitize_f32(scar_simd_dot_f32(dst_hw_flow, eng->value_pole, (int)dw)))
                 : 0.0f;
             float loop_rep  = (pen_w > 0.0f)
@@ -3291,4 +3227,510 @@ int scar_cpu_speculative_ghost_jump(
     memcpy(out_best_branch_bytes, branch_seq + (size_t)best_br * H, H);
     free(dyn_vp);
     return 0;
+}
+
+/* ============================================================================
+ * 8. Sovereign Canonical Evaluation (AGENTS.md §4.3 — Exact Tsallis-1.5 L_FY,
+ *    Multi-Window O(1) SCache Streaming vs Reset, 0x00 OOC Abstention,
+ *    F2 / USCARv2 Telemetry & VirtualGhostJumpDelta + O(N) Suffix Automaton LCS)
+ * ============================================================================ */
+
+void scar_canonical_eval_default_config(ScarCanonicalEvalConfig* cfg) {
+    if (cfg == NULL) return;
+    memset(cfg, 0, sizeof(*cfg));
+    cfg->backend           = SCAR_EVAL_BACKEND_AUTO;
+    cfg->batch_size        = 4u;
+    cfg->seq_len           = 512u;
+    cfg->num_windows       = 4u;
+    cfg->seed_base         = 70001ULL;
+    cfg->ghost_branches    = 4u;
+    cfg->ghost_horizon     = 8u;
+    cfg->anti_loop_penalty = 0.35f;
+}
+
+static int scar_canonical_count_uscar_active(
+    const char* uscar_path,
+    uint32_t expected_d_world,
+    uint32_t expected_d_bus,
+    uint32_t* out_active
+) {
+    if (out_active == NULL) return -1;
+    *out_active = 0u;
+    if (uscar_path == NULL || uscar_path[0] == '\0') return 0;
+
+    ScarMmapView umv;
+    memset(&umv, 0, sizeof(umv));
+    umv.fd = -1;
+    if (scar_mmap_open(uscar_path, 0, &umv) != 0) {
+        return -1;
+    }
+    const uint8_t* ubase = (const uint8_t*)umv.base_ptr;
+    if (uscar_v2_verify_full_bytes(ubase, umv.byte_len) != 0) {
+        scar_mmap_close(&umv);
+        return -1;
+    }
+    UScarHeaderV2 uhdr;
+    memcpy(&uhdr, ubase, sizeof(uhdr));
+    if (uhdr.d_world != expected_d_world || uhdr.d_bus != expected_d_bus) {
+        scar_mmap_close(&umv);
+        return -1;
+    }
+    uint32_t active = 0u;
+    for (uint32_t i = 0u; i < uhdr.num_cartridges; ++i) {
+        UScarCartridgeMeta mc;
+        memcpy(&mc, ubase + (size_t)uhdr.meta_offset + (size_t)i * sizeof(UScarCartridgeMeta), sizeof(mc));
+        if ((mc.flags & USCAR_FLAG_WIPED_0X00) == 0u && mc.r_eff > 0u) {
+            ++active;
+        }
+    }
+    uint64_t bkt_active_sum = 0ULL;
+    for (uint32_t b = 0u; b < uhdr.num_buckets; ++b) {
+        UScarBucketDirEntry bkt;
+        memcpy(&bkt, ubase + (size_t)uhdr.dir_offset + (size_t)b * sizeof(UScarBucketDirEntry), sizeof(bkt));
+        bkt_active_sum += (uint64_t)bkt.active_count;
+    }
+    scar_mmap_close(&umv);
+    if (bkt_active_sum != (uint64_t)active) {
+        return -1;
+    }
+    *out_active = active;
+    return 0;
+}
+
+int scar_canonical_eval_run_backend(
+    const ScarCanonicalEvalBackendOps* ops,
+    const char* uscar_path,
+    const ScarMmapView* val_shard,
+    const ScarMmapView* ref_corpus_shard,
+    const ScarCanonicalEvalConfig* cfg,
+    ScarCanonicalEvalReport* out_rep
+) {
+    if (ops == NULL || val_shard == NULL || out_rep == NULL ||
+        ops->bus_state_init == NULL || ops->bus_state_free == NULL ||
+        ops->forward_sequence == NULL ||
+        ops->vocab_size < 2u || ops->vocab_size > 65535u ||
+        ops->d_form == 0u || ops->d_world == 0u || ops->d_bus == 0u || ops->d_key == 0u) {
+        return -1;
+    }
+    if (scar_shard_verify_mmap(val_shard) != 0) {
+        return -1;
+    }
+    if (ref_corpus_shard != NULL && scar_shard_verify_mmap(ref_corpus_shard) != 0) {
+        return -1;
+    }
+
+    ScarCanonicalEvalConfig c;
+    if (cfg != NULL) {
+        c = *cfg;
+    } else {
+        scar_canonical_eval_default_config(&c);
+    }
+    if (c.batch_size == 0u || c.seq_len < 2u || c.num_windows == 0u ||
+        c.ghost_branches > 16u || c.ghost_horizon > 16u ||
+        (c.ghost_branches > 0u && c.ghost_horizon == 0u) ||
+        !scar_isfinite_f32(c.anti_loop_penalty) || c.anti_loop_penalty < 0.0f) {
+        return -1;
+    }
+
+    const uint32_t B = c.batch_size;
+    const uint32_t T = c.seq_len;
+    const uint32_t W = c.num_windows;
+    const uint32_t V = ops->vocab_size;
+
+    uint64_t wt64 = (uint64_t)W * (uint64_t)T;
+    if (wt64 > (uint64_t)UINT32_MAX) return -1;
+    uint64_t bwt64 = (uint64_t)B * wt64;
+    if (bwt64 > (uint64_t)INT32_MAX || (size_t)B > SIZE_MAX / (size_t)wt64) return -1;
+    size_t bt = (size_t)B * (size_t)T;
+    if (bt > SIZE_MAX / ((size_t)V * sizeof(float))) return -1;
+
+    uint32_t uscar_active = 0u;
+    if (scar_canonical_count_uscar_active(uscar_path, ops->d_world, ops->d_bus, &uscar_active) != 0) {
+        return -1;
+    }
+
+    /* Fail-fast Ghost-Jump validation & initialization BEFORE Pass 1 */
+    VirtualGhostJumpDelta gj;
+    memset(&gj, 0, sizeof(gj));
+    int gj_active = 0;
+    if (c.ghost_branches > 0u) {
+        if (ops->speculative_ghost_jump == NULL) {
+            return -1;
+        }
+        if (ops->backend_id == SCAR_EVAL_BACKEND_CUDA) {
+            if ((ops->d_form & 63u) != 0u) {
+                return -1;
+            }
+            /* CUDA Ghost-Jump uses GPU d_seq_arena and never touches gj.delta_arena (supports arbitrary d_world!) */
+            gj.max_branches   = c.ghost_branches;
+            gj.horizon_steps  = c.ghost_horizon;
+            gj.d_world        = ops->d_world;
+            gj.byte_footprint = 0u;
+            gj.delta_arena    = NULL;
+        } else if (ops->backend_id == SCAR_EVAL_BACKEND_METAL) {
+            if (ops->d_form > 2048u || ops->d_world > 2048u || ops->d_bus > 2048u || ops->d_key > 1024u) {
+                return -1;
+            }
+            /* Metal Ghost-Jump uses GPU gj_ws_buf and never touches gj.delta_arena */
+            gj.max_branches   = c.ghost_branches;
+            gj.horizon_steps  = c.ghost_horizon;
+            gj.d_world        = ops->d_world;
+            gj.byte_footprint = 0u;
+            gj.delta_arena    = NULL;
+        } else {
+            uint32_t d_cap = (ops->d_world >= 2048u) ? ops->d_world : 2048u;
+            if (ops->d_form > d_cap || ops->d_bus > d_cap || ops->d_key > d_cap) {
+                return -1;
+            }
+            if (scar_ghost_jump_init(&gj, c.ghost_branches, c.ghost_horizon, ops->d_world) != 0) {
+                return -1;
+            }
+        }
+        gj_active = 1;
+    }
+
+    uint8_t* stream_bytes = (uint8_t*)malloc((size_t)bwt64);
+    uint8_t* stream_ooc   = (uint8_t*)malloc((size_t)bwt64);
+    uint8_t* win_bytes    = (uint8_t*)malloc(bt);
+    float*   logits       = (float*)malloc(bt * (size_t)V * sizeof(float));
+    float*   probs_tmp    = (float*)malloc((size_t)V * sizeof(float));
+    uint8_t* actions      = (uint8_t*)malloc(bt);
+    if (!stream_bytes || !stream_ooc || !win_bytes || !logits || !probs_tmp || !actions) {
+        free(stream_bytes); free(stream_ooc); free(win_bytes);
+        free(logits); free(probs_tmp); free(actions);
+        if (gj_active) scar_ghost_jump_free(&gj);
+        return -1;
+    }
+
+    if (scar_shard_sample_batch(val_shard, c.seed_base, B, (uint32_t)wt64, stream_bytes, stream_ooc) != 0) {
+        free(stream_bytes); free(stream_ooc); free(win_bytes);
+        free(logits); free(probs_tmp); free(actions);
+        if (gj_active) scar_ghost_jump_free(&gj);
+        return -1;
+    }
+
+    ScarCanonicalEvalReport rep;
+    memset(&rep, 0, sizeof(rep));
+    rep.backend_used            = ops->backend_id;
+    rep.vocab_size              = ops->vocab_size;
+    rep.d_world                 = ops->d_world;
+    rep.num_cycles              = ops->num_cycles;
+    rep.num_mos_experts         = ops->num_mos_experts;
+    rep.lean_mode               = ops->lean_mode;
+    rep.uscar_active_cartridges = uscar_active;
+    rep.zero_copy_verified      = ops->zero_copy_verified;
+
+    double   sum_fy_stream    = 0.0;
+    double   sum_fy_reset     = 0.0;
+    double   sum_vac_fy       = 0.0;
+    double   sum_support      = 0.0;
+    uint64_t total_scored     = 0ULL;
+    uint64_t in_cone_cnt      = 0ULL;
+    uint64_t ooc_cnt          = 0ULL;
+    uint64_t top1_stream_hits = 0ULL;
+    uint64_t top1_reset_hits  = 0ULL;
+    uint64_t cap_recall_hits  = 0ULL;
+    uint64_t ooc_abstain_hits = 0ULL;
+    uint64_t false_vac_hits   = 0ULL;
+    uint64_t total_pulses     = 0ULL;
+    uint64_t total_g0_pulses  = 0ULL;
+    uint64_t total_s1_pulses  = 0ULL;
+    uint64_t total_s2_pulses  = 0ULL;
+    uint64_t total_uscar_hits = 0ULL;
+
+    int rc = 0;
+
+    /* Pass 1: Continuous Multi-Window O(1) SCache Streaming (delta_bytes == 0!) */
+    ScarBusStateO1 st_stream;
+    memset(&st_stream, 0, sizeof(st_stream));
+    if (ops->bus_state_init(ops->ctx, B, &st_stream) != 0) {
+        rc = -1;
+    } else {
+        size_t scache_base = st_stream.total_allocated_bytes;
+        size_t scache_max_delta = 0u;
+
+        for (uint32_t w = 0u; w < W; ++w) {
+            for (uint32_t b = 0u; b < B; ++b) {
+                size_t src_off = (size_t)b * (size_t)wt64 + (size_t)w * (size_t)T;
+                memcpy(win_bytes + (size_t)b * (size_t)T, stream_bytes + src_off, (size_t)T);
+            }
+
+            uint32_t pulses_w = 0u;
+            if (ops->forward_sequence(ops->ctx, &st_stream, win_bytes, B, T, logits, NULL, actions, &pulses_w) != 0) {
+                rc = -1;
+                break;
+            }
+            total_pulses += (uint64_t)pulses_w;
+            if (ops->get_last_organ_counts != NULL) {
+                uint64_t wg0 = 0ULL, ws1 = 0ULL, ws2 = 0ULL, wuh = 0ULL;
+                ops->get_last_organ_counts(ops->ctx, &wg0, &ws1, &ws2, &wuh);
+                total_g0_pulses  += wg0;
+                total_s1_pulses  += ws1;
+                total_s2_pulses  += ws2;
+                total_uscar_hits += wuh;
+            }
+
+            size_t cur_sb = st_stream.total_allocated_bytes;
+            if (w == 0u) {
+                rep.scache_bytes_w1 = cur_sb;
+            }
+            rep.scache_bytes_wN = cur_sb;
+            size_t diff_sb = (cur_sb >= scache_base) ? (cur_sb - scache_base) : (scache_base - cur_sb);
+            if (diff_sb > scache_max_delta) scache_max_delta = diff_sb;
+
+            /* Score all causal next-byte transitions including cross-window boundary t == T - 1 when w + 1 < W */
+            uint32_t t_lim = (w + 1u < W) ? T : (T - 1u);
+            for (uint32_t b = 0u; b < B; ++b) {
+                size_t stream_win_base = (size_t)b * (size_t)wt64 + (size_t)w * (size_t)T;
+                for (uint32_t t = 0u; t < t_lim; ++t) {
+                    size_t idx      = (size_t)b * (size_t)T + (size_t)t;
+                    size_t nxt_gidx = stream_win_base + (size_t)t + 1u;
+                    uint8_t next_b   = stream_bytes[nxt_gidx];
+                    uint8_t next_ooc = stream_ooc[nxt_gidx];
+                    uint8_t is_ooc   = ((next_ooc != 0u) || (next_b == 0x00u)) ? 1u : 0u;
+                    uint32_t tgt     = is_ooc ? 0u : (uint32_t)(next_b % V);
+                    const float* z_row = logits + idx * (size_t)V;
+
+                    uint32_t sup_cnt = 0u;
+                    double lfy = scar_tsallis15_fenchel_young_loss_f64(z_row, V, tgt, probs_tmp, &sup_cnt);
+                    sum_support += (double)sup_cnt;
+                    ++total_scored;
+
+                    if (is_ooc) {
+                        sum_vac_fy += lfy;
+                        ++ooc_cnt;
+                        if (actions[idx] == 0u) ++ooc_abstain_hits;
+                    } else {
+                        sum_fy_stream += lfy;
+                        ++in_cone_cnt;
+                        uint32_t best_v = 0u;
+                        float best_l = scar_sanitize_f32(z_row[0]);
+                        for (uint32_t v = 1u; v < V; ++v) {
+                            float lv = scar_sanitize_f32(z_row[v]);
+                            if (lv > best_l) {
+                                best_l = lv;
+                                best_v = v;
+                            }
+                        }
+                        if (best_v == tgt) ++top1_stream_hits;
+                        if (probs_tmp[tgt] > 0.0f) ++cap_recall_hits;
+                        if (tgt != 0u && actions[idx] == 0u) ++false_vac_hits;
+                    }
+                }
+            }
+        }
+        rep.scache_delta_bytes = scache_max_delta;
+
+        /* Speculative VirtualGhostJumpDelta + O(N) Suffix Automaton LCS audit (zero state mutation!).
+         * Pass ONLY newly generated continuation bytes (rep.ghost_sample_utf8[0..gen_len-1]) because
+         * st_stream.recent_bytes[0] ALREADY holds the last min(64, W*T) bytes of stream b = 0! */
+        if (rc == 0 && gj_active) {
+            uint32_t target_gen = c.ghost_horizon * 4u;
+            if (target_gen > 64u) target_gen = 64u;
+
+            uint8_t branch_out[16];
+            float   branch_scores[16];
+            uint32_t gen_len = 0u;
+            while (gen_len < target_gen) {
+                if (ops->speculative_ghost_jump(
+                        ops->ctx, &st_stream, &gj,
+                        rep.ghost_sample_utf8, gen_len,
+                        c.anti_loop_penalty,
+                        branch_out, branch_scores) != 0) {
+                    rc = -1;
+                    break;
+                }
+                uint32_t take = c.ghost_horizon;
+                if (gen_len + take > target_gen) take = target_gen - gen_len;
+                for (uint32_t k = 0u; k < take; ++k) {
+                    rep.ghost_sample_utf8[gen_len++] = branch_out[k];
+                }
+            }
+
+            if (rc == 0 && gen_len > 0u) {
+                rep.ghost_gen_bytes = gen_len;
+                const ScarMmapView* ref_mv = (ref_corpus_shard != NULL) ? ref_corpus_shard : val_shard;
+                ScarShardHeaderV1 rhdr;
+                memcpy(&rhdr, ref_mv->base_ptr, sizeof(rhdr));
+                const uint8_t* ref_bytes = (const uint8_t*)ref_mv->base_ptr + (size_t)rhdr.bytes_off;
+                size_t ref_len = (size_t)rhdr.total_bytes;
+                if (ref_len > 64ULL * 1024ULL * 1024ULL) {
+                    ref_len = 64ULL * 1024ULL * 1024ULL;
+                }
+                rep.ghost_max_lcs_bytes = scar_forensic_longest_common_substring_c99(
+                    rep.ghost_sample_utf8, (size_t)gen_len, ref_bytes, ref_len
+                );
+            }
+        }
+
+        ops->bus_state_free(&st_stream);
+    }
+
+    if (gj_active) {
+        scar_ghost_jump_free(&gj);
+    }
+
+    /* Pass 2: Reset-Window Baseline (identical causal targets & boundaries, isolating O(1) SCache context gain) */
+    if (rc == 0) {
+        for (uint32_t w = 0u; w < W; ++w) {
+            ScarBusStateO1 st_reset;
+            memset(&st_reset, 0, sizeof(st_reset));
+            if (ops->bus_state_init(ops->ctx, B, &st_reset) != 0) {
+                rc = -1;
+                break;
+            }
+            for (uint32_t b = 0u; b < B; ++b) {
+                size_t src_off = (size_t)b * (size_t)wt64 + (size_t)w * (size_t)T;
+                memcpy(win_bytes + (size_t)b * (size_t)T, stream_bytes + src_off, (size_t)T);
+            }
+            if (ops->forward_sequence(ops->ctx, &st_reset, win_bytes, B, T, logits, NULL, NULL, NULL) != 0) {
+                ops->bus_state_free(&st_reset);
+                rc = -1;
+                break;
+            }
+            ops->bus_state_free(&st_reset);
+
+            uint32_t t_lim = (w + 1u < W) ? T : (T - 1u);
+            for (uint32_t b = 0u; b < B; ++b) {
+                size_t stream_win_base = (size_t)b * (size_t)wt64 + (size_t)w * (size_t)T;
+                for (uint32_t t = 0u; t < t_lim; ++t) {
+                    size_t idx      = (size_t)b * (size_t)T + (size_t)t;
+                    size_t nxt_gidx = stream_win_base + (size_t)t + 1u;
+                    uint8_t next_b   = stream_bytes[nxt_gidx];
+                    uint8_t next_ooc = stream_ooc[nxt_gidx];
+                    uint8_t is_ooc   = ((next_ooc != 0u) || (next_b == 0x00u)) ? 1u : 0u;
+                    if (is_ooc) continue;
+                    uint32_t tgt = (uint32_t)(next_b % V);
+                    const float* z_row = logits + idx * (size_t)V;
+                    sum_fy_reset += scar_tsallis15_fenchel_young_loss_f64(z_row, V, tgt, NULL, NULL);
+                    uint32_t best_v = 0u;
+                    float best_l = scar_sanitize_f32(z_row[0]);
+                    for (uint32_t v = 1u; v < V; ++v) {
+                        float lv = scar_sanitize_f32(z_row[v]);
+                        if (lv > best_l) {
+                            best_l = lv;
+                            best_v = v;
+                        }
+                    }
+                    if (best_v == tgt) ++top1_reset_hits;
+                }
+            }
+        }
+    }
+
+    free(stream_bytes); free(stream_ooc); free(win_bytes);
+    free(logits); free(probs_tmp); free(actions);
+
+    if (rc != 0) return -1;
+
+    rep.total_eval_bytes       = bwt64;
+    rep.total_in_cone_targets  = in_cone_cnt;
+    rep.total_ooc_targets      = ooc_cnt;
+    rep.total_compacted_pulses = total_pulses;
+    rep.loss_fy_stream         = (in_cone_cnt > 0ULL) ? (sum_fy_stream / (double)in_cone_cnt) : 0.0;
+    rep.loss_fy_reset          = (in_cone_cnt > 0ULL) ? (sum_fy_reset  / (double)in_cone_cnt) : 0.0;
+    rep.context_gain_fy        = rep.loss_fy_reset - rep.loss_fy_stream;
+    rep.loss_vac_fy            = (ooc_cnt > 0ULL)     ? (sum_vac_fy    / (double)ooc_cnt)     : 0.0;
+    rep.top1_acc_stream        = (in_cone_cnt > 0ULL) ? ((double)top1_stream_hits / (double)in_cone_cnt) : 0.0;
+    rep.top1_acc_reset         = (in_cone_cnt > 0ULL) ? ((double)top1_reset_hits  / (double)in_cone_cnt) : 0.0;
+    rep.cap_support_recall_stream = (in_cone_cnt > 0ULL) ? ((double)cap_recall_hits / (double)in_cone_cnt) : 0.0;
+    rep.mean_support_size      = (total_scored > 0ULL) ? (sum_support / (double)total_scored) : 0.0;
+    rep.ooc_abstain_recall     = (ooc_cnt > 0ULL)     ? ((double)ooc_abstain_hits / (double)ooc_cnt) : 0.0;
+    rep.in_cone_false_vac_rate = (in_cone_cnt > 0ULL) ? ((double)false_vac_hits   / (double)in_cone_cnt) : 0.0;
+    rep.f2_compression_ratio   = (total_pulses > 0ULL) ? ((double)bwt64 / (double)total_pulses) : 1.0;
+    rep.total_g0_pulses        = total_g0_pulses;
+    rep.total_s1_pulses        = total_s1_pulses;
+    rep.total_s2_pulses        = total_s2_pulses;
+    rep.uscar_query_hits       = total_uscar_hits;
+
+    *out_rep = rep;
+    return 0;
+}
+
+static void scar_cpu_get_last_organ_counts(
+    void* ctx,
+    uint64_t* out_g0_pulses,
+    uint64_t* out_s1_pulses,
+    uint64_t* out_s2_pulses,
+    uint64_t* out_uscar_hits
+) {
+    const ScarCpuEngine* eng = (const ScarCpuEngine*)ctx;
+    if (out_g0_pulses  != NULL) *out_g0_pulses  = (eng != NULL) ? eng->last_g0_pulses  : 0ULL;
+    if (out_s1_pulses  != NULL) *out_s1_pulses  = (eng != NULL) ? eng->last_s1_pulses  : 0ULL;
+    if (out_s2_pulses  != NULL) *out_s2_pulses  = (eng != NULL) ? eng->last_s2_pulses  : 0ULL;
+    if (out_uscar_hits != NULL) *out_uscar_hits = (eng != NULL) ? eng->last_uscar_hits : 0ULL;
+}
+
+static int scar_cpu_eval_state_init_cb(void* ctx, uint32_t batch_size, ScarBusStateO1* out_st) {
+    return scar_cpu_bus_state_init((const ScarCpuEngine*)ctx, batch_size, out_st);
+}
+
+static int scar_cpu_eval_forward_cb(
+    void* ctx,
+    ScarBusStateO1* state,
+    const uint8_t* byte_ids,
+    uint32_t B,
+    uint32_t T,
+    float* out_logits,
+    float* out_probs,
+    uint8_t* out_actions,
+    uint32_t* out_num_pulses
+) {
+    return scar_cpu_forward_sequence(
+        (const ScarCpuEngine*)ctx, state, byte_ids, B, T,
+        out_logits, out_probs, out_actions, out_num_pulses
+    );
+}
+
+static int scar_cpu_eval_ghost_cb(
+    void* ctx,
+    const ScarBusStateO1* state,
+    VirtualGhostJumpDelta* gj,
+    const uint8_t* prefix_bytes,
+    uint32_t prefix_len,
+    float anti_loop_penalty,
+    uint8_t* out_best_branch_bytes,
+    float* out_branch_scores
+) {
+    return scar_cpu_speculative_ghost_jump(
+        (const ScarCpuEngine*)ctx, state, gj, prefix_bytes, prefix_len,
+        anti_loop_penalty, out_best_branch_bytes, out_branch_scores
+    );
+}
+
+int scar_cpu_evaluate_canonical(
+    const char* sfield_path,
+    const char* uscar_path,
+    const ScarMmapView* val_shard,
+    const ScarMmapView* ref_corpus_shard,
+    const ScarCanonicalEvalConfig* cfg,
+    ScarCanonicalEvalReport* out_rep
+) {
+    if (sfield_path == NULL || val_shard == NULL || out_rep == NULL) return -1;
+    ScarCpuEngine* eng = NULL;
+    if (scar_cpu_engine_load_mmap(sfield_path, uscar_path, &eng) != 0 || eng == NULL) {
+        return -1;
+    }
+    ScarCanonicalEvalBackendOps ops;
+    memset(&ops, 0, sizeof(ops));
+    ops.backend_id             = SCAR_EVAL_BACKEND_CPU;
+    ops.vocab_size             = eng->cfg.vocab_size;
+    ops.d_form                 = eng->cfg.d_form;
+    ops.d_world                = eng->cfg.d_world;
+    ops.d_bus                  = eng->cfg.d_bus;
+    ops.d_key                  = eng->cfg.d_key;
+    ops.num_cycles             = eng->cfg.num_cycles;
+    ops.num_mos_experts        = eng->cfg.num_mos_experts;
+    ops.lean_mode              = eng->cfg.lean_mode;
+    ops.zero_copy_verified     = 0;
+    ops.ctx                    = eng;
+    ops.bus_state_init         = scar_cpu_eval_state_init_cb;
+    ops.bus_state_free         = scar_cpu_bus_state_free;
+    ops.forward_sequence       = scar_cpu_eval_forward_cb;
+    ops.speculative_ghost_jump = scar_cpu_eval_ghost_cb;
+    ops.get_last_organ_counts  = scar_cpu_get_last_organ_counts;
+
+    int rc = scar_canonical_eval_run_backend(&ops, uscar_path, val_shard, ref_corpus_shard, cfg, out_rep);
+    scar_cpu_engine_free(eng);
+    return rc;
 }

@@ -17,21 +17,28 @@ include_directories(${CMAKE_CURRENT_SOURCE_DIR}/include)
 # Strict IEEE-754 & Native SIMD Flags
 set(SCAR_OPT_FLAG "$<$<NOT:$<CONFIG:Debug>>:-O3>")
 if(CMAKE_SYSTEM_PROCESSOR MATCHES "arm64|aarch64")
-    set(SCAR_SIMD_FLAGS "${SCAR_OPT_FLAG}" "-ffp-contract=off")
+    set(SCAR_SIMD_FLAGS "${SCAR_OPT_FLAG}" "-ffp-contract=off" "-Wall" "-Wextra" "-Wno-unused-parameter" "-Werror")
 elseif(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-    set(SCAR_SIMD_FLAGS "${SCAR_OPT_FLAG}" "-mavx2" "-mfma" "-ffp-contract=off")
+    set(SCAR_SIMD_FLAGS "${SCAR_OPT_FLAG}" "-mavx2" "-mfma" "-ffp-contract=off" "-Wall" "-Wextra" "-Wno-unused-parameter" "-Werror")
 else()
-    set(SCAR_SIMD_FLAGS "${SCAR_OPT_FLAG}" "-ffp-contract=off")
+    set(SCAR_SIMD_FLAGS "${SCAR_OPT_FLAG}" "-ffp-contract=off" "-Wall" "-Wextra" "-Wno-unused-parameter" "-Werror")
 endif()
 
 # 1. libscar_codec + libscar_corpus (C99/C11 SIMD + Containers + Corpus + CPU Reference Engine)
 add_library(scar_codec SHARED
     src/c99/scar_codec_simd.c
+    src/c99/scar_operator_core.c
     src/c99/scar_container.c
     src/c99/scar_zarr3_codec.c
     src/c99/scar_uscar_v2.c
     src/c99/scar_engine_cpu.c
     src/c99/scar_lean_cpu.c
+    src/c99/scar_scientific_2d.c
+    src/c99/scar_scientific_nd_zarr.c
+    src/c99/scar_scientific_scache_proj.c
+    src/physics/scar_deflate_sha256.c
+    src/physics/scar_physics_io.c
+    src/physics/scar_physics_dsp_synth.c
     src/corpus/scar_corpus_ppmi.c
 )
 target_compile_options(scar_codec PRIVATE ${SCAR_SIMD_FLAGS})
@@ -58,16 +65,29 @@ add_executable(scar_expand_isometric tools/scar_expand_isometric.c)
 target_compile_options(scar_expand_isometric PRIVATE ${SCAR_SIMD_FLAGS})
 target_link_libraries(scar_expand_isometric PRIVATE scar_codec m)
 
+add_executable(scar-physics-bench tools/scar_physics_bench.c)
+target_compile_options(scar-physics-bench PRIVATE ${SCAR_SIMD_FLAGS})
+target_link_libraries(scar-physics-bench PRIVATE scar_codec m)
+
 enable_testing()
 add_executable(test_c99_phase0 tests/test_c99_phase0.c)
 target_compile_options(test_c99_phase0 PRIVATE ${SCAR_SIMD_FLAGS})
 target_link_libraries(test_c99_phase0 PRIVATE scar_codec m)
+add_dependencies(test_c99_phase0 scar-cli)
 add_test(NAME test_c99_phase0 COMMAND test_c99_phase0)
 
 add_executable(test_scar_lean_native tests/test_scar_lean_native.c)
 target_compile_options(test_scar_lean_native PRIVATE ${SCAR_SIMD_FLAGS})
 target_link_libraries(test_scar_lean_native PRIVATE scar_codec m)
+add_dependencies(test_scar_lean_native scar_lean_cpu)
 add_test(NAME test_scar_lean_native COMMAND test_scar_lean_native)
+
+if(NOT (APPLE AND SCAR_ENABLE_METAL))
+    add_executable(test_scar_scientific_adversarial tests/test_scar_scientific_adversarial.c)
+    target_compile_options(test_scar_scientific_adversarial PRIVATE ${SCAR_SIMD_FLAGS})
+    target_link_libraries(test_scar_scientific_adversarial PRIVATE scar_codec m)
+    add_test(NAME test_scar_scientific_adversarial COMMAND test_scar_scientific_adversarial WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+endif()
 
 # 2. libscar_metal_infer (macOS Apple Silicon Zero-Copy Crystal-Only)
 if(APPLE AND SCAR_ENABLE_METAL)
@@ -84,6 +104,7 @@ if(APPLE AND SCAR_ENABLE_METAL)
                 ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_containers.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_math_2e.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_math_2e_core.inc
+                ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_operator_core.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_model_layout.h
             COMMENT "Compiling AOT scar.metallib with strict IEEE-754 (-fno-fast-math)"
         )
@@ -91,17 +112,24 @@ if(APPLE AND SCAR_ENABLE_METAL)
     endif()
     add_library(scar_metal_infer SHARED
         src/metal/scar_metal_infer.mm
+        src/metal/scar_scientific_metal.mm
     )
     if(TARGET scar_metallib_aot)
         add_dependencies(scar_metal_infer scar_metallib_aot)
     endif()
-    target_compile_options(scar_metal_infer PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-O3>" -fobjc-arc)
+    target_compile_options(scar_metal_infer PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-O3>" -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Werror -fobjc-arc)
     target_link_libraries(scar_metal_infer PRIVATE scar_codec "-framework Metal" "-framework Foundation")
 
     add_executable(test_metal_phase1 tests/test_metal_phase1.mm)
-    target_compile_options(test_metal_phase1 PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-O3>" -fobjc-arc)
+    target_compile_options(test_metal_phase1 PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-O3>" -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Werror -fobjc-arc)
     target_link_libraries(test_metal_phase1 PRIVATE scar_metal_infer scar_codec "-framework Metal" "-framework Foundation")
     add_test(NAME test_metal_phase1 COMMAND /usr/bin/lockf -k /tmp/scar_mps_gpu.lock $<TARGET_FILE:test_metal_phase1>)
+
+    add_executable(test_scar_scientific_adversarial tests/test_scar_scientific_adversarial.c)
+    target_compile_options(test_scar_scientific_adversarial PRIVATE ${SCAR_SIMD_FLAGS})
+    target_compile_definitions(test_scar_scientific_adversarial PRIVATE SCAR_HAS_METAL=1)
+    target_link_libraries(test_scar_scientific_adversarial PRIVATE scar_metal_infer scar_codec "-framework Metal" "-framework Foundation" m)
+    add_test(NAME test_scar_scientific_adversarial COMMAND /usr/bin/lockf -k /tmp/scar_mps_gpu.lock $<TARGET_FILE:test_scar_scientific_adversarial> WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
     add_executable(scar_lean_metal src/cli/scar_lean_main.c)
     target_compile_options(scar_lean_metal PRIVATE ${SCAR_SIMD_FLAGS})
@@ -153,6 +181,7 @@ if(SCAR_ENABLE_CUDA)
         src/cuda/cayley_mos_grouped.cu
         src/cuda/scache_uscar_rrr.cu
         src/cuda/uvv_titan_engine.cu
+        src/cuda/scar_scientific_cuda.cu
     )
     target_compile_options(scar_titan_cuda PRIVATE
         "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-O3>"

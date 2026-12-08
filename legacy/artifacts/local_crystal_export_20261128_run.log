@@ -1,0 +1,11 @@
+[OBS FRAME step=0 stage=Tabula Rasa (Passo 0)] populated=241/256 empty=15 flips=0 res=0.57013 probe_acc=0.0233
+[OBS FRAME step=40 stage=Fase 1 — Pretrain UVV(4,0)] populated=241/256 empty=15 flips=245420 res=0.56731 probe_acc=0.3023
+[OBS FRAME step=80 stage=Fase 1 — Pretrain UVV(4,0)] populated=241/256 empty=15 flips=245239 res=0.57116 probe_acc=0.2791
+[OBS FRAME step=120 stage=Fase 3 — Foundation UVV(8,16)] populated=241/256 empty=15 flips=190725 res=0.58054 probe_acc=0.2558
+[OBS FRAME step=160 stage=Fase 3 — Foundation UVV(8,16)] populated=241/256 empty=15 flips=163077 res=0.58257 probe_acc=0.2558
+[OBS FRAME step=200 stage=Fase 3 — Foundation UVV(8,16)] populated=241/256 empty=15 flips=116524 res=0.58254 probe_acc=0.2326
+[OBS FRAME step=240 stage=Fase 4 — MoS(top_k=2) Especialistas] populated=241/256 empty=15 flips=130114 res=0.58282 probe_acc=0.2326
+[OBS FRAME step=280 stage=Fase 4 — MoS(top_k=2) Especialistas] populated=241/256 empty=15 flips=95419 res=0.5818 probe_acc=0.2558
+[OBS FRAME step=280 stage=Fase 5 — Pré-Anneal Plástico + 3D Polido] populated=241/256 empty=15 flips=31624 res=0.58247 probe_acc=0.2558
+[OBS FRAME step=281 stage=Fase 6 — Cristal E8 Puro (.sfield.scar)] populated=241/256 empty=15 flips=73873 res=0.16343 probe_acc=0.2093
+[EXPORT & INFERENCE DONE 2026-11-28T12:50:08-03:00] sfield=1531840B | mmap_cos=1.000000 | report=/Users/juliocesarreisfilho/Projects/scar-cache/artifacts/local_crystal_export_20261128/inference_eval_report.json

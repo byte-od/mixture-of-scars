@@ -62,7 +62,9 @@ SCAR_HD float scar_bits_to_f32(uint32_t u) {
 #define SCAR_M2E_F32_BITS    scar_f32_to_bits
 #define SCAR_M2E_BITS_F32    scar_bits_to_f32
 #define SCAR_M2E_FLT_MAX     FLT_MAX
+#define SCAR_M2E_SQRTF(x)    sqrtf(x)
 #include "scar_math_2e_core.inc"
+#undef SCAR_M2E_SQRTF
 #undef SCAR_M2E_FLT_MAX
 #undef SCAR_M2E_BITS_F32
 #undef SCAR_M2E_F32_BITS
@@ -271,6 +273,27 @@ SCAR_HD uint8_t scar_vocab_token_to_nonvac_byte(uint32_t v) {
     return scar_core_vocab_token_to_nonvac_byte(v);
 }
 
+/* Canonical single-source unified E8 + 2-bit ternary scar activation and packing helpers */
+SCAR_HD int scar_op_is_active(float tau_base, uint32_t rank_scar, float gamma_scar) {
+    return scar_core_op_is_active(tau_base, rank_scar, gamma_scar);
+}
+
+SCAR_HD uint32_t scar_ternary_row_bytes(uint32_t logical_cols) {
+    return scar_core_ternary_row_bytes(logical_cols);
+}
+
+SCAR_HD uint8_t scar_ternary_tail_mask(uint32_t logical_cols) {
+    return scar_core_ternary_tail_mask(logical_cols);
+}
+
+SCAR_HD int scar_ternary_byte_has_invalid_11(uint8_t b) {
+    return scar_core_ternary_byte_has_invalid_11(b);
+}
+
+SCAR_HD int scar_is_delimiter_byte(uint8_t b) {
+    return scar_core_is_delimiter_byte(b);
+}
+
 /* Epistemic top-8 spherical-cap margin m_8 = max(0, c_(1) - mean_{j=1..min(8,V)} c_(j))
  * over unscaled combined anchor cosines comb_scores[0..V-1] (canonical scar_field cap_adapt_gain). */
 SCAR_HD float scar_top8_cap_margin_f32(const float* comb_scores, uint32_t V) {
@@ -455,12 +478,7 @@ SCAR_HD int8_t scar_quantize_ternary_elem(float w, float thresh) {
 
 /* Overflow-free algebraic sigmoid 0.5 * (1 + x / sqrt(1 + x^2)) in [0, 1] across +-FLT_MAX */
 SCAR_HD float scar_algebraic_sigmoid_f32(float x) {
-    float sx = scar_sanitize_f32(x);
-    float ax = fabsf(sx);
-    if (ax > 1.0e6f) {
-        return (sx >= 0.0f) ? 1.0f : 0.0f;
-    }
-    return 0.5f * (1.0f + sx / sqrtf(1.0f + sx * sx));
+    return scar_core_algebraic_sigmoid_f32(x);
 }
 
 /* Exact Rational C^1 Ternary antiderivative psi(z) = z * |z|^2 / (tau^2 + |z|^3) in (-1, +1),
@@ -680,6 +698,118 @@ SCAR_HD int scar_tsallis15_probs_f32(const float* scores, float* probs, float* o
         active_cnt = (n_tie > 0) ? n_tie : V;
     }
     return active_cnt;
+}
+
+/* Exact Canonical Tsallis-1.5 Fenchel-Young Loss (AGENTS.md §4.3, Zero-Softmax!):
+ *   L_FY(z, y) = lambda* + (2/3) * sum_i p_i^{3/2} - z_y + 4/3
+ *              = (lambda* - zmax) + (2/3) * sum_i p_i^{3/2} - (z_y - zmax) + 4/3 >= 0.
+ * Shift-invariant & IEEE-754 extreme safe (52-iteration FP64 bisection on tau = lambda* - zmax).
+ * Exact identities: one-hot p = e_y => 0.0; uniform V = 256 => 1.2500. */
+SCAR_HD double scar_tsallis15_fenchel_young_loss_f64(
+    const float* scores,
+    uint32_t V,
+    uint32_t target_y,
+    float* out_probs_opt,
+    uint32_t* out_support_cnt_opt
+) {
+    if (scores == NULL || V == 0u || target_y >= V) {
+        if (out_probs_opt != NULL && V > 0u && V <= 65535u) {
+            for (uint32_t i = 0u; i < V; ++i) out_probs_opt[i] = 0.0f;
+        }
+        if (out_support_cnt_opt != NULL) *out_support_cnt_opt = 0u;
+        return 0.0;
+    }
+    if (V == 1u) {
+        if (out_probs_opt != NULL) out_probs_opt[0] = 1.0f;
+        if (out_support_cnt_opt != NULL) *out_support_cnt_opt = 1u;
+        return 0.0;
+    }
+    double zmax = -1e300;
+#ifdef __CUDA_ARCH__
+    #pragma unroll 1
+#endif
+    for (uint32_t i = 0u; i < V; ++i) {
+        double z = (double)scar_sanitize_f32(scores[i]);
+        if (z > zmax) zmax = z;
+    }
+    double lo = -2.0;
+    double hi = -2.0 / sqrt((double)V);
+#ifdef __CUDA_ARCH__
+    #pragma unroll 1
+#endif
+    for (int it = 0; it < 52; ++it) {
+        double mid = 0.5 * (lo + hi);
+        double s = 0.0;
+#ifdef __CUDA_ARCH__
+        #pragma unroll 1
+#endif
+        for (uint32_t i = 0u; i < V; ++i) {
+            double zi = (double)scar_sanitize_f32(scores[i]) - zmax;
+            double d = 0.5 * (zi - mid);
+            if (d > 0.0) s += d * d;
+        }
+        if (s > 1.0) lo = mid;
+        else         hi = mid;
+    }
+    double tau = 0.5 * (lo + hi);
+    double sum_u2 = 0.0;
+    double sum_u3 = 0.0;
+    uint32_t sup_cnt = 0u;
+#ifdef __CUDA_ARCH__
+    #pragma unroll 1
+#endif
+    for (uint32_t i = 0u; i < V; ++i) {
+        double zi = (double)scar_sanitize_f32(scores[i]) - zmax;
+        double u = 0.5 * (zi - tau);
+        if (u > 0.0) {
+            double u2 = u * u;
+            sum_u2 += u2;
+            sum_u3 += u2 * u;
+            ++sup_cnt;
+            if (out_probs_opt != NULL) out_probs_opt[i] = (float)u2;
+        } else if (out_probs_opt != NULL) {
+            out_probs_opt[i] = 0.0f;
+        }
+    }
+    double sum_p15 = 0.0;
+    if (sum_u2 > 1e-24) {
+        double inv_s2 = 1.0 / sum_u2;
+        sum_p15 = sum_u3 / (sum_u2 * sqrt(sum_u2));
+        if (out_probs_opt != NULL) {
+#ifdef __CUDA_ARCH__
+            #pragma unroll 1
+#endif
+            for (uint32_t i = 0u; i < V; ++i) {
+                out_probs_opt[i] = (float)((double)out_probs_opt[i] * inv_s2);
+            }
+        }
+    } else {
+        uint32_t raw_tie = 0u;
+#ifdef __CUDA_ARCH__
+        #pragma unroll 1
+#endif
+        for (uint32_t i = 0u; i < V; ++i) {
+            if ((double)scar_sanitize_f32(scores[i]) == zmax) ++raw_tie;
+        }
+        uint32_t eff_tie = (raw_tie > 0u) ? raw_tie : V;
+        float u_tie = (float)(1.0 / (double)eff_tie);
+        if (out_probs_opt != NULL) {
+#ifdef __CUDA_ARCH__
+            #pragma unroll 1
+#endif
+            for (uint32_t i = 0u; i < V; ++i) {
+                out_probs_opt[i] = ((raw_tie == 0u) || ((double)scar_sanitize_f32(scores[i]) == zmax)) ? u_tie : 0.0f;
+            }
+        }
+        double inv_sq = 1.0 / sqrt((double)eff_tie);
+        tau = -2.0 * inv_sq;
+        sum_p15 = inv_sq;
+        sup_cnt = eff_tie;
+    }
+    if (out_support_cnt_opt != NULL) *out_support_cnt_opt = sup_cnt;
+    double z_y_shift = (double)scar_sanitize_f32(scores[target_y]) - zmax;
+    double loss_fy = tau + (2.0 / 3.0) * sum_p15 - z_y_shift + (4.0 / 3.0);
+    return (loss_fy > 0.0) ? loss_fy : 0.0;
 }
 
 /* ============================================================================

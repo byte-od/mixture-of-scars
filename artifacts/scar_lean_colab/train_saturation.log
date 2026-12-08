@@ -1,0 +1,692 @@
+[22:57:16] GPU: NVIDIA A100-SXM4-80GB | VRAM: 80.00 GiB | CC: sm_80 | Driver: 580.82.07
+[22:57:16] NVCC: Build cuda_13.0.r13.0/compiler.36424714_0 | ArchFlags='-gencode arch=compute_80,code=sm_80' | PtxasExtra=[] | CC=gcc
+[22:57:16] >>> git clone --depth 1 --branch main https://github.com/byte-od/mixture-of-scars.git /content/scar-cache
+Cloning into '/content/scar-cache'...
+[22:57:18] Cloned HEAD: 444f70f
+[22:57:18] >>> make -C /content/scar-cache/native clean
+make: Entering directory '/content/scar-cache/native'
+rm -rf build
+make: Leaving directory '/content/scar-cache/native'
+[22:57:18] >>> make -C /content/scar-cache/native -j4 CC=gcc c99
+make: Entering directory '/content/scar-cache/native'
+mkdir -p build
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma -shared -Wl,-soname,libscar_codec.so src/c99/scar_codec_simd.c src/c99/scar_container.c src/c99/scar_zarr3_codec.c src/c99/scar_uscar_v2.c src/c99/scar_engine_cpu.c src/c99/scar_lean_cpu.c src/corpus/scar_corpus_ppmi.c -o build/libscar_codec.so -lm -lpthread
+[22:57:38]   ... still running (20s): make
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma src/cli/scar_cli.c build/libscar_codec.so -Wl,-rpath,'$ORIGIN' -o build/scar-cli -lm -lpthread
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma src/cli/scar_lean_main.c build/libscar_codec.so -Wl,-rpath,'$ORIGIN' -o build/scar_lean_cpu -lm -lpthread
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma tools/scar_expand_isometric.c build/libscar_codec.so -Wl,-rpath,'$ORIGIN' -o build/scar_expand_isometric -lm -lpthread
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma tests/test_c99_phase0.c build/libscar_codec.so -Wl,-rpath,'$ORIGIN' -o build/test_c99_phase0 -lm -lpthread
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma tests/test_scar_lean_native.c build/libscar_codec.so -Wl,-rpath,'$ORIGIN' -o build/test_scar_lean_native -lm -lpthread
+make: Leaving directory '/content/scar-cache/native'
+[22:57:51] >>> make -C /content/scar-cache/native -j8 CC=gcc CUDA_ARCH_FLAGS=-gencode arch=compute_80,code=sm_80 cuda
+make: Entering directory '/content/scar-cache/native'
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma -shared -Wl,-soname,libscar_codec.so src/c99/scar_codec_simd.c src/c99/scar_container.c src/c99/scar_zarr3_codec.c src/c99/scar_uscar_v2.c src/c99/scar_engine_cpu.c src/c99/scar_lean_cpu.c src/corpus/scar_corpus_ppmi.c -o build/libscar_codec.so -lm -lpthread
+[22:58:11]   ... still running (20s): make
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma src/cli/scar_cli.c build/libscar_codec.so -Wl,-rpath,'$ORIGIN' -o build/scar-cli -lm -lpthread
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma src/cli/scar_lean_main.c build/libscar_codec.so -Wl,-rpath,'$ORIGIN' -o build/scar_lean_cpu -lm -lpthread
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma tools/scar_expand_isometric.c build/libscar_codec.so -Wl,-rpath,'$ORIGIN' -o build/scar_expand_isometric -lm -lpthread
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma tests/test_c99_phase0.c build/libscar_codec.so -Wl,-rpath,'$ORIGIN' -o build/test_c99_phase0 -lm -lpthread
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma tests/test_scar_lean_native.c build/libscar_codec.so -Wl,-rpath,'$ORIGIN' -o build/test_scar_lean_native -lm -lpthread
+nvcc -std=c++20 -O3 --expt-relaxed-constexpr -gencode arch=compute_80,code=sm_80  -Iinclude --compiler-options '-fPIC' -shared src/cuda/e8_substrate.cu src/cuda/frontend_f2_scouts.cu src/cuda/cayley_mos_grouped.cu src/cuda/scache_uscar_rrr.cu src/cuda/uvv_titan_engine.cu -Lbuild -lscar_codec -Xlinker -soname -Xlinker libscar_titan_cuda.so -Xlinker -rpath -Xlinker '$ORIGIN' -o build/libscar_titan_cuda.so
+[22:58:31]   ... still running (40s): make
+[22:58:51]   ... still running (60s): make
+[22:59:11]   ... still running (80s): make
+nvcc -std=c++20 -O3 --expt-relaxed-constexpr -gencode arch=compute_80,code=sm_80  -Iinclude src/cuda/scar_train_main.cu -Lbuild -lscar_titan_cuda -lscar_codec -Xlinker -rpath -Xlinker '$ORIGIN' -o build/scar_train
+gcc -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Iinclude -mavx2 -mfma -DSCAR_HAS_CUDA=1 src/cli/scar_lean_main.c -Lbuild -lscar_titan_cuda -lscar_codec -Wl,-rpath,'$ORIGIN' -o build/scar_lean_cuda -lm -lpthread
+cp build/scar_lean_cuda build/scar_lean
+nvcc -std=c++20 -O3 --expt-relaxed-constexpr -gencode arch=compute_80,code=sm_80  -Iinclude tests/test_titan_cuda.cu -Lbuild -lscar_titan_cuda -lscar_codec -Xlinker -rpath -Xlinker '$ORIGIN' -o build/test_titan_cuda
+[22:59:31]   ... still running (100s): make
+make: Leaving directory '/content/scar-cache/native'
+[22:59:34] >>> nvcc -std=c++20 -O3 --expt-relaxed-constexpr -gencode arch=compute_80,code=sm_80 -I/content/scar-cache/native/include /content/scar_lean_saturate.cu -L/content/scar-cache/native/build -lscar_titan_cuda -lscar_codec -Xlinker -rpath -Xlinker $ORIGIN -o /content/scar-cache/native/build/scar_lean_saturate
+[22:59:37] Sovereignty ldd check on all binaries (including scar_lean_saturate): CLEAN
+[22:59:37] Streaming 128 MiB TinyStoriesV2-GPT4-train.txt...
+[22:59:38]   ... downloaded 32.0 MiB
+[22:59:38]   ... downloaded 64.0 MiB
+[22:59:38]   ... downloaded 96.0 MiB
+[22:59:38]   ... downloaded 128.0 MiB
+[22:59:38] >>> ./build/scar-cli pack-shard /content/scar_tmp/ts_train.txt /content/scar_lean_sat/tinystories_train_128mb.scarshard --seq-len 2048
+Container: .scarshard v1 | bytes=134767168 | seqs=68667 | total_utf8=134217728 | max_seq=2050 | crc=OK
+[22:59:39] Streaming 4 MiB TinyStoriesV2-GPT4-valid.txt...
+[22:59:39] >>> ./build/scar-cli pack-shard /content/scar_tmp/ts_valid.txt /content/scar_lean_sat/tinystories_valid_4mb.scarshard --seq-len 1024
+Container: .scarshard v1 | bytes=4228480 | seqs=4261 | total_utf8=4194304 | max_seq=1024 | crc=OK
+[22:59:39] >>> ./build/scar-cli info /content/scar_lean_sat/tinystories_train_128mb.scarshard
+Container: .scarshard v1 | bytes=134767168 | seqs=68667 | total_utf8=134217728 | max_seq=2050 | crc=OK
+[22:59:40] >>> ./build/scar-cli info /content/scar_lean_sat/tinystories_valid_4mb.scarshard
+Container: .scarshard v1 | bytes=4228480 | seqs=4261 | total_utf8=4194304 | max_seq=1024 | crc=OK
+[22:59:40] >>> stdbuf -oL -eL ./build/scar_train --lean --vernier-bits 0 --d-model 512 --cycles 2 --base-rank 8 --scar-rank 8 --mos-rank 4 --mos-experts 8 --mos-topk 1 --batch-size 32 --seq-len 512 --steps 20 --log-every 20 --lr-e8 0.025 --lr-pole 0.018 --cosine-lr --lr-min-scale 0.10 --shard /content/scar_lean_sat/tinystories_train_128mb.scarshard --out /content/scar_tmp/probe.sfield.scar
+[scar_train] Sovereign Titan CUDA Trainer | GPU: NVIDIA A100-SXM4-80GB (SM 8.0, 79.3 GiB VRAM)
+[scar_train] Config (ScarLean L1..L8): d=512 M=2 r=8 rs=8 E=8 K=1 vb=0 pt=0 B=32 T=512 steps=20 | SCache O(1)=16812736 B
+[step    1/20] loss=3.7510 (cap=2.9233 ref=5.5182 p1=0.0000 3d=0.0000) | pulses=16384/16384 (S2=16383 G0=0) | E8_flips=0 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[23:00:00]   ... still running (20s): stdbuf
+[23:00:20]   ... still running (40s): stdbuf
+[23:00:40]   ... still running (60s): stdbuf
+[23:01:00]   ... still running (80s): stdbuf
+[23:01:20]   ... still running (100s): stdbuf
+[23:01:40]   ... still running (120s): stdbuf
+[23:02:00]   ... still running (140s): stdbuf
+[23:02:20]   ... still running (160s): stdbuf
+[23:02:40]   ... still running (180s): stdbuf
+[23:03:00]   ... still running (200s): stdbuf
+[23:03:20]   ... still running (220s): stdbuf
+[step   20/20] loss=1.2940 (cap=0.8711 ref=2.8194 p1=0.0000 3d=0.0000) | pulses=16384/16384 (S2=16381 G0=0) | E8_flips=0 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[scar_train] Done in 222.244 s (1.4 KB/s) | loss 3.7510 -> 1.2940 | Exported 0.0-drift SCARFDv9: /content/scar_tmp/probe.sfield.scar
+[23:03:29] Probe (B=32, T=512): 20 steps in 222.24s -> 0.09 steps/s (1.4 KiB/s)
+[23:03:29] >>> stdbuf -oL -eL ./build/scar_train --lean --vernier-bits 0 --d-model 512 --cycles 2 --base-rank 8 --scar-rank 8 --mos-rank 4 --mos-experts 8 --mos-topk 1 --batch-size 16 --seq-len 512 --steps 20 --log-every 20 --lr-e8 0.025 --lr-pole 0.018 --cosine-lr --lr-min-scale 0.10 --shard /content/scar_lean_sat/tinystories_train_128mb.scarshard --out /content/scar_tmp/probe.sfield.scar
+[scar_train] Sovereign Titan CUDA Trainer | GPU: NVIDIA A100-SXM4-80GB (SM 8.0, 79.3 GiB VRAM)
+[scar_train] Config (ScarLean L1..L8): d=512 M=2 r=8 rs=8 E=8 K=1 vb=0 pt=0 B=16 T=512 steps=20 | SCache O(1)=8406400 B
+[step    1/20] loss=3.7564 (cap=2.9275 ref=5.5261 p1=0.0000 3d=0.0000) | pulses=8192/8192 (S2=8192 G0=0) | E8_flips=0 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[23:03:49]   ... still running (20s): stdbuf
+[23:04:09]   ... still running (40s): stdbuf
+[23:04:29]   ... still running (60s): stdbuf
+[23:04:49]   ... still running (80s): stdbuf
+[23:05:09]   ... still running (100s): stdbuf
+[23:05:29]   ... still running (120s): stdbuf
+[23:05:49]   ... still running (140s): stdbuf
+[step   20/20] loss=1.3199 (cap=0.8964 ref=2.8235 p1=0.0000 3d=0.0000) | pulses=8192/8192 (S2=8192 G0=0) | E8_flips=0 RRR=0 | SCache_dB=0 VRAM=61.21 MiB
+[scar_train] Done in 151.004 s (1.1 KB/s) | loss 3.7564 -> 1.3199 | Exported 0.0-drift SCARFDv9: /content/scar_tmp/probe.sfield.scar
+[23:06:08] Probe (B=16, T=512): 20 steps in 151.00s -> 0.13 steps/s (1.1 KiB/s)
+[23:06:08] Selected Saturation Schedule: B=32, T=512, max_steps=1000, min_steps=600, eval_every=40 (probe=0.09 st/s, 1.4 KiB/s, max bytes=15.6 MiB)
+[23:06:08] >>> stdbuf -oL -eL /content/scar-cache/native/build/scar_lean_saturate --train-shard /content/scar_lean_sat/tinystories_train_128mb.scarshard --val-shard /content/scar_lean_sat/tinystories_valid_4mb.scarshard --uscar /content/scar_lean_sat/scar_lean_d512_saturated.uscar --stel /content/scar_lean_sat/scar_lean_d512_saturated.stel --out /content/scar_lean_sat/scar_lean_d512_saturated.sfield.scar --curve-json /content/scar_lean_sat/saturation_curve.json --d-model 512 --cycles 2 --base-rank 8 --scar-rank 8 --mos-rank 4 --mos-experts 8 --mos-topk 1 --batch 32 --seq-len 512 --max-steps 1000 --min-steps 600 --eval-every 40 --lr-e8 0.028 --lr-pole 0.020 --lr-min-scale 0.03
+[scar_lean_saturate] Init D=512 M=2 r_b=8 r_s=8 E=8 K=1 | B=32 T=512 max_steps=1000 min_steps=600 eval_every=40 | E8_octads=69632 | SCache_O1=16812736 B
+[T=0 Held-Out Val (32 KiB)] val_cap_loss=2.9247 | top1_acc=1.62% | cap_recall=1.73% | vac_0x00=0.00%
+[23:06:28]   ... still running (20s): stdbuf
+[step    1/1000 | 12.8s (0.08 st/s) | lr_sc=1.000] tr_loss=3.7510 (cap=2.9233 ref=5.5182) grad=0.415 | E8_flips=    0 (vor=0.00000 ema=0.00000) RRR=0 | VAL_cap=2.4562* top1=1.62% recall=3.33% | dB=0
+[23:06:48]   ... still running (40s): stdbuf
+[23:07:08]   ... still running (60s): stdbuf
+[23:07:28]   ... still running (80s): stdbuf
+[23:07:48]   ... still running (100s): stdbuf
+[23:08:08]   ... still running (120s): stdbuf
+[23:08:28]   ... still running (140s): stdbuf
+[23:08:48]   ... still running (160s): stdbuf
+[23:09:08]   ... still running (180s): stdbuf
+[23:09:28]   ... still running (200s): stdbuf
+[23:09:48]   ... still running (220s): stdbuf
+[23:10:08]   ... still running (240s): stdbuf
+[23:10:28]   ... still running (260s): stdbuf
+[23:10:48]   ... still running (280s): stdbuf
+[23:11:08]   ... still running (300s): stdbuf
+[23:11:28]   ... still running (320s): stdbuf
+[23:11:48]   ... still running (340s): stdbuf
+[23:12:08]   ... still running (360s): stdbuf
+[23:12:28]   ... still running (380s): stdbuf
+[23:12:48]   ... still running (400s): stdbuf
+[23:13:08]   ... still running (420s): stdbuf
+[23:13:28]   ... still running (440s): stdbuf
+[23:13:48]   ... still running (460s): stdbuf
+[23:14:08]   ... still running (480s): stdbuf
+[step   40/1000 | 484.7s (0.08 st/s) | lr_sc=0.996] tr_loss=0.6448 (cap=0.5205 ref=0.8284) grad=0.033 | E8_flips=28602 (vor=0.41076 ema=0.14377) RRR=0 | VAL_cap=0.0750* top1=60.13% recall=99.42% | dB=0
+[23:14:28]   ... still running (500s): stdbuf
+[23:14:48]   ... still running (520s): stdbuf
+[23:15:08]   ... still running (540s): stdbuf
+[23:15:28]   ... still running (560s): stdbuf
+[23:15:48]   ... still running (580s): stdbuf
+[23:16:08]   ... still running (600s): stdbuf
+[23:16:28]   ... still running (620s): stdbuf
+[23:16:48]   ... still running (640s): stdbuf
+[23:17:08]   ... still running (660s): stdbuf
+[23:17:28]   ... still running (680s): stdbuf
+[23:17:48]   ... still running (700s): stdbuf
+[23:18:08]   ... still running (720s): stdbuf
+[23:18:28]   ... still running (740s): stdbuf
+[23:18:48]   ... still running (760s): stdbuf
+[23:19:08]   ... still running (780s): stdbuf
+[23:19:28]   ... still running (800s): stdbuf
+[23:19:48]   ... still running (820s): stdbuf
+[23:20:08]   ... still running (840s): stdbuf
+[23:20:28]   ... still running (860s): stdbuf
+[23:20:48]   ... still running (880s): stdbuf
+[23:21:08]   ... still running (900s): stdbuf
+[23:21:28]   ... still running (920s): stdbuf
+[23:21:48]   ... still running (940s): stdbuf
+[23:22:08]   ... still running (960s): stdbuf
+[23:22:28]   ... still running (980s): stdbuf
+[23:22:48]   ... still running (1000s): stdbuf
+[step   80/1000 | 993.6s (0.08 st/s) | lr_sc=0.985] tr_loss=0.5755 (cap=0.4716 ref=0.6923) grad=0.043 | E8_flips= 7004 (vor=0.10059 ema=0.12865) RRR=0 | VAL_cap=0.0775  top1=62.56% recall=99.47% | dB=0
+[23:23:08]   ... still running (1020s): stdbuf
+[23:23:28]   ... still running (1040s): stdbuf
+[23:23:48]   ... still running (1060s): stdbuf
+[23:24:08]   ... still running (1080s): stdbuf
+[23:24:28]   ... still running (1100s): stdbuf
+[23:24:48]   ... still running (1120s): stdbuf
+[23:25:08]   ... still running (1140s): stdbuf
+[23:25:28]   ... still running (1160s): stdbuf
+[23:25:48]   ... still running (1180s): stdbuf
+[23:26:08]   ... still running (1200s): stdbuf
+[23:26:28]   ... still running (1220s): stdbuf
+[23:26:48]   ... still running (1240s): stdbuf
+[23:27:08]   ... still running (1260s): stdbuf
+[23:27:28]   ... still running (1280s): stdbuf
+[23:27:48]   ... still running (1300s): stdbuf
+[23:28:08]   ... still running (1320s): stdbuf
+[23:28:28]   ... still running (1340s): stdbuf
+[23:28:48]   ... still running (1360s): stdbuf
+[23:29:08]   ... still running (1380s): stdbuf
+[23:29:28]   ... still running (1400s): stdbuf
+[23:29:48]   ... still running (1420s): stdbuf
+[23:30:08]   ... still running (1440s): stdbuf
+[23:30:28]   ... still running (1460s): stdbuf
+[23:30:48]   ... still running (1480s): stdbuf
+[step  120/1000 | 1489.0s (0.08 st/s) | lr_sc=0.966] tr_loss=0.5541 (cap=0.4515 ref=0.6843) grad=0.047 | E8_flips= 3104 (vor=0.04458 ema=0.09923) RRR=0 | VAL_cap=0.0792  top1=63.66% recall=99.47% | dB=0
+[23:31:08]   ... still running (1500s): stdbuf
+[23:31:28]   ... still running (1520s): stdbuf
+[23:31:48]   ... still running (1540s): stdbuf
+[23:32:08]   ... still running (1560s): stdbuf
+[23:32:28]   ... still running (1580s): stdbuf
+[23:32:48]   ... still running (1600s): stdbuf
+[23:33:08]   ... still running (1620s): stdbuf
+[23:33:28]   ... still running (1640s): stdbuf
+[23:33:48]   ... still running (1660s): stdbuf
+[23:34:08]   ... still running (1680s): stdbuf
+[23:34:28]   ... still running (1700s): stdbuf
+[23:34:48]   ... still running (1720s): stdbuf
+[23:35:08]   ... still running (1740s): stdbuf
+[23:35:28]   ... still running (1760s): stdbuf
+[23:35:48]   ... still running (1780s): stdbuf
+[23:36:08]   ... still running (1800s): stdbuf
+[23:36:28]   ... still running (1820s): stdbuf
+[23:36:48]   ... still running (1840s): stdbuf
+[23:37:08]   ... still running (1860s): stdbuf
+[23:37:28]   ... still running (1880s): stdbuf
+[23:37:48]   ... still running (1900s): stdbuf
+[23:38:08]   ... still running (1920s): stdbuf
+[23:38:28]   ... still running (1940s): stdbuf
+[23:38:48]   ... still running (1960s): stdbuf
+[23:39:08]   ... still running (1980s): stdbuf
+[step  160/1000 | 1978.8s (0.08 st/s) | lr_sc=0.941] tr_loss=0.5539 (cap=0.4517 ref=0.6815) grad=0.059 | E8_flips= 1959 (vor=0.02813 ema=0.07434) RRR=0 | VAL_cap=0.0774  top1=64.11% recall=99.47% | dB=0
+[23:39:28]   ... still running (2000s): stdbuf
+[23:39:48]   ... still running (2020s): stdbuf
+[23:40:08]   ... still running (2040s): stdbuf
+[23:40:28]   ... still running (2060s): stdbuf
+[23:40:48]   ... still running (2080s): stdbuf
+[23:41:08]   ... still running (2100s): stdbuf
+[23:41:28]   ... still running (2120s): stdbuf
+[23:41:48]   ... still running (2140s): stdbuf
+[23:42:08]   ... still running (2160s): stdbuf
+[23:42:28]   ... still running (2180s): stdbuf
+[23:42:48]   ... still running (2200s): stdbuf
+[23:43:08]   ... still running (2220s): stdbuf
+[23:43:28]   ... still running (2240s): stdbuf
+[23:43:48]   ... still running (2260s): stdbuf
+[23:44:08]   ... still running (2280s): stdbuf
+[23:44:28]   ... still running (2300s): stdbuf
+[23:44:48]   ... still running (2320s): stdbuf
+[23:45:08]   ... still running (2340s): stdbuf
+[23:45:28]   ... still running (2360s): stdbuf
+[23:45:48]   ... still running (2380s): stdbuf
+[23:46:08]   ... still running (2400s): stdbuf
+[23:46:28]   ... still running (2420s): stdbuf
+[23:46:48]   ... still running (2440s): stdbuf
+[23:47:08]   ... still running (2460s): stdbuf
+[step  200/1000 | 2464.1s (0.08 st/s) | lr_sc=0.908] tr_loss=0.5582 (cap=0.4552 ref=0.6867) grad=0.050 | E8_flips=  923 (vor=0.01326 ema=0.05296) RRR=0 | VAL_cap=0.0742* top1=64.45% recall=99.50% | dB=0
+[23:47:28]   ... still running (2480s): stdbuf
+[23:47:48]   ... still running (2500s): stdbuf
+[23:48:08]   ... still running (2520s): stdbuf
+[23:48:28]   ... still running (2540s): stdbuf
+[23:48:48]   ... still running (2560s): stdbuf
+[23:49:08]   ... still running (2580s): stdbuf
+[23:49:28]   ... still running (2600s): stdbuf
+[23:49:48]   ... still running (2620s): stdbuf
+[23:50:08]   ... still running (2640s): stdbuf
+[23:50:28]   ... still running (2660s): stdbuf
+[23:50:48]   ... still running (2680s): stdbuf
+[23:51:08]   ... still running (2700s): stdbuf
+[23:51:28]   ... still running (2720s): stdbuf
+[23:51:48]   ... still running (2740s): stdbuf
+[23:52:08]   ... still running (2760s): stdbuf
+[23:52:28]   ... still running (2780s): stdbuf
+[23:52:48]   ... still running (2800s): stdbuf
+[23:53:08]   ... still running (2820s): stdbuf
+[23:53:28]   ... still running (2840s): stdbuf
+[23:53:48]   ... still running (2860s): stdbuf
+[23:54:08]   ... still running (2880s): stdbuf
+[23:54:28]   ... still running (2900s): stdbuf
+[23:54:48]   ... still running (2920s): stdbuf
+[23:55:08]   ... still running (2940s): stdbuf
+[23:55:28]   ... still running (2960s): stdbuf
+[step  240/1000 | 2956.1s (0.08 st/s) | lr_sc=0.869] tr_loss=0.5558 (cap=0.4529 ref=0.6859) grad=0.057 | E8_flips=  475 (vor=0.00682 ema=0.03681) RRR=0 | VAL_cap=0.0814  top1=64.61% recall=99.36% | dB=0
+[23:55:48]   ... still running (2980s): stdbuf
+[23:56:08]   ... still running (3000s): stdbuf
+[23:56:28]   ... still running (3020s): stdbuf
+[23:56:48]   ... still running (3040s): stdbuf
+[23:57:08]   ... still running (3060s): stdbuf
+[23:57:28]   ... still running (3080s): stdbuf
+[23:57:48]   ... still running (3100s): stdbuf
+[23:58:08]   ... still running (3120s): stdbuf
+[23:58:28]   ... still running (3140s): stdbuf
+[23:58:48]   ... still running (3160s): stdbuf
+[23:59:08]   ... still running (3180s): stdbuf
+[23:59:28]   ... still running (3200s): stdbuf
+[23:59:48]   ... still running (3220s): stdbuf
+[00:00:08]   ... still running (3240s): stdbuf
+[00:00:28]   ... still running (3260s): stdbuf
+[00:00:48]   ... still running (3280s): stdbuf
+[00:01:08]   ... still running (3300s): stdbuf
+[00:01:28]   ... still running (3320s): stdbuf
+[00:01:48]   ... still running (3340s): stdbuf
+[00:02:08]   ... still running (3360s): stdbuf
+[00:02:28]   ... still running (3380s): stdbuf
+[00:02:48]   ... still running (3400s): stdbuf
+[00:03:08]   ... still running (3420s): stdbuf
+[00:03:28]   ... still running (3440s): stdbuf
+[step  280/1000 | 3444.7s (0.08 st/s) | lr_sc=0.825] tr_loss=0.5654 (cap=0.4618 ref=0.6907) grad=0.053 | E8_flips=  224 (vor=0.00322 ema=0.02505) RRR=0 | VAL_cap=0.0745  top1=64.74% recall=99.44% | dB=0
+[00:03:48]   ... still running (3460s): stdbuf
+[00:04:08]   ... still running (3480s): stdbuf
+[00:04:28]   ... still running (3500s): stdbuf
+[00:04:48]   ... still running (3520s): stdbuf
+[00:05:08]   ... still running (3540s): stdbuf
+[00:05:28]   ... still running (3560s): stdbuf
+[00:05:48]   ... still running (3580s): stdbuf
+[00:06:08]   ... still running (3600s): stdbuf
+[00:06:28]   ... still running (3620s): stdbuf
+[00:06:48]   ... still running (3640s): stdbuf
+[00:07:08]   ... still running (3660s): stdbuf
+[00:07:28]   ... still running (3680s): stdbuf
+[00:07:48]   ... still running (3700s): stdbuf
+[00:08:08]   ... still running (3720s): stdbuf
+[00:08:28]   ... still running (3740s): stdbuf
+[00:08:48]   ... still running (3760s): stdbuf
+[00:09:08]   ... still running (3780s): stdbuf
+[00:09:28]   ... still running (3800s): stdbuf
+[00:09:48]   ... still running (3820s): stdbuf
+[00:10:08]   ... still running (3840s): stdbuf
+[00:10:28]   ... still running (3860s): stdbuf
+[00:10:48]   ... still running (3880s): stdbuf
+[00:11:08]   ... still running (3900s): stdbuf
+[00:11:28]   ... still running (3920s): stdbuf
+[00:11:48]   ... still running (3940s): stdbuf
+[step  320/1000 | 3934.4s (0.08 st/s) | lr_sc=0.776] tr_loss=0.5355 (cap=0.4346 ref=0.6727) grad=0.049 | E8_flips=  134 (vor=0.00192 ema=0.01696) RRR=0 | VAL_cap=0.0757  top1=65.01% recall=99.42% | dB=0
+[00:12:08]   ... still running (3960s): stdbuf
+[00:12:28]   ... still running (3980s): stdbuf
+[00:12:48]   ... still running (4000s): stdbuf
+[00:13:08]   ... still running (4020s): stdbuf
+[00:13:28]   ... still running (4040s): stdbuf
+[00:13:48]   ... still running (4060s): stdbuf
+[00:14:08]   ... still running (4080s): stdbuf
+[00:14:28]   ... still running (4100s): stdbuf
+[00:14:48]   ... still running (4120s): stdbuf
+[00:15:08]   ... still running (4140s): stdbuf
+[00:15:28]   ... still running (4160s): stdbuf
+[00:15:48]   ... still running (4180s): stdbuf
+[00:16:08]   ... still running (4200s): stdbuf
+[00:16:28]   ... still running (4220s): stdbuf
+[00:16:48]   ... still running (4240s): stdbuf
+[00:17:08]   ... still running (4260s): stdbuf
+[00:17:28]   ... still running (4280s): stdbuf
+[00:17:48]   ... still running (4300s): stdbuf
+[00:18:08]   ... still running (4320s): stdbuf
+[00:18:28]   ... still running (4340s): stdbuf
+[00:18:48]   ... still running (4360s): stdbuf
+[00:19:08]   ... still running (4380s): stdbuf
+[00:19:28]   ... still running (4400s): stdbuf
+[00:19:48]   ... still running (4420s): stdbuf
+[step  360/1000 | 4428.4s (0.08 st/s) | lr_sc=0.722] tr_loss=0.5518 (cap=0.4498 ref=0.6803) grad=0.053 | E8_flips=   56 (vor=0.00080 ema=0.01130) RRR=0 | VAL_cap=0.0796  top1=64.96% recall=99.34% | dB=0
+[00:20:08]   ... still running (4440s): stdbuf
+[00:20:28]   ... still running (4460s): stdbuf
+[00:20:48]   ... still running (4480s): stdbuf
+[00:21:08]   ... still running (4500s): stdbuf
+[00:21:28]   ... still running (4520s): stdbuf
+[00:21:48]   ... still running (4540s): stdbuf
+[00:22:08]   ... still running (4560s): stdbuf
+[00:22:28]   ... still running (4580s): stdbuf
+[00:22:48]   ... still running (4600s): stdbuf
+[00:23:08]   ... still running (4620s): stdbuf
+[00:23:28]   ... still running (4640s): stdbuf
+[00:23:48]   ... still running (4660s): stdbuf
+[00:24:08]   ... still running (4680s): stdbuf
+[00:24:28]   ... still running (4700s): stdbuf
+[00:24:48]   ... still running (4720s): stdbuf
+[00:25:08]   ... still running (4740s): stdbuf
+[00:25:28]   ... still running (4760s): stdbuf
+[00:25:48]   ... still running (4780s): stdbuf
+[00:26:08]   ... still running (4800s): stdbuf
+[00:26:28]   ... still running (4820s): stdbuf
+[00:26:48]   ... still running (4840s): stdbuf
+[00:27:08]   ... still running (4860s): stdbuf
+[00:27:28]   ... still running (4880s): stdbuf
+[00:27:48]   ... still running (4900s): stdbuf
+[00:28:08]   ... still running (4920s): stdbuf
+[step  400/1000 | 4921.8s (0.08 st/s) | lr_sc=0.666] tr_loss=0.5551 (cap=0.4519 ref=0.6884) grad=0.058 | E8_flips=   12 (vor=0.00017 ema=0.00741) RRR=0 | VAL_cap=0.0783  top1=65.11% recall=99.41% | dB=0
+[00:28:28]   ... still running (4940s): stdbuf
+[00:28:48]   ... still running (4960s): stdbuf
+[00:29:08]   ... still running (4980s): stdbuf
+[00:29:28]   ... still running (5000s): stdbuf
+[00:29:48]   ... still running (5020s): stdbuf
+[00:30:08]   ... still running (5040s): stdbuf
+[00:30:28]   ... still running (5060s): stdbuf
+[00:30:48]   ... still running (5080s): stdbuf
+[00:31:08]   ... still running (5100s): stdbuf
+[00:31:28]   ... still running (5120s): stdbuf
+[00:31:48]   ... still running (5140s): stdbuf
+[00:32:08]   ... still running (5160s): stdbuf
+[00:32:28]   ... still running (5180s): stdbuf
+[00:32:48]   ... still running (5200s): stdbuf
+[00:33:08]   ... still running (5220s): stdbuf
+[00:33:28]   ... still running (5240s): stdbuf
+[00:33:48]   ... still running (5260s): stdbuf
+[00:34:08]   ... still running (5280s): stdbuf
+[00:34:28]   ... still running (5300s): stdbuf
+[00:34:48]   ... still running (5320s): stdbuf
+[00:35:08]   ... still running (5340s): stdbuf
+[00:35:28]   ... still running (5360s): stdbuf
+[00:35:48]   ... still running (5380s): stdbuf
+[00:36:08]   ... still running (5400s): stdbuf
+[00:36:28]   ... still running (5420s): stdbuf
+[step  440/1000 | 5419.0s (0.08 st/s) | lr_sc=0.607] tr_loss=0.5315 (cap=0.4310 ref=0.6700) grad=0.053 | E8_flips=    6 (vor=0.00009 ema=0.00485) RRR=0 | VAL_cap=0.0798  top1=64.96% recall=99.30% | dB=0
+[00:36:48]   ... still running (5440s): stdbuf
+[00:37:08]   ... still running (5460s): stdbuf
+[00:37:28]   ... still running (5480s): stdbuf
+[00:37:48]   ... still running (5500s): stdbuf
+[00:38:08]   ... still running (5520s): stdbuf
+[00:38:28]   ... still running (5540s): stdbuf
+[00:38:48]   ... still running (5560s): stdbuf
+[00:39:08]   ... still running (5580s): stdbuf
+[00:39:28]   ... still running (5600s): stdbuf
+[00:39:48]   ... still running (5620s): stdbuf
+[00:40:08]   ... still running (5640s): stdbuf
+[00:40:28]   ... still running (5660s): stdbuf
+[00:40:48]   ... still running (5680s): stdbuf
+[00:41:08]   ... still running (5700s): stdbuf
+[00:41:28]   ... still running (5720s): stdbuf
+[00:41:48]   ... still running (5740s): stdbuf
+[00:42:08]   ... still running (5760s): stdbuf
+[00:42:28]   ... still running (5780s): stdbuf
+[00:42:48]   ... still running (5800s): stdbuf
+[00:43:08]   ... still running (5820s): stdbuf
+[00:43:28]   ... still running (5840s): stdbuf
+[00:43:48]   ... still running (5860s): stdbuf
+[00:44:08]   ... still running (5880s): stdbuf
+[00:44:28]   ... still running (5900s): stdbuf
+[00:44:48]   ... still running (5920s): stdbuf
+[step  480/1000 | 5915.4s (0.08 st/s) | lr_sc=0.546] tr_loss=0.5477 (cap=0.4456 ref=0.6810) grad=0.054 | E8_flips=    2 (vor=0.00003 ema=0.00316) RRR=0 | VAL_cap=0.0788  top1=65.04% recall=99.39% | dB=0
+[00:45:08]   ... still running (5940s): stdbuf
+[00:45:28]   ... still running (5960s): stdbuf
+[00:45:48]   ... still running (5980s): stdbuf
+[00:46:08]   ... still running (6000s): stdbuf
+[00:46:28]   ... still running (6020s): stdbuf
+[00:46:48]   ... still running (6040s): stdbuf
+[00:47:08]   ... still running (6060s): stdbuf
+[00:47:28]   ... still running (6080s): stdbuf
+[00:47:48]   ... still running (6100s): stdbuf
+[00:48:08]   ... still running (6120s): stdbuf
+[00:48:28]   ... still running (6140s): stdbuf
+[00:48:48]   ... still running (6160s): stdbuf
+[00:49:08]   ... still running (6180s): stdbuf
+[00:49:28]   ... still running (6200s): stdbuf
+[00:49:48]   ... still running (6220s): stdbuf
+[00:50:08]   ... still running (6240s): stdbuf
+[00:50:28]   ... still running (6260s): stdbuf
+[00:50:48]   ... still running (6280s): stdbuf
+[00:51:08]   ... still running (6300s): stdbuf
+[00:51:28]   ... still running (6320s): stdbuf
+[00:51:48]   ... still running (6340s): stdbuf
+[00:52:08]   ... still running (6360s): stdbuf
+[00:52:28]   ... still running (6380s): stdbuf
+[00:52:48]   ... still running (6400s): stdbuf
+[step  520/1000 | 6410.5s (0.08 st/s) | lr_sc=0.485] tr_loss=0.5450 (cap=0.4430 ref=0.6799) grad=0.049 | E8_flips=    0 (vor=0.00000 ema=0.00205) RRR=0 | VAL_cap=0.0784  top1=65.07% recall=99.38% | dB=0
+[00:53:08]   ... still running (6420s): stdbuf
+[00:53:28]   ... still running (6440s): stdbuf
+[00:53:48]   ... still running (6460s): stdbuf
+[00:54:08]   ... still running (6480s): stdbuf
+[00:54:28]   ... still running (6500s): stdbuf
+[00:54:48]   ... still running (6520s): stdbuf
+[00:55:08]   ... still running (6540s): stdbuf
+[00:55:28]   ... still running (6560s): stdbuf
+[00:55:48]   ... still running (6580s): stdbuf
+[00:56:08]   ... still running (6600s): stdbuf
+[00:56:28]   ... still running (6620s): stdbuf
+[00:56:48]   ... still running (6640s): stdbuf
+[00:57:08]   ... still running (6660s): stdbuf
+[00:57:28]   ... still running (6680s): stdbuf
+[00:57:48]   ... still running (6700s): stdbuf
+[00:58:08]   ... still running (6720s): stdbuf
+[00:58:28]   ... still running (6740s): stdbuf
+[00:58:48]   ... still running (6760s): stdbuf
+[00:59:08]   ... still running (6780s): stdbuf
+[00:59:28]   ... still running (6800s): stdbuf
+[00:59:48]   ... still running (6820s): stdbuf
+[01:00:08]   ... still running (6840s): stdbuf
+[01:00:28]   ... still running (6860s): stdbuf
+[01:00:48]   ... still running (6880s): stdbuf
+[01:01:08]   ... still running (6900s): stdbuf
+[step  560/1000 | 6906.4s (0.08 st/s) | lr_sc=0.425] tr_loss=0.5362 (cap=0.4352 ref=0.6734) grad=0.048 | E8_flips=    0 (vor=0.00000 ema=0.00133) RRR=0 | VAL_cap=0.0764  top1=65.28% recall=99.43% | dB=0
+[01:01:28]   ... still running (6920s): stdbuf
+[01:01:48]   ... still running (6940s): stdbuf
+[01:02:08]   ... still running (6960s): stdbuf
+[01:02:28]   ... still running (6980s): stdbuf
+[01:02:48]   ... still running (7000s): stdbuf
+[01:03:08]   ... still running (7020s): stdbuf
+[01:03:28]   ... still running (7040s): stdbuf
+[01:03:48]   ... still running (7060s): stdbuf
+[01:04:08]   ... still running (7080s): stdbuf
+[01:04:28]   ... still running (7100s): stdbuf
+[01:04:48]   ... still running (7120s): stdbuf
+[01:05:08]   ... still running (7140s): stdbuf
+[01:05:28]   ... still running (7160s): stdbuf
+[01:05:48]   ... still running (7180s): stdbuf
+[01:06:08]   ... still running (7200s): stdbuf
+[01:06:28]   ... still running (7220s): stdbuf
+[01:06:48]   ... still running (7240s): stdbuf
+[01:07:08]   ... still running (7260s): stdbuf
+[01:07:28]   ... still running (7280s): stdbuf
+[01:07:48]   ... still running (7300s): stdbuf
+[01:08:08]   ... still running (7320s): stdbuf
+[01:08:28]   ... still running (7340s): stdbuf
+[01:08:48]   ... still running (7360s): stdbuf
+[01:09:08]   ... still running (7380s): stdbuf
+[01:09:28]   ... still running (7400s): stdbuf
+[step  600/1000 | 7402.8s (0.08 st/s) | lr_sc=0.366] tr_loss=0.5436 (cap=0.4423 ref=0.6753) grad=0.050 | E8_flips=    0 (vor=0.00000 ema=0.00087) RRR=0 | VAL_cap=0.0775  top1=65.30% recall=99.40% | dB=0
+[01:09:48]   ... still running (7420s): stdbuf
+[01:10:08]   ... still running (7440s): stdbuf
+[01:10:28]   ... still running (7460s): stdbuf
+[01:10:48]   ... still running (7480s): stdbuf
+[01:11:08]   ... still running (7500s): stdbuf
+[01:11:28]   ... still running (7520s): stdbuf
+[01:11:48]   ... still running (7540s): stdbuf
+[01:12:08]   ... still running (7560s): stdbuf
+[01:12:28]   ... still running (7580s): stdbuf
+[01:12:48]   ... still running (7600s): stdbuf
+[01:13:08]   ... still running (7620s): stdbuf
+[01:13:28]   ... still running (7640s): stdbuf
+[01:13:48]   ... still running (7660s): stdbuf
+[01:14:08]   ... still running (7680s): stdbuf
+[01:14:28]   ... still running (7700s): stdbuf
+[01:14:48]   ... still running (7720s): stdbuf
+[01:15:08]   ... still running (7740s): stdbuf
+[01:15:28]   ... still running (7760s): stdbuf
+[01:15:48]   ... still running (7780s): stdbuf
+[01:16:08]   ... still running (7800s): stdbuf
+[01:16:28]   ... still running (7820s): stdbuf
+[01:16:48]   ... still running (7840s): stdbuf
+[01:17:08]   ... still running (7860s): stdbuf
+[01:17:28]   ... still running (7880s): stdbuf
+[01:17:48]   ... still running (7900s): stdbuf
+[step  640/1000 | 7901.3s (0.08 st/s) | lr_sc=0.309] tr_loss=0.5185 (cap=0.4188 ref=0.6644) grad=0.047 | E8_flips=    0 (vor=0.00000 ema=0.00056) RRR=0 | VAL_cap=0.0776  top1=65.23% recall=99.41% | dB=0
+[01:18:08]   ... still running (7920s): stdbuf
+[01:18:28]   ... still running (7940s): stdbuf
+[01:18:48]   ... still running (7960s): stdbuf
+[01:19:08]   ... still running (7980s): stdbuf
+[01:19:28]   ... still running (8000s): stdbuf
+[01:19:48]   ... still running (8020s): stdbuf
+[01:20:08]   ... still running (8040s): stdbuf
+[01:20:28]   ... still running (8060s): stdbuf
+[01:20:48]   ... still running (8080s): stdbuf
+[01:21:08]   ... still running (8100s): stdbuf
+[01:21:28]   ... still running (8120s): stdbuf
+[01:21:48]   ... still running (8140s): stdbuf
+[01:22:08]   ... still running (8160s): stdbuf
+[01:22:28]   ... still running (8180s): stdbuf
+[01:22:48]   ... still running (8200s): stdbuf
+[01:23:08]   ... still running (8220s): stdbuf
+[01:23:28]   ... still running (8240s): stdbuf
+[01:23:48]   ... still running (8260s): stdbuf
+[01:24:08]   ... still running (8280s): stdbuf
+[01:24:28]   ... still running (8300s): stdbuf
+[01:24:48]   ... still running (8320s): stdbuf
+[01:25:08]   ... still running (8340s): stdbuf
+[01:25:28]   ... still running (8360s): stdbuf
+[01:25:48]   ... still running (8380s): stdbuf
+[01:26:08]   ... still running (8400s): stdbuf
+[step  680/1000 | 8405.7s (0.08 st/s) | lr_sc=0.256] tr_loss=0.5557 (cap=0.4527 ref=0.6868) grad=0.048 | E8_flips=    0 (vor=0.00000 ema=0.00037) RRR=0 | VAL_cap=0.0759  top1=65.38% recall=99.43% | dB=0
+[01:26:28]   ... still running (8420s): stdbuf
+[01:26:48]   ... still running (8440s): stdbuf
+[01:27:08]   ... still running (8460s): stdbuf
+[01:27:28]   ... still running (8480s): stdbuf
+[01:27:48]   ... still running (8500s): stdbuf
+[01:28:08]   ... still running (8520s): stdbuf
+[01:28:28]   ... still running (8540s): stdbuf
+[01:28:48]   ... still running (8560s): stdbuf
+[01:29:08]   ... still running (8580s): stdbuf
+[01:29:28]   ... still running (8600s): stdbuf
+[01:29:48]   ... still running (8620s): stdbuf
+[01:30:08]   ... still running (8640s): stdbuf
+[01:30:28]   ... still running (8660s): stdbuf
+[01:30:48]   ... still running (8680s): stdbuf
+[01:31:08]   ... still running (8700s): stdbuf
+[01:31:28]   ... still running (8720s): stdbuf
+[01:31:48]   ... still running (8740s): stdbuf
+[01:32:08]   ... still running (8760s): stdbuf
+[01:32:28]   ... still running (8780s): stdbuf
+[01:32:48]   ... still running (8800s): stdbuf
+[01:33:08]   ... still running (8820s): stdbuf
+[01:33:28]   ... still running (8840s): stdbuf
+[01:33:48]   ... still running (8860s): stdbuf
+[01:34:08]   ... still running (8880s): stdbuf
+[01:34:28]   ... still running (8900s): stdbuf
+[step  720/1000 | 8910.4s (0.08 st/s) | lr_sc=0.206] tr_loss=0.5479 (cap=0.4457 ref=0.6808) grad=0.053 | E8_flips=    0 (vor=0.00000 ema=0.00024) RRR=0 | VAL_cap=0.0739* top1=65.44% recall=99.46% | dB=0
+[01:34:48]   ... still running (8920s): stdbuf
+[01:35:08]   ... still running (8940s): stdbuf
+[01:35:28]   ... still running (8960s): stdbuf
+[01:35:48]   ... still running (8980s): stdbuf
+[01:36:08]   ... still running (9000s): stdbuf
+[01:36:28]   ... still running (9020s): stdbuf
+[01:36:48]   ... still running (9040s): stdbuf
+[01:37:08]   ... still running (9060s): stdbuf
+[01:37:28]   ... still running (9080s): stdbuf
+[01:37:48]   ... still running (9100s): stdbuf
+[01:38:08]   ... still running (9120s): stdbuf
+[01:38:28]   ... still running (9140s): stdbuf
+[01:38:48]   ... still running (9160s): stdbuf
+[01:39:08]   ... still running (9180s): stdbuf
+[01:39:28]   ... still running (9200s): stdbuf
+[01:39:48]   ... still running (9220s): stdbuf
+[01:40:08]   ... still running (9240s): stdbuf
+[01:40:28]   ... still running (9260s): stdbuf
+[01:40:48]   ... still running (9280s): stdbuf
+[01:41:08]   ... still running (9300s): stdbuf
+[01:41:28]   ... still running (9320s): stdbuf
+[01:41:48]   ... still running (9340s): stdbuf
+[01:42:08]   ... still running (9360s): stdbuf
+[01:42:28]   ... still running (9380s): stdbuf
+[01:42:48]   ... still running (9400s): stdbuf
+[01:43:08]   ... still running (9420s): stdbuf
+[step  760/1000 | 9412.8s (0.08 st/s) | lr_sc=0.162] tr_loss=0.5408 (cap=0.4391 ref=0.6777) grad=0.052 | E8_flips=    0 (vor=0.00000 ema=0.00015) RRR=0 | VAL_cap=0.0756  top1=65.44% recall=99.44% | dB=0
+[01:43:28]   ... still running (9440s): stdbuf
+[01:43:48]   ... still running (9460s): stdbuf
+[01:44:08]   ... still running (9480s): stdbuf
+[01:44:28]   ... still running (9500s): stdbuf
+[01:44:48]   ... still running (9520s): stdbuf
+[01:45:08]   ... still running (9540s): stdbuf
+[01:45:28]   ... still running (9560s): stdbuf
+[01:45:48]   ... still running (9580s): stdbuf
+[01:46:08]   ... still running (9600s): stdbuf
+[01:46:28]   ... still running (9620s): stdbuf
+[01:46:48]   ... still running (9640s): stdbuf
+[01:47:08]   ... still running (9660s): stdbuf
+[01:47:28]   ... still running (9680s): stdbuf
+[01:47:48]   ... still running (9700s): stdbuf
+[01:48:08]   ... still running (9720s): stdbuf
+[01:48:28]   ... still running (9740s): stdbuf
+[01:48:48]   ... still running (9760s): stdbuf
+[01:49:08]   ... still running (9780s): stdbuf
+[01:49:28]   ... still running (9800s): stdbuf
+[01:49:48]   ... still running (9820s): stdbuf
+[01:50:08]   ... still running (9840s): stdbuf
+[01:50:28]   ... still running (9860s): stdbuf
+[01:50:48]   ... still running (9880s): stdbuf
+[01:51:08]   ... still running (9900s): stdbuf
+[01:51:28]   ... still running (9920s): stdbuf
+[step  800/1000 | 9915.9s (0.08 st/s) | lr_sc=0.123] tr_loss=0.5394 (cap=0.4378 ref=0.6775) grad=0.048 | E8_flips=    0 (vor=0.00000 ema=0.00010) RRR=0 | VAL_cap=0.0743  top1=65.53% recall=99.43% | dB=0
+[01:51:48]   ... still running (9940s): stdbuf
+[01:52:08]   ... still running (9960s): stdbuf
+[01:52:28]   ... still running (9980s): stdbuf
+[01:52:48]   ... still running (10000s): stdbuf
+[01:53:08]   ... still running (10020s): stdbuf
+[01:53:28]   ... still running (10040s): stdbuf
+[01:53:48]   ... still running (10060s): stdbuf
+[01:54:08]   ... still running (10080s): stdbuf
+[01:54:28]   ... still running (10100s): stdbuf
+[01:54:48]   ... still running (10120s): stdbuf
+[01:55:08]   ... still running (10140s): stdbuf
+[01:55:28]   ... still running (10160s): stdbuf
+[01:55:48]   ... still running (10180s): stdbuf
+[01:56:08]   ... still running (10200s): stdbuf
+[01:56:28]   ... still running (10220s): stdbuf
+[01:56:48]   ... still running (10240s): stdbuf
+[01:57:08]   ... still running (10260s): stdbuf
+[01:57:28]   ... still running (10280s): stdbuf
+[01:57:48]   ... still running (10300s): stdbuf
+[01:58:08]   ... still running (10320s): stdbuf
+[01:58:28]   ... still running (10340s): stdbuf
+[01:58:48]   ... still running (10360s): stdbuf
+[01:59:08]   ... still running (10380s): stdbuf
+[01:59:28]   ... still running (10400s): stdbuf
+[01:59:48]   ... still running (10420s): stdbuf
+[step  840/1000 | 10419.0s (0.08 st/s) | lr_sc=0.090] tr_loss=0.5639 (cap=0.4610 ref=0.6858) grad=0.048 | E8_flips=    0 (vor=0.00000 ema=0.00007) RRR=0 | VAL_cap=0.0746  top1=65.50% recall=99.45% | dB=0
+[02:00:08]   ... still running (10440s): stdbuf
+[02:00:28]   ... still running (10460s): stdbuf
+[02:00:48]   ... still running (10480s): stdbuf
+[02:01:08]   ... still running (10500s): stdbuf
+[02:01:28]   ... still running (10520s): stdbuf
+[02:01:48]   ... still running (10540s): stdbuf
+[02:02:08]   ... still running (10560s): stdbuf
+[02:02:28]   ... still running (10580s): stdbuf
+[02:02:48]   ... still running (10600s): stdbuf
+[02:03:08]   ... still running (10620s): stdbuf
+[02:03:28]   ... still running (10640s): stdbuf
+[02:03:48]   ... still running (10660s): stdbuf
+[02:04:08]   ... still running (10680s): stdbuf
+[02:04:28]   ... still running (10700s): stdbuf
+[02:04:48]   ... still running (10720s): stdbuf
+[02:05:08]   ... still running (10740s): stdbuf
+[02:05:28]   ... still running (10760s): stdbuf
+[02:05:48]   ... still running (10780s): stdbuf
+[02:06:08]   ... still running (10800s): stdbuf
+[02:06:28]   ... still running (10820s): stdbuf
+[02:06:48]   ... still running (10840s): stdbuf
+[02:07:08]   ... still running (10860s): stdbuf
+[02:07:28]   ... still running (10880s): stdbuf
+[02:07:48]   ... still running (10900s): stdbuf
+[02:08:08]   ... still running (10920s): stdbuf
+[step  880/1000 | 10921.5s (0.08 st/s) | lr_sc=0.064] tr_loss=0.5598 (cap=0.4569 ref=0.6855) grad=0.046 | E8_flips=    0 (vor=0.00000 ema=0.00004) RRR=0 | VAL_cap=0.0746  top1=65.51% recall=99.44% | dB=0
+[scar_lean_saturate] >>> PHYSICAL SATURATION CONFIRMED at step 880 (3 consecutive windows: rel_val_gain=-0.01029 < 0.0015 & ema_voronoi=0.000043 < 1.5e-4)!
+[Ghost-Jump Sample 1 | LCS=8 B] Once upon a time, there was a little aookst|>
+Onttoonnsm.
+<|entooons annzzooisthenncoo. The at|>’t|>
+Onne toonn.
+<|>
+Oneeattoons.
+<|>
+Onetoons.
+<|>
+Onetoons.
+<|>
+Onetooffrizzoo se toons.
+<|>
+Onetooffrizzoo sent|>
+On
+[Ghost-Jump Sample 2 | LCS=8 B] One sunny morning, Lily found a seroooonn.
+<|>
+Onttoons.
+<|>
+Onttoons.
+<|>
+Onttoonssaithooonn.
+<|>
+Onttoonssaithooon. Henksooniss.
+<|eeioo. Tan.
+<|entoooiss.
+<|eee toons.
+<|Jmmoo ss.
+<|emoothe an.zzooo san..
+Onee
+[02:08:25] SATURATION_SUMMARY_JSON: {"status": "ERROR", "error": "'utf-8' codec can't decode byte 0x99 in position 177: invalid start byte", "traceback": "Traceback (most recent call last):\n  File \"/content/run_lean_saturation_colab.py\", line 330, in <module>\n    main()\n    ~~~~^^\n  File \"/content/run_lean_saturation_colab.py\", line 267, in main\n    sh(\n    ~~^\n        [\n        ^\n    ...<13 lines>...\n        cwd=native_dir,\n        ^^^^^^^^^^^^^^^\n    )\n    ^\n  File \"/content/run_lean_saturation_colab.py\", line 63, in sh\n    for line in p.stdout:\n                ^^^^^^^^\n  File \"<frozen codecs>\", line 325, in decode\nUnicodeDecodeError: 'utf-8' codec can't decode byte 0x99 in position 177: invalid start byte\n"}

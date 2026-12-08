@@ -15,6 +15,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "scar_cli_args.h"
 #include "scar_model_layout.h"
 
 #include <ctype.h>
@@ -85,11 +86,14 @@ static void print_usage(const char* prog) {
     printf("  %s train [--auto-grow|--promote-titan] [--d-model 64] [--steps 24] [--batch 4] [--seq-len 128]\n", prog);
     printf("           [--experts 4] [--topk 1] [--grow-d-world 0] [--grow-cycles 0] [--grow-experts 0] [--grow-topk 0]\n");
     printf("           [--min-lean-steps 0] [--max-lean-steps 0] [--voronoi-thresh 0.0025] [--plateau-tol 0.010]\n");
-    printf("           [--base-rank 4] [--scar-rank 0] [--mos-rank 4] [--proper-time 0|1] [--enable-3d 0|1] [--shard <path>]\n");
+    printf("           [--base-rank 4] [--scar-rank 4] [--mos-rank 4] [--proper-time 0|1] [--enable-3d 0|1] [--shard <path>]\n");
     printf("           [--lr-e8 0.08] [--lr-pole 0.08] [--cosine-lr] [--lr-min-scale 0.10]\n");
     printf("           [--uscar <path>] [--stel <path>] --out <out.sfield.scar>\n");
     printf("  %s infer --model <path.sfield.scar> [--uscar <path>] [--backend auto|cuda|metal|cpu]\n", prog);
     printf("           [--prompt <utf8>] [--gen-bytes 64] [--3d] [--3d-points 192] [--3d-steps 8] [--3d-out <out.ply>]\n");
+    printf("  %s eval  --model <path.sfield.scar> --val-shard <val.scarshard> [--ref-shard <train.scarshard>]\n", prog);
+    printf("           [--uscar <path>] [--backend auto|cuda|metal|cpu] [--batch 4] [--seq-len 512] [--windows 4]\n");
+    printf("           [--seed 70001] [--ghost-branches 4] [--ghost-horizon 8] [--anti-loop 0.35]\n");
     printf("  %s bench [--d-model 64] [--batch 4] [--seq-len 128] [--steps 16]\n", prog);
 }
 
@@ -98,20 +102,7 @@ static void print_usage(const char* prog) {
  * ============================================================================ */
 
 static int parse_f32_nonneg_arg(const char* flag, const char* s, float* out_v) {
-    if (s == NULL || s[0] == '\0' || isspace((unsigned char)s[0])) {
-        fprintf(stderr, "Error: invalid numeric value for '%s'\n", flag);
-        return -1;
-    }
-    errno = 0;
-    char* endp = NULL;
-    float v = strtof(s, &endp);
-    if ((errno == ERANGE && !scar_isfinite_f32(v)) || endp == s || *endp != '\0' || !scar_isfinite_f32(v) || v < 0.0f) {
-        fprintf(stderr, "Error: '%s' requires a finite non-negative float (got '%s')\n", flag, s);
-        return -1;
-    }
-    if (v == 0.0f) v = 0.0f;
-    *out_v = v;
-    return 0;
+    return scar_cli_parse_f32_nonneg("Error:", flag, s, out_v);
 }
 
 static int parse_u32_bounded(
@@ -121,22 +112,7 @@ static int parse_u32_bounded(
     uint32_t max_v,
     uint32_t* out_v
 ) {
-    if (s == NULL || s[0] == '\0' || isspace((unsigned char)s[0]) || s[0] == '-' || s[0] == '+') {
-        fprintf(stderr, "Error: '%s' requires an unsigned integer in [%u, %u] (got '%s')\n",
-                flag, min_v, max_v, s ? s : "");
-        return -1;
-    }
-    errno = 0;
-    char* endp = NULL;
-    unsigned long v = strtoul(s, &endp, 10);
-    if (errno == ERANGE || endp == s || *endp != '\0' ||
-        v < (unsigned long)min_v || v > (unsigned long)max_v) {
-        fprintf(stderr, "Error: '%s' requires an unsigned integer in [%u, %u] (got '%s')\n",
-                flag, min_v, max_v, s);
-        return -1;
-    }
-    *out_v = (uint32_t)v;
-    return 0;
+    return scar_cli_parse_u32_bounded("Error:", flag, s, min_v, max_v, out_v);
 }
 
 static int cmd_train(int argc, char** argv) {
@@ -197,7 +173,7 @@ static int cmd_train(int argc, char** argv) {
         else if (strcmp(argv[i], "--voronoi-thresh") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_f32_nonneg_arg("--voronoi-thresh", argv[++i], &voronoi_thresh) != 0) return 1; }
         else if (strcmp(argv[i], "--plateau-tol") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_f32_nonneg_arg("--plateau-tol", argv[++i], &plateau_tol) != 0) return 1; }
         else if (strcmp(argv[i], "--base-rank") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--base-rank", argv[++i], 1u, 65535u, &base_rank) != 0) return 1; has_base_rank = 1; }
-        else if (strcmp(argv[i], "--scar-rank") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--scar-rank", argv[++i], 0u, 65535u, &scar_rank_ovr) != 0) return 1; has_scar_rank = 1; }
+        else if (strcmp(argv[i], "--scar-rank") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--scar-rank", argv[++i], 1u, 65535u, &scar_rank_ovr) != 0) return 1; has_scar_rank = 1; }
         else if (strcmp(argv[i], "--mos-rank") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--mos-rank", argv[++i], 0u, 65535u, &mos_rank) != 0) return 1; }
         else if (strcmp(argv[i], "--proper-time") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--proper-time", argv[++i], 0u, 1u, &prop_time) != 0) return 1; }
         else if (strcmp(argv[i], "--enable-3d") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--enable-3d", argv[++i], 0u, 1u, &enable_3d) != 0) return 1; has_3d_ovr = 1; }
@@ -389,12 +365,7 @@ static int cmd_train(int argc, char** argv) {
                 fill_synthetic_batch(h_batch_pin[slot], batch, seq_len, (uint64_t)s);
                 memset(h_ooc_pin[slot], 0, bt);
             }
-            float lr_scale = 1.0f;
-            if (cosine_lr && steps > 1u) {
-                float prog = (float)((double)s / (double)(steps - 1u));
-                lr_scale = lr_min_scale + (1.0f - lr_min_scale) * 0.5f * (1.0f + cosf(3.14159265358979323846f * prog));
-                lr_scale = fmaxf(0.0f, fminf(1.0f, lr_scale));
-            }
+            float lr_scale = scar_cli_cosine_lr_scale(s, steps, cosine_lr, lr_min_scale);
             int sync_now = (s == 0u || s + 1u == steps) ? 1 : 0;
             if (scar_titan_cuda_train_step_no_grad(
                     c_eng, &c_st, h_batch_pin[slot], h_ooc_pin[slot], batch, seq_len,
@@ -486,13 +457,8 @@ static int cmd_train(int argc, char** argv) {
             fill_synthetic_batch(batch_buf, batch, seq_len, (uint64_t)s);
             memset(ooc_buf, 0, bt);
         }
-        float lr_scale = 1.0f;
         uint32_t cos_steps = auto_grow ? max_p1 : steps;
-        if (cosine_lr && cos_steps > 1u) {
-            float prog = (s < cos_steps - 1u) ? (float)((double)s / (double)(cos_steps - 1u)) : 1.0f;
-            lr_scale = lr_min_scale + (1.0f - lr_min_scale) * 0.5f * (1.0f + cosf(3.14159265358979323846f * prog));
-            lr_scale = fmaxf(0.0f, fminf(1.0f, lr_scale));
-        }
+        float lr_scale = scar_cli_cosine_lr_scale(s, cos_steps, cosine_lr, lr_min_scale);
         ScarLeanStepMetrics m;
         if (scar_lean_cpu_train_step_no_grad(
                 tr, &st, batch_buf, ooc_buf, batch, seq_len, lr_e8 * lr_scale, lr_pole * lr_scale, &m) != 0) {
@@ -1397,6 +1363,206 @@ static int cmd_bench(int argc, char** argv) {
     return (!bench_err && max_delta_bytes == 0u && export_cos > 0.999999) ? 0 : 1;
 }
 
+/* ============================================================================
+ * 4. Subcommand: `scar_lean eval` (Sovereign Canonical Evaluation, AGENTS.md §4.3)
+ * ============================================================================ */
+
+static int parse_u64_arg(const char* flag, const char* s, uint64_t* out_v) {
+    return scar_cli_parse_u64_bounded("Error:", flag, s, 0ULL, UINT64_MAX, out_v);
+}
+
+static const char* scar_eval_backend_name(uint32_t bid) {
+    switch (bid) {
+        case SCAR_EVAL_BACKEND_CUDA:  return "CUDA";
+        case SCAR_EVAL_BACKEND_METAL: return "Apple Metal Zero-Copy";
+        case SCAR_EVAL_BACKEND_CPU:   return "C99 SIMD";
+        default:                      return "AUTO";
+    }
+}
+
+static int cmd_eval(int argc, char** argv) {
+    const char* model_path = NULL;
+    const char* val_path   = NULL;
+    const char* ref_path   = NULL;
+    const char* uscar_path = NULL;
+    const char* backend_s  = "auto";
+
+    ScarCanonicalEvalConfig ecfg;
+    scar_canonical_eval_default_config(&ecfg);
+
+    for (int i = 2; i < argc; ++i) {
+        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+            print_usage(argv[0]);
+            return 0;
+        } else if (strcmp(argv[i], "--model") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') { fprintf(stderr, "Error: missing or empty value for '%s'\n", argv[i]); return 1; }
+            model_path = argv[++i];
+        } else if (strcmp(argv[i], "--val-shard") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') { fprintf(stderr, "Error: missing or empty value for '%s'\n", argv[i]); return 1; }
+            val_path = argv[++i];
+        } else if (strcmp(argv[i], "--ref-shard") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') { fprintf(stderr, "Error: missing or empty value for '%s'\n", argv[i]); return 1; }
+            ref_path = argv[++i];
+        } else if (strcmp(argv[i], "--uscar") == 0) {
+            if (i + 1 >= argc || argv[i + 1][0] == '\0') { fprintf(stderr, "Error: missing or empty value for '%s'\n", argv[i]); return 1; }
+            uscar_path = argv[++i];
+        } else if (strcmp(argv[i], "--backend") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; }
+            backend_s = argv[++i];
+        } else if (strcmp(argv[i], "--batch") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; }
+            if (parse_u32_bounded("--batch", argv[++i], 1u, 65535u, &ecfg.batch_size) != 0) return 1;
+        } else if (strcmp(argv[i], "--seq-len") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; }
+            if (parse_u32_bounded("--seq-len", argv[++i], 2u, 1048576u, &ecfg.seq_len) != 0) return 1;
+        } else if (strcmp(argv[i], "--windows") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; }
+            if (parse_u32_bounded("--windows", argv[++i], 1u, 4096u, &ecfg.num_windows) != 0) return 1;
+        } else if (strcmp(argv[i], "--seed") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; }
+            if (parse_u64_arg("--seed", argv[++i], &ecfg.seed_base) != 0) return 1;
+        } else if (strcmp(argv[i], "--ghost-branches") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; }
+            if (parse_u32_bounded("--ghost-branches", argv[++i], 0u, 16u, &ecfg.ghost_branches) != 0) return 1;
+        } else if (strcmp(argv[i], "--ghost-horizon") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; }
+            if (parse_u32_bounded("--ghost-horizon", argv[++i], 0u, 16u, &ecfg.ghost_horizon) != 0) return 1;
+        } else if (strcmp(argv[i], "--anti-loop") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; }
+            if (parse_f32_nonneg_arg("--anti-loop", argv[++i], &ecfg.anti_loop_penalty) != 0) return 1;
+        } else {
+            fprintf(stderr, "Error: unknown argument '%s'\n", argv[i]);
+            return 1;
+        }
+    }
+
+    if (model_path == NULL || model_path[0] == '\0' || val_path == NULL || val_path[0] == '\0') {
+        fprintf(stderr, "Error: `scar_lean eval` requires `--model <path.sfield.scar>` and `--val-shard <val.scarshard>`\n");
+        return 1;
+    }
+    if (ecfg.ghost_branches > 0u && ecfg.ghost_horizon == 0u) {
+        fprintf(stderr, "Error: `--ghost-horizon` must be in [1, 16] when `--ghost-branches > 0`\n");
+        return 1;
+    }
+
+    if (strcmp(backend_s, "auto") == 0) {
+        ecfg.backend = SCAR_EVAL_BACKEND_AUTO;
+    } else if (strcmp(backend_s, "cpu") == 0) {
+        ecfg.backend = SCAR_EVAL_BACKEND_CPU;
+    } else if (strcmp(backend_s, "metal") == 0) {
+        ecfg.backend = SCAR_EVAL_BACKEND_METAL;
+    } else if (strcmp(backend_s, "cuda") == 0) {
+        ecfg.backend = SCAR_EVAL_BACKEND_CUDA;
+    } else {
+        fprintf(stderr, "Error: invalid --backend '%s' (expected auto|cuda|metal|cpu)\n", backend_s);
+        return 1;
+    }
+
+    ScarMmapView val_mv;
+    memset(&val_mv, 0, sizeof(val_mv));
+    val_mv.fd = -1;
+    if (scar_mmap_open(val_path, 0, &val_mv) != 0 || scar_shard_verify_mmap(&val_mv) != 0) {
+        fprintf(stderr, "Error: invalid validation .scarshard '%s'\n", val_path);
+        scar_mmap_close(&val_mv);
+        return 1;
+    }
+
+    ScarMmapView ref_mv;
+    memset(&ref_mv, 0, sizeof(ref_mv));
+    ref_mv.fd = -1;
+    int has_ref = 0;
+    if (ref_path != NULL && ref_path[0] != '\0') {
+        if (scar_mmap_open(ref_path, 0, &ref_mv) != 0 || scar_shard_verify_mmap(&ref_mv) != 0) {
+            fprintf(stderr, "Error: invalid reference .scarshard '%s'\n", ref_path);
+            scar_mmap_close(&ref_mv);
+            scar_mmap_close(&val_mv);
+            return 1;
+        }
+        has_ref = 1;
+    }
+
+    ScarCanonicalEvalReport rep;
+    memset(&rep, 0, sizeof(rep));
+    double t0 = scar_now_ms();
+    int rc = -1;
+
+    if (ecfg.backend == SCAR_EVAL_BACKEND_CUDA) {
+#ifdef SCAR_HAS_CUDA
+        rc = scar_titan_cuda_evaluate_canonical(model_path, uscar_path, &val_mv, has_ref ? &ref_mv : NULL, &ecfg, &rep);
+#else
+        fprintf(stderr, "Error: --backend cuda requested, but binary was built without SCAR_HAS_CUDA\n");
+        rc = -1;
+#endif
+    } else if (ecfg.backend == SCAR_EVAL_BACKEND_METAL) {
+#ifdef SCAR_HAS_METAL
+        rc = scar_metal_evaluate_canonical(model_path, uscar_path, &val_mv, has_ref ? &ref_mv : NULL, &ecfg, &rep);
+#else
+        fprintf(stderr, "Error: --backend metal requested, but binary was built without SCAR_HAS_METAL\n");
+        rc = -1;
+#endif
+    } else if (ecfg.backend == SCAR_EVAL_BACKEND_CPU) {
+        rc = scar_cpu_evaluate_canonical(model_path, uscar_path, &val_mv, has_ref ? &ref_mv : NULL, &ecfg, &rep);
+    } else {
+#if defined(SCAR_HAS_CUDA)
+        rc = scar_titan_cuda_evaluate_canonical(model_path, uscar_path, &val_mv, has_ref ? &ref_mv : NULL, &ecfg, &rep);
+#elif defined(SCAR_HAS_METAL)
+        rc = scar_metal_evaluate_canonical(model_path, uscar_path, &val_mv, has_ref ? &ref_mv : NULL, &ecfg, &rep);
+#else
+        rc = scar_cpu_evaluate_canonical(model_path, uscar_path, &val_mv, has_ref ? &ref_mv : NULL, &ecfg, &rep);
+#endif
+    }
+    double dt_ms = scar_now_ms() - t0;
+
+    if (has_ref) scar_mmap_close(&ref_mv);
+    scar_mmap_close(&val_mv);
+
+    if (rc != 0) {
+        fprintf(stderr, "Error: canonical evaluation failed (rc=%d)\n", rc);
+        return 1;
+    }
+
+    char preview[65];
+    uint32_t p_n = (rep.ghost_gen_bytes <= 64u) ? rep.ghost_gen_bytes : 64u;
+    for (uint32_t k = 0u; k < p_n; ++k) {
+        uint8_t ch = rep.ghost_sample_utf8[k];
+        preview[k] = (ch >= 32u && ch <= 126u) ? (char)ch : '.';
+    }
+    preview[p_n] = '\0';
+
+    printf("================================================================================\n");
+    printf(" SOVEREIGN CANONICAL EVALUATION (AGENTS.md §4.3 | Tsallis-1.5 Fenchel-Young)\n");
+    printf("================================================================================\n");
+    printf(" Backend   : %s | zero_copy=%d | elapsed=%.1f ms\n",
+           scar_eval_backend_name(rep.backend_used), rep.zero_copy_verified, dt_ms);
+    printf(" Model     : '%s' (d=%u M=%u E=%u V=%u mode=%s)\n",
+           model_path, rep.d_world, rep.num_cycles, rep.num_mos_experts,
+           rep.vocab_size, rep.lean_mode ? "ScarLean" : "Titan");
+    printf(" Windows   : B=%u x W=%u x T=%u = %llu B (in_cone=%llu, ooc=%llu)\n",
+           ecfg.batch_size, ecfg.num_windows, ecfg.seq_len,
+           (unsigned long long)rep.total_eval_bytes,
+           (unsigned long long)rep.total_in_cone_targets,
+           (unsigned long long)rep.total_ooc_targets);
+    printf(" L_FY      : stream=%.6f | reset=%.6f | SCache_gain=%+.6f\n",
+           rep.loss_fy_stream, rep.loss_fy_reset, rep.context_gain_fy);
+    printf(" Accuracy  : top1_stream=%.2f%% | top1_reset=%.2f%% | cap_recall=%.2f%% | mean_|S|=%.2f\n",
+           100.0 * rep.top1_acc_stream, 100.0 * rep.top1_acc_reset,
+           100.0 * rep.cap_support_recall_stream, rep.mean_support_size);
+    printf(" Vacuum0x00: loss_vac_fy=%.6f | ooc_abstain=%.2f%% | in_cone_false_vac=%.2f%%\n",
+           rep.loss_vac_fy, 100.0 * rep.ooc_abstain_recall, 100.0 * rep.in_cone_false_vac_rate);
+    printf(" Organs    : F2_ratio=%.3fx (%llu pulses | G0=%llu S1=%llu S2=%llu) | USCARv2_active=%u (hits=%llu) | SCache=%zu B (delta=%zu B)\n",
+           rep.f2_compression_ratio, (unsigned long long)rep.total_compacted_pulses,
+           (unsigned long long)rep.total_g0_pulses,
+           (unsigned long long)rep.total_s1_pulses,
+           (unsigned long long)rep.total_s2_pulses,
+           rep.uscar_active_cartridges, (unsigned long long)rep.uscar_query_hits,
+           rep.scache_bytes_wN, rep.scache_delta_bytes);
+    printf(" GhostJump : gen=%u B | SuffixAutomaton_LCS=%u B | sample=\"%s\"\n",
+           rep.ghost_gen_bytes, rep.ghost_max_lcs_bytes, preview);
+    printf("================================================================================\n");
+
+    return (rep.scache_delta_bytes == 0u) ? 0 : 1;
+}
+
 int main(int argc, char** argv) {
     if (argc < 2 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
         print_usage(argv[0]);
@@ -1404,6 +1570,7 @@ int main(int argc, char** argv) {
     }
     if (strcmp(argv[1], "train") == 0) return cmd_train(argc, argv);
     if (strcmp(argv[1], "infer") == 0) return cmd_infer(argc, argv);
+    if (strcmp(argv[1], "eval") == 0)  return cmd_eval(argc, argv);
     if (strcmp(argv[1], "bench") == 0) return cmd_bench(argc, argv);
 
     print_usage(argv[0]);

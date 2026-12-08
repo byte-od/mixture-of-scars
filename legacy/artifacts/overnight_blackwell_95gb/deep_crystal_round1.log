@@ -1,0 +1,39 @@
+[DEEP-CRYSTAL START 2026-11-29T22:22:29-03:00] GPU=NVIDIA L4 (22.0 GiB) src=/content/out_overnight/scarfield_v11_2_progressive_crystal.sfield.scar crystal_steps=360 pole_steps=40 out_dir=/content/out_overnight (stage=/content/out_overnight)
+[C0 INITIAL PURE CRYSTAL 2026-11-29T22:22:37-03:00] {'pt_bpb': 4.8488, 'en_bpb': 5.3017, 'mean_bpb': 5.0753, 'pt_miss': 0.0932, 'en_miss': 0.0958} | attach_diff=0.00e+00
+[AUTOTUNE CRYSTAL BSZ=16] OK! peak_vram=6785.0 MiB (limit=18050.5 MiB)
+[ACTIVE ENVELOPE 2026-11-29T22:23:14-03:00] bsz=16 max_seq=320 tiles=16 tokens/step=5120
+  [M3a step   1/360 2026-11-29T22:23:53-03:00] loss_cap=0.6702 lr=3.40e-03 19.43s/step (263 B/s) vram={'allocated_mb': 2462.3, 'reserved_mb': 8208.0, 'max_allocated_mb': 6792.0, 'max_reserved_mb': 8208.0, 'frag_pct': 70.0}
+  [M3a step  16/360 2026-11-29T22:28:39-03:00] loss_cap=0.6133 lr=3.39e-03 17.91s/step (286 B/s) vram={'allocated_mb': 2463.3, 'reserved_mb': 8290.0, 'max_allocated_mb': 6794.0, 'max_reserved_mb': 8290.0, 'frag_pct': 70.29}
+  [M3a step  32/360 2026-11-29T22:33:46-03:00] loss_cap=0.5533 lr=3.35e-03 19.14s/step (268 B/s) vram={'allocated_mb': 2463.6, 'reserved_mb': 8312.0, 'max_allocated_mb': 6794.6, 'max_reserved_mb': 8312.0, 'frag_pct': 70.36}
+[CKPT M3a 45/360 2026-11-29T22:38:17-03:00] {'pt_bpb': 4.3748, 'en_bpb': 4.6208, 'mean_bpb': 4.4978, 'pt_miss': 0.0819, 'en_miss': 0.0689} ★ NEW BEST! | sample=''
+  [M3a step  48/360 2026-11-29T22:39:30-03:00] loss_cap=0.5409 lr=3.28e-03 3.16s/step (1621 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8638.0, 'max_allocated_mb': 6802.9, 'max_reserved_mb': 8638.0, 'frag_pct': 71.37}
+  [M3a step  64/360 2026-11-29T22:44:37-03:00] loss_cap=0.5305 lr=3.19e-03 19.19s/step (267 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8638.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8638.0, 'frag_pct': 71.37}
+  [M3a step  80/360 2026-11-29T22:49:44-03:00] loss_cap=0.3191 lr=3.08e-03 19.20s/step (267 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8698.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8698.0, 'frag_pct': 71.56}
+[CKPT M3a 90/360 2026-11-29T22:53:35-03:00] {'pt_bpb': 4.0309, 'en_bpb': 4.642, 'mean_bpb': 4.3365, 'pt_miss': 0.0621, 'en_miss': 0.0778} ★ NEW BEST! | sample='def amos dostraté dortrado dis a da caméadade dateraise modale'
+  [M3a step  96/360 2026-11-29T22:55:40-03:00] loss_cap=0.2669 lr=2.95e-03 6.83s/step (750 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8700.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8700.0, 'frag_pct': 71.57}
+  [M3a step 112/360 2026-11-29T23:00:47-03:00] loss_cap=0.4572 lr=2.80e-03 19.18s/step (267 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8700.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8700.0, 'frag_pct': 71.57}
+  [M3a step 128/360 2026-11-29T23:05:55-03:00] loss_cap=0.3704 lr=2.63e-03 19.25s/step (266 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8700.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8700.0, 'frag_pct': 71.57}
+[CKPT M3a 135/360 2026-11-29T23:08:47-03:00] {'pt_bpb': 3.9695, 'en_bpb': 4.6642, 'mean_bpb': 4.3169, 'pt_miss': 0.0537, 'en_miss': 0.0838} ★ NEW BEST! | sample='No a * I) estra K9 essa contrator emite baloro minterter cristal'
+  [M3a step 144/360 2026-11-29T23:11:51-03:00] loss_cap=0.3594 lr=2.45e-03 10.51s/step (487 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8700.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8700.0, 'frag_pct': 71.57}
+  [M3a step 160/360 2026-11-29T23:16:59-03:00] loss_cap=0.2552 lr=2.26e-03 19.27s/step (266 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8700.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8700.0, 'frag_pct': 71.57}
+  [M3a step 176/360 2026-11-29T23:22:07-03:00] loss_cap=0.3352 lr=2.07e-03 19.27s/step (266 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8700.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8700.0, 'frag_pct': 71.57}
+[CKPT M3a 180/360 2026-11-29T23:23:48-03:00] {'pt_bpb': 3.9595, 'en_bpb': 4.6188, 'mean_bpb': 4.2892, 'pt_miss': 0.0537, 'en_miss': 0.0838} ★ NEW BEST! | sample='def amostrais emite brilholitolis.'
+  [M3a step 192/360 2026-11-29T23:27:53-03:00] loss_cap=0.3979 lr=1.87e-03 14.36s/step (357 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8700.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8700.0, 'frag_pct': 71.57}
+  [M3a step 208/360 2026-11-29T23:33:02-03:00] loss_cap=0.4100 lr=1.68e-03 19.35s/step (265 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8780.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8780.0, 'frag_pct': 71.83}
+  [M3a step 224/360 2026-11-29T23:38:13-03:00] loss_cap=0.4010 lr=1.50e-03 19.39s/step (264 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8780.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8780.0, 'frag_pct': 71.83}
+[CKPT M3a 225/360 2026-11-29T23:39:06-03:00] {'pt_bpb': 3.872, 'en_bpb': 4.4865, 'mean_bpb': 4.1792, 'pt_miss': 0.0565, 'en_miss': 0.0749} ★ NEW BEST! | sample='def crisinais em conte ballos bailho crestra K9, es calter com b'
+  [M3a step 240/360 2026-11-29T23:44:11-03:00] loss_cap=0.1821 lr=1.32e-03 18.10s/step (283 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8780.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8780.0, 'frag_pct': 71.83}
+  [M3a step 256/360 2026-11-29T23:49:21-03:00] loss_cap=0.3792 lr=1.16e-03 19.36s/step (265 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8800.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8800.0, 'frag_pct': 71.89}
+[CKPT M3a 270/360 2026-11-29T23:54:11-03:00] {'pt_bpb': 3.9012, 'en_bpb': 4.5373, 'mean_bpb': 4.2192, 'pt_miss': 0.0508, 'en_miss': 0.0719}  | sample='def listeris.'
+  [M3a step 272/360 2026-11-29T23:54:58-03:00] loss_cap=0.2019 lr=1.01e-03 1.98s/step (2588 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8800.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8800.0, 'frag_pct': 71.89}
+  [M3a step 288/360 2026-11-30T00:00:08-03:00] loss_cap=0.2497 lr=8.85e-04 19.37s/step (264 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8800.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8800.0, 'frag_pct': 71.89}
+  [M3a step 304/360 2026-11-30T00:05:17-03:00] loss_cap=0.3421 lr=7.81e-04 19.35s/step (265 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8800.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8800.0, 'frag_pct': 71.89}
+[CKPT M3a 315/360 2026-11-30T00:09:29-03:00] {'pt_bpb': 3.9019, 'en_bpb': 4.3836, 'mean_bpb': 4.1428, 'pt_miss': 0.0508, 'en_miss': 0.0659} ★ NEW BEST! | sample='de Oho crise do la lei dispeide lis lineire emite bois em interr'
+  [M3a step 320/360 2026-11-30T00:11:15-03:00] loss_cap=0.4237 lr=7.00e-04 5.63s/step (910 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8800.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8800.0, 'frag_pct': 71.89}
+  [M3a step 336/360 2026-11-30T00:16:24-03:00] loss_cap=0.2921 lr=6.45e-04 19.35s/step (265 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8800.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8800.0, 'frag_pct': 71.89}
+  [M3a step 352/360 2026-11-30T00:21:34-03:00] loss_cap=0.3486 lr=6.16e-04 19.36s/step (265 B/s) vram={'allocated_mb': 2473.4, 'reserved_mb': 8800.0, 'max_allocated_mb': 6804.4, 'max_reserved_mb': 8800.0, 'frag_pct': 71.89}
+[CKPT M3a 360/360 2026-11-30T00:24:36-03:00] {'pt_bpb': 3.7667, 'en_bpb': 4.3648, 'mean_bpb': 4.0657, 'pt_miss': 0.0395, 'en_miss': 0.0719} ★ NEW BEST! | sample='Cannoto K9 em K9, et un el Solis.'
+[M3b DEEP POLE CO-ADAPTATION 2026-11-30T00:34:55-03:00] {'pt_bpb': 3.7315, 'en_bpb': 4.3413, 'mean_bpb': 4.0364, 'pt_miss': 0.0452, 'en_miss': 0.0719} (15.01s/step)
+[SELECTED WINNING DEEP CRYSTAL 2026-11-30T00:35:11-03:00] winner=M3b_deep_poles_40 mean_bpb=4.0364
+
+[DEEP-CRYSTAL COMPLETE 2026-11-30T00:38:56-03:00] winner=M3b_deep_poles_40 PT_BPB=4.0498 (smooth=3.7781) EN_BPB=4.7736 (smooth=4.2884) 3D=0.128908 export_diff=0.00e+00 sfield=30710400B

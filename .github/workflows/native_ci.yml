@@ -1,0 +1,80 @@
+name: Sovereign Native CI (C11 SIMD, Apple Metal Zero-Copy, CUDA sm_80 Syntax)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "native/**"
+      - ".agents/skills/scar-native-engineering/**"
+      - ".github/workflows/native_ci.yml"
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+jobs:
+  macos-native-metal:
+    name: Sovereign Native Full Gate (macOS Apple Silicon + Metal Zero-Copy)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      - name: Run 5-Gate Sovereign Native Verification (ASan+UBSan+Alignment + Metal -O3)
+        shell: zsh -euo pipefail {0}
+        run: |
+          zsh .agents/skills/scar-native-engineering/scripts/verify_native_gates.sh --full
+
+      - name: Verify Zero External Shared Library Dependencies (otool -L)
+        shell: zsh -euo pipefail {0}
+        run: |
+          for bin in native/build/libscar_codec.dylib native/build/libscar_metal_infer.dylib native/build/scar-cli native/build/scar_lean native/build/scar_lean_cpu native/build/scar_lean_metal native/build/scar-physics-bench native/build/scar_expand_isometric; do
+            [[ -f "${bin}" ]] || { echo "[FAIL] Missing expected binary: ${bin}" >&2; exit 1; }
+            echo "=== otool -L ${bin} ==="
+            out="$(otool -L "${bin}")"
+            printf '%s\n' "${out}"
+            if printf '%s\n' "${out}" | tail -n +2 | grep -vE '^\s*(/usr/lib/|/System/Library/|@rpath/libscar_)'; then
+              echo "[FAIL] Unexpected external library dependency in ${bin}" >&2
+              exit 1
+            fi
+          done
+
+  ubuntu-native-c11-cuda-syntax:
+    name: Sovereign Native Full Gate (Ubuntu Linux x86_64 AVX2/FMA + CUDA sm_80 Syntax)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          lfs: false
+
+      - name: Install Clang & Zsh (Zero Python / Zero PyTorch)
+        run: |
+          sudo apt-get update -y
+          sudo apt-get install -y clang make zsh
+
+      - name: Run 5-Gate Sovereign Native Verification (C11/C++20 Headers, 8x CUDA sm_80, ASan+UBSan, -O3)
+        shell: zsh -euo pipefail {0}
+        run: |
+          zsh .agents/skills/scar-native-engineering/scripts/verify_native_gates.sh --full
+
+      - name: Verify Zero External Shared Library Dependencies (ldd)
+        run: |
+          set -euo pipefail
+          for bin in native/build/libscar_codec.so native/build/scar-cli native/build/scar_lean_cpu native/build/scar_lean native/build/scar-physics-bench native/build/scar_expand_isometric; do
+            [[ -f "${bin}" ]] || { echo "[FAIL] Missing expected binary: ${bin}" >&2; exit 1; }
+            echo "=== ldd ${bin} ==="
+            out="$(ldd "${bin}")"
+            printf '%s\n' "${out}"
+            if printf '%s\n' "${out}" | grep -qi 'not found'; then
+              echo "[FAIL] Unresolved shared library in ${bin}" >&2
+              exit 1
+            fi
+            if printf '%s\n' "${out}" | grep -iE '(libtorch|libc10|libpython|libcublas|libcusolver|libcudnn)'; then
+              echo "[FAIL] Forbidden dependency in ${bin}" >&2
+              exit 1
+            fi
+            if printf '%s\n' "${out}" | grep -vE '^\s*(linux-vdso\.so\.1|libscar_codec\.so|libm\.so\.6|libpthread\.so\.0|libc\.so\.6|libgcc_s\.so\.1|(/lib[0-9]*/)?ld-linux-[^[:space:]]+\.so\.[0-9]+)\b'; then
+              echo "[FAIL] Unexpected external shared library dependency in ${bin}" >&2
+              exit 1
+            fi
+          done
