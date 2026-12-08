@@ -308,7 +308,7 @@ static int test_gate2_simd_e8_gemm_and_gather(void) {
     uint64_t g_zmasks[3] = {0xFF00FF00FF00FF00ULL, 0ULL, 0x00000000FFFFFFFFULL};
     int64_t q_idx[2] = {2, 1};
     float g_out[2 * 64];
-    scar_e8_blocks_gather_f32(g_codes, g_scales, g_zmasks, q_idx, 2u, g_out);
+    scar_e8_blocks_gather_bounded_f32(g_codes, g_scales, g_zmasks, 3u, q_idx, 2u, g_out);
     for (int i = 0; i < 32; ++i) {
         CHECK_TRUE(g_out[i] == 0.0f, "Zero-Bleed lower 32-bit mask failed in scar_e8_blocks_gather_f32");
     }
@@ -2298,7 +2298,7 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                     float g_sc[1] = {FLT_MAX};
                     int64_t g_idx[1] = {0};
                     float g_out[64];
-                    scar_e8_blocks_gather_f32(g_codes, g_sc, NULL, g_idx, 1u, g_out);
+                    scar_e8_blocks_gather_bounded_f32(g_codes, g_sc, NULL, 1u, g_idx, 1u, g_out);
                     for (int i = 0; i < 64; ++i) {
                         CHECK_TRUE(scar_isfinite_f32(g_out[i]), "V7-METAL-C99-01 scar_e8_blocks_gather_f32 overflowed on FLT_MAX scale!");
                     }
@@ -6393,23 +6393,6 @@ static int test_gate15_m71_rank_enforcement_and_organ_counts(void) {
 
         /* 15c. Forged ScarGhostArenaHeader fail-closed negative tests (bounds, alignment, overlap, horizon) */
         {
-            typedef struct {
-                uint64_t magic;
-                uint32_t d_cap;
-                uint32_t max_branches;
-                uint32_t horizon_steps;
-                uint32_t pad0;
-                size_t   off_cand_bytes;
-                size_t   off_branch_seq;
-                size_t   off_pref_hw_raw;
-                size_t   off_branch_hw_flow;
-                size_t   off_branch_hw_raw;
-                size_t   off_virt_dk;
-                size_t   off_virt_du;
-                size_t   off_virt_gm;
-                size_t   off_work_f32;
-            } ScarGhostArenaHeaderMirror;
-
             ScarCpuEngine* gj_eng = NULL;
             CHECK_TRUE(scar_cpu_engine_load_mmap(p_m9, NULL, &gj_eng) == 0 && gj_eng != NULL,
                        "Gate 15c: load gj_eng failed");
@@ -6418,7 +6401,7 @@ static int test_gate15_m71_rank_enforcement_and_organ_counts(void) {
             VirtualGhostJumpDelta gj;
             CHECK_TRUE(scar_ghost_jump_init(&gj, 2u, 2u, 64u) == 0, "Gate 15c: ghost_jump_init failed");
 
-            ScarGhostArenaHeaderMirror hdr_orig;
+            ScarGhostArenaHeader hdr_orig;
             memcpy(&hdr_orig, gj.delta_arena, sizeof(hdr_orig));
             CHECK_TRUE(hdr_orig.magic == 0x53434152474A4D50ULL &&
                        hdr_orig.max_branches == 2u && hdr_orig.horizon_steps == 2u &&
@@ -6433,7 +6416,7 @@ static int test_gate15_m71_rank_enforcement_and_organ_counts(void) {
                        "Gate 15c: valid ghost jump baseline failed");
 
             /* Forgery 1: off_cand_bytes = 0 (overlaps header [0, sizeof(Header))) */
-            ScarGhostArenaHeaderMirror h_bad = hdr_orig;
+            ScarGhostArenaHeader h_bad = hdr_orig;
             h_bad.off_cand_bytes = 0u;
             memcpy(gj.delta_arena, &h_bad, sizeof(h_bad));
             CHECK_TRUE(scar_cpu_speculative_ghost_jump(gj_eng, &gj_st, &gj, pref, 4u, 0.25f, best_b, scores) != 0,
@@ -7130,6 +7113,524 @@ static int test_gate16_m72_dry_raw_bypass_and_interop(void) {
     return 0;
 }
 
+static void reseal_sfield_v9_buf(uint8_t* buf, size_t len) {
+    ScarFieldHeaderV9 h;
+    memcpy(&h, buf, sizeof(h));
+    h.payload_crc32 = scar_crc32_compute(buf + 64u, len - 64u, 0u);
+    memcpy(buf, &h, 60u);
+    h.hdr_crc32 = scar_crc32_compute(buf, 60u, 0u);
+    memcpy(buf, &h, 64u);
+}
+
+static int test_gate17_v7_tri_role_audit_regressions(void) {
+    int pid = (int)getpid();
+
+    /* 17a (ADV-01): SC2DSCAR v3 extreme bilateral dynamic range (Matrix A 16x8 & Matrix B 64x64 under max_rel_err=0.05) */
+    for (int use_e8 = 0; use_e8 <= 1; ++use_e8) {
+        /* Matrix A: 16x8 exact rank-1, Row 0 = 3.0e+38f, Rows 1..15 = 1.0e-30f (no exact zeros) */
+        const uint32_t ra = 16u, ca = 8u;
+        float mat_a[16u * 8u], rec_a[16u * 8u];
+        for (uint32_t r = 0u; r < ra; ++r) {
+            for (uint32_t c = 0u; c < ca; ++c) {
+                mat_a[r * ca + c] = (r == 0u) ? 3.0e+38f : 1.0e-30f;
+            }
+        }
+        size_t cap_a = scar_v6_max_encoded_2d_bytes(ra, ca, 4u);
+        uint8_t* buf_a = (uint8_t*)malloc(cap_a);
+        CHECK_TRUE(buf_a != NULL, "Gate 17a: OOM Matrix A");
+        size_t len_a = scar_v6_encode_2d_f32_to_buf(mat_a, ra, ca, use_e8, 4u, 0.05f, buf_a, cap_a);
+        CHECK_TRUE(len_a > 0u, "Gate 17a: ADV-01 Matrix A encode failed");
+        CHECK_TRUE(scar_v6_decode_f32_from_buf(buf_a, len_a, rec_a, (size_t)ra * ca) == (size_t)ra * ca,
+                   "Gate 17a: ADV-01 Matrix A decode failed");
+        for (size_t i = 0u; i < (size_t)ra * ca; ++i) {
+            CHECK_TRUE(scar_isfinite_f32(rec_a[i]) && rec_a[i] != 0.0f,
+                       "Gate 17a: ADV-01 Matrix A weak row annihilated to 0.0f or non-finite!");
+            double rel = fabs((double)mat_a[i] - (double)rec_a[i]) / fabs((double)mat_a[i]);
+            CHECK_TRUE(rel <= 0.05001, "Gate 17a: ADV-01 Matrix A exceeded 5% relative error!");
+        }
+        free(buf_a);
+
+        /* Matrix B: 64x64 block-aligned, Rows 0..31 = 3.4e+38f, Rows 32..63 = [1e-10f, 1e-30f, ...] + +-0.0f */
+        const uint32_t rb = 64u, cb = 64u;
+        float* mat_b = (float*)malloc((size_t)rb * cb * sizeof(float));
+        float* rec_b = (float*)malloc((size_t)rb * cb * sizeof(float));
+        CHECK_TRUE(mat_b && rec_b, "Gate 17a: OOM Matrix B");
+        for (uint32_t r = 0u; r < rb; ++r) {
+            for (uint32_t c = 0u; c < cb; ++c) {
+                if (r < 32u) mat_b[(size_t)r * cb + c] = 3.4e+38f;
+                else         mat_b[(size_t)r * cb + c] = (c == 0u) ? 1.0e-10f : 1.0e-30f;
+            }
+        }
+        mat_b[32u * cb + 5u] =  0.0f;
+        mat_b[33u * cb + 7u] = -0.0f;
+
+        size_t cap_b = scar_v6_max_encoded_2d_bytes(rb, cb, 4u);
+        uint8_t* buf_b = (uint8_t*)malloc(cap_b);
+        CHECK_TRUE(buf_b != NULL, "Gate 17a: OOM buf_b");
+        size_t len_b = scar_v6_encode_2d_f32_to_buf(mat_b, rb, cb, use_e8, 4u, 0.05f, buf_b, cap_b);
+        CHECK_TRUE(len_b > 0u, "Gate 17a: ADV-01 Matrix B encode failed");
+        CHECK_TRUE(scar_v6_decode_f32_from_buf(buf_b, len_b, rec_b, (size_t)rb * cb) == (size_t)rb * cb,
+                   "Gate 17a: ADV-01 Matrix B decode failed");
+        for (size_t i = 0u; i < (size_t)rb * cb; ++i) {
+            if (mat_b[i] == 0.0f) {
+                CHECK_TRUE(scar_f32_to_bits(rec_b[i]) == scar_f32_to_bits(mat_b[i]),
+                           "Gate 17a: ADV-01 Matrix B exact +-0.0f zero-bleed/sign violated!");
+            } else {
+                CHECK_TRUE(scar_isfinite_f32(rec_b[i]) && rec_b[i] != 0.0f,
+                           "Gate 17a: ADV-01 Matrix B 1e-30f sub-floor entry annihilated to 0.0f!");
+                double rel = fabs((double)mat_b[i] - (double)rec_b[i]) / fabs((double)mat_b[i]);
+                CHECK_TRUE(rel <= 0.05001, "Gate 17a: ADV-01 Matrix B exceeded 5% relative error!");
+            }
+        }
+        free(buf_b); free(mat_b); free(rec_b);
+    }
+
+    /* 17b (ADV-03): SCARFDv9 rejects shdr.scar_rank==0, primary op rank==0, 0b11 codes & non-zero tail bits */
+    {
+        char p_v9[512], p_bad[512];
+        (void)scar_fmt_tmp_path(p_v9,  sizeof(p_v9),  "scar_g17_v9_%d.sfield.scar", pid);
+        (void)scar_fmt_tmp_path(p_bad, sizeof(p_bad), "scar_g17_v9_bad_%d.sfield.scar", pid);
+
+        ScarEngineConfig cfg;
+        scar_default_config(&cfg, 64u);
+        cfg.num_cycles = 1u;
+        cfg.scar_rank  = 5u; /* Non-multiple of 4 -> 6 unused upper tail bits in every TB row! */
+        const char* seed17 = "ADV-03 strict SCARFDv9 scar_rank>=1 and 2-bit 0b11/tail-bit validation gate.\n";
+        CHECK_TRUE(scar_build_crystal_model_v9(p_v9, &cfg, (const uint8_t*)seed17, strlen(seed17)) == 0,
+                   "Gate 17b: build rank-5 v9 failed");
+
+        ScarMmapView mv;
+        memset(&mv, 0, sizeof(mv)); mv.fd = -1;
+        CHECK_TRUE(scar_mmap_open(p_v9, 0, &mv) == 0 && mv.byte_len >= 128u, "Gate 17b: mmap v9 failed");
+        size_t fsz = mv.byte_len;
+        uint8_t* orig = (uint8_t*)malloc(fsz);
+        uint8_t* work = (uint8_t*)malloc(fsz);
+        CHECK_TRUE(orig && work, "Gate 17b: OOM v9 copies");
+        memcpy(orig, mv.base_ptr, fsz);
+        scar_mmap_close(&mv);
+
+        CHECK_TRUE(scar_sfield_v9_verify_layout_bytes(orig, fsz, 1) == 0,
+                   "Gate 17b: baseline rank-5 v9 failed verify");
+
+        ScarFieldHeaderV9 hdr;
+        memcpy(&hdr, orig, sizeof(hdr));
+        const uint32_t nd = hdr.num_descriptors;
+
+        /* Forgery 1: shdr.scar_rank == 0 -> -8 and rejected by scar_cpu_engine_load_mmap */
+        memcpy(work, orig, fsz);
+        {
+            ScarFieldHeaderV9 fh = hdr;
+            fh.scar_rank = 0u;
+            memcpy(work, &fh, sizeof(fh));
+            reseal_sfield_v9_buf(work, fsz);
+            CHECK_TRUE(scar_sfield_v9_verify_layout_bytes_ex(work, fsz, 1) == -8 &&
+                       scar_sfield_v9_verify_layout_bytes(work, fsz, 1) != 0,
+                       "Gate 17b: ADV-03 shdr.scar_rank==0 did not fail with -8!");
+            FILE* fp = fopen(p_bad, "wb");
+            CHECK_TRUE(fp && fwrite(work, 1u, fsz, fp) == fsz, "Gate 17b: write bad v9 failed");
+            fclose(fp);
+            ScarCpuEngine* bad_eng = NULL;
+            CHECK_TRUE(scar_cpu_engine_load_mmap(p_bad, NULL, &bad_eng) != 0 && bad_eng == NULL,
+                       "Gate 17b: ADV-03 CPU loader accepted shdr.scar_rank==0!");
+        }
+
+        /* Forgery 2: primary SCAR_LID_FLOW_F_E8(0) rank == 0 -> -9 */
+        memcpy(work, orig, fsz);
+        {
+            int found = 0;
+            for (uint32_t i = 0u; i < nd; ++i) {
+                ScarTensorDescV9 d;
+                memcpy(&d, work + hdr.desc_offset + (size_t)i * sizeof(d), sizeof(d));
+                if (d.layer_id == SCAR_LID_FLOW_F_E8(0)) {
+                    d.rank = 0u;
+                    memcpy(work + hdr.desc_offset + (size_t)i * sizeof(d), &d, sizeof(d));
+                    found = 1;
+                    break;
+                }
+            }
+            CHECK_TRUE(found == 1, "Gate 17b: FLOW_F_E8(0) not found");
+            reseal_sfield_v9_buf(work, fsz);
+            CHECK_TRUE(scar_sfield_v9_verify_layout_bytes_ex(work, fsz, 1) == -9 &&
+                       scar_sfield_v9_verify_layout_bytes(work, fsz, 1) != 0,
+                       "Gate 17b: ADV-03 primary FLOW_F_E8(0).rank==0 not rejected (-9)!");
+        }
+
+        /* Forgery 3: 0b11 forbidden 2-bit code in SCAR_LID_FLOW_F_TA(0) -> -9 */
+        memcpy(work, orig, fsz);
+        {
+            int found = 0;
+            for (uint32_t i = 0u; i < nd; ++i) {
+                ScarTensorDescV9 d;
+                memcpy(&d, work + hdr.desc_offset + (size_t)i * sizeof(d), sizeof(d));
+                if (d.layer_id == SCAR_LID_FLOW_F_TA(0)) {
+                    work[d.byte_offset] |= 0x03u;
+                    d.tensor_crc32 = scar_crc32_compute(work + d.byte_offset, (size_t)d.byte_len, 0u);
+                    memcpy(work + hdr.desc_offset + (size_t)i * sizeof(d), &d, sizeof(d));
+                    found = 1;
+                    break;
+                }
+            }
+            CHECK_TRUE(found == 1, "Gate 17b: FLOW_F_TA(0) not found");
+            reseal_sfield_v9_buf(work, fsz);
+            CHECK_TRUE(scar_sfield_v9_verify_layout_bytes_ex(work, fsz, 1) == -9 &&
+                       scar_sfield_v9_verify_layout_bytes(work, fsz, 1) != 0,
+                       "Gate 17b: ADV-03 0b11 in FLOW_F_TA(0) not rejected (-9)!");
+        }
+
+        /* Forgery 4: non-zero unused tail bits in SCAR_LID_FLOW_F_TB(0) (rank=5 -> byte 1 bits 2..7) -> -9 */
+        memcpy(work, orig, fsz);
+        {
+            int found = 0;
+            for (uint32_t i = 0u; i < nd; ++i) {
+                ScarTensorDescV9 d;
+                memcpy(&d, work + hdr.desc_offset + (size_t)i * sizeof(d), sizeof(d));
+                if (d.layer_id == SCAR_LID_FLOW_F_TB(0)) {
+                    /* row_bytes = (5 + 3) >> 2 = 2; byte 1 has only slot 0 (bits 0..1) valid */
+                    work[d.byte_offset + 1u] |= 0x10u; /* 0b01 in unused slot 2 -> invalid tail! */
+                    d.tensor_crc32 = scar_crc32_compute(work + d.byte_offset, (size_t)d.byte_len, 0u);
+                    memcpy(work + hdr.desc_offset + (size_t)i * sizeof(d), &d, sizeof(d));
+                    found = 1;
+                    break;
+                }
+            }
+            CHECK_TRUE(found == 1, "Gate 17b: FLOW_F_TB(0) not found");
+            reseal_sfield_v9_buf(work, fsz);
+            CHECK_TRUE(scar_sfield_v9_verify_layout_bytes_ex(work, fsz, 1) == -9 &&
+                       scar_sfield_v9_verify_layout_bytes(work, fsz, 1) != 0,
+                       "Gate 17b: ADV-03 non-zero tail bits in FLOW_F_TB(0) not rejected (-9)!");
+        }
+
+        /* Forgery 5: 0b11 forbidden 2-bit code in SCAR_LID_FLOW_F_MOS_U(0) (MOS_2BIT) -> -9 */
+        memcpy(work, orig, fsz);
+        {
+            int found = 0;
+            for (uint32_t i = 0u; i < nd; ++i) {
+                ScarTensorDescV9 d;
+                memcpy(&d, work + hdr.desc_offset + (size_t)i * sizeof(d), sizeof(d));
+                if (d.layer_id == SCAR_LID_FLOW_F_MOS_U(0)) {
+                    work[d.byte_offset] |= 0x03u;
+                    d.tensor_crc32 = scar_crc32_compute(work + d.byte_offset, (size_t)d.byte_len, 0u);
+                    memcpy(work + hdr.desc_offset + (size_t)i * sizeof(d), &d, sizeof(d));
+                    found = 1;
+                    break;
+                }
+            }
+            CHECK_TRUE(found == 1, "Gate 17b: FLOW_F_MOS_U(0) not found");
+            reseal_sfield_v9_buf(work, fsz);
+            CHECK_TRUE(scar_sfield_v9_verify_layout_bytes_ex(work, fsz, 1) == -9 &&
+                       scar_sfield_v9_verify_layout_bytes(work, fsz, 1) != 0,
+                       "Gate 17b: ADV-03 0b11 in FLOW_F_MOS_U(0) not rejected (-9)!");
+        }
+
+        unlink(p_v9);
+        unlink(p_bad);
+        free(orig);
+        free(work);
+    }
+
+    /* 17c (PAIR-01): scar-cli 0-ULP lossless default on --sci2d/--nd, --max-spikes, RAW_BYPASS info & gather */
+    {
+        const char* cli_cands[4] = { "build_san/scar-cli", "build/scar-cli", "./scar-cli", "native/build/scar-cli" };
+        const char* cli_bin = NULL;
+        for (int ci = 0; ci < 4; ++ci) {
+            if (access(cli_cands[ci], X_OK) == 0) { cli_bin = cli_cands[ci]; break; }
+        }
+        CHECK_TRUE(cli_bin != NULL, "Gate 17c: scar-cli binary not found");
+
+        char p_in2d[512], p_in3d[512], p_tiny2[512], p_tiny3[512];
+        char p_s2[512], p_s2cap[512], p_v3[512], p_nd[512], p_t2s[512], p_t3s[512];
+        char p_dec[512], p_blk[512], p_info[512], cmd[2048];
+        (void)scar_fmt_tmp_path(p_in2d,  sizeof(p_in2d),  "scar_g17_in2d_%d.bin", pid);
+        (void)scar_fmt_tmp_path(p_in3d,  sizeof(p_in3d),  "scar_g17_in3d_%d.bin", pid);
+        (void)scar_fmt_tmp_path(p_tiny2, sizeof(p_tiny2), "scar_g17_t2_%d.bin", pid);
+        (void)scar_fmt_tmp_path(p_tiny3, sizeof(p_tiny3), "scar_g17_t3_%d.bin", pid);
+        (void)scar_fmt_tmp_path(p_s2,    sizeof(p_s2),    "scar_g17_s2_%d.scar", pid);
+        (void)scar_fmt_tmp_path(p_s2cap, sizeof(p_s2cap), "scar_g17_s2cap_%d.scar", pid);
+        (void)scar_fmt_tmp_path(p_v3,    sizeof(p_v3),    "scar_g17_v3_%d.scar", pid);
+        (void)scar_fmt_tmp_path(p_nd,    sizeof(p_nd),    "scar_g17_nd_%d.scarnd", pid);
+        (void)scar_fmt_tmp_path(p_t2s,   sizeof(p_t2s),   "scar_g17_t2_%d.scar", pid);
+        (void)scar_fmt_tmp_path(p_t3s,   sizeof(p_t3s),   "scar_g17_t3_%d.scarnd", pid);
+        (void)scar_fmt_tmp_path(p_dec,   sizeof(p_dec),   "scar_g17_dec_%d.bin", pid);
+        (void)scar_fmt_tmp_path(p_blk,   sizeof(p_blk),   "scar_g17_blk_%d.bin", pid);
+        (void)scar_fmt_tmp_path(p_info,  sizeof(p_info),  "scar_g17_info_%d.txt", pid);
+
+        const size_t n2 = 16u * 128u;
+        const size_t n3 = 4u * 16u * 64u;
+        float* f2  = (float*)malloc(n2 * sizeof(float));
+        float* f3  = (float*)malloc(n3 * sizeof(float));
+        float* dec = (float*)malloc(n3 * sizeof(float));
+        CHECK_TRUE(f2 && f3 && dec, "Gate 17c: OOM");
+        for (size_t i = 0u; i < n2; ++i) f2[i] = sinf(0.13f * (float)i) * 4.5f + 0.01f * (float)(i & 15u);
+        f2[3u * 128u + 64u + 11u] = -0.0f;
+        for (size_t i = 0u; i < n3; ++i) f3[i] = cosf(0.07f * (float)i) * 2.25f - 0.1f * sinf(0.31f * (float)i);
+        float t2[8]  = {1.25f, -2.5f, 3.75f, -0.0f, 1e-12f, 1e12f, 0.0f, 42.0f};
+        float t3[16] = {1.f, 2.f, 3.f, 4.f, -5.f, 6.f, -7.f, 8.f, 9.f, -10.f, 11.f, 12.f, 13.f, -14.f, 15.f, 16.f};
+
+        FILE* fp = fopen(p_in2d, "wb");  CHECK_TRUE(fp && fwrite(f2, sizeof(float), n2, fp) == n2, "17c w2"); fclose(fp);
+        fp = fopen(p_in3d, "wb");        CHECK_TRUE(fp && fwrite(f3, sizeof(float), n3, fp) == n3, "17c w3"); fclose(fp);
+        fp = fopen(p_tiny2, "wb");       CHECK_TRUE(fp && fwrite(t2, sizeof(float), 8u, fp) == 8u, "17c wt2"); fclose(fp);
+        fp = fopen(p_tiny3, "wb");       CHECK_TRUE(fp && fwrite(t3, sizeof(float), 16u, fp) == 16u, "17c wt3"); fclose(fp);
+
+        /* 1. --sci2d without tolerance/cap -> 0-ULP exact lossless */
+        snprintf(cmd, sizeof(cmd), "%s compress %s %s --rows 16 --cols 128 --sci2d >/dev/null 2>&1", cli_bin, p_in2d, p_s2);
+        CHECK_TRUE(system(cmd) == 0, "Gate 17c: --sci2d default lossless compress failed");
+        snprintf(cmd, sizeof(cmd), "%s decompress %s %s >/dev/null 2>&1", cli_bin, p_s2, p_dec);
+        CHECK_TRUE(system(cmd) == 0, "Gate 17c: --sci2d lossless decompress failed");
+        fp = fopen(p_dec, "rb");
+        CHECK_TRUE(fp && fread(dec, sizeof(float), n2, fp) == n2 && memcmp(f2, dec, n2 * sizeof(float)) == 0,
+                   "Gate 17c: PAIR-01 --sci2d default was NOT 0-ULP bit-exact lossless!");
+        fclose(fp);
+
+        /* 2. --nd without tolerance/cap -> 0-ULP exact lossless */
+        snprintf(cmd, sizeof(cmd), "%s compress %s %s --nd 4,16,64 >/dev/null 2>&1", cli_bin, p_in3d, p_nd);
+        CHECK_TRUE(system(cmd) == 0, "Gate 17c: --nd default lossless compress failed");
+        snprintf(cmd, sizeof(cmd), "%s decompress %s %s >/dev/null 2>&1", cli_bin, p_nd, p_dec);
+        CHECK_TRUE(system(cmd) == 0, "Gate 17c: --nd lossless decompress failed");
+        fp = fopen(p_dec, "rb");
+        CHECK_TRUE(fp && fread(dec, sizeof(float), n3, fp) == n3 && memcmp(f3, dec, n3 * sizeof(float)) == 0,
+                   "Gate 17c: PAIR-01 --nd default was NOT 0-ULP bit-exact lossless!");
+        fclose(fp);
+
+        /* 3. --max-spikes opt-in lossy works; invalid combinations rejected fail-closed */
+        snprintf(cmd, sizeof(cmd), "%s compress %s %s --rows 16 --cols 128 --sci2d --max-spikes 4 >/dev/null 2>&1", cli_bin, p_in2d, p_s2cap);
+        CHECK_TRUE(system(cmd) == 0, "Gate 17c: --sci2d --max-spikes 4 failed");
+        snprintf(cmd, sizeof(cmd), "%s compress %s %s --max-spikes 4 >/dev/null 2>&1", cli_bin, p_in2d, p_s2cap);
+        CHECK_TRUE(system(cmd) != 0, "Gate 17c: accepted --max-spikes without --sci2d/--nd");
+        snprintf(cmd, sizeof(cmd), "%s compress %s %s --rows 16 --cols 128 --sci2d --zarr --max-spikes 4 >/dev/null 2>&1", cli_bin, p_in2d, p_s2cap);
+        CHECK_TRUE(system(cmd) != 0, "Gate 17c: accepted --max-spikes with --zarr");
+        snprintf(cmd, sizeof(cmd), "%s compress %s %s --rows 16 --cols 128 --sci2d --max-spikes 4 --rel-err 0.05 >/dev/null 2>&1", cli_bin, p_in2d, p_s2cap);
+        CHECK_TRUE(system(cmd) != 0, "Gate 17c: V701-PAIR-01 accepted --max-spikes with --rel-err > 0");
+        snprintf(cmd, sizeof(cmd), "%s compress %s %s --rows 16 --cols 128 --sci2d --max-spikes 4 --abs-tol 0.1 >/dev/null 2>&1", cli_bin, p_in2d, p_s2cap);
+        CHECK_TRUE(system(cmd) != 0, "Gate 17c: V701-PAIR-01 accepted --max-spikes with --abs-tol > 0");
+
+        /* 4. SC2DSCAR v2 RAW_BYPASS and SCARNDv1 RAW_BYPASS reported by `scar-cli info` */
+        snprintf(cmd, sizeof(cmd), "%s compress %s %s --rows 2 --cols 4 --sci2d >%s 2>&1", cli_bin, p_tiny2, p_t2s, p_info);
+        CHECK_TRUE(system(cmd) == 0, "Gate 17c: tiny --sci2d RAW_BYPASS compress failed");
+        {
+            char ibuf[512];
+            memset(ibuf, 0, sizeof(ibuf));
+            fp = fopen(p_info, "rb");
+            size_t nr = (fp != NULL) ? fread(ibuf, 1u, sizeof(ibuf) - 1u, fp) : 0u;
+            if (fp) fclose(fp);
+            CHECK_TRUE(nr > 0u && strstr(ibuf, "RAW_BYPASS") != NULL,
+                       "Gate 17c: PAIR-01 scar-cli info did not report RAW_BYPASS for SC2DSCAR v2!");
+        }
+        snprintf(cmd, sizeof(cmd), "%s compress %s %s --nd 2,2,4 >%s 2>&1", cli_bin, p_tiny3, p_t3s, p_info);
+        CHECK_TRUE(system(cmd) == 0, "Gate 17c: tiny --nd RAW_BYPASS compress failed");
+        {
+            char ibuf[512];
+            memset(ibuf, 0, sizeof(ibuf));
+            fp = fopen(p_info, "rb");
+            size_t nr = (fp != NULL) ? fread(ibuf, 1u, sizeof(ibuf) - 1u, fp) : 0u;
+            if (fp) fclose(fp);
+            CHECK_TRUE(nr > 0u && strstr(ibuf, "RAW_BYPASS") != NULL,
+                       "Gate 17c: PAIR-01 scar-cli info did not report RAW_BYPASS for SCARNDv1!");
+        }
+
+        /* 5. `scar-cli gather` exact O(1) 64-float block round-trip + OOB & v3 fail-closed rejections */
+        snprintf(cmd, sizeof(cmd), "%s gather %s %s --row 3 --col-block 1 >/dev/null 2>&1", cli_bin, p_s2, p_blk);
+        CHECK_TRUE(system(cmd) == 0, "Gate 17c: scar-cli gather failed on SC2DSCAR v2");
+        float blk64[64];
+        fp = fopen(p_blk, "rb");
+        CHECK_TRUE(fp && fread(blk64, sizeof(float), 64u, fp) == 64u &&
+                   memcmp(blk64, f2 + 3u * 128u + 64u, 64u * sizeof(float)) == 0,
+                   "Gate 17c: PAIR-01 scar-cli gather output mismatch!");
+        fclose(fp);
+        snprintf(cmd, sizeof(cmd), "%s gather %s %s --row 99 --col-block 0 >/dev/null 2>&1", cli_bin, p_s2, p_blk);
+        CHECK_TRUE(system(cmd) != 0, "Gate 17c: scar-cli gather accepted OOB --row 99");
+        snprintf(cmd, sizeof(cmd), "%s compress %s %s --rows 16 --cols 128 >/dev/null 2>&1", cli_bin, p_in2d, p_v3);
+        CHECK_TRUE(system(cmd) == 0, "Gate 17c: bare --rows/--cols v3 compress failed");
+        snprintf(cmd, sizeof(cmd), "%s gather %s %s --row 0 --col-block 0 >/dev/null 2>&1", cli_bin, p_v3, p_blk);
+        CHECK_TRUE(system(cmd) != 0, "Gate 17c: scar-cli gather accepted SC2DSCAR v3 container");
+
+        unlink(p_in2d); unlink(p_in3d); unlink(p_tiny2); unlink(p_tiny3);
+        unlink(p_s2); unlink(p_s2cap); unlink(p_v3); unlink(p_nd); unlink(p_t2s); unlink(p_t3s);
+        unlink(p_dec); unlink(p_blk); unlink(p_info);
+        free(f2); free(f3); free(dec);
+    }
+
+    /* 17d (V701-ADV-01): Dead-zone [1/max_rel_err, 1024] elimination in SC2DSCAR v3
+     *     (single-block 1.0f + 2.0e-3f & Matrix B 64x64 variants with 1.0e-13f and 2.0e-13f under max_rel_err=0.05f) */
+    for (int use_e8 = 0; use_e8 <= 1; ++use_e8) {
+        /* 1) Single-block 1x64: col 0 = 1.0f, cols 1..63 = 2.0e-3f (ratio = 500 in [20, 1024]) */
+        float blk_in[64], blk_rec[64];
+        blk_in[0] = 1.0f;
+        for (uint32_t c = 1u; c < 64u; ++c) blk_in[c] = 2.0e-3f;
+        size_t cap1 = scar_v6_max_encoded_2d_bytes(1u, 64u, 4u);
+        uint8_t* buf1 = (uint8_t*)malloc(cap1);
+        CHECK_TRUE(buf1 != NULL, "Gate 17d: OOM buf1");
+        size_t len1 = scar_v6_encode_2d_f32_to_buf(blk_in, 1u, 64u, use_e8, 4u, 0.05f, buf1, cap1);
+        CHECK_TRUE(len1 > 0u && scar_v6_decode_f32_from_buf(buf1, len1, blk_rec, 64u) == 64u,
+                   "Gate 17d: V701-ADV-01 1x64 encode/decode failed");
+        for (uint32_t c = 0u; c < 64u; ++c) {
+            double rel = fabs((double)blk_in[c] - (double)blk_rec[c]) / fabs((double)blk_in[c]);
+            CHECK_TRUE(scar_isfinite_f32(blk_rec[c]) && blk_rec[c] != 0.0f && rel <= 0.05001,
+                       "Gate 17d: V701-ADV-01 1x64 2.0e-3f dead-zone entry violated 5% bound!");
+        }
+        free(buf1);
+
+        /* 2) Matrix B 64x64 variants: cols 1..63 = 1.0e-13f and 2.0e-13f alongside 1.0e-10f & 3.4e+38f */
+        const float kSubVals[2] = { 1.0e-13f, 2.0e-13f };
+        for (int vi = 0; vi < 2; ++vi) {
+            const uint32_t rb = 64u, cb = 64u;
+            float* mb = (float*)malloc((size_t)rb * cb * sizeof(float));
+            float* rb_out = (float*)malloc((size_t)rb * cb * sizeof(float));
+            size_t capb = scar_v6_max_encoded_2d_bytes(rb, cb, 4u);
+            uint8_t* bufb = (uint8_t*)malloc(capb);
+            CHECK_TRUE(mb && rb_out && bufb, "Gate 17d: OOM Matrix B variant");
+            for (uint32_t r = 0u; r < rb; ++r) {
+                for (uint32_t c = 0u; c < cb; ++c) {
+                    mb[(size_t)r * cb + c] = (r < 32u) ? 3.4e+38f : ((c == 0u) ? 1.0e-10f : kSubVals[vi]);
+                }
+            }
+            size_t lenb = scar_v6_encode_2d_f32_to_buf(mb, rb, cb, use_e8, 4u, 0.05f, bufb, capb);
+            CHECK_TRUE(lenb > 0u && scar_v6_decode_f32_from_buf(bufb, lenb, rb_out, (size_t)rb * cb) == (size_t)rb * cb,
+                       "Gate 17d: V701-ADV-01 Matrix B variant encode/decode failed");
+            for (size_t i = 0u; i < (size_t)rb * cb; ++i) {
+                double rel = fabs((double)mb[i] - (double)rb_out[i]) / fabs((double)mb[i]);
+                CHECK_TRUE(scar_isfinite_f32(rb_out[i]) && rb_out[i] != 0.0f && rel <= 0.05001,
+                           "Gate 17d: V701-ADV-01 Matrix B dead-zone entry annihilated or >5%!");
+            }
+            free(bufb); free(mb); free(rb_out);
+        }
+    }
+
+    /* 17e (V701-ADV-02): Compressible 0-ULP lossless preservation of -NaN & qNaN/sNaN payloads
+     *     across .scar v6 1D, SC2DSCAR v3, and SZR6 v1 1D/2D (asserting compressed non-RAW_BYPASS path!) */
+    {
+        const uint32_t R = 16u, C = 64u;
+        const size_t N = (size_t)R * (size_t)C;
+        float* src = (float*)calloc(N, sizeof(float));
+        float* dec = (float*)calloc(N, sizeof(float));
+        CHECK_TRUE(src && dec, "Gate 17e: OOM");
+        const uint32_t kNanBits[5] = {
+            0x7FC00000u, /* canonical +qNaN */
+            0x7FC01234u, /* +qNaN diagnostic payload */
+            0xFFC00000u, /* -qNaN sign=1 */
+            0xFFC05678u, /* -qNaN diagnostic payload */
+            0x7F800001u  /* +sNaN signaling payload */
+        };
+        for (size_t k = 0u; k < 5u; ++k) {
+            memcpy(&src[7u + k * 13u], &kNanBits[k], sizeof(uint32_t));
+        }
+        src[100u] = -0.0f;
+        src[101u] = INFINITY;
+        src[102u] = -INFINITY;
+
+        /* 1D .scar v6 (compressed, non-RAW_BYPASS) */
+        size_t cap1 = scar_v6_max_encoded_bytes(N);
+        uint8_t* b1 = (uint8_t*)malloc(cap1);
+        CHECK_TRUE(b1 != NULL, "Gate 17e: OOM b1");
+        size_t l1 = scar_v6_encode_f32_to_buf(src, N, 1, 0.0f, b1, cap1);
+        ScarContainerHeaderV6 h1;
+        memcpy(&h1, b1, sizeof(h1));
+        CHECK_TRUE(l1 > 0u && (h1.flags & SCAR_V6_FLAG_RAW_BYPASS) == 0u &&
+                   scar_v6_decode_f32_from_buf(b1, l1, dec, N) == N &&
+                   memcmp(src, dec, N * sizeof(float)) == 0,
+                   "Gate 17e: V701-ADV-02 1D .scar v6 destroyed -NaN/qNaN/sNaN payload in compressed lossless mode!");
+        free(b1);
+
+        /* 2D SC2DSCAR v3 (compressed, non-RAW_BYPASS) */
+        size_t cap2 = scar_v6_max_encoded_2d_bytes(R, C, 4u);
+        uint8_t* b2 = (uint8_t*)malloc(cap2);
+        CHECK_TRUE(b2 != NULL, "Gate 17e: OOM b2");
+        size_t l2 = scar_v6_encode_2d_f32_to_buf(src, R, C, 1, 4u, 0.0f, b2, cap2);
+        ScarContainerHeaderV6 h2;
+        memcpy(&h2, b2, sizeof(h2));
+        CHECK_TRUE(l2 > 0u && (h2.flags & SCAR_V6_FLAG_RAW_BYPASS) == 0u &&
+                   scar_v6_decode_f32_from_buf(b2, l2, dec, N) == N &&
+                   memcmp(src, dec, N * sizeof(float)) == 0,
+                   "Gate 17e: V701-ADV-02 SC2DSCAR v3 destroyed -NaN/qNaN/sNaN payload in compressed lossless mode!");
+        free(b2);
+
+        /* SZR6 v1 1D & 2D (compressed, non-RAW_CHUNK) */
+        size_t zcap1 = scar_zarr3_encode_f32(src, N, 1, 0.0f, NULL, 0u);
+        uint8_t* zb1 = (uint8_t*)malloc(zcap1);
+        size_t zcap2 = scar_zarr3_encode_2d_f32(src, R, C, 1, 4u, 0.0f, NULL, 0u);
+        uint8_t* zb2 = (uint8_t*)malloc(zcap2);
+        CHECK_TRUE(zb1 && zb2, "Gate 17e: OOM zb");
+        size_t zl1 = scar_zarr3_encode_f32(src, N, 1, 0.0f, zb1, zcap1);
+        uint32_t zf1 = 0u;
+        memcpy(&zf1, zb1 + 24u, sizeof(uint32_t));
+        CHECK_TRUE(zl1 > 32u && (zf1 & 0x02u) == 0u &&
+                   scar_zarr3_decode_f32(zb1, zl1, dec, N) == N &&
+                   memcmp(src, dec, N * sizeof(float)) == 0,
+                   "Gate 17e: V701-ADV-02 SZR6 v1 1D destroyed -NaN/qNaN/sNaN payload!");
+        size_t zl2 = scar_zarr3_encode_2d_f32(src, R, C, 1, 4u, 0.0f, zb2, zcap2);
+        uint32_t zf2 = 0u;
+        memcpy(&zf2, zb2 + 32u, sizeof(uint32_t));
+        CHECK_TRUE(zl2 > 40u && (zf2 & 0x02u) == 0u &&
+                   scar_zarr3_decode_f32(zb2, zl2, dec, N) == N &&
+                   memcmp(src, dec, N * sizeof(float)) == 0,
+                   "Gate 17e: V701-ADV-02 SZR6 v1 2D destroyed -NaN/qNaN/sNaN payload!");
+        free(zb1); free(zb2); free(src); free(dec);
+    }
+
+    /* 17f (V701-ADV-03 & V701-PAIR-01): Strict monotonicity at e_exp==130 & scar_mmap_open(NULL) fd==-1 */
+    {
+        const double kVals[4] = {
+            ldexp(1.9985, 130),
+            ldexp(1.9999, 130),
+            ldexp(1.0,    131),
+            ldexp(1.5,    135)
+        };
+        double prev_scale = 0.0;
+        for (int i = 0; i < 4; ++i) {
+            uint16_t mf = 0u;
+            int16_t  ex = 0;
+            float    mq = 0.0f;
+            scar_equilibrate_amax_2e_f64_f16(kVals[i], &mf, &ex, &mq);
+            double sc = ldexp((double)mq, (int)ex);
+            CHECK_TRUE(mf >= 0x3C00u && mf <= 0x3FFFu && ex <= 130 && sc >= prev_scale,
+                       "Gate 17f: V701-ADV-03 non-monotonic step drop at e_exp==130!");
+            prev_scale = sc;
+        }
+        ScarMmapView mv_null;
+        mv_null.fd = 42;
+        mv_null.byte_len = 999u;
+        CHECK_TRUE(scar_mmap_open(NULL, 0, &mv_null) != 0 && mv_null.fd == -1 && mv_null.byte_len == 0u,
+                   "Gate 17f: V701-PAIR-01 scar_mmap_open(NULL) did not initialize out_view->fd = -1!");
+
+        /* CHG-V701-01: 17-hop dangling symlink chain & self-loop symlink must both alias fail-closed (1) */
+        {
+            char p_tgt[512], p_links[17][512], p_loop[512], p_loop_dot[560];
+            (void)scar_fmt_tmp_path(p_tgt, sizeof(p_tgt), "scar_g17f_tgt_%d.sfield.scar", pid);
+            (void)scar_fmt_tmp_path(p_loop, sizeof(p_loop), "scar_g17f_loop_%d.lnk", pid);
+            unlink(p_tgt);
+            unlink(p_loop);
+            for (int k = 0; k < 17; ++k) {
+                (void)scar_fmt_tmp_path(p_links[k], sizeof(p_links[k]), "scar_g17f_hop%d_%d.lnk", k, pid);
+                unlink(p_links[k]);
+            }
+            int sym_ok = (symlink(p_tgt, p_links[0]) == 0);
+            for (int k = 1; sym_ok && k < 17; ++k) {
+                sym_ok = (symlink(p_links[k - 1], p_links[k]) == 0);
+            }
+            int loop_ok = (symlink(p_loop, p_loop) == 0);
+            const char* slash = strrchr(p_loop, '/');
+            int dot_ok = 0;
+            if (slash != NULL) {
+                int dn = snprintf(p_loop_dot, sizeof(p_loop_dot), "%.*s/./%s",
+                                  (int)(slash - p_loop), p_loop, slash + 1);
+                dot_ok = (dn > 0 && (size_t)dn < sizeof(p_loop_dot));
+            }
+            CHECK_TRUE(sym_ok && scar_paths_may_alias(p_tgt, p_links[16]) == 1,
+                       "Gate 17f: CHG-V701-01 17-hop dangling symlink chain failed open!");
+            CHECK_TRUE(loop_ok && dot_ok && scar_paths_may_alias(p_loop, p_loop_dot) == 1,
+                       "Gate 17f: CHG-V701-01 symlink loop failed open!");
+            /* Non-aliasing distinct non-existent paths still return 0 */
+            CHECK_TRUE(scar_paths_may_alias(p_tgt, "/tmp/scar_g17f_distinct_nonexistent_xyz.scar") == 0,
+                       "Gate 17f: distinct non-existent paths falsely reported as aliasing!");
+            for (int k = 0; k < 17; ++k) unlink(p_links[k]);
+            unlink(p_loop);
+            unlink(p_tgt);
+        }
+    }
+
+    printf("[PASS] Gate 17: v7.0.1 Deep Tri-Role Audit Regressions (ADV-01/V701-ADV-01..03, ADV-03, PAIR-01/V701-PAIR-01)\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -7148,6 +7649,7 @@ int main(void) {
     if (test_gate14_stage_a3_sc2dscar_v3_and_unified_codec() != 0) return 1;
     if (test_gate15_m71_rank_enforcement_and_organ_counts() != 0) return 1;
     if (test_gate16_m72_dry_raw_bypass_and_interop() != 0) return 1;
-    printf("=== ALL 16 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate17_v7_tri_role_audit_regressions() != 0) return 1;
+    printf("=== ALL 17 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

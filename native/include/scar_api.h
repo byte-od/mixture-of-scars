@@ -133,6 +133,9 @@ void scar_simd_e8_ternary_gemm_f32(
     int N, int O, int I, int r_s
 );
 
+#if defined(__GNUC__) || defined(__clang__)
+__attribute__((deprecated("Use scar_e8_blocks_gather_bounded_f32")))
+#endif
 void scar_e8_blocks_gather_f32(
     const uint8_t* codes_u8,
     const float* block_scales,
@@ -513,6 +516,7 @@ void scar_metal_engine_free(ScarMetalEngine* eng);
 size_t scar_metal_allocated_bytes(const ScarMetalEngine* eng);
 int  scar_metal_is_zero_copy_verified(const ScarMetalEngine* eng);
 
+int  scar_metal_is_available(void);
 int  scar_metal_bus_state_init(const ScarMetalEngine* eng, uint32_t batch_size, ScarBusStateO1* out_st);
 void scar_metal_bus_state_free(ScarBusStateO1* st);
 

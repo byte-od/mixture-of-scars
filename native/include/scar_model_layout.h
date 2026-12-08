@@ -80,6 +80,13 @@ extern "C" {
 #define SCAR_LID_MIX_F_TA(m)        (SCAR_CYCLE_BASE(m) + 24u)  /* 2-bit [r_s, (d_world + d_bus)/4] */
 #define SCAR_LID_MIX_F_TB(m)        (SCAR_CYCLE_BASE(m) + 25u)  /* 2-bit [d_form, (r_s + 3)/4] */
 
+/* ADV-03 single-source predicate: returns 1 for primary required E8 operators (BUS_QKV_E8,
+ * FLOW_F_E8(m), FLOW_W_E8(m)) that MUST carry scar_rank >= 1 on disk (AGENTS.md §4.1). */
+SCAR_HD int scar_sfield_v9_is_primary_e8_lid(uint16_t lid) {
+    return (lid == (uint16_t)SCAR_LID_BUS_QKV_E8) ||
+           (lid >= 300u && (((lid - 300u) & 31u) == 0u || ((lid - 300u) & 31u) == 10u));
+}
+
 /* ============================================================================
  * 2. Exact 2-Bit Ternary Packing (4 weights per uint8_t: 00=0, 01=+1, 10=-1)
  * ============================================================================ */

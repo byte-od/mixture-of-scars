@@ -28,6 +28,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <unistd.h>
 
 /* ============================================================================
  * 1. Timing, Strict CLI & Metric Helpers
@@ -384,7 +385,7 @@ static int audit_2d_field(
         if (dec != numel) { free(blob); free(rec); return -1; }
 
         /* Measure true C11/SIMD O(1) mmap random block read latency (fail-closed) */
-        if (scar_fmt_tmp_path(tmp_path, sizeof(tmp_path), "scar_phys_%s_%d.scar", tag, m) != 0 ||
+        if (scar_fmt_tmp_path(tmp_path, sizeof(tmp_path), "scar_phys_%s_%d_%lu.scar", tag, m, (unsigned long)getpid()) != 0 ||
             scar_sci2d_write_file(tmp_path, data, rows, cols, &cfg) != 0) {
             free(blob);
             free(rec);
@@ -1474,7 +1475,9 @@ int main(int argc, char** argv) {
     ScarSci2DConfig cfg;
     scar_sci2d_default_config(&cfg, codec_mode);
     char tmp_p[512];
-    if (scar_make_tmp_path(tmp_p, sizeof(tmp_p), "scar_gather_bench.scar") != 0 ||
+    char tmp_name[128];
+    snprintf(tmp_name, sizeof(tmp_name), "scar_gather_bench_%lu.scar", (unsigned long)getpid());
+    if (scar_make_tmp_path(tmp_p, sizeof(tmp_p), tmp_name) != 0 ||
         scar_sci2d_write_file(tmp_p, field, rows, cols, &cfg) != 0) {
         fprintf(stderr, "[FAIL] gather-bench write\n");
         free(field);

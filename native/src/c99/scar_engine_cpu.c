@@ -2375,22 +2375,11 @@ int scar_cpu_point_flow_3d_infer(
  *    Zero ScarBusStateO1 Clone, Zero ScarBusStateO1 Mutation, Zero Hot Malloc)
  * ============================================================================ */
 
-typedef struct {
-    uint64_t magic;
-    uint32_t d_cap;
-    uint32_t max_branches;
-    uint32_t horizon_steps;
-    uint32_t pad0;
-    size_t   off_cand_bytes;
-    size_t   off_branch_seq;
-    size_t   off_pref_hw_raw;
-    size_t   off_branch_hw_flow;
-    size_t   off_branch_hw_raw;
-    size_t   off_virt_dk;
-    size_t   off_virt_du;
-    size_t   off_virt_gm;
-    size_t   off_work_f32;
-} ScarGhostArenaHeader;
+/* ============================================================================
+ * 10. Speculative Lookahead: VirtualGhostJumpDelta (S1 Frontier Scouts)
+ *     Uses canonical ScarGhostArenaHeader & scar_ghost_arena_verify_header
+ *     from scar_operator_core.h (Zero ScarBusStateO1 Clone/Mutation/Hot Malloc).
+ * ============================================================================ */
 
 int scar_ghost_jump_init(
     VirtualGhostJumpDelta* gj,
@@ -2917,19 +2906,12 @@ int scar_cpu_speculative_ghost_jump(
     float* out_branch_scores        /* [gj->max_branches] */
 ) {
     if (scar_cpu_validate_bus_state(eng, state, 0u) != 0 || gj == NULL || gj->delta_arena == NULL ||
-        ((uintptr_t)gj->delta_arena & 7u) != 0u || gj->byte_footprint < sizeof(ScarGhostArenaHeader) ||
         gj->max_branches == 0u || gj->horizon_steps == 0u ||
         out_best_branch_bytes == NULL || out_branch_scores == NULL ||
         (prefix_len > 0u && prefix_bytes == NULL)) {
         return -1;
     }
 
-    ScarGhostArenaHeader hdr;
-    memcpy(&hdr, gj->delta_arena, sizeof(hdr));
-    if (hdr.magic != 0x53434152474A4D50ULL) {
-        return -1;
-    }
-    const uint32_t d_cap = hdr.d_cap;
     const uint32_t V     = eng->cfg.vocab_size;
     const uint32_t df    = eng->cfg.d_form;
     const uint32_t dw    = eng->cfg.d_world;
@@ -2938,58 +2920,26 @@ int scar_cpu_speculative_ghost_jump(
     const uint32_t G     = eng->cfg.num_subspaces;
     const uint32_t K     = gj->max_branches;
     const uint32_t H     = gj->horizon_steps;
-    if (hdr.max_branches == 0u || hdr.max_branches > 64u ||
-        hdr.horizon_steps == 0u || hdr.horizon_steps > 32u ||
-        d_cap < 64u || d_cap > 4096u ||
-        gj->d_world != dw || K > hdr.max_branches || H > hdr.horizon_steps ||
-        df > d_cap || dw > d_cap || db > d_cap || dk > d_cap || G > d_cap ||
+    uint32_t min_d_cap   = 64u;
+    if (df > min_d_cap) min_d_cap = df;
+    if (dw > min_d_cap) min_d_cap = dw;
+    if (db > min_d_cap) min_d_cap = db;
+    if (dk > min_d_cap) min_d_cap = dk;
+    if (G  > min_d_cap) min_d_cap = G;
+
+    /* Single-source Law-1 validation of ScarGhostArenaHeader + all 9 slabs (10 spans, incl. off_work_f32) */
+    ScarGhostArenaHeader hdr;
+    if (scar_ghost_arena_verify_header(gj->delta_arena, gj->byte_footprint, K, H, min_d_cap, &hdr) != 0) {
+        return -1;
+    }
+    const uint32_t d_cap = hdr.d_cap;
+    if (d_cap > 4096u ||
+        gj->d_world != dw ||
         eng->bus_qkv.cols > 2u * d_cap || eng->bus_qkv.rows > 4u * d_cap ||
         (eng->cfg.num_cycles > 0u &&
          (eng->cycles[0].flow_f.cols > 3u * d_cap || eng->cycles[0].flow_w.cols > 3u * d_cap)) ||
         V == 0u || V > 65535u) {
         return -1;
-    }
-
-    /* Fail-closed Law-1 validation of all 9 ghost-jump arena slabs (alignment, overflow-free bounds, disjointness) */
-    {
-        const uint64_t fp_bytes = (uint64_t)gj->byte_footprint;
-        const uint64_t hdr_sz   = (uint64_t)sizeof(ScarGhostArenaHeader);
-        const uint64_t hb_u64   = (uint64_t)hdr.max_branches;
-        const uint64_t hh_u64   = (uint64_t)hdr.horizon_steps;
-        const uint64_t dc_u64   = (uint64_t)d_cap;
-        const uint64_t work_floats = 72ULL * dc_u64 + 16384ULL;
-        const struct {
-            uint64_t off;
-            uint64_t nb;
-            uint64_t align_mask;
-        } slabs[9] = {
-            { (uint64_t)hdr.off_cand_bytes,     hb_u64 * (uint64_t)sizeof(uint8_t),                 0ULL },
-            { (uint64_t)hdr.off_branch_seq,     hb_u64 * hh_u64 * (uint64_t)sizeof(uint8_t),        0ULL },
-            { (uint64_t)hdr.off_pref_hw_raw,    16ULL * dc_u64 * (uint64_t)sizeof(float),           3ULL },
-            { (uint64_t)hdr.off_branch_hw_flow, hb_u64 * hh_u64 * dc_u64 * (uint64_t)sizeof(float), 3ULL },
-            { (uint64_t)hdr.off_branch_hw_raw,  hb_u64 * hh_u64 * dc_u64 * (uint64_t)sizeof(float), 3ULL },
-            { (uint64_t)hdr.off_virt_dk,        (hh_u64 + 2ULL) * dc_u64 * (uint64_t)sizeof(float), 3ULL },
-            { (uint64_t)hdr.off_virt_du,        (hh_u64 + 2ULL) * dc_u64 * (uint64_t)sizeof(float), 3ULL },
-            { (uint64_t)hdr.off_virt_gm,        (hh_u64 + 2ULL) * dc_u64 * (uint64_t)sizeof(float), 3ULL },
-            { (uint64_t)hdr.off_work_f32,       work_floats * (uint64_t)sizeof(float),              3ULL }
-        };
-        ScarSpan64 spans[10];
-        spans[0].lo = 0ULL;
-        spans[0].hi = hdr_sz;
-        for (int si = 0; si < 9; ++si) {
-            if (slabs[si].off < hdr_sz ||
-                (slabs[si].off & slabs[si].align_mask) != 0ULL ||
-                slabs[si].nb == 0ULL ||
-                slabs[si].off > fp_bytes ||
-                slabs[si].nb > fp_bytes - slabs[si].off) {
-                return -1;
-            }
-            spans[si + 1].lo = slabs[si].off;
-            spans[si + 1].hi = slabs[si].off + slabs[si].nb;
-        }
-        if (!scar_spans64_verify_disjoint(spans, 10u)) {
-            return -1;
-        }
     }
 
     uint8_t* base = (uint8_t*)gj->delta_arena;

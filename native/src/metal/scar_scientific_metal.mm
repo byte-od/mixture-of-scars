@@ -22,6 +22,7 @@
 
 #include "scar_scientific_codec.h"
 #include "scar_codec_internal.h"
+#include "scar_metal_loader.h"
 
 #include <limits.h>
 #include <math.h>
@@ -85,144 +86,18 @@ static inline uint32_t bv6_u8_offset_or(
     return fallback_off;
 }
 
-/* Single-source-of-truth Metal library loader (mirrors scar_metal_infer.mm):
- *   1. Precompiled AOT scar.metallib exporting both scientific kernels
- *   2. Disk read of scar_infer_shaders.metal with inlined scar_math_2e_core.inc
- *      compiled under MTLMathModeSafe / fastMathEnabled = NO */
+/* Single-source Metal AOT/JIT loader shared via scar_metal_loader.h (PAIR-03) */
 static id<MTLLibrary> scar_metal_load_shared_library(id<MTLDevice> device) {
-    if (!device) return nil;
-    NSError* err = nil;
-    NSFileManager* fm = [NSFileManager defaultManager];
-
-    Dl_info dl_info;
-    NSString* dylib_dir = nil;
-    if (dladdr((const void*)&scar_metal_load_shared_library, &dl_info) != 0 && dl_info.dli_fname != nullptr) {
-        NSString* dylib_path = [NSString stringWithUTF8String:dl_info.dli_fname];
-        dylib_dir = [dylib_path stringByDeletingLastPathComponent];
-    }
-
-    const char* force_jit_env = getenv("SCAR_METAL_FORCE_JIT");
-    const char* force_emb_env = getenv("SCAR_METAL_FORCE_EMBEDDED");
-    const bool force_source_jit =
-        (force_jit_env != nullptr && force_jit_env[0] == '1') ||
-        (force_emb_env != nullptr && force_emb_env[0] == '1');
-
-    if (!force_source_jit) {
-        NSMutableArray<NSString*>* candidate_metallibs = [NSMutableArray array];
-        const char* env_lib = getenv("SCAR_METALLIB_PATH");
-        if (env_lib && env_lib[0] != '\0') {
-            [candidate_metallibs addObject:[NSString stringWithUTF8String:env_lib]];
-        }
-        if (dylib_dir != nil) {
-            [candidate_metallibs addObject:[dylib_dir stringByAppendingPathComponent:@"scar.metallib"]];
-        }
-        [candidate_metallibs addObject:@"scar.metallib"];
-        [candidate_metallibs addObject:@"build/scar.metallib"];
-        [candidate_metallibs addObject:@"native/build/scar.metallib"];
-
-        for (NSString* p in candidate_metallibs) {
-            if ([fm fileExistsAtPath:p]) {
-                err = nil;
-                id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:p] error:&err];
-                if (lib != nil) {
-                    id<MTLFunction> fn_g = [lib newFunctionWithName:@"scar_metal_sci2d_gather_kernel"];
-                    id<MTLFunction> fn_p = [lib newFunctionWithName:@"scar_metal_oblique_proj_apply_kernel"];
-                    if (fn_g != nil && fn_p != nil) {
-                        return lib;
-                    }
-                }
-            }
-        }
-    }
-
-    NSMutableArray<NSString*>* shader_paths = [NSMutableArray array];
-    const char* env_src = getenv("SCAR_METAL_SHADER_PATH");
-    if (env_src && env_src[0] != '\0') {
-        [shader_paths addObject:[NSString stringWithUTF8String:env_src]];
-    }
-    if (dylib_dir != nil) {
-        [shader_paths addObject:[dylib_dir stringByAppendingPathComponent:@"../src/metal/scar_infer_shaders.metal"]];
-        [shader_paths addObject:[dylib_dir stringByAppendingPathComponent:@"scar_infer_shaders.metal"]];
-    }
-    {
-        NSString* file_macro = [NSString stringWithUTF8String:__FILE__];
-        NSString* src_dir = [file_macro stringByDeletingLastPathComponent];
-        if (src_dir != nil && [src_dir length] > 0) {
-            [shader_paths addObject:[src_dir stringByAppendingPathComponent:@"scar_infer_shaders.metal"]];
-        }
-    }
-    [shader_paths addObject:@"src/metal/scar_infer_shaders.metal"];
-    [shader_paths addObject:@"native/src/metal/scar_infer_shaders.metal"];
-
-    NSString* msl_source = nil;
-    NSString* loaded_shader_path = nil;
-    for (NSString* sp in shader_paths) {
-        if ([fm fileExistsAtPath:sp]) {
-            msl_source = [NSString stringWithContentsOfFile:sp encoding:NSUTF8StringEncoding error:nil];
-            if (msl_source != nil && [msl_source length] > 0) {
-                loaded_shader_path = sp;
-                break;
-            }
-        }
-    }
-    if (msl_source == nil || [msl_source length] == 0) {
-        return nil;
-    }
-
-    NSRange inc_range = [msl_source rangeOfString:@"#include \"scar_math_2e_core.inc\""];
-    if (inc_range.location != NSNotFound) {
-        NSMutableArray<NSString*>* inc_paths = [NSMutableArray array];
-        if (loaded_shader_path != nil) {
-            NSString* sh_dir = [loaded_shader_path stringByDeletingLastPathComponent];
-            if (sh_dir != nil && [sh_dir length] > 0) {
-                [inc_paths addObject:[sh_dir stringByAppendingPathComponent:@"../../include/scar_math_2e_core.inc"]];
-                [inc_paths addObject:[sh_dir stringByAppendingPathComponent:@"scar_math_2e_core.inc"]];
-            }
-        }
-        if (dylib_dir != nil) {
-            [inc_paths addObject:[dylib_dir stringByAppendingPathComponent:@"../include/scar_math_2e_core.inc"]];
-            [inc_paths addObject:[dylib_dir stringByAppendingPathComponent:@"scar_math_2e_core.inc"]];
-        }
-        {
-            NSString* file_macro = [NSString stringWithUTF8String:__FILE__];
-            NSString* src_dir = [file_macro stringByDeletingLastPathComponent];
-            if (src_dir != nil && [src_dir length] > 0) {
-                [inc_paths addObject:[src_dir stringByAppendingPathComponent:@"../../include/scar_math_2e_core.inc"]];
-            }
-        }
-        [inc_paths addObject:@"include/scar_math_2e_core.inc"];
-        [inc_paths addObject:@"native/include/scar_math_2e_core.inc"];
-
-        NSString* inc_source = nil;
-        for (NSString* ip in inc_paths) {
-            if ([fm fileExistsAtPath:ip]) {
-                inc_source = [NSString stringWithContentsOfFile:ip encoding:NSUTF8StringEncoding error:nil];
-                if (inc_source != nil && [inc_source length] > 0) {
-                    break;
-                }
-            }
-        }
-        if (inc_source == nil || [inc_source length] == 0) {
-            return nil;
-        }
-        msl_source = [msl_source stringByReplacingCharactersInRange:inc_range withString:inc_source];
-    }
-
-    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-#if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
-    if (@available(macOS 15.0, *)) {
-        opts.mathMode = MTLMathModeSafe;
-    } else
-#endif
-    {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        opts.fastMathEnabled = NO;
-#pragma clang diagnostic pop
-    }
-
-    err = nil;
-    return [device newLibraryWithSource:msl_source options:opts error:&err];
+    NSArray<NSString*>* req = @[
+        @"scar_metal_sci2d_gather_kernel",
+        @"scar_metal_oblique_proj_apply_kernel"
+    ];
+    return scar_metal_load_library_common(
+        device,
+        (const void*)&scar_metal_load_shared_library,
+        "ScarSciMetal",
+        req
+    );
 }
 
 struct MetalSciContext {
@@ -548,4 +423,13 @@ extern "C" int scar_metal_oblique_proj_apply_zerocopy(
         }
     }
     return 0;
+}
+
+extern "C" int scar_metal_is_available(void) {
+    @autoreleasepool {
+        id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+        if (dev == nil) return 0;
+        id<MTLCommandQueue> q = [dev newCommandQueue];
+        return (q != nil) ? 1 : 0;
+    }
 }

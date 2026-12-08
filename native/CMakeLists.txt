@@ -1,5 +1,5 @@
 cmake_minimum_required(VERSION 3.20)
-project(scar_native_titan VERSION 7.0.0 LANGUAGES C CXX)
+project(scar_native_titan VERSION 7.0.1 LANGUAGES C CXX)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 20)
@@ -56,8 +56,9 @@ target_compile_options(scar_lean_cpu PRIVATE ${SCAR_SIMD_FLAGS})
 target_link_libraries(scar_lean_cpu PRIVATE scar_codec m)
 if(NOT SCAR_ENABLE_CUDA AND NOT (APPLE AND SCAR_ENABLE_METAL))
     add_custom_command(TARGET scar_lean_cpu POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:scar_lean_cpu> ${CMAKE_CURRENT_BINARY_DIR}/scar_lean
-        COMMENT "Copying scar_lean_cpu -> scar_lean"
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:scar_lean_cpu> ${CMAKE_CURRENT_BINARY_DIR}/scar_lean.tmp
+        COMMAND ${CMAKE_COMMAND} -E rename ${CMAKE_CURRENT_BINARY_DIR}/scar_lean.tmp ${CMAKE_CURRENT_BINARY_DIR}/scar_lean
+        COMMENT "Atomically installing scar_lean_cpu -> scar_lean"
     )
 endif()
 
@@ -137,8 +138,9 @@ if(APPLE AND SCAR_ENABLE_METAL)
     target_link_libraries(scar_lean_metal PRIVATE scar_metal_infer scar_codec "-framework Metal" "-framework Foundation" m)
     if(NOT SCAR_ENABLE_CUDA)
         add_custom_command(TARGET scar_lean_metal POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:scar_lean_metal> ${CMAKE_CURRENT_BINARY_DIR}/scar_lean
-            COMMENT "Copying scar_lean_metal -> scar_lean"
+            COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:scar_lean_metal> ${CMAKE_CURRENT_BINARY_DIR}/scar_lean.tmp
+            COMMAND ${CMAKE_COMMAND} -E rename ${CMAKE_CURRENT_BINARY_DIR}/scar_lean.tmp ${CMAKE_CURRENT_BINARY_DIR}/scar_lean
+            COMMENT "Atomically installing scar_lean_metal -> scar_lean"
         )
     endif()
 endif()
@@ -203,8 +205,9 @@ if(SCAR_ENABLE_CUDA)
     target_compile_definitions(scar_lean_cuda PRIVATE SCAR_HAS_CUDA=1)
     target_link_libraries(scar_lean_cuda PRIVATE scar_titan_cuda scar_codec m)
     add_custom_command(TARGET scar_lean_cuda POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:scar_lean_cuda> ${CMAKE_CURRENT_BINARY_DIR}/scar_lean
-        COMMENT "Copying scar_lean_cuda -> scar_lean"
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:scar_lean_cuda> ${CMAKE_CURRENT_BINARY_DIR}/scar_lean.tmp
+        COMMAND ${CMAKE_COMMAND} -E rename ${CMAKE_CURRENT_BINARY_DIR}/scar_lean.tmp ${CMAKE_CURRENT_BINARY_DIR}/scar_lean
+        COMMENT "Atomically installing scar_lean_cuda -> scar_lean"
     )
 
     add_executable(test_titan_cuda tests/test_titan_cuda.cu)

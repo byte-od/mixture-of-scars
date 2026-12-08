@@ -25,6 +25,14 @@ jobs:
         run: |
           zsh .agents/skills/scar-native-engineering/scripts/verify_native_gates.sh --full
 
+      - name: Out-of-Source CMake Smoke Build (macOS CMakeLists.txt Parity Check)
+        shell: zsh -euo pipefail {0}
+        run: |
+          cmake -S native -B native/build_cmake -DCMAKE_BUILD_TYPE=Release
+          cmake --build native/build_cmake -j
+          ./native/build_cmake/scar-cli --help >/dev/null
+          rm -rf native/build_cmake
+
       - name: Verify Zero External Shared Library Dependencies (otool -L)
         shell: zsh -euo pipefail {0}
         run: |
@@ -47,15 +55,23 @@ jobs:
         with:
           lfs: false
 
-      - name: Install Clang & Zsh (Zero Python / Zero PyTorch)
+      - name: Install Clang, CMake & Zsh (Zero Python / Zero PyTorch)
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y clang make zsh
+          sudo apt-get install -y clang cmake make zsh
 
       - name: Run 5-Gate Sovereign Native Verification (C11/C++20 Headers, 8x CUDA sm_80, ASan+UBSan, -O3)
         shell: zsh -euo pipefail {0}
         run: |
           zsh .agents/skills/scar-native-engineering/scripts/verify_native_gates.sh --full
+
+      - name: Out-of-Source CMake Smoke Build (CMakeLists.txt Parity Check)
+        run: |
+          set -euo pipefail
+          cmake -S native -B native/build_cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          cmake --build native/build_cmake -j
+          ./native/build_cmake/scar-cli --help >/dev/null
+          rm -rf native/build_cmake
 
       - name: Verify Zero External Shared Library Dependencies (ldd)
         run: |

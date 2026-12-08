@@ -137,7 +137,7 @@ SCAR_HD void scar_equilibrate_amax_2e_f16(
     if (out_m_q)    *out_m_q    = m_q;
 }
 
-/* Fail-closed decoder for stored (m_f16, exp2) column equilibration factors */
+/* Fail-closed decoder for stored (m_f16, exp2) 1-axis column equilibration factors */
 SCAR_HD int scar_decode_equilibration_2e_f16(
     uint16_t m_f16,
     int16_t exp2,
@@ -158,6 +158,110 @@ SCAR_HD int scar_decode_equilibration_2e_f16(
     if (out_inv_s1) *out_inv_s1 = scar_pow2_exact_f32(e1);
     if (out_inv_s2) *out_inv_s2 = scar_pow2_exact_f32(e2);
     return 0;
+}
+
+/* Pure IEEE-754 FP64 -> (m_f16, exp2 in [-300, +130]) bilateral Ruiz equilibration encoder.
+ * Eliminates the float32 2^-149 subnormal bottleneck during Pass-2 bilateral equilibration
+ * while preserving the algebraic upper bound exp2 <= +130 for all float32 inputs. */
+SCAR_HD void scar_equilibrate_amax_2e_f64_f16(
+    double amax_d,
+    uint16_t* out_m_f16,
+    int16_t* out_exp2,
+    float* out_m_q
+) {
+    uint64_t u = 0ULL;
+    memcpy(&u, &amax_d, sizeof(u));
+    uint64_t mag = u & 0x7FFFFFFFFFFFFFFFULL;
+    if (mag == 0ULL || mag >= 0x7FF0000000000000ULL) {
+        if (out_m_f16) *out_m_f16 = 0x3C00u; /* +1.0f */
+        if (out_exp2)  *out_exp2  = 0;
+        if (out_m_q)   *out_m_q   = 1.0f;
+        return;
+    }
+    int raw_e = (int)(mag >> 52);
+    int e_exp = 0;
+    double m_d = 1.0;
+    if (raw_e == 0) {
+        e_exp = -300;
+        m_d = 1.0;
+    } else {
+        e_exp = raw_e - 1023;
+        uint64_t m_bits = 0x3FF0000000000000ULL | (mag & 0x000FFFFFFFFFFFFFULL);
+        memcpy(&m_d, &m_bits, sizeof(m_d));
+        if (e_exp < -300) {
+            e_exp = -300;
+            m_d = 1.0;
+        } else if (e_exp > 130) {
+            e_exp = 130;
+            m_d = 1.9990234375; /* max FP16 < 2.0 (0x3FFF) */
+        }
+    }
+    uint16_t m_f16 = scar_f32_to_f16_bits((float)m_d);
+    if (m_f16 == 0x4000u && e_exp < 130) {
+        m_f16 = 0x3C00u;
+        ++e_exp;
+    } else if (m_f16 >= 0x4000u) {
+        m_f16 = 0x3FFFu; /* Monotonic ceiling at e_exp == 130 (V701-ADV-03) */
+    }
+    if ((m_f16 & 0x8000u) != 0u || (m_f16 & 0x7C00u) == 0x7C00u || (m_f16 & 0x7FFFu) == 0u) {
+        m_f16 = 0x3C00u;
+    }
+    float m_q = scar_f16_bits_to_f32(m_f16);
+    if (out_m_f16) *out_m_f16 = m_f16;
+    if (out_exp2)  *out_exp2  = (int16_t)e_exp;
+    if (out_m_q)   *out_m_q   = m_q;
+}
+
+/* Fail-closed decoder for bilateral (row/col) Ruiz 2^E + FP16 factors (exp2 in [-300, +130]) */
+SCAR_HD int scar_decode_bilateral_equilibration_2e_f16(
+    uint16_t m_f16,
+    int16_t exp2,
+    float* out_m_q
+) {
+    if ((m_f16 & 0x8000u) != 0u || (m_f16 & 0x7C00u) == 0x7C00u || (m_f16 & 0x7FFFu) == 0u) {
+        return -1;
+    }
+    if (exp2 < -300 || exp2 > 130) {
+        return -1;
+    }
+    if (out_m_q) *out_m_q = scar_f16_bits_to_f32(m_f16);
+    return 0;
+}
+
+/* Single-source bilateral relative-error reference for 2D spike emission (V701-ADV-01):
+ * Eliminates the fixed 1024x dead zone [1/max_rel_err, 1024] between SC2DSCAR v2 and v3:
+ *   1. Caps `local_ref` by `upper_cap` (when `upper_cap > 0.0`, e.g. `col_amax[c]` or
+ *      `min(row_amax[r], col_amax[c])`) so bilateral Ruiz rounding never inflates tolerance
+ *      above the row/column physical ceiling.
+ *   2. Whenever `0.0 < max_rel_err < 1.0` and `0.0 < abs_orig <= max_rel_err * base_ref`,
+ *      switches to per-element `abs_orig` so no finite non-zero entry can be annihilated
+ *      to `0.0f` (`100%` error) or drowned by `FWHT-64` bleed without emitting a spike.
+ *   3. Preserves the pure-quantization (`0`-spike) contract when `max_rel_err >= 1.0`
+ *      and normal within-scale tolerance when `abs_orig > max_rel_err * base_ref`. */
+SCAR_HD double scar_bilateral_rel_elem_ref_f64(
+    double abs_orig,
+    double local_ref,
+    double upper_cap,
+    double max_rel_err
+) {
+    const double kMinSubF64 = 1.40129846432481707e-45; /* FLT_TRUE_MIN = 2^-149 */
+    double base_ref = (local_ref > 0.0) ? local_ref : upper_cap;
+    if (upper_cap > 0.0 && upper_cap < base_ref) {
+        base_ref = upper_cap;
+    }
+    if (!(base_ref > kMinSubF64)) {
+        base_ref = kMinSubF64;
+    }
+    if (!(abs_orig > 0.0)) {
+        return base_ref;
+    }
+    if (max_rel_err > 0.0 && max_rel_err < 1.0 && abs_orig <= max_rel_err * base_ref) {
+        return (abs_orig > kMinSubF64) ? abs_orig : kMinSubF64;
+    }
+    if (abs_orig > base_ref) {
+        return (upper_cap > 0.0 && abs_orig > upper_cap) ? upper_cap : abs_orig;
+    }
+    return base_ref;
 }
 
 /* ============================================================================
@@ -434,6 +538,42 @@ void scar_bus_state_bind_arena(
     void* arena_base,
     int on_device,
     const ScarBusArenaLayout* lay
+);
+
+/* ============================================================================
+ * 6. Single-Source VirtualGhostJumpDelta Arena Header & 10-Span Law-1 Verifier
+ *    Shared identically across CPU, Apple Metal, and NVIDIA CUDA backends.
+ * ============================================================================ */
+
+#define SCAR_GHOST_ARENA_MAGIC 0x53434152474A4D50ULL /* "SCARGJMP" */
+
+typedef struct {
+    uint64_t magic;
+    uint32_t d_cap;
+    uint32_t max_branches;
+    uint32_t horizon_steps;
+    uint32_t pad0;
+    size_t   off_cand_bytes;
+    size_t   off_branch_seq;
+    size_t   off_pref_hw_raw;
+    size_t   off_branch_hw_flow;
+    size_t   off_branch_hw_raw;
+    size_t   off_virt_dk;
+    size_t   off_virt_du;
+    size_t   off_virt_gm;
+    size_t   off_work_f32;
+} ScarGhostArenaHeader;
+
+/* Validates header magic, dimensions, 8B base alignment, 4B float-slab alignment,
+ * overflow-free bounds, and global 10-span disjointness (header + all 9 slabs
+ * including off_work_f32). Returns 0 on success, -1 on any Law-1 violation. */
+int scar_ghost_arena_verify_header(
+    const void* delta_arena,
+    size_t byte_footprint,
+    uint32_t req_branches,
+    uint32_t req_horizon,
+    uint32_t min_d_cap,
+    ScarGhostArenaHeader* out_hdr
 );
 
 #ifdef __cplusplus

@@ -58,50 +58,133 @@ CUDA_SRCS := \
     src/cuda/uvv_titan_engine.cu \
     src/cuda/scar_scientific_cuda.cu
 
+C99_HDRS   := $(wildcard include/*.h include/*.inc)
+METAL_HDRS := $(C99_HDRS) src/metal/scar_metal_loader.h
+CUDA_HDRS  := $(C99_HDRS) src/cuda/scar_cuda_common.cuh
+
+C99_TARGETS := \
+    $(BUILD)/libscar_codec.$(SHARED_EXT) \
+    $(BUILD)/scar-cli \
+    $(BUILD)/scar_lean_cpu \
+    $(BUILD)/scar_expand_isometric \
+    $(BUILD)/scar-physics-bench \
+    $(BUILD)/test_c99_phase0 \
+    $(BUILD)/test_scar_lean_native
+
+ifeq ($(UNAME_S),Darwin)
+    C99_TARGETS += $(BUILD)/test_scar_scientific_adversarial_cpu
+    METAL_COMPILER := $(shell xcrun -sdk macosx -f metal 2>/dev/null)
+    METAL_TARGETS := \
+        $(if $(METAL_COMPILER),$(BUILD)/scar.metallib,) \
+        $(BUILD)/libscar_metal_infer.dylib \
+        $(BUILD)/scar_lean_metal \
+        $(BUILD)/test_metal_phase1 \
+        $(BUILD)/test_scar_scientific_adversarial_metal
+else
+    C99_TARGETS += $(BUILD)/test_scar_scientific_adversarial
+    METAL_TARGETS :=
+endif
+
+CUDA_TARGETS := \
+    $(BUILD)/libscar_titan_cuda.so \
+    $(BUILD)/scar_train \
+    $(BUILD)/scar_lean_cuda \
+    $(BUILD)/test_titan_cuda
+
+# Atomic fresh-inode executable installation (prevents XNU arm64 SIGKILL / Linux ETXTBSY)
+INSTALL_BIN_ATOMIC = if ! cmp -s $(1) $(2) 2>/dev/null; then cp -p $(1) $(2).tmp.$$$$ && mv -f $(2).tmp.$$$$ $(2); fi
+
 .PHONY: all c99 metal cuda test_c99 test_metal test_cuda clean
 
-all: c99
 ifeq ($(UNAME_S),Darwin)
 all: metal
+else
+all: c99
 endif
 
 $(BUILD):
 	mkdir -p $(BUILD)
 
-c99: $(BUILD)
-	$(CC) $(CFLAGS_BASE) $(SHARED_LDFLAGS) $(C99_SRCS) -o $(BUILD)/libscar_codec.$(SHARED_EXT) $(HOST_LIBS)
-	$(CC) $(CFLAGS_BASE) src/cli/scar_cli.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $(BUILD)/scar-cli $(HOST_LIBS)
-	$(CC) $(CFLAGS_BASE) src/cli/scar_lean_main.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $(BUILD)/scar_lean_cpu $(HOST_LIBS)
-	@if [ ! -f $(BUILD)/scar_lean_cuda ] && [ ! -f $(BUILD)/scar_lean_metal ]; then cp $(BUILD)/scar_lean_cpu $(BUILD)/scar_lean; fi
-	$(CC) $(CFLAGS_BASE) tools/scar_expand_isometric.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $(BUILD)/scar_expand_isometric $(HOST_LIBS)
-	$(CC) $(CFLAGS_BASE) tools/scar_physics_bench.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $(BUILD)/scar-physics-bench $(HOST_LIBS)
-	$(CC) $(CFLAGS_BASE) tests/test_c99_phase0.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $(BUILD)/test_c99_phase0 $(HOST_LIBS)
-	$(CC) $(CFLAGS_BASE) tests/test_scar_lean_native.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $(BUILD)/test_scar_lean_native $(HOST_LIBS)
-ifneq ($(UNAME_S),Darwin)
-	$(CC) $(CFLAGS_BASE) tests/test_scar_scientific_adversarial.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $(BUILD)/test_scar_scientific_adversarial $(HOST_LIBS)
-endif
+$(BUILD)/libscar_codec.$(SHARED_EXT): $(C99_SRCS) $(C99_HDRS) | $(BUILD)
+	$(CC) $(CFLAGS_BASE) $(SHARED_LDFLAGS) $(C99_SRCS) -o $@ $(HOST_LIBS)
 
-metal: c99
+$(BUILD)/scar-cli: src/cli/scar_cli.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $(CFLAGS_BASE) src/cli/scar_cli.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+
+$(BUILD)/scar_lean_cpu: src/cli/scar_lean_main.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $(CFLAGS_BASE) src/cli/scar_lean_main.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+
+$(BUILD)/scar_expand_isometric: tools/scar_expand_isometric.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $(CFLAGS_BASE) tools/scar_expand_isometric.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+
+$(BUILD)/scar-physics-bench: tools/scar_physics_bench.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $(CFLAGS_BASE) tools/scar_physics_bench.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+
+$(BUILD)/test_c99_phase0: tests/test_c99_phase0.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $(CFLAGS_BASE) tests/test_c99_phase0.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+
+$(BUILD)/test_scar_lean_native: tests/test_scar_lean_native.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $(CFLAGS_BASE) tests/test_scar_lean_native.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+
 ifeq ($(UNAME_S),Darwin)
-	@if xcrun -sdk macosx -f metal >/dev/null 2>&1; then \
-		xcrun -sdk macosx metal -fno-fast-math $(INCLUDES) -c src/metal/scar_infer_shaders.metal -o $(BUILD)/scar.air && \
-		xcrun -sdk macosx metallib $(BUILD)/scar.air -o $(BUILD)/scar.metallib; \
-	else \
-		rm -f $(BUILD)/scar.air $(BUILD)/scar.metallib; \
-	fi
-	$(CXX) $(CXXFLAGS_BASE) -fobjc-arc $(METAL_DYLIB_FLAGS) src/metal/scar_metal_infer.mm src/metal/scar_scientific_metal.mm $(BUILD)/libscar_codec.dylib -Wl,-rpath,@loader_path -framework Metal -framework Foundation -o $(BUILD)/libscar_metal_infer.dylib
-	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_METAL=1 src/cli/scar_lean_main.c $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $(BUILD)/scar_lean_metal $(HOST_LIBS)
-	cp $(BUILD)/scar_lean_metal $(BUILD)/scar_lean
-	$(CXX) $(CXXFLAGS_BASE) -fobjc-arc tests/test_metal_phase1.mm $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib -Wl,-rpath,@loader_path -framework Metal -framework Foundation -o $(BUILD)/test_metal_phase1
-	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_METAL=1 tests/test_scar_scientific_adversarial.c $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $(BUILD)/test_scar_scientific_adversarial $(HOST_LIBS)
+$(BUILD)/test_scar_scientific_adversarial_cpu: tests/test_scar_scientific_adversarial.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $(CFLAGS_BASE) tests/test_scar_scientific_adversarial.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+else
+$(BUILD)/test_scar_scientific_adversarial: tests/test_scar_scientific_adversarial.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $(CFLAGS_BASE) tests/test_scar_scientific_adversarial.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 endif
 
-cuda: c99
-	$(NVCC) $(NVCCFLAGS) --compiler-options '-fPIC' -shared $(CUDA_SRCS) -L$(BUILD) -lscar_codec -Xlinker -soname -Xlinker libscar_titan_cuda.so -Xlinker -rpath -Xlinker '$$ORIGIN' -o $(BUILD)/libscar_titan_cuda.so
-	$(NVCC) $(NVCCFLAGS) src/cuda/scar_train_main.cu -L$(BUILD) -lscar_titan_cuda -lscar_codec -Xlinker -rpath -Xlinker '$$ORIGIN' -o $(BUILD)/scar_train
-	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_CUDA=1 src/cli/scar_lean_main.c -L$(BUILD) -lscar_titan_cuda -lscar_codec $(RPATH_FLAG) -o $(BUILD)/scar_lean_cuda $(HOST_LIBS)
-	cp $(BUILD)/scar_lean_cuda $(BUILD)/scar_lean
-	$(NVCC) $(NVCCFLAGS) tests/test_titan_cuda.cu -L$(BUILD) -lscar_titan_cuda -lscar_codec -Xlinker -rpath -Xlinker '$$ORIGIN' -o $(BUILD)/test_titan_cuda
+c99: $(C99_TARGETS)
+	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/scar_lean_cpu,$(BUILD)/scar_lean)
+ifeq ($(UNAME_S),Darwin)
+	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/test_scar_scientific_adversarial_cpu,$(BUILD)/test_scar_scientific_adversarial)
+endif
+
+ifeq ($(UNAME_S),Darwin)
+$(BUILD)/scar.metallib: src/metal/scar_infer_shaders.metal $(C99_HDRS) | $(BUILD)
+	xcrun -sdk macosx metal -fno-fast-math $(INCLUDES) -c src/metal/scar_infer_shaders.metal -o $(BUILD)/scar.air
+	xcrun -sdk macosx metallib $(BUILD)/scar.air -o $@
+
+$(BUILD)/libscar_metal_infer.dylib: src/metal/scar_metal_infer.mm src/metal/scar_scientific_metal.mm $(METAL_HDRS) $(BUILD)/libscar_codec.dylib | $(BUILD)
+	$(CXX) $(CXXFLAGS_BASE) -fobjc-arc $(METAL_DYLIB_FLAGS) src/metal/scar_metal_infer.mm src/metal/scar_scientific_metal.mm $(BUILD)/libscar_codec.dylib -Wl,-rpath,@loader_path -framework Metal -framework Foundation -o $@
+
+$(BUILD)/scar_lean_metal: src/cli/scar_lean_main.c $(C99_HDRS) $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
+	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_METAL=1 src/cli/scar_lean_main.c $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $@ $(HOST_LIBS)
+
+$(BUILD)/test_metal_phase1: tests/test_metal_phase1.mm $(C99_HDRS) $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
+	$(CXX) $(CXXFLAGS_BASE) -fobjc-arc tests/test_metal_phase1.mm $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib -Wl,-rpath,@loader_path -framework Metal -framework Foundation -o $@
+
+$(BUILD)/test_scar_scientific_adversarial_metal: tests/test_scar_scientific_adversarial.c $(C99_HDRS) $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
+	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_METAL=1 tests/test_scar_scientific_adversarial.c $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $@ $(HOST_LIBS)
+endif
+
+metal: $(C99_TARGETS) $(METAL_TARGETS)
+ifeq ($(UNAME_S),Darwin)
+ifeq ($(METAL_COMPILER),)
+	@rm -f $(BUILD)/scar.air $(BUILD)/scar.metallib
+endif
+	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/scar_lean_metal,$(BUILD)/scar_lean)
+	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/test_scar_scientific_adversarial_metal,$(BUILD)/test_scar_scientific_adversarial)
+endif
+
+$(BUILD)/libscar_titan_cuda.so: $(CUDA_SRCS) $(CUDA_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(NVCC) $(NVCCFLAGS) --compiler-options '-fPIC' -shared $(CUDA_SRCS) -L$(BUILD) -lscar_codec -Xlinker -soname -Xlinker libscar_titan_cuda.so -Xlinker -rpath -Xlinker '$$ORIGIN' -o $@
+
+$(BUILD)/scar_train: src/cuda/scar_train_main.cu $(CUDA_HDRS) $(BUILD)/libscar_titan_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(NVCC) $(NVCCFLAGS) src/cuda/scar_train_main.cu -L$(BUILD) -lscar_titan_cuda -lscar_codec -Xlinker -rpath -Xlinker '$$ORIGIN' -o $@
+
+$(BUILD)/scar_lean_cuda: src/cli/scar_lean_main.c $(C99_HDRS) $(BUILD)/libscar_titan_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_CUDA=1 src/cli/scar_lean_main.c -L$(BUILD) -lscar_titan_cuda -lscar_codec $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+
+$(BUILD)/test_titan_cuda: tests/test_titan_cuda.cu $(CUDA_HDRS) $(BUILD)/libscar_titan_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(NVCC) $(NVCCFLAGS) tests/test_titan_cuda.cu -L$(BUILD) -lscar_titan_cuda -lscar_codec -Xlinker -rpath -Xlinker '$$ORIGIN' -o $@
+
+cuda: $(C99_TARGETS) $(CUDA_TARGETS)
+	@if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then \
+		$(call INSTALL_BIN_ATOMIC,$(BUILD)/scar_lean_cuda,$(BUILD)/scar_lean); \
+	else \
+		$(call INSTALL_BIN_ATOMIC,$(BUILD)/scar_lean_cpu,$(BUILD)/scar_lean); \
+	fi
 
 ifeq ($(UNAME_S),Darwin)
 test_c99: all

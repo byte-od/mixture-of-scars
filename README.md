@@ -51,7 +51,7 @@ make -C native -j8 cuda
 ```
 
 ### Sovereign Native CLIs (`native/build/`)
-- **`scar-cli`** — Universal container CLI (`compress`/`decompress`/`info` across `.scar v6` 1D/2D `v1/v2/v3`, `--sci2d`, `--nd` `SCARNDv1`, `--zarr` `SZR6 v1/v2`, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard`, plus `build-v9`, `pack-shard`, `infer`, and `point3d`).
+- **`scar-cli`** — Universal container CLI (`compress`/`decompress`/`gather`/`info` across `.scar v6` 1D/2D `v1/v2/v3`, `--sci2d` with 0-ULP lossless default & `--max-spikes` lossy opt-in, `--nd` `SCARNDv1`, `--zarr` `SZR6 v1/v2`, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard`, plus `build-v9`, `pack-shard`, `infer`, and `point3d`).
 - **`scar_lean` (`scar_lean_metal` / `scar_lean_cuda` / `scar_lean_cpu`)** — Sovereign inference, canonical `Tsallis-1.5` `eval`, `bench`, and local reference training.
 - **`scar_train`** (`CUDA`) — Autonomous `Scar Lean -> Titan` 80GB GPU trainer (`UVV(8,16)`, `ATLS`, `RRR -> .uscar v2`, `--val-shard`, `--resume`, atomic `best`+`final` export).
 - **`scar-physics-bench`** — Zero-dependency scientific Physics Lab benchmark & FIPS 180-4 SHA-256 auditor (deterministic `.txt` + verified `SCARTEL1` `.stel` binary telemetry; zero JSON output).
@@ -66,7 +66,7 @@ Run locally (requires raw public archives in `data/public_physical_benchmarks/` 
 make -C native -f Makefile.physics clean gates
 ```
 
-Measured on Apple M2 (`-O3`, `4.72s`, **`60,037` adversarial assertions, `0` failures**, `0` external shared libraries via `otool -L`):
+Measured on Apple M2 (`-O3`, `4.82s`, **`68,577` adversarial assertions, `0` failures**, `0` external shared libraries via `otool -L`):
 
 | Benchmark | Format / Domain | Sovereign Native Result |
 | :--- | :--- | :--- |
@@ -81,6 +81,18 @@ Measured on Apple M2 (`-O3`, `4.72s`, **`60,037` adversarial assertions, `0` fai
 | **8b. NASA Shuttle Class-5** | PKZIP `SCache O(1)` | `BIORTH=0.5554` vs `FD=-0.3303` ($\Delta\text{bytes}=0$) |
 | **9a. LIGO GW150914 H1** ($10^{-19}$) | GZIP Strain + `P_biorth` | `Behrens–Scharf + VQ4` `merger_cos=0.78508` (`10.40x`) |
 | **9b. Oblique -60 dB RFI** ($31.8^\circ$) | Subspace Nulling | `Behrens P_biorth 100.0%` (`cos=0.99999`) vs `Orth P_perp 27.7%` |
+
+### Sovereign CUDA 80GB Post-Backprop Training & Crystal Convergence
+
+Byte-level UTF-8 training (`ByteShockFrontEnd` + `F2` `CSR` compaction `T -> T_pulsos`, `0` BPE, `0` autograd tape, `0` shadow `[O, I]` weights, `100%` Zero-Sync hot loop) on post-`M5.3`/`M7-1` `2-Slice FP16 Dekker-WMMA` kernels (see [colab_cuda_80gb_runbook.md](.agents/skills/scar-native-engineering/references/colab_cuda_80gb_runbook.md) §6 for full historical baselines, `sm_120` `-Xptxas -O0` caveats, and campaign checklist):
+
+| Profile | `B × T` (UTF-8/step) | Expected `A100/H100 80GB` (`-O3` `Dekker-WMMA`) | Total Preset VRAM (`SCache` $\mathcal{O}(1)$) | Exported `.sfield.scar v9` (`0.0-ULP`) |
+| :--- | :---: | :---: | :---: | :---: |
+| **`Scar Lean` `D=256, M=1`** (`quick_smoke`, `E=4, K=1`) | `32 × 2048` (`64 KiB`) | **~`0.4 – 1.2 s/step`** (~`55 – 160 KiB/s`) | **`~9.6 GiB`** | — |
+| **`Scar Lean` `D=512, M=2`** (`E=8, K=1`, `medium_512mb`) | `32 × 1024..2048` (`32–64 KiB`) | **~`1.5 – 6.5 s/step`** (~`9 – 21 KiB/s`, `~1.5–2x` faster on `H100`) | **`~26.5 GiB`** (`61.21 MiB` active state @ `16×256`) | **`7.60 MiB`** |
+| **`Titan UVV(8,16) + V1 + ATLS`** (`D=512 -> 1024`, `E=8..16`) | `8..24 × 1024..2048` (`8–48 KiB`) | **~`3.5 – 9.0 s/step`** (`6x–10x` over pre-`M5.3`) | **`~43.8 GiB`** (`heavy_80gb`, `~17.8–18.5 bpw`) | **`44.26 MiB`** |
+
+- **Measured Convergence & Cross-Hardware Parity (`TinyStories`, `D=512`):** `SCache_dB == 0` verified up to `T = 200,000`; `val_cap_loss 2.925 -> 0.075` (`top-1` `1.62% -> 60.13%`) in the first `40` steps (`640 KiB` seen); physical crystal self-annealing to `0` `E8_flips` by step `520` (`best_val_cap_loss = 0.0739`, `val_top1_acc = 65.51%`, `val_cap_recall = 99.44%`); `0.0-ULP` export (`logit_cos = 1.00000000`, `max_abs_diff = 0.0`); continuous streaming gain ($L_{\text{FY,stream}} = 0.778546 < L_{\text{FY,reset}} = 0.780072$); and `160/160` byte-exact `CUDA <-> Apple Metal Zero-Copy` inference.
 
 ---
 

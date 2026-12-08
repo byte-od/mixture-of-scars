@@ -1539,6 +1539,13 @@ int scar_biorth_refresh_duals_2e_f32(
     return 0;
 }
 
+#if defined(__clang__)
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+#elif defined(__GNUC__)
+#pragma GCC diagnostic push
+#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
+#endif
 void scar_e8_blocks_gather_f32(
     const uint8_t* codes_u8,
     const float* block_scales,
@@ -1551,6 +1558,11 @@ void scar_e8_blocks_gather_f32(
         codes_u8, block_scales, zero_masks, SIZE_MAX, block_indices, num_indices, out_blocks64
     );
 }
+#if defined(__clang__)
+#pragma clang diagnostic pop
+#elif defined(__GNUC__)
+#pragma GCC diagnostic pop
+#endif
 
 /* ============================================================================
  * 6. Unbounded Biorthogonal SCache Recall (SPD Cholesky in scratch_arena, 0 malloc)

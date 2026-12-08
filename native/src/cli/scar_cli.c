@@ -27,8 +27,12 @@
 static void print_usage(const char* prog) {
     printf("Usage:\n");
     printf("  %s compress   <in_f32.bin> <out> [--e8|--vq4|--codec e8|d4] [--rel-err|--max-rel-err <tol>] [--abs-tol <f64>]\n", prog);
-    printf("                [--rows <R> --cols <C> [--scar-rank <0..64>] [--sci2d|--o1-gather]] [--nd <D0,D1,D2,...>] [--zarr]\n");
+    printf("                [--rows <R> --cols <C> [--scar-rank <0..64>] [--sci2d|--o1-gather] [--max-spikes <N>]]\n");
+    printf("                [--nd <D0,D1,D2,...> [--max-spikes <N>]] [--zarr]\n");
+    printf("                (Default without --rel-err/--abs-tol/--max-spikes: 0-ULP exact lossless across 1D/2D/ND/Zarr;\n");
+    printf("                 use --sci2d for SC2DSCAR v2 O(1) block gather vs bare --rows/--cols for SC2DSCAR v3.)\n");
     printf("  %s decompress <in.scar|.scarnd|.szr6> <out_f32.bin>\n", prog);
+    printf("  %s gather     <in_sci2d.scar> <out_blk64.bin> --row <R> --col-block <CB>\n", prog);
     printf("  %s build-v9   <out.sfield.scar> [--dim <D>] [--cycles <M>] [--scar-rank <R>]\n", prog);
     printf("  %s pack-shard <in_utf8.txt> <out.scarshard> [--seq-len <L>]\n", prog);
     printf("  %s infer      <model.sfield.scar> <prompt_utf8> [--uscar <store.uscar>]\n", prog);
@@ -57,8 +61,11 @@ static int cmd_info(const char* path) {
         if ((h.flags & SCAR_V6_FLAG_2D_SCAR) != 0u && mv.byte_len >= 128u) {
             ScarV6Scar2DHeader h2d;
             memcpy(&h2d, p + 64u, sizeof(h2d));
+            int is_raw2d = is_raw ||
+                           (h2d.version2d == 2u && (h2d.reserved[0] & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) != 0u);
+            const char* raw2d_tag = is_raw2d ? ", RAW_BYPASS" : "";
             printf("Container: .scar v%u (%s%s) | bytes=%zu | numel=%u | 2d=(v%u, %ux%u, rank=%u, gamma=%.4f) | blocks=%u | spikes=%u | crc=%s\n",
-                   h.version, h.codec_mode ? "GOSSET_E8" : "D4_VQ4", raw_tag, mv.byte_len,
+                   h.version, h.codec_mode ? "GOSSET_E8" : "D4_VQ4", raw2d_tag, mv.byte_len,
                    h.orig_numel, h2d.version2d, h2d.rows, h2d.cols, h2d.scar_rank, h2d.gamma_scar,
                    h.num_blocks, h.num_spikes, ok ? "OK" : "FAIL");
         } else {
@@ -74,8 +81,9 @@ static int cmd_info(const char* path) {
         uint32_t nd_ndim = 0u;
         size_t nd_numel = scar_nd_decode_from_buf(p, mv.byte_len, NULL, NULL, 0u, nd_shape, &nd_ndim);
         int ok = (nd_numel > 0u);
-        printf("Container: .scarnd v%u | bytes=%zu | ndim=%u | numel=%zu | k_spec=%u | spikes3d=%u | crc=%s\n",
-               h.version, mv.byte_len, h.ndim, nd_numel, h.k_spec, h.num_3d_spikes, ok ? "OK" : "FAIL");
+        const char* nd_raw_tag = ((h.flags & SCAR_ND_FLAG_RAW_BYPASS) != 0u) ? " (RAW_BYPASS)" : "";
+        printf("Container: .scarnd v%u%s | bytes=%zu | ndim=%u | numel=%zu | k_spec=%u | spikes3d=%u | crc=%s\n",
+               h.version, nd_raw_tag, mv.byte_len, h.ndim, nd_numel, h.k_spec, h.num_3d_spikes, ok ? "OK" : "FAIL");
         rc = ok ? 0 : 2;
     } else if (memcmp(p, "SZR6", 4u) == 0) {
         uint16_t zver = 0u;
@@ -265,8 +273,8 @@ int main(int argc, char** argv) {
         float rel_err = 0.0f;
         double abs_tol = 0.0;
         int has_rows = 0, has_cols = 0, has_scar_rank = 0;
-        int has_abs_tol = 0, is_sci2d = 0, has_nd = 0, is_zarr = 0;
-        uint32_t rows = 0u, cols = 0u, scar_rank = 8u;
+        int has_abs_tol = 0, is_sci2d = 0, has_nd = 0, is_zarr = 0, has_max_spikes = 0;
+        uint32_t rows = 0u, cols = 0u, scar_rank = 8u, max_spikes = 0u;
         uint64_t nd_shape[SCAR_ND_MAX_DIMS];
         uint32_t nd_ndim = 0u;
         uint64_t nd_prod = 0ULL;
@@ -348,6 +356,15 @@ int main(int argc, char** argv) {
                     return 1;
                 }
                 has_scar_rank = 1;
+            } else if (strcmp(argv[i], "--max-spikes") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
+                    return 1;
+                }
+                if (parse_u32_bounded("--max-spikes", argv[++i], 0u, 0x7FFFFFFFu, &max_spikes) != 0) {
+                    return 1;
+                }
+                has_max_spikes = 1;
             } else {
                 fprintf(stderr, "Error: unknown argument '%s'\n", argv[i]);
                 return 1;
@@ -371,6 +388,18 @@ int main(int argc, char** argv) {
         }
         if (has_abs_tol && !is_sci2d && !has_nd && !is_zarr) {
             fprintf(stderr, "Error: '--abs-tol' requires '--sci2d', '--nd', or '--zarr'\n");
+            return 1;
+        }
+        if (has_max_spikes && !is_sci2d && !has_nd) {
+            fprintf(stderr, "Error: '--max-spikes' requires '--sci2d' or '--nd'\n");
+            return 1;
+        }
+        if (has_max_spikes && is_zarr) {
+            fprintf(stderr, "Error: '--max-spikes' cannot be combined with '--zarr'\n");
+            return 1;
+        }
+        if (has_max_spikes && (rel_err > 0.0f || (has_abs_tol && abs_tol > 0.0))) {
+            fprintf(stderr, "Error: '--max-spikes' cannot be combined with '--rel-err' > 0 or '--abs-tol' > 0\n");
             return 1;
         }
         ScarMmapView mv;
@@ -460,8 +489,14 @@ int main(int argc, char** argv) {
             ScarNDConfig ncfg;
             scar_nd_default_config(&ncfg, srank, sci_codec);
             if (has_scar_rank) ncfg.spatial_cfg.max_scar_rank = scar_rank;
+            if (has_max_spikes) {
+                ncfg.max_3d_spikes = max_spikes;
+                ncfg.spatial_cfg.max_point_spikes = max_spikes;
+            }
             ncfg.spatial_cfg.max_rel_err = rel_err;
             ncfg.spatial_cfg.abs_tolerance = abs_tol;
+            ncfg.spatial_cfg.exact_lossless =
+                ((!has_abs_tol || abs_tol == 0.0) && rel_err == 0.0f && !has_max_spikes) ? 1 : 0;
             size_t cap = scar_nd_max_encoded_bytes(nd_shape, nd_ndim, &ncfg);
             uint8_t* out_b = (cap > 0u) ? (uint8_t*)malloc(cap) : NULL;
             size_t nw = (out_b != NULL)
@@ -473,8 +508,11 @@ int main(int argc, char** argv) {
             ScarSci2DConfig scfg;
             scar_sci2d_default_config(&scfg, sci_codec);
             if (has_scar_rank) scfg.max_scar_rank = scar_rank;
+            if (has_max_spikes) scfg.max_point_spikes = max_spikes;
             scfg.max_rel_err = rel_err;
             scfg.abs_tolerance = abs_tol;
+            scfg.exact_lossless =
+                ((!has_abs_tol || abs_tol == 0.0) && rel_err == 0.0f && !has_max_spikes) ? 1 : 0;
             size_t cap = scar_sci2d_max_encoded_bytes(rows, cols, &scfg);
             uint8_t* out_b = (cap > 0u) ? (uint8_t*)malloc(cap) : NULL;
             size_t nw = (out_b != NULL)
@@ -561,6 +599,85 @@ int main(int argc, char** argv) {
             printf("Decompressed %zu float32 elements -> '%s'\n", numel, argv[3]);
         }
         return (rc == 0) ? 0 : 1;
+    }
+
+    if (strcmp(cmd, "gather") == 0) {
+        if (has_help_flag(argc, argv)) {
+            print_usage(argv[0]);
+            return 0;
+        }
+        if (argc < 4 || strncmp(argv[2], "--", 2) == 0 || strncmp(argv[3], "--", 2) == 0) {
+            fprintf(stderr, "Error: `gather` requires <in_sci2d.scar> <out_blk64.bin> --row <R> --col-block <CB>\n");
+            return 1;
+        }
+        const char* in_path = argv[2];
+        const char* out_path = argv[3];
+        uint32_t row_idx = 0u, col_block_idx = 0u;
+        int has_row = 0, has_cb = 0;
+        for (int i = 4; i < argc; ++i) {
+            if (strcmp(argv[i], "--row") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
+                    return 1;
+                }
+                if (parse_u32_bounded("--row", argv[++i], 0u, 0x7FFFFFFFu, &row_idx) != 0) {
+                    return 1;
+                }
+                has_row = 1;
+            } else if (strcmp(argv[i], "--col-block") == 0) {
+                if (i + 1 >= argc) {
+                    fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
+                    return 1;
+                }
+                if (parse_u32_bounded("--col-block", argv[++i], 0u, 0x7FFFFFFFu, &col_block_idx) != 0) {
+                    return 1;
+                }
+                has_cb = 1;
+            } else {
+                fprintf(stderr, "Error: unknown argument '%s'\n", argv[i]);
+                return 1;
+            }
+        }
+        if (!has_row || !has_cb) {
+            fprintf(stderr, "Error: `gather` requires both '--row' and '--col-block'\n");
+            return 1;
+        }
+        ScarMmapView mv;
+        memset(&mv, 0, sizeof(mv));
+        mv.fd = -1;
+        if (scar_mmap_open(in_path, 0, &mv) != 0 || mv.byte_len < 64u) {
+            scar_mmap_close(&mv);
+            fprintf(stderr, "Error: failed opening container '%s'\n", in_path);
+            return 1;
+        }
+        ScarBlockViewV6 bv;
+        if (scar_block_view_v6_bind_mmap(&mv, 1, &bv) != 0) {
+            scar_mmap_close(&mv);
+            fprintf(stderr, "Error: '%s' is not a valid SC2DSCAR v2 container (compress with '--rows <R> --cols <C> --sci2d' for O(1) gather)\n",
+                    in_path);
+            return 1;
+        }
+        if (row_idx >= bv.rows || col_block_idx >= bv.blocks_per_row) {
+            fprintf(stderr, "Error: gather coordinates (row=%u, col_block=%u) out of bounds for (%u rows, %u col_blocks)\n",
+                    row_idx, col_block_idx, bv.rows, bv.blocks_per_row);
+            scar_mmap_close(&mv);
+            return 1;
+        }
+        float blk64[64];
+        if (scar_v6_read_2d_block_o1(&bv, row_idx, col_block_idx, blk64) != 0) {
+            fprintf(stderr, "Error: failed reading O(1) 64-float block from '%s'\n", in_path);
+            scar_mmap_close(&mv);
+            return 1;
+        }
+        uint32_t valid_cols = bv.cols;
+        scar_mmap_close(&mv);
+        if (write_bytes_to_file(out_path, (const uint8_t*)blk64, sizeof(blk64)) != 0) {
+            fprintf(stderr, "Error: failed writing 64-float block to '%s'\n", out_path);
+            return 1;
+        }
+        printf("Gathered O(1) 64-float block (row=%u, col_block=%u, cols=%u) -> '%s'\n",
+               row_idx, col_block_idx, valid_cols, out_path);
+        return 0;
     }
 
     if (strcmp(cmd, "build-v9") == 0) {

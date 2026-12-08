@@ -16,6 +16,7 @@
 #endif
 
 #include "scar_cli_args.h"
+#include "scar_codec_internal.h"
 #include "scar_model_layout.h"
 
 #include <ctype.h>
@@ -41,6 +42,24 @@ static const char* kSyntheticLeanCorpus =
     "Rational C1 2-bit ternary scars + SCache O(1) Chunkwise WY associative memory + "
     "Symplectic Cayley-Woodbury Schur-Strang flow + Tsallis-1.5 spherical cap simplex.\n"
     "Zero-PyTorch, Zero-Python, Zero-Autograd, Zero-Gaussian harmonic initialization from T=0.\n";
+
+static int scar_lean_alloc_tmp_path(const char* dst_path, const char* tag, char** out_tmp) {
+    *out_tmp = NULL;
+    if (dst_path == NULL || dst_path[0] == '\0' || tag == NULL) return -1;
+    size_t dlen = strlen(dst_path);
+    size_t tlen = strlen(tag);
+    if (dlen > SIZE_MAX - tlen - 48u) return -1;
+    size_t cap = dlen + tlen + 48u;
+    char* buf = (char*)malloc(cap);
+    if (buf == NULL) return -1;
+    int n = snprintf(buf, cap, "%s.%s.%lu", dst_path, tag, (unsigned long)getpid());
+    if (n <= 0 || (size_t)n >= cap) {
+        free(buf);
+        return -1;
+    }
+    *out_tmp = buf;
+    return 0;
+}
 
 static void fill_synthetic_batch(
     uint8_t* dst,
@@ -207,6 +226,61 @@ static int cmd_train(int argc, char** argv) {
         return 1;
     }
 
+    const int has_uscar = (uscar_path != NULL && uscar_path[0] != '\0') ? 1 : 0;
+    const int has_shard_arg = (shard_path != NULL && shard_path[0] != '\0') ? 1 : 0;
+    const int has_stel_arg  = (stel_path != NULL && stel_path[0] != '\0') ? 1 : 0;
+    char best_path[4096];
+    char best_uscar_path[4096];
+    best_path[0] = '\0';
+    best_uscar_path[0] = '\0';
+    if (scar_cli_derive_best_sfield_path(out_path, best_path, sizeof(best_path)) != 0 ||
+        scar_paths_may_alias(out_path, best_path)) {
+        fprintf(stderr, "Error: failed deriving distinct best crystal path from '%s'\n", out_path);
+        return 1;
+    }
+    if (has_uscar) {
+        if (scar_cli_derive_best_uscar_path(uscar_path, best_uscar_path, sizeof(best_uscar_path)) != 0 ||
+            scar_paths_may_alias(uscar_path, best_uscar_path)) {
+            fprintf(stderr, "Error: failed deriving distinct best .uscar path from '%s'\n", uscar_path);
+            return 1;
+        }
+    }
+    {
+        struct { const char* name; const char* path; } outputs[4] = {
+            { "--out",       out_path },
+            { "best crystal", best_path },
+            { "best .uscar", has_uscar ? best_uscar_path : NULL },
+            { "--stel",      has_stel_arg ? stel_path : NULL }
+        };
+        struct { const char* name; const char* path; } inputs[2] = {
+            { "--shard", has_shard_arg ? shard_path : NULL },
+            { "--uscar", has_uscar ? uscar_path : NULL }
+        };
+        for (int oi = 0; oi < 4; ++oi) {
+            if (outputs[oi].path == NULL) continue;
+            for (int oj = oi + 1; oj < 4; ++oj) {
+                if (outputs[oj].path == NULL) continue;
+                if (scar_paths_may_alias(outputs[oi].path, outputs[oj].path)) {
+                    fprintf(stderr, "Error: output paths %s and %s must not alias ('%s')\n",
+                            outputs[oi].name, outputs[oj].name, outputs[oi].path);
+                    return 1;
+                }
+            }
+            for (int ii = 0; ii < 2; ++ii) {
+                if (inputs[ii].path == NULL) continue;
+                if (scar_paths_may_alias(outputs[oi].path, inputs[ii].path)) {
+                    fprintf(stderr, "Error: output %s must not alias input %s ('%s')\n",
+                            outputs[oi].name, inputs[ii].name, outputs[oi].path);
+                    return 1;
+                }
+            }
+        }
+        if (has_shard_arg && has_uscar && scar_paths_may_alias(shard_path, uscar_path)) {
+            fprintf(stderr, "Error: --shard and --uscar must not alias ('%s')\n", shard_path);
+            return 1;
+        }
+    }
+
     ScarEngineConfig cfg;
     scar_lean_default_config(&cfg, d_model);
     cfg.num_mos_experts          = experts;
@@ -310,11 +384,12 @@ static int cmd_train(int argc, char** argv) {
             &ag, has_shard ? &shard_mv : NULL, uscar_path, has_stel ? &stel_mv : NULL, out_path, &rep
         );
         if (ag_rc == 0) {
-            printf("[scar_lean auto-grow | CUDA 80GB] trigger=%s@%u | d=%u->%u M->%u E->%u | loss %.4f->%.4f->%.4f | handoff_cos=%.7f export_cos=%.7f | SCache_delta=%zu B -> '%s'\n",
+            printf("[scar_lean auto-grow | CUDA 80GB] trigger=%s@%u | d=%u->%u M->%u E->%u | loss %.4f->%.4f->%.4f | handoff_cos=%.7f export_cos=%.7f | SCache_delta=%zu B | best='%s' final='%s'\n",
                    scar_grow_trigger_label(rep.trigger_reason), rep.promote_step,
                    rep.phase1_d_world, rep.phase2_d_world, rep.phase2_cycles, rep.phase2_experts,
                    rep.loss_t0, rep.loss_at_promote, rep.loss_final,
-                   rep.handoff_logit_cos, rep.export_logit_cos, rep.scache_delta_bytes, out_path);
+                   rep.handoff_logit_cos, rep.export_logit_cos, rep.scache_delta_bytes,
+                   rep.best_sfield_path[0] ? rep.best_sfield_path : "(none)", out_path);
         }
         free(batch_buf); free(ooc_buf);
         if (has_stel) scar_mmap_close(&stel_mv);
@@ -349,12 +424,17 @@ static int cmd_train(int argc, char** argv) {
 
         size_t base_scache = c_st.total_allocated_bytes;
         double t0 = scar_now_ms();
-        float first_loss = 0.0f, last_loss = 0.0f;
+        float first_loss = 0.0f, last_loss = 0.0f, best_loss = FLT_MAX;
+        int best_saved = 0;
+        const uint32_t ckpt_every = (steps >= 100u) ? (steps / 10u) : 10u;
 
-        for (uint32_t s = 0u; s < steps; ++s) {
+        for (uint32_t s = 0u; rc == 0 && s < steps; ++s) {
             uint32_t slot = s & 1u;
             if (s >= 2u) {
-                scar_titan_cuda_wait_h2d_copy(c_eng);
+                if (scar_titan_cuda_wait_h2d_copy(c_eng) != 0) {
+                    rc = 1;
+                    break;
+                }
             }
             if (has_shard) {
                 if (scar_shard_sample_batch(&shard_mv, (uint64_t)s, batch, seq_len, h_batch_pin[slot], h_ooc_pin[slot]) != 0) {
@@ -366,19 +446,46 @@ static int cmd_train(int argc, char** argv) {
                 memset(h_ooc_pin[slot], 0, bt);
             }
             float lr_scale = scar_cli_cosine_lr_scale(s, steps, cosine_lr, lr_min_scale);
-            int sync_now = (s == 0u || s + 1u == steps) ? 1 : 0;
+            int sync_now = (s == 0u || s + 1u == steps || ((s + 1u) % ckpt_every == 0u)) ? 1 : 0;
+            /* Always keep hot step 100% Zero-Sync on GPU; flush telemetry only at explicit boundaries */
             if (scar_titan_cuda_train_step_no_grad(
                     c_eng, &c_st, h_batch_pin[slot], h_ooc_pin[slot], batch, seq_len,
-                    lr_e8 * lr_scale, lr_pole * lr_scale, 0, sync_now) != 0) {
+                    lr_e8 * lr_scale, lr_pole * lr_scale, 0, 0) != 0) {
                 rc = 1;
                 break;
             }
             if (sync_now) {
                 ScarTitanStepMetrics tm;
                 memset(&tm, 0, sizeof(tm));
-                scar_titan_cuda_flush_metrics(c_eng, &tm);
+                if (scar_titan_cuda_flush_metrics(c_eng, &tm) != 0) {
+                    rc = 1;
+                    break;
+                }
                 if (s == 0u) first_loss = tm.loss_total;
                 last_loss = tm.loss_total;
+                if (scar_isfinite_f32(tm.loss_tsallis_cap) && tm.loss_tsallis_cap >= 0.0f &&
+                    (!best_saved || tm.loss_tsallis_cap < best_loss)) {
+                    char* tmp_best = NULL;
+                    if (scar_lean_alloc_tmp_path(best_path, "tmp", &tmp_best) != 0) {
+                        rc = 1;
+                        break;
+                    }
+                    if (scar_titan_cuda_anneal_and_export_v9(c_eng, tmp_best) == 0 &&
+                        rename(tmp_best, best_path) == 0) {
+                        free(tmp_best);
+                        if (has_uscar && scar_copy_file_atomic(uscar_path, best_uscar_path) != 0) {
+                            rc = 1;
+                            break;
+                        }
+                        best_loss = tm.loss_tsallis_cap;
+                        best_saved = 1;
+                    } else {
+                        unlink(tmp_best);
+                        free(tmp_best);
+                        rc = 1;
+                        break;
+                    }
+                }
                 if (has_stel) {
                     float sc16[16];
                     memset(sc16, 0, sizeof(sc16));
@@ -390,15 +497,39 @@ static int cmd_train(int argc, char** argv) {
                 }
             }
         }
-        scar_titan_cuda_wait_h2d_copy(c_eng);
+        if (scar_titan_cuda_wait_h2d_copy(c_eng) != 0) {
+            rc = 1;
+        }
         double dt_ms = scar_now_ms() - t0;
         if (rc == 0) {
-            rc = (scar_titan_cuda_anneal_and_export_v9(c_eng, out_path) == 0) ? 0 : 1;
+            char* tmp_out = NULL;
+            if (scar_lean_alloc_tmp_path(out_path, "tmp", &tmp_out) != 0) {
+                rc = 1;
+            } else {
+                if (scar_titan_cuda_anneal_and_export_v9(c_eng, tmp_out) == 0 &&
+                    rename(tmp_out, out_path) == 0) {
+                    rc = 0;
+                } else {
+                    unlink(tmp_out);
+                    rc = 1;
+                }
+                free(tmp_out);
+            }
+            if (rc == 0 && !best_saved) {
+                if (scar_copy_file_atomic(out_path, best_path) != 0 ||
+                    (has_uscar && scar_copy_file_atomic(uscar_path, best_uscar_path) != 0)) {
+                    rc = 1;
+                } else {
+                    best_saved = 1;
+                    best_loss = last_loss;
+                }
+            }
         }
-        printf("[scar_lean train | CUDA] steps=%u | d=%u | B=%u T=%u | loss %.4f -> %.4f | %.2f ms/step | SCache=%zu B (delta=%zu B) -> '%s'\n",
-               steps, cfg.d_world, batch, seq_len, first_loss, last_loss,
+        printf("[scar_lean train | CUDA] steps=%u | d=%u | B=%u T=%u | loss %.4f -> %.4f (best=%.4f) | %.2f ms/step | SCache=%zu B (delta=%zu B) | best='%s' final='%s'\n",
+               steps, cfg.d_world, batch, seq_len, first_loss, last_loss, best_saved ? best_loss : last_loss,
                dt_ms / (double)steps, c_st.total_allocated_bytes,
-               c_st.total_allocated_bytes - base_scache, out_path);
+               c_st.total_allocated_bytes - base_scache,
+               best_saved ? best_path : "(none)", out_path);
 
         scar_titan_cuda_free_pinned(h_batch_pin[0]);
         scar_titan_cuda_free_pinned(h_batch_pin[1]);
@@ -433,7 +564,8 @@ static int cmd_train(int argc, char** argv) {
     }
 
     size_t base_scache = st.total_allocated_bytes;
-    float first_loss = 0.0f, last_loss = 0.0f;
+    float first_loss = 0.0f, last_loss = 0.0f, best_loss = FLT_MAX;
+    int best_saved = 0;
     uint32_t tot_e8 = 0u, tot_tern = 0u;
     uint32_t steps_executed = 0u;
     uint32_t trigger_reason = SCAR_GROW_TRIGGER_NONE;
@@ -447,7 +579,7 @@ static int cmd_train(int argc, char** argv) {
     float prev_ema_cap = 0.0f;
     double t0 = scar_now_ms();
 
-    for (uint32_t s = 0u; s < steps; ++s) {
+    for (uint32_t s = 0u; rc == 0 && s < steps; ++s) {
         if (has_shard) {
             if (scar_shard_sample_batch(&shard_mv, (uint64_t)s, batch, seq_len, batch_buf, ooc_buf) != 0) {
                 rc = 1;
@@ -474,6 +606,30 @@ static int cmd_train(int argc, char** argv) {
         tot_e8   += m.e8_cell_transitions;
         tot_tern += m.ternary_flips;
         steps_executed = s + 1u;
+
+        if (scar_isfinite_f32(m.loss_tsallis_cap) && m.loss_tsallis_cap >= 0.0f &&
+            (!best_saved || m.loss_tsallis_cap < best_loss)) {
+            char* tmp_best = NULL;
+            if (scar_lean_alloc_tmp_path(best_path, "tmp", &tmp_best) != 0) {
+                rc = 1;
+                break;
+            }
+            if (scar_lean_cpu_export_v9(tr, tmp_best) == 0 &&
+                rename(tmp_best, best_path) == 0) {
+                free(tmp_best);
+                if (has_uscar && scar_copy_file_atomic(uscar_path, best_uscar_path) != 0) {
+                    rc = 1;
+                    break;
+                }
+                best_loss = m.loss_tsallis_cap;
+                best_saved = 1;
+            } else {
+                unlink(tmp_best);
+                free(tmp_best);
+                rc = 1;
+                break;
+            }
+        }
 
         if (has_stel) {
             float sc16[16];
@@ -519,12 +675,14 @@ static int cmd_train(int argc, char** argv) {
         if (trigger_reason == SCAR_GROW_TRIGGER_NONE) {
             trigger_reason = SCAR_GROW_TRIGGER_MAX_LEAN_BUDGET;
         }
-        size_t tmp_cap = strlen(out_path) + 32u;
-        char* tmp_lean_v9 = (char*)malloc(tmp_cap);
-        if (tmp_lean_v9 == NULL) {
+        char* tmp_lean_v9 = NULL;
+        char* tmp_out = NULL;
+        if (scar_lean_alloc_tmp_path(out_path, "phase1_lean.tmp", &tmp_lean_v9) != 0 ||
+            scar_lean_alloc_tmp_path(out_path, "tmp", &tmp_out) != 0) {
+            free(tmp_lean_v9);
+            free(tmp_out);
             rc = 1;
         } else {
-            snprintf(tmp_lean_v9, tmp_cap, "%s.phase1_lean.tmp", out_path);
             (void)scar_lean_cpu_consolidate_v1_domain(tr, 0.50f);
             if (scar_lean_cpu_export_v9(tr, tmp_lean_v9) != 0) {
                 rc = 1;
@@ -537,30 +695,68 @@ static int cmd_train(int argc, char** argv) {
                 uint32_t te = (grow_experts > 0u) ? grow_experts : (cfg.num_mos_experts * 4u);
                 uint32_t tk = (grow_topk > 0u) ? grow_topk : cfg.mos_top_k;
                 int e3d_ovr = has_3d_ovr ? (enable_3d ? 1 : 0) : 1;
-                rc = (scar_promote_and_grow_v9(
-                          tmp_lean_v9, out_path, td, td, td, tdk,
-                          tm, te, tk, 1, e3d_ovr) == 0) ? 0 : 1;
-                if (rc == 0) {
-                    printf("[scar_lean auto-grow | Phase-1 Handoff] trigger=%s@%u | V1 consolidated + 7-axis Zero-Shock promoted d=%u->%u M=%u->%u E=%u->%u K=%u->%u -> '%s'\n",
-                           scar_grow_trigger_label(trigger_reason), steps_executed,
-                           cfg.d_world, td, cfg.num_cycles, tm, cfg.num_mos_experts, te, cfg.mos_top_k, tk, out_path);
-                    printf("  [Zero-Facade Notice] Stage-2 Titan UVV(8,16) deep training runs 100%% on CUDA 80GB (`scar_train --auto-grow`); '%s' is ready for Zero-Copy Apple Metal/MPS inference (`scar_lean infer --backend metal`).\n",
-                           out_path);
+                if (scar_promote_and_grow_v9(
+                        tmp_lean_v9, tmp_out, td, td, td, tdk,
+                        tm, te, tk, 1, e3d_ovr) == 0 &&
+                    rename(tmp_out, out_path) == 0) {
+                    rc = 0;
+                    if (!best_saved) {
+                        if (scar_copy_file_atomic(out_path, best_path) != 0 ||
+                            (has_uscar && scar_copy_file_atomic(uscar_path, best_uscar_path) != 0)) {
+                            rc = 1;
+                        } else {
+                            best_saved = 1;
+                            best_loss = last_loss;
+                        }
+                    }
+                    if (rc == 0) {
+                        printf("[scar_lean auto-grow | Phase-1 Handoff] trigger=%s@%u | V1 consolidated + 7-axis Zero-Shock promoted d=%u->%u M=%u->%u E=%u->%u K=%u->%u -> '%s'\n",
+                               scar_grow_trigger_label(trigger_reason), steps_executed,
+                               cfg.d_world, td, cfg.num_cycles, tm, cfg.num_mos_experts, te, cfg.mos_top_k, tk, out_path);
+                        printf("  [Zero-Facade Notice] Stage-2 Titan UVV(8,16) deep training runs 100%% on CUDA 80GB (`scar_train --auto-grow`); '%s' is ready for Zero-Copy Apple Metal/MPS inference (`scar_lean infer --backend metal`).\n",
+                               out_path);
+                    }
+                } else {
+                    unlink(tmp_out);
+                    rc = 1;
                 }
             }
             unlink(tmp_lean_v9);
             free(tmp_lean_v9);
+            free(tmp_out);
         }
     } else if (rc == 0) {
-        rc = (scar_lean_cpu_export_v9(tr, out_path) == 0) ? 0 : 1;
+        char* tmp_out = NULL;
+        if (scar_lean_alloc_tmp_path(out_path, "tmp", &tmp_out) != 0) {
+            rc = 1;
+        } else {
+            if (scar_lean_cpu_export_v9(tr, tmp_out) == 0 &&
+                rename(tmp_out, out_path) == 0) {
+                rc = 0;
+            } else {
+                unlink(tmp_out);
+                rc = 1;
+            }
+            free(tmp_out);
+        }
+        if (rc == 0 && !best_saved) {
+            if (scar_copy_file_atomic(out_path, best_path) != 0 ||
+                (has_uscar && scar_copy_file_atomic(uscar_path, best_uscar_path) != 0)) {
+                rc = 1;
+            } else {
+                best_saved = 1;
+                best_loss = last_loss;
+            }
+        }
     }
 
     double bytes_sec = ((double)steps_executed * (double)bt * 1000.0) / fmax(dt_ms, 1e-6);
-    printf("[scar_lean train] steps=%u | d=%u | r=(%u+%ux%u) | 3d=%u | prop_so2=%u | loss %.4f -> %.4f | e8_jumps=%u tern_flips=%u | %.2f ms/step (%.0f B/s) | SCache=%zu B (delta=%zu B) -> '%s'\n",
+    printf("[scar_lean train] steps=%u | d=%u | r=(%u+%ux%u) | 3d=%u | prop_so2=%u | loss %.4f -> %.4f (best=%.4f) | e8_jumps=%u tern_flips=%u | %.2f ms/step (%.0f B/s) | SCache=%zu B (delta=%zu B) | best='%s' final='%s'\n",
            steps_executed, cfg.d_world, cfg.base_rank, cfg.mos_top_k, cfg.mos_rank, cfg.enable_point_3d, cfg.enable_proper_time_phase,
-           first_loss, last_loss, tot_e8, tot_tern,
+           first_loss, last_loss, best_saved ? best_loss : last_loss, tot_e8, tot_tern,
            dt_ms / (double)((steps_executed > 0u) ? steps_executed : 1u), bytes_sec,
-           st.total_allocated_bytes, st.total_allocated_bytes - base_scache, out_path);
+           st.total_allocated_bytes, st.total_allocated_bytes - base_scache,
+           best_saved ? best_path : "(none)", out_path);
 
     scar_cpu_bus_state_free(&st);
     scar_lean_cpu_free(tr);
@@ -1218,27 +1414,36 @@ static int cmd_bench(int argc, char** argv) {
 
 #ifdef SCAR_HAS_METAL
     {
-        ScarMetalEngine* m_eng = NULL;
-        ScarBusStateO1 m_st, c_st1;
-        memset(&m_st, 0, sizeof(m_st));
-        memset(&c_st1, 0, sizeof(c_st1));
-        if (scar_metal_engine_load_zero_copy(path_lean0, NULL, &m_eng) == 0) {
-            if (scar_metal_bus_state_init(m_eng, batch, &m_st) == 0 &&
-                scar_cpu_bus_state_init(eng_off, batch, &c_st1) == 0 &&
-                scar_cpu_forward_sequence(eng_off, &c_st1, batch_buf, batch, seq_len, log_pre, NULL, NULL, NULL) == 0 &&
-                scar_metal_forward_sequence(m_eng, &m_st, batch_buf, batch, seq_len, log_post, NULL, NULL, NULL) == 0) {
-                double m_cos = cosine_similarity_f32(log_pre, log_post, bt * 256u);
-                printf(" [5] Apple Metal Zero-Copy Parity: zero_copy=%d | logit_cos = %.7f\n",
-                       scar_metal_is_zero_copy_verified(m_eng), m_cos);
+        if (!scar_metal_is_available()) {
+            if (getenv("GITHUB_ACTIONS") != NULL && getenv("SCAR_REQUIRE_METAL") == NULL) {
+                printf(" [5] Apple Metal Zero-Copy Parity: [SKIP] virtualized CI runner without Metal device\n");
             } else {
+                fprintf(stderr, "Error: Apple Metal GPU device unavailable in bench.\n");
                 bench_err = 1;
             }
         } else {
-            bench_err = 1;
+            ScarMetalEngine* m_eng = NULL;
+            ScarBusStateO1 m_st, c_st1;
+            memset(&m_st, 0, sizeof(m_st));
+            memset(&c_st1, 0, sizeof(c_st1));
+            if (scar_metal_engine_load_zero_copy(path_lean0, NULL, &m_eng) == 0) {
+                if (scar_metal_bus_state_init(m_eng, batch, &m_st) == 0 &&
+                    scar_cpu_bus_state_init(eng_off, batch, &c_st1) == 0 &&
+                    scar_cpu_forward_sequence(eng_off, &c_st1, batch_buf, batch, seq_len, log_pre, NULL, NULL, NULL) == 0 &&
+                    scar_metal_forward_sequence(m_eng, &m_st, batch_buf, batch, seq_len, log_post, NULL, NULL, NULL) == 0) {
+                    double m_cos = cosine_similarity_f32(log_pre, log_post, bt * 256u);
+                    printf(" [5] Apple Metal Zero-Copy Parity: zero_copy=%d | logit_cos = %.7f\n",
+                           scar_metal_is_zero_copy_verified(m_eng), m_cos);
+                } else {
+                    bench_err = 1;
+                }
+            } else {
+                bench_err = 1;
+            }
+            scar_cpu_bus_state_free(&c_st1);
+            scar_metal_bus_state_free(&m_st);
+            scar_metal_engine_free(m_eng);
         }
-        scar_cpu_bus_state_free(&c_st1);
-        scar_metal_bus_state_free(&m_st);
-        scar_metal_engine_free(m_eng);
     }
 #endif
 

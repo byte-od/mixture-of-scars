@@ -16,6 +16,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -201,6 +202,62 @@ static inline float scar_cli_cosine_lr_scale(
     double progress = (double)s / (double)(total_steps - 1u);
     double cos_val = 0.5 * (1.0 + cos(3.14159265358979323846 * progress));
     return (float)((double)ms + (1.0 - (double)ms) * cos_val);
+}
+
+/* Single-source "<stem>.sfield.scar" -> "<stem>.best.sfield.scar" path derivation (AGENTS.md §4.3) */
+static inline int scar_cli_derive_best_sfield_path(
+    const char* out_path,
+    char* out_best,
+    size_t cap
+) {
+    if (out_best != NULL && cap > 0u) out_best[0] = '\0';
+    if (out_path == NULL || out_path[0] == '\0' || out_best == NULL || cap < 32u) {
+        return -1;
+    }
+    const size_t plen = strlen(out_path);
+    if (plen >= cap) {
+        return -1;
+    }
+    int n = 0;
+    if (plen > 12u && strcmp(out_path + plen - 12u, ".sfield.scar") == 0) {
+        n = snprintf(out_best, cap, "%.*s.best.sfield.scar", (int)(plen - 12u), out_path);
+    } else if (plen > 5u && strcmp(out_path + plen - 5u, ".scar") == 0) {
+        n = snprintf(out_best, cap, "%.*s.best.scar", (int)(plen - 5u), out_path);
+    } else {
+        n = snprintf(out_best, cap, "%s.best.sfield.scar", out_path);
+    }
+    if (n <= 0 || (size_t)n >= cap) {
+        out_best[0] = '\0';
+        return -1;
+    }
+    return 0;
+}
+
+/* Single-source "<stem>.uscar" -> "<stem>.best.uscar" path derivation (AGENTS.md §4.3) */
+static inline int scar_cli_derive_best_uscar_path(
+    const char* uscar_path,
+    char* out_best,
+    size_t cap
+) {
+    if (out_best != NULL && cap > 0u) out_best[0] = '\0';
+    if (uscar_path == NULL || uscar_path[0] == '\0' || out_best == NULL || cap < 16u) {
+        return -1;
+    }
+    const size_t len = strlen(uscar_path);
+    if (len >= cap) {
+        return -1;
+    }
+    int n = 0;
+    if (len > 6u && strcmp(uscar_path + len - 6u, ".uscar") == 0) {
+        n = snprintf(out_best, cap, "%.*s.best.uscar", (int)(len - 6u), uscar_path);
+    } else {
+        n = snprintf(out_best, cap, "%s.best.uscar", uscar_path);
+    }
+    if (n <= 0 || (size_t)n >= cap) {
+        out_best[0] = '\0';
+        return -1;
+    }
+    return 0;
 }
 
 #ifdef __cplusplus

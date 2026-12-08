@@ -17,6 +17,8 @@
 #endif
 
 #include "scar_cuda_common.cuh"
+#include "scar_cli_args.h"
+#include "scar_codec_internal.h"
 
 #include <atomic>
 #include <errno.h>
@@ -7197,23 +7199,7 @@ extern "C" int scar_titan_cuda_point_flow_3d_infer(
     return 0;
 }
 
-/* Exact binary mirror of ScarGhostArenaHeader in scar_engine_cpu.c (magic 0x53434152474A4D50ULL) */
-struct ScarCudaGhostArenaHeader {
-    uint64_t magic;
-    uint32_t d_cap;
-    uint32_t max_branches;
-    uint32_t horizon_steps;
-    uint32_t pad0;
-    size_t   off_cand_bytes;
-    size_t   off_branch_seq;
-    size_t   off_pref_hw_raw;
-    size_t   off_branch_hw_flow;
-    size_t   off_branch_hw_raw;
-    size_t   off_virt_dk;
-    size_t   off_virt_du;
-    size_t   off_virt_gm;
-    size_t   off_work_f32;
-};
+/* Uses canonical ScarGhostArenaHeader & scar_ghost_arena_verify_header from scar_operator_core.h (ADV-04) */
 
 /* Stage 1: Causal 7-tap Fibonacci Wave + Rep1..3 + Morpheme Span + Mandatory GoldenSlice + x_qkv + Tri-Compass Input */
 __global__ void scar_gj_wave_goldenslice_kernel(
@@ -8537,53 +8523,18 @@ extern "C" int scar_titan_cuda_speculative_ghost_jump(
         return -1;
     }
 
-    /* Fail-closed validation of optional host VirtualGhostJumpDelta arena (magic "SCARGJMP") */
+    /* Single-source Law-1 validation of optional host VirtualGhostJumpDelta arena (10 spans, incl. off_work_f32) */
     bool populate_gj_arena = false;
-    ScarCudaGhostArenaHeader gj_hdr;
+    ScarGhostArenaHeader gj_hdr;
     memset(&gj_hdr, 0, sizeof(gj_hdr));
     if (gj->delta_arena != nullptr) {
-        if (((uintptr_t)gj->delta_arena & 7u) != 0u ||
-            gj->byte_footprint < sizeof(ScarCudaGhostArenaHeader)) {
-            return -1;
-        }
-        memcpy(&gj_hdr, gj->delta_arena, sizeof(gj_hdr));
-        if (gj_hdr.magic != 0x53434152474A4D50ULL ||
-            gj_hdr.max_branches == 0u || gj_hdr.max_branches > 64u ||
-            gj_hdr.horizon_steps == 0u || gj_hdr.horizon_steps > 32u ||
-            gj_hdr.max_branches < K_br || gj_hdr.horizon_steps < H_st ||
-            gj_hdr.d_cap < df || gj_hdr.d_cap < dw || gj_hdr.d_cap < db ||
-            gj_hdr.d_cap < dk || gj_hdr.d_cap < G) {
-            return -1;
-        }
-        ScarSpan64 spans[9];
-        spans[0].lo = 0ULL;
-        spans[0].hi = (uint64_t)sizeof(ScarCudaGhostArenaHeader);
-        auto check_slab = [&](size_t span_idx, size_t slab_off, size_t n1, size_t n2, size_t n3, size_t esz) -> bool {
-            if (slab_off < sizeof(ScarCudaGhostArenaHeader)) return false;
-            if (esz >= sizeof(float) && (slab_off & 3u) != 0u) return false;
-            size_t cnt = n1;
-            if (n2 > 0u && cnt > SIZE_MAX / n2) return false;
-            cnt *= n2;
-            if (n3 > 0u && cnt > SIZE_MAX / n3) return false;
-            cnt *= n3;
-            if (cnt > 0u && esz > SIZE_MAX / cnt) return false;
-            size_t nb = cnt * esz;
-            if (slab_off > gj->byte_footprint || nb > gj->byte_footprint - slab_off) return false;
-            spans[span_idx].lo = (uint64_t)slab_off;
-            spans[span_idx].hi = (uint64_t)slab_off + (uint64_t)nb;
-            return true;
-        };
-        if (!check_slab(1u, gj_hdr.off_cand_bytes,     gj_hdr.max_branches, 1u, 1u, sizeof(uint8_t)) ||
-            !check_slab(2u, gj_hdr.off_branch_seq,     gj_hdr.max_branches, gj_hdr.horizon_steps, 1u, sizeof(uint8_t)) ||
-            !check_slab(3u, gj_hdr.off_pref_hw_raw,    1u, gj_hdr.d_cap, 1u, sizeof(float)) ||
-            !check_slab(4u, gj_hdr.off_branch_hw_flow, gj_hdr.max_branches, gj_hdr.horizon_steps, gj_hdr.d_cap, sizeof(float)) ||
-            !check_slab(5u, gj_hdr.off_branch_hw_raw,  gj_hdr.max_branches, gj_hdr.horizon_steps, gj_hdr.d_cap, sizeof(float)) ||
-            !check_slab(6u, gj_hdr.off_virt_dk,        (size_t)gj_hdr.horizon_steps + 2u, gj_hdr.d_cap, 1u, sizeof(float)) ||
-            !check_slab(7u, gj_hdr.off_virt_du,        (size_t)gj_hdr.horizon_steps + 2u, gj_hdr.d_cap, 1u, sizeof(float)) ||
-            !check_slab(8u, gj_hdr.off_virt_gm,        (size_t)gj_hdr.horizon_steps + 2u, gj_hdr.d_cap, 1u, sizeof(float))) {
-            return -1;
-        }
-        if (!scar_spans64_verify_disjoint(spans, 9u)) {
+        uint32_t min_d_cap = 64u;
+        if (df > min_d_cap) min_d_cap = df;
+        if (dw > min_d_cap) min_d_cap = dw;
+        if (db > min_d_cap) min_d_cap = db;
+        if (dk > min_d_cap) min_d_cap = dk;
+        if (G  > min_d_cap) min_d_cap = G;
+        if (scar_ghost_arena_verify_header(gj->delta_arena, gj->byte_footprint, K_br, H_st, min_d_cap, &gj_hdr) != 0) {
             return -1;
         }
         populate_gj_arena = true;
@@ -9420,100 +9371,6 @@ static size_t scar_count_engine_e8_blocks(const ScarTitanCudaEngine* eng) {
     return (blk > 0u) ? blk : 1u;
 }
 
-static int scar_derive_best_sfield_path(const char* out_path, char* best_out, size_t cap) {
-    if (best_out && cap > 0u) best_out[0] = '\0';
-    if (!out_path || out_path[0] == '\0' || !best_out || cap < 32u) return -1;
-    size_t len = strlen(out_path);
-    if (len >= cap) return -1;
-    int n = 0;
-    if (len > 12u && strcmp(out_path + len - 12u, ".sfield.scar") == 0) {
-        n = snprintf(best_out, cap, "%.*s.best.sfield.scar", (int)(len - 12u), out_path);
-    } else if (len > 5u && strcmp(out_path + len - 5u, ".scar") == 0) {
-        n = snprintf(best_out, cap, "%.*s.best.scar", (int)(len - 5u), out_path);
-    } else {
-        n = snprintf(best_out, cap, "%s.best.sfield.scar", out_path);
-    }
-    if (n <= 0 || (size_t)n >= cap) {
-        best_out[0] = '\0';
-        return -1;
-    }
-    return 0;
-}
-
-static int scar_derive_best_uscar_path(const char* uscar_path, char* best_out, size_t cap) {
-    if (best_out && cap > 0u) best_out[0] = '\0';
-    if (!uscar_path || uscar_path[0] == '\0' || !best_out || cap < 16u) return -1;
-    size_t len = strlen(uscar_path);
-    if (len >= cap) return -1;
-    int n = 0;
-    if (len > 6u && strcmp(uscar_path + len - 6u, ".uscar") == 0) {
-        n = snprintf(best_out, cap, "%.*s.best.uscar", (int)(len - 6u), uscar_path);
-    } else {
-        n = snprintf(best_out, cap, "%s.best.uscar", uscar_path);
-    }
-    if (n <= 0 || (size_t)n >= cap) {
-        best_out[0] = '\0';
-        return -1;
-    }
-    return 0;
-}
-
-static int scar_copy_file_atomic(const char* src_path, const char* dst_path) {
-    if (!src_path || !dst_path || src_path[0] == '\0' || dst_path[0] == '\0') return -1;
-    if (strcmp(src_path, dst_path) == 0) return -1;
-    static std::atomic<uint32_t> s_copy_seq{0u};
-    uint32_t seq = s_copy_seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
-    char tmp_path[640];
-    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d.%u", dst_path, (int)getpid(), seq);
-    if (n <= 0 || (size_t)n >= sizeof(tmp_path)) return -1;
-
-    FILE* fin = fopen(src_path, "rb");
-    if (!fin) return -1;
-    FILE* fout = fopen(tmp_path, "wb");
-    if (!fout) {
-        fclose(fin);
-        return -1;
-    }
-    uint8_t* buf = (uint8_t*)malloc(65536u);
-    if (!buf) {
-        fclose(fout);
-        fclose(fin);
-        unlink(tmp_path);
-        return -1;
-    }
-    int rc = 0;
-    for (;;) {
-        size_t nr = fread(buf, 1u, 65536u, fin);
-        if (nr > 0u) {
-            if (fwrite(buf, 1u, nr, fout) != nr) {
-                rc = -1;
-                break;
-            }
-        }
-        if (nr < 65536u) {
-            if (ferror(fin)) rc = -1;
-            break;
-        }
-    }
-    free(buf);
-    if (rc == 0 && fflush(fout) != 0) rc = -1;
-    if (rc == 0) {
-        int fd = fileno(fout);
-        if (fd >= 0 && fsync(fd) != 0) rc = -1;
-    }
-    if (fclose(fout) != 0) rc = -1;
-    fclose(fin);
-    if (rc != 0) {
-        unlink(tmp_path);
-        return -1;
-    }
-    if (rename(tmp_path, dst_path) != 0) {
-        unlink(tmp_path);
-        return -1;
-    }
-    return 0;
-}
-
 extern "C" int scar_titan_cuda_auto_grow_train(
     const ScarAutoGrowConfig* cfg_in,
     const ScarMmapView* shard_mmap,
@@ -9587,15 +9444,15 @@ extern "C" int scar_titan_cuda_auto_grow_train(
     rep.phase2_d_world = d1;
     rep.phase2_cycles  = M1;
     rep.phase2_experts = E1;
-    if (scar_derive_best_sfield_path(out_sfield_path, rep.best_sfield_path, sizeof(rep.best_sfield_path)) != 0 ||
-        strcmp(out_sfield_path, rep.best_sfield_path) == 0) {
+    if (scar_cli_derive_best_sfield_path(out_sfield_path, rep.best_sfield_path, sizeof(rep.best_sfield_path)) != 0 ||
+        scar_paths_may_alias(out_sfield_path, rep.best_sfield_path)) {
         return -1;
     }
     char best_uscar_path[512];
     best_uscar_path[0] = '\0';
     if (uscar_path != nullptr && uscar_path[0] != '\0') {
-        if (scar_derive_best_uscar_path(uscar_path, best_uscar_path, sizeof(best_uscar_path)) != 0 ||
-            strcmp(uscar_path, best_uscar_path) == 0) {
+        if (scar_cli_derive_best_uscar_path(uscar_path, best_uscar_path, sizeof(best_uscar_path)) != 0 ||
+            scar_paths_may_alias(uscar_path, best_uscar_path)) {
             return -1;
         }
     }

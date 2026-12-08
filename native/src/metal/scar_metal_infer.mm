@@ -34,6 +34,8 @@
 #include <unordered_map>
 #include <vector>
 
+#include "scar_metal_loader.h"
+
 #include "scar_api.h"
 #include "scar_codec_internal.h"
 #include "scar_containers.h"
@@ -219,23 +221,7 @@ struct HostGhostJumpParams {
 };
 static_assert(sizeof(HostGhostJumpParams) == 112, "HostGhostJumpParams must be 112 bytes");
 
-/* Exact binary mirror of ScarGhostArenaHeader in scar_engine_cpu.c (magic 0x53434152474A4D50ULL) */
-struct MetalGhostArenaHeader {
-    uint64_t magic;
-    uint32_t d_cap;
-    uint32_t max_branches;
-    uint32_t horizon_steps;
-    uint32_t pad0;
-    size_t   off_cand_bytes;
-    size_t   off_branch_seq;
-    size_t   off_pref_hw_raw;
-    size_t   off_branch_hw_flow;
-    size_t   off_branch_hw_raw;
-    size_t   off_virt_dk;
-    size_t   off_virt_du;
-    size_t   off_virt_gm;
-    size_t   off_work_f32;
-};
+/* Uses canonical ScarGhostArenaHeader & scar_ghost_arena_verify_header from scar_operator_core.h (ADV-04) */
 
 struct MetalBusArenaPrefix {
     uint64_t  magic;
@@ -367,158 +353,14 @@ static bool verify_uscar_v2_header_and_bounds(const uint8_t* base, size_t byte_l
     return true;
 }
 
-/* Single-source-of-truth Metal library loader:
- *   1. Precompiled AOT scar.metallib (unless SCAR_METAL_FORCE_JIT / SCAR_METAL_FORCE_EMBEDDED is set)
- *   2. Direct disk read of scar_infer_shaders.metal compiled with fastMathEnabled = NO */
+/* Single-source Metal AOT/JIT loader shared via scar_metal_loader.h (PAIR-03) */
 static id<MTLLibrary> load_scar_metal_library(id<MTLDevice> device) {
-    NSError* err = nil;
-    NSFileManager* fm = [NSFileManager defaultManager];
-
-    Dl_info dl_info;
-    NSString* dylib_dir = nil;
-    if (dladdr((const void*)&load_scar_metal_library, &dl_info) != 0 && dl_info.dli_fname != nullptr) {
-        NSString* dylib_path = [NSString stringWithUTF8String:dl_info.dli_fname];
-        dylib_dir = [dylib_path stringByDeletingLastPathComponent];
-    }
-
-    const char* force_jit_env = getenv("SCAR_METAL_FORCE_JIT");
-    const char* force_emb_env = getenv("SCAR_METAL_FORCE_EMBEDDED");
-    const char* log_load_env  = getenv("SCAR_METAL_LOG_LOAD");
-    const bool log_load = (log_load_env != nullptr && log_load_env[0] == '1');
-    const bool force_source_jit =
-        (force_jit_env != nullptr && force_jit_env[0] == '1') ||
-        (force_emb_env != nullptr && force_emb_env[0] == '1');
-
-    if (!force_source_jit) {
-        NSMutableArray<NSString*>* candidate_metallibs = [NSMutableArray array];
-        const char* env_lib = getenv("SCAR_METALLIB_PATH");
-        if (env_lib && env_lib[0] != '\0') {
-            [candidate_metallibs addObject:[NSString stringWithUTF8String:env_lib]];
-        }
-        if (dylib_dir != nil) {
-            [candidate_metallibs addObject:[dylib_dir stringByAppendingPathComponent:@"scar.metallib"]];
-        }
-        [candidate_metallibs addObject:@"build/scar.metallib"];
-        [candidate_metallibs addObject:@"scar.metallib"];
-
-        for (NSString* p in candidate_metallibs) {
-            if ([fm fileExistsAtPath:p]) {
-                err = nil;
-                id<MTLLibrary> lib = [device newLibraryWithURL:[NSURL fileURLWithPath:p] error:&err];
-                if (lib != nil) {
-                    if (log_load) {
-                        fprintf(stderr, "[ScarMetalEngine] Loaded AOT metallib: %s\n", [p UTF8String]);
-                    }
-                    return lib;
-                }
-                if (env_lib != nullptr && env_lib[0] != '\0' &&
-                    [p isEqualToString:[NSString stringWithUTF8String:env_lib]]) {
-                    fprintf(stderr, "[ScarMetalEngine] Warning: failed to load SCAR_METALLIB_PATH '%s': %s\n",
-                            env_lib, err ? [[err localizedDescription] UTF8String] : "unknown");
-                }
-            }
-        }
-    }
-
-    NSMutableArray<NSString*>* shader_paths = [NSMutableArray array];
-    const char* env_src = getenv("SCAR_METAL_SHADER_PATH");
-    if (env_src && env_src[0] != '\0') {
-        [shader_paths addObject:[NSString stringWithUTF8String:env_src]];
-    }
-    if (dylib_dir != nil) {
-        [shader_paths addObject:[dylib_dir stringByAppendingPathComponent:@"../src/metal/scar_infer_shaders.metal"]];
-        [shader_paths addObject:[dylib_dir stringByAppendingPathComponent:@"scar_infer_shaders.metal"]];
-    }
-    {
-        NSString* file_macro = [NSString stringWithUTF8String:__FILE__];
-        NSString* src_dir = [file_macro stringByDeletingLastPathComponent];
-        if (src_dir != nil && [src_dir length] > 0) {
-            [shader_paths addObject:[src_dir stringByAppendingPathComponent:@"scar_infer_shaders.metal"]];
-        }
-    }
-    [shader_paths addObject:@"src/metal/scar_infer_shaders.metal"];
-    [shader_paths addObject:@"native/src/metal/scar_infer_shaders.metal"];
-
-    NSString* msl_source = nil;
-    NSString* loaded_shader_path = nil;
-    for (NSString* sp in shader_paths) {
-        if ([fm fileExistsAtPath:sp]) {
-            msl_source = [NSString stringWithContentsOfFile:sp encoding:NSUTF8StringEncoding error:nil];
-            if (msl_source != nil && [msl_source length] > 0) {
-                loaded_shader_path = sp;
-                break;
-            }
-        }
-    }
-    if (msl_source == nil || [msl_source length] == 0) {
-        fprintf(stderr, "[ScarMetalEngine] Could not locate scar.metallib or scar_infer_shaders.metal\n");
-        return nil;
-    }
-
-    /* Resolve #include "scar_math_2e_core.inc" in-memory for runtime MSL JIT (newLibraryWithSource) */
-    NSRange inc_range = [msl_source rangeOfString:@"#include \"scar_math_2e_core.inc\""];
-    if (inc_range.location != NSNotFound) {
-        NSMutableArray<NSString*>* inc_paths = [NSMutableArray array];
-        if (loaded_shader_path != nil) {
-            NSString* sh_dir = [loaded_shader_path stringByDeletingLastPathComponent];
-            if (sh_dir != nil && [sh_dir length] > 0) {
-                [inc_paths addObject:[sh_dir stringByAppendingPathComponent:@"../../include/scar_math_2e_core.inc"]];
-                [inc_paths addObject:[sh_dir stringByAppendingPathComponent:@"scar_math_2e_core.inc"]];
-            }
-        }
-        if (dylib_dir != nil) {
-            [inc_paths addObject:[dylib_dir stringByAppendingPathComponent:@"../include/scar_math_2e_core.inc"]];
-            [inc_paths addObject:[dylib_dir stringByAppendingPathComponent:@"scar_math_2e_core.inc"]];
-        }
-        {
-            NSString* file_macro = [NSString stringWithUTF8String:__FILE__];
-            NSString* src_dir = [file_macro stringByDeletingLastPathComponent];
-            if (src_dir != nil && [src_dir length] > 0) {
-                [inc_paths addObject:[src_dir stringByAppendingPathComponent:@"../../include/scar_math_2e_core.inc"]];
-            }
-        }
-        [inc_paths addObject:@"include/scar_math_2e_core.inc"];
-        [inc_paths addObject:@"native/include/scar_math_2e_core.inc"];
-
-        NSString* inc_source = nil;
-        for (NSString* ip in inc_paths) {
-            if ([fm fileExistsAtPath:ip]) {
-                inc_source = [NSString stringWithContentsOfFile:ip encoding:NSUTF8StringEncoding error:nil];
-                if (inc_source != nil && [inc_source length] > 0) {
-                    break;
-                }
-            }
-        }
-        if (inc_source == nil || [inc_source length] == 0) {
-            fprintf(stderr, "[ScarMetalEngine] Could not locate include/scar_math_2e_core.inc for runtime MSL JIT\n");
-            return nil;
-        }
-        msl_source = [msl_source stringByReplacingCharactersInRange:inc_range withString:inc_source];
-    }
-
-    MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
-#if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
-    if (@available(macOS 15.0, *)) {
-        opts.mathMode = MTLMathModeSafe; /* Mandatory FTZ-immune IEEE-754 subnormal / FLT_MAX / NaN parity! */
-    } else
-#endif
-    {
-#pragma clang diagnostic push
-#pragma clang diagnostic ignored "-Wdeprecated-declarations"
-        opts.fastMathEnabled = NO;
-#pragma clang diagnostic pop
-    }
-
-    err = nil;
-    id<MTLLibrary> jit_lib = [device newLibraryWithSource:msl_source options:opts error:&err];
-    if (jit_lib == nil) {
-        fprintf(stderr, "[ScarMetalEngine] MSL compilation failed: %s\n",
-                err ? [[err localizedDescription] UTF8String] : "unknown error");
-    } else if (log_load) {
-        fprintf(stderr, "[ScarMetalEngine] Loaded runtime MSL JIT (fastMathEnabled=NO): %s\n",
-                loaded_shader_path ? [loaded_shader_path UTF8String] : "<unknown>");
-    }
-    return jit_lib;
+    return scar_metal_load_library_common(
+        device,
+        (const void*)&load_scar_metal_library,
+        "ScarMetalEngine",
+        nil
+    );
 }
 
 } /* anonymous namespace */
@@ -2622,53 +2464,17 @@ int scar_metal_speculative_ghost_jump(
     }
     const uint32_t out_qkv = it_qkv->second.rows;
 
-    /* Fail-closed validation of optional host VirtualGhostJumpDelta arena (magic "SCARGJMP") */
+    /* Single-source Law-1 validation of optional host VirtualGhostJumpDelta arena (10 spans, incl. off_work_f32) */
     bool populate_gj_arena = false;
-    MetalGhostArenaHeader gj_hdr = {};
+    ScarGhostArenaHeader gj_hdr = {};
     if (gj->delta_arena != nullptr) {
-        if (((uintptr_t)gj->delta_arena & 7u) != 0u ||
-            gj->byte_footprint < sizeof(MetalGhostArenaHeader)) {
-            return -1;
-        }
-        memcpy(&gj_hdr, gj->delta_arena, sizeof(gj_hdr));
-        if (gj_hdr.magic != 0x53434152474A4D50ULL ||
-            gj_hdr.max_branches == 0u || gj_hdr.max_branches > 64u ||
-            gj_hdr.horizon_steps == 0u || gj_hdr.horizon_steps > 32u ||
-            gj_hdr.max_branches < K_br || gj_hdr.horizon_steps < H_st ||
-            gj_hdr.d_cap < df || gj_hdr.d_cap < dw || gj_hdr.d_cap < db ||
-            gj_hdr.d_cap < dk || gj_hdr.d_cap < G) {
-            return -1;
-        }
-        ScarSpan64 spans[9];
-        spans[0].lo = 0ULL;
-        spans[0].hi = (uint64_t)sizeof(MetalGhostArenaHeader);
-        auto check_slab = [&](size_t slab_off, size_t n1, size_t n2, size_t n3, size_t esz, size_t align_mask, ScarSpan64& out_sp) -> bool {
-            if (slab_off < sizeof(MetalGhostArenaHeader) || (slab_off & align_mask) != 0u) {
-                return false;
-            }
-            size_t cnt = n1;
-            if (n2 > 0u && cnt > SIZE_MAX / n2) return false;
-            cnt *= n2;
-            if (n3 > 0u && cnt > SIZE_MAX / n3) return false;
-            cnt *= n3;
-            if (cnt > 0u && esz > SIZE_MAX / cnt) return false;
-            size_t nb = cnt * esz;
-            if (slab_off > gj->byte_footprint || nb > gj->byte_footprint - slab_off) {
-                return false;
-            }
-            out_sp.lo = (uint64_t)slab_off;
-            out_sp.hi = (uint64_t)slab_off + (uint64_t)nb;
-            return true;
-        };
-        if (!check_slab(gj_hdr.off_cand_bytes,     gj_hdr.max_branches, 1u, 1u, sizeof(uint8_t), 0u, spans[1]) ||
-            !check_slab(gj_hdr.off_branch_seq,     gj_hdr.max_branches, gj_hdr.horizon_steps, 1u, sizeof(uint8_t), 0u, spans[2]) ||
-            !check_slab(gj_hdr.off_pref_hw_raw,    1u, gj_hdr.d_cap, 1u, sizeof(float), 3u, spans[3]) ||
-            !check_slab(gj_hdr.off_branch_hw_flow, gj_hdr.max_branches, gj_hdr.horizon_steps, gj_hdr.d_cap, sizeof(float), 3u, spans[4]) ||
-            !check_slab(gj_hdr.off_branch_hw_raw,  gj_hdr.max_branches, gj_hdr.horizon_steps, gj_hdr.d_cap, sizeof(float), 3u, spans[5]) ||
-            !check_slab(gj_hdr.off_virt_dk,        (size_t)gj_hdr.horizon_steps + 2u, gj_hdr.d_cap, 1u, sizeof(float), 3u, spans[6]) ||
-            !check_slab(gj_hdr.off_virt_du,        (size_t)gj_hdr.horizon_steps + 2u, gj_hdr.d_cap, 1u, sizeof(float), 3u, spans[7]) ||
-            !check_slab(gj_hdr.off_virt_gm,        (size_t)gj_hdr.horizon_steps + 2u, gj_hdr.d_cap, 1u, sizeof(float), 3u, spans[8]) ||
-            !scar_spans64_verify_disjoint(spans, 9u)) {
+        uint32_t min_d_cap = 64u;
+        if (df > min_d_cap) min_d_cap = df;
+        if (dw > min_d_cap) min_d_cap = dw;
+        if (db > min_d_cap) min_d_cap = db;
+        if (dk > min_d_cap) min_d_cap = dk;
+        if (G  > min_d_cap) min_d_cap = G;
+        if (scar_ghost_arena_verify_header(gj->delta_arena, gj->byte_footprint, K_br, H_st, min_d_cap, &gj_hdr) != 0) {
             return -1;
         }
         populate_gj_arena = true;

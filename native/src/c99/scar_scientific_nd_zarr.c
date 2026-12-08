@@ -158,7 +158,8 @@ size_t scar_nd_max_encoded_bytes(const uint64_t* shape, uint32_t ndim, const Sca
     b += SCAR_ALIGN64_U64((uint64_t)ndim * sizeof(uint64_t));
     b += SCAR_ALIGN64_U64((uint64_t)d0 * (uint64_t)k_spec * sizeof(float));
     b += SCAR_ALIGN64_U64((((uint64_t)m_sp + 63ULL) >> 6) * sizeof(uint64_t));
-    uint32_t max_sp = (cfg != NULL && cfg->spatial_cfg.abs_tolerance <= 0.0 && cfg->spatial_cfg.max_rel_err <= 0.0f)
+    uint32_t max_sp = (cfg != NULL && cfg->spatial_cfg.exact_lossless == 0 &&
+                       cfg->spatial_cfg.abs_tolerance <= 0.0 && cfg->spatial_cfg.max_rel_err <= 0.0f)
                           ? cfg->max_3d_spikes
                           : total;
     if (max_sp > total) max_sp = total;
@@ -244,9 +245,10 @@ size_t scar_nd_encode_to_buf(
     if (k_spec > d0) k_spec = d0;
     if ((uint64_t)k_spec * (uint64_t)d1 > (uint64_t)UINT32_MAX) return 0u;
 
-    int use_abs_tol = (cfg.spatial_cfg.abs_tolerance > 0.0);
-    int use_rel_tol = (!use_abs_tol && cfg.spatial_cfg.max_rel_err > 0.0f);
-    uint32_t max_3d_sp = (use_abs_tol || use_rel_tol)
+    int use_exact   = (cfg.spatial_cfg.exact_lossless != 0);
+    int use_abs_tol = (!use_exact && cfg.spatial_cfg.abs_tolerance > 0.0);
+    int use_rel_tol = (!use_exact && !use_abs_tol && cfg.spatial_cfg.max_rel_err > 0.0f);
+    uint32_t max_3d_sp = (use_exact || use_abs_tol || use_rel_tol)
                              ? total_u32
                              : ((cfg.max_3d_spikes < total_u32) ? cfg.max_3d_spikes : total_u32);
 
@@ -255,10 +257,11 @@ size_t scar_nd_encode_to_buf(
     size_t emap_numel = emap_rows * (size_t)d2_flat;
     ScarSci2DConfig sp_cfg = cfg.spatial_cfg;
     sp_cfg.preserve_exact_zeros = 0;
-    if (use_abs_tol || use_rel_tol) {
+    if (use_exact || use_abs_tol || use_rel_tol) {
         /* 3D error bound is enforced exactly in 3D voxel space below */
         sp_cfg.abs_tolerance = 0.0;
         sp_cfg.max_rel_err = 0.0f;
+        sp_cfg.exact_lossless = 0;
     }
     size_t sc2d_cap = scar_sci2d_max_encoded_bytes((uint32_t)emap_rows, d2_flat, &sp_cfg);
     if (sc2d_cap == 0u) return 0u;
@@ -449,7 +452,9 @@ size_t scar_nd_encode_to_buf(
                                    ? fabs((double)ov - (double)rec_v)
                                    : (double)INFINITY;
                 int emit = 0;
-                if (use_abs_tol) {
+                if (use_exact) {
+                    if (scar_f32_to_bits(ov) != scar_f32_to_bits(rec_v)) emit = 1;
+                } else if (use_abs_tol) {
                     if (!isfinite(ov) || !isfinite(rec_v) || d_err > cfg.spatial_cfg.abs_tolerance) emit = 1;
                 } else if (use_rel_tol) {
                     if (!isfinite(ov) || !isfinite(rec_v) || d_err > (double)cfg.spatial_cfg.max_rel_err * fmax((double)max_abs_3d, 1e-38)) emit = 1;

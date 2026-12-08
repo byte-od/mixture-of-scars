@@ -324,29 +324,31 @@ static int test_t6_quebra6_o1_gather_and_metal(void) {
         CHECK(scar_v6_read_2d_block_o1(&bv, 0u, bv.blocks_per_row, dummy) != 0, "T6 OOB col_block rejected");
 
 #if defined(SCAR_HAS_METAL)
-        float gpu_out[16 * 64];
-        CHECK(scar_metal_sci2d_gather_blocks_zerocopy(&bv, q_rows, q_cblks, 16u, gpu_out) == 0,
-              "T6 Apple Metal Zero-Copy bytesNoCopy gather ok (mmap page-backed)");
-        double max_gpu_diff = 0.0;
-        for (size_t i = 0u; i < 16u * 64u; ++i) {
-            double d = fabs((double)cpu_out[i] - (double)gpu_out[i]);
-            if (d > max_gpu_diff) max_gpu_diff = d;
+        if (scar_metal_is_available()) {
+            float gpu_out[16 * 64];
+            CHECK(scar_metal_sci2d_gather_blocks_zerocopy(&bv, q_rows, q_cblks, 16u, gpu_out) == 0,
+                  "T6 Apple Metal Zero-Copy bytesNoCopy gather ok (mmap page-backed)");
+            double max_gpu_diff = 0.0;
+            for (size_t i = 0u; i < 16u * 64u; ++i) {
+                double d = fabs((double)cpu_out[i] - (double)gpu_out[i]);
+                if (d > max_gpu_diff) max_gpu_diff = d;
+            }
+            CHECK(max_gpu_diff < 1e-4, "T6 Apple Metal Zero-Copy matches CPU gather");
+            /* Also test non-mmap heap buffer safe fallback (C9: never wires unmapped partial trailing page!) */
+            uint8_t* heap_copy = (uint8_t*)malloc(mv.byte_len);
+            CHECK(heap_copy != NULL, "T6 heap copy alloc");
+            memcpy(heap_copy, mv.base_ptr, mv.byte_len);
+            ScarBlockViewV6 bv_heap;
+            CHECK(scar_block_view_v6_bind(heap_copy, mv.byte_len, 1, &bv_heap) == 0 && bv_heap.is_mmap_page_backed == 0,
+                  "T6 bind heap view");
+            float gpu_heap_out[16 * 64];
+            CHECK(scar_metal_sci2d_gather_blocks_zerocopy(&bv_heap, q_rows, q_cblks, 16u, gpu_heap_out) == 0,
+                  "T6 Apple Metal safe heap copy path ok");
+            for (size_t i = 0u; i < 16u * 64u; ++i) {
+                CHECK(fabs((double)cpu_out[i] - (double)gpu_heap_out[i]) < 1e-4, "T6 Metal heap path matches CPU");
+            }
+            free(heap_copy);
         }
-        CHECK(max_gpu_diff < 1e-4, "T6 Apple Metal Zero-Copy matches CPU gather");
-        /* Also test non-mmap heap buffer safe fallback (C9: never wires unmapped partial trailing page!) */
-        uint8_t* heap_copy = (uint8_t*)malloc(mv.byte_len);
-        CHECK(heap_copy != NULL, "T6 heap copy alloc");
-        memcpy(heap_copy, mv.base_ptr, mv.byte_len);
-        ScarBlockViewV6 bv_heap;
-        CHECK(scar_block_view_v6_bind(heap_copy, mv.byte_len, 1, &bv_heap) == 0 && bv_heap.is_mmap_page_backed == 0,
-              "T6 bind heap view");
-        float gpu_heap_out[16 * 64];
-        CHECK(scar_metal_sci2d_gather_blocks_zerocopy(&bv_heap, q_rows, q_cblks, 16u, gpu_heap_out) == 0,
-              "T6 Apple Metal safe heap copy path ok");
-        for (size_t i = 0u; i < 16u * 64u; ++i) {
-            CHECK(fabs((double)cpu_out[i] - (double)gpu_heap_out[i]) < 1e-4, "T6 Metal heap path matches CPU");
-        }
-        free(heap_copy);
 #endif
         scar_mmap_close(&mv);
         remove(tmp_p);
@@ -832,10 +834,12 @@ static int test_t13_stage1_adversarial_regressions(void) {
         CHECK(scar_v6_read_2d_block_o1(&bv, 7u, 0u, blk) == 0, "T13-R1 O(1) read");
         for (uint32_t j = 0u; j < 64u; ++j) CHECK(fabsf(blk[j] - 1.0f) < 1e-4f, "T13-R1 CPU O(1) == 1.0f");
 #if defined(SCAR_HAS_METAL)
-        uint32_t qr[1] = {7u}, qc[1] = {0u};
-        float gblk[64];
-        CHECK(scar_metal_sci2d_gather_blocks_zerocopy(&bv, qr, qc, 1u, gblk) == 0, "T13-R1 Metal gather");
-        for (uint32_t j = 0u; j < 64u; ++j) CHECK(fabsf(gblk[j] - 1.0f) < 1e-4f, "T13-R1 Metal O(1) == 1.0f");
+        if (scar_metal_is_available()) {
+            uint32_t qr[1] = {7u}, qc[1] = {0u};
+            float gblk[64];
+            CHECK(scar_metal_sci2d_gather_blocks_zerocopy(&bv, qr, qc, 1u, gblk) == 0, "T13-R1 Metal gather");
+            for (uint32_t j = 0u; j < 64u; ++j) CHECK(fabsf(gblk[j] - 1.0f) < 1e-4f, "T13-R1 Metal O(1) == 1.0f");
+        }
 #endif
         free(buf);
     }
@@ -862,12 +866,14 @@ static int test_t13_stage1_adversarial_regressions(void) {
             CHECK(isfinite(rec[i]), "T13-R2 CPU near-FLT_MAX finite (no +Inf overflow!)");
         }
 #if defined(SCAR_HAS_METAL)
-        ScarBlockViewV6 bv;
-        CHECK(scar_block_view_v6_bind(buf, len, 1, &bv) == 0, "T13-R2 bind");
-        uint32_t qr[2] = {0u, 15u}, qc[2] = {0u, 0u};
-        float gblk[128];
-        CHECK(scar_metal_sci2d_gather_blocks_zerocopy(&bv, qr, qc, 2u, gblk) == 0, "T13-R2 Metal gather");
-        for (size_t i = 0u; i < 128u; ++i) CHECK(isfinite(gblk[i]), "T13-R2 Metal near-FLT_MAX finite!");
+        if (scar_metal_is_available()) {
+            ScarBlockViewV6 bv;
+            CHECK(scar_block_view_v6_bind(buf, len, 1, &bv) == 0, "T13-R2 bind");
+            uint32_t qr[2] = {0u, 15u}, qc[2] = {0u, 0u};
+            float gblk[128];
+            CHECK(scar_metal_sci2d_gather_blocks_zerocopy(&bv, qr, qc, 2u, gblk) == 0, "T13-R2 Metal gather");
+            for (size_t i = 0u; i < 128u; ++i) CHECK(isfinite(gblk[i]), "T13-R2 Metal near-FLT_MAX finite!");
+        }
 #endif
         free(buf);
     }
@@ -2002,6 +2008,17 @@ static int test_t15_stage3_adversarial_regressions(void) {
         CHECK(write_tmp_bytes(patr, atr_trunc, sizeof(atr_trunc)) == 0, "T15-6 write trunc atr");
         CHECK(scar_io_load_wfdb212(phea, pdat, patr, &rec) != 0, "T15-6 H7 truncated .atr SKIP rejected");
 
+        /* ADV-05: Beat with sample_idx >= num_samples (t_cur = 1 >= 1) rejected fail-closed; t_cur = 0 accepted */
+        const uint8_t atr_oob_beat[4] = {0x01u, (1u << 2), 0x00u, 0x00u};
+        CHECK(write_tmp_bytes(patr, atr_oob_beat, sizeof(atr_oob_beat)) == 0, "T15-6 write oob beat atr");
+        CHECK(scar_io_load_wfdb212(phea, pdat, patr, &rec) != 0,
+              "T15-6 ADV-05 WFDB-212 beat with sample_idx >= num_samples rejected fail-closed");
+        const uint8_t atr_valid_beat[4] = {0x00u, (1u << 2), 0x00u, 0x00u};
+        CHECK(write_tmp_bytes(patr, atr_valid_beat, sizeof(atr_valid_beat)) == 0, "T15-6 write valid beat atr");
+        CHECK(scar_io_load_wfdb212(phea, pdat, patr, &rec) == 0 && rec.num_beats == 1u && rec.beats[0].sample_idx == 0,
+              "T15-6 ADV-05 WFDB-212 in-bounds beat at sample_idx=0 accepted");
+        scar_wfdb_record_free(&rec);
+
         /* R2/S3-DELTA-02: gain=1e-100 (underflows float to 0.0f -> 1/0 Inf) rejected fail-closed */
         const char* hea_bad_g = "rec 2 360 1\nrec.dat 212 1e-100(1024)/mV 11 1024 0 0 0 MLII\nrec.dat 212 200(1024)/mV 11 1024 0 0 0 V1\n";
         CHECK(write_tmp_bytes(phea, hea_bad_g, strlen(hea_bad_g)) == 0 &&
@@ -2901,15 +2918,17 @@ static int test_t17_m72_hardening(void) {
         CHECK(max_abs > 1e36f, "T17(ii-b) CHG-05 preserved >1e36f dynamic amplitude");
 
 #if defined(SCAR_HAS_METAL)
-        uint32_t qrow = 0u, qcblk = 0u;
-        float gpu64[64];
-        CHECK(scar_metal_sci2d_gather_blocks_zerocopy(&bv_hi, &qrow, &qcblk, 1u, gpu64) == 0,
-              "T17(ii-b) Metal Zero-Copy gather bscale=1.5e38f ok");
-        for (uint32_t j = 0u; j < 64u; ++j) {
-            CHECK(isfinite(gpu64[j]), "T17(ii-b) Metal bscale=1.5e38f all finite");
-            double denom = fmax(fabs((double)blk64[j]), 1.0);
-            double rel_d = fabs((double)blk64[j] - (double)gpu64[j]) / denom;
-            CHECK(rel_d < 1e-4, "T17(ii-b) Metal bscale=1.5e38f matches CPU gather (<1e-4 rel)");
+        if (scar_metal_is_available()) {
+            uint32_t qrow = 0u, qcblk = 0u;
+            float gpu64[64];
+            CHECK(scar_metal_sci2d_gather_blocks_zerocopy(&bv_hi, &qrow, &qcblk, 1u, gpu64) == 0,
+                  "T17(ii-b) Metal Zero-Copy gather bscale=1.5e38f ok");
+            for (uint32_t j = 0u; j < 64u; ++j) {
+                CHECK(isfinite(gpu64[j]), "T17(ii-b) Metal bscale=1.5e38f all finite");
+                double denom = fmax(fabs((double)blk64[j]), 1.0);
+                double rel_d = fabs((double)blk64[j] - (double)gpu64[j]) / denom;
+                CHECK(rel_d < 1e-4, "T17(ii-b) Metal bscale=1.5e38f matches CPU gather (<1e-4 rel)");
+            }
         }
 #endif
         free(buf);
@@ -3184,27 +3203,29 @@ static int test_t17_m72_hardening(void) {
               "T17(iv) Branch B oblique projector nulls jammer & preserves signal");
 
 #if defined(SCAR_HAS_METAL)
-        float* gpu_out  = (float*)malloc((size_t)D * T_obs * sizeof(float));
-        float* gpu_inpl = (float*)malloc((size_t)D * T_obs * sizeof(float));
-        CHECK(gpu_out && gpu_inpl, "T17(iv) Metal alloc");
-        memcpy(gpu_inpl, obs, (size_t)D * T_obs * sizeof(float));
-        CHECK(scar_metal_oblique_proj_apply_zerocopy(
-                  proj.u_j, proj.u_tilde_j, obs, gpu_out, D, T_obs, proj.eff_rank) == 0,
-              "T17(iv) Metal oblique projector out-of-place ok");
-        CHECK(scar_metal_oblique_proj_apply_zerocopy(
-                  proj.u_j, proj.u_tilde_j, gpu_inpl, gpu_inpl, D, T_obs, proj.eff_rank) == 0,
-              "T17(iv) Metal oblique projector in-place ok");
-        double max_oop = 0.0, max_inp = 0.0;
-        for (size_t i = 0u; i < (size_t)D * T_obs; ++i) {
-            CHECK(isfinite(gpu_out[i]) && isfinite(gpu_inpl[i]), "T17(iv) Metal oblique outputs finite");
-            double d_oop = fabs((double)cpu_out[i] - (double)gpu_out[i]);
-            double d_inp = fabs((double)cpu_out[i] - (double)gpu_inpl[i]);
-            if (d_oop > max_oop) max_oop = d_oop;
-            if (d_inp > max_inp) max_inp = d_inp;
+        if (scar_metal_is_available()) {
+            float* gpu_out  = (float*)malloc((size_t)D * T_obs * sizeof(float));
+            float* gpu_inpl = (float*)malloc((size_t)D * T_obs * sizeof(float));
+            CHECK(gpu_out && gpu_inpl, "T17(iv) Metal alloc");
+            memcpy(gpu_inpl, obs, (size_t)D * T_obs * sizeof(float));
+            CHECK(scar_metal_oblique_proj_apply_zerocopy(
+                      proj.u_j, proj.u_tilde_j, obs, gpu_out, D, T_obs, proj.eff_rank) == 0,
+                  "T17(iv) Metal oblique projector out-of-place ok");
+            CHECK(scar_metal_oblique_proj_apply_zerocopy(
+                      proj.u_j, proj.u_tilde_j, gpu_inpl, gpu_inpl, D, T_obs, proj.eff_rank) == 0,
+                  "T17(iv) Metal oblique projector in-place ok");
+            double max_oop = 0.0, max_inp = 0.0;
+            for (size_t i = 0u; i < (size_t)D * T_obs; ++i) {
+                CHECK(isfinite(gpu_out[i]) && isfinite(gpu_inpl[i]), "T17(iv) Metal oblique outputs finite");
+                double d_oop = fabs((double)cpu_out[i] - (double)gpu_out[i]);
+                double d_inp = fabs((double)cpu_out[i] - (double)gpu_inpl[i]);
+                if (d_oop > max_oop) max_oop = d_oop;
+                if (d_inp > max_inp) max_inp = d_inp;
+            }
+            CHECK(max_oop < 1e-5 && max_inp < 1e-5,
+                  "T17(iv) Metal oblique projector matches CPU (<1e-5) both out-of-place & in-place");
+            free(gpu_out); free(gpu_inpl);
         }
-        CHECK(max_oop < 1e-5 && max_inp < 1e-5,
-              "T17(iv) Metal oblique projector matches CPU (<1e-5) both out-of-place & in-place");
-        free(gpu_out); free(gpu_inpl);
 #endif
         scar_oblique_projector_free(&proj);
         free(cal); free(obs); free(cpu_out);
@@ -3263,20 +3284,22 @@ static int test_t17_m72_hardening(void) {
         CHECK(max_sub > 1.0e-44f, "T17(v) subnormal block non-zero preserved");
 
 #if defined(SCAR_HAS_METAL)
-        uint32_t qr = 0u, qc = 1u;
-        float gpu64[64];
-        CHECK(scar_metal_sci2d_gather_blocks_zerocopy(&bv, &qr, &qc, 1u, gpu64) == 0,
-              "T17(v) Metal Zero-Copy subnormal block gather ok");
-        float max_gpu_sub = 0.0f;
-        for (uint32_t j = 0u; j < 64u; ++j) {
-            CHECK(isfinite(gpu64[j]), "T17(v) Metal subnormal output finite");
-            CHECK(fabs((double)blk64[j] - (double)gpu64[j]) <= 3.0e-45,
-                  "T17(v) Metal subnormal block matches CPU gather");
-            CHECK(fabs((double)mat[64u + j] - (double)gpu64[j]) <= 1.3e-44,
-                  "T17(v) Metal subnormal block obeys abs_tolerance parity");
-            if (fabsf(gpu64[j]) > max_gpu_sub) max_gpu_sub = fabsf(gpu64[j]);
+        if (scar_metal_is_available()) {
+            uint32_t qr = 0u, qc = 1u;
+            float gpu64[64];
+            CHECK(scar_metal_sci2d_gather_blocks_zerocopy(&bv, &qr, &qc, 1u, gpu64) == 0,
+                  "T17(v) Metal Zero-Copy subnormal block gather ok");
+            float max_gpu_sub = 0.0f;
+            for (uint32_t j = 0u; j < 64u; ++j) {
+                CHECK(isfinite(gpu64[j]), "T17(v) Metal subnormal output finite");
+                CHECK(fabs((double)blk64[j] - (double)gpu64[j]) <= 3.0e-45,
+                      "T17(v) Metal subnormal block matches CPU gather");
+                CHECK(fabs((double)mat[64u + j] - (double)gpu64[j]) <= 1.3e-44,
+                      "T17(v) Metal subnormal block obeys abs_tolerance parity");
+                if (fabsf(gpu64[j]) > max_gpu_sub) max_gpu_sub = fabsf(gpu64[j]);
+            }
+            CHECK(max_gpu_sub > 1.0e-44f, "T17(v) Metal subnormal block non-zero preserved");
         }
-        CHECK(max_gpu_sub > 1.0e-44f, "T17(v) Metal subnormal block non-zero preserved");
 #endif
         free(buf);
     }
@@ -3336,20 +3359,22 @@ static int test_t17_m72_hardening(void) {
               "T17(vi) CHG-05 CPU tot_e=-200 decoded ~6.22e-31f (not flushed to 0.0f!)");
 
 #if defined(SCAR_HAS_METAL)
-        uint32_t qrow = 0u, qcblk = 0u;
-        float gpu64[64];
-        CHECK(scar_metal_sci2d_gather_blocks_zerocopy(&bv_neg, &qrow, &qcblk, 1u, gpu64) == 0,
-              "T17(vi) Metal gather tot_e=-200 ok");
-        float max_gpu = 0.0f;
-        for (uint32_t j = 0u; j < 64u; ++j) {
-            CHECK(isfinite(gpu64[j]), "T17(vi) Metal tot_e=-200 finite");
-            double denom = fmax(fabs((double)blk64[j]), 1.0e-34);
-            CHECK(fabs((double)blk64[j] - (double)gpu64[j]) / denom < 1.0e-4,
-                  "T17(vi) Metal tot_e=-200 matches CPU gather (<1e-4 rel)");
-            if (fabsf(gpu64[j]) > max_gpu) max_gpu = fabsf(gpu64[j]);
+        if (scar_metal_is_available()) {
+            uint32_t qrow = 0u, qcblk = 0u;
+            float gpu64[64];
+            CHECK(scar_metal_sci2d_gather_blocks_zerocopy(&bv_neg, &qrow, &qcblk, 1u, gpu64) == 0,
+                  "T17(vi) Metal gather tot_e=-200 ok");
+            float max_gpu = 0.0f;
+            for (uint32_t j = 0u; j < 64u; ++j) {
+                CHECK(isfinite(gpu64[j]), "T17(vi) Metal tot_e=-200 finite");
+                double denom = fmax(fabs((double)blk64[j]), 1.0e-34);
+                CHECK(fabs((double)blk64[j] - (double)gpu64[j]) / denom < 1.0e-4,
+                      "T17(vi) Metal tot_e=-200 matches CPU gather (<1e-4 rel)");
+                if (fabsf(gpu64[j]) > max_gpu) max_gpu = fabsf(gpu64[j]);
+            }
+            CHECK(max_gpu > 1.0e-31f && max_gpu < 5.0e-30f,
+                  "T17(vi) CHG-05 Metal tot_e=-200 decoded ~6.22e-31f (not flushed to 0.0f!)");
         }
-        CHECK(max_gpu > 1.0e-31f && max_gpu < 5.0e-30f,
-              "T17(vi) CHG-05 Metal tot_e=-200 decoded ~6.22e-31f (not flushed to 0.0f!)");
 #endif
         free(buf);
     }
@@ -3620,13 +3645,15 @@ static int test_t17_m72_hardening(void) {
         }
         CHECK(max_cpu_a > 1.0e-13f, "T17(x-a) CPU decoded ~4.7e-13f lattice contribution");
 #if defined(SCAR_HAS_METAL)
-        uint32_t qr = 0u, qc = 0u;
-        float gpu_a[64];
-        CHECK(scar_metal_sci2d_gather_blocks_zerocopy(&bv_a, &qr, &qc, 1u, gpu_a) == 0, "T17(x-a) Metal gather ok");
-        for (uint32_t j = 0u; j < 64u; ++j) {
-            double denom = fmax(fabs((double)cpu_a[j]), 1.0e-22);
-            CHECK(isfinite(gpu_a[j]) && fabs((double)cpu_a[j] - (double)gpu_a[j]) / denom < 1.0e-4,
-                  "T17(x-a) Metal subnormal bscale + ADAPTIVE_D4 matches CPU (not dropped!)");
+        if (scar_metal_is_available()) {
+            uint32_t qr = 0u, qc = 0u;
+            float gpu_a[64];
+            CHECK(scar_metal_sci2d_gather_blocks_zerocopy(&bv_a, &qr, &qc, 1u, gpu_a) == 0, "T17(x-a) Metal gather ok");
+            for (uint32_t j = 0u; j < 64u; ++j) {
+                double denom = fmax(fabs((double)cpu_a[j]), 1.0e-22);
+                CHECK(isfinite(gpu_a[j]) && fabs((double)cpu_a[j] - (double)gpu_a[j]) / denom < 1.0e-4,
+                      "T17(x-a) Metal subnormal bscale + ADAPTIVE_D4 matches CPU (not dropped!)");
+            }
         }
 #endif
 
@@ -3652,12 +3679,15 @@ static int test_t17_m72_hardening(void) {
         }
         CHECK(max_cpu_b > 1.0e+18f && max_cpu_b < 2.0e+18f, "T17(x-b) CPU decoded ~2^60 from subnormal gamma");
 #if defined(SCAR_HAS_METAL)
-        float gpu_b[64];
-        CHECK(scar_metal_sci2d_gather_blocks_zerocopy(&bv_b, &qr, &qc, 1u, gpu_b) == 0, "T17(x-b) Metal gather ok");
-        for (uint32_t j = 0u; j < 64u; ++j) {
-            double denom = fmax(fabs((double)cpu_b[j]), 1.0e+12);
-            CHECK(isfinite(gpu_b[j]) && fabs((double)cpu_b[j] - (double)gpu_b[j]) / denom < 1.0e-4,
-                  "T17(x-b) Metal subnormal gamma*2^+200 matches CPU ~2^60 (zero FTZ!)");
+        if (scar_metal_is_available()) {
+            uint32_t qr = 0u, qc = 0u;
+            float gpu_b[64];
+            CHECK(scar_metal_sci2d_gather_blocks_zerocopy(&bv_b, &qr, &qc, 1u, gpu_b) == 0, "T17(x-b) Metal gather ok");
+            for (uint32_t j = 0u; j < 64u; ++j) {
+                double denom = fmax(fabs((double)cpu_b[j]), 1.0e+12);
+                CHECK(isfinite(gpu_b[j]) && fabs((double)cpu_b[j] - (double)gpu_b[j]) / denom < 1.0e-4,
+                      "T17(x-b) Metal subnormal gamma*2^+200 matches CPU ~2^60 (zero FTZ!)");
+            }
         }
 #endif
         free(buf);
@@ -3726,11 +3756,166 @@ static int test_t17_m72_hardening(void) {
         free(nd_tr); free(ndb);
     }
 
-    printf("[PASS] T17: M7-2 Hardening (CHG-01 46/300-dec Ruiz & F64 tol/specials/DBL_MAX, CHG-02 1e+22/1e-34, CHG-05 1.5e38f/2e-44f/tot_e=-200/FTZ-immune, CHG-03 buf+1, TRAP-02 SZR6 v1<->v2, CH-6b/6c Law-1, Oblique Metal)\n");
+    /* T17(xii): ADV-02 SC2DSCAR v2 FP64 bilateral Ruiz exp2 < -149 (preserve_exact_zeros=0, max_point_spikes=0)
+     *           + Matrix B 64x64 sub-floor 1e-30f survival under max_rel_err=0.05f */
+    {
+        const uint32_t R = 8u, C = 64u;
+        float mat[8 * 64], rec[8 * 64];
+        for (uint32_t r = 0u; r < R; ++r) {
+            for (uint32_t c = 0u; c < C; ++c) {
+                if (r == 0u) mat[r * C + c] = (c == 0u) ? 1.0e+38f : 1.0e-30f;
+                else         mat[r * C + c] = (c == 0u) ? 1.0e-38f : 0.0f;
+            }
+        }
+        for (int rank_case = 0; rank_case < 2; ++rank_case) {
+            ScarSci2DConfig cfg;
+            scar_sci2d_default_config(&cfg, SCAR_SCI2D_CODEC_D4_VQ4);
+            cfg.preserve_exact_zeros = 0;
+            cfg.max_point_spikes = 0u;
+            cfg.max_scar_rank = (rank_case == 0) ? 0u : 4u;
+            cfg.mad_shock_sigma = 0.0f;
+            size_t cap = scar_sci2d_max_encoded_bytes(R, C, &cfg);
+            uint8_t* buf = (uint8_t*)malloc(cap);
+            CHECK(buf != NULL, "T17(xii) alloc ADV-02");
+            size_t len = scar_sci2d_encode_to_buf(mat, R, C, &cfg, NULL, buf, cap);
+            CHECK(len > 0u, "T17(xii) ADV-02 encode ok");
+
+            ScarBlockViewV6 bv;
+            CHECK(scar_block_view_v6_bind(buf, len, 1, &bv) == 0, "T17(xii) ADV-02 bind ok");
+            CHECK((bv.subflags2d & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) == 0u,
+                  "T17(xii) ADV-02 stayed compressed (not RAW_BYPASS)");
+            int16_t ce1 = scar_bv6_col_exp2(&bv, 1u);
+            CHECK(ce1 < -149 && ce1 >= -300,
+                  "T17(xii) ADV-02 FP64 bilateral Pass-2 reached col_exp2 < -149 without float32 clamp!");
+
+            CHECK(scar_sci2d_decode_from_buf(buf, len, NULL, rec, (size_t)R * C, NULL, NULL) == (size_t)R * C,
+                  "T17(xii) ADV-02 decode ok");
+            for (uint32_t c = 1u; c < C; ++c) {
+                double rel = fabs((double)rec[c] - 1.0e-30) / 1.0e-30;
+                CHECK(isfinite(rec[c]) && rec[c] > 0.0f && rel < 0.05,
+                      "T17(xii) ADV-02 Row-0 1.0e-30f survived within <5% (not zeroed!)");
+            }
+            CHECK(isfinite(rec[0]) && fabs((double)rec[0] - 1.0e+38) / 1.0e+38 < 0.05,
+                  "T17(xii) ADV-02 Row-0 1.0e+38f preserved within <5%");
+#if defined(SCAR_HAS_METAL)
+            if (scar_metal_is_available()) {
+                uint32_t qr = 0u, qc = 0u;
+                float gblk[64];
+                CHECK(scar_metal_sci2d_gather_blocks_zerocopy(&bv, &qr, &qc, 1u, gblk) == 0,
+                      "T17(xii) ADV-02 Metal gather ok");
+                for (uint32_t c = 0u; c < C; ++c) {
+                    double denom = fmax(fabs((double)rec[c]), 1.0e-34);
+                    CHECK(isfinite(gblk[c]) && fabs((double)rec[c] - (double)gblk[c]) / denom < 1.0e-4,
+                          "T17(xii) ADV-02 Metal gather matches CPU on exp2 < -149");
+                }
+            }
+#endif
+            free(buf);
+        }
+
+        /* Matrix B (64x64) in SC2DSCAR v2 with max_rel_err=0.05f must protect 1.0e-30f sub-floor entries */
+        const uint32_t RB = 64u, CB = 64u;
+        float* matb = (float*)malloc((size_t)RB * CB * sizeof(float));
+        float* recb = (float*)malloc((size_t)RB * CB * sizeof(float));
+        CHECK(matb && recb, "T17(xii) alloc matb");
+        for (uint32_t r = 0u; r < RB; ++r) {
+            for (uint32_t c = 0u; c < CB; ++c) {
+                matb[(size_t)r * CB + c] = (r < 32u) ? 3.4e+38f : ((c == 0u) ? 1.0e-10f : 1.0e-30f);
+            }
+        }
+        ScarSci2DConfig cfgb;
+        scar_sci2d_default_config(&cfgb, SCAR_SCI2D_CODEC_GOSSET_E8);
+        cfgb.max_rel_err = 0.05f;
+        cfgb.max_scar_rank = 4u;
+        size_t capb = scar_sci2d_max_encoded_bytes(RB, CB, &cfgb);
+        uint8_t* bufb = (uint8_t*)malloc(capb);
+        CHECK(bufb != NULL, "T17(xii) alloc bufb");
+        size_t lenb = scar_sci2d_encode_to_buf(matb, RB, CB, &cfgb, NULL, bufb, capb);
+        CHECK(lenb > 0u && scar_sci2d_decode_from_buf(bufb, lenb, NULL, recb, (size_t)RB * CB, NULL, NULL) == (size_t)RB * CB,
+              "T17(xii) Matrix B SC2DSCAR v2 encode/decode ok");
+        for (size_t i = 0u; i < (size_t)RB * CB; ++i) {
+            double rel = fabs((double)matb[i] - (double)recb[i]) / fabs((double)matb[i]);
+            CHECK(isfinite(recb[i]) && recb[i] != 0.0f && rel <= 0.05001,
+                  "T17(xii) Matrix B SC2DSCAR v2 protected every 1.0e-30f within 5%!");
+        }
+        free(bufb);
+
+        /* V701-ADV-01: Dead-zone [1/max_rel_err, 1024] regressions in SC2DSCAR v2:
+         *   (a) Matrix B 64x64 variant with 2.0e-13f alongside 1.0e-10f & 3.4e+38f
+         *   (b) Single-block 1x64 with col 0 = 1.0f, cols 1..63 = 2.0e-3f under max_rel_err=0.05f */
+        for (uint32_t r = 0u; r < RB; ++r) {
+            for (uint32_t c = 0u; c < CB; ++c) {
+                matb[(size_t)r * CB + c] = (r < 32u) ? 3.4e+38f : ((c == 0u) ? 1.0e-10f : 2.0e-13f);
+            }
+        }
+        bufb = (uint8_t*)malloc(capb);
+        CHECK(bufb != NULL, "T17(xii) alloc bufb2");
+        lenb = scar_sci2d_encode_to_buf(matb, RB, CB, &cfgb, NULL, bufb, capb);
+        CHECK(lenb > 0u && scar_sci2d_decode_from_buf(bufb, lenb, NULL, recb, (size_t)RB * CB, NULL, NULL) == (size_t)RB * CB,
+              "T17(xii) V701-ADV-01 Matrix B 2e-13f encode/decode ok");
+        for (size_t i = 0u; i < (size_t)RB * CB; ++i) {
+            double rel = fabs((double)matb[i] - (double)recb[i]) / fabs((double)matb[i]);
+            CHECK(isfinite(recb[i]) && recb[i] != 0.0f && rel <= 0.05001,
+                  "T17(xii) V701-ADV-01 Matrix B 2e-13f dead-zone entry protected within 5%");
+        }
+        free(bufb); free(matb); free(recb);
+
+        {
+            float sblk[64], srec[64];
+            sblk[0] = 1.0f;
+            for (uint32_t c = 1u; c < 64u; ++c) sblk[c] = 2.0e-3f;
+            size_t caps = scar_sci2d_max_encoded_bytes(1u, 64u, &cfgb);
+            uint8_t* bufs = (uint8_t*)malloc(caps);
+            CHECK(bufs != NULL, "T17(xii) alloc bufs");
+            size_t lens = scar_sci2d_encode_to_buf(sblk, 1u, 64u, &cfgb, NULL, bufs, caps);
+            CHECK(lens > 0u && scar_sci2d_decode_from_buf(bufs, lens, NULL, srec, 64u, NULL, NULL) == 64u,
+                  "T17(xii) V701-ADV-01 1x64 encode/decode ok");
+            for (uint32_t c = 0u; c < 64u; ++c) {
+                double rel = fabs((double)sblk[c] - (double)srec[c]) / fabs((double)sblk[c]);
+                CHECK(isfinite(srec[c]) && srec[c] != 0.0f && rel <= 0.05001,
+                      "T17(xii) V701-ADV-01 1x64 2.0e-3f protected within 5%");
+            }
+            free(bufs);
+        }
+
+        /* V701-ADV-02: Compressible SC2DSCAR v2 exact_lossless preserves -NaN, qNaN & sNaN bit-exact */
+        {
+            const uint32_t RN = 16u, CN = 64u;
+            const size_t NN = (size_t)RN * CN;
+            float* mn = (float*)calloc(NN, sizeof(float));
+            float* rn = (float*)calloc(NN, sizeof(float));
+            CHECK(mn && rn, "T17(xii) alloc nan");
+            const uint32_t kBits[4] = { 0x7FC01234u, 0xFFC00000u, 0xFFC05678u, 0x7F800001u };
+            for (size_t k = 0u; k < 4u; ++k) memcpy(&mn[5u + k * 19u], &kBits[k], sizeof(uint32_t));
+            ScarSci2DConfig cfgn;
+            scar_sci2d_default_config(&cfgn, SCAR_SCI2D_CODEC_GOSSET_E8);
+            cfgn.exact_lossless = 1;
+            size_t capn = scar_sci2d_max_encoded_bytes(RN, CN, &cfgn);
+            uint8_t* bufn = (uint8_t*)malloc(capn);
+            CHECK(bufn != NULL, "T17(xii) alloc bufn");
+            size_t lenn = scar_sci2d_encode_to_buf(mn, RN, CN, &cfgn, NULL, bufn, capn);
+            CHECK(lenn > 0u && scar_sci2d_decode_from_buf(bufn, lenn, NULL, rn, NN, NULL, NULL) == NN &&
+                  memcmp(mn, rn, NN * sizeof(float)) == 0,
+                  "T17(xii) V701-ADV-02 SC2DSCAR v2 exact_lossless preserved -NaN/qNaN/sNaN bit-exact");
+            free(bufn); free(mn); free(rn);
+        }
+    }
+
+    printf("[PASS] T17: M7-2/v7.0.1 Hardening (CHG-01 46/300-dec Ruiz, ADV-02/V701-ADV-01..02, CHG-02/05 FTZ-immune, CHG-03 buf+1, TRAP-02 SZR6 v1<->v2, CH-6b/6c Law-1, Oblique Metal)\n");
     return 0;
 }
 
 int main(void) {
+#if defined(SCAR_HAS_METAL) && SCAR_HAS_METAL
+    if (!scar_metal_is_available()) {
+        if (getenv("GITHUB_ACTIONS") != NULL && getenv("SCAR_REQUIRE_METAL") == NULL) {
+            printf("[SKIP] test_scar_scientific_adversarial Metal checks: Metal GPU unavailable on headless CI runner\n");
+        } else {
+            fprintf(stderr, "[FAIL] Metal GPU unavailable for Metal-enabled test_scar_scientific_adversarial\n");
+            return 1;
+        }
+    }
+#endif
     printf("=== Sovereign Scientific ScarCodec & Physics Lab Adversarial Suite ===\n");
     if (test_t1_nat01_rank_starvation() != 0) return 1;
     if (test_t2_nat02_heterogeneous_rows() != 0) return 1;

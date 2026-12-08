@@ -18,6 +18,8 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
+#include "scar_cli_args.h"
+#include "scar_codec_internal.h"
 #include "scar_model_layout.h"
 
 #include <float.h>
@@ -1193,11 +1195,15 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
             }
         }
         if (lean_bin != NULL) {
-            char p_cli_ok[512], p_cli_bad[512], cmd[2048];
+            char p_cli_ok[512], p_cli_ok_best[512], p_cli_bad[512], p_cli_bad_best[512], cmd[2048];
             (void)scar_fmt_tmp_path(p_cli_ok,  sizeof(p_cli_ok),  "scar_lean_cli_cos_%d.sfield.scar",     pid);
             (void)scar_fmt_tmp_path(p_cli_bad, sizeof(p_cli_bad), "scar_lean_cli_bad_%d.sfield.scar",     pid);
+            (void)scar_cli_derive_best_sfield_path(p_cli_ok,  p_cli_ok_best,  sizeof(p_cli_ok_best));
+            (void)scar_cli_derive_best_sfield_path(p_cli_bad, p_cli_bad_best, sizeof(p_cli_bad_best));
             unlink(p_cli_ok);
+            unlink(p_cli_ok_best);
             unlink(p_cli_bad);
+            unlink(p_cli_bad_best);
 
             /* Positive cases: standard --cosine-lr, --steps 1 boundary (0.0), and --auto-grow with subnormal 1e-42 */
             static const char* const kGoodArgs[3] = {
@@ -1207,17 +1213,24 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
             };
             for (int gi = 0; gi < 3; ++gi) {
                 unlink(p_cli_ok);
+                unlink(p_cli_ok_best);
                 snprintf(cmd, sizeof(cmd),
                          "%s train --d-model 64 --batch 1 --seq-len 16 %s --out %s >/dev/null 2>&1",
                          lean_bin, kGoodArgs[gi], p_cli_ok);
                 int rc_ok = system(cmd);
-                CHECK_TRUE(rc_ok != -1 && WIFEXITED(rc_ok) && WEXITSTATUS(rc_ok) == 0 && access(p_cli_ok, F_OK) == 0,
-                           "scar_lean positive --cosine-lr / --lr-min-scale CLI failed");
+                CHECK_TRUE(rc_ok != -1 && WIFEXITED(rc_ok) && WEXITSTATUS(rc_ok) == 0 &&
+                           access(p_cli_ok, F_OK) == 0 && access(p_cli_ok_best, F_OK) == 0,
+                           "scar_lean positive --cosine-lr / --lr-min-scale CLI failed or missed .best.sfield.scar");
                 ScarCpuEngine* e_cli = NULL;
                 CHECK_TRUE(scar_cpu_engine_load_mmap(p_cli_ok, NULL, &e_cli) == 0 && e_cli != NULL,
                            "scar_lean --cosine-lr exported invalid v9 container");
                 scar_cpu_engine_free(e_cli);
+                e_cli = NULL;
+                CHECK_TRUE(scar_cpu_engine_load_mmap(p_cli_ok_best, NULL, &e_cli) == 0 && e_cli != NULL,
+                           "scar_lean --cosine-lr exported invalid .best v9 container");
+                scar_cpu_engine_free(e_cli);
                 unlink(p_cli_ok);
+                unlink(p_cli_ok_best);
             }
 
             /* Negative cases: > 1.0, < 0.0, -0.0, -1e-50 (underflow), nan, inf, leading space */
@@ -1640,7 +1653,92 @@ static int test_gate7_m71_multicycle_and_goldenslice_adjoint(void) {
     scar_lean_cpu_free(tr7);
     unlink(p_u0); unlink(p_u1);
 
-    printf("[PASS] Gate 7: M7-1 M=2 O(1)-in-M inline cycle + GoldenSlice Stiefel adjoint (loss %.4f->%.4f, fd_dL=%.2e, dU=%.4f, ortho_err=%.2e, export_diff=%.2e)\n",
+    /* Gate 7c (SOV-01): scar_lean_cpu CLI train exports BOTH atomic best (.best.sfield.scar) & final crystals */
+    {
+        const char* lean_cands[4] = {
+            "./build_san/scar_lean_cpu", "./build/scar_lean_cpu", "./scar_lean_cpu", "./native/build/scar_lean_cpu"
+        };
+        const char* lean_bin = NULL;
+        for (int ci = 0; ci < 4; ++ci) {
+            if (access(lean_cands[ci], X_OK) == 0) { lean_bin = lean_cands[ci]; break; }
+        }
+        CHECK_TRUE(lean_bin != NULL, "Gate 7c: scar_lean_cpu binary not found");
+
+        char p_final[512], p_best[512], p_us[512], p_best_us[512], p_stel[512], cmd[2048];
+        int pid7 = (int)getpid();
+        (void)scar_fmt_tmp_path(p_final, sizeof(p_final), "scar_g7_sov01_%d.sfield.scar", pid7);
+        (void)scar_fmt_tmp_path(p_us,    sizeof(p_us),    "scar_g7_sov01_%d.uscar", pid7);
+        (void)scar_fmt_tmp_path(p_stel,  sizeof(p_stel),  "scar_g7_sov01_%d.stel", pid7);
+        CHECK_TRUE(scar_cli_derive_best_sfield_path(p_final, p_best, sizeof(p_best)) == 0 &&
+                   scar_cli_derive_best_uscar_path(p_us, p_best_us, sizeof(p_best_us)) == 0,
+                   "Gate 7c: V701-SOV-01 path derivation failed");
+        unlink(p_final); unlink(p_best); unlink(p_us); unlink(p_best_us); unlink(p_stel);
+
+        CHECK_TRUE(uscar_v2_create_file(p_us, 64u, 64u, 4u, 4u, 4u) == 0,
+                   "Gate 7c: V701-SOV-01 create temp .uscar v2 failed");
+
+        /* Standard CPU train + --uscar exports final, .best.sfield.scar, AND .best.uscar */
+        snprintf(cmd, sizeof(cmd),
+                 "%s train --d-model 64 --batch 2 --seq-len 32 --steps 2 --uscar %s --out %s >/dev/null 2>&1",
+                 lean_bin, p_us, p_final);
+        int rc_cli = system(cmd);
+        CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) == 0,
+                   "Gate 7c: SOV-01 scar_lean_cpu train --uscar failed");
+
+        ScarMmapView mv_f, mv_b, mv_u;
+        memset(&mv_f, 0, sizeof(mv_f)); mv_f.fd = -1;
+        memset(&mv_b, 0, sizeof(mv_b)); mv_b.fd = -1;
+        memset(&mv_u, 0, sizeof(mv_u)); mv_u.fd = -1;
+        CHECK_TRUE(scar_mmap_open(p_final, 0, &mv_f) == 0 &&
+                   scar_sfield_v9_verify_layout_bytes((const uint8_t*)mv_f.base_ptr, mv_f.byte_len, 1) == 0,
+                   "Gate 7c: SOV-01 final .sfield.scar missing or invalid");
+        CHECK_TRUE(scar_mmap_open(p_best, 0, &mv_b) == 0 &&
+                   scar_sfield_v9_verify_layout_bytes((const uint8_t*)mv_b.base_ptr, mv_b.byte_len, 1) == 0,
+                   "Gate 7c: SOV-01 .best.sfield.scar missing or invalid");
+        CHECK_TRUE(scar_mmap_open(p_best_us, 0, &mv_u) == 0 &&
+                   uscar_v2_verify_full_bytes((const uint8_t*)mv_u.base_ptr, mv_u.byte_len) == 0,
+                   "Gate 7c: V701-SOV-01 .best.uscar missing or invalid");
+        scar_mmap_close(&mv_f);
+        scar_mmap_close(&mv_b);
+        scar_mmap_close(&mv_u);
+
+        /* CPU --auto-grow + --uscar also exports valid .best.sfield.scar and .best.uscar */
+        unlink(p_final); unlink(p_best); unlink(p_best_us);
+        snprintf(cmd, sizeof(cmd),
+                 "%s train --d-model 64 --batch 2 --seq-len 32 --steps 4 --auto-grow --grow-d-world 64 --grow-cycles 1 --grow-experts 4 --uscar %s --out %s >/dev/null 2>&1",
+                 lean_bin, p_us, p_final);
+        rc_cli = system(cmd);
+        CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) == 0,
+                   "Gate 7c: V701-SOV-01 scar_lean_cpu train --auto-grow --uscar failed");
+        CHECK_TRUE(scar_mmap_open(p_final, 0, &mv_f) == 0 &&
+                   scar_sfield_v9_verify_layout_bytes((const uint8_t*)mv_f.base_ptr, mv_f.byte_len, 1) == 0 &&
+                   scar_mmap_open(p_best, 0, &mv_b) == 0 &&
+                   scar_sfield_v9_verify_layout_bytes((const uint8_t*)mv_b.base_ptr, mv_b.byte_len, 1) == 0 &&
+                   scar_mmap_open(p_best_us, 0, &mv_u) == 0 &&
+                   uscar_v2_verify_full_bytes((const uint8_t*)mv_u.base_ptr, mv_u.byte_len) == 0,
+                   "Gate 7c: V701-SOV-01 CPU --auto-grow missed valid final/.best.sfield.scar/.best.uscar");
+        scar_mmap_close(&mv_f);
+        scar_mmap_close(&mv_b);
+        scar_mmap_close(&mv_u);
+
+        /* V701-SOV-01 anti-aliasing fail-closed: --out == --uscar and --out == --stel rejected without corrupting --uscar */
+        snprintf(cmd, sizeof(cmd),
+                 "%s train --d-model 64 --batch 1 --seq-len 16 --steps 1 --uscar %s --out %s >/dev/null 2>&1",
+                 lean_bin, p_us, p_us);
+        rc_cli = system(cmd);
+        CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) != 0,
+                   "Gate 7c: V701-SOV-01 accepted --out aliasing --uscar!");
+        snprintf(cmd, sizeof(cmd),
+                 "%s train --d-model 64 --batch 1 --seq-len 16 --steps 1 --stel %s --out %s >/dev/null 2>&1",
+                 lean_bin, p_stel, p_stel);
+        rc_cli = system(cmd);
+        CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) != 0 && access(p_stel, F_OK) != 0,
+                   "Gate 7c: V701-SOV-01 accepted --out aliasing --stel or created aliased .stel!");
+
+        unlink(p_final); unlink(p_best); unlink(p_us); unlink(p_best_us); unlink(p_stel);
+    }
+
+    printf("[PASS] Gate 7: M7-1/SOV-01 M=2 O(1)-in-M inline cycle + GoldenSlice Stiefel adjoint + dual best/final CLI export (loss %.4f->%.4f, fd_dL=%.2e, dU=%.4f, ortho_err=%.2e, export_diff=%.2e)\n",
            loss_start, loss_end, fd_diff, max_delta_u, max_ortho_err, max_ld);
     return 0;
 }

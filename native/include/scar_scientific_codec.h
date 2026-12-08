@@ -87,6 +87,7 @@ typedef struct {
     float    mad_shock_sigma;      /* Pre-mask extreme shocks > sigma * MAD before scar fit (default 6.0f) */
     float    max_rel_err;          /* Optional relative error bound (<= 0 disables rel spike trigger) */
     double   abs_tolerance;        /* > 0.0 enforces strict |x - x_hat| <= abs_tolerance (0 violations) */
+    int      exact_lossless;       /* 1 = strict 0-ULP bitwise exact spikes (or RAW_BYPASS if >= raw) */
 } ScarSci2DConfig;
 
 typedef struct {

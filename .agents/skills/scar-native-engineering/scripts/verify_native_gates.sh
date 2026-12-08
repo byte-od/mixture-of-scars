@@ -139,7 +139,11 @@ fi
 ./build/scar-physics-bench gather-bench --rows 64 --cols 128 --iters 200
 if command -v nvcc >/dev/null 2>&1; then
   make -j8 cuda
-  ./build/test_titan_cuda
+  if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then
+    ./build/test_titan_cuda
+  else
+    echo "[INFO] nvcc present without active NVIDIA GPU (nvidia-smi -L unavailable); CUDA binaries compiled, skipping ./build/test_titan_cuda execution."
+  fi
 fi
 find /tmp -maxdepth 1 -name 'scar_*' ! -name 'scar_mps_gpu.lock' -exec rm -rf {} + 2>/dev/null || true
 echo "=== ALL SOVEREIGN NATIVE GATES PASSED 100% ==="

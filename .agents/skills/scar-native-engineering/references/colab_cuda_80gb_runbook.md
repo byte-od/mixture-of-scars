@@ -58,3 +58,42 @@ Instâncias `G4` (`96 GiB Blackwell`, `~12.35 CU/hr`) e `A100`/`H100` **jamais**
    colab usage
    ```
    Confirme explicitamente **`0` sessões ativas** (`0.00/hr`) antes de iniciar os testes locais no Apple Metal.
+
+---
+
+## 6. Performance Esperada de Treino, Orçamento de VRAM $\mathcal{O}(1)$ e Dinâmica de Convergência (`v7.0.1`)
+
+### 6.1 Unidade Física do Passo (`ByteShockFrontEnd` + `F2` `CSR`)
+- O motor não utiliza tokenizador BPE: o `ByteShockFrontEnd` processa **bytes UTF-8 brutos** (~`3.5–4` bytes por token BPE equivalente) com compactação física `CSR` `F2` (`T -> T_pulsos`).
+- Cada passo `@no_grad` (100% Zero-Sync na GPU) executa integralmente: `forward` + scan reverso `Chunkwise WY` (`SCache` $\mathcal{O}(1)$) + adjunto simplético `Cayley–Woodbury` (`0` fita de ativações e `0` fita $\mathcal{O}(M)$ após `M7-1`) + `Riemannian Muon` (`Newton–Schulz` multi-tile) + transições discretas `Gosset E8` (`Octad-8`) / cicatrizes ternárias `2-bit` / `ATLS` / `V1`.
+
+### 6.2 Throughput por Hardware e Perfil (`CUDA 80GB`, pós-`M5.2` + `M5.3` + `M7-1`)
+
+| Perfil de Treino | `B × T` (UTF-8/passo) | `A100-80GB` (`sm_80`) / `H100-80GB` (`sm_90`) `-O3` + `Dekker-WMMA` *(esperado na stack atual)* | Referência Histórica Medida (pré-`M5.3` ou `sm_120` com `-Xptxas -O0`) |
+| :--- | :---: | :---: | :--- |
+| **`Scar Lean` `D=256, M=1`** (`quick_smoke`, `E=4, K=1`) | `32 × 2048` (`64 KiB`) | **~`0.4 – 1.2 s/passo`** (~`55 – 160 KiB/s`; `300` passos em ~`3–6 min`) | — |
+| **`Scar Lean` `D=512, M=2`** (`E=8, K=1`, `rb=8, rs=8`) | `32 × 1024` (`32 KiB`) | **~`1.5 – 3.5 s/passo`** (~`9 – 21 KiB/s`; `~1.5–2×` mais rápido na `H100`) | `19.0 s/passo` na `A100` pós-`M5.2`/pré-`M5.3` ([ROADMAP.md](../../../../native/ROADMAP.md)); `7.29 s` (`16×256`) e `12.41 s` (`32×512`) na `RTX PRO 6000 sm_120` pré-`M5.2` ([train_d512.log](../../../../artifacts/scar_lean_colab/train_d512.log), [saturation_curve.json](../../../../artifacts/scar_lean_colab/saturation_curve.json)) |
+| **`Scar Lean` `D=512, M=2`** (`medium_512mb`) | `32 × 2048` (`64 KiB`) | **~`3.0 – 6.5 s/passo`** (~`10 – 21 KiB/s`) | — |
+| **`Titan UVV(8,16) + V1 + ATLS`** (`D=512 -> 1024`, `E=8..16`) | `8..24 × 1024..2048` (`8–48 KiB`) | **~`3.5 – 9.0 s/passo`** (`6×–10×` sobre pré-`M5.3`, com pulsos breves apenas nas fronteiras `ATLS`/`RRR`) | `51.8 s/passo` (`B=8, T=1024`) na `A100` pré-`M5.3` ([ROADMAP.md](../../../../native/ROADMAP.md)) |
+
+- **Multiplicadores de aceleração (`5×–12×` sobre linhas de base pré-`M5.3`):** `M5.3` eliminou `85–88%` da latência remanescente ao zerar `5.37B–21.5B` `atomicAdd`s ternários em L2 via pullback fatorado `2-Slice FP16 Dekker-WMMA` (`m16n16k16`), ampliar tiles `UVV` para `256..512` linhas, paralelizar `Newton–Schulz` multi-tile, ativar `64/64` threads no commit `E8` `Octad-8` e usar redução `F2` bijetiva em SMEM; `M7-1` zerou `cudaMallocAsync` por passo; e conforme o sensor reflexo amadurece, `F2` + `Gate G0/S1/S2` reduzem `T_pulsos < T`.
+- **Penalidade `Blackwell sm_120` (`CUDA 13.0`):** como a Seção 3 exige `-Xptxas -O0` em `sm_120` para evitar o bug `R_odd -> RZ` / `DEPBAR` do `ptxas 13.0.0`, **`A100-SXM4-80GB` (`sm_80`) e `H100-80GB` (`sm_90`)** entregam throughput superior por compilarem com `-O3` SASS completo + Tensor Cores irrestritos.
+
+### 6.3 Orçamento de VRAM Zero-Shadow e Invariância `SCache` $\mathcal{O}(1)$ (`delta_bytes == 0`)
+- **Densidade de estado plástico (`0` pesos sombra `[O,I]` `FP32/BF16`, `0` fita `autograd` $\mathcal{O}(L \cdot T)$, `0` fita $\mathcal{O}(M)$):** `~1.0–1.2 bpw` em `Scar Lean L8`, `~9.3–10.1 bpw` em `UVV(4,0) + V1` e `~17.8–18.5 bpw` em `UVV(8,16) + V1` ([PLANO_MIGRACAO_NATIVA_TITAN.md](../../../../docs/PLANO_MIGRACAO_NATIVA_TITAN.md)).
+- **Medição real (`D=512, M=2, B=16, T=256`, [train_d512.log](../../../../artifacts/scar_lean_colab/train_d512.log)):** apenas **`61.21 MiB` de VRAM** ativa para modelo/estado, com **`SCache_dB = 0`** do passo `1` ao fim (validado com `delta_bytes == 0` até `T = 200.000`).
+- **Orçamento total dos presets 80GB (`Arena + SCache + Modelo + Shards`, [Scar_Lean_Train_Colab_80GB.ipynb](../../../../native/colab/Scar_Lean_Train_Colab_80GB.ipynb)):** `quick_smoke` (`D=256, B=32×2048`) **`~9.6 GiB`**, `medium_512mb` (`D=512, B=32×2048`) **`~26.5 GiB`**, `heavy_80gb` (`D=1024, E=16, K=2, B=24×2048`) **`~43.8 GiB`** (mesmo `Titan XL D=2048, M=8` ocupa só `~5.16 GiB` de estado `UVV(8,16)`).
+- **Cristais cristalizados `.sfield.scar v9` (`0.0-ULP`):** **`7.60 MiB`** (`D=512, M=2`) e **`44.26 MiB`** (`Titan D=1024` auto-crescido, [scar_titan_d1024_autogrow.sfield.scar](../../../../artifacts/scar_titan_colab/scar_titan_d1024_autogrow.sfield.scar)), carregáveis via `mmap` Zero-Copy no Apple Metal em `< 50 ms`.
+
+### 6.4 Dinâmica de Convergência Amostral (`T = 0` → Cristalização `0.0-ULP`)
+- **Curva medida em `TinyStories` (`D=512, B=32, T=512`, [saturation_curve.json](../../../../artifacts/scar_lean_colab/saturation_curve.json)):**
+  1. **Boot `PPMI-1.5` (`Jacobi-SVD`):** `~16 s` na inicialização de um `.scarshard` de `128 MiB`.
+  2. **Primeiros `40` passos (`640 KiB` vistos):** `train_loss` cai **`3.751 -> 0.645`**, `val_cap_loss` despenca **`2.925 -> 0.075`**, acurácia `top-1` em bytes salta **`1.62% -> 60.13%`** e `cap_recall` atinge **`99.42%`**.
+  3. **Auto-recozimento físico (`passos 80 -> 520`):** `E8_flips` decai naturalmente (`28.602` @ `40` -> `7.004` @ `80` -> `923` @ `200` -> **`0` flips** a partir do passo `520`, `voronoi_rate = 0.000000`), atingindo **`val_top1_acc = 65.51%`**, **`val_cap_recall = 99.44%`** e **`best_val_cap_loss = 0.0739`** (`step 720`).
+  4. **Exportação `0.0-ULP` e paridade cross-hardware:** `cuda_logit_cos = 1.00000000` (`max_abs_diff = 0.0`), ganho ativo de contexto contínuo em `SCache` $\mathcal{O}(1)$ ($L_{\text{FY,stream}} = 0.778546 < L_{\text{FY,reset}} = 0.780072$, `delta = 0 B`) e geração `160/160` bytes idêntica entre `CUDA` e `Apple Metal Zero-Copy`.
+
+### 6.5 Checklist de Performance Máxima em Campanha
+1. **GPU alvo:** priorizar **`A100-SXM4-80GB` (`sm_80`)** ou **`H100-80GB` (`sm_90`)** para evitar a penalidade `-Xptxas -O0` do `sm_120`.
+2. **Zero-Sync efetivo:** configurar `--log-every >= 50` (ou `100`) mantendo `>= 98%` dos passos `100%` assíncronos sem flush D2H de telemetria.
+3. **Resfriamento acoplado:** ativar `--cosine-lr` (`--lr-min-scale`) para resfriar o dither `Noble-8 QMC` em conjunto com a LR e acelerar o travamento `E8_flips -> 0`.
+4. **Regime em 2 fases + exportação dupla:** iniciar em `--lean` (`L8`) com `--auto-grow` (`Lean -> Titan` sob saliência de `Frontier Scouts`/platô) e preservar sempre o par atômico `.best.sfield.scar` + `.sfield.scar` final (`AGENTS.md §4.3`).

@@ -2,6 +2,19 @@
 
 All notable changes to the sovereign native `Mixture of Scars (MoS)`, `SCache O(1)`, `ScarField`, and `Scientific ScarCodec` stack (`native/`) and its historical research archive (`legacy/`) are documented in this file.
 
+## [7.0.1] — 2026-12-08 (Tri-Role Deep Audit & DRY-First Hardening — `68,577` Scientific Assertions, `0` Failures, `CLEAN_ZERO_BUGS` × 3)
+
+### Fixed & Hardened
+- **Bilateral Ruiz FP64 `[-300, +130]`, Dead-Zone Elimination & Monotonicity (`ADV-01`, `ADV-02`, `V701-ADV-01`, `V701-ADV-03`):**
+  - Added single-source IEEE-754 `uint64_t` bit-extraction `scar_equilibrate_amax_2e_f64_f16` (strictly monotonic ceiling `0x3FFFu` at `e_exp == 130`), `scar_decode_bilateral_equilibration_2e_f16`, and `scar_bilateral_rel_elem_ref_f64` (`native/include/scar_operator_core.h`) shared across `SC2DSCAR v3` (`scar_container.c`) and `SC2DSCAR v2` (`scar_scientific_2d.c`), eliminating both the `2^{-149}` subnormal bottleneck and the fixed `[1/max_rel_err, 1024]` sub-floor annihilation dead zone.
+- **0-ULP Bit-Exact `-NaN` / `qNaN` / `sNaN` Payload Preservation on Compressible Data (`V701-ADV-02`):**
+  - `scar_container.c` (`.scar v6` 1D, `SC2DSCAR v3`, and `SZR6 v1` 1D/2D) and `scar_scientific_2d.c` (`SC2DSCAR v2`) now read/store/restore exact 32-bit IEEE-754 payloads via `memcpy` and emit 0-ULP spikes for non-canonical `NaN` payloads (`orig_bits != 0x7FC00000u`) in compressed lossless mode.
+- **Container Law-1, GhostArena 10-Spans, WFDB OOB & CLI Contract (`ADV-03..05`, `PAIR-01..03`, `V701-PAIR-01`):**
+  - Enforced `shdr.scar_rank >= 1`, primary E8 `rank >= 1` (`scar_sfield_v9_is_primary_e8_lid`), and `scar_ternary_matrix_validate_2bit` (`0b11`/tail rejection) centrally in `scar_sfield_v9_verify_layout_bytes_ex`; unified 10-span `ScarGhostArenaHeader`/`scar_ghost_arena_verify_header` across CPU, Metal, CUDA, and all test suites (zero mirror structs); added fail-closed WFDB-212 OOB annotation rejection; aligned `scar-cli --sci2d`/`--nd` to 0-ULP lossless default with opt-in `--max-spikes` (rejecting `--max-spikes` with `--rel-err > 0` or `--abs-tol > 0`), `RAW_BYPASS` inspection, and `scar-cli gather` $\mathcal{O}(1)$; initialized `out_view->fd = -1` upfront in `scar_mmap_open`; deprecated `scar_e8_blocks_gather_f32`; and unified Metal AOT/JIT loading (`scar_metal_loader.h`) and `scar_metal_is_available()`.
+- **Sovereign Dual `best`+`final` + `.best.uscar` Export, Zero-Sync & Atomic Fresh-Inode Builds (`SOV-01..02`, `V701-SOV-01`, `V701-BLD-01`, `V701-TST-01`, `V701-HYG-01`):**
+  - Hoisted `scar_cli_derive_best_sfield_path` & `scar_cli_derive_best_uscar_path` (`scar_cli_args.h`) and `scar_paths_may_alias` & `scar_copy_file_atomic` (`scar_container.c` / `scar_codec_internal.h`), removing ~290 duplicated lines across `scar_train_main.cu` and `uvv_titan_engine.cu`; hardened `scar_lean train` (CUDA + CPU normal & `--auto-grow`) with `sync_metrics_to_host = 0`, `ckpt_every >= 10`, checked `wait_h2d_copy`, canonical `loss_tsallis_cap >= 0.0f` selection, atomic `.best.sfield.scar` + `.best.uscar` export, fail-closed write handling, and upfront `stat` anti-aliasing.
+  - Decoupled `metal:`/`cuda:` from `.PHONY: c99` in `native/Makefile` with atomic fresh-inode installation (`INSTALL_BIN_ATOMIC` / `cmake -E rename` in `CMakeLists.txt`), preventing macOS arm64 XNU `SIGKILL`, Linux `ETXTBSY`, stale incremental `make c99` binaries, and `-j8` double-writes; closed temp `.best` leaks across tests & `scar-physics-bench`; made macOS CMake CI smoke-build fail-closed (`native_ci.yml`); and hardened UTF-8/`.best` hygiene in `Scar_Lean_Train_Colab_80GB.ipynb`.
+
 ## [7.0.0] — 2026-12-08 (Milestone M7 Sovereign Native Cutover — 100% `native/`, Zero Python/PyTorch, `CLEAN_ZERO_BUGS` × 3)
 
 ### Added & Hardened

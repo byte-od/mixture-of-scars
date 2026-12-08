@@ -26,6 +26,7 @@
 #endif
 
 #include "../src/cuda/scar_cuda_common.cuh"
+#include "scar_cli_args.h"
 #include "scar_scientific_codec.h"
 
 #include <math.h>
@@ -2567,6 +2568,13 @@ static void run_gate9_linked_auto_growth_cuda_80gb(void) {
 
     if (st_rc == 0) scar_mmap_close(&stel_mv);
     if (mv_rc == 0) scar_mmap_close(&sh_mv);
+    if (rep.best_sfield_path[0] != '\0') unlink(rep.best_sfield_path);
+    {
+        char ag_best_us[512];
+        if (scar_cli_derive_best_uscar_path(ag_uscar_path, ag_best_us, sizeof(ag_best_us)) == 0) {
+            unlink(ag_best_us);
+        }
+    }
     unlink(ag_shard_path);
     unlink(ag_uscar_path);
     unlink(ag_stel_path);
@@ -5283,8 +5291,9 @@ static void run_gate10_m4_regression_gates(void) {
                     }
 
                     /* ScarAutoGrowConfig cosine_lr + subnormal 1e-42f positive & >1.0f rejection */
-                    char p_ag_cos[512];
+                    char p_ag_cos[512], p_ag_cos_best[512];
                     (void)scar_fmt_tmp_path(p_ag_cos, sizeof(p_ag_cos), "scar_ag_cos_m5_%d.sfield.scar", (int)getpid());
+                    (void)scar_cli_derive_best_sfield_path(p_ag_cos, p_ag_cos_best, sizeof(p_ag_cos_best));
                     ScarAutoGrowConfig ag_c = {};
                     scar_auto_grow_default_config(&ag_c, 64u, 4u);
                     ag_c.batch_size = 1u; ag_c.seq_len = 16u;
@@ -5294,6 +5303,7 @@ static void run_gate10_m4_regression_gates(void) {
                     ag_c.lr_min_scale = 1.0e-42f;
                     if (scar_titan_cuda_auto_grow_train(&ag_c, nullptr, nullptr, nullptr, p_ag_cos, nullptr) != 0) st_uvv_ok = false;
                     unlink(p_ag_cos);
+                    unlink(p_ag_cos_best);
 
                     bool cli_cos_ok = true;
                     static const char* const kTrBins[3] = {"build/scar_train", "native/build/scar_train", "./scar_train"};
@@ -5302,22 +5312,28 @@ static void run_gate10_m4_regression_gates(void) {
                         if (access(kTrBins[bi], X_OK) == 0) { tr_bin = kTrBins[bi]; break; }
                     }
                     if (tr_bin != nullptr) {
-                        char p_tr_ok[512], p_tr_bad[512], cmd_tr[2048];
+                        char p_tr_ok[512], p_tr_ok_best[512], p_tr_bad[512], p_tr_bad_best[512], cmd_tr[2048];
                         (void)scar_fmt_tmp_path(p_tr_ok,  sizeof(p_tr_ok),  "scar_tr_cos_ok_%d.sfield.scar",  (int)getpid());
                         (void)scar_fmt_tmp_path(p_tr_bad, sizeof(p_tr_bad), "scar_tr_cos_bad_%d.sfield.scar", (int)getpid());
+                        (void)scar_cli_derive_best_sfield_path(p_tr_ok,  p_tr_ok_best,  sizeof(p_tr_ok_best));
+                        (void)scar_cli_derive_best_sfield_path(p_tr_bad, p_tr_bad_best, sizeof(p_tr_bad_best));
                         static const char* const kGoodTr[2] = {
                             "--steps 3 --cosine-lr --lr-min-scale 1e-42",
                             "--steps 1 --cosine-lr --lr-min-scale 1.0"
                         };
                         for (int gi = 0; gi < 2; ++gi) {
                             unlink(p_tr_ok);
+                            unlink(p_tr_ok_best);
                             snprintf(cmd_tr, sizeof(cmd_tr),
                                      "%s --lean --d-model 64 --batch-size 2 --seq-len 32 %s --out %s >/dev/null 2>&1",
                                      tr_bin, kGoodTr[gi], p_tr_ok);
                             int r_ok = system(cmd_tr);
-                            cli_cos_ok = cli_cos_ok && (r_ok != -1 && WIFEXITED(r_ok) && WEXITSTATUS(r_ok) == 0 && access(p_tr_ok, F_OK) == 0);
+                            cli_cos_ok = cli_cos_ok && (r_ok != -1 && WIFEXITED(r_ok) && WEXITSTATUS(r_ok) == 0 &&
+                                                        access(p_tr_ok, F_OK) == 0 && access(p_tr_ok_best, F_OK) == 0);
                             unlink(p_tr_ok);
+                            unlink(p_tr_ok_best);
                         }
+                        unlink(p_tr_bad_best);
                         static const char* const kBadTr[4] = {
                             "--lr-min-scale 1.50",
                             "--lr-min-scale -0.10",
@@ -6970,6 +6986,7 @@ static void run_gate11_m7_cuda_regression(void) {
         float fresh_vdk_norm = 0.0f;
         uint8_t fresh_has_kp_after = 255u;
         int rc_bad_magic = 0, rc_bad_off0 = 0, rc_bad_ovl = 0, rc_bad_align = 0, rc_bad_hstep = 0;
+        int rc_bad_work_align = 0, rc_bad_work_trunc = 0;
 
         if (scar_titan_cuda_init_from_t0(&cfg_gj, (const uint8_t*)gj_seed, strlen(gj_seed), nullptr, &egj) == 0 && egj) {
             ScarBusStateO1 st_gj;
@@ -6978,14 +6995,6 @@ static void run_gate11_m7_cuda_regression(void) {
                 VirtualGhostJumpDelta gj;
                 memset(&gj, 0, sizeof(gj));
                 if (scar_ghost_jump_init(&gj, 4u, 4u, 128u) == 0) {
-                    struct LocalGjHdr {
-                        uint64_t magic;
-                        uint32_t d_cap, max_branches, horizon_steps, pad0;
-                        size_t off_cand_bytes, off_branch_seq, off_pref_hw_raw;
-                        size_t off_branch_hw_flow, off_branch_hw_raw;
-                        size_t off_virt_dk, off_virt_du, off_virt_gm, off_work_f32;
-                    };
-
                     /* Fresh-state (has_prev_key == 0) Ghost-Jump regression (CRITICAL-2 WAR/barrier check) */
                     uint8_t fresh_best_b[4] = {};
                     float   fresh_scores[4] = {};
@@ -6994,7 +7003,7 @@ static void run_gate11_m7_cuda_regression(void) {
                     );
                     bool fresh_ok = (fresh_gj_rc == 0);
                     if (fresh_ok) {
-                        LocalGjHdr fhdr;
+                        ScarGhostArenaHeader fhdr;
                         memcpy(&fhdr, gj.delta_arena, sizeof(fhdr));
                         const uint8_t* fab = (const uint8_t*)gj.delta_arena;
                         const float* fvdk  = (const float*)(const void*)(fab + fhdr.off_virt_dk);
@@ -7023,7 +7032,7 @@ static void run_gate11_m7_cuda_regression(void) {
                           )
                         : -1;
 
-                    LocalGjHdr hdr;
+                    ScarGhostArenaHeader hdr;
                     memcpy(&hdr, gj.delta_arena, sizeof(hdr));
                     const uint8_t* ab = (const uint8_t*)gj.delta_arena;
                     const float* vhw_flow = (const float*)(const void*)(ab + hdr.off_branch_hw_flow);
@@ -7037,9 +7046,9 @@ static void run_gate11_m7_cuda_regression(void) {
                     bool scores_fin = true;
                     for (int i = 0; i < 4; ++i) if (!isfinite(scores[i])) scores_fin = false;
 
-                    /* Forged ScarCudaGhostArenaHeader negative tests must ALL fail closed (-1) */
+                    /* Forged ScarGhostArenaHeader negative tests must ALL fail closed (-1) */
                     {
-                        LocalGjHdr forged = hdr;
+                        ScarGhostArenaHeader forged = hdr;
                         forged.magic = 0xDEADBEEFULL;
                         memcpy(gj.delta_arena, &forged, sizeof(forged));
                         rc_bad_magic = scar_titan_cuda_speculative_ghost_jump(
@@ -7074,7 +7083,21 @@ static void run_gate11_m7_cuda_regression(void) {
                             egj, &st_gj, &gj, (const uint8_t*)"Full-fidelity ", 14u, 0.35f, best_b, scores
                         );
 
+                        /* ADV-04: 9th slab off_work_f32 misaligned (+2B) & truncated (-4B) */
+                        forged = hdr;
+                        forged.off_work_f32 = hdr.off_work_f32 + 2u;
+                        memcpy(gj.delta_arena, &forged, sizeof(forged));
+                        rc_bad_work_align = scar_titan_cuda_speculative_ghost_jump(
+                            egj, &st_gj, &gj, (const uint8_t*)"Full-fidelity ", 14u, 0.35f, best_b, scores
+                        );
+
                         memcpy(gj.delta_arena, &hdr, sizeof(hdr));
+                        size_t saved_gj_bytes = gj.byte_footprint;
+                        gj.byte_footprint = saved_gj_bytes - 4u;
+                        rc_bad_work_trunc = scar_titan_cuda_speculative_ghost_jump(
+                            egj, &st_gj, &gj, (const uint8_t*)"Full-fidelity ", 14u, 0.35f, best_b, scores
+                        );
+                        gj.byte_footprint = saved_gj_bytes;
                     }
 
                     ok_gj = (fresh_ok && gj_rc == 0 && hdr.magic == 0x53434152474A4D50ULL && scores_fin &&
@@ -7082,7 +7105,8 @@ static void run_gate11_m7_cuda_regression(void) {
                              hwf_norm > 0.5f && hwf_norm < 1.5f &&
                              vgm0 >= 0.49f && vgm0 <= 1.01f &&
                              rc_bad_magic == -1 && rc_bad_off0 == -1 &&
-                             rc_bad_ovl == -1 && rc_bad_align == -1 && rc_bad_hstep == -1);
+                             rc_bad_ovl == -1 && rc_bad_align == -1 && rc_bad_hstep == -1 &&
+                             rc_bad_work_align == -1 && rc_bad_work_trunc == -1);
                     scar_ghost_jump_free(&gj);
                 }
                 scar_titan_cuda_bus_state_free(&st_gj);
@@ -7090,9 +7114,10 @@ static void run_gate11_m7_cuda_regression(void) {
             scar_titan_cuda_free(egj);
         }
         SCAR_VERIFY(ok_gj,
-                    "11.3 Full-Fidelity d_key GPU Ghost-Jump (dw=128 != dk=64) & Forged Arena: fresh(rc=%d vdk=%.3f kp=%u) vdk=%.3f hwf=%.3f neg=[%d,%d,%d,%d,%d]",
+                    "11.3 Full-Fidelity d_key GPU Ghost-Jump (dw=128 != dk=64) & Forged Arena: fresh(rc=%d vdk=%.3f kp=%u) vdk=%.3f hwf=%.3f neg=[%d,%d,%d,%d,%d,%d,%d]",
                     fresh_gj_rc, fresh_vdk_norm, (unsigned)fresh_has_kp_after, vdk_norm, hwf_norm,
-                    rc_bad_magic, rc_bad_off0, rc_bad_ovl, rc_bad_align, rc_bad_hstep);
+                    rc_bad_magic, rc_bad_off0, rc_bad_ovl, rc_bad_align, rc_bad_hstep,
+                    rc_bad_work_align, rc_bad_work_trunc);
     }
 
     /* --- 11.3b Asymmetric df != dw (df=64, dw=128, db=64) Ghost-Jump d_cond Stride Parity vs CPU --- */
@@ -7146,14 +7171,7 @@ static void run_gate11_m7_cuda_regression(void) {
                         int rc_c = scar_cpu_speculative_ghost_jump(ec, &sc, &gj_c, pref, 14u, 0.0f, bc, sc_sc);
 
                         if (rg == 0 && rc_c == 0) {
-                            struct LocalGjHdr2 {
-                                uint64_t magic;
-                                uint32_t d_cap, max_branches, horizon_steps, pad0;
-                                size_t off_cand_bytes, off_branch_seq, off_pref_hw_raw;
-                                size_t off_branch_hw_flow, off_branch_hw_raw;
-                                size_t off_virt_dk, off_virt_du, off_virt_gm, off_work_f32;
-                            };
-                            LocalGjHdr2 hg, hc;
+                            ScarGhostArenaHeader hg, hc;
                             memcpy(&hg, gj_g.delta_arena, sizeof(hg));
                             memcpy(&hc, gj_c.delta_arena, sizeof(hc));
                             const uint8_t* ag = (const uint8_t*)gj_g.delta_arena;
@@ -7313,6 +7331,42 @@ static void run_gate11_m7_cuda_regression(void) {
                     (unsigned long long)(ev_rep.total_g0_pulses + ev_rep.total_s1_pulses + ev_rep.total_s2_pulses),
                     (unsigned long long)ev_rep.total_compacted_pulses,
                     (unsigned long long)ev_rep.uscar_query_hits);
+
+        /* V701-SOV-01: scar_lean_cuda train --uscar exports .best.sfield.scar + .best.uscar & rejects aliasing */
+        {
+            static const char* const kLeanCudaBins[3] = {"build/scar_lean_cuda", "native/build/scar_lean_cuda", "./scar_lean_cuda"};
+            const char* lc_bin = nullptr;
+            for (int bi = 0; bi < 3; ++bi) {
+                if (access(kLeanCudaBins[bi], X_OK) == 0) { lc_bin = kLeanCudaBins[bi]; break; }
+            }
+            if (lc_bin != nullptr) {
+                char p_lc_out[512], p_lc_best[512], p_lc_us[512], p_lc_best_us[512], cmd_lc[2048];
+                int lpid = (int)getpid();
+                (void)scar_fmt_tmp_path(p_lc_out, sizeof(p_lc_out), "scar_g114_lc_%d.sfield.scar", lpid);
+                (void)scar_fmt_tmp_path(p_lc_us,  sizeof(p_lc_us),  "scar_g114_lc_%d.uscar",       lpid);
+                (void)scar_cli_derive_best_sfield_path(p_lc_out, p_lc_best, sizeof(p_lc_best));
+                (void)scar_cli_derive_best_uscar_path(p_lc_us, p_lc_best_us, sizeof(p_lc_best_us));
+                unlink(p_lc_out); unlink(p_lc_best); unlink(p_lc_us); unlink(p_lc_best_us);
+                bool lc_ok = false;
+                if (uscar_v2_create_file(p_lc_us, 64u, 64u, 4u, 4u, 4u) == 0) {
+                    snprintf(cmd_lc, sizeof(cmd_lc),
+                             "%s train --d-model 64 --batch 2 --seq-len 32 --steps 3 --uscar %s --out %s >/dev/null 2>&1",
+                             lc_bin, p_lc_us, p_lc_out);
+                    int r_lc = system(cmd_lc);
+                    bool main_ok = (r_lc != -1 && WIFEXITED(r_lc) && WEXITSTATUS(r_lc) == 0 &&
+                                    access(p_lc_out, F_OK) == 0 && access(p_lc_best, F_OK) == 0 &&
+                                    access(p_lc_best_us, F_OK) == 0);
+                    snprintf(cmd_lc, sizeof(cmd_lc),
+                             "%s train --d-model 64 --batch 1 --seq-len 16 --steps 1 --uscar %s --out %s >/dev/null 2>&1",
+                             lc_bin, p_lc_us, p_lc_us);
+                    int r_al = system(cmd_lc);
+                    bool alias_rej = (r_al != -1 && WIFEXITED(r_al) && WEXITSTATUS(r_al) != 0);
+                    lc_ok = main_ok && alias_rej;
+                }
+                unlink(p_lc_out); unlink(p_lc_best); unlink(p_lc_us); unlink(p_lc_best_us);
+                SCAR_VERIFY(lc_ok, "11.4b V701-SOV-01 scar_lean_cuda train --uscar .best.sfield.scar + .best.uscar + anti-aliasing");
+            }
+        }
     }
 }
 

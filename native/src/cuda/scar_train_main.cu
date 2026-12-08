@@ -40,236 +40,6 @@
 #define SCAR_MAX_MOS_EXPERTS 65535u
 #endif
 
-static int scar_canonicalize_path(const char* path, char* out, size_t out_cap) {
-    if (!path || path[0] == '\0' || !out || out_cap < 2u) return -1;
-    size_t cur_len = strlen(path);
-    if (cur_len >= PATH_MAX) return -1;
-    char cur[PATH_MAX];
-    memcpy(cur, path, cur_len + 1u);
-
-    for (int hop = 0; hop < 16; ++hop) {
-        char resolved[PATH_MAX];
-        if (realpath(cur, resolved) != nullptr) {
-            size_t n = strlen(resolved);
-            if (n >= out_cap) return -1;
-            memcpy(out, resolved, n + 1u);
-            return 0;
-        }
-
-        size_t plen = strlen(cur);
-        if (plen >= sizeof(resolved)) return -1;
-        char copy[PATH_MAX];
-        memcpy(copy, cur, plen + 1u);
-        while (plen > 1u && copy[plen - 1u] == '/') {
-            copy[--plen] = '\0';
-        }
-
-        char* slash = strrchr(copy, '/');
-        const char* parent = nullptr;
-        const char* base   = nullptr;
-        if (slash == nullptr) {
-            parent = ".";
-            base   = copy;
-        } else if (slash == copy) {
-            parent = "/";
-            base   = copy + 1;
-        } else {
-            *slash = '\0';
-            parent = copy;
-            base   = slash + 1;
-        }
-
-        if (base[0] == '\0') {
-            if (realpath(parent, resolved) != nullptr) {
-                size_t n = strlen(resolved);
-                if (n >= out_cap) return -1;
-                memcpy(out, resolved, n + 1u);
-                return 0;
-            }
-            return -1;
-        }
-
-        char parent_res[PATH_MAX];
-        if (realpath(parent, parent_res) != nullptr) {
-            char candidate[PATH_MAX];
-            int n = (strcmp(parent_res, "/") == 0)
-                ? snprintf(candidate, sizeof(candidate), "/%s", base)
-                : snprintf(candidate, sizeof(candidate), "%s/%s", parent_res, base);
-            if (n <= 0 || (size_t)n >= sizeof(candidate)) return -1;
-
-            struct stat lst;
-            if (lstat(candidate, &lst) == 0 && S_ISLNK(lst.st_mode)) {
-                char link_buf[PATH_MAX];
-                ssize_t rl = readlink(candidate, link_buf, sizeof(link_buf) - 1u);
-                if (rl <= 0 || (size_t)rl >= sizeof(link_buf)) return -1;
-                link_buf[rl] = '\0';
-                if (link_buf[0] == '/') {
-                    memcpy(cur, link_buf, (size_t)rl + 1u);
-                } else {
-                    int jn = (strcmp(parent_res, "/") == 0)
-                        ? snprintf(cur, sizeof(cur), "/%s", link_buf)
-                        : snprintf(cur, sizeof(cur), "%s/%s", parent_res, link_buf);
-                    if (jn <= 0 || (size_t)jn >= sizeof(cur)) return -1;
-                }
-                continue;
-            }
-
-            if ((size_t)n >= out_cap) return -1;
-            memcpy(out, candidate, (size_t)n + 1u);
-            return 0;
-        }
-
-        /* Restore split slash before fallback lexical normalization when parent dir does not yet exist */
-        if (slash != nullptr && slash != copy) {
-            *slash = '/';
-        }
-        char norm[PATH_MAX];
-        size_t wi = 0u;
-        size_t ri = 0u;
-        if (copy[0] != '/') {
-            char cwd_res[PATH_MAX];
-            if (realpath(".", cwd_res) != nullptr) {
-                size_t clen = strlen(cwd_res);
-                if (clen + 2u < sizeof(norm)) {
-                    memcpy(norm, cwd_res, clen);
-                    wi = clen;
-                    if (wi > 0u && norm[wi - 1u] != '/') norm[wi++] = '/';
-                }
-            }
-        }
-        while (ri < plen) {
-            if (copy[ri] == '/' && wi > 0u && norm[wi - 1u] == '/') {
-                ++ri;
-                continue;
-            }
-            if ((ri == 0u || copy[ri - 1u] == '/') &&
-                copy[ri] == '.' && (ri + 1u < plen) && copy[ri + 1u] == '/') {
-                ri += 2u;
-                continue;
-            }
-            if (wi + 1u >= sizeof(norm)) return -1;
-            norm[wi++] = copy[ri++];
-        }
-        if (wi == 0u) norm[wi++] = '.';
-        norm[wi] = '\0';
-        if (wi >= out_cap) return -1;
-        memcpy(out, norm, wi + 1u);
-        return 0;
-    }
-    return -1;
-}
-
-static int scar_paths_may_alias(const char* a, const char* b) {
-    if (!a || !b || a[0] == '\0' || b[0] == '\0') return 0;
-    if (strcmp(a, b) == 0) return 1;
-
-    struct stat sa, sb;
-    if (stat(a, &sa) == 0 && stat(b, &sb) == 0) {
-        if (sa.st_dev == sb.st_dev && sa.st_ino == sb.st_ino) {
-            return 1;
-        }
-    }
-
-    char ca[PATH_MAX];
-    char cb[PATH_MAX];
-    if (scar_canonicalize_path(a, ca, sizeof(ca)) == 0 &&
-        scar_canonicalize_path(b, cb, sizeof(cb)) == 0 &&
-        strcmp(ca, cb) == 0) {
-        return 1;
-    }
-    return 0;
-}
-
-static int scar_train_derive_best_sfield_path(const char* out_path, char* best_out, size_t cap) {
-    if (best_out && cap > 0u) best_out[0] = '\0';
-    if (!out_path || out_path[0] == '\0' || !best_out || cap < 32u) return -1;
-    size_t len = strlen(out_path);
-    if (len >= cap) return -1;
-    int n = 0;
-    if (len > 12u && strcmp(out_path + len - 12u, ".sfield.scar") == 0) {
-        n = snprintf(best_out, cap, "%.*s.best.sfield.scar", (int)(len - 12u), out_path);
-    } else if (len > 5u && strcmp(out_path + len - 5u, ".scar") == 0) {
-        n = snprintf(best_out, cap, "%.*s.best.scar", (int)(len - 5u), out_path);
-    } else {
-        n = snprintf(best_out, cap, "%s.best.sfield.scar", out_path);
-    }
-    if (n <= 0 || (size_t)n >= cap) {
-        best_out[0] = '\0';
-        return -1;
-    }
-    return 0;
-}
-
-static int scar_train_derive_best_uscar_path(const char* uscar_path, char* best_out, size_t cap) {
-    if (best_out && cap > 0u) best_out[0] = '\0';
-    if (!uscar_path || uscar_path[0] == '\0' || !best_out || cap < 16u) return -1;
-    size_t len = strlen(uscar_path);
-    if (len >= cap) return -1;
-    int n = 0;
-    if (len > 6u && strcmp(uscar_path + len - 6u, ".uscar") == 0) {
-        n = snprintf(best_out, cap, "%.*s.best.uscar", (int)(len - 6u), uscar_path);
-    } else {
-        n = snprintf(best_out, cap, "%s.best.uscar", uscar_path);
-    }
-    if (n <= 0 || (size_t)n >= cap) {
-        best_out[0] = '\0';
-        return -1;
-    }
-    return 0;
-}
-
-static int scar_train_copy_file_atomic(const char* src_path, const char* dst_path) {
-    if (!src_path || !dst_path || src_path[0] == '\0' || dst_path[0] == '\0') return -1;
-    if (scar_paths_may_alias(src_path, dst_path)) return -1;
-    char tmp_path[640];
-    int n = snprintf(tmp_path, sizeof(tmp_path), "%s.tmp.%d", dst_path, (int)getpid());
-    if (n <= 0 || (size_t)n >= sizeof(tmp_path)) return -1;
-
-    FILE* fin = fopen(src_path, "rb");
-    if (!fin) return -1;
-    FILE* fout = fopen(tmp_path, "wb");
-    if (!fout) {
-        fclose(fin);
-        return -1;
-    }
-    uint8_t* buf = (uint8_t*)malloc(65536u);
-    if (!buf) {
-        fclose(fout);
-        fclose(fin);
-        unlink(tmp_path);
-        return -1;
-    }
-    int rc = 0;
-    for (;;) {
-        size_t nr = fread(buf, 1u, 65536u, fin);
-        if (nr > 0u && fwrite(buf, 1u, nr, fout) != nr) {
-            rc = -1;
-            break;
-        }
-        if (nr < 65536u) {
-            if (ferror(fin)) rc = -1;
-            break;
-        }
-    }
-    free(buf);
-    if (rc == 0 && fflush(fout) != 0) rc = -1;
-    if (rc == 0) {
-        int fd = fileno(fout);
-        if (fd >= 0 && fsync(fd) != 0) rc = -1;
-    }
-    if (fclose(fout) != 0) rc = -1;
-    fclose(fin);
-    if (rc != 0) {
-        unlink(tmp_path);
-        return -1;
-    }
-    if (rename(tmp_path, dst_path) != 0) {
-        unlink(tmp_path);
-        return -1;
-    }
-    return 0;
-}
-
 static double scar_wall_seconds(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -591,7 +361,7 @@ int main(int argc, char** argv) {
     derived_best_path[0] = '\0';
     const char* best_path = out_best_arg;
     if (best_path == nullptr) {
-        if (scar_train_derive_best_sfield_path(out_path, derived_best_path, sizeof(derived_best_path)) != 0) {
+        if (scar_cli_derive_best_sfield_path(out_path, derived_best_path, sizeof(derived_best_path)) != 0) {
             fprintf(stderr, "[scar_train] Failed to derive --out-best path from '%s'.\n", out_path);
             return 1;
         }
@@ -607,7 +377,7 @@ int main(int argc, char** argv) {
     char ag_derived_best_path[512];
     ag_derived_best_path[0] = '\0';
     if (auto_grow && out_best_arg != nullptr) {
-        if (scar_train_derive_best_sfield_path(out_path, ag_derived_best_path, sizeof(ag_derived_best_path)) != 0 ||
+        if (scar_cli_derive_best_sfield_path(out_path, ag_derived_best_path, sizeof(ag_derived_best_path)) != 0 ||
             scar_paths_may_alias(out_path, ag_derived_best_path)) {
             fprintf(stderr, "[scar_train] Failed to derive distinct auto-grow best path from '%s'.\n", out_path);
             return 1;
@@ -617,7 +387,7 @@ int main(int argc, char** argv) {
     best_uscar_path[0] = '\0';
     if (uscar_arg != nullptr) {
         if (strlen(uscar_arg) >= 512u ||
-            scar_train_derive_best_uscar_path(uscar_arg, best_uscar_path, sizeof(best_uscar_path)) != 0 ||
+            scar_cli_derive_best_uscar_path(uscar_arg, best_uscar_path, sizeof(best_uscar_path)) != 0 ||
             scar_paths_may_alias(uscar_arg, best_uscar_path)) {
             fprintf(stderr, "[scar_train] Failed to derive distinct .best.uscar path from '%s'.\n", uscar_arg);
             return 1;
@@ -861,7 +631,7 @@ int main(int argc, char** argv) {
         } else {
             const char* printed_best_path = rep.best_sfield_path;
             if (out_best_arg != nullptr && !scar_paths_may_alias(out_best_arg, rep.best_sfield_path)) {
-                if (scar_train_copy_file_atomic(rep.best_sfield_path, out_best_arg) != 0) {
+                if (scar_copy_file_atomic(rep.best_sfield_path, out_best_arg) != 0) {
                     fprintf(stderr, "[scar_train] Failed to copy best crystal to --out-best '%s'.\n", out_best_arg);
                     ag_rc = -1;
                 } else {
@@ -1264,7 +1034,7 @@ int main(int argc, char** argv) {
                     break;
                 }
                 if (uscar_arg != nullptr && best_uscar_path[0] != '\0') {
-                    if (scar_train_copy_file_atomic(uscar_arg, best_uscar_path) != 0) {
+                    if (scar_copy_file_atomic(uscar_arg, best_uscar_path) != 0) {
                         fprintf(stderr, "[scar_train] Failed to snapshot best .uscar v2 to %s.\n", best_uscar_path);
                         train_rc = 1;
                         break;
@@ -1330,11 +1100,11 @@ int main(int argc, char** argv) {
             train_rc = 1;
         } else {
             if (!has_best) {
-                if (scar_train_copy_file_atomic(out_path, best_path) != 0) {
+                if (scar_copy_file_atomic(out_path, best_path) != 0) {
                     fprintf(stderr, "[scar_train] Failed to write fallback best crystal to %s\n", best_path);
                     train_rc = 1;
                 } else if (uscar_arg != nullptr && best_uscar_path[0] != '\0') {
-                    if (scar_train_copy_file_atomic(uscar_arg, best_uscar_path) != 0) {
+                    if (scar_copy_file_atomic(uscar_arg, best_uscar_path) != 0) {
                         fprintf(stderr, "[scar_train] Failed to snapshot fallback best .uscar v2 to %s\n", best_uscar_path);
                         train_rc = 1;
                     }

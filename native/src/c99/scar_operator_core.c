@@ -224,6 +224,7 @@ int scar_sfield_v9_validate_f32_desc(
 }
 
 static int scar_v9_tern_pair_ok(
+    const uint8_t* base,
     size_t file_len,
     const ScarTensorDescV9* da,
     const ScarTensorDescV9* db,
@@ -231,7 +232,7 @@ static int scar_v9_tern_pair_ok(
     uint32_t cols,
     uint32_t rank
 ) {
-    if (da == NULL || db == NULL || rank == 0u || rank > 65535u) {
+    if (base == NULL || da == NULL || db == NULL || rank == 0u || rank > 65535u) {
         return 0;
     }
     uint64_t req_ta = scar_op_ta_bytes(rank, cols);
@@ -244,6 +245,10 @@ static int scar_v9_tern_pair_ok(
         da->byte_offset > (uint64_t)file_len || da->byte_len > (uint64_t)file_len - da->byte_offset ||
         db->byte_offset > (uint64_t)file_len || db->byte_len > (uint64_t)file_len - db->byte_offset ||
         da->byte_len < req_ta || db->byte_len < req_tb) {
+        return 0;
+    }
+    if (scar_ternary_matrix_validate_2bit(base + (size_t)da->byte_offset, rank, cols) != 0 ||
+        scar_ternary_matrix_validate_2bit(base + (size_t)db->byte_offset, rows, rank) != 0) {
         return 0;
     }
     return 1;
@@ -302,9 +307,16 @@ int scar_sfield_v9_validate_e8_scar_op(
     const ScarTensorDescV9* da = (lid_ta != 0u) ? scar_sfield_v9_find_desc(descs, n_descs, lid_ta) : NULL;
     const ScarTensorDescV9* db = (lid_tb != 0u) ? scar_sfield_v9_find_desc(descs, n_descs, lid_tb) : NULL;
 
+    /* ADV-03: Primary required operators (BUS_QKV_E8, FLOW_F_E8(m), FLOW_W_E8(m)) MUST carry rank >= 1
+     * (AGENTS.md §4.1), while legacy secondary operators (TRI_COMPASS_E8, POINT3D_VEL_E8, MIX_W/F_E8)
+     * remain backward-compatible with rank == 0 for historical d1024/V3-10 crystals. */
+    if (scar_sfield_v9_is_primary_e8_lid(lid_e8) && de->rank == 0u) {
+        return -1;
+    }
+
     if (de->rank > 0u) {
         if (lid_ta == 0u || lid_tb == 0u ||
-            !scar_v9_tern_pair_ok(file_len, da, db, de->rows, de->cols, de->rank)) {
+            !scar_v9_tern_pair_ok(base, file_len, da, db, de->rows, de->cols, de->rank)) {
             return -1;
         }
         if (out_da_opt != NULL) *out_da_opt = da;
@@ -313,7 +325,7 @@ int scar_sfield_v9_validate_e8_scar_op(
         if (!allow_dormant_tri_ta_tb ||
             lid_e8 != (uint16_t)SCAR_LID_TRI_COMPASS_E8 ||
             hdr_scar_rank == 0u ||
-            !scar_v9_tern_pair_ok(file_len, da, db, de->rows, de->cols, hdr_scar_rank)) {
+            !scar_v9_tern_pair_ok(base, file_len, da, db, de->rows, de->cols, hdr_scar_rank)) {
             return -1;
         }
         /* Dormant V3-10 TRI_COMPASS TA/TB verified; out_da_opt/out_db_opt intentionally remain NULL */
@@ -399,6 +411,11 @@ int scar_sfield_v9_validate_mos_bank(
     if (du->cols < d_target || du->byte_len < req_u ||
         (uint64_t)da->rows != er || da->cols < d_in || da->byte_len < req_a ||
         (uint64_t)db->rows != er || db->cols < d_target || db->byte_len < req_u) {
+        return -1;
+    }
+    if (scar_ternary_matrix_validate_2bit(base + (size_t)du->byte_offset, (uint32_t)er, d_target) != 0 ||
+        scar_ternary_matrix_validate_2bit(base + (size_t)da->byte_offset, (uint32_t)er, d_in) != 0 ||
+        scar_ternary_matrix_validate_2bit(base + (size_t)db->byte_offset, (uint32_t)er, d_target) != 0) {
         return -1;
     }
 
@@ -1057,6 +1074,7 @@ size_t scar_fit_2d_bilateral_scratch_bytes(uint32_t rows, uint32_t cols, uint32_
     if (scar_arena_mul_sz((size_t)cols, sizeof(float), &sz) != 0 || scar_arena_add_slab(&total, sz) != 0) return 0u; /* col_mq */
     if (scar_arena_mul_sz((size_t)rows, sizeof(float), &sz) != 0 || scar_arena_add_slab(&total, sz) != 0) return 0u; /* row_mq */
     if (scar_arena_mul_sz((size_t)cols, sizeof(float), &sz) != 0 || scar_arena_add_slab(&total, sz) != 0) return 0u; /* col_amax_tmp */
+    if (scar_arena_mul_sz((size_t)rows, sizeof(float), &sz) != 0 || scar_arena_add_slab(&total, sz) != 0) return 0u; /* row_amax_tmp */
 
     if (r_cap > 0u && rows >= 2u && cols >= 2u) {
         if (scar_arena_mul_sz(numel, sizeof(float), &sz)          != 0 || scar_arena_add_slab(&total, sz) != 0) return 0u; /* r_cur */
@@ -1128,84 +1146,168 @@ int scar_fit_2d_bilateral_scar_f32_with_arena(
     float*   col_mq       = (float*)scar_scratch_arena_alloc64(work_arena, (size_t)cols * sizeof(float));
     float*   row_mq       = (float*)scar_scratch_arena_alloc64(work_arena, (size_t)rows * sizeof(float));
     float*   col_amax_tmp = (float*)scar_scratch_arena_alloc64(work_arena, (size_t)cols * sizeof(float));
-    if (!x_eq || !nz_mask || !col_mq || !row_mq || !col_amax_tmp) {
+    float*   row_amax_tmp = (float*)scar_scratch_arena_alloc64(work_arena, (size_t)rows * sizeof(float));
+    if (!x_eq || !nz_mask || !col_mq || !row_mq || !col_amax_tmp || !row_amax_tmp) {
         scar_scratch_arena_release(work_arena, arena_mark);
         scar_scratch_arena_free(&local_arena);
         return -1;
     }
 
-    /* Pass 1: Overflow-immune per-column robust L1 equilibration (2^E + FP16) */
-    for (uint32_t c = 0u; c < cols; ++c) {
-        float c_amax = 0.0f;
-        double sum_abs = 0.0;
-        uint32_t cnt_nz = 0u;
-        for (uint32_t r = 0u; r < rows; ++r) {
-            float v = src[(size_t)r * (size_t)cols + (size_t)c];
-            uint32_t mag = scar_f32_to_bits(v) & 0x7FFFFFFFu;
-            if (mag > 0u && mag < 0x7F800000u) {
-                float av = fabsf(v);
-                if (av > c_amax) c_amax = av;
-                sum_abs += (double)av;
-                ++cnt_nz;
-            }
-        }
-        col_amax_tmp[c] = c_amax;
-        if (out_col_amax != NULL) {
-            out_col_amax[c] = c_amax;
-        }
-        double scale_ref_d = (cnt_nz > 0u) ? (sum_abs / (double)cnt_nz) : 0.0;
-        if (scale_ref_d < (double)c_amax * 0.0625) {
-            scale_ref_d = (double)c_amax * 0.0625;
-        }
-        if (scale_ref_d > (double)FLT_MAX) {
-            scale_ref_d = (double)FLT_MAX;
-        }
-        uint16_t mf16 = 0x3C00u;
-        int16_t  cexp = 0;
-        float    mq   = 1.0f;
-        scar_equilibrate_amax_2e_f16((float)scale_ref_d, &mf16, &cexp, NULL, NULL, &mq);
-        out_col_f16[c]  = mf16;
-        out_col_exp2[c] = cexp;
-        col_mq[c]       = mq;
-    }
-
-    /* Pass 2: Bilateral Ruiz row equilibration on column-equilibrated magnitudes
-     *         with [0.25, 4.0] exact identity deadband (0 distortion on column-balanced matrices) */
-    const double kMinSubF64 = (double)scar_bits_to_f32(1u);
+    /* Pre-scan raw per-row and per-column amax to detect extreme row-dominated dynamic range (ADV-01) */
+    memset(col_amax_tmp, 0, (size_t)cols * sizeof(float));
+    memset(row_amax_tmp, 0, (size_t)rows * sizeof(float));
     for (uint32_t r = 0u; r < rows; ++r) {
         const float* srow = src + (size_t)r * (size_t)cols;
-        double r_amax_eq = 0.0;
-        double r_sum_eq  = 0.0;
-        uint32_t r_cnt   = 0u;
+        float ra = 0.0f;
         for (uint32_t c = 0u; c < cols; ++c) {
-            if (col_amax_tmp[c] == 0.0f) continue;
             float v = srow[c];
             uint32_t mag = scar_f32_to_bits(v) & 0x7FFFFFFFu;
             if (mag > 0u && mag < 0x7F800000u) {
-                double av_eq = ldexp((double)fabsf(v), -(int)out_col_exp2[c]) / (double)col_mq[c];
-                if (av_eq > r_amax_eq) r_amax_eq = av_eq;
-                r_sum_eq += av_eq;
-                ++r_cnt;
+                float av = fabsf(v);
+                if (av > ra) ra = av;
+                if (av > col_amax_tmp[c]) col_amax_tmp[c] = av;
             }
         }
-        double r_ref_d = (r_cnt > 0u) ? (r_sum_eq / (double)r_cnt) : 0.0;
-        if (r_ref_d < r_amax_eq * 0.0625) {
-            r_ref_d = r_amax_eq * 0.0625;
-        }
-        if (r_amax_eq <= 0.0 || (r_ref_d >= 0.25 && r_ref_d <= 4.0)) {
-            out_row_f16[r]  = 0x3C00u; /* +1.0f exact identity */
-            out_row_exp2[r] = 0;
-            row_mq[r]       = 1.0f;
-        } else {
-            if (r_ref_d < kMinSubF64) r_ref_d = kMinSubF64;
-            if (r_ref_d > (double)FLT_MAX) r_ref_d = (double)FLT_MAX;
+        row_amax_tmp[r] = ra;
+    }
+    if (out_col_amax != NULL) {
+        memcpy(out_col_amax, col_amax_tmp, (size_t)cols * sizeof(float));
+    }
+
+    double row_max_a = 0.0, row_min_nz = DBL_MAX;
+    for (uint32_t r = 0u; r < rows; ++r) {
+        double a = (double)row_amax_tmp[r];
+        if (a > row_max_a) row_max_a = a;
+        if (a > 0.0 && a < row_min_nz) row_min_nz = a;
+    }
+    double col_max_a = 0.0, col_min_nz = DBL_MAX;
+    for (uint32_t c = 0u; c < cols; ++c) {
+        double a = (double)col_amax_tmp[c];
+        if (a > col_max_a) col_max_a = a;
+        if (a > 0.0 && a < col_min_nz) col_min_nz = a;
+    }
+    double row_spread = (row_max_a > 0.0 && row_min_nz < DBL_MAX) ? (row_max_a / row_min_nz) : 1.0;
+    double col_spread = (col_max_a > 0.0 && col_min_nz < DBL_MAX) ? (col_max_a / col_min_nz) : 1.0;
+
+    if (row_spread > 1.0e35 && row_spread > col_spread) {
+        /* ADV-01 Adaptive Axis: Row-first FP64 robust L1 equilibration, then Column-second FP64 */
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const float* srow = src + (size_t)r * (size_t)cols;
+            double sum_abs = 0.0;
+            uint32_t cnt_nz = 0u;
+            for (uint32_t c = 0u; c < cols; ++c) {
+                float v = srow[c];
+                uint32_t mag = scar_f32_to_bits(v) & 0x7FFFFFFFu;
+                if (mag > 0u && mag < 0x7F800000u) {
+                    sum_abs += (double)fabsf(v);
+                    ++cnt_nz;
+                }
+            }
+            double r_ref_d = (cnt_nz > 0u) ? (sum_abs / (double)cnt_nz) : 0.0;
+            if (r_ref_d < (double)row_amax_tmp[r] * 0.0625) {
+                r_ref_d = (double)row_amax_tmp[r] * 0.0625;
+            }
             uint16_t rf16 = 0x3C00u;
             int16_t  rexp = 0;
             float    rmq  = 1.0f;
-            scar_equilibrate_amax_2e_f16((float)r_ref_d, &rf16, &rexp, NULL, NULL, &rmq);
+            scar_equilibrate_amax_2e_f64_f16(r_ref_d, &rf16, &rexp, &rmq);
             out_row_f16[r]  = rf16;
             out_row_exp2[r] = rexp;
             row_mq[r]       = rmq;
+        }
+        for (uint32_t c = 0u; c < cols; ++c) {
+            double c_amax_eq = 0.0;
+            double c_sum_eq  = 0.0;
+            uint32_t c_cnt   = 0u;
+            for (uint32_t r = 0u; r < rows; ++r) {
+                if (row_amax_tmp[r] == 0.0f) continue;
+                float v = src[(size_t)r * (size_t)cols + (size_t)c];
+                uint32_t mag = scar_f32_to_bits(v) & 0x7FFFFFFFu;
+                if (mag > 0u && mag < 0x7F800000u) {
+                    double av_eq = ldexp((double)fabsf(v), -(int)out_row_exp2[r]) / (double)row_mq[r];
+                    if (av_eq > c_amax_eq) c_amax_eq = av_eq;
+                    c_sum_eq += av_eq;
+                    ++c_cnt;
+                }
+            }
+            double c_ref_d = (c_cnt > 0u) ? (c_sum_eq / (double)c_cnt) : 0.0;
+            if (c_ref_d < c_amax_eq * 0.0625) {
+                c_ref_d = c_amax_eq * 0.0625;
+            }
+            if (c_amax_eq <= 0.0 || (c_ref_d >= 0.25 && c_ref_d <= 4.0)) {
+                out_col_f16[c]  = 0x3C00u;
+                out_col_exp2[c] = 0;
+                col_mq[c]       = 1.0f;
+            } else {
+                uint16_t mf16 = 0x3C00u;
+                int16_t  cexp = 0;
+                float    mq   = 1.0f;
+                scar_equilibrate_amax_2e_f64_f16(c_ref_d, &mf16, &cexp, &mq);
+                out_col_f16[c]  = mf16;
+                out_col_exp2[c] = cexp;
+                col_mq[c]       = mq;
+            }
+        }
+    } else {
+        /* Default Column-first FP64 robust L1 equilibration, then Row-second FP64 (zero 2^-149 bottleneck) */
+        for (uint32_t c = 0u; c < cols; ++c) {
+            double sum_abs = 0.0;
+            uint32_t cnt_nz = 0u;
+            for (uint32_t r = 0u; r < rows; ++r) {
+                float v = src[(size_t)r * (size_t)cols + (size_t)c];
+                uint32_t mag = scar_f32_to_bits(v) & 0x7FFFFFFFu;
+                if (mag > 0u && mag < 0x7F800000u) {
+                    sum_abs += (double)fabsf(v);
+                    ++cnt_nz;
+                }
+            }
+            double scale_ref_d = (cnt_nz > 0u) ? (sum_abs / (double)cnt_nz) : 0.0;
+            if (scale_ref_d < (double)col_amax_tmp[c] * 0.0625) {
+                scale_ref_d = (double)col_amax_tmp[c] * 0.0625;
+            }
+            uint16_t mf16 = 0x3C00u;
+            int16_t  cexp = 0;
+            float    mq   = 1.0f;
+            scar_equilibrate_amax_2e_f64_f16(scale_ref_d, &mf16, &cexp, &mq);
+            out_col_f16[c]  = mf16;
+            out_col_exp2[c] = cexp;
+            col_mq[c]       = mq;
+        }
+
+        /* Pass 2: Bilateral Ruiz row equilibration in FP64 with [0.25, 4.0] exact identity deadband */
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const float* srow = src + (size_t)r * (size_t)cols;
+            double r_amax_eq = 0.0;
+            double r_sum_eq  = 0.0;
+            uint32_t r_cnt   = 0u;
+            for (uint32_t c = 0u; c < cols; ++c) {
+                if (col_amax_tmp[c] == 0.0f) continue;
+                float v = srow[c];
+                uint32_t mag = scar_f32_to_bits(v) & 0x7FFFFFFFu;
+                if (mag > 0u && mag < 0x7F800000u) {
+                    double av_eq = ldexp((double)fabsf(v), -(int)out_col_exp2[c]) / (double)col_mq[c];
+                    if (av_eq > r_amax_eq) r_amax_eq = av_eq;
+                    r_sum_eq += av_eq;
+                    ++r_cnt;
+                }
+            }
+            double r_ref_d = (r_cnt > 0u) ? (r_sum_eq / (double)r_cnt) : 0.0;
+            if (r_ref_d < r_amax_eq * 0.0625) {
+                r_ref_d = r_amax_eq * 0.0625;
+            }
+            if (r_amax_eq <= 0.0 || (r_ref_d >= 0.25 && r_ref_d <= 4.0)) {
+                out_row_f16[r]  = 0x3C00u; /* +1.0f exact identity */
+                out_row_exp2[r] = 0;
+                row_mq[r]       = 1.0f;
+            } else {
+                uint16_t rf16 = 0x3C00u;
+                int16_t  rexp = 0;
+                float    rmq  = 1.0f;
+                scar_equilibrate_amax_2e_f64_f16(r_ref_d, &rf16, &rexp, &rmq);
+                out_row_f16[r]  = rf16;
+                out_row_exp2[r] = rexp;
+                row_mq[r]       = rmq;
+            }
         }
     }
 
@@ -2222,6 +2324,78 @@ int scar_spd_cholesky_solve_f64(
             return -1;
         }
         x_out[i] = x;
+    }
+    return 0;
+}
+
+/* ============================================================================
+ * 6. Single-Source VirtualGhostJumpDelta Arena 10-Span Law-1 Verifier (ADV-04)
+ * ============================================================================ */
+
+int scar_ghost_arena_verify_header(
+    const void* delta_arena,
+    size_t byte_footprint,
+    uint32_t req_branches,
+    uint32_t req_horizon,
+    uint32_t min_d_cap,
+    ScarGhostArenaHeader* out_hdr
+) {
+    if (delta_arena == NULL ||
+        ((uintptr_t)delta_arena & 7u) != 0u ||
+        byte_footprint < sizeof(ScarGhostArenaHeader)) {
+        return -1;
+    }
+    ScarGhostArenaHeader hdr;
+    memcpy(&hdr, delta_arena, sizeof(hdr));
+    if (hdr.magic != SCAR_GHOST_ARENA_MAGIC ||
+        hdr.max_branches == 0u || hdr.max_branches > 64u || hdr.max_branches < req_branches ||
+        hdr.horizon_steps == 0u || hdr.horizon_steps > 32u || hdr.horizon_steps < req_horizon ||
+        hdr.d_cap == 0u || (hdr.d_cap & 63u) != 0u || hdr.d_cap > 65472u || hdr.d_cap < min_d_cap) {
+        return -1;
+    }
+
+    const uint64_t fp_bytes    = (uint64_t)byte_footprint;
+    const uint64_t hdr_sz      = (uint64_t)sizeof(ScarGhostArenaHeader);
+    const uint64_t hb_u64      = (uint64_t)hdr.max_branches;
+    const uint64_t hh_u64      = (uint64_t)hdr.horizon_steps;
+    const uint64_t dc_u64      = (uint64_t)hdr.d_cap;
+    const uint64_t work_floats = 72ULL * dc_u64 + 16384ULL;
+
+    const struct {
+        uint64_t off;
+        uint64_t nb;
+        uint64_t align_mask;
+    } slabs[9] = {
+        { (uint64_t)hdr.off_cand_bytes,     hb_u64 * (uint64_t)sizeof(uint8_t),                 0ULL },
+        { (uint64_t)hdr.off_branch_seq,     hb_u64 * hh_u64 * (uint64_t)sizeof(uint8_t),        0ULL },
+        { (uint64_t)hdr.off_pref_hw_raw,    16ULL * dc_u64 * (uint64_t)sizeof(float),           3ULL },
+        { (uint64_t)hdr.off_branch_hw_flow, hb_u64 * hh_u64 * dc_u64 * (uint64_t)sizeof(float), 3ULL },
+        { (uint64_t)hdr.off_branch_hw_raw,  hb_u64 * hh_u64 * dc_u64 * (uint64_t)sizeof(float), 3ULL },
+        { (uint64_t)hdr.off_virt_dk,        (hh_u64 + 2ULL) * dc_u64 * (uint64_t)sizeof(float), 3ULL },
+        { (uint64_t)hdr.off_virt_du,        (hh_u64 + 2ULL) * dc_u64 * (uint64_t)sizeof(float), 3ULL },
+        { (uint64_t)hdr.off_virt_gm,        (hh_u64 + 2ULL) * dc_u64 * (uint64_t)sizeof(float), 3ULL },
+        { (uint64_t)hdr.off_work_f32,       work_floats * (uint64_t)sizeof(float),              3ULL }
+    };
+
+    ScarSpan64 spans[10];
+    spans[0].lo = 0ULL;
+    spans[0].hi = hdr_sz;
+    for (int si = 0; si < 9; ++si) {
+        if (slabs[si].off < hdr_sz ||
+            (slabs[si].off & slabs[si].align_mask) != 0ULL ||
+            slabs[si].nb == 0ULL ||
+            slabs[si].off > fp_bytes ||
+            slabs[si].nb > fp_bytes - slabs[si].off) {
+            return -1;
+        }
+        spans[si + 1].lo = slabs[si].off;
+        spans[si + 1].hi = slabs[si].off + slabs[si].nb;
+    }
+    if (!scar_spans64_verify_disjoint(spans, 10u)) {
+        return -1;
+    }
+    if (out_hdr != NULL) {
+        *out_hdr = hdr;
     }
     return 0;
 }

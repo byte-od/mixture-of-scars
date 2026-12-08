@@ -135,6 +135,8 @@ size_t scar_zarr3_nd_decode_f32_contiguous_internal(
  * ============================================================================ */
 
 int scar_write_all_fd(int fd, const void* buf, size_t len);
+int scar_paths_may_alias(const char* a, const char* b);
+int scar_copy_file_atomic(const char* src_path, const char* dst_path);
 
 size_t scar_v6_max_encoded_bytes(size_t numel);
 size_t scar_v6_encode_f32_to_buf(

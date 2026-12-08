@@ -861,7 +861,10 @@ int scar_io_load_wfdb212(const char* hea_path, const char* dat_path, const char*
                 continue;
             }
             t_cur += (int64_t)dt;
-            if (t_cur < 0 || t_cur > (int64_t)INT32_MAX) { atr_ok = 0; break; }
+            if (t_cur < 0 || t_cur > (int64_t)INT32_MAX || (uint64_t)t_cur >= (uint64_t)n_triplets) {
+                atr_ok = 0;
+                break;
+            }
             if (code == 1u || code == 5u) {
                 beats[bcnt].sample_idx = (int32_t)t_cur;
                 beats[bcnt].beat_code = (int32_t)code;
