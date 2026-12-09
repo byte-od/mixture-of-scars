@@ -188,7 +188,7 @@ def main():
     gres = subprocess.run(
         [
             "grep", "-rnE",
-            r"(\.backward\(|torch::|torch\.|autograd::|curand_normal|normal_distribution|\brandn\(|\berff?\(|\bexpf?\(-)",
+            r"(\.backward\(|torch::|torch\.|autograd::|curand_normal|normal_distribution|\brandn\(|\berfc?f?\(|\bexpf?\(-)",
             os.path.join(native_dir, "include"),
             os.path.join(native_dir, "src"),
             os.path.join(native_dir, "tools"),
@@ -200,6 +200,32 @@ def main():
         raise RuntimeError(f"Forbidden sovereignty token found:\n{gres.stdout}")
     if gres.returncode != 1:
         raise RuntimeError(f"Static sovereignty grep failed (rc={gres.returncode}): {gres.stderr}")
+    mres = subprocess.run(
+        [
+            "grep", "-rnE",
+            r"\b(ScarGhostArenaHeaderMirror|ScarGhostArenaHeader2|TestGhostArenaHdr|LocalGjHdr)\b",
+            os.path.join(native_dir, "tests"),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+    )
+    if mres.returncode == 0:
+        raise RuntimeError(f"Duplicate GhostArena mirror struct found in tests/:\n{mres.stdout}")
+    if mres.returncode != 1:
+        raise RuntimeError(f"Anti-mirror grep failed (rc={mres.returncode}): {mres.stderr}")
+    wres = subprocess.run(
+        [
+            "grep", "-rnE",
+            r'(\bO_TRUNC\b|\bfopen\s*\([^,]+,\s*"[wa])',
+            os.path.join(native_dir, "include"),
+            os.path.join(native_dir, "src"),
+            os.path.join(native_dir, "tools"),
+        ],
+        stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, encoding="utf-8", errors="replace",
+    )
+    if wres.returncode == 0:
+        raise RuntimeError(f"Non-atomic O_TRUNC or write-mode fopen() found in native/{{include,src,tools}}/:\n{wres.stdout}")
+    if wres.returncode != 1:
+        raise RuntimeError(f"Atomic-writer grep failed (rc={wres.returncode}): {wres.stderr}")
     log("Sovereignty ldd & static check: CLEAN")
 
     test_env = os.environ.copy()

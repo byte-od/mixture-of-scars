@@ -496,11 +496,19 @@ typedef struct {
     float    abs_err;
     uint32_t row_idx;
     uint32_t col_idx;
-    float    exact_val;
+    uint32_t exact_bits;
 } ScarSpikeCandidate;
 
 size_t scar_sci2d_max_encoded_bytes(uint32_t rows, uint32_t cols, const ScarSci2DConfig* cfg) {
     if (rows == 0u || cols == 0u || cols > UINT32_MAX - 63u) return 0u;
+    if (cfg != NULL) {
+        if (cfg->codec_mode != SCAR_SCI2D_CODEC_D4_VQ4 && cfg->codec_mode != SCAR_SCI2D_CODEC_GOSSET_E8) {
+            return 0u;
+        }
+        if (scar_sci2d_config_validate_tolerances(cfg->max_rel_err, cfg->abs_tolerance) != 0) {
+            return 0u;
+        }
+    }
     uint64_t numel = (uint64_t)rows * (uint64_t)cols;
     if (numel > 0x7FFFFFFFULL || numel > (uint64_t)(SIZE_MAX - 192u) / (uint64_t)sizeof(float)) return 0u;
     uint64_t padded_cols = ((uint64_t)cols + 63ULL) & ~63ULL;
@@ -715,8 +723,11 @@ size_t scar_sci2d_encode_to_buf(
     if (cfg_in != NULL) cfg = *cfg_in;
     else scar_sci2d_default_config(&cfg, SCAR_SCI2D_CODEC_D4_VQ4);
 
-    /* Validate codec_mode fail-closed (BUG-07) */
+    /* Validate codec_mode & tolerances fail-closed BEFORE numel <= 32 RAW_BYPASS (BUG-07 / R2-ADV-02) */
     if (cfg.codec_mode != SCAR_SCI2D_CODEC_D4_VQ4 && cfg.codec_mode != SCAR_SCI2D_CODEC_GOSSET_E8) {
+        return 0u;
+    }
+    if (scar_sci2d_config_validate_tolerances(cfg.max_rel_err, cfg.abs_tolerance) != 0) {
         return 0u;
     }
     if (cfg.max_scar_rank > 64u) cfg.max_scar_rank = 64u;
@@ -1169,19 +1180,27 @@ size_t scar_sci2d_encode_to_buf(
                     err = (float)INFINITY;
                 } else {
                     double d_err = fabs((double)orig_v - (double)rec_v);
+                    uint32_t rec_bits = scar_f32_to_bits(rec_v);
                     err = (float)d_err;
                     if (use_abs_tol) {
-                        if (d_err > cfg.abs_tolerance) need_spike = 1;
+                        if ((orig_bits == 0x80000000u && rec_bits != 0x80000000u) ||
+                            d_err > cfg.abs_tolerance) {
+                            need_spike = 1;
+                        }
                     } else if (use_rel_tol) {
-                        double local_ref = ldexp((double)row_m_q[r] * (double)col_m_q[c], (int)row_exp2[r] + (int)col_exp2[c]);
-                        double abs_orig = fabs((double)orig_v);
-                        double axis_cap = (row_amax_raw[r] > 0.0 && col_amax_raw[c] > 0.0)
-                            ? fmin(row_amax_raw[r], col_amax_raw[c])
-                            : fmax(row_amax_raw[r], col_amax_raw[c]);
-                        double elem_ref = scar_bilateral_rel_elem_ref_f64(
-                            abs_orig, local_ref, axis_cap, (double)cfg.max_rel_err
-                        );
-                        if (d_err > (double)cfg.max_rel_err * elem_ref) need_spike = 1;
+                        if (orig_bits == 0x80000000u && rec_bits != 0x80000000u) {
+                            need_spike = 1;
+                        } else {
+                            double local_ref = ldexp((double)row_m_q[r] * (double)col_m_q[c], (int)row_exp2[r] + (int)col_exp2[c]);
+                            double abs_orig = fabs((double)orig_v);
+                            double axis_cap = (row_amax_raw[r] > 0.0 && col_amax_raw[c] > 0.0)
+                                ? fmin(row_amax_raw[r], col_amax_raw[c])
+                                : fmax(row_amax_raw[r], col_amax_raw[c]);
+                            double elem_ref = scar_bilateral_rel_elem_ref_f64(
+                                abs_orig, local_ref, axis_cap, (double)cfg.max_rel_err
+                            );
+                            if (d_err > (double)cfg.max_rel_err * elem_ref) need_spike = 1;
+                        }
                     } else if (spike_cap > 0u && d_err > 0.0) {
                         need_spike = 2;
                     }
@@ -1191,7 +1210,7 @@ size_t scar_sci2d_encode_to_buf(
                         cands[num_spikes].abs_err = err;
                         cands[num_spikes].row_idx = r;
                         cands[num_spikes].col_idx = c;
-                        memcpy(&cands[num_spikes].exact_val, &orig_bits, sizeof(uint32_t));
+                        cands[num_spikes].exact_bits = orig_bits;
                         ++num_spikes;
                     }
                 } else if (need_spike == 2) {
@@ -1199,7 +1218,7 @@ size_t scar_sci2d_encode_to_buf(
                         cands[num_spikes].abs_err = err;
                         cands[num_spikes].row_idx = r;
                         cands[num_spikes].col_idx = c;
-                        memcpy(&cands[num_spikes].exact_val, &orig_bits, sizeof(uint32_t));
+                        cands[num_spikes].exact_bits = orig_bits;
                         ++num_spikes;
                         if (num_spikes == spike_cap) {
                             for (int hi = (int)(spike_cap >> 1) - 1; hi >= 0; --hi) {
@@ -1210,7 +1229,7 @@ size_t scar_sci2d_encode_to_buf(
                         cands[0].abs_err = err;
                         cands[0].row_idx = r;
                         cands[0].col_idx = c;
-                        memcpy(&cands[0].exact_val, &orig_bits, sizeof(uint32_t));
+                        cands[0].exact_bits = orig_bits;
                         scar_minheap_sift_down(cands, spike_cap, 0u);
                     }
                 }
@@ -1360,7 +1379,9 @@ size_t scar_sci2d_encode_to_buf(
         for (uint32_t r = 0u; r < rows; ++r) {
             scar_st_u32(p_offs + (size_t)r * 4u, cursor);
             while (cursor < num_spikes && cands[cursor].row_idx == r) {
-                ScarSci2DSpikeEntry e = {cands[cursor].col_idx, cands[cursor].exact_val};
+                ScarSci2DSpikeEntry e;
+                e.row_col_idx = cands[cursor].col_idx;
+                memcpy(&e.exact_val, &cands[cursor].exact_bits, sizeof(uint32_t));
                 scar_st_spike(p_ent, cursor, e);
                 ++cursor;
             }
@@ -1881,10 +1902,7 @@ int scar_sci2d_write_file(const char* path, const float* src, uint32_t rows, uin
     if (buf == NULL) return -1;
     size_t len = scar_sci2d_encode_to_buf(src, rows, cols, cfg, NULL, buf, cap);
     if (len == 0u) { free(buf); return -1; }
-    int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0644);
-    if (fd < 0) { free(buf); return -1; }
-    int rc = scar_write_all_fd(fd, buf, len);
-    close(fd);
+    int rc = scar_write_buffer_atomic(path, buf, len);
     free(buf);
     return rc;
 }

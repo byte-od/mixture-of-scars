@@ -27,6 +27,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 /* ============================================================================
@@ -4037,21 +4038,22 @@ static int scar_titan_cuda_load_internal(
         eng->model_vram_bytes += eng->flow3d_ws_bytes;
     }
 
-    /* Optional or online USCARv2 mirror */
+    /* Optional or online USCARv2 mirror (R3-SOV-01: auto-create ONLY on true ENOENT; never clobber 0-byte/0444/dangling) */
     if (uscar_path != nullptr && uscar_path[0] != '\0') {
         int writable = plastic_mode ? 1 : 0;
-        if (scar_mmap_open(uscar_path, writable, &eng->uscar_mmap) != 0) {
-            /* If file doesn't exist yet in plastic_mode, create it cleanly! */
-            if (plastic_mode && uscar_v2_create_file(uscar_path, dw, db, 16u, 16u, 8u) == 0 &&
-                scar_mmap_open(uscar_path, 1, &eng->uscar_mmap) == 0) {
-                eng->has_uscar_mmap = 1;
-            } else {
+        struct stat ust;
+        if (lstat(uscar_path, &ust) != 0) {
+            if (!plastic_mode || errno != ENOENT ||
+                uscar_v2_create_file(uscar_path, dw, db, 16u, 16u, 8u) != 0) {
                 scar_titan_cuda_free(eng);
                 return -1;
             }
-        } else {
-            eng->has_uscar_mmap = 1;
         }
+        if (scar_mmap_open(uscar_path, writable, &eng->uscar_mmap) != 0) {
+            scar_titan_cuda_free(eng);
+            return -1;
+        }
+        eng->has_uscar_mmap = 1;
         if (eng->uscar_mmap.byte_len < sizeof(UScarHeaderV2)) {
             scar_titan_cuda_free(eng);
             return -4;
@@ -4570,53 +4572,9 @@ extern "C" int scar_titan_cuda_anneal_and_export_v9(
     free(descs);
     free(copies);
 
-    static std::atomic<uint64_t> s_export_tmp_seq{0ULL};
-    size_t out_path_len = strlen(out_sfield_path);
-    if (out_path_len == 0u || out_path_len > SIZE_MAX - 64u) {
-        free(img);
-        return -1;
-    }
-    size_t tmp_cap = out_path_len + 64u;
-    char* tmp_path = (char*)malloc(tmp_cap);
-    if (!tmp_path) {
-        free(img);
-        return -1;
-    }
-    int fd = -1;
-    for (int attempt = 0; attempt < 16; ++attempt) {
-        uint64_t seq = s_export_tmp_seq.fetch_add(1ULL, std::memory_order_relaxed) + 1ULL;
-        int n = snprintf(tmp_path, tmp_cap, "%s.tmp.%d.%llu",
-                         out_sfield_path, (int)getpid(), (unsigned long long)seq);
-        if (n <= 0 || (size_t)n >= tmp_cap) {
-            free(tmp_path);
-            free(img);
-            return -1;
-        }
-        fd = open(tmp_path, O_CREAT | O_EXCL | O_WRONLY, 0644);
-        if (fd >= 0) break;
-        if (errno != EEXIST) break;
-    }
-    if (fd < 0) {
-        free(tmp_path);
-        free(img);
-        return -1;
-    }
-    int wrc = scar_write_all_fd(fd, img, total_bytes);
-    if (wrc == 0 && fsync(fd) != 0) wrc = -1;
-    if (close(fd) != 0) wrc = -1;
+    int rc = scar_write_buffer_atomic(out_sfield_path, img, total_bytes);
     free(img);
-    if (wrc != 0) {
-        unlink(tmp_path);
-        free(tmp_path);
-        return -1;
-    }
-    if (rename(tmp_path, out_sfield_path) != 0) {
-        unlink(tmp_path);
-        free(tmp_path);
-        return -1;
-    }
-    free(tmp_path);
-    return 0;
+    return rc;
 }
 
 extern "C" int scar_titan_cuda_alloc_pinned(size_t byte_len, void** out_ptr) {
@@ -9434,9 +9392,8 @@ extern "C" int scar_titan_cuda_auto_grow_train(
         : ((def_max_s1 >= min_s1 && def_max_s1 < total_steps)
             ? def_max_s1
             : (total_steps - 1u));
+    /* R2-SOV-01: Preserve Zero-Sync chk_every cadence (never clamp down to max_s1; eval_boundary handles max_s1) */
     uint32_t chk_every = (ag.check_every > 0u) ? ag.check_every : 10u;
-    if (chk_every > max_s1 && max_s1 > 0u) chk_every = max_s1;
-    if (chk_every == 0u) chk_every = 1u;
 
     ScarAutoGrowReport rep;
     memset(&rep, 0, sizeof(rep));
@@ -9455,6 +9412,40 @@ extern "C" int scar_titan_cuda_auto_grow_train(
             scar_paths_may_alias(uscar_path, best_uscar_path)) {
             return -1;
         }
+        /* R3-SOV-01: Fail-fast upfront validation of pre-existing --uscar against target Phase-2 (d1, d1)
+         * before Phase 1 compute starts (rejects corrupt, 0-byte, dangling symlink, or mismatched dim). */
+        struct stat ust;
+        if (lstat(uscar_path, &ust) == 0) {
+            ScarMmapView umv;
+            memset(&umv, 0, sizeof(umv));
+            umv.fd = -1;
+            if (scar_mmap_open(uscar_path, 0, &umv) != 0 ||
+                umv.byte_len < sizeof(UScarHeaderV2) ||
+                uscar_v2_verify_full_bytes((const uint8_t*)umv.base_ptr, umv.byte_len) != 0) {
+                scar_mmap_close(&umv);
+                return -1;
+            }
+            UScarHeaderV2 uhdr;
+            memcpy(&uhdr, umv.base_ptr, sizeof(uhdr));
+            scar_mmap_close(&umv);
+            if (uhdr.d_world != d1 || uhdr.d_bus != d1) {
+                return -4;
+            }
+        } else if (errno != ENOENT) {
+            return -1;
+        }
+    }
+    static std::atomic<uint32_t> s_ag_seq{0u};
+    uint32_t seq_id = s_ag_seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
+    char p1_tmp[512], p2_tmp[512], p1_best_tmp[512];
+    char p1_name[96], p2_name[96], p1_best_name[96];
+    snprintf(p1_name, sizeof(p1_name), "scar_ag_p1_%d_%u.sfield.scar", (int)getpid(), seq_id);
+    snprintf(p2_name, sizeof(p2_name), "scar_ag_p2_%d_%u.sfield.scar", (int)getpid(), seq_id);
+    snprintf(p1_best_name, sizeof(p1_best_name), "scar_ag_p1best_%d_%u.sfield.scar", (int)getpid(), seq_id);
+    if (scar_make_tmp_path(p1_tmp, sizeof(p1_tmp), p1_name) != 0 ||
+        scar_make_tmp_path(p2_tmp, sizeof(p2_tmp), p2_name) != 0 ||
+        scar_make_tmp_path(p1_best_tmp, sizeof(p1_best_tmp), p1_best_name) != 0) {
+        return -1;
     }
     float p1_best_loss = FLT_MAX;
     int   has_p1_best  = 0;
@@ -9536,6 +9527,7 @@ extern "C" int scar_titan_cuda_auto_grow_train(
         uint32_t slot = s & 1u;
         if (s >= 2u) {
             if (scar_titan_cuda_wait_h2d_copy(eng1) != 0) {
+                unlink(p1_best_tmp);
                 scar_titan_cuda_bus_state_free(&st1);
                 scar_titan_cuda_free(eng1);
                 scar_titan_cuda_free_pinned(h_batch_pin[0]);
@@ -9548,6 +9540,7 @@ extern "C" int scar_titan_cuda_auto_grow_train(
         if (has_valid_shard) {
             uint32_t k_scouts = (ag.frontier_scouts >= 1u) ? ag.frontier_scouts : 1u;
             if (scar_shard_sample_frontier_batch(shard_mmap, (uint64_t)s, B, T, k_scouts, h_batch_pin[slot], h_ooc_pin[slot], nullptr) != 0) {
+                unlink(p1_best_tmp);
                 scar_titan_cuda_bus_state_free(&st1);
                 scar_titan_cuda_free(eng1);
                 scar_titan_cuda_free_pinned(h_batch_pin[0]);
@@ -9572,6 +9565,7 @@ extern "C" int scar_titan_cuda_auto_grow_train(
         if (scar_titan_cuda_train_step_no_grad(
                 eng1, &st1, h_batch_pin[slot], h_ooc_pin[slot], B, T,
                 ag.lr_e8_phase1 * lr_scale1, ag.lr_pole_phase1 * lr_scale1, 0, 0) != 0) {
+            unlink(p1_best_tmp);
             scar_titan_cuda_bus_state_free(&st1);
             scar_titan_cuda_free(eng1);
             scar_titan_cuda_free_pinned(h_batch_pin[0]);
@@ -9585,6 +9579,7 @@ extern "C" int scar_titan_cuda_auto_grow_train(
         if (eval_boundary) {
             ScarTitanStepMetrics tm;
             if (scar_titan_cuda_flush_metrics(eng1, &tm) != 0) {
+                unlink(p1_best_tmp);
                 scar_titan_cuda_bus_state_free(&st1);
                 scar_titan_cuda_free(eng1);
                 scar_titan_cuda_free_pinned(h_batch_pin[0]);
@@ -9596,6 +9591,16 @@ extern "C" int scar_titan_cuda_auto_grow_train(
             if (s == 0u) rep.loss_t0 = tm.loss_total;
             if (scar_isfinite_f32(tm.loss_tsallis_cap) && tm.loss_tsallis_cap >= 0.0f &&
                 (!has_p1_best || tm.loss_tsallis_cap < p1_best_loss)) {
+                if (scar_titan_cuda_anneal_and_export_v9(eng1, p1_best_tmp) != 0) {
+                    unlink(p1_best_tmp);
+                    scar_titan_cuda_bus_state_free(&st1);
+                    scar_titan_cuda_free(eng1);
+                    scar_titan_cuda_free_pinned(h_batch_pin[0]);
+                    scar_titan_cuda_free_pinned(h_batch_pin[1]);
+                    scar_titan_cuda_free_pinned(h_ooc_pin[0]);
+                    scar_titan_cuda_free_pinned(h_ooc_pin[1]);
+                    return -1;
+                }
                 p1_best_loss = tm.loss_tsallis_cap;
                 has_p1_best  = 1;
             }
@@ -9660,17 +9665,6 @@ extern "C" int scar_titan_cuda_auto_grow_train(
         rc = -1;
     }
 
-    static std::atomic<uint32_t> s_ag_seq{0u};
-    uint32_t seq_id = s_ag_seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
-    char p1_tmp[512], p2_tmp[512];
-    char p1_name[96], p2_name[96];
-    snprintf(p1_name, sizeof(p1_name), "scar_ag_p1_%d_%u.sfield.scar", (int)getpid(), seq_id);
-    snprintf(p2_name, sizeof(p2_name), "scar_ag_p2_%d_%u.sfield.scar", (int)getpid(), seq_id);
-    if (scar_make_tmp_path(p1_tmp, sizeof(p1_tmp), p1_name) != 0 ||
-        scar_make_tmp_path(p2_tmp, sizeof(p2_tmp), p2_name) != 0) {
-        rc = -1;
-    }
-
     const uint32_t T_probe = (T < 64u) ? T : 64u;
     const uint32_t V       = eng1->cfg.vocab_size;
     float* probe_logits1   = (float*)calloc((size_t)T_probe * V, sizeof(float));
@@ -9719,6 +9713,7 @@ extern "C" int scar_titan_cuda_auto_grow_train(
     unlink(p2_tmp);
 
     if (rc != 0 || !eng2 || scar_titan_cuda_bus_state_init(eng2, B, &st2) != 0) {
+        unlink(p1_best_tmp);
         free(probe_logits1);
         free(probe_logits2);
         scar_titan_cuda_bus_state_free(&st2);
@@ -9780,8 +9775,24 @@ extern "C" int scar_titan_cuda_auto_grow_train(
         ? (uint32_t)(((uint64_t)p2_total * 5ULL + 7ULL) / 8ULL)
         : UINT32_MAX;
 
+    /* R2-SOV-01: Seed global best crystal from promoted Phase-1 best (Day-0 isometric cos==1.0000000)
+     * so Phase 2 can only overwrite rep.best_sfield_path when loss_tsallis_cap strictly improves! */
     float p2_best_loss = FLT_MAX;
     int   has_p2_best  = 0;
+    if (rc == 0 && has_p1_best) {
+        rc = scar_promote_and_grow_v9(
+            p1_best_tmp, rep.best_sfield_path, d1, d1, d1, dk1, M1, E1, K0, 1, enable_3d_ovr
+        );
+        if (rc == 0 && best_uscar_path[0] != '\0' && uscar_path != nullptr && eng2->has_uscar) {
+            rc = scar_copy_file_atomic(uscar_path, best_uscar_path);
+        }
+        if (rc == 0) {
+            p2_best_loss  = p1_best_loss;
+            has_p2_best   = 1;
+            rep.loss_best = p1_best_loss;
+        }
+    }
+    unlink(p1_best_tmp);
 
     for (uint32_t idx2 = 0u; rc == 0 && s < total_steps; ++s, ++idx2) {
         uint32_t slot = idx2 & 1u;

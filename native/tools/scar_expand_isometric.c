@@ -11,6 +11,7 @@
  */
 
 #include "scar_cli_args.h"
+#include "scar_codec_internal.h"
 #include "scar_model_layout.h"
 
 #include <ctype.h>
@@ -83,6 +84,12 @@ int main(int argc, char** argv) {
             print_usage(stderr, argv[0]);
             return 1;
         }
+    }
+
+    if (scar_paths_may_alias(in_path, out_path)) {
+        fprintf(stderr, "Error: input and output paths must not alias ('%s' vs '%s')\n",
+                in_path, out_path);
+        return 1;
     }
 
     int rc = scar_promote_and_grow_v9(

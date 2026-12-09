@@ -28,6 +28,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -43,21 +44,57 @@ static const char* kSyntheticLeanCorpus =
     "Symplectic Cayley-Woodbury Schur-Strang flow + Tsallis-1.5 spherical cap simplex.\n"
     "Zero-PyTorch, Zero-Python, Zero-Autograd, Zero-Gaussian harmonic initialization from T=0.\n";
 
-static int scar_lean_alloc_tmp_path(const char* dst_path, const char* tag, char** out_tmp) {
+static int scar_lean_reserve_unique_tmp_path(const char* dst_path, char** out_tmp) {
     *out_tmp = NULL;
-    if (dst_path == NULL || dst_path[0] == '\0' || tag == NULL) return -1;
+    if (dst_path == NULL || dst_path[0] == '\0') return -1;
     size_t dlen = strlen(dst_path);
-    size_t tlen = strlen(tag);
-    if (dlen > SIZE_MAX - tlen - 48u) return -1;
-    size_t cap = dlen + tlen + 48u;
+    if (dlen > SIZE_MAX - 64u) return -1;
+    size_t cap = dlen + 64u;
     char* buf = (char*)malloc(cap);
     if (buf == NULL) return -1;
-    int n = snprintf(buf, cap, "%s.%s.%lu", dst_path, tag, (unsigned long)getpid());
-    if (n <= 0 || (size_t)n >= cap) {
+    int fd = scar_open_unique_tmp_fd(dst_path, buf, cap);
+    if (fd < 0) {
         free(buf);
         return -1;
     }
+    close(fd);
     *out_tmp = buf;
+    return 0;
+}
+
+static int scar_lean_ensure_uscar_dim(const char* uscar_path, uint32_t target_d) {
+    if (uscar_path == NULL || uscar_path[0] == '\0') return 0;
+    struct stat st;
+    if (lstat(uscar_path, &st) != 0) {
+        if (errno != ENOENT) {
+            fprintf(stderr, "Error: cannot stat --uscar '%s'\n", uscar_path);
+            return -1;
+        }
+        /* Align with CUDA uvv_titan_engine.cu — auto-create missing .uscar at final target dim */
+        if (uscar_v2_create_file(uscar_path, target_d, target_d, 16u, 16u, 8u) != 0) {
+            fprintf(stderr, "Error: failed creating --uscar '%s' at d=%u\n", uscar_path, target_d);
+            return -1;
+        }
+        return 0;
+    }
+    ScarMmapView umv;
+    memset(&umv, 0, sizeof(umv));
+    umv.fd = -1;
+    if (scar_mmap_open(uscar_path, 0, &umv) != 0 ||
+        umv.byte_len < sizeof(UScarHeaderV2) ||
+        uscar_v2_verify_full_bytes((const uint8_t*)umv.base_ptr, umv.byte_len) != 0) {
+        scar_mmap_close(&umv);
+        fprintf(stderr, "Error: existing --uscar '%s' is invalid or corrupt\n", uscar_path);
+        return -1;
+    }
+    UScarHeaderV2 uhdr;
+    memcpy(&uhdr, umv.base_ptr, sizeof(uhdr));
+    scar_mmap_close(&umv);
+    if (uhdr.d_world != target_d || uhdr.d_bus != target_d) {
+        fprintf(stderr, "Error: existing --uscar '%s' has d_world=%u, d_bus=%u but target model dimension is %u\n",
+                uscar_path, (unsigned)uhdr.d_world, (unsigned)uhdr.d_bus, target_d);
+        return -1;
+    }
     return 0;
 }
 
@@ -223,6 +260,10 @@ static int cmd_train(int argc, char** argv) {
         (uint64_t)batch * (uint64_t)seq_len > (uint64_t)INT32_MAX ||
         (size_t)batch > SIZE_MAX / (size_t)seq_len) {
         fprintf(stderr, "Error: `scar_lean train` requires `--out <out.sfield.scar>` (batch>=1, seq-len>=2, steps>=1, B*T<=INT32_MAX, grow-d-world=64*k)\n");
+        return 1;
+    }
+    if (auto_grow && steps < 2u) {
+        fprintf(stderr, "Error: `scar_lean train --auto-grow` requires `--steps >= 2` (got %u)\n", steps);
         return 1;
     }
 
@@ -465,26 +506,13 @@ static int cmd_train(int argc, char** argv) {
                 last_loss = tm.loss_total;
                 if (scar_isfinite_f32(tm.loss_tsallis_cap) && tm.loss_tsallis_cap >= 0.0f &&
                     (!best_saved || tm.loss_tsallis_cap < best_loss)) {
-                    char* tmp_best = NULL;
-                    if (scar_lean_alloc_tmp_path(best_path, "tmp", &tmp_best) != 0) {
+                    if (scar_titan_cuda_anneal_and_export_v9(c_eng, best_path) != 0 ||
+                        (has_uscar && scar_copy_file_atomic(uscar_path, best_uscar_path) != 0)) {
                         rc = 1;
                         break;
                     }
-                    if (scar_titan_cuda_anneal_and_export_v9(c_eng, tmp_best) == 0 &&
-                        rename(tmp_best, best_path) == 0) {
-                        free(tmp_best);
-                        if (has_uscar && scar_copy_file_atomic(uscar_path, best_uscar_path) != 0) {
-                            rc = 1;
-                            break;
-                        }
-                        best_loss = tm.loss_tsallis_cap;
-                        best_saved = 1;
-                    } else {
-                        unlink(tmp_best);
-                        free(tmp_best);
-                        rc = 1;
-                        break;
-                    }
+                    best_loss = tm.loss_tsallis_cap;
+                    best_saved = 1;
                 }
                 if (has_stel) {
                     float sc16[16];
@@ -502,18 +530,8 @@ static int cmd_train(int argc, char** argv) {
         }
         double dt_ms = scar_now_ms() - t0;
         if (rc == 0) {
-            char* tmp_out = NULL;
-            if (scar_lean_alloc_tmp_path(out_path, "tmp", &tmp_out) != 0) {
+            if (scar_titan_cuda_anneal_and_export_v9(c_eng, out_path) != 0) {
                 rc = 1;
-            } else {
-                if (scar_titan_cuda_anneal_and_export_v9(c_eng, tmp_out) == 0 &&
-                    rename(tmp_out, out_path) == 0) {
-                    rc = 0;
-                } else {
-                    unlink(tmp_out);
-                    rc = 1;
-                }
-                free(tmp_out);
             }
             if (rc == 0 && !best_saved) {
                 if (scar_copy_file_atomic(out_path, best_path) != 0 ||
@@ -545,8 +563,33 @@ static int cmd_train(int argc, char** argv) {
     if (c_eng != NULL) scar_titan_cuda_free(c_eng);
 #endif
 
+    /* R2-SOV-02: Compute final target geometry upfront and align --uscar at target dim td */
+    uint32_t td  = cfg.d_world;
+    uint32_t tdk = cfg.d_key;
+    uint32_t tm  = cfg.num_cycles;
+    uint32_t te  = cfg.num_mos_experts;
+    uint32_t tk  = cfg.mos_top_k;
+    int e3d_ovr  = has_3d_ovr ? (enable_3d ? 1 : 0) : 1;
+    if (auto_grow) {
+        td  = (grow_d_world >= cfg.d_world) ? ((grow_d_world + 63u) & ~63u)
+            : ((2u * cfg.d_world <= 2048u) ? (2u * cfg.d_world) : cfg.d_world);
+        tdk = (td >= 256u) ? ((td >> 1) & ~63u) : td;
+        if (tdk < cfg.d_key) tdk = cfg.d_key;
+        tm  = (grow_cycles > 0u) ? grow_cycles : ((td >= 512u) ? 4u : 3u);
+        te  = (grow_experts > 0u) ? grow_experts : (cfg.num_mos_experts * 4u);
+        tk  = (grow_topk > 0u) ? grow_topk : cfg.mos_top_k;
+    }
+
+    if (has_uscar && scar_lean_ensure_uscar_dim(uscar_path, td) != 0) {
+        free(batch_buf); free(ooc_buf);
+        if (has_stel) scar_mmap_close(&stel_mv);
+        if (has_shard) scar_mmap_close(&shard_mv);
+        return 1;
+    }
+    const char* p1_uscar = (!auto_grow || td == cfg.d_world) ? uscar_path : NULL;
+
     ScarLeanCpuTrainer* tr = NULL;
-    if (scar_lean_cpu_init_from_t0(&cfg, seed_ptr, seed_len, uscar_path, &tr) != 0 || tr == NULL) {
+    if (scar_lean_cpu_init_from_t0(&cfg, seed_ptr, seed_len, p1_uscar, &tr) != 0 || tr == NULL) {
         fprintf(stderr, "Error: failed initializing ScarLeanCpuTrainer\n");
         free(batch_buf); free(ooc_buf);
         if (has_stel) scar_mmap_close(&stel_mv);
@@ -563,15 +606,27 @@ static int cmd_train(int argc, char** argv) {
         return 1;
     }
 
+    char* p1_best_lean_tmp = NULL;
+    if (auto_grow && scar_lean_reserve_unique_tmp_path(best_path, &p1_best_lean_tmp) != 0) {
+        scar_cpu_bus_state_free(&st);
+        scar_lean_cpu_free(tr);
+        free(batch_buf); free(ooc_buf);
+        if (has_stel) scar_mmap_close(&stel_mv);
+        if (has_shard) scar_mmap_close(&shard_mv);
+        return 1;
+    }
+
     size_t base_scache = st.total_allocated_bytes;
     float first_loss = 0.0f, last_loss = 0.0f, best_loss = FLT_MAX;
     int best_saved = 0;
     uint32_t tot_e8 = 0u, tot_tern = 0u;
     uint32_t steps_executed = 0u;
     uint32_t trigger_reason = SCAR_GROW_TRIGGER_NONE;
-    const uint32_t min_p1 = (min_lean_steps > 0u) ? min_lean_steps : ((steps / 4u > 4u) ? (steps / 4u) : 4u);
-    const uint32_t three_q_steps = (uint32_t)(((uint64_t)steps * 3ULL) / 4ULL);
-    const uint32_t max_p1 = (max_lean_steps > 0u) ? max_lean_steps : ((steps > 4u) ? three_q_steps : steps);
+    ScarAutoGrowConfig ag_def;
+    scar_auto_grow_default_config(&ag_def, d_model, steps);
+    const uint32_t min_p1 = (min_lean_steps > 0u) ? min_lean_steps : ag_def.min_lean_steps;
+    const uint32_t max_p1 = (max_lean_steps > 0u) ? max_lean_steps : ag_def.max_lean_steps;
+    const uint32_t ckpt_every = (steps >= 100u) ? (steps / 10u) : 10u;
     const uint64_t approx_e8_u64 = (512ULL * (uint64_t)cfg.d_world + 2ULL * (uint64_t)cfg.num_cycles * (uint64_t)cfg.base_rank * (uint64_t)cfg.d_world) / 8ULL;
     const uint32_t approx_e8_blocks = (approx_e8_u64 > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)approx_e8_u64;
     float ema_vor_rate = 1.0f;
@@ -607,30 +662,6 @@ static int cmd_train(int argc, char** argv) {
         tot_tern += m.ternary_flips;
         steps_executed = s + 1u;
 
-        if (scar_isfinite_f32(m.loss_tsallis_cap) && m.loss_tsallis_cap >= 0.0f &&
-            (!best_saved || m.loss_tsallis_cap < best_loss)) {
-            char* tmp_best = NULL;
-            if (scar_lean_alloc_tmp_path(best_path, "tmp", &tmp_best) != 0) {
-                rc = 1;
-                break;
-            }
-            if (scar_lean_cpu_export_v9(tr, tmp_best) == 0 &&
-                rename(tmp_best, best_path) == 0) {
-                free(tmp_best);
-                if (has_uscar && scar_copy_file_atomic(uscar_path, best_uscar_path) != 0) {
-                    rc = 1;
-                    break;
-                }
-                best_loss = m.loss_tsallis_cap;
-                best_saved = 1;
-            } else {
-                unlink(tmp_best);
-                free(tmp_best);
-                rc = 1;
-                break;
-            }
-        }
-
         if (has_stel) {
             float sc16[16];
             memset(sc16, 0, sizeof(sc16));
@@ -645,6 +676,7 @@ static int cmd_train(int argc, char** argv) {
             scar_stel_append_frame(&stel_mv, (uint64_t)s, sc16, NULL, NULL);
         }
 
+        int will_trigger_grow = 0;
         if (auto_grow) {
             float step_vor = (approx_e8_blocks > 0u) ? ((float)m.e8_cell_transitions / (float)approx_e8_blocks) : 0.0f;
             ema_vor_rate = (s == 0u) ? step_vor : (0.75f * ema_vor_rate + 0.25f * step_vor);
@@ -653,20 +685,45 @@ static int cmd_train(int argc, char** argv) {
                 float rel_drop = (prev_ema_cap > 1e-6f) ? ((prev_ema_cap - ema_cap_loss) / prev_ema_cap) : 1.0f;
                 if (ema_vor_rate < voronoi_thresh && m.grad_norm > 1e-3f) {
                     trigger_reason = SCAR_GROW_TRIGGER_VORONOI_STALL;
-                    break;
-                }
-                if (steps_executed % 4u == 0u) {
+                    will_trigger_grow = 1;
+                } else if (steps_executed % 4u == 0u) {
                     if (steps_executed >= min_p1 + 4u && rel_drop < plateau_tol) {
                         trigger_reason = SCAR_GROW_TRIGGER_CAP_PLATEAU;
-                        break;
+                        will_trigger_grow = 1;
                     }
                     prev_ema_cap = ema_cap_loss;
                 }
-                if (steps_executed >= max_p1) {
+                if (!will_trigger_grow && steps_executed >= max_p1) {
                     trigger_reason = SCAR_GROW_TRIGGER_MAX_LEAN_BUDGET;
-                    break;
+                    will_trigger_grow = 1;
                 }
             }
+        }
+
+        /* R2-SOV-02: Enforce ckpt_every >= 10 cadence on best checkpoint export */
+        const int ckpt_now = (s == 0u || (s + 1u) == steps || (((s + 1u) % ckpt_every) == 0u) || will_trigger_grow) ? 1 : 0;
+        if (ckpt_now && scar_isfinite_f32(m.loss_tsallis_cap) && m.loss_tsallis_cap >= 0.0f &&
+            (!best_saved || m.loss_tsallis_cap < best_loss)) {
+            if (auto_grow) {
+                if (scar_lean_cpu_export_v9(tr, p1_best_lean_tmp) != 0) {
+                    rc = 1;
+                    break;
+                }
+                best_loss = m.loss_tsallis_cap;
+                best_saved = 1;
+            } else {
+                if (scar_lean_cpu_export_v9(tr, best_path) != 0 ||
+                    (has_uscar && scar_copy_file_atomic(uscar_path, best_uscar_path) != 0)) {
+                    rc = 1;
+                    break;
+                }
+                best_loss = m.loss_tsallis_cap;
+                best_saved = 1;
+            }
+        }
+
+        if (will_trigger_grow) {
+            break;
         }
     }
     double dt_ms = scar_now_ms() - t0;
@@ -676,68 +733,46 @@ static int cmd_train(int argc, char** argv) {
             trigger_reason = SCAR_GROW_TRIGGER_MAX_LEAN_BUDGET;
         }
         char* tmp_lean_v9 = NULL;
-        char* tmp_out = NULL;
-        if (scar_lean_alloc_tmp_path(out_path, "phase1_lean.tmp", &tmp_lean_v9) != 0 ||
-            scar_lean_alloc_tmp_path(out_path, "tmp", &tmp_out) != 0) {
-            free(tmp_lean_v9);
-            free(tmp_out);
+        if (scar_lean_reserve_unique_tmp_path(out_path, &tmp_lean_v9) != 0) {
             rc = 1;
         } else {
             (void)scar_lean_cpu_consolidate_v1_domain(tr, 0.50f);
-            if (scar_lean_cpu_export_v9(tr, tmp_lean_v9) != 0) {
+            if (scar_lean_cpu_export_v9(tr, tmp_lean_v9) != 0 ||
+                scar_promote_and_grow_v9(tmp_lean_v9, out_path, td, td, td, tdk,
+                                         tm, te, tk, 1, e3d_ovr) != 0) {
                 rc = 1;
             } else {
-                uint32_t td  = (grow_d_world >= cfg.d_world) ? ((grow_d_world + 63u) & ~63u)
-                             : ((2u * cfg.d_world <= 2048u) ? (2u * cfg.d_world) : cfg.d_world);
-                uint32_t tdk = (td >= 256u) ? ((td >> 1) & ~63u) : td;
-                if (tdk < cfg.d_key) tdk = cfg.d_key;
-                uint32_t tm = (grow_cycles > 0u) ? grow_cycles : 4u;
-                uint32_t te = (grow_experts > 0u) ? grow_experts : (cfg.num_mos_experts * 4u);
-                uint32_t tk = (grow_topk > 0u) ? grow_topk : cfg.mos_top_k;
-                int e3d_ovr = has_3d_ovr ? (enable_3d ? 1 : 0) : 1;
-                if (scar_promote_and_grow_v9(
-                        tmp_lean_v9, tmp_out, td, td, td, tdk,
-                        tm, te, tk, 1, e3d_ovr) == 0 &&
-                    rename(tmp_out, out_path) == 0) {
-                    rc = 0;
-                    if (!best_saved) {
-                        if (scar_copy_file_atomic(out_path, best_path) != 0 ||
-                            (has_uscar && scar_copy_file_atomic(uscar_path, best_uscar_path) != 0)) {
-                            rc = 1;
-                        } else {
-                            best_saved = 1;
-                            best_loss = last_loss;
-                        }
-                    }
-                    if (rc == 0) {
-                        printf("[scar_lean auto-grow | Phase-1 Handoff] trigger=%s@%u | V1 consolidated + 7-axis Zero-Shock promoted d=%u->%u M=%u->%u E=%u->%u K=%u->%u -> '%s'\n",
-                               scar_grow_trigger_label(trigger_reason), steps_executed,
-                               cfg.d_world, td, cfg.num_cycles, tm, cfg.num_mos_experts, te, cfg.mos_top_k, tk, out_path);
-                        printf("  [Zero-Facade Notice] Stage-2 Titan UVV(8,16) deep training runs 100%% on CUDA 80GB (`scar_train --auto-grow`); '%s' is ready for Zero-Copy Apple Metal/MPS inference (`scar_lean infer --backend metal`).\n",
-                               out_path);
+                if (best_saved) {
+                    /* R2-SOV-02: Promote Phase-1 best Lean snapshot to exact target Titan dim td */
+                    if (scar_promote_and_grow_v9(p1_best_lean_tmp, best_path, td, td, td, tdk,
+                                                 tm, te, tk, 1, e3d_ovr) != 0) {
+                        rc = 1;
                     }
                 } else {
-                    unlink(tmp_out);
+                    if (scar_copy_file_atomic(out_path, best_path) != 0) {
+                        rc = 1;
+                    } else {
+                        best_saved = 1;
+                        best_loss = last_loss;
+                    }
+                }
+                if (rc == 0 && has_uscar && scar_copy_file_atomic(uscar_path, best_uscar_path) != 0) {
                     rc = 1;
+                }
+                if (rc == 0) {
+                    printf("[scar_lean auto-grow | Phase-1 Handoff] trigger=%s@%u | V1 consolidated + 7-axis Zero-Shock promoted d=%u->%u M=%u->%u E=%u->%u K=%u->%u -> '%s'\n",
+                           scar_grow_trigger_label(trigger_reason), steps_executed,
+                           cfg.d_world, td, cfg.num_cycles, tm, cfg.num_mos_experts, te, cfg.mos_top_k, tk, out_path);
+                    printf("  [Zero-Facade Notice] Stage-2 Titan UVV(8,16) deep training runs 100%% on CUDA 80GB (`scar_train --auto-grow`); '%s' is ready for Zero-Copy Apple Metal/MPS inference (`scar_lean infer --backend metal`).\n",
+                           out_path);
                 }
             }
             unlink(tmp_lean_v9);
             free(tmp_lean_v9);
-            free(tmp_out);
         }
     } else if (rc == 0) {
-        char* tmp_out = NULL;
-        if (scar_lean_alloc_tmp_path(out_path, "tmp", &tmp_out) != 0) {
+        if (scar_lean_cpu_export_v9(tr, out_path) != 0) {
             rc = 1;
-        } else {
-            if (scar_lean_cpu_export_v9(tr, tmp_out) == 0 &&
-                rename(tmp_out, out_path) == 0) {
-                rc = 0;
-            } else {
-                unlink(tmp_out);
-                rc = 1;
-            }
-            free(tmp_out);
         }
         if (rc == 0 && !best_saved) {
             if (scar_copy_file_atomic(out_path, best_path) != 0 ||
@@ -748,6 +783,10 @@ static int cmd_train(int argc, char** argv) {
                 best_loss = last_loss;
             }
         }
+    }
+    if (p1_best_lean_tmp != NULL) {
+        unlink(p1_best_lean_tmp);
+        free(p1_best_lean_tmp);
     }
 
     double bytes_sec = ((double)steps_executed * (double)bt * 1000.0) / fmax(dt_ms, 1e-6);
@@ -839,14 +878,38 @@ static void render_and_save_optional_3d(
         printf("  |%s|\n", canvas[y]);
     }
     if (ply_path != NULL && ply_path[0] != '\0') {
-        FILE* fp = fopen(ply_path, "wb");
-        if (fp != NULL) {
-            fprintf(fp, "ply\nformat ascii 1.0\nelement vertex %u\nproperty float x\nproperty float y\nproperty float z\nend_header\n", n_pts);
-            for (uint32_t i = 0u; i < n_pts; ++i) {
-                fprintf(fp, "%.6f %.6f %.6f\n", xyz[i * 3u + 0u], xyz[i * 3u + 1u], xyz[i * 3u + 2u]);
+        size_t plen = strlen(ply_path);
+        if (plen <= SIZE_MAX - 64u) {
+            size_t tcap = plen + 64u;
+            char* tmp_ply = (char*)malloc(tcap);
+            if (tmp_ply != NULL) {
+                int pfd = scar_open_unique_tmp_fd(ply_path, tmp_ply, tcap);
+                if (pfd >= 0) {
+                    FILE* fp = fdopen(pfd, "wb");
+                    if (fp != NULL) {
+                        int prc = 0;
+                        if (fprintf(fp, "ply\nformat ascii 1.0\nelement vertex %u\nproperty float x\nproperty float y\nproperty float z\nend_header\n", n_pts) < 0) {
+                            prc = -1;
+                        }
+                        for (uint32_t i = 0u; prc == 0 && i < n_pts; ++i) {
+                            if (fprintf(fp, "%.6f %.6f %.6f\n", xyz[i * 3u + 0u], xyz[i * 3u + 1u], xyz[i * 3u + 2u]) < 0) {
+                                prc = -1;
+                            }
+                        }
+                        if (prc == 0 && (fflush(fp) != 0 || fsync(fileno(fp)) != 0)) prc = -1;
+                        if (fclose(fp) != 0) prc = -1;
+                        if (prc == 0 && rename(tmp_ply, ply_path) == 0) {
+                            printf("[PointScarFlow 3D] Exported PLY point cloud -> '%s'\n", ply_path);
+                        } else {
+                            unlink(tmp_ply);
+                        }
+                    } else {
+                        close(pfd);
+                        unlink(tmp_ply);
+                    }
+                }
+                free(tmp_ply);
             }
-            fclose(fp);
-            printf("[PointScarFlow 3D] Exported PLY point cloud -> '%s'\n", ply_path);
         }
     }
 }
@@ -884,6 +947,12 @@ static int cmd_infer(int argc, char** argv) {
 
     if (model_path == NULL) {
         fprintf(stderr, "Error: `scar_lean infer` requires `--model <path.sfield.scar>`\n");
+        return 1;
+    }
+    if (ply_out != NULL && ply_out[0] != '\0' &&
+        (scar_paths_may_alias(model_path, ply_out) ||
+         (uscar_path != NULL && uscar_path[0] != '\0' && scar_paths_may_alias(uscar_path, ply_out)))) {
+        fprintf(stderr, "Error: `--3d-out` must not alias `--model` or `--uscar`\n");
         return 1;
     }
 

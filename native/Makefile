@@ -204,7 +204,11 @@ test_metal: metal
 	/usr/bin/lockf -k /tmp/scar_mps_gpu.lock $(BUILD)/test_scar_scientific_adversarial
 
 test_cuda: cuda
-	$(BUILD)/test_titan_cuda
+	@if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then \
+		$(BUILD)/test_titan_cuda; \
+	else \
+		echo "[INFO] nvcc present without active NVIDIA GPU (nvidia-smi -L unavailable); CUDA binaries compiled, skipping $(BUILD)/test_titan_cuda."; \
+	fi
 
 clean:
 	rm -rf $(BUILD)

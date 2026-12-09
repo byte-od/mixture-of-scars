@@ -1147,9 +1147,22 @@ static int run_bench_all(const char* data_dir, const char* out_txt_path, const c
 
     double elapsed = now_sec() - t_start;
     if (out_txt_path != NULL) {
-        FILE* ft = fopen(out_txt_path, "w");
+        if (scar_paths_may_alias(out_txt_path, data_dir) ||
+            (out_stel_path != NULL && scar_paths_may_alias(out_txt_path, out_stel_path))) {
+            fprintf(stderr, "[FAIL] Refusing aliased output audit text path: %s\n", out_txt_path);
+            return 1;
+        }
+        char tmp_txt[PATH_MAX];
+        int tfd = scar_open_unique_tmp_fd(out_txt_path, tmp_txt, sizeof(tmp_txt));
+        if (tfd < 0) {
+            fprintf(stderr, "[FAIL] Cannot create atomic temp audit text path for: %s\n", out_txt_path);
+            return 1;
+        }
+        FILE* ft = fdopen(tfd, "w");
         if (!ft) {
-            fprintf(stderr, "[FAIL] Cannot open output audit text path: %s\n", out_txt_path);
+            close(tfd);
+            unlink(tmp_txt);
+            fprintf(stderr, "[FAIL] Cannot fdopen output audit text path: %s\n", out_txt_path);
             return 1;
         }
         int wn = fprintf(
@@ -1238,9 +1251,13 @@ static int run_bench_all(const char* data_dir, const char* out_txt_path, const c
             sh_c5_n, sh_delta_b, clean_f64(sh_c5_fd), clean_f64(sh_c5_bi),
             clean_f64(ligo_merger_cos), clean_f64(ligo_comp_x),
             clean_f64(sk_cos), clean_f64(amp_or_pct), clean_f64(amp_bi_pct), clean_f64(bi_cos));
+        int flush_rc = (wn >= 0) ? fflush(ft) : -1;
+        int sync_rc  = (flush_rc == 0) ? fsync(fileno(ft)) : -1;
         int close_rc = fclose(ft);
-        if (wn < 0 || close_rc != 0) {
-            fprintf(stderr, "[FAIL] Failed writing output audit text: %s\n", out_txt_path);
+        if (wn < 0 || flush_rc != 0 || sync_rc != 0 || close_rc != 0 ||
+            rename(tmp_txt, out_txt_path) != 0) {
+            unlink(tmp_txt);
+            fprintf(stderr, "[FAIL] Failed atomically writing output audit text: %s\n", out_txt_path);
             return 1;
         }
         printf("\n[4/4] Saved deterministic native Physics Lab audit -> %s (%.2fs)\n", out_txt_path, elapsed);

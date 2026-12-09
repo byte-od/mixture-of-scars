@@ -19,6 +19,10 @@ for h in include/*.h; do
   clang -std=c11 -x c-header -Iinclude -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$h"
   clang++ -std=c++20 -x c++-header -Iinclude -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$h"
 done
+if [[ "$(uname -s)" == "Darwin" ]]; then
+  clang++ -std=c++20 -x objective-c++-header -fobjc-arc -Iinclude -Isrc/metal \
+    -Wall -Wextra -Wconversion -Wshadow -Werror -ffp-contract=off -fsyntax-only src/metal/scar_metal_loader.h
+fi
 
 echo "=== [Gate 2/5] CUDA sm_80 Syntax & Type Verification (All 8 .cu TUs) ==="
 CU_FILES=(
@@ -44,8 +48,16 @@ else
 fi
 
 echo "=== [Gate 3/5] Static Sovereignty Audit (Zero-Autograd / Zero-Gaussian / Zero-Legacy) ==="
-if grep -rnE '(\.backward\(|torch::|torch\.|autograd::|curand_normal|normal_distribution|\brandn\(|\berff?\(|\bexpf?\(-)' include/ src/ tools/ tests/; then
+if grep -rnE '(\.backward\(|torch::|torch\.|autograd::|curand_normal|normal_distribution|\brandn\(|\berfc?f?\(|\bexpf?\(-)' include/ src/ tools/ tests/; then
   echo "[FAIL] Forbidden autograd, Gaussian, or PyTorch token detected in native/!" >&2
+  exit 1
+fi
+if grep -rnE '\b(ScarGhostArenaHeaderMirror|ScarGhostArenaHeader2|TestGhostArenaHdr|LocalGjHdr)\b' tests/; then
+  echo "[FAIL] Duplicate GhostArena mirror header struct detected in tests/ — use canonical ScarGhostArenaHeader!" >&2
+  exit 1
+fi
+if grep -rnE '(\bO_TRUNC\b|\bfopen\s*\([^,]+,\s*"[wa])' include/ src/ tools/; then
+  echo "[FAIL] Non-atomic O_TRUNC or write-mode fopen() detected in native/{include,src,tools}/ — use scar_write_buffer_atomic / scar_open_unique_tmp_fd!" >&2
   exit 1
 fi
 

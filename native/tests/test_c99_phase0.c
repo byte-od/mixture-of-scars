@@ -36,6 +36,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -7631,6 +7632,296 @@ static int test_gate17_v7_tri_role_audit_regressions(void) {
     return 0;
 }
 
+static uint32_t g18_file_crc32(const char* path, size_t* out_len) {
+    if (out_len) *out_len = 0u;
+    ScarMmapView mv;
+    if (scar_mmap_open(path, 0, &mv) != 0) return 0u;
+    uint32_t crc = scar_crc32_compute(mv.base_ptr, mv.byte_len, 0u);
+    if (out_len) *out_len = mv.byte_len;
+    scar_mmap_close(&mv);
+    return crc;
+}
+
+static int test_gate18_v701_r2_tri_role_regressions(void) {
+    int pid = (int)getpid();
+
+    /* 18a (R2-SYS-01): scar-cli & scar_expand_isometric reject mmap self-aliasing without SIGBUS or truncation */
+    {
+        const char* cli_cands[4] = { "build_san/scar-cli", "build/scar-cli", "./scar-cli", "native/build/scar-cli" };
+        const char* exp_cands[4] = { "build_san/scar_expand_isometric", "build/scar_expand_isometric", "./scar_expand_isometric", "native/build/scar_expand_isometric" };
+        const char* cli_bin = NULL;
+        const char* exp_bin = NULL;
+        for (int i = 0; i < 4; ++i) {
+            if (cli_bin == NULL && access(cli_cands[i], X_OK) == 0) cli_bin = cli_cands[i];
+            if (exp_bin == NULL && access(exp_cands[i], X_OK) == 0) exp_bin = exp_cands[i];
+        }
+        CHECK_TRUE(cli_bin != NULL && exp_bin != NULL, "Gate 18a: scar-cli or scar_expand_isometric not found");
+
+        char p_corp[512], p_corp_lnk[512], p_f32[512], p_sci[512], p_v9[512], cmd[2048];
+        (void)scar_fmt_tmp_path(p_corp,     sizeof(p_corp),     "scar_g18_corp_%d.txt",        pid);
+        (void)scar_fmt_tmp_path(p_corp_lnk, sizeof(p_corp_lnk), "scar_g18_corp_lnk_%d.shard",  pid);
+        (void)scar_fmt_tmp_path(p_f32,      sizeof(p_f32),      "scar_g18_in_%d.f32",          pid);
+        (void)scar_fmt_tmp_path(p_sci,      sizeof(p_sci),      "scar_g18_sci_%d.scar",        pid);
+        (void)scar_fmt_tmp_path(p_v9,       sizeof(p_v9),       "scar_g18_v9_%d.sfield.scar",  pid);
+        unlink(p_corp); unlink(p_corp_lnk); unlink(p_f32); unlink(p_sci); unlink(p_v9);
+
+        /* 64 KiB text (> 1 page so mmap truncation would trigger SIGBUS) */
+        const size_t kCorpBytes = 65536u;
+        uint8_t* corp_buf = (uint8_t*)malloc(kCorpBytes);
+        CHECK_TRUE(corp_buf != NULL, "Gate 18a: OOM corp_buf");
+        for (size_t i = 0u; i < kCorpBytes; ++i) corp_buf[i] = (uint8_t)((i % 64u == 63u) ? '\n' : ('a' + (i % 26u)));
+        CHECK_TRUE(scar_write_buffer_atomic(p_corp, corp_buf, kCorpBytes) == 0, "Gate 18a: write p_corp failed");
+        CHECK_TRUE(symlink(p_corp, p_corp_lnk) == 0, "Gate 18a: symlink p_corp_lnk failed");
+        free(corp_buf);
+
+        size_t len0 = 0u, len1 = 0u;
+        uint32_t crc0 = g18_file_crc32(p_corp, &len0);
+        CHECK_TRUE(len0 == kCorpBytes && crc0 != 0u, "Gate 18a: initial corp crc failed");
+
+        snprintf(cmd, sizeof(cmd), "%s pack-shard %s %s >/dev/null 2>&1", cli_bin, p_corp, p_corp);
+        int rc1 = system(cmd);
+        CHECK_TRUE(rc1 != -1 && WIFEXITED(rc1) && WEXITSTATUS(rc1) != 0 &&
+                   g18_file_crc32(p_corp, &len1) == crc0 && len1 == len0,
+                   "Gate 18a: pack-shard self-alias crashed or corrupted input!");
+
+        snprintf(cmd, sizeof(cmd), "%s pack-shard %s %s >/dev/null 2>&1", cli_bin, p_corp, p_corp_lnk);
+        int rc2 = system(cmd);
+        CHECK_TRUE(rc2 != -1 && WIFEXITED(rc2) && WEXITSTATUS(rc2) != 0 &&
+                   g18_file_crc32(p_corp, &len1) == crc0 && len1 == len0,
+                   "Gate 18a: pack-shard symlink-alias crashed or corrupted input!");
+
+        /* compress / decompress / gather self-alias */
+        float f32_in[8 * 64];
+        for (size_t i = 0u; i < 8u * 64u; ++i) f32_in[i] = 1.0f + 0.25f * sinf(0.11f * (float)i);
+        CHECK_TRUE(scar_write_buffer_atomic(p_f32, f32_in, sizeof(f32_in)) == 0, "Gate 18a: write p_f32 failed");
+        uint32_t f32_crc = g18_file_crc32(p_f32, &len0);
+
+        snprintf(cmd, sizeof(cmd), "%s compress %s %s --rows 8 --cols 64 --sci2d >/dev/null 2>&1", cli_bin, p_f32, p_f32);
+        int rc3 = system(cmd);
+        CHECK_TRUE(rc3 != -1 && WIFEXITED(rc3) && WEXITSTATUS(rc3) != 0 &&
+                   g18_file_crc32(p_f32, &len1) == f32_crc && len1 == len0,
+                   "Gate 18a: compress self-alias corrupted input!");
+
+        snprintf(cmd, sizeof(cmd), "%s compress %s %s --rows 8 --cols 64 --sci2d >/dev/null 2>&1", cli_bin, p_f32, p_sci);
+        int rc4 = system(cmd);
+        CHECK_TRUE(rc4 != -1 && WIFEXITED(rc4) && WEXITSTATUS(rc4) == 0, "Gate 18a: valid compress failed");
+        uint32_t sci_crc = g18_file_crc32(p_sci, &len0);
+
+        snprintf(cmd, sizeof(cmd), "%s decompress %s %s >/dev/null 2>&1", cli_bin, p_sci, p_sci);
+        int rc5 = system(cmd);
+        CHECK_TRUE(rc5 != -1 && WIFEXITED(rc5) && WEXITSTATUS(rc5) != 0 &&
+                   g18_file_crc32(p_sci, &len1) == sci_crc && len1 == len0,
+                   "Gate 18a: decompress self-alias corrupted input!");
+
+        snprintf(cmd, sizeof(cmd), "%s gather %s %s --row 0 --col-block 0 >/dev/null 2>&1", cli_bin, p_sci, p_sci);
+        int rc6 = system(cmd);
+        CHECK_TRUE(rc6 != -1 && WIFEXITED(rc6) && WEXITSTATUS(rc6) != 0 &&
+                   g18_file_crc32(p_sci, &len1) == sci_crc && len1 == len0,
+                   "Gate 18a: gather self-alias corrupted input!");
+
+        /* point3d, scar_expand_isometric & scar_promote_and_grow_v9 self-alias */
+        ScarEngineConfig cfg9;
+        scar_lean_default_config(&cfg9, 64u);
+        cfg9.enable_point_3d = 1u;
+        static const uint8_t kSeed9[] = "R2-SYS-01 self-alias guard seed corpus.";
+        CHECK_TRUE(scar_build_crystal_model_v9(p_v9, &cfg9, kSeed9, sizeof(kSeed9) - 1u) == 0, "Gate 18a: build v9 failed");
+        uint32_t v9_crc = g18_file_crc32(p_v9, &len0);
+
+        snprintf(cmd, sizeof(cmd), "%s point3d %s %s --points 16 --steps 2 >/dev/null 2>&1", cli_bin, p_v9, p_v9);
+        int rc7 = system(cmd);
+        CHECK_TRUE(rc7 != -1 && WIFEXITED(rc7) && WEXITSTATUS(rc7) != 0 &&
+                   g18_file_crc32(p_v9, &len1) == v9_crc && len1 == len0,
+                   "Gate 18a: point3d self-alias corrupted input!");
+
+        snprintf(cmd, sizeof(cmd), "%s %s %s --d-world 128 >/dev/null 2>&1", exp_bin, p_v9, p_v9);
+        int rc8 = system(cmd);
+        CHECK_TRUE(rc8 != -1 && WIFEXITED(rc8) && WEXITSTATUS(rc8) != 0 &&
+                   g18_file_crc32(p_v9, &len1) == v9_crc && len1 == len0,
+                   "Gate 18a: scar_expand_isometric self-alias corrupted input!");
+
+        CHECK_TRUE(scar_promote_and_grow_v9(p_v9, p_v9, 128u, 128u, 128u, 64u, 2u, 4u, 1u, 1, 1) != 0 &&
+                   g18_file_crc32(p_v9, &len1) == v9_crc && len1 == len0,
+                   "Gate 18a: scar_promote_and_grow_v9 self-alias failed open!");
+
+        unlink(p_corp); unlink(p_corp_lnk); unlink(p_f32); unlink(p_sci); unlink(p_v9);
+    }
+
+    /* 18b (R2-SYS-02) & 18c (R2-SYS-03): Left-to-right POSIX canonicalizer + O_EXCL atomic writers */
+    {
+        char d_root[512], d_real[560], d_link[560], f_a[600], p1[640], p2[640];
+        char p_vic[600], p_src[600], p_dst[600], p_pred[640];
+        (void)scar_fmt_tmp_path(d_root, sizeof(d_root), "scar_g18_dir_%d", pid);
+        (void)mkdir(d_root, 0755);
+        snprintf(d_real, sizeof(d_real), "%s/real_dir", d_root);
+        snprintf(d_link, sizeof(d_link), "%s/dir_link", d_root);
+        snprintf(f_a,    sizeof(f_a),    "%s/a.scar",   d_real);
+        (void)mkdir(d_real, 0755);
+        unlink(d_link);
+        CHECK_TRUE(symlink(d_real, d_link) == 0, "Gate 18b: symlink d_link failed");
+        CHECK_TRUE(scar_write_buffer_atomic(f_a, "ABCD", 4u) == 0, "Gate 18b: write f_a failed");
+
+        /* (1) >= 2 nonexistent levels under symlinked ancestor */
+        snprintf(p1, sizeof(p1), "%s/sub/out.scar", d_real);
+        snprintf(p2, sizeof(p2), "%s/sub/out.scar", d_link);
+        CHECK_TRUE(scar_paths_may_alias(p1, p2) == 1, "Gate 18b: R2-SYS-02 >=2 levels under symlink missed!");
+
+        /* (2) missing_dir/../a.scar collapses back to existing a.scar */
+        snprintf(p1, sizeof(p1), "%s/missing_dir/../a.scar", d_real);
+        CHECK_TRUE(scar_paths_may_alias(f_a, p1) == 1, "Gate 18b: R2-SYS-02 missing_dir/../a.scar missed!");
+
+        /* (3) trailing /. after nonexistent path */
+        snprintf(p1, sizeof(p1), "%s/missing_dir/x.scar", d_real);
+        snprintf(p2, sizeof(p2), "%s/missing_dir/x.scar/.", d_real);
+        CHECK_TRUE(scar_paths_may_alias(p1, p2) == 1, "Gate 18b: R2-SYS-02 trailing /. missed!");
+
+        /* (4) POSIX dir_link/../sentinel.scar resolves dir_link before popping .. */
+        snprintf(p1, sizeof(p1), "%s/../sentinel.scar", d_link);
+        snprintf(p2, sizeof(p2), "%s/sentinel.scar", d_root);
+        CHECK_TRUE(scar_paths_may_alias(p1, p2) == 1, "Gate 18b: POSIX dir_link/.. ordering failed!");
+
+        /* (5) Non-directory intermediate file (ENOTDIR) fails closed (1) */
+        snprintf(p1, sizeof(p1), "%s/child.scar", f_a);
+        snprintf(p2, sizeof(p2), "%s/other.scar", d_real);
+        CHECK_TRUE(scar_paths_may_alias(p1, p2) == 1, "Gate 18b: ENOTDIR intermediate file failed open!");
+
+        /* (6) Distinct nonexistent paths under real_dir still return 0 */
+        snprintf(p1, sizeof(p1), "%s/sub1/x.scar", d_real);
+        snprintf(p2, sizeof(p2), "%s/sub2/y.scar", d_real);
+        CHECK_TRUE(scar_paths_may_alias(p1, p2) == 0, "Gate 18b: distinct nonexistent paths falsely aliased!");
+
+        /* 18c (R2-SYS-03): O_EXCL atomic write & copy never follow pre-planted symlinks */
+        snprintf(p_vic,  sizeof(p_vic),  "%s/victim.txt",  d_real);
+        snprintf(p_src,  sizeof(p_src),  "%s/src.txt",     d_real);
+        snprintf(p_dst,  sizeof(p_dst),  "%s/dst.txt",     d_real);
+        snprintf(p_pred, sizeof(p_pred), "%s.tmp.%lu",     p_dst, (unsigned long)getpid());
+        static const char kVic[] = "SENTINEL_UNTOUCHED_R2";
+        static const char kSrc[] = "NEW_COPY_PAYLOAD_R2";
+        static const char kBuf[] = "ATOMIC_BUF_R2";
+        CHECK_TRUE(scar_write_buffer_atomic(p_vic, kVic, sizeof(kVic) - 1u) == 0 &&
+                   scar_write_buffer_atomic(p_src, kSrc, sizeof(kSrc) - 1u) == 0,
+                   "Gate 18c: seed victim/src failed");
+        unlink(p_dst); unlink(p_pred);
+        CHECK_TRUE(symlink(p_vic, p_dst) == 0 && symlink(p_vic, p_pred) == 0, "Gate 18c: symlink plant failed");
+
+        CHECK_TRUE(scar_write_buffer_atomic(p_dst, kBuf, sizeof(kBuf) - 1u) == 0, "Gate 18c: write_buffer_atomic failed");
+        struct stat st_dst;
+        CHECK_TRUE(lstat(p_dst, &st_dst) == 0 && S_ISREG(st_dst.st_mode), "Gate 18c: dst not replaced with regular file");
+        ScarMmapView mv_v, mv_d;
+        CHECK_TRUE(scar_mmap_open(p_vic, 0, &mv_v) == 0 && mv_v.byte_len == sizeof(kVic) - 1u &&
+                   memcmp(mv_v.base_ptr, kVic, sizeof(kVic) - 1u) == 0,
+                   "Gate 18c: scar_write_buffer_atomic mutated symlink victim!");
+        scar_mmap_close(&mv_v);
+        CHECK_TRUE(scar_mmap_open(p_dst, 0, &mv_d) == 0 && mv_d.byte_len == sizeof(kBuf) - 1u &&
+                   memcmp(mv_d.base_ptr, kBuf, sizeof(kBuf) - 1u) == 0,
+                   "Gate 18c: scar_write_buffer_atomic payload mismatch!");
+        scar_mmap_close(&mv_d);
+
+        unlink(p_dst);
+        CHECK_TRUE(symlink(p_vic, p_dst) == 0, "Gate 18c: replant p_dst failed");
+        CHECK_TRUE(scar_copy_file_atomic(p_src, p_dst) == 0, "Gate 18c: copy_file_atomic failed");
+        CHECK_TRUE(lstat(p_dst, &st_dst) == 0 && S_ISREG(st_dst.st_mode), "Gate 18c: copy dst not regular file");
+        CHECK_TRUE(scar_mmap_open(p_vic, 0, &mv_v) == 0 && mv_v.byte_len == sizeof(kVic) - 1u &&
+                   memcmp(mv_v.base_ptr, kVic, sizeof(kVic) - 1u) == 0,
+                   "Gate 18c: scar_copy_file_atomic mutated symlink victim!");
+        scar_mmap_close(&mv_v);
+        CHECK_TRUE(scar_mmap_open(p_dst, 0, &mv_d) == 0 && mv_d.byte_len == sizeof(kSrc) - 1u &&
+                   memcmp(mv_d.base_ptr, kSrc, sizeof(kSrc) - 1u) == 0,
+                   "Gate 18c: scar_copy_file_atomic payload mismatch!");
+        scar_mmap_close(&mv_d);
+        CHECK_TRUE(scar_copy_file_atomic(d_real, p_dst) != 0, "Gate 18c: copy_file_atomic accepted directory source!");
+
+        unlink(p_pred); unlink(p_dst); unlink(p_src); unlink(p_vic); unlink(f_a);
+        unlink(d_link); rmdir(d_real); rmdir(d_root);
+    }
+
+    /* 18d (R2-MATH-01): 1-axis scar_equilibrate_amax_2e_f16 finite & monotonic at FLT_MAX / +Inf */
+    {
+        const float kAmax[6] = {
+            ldexpf(1.9985f, 126),
+            ldexpf(1.9999f, 126),
+            ldexpf(1.0f,    127),
+            ldexpf(1.9985f, 127),
+            FLT_MAX,
+            INFINITY
+        };
+        float prev_sc = 0.0f;
+        for (int i = 0; i < 6; ++i) {
+            uint16_t mf = 0u;
+            int16_t  ex = 0;
+            float    s1 = 0.0f, s2 = 0.0f, mq = 0.0f, dmq = 0.0f, is1 = 0.0f, is2 = 0.0f;
+            scar_equilibrate_amax_2e_f16(kAmax[i], &mf, &ex, &s1, &s2, &mq);
+            CHECK_TRUE(scar_decode_equilibration_2e_f16(mf, ex, &dmq, &is1, &is2) == 0,
+                       "Gate 18d: scar_decode_equilibration_2e_f16 failed on valid 1-axis factor");
+            float rec = (dmq * is1) * is2;
+            CHECK_TRUE(scar_isfinite_f32(rec) && mf >= 0x3C00u && mf <= 0x3FFFu && ex <= 127 && rec >= prev_sc,
+                       "Gate 18d: R2-MATH-01 1-axis equilibration overflowed to +Inf or dropped monotonically!");
+            if (i == 4) {
+                double rel = fabs((double)rec - (double)FLT_MAX) / (double)FLT_MAX;
+                CHECK_TRUE(rel < 1.0e-3, "Gate 18d: R2-MATH-01 FLT_MAX relative error exceeded 1e-3!");
+            }
+            prev_sc = rec;
+        }
+    }
+
+    /* 18e (R2-ADV-01): Strict monotonicity in scar_bilateral_rel_elem_ref_f64 & row_amax cap in SC2DSCAR v3 */
+    {
+        const double kRels[9] = { 1e-6, 1e-4, 1e-3, 0.05, 0.5, 0.999999, 1.0, 2.0, 1.0e9 };
+        double prev_tol = 0.0;
+        for (int i = 0; i < 9; ++i) {
+            double er = scar_bilateral_rel_elem_ref_f64(2.0e-3, 1.0, 1.0, kRels[i]);
+            double tol = kRels[i] * er;
+            CHECK_TRUE(tol > prev_tol, "Gate 18e: R2-ADV-01 non-monotonic tolerance jump in scar_bilateral_rel_elem_ref_f64!");
+            prev_tol = tol;
+        }
+
+        /* Repro 1: 1x64 [1.0f, 2.0e-3f, ...] at max_rel_err = 0.05f vs 1.0e-3f in SC2DSCAR v3 */
+        float blk_in[64], blk_rec[64];
+        blk_in[0] = 1.0f;
+        for (uint32_t c = 1u; c < 64u; ++c) blk_in[c] = 2.0e-3f;
+        size_t cap1 = scar_v6_max_encoded_2d_bytes(1u, 64u, 4u);
+        uint8_t* buf1 = (uint8_t*)malloc(cap1);
+        CHECK_TRUE(buf1 != NULL, "Gate 18e: OOM buf1");
+        for (int use_e8 = 0; use_e8 <= 1; ++use_e8) {
+            size_t l_tight = scar_v6_encode_2d_f32_to_buf(blk_in, 1u, 64u, use_e8, 4u, 1.0e-3f, buf1, cap1);
+            CHECK_TRUE(l_tight > 0u && scar_v6_decode_f32_from_buf(buf1, l_tight, blk_rec, 64u) == 64u,
+                       "Gate 18e: 1x64 1e-3 encode/decode failed");
+            for (uint32_t c = 0u; c < 64u; ++c) {
+                double rel = fabs((double)blk_in[c] - (double)blk_rec[c]) / fabs((double)blk_in[c]);
+                CHECK_TRUE(scar_isfinite_f32(blk_rec[c]) && rel <= 1.001e-3,
+                           "Gate 18e: R2-ADV-01 tightening 0.05 -> 1e-3 violated 0.1% bound!");
+            }
+        }
+        free(buf1);
+
+        /* Repro 2: 64x64 Row 0 (row_amax=1.0, x[0,1]=0.60) vs Col 1 (col_amax=10.0) in SC2DSCAR v3 */
+        const uint32_t R = 64u, C = 64u;
+        const size_t N = (size_t)R * (size_t)C;
+        float* m64 = (float*)malloc(N * sizeof(float));
+        float* r64 = (float*)malloc(N * sizeof(float));
+        size_t cap64 = scar_v6_max_encoded_2d_bytes(R, C, 4u);
+        uint8_t* b64 = (uint8_t*)malloc(cap64);
+        CHECK_TRUE(m64 && r64 && b64, "Gate 18e: OOM 64x64");
+        for (uint32_t r = 0u; r < R; ++r) {
+            for (uint32_t c = 0u; c < C; ++c) {
+                if (r == 0u) {
+                    m64[(size_t)r * C + c] = (c == 0u) ? 1.0f : ((c == 1u) ? 0.60f : 0.50f);
+                } else {
+                    m64[(size_t)r * C + c] = (c == 1u) ? 10.0f : 0.50f;
+                }
+            }
+        }
+        size_t l64 = scar_v6_encode_2d_f32_to_buf(m64, R, C, 1, 4u, 0.05f, b64, cap64);
+        CHECK_TRUE(l64 > 0u && scar_v6_decode_f32_from_buf(b64, l64, r64, N) == N, "Gate 18e: 64x64 decode failed");
+        double rel01 = fabs((double)m64[1] - (double)r64[1]) / fabs((double)m64[1]);
+        CHECK_TRUE(scar_isfinite_f32(r64[1]) && rel01 <= 0.05001,
+                   "Gate 18e: R2-ADV-01 SC2DSCAR v3 row_amax cap violated on x[0,1]=0.60!");
+        free(b64); free(m64); free(r64);
+    }
+
+    printf("[PASS] Gate 18: v7.0.1 R2 Tri-Role Hardening (R2-SYS-01/02/03 alias+O_EXCL, R2-MATH-01 1-axis FLT_MAX, R2-ADV-01 monotonic+row_amax)\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -7650,6 +7941,7 @@ int main(void) {
     if (test_gate15_m71_rank_enforcement_and_organ_counts() != 0) return 1;
     if (test_gate16_m72_dry_raw_bypass_and_interop() != 0) return 1;
     if (test_gate17_v7_tri_role_audit_regressions() != 0) return 1;
-    printf("=== ALL 17 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate18_v701_r2_tri_role_regressions() != 0) return 1;
+    printf("=== ALL 18 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

@@ -645,12 +645,7 @@ int scar_lean_cpu_export_v9(const ScarLeanCpuTrainer* tr, const char* out_sfield
     hdr.hdr_crc32     = scar_crc32_compute(&hdr, offsetof(ScarFieldHeaderV9, hdr_crc32), 0u);
     memcpy(tr->v9_img, &hdr, sizeof(hdr));
 
-    int fd = open(out_sfield_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    if (fd < 0) return -1;
-
-    int wr = scar_write_all_fd(fd, tr->v9_img, tr->v9_len);
-    int cr = close(fd);
-    return (wr == 0 && cr == 0) ? 0 : -1;
+    return scar_write_buffer_atomic(out_sfield_path, tr->v9_img, tr->v9_len);
 }
 
 /* ============================================================================

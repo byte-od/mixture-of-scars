@@ -476,6 +476,10 @@ int main(int argc, char** argv) {
                 d_model, batch_size, seq_len, steps);
         return 1;
     }
+    if (auto_grow && steps < 2u) {
+        fprintf(stderr, "[scar_train] Error: --auto-grow requires --steps >= 2 (got %u)\n", steps);
+        return 1;
+    }
     if (log_every == 0u) log_every = 10u;
 
     int dev_count = 0;
@@ -582,7 +586,11 @@ int main(int argc, char** argv) {
         if (max_lean_steps > 0u) ag.max_lean_steps     = max_lean_steps;
         if (has_vor_ovr)         ag.voronoi_stall_thresh = voronoi_thresh;
         if (has_plat_ovr)        ag.plateau_rel_tol      = plateau_tol;
-        if (has_log_ovr)         ag.check_every          = log_every;
+        if (has_log_ovr) {
+            ag.check_every = log_every;
+        } else if (ag.check_every < log_every) {
+            ag.check_every = log_every;
+        }
         if (has_lre8_ovr) {
             ag.lr_e8_phase1 = lr_e8;
             ag.lr_e8_phase2 = 0.5f * lr_e8;

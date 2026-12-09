@@ -126,6 +126,19 @@ SCAR_HD void scar_equilibrate_amax_2e_f16(
     float m = (scar_core_abs_f32(scar_sanitize_f32(amax)) * s1) * s2;
     if (!(m > 0.0f)) m = 1.0f;
     uint16_t m_f16 = scar_f32_to_f16_bits(m);
+    if (m_f16 == 0x4000u && e_exp < 127) {
+        /* Normalize RNE carry 2.0f -> (1.0f, e_exp + 1) while keeping FP32 (m_q * inv_s1) * inv_s2 finite */
+        m_f16 = 0x3C00u;
+        ++e_exp;
+        int neg_e = -e_exp;
+        int e1 = neg_e / 2;
+        int e2 = neg_e - e1;
+        s1 = scar_pow2_exact_f32(e1);
+        s2 = scar_pow2_exact_f32(e2);
+    } else if (m_f16 >= 0x4000u) {
+        /* Monotonic finite FP32 ceiling at e_exp == 127: 1.9990234375f * 2^127 <= FLT_MAX (R2-MATH-01) */
+        m_f16 = 0x3FFFu;
+    }
     if ((m_f16 & 0x8000u) != 0u || (m_f16 & 0x7C00u) == 0x7C00u || (m_f16 & 0x7FFFu) == 0u) {
         m_f16 = 0x3C00u;
     }
@@ -228,16 +241,16 @@ SCAR_HD int scar_decode_bilateral_equilibration_2e_f16(
     return 0;
 }
 
-/* Single-source bilateral relative-error reference for 2D spike emission (V701-ADV-01):
- * Eliminates the fixed 1024x dead zone [1/max_rel_err, 1024] between SC2DSCAR v2 and v3:
- *   1. Caps `local_ref` by `upper_cap` (when `upper_cap > 0.0`, e.g. `col_amax[c]` or
- *      `min(row_amax[r], col_amax[c])`) so bilateral Ruiz rounding never inflates tolerance
- *      above the row/column physical ceiling.
- *   2. Whenever `0.0 < max_rel_err < 1.0` and `0.0 < abs_orig <= max_rel_err * base_ref`,
- *      switches to per-element `abs_orig` so no finite non-zero entry can be annihilated
- *      to `0.0f` (`100%` error) or drowned by `FWHT-64` bleed without emitting a spike.
- *   3. Preserves the pure-quantization (`0`-spike) contract when `max_rel_err >= 1.0`
- *      and normal within-scale tolerance when `abs_orig > max_rel_err * base_ref`. */
+/* Single-source relative-error reference for 2D/ND multiscale spike emission (V701-ADV-01 & R2-ADV-01):
+ *   Shared across SC2DSCAR v2, SC2DSCAR v3, and SCARNDv1 (flat 1D .scar v6 preserves its Phase-0
+ *   single-scale global-amax range-relative contract `|err| <= max_rel_err * max(amax, 2^-149)`).
+ *   1. For strict relative tolerances `0.0 < max_rel_err < 1.0`, returns `max(abs_orig, kMinSubF64)`:
+ *      eliminates the 1/max_rel_err jump discontinuity, prevents bleed onto exact `0.0f` when
+ *      `preserve_exact_zeros == 0`, and enforces strict global monotonicity `tol(r1) < tol(r2)`
+ *      for every `0 < r1 < r2 < +inf`.
+ *   2. For `max_rel_err >= 1.0` (e.g. pure-quantization `0`-spike evaluation at `1e9`), returns
+ *      `max(base_ref, abs_orig)` where `base_ref = max(min(local_ref, upper_cap), kMinSubF64)`,
+ *      guaranteeing `tol(1.0^-) <= tol(1.0^+)` globally across all inputs. */
 SCAR_HD double scar_bilateral_rel_elem_ref_f64(
     double abs_orig,
     double local_ref,
@@ -245,6 +258,9 @@ SCAR_HD double scar_bilateral_rel_elem_ref_f64(
     double max_rel_err
 ) {
     const double kMinSubF64 = 1.40129846432481707e-45; /* FLT_TRUE_MIN = 2^-149 */
+    if (max_rel_err > 0.0 && max_rel_err < 1.0) {
+        return (abs_orig > kMinSubF64) ? abs_orig : kMinSubF64;
+    }
     double base_ref = (local_ref > 0.0) ? local_ref : upper_cap;
     if (upper_cap > 0.0 && upper_cap < base_ref) {
         base_ref = upper_cap;
@@ -255,13 +271,25 @@ SCAR_HD double scar_bilateral_rel_elem_ref_f64(
     if (!(abs_orig > 0.0)) {
         return base_ref;
     }
-    if (max_rel_err > 0.0 && max_rel_err < 1.0 && abs_orig <= max_rel_err * base_ref) {
-        return (abs_orig > kMinSubF64) ? abs_orig : kMinSubF64;
+    return (abs_orig > base_ref) ? abs_orig : base_ref;
+}
+
+/* Fail-closed tolerance validator shared across SC2DSCAR v2, SCARNDv1 & SZR6 v2 (R2-ADV-02):
+ * Rejects NaN, +/-Inf, or negative values in max_rel_err / abs_tolerance via pure IEEE-754
+ * bit inspection (no <math.h> isfinite dependency in CUDA/device headers). */
+SCAR_HD int scar_sci2d_config_validate_tolerances(float max_rel_err, double abs_tolerance) {
+    if (!scar_isfinite_f32(max_rel_err) || max_rel_err < 0.0f) {
+        return -1;
     }
-    if (abs_orig > base_ref) {
-        return (upper_cap > 0.0 && abs_orig > upper_cap) ? upper_cap : abs_orig;
+    uint64_t u = 0ULL;
+    memcpy(&u, &abs_tolerance, sizeof(u));
+    if (((u >> 52) & 0x7FFULL) == 0x7FFULL) {
+        return -1;
     }
-    return base_ref;
+    if (abs_tolerance < 0.0) {
+        return -1;
+    }
+    return 0;
 }
 
 /* ============================================================================

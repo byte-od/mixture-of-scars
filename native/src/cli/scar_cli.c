@@ -229,13 +229,7 @@ static int write_bytes_to_file(const char* path, const uint8_t* data, size_t len
     if (path == NULL || data == NULL || len == 0u) {
         return -1;
     }
-    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    if (fd < 0) {
-        return -1;
-    }
-    int rc = scar_write_all_fd(fd, data, len);
-    close(fd);
-    return rc;
+    return scar_write_buffer_atomic(path, data, len);
 }
 
 int main(int argc, char** argv) {
@@ -402,6 +396,11 @@ int main(int argc, char** argv) {
             fprintf(stderr, "Error: '--max-spikes' cannot be combined with '--rel-err' > 0 or '--abs-tol' > 0\n");
             return 1;
         }
+        if (scar_paths_may_alias(in_path, out_path)) {
+            fprintf(stderr, "Error: input and output paths must not alias ('%s' vs '%s')\n",
+                    in_path, out_path);
+            return 1;
+        }
         ScarMmapView mv;
         memset(&mv, 0, sizeof(mv));
         mv.fd = -1;
@@ -542,6 +541,11 @@ int main(int argc, char** argv) {
             fprintf(stderr, "Error: `decompress` requires <in.scar|.scarnd|.szr6> <out_f32.bin>\n");
             return 1;
         }
+        if (scar_paths_may_alias(argv[2], argv[3])) {
+            fprintf(stderr, "Error: input and output paths must not alias ('%s' vs '%s')\n",
+                    argv[2], argv[3]);
+            return 1;
+        }
         ScarMmapView mv;
         memset(&mv, 0, sizeof(mv));
         mv.fd = -1;
@@ -587,13 +591,7 @@ int main(int argc, char** argv) {
             fprintf(stderr, "Error: failed decoding '%s'\n", argv[2]);
             return 1;
         }
-        int fd = open(argv[3], O_CREAT | O_TRUNC | O_WRONLY, 0644);
-        if (fd < 0) {
-            free(data);
-            return 1;
-        }
-        int rc = scar_write_all_fd(fd, data, numel * sizeof(float));
-        close(fd);
+        int rc = write_bytes_to_file(argv[3], (const uint8_t*)data, numel * sizeof(float));
         free(data);
         if (rc == 0) {
             printf("Decompressed %zu float32 elements -> '%s'\n", numel, argv[3]);
@@ -640,6 +638,11 @@ int main(int argc, char** argv) {
         }
         if (!has_row || !has_cb) {
             fprintf(stderr, "Error: `gather` requires both '--row' and '--col-block'\n");
+            return 1;
+        }
+        if (scar_paths_may_alias(in_path, out_path)) {
+            fprintf(stderr, "Error: input and output paths must not alias ('%s' vs '%s')\n",
+                    in_path, out_path);
             return 1;
         }
         ScarMmapView mv;
@@ -769,6 +772,11 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "Error: unknown argument '%s'\n", argv[i]);
                 return 1;
             }
+        }
+        if (scar_paths_may_alias(argv[2], argv[3])) {
+            fprintf(stderr, "Error: input and output paths must not alias ('%s' vs '%s')\n",
+                    argv[2], argv[3]);
+            return 1;
         }
         ScarMmapView mv;
         memset(&mv, 0, sizeof(mv));
@@ -909,6 +917,11 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        if (scar_paths_may_alias(sfield_path, out_xyz_path)) {
+            fprintf(stderr, "Error: input and output paths must not alias ('%s' vs '%s')\n",
+                    sfield_path, out_xyz_path);
+            return 1;
+        }
         ScarCpuEngine* eng = NULL;
         if (scar_cpu_engine_load_mmap(sfield_path, NULL, &eng) != 0) return 1;
         ScarFieldHeaderV9 hdr;
@@ -944,13 +957,7 @@ int main(int argc, char** argv) {
         scar_build_harmonic_unit_frame_f32(zw, 1, (int)hdr.d_world, 777ULL);
         int rc = scar_cpu_point_flow_3d_infer(eng, zw, n_pts, n_steps, xyz);
         if (rc == 0) {
-            int fd = open(out_xyz_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-            if (fd >= 0) {
-                rc = scar_write_all_fd(fd, xyz, (size_t)n_pts * 3u * sizeof(float));
-                close(fd);
-            } else {
-                rc = -1;
-            }
+            rc = write_bytes_to_file(out_xyz_path, (const uint8_t*)xyz, (size_t)n_pts * 3u * sizeof(float));
             if (rc == 0) {
                 printf("PointScarFlow 3D OK | points=%u steps=%u -> '%s'\n", n_pts, n_steps, out_xyz_path);
             }

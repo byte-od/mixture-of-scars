@@ -1735,6 +1735,145 @@ static int test_gate7_m71_multicycle_and_goldenslice_adjoint(void) {
         CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) != 0 && access(p_stel, F_OK) != 0,
                    "Gate 7c: V701-SOV-01 accepted --out aliasing --stel or created aliased .stel!");
 
+        /* R2-SOV-02: CPU/Metal --auto-grow (d=64 -> td=128) auto-creates --uscar at td=128, promotes BOTH final & best to td=128, and passes infer */
+        {
+            char p_ag_f[512], p_ag_b[512], p_ag_u[512], p_ag_bu[512];
+            (void)scar_fmt_tmp_path(p_ag_f, sizeof(p_ag_f), "scar_g7_r2ag_%d.sfield.scar", pid7);
+            (void)scar_fmt_tmp_path(p_ag_u, sizeof(p_ag_u), "scar_g7_r2ag_%d.uscar",       pid7);
+            CHECK_TRUE(scar_cli_derive_best_sfield_path(p_ag_f, p_ag_b, sizeof(p_ag_b)) == 0 &&
+                       scar_cli_derive_best_uscar_path(p_ag_u, p_ag_bu, sizeof(p_ag_bu)) == 0,
+                       "Gate 7c: R2-SOV-02 path derivation failed");
+            unlink(p_ag_f); unlink(p_ag_b); unlink(p_ag_u); unlink(p_ag_bu);
+
+            /* --uscar does NOT exist beforehand; must auto-create at td=128 and promote both final & best to d_world=128 */
+            snprintf(cmd, sizeof(cmd),
+                     "%s train --d-model 64 --batch 2 --seq-len 32 --steps 8 --auto-grow --uscar %s --out %s >/dev/null 2>&1",
+                     lean_bin, p_ag_u, p_ag_f);
+            rc_cli = system(cmd);
+            CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) == 0,
+                       "Gate 7c: R2-SOV-02 scar_lean_cpu train --auto-grow with missing --uscar failed");
+
+            ScarMmapView mv_af, mv_ab, mv_au, mv_abu;
+            memset(&mv_af, 0, sizeof(mv_af)); mv_af.fd = -1;
+            memset(&mv_ab, 0, sizeof(mv_ab)); mv_ab.fd = -1;
+            memset(&mv_au, 0, sizeof(mv_au)); mv_au.fd = -1;
+            memset(&mv_abu, 0, sizeof(mv_abu)); mv_abu.fd = -1;
+            CHECK_TRUE(scar_mmap_open(p_ag_f, 0, &mv_af) == 0 &&
+                       scar_sfield_v9_verify_layout_bytes((const uint8_t*)mv_af.base_ptr, mv_af.byte_len, 1) == 0 &&
+                       scar_mmap_open(p_ag_b, 0, &mv_ab) == 0 &&
+                       scar_sfield_v9_verify_layout_bytes((const uint8_t*)mv_ab.base_ptr, mv_ab.byte_len, 1) == 0 &&
+                       scar_mmap_open(p_ag_u, 0, &mv_au) == 0 &&
+                       uscar_v2_verify_full_bytes((const uint8_t*)mv_au.base_ptr, mv_au.byte_len) == 0 &&
+                       scar_mmap_open(p_ag_bu, 0, &mv_abu) == 0 &&
+                       uscar_v2_verify_full_bytes((const uint8_t*)mv_abu.base_ptr, mv_abu.byte_len) == 0,
+                       "Gate 7c: R2-SOV-02 auto-grow outputs missing or failed CRC/layout check");
+            ScarFieldHeaderV9 hf9, hb9;
+            UScarHeaderV2 hu2, hbu2;
+            memcpy(&hf9,  mv_af.base_ptr,  sizeof(hf9));
+            memcpy(&hb9,  mv_ab.base_ptr,  sizeof(hb9));
+            memcpy(&hu2,  mv_au.base_ptr,  sizeof(hu2));
+            memcpy(&hbu2, mv_abu.base_ptr, sizeof(hbu2));
+            CHECK_TRUE(hf9.d_world == 128u && hb9.d_world == 128u &&
+                       hu2.d_world == 128u && hu2.d_bus == 128u &&
+                       hbu2.d_world == 128u && hbu2.d_bus == 128u &&
+                       (hf9.flags & SCAR_SFIELD_FLAG_LEAN_CORE) == 0u &&
+                       (hb9.flags & SCAR_SFIELD_FLAG_LEAN_CORE) == 0u,
+                       "Gate 7c: R2-SOV-02 final/best/uscar/best.uscar dimension mismatch after auto-grow!");
+            scar_mmap_close(&mv_af); scar_mmap_close(&mv_ab);
+            scar_mmap_close(&mv_au); scar_mmap_close(&mv_abu);
+
+            /* Both (final, uscar) and (best, best.uscar) must load and infer cleanly on CPU */
+            snprintf(cmd, sizeof(cmd),
+                     "%s infer --backend cpu --model %s --uscar %s --gen-bytes 8 >/dev/null 2>&1",
+                     lean_bin, p_ag_f, p_ag_u);
+            rc_cli = system(cmd);
+            CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) == 0,
+                       "Gate 7c: R2-SOV-02 CPU infer failed on auto-grow final + uscar!");
+            snprintf(cmd, sizeof(cmd),
+                     "%s infer --backend cpu --model %s --uscar %s --gen-bytes 8 >/dev/null 2>&1",
+                     lean_bin, p_ag_b, p_ag_bu);
+            rc_cli = system(cmd);
+            CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) == 0,
+                       "Gate 7c: R2-SOV-02 CPU infer failed on auto-grow best + best.uscar!");
+
+            /* On macOS with local Metal GPU, also verify Zero-Copy Metal infer on BOTH final & best */
+#ifdef __APPLE__
+            if (getenv("GITHUB_ACTIONS") == NULL) {
+                const char* m_cands[2] = { "./build_san/scar_lean_metal", "./build/scar_lean_metal" };
+                const char* m_bin = NULL;
+                for (int mi = 0; mi < 2; ++mi) {
+                    if (access(m_cands[mi], X_OK) == 0) { m_bin = m_cands[mi]; break; }
+                }
+                if (m_bin != NULL) {
+                    snprintf(cmd, sizeof(cmd),
+                             "/usr/bin/lockf -k /tmp/scar_mps_gpu.lock %s infer --backend metal --model %s --uscar %s --gen-bytes 8 >/dev/null 2>&1",
+                             m_bin, p_ag_f, p_ag_u);
+                    rc_cli = system(cmd);
+                    CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) == 0,
+                               "Gate 7c: R2-SOV-02 Metal infer failed on auto-grow final + uscar!");
+                    snprintf(cmd, sizeof(cmd),
+                             "/usr/bin/lockf -k /tmp/scar_mps_gpu.lock %s infer --backend metal --model %s --uscar %s --gen-bytes 8 >/dev/null 2>&1",
+                             m_bin, p_ag_b, p_ag_bu);
+                    rc_cli = system(cmd);
+                    CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) == 0,
+                               "Gate 7c: R2-SOV-02 Metal infer failed on auto-grow best + best.uscar!");
+                }
+            }
+#endif
+
+            /* Fail-closed checks: --auto-grow --steps 1 rejected, and pre-existing d=64 --uscar with td=128 rejected without corruption */
+            snprintf(cmd, sizeof(cmd),
+                     "%s train --d-model 64 --batch 1 --seq-len 16 --steps 1 --auto-grow --out %s >/dev/null 2>&1",
+                     lean_bin, p_ag_f);
+            rc_cli = system(cmd);
+            CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) != 0,
+                       "Gate 7c: R2-SOV-01/02 accepted --auto-grow --steps 1!");
+
+            snprintf(cmd, sizeof(cmd),
+                     "%s train --d-model 64 --batch 2 --seq-len 32 --steps 4 --auto-grow --uscar %s --out %s >/dev/null 2>&1",
+                     lean_bin, p_us, p_ag_f);
+            rc_cli = system(cmd);
+            CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) != 0,
+                       "Gate 7c: R2-SOV-02 accepted mismatched pre-existing d=64 --uscar for td=128!");
+            CHECK_TRUE(scar_mmap_open(p_us, 0, &mv_au) == 0 &&
+                       uscar_v2_verify_full_bytes((const uint8_t*)mv_au.base_ptr, mv_au.byte_len) == 0,
+                       "Gate 7c: R2-SOV-02 mismatched --uscar rejection corrupted pre-existing .uscar!");
+            scar_mmap_close(&mv_au);
+
+            /* R3-SOV-01: Pre-existing 0-byte corrupt --uscar and dangling --uscar symlink must fail closed without clobbering */
+            {
+                char p_zero_u[512], p_dang_u[512], p_dang_tgt[512];
+                (void)scar_fmt_tmp_path(p_zero_u,   sizeof(p_zero_u),   "scar_g7_r3z_%d.uscar",    pid7);
+                (void)scar_fmt_tmp_path(p_dang_u,   sizeof(p_dang_u),   "scar_g7_r3d_%d.uscar",    pid7);
+                (void)scar_fmt_tmp_path(p_dang_tgt, sizeof(p_dang_tgt), "scar_g7_r3miss_%d.uscar", pid7);
+                unlink(p_zero_u); unlink(p_dang_u); unlink(p_dang_tgt);
+                FILE* fz = fopen(p_zero_u, "wb");
+                CHECK_TRUE(fz != NULL, "Gate 7c: R3-SOV-01 create 0-byte .uscar");
+                fclose(fz);
+                snprintf(cmd, sizeof(cmd),
+                         "%s train --d-model 64 --batch 2 --seq-len 32 --steps 4 --auto-grow --uscar %s --out %s >/dev/null 2>&1",
+                         lean_bin, p_zero_u, p_ag_f);
+                rc_cli = system(cmd);
+                struct stat st_z;
+                CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) != 0 &&
+                           lstat(p_zero_u, &st_z) == 0 && st_z.st_size == 0,
+                           "Gate 7c: R3-SOV-01 overwrote or accepted pre-existing 0-byte --uscar!");
+
+                CHECK_TRUE(symlink(p_dang_tgt, p_dang_u) == 0, "Gate 7c: R3-SOV-01 create dangling symlink");
+                snprintf(cmd, sizeof(cmd),
+                         "%s train --d-model 64 --batch 2 --seq-len 32 --steps 4 --auto-grow --uscar %s --out %s >/dev/null 2>&1",
+                         lean_bin, p_dang_u, p_ag_f);
+                rc_cli = system(cmd);
+                struct stat st_d;
+                CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) != 0 &&
+                           lstat(p_dang_u, &st_d) == 0 && S_ISLNK(st_d.st_mode),
+                           "Gate 7c: R3-SOV-01 overwrote or accepted dangling --uscar symlink!");
+                unlink(p_zero_u); unlink(p_dang_u); unlink(p_dang_tgt);
+            }
+
+            unlink(p_ag_f); unlink(p_ag_b); unlink(p_ag_u); unlink(p_ag_bu);
+        }
+
         unlink(p_final); unlink(p_best); unlink(p_us); unlink(p_best_us); unlink(p_stel);
     }
 

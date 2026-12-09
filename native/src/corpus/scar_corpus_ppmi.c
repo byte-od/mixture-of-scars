@@ -26,6 +26,7 @@
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -157,8 +158,20 @@ int scar_shard_pack_utf8(
     hdr.payload_crc32 = payload_crc;
     hdr.hdr_crc32 = scar_crc32_compute(&hdr, offsetof(ScarShardHeaderV1, hdr_crc32), 0u);
 
-    int fd = open(out_shard_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
+    size_t plen = strlen(out_shard_path);
+    if (plen == 0u || plen > SIZE_MAX - 64u) {
+        free(offsets);
+        return -1;
+    }
+    size_t tmp_cap = plen + 64u;
+    char* tmp_path = (char*)malloc(tmp_cap);
+    if (tmp_path == NULL) {
+        free(offsets);
+        return -1;
+    }
+    int fd = scar_open_unique_tmp_fd(out_shard_path, tmp_path, tmp_cap);
     if (fd < 0) {
+        free(tmp_path);
         free(offsets);
         return -1;
     }
@@ -175,9 +188,25 @@ int scar_shard_pack_utf8(
     if (rc == 0 && pad2 > 0u) {
         rc = scar_write_all_fd(fd, zeros64, pad2);
     }
-    close(fd);
+    if (rc == 0 && fsync(fd) != 0) {
+        rc = -1;
+    }
+    if (close(fd) != 0) {
+        rc = -1;
+    }
     free(offsets);
-    return rc;
+    if (rc != 0) {
+        unlink(tmp_path);
+        free(tmp_path);
+        return -1;
+    }
+    if (rename(tmp_path, out_shard_path) != 0) {
+        unlink(tmp_path);
+        free(tmp_path);
+        return -1;
+    }
+    free(tmp_path);
+    return 0;
 }
 
 static inline uint64_t scar_shard_load_u64(const uint8_t* ptr, size_t idx) {

@@ -33,6 +33,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -7361,10 +7362,77 @@ static void run_gate11_m7_cuda_regression(void) {
                              lc_bin, p_lc_us, p_lc_us);
                     int r_al = system(cmd_lc);
                     bool alias_rej = (r_al != -1 && WIFEXITED(r_al) && WEXITSTATUS(r_al) != 0);
-                    lc_ok = main_ok && alias_rej;
+                    snprintf(cmd_lc, sizeof(cmd_lc),
+                             "%s train --d-model 64 --batch 1 --seq-len 16 --steps 1 --auto-grow --out %s >/dev/null 2>&1",
+                             lc_bin, p_lc_out);
+                    int r_ag1 = system(cmd_lc);
+                    bool ag1_rej = (r_ag1 != -1 && WIFEXITED(r_ag1) && WEXITSTATUS(r_ag1) != 0);
+                    lc_ok = main_ok && alias_rej && ag1_rej;
                 }
                 unlink(p_lc_out); unlink(p_lc_best); unlink(p_lc_us); unlink(p_lc_best_us);
-                SCAR_VERIFY(lc_ok, "11.4b V701-SOV-01 scar_lean_cuda train --uscar .best.sfield.scar + .best.uscar + anti-aliasing");
+                SCAR_VERIFY(lc_ok, "11.4b V701-SOV-01/R2-SOV-01 scar_lean_cuda train --uscar .best + anti-aliasing + --auto-grow --steps 1 fail-closed");
+            }
+
+            /* R2-SOV-01: Zero-Sync check_every >= 10 in short auto-grow runs (steps=8 & steps=2) + Phase-1 best monotonic seeding */
+            {
+                ScarAutoGrowConfig ag8, ag2;
+                scar_auto_grow_default_config(&ag8, 64u, 8u);
+                scar_auto_grow_default_config(&ag2, 64u, 2u);
+                bool cfg_ok = (ag8.total_steps == 8u && ag8.check_every >= 10u &&
+                               ag2.total_steps == 2u && ag2.min_lean_steps == 1u &&
+                               ag2.max_lean_steps == 1u && ag2.check_every >= 10u);
+                ag2.batch_size = 2u;
+                ag2.seq_len    = 64u;
+                char p_ag2[512];
+                (void)scar_fmt_tmp_path(p_ag2, sizeof(p_ag2), "scar_g114_ag2_%d.sfield.scar", (int)getpid());
+                unlink(p_ag2);
+                ScarAutoGrowReport rep2;
+                memset(&rep2, 0, sizeof(rep2));
+                int rc2 = scar_titan_cuda_auto_grow_train(&ag2, nullptr, nullptr, nullptr, p_ag2, &rep2);
+                bool run2_ok = (rc2 == 0 && (rep2.phase1_steps_run + rep2.phase2_steps_run) == 2u &&
+                                rep2.scache_delta_bytes == 0u && rep2.phase2_d_world == 128u &&
+                                isfinite(rep2.loss_best) && rep2.loss_best >= 0.0f &&
+                                rep2.best_sfield_path[0] != '\0' && access(rep2.best_sfield_path, F_OK) == 0 &&
+                                access(p_ag2, F_OK) == 0);
+                if (rep2.best_sfield_path[0] != '\0') unlink(rep2.best_sfield_path);
+                unlink(p_ag2);
+
+                /* R3-SOV-01: Pre-existing 0-byte corrupt & mismatched d=64 --uscar fail closed upfront without clobbering */
+                char p_z_cu[512], p_m_cu[512];
+                (void)scar_fmt_tmp_path(p_z_cu, sizeof(p_z_cu), "scar_g114_r3z_%d.uscar", (int)getpid());
+                (void)scar_fmt_tmp_path(p_m_cu, sizeof(p_m_cu), "scar_g114_r3m_%d.uscar", (int)getpid());
+                unlink(p_z_cu); unlink(p_m_cu);
+                bool r3_sov_ok = false;
+                FILE* fz_cu = fopen(p_z_cu, "wb");
+                if (fz_cu != nullptr) {
+                    fclose(fz_cu);
+                    ScarAutoGrowReport rep_z;
+                    memset(&rep_z, 0, sizeof(rep_z));
+                    int rc_z = scar_titan_cuda_auto_grow_train(&ag2, nullptr, p_z_cu, nullptr, p_ag2, &rep_z);
+                    struct stat st_zcu;
+                    bool z_ok = (rc_z != 0 && lstat(p_z_cu, &st_zcu) == 0 && st_zcu.st_size == 0);
+                    bool m_ok = false;
+                    if (uscar_v2_create_file(p_m_cu, 64u, 64u, 4u, 4u, 4u) == 0) {
+                        ScarAutoGrowReport rep_m;
+                        memset(&rep_m, 0, sizeof(rep_m));
+                        int rc_m = scar_titan_cuda_auto_grow_train(&ag2, nullptr, p_m_cu, nullptr, p_ag2, &rep_m);
+                        ScarMmapView mv_m;
+                        memset(&mv_m, 0, sizeof(mv_m)); mv_m.fd = -1;
+                        if (rc_m != 0 && scar_mmap_open(p_m_cu, 0, &mv_m) == 0) {
+                            UScarHeaderV2 hm;
+                            memcpy(&hm, mv_m.base_ptr, sizeof(hm));
+                            m_ok = (uscar_v2_verify_full_bytes((const uint8_t*)mv_m.base_ptr, mv_m.byte_len) == 0 &&
+                                    hm.d_world == 64u);
+                            scar_mmap_close(&mv_m);
+                        }
+                    }
+                    r3_sov_ok = z_ok && m_ok;
+                }
+                unlink(p_z_cu); unlink(p_m_cu); unlink(p_ag2);
+
+                SCAR_VERIFY(cfg_ok && run2_ok && r3_sov_ok,
+                            "11.4c R2-SOV-01/R3-SOV-01 short auto-grow (steps=8/2) Zero-Sync check_every>=10 (ag8=%u ag2=%u) + 2-step run (p1=%u p2=%u) + fail-closed --uscar=%d",
+                            ag8.check_every, ag2.check_every, rep2.phase1_steps_run, rep2.phase2_steps_run, r3_sov_ok ? 1 : 0);
             }
         }
     }

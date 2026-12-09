@@ -1,0 +1,139 @@
+# Scientific `ScarCodec`, Containers Científicos, `Physics Lab`, Build Atômico & CI (`native/`)
+
+> **Escopo deste Manual:** Referência canônica dos containers científicos (`.scar v6` 1D / `SC2DSCAR v1/v2/v3`, `SCARNDv1`, `SZR6 v1/v2`), aritmética `FP64` `2^E + FP16` / SIMD / FTZ Metal, `ScarPhysicalSCacheO1`, `Physics Lab`, contrato universal `scar-cli`, build atômico Mach-O/POSIX e CI soberano.
+> - Para o motor `MoS` + `SCache`, lifetimes GPU (`d_seq_ws`, `d_scalars`), `.sfield.scar v9` / `.uscar v2`, `UVV`/`ATLS`, `Chunkwise WY`, `Dekker-WMMA` e avaliação/treino canônico, consulte [contracts_and_lifetimes.md](./contracts_and_lifetimes.md).
+> - Para execução remota em Google Colab GPU, throughput esperado e orçamento de VRAM, consulte [colab_cuda_80gb_runbook.md](./colab_cuda_80gb_runbook.md).
+
+---
+
+## 1. Containers Científicos `.scar v6` (`1D` & `SC2DSCAR v1/v2/v3`), `SCARNDv1` & `SZR6 v1/v2`
+
+1. **`.scar v6` 1D (`SCARv6\0\0`) & `SCAR_V6_FLAG_NEG_ZERO_MASK`:**
+   - `numel` em `[1, 0x7FFFFFFF]`; `scar_v6_max_encoded_bytes` valida overflow `size_t` e teto `UINT32_MAX` em `codes_offset`, `scales_offset`, `masks_offset` e `spikes_offset`.
+   - `SCAR_V6_FLAG_NEG_ZERO_MASK = 0x20u` adiciona o 3º plano `neg_zero_mask` em 1D e 2D (`+0 B` quando ausente; `0` spikes gastos em `-0.0f` tanto em lossless quanto em lossy; validação Law-1 `(nzm & ~zm) == 0ULL`; unknown flag mask `0xFFC0u`).
+   - `scar_v6_decode_f32_from_buf` / `scar_v6_decode_f32_with_arena` validam na ordem estrita da Lei 1: `magic`/`version`/`hdr_crc32`/`payload_crc32`, alinhamento (`scales` `4B`, `masks` `8B`, `spikes` `4B`), finitude de escalas, disjunção global via `scar_spans64_verify_disjoint` (`5` intervalos em 1D: `[0,64)`, `codes`, `scales`, `masks`, `spikes`) e `spike.idx < numel` estritamente **antes** do retorno `dst == NULL`.
+   - `scar_mmap_open` (`scar_container.c`) inicializa `out_view->fd = -1` (quando `out_view != NULL`) **antes** do early-return em `path == NULL`.
+
+2. **Harmonização Binária `SC2DSCAR v1 / v2 / v3` (`scar_containers.h`, `scar_container.c`):**
+   - Quando `SCAR_V6_FLAG_2D_SCAR == 0`, o layout 1D de `64 B` permanece 100% bit-idêntico. Em 2D (`128 B` de cabeçalhos: `64 B` v6 + `64 B` `SC2DSCAR`), `hdr.flags >> 16 == 0`, `hdr.global_scale_2e == 1.0f`, `hdr.max_rel_err >= 0.0f` e todos os offsets são `64B-aligned`.
+   - `ScarV6Scar2DHeader` (`64B` estático) preserva `uint32_t reserved[6]` intacto para `version2d == 2u` (propriedade canônica de `scar_scientific_2d.c`, `scar_scientific_metal.mm` e `scar_scientific_cuda.cu`).
+   - O caminho bilateral core emite **`version2d == 3u`** usando os slots nomeados `SCAR_V6_2D_V3_ROW_DEQ_IDX = 0u` (`row_deq_off`), `SCAR_V6_2D_V3_GAMMA_OFF_IDX = 1u` (`gamma_off`) e `SCAR_V6_2D_V3_PADDED_COLS_IDX = 2u` (`padded_cols`), exigindo `reserved[3..5] == 0u`.
+   - `scar_v6_2d_v3_padded_cols(rows, cols)` ativa blocos-64 confinados por linha `((cols + 63u) & ~63u)` quando `cols >= 16u && (cols & 63u) != 0u && rows * padded_cols <= 0x7FFFFFFF`, eliminando vazamento de faixa dinâmica entre linhas (`1e+6` vs `1e-18`) sem inflar matrizes estreitas (`cols < 16` -> `padded_cols == 0`).
+   - `scar_v6_decode_f32_with_arena` é o decodificador universal `v1/v2/v3`: despacha `version2d == 2u` diretamente para `scar_sci2d_decode_from_buf`, e valida `v1`/`v3` com até **11 intervalos** em `scar_spans64_verify_disjoint` antes de `payload_crc32`, verificando `codec_mode <= 1u`, escalas, máscaras `nzm & ~zm`, lanes de padding (`(zm & pad_mask) == pad_mask`, `(nm & pad_mask) == 0`, `(nzm & pad_mask) == 0`), `col_deq`/`row_deq`, `gamma_ranks[k] > 0.0f` finito com igualdade bit-a-bit `h2d.gamma_scar == gamma_ranks[0]`, matrizes `TA/TB` 2-bit e `spike.idx < numel` antes de `dst == NULL`.
+   - Portabilidade 32/64-bit: usar `SCAR_ALIGN64_U64` em somas `uint64_t` (`scar_v6_max_encoded[_2d]_bytes`), `num_blocks` em `uint64_t`, `deq64`/`ta64`/`tb64` verificados contra `src_len` antes do cast `size_t`, `spikes_off <= UINT32_MAX` e `total_bytes <= work_cap` (sem rejeitar `total_bytes > UINT32_MAX`), e capar bounce desalinhado 2D com `work_cap = min(dst_cap, worst)`.
+
+3. **Anti-Bloat `RAW_BYPASS` & Comprimento Exato Law-1:**
+   - `.scar v6` 1D (`scar_v6_encode_f32_with_arena`, `0-malloc`) e `SC2DSCAR v3` usam `SCAR_V6_FLAG_RAW_BYPASS = 0x40u`.
+   - `SC2DSCAR v2` mantém estritamente `(hdr.flags & ~0x003Fu) == 0u` e usa `SCAR_SCI2D_SUBFLAG_RAW_BYPASS = 0x0001u` em `h2d.reserved[0]` (suportado nativamente em CPU, Metal `scar_infer_shaders.metal` e CUDA `scar_scientific_cuda.cu`).
+   - Todos os 3 validadores `RAW_BYPASS` (`scar_container.c`, `scar_scientific_2d.c`, `scar_scientific_nd_zarr.c`) DEVEM exigir comprimento alinhado **exato** (`SCAR_ALIGN64_U64(raw_bytes) == byte_len - data_off`, rejeitando trailing garbage) e todos os offsets/campos não usados zerados (`scales/masks/spikes/deq/ta/tb/u_spec/zfiber/spikes3d == 0`).
+
+4. **Interoperabilidade `SZR6 v1 <-> v2` & `SCARNDv1` (`scar_zarr3_codec.c`, `scar_scientific_nd_zarr.c`):**
+   - **`SZR6 v1` Zero-Bounce:** codifica diretamente em `dst + {32,40}u` com `v6_cap = min(avail, raw_bytes - 1u)`; `numel <= 1ULL << 34`; qualquer retorno `0u` ou `>= raw_bytes` cai no anti-bloat universal `SCAR_ZFLAG_RAW_CHUNK` (`dst == NULL` retorna `{32,40}u + raw_bytes`). `scar_zarr3_decode_f32` exige `(zflags & ~(AUTH_V64 | RAW_CHUNK)) == 0 && (zflags & AUTH_V64) != 0` e, sob `SCAR_V6_FLAG_2D_SCAR`, `ndim == 2 && inner_2d.rows == dim0 && inner_2d.cols == dim1`.
+   - **`SZR6 v2` Multi-Tipo (`F32`/`F64`/`C64`/`C128`/Inteiros) & `F64_PATCH`:** centraliza a validação Law-1 em `scar_zarr3_nd_verify_v2_bytes` (invocada antes de retornar tamanho em `dst == NULL`, em `scar_zarr3_nd_decode_strided` e em `scar-cli info`), validando 4 `CRC32` independentes, `SCAR_ND_MAX_D0 = 2048u`, `shape` interno de `SCARNDv1` ou `(rows, cols)` de `SC2DSCAR v2`, `patch_len == 0 => patch_crc32 == 0` em chunks não-raw, e rejeição fail-closed de `F64`/não-`F32` em `decode_f32`.
+   - **Clamping Finito `DBL_MAX` & `F64_PATCH` (`0x0040u`):** `scar_ldexp_f32_to_f64_finite_safe` no encode e decode impede `DBL_MAX -> (float)1.0f -> ldexp(1.0, 1024) = +Inf`. O passe `SCAR_ZND_FLAG_F64_PATCH` (com `elem_idx < f_count` estritamente crescente e `pad0 == 0`) dispara em `F64`/`C128` sempre que `!exact_lossless && (wide_f64_span || abs_tolerance > 0 || max_rel_err > 0)` (spans `> 240` décadas binárias, preservando `1e+85`, `-1e-150`, `-0.0`, `±Inf`, `NaN` e `abs_tolerance = 1e-10`).
+
+---
+
+## 2. Equilibração Bilateral `FP64` `2^E + FP16`, Fatoração 2D ALS, `elem_ref` & `0-ULP` Lossless
+
+1. **Equilibração `2^E + FP16` 1-Eixo (`[-149, +127]`) & Bilateral `FP64` (`[-300, +130]`) (`scar_operator_core.h`):**
+   - `scar_equilibrate_amax_2e_f16` normaliza o carry RNE `m_f16 == 0x4000u && e_exp < 127` (`m_f16 = 0x3C00u; ++e_exp` recalculando `s1, s2`) e aplica teto monotônico finito FP32 `m_f16 = 0x3FFFu` em `e_exp == 127` (`1.9990234375f * 2^127 <= FLT_MAX`, eliminando overflow `+Inf` em `FLT_MAX`, `R2-MATH-01`).
+   - `scar_equilibrate_amax_2e_f64_f16` e `scar_decode_bilateral_equilibration_2e_f16` operam por extração pura de bits IEEE-754 `uint64_t` (zero `<math.h>` `frexp` nos stubs CUDA), sanitizando negativos/não-finitos, rejeitando fail-closed FP16 negativo/zero/Inf/NaN e impondo o teto monotônico `m_f16 = 0x3FFFu` em `e_exp == 130` (`V701-ADV-03`).
+   - **Desescalonamento Bilateral Imune a `FLT_MAX` (`tot_e ∈ [-600, +260]`):** nunca multiplicar quatro potências separadas (`ris1 * cis1 * ris2 * cis2`). Somar expoentes inteiros primeiro (`tot_e = (int)re + (int)ce`) em `FP64` (`ldexp` / `scar_pow2_exact_f64` + clamp finito) em C11 e CUDA (`cuda_unscale_bilateral_2e` exato em `[-1022, +1023]`), e usar soma inteira + divisão balanceada de 3 partes (`msl_unscale_bilateral_2e_f32`) em Apple Metal MSL.
+
+2. **Ruiz Bilateral Adaptativo `FP64` & Fatoração Ternária `2-bit` (`scar_operator_core.c`, `scar_scientific_2d.c`):**
+   - **Seleção Adaptativa Row-first vs Col-first (`ADV-01`, `ADV-02`, `CHG-01`):**
+     - `SC2DSCAR v3` (`scar_fit_2d_bilateral_scar_f32_with_arena`): escolhe dinamicamente o eixo dominante em `FP64` (`exp2 ∈ [-300, +130]`, contabilizando `row_amax_tmp` no scratch), combina equilibração `L1 + 0.0625 * amax` com banda morta de identidade exata `[0.25, 4.0]` (`f16 = 0x3C00, exp2 = 0`), e aplica escalonamento forward combinado `ldexp((double)v, -(rexp + cexp)) / (rmq * cmq)`.
+     - `SC2DSCAR v2` (`scar_scientific_2d.c`): preserva Ruiz `FP64` Row-first nos campos astrofísicos/normais e comuta para Col-first `FP64` sob `col_spread > 1.0e35 && col_spread > row_spread`, suportando `preserve_exact_zeros = 0` com `col_exp2 < -149`.
+   - **Extração Deflacionada & Refinamento Transacional ICM/ALS (`scar_extract_2d_deflated_ternary_ranks_f32`):** unifica `v3` (mascarado) e `v2` (denso SIMD 16-passos + 2 sweeps 1D ALS com rollback se `rerr >= cur_err` e corte `gain_k > 1e-12 * base_energy`), roteando `has_nonfinite` ou `max_abs_fit > 1e15f` para `FP64` mascarado e clampando resíduos com `scar_clamp_f64_to_f32`.
+   - **Invariante Anti-Apagamento de Posto & Guarda `sum_abs_g`:** usar estritamente o mesmo literal `float` (`1e-7f`) em extração, ALS e compactação (nunca misturar `1e-7` `double` com `1e-7f` `float`); recomputar `out_residual_eq` em `FP64` a partir de `x_eq` e dos fatores finais ordenados; em `scar_eval_2d_ternary_scar_row_ranks_f32`, disparar o caminho `FP64` quando `!scar_isfinite_f32(gk)` ou `sum_abs_g += fabs((double)gk) > 1.0e37` (imune a overflow para `eff_rank > 340`), e no codec 2D multiplicar `(double)scar_row[col] * (double)gamma_scar` em `FP64` antes da de-equilibração.
+
+3. **Referência Relativa Estritamente Monotônica (`scar_bilateral_rel_elem_ref_f64`, `scar_sci2d_config_validate_tolerances`, `V701-ADV-01`, `R2-ADV-01/02`):**
+   - `SC2DSCAR v2` (`scar_scientific_2d.c`), `SC2DSCAR v3` (`scar_container.c`, passando `axis_cap = min(row_amax[r], col_amax[c])`) e `SCARNDv1` (`scar_scientific_nd_zarr.c`, passando `min(slice_amax[t], fiber_amax[m])`) compartilham exclusivamente `scar_bilateral_rel_elem_ref_f64(abs_orig, local_ref, upper_cap, max_rel_err)` (`scar_operator_core.h`): para `0.0 < max_rel_err < 1.0`, retorna `max(abs_orig, 2^-149)` (zero descontinuidade `1/max_rel_err`, zero bleed sobre `0.0f` com `preserve_exact_zeros == 0`, monotonicidade estrita global `tol(r1) < tol(r2)`); para `max_rel_err >= 1.0`, retorna `max(base_ref, abs_orig)` preservando o modo de quantização pura `0`-spike (`tol(1.0^-) <= tol(1.0^+)`). O codec 1D plano `.scar v6` / `SZR6 v1` 1D preserva seu contrato Phase-0 relativo à faixa `|err| <= max_rel_err * max(amax_1d, 2^-149)` (linear e monotônico para ondas oscilatórias 1D).
+   - **Validação Fail-Closed de Tolerâncias (`R2-ADV-02`):** `scar_sci2d_config_validate_tolerances(max_rel_err, abs_tolerance)` (`scar_operator_core.h`, inspeção de expoente `uint64_t` IEEE-754 pura) rejeita `NaN`, `±Inf` e `< 0` em `scar_sci2d_{max_encoded_bytes,encode_to_buf}`, `scar_nd_{max_encoded_bytes,encode_to_buf}` e `scar_zarr3_nd_{max_encoded_bytes,encode_strided}` **antes** dos desvios `numel <= 32` `RAW_BYPASS`.
+
+4. **Preservação Bit-Exata `-NaN`/`qNaN`/`sNaN` & `-0.0` em Lossless & Lossy Comprimido (`V701-ADV-02`, `R2-MATH-02`, `ADV-R3-01..03`):**
+   - Em `.scar v6` 1D, `SC2DSCAR v2/v3`, `SCARNDv1` (`ScarNdSpikeCand.exact_bits` + `memcpy` puro em encode/decode/strip) e `SZR6 v2` (`F16`/`F32`/`C64`/`F64`/`C128` via `SCAR_ZND_FLAG_F64_PATCH`), payloads brutos DEVEM transitar exclusivamente em `uint32_t`/`uint64_t` via `memcpy`: em `SZR6 v2`, copiar `F32`/`C64` diretamente para `f32_buf` (sem estágio `float -> double -> float` que silencia `sNaN`), honrar `do_exact = (exact_lossless != 0 || cfg.exact_lossless != 0)`, incluir `F16` Top-K (`cfg.max_point_spikes > 0`) no patch de especiais e reconstruir `F64`/`C128` via `uint64_t db`. Em `SC2DSCAR v2` sob `abs_tolerance`/`max_rel_err`, emitir spike para `-0.0f` (`0x80000000u`) mesmo quando `preserve_exact_zeros == 0`.
+   - **Armadilha Obrigatória de Teste (`V701-ADV-02`, `ADV-R3-03`):** Buffers aleatórios caem em `RAW_BYPASS` (`memcpy`) e mascaram o encoder real. Todo teste lossless/lossy de `NaN`/`-0.0f` DEVE exercitar buffers **compressíveis** estruturados comprovando `encoded_len < raw_bytes` e `RAW_BYPASS == 0` (em `SC2DSCAR v2`, inspecionar `ScarV6Scar2DHeader::reserved[0] & SCAR_SCI2D_SUBFLAG_RAW_BYPASS`, não `SCAR_V6_FLAG_RAW_BYPASS`).
+
+---
+
+## 3. `ScarScratchArena` `64B` `0-Malloc`, SIMD `D4`/`E8`, UBSan & Metal FTZ / Loader AOT
+
+1. **Fonte Única Interna (`scar_codec_internal.h` & `scar_math_2e_core.inc`):**
+   - `include/scar_codec_internal.h` centraliza **todos** os protótipos C ABI internos de `libscar_codec` (`scar_write_all_fd` `EINTR`-safe, LUTs SIMD, `.scar v6`, `scar_sfield_v9_verify_layout_bytes_ex`, `.stel`, `scar_paths_may_alias`, `scar_copy_file_atomic`, `.uscar v2`). **Zero `extern` soltos** são permitidos em `native/`.
+   - `include/scar_math_2e_core.inc` permanece 100% livre de `#include` e tipos C-only (injetado literalmente no JIT Metal), definindo `SCAR_M2E_SQRTF(x)`, `scar_core_algebraic_sigmoid_f32` (`|sx| > 1e6f` guard), `scar_core_is_delimiter_byte`, `scar_core_unpack_ternary_elem` e `scar_core_op_is_active`.
+
+2. **`ScarScratchArena` 64B-Aligned Bump Allocator (`scar_api.h`, `scar_operator_core.c`):**
+   - `scar_scratch_arena_init_external` exige `buf64 != NULL`, `((uintptr_t)buf64 & 63u) == 0u`, `cap_bytes > 0u` e `cap_bytes <= UINTPTR_MAX - (uintptr_t)buf64`.
+   - `scar_scratch_arena_alloc64` valida alinhamento `64B` de `base`/`used` e `used <= cap`; `scar_scratch_arena_release` exige `mark <= arena->used && (mark & 63u) == 0u` (prevenindo UBSan alignment).
+   - `scar_v6_2d_scratch_bytes` e `scar_fit_2d_scratch_bytes` contabilizam 1:1 todos os slabs `SCAR_ALIGN64` (com `#if SIZE_MAX < UINT64_MAX`); todas as funções `*_with_arena` restauram `arena_mark` em caminhos de sucesso e erro (`0` alocações heap em regime permanente).
+
+3. **Quantizadores SIMD `D4`/`E8`, Ternário 4-Wide, Gate G0 & Gather Limitado (`scar_codec_simd.c`):**
+   - **Codebook `D4 VQ4` 100% Simétrico:** `scar_sci_build_default_d4_lut` (`249` pontos simétricos em reflexão/permutação + cascas finas `0.5`/`0.707` + vácuo `0x00`) e `scar_sci_build_default_signs64` são fonte única compartilhada por C11, Metal e CUDA.
+   - **Proibição de `||x - u||^2` em FP32 (`scar_encode_d4_vec4`):** maximize `<xs, u_c> - g_scar_d4_half_n2[c]` (NEON/AVX2/Scalar FP32 para `amax <= 256.0f`; `FP64` para `amax > 256.0f`), impedindo overflow `>= 1.84e19f` e colapso para vácuo `0x00`.
+   - **Paridade 0-ULP Pós-Butterfly (`scar_quantize_block64_custom_f32`):** pré-escala `2^E` antes da `FWHT-64` quando `max_in < 1e-28f || max_in > 1e28f` com piso `1e-35f`; reconstrói `out_rec` **estritamente a partir de `sc_opt` arredondado/clampado** (`post_scale_rec = 0` mantém 0-ULP com `.scar v6` legado; `post_scale_rec = 1` em `SC2DSCAR v2` aplica split `2^{-10}/2^{+10}` acima de `1e35f` + `scar_sanitize_f32`).
+   - **Sentinela Gate G0 (`SC2DSCAR v2`):** `SCAR_SCI2D_G0_SCALE_SENTINEL = -1.0f` codifica exclusivamente bloco Gate G0 todo-zero, enquanto `block_scales[blk] == +0.0f` indica resíduo `E8`/`D4` nulo com cicatriz `TA * TB` ativa (que DEVE ser avaliada); `scar_block_view_v6_bind` aceita apenas `s >= 0.0f || s == -1.0f`.
+   - **Laços Ternários & Gathers:** usar `const uint32_t c_vec = cols & ~3u` (sem wrap `uint32_t`); usar sempre `scar_{e8,d4}_blocks_gather_bounded_f32` (zerando blocos OOB; o wrapper legado `scar_e8_blocks_gather_f32` é `__attribute__((deprecated))` com `0` chamadores internos em `native/`).
+
+4. **Armadilha Clang `-fsanitize=alignment` & Portabilidade POSIX:**
+   - Passar ponteiro tipado desalinhado (`const float*`) para `memcpy` dispara UBSan *antes* da conversão para `const void*`. `ScarBlockViewV6` e `ScarNDMmapView` armazenam exclusivamente `const uint8_t*` com leitores `memcpy` (`scar_ld_*`, `nd_ld_*`, `zarr_ld_patch`), bounce `64B` em `scar_container.c`, fallback seguro em `scar_scientific_metal.mm` e rejeição fail-closed `(& 7u) != 0` em `scar_scientific_cuda.cu`.
+   - Definir `_POSIX_C_SOURCE 200809L` ou `_XOPEN_SOURCE 700` (com fallback `PATH_MAX`) antes dos `#include` em TUs C11 que usam `posix_memalign`/`lstat`/`readlink` sob `-std=c11 -Werror`.
+
+5. **Imunidade FTZ em Apple Silicon Metal, Loader AOT Único & Gather Zero-Sync CUDA:**
+   - **Armadilha Hardware FTZ Metal:** GPUs Apple Metal flutuam subnormais para `0.0f` mesmo sob `MTLMathModeSafe`. `scar_metal_sci2d_gather_kernel` (`scar_infer_shaders.metal`) lê `bs_raw` e `gammas_u[k]` como `uint`, decompõe via `msl_frexp_ieee_bits` (`clz`), acumula `(lat, sc)` via `msl_add_scaled_2e_f32`, aplica guarda `2^{-6}`/`kMaxPre8 = 0x1.fffffep+124f` em `msl_fwht64_tg`, e reconstrói normais/subnormais round-to-nearest-even em `msl_unscale_bilateral_2e_f32` (shifts estritamente em `[1, 24]`).
+   - **Zero-Copy Seguro & Loader Único:** `newBufferWithBytesNoCopy:` em `scar_scientific_metal.mm` só é permitido quando `base_ptr` está alinhado à página **E** (`is_mmap_page_backed == 1` ou `byte_len % vm_page_size == 0`), checando `maxBufferLength` sob `dispatch_once`. `native/src/metal/scar_metal_loader.h` é a fonte única de carregamento AOT `scar.metallib` / JIT `MTLMathModeSafe` para `scar_metal_infer.mm` e `scar_scientific_metal.mm`; `scar_metal_is_available()` reside em ponto único em `scar_scientific_metal.mm` (exportado em ambas as dylibs Metal).
+   - **CUDA Científico (`scar_scientific_cuda.cu`):** `scar_cuda_sci2d_gather_blocks_async` exige `d_blob_base` explícito e alinhado a `8B` (falha fechada `return -1` se `NULL` ou desalinhado; jamais usa `view->base_ptr` de host), mantém cache per-device protegido por `std::mutex` com LUTs host `static` (zero stack UAF em `cudaMemcpyAsync`), usa `cudaEventRecord`/`cudaStreamWaitEvent` 100% Zero-Sync, loops grid-stride com `__syncthreads()` uniformes e projeção oblíqua 2-pass `O(D * R)` segura para `in == out`.
+
+---
+
+## 4. `ScarPhysicalSCacheO1`, Projeção Oblíqua `Behrens–Scharf` & `Physics Lab`
+
+1. **Estatística Online `hypot`-Welford & `hypot`-EWMA (`scar_scientific_scache_proj.c`):**
+   - Rastrear diretamente $\sqrt{M_{2,k}} = \operatorname{hypot}(\sqrt{M_{2,k-1}}, \sqrt{(k-1)/k}\,|\delta|)$ e $\sigma_{\text{next}} = \operatorname{hypot}(\sqrt{1-\alpha}\,\sigma_{\text{prev}}, \sqrt{\alpha}\,|d|)$ com piso `eps_c = fmax(nom_ref * 1e-12, DBL_MIN)` medido exclusivamente sobre o estado nominal calmo — equivariância de `1e-300` a `DBL_MAX` sem overflow/underflow quadrático.
+
+2. **Recall Biortogonal Equilibrado $2^E$, Fusão Grassmanniana & Evicção `.uscar v2` (`delta_bytes == 0` até `T = 200.000`):**
+   - Normalizar cada slot em $2^E$ nos canais observados antes de montar a Gram adimensional unitária ($\hat{G}_{ii} = 1.0$), resolver Cholesky via `scar_spd_cholesky_solve_f64` com ridge `biorth_lambda` e piso `max(DBL_MIN, 1e-12 * max_diag)` e desescalar canais ocultos via `ldexp(mant, e_q - obs_exp[i] + slot_exp2[m_i])`.
+   - Na fusão Grassmanniana, alinhar sinal `sgn = (best_dot < 0) ? -1.0 : 1.0`, aplicar cap `0x3BFF` quando `exp_i == 1024`, limitar `mask_comp` por `fmin(C / n_obs, 4.0)`, rastrear ocupação via `slot_hits[m] > 0`, e drenar para `.uscar v2` via `RRR` **somente** em evicção real (`surprise >= min_surp`), com `y_overflow` recuando à direção unitária `2^E` `q_f` em `1e+200` e saturação `[-1e150, +1e150]` no blend `ldexp`.
+   - O ramo `!biorthogonal` usa ressonância canônica `Tsallis-1.5` / `scar_c1_cap_resonance` com abstenção `0x00` fora do cone (jamais `asim^3`). Evicções em `.uscar v2` são recuperáveis em `scar_phys_scache_recall_partial*_f32` (`0` malloc, `delta_bytes == 0`), autenticadas antes do Passo 1 e Passo 2 por `scar_sc2_validate_uscar_slot` (flags ativas, `1 <= r_eff <= max_rank`, `horizon_kappa` finito, `4B`, limites 64-bit, disjunção 5-span, `slot_crc32` e finitude de todos os floats de `pole`, `A` e `B`).
+
+3. **Projeção Oblíqua `Behrens–Scharf` Multi-Posto & `AUTO` Fail-Closed:**
+   - `scar_sym_jacobi_eig_f64` (`scar_codec_simd.c`, ordenação estritamente decrescente, guarda `ns > (SIZE_MAX/sizeof(double))/ns` e simetrização overflow-safe `0.5 * aij + 0.5 * aji`) autodecompõe $M_0 = (P_{\perp S} U_{\text{cand}})^T (P_{\perp S} U_{\text{cand}})$ com `ridge_lambda` (`1e-6f`) e descarte $\sqrt{\lambda_m} < \text{min\_sin\_theta} \in [10^{-3}, 0.99]$.
+   - `SCAR_PROJ_MODE_AUTO` roteia fail-closed para Branch C (OSP em $U_S^\perp$) exigindo `eff_bulk = min(free_dims, num_frames) >= 2` e gate de poeira `(16 * FLT_EPSILON)^2 * eq_n2`, reservando Branch B (`Behrens–Scharf`) para `SCAR_PROJ_MODE_OBLIQUE_SIGNAL_FREE`.
+
+4. **`Physics Lab` Zero-Dep (`scar_physics_io.c`, `scar_deflate_sha256.c`, `scar_physics_bench.c`):**
+   - Validar calibrações físicas no tipo `float` estreitado (`isfinite(gf)`, `isfinite(1.0f / gf)`, `32768.0 * |g| + |ov|`), tolerância relativa `1e-6 * fabs(missing_val)` para `_FillValue`/`BLANK` e mediana `0.5 * a + 0.5 * b`.
+   - Em `STA/LTA`, recomputar a janela imediatamente quando `old_e >= 0.25 * prev_sum` ou `lta_sum < sta_sum` ($\mathcal{O}(1)$ amortizado sem tempestades `FLT_MAX`).
+   - Parsers binários 64-bit fail-closed (offsets validados antes de `malloc`, `switch(bitpix)`, `rec_bytes > 0` em EDF `n_records == -1`, timestamps WFDB em `int64_t` com rejeição OOB `(uint64_t)t_cur >= (uint64_t)n_triplets` em anotações não-meta preservando meta-codes `59..63`, EOCD exato + teto `uncomp_sz` anti-zip-bomb no PKZIP, e scanner RFC 8259 rejeitando `..`, `/` e `\0`).
+   - Honestidade epistêmica: `scar-physics-bench` emite exclusivamente `.txt` `key=value` + `.stel` `SCARTEL1` (zero JSON), expõe `linf_x` ao lado de `linf_raw_bypass` e mede `delta_bytes = sc.total_allocated_bytes - bytes_before` em runtime.
+
+---
+
+## 5. Contrato Universal `scar-cli` & `scar_cli_args.h` (Law-10)
+
+- **`scar_cli_args.h` (compartilhado pelos 4 CLIs + `scar_physics_bench`):** `scar_cli_parse_f32_nonneg` rejeita `NULL`, vazio, whitespace líder, `'-'`, `'+'`, hex floats (`0x`/`0X`), overflow e underflow total para `0.0f`, aceitando subnormais positivos (`1e-42`) e `0.0` exato; `scar_cli_parse_u32_mult64` valida `out_v != NULL`.
+- **`scar-cli` Anti-Aliasing & Escrita Atômica (`R2-SYS-01`, `R2-SYS-03`):** `compress`, `decompress`, `gather`, `pack-shard` e `point3d` (bem como `scar_expand_isometric`, `scar_promote_and_grow_v9` e `scar-physics-bench --out`) chamam `scar_paths_may_alias` fail-closed **antes** de `scar_mmap_open` (evitando `SIGBUS` / truncamento `0-byte` do arquivo mapeado) e gravam todas as saídas via `scar_write_buffer_atomic` / `scar_open_unique_tmp_fd` (`O_CREAT|O_EXCL|O_NOFOLLOW` + `fsync` + `rename`).
+- **`scar-cli compress`:** sem `--rel-err`, `--abs-tol` nem `--max-spikes`, opera em modo **`0-ULP` exact lossless** em **todos** os formatos (`1D`, `--rows --cols` `v3`, `--sci2d` `v2` via `ScarSci2DConfig.exact_lossless = 1`, `--nd` e `--zarr`). `--max-spikes <N>` é opt-in lossy exclusivo de `--sci2d`/`--nd` e falha fechado fora desses modos, com `--zarr`, ou combinado com `--rel-err > 0` / `--abs-tol > 0`.
+- **`scar-cli info` & `scar-cli gather`:** `info` aceita `>= 32 B` (`SZR6 v1`) e `>= 64 B` (`SCARv6 v1/v2/v3`, `SCARNDv1`, `SZR6 v2`, `SCARFDv9`, `USCARv2`, `SCSHARD1`, `SCARTEL1`), reportando `RAW_BYPASS` inclusive em `SC2DSCAR v2` e `SCARNDv1` e mantendo paridade 100% Law-1 em `verify_szr6_v2_info`. `scar-cli gather <in_sci2d.scar> <out_blk64.bin> --row <R> --col-block <CB>` executa gather $\mathcal{O}(1)$ `mmap` rejeitando `v1`/`v3` e OOB.
+
+---
+
+## 6. Build Atômico Mach-O/POSIX, Higiene de Testes, Clean-Clone CI & macOS
+
+1. **Build Atômico em Inode Novo & Alvos Incrementais (`V701-BLD-01`):**
+   - **Armadilha XNU arm64 `SIGKILL` / `ETXTBSY`:** Nunca sobrescreva executáveis Mach-O in-place (`cp src dst` ou `cmake -E copy src dst` truncam o `vnode` enquanto o XNU mantém `cs_blob` cacheado -> `Killed: 9` imediato no Apple Silicon, ou `ETXTBSY` no Linux).
+   - `native/Makefile` desacopla `metal: $(C99_TARGETS) $(METAL_TARGETS)` e `cuda: $(C99_TARGETS) $(CUDA_TARGETS)` de `.PHONY: c99` (com `all: metal` no Darwin e `all: c99` no Linux, prevenindo binários *stale* em `make c99` incremental e dupla escrita `-j8`), guarda `test_cuda:` com `nvidia-smi -L`, e instala executáveis em *inode* novo via `INSTALL_BIN_ATOMIC` (`cp -p <src> <dst>.tmp.$$$$ && mv -f <dst>.tmp.$$$$ <dst>`), espelhado por `cmake -E copy ...tmp` + `cmake -E rename` em `native/CMakeLists.txt` (`VERSION 7.0.1`, `add_dependencies` de `test_c99_phase0 -> scar-cli scar_expand_isometric`, `test_scar_lean_native -> scar_lean_cpu` e `test_titan_cuda -> scar_train scar_lean_cuda`, `WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR}`).
+   - **Regra CMake para Testes `system()` (`PAIR-R2-01`):** Sempre que um novo gate de teste em `native/tests/` invocar um executável CLI/tool via `system()`, adicionar imediatamente esse alvo em `add_dependencies(<test_target> ...)` em `native/CMakeLists.txt` para não quebrar builds incrementais por alvo (`cmake --build ... --target <test>`).
+   - Todos os builds (`Makefile`, `CMakeLists.txt`, `Makefile.physics` isolado em `build_physics*/` com AOT `scar.metallib`, e `verify_native_gates.sh`) aplicam `-ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Werror` inclusive em `.mm`.
+
+2. **Higiene de Testes, Metal CI Guard & Diagnóstico macOS Headless:**
+   - Todo arquivo temporário em testes e tools (incluindo `scar_physics_bench.c:run_2d_field_benchmark` e `gather-bench`) DEVE incluir `(unsigned long)getpid()`, e todo teste que invoca treino/auto-grow DEVE chamar `unlink()` também sobre `<stem>.best.sfield.scar` e `<stem>.best.uscar`.
+   - `test_scar_scientific_adversarial.c` (`main()`), `test_metal_phase1.mm` e `scar_lean_main.c:cmd_bench` só podem pular Metal quando `!scar_metal_is_available() && getenv("GITHUB_ACTIONS") != NULL && getenv("SCAR_REQUIRE_METAL") == NULL` (localmente sem GPU Metal falham fechados).
+   - **Regra macOS Headless:** Jamais anexe `lldb` a binários `ASan` em shell não-interativo no macOS (`debugserver` trava em prompt TCC). Use um micro-harness C linkado a `libscar_codec.dylib` (`< 1s`) ou rode `zsh .../verify_native_gates.sh`.
+
+3. **Clean-Clone CI, Git LFS, `cuda_stub` & Colab Hygiene (`M7-3`, `V701-HYG-01`):**
+   - `.github/workflows/native_ci.yml` usa `macos-15` + `ubuntu-latest`, `lfs: false`, `shell: zsh -euo pipefail {0}`, *smoke-build* CMake **fail-closed** em ambos os SOs e allowlists estritas de `otool -L` (`8` binários macOS) e `ldd` (`6` binários Linux, checando `'not found'`).
+   - Testes sobre cristais Git LFS (`Gate 10d`, `Gate 17D`) pulam **apenas** quando os primeiros 42 bytes forem exatamente `"version https://git-lfs.github.com/spec/v1"`; `T12`/`T15-5` e `verify_native_gates.sh` exigem `SCAR_REQUIRE_PHYSICS_CORPUS=1` (setado por `Makefile.physics`) para falhar sem o corpus local de 16 arquivos SHA-256.
+   - `verify_native_gates.sh` e `Makefile` checam `nvidia-smi -L >/dev/null 2>&1` antes de executar `./build/test_titan_cuda` em hosts com `nvcc` sem GPU ativa.
+   - `resources/cuda_stub/cuda_runtime.h` envolve sobrecargas `__device__` de `std::isfinite`/`std::isnan` em `#if !defined(__GLIBCXX__) && (__cplusplus < 202302L)` (compatibilidade GNU `libstdc++` Ubuntu `clang-18`); testes C11 sob GCC `-Werror` (`_FORTIFY_SOURCE`) incluem `<sys/wait.h>`, checam `__wur` (`fopen`/`fwrite`) e evitam truncamento de `snprintf`.
+   - Em `run_colab_cuda_job.py` e `Scar_Lean_Train_Colab_80GB.ipynb`: abrir logs/subprocessos com `encoding="utf-8", errors="replace"`, limpar `.uscar`/`.best.uscar`/`probe.best.sfield.scar` antes de novo treino, inspecionar/baixar artefatos `.best.*`, rodar suítes com `cwd = native/` e passar dimensões tratáveis ao `scar_lean_cuda bench` (`--d-model 128 --batch 2 --seq-len 128 --steps 4`).

@@ -768,13 +768,7 @@ int uscar_v2_create_file(
     hdr.hdr_crc32 = scar_crc32_compute(&hdr, offsetof(UScarHeaderV2, hdr_crc32), 0u);
     memcpy(img, &hdr, sizeof(hdr));
 
-    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    if (fd < 0) {
-        free(img);
-        return -1;
-    }
-    int rc = scar_write_all_fd(fd, img, total_bytes);
-    close(fd);
+    int rc = scar_write_buffer_atomic(path, img, total_bytes);
     free(img);
     return rc;
 }

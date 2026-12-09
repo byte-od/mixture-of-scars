@@ -204,121 +204,156 @@ void scar_mmap_close(ScarMmapView* view) {
 
 static int scar_canonicalize_path(const char* path, char* out, size_t out_cap) {
     if (path == NULL || path[0] == '\0' || out == NULL || out_cap < 2u) return -1;
-    size_t cur_len = strlen(path);
-    if (cur_len >= PATH_MAX) return -1;
-    char cur[PATH_MAX];
-    memcpy(cur, path, cur_len + 1u);
+    size_t plen = strlen(path);
+    if (plen >= PATH_MAX) return -1;
 
-    for (int hop = 0; hop < 40; ++hop) {
-        char resolved[PATH_MAX];
-        if (realpath(cur, resolved) != NULL) {
-            size_t n = strlen(resolved);
-            if (n >= out_cap) return -1;
-            memcpy(out, resolved, n + 1u);
-            return 0;
+    char res[PATH_MAX];
+    char rem[PATH_MAX];
+    size_t res_len = 0u;
+    size_t rem_len = 0u;
+    if (path[0] == '/') {
+        res[0] = '/';
+        res[1] = '\0';
+        res_len = 1u;
+        memcpy(rem, path + 1, plen); /* includes NUL */
+        rem_len = plen - 1u;
+    } else {
+        if (realpath(".", res) == NULL) return -1;
+        res_len = strlen(res);
+        if (res_len == 0u || res_len >= PATH_MAX) return -1;
+        memcpy(rem, path, plen + 1u);
+        rem_len = plen;
+    }
+
+    int hops = 0;
+    size_t missing_depth = 0u;
+    int res_is_non_dir = 0;
+    size_t rem_pos = 0u;
+
+    while (rem_pos < rem_len) {
+        int saw_slash = 0;
+        while (rem_pos < rem_len && rem[rem_pos] == '/') {
+            saw_slash = 1;
+            ++rem_pos;
+        }
+        if (rem_pos >= rem_len) {
+            if (saw_slash && res_is_non_dir) return -1;
+            break;
+        }
+        size_t comp_start = rem_pos;
+        while (rem_pos < rem_len && rem[rem_pos] != '/') {
+            ++rem_pos;
+        }
+        size_t comp_len = rem_pos - comp_start;
+        const char* comp = rem + comp_start;
+
+        if (comp_len == 1u && comp[0] == '.') {
+            if (res_is_non_dir) return -1;
+            continue;
+        }
+        if (comp_len == 2u && comp[0] == '.' && comp[1] == '.') {
+            if (res_is_non_dir) return -1;
+            if (missing_depth > 0u) {
+                --missing_depth;
+            }
+            if (res_len > 1u) {
+                size_t slash_pos = res_len - 1u;
+                while (slash_pos > 0u && res[slash_pos] != '/') {
+                    --slash_pos;
+                }
+                res_len = (slash_pos == 0u) ? 1u : slash_pos;
+                res[res_len] = '\0';
+            }
+            continue;
         }
 
-        size_t plen = strlen(cur);
-        if (plen >= sizeof(resolved)) return -1;
-        char copy[PATH_MAX];
-        memcpy(copy, cur, plen + 1u);
-        while (plen > 1u && copy[plen - 1u] == '/') {
-            copy[--plen] = '\0';
+        if (res_is_non_dir) return -1;
+
+        size_t prev_res_len = res_len;
+        size_t need_slash = (res_len > 1u) ? 1u : 0u;
+        if (res_len + need_slash + comp_len >= PATH_MAX) return -1;
+        if (need_slash) res[res_len++] = '/';
+        memcpy(res + res_len, comp, comp_len);
+        res_len += comp_len;
+        res[res_len] = '\0';
+
+        if (missing_depth > 0u) {
+            ++missing_depth;
+            continue;
         }
 
-        char* slash = strrchr(copy, '/');
-        const char* parent = NULL;
-        const char* base   = NULL;
-        if (slash == NULL) {
-            parent = ".";
-            base   = copy;
-        } else if (slash == copy) {
-            parent = "/";
-            base   = copy + 1;
-        } else {
-            *slash = '\0';
-            parent = copy;
-            base   = slash + 1;
-        }
-
-        if (base[0] == '\0') {
-            if (realpath(parent, resolved) != NULL) {
-                size_t n = strlen(resolved);
-                if (n >= out_cap) return -1;
-                memcpy(out, resolved, n + 1u);
-                return 0;
+        struct stat lst;
+        if (lstat(res, &lst) != 0) {
+            if (errno == ENOENT) {
+                missing_depth = 1u;
+                continue;
             }
             return -1;
         }
 
-        char parent_res[PATH_MAX];
-        if (realpath(parent, parent_res) != NULL) {
-            char candidate[PATH_MAX];
-            int n = (strcmp(parent_res, "/") == 0)
-                ? snprintf(candidate, sizeof(candidate), "/%s", base)
-                : snprintf(candidate, sizeof(candidate), "%s/%s", parent_res, base);
-            if (n <= 0 || (size_t)n >= sizeof(candidate)) return -1;
+        if (S_ISLNK(lst.st_mode)) {
+            if (++hops > 128) return -1;
+            char link_buf[PATH_MAX];
+            ssize_t rl = readlink(res, link_buf, sizeof(link_buf) - 1u);
+            if (rl <= 0 || (size_t)rl >= sizeof(link_buf)) return -1;
+            size_t l_len = (size_t)rl;
+            link_buf[l_len] = '\0';
 
-            struct stat lst;
-            if (lstat(candidate, &lst) == 0 && S_ISLNK(lst.st_mode)) {
-                char link_buf[PATH_MAX];
-                ssize_t rl = readlink(candidate, link_buf, sizeof(link_buf) - 1u);
-                if (rl <= 0 || (size_t)rl >= sizeof(link_buf)) return -1;
-                link_buf[rl] = '\0';
-                if (link_buf[0] == '/') {
-                    memcpy(cur, link_buf, (size_t)rl + 1u);
-                } else {
-                    int jn = (strcmp(parent_res, "/") == 0)
-                        ? snprintf(cur, sizeof(cur), "/%s", link_buf)
-                        : snprintf(cur, sizeof(cur), "%s/%s", parent_res, link_buf);
-                    if (jn <= 0 || (size_t)jn >= sizeof(cur)) return -1;
+            int had_tail_slash = (rem_pos < rem_len && rem[rem_pos] == '/');
+            while (rem_pos < rem_len && rem[rem_pos] == '/') {
+                ++rem_pos;
+            }
+            size_t tail_len = rem_len - rem_pos;
+
+            char next_rem[PATH_MAX];
+            size_t next_len = 0u;
+            const char* l_src = link_buf;
+            if (link_buf[0] == '/') {
+                res[0] = '/';
+                res[1] = '\0';
+                res_len = 1u;
+                missing_depth = 0u;
+                res_is_non_dir = 0;
+                while (*l_src == '/') {
+                    ++l_src;
+                    --l_len;
                 }
-                continue;
+            } else {
+                res_len = prev_res_len;
+                res[res_len] = '\0';
             }
-
-            if ((size_t)n >= out_cap) return -1;
-            memcpy(out, candidate, (size_t)n + 1u);
-            return 0;
-        }
-
-        /* Restore split slash before fallback lexical normalization when parent dir does not yet exist */
-        if (slash != NULL && slash != copy) {
-            *slash = '/';
-        }
-        char norm[PATH_MAX];
-        size_t wi = 0u;
-        size_t ri = 0u;
-        if (copy[0] != '/') {
-            char cwd_res[PATH_MAX];
-            if (realpath(".", cwd_res) != NULL) {
-                size_t clen = strlen(cwd_res);
-                if (clen + 2u < sizeof(norm)) {
-                    memcpy(norm, cwd_res, clen);
-                    wi = clen;
-                    if (wi > 0u && norm[wi - 1u] != '/') norm[wi++] = '/';
+            if (l_len >= sizeof(next_rem)) return -1;
+            if (l_len > 0u) {
+                memcpy(next_rem, l_src, l_len);
+                next_len = l_len;
+            }
+            if (tail_len > 0u) {
+                if (next_len > 0u && next_rem[next_len - 1u] != '/') {
+                    if (next_len + 1u >= sizeof(next_rem)) return -1;
+                    next_rem[next_len++] = '/';
                 }
+                if (next_len + tail_len >= sizeof(next_rem)) return -1;
+                memcpy(next_rem + next_len, rem + rem_pos, tail_len);
+                next_len += tail_len;
+            } else if (had_tail_slash && next_len > 0u && next_rem[next_len - 1u] != '/') {
+                if (next_len + 1u >= sizeof(next_rem)) return -1;
+                next_rem[next_len++] = '/';
             }
+            next_rem[next_len] = '\0';
+            memcpy(rem, next_rem, next_len + 1u);
+            rem_len = next_len;
+            rem_pos = 0u;
+            continue;
         }
-        while (ri < plen) {
-            if (copy[ri] == '/' && wi > 0u && norm[wi - 1u] == '/') {
-                ++ri;
-                continue;
-            }
-            if ((ri == 0u || copy[ri - 1u] == '/') &&
-                copy[ri] == '.' && (ri + 1u < plen) && copy[ri + 1u] == '/') {
-                ri += 2u;
-                continue;
-            }
-            if (wi + 1u >= sizeof(norm)) return -1;
-            norm[wi++] = copy[ri++];
+
+        if (!S_ISDIR(lst.st_mode)) {
+            res_is_non_dir = 1;
         }
-        if (wi == 0u) norm[wi++] = '.';
-        norm[wi] = '\0';
-        if (wi >= out_cap) return -1;
-        memcpy(out, norm, wi + 1u);
-        return 0;
     }
-    return -1;
+
+    if (res_len >= out_cap) return -1;
+    memcpy(out, res, res_len + 1u);
+    return 0;
 }
 
 int scar_paths_may_alias(const char* a, const char* b) {
@@ -340,7 +375,7 @@ int scar_paths_may_alias(const char* a, const char* b) {
 
     char ca[PATH_MAX];
     char cb[PATH_MAX];
-    /* Fail closed (1) if either non-empty path is unresolvable (e.g. symlink loop >40 hops or PATH_MAX overflow) */
+    /* Fail closed (1) if either non-empty path is unresolvable (e.g. symlink loop, ENOTDIR, or PATH_MAX overflow) */
     if (scar_canonicalize_path(a, ca, sizeof(ca)) != 0 ||
         scar_canonicalize_path(b, cb, sizeof(cb)) != 0) {
         return 1;
@@ -351,62 +386,131 @@ int scar_paths_may_alias(const char* a, const char* b) {
     return 0;
 }
 
-int scar_copy_file_atomic(const char* src_path, const char* dst_path) {
-    if (src_path == NULL || dst_path == NULL || src_path[0] == '\0' || dst_path[0] == '\0') return -1;
-    if (scar_paths_may_alias(src_path, dst_path)) return -1;
+int scar_open_unique_tmp_fd(const char* dst_path, char* out_tmp_path, size_t tmp_cap) {
+    if (dst_path == NULL || dst_path[0] == '\0' || out_tmp_path == NULL || tmp_cap < 32u) {
+        return -1;
+    }
+    static uint64_t s_tmp_seq = 0ULL;
+    uint64_t pid_u = (uint64_t)(unsigned long)getpid();
+    for (uint32_t attempt = 0u; attempt < 32u; ++attempt) {
+        uint64_t seq = __atomic_fetch_add(&s_tmp_seq, 1ULL, __ATOMIC_RELAXED) + 1ULL;
+        uint64_t tag = scar_splitmix64(
+            (pid_u << 32) ^ seq ^ ((uint64_t)attempt * 0x517CC1B727220A95ULL)
+        );
+        int n = snprintf(
+            out_tmp_path,
+            tmp_cap,
+            "%s.tmp.%lu.%016llx",
+            dst_path,
+            (unsigned long)pid_u,
+            (unsigned long long)tag
+        );
+        if (n <= 0 || (size_t)n >= tmp_cap) {
+            return -1;
+        }
+        int fd = open(out_tmp_path, O_CREAT | O_EXCL | O_WRONLY | O_NOFOLLOW, 0644);
+        if (fd >= 0) {
+            return fd;
+        }
+        if (errno != EEXIST) {
+            return -1;
+        }
+    }
+    return -1;
+}
 
-    static uint32_t s_copy_seq = 0u;
-    uint32_t seq = __atomic_fetch_add(&s_copy_seq, 1u, __ATOMIC_RELAXED) + 1u;
+int scar_write_buffer_atomic(const char* dst_path, const void* data, size_t byte_len) {
+    if (dst_path == NULL || dst_path[0] == '\0') return -1;
+    if (data == NULL && byte_len > 0u) return -1;
     size_t dlen = strlen(dst_path);
     if (dlen > SIZE_MAX - 64u) return -1;
     size_t tmp_cap = dlen + 64u;
     char* tmp_path = (char*)malloc(tmp_cap);
     if (tmp_path == NULL) return -1;
-    int n = snprintf(tmp_path, tmp_cap, "%s.tmp.%lu.%u", dst_path, (unsigned long)getpid(), seq);
-    if (n <= 0 || (size_t)n >= tmp_cap) {
+
+    int fd = scar_open_unique_tmp_fd(dst_path, tmp_path, tmp_cap);
+    if (fd < 0) {
+        free(tmp_path);
+        return -1;
+    }
+    int rc = 0;
+    if (byte_len > 0u && scar_write_all_fd(fd, data, byte_len) != 0) {
+        rc = -1;
+    }
+    if (rc == 0 && fsync(fd) != 0) {
+        rc = -1;
+    }
+    if (close(fd) != 0) {
+        rc = -1;
+    }
+    if (rc != 0) {
+        unlink(tmp_path);
+        free(tmp_path);
+        return -1;
+    }
+    if (rename(tmp_path, dst_path) != 0) {
+        unlink(tmp_path);
+        free(tmp_path);
+        return -1;
+    }
+    free(tmp_path);
+    return 0;
+}
+
+int scar_copy_file_atomic(const char* src_path, const char* dst_path) {
+    if (src_path == NULL || dst_path == NULL || src_path[0] == '\0' || dst_path[0] == '\0') return -1;
+    if (scar_paths_may_alias(src_path, dst_path)) return -1;
+
+    size_t dlen = strlen(dst_path);
+    if (dlen > SIZE_MAX - 64u) return -1;
+    size_t tmp_cap = dlen + 64u;
+    char* tmp_path = (char*)malloc(tmp_cap);
+    if (tmp_path == NULL) return -1;
+
+    int fd_in = open(src_path, O_RDONLY);
+    if (fd_in < 0) {
+        free(tmp_path);
+        return -1;
+    }
+    struct stat st_in;
+    if (fstat(fd_in, &st_in) != 0 || !S_ISREG(st_in.st_mode)) {
+        close(fd_in);
         free(tmp_path);
         return -1;
     }
 
-    FILE* fin = fopen(src_path, "rb");
-    if (fin == NULL) {
-        free(tmp_path);
-        return -1;
-    }
-    FILE* fout = fopen(tmp_path, "wb");
-    if (fout == NULL) {
-        fclose(fin);
+    int fd_out = scar_open_unique_tmp_fd(dst_path, tmp_path, tmp_cap);
+    if (fd_out < 0) {
+        close(fd_in);
         free(tmp_path);
         return -1;
     }
     uint8_t* buf = (uint8_t*)malloc(65536u);
     if (buf == NULL) {
-        fclose(fout);
-        fclose(fin);
+        close(fd_out);
+        close(fd_in);
         unlink(tmp_path);
         free(tmp_path);
         return -1;
     }
     int rc = 0;
     for (;;) {
-        size_t nr = fread(buf, 1u, 65536u, fin);
-        if (nr > 0u && fwrite(buf, 1u, nr, fout) != nr) {
+        ssize_t nr = read(fd_in, buf, 65536u);
+        if (nr < 0) {
+            if (errno == EINTR) continue;
             rc = -1;
             break;
         }
-        if (nr < 65536u) {
-            if (ferror(fin)) rc = -1;
+        if (nr == 0) break;
+        if (scar_write_all_fd(fd_out, buf, (size_t)nr) != 0) {
+            rc = -1;
             break;
         }
     }
     free(buf);
-    if (rc == 0 && fflush(fout) != 0) rc = -1;
-    if (rc == 0) {
-        int fd = fileno(fout);
-        if (fd >= 0 && fsync(fd) != 0) rc = -1;
-    }
-    if (fclose(fout) != 0) rc = -1;
-    fclose(fin);
+    if (rc == 0 && fsync(fd_out) != 0) rc = -1;
+    if (close(fd_out) != 0) rc = -1;
+    close(fd_in);
     if (rc != 0) {
         unlink(tmp_path);
         free(tmp_path);
@@ -808,8 +912,9 @@ size_t scar_v6_encode_f32_with_arena(
             uint32_t orig_bits = 0u;
             memcpy(&orig_bits, &src[base_idx + i], sizeof(uint32_t));
             if ((nm >> i) & 1ULL) {
-                /* V701-ADV-02: Preserve non-canonical -NaN / qNaN / sNaN payload bits in 0-ULP lossless mode */
-                if (max_rel_err <= 0.0f && orig_bits != 0x7FC00000u) {
+                /* V701-ADV-02 & R2-MATH-02: Preserve non-canonical -NaN / qNaN / sNaN payload bits
+                 * consistently across 0-ULP lossless (max_rel_err == 0) and strict lossy (< 1.0) modes. */
+                if (max_rel_err < 1.0f && orig_bits != 0x7FC00000u) {
                     spikes_tmp[num_spikes].idx = (uint32_t)(base_idx + i);
                     spikes_tmp[num_spikes].exact_bits = orig_bits;
                     ++num_spikes;
@@ -841,7 +946,7 @@ size_t scar_v6_encode_f32_with_arena(
                 }
             } else {
                 double err = fabs((double)rec_val - (double)orig);
-                double ref = (amax > 0.0f) ? (double)amax : 1.0;
+                double ref = (amax > 0.0f) ? (double)amax : 1.40129846432481707e-45;
                 if (err > (double)max_rel_err * ref) {
                     need_spike = 1;
                 }
@@ -998,6 +1103,7 @@ size_t scar_v6_2d_scratch_bytes(uint32_t rows, uint32_t cols, uint32_t max_scar_
         scar_v6_add_slab64(&total, (size_t)cols * sizeof(float))     != 0 || /* col_mq */
         scar_v6_add_slab64(&total, (size_t)rows * sizeof(uint16_t))  != 0 || /* row_f16 */
         scar_v6_add_slab64(&total, (size_t)rows * sizeof(int16_t))   != 0 || /* row_exp2 */
+        scar_v6_add_slab64(&total, (size_t)rows * sizeof(float))     != 0 || /* row_amax */
         scar_v6_add_slab64(&total, (size_t)rows * sizeof(float))     != 0 || /* row_mq */
         scar_v6_add_slab64(&total, (size_t)cols * sizeof(float))     != 0 || /* scar_row */
         scar_v6_add_slab64(&total, numel * sizeof(float))            != 0 || /* residual_eq */
@@ -1082,6 +1188,7 @@ size_t scar_v6_encode_2d_f32_with_arena(
     float*    col_mq      = (float*)scar_scratch_arena_alloc64(work_arena, (size_t)cols * sizeof(float));
     uint16_t* row_f16     = (uint16_t*)scar_scratch_arena_alloc64(work_arena, (size_t)rows * sizeof(uint16_t));
     int16_t*  row_exp2    = (int16_t*)scar_scratch_arena_alloc64(work_arena, (size_t)rows * sizeof(int16_t));
+    float*    row_amax    = (float*)scar_scratch_arena_alloc64(work_arena, (size_t)rows * sizeof(float));
     float*    row_mq      = (float*)scar_scratch_arena_alloc64(work_arena, (size_t)rows * sizeof(float));
     float*    scar_row    = (float*)scar_scratch_arena_alloc64(work_arena, (size_t)cols * sizeof(float));
     float*    residual_eq = (float*)scar_scratch_arena_alloc64(work_arena, numel * sizeof(float));
@@ -1090,7 +1197,7 @@ size_t scar_v6_encode_2d_f32_with_arena(
     float*    gamma_ranks = (max_scar_rank > 0u) ? (float*)scar_scratch_arena_alloc64(work_arena, (size_t)max_scar_rank * sizeof(float)) : NULL;
     ScarSpikeExactV6* spikes_tmp = (ScarSpikeExactV6*)scar_scratch_arena_alloc64(work_arena, numel * sizeof(ScarSpikeExactV6));
 
-    if (!col_f16 || !col_exp2 || !col_amax || !col_mq || !row_f16 || !row_exp2 || !row_mq ||
+    if (!col_f16 || !col_exp2 || !col_amax || !col_mq || !row_f16 || !row_exp2 || !row_amax || !row_mq ||
         !scar_row || !residual_eq || !spikes_tmp ||
         (max_scar_rank > 0u && (!ta_tmp || !tb_tmp || !gamma_ranks))) {
         scar_scratch_arena_release(work_arena, arena_mark);
@@ -1125,13 +1232,22 @@ size_t scar_v6_encode_2d_f32_with_arena(
 
     int any_nan = 0;
     int any_neg_zero = 0;
-    for (size_t i = 0u; i < numel; ++i) {
-        uint32_t sb = scar_f32_to_bits(src[i]);
-        if ((sb & 0x7FFFFFFFu) > 0x7F800000u) {
-            any_nan = 1;
-        } else if (sb == 0x80000000u) {
-            any_neg_zero = 1;
+    for (uint32_t r = 0u; r < rows; ++r) {
+        float rm = 0.0f;
+        const float* srow = src + (size_t)r * (size_t)cols;
+        for (uint32_t c = 0u; c < cols; ++c) {
+            uint32_t sb = scar_f32_to_bits(srow[c]);
+            uint32_t mag = sb & 0x7FFFFFFFu;
+            if (mag > 0x7F800000u) {
+                any_nan = 1;
+            } else if (sb == 0x80000000u) {
+                any_neg_zero = 1;
+            } else if (mag < 0x7F800000u) {
+                float av = scar_bits_to_f32(mag);
+                if (av > rm) rm = av;
+            }
         }
+        row_amax[r] = rm;
     }
 
     size_t col_deq_raw   = (size_t)cols * 4u;
@@ -1286,8 +1402,9 @@ size_t scar_v6_encode_2d_f32_with_arena(
             uint32_t orig_bits = 0u;
             memcpy(&orig_bits, &src[flat_idx], sizeof(uint32_t));
             if ((nm >> i) & 1ULL) {
-                /* V701-ADV-02: Preserve non-canonical -NaN / qNaN / sNaN payload bits in 0-ULP lossless mode */
-                if (max_rel_err <= 0.0f && orig_bits != 0x7FC00000u) {
+                /* V701-ADV-02 & R2-MATH-02: Preserve non-canonical -NaN / qNaN / sNaN payload bits
+                 * consistently across 0-ULP lossless (max_rel_err == 0) and strict lossy (< 1.0) modes. */
+                if (max_rel_err < 1.0f && orig_bits != 0x7FC00000u) {
                     spikes_tmp[num_spikes].idx = (uint32_t)flat_idx;
                     spikes_tmp[num_spikes].exact_bits = orig_bits;
                     ++num_spikes;
@@ -1320,10 +1437,14 @@ size_t scar_v6_encode_2d_f32_with_arena(
                 double err = fabs((double)rec_val - (double)orig);
                 double abs_orig = fabs((double)orig);
                 double col_cap = (col_amax[col] > 0.0f) ? (double)col_amax[col] : 0.0;
+                double row_cap = (row_amax[row] > 0.0f) ? (double)row_amax[row] : 0.0;
+                double axis_cap = (row_cap > 0.0 && col_cap > 0.0)
+                    ? ((row_cap < col_cap) ? row_cap : col_cap)
+                    : ((col_cap > 0.0) ? col_cap : row_cap);
                 double local_ref = ldexp((double)row_mq[row] * (double)col_mq[col],
                                          (int)row_exp2[row] + (int)col_exp2[col]);
                 double elem_ref = scar_bilateral_rel_elem_ref_f64(
-                    abs_orig, local_ref, col_cap, (double)max_rel_err
+                    abs_orig, local_ref, axis_cap, (double)max_rel_err
                 );
                 if (err > (double)max_rel_err * elem_ref) {
                     need_spike = 1;
@@ -2090,13 +2211,7 @@ int scar_v6_write_file(const char* path, const float* src, size_t numel, int cod
         free(buf);
         return -1;
     }
-    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    if (fd < 0) {
-        free(buf);
-        return -1;
-    }
-    int rc = scar_write_all_fd(fd, buf, len);
-    close(fd);
+    int rc = scar_write_buffer_atomic(path, buf, len);
     free(buf);
     return rc;
 }
@@ -2120,13 +2235,7 @@ int scar_v6_write_2d_file(
         free(buf);
         return -1;
     }
-    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    if (fd < 0) {
-        free(buf);
-        return -1;
-    }
-    int rc = scar_write_all_fd(fd, buf, len);
-    close(fd);
+    int rc = scar_write_buffer_atomic(path, buf, len);
     free(buf);
     return rc;
 }
@@ -2259,13 +2368,7 @@ int scar_stel_create_file(
     hdr.hdr_crc32 = scar_crc32_compute(&hdr, offsetof(ScarTelemetryHeaderV1, hdr_crc32), 0u);
     memcpy(img, &hdr, sizeof(hdr));
 
-    int fd = open(path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    if (fd < 0) {
-        free(img);
-        return -1;
-    }
-    int rc = scar_write_all_fd(fd, img, total_bytes);
-    close(fd);
+    int rc = scar_write_buffer_atomic(path, img, total_bytes);
     free(img);
     return rc;
 }
@@ -3238,13 +3341,7 @@ int scar_build_crystal_model_v9(
     if (scar_build_crystal_model_v9_to_alloc(cfg_in, seed_utf8, seed_len, &img, &total_bytes) != 0 || img == NULL) {
         return -1;
     }
-    int fd = open(out_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    if (fd < 0) {
-        free(img);
-        return -1;
-    }
-    int rc = scar_write_all_fd(fd, img, total_bytes);
-    close(fd);
+    int rc = scar_write_buffer_atomic(out_path, img, total_bytes);
     free(img);
     return rc;
 }
@@ -3677,7 +3774,7 @@ static int scar_expand_or_promote_v9_internal(
     int promote_to_titan,
     int enable_3d_override
 ) {
-    if (in_path == NULL || out_path == NULL) return -1;
+    if (in_path == NULL || out_path == NULL || scar_paths_may_alias(in_path, out_path)) return -1;
 
     ScarMmapView mv;
     if (scar_mmap_open(in_path, 0, &mv) != 0) {
@@ -4623,13 +4720,7 @@ static int scar_expand_or_promote_v9_internal(
     free(bld.descs);
     scar_mmap_close(&mv);
 
-    int fd = open(out_path, O_CREAT | O_TRUNC | O_WRONLY, 0644);
-    if (fd < 0) {
-        free(d_base);
-        return -1;
-    }
-    int rc = scar_write_all_fd(fd, d_base, total_bytes);
-    close(fd);
+    int rc = scar_write_buffer_atomic(out_path, d_base, total_bytes);
     free(d_base);
     return rc;
 }
@@ -4693,7 +4784,7 @@ void scar_auto_grow_default_config(ScarAutoGrowConfig* cfg, uint32_t d_model_ini
     uint32_t d_clamped = (d_model_init > 65472u) ? 65472u : d_model_init;
     uint32_t d0 = (d_clamped >= 64u) ? ((d_clamped + 63u) & ~63u) : 256u;
     if (d0 > 65472u) d0 = 65472u;
-    uint32_t steps = (total_steps >= 4u) ? total_steps : 100u;
+    uint32_t steps = (total_steps >= 2u) ? total_steps : 100u;
     uint32_t d1 = (d0 <= 32736u) ? (2u * d0) : 65472u;
 
     cfg->d_model_init        = d0;
@@ -4724,9 +4815,14 @@ void scar_auto_grow_default_config(ScarAutoGrowConfig* cfg, uint32_t d_model_ini
     cfg->cosine_lr            = 0u;
     cfg->lr_min_scale         = 0.10f;
     uint32_t three_q_steps = (uint32_t)(((uint64_t)steps * 3ULL) / 4ULL);
-    cfg->min_lean_steps       = (steps / 4u >= 4u) ? (steps / 4u) : 2u;
-    cfg->max_lean_steps       = (three_q_steps > cfg->min_lean_steps) ? three_q_steps : cfg->min_lean_steps;
-    cfg->check_every          = (steps >= 40u) ? 10u : ((steps >= 10u) ? 2u : 1u);
+    uint32_t min_s1 = (steps >= 16u) ? (steps / 4u) : ((steps >= 4u) ? 2u : 1u);
+    if (min_s1 >= steps) min_s1 = (steps > 1u) ? (steps - 1u) : 1u;
+    uint32_t max_s1 = (three_q_steps > min_s1) ? three_q_steps : min_s1;
+    if (max_s1 >= steps) max_s1 = (steps > 1u) ? (steps - 1u) : 1u;
+    if (min_s1 > max_s1) min_s1 = max_s1;
+    cfg->min_lean_steps       = min_s1;
+    cfg->max_lean_steps       = max_s1;
+    cfg->check_every          = (steps >= 100u) ? (steps / 10u) : 10u;
     cfg->voronoi_stall_thresh = 0.0025f;
     cfg->min_live_grad_norm   = 1e-3f;
     cfg->plateau_rel_tol      = 0.010f;

@@ -3899,9 +3899,463 @@ static int test_t17_m72_hardening(void) {
                   "T17(xii) V701-ADV-02 SC2DSCAR v2 exact_lossless preserved -NaN/qNaN/sNaN bit-exact");
             free(bufn); free(mn); free(rn);
         }
+
+        /* T17(xiii): R2-ADV-01, R2-ADV-02, R2-MATH-02 Scientific Codec Hardening Regressions */
+        {
+            /* 1) R2-ADV-02: Fail-closed NaN / +-Inf / < 0 tolerances across SC2DSCAR v2, SCARNDv1 & SZR6 v2 (incl. numel <= 32) */
+            float m_big[8 * 64], m_tiny[4 * 4];
+            for (size_t i = 0u; i < 8u * 64u; ++i) m_big[i] = 1.0f;
+            for (size_t i = 0u; i < 16u; ++i) m_tiny[i] = 1.0f;
+            uint8_t out_dummy[16384];
+            const float kBadRel[5] = { (float)NAN, -(float)NAN, (float)INFINITY, -(float)INFINITY, -0.05f };
+            const double kBadAbs[4] = { (double)NAN, (double)INFINITY, -(double)INFINITY, -1.0e-9 };
+            const uint64_t sh_nd[3] = { 4ULL, 4ULL, 32ULL };
+            const uint64_t sh_big[2] = { 8ULL, 64ULL };
+            const uint64_t sh_tiny[2] = { 4ULL, 4ULL };
+            ScarStrideView sv_big, sv_tiny;
+            CHECK(scar_stride_view_init_contiguous(&sv_big, m_big, sh_big, 2u, SCAR_ZARR_DTYPE_F32, 0) == 0 &&
+                  scar_stride_view_init_contiguous(&sv_tiny, m_tiny, sh_tiny, 2u, SCAR_ZARR_DTYPE_F32, 0) == 0,
+                  "T17(xiii) stride view init");
+
+            for (int bi = 0; bi < 5; ++bi) {
+                ScarSci2DConfig c2;
+                scar_sci2d_default_config(&c2, SCAR_SCI2D_CODEC_GOSSET_E8);
+                c2.max_rel_err = kBadRel[bi];
+                CHECK(scar_sci2d_max_encoded_bytes(8u, 64u, &c2) == 0u &&
+                      scar_sci2d_encode_to_buf(m_big, 8u, 64u, &c2, NULL, out_dummy, sizeof(out_dummy)) == 0u &&
+                      scar_sci2d_encode_to_buf(m_tiny, 4u, 4u, &c2, NULL, out_dummy, sizeof(out_dummy)) == 0u,
+                      "T17(xiii) R2-ADV-02 SC2DSCAR v2 rejected bad max_rel_err");
+                ScarNDConfig cnd;
+                scar_nd_default_config(&cnd, 4u, SCAR_SCI2D_CODEC_GOSSET_E8);
+                cnd.spatial_cfg.max_rel_err = kBadRel[bi];
+                CHECK(scar_nd_max_encoded_bytes(sh_nd, 3u, &cnd) == 0u &&
+                      scar_nd_encode_to_buf(m_big, sh_nd, 3u, &cnd, NULL, out_dummy, sizeof(out_dummy)) == 0u,
+                      "T17(xiii) R2-ADV-02 SCARNDv1 rejected bad max_rel_err");
+                CHECK(scar_zarr3_nd_max_encoded_bytes(&sv_big, &c2) == 0u &&
+                      scar_zarr3_nd_encode_strided(&sv_big, &c2, 0, NULL, out_dummy, sizeof(out_dummy)) == 0u &&
+                      scar_zarr3_nd_encode_strided(&sv_tiny, &c2, 0, NULL, out_dummy, sizeof(out_dummy)) == 0u,
+                      "T17(xiii) R2-ADV-02 SZR6 v2 rejected bad max_rel_err (incl. numel<=32)");
+            }
+            for (int bi = 0; bi < 4; ++bi) {
+                ScarSci2DConfig c2;
+                scar_sci2d_default_config(&c2, SCAR_SCI2D_CODEC_D4_VQ4);
+                c2.abs_tolerance = kBadAbs[bi];
+                CHECK(scar_sci2d_max_encoded_bytes(8u, 64u, &c2) == 0u &&
+                      scar_sci2d_encode_to_buf(m_big, 8u, 64u, &c2, NULL, out_dummy, sizeof(out_dummy)) == 0u &&
+                      scar_sci2d_encode_to_buf(m_tiny, 4u, 4u, &c2, NULL, out_dummy, sizeof(out_dummy)) == 0u,
+                      "T17(xiii) R2-ADV-02 SC2DSCAR v2 rejected bad abs_tolerance");
+                ScarNDConfig cnd;
+                scar_nd_default_config(&cnd, 4u, SCAR_SCI2D_CODEC_D4_VQ4);
+                cnd.spatial_cfg.abs_tolerance = kBadAbs[bi];
+                CHECK(scar_nd_max_encoded_bytes(sh_nd, 3u, &cnd) == 0u &&
+                      scar_nd_encode_to_buf(m_big, sh_nd, 3u, &cnd, NULL, out_dummy, sizeof(out_dummy)) == 0u,
+                      "T17(xiii) R2-ADV-02 SCARNDv1 rejected bad abs_tolerance");
+                CHECK(scar_zarr3_nd_max_encoded_bytes(&sv_big, &c2) == 0u &&
+                      scar_zarr3_nd_encode_strided(&sv_big, &c2, 0, NULL, out_dummy, sizeof(out_dummy)) == 0u &&
+                      scar_zarr3_nd_encode_strided(&sv_tiny, &c2, 0, NULL, out_dummy, sizeof(out_dummy)) == 0u,
+                      "T17(xiii) R2-ADV-02 SZR6 v2 rejected bad abs_tolerance (incl. numel<=32)");
+            }
+
+            /* 2) R2-ADV-01: SC2DSCAR v2 monotonicity (0.05 -> 1e-3), preserve_exact_zeros=0 zero-bleed, & SCARNDv1 2e-13 vs 1e20 */
+            {
+                float sb[64], sr[64];
+                sb[0] = 1.0f;
+                for (uint32_t c = 1u; c < 64u; ++c) sb[c] = 2.0e-3f;
+                ScarSci2DConfig ct;
+                scar_sci2d_default_config(&ct, SCAR_SCI2D_CODEC_GOSSET_E8);
+                ct.max_rel_err = 1.0e-3f;
+                size_t capt = scar_sci2d_max_encoded_bytes(1u, 64u, &ct);
+                uint8_t* buft = (uint8_t*)malloc(capt);
+                CHECK(buft != NULL, "T17(xiii) alloc buft");
+                size_t lent = scar_sci2d_encode_to_buf(sb, 1u, 64u, &ct, NULL, buft, capt);
+                CHECK(lent > 0u && scar_sci2d_decode_from_buf(buft, lent, NULL, sr, 64u, NULL, NULL) == 64u,
+                      "T17(xiii) SC2DSCAR v2 1e-3 encode/decode ok");
+                for (uint32_t c = 0u; c < 64u; ++c) {
+                    double rel = fabs((double)sb[c] - (double)sr[c]) / fabs((double)sb[c]);
+                    CHECK(isfinite(sr[c]) && rel <= 1.001e-3,
+                          "T17(xiii) R2-ADV-01 SC2DSCAR v2 1e-3 strictly within 0.1%");
+                }
+                free(buft);
+
+                /* preserve_exact_zeros == 0 must not bleed onto exact 0.0f under max_rel_err < 1.0 */
+                float mz[4 * 64], rz[4 * 64];
+                for (size_t i = 0u; i < 4u * 64u; ++i) mz[i] = ((i % 7u) == 0u) ? 0.0f : 1.0f;
+                ct.preserve_exact_zeros = 0;
+                size_t capz = scar_sci2d_max_encoded_bytes(4u, 64u, &ct);
+                uint8_t* bufz = (uint8_t*)malloc(capz);
+                CHECK(bufz != NULL, "T17(xiii) alloc bufz");
+                size_t lenz = scar_sci2d_encode_to_buf(mz, 4u, 64u, &ct, NULL, bufz, capz);
+                CHECK(lenz > 0u && scar_sci2d_decode_from_buf(bufz, lenz, NULL, rz, 4u * 64u, NULL, NULL) == 4u * 64u,
+                      "T17(xiii) preserve_exact_zeros=0 decode ok");
+                for (size_t i = 0u; i < 4u * 64u; ++i) {
+                    if (mz[i] == 0.0f) {
+                        CHECK(rz[i] == 0.0f, "T17(xiii) R2-ADV-01 zero-bleed with preserve_exact_zeros=0!");
+                    }
+                }
+                free(bufz);
+
+                /* SCARNDv1 [4 x 8 x 64]: 2e-13f in slice 0 alongside 1e20f in slice 3 */
+                const uint64_t sh3[3] = { 4ULL, 8ULL, 64ULL };
+                const size_t n3 = 4u * 8u * 64u;
+                float* v3 = (float*)malloc(n3 * sizeof(float));
+                float* r3 = (float*)malloc(n3 * sizeof(float));
+                CHECK(v3 && r3, "T17(xiii) alloc 3d");
+                for (uint32_t t = 0u; t < 4u; ++t) {
+                    for (uint32_t m = 0u; m < 8u * 64u; ++m) {
+                        v3[(size_t)t * 512u + m] = (t == 3u) ? 1.0e20f : ((m == 0u) ? 1.0e-10f : 2.0e-13f);
+                    }
+                }
+                ScarNDConfig cnd3;
+                scar_nd_default_config(&cnd3, 4u, SCAR_SCI2D_CODEC_GOSSET_E8);
+                cnd3.spatial_cfg.max_rel_err = 0.05f;
+                size_t cap3 = scar_nd_max_encoded_bytes(sh3, 3u, &cnd3);
+                uint8_t* buf3 = (uint8_t*)malloc(cap3);
+                CHECK(buf3 != NULL, "T17(xiii) alloc buf3");
+                size_t len3 = scar_nd_encode_to_buf(v3, sh3, 3u, &cnd3, NULL, buf3, cap3);
+                CHECK(len3 > 0u && scar_nd_decode_from_buf(buf3, len3, NULL, r3, n3, NULL, NULL) == n3,
+                      "T17(xiii) SCARNDv1 2e-13 vs 1e20 decode ok");
+                for (size_t i = 0u; i < n3; ++i) {
+                    double rel = fabs((double)v3[i] - (double)r3[i]) / fabs((double)v3[i]);
+                    CHECK(isfinite(r3[i]) && r3[i] != 0.0f && rel <= 0.05001,
+                          "T17(xiii) R2-ADV-01 SCARNDv1 protected 2e-13f alongside 1e20f within 5%!");
+                }
+                free(buf3); free(v3); free(r3);
+            }
+
+            /* 3) R2-MATH-02: Compressible (non-RAW_BYPASS) lossy (max_rel_err=0.05f) bit-exact sNaN/-NaN/qNaN/-0.0 */
+            {
+                const uint32_t kSpec32[6] = { 0x7F800001u, 0xFFC01234u, 0x7FC05678u, 0x7F800000u, 0xFF800000u, 0x80000000u };
+                const uint32_t RS = 16u, CS = 64u;
+                const size_t NS = (size_t)RS * (size_t)CS;
+                float* ms = (float*)malloc(NS * sizeof(float));
+                float* rs = (float*)malloc(NS * sizeof(float));
+                CHECK(ms && rs, "T17(xiii) alloc lossy specials");
+                for (size_t i = 0u; i < NS; ++i) ms[i] = 2.0f;
+                for (size_t k = 0u; k < 6u; ++k) memcpy(&ms[3u + k * 23u], &kSpec32[k], 4u);
+
+                /* (a) .scar v6 1D (D4 VQ4 lossy 0.15f) & SC2DSCAR v3 (E8 lossy 0.05f) */
+                size_t c1 = scar_v6_encode_f32_with_arena(ms, NS, 0, 0.15f, NULL, 0u, NULL);
+                size_t c3 = scar_v6_max_encoded_2d_bytes(RS, CS, 4u);
+                uint8_t* b1 = (uint8_t*)malloc(c1);
+                uint8_t* b3 = (uint8_t*)malloc(c3);
+                CHECK(b1 && b3, "T17(xiii) alloc v6 lossy");
+                size_t l1 = scar_v6_encode_f32_with_arena(ms, NS, 0, 0.15f, b1, c1, NULL);
+                size_t l3 = scar_v6_encode_2d_f32_to_buf(ms, RS, CS, 1, 4u, 0.05f, b3, c3);
+                ScarContainerHeaderV6 h1, h3;
+                memcpy(&h1, b1, sizeof(h1)); memcpy(&h3, b3, sizeof(h3));
+                CHECK(l1 > 0u && l1 < NS * 4u && (h1.flags & SCAR_V6_FLAG_RAW_BYPASS) == 0u &&
+                      scar_v6_decode_f32_with_arena(b1, l1, rs, NS, NULL) == NS,
+                      "T17(xiii) R2-MATH-02 .scar v6 1D compressed lossy decode");
+                for (size_t k = 0u; k < 6u; ++k) {
+                    uint32_t got = 0u;
+                    memcpy(&got, &rs[3u + k * 23u], 4u);
+                    CHECK(got == kSpec32[k], "T17(xiii) R2-MATH-02 .scar v6 1D lossy preserved special bits");
+                }
+                CHECK(l3 > 0u && l3 < NS * 4u && (h3.flags & SCAR_V6_FLAG_RAW_BYPASS) == 0u &&
+                      scar_v6_decode_f32_with_arena(b3, l3, rs, NS, NULL) == NS,
+                      "T17(xiii) R2-MATH-02 SC2DSCAR v3 compressed lossy decode");
+                for (size_t k = 0u; k < 6u; ++k) {
+                    uint32_t got = 0u;
+                    memcpy(&got, &rs[3u + k * 23u], 4u);
+                    CHECK(got == kSpec32[k], "T17(xiii) R2-MATH-02 SC2DSCAR v3 lossy preserved special bits");
+                }
+                free(b1); free(b3);
+
+                /* (a2) SC2DSCAR v2 compressed lossy bit-exact sNaN/payload/-0.0 (incl. ADV-R3-01 preserve_exact_zeros=0) */
+                {
+                    ScarSci2DConfig c2s;
+                    scar_sci2d_default_config(&c2s, SCAR_SCI2D_CODEC_GOSSET_E8);
+                    c2s.max_rel_err = 0.05f;
+                    size_t cap2s = scar_sci2d_max_encoded_bytes(RS, CS, &c2s);
+                    uint8_t* b2s = (uint8_t*)malloc(cap2s);
+                    CHECK(b2s != NULL, "T17(xiii) alloc b2s");
+                    size_t l2s = scar_sci2d_encode_to_buf(ms, RS, CS, &c2s, NULL, b2s, cap2s);
+                    ScarV6Scar2DHeader h2_sub;
+                    memcpy(&h2_sub, b2s + 64u, sizeof(h2_sub));
+                    CHECK(l2s > 0u && l2s < NS * 4u && (h2_sub.reserved[0] & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) == 0u &&
+                          scar_sci2d_decode_from_buf(b2s, l2s, NULL, rs, NS, NULL, NULL) == NS,
+                          "T17(xiii) R2-MATH-02 SC2DSCAR v2 compressed lossy decode");
+                    for (size_t k = 0u; k < 6u; ++k) {
+                        uint32_t got = 0u;
+                        memcpy(&got, &rs[3u + k * 23u], 4u);
+                        CHECK(got == kSpec32[k], "T17(xiii) R2-MATH-02 SC2DSCAR v2 lossy preserved special bits");
+                    }
+
+                    /* ADV-R3-01: preserve_exact_zeros == 0 must still preserve -0.0f in bounded lossy (rel & abs_tol) */
+                    float m_nz0[16 * 64], r_nz0[16 * 64];
+                    for (uint32_t rr = 0u; rr < RS; ++rr) {
+                        m_nz0[rr * CS] = (rr == 0u) ? -0.0f : 0.0f;
+                        for (uint32_t cc = 1u; cc < CS; ++cc) m_nz0[rr * CS + cc] = 1.0f;
+                    }
+                    c2s.preserve_exact_zeros = 0;
+                    size_t l2_rel = scar_sci2d_encode_to_buf(m_nz0, RS, CS, &c2s, NULL, b2s, cap2s);
+                    memcpy(&h2_sub, b2s + 64u, sizeof(h2_sub));
+                    CHECK(l2_rel > 0u && l2_rel < NS * 4u && (h2_sub.reserved[0] & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) == 0u &&
+                          scar_sci2d_decode_from_buf(b2s, l2_rel, NULL, r_nz0, NS, NULL, NULL) == NS &&
+                          scar_f32_to_bits(r_nz0[0]) == 0x80000000u,
+                          "T17(xiii) ADV-R3-01 SC2DSCAR v2 preserve_exact_zeros=0 rel-lossy preserved -0.0f!");
+                    c2s.max_rel_err = 0.0f;
+                    c2s.abs_tolerance = 1.0e-3;
+                    size_t l2_abs = scar_sci2d_encode_to_buf(m_nz0, RS, CS, &c2s, NULL, b2s, cap2s);
+                    memcpy(&h2_sub, b2s + 64u, sizeof(h2_sub));
+                    CHECK(l2_abs > 0u && l2_abs < NS * 4u && (h2_sub.reserved[0] & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) == 0u &&
+                          scar_sci2d_decode_from_buf(b2s, l2_abs, NULL, r_nz0, NS, NULL, NULL) == NS &&
+                          scar_f32_to_bits(r_nz0[0]) == 0x80000000u,
+                          "T17(xiii) ADV-R3-01 SC2DSCAR v2 preserve_exact_zeros=0 abs-lossy preserved -0.0f!");
+                    free(b2s);
+                }
+
+                /* (b) SCARNDv1 [4 x 4 x 64] full + O(1) strip */
+                const uint64_t shnd[3] = { 4ULL, 4ULL, 64ULL };
+                ScarNDConfig cnds;
+                scar_nd_default_config(&cnds, 4u, SCAR_SCI2D_CODEC_GOSSET_E8);
+                cnds.spatial_cfg.max_rel_err = 0.05f;
+                size_t cnd_cap = scar_nd_max_encoded_bytes(shnd, 3u, &cnds);
+                uint8_t* bnd = (uint8_t*)malloc(cnd_cap);
+                CHECK(bnd != NULL, "T17(xiii) alloc bnd");
+                size_t lnd = scar_nd_encode_to_buf(ms, shnd, 3u, &cnds, NULL, bnd, cnd_cap);
+                ScarContainerHeaderNDv1 hnd;
+                memcpy(&hnd, bnd, sizeof(hnd));
+                CHECK(lnd > 0u && lnd < NS * 4u && (hnd.flags & SCAR_ND_FLAG_RAW_BYPASS) == 0u &&
+                      scar_nd_decode_from_buf(bnd, lnd, NULL, rs, NS, NULL, NULL) == NS,
+                      "T17(xiii) R2-MATH-02 SCARNDv1 compressed lossy decode");
+                ScarNDMmapView ndv;
+                CHECK(scar_nd_bind_view(bnd, lnd, 1, &ndv) == 0, "T17(xiii) SCARNDv1 bind view");
+                for (size_t k = 0u; k < 6u; ++k) {
+                    size_t idx = 3u + k * 23u;
+                    uint32_t got = 0u;
+                    memcpy(&got, &rs[idx], 4u);
+                    CHECK(got == kSpec32[k], "T17(xiii) R2-MATH-02 SCARNDv1 lossy full preserved special bits");
+                    uint32_t t_i = (uint32_t)(idx / 256u);
+                    uint32_t rem = (uint32_t)(idx % 256u);
+                    float strip4[4];
+                    CHECK(scar_nd_decode_voxel_strip_o1(&ndv, rem / 64u, rem % 64u, strip4) == 0, "T17(xiii) strip ok");
+                    uint32_t got_s = 0u;
+                    memcpy(&got_s, &strip4[t_i], 4u);
+                    CHECK(got_s == kSpec32[k], "T17(xiii) R2-MATH-02 SCARNDv1 lossy strip preserved special bits");
+                }
+                free(bnd);
+
+                /* (c) SZR6 v2 lossy F32, C64, F64, C128 */
+                ScarSci2DConfig zc;
+                scar_sci2d_default_config(&zc, SCAR_SCI2D_CODEC_GOSSET_E8);
+                zc.max_rel_err = 0.05f;
+                const uint64_t sh2d[2] = { RS, CS };
+                ScarStrideView sv_f32, dv_f32;
+                CHECK(scar_stride_view_init_contiguous(&sv_f32, ms, sh2d, 2u, SCAR_ZARR_DTYPE_F32, 0) == 0 &&
+                      scar_stride_view_init_contiguous(&dv_f32, rs, sh2d, 2u, SCAR_ZARR_DTYPE_F32, 0) == 0,
+                      "T17(xiii) SZR6 F32 views");
+                size_t czf = scar_zarr3_nd_max_encoded_bytes(&sv_f32, &zc);
+                uint8_t* bzf = (uint8_t*)malloc(czf);
+                CHECK(bzf != NULL, "T17(xiii) alloc bzf");
+                size_t lzf = scar_zarr3_nd_encode_strided(&sv_f32, &zc, 0, NULL, bzf, czf);
+                ScarZarr3NdHeaderV2 hzf;
+                memcpy(&hzf, bzf, sizeof(hzf));
+                CHECK(lzf > 0u && lzf < NS * 4u && (hzf.zflags & SCAR_ZND_FLAG_RAW_CHUNK) == 0u &&
+                      scar_zarr3_nd_decode_strided(bzf, lzf, NULL, &dv_f32) == 0,
+                      "T17(xiii) R2-MATH-02 SZR6 v2 F32 compressed lossy decode");
+                for (size_t k = 0u; k < 6u; ++k) {
+                    uint32_t got = 0u;
+                    memcpy(&got, &rs[3u + k * 23u], 4u);
+                    CHECK(got == kSpec32[k], "T17(xiii) R2-MATH-02 SZR6 v2 F32 lossy preserved special bits");
+                }
+                free(bzf);
+
+                /* SZR6 v2 F64 lossy bit-exact sNaN/payload/-0.0 */
+                const uint64_t kSpec64[5] = {
+                    0x7FF0000000000001ULL, 0xFFF8000012345678ULL, 0x7FF800000000BEEFULL,
+                    0x7FF0000000000000ULL, 0x8000000000000000ULL
+                };
+                double* md = (double*)malloc(NS * sizeof(double));
+                double* rd = (double*)malloc(NS * sizeof(double));
+                CHECK(md && rd, "T17(xiii) alloc F64");
+                for (size_t i = 0u; i < NS; ++i) md[i] = 2.0;
+                for (size_t k = 0u; k < 5u; ++k) memcpy(&md[7u + k * 29u], &kSpec64[k], 8u);
+                ScarStrideView sv_f64, dv_f64;
+                CHECK(scar_stride_view_init_contiguous(&sv_f64, md, sh2d, 2u, SCAR_ZARR_DTYPE_F64, 0) == 0 &&
+                      scar_stride_view_init_contiguous(&dv_f64, rd, sh2d, 2u, SCAR_ZARR_DTYPE_F64, 0) == 0,
+                      "T17(xiii) SZR6 F64 views");
+                size_t czd = scar_zarr3_nd_max_encoded_bytes(&sv_f64, &zc);
+                uint8_t* bzd = (uint8_t*)malloc(czd);
+                CHECK(bzd != NULL, "T17(xiii) alloc bzd");
+                size_t lzd = scar_zarr3_nd_encode_strided(&sv_f64, &zc, 0, NULL, bzd, czd);
+                ScarZarr3NdHeaderV2 hzd;
+                memcpy(&hzd, bzd, sizeof(hzd));
+                CHECK(lzd > 0u && lzd < NS * 8u && (hzd.zflags & SCAR_ZND_FLAG_RAW_CHUNK) == 0u &&
+                      scar_zarr3_nd_decode_strided(bzd, lzd, NULL, &dv_f64) == 0,
+                      "T17(xiii) R2-MATH-02 SZR6 v2 F64 compressed lossy decode");
+                for (size_t k = 0u; k < 5u; ++k) {
+                    uint64_t got64 = 0ULL;
+                    memcpy(&got64, &rd[7u + k * 29u], 8u);
+                    CHECK(got64 == kSpec64[k], "T17(xiii) R2-MATH-02 SZR6 v2 F64 lossy preserved special bits");
+                }
+                free(bzd); free(md); free(rd);
+
+                /* SZR6 v2 C64 lossy bit-exact sNaN/payload/-0.0 on real & imag */
+                {
+                    float* mc64 = (float*)malloc(NS * 2u * sizeof(float));
+                    float* rc64 = (float*)malloc(NS * 2u * sizeof(float));
+                    CHECK(mc64 && rc64, "T17(xiii) alloc C64");
+                    for (size_t i = 0u; i < NS; ++i) { mc64[2u * i] = 2.0f; mc64[2u * i + 1u] = -1.5f; }
+                    for (size_t k = 0u; k < 6u; ++k) {
+                        size_t el = 5u + k * 23u;
+                        memcpy(&mc64[2u * el], &kSpec32[k], 4u);
+                        memcpy(&mc64[2u * (el + 1u) + 1u], &kSpec32[5u - k], 4u);
+                    }
+                    ScarStrideView sv_c64, dv_c64;
+                    CHECK(scar_stride_view_init_contiguous(&sv_c64, mc64, sh2d, 2u, SCAR_ZARR_DTYPE_C64, 0) == 0 &&
+                          scar_stride_view_init_contiguous(&dv_c64, rc64, sh2d, 2u, SCAR_ZARR_DTYPE_C64, 0) == 0,
+                          "T17(xiii) SZR6 C64 views");
+                    size_t czc64 = scar_zarr3_nd_max_encoded_bytes(&sv_c64, &zc);
+                    uint8_t* bzc64 = (uint8_t*)malloc(czc64);
+                    CHECK(bzc64 != NULL, "T17(xiii) alloc bzc64");
+                    size_t lzc64 = scar_zarr3_nd_encode_strided(&sv_c64, &zc, 0, NULL, bzc64, czc64);
+                    ScarZarr3NdHeaderV2 hzc64;
+                    memcpy(&hzc64, bzc64, sizeof(hzc64));
+                    CHECK(lzc64 > 0u && lzc64 < NS * 8u && (hzc64.zflags & SCAR_ZND_FLAG_RAW_CHUNK) == 0u &&
+                          scar_zarr3_nd_decode_strided(bzc64, lzc64, NULL, &dv_c64) == 0,
+                          "T17(xiii) R2-MATH-02 SZR6 v2 C64 compressed lossy decode");
+                    for (size_t k = 0u; k < 6u; ++k) {
+                        size_t el = 5u + k * 23u;
+                        uint32_t gr = 0u, gi = 0u;
+                        memcpy(&gr, &rc64[2u * el], 4u);
+                        memcpy(&gi, &rc64[2u * (el + 1u) + 1u], 4u);
+                        CHECK(gr == kSpec32[k] && gi == kSpec32[5u - k],
+                              "T17(xiii) R2-MATH-02 SZR6 v2 C64 lossy preserved special bits");
+                    }
+                    free(bzc64); free(mc64); free(rc64);
+                }
+
+                /* SZR6 v2 C128 lossy bit-exact sNaN/payload/-0.0 on real & imag */
+                {
+                    double* mc128 = (double*)malloc(NS * 2u * sizeof(double));
+                    double* rc128 = (double*)malloc(NS * 2u * sizeof(double));
+                    CHECK(mc128 && rc128, "T17(xiii) alloc C128");
+                    for (size_t i = 0u; i < NS; ++i) { mc128[2u * i] = 2.0; mc128[2u * i + 1u] = -1.5; }
+                    for (size_t k = 0u; k < 5u; ++k) {
+                        size_t el = 9u + k * 29u;
+                        memcpy(&mc128[2u * el], &kSpec64[k], 8u);
+                        memcpy(&mc128[2u * (el + 1u) + 1u], &kSpec64[4u - k], 8u);
+                    }
+                    ScarStrideView sv_c128, dv_c128;
+                    CHECK(scar_stride_view_init_contiguous(&sv_c128, mc128, sh2d, 2u, SCAR_ZARR_DTYPE_C128, 0) == 0 &&
+                          scar_stride_view_init_contiguous(&dv_c128, rc128, sh2d, 2u, SCAR_ZARR_DTYPE_C128, 0) == 0,
+                          "T17(xiii) SZR6 C128 views");
+                    size_t czc128 = scar_zarr3_nd_max_encoded_bytes(&sv_c128, &zc);
+                    uint8_t* bzc128 = (uint8_t*)malloc(czc128);
+                    CHECK(bzc128 != NULL, "T17(xiii) alloc bzc128");
+                    size_t lzc128 = scar_zarr3_nd_encode_strided(&sv_c128, &zc, 0, NULL, bzc128, czc128);
+                    ScarZarr3NdHeaderV2 hzc128;
+                    memcpy(&hzc128, bzc128, sizeof(hzc128));
+                    CHECK(lzc128 > 0u && lzc128 < NS * 16u && (hzc128.zflags & SCAR_ZND_FLAG_RAW_CHUNK) == 0u &&
+                          scar_zarr3_nd_decode_strided(bzc128, lzc128, NULL, &dv_c128) == 0,
+                          "T17(xiii) R2-MATH-02 SZR6 v2 C128 compressed lossy decode");
+                    for (size_t k = 0u; k < 5u; ++k) {
+                        size_t el = 9u + k * 29u;
+                        uint64_t gr = 0ULL, gi = 0ULL;
+                        memcpy(&gr, &rc128[2u * el], 8u);
+                        memcpy(&gi, &rc128[2u * (el + 1u) + 1u], 8u);
+                        CHECK(gr == kSpec64[k] && gi == kSpec64[4u - k],
+                              "T17(xiii) R2-MATH-02 SZR6 v2 C128 lossy preserved special bits");
+                    }
+                    free(bzc128); free(mc128); free(rc128);
+                }
+
+                /* ADV-R3-02: SZR6 v2 cfg.exact_lossless==1 (arg exact_lossless==0) & Top-K F32/F16 preserve sNaN bit-exactly */
+                {
+                    ScarSci2DConfig zex;
+                    scar_sci2d_default_config(&zex, SCAR_SCI2D_CODEC_GOSSET_E8);
+                    zex.exact_lossless = 1;
+                    size_t czex = scar_zarr3_nd_max_encoded_bytes(&sv_f32, &zex);
+                    uint8_t* bzex = (uint8_t*)malloc(czex);
+                    CHECK(bzex != NULL, "T17(xiii) alloc bzex");
+                    size_t lzex = scar_zarr3_nd_encode_strided(&sv_f32, &zex, 0, NULL, bzex, czex);
+                    ScarZarr3NdHeaderV2 hzex;
+                    memcpy(&hzex, bzex, sizeof(hzex));
+                    CHECK(lzex > 0u && lzex < NS * 4u && (hzex.zflags & SCAR_ZND_FLAG_RAW_CHUNK) == 0u &&
+                          scar_zarr3_nd_decode_strided(bzex, lzex, NULL, &dv_f32) == 0,
+                          "T17(xiii) ADV-R3-02 SZR6 v2 F32 cfg.exact_lossless=1 decode");
+                    for (size_t k = 0u; k < 6u; ++k) {
+                        uint32_t got = 0u;
+                        memcpy(&got, &rs[3u + k * 23u], 4u);
+                        CHECK(got == kSpec32[k], "T17(xiii) ADV-R3-02 SZR6 v2 F32 cfg.exact_lossless=1 preserved sNaN/specials");
+                    }
+
+                    /* Top-K budgeted mode on F32: sNaN must not be quieted */
+                    ScarSci2DConfig ztk;
+                    scar_sci2d_default_config(&ztk, SCAR_SCI2D_CODEC_GOSSET_E8);
+                    ztk.max_point_spikes = 16u;
+                    size_t lztk = scar_zarr3_nd_encode_strided(&sv_f32, &ztk, 0, NULL, bzex, czex);
+                    memcpy(&hzex, bzex, sizeof(hzex));
+                    CHECK(lztk > 0u && lztk < NS * 4u && (hzex.zflags & SCAR_ZND_FLAG_RAW_CHUNK) == 0u &&
+                          scar_zarr3_nd_decode_strided(bzex, lztk, NULL, &dv_f32) == 0,
+                          "T17(xiii) ADV-R3-02 SZR6 v2 F32 Top-K decode");
+                    for (size_t k = 0u; k < 6u; ++k) {
+                        uint32_t got = 0u;
+                        memcpy(&got, &rs[3u + k * 23u], 4u);
+                        CHECK(got == kSpec32[k], "T17(xiii) ADV-R3-02 SZR6 v2 F32 Top-K preserved sNaN/specials");
+                    }
+                    free(bzex);
+
+                    /* Top-K budgeted mode on F16: sNaN (0x7C01u) & -0.0 (0x8000u) preserved via F64_PATCH */
+                    uint16_t* mf16 = (uint16_t*)malloc(NS * sizeof(uint16_t));
+                    uint16_t* rf16 = (uint16_t*)malloc(NS * sizeof(uint16_t));
+                    CHECK(mf16 && rf16, "T17(xiii) alloc F16");
+                    for (size_t i = 0u; i < NS; ++i) mf16[i] = 0x4000u; /* +2.0f in F16 */
+                    const uint16_t kSpec16[4] = { 0x7C01u, 0xFE12u, 0x7C00u, 0x8000u };
+                    for (size_t k = 0u; k < 4u; ++k) mf16[5u + k * 19u] = kSpec16[k];
+                    ScarStrideView sv_f16, dv_f16;
+                    CHECK(scar_stride_view_init_contiguous(&sv_f16, mf16, sh2d, 2u, SCAR_ZARR_DTYPE_F16, 0) == 0 &&
+                          scar_stride_view_init_contiguous(&dv_f16, rf16, sh2d, 2u, SCAR_ZARR_DTYPE_F16, 0) == 0,
+                          "T17(xiii) SZR6 F16 views");
+                    size_t cz16 = scar_zarr3_nd_max_encoded_bytes(&sv_f16, &ztk);
+                    uint8_t* bz16 = (uint8_t*)malloc(cz16);
+                    CHECK(bz16 != NULL, "T17(xiii) alloc bz16");
+                    size_t lz16 = scar_zarr3_nd_encode_strided(&sv_f16, &ztk, 0, NULL, bz16, cz16);
+                    ScarZarr3NdHeaderV2 hz16;
+                    memcpy(&hz16, bz16, sizeof(hz16));
+                    CHECK(lz16 > 0u && lz16 < NS * 2u && (hz16.zflags & SCAR_ZND_FLAG_RAW_CHUNK) == 0u &&
+                          scar_zarr3_nd_decode_strided(bz16, lz16, NULL, &dv_f16) == 0,
+                          "T17(xiii) ADV-R3-02 SZR6 v2 F16 Top-K decode");
+                    for (size_t k = 0u; k < 4u; ++k) {
+                        CHECK(rf16[5u + k * 19u] == kSpec16[k],
+                              "T17(xiii) ADV-R3-02 SZR6 v2 F16 Top-K preserved sNaN/specials");
+                    }
+                    free(bz16); free(mf16); free(rf16);
+
+                    /* cfg.exact_lossless == 1 on F64 (with arg exact_lossless == 0) preserves 53-bit mantissa + sNaN */
+                    double* mdx = (double*)malloc(NS * sizeof(double));
+                    double* rdx = (double*)malloc(NS * sizeof(double));
+                    CHECK(mdx && rdx, "T17(xiii) alloc F64 exact");
+                    for (size_t i = 0u; i < NS; ++i) mdx[i] = 2.0;
+                    mdx[11] = 2.0 + 1.0e-15;
+                    memcpy(&mdx[17], &kSpec64[0], 8u);
+                    ScarStrideView sv_dx, dv_dx;
+                    CHECK(scar_stride_view_init_contiguous(&sv_dx, mdx, sh2d, 2u, SCAR_ZARR_DTYPE_F64, 0) == 0 &&
+                          scar_stride_view_init_contiguous(&dv_dx, rdx, sh2d, 2u, SCAR_ZARR_DTYPE_F64, 0) == 0,
+                          "T17(xiii) SZR6 F64 exact views");
+                    size_t czdx = scar_zarr3_nd_max_encoded_bytes(&sv_dx, &zex);
+                    uint8_t* bzdx = (uint8_t*)malloc(czdx);
+                    CHECK(bzdx != NULL, "T17(xiii) alloc bzdx");
+                    size_t lzdx = scar_zarr3_nd_encode_strided(&sv_dx, &zex, 0, NULL, bzdx, czdx);
+                    ScarZarr3NdHeaderV2 hzdx;
+                    memcpy(&hzdx, bzdx, sizeof(hzdx));
+                    uint64_t g11 = 0ULL, e11 = 0ULL, g17 = 0ULL;
+                    CHECK(lzdx > 0u && lzdx < NS * 8u && (hzdx.zflags & SCAR_ZND_FLAG_RAW_CHUNK) == 0u &&
+                          scar_zarr3_nd_decode_strided(bzdx, lzdx, NULL, &dv_dx) == 0,
+                          "T17(xiii) ADV-R3-02 SZR6 v2 F64 cfg.exact_lossless=1 decode");
+                    memcpy(&g11, &rdx[11], 8u); memcpy(&e11, &mdx[11], 8u); memcpy(&g17, &rdx[17], 8u);
+                    CHECK(g11 == e11 && g17 == kSpec64[0],
+                          "T17(xiii) ADV-R3-02 SZR6 v2 F64 cfg.exact_lossless=1 preserved 53-bit mantissa & sNaN");
+                    free(bzdx); free(mdx); free(rdx);
+                }
+
+                free(ms); free(rs);
+            }
+        }
     }
 
-    printf("[PASS] T17: M7-2/v7.0.1 Hardening (CHG-01 46/300-dec Ruiz, ADV-02/V701-ADV-01..02, CHG-02/05 FTZ-immune, CHG-03 buf+1, TRAP-02 SZR6 v1<->v2, CH-6b/6c Law-1, Oblique Metal)\n");
+    printf("[PASS] T17: M7-2/v7.0.1 Hardening (CHG-01 46/300-dec Ruiz, ADV-02/V701-ADV-01..02/R2-ADV-01..02/R2-MATH-02, CHG-02/05 FTZ-immune, CHG-03 buf+1, TRAP-02 SZR6 v1<->v2, CH-6b/6c Law-1, Oblique Metal)\n");
     return 0;
 }
 
