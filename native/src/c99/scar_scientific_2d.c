@@ -24,6 +24,7 @@
 #include <limits.h>
 #include <math.h>
 #include <sched.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
@@ -526,7 +527,7 @@ size_t scar_sci2d_max_encoded_bytes(uint32_t rows, uint32_t cols, const ScarSci2
     b += SCAR_ALIGN64_U64(num_blocks * ((mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 8ULL : 16ULL));
     b += SCAR_ALIGN64_U64(num_blocks * 4ULL + 256ULL * 16ULL);
     uint64_t dir_words = (num_blocks + 63ULL) >> 6;
-    b += 2ULL * SCAR_ALIGN64_U64(8ULL + dir_words * 12ULL + num_blocks * 8ULL + 64ULL);
+    b += 3ULL * SCAR_ALIGN64_U64(8ULL + dir_words * 12ULL + num_blocks * 8ULL + 64ULL);
     b += SCAR_ALIGN64_U64(((uint64_t)rows + 1ULL) * 4ULL);
     uint64_t max_spikes = (cfg != NULL && cfg->exact_lossless == 0 && cfg->abs_tolerance <= 0.0 && cfg->max_rel_err <= 0.0f)
                               ? (uint64_t)cfg->max_point_spikes
@@ -541,7 +542,7 @@ size_t scar_sci2d_max_encoded_bytes(uint32_t rows, uint32_t cols, const ScarSci2
     return (size_t)b;
 }
 
-/* Exact scratch sizing covering ScarSpikeCandidate (16B), 40B/blk, Ruiz FP64 & ALS/ICM temps (C8/BUG-03/R1/DRY-01) */
+/* Exact scratch sizing covering ScarSpikeCandidate (16B), 45B/blk, Ruiz FP64 & ALS/ICM temps (C8/BUG-03/R1/DRY-01) */
 size_t scar_sci2d_scratch_bytes(uint32_t rows, uint32_t cols, uint32_t max_scar_rank) {
     if (rows == 0u || cols == 0u) return 4096u;
     if (cols > UINT32_MAX - 63u) return 0u;
@@ -560,7 +561,7 @@ size_t scar_sci2d_scratch_bytes(uint32_t rows, uint32_t cols, uint32_t max_scar_
             + SCAR_ALIGN64_U64((uint64_t)cols * sizeof(float))
             + SCAR_ALIGN64_U64((uint64_t)cols * sizeof(double));
     need += SCAR_ALIGN64_U64(num_blocks)
-            + SCAR_ALIGN64_U64(num_blocks * 8ULL) * 2ULL
+            + SCAR_ALIGN64_U64(num_blocks * 8ULL) * 3ULL
             + SCAR_ALIGN64_U64(num_blocks * 16ULL)
             + SCAR_ALIGN64_U64(num_blocks * 4ULL);
     uint64_t r_use = (max_scar_rank > 0u) ? (uint64_t)max_scar_rank : 1ULL;
@@ -644,6 +645,36 @@ static void scar_quantize_row_worker(size_t r_sz, size_t total_rows, void* user_
                                   ctx->d4_lut, ctx->d4_half_n2,
                                   dst_c, &ctx->scales_out[blk], blk_out);
         memcpy(row_rec + c0, blk_out, (size_t)valid * sizeof(float));
+    }
+}
+
+/* Alignment-safe DRY POPCNT sparse bitmask section writer (zmask / nzero / nanmask) */
+static void scar_write_popcnt_section(
+    uint8_t* sec_dst,
+    const uint64_t* block_words,
+    uint32_t num_blocks,
+    uint32_t dir_words,
+    uint32_t active_cnt
+) {
+    scar_st_u32(sec_dst + 0u, active_cnt);
+    scar_st_u32(sec_dst + 4u, dir_words);
+    uint8_t* p_dir = sec_dst + 8u;
+    uint8_t* p_wds = p_dir + (size_t)dir_words * 8u;
+    uint8_t* p_prf = p_wds + (size_t)active_cnt * 8u;
+    uint32_t running = 0u;
+    for (uint32_t w = 0u; w < dir_words; ++w) {
+        scar_st_u32(p_prf + (size_t)w * 4u, running);
+        uint64_t dw = 0ULL;
+        for (uint32_t b = 0u; b < 64u; ++b) {
+            uint64_t blk64 = ((uint64_t)w << 6) + (uint64_t)b;
+            if (blk64 >= (uint64_t)num_blocks) break;
+            if (block_words[blk64] != 0ULL) {
+                dw |= (1ULL << b);
+                scar_st_u64(p_wds + (size_t)running * 8u, block_words[blk64]);
+                ++running;
+            }
+        }
+        scar_st_u64(p_dir + (size_t)w * 8u, dw);
     }
 }
 
@@ -770,6 +801,7 @@ size_t scar_sci2d_encode_to_buf(
     uint8_t*  block_is_g0 = (uint8_t*)scar_arena_alloc64(arena, (size_t)num_blocks);
     uint64_t* block_zmask_tmp = (uint64_t*)scar_arena_alloc64(arena, (size_t)num_blocks * sizeof(uint64_t));
     uint64_t* block_nzero_tmp = (uint64_t*)scar_arena_alloc64(arena, (size_t)num_blocks * sizeof(uint64_t));
+    uint64_t* block_nan_tmp   = (uint64_t*)scar_arena_alloc64(arena, (size_t)num_blocks * sizeof(uint64_t));
     uint32_t  code_stride = (cfg.codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 8u : 16u;
     uint8_t*  codes_buf   = (uint8_t*)scar_arena_alloc64(arena, (size_t)num_blocks * (size_t)code_stride);
     float*    scales_buf  = (float*)scar_arena_alloc64(arena, (size_t)num_blocks * sizeof(float));
@@ -784,13 +816,14 @@ size_t scar_sci2d_encode_to_buf(
 
     if (!x_work || !x_eq || !x_fit || !x_rec_res || !row_m_f16 || !row_exp2 || !row_m_q || !row_amax_raw ||
         !col_m_f16 || !col_exp2 || !col_m_q || !col_amax_raw || !block_is_g0 || !block_zmask_tmp ||
-        !block_nzero_tmp || !codes_buf || !scales_buf || !ta_buf || !tb_buf) {
+        !block_nzero_tmp || !block_nan_tmp || !codes_buf || !scales_buf || !ta_buf || !tb_buf) {
         goto cleanup;
     }
 
-    /* Step 1: Classify Gate G0, Partial-Zero (Quebra 1) & -0.0f (Quebra 5) */
+    /* Step 1: Classify Gate G0, Partial-Zero (Quebra 1), -0.0f (Quebra 5) & IEEE-754 NaN Bitplane */
     uint32_t partial_z_blocks = 0u;
     uint32_t neg_zero_blocks = 0u;
+    uint32_t nan_blocks = 0u;
     double global_nz_sum = 0.0;
     size_t global_nz_cnt = 0u;
 
@@ -803,10 +836,12 @@ size_t scar_sci2d_encode_to_buf(
             uint32_t valid = (c0 + 64u <= cols) ? 64u : (cols - c0);
             uint64_t zm = 0ULL;
             uint64_t nzm = 0ULL;
+            uint64_t nm = 0ULL;
             uint32_t nz_cnt = 0u;
             for (uint32_t j = 0u; j < valid; ++j) {
-                float v = srow[c0 + j];
-                uint32_t bits = scar_f32_to_bits(v);
+                /* Read raw 32-bit pattern via memcpy to avoid FPU sNaN quieting (Law 7) */
+                uint32_t bits = scar_ld_u32(&srow[c0 + j]);
+                uint32_t abs_bits = bits & 0x7FFFFFFFu;
                 if (bits == 0x00000000u) {
                     zm |= (1ULL << j);
                     wrow[c0 + j] = 0.0f;
@@ -814,15 +849,23 @@ size_t scar_sci2d_encode_to_buf(
                     zm |= (1ULL << j);
                     nzm |= (1ULL << j);
                     wrow[c0 + j] = 0.0f;
-                } else if (!isfinite(v)) {
+                } else if (abs_bits > 0x7F800000u) {
+                    /* IEEE-754 NaN (qNaN/sNaN, any sign/payload; excludes +/-Inf) */
+                    nm |= (1ULL << j);
+                    wrow[c0 + j] = 0.0f;
+                } else if (abs_bits == 0x7F800000u) {
+                    /* +/-Inf: excluded from nan_mask, preserved via exact CSR spike */
                     wrow[c0 + j] = 0.0f;
                 } else {
+                    float v = scar_bits_to_f32(bits);
                     wrow[c0 + j] = v;
                     ++nz_cnt;
                     global_nz_sum += (double)v;
                     ++global_nz_cnt;
                 }
             }
+            block_nan_tmp[blk] = nm;
+            if (nm != 0ULL) ++nan_blocks;
             if (nz_cnt == 0u) {
                 block_is_g0[blk] = 1u;
                 block_zmask_tmp[blk] = 0ULL;
@@ -843,29 +886,36 @@ size_t scar_sci2d_encode_to_buf(
         }
     }
 
-    /* Coastal Option B FP64 local median infill on partial-zero blocks */
-    if (partial_z_blocks > 0u) {
+    /* Coastal Option B + NaN-border FP64 local median infill on non-G0 masked blocks */
+    if (partial_z_blocks > 0u || nan_blocks > 0u) {
         double global_fill = (global_nz_cnt > 0u) ? (global_nz_sum / (double)global_nz_cnt) : 0.0;
+        if (!isfinite(global_fill)) global_fill = 0.0;
         double local_vals[64];
         for (uint32_t r = 0u; r < rows; ++r) {
+            const float* srow = src + (size_t)r * (size_t)cols;
             float* wrow = x_work + (size_t)r * (size_t)cols;
             for (uint32_t cb = 0u; cb < bpr; ++cb) {
                 uint32_t blk = r * bpr + cb;
-                uint64_t zm = block_zmask_tmp[blk];
-                if (zm == 0ULL) continue;
+                if (block_is_g0[blk]) continue;
+                uint64_t mask = block_zmask_tmp[blk] | block_nan_tmp[blk];
+                if (mask == 0ULL) continue;
                 uint32_t c0 = cb << 6;
                 uint32_t valid = (c0 + 64u <= cols) ? 64u : (cols - c0);
                 size_t lcnt = 0u;
                 for (uint32_t j = 0u; j < valid; ++j) {
-                    if (((zm >> j) & 1ULL) == 0ULL) local_vals[lcnt++] = (double)wrow[c0 + j];
+                    if (((mask >> j) & 1ULL) == 0ULL &&
+                        (scar_ld_u32(&srow[c0 + j]) & 0x7FFFFFFFu) < 0x7F800000u) {
+                        local_vals[lcnt++] = (double)wrow[c0 + j];
+                    }
                 }
                 double fill_val = global_fill;
                 if (lcnt > 0u) {
                     qsort(local_vals, lcnt, sizeof(double), scar_cmp_f64_asc);
                     fill_val = scar_median_sorted_f64(local_vals, lcnt);
                 }
+                float fill_f = scar_clamp_f64_to_f32(fill_val);
                 for (uint32_t j = 0u; j < valid; ++j) {
-                    if (((zm >> j) & 1ULL) != 0ULL) wrow[c0 + j] = (float)fill_val;
+                    if (((mask >> j) & 1ULL) != 0ULL) wrow[c0 + j] = fill_f;
                 }
             }
         }
@@ -1147,6 +1197,7 @@ size_t scar_sci2d_encode_to_buf(
             uint32_t valid = (c0 + 64u <= cols) ? 64u : (cols - c0);
             uint64_t zm = block_zmask_tmp[blk];
             uint64_t nzm = block_nzero_tmp[blk];
+            uint64_t nm = block_nan_tmp[blk];
             if (eff_rank > 0u && !block_is_g0[blk]) {
                 scar_eval_2d_per_rank_scar_slice_f32(ta_buf, tb_buf, (const uint8_t*)gamma_ranks, r, c0, valid, cols, eff_rank, scar_blk);
             } else {
@@ -1154,34 +1205,43 @@ size_t scar_sci2d_encode_to_buf(
             }
             for (uint32_t j = 0u; j < valid; ++j) {
                 uint32_t c = c0 + j;
-                float orig_v = 0.0f;
-                uint32_t orig_bits = 0u;
-                memcpy(&orig_bits, &srow[c], sizeof(uint32_t));
+                uint32_t orig_bits = scar_ld_u32(&srow[c]);
                 int orig_is_finite = ((orig_bits & 0x7F800000u) != 0x7F800000u);
-                if (orig_is_finite) {
-                    orig_v = srow[c];
-                }
-                float rec_v;
-                if (block_is_g0[blk] || (((zm >> j) & 1ULL) != 0ULL)) {
-                    rec_v = (((nzm >> j) & 1ULL) != 0ULL) ? -0.0f : 0.0f;
+                float orig_v = orig_is_finite ? scar_bits_to_f32(orig_bits) : 0.0f;
+                float rec_v = 0.0f;
+                uint32_t rec_bits = 0u;
+                if (((nm >> j) & 1ULL) != 0ULL) {
+                    rec_bits = 0x7FC00000u; /* Canonical IEEE-754 +qNaN restored by POPCNT_NANMASK */
+                } else if (block_is_g0[blk] || (((zm >> j) & 1ULL) != 0ULL)) {
+                    if (((nzm >> j) & 1ULL) != 0ULL) {
+                        rec_v = -0.0f;
+                        rec_bits = 0x80000000u;
+                    } else {
+                        rec_v = 0.0f;
+                        rec_bits = 0x00000000u;
+                    }
                 } else {
                     rec_v = scar_unscale_bilateral_2e_f64((double)scar_blk[j] + (double)lrow[c], rmq, re, col_m_q[c], col_exp2[c]);
+                    rec_bits = scar_f32_to_bits(rec_v);
                 }
                 int need_spike = 0;
                 float err = 0.0f;
                 if (use_exact) {
-                    if (orig_bits != scar_f32_to_bits(rec_v)) {
+                    if (orig_bits != rec_bits) {
                         need_spike = 1;
                         err = orig_is_finite ? (float)fabs((double)orig_v - (double)rec_v) : (float)INFINITY;
                     }
                 } else if (!orig_is_finite) {
-                    /* M2/BUG-07 fix: use budgeted heap path (2) in top-K mode so NaN/Inf evicts smallest finite spike */
-                    need_spike = (use_abs_tol || use_rel_tol) ? 1 : ((spike_cap > 0u) ? 2 : 0);
-                    err = (float)INFINITY;
+                    /* Canonical +qNaN (0x7FC00000u) already matches rec_bits via POPCNT_NANMASK (0 spikes!);
+                     * non-canonical NaN payloads (-qNaN/sNaN/custom) and +/-Inf emit exact CSR spikes. */
+                    if (orig_bits != rec_bits) {
+                        need_spike = (use_abs_tol || use_rel_tol) ? 1 : ((spike_cap > 0u) ? 2 : 0);
+                        err = (float)INFINITY;
+                    }
                 } else {
                     double d_err = fabs((double)orig_v - (double)rec_v);
-                    uint32_t rec_bits = scar_f32_to_bits(rec_v);
-                    err = (float)d_err;
+                    /* Clamp finite error to FLT_MAX so +INFINITY stays strictly exclusive to !orig_is_finite */
+                    err = (d_err > (double)FLT_MAX) ? FLT_MAX : (float)d_err;
                     if (use_abs_tol) {
                         if ((orig_bits == 0x80000000u && rec_bits != 0x80000000u) ||
                             d_err > cfg.abs_tolerance) {
@@ -1251,6 +1311,7 @@ size_t scar_sci2d_encode_to_buf(
     if (eff_rank > 0u) subflags |= SCAR_SCI2D_SUBFLAG_PER_RANK_GAMMA;
     if (partial_z_blocks > 0u) subflags |= SCAR_SCI2D_SUBFLAG_POPCNT_ZMASK;
     if (neg_zero_blocks > 0u) subflags |= SCAR_SCI2D_SUBFLAG_NEG_ZERO_MASK;
+    if (nan_blocks > 0u) subflags |= SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK;
     if (num_spikes > 0u) subflags |= SCAR_SCI2D_SUBFLAG_ROW_SPIKE_CSR;
     if (has_adaptive_d4) subflags |= SCAR_SCI2D_SUBFLAG_ADAPTIVE_D4;
     if (cfg.biorthogonal) subflags |= SCAR_SCI2D_SUBFLAG_BIORTH_DUAL;
@@ -1290,6 +1351,13 @@ size_t scar_sci2d_encode_to_buf(
         off += SCAR_ALIGN64(nz_bytes);
     }
 
+    size_t nanmask_off = 0u;
+    if (nan_blocks > 0u) {
+        nanmask_off = off;
+        size_t nm_bytes = 8u + (size_t)dir_words * 8u + (size_t)nan_blocks * 8u + (size_t)dir_words * 4u;
+        off += SCAR_ALIGN64(nm_bytes);
+    }
+
     size_t spikes_off = 0u;
     if (num_spikes > 0u) {
         spikes_off = off;
@@ -1326,53 +1394,17 @@ size_t scar_sci2d_encode_to_buf(
         memcpy(dst + scales_off + (size_t)num_blocks * sizeof(float), adapt_d4_lut, 256u * 16u);
     }
 
-    /* Alignment-safe POPCNT section writer (H1/BUG-10) */
+    /* Alignment-safe DRY POPCNT section writer (H1/BUG-10) */
     if (partial_z_blocks > 0u) {
-        uint8_t* pz = dst + zmask_off;
-        scar_st_u32(pz + 0u, partial_z_blocks);
-        scar_st_u32(pz + 4u, dir_words);
-        uint8_t* p_dir = pz + 8u;
-        uint8_t* p_wds = p_dir + (size_t)dir_words * 8u;
-        uint8_t* p_prf = p_wds + (size_t)partial_z_blocks * 8u;
-        uint32_t running = 0u;
-        for (uint32_t w = 0u; w < dir_words; ++w) {
-            scar_st_u32(p_prf + (size_t)w * 4u, running);
-            uint64_t dw = 0ULL;
-            for (uint32_t b = 0u; b < 64u; ++b) {
-                uint64_t blk64 = ((uint64_t)w << 6) + (uint64_t)b;
-                if (blk64 >= (uint64_t)num_blocks) break;
-                if (block_zmask_tmp[blk64] != 0ULL) {
-                    dw |= (1ULL << b);
-                    scar_st_u64(p_wds + (size_t)running * 8u, block_zmask_tmp[blk64]);
-                    ++running;
-                }
-            }
-            scar_st_u64(p_dir + (size_t)w * 8u, dw);
-        }
+        scar_write_popcnt_section(dst + zmask_off, block_zmask_tmp, num_blocks, dir_words, partial_z_blocks);
     }
 
     if (neg_zero_blocks > 0u) {
-        uint8_t* pn = dst + nzero_off;
-        scar_st_u32(pn + 0u, neg_zero_blocks);
-        scar_st_u32(pn + 4u, dir_words);
-        uint8_t* p_dir = pn + 8u;
-        uint8_t* p_wds = p_dir + (size_t)dir_words * 8u;
-        uint8_t* p_prf = p_wds + (size_t)neg_zero_blocks * 8u;
-        uint32_t running = 0u;
-        for (uint32_t w = 0u; w < dir_words; ++w) {
-            scar_st_u32(p_prf + (size_t)w * 4u, running);
-            uint64_t dw = 0ULL;
-            for (uint32_t b = 0u; b < 64u; ++b) {
-                uint64_t blk64 = ((uint64_t)w << 6) + (uint64_t)b;
-                if (blk64 >= (uint64_t)num_blocks) break;
-                if (block_nzero_tmp[blk64] != 0ULL) {
-                    dw |= (1ULL << b);
-                    scar_st_u64(p_wds + (size_t)running * 8u, block_nzero_tmp[blk64]);
-                    ++running;
-                }
-            }
-            scar_st_u64(p_dir + (size_t)w * 8u, dw);
-        }
+        scar_write_popcnt_section(dst + nzero_off, block_nzero_tmp, num_blocks, dir_words, neg_zero_blocks);
+    }
+
+    if (nan_blocks > 0u) {
+        scar_write_popcnt_section(dst + nanmask_off, block_nan_tmp, num_blocks, dir_words, nan_blocks);
     }
 
     if (num_spikes > 0u) {
@@ -1422,12 +1454,13 @@ size_t scar_sci2d_encode_to_buf(
     hdr.num_spikes = num_spikes;
     hdr.flags = SCAR_V6_FLAG_2D_SCAR | SCAR_V6_FLAG_HAS_EXP2E
                 | ((partial_z_blocks > 0u) ? SCAR_V6_FLAG_ZERO_MASK : 0u)
+                | ((nan_blocks > 0u) ? SCAR_V6_FLAG_NAN_MASK : 0u)
                 | ((num_spikes > 0u) ? SCAR_V6_FLAG_F32_SPIKE : 0u);
     hdr.global_scale_2e = 1.0f;
     hdr.codes_offset = (uint32_t)codes_off;
     hdr.max_rel_err = (scar_isfinite_f32(cfg.max_rel_err) && cfg.max_rel_err > 0.0f) ? cfg.max_rel_err : 0.0f;
     hdr.scales_offset = (uint32_t)scales_off;
-    hdr.masks_offset = (uint32_t)zmask_off;
+    hdr.masks_offset = (nan_blocks > 0u) ? (uint32_t)nanmask_off : (uint32_t)zmask_off;
     hdr.spikes_offset = (uint32_t)spikes_off;
     hdr.payload_crc32 = scar_crc32_compute(dst + 64u, off - 64u, 0u);
     memcpy(dst, &hdr, 60u);
@@ -1488,7 +1521,8 @@ int scar_block_view_v6_bind(
     if (scar_crc32_compute(base, 60u, 0u) != hdr.hdr_crc32) return -1;
     if (verify_crc && scar_crc32_compute(base + 64u, byte_len - 64u, 0u) != hdr.payload_crc32) return -1;
     if ((hdr.flags & SCAR_V6_FLAG_2D_SCAR) == 0u ||
-        (hdr.flags & ~0x003Fu) != 0u ||
+        (hdr.flags & SCAR_V6_FLAG_HAS_EXP2E) == 0u ||
+        (hdr.flags & ~0x001Fu) != 0u ||
         hdr.global_scale_2e != 1.0f ||
         !scar_isfinite_f32(hdr.max_rel_err) || hdr.max_rel_err < 0.0f) return -1;
 
@@ -1524,6 +1558,8 @@ int scar_block_view_v6_bind(
     /* Strict subflag consistency (M1 / BUG-11 / CH-6c) */
     if ((subflags & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) != 0u) {
         if (subflags != SCAR_SCI2D_SUBFLAG_RAW_BYPASS || h2.scar_rank != 0u || hdr.num_spikes != 0u ||
+            (hdr.flags & (SCAR_V6_FLAG_ZERO_MASK | SCAR_V6_FLAG_NAN_MASK |
+                          SCAR_V6_FLAG_F32_SPIKE | SCAR_V6_FLAG_NEG_ZERO_MASK)) != 0u ||
             h2.gamma_scar != 0.0f ||
             hdr.scales_offset != 0u || hdr.masks_offset != 0u || hdr.spikes_offset != 0u ||
             h2.deq_offset != 0u || h2.ta_offset != 0u || h2.tb_offset != 0u ||
@@ -1539,10 +1575,13 @@ int scar_block_view_v6_bind(
     if ((subflags & SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ) == 0u) return -1;
     if (((subflags & SCAR_SCI2D_SUBFLAG_PER_RANK_GAMMA) != 0u) != (h2.scar_rank > 0u)) return -1;
     if (((subflags & SCAR_SCI2D_SUBFLAG_ROW_SPIKE_CSR) != 0u) != (hdr.num_spikes > 0u)) return -1;
+    if (((subflags & SCAR_SCI2D_SUBFLAG_POPCNT_ZMASK) != 0u) != ((hdr.flags & SCAR_V6_FLAG_ZERO_MASK) != 0u)) return -1;
+    if (((subflags & SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK) != 0u) != ((hdr.flags & SCAR_V6_FLAG_NAN_MASK) != 0u)) return -1;
+    if (((subflags & SCAR_SCI2D_SUBFLAG_ROW_SPIKE_CSR) != 0u) != ((hdr.flags & SCAR_V6_FLAG_F32_SPIKE) != 0u)) return -1;
     if ((subflags & SCAR_SCI2D_SUBFLAG_ADAPTIVE_D4) != 0u && hdr.codec_mode != SCAR_SCI2D_CODEC_D4_VQ4) return -1;
 
     /* Law 1 Phase A: Collect ALL spans & verify bounds + disjointness BEFORE reading payload contents! */
-    ScarSpan64 spans[12];
+    ScarSpan64 spans[13];
     size_t n_spans = 0u;
     spans[n_spans++] = (ScarSpan64){0ULL, 128ULL};
 
@@ -1562,6 +1601,8 @@ int scar_block_view_v6_bind(
         spans[n_spans++] = (ScarSpan64){(uint64_t)gamma_off, (uint64_t)gamma_off + gamma_bytes};
         spans[n_spans++] = (ScarSpan64){(uint64_t)h2.ta_offset, (uint64_t)h2.ta_offset + ta_bytes};
         spans[n_spans++] = (ScarSpan64){(uint64_t)h2.tb_offset, (uint64_t)h2.tb_offset + tb_bytes};
+    } else if (gamma_off != 0u || h2.ta_offset != 0u || h2.tb_offset != 0u || h2.gamma_scar != 0.0f) {
+        return -1;
     }
 
     uint64_t code_stride = (hdr.codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 8ULL : 16ULL;
@@ -1575,8 +1616,9 @@ int scar_block_view_v6_bind(
     spans[n_spans++] = (ScarSpan64){(uint64_t)hdr.scales_offset, (uint64_t)hdr.scales_offset + scales_bytes};
 
     uint32_t dir_words = (uint32_t)(((uint64_t)hdr.num_blocks + 63ULL) >> 6);
-    uint32_t zm_active = 0u, nz_active = 0u;
+    uint32_t zm_active = 0u, nz_active = 0u, nan_active = 0u;
     uint32_t zoff = h2.reserved[3], noff = h2.reserved[4], soff = h2.reserved[5];
+    uint32_t nan_off = ((subflags & SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK) != 0u) ? hdr.masks_offset : 0u;
 
     if ((subflags & SCAR_SCI2D_SUBFLAG_POPCNT_ZMASK) != 0u) {
         if ((zoff & 63u) != 0u || zoff > byte_len || 8u > byte_len - zoff) return -1;
@@ -1586,6 +1628,8 @@ int scar_block_view_v6_bind(
         uint64_t zm_bytes = 8ULL + (uint64_t)dir_words * 12ULL + (uint64_t)zm_active * 8ULL;
         if (zm_bytes > byte_len - zoff) return -1;
         spans[n_spans++] = (ScarSpan64){(uint64_t)zoff, (uint64_t)zoff + zm_bytes};
+    } else if (zoff != 0u) {
+        return -1;
     }
 
     if ((subflags & SCAR_SCI2D_SUBFLAG_NEG_ZERO_MASK) != 0u) {
@@ -1596,14 +1640,31 @@ int scar_block_view_v6_bind(
         uint64_t nz_bytes = 8ULL + (uint64_t)dir_words * 12ULL + (uint64_t)nz_active * 8ULL;
         if (nz_bytes > byte_len - noff) return -1;
         spans[n_spans++] = (ScarSpan64){(uint64_t)noff, (uint64_t)noff + nz_bytes};
+    } else if (noff != 0u) {
+        return -1;
+    }
+
+    if ((subflags & SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK) != 0u) {
+        if ((nan_off & 63u) != 0u || nan_off > byte_len || 8u > byte_len - nan_off) return -1;
+        nan_active = scar_ld_u32(base + nan_off);
+        uint32_t nan_dw = scar_ld_u32(base + nan_off + 4u);
+        if (nan_dw != dir_words || nan_active == 0u || nan_active > hdr.num_blocks) return -1;
+        uint64_t nan_bytes = 8ULL + (uint64_t)dir_words * 12ULL + (uint64_t)nan_active * 8ULL;
+        if (nan_bytes > byte_len - nan_off) return -1;
+        spans[n_spans++] = (ScarSpan64){(uint64_t)nan_off, (uint64_t)nan_off + nan_bytes};
+    } else if (hdr.masks_offset != zoff) {
+        return -1;
     }
 
     uint64_t offs_aligned = 0ULL;
     if ((subflags & SCAR_SCI2D_SUBFLAG_ROW_SPIKE_CSR) != 0u) {
+        if (hdr.spikes_offset != soff) return -1;
         offs_aligned = SCAR_ALIGN64_U64(((uint64_t)h2.rows + 1ULL) * 4ULL);
         uint64_t sp_bytes = offs_aligned + (uint64_t)hdr.num_spikes * sizeof(ScarSci2DSpikeEntry);
         if ((soff & 63u) != 0u || soff > byte_len || sp_bytes > byte_len - soff) return -1;
         spans[n_spans++] = (ScarSpan64){(uint64_t)soff, (uint64_t)soff + sp_bytes};
+    } else if (soff != 0u || hdr.spikes_offset != 0u) {
+        return -1;
     }
 
     if (!scar_spans64_verify_disjoint(spans, n_spans)) return -1;
@@ -1675,6 +1736,40 @@ int scar_block_view_v6_bind(
         out_view->nzero_prefix_u32 = base + noff + 8u + (size_t)dir_words * 8u + (size_t)nz_active * 8u;
     }
 
+    if (nan_active > 0u) {
+        if (scar_validate_popcnt_dir_strict(base + nan_off, dir_words, nan_active, hdr.num_blocks) != 0) return -1;
+        out_view->nan_active_cnt = nan_active;
+        out_view->nan_dir_u64 = base + nan_off + 8u;
+        out_view->nan_words_u64 = base + nan_off + 8u + (size_t)dir_words * 8u;
+        out_view->nan_prefix_u32 = base + nan_off + 8u + (size_t)dir_words * 8u + (size_t)nan_active * 8u;
+        /* Law-1 per-block bitmask validation: non-zero word, zero trailing padding lanes, disjoint from zmask/nzero */
+        uint32_t nan_slot = 0u;
+        for (uint32_t nw = 0u; nw < dir_words; ++nw) {
+            uint64_t ndw = scar_ld_u64(out_view->nan_dir_u64 + (size_t)nw * 8u);
+            while (ndw != 0ULL) {
+                uint32_t nb = (uint32_t)__builtin_ctzll(ndw);
+                ndw &= (ndw - 1ULL);
+                uint32_t nblk = (nw << 6) + nb;
+                if (nblk >= hdr.num_blocks || nan_slot >= nan_active) return -1;
+                uint64_t nm_w = scar_ld_u64(out_view->nan_words_u64 + (size_t)nan_slot * 8u);
+                ++nan_slot;
+                if (nm_w == 0ULL) return -1;
+                uint32_t ncb = nblk % bpr;
+                uint32_t nc0 = ncb << 6;
+                uint32_t nvalid = (nc0 + 64u <= h2.cols) ? 64u : (h2.cols - nc0);
+                if (nvalid < 64u && (nm_w & ~((1ULL << nvalid) - 1ULL)) != 0ULL) return -1;
+                uint64_t zm_w = scar_popcnt_prefix_lookup(out_view->zmask_dir_u64, out_view->zmask_prefix_u32,
+                                                          out_view->zmask_words_u64, dir_words,
+                                                          out_view->zmask_active_cnt, nblk);
+                uint64_t nzm_w = scar_popcnt_prefix_lookup(out_view->nzero_dir_u64, out_view->nzero_prefix_u32,
+                                                           out_view->nzero_words_u64, dir_words,
+                                                           out_view->nzero_active_cnt, nblk);
+                if ((nm_w & (zm_w | nzm_w)) != 0ULL) return -1;
+            }
+        }
+        if (nan_slot != nan_active) return -1;
+    }
+
     if ((subflags & SCAR_SCI2D_SUBFLAG_ROW_SPIKE_CSR) != 0u) {
         const uint8_t* p_offs = base + soff;
         const uint8_t* p_ent = base + soff + (size_t)offs_aligned;
@@ -1739,11 +1834,18 @@ int scar_v6_read_2d_block_o1(
                                             view->zmask_words_u64, dir_words, view->zmask_active_cnt, blk);
     uint64_t nzm = scar_popcnt_prefix_lookup(view->nzero_dir_u64, view->nzero_prefix_u32,
                                              view->nzero_words_u64, dir_words, view->nzero_active_cnt, blk);
+    uint64_t nm = scar_popcnt_prefix_lookup(view->nan_dir_u64, view->nan_prefix_u32,
+                                            view->nan_words_u64, dir_words, view->nan_active_cnt, blk);
+    const uint32_t kCanonQNaN = 0x7FC00000u;
 
     /* C4/BUG-01 fix: Gate G0 fast path ONLY when bscale == -1.0f sentinel or (bscale == 0 && scar_rank == 0) */
     if (bscale < 0.0f || (bscale == 0.0f && view->hdr2d.scar_rank == 0u)) {
         for (uint32_t j = 0u; j < valid; ++j) {
-            out_block64[j] = (((nzm >> j) & 1ULL) != 0ULL) ? -0.0f : 0.0f;
+            if (((nm >> j) & 1ULL) != 0ULL) {
+                memcpy(&out_block64[j], &kCanonQNaN, sizeof(uint32_t));
+            } else {
+                out_block64[j] = (((nzm >> j) & 1ULL) != 0ULL) ? -0.0f : 0.0f;
+            }
         }
         if (valid < 64u) memset(out_block64 + valid, 0, (size_t)(64u - valid) * sizeof(float));
     } else {
@@ -1803,7 +1905,9 @@ int scar_v6_read_2d_block_o1(
         float rmq = scar_f16_bits_to_f32(scar_ld_u16(view->row_m_f16 + (size_t)row_idx * 2u));
         int16_t re = scar_ld_i16(view->row_exp2 + (size_t)row_idx * 2u);
         for (uint32_t j = 0u; j < valid; ++j) {
-            if (((zm >> j) & 1ULL) != 0ULL) {
+            if (((nm >> j) & 1ULL) != 0ULL) {
+                memcpy(&out_block64[j], &kCanonQNaN, sizeof(uint32_t));
+            } else if (((zm >> j) & 1ULL) != 0ULL) {
                 out_block64[j] = (((nzm >> j) & 1ULL) != 0ULL) ? -0.0f : 0.0f;
             } else {
                 uint32_t c = c0 + j;
@@ -1815,7 +1919,7 @@ int scar_v6_read_2d_block_o1(
         if (valid < 64u) memset(out_block64 + valid, 0, (size_t)(64u - valid) * sizeof(float));
     }
 
-    /* C1 fix: Defensive range guard on CSR binary search */
+    /* C1 fix: Defensive range guard on CSR binary search + bit-exact uint32 copy (sNaN-safe!) */
     if (view->row_spike_offsets != NULL && view->row_spikes != NULL) {
         uint32_t lo = scar_ld_u32(view->row_spike_offsets + (size_t)row_idx * 4u);
         uint32_t hi = scar_ld_u32(view->row_spike_offsets + (size_t)(row_idx + 1u) * 4u);
@@ -1823,14 +1927,16 @@ int scar_v6_read_2d_block_o1(
         uint32_t l = lo, r = hi;
         while (l < r) {
             uint32_t mid = l + ((r - l) >> 1);
-            ScarSci2DSpikeEntry e = scar_ld_spike(view->row_spikes, mid);
-            if (e.row_col_idx < c0) l = mid + 1u;
+            uint32_t col_mid = scar_ld_u32(view->row_spikes + (size_t)mid * sizeof(ScarSci2DSpikeEntry));
+            if (col_mid < c0) l = mid + 1u;
             else r = mid;
         }
         while (l < hi) {
-            ScarSci2DSpikeEntry e = scar_ld_spike(view->row_spikes, l);
-            if (e.row_col_idx < c0 || e.row_col_idx >= c_end) break;
-            memcpy(&out_block64[e.row_col_idx - c0], &e.exact_val, sizeof(float));
+            uint32_t col_l = scar_ld_u32(view->row_spikes + (size_t)l * sizeof(ScarSci2DSpikeEntry));
+            if (col_l < c0 || col_l >= c_end) break;
+            memcpy(&out_block64[col_l - c0],
+                   view->row_spikes + (size_t)l * sizeof(ScarSci2DSpikeEntry) + offsetof(ScarSci2DSpikeEntry, exact_val),
+                   sizeof(uint32_t));
             ++l;
         }
     }

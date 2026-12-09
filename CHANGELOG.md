@@ -2,7 +2,7 @@
 
 All notable changes to the sovereign native `Mixture of Scars (MoS)`, `SCache O(1)`, `ScarField`, and `Scientific ScarCodec` stack (`native/`) and its historical research archive (`legacy/`) are documented in this file.
 
-## [7.0.1] — 2026-12-08 (Tri-Role Deep Audit R1+R2+R3 & DRY-First Hardening — `70,900` Scientific Assertions, `0` Failures, `CLEAN_ZERO_BUGS` × 3)
+## [7.0.1] — 2026-12-09 (Tri-Role Deep Audit R1+R2+R3, `POPCNT_NANMASK` & DRY-First Hardening — `70,959` Scientific Assertions, `0` Failures, `CLEAN_ZERO_BUGS` × 3)
 
 ### Fixed & Hardened
 - **Bilateral Ruiz FP64 `[-300, +130]`, Dead-Zone Elimination & Monotonicity (`ADV-01`, `ADV-02`, `V701-ADV-01`, `V701-ADV-03`):**
@@ -22,6 +22,8 @@ All notable changes to the sovereign native `Mixture of Scars (MoS)`, `SCache O(
   - Synchronized Phase-1 `.best.uscar` snapshots immediately on `s_best` improvements when `d0 == d1` (CUDA `uvv_titan_engine.cu` & CPU/Metal `scar_lean_main.c`), disabled in-VRAM Phase-1 RRR drains (`cfg1.rrr_rho_thresh = 0.0f`) when `p1_uscar == NULL` so Phase-1 remains a pure crystal before handoff, and added the 4 cross-alias checks between `{out_sfield_path, best_sfield_path}` and `{uscar_path, best_uscar_path}` in `scar_titan_cuda_auto_grow_train`.
   - Eliminated POSIX FIFO/device `open()` deadlocks via `O_NONBLOCK` + `fstat` `S_ISREG` + `fcntl` clear across `scar_mmap_open`, `scar_copy_file_atomic`, and `scar_metal_infer.mm`; fixed `readlink` truncation detection (`PATH_MAX + 1`); and extended `scar_canonicalize_path_ex` / `scar_paths_may_alias` to compare deepest existing ancestor `(st_dev, st_ino)` + `missing_depth` + `_PC_CASE_SENSITIVE` ASCII folding for APFS Firmlinks, Linux bind mounts, and case-insensitive `ENOENT` outputs.
   - Hardened `SZR6 v2` `F64`/`C128` Top-K special-value preservation (`has_special_f64` without bloating finite values), replaced the `1e-300` tolerance floor with `DBL_TRUE_MIN` (`2^-1074`), preserved Top-K `-0.0f` at `FLT_TRUE_MIN` priority in `SC2DSCAR v2` & `SCARNDv1`, propagated `max_point_spikes -> max_3d_spikes` 1:1 in both `scar_zarr3_nd_max_encoded_bytes` and `scar_zarr3_nd_encode_strided`, and synced `CITATION.cff`, `Makefile.physics` Gate 3 (`\berfc?f?\(` + anti-`O_TRUNC`/write-`fopen`), and `PATH_MAX` guard in `scar_physics_bench.c`.
+- **100% Lossy `NaN` Preservation via `SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK` (`0x0100u` — C11, Apple Metal Zero-Copy & NVIDIA CUDA):**
+  - Added 64B-aligned sparse POPCNT `NaN` bitplane (`SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK` + `SCAR_V6_FLAG_NAN_MASK` via `hdr.masks_offset`, `+0 B` overhead on finite arrays, shared DRY `scar_write_popcnt_section` writer, local finite median infill on mixed `NaN` border blocks, `0` spikes spent on canonical `+qNaN` `0x7FC00000u` even when `num_nans >> max_point_spikes` or `max_point_spikes == 0`, exact CSR spikes for custom `-qNaN`/`sNaN`/`±Inf`, full Law-1 disjoint/tail-padding/flag-consistency verification, and bit-exact `uint32_t` gather parity across C11, Apple Metal `scar_metal_sci2d_gather_kernel`, and NVIDIA CUDA `scar_cuda_sci2d_gather_kernel`).
 
 ## [7.0.0] — 2026-12-08 (Milestone M7 Sovereign Native Cutover — 100% `native/`, Zero Python/PyTorch, `CLEAN_ZERO_BUGS` × 3)
 

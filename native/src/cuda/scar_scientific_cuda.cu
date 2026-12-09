@@ -41,7 +41,11 @@ struct CudaSci2DParams {
     uint32_t zmask_active_cnt;
     uint32_t nzero_active_cnt;
     uint32_t dir_words;
+    uint32_t nan_offset;
+    uint32_t nan_active_cnt;
+    uint32_t pad0;
 };
+static_assert(sizeof(CudaSci2DParams) == 96, "CudaSci2DParams ABI mismatch");
 
 static inline uint32_t cuda_bv6_u8_offset_or(
     const ScarBlockViewV6* view,
@@ -107,6 +111,7 @@ __global__ void scar_cuda_sci2d_gather_kernel(
     uint32_t tid = threadIdx.x;
     if (tid >= 64u) return;
     __shared__ float s_buf[64];
+    uint32_t* s_u32 = reinterpret_cast<uint32_t*>(s_buf);
 
     /* Grid-stride loop supports arbitrary num_queries <= UINT32_MAX without gridDim.x overflow */
     #pragma unroll 1
@@ -114,8 +119,9 @@ __global__ void scar_cuda_sci2d_gather_kernel(
         uint32_t r = row_indices[q];
         uint32_t cb = col_blk_indices[q];
         float* out_b = out_blocks64 + static_cast<size_t>(q) * 64u;
+        uint32_t* out_u = reinterpret_cast<uint32_t*>(out_b);
         if (r >= P.rows || cb >= P.blocks_per_row) {
-            out_b[tid] = 0.0f;
+            out_u[tid] = 0u;
             __syncthreads();
             continue;
         }
@@ -123,8 +129,8 @@ __global__ void scar_cuda_sci2d_gather_kernel(
         uint32_t c0 = cb << 6;
         uint32_t valid = (c0 + 64u <= P.cols) ? 64u : (P.cols - c0);
         if ((P.subflags2d & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) != 0u) {
-            const float* raw = reinterpret_cast<const float*>(blob + P.codes_offset);
-            out_b[tid] = (tid < valid) ? raw[static_cast<size_t>(r) * P.cols + (c0 + tid)] : 0.0f;
+            const uint32_t* raw_u = reinterpret_cast<const uint32_t*>(blob + P.codes_offset);
+            out_u[tid] = (tid < valid) ? raw_u[static_cast<size_t>(r) * P.cols + (c0 + tid)] : 0u;
             __syncthreads();
             continue;
         }
@@ -138,10 +144,21 @@ __global__ void scar_cuda_sci2d_gather_kernel(
         uint64_t nzm = ((P.subflags2d & SCAR_SCI2D_SUBFLAG_NEG_ZERO_MASK) != 0u)
                            ? cuda_popcnt_lookup(blob, P.nzero_offset, P.dir_words, P.nzero_active_cnt, blk)
                            : 0ULL;
+        uint64_t nm = ((P.subflags2d & SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK) != 0u)
+                          ? cuda_popcnt_lookup(blob, P.nan_offset, P.dir_words, P.nan_active_cnt, blk)
+                          : 0ULL;
 
         /* Gate G0 fast path ONLY for negative sentinel (-1.0f) or (bscale == 0.0f && scar_rank == 0) */
         if (bscale < 0.0f || (bscale == 0.0f && P.scar_rank == 0u)) {
-            s_buf[tid] = (tid < valid && (((nzm >> tid) & 1ULL) != 0ULL)) ? -0.0f : 0.0f;
+            uint32_t g0_bits = 0u;
+            if (tid < valid) {
+                if (((nm >> tid) & 1ULL) != 0ULL) {
+                    g0_bits = 0x7FC00000u;
+                } else if (((nzm >> tid) & 1ULL) != 0ULL) {
+                    g0_bits = 0x80000000u;
+                }
+            }
+            s_u32[tid] = g0_bits;
             __syncthreads();
         } else {
             /* CHG-05: Load UNIT lattice codeword FIRST, apply FWHT-64 * 0.125 * signs64
@@ -170,10 +187,12 @@ __global__ void scar_cuda_sci2d_gather_kernel(
                 lat_v = v;
             }
 
-            float out_v = 0.0f;
+            uint32_t out_bits = 0u;
             if (tid < valid) {
-                if (((zm >> tid) & 1ULL) != 0ULL) {
-                    out_v = (((nzm >> tid) & 1ULL) != 0ULL) ? -0.0f : 0.0f;
+                if (((nm >> tid) & 1ULL) != 0ULL) {
+                    out_bits = 0x7FC00000u;
+                } else if (((zm >> tid) & 1ULL) != 0ULL) {
+                    out_bits = (((nzm >> tid) & 1ULL) != 0ULL) ? 0x80000000u : 0u;
                 } else {
                     double sc_v = 0.0;
                     if (P.scar_rank > 0u) {
@@ -197,31 +216,32 @@ __global__ void scar_cuda_sci2d_gather_kernel(
                     const uint16_t* col_m = reinterpret_cast<const uint16_t*>(p_deq + static_cast<size_t>(P.rows) * 4u);
                     const int16_t*  col_e = reinterpret_cast<const int16_t*>(p_deq + static_cast<size_t>(P.rows) * 4u + static_cast<size_t>(P.cols) * 2u);
                     uint32_t c = c0 + tid;
-                    out_v = cuda_unscale_bilateral_2e(sc_v + static_cast<double>(lat_v), row_m[r], row_e[r], col_m[c], col_e[c]);
+                    float out_v = cuda_unscale_bilateral_2e(sc_v + static_cast<double>(lat_v), row_m[r], row_e[r], col_m[c], col_e[c]);
+                    out_bits = scar_f32_to_bits(out_v);
                 }
             }
-            s_buf[tid] = out_v;
+            s_u32[tid] = out_bits;
             __syncthreads();
         }
 
         if ((P.subflags2d & SCAR_SCI2D_SUBFLAG_ROW_SPIKE_CSR) != 0u && P.num_spikes > 0u && tid < valid) {
             const uint32_t* row_offs = reinterpret_cast<const uint32_t*>(blob + P.spikes_offset);
             size_t offs_aligned = SCAR_ALIGN64((static_cast<size_t>(P.rows) + 1u) * sizeof(uint32_t));
-            const ScarSci2DSpikeEntry* sp = reinterpret_cast<const ScarSci2DSpikeEntry*>(blob + P.spikes_offset + offs_aligned);
+            const uint32_t* sp_u32 = reinterpret_cast<const uint32_t*>(blob + P.spikes_offset + offs_aligned);
             uint32_t lo = row_offs[r];
             uint32_t hi = row_offs[r + 1u];
             uint32_t target_c = c0 + tid;
             while (lo < hi) {
                 uint32_t mid = lo + ((hi - lo) >> 1);
-                if (sp[mid].row_col_idx < target_c) lo = mid + 1u;
+                if (sp_u32[static_cast<size_t>(mid) * 2u] < target_c) lo = mid + 1u;
                 else hi = mid;
             }
-            if (lo < row_offs[r + 1u] && sp[lo].row_col_idx == target_c) {
-                s_buf[tid] = sp[lo].exact_val;
+            if (lo < row_offs[r + 1u] && sp_u32[static_cast<size_t>(lo) * 2u] == target_c) {
+                s_u32[tid] = sp_u32[static_cast<size_t>(lo) * 2u + 1u];
             }
         }
         __syncthreads();
-        out_b[tid] = (tid < valid) ? s_buf[tid] : 0.0f;
+        out_u[tid] = (tid < valid) ? s_u32[tid] : 0u;
         __syncthreads();
     }
 }
@@ -396,6 +416,11 @@ extern "C" int scar_cuda_sci2d_gather_blocks_async(
     P.zmask_active_cnt = view->zmask_active_cnt;
     P.nzero_active_cnt = view->nzero_active_cnt;
     P.dir_words        = static_cast<uint32_t>((static_cast<uint64_t>(view->hdr.num_blocks) + 63ULL) >> 6);
+    P.nan_offset       = ((view->subflags2d & SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK) != 0u)
+                             ? view->hdr.masks_offset
+                             : 0u;
+    P.nan_active_cnt   = view->nan_active_cnt;
+    P.pad0             = 0u;
 
     unsigned int grid = (num_queries < 65535u) ? static_cast<unsigned int>(num_queries) : 65535u;
     scar_cuda_sci2d_gather_kernel<<<grid, 64u, 0u, stream>>>(

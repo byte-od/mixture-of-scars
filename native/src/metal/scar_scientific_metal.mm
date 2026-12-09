@@ -54,6 +54,8 @@ typedef struct {
     uint32_t zmask_active_cnt;
     uint32_t nzero_active_cnt;
     uint32_t dir_words;
+    uint32_t nan_offset;
+    uint32_t nan_active_cnt;
     uint32_t pad0;
 } MetalSci2DGatherParams;
 
@@ -64,7 +66,7 @@ typedef struct {
     uint32_t pad0;
 } MetalObliqueProjParams;
 
-static_assert(sizeof(MetalSci2DGatherParams) == 88, "MetalSci2DGatherParams ABI mismatch");
+static_assert(sizeof(MetalSci2DGatherParams) == 96, "MetalSci2DGatherParams ABI mismatch");
 static_assert(sizeof(MetalObliqueProjParams) == 16, "MetalObliqueProjParams ABI mismatch");
 
 static inline int checked_mul_sz(size_t a, size_t b, size_t* out) {
@@ -247,6 +249,10 @@ extern "C" int scar_metal_sci2d_gather_blocks_zerocopy(
         params.zmask_active_cnt = view->zmask_active_cnt;
         params.nzero_active_cnt = view->nzero_active_cnt;
         params.dir_words        = (uint32_t)(((uint64_t)view->hdr.num_blocks + 63ULL) >> 6);
+        params.nan_offset       = ((view->subflags2d & SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK) != 0u)
+                                      ? view->hdr.masks_offset
+                                      : 0u;
+        params.nan_active_cnt   = view->nan_active_cnt;
 
         id<MTLCommandBuffer> cmd = [g_metal_sci.queue commandBuffer];
         if (!cmd) return -1;

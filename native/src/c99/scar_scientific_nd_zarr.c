@@ -524,7 +524,10 @@ size_t scar_nd_encode_to_buf(
                         ++num_3d_sp;
                     }
                 } else if (emit == 2) {
-                    float err_f = (float)d_err;
+                    /* Clamp finite error to FLT_MAX so +INFINITY stays strictly exclusive to !orig_is_finite */
+                    float err_f = orig_is_finite
+                                      ? ((d_err > (double)FLT_MAX) ? FLT_MAX : (float)d_err)
+                                      : (float)INFINITY;
                     if (err_f == 0.0f && orig_is_finite) {
                         err_f = 1.40129846432481707e-45f; /* FLT_TRUE_MIN: lowest positive Top-K heap priority */
                     }

@@ -240,12 +240,9 @@ struct ScarMslSci2DGatherParams {
     uint zmask_active_cnt;
     uint nzero_active_cnt;
     uint dir_words;
+    uint nan_offset;
+    uint nan_active_cnt;
     uint pad0;
-};
-
-struct ScarMslSpikeEntry {
-    uint  row_col_idx;
-    float exact_val;
 };
 
 struct ScarMslObliqueProjParams {
@@ -4848,11 +4845,12 @@ kernel void scar_metal_sci2d_gather_kernel(
     uint valid = (c0 + 64u <= P.cols) ? 64u : (P.cols - c0);
 
     if ((P.subflags2d & 0x0001u) != 0u) {
+        device uint* out_u = (device uint*)out_b;
         if (tid < valid) {
-            device const float* raw = (device const float*)(blob + P.codes_offset);
-            out_b[tid] = raw[ulong(r) * ulong(P.cols) + ulong(c0 + tid)];
+            device const uint* raw_u = (device const uint*)(blob + P.codes_offset);
+            out_u[tid] = raw_u[ulong(r) * ulong(P.cols) + ulong(c0 + tid)];
         } else {
-            out_b[tid] = 0.0f;
+            out_u[tid] = 0u;
         }
         return;
     }
@@ -4872,13 +4870,24 @@ kernel void scar_metal_sci2d_gather_kernel(
     ulong nzm = ((P.subflags2d & 0x0010u) != 0u)
                     ? msl_popcnt_lookup(blob, P.nzero_offset, P.dir_words, P.nzero_active_cnt, blk)
                     : 0UL;
+    ulong nm = ((P.subflags2d & 0x0100u) != 0u)
+                   ? msl_popcnt_lookup(blob, P.nan_offset, P.dir_words, P.nan_active_cnt, blk)
+                   : 0UL;
 
     threadgroup float s_buf[64];
+    threadgroup uint* s_u32 = (threadgroup uint*)s_buf;
 
     /* Gate G0 fast path ONLY for negative sentinel (-1.0f) or (bscale == 0.0f && scar_rank == 0) */
     if (bs_is_neg || (!bs_is_pos && P.scar_rank == 0u)) {
-        float val = (tid < valid && (((nzm >> tid) & 1UL) != 0UL)) ? -0.0f : 0.0f;
-        s_buf[tid] = val;
+        uint g0_bits = 0u;
+        if (tid < valid) {
+            if (((nm >> tid) & 1UL) != 0UL) {
+                g0_bits = 0x7FC00000u;
+            } else if (((nzm >> tid) & 1UL) != 0UL) {
+                g0_bits = 0x80000000u;
+            }
+        }
+        s_u32[tid] = g0_bits;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     } else {
         /* CHG-05: Load UNIT lattice codeword first, run FWHT-64 * 0.125 * signs64,
@@ -4920,10 +4929,12 @@ kernel void scar_metal_sci2d_gather_kernel(
             }
         }
 
-        float out_v = 0.0f;
+        uint out_bits = 0u;
         if (tid < valid) {
-            if (((zm >> tid) & 1UL) != 0UL) {
-                out_v = (((nzm >> tid) & 1UL) != 0UL) ? -0.0f : 0.0f;
+            if (((nm >> tid) & 1UL) != 0UL) {
+                out_bits = 0x7FC00000u;
+            } else if (((zm >> tid) & 1UL) != 0UL) {
+                out_bits = (((nzm >> tid) & 1UL) != 0UL) ? 0x80000000u : 0u;
             } else {
                 float sc_m = 0.0f;
                 int sc_e = 0;
@@ -4955,31 +4966,32 @@ kernel void scar_metal_sci2d_gather_kernel(
                 float eq_m = 0.0f;
                 int eq_e = 0;
                 msl_add_scaled_2e_f32(sc_m, sc_e, lat_m, lat_e, eq_m, eq_e);
-                out_v = msl_unscale_bilateral_2e_f32(eq_m, row_m[r], int(row_e[r]) + eq_e, col_m[c], int(col_e[c]));
+                float out_v = msl_unscale_bilateral_2e_f32(eq_m, row_m[r], int(row_e[r]) + eq_e, col_m[c], int(col_e[c]));
+                out_bits = as_type<uint>(out_v);
             }
         }
-        s_buf[tid] = out_v;
+        s_u32[tid] = out_bits;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
     if ((P.subflags2d & 0x0020u) != 0u && P.num_spikes > 0u && tid < valid) {
         device const uint* row_offs = (device const uint*)(blob + P.spikes_offset);
         ulong offs_aligned = ((ulong(P.rows) + 1UL) * 4UL + 63UL) & ~63UL;
-        device const ScarMslSpikeEntry* sp = (device const ScarMslSpikeEntry*)(blob + P.spikes_offset + offs_aligned);
+        device const uint* sp_u32 = (device const uint*)(blob + P.spikes_offset + offs_aligned);
         uint lo = row_offs[r];
         uint hi = row_offs[r + 1u];
         uint target_c = c0 + tid;
         while (lo < hi) {
             uint mid = lo + ((hi - lo) >> 1);
-            if (sp[mid].row_col_idx < target_c) lo = mid + 1u;
+            if (sp_u32[ulong(mid) * 2UL] < target_c) lo = mid + 1u;
             else hi = mid;
         }
-        if (lo < row_offs[r + 1u] && sp[lo].row_col_idx == target_c) {
-            s_buf[tid] = sp[lo].exact_val;
+        if (lo < row_offs[r + 1u] && sp_u32[ulong(lo) * 2UL] == target_c) {
+            s_u32[tid] = sp_u32[ulong(lo) * 2UL + 1UL];
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    out_b[tid] = (tid < valid) ? s_buf[tid] : 0.0f;
+    ((device uint*)out_b)[tid] = (tid < valid) ? s_u32[tid] : 0u;
 }
 
 kernel void scar_metal_oblique_proj_apply_kernel(

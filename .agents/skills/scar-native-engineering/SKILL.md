@@ -118,7 +118,7 @@ Nunca altere uma constante, escalar, descritor ou contrato em apenas um arquivo.
    Antes de enviar mudanças matemáticas (`UVV`, `ATLS`, `Gosset E8`, `Cayley`, `Tsallis-1.5`) para ciclos longos em GPU remota, valide a equação em um micro-harness C linkado contra `native/build/libscar_codec.dylib`.
 
 2. **Testes Permanentes & Avaliação Canônica (`AGENTS.md §4.3`):**
-   Adicione testes cobrindo caminho feliz **e** entradas adversariais em `tests/test_c99_phase0.c` (`18` gates), `tests/test_scar_lean_native.c` (`7` gates), `tests/test_metal_phase1.mm` (`18` gates), `tests/test_scar_scientific_adversarial.c` (`17` gates, `70.900` asserções) e `tests/test_titan_cuda.cu` (`Gate 11`):
+   Adicione testes cobrindo caminho feliz **e** entradas adversariais em `tests/test_c99_phase0.c` (`18` gates), `tests/test_scar_lean_native.c` (`7` gates), `tests/test_metal_phase1.mm` (`18` gates), `tests/test_scar_scientific_adversarial.c` (`17` gates, `70.959` asserções) e `tests/test_titan_cuda.cu` (`Gate 11`):
    - Todo teste `0-ULP` lossless **e** lossy estrito (`-NaN`, `qNaN`/`sNaN`, `±Inf`, `-0.0f`, subnormais) DEVE exercitar buffers **compressíveis** (onde `RAW_BYPASS` **não** é ativado) além de buffers incompressíveis.
    - Instancie sempre os structs canônicos de `native/include/` (`ScarGhostArenaHeader`, `ScarSFieldHeaderV9`, etc.) — **zero** structs mirror locais em `tests/` — e limpe todos os temporários (`getpid()`, `.best.sfield.scar`, `.best.uscar`).
    - Toda avaliação *held-out* usa `L_FY` `Tsallis-1.5` canônica exata, `SCache` $\mathcal{O}(1)$ (`delta_bytes == 0`), abstenção `0x00`, telemetria `G0/S1/S2`/`.uscar v2` e `Ghost-Jump` + `Suffix Automaton LCS` $\mathcal{O}(N)$.

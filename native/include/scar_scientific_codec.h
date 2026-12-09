@@ -75,7 +75,8 @@ void scar_parallel_chunks_run(size_t total_chunks, size_t min_chunks_for_mt, Sca
 #define SCAR_SCI2D_SUBFLAG_ROW_SPIKE_CSR  0x0020u
 #define SCAR_SCI2D_SUBFLAG_ADAPTIVE_D4    0x0040u
 #define SCAR_SCI2D_SUBFLAG_BIORTH_DUAL    0x0080u
-#define SCAR_SCI2D_SUBFLAG_KNOWN_MASK     0x00FFu
+#define SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK 0x0100u
+#define SCAR_SCI2D_SUBFLAG_KNOWN_MASK     0x01FFu
 
 typedef struct {
     uint32_t codec_mode;           /* SCAR_SCI2D_CODEC_D4_VQ4 or SCAR_SCI2D_CODEC_GOSSET_E8 */
@@ -172,6 +173,10 @@ typedef struct {
     const uint8_t*             nzero_prefix_u32;   /* uint32_t[(num_blocks+63)/64] */
     const uint8_t*             nzero_words_u64;    /* uint64_t[num_neg_zero_blocks] */
     uint32_t                   nzero_active_cnt;
+    const uint8_t*             nan_dir_u64;        /* uint64_t[(num_blocks+63)/64] */
+    const uint8_t*             nan_prefix_u32;     /* uint32_t[(num_blocks+63)/64] */
+    const uint8_t*             nan_words_u64;      /* uint64_t[num_nan_blocks] */
+    uint32_t                   nan_active_cnt;
     const uint8_t*             row_spike_offsets;  /* uint32_t[rows + 1] */
     const uint8_t*             row_spikes;         /* ScarSci2DSpikeEntry[num_spikes] */
     const uint8_t*             raw_bypass_f32;     /* float[rows*cols] non-NULL iff RAW_BYPASS */

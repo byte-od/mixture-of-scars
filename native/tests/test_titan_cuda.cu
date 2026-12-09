@@ -6701,10 +6701,80 @@ static void run_gate11_m7_cuda_regression(void) {
             }
         }
 
-        SCAR_VERIFY(ok_d4_rb && ok_proj && ok_chg05,
-                    "11.1b (Gate 10.9t/CHG-05) SciCUDA D4/G0/-0/CSR/RAW_BYPASS/OOB (d4=%.2e rb=%.2e nz=%d oob=%d) & ObliqueProj (oop=%.2e inp=%.2e ovr=%d) & CHG-05(1.5e38 rel=%.2e)",
+        /* D. POPCNT_NANMASK (0x0100u): > spike_cap canonical +qNaN + Gate G0 NaN + custom sNaN/-qNaN spike */
+        bool ok_nanmask = false;
+        {
+            const uint32_t R_NM = 16u, C_NM = 130u;
+            const uint32_t kCanonQNaN = 0x7FC00000u;
+            const uint32_t kSNaN      = 0x7F800001u;
+            const uint32_t kNegQNaN   = 0xFFC00000u;
+            std::vector<float> mat_nm((size_t)R_NM * C_NM, 0.0f);
+            for (uint32_t r = 0u; r < R_NM; ++r) {
+                for (uint32_t c = 0u; c < C_NM; ++c) {
+                    size_t idx = (size_t)r * C_NM + c;
+                    if (r < 4u || c < 8u || (c == 129u && (r & 1u) == 0u)) {
+                        memcpy(&mat_nm[idx], &kCanonQNaN, sizeof(uint32_t));
+                    } else if (c == 8u) {
+                        mat_nm[idx] = -0.0f;
+                    } else {
+                        mat_nm[idx] = 5.0f + det_harmonic_val(0x111DULL, idx, 1.5f);
+                    }
+                }
+            }
+            memcpy(&mat_nm[5u * C_NM + 20u], &kSNaN, sizeof(uint32_t));
+            memcpy(&mat_nm[1u * C_NM + 3u],  &kNegQNaN, sizeof(uint32_t));
+
+            ScarSci2DConfig cfg_nm;
+            scar_sci2d_default_config(&cfg_nm, SCAR_SCI2D_CODEC_GOSSET_E8);
+            cfg_nm.max_scar_rank = 4u;
+            cfg_nm.max_point_spikes = 8u; /* << >600 canonical NaNs */
+            cfg_nm.preserve_exact_zeros = 1;
+            std::vector<uint8_t> blob_nm(scar_sci2d_max_encoded_bytes(R_NM, C_NM, &cfg_nm), 0u);
+            size_t len_nm = scar_sci2d_encode_to_buf(mat_nm.data(), R_NM, C_NM, &cfg_nm, nullptr, blob_nm.data(), blob_nm.size());
+            ScarBlockViewV6 bv_nm;
+            memset(&bv_nm, 0, sizeof(bv_nm));
+            if (len_nm > 128u && len_nm < mat_nm.size() * sizeof(float) &&
+                scar_block_view_v6_bind(blob_nm.data(), len_nm, 1, &bv_nm) == 0 &&
+                (bv_nm.subflags2d & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) == 0u &&
+                (bv_nm.subflags2d & SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK) != 0u) {
+                const uint32_t qr_nm[5] = {0u, 1u, 5u, 5u, 6u};
+                const uint32_t qc_nm[5] = {0u, 0u, 0u, 2u, 2u};
+                std::vector<float> ref_nm(5u * 64u, 0.0f), gpu_nm(5u * 64u, 0.0f);
+                int rc_cn = scar_v6_gather_2d_blocks_o1(&bv_nm, qr_nm, qc_nm, 5u, ref_nm.data());
+                uint8_t* d_bnm = nullptr;
+                uint32_t *d_rnm = nullptr, *d_cnm = nullptr;
+                float* d_onm = nullptr;
+                cudaMalloc(&d_bnm, len_nm);
+                cudaMalloc(&d_rnm, sizeof(qr_nm));
+                cudaMalloc(&d_cnm, sizeof(qc_nm));
+                cudaMalloc(&d_onm, gpu_nm.size() * sizeof(float));
+                cudaMemcpy(d_bnm, blob_nm.data(), len_nm, cudaMemcpyHostToDevice);
+                cudaMemcpy(d_rnm, qr_nm, sizeof(qr_nm), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_cnm, qc_nm, sizeof(qc_nm), cudaMemcpyHostToDevice);
+                int rc_gn = scar_cuda_sci2d_gather_blocks_async(&bv_nm, d_bnm, d_rnm, d_cnm, 5u, d_onm, nullptr);
+                cudaDeviceSynchronize();
+                cudaMemcpy(gpu_nm.data(), d_onm, gpu_nm.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                bool bits_ok = (rc_cn == 0 && rc_gn == 0);
+                for (size_t i = 0u; i < 5u * 64u && bits_ok; ++i) {
+                    uint32_t rb = 0u, gb = 0u;
+                    memcpy(&rb, &ref_nm[i], sizeof(uint32_t));
+                    memcpy(&gb, &gpu_nm[i], sizeof(uint32_t));
+                    bool r_fin = ((rb & 0x7F800000u) != 0x7F800000u);
+                    if (!r_fin || rb == 0x80000000u || rb == 0x00000000u) {
+                        if (rb != gb) bits_ok = false;
+                    } else if ((gb & 0x7F800000u) == 0x7F800000u || fabsf(gpu_nm[i] - ref_nm[i]) > 1e-4f) {
+                        bits_ok = false;
+                    }
+                }
+                ok_nanmask = bits_ok;
+                cudaFree(d_bnm); cudaFree(d_rnm); cudaFree(d_cnm); cudaFree(d_onm);
+            }
+        }
+
+        SCAR_VERIFY(ok_d4_rb && ok_proj && ok_chg05 && ok_nanmask,
+                    "11.1b (Gate 10.9t/CHG-05/POPCNT_NANMASK) SciCUDA D4/G0/-0/CSR/RAW_BYPASS/OOB (d4=%.2e rb=%.2e nz=%d oob=%d) & ObliqueProj (oop=%.2e inp=%.2e ovr=%d) & CHG-05(1.5e38 rel=%.2e) & NaNMask=%d",
                     max_diff_d4, max_diff_rb, neg_zero_ok ? 1 : 0, oob_zero_ok ? 1 : 0,
-                    max_diff_oop, max_diff_inp, rc_over_rank, max_rel_hi);
+                    max_diff_oop, max_diff_inp, rc_over_rank, max_rel_hi, ok_nanmask ? 1 : 0);
     }
 
     /* --- 11.2 O(1) Macro-Cycle Arena (M=4 == M=1), Step-Wise GS/BS Adjoints (do_heal=0), V1 Point3D --- */
