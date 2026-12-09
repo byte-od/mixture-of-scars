@@ -111,15 +111,19 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
   clang -std=c11 "${SAN_FLAGS[@]}" -DSCAR_HAS_METAL=1 tests/test_scar_scientific_adversarial.c \
     build_san/libscar_metal_infer.dylib build_san/libscar_codec.dylib -Wl,-rpath,@loader_path \
     -framework Metal -framework Foundation -o build_san/test_scar_scientific_adversarial -lm
+  clang -std=c11 "${SAN_FLAGS[@]}" -DSCAR_HAS_METAL=1 tools/scar_physics_bench.c \
+    build_san/libscar_metal_infer.dylib build_san/libscar_codec.dylib -Wl,-rpath,@loader_path \
+    -framework Metal -framework Foundation -o build_san/scar-physics-bench -lm
 else
   clang -std=c11 "${SAN_FLAGS[@]}" tests/test_scar_scientific_adversarial.c \
     "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/test_scar_scientific_adversarial "${SAN_HOST_LIBS[@]}"
+  clang -std=c11 "${SAN_FLAGS[@]}" tools/scar_physics_bench.c \
+    "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar-physics-bench "${SAN_HOST_LIBS[@]}"
 fi
 
 clang -std=c11 "${SAN_FLAGS[@]}" src/cli/scar_cli.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar-cli "${SAN_HOST_LIBS[@]}"
 clang -std=c11 "${SAN_FLAGS[@]}" src/cli/scar_lean_main.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar_lean_cpu "${SAN_HOST_LIBS[@]}"
 clang -std=c11 "${SAN_FLAGS[@]}" tools/scar_expand_isometric.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar_expand_isometric "${SAN_HOST_LIBS[@]}"
-clang -std=c11 "${SAN_FLAGS[@]}" tools/scar_physics_bench.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar-physics-bench "${SAN_HOST_LIBS[@]}"
 clang -std=c11 "${SAN_FLAGS[@]}" tests/test_c99_phase0.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/test_c99_phase0 "${SAN_HOST_LIBS[@]}"
 clang -std=c11 "${SAN_FLAGS[@]}" tests/test_scar_lean_native.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/test_scar_lean_native "${SAN_HOST_LIBS[@]}"
 

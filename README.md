@@ -59,28 +59,25 @@ make -C native -j8 cuda
 
 ---
 
-## 3. Verified Sovereign Physics Lab Benchmarks (10 Public Archives · 16 SHA-256 Files)
+## 3. Verified Sovereign Physics Lab Benchmarks (8 Solutions · 10 Public Archives · 16 SHA-256 Files)
 
 Run locally (requires raw public archives in `data/public_physical_benchmarks/` matching `manifest_expanded_v2_sha256.json`):
 ```bash
 make -C native -f Makefile.physics clean gates
 ```
 
-Measured on Apple M2 (`-O3`, `4.81s`, **`70,959` adversarial assertions, `0` failures**, `0` external shared libraries via `otool -L`):
+Measured on Apple M2 (`-O3`, `6.62s`, **`70,959` adversarial assertions, `0` failures**, `16/16` SHA-256 files active, `0` external shared libraries via `otool -L` `8/8`, no CPU/Metal/CUDA cross-backend parity required):
 
-| Benchmark | Format / Domain | Sovereign Native Result |
+| Physics Lab Solution | Benchmark / Domain | Sovereign Native Result |
 | :--- | :--- | :--- |
-| **1. NASA Spitzer IRAC** `[513×1025]` | FITS Astronomy | `VQ4 10.78x` (`RMSE=8.3235`, `0.32–0.42 µs` `O(1)` gather) · `E8 17.49x` (`RMSE=19.2331`) · $L_\infty \le 12$: `5.41x` |
-| **2. CSO Bolocam GPS** `[638×640]` | FITS Sub-mm | `VQ4 10.42x` (`RMSE=0.05145`) · `E8 16.14x` (`RMSE=0.13092`, `zero_bleed=0.0`) |
-| **3. ROSAT All-Sky X-Ray** `[240×480]` | FITS X-Ray | `VQ4 8.36x` (`RMSE=31.4550`) · `E8 11.78x` (`RMSE=61.4285`, `zero_bleed=0.0`) |
-| **4. FCRAO L1448 3D** `[53×105×105]` | FITS 3D Cube | `SCARNDv1 19.17x` (`RMSE=0.13462 K`) |
-| **5. NOAA OISST 3D** `[12×180×360]` | NetCDF-3 Climate | `SCARNDv1 19.64x` (`Ocean RMSE=0.3410 °C`, `Land/Antarctica bleed=0.000000 °C`) |
-| **6. IRIS Tohoku Mw 9.1** `[336×640]` | GeoCSV Seismic | `VQ4 10.52x` (`RMSE=30351.2`) · `E8 16.59x` (`RMSE=91911.7`) · $L_\infty \le 5000$: honest `RAW_BYPASS` `1.00x` |
-| **7. MIT-BIH 119 Holter** `[2030×640]` | WFDB-212 ECG | `VQ4 11.64x` (`SNR=20.65 dB`) · `E8 18.60x` · IEC $\pm 50\,\mu\text{V}$: `1.30x` |
-| **8a. PhysioNet 64-Ch EEG** | EDF+C `SCache O(1)` | `BIORTH=0.9885` vs `FD=0.9776` ($\Delta\text{bytes}=0$) |
-| **8b. NASA Shuttle Class-5** | PKZIP `SCache O(1)` | `BIORTH=0.5554` vs `FD=-0.3303` ($\Delta\text{bytes}=0$) |
-| **9a. LIGO GW150914 H1** ($10^{-19}$) | GZIP Strain + `P_biorth` | `Behrens–Scharf + VQ4` `merger_cos=0.78508` (`10.40x`) |
-| **9b. Oblique -60 dB RFI** ($31.8^\circ$) | Subspace Nulling | `Behrens P_biorth 100.0%` (`cos=0.99999`) vs `Orth P_perp 27.7%` |
+| **1. `.scar v6` 1D & `SC2DSCAR v3` Bilateral Ruiz** | `Tohoku` 1D · `[32×77]` `1e-12` vs `1e+6` · `Spitzer` | 1D `VQ4 9.12x` / `E8 12.76x` · `v3` `[32×77]` 18-decade `3.67x` (`row0 1e-12 rel_rmse=0.01530`, `0` trans-row bleed) · `Spitzer 6.77x` (`0-malloc` arena) |
+| **2. `SC2DSCAR v2` 2D Biorthogonal + `ADAPTIVE_D4` + `POPCNT_NANMASK`** | `Spitzer`, `Bolocam`, `ROSAT`, `Tohoku`, `MIT-BIH` | `Spitzer`: `VQ4 10.78x` (`RMSE=8.3235`), `ADAPTIVE_D4 10.56x` (`RMSE=8.2727`), `E8 17.49x`, $L_\infty \le 12$: `5.41x` · `Bolocam`: `10.42x`/`16.14x` (`zero_bleed=0.0`) & raw FITS `20,399/20,399` (`100%`) `NaN`s (`VQ4 10.36x`, `E8 0-sp 16.76x`) · `ROSAT`: `8.36x`/`11.78x` (`bleed=0.0`) · `Tohoku`: `10.52x`/`16.59x` (`RAW_BYPASS` $L_\infty$) · `MIT-BIH`: `11.64x` (`SNR=20.65 dB`), IEC $\pm 50\,\mu\text{V}$ `1.30x` |
+| **3. `ScarBlockViewV6` Zero-Copy `mmap` Gather $\mathcal{O}(1)$** | `NASA Spitzer` (`CPU C11` & `Apple Metal bytesNoCopy`) | CPU C11: `E8 0.300 µs/blk`, `VQ4 0.318 µs/blk` · **Apple Metal Zero-Copy (`4096` blk batch):** `E8 0.255 µs/blk` (`1,002.1 MB/s`), `VQ4 0.373 µs/blk` (`686.2 MB/s`) |
+| **4. `SCARNDv1` 3D/N-D Spectral-Tucker & $\mathcal{O}(k_{\text{spec}})$ Strip** | `FCRAO 3D` `[53×105×105]` · `NOAA OISST 3D` `[12×180×360]` | `FCRAO`: `19.17x` (`RMSE=0.13462 K`, strip `8.14 µs`) · `NOAA`: `19.64x` (`Ocean RMSE=0.3410 °C`, `Land/Antarctica bleed=0.000000 °C`, strip `1.79 µs`) |
+| **5. `SZR6 v2` 14-Dtype Strided `Zarr v3`** | `F64` `LIGO H1` ($10^{-19}$) · `C64` FFT · `I64` BE · Strided | `F64 LIGO`: `20.74x` (`rel_rmse=0.05289`) · `C64 FFT`: `9.51x` (`rel_rmse=0.03057`) · `I64 BE`: `EXACT` · `ScarStrideView` in-place: `EXACT` |
+| **6. `ScarPhysicalSCacheO1` ($\Delta\text{bytes}=0$) + `.uscar v2` `RRR` + GDPR `0x00`** | `PhysioNet EEG` (`R01/R02/R04`) · `NASA Shuttle` · `MIT-BIH 444 PVCs` | `EEG`: `BIORTH=0.9885` > `FD=0.9776` · `Shuttle`: `BIORTH=+0.5554` vs `FD=-0.3303` · `MIT-BIH 444 PVCs`: `Tsallis-1.5=0.9766` (`7.82 µs/query`) · `.uscar v2` `RRR`: `evicted_recall_cos=1.0000`, `0x00_ooc=EXACT`, **GDPR `0x00` wipe `65.0 µs` (`CRC_OK`)** |
+| **7. `ScarObliqueProjector` (Branches `A/B/C/AUTO`) & Metal GPU** | `LIGO GW150914 H1+L1` ($10^{-19}$) · `-60 dB` RFI · `100×` Blind Coexistence | `LIGO H1`: `merger_cos=0.78508` (`10.40x`) · `LIGO L1`: `merger_cos=0.72673` (`10.40x`) · `-60 dB` RFI: `Behrens P_biorth 100.0%` (`cos=0.99999`) vs `Orth 27.7%` · `Branch C Blind OSP`: `jammer_amp_ratio=1.0000x`, `nojam_thermal_gain=1.00x` · **Metal Zero-Copy `[64×4096]`:** `0.47–0.78 ms` (`1,353–2,238 MB/s`) |
+| **8. Zero-Dep Physics Lab DSP & Controlled Testbeds** | `IRIS Tohoku` `STA/LTA` · `2D Burgers` Shock · `50k` Black-Box | `STA/LTA` after `VQ4`: `profile_cos=0.99687` · `2D Burgers [256×256]`: `VQ4 9.39x` / `E8 14.84x` · `50,000`-frame black-box: `SCache 4/4` (`early_fault_cos=1.0000`, `delta=0`) vs `Ring-512 0/4` |
 
 ### Sovereign CUDA 80GB Post-Backprop Training & Crystal Convergence
 

@@ -82,14 +82,17 @@ ifeq ($(UNAME_S),Darwin)
 	$(CC) $(CFLAGS_BASE) $(HAS_METAL_DEF) tests/test_scar_scientific_adversarial.c \
 	    $(BUILD)/libscar_scientific_metal.$(SHARED_EXT) $(BUILD)/libscar_scientific.$(SHARED_EXT) \
 	    $(RPATH_FLAG) $(METAL_LIBS) -o $(BUILD)/test_scar_scientific_adversarial $(HOST_LIBS)
+	$(CC) $(CFLAGS_BASE) $(HAS_METAL_DEF) tools/scar_physics_bench.c \
+	    $(BUILD)/libscar_scientific_metal.$(SHARED_EXT) $(BUILD)/libscar_scientific.$(SHARED_EXT) \
+	    $(RPATH_FLAG) $(METAL_LIBS) -o $(BUILD)/scar-physics-bench $(HOST_LIBS)
 else
 	$(CC) $(CFLAGS_BASE) tests/test_scar_scientific_adversarial.c \
 	    $(BUILD)/libscar_scientific.$(SHARED_EXT) \
 	    $(RPATH_FLAG) -o $(BUILD)/test_scar_scientific_adversarial $(HOST_LIBS)
-endif
 	$(CC) $(CFLAGS_BASE) tools/scar_physics_bench.c \
 	    $(BUILD)/libscar_scientific.$(SHARED_EXT) \
 	    $(RPATH_FLAG) -o $(BUILD)/scar-physics-bench $(HOST_LIBS)
+endif
 
 build_san: $(BUILD_SAN)
 	$(CC) -std=c11 $(SAN_FLAGS) $(DYLIB_SCI) $(CORE_RO_SRCS) $(SCI_SRCS) -o $(BUILD_SAN)/libscar_scientific.$(SHARED_EXT) $(HOST_LIBS)
@@ -106,14 +109,17 @@ ifeq ($(UNAME_S),Darwin)
 	$(CC) -std=c11 $(SAN_FLAGS) $(HAS_METAL_DEF) tests/test_scar_scientific_adversarial.c \
 	    $(BUILD_SAN)/libscar_scientific_metal.$(SHARED_EXT) $(BUILD_SAN)/libscar_scientific.$(SHARED_EXT) \
 	    $(RPATH_FLAG) $(METAL_LIBS) -o $(BUILD_SAN)/test_scar_scientific_adversarial $(HOST_LIBS)
+	$(CC) -std=c11 $(SAN_FLAGS) $(HAS_METAL_DEF) tools/scar_physics_bench.c \
+	    $(BUILD_SAN)/libscar_scientific_metal.$(SHARED_EXT) $(BUILD_SAN)/libscar_scientific.$(SHARED_EXT) \
+	    $(RPATH_FLAG) $(METAL_LIBS) -o $(BUILD_SAN)/scar-physics-bench $(HOST_LIBS)
 else
 	$(CC) -std=c11 $(SAN_FLAGS) tests/test_scar_scientific_adversarial.c \
 	    $(BUILD_SAN)/libscar_scientific.$(SHARED_EXT) \
 	    $(RPATH_FLAG) -o $(BUILD_SAN)/test_scar_scientific_adversarial $(HOST_LIBS)
-endif
 	$(CC) -std=c11 $(SAN_FLAGS) tools/scar_physics_bench.c \
 	    $(BUILD_SAN)/libscar_scientific.$(SHARED_EXT) \
 	    $(RPATH_FLAG) -o $(BUILD_SAN)/scar-physics-bench $(HOST_LIBS)
+endif
 
 gates:
 	@echo "=== [Physics Gate 1/5] Headers C11 & C++20 (-Wall -Wextra -Wconversion -Wshadow -Werror) ==="
@@ -156,10 +162,11 @@ endif
 	$(MAKE) -f Makefile.physics build_prod
 ifeq ($(UNAME_S),Darwin)
 	/usr/bin/lockf -k /tmp/scar_mps_gpu.lock env SCAR_REQUIRE_PHYSICS_CORPUS=1 ./$(BUILD)/test_scar_scientific_adversarial
+	/usr/bin/lockf -k /tmp/scar_mps_gpu.lock ./$(BUILD)/scar-physics-bench bench-all --data-dir ../data/public_physical_benchmarks --out $(BUILD)/scar_physics_native_audit.txt --stel $(BUILD)/scar_physics_native_audit.stel
 else
 	SCAR_REQUIRE_PHYSICS_CORPUS=1 ./$(BUILD)/test_scar_scientific_adversarial
-endif
 	./$(BUILD)/scar-physics-bench bench-all --data-dir ../data/public_physical_benchmarks --out $(BUILD)/scar_physics_native_audit.txt --stel $(BUILD)/scar_physics_native_audit.stel
+endif
 	@echo "=== ALL 5 SCIENTIFIC & PHYSICS LAB SOVEREIGN GATES PASSED 100% ==="
 
 clean:
