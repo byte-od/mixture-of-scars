@@ -1201,7 +1201,11 @@ size_t scar_sci2d_encode_to_buf(
                             );
                             if (d_err > (double)cfg.max_rel_err * elem_ref) need_spike = 1;
                         }
-                    } else if (spike_cap > 0u && d_err > 0.0) {
+                    } else if (spike_cap > 0u &&
+                               (d_err > 0.0 || (orig_bits == 0x80000000u && rec_bits != 0x80000000u))) {
+                        if (err == 0.0f) {
+                            err = 1.40129846432481707e-45f; /* FLT_TRUE_MIN: lowest positive Top-K heap priority */
+                        }
                         need_spike = 2;
                     }
                 }

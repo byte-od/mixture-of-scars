@@ -127,11 +127,17 @@ gates:
 	$(CXX) -std=c++20 -x cuda --cuda-gpu-arch=sm_80 --cuda-host-only -nocudainc -nocudalib -D__CUDACC__ \
 	    -I$(CUDA_STUB) $(INCLUDES) -Isrc/cuda -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only src/cuda/scar_scientific_cuda.cu
 	@echo "=== [Physics Gate 3/5] Static Sovereignty Audit (Zero-Autograd / Zero-Gaussian / Zero-Legacy) ==="
-	@if grep -rnE '(\.backward\(|torch::|torch\.|autograd::|curand_normal|normal_distribution|\brandn\(|\berff?\(|\bexpf?\(-)' \
+	@if grep -rnE '(\.backward\(|torch::|torch\.|autograd::|curand_normal|normal_distribution|\brandn\(|\berfc?f?\(|\bexpf?\(-)' \
 	    include/scar_scientific_codec.h include/scar_physics_lab.h \
 	    src/c99/scar_scientific_*.c src/physics/ src/metal/scar_scientific_metal.mm \
 	    src/cuda/scar_scientific_cuda.cu tools/scar_physics_bench.c tests/test_scar_scientific_adversarial.c; then \
 	    echo "[FAIL] Forbidden token detected!" >&2; exit 1; \
+	fi
+	@if grep -rnE '(\bO_TRUNC\b|\bfopen\s*\([^,]+,\s*"[wa])' \
+	    include/scar_scientific_codec.h include/scar_physics_lab.h \
+	    src/c99/scar_scientific_*.c src/physics/ src/metal/scar_scientific_metal.mm \
+	    src/cuda/scar_scientific_cuda.cu tools/scar_physics_bench.c; then \
+	    echo "[FAIL] Non-atomic O_TRUNC or write-mode fopen() detected!" >&2; exit 1; \
 	fi
 	@echo "=== [Physics Gate 4/5] ASan + UBSan + Alignment + -Werror Suite ==="
 	$(MAKE) -f Makefile.physics build_san

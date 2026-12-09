@@ -607,7 +607,14 @@ static int cmd_train(int argc, char** argv) {
     }
 
     char* p1_best_lean_tmp = NULL;
-    if (auto_grow && scar_lean_reserve_unique_tmp_path(best_path, &p1_best_lean_tmp) != 0) {
+    char* p1_best_uscar_tmp = NULL;
+    int has_p1_best_uscar = 0;
+    if (auto_grow &&
+        (scar_lean_reserve_unique_tmp_path(best_path, &p1_best_lean_tmp) != 0 ||
+         (has_uscar && p1_uscar != NULL &&
+          scar_lean_reserve_unique_tmp_path(best_uscar_path, &p1_best_uscar_tmp) != 0))) {
+        if (p1_best_lean_tmp != NULL) { unlink(p1_best_lean_tmp); free(p1_best_lean_tmp); }
+        if (p1_best_uscar_tmp != NULL) { unlink(p1_best_uscar_tmp); free(p1_best_uscar_tmp); }
         scar_cpu_bus_state_free(&st);
         scar_lean_cpu_free(tr);
         free(batch_buf); free(ooc_buf);
@@ -705,12 +712,16 @@ static int cmd_train(int argc, char** argv) {
         if (ckpt_now && scar_isfinite_f32(m.loss_tsallis_cap) && m.loss_tsallis_cap >= 0.0f &&
             (!best_saved || m.loss_tsallis_cap < best_loss)) {
             if (auto_grow) {
-                if (scar_lean_cpu_export_v9(tr, p1_best_lean_tmp) != 0) {
+                if (scar_lean_cpu_export_v9(tr, p1_best_lean_tmp) != 0 ||
+                    (p1_best_uscar_tmp != NULL && scar_copy_file_atomic(uscar_path, p1_best_uscar_tmp) != 0)) {
                     rc = 1;
                     break;
                 }
                 best_loss = m.loss_tsallis_cap;
                 best_saved = 1;
+                if (p1_best_uscar_tmp != NULL) {
+                    has_p1_best_uscar = 1;
+                }
             } else {
                 if (scar_lean_cpu_export_v9(tr, best_path) != 0 ||
                     (has_uscar && scar_copy_file_atomic(uscar_path, best_uscar_path) != 0)) {
@@ -742,6 +753,7 @@ static int cmd_train(int argc, char** argv) {
                                          tm, te, tk, 1, e3d_ovr) != 0) {
                 rc = 1;
             } else {
+                int copied_best_from_final = 0;
                 if (best_saved) {
                     /* R2-SOV-02: Promote Phase-1 best Lean snapshot to exact target Titan dim td */
                     if (scar_promote_and_grow_v9(p1_best_lean_tmp, best_path, td, td, td, tdk,
@@ -753,11 +765,16 @@ static int cmd_train(int argc, char** argv) {
                         rc = 1;
                     } else {
                         best_saved = 1;
+                        copied_best_from_final = 1;
                         best_loss = last_loss;
                     }
                 }
-                if (rc == 0 && has_uscar && scar_copy_file_atomic(uscar_path, best_uscar_path) != 0) {
-                    rc = 1;
+                if (rc == 0 && has_uscar) {
+                    const char* best_uscar_src = (has_p1_best_uscar && !copied_best_from_final)
+                        ? p1_best_uscar_tmp : uscar_path;
+                    if (scar_copy_file_atomic(best_uscar_src, best_uscar_path) != 0) {
+                        rc = 1;
+                    }
                 }
                 if (rc == 0) {
                     printf("[scar_lean auto-grow | Phase-1 Handoff] trigger=%s@%u | V1 consolidated + 7-axis Zero-Shock promoted d=%u->%u M=%u->%u E=%u->%u K=%u->%u -> '%s'\n",
@@ -787,6 +804,10 @@ static int cmd_train(int argc, char** argv) {
     if (p1_best_lean_tmp != NULL) {
         unlink(p1_best_lean_tmp);
         free(p1_best_lean_tmp);
+    }
+    if (p1_best_uscar_tmp != NULL) {
+        unlink(p1_best_uscar_tmp);
+        free(p1_best_uscar_tmp);
     }
 
     double bytes_sec = ((double)steps_executed * (double)bt * 1000.0) / fmax(dt_ms, 1e-6);

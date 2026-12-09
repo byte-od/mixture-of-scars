@@ -302,8 +302,13 @@ static int map_file_zero_copy_metal(
     }
     scar_mmap_close(&v);
 
-    int fd = ::open(path, O_RDONLY);
+    uint64_t chk_sz64 = 0ULL;
+    int fd = scar_open_regular_fd(path, 0, &chk_sz64);
     if (fd < 0) return -3;
+    if (chk_sz64 == 0ULL || chk_sz64 != (uint64_t)raw_len) {
+        ::close(fd);
+        return -3;
+    }
 
     void* ptr = MAP_FAILED;
     if (prefer_shared_map) {

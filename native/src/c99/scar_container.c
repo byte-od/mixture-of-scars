@@ -148,6 +148,47 @@ uint32_t scar_crc32_compute(const void* data, size_t len, uint32_t seed) {
  * 2. POSIX Zero-Copy Mmap Helper
  * ============================================================================ */
 
+int scar_open_regular_fd(const char* path, int writable, uint64_t* out_size) {
+    if (out_size != NULL) {
+        *out_size = 0ULL;
+    }
+    if (path == NULL || path[0] == '\0') {
+        return -1;
+    }
+    int oflags = (writable ? O_RDWR : O_RDONLY) | O_NONBLOCK;
+    int fd = open(path, oflags);
+    if (fd < 0) {
+        return -1;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) || st.st_size < 0) {
+        close(fd);
+        return -1;
+    }
+    int cur_fl = fcntl(fd, F_GETFL);
+    if (cur_fl < 0 || fcntl(fd, F_SETFL, cur_fl & ~O_NONBLOCK) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (out_size != NULL) {
+        *out_size = (uint64_t)st.st_size;
+    }
+    return fd;
+}
+
+FILE* scar_fopen_regular_ro(const char* path) {
+    int fd = scar_open_regular_fd(path, 0, NULL);
+    if (fd < 0) {
+        return NULL;
+    }
+    FILE* f = fdopen(fd, "rb");
+    if (f == NULL) {
+        close(fd);
+        return NULL;
+    }
+    return f;
+}
+
 int scar_mmap_open(const char* path, int writable, ScarMmapView* out_view) {
     if (out_view != NULL) {
         memset(out_view, 0, sizeof(*out_view));
@@ -157,19 +198,21 @@ int scar_mmap_open(const char* path, int writable, ScarMmapView* out_view) {
         return -1;
     }
 
-    int oflags = writable ? O_RDWR : O_RDONLY;
-    int fd = open(path, oflags);
+    uint64_t sz64 = 0ULL;
+    int fd = scar_open_regular_fd(path, writable, &sz64);
     if (fd < 0) {
         return -1;
     }
-
-    struct stat st;
-    if (fstat(fd, &st) != 0 || st.st_size <= 0) {
+    if (sz64 == 0ULL
+#if SIZE_MAX < UINT64_MAX
+        || sz64 > (uint64_t)SIZE_MAX
+#endif
+    ) {
         close(fd);
         return -1;
     }
 
-    size_t sz = (size_t)st.st_size;
+    size_t sz = (size_t)sz64;
     int prot = writable ? (PROT_READ | PROT_WRITE) : PROT_READ;
     int mflags = writable ? MAP_SHARED : MAP_PRIVATE;
     void* ptr = mmap(NULL, sz, prot, mflags, fd, 0);
@@ -202,8 +245,45 @@ void scar_mmap_close(ScarMmapView* view) {
     view->fd = -1;
 }
 
-static int scar_canonicalize_path(const char* path, char* out, size_t out_cap) {
-    if (path == NULL || path[0] == '\0' || out == NULL || out_cap < 2u) return -1;
+typedef struct ScarCanonPathInfo {
+    char   canon[PATH_MAX];
+    size_t suffix_off;
+    size_t missing_depth;
+    int    has_ancestor_id;
+    int    case_insensitive;
+    dev_t  ancestor_dev;
+    ino_t  ancestor_ino;
+} ScarCanonPathInfo;
+
+static int scar_fs_ancestor_case_insensitive(const char* ancestor_path) {
+#ifdef _PC_CASE_SENSITIVE
+    long cs = pathconf(ancestor_path, _PC_CASE_SENSITIVE);
+    if (cs == 0L) return 1;
+    if (cs == 1L) return 0;
+#endif
+#ifdef __APPLE__
+    (void)ancestor_path;
+    return 1;
+#else
+    (void)ancestor_path;
+    return 0;
+#endif
+}
+
+static int scar_ascii_strcasecmp(const char* s1, const char* s2) {
+    while (*s1 != '\0' && *s2 != '\0') {
+        unsigned char c1 = (unsigned char)*s1++;
+        unsigned char c2 = (unsigned char)*s2++;
+        if (c1 >= 'A' && c1 <= 'Z') c1 = (unsigned char)(c1 + ('a' - 'A'));
+        if (c2 >= 'A' && c2 <= 'Z') c2 = (unsigned char)(c2 + ('a' - 'A'));
+        if (c1 != c2) return (int)c1 - (int)c2;
+    }
+    return (int)(unsigned char)*s1 - (int)(unsigned char)*s2;
+}
+
+static int scar_canonicalize_path_ex(const char* path, ScarCanonPathInfo* out_info) {
+    if (path == NULL || path[0] == '\0' || out_info == NULL) return -1;
+    memset(out_info, 0, sizeof(*out_info));
     size_t plen = strlen(path);
     if (plen >= PATH_MAX) return -1;
 
@@ -293,9 +373,9 @@ static int scar_canonicalize_path(const char* path, char* out, size_t out_cap) {
 
         if (S_ISLNK(lst.st_mode)) {
             if (++hops > 128) return -1;
-            char link_buf[PATH_MAX];
-            ssize_t rl = readlink(res, link_buf, sizeof(link_buf) - 1u);
-            if (rl <= 0 || (size_t)rl >= sizeof(link_buf)) return -1;
+            char link_buf[PATH_MAX + 1];
+            ssize_t rl = readlink(res, link_buf, sizeof(link_buf));
+            if (rl <= 0 || (size_t)rl >= PATH_MAX) return -1;
             size_t l_len = (size_t)rl;
             link_buf[l_len] = '\0';
 
@@ -351,8 +431,42 @@ static int scar_canonicalize_path(const char* path, char* out, size_t out_cap) {
         }
     }
 
-    if (res_len >= out_cap) return -1;
-    memcpy(out, res, res_len + 1u);
+    if (res_len >= sizeof(out_info->canon)) return -1;
+    memcpy(out_info->canon, res, res_len + 1u);
+    out_info->missing_depth = missing_depth;
+
+    struct stat ast;
+    if (missing_depth == 0u) {
+        out_info->suffix_off = res_len;
+        if (stat(res, &ast) != 0 && lstat(res, &ast) != 0) {
+            return -1;
+        }
+        out_info->has_ancestor_id = 1;
+        out_info->ancestor_dev = ast.st_dev;
+        out_info->ancestor_ino = ast.st_ino;
+    } else {
+        size_t split = res_len;
+        for (size_t d = 0u; d < missing_depth; ++d) {
+            while (split > 0u && res[split - 1u] != '/') {
+                --split;
+            }
+            if (split == 0u) return -1;
+            --split;
+        }
+        out_info->suffix_off = split + 1u;
+        size_t anc_len = (split == 0u) ? 1u : split;
+        char saved_ch = res[anc_len];
+        res[anc_len] = '\0';
+        if (stat(res, &ast) != 0) {
+            res[anc_len] = saved_ch;
+            return -1;
+        }
+        out_info->has_ancestor_id = 1;
+        out_info->ancestor_dev = ast.st_dev;
+        out_info->ancestor_ino = ast.st_ino;
+        out_info->case_insensitive = scar_fs_ancestor_case_insensitive(res);
+        res[anc_len] = saved_ch;
+    }
     return 0;
 }
 
@@ -373,15 +487,31 @@ int scar_paths_may_alias(const char* a, const char* b) {
         }
     }
 
-    char ca[PATH_MAX];
-    char cb[PATH_MAX];
+    ScarCanonPathInfo ia, ib;
     /* Fail closed (1) if either non-empty path is unresolvable (e.g. symlink loop, ENOTDIR, or PATH_MAX overflow) */
-    if (scar_canonicalize_path(a, ca, sizeof(ca)) != 0 ||
-        scar_canonicalize_path(b, cb, sizeof(cb)) != 0) {
+    if (scar_canonicalize_path_ex(a, &ia) != 0 ||
+        scar_canonicalize_path_ex(b, &ib) != 0) {
         return 1;
     }
-    if (strcmp(ca, cb) == 0) {
+    if (strcmp(ia.canon, ib.canon) == 0) {
         return 1;
+    }
+    if (ia.has_ancestor_id && ib.has_ancestor_id &&
+        ia.missing_depth == ib.missing_depth &&
+        ia.ancestor_dev == ib.ancestor_dev &&
+        ia.ancestor_ino == ib.ancestor_ino) {
+        if (ia.missing_depth == 0u) {
+            return 1;
+        }
+        const char* sa_suf = ia.canon + ia.suffix_off;
+        const char* sb_suf = ib.canon + ib.suffix_off;
+        if (strcmp(sa_suf, sb_suf) == 0) {
+            return 1;
+        }
+        if ((ia.case_insensitive || ib.case_insensitive) &&
+            scar_ascii_strcasecmp(sa_suf, sb_suf) == 0) {
+            return 1;
+        }
     }
     return 0;
 }
@@ -467,14 +597,8 @@ int scar_copy_file_atomic(const char* src_path, const char* dst_path) {
     char* tmp_path = (char*)malloc(tmp_cap);
     if (tmp_path == NULL) return -1;
 
-    int fd_in = open(src_path, O_RDONLY);
+    int fd_in = scar_open_regular_fd(src_path, 0, NULL);
     if (fd_in < 0) {
-        free(tmp_path);
-        return -1;
-    }
-    struct stat st_in;
-    if (fstat(fd_in, &st_in) != 0 || !S_ISREG(st_in.st_mode)) {
-        close(fd_in);
         free(tmp_path);
         return -1;
     }

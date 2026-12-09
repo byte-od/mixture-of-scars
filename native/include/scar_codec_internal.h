@@ -10,6 +10,7 @@
 #define SCAR_CODEC_INTERNAL_H
 
 #include "scar_model_layout.h"
+#include <stdio.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -135,6 +136,8 @@ size_t scar_zarr3_nd_decode_f32_contiguous_internal(
  * ============================================================================ */
 
 int scar_write_all_fd(int fd, const void* buf, size_t len);
+int scar_open_regular_fd(const char* path, int writable, uint64_t* out_size);
+FILE* scar_fopen_regular_ro(const char* path);
 int scar_paths_may_alias(const char* a, const char* b);
 int scar_open_unique_tmp_fd(const char* dst_path, char* out_tmp_path, size_t tmp_cap);
 int scar_write_buffer_atomic(const char* dst_path, const void* data, size_t byte_len);

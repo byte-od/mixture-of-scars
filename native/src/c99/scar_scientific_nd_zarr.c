@@ -511,7 +511,8 @@ size_t scar_nd_encode_to_buf(
                         );
                         if (d_err > (double)cfg.spatial_cfg.max_rel_err * elem_ref) emit = 1;
                     }
-                } else if (!orig_is_finite || d_err > 0.0) {
+                } else if (!orig_is_finite || d_err > 0.0 ||
+                           (orig_bits == 0x80000000u && rec_bits != 0x80000000u)) {
                     emit = 2;
                 }
                 uint32_t fidx = (uint32_t)((size_t)t * (size_t)m_spatial + m);
@@ -524,6 +525,9 @@ size_t scar_nd_encode_to_buf(
                     }
                 } else if (emit == 2) {
                     float err_f = (float)d_err;
+                    if (err_f == 0.0f && orig_is_finite) {
+                        err_f = 1.40129846432481707e-45f; /* FLT_TRUE_MIN: lowest positive Top-K heap priority */
+                    }
                     if (num_3d_sp < max_3d_sp) {
                         sp_cands[num_3d_sp].abs_err = err_f;
                         sp_cands[num_3d_sp].flat_idx = fidx;
@@ -1165,7 +1169,10 @@ size_t scar_zarr3_nd_max_encoded_bytes(const ScarStrideView* src_view, const Sca
         ScarNDConfig nd_cfg;
         scar_nd_default_config(&nd_cfg, (src_view->shape[0] < 8ULL) ? (uint32_t)src_view->shape[0] : 8u,
                                (cfg != NULL) ? cfg->codec_mode : SCAR_SCI2D_CODEC_D4_VQ4);
-        if (cfg != NULL) nd_cfg.spatial_cfg = *cfg;
+        if (cfg != NULL) {
+            nd_cfg.spatial_cfg = *cfg;
+            nd_cfg.max_3d_spikes = cfg->max_point_spikes;
+        }
         core_cap64 = (uint64_t)scar_nd_max_encoded_bytes(src_view->shape, src_view->ndim, &nd_cfg);
     } else {
         uint64_t rows64 = (src_view->ndim >= 2u) ? src_view->shape[0] : 1ULL;
@@ -1335,6 +1342,7 @@ size_t scar_zarr3_nd_encode_strided(
     double amin_nz_d = DBL_MAX;
     int has_nz_d = 0;
     int has_special_float = 0;
+    int has_special_f64 = 0;
     for (uint64_t i = 0ULL; i < numel; ++i) {
         scar_read_strided_elem(src_view, coords, elem);
         if (src_view->dtype == SCAR_ZARR_DTYPE_C64) {
@@ -1354,6 +1362,12 @@ size_t scar_zarr3_nd_encode_strided(
             /* ADV-R3-02: Copy raw 32-bit pattern directly to f32_buf (zero float->double->float sNaN quieting) */
             memcpy(&f32_buf[i], elem, 4u);
         } else if (src_view->dtype == SCAR_ZARR_DTYPE_C128) {
+            uint64_t re_u = 0ULL, im_u = 0ULL;
+            memcpy(&re_u, elem, 8u); memcpy(&im_u, elem + 8u, 8u);
+            if ((re_u & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL || re_u == 0x8000000000000000ULL ||
+                (im_u & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL || im_u == 0x8000000000000000ULL) {
+                has_special_f64 = 1;
+            }
             double re, im;
             memcpy(&re, elem, 8u); memcpy(&im, elem + 8u, 8u);
             f64_buf[2u * i + 0u] = re;
@@ -1373,6 +1387,12 @@ size_t scar_zarr3_nd_encode_strided(
                 uint16_t hb = 0u;
                 memcpy(&hb, elem, 2u);
                 if ((hb & 0x7C00u) == 0x7C00u || hb == 0x8000u) has_special_float = 1;
+            } else if (src_view->dtype == SCAR_ZARR_DTYPE_F64) {
+                uint64_t fu = 0ULL;
+                memcpy(&fu, elem, 8u);
+                if ((fu & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL || fu == 0x8000000000000000ULL) {
+                    has_special_f64 = 1;
+                }
             }
             double v = scar_elem_le_to_f64(elem, src_view->dtype);
             f64_buf[i] = v;
@@ -1437,6 +1457,9 @@ size_t scar_zarr3_nd_encode_strided(
         ScarNDConfig nd_cfg;
         scar_nd_default_config(&nd_cfg, (src_view->shape[0] < 8ULL) ? (uint32_t)src_view->shape[0] : 8u, core_cfg.codec_mode);
         nd_cfg.spatial_cfg = core_cfg;
+        if (cfg_in != NULL) {
+            nd_cfg.max_3d_spikes = core_cfg.max_point_spikes;
+        }
         pay_len = scar_nd_encode_to_buf(f32_buf, src_view->shape, src_view->ndim, &nd_cfg,
                                         arena, dst + pay_off, dst_cap - pay_off);
         zflags |= SCAR_ZND_FLAG_ND_TUCKER;
@@ -1559,8 +1582,12 @@ size_t scar_zarr3_nd_encode_strided(
                 patch_len = (size_t)np * sizeof(ScarZarrPatchEntryU64);
             }
         }
-    } else if (is_f64_family && (wide_f64_span || cfg.abs_tolerance > 0.0 || cfg.max_rel_err > 0.0f)) {
-        /* CHG-01 / CH-2 / R2-MATH-02: Complete F64/C128 F64_PATCH verification with bit-exact raw NaN/sNaN/-0.0 preservation */
+    } else if (is_f64_family &&
+               (wide_f64_span || cfg.abs_tolerance > 0.0 || cfg.max_rel_err > 0.0f ||
+                (has_special_f64 && cfg.max_point_spikes > 0u))) {
+        /* CHG-01 / CH-2 / R2-MATH-02 / R3-MATH-ZARR-01: F64/C128 F64_PATCH (wide/bounded + Top-K specials) with DBL_TRUE_MIN floor */
+        const int f64_bounded_or_wide = (wide_f64_span || cfg.abs_tolerance > 0.0 || cfg.max_rel_err > 0.0f);
+        const double kDblTrueMin = 4.9406564584124654e-324; /* 2^-1074 (IEEE-754 binary64 DBL_TRUE_MIN) */
         size_t dec_n = use_nd_tucker
                            ? scar_nd_decode_from_buf(dst + pay_off, pay_len, arena, f32_rec, f_count, NULL, NULL)
                            : scar_sci2d_decode_from_buf(dst + pay_off, pay_len, arena, f32_rec, f_count, NULL, NULL);
@@ -1590,7 +1617,7 @@ size_t scar_zarr3_nd_encode_strided(
                 int orig_is_finite = ((orig_u64 & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL);
                 int need_patch = 0;
                 if (!orig_is_finite) {
-                    /* Bit-exact NaN/sNaN payload and +/-Inf preservation (eliminates compressed vs RAW_BYPASS asymmetry) */
+                    /* Bit-exact NaN/sNaN 52-bit payload and +/-Inf preservation (bounded, wide & Top-K) */
                     if (orig_u64 != pred_u64) need_patch = 1;
                 } else {
                     double orig_d = f64_buf[fi];
@@ -1599,14 +1626,17 @@ size_t scar_zarr3_nd_encode_strided(
                         int pred_neg = ((pred_u64 >> 63) != 0ULL);
                         if (!isfinite(pred_d)) {
                             need_patch = 1;
-                        } else if (pred_d == 0.0) {
-                            if (orig_neg != pred_neg) need_patch = 1;
-                        } else {
-                            if (orig_neg) need_patch = 1;
-                            else if (cfg.abs_tolerance > 0.0 && fabs(pred_d) > cfg.abs_tolerance) need_patch = 1;
-                            else if (cfg.max_rel_err > 0.0f && fabs(pred_d) > (double)cfg.max_rel_err * 1e-300) need_patch = 1;
+                        } else if (orig_neg) {
+                            if (pred_u64 != 0x8000000000000000ULL) need_patch = 1;
+                        } else if (f64_bounded_or_wide) {
+                            if (pred_d == 0.0) {
+                                if (pred_neg) need_patch = 1;
+                            } else {
+                                if (cfg.abs_tolerance > 0.0 && fabs(pred_d) > cfg.abs_tolerance) need_patch = 1;
+                                else if (cfg.max_rel_err > 0.0f && fabs(pred_d) > (double)cfg.max_rel_err * kDblTrueMin) need_patch = 1;
+                            }
                         }
-                    } else {
+                    } else if (f64_bounded_or_wide) {
                         if (fabsf(f32_buf[fi]) < 1e-30f || f32_rec[fi] == 0.0f || !isfinite(pred_d)) {
                             need_patch = 1;
                         } else if (wide_f64_span && fabsf(f32_buf[fi]) < 1.0f && fabs(orig_d - pred_d) > 0.25 * fabs(orig_d)) {
@@ -1614,9 +1644,11 @@ size_t scar_zarr3_nd_encode_strided(
                         } else if (cfg.abs_tolerance > 0.0 && fabs(orig_d - pred_d) > cfg.abs_tolerance) {
                             need_patch = 1;
                         } else if (cfg.max_rel_err > 0.0f &&
-                                   fabs(orig_d - pred_d) > (double)cfg.max_rel_err * fmax(fabs(orig_d), 1e-300)) {
+                                   fabs(orig_d - pred_d) > (double)cfg.max_rel_err * fmax(fabs(orig_d), kDblTrueMin)) {
                             need_patch = 1;
                         }
+                    } else if (!isfinite(pred_d)) {
+                        need_patch = 1;
                     }
                 }
                 if (need_patch) {
@@ -1633,9 +1665,8 @@ size_t scar_zarr3_nd_encode_strided(
             patch_len = (size_t)np * sizeof(ScarZarrPatchEntryU64);
         }
     } else if (!is_int && !is_f64_family && has_special_float &&
-               (cfg.abs_tolerance > 0.0 || cfg.max_rel_err > 0.0f ||
-                (src_view->dtype == SCAR_ZARR_DTYPE_F16 && cfg.max_point_spikes > 0u))) {
-        /* R2-MATH-02 & ADV-R3-02: Preserve bit-exact F16/F32/C64 sNaN/qNaN/-NaN/+-Inf/-0.0 in bounded-tolerance or F16 Top-K mode */
+               (cfg.abs_tolerance > 0.0 || cfg.max_rel_err > 0.0f || cfg.max_point_spikes > 0u)) {
+        /* R2-MATH-02 / ADV-R3-02 / R3-MATH-ZARR-01: Preserve bit-exact F16/F32/C64 sNaN/qNaN/-NaN/+-Inf/-0.0 in bounded or Top-K mode */
         size_t dec_n = use_nd_tucker
                            ? scar_nd_decode_from_buf(dst + pay_off, pay_len, arena, f32_rec, f_count, NULL, NULL)
                            : scar_sci2d_decode_from_buf(dst + pay_off, pay_len, arena, f32_rec, f_count, NULL, NULL);

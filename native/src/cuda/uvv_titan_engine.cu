@@ -9409,7 +9409,11 @@ extern "C" int scar_titan_cuda_auto_grow_train(
     best_uscar_path[0] = '\0';
     if (uscar_path != nullptr && uscar_path[0] != '\0') {
         if (scar_cli_derive_best_uscar_path(uscar_path, best_uscar_path, sizeof(best_uscar_path)) != 0 ||
-            scar_paths_may_alias(uscar_path, best_uscar_path)) {
+            scar_paths_may_alias(uscar_path, best_uscar_path) ||
+            scar_paths_may_alias(out_sfield_path, uscar_path) ||
+            scar_paths_may_alias(out_sfield_path, best_uscar_path) ||
+            scar_paths_may_alias(rep.best_sfield_path, uscar_path) ||
+            scar_paths_may_alias(rep.best_sfield_path, best_uscar_path)) {
             return -1;
         }
         /* R3-SOV-01: Fail-fast upfront validation of pre-existing --uscar against target Phase-2 (d1, d1)
@@ -9419,7 +9423,7 @@ extern "C" int scar_titan_cuda_auto_grow_train(
             ScarMmapView umv;
             memset(&umv, 0, sizeof(umv));
             umv.fd = -1;
-            if (scar_mmap_open(uscar_path, 0, &umv) != 0 ||
+            if (scar_mmap_open(uscar_path, 1, &umv) != 0 ||
                 umv.byte_len < sizeof(UScarHeaderV2) ||
                 uscar_v2_verify_full_bytes((const uint8_t*)umv.base_ptr, umv.byte_len) != 0) {
                 scar_mmap_close(&umv);
@@ -9437,18 +9441,21 @@ extern "C" int scar_titan_cuda_auto_grow_train(
     }
     static std::atomic<uint32_t> s_ag_seq{0u};
     uint32_t seq_id = s_ag_seq.fetch_add(1u, std::memory_order_relaxed) + 1u;
-    char p1_tmp[512], p2_tmp[512], p1_best_tmp[512];
-    char p1_name[96], p2_name[96], p1_best_name[96];
+    char p1_tmp[512], p2_tmp[512], p1_best_tmp[512], p1_best_uscar_tmp[512];
+    char p1_name[96], p2_name[96], p1_best_name[96], p1_best_uscar_name[96];
     snprintf(p1_name, sizeof(p1_name), "scar_ag_p1_%d_%u.sfield.scar", (int)getpid(), seq_id);
     snprintf(p2_name, sizeof(p2_name), "scar_ag_p2_%d_%u.sfield.scar", (int)getpid(), seq_id);
     snprintf(p1_best_name, sizeof(p1_best_name), "scar_ag_p1best_%d_%u.sfield.scar", (int)getpid(), seq_id);
+    snprintf(p1_best_uscar_name, sizeof(p1_best_uscar_name), "scar_ag_p1best_%d_%u.uscar", (int)getpid(), seq_id);
     if (scar_make_tmp_path(p1_tmp, sizeof(p1_tmp), p1_name) != 0 ||
         scar_make_tmp_path(p2_tmp, sizeof(p2_tmp), p2_name) != 0 ||
-        scar_make_tmp_path(p1_best_tmp, sizeof(p1_best_tmp), p1_best_name) != 0) {
+        scar_make_tmp_path(p1_best_tmp, sizeof(p1_best_tmp), p1_best_name) != 0 ||
+        scar_make_tmp_path(p1_best_uscar_tmp, sizeof(p1_best_uscar_tmp), p1_best_uscar_name) != 0) {
         return -1;
     }
-    float p1_best_loss = FLT_MAX;
-    int   has_p1_best  = 0;
+    float p1_best_loss      = FLT_MAX;
+    int   has_p1_best       = 0;
+    int   has_p1_best_uscar = 0;
 
     const int has_valid_shard = (shard_mmap != nullptr && shard_mmap->base_ptr != nullptr &&
                                  scar_shard_verify_mmap(shard_mmap) == 0) ? 1 : 0;
@@ -9501,6 +9508,11 @@ extern "C" int scar_titan_cuda_auto_grow_train(
     ScarBusStateO1 st1;
     memset(&st1, 0, sizeof(st1));
     const char* p1_uscar = (d0 == d1) ? uscar_path : nullptr;
+    /* R3-SOV-SYNC-01: Keep Phase 1 pure crystal when no persistent Phase-1 .uscar is attached
+     * so transient d0 in-VRAM RRR drains are never discarded at handoff (preserves cos == 1.0000000). */
+    if (p1_uscar == nullptr || p1_uscar[0] == '\0') {
+        cfg1.rrr_rho_thresh = 0.0f;
+    }
     if (scar_titan_cuda_init_from_t0(&cfg1, seed_ptr, seed_len, p1_uscar, &eng1) != 0 || !eng1 ||
         scar_titan_cuda_bus_state_init(eng1, B, &st1) != 0) {
         scar_titan_cuda_bus_state_free(&st1);
@@ -9528,6 +9540,7 @@ extern "C" int scar_titan_cuda_auto_grow_train(
         if (s >= 2u) {
             if (scar_titan_cuda_wait_h2d_copy(eng1) != 0) {
                 unlink(p1_best_tmp);
+                unlink(p1_best_uscar_tmp);
                 scar_titan_cuda_bus_state_free(&st1);
                 scar_titan_cuda_free(eng1);
                 scar_titan_cuda_free_pinned(h_batch_pin[0]);
@@ -9541,6 +9554,7 @@ extern "C" int scar_titan_cuda_auto_grow_train(
             uint32_t k_scouts = (ag.frontier_scouts >= 1u) ? ag.frontier_scouts : 1u;
             if (scar_shard_sample_frontier_batch(shard_mmap, (uint64_t)s, B, T, k_scouts, h_batch_pin[slot], h_ooc_pin[slot], nullptr) != 0) {
                 unlink(p1_best_tmp);
+                unlink(p1_best_uscar_tmp);
                 scar_titan_cuda_bus_state_free(&st1);
                 scar_titan_cuda_free(eng1);
                 scar_titan_cuda_free_pinned(h_batch_pin[0]);
@@ -9566,6 +9580,7 @@ extern "C" int scar_titan_cuda_auto_grow_train(
                 eng1, &st1, h_batch_pin[slot], h_ooc_pin[slot], B, T,
                 ag.lr_e8_phase1 * lr_scale1, ag.lr_pole_phase1 * lr_scale1, 0, 0) != 0) {
             unlink(p1_best_tmp);
+            unlink(p1_best_uscar_tmp);
             scar_titan_cuda_bus_state_free(&st1);
             scar_titan_cuda_free(eng1);
             scar_titan_cuda_free_pinned(h_batch_pin[0]);
@@ -9580,6 +9595,7 @@ extern "C" int scar_titan_cuda_auto_grow_train(
             ScarTitanStepMetrics tm;
             if (scar_titan_cuda_flush_metrics(eng1, &tm) != 0) {
                 unlink(p1_best_tmp);
+                unlink(p1_best_uscar_tmp);
                 scar_titan_cuda_bus_state_free(&st1);
                 scar_titan_cuda_free(eng1);
                 scar_titan_cuda_free_pinned(h_batch_pin[0]);
@@ -9591,8 +9607,11 @@ extern "C" int scar_titan_cuda_auto_grow_train(
             if (s == 0u) rep.loss_t0 = tm.loss_total;
             if (scar_isfinite_f32(tm.loss_tsallis_cap) && tm.loss_tsallis_cap >= 0.0f &&
                 (!has_p1_best || tm.loss_tsallis_cap < p1_best_loss)) {
-                if (scar_titan_cuda_anneal_and_export_v9(eng1, p1_best_tmp) != 0) {
+                const int stage_p1_uscar = (p1_uscar != nullptr && p1_uscar[0] != '\0' && best_uscar_path[0] != '\0') ? 1 : 0;
+                if (scar_titan_cuda_anneal_and_export_v9(eng1, p1_best_tmp) != 0 ||
+                    (stage_p1_uscar && scar_copy_file_atomic(uscar_path, p1_best_uscar_tmp) != 0)) {
                     unlink(p1_best_tmp);
+                    unlink(p1_best_uscar_tmp);
                     scar_titan_cuda_bus_state_free(&st1);
                     scar_titan_cuda_free(eng1);
                     scar_titan_cuda_free_pinned(h_batch_pin[0]);
@@ -9603,6 +9622,9 @@ extern "C" int scar_titan_cuda_auto_grow_train(
                 }
                 p1_best_loss = tm.loss_tsallis_cap;
                 has_p1_best  = 1;
+                if (stage_p1_uscar) {
+                    has_p1_best_uscar = 1;
+                }
             }
 
             float j_rate = (float)tm.e8_cell_transitions / (float)n_blocks1;
@@ -9714,6 +9736,7 @@ extern "C" int scar_titan_cuda_auto_grow_train(
 
     if (rc != 0 || !eng2 || scar_titan_cuda_bus_state_init(eng2, B, &st2) != 0) {
         unlink(p1_best_tmp);
+        unlink(p1_best_uscar_tmp);
         free(probe_logits1);
         free(probe_logits2);
         scar_titan_cuda_bus_state_free(&st2);
@@ -9783,8 +9806,11 @@ extern "C" int scar_titan_cuda_auto_grow_train(
         rc = scar_promote_and_grow_v9(
             p1_best_tmp, rep.best_sfield_path, d1, d1, d1, dk1, M1, E1, K0, 1, enable_3d_ovr
         );
+        /* R3-SOV-SYNC-01 / R3-POST-ADV-03: Publish best_uscar_path atomically only AFTER rep.best_sfield_path
+         * promotion succeeds, from staged p1_best_uscar_tmp (d0 == d1 s_best) or Day-0 uscar_path (d0 != d1). */
         if (rc == 0 && best_uscar_path[0] != '\0' && uscar_path != nullptr && eng2->has_uscar) {
-            rc = scar_copy_file_atomic(uscar_path, best_uscar_path);
+            const char* best_uscar_src = has_p1_best_uscar ? p1_best_uscar_tmp : uscar_path;
+            rc = scar_copy_file_atomic(best_uscar_src, best_uscar_path);
         }
         if (rc == 0) {
             p2_best_loss  = p1_best_loss;
@@ -9793,6 +9819,7 @@ extern "C" int scar_titan_cuda_auto_grow_train(
         }
     }
     unlink(p1_best_tmp);
+    unlink(p1_best_uscar_tmp);
 
     for (uint32_t idx2 = 0u; rc == 0 && s < total_steps; ++s, ++idx2) {
         uint32_t slot = idx2 & 1u;

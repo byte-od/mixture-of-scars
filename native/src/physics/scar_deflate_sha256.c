@@ -8,6 +8,7 @@
  *   4. PKZIP (.zip) Central Directory extractor with strict EOCD, LFH, ZIP64/encryption & CRC32 checks
  */
 
+#include "scar_codec_internal.h"
 #include "scar_physics_lab.h"
 
 #include <ctype.h>
@@ -147,7 +148,7 @@ void scar_sha256_to_hex(const uint8_t digest[32], char out_hex[65]) {
 
 int scar_sha256_file_hex(const char* path, char out_hex[65], uint64_t* out_bytes_opt) {
     if (path == NULL || out_hex == NULL) return -1;
-    FILE* f = fopen(path, "rb");
+    FILE* f = scar_fopen_regular_ro(path);
     if (!f) return -1;
     ScarSha256Ctx ctx;
     sha256_init(&ctx);
@@ -316,7 +317,7 @@ int scar_physics_verify_manifest_sha256(
 ) {
     if (data_dir == NULL || manifest_json_path == NULL || out_res == NULL) return -1;
     memset(out_res, 0, sizeof(*out_res));
-    FILE* f = fopen(manifest_json_path, "rb");
+    FILE* f = scar_fopen_regular_ro(manifest_json_path);
     if (!f) return -1;
     if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return -1; }
     long sz = ftell(f);

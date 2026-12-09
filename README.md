@@ -66,7 +66,7 @@ Run locally (requires raw public archives in `data/public_physical_benchmarks/` 
 make -C native -f Makefile.physics clean gates
 ```
 
-Measured on Apple M2 (`-O3`, `4.78s`, **`70,873` adversarial assertions, `0` failures**, `0` external shared libraries via `otool -L`):
+Measured on Apple M2 (`-O3`, `4.78s`, **`70,900` adversarial assertions, `0` failures**, `0` external shared libraries via `otool -L`):
 
 | Benchmark | Format / Domain | Sovereign Native Result |
 | :--- | :--- | :--- |

@@ -10,6 +10,7 @@
  *   5. GeoCSV 3-axis (IRIS Tohoku), LIGO .txt.gz (GW150914), NASA Shuttle .zip
  */
 
+#include "scar_codec_internal.h"
 #include "scar_physics_lab.h"
 
 #include <ctype.h>
@@ -716,7 +717,7 @@ int scar_io_load_wfdb212(const char* hea_path, const char* dat_path, const char*
     float zero0 = 1024.0f, zero1 = 1024.0f;
     size_t expected_samples = 0u;
     if (hea_path != NULL) {
-        FILE* fh = fopen(hea_path, "r");
+        FILE* fh = scar_fopen_regular_ro(hea_path);
         if (!fh) return -1; /* Fail closed when caller explicitly passes hea_path! */
         char line[256];
         int sig_idx = -1;
@@ -925,7 +926,7 @@ int scar_io_load_geocsv_3axis_f32(
         return -1;
     }
 
-    FILE* f = fopen(path, "r");
+    FILE* f = scar_fopen_regular_ro(path);
     if (!f) return -1;
 
     float* arr = (float*)calloc(numel, sizeof(float));

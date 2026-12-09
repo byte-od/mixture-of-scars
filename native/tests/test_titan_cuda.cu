@@ -7425,13 +7425,58 @@ static void run_gate11_m7_cuda_regression(void) {
                                     hm.d_world == 64u);
                             scar_mmap_close(&mv_m);
                         }
+                        /* R3-SOV-SYNC-01: C API cross-alias (out_sfield_path == uscar_path) must fail closed without clobbering .uscar */
+                        ScarAutoGrowConfig ag_same = ag2;
+                        ag_same.target_d_world = 64u;
+                        ScarAutoGrowReport rep_x;
+                        memset(&rep_x, 0, sizeof(rep_x));
+                        int rc_x = scar_titan_cuda_auto_grow_train(&ag_same, nullptr, p_m_cu, nullptr, p_m_cu, &rep_x);
+                        bool x_ok = false;
+                        if (rc_x != 0 && scar_mmap_open(p_m_cu, 0, &mv_m) == 0) {
+                            x_ok = (uscar_v2_verify_full_bytes((const uint8_t*)mv_m.base_ptr, mv_m.byte_len) == 0);
+                            scar_mmap_close(&mv_m);
+                        }
+                        /* R3-SOV-SYNC-01: d0 == d1 == 64 with --uscar runs cleanly, preserves handoff_cos == 1.0 & valid synchronized best/final pairs */
+                        char p_sf64[512], p_sb64[512], p_bu64[512];
+                        (void)scar_fmt_tmp_path(p_sf64, sizeof(p_sf64), "scar_g114_r3same_%d.sfield.scar", (int)getpid());
+                        (void)scar_cli_derive_best_sfield_path(p_sf64, p_sb64, sizeof(p_sb64));
+                        (void)scar_cli_derive_best_uscar_path(p_m_cu, p_bu64, sizeof(p_bu64));
+                        unlink(p_sf64); unlink(p_sb64); unlink(p_bu64);
+                        ag_same.total_steps = 4u;
+                        ag_same.min_lean_steps = 2u;
+                        ag_same.max_lean_steps = 2u;
+                        ScarAutoGrowReport rep_s;
+                        memset(&rep_s, 0, sizeof(rep_s));
+                        int rc_s = scar_titan_cuda_auto_grow_train(&ag_same, nullptr, p_m_cu, nullptr, p_sf64, &rep_s);
+                        bool same_ok = false;
+                        if (rc_s == 0 && rep_s.handoff_logit_cos > 0.999999f &&
+                            rep_s.best_sfield_path[0] != '\0') {
+                            ScarMmapView mv_sf, mv_sb, mv_su, mv_sbu;
+                            memset(&mv_sf,  0, sizeof(mv_sf));  mv_sf.fd  = -1;
+                            memset(&mv_sb,  0, sizeof(mv_sb));  mv_sb.fd  = -1;
+                            memset(&mv_su,  0, sizeof(mv_su));  mv_su.fd  = -1;
+                            memset(&mv_sbu, 0, sizeof(mv_sbu)); mv_sbu.fd = -1;
+                            same_ok = (scar_mmap_open(p_sf64, 0, &mv_sf) == 0 &&
+                                       scar_sfield_v9_verify_layout_bytes((const uint8_t*)mv_sf.base_ptr, mv_sf.byte_len, 1) == 0 &&
+                                       scar_mmap_open(rep_s.best_sfield_path, 0, &mv_sb) == 0 &&
+                                       scar_sfield_v9_verify_layout_bytes((const uint8_t*)mv_sb.base_ptr, mv_sb.byte_len, 1) == 0 &&
+                                       scar_mmap_open(p_m_cu, 0, &mv_su) == 0 &&
+                                       uscar_v2_verify_full_bytes((const uint8_t*)mv_su.base_ptr, mv_su.byte_len) == 0 &&
+                                       scar_mmap_open(p_bu64, 0, &mv_sbu) == 0 &&
+                                       uscar_v2_verify_full_bytes((const uint8_t*)mv_sbu.base_ptr, mv_sbu.byte_len) == 0);
+                            scar_mmap_close(&mv_sf); scar_mmap_close(&mv_sb);
+                            scar_mmap_close(&mv_su); scar_mmap_close(&mv_sbu);
+                        }
+                        if (rep_s.best_sfield_path[0] != '\0') unlink(rep_s.best_sfield_path);
+                        unlink(p_sf64); unlink(p_sb64); unlink(p_bu64);
+                        m_ok = m_ok && x_ok && same_ok;
                     }
                     r3_sov_ok = z_ok && m_ok;
                 }
                 unlink(p_z_cu); unlink(p_m_cu); unlink(p_ag2);
 
                 SCAR_VERIFY(cfg_ok && run2_ok && r3_sov_ok,
-                            "11.4c R2-SOV-01/R3-SOV-01 short auto-grow (steps=8/2) Zero-Sync check_every>=10 (ag8=%u ag2=%u) + 2-step run (p1=%u p2=%u) + fail-closed --uscar=%d",
+                            "11.4c R2-SOV-01/R3-SOV-01/R3-SOV-SYNC-01 short auto-grow (steps=8/2) Zero-Sync check_every>=10 (ag8=%u ag2=%u) + 2-step run (p1=%u p2=%u) + fail-closed/d0==d1 sync=%d",
                             ag8.check_every, ag2.check_every, rep2.phase1_steps_run, rep2.phase2_steps_run, r3_sov_ok ? 1 : 0);
             }
         }

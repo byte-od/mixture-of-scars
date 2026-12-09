@@ -25,7 +25,7 @@
      make -C /content/scar-cache/native -j8 CC=gcc CUDA_ARCH_FLAGS="-gencode arch=compute_120,code=sm_120" cuda
      ```
 3. **Diretório de Trabalho (`cwd = native/`) para Cobertura Completa:**
-   - Execute `test_c99_phase0` (`18/18`, incl. `Gate 9` Avaliação Canônica, `Gate 10` Cicatrizes Unificadas + Frontier Scouts, `Gate 11–14` `scar_operator_core`/DRY/Arena/`SC2DSCAR v3`, `Gate 15–16` `M7-1/M7-2`, `Gate 17–18` `v7.0.1` R1/R2), `test_scar_lean_native` (`7/7`, incl. `Gate 7` `M=2` inline + Stiefel `GoldenSlice` + `--auto-grow` dual `best`+`final`), `test_scar_scientific_adversarial` (`17/17`, `70.873` asserções), `test_metal_phase1` (`18/18` no macOS) e `test_titan_cuda` (`Gate 11` M7-1/M7-2/R2 + `Gate 10.9r`/`10.9s`) sempre com **`cwd = /content/scar-cache/native`** e `SCAR_TEST_TMPDIR=/content/scar_tmp` (`Gate 10.8`, `Gate 10.9o` e `Gate 11.4` verificam `./build/scar_train` e `./build/scar_lean_cuda` por caminho relativo a `native/`).
+   - Execute `test_c99_phase0` (`18/18`, incl. `Gate 9` Avaliação Canônica, `Gate 10` Cicatrizes Unificadas + Frontier Scouts, `Gate 11–14` `scar_operator_core`/DRY/Arena/`SC2DSCAR v3`, `Gate 15–16` `M7-1/M7-2`, `Gate 17–18` `v7.0.1` R1–R3), `test_scar_lean_native` (`7/7`, incl. `Gate 7` `M=2` inline + Stiefel `GoldenSlice` + `--auto-grow` dual `best`+`final`), `test_scar_scientific_adversarial` (`17/17`, `70.900` asserções), `test_metal_phase1` (`18/18` no macOS) e `test_titan_cuda` (`Gate 11` M7-1/M7-2/R2/R3 + `Gate 10.9r`/`10.9s`) sempre com **`cwd = /content/scar-cache/native`** e `SCAR_TEST_TMPDIR=/content/scar_tmp` (`Gate 10.8`, `Gate 10.9o` e `Gate 11.4` verificam `./build/scar_train` e `./build/scar_lean_cuda` por caminho relativo a `native/`).
 
 ---
 

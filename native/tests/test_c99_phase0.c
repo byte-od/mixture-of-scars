@@ -23,6 +23,11 @@
 #if !defined(_POSIX_C_SOURCE) || _POSIX_C_SOURCE < 200809L
 #define _POSIX_C_SOURCE 200809L
 #endif
+#ifdef __APPLE__
+#ifndef _DARWIN_C_SOURCE
+#define _DARWIN_C_SOURCE 1
+#endif
+#endif
 
 #include "scar_cli_args.h"
 #include "scar_codec_internal.h"
@@ -30,6 +35,7 @@
 #include "scar_operator_core.h"
 #include "scar_scientific_codec.h"
 
+#include <errno.h>
 #include <float.h>
 #include <math.h>
 #include <stddef.h>
@@ -7788,6 +7794,68 @@ static int test_gate18_v701_r2_tri_role_regressions(void) {
         snprintf(p1, sizeof(p1), "%s/sub1/x.scar", d_real);
         snprintf(p2, sizeof(p2), "%s/sub2/y.scar", d_real);
         CHECK_TRUE(scar_paths_may_alias(p1, p2) == 0, "Gate 18b: distinct nonexistent paths falsely aliased!");
+
+        /* (7) R3-SYS-IO-01: APFS Firmlink & Case-Insensitive ENOENT aliasing + FIFO non-blocking fail-closed */
+#ifdef __APPLE__
+        if (access("/System/Volumes/Data/private/tmp", F_OK) == 0) {
+            char pf1[512], pf2[512], pf3[512];
+            snprintf(pf1, sizeof(pf1), "/tmp/scar_g18_firm_nonexist_%d.scar", pid);
+            snprintf(pf2, sizeof(pf2), "/System/Volumes/Data/private/tmp/scar_g18_firm_nonexist_%d.scar", pid);
+            snprintf(pf3, sizeof(pf3), "/System/Volumes/Data/private/tmp/scar_g18_firm_other_%d.scar", pid);
+            unlink(pf1); unlink(pf3);
+            CHECK_TRUE(scar_paths_may_alias(pf1, pf2) == 1,
+                       "Gate 18b: R3-SYS-IO-01 APFS Firmlink ENOENT alias missed!");
+            CHECK_TRUE(scar_paths_may_alias(pf1, pf3) == 0,
+                       "Gate 18b: R3-SYS-IO-01 distinct APFS Firmlink paths falsely aliased!");
+        }
+#endif
+#ifdef __APPLE__
+#ifndef _PC_CASE_SENSITIVE
+#error "_PC_CASE_SENSITIVE missing on Darwin"
+#endif
+#endif
+#ifdef _PC_CASE_SENSITIVE
+        if (pathconf(d_root, _PC_CASE_SENSITIVE) == 0L) {
+            char d_case[560];
+            snprintf(d_case, sizeof(d_case), "%s/case_dir", d_root);
+            (void)mkdir(d_case, 0755);
+            snprintf(p1, sizeof(p1), "%s/case_dir/new_sub/model.scar", d_root);
+            snprintf(p2, sizeof(p2), "%s/CASE_DIR/NEW_SUB/MODEL.SCAR", d_root);
+            int alias_ci = scar_paths_may_alias(p1, p2);
+            snprintf(p1, sizeof(p1), "%s/case_dir/model.sfield.scar", d_root);
+            snprintf(p2, sizeof(p2), "%s/case_dir/model.best.sfield.scar", d_root);
+            int distinct_ci = scar_paths_may_alias(p1, p2);
+            rmdir(d_case);
+            CHECK_TRUE(alias_ci == 1,
+                       "Gate 18b: R3-SYS-IO-01 case-insensitive ENOENT alias missed!");
+            CHECK_TRUE(distinct_ci == 0,
+                       "Gate 18b: R3-SYS-IO-01 distinct case-insensitive paths falsely aliased!");
+        }
+#endif
+        {
+            char p_fifo[600], p_fifo_dst[600];
+            snprintf(p_fifo, sizeof(p_fifo), "%s/adv_fifo.scar", d_real);
+            snprintf(p_fifo_dst, sizeof(p_fifo_dst), "%s/adv_fifo_dst.scar", d_real);
+            unlink(p_fifo);
+            unlink(p_fifo_dst);
+            if (mkfifo(p_fifo, 0644) == 0) {
+                ScarMmapView mv_f;
+                memset(&mv_f, 0, sizeof(mv_f)); mv_f.fd = -1;
+                struct stat st_fchk;
+                FILE* fp_f = scar_fopen_regular_ro(p_fifo);
+                int fifo_ok = (scar_mmap_open(p_fifo, 0, &mv_f) != 0 &&
+                               scar_mmap_open(p_fifo, 1, &mv_f) != 0 &&
+                               scar_copy_file_atomic(p_fifo, p_fifo_dst) != 0 &&
+                               fp_f == NULL &&
+                               lstat(p_fifo_dst, &st_fchk) != 0 && errno == ENOENT);
+                if (fp_f != NULL) fclose(fp_f);
+                unlink(p_fifo);
+                unlink(p_fifo_dst);
+                CHECK_TRUE(fifo_ok, "Gate 18b: R3-SYS-IO-01 FIFO did not fail closed non-blocking!");
+            } else {
+                CHECK_TRUE(errno == EOPNOTSUPP || errno == EPERM, "Gate 18b: unexpected mkfifo error");
+            }
+        }
 
         /* 18c (R2-SYS-03): O_EXCL atomic write & copy never follow pre-planted symlinks */
         snprintf(p_vic,  sizeof(p_vic),  "%s/victim.txt",  d_real);
