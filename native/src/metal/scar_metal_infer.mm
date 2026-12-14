@@ -386,22 +386,6 @@ static int ensure_grow_buffer(
     return 0;
 }
 
-static id<MTLComputePipelineState> make_pso(id<MTLDevice> dev, id<MTLLibrary> lib, const char* fn_name) {
-    NSString* ns_name = [NSString stringWithUTF8String:fn_name];
-    id<MTLFunction> fn = [lib newFunctionWithName:ns_name];
-    if (fn == nil) {
-        fprintf(stderr, "[ScarMetalEngine] Missing MSL kernel function: %s\n", fn_name);
-        return nil;
-    }
-    NSError* err = nil;
-    id<MTLComputePipelineState> pso = [dev newComputePipelineStateWithFunction:fn error:&err];
-    if (pso == nil) {
-        fprintf(stderr, "[ScarMetalEngine] Pipeline state failed for %s: %s\n",
-                fn_name, err ? [[err localizedDescription] UTF8String] : "unknown");
-    }
-    return pso;
-}
-
 static uint32_t effective_biorth_slots_per_bkt(const ScarEngineConfig& c, const ScarBusStateO1* state) {
     uint32_t bslots = (state != nullptr) ? state->biorth_slots : c.biorth_slots;
     uint32_t raw_bb = (state != nullptr) ? state->biorth_buckets : c.biorth_buckets;
@@ -1040,29 +1024,29 @@ int scar_metal_engine_load_zero_copy(
             memset([eng->zero_pad_buf contents], 0, 65536);
         }
 
-        eng->pso_frontend_waves      = make_pso(dev, eng->lib, "k_frontend_waves");
-        eng->pso_frontend_reflex     = make_pso(dev, eng->lib, "k_frontend_reflex_surprise");
-        eng->pso_f2_scan_batch       = make_pso(dev, eng->lib, "k_f2_scan_boundaries_per_batch");
-        eng->pso_f2_csr_partition    = make_pso(dev, eng->lib, "k_f2_csr_offsets_and_map");
-        eng->pso_f2_pool_pulses      = make_pso(dev, eng->lib, "k_f2_pool_compacted_pulses");
-        eng->pso_e8_ternary_gemm     = make_pso(dev, eng->lib, "k_e8_fwht64_ternary_gemm");
-        eng->pso_pack_qkv_in         = make_pso(dev, eng->lib, "k_pack_qkv_in_indirect");
-        eng->pso_bus_prep_qkv_tri    = make_pso(dev, eng->lib, "k_bus_prep_qkv_and_tricompass");
-        eng->pso_scache_bus_scan     = make_pso(dev, eng->lib, "k_scache_bus_o1_scan");
-        eng->pso_uscar_query         = make_pso(dev, eng->lib, "k_uscar_v2_query_o1");
-        eng->pso_prep_flow_cond      = make_pso(dev, eng->lib, "k_prep_flow_cond_indirect");
-        eng->pso_cayley_mos_step     = make_pso(dev, eng->lib, "k_cayley_mos_schur_strang_indirect");
-        eng->pso_harmonic_mixer      = make_pso(dev, eng->lib, "k_fwht64_block_cayley_mixer_indirect");
-        eng->pso_update_recent       = make_pso(dev, eng->lib, "k_update_recent_bytes");
-        eng->pso_head_tsallis15      = make_pso(dev, eng->lib, "k_head_tsallis15_readout");
-        eng->pso_p3d_init            = make_pso(dev, eng->lib, "k_point_flow_3d_init");
-        eng->pso_p3d_prep            = make_pso(dev, eng->lib, "k_point_flow_3d_prep");
-        eng->pso_p3d_step            = make_pso(dev, eng->lib, "k_point_flow_3d_step");
-        eng->pso_gj_wave_goldenslice = make_pso(dev, eng->lib, "k_gj_wave_goldenslice");
-        eng->pso_gj_scache_ro_dkey   = make_pso(dev, eng->lib, "k_gj_scache_ro_dkey");
-        eng->pso_gj_cayley_step      = make_pso(dev, eng->lib, "k_gj_cayley_step");
-        eng->pso_gj_readout_step     = make_pso(dev, eng->lib, "k_gj_readout_step");
-        eng->pso_gj_seed_broadcast   = make_pso(dev, eng->lib, "k_gj_seed_broadcast");
+        eng->pso_frontend_waves      = scar_metal_make_pso_common(dev, eng->lib, "k_frontend_waves", "ScarMetalEngine");
+        eng->pso_frontend_reflex     = scar_metal_make_pso_common(dev, eng->lib, "k_frontend_reflex_surprise", "ScarMetalEngine");
+        eng->pso_f2_scan_batch       = scar_metal_make_pso_common(dev, eng->lib, "k_f2_scan_boundaries_per_batch", "ScarMetalEngine");
+        eng->pso_f2_csr_partition    = scar_metal_make_pso_common(dev, eng->lib, "k_f2_csr_offsets_and_map", "ScarMetalEngine");
+        eng->pso_f2_pool_pulses      = scar_metal_make_pso_common(dev, eng->lib, "k_f2_pool_compacted_pulses", "ScarMetalEngine");
+        eng->pso_e8_ternary_gemm     = scar_metal_make_pso_common(dev, eng->lib, "k_e8_fwht64_ternary_gemm", "ScarMetalEngine");
+        eng->pso_pack_qkv_in         = scar_metal_make_pso_common(dev, eng->lib, "k_pack_qkv_in_indirect", "ScarMetalEngine");
+        eng->pso_bus_prep_qkv_tri    = scar_metal_make_pso_common(dev, eng->lib, "k_bus_prep_qkv_and_tricompass", "ScarMetalEngine");
+        eng->pso_scache_bus_scan     = scar_metal_make_pso_common(dev, eng->lib, "k_scache_bus_o1_scan", "ScarMetalEngine");
+        eng->pso_uscar_query         = scar_metal_make_pso_common(dev, eng->lib, "k_uscar_v2_query_o1", "ScarMetalEngine");
+        eng->pso_prep_flow_cond      = scar_metal_make_pso_common(dev, eng->lib, "k_prep_flow_cond_indirect", "ScarMetalEngine");
+        eng->pso_cayley_mos_step     = scar_metal_make_pso_common(dev, eng->lib, "k_cayley_mos_schur_strang_indirect", "ScarMetalEngine");
+        eng->pso_harmonic_mixer      = scar_metal_make_pso_common(dev, eng->lib, "k_fwht64_block_cayley_mixer_indirect", "ScarMetalEngine");
+        eng->pso_update_recent       = scar_metal_make_pso_common(dev, eng->lib, "k_update_recent_bytes", "ScarMetalEngine");
+        eng->pso_head_tsallis15      = scar_metal_make_pso_common(dev, eng->lib, "k_head_tsallis15_readout", "ScarMetalEngine");
+        eng->pso_p3d_init            = scar_metal_make_pso_common(dev, eng->lib, "k_point_flow_3d_init", "ScarMetalEngine");
+        eng->pso_p3d_prep            = scar_metal_make_pso_common(dev, eng->lib, "k_point_flow_3d_prep", "ScarMetalEngine");
+        eng->pso_p3d_step            = scar_metal_make_pso_common(dev, eng->lib, "k_point_flow_3d_step", "ScarMetalEngine");
+        eng->pso_gj_wave_goldenslice = scar_metal_make_pso_common(dev, eng->lib, "k_gj_wave_goldenslice", "ScarMetalEngine");
+        eng->pso_gj_scache_ro_dkey   = scar_metal_make_pso_common(dev, eng->lib, "k_gj_scache_ro_dkey", "ScarMetalEngine");
+        eng->pso_gj_cayley_step      = scar_metal_make_pso_common(dev, eng->lib, "k_gj_cayley_step", "ScarMetalEngine");
+        eng->pso_gj_readout_step     = scar_metal_make_pso_common(dev, eng->lib, "k_gj_readout_step", "ScarMetalEngine");
+        eng->pso_gj_seed_broadcast   = scar_metal_make_pso_common(dev, eng->lib, "k_gj_seed_broadcast", "ScarMetalEngine");
 
         if (!eng->pso_frontend_waves || !eng->pso_frontend_reflex || !eng->pso_f2_scan_batch ||
             !eng->pso_f2_csr_partition || !eng->pso_f2_pool_pulses || !eng->pso_e8_ternary_gemm ||

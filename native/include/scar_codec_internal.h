@@ -52,19 +52,44 @@ static inline int scar_checked_mul3_sz(size_t a, size_t b, size_t c, size_t* out
     return scar_checked_mul_sz(ab, c, out);
 }
 
+#ifndef SCAR_ALIGN32
+#if defined(__cplusplus)
+#define SCAR_ALIGN32 alignas(32)
+#elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
+#define SCAR_ALIGN32 _Alignas(32)
+#elif defined(__GNUC__) || defined(__clang__)
+#define SCAR_ALIGN32 __attribute__((aligned(32)))
+#else
+#define SCAR_ALIGN32
+#endif
+#endif
+
+static inline int scar_checked_align_pow2_sz(size_t n, size_t align_pow2, size_t* out) {
+    if (out == NULL || align_pow2 == 0u || (align_pow2 & (align_pow2 - 1u)) != 0u) return -1;
+    size_t mask = align_pow2 - 1u;
+    size_t tmp = 0u;
+    if (scar_checked_add_sz(n, mask, &tmp) != 0) return -1;
+    *out = tmp & ~mask;
+    return 0;
+}
+
 static inline int scar_checked_add_align64(size_t* cur_io, size_t bytes, size_t* out_off) {
-    if (cur_io == NULL || bytes > SIZE_MAX - 63u) return -1;
-    size_t al = (bytes == 0u) ? 64u : SCAR_ALIGN64(bytes);
+    if (cur_io == NULL) return -1;
+    size_t al = 64u;
+    if (bytes > 0u && scar_checked_align_pow2_sz(bytes, 64u, &al) != 0) return -1;
     if (al > SIZE_MAX - *cur_io) return -1;
     if (out_off != NULL) *out_off = *cur_io;
     *cur_io += al;
     return 0;
 }
 
+/* Overflow-safe page-aligned heap allocator (exact page multiple, safe for Metal bytesNoCopy; free() with free()) */
+void* scar_aligned_alloc_page(size_t byte_len);
+
 static inline int scar_arena_has_room(const ScarScratchArena* arena, size_t need) {
     if (arena == NULL || arena->base == NULL) return 0;
-    if (arena->used > SIZE_MAX - 63u) return 0;
-    size_t aoff = SCAR_ALIGN64(arena->used);
+    size_t aoff = 0u;
+    if (scar_checked_align_pow2_sz(arena->used, 64u, &aoff) != 0) return 0;
     return (aoff <= arena->cap && (arena->cap - aoff) >= need) ? 1 : 0;
 }
 
@@ -210,12 +235,25 @@ const float*  scar_sci_get_default_signs64(void);
 float scar_simd_dot_f32(const float* a, const float* b, int n);
 void scar_simd_axpy_f32(float alpha, const float* x, float* y, int n);
 uint8_t scar_conway_sloane_encode_vec8_fast(const float x_raw[8]);
-uint8_t scar_encode_d4_vec4(const float x[4]);
-uint8_t scar_encode_d4_vec4_with_lut(
-    const float x[4],
+typedef struct {
+    SCAR_ALIGN32 float lx[256];
+    SCAR_ALIGN32 float ly[256];
+    SCAR_ALIGN32 float lz[256];
+    SCAR_ALIGN32 float lw[256];
+    SCAR_ALIGN32 float half_n2[256];
+    float max_lut_abs;
+    float min_nz_lut_abs;
+} ScarD4LutSoA;
+
+const ScarD4LutSoA* scar_sci_get_default_d4_soa(void);
+
+void scar_pack_d4_lut_soa(
     const float d4_lut[256][4],
-    const float d4_half_n2[256]
+    const float d4_half_n2_opt[256],
+    ScarD4LutSoA* out_soa
 );
+uint8_t scar_encode_d4_vec4_soa(const float x[4], const ScarD4LutSoA* soa);
+uint8_t scar_encode_d4_vec4(const float x[4]);
 void scar_quantize_block64_f32(
     const float x_in[64],
     int use_e8,
@@ -225,11 +263,24 @@ void scar_quantize_block64_f32(
     float out_rec[64]
 );
 /* Parameterized single-source Block-64 quantizer (CHG-02 DRY: shared by core .scar v6 & SC2DSCAR v2):
- *   d4_lut_opt == NULL -> canonical g_scar_d4_lut256; signs64_opt == NULL -> canonical FWHT signs.
- *   d4_half_n2_opt == NULL when d4_lut_opt != NULL -> computed on the fly in FP64.
+ *   d4_soa_opt == NULL -> canonical g_scar_d4_soa; non-NULL -> self-consistent pre-packed SoA D4 LUT
+ *   (both search and dual-LS read from d4_soa_opt, structurally preventing dual-LUT mismatch & NaN leaks).
+ *   signs64_opt == NULL -> canonical FWHT signs.
  *   biorthogonal != 0 -> coupled dual-LS scale refinement.
  *   post_scale_rec != 0 -> CHG-05 post-butterfly scaling (FWHT-64 + signs64 then multiply by sc_opt,
  *                          matching SC2DSCAR v2 / Metal / CUDA 0-ULP without subnormal erasure). */
+void scar_quantize_block64_custom_soa_f32(
+    const float x_in[64],
+    int use_e8,
+    int init_by_rms,
+    int biorthogonal,
+    int post_scale_rec,
+    const ScarD4LutSoA* d4_soa_opt,
+    const float* signs64_opt,
+    uint8_t* out_codes,
+    float* out_scale,
+    float out_rec[64]
+);
 void scar_quantize_block64_custom_f32(
     const float x_in[64],
     int use_e8,

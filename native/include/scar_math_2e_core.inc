@@ -21,6 +21,8 @@
  *   SCAR_M2E_POWF(a, b)  : single-precision power (powf in C/CUDA, pow in MSL)
  *   SCAR_M2E_FLOORF(x)   : single-precision floor (floorf in C/CUDA, floor in MSL)
  *   SCAR_M2E_POPCNT64(x) : 64-bit population count (__builtin_popcountll / __popcll / popcount)
+ *   SCAR_M2E_CS_REAL     : Conway-Sloane E8 accumulator real type (double in C/CUDA, float in MSL)
+ *   SCAR_M2E_CS_ABS(x)   : absolute value on SCAR_M2E_CS_REAL (fabs in C/CUDA, scar_core_abs_f32 in MSL)
  */
 
 /* Canonical single-source IEEE-754, Sci2D, Frontend, SCache, Cayley, MoS & Point3D constants
@@ -56,6 +58,21 @@
 #endif
 #ifndef SCAR_BSCALE_SPLIT_THRESH_F32
 #define SCAR_BSCALE_SPLIT_THRESH_F32          1.0e35f
+#define SCAR_BSCALE_SPLIT_FACTOR_F32          1024.0f
+#endif
+/* Block-64 quantization 2^E pre-scale window & candidate tournament factors (C99, CUDA & Metal MSL) */
+#ifndef SCAR_QUANT_PRESCALE_LO_F32
+#define SCAR_QUANT_PRESCALE_LO_F32            1e-28f
+#define SCAR_QUANT_PRESCALE_HI_F32            1e28f
+#define SCAR_QUANT_SCALE_MIN_F32              1e-35f
+#define SCAR_QUANT_E8_PEAK_DIV_F32            2.25f
+#define SCAR_QUANT_E8_RMS_GAIN_F32            1.15f
+#define SCAR_QUANT_E8_RMS_LO_F32              0.75f
+#define SCAR_QUANT_D4_PEAK_DIV_F32            2.15f
+#define SCAR_QUANT_D4_RMS_GAIN_F32            1.10f
+#define SCAR_QUANT_D4_MAXZ_DIV_F32            3.67695526f
+#define SCAR_QUANT_D4_AMAX_F64_THRESH_F32     256.0f
+#define SCAR_QUANT_D4_AMIN_F64_THRESH_F32     1e-12f
 #endif
 #ifndef SCAR_OBLIQUE_PROJ_MAX_RANK
 #define SCAR_OBLIQUE_PROJ_MAX_RANK            256u
@@ -712,4 +729,183 @@ SCAR_M2E_FN void scar_core_p3d_harmonic_embed64(
         scar_core_p3d_harmonic_band4(f, px_in, py_in, pz_in, tau_val, emb64 + f * (SCAR_M2E_U32)4u);
     }
     scar_core_encode_tau4(tau_val, emb64 + (SCAR_M2E_U32)(SCAR_P3D_HARMONIC_BANDS * 4u));
+}
+
+/* Single-source O(8) Conway-Sloane Gosset E8 encoder (1.000 bpw + 0x00 Vacuum + H_8 Shell)
+ * shared across C99, C++20, NVIDIA CUDA (FP64 SCAR_M2E_CS_REAL), and Apple Metal MSL (FP32 + 2^E).
+ * Immune to +-FLT_MAX, NaN, +/-Inf, and subnormals via exact power-of-two scaling above 1e6f. */
+SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8(SCAR_M2E_THR_PTR(const float) x_raw) {
+    float xs[8];
+    float amax = 0.0f;
+    for (int k = 0; k < 8; ++k) {
+        float v = scar_core_sanitize_f32(x_raw[k]);
+        xs[k] = v;
+        float av = scar_core_abs_f32(v);
+        if (av > amax) amax = av;
+    }
+    SCAR_M2E_CS_REAL c4 = (SCAR_M2E_CS_REAL)4.0;
+    SCAR_M2E_CS_REAL c9 = (SCAR_M2E_CS_REAL)9.0;
+    if (amax > 1.0e6f) {
+        float s1 = 1.0f, s2 = 1.0f, inv1 = 1.0f, inv2 = 1.0f;
+        int e_sc = 0, is_z = 0;
+        scar_core_pow2_scales_from_amax_2e(amax, &s1, &s2, &inv1, &inv2, &e_sc, &is_z);
+        (void)inv1;
+        (void)inv2;
+        (void)e_sc;
+        if (is_z) return (SCAR_M2E_U8)0u;
+        for (int k = 0; k < 8; ++k) {
+            xs[k] = (xs[k] * s1) * s2;
+        }
+        /* Two-step multiply avoids Metal FP32 FTZ flushing s1*s2 = 2^-127 at amax == FLT_MAX */
+        c4 = ((SCAR_M2E_CS_REAL)4.0 * (SCAR_M2E_CS_REAL)s1) * (SCAR_M2E_CS_REAL)s2;
+        c9 = ((SCAR_M2E_CS_REAL)9.0 * (SCAR_M2E_CS_REAL)s1) * (SCAR_M2E_CS_REAL)s2;
+    }
+
+    SCAR_M2E_CS_REAL x[8];
+    SCAR_M2E_CS_REAL ax[8];
+    SCAR_M2E_CS_REAL sum_abs = (SCAR_M2E_CS_REAL)0.0;
+    for (int k = 0; k < 8; ++k) {
+        SCAR_M2E_CS_REAL v = (SCAR_M2E_CS_REAL)xs[k];
+        x[k] = v;
+        ax[k] = SCAR_M2E_CS_ABS(v);
+        sum_abs += ax[k];
+    }
+
+    SCAR_M2E_CS_REAL best_score   = (SCAR_M2E_CS_REAL)0.0;
+    SCAR_M2E_CS_REAL best_half_n2 = (SCAR_M2E_CS_REAL)0.0;
+    SCAR_M2E_U8      best_code    = (SCAR_M2E_U8)0u;
+
+    /* 1. D8 roots (1..112): two +-2.0, ||u||^2 = 8 -> half_norm2 = 4.0 */
+    int i1 = 0, i2 = 1;
+    if (ax[1] > ax[0]) {
+        i1 = 1;
+        i2 = 0;
+    }
+    for (int k = 2; k < 8; ++k) {
+        if (ax[k] > ax[i1]) {
+            i2 = i1;
+            i1 = k;
+        } else if (ax[k] > ax[i2]) {
+            i2 = k;
+        }
+    }
+    SCAR_M2E_CS_REAL s_d8 = (SCAR_M2E_CS_REAL)2.0 * (ax[i1] + ax[i2]) - c4;
+    if (s_d8 > best_score) {
+        int ia = (i1 < i2) ? i1 : i2;
+        int ib = (i1 < i2) ? i2 : i1;
+        int pair_idx = (ia * (15 - ia)) / 2 + (ib - ia - 1);
+        int s_bits = ((x[ia] < (SCAR_M2E_CS_REAL)0.0) ? 2 : 0) | ((x[ib] < (SCAR_M2E_CS_REAL)0.0) ? 1 : 0);
+        best_score   = s_d8;
+        best_half_n2 = c4;
+        best_code    = (SCAR_M2E_U8)(1 + 4 * pair_idx + s_bits);
+    }
+
+    /* 2. Even-parity spinors (113..240): (+-1)^8, code = 113 + (even_mask >> 1), half_norm2 = 4.0 */
+    int mask = 0;
+    int pop = 0;
+    int min_idx = 0;
+    SCAR_M2E_CS_REAL min_abs = ax[0];
+    for (int b = 0; b < 8; ++b) {
+        if (x[b] < (SCAR_M2E_CS_REAL)0.0) {
+            mask |= (1 << b);
+            pop ^= 1;
+        }
+        if (ax[b] < min_abs) {
+            min_abs = ax[b];
+            min_idx = b;
+        }
+    }
+    SCAR_M2E_CS_REAL s_sp = sum_abs - (pop ? ((SCAR_M2E_CS_REAL)2.0 * min_abs) : (SCAR_M2E_CS_REAL)0.0) - c4;
+    if (s_sp > best_score) {
+        int even_mask = pop ? (mask ^ (1 << min_idx)) : mask;
+        best_score   = s_sp;
+        best_half_n2 = c4;
+        best_code    = (SCAR_M2E_U8)(113 + (even_mask >> 1));
+    }
+
+    /* 3. H_8 outer shell (241..255): +-1.5 Sylvester Hadamard rows, ||u||^2 = 18 -> half_norm2 = 9.0 */
+    if ((SCAR_M2E_CS_REAL)1.5 * sum_abs > c9 + best_score) {
+        SCAR_M2E_CS_REAL a0 = x[0] + x[1], a1 = x[0] - x[1], a2 = x[2] + x[3], a3 = x[2] - x[3];
+        SCAR_M2E_CS_REAL a4 = x[4] + x[5], a5 = x[4] - x[5], a6 = x[6] + x[7], a7 = x[6] - x[7];
+        SCAR_M2E_CS_REAL b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
+        SCAR_M2E_CS_REAL b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
+        SCAR_M2E_CS_REAL w[8] = {
+            b0 + b4, b1 + b5, b2 + b6, b3 + b7,
+            b0 - b4, b1 - b5, b2 - b6, b3 - b7
+        };
+        SCAR_M2E_CS_REAL s_h0 = (SCAR_M2E_CS_REAL)1.5 * w[0] - c9;
+        if (s_h0 > best_score || (s_h0 == best_score && c9 < best_half_n2)) {
+            best_score   = s_h0;
+            best_half_n2 = c9;
+            best_code    = (SCAR_M2E_U8)241u;
+        }
+        for (int r = 1; r < 8; ++r) {
+            SCAR_M2E_CS_REAL wr = w[r];
+            SCAR_M2E_CS_REAL s_hr = (SCAR_M2E_CS_REAL)1.5 * SCAR_M2E_CS_ABS(wr) - c9;
+            if (s_hr > best_score || (s_hr == best_score && c9 < best_half_n2)) {
+                best_score   = s_hr;
+                best_half_n2 = c9;
+                best_code    = (SCAR_M2E_U8)(242 + 2 * (r - 1) + ((wr < (SCAR_M2E_CS_REAL)0.0) ? 1 : 0));
+            }
+        }
+    }
+    return best_code;
+}
+
+/* Single-source post-butterfly bscale split & Block-64 quantizer scale/tournament helpers (C99/CUDA/MSL) */
+SCAR_M2E_FN float scar_core_apply_bscale_split_f32(float s_lat, float sc_opt) {
+    if (scar_core_abs_f32(sc_opt) > SCAR_BSCALE_SPLIT_THRESH_F32) {
+        float s_half = sc_opt * (1.0f / SCAR_BSCALE_SPLIT_FACTOR_F32);
+        return scar_core_sanitize_f32((s_lat * s_half) * SCAR_BSCALE_SPLIT_FACTOR_F32);
+    }
+    return scar_core_sanitize_f32(s_lat * sc_opt);
+}
+
+SCAR_M2E_FN float scar_core_quant_safe_inv_scale_f32(float sc_try) {
+    return (sc_try > SCAR_QUANT_SCALE_MIN_F32 && scar_core_isfinite_f32(sc_try))
+               ? (1.0f / sc_try)
+               : 1.0f;
+}
+
+SCAR_M2E_FN void scar_core_quant_build_cands3(
+    int use_e8,
+    float rms,
+    float max_z,
+    SCAR_M2E_THR_PTR(float) out_cands3
+) {
+    if (use_e8 != 0) {
+        float c_peak = max_z / SCAR_QUANT_E8_PEAK_DIV_F32;
+        float c_rms  = rms * SCAR_QUANT_E8_RMS_GAIN_F32;
+        out_cands3[0] = (c_peak > c_rms) ? c_peak : c_rms;
+        out_cands3[1] = rms;
+        out_cands3[2] = SCAR_QUANT_E8_RMS_LO_F32 * rms;
+    } else {
+        float c_peak = max_z / SCAR_QUANT_D4_PEAK_DIV_F32;
+        float c_rms  = rms * SCAR_QUANT_D4_RMS_GAIN_F32;
+        out_cands3[0] = (c_peak > c_rms) ? c_peak : c_rms;
+        out_cands3[1] = rms;
+        out_cands3[2] = max_z / SCAR_QUANT_D4_MAXZ_DIV_F32;
+    }
+}
+
+SCAR_M2E_FN float scar_core_quant_init_scale_f32(
+    int use_e8,
+    int use_rms_init,
+    float rms,
+    float max_z
+) {
+    float sc_init = 1.0f;
+    if (use_e8 != 0 && use_rms_init != 0) {
+        sc_init = (rms > SCAR_QUANT_SCALE_MIN_F32) ? rms : 1.0f;
+    } else if (use_e8 == 0 && use_rms_init != 0) {
+        float c_peak = max_z / SCAR_QUANT_D4_PEAK_DIV_F32;
+        float c_rms  = rms * SCAR_QUANT_D4_RMS_GAIN_F32;
+        sc_init = (c_peak > c_rms) ? c_peak : c_rms;
+        if (!(sc_init > SCAR_QUANT_SCALE_MIN_F32) || !scar_core_isfinite_f32(sc_init)) {
+            sc_init = 1.0f;
+        }
+    } else {
+        sc_init = (max_z > SCAR_QUANT_SCALE_MIN_F32) ? (max_z / SCAR_QUANT_D4_MAXZ_DIV_F32) : 1.0f;
+    }
+    return sc_init;
 }

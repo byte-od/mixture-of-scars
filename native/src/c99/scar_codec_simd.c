@@ -55,14 +55,6 @@
 #endif
 #endif
 
-#if defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
-#define SCAR_ALIGN32 _Alignas(32)
-#elif defined(__GNUC__) || defined(__clang__)
-#define SCAR_ALIGN32 __attribute__((aligned(32)))
-#else
-#define SCAR_ALIGN32
-#endif
-
 /* ============================================================================
  * 1. Canonical Shared LUTs (8 KiB Gosset E8 + 4 KiB 2-Bit Ternary + 4 KiB D4 VQ4)
  * ============================================================================ */
@@ -71,6 +63,7 @@ SCAR_ALIGN32 static float g_scar_e8_lut[256][8];
 SCAR_ALIGN32 static float g_scar_tern_lut4[256][4];
 SCAR_ALIGN32 static float g_scar_d4_lut256[256][4];
 SCAR_ALIGN32 static float g_scar_d4_half_n2[256];
+SCAR_ALIGN32 static ScarD4LutSoA g_scar_d4_soa;
 SCAR_ALIGN32 static float g_scar_signs64[64];
 static int g_scar_luts_state = 0; /* 0 = uninit, 1 = building, 2 = ready */
 
@@ -134,6 +127,7 @@ void scar_ensure_global_luts(void) {
             }
             g_scar_d4_half_n2[c] = (float)(0.5 * n2);
         }
+        scar_pack_d4_lut_soa((const float (*)[4])g_scar_d4_lut256, g_scar_d4_half_n2, &g_scar_d4_soa);
         for (int c = 0; c < 64; ++c) {
             g_scar_signs64[c] = scar_rademacher_sign(0ULL, c & 63);
         }
@@ -166,36 +160,55 @@ int scar_cmp_f64_asc(const void* a, const void* b) {
     return (da < db) ? -1 : ((da > db) ? 1 : 0);
 }
 
-static inline const float* scar_resolve_d4_half_n2(
-    const float (*d4_lut)[4],
-    const float* d4_half_n2,
-    float local_half_n2[256]
+void scar_pack_d4_lut_soa(
+    const float d4_lut[256][4],
+    const float d4_half_n2_opt[256],
+    ScarD4LutSoA* out_soa
 ) {
-    if (d4_half_n2 != NULL) return d4_half_n2;
-    if (d4_lut == NULL) return g_scar_d4_half_n2;
-    local_half_n2[0] = 0.0f;
+    if (out_soa == NULL) return;
+    memset(out_soa, 0, sizeof(*out_soa));
+    out_soa->min_nz_lut_abs = FLT_MAX;
+    if (d4_lut == NULL) return;
+    float max_abs = 0.0f;
+    float min_nz_abs = FLT_MAX;
+    /* Code 0 is exact 0x00 Vacuum (0, 0, 0, 0) */
     for (int c = 1; c < 256; ++c) {
-        double u0 = (double)scar_sanitize_f32(d4_lut[c][0]);
-        double u1 = (double)scar_sanitize_f32(d4_lut[c][1]);
-        double u2 = (double)scar_sanitize_f32(d4_lut[c][2]);
-        double u3 = (double)scar_sanitize_f32(d4_lut[c][3]);
-        local_half_n2[c] = scar_clamp_f64_to_f32(0.5 * (u0 * u0 + u1 * u1 + u2 * u2 + u3 * u3));
+        float u0 = scar_sanitize_f32(d4_lut[c][0]);
+        float u1 = scar_sanitize_f32(d4_lut[c][1]);
+        float u2 = scar_sanitize_f32(d4_lut[c][2]);
+        float u3 = scar_sanitize_f32(d4_lut[c][3]);
+        out_soa->lx[c] = u0;
+        out_soa->ly[c] = u1;
+        out_soa->lz[c] = u2;
+        out_soa->lw[c] = u3;
+        float a0 = fabsf(u0), a1 = fabsf(u1), a2 = fabsf(u2), a3 = fabsf(u3);
+        if (a0 > max_abs) max_abs = a0;
+        if (a1 > max_abs) max_abs = a1;
+        if (a2 > max_abs) max_abs = a2;
+        if (a3 > max_abs) max_abs = a3;
+        if (a0 > 0.0f && a0 < min_nz_abs) min_nz_abs = a0;
+        if (a1 > 0.0f && a1 < min_nz_abs) min_nz_abs = a1;
+        if (a2 > 0.0f && a2 < min_nz_abs) min_nz_abs = a2;
+        if (a3 > 0.0f && a3 < min_nz_abs) min_nz_abs = a3;
+        if (d4_half_n2_opt != NULL) {
+            out_soa->half_n2[c] = scar_sanitize_f32(d4_half_n2_opt[c]);
+        } else {
+            double d0 = (double)u0, d1 = (double)u1, d2 = (double)u2, d3 = (double)u3;
+            out_soa->half_n2[c] = scar_clamp_f64_to_f32(0.5 * (d0 * d0 + d1 * d1 + d2 * d2 + d3 * d3));
+        }
     }
-    return local_half_n2;
+    out_soa->max_lut_abs = max_abs;
+    out_soa->min_nz_lut_abs = min_nz_abs;
 }
 
-uint8_t scar_encode_d4_vec4_with_lut(
-    const float x[4],
-    const float d4_lut[256][4],
-    const float d4_half_n2[256]
-) {
+uint8_t scar_encode_d4_vec4_soa(const float x[4], const ScarD4LutSoA* soa) {
     if (x == NULL) {
         return 0u;
     }
-    scar_ensure_global_luts();
-    const float (*lut)[4] = (d4_lut != NULL) ? d4_lut : (const float (*)[4])g_scar_d4_lut256;
-    float local_half_n2[256];
-    const float* half_n2 = scar_resolve_d4_half_n2(d4_lut, d4_half_n2, local_half_n2);
+    if (soa == NULL) {
+        scar_ensure_global_luts();
+        soa = &g_scar_d4_soa;
+    }
 
     float xs[4];
     float amax = 0.0f;
@@ -208,16 +221,20 @@ uint8_t scar_encode_d4_vec4_with_lut(
         return 0u;
     }
     /* Maximize <xs, u_c> - 0.5 * ||u_c||^2 (exact algebraic equivalent to minimizing ||xs - u_c||^2):
-     * immune to ||xs||^2 FP32 overflow (>=1.84e19f) and absorption (>=2^27) collapse to Vacuum 0x00. */
-    if (amax > 256.0f) {
+     * immune to ||xs||^2 FP32 overflow (>=1.84e19f), absorption collapse to Vacuum 0x00,
+     * and extreme or tiny/subnormal custom LUT entries (<1e-12f or >256.0f). */
+    if (amax > SCAR_QUANT_D4_AMAX_F64_THRESH_F32 ||
+        soa->max_lut_abs > SCAR_QUANT_D4_AMAX_F64_THRESH_F32 ||
+        amax < SCAR_QUANT_D4_AMIN_F64_THRESH_F32 ||
+        soa->min_nz_lut_abs < SCAR_QUANT_D4_AMIN_F64_THRESH_F32) {
         double xd0 = (double)xs[0], xd1 = (double)xs[1], xd2 = (double)xs[2], xd3 = (double)xs[3];
         double best_score = 0.0;
         uint8_t best_c = 0u;
         for (int c = 1; c < 256; ++c) {
-            double u0 = (double)scar_sanitize_f32(lut[c][0]);
-            double u1 = (double)scar_sanitize_f32(lut[c][1]);
-            double u2 = (double)scar_sanitize_f32(lut[c][2]);
-            double u3 = (double)scar_sanitize_f32(lut[c][3]);
+            double u0 = (double)soa->lx[c];
+            double u1 = (double)soa->ly[c];
+            double u2 = (double)soa->lz[c];
+            double u3 = (double)soa->lw[c];
             double score = (xd0 * u0 + xd1 * u1 + xd2 * u2 + xd3 * u3)
                          - 0.5 * (u0 * u0 + u1 * u1 + u2 * u2 + u3 * u3);
             if (score > best_score) {
@@ -230,40 +247,94 @@ uint8_t scar_encode_d4_vec4_with_lut(
     float best_score = 0.0f;
     uint8_t best_c = 0u;
 #if defined(SCAR_USE_NEON)
-    float32x4_t vx = vld1q_f32(xs);
-    for (int c = 1; c < 256; ++c) {
-        float32x4_t pr = vmulq_f32(vx, vld1q_f32(lut[c]));
-        float32x2_t pair = vadd_f32(vget_low_f32(pr), vget_high_f32(pr));
-        float score = vget_lane_f32(vpadd_f32(pair, pair), 0) - half_n2[c];
-        if (score > best_score) {
-            best_score = score;
-            best_c = (uint8_t)c;
+    /* 8-wide (2x4) SoA NEON search: 32 branchless iterations, ZERO inner horizontal reductions,
+     * exact pairwise tree ((p0+p2)+(p1+p3)) - half_n2, exact ascending-index tie-breaking! */
+    float32x4_t vx0 = vdupq_n_f32(xs[0]);
+    float32x4_t vx1 = vdupq_n_f32(xs[1]);
+    float32x4_t vx2 = vdupq_n_f32(xs[2]);
+    float32x4_t vx3 = vdupq_n_f32(xs[3]);
+    float32x4_t vbest_s0 = vdupq_n_f32(0.0f);
+    float32x4_t vbest_s1 = vdupq_n_f32(0.0f);
+    uint32x4_t  vbest_c0 = vdupq_n_u32(0u);
+    uint32x4_t  vbest_c1 = vdupq_n_u32(0u);
+    static const uint32_t kInit0[4] = {0u, 1u, 2u, 3u};
+    static const uint32_t kInit1[4] = {4u, 5u, 6u, 7u};
+    uint32x4_t vc0 = vld1q_u32(kInit0);
+    uint32x4_t vc1 = vld1q_u32(kInit1);
+    uint32x4_t vstep = vdupq_n_u32(8u);
+    for (int c = 0; c < 256; c += 8) {
+        float32x4_t p0a = vmulq_f32(vx0, vld1q_f32(soa->lx + c));
+        float32x4_t p1a = vmulq_f32(vx1, vld1q_f32(soa->ly + c));
+        float32x4_t p2a = vmulq_f32(vx2, vld1q_f32(soa->lz + c));
+        float32x4_t p3a = vmulq_f32(vx3, vld1q_f32(soa->lw + c));
+        float32x4_t sa  = vsubq_f32(vaddq_f32(vaddq_f32(p0a, p2a), vaddq_f32(p1a, p3a)),
+                                    vld1q_f32(soa->half_n2 + c));
+        uint32x4_t gta = vcgtq_f32(sa, vbest_s0);
+        vbest_s0 = vbslq_f32(gta, sa, vbest_s0);
+        vbest_c0 = vbslq_u32(gta, vc0, vbest_c0);
+
+        float32x4_t p0b = vmulq_f32(vx0, vld1q_f32(soa->lx + c + 4));
+        float32x4_t p1b = vmulq_f32(vx1, vld1q_f32(soa->ly + c + 4));
+        float32x4_t p2b = vmulq_f32(vx2, vld1q_f32(soa->lz + c + 4));
+        float32x4_t p3b = vmulq_f32(vx3, vld1q_f32(soa->lw + c + 4));
+        float32x4_t sb  = vsubq_f32(vaddq_f32(vaddq_f32(p0b, p2b), vaddq_f32(p1b, p3b)),
+                                    vld1q_f32(soa->half_n2 + c + 4));
+        uint32x4_t gtb = vcgtq_f32(sb, vbest_s1);
+        vbest_s1 = vbslq_f32(gtb, sb, vbest_s1);
+        vbest_c1 = vbslq_u32(gtb, vc1, vbest_c1);
+
+        vc0 = vaddq_u32(vc0, vstep);
+        vc1 = vaddq_u32(vc1, vstep);
+    }
+    float bs8[8];
+    uint32_t bc8[8];
+    vst1q_f32(bs8,     vbest_s0);
+    vst1q_f32(bs8 + 4, vbest_s1);
+    vst1q_u32(bc8,     vbest_c0);
+    vst1q_u32(bc8 + 4, vbest_c1);
+    for (int k = 0; k < 8; ++k) {
+        if (bs8[k] > best_score || (bs8[k] == best_score && bc8[k] < (uint32_t)best_c)) {
+            best_score = bs8[k];
+            best_c = (uint8_t)bc8[k];
         }
     }
 #elif defined(SCAR_USE_AVX2)
-    __m128 vx4 = _mm_loadu_ps(xs);
-    __m256 vx8 = _mm256_insertf128_ps(_mm256_castps128_ps256(vx4), vx4, 1);
-    for (int c = 0; c < 256; c += 2) {
-        __m256 lu8 = _mm256_loadu_ps(lut[c]);
-        __m256 pr = _mm256_mul_ps(vx8, lu8);
-        __m128 lo = _mm256_castps256_ps128(pr);
-        __m128 hi = _mm256_extractf128_ps(pr, 1);
-        if (c > 0) {
-            __m128 s_lo = _mm_add_ps(lo, _mm_movehdup_ps(lo));
-            float sc0 = _mm_cvtss_f32(_mm_add_ss(s_lo, _mm_movehl_ps(s_lo, s_lo))) - half_n2[c];
-            if (sc0 > best_score) { best_score = sc0; best_c = (uint8_t)c; }
+    /* 8-wide SoA AVX2 search: 32 branchless iterations, ZERO inner horizontal reductions! */
+    __m256 vx0 = _mm256_set1_ps(xs[0]);
+    __m256 vx1 = _mm256_set1_ps(xs[1]);
+    __m256 vx2 = _mm256_set1_ps(xs[2]);
+    __m256 vx3 = _mm256_set1_ps(xs[3]);
+    __m256 vbest_s = _mm256_setzero_ps();
+    __m256i vbest_c = _mm256_setzero_si256();
+    __m256i vc = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    __m256i vstep = _mm256_set1_epi32(8);
+    for (int c = 0; c < 256; c += 8) {
+        __m256 p0 = _mm256_mul_ps(vx0, _mm256_loadu_ps(soa->lx + c));
+        __m256 p1 = _mm256_mul_ps(vx1, _mm256_loadu_ps(soa->ly + c));
+        __m256 p2 = _mm256_mul_ps(vx2, _mm256_loadu_ps(soa->lz + c));
+        __m256 p3 = _mm256_mul_ps(vx3, _mm256_loadu_ps(soa->lw + c));
+        __m256 s  = _mm256_sub_ps(_mm256_add_ps(_mm256_add_ps(p0, p2), _mm256_add_ps(p1, p3)),
+                                  _mm256_loadu_ps(soa->half_n2 + c));
+        __m256 gt = _mm256_cmp_ps(s, vbest_s, _CMP_GT_OQ);
+        vbest_s = _mm256_blendv_ps(vbest_s, s, gt);
+        vbest_c = _mm256_blendv_epi8(vbest_c, vc, _mm256_castps_si256(gt));
+        vc = _mm256_add_epi32(vc, vstep);
+    }
+    SCAR_ALIGN32 float bs8[8];
+    SCAR_ALIGN32 uint32_t bc8[8];
+    _mm256_storeu_ps(bs8, vbest_s);
+    _mm256_storeu_si256((__m256i*)bc8, vbest_c);
+    for (int k = 0; k < 8; ++k) {
+        if (bs8[k] > best_score || (bs8[k] == best_score && bc8[k] < (uint32_t)best_c)) {
+            best_score = bs8[k];
+            best_c = (uint8_t)bc8[k];
         }
-        __m128 s_hi = _mm_add_ps(hi, _mm_movehdup_ps(hi));
-        float sc1 = _mm_cvtss_f32(_mm_add_ss(s_hi, _mm_movehl_ps(s_hi, s_hi))) - half_n2[c + 1];
-        if (sc1 > best_score) { best_score = sc1; best_c = (uint8_t)(c + 1); }
     }
 #else
     for (int c = 1; c < 256; ++c) {
-        float score = xs[0] * lut[c][0]
-                    + xs[1] * lut[c][1]
-                    + xs[2] * lut[c][2]
-                    + xs[3] * lut[c][3]
-                    - half_n2[c];
+        float score = ((xs[0] * soa->lx[c] + xs[2] * soa->lz[c])
+                     + (xs[1] * soa->ly[c] + xs[3] * soa->lw[c]))
+                     - soa->half_n2[c];
         if (score > best_score) {
             best_score = score;
             best_c = (uint8_t)c;
@@ -278,101 +349,14 @@ uint8_t scar_encode_d4_vec4(const float x[4]) {
         return 0u;
     }
     scar_ensure_global_luts();
-    return scar_encode_d4_vec4_with_lut(x, (const float (*)[4])g_scar_d4_lut256, g_scar_d4_half_n2);
+    return scar_encode_d4_vec4_soa(x, &g_scar_d4_soa);
 }
 
-/* Fast O(8) Conway-Sloane encoder matching scar_build_canonical_e8_lut256 1-to-1 (FP64 immune to +-FLT_MAX) */
+/* Fast O(8) Conway-Sloane encoder delegating 100% DRY to scar_core_conway_sloane_encode_vec8() */
 uint8_t scar_conway_sloane_encode_vec8_fast(const float x_raw[8]) {
+    if (x_raw == NULL) return 0u;
     scar_ensure_global_luts();
-    double x[8];
-    double ax[8];
-    double sum_abs = 0.0;
-    for (int k = 0; k < 8; ++k) {
-        double v = (double)scar_sanitize_f32(x_raw[k]);
-        x[k] = v;
-        ax[k] = fabs(v);
-        sum_abs += ax[k];
-    }
-    /* Score(c) = <x, lut[c]> - 0.5 * ||lut[c]||^2. Code 0 (Vacuum) has score 0.0, half_n2 0.0. */
-    double best_score   = 0.0;
-    double best_half_n2 = 0.0;
-    uint8_t best_code   = 0u;
-
-    /* 1. D8 roots (1..112): two +-2.0, ||u||^2 = 8 -> half_norm2 = 4.0 */
-    int i1 = 0, i2 = 1;
-    if (ax[1] > ax[0]) {
-        i1 = 1;
-        i2 = 0;
-    }
-    for (int k = 2; k < 8; ++k) {
-        if (ax[k] > ax[i1]) {
-            i2 = i1;
-            i1 = k;
-        } else if (ax[k] > ax[i2]) {
-            i2 = k;
-        }
-    }
-    double s_d8 = 2.0 * (ax[i1] + ax[i2]) - 4.0;
-    if (s_d8 > best_score) {
-        int ia = (i1 < i2) ? i1 : i2;
-        int ib = (i1 < i2) ? i2 : i1;
-        int pair_idx = (ia * (15 - ia)) / 2 + (ib - ia - 1);
-        int s_bits = ((x[ia] < 0.0) ? 2 : 0) | ((x[ib] < 0.0) ? 1 : 0);
-        best_score   = s_d8;
-        best_half_n2 = 4.0;
-        best_code    = (uint8_t)(1 + 4 * pair_idx + s_bits);
-    }
-
-    /* 2. Even-parity spinors (113..240): (+-1)^8, bit b=1 iff -1.0, code = 113 + (mask >> 1), half_norm2 = 4.0 */
-    int mask = 0;
-    int pop = 0;
-    int min_idx = 0;
-    double min_abs = ax[0];
-    for (int b = 0; b < 8; ++b) {
-        if (x[b] < 0.0) {
-            mask |= (1 << b);
-            pop ^= 1;
-        }
-        if (ax[b] < min_abs) {
-            min_abs = ax[b];
-            min_idx = b;
-        }
-    }
-    double s_sp = sum_abs - (pop ? (2.0 * min_abs) : 0.0) - 4.0;
-    if (s_sp > best_score) {
-        int even_mask = pop ? (mask ^ (1 << min_idx)) : mask;
-        best_score   = s_sp;
-        best_half_n2 = 4.0;
-        best_code    = (uint8_t)(113 + (even_mask >> 1));
-    }
-
-    /* 3. H_8 outer shell (241..255): +-1.5 Sylvester Hadamard rows, ||u||^2 = 18 -> half_norm2 = 9.0 */
-    if (1.5 * sum_abs > 9.0 + best_score) {
-        double a0 = x[0] + x[1], a1 = x[0] - x[1], a2 = x[2] + x[3], a3 = x[2] - x[3];
-        double a4 = x[4] + x[5], a5 = x[4] - x[5], a6 = x[6] + x[7], a7 = x[6] - x[7];
-        double b0 = a0 + a2, b1 = a1 + a3, b2 = a0 - a2, b3 = a1 - a3;
-        double b4 = a4 + a6, b5 = a5 + a7, b6 = a4 - a6, b7 = a5 - a7;
-        double w[8] = {
-            b0 + b4, b1 + b5, b2 + b6, b3 + b7,
-            b0 - b4, b1 - b5, b2 - b6, b3 - b7
-        };
-        double s_h0 = 1.5 * w[0] - 9.0;
-        if (s_h0 > best_score || (s_h0 == best_score && 9.0 < best_half_n2)) {
-            best_score   = s_h0;
-            best_half_n2 = 9.0;
-            best_code    = 241u;
-        }
-        for (int r = 1; r < 8; ++r) {
-            double wr = w[r];
-            double s_hr = 1.5 * fabs(wr) - 9.0;
-            if (s_hr > best_score || (s_hr == best_score && 9.0 < best_half_n2)) {
-                best_score   = s_hr;
-                best_half_n2 = 9.0;
-                best_code    = (uint8_t)(242 + 2 * (r - 1) + ((wr < 0.0) ? 1 : 0));
-            }
-        }
-    }
-    return best_code;
+    return scar_core_conway_sloane_encode_vec8(x_raw);
 }
 
 /* ============================================================================
@@ -977,14 +961,13 @@ void scar_d4_blocks_gather_bounded_f32(
 static inline double scar_quant_eval_cand_64(
     const float z_rot[64],
     int use_e8,
-    const float (*d4_lut)[4],
-    const float* d4_hn2,
+    const ScarD4LutSoA* d4_soa,
     float sc_try,
     uint8_t* out_codes,
     float out_u_hat[64],
     double* out_sc_eq_d
 ) {
-    float inv_sc = (sc_try > 1e-35f && scar_isfinite_f32(sc_try)) ? (1.0f / sc_try) : 1.0f;
+    float inv_sc = scar_core_quant_safe_inv_scale_f32(sc_try);
     double dot_zu = 0.0, dot_uu = 0.0;
     if (use_e8) {
         for (int g = 0; g < 8; ++g) {
@@ -1007,9 +990,11 @@ static inline double scar_quant_eval_cand_64(
             for (int d = 0; d < 4; ++d) {
                 v4[d] = z_rot[(g << 2) + d] * inv_sc;
             }
-            uint8_t code = scar_encode_d4_vec4_with_lut(v4, d4_lut, d4_hn2);
+            uint8_t code = scar_encode_d4_vec4_soa(v4, d4_soa);
             out_codes[g] = code;
-            const float* lu = d4_lut[code];
+            const float lu[4] = {
+                d4_soa->lx[code], d4_soa->ly[code], d4_soa->lz[code], d4_soa->lw[code]
+            };
             for (int d = 0; d < 4; ++d) {
                 out_u_hat[(g << 2) + d] = lu[d];
                 dot_zu += (double)z_rot[(g << 2) + d] * (double)lu[d];
@@ -1027,14 +1012,13 @@ static inline double scar_quant_eval_cand_64(
     return err;
 }
 
-void scar_quantize_block64_custom_f32(
+void scar_quantize_block64_custom_soa_f32(
     const float x_in[64],
     int use_e8,
     int init_by_rms,
     int biorthogonal,
     int post_scale_rec,
-    const float (*d4_lut_opt)[4],
-    const float* d4_half_n2_opt,
+    const ScarD4LutSoA* d4_soa_opt,
     const float* signs64_opt,
     uint8_t* out_codes,
     float* out_scale,
@@ -1065,7 +1049,7 @@ void scar_quantize_block64_custom_f32(
      * FWHT64 is strictly linear so pre-scaling prevents subnormal erasure & FLT_MAX overflow
      * while staying 0-ULP untouched for normal blocks in [1e-28f, 1e28f]. */
     int be_exp = 0;
-    if (max_in < 1e-28f || max_in > 1e28f) {
+    if (max_in < SCAR_QUANT_PRESCALE_LO_F32 || max_in > SCAR_QUANT_PRESCALE_HI_F32) {
         float bs1 = 1.0f, bs2 = 1.0f, binv1 = 1.0f, binv2 = 1.0f;
         int bis_z = 0;
         scar_pow2_scales_from_amax_2e(max_in, &bs1, &bs2, &binv1, &binv2, &be_exp, &bis_z);
@@ -1085,51 +1069,36 @@ void scar_quantize_block64_custom_f32(
     }
     scar_fwht64_block_simd(z_rot, signs64_opt);
 
-    const float (*d4_lut)[4] = (d4_lut_opt != NULL) ? d4_lut_opt : (const float (*)[4])g_scar_d4_lut256;
-    float d4_hn2_local[256];
-    const float* d4_hn2 = NULL;
-    if (!use_e8) {
-        d4_hn2 = scar_resolve_d4_half_n2(d4_lut_opt, d4_half_n2_opt, d4_hn2_local);
-    }
+    const ScarD4LutSoA* d4_soa = (!use_e8) ? ((d4_soa_opt != NULL) ? d4_soa_opt : &g_scar_d4_soa) : NULL;
 
     float u_hat[64];
     double sc_eq_d = 0.0;
     const size_t code_bytes = use_e8 ? 8u : 16u;
 
+    double sum_sq = 0.0;
+    float max_z = 0.0f;
+    for (int i = 0; i < 64; ++i) {
+        double zi = (double)z_rot[i];
+        sum_sq += zi * zi;
+        float az = fabsf(z_rot[i]);
+        if (az > max_z) max_z = az;
+    }
+    float rms = (float)sqrt(sum_sq / 64.0);
+
     if (biorthogonal != 0) {
-        double sum_sq = 0.0;
-        float max_z = 0.0f;
-        for (int i = 0; i < 64; ++i) {
-            double zi = (double)z_rot[i];
-            sum_sq += zi * zi;
-            float az = fabsf(z_rot[i]);
-            if (az > max_z) max_z = az;
-        }
-        float rms = (float)sqrt(sum_sq / 64.0);
         /* Variational multi-scale candidate tournament (strictly <= legacy L2 error):
          * Gosset E8 has RMS == 1.000 (Law 5, no 0.5 inner shell), so evaluating {peak, rms, 0.75*rms}
          * prevents medium-octad vacuum starvation on harmonic blocks while preserving sparse peaks. */
         float cands[3];
-        int n_cands = 0;
-        if (use_e8) {
-            cands[0] = fmaxf(max_z / 2.25f, rms * 1.15f);
-            cands[1] = rms;
-            cands[2] = 0.75f * rms;
-            n_cands = 3;
-        } else {
-            cands[0] = fmaxf(max_z / 2.15f, rms * 1.10f);
-            cands[1] = rms;
-            cands[2] = max_z / 3.67695526f;
-            n_cands = 3;
-        }
-        double best_err = scar_quant_eval_cand_64(z_rot, use_e8, d4_lut, d4_hn2,
+        scar_core_quant_build_cands3(use_e8, rms, max_z, cands);
+        double best_err = scar_quant_eval_cand_64(z_rot, use_e8, d4_soa,
                                                   cands[0], out_codes, u_hat, &sc_eq_d);
-        for (int ci = 1; ci < n_cands; ++ci) {
-            if (!(cands[ci] > 1e-35f) || !scar_isfinite_f32(cands[ci])) continue;
+        for (int ci = 1; ci < 3; ++ci) {
+            if (!(cands[ci] > SCAR_QUANT_SCALE_MIN_F32) || !scar_isfinite_f32(cands[ci])) continue;
             uint8_t codes_t[16];
             float u_hat_t[64];
             double sc_t = 0.0;
-            double err_t = scar_quant_eval_cand_64(z_rot, use_e8, d4_lut, d4_hn2,
+            double err_t = scar_quant_eval_cand_64(z_rot, use_e8, d4_soa,
                                                    cands[ci], codes_t, u_hat_t, &sc_t);
             if (err_t < best_err) {
                 best_err = err_t;
@@ -1139,13 +1108,13 @@ void scar_quantize_block64_custom_f32(
             }
         }
         /* Pass-2 coupled dual-LS refinement from best candidate */
-        if (sc_eq_d > 1e-35 && scar_isfinite_f64(sc_eq_d)) {
+        if (sc_eq_d > (double)SCAR_QUANT_SCALE_MIN_F32 && scar_isfinite_f64(sc_eq_d)) {
             float sc2 = scar_clamp_f64_to_f32(sc_eq_d);
-            if (sc2 > 1e-35f && scar_isfinite_f32(sc2)) {
+            if (sc2 > SCAR_QUANT_SCALE_MIN_F32 && scar_isfinite_f32(sc2)) {
                 uint8_t codes2[16];
                 float u_hat2[64];
                 double sc_eq_d2 = 0.0;
-                double err2 = scar_quant_eval_cand_64(z_rot, use_e8, d4_lut, d4_hn2,
+                double err2 = scar_quant_eval_cand_64(z_rot, use_e8, d4_soa,
                                                       sc2, codes2, u_hat2, &sc_eq_d2);
                 if (err2 < best_err) {
                     memcpy(out_codes, codes2, code_bytes);
@@ -1155,41 +1124,13 @@ void scar_quantize_block64_custom_f32(
             }
         }
     } else {
-        float sc_init = 1.0f;
-        if (use_e8 && init_by_rms) {
-            double sum_sq = 0.0;
-            for (int i = 0; i < 64; ++i) {
-                sum_sq += (double)z_rot[i] * (double)z_rot[i];
-            }
-            float rms = (float)sqrt(sum_sq / 64.0);
-            sc_init = (rms > 1e-35f) ? rms : 1.0f;
-        } else if (!use_e8 && init_by_rms && d4_lut_opt != NULL) {
-            double sum_sq = 0.0;
-            float max_z = 0.0f;
-            for (int i = 0; i < 64; ++i) {
-                double zi = (double)z_rot[i];
-                sum_sq += zi * zi;
-                float az = fabsf(z_rot[i]);
-                if (az > max_z) max_z = az;
-            }
-            float rms = (float)sqrt(sum_sq / 64.0);
-            sc_init = fmaxf(max_z / 2.15f, rms * 1.10f);
-            if (!(sc_init > 1e-35f) || !scar_isfinite_f32(sc_init)) {
-                sc_init = 1.0f;
-            }
-        } else {
-            float max_z = 0.0f;
-            for (int i = 0; i < 64; ++i) {
-                float az = fabsf(z_rot[i]);
-                if (az > max_z) max_z = az;
-            }
-            sc_init = (max_z > 1e-35f) ? (max_z / 3.67695526f) : 1.0f;
-        }
-        (void)scar_quant_eval_cand_64(z_rot, use_e8, d4_lut, d4_hn2,
+        int use_rms_init = (init_by_rms && (use_e8 || d4_soa != &g_scar_d4_soa)) ? 1 : 0;
+        float sc_init = scar_core_quant_init_scale_f32(use_e8, use_rms_init, rms, max_z);
+        (void)scar_quant_eval_cand_64(z_rot, use_e8, d4_soa,
                                       sc_init, out_codes, u_hat, &sc_eq_d);
     }
 
-    float sc_opt = (sc_eq_d > 0.0) ? scar_clamp_f64_to_f32((be_exp != 0) ? ldexp(sc_eq_d, be_exp) : sc_eq_d) : 0.0f;
+    float sc_opt = (sc_eq_d > 0.0) ? scar_clamp_f64_to_f32(scar_scale_pow2_f64(sc_eq_d, be_exp)) : 0.0f;
     *out_scale = sc_opt;
     /* Reconstruct strictly from stored sc_opt matching scar_{e8,d4}_blocks_gather_bounded_f32 bit-for-bit
      * so lossless (max_rel_err == 0) spike emission never diverges from decode on subnormals or FLT_MAX! */
@@ -1200,18 +1141,31 @@ void scar_quantize_block64_custom_f32(
         }
     } else if (out_rec != NULL) {
         if (post_scale_rec != 0 || fabsf(sc_opt) > SCAR_BSCALE_SPLIT_THRESH_F32) {
-            memcpy(out_rec, u_hat, 64u * sizeof(float));
+            float u_amax = 0.0f;
+            for (int i = 0; i < 64; ++i) {
+                float au = fabsf(u_hat[i]);
+                if (au > u_amax) u_amax = au;
+            }
+            int e_u_rec = 0;
+            if (u_amax > 0.0f && (u_amax < SCAR_QUANT_PRESCALE_LO_F32 || u_amax > SCAR_QUANT_PRESCALE_HI_F32)) {
+                float us1 = 1.0f, us2 = 1.0f, uis1 = 1.0f, uis2 = 1.0f;
+                int u_iz = 0;
+                scar_pow2_scales_from_amax_2e(u_amax, &us1, &us2, &uis1, &uis2, &e_u_rec, &u_iz);
+                (void)uis1; (void)uis2;
+                for (int i = 0; i < 64; ++i) {
+                    out_rec[i] = (u_iz == 0) ? ((u_hat[i] * us1) * us2) : 0.0f;
+                }
+            } else {
+                memcpy(out_rec, u_hat, 64u * sizeof(float));
+            }
             scar_fwht64_block_simd(out_rec, NULL);
             for (int i = 0; i < 64; ++i) {
                 float s_lat = (signs64_opt != NULL)
                     ? scar_sanitize_f32(out_rec[i] * scar_sanitize_f32(signs64_opt[i]))
                     : out_rec[i];
-                if (fabsf(sc_opt) > SCAR_BSCALE_SPLIT_THRESH_F32) {
-                    const float s_half = sc_opt * (1.0f / 1024.0f);
-                    out_rec[i] = scar_sanitize_f32((s_lat * s_half) * 1024.0f);
-                } else {
-                    out_rec[i] = scar_sanitize_f32(s_lat * sc_opt);
-                }
+                out_rec[i] = (e_u_rec != 0)
+                    ? scar_clamp_f64_to_f32(scar_scale_pow2_f64((double)s_lat * (double)sc_opt, e_u_rec))
+                    : scar_core_apply_bscale_split_f32(s_lat, sc_opt);
             }
         } else {
             for (int i = 0; i < 64; ++i) {
@@ -1225,6 +1179,38 @@ void scar_quantize_block64_custom_f32(
             }
         }
     }
+}
+
+void scar_quantize_block64_custom_f32(
+    const float x_in[64],
+    int use_e8,
+    int init_by_rms,
+    int biorthogonal,
+    int post_scale_rec,
+    const float (*d4_lut_opt)[4],
+    const float* d4_half_n2_opt,
+    const float* signs64_opt,
+    uint8_t* out_codes,
+    float* out_scale,
+    float out_rec[64]
+) {
+    ScarD4LutSoA local_soa;
+    const ScarD4LutSoA* soa_ptr = NULL;
+    if (!use_e8) {
+        scar_ensure_global_luts();
+        if ((d4_lut_opt == NULL || d4_lut_opt == (const float (*)[4])g_scar_d4_lut256) &&
+            (d4_half_n2_opt == NULL || d4_half_n2_opt == g_scar_d4_half_n2)) {
+            soa_ptr = &g_scar_d4_soa;
+        } else {
+            const float (*lut_src)[4] = (d4_lut_opt != NULL) ? d4_lut_opt : (const float (*)[4])g_scar_d4_lut256;
+            scar_pack_d4_lut_soa(lut_src, d4_half_n2_opt, &local_soa);
+            soa_ptr = &local_soa;
+        }
+    }
+    scar_quantize_block64_custom_soa_f32(
+        x_in, use_e8, init_by_rms, biorthogonal, post_scale_rec,
+        soa_ptr, signs64_opt, out_codes, out_scale, out_rec
+    );
 }
 
 void scar_quantize_block64_f32(

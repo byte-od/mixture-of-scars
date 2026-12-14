@@ -39,20 +39,44 @@
  *    (scar_checked_{add,mul}_sz & scar_ld_f32 reused 100% DRY from scar_codec_internal.h)
  * ============================================================================ */
 
+typedef struct {
+    const double* mat;
+    double*       gram_out;
+    uint32_t      dim;
+    uint32_t      num_frames;
+} ScarSc2GramCtx;
+
+static void scar_sc2_gram_upper_row_worker(size_t i_sz, size_t total, void* user_ctx) {
+    (void)total;
+    ScarSc2GramCtx* ctx = (ScarSc2GramCtx*)user_ctx;
+    uint32_t i = (uint32_t)i_sz;
+    uint32_t dim = ctx->dim;
+    uint32_t nf = ctx->num_frames;
+    const double* ri = ctx->mat + (size_t)i * (size_t)nf;
+    double* gi = ctx->gram_out + (size_t)i * (size_t)dim;
+    for (uint32_t j = i; j < dim; ++j) {
+        const double* rj = ctx->mat + (size_t)j * (size_t)nf;
+        double acc = 0.0;
+        for (uint32_t t = 0u; t < nf; ++t) acc += ri[t] * rj[t];
+        gi[j] = acc;
+    }
+}
+
 static void scar_sc2_gram_sym_f64(
     const double* mat,
     uint32_t dim,
     uint32_t num_frames,
     double* gram_out
 ) {
+    ScarSc2GramCtx ctx;
+    ctx.mat        = mat;
+    ctx.gram_out   = gram_out;
+    ctx.dim        = dim;
+    ctx.num_frames = num_frames;
+    scar_parallel_chunks_run((size_t)dim, (dim >= 16u && num_frames >= 64u) ? 16u : SIZE_MAX, scar_sc2_gram_upper_row_worker, &ctx);
     for (uint32_t i = 0u; i < dim; ++i) {
-        const double* ri = mat + (size_t)i * (size_t)num_frames;
-        for (uint32_t j = i; j < dim; ++j) {
-            const double* rj = mat + (size_t)j * (size_t)num_frames;
-            double acc = 0.0;
-            for (uint32_t t = 0u; t < num_frames; ++t) acc += ri[t] * rj[t];
-            gram_out[(size_t)i * (size_t)dim + j] = acc;
-            gram_out[(size_t)j * (size_t)dim + i] = acc;
+        for (uint32_t j = i + 1u; j < dim; ++j) {
+            gram_out[(size_t)j * (size_t)dim + i] = gram_out[(size_t)i * (size_t)dim + j];
         }
     }
 }
@@ -1581,6 +1605,68 @@ done:
     return rc;
 }
 
+typedef struct {
+    const float* u_j;
+    const float* u_tilde_j;
+    float*       out_d_by_t;
+    uint32_t     dim;
+    uint32_t     num_frames;
+    uint32_t     eff_rank;
+} ScarObliqueApplyTileCtx;
+
+/* 16-frame cache-line tiled worker: exact ascending d & k FP64 summation (0-ULP bit-exact 1T == MT),
+ * 100% in-place safe (Pass 1 finishes all D rows before Pass 2 writes any element in tile [t0, t0+L)). */
+static void scar_oblique_apply_tile16_worker(size_t tile_idx, size_t total, void* user_ctx) {
+    (void)total;
+    ScarObliqueApplyTileCtx* ctx = (ScarObliqueApplyTileCtx*)user_ctx;
+    uint32_t t0 = (uint32_t)(tile_idx << 4);
+    if (t0 >= ctx->num_frames) return;
+    uint32_t rem = ctx->num_frames - t0;
+    uint32_t L = (rem >= 16u) ? 16u : rem;
+    uint32_t D = ctx->dim;
+    uint32_t R = ctx->eff_rank;
+    size_t nf = (size_t)ctx->num_frames;
+
+    double coeffs[SCAR_OBLIQUE_PROJ_MAX_RANK][16];
+    for (uint32_t k = 0u; k < R; ++k) {
+        for (uint32_t j = 0u; j < L; ++j) coeffs[k][j] = 0.0;
+    }
+
+    for (uint32_t d = 0u; d < D; ++d) {
+        const float* xrow = ctx->out_d_by_t + (size_t)d * nf + t0;
+        const float* ut_row = ctx->u_tilde_j + (size_t)d * (size_t)R;
+        double xv[16];
+        for (uint32_t j = 0u; j < L; ++j) {
+            xv[j] = (double)scar_sanitize_f32(xrow[j]);
+        }
+        for (uint32_t k = 0u; k < R; ++k) {
+            double utk = (double)scar_sanitize_f32(ut_row[k]);
+            double* ck = coeffs[k];
+            for (uint32_t j = 0u; j < L; ++j) {
+                ck[j] += utk * xv[j];
+            }
+        }
+    }
+
+    for (uint32_t d = 0u; d < D; ++d) {
+        float* xrow = ctx->out_d_by_t + (size_t)d * nf + t0;
+        const float* uj_row = ctx->u_j + (size_t)d * (size_t)R;
+        double sub[16];
+        for (uint32_t j = 0u; j < L; ++j) sub[j] = 0.0;
+        for (uint32_t k = 0u; k < R; ++k) {
+            double ujk = (double)scar_sanitize_f32(uj_row[k]);
+            const double* ck = coeffs[k];
+            for (uint32_t j = 0u; j < L; ++j) {
+                sub[j] += ujk * ck[j];
+            }
+        }
+        for (uint32_t j = 0u; j < L; ++j) {
+            double xv = (double)scar_sanitize_f32(xrow[j]);
+            xrow[j] = scar_clamp_f64_to_f32(xv - sub[j]);
+        }
+    }
+}
+
 int scar_oblique_projector_apply_2e_f32(
     const ScarObliqueProjector* proj,
     const float* in_d_by_t,
@@ -1611,28 +1697,16 @@ int scar_oblique_projector_apply_2e_f32(
         return 0; /* Sanitized identity branch matching Metal & CUDA */
     }
 
-    double coeffs[SCAR_OBLIQUE_PROJ_MAX_RANK];
-
     /* P * X = X - U_J * (U_tilde_J^T * X) in FP64 with NaN/Inf sanitization on inputs AND bases */
-    for (uint32_t t = 0u; t < num_frames; ++t) {
-        for (uint32_t k = 0u; k < R; ++k) {
-            double acc = 0.0;
-            for (uint32_t d = 0u; d < D; ++d) {
-                double xv = (double)scar_sanitize_f32(out_d_by_t[(size_t)d * (size_t)num_frames + t]);
-                acc += (double)scar_sanitize_f32(proj->u_tilde_j[(size_t)d * (size_t)R + k]) * xv;
-            }
-            coeffs[k] = acc;
-        }
-        for (uint32_t d = 0u; d < D; ++d) {
-            double sub = 0.0;
-            const float* uj_row = proj->u_j + (size_t)d * (size_t)R;
-            for (uint32_t k = 0u; k < R; ++k) {
-                sub += (double)scar_sanitize_f32(uj_row[k]) * coeffs[k];
-            }
-            double xv = (double)scar_sanitize_f32(out_d_by_t[(size_t)d * (size_t)num_frames + t]);
-            out_d_by_t[(size_t)d * (size_t)num_frames + t] = scar_clamp_f64_to_f32(xv - sub);
-        }
-    }
+    size_t n_tiles = ((size_t)num_frames + 15u) >> 4;
+    ScarObliqueApplyTileCtx tctx;
+    tctx.u_j        = proj->u_j;
+    tctx.u_tilde_j  = proj->u_tilde_j;
+    tctx.out_d_by_t = out_d_by_t;
+    tctx.dim        = D;
+    tctx.num_frames = num_frames;
+    tctx.eff_rank   = R;
+    scar_parallel_chunks_run(n_tiles, (numel >= 4096u && n_tiles >= 4u) ? 4u : SIZE_MAX, scar_oblique_apply_tile16_worker, &tctx);
     return 0;
 }
 

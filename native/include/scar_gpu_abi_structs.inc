@@ -269,6 +269,18 @@ typedef struct ScarGpuObliqueProjParams {
 } ScarGpuObliqueProjParams;
 SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuObliqueProjParams) == 16, "ScarGpuObliqueProjParams must be 16 bytes");
 
+typedef struct ScarGpuSci2DQuantParams {
+    SCAR_ABI_U32 num_blocks;
+    SCAR_ABI_U32 codec_mode;     /* SCAR_SCI2D_CODEC_D4_VQ4 (0) or SCAR_SCI2D_CODEC_GOSSET_E8 (1) */
+    SCAR_ABI_U32 biorthogonal;   /* 1 = 3-candidate tournament + Pass-2 dual-LS refinement */
+    SCAR_ABI_U32 has_signs64;    /* 1 = multiply by signs64[64] before FWHT-64 & after post-butterfly */
+    SCAR_ABI_U32 has_out_rec;    /* 1 = emit CHG-05 post-butterfly reconstructed blocks [num_blocks*64] */
+    SCAR_ABI_U32 emit_g0_mask;   /* 1 = all-zero block emits SCAR_SCI2D_G0_SCALE_SENTINEL (-1.0f) */
+    SCAR_ABI_U32 init_by_rms;    /* 1 = RMS init (when biorthogonal == 0) */
+    SCAR_ABI_U32 pad0;
+} ScarGpuSci2DQuantParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuSci2DQuantParams) == 32, "ScarGpuSci2DQuantParams must be 32 bytes");
+
 #undef SCAR_ABI_STATIC_ASSERT
 #undef SCAR_ABI_U64
 #undef SCAR_ABI_U32

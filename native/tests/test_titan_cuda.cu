@@ -8132,6 +8132,553 @@ static void run_gate11_m7_cuda_regression(void) {
                             "11.7 M5.5 Acceleration: exec_thresh=%d NS_WMMA(ok=%d ne=%.2e) UVV64_Precond=%d MoS_WMMA(fd=%.2e gtan=%d ext=%d d2560=%d)",
                             th_ok ? 1 : 0, ns_ok ? 1 : 0, max_norm_err_ns, uvv_ok ? 1 : 0, max_mos_fd_rel, gtan_ok ? 1 : 0, mos_ext_ok ? 1 : 0, mos_big_ok ? 1 : 0);
             }
+
+            /* 11.8: Round M5.6 CUDA Scientific Codec & Dekker-WMMA Physics:
+             *   (a) scar_cuda_sci2d_decode_async (E8, D4, Adaptive D4, RAW_BYPASS, G0, POPCNT/NaN, CSR spikes, UVA/align/cap guards)
+             *   (b) scar_cuda_sci2d_quantize_blocks_async (E8 & D4, biorth={0,1}, G0, 1e-42..+-FLT_MAX/NaN, in-place & overlap guards)
+             *   (c) scar_cuda_oblique_proj_apply_async (Tiled-64 FP64 R=17/T=97 OOP+in-place+1e35/1e-35 biorth + fallbacks R=40, T=7 & R=0)
+             *   (d) scar_cuda_gram_sym_f32_async (ragged 73x193, bit-exact symmetry + FP64 parity + NaN/extreme + overlap/UVA guards) */
+            {
+                /* (a) scar_cuda_sci2d_decode_async */
+                bool dec_ok = true;
+                {
+                    const uint32_t Rm = 48u, Cm = 131u;
+                    const size_t Nm = (size_t)Rm * Cm;
+                    std::vector<float> mat(Nm, 0.0f), cpu_rec(Nm, 0.0f), gpu_rec(Nm, 0.0f);
+                    scar_test_fill_m56_decode_matrix(mat.data(), Rm, Cm);
+
+                    float* d_out = nullptr;
+                    cudaMalloc(&d_out, Nm * sizeof(float));
+                    for (int mode = 0; mode < 4 && dec_ok; ++mode) {
+                        ScarSci2DConfig cfg;
+                        scar_sci2d_default_config(&cfg, (mode == 0) ? SCAR_SCI2D_CODEC_GOSSET_E8 : SCAR_SCI2D_CODEC_D4_VQ4);
+                        cfg.max_scar_rank = 4u;
+                        cfg.max_point_spikes = 32u;
+                        cfg.biorthogonal = 1;
+                        cfg.preserve_exact_zeros = 1;
+                        cfg.use_adaptive_d4_lut = (mode == 2) ? 1 : 0;
+                        if (mode == 3) cfg.exact_lossless = 1;
+                        size_t cap = scar_sci2d_max_encoded_bytes(Rm, Cm, &cfg);
+                        std::vector<uint8_t> h_blob(cap, 0u);
+                        size_t blen = scar_sci2d_encode_to_buf(mat.data(), Rm, Cm, &cfg, nullptr, h_blob.data(), cap);
+                        ScarBlockViewV6 bv;
+                        if (blen == 0u || scar_block_view_v6_bind(h_blob.data(), blen, 1, &bv) != 0 ||
+                            scar_sci2d_decode_from_buf(h_blob.data(), blen, nullptr, cpu_rec.data(), Nm, nullptr, nullptr) != Nm) {
+                            dec_ok = false;
+                            break;
+                        }
+                        uint8_t* d_blob = nullptr;
+                        cudaMalloc(&d_blob, blen);
+                        cudaMemcpy(d_blob, h_blob.data(), blen, cudaMemcpyHostToDevice);
+                        if (mode == 0) {
+                            /* Fail-closed UVA, null, alignment & capacity guards */
+                            if (scar_cuda_sci2d_decode_async(nullptr, d_blob, d_out, Nm, nullptr) == 0 ||
+                                scar_cuda_sci2d_decode_async(&bv, nullptr, d_out, Nm, nullptr) == 0 ||
+                                scar_cuda_sci2d_decode_async(&bv, h_blob.data(), d_out, Nm, nullptr) == 0 ||
+                                scar_cuda_sci2d_decode_async(&bv, d_blob, cpu_rec.data(), Nm, nullptr) == 0 ||
+                                scar_cuda_sci2d_decode_async(&bv, d_blob + 1u, d_out, Nm, nullptr) == 0 ||
+                                scar_cuda_sci2d_decode_async(&bv, d_blob, d_out, Nm - 1u, nullptr) == 0) {
+                                cudaFree(d_blob);
+                                dec_ok = false;
+                                break;
+                            }
+                        }
+                        int rc_dec = scar_cuda_sci2d_decode_async(&bv, d_blob, d_out, Nm, nullptr);
+                        cudaDeviceSynchronize();
+                        cudaMemcpy(gpu_rec.data(), d_out, Nm * sizeof(float), cudaMemcpyDeviceToHost);
+                        cudaFree(d_blob);
+                        if (rc_dec != 0) { dec_ok = false; break; }
+                        if (mode == 3) {
+                            if (memcmp(mat.data(), gpu_rec.data(), Nm * sizeof(float)) != 0) dec_ok = false;
+                        } else {
+                            for (size_t i = 0u; i < Nm; ++i) {
+                                if (scar_isnan_f32(cpu_rec[i])) {
+                                    if (!scar_isnan_f32(gpu_rec[i])) { dec_ok = false; break; }
+                                } else if (scar_f32_to_bits(cpu_rec[i]) == SCAR_IEEE_F32_NEG_ZERO_BITS) {
+                                    if (scar_f32_to_bits(gpu_rec[i]) != SCAR_IEEE_F32_NEG_ZERO_BITS) { dec_ok = false; break; }
+                                } else if (i < Cm && cpu_rec[i] == 0.0f) {
+                                    if (gpu_rec[i] != 0.0f) { dec_ok = false; break; }
+                                } else {
+                                    double rel = fabs((double)cpu_rec[i] - (double)gpu_rec[i]) / fmax(fabs((double)cpu_rec[i]), 1e-3);
+                                    if (!scar_isfinite_f32(gpu_rec[i]) || rel >= 1e-4) { dec_ok = false; break; }
+                                }
+                            }
+                        }
+                    }
+                    cudaFree(d_out);
+                }
+
+                /* (b) scar_cuda_sci2d_quantize_blocks_async */
+                bool quant_ok = true;
+                {
+                    const size_t NB = 16u, NQ = NB * 64u;
+                    std::vector<float> h_in(NQ, 0.0f), h_rec(NQ, 0.0f), h_rec_inp(NQ, 0.0f), h_sc(NB, 0.0f);
+                    std::vector<uint8_t> h_cd(NB * 16u, 0u);
+                    scar_test_fill_m56_quant_blocks16(h_in.data());
+                    float *d_in = nullptr, *d_in_copy = nullptr, *d_rec = nullptr, *d_sc = nullptr, *d_sg = nullptr;
+                    uint8_t* d_cd = nullptr;
+                    cudaMalloc(&d_in, NQ * sizeof(float));
+                    cudaMalloc(&d_in_copy, NQ * sizeof(float));
+                    cudaMalloc(&d_rec, NQ * sizeof(float));
+                    cudaMalloc(&d_sc, NB * sizeof(float));
+                    cudaMalloc(&d_cd, NB * 16u);
+                    cudaMalloc(&d_sg, 64u * sizeof(float));
+                    cudaMemcpy(d_in, h_in.data(), NQ * sizeof(float), cudaMemcpyHostToDevice);
+                    cudaMemcpy(d_in_copy, h_in.data(), NQ * sizeof(float), cudaMemcpyHostToDevice);
+                    cudaMemcpy(d_sg, scar_sci_get_default_signs64(), 64u * sizeof(float), cudaMemcpyHostToDevice);
+
+                    /* Fail-closed host pointer, misaligned device ptr & illegal overlap rejection + legal in-place */
+                    const float* bad_align_in = reinterpret_cast<const float*>(reinterpret_cast<const uint8_t*>(d_in) + 1u);
+                    if (scar_cuda_sci2d_quantize_blocks_async(h_in.data(), NB, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 1, 0, nullptr, nullptr, d_cd, d_sc, d_rec, nullptr) == 0 ||
+                        scar_cuda_sci2d_quantize_blocks_async(bad_align_in, NB, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 1, 0, nullptr, nullptr, d_cd, d_sc, d_rec, nullptr) == 0 ||
+                        scar_cuda_sci2d_quantize_blocks_async(d_in, NB, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 1, 0, nullptr, nullptr, reinterpret_cast<uint8_t*>(d_in), d_sc, nullptr, nullptr) == 0 ||
+                        scar_cuda_sci2d_quantize_blocks_async(d_in, NB, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 1, 0, nullptr, nullptr, d_cd, d_sc, d_in + 1u, nullptr) == 0) {
+                        quant_ok = false;
+                    }
+
+                    const ScarD4LutSoA* def_soa = scar_sci_get_default_d4_soa();
+                    for (int m = 0; m < 2 && quant_ok; ++m) {
+                        uint32_t codec = (m == 0) ? SCAR_SCI2D_CODEC_GOSSET_E8 : SCAR_SCI2D_CODEC_D4_VQ4;
+                        for (int bio = 0; bio <= 1 && quant_ok; ++bio) {
+                            for (int g0 = 0; g0 <= 1 && quant_ok; ++g0) {
+                                const float* d_sg_arg = (bio == 1) ? d_sg : nullptr;
+                                const float* h_sg_arg = (bio == 1) ? scar_sci_get_default_signs64() : nullptr;
+                                int rc_q = scar_cuda_sci2d_quantize_blocks_async(
+                                    d_in, NB, codec, bio, 1, g0, nullptr, d_sg_arg, d_cd, d_sc, d_rec, nullptr
+                                );
+                                cudaDeviceSynchronize();
+                                cudaMemcpy(h_sc.data(), d_sc, NB * sizeof(float), cudaMemcpyDeviceToHost);
+                                cudaMemcpy(h_rec.data(), d_rec, NQ * sizeof(float), cudaMemcpyDeviceToHost);
+                                float exp_g0 = g0 ? SCAR_SCI2D_G0_SCALE_SENTINEL : 0.0f;
+                                if (rc_q != 0 || h_sc[0] != exp_g0 ||
+                                    !scar_test_all_finite_f32(h_sc.data(), NB) ||
+                                    !scar_test_all_finite_f32(h_rec.data(), NQ)) {
+                                    quant_ok = false;
+                                    break;
+                                }
+                                if (m == 0 && bio == 1 && g0 == 0) {
+                                    int rc_inp = scar_cuda_sci2d_quantize_blocks_async(
+                                        d_in_copy, NB, codec, bio, 1, g0, nullptr, d_sg_arg, d_cd, d_sc, d_in_copy, nullptr
+                                    );
+                                    cudaDeviceSynchronize();
+                                    cudaMemcpy(h_rec_inp.data(), d_in_copy, NQ * sizeof(float), cudaMemcpyDeviceToHost);
+                                    if (rc_inp != 0 || memcmp(h_rec.data(), h_rec_inp.data(), NQ * sizeof(float)) != 0) {
+                                        quant_ok = false;
+                                        break;
+                                    }
+                                }
+                                for (size_t b = 1u; b <= 12u && quant_ok; ++b) {
+                                    if (b == 10u) continue;
+                                    float c_rec[64], c_sc = 0.0f;
+                                    uint8_t c_cd[16];
+                                    scar_quantize_block64_custom_soa_f32(
+                                        h_in.data() + b * 64u, (m == 0) ? 1 : 0, 1, bio, 1,
+                                        (m == 1) ? def_soa : nullptr, h_sg_arg, c_cd, &c_sc, c_rec
+                                    );
+                                    double cos_gpu = scar_cosine_similarity_f32_f64(h_in.data() + b * 64u, h_rec.data() + b * 64u, 64u);
+                                    double cos_cpu = scar_cosine_similarity_f32_f64(h_in.data() + b * 64u, c_rec, 64u);
+                                    if (fabs(cos_gpu - cos_cpu) > 2e-3) quant_ok = false;
+                                }
+                            }
+                        }
+                    }
+                    cudaFree(d_in); cudaFree(d_in_copy); cudaFree(d_rec); cudaFree(d_sc); cudaFree(d_cd); cudaFree(d_sg);
+                }
+
+                /* (c) scar_cuda_oblique_proj_apply_async (Tiled-64 FP64 R=17/T=97 OOP+in-place+extreme biorth + fallbacks R=40, T=7 & R=0) */
+                bool proj_ok = true;
+                {
+                    const uint32_t Dp = 73u;
+                    const uint32_t Rs[4] = {17u, 40u, 17u, 17u};
+                    const uint32_t Ts[4] = {97u, 48u, 7u,  97u};
+                    for (int ci = 0; ci < 4 && proj_ok; ++ci) {
+                        uint32_t Rp = Rs[ci], Tp = Ts[ci];
+                        size_t np = (size_t)Dp * Tp;
+                        ScarObliqueProjector proj;
+                        memset(&proj, 0, sizeof(proj));
+                        proj.dim = Dp; proj.eff_rank = Rp;
+                        proj.u_j = (float*)calloc((size_t)Dp * Rp, sizeof(float));
+                        proj.u_tilde_j = (float*)calloc((size_t)Dp * Rp, sizeof(float));
+                        scar_test_build_m56_oblique_basis(Dp, Rp, proj.u_j, proj.u_tilde_j);
+                        /* ci == 3: Extreme biorthogonal pair (u_j ~ 1e35f, u_tilde_j ~ 1e-35f) proves tiled64_f64 53-bit exactness! */
+                        if (ci == 3) {
+                            for (size_t i = 0u; i < (size_t)Dp * Rp; ++i) {
+                                proj.u_j[i]       *= 1.0e35f;
+                                proj.u_tilde_j[i] *= 1.0e-35f;
+                            }
+                        }
+                        std::vector<float> h_x(np), h_cpu(np), h_oop(np), h_inp(np);
+                        scar_test_fill_m56_oblique_frames(h_x.data(), Dp, Tp);
+                        if (scar_oblique_projector_apply_2e_f32(&proj, h_x.data(), Tp, h_cpu.data()) != 0) proj_ok = false;
+
+                        float *d_uj = nullptr, *d_ut = nullptr, *d_x = nullptr, *d_o = nullptr;
+                        cudaMalloc(&d_uj, (size_t)Dp * Rp * sizeof(float));
+                        cudaMalloc(&d_ut, (size_t)Dp * Rp * sizeof(float));
+                        cudaMalloc(&d_x, np * sizeof(float));
+                        cudaMalloc(&d_o, np * sizeof(float));
+                        cudaMemcpy(d_uj, proj.u_j, (size_t)Dp * Rp * sizeof(float), cudaMemcpyHostToDevice);
+                        cudaMemcpy(d_ut, proj.u_tilde_j, (size_t)Dp * Rp * sizeof(float), cudaMemcpyHostToDevice);
+                        cudaMemcpy(d_x, h_x.data(), np * sizeof(float), cudaMemcpyHostToDevice);
+                        if (ci == 0) {
+                            /* Fail-closed host pointer, misaligned device ptr & partial overlap rejection */
+                            float* bad_align_o = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_o) + 1u);
+                            if (scar_cuda_oblique_proj_apply_async(proj.u_j, d_ut, d_x, d_o, Dp, Tp, Rp, nullptr) == 0 ||
+                                scar_cuda_oblique_proj_apply_async(d_uj, d_ut, d_x, bad_align_o, Dp, Tp, Rp, nullptr) == 0 ||
+                                scar_cuda_oblique_proj_apply_async(d_uj, d_ut, d_x, d_x + 1u, Dp, Tp, Rp, nullptr) == 0) {
+                                proj_ok = false;
+                            }
+                        }
+                        int rc_oop = scar_cuda_oblique_proj_apply_async(d_uj, d_ut, d_x, d_o, Dp, Tp, Rp, nullptr);
+                        int rc_inp = scar_cuda_oblique_proj_apply_async(d_uj, d_ut, d_x, d_x, Dp, Tp, Rp, nullptr);
+                        cudaDeviceSynchronize();
+                        cudaMemcpy(h_oop.data(), d_o, np * sizeof(float), cudaMemcpyDeviceToHost);
+                        cudaMemcpy(h_inp.data(), d_x, np * sizeof(float), cudaMemcpyDeviceToHost);
+                        cudaFree(d_uj); cudaFree(d_ut); cudaFree(d_x); cudaFree(d_o);
+                        scar_oblique_projector_free(&proj);
+
+                        if (rc_oop != 0 || rc_inp != 0 ||
+                            !scar_test_all_finite_f32(h_oop.data(), np) ||
+                            memcmp(h_oop.data(), h_inp.data(), np * sizeof(float)) != 0) {
+                            proj_ok = false;
+                        }
+                        for (uint32_t t = 0u; t < Tp && proj_ok; ++t) {
+                            if (t == 2u) continue;
+                            for (uint32_t d = 0u; d < Dp; ++d) {
+                                float c = h_cpu[(size_t)d * Tp + t];
+                                float g = h_oop[(size_t)d * Tp + t];
+                                double sc = (t == 0u) ? 1e-40 : ((t == 1u) ? 1e+35 : 1.0);
+                                double rel = fabs((double)c - (double)g) / fmax(fabs((double)c), sc * 1e-3);
+                                if (rel >= 1e-3) { proj_ok = false; break; }
+                            }
+                        }
+                    }
+
+                    /* R4-R6 Adversarial regressions on CUDA Tiled-64 Native-FP64 Oblique Projector (eff_rank<=32, T>=16) + eff_rank==0:
+                     * (1A) [2^+100, 2^-100] orthogonal channel preservation (zero global downscale erasure)
+                     * (1B) dim=64 cross-tile weak Pass-1 channel (2^+100 e_0 + 2^-100 e_32 -> out[1]==-1.0f)
+                     * (1C) intra-tile [1e11f, 1.0f] high-contrast cancellation
+                     * (1D) multi-rank s_coeff high-contrast (R=2, s_coeff=[1e11, 1.0])
+                     * (1E-1F) non-orthogonal R=2, u_j~16, lo*lo, cross-tile 2^-23, xv-sub==0, plus eff_rank==0 sanitized identity */
+                    {
+                        auto run_cuda_proj_case = [](const std::vector<float>& uj, const std::vector<float>& ut,
+                                                     const std::vector<float>& xin, uint32_t Dc, uint32_t Tc, uint32_t Rc,
+                                                     std::vector<float>& out) -> bool {
+                            out.assign((size_t)Dc * Tc, 0.0f);
+                            float *duj = nullptr, *dut = nullptr, *dx = nullptr, *dout = nullptr;
+                            cudaMalloc(&duj, uj.size() * sizeof(float));
+                            cudaMalloc(&dut, ut.size() * sizeof(float));
+                            cudaMalloc(&dx, xin.size() * sizeof(float));
+                            cudaMalloc(&dout, out.size() * sizeof(float));
+                            cudaMemcpy(duj, uj.data(), uj.size() * sizeof(float), cudaMemcpyHostToDevice);
+                            cudaMemcpy(dut, ut.data(), ut.size() * sizeof(float), cudaMemcpyHostToDevice);
+                            cudaMemcpy(dx, xin.data(), xin.size() * sizeof(float), cudaMemcpyHostToDevice);
+                            int rc = scar_cuda_oblique_proj_apply_async(duj, dut, dx, dout, Dc, Tc, Rc, nullptr);
+                            cudaDeviceSynchronize();
+                            cudaMemcpy(out.data(), dout, out.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                            cudaFree(duj); cudaFree(dut); cudaFree(dx); cudaFree(dout);
+                            return rc == 0;
+                        };
+                        const uint32_t Tc = 32u;
+                        std::vector<float> out_c;
+                        /* 1A */
+                        {
+                            std::vector<float> u = {1.0f, 0.0f, 0.0f, 0.0f};
+                            std::vector<float> x(4u * Tc, 0.0f);
+                            for (uint32_t t = 0u; t < Tc; ++t) { x[t] = ldexpf(1.0f, 100); x[Tc + t] = ldexpf(1.0f, -100); }
+                            if (!run_cuda_proj_case(u, u, x, 4u, Tc, 1u, out_c) ||
+                                out_c[0] != 0.0f || scar_f32_to_bits(out_c[Tc]) != scar_f32_to_bits(ldexpf(1.0f, -100))) {
+                                proj_ok = false;
+                            }
+                        }
+                        /* 1B */
+                        {
+                            std::vector<float> ut(64u, 0.0f), uj(64u, 0.0f), x(64u * Tc, 0.0f);
+                            ut[32] = 1.0f; uj[1] = ldexpf(1.0f, 100); uj[32] = 1.0f;
+                            for (uint32_t t = 0u; t < Tc; ++t) { x[t] = ldexpf(1.0f, 100); x[32u * Tc + t] = ldexpf(1.0f, -100); }
+                            if (!run_cuda_proj_case(uj, ut, x, 64u, Tc, 1u, out_c) ||
+                                scar_f32_to_bits(out_c[Tc]) != scar_f32_to_bits(-1.0f) || out_c[32u * Tc] != 0.0f) {
+                                proj_ok = false;
+                            }
+                        }
+                        /* 1C */
+                        {
+                            std::vector<float> ut = {0.0f, 1.0f, 0.0f, 0.0f};
+                            std::vector<float> uj = {1.0f, 1.0f, 0.0f, 0.0f};
+                            std::vector<float> x(4u * Tc, 0.0f);
+                            for (uint32_t t = 0u; t < Tc; ++t) { x[t] = 1.0e11f; x[Tc + t] = 1.0f; }
+                            if (!run_cuda_proj_case(uj, ut, x, 4u, Tc, 1u, out_c) || fabsf(out_c[Tc]) >= 1e-5f) {
+                                proj_ok = false;
+                            }
+                        }
+                        /* 1D: multi-rank s_coeff high-contrast (s_coeff=[1e11, 1.0]) */
+                        {
+                            std::vector<float> u(4u * 2u, 0.0f), x(4u * Tc, 0.0f);
+                            u[0u * 2u + 0u] = 1.0f; u[1u * 2u + 1u] = 1.0f;
+                            for (uint32_t t = 0u; t < Tc; ++t) { x[t] = 1.0e11f; x[Tc + t] = 1.0f; x[2u * Tc + t] = 3.0f; }
+                            if (!run_cuda_proj_case(u, u, x, 4u, Tc, 2u, out_c) ||
+                                fabsf(out_c[0]) >= 1e-3f || fabsf(out_c[Tc]) >= 1e-5f || fabsf(out_c[2u * Tc] - 3.0f) >= 1e-5f) {
+                                proj_ok = false;
+                            }
+                        }
+                        /* 1E (R5 Defect 2 & R6 2.1a): non-orthogonal R=2 oblique cancellation (incl. u_j~16) */
+                        {
+                            const std::vector<float> uj = {1.0f, 1.0f,  0.0f, 1.0f,  0.0f, 0.0f,  0.0f, 0.0f};
+                            const std::vector<float> ut = {1.0f, 0.0f, -1.0f, 1.0f,  0.0f, 0.0f,  0.0f, 0.0f};
+                            const float x0_vals[2] = {1.0f, 10000.0f};
+                            for (int xi = 0; xi < 2; ++xi) {
+                                std::vector<float> x(4u * Tc, 0.0f);
+                                for (uint32_t t = 0u; t < Tc; ++t) {
+                                    x[t] = x0_vals[xi]; x[Tc + t] = 1.0e11f; x[2u * Tc + t] = 3.0f;
+                                }
+                                if (!run_cuda_proj_case(uj, ut, x, 4u, Tc, 2u, out_c) ||
+                                    fabsf(out_c[0]) >= 1e-4f || fabsf(out_c[Tc]) >= 1e-3f || fabsf(out_c[2u * Tc] - 3.0f) >= 1e-5f) {
+                                    proj_ok = false;
+                                }
+                            }
+                            const std::vector<float> uj16 = {16.0f, 16.0f,  0.0f, 1.0f,  0.0f, 0.0f,  0.0f, 0.0f};
+                            const std::vector<float> ut16 = {0.0625f, 0.0f, -1.0f, 1.0f, 0.0f, 0.0f,  0.0f, 0.0f};
+                            std::vector<float> x16(4u * Tc, 0.0f);
+                            for (uint32_t t = 0u; t < Tc; ++t) { x16[t] = 1.0e7f; x16[Tc + t] = 1.0e11f; x16[2u * Tc + t] = 1.0e7f; }
+                            if (!run_cuda_proj_case(uj16, ut16, x16, 4u, Tc, 2u, out_c) || fabsf(out_c[0]) >= 1e-2f) {
+                                proj_ok = false;
+                            }
+                        }
+                        /* 1F (R6 2.1b/2.1c/2.2-4): lo*lo, cross-tile 2^-23 & xv-sub exact FP64 cancellation */
+                        {
+                            const std::vector<float> uj_b = {0.0f, 0.0f, 1.0f};
+                            const std::vector<float> ut_b = {scar_bits_to_f32(0x3F801000u), scar_bits_to_f32(0xBF802000u), 1.0f};
+                            std::vector<float> x_b(3u * Tc, 0.0f);
+                            for (uint32_t t = 0u; t < Tc; ++t) {
+                                x_b[t] = ldexpf(scar_bits_to_f32(0x3F801000u), 30);
+                                x_b[Tc + t] = ldexpf(1.0f, 30);
+                            }
+                            if (!run_cuda_proj_case(uj_b, ut_b, x_b, 3u, Tc, 1u, out_c) || fabsf(out_c[2u * Tc] - (-256.0f)) >= 1e-3f) {
+                                proj_ok = false;
+                            }
+                            std::vector<float> uj_c(34u, 0.0f), ut_c(34u, 0.0f), x_c(34u * Tc, 0.0f);
+                            ut_c[0] = 1.0f; ut_c[32] = 1.0f; ut_c[33] = 1.0f; uj_c[33] = 1.0f;
+                            for (uint32_t t = 0u; t < Tc; ++t) {
+                                x_c[t] = scar_bits_to_f32(0x51801001u);
+                                x_c[32u * Tc + t] = scar_bits_to_f32(0xD1801000u);
+                            }
+                            if (!run_cuda_proj_case(uj_c, ut_c, x_c, 34u, Tc, 1u, out_c) || fabsf(out_c[33u * Tc] - (-8192.0f)) >= 1e-2f) {
+                                proj_ok = false;
+                            }
+                            const std::vector<float> uj_d = {scar_bits_to_f32(0x3F801000u), 1.0f, 0.0f, 0.0f};
+                            const std::vector<float> ut_d = {0.0f, 1.0f, 0.0f, 0.0f};
+                            std::vector<float> x_d(4u * Tc, 0.0f);
+                            for (uint32_t t = 0u; t < Tc; ++t) {
+                                x_d[t] = scar_bits_to_f32(0x3F802002u);
+                                x_d[Tc + t] = scar_bits_to_f32(0x3F801000u);
+                            }
+                            if (!run_cuda_proj_case(uj_d, ut_d, x_d, 4u, Tc, 1u, out_c) || fabsf(out_c[0]) >= 1e-8f) {
+                                proj_ok = false;
+                            }
+                        }
+                        /* eff_rank == 0u sanitized identity fallback (NULL basis pointers permitted) */
+                        {
+                            const std::vector<float> h_z = {1.5f, (float)NAN, -2.25f, (float)INFINITY};
+                            std::vector<float> h_zo(4u, 0.0f);
+                            float *dx0 = nullptr, *do0 = nullptr;
+                            cudaMalloc(&dx0, 4u * sizeof(float));
+                            cudaMalloc(&do0, 4u * sizeof(float));
+                            cudaMemcpy(dx0, h_z.data(), 4u * sizeof(float), cudaMemcpyHostToDevice);
+                            int rc0 = scar_cuda_oblique_proj_apply_async(nullptr, nullptr, dx0, do0, 2u, 2u, 0u, nullptr);
+                            cudaDeviceSynchronize();
+                            cudaMemcpy(h_zo.data(), do0, 4u * sizeof(float), cudaMemcpyDeviceToHost);
+                            cudaFree(dx0); cudaFree(do0);
+                            if (rc0 != 0 || h_zo[0] != 1.5f || h_zo[1] != 0.0f || h_zo[2] != -2.25f || h_zo[3] != FLT_MAX) {
+                                proj_ok = false;
+                            }
+                        }
+                    }
+                }
+
+                /* (d) scar_cuda_gram_sym_f32_async (ragged 73x193, bit-exact symmetry + FP64 parity + extreme/NaN + UVA/overlap) */
+                bool gram_ok = true;
+                {
+                    const uint32_t Rg = 73u, Cg = 193u;
+                    std::vector<float> h_m((size_t)Rg * Cg), h_g((size_t)Rg * Rg, 0.0f);
+                    for (uint32_t r = 0u; r < Rg; ++r) {
+                        float row_s = (r == 0u) ? 1e-20f : ((r == 1u) ? 1e+18f : 1.0f);
+                        for (uint32_t c = 0u; c < Cg; ++c) {
+                            h_m[(size_t)r * Cg + c] = row_s * (sinf(0.11f * (float)r + 0.07f * (float)c) + 0.3f * cosf(0.23f * (float)c));
+                        }
+                    }
+                    h_m[(size_t)2u * Cg + 5u] = (float)NAN;
+                    float *d_m = nullptr, *d_g = nullptr;
+                    cudaMalloc(&d_m, h_m.size() * sizeof(float));
+                    cudaMalloc(&d_g, h_g.size() * sizeof(float));
+                    cudaMemcpy(d_m, h_m.data(), h_m.size() * sizeof(float), cudaMemcpyHostToDevice);
+                    float* bad_align_g = reinterpret_cast<float*>(reinterpret_cast<uint8_t*>(d_g) + 2u);
+                    if (scar_cuda_gram_sym_f32_async(nullptr, d_g, Rg, Cg, nullptr) == 0 ||
+                        scar_cuda_gram_sym_f32_async(h_m.data(), d_g, Rg, Cg, nullptr) == 0 ||
+                        scar_cuda_gram_sym_f32_async(d_m, bad_align_g, Rg, Cg, nullptr) == 0 ||
+                        scar_cuda_gram_sym_f32_async(d_m, d_m, Rg, Cg, nullptr) == 0) {
+                        gram_ok = false;
+                    }
+                    int rc_g = scar_cuda_gram_sym_f32_async(d_m, d_g, Rg, Cg, nullptr);
+                    cudaDeviceSynchronize();
+                    cudaMemcpy(h_g.data(), d_g, h_g.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                    cudaFree(d_m); cudaFree(d_g);
+
+                    if (rc_g != 0 || !scar_test_all_finite_f32(h_g.data(), h_g.size())) gram_ok = false;
+                    for (uint32_t i = 0u; i < Rg && gram_ok; ++i) {
+                        for (uint32_t j = i; j < Rg; ++j) {
+                            if (scar_f32_to_bits(h_g[(size_t)i * Rg + j]) != scar_f32_to_bits(h_g[(size_t)j * Rg + i])) {
+                                gram_ok = false; break;
+                            }
+                            double acc = 0.0;
+                            for (uint32_t c = 0u; c < Cg; ++c) {
+                                double a = (double)scar_sanitize_f32(h_m[(size_t)i * Cg + c]);
+                                double b = (double)scar_sanitize_f32(h_m[(size_t)j * Cg + c]);
+                                acc += a * b;
+                            }
+                            float ref = scar_clamp_f64_to_f32(acc);
+                            double denom = fmax(fabs((double)ref), (i == 0u || j == 0u) ? 1e-40 : 1e-5);
+                            double rel = fabs((double)ref - (double)h_g[(size_t)i * Rg + j]) / denom;
+                            if (rel > 1e-4) { gram_ok = false; break; }
+                        }
+                    }
+
+                    /* R5 Defect 3 & R6 3.1a/3.2a/3.2b: High-contrast & Cauchy-Schwarz cancelling Gram rows */
+                    {
+                        auto run_cuda_gram_case = [](const std::vector<float>& hm, uint32_t R2, uint32_t C2,
+                                                     std::vector<float>& hg) -> bool {
+                            hg.assign((size_t)R2 * R2, 0.0f);
+                            float *dm = nullptr, *dg = nullptr;
+                            cudaMalloc(&dm, hm.size() * sizeof(float));
+                            cudaMalloc(&dg, hg.size() * sizeof(float));
+                            cudaMemcpy(dm, hm.data(), hm.size() * sizeof(float), cudaMemcpyHostToDevice);
+                            int rc2 = scar_cuda_gram_sym_f32_async(dm, dg, R2, C2, nullptr);
+                            cudaDeviceSynchronize();
+                            cudaMemcpy(hg.data(), dg, hg.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                            cudaFree(dm); cudaFree(dg);
+                            return rc2 == 0;
+                        };
+                        std::vector<float> hg2;
+                        const float m00[2] = {1.0e11f, ldexpf(1.0f, 100)};
+                        const float m01[2] = {1.0f,    ldexpf(1.0f, -100)};
+                        const float m11[2] = {1.0f,    ldexpf(1.0f, 100)};
+                        for (int ci = 0; ci < 2 && gram_ok; ++ci) {
+                            std::vector<float> h_hc(2u * 64u, 0.0f);
+                            h_hc[0] = m00[ci]; h_hc[1] = m01[ci]; h_hc[64u + 1u] = m11[ci];
+                            if (!run_cuda_gram_case(h_hc, 2u, 64u, hg2) ||
+                                scar_f32_to_bits(hg2[1]) != scar_f32_to_bits(hg2[2]) ||
+                                fabsf(hg2[1] - 1.0f) >= 1e-5f) {
+                                gram_ok = false;
+                            }
+                        }
+                        /* R6 3.1a: cross-tile cancellation across 3 K=64 tiles (+16, 2^-9, -16 -> 2^-18 exact) */
+                        {
+                            std::vector<float> h3(2u * 192u, 0.0f);
+                            for (uint32_t k = 0u; k < 64u; ++k) {
+                                h3[k] = 16.0f; h3[128u + k] = -16.0f;
+                                h3[192u + k] = 16.0f; h3[192u + 128u + k] = 16.0f;
+                            }
+                            h3[64] = ldexpf(1.0f, -9); h3[192u + 64u] = ldexpf(1.0f, -9);
+                            if (!run_cuda_gram_case(h3, 2u, 192u, hg2) ||
+                                scar_f32_to_bits(hg2[1]) != scar_f32_to_bits(hg2[2]) ||
+                                fabsf(hg2[1] - ldexpf(1.0f, -18)) >= 1e-9f) {
+                                gram_ok = false;
+                            }
+                        }
+                        /* R6 3.2a (+FLT_MAX) & 3.2b (lo*lo -> +2^-22) at rows=2, cols=2 */
+                        {
+                            const float a38 = scar_bits_to_f32(0x7F001001u);
+                            const float b38 = scar_bits_to_f32(0x7F001000u);
+                            std::vector<float> h38 = {a38, -b38, a38, b38};
+                            if (!run_cuda_gram_case(h38, 2u, 2u, hg2) ||
+                                scar_f32_to_bits(hg2[1]) != scar_f32_to_bits(hg2[2]) ||
+                                hg2[1] != FLT_MAX) {
+                                gram_ok = false;
+                            }
+                            const float p11 = scar_bits_to_f32(0x3F801000u);
+                            const float m10 = scar_bits_to_f32(0xBF802000u);
+                            std::vector<float> hll = {p11, 1.0f, p11, m10};
+                            if (!run_cuda_gram_case(hll, 2u, 2u, hg2) ||
+                                scar_f32_to_bits(hg2[1]) != scar_f32_to_bits(hg2[2]) ||
+                                fabsf(hg2[1] - ldexpf(1.0f, -22)) >= 1e-10f) {
+                                gram_ok = false;
+                            }
+                        }
+                        /* R7 HMMA FP32 swamping regressions:
+                         * (A) cols=50560 (790 K-tiles): Tile 0 = 16.0f, Tiles 1..789 = 2^-7 (0-ULP diag + < 5e-5 off-diag)
+                         * (D) cols=2688 (42 K-tiles): partial cancellation across chunks (ref = 3072 + 40*64*2^-14) */
+                        {
+                            const uint32_t C_sw = 50560u;
+                            std::vector<float> h_sw(2u * C_sw, ldexpf(1.0f, -7));
+                            for (uint32_t k = 0u; k < 64u; ++k) {
+                                h_sw[k] = 16.0f;
+                                h_sw[C_sw + k] = 16.0f;
+                            }
+                            const double ref_sw = 16384.0 + 789.0 * 64.0 * ldexp(1.0, -14);
+                            if (!run_cuda_gram_case(h_sw, 2u, C_sw, hg2) ||
+                                scar_f32_to_bits(hg2[1]) != scar_f32_to_bits(hg2[2]) ||
+                                fabs((double)hg2[0] - ref_sw) / ref_sw >= 1e-6 ||
+                                fabs((double)hg2[1] - ref_sw) / ref_sw >= 5e-5) {
+                                gram_ok = false;
+                            }
+                            const uint32_t C_pc = 2688u;
+                            std::vector<float> h_pc(2u * C_pc, ldexpf(1.0f, -7));
+                            for (uint32_t k = 0u; k < 64u; ++k) {
+                                h_pc[k] = 16.0f;
+                                h_pc[C_pc + k] = 16.0f;
+                            }
+                            for (uint32_t k = 0u; k < 52u; ++k) {
+                                h_pc[41u * 64u + k] = 16.0f;
+                                h_pc[C_pc + 41u * 64u + k] = -16.0f;
+                            }
+                            for (uint32_t k = 52u; k < 64u; ++k) {
+                                h_pc[41u * 64u + k] = 0.0f;
+                                h_pc[C_pc + 41u * 64u + k] = 0.0f;
+                            }
+                            const double ref_pc = 3072.0 + 40.0 * 64.0 * ldexp(1.0, -14);
+                            if (!run_cuda_gram_case(h_pc, 2u, C_pc, hg2) ||
+                                scar_f32_to_bits(hg2[1]) != scar_f32_to_bits(hg2[2]) ||
+                                fabs((double)hg2[1] - ref_pc) / ref_pc >= 5e-5) {
+                                gram_ok = false;
+                            }
+                            /* R8 HMMA (K_fma=8, n_eab=1) alignment-truncation test on WMMA fast path (cos=0.2005 > 0.20) */
+                            const uint32_t C_at = 1280u;
+                            const float f_big_a = ldexpf(1023.0f, -17);
+                            const float f_big_b = ldexpf(1.0f, -8);
+                            const float f_sm_b  = ldexpf(1.0f, -9);
+                            std::vector<float> h_at(2u * C_at, 0.0f);
+                            for (uint32_t ch = 0u; ch < 5u; ++ch) {
+                                uint32_t base = ch * 256u;
+                                if (ch < 3u) {
+                                    h_at[base] = 16.0f; h_at[C_at + base] = 16.0f;
+                                    h_at[base + 1u] = 0.5f; h_at[C_at + base + 1u] = 0.5f;
+                                    for (uint32_t k = 2u; k < 256u; ++k) {
+                                        h_at[base + k] = f_big_a;
+                                        h_at[C_at + base + k] = ((k & 7u) == 0u || k == 2u) ? f_big_b : f_sm_b;
+                                    }
+                                } else {
+                                    h_at[base] = 16.0f; h_at[C_at + base] = -16.0f;
+                                    for (uint32_t k = 1u; k < 256u; ++k) {
+                                        h_at[base + k] = f_big_a;
+                                        h_at[C_at + base + k] = f_sm_b;
+                                    }
+                                }
+                            }
+                            double ref_at = 0.0;
+                            for (uint32_t k = 0u; k < C_at; ++k) {
+                                ref_at += (double)h_at[k] * (double)h_at[C_at + k];
+                            }
+                            if (!run_cuda_gram_case(h_at, 2u, C_at, hg2) ||
+                                scar_f32_to_bits(hg2[1]) != scar_f32_to_bits(hg2[2]) ||
+                                fabs((double)hg2[1] - ref_at) / ref_at >= 5e-5) {
+                                gram_ok = false;
+                            }
+                        }
+                    }
+                }
+
+                SCAR_VERIFY(dec_ok && quant_ok && proj_ok && gram_ok,
+                            "11.8 M5.6 CUDA Scientific Codec & Physics: decode=%d quant=%d oblique_f64=%d gram_sym=%d",
+                            dec_ok ? 1 : 0, quant_ok ? 1 : 0, proj_ok ? 1 : 0, gram_ok ? 1 : 0);
+            }
         }
     }
 }

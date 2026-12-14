@@ -68,6 +68,8 @@ SCAR_HD float scar_bits_to_f32(uint32_t u) {
 #define SCAR_M2E_SINF(x)     sinf(x)
 #define SCAR_M2E_POWF(a, b)  powf((a), (b))
 #define SCAR_M2E_FLOORF(x)   floorf(x)
+#define SCAR_M2E_CS_REAL     double
+#define SCAR_M2E_CS_ABS(x)   fabs(x)
 #ifdef __CUDA_ARCH__
 #define SCAR_M2E_POPCNT64(x) ((uint64_t)__popcll((unsigned long long)(x)))
 #else
@@ -75,6 +77,8 @@ SCAR_HD float scar_bits_to_f32(uint32_t u) {
 #endif
 #include "scar_math_2e_core.inc"
 #undef SCAR_M2E_POPCNT64
+#undef SCAR_M2E_CS_ABS
+#undef SCAR_M2E_CS_REAL
 #undef SCAR_M2E_FLOORF
 #undef SCAR_M2E_POWF
 #undef SCAR_M2E_SINF
@@ -224,6 +228,22 @@ SCAR_HD double scar_pow2_clamped_f64(int e) {
     int ec = (e > SCAR_EXP2_SAFE_CLAMP) ? SCAR_EXP2_SAFE_CLAMP
            : ((e < -SCAR_EXP2_SAFE_CLAMP) ? -SCAR_EXP2_SAFE_CLAMP : e);
     return scar_pow2_exact_f64(ec);
+}
+
+/* Exact multi-step FP64 power-of-two scaling v * 2^e across full IEEE-754 range (zero libm, CPU+CUDA) */
+SCAR_HD double scar_scale_pow2_f64(double v, int e) {
+    if (e == 0 || v == 0.0 || !scar_isfinite_f64(v)) return v;
+    if (e > 2100) e = 2100;
+    if (e < -2100) e = -2100;
+    while (e > 1022) {
+        v *= scar_pow2_exact_f64(1022);
+        e -= 1022;
+    }
+    while (e < -1022) {
+        v *= scar_pow2_exact_f64(-1022);
+        e += 1022;
+    }
+    return v * scar_pow2_exact_f64(e);
 }
 
 SCAR_HD double scar_sat_scale_from_n2_f64(double n2) {

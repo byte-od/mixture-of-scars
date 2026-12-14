@@ -21,6 +21,25 @@ extern "C" {
 #endif
 
 /* ============================================================================
+ * 0. Sovereign Multi-Core Chunk Dispatcher (Apple GCD / POSIX pthreads, 0 malloc)
+ *    Re-entrancy-safe (nested calls run sequentially) with SCAR_NUM_THREADS override.
+ * ============================================================================ */
+
+#define SCAR_PARALLEL_MAX_WORKERS 16u
+
+typedef void (*ScarParallelChunkFn)(size_t chunk_idx, size_t total_chunks, void* user_ctx);
+
+/* Sets programmatic max worker threads (0 = auto / SCAR_NUM_THREADS env, 1 = sequential,
+ * max SCAR_PARALLEL_MAX_WORKERS). Returns previous override value. */
+uint32_t scar_parallel_set_max_threads(uint32_t max_threads);
+
+/* Returns active worker cap (>= 1, <= SCAR_PARALLEL_MAX_WORKERS) honoring programmatic override & SCAR_NUM_THREADS. */
+uint32_t scar_parallel_get_max_threads(void);
+
+/* Executes fn(chunk_idx, total_chunks, user_ctx) for chunk_idx in [0, total_chunks). */
+void scar_parallel_chunks_run(size_t total_chunks, size_t min_chunks_for_mt, ScarParallelChunkFn fn, void* user_ctx);
+
+/* ============================================================================
  * 1. Bit-Exact IEEE-754 Binary16 (FP16) Conversion & 2^E + FP16 Equilibration
  * ============================================================================ */
 

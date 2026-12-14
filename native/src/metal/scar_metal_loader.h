@@ -194,4 +194,33 @@ static inline id<MTLLibrary> scar_metal_load_library_common(
     return jit_lib;
 }
 
+/* Single-source Metal compute pipeline state builder shared across scar_metal_infer.mm & scar_scientific_metal.mm. */
+static inline id<MTLComputePipelineState> scar_metal_make_pso_common(
+    id<MTLDevice> device,
+    id<MTLLibrary> lib,
+    const char* fn_name,
+    const char* log_tag
+) {
+    if (device == nil || lib == nil || fn_name == nullptr) {
+        return nil;
+    }
+    const char* tag = (log_tag != nullptr) ? log_tag : "ScarMetal";
+    NSString* ns_name = [NSString stringWithUTF8String:fn_name];
+    if (ns_name == nil) {
+        return nil;
+    }
+    id<MTLFunction> fn = [lib newFunctionWithName:ns_name];
+    if (fn == nil) {
+        fprintf(stderr, "[%s] Missing MSL kernel function: %s\n", tag, fn_name);
+        return nil;
+    }
+    NSError* err = nil;
+    id<MTLComputePipelineState> pso = [device newComputePipelineStateWithFunction:fn error:&err];
+    if (pso == nil) {
+        fprintf(stderr, "[%s] Pipeline state failed for %s: %s\n",
+                tag, fn_name, err ? [[err localizedDescription] UTF8String] : "unknown");
+    }
+    return pso;
+}
+
 #endif /* SCAR_METAL_LOADER_H */

@@ -232,6 +232,31 @@ SCAR_DEV float scar_dev_scale_2step(float x, int total_exp) {
     return scar_dev_clamp_f64_to_f32((double)s * scar_dev_pow2_clamped_f64(total_exp));
 }
 
+/* Zero-Sync UVA host validator accepting only device or managed pointers (clears sticky CUDA error). */
+static inline bool scar_cuda_ptr_is_device_or_managed(const void* ptr) {
+    if (ptr == nullptr) return false;
+    cudaPointerAttributes attr;
+    cudaError_t err = cudaPointerGetAttributes(&attr, ptr);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return false;
+    }
+    return (attr.type == cudaMemoryTypeDevice || attr.type == cudaMemoryTypeManaged);
+}
+
+/* Zero-Sync UVA + power-of-2 alignment validator preventing sticky cudaErrorMisalignedAddress GPU traps. */
+static inline bool scar_cuda_ptr_is_device_aligned(const void* ptr, size_t align) {
+    if (align == 0u || (align & (align - 1u)) != 0u) return false;
+    if (!scar_cuda_ptr_is_device_or_managed(ptr)) return false;
+    return (((uintptr_t)ptr & (align - 1u)) == 0u);
+}
+
+/* Capped 1D CUDA grid-stride launch count (<= 65535 CTAs, portable across all compute capabilities). */
+static inline uint32_t scar_cuda_grid1d_cap(size_t n) {
+    if (n == 0u) return 0u;
+    return (n < 65535u) ? static_cast<uint32_t>(n) : 65535u;
+}
+
 static inline int scar_uvv_compute_split_k(int N, int tiles_xy) {
     if (N < SCAR_UVV_SPLITK_MIN_TOKENS || tiles_xy <= 0 || tiles_xy >= SCAR_UVV_SPLITK_TARGET_CTAS) {
         return 1;
@@ -719,7 +744,7 @@ SCAR_DEV void scar_dev_atomic_max_f32(float* addr, float val) {
 /* ============================================================================
  * 1B. 2-Slice FP16 Dekker-WMMA + Per-Tile 2^E Tensor Core Engine (128 threads = 4 warps)
  *     Computes C[32, 32] += A[32, 64] @ B[32, 64]^T in full 24-bit FP32 / FP64-accum
- *     precision across [1e-42, +-FLT_MAX] with 22.69 KiB SMEM (< 48 KiB, 16B-aligned).
+ *     precision across [1e-42, +-FLT_MAX] with 22.70 KiB SMEM (23,248 B < 48 KiB, 16B-aligned).
  * ============================================================================ */
 
 /* 100% trivially-constructible POD union (avoids ISO C++ deleted union ctor when __half has user ctor) */
@@ -951,31 +976,44 @@ SCAR_DEV void scar_dev_dekker_wmma_flush_32x32_k64_to_acc8(
 }
 
 /* Executes 1 K-tile (BK=64) after caller writes sm.a.f_stage[32][64] & sm.b.f_stage[32][64]
- * (or sm.b.h.hi[32][64] when b_is_exact_half != 0, e.g. 0.0-ULP Gosset E8 + Vernier!).
+ * (or sm.b.h.hi[32][64] when b_is_exact_half != 0, e.g. 0.0-ULP Gosset E8 + Vernier;
+ * SymmetricA=true computes A @ A^T reading only sm.a with full IncludeLL=true Dekker terms).
  * All __syncthreads() barriers inside are 100% CTA-uniform across 128 threads. */
+template <bool SymmetricA = false>
 SCAR_DEV void scar_dev_dekker_wmma_step_32x32_k64(
     ScarDekkerWmmaSmem32x32K64& sm,
     double acc8[8],
     int tid,
     int b_is_exact_half
 ) {
-    __syncthreads();
-    float va[16], vb[16];
-    scar_dev_dekker_load_reg16(sm.a, va, tid);
-    if (!b_is_exact_half) {
-        scar_dev_dekker_load_reg16(sm.b, vb, tid);
-    }
-    __syncthreads();
-    (void)scar_dev_dekker_pack_reg16(sm.a, va, sm.exp_a, sm.zero_a, tid);
-    if (!b_is_exact_half) {
-        (void)scar_dev_dekker_pack_reg16(sm.b, vb, sm.exp_b, sm.zero_b, tid);
-    }
-    __syncthreads();
-
-    if (b_is_exact_half) {
-        scar_dev_dekker_wmma_flush_32x32_k64_to_acc8<true>(sm, acc8, tid);
+    if constexpr (SymmetricA) {
+        (void)b_is_exact_half;
+        __syncthreads();
+        float va[16];
+        scar_dev_dekker_load_reg16(sm.a, va, tid);
+        __syncthreads();
+        (void)scar_dev_dekker_pack_reg16(sm.a, va, sm.exp_a, sm.zero_a, tid);
+        __syncthreads();
+        scar_dev_dekker_wmma_flush_32x32_k64_to_acc8<false, true>(sm, acc8, tid);
     } else {
-        scar_dev_dekker_wmma_flush_32x32_k64_to_acc8<false>(sm, acc8, tid);
+        __syncthreads();
+        float va[16], vb[16];
+        scar_dev_dekker_load_reg16(sm.a, va, tid);
+        if (!b_is_exact_half) {
+            scar_dev_dekker_load_reg16(sm.b, vb, tid);
+        }
+        __syncthreads();
+        (void)scar_dev_dekker_pack_reg16(sm.a, va, sm.exp_a, sm.zero_a, tid);
+        if (!b_is_exact_half) {
+            (void)scar_dev_dekker_pack_reg16(sm.b, vb, sm.exp_b, sm.zero_b, tid);
+        }
+        __syncthreads();
+
+        if (b_is_exact_half) {
+            scar_dev_dekker_wmma_flush_32x32_k64_to_acc8<true, false>(sm, acc8, tid);
+        } else {
+            scar_dev_dekker_wmma_flush_32x32_k64_to_acc8<false, false>(sm, acc8, tid);
+        }
     }
 }
 
@@ -1589,7 +1627,7 @@ SCAR_DEV void scar_dev_dekker_pack_r32x64_from_reg16(
     __syncthreads();
 }
 
-/* Computes C[32, 64] = L[32, 32] @ R[32, 64] with exact 2^(exp_l[r] + exp_r[c]) unscaling into sm.c_out[32][64]. */
+/* Computes C[32, 64] = L[32, 32] @ R[32, 64] into sm.c_out[32][64] with exact 2^(exp_l+exp_r) unscale. */
 template <bool RExactHalf = false>
 SCAR_DEV void scar_dev_dekker_wmma_exec_32x64_k32(
     ScarDekkerWmmaSmem32x64K32& sm,

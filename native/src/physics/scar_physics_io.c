@@ -295,8 +295,8 @@ static int nc3_u64(Nc3Reader* r, uint64_t* out) {
 static int nc3_str(Nc3Reader* r, char* out, size_t cap) {
     uint32_t len = 0u;
     if (nc3_u32(r, &len) != 0) return -1;
-    if ((size_t)len > SIZE_MAX - 3u) return -1;
-    size_t padded = ((size_t)len + 3u) & ~3u;
+    size_t padded = 0u;
+    if (scar_checked_align_pow2_sz((size_t)len, 4u, &padded) != 0) return -1;
     if (padded > r->n - r->off) return -1;
     if (out != NULL && cap > 0u) {
         size_t cp = ((size_t)len < cap - 1u) ? (size_t)len : (cap - 1u);
@@ -356,8 +356,8 @@ static int nc3_parse_attrs(Nc3Reader* r, Nc3VarMeta* vm_opt) {
         if (esz == 0u) return -1;
         if ((size_t)ne > (r->n - r->off) / esz) return -1;
         size_t raw_sz = esz * (size_t)ne;
-        if (raw_sz > SIZE_MAX - 3u) return -1;
-        size_t pad_sz = (raw_sz + 3u) & ~3u;
+        size_t pad_sz = 0u;
+        if (scar_checked_align_pow2_sz(raw_sz, 4u, &pad_sz) != 0) return -1;
         if (pad_sz > r->n - r->off) return -1;
         if (vm_opt != NULL && ne >= 1u && tp != 2u) { /* Numeric attributes only (reject NC_CHAR!) */
             double v0 = nc3_read_elem_f64(r->b + r->off, tp);

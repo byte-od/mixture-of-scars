@@ -132,6 +132,81 @@ static inline int scar_test_check_2bit_ternary(const uint8_t* buf, uint32_t rows
     return (scar_ternary_matrix_validate_2bit(buf, rows, cols) == 0) ? 1 : 0;
 }
 
+/* Single-source M5.6 scientific GPU/Metal/CUDA test fixture builders (DRY shared by Gate T18 & Gate 11.8) */
+static inline void scar_test_fill_m56_decode_matrix(float* mat, uint32_t R, uint32_t C) {
+    if (mat == NULL || R == 0u || C == 0u) return;
+    memset(mat, 0, (size_t)R * (size_t)C * sizeof(float));
+    /* Row 0 stays exact 0.0f (Gate G0); rows 1..R-1 harmonic + low-rank */
+    for (uint32_t r = 1u; r < R; ++r) {
+        for (uint32_t c = 0u; c < C; ++c) {
+            mat[(size_t)r * C + c] = ((r < (R >> 1)) ? 2.0f : -2.0f) * cosf(0.09f * (float)c)
+                                   + 0.5f * sinf(0.17f * (float)r + 0.05f * (float)c);
+        }
+    }
+    if (R > 1u && C > 3u)   mat[1u * C + 3u]    = scar_bits_to_f32(SCAR_IEEE_F32_NEG_ZERO_BITS);
+    if (R > 2u && C > 67u)  mat[2u * C + 67u]   = scar_bits_to_f32(0x7FC02468u); /* qNaN */
+    if (R > 3u && C > 129u) mat[3u * C + 129u]  = scar_bits_to_f32(0x7F8000A1u); /* sNaN */
+    if (R > 15u && C > 130u) mat[15u * C + 130u] = 315.75f; /* spike in trailing partial block */
+    if (R > 33u && C > 12u)  mat[33u * C + 12u]  = -290.5f;
+}
+
+static inline void scar_test_fill_m56_quant_blocks16(float* in_blk) {
+    if (in_blk == NULL) return;
+    memset(in_blk, 0, 16u * 64u * sizeof(float));
+    /* Block 0: exact zeros (Gate G0); Blocks 1..9: normal harmonic; Blocks 10..15: IEEE-754 extremes */
+    for (size_t b = 1u; b <= 9u; ++b) {
+        for (size_t j = 0u; j < 64u; ++j) {
+            in_blk[b * 64u + j] = (float)b * (sinf(0.29f * (float)(j + b)) + 0.6f * cosf(0.53f * (float)j));
+        }
+    }
+    for (size_t j = 0u; j < 64u; ++j) {
+        float w = sinf(0.31f * (float)j) + 0.5f * cosf(0.73f * (float)j);
+        in_blk[10u * 64u + j] = 1e-42f * w;
+        in_blk[11u * 64u + j] = 1e-34f * w;
+        in_blk[12u * 64u + j] = 1e+28f * w;
+        in_blk[13u * 64u + j] = (j & 1u) ? FLT_MAX : -FLT_MAX;
+        in_blk[14u * 64u + j] = (j == 0u) ? (float)NAN : ((j == 1u) ? (float)INFINITY : w);
+        in_blk[15u * 64u + j] = (j == 0u) ? -(float)INFINITY : scar_bits_to_f32(SCAR_IEEE_F32_NEG_ZERO_BITS);
+    }
+}
+
+static inline void scar_test_build_m56_oblique_basis(
+    uint32_t Dp,
+    uint32_t Rp,
+    float* u_j,
+    float* u_tilde_j
+) {
+    if (u_j == NULL || u_tilde_j == NULL || Dp == 0u || Rp == 0u) return;
+    for (uint32_t k = 0u; k < Rp; ++k) {
+        double n2 = 0.0;
+        for (uint32_t d = 0u; d < Dp; ++d) {
+            float v = cosf(0.19f * (float)(k + 1u) * (float)d + 0.37f * (float)k);
+            u_j[(size_t)d * Rp + k] = v;
+            u_tilde_j[(size_t)d * Rp + k] = 0.85f * v + 0.15f * sinf(0.23f * (float)d + 0.11f * (float)k);
+            n2 += (double)v * (double)v;
+        }
+        float inv = (float)scar_safe_inv_sqrt_f64(n2, 1e-12, 1);
+        for (uint32_t d = 0u; d < Dp; ++d) {
+            u_j[(size_t)d * Rp + k] *= inv;
+            u_tilde_j[(size_t)d * Rp + k] *= inv;
+        }
+    }
+}
+
+static inline void scar_test_fill_m56_oblique_frames(float* x_in, uint32_t Dp, uint32_t Tp) {
+    if (x_in == NULL || Dp == 0u || Tp == 0u) return;
+    for (uint32_t d = 0u; d < Dp; ++d) {
+        for (uint32_t t = 0u; t < Tp; ++t) {
+            float v = sinf(0.13f * (float)d + 0.07f * (float)t) + 0.4f * cosf(0.29f * (float)t);
+            if (t == 0u)      v *= 1e-40f;
+            else if (t == 1u) v *= 1e+35f;
+            else if (t == 2u) v = (d == 0u) ? FLT_MAX : ((d == 1u) ? (float)NAN : -FLT_MAX);
+            else if (t == 3u) v = scar_bits_to_f32(SCAR_IEEE_F32_NEG_ZERO_BITS);
+            x_in[(size_t)d * Tp + t] = v;
+        }
+    }
+}
+
 #ifdef __cplusplus
 }
 #endif

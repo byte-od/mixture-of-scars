@@ -9,6 +9,7 @@
  *   verify-sha256 --data-dir <dir>
  *   bench-all     --data-dir <dir> [--out <audit.txt>] [--stel <audit.stel>]
  *   gather-bench  [--rows 256] [--cols 1024] [--e8 | --vq4] [--iters 20000]
+ *   codec-bench   [--rows 1024] [--cols 4096] [--e8 | --vq4] [--iters 5]
  *   rfi-filter    [--n-ant 64] [--jammer-amp 1000]
  *
  * Comparison baselines (FrequentDirectionsSketch64, Nita-Gary Spectral Kurtosis)
@@ -1506,20 +1507,15 @@ static int bench_sol7_ligo_l1_and_blind_osp(const char* data_dir, Sol7ExtRes* ou
         if (scar_metal_is_available() && p_blind.eff_rank > 0u) {
             const uint32_t n_frames = 4096u;
             const size_t n_bytes = (size_t)D * (size_t)n_frames * sizeof(float);
-            long ps_raw = sysconf(_SC_PAGESIZE);
-            size_t page_sz = (ps_raw > 0) ? (size_t)ps_raw : 4096u;
-            void* raw_in = NULL;
-            void* raw_out = NULL;
-            if (posix_memalign(&raw_in, page_sz, n_bytes) != 0 || !raw_in ||
-                posix_memalign(&raw_out, page_sz, n_bytes) != 0 || !raw_out) {
-                free(raw_in); free(raw_out);
+            float* m_in = (float*)scar_aligned_alloc_page(n_bytes);
+            float* m_out = (float*)scar_aligned_alloc_page(n_bytes);
+            if (!m_in || !m_out) {
+                free(m_in); free(m_out);
                 scar_oblique_projector_free(&p_blind);
                 scar_oblique_projector_free(&p_nojam);
                 free(cal_coex); free(cal_nojam);
                 return -1;
             }
-            float* m_in = (float*)raw_in;
-            float* m_out = (float*)raw_out;
             for (size_t i = 0u; i < (size_t)D * n_frames; ++i) m_in[i] = cal_coex[i % ((size_t)D * T)];
             if (scar_metal_oblique_proj_apply_zerocopy(p_blind.u_j, p_blind.u_tilde_j, m_in, m_out, D, n_frames, p_blind.eff_rank) != 0) {
                 free(m_in); free(m_out);
@@ -2663,12 +2659,346 @@ static int run_rfi_filter(uint32_t n_ant, float jammer_amp) {
     return 0;
 }
 
+typedef struct {
+    const float*        in_blocks;
+    uint32_t            codec_mode;
+    const ScarD4LutSoA* d4_soa;
+    const float*        signs64;
+    uint8_t*            out_codes;
+    float*              out_scales;
+    size_t              code_stride;
+} BenchQuantChunkCtx;
+
+#define SCAR_BENCH_MAX_ELEMS 67108864u
+
+static void bench_quant_blocks_worker(size_t b, size_t total_blocks, void* raw_ctx) {
+    (void)total_blocks;
+    const BenchQuantChunkCtx* c = (const BenchQuantChunkCtx*)raw_ctx;
+    int use_e8 = (c->codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 1 : 0;
+    scar_quantize_block64_custom_soa_f32(
+        c->in_blocks + b * 64u,
+        use_e8,
+        1,
+        1,
+        1,
+        c->d4_soa,
+        c->signs64,
+        c->out_codes + b * c->code_stride,
+        &c->out_scales[b],
+        NULL
+    );
+}
+
+static int run_codec_bench(uint32_t rows, uint32_t cols, uint32_t codec_mode, uint32_t iters) {
+    if ((size_t)rows > SCAR_BENCH_MAX_ELEMS / (size_t)cols) {
+        fprintf(stderr, "[FAIL] rows * cols exceeds 64M elements cap\n");
+        return 1;
+    }
+    const size_t numel = (size_t)rows * (size_t)cols;
+    const size_t raw_bytes = numel * sizeof(float);
+
+    float* field = (float*)scar_aligned_alloc_page(raw_bytes);
+    float* rec   = (float*)scar_aligned_alloc_page(raw_bytes);
+    if (!field || !rec) {
+        free(field); free(rec);
+        fprintf(stderr, "[FAIL] codec-bench OOM\n");
+        return 1;
+    }
+    /* Deterministic Zero-Gaussian harmonic + low-rank scientific field */
+    for (uint32_t r = 0u; r < rows; ++r) {
+        float sr = sinf(0.031f * (float)r);
+        float cr = cosf(0.017f * (float)r);
+        float s2 = ((r & 31u) < 16u) ? 1.5f : -1.5f;
+        float* row_p = field + (size_t)r * cols;
+        for (uint32_t c = 0u; c < cols; ++c) {
+            float sc = sinf(0.023f * (float)c + 0.011f * (float)r);
+            float cc = cosf(0.041f * (float)c);
+            row_p[c] = s2 * cc + 0.75f * sr * sc + 0.35f * cr * sinf(0.13f * (float)c);
+        }
+    }
+
+    ScarSci2DConfig cfg;
+    scar_sci2d_default_config(&cfg, codec_mode);
+    cfg.max_scar_rank = 8u;
+    cfg.max_point_spikes = 256u;
+    cfg.biorthogonal = 1;
+    cfg.preserve_exact_zeros = 0;
+
+    size_t cap = scar_sci2d_max_encoded_bytes(rows, cols, &cfg);
+    uint8_t* blob = (cap > 0u) ? (uint8_t*)scar_aligned_alloc_page(cap) : NULL;
+    if (cap == 0u || !blob) {
+        free(field); free(rec); free(blob);
+        fprintf(stderr, "[FAIL] codec-bench blob alloc\n");
+        return 1;
+    }
+
+    uint32_t saved_override = scar_parallel_set_max_threads(1u);
+    int rc = 1;
+    size_t blen = 0u;
+    double enc_1t_s = 0.0, enc_mt_s = 0.0;
+    double dec_1t_s = 0.0, dec_mt_s = 0.0;
+    double dec_mtl_s = 0.0;
+    int mtl_dec_ok = 0;
+
+    /* 1. SC2DSCAR v2 Full-Matrix Encode & Decode: CPU 1T vs CPU MT vs Apple Metal Zero-Copy */
+    blen = scar_sci2d_encode_to_buf(field, rows, cols, &cfg, NULL, blob, cap); /* warmup */
+    if (blen == 0u || scar_sci2d_decode_from_buf(blob, blen, NULL, rec, numel, NULL, NULL) != numel) {
+        goto cleanup;
+    }
+    {
+        double t0 = scar_monotonic_seconds();
+        for (uint32_t it = 0u; it < iters; ++it) {
+            blen = scar_sci2d_encode_to_buf(field, rows, cols, &cfg, NULL, blob, cap);
+            if (blen == 0u) goto cleanup;
+        }
+        enc_1t_s = (scar_monotonic_seconds() - t0) / (double)iters;
+
+        t0 = scar_monotonic_seconds();
+        for (uint32_t it = 0u; it < iters; ++it) {
+            if (scar_sci2d_decode_from_buf(blob, blen, NULL, rec, numel, NULL, NULL) != numel) goto cleanup;
+        }
+        dec_1t_s = (scar_monotonic_seconds() - t0) / (double)iters;
+    }
+
+    scar_parallel_set_max_threads(0u);
+    if (scar_sci2d_encode_to_buf(field, rows, cols, &cfg, NULL, blob, cap) != blen ||
+        scar_sci2d_decode_from_buf(blob, blen, NULL, rec, numel, NULL, NULL) != numel) {
+        goto cleanup;
+    }
+    {
+        double t0 = scar_monotonic_seconds();
+        for (uint32_t it = 0u; it < iters; ++it) {
+            if (scar_sci2d_encode_to_buf(field, rows, cols, &cfg, NULL, blob, cap) != blen) goto cleanup;
+        }
+        enc_mt_s = (scar_monotonic_seconds() - t0) / (double)iters;
+
+        t0 = scar_monotonic_seconds();
+        for (uint32_t it = 0u; it < iters; ++it) {
+            if (scar_sci2d_decode_from_buf(blob, blen, NULL, rec, numel, NULL, NULL) != numel) goto cleanup;
+        }
+        dec_mt_s = (scar_monotonic_seconds() - t0) / (double)iters;
+    }
+
+#ifdef SCAR_HAS_METAL
+    if (scar_metal_is_available()) {
+        ScarBlockViewV6 bv;
+        if (scar_block_view_v6_bind(blob, blen, 1, &bv) == 0 &&
+            scar_metal_sci2d_decode_zerocopy(&bv, rec, numel) == 0) {
+            double t0 = scar_monotonic_seconds();
+            for (uint32_t it = 0u; it < iters; ++it) {
+                if (scar_metal_sci2d_decode_zerocopy(&bv, rec, numel) != 0) goto cleanup;
+            }
+            dec_mtl_s = (scar_monotonic_seconds() - t0) / (double)iters;
+            mtl_dec_ok = 1;
+        }
+    }
+#endif
+
+    /* 2. Batch Block-64 Quantize: CPU 1T vs CPU MT vs Apple Metal Zero-Copy */
+    {
+        const size_t n_blocks = numel / 64u;
+        const size_t q_bytes  = n_blocks * 64u * sizeof(float);
+        const size_t c_stride = (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 8u : 16u;
+        uint8_t* codes_buf = (n_blocks > 0u) ? (uint8_t*)scar_aligned_alloc_page(n_blocks * c_stride) : NULL;
+        float* scales_buf  = (n_blocks > 0u) ? (float*)scar_aligned_alloc_page(n_blocks * sizeof(float)) : NULL;
+        if (n_blocks == 0u || !codes_buf || !scales_buf) {
+            free(codes_buf); free(scales_buf);
+            goto cleanup;
+        }
+        BenchQuantChunkCtx qctx;
+        qctx.in_blocks   = field;
+        qctx.codec_mode  = codec_mode;
+        qctx.d4_soa      = scar_sci_get_default_d4_soa();
+        qctx.signs64     = scar_sci_get_default_signs64();
+        qctx.out_codes   = codes_buf;
+        qctx.out_scales  = scales_buf;
+        qctx.code_stride = c_stride;
+
+        scar_parallel_set_max_threads(1u);
+        for (size_t b = 0u; b < n_blocks; ++b) bench_quant_blocks_worker(b, n_blocks, &qctx);
+        double t0 = scar_monotonic_seconds();
+        for (uint32_t it = 0u; it < iters; ++it) {
+            for (size_t b = 0u; b < n_blocks; ++b) bench_quant_blocks_worker(b, n_blocks, &qctx);
+        }
+        double q_1t_s = (scar_monotonic_seconds() - t0) / (double)iters;
+
+        scar_parallel_set_max_threads(0u);
+        scar_parallel_chunks_run(n_blocks, 64u, bench_quant_blocks_worker, &qctx);
+        t0 = scar_monotonic_seconds();
+        for (uint32_t it = 0u; it < iters; ++it) {
+            scar_parallel_chunks_run(n_blocks, 64u, bench_quant_blocks_worker, &qctx);
+        }
+        double q_mt_s = (scar_monotonic_seconds() - t0) / (double)iters;
+
+        double q_mtl_s = 0.0;
+        int mtl_q_ok = 0;
+#ifdef SCAR_HAS_METAL
+        if (scar_metal_is_available() &&
+            scar_metal_sci2d_quantize_blocks_zerocopy(
+                field, n_blocks, codec_mode, 1, 1, 0, NULL, qctx.signs64,
+                qctx.out_codes, qctx.out_scales, NULL) == 0) {
+            t0 = scar_monotonic_seconds();
+            for (uint32_t it = 0u; it < iters; ++it) {
+                if (scar_metal_sci2d_quantize_blocks_zerocopy(
+                        field, n_blocks, codec_mode, 1, 1, 0, NULL, qctx.signs64,
+                        qctx.out_codes, qctx.out_scales, NULL) != 0) {
+                    free(codes_buf); free(scales_buf);
+                    goto cleanup;
+                }
+            }
+            q_mtl_s = (scar_monotonic_seconds() - t0) / (double)iters;
+            mtl_q_ok = 1;
+        }
+#endif
+        free(codes_buf);
+        free(scales_buf);
+
+        /* 3. Oblique Projector Apply [64 x 65536] (16 MiB, R=8): CPU 1T vs CPU MT vs Metal Tiled-32 */
+        const uint32_t Dp = 64u, Tp = 65536u, Rp = 8u;
+        const size_t p_bytes = (size_t)Dp * (size_t)Tp * sizeof(float);
+        float* pin  = (float*)scar_aligned_alloc_page(p_bytes);
+        float* pout = (float*)scar_aligned_alloc_page(p_bytes);
+        if (!pin || !pout) {
+            free(pin); free(pout);
+            goto cleanup;
+        }
+        for (size_t i = 0u; i < (size_t)Dp * Tp; ++i) {
+            pin[i] = sinf(0.017f * (float)(i & 1023u)) + 0.5f * cosf(0.031f * (float)(i >> 6));
+        }
+        ScarObliqueProjector proj;
+        memset(&proj, 0, sizeof(proj));
+        proj.dim = Dp;
+        proj.eff_rank = Rp;
+        proj.u_j = (float*)calloc((size_t)Dp * Rp, sizeof(float));
+        proj.u_tilde_j = (float*)calloc((size_t)Dp * Rp, sizeof(float));
+        if (!proj.u_j || !proj.u_tilde_j) {
+            scar_oblique_projector_free(&proj);
+            free(pin); free(pout);
+            goto cleanup;
+        }
+        for (uint32_t k = 0u; k < Rp; ++k) {
+            double n2 = 0.0;
+            for (uint32_t d = 0u; d < Dp; ++d) {
+                float v = cosf(0.25f * (float)(k + 1u) * (float)d + 0.13f * (float)k);
+                proj.u_j[(size_t)d * Rp + k] = v;
+                proj.u_tilde_j[(size_t)d * Rp + k] = 0.9f * v + 0.1f * sinf(0.19f * (float)d);
+                n2 += (double)v * (double)v;
+            }
+            float inv = (float)scar_safe_inv_sqrt_f64(n2, 1e-12, 1);
+            for (uint32_t d = 0u; d < Dp; ++d) {
+                proj.u_j[(size_t)d * Rp + k] *= inv;
+                proj.u_tilde_j[(size_t)d * Rp + k] *= inv;
+            }
+        }
+
+        scar_parallel_set_max_threads(1u);
+        if (scar_oblique_projector_apply_2e_f32(&proj, pin, Tp, pout) != 0) {
+            scar_oblique_projector_free(&proj); free(pin); free(pout); goto cleanup;
+        }
+        t0 = scar_monotonic_seconds();
+        for (uint32_t it = 0u; it < iters; ++it) {
+            if (scar_oblique_projector_apply_2e_f32(&proj, pin, Tp, pout) != 0) {
+                scar_oblique_projector_free(&proj); free(pin); free(pout); goto cleanup;
+            }
+        }
+        double p_1t_s = (scar_monotonic_seconds() - t0) / (double)iters;
+
+        scar_parallel_set_max_threads(0u);
+        if (scar_oblique_projector_apply_2e_f32(&proj, pin, Tp, pout) != 0) {
+            scar_oblique_projector_free(&proj); free(pin); free(pout); goto cleanup;
+        }
+        t0 = scar_monotonic_seconds();
+        for (uint32_t it = 0u; it < iters; ++it) {
+            if (scar_oblique_projector_apply_2e_f32(&proj, pin, Tp, pout) != 0) {
+                scar_oblique_projector_free(&proj); free(pin); free(pout); goto cleanup;
+            }
+        }
+        double p_mt_s = (scar_monotonic_seconds() - t0) / (double)iters;
+
+        double p_mtl_s = 0.0;
+        int mtl_p_ok = 0;
+#ifdef SCAR_HAS_METAL
+        if (scar_metal_is_available() &&
+            scar_metal_oblique_proj_apply_zerocopy(proj.u_j, proj.u_tilde_j, pin, pout, Dp, Tp, Rp) == 0) {
+            t0 = scar_monotonic_seconds();
+            for (uint32_t it = 0u; it < iters; ++it) {
+                if (scar_metal_oblique_proj_apply_zerocopy(proj.u_j, proj.u_tilde_j, pin, pout, Dp, Tp, Rp) != 0) {
+                    scar_oblique_projector_free(&proj); free(pin); free(pout); goto cleanup;
+                }
+            }
+            p_mtl_s = (scar_monotonic_seconds() - t0) / (double)iters;
+            mtl_p_ok = 1;
+        }
+#endif
+        scar_oblique_projector_free(&proj);
+        free(pin);
+        free(pout);
+
+        double raw_mb = (double)raw_bytes / 1e6;
+        double q_mb   = (double)q_bytes / 1e6;
+        double p_mb   = (double)p_bytes / 1e6;
+        const char* cname = (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? "Gosset E8" : "D4 VQ4";
+
+        printf("=== M5.6 Codec & Physics Throughput Benchmark [%ux%u = %.2f MB, %s, threads=%u, iters=%u] ===\n",
+               rows, cols, raw_mb, cname, scar_parallel_get_max_threads(), iters);
+        printf("  1. SC2DSCAR v2 Encode (comp=%.2fx): CPU-1T=%.1f MB/s | CPU-MT=%.1f MB/s (%.2fx)\n",
+               (double)raw_bytes / (double)blen,
+               raw_mb / fmax(enc_1t_s, 1e-9),
+               raw_mb / fmax(enc_mt_s, 1e-9),
+               enc_1t_s / fmax(enc_mt_s, 1e-9));
+        printf("  2. SC2DSCAR v2 Decode:               CPU-1T=%.1f MB/s | CPU-MT=%.1f MB/s (%.2fx)",
+               raw_mb / fmax(dec_1t_s, 1e-9),
+               raw_mb / fmax(dec_mt_s, 1e-9),
+               dec_1t_s / fmax(dec_mt_s, 1e-9));
+        if (mtl_dec_ok) {
+            printf(" | Metal-ZC=%.1f MB/s (%.2fx vs 1T)\n",
+                   raw_mb / fmax(dec_mtl_s, 1e-9),
+                   dec_1t_s / fmax(dec_mtl_s, 1e-9));
+        } else {
+            printf("\n");
+        }
+        printf("  3. Block-64 Batch Quant (%zu blks):  CPU-1T=%.1f MB/s | CPU-MT=%.1f MB/s (%.2fx)",
+               n_blocks,
+               q_mb / fmax(q_1t_s, 1e-9),
+               q_mb / fmax(q_mt_s, 1e-9),
+               q_1t_s / fmax(q_mt_s, 1e-9));
+        if (mtl_q_ok) {
+            printf(" | Metal-ZC=%.1f MB/s (%.2fx vs 1T)\n",
+                   q_mb / fmax(q_mtl_s, 1e-9),
+                   q_1t_s / fmax(q_mtl_s, 1e-9));
+        } else {
+            printf("\n");
+        }
+        printf("  4. Oblique Proj [%ux%u, R=%u]:    CPU-1T=%.1f MB/s | CPU-MT=%.1f MB/s (%.2fx)",
+               Dp, Tp, Rp,
+               p_mb / fmax(p_1t_s, 1e-9),
+               p_mb / fmax(p_mt_s, 1e-9),
+               p_1t_s / fmax(p_mt_s, 1e-9));
+        if (mtl_p_ok) {
+            printf(" | Metal-Tiled32=%.1f MB/s (%.2fx vs 1T)\n",
+                   p_mb / fmax(p_mtl_s, 1e-9),
+                   p_1t_s / fmax(p_mtl_s, 1e-9));
+        } else {
+            printf("\n");
+        }
+        rc = 0;
+    }
+
+cleanup:
+    scar_parallel_set_max_threads(saved_override);
+    free(field);
+    free(rec);
+    free(blob);
+    return rc;
+}
+
 static void print_usage(void) {
     fprintf(stderr,
-            "Usage: scar-physics-bench <verify-sha256 | bench-all | gather-bench | rfi-filter> [options]\n"
+            "Usage: scar-physics-bench <verify-sha256 | bench-all | gather-bench | codec-bench | rfi-filter> [options]\n"
             "  verify-sha256 --data-dir <dir>\n"
             "  bench-all     --data-dir <dir> [--out <audit.txt>] [--stel <audit.stel>]\n"
             "  gather-bench  [--rows 256] [--cols 1024] [--e8 | --vq4] [--iters 20000]\n"
+            "  codec-bench   [--rows 1024] [--cols 4096] [--e8 | --vq4] [--iters 5]\n"
             "  rfi-filter    [--n-ant 64] [--jammer-amp 1000]\n");
 }
 
@@ -2689,11 +3019,17 @@ int main(int argc, char** argv) {
     int is_verify = (strcmp(cmd, "verify-sha256") == 0);
     int is_bench  = (strcmp(cmd, "bench-all") == 0);
     int is_gather = (strcmp(cmd, "gather-bench") == 0);
+    int is_codec  = (strcmp(cmd, "codec-bench") == 0);
     int is_rfi    = (strcmp(cmd, "rfi-filter") == 0);
-    if (!is_verify && !is_bench && !is_gather && !is_rfi) {
+    if (!is_verify && !is_bench && !is_gather && !is_codec && !is_rfi) {
         fprintf(stderr, "Unknown subcommand: %s\n", cmd);
         print_usage();
         return 1;
+    }
+    if (is_codec) {
+        rows = 1024u;
+        cols = 4096u;
+        iters = 5u;
     }
 
     /* Law 10 Fail-Closed CLI Option Parsing */
@@ -2705,21 +3041,21 @@ int main(int argc, char** argv) {
             if (scar_cli_parse_path_arg("[FAIL]", "--out", argc, argv, &i, &out_path) != 0) return 1;
         } else if (is_bench && strcmp(opt, "--stel") == 0) {
             if (scar_cli_parse_path_arg("[FAIL]", "--stel", argc, argv, &i, &stel_path) != 0) return 1;
-        } else if (is_gather && strcmp(opt, "--rows") == 0) {
+        } else if ((is_gather || is_codec) && strcmp(opt, "--rows") == 0) {
             if (i + 1 >= argc || scar_cli_parse_u32_bounded("[FAIL]", "--rows", argv[++i], 8u, 16384u, &rows) != 0) {
                 return 1;
             }
-        } else if (is_gather && strcmp(opt, "--cols") == 0) {
+        } else if ((is_gather || is_codec) && strcmp(opt, "--cols") == 0) {
             if (i + 1 >= argc || scar_cli_parse_u32_bounded("[FAIL]", "--cols", argv[++i], 8u, 16384u, &cols) != 0) {
                 return 1;
             }
-        } else if (is_gather && strcmp(opt, "--iters") == 0) {
+        } else if ((is_gather || is_codec) && strcmp(opt, "--iters") == 0) {
             if (i + 1 >= argc || scar_cli_parse_u32_bounded("[FAIL]", "--iters", argv[++i], 1u, 10000000u, &iters) != 0) {
                 return 1;
             }
-        } else if (is_gather && strcmp(opt, "--e8") == 0) {
+        } else if ((is_gather || is_codec) && strcmp(opt, "--e8") == 0) {
             codec_mode = SCAR_SCI2D_CODEC_GOSSET_E8;
-        } else if (is_gather && strcmp(opt, "--vq4") == 0) {
+        } else if ((is_gather || is_codec) && strcmp(opt, "--vq4") == 0) {
             codec_mode = SCAR_SCI2D_CODEC_D4_VQ4;
         } else if (is_rfi && strcmp(opt, "--n-ant") == 0) {
             if (i + 1 >= argc || scar_cli_parse_u32_bounded("[FAIL]", "--n-ant", argv[++i], 4u, 1024u, &n_ant) != 0) {
@@ -2759,8 +3095,12 @@ int main(int argc, char** argv) {
         return run_rfi_filter(n_ant, jammer_amp);
     }
 
+    if (is_codec) {
+        return run_codec_bench(rows, cols, codec_mode, iters);
+    }
+
     /* gather-bench */
-    if ((size_t)rows > 67108864u / (size_t)cols) {
+    if ((size_t)rows > SCAR_BENCH_MAX_ELEMS / (size_t)cols) {
         fprintf(stderr, "[FAIL] rows * cols exceeds 64M elements cap\n");
         return 1;
     }

@@ -43,6 +43,7 @@ using ScarMslUScarBucketDir    = ScarGpuUScarBucketDir;
 using ScarMslUScarMeta         = ScarGpuUScarMeta;
 using ScarMslSci2DGatherParams = ScarGpuSci2DGatherParams;
 using ScarMslObliqueProjParams = ScarGpuObliqueProjParams;
+using ScarMslSci2DQuantParams  = ScarGpuSci2DQuantParams;
 
 /* ============================================================================
  * 1. IEEE-754 Bit-Exact Sterbenz-Dekker 2^E Primitives (FTZ-Immune!)
@@ -64,9 +65,13 @@ inline float msl_bits_to_f32(uint u) { return as_type<float>(u); }
 #define SCAR_M2E_POWF(a, b)  pow((a), (b))
 #define SCAR_M2E_FLOORF(x)   floor(x)
 #define SCAR_M2E_FLT_MAX     3.402823466e+38f
+#define SCAR_M2E_CS_REAL     float
+#define SCAR_M2E_CS_ABS(x)   scar_core_abs_f32(x)
 #define SCAR_M2E_POPCNT64(x) ulong(popcount(x))
 #include "scar_math_2e_core.inc"
 #undef SCAR_M2E_POPCNT64
+#undef SCAR_M2E_CS_ABS
+#undef SCAR_M2E_CS_REAL
 #undef SCAR_M2E_FLT_MAX
 #undef SCAR_M2E_FLOORF
 #undef SCAR_M2E_POWF
@@ -179,6 +184,55 @@ inline float msl_unscale_bilateral_2e_f32(
         return as_type<float>(sign | q);
     }
     return as_type<float>(sign);
+}
+
+/* Exact FTZ-immune 2^E scale extractor from non-negative IEEE-754 bit-max (immune down to 2^-149) */
+inline void msl_pow2_scales_from_amax_bits_2e(
+    uint amax_u32,
+    thread float& s1, thread float& s2,
+    thread float& inv_s1, thread float& inv_s2,
+    thread int& out_e, thread int& out_is_zero
+) {
+    uint ab = amax_u32 & 0x7FFFFFFFu;
+    if (ab == 0u || ab >= 0x7F800000u) {
+        s1 = 1.0f; s2 = 1.0f; inv_s1 = 1.0f; inv_s2 = 1.0f;
+        out_e = 0; out_is_zero = 1;
+        return;
+    }
+    int fe = 0;
+    (void)msl_frexp_ieee_bits(ab, fe);
+    int e = fe - 1;
+    int e1 = e / 2;
+    int e2 = e - e1;
+    s1 = msl_pow2_exact_f32(-e1);
+    s2 = msl_pow2_exact_f32(-e2);
+    inv_s1 = msl_pow2_exact_f32(e1);
+    inv_s2 = msl_pow2_exact_f32(e2);
+    out_e = e;
+    out_is_zero = 0;
+}
+
+#define SCAR_MSL_FTZ_SAFE_EXP_MAX 118
+
+/* Pure power-of-two FTZ-immune scaling: val * 2^shift_e (exact IEEE-754 RNE down to 2^-149). */
+inline float msl_ldexp_2e_ftz_safe(float v, int shift_e) {
+    return msl_unscale_bilateral_2e_f32(v, SCAR_FP16_ONE_BITS, shift_e, SCAR_FP16_ONE_BITS, 0);
+}
+
+/* Exact FTZ-immune 2^E scaling helper for Metal MSL: fast 2-step FP32 multiply ONLY when BOTH input
+ * and output stay strictly normal IEEE-754 floats; routes subnormal inputs AND subnormal/overflow
+ * outputs through bit-exact IEEE-754 frexp/RNE msl_ldexp_2e_ftz_safe! */
+inline float msl_scale_2e_ftz_safe(float v, float s1, float s2, int shift_e) {
+    float sv = msl_sanitize_f32(v);
+    uint vb = as_type<uint>(sv) & 0x7FFFFFFFu;
+    if (vb == 0u) return sv;
+    int ve = int(vb >> 23) - 127;
+    if (vb < 0x00800000u ||
+        shift_e < -SCAR_MSL_FTZ_SAFE_EXP_MAX || shift_e > SCAR_MSL_FTZ_SAFE_EXP_MAX ||
+        (ve + shift_e) < -125 || (ve + shift_e) > 126) {
+        return msl_ldexp_2e_ftz_safe(sv, shift_e);
+    }
+    return msl_sanitize_f32((sv * s1) * s2);
 }
 
 /* 64-lane cooperative threadgroup butterfly FWHT-64 (normalized: (1/8) * H_64 * x, prescale-safe at +-FLT_MAX) */
@@ -356,6 +410,29 @@ inline float msl_tg_reduce_max(
     return out;
 }
 
+inline uint msl_tg_reduce_max_uint(
+    uint val,
+    threadgroup uint* s_idx,
+    uint tid,
+    uint tg_size
+) {
+    uint lane    = tid & 31u;
+    uint simd_id = tid >> 5u;
+    uint num_sg  = (tg_size + 31u) >> 5u;
+    uint sg_max  = simd_max(val);
+    if (lane == 0u) s_idx[simd_id] = sg_max;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (simd_id == 0u) {
+        uint vi = (lane < num_sg) ? s_idx[lane] : 0u;
+        uint tot_max = simd_max(vi);
+        if (lane == 0u) s_idx[0] = tot_max;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint out = s_idx[0];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return out;
+}
+
 inline uint msl_tg_reduce_min_uint(
     uint val,
     threadgroup uint* s_idx,
@@ -399,6 +476,18 @@ inline float2 msl_dd_add(float2 a, float2 b) {
     float2 se = msl_two_sum(a.x, b.x);
     float lo  = se.y + (a.y + b.y);
     return msl_two_sum(se.x, scar_core_isfinite_f32(lo) ? lo : 0.0f);
+}
+
+/* Single-source double-float fused multiply-add: acc + a * (b_hi + b_lo) */
+inline float2 msl_dd_fma_f32(float2 acc, float a, float b_hi, float b_lo) {
+    float2 p_hi = msl_two_prod(a, b_hi);
+    float  p_lo = msl_sanitize_f32(a * b_lo);
+    return msl_dd_add(acc, msl_dd_add(p_hi, float2(p_lo, 0.0f)));
+}
+
+/* Strict double-float less-than comparator: a < b */
+inline bool msl_dd_lt(float2 a, float2 b) {
+    return (a.x < b.x) || (a.x == b.x && a.y < b.y);
 }
 
 inline float2 msl_tg_reduce_sum_dd(
@@ -4384,38 +4473,31 @@ kernel void k_gj_seed_broadcast(
  *       equilibration and double-float (48-bit) compensated summation.
  * ============================================================================ */
 
-kernel void scar_metal_sci2d_gather_kernel(
-    device const uchar* blob            [[buffer(0)]],
-    device const float* e8_lut          [[buffer(1)]],
-    device const float* d4_lut_default  [[buffer(2)]],
-    device const float* signs64         [[buffer(3)]],
-    device const uint*  row_indices     [[buffer(4)]],
-    device const uint*  col_blk_indices [[buffer(5)]],
-    device float*       out_blocks64    [[buffer(6)]],
-    constant ScarMslSci2DGatherParams& P [[buffer(7)]],
-    uint tg_id [[threadgroup_position_in_grid]],
-    uint tid   [[thread_index_in_threadgroup]]
+/* Single-source SC2DSCAR v2 Block-64 decode core (shared by gather & full-matrix decode) */
+inline void msl_sci2d_decode_one_block64(
+    device const uchar* blob,
+    device const float* e8_lut,
+    device const float* d4_lut_default,
+    device const float* signs64,
+    constant ScarMslSci2DGatherParams& P,
+    uint r,
+    uint cb,
+    uint tid,
+    threadgroup float* s_buf,
+    thread uint& out_u32,
+    thread uint& out_valid
 ) {
-    if (tg_id >= P.num_queries || tid >= 64u) return;
-
-    uint r = row_indices[tg_id];
-    uint cb = col_blk_indices[tg_id];
-    device float* out_b = out_blocks64 + ulong(tg_id) * 64UL;
-    if (r >= P.rows || cb >= P.blocks_per_row) {
-        out_b[tid] = 0.0f;
-        return;
-    }
-
     uint c0 = cb << 6;
-    uint valid = (c0 + 64u <= P.cols) ? 64u : (P.cols - c0);
+    uint rem = P.cols - c0;
+    uint valid = (rem >= 64u) ? 64u : rem;
+    out_valid = valid;
 
     if ((P.subflags2d & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) != 0u) {
-        device uint* out_u = (device uint*)out_b;
         if (tid < valid) {
             device const uint* raw_u = (device const uint*)(blob + P.codes_offset);
-            out_u[tid] = raw_u[ulong(r) * ulong(P.cols) + ulong(c0 + tid)];
+            out_u32 = raw_u[ulong(r) * ulong(P.cols) + ulong(c0 + tid)];
         } else {
-            out_u[tid] = 0u;
+            out_u32 = 0u;
         }
         return;
     }
@@ -4439,7 +4521,6 @@ kernel void scar_metal_sci2d_gather_kernel(
                    ? msl_popcnt_lookup(blob, P.nan_offset, P.dir_words, P.nan_active_cnt, blk)
                    : 0UL;
 
-    threadgroup float s_buf[64];
     threadgroup uint* s_u32 = (threadgroup uint*)s_buf;
 
     /* Gate G0 fast path ONLY for negative sentinel (-1.0f) or (bscale == 0.0f && scar_rank == 0) */
@@ -4556,7 +4637,904 @@ kernel void scar_metal_sci2d_gather_kernel(
         }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
-    ((device uint*)out_b)[tid] = (tid < valid) ? s_u32[tid] : 0u;
+    out_u32 = (tid < valid) ? s_u32[tid] : 0u;
+}
+
+kernel void scar_metal_sci2d_gather_kernel(
+    device const uchar* blob            [[buffer(0)]],
+    device const float* e8_lut          [[buffer(1)]],
+    device const float* d4_lut_default  [[buffer(2)]],
+    device const float* signs64         [[buffer(3)]],
+    device const uint*  row_indices     [[buffer(4)]],
+    device const uint*  col_blk_indices [[buffer(5)]],
+    device float*       out_blocks64    [[buffer(6)]],
+    constant ScarMslSci2DGatherParams& P [[buffer(7)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]
+) {
+    if (tg_id >= P.num_queries || tid >= 64u) return;
+    threadgroup float s_buf[64];
+
+    uint r = row_indices[tg_id];
+    uint cb = col_blk_indices[tg_id];
+    device uint* out_u = (device uint*)(out_blocks64 + ulong(tg_id) * 64UL);
+    if (r >= P.rows || cb >= P.blocks_per_row) {
+        out_u[tid] = 0u;
+        return;
+    }
+
+    uint out_u32 = 0u;
+    uint valid = 0u;
+    msl_sci2d_decode_one_block64(blob, e8_lut, d4_lut_default, signs64, P, r, cb, tid, s_buf, out_u32, valid);
+    out_u[tid] = (tid < valid) ? out_u32 : 0u;
+}
+
+kernel void scar_metal_sci2d_decode_kernel(
+    device const uchar* blob            [[buffer(0)]],
+    device const float* e8_lut          [[buffer(1)]],
+    device const float* d4_lut_default  [[buffer(2)]],
+    device const float* signs64         [[buffer(3)]],
+    device float*       out_mat         [[buffer(4)]],
+    constant ScarMslSci2DGatherParams& P [[buffer(5)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]
+) {
+    if (tg_id >= P.num_blocks || tid >= 64u) return;
+    threadgroup float s_buf[64];
+
+    uint r = tg_id / P.blocks_per_row;
+    uint cb = tg_id - r * P.blocks_per_row;
+    if (r >= P.rows || cb >= P.blocks_per_row) return;
+
+    uint out_u32 = 0u;
+    uint valid = 0u;
+    msl_sci2d_decode_one_block64(blob, e8_lut, d4_lut_default, signs64, P, r, cb, tid, s_buf, out_u32, valid);
+    if (tid < valid) {
+        ((device uint*)out_mat)[ulong(r) * ulong(P.cols) + ulong((cb << 6) + tid)] = out_u32;
+    }
+}
+
+/* Single-pass E8 O(8) Conway-Sloane / Cooperative 64-thread D4 VQ4 candidate evaluator (48-bit DD) */
+inline float2 msl_sci2d_quant_eval_cand64(
+    threadgroup const float* s_z,
+    device const float*      e8_lut,
+    threadgroup const float  s_d4[256][4],
+    threadgroup const float* s_d4_hn2,
+    uint                     d4_max_u,
+    uint                     d4_min_nz_u,
+    uint                     codec_mode,
+    float                    sc_try,
+    int                      sc_try_exp,
+    uint                     tid,
+    threadgroup uchar*       s_cand_c,
+    threadgroup float*       s_cand_u,
+    threadgroup float*       s_red,
+    threadgroup uint*        s_ured,
+    thread float&            out_sc_eq,
+    thread int&              out_sc_exp
+) {
+    float inv_sc = scar_core_quant_safe_inv_scale_f32(sc_try);
+
+    if (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) {
+        if (tid < 8u) {
+            float v8[8];
+            uint base8 = tid << 3;
+            for (uint d = 0u; d < 8u; ++d) {
+                v8[d] = msl_sanitize_f32(s_z[base8 + d] * inv_sc);
+            }
+            s_cand_c[tid] = scar_core_conway_sloane_encode_vec8(v8);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint code = uint(s_cand_c[tid >> 3]);
+        s_cand_u[tid] = e8_lut[code * 8u + (tid & 7u)];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        /* 16 tetrads x 4 threads/tetrad x 64 LUT entries/thread + 2-step simd_shuffle_xor quad reduce */
+        uint tet  = tid >> 2;
+        uint lane = tid & 3u;
+        uint base4 = tet << 2;
+        float v0 = msl_sanitize_f32(s_z[base4 + 0u] * inv_sc);
+        float v1 = msl_sanitize_f32(s_z[base4 + 1u] * inv_sc);
+        float v2 = msl_sanitize_f32(s_z[base4 + 2u] * inv_sc);
+        float v3 = msl_sanitize_f32(s_z[base4 + 3u] * inv_sc);
+        uint amax_v4_u = max(
+            max(as_type<uint>(v0) & 0x7FFFFFFFu, as_type<uint>(v1) & 0x7FFFFFFFu),
+            max(as_type<uint>(v2) & 0x7FFFFFFFu, as_type<uint>(v3) & 0x7FFFFFFFu)
+        );
+        const uint kHiBits = as_type<uint>(SCAR_QUANT_D4_AMAX_F64_THRESH_F32);
+        const uint kLoBits = as_type<uint>(SCAR_QUANT_D4_AMIN_F64_THRESH_F32);
+        int   best_exp  = -1000000000;
+        float best_mant = 0.0f;
+        uint  best_c    = 0u;
+        if (amax_v4_u != 0u && d4_max_u != 0u) {
+            uint c_start = lane << 6;
+            uint c_end   = c_start + 64u;
+            bool d4_fast = (sc_try_exp == 0) &&
+                           (d4_max_u <= kHiBits) && (d4_min_nz_u >= kLoBits) &&
+                           (amax_v4_u <= kHiBits) && (amax_v4_u >= kLoBits);
+            if (d4_fast) {
+                float best_s = 0.0f;
+                for (uint c = c_start; c < c_end; ++c) {
+                    if (c == 0u) continue;
+                    float sc = ((v0 * s_d4[c][0] + v2 * s_d4[c][2])
+                              + (v1 * s_d4[c][1] + v3 * s_d4[c][3]))
+                              - s_d4_hn2[c];
+                    if (sc > best_s) {
+                        best_s = sc;
+                        best_c = c;
+                    }
+                }
+                if (best_s > 0.0f) {
+                    best_mant = msl_frexp_ieee_bits(as_type<uint>(best_s), best_exp);
+                }
+            } else {
+                /* Exact 2^E exponent-mantissa Voronoi search: 100% FTZ-immune & overflow-free
+                 * across the entire [2^-149, FLT_MAX] x [2^-149, FLT_MAX] range, including
+                 * mixed-scale custom LUTs and subnormal Pass-2 scales (sc_try_exp != 0). */
+                int e_v_raw = 0;
+                (void)msl_frexp_ieee_bits(amax_v4_u, e_v_raw);
+                int e_v_eff = e_v_raw - sc_try_exp;
+                float sv0 = msl_ldexp_2e_ftz_safe(v0, -e_v_raw);
+                float sv1 = msl_ldexp_2e_ftz_safe(v1, -e_v_raw);
+                float sv2 = msl_ldexp_2e_ftz_safe(v2, -e_v_raw);
+                float sv3 = msl_ldexp_2e_ftz_safe(v3, -e_v_raw);
+                for (uint c = c_start; c < c_end; ++c) {
+                    if (c == 0u) continue;
+                    float u0 = s_d4[c][0], u1 = s_d4[c][1], u2 = s_d4[c][2], u3 = s_d4[c][3];
+                    uint umax_u = max(
+                        max(as_type<uint>(u0) & 0x7FFFFFFFu, as_type<uint>(u1) & 0x7FFFFFFFu),
+                        max(as_type<uint>(u2) & 0x7FFFFFFFu, as_type<uint>(u3) & 0x7FFFFFFFu)
+                    );
+                    if (umax_u == 0u) continue;
+                    int e_u_c = 0;
+                    (void)msl_frexp_ieee_bits(umax_u, e_u_c);
+                    int de = e_u_c - e_v_eff;
+                    /* Exact Cauchy-Schwarz skip: de >= 3 -> ||u||_inf >= 4*||v||_inf -> score < 0. */
+                    if (de >= 3) continue;
+                    float su0 = msl_ldexp_2e_ftz_safe(u0, -e_u_c);
+                    float su1 = msl_ldexp_2e_ftz_safe(u1, -e_u_c);
+                    float su2 = msl_ldexp_2e_ftz_safe(u2, -e_u_c);
+                    float su3 = msl_ldexp_2e_ftz_safe(u3, -e_u_c);
+                    float dot_su = (sv0 * su0 + sv2 * su2) + (sv1 * su1 + sv3 * su3);
+                    if (dot_su <= 0.0f) continue;
+                    float n2_su = (su0 * su0 + su2 * su2) + (su1 * su1 + su3 * su3);
+                    float inner = 0.0f;
+                    int inner_exp_off = de;
+                    /* Threshold -96 guarantees 1 ULP(term) >= 2^-122 > 2^-126 (zero subnormal FTZ cancellation!). */
+                    if (de >= -96) {
+                        inner = dot_su - 0.5f * msl_pow2_exact_f32(de) * n2_su;
+                    } else {
+                        int e_d = 0;
+                        (void)msl_frexp_ieee_bits(as_type<uint>(dot_su), e_d);
+                        if (e_d - de >= 30) {
+                            inner = dot_su;
+                        } else {
+                            inner = msl_ldexp_2e_ftz_safe(dot_su, -de) - 0.5f * n2_su;
+                            inner_exp_off = 2 * de;
+                        }
+                    }
+                    if (inner <= 0.0f) continue;
+                    int e_in = 0;
+                    float m_in = msl_frexp_ieee_bits(as_type<uint>(inner), e_in);
+                    int sc_exp = inner_exp_off + e_in;
+                    if (sc_exp > best_exp || (sc_exp == best_exp && m_in > best_mant)) {
+                        best_exp  = sc_exp;
+                        best_mant = m_in;
+                        best_c    = c;
+                    }
+                }
+            }
+        }
+        int   oe1 = simd_shuffle_xor(best_exp, ushort(1));
+        float om1 = simd_shuffle_xor(best_mant, ushort(1));
+        uint  oc1 = simd_shuffle_xor(best_c, ushort(1));
+        if (oe1 > best_exp || (oe1 == best_exp && (om1 > best_mant || (om1 == best_mant && oc1 < best_c)))) {
+            best_exp = oe1; best_mant = om1; best_c = oc1;
+        }
+        int   oe2 = simd_shuffle_xor(best_exp, ushort(2));
+        float om2 = simd_shuffle_xor(best_mant, ushort(2));
+        uint  oc2 = simd_shuffle_xor(best_c, ushort(2));
+        if (oe2 > best_exp || (oe2 == best_exp && (om2 > best_mant || (om2 == best_mant && oc2 < best_c)))) {
+            best_exp = oe2; best_mant = om2; best_c = oc2;
+        }
+        if (lane == 0u) s_cand_c[tet] = uchar(best_c);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        uint code = uint(s_cand_c[tet]);
+        s_cand_u[tid] = s_d4[code][lane];
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    float zi = s_z[tid];
+    float ui = s_cand_u[tid];
+    float ui_s = ui;
+    int e_u = 0;
+    if (codec_mode != SCAR_SCI2D_CODEC_GOSSET_E8) {
+        /* Unconditional 64-lane bit-max check on SELECTED D4 codewords: catches mixed-scale custom LUTs
+         * (e.g. d4_max=1.0f with selected -1e-20f) while keeping e_u == 0 on normal [1e-12f, 256.0f] blocks
+         * so Pass-2 stays on the full-speed d4_fast path! */
+        const uint kHiBits = as_type<uint>(SCAR_QUANT_D4_AMAX_F64_THRESH_F32);
+        const uint kLoBits = as_type<uint>(SCAR_QUANT_D4_AMIN_F64_THRESH_F32);
+        uint u_amax_u = msl_tg_reduce_max_uint(as_type<uint>(ui) & 0x7FFFFFFFu, s_ured, tid, 64u);
+        if (u_amax_u == 0u) {
+            out_sc_eq = 0.0f;
+            out_sc_exp = 0;
+            return msl_tg_reduce_sum_dd(msl_two_prod(zi, zi), s_red, tid, 64u);
+        }
+        if (u_amax_u > kHiBits || u_amax_u < kLoBits) {
+            float us1 = 1.0f, us2 = 1.0f, uis1 = 1.0f, uis2 = 1.0f;
+            int u_iz = 0;
+            msl_pow2_scales_from_amax_bits_2e(u_amax_u, us1, us2, uis1, uis2, e_u, u_iz);
+            ui_s = (u_iz == 0) ? msl_scale_2e_ftz_safe(ui, us1, us2, -e_u) : 0.0f;
+        }
+    }
+    float2 dot_zu_dd = msl_tg_reduce_sum_dd(msl_two_prod(zi, ui_s), s_red, tid, 64u);
+    float2 dot_uu_dd = msl_tg_reduce_sum_dd(msl_two_prod(ui_s, ui_s), s_red, tid, 64u);
+    float dot_zu = dot_zu_dd.x + dot_zu_dd.y;
+    float dot_uu = dot_uu_dd.x + dot_uu_dd.y;
+    float sc_eq = (dot_uu > 0.0f && dot_zu > 0.0f) ? msl_sanitize_f32(dot_zu / dot_uu) : 0.0f;
+    out_sc_eq = sc_eq;
+    out_sc_exp = -e_u;
+
+    float2 prod_dd = msl_two_prod(sc_eq, ui_s);
+    float2 diff_dd = msl_dd_add(float2(zi, 0.0f), float2(-prod_dd.x, -prod_dd.y));
+    float di = msl_sanitize_f32(diff_dd.x + diff_dd.y);
+    return msl_tg_reduce_sum_dd(msl_two_prod(di, di), s_red, tid, 64u);
+}
+
+inline void msl_sci2d_quant_write_zero_blk(
+    uint tg_id,
+    uint tid,
+    uint code_bytes,
+    uint scale_bits,
+    device uchar* out_codes,
+    device float* out_scales,
+    device float* out_rec,
+    uint has_out_rec
+) {
+    if (tid == 0u) ((device uint*)out_scales)[tg_id] = scale_bits;
+    if (tid < code_bytes) out_codes[ulong(tg_id) * ulong(code_bytes) + tid] = 0u;
+    if (has_out_rec != 0u) ((device uint*)out_rec)[ulong(tg_id) * 64UL + tid] = 0u;
+}
+
+/* Batch Block-64 GPU Quantizer (64 threads/TG, E8 O(8) Conway-Sloane + Cooperative D4 VQ4 + 2^E + Dual-LS) */
+kernel void scar_metal_sci2d_quantize_blocks_kernel(
+    device const float*            blocks64_in [[buffer(0)]],
+    device const float*            e8_lut      [[buffer(1)]],
+    device const float*            d4_lut      [[buffer(2)]],
+    device const float*            signs64     [[buffer(3)]],
+    device uchar*                  out_codes   [[buffer(4)]],
+    device float*                  out_scales  [[buffer(5)]],
+    device float*                  out_rec     [[buffer(6)]],
+    constant ScarMslSci2DQuantParams& P        [[buffer(7)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]
+) {
+    if (tg_id >= P.num_blocks || tid >= 64u) return;
+
+    threadgroup float s_z[64];
+    threadgroup float s_work[64];
+    threadgroup float s_best_u[64];
+    threadgroup float s_cand_u[64];
+    threadgroup float s_red[64];
+    threadgroup uint  s_ured[4];
+    threadgroup uchar s_best_c[16];
+    threadgroup uchar s_cand_c[16];
+    threadgroup float s_d4[256][4];
+    threadgroup float s_d4_hn2[256];
+
+    const uint use_e8 = (P.codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 1u : 0u;
+    const uint code_bytes = use_e8 ? 8u : 16u;
+
+    /* Unconditional exact power-of-two 2^E normalization into [1, 2) eliminates FP32 squaring overflow/underflow
+     * across [2^-149 .. FLT_MAX] with 0-ULP mantissa fidelity (100% FTZ-immune)! */
+    float xi = msl_sanitize_f32(blocks64_in[ulong(tg_id) * 64UL + tid]);
+    uint max_in_u = msl_tg_reduce_max_uint(as_type<uint>(xi) & 0x7FFFFFFFu, s_ured, tid, 64u);
+    float bs1 = 1.0f, bs2 = 1.0f, binv1 = 1.0f, binv2 = 1.0f;
+    int be_exp = 0, bis_z = 0;
+    msl_pow2_scales_from_amax_bits_2e(max_in_u, bs1, bs2, binv1, binv2, be_exp, bis_z);
+    if (bis_z != 0) {
+        uint z_bits = (P.emit_g0_mask != 0u) ? as_type<uint>(SCAR_SCI2D_G0_SCALE_SENTINEL) : 0u;
+        msl_sci2d_quant_write_zero_blk(tg_id, tid, code_bytes, z_bits, out_codes, out_scales, out_rec, P.has_out_rec);
+        return;
+    }
+    xi = msl_scale_2e_ftz_safe(xi, bs1, bs2, -be_exp);
+
+    float sg = (P.has_signs64 != 0u) ? msl_sanitize_f32(signs64[tid]) : 1.0f;
+    s_work[tid] = xi * sg;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    msl_fwht64_tg(s_work, tid);
+    float zi = msl_sanitize_f32(s_work[tid]);
+    s_z[tid] = zi;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    /* Cooperatively stage D4 LUT (4 entries/thread) tracking exact raw IEEE-754 bit bounds (FTZ-immune). */
+    uint d4_max_u = 0u;
+    uint d4_min_nz_u = 0x7FFFFFFFu;
+    if (use_e8 == 0u) {
+        uint loc_max_u = 0u;
+        uint loc_min_nz_u = 0x7FFFFFFFu;
+        const uint kHiBits = as_type<uint>(SCAR_QUANT_D4_AMAX_F64_THRESH_F32);
+        const uint kLoBits = as_type<uint>(SCAR_QUANT_D4_AMIN_F64_THRESH_F32);
+        for (uint k = 0u; k < 4u; ++k) {
+            uint c = tid + (k << 6);
+            if (c == 0u) {
+                s_d4[0][0] = 0.0f; s_d4[0][1] = 0.0f; s_d4[0][2] = 0.0f; s_d4[0][3] = 0.0f;
+                s_d4_hn2[0] = 0.0f;
+            } else {
+                float u0 = msl_sanitize_f32(d4_lut[c * 4u + 0u]);
+                float u1 = msl_sanitize_f32(d4_lut[c * 4u + 1u]);
+                float u2 = msl_sanitize_f32(d4_lut[c * 4u + 2u]);
+                float u3 = msl_sanitize_f32(d4_lut[c * 4u + 3u]);
+                s_d4[c][0] = u0; s_d4[c][1] = u1; s_d4[c][2] = u2; s_d4[c][3] = u3;
+                uint b0 = as_type<uint>(u0) & 0x7FFFFFFFu;
+                uint b1 = as_type<uint>(u1) & 0x7FFFFFFFu;
+                uint b2 = as_type<uint>(u2) & 0x7FFFFFFFu;
+                uint b3 = as_type<uint>(u3) & 0x7FFFFFFFu;
+                uint am_u = max(max(b0, b1), max(b2, b3));
+                if (am_u > loc_max_u) loc_max_u = am_u;
+                if (b0 != 0u && b0 < loc_min_nz_u) loc_min_nz_u = b0;
+                if (b1 != 0u && b1 < loc_min_nz_u) loc_min_nz_u = b1;
+                if (b2 != 0u && b2 < loc_min_nz_u) loc_min_nz_u = b2;
+                if (b3 != 0u && b3 < loc_min_nz_u) loc_min_nz_u = b3;
+                s_d4_hn2[c] = (am_u <= kHiBits && am_u >= kLoBits)
+                                  ? (0.5f * ((u0 * u0 + u2 * u2) + (u1 * u1 + u3 * u3)))
+                                  : 0.0f;
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        d4_max_u    = msl_tg_reduce_max_uint(loc_max_u, s_ured, tid, 64u);
+        d4_min_nz_u = msl_tg_reduce_min_uint(loc_min_nz_u, s_ured, tid, 64u);
+    }
+
+    float2 sum_sq_dd = msl_tg_reduce_sum_dd(msl_two_prod(zi, zi), s_red, tid, 64u);
+    float sum_sq = max(0.0f, sum_sq_dd.x + sum_sq_dd.y);
+    float rms = sqrt(sum_sq * (1.0f / 64.0f));
+    float max_z = msl_tg_reduce_max(msl_abs_f32(zi), s_red, tid, 64u);
+
+    /* Single-call-site unified tournament loop (eliminates 4x inline register bloat for peak GPU occupancy):
+     * biorthogonal != 0 -> stages 0..2 evaluate cands[0..2], stage 3 runs Pass-2 (best_sc, best_sc_exp);
+     * biorthogonal == 0 -> stage 0 evaluates sc_init (1 pass). */
+    float cands[3] = { 1.0f, 0.0f, 0.0f };
+    uint n_stages = 1u;
+    if (P.biorthogonal != 0u) {
+        scar_core_quant_build_cands3(int(use_e8), rms, max_z, cands);
+        n_stages = 4u;
+    } else {
+        cands[0] = scar_core_quant_init_scale_f32(int(use_e8), int(P.init_by_rms != 0u), rms, max_z);
+    }
+    float  best_sc     = 0.0f;
+    int    best_sc_exp = 0;
+    float2 best_err    = float2(FLT_MAX, FLT_MAX);
+    for (uint st = 0u; st < n_stages; ++st) {
+        float try_sc  = (st < 3u) ? cands[st] : best_sc;
+        int   try_exp = (st < 3u) ? 0         : best_sc_exp;
+        if (st > 0u && (!(try_sc > SCAR_QUANT_SCALE_MIN_F32) || !scar_core_isfinite_f32(try_sc))) {
+            continue;
+        }
+        float sc_t = 0.0f;
+        int sc_exp_t = 0;
+        float2 err_t = msl_sci2d_quant_eval_cand64(
+            s_z, e8_lut, s_d4, s_d4_hn2, d4_max_u, d4_min_nz_u, P.codec_mode, try_sc, try_exp,
+            tid, s_cand_c, s_cand_u, s_red, s_ured, sc_t, sc_exp_t
+        );
+        if (st == 0u || msl_dd_lt(err_t, best_err)) {
+            best_err = err_t;
+            best_sc = sc_t;
+            best_sc_exp = sc_exp_t;
+            s_best_u[tid] = s_cand_u[tid];
+            if (tid < code_bytes) s_best_c[tid] = s_cand_c[tid];
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    /* Classify sc_opt via raw IEEE-754 bits so Apple Silicon GPU FTZ never erases subnormal scales (1e-42f) */
+    int tot_e = be_exp + best_sc_exp;
+    float sc_opt = (best_sc > 0.0f && scar_core_isfinite_f32(best_sc))
+                       ? msl_ldexp_2e_ftz_safe(best_sc, tot_e)
+                       : 0.0f;
+    uint sc_u = as_type<uint>(sc_opt);
+    bool sc_pos = ((sc_u & 0x80000000u) == 0u) && ((sc_u & 0x7FFFFFFFu) != 0u) && ((sc_u & 0x7F800000u) != 0x7F800000u);
+    if (!sc_pos) {
+        msl_sci2d_quant_write_zero_blk(tg_id, tid, code_bytes, 0u, out_codes, out_scales, out_rec, P.has_out_rec);
+        return;
+    }
+
+    if (tid == 0u) ((device uint*)out_scales)[tg_id] = sc_u;
+    if (tid < code_bytes) out_codes[ulong(tg_id) * ulong(code_bytes) + tid] = s_best_c[tid];
+
+    if (P.has_out_rec != 0u) {
+        /* 100% FTZ-immune & overflow-free reconstruction: normalize s_best_u by 2^-e_u_rec BEFORE FWHT-64,
+         * then multiply normalized mantissas m_lat * m_sc in [0.25, 1.0) and unscale by e_lat + e_sc + e_u_rec! */
+        float u_best = s_best_u[tid];
+        uint u_rec_amax_u = msl_tg_reduce_max_uint(as_type<uint>(u_best) & 0x7FFFFFFFu, s_ured, tid, 64u);
+        if (u_rec_amax_u == 0u) {
+            ((device uint*)out_rec)[ulong(tg_id) * 64UL + tid] = 0u;
+            return;
+        }
+        float urs1 = 1.0f, urs2 = 1.0f, uris1 = 1.0f, uris2 = 1.0f;
+        int e_u_rec = 0, ur_iz = 0;
+        msl_pow2_scales_from_amax_bits_2e(u_rec_amax_u, urs1, urs2, uris1, uris2, e_u_rec, ur_iz);
+        s_work[tid] = (ur_iz == 0) ? msl_scale_2e_ftz_safe(u_best, urs1, urs2, -e_u_rec) : 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        msl_fwht64_tg(s_work, tid);
+        float s_lat = (P.has_signs64 != 0u) ? msl_sanitize_f32(s_work[tid] * sg) : s_work[tid];
+        uint s_lat_u = as_type<uint>(s_lat);
+        float rv = 0.0f;
+        if ((s_lat_u & 0x7FFFFFFFu) != 0u) {
+            int e_lat = 0, e_sc = 0;
+            float m_lat = msl_frexp_ieee_bits(s_lat_u, e_lat);
+            float m_sc  = msl_frexp_ieee_bits(sc_u, e_sc);
+            rv = msl_ldexp_2e_ftz_safe(m_lat * m_sc, e_lat + e_sc + e_u_rec);
+        }
+        ((device uint*)out_rec)[ulong(tg_id) * 64UL + tid] = as_type<uint>(rv);
+    }
+}
+
+/* Normalized double-float + 32-bit exponent: (v.x + v.y) * 2^e, where v == (0,0) & e == 0
+ * or |v.x| in [0.5, 1.0) — 100% immune to Apple Silicon GPU hardware FTZ & FP32 overflow/underflow
+ * across the entire [2^-149, +-FLT_MAX]^3 product/sum space (shared by tiled-32 & fallback oblique kernels). */
+struct MslDdExp {
+    float2 v;
+    int    e;
+};
+
+inline MslDdExp msl_dd_exp_norm(float2 s, int e) {
+    MslDdExp r;
+    float sx = msl_sanitize_f32(s.x);
+    if ((as_type<uint>(sx) & 0x7FFFFFFFu) == 0u) {
+        r.v = float2(0.0f, 0.0f);
+        r.e = 0;
+        return r;
+    }
+    int es = 0;
+    float mx = msl_frexp_ieee_bits(as_type<uint>(sx), es);
+    float sy = msl_sanitize_f32(s.y);
+    float my = 0.0f;
+    if ((as_type<uint>(sy) & 0x7FFFFFFFu) != 0u) {
+        int ey = 0;
+        float m_sy = msl_frexp_ieee_bits(as_type<uint>(sy), ey);
+        int dy = ey - es;
+        if (dy >= -70 && dy <= 0) {
+            my = m_sy * msl_pow2_exact_f32(dy);
+        } else if (dy > 0) {
+            my = msl_ldexp_2e_ftz_safe(m_sy, dy);
+        }
+    }
+    float2 ren = msl_two_sum(mx, my);
+    if ((as_type<uint>(ren.x) & 0x7FFFFFFFu) == 0u) {
+        r.v = float2(0.0f, 0.0f);
+        r.e = 0;
+        return r;
+    }
+    int er = 0;
+    float fx = msl_frexp_ieee_bits(as_type<uint>(ren.x), er);
+    float fy = (er == 0) ? ren.y
+                         : ((er >= -120 && er <= 120) ? (ren.y * msl_pow2_exact_f32(-er)) : 0.0f);
+    r.v = float2(fx, fy);
+    r.e = e + es + er;
+    return r;
+}
+
+inline MslDdExp msl_dd_exp_from_f32(float x) {
+    MslDdExp r;
+    float sx = msl_sanitize_f32(x);
+    uint xb = as_type<uint>(sx);
+    if ((xb & 0x7FFFFFFFu) == 0u) {
+        r.v = float2(0.0f, 0.0f);
+        r.e = 0;
+        return r;
+    }
+    int ex = 0;
+    r.v = float2(msl_frexp_ieee_bits(xb, ex), 0.0f);
+    r.e = ex;
+    return r;
+}
+
+inline MslDdExp msl_dd_exp_mul_f32(float a, float b) {
+    float sa = msl_sanitize_f32(a);
+    float sb = msl_sanitize_f32(b);
+    uint ua = as_type<uint>(sa), ub = as_type<uint>(sb);
+    if ((ua & 0x7FFFFFFFu) == 0u || (ub & 0x7FFFFFFFu) == 0u) {
+        MslDdExp z; z.v = float2(0.0f, 0.0f); z.e = 0; return z;
+    }
+    int ea = 0, eb = 0;
+    float ma = msl_frexp_ieee_bits(ua, ea);
+    float mb = msl_frexp_ieee_bits(ub, eb);
+    return msl_dd_exp_norm(msl_two_prod(ma, mb), ea + eb);
+}
+
+inline MslDdExp msl_dd_exp_mul_dd(MslDdExp a, float b) {
+    float sb = msl_sanitize_f32(b);
+    uint ub = as_type<uint>(sb);
+    if ((as_type<uint>(a.v.x) & 0x7FFFFFFFu) == 0u || (ub & 0x7FFFFFFFu) == 0u) {
+        MslDdExp z; z.v = float2(0.0f, 0.0f); z.e = 0; return z;
+    }
+    int eb = 0;
+    float mb = msl_frexp_ieee_bits(ub, eb);
+    float2 p = msl_dd_add(msl_two_prod(a.v.x, mb), float2(a.v.y * mb, 0.0f));
+    return msl_dd_exp_norm(p, a.e + eb);
+}
+
+inline MslDdExp msl_dd_exp_add(MslDdExp a, MslDdExp b) {
+    if ((as_type<uint>(a.v.x) & 0x7FFFFFFFu) == 0u) return b;
+    if ((as_type<uint>(b.v.x) & 0x7FFFFFFFu) == 0u) return a;
+    if (a.e < b.e) { MslDdExp tmp = a; a = b; b = tmp; }
+    int de = a.e - b.e;
+    if (de >= 56) return a;
+    float sc = msl_pow2_exact_f32(-de); /* de in [0, 55] -> sc in [2^-55, 1.0], strictly normal */
+    float2 bs = float2(b.v.x * sc, b.v.y * sc);
+    return msl_dd_exp_norm(msl_dd_add(a.v, bs), a.e);
+}
+
+inline uint msl_dd_exp_to_f32_bits(MslDdExp a) {
+    if ((as_type<uint>(a.v.x) & 0x7FFFFFFFu) == 0u) return 0u;
+    float sum = msl_sanitize_f32(a.v.x + a.v.y);
+    return as_type<uint>(msl_ldexp_2e_ftz_safe(sum, a.e));
+}
+
+inline MslDdExp msl_tg_reduce_sum_dd_exp(
+    MslDdExp val,
+    threadgroup float* s_hi,
+    threadgroup float* s_lo,
+    threadgroup int*   s_exp,
+    uint tid,
+    uint tg_size
+) {
+    uint lane    = tid & 31u;
+    uint simd_id = tid >> 5u;
+    MslDdExp sg = val;
+    for (uint mask = 16u; mask >= 1u; mask >>= 1u) {
+        MslDdExp o;
+        o.v.x = simd_shuffle_xor(sg.v.x, ushort(mask));
+        o.v.y = simd_shuffle_xor(sg.v.y, ushort(mask));
+        o.e   = simd_shuffle_xor(sg.e,   ushort(mask));
+        if ((tid ^ mask) < tg_size) {
+            sg = msl_dd_exp_add(sg, o);
+        }
+    }
+    uint n_simds = (tg_size + 31u) >> 5u;
+    if (lane == 0u) {
+        s_hi[simd_id]  = sg.v.x;
+        s_lo[simd_id]  = sg.v.y;
+        s_exp[simd_id] = sg.e;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    MslDdExp tot;
+    tot.v = float2(0.0f, 0.0f);
+    tot.e = 0;
+    if (tid == 0u) {
+        for (uint s = 0u; s < n_simds; ++s) {
+            MslDdExp sv;
+            sv.v = float2(s_hi[s], s_lo[s]);
+            sv.e = s_exp[s];
+            tot = msl_dd_exp_add(tot, sv);
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    return tot;
+}
+
+/* Shared fast-path guard for 48-bit DD oblique projection (algebraic zero-FTZ / zero-overflow proof):
+ * With basis entries in [2^-16, 2^+16] and frame span <= 24 (2*16 + 24 + 69 = 125 <= 125),
+ * EVERY nonzero product, fma tail, coeff_{hi,lo}, and Pass-2 u_j*coeff_{hi,lo} term is an exact
+ * integer multiple of 2^-125 > 2^-126 (closed under addition -> zero FTZ erasure at any rank!)
+ * and |u_j * coeff| <= 2^53 << 1e37f (zero FMA cutoff / zero overflow). */
+inline bool msl_oblique_is_fast_range(ulong D, uint u_max_u, uint u_min_u, int te, uint amin_in_u, int is_z) {
+    if (D > 1048576UL) return false;
+    if (u_max_u > 0x47800000u || u_min_u < 0x37800000u) return false; /* basis entries in [2^-16, 2^+16] */
+    if (is_z == 0 && amin_in_u != 0x7FFFFFFFu) {
+        int e_min_in = 0;
+        (void)msl_frexp_ieee_bits(amin_in_u, e_min_in);
+        if ((te - (e_min_in - 1)) > 24) return false;
+    }
+    return true;
+}
+
+inline void msl_oblique_scan_basis_local(
+    device const float* u_tilde_j,
+    device const float* u_j,
+    ulong n_u,
+    uint tid,
+    ulong stride,
+    thread uint& out_max_u,
+    thread uint& out_min_u
+) {
+    uint loc_max = 0u;
+    uint loc_min = 0x7FFFFFFFu;
+    for (ulong idx = ulong(tid); idx < n_u; idx += stride) {
+        uint a1 = as_type<uint>(msl_sanitize_f32(u_tilde_j[idx])) & 0x7FFFFFFFu;
+        uint a2 = as_type<uint>(msl_sanitize_f32(u_j[idx]))       & 0x7FFFFFFFu;
+        if (a1 > loc_max) loc_max = a1;
+        if (a2 > loc_max) loc_max = a2;
+        if (a1 != 0u && a1 < loc_min) loc_min = a1;
+        if (a2 != 0u && a2 < loc_min) loc_min = a2;
+    }
+    out_max_u = loc_max;
+    out_min_u = loc_min;
+}
+
+template <uint CoeffStride>
+inline uint msl_oblique_pass2_elem_fast(
+    float raw_x,
+    device const float* u_j_row,
+    threadgroup const float* coeff_hi,
+    threadgroup const float* coeff_lo,
+    uint R,
+    uint col_off,
+    float s1,
+    float s2,
+    float is1,
+    float is2,
+    int te
+) {
+    float xs = msl_scale_2e_ftz_safe(raw_x, s1, s2, -te);
+    float2 sub = float2(0.0f, 0.0f);
+    for (uint r = 0u; r < R; ++r) {
+        float uj = msl_sanitize_f32(u_j_row[r]);
+        uint ci = r * CoeffStride + col_off;
+        sub = msl_dd_fma_f32(sub, uj, coeff_hi[ci], coeff_lo[ci]);
+    }
+    float2 diff = msl_dd_add(float2(xs, 0.0f), float2(-sub.x, -sub.y));
+    float res_s = msl_sanitize_f32(diff.x + diff.y);
+    return as_type<uint>(msl_scale_2e_ftz_safe(res_s, is1, is2, te));
+}
+
+template <uint CoeffStride>
+inline uint msl_oblique_pass2_elem_dd_exp(
+    float raw_x,
+    device const float* u_j_row,
+    threadgroup const float* coeff_hi,
+    threadgroup const float* coeff_lo,
+    threadgroup const short* coeff_e,
+    uint R,
+    uint col_off
+) {
+    MslDdExp xv = msl_dd_exp_from_f32(raw_x);
+    MslDdExp sub; sub.v = float2(0.0f, 0.0f); sub.e = 0;
+    for (uint r = 0u; r < R; ++r) {
+        uint ci = r * CoeffStride + col_off;
+        MslDdExp cr;
+        cr.v = float2(coeff_hi[ci], coeff_lo[ci]);
+        cr.e = int(coeff_e[ci]);
+        sub = msl_dd_exp_add(sub, msl_dd_exp_mul_dd(cr, u_j_row[r]));
+    }
+    sub.v = -sub.v;
+    return msl_dd_exp_to_f32_bits(msl_dd_exp_add(xv, sub));
+}
+
+/* Single-source templated coalesced 32-frame tiled oblique projector (128 threads = 4x32,
+ * MaxR=16 -> 7.69 KiB TG SRAM for high occupancy; MaxR=64 -> 22.69 KiB TG SRAM <= 32 KiB;
+ * shares 1x coalesced HBM read of in_dt across all 4 simdgroups via x_tile[8][32]; 100% in-place safe). */
+template <uint MaxR>
+struct MslObliqueTiledSmem {
+    float coeff_hi[MaxR * 32u];
+    float coeff_lo[MaxR * 32u];
+    float x_tile[8][32];
+    uint  amax4_u[4][32];
+    uint  amin4_u[4][32];
+    float s1[32];
+    float s2[32];
+    float is1[32];
+    float is2[32];
+    int   e_exp[32];
+    uint  u_max4[4];
+    uint  u_min4[4];
+    short coeff_e[MaxR * 32u];
+    uchar is_z[32];
+    uchar tile_fast;
+    uchar pad_[3];
+};
+
+template <uint MaxR>
+inline void msl_oblique_proj_apply_tiled32_impl(
+    device const float* u_j,
+    device const float* u_tilde_j,
+    device const float* in_dt,
+    device float*       out_dt,
+    constant ScarMslObliqueProjParams& P,
+    threadgroup MslObliqueTiledSmem<MaxR>& sm,
+    uint tg_id,
+    uint tid
+) {
+    ulong D = ulong(P.dim);
+    ulong T = ulong(P.num_frames);
+    uint  R = P.eff_rank;
+    ulong t0 = ulong(tg_id) << 5;
+    if (t0 >= T || R == 0u || R > MaxR || tid >= 128u) return;
+
+    uint  ry = tid >> 5;   /* 0..3 (4 simdgroups) */
+    uint  fx = tid & 31u;  /* 0..31 (32 contiguous frames -> 100% coalesced 128B bursts!) */
+    ulong t  = t0 + ulong(fx);
+    bool valid_t = (t < T);
+
+    /* Step 0: Cooperative basis dynamic-range scan (4 floats/thread for 64x8 in L1; shares Step 1 barrier) */
+    uint loc_umax_u = 0u, loc_umin_u = 0x7FFFFFFFu;
+    msl_oblique_scan_basis_local(u_tilde_j, u_j, D * ulong(R), tid, 128UL, loc_umax_u, loc_umin_u);
+    uint sg_umax = simd_max(loc_umax_u);
+    uint sg_umin = simd_min(loc_umin_u);
+    if (fx == 0u) {
+        sm.u_max4[ry] = sg_umax;
+        sm.u_min4[ry] = sg_umin;
+    }
+
+    /* Step 1: Coalesced FTZ-immune per-frame 2^E max + min_nz scan (exact down to 2^-149) */
+    uint loc_amax_u = 0u;
+    uint loc_amin_u = 0x7FFFFFFFu;
+    if (valid_t) {
+        for (ulong d = ulong(ry); d < D; d += 4UL) {
+            uint ab = as_type<uint>(msl_sanitize_f32(in_dt[d * T + t])) & 0x7FFFFFFFu;
+            if (ab > loc_amax_u) loc_amax_u = ab;
+            if (ab != 0u && ab < loc_amin_u) loc_amin_u = ab;
+        }
+    }
+    sm.amax4_u[ry][fx] = loc_amax_u;
+    sm.amin4_u[ry][fx] = loc_amin_u;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (ry == 0u) {
+        uint am_u    = max(max(sm.amax4_u[0][fx], sm.amax4_u[1][fx]), max(sm.amax4_u[2][fx], sm.amax4_u[3][fx]));
+        uint amin_u  = min(min(sm.amin4_u[0][fx], sm.amin4_u[1][fx]), min(sm.amin4_u[2][fx], sm.amin4_u[3][fx]));
+        uint u_max_u = max(max(sm.u_max4[0], sm.u_max4[1]), max(sm.u_max4[2], sm.u_max4[3]));
+        uint u_min_u = min(min(sm.u_min4[0], sm.u_min4[1]), min(sm.u_min4[2], sm.u_min4[3]));
+        float ts1 = 1.0f, ts2 = 1.0f, tis1 = 1.0f, tis2 = 1.0f;
+        int te = 0, tiz = 1;
+        msl_pow2_scales_from_amax_bits_2e(am_u, ts1, ts2, tis1, tis2, te, tiz);
+        sm.s1[fx]    = ts1;
+        sm.s2[fx]    = ts2;
+        sm.is1[fx]   = tis1;
+        sm.is2[fx]   = tis2;
+        sm.e_exp[fx] = te;
+        sm.is_z[fx]  = uchar(tiz != 0 ? 1u : 0u);
+        uint f_fast  = msl_oblique_is_fast_range(D, u_max_u, u_min_u, te, amin_u, tiz) ? 1u : 0u;
+        uint t_fast  = simd_min(f_fast);
+        if (fx == 0u) sm.tile_fast = uchar(t_fast);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    bool is_z      = (sm.is_z[fx] != 0u);
+    bool tile_fast = (sm.tile_fast != 0u);
+    constexpr uint R_PER_SG = MaxR >> 2;
+
+    if (tile_fast) {
+        float s1  = sm.s1[fx];
+        float s2  = sm.s2[fx];
+        float is1 = sm.is1[fx];
+        float is2 = sm.is2[fx];
+        int   te  = sm.e_exp[fx];
+
+        /* Fast Path (Pass 1): Shared 1x coalesced load of in_dt[d0..d0+7][t] + 48-bit DD accumulation */
+        float2 acc[R_PER_SG];
+        for (uint q = 0u; q < R_PER_SG; ++q) acc[q] = float2(0.0f, 0.0f);
+
+        for (ulong d0 = 0UL; d0 < D; d0 += 8UL) {
+            ulong d_a = d0 + ulong(ry);
+            ulong d_b = d0 + ulong(ry) + 4UL;
+            sm.x_tile[ry][fx]      = (valid_t && !is_z && d_a < D)
+                                         ? msl_scale_2e_ftz_safe(in_dt[d_a * T + t], s1, s2, -te)
+                                         : 0.0f;
+            sm.x_tile[ry + 4u][fx] = (valid_t && !is_z && d_b < D)
+                                         ? msl_scale_2e_ftz_safe(in_dt[d_b * T + t], s1, s2, -te)
+                                         : 0.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (valid_t && !is_z) {
+                uint k_end = uint(min(8UL, D - d0));
+                for (uint k = 0u; k < k_end; ++k) {
+                    float xd = sm.x_tile[k][fx];
+                    ulong u_row = (d0 + ulong(k)) * ulong(R);
+                    for (uint q = 0u; q < R_PER_SG; ++q) {
+                        uint r = ry + (q << 2);
+                        if (r < R) {
+                            float ut = msl_sanitize_f32(u_tilde_j[u_row + ulong(r)]);
+                            acc[q] = msl_dd_add(acc[q], msl_two_prod(ut, xd));
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        for (uint q = 0u; q < R_PER_SG; ++q) {
+            uint r = ry + (q << 2);
+            if (r < R) {
+                uint ci = r * 32u + fx;
+                sm.coeff_hi[ci] = msl_sanitize_f32(acc[q].x);
+                sm.coeff_lo[ci] = msl_sanitize_f32(acc[q].y);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* Fast Path (Pass 2): Coalesced in-place-safe write out_dt[d, t] */
+        if (valid_t) {
+            for (ulong d = ulong(ry); d < D; d += 4UL) {
+                ulong idx = d * T + t;
+                if (is_z) {
+                    out_dt[idx] = 0.0f;
+                } else {
+                    ((device uint*)out_dt)[idx] = msl_oblique_pass2_elem_fast<32u>(
+                        in_dt[idx], u_j + d * ulong(R), sm.coeff_hi, sm.coeff_lo, R, fx, s1, s2, is1, is2, te
+                    );
+                }
+            }
+        }
+    } else {
+        /* Exact MslDdExp Path: 100% FTZ-immune & overflow-free for high-contrast frames & extreme bases */
+        MslDdExp acc[R_PER_SG];
+        for (uint q = 0u; q < R_PER_SG; ++q) { acc[q].v = float2(0.0f, 0.0f); acc[q].e = 0; }
+
+        for (ulong d0 = 0UL; d0 < D; d0 += 8UL) {
+            ulong d_a = d0 + ulong(ry);
+            ulong d_b = d0 + ulong(ry) + 4UL;
+            sm.x_tile[ry][fx]      = (valid_t && !is_z && d_a < D) ? msl_sanitize_f32(in_dt[d_a * T + t]) : 0.0f;
+            sm.x_tile[ry + 4u][fx] = (valid_t && !is_z && d_b < D) ? msl_sanitize_f32(in_dt[d_b * T + t]) : 0.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            if (valid_t && !is_z) {
+                uint k_end = uint(min(8UL, D - d0));
+                for (uint k = 0u; k < k_end; ++k) {
+                    float xd = sm.x_tile[k][fx];
+                    ulong u_row = (d0 + ulong(k)) * ulong(R);
+                    for (uint q = 0u; q < R_PER_SG; ++q) {
+                        uint r = ry + (q << 2);
+                        if (r < R) {
+                            acc[q] = msl_dd_exp_add(acc[q], msl_dd_exp_mul_f32(u_tilde_j[u_row + ulong(r)], xd));
+                        }
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        for (uint q = 0u; q < R_PER_SG; ++q) {
+            uint r = ry + (q << 2);
+            if (r < R) {
+                uint ci = r * 32u + fx;
+                sm.coeff_hi[ci] = acc[q].v.x;
+                sm.coeff_lo[ci] = acc[q].v.y;
+                sm.coeff_e[ci]  = short(acc[q].e);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (valid_t) {
+            for (ulong d = ulong(ry); d < D; d += 4UL) {
+                ulong idx = d * T + t;
+                if (is_z) {
+                    out_dt[idx] = 0.0f;
+                } else {
+                    ((device uint*)out_dt)[idx] = msl_oblique_pass2_elem_dd_exp<32u>(
+                        in_dt[idx], u_j + d * ulong(R), sm.coeff_hi, sm.coeff_lo, sm.coeff_e, R, fx
+                    );
+                }
+            }
+        }
+    }
+}
+
+kernel void scar_metal_oblique_proj_apply_tiled32_r16_kernel(
+    device const float* u_j       [[buffer(0)]],
+    device const float* u_tilde_j [[buffer(1)]],
+    device const float* in_dt     [[buffer(2)]],
+    device float*       out_dt    [[buffer(3)]],
+    constant ScarMslObliqueProjParams& P [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]
+) {
+    threadgroup MslObliqueTiledSmem<16u> sm;
+    msl_oblique_proj_apply_tiled32_impl<16u>(u_j, u_tilde_j, in_dt, out_dt, P, sm, tg_id, tid);
+}
+
+kernel void scar_metal_oblique_proj_apply_tiled32_kernel(
+    device const float* u_j       [[buffer(0)]],
+    device const float* u_tilde_j [[buffer(1)]],
+    device const float* in_dt     [[buffer(2)]],
+    device float*       out_dt    [[buffer(3)]],
+    constant ScarMslObliqueProjParams& P [[buffer(4)]],
+    uint tg_id [[threadgroup_position_in_grid]],
+    uint tid   [[thread_index_in_threadgroup]]
+) {
+    threadgroup MslObliqueTiledSmem<64u> sm;
+    msl_oblique_proj_apply_tiled32_impl<64u>(u_j, u_tilde_j, in_dt, out_dt, P, sm, tg_id, tid);
 }
 
 kernel void scar_metal_oblique_proj_apply_kernel(
@@ -4570,13 +5548,13 @@ kernel void scar_metal_oblique_proj_apply_kernel(
     uint tg_size [[threads_per_threadgroup]]
 ) {
     if (t >= P.num_frames) return;
-    uint D = P.dim;
-    uint T = P.num_frames;
-    uint R = P.eff_rank;
+    ulong D = ulong(P.dim);
+    ulong T = ulong(P.num_frames);
+    uint  R = P.eff_rank;
     if (R == 0u) {
-        for (uint d = tid; d < D; d += tg_size) {
-            ulong idx = ulong(d) * ulong(T) + ulong(t);
-            out_dt[idx] = msl_sanitize_f32(in_dt[idx]);
+        for (ulong d = ulong(tid); d < D; d += ulong(tg_size)) {
+            ulong idx = d * T + ulong(t);
+            ((device uint*)out_dt)[idx] = as_type<uint>(msl_sanitize_f32(in_dt[idx]));
         }
         return;
     }
@@ -4584,55 +5562,82 @@ kernel void scar_metal_oblique_proj_apply_kernel(
 
     threadgroup float s_coeff_hi[SCAR_OBLIQUE_PROJ_MAX_RANK];
     threadgroup float s_coeff_lo[SCAR_OBLIQUE_PROJ_MAX_RANK];
+    threadgroup short s_coeff_e[SCAR_OBLIQUE_PROJ_MAX_RANK];
     threadgroup float s_red[64];
+    threadgroup float s_red_lo[16];
+    threadgroup int   s_red_e[16];
+    threadgroup uint  s_ured[16];
 
-    /* Per-frame 2^E Sterbenz-Dekker equilibration (0-ULP power-of-2; immune to 1e-42 .. +-FLT_MAX) */
-    float local_amax = 0.0f;
-    for (uint d = tid; d < D; d += tg_size) {
-        float av = msl_abs_f32(msl_sanitize_f32(in_dt[ulong(d) * ulong(T) + ulong(t)]));
-        if (av > local_amax) local_amax = av;
+    /* Basis + frame dynamic-range scan (FTZ-immune down to 2^-149 .. +-FLT_MAX) */
+    uint loc_umax_u = 0u, loc_umin_u = 0x7FFFFFFFu;
+    msl_oblique_scan_basis_local(u_tilde_j, u_j, D * ulong(R), tid, ulong(tg_size), loc_umax_u, loc_umin_u);
+    uint u_max_u = msl_tg_reduce_max_uint(loc_umax_u, s_ured, tid, tg_size);
+    uint u_min_u = msl_tg_reduce_min_uint(loc_umin_u, s_ured, tid, tg_size);
+
+    uint local_amax_u = 0u, local_amin_u = 0x7FFFFFFFu;
+    for (ulong d = ulong(tid); d < D; d += ulong(tg_size)) {
+        uint ab = as_type<uint>(msl_sanitize_f32(in_dt[d * T + ulong(t)])) & 0x7FFFFFFFu;
+        if (ab > local_amax_u) local_amax_u = ab;
+        if (ab != 0u && ab < local_amin_u) local_amin_u = ab;
     }
-    float amax = msl_tg_reduce_max(local_amax, s_red, tid, tg_size);
+    uint amax_u = msl_tg_reduce_max_uint(local_amax_u, s_ured, tid, tg_size);
+    uint amin_u = msl_tg_reduce_min_uint(local_amin_u, s_ured, tid, tg_size);
+
     float s1, s2, inv_s1, inv_s2;
     int e_exp, is_z;
-    msl_pow2_scales_from_amax_2e(amax, s1, s2, inv_s1, inv_s2, e_exp, is_z);
+    msl_pow2_scales_from_amax_bits_2e(amax_u, s1, s2, inv_s1, inv_s2, e_exp, is_z);
     if (is_z != 0) {
-        for (uint d = tid; d < D; d += tg_size) {
-            out_dt[ulong(d) * ulong(T) + ulong(t)] = 0.0f;
+        for (ulong d = ulong(tid); d < D; d += ulong(tg_size)) {
+            out_dt[d * T + ulong(t)] = 0.0f;
         }
         return;
     }
 
-    /* Pass 1: finish ALL s_coeff[0..R-1] = <U_tilde_j[:, r], in_s[:, t]> BEFORE writing out_dt (in-place safe!) */
-    for (uint r = 0u; r < R; ++r) {
-        float2 acc = float2(0.0f, 0.0f);
-        for (uint k = tid; k < D; k += tg_size) {
-            float xk = (msl_sanitize_f32(in_dt[ulong(k) * ulong(T) + ulong(t)]) * s1) * s2;
-            float ut = msl_sanitize_f32(u_tilde_j[ulong(k) * ulong(R) + ulong(r)]);
-            acc = msl_dd_add(acc, msl_two_prod(ut, xk));
-        }
-        float2 tot = msl_tg_reduce_sum_dd(acc, s_red, tid, tg_size);
-        if (tid == 0u) {
-            s_coeff_hi[r] = msl_sanitize_f32(tot.x);
-            s_coeff_lo[r] = msl_sanitize_f32(tot.y);
-        }
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    /* Pass 2: out[d, t] = 2^e * (in_s[d, t] - sum_r U_j[d, r] * coeff[r]) */
-    for (uint d = tid; d < D; d += tg_size) {
-        ulong idx = ulong(d) * ulong(T) + ulong(t);
-        float xs = (msl_sanitize_f32(in_dt[idx]) * s1) * s2;
-        float2 sub = float2(0.0f, 0.0f);
-        ulong u_base = ulong(d) * ulong(R);
+    if (msl_oblique_is_fast_range(D, u_max_u, u_min_u, e_exp, amin_u, is_z)) {
+        /* Pass 1: finish ALL s_coeff[0..R-1] BEFORE writing out_dt (in-place safe!) */
         for (uint r = 0u; r < R; ++r) {
-            float uj = msl_sanitize_f32(u_j[u_base + ulong(r)]);
-            float2 p_hi = msl_two_prod(uj, s_coeff_hi[r]);
-            float  p_lo = msl_sanitize_f32(uj * s_coeff_lo[r]);
-            sub = msl_dd_add(sub, msl_dd_add(p_hi, float2(p_lo, 0.0f)));
+            float2 acc = float2(0.0f, 0.0f);
+            for (ulong k = ulong(tid); k < D; k += ulong(tg_size)) {
+                float xk = msl_scale_2e_ftz_safe(in_dt[k * T + ulong(t)], s1, s2, -e_exp);
+                float ut = msl_sanitize_f32(u_tilde_j[k * ulong(R) + ulong(r)]);
+                acc = msl_dd_add(acc, msl_two_prod(ut, xk));
+            }
+            float2 tot = msl_tg_reduce_sum_dd(acc, s_red, tid, tg_size);
+            if (tid == 0u) {
+                s_coeff_hi[r] = msl_sanitize_f32(tot.x);
+                s_coeff_lo[r] = msl_sanitize_f32(tot.y);
+            }
         }
-        float2 diff = msl_dd_add(float2(xs, 0.0f), float2(-sub.x, -sub.y));
-        float res_s = msl_sanitize_f32(diff.x + diff.y);
-        out_dt[idx] = msl_sanitize_f32((res_s * inv_s1) * inv_s2);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* Pass 2: out[d, t] = 2^e * (in_s[d, t] - sum_r U_j[d, r] * coeff[r]) */
+        for (ulong d = ulong(tid); d < D; d += ulong(tg_size)) {
+            ulong idx = d * T + ulong(t);
+            ((device uint*)out_dt)[idx] = msl_oblique_pass2_elem_fast<1u>(
+                in_dt[idx], u_j + d * ulong(R), s_coeff_hi, s_coeff_lo, R, 0u, s1, s2, inv_s1, inv_s2, e_exp
+            );
+        }
+    } else {
+        /* Exact MslDdExp Path: 100% FTZ-immune & overflow-free */
+        for (uint r = 0u; r < R; ++r) {
+            MslDdExp acc; acc.v = float2(0.0f, 0.0f); acc.e = 0;
+            for (ulong k = ulong(tid); k < D; k += ulong(tg_size)) {
+                acc = msl_dd_exp_add(acc, msl_dd_exp_mul_f32(u_tilde_j[k * ulong(R) + ulong(r)], in_dt[k * T + ulong(t)]));
+            }
+            MslDdExp tot = msl_tg_reduce_sum_dd_exp(acc, s_red, s_red_lo, s_red_e, tid, tg_size);
+            if (tid == 0u) {
+                s_coeff_hi[r] = tot.v.x;
+                s_coeff_lo[r] = tot.v.y;
+                s_coeff_e[r]  = short(tot.e);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (ulong d = ulong(tid); d < D; d += ulong(tg_size)) {
+            ulong idx = d * T + ulong(t);
+            ((device uint*)out_dt)[idx] = msl_oblique_pass2_elem_dd_exp<1u>(
+                in_dt[idx], u_j + d * ulong(R), s_coeff_hi, s_coeff_lo, s_coeff_e, R, 0u
+            );
+        }
     }
 }

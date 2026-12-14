@@ -8,6 +8,9 @@
  *   3. Deterministic Zero-Gaussian 2D equilibrated ternary scar factorizer & row evaluator
  */
 
+#if defined(__APPLE__) && !defined(_DARWIN_C_SOURCE)
+#define _DARWIN_C_SOURCE 1
+#endif
 #if !defined(_POSIX_C_SOURCE) || _POSIX_C_SOURCE < 200809L
 #define _POSIX_C_SOURCE 200809L
 #endif
@@ -24,13 +27,168 @@
 #include <time.h>
 #include <unistd.h>
 
+#if defined(__APPLE__)
+#include <dispatch/dispatch.h>
+#elif defined(__unix__) || defined(__linux__)
+#include <pthread.h>
+#endif
+
+/* ============================================================================
+ * 0a. Sovereign Multi-Core Chunk Dispatcher (Apple GCD / POSIX pthreads, 0 malloc)
+ * ============================================================================ */
+
+static uint32_t g_scar_parallel_override = 0u; /* 0 = auto/env, >=1 = programmatic cap */
+static int      g_scar_parallel_env_cap  = -1; /* -1 = uninit, 0 = unset, >=1 = SCAR_NUM_THREADS */
+static int      g_scar_parallel_ncpu     = 0;  /* 0 = uninit, >=1 = online CPUs (clamped <= 16) */
+
+#if defined(__GNUC__) || defined(__clang__)
+static __thread int g_scar_in_parallel_worker = 0;
+#else
+static int g_scar_in_parallel_worker = 0;
+#endif
+
+uint32_t scar_parallel_set_max_threads(uint32_t max_threads) {
+    if (max_threads > SCAR_PARALLEL_MAX_WORKERS) {
+        max_threads = SCAR_PARALLEL_MAX_WORKERS;
+    }
+    return __atomic_exchange_n(&g_scar_parallel_override, max_threads, __ATOMIC_RELAXED);
+}
+
+uint32_t scar_parallel_get_max_threads(void) {
+    uint32_t ov = __atomic_load_n(&g_scar_parallel_override, __ATOMIC_RELAXED);
+    if (ov > 0u) return ov;
+
+    int env_cap = __atomic_load_n(&g_scar_parallel_env_cap, __ATOMIC_RELAXED);
+    if (env_cap < 0) {
+        int parsed = 0;
+        const char* s = getenv("SCAR_NUM_THREADS");
+        if (s != NULL && s[0] != '\0') {
+            char* endp = NULL;
+            long v = strtol(s, &endp, 10);
+            if (endp != s && *endp == '\0' && v >= 1L) {
+                if (v > (long)SCAR_PARALLEL_MAX_WORKERS) v = (long)SCAR_PARALLEL_MAX_WORKERS;
+                parsed = (int)v;
+            }
+        }
+        __atomic_store_n(&g_scar_parallel_env_cap, parsed, __ATOMIC_RELAXED);
+        env_cap = parsed;
+    }
+    if (env_cap > 0) return (uint32_t)env_cap;
+
+    int ncpu = __atomic_load_n(&g_scar_parallel_ncpu, __ATOMIC_RELAXED);
+    if (ncpu <= 0) {
+#ifdef _SC_NPROCESSORS_ONLN
+        long c = sysconf(_SC_NPROCESSORS_ONLN);
+#else
+        long c = 4L;
+#endif
+        ncpu = (c > 1L)
+            ? (int)((c > (long)SCAR_PARALLEL_MAX_WORKERS) ? (long)SCAR_PARALLEL_MAX_WORKERS : c)
+            : 1;
+        __atomic_store_n(&g_scar_parallel_ncpu, ncpu, __ATOMIC_RELAXED);
+    }
+    return (uint32_t)ncpu;
+}
+
+#if !defined(__APPLE__) && (defined(__unix__) || defined(__linux__))
+typedef struct {
+    ScarParallelChunkFn fn;
+    void*               user_ctx;
+    size_t              start_idx;
+    size_t              end_idx;
+    size_t              total_chunks;
+} ScarPthreadRange;
+
+static void* scar_pthread_worker(void* arg) {
+    ScarPthreadRange* r = (ScarPthreadRange*)arg;
+    int prev_in = g_scar_in_parallel_worker;
+    g_scar_in_parallel_worker = 1;
+    for (size_t i = r->start_idx; i < r->end_idx; ++i) {
+        r->fn(i, r->total_chunks, r->user_ctx);
+    }
+    g_scar_in_parallel_worker = prev_in;
+    return NULL;
+}
+#endif
+
+void scar_parallel_chunks_run(size_t total_chunks, size_t min_chunks_for_mt, ScarParallelChunkFn fn, void* user_ctx) {
+    if (fn == NULL || total_chunks == 0u) return;
+    if (min_chunks_for_mt < 2u) min_chunks_for_mt = 2u;
+    uint32_t max_t = scar_parallel_get_max_threads();
+    if (total_chunks < min_chunks_for_mt || max_t <= 1u || g_scar_in_parallel_worker != 0) {
+        for (size_t i = 0u; i < total_chunks; ++i) fn(i, total_chunks, user_ctx);
+        return;
+    }
+#if defined(__APPLE__)
+    uint32_t ov = __atomic_load_n(&g_scar_parallel_override, __ATOMIC_RELAXED);
+    int env_cap = __atomic_load_n(&g_scar_parallel_env_cap, __ATOMIC_RELAXED);
+    size_t n_stripes = (ov == 0u && env_cap <= 0) ? ((size_t)max_t * 4u) : (size_t)max_t;
+    if (n_stripes > total_chunks) n_stripes = total_chunks;
+    if (n_stripes <= 1u) {
+        for (size_t i = 0u; i < total_chunks; ++i) fn(i, total_chunks, user_ctx);
+        return;
+    }
+    size_t base_step = total_chunks / n_stripes;
+    size_t rem = total_chunks % n_stripes;
+    dispatch_apply(n_stripes, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^(size_t w) {
+        size_t s = w * base_step + ((w < rem) ? w : rem);
+        size_t e = s + base_step + ((w < rem) ? 1u : 0u);
+        int prev_in = g_scar_in_parallel_worker;
+        g_scar_in_parallel_worker = 1;
+        for (size_t i = s; i < e; ++i) {
+            fn(i, total_chunks, user_ctx);
+        }
+        g_scar_in_parallel_worker = prev_in;
+    });
+#elif defined(__unix__) || defined(__linux__)
+    size_t n_threads = (size_t)max_t;
+    if (n_threads > SCAR_PARALLEL_MAX_WORKERS) n_threads = SCAR_PARALLEL_MAX_WORKERS;
+    if (n_threads > total_chunks) n_threads = total_chunks;
+    if (n_threads <= 1u) {
+        for (size_t i = 0u; i < total_chunks; ++i) fn(i, total_chunks, user_ctx);
+        return;
+    }
+    pthread_t tids[SCAR_PARALLEL_MAX_WORKERS];
+    uint8_t started[SCAR_PARALLEL_MAX_WORKERS];
+    memset(started, 0, sizeof(started));
+    ScarPthreadRange ranges[SCAR_PARALLEL_MAX_WORKERS];
+    size_t base_step = total_chunks / n_threads;
+    size_t rem = total_chunks % n_threads;
+    size_t cur = 0u;
+    for (size_t t = 0u; t < n_threads; ++t) {
+        size_t len = base_step + (t < rem ? 1u : 0u);
+        ranges[t].fn = fn;
+        ranges[t].user_ctx = user_ctx;
+        ranges[t].start_idx = cur;
+        ranges[t].end_idx = cur + len;
+        ranges[t].total_chunks = total_chunks;
+        cur += len;
+        if (t + 1u < n_threads) {
+            if (pthread_create(&tids[t], NULL, scar_pthread_worker, &ranges[t]) == 0) {
+                started[t] = 1u;
+            } else {
+                scar_pthread_worker(&ranges[t]);
+            }
+        }
+    }
+    scar_pthread_worker(&ranges[n_threads - 1u]);
+    for (size_t t = 0u; t + 1u < n_threads; ++t) {
+        if (started[t]) pthread_join(tids[t], NULL);
+    }
+#else
+    for (size_t i = 0u; i < total_chunks; ++i) fn(i, total_chunks, user_ctx);
+#endif
+}
+
 /* ============================================================================
  * 0. 64-Byte Aligned Allocation & Bump Scratch Arena (Zero-Malloc Hot-Path Reuse)
  * ============================================================================ */
 
 void* scar_aligned_alloc64(size_t byte_len) {
-    if (byte_len > SIZE_MAX - 63u) return NULL;
-    size_t sz = (byte_len == 0u) ? 64u : SCAR_ALIGN64(byte_len);
+    size_t sz = 64u;
+    if (byte_len > 0u && scar_checked_align_pow2_sz(byte_len, 64u, &sz) != 0) {
+        return NULL;
+    }
     void* ptr = NULL;
     if (posix_memalign(&ptr, 64u, sz) != 0) {
         return NULL;
@@ -38,12 +196,28 @@ void* scar_aligned_alloc64(size_t byte_len) {
     return ptr;
 }
 
+void* scar_aligned_alloc_page(size_t byte_len) {
+    long ps = sysconf(_SC_PAGESIZE);
+    size_t page_sz = (ps > 0L && (((size_t)ps & ((size_t)ps - 1u)) == 0u)) ? (size_t)ps : 4096u;
+    if (page_sz < 64u) page_sz = 4096u;
+    size_t al = 0u;
+    size_t req = (byte_len > 0u) ? byte_len : page_sz;
+    if (scar_checked_align_pow2_sz(req, page_sz, &al) != 0) {
+        return NULL;
+    }
+    void* ptr = NULL;
+    if (posix_memalign(&ptr, page_sz, al) != 0) {
+        return NULL;
+    }
+    return ptr;
+}
+
 int scar_scratch_arena_init(ScarScratchArena* arena, size_t cap_bytes) {
-    if (arena == NULL || cap_bytes == 0u || cap_bytes > SIZE_MAX - 63u) {
+    size_t cap = 0u;
+    if (arena == NULL || cap_bytes == 0u || scar_checked_align_pow2_sz(cap_bytes, 64u, &cap) != 0) {
         return -1;
     }
     memset(arena, 0, sizeof(*arena));
-    size_t cap = SCAR_ALIGN64(cap_bytes);
     void* raw = scar_aligned_alloc64(cap);
     if (raw == NULL) {
         return -1;
@@ -71,11 +245,13 @@ void* scar_scratch_arena_alloc64(ScarScratchArena* arena, size_t bytes) {
     if (arena == NULL || arena->base == NULL ||
         (((uintptr_t)arena->base & 63u) != 0u) ||
         ((arena->used & 63u) != 0u) ||
-        arena->used > arena->cap ||
-        bytes > SIZE_MAX - 63u) {
+        arena->used > arena->cap) {
         return NULL;
     }
-    size_t al = (bytes == 0u) ? 64u : SCAR_ALIGN64(bytes);
+    size_t al = 64u;
+    if (bytes > 0u && scar_checked_align_pow2_sz(bytes, 64u, &al) != 0) {
+        return NULL;
+    }
     if (al > arena->cap || arena->used > arena->cap - al) {
         return NULL;
     }
@@ -1496,6 +1672,164 @@ static int scar_quantize_vec_ternary_16step_f64(
     return (nnz > 0u) ? 1 : 0;
 }
 
+/* Parallel row/stripe workers for scar_extract_2d_deflated_ternary_ranks_f32 (100% bit-exact 1T == MT) */
+typedef struct {
+    const float*   r_cur;
+    const float*   x_fit;
+    const float*   x_res_src;
+    const uint8_t* nz_mask_opt;
+    const float*   v_f32;
+    const double*  u_vec_ro;
+    const int8_t*  b_vec_ro;
+    const int8_t*  a_vec_ro;
+    const int8_t*  a_try_ro;
+    const int8_t*  b_try_ro;
+    const int8_t*  a_kept;
+    const int8_t*  b_kept;
+    const float*   gamma_kept;
+    float*         r_cur_mut;
+    float*         v_f32_mut;
+    double*        u_vec_mut;
+    int8_t*        b_try_mut;
+    int8_t*        a_try_mut;
+    float*         out_residual_mut;
+    uint32_t       rows;
+    uint32_t       cols;
+    uint32_t       eff_rank;
+    float          g_k;
+    double         gj_old;
+    float          gj_new;
+    int            use_i8_weights;
+} ScarOpExtractMtCtx;
+
+static void scar_op_dot_rows_worker(size_t r_sz, size_t total, void* user_ctx) {
+    (void)total;
+    ScarOpExtractMtCtx* ctx = (ScarOpExtractMtCtx*)user_ctx;
+    float d = scar_simd_dot_f32(ctx->r_cur + r_sz * (size_t)ctx->cols, ctx->v_f32, (int)ctx->cols);
+    ctx->u_vec_mut[r_sz] = scar_isfinite_f32(d) ? (double)d : 0.0;
+}
+
+static void scar_op_axpy_cols_worker(size_t stripe_idx, size_t total, void* user_ctx) {
+    (void)total;
+    ScarOpExtractMtCtx* ctx = (ScarOpExtractMtCtx*)user_ctx;
+    uint32_t c0 = (uint32_t)(stripe_idx << 6);
+    if (c0 >= ctx->cols) return;
+    uint32_t len = (c0 + 64u <= ctx->cols) ? 64u : (ctx->cols - c0);
+    float* dst = ctx->v_f32_mut + c0;
+    memset(dst, 0, (size_t)len * sizeof(float));
+    for (uint32_t r = 0u; r < ctx->rows; ++r) {
+        float w = ctx->use_i8_weights ? (float)ctx->b_vec_ro[r] : (float)ctx->u_vec_ro[r];
+        if (w != 0.0f) {
+            scar_simd_axpy_f32(w, ctx->r_cur + (size_t)r * (size_t)ctx->cols + c0, dst, (int)len);
+        }
+    }
+}
+
+static void scar_op_deflate_rows_worker(size_t r_sz, size_t total, void* user_ctx) {
+    (void)total;
+    ScarOpExtractMtCtx* ctx = (ScarOpExtractMtCtx*)user_ctx;
+    if (ctx->b_vec_ro[r_sz] != 0) {
+        scar_simd_axpy_f32(
+            -(float)ctx->b_vec_ro[r_sz] * ctx->g_k,
+            ctx->v_f32,
+            ctx->r_cur_mut + r_sz * (size_t)ctx->cols,
+            (int)ctx->cols
+        );
+    }
+}
+
+static void scar_op_als_b_rows_worker(size_t r_sz, size_t total, void* user_ctx) {
+    (void)total;
+    ScarOpExtractMtCtx* ctx = (ScarOpExtractMtCtx*)user_ctx;
+    uint32_t cols = ctx->cols;
+    size_t roff = r_sz * (size_t)cols;
+    int32_t b_old = (int32_t)ctx->b_vec_ro[r_sz];
+    double dot_r = 0.0;
+    uint32_t cnt_r = 0u;
+    for (uint32_t c = 0u; c < cols; ++c) {
+        int32_t av = (int32_t)ctx->a_vec_ro[c];
+        if (av == 0 || !scar_op_nz_is_active(ctx->nz_mask_opt, ctx->x_fit, roff + (size_t)c)) continue;
+        double rw = (double)ctx->r_cur[roff + (size_t)c] + ctx->gj_old * (double)(b_old * av);
+        dot_r += rw * (double)av;
+        ++cnt_r;
+    }
+    double th = 0.5 * ctx->gj_old * (double)cnt_r;
+    ctx->b_try_mut[r_sz] = (cnt_r > 0u && dot_r > th) ? 1 : ((cnt_r > 0u && dot_r < -th) ? -1 : 0);
+}
+
+static void scar_op_als_a_cols_worker(size_t stripe_idx, size_t total, void* user_ctx) {
+    (void)total;
+    ScarOpExtractMtCtx* ctx = (ScarOpExtractMtCtx*)user_ctx;
+    uint32_t c0 = (uint32_t)(stripe_idx << 6);
+    if (c0 >= ctx->cols) return;
+    uint32_t c1 = (c0 + 64u <= ctx->cols) ? (c0 + 64u) : ctx->cols;
+    for (uint32_t c = c0; c < c1; ++c) {
+        int32_t a_old = (int32_t)ctx->a_vec_ro[c];
+        double dot_c = 0.0;
+        uint32_t cnt_c = 0u;
+        for (uint32_t r = 0u; r < ctx->rows; ++r) {
+            int32_t bv = (int32_t)ctx->b_try_ro[r];
+            size_t idx = (size_t)r * (size_t)ctx->cols + (size_t)c;
+            if (bv == 0 || !scar_op_nz_is_active(ctx->nz_mask_opt, ctx->x_fit, idx)) continue;
+            double rw = (double)ctx->r_cur[idx] + ctx->gj_old * (double)((int32_t)ctx->b_vec_ro[r] * a_old);
+            dot_c += rw * (double)bv;
+            ++cnt_c;
+        }
+        double th = 0.5 * ctx->gj_old * (double)cnt_c;
+        ctx->a_try_mut[c] = (cnt_c > 0u && dot_c > th) ? 1 : ((cnt_c > 0u && dot_c < -th) ? -1 : 0);
+    }
+}
+
+static void scar_op_als_commit_rows_worker(size_t r_sz, size_t total, void* user_ctx) {
+    (void)total;
+    ScarOpExtractMtCtx* ctx = (ScarOpExtractMtCtx*)user_ctx;
+    int32_t b_old = (int32_t)ctx->b_vec_ro[r_sz];
+    int32_t b_new = (int32_t)ctx->b_try_ro[r_sz];
+    if (b_old == 0 && b_new == 0) return;
+    uint32_t cols = ctx->cols;
+    size_t roff = r_sz * (size_t)cols;
+    for (uint32_t c = 0u; c < cols; ++c) {
+        if (!scar_op_nz_is_active(ctx->nz_mask_opt, ctx->x_fit, roff + (size_t)c)) continue;
+        int32_t p_old = b_old * (int32_t)ctx->a_vec_ro[c];
+        int32_t p_new = b_new * (int32_t)ctx->a_try_ro[c];
+        if (p_old == 0 && p_new == 0) continue;
+        ctx->r_cur_mut[roff + (size_t)c] = scar_clamp_f64_to_f32(
+            (double)ctx->r_cur_mut[roff + (size_t)c] +
+            ctx->gj_old * (double)p_old -
+            (double)ctx->gj_new * (double)p_new
+        );
+    }
+}
+
+static void scar_op_final_res_rows_worker(size_t r_sz, size_t total, void* user_ctx) {
+    (void)total;
+    ScarOpExtractMtCtx* ctx = (ScarOpExtractMtCtx*)user_ctx;
+    uint32_t r = (uint32_t)r_sz;
+    uint32_t cols = ctx->cols;
+    size_t roff = (size_t)r * (size_t)cols;
+    for (uint32_t c0 = 0u; c0 < cols; c0 += 64u) {
+        uint32_t tile = (c0 + 64u <= cols) ? 64u : (cols - c0);
+        double acc[64];
+        memset(acc, 0, (size_t)tile * sizeof(double));
+        for (uint32_t k = 0u; k < ctx->eff_rank; ++k) {
+            int32_t bv = (int32_t)ctx->b_kept[(size_t)k * (size_t)ctx->rows + (size_t)r];
+            if (bv == 0) continue;
+            double bg = (double)bv * (double)ctx->gamma_kept[k];
+            const int8_t* ak = ctx->a_kept + (size_t)k * (size_t)cols + c0;
+            for (uint32_t j = 0u; j < tile; ++j) {
+                if (ak[j] != 0) acc[j] += bg * (double)ak[j];
+            }
+        }
+        for (uint32_t j = 0u; j < tile; ++j) {
+            size_t idx = roff + (size_t)(c0 + j);
+            ctx->out_residual_mut[idx] = (scar_op_nz_is_active(ctx->nz_mask_opt, ctx->x_fit, idx) &&
+                                          scar_isfinite_f32(ctx->x_res_src[idx]))
+                ? scar_clamp_f64_to_f32((double)ctx->x_res_src[idx] - acc[j])
+                : 0.0f;
+        }
+    }
+}
+
 int scar_extract_2d_deflated_ternary_ranks_f32(
     const float* x_fit,
     const float* x_orig_for_res_opt,
@@ -1603,6 +1937,29 @@ int scar_extract_2d_deflated_ternary_ranks_f32(
 
     uint32_t eff_rank = 0u;
     double   cur_err  = base_energy;
+    const int use_mt  = (numel >= 16384u) ? 1 : 0;
+    const size_t col_stripes = ((size_t)cols + 63u) >> 6;
+    ScarOpExtractMtCtx mctx;
+    memset(&mctx, 0, sizeof(mctx));
+    mctx.r_cur            = r_cur;
+    mctx.r_cur_mut        = r_cur;
+    mctx.x_fit            = x_fit;
+    mctx.x_res_src        = x_res_src;
+    mctx.nz_mask_opt      = nz_mask_opt;
+    mctx.v_f32            = v_f32;
+    mctx.v_f32_mut        = v_f32;
+    mctx.u_vec_ro         = u_vec;
+    mctx.u_vec_mut        = u_vec;
+    mctx.a_kept           = a_kept;
+    mctx.b_kept           = b_kept;
+    mctx.gamma_kept       = gamma_kept;
+    mctx.b_try_mut        = b_try;
+    mctx.a_try_mut        = a_try;
+    mctx.b_try_ro         = b_try;
+    mctx.a_try_ro         = a_try;
+    mctx.out_residual_mut = out_residual_opt;
+    mctx.rows             = rows;
+    mctx.cols             = cols;
 
     for (uint32_t k = 0u; k < r_cap; ++k) {
         if (cur_err <= 1e-24) break;
@@ -1614,24 +1971,15 @@ int scar_extract_2d_deflated_ternary_ranks_f32(
              * for dense/infilled scientific fields (preserves fine localized modes like LIGO chirps). */
             for (uint32_t c = 0u; c < cols; ++c) v_f32[c] = (float)v_vec[c];
             for (int it = 0; it < 4; ++it) {
+                scar_parallel_chunks_run((size_t)rows, use_mt ? 32u : SIZE_MAX, scar_op_dot_rows_worker, &mctx);
                 double u_n2 = 0.0;
-                for (uint32_t r = 0u; r < rows; ++r) {
-                    float d = scar_simd_dot_f32(r_cur + (size_t)r * (size_t)cols, v_f32, (int)cols);
-                    double acc = scar_isfinite_f32(d) ? (double)d : 0.0;
-                    u_vec[r] = acc;
-                    u_n2 += acc * acc;
-                }
+                for (uint32_t r = 0u; r < rows; ++r) u_n2 += u_vec[r] * u_vec[r];
                 double inv_un = scar_safe_inv_sqrt_f64(u_n2, 1e-24, 1);
                 if (inv_un == 0.0) { valid_sv = 0; break; }
                 for (uint32_t r = 0u; r < rows; ++r) u_vec[r] *= inv_un;
 
-                memset(v_f32, 0, (size_t)cols * sizeof(float));
-                for (uint32_t r = 0u; r < rows; ++r) {
-                    float ur = (float)u_vec[r];
-                    if (ur != 0.0f) {
-                        scar_simd_axpy_f32(ur, r_cur + (size_t)r * (size_t)cols, v_f32, (int)cols);
-                    }
-                }
+                mctx.use_i8_weights = 0;
+                scar_parallel_chunks_run(col_stripes, use_mt ? 4u : SIZE_MAX, scar_op_axpy_cols_worker, &mctx);
                 double v_n2 = 0.0;
                 for (uint32_t c = 0u; c < cols; ++c) {
                     double vc = scar_isfinite_f32(v_f32[c]) ? (double)v_f32[c] : 0.0;
@@ -1651,17 +1999,11 @@ int scar_extract_2d_deflated_ternary_ranks_f32(
             if (!scar_quantize_vec_ternary_16step_f64(v_vec, cols, a_best, &nnz_a)) break;
             for (int sw = 0; sw < 2; ++sw) {
                 for (uint32_t c = 0u; c < cols; ++c) v_f32[c] = (float)a_best[c];
-                for (uint32_t r = 0u; r < rows; ++r) {
-                    float d = scar_simd_dot_f32(r_cur + (size_t)r * (size_t)cols, v_f32, (int)cols);
-                    u_vec[r] = scar_isfinite_f32(d) ? (double)d : 0.0;
-                }
+                scar_parallel_chunks_run((size_t)rows, use_mt ? 32u : SIZE_MAX, scar_op_dot_rows_worker, &mctx);
                 if (!scar_quantize_vec_ternary_16step_f64(u_vec, rows, b_best, &nnz_b)) { nnz_b = 0u; break; }
-                memset(v_f32, 0, (size_t)cols * sizeof(float));
-                for (uint32_t r = 0u; r < rows; ++r) {
-                    if (b_best[r] != 0) {
-                        scar_simd_axpy_f32((float)b_best[r], r_cur + (size_t)r * (size_t)cols, v_f32, (int)cols);
-                    }
-                }
+                mctx.use_i8_weights = 1;
+                mctx.b_vec_ro = b_best;
+                scar_parallel_chunks_run(col_stripes, use_mt ? 4u : SIZE_MAX, scar_op_axpy_cols_worker, &mctx);
                 for (uint32_t c = 0u; c < cols; ++c) v_vec[c] = scar_isfinite_f32(v_f32[c]) ? (double)v_f32[c] : 0.0;
                 if (!scar_quantize_vec_ternary_16step_f64(v_vec, cols, a_best, &nnz_a)) { nnz_a = 0u; break; }
             }
@@ -1691,11 +2033,9 @@ int scar_extract_2d_deflated_ternary_ranks_f32(
             ++eff_rank;
             cur_err = (cur_err > gain_k) ? (cur_err - gain_k) : 0.0;
 
-            for (uint32_t r = 0u; r < rows; ++r) {
-                if (b_best[r] != 0) {
-                    scar_simd_axpy_f32(-(float)b_best[r] * g_k, v_f32, r_cur + (size_t)r * (size_t)cols, (int)cols);
-                }
-            }
+            mctx.b_vec_ro = b_best;
+            mctx.g_k      = g_k;
+            scar_parallel_chunks_run((size_t)rows, use_mt ? 32u : SIZE_MAX, scar_op_deflate_rows_worker, &mctx);
             continue;
         }
 
@@ -1808,44 +2148,21 @@ int scar_extract_2d_deflated_ternary_ranks_f32(
                 if (!(gamma_kept[j] > 1e-7f)) continue;
 
                 /* Update b_try given (aj, gj_old) against R_without_j = r_cur + gj_old * bj * aj^T */
+                mctx.a_vec_ro = aj;
+                mctx.b_vec_ro = bj;
+                mctx.gj_old   = gj_old;
+                scar_parallel_chunks_run((size_t)rows, use_mt ? 32u : SIZE_MAX, scar_op_als_b_rows_worker, &mctx);
                 size_t nnz_b = 0u;
                 for (uint32_t r = 0u; r < rows; ++r) {
-                    size_t roff = (size_t)r * (size_t)cols;
-                    int32_t b_old = (int32_t)bj[r];
-                    double dot_r = 0.0;
-                    uint32_t cnt_r = 0u;
-                    for (uint32_t c = 0u; c < cols; ++c) {
-                        int32_t av = (int32_t)aj[c];
-                        if (av == 0 || !scar_op_nz_is_active(nz_mask_opt, x_fit, roff + (size_t)c)) continue;
-                        double rw = (double)r_cur[roff + (size_t)c] + gj_old * (double)(b_old * av);
-                        dot_r += rw * (double)av;
-                        ++cnt_r;
-                    }
-                    double th = 0.5 * gj_old * (double)cnt_r;
-                    int8_t nbv = (cnt_r > 0u && dot_r > th) ? 1 : ((cnt_r > 0u && dot_r < -th) ? -1 : 0);
-                    b_try[r] = nbv;
-                    if (nbv != 0) ++nnz_b;
+                    if (b_try[r] != 0) ++nnz_b;
                 }
                 if (nnz_b == 0u) continue;
 
                 /* Update a_try given (b_try, gj_old) against R_without_j */
+                scar_parallel_chunks_run(col_stripes, use_mt ? 4u : SIZE_MAX, scar_op_als_a_cols_worker, &mctx);
                 size_t nnz_a = 0u;
                 for (uint32_t c = 0u; c < cols; ++c) {
-                    int32_t a_old = (int32_t)aj[c];
-                    double dot_c = 0.0;
-                    uint32_t cnt_c = 0u;
-                    for (uint32_t r = 0u; r < rows; ++r) {
-                        int32_t bv = (int32_t)b_try[r];
-                        size_t idx = (size_t)r * (size_t)cols + (size_t)c;
-                        if (bv == 0 || !scar_op_nz_is_active(nz_mask_opt, x_fit, idx)) continue;
-                        double rw = (double)r_cur[idx] + gj_old * (double)((int32_t)bj[r] * a_old);
-                        dot_c += rw * (double)bv;
-                        ++cnt_c;
-                    }
-                    double th = 0.5 * gj_old * (double)cnt_c;
-                    int8_t nav = (cnt_c > 0u && dot_c > th) ? 1 : ((cnt_c > 0u && dot_c < -th) ? -1 : 0);
-                    a_try[c] = nav;
-                    if (nav != 0) ++nnz_a;
+                    if (a_try[c] != 0) ++nnz_a;
                 }
                 if (nnz_a == 0u) continue;
 
@@ -1888,23 +2205,8 @@ int scar_extract_2d_deflated_ternary_ranks_f32(
                     }
                 }
                 if (new_local < old_local) {
-                    for (uint32_t r = 0u; r < rows; ++r) {
-                        int32_t b_old = (int32_t)bj[r];
-                        int32_t b_new = (int32_t)b_try[r];
-                        if (b_old == 0 && b_new == 0) continue;
-                        size_t roff = (size_t)r * (size_t)cols;
-                        for (uint32_t c = 0u; c < cols; ++c) {
-                            if (!scar_op_nz_is_active(nz_mask_opt, x_fit, roff + (size_t)c)) continue;
-                            int32_t p_old = b_old * (int32_t)aj[c];
-                            int32_t p_new = b_new * (int32_t)a_try[c];
-                            if (p_old == 0 && p_new == 0) continue;
-                            r_cur[roff + (size_t)c] = scar_clamp_f64_to_f32(
-                                (double)r_cur[roff + (size_t)c] +
-                                gj_old * (double)p_old -
-                                (double)gj_new * (double)p_new
-                            );
-                        }
-                    }
+                    mctx.gj_new = gj_new;
+                    scar_parallel_chunks_run((size_t)rows, use_mt ? 32u : SIZE_MAX, scar_op_als_commit_rows_worker, &mctx);
                     memcpy(aj, a_try, (size_t)cols);
                     memcpy(bj, b_try, (size_t)rows);
                     gamma_kept[j] = gj_new;
@@ -1959,25 +2261,8 @@ int scar_extract_2d_deflated_ternary_ranks_f32(
         scar_pack_2d_ta_tb_2bit_from_signs(a_kept, b_kept, rows, cols, eff_rank, out_ta_2bit, out_tb_2bit);
         if (out_residual_opt != NULL) {
             /* Recompute exact residual from x_res_src and final compacted/sorted factors (zero drift) */
-            for (uint32_t r = 0u; r < rows; ++r) {
-                for (uint32_t c = 0u; c < cols; ++c) v_vec[c] = 0.0;
-                for (uint32_t k = 0u; k < eff_rank; ++k) {
-                    int32_t bv = (int32_t)b_kept[(size_t)k * (size_t)rows + (size_t)r];
-                    if (bv == 0) continue;
-                    double bg = (double)bv * (double)gamma_kept[k];
-                    const int8_t* ak = a_kept + (size_t)k * (size_t)cols;
-                    for (uint32_t c = 0u; c < cols; ++c) {
-                        if (ak[c] != 0) v_vec[c] += bg * (double)ak[c];
-                    }
-                }
-                size_t roff = (size_t)r * (size_t)cols;
-                for (uint32_t c = 0u; c < cols; ++c) {
-                    size_t idx = roff + (size_t)c;
-                    out_residual_opt[idx] = (scar_op_nz_is_active(nz_mask_opt, x_fit, idx) && scar_isfinite_f32(x_res_src[idx]))
-                        ? scar_clamp_f64_to_f32((double)x_res_src[idx] - v_vec[c])
-                        : 0.0f;
-                }
-            }
+            mctx.eff_rank = eff_rank;
+            scar_parallel_chunks_run((size_t)rows, use_mt ? 32u : SIZE_MAX, scar_op_final_res_rows_worker, &mctx);
         }
     } else if (out_residual_opt != NULL) {
         for (size_t idx = 0u; idx < numel; ++idx) {

@@ -195,6 +195,116 @@ static size_t scar_nd_write_raw_bypass(
     return total;
 }
 
+typedef struct {
+    const float*    work_3d;
+    const uint64_t* zfiber;
+    double*         gram;
+    uint32_t        d0;
+    uint32_t        m_spatial;
+    uint64_t        step_m;
+    size_t          zero_fiber_cnt;
+    float           gs1;
+    float           gs2;
+} ScarNdGramCtx;
+
+static void scar_nd_gram_upper_row_worker(size_t i_sz, size_t total, void* user_ctx) {
+    (void)total;
+    ScarNdGramCtx* ctx = (ScarNdGramCtx*)user_ctx;
+    uint32_t i = (uint32_t)i_sz;
+    uint32_t d0 = ctx->d0;
+    uint32_t ms = ctx->m_spatial;
+    const float* ri = ctx->work_3d + (size_t)i * (size_t)ms;
+    double* gi = ctx->gram + (size_t)i * (size_t)d0;
+    for (uint32_t j = i; j < d0; ++j) {
+        const float* rj = ctx->work_3d + (size_t)j * (size_t)ms;
+        double acc = 0.0;
+        for (uint64_t m64 = 0ULL; m64 < (uint64_t)ms; m64 += ctx->step_m) {
+            uint32_t m = (uint32_t)m64;
+            if (ctx->zero_fiber_cnt > 0u && (((ctx->zfiber[m >> 6] >> (m & 63u)) & 1ULL) != 0ULL)) continue;
+            acc += (double)((ri[m] * ctx->gs1) * ctx->gs2) * (double)((rj[m] * ctx->gs1) * ctx->gs2);
+        }
+        gi[j] = acc;
+    }
+}
+
+typedef struct {
+    const float*    work_3d;
+    const float*    u_spec;
+    float*          emap;
+    uint32_t        d0;
+    uint32_t        k_spec;
+    uint32_t        m_spatial;
+    size_t          m_tiles;
+} ScarNdProjCtx;
+
+static void scar_nd_proj_tile_worker(size_t chunk_idx, size_t total, void* user_ctx) {
+    (void)total;
+    ScarNdProjCtx* ctx = (ScarNdProjCtx*)user_ctx;
+    uint32_t k = (uint32_t)(chunk_idx / ctx->m_tiles);
+    size_t tile = chunk_idx - (size_t)k * ctx->m_tiles;
+    uint32_t m0 = (uint32_t)(tile << 10);
+    if (k >= ctx->k_spec || m0 >= ctx->m_spatial) return;
+    uint32_t m1 = (m0 + 1024u <= ctx->m_spatial) ? (m0 + 1024u) : ctx->m_spatial;
+    float* ek = ctx->emap + (size_t)k * (size_t)ctx->m_spatial;
+    for (uint32_t m = m0; m < m1; ++m) {
+        double acc = 0.0;
+        for (uint32_t t = 0u; t < ctx->d0; ++t) {
+            float utk = ctx->u_spec[(size_t)t * (size_t)ctx->k_spec + k];
+            if (utk != 0.0f) {
+                acc += (double)utk * (double)ctx->work_3d[(size_t)t * (size_t)ctx->m_spatial + m];
+            }
+        }
+        ek[m] = scar_clamp_f64_to_f32(acc);
+    }
+}
+
+typedef struct {
+    const float*    u_spec_f32;  /* Non-NULL for encode synth; NULL for decode synth (uses uspec_bytes) */
+    const uint8_t*  uspec_bytes; /* Non-NULL for decode synth (alignment-safe) */
+    const float*    emap;
+    const uint64_t* zfiber_u64;  /* Non-NULL for encode synth when zero_fiber_cnt > 0 */
+    const uint8_t*  zfiber_bytes;/* Non-NULL for decode synth when ZERO_FIBER flag set */
+    float*          dst_3d;
+    uint32_t        k_spec;
+    size_t          m_spatial;
+} ScarNdSynthSliceCtx;
+
+static void scar_nd_synth_slice_worker(size_t t_sz, size_t total, void* user_ctx) {
+    (void)total;
+    ScarNdSynthSliceCtx* ctx = (ScarNdSynthSliceCtx*)user_ctx;
+    uint32_t t = (uint32_t)t_sz;
+    uint32_t k_spec = ctx->k_spec;
+    size_t ms = ctx->m_spatial;
+    float* out_sl = ctx->dst_3d + (size_t)t * ms;
+    for (size_t m0 = 0u; m0 < ms; m0 += 64u) {
+        size_t tile = (ms - m0 < 64u) ? (ms - m0) : 64u;
+        double acc[64];
+        memset(acc, 0, tile * sizeof(double));
+        for (uint32_t k = 0u; k < k_spec; ++k) {
+            double utk = (ctx->u_spec_f32 != NULL)
+                ? (double)ctx->u_spec_f32[(size_t)t * (size_t)k_spec + k]
+                : (double)scar_ld_f32(ctx->uspec_bytes + ((size_t)t * (size_t)k_spec + k) * 4u);
+            if (utk == 0.0) continue;
+            const float* ek = ctx->emap + (size_t)k * ms + m0;
+            for (size_t j = 0u; j < tile; ++j) {
+                acc[j] += utk * (double)ek[j];
+            }
+        }
+        if (ctx->zfiber_u64 != NULL || ctx->zfiber_bytes != NULL) {
+            uint64_t zw = (ctx->zfiber_u64 != NULL)
+                ? ctx->zfiber_u64[m0 >> 6]
+                : scar_ld_u64(ctx->zfiber_bytes + (m0 >> 6) * 8u);
+            for (size_t j = 0u; j < tile; ++j) {
+                out_sl[m0 + j] = (((zw >> j) & 1ULL) != 0ULL) ? 0.0f : scar_clamp_f64_to_f32(acc[j]);
+            }
+        } else {
+            for (size_t j = 0u; j < tile; ++j) {
+                out_sl[m0 + j] = scar_clamp_f64_to_f32(acc[j]);
+            }
+        }
+    }
+}
+
 size_t scar_nd_encode_to_buf(
     const float* src,
     const uint64_t* shape,
@@ -377,18 +487,20 @@ size_t scar_nd_encode_to_buf(
 
     if (!gzero) {
         uint64_t step_m = (m_spatial > 16384u) ? ((uint64_t)m_spatial / 16384ULL) : 1ULL;
+        ScarNdGramCtx gctx;
+        gctx.work_3d        = work_3d;
+        gctx.zfiber         = zfiber;
+        gctx.gram           = gram;
+        gctx.d0             = d0;
+        gctx.m_spatial      = m_spatial;
+        gctx.step_m         = step_m;
+        gctx.zero_fiber_cnt = zero_fiber_cnt;
+        gctx.gs1            = gs1;
+        gctx.gs2            = gs2;
+        scar_parallel_chunks_run((size_t)d0, (d0 >= 8u && m_spatial >= 256u) ? 8u : SIZE_MAX, scar_nd_gram_upper_row_worker, &gctx);
         for (uint32_t i = 0u; i < d0; ++i) {
-            const float* ri = work_3d + (size_t)i * (size_t)m_spatial;
-            for (uint32_t j = i; j < d0; ++j) {
-                const float* rj = work_3d + (size_t)j * (size_t)m_spatial;
-                double acc = 0.0;
-                for (uint64_t m64 = 0ULL; m64 < (uint64_t)m_spatial; m64 += step_m) {
-                    uint32_t m = (uint32_t)m64;
-                    if (zero_fiber_cnt > 0u && (((zfiber[m >> 6] >> (m & 63u)) & 1ULL) != 0ULL)) continue;
-                    acc += (double)((ri[m] * gs1) * gs2) * (double)((rj[m] * gs1) * gs2);
-                }
-                gram[(size_t)i * (size_t)d0 + j] = acc;
-                gram[(size_t)j * (size_t)d0 + i] = acc;
+            for (uint32_t j = i + 1u; j < d0; ++j) {
+                gram[(size_t)j * (size_t)d0 + i] = gram[(size_t)i * (size_t)d0 + j];
             }
         }
         scar_sym_jacobi_eig_f64(d0, gram, s_svd, u_svd);
@@ -403,19 +515,17 @@ size_t scar_nd_encode_to_buf(
         for (uint32_t k = 0u; k < k_spec; ++k) u_spec[(size_t)k * (size_t)k_spec + k] = 1.0f;
     }
 
-    for (uint32_t k = 0u; k < k_spec; ++k) {
-        float* ek = emap + (size_t)k * (size_t)m_spatial;
-        for (uint32_t m = 0u; m < m_spatial; ++m) {
-            double acc = 0.0;
-            for (uint32_t t = 0u; t < d0; ++t) {
-                float utk = u_spec[(size_t)t * (size_t)k_spec + k];
-                if (utk != 0.0f) {
-                    acc += (double)utk * (double)work_3d[(size_t)t * (size_t)m_spatial + m];
-                }
-            }
-            ek[m] = scar_clamp_f64_to_f32(acc);
-        }
-    }
+    size_t proj_m_tiles = ((size_t)m_spatial + 1023u) >> 10;
+    size_t proj_chunks  = (size_t)k_spec * proj_m_tiles;
+    ScarNdProjCtx pctx;
+    pctx.work_3d   = work_3d;
+    pctx.u_spec    = u_spec;
+    pctx.emap      = emap;
+    pctx.d0        = d0;
+    pctx.k_spec    = k_spec;
+    pctx.m_spatial = m_spatial;
+    pctx.m_tiles   = proj_m_tiles;
+    scar_parallel_chunks_run(proj_chunks, (total_numel >= 16384u && proj_chunks >= 4u) ? 4u : SIZE_MAX, scar_nd_proj_tile_worker, &pctx);
 
     size_t sc2d_len = scar_sci2d_encode_to_buf(emap, (uint32_t)emap_rows, d2_flat, &sp_cfg, arena, sc2d_blob, sc2d_cap);
     if (sc2d_len == 0u) goto cleanup;
@@ -428,17 +538,22 @@ size_t scar_nd_encode_to_buf(
     if (max_3d_sp > 0u) {
         sp_cands = (ScarNdSpikeCand*)scar_arena_alloc64(arena, (size_t)max_3d_sp * sizeof(ScarNdSpikeCand));
         if (!sp_cands) goto cleanup;
+        /* Parallel 3D spectral synthesis into dead work_3d slab (0 extra arena bytes, 0-ULP bit-exact!) */
+        ScarNdSynthSliceCtx sctx;
+        sctx.u_spec_f32   = u_spec;
+        sctx.uspec_bytes  = NULL;
+        sctx.emap         = emap_rec;
+        sctx.zfiber_u64   = (zero_fiber_cnt > 0u) ? zfiber : NULL;
+        sctx.zfiber_bytes = NULL;
+        sctx.dst_3d       = work_3d;
+        sctx.k_spec       = k_spec;
+        sctx.m_spatial    = (size_t)m_spatial;
+        scar_parallel_chunks_run((size_t)d0, (total_numel >= 16384u && d0 >= 4u) ? 4u : SIZE_MAX, scar_nd_synth_slice_worker, &sctx);
         for (uint32_t t = 0u; t < d0; ++t) {
             const float* orig_sl = src + (size_t)t * (size_t)m_spatial;
+            const float* rec_sl  = work_3d + (size_t)t * (size_t)m_spatial;
             for (uint32_t m = 0u; m < m_spatial; ++m) {
-                float rec_v = 0.0f;
-                if (zero_fiber_cnt == 0u || (((zfiber[m >> 6] >> (m & 63u)) & 1ULL) == 0ULL)) {
-                    double acc = 0.0;
-                    for (uint32_t k = 0u; k < k_spec; ++k) {
-                        acc += (double)u_spec[(size_t)t * (size_t)k_spec + k] * (double)emap_rec[(size_t)k * (size_t)m_spatial + m];
-                    }
-                    rec_v = scar_clamp_f64_to_f32(acc);
-                }
+                float rec_v = rec_sl[m];
                 uint32_t orig_bits = scar_ld_u32(&orig_sl[m]);
                 int orig_is_finite = ((orig_bits & 0x7F800000u) != 0x7F800000u);
                 float ov = orig_is_finite ? orig_sl[m] : 0.0f;
@@ -801,37 +916,18 @@ size_t scar_nd_decode_from_buf(
         return 0u;
     }
 
-    uint32_t k_spec = view.hdr.k_spec;
-    const uint8_t* uspec_p = view.base_ptr + view.hdr.u_spec_offset;
-    const uint8_t* zfiber_p = ((view.hdr.flags & SCAR_ND_FLAG_ZERO_FIBER) != 0u)
-                                  ? (view.base_ptr + view.hdr.zfiber_offset)
-                                  : NULL;
-    for (uint32_t t = 0u; t < view.d0; ++t) {
-        float* out_sl = dst + (size_t)t * m_spatial;
-        for (size_t m0 = 0u; m0 < m_spatial; m0 += 64u) {
-            size_t tile = (m_spatial - m0 < 64u) ? (m_spatial - m0) : 64u;
-            double acc[64];
-            memset(acc, 0, tile * sizeof(double));
-            for (uint32_t k = 0u; k < k_spec; ++k) {
-                double utk = (double)scar_ld_f32(uspec_p + ((size_t)t * (size_t)k_spec + k) * 4u);
-                if (utk == 0.0) continue;
-                const float* ek = emap + (size_t)k * m_spatial + m0;
-                for (size_t j = 0u; j < tile; ++j) {
-                    acc[j] += utk * (double)ek[j];
-                }
-            }
-            if (zfiber_p != NULL) {
-                uint64_t zw = scar_ld_u64(zfiber_p + (m0 >> 6) * 8u);
-                for (size_t j = 0u; j < tile; ++j) {
-                    out_sl[m0 + j] = (((zw >> j) & 1ULL) != 0ULL) ? 0.0f : scar_clamp_f64_to_f32(acc[j]);
-                }
-            } else {
-                for (size_t j = 0u; j < tile; ++j) {
-                    out_sl[m0 + j] = scar_clamp_f64_to_f32(acc[j]);
-                }
-            }
-        }
-    }
+    ScarNdSynthSliceCtx sctx;
+    sctx.u_spec_f32   = NULL;
+    sctx.uspec_bytes  = view.base_ptr + view.hdr.u_spec_offset;
+    sctx.emap         = emap;
+    sctx.zfiber_u64   = NULL;
+    sctx.zfiber_bytes = ((view.hdr.flags & SCAR_ND_FLAG_ZERO_FIBER) != 0u)
+                            ? (view.base_ptr + view.hdr.zfiber_offset)
+                            : NULL;
+    sctx.dst_3d       = dst;
+    sctx.k_spec       = view.hdr.k_spec;
+    sctx.m_spatial    = m_spatial;
+    scar_parallel_chunks_run((size_t)view.d0, (total >= 16384u && view.d0 >= 4u) ? 4u : SIZE_MAX, scar_nd_synth_slice_worker, &sctx);
     if (view.hdr.num_3d_spikes > 0u) {
         const uint8_t* sp_p = view.base_ptr + view.hdr.spikes3d_offset;
         for (uint32_t i = 0u; i < view.hdr.num_3d_spikes; ++i) {
@@ -1060,22 +1156,28 @@ static inline uint64_t scar_f64_to_u64_modular_pred(double x, ScarZarrDtype dt) 
     switch (dt) {
         case SCAR_ZARR_DTYPE_BOOL: return (r >= 0.5) ? 1ULL : 0ULL;
         case SCAR_ZARR_DTYPE_I8:
-            if (r < -128.0) r = -128.0; if (r > 127.0) r = 127.0;
+            if (r < -128.0) r = -128.0;
+            if (r > 127.0) r = 127.0;
             return (uint64_t)(int64_t)r;
         case SCAR_ZARR_DTYPE_U8:
-            if (r < 0.0) r = 0.0; if (r > 255.0) r = 255.0;
+            if (r < 0.0) r = 0.0;
+            if (r > 255.0) r = 255.0;
             return (uint64_t)r;
         case SCAR_ZARR_DTYPE_I16:
-            if (r < -32768.0) r = -32768.0; if (r > 32767.0) r = 32767.0;
+            if (r < -32768.0) r = -32768.0;
+            if (r > 32767.0) r = 32767.0;
             return (uint64_t)(int64_t)r;
         case SCAR_ZARR_DTYPE_U16:
-            if (r < 0.0) r = 0.0; if (r > 65535.0) r = 65535.0;
+            if (r < 0.0) r = 0.0;
+            if (r > 65535.0) r = 65535.0;
             return (uint64_t)r;
         case SCAR_ZARR_DTYPE_I32:
-            if (r < -2147483648.0) r = -2147483648.0; if (r > 2147483647.0) r = 2147483647.0;
+            if (r < -2147483648.0) r = -2147483648.0;
+            if (r > 2147483647.0) r = 2147483647.0;
             return (uint64_t)(int64_t)r;
         case SCAR_ZARR_DTYPE_U32:
-            if (r < 0.0) r = 0.0; if (r > 4294967295.0) r = 4294967295.0;
+            if (r < 0.0) r = 0.0;
+            if (r > 4294967295.0) r = 4294967295.0;
             return (uint64_t)r;
         case SCAR_ZARR_DTYPE_I64:
             if (r <= -9223372036854775808.0) return (uint64_t)INT64_MIN;
@@ -1421,12 +1523,13 @@ size_t scar_zarr3_nd_encode_strided(
         uint32_t cols = (uint32_t)(f_count / (size_t)rows);
         pay_len = scar_sci2d_encode_to_buf(f32_buf, rows, cols, &core_cfg, arena, dst + pay_off, dst_cap - pay_off);
     }
-    if (pay_len == 0u || pay_len > (size_t)UINT32_MAX || pay_len > SIZE_MAX - 63u) {
+    size_t pay_aligned = 0u;
+    if (pay_len == 0u || pay_len > (size_t)UINT32_MAX ||
+        scar_checked_align_pow2_sz(pay_len, 64u, &pay_aligned) != 0) {
         encoded_len = scar_zarr3_write_raw_chunk(src_view, numel, dst, dst_cap);
         goto cleanup;
     }
 
-    size_t pay_aligned = SCAR_ALIGN64(pay_len);
     if (pay_aligned > dst_cap - pay_off) {
         encoded_len = scar_zarr3_write_raw_chunk(src_view, numel, dst, dst_cap);
         goto cleanup;
@@ -1674,11 +1777,12 @@ size_t scar_zarr3_nd_encode_strided(
         }
     }
 
-    if (patch_len > (size_t)UINT32_MAX || patch_len > SIZE_MAX - 63u) {
+    size_t patch_aligned = 0u;
+    if (patch_len > (size_t)UINT32_MAX ||
+        scar_checked_align_pow2_sz(patch_len, 64u, &patch_aligned) != 0) {
         encoded_len = scar_zarr3_write_raw_chunk(src_view, numel, dst, dst_cap);
         goto cleanup;
     }
-    size_t patch_aligned = SCAR_ALIGN64(patch_len);
     size_t raw_chunk_total = pay_off + SCAR_ALIGN64(raw_bytes);
 
     /* C3/BUG-04 fix: Check anti-bloat AND dst_cap BEFORE copying patches or zeroing gaps! */
@@ -1800,8 +1904,8 @@ int scar_zarr3_nd_verify_v2_bytes(
             (uint64_t)hdr.payload_len != hdr.raw_bytes) {
             return -1;
         }
-        if ((size_t)hdr.payload_len > SIZE_MAX - 63u) return -1;
-        size_t raw_aligned = SCAR_ALIGN64((size_t)hdr.payload_len);
+        size_t raw_aligned = 0u;
+        if (scar_checked_align_pow2_sz((size_t)hdr.payload_len, 64u, &raw_aligned) != 0) return -1;
         if (raw_aligned > src_len - pay_off || pay_off + raw_aligned != src_len) return -1;
         if (out_hdr != NULL) *out_hdr = hdr;
         return 0;
@@ -1820,13 +1924,13 @@ int scar_zarr3_nd_verify_v2_bytes(
     if (hdr.patch_len == 0u && hdr.patch_crc32 != 0u) return -1;
     if (has_nd_tucker && (hdr.ndim < 3u || is_complex)) return -1;
 
-    if ((size_t)hdr.payload_len > SIZE_MAX - 63u) return -1;
-    size_t pay_aligned = SCAR_ALIGN64((size_t)hdr.payload_len);
+    size_t pay_aligned = 0u;
+    if (scar_checked_align_pow2_sz((size_t)hdr.payload_len, 64u, &pay_aligned) != 0) return -1;
     if (pay_aligned > src_len - pay_off) return -1;
     size_t patch_off = pay_off + pay_aligned;
     if ((size_t)hdr.patch_len > src_len - patch_off) return -1;
-    if ((size_t)hdr.patch_len > SIZE_MAX - 63u) return -1;
-    size_t patch_aligned = SCAR_ALIGN64((size_t)hdr.patch_len);
+    size_t patch_aligned = 0u;
+    if (scar_checked_align_pow2_sz((size_t)hdr.patch_len, 64u, &patch_aligned) != 0) return -1;
     if (patch_aligned > src_len - patch_off || patch_off + patch_aligned != src_len) return -1;
 
     uint64_t f_count64 = is_complex ? (hdr.numel * 2ULL) : hdr.numel;
@@ -1913,8 +2017,14 @@ int scar_zarr3_nd_decode_strided(
             size_t dec = scar_zarr3_decode_f32_v1_internal(src, src_len, (float*)dst_view->data, (size_t)dst_numel);
             return (dec == (size_t)dst_numel) ? 0 : -1;
         }
-        if (dst_numel > (uint64_t)((SIZE_MAX - 63u) / sizeof(float))) return -1;
-        size_t need_v1 = SCAR_ALIGN64((size_t)dst_numel * sizeof(float));
+#if SIZE_MAX < UINT64_MAX
+        if (dst_numel > (uint64_t)SIZE_MAX) return -1;
+#endif
+        size_t need_v1_raw = 0u, need_v1 = 0u;
+        if (scar_checked_mul_sz((size_t)dst_numel, sizeof(float), &need_v1_raw) != 0 ||
+            scar_checked_align_pow2_sz(need_v1_raw, 64u, &need_v1) != 0) {
+            return -1;
+        }
         ScarScratchArena local_v1;
         ScarScratchArena* a_v1 = arena_opt;
         size_t mark_v1 = 0u;

@@ -22,6 +22,9 @@
  *   Gate T17: Stage M7-2 Hardening (CHG-01 FP64 adaptive-axis Ruiz & multi-decade SZR6 F64,
  *             CHG-02 single-source block64 quantizer 1e+22/1e-34, CHG-05 post-butterfly bscale=1.5e38f,
  *             CHG-03 unaligned buf+1 views, TRAP-02 SZR6 v1<->v2 cross-delegation, Metal Oblique Projector)
+ *   Gate T18: Round M5.6 Scientific Codec & Physics Lab Acceleration (re-entrant MT pool + 0-ULP 1T==MT
+ *             determinism across SC2DSCAR v2/v3, SCARNDv1, .scar v6 & ObliqueProj; 8-wide SoA D4 VQ4
+ *             exactness/tie-breaking/1e38f guard; Metal Zero-Copy full decode, batch quantize & tiled-32 proj)
  */
 
 #include "scar_test_common.h"
@@ -5123,6 +5126,817 @@ static int test_t17_m72_hardening(void) {
     return 0;
 }
 
+typedef struct {
+    uint64_t* slot_sums;
+} T18InnerCtx;
+
+static void t18_inner_worker(size_t i, size_t total, void* raw) {
+    (void)total;
+    T18InnerCtx* c = (T18InnerCtx*)raw;
+    c->slot_sums[i] = (uint64_t)(i + 1u);
+}
+
+typedef struct {
+    uint64_t* outer_sums;
+} T18OuterCtx;
+
+static void t18_outer_worker(size_t o, size_t total, void* raw) {
+    (void)total;
+    T18OuterCtx* oc = (T18OuterCtx*)raw;
+    uint64_t local[64];
+    T18InnerCtx ic;
+    ic.slot_sums = local;
+    /* Nested call inside parallel worker MUST serialize cleanly via __thread guard (zero deadlock!) */
+    scar_parallel_chunks_run(64u, 4u, t18_inner_worker, &ic);
+    uint64_t s = 0ULL;
+    for (size_t k = 0u; k < 64u; ++k) s += local[k];
+    oc->outer_sums[o] = s + (uint64_t)o;
+}
+
+static uint8_t t18_d4_oracle_f64(const float v[4], const float lut[256][4]) {
+    double v0 = (double)scar_sanitize_f32(v[0]);
+    double v1 = (double)scar_sanitize_f32(v[1]);
+    double v2 = (double)scar_sanitize_f32(v[2]);
+    double v3 = (double)scar_sanitize_f32(v[3]);
+    uint8_t best_idx = 0u;
+    double best_score = 0.0; /* Code 0 is exact 0x00 Vacuum (0,0,0,0) */
+    for (int i = 1; i < 256; ++i) {
+        double u0 = (double)lut[i][0];
+        double u1 = (double)lut[i][1];
+        double u2 = (double)lut[i][2];
+        double u3 = (double)lut[i][3];
+        double score = (v0 * u0 + v1 * u1 + v2 * u2 + v3 * u3)
+                     - 0.5 * (u0 * u0 + u1 * u1 + u2 * u2 + u3 * u3);
+        if (score > best_score) {
+            best_score = score;
+            best_idx = (uint8_t)i;
+        }
+    }
+    return best_idx;
+}
+
+static void t18_fill_signed_axes_d4_lut(float lut[256][4], float scale) {
+    memset(lut, 0, 256u * 4u * sizeof(float));
+    for (int d = 0; d < 4; ++d) {
+        lut[1 + 2 * d][d]     =  scale;
+        lut[1 + 2 * d + 1][d] = -scale;
+    }
+}
+
+static void t18_fill_wave64(float out[64], float scale) {
+    for (int j = 0; j < 64; ++j) {
+        out[j] = scale * (sinf(0.31f * (float)j) + 0.5f * cosf(0.19f * (float)j));
+    }
+}
+
+static void t18_fill_extreme_d4_lut(float ext_lut[256][4]) {
+    /* All 8 signed unit axes so every tetrad coordinate has normal coverage alongside extreme/toxic entries */
+    t18_fill_signed_axes_d4_lut(ext_lut, 1.0f);
+    ext_lut[9][0]   =  (float)NAN;
+    ext_lut[9][1]   =  (float)INFINITY;
+    ext_lut[9][2]   = -(float)INFINITY;
+    ext_lut[70][0]  =  1.0e38f;
+    ext_lut[200][0] = -1.0e38f;
+}
+
+/* T18: Round M5.6 Scientific Codec & Physics Lab Acceleration */
+static int test_t18_m56_acceleration(void) {
+    const uint32_t saved_override = scar_parallel_set_max_threads(0u);
+    {
+        uint32_t auto_t = scar_parallel_get_max_threads();
+        CHECK(auto_t >= 1u && auto_t <= SCAR_PARALLEL_MAX_WORKERS,
+              "T18(i) scar_parallel_get_max_threads auto cap in [1, SCAR_PARALLEL_MAX_WORKERS]");
+        (void)scar_parallel_set_max_threads(1u);
+        CHECK(scar_parallel_get_max_threads() == 1u,
+              "T18(i) scar_parallel_get_max_threads honors programmatic override 1");
+        (void)scar_parallel_set_max_threads(0u);
+    }
+
+    /* T18(i): Nested parallel re-entrancy + 0-ULP 1T == MT determinism across all parallelized C99 paths */
+    {
+        uint64_t outer_sums[128];
+        memset(outer_sums, 0, sizeof(outer_sums));
+        T18OuterCtx oc;
+        oc.outer_sums = outer_sums;
+        scar_parallel_chunks_run(128u, 4u, t18_outer_worker, &oc);
+        for (size_t o = 0u; o < 128u; ++o) {
+            CHECK(outer_sums[o] == 2080ULL + (uint64_t)o,
+                  "T18(i) nested scar_parallel_chunks_run re-entrancy exact");
+        }
+
+        /* 1a. SC2DSCAR v2 [96 x 195] (E8, D4, Adaptive D4 + spikes + -0.0f + qNaN/sNaN) */
+        const uint32_t R = 96u, C = 195u;
+        const size_t N = (size_t)R * C;
+        float* mat = (float*)calloc(N, sizeof(float));
+        float* rec1 = (float*)calloc(N, sizeof(float));
+        float* recm = (float*)calloc(N, sizeof(float));
+        CHECK(mat && rec1 && recm, "T18(i) alloc 2d");
+        for (uint32_t r = 0u; r < R; ++r) {
+            float b1 = (r < 48u) ? 1.5f : -1.5f;
+            for (uint32_t c = 0u; c < C; ++c) {
+                float a1 = (c < 96u) ? 1.0f : -1.0f;
+                mat[(size_t)r * C + c] = b1 * a1 + 0.45f * sinf(0.11f * (float)r + 0.07f * (float)c);
+            }
+        }
+        /* Exact zeros, -0.0f, qNaN, sNaN, and sharp spikes */
+        for (uint32_t c = 0u; c < C; ++c) mat[c] = 0.0f; /* Row 0 -> Gate G0 */
+        mat[1u * C + 5u]  = scar_bits_to_f32(SCAR_IEEE_F32_NEG_ZERO_BITS);
+        mat[2u * C + 17u] = scar_bits_to_f32(0x7FC01234u); /* qNaN */
+        mat[3u * C + 77u] = scar_bits_to_f32(0x7F800055u); /* sNaN */
+        mat[19u * C + 131u] = 425.5f;
+        mat[71u * C + 44u]  = -388.25f;
+
+        for (int pass = 0; pass < 3; ++pass) {
+            ScarSci2DConfig cfg;
+            scar_sci2d_default_config(&cfg, (pass == 0) ? SCAR_SCI2D_CODEC_GOSSET_E8 : SCAR_SCI2D_CODEC_D4_VQ4);
+            cfg.max_scar_rank = 4u;
+            cfg.max_point_spikes = 32u;
+            cfg.biorthogonal = 1;
+            cfg.preserve_exact_zeros = 1;
+            cfg.use_adaptive_d4_lut = (pass == 2) ? 1 : 0;
+            size_t cap = scar_sci2d_max_encoded_bytes(R, C, &cfg);
+            uint8_t* b1 = (uint8_t*)scar_aligned_alloc64(cap);
+            uint8_t* bm = (uint8_t*)scar_aligned_alloc64(cap);
+            CHECK(b1 && bm, "T18(i) alloc blobs");
+            scar_parallel_set_max_threads(1u);
+            size_t l1 = scar_sci2d_encode_to_buf(mat, R, C, &cfg, NULL, b1, cap);
+            size_t d1 = scar_sci2d_decode_from_buf(b1, l1, NULL, rec1, N, NULL, NULL);
+            scar_parallel_set_max_threads(0u);
+            size_t lm = scar_sci2d_encode_to_buf(mat, R, C, &cfg, NULL, bm, cap);
+            size_t dm = scar_sci2d_decode_from_buf(bm, lm, NULL, recm, N, NULL, NULL);
+            scar_parallel_set_max_threads(saved_override);
+            CHECK(l1 > 0u && l1 == lm && d1 == N && dm == N, "T18(i) SC2DSCAR v2 1T/MT ok");
+            CHECK(memcmp(b1, bm, l1) == 0, "T18(i) SC2DSCAR v2 encode 0-ULP bit-exact 1T == MT");
+            CHECK(memcmp(rec1, recm, N * sizeof(float)) == 0, "T18(i) SC2DSCAR v2 decode 0-ULP bit-exact 1T == MT");
+            CHECK(scar_f32_to_bits(recm[1u * C + 5u]) == SCAR_IEEE_F32_NEG_ZERO_BITS,
+                  "T18(i) SC2DSCAR v2 MT preserves -0.0f");
+            CHECK(scar_isnan_f32(recm[2u * C + 17u]) && scar_isnan_f32(recm[3u * C + 77u]),
+                  "T18(i) SC2DSCAR v2 MT preserves NaNs");
+            free(b1); free(bm);
+        }
+
+        /* 1b. SCARNDv1 3D [16 x 32 x 64] 1T == MT */
+        {
+            const uint64_t sh3[3] = {16ULL, 32ULL, 64ULL};
+            const size_t n3 = 16u * 32u * 64u;
+            float* c3 = (float*)calloc(n3, sizeof(float));
+            float* r3_1 = (float*)calloc(n3, sizeof(float));
+            float* r3_m = (float*)calloc(n3, sizeof(float));
+            CHECK(c3 && r3_1 && r3_m, "T18(i) alloc 3d");
+            for (uint32_t t = 0u; t < 16u; ++t) {
+                for (uint32_t y = 4u; y < 32u; ++y) {
+                    for (uint32_t x = 0u; x < 64u; ++x) {
+                        c3[(size_t)t * 32u * 64u + (size_t)y * 64u + x] =
+                            3.0f * cosf(0.35f * (float)t) + sinf(0.19f * (float)y + 0.08f * (float)x);
+                    }
+                }
+            }
+            c3[7u * 32u * 64u + 15u * 64u + 29u] = 512.0f;
+            ScarNDConfig ncfg;
+            scar_nd_default_config(&ncfg, 3u, SCAR_SCI2D_CODEC_D4_VQ4);
+            ncfg.max_3d_spikes = 32u;
+            size_t cap3 = scar_nd_max_encoded_bytes(sh3, 3u, &ncfg);
+            uint8_t* nb1 = (uint8_t*)scar_aligned_alloc64(cap3);
+            uint8_t* nbm = (uint8_t*)scar_aligned_alloc64(cap3);
+            CHECK(nb1 && nbm, "T18(i) alloc 3d blobs");
+            scar_parallel_set_max_threads(1u);
+            size_t nl1 = scar_nd_encode_to_buf(c3, sh3, 3u, &ncfg, NULL, nb1, cap3);
+            size_t nd1 = scar_nd_decode_from_buf(nb1, nl1, NULL, r3_1, n3, NULL, NULL);
+            scar_parallel_set_max_threads(0u);
+            size_t nlm = scar_nd_encode_to_buf(c3, sh3, 3u, &ncfg, NULL, nbm, cap3);
+            size_t ndm = scar_nd_decode_from_buf(nbm, nlm, NULL, r3_m, n3, NULL, NULL);
+            scar_parallel_set_max_threads(saved_override);
+            CHECK(nl1 > 0u && nl1 == nlm && nd1 == n3 && ndm == n3, "T18(i) SCARNDv1 1T/MT ok");
+            CHECK(memcmp(nb1, nbm, nl1) == 0 && memcmp(r3_1, r3_m, n3 * sizeof(float)) == 0,
+                  "T18(i) SCARNDv1 3D 0-ULP bit-exact 1T == MT");
+            free(c3); free(r3_1); free(r3_m); free(nb1); free(nbm);
+        }
+
+        /* 1c. .scar v6 1D (4096 floats) & SC2DSCAR v3 2D ([64 x 128]) 1T == MT */
+        {
+            const size_t n1d = 4096u;
+            float* v1d = (float*)malloc(n1d * sizeof(float));
+            float* r1_1 = (float*)malloc(n1d * sizeof(float));
+            float* r1_m = (float*)malloc(n1d * sizeof(float));
+            size_t cap1 = scar_v6_max_encoded_bytes(n1d);
+            uint8_t* b1_1 = (uint8_t*)scar_aligned_alloc64(cap1);
+            uint8_t* b1_m = (uint8_t*)scar_aligned_alloc64(cap1);
+            CHECK(v1d && r1_1 && r1_m && b1_1 && b1_m, "T18(i) alloc 1d");
+            for (size_t i = 0u; i < n1d; ++i) v1d[i] = sinf(0.07f * (float)i) + 0.5f * cosf(0.23f * (float)i);
+            for (int use_e8 = 0; use_e8 <= 1; ++use_e8) {
+                scar_parallel_set_max_threads(1u);
+                size_t l1 = scar_v6_encode_f32_to_buf(v1d, n1d, use_e8, 1.0f, b1_1, cap1);
+                size_t d1 = scar_v6_decode_f32_from_buf(b1_1, l1, r1_1, n1d);
+                scar_parallel_set_max_threads(0u);
+                size_t lm = scar_v6_encode_f32_to_buf(v1d, n1d, use_e8, 1.0f, b1_m, cap1);
+                size_t dm = scar_v6_decode_f32_from_buf(b1_m, lm, r1_m, n1d);
+                scar_parallel_set_max_threads(saved_override);
+                CHECK(l1 > 0u && l1 == lm && d1 == n1d && dm == n1d &&
+                      memcmp(b1_1, b1_m, l1) == 0 && memcmp(r1_1, r1_m, n1d * sizeof(float)) == 0,
+                      "T18(i) .scar v6 1D 0-ULP bit-exact 1T == MT");
+            }
+            free(v1d); free(r1_1); free(r1_m); free(b1_1); free(b1_m);
+
+            const uint32_t Rv3 = 64u, Cv3 = 128u;
+            const size_t Nv3 = (size_t)Rv3 * Cv3;
+            float* mv3 = (float*)malloc(Nv3 * sizeof(float));
+            float* rv3_1 = (float*)malloc(Nv3 * sizeof(float));
+            float* rv3_m = (float*)malloc(Nv3 * sizeof(float));
+            size_t capv3 = scar_v6_max_encoded_2d_bytes(Rv3, Cv3, 4u);
+            uint8_t* bv3_1 = (uint8_t*)scar_aligned_alloc64(capv3);
+            uint8_t* bv3_m = (uint8_t*)scar_aligned_alloc64(capv3);
+            CHECK(mv3 && rv3_1 && rv3_m && bv3_1 && bv3_m, "T18(i) alloc v3");
+            for (uint32_t r = 0u; r < Rv3; ++r) {
+                for (uint32_t c = 0u; c < Cv3; ++c) {
+                    mv3[(size_t)r * Cv3 + c] = ((r < 32u) ? 2.0f : -2.0f) * cosf(0.05f * (float)c) + 0.3f * sinf(0.17f * (float)(r + c));
+                }
+            }
+            for (int use_e8 = 0; use_e8 <= 1; ++use_e8) {
+                scar_parallel_set_max_threads(1u);
+                size_t l1 = scar_v6_encode_2d_f32_to_buf(mv3, Rv3, Cv3, use_e8, 4u, 0.05f, bv3_1, capv3);
+                size_t d1 = scar_v6_decode_f32_from_buf(bv3_1, l1, rv3_1, Nv3);
+                scar_parallel_set_max_threads(0u);
+                size_t lm = scar_v6_encode_2d_f32_to_buf(mv3, Rv3, Cv3, use_e8, 4u, 0.05f, bv3_m, capv3);
+                size_t dm = scar_v6_decode_f32_from_buf(bv3_m, lm, rv3_m, Nv3);
+                scar_parallel_set_max_threads(saved_override);
+                CHECK(l1 > 0u && l1 == lm && d1 == Nv3 && dm == Nv3 &&
+                      memcmp(bv3_1, bv3_m, l1) == 0 && memcmp(rv3_1, rv3_m, Nv3 * sizeof(float)) == 0,
+                      "T18(i) SC2DSCAR v3 2D 0-ULP bit-exact 1T == MT");
+            }
+            free(mv3); free(rv3_1); free(rv3_m); free(bv3_1); free(bv3_m);
+        }
+
+        /* 1d. Oblique Projector fit (parallel Gram) + apply (OOP & in-place, T=512) 1T == MT */
+        {
+            const uint32_t Dp = 64u, Tc = 256u, Ta = 512u;
+            float* cal = (float*)malloc((size_t)Dp * Tc * sizeof(float));
+            float* xin = (float*)malloc((size_t)Dp * Ta * sizeof(float));
+            float* y1  = (float*)malloc((size_t)Dp * Ta * sizeof(float));
+            float* ym  = (float*)malloc((size_t)Dp * Ta * sizeof(float));
+            float* yi1 = (float*)malloc((size_t)Dp * Ta * sizeof(float));
+            float* yim = (float*)malloc((size_t)Dp * Ta * sizeof(float));
+            CHECK(cal && xin && y1 && ym && yi1 && yim, "T18(i) alloc proj");
+            for (size_t i = 0u; i < (size_t)Dp * Tc; ++i) cal[i] = sinf(0.13f * (float)(i & 255u)) * cosf(0.07f * (float)(i >> 8));
+            for (size_t i = 0u; i < (size_t)Dp * Ta; ++i) xin[i] = cosf(0.19f * (float)(i & 511u)) + 0.5f * sinf(0.05f * (float)(i >> 9));
+            memcpy(yi1, xin, (size_t)Dp * Ta * sizeof(float));
+            memcpy(yim, xin, (size_t)Dp * Ta * sizeof(float));
+
+            ScarObliqueProjector p1, pm;
+            memset(&p1, 0, sizeof(p1));
+            memset(&pm, 0, sizeof(pm));
+            scar_parallel_set_max_threads(1u);
+            int rf1 = scar_oblique_projector_fit_2e_f32(cal, Dp, Tc, NULL, 0u, 8u, SCAR_PROJ_MODE_ORTHOGONAL_GOLDEN, 1e-6f, 0.25f, &p1);
+            int ra1 = scar_oblique_projector_apply_2e_f32(&p1, xin, Ta, y1);
+            int ri1 = scar_oblique_projector_apply_2e_f32(&p1, yi1, Ta, yi1);
+            scar_parallel_set_max_threads(0u);
+            int rfm = scar_oblique_projector_fit_2e_f32(cal, Dp, Tc, NULL, 0u, 8u, SCAR_PROJ_MODE_ORTHOGONAL_GOLDEN, 1e-6f, 0.25f, &pm);
+            int ram = scar_oblique_projector_apply_2e_f32(&pm, xin, Ta, ym);
+            int rim = scar_oblique_projector_apply_2e_f32(&pm, yim, Ta, yim);
+            scar_parallel_set_max_threads(saved_override);
+            CHECK(rf1 == 0 && rfm == 0 && ra1 == 0 && ram == 0 && ri1 == 0 && rim == 0 &&
+                  p1.eff_rank == pm.eff_rank && p1.eff_rank > 0u,
+                  "T18(i) ObliqueProj 1T/MT ok");
+            CHECK(memcmp(y1, ym, (size_t)Dp * Ta * sizeof(float)) == 0 &&
+                  memcmp(yi1, yim, (size_t)Dp * Ta * sizeof(float)) == 0 &&
+                  memcmp(y1, yi1, (size_t)Dp * Ta * sizeof(float)) == 0,
+                  "T18(i) ObliqueProj OOP & in-place 0-ULP bit-exact 1T == MT");
+            scar_oblique_projector_free(&p1);
+            scar_oblique_projector_free(&pm);
+            free(cal); free(xin); free(y1); free(ym); free(yi1); free(yim);
+        }
+        free(mat); free(rec1); free(recm);
+    }
+
+    /* T18(ii): 8-wide SoA D4 VQ4 exactness, ascending-index Voronoi tie-breaking, 1e38f/NaN LUT & NetCDF-3 32-bit mask guard */
+    {
+        const float (*def_d4)[4] = scar_sci_get_default_d4_lut();
+        const ScarD4LutSoA* def_soa = scar_sci_get_default_d4_soa();
+        for (int k = 0; k < 128; ++k) {
+            float v[4];
+            if (k == 0)      { v[0] = 0.0f; v[1] = -0.0f; v[2] = 0.0f; v[3] = 0.0f; }
+            else if (k == 1) { v[0] = 1e-42f; v[1] = -1e-42f; v[2] = 0.0f; v[3] = 1e-42f; }
+            else if (k == 2) { v[0] = FLT_MAX; v[1] = -FLT_MAX; v[2] = 1e30f; v[3] = -1e30f; }
+            else if (k == 3) { v[0] = (float)NAN; v[1] = (float)INFINITY; v[2] = -(float)INFINITY; v[3] = 0.5f; }
+            else {
+                for (int j = 0; j < 4; ++j) {
+                    v[j] = 2.5f * sinf(0.37f * (float)(k * 4 + j)) + 1.1f * cosf(0.71f * (float)(k + j));
+                }
+            }
+            uint8_t got = scar_encode_d4_vec4_soa(v, def_soa);
+            uint8_t exp = t18_d4_oracle_f64(v, def_d4);
+            CHECK(got == exp, "T18(ii) SoA D4 VQ4 matches FP64 brute-force oracle");
+        }
+
+        /* Explicit exact Voronoi tie-breaking: smallest index MUST win across lanes & chunks (beating 0x00 Vacuum)! */
+        float tie_lut[256][4];
+        for (int i = 0; i < 256; ++i) {
+            tie_lut[i][0] = 50.0f; tie_lut[i][1] = 50.0f; tie_lut[i][2] = 50.0f; tie_lut[i][3] = 50.0f;
+        }
+        tie_lut[5][0]  = 1.0f; tie_lut[5][1]  = -0.5f; tie_lut[5][2]  = 0.0f; tie_lut[5][3]  = 0.0f;
+        tie_lut[19][0] = 1.0f; tie_lut[19][1] =  0.5f; tie_lut[19][2] = 0.0f; tie_lut[19][3] = 0.0f;
+        ScarD4LutSoA tie_soa;
+        scar_pack_d4_lut_soa(tie_lut, NULL, &tie_soa);
+        const float mid0[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+        const float eps_pos[4] = {1.0f, 1e-4f, 0.0f, 0.0f};
+        CHECK(scar_encode_d4_vec4_soa(mid0, &tie_soa) == 5u,
+              "T18(ii) SoA D4 exact Voronoi tie breaks strictly in favor of smallest index (5 < 19)");
+        CHECK(scar_encode_d4_vec4_soa(eps_pos, &tie_soa) == 19u,
+              "T18(ii) SoA D4 slight perturbation selects 19");
+
+        /* Extreme custom LUT (1e38f + NaN/Inf + all 8 unit axes) forces FP64 overflow-immune fallback + sanitization in C99 */
+        float ext_lut[256][4];
+        t18_fill_extreme_d4_lut(ext_lut);
+        ScarD4LutSoA ext_soa;
+        scar_pack_d4_lut_soa(ext_lut, NULL, &ext_soa);
+        const float qp[4] = { 0.9e38f, 0.0f, 0.0f, 0.0f};
+        const float qn[4] = {-0.9e38f, 0.0f, 0.0f, 0.0f};
+        CHECK(scar_encode_d4_vec4_soa(qp, &ext_soa) == 70u &&
+              scar_encode_d4_vec4_soa(qn, &ext_soa) == 200u,
+              "T18(ii) SoA D4 1e38f extreme LUT FP64 overflow guard exact");
+
+        float blk_ext_in[64], blk_ext_rec[64], blk_ext_sc = 0.0f;
+        uint8_t blk_ext_cd[16];
+        t18_fill_wave64(blk_ext_in, 1.0f);
+        scar_quantize_block64_custom_f32(
+            blk_ext_in, 0, 1, 1, 1, (const float (*)[4])ext_lut, NULL, scar_sci_get_default_signs64(),
+            blk_ext_cd, &blk_ext_sc, blk_ext_rec
+        );
+        CHECK(scar_isfinite_f32(blk_ext_sc) && blk_ext_sc > 0.0f &&
+              scar_test_all_finite_f32(blk_ext_rec, 64u) &&
+              scar_cosine_similarity_f32_f64(blk_ext_in, blk_ext_rec, 64u) > 0.45,
+              "T18(ii) C99 custom D4 LUT (1e38f + NaN/Inf) sanitized with non-collapsed reconstruction");
+
+        /* Tiny normal custom D4 LUT (1e-25f), mixed-scale LUTs (+1.0f with -1e-25f / -2^-149),
+         * and min-subnormal (2^-149) LUT out_rec regression guards */
+        {
+            float tiny_lut[256][4];
+            t18_fill_signed_axes_d4_lut(tiny_lut, 1.0e-25f);
+            float tiny_rec[64], tiny_sc = 0.0f;
+            uint8_t tiny_cd[16];
+            scar_quantize_block64_custom_f32(
+                blk_ext_in, 0, 1, 1, 1, (const float (*)[4])tiny_lut, NULL, scar_sci_get_default_signs64(),
+                tiny_cd, &tiny_sc, tiny_rec
+            );
+            CHECK(scar_isfinite_f32(tiny_sc) && tiny_sc > 0.0f &&
+                  scar_test_all_finite_f32(tiny_rec, 64u) &&
+                  scar_cosine_similarity_f32_f64(blk_ext_in, tiny_rec, 64u) > 0.45,
+                  "T18(ii) C99 tiny normal custom D4 LUT (1e-25f) immune to Pass-2 Vacuum collapse");
+
+            /* Adversarial R3 #1: mixed-scale D4 LUTs MUST trigger FP64 fallback via min_nz_lut_abs */
+            float mix_d4[256][4];
+            memset(mix_d4, 0, sizeof(mix_d4));
+            mix_d4[1][1] = -1.0f;
+            mix_d4[2][0] = -1.0e-25f;
+            ScarD4LutSoA mix_soa;
+            scar_pack_d4_lut_soa(mix_d4, NULL, &mix_soa);
+            const float vm1[4] = {-1.0e-25f, 1.0f, 0.0f, 0.0f};
+            CHECK(scar_encode_d4_vec4_soa(vm1, &mix_soa) == 2u,
+                  "T18(ii) C99 mixed-scale D4 LUT (+1.0f / -1e-25f) selects tiny codeword via min_nz_lut_abs");
+
+            memset(mix_d4, 0, sizeof(mix_d4));
+            mix_d4[1][0] =  1.0f;
+            mix_d4[2][0] = -scar_bits_to_f32(1u); /* -2^-149 */
+            scar_pack_d4_lut_soa(mix_d4, NULL, &mix_soa);
+            const float vm2[4] = {-0.5f, 0.0f, 0.0f, 0.0f};
+            CHECK(scar_encode_d4_vec4_soa(vm2, &mix_soa) == 2u,
+                  "T18(ii) C99 mixed-scale D4 LUT (+1.0f / -2^-149) selects subnormal codeword via min_nz_lut_abs");
+
+            /* Adversarial R3 #5: subnormal 2^-149 custom D4 LUT MUST NOT flush out_rec to 0 in FWHT64 */
+            float min_lut[256][4];
+            t18_fill_signed_axes_d4_lut(min_lut, scar_bits_to_f32(1u));
+            float min_in[64], min_rec[64], min_sc = 0.0f;
+            uint8_t min_cd[16];
+            t18_fill_wave64(min_in, 1.0e-20f);
+            scar_quantize_block64_custom_f32(
+                min_in, 0, 1, 1, 1, (const float (*)[4])min_lut, NULL, scar_sci_get_default_signs64(),
+                min_cd, &min_sc, min_rec
+            );
+            CHECK(scar_isfinite_f32(min_sc) && min_sc > 0.0f &&
+                  scar_test_all_finite_f32(min_rec, 64u) &&
+                  scar_cosine_similarity_f32_f64(min_in, min_rec, 64u) > 0.45,
+                  "T18(ii) C99 min-subnormal 2^-149 custom D4 LUT preserves out_rec through 2^E-normalized FWHT64");
+        }
+
+        /* Crafted NetCDF-3 len == 0xFFFFFFFDu (32-bit ~3u truncation regression guard in scar_physics_io.c) */
+        {
+            char nc_path[512];
+            CHECK(scar_fmt_tmp_path(nc_path, sizeof(nc_path), "scar_t18_nc3_ovf_%lu.nc", (unsigned long)getpid()) == 0,
+                  "T18(ii) tmp nc3 path");
+            uint8_t nc_ovf[64];
+            memset(nc_ovf, 0, sizeof(nc_ovf));
+            size_t po = 0u;
+            nc_ovf[po++] = 'C'; nc_ovf[po++] = 'D'; nc_ovf[po++] = 'F'; nc_ovf[po++] = 1u;
+            put_be32(nc_ovf + po, 0u); po += 4u;
+            put_be32(nc_ovf + po, 10u); po += 4u; put_be32(nc_ovf + po, 1u); po += 4u;
+            put_be32(nc_ovf + po, 0xFFFFFFFDu); po += 4u; /* dim name len wraps to 0 under 32-bit ~3u! */
+            ScarPhysicsTensorF32 t_bad = {0};
+            CHECK(write_tmp_bytes(nc_path, nc_ovf, po + 16u) == 0, "T18(ii) write crafted nc3 dim");
+            CHECK(scar_io_load_netcdf3_var_f32(nc_path, "v", 1, &t_bad) != 0,
+                  "T18(ii) NetCDF-3 len=0xFFFFFFFDu rejected (64-bit align guard)");
+
+            /* Also test attribute nelems == 0xFFFFFFFDu (NC_BYTE) in nc3_skip_attrs */
+            memset(nc_ovf, 0, sizeof(nc_ovf));
+            po = 0u;
+            nc_ovf[po++] = 'C'; nc_ovf[po++] = 'D'; nc_ovf[po++] = 'F'; nc_ovf[po++] = 1u;
+            put_be32(nc_ovf + po, 0u); po += 4u;
+            put_be32(nc_ovf + po, 0u); po += 4u; put_be32(nc_ovf + po, 0u); po += 4u; /* empty dim_list */
+            put_be32(nc_ovf + po, 12u); po += 4u; put_be32(nc_ovf + po, 1u); po += 4u; /* gatt_list: 1 att */
+            put_be32(nc_ovf + po, 1u); po += 4u; nc_ovf[po++] = 'a'; po += 3u;
+            put_be32(nc_ovf + po, 1u); po += 4u; /* NC_BYTE (elem_sz=1) */
+            put_be32(nc_ovf + po, 0xFFFFFFFDu); po += 4u; /* att raw_bytes wraps under 32-bit ~3u! */
+            CHECK(write_tmp_bytes(nc_path, nc_ovf, po + 16u) == 0, "T18(ii) write crafted nc3 att");
+            CHECK(scar_io_load_netcdf3_var_f32(nc_path, "v", 1, &t_bad) != 0,
+                  "T18(ii) NetCDF-3 att nelems=0xFFFFFFFDu rejected (64-bit align guard)");
+            remove(nc_path);
+        }
+    }
+
+#if defined(SCAR_HAS_METAL) && SCAR_HAS_METAL
+    if (scar_metal_is_available()) {
+        /* T18(iii): Apple Metal Zero-Copy Full-Matrix SC2DSCAR v2 Decode (E8, D4, Adaptive D4, RAW_BYPASS) */
+        {
+            const uint32_t Rm = 48u, Cm = 131u; /* non-64-aligned trailing partial block */
+            const size_t Nm = (size_t)Rm * Cm;
+            float* mat = (float*)calloc(Nm, sizeof(float));
+            float* cpu_rec = (float*)calloc(Nm, sizeof(float));
+            float* mtl_rec = (float*)scar_aligned_alloc_page(Nm * sizeof(float));
+            uint8_t* mtl_un_raw = (uint8_t*)malloc(Nm * sizeof(float) + 16u);
+            CHECK(mat && cpu_rec && mtl_rec && mtl_un_raw, "T18(iii) alloc");
+            scar_test_fill_m56_decode_matrix(mat, Rm, Cm);
+
+            for (int mode = 0; mode < 4; ++mode) {
+                ScarSci2DConfig cfg;
+                scar_sci2d_default_config(&cfg, (mode == 0) ? SCAR_SCI2D_CODEC_GOSSET_E8 : SCAR_SCI2D_CODEC_D4_VQ4);
+                cfg.max_scar_rank = 4u;
+                cfg.max_point_spikes = 32u;
+                cfg.biorthogonal = 1;
+                cfg.preserve_exact_zeros = 1;
+                cfg.use_adaptive_d4_lut = (mode == 2) ? 1 : 0;
+                if (mode == 3) cfg.exact_lossless = 1; /* forces RAW_BYPASS */
+
+                size_t cap = scar_sci2d_max_encoded_bytes(Rm, Cm, &cfg);
+                uint8_t* blob = (uint8_t*)scar_aligned_alloc_page(cap);
+                CHECK(blob != NULL, "T18(iii) alloc blob");
+                size_t blen = scar_sci2d_encode_to_buf(mat, Rm, Cm, &cfg, NULL, blob, cap);
+                ScarBlockViewV6 bv;
+                CHECK(blen > 0u && scar_block_view_v6_bind(blob, blen, 1, &bv) == 0, "T18(iii) encode/bind");
+                CHECK(scar_sci2d_decode_from_buf(blob, blen, NULL, cpu_rec, Nm, NULL, NULL) == Nm, "T18(iii) cpu decode");
+                CHECK(scar_metal_sci2d_decode_zerocopy(&bv, mtl_rec, Nm) == 0, "T18(iii) metal full decode aligned");
+
+                if (mode == 3) {
+                    CHECK((bv.subflags2d & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) != 0u, "T18(iii) RAW_BYPASS active");
+                    CHECK(memcmp(mat, mtl_rec, Nm * sizeof(float)) == 0,
+                          "T18(iii) Metal RAW_BYPASS full decode bit-exact (incl. sNaN/-0.0f)");
+                } else {
+                    for (size_t i = 0u; i < Nm; ++i) {
+                        if (scar_isnan_f32(cpu_rec[i])) {
+                            CHECK(scar_isnan_f32(mtl_rec[i]), "T18(iii) Metal full decode preserves NaN");
+                        } else if (scar_f32_to_bits(cpu_rec[i]) == SCAR_IEEE_F32_NEG_ZERO_BITS) {
+                            CHECK(scar_f32_to_bits(mtl_rec[i]) == SCAR_IEEE_F32_NEG_ZERO_BITS,
+                                  "T18(iii) Metal full decode preserves -0.0f");
+                        } else if (cpu_rec[i] == 0.0f && i < Cm) {
+                            CHECK(mtl_rec[i] == 0.0f, "T18(iii) Metal full decode zero bleed on G0 row");
+                        } else {
+                            CHECK(scar_isfinite_f32(mtl_rec[i]), "T18(iii) Metal full decode finite");
+                            double rel = fabs((double)cpu_rec[i] - (double)mtl_rec[i]) / fmax(fabs((double)cpu_rec[i]), 1e-3);
+                            CHECK(rel < 1e-4, "T18(iii) Metal full decode matches C99 (<1e-4 rel)");
+                        }
+                    }
+                }
+                /* Also test unaligned host output buffer + fail-closed invalid args */
+                float* un_out = (float*)(void*)(mtl_un_raw + 4u);
+                CHECK(scar_metal_sci2d_decode_zerocopy(&bv, un_out, Nm) == 0 &&
+                      memcmp(un_out, mtl_rec, Nm * sizeof(float)) == 0,
+                      "T18(iii) Metal full decode unaligned matches aligned");
+                CHECK(scar_metal_sci2d_decode_zerocopy(NULL, mtl_rec, Nm) != 0 &&
+                      scar_metal_sci2d_decode_zerocopy(&bv, NULL, Nm) != 0 &&
+                      scar_metal_sci2d_decode_zerocopy(&bv, mtl_rec, Nm - 1u) != 0,
+                      "T18(iii) Metal full decode fail-closed on invalid args");
+                free(blob);
+            }
+            free(mat); free(cpu_rec); free(mtl_rec); free(mtl_un_raw);
+        }
+
+        /* T18(iv): Apple Metal Zero-Copy Batch Block-64 Quantize (E8 & D4, biorth={0,1}, G0, 1e-42f FTZ & extreme LUT) */
+        {
+            const size_t NB = 16u;
+            const size_t NQ = NB * 64u;
+            float* in_blk  = (float*)scar_aligned_alloc_page(NQ * sizeof(float));
+            float* rec_mtl = (float*)scar_aligned_alloc_page(NQ * sizeof(float));
+            uint8_t* cd_mtl = (uint8_t*)scar_aligned_alloc_page(NB * 16u);
+            float* sc_mtl  = (float*)scar_aligned_alloc_page(NB * sizeof(float));
+            CHECK(in_blk && rec_mtl && cd_mtl && sc_mtl, "T18(iv) alloc");
+            scar_test_fill_m56_quant_blocks16(in_blk);
+
+            const float* def_sg = scar_sci_get_default_signs64();
+            const ScarD4LutSoA* def_soa = scar_sci_get_default_d4_soa();
+            for (int m = 0; m < 2; ++m) {
+                uint32_t codec = (m == 0) ? SCAR_SCI2D_CODEC_GOSSET_E8 : SCAR_SCI2D_CODEC_D4_VQ4;
+                for (int bio = 0; bio <= 1; ++bio) {
+                    for (int g0 = 0; g0 <= 1; ++g0) {
+                        const float* sg_arg = (bio == 1) ? def_sg : NULL;
+                        CHECK(scar_metal_sci2d_quantize_blocks_zerocopy(
+                                  in_blk, NB, codec, bio, 1, g0, NULL, sg_arg, cd_mtl, sc_mtl, rec_mtl) == 0,
+                              "T18(iv) Metal batch quantize ok");
+                        /* Block 0 Gate G0 sentinel check */
+                        float exp_g0 = g0 ? SCAR_SCI2D_G0_SCALE_SENTINEL : 0.0f;
+                        CHECK(sc_mtl[0] == exp_g0, "T18(iv) Metal quantize G0 sentinel exact");
+                        for (size_t j = 0u; j < 64u; ++j) {
+                            CHECK(rec_mtl[j] == 0.0f, "T18(iv) Metal quantize zero block rec == 0");
+                        }
+                        CHECK(scar_test_all_finite_f32(sc_mtl, NB) && scar_test_all_finite_f32(rec_mtl, NQ),
+                              "T18(iv) Metal quantize scales & rec finite across extremes");
+                        /* P0 regression: Block 10 (1e-42f subnormal) MUST NOT be FTZ-erased to 0.0f on Metal! */
+                        CHECK(sc_mtl[10] > 0.0f &&
+                              scar_cosine_similarity_f32_f64(in_blk + 10u * 64u, rec_mtl + 10u * 64u, 64u) > 0.50,
+                              "T18(iv) Metal quantize preserves 1e-42f subnormal scale & waveform (0 FTZ erasure!)");
+                        /* Normal blocks (1..9) + 1e-34f (11) + 1e+28f (12): high cosine matching C99 SC2DSCAR quantizer */
+                        for (size_t b = 1u; b <= 12u; ++b) {
+                            if (b == 10u) continue;
+                            float c_rec[64], c_sc = 0.0f;
+                            uint8_t c_cd[16];
+                            scar_quantize_block64_custom_soa_f32(
+                                in_blk + b * 64u, (m == 0) ? 1 : 0, 1, bio, 1,
+                                (m == 1) ? def_soa : NULL, sg_arg, c_cd, &c_sc, c_rec
+                            );
+                            double cos_mtl = scar_cosine_similarity_f32_f64(in_blk + b * 64u, rec_mtl + b * 64u, 64u);
+                            double cos_cpu = scar_cosine_similarity_f32_f64(in_blk + b * 64u, c_rec, 64u);
+                            double min_c = (m == 0) ? 0.65 : 0.90;
+                            CHECK(cos_mtl > min_c && fabs(cos_mtl - cos_cpu) < 2e-3,
+                                  "T18(iv) Metal batch quantize matches C99 reconstruction quality");
+                        }
+                    }
+                }
+            }
+            /* Extreme custom D4 LUT (1e38f + NaN/Inf + all 8 unit axes) on Metal: zero FTZ collapse, zero dot_uu overflow */
+            {
+                float ext_lut[256][4];
+                t18_fill_extreme_d4_lut(ext_lut);
+                CHECK(scar_metal_sci2d_quantize_blocks_zerocopy(
+                          in_blk, NB, SCAR_SCI2D_CODEC_D4_VQ4, 1, 1, 0, (const float (*)[4])ext_lut, def_sg,
+                          cd_mtl, sc_mtl, rec_mtl) == 0,
+                      "T18(iv) Metal quantize extreme custom D4 LUT ok");
+                float c_ext_rec[64], c_ext_sc = 0.0f;
+                uint8_t c_ext_cd[16];
+                scar_quantize_block64_custom_f32(
+                    in_blk + 64u, 0, 1, 1, 1, (const float (*)[4])ext_lut, NULL, def_sg,
+                    c_ext_cd, &c_ext_sc, c_ext_rec
+                );
+                double cos_mtl_ext = scar_cosine_similarity_f32_f64(in_blk + 64u, rec_mtl + 64u, 64u);
+                double cos_cpu_ext = scar_cosine_similarity_f32_f64(in_blk + 64u, c_ext_rec, 64u);
+                CHECK(scar_test_all_finite_f32(sc_mtl, NB) && scar_test_all_finite_f32(rec_mtl, NQ) &&
+                      sc_mtl[1] > 0.0f && cos_mtl_ext > 0.45 && fabs(cos_mtl_ext - cos_cpu_ext) < 5e-3,
+                      "T18(iv) Metal extreme custom D4 LUT (1e38f + NaN) immune to FTZ collapse & matches C99");
+            }
+            /* Adversarial R2 & R3 regressions on Metal:
+             * (a) Tiny normal D4 LUT (1e-25f) -> immune to Pass-2 FTZ/underflow Vacuum collapse
+             * (b) Mixed-scale D4 LUT (+1.0f & -1e-20f) on -1.0f block -> immune to dot_uu FTZ collapse
+             * (c) Tiny D4 LUT (1e-20f) on subnormal 1e-40f block -> immune to out_rec FTZ erasure
+             * (d) de == -118 normal-FP32 slow path -> immune to FTZ subnormal cancellation (threshold -96) */
+            {
+                float tiny_lut[256][4];
+                t18_fill_signed_axes_d4_lut(tiny_lut, 1.0e-25f);
+                CHECK(scar_metal_sci2d_quantize_blocks_zerocopy(
+                          in_blk, NB, SCAR_SCI2D_CODEC_D4_VQ4, 1, 1, 0, (const float (*)[4])tiny_lut, def_sg,
+                          cd_mtl, sc_mtl, rec_mtl) == 0,
+                      "T18(iv) Metal quantize tiny 1e-25f custom D4 LUT ok");
+                CHECK(scar_test_all_finite_f32(sc_mtl, NB) && scar_test_all_finite_f32(rec_mtl, NQ) &&
+                      sc_mtl[1] > 0.0f &&
+                      scar_cosine_similarity_f32_f64(in_blk + 64u, rec_mtl + 64u, 64u) > 0.45,
+                      "T18(iv) Metal tiny 1e-25f custom D4 LUT immune to Pass-2 Vacuum collapse");
+
+                float mix_lut[256][4];
+                memset(mix_lut, 0, sizeof(mix_lut));
+                mix_lut[1][0] =  1.0f;
+                mix_lut[2][0] = -1.0e-20f;
+                float neg_blk[64], mix_rec[64], mix_sc = 0.0f;
+                uint8_t mix_cd[16];
+                for (int j = 0; j < 64; ++j) neg_blk[j] = -1.0f;
+                CHECK(scar_metal_sci2d_quantize_blocks_zerocopy(
+                          neg_blk, 1u, SCAR_SCI2D_CODEC_D4_VQ4, 1, 1, 0, (const float (*)[4])mix_lut, NULL,
+                          mix_cd, &mix_sc, mix_rec) == 0 &&
+                      scar_isfinite_f32(mix_sc) && mix_sc > 0.0f &&
+                      scar_test_all_finite_f32(mix_rec, 64u) &&
+                      scar_cosine_similarity_f32_f64(neg_blk, mix_rec, 64u) > 0.99,
+                      "T18(iv) Metal mixed-scale D4 LUT (+1.0f/-1e-20f) immune to dot_uu FTZ collapse");
+
+                float sub_lut[256][4];
+                t18_fill_signed_axes_d4_lut(sub_lut, 1.0e-20f);
+                float sub_in[64], sub_rec[64], sub_sc = 0.0f;
+                uint8_t sub_cd[16];
+                t18_fill_wave64(sub_in, 1.0e-40f);
+                CHECK(scar_metal_sci2d_quantize_blocks_zerocopy(
+                          sub_in, 1u, SCAR_SCI2D_CODEC_D4_VQ4, 1, 1, 0, (const float (*)[4])sub_lut, def_sg,
+                          sub_cd, &sub_sc, sub_rec) == 0 &&
+                      scar_isfinite_f32(sub_sc) && sub_sc > 0.0f &&
+                      scar_test_all_finite_f32(sub_rec, 64u) &&
+                      scar_cosine_similarity_f32_f64(sub_in, sub_rec, 64u) > 0.45,
+                      "T18(iv) Metal 1e-20f LUT on 1e-40f subnormal block preserves out_rec (0 FTZ erasure)");
+
+                /* Adversarial R3 #2: de == -118 FTZ cancellation trap (old de >= -120 flushed inner to 0.0f!) */
+                float de118_lut[256][4];
+                memset(de118_lut, 0, sizeof(de118_lut));
+                de118_lut[1][1] = ldexpf(1.0f, -118);
+                float de118_in[64], de118_ones[64], de118_rec_m[64], de118_rec_c[64];
+                float de118_sc_m = 0.0f, de118_sc_c = 0.0f;
+                uint8_t de118_cd_m[16], de118_cd_c[16];
+                memset(de118_in, 0, sizeof(de118_in));
+                for (int j = 0; j < 64; ++j) de118_ones[j] = 1.0f;
+                const float de118_a = 0.391f * ldexpf(1.0f, -118);
+                de118_in[0] = 1.0f; de118_in[1] = 1.0f;
+                de118_in[2] = de118_a; de118_in[3] = -de118_a;
+                scar_quantize_block64_custom_f32(
+                    de118_in, 0, 1, 0, 1, (const float (*)[4])de118_lut, NULL, de118_ones,
+                    de118_cd_c, &de118_sc_c, de118_rec_c
+                );
+                CHECK(scar_metal_sci2d_quantize_blocks_zerocopy(
+                          de118_in, 1u, SCAR_SCI2D_CODEC_D4_VQ4, 0, 1, 0, (const float (*)[4])de118_lut, de118_ones,
+                          de118_cd_m, &de118_sc_m, de118_rec_m) == 0 &&
+                      de118_cd_c[0] == 1u && de118_cd_m[0] == 1u &&
+                      memcmp(de118_cd_c, de118_cd_m, 16u) == 0 &&
+                      scar_isfinite_f32(de118_sc_m) && de118_sc_m > 0.0f,
+                      "T18(iv) Metal de==-118 slow path immune to FTZ subnormal cancellation (matches C99)");
+            }
+            /* NULL out_rec_opt + canonical default D4 LUT short-circuit + fail-closed invalid args */
+            CHECK(scar_metal_sci2d_quantize_blocks_zerocopy(
+                      in_blk, NB, SCAR_SCI2D_CODEC_D4_VQ4, 1, 1, 0, scar_sci_get_default_d4_lut(), def_sg,
+                      cd_mtl, sc_mtl, NULL) == 0,
+                  "T18(iv) Metal quantize default LUT + NULL out_rec ok");
+            CHECK(scar_metal_sci2d_quantize_blocks_zerocopy(NULL, NB, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 1, 0, NULL, NULL, cd_mtl, sc_mtl, NULL) != 0 &&
+                  scar_metal_sci2d_quantize_blocks_zerocopy(in_blk, 0u, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 1, 0, NULL, NULL, cd_mtl, sc_mtl, NULL) != 0 &&
+                  scar_metal_sci2d_quantize_blocks_zerocopy(in_blk, NB, 99u, 1, 1, 0, NULL, NULL, cd_mtl, sc_mtl, NULL) != 0,
+                  "T18(iv) Metal quantize fail-closed on invalid args");
+            free(in_blk); free(rec_mtl); free(cd_mtl); free(sc_mtl);
+        }
+
+        /* T18(v): Apple Metal Tiled-32 Oblique Projector (r16 R=8, r64 R=17 OOP/in-place + fallback T=17 + extremes) */
+        {
+            const uint32_t Dp = 73u;
+            const uint32_t Rs[2] = {8u, 17u};   /* 8 -> tiled32_r16; 17 -> tiled32_r64 */
+            const uint32_t Ts[2] = {97u, 17u};  /* 97 -> tiled-32 (4 tiles, 1 trailing frame); 17 -> scalar fallback */
+            for (int ri = 0; ri < 2; ++ri) {
+                const uint32_t Rp = Rs[ri];
+                ScarObliqueProjector proj;
+                memset(&proj, 0, sizeof(proj));
+                proj.dim = Dp;
+                proj.eff_rank = Rp;
+                proj.u_j = (float*)calloc((size_t)Dp * Rp, sizeof(float));
+                proj.u_tilde_j = (float*)calloc((size_t)Dp * Rp, sizeof(float));
+                CHECK(proj.u_j && proj.u_tilde_j, "T18(v) alloc proj");
+                scar_test_build_m56_oblique_basis(Dp, Rp, proj.u_j, proj.u_tilde_j);
+                for (int ti = 0; ti < 2; ++ti) {
+                    if (ri == 0 && ti == 1) continue; /* scalar fallback already tested on R=17 */
+                    uint32_t Tp = Ts[ti];
+                    size_t np = (size_t)Dp * Tp;
+                    float* cpu_o = (float*)malloc(np * sizeof(float));
+                    float* x_in  = (float*)scar_aligned_alloc_page(np * sizeof(float));
+                    float* m_oop = (float*)scar_aligned_alloc_page(np * sizeof(float));
+                    float* m_inp = (float*)scar_aligned_alloc_page(np * sizeof(float));
+                    CHECK(cpu_o && x_in && m_oop && m_inp, "T18(v) alloc io");
+                    scar_test_fill_m56_oblique_frames(x_in, Dp, Tp);
+                    memcpy(m_inp, x_in, np * sizeof(float));
+                    CHECK(scar_oblique_projector_apply_2e_f32(&proj, x_in, Tp, cpu_o) == 0 &&
+                          scar_metal_oblique_proj_apply_zerocopy(proj.u_j, proj.u_tilde_j, x_in, m_oop, Dp, Tp, Rp) == 0 &&
+                          scar_metal_oblique_proj_apply_zerocopy(proj.u_j, proj.u_tilde_j, m_inp, m_inp, Dp, Tp, Rp) == 0,
+                          "T18(v) Metal ObliqueProj OOP & in-place ok");
+                    CHECK(scar_test_all_finite_f32(m_oop, np) && scar_test_all_finite_f32(m_inp, np),
+                          "T18(v) Metal ObliqueProj all finite across extremes");
+                    CHECK(memcmp(m_oop, m_inp, np * sizeof(float)) == 0,
+                          "T18(v) Metal ObliqueProj in-place bit-identical to OOP");
+                    for (uint32_t t = 0u; t < Tp; ++t) {
+                        if (t == 2u) continue; /* +-FLT_MAX saturation boundary differs slightly in FP32 vs FP64 */
+                        for (uint32_t d = 0u; d < Dp; ++d) {
+                            float c = cpu_o[(size_t)d * Tp + t];
+                            float g = m_oop[(size_t)d * Tp + t];
+                            double scale = (t == 0u) ? 1e-40 : ((t == 1u) ? 1e+35 : 1.0);
+                            double rel = fabs((double)c - (double)g) / fmax(fabs((double)c), scale * 1e-3);
+                            CHECK(rel < 1e-3, "T18(v) Metal ObliqueProj matches C99 FP64 (<1e-3 rel)");
+                        }
+                    }
+                    free(x_in); free(m_oop); free(m_inp); free(cpu_o);
+                }
+                scar_oblique_projector_free(&proj);
+            }
+
+            /* P1 & R4 regressions on BOTH tiled-32 (Tm=32) & fallback (Tm=4):
+             * (a) Mixed-scale orthogonal channels: (2^-100,2^-130), (2^+100,2^-100), (2^+64,2^-64 FTZ), (2^+100,2^-149)
+             * (b) Extreme normal biorthogonal pairs: Pass-1 overflow (+-2.5e37f / 4e-38f -> -15.0f) & FTZ (2e-38f / 5e37f)
+             * (c) Cross-tile Pass-1 weak channel (dim=64, 2^+100 / 2^-100 -> -1.0f) & intra-tile [1e11f, 1.0f] */
+            const uint32_t Tm_cases[2] = {32u, 4u};
+            for (int ci = 0; ci < 2; ++ci) {
+                uint32_t Tm = Tm_cases[ci];
+                /* (a) Orthogonal channel preservation across 249-bit spans */
+                const float u_e0[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+                const float v0_list[4] = { ldexpf(1.0f, -100), ldexpf(1.0f, 100), ldexpf(1.0f, 64),  ldexpf(1.0f, 100) };
+                const float v1_list[4] = { ldexpf(1.0f, -130), ldexpf(1.0f, -100), ldexpf(1.0f, -64), scar_bits_to_f32(1u) };
+                float* mx_in  = (float*)calloc((size_t)4u * Tm, sizeof(float));
+                float* mx_out = (float*)calloc((size_t)4u * Tm, sizeof(float));
+                CHECK(mx_in && mx_out, "T18(v) mixed-scale alloc");
+                for (int pi = 0; pi < 4; ++pi) {
+                    memset(mx_in, 0, (size_t)4u * Tm * sizeof(float));
+                    for (uint32_t t = 0u; t < Tm; ++t) {
+                        mx_in[0u * Tm + t] = v0_list[pi];
+                        mx_in[1u * Tm + t] = v1_list[pi];
+                    }
+                    CHECK(scar_metal_oblique_proj_apply_zerocopy(u_e0, u_e0, mx_in, mx_out, 4u, Tm, 1u) == 0,
+                          "T18(v) Metal mixed-scale oblique proj ok");
+                    for (uint32_t t = 0u; t < Tm; ++t) {
+                        CHECK(mx_out[0u * Tm + t] == 0.0f &&
+                              scar_f32_to_bits(mx_out[1u * Tm + t]) == scar_f32_to_bits(v1_list[pi]),
+                              "T18(v) Metal ObliqueProj preserves orthogonal channel bit-exact across extreme spans!");
+                    }
+                }
+                /* (b2) Pass-1 FTZ underflow on normal biorthogonal pair (2e-38f / 5e37f) + (c2) [1e11f, 1.0f] */
+                {
+                    const float ut_ftz[4] = {2.0e-38f, 0.0f, 0.0f, 0.0f};
+                    const float uj_ftz[4] = {5.0e+37f, 0.0f, 0.0f, 0.0f};
+                    memset(mx_in, 0, (size_t)4u * Tm * sizeof(float));
+                    for (uint32_t t = 0u; t < Tm; ++t) { mx_in[0u * Tm + t] = 1.0f; mx_in[1u * Tm + t] = 2.0f; }
+                    CHECK(scar_metal_oblique_proj_apply_zerocopy(uj_ftz, ut_ftz, mx_in, mx_out, 4u, Tm, 1u) == 0 &&
+                          fabsf(mx_out[0u * Tm]) < 1e-5f && fabsf(mx_out[1u * Tm] - 2.0f) < 1e-5f,
+                          "T18(v) Metal ObliqueProj normal biorthogonal 2e-38f/5e37f immune to Pass-1 FTZ!");
+
+                    const float ut_1c[4] = {0.0f, 1.0f, 0.0f, 0.0f};
+                    const float uj_1c[4] = {1.0f, 1.0f, 0.0f, 0.0f};
+                    memset(mx_in, 0, (size_t)4u * Tm * sizeof(float));
+                    for (uint32_t t = 0u; t < Tm; ++t) { mx_in[0u * Tm + t] = 1.0e11f; mx_in[1u * Tm + t] = 1.0f; }
+                    CHECK(scar_metal_oblique_proj_apply_zerocopy(uj_1c, ut_1c, mx_in, mx_out, 4u, Tm, 1u) == 0 &&
+                          fabsf(mx_out[1u * Tm]) < 1e-5f,
+                          "T18(v) Metal ObliqueProj intra-tile [1e11f, 1.0f] cancels oblique jammer!");
+                }
+                free(mx_in); free(mx_out);
+
+                /* (b1) Pass-1 overflow on normal biorthogonal pair (+-2.5e37f / 4e-38f -> -15.0f) */
+                {
+                    float ut_ovf[32], uj_ovf[32];
+                    memset(uj_ovf, 0, sizeof(uj_ovf));
+                    for (uint32_t d = 0u; d < 32u; ++d) ut_ovf[d] = (d < 16u) ? 2.5e37f : -2.5e37f;
+                    uj_ovf[0] = 4.0e-38f;
+                    float* ov_in  = (float*)calloc((size_t)32u * Tm, sizeof(float));
+                    float* ov_out = (float*)calloc((size_t)32u * Tm, sizeof(float));
+                    CHECK(ov_in && ov_out, "T18(v) ovf alloc");
+                    for (uint32_t d = 0u; d < 16u; ++d) {
+                        for (uint32_t t = 0u; t < Tm; ++t) ov_in[(size_t)d * Tm + t] = 1.0f;
+                    }
+                    CHECK(scar_metal_oblique_proj_apply_zerocopy(uj_ovf, ut_ovf, ov_in, ov_out, 32u, Tm, 1u) == 0 &&
+                          fabsf(ov_out[0] - (-15.0f)) < 1e-4f,
+                          "T18(v) Metal ObliqueProj normal biorthogonal +-2.5e37f/4e-38f immune to Pass-1 overflow!");
+                    free(ov_in); free(ov_out);
+                }
+
+                /* (c1) Cross-tile Pass-1 weak channel (dim=64, 2^+100 e_0 + 2^-100 e_32 -> out[1] == -1.0f) */
+                {
+                    float ut_ct[64], uj_ct[64];
+                    memset(ut_ct, 0, sizeof(ut_ct));
+                    memset(uj_ct, 0, sizeof(uj_ct));
+                    ut_ct[32] = 1.0f;
+                    uj_ct[1]  = ldexpf(1.0f, 100);
+                    uj_ct[32] = 1.0f;
+                    float* ct_in  = (float*)calloc((size_t)64u * Tm, sizeof(float));
+                    float* ct_out = (float*)calloc((size_t)64u * Tm, sizeof(float));
+                    CHECK(ct_in && ct_out, "T18(v) cross-tile alloc");
+                    for (uint32_t t = 0u; t < Tm; ++t) {
+                        ct_in[0u * Tm + t]  = ldexpf(1.0f, 100);
+                        ct_in[32u * Tm + t] = ldexpf(1.0f, -100);
+                    }
+                    CHECK(scar_metal_oblique_proj_apply_zerocopy(uj_ct, ut_ct, ct_in, ct_out, 64u, Tm, 1u) == 0 &&
+                          scar_f32_to_bits(ct_out[1u * Tm]) == scar_f32_to_bits(-1.0f) &&
+                          ct_out[32u * Tm] == 0.0f,
+                          "T18(v) Metal ObliqueProj cross-tile 2^+100/2^-100 preserves weak Pass-1 channel!");
+                    free(ct_in); free(ct_out);
+                }
+
+                /* (d) R5 Defect 1: 46-bit Pass-1 cancellation (2^-24 * 2^-106 = 2^-130 FTZ trap -> -2^-10 exact!) */
+                {
+                    const float ut_r5[5] = {
+                        0.0f, scar_bits_to_f32(0x33800001u), scar_bits_to_f32(0xB3800002u), 0.0f, scar_bits_to_f32(0x47800000u)
+                    };
+                    const float uj_r5[5] = {
+                        scar_bits_to_f32(0x33800000u), 0.0f, 0.0f, 0.0f, scar_bits_to_f32(0x37800000u)
+                    };
+                    float* r5_in  = (float*)calloc((size_t)5u * Tm, sizeof(float));
+                    float* r5_out = (float*)calloc((size_t)5u * Tm, sizeof(float));
+                    CHECK(r5_in && r5_out, "T18(v) r5 alloc");
+                    for (uint32_t t = 0u; t < Tm; ++t) {
+                        r5_in[1u * Tm + t] = scar_bits_to_f32(0x69800001u);
+                        r5_in[2u * Tm + t] = scar_bits_to_f32(0x69800000u);
+                        r5_in[3u * Tm + t] = scar_bits_to_f32(0x7B800000u);
+                    }
+                    CHECK(scar_metal_oblique_proj_apply_zerocopy(uj_r5, ut_r5, r5_in, r5_out, 5u, Tm, 1u) == 0 &&
+                          scar_f32_to_bits(r5_out[0]) == 0xBA800000u,
+                          "T18(v) Metal ObliqueProj 46-bit Pass-1 cancellation immune to Pass-2 2^-130 FTZ!");
+                    free(r5_in); free(r5_out);
+                }
+            }
+        }
+    }
+#endif
+
+    scar_parallel_set_max_threads(saved_override);
+    printf("[PASS] T18: M5.6 Acceleration (Re-entrant MT 0-ULP 1T==MT, SoA D4 tie-break/1e38f, Metal ZC full decode, batch quant & tiled-32 proj)\n");
+    return 0;
+}
+
 int main(void) {
 #if defined(SCAR_HAS_METAL) && SCAR_HAS_METAL
     if (!scar_metal_is_available()) {
@@ -5152,6 +5966,7 @@ int main(void) {
     if (test_t15_stage3_adversarial_regressions() != 0) return 1;
     if (test_t16_m71_scache_uscar_recall_and_abstention() != 0) return 1;
     if (test_t17_m72_hardening() != 0) return 1;
-    printf("=== ALL 17 ADVERSARIAL GATES PASSED (%d assertions, 0 failures) ===\n", g_checks_passed);
+    if (test_t18_m56_acceleration() != 0) return 1;
+    printf("=== ALL 18 ADVERSARIAL GATES PASSED (%d assertions, 0 failures) ===\n", g_checks_passed);
     return 0;
 }

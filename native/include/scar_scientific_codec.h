@@ -53,8 +53,7 @@ static inline void scar_arena_reset(ScarScratchArena* arena, size_t mark_offset)
     scar_scratch_arena_release(arena, mark_offset);
 }
 
-typedef void (*ScarParallelChunkFn)(size_t chunk_idx, size_t total_chunks, void* user_ctx);
-void scar_parallel_chunks_run(size_t total_chunks, size_t min_chunks_for_mt, ScarParallelChunkFn fn, void* user_ctx);
+/* ScarParallelChunkFn & scar_parallel_chunks_run live canonically in scar_operator_core.h */
 
 /* ============================================================================
  * 2. SC2DSCAR v2 Unified 2D Biorthogonal Scar Field Codec (MIG-01, NAT-01/02)
@@ -78,6 +77,27 @@ static inline int scar_oblique_proj_validate_apply_args(
     if (in_mat == NULL || out_mat == NULL || dim == 0u || num_frames == 0u) return -1;
     if (eff_rank > SCAR_OBLIQUE_PROJ_MAX_RANK) return -1;
     if (eff_rank > 0u && (u_j == NULL || u_tilde_j == NULL)) return -1;
+    return 0;
+}
+
+static inline int scar_sci2d_validate_quant_blocks_args(
+    const float* blocks64_in,
+    size_t num_blocks,
+    uint32_t codec_mode,
+    uint8_t* out_codes,
+    float* out_scales,
+    size_t* out_in_bytes,
+    size_t* out_codes_bytes,
+    size_t* out_scales_bytes
+) {
+    if (blocks64_in == NULL || out_codes == NULL || out_scales == NULL) return -1;
+    if (num_blocks == 0u || num_blocks > (size_t)UINT32_MAX) return -1;
+    if (codec_mode != SCAR_SCI2D_CODEC_D4_VQ4 && codec_mode != SCAR_SCI2D_CODEC_GOSSET_E8) return -1;
+    if (num_blocks > (SIZE_MAX / (64u * sizeof(float)))) return -1;
+    const size_t code_stride = (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 8u : 16u;
+    if (out_in_bytes != NULL)     *out_in_bytes     = num_blocks * 64u * sizeof(float);
+    if (out_codes_bytes != NULL)  *out_codes_bytes  = num_blocks * code_stride;
+    if (out_scales_bytes != NULL) *out_scales_bytes = num_blocks * sizeof(float);
     return 0;
 }
 
@@ -301,6 +321,50 @@ static inline void scar_sci2d_build_gather_params(
     out_p->pad0             = 0u;
 }
 
+/* Single-source SC2DSCAR v2 GPU batch Block-64 quantize parameter builder (shared by Metal & CUDA) */
+static inline void scar_sci2d_build_quant_params(
+    uint32_t num_blocks,
+    uint32_t codec_mode,
+    int biorthogonal,
+    int has_signs64,
+    int has_out_rec,
+    int emit_g0_mask,
+    int init_by_rms,
+    ScarGpuSci2DQuantParams* out_p
+) {
+    if (out_p == NULL) return;
+    memset(out_p, 0, sizeof(*out_p));
+    out_p->num_blocks   = num_blocks;
+    out_p->codec_mode   = codec_mode;
+    out_p->biorthogonal = (biorthogonal != 0) ? 1u : 0u;
+    out_p->has_signs64  = (has_signs64 != 0) ? 1u : 0u;
+    out_p->has_out_rec  = (has_out_rec != 0) ? 1u : 0u;
+    out_p->emit_g0_mask = (emit_g0_mask != 0) ? 1u : 0u;
+    out_p->init_by_rms  = (init_by_rms != 0) ? 1u : 0u;
+    out_p->pad0         = 0u;
+}
+
+/* Single-source fail-closed SC2DSCAR v2 full-matrix GPU decode validator (shared by Metal & CUDA) */
+static inline int scar_sci2d_validate_decode_args(
+    const ScarBlockViewV6* view,
+    const void* out_mat,
+    size_t out_numel_cap,
+    size_t* out_numel,
+    size_t* out_bytes
+) {
+    if (view == NULL || view->base_ptr == NULL || view->byte_len < 128u ||
+        !view->is_2d || view->rows == 0u || view->cols == 0u ||
+        view->blocks_per_row == 0u || view->hdr.num_blocks == 0u || out_mat == NULL) {
+        return -1;
+    }
+    if ((size_t)view->rows > SIZE_MAX / (size_t)view->cols) return -1;
+    size_t numel = (size_t)view->rows * (size_t)view->cols;
+    if (numel == 0u || out_numel_cap < numel || numel > SIZE_MAX / sizeof(float)) return -1;
+    if (out_numel != NULL) *out_numel = numel;
+    if (out_bytes != NULL) *out_bytes = numel * sizeof(float);
+    return 0;
+}
+
 int scar_block_view_v6_bind(
     const uint8_t* base,
     size_t byte_len,
@@ -338,6 +402,26 @@ int scar_metal_sci2d_gather_blocks_zerocopy(
     float* out_blocks64
 );
 
+int scar_metal_sci2d_decode_zerocopy(
+    const ScarBlockViewV6* view,
+    float* out_mat,                 /* [view->rows * view->cols] row-major */
+    size_t out_numel_cap
+);
+
+int scar_metal_sci2d_quantize_blocks_zerocopy(
+    const float* blocks64_in,       /* [num_blocks * 64] contiguous */
+    size_t num_blocks,
+    uint32_t codec_mode,            /* SCAR_SCI2D_CODEC_D4_VQ4 or SCAR_SCI2D_CODEC_GOSSET_E8 */
+    int biorthogonal,
+    int init_by_rms,
+    int emit_g0_mask,
+    const float (*d4_lut_opt)[4],   /* Optional [256][4] (NULL -> default symmetric SC2DSCAR D4 LUT) */
+    const float* signs64_opt,       /* Optional [64] (NULL -> no sign pre/post modulation) */
+    uint8_t* out_codes,             /* [num_blocks * (E8?8:16)] */
+    float* out_scales,              /* [num_blocks] */
+    float* out_rec_opt              /* Optional [num_blocks * 64] CHG-05 post-butterfly rec */
+);
+
 int scar_metal_oblique_proj_apply_zerocopy(
     const float* u_j,               /* [dim, eff_rank] row-major */
     const float* u_tilde_j,         /* [dim, eff_rank] row-major */
@@ -358,6 +442,29 @@ int scar_cuda_sci2d_gather_blocks_async(
     void* cuda_stream_opaque
 );
 
+int scar_cuda_sci2d_decode_async(
+    const ScarBlockViewV6* view,
+    const uint8_t* d_blob_base,     /* Device-resident 8B-aligned container bytes (REQUIRED, non-NULL) */
+    float* d_out_mat,               /* Device-resident [view->rows * view->cols] row-major */
+    size_t out_numel_cap,
+    void* cuda_stream_opaque
+);
+
+int scar_cuda_sci2d_quantize_blocks_async(
+    const float* d_blocks64_in,     /* Device [num_blocks * 64] */
+    size_t num_blocks,
+    uint32_t codec_mode,            /* SCAR_SCI2D_CODEC_D4_VQ4 or SCAR_SCI2D_CODEC_GOSSET_E8 */
+    int biorthogonal,
+    int init_by_rms,
+    int emit_g0_mask,
+    const float* d_d4_lut_opt,      /* Optional device [256*4] (NULL -> canonical SC2DSCAR D4 LUT) */
+    const float* d_signs64_opt,     /* Optional device [64] (NULL -> no sign pre/post modulation) */
+    uint8_t* d_out_codes,           /* Device [num_blocks * (E8?8:16)] */
+    float* d_out_scales,            /* Device [num_blocks] */
+    float* d_out_rec_opt,           /* Optional device [num_blocks * 64] */
+    void* cuda_stream_opaque
+);
+
 int scar_cuda_oblique_proj_apply_async(
     const float* d_u_j,             /* [dim, eff_rank] device */
     const float* d_u_tilde_j,       /* [dim, eff_rank] device */
@@ -366,6 +473,14 @@ int scar_cuda_oblique_proj_apply_async(
     uint32_t dim,
     uint32_t num_frames,
     uint32_t eff_rank,
+    void* cuda_stream_opaque
+);
+
+int scar_cuda_gram_sym_f32_async(
+    const float* d_mat,             /* Device [rows, cols] row-major (computes G = M M^T [rows, rows]) */
+    float* d_gram,                  /* Device [rows, rows] row-major symmetric output */
+    uint32_t rows,
+    uint32_t cols,
     void* cuda_stream_opaque
 );
 
