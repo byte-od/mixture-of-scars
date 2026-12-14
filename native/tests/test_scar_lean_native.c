@@ -18,8 +18,7 @@
 #define _POSIX_C_SOURCE 200809L
 #endif
 
-#include "scar_cli_args.h"
-#include "scar_codec_internal.h"
+#include "scar_test_common.h"
 #include "scar_model_layout.h"
 
 #include <float.h>
@@ -32,33 +31,7 @@
 #include <sys/wait.h>
 #include <unistd.h>
 
-#define CHECK_TRUE(cond, msg)                                                              \
-    do {                                                                                   \
-        if (!(cond)) {                                                                     \
-            fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, (msg));              \
-            return 1;                                                                      \
-        }                                                                                  \
-    } while (0)
-
-static float vec_cos_f32(const float* a, const float* b, size_t n) {
-    double dot = 0.0, na = 0.0, nb = 0.0;
-    for (size_t i = 0u; i < n; ++i) {
-        double va = (double)a[i];
-        double vb = (double)b[i];
-        dot += va * vb;
-        na  += va * va;
-        nb  += vb * vb;
-    }
-    if (na <= 1e-30 || nb <= 1e-30) return 0.0f;
-    return (float)(dot / (sqrt(na) * sqrt(nb)));
-}
-
-static int has_lid_in_v9(const ScarTensorDescV9* ds, uint32_t nd, uint16_t lid) {
-    for (uint32_t i = 0u; i < nd; ++i) {
-        if (ds[i].layer_id == lid) return 1;
-    }
-    return 0;
-}
+#define CHECK_TRUE SCAR_TEST_CHECK_TRUE
 
 /* ============================================================================
  * Gate 1: scar_lean_default_config & Lean .sfield.scar v9 Container Integrity
@@ -112,14 +85,14 @@ static int test_gate1_lean_config_and_container(void) {
     }
 
     /* Verify GOLDEN_U_LANG is MANDATORY in Lean, while redundant organs & default 3D are omitted */
-    CHECK_TRUE(!has_lid_in_v9(ds, hdr.num_descriptors, SCAR_LID_VALUE_POLE), "VALUE_POLE present in Lean");
-    CHECK_TRUE(has_lid_in_v9(ds, hdr.num_descriptors, SCAR_LID_GOLDEN_U_LANG), "Mandatory GOLDEN_U_LANG missing in Lean!");
-    CHECK_TRUE(!has_lid_in_v9(ds, hdr.num_descriptors, SCAR_LID_BEHRENS_SCHARF), "BEHRENS_SCHARF present in Lean");
-    CHECK_TRUE(!has_lid_in_v9(ds, hdr.num_descriptors, SCAR_LID_POINT3D_POLES), "POINT3D_POLES present in default Lean");
-    CHECK_TRUE(!has_lid_in_v9(ds, hdr.num_descriptors, SCAR_LID_TRI_COMPASS_E8), "TRI_COMPASS_E8 present in Lean");
-    CHECK_TRUE(!has_lid_in_v9(ds, hdr.num_descriptors, SCAR_LID_POINT3D_VEL_E8), "POINT3D_VEL_E8 present in default Lean");
-    CHECK_TRUE(!has_lid_in_v9(ds, hdr.num_descriptors, (uint16_t)SCAR_LID_MIX_W_E8(0)), "MIX_W_E8 present in Lean");
-    CHECK_TRUE(!has_lid_in_v9(ds, hdr.num_descriptors, (uint16_t)SCAR_LID_MIX_F_E8(0)), "MIX_F_E8 present in Lean");
+    CHECK_TRUE(!scar_test_v9_has_lid(ds, hdr.num_descriptors, SCAR_LID_VALUE_POLE), "VALUE_POLE present in Lean");
+    CHECK_TRUE(scar_test_v9_has_lid(ds, hdr.num_descriptors, SCAR_LID_GOLDEN_U_LANG), "Mandatory GOLDEN_U_LANG missing in Lean!");
+    CHECK_TRUE(!scar_test_v9_has_lid(ds, hdr.num_descriptors, SCAR_LID_BEHRENS_SCHARF), "BEHRENS_SCHARF present in Lean");
+    CHECK_TRUE(!scar_test_v9_has_lid(ds, hdr.num_descriptors, SCAR_LID_POINT3D_POLES), "POINT3D_POLES present in default Lean");
+    CHECK_TRUE(!scar_test_v9_has_lid(ds, hdr.num_descriptors, SCAR_LID_TRI_COMPASS_E8), "TRI_COMPASS_E8 present in Lean");
+    CHECK_TRUE(!scar_test_v9_has_lid(ds, hdr.num_descriptors, SCAR_LID_POINT3D_VEL_E8), "POINT3D_VEL_E8 present in default Lean");
+    CHECK_TRUE(!scar_test_v9_has_lid(ds, hdr.num_descriptors, (uint16_t)SCAR_LID_MIX_W_E8(0)), "MIX_W_E8 present in Lean");
+    CHECK_TRUE(!scar_test_v9_has_lid(ds, hdr.num_descriptors, (uint16_t)SCAR_LID_MIX_F_E8(0)), "MIX_F_E8 present in Lean");
 
     /* Verify U_lang @ U_lang^T == I_8 (< 1e-6) */
     for (uint32_t i = 0u; i < hdr.num_descriptors; ++i) {
@@ -252,8 +225,8 @@ static int test_gate3_and_gate4_training_and_zero_drift_export(void) {
         memset(dy_ext, 0, sizeof(dy_ext));
         x_ext[0] = 1e20f; x_ext[1] = -1e20f; x_ext[2] = -0.0f; x_ext[3] = scar_bits_to_f32(0x7FC00000u);
         dy_ext[0] = 1e18f; dy_ext[1] = 2e18f;
-        scar_unit_row_2e_f32(x_ext, u_ext, 64, 1e-12f);
-        scar_unit_row_bwd_2e_f32(x_ext, u_ext, dy_ext, dx_ext, 64, 1e-12f);
+        scar_unit_row_2e_f32(x_ext, u_ext, 64, SCAR_UNIT_NORM_EPS_F32);
+        scar_unit_row_bwd_2e_f32(x_ext, u_ext, dy_ext, dx_ext, 64, SCAR_UNIT_NORM_EPS_F32);
         CHECK_TRUE(fabsf(sqrtf(u_ext[0] * u_ext[0] + u_ext[1] * u_ext[1]) - 1.0f) < 1e-5f, "1e20 unit_2e failed");
         for (int i = 0; i < 64; ++i) {
             CHECK_TRUE(scar_isfinite_f32(u_ext[i]) && scar_isfinite_f32(dx_ext[i]), "1e20/NaN bwd_2e non-finite");
@@ -261,12 +234,12 @@ static int test_gate3_and_gate4_training_and_zero_drift_export(void) {
 
         memset(x_ext, 0, sizeof(x_ext));
         x_ext[0] = 1.4e-42f; x_ext[1] = -1.4e-42f; /* deep subnormal */
-        scar_unit_row_2e_f32(x_ext, u_ext, 64, 1e-12f);
+        scar_unit_row_2e_f32(x_ext, u_ext, 64, SCAR_UNIT_NORM_EPS_F32);
         CHECK_TRUE(fabsf(sqrtf(u_ext[0] * u_ext[0] + u_ext[1] * u_ext[1]) - 1.0f) < 1e-4f, "subnormal 1e-42 unit_2e failed");
 
         memset(x_ext, 0, sizeof(x_ext));
         x_ext[0] = 0.5f * FLT_MAX; x_ext[1] = -0.5f * FLT_MAX;
-        scar_unit_row_2e_f32(x_ext, u_ext, 64, 1e-12f);
+        scar_unit_row_2e_f32(x_ext, u_ext, 64, SCAR_UNIT_NORM_EPS_F32);
         CHECK_TRUE(fabsf(sqrtf(u_ext[0] * u_ext[0] + u_ext[1] * u_ext[1]) - 1.0f) < 1e-5f, "FLT_MAX unit_2e failed");
     }
 
@@ -355,7 +328,7 @@ static int test_gate3_and_gate4_training_and_zero_drift_export(void) {
     CHECK_TRUE(scar_cpu_forward_sequence(eng_reloaded, &st_reload, batch, B, T, log_reload, NULL, act_reload, NULL) == 0,
                "reloaded engine forward failed");
 
-    float cos_drift = vec_cos_f32(log_live, log_reload, (size_t)B * T * 256u);
+    float cos_drift = scar_test_cos_f32(log_live, log_reload, (size_t)B * T * 256u);
     float max_logit_diff = 0.0f;
     for (size_t i = 0u; i < (size_t)B * T * 256u; ++i) {
         float df_i = fabsf(log_live[i] - log_reload[i]);
@@ -400,7 +373,7 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         /* Ensure high alignment across observations so pole cone kappa=-0.10 captures runtime queries */
         for (int i = 1; i < 8; ++i) {
             for (int d = 0; d < 64; ++d) q_obs[i * 64 + d] = 0.90f * q_obs[d] + 0.10f * q_obs[i * 64 + d];
-            scar_unit_row_2e_f32(q_obs + i * 64, q_obs + i * 64, 64, 1e-12f);
+            scar_unit_row_2e_f32(q_obs + i * 64, q_obs + i * 64, 64, SCAR_UNIT_NORM_EPS_F32);
         }
         CHECK_TRUE(uscar_v2_mint_rrr_cartridge(&umv, 0xCAFEBABE1234ULL, q_obs, y_obs, 8, 4u, 1e-3f, -0.50f) == 0,
                    "uscar_v2_mint_rrr_cartridge failed");
@@ -483,7 +456,7 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         scar_cpu_forward_sequence(eng_with_u, &s_wu, b_seq, 1u, 32u, l_wu, NULL, NULL, NULL);
         scar_cpu_forward_sequence(eng_no_u,   &s_nu, b_seq, 1u, 32u, l_nu, NULL, NULL, NULL);
 
-        CHECK_TRUE(vec_cos_f32(l_tr, l_wu, 32u * 256u) > 0.999999f, "Rank-20 + USCARv2 export parity failed");
+        CHECK_TRUE(scar_test_cos_f32(l_tr, l_wu, 32u * 256u) > 0.999999f, "Rank-20 + USCARv2 export parity failed");
         float uscar_delta = 0.0f;
         for (int i = 0; i < 32 * 256; ++i) {
             float d = fabsf(l_wu[i] - l_nu[i]);
@@ -509,8 +482,8 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         memcpy(&h128, mv128.base_ptr, sizeof(h128));
         CHECK_TRUE((h128.flags & SCAR_SFIELD_FLAG_LEAN_CORE) != 0u, "Expanded model lost SCAR_SFIELD_FLAG_LEAN_CORE");
         const ScarTensorDescV9* ds128 = (const ScarTensorDescV9*)((const uint8_t*)mv128.base_ptr + h128.desc_offset);
-        CHECK_TRUE(!has_lid_in_v9(ds128, h128.num_descriptors, SCAR_LID_TRI_COMPASS_E8), "Expanded Lean added TRI_COMPASS");
-        CHECK_TRUE(!has_lid_in_v9(ds128, h128.num_descriptors, (uint16_t)SCAR_LID_MIX_W_E8(0)), "Expanded Lean added MIX_W");
+        CHECK_TRUE(!scar_test_v9_has_lid(ds128, h128.num_descriptors, SCAR_LID_TRI_COMPASS_E8), "Expanded Lean added TRI_COMPASS");
+        CHECK_TRUE(!scar_test_v9_has_lid(ds128, h128.num_descriptors, (uint16_t)SCAR_LID_MIX_W_E8(0)), "Expanded Lean added MIX_W");
         scar_mmap_close(&mv128);
 
         ScarCpuEngine *eng64 = NULL, *eng128 = NULL;
@@ -555,7 +528,7 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
             if (df_i > max_l_err) max_l_err = df_i;
         }
         float act_err = max_l_err / max_l_abs;
-        float cos_iso = vec_cos_f32(l64, l128, 32u * 256u);
+        float cos_iso = scar_test_cos_f32(l64, l128, 32u * 256u);
 
         CHECK_TRUE(w_pad_err == 0.0f && w_fast_err < 1e-6f, "Isometric Lean 64->128 w_fast_err >= 1e-6 or pad != 0!");
         CHECK_TRUE(act_err < 1e-5f && cos_iso > 0.999999f, "Isometric Lean 64->128 act_err >= 1e-5!");
@@ -621,7 +594,7 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         scar_cpu_bus_state_init(e1_128, 1u, &es1_128);
         float l1_128[32 * 256];
         scar_cpu_forward_sequence(e1_128, &es1_128, b_seq, 1u, 32u, l1_128, NULL, NULL, NULL);
-        float cos_pt_iso = vec_cos_f32(l1, l1_128, 32u * 256u);
+        float cos_pt_iso = scar_test_cos_f32(l1, l1_128, 32u * 256u);
         CHECK_TRUE(cos_pt_iso > 0.999999f, "ProperTime SO(2) broke isometric 64->128 expansion!");
         scar_cpu_bus_state_free(&es1_128);
         scar_cpu_engine_free(e1_128);
@@ -696,8 +669,8 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
                     z_p[d] = zw0[d] + eps * dz[d];
                     z_m[d] = zw0[d] - eps * dz[d];
                 }
-                scar_unit_row_2e_f32(z_p, z_p, 64, 1e-12f);
-                scar_unit_row_2e_f32(z_m, z_m, 64, 1e-12f);
+                scar_unit_row_2e_f32(z_p, z_p, 64, SCAR_UNIT_NORM_EPS_F32);
+                scar_unit_row_2e_f32(z_m, z_m, 64, SCAR_UNIT_NORM_EPS_F32);
                 CHECK_TRUE(scar_lean_cpu_point_flow_3d_infer(t3d, z_p, 16u, 4u, xyz_p) == 0 &&
                            scar_lean_cpu_point_flow_3d_infer(t3d, z_m, 16u, 4u, xyz_m) == 0,
                            "BUG-25 3D central FD infer failed");
@@ -750,7 +723,7 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
             CHECK_TRUE(stit.ring_len == 16u && stit.biorth_slots == 16u, "Promoted Titan missing Ring/DualWheel state");
             float l_tit[32 * 256], zw_tit[128], xyz_tit[48];
             CHECK_TRUE(scar_cpu_forward_sequence(etit, &stit, b_seq, 1u, 32u, l_tit, NULL, NULL, NULL) == 0, "forward promoted Titan failed");
-            float cos_prom = vec_cos_f32(l0, l_tit, 32u * 256u);
+            float cos_prom = scar_test_cos_f32(l0, l_tit, 32u * 256u);
             CHECK_TRUE(cos_prom > 0.999999f, "Zero-shock Lean -> Titan promotion drifted on Day-0!");
             CHECK_TRUE(scar_cpu_encode_world_prompt(etit, b_seq, 32u, zw_tit) == 0, "encode_world_prompt Titan failed");
             CHECK_TRUE(scar_cpu_point_flow_3d_infer(etit, zw_tit, 16u, 4u, xyz_tit) == 0, "Promoted Titan 3D infer failed");
@@ -826,7 +799,7 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
             n_ana += (double)g_ana[d] * (double)g_ana[d];
             n_fd  += (double)g_fd[d]  * (double)g_fd[d];
         }
-        float cos_fd = vec_cos_f32(g_ana, g_fd, (size_t)D_fd);
+        float cos_fd = scar_test_cos_f32(g_ana, g_fd, (size_t)D_fd);
         double ratio = sqrt(n_fd) / fmax(sqrt(n_ana), 1e-12);
         CHECK_TRUE(cos_fd > 0.999f && ratio >= 0.98 && ratio <= 1.02,
                    "BUG-14 2-tile Lie-Trotter dt central FD mismatch");
@@ -843,17 +816,18 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         uint8_t cg[64 * 16];
         for (int i = 0; i < N * I; ++i) xg[i] = scar_noble8_kronecker_dither(71ULL, i / I, i % I);
         for (int i = 0; i < I; ++i) sg[i] = scar_rademacher_sign(13ULL, i & 63);
-        for (int i = 0; i < O * (I / 8); ++i) cg[i] = (uint8_t)((i * 29u + 5u) & 0xFFu);
+        for (uint64_t i = 0ULL; i < scar_op_e8_bytes((uint32_t)O, (uint32_t)I); ++i) cg[i] = (uint8_t)((i * 29u + 5u) & 0xFFu);
 
         const int rs_list[2] = {5, 13};
         const uint8_t poisons[2] = {0xAAu, 0xAAu};
         for (int ri = 0; ri < 2; ++ri) {
             int rs = rs_list[ri];
-            int tb_st = (rs + 3) >> 2;
-            uint8_t* ta = (uint8_t*)malloc((size_t)rs * (I / 4));
-            uint8_t* tb = (uint8_t*)malloc((size_t)O * tb_st);
-            for (int i = 0; i < rs * (I / 4); ++i) ta[i] = scar_pack_ternary4(1, 0, -1, 1);
-            uint8_t keep = (uint8_t)((1u << (2u * (uint32_t)(rs & 3))) - 1u);
+            int tb_st = (int)scar_ternary_row_bytes((uint32_t)rs);
+            uint64_t ta_nb = scar_op_ta_bytes((uint32_t)rs, (uint32_t)I);
+            uint8_t* ta = (uint8_t*)malloc((size_t)ta_nb);
+            uint8_t* tb = (uint8_t*)malloc((size_t)scar_op_tb_bytes((uint32_t)O, (uint32_t)rs));
+            for (uint64_t i = 0ULL; i < ta_nb; ++i) ta[i] = scar_pack_ternary4(1, 0, -1, 1);
+            uint8_t keep = scar_ternary_tail_mask((uint32_t)rs);
             uint8_t pois = (uint8_t)(poisons[ri] & (uint8_t)(~keep));
             for (int o = 0; o < O; ++o) {
                 for (int q = 0; q < tb_st; ++q) tb[(size_t)o * tb_st + q] = scar_pack_ternary4(-1, 1, 0, 1);
@@ -965,7 +939,7 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         CHECK_TRUE(scar_lean_cpu_forward_sequence(tr18, &st18_e, b_seq, 1u, 32u, l18_a, NULL, NULL, NULL) == 0 &&
                    scar_cpu_forward_sequence(e18, &se18, b_seq, 1u, 32u, l18_b, NULL, NULL, NULL) == 0,
                    "BUG-18 forward failed");
-        CHECK_TRUE(vec_cos_f32(l18_a, l18_b, 32u * 256u) > 0.999999f, "BUG-18 0.0-drift export failed");
+        CHECK_TRUE(scar_test_cos_f32(l18_a, l18_b, 32u * 256u) > 0.999999f, "BUG-18 0.0-drift export failed");
         scar_cpu_bus_state_free(&st18_e);
         scar_cpu_bus_state_free(&se18);
         scar_cpu_engine_free(e18);
@@ -1032,7 +1006,7 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
                 float* l_rel = (float*)malloc((size_t)B_wy * T_wy * 256u * sizeof(float));
                 CHECK_TRUE(scar_cpu_forward_sequence(ewy, &sewy, seq_wy, B_wy, T_wy, l_rel, NULL, NULL, NULL) == 0,
                            "BUG-27 reloaded forward failed");
-                CHECK_TRUE(vec_cos_f32(logits_wy[wi], l_rel, (size_t)B_wy * T_wy * 256u) > 0.999999f,
+                CHECK_TRUE(scar_test_cos_f32(logits_wy[wi], l_rel, (size_t)B_wy * T_wy * 256u) > 0.999999f,
                            "BUG-27 export round-trip logit_cos failed");
                 free(l_rel);
                 scar_cpu_bus_state_free(&sewy);
@@ -1045,7 +1019,7 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         for (int wi = 1; wi < 3; ++wi) {
             CHECK_TRUE(fabsf(m_wy[wi].loss_total - m_wy[0].loss_total) < 1e-5f, "BUG-27 wy_chunk_size loss_total mismatch");
             CHECK_TRUE(fabsf(m_wy[wi].grad_norm  - m_wy[0].grad_norm)  < 1e-5f, "BUG-27 wy_chunk_size grad_norm mismatch");
-            CHECK_TRUE(vec_cos_f32(logits_wy[wi], logits_wy[0], (size_t)B_wy * T_wy * 256u) > 0.999999f,
+            CHECK_TRUE(scar_test_cos_f32(logits_wy[wi], logits_wy[0], (size_t)B_wy * T_wy * 256u) > 0.999999f,
                        "BUG-27 wy_chunk_size forward logit_cos mismatch");
         }
         for (int wi = 0; wi < 3; ++wi) free(logits_wy[wi]);
@@ -1154,8 +1128,7 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         float l_cos0 = 0.0f, l_cos_end = 0.0f;
         for (int s = 0; s < 8; ++s) {
             memset(s_cos.arena_ptr, 0, s_cos.total_allocated_bytes);
-            float prog = (float)s / 7.0f;
-            float sc = 0.10f + 0.90f * 0.5f * (1.0f + cosf(3.14159265358979323846f * prog));
+            float sc = scar_cli_cosine_lr_scale((uint32_t)s, 8u, 1, 0.10f);
             ScarLeanStepMetrics mc;
             CHECK_TRUE(scar_lean_cpu_train_step_no_grad(t_cos, &s_cos, b_seq, NULL, 2u, 32u, 0.08f * sc, 0.08f * sc, &mc) == 0 &&
                        mc.nan_inf_count == 0u,
@@ -1382,14 +1355,12 @@ static int test_gate6_lean_3d_unified_scar_rank5(void) {
                 CHECK_TRUE(ds[i].rank == 5u && scar_isfinite_f32(ds[i].gamma_scar), "Gate 6: P3D_E8 rank != 5");
                 seen_e8 = 1;
             } else if (ds[i].layer_id == (uint16_t)SCAR_LID_POINT3D_VEL_TA) {
-                CHECK_TRUE(ds[i].rows == 5u && ds[i].cols == 128u && ds[i].byte_len == 5u * 32u, "Gate 6: P3D_TA dims invalid");
+                CHECK_TRUE(ds[i].rows == 5u && ds[i].cols == 128u && ds[i].byte_len == scar_op_ta_bytes(5u, 128u), "Gate 6: P3D_TA dims invalid");
                 seen_ta = 1;
             } else if (ds[i].layer_id == (uint16_t)SCAR_LID_POINT3D_VEL_TB) {
-                CHECK_TRUE(ds[i].rows == 64u && ds[i].cols == 5u && ds[i].byte_len == 64u * 2u, "Gate 6: P3D_TB dims invalid");
-                const uint8_t* tb = b + ds[i].byte_offset;
-                for (uint32_t r = 0u; r < 64u; ++r) {
-                    CHECK_TRUE((tb[r * 2u + 1u] & 0xFCu) == 0u, "Gate 6: P3D_TB trailing 2-bit slots unmasked");
-                }
+                CHECK_TRUE(ds[i].rows == 64u && ds[i].cols == 5u && ds[i].byte_len == scar_op_tb_bytes(64u, 5u), "Gate 6: P3D_TB dims invalid");
+                CHECK_TRUE(scar_test_check_2bit_ternary(b + ds[i].byte_offset, 64u, 5u),
+                           "Gate 6: P3D_TB trailing 2-bit slots unmasked or invalid");
                 seen_tb = 1;
             }
         }
@@ -1535,8 +1506,8 @@ static int test_gate7_m71_multicycle_and_goldenslice_adjoint(void) {
     {
         ScarMmapView mv0;
         CHECK_TRUE(scar_mmap_open(p_u0, 0, &mv0) == 0, "Gate 7b FD: mmap u0 failed");
-        uint8_t* img_copy = NULL;
-        CHECK_TRUE(posix_memalign((void**)&img_copy, 64u, mv0.byte_len) == 0 && img_copy != NULL, "Gate 7b FD: OOM");
+        uint8_t* img_copy = (uint8_t*)scar_aligned_alloc64(mv0.byte_len);
+        CHECK_TRUE(img_copy != NULL, "Gate 7b FD: OOM");
         float* log_fd = (float*)malloc(2u * 64u * 256u * sizeof(float));
         CHECK_TRUE(log_fd != NULL, "Gate 7b FD: OOM logits");
         double loss_pm[2] = { 0.0, 0.0 };
@@ -1556,9 +1527,8 @@ static int test_gate7_m71_multicycle_and_goldenslice_adjoint(void) {
                 gu[i] = (float)((double)u0[i] + signs_pm[side] * ((double)u_step1[i] - (double)u0[i]));
             }
             dgf->tensor_crc32 = scar_crc32_compute(img_copy + dgf->byte_offset, (size_t)dgf->byte_len, 0u);
-            hf.payload_crc32  = scar_crc32_compute(img_copy + sizeof(ScarFieldHeaderV9), mv0.byte_len - sizeof(ScarFieldHeaderV9), 0u);
-            hf.hdr_crc32      = scar_crc32_compute(&hf, offsetof(ScarFieldHeaderV9, hdr_crc32), 0u);
             memcpy(img_copy, &hf, sizeof(hf));
+            scar_test_reseal_v9_hdr_payload_only(img_copy, mv0.byte_len);
 
             FILE* f_fd = fopen(p_bad, "wb");
             CHECK_TRUE(f_fd != NULL && fwrite(img_copy, 1u, mv0.byte_len, f_fd) == mv0.byte_len,

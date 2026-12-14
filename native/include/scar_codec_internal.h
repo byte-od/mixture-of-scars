@@ -10,11 +10,176 @@
 #define SCAR_CODEC_INTERNAL_H
 
 #include "scar_model_layout.h"
+#include "scar_operator_core.h"
 #include <stdio.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
+
+/* ============================================================================
+ * 0. Alignment-Safe Load/Store, Overflow-Safe Size/Arena & Shared Micro-Helpers
+ * ============================================================================ */
+
+static inline int scar_checked_mul_sz(size_t a, size_t b, size_t* out) {
+    if (out == NULL) return -1;
+    if (a != 0u && b > SIZE_MAX / a) return -1;
+    *out = a * b;
+    return 0;
+}
+
+static inline int scar_checked_mul3_sz(size_t a, size_t b, size_t c, size_t* out) {
+    size_t ab = 0u;
+    if (scar_checked_mul_sz(a, b, &ab) != 0) return -1;
+    return scar_checked_mul_sz(ab, c, out);
+}
+
+static inline int scar_checked_add_align64(size_t* cur_io, size_t bytes, size_t* out_off) {
+    if (cur_io == NULL || bytes > SIZE_MAX - 63u) return -1;
+    size_t al = (bytes == 0u) ? 64u : SCAR_ALIGN64(bytes);
+    if (al > SIZE_MAX - *cur_io) return -1;
+    if (out_off != NULL) *out_off = *cur_io;
+    *cur_io += al;
+    return 0;
+}
+
+static inline int scar_arena_has_room(const ScarScratchArena* arena, size_t need) {
+    if (arena == NULL || arena->base == NULL) return 0;
+    if (arena->used > SIZE_MAX - 63u) return 0;
+    size_t aoff = SCAR_ALIGN64(arena->used);
+    return (aoff <= arena->cap && (arena->cap - aoff) >= need) ? 1 : 0;
+}
+
+static inline uint16_t scar_ld_u16(const void* p) {
+    uint16_t v = 0u;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline int16_t scar_ld_i16(const void* p) {
+    int16_t v = 0;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline uint32_t scar_ld_u32(const void* p) {
+    uint32_t v = 0u;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline uint64_t scar_ld_u64(const void* p) {
+    uint64_t v = 0ULL;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline float scar_ld_f32(const void* p) {
+    float v = 0.0f;
+    memcpy(&v, p, sizeof(v));
+    return v;
+}
+
+static inline void scar_st_u16(void* p, uint16_t v) {
+    memcpy(p, &v, sizeof(v));
+}
+
+static inline void scar_st_u32(void* p, uint32_t v) {
+    memcpy(p, &v, sizeof(v));
+}
+
+static inline void scar_st_u64(void* p, uint64_t v) {
+    memcpy(p, &v, sizeof(v));
+}
+
+static inline void scar_st_f32(void* p, float v) {
+    memcpy(p, &v, sizeof(v));
+}
+
+static inline uint16_t scar_ld_be16(const uint8_t* p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static inline uint32_t scar_ld_be32(const uint8_t* p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
+}
+
+static inline uint64_t scar_ld_be64(const uint8_t* p) {
+    return ((uint64_t)scar_ld_be32(p) << 32) | (uint64_t)scar_ld_be32(p + 4u);
+}
+
+static inline uint16_t scar_ld_le16(const uint8_t* p) {
+    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
+}
+
+static inline int16_t scar_ld_le_i16(const uint8_t* p) {
+    uint16_t u = scar_ld_le16(p);
+    int16_t v;
+    memcpy(&v, &u, sizeof(v));
+    return v;
+}
+
+static inline uint32_t scar_ld_le32(const uint8_t* p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
+           ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+/* Overflow-free byte-range overlap check for pointer aliasing guards (C99/C++20). */
+static inline int scar_byte_ranges_overlap(const void* a, size_t an, const void* b, size_t bn) {
+    if (a == NULL || b == NULL || an == 0u || bn == 0u) return 0;
+    uintptr_t a0 = (uintptr_t)a;
+    uintptr_t b0 = (uintptr_t)b;
+    return (a0 < b0) ? ((b0 - a0) < an) : ((a0 - b0) < bn);
+}
+
+/* Single-source causal lookback byte helper across current window + recent_bytes[<=64]:
+ * cur_pos >= 0 reads seq[cur_pos]; cur_pos < 0 reads recent_bytes[recent_len + cur_pos], or -1 if OOB. */
+static inline int scar_causal_byte_at(
+    const uint8_t* recent_bytes,
+    uint32_t recent_len,
+    const uint8_t* seq,
+    int cur_pos
+) {
+    if (cur_pos >= 0) {
+        return (int)seq[cur_pos];
+    }
+    int hist_idx = (int)recent_len + cur_pos;
+    if (recent_bytes != NULL && hist_idx >= 0 && hist_idx < (int)recent_len) {
+        return (int)recent_bytes[hist_idx];
+    }
+    return -1;
+}
+
+void* scar_aligned_alloc64(size_t byte_len);
+int   scar_cmp_f64_asc(const void* a, const void* b);
+double scar_monotonic_seconds(void);
+static inline double scar_monotonic_ms(void) {
+    return scar_monotonic_seconds() * 1000.0;
+}
+const char* scar_grow_trigger_str(uint32_t reason, int verbose);
+int scar_sfield_v9_peek_header_file(const char* path, ScarFieldHeaderV9* out_hdr);
+int scar_cli_check_path_aliasing(
+    const char* prog_tag,
+    const char* const* out_names,
+    const char* const* out_paths,
+    size_t n_out,
+    const char* const* in_names,
+    const char* const* in_paths,
+    size_t n_in
+);
+void scar_canonical_eval_print_summary(const char* tag, const ScarCanonicalEvalReport* rep);
+
+typedef struct {
+    FILE*       fp;
+    char*       tmp_path;
+    const char* dst_path;
+} ScarAtomicFile;
+
+int  scar_atomic_file_open(ScarAtomicFile* af, const char* dst_path, const char* fdopen_mode);
+int  scar_atomic_file_commit(ScarAtomicFile* af);
+void scar_atomic_file_abort(ScarAtomicFile* af);
 
 /* ============================================================================
  * 1. SIMD LUTs, Dot/AXPY, Fast Conway-Sloane E8 & Tall Jacobi-SVD
@@ -23,6 +188,9 @@ extern "C" {
 void scar_ensure_global_luts(void);
 const float (*scar_get_canonical_e8_lut(void))[8];
 const float (*scar_get_d4_lut256(void))[4];
+const float*  scar_get_canonical_signs64(void);
+const float (*scar_sci_get_default_d4_lut(void))[4];
+const float*  scar_sci_get_default_signs64(void);
 float scar_simd_dot_f32(const float* a, const float* b, int n);
 void scar_simd_axpy_f32(float alpha, const float* x, float* y, int n);
 uint8_t scar_conway_sloane_encode_vec8_fast(const float x_raw[8]);
@@ -107,6 +275,25 @@ void scar_sym_jacobi_eig_f64(
 
 /* Shared perceptual rolling byte-wave accumulation & world-prompt encoding (CPU engine / Lean / CLI) */
 void scar_add_rolled64_f32(float* dst, const float* src, uint32_t D, int shift, float scale);
+void scar_frontend_wave_rep_morpheme_step_f32(
+    const uint8_t* recent,
+    uint32_t recent_len,
+    const uint8_t* seq,
+    int t_pos,
+    const float* byte_form_poles,
+    const float* byte_world_poles,
+    uint32_t d_form,
+    uint32_t d_world,
+    uint32_t vocab_size,
+    const float ngram_w[SCAR_WAVE_NUM_TAPS],
+    float* acc_f_buf,
+    float* acc_w_buf,
+    float* m_span_raw_buf,
+    float* m_span_unit_opt,
+    float* hw_pre_unit_opt,
+    float* out_hf,
+    float* out_hw
+);
 void scar_encode_world_prompt_f32(
     const float* byte_world_poles,
     uint32_t vocab_size,
@@ -115,6 +302,18 @@ void scar_encode_world_prompt_f32(
     size_t len,
     float* out_world_unit
 );
+
+/* Canonical SZR6 v1 flag bits (v2 uses SCAR_ZND_FLAG_* in scar_scientific_codec.h, where bit 0/1 are swapped) */
+#define SCAR_SZR6_V1_FLAG_AUTH  1u
+#define SCAR_SZR6_V1_FLAG_RAW   2u
+
+/* Inspects an SZR6 container buffer: returns 1 for v1 (<f4 32B hdr), 2 for v2 (N-D 64B hdr), 0 if invalid. */
+static inline int scar_szr6_inspect_version(const uint8_t* src, size_t src_len) {
+    if (src == NULL || src_len < 32u || memcmp(src, "SZR6", 4u) != 0) return 0;
+    if (memcmp(src + 4u, "<f4\0\0\0\0\0", 8u) == 0) return 1;
+    if (src_len >= 64u && scar_ld_u16(src + 4u) == 2u) return 2;
+    return 0;
+}
 
 /* Cross-delegation hooks between SZR6 v1 (scar_zarr3_codec.c) and SZR6 v2 (scar_scientific_nd_zarr.c) */
 size_t scar_zarr3_decode_f32_v1_internal(
@@ -188,8 +387,40 @@ int scar_build_crystal_model_v9_to_alloc(
 );
 
 /* ============================================================================
- * 3. USCARv2 Host Helpers (Single Source shared with CUDA/Metal)
+ * 3. USCARv2 Host Helpers (Single Source shared with CUDA/Metal/Scientific)
  * ============================================================================ */
+
+uint32_t uscar_v2_compute_slot_crc(
+    const uint8_t* base,
+    const UScarCartridgeMeta* mc,
+    uint32_t dw,
+    uint32_t db
+);
+
+int uscar_v2_validate_cartridge_slot(
+    const uint8_t* base,
+    size_t file_len,
+    const UScarHeaderV2* hdr,
+    const UScarCartridgeMeta* mc,
+    int verify_crc,
+    size_t* out_slot_off,
+    size_t* out_slot_len
+);
+
+/* Single-source Law-10 fail-closed USCARv2 dimension verifier / optional creator:
+ *   require_writable:  1 = open RW (rejects read-only 0444), 0 = open RO
+ *   create_if_missing: >0 = create on ENOENT, 0 = allow missing (deferred), <0 = fail on ENOENT
+ *   Returns: 0 = OK, -4 = existing valid USCARv2 has mismatched (d_world, d_bus), -1 = error */
+int uscar_v2_verify_or_create_for_dim(
+    const char* uscar_path,
+    uint32_t d_world,
+    uint32_t d_bus,
+    uint32_t num_buckets,
+    uint32_t max_leaf_cap,
+    uint32_t max_rank,
+    int require_writable,
+    int create_if_missing
+);
 
 void uscar_v2_refresh_bucket_duals(
     uint8_t* base,

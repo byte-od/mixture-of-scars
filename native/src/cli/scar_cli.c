@@ -86,17 +86,15 @@ static int cmd_info(const char* path) {
                h.version, nd_raw_tag, mv.byte_len, h.ndim, nd_numel, h.k_spec, h.num_3d_spikes, ok ? "OK" : "FAIL");
         rc = ok ? 0 : 2;
     } else if (memcmp(p, "SZR6", 4u) == 0) {
-        uint16_t zver = 0u;
-        memcpy(&zver, p + 4u, sizeof(uint16_t));
-        if (memcmp(p + 4u, "<f4\0\0\0\0\0", 8u) == 0) {
-            uint32_t ndim = 0u;
-            memcpy(&ndim, p + 12u, sizeof(uint32_t));
+        int zver_kind = scar_szr6_inspect_version(p, mv.byte_len);
+        if (zver_kind == 1) {
+            uint32_t ndim = scar_ld_u32(p + 12u);
             size_t z_numel = scar_zarr3_decode_f32(p, mv.byte_len, NULL, 0u);
             int ok = (z_numel > 0u);
             printf("Container: SZR6 v1 (<f4) | bytes=%zu | ndim=%u | numel=%zu | crc=%s\n",
                    mv.byte_len, ndim, z_numel, ok ? "OK" : "FAIL");
             rc = ok ? 0 : 2;
-        } else if (mv.byte_len >= 64u && zver == 2u) {
+        } else if (zver_kind == 2) {
             ScarZarr3NdHeaderV2 h;
             memcpy(&h, p, sizeof(h));
             int ok = (scar_zarr3_nd_verify_v2_bytes(p, mv.byte_len, &h) == 0);
@@ -149,15 +147,6 @@ static int cmd_info(const char* path) {
 
     scar_mmap_close(&mv);
     return rc;
-}
-
-static int has_help_flag(int argc, char** argv) {
-    for (int i = 2; i < argc; ++i) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            return 1;
-        }
-    }
-    return 0;
 }
 
 static int parse_f32_nonneg(const char* flag, const char* s, float* out_v) {
@@ -233,7 +222,7 @@ static int write_bytes_to_file(const char* path, const uint8_t* data, size_t len
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
+    if (argc < 2 || scar_cli_is_help_arg(argv[1])) {
         print_usage(argv[0]);
         return (argc < 2) ? 1 : 0;
     }
@@ -241,11 +230,11 @@ int main(int argc, char** argv) {
     const char* cmd = argv[1];
 
     if (strcmp(cmd, "info") == 0) {
-        if (has_help_flag(argc, argv)) {
+        if (argc == 3 && scar_cli_is_help_arg(argv[2])) {
             print_usage(argv[0]);
             return 0;
         }
-        if (argc != 3) {
+        if (argc != 3 || scar_cli_is_flag_or_help_arg(argv[2])) {
             fprintf(stderr, "Error: `info` requires <container_file>\n");
             return 1;
         }
@@ -253,11 +242,11 @@ int main(int argc, char** argv) {
     }
 
     if (strcmp(cmd, "compress") == 0) {
-        if (has_help_flag(argc, argv)) {
+        if (argc == 3 && scar_cli_is_help_arg(argv[2])) {
             print_usage(argv[0]);
             return 0;
         }
-        if (argc < 4 || strncmp(argv[2], "--", 2) == 0 || strncmp(argv[3], "--", 2) == 0) {
+        if (argc < 4 || scar_cli_is_flag_or_help_arg(argv[2]) || scar_cli_is_flag_or_help_arg(argv[3])) {
             fprintf(stderr, "Error: `compress` requires <in_f32.bin> <out.scar>\n");
             return 1;
         }
@@ -274,7 +263,10 @@ int main(int argc, char** argv) {
         uint64_t nd_prod = 0ULL;
         memset(nd_shape, 0, sizeof(nd_shape));
         for (int i = 4; i < argc; ++i) {
-            if (strcmp(argv[i], "--vq4") == 0) {
+            if (scar_cli_is_help_arg(argv[i])) {
+                print_usage(argv[0]);
+                return 0;
+            } else if (strcmp(argv[i], "--vq4") == 0) {
                 use_e8 = 0;
             } else if (strcmp(argv[i], "--e8") == 0) {
                 use_e8 = 1;
@@ -533,11 +525,11 @@ int main(int argc, char** argv) {
     }
 
     if (strcmp(cmd, "decompress") == 0) {
-        if (has_help_flag(argc, argv)) {
+        if (argc == 3 && scar_cli_is_help_arg(argv[2])) {
             print_usage(argv[0]);
             return 0;
         }
-        if (argc != 4 || strncmp(argv[2], "--", 2) == 0 || strncmp(argv[3], "--", 2) == 0) {
+        if (argc != 4 || scar_cli_is_flag_or_help_arg(argv[2]) || scar_cli_is_flag_or_help_arg(argv[3])) {
             fprintf(stderr, "Error: `decompress` requires <in.scar|.scarnd|.szr6> <out_f32.bin>\n");
             return 1;
         }
@@ -600,11 +592,11 @@ int main(int argc, char** argv) {
     }
 
     if (strcmp(cmd, "gather") == 0) {
-        if (has_help_flag(argc, argv)) {
+        if (argc == 3 && scar_cli_is_help_arg(argv[2])) {
             print_usage(argv[0]);
             return 0;
         }
-        if (argc < 4 || strncmp(argv[2], "--", 2) == 0 || strncmp(argv[3], "--", 2) == 0) {
+        if (argc < 4 || scar_cli_is_flag_or_help_arg(argv[2]) || scar_cli_is_flag_or_help_arg(argv[3])) {
             fprintf(stderr, "Error: `gather` requires <in_sci2d.scar> <out_blk64.bin> --row <R> --col-block <CB>\n");
             return 1;
         }
@@ -613,7 +605,10 @@ int main(int argc, char** argv) {
         uint32_t row_idx = 0u, col_block_idx = 0u;
         int has_row = 0, has_cb = 0;
         for (int i = 4; i < argc; ++i) {
-            if (strcmp(argv[i], "--row") == 0) {
+            if (scar_cli_is_help_arg(argv[i])) {
+                print_usage(argv[0]);
+                return 0;
+            } else if (strcmp(argv[i], "--row") == 0) {
                 if (i + 1 >= argc) {
                     fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
                     return 1;
@@ -684,11 +679,11 @@ int main(int argc, char** argv) {
     }
 
     if (strcmp(cmd, "build-v9") == 0) {
-        if (has_help_flag(argc, argv)) {
+        if (argc == 3 && scar_cli_is_help_arg(argv[2])) {
             print_usage(argv[0]);
             return 0;
         }
-        if (argc < 3 || strncmp(argv[2], "--", 2) == 0) {
+        if (argc < 3 || scar_cli_is_flag_or_help_arg(argv[2])) {
             fprintf(stderr, "Error: `build-v9` requires <out.sfield.scar>\n");
             return 1;
         }
@@ -698,15 +693,15 @@ int main(int argc, char** argv) {
         uint32_t scar_rank = 0u;
         int      has_scar_rank = 0;
         for (int i = 3; i < argc; ++i) {
-            if (strcmp(argv[i], "--dim") == 0) {
+            if (scar_cli_is_help_arg(argv[i])) {
+                print_usage(argv[0]);
+                return 0;
+            } else if (strcmp(argv[i], "--dim") == 0) {
                 if (i + 1 >= argc) {
                     fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
                     return 1;
                 }
-                if (parse_u32_bounded("--dim", argv[++i], 64u, 65472u, &dim) != 0 || (dim & 63u) != 0u) {
-                    if ((dim & 63u) != 0u) {
-                        fprintf(stderr, "Error: '--dim' (%u) must be an exact multiple of 64 in [64, 65472]\n", dim);
-                    }
+                if (scar_cli_parse_u32_mult64("Error:", "--dim", argv[++i], 0, &dim) != 0) {
                     return 1;
                 }
             } else if (strcmp(argv[i], "--cycles") == 0) {
@@ -750,17 +745,20 @@ int main(int argc, char** argv) {
     }
 
     if (strcmp(cmd, "pack-shard") == 0) {
-        if (has_help_flag(argc, argv)) {
+        if (argc == 3 && scar_cli_is_help_arg(argv[2])) {
             print_usage(argv[0]);
             return 0;
         }
-        if (argc < 4 || strncmp(argv[2], "--", 2) == 0 || strncmp(argv[3], "--", 2) == 0) {
+        if (argc < 4 || scar_cli_is_flag_or_help_arg(argv[2]) || scar_cli_is_flag_or_help_arg(argv[3])) {
             fprintf(stderr, "Error: `pack-shard` requires <in_utf8.txt> <out.scarshard>\n");
             return 1;
         }
         uint32_t seq_len = 4096u;
         for (int i = 4; i < argc; ++i) {
-            if (strcmp(argv[i], "--seq-len") == 0) {
+            if (scar_cli_is_help_arg(argv[i])) {
+                print_usage(argv[0]);
+                return 0;
+            } else if (strcmp(argv[i], "--seq-len") == 0) {
                 if (i + 1 >= argc) {
                     fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
                     return 1;
@@ -792,11 +790,11 @@ int main(int argc, char** argv) {
     }
 
     if (strcmp(cmd, "infer") == 0) {
-        if (has_help_flag(argc, argv)) {
+        if (argc == 3 && scar_cli_is_help_arg(argv[2])) {
             print_usage(argv[0]);
             return 0;
         }
-        if (argc < 4 || strncmp(argv[2], "--", 2) == 0) {
+        if (argc < 4 || scar_cli_is_flag_or_help_arg(argv[2])) {
             fprintf(stderr, "Error: `infer` requires <model.sfield.scar> <prompt_utf8>\n");
             return 1;
         }
@@ -804,12 +802,13 @@ int main(int argc, char** argv) {
         const char* prompt = argv[3];
         const char* uscar_path = NULL;
         for (int i = 4; i < argc; ++i) {
-            if (strcmp(argv[i], "--uscar") == 0) {
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
+            if (scar_cli_is_help_arg(argv[i])) {
+                print_usage(argv[0]);
+                return 0;
+            } else if (strcmp(argv[i], "--uscar") == 0) {
+                if (scar_cli_parse_path_arg("Error:", "--uscar", argc, argv, &i, &uscar_path) != 0) {
                     return 1;
                 }
-                uscar_path = argv[++i];
             } else {
                 fprintf(stderr, "Error: unknown argument '%s'\n", argv[i]);
                 return 1;
@@ -817,26 +816,9 @@ int main(int argc, char** argv) {
         }
         uint32_t vocab_size = 256u;
         {
-            ScarMmapView hmv;
-            memset(&hmv, 0, sizeof(hmv));
-            hmv.fd = -1;
-            if (scar_mmap_open(sfield_path, 0, &hmv) != 0) {
-                fprintf(stderr, "Error: failed opening '%s'\n", sfield_path);
-                return 1;
-            }
-            if (hmv.byte_len < 128u) {
-                scar_mmap_close(&hmv);
-                fprintf(stderr, "Error: invalid or truncated model '%s'\n", sfield_path);
-                return 1;
-            }
             ScarFieldHeaderV9 h9;
-            memcpy(&h9, hmv.base_ptr, sizeof(h9));
-            uint32_t exp_crc = scar_crc32_compute(&h9, offsetof(ScarFieldHeaderV9, hdr_crc32), 0u);
-            scar_mmap_close(&hmv);
-            if (memcmp(h9.magic, "SCARFDv9", 8u) != 0 || h9.version != 9u || exp_crc != h9.hdr_crc32 ||
-                h9.vocab_size == 0u ||
-                h9.d_world < 64u || h9.d_world > 65472u || (h9.d_world & 63u) != 0u) {
-                fprintf(stderr, "Error: corrupt or unsupported SCARFDv9 header in '%s'\n", sfield_path);
+            if (scar_sfield_v9_peek_header_file(sfield_path, &h9) != 0) {
+                fprintf(stderr, "Error: failed opening or validating SCARFDv9 header in '%s'\n", sfield_path);
                 return 1;
             }
             vocab_size = (uint32_t)h9.vocab_size;
@@ -883,11 +865,11 @@ int main(int argc, char** argv) {
     }
 
     if (strcmp(cmd, "point3d") == 0) {
-        if (has_help_flag(argc, argv)) {
+        if (argc == 3 && scar_cli_is_help_arg(argv[2])) {
             print_usage(argv[0]);
             return 0;
         }
-        if (argc < 4 || strncmp(argv[2], "--", 2) == 0 || strncmp(argv[3], "--", 2) == 0) {
+        if (argc < 4 || scar_cli_is_flag_or_help_arg(argv[2]) || scar_cli_is_flag_or_help_arg(argv[3])) {
             fprintf(stderr, "Error: `point3d` requires <model.sfield.scar> <out_xyz.bin>\n");
             return 1;
         }
@@ -896,7 +878,10 @@ int main(int argc, char** argv) {
         uint32_t n_pts = 256u;
         uint32_t n_steps = 8u;
         for (int i = 4; i < argc; ++i) {
-            if (strcmp(argv[i], "--points") == 0) {
+            if (scar_cli_is_help_arg(argv[i])) {
+                print_usage(argv[0]);
+                return 0;
+            } else if (strcmp(argv[i], "--points") == 0) {
                 if (i + 1 >= argc) {
                     fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
                     return 1;
@@ -925,16 +910,10 @@ int main(int argc, char** argv) {
         ScarCpuEngine* eng = NULL;
         if (scar_cpu_engine_load_mmap(sfield_path, NULL, &eng) != 0) return 1;
         ScarFieldHeaderV9 hdr;
-        ScarMmapView mv;
-        memset(&mv, 0, sizeof(mv));
-        mv.fd = -1;
-        if (scar_mmap_open(sfield_path, 0, &mv) != 0 || mv.byte_len < sizeof(hdr)) {
-            scar_mmap_close(&mv);
+        if (scar_sfield_v9_peek_header_file(sfield_path, &hdr) != 0) {
             scar_cpu_engine_free(eng);
             return 1;
         }
-        memcpy(&hdr, mv.base_ptr, sizeof(hdr));
-        scar_mmap_close(&mv);
 
         if (hdr.d_world == 0u || n_pts == 0u) {
             scar_cpu_engine_free(eng);

@@ -32,61 +32,8 @@
 #include <string.h>
 #include <unistd.h>
 
-typedef struct {
-    uint32_t rows;
-    uint32_t cols;
-    uint32_t blocks_per_row;
-    uint32_t codec_mode;
-    uint32_t scar_rank;
-    uint32_t subflags2d;
-    uint32_t num_blocks;
-    uint32_t num_queries;
-    uint32_t deq_offset;
-    uint32_t gamma_offset;
-    uint32_t ta_offset;
-    uint32_t tb_offset;
-    uint32_t codes_offset;
-    uint32_t scales_offset;
-    uint32_t zmask_offset;
-    uint32_t nzero_offset;
-    uint32_t spikes_offset;
-    uint32_t num_spikes;
-    uint32_t zmask_active_cnt;
-    uint32_t nzero_active_cnt;
-    uint32_t dir_words;
-    uint32_t nan_offset;
-    uint32_t nan_active_cnt;
-    uint32_t pad0;
-} MetalSci2DGatherParams;
-
-typedef struct {
-    uint32_t dim;
-    uint32_t num_frames;
-    uint32_t eff_rank;
-    uint32_t pad0;
-} MetalObliqueProjParams;
-
-static_assert(sizeof(MetalSci2DGatherParams) == 96, "MetalSci2DGatherParams ABI mismatch");
-static_assert(sizeof(MetalObliqueProjParams) == 16, "MetalObliqueProjParams ABI mismatch");
-
-static inline int checked_mul_sz(size_t a, size_t b, size_t* out) {
-    if (a != 0u && b > SIZE_MAX / a) return -1;
-    *out = a * b;
-    return 0;
-}
-
-static inline uint32_t bv6_u8_offset_or(
-    const ScarBlockViewV6* view,
-    const uint8_t* ptr,
-    uint32_t fallback_off
-) {
-    if (view != NULL && view->base_ptr != NULL && ptr != NULL &&
-        ptr >= view->base_ptr && (size_t)(ptr - view->base_ptr) <= view->byte_len &&
-        (size_t)(ptr - view->base_ptr) <= (size_t)UINT32_MAX) {
-        return (uint32_t)(ptr - view->base_ptr);
-    }
-    return fallback_off;
-}
+using MetalSci2DGatherParams = ScarGpuSci2DGatherParams;
+using MetalObliqueProjParams = ScarGpuObliqueProjParams;
 
 /* Single-source Metal AOT/JIT loader shared via scar_metal_loader.h (PAIR-03) */
 static id<MTLLibrary> scar_metal_load_shared_library(id<MTLDevice> device) {
@@ -137,10 +84,8 @@ static int ensure_metal_sci_context(void) {
 
             scar_ensure_global_luts();
             const float (*e8_lut)[8] = scar_get_canonical_e8_lut();
-            float d4_lut[256][4];
-            scar_sci_build_default_d4_lut(d4_lut);
-            float signs64[64];
-            scar_sci_build_default_signs64(signs64);
+            const float (*d4_lut)[4] = scar_sci_get_default_d4_lut();
+            const float* signs64     = scar_sci_get_default_signs64();
 
             id<MTLBuffer> b_e8 = [dev newBufferWithBytes:e8_lut length:256u * 8u * sizeof(float) options:MTLResourceStorageModeShared];
             id<MTLBuffer> b_d4 = [dev newBufferWithBytes:d4_lut length:256u * 4u * sizeof(float) options:MTLResourceStorageModeShared];
@@ -221,38 +166,9 @@ extern "C" int scar_metal_sci2d_gather_blocks_zerocopy(
         id<MTLBuffer> out_buf = [g_metal_sci.dev newBufferWithLength:out_bytes options:MTLResourceStorageModeShared];
         if (!row_buf || !col_buf || !out_buf) return -1;
 
-        /* CHG-03: ScarBlockViewV6 container pointers are alignment-safe const uint8_t* directly */
+        /* Single-source SC2DSCAR v2 gather params via scar_sci2d_build_gather_params() */
         MetalSci2DGatherParams params;
-        memset(&params, 0, sizeof(params));
-        params.rows             = view->rows;
-        params.cols             = view->cols;
-        params.blocks_per_row   = view->blocks_per_row;
-        params.codec_mode       = view->hdr.codec_mode;
-        params.scar_rank        = view->hdr2d.scar_rank;
-        params.subflags2d       = view->subflags2d;
-        params.num_blocks       = view->hdr.num_blocks;
-        params.num_queries      = (uint32_t)num_queries;
-        params.deq_offset       = bv6_u8_offset_or(view, view->row_m_f16, view->hdr2d.deq_offset);
-        params.gamma_offset     = bv6_u8_offset_or(view, view->gamma_ranks, view->hdr2d.reserved[2]);
-        params.ta_offset        = bv6_u8_offset_or(view, view->ta_2bit, view->hdr2d.ta_offset);
-        params.tb_offset        = bv6_u8_offset_or(view, view->tb_2bit, view->hdr2d.tb_offset);
-        params.codes_offset     = bv6_u8_offset_or(
-            view,
-            (view->raw_bypass_f32 != NULL) ? view->raw_bypass_f32 : view->codes_u8,
-            view->hdr.codes_offset
-        );
-        params.scales_offset    = bv6_u8_offset_or(view, view->block_scales, view->hdr.scales_offset);
-        params.zmask_offset     = view->hdr2d.reserved[3];
-        params.nzero_offset     = view->hdr2d.reserved[4];
-        params.spikes_offset    = bv6_u8_offset_or(view, view->row_spike_offsets, view->hdr2d.reserved[5]);
-        params.num_spikes       = view->hdr.num_spikes;
-        params.zmask_active_cnt = view->zmask_active_cnt;
-        params.nzero_active_cnt = view->nzero_active_cnt;
-        params.dir_words        = (uint32_t)(((uint64_t)view->hdr.num_blocks + 63ULL) >> 6);
-        params.nan_offset       = ((view->subflags2d & SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK) != 0u)
-                                      ? view->hdr.masks_offset
-                                      : 0u;
-        params.nan_active_cnt   = view->nan_active_cnt;
+        scar_sci2d_build_gather_params(view, (uint32_t)num_queries, &params);
 
         id<MTLCommandBuffer> cmd = [g_metal_sci.queue commandBuffer];
         if (!cmd) return -1;
@@ -308,19 +224,14 @@ extern "C" int scar_metal_oblique_proj_apply_zerocopy(
     uint32_t num_frames,
     uint32_t eff_rank
 ) {
-    if (in_d_by_t == NULL || out_d_by_t == NULL || dim == 0u || num_frames == 0u) {
-        return -1;
-    }
-    if (eff_rank > 256u) {
-        return -1;
-    }
-    if (eff_rank > 0u && (u_j == NULL || u_tilde_j == NULL)) {
+    if (scar_oblique_proj_validate_apply_args(
+            u_j, u_tilde_j, in_d_by_t, out_d_by_t, dim, num_frames, eff_rank) != 0) {
         return -1;
     }
 
     size_t io_numel = 0u, io_bytes = 0u;
-    if (checked_mul_sz((size_t)dim, (size_t)num_frames, &io_numel) != 0 ||
-        checked_mul_sz(io_numel, sizeof(float), &io_bytes) != 0) {
+    if (scar_checked_mul_sz((size_t)dim, (size_t)num_frames, &io_numel) != 0 ||
+        scar_checked_mul_sz(io_numel, sizeof(float), &io_bytes) != 0) {
         return -1;
     }
     if (eff_rank == 0u) {
@@ -334,8 +245,8 @@ extern "C" int scar_metal_oblique_proj_apply_zerocopy(
     }
 
     size_t u_numel = 0u, u_bytes = 0u;
-    if (checked_mul_sz((size_t)dim, (size_t)eff_rank, &u_numel) != 0 ||
-        checked_mul_sz(u_numel, sizeof(float), &u_bytes) != 0) {
+    if (scar_checked_mul_sz((size_t)dim, (size_t)eff_rank, &u_numel) != 0 ||
+        scar_checked_mul_sz(u_numel, sizeof(float), &u_bytes) != 0) {
         return -1;
     }
     if (ensure_metal_sci_context() != 0) {

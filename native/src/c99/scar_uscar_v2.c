@@ -29,6 +29,7 @@
 #include "scar_model_layout.h"
 #include "scar_operator_core.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <float.h>
 #include <math.h>
@@ -36,6 +37,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 static inline int uscar_check_range(uint64_t off, size_t len, size_t file_len) {
@@ -77,7 +79,7 @@ static int uscar_v2_verify_header_crc(const uint8_t* base, size_t byte_len, USca
     return 0;
 }
 
-static uint32_t uscar_v2_compute_slot_crc(
+uint32_t uscar_v2_compute_slot_crc(
     const uint8_t* base,
     const UScarCartridgeMeta* mc,
     uint32_t dw,
@@ -96,28 +98,6 @@ static int uscar_validate_bucket_bounds(
     size_t* out_slab_off,
     size_t* out_slab_len
 );
-
-static int uscar_validate_cartridge_slot(
-    const uint8_t* base,
-    size_t file_len,
-    const UScarHeaderV2* hdr,
-    const UScarCartridgeMeta* mc,
-    int verify_crc,
-    size_t* out_slot_off,
-    size_t* out_slot_len
-);
-
-static inline float uscar_load_f32_unaligned(const uint8_t* ptr, size_t idx) {
-    float v = 0.0f;
-    memcpy(&v, ptr + idx * sizeof(float), sizeof(float));
-    return v;
-}
-
-static inline uint32_t uscar_load_u32_unaligned(const uint8_t* ptr, size_t idx) {
-    uint32_t v = 0u;
-    memcpy(&v, ptr + idx * sizeof(uint32_t), sizeof(uint32_t));
-    return v;
-}
 
 /* Verifies pairwise disjointness of all USCARv2 slabs ([0,64), dir, meta, bucket centroids & slabs,
  * and cartridge payload slots) plus unique active (bucket_id, local_slot) <-> slot_meta_ids invariants. */
@@ -171,7 +151,7 @@ static int uscar_v2_verify_layout_disjoint(
         uint32_t act_in_b = 0u;
         const uint8_t* mid_raw = base + (size_t)bkt.self_gain_off + (size_t)hdr->max_leaf_cap * sizeof(float);
         for (uint32_t s = 0u; s < bkt.leaf_count; ++s) {
-            uint32_t mid = uscar_load_u32_unaligned(mid_raw, s);
+            uint32_t mid = scar_ld_u32(mid_raw + (size_t)s * sizeof(uint32_t));
             if (mid >= hdr->num_cartridges || mid_seen[mid] != 0u) {
                 free(spans);
                 free(slot_used);
@@ -262,7 +242,7 @@ static int uscar_v2_verify_layout_disjoint(
                     return -1;
                 }
                 const uint8_t* mid_raw = base + (size_t)cbkt.self_gain_off + (size_t)hdr->max_leaf_cap * sizeof(float);
-                if (uscar_load_u32_unaligned(mid_raw, cm.local_slot) != cid) {
+                if (scar_ld_u32(mid_raw + (size_t)cm.local_slot * sizeof(uint32_t)) != cid) {
                     free(spans);
                     free(slot_used);
                     free(mid_seen);
@@ -293,7 +273,7 @@ static int uscar_v2_verify_layout_disjoint(
 }
 
 /* Full container CRC32 + bounds + disjointness + slot_crc32 + IEEE-754 finiteness verification when opening USCARv2 stores
- * (100% alignment-safe on arbitrary byte buffers via memcpy / uscar_load_f32_unaligned) */
+ * (100% alignment-safe on arbitrary byte buffers via memcpy / scar_ld_f32 / scar_ld_u32) */
 int uscar_v2_verify_full_bytes(const uint8_t* base, size_t byte_len) {
     UScarHeaderV2 hdr;
     if (uscar_v2_verify_header_crc(base, byte_len, &hdr) != 0) {
@@ -321,8 +301,8 @@ int uscar_v2_verify_full_bytes(const uint8_t* base, size_t byte_len) {
         const uint8_t* b_gains_raw = base + (size_t)bkt.self_gain_off;
         const uint8_t* b_mids_raw  = b_gains_raw + (size_t)hdr.max_leaf_cap * sizeof(float);
         for (uint32_t s = 0u; s < bkt.leaf_count; ++s) {
-            if (!scar_isfinite_f32(uscar_load_f32_unaligned(b_gains_raw, s))) return -1;
-            uint32_t mid = uscar_load_u32_unaligned(b_mids_raw, s);
+            if (!scar_isfinite_f32(scar_ld_f32(b_gains_raw + (size_t)s * sizeof(float)))) return -1;
+            uint32_t mid = scar_ld_u32(b_mids_raw + (size_t)s * sizeof(uint32_t));
             UScarCartridgeMeta smc;
             memcpy(&smc, base + (size_t)hdr.meta_offset + (size_t)mid * sizeof(UScarCartridgeMeta), sizeof(smc));
             if ((smc.flags & USCAR_FLAG_WIPED_0X00) != 0u) {
@@ -335,8 +315,8 @@ int uscar_v2_verify_full_bytes(const uint8_t* base, size_t byte_len) {
             } else {
                 for (uint32_t d = 0u; d < dw; ++d) {
                     size_t idx = (size_t)s * (size_t)dw + (size_t)d;
-                    if (!scar_isfinite_f32(uscar_load_f32_unaligned(b_poles_raw, idx)) ||
-                        !scar_isfinite_f32(uscar_load_f32_unaligned(b_duals_raw, idx))) {
+                    if (!scar_isfinite_f32(scar_ld_f32(b_poles_raw + idx * sizeof(float))) ||
+                        !scar_isfinite_f32(scar_ld_f32(b_duals_raw + idx * sizeof(float)))) {
                         return -1;
                     }
                 }
@@ -355,20 +335,20 @@ int uscar_v2_verify_full_bytes(const uint8_t* base, size_t byte_len) {
             continue;
         }
         if (cm.r_eff == 0u || !scar_isfinite_f32(cm.horizon_kappa) ||
-            uscar_validate_cartridge_slot(base, byte_len, &hdr, &cm, 1, NULL, NULL) != 0) {
+            uscar_v2_validate_cartridge_slot(base, byte_len, &hdr, &cm, 1, NULL, NULL) != 0) {
             return -1;
         }
         const uint8_t* p_raw = base + (size_t)cm.pole_off;
         const uint8_t* a_raw = base + (size_t)cm.a_off;
         const uint8_t* b_raw = base + (size_t)cm.b_off;
         for (uint32_t d = 0u; d < dw; ++d) {
-            if (!scar_isfinite_f32(uscar_load_f32_unaligned(p_raw, d))) return -1;
+            if (!scar_isfinite_f32(scar_ld_f32(p_raw + (size_t)d * sizeof(float)))) return -1;
         }
         for (size_t k = 0u; k < (size_t)cm.r_eff * (size_t)dw; ++k) {
-            if (!scar_isfinite_f32(uscar_load_f32_unaligned(a_raw, k))) return -1;
+            if (!scar_isfinite_f32(scar_ld_f32(a_raw + k * sizeof(float)))) return -1;
         }
         for (size_t k = 0u; k < (size_t)db * (size_t)cm.r_eff; ++k) {
-            if (!scar_isfinite_f32(uscar_load_f32_unaligned(b_raw, k))) return -1;
+            if (!scar_isfinite_f32(scar_ld_f32(b_raw + k * sizeof(float)))) return -1;
         }
     }
     return 0;
@@ -395,11 +375,11 @@ static float uscar_safe_cos_f64(const float* u_unit, const float* v_any, uint32_
         return 0.0f;
     }
     double denom = sqrt(aa) * sqrt(bb);
-    if (!isfinite(denom) || denom <= 0.0) {
+    if (!scar_isfinite_f64(denom) || denom <= 0.0) {
         return 0.0f;
     }
     double c = ab / denom;
-    if (!isfinite(c)) return 0.0f;
+    if (!scar_isfinite_f64(c)) return 0.0f;
     if (c > 1.0) c = 1.0;
     if (c < -1.0) c = -1.0;
     return (float)c;
@@ -407,17 +387,9 @@ static float uscar_safe_cos_f64(const float* u_unit, const float* v_any, uint32_
 
 /* Helper: rotate vector [d_world] into E8 routing domain */
 static void uscar_rotate_world_vec(const float* src_unit, float* dst_rot, uint32_t d_world) {
+    memcpy(dst_rot, src_unit, (size_t)d_world * sizeof(float));
     if ((d_world & 63u) == 0u) {
-        float signs64[64];
-        for (uint32_t b = 0; b < d_world; b += 64u) {
-            for (uint32_t i = 0; i < 64u; ++i) {
-                signs64[i] = scar_rademacher_sign(0ULL, (int)i);
-                dst_rot[b + i] = src_unit[b + i];
-            }
-            scar_simd_fwht64_batch_f32(dst_rot + b, 1u, signs64);
-        }
-    } else {
-        memcpy(dst_rot, src_unit, (size_t)d_world * sizeof(float));
+        scar_simd_fwht64_batch_f32(dst_rot, (size_t)(d_world >> 6), scar_get_canonical_signs64());
     }
 }
 
@@ -481,7 +453,7 @@ static int uscar_validate_bucket_bounds(
     return 0;
 }
 
-static int uscar_validate_cartridge_slot(
+int uscar_v2_validate_cartridge_slot(
     const uint8_t* base,
     size_t file_len,
     const UScarHeaderV2* hdr,
@@ -490,6 +462,7 @@ static int uscar_validate_cartridge_slot(
     size_t* out_slot_off,
     size_t* out_slot_len
 ) {
+    if (base == NULL || hdr == NULL || mc == NULL) return -1;
     uint32_t dw = (uint32_t)hdr->d_world;
     uint32_t db = (uint32_t)hdr->d_bus;
     if (mc->bucket_id >= hdr->num_buckets || mc->local_slot >= hdr->max_leaf_cap ||
@@ -515,6 +488,55 @@ static int uscar_validate_cartridge_slot(
     if (out_slot_off) *out_slot_off = (size_t)mc->pole_off;
     if (out_slot_len) *out_slot_len = slot_len;
     return 0;
+}
+
+int uscar_v2_verify_or_create_for_dim(
+    const char* uscar_path,
+    uint32_t d_world,
+    uint32_t d_bus,
+    uint32_t num_buckets,
+    uint32_t max_leaf_cap,
+    uint32_t max_rank,
+    int require_writable,
+    int create_if_missing
+) {
+    if (uscar_path == NULL || uscar_path[0] == '\0' || d_world == 0u || d_bus == 0u) {
+        return -1;
+    }
+    struct stat ust;
+    if (lstat(uscar_path, &ust) == 0) {
+        ScarMmapView umv;
+        memset(&umv, 0, sizeof(umv));
+        umv.fd = -1;
+        if (scar_mmap_open(uscar_path, require_writable ? 1 : 0, &umv) != 0 ||
+            umv.byte_len < sizeof(UScarHeaderV2) ||
+            uscar_v2_verify_full_bytes((const uint8_t*)umv.base_ptr, umv.byte_len) != 0) {
+            scar_mmap_close(&umv);
+            return -1;
+        }
+        UScarHeaderV2 uhdr;
+        memcpy(&uhdr, umv.base_ptr, sizeof(uhdr));
+        scar_mmap_close(&umv);
+        if ((uint32_t)uhdr.d_world != d_world || (uint32_t)uhdr.d_bus != d_bus) {
+            return -4;
+        }
+        return 0;
+    }
+    if (errno != ENOENT) {
+        return -1;
+    }
+    if (create_if_missing < 0) {
+        return -1;
+    }
+    if (create_if_missing == 0) {
+        return 0;
+    }
+    return uscar_v2_create_file(
+        uscar_path, d_world, d_bus,
+        (num_buckets > 0u) ? num_buckets : 16u,
+        (max_leaf_cap > 0u) ? max_leaf_cap : 32u,
+        (max_rank > 0u) ? max_rank : 8u
+    );
 }
 
 /* Recomputes ONLY bucket b's Cholesky L_b, cached dual poles P_tilde_b, and self_gain_b (M <= 64) */
@@ -559,16 +581,16 @@ void uscar_v2_refresh_bucket_duals(
         is_act[i] = wiped ? 0u : 1u;
     }
 
-    double lam = (scar_isfinite_f32(hdr->biorth_lambda) && hdr->biorth_lambda > 1e-6f)
-        ? (double)hdr->biorth_lambda : 1e-3;
+    double lam = (scar_isfinite_f32(hdr->biorth_lambda) && hdr->biorth_lambda > SCAR_BIORTH_LAMBDA_MIN_F32)
+        ? (double)hdr->biorth_lambda : SCAR_BIORTH_LAMBDA_DEFAULT_F64;
     (void)scar_biorth_refresh_duals_2e_f32(
         poles, is_act, m, dw, lam, duals, chol, cap, gains, NULL
     );
 }
 
 /* In-place FP64 SPD Cholesky solver: A [n, n] * X [n, nrhs] = B [n, nrhs]
- * Delegates factorization + col 0 to canonical scar_spd_cholesky_solve_f64, then
- * reuses the in-place lower Cholesky factor L for columns 1..nrhs-1. */
+ * Delegates factorization + col 0 to canonical scar_spd_cholesky_solve_f64 and
+ * solves columns 1..nrhs-1 via canonical scar_spd_cholesky_solve_from_L_f64. */
 static int uscar_spd_cholesky_solve_f64(int n, int nrhs, double* a_spd, double* b_io) {
     if (n <= 0 || nrhs <= 0 || a_spd == NULL || b_io == NULL) {
         return -1;
@@ -581,42 +603,24 @@ static int uscar_spd_cholesky_solve_f64(int n, int nrhs, double* a_spd, double* 
     if (col_buf == NULL) {
         return -1;
     }
-    for (size_t i = 0u; i < sn; ++i) {
-        col_buf[i] = b_io[i * snr];
-    }
-    int rc = scar_spd_cholesky_solve_f64(a_spd, col_buf, col_buf, (uint32_t)n);
-    if (rc != 0) {
-        if (col_buf != stack_col) free(col_buf);
-        return -1;
-    }
-    for (size_t i = 0u; i < sn; ++i) {
-        b_io[i * snr] = col_buf[i];
+    int status = 0;
+    for (size_t c = 0u; c < snr; ++c) {
+        for (size_t i = 0u; i < sn; ++i) {
+            col_buf[i] = b_io[i * snr + c];
+        }
+        int rc = (c == 0u)
+            ? scar_spd_cholesky_solve_f64(a_spd, col_buf, col_buf, (uint32_t)n)
+            : scar_spd_cholesky_solve_from_L_f64(a_spd, col_buf, col_buf, (uint32_t)n);
+        if (rc != 0) {
+            status = -1;
+            break;
+        }
+        for (size_t i = 0u; i < sn; ++i) {
+            b_io[i * snr + c] = col_buf[i];
+        }
     }
     if (col_buf != stack_col) free(col_buf);
-
-    for (size_t c = 1u; c < snr; ++c) {
-        for (size_t i = 0u; i < sn; ++i) {
-            double sum = b_io[i * snr + c];
-            if (!isfinite(sum)) return -1;
-            for (size_t p = 0u; p < i; ++p) {
-                sum -= a_spd[i * sn + p] * b_io[p * snr + c];
-            }
-            double val = sum / a_spd[i * sn + i];
-            if (!isfinite(val)) return -1;
-            b_io[i * snr + c] = val;
-        }
-        for (size_t ii = sn; ii > 0u; --ii) {
-            size_t i = ii - 1u;
-            double sum = b_io[i * snr + c];
-            for (size_t p = i + 1u; p < sn; ++p) {
-                sum -= a_spd[p * sn + i] * b_io[p * snr + c];
-            }
-            double val = sum / a_spd[i * sn + i];
-            if (!isfinite(val)) return -1;
-            b_io[i * snr + c] = val;
-        }
-    }
-    return 0;
+    return status;
 }
 
 /* Single-source deterministic Gosset E8 bucket centroid builder [num_buckets, d_world >> 3] */
@@ -687,8 +691,8 @@ int uscar_v2_create_file(
     uint32_t max_carts = (uint32_t)max_carts64;
 
     uint64_t dir_off = 64ULL;
-    uint64_t meta_off = SCAR_ALIGN64(dir_off + (uint64_t)num_buckets * sizeof(UScarBucketDirEntry));
-    uint64_t cur = SCAR_ALIGN64(meta_off + (uint64_t)max_carts * sizeof(UScarCartridgeMeta));
+    uint64_t meta_off = SCAR_ALIGN64_U64(dir_off + (uint64_t)num_buckets * sizeof(UScarBucketDirEntry));
+    uint64_t cur = SCAR_ALIGN64_U64(meta_off + (uint64_t)max_carts * sizeof(UScarCartridgeMeta));
 
     size_t cent_stride  = SCAR_ALIGN64(d_world >> 3);
     size_t poles_stride = SCAR_ALIGN64((size_t)max_leaf_cap * (size_t)d_world * sizeof(float));
@@ -760,8 +764,8 @@ int uscar_v2_create_file(
     hdr.max_leaf_cap = max_leaf_cap;
     hdr.num_cartridges = 0u;
     hdr.max_rank = max_rank;
-    hdr.top_m_buckets = (uint16_t)((num_buckets >= 2u) ? 2u : 1u);
-    hdr.biorth_lambda = 1e-3f;
+    hdr.top_m_buckets = (uint16_t)((num_buckets >= SCAR_USCAR_TOP_M_MAX) ? SCAR_USCAR_TOP_M_MAX : 1u);
+    hdr.biorth_lambda = SCAR_BIORTH_LAMBDA_DEFAULT_F32;
     hdr.dir_offset = dir_off;
     hdr.meta_offset = meta_off;
     hdr.payload_crc32 = scar_crc32_compute(img + 64u, total_bytes - 64u, 0u);
@@ -808,7 +812,7 @@ static int uscar_wipe_matching_except(
             continue;
         }
         size_t slot_off = 0u, slot_len = 0u;
-        if (uscar_validate_cartridge_slot(base, file_len, io_hdr, mc, 1, &slot_off, &slot_len) != 0) {
+        if (uscar_v2_validate_cartridge_slot(base, file_len, io_hdr, mc, 1, &slot_off, &slot_len) != 0) {
             if (dirty != dirty_stack) free(dirty);
             return -1;
         }
@@ -966,14 +970,14 @@ int uscar_v2_mint_rrr_cartridge(
     }
 
     for (int i = 0; i < n_obs; ++i) {
-        scar_unit_row_2e_f32(q_world + (size_t)i * dw, ru, (int)dw, 1e-12f);
+        scar_unit_row_2e_f32(q_world + (size_t)i * dw, ru, (int)dw, SCAR_UNIT_NORM_EPS_F32);
         for (uint32_t d = 0; d < dw; ++d) {
             q_clean[(size_t)i * dw + d] = ru[d];
             pole_w[d] += ru[d];
         }
     }
     if (ru != row_u) free(ru);
-    float pole_nrm = scar_unit_row_2e_f32(pole_w, pole_w, (int)dw, 1e-12f);
+    float pole_nrm = scar_unit_row_2e_f32(pole_w, pole_w, (int)dw, SCAR_UNIT_NORM_EPS_F32);
 
     /* Exact Sterbenz-Dekker 2^E global target scaling across Y [n_obs, db] */
     float amax_y = 0.0f;
@@ -1086,10 +1090,7 @@ int uscar_v2_mint_rrr_cartridge(
             }
             for (uint32_t c = 0; c < db; ++c) {
                 double bv = v_svd[(size_t)c * db + k] * sk;
-                if (!isfinite(bv)) bv = 0.0;
-                else if (bv > (double)FLT_MAX) bv = (double)FLT_MAX;
-                else if (bv < -(double)FLT_MAX) bv = -(double)FLT_MAX;
-                b_mat[(size_t)c * r_use + k] = (float)bv;
+                b_mat[(size_t)c * r_use + k] = scar_isfinite_f64(bv) ? scar_clamp_f64_to_f32(bv) : 0.0f;
             }
         }
         free(u_svd); free(s_svd); free(v_svd);
@@ -1116,10 +1117,7 @@ int uscar_v2_mint_rrr_cartridge(
             }
             for (uint32_t c = 0; c < db; ++c) {
                 double bv = u_svd[(size_t)c * dw + k] * sk;
-                if (!isfinite(bv)) bv = 0.0;
-                else if (bv > (double)FLT_MAX) bv = (double)FLT_MAX;
-                else if (bv < -(double)FLT_MAX) bv = -(double)FLT_MAX;
-                b_mat[(size_t)c * r_use + k] = (float)bv;
+                b_mat[(size_t)c * r_use + k] = scar_isfinite_f64(bv) ? scar_clamp_f64_to_f32(bv) : 0.0f;
             }
         }
         free(wt); free(u_svd); free(s_svd); free(v_svd);
@@ -1128,7 +1126,7 @@ int uscar_v2_mint_rrr_cartridge(
 
     /* Fallback pole if antipodal queries cancelled mean */
     if (pole_nrm < 1e-4f) {
-        scar_unit_row_2e_f32(a_mat, pole_w, (int)dw, 1e-12f);
+        scar_unit_row_2e_f32(a_mat, pole_w, (int)dw, SCAR_UNIT_NORM_EPS_F32);
     }
 
     /* Route pole_w to nearest Gosset E8 bucket (allowing buckets with room or active match) */
@@ -1294,10 +1292,7 @@ int uscar_v2_mint_rrr_cartridge(
     memcpy(dst_a,    a_mat,  (size_t)r_use * dw * sizeof(float));
     memcpy(dst_b,    b_mat,  (size_t)db * r_use * sizeof(float));
 
-    uint32_t scrc = scar_crc32_compute(dst_pole, (size_t)dw * sizeof(float), 0u);
-    scrc = scar_crc32_compute(dst_a, (size_t)r_use * dw * sizeof(float), scrc);
-    scrc = scar_crc32_compute(dst_b, (size_t)db * r_use * sizeof(float), scrc);
-    mc->slot_crc32 = scrc;
+    mc->slot_crc32 = uscar_v2_compute_slot_crc(base, mc, dw, db);
 
     float* bkt_poles = (float*)(void*)(base + bkt->poles_block_off);
     memcpy(bkt_poles + (size_t)local_slot * dw, pole_w, (size_t)dw * sizeof(float));
@@ -1377,8 +1372,8 @@ void uscar_v2_query_o1_cpu(
 
     uint8_t* aligned_base = NULL;
     if (((uintptr_t)base & 7u) != 0u) {
-        void* bounce_raw = NULL;
-        if (posix_memalign(&bounce_raw, 64u, store_mmap->byte_len) != 0 || bounce_raw == NULL) {
+        void* bounce_raw = scar_aligned_alloc64(store_mmap->byte_len);
+        if (bounce_raw == NULL) {
             return;
         }
         aligned_base = (uint8_t*)bounce_raw;
@@ -1390,7 +1385,7 @@ void uscar_v2_query_o1_cpu(
     const UScarCartridgeMeta* metas = (const UScarCartridgeMeta*)(const void*)(base + hdr.meta_offset);
     uint32_t top_m = hdr.top_m_buckets;
     if (top_m == 0u) top_m = 1u;
-    if (top_m > 2u) top_m = 2u;
+    if (top_m > SCAR_USCAR_TOP_M_MAX) top_m = SCAR_USCAR_TOP_M_MAX;
     if (top_m > hdr.num_buckets) top_m = hdr.num_buckets;
 
     float hw_u_stack[4096];
@@ -1405,15 +1400,15 @@ void uscar_v2_query_o1_cpu(
     }
 
     for (int n = 0; n < N; ++n) {
-        float nrm = scar_unit_row_2e_f32(h_world + (size_t)n * dw, hw_u, (int)dw, 1e-12f);
+        float nrm = scar_unit_row_2e_f32(h_world + (size_t)n * dw, hw_u, (int)dw, SCAR_UNIT_NORM_EPS_F32);
         if (nrm <= 0.0f) {
             continue;
         }
         uscar_rotate_world_vec(hw_u, hw_r, dw);
 
-        /* Level 1: Gosset E8 bucket centroid routing -> top_m (<= 2) buckets */
-        int top_b[2] = {-1, -1};
-        float top_s[2] = {-FLT_MAX, -FLT_MAX};
+        /* Level 1: Gosset E8 bucket centroid routing -> top_m (<= SCAR_USCAR_TOP_M_MAX) buckets */
+        int top_b[SCAR_USCAR_TOP_M_MAX] = {-1, -1};
+        float top_s[SCAR_USCAR_TOP_M_MAX] = {-FLT_MAX, -FLT_MAX};
         for (uint32_t b = 0; b < hdr.num_buckets; ++b) {
             if (!uscar_check_range(dir[b].centroid_e8_off, (size_t)(dw >> 3), store_mmap->byte_len)) {
                 continue;
@@ -1456,7 +1451,7 @@ void uscar_v2_query_o1_cpu(
                     mc->bucket_id != (uint32_t)b_id || mc->local_slot != (uint16_t)s) {
                     continue;
                 }
-                if (uscar_validate_cartridge_slot(base, store_mmap->byte_len, &hdr, mc, 1, NULL, NULL) != 0) {
+                if (uscar_v2_validate_cartridge_slot(base, store_mmap->byte_len, &hdr, mc, 1, NULL, NULL) != 0) {
                     continue;
                 }
 
@@ -1496,7 +1491,7 @@ void uscar_v2_query_o1_cpu(
                 }
 
                 double dual_coord64 = uscar_dot_f64_sanitized(hw_u, d_slot, dw) / (double)sg;
-                float clamped_dual = (float)fmin(1.5, fmax(0.0, isfinite(dual_coord64) ? dual_coord64 : 0.0));
+                float clamped_dual = scar_core_biorth_clamp_dual_f32(scar_isfinite_f64(dual_coord64) ? (float)dual_coord64 : 0.0f);
                 float gate = cap_res * clamped_dual;
                 if (!scar_isfinite_f32(gate) || gate <= 0.0f) {
                     continue;
@@ -1516,10 +1511,7 @@ void uscar_v2_query_o1_cpu(
                     for (uint16_t r = 0u; r < r_use; ++r) {
                         acc_c += (double)scar_sanitize_f32(b_mat[(size_t)c * r_use + r]) * (double)zp[r];
                     }
-                    if (!isfinite(acc_c)) acc_c = 0.0;
-                    else if (acc_c > (double)FLT_MAX) acc_c = (double)FLT_MAX;
-                    else if (acc_c < -(double)FLT_MAX) acc_c = -(double)FLT_MAX;
-                    out_row[c] = (float)acc_c;
+                    out_row[c] = scar_isfinite_f64(acc_c) ? scar_clamp_f64_to_f32(acc_c) : 0.0f;
                 }
                 if (zp != z_proj) free(zp);
             }

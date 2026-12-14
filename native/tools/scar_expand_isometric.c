@@ -35,11 +35,11 @@ static int parse_u32_arg(const char* flag, const char* str, uint32_t* out_val, i
 }
 
 int main(int argc, char** argv) {
-    if (argc >= 2 && (strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0)) {
+    if (argc == 2 && scar_cli_is_help_arg(argv[1])) {
         print_usage(stdout, argv[0]);
         return 0;
     }
-    if (argc < 3) {
+    if (argc < 3 || scar_cli_is_flag_or_help_arg(argv[1]) || scar_cli_is_flag_or_help_arg(argv[2])) {
         print_usage(stderr, argv[0]);
         return 1;
     }
@@ -51,10 +51,8 @@ int main(int argc, char** argv) {
     int enable_3d_ovr = -1;
 
     for (int i = 3; i < argc; ++i) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            print_usage(stdout, argv[0]);
-            return 0;
-        } else if (strcmp(argv[i], "--d-form") == 0 && i + 1 < argc) { if (parse_u32_arg("--d-form", argv[++i], &df, 1) != 0) return 1; }
+        if (scar_cli_is_help_arg(argv[i])) { print_usage(stdout, argv[0]); return 0; }
+        else if (strcmp(argv[i], "--d-form") == 0 && i + 1 < argc) { if (parse_u32_arg("--d-form", argv[++i], &df, 1) != 0) return 1; }
         else if (strcmp(argv[i], "--d-world") == 0 && i + 1 < argc) { if (parse_u32_arg("--d-world", argv[++i], &dw, 1) != 0) return 1; }
         else if (strcmp(argv[i], "--d-bus") == 0 && i + 1 < argc) { if (parse_u32_arg("--d-bus", argv[++i], &db, 1) != 0) return 1; }
         else if (strcmp(argv[i], "--d-key") == 0 && i + 1 < argc) { if (parse_u32_arg("--d-key", argv[++i], &dk, 1) != 0) return 1; }
@@ -68,8 +66,8 @@ int main(int argc, char** argv) {
         else if (strcmp(argv[i], "--mos-experts") == 0 && i + 1 < argc) { if (parse_u32_arg("--mos-experts", argv[++i], &mos_exp, 0) != 0) return 1; }
         else if (strcmp(argv[i], "--mos-topk") == 0 && i + 1 < argc) {
             if (parse_u32_arg("--mos-topk", argv[++i], &mos_topk, 0) != 0) return 1;
-            if (mos_topk > 4u) {
-                fprintf(stderr, "Error: '--mos-topk' (%u) must be <= 4\n", mos_topk);
+            if (mos_topk > SCAR_MOS_MAX_TOPK) {
+                fprintf(stderr, "Error: '--mos-topk' (%u) must be <= %u\n", mos_topk, SCAR_MOS_MAX_TOPK);
                 return 1;
             }
         }

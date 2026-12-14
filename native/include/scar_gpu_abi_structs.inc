@@ -1,0 +1,277 @@
+/*
+ * native/include/scar_gpu_abi_structs.inc
+ *
+ * Canonical Single-Source GPU Dispatch & Container ABI Structs shared identically
+ * across C11, C++20, ObjC++ (Apple Metal host), NVIDIA CUDA, and Metal Shading Language (MSL).
+ *
+ * ZERO hand-mirrored ABI struct copies; every struct carries a compile-time size assertion.
+ */
+
+#ifndef SCAR_GPU_ABI_STRUCTS_INC
+#define SCAR_GPU_ABI_STRUCTS_INC
+
+#ifdef __METAL_VERSION__
+#define SCAR_ABI_U16 ushort
+#define SCAR_ABI_U32 uint
+#define SCAR_ABI_U64 ulong
+#define SCAR_ABI_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#else
+#define SCAR_ABI_U16 uint16_t
+#define SCAR_ABI_U32 uint32_t
+#define SCAR_ABI_U64 uint64_t
+#ifdef __cplusplus
+#define SCAR_ABI_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
+#else
+#define SCAR_ABI_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
+#endif
+#endif
+
+typedef struct ScarGpuIndirectArgs {
+    SCAR_ABI_U32 threadgroupsPerGrid[3];
+} ScarGpuIndirectArgs;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuIndirectArgs) == 12, "ScarGpuIndirectArgs must be 12 bytes");
+
+typedef struct ScarGpuFrontendParams {
+    SCAR_ABI_U32 B;
+    SCAR_ABI_U32 T;
+    SCAR_ABI_U32 vocab_size;
+    SCAR_ABI_U32 d_form;
+    SCAR_ABI_U32 d_world;
+    SCAR_ABI_U32 f2_max_patch_bytes;
+    float        f2_coalesce_theta;
+    float        s1_g0_theta;
+    float        s2_surprise_theta;
+    SCAR_ABI_U32 pad0;
+    SCAR_ABI_U32 pad1;
+    SCAR_ABI_U32 pad2;
+} ScarGpuFrontendParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuFrontendParams) == 48, "ScarGpuFrontendParams must be 48 bytes");
+
+typedef struct ScarGpuGemmParams {
+    SCAR_ABI_U32 N_max;
+    SCAR_ABI_U32 O;
+    SCAR_ABI_U32 I;
+    SCAR_ABI_U32 r_s;
+    float        tau_base;
+    float        gamma_scar;
+    SCAR_ABI_U32 use_indirect;
+    SCAR_ABI_U32 tier_slot; /* 0 = direct N_max, 1 = S12 count, 2 = S2 count, 3 = T_pulsos */
+} ScarGpuGemmParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuGemmParams) == 32, "ScarGpuGemmParams must be 32 bytes");
+
+typedef struct ScarGpuBusParams {
+    SCAR_ABI_U32 B;
+    SCAR_ABI_U32 d_form;
+    SCAR_ABI_U32 d_world;
+    SCAR_ABI_U32 d_bus;
+    SCAR_ABI_U32 d_key;
+    SCAR_ABI_U32 num_subspaces;
+    SCAR_ABI_U32 wy_chunk_size;
+    SCAR_ABI_U32 ring_len;
+    SCAR_ABI_U32 biorth_slots;
+    SCAR_ABI_U32 biorth_buckets;
+    SCAR_ABI_U32 has_uscar;
+    SCAR_ABI_U32 uscar_num_buckets;
+    SCAR_ABI_U32 uscar_max_leaf_cap;
+    SCAR_ABI_U32 uscar_num_cartridges;
+    SCAR_ABI_U32 uscar_top_m;
+    float        s1_g0_theta;
+    float        s2_surprise_theta;
+    SCAR_ABI_U32 lean_mode;
+    SCAR_ABI_U32 enable_proper_time_phase;
+    SCAR_ABI_U32 has_behrens_scharf;
+    SCAR_ABI_U32 has_tri_compass;
+    SCAR_ABI_U32 qkv_rows;
+    SCAR_ABI_U32 pad1;
+    SCAR_ABI_U32 pad2;
+} ScarGpuBusParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuBusParams) == 96, "ScarGpuBusParams must be 96 bytes");
+
+typedef struct ScarGpuFlowPrepParams {
+    SCAR_ABI_U32 d_cond;
+    SCAR_ABI_U32 d_bus;
+    SCAR_ABI_U32 out_dim_padded;
+    float        tau_val;
+    SCAR_ABI_U32 tier_slot; /* 1 = S12, 2 = S2 */
+    SCAR_ABI_U32 has_tau4;
+    SCAR_ABI_U32 pad0;
+    SCAR_ABI_U32 pad1;
+} ScarGpuFlowPrepParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuFlowPrepParams) == 32, "ScarGpuFlowPrepParams must be 32 bytes");
+
+typedef struct ScarGpuCayleyMosParams {
+    SCAR_ABI_U32 D;
+    SCAR_ABI_U32 d_pole;
+    SCAR_ABI_U32 d_partner;
+    SCAR_ABI_U32 d_bus;
+    SCAR_ABI_U32 base_rank;
+    SCAR_ABI_U32 base_active;
+    SCAR_ABI_U32 num_mos_experts;
+    SCAR_ABI_U32 mos_top_k;
+    SCAR_ABI_U32 mos_rank;
+    float        dt;
+    SCAR_ABI_U32 tier_slot; /* 1 = S12, 2 = S2 */
+    SCAR_ABI_U32 has_mos;
+} ScarGpuCayleyMosParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuCayleyMosParams) == 48, "ScarGpuCayleyMosParams must be 48 bytes");
+
+typedef struct ScarGpuMixerParams {
+    SCAR_ABI_U32 d_target;
+    SCAR_ABI_U32 tier_slot;
+    float        dt_mix;
+    SCAR_ABI_U32 pad0;
+} ScarGpuMixerParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuMixerParams) == 16, "ScarGpuMixerParams must be 16 bytes");
+
+typedef struct ScarGpuHeadParams {
+    SCAR_ABI_U32 B;
+    SCAR_ABI_U32 T;
+    SCAR_ABI_U32 vocab_size;
+    SCAR_ABI_U32 d_form;
+    SCAR_ABI_U32 d_world;
+    SCAR_ABI_U32 d_bus;
+    float        vacuum_kappa;
+    SCAR_ABI_U32 pad0;
+} ScarGpuHeadParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuHeadParams) == 32, "ScarGpuHeadParams must be 32 bytes");
+
+typedef struct ScarGpuPoint3DParams {
+    SCAR_ABI_U32 d_world;
+    SCAR_ABI_U32 num_points;
+    SCAR_ABI_U32 p0;
+    SCAR_ABI_U32 cnt;
+    float        tau;
+    float        dt;
+    SCAR_ABI_U32 pad0;
+    SCAR_ABI_U32 pad1;
+} ScarGpuPoint3DParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuPoint3DParams) == 32, "ScarGpuPoint3DParams must be 32 bytes");
+
+typedef struct ScarGpuUscarQueryParams {
+    SCAR_ABI_U32 n_rows;
+    SCAR_ABI_U32 d_world;
+    SCAR_ABI_U32 d_bus;
+    SCAR_ABI_U32 uscar_num_buckets;
+    SCAR_ABI_U32 uscar_max_leaf_cap;
+    SCAR_ABI_U32 uscar_num_cartridges;
+    SCAR_ABI_U32 uscar_top_m;
+    SCAR_ABI_U32 count_hits;
+} ScarGpuUscarQueryParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuUscarQueryParams) == 32, "ScarGpuUscarQueryParams must be 32 bytes");
+
+typedef struct ScarGpuGjCayleyParams {
+    SCAR_ABI_U32 n_rows;
+    SCAR_ABI_U32 D;
+    SCAR_ABI_U32 rb;
+    SCAR_ABI_U32 do_cayley;
+    float        dt;
+    SCAR_ABI_U32 pack_next_cond;
+    SCAR_ABI_U32 d_bus;
+    SCAR_ABI_U32 next_cond_padded;
+} ScarGpuGjCayleyParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuGjCayleyParams) == 32, "ScarGpuGjCayleyParams must be 32 bytes");
+
+typedef struct ScarGpuGhostJumpParams {
+    SCAR_ABI_U32 V;
+    SCAR_ABI_U32 df;
+    SCAR_ABI_U32 dw;
+    SCAR_ABI_U32 db;
+    SCAR_ABI_U32 dk;
+    SCAR_ABI_U32 num_subspaces;
+    SCAR_ABI_U32 ring_len;
+    SCAR_ABI_U32 biorth_slots;
+    SCAR_ABI_U32 prefix_len;
+    SCAR_ABI_U32 K_br;
+    SCAR_ABI_U32 H_st;
+    SCAR_ABI_U32 out_qkv;
+    SCAR_ABI_U32 step_idx;       /* 0xFFFFFFFFu = root seed (n_rows=1); 0..H_st-1 = branch step (n_rows=K_br) */
+    SCAR_ABI_U32 n_rows;         /* 1 for root seed, K_br for branch steps */
+    SCAR_ABI_U32 in_ff_padded;   /* Cycle-0 FLOW_F padded input cols (0 if num_cycles == 0) */
+    SCAR_ABI_U32 in_fw_padded;   /* Cycle-0 FLOW_W padded input cols (0 if num_cycles == 0) */
+    float        anti_loop_penalty;
+    SCAR_ABI_U32 lean_mode;
+    SCAR_ABI_U32 has_golden_u;
+    SCAR_ABI_U32 has_behrens_scharf;
+    SCAR_ABI_U32 has_tri_compass;
+    SCAR_ABI_U32 has_uscar;
+    SCAR_ABI_U32 has_value_pole;
+    SCAR_ABI_U32 has_h_prev;
+    SCAR_ABI_U32 has_h_origin;
+    SCAR_ABI_U32 enable_proper_time_phase;
+    SCAR_ABI_U32 num_cycles;
+    SCAR_ABI_U32 rep_tail_byte;  /* non-zero repeat tail byte when prefix_len>=2 && p[-1]==p[-2], else 0 */
+} ScarGpuGhostJumpParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuGhostJumpParams) == 112, "ScarGpuGhostJumpParams must be 112 bytes");
+
+typedef struct ScarGpuUScarBucketDir {
+    SCAR_ABI_U32 bucket_id;
+    SCAR_ABI_U32 leaf_count;
+    SCAR_ABI_U32 active_count;
+    SCAR_ABI_U32 pad0;
+    SCAR_ABI_U64 centroid_e8_off;
+    SCAR_ABI_U64 poles_block_off;
+    SCAR_ABI_U64 dual_poles_off;
+    SCAR_ABI_U64 cholesky_l_off;
+    SCAR_ABI_U64 self_gain_off;
+    SCAR_ABI_U64 reserved;
+} ScarGpuUScarBucketDir;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuUScarBucketDir) == 64, "ScarGpuUScarBucketDir must be 64 bytes");
+
+typedef struct ScarGpuUScarMeta {
+    SCAR_ABI_U64 cartridge_hash;
+    SCAR_ABI_U64 doc_hash;
+    SCAR_ABI_U32 bucket_id;
+    SCAR_ABI_U16 local_slot;
+    SCAR_ABI_U16 r_eff;
+    SCAR_ABI_U32 flags;
+    float        horizon_kappa;
+    SCAR_ABI_U64 pole_off;
+    SCAR_ABI_U64 a_off;
+    SCAR_ABI_U64 b_off;
+    SCAR_ABI_U32 slot_crc32;
+    SCAR_ABI_U32 pad1;
+} ScarGpuUScarMeta;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuUScarMeta) == 64, "ScarGpuUScarMeta must be 64 bytes");
+
+typedef struct ScarGpuSci2DGatherParams {
+    SCAR_ABI_U32 rows;
+    SCAR_ABI_U32 cols;
+    SCAR_ABI_U32 blocks_per_row;
+    SCAR_ABI_U32 codec_mode;
+    SCAR_ABI_U32 scar_rank;
+    SCAR_ABI_U32 subflags2d;
+    SCAR_ABI_U32 num_blocks;
+    SCAR_ABI_U32 num_queries;
+    SCAR_ABI_U32 deq_offset;
+    SCAR_ABI_U32 gamma_offset;
+    SCAR_ABI_U32 ta_offset;
+    SCAR_ABI_U32 tb_offset;
+    SCAR_ABI_U32 codes_offset;
+    SCAR_ABI_U32 scales_offset;
+    SCAR_ABI_U32 zmask_offset;
+    SCAR_ABI_U32 nzero_offset;
+    SCAR_ABI_U32 spikes_offset;
+    SCAR_ABI_U32 num_spikes;
+    SCAR_ABI_U32 zmask_active_cnt;
+    SCAR_ABI_U32 nzero_active_cnt;
+    SCAR_ABI_U32 dir_words;
+    SCAR_ABI_U32 nan_offset;
+    SCAR_ABI_U32 nan_active_cnt;
+    SCAR_ABI_U32 pad0;
+} ScarGpuSci2DGatherParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuSci2DGatherParams) == 96, "ScarGpuSci2DGatherParams must be 96 bytes");
+
+typedef struct ScarGpuObliqueProjParams {
+    SCAR_ABI_U32 dim;
+    SCAR_ABI_U32 num_frames;
+    SCAR_ABI_U32 eff_rank;
+    SCAR_ABI_U32 pad0;
+} ScarGpuObliqueProjParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuObliqueProjParams) == 16, "ScarGpuObliqueProjParams must be 16 bytes");
+
+#undef SCAR_ABI_STATIC_ASSERT
+#undef SCAR_ABI_U64
+#undef SCAR_ABI_U32
+#undef SCAR_ABI_U16
+
+#endif /* SCAR_GPU_ABI_STRUCTS_INC */

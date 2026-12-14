@@ -43,41 +43,17 @@ void scar_shuttle_dataset_free(ScarShuttleDataset* ds) {
     memset(ds, 0, sizeof(*ds));
 }
 
-static inline int io_checked_mul_sz(size_t a, size_t b, size_t* out) {
-    if (a != 0u && b > SIZE_MAX / a) return -1;
-    *out = a * b;
-    return 0;
-}
-
-static inline uint16_t rd_be16(const uint8_t* p) {
-    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
-}
-
-static inline uint32_t rd_be32(const uint8_t* p) {
-    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
-}
-
-static inline uint64_t rd_be64(const uint8_t* p) {
-    return ((uint64_t)rd_be32(p) << 32) | (uint64_t)rd_be32(p + 4u);
-}
+/* Checked mul, big/little-endian unaligned loads & FP64 comparator reused from scar_codec_internal.h */
 
 static inline float rd_be_f32(const uint8_t* p) {
-    uint32_t u = rd_be32(p);
-    float f;
-    memcpy(&f, &u, 4u);
-    return f;
+    return scar_bits_to_f32(scar_ld_be32(p));
 }
 
 static inline double rd_be_f64(const uint8_t* p) {
-    uint64_t u = rd_be64(p);
+    uint64_t u = scar_ld_be64(p);
     double d;
     memcpy(&d, &u, 8u);
     return d;
-}
-
-static inline int16_t rd_le_i16(const uint8_t* p) {
-    uint16_t u = (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-    return (int16_t)u;
 }
 
 /* ============================================================================
@@ -248,11 +224,11 @@ int scar_io_load_fits_f32(const char* path, int nan_to_zero, ScarPhysicsTensorF3
             if (has_blank && raw_i == blank_val) is_null = 1;
             else v = (double)raw_i;
         } else if (bitpix == 16) {
-            int64_t raw_i = (int64_t)(int16_t)rd_be16(p + i * 2u);
+            int64_t raw_i = (int64_t)(int16_t)scar_ld_be16(p + i * 2u);
             if (has_blank && raw_i == blank_val) is_null = 1;
             else v = (double)raw_i;
         } else if (bitpix == 32) {
-            int64_t raw_i = (int64_t)(int32_t)rd_be32(p + i * 4u);
+            int64_t raw_i = (int64_t)(int32_t)scar_ld_be32(p + i * 4u);
             if (has_blank && raw_i == blank_val) is_null = 1;
             else v = (double)raw_i;
         }
@@ -292,7 +268,7 @@ typedef struct {
 
 static int nc3_u32(Nc3Reader* r, uint32_t* out) {
     if (r->n - r->off < 4u) return -1;
-    *out = rd_be32(r->b + r->off);
+    *out = scar_ld_be32(r->b + r->off);
     r->off += 4u;
     return 0;
 }
@@ -300,7 +276,7 @@ static int nc3_u32(Nc3Reader* r, uint32_t* out) {
 static int nc3_u64(Nc3Reader* r, uint64_t* out) {
     if (r->is_64bit) {
         if (r->n - r->off < 8u) return -1;
-        *out = rd_be64(r->b + r->off);
+        *out = scar_ld_be64(r->b + r->off);
         r->off += 8u;
     } else {
         uint32_t v = 0u;
@@ -339,8 +315,8 @@ static double nc3_read_elem_f64(const uint8_t* p, uint32_t tp) {
     switch (tp) {
         case 1u: return (double)(int8_t)p[0];
         case 2u: return (double)p[0];
-        case 3u: return (double)(int16_t)rd_be16(p);
-        case 4u: return (double)(int32_t)rd_be32(p);
+        case 3u: return (double)(int16_t)scar_ld_be16(p);
+        case 4u: return (double)(int32_t)scar_ld_be32(p);
         case 5u: return (double)rd_be_f32(p);
         case 6u: return rd_be_f64(p);
         default: return 0.0;
@@ -671,9 +647,9 @@ int scar_io_load_edf_f32(const char* path, uint32_t max_channels, ScarPhysicsTen
     }
 
     size_t total_t = 0u, numel = 0u, alloc_bytes = 0u;
-    if (io_checked_mul_sz(n_records, spr, &total_t) != 0 ||
-        io_checked_mul_sz((size_t)use_ch, total_t, &numel) != 0 ||
-        io_checked_mul_sz(numel, sizeof(float), &alloc_bytes) != 0) {
+    if (scar_checked_mul_sz(n_records, spr, &total_t) != 0 ||
+        scar_checked_mul_sz((size_t)use_ch, total_t, &numel) != 0 ||
+        scar_checked_mul_sz(numel, sizeof(float), &alloc_bytes) != 0) {
         goto done;
     }
 
@@ -688,7 +664,7 @@ int scar_io_load_edf_f32(const char* path, uint32_t max_channels, ScarPhysicsTen
             float* dst_row = arr + (size_t)c * total_t + rec * spr;
             float g = gain[c], ov = off_v[c];
             for (size_t s = 0u; s < spr; ++s) {
-                dst_row[s] = (float)rd_le_i16(cp + s * 2u) * g + ov;
+                dst_row[s] = (float)scar_ld_le_i16(cp + s * 2u) * g + ov;
             }
         }
     }
@@ -839,15 +815,15 @@ int scar_io_load_wfdb212(const char* hea_path, const char* dat_path, const char*
         int atr_ok = 1;
         size_t i = 0u;
         while (i < n_u16) {
-            uint16_t w = (uint16_t)((uint16_t)ab[i * 2u] | ((uint16_t)ab[i * 2u + 1u] << 8));
+            uint16_t w = scar_ld_le16(ab + i * 2u);
             ++i;
             if (w == 0u) break;
             uint32_t code = (uint32_t)(w >> 10);
             uint32_t dt   = (uint32_t)(w & 0x3FFu);
             if (code == 59u) {
                 if (dt != 0u || n_u16 - i < 2u) { atr_ok = 0; break; }
-                uint16_t hi16 = (uint16_t)((uint16_t)ab[i * 2u] | ((uint16_t)ab[i * 2u + 1u] << 8));
-                uint16_t lo16 = (uint16_t)((uint16_t)ab[(i + 1u) * 2u] | ((uint16_t)ab[(i + 1u) * 2u + 1u] << 8));
+                uint16_t hi16 = scar_ld_le16(ab + i * 2u);
+                uint16_t lo16 = scar_ld_le16(ab + (i + 1u) * 2u);
                 i += 2u;
                 int32_t skip_v = (int32_t)(((uint32_t)hi16 << 16) | (uint32_t)lo16);
                 t_cur += (int64_t)skip_v;
@@ -888,12 +864,6 @@ int scar_io_load_wfdb212(const char* hea_path, const char* dat_path, const char*
  * 5. GeoCSV (IRIS Tohoku), LIGO .txt.gz & NASA Shuttle .zip — H8 / H9 / M4 / M5
  * ============================================================================ */
 
-static int io_cmp_f64(const void* a, const void* b) {
-    double da = *(const double*)a;
-    double db = *(const double*)b;
-    return (da < db) ? -1 : ((da > db) ? 1 : 0);
-}
-
 static int geocsv_match_axis_sid(const char* line) {
     /* Match channel token at end of SID (e.g. "# SID: IU_ANMO_00_BHZ") */
     const char* p = line + 6;
@@ -921,8 +891,8 @@ int scar_io_load_geocsv_3axis_f32(
     memset(out_tensor, 0, sizeof(*out_tensor));
 
     size_t numel = 0u, alloc_bytes = 0u;
-    if (io_checked_mul_sz(3u, (size_t)max_per_axis, &numel) != 0 ||
-        io_checked_mul_sz(numel, sizeof(float), &alloc_bytes) != 0) {
+    if (scar_checked_mul_sz(3u, (size_t)max_per_axis, &numel) != 0 ||
+        scar_checked_mul_sz(numel, sizeof(float), &alloc_bytes) != 0) {
         return -1;
     }
 
@@ -983,7 +953,7 @@ int scar_io_load_geocsv_3axis_f32(
         for (int ax = 0; ax < 3; ++ax) {
             float* row = arr + (size_t)ax * (size_t)max_per_axis;
             for (size_t i = 0u; i < bs; ++i) tmp[i] = (double)row[i];
-            qsort(tmp, bs, sizeof(double), io_cmp_f64);
+            qsort(tmp, bs, sizeof(double), scar_cmp_f64_asc);
             double med = (bs & 1u) ? tmp[bs >> 1] : (0.5 * tmp[(bs >> 1) - 1u] + 0.5 * tmp[bs >> 1]);
             if (!isfinite(med)) { free(tmp); free(arr); return -1; }
             for (size_t i = 0u; i < (size_t)max_per_axis; ++i) {

@@ -124,12 +124,12 @@ int scar_shard_pack_utf8(
         return -1;
     }
     uint64_t offsets_bytes_u64 = (num_seqs + 1ULL) * sizeof(uint64_t);
-    uint64_t bytes_off = SCAR_ALIGN64(offsets_off + offsets_bytes_u64);
+    uint64_t bytes_off = SCAR_ALIGN64_U64(offsets_off + offsets_bytes_u64);
     if ((uint64_t)corpus_len > UINT64_MAX - bytes_off - 63ULL) {
         free(offsets);
         return -1;
     }
-    uint64_t total_file_bytes_u64 = SCAR_ALIGN64(bytes_off + (uint64_t)corpus_len);
+    uint64_t total_file_bytes_u64 = SCAR_ALIGN64_U64(bytes_off + (uint64_t)corpus_len);
     size_t offsets_bytes = (size_t)offsets_bytes_u64;
     size_t pad1 = (size_t)(bytes_off - (offsets_off + offsets_bytes_u64));
     size_t pad2 = (size_t)(total_file_bytes_u64 - (bytes_off + (uint64_t)corpus_len));
@@ -209,12 +209,6 @@ int scar_shard_pack_utf8(
     return 0;
 }
 
-static inline uint64_t scar_shard_load_u64(const uint8_t* ptr, size_t idx) {
-    uint64_t v = 0ULL;
-    memcpy(&v, ptr + idx * sizeof(uint64_t), sizeof(uint64_t));
-    return v;
-}
-
 static int scar_shard_validate_layout_and_header(
     const uint8_t* base,
     size_t byte_len,
@@ -247,8 +241,8 @@ static int scar_shard_validate_layout_and_header(
         return -1;
     }
     const uint8_t* off_bytes = base + hdr.offsets_off;
-    if (scar_shard_load_u64(off_bytes, 0u) != 0ULL ||
-        scar_shard_load_u64(off_bytes, (size_t)hdr.num_sequences) != hdr.total_bytes) {
+    if (scar_ld_u64(off_bytes) != 0ULL ||
+        scar_ld_u64(off_bytes + (size_t)hdr.num_sequences * sizeof(uint64_t)) != hdr.total_bytes) {
         return -1;
     }
     *out_hdr = hdr;
@@ -269,8 +263,51 @@ int scar_shard_verify_mmap(const ScarMmapView* shard_mmap) {
     }
     const uint8_t* off_bytes = base + hdr.offsets_off;
     for (uint64_t i = 0ULL; i < hdr.num_sequences; ++i) {
-        if (scar_shard_load_u64(off_bytes, (size_t)i) > scar_shard_load_u64(off_bytes, (size_t)(i + 1ULL))) {
+        if (scar_ld_u64(off_bytes + (size_t)i * sizeof(uint64_t)) >
+            scar_ld_u64(off_bytes + (size_t)(i + 1ULL) * sizeof(uint64_t))) {
             return -1;
+        }
+    }
+    return 0;
+}
+
+static int scar_shard_draw_one_window(
+    const ScarShardHeaderV1* hdr,
+    const uint8_t* off_bytes,
+    const uint8_t* corpus,
+    size_t tot,
+    uint64_t window_seed,
+    uint32_t T,
+    uint8_t* dst
+) {
+    uint64_t h0 = scar_splitmix64(window_seed);
+    uint64_t h1 = scar_splitmix64(h0 ^ 0xBF58476D1CE4E5B9ULL);
+    uint64_t seq_id = h0 % hdr->num_sequences;
+    uint64_t s_lo = scar_ld_u64(off_bytes + (size_t)seq_id * sizeof(uint64_t));
+    uint64_t s_hi = scar_ld_u64(off_bytes + (size_t)(seq_id + 1ULL) * sizeof(uint64_t));
+    if (s_lo > s_hi || s_hi > hdr->total_bytes) {
+        return -1;
+    }
+    uint64_t slen = s_hi - s_lo;
+    if (slen >= (uint64_t)T) {
+        uint64_t span = slen - (uint64_t)T + 1ULL;
+        size_t start_idx = (size_t)(s_lo + (h1 % span));
+        /* Align to UTF-8 codepoint start if room permits */
+        for (int adv = 0; adv < 3 && start_idx + (size_t)T < (size_t)s_hi; ++adv) {
+            if (!scar_is_utf8_cont(corpus[start_idx])) break;
+            ++start_idx;
+        }
+        memcpy(dst, corpus + start_idx, (size_t)T);
+    } else {
+        /* Long-horizon wrap across contiguous shard stream (supports 2K..32K+ horizons on any shard!) */
+        size_t start_idx = (size_t)((slen > 0ULL ? s_lo + (h1 % slen) : (h1 % tot)) % tot);
+        for (int adv = 0; adv < 3 && tot > 4u && scar_is_utf8_cont(corpus[start_idx]); ++adv) {
+            start_idx = (start_idx + 1u) % tot;
+        }
+        size_t cur = start_idx;
+        for (uint32_t t = 0u; t < T; ++t) {
+            dst[t] = corpus[cur];
+            cur = (cur + 1u) % tot;
         }
     }
     return 0;
@@ -299,42 +336,12 @@ int scar_shard_sample_batch(
     size_t tot = (size_t)hdr.total_bytes;
 
     for (uint32_t b = 0; b < B; ++b) {
-        uint64_t h0 = scar_splitmix64(step_seed ^ ((uint64_t)(b + 1u) * 0x9E3779B97F4A7C15ULL));
-        uint64_t h1 = scar_splitmix64(h0 ^ 0xBF58476D1CE4E5B9ULL);
-        uint64_t seq_id = h0 % hdr.num_sequences;
-        uint64_t s_lo = scar_shard_load_u64(off_bytes, (size_t)seq_id);
-        uint64_t s_hi = scar_shard_load_u64(off_bytes, (size_t)(seq_id + 1ULL));
-        if (s_lo > s_hi || s_hi > hdr.total_bytes) {
-            return -1;
-        }
-        uint64_t slen = s_hi - s_lo;
-
         uint8_t* dst = out_batch + (size_t)b * (size_t)T;
         uint8_t* msk = (out_ooc_mask != NULL) ? (out_ooc_mask + (size_t)b * (size_t)T) : NULL;
-
-        size_t start_idx = 0u;
-        if (slen >= (uint64_t)T) {
-            uint64_t span = slen - (uint64_t)T + 1ULL;
-            start_idx = (size_t)(s_lo + (h1 % span));
-            /* Align to UTF-8 codepoint start if room permits */
-            for (int adv = 0; adv < 3 && start_idx + (size_t)T < (size_t)s_hi; ++adv) {
-                if (!scar_is_utf8_cont(corpus[start_idx])) break;
-                ++start_idx;
-            }
-            memcpy(dst, corpus + start_idx, (size_t)T);
-        } else {
-            /* Long-horizon wrap across contiguous shard stream (supports 2K..32K+ horizons on any shard!) */
-            start_idx = (size_t)((slen > 0ULL ? s_lo + (h1 % slen) : (h1 % tot)) % tot);
-            for (int adv = 0; adv < 3 && tot > 4u && scar_is_utf8_cont(corpus[start_idx]); ++adv) {
-                start_idx = (start_idx + 1u) % tot;
-            }
-            size_t cur = start_idx;
-            for (uint32_t t = 0; t < T; ++t) {
-                dst[t] = corpus[cur];
-                cur = (cur + 1u) % tot;
-            }
+        uint64_t w_seed = step_seed ^ ((uint64_t)(b + 1u) * 0x9E3779B97F4A7C15ULL);
+        if (scar_shard_draw_one_window(&hdr, off_bytes, corpus, tot, w_seed, T, dst) != 0) {
+            return -1;
         }
-
         if (msk != NULL) {
             for (uint32_t t = 0; t < T; ++t) {
                 msk[t] = (dst[t] == 0x00u) ? 1u : 0u;
@@ -423,34 +430,10 @@ int scar_shard_sample_frontier_batch(
 
         for (uint32_t k = 0u; k < K; ++k) {
             uint64_t k_seed = step_seed ^ ((uint64_t)(k + 1u) * 0x517CC1B727220A95ULL);
-            uint64_t h0 = scar_splitmix64(k_seed ^ ((uint64_t)(b + 1u) * 0x9E3779B97F4A7C15ULL));
-            uint64_t h1 = scar_splitmix64(h0 ^ 0xBF58476D1CE4E5B9ULL);
-            uint64_t seq_id = h0 % hdr.num_sequences;
-            uint64_t s_lo = scar_shard_load_u64(off_bytes, (size_t)seq_id);
-            uint64_t s_hi = scar_shard_load_u64(off_bytes, (size_t)(seq_id + 1ULL));
-            if (s_lo > s_hi || s_hi > hdr.total_bytes) {
+            uint64_t w_seed = k_seed ^ ((uint64_t)(b + 1u) * 0x9E3779B97F4A7C15ULL);
+            if (scar_shard_draw_one_window(&hdr, off_bytes, corpus, tot, w_seed, T, cand_buf) != 0) {
                 free(cand_buf);
                 return -1;
-            }
-            uint64_t slen = s_hi - s_lo;
-            if (slen >= (uint64_t)T) {
-                uint64_t span = slen - (uint64_t)T + 1ULL;
-                size_t start_idx = (size_t)(s_lo + (h1 % span));
-                for (int adv = 0; adv < 3 && start_idx + (size_t)T < (size_t)s_hi; ++adv) {
-                    if (!scar_is_utf8_cont(corpus[start_idx])) break;
-                    ++start_idx;
-                }
-                memcpy(cand_buf, corpus + start_idx, (size_t)T);
-            } else {
-                size_t start_idx = (size_t)((slen > 0ULL ? s_lo + (h1 % slen) : (h1 % tot)) % tot);
-                for (int adv = 0; adv < 3 && tot > 4u && scar_is_utf8_cont(corpus[start_idx]); ++adv) {
-                    start_idx = (start_idx + 1u) % tot;
-                }
-                size_t cur = start_idx;
-                for (uint32_t t = 0u; t < T; ++t) {
-                    cand_buf[t] = corpus[cur];
-                    cur = (cur + 1u) % tot;
-                }
             }
             float sc = scar_score_span_tsallis15_salience(cand_buf, T);
             if (k == 0u || sc > best_score) {
@@ -524,7 +507,7 @@ static void scar_ppmi_harmonic_fallback(
             float* wv = out_world_poles + (size_t)v * d_world;
             float proj = scar_simd_dot_f32(wv, fv, (int)d_world);
             for (uint32_t c = 0; c < d_world; ++c) wv[c] -= proj * fv[c];
-            scar_unit_row_2e_f32(wv, wv, (int)d_world, 1e-12f);
+            scar_unit_row_2e_f32(wv, wv, (int)d_world, SCAR_UNIT_NORM_EPS_F32);
         }
     }
 }
@@ -649,7 +632,7 @@ void scar_ppmi15_bipartite_frames_c99(
             }
         }
         for (int v = 0; v < 256; ++v) {
-            scar_unit_row_2e_f32(iso_w + (size_t)v * d_world, iso_w + (size_t)v * d_world, (int)d_world, 1e-12f);
+            scar_unit_row_2e_f32(iso_w + (size_t)v * d_world, iso_w + (size_t)v * d_world, (int)d_world, SCAR_UNIT_NORM_EPS_F32);
         }
 
         for (int v = 0; v < 256; ++v) {
@@ -666,14 +649,14 @@ void scar_ppmi15_bipartite_frames_c99(
                 }
             }
             if (row_energy_f > 1e-10) {
-                scar_unit_row_2e_f32(dst_f, dst_f, (int)d_form, 1e-12f);
+                scar_unit_row_2e_f32(dst_f, dst_f, (int)d_form, SCAR_UNIT_NORM_EPS_F32);
                 for (uint32_t c = 0; c < d_form; ++c) {
                     dst_f[c] = 0.72f * dst_f[c] + 0.28f * iso_f[(size_t)v * d_form + c];
                 }
             } else {
                 memcpy(dst_f, iso_f + (size_t)v * d_form, d_form * sizeof(float));
             }
-            scar_unit_row_2e_f32(dst_f, dst_f, (int)d_form, 1e-12f);
+            scar_unit_row_2e_f32(dst_f, dst_f, (int)d_form, SCAR_UNIT_NORM_EPS_F32);
 
             float* dst_w = out_world_poles + (size_t)v * d_world;
             double row_energy_w = 0.0;
@@ -688,7 +671,7 @@ void scar_ppmi15_bipartite_frames_c99(
                 }
             }
             if (row_energy_w > 1e-10) {
-                scar_unit_row_2e_f32(dst_w, dst_w, (int)d_world, 1e-12f);
+                scar_unit_row_2e_f32(dst_w, dst_w, (int)d_world, SCAR_UNIT_NORM_EPS_F32);
                 for (uint32_t c = 0; c < d_world; ++c) {
                     dst_w[c] = 0.68f * dst_w[c] + 0.32f * iso_w[(size_t)v * d_world + c];
                 }
@@ -702,7 +685,7 @@ void scar_ppmi15_bipartite_frames_c99(
                     dst_w[c] -= p_fw * dst_f[c];
                 }
             }
-            scar_unit_row_2e_f32(dst_w, dst_w, (int)d_world, 1e-12f);
+            scar_unit_row_2e_f32(dst_w, dst_w, (int)d_world, SCAR_UNIT_NORM_EPS_F32);
         }
     } else {
         scar_ppmi_harmonic_fallback(d_form, d_world, out_form_poles, out_world_poles);

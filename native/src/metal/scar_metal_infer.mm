@@ -49,177 +49,23 @@ constexpr size_t kMetalHardCapBytes     = 1536ULL * 1024ULL * 1024ULL; /* Hard 1
 constexpr size_t kPointFlow3DMaxWsBytes = 4ULL * 1024ULL * 1024ULL;    /* Hard 4.0 MiB PointScarFlow 3D cap */
 
 /* ============================================================================
- * 1. Host <-> MSL Constant Struct Mirrors (Exact Binary Match with scar_infer_shaders.metal)
+ * 1. Host <-> MSL Constant Structs (Single-Source from scar_gpu_abi_structs.inc)
  * ============================================================================ */
 
-struct HostIndirectArgs {
-    uint32_t threadgroupsPerGrid[3];
-};
+#include "scar_gpu_abi_structs.inc"
 
-struct HostFrontendParams {
-    uint32_t B;
-    uint32_t T;
-    uint32_t vocab_size;
-    uint32_t d_form;
-    uint32_t d_world;
-    uint32_t f2_max_patch_bytes;
-    float    f2_coalesce_theta;
-    float    s1_g0_theta;
-    float    s2_surprise_theta;
-    uint32_t pad0;
-    uint32_t pad1;
-    uint32_t pad2;
-};
-
-struct HostGemmParams {
-    uint32_t N_max;
-    uint32_t O;
-    uint32_t I;
-    uint32_t r_s;
-    float    tau_base;
-    float    gamma_scar;
-    uint32_t use_indirect;
-    uint32_t tier_slot;
-};
-
-struct HostBusParams {
-    uint32_t B;
-    uint32_t d_form;
-    uint32_t d_world;
-    uint32_t d_bus;
-    uint32_t d_key;
-    uint32_t num_subspaces;
-    uint32_t wy_chunk_size;
-    uint32_t ring_len;
-    uint32_t biorth_slots;
-    uint32_t biorth_buckets;
-    uint32_t has_uscar;
-    uint32_t uscar_num_buckets;
-    uint32_t uscar_max_leaf_cap;
-    uint32_t uscar_num_cartridges;
-    uint32_t uscar_top_m;
-    float    s1_g0_theta;
-    float    s2_surprise_theta;
-    uint32_t lean_mode;
-    uint32_t enable_proper_time_phase;
-    uint32_t has_behrens_scharf;
-    uint32_t has_tri_compass;
-    uint32_t qkv_rows;
-    uint32_t pad1;
-    uint32_t pad2;
-};
-static_assert(sizeof(HostBusParams) == 96, "HostBusParams must be 96 bytes");
-
-struct HostFlowPrepParams {
-    uint32_t d_cond;
-    uint32_t d_bus;
-    uint32_t out_dim_padded;
-    float    tau_val;
-    uint32_t tier_slot;
-    uint32_t has_tau4;
-    uint32_t pad0;
-    uint32_t pad1;
-};
-
-struct HostCayleyMosParams {
-    uint32_t D;
-    uint32_t d_pole;
-    uint32_t d_partner;
-    uint32_t d_bus;
-    uint32_t base_rank;
-    uint32_t base_active;
-    uint32_t num_mos_experts;
-    uint32_t mos_top_k;
-    uint32_t mos_rank;
-    float    dt;
-    uint32_t tier_slot;
-    uint32_t has_mos;
-};
-
-struct HostMixerParams {
-    uint32_t d_target;
-    uint32_t tier_slot;
-    float    dt_mix;
-    uint32_t pad0;
-};
-
-struct HostHeadParams {
-    uint32_t B;
-    uint32_t T;
-    uint32_t vocab_size;
-    uint32_t d_form;
-    uint32_t d_world;
-    uint32_t d_bus;
-    float    vacuum_kappa;
-    uint32_t pad0;
-};
-
-struct HostPoint3DParams {
-    uint32_t d_world;
-    uint32_t num_points;
-    uint32_t p0;
-    uint32_t cnt;
-    float    tau;
-    float    dt;
-    uint32_t pad0;
-    uint32_t pad1;
-};
-
-struct HostUscarQueryParams {
-    uint32_t n_rows;
-    uint32_t d_world;
-    uint32_t d_bus;
-    uint32_t uscar_num_buckets;
-    uint32_t uscar_max_leaf_cap;
-    uint32_t uscar_num_cartridges;
-    uint32_t uscar_top_m;
-    uint32_t count_hits;
-};
-static_assert(sizeof(HostUscarQueryParams) == 32, "HostUscarQueryParams must be 32 bytes");
-
-struct HostGjCayleyParams {
-    uint32_t n_rows;
-    uint32_t D;
-    uint32_t rb;
-    uint32_t do_cayley;
-    float    dt;
-    uint32_t pack_next_cond;
-    uint32_t d_bus;
-    uint32_t next_cond_padded;
-};
-static_assert(sizeof(HostGjCayleyParams) == 32, "HostGjCayleyParams must be 32 bytes");
-
-struct HostGhostJumpParams {
-    uint32_t V;
-    uint32_t df;
-    uint32_t dw;
-    uint32_t db;
-    uint32_t dk;
-    uint32_t num_subspaces;
-    uint32_t ring_len;
-    uint32_t biorth_slots;
-    uint32_t prefix_len;
-    uint32_t K_br;
-    uint32_t H_st;
-    uint32_t out_qkv;
-    uint32_t step_idx;
-    uint32_t n_rows;
-    uint32_t in_ff_padded;
-    uint32_t in_fw_padded;
-    float    anti_loop_penalty;
-    uint32_t lean_mode;
-    uint32_t has_golden_u;
-    uint32_t has_behrens_scharf;
-    uint32_t has_tri_compass;
-    uint32_t has_uscar;
-    uint32_t has_value_pole;
-    uint32_t has_h_prev;
-    uint32_t has_h_origin;
-    uint32_t enable_proper_time_phase;
-    uint32_t num_cycles;
-    uint32_t rep_tail_byte;
-};
-static_assert(sizeof(HostGhostJumpParams) == 112, "HostGhostJumpParams must be 112 bytes");
+using HostIndirectArgs    = ScarGpuIndirectArgs;
+using HostFrontendParams  = ScarGpuFrontendParams;
+using HostGemmParams      = ScarGpuGemmParams;
+using HostBusParams       = ScarGpuBusParams;
+using HostFlowPrepParams  = ScarGpuFlowPrepParams;
+using HostCayleyMosParams = ScarGpuCayleyMosParams;
+using HostMixerParams     = ScarGpuMixerParams;
+using HostHeadParams      = ScarGpuHeadParams;
+using HostPoint3DParams   = ScarGpuPoint3DParams;
+using HostUscarQueryParams = ScarGpuUscarQueryParams;
+using HostGjCayleyParams  = ScarGpuGjCayleyParams;
+using HostGhostJumpParams = ScarGpuGhostJumpParams;
 
 /* Uses canonical ScarGhostArenaHeader & scar_ghost_arena_verify_header from scar_operator_core.h (ADV-04) */
 
@@ -507,7 +353,7 @@ static Point3DWsLayout compute_p3d_ws_layout(uint32_t dw, uint32_t max_chunk_pts
     };
     l.o_zw_in     = alloc_off((size_t)dw * sizeof(float));
     l.o_zw_u      = alloc_off((size_t)dw * sizeof(float));
-    l.o_wcap      = alloc_off(16ULL * sizeof(float));
+    l.o_wcap      = alloc_off((size_t)SCAR_P3D_NUM_ANCHORS * sizeof(float));
     l.o_cent      = alloc_off(4ULL * sizeof(float));
     l.o_vel_in    = alloc_off((size_t)tile_pts * in_vel * sizeof(float));
     l.o_vel_out   = alloc_off((size_t)tile_pts * 64ULL * sizeof(float));
@@ -562,61 +408,178 @@ static uint32_t effective_biorth_slots_per_bkt(const ScarEngineConfig& c, const 
     return (bslots > 0u) ? (bslots / bbuckets) : 0u;
 }
 
-static size_t estimate_workspace_bytes(const ScarEngineConfig& c, uint32_t slots_per_bkt, uint32_t cap_b, uint32_t cap_bt) {
-    uint32_t max_d_fw = (c.d_form > c.d_world) ? c.d_form : c.d_world;
-    uint32_t out_qkv  = ((2u * c.d_key + c.d_bus + c.num_subspaces + 63u) & ~63u);
-    uint32_t max_cond = ((max_d_fw + c.d_bus + 4u + 63u) & ~63u);
-    uint32_t max_uv   = 2u * max_d_fw * (c.base_rank > 0 ? c.base_rank : 1u);
-    if (max_uv < max_d_fw) max_uv = max_d_fw;
+struct ScarMetalWorkspaceLayout {
+    size_t off_byte_ids;
+    size_t off_hf_raw;
+    size_t off_hw_raw;
+    size_t off_surprise;
+    size_t off_is_break;
+    size_t off_batch_pcnts;
+    size_t off_pulse_offsets;
+    size_t off_byte_to_pulse;
+    size_t off_pulse_start_bt;
+    size_t off_pulse_len;
+    size_t off_pulse_surprise;
+    size_t off_pulse_ctrl;
+    size_t off_idx_s12;
+    size_t off_idx_s2;
+    size_t off_tier_counts;
+    size_t off_indirect_args;
+    size_t off_pulse_hf;
+    size_t off_pulse_hw;
+    size_t off_pulse_bus;
+    size_t off_qkv_in;
+    size_t off_qkv_proj;
+    size_t off_q_all;
+    size_t off_k_all;
+    size_t off_v_all;
+    size_t off_bet_all;
+    size_t off_tri_in;
+    size_t off_tri_proj;
+    size_t off_flow_cond;
+    size_t off_flow_uv;
+    size_t off_logits;
+    size_t off_probs;
+    size_t off_actions;
+    size_t off_bio_chol;
+    size_t total_bytes;
+};
 
-    size_t cur = 0;
-    auto add_off = [&](size_t nbytes) {
-        cur += SCAR_ALIGN64(nbytes > 0 ? nbytes : 64ULL);
+static int scar_metal_compute_ws_layout(
+    const ScarEngineConfig& c,
+    uint32_t cap_b,
+    uint32_t cap_bt,
+    uint32_t cap_spb,
+    ScarMetalWorkspaceLayout* out_lay
+) {
+    if (out_lay == nullptr) return -1;
+    ScarMetalWorkspaceLayout lay = {};
+
+    uint32_t max_d_fw = (c.d_form > c.d_world) ? c.d_form : c.d_world;
+    uint32_t out_qkv  = scar_model_qkv_rows(c.d_key, c.d_bus, c.num_subspaces);
+    uint32_t max_cond = scar_model_flow_cond_cols(max_d_fw, c.d_bus);
+    size_t max_uv_sz  = 0u;
+    if (scar_checked_mul3_sz(2u, (size_t)max_d_fw, (size_t)(c.base_rank > 0u ? c.base_rank : 1u), &max_uv_sz) != 0) {
+        return -1;
+    }
+    if (max_uv_sz < (size_t)max_d_fw) max_uv_sz = (size_t)max_d_fw;
+
+    size_t cur = 0u;
+    auto push_bytes = [&](size_t nb, size_t* dst_off) -> bool {
+        return scar_checked_add_align64(&cur, nb, dst_off) == 0;
     };
-    add_off((size_t)cap_bt * sizeof(uint8_t));
-    add_off((size_t)cap_bt * c.d_form * sizeof(float));
-    add_off((size_t)cap_bt * c.d_world * sizeof(float));
-    add_off((size_t)cap_bt * sizeof(float));
-    add_off((size_t)cap_bt * sizeof(uint8_t));
-    add_off((size_t)cap_b * sizeof(uint32_t));
-    add_off((size_t)(cap_b + 1u) * sizeof(uint32_t));
-    add_off((size_t)cap_bt * sizeof(uint32_t));
-    add_off((size_t)cap_bt * sizeof(uint32_t));
-    add_off((size_t)cap_bt * sizeof(uint32_t));
-    add_off((size_t)cap_bt * sizeof(float));
-    add_off((size_t)cap_bt * sizeof(uint8_t));
-    add_off((size_t)cap_bt * sizeof(uint32_t));
-    add_off((size_t)cap_bt * sizeof(uint32_t));
-    add_off(16ULL * sizeof(uint32_t));
-    add_off(8ULL * sizeof(HostIndirectArgs));
-    add_off((size_t)cap_bt * c.d_form * sizeof(float));
-    add_off((size_t)cap_bt * c.d_world * sizeof(float));
-    add_off((size_t)cap_bt * c.d_bus * sizeof(float));
-    add_off((size_t)cap_bt * (c.d_form + c.d_world) * sizeof(float));
-    add_off((size_t)cap_bt * out_qkv * sizeof(float));
-    add_off((size_t)cap_bt * c.d_key * sizeof(float));
-    add_off((size_t)cap_bt * c.d_key * sizeof(float));
-    add_off((size_t)cap_bt * c.d_bus * sizeof(float));
-    add_off((size_t)cap_bt * c.num_subspaces * sizeof(float));
-    add_off(c.lean_mode ? 64ULL : ((size_t)cap_bt * (3u * c.d_world) * sizeof(float)));
-    add_off(c.lean_mode ? 64ULL : ((size_t)cap_bt * c.d_bus * sizeof(float)));
-    add_off((size_t)cap_bt * max_cond * sizeof(float));
-    add_off((size_t)cap_bt * max_uv * sizeof(float));
-    add_off((size_t)cap_bt * c.vocab_size * sizeof(float));
-    add_off((size_t)cap_bt * c.vocab_size * sizeof(float));
-    add_off((size_t)cap_bt * sizeof(uint8_t));
+    auto push_mul2 = [&](size_t a, size_t b, size_t* dst_off) -> bool {
+        size_t nb = 0u;
+        return scar_checked_mul_sz(a, b, &nb) == 0 && push_bytes(nb, dst_off);
+    };
+    auto push_mul3 = [&](size_t a, size_t b, size_t cc, size_t* dst_off) -> bool {
+        size_t nb = 0u;
+        return scar_checked_mul3_sz(a, b, cc, &nb) == 0 && push_bytes(nb, dst_off);
+    };
+
+    if (!push_mul2((size_t)cap_bt, sizeof(uint8_t),                                    &lay.off_byte_ids) ||
+        !push_mul3((size_t)cap_bt, (size_t)c.d_form, sizeof(float),                    &lay.off_hf_raw) ||
+        !push_mul3((size_t)cap_bt, (size_t)c.d_world, sizeof(float),                   &lay.off_hw_raw) ||
+        !push_mul2((size_t)cap_bt, sizeof(float),                                      &lay.off_surprise) ||
+        !push_mul2((size_t)cap_bt, sizeof(uint8_t),                                    &lay.off_is_break) ||
+        !push_mul2((size_t)cap_b, sizeof(uint32_t),                                    &lay.off_batch_pcnts) ||
+        !push_mul2((size_t)cap_b + 1u, sizeof(uint32_t),                               &lay.off_pulse_offsets) ||
+        !push_mul2((size_t)cap_bt, sizeof(uint32_t),                                   &lay.off_byte_to_pulse) ||
+        !push_mul2((size_t)cap_bt, sizeof(uint32_t),                                   &lay.off_pulse_start_bt) ||
+        !push_mul2((size_t)cap_bt, sizeof(uint32_t),                                   &lay.off_pulse_len) ||
+        !push_mul2((size_t)cap_bt, sizeof(float),                                      &lay.off_pulse_surprise) ||
+        !push_mul2((size_t)cap_bt, sizeof(uint8_t),                                    &lay.off_pulse_ctrl) ||
+        !push_mul2((size_t)cap_bt, sizeof(uint32_t),                                   &lay.off_idx_s12) ||
+        !push_mul2((size_t)cap_bt, sizeof(uint32_t),                                   &lay.off_idx_s2) ||
+        !push_bytes(16ULL * sizeof(uint32_t),                                          &lay.off_tier_counts) ||
+        !push_bytes(8ULL * sizeof(HostIndirectArgs),                                   &lay.off_indirect_args) ||
+        !push_mul3((size_t)cap_bt, (size_t)c.d_form, sizeof(float),                    &lay.off_pulse_hf) ||
+        !push_mul3((size_t)cap_bt, (size_t)c.d_world, sizeof(float),                   &lay.off_pulse_hw) ||
+        !push_mul3((size_t)cap_bt, (size_t)c.d_bus, sizeof(float),                     &lay.off_pulse_bus) ||
+        !push_mul3((size_t)cap_bt, (size_t)c.d_form + (size_t)c.d_world, sizeof(float), &lay.off_qkv_in) ||
+        !push_mul3((size_t)cap_bt, (size_t)out_qkv, sizeof(float),                     &lay.off_qkv_proj) ||
+        !push_mul3((size_t)cap_bt, (size_t)c.d_key, sizeof(float),                     &lay.off_q_all) ||
+        !push_mul3((size_t)cap_bt, (size_t)c.d_key, sizeof(float),                     &lay.off_k_all) ||
+        !push_mul3((size_t)cap_bt, (size_t)c.d_bus, sizeof(float),                     &lay.off_v_all) ||
+        !push_mul3((size_t)cap_bt, (size_t)c.num_subspaces, sizeof(float),             &lay.off_bet_all)) {
+        return -1;
+    }
+
+    if (c.lean_mode) {
+        if (!push_bytes(64ULL, &lay.off_tri_in) || !push_bytes(64ULL, &lay.off_tri_proj)) return -1;
+    } else {
+        if (!push_mul3((size_t)cap_bt, 3u * (size_t)c.d_world, sizeof(float), &lay.off_tri_in) ||
+            !push_mul3((size_t)cap_bt, (size_t)c.d_bus, sizeof(float),        &lay.off_tri_proj)) {
+            return -1;
+        }
+    }
+
+    if (!push_mul3((size_t)cap_bt, (size_t)max_cond, sizeof(float),                    &lay.off_flow_cond) ||
+        !push_mul3((size_t)cap_bt, max_uv_sz, sizeof(float),                           &lay.off_flow_uv) ||
+        !push_mul3((size_t)cap_bt, (size_t)c.vocab_size, sizeof(float),                &lay.off_logits) ||
+        !push_mul3((size_t)cap_bt, (size_t)c.vocab_size, sizeof(float),                &lay.off_probs) ||
+        !push_mul2((size_t)cap_bt, sizeof(uint8_t),                                    &lay.off_actions)) {
+        return -1;
+    }
 
     size_t bio_chol_bytes = 64ULL;
-    if (slots_per_bkt > 64u) {
-        uint64_t spb2 = (uint64_t)slots_per_bkt * (uint64_t)slots_per_bkt;
+    if (cap_spb > 64u) {
+        uint64_t spb2 = (uint64_t)cap_spb * (uint64_t)cap_spb;
         if (spb2 > (kMetalHardCapBytes / sizeof(float)) ||
             (uint64_t)cap_b > (kMetalHardCapBytes / (spb2 * sizeof(float)))) {
-            return kMetalHardCapBytes + 1ULL;
+            return -1;
         }
         bio_chol_bytes = (size_t)cap_b * (size_t)spb2 * sizeof(float);
     }
-    add_off(bio_chol_bytes);
-    return cur;
+    if (!push_bytes(bio_chol_bytes, &lay.off_bio_chol)) return -1;
+
+    lay.total_bytes = cur;
+    *out_lay = lay;
+    return 0;
+}
+
+static void scar_metal_commit_ws_layout(ScarMetalEngine* eng, const ScarMetalWorkspaceLayout& lay) {
+    eng->off_byte_ids       = lay.off_byte_ids;
+    eng->off_hf_raw         = lay.off_hf_raw;
+    eng->off_hw_raw         = lay.off_hw_raw;
+    eng->off_surprise       = lay.off_surprise;
+    eng->off_is_break       = lay.off_is_break;
+    eng->off_batch_pcnts    = lay.off_batch_pcnts;
+    eng->off_pulse_offsets  = lay.off_pulse_offsets;
+    eng->off_byte_to_pulse  = lay.off_byte_to_pulse;
+    eng->off_pulse_start_bt = lay.off_pulse_start_bt;
+    eng->off_pulse_len      = lay.off_pulse_len;
+    eng->off_pulse_surprise = lay.off_pulse_surprise;
+    eng->off_pulse_ctrl     = lay.off_pulse_ctrl;
+    eng->off_idx_s12        = lay.off_idx_s12;
+    eng->off_idx_s2         = lay.off_idx_s2;
+    eng->off_tier_counts    = lay.off_tier_counts;
+    eng->off_indirect_args  = lay.off_indirect_args;
+    eng->off_pulse_hf       = lay.off_pulse_hf;
+    eng->off_pulse_hw       = lay.off_pulse_hw;
+    eng->off_pulse_bus      = lay.off_pulse_bus;
+    eng->off_qkv_in         = lay.off_qkv_in;
+    eng->off_qkv_proj       = lay.off_qkv_proj;
+    eng->off_q_all          = lay.off_q_all;
+    eng->off_k_all          = lay.off_k_all;
+    eng->off_v_all          = lay.off_v_all;
+    eng->off_bet_all        = lay.off_bet_all;
+    eng->off_tri_in         = lay.off_tri_in;
+    eng->off_tri_proj       = lay.off_tri_proj;
+    eng->off_flow_cond      = lay.off_flow_cond;
+    eng->off_flow_uv        = lay.off_flow_uv;
+    eng->off_logits         = lay.off_logits;
+    eng->off_probs          = lay.off_probs;
+    eng->off_actions        = lay.off_actions;
+    eng->off_bio_chol       = lay.off_bio_chol;
+}
+
+static size_t estimate_workspace_bytes(const ScarEngineConfig& c, uint32_t slots_per_bkt, uint32_t cap_b, uint32_t cap_bt) {
+    ScarMetalWorkspaceLayout lay = {};
+    if (scar_metal_compute_ws_layout(c, cap_b, cap_bt, slots_per_bkt, &lay) != 0) {
+        return kMetalHardCapBytes + 1ULL;
+    }
+    return lay.total_bytes;
 }
 
 static int ensure_workspace_capacity(ScarMetalEngine* eng, uint32_t B, uint32_t T_win, uint32_t slots_per_bkt) {
@@ -634,80 +597,34 @@ static int ensure_workspace_capacity(ScarMetalEngine* eng, uint32_t B, uint32_t 
     if (cap_b == 0) cap_b = 1;
     if (cap_bt < 64) cap_bt = 64;
 
-    const ScarEngineConfig& c = eng->cfg;
-    uint32_t max_d_fw = (c.d_form > c.d_world) ? c.d_form : c.d_world;
-    uint32_t out_qkv  = ((2u * c.d_key + c.d_bus + c.num_subspaces + 63u) & ~63u);
-    uint32_t max_cond = ((max_d_fw + c.d_bus + 4u + 63u) & ~63u);
-    uint32_t max_uv   = 2u * max_d_fw * (c.base_rank > 0 ? c.base_rank : 1u);
-    if (max_uv < max_d_fw) max_uv = max_d_fw;
-
-    size_t cur = 0;
-    auto alloc_off = [&](size_t nbytes) -> size_t {
-        size_t o = cur;
-        cur += SCAR_ALIGN64(nbytes > 0 ? nbytes : 64ULL);
-        return o;
-    };
-
-    eng->off_byte_ids       = alloc_off((size_t)cap_bt * sizeof(uint8_t));
-    eng->off_hf_raw         = alloc_off((size_t)cap_bt * c.d_form * sizeof(float));
-    eng->off_hw_raw         = alloc_off((size_t)cap_bt * c.d_world * sizeof(float));
-    eng->off_surprise       = alloc_off((size_t)cap_bt * sizeof(float));
-    eng->off_is_break       = alloc_off((size_t)cap_bt * sizeof(uint8_t));
-    eng->off_batch_pcnts    = alloc_off((size_t)cap_b * sizeof(uint32_t));
-    eng->off_pulse_offsets  = alloc_off((size_t)(cap_b + 1u) * sizeof(uint32_t));
-    eng->off_byte_to_pulse  = alloc_off((size_t)cap_bt * sizeof(uint32_t));
-    eng->off_pulse_start_bt = alloc_off((size_t)cap_bt * sizeof(uint32_t));
-    eng->off_pulse_len      = alloc_off((size_t)cap_bt * sizeof(uint32_t));
-    eng->off_pulse_surprise = alloc_off((size_t)cap_bt * sizeof(float));
-    eng->off_pulse_ctrl     = alloc_off((size_t)cap_bt * sizeof(uint8_t));
-    eng->off_idx_s12        = alloc_off((size_t)cap_bt * sizeof(uint32_t));
-    eng->off_idx_s2         = alloc_off((size_t)cap_bt * sizeof(uint32_t));
-    eng->off_tier_counts    = alloc_off(16ULL * sizeof(uint32_t));
-    eng->off_indirect_args  = alloc_off(8ULL * sizeof(HostIndirectArgs));
-    eng->off_pulse_hf       = alloc_off((size_t)cap_bt * c.d_form * sizeof(float));
-    eng->off_pulse_hw       = alloc_off((size_t)cap_bt * c.d_world * sizeof(float));
-    eng->off_pulse_bus      = alloc_off((size_t)cap_bt * c.d_bus * sizeof(float));
-    eng->off_qkv_in         = alloc_off((size_t)cap_bt * (c.d_form + c.d_world) * sizeof(float));
-    eng->off_qkv_proj       = alloc_off((size_t)cap_bt * out_qkv * sizeof(float));
-    eng->off_q_all          = alloc_off((size_t)cap_bt * c.d_key * sizeof(float));
-    eng->off_k_all          = alloc_off((size_t)cap_bt * c.d_key * sizeof(float));
-    eng->off_v_all          = alloc_off((size_t)cap_bt * c.d_bus * sizeof(float));
-    eng->off_bet_all        = alloc_off((size_t)cap_bt * c.num_subspaces * sizeof(float));
-    eng->off_tri_in         = alloc_off(c.lean_mode ? 64ULL : ((size_t)cap_bt * (3u * c.d_world) * sizeof(float)));
-    eng->off_tri_proj       = alloc_off(c.lean_mode ? 64ULL : ((size_t)cap_bt * c.d_bus * sizeof(float)));
-    eng->off_flow_cond      = alloc_off((size_t)cap_bt * max_cond * sizeof(float));
-    eng->off_flow_uv        = alloc_off((size_t)cap_bt * max_uv * sizeof(float));
-    eng->off_logits         = alloc_off((size_t)cap_bt * c.vocab_size * sizeof(float));
-    eng->off_probs          = alloc_off((size_t)cap_bt * c.vocab_size * sizeof(float));
-    eng->off_actions        = alloc_off((size_t)cap_bt * sizeof(uint8_t));
-
-    size_t bio_chol_bytes = 64ULL;
-    if (cap_spb > 64u) {
-        uint64_t spb2 = (uint64_t)cap_spb * (uint64_t)cap_spb;
-        if (spb2 > (kMetalHardCapBytes / sizeof(float)) ||
-            (uint64_t)cap_b > (kMetalHardCapBytes / (spb2 * sizeof(float)))) {
-            return -1;
-        }
-        bio_chol_bytes = (size_t)cap_b * (size_t)spb2 * sizeof(float);
+    /* Transactional layout computation: NEVER mutate live eng->off_* before ceiling + alloc succeed! */
+    ScarMetalWorkspaceLayout lay = {};
+    if (scar_metal_compute_ws_layout(eng->cfg, cap_b, cap_bt, cap_spb, &lay) != 0) {
+        return -1;
     }
-    eng->off_bio_chol       = alloc_off(bio_chol_bytes);
 
     /* Enforce strict 1.5 GiB Mac Unified Memory anti-OOM ceiling */
     size_t prev_ws_bytes = (eng->ws_buf != nil) ? (size_t)[eng->ws_buf length] : 0ULL;
     size_t cur_dev_bytes = (size_t)[eng->device currentAllocatedSize];
     size_t base_dev_bytes = (cur_dev_bytes > prev_ws_bytes) ? (cur_dev_bytes - prev_ws_bytes) : 0ULL;
-    if (cur > kMetalHardCapBytes || (base_dev_bytes + cur) > kMetalHardCapBytes) {
+    if (lay.total_bytes > kMetalHardCapBytes || (base_dev_bytes + lay.total_bytes) > kMetalHardCapBytes) {
         return -1;
     }
 
     eng->ws_buf = nil;
-    id<MTLBuffer> new_ws = [eng->device newBufferWithLength:(NSUInteger)cur
+    id<MTLBuffer> new_ws = [eng->device newBufferWithLength:(NSUInteger)lay.total_bytes
                                                     options:MTLResourceStorageModeShared];
-    if (new_ws == nil) return -1;
+    if (new_ws == nil) {
+        eng->ws_cap_bt      = 0u;
+        eng->ws_cap_b       = 0u;
+        eng->ws_cap_bio_spb = 0u;
+        return -1;
+    }
     eng->ws_buf         = new_ws;
     eng->ws_cap_bt      = cap_bt;
     eng->ws_cap_b       = cap_b;
     eng->ws_cap_bio_spb = cap_spb;
+    scar_metal_commit_ws_layout(eng, lay);
     return 0;
 }
 
@@ -756,7 +673,7 @@ static void encode_e8_ternary_gemm_slice(
 
     const size_t e8_off = (size_t)d_e8.byte_offset + (size_t)row0 * (size_t)(d_e8.cols >> 3);
     const size_t tb_off = (r_s > 0u)
-        ? ((size_t)it_tb->second.byte_offset + (size_t)row0 * (size_t)((r_s + 3u) >> 2))
+        ? ((size_t)it_tb->second.byte_offset + (size_t)row0 * (size_t)scar_ternary_row_bytes(r_s))
         : 0ULL;
 
     HostGemmParams gp = {};
@@ -888,55 +805,27 @@ int scar_metal_engine_load_zero_copy(
         }
 
         memcpy(&eng->hdr, base, sizeof(ScarFieldHeaderV9));
-        if (eng->hdr.vocab_size == 0u ||
-            eng->hdr.d_form == 0u || eng->hdr.d_world == 0u ||
-            eng->hdr.d_bus == 0u || eng->hdr.d_key == 0u ||
-            eng->hdr.num_cycles == 0u || eng->hdr.num_cycles > SCAR_MAX_MACRO_CYCLES || eng->hdr.num_subspaces == 0u ||
-            (eng->hdr.d_form & 63u) != 0u || (eng->hdr.d_world & 63u) != 0u ||
-            (eng->hdr.d_bus & 63u) != 0u || (eng->hdr.d_key & 63u) != 0u ||
-            (eng->hdr.d_bus % eng->hdr.num_subspaces) != 0u ||
-            eng->hdr.d_form > 2048u || eng->hdr.d_world > 2048u ||
-            eng->hdr.d_bus > 2048u || eng->hdr.d_key > 1024u) {
+        const ScarTensorDescV9* descs = reinterpret_cast<const ScarTensorDescV9*>(base + eng->hdr.desc_offset);
+        const int rc_ext = scar_sfield_v9_extract_config_and_core_f32(
+            base, eng->sfield_zc.file_len, &eng->hdr, descs, eng->hdr.num_descriptors,
+            nullptr, 1u, 2048u, 1024u, &eng->cfg, nullptr
+        );
+        if (rc_ext != 0) {
             scar_metal_engine_free(eng);
-            return -8;
+            return rc_ext;
         }
         if (rc_v9 != 0) {
             scar_metal_engine_free(eng);
             return rc_v9;
         }
 
-        const uint32_t init_d = eng->hdr.d_world;
-        const uint32_t is_lean_hdr = (eng->hdr.flags & SCAR_SFIELD_FLAG_LEAN_CORE) ? 1u : 0u;
-        if (is_lean_hdr != 0u) {
-            scar_lean_default_config(&eng->cfg, init_d);
-            eng->cfg.ring_len           = 0u;
-            eng->cfg.biorth_slots       = 0u;
-            eng->cfg.f2_max_patch_bytes = 1u;
-            eng->cfg.f2_coalesce_theta  = 0.0f;
-            eng->cfg.s1_g0_theta        = 0.0f;
-        } else {
-            scar_default_config(&eng->cfg, init_d);
-        }
-        eng->cfg.lean_mode                = is_lean_hdr;
-        eng->cfg.enable_proper_time_phase = (eng->hdr.flags & SCAR_SFIELD_FLAG_PROPER_TIME_SO2) ? 1u : 0u;
-        eng->cfg.vocab_size               = eng->hdr.vocab_size;
-        eng->cfg.d_form                   = eng->hdr.d_form;
-        eng->cfg.d_world                  = eng->hdr.d_world;
-        eng->cfg.d_bus                    = eng->hdr.d_bus;
-        eng->cfg.d_key                    = eng->hdr.d_key;
-        eng->cfg.num_cycles               = eng->hdr.num_cycles;
-        eng->cfg.num_subspaces            = eng->hdr.num_subspaces;
-        eng->cfg.scar_rank                = eng->hdr.scar_rank;
-        eng->cfg.num_mos_experts          = eng->hdr.num_mos_experts;
-
-        const ScarTensorDescV9* descs = reinterpret_cast<const ScarTensorDescV9*>(base + eng->hdr.desc_offset);
         for (uint32_t i = 0; i < eng->hdr.num_descriptors; ++i) {
             ScarTensorDescV9 td;
             memcpy(&td, descs + i, sizeof(td));
             eng->desc_by_lid[td.layer_id] = td;
         }
 
-        const uint32_t V  = eng->cfg.vocab_size;
+        const uint32_t is_lean_hdr = (eng->hdr.flags & SCAR_SFIELD_FLAG_LEAN_CORE) ? 1u : 0u;
         const uint32_t df = eng->cfg.d_form;
         const uint32_t dw = eng->cfg.d_world;
         const uint32_t db = eng->cfg.d_bus;
@@ -944,13 +833,6 @@ int scar_metal_engine_load_zero_copy(
         const uint32_t M  = eng->cfg.num_cycles;
         const uint32_t G  = eng->cfg.num_subspaces;
 
-        auto check_desc_min = [&](uint16_t lid, uint16_t exp_kind, uint32_t min_rows, uint32_t min_cols, uint64_t min_bytes, bool required) -> bool {
-            return scar_sfield_v9_validate_f32_desc(
-                base, eng->sfield_zc.file_len, descs, eng->hdr.num_descriptors,
-                lid, exp_kind, min_rows, min_cols, min_bytes, required ? 1 : 0,
-                nullptr, nullptr
-            ) == 0;
-        };
         auto check_e8_and_tern = [&](uint16_t lid_e8, uint16_t lid_ta, uint16_t lid_tb,
                                      uint32_t min_rows, uint32_t min_cols, bool required) -> bool {
             return scar_sfield_v9_validate_e8_scar_op(
@@ -962,17 +844,9 @@ int scar_metal_engine_load_zero_copy(
             ) == 0;
         };
 
-        /* Mandatory core descriptors & exact dimension/byte_len bounds */
-        const uint32_t max_qkv_rows = ((2u * dk + db + G + 63u) & ~63u);
-        if (!check_desc_min((uint16_t)SCAR_LID_BYTE_FORM_POLES,   SCAR_TKIND_POLE_F32, V,   df, (uint64_t)V * df * 4ULL, true) ||
-            !check_desc_min((uint16_t)SCAR_LID_BYTE_WORLD_POLES,  SCAR_TKIND_POLE_F32, V,   dw, (uint64_t)V * dw * 4ULL, true) ||
-            !check_desc_min((uint16_t)SCAR_LID_REFLEX_POLES,      SCAR_TKIND_POLE_F32, V,   df, (uint64_t)V * df * 4ULL, true) ||
-            !check_desc_min((uint16_t)SCAR_LID_OUT_FORM_ANCHORS,  SCAR_TKIND_POLE_F32, V,   df, (uint64_t)V * df * 4ULL, true) ||
-            !check_desc_min((uint16_t)SCAR_LID_OUT_WORLD_ANCHORS, SCAR_TKIND_POLE_F32, V,   dw, (uint64_t)V * dw * 4ULL, true) ||
-            !check_desc_min((uint16_t)SCAR_LID_OUT_BUS_ANCHORS,   SCAR_TKIND_POLE_F32, V,   db, (uint64_t)V * db * 4ULL, true) ||
-            !check_desc_min((uint16_t)SCAR_LID_GOLDEN_U_LANG,     SCAR_TKIND_BUF_F32,  8u,  dw, 8ULL * dw * 4ULL, true) ||
-            !check_desc_min((uint16_t)SCAR_LID_HEAD_SCALARS,      SCAR_TKIND_BUF_F32,  16u, 1u, 16ULL * 4ULL, true) ||
-            !check_e8_and_tern((uint16_t)SCAR_LID_BUS_QKV_E8, (uint16_t)SCAR_LID_BUS_QKV_TERN_A, (uint16_t)SCAR_LID_BUS_QKV_TERN_B,
+        /* Core E8+ternary operators & optional auxiliary/3D E8 validation */
+        const uint32_t max_qkv_rows = scar_model_qkv_rows(dk, db, G);
+        if (!check_e8_and_tern((uint16_t)SCAR_LID_BUS_QKV_E8, (uint16_t)SCAR_LID_BUS_QKV_TERN_A, (uint16_t)SCAR_LID_BUS_QKV_TERN_B,
                                2u * dk + db + G, df + dw, true)) {
             scar_metal_engine_free(eng);
             return -9;
@@ -987,9 +861,7 @@ int scar_metal_engine_load_zero_copy(
         }
 
         const bool req_aux = (is_lean_hdr == 0u);
-        if (!check_desc_min((uint16_t)SCAR_LID_VALUE_POLE,     SCAR_TKIND_POLE_F32, 1u,  dw, (uint64_t)dw * 4ULL, req_aux) ||
-            !check_desc_min((uint16_t)SCAR_LID_BEHRENS_SCHARF, SCAR_TKIND_BUF_F32,  16u, dk, 16ULL * dk * 4ULL, req_aux) ||
-            !check_e8_and_tern((uint16_t)SCAR_LID_TRI_COMPASS_E8, (uint16_t)SCAR_LID_TRI_COMPASS_TERN_A, (uint16_t)SCAR_LID_TRI_COMPASS_TERN_B,
+        if (!check_e8_and_tern((uint16_t)SCAR_LID_TRI_COMPASS_E8, (uint16_t)SCAR_LID_TRI_COMPASS_TERN_A, (uint16_t)SCAR_LID_TRI_COMPASS_TERN_B,
                                db, 3u * dw, req_aux)) {
             scar_metal_engine_free(eng);
             return -9;
@@ -1003,14 +875,8 @@ int scar_metal_engine_load_zero_copy(
             }
         }
 
-        const bool any_3d_desc = (eng->desc_by_lid.count((uint16_t)SCAR_LID_POINT3D_POLES) > 0u) ||
-                                 (eng->desc_by_lid.count((uint16_t)SCAR_LID_POINT3D_VEL_E8) > 0u) ||
-                                 (eng->desc_by_lid.count((uint16_t)SCAR_LID_POINT3D_VEL_TA) > 0u) ||
-                                 (eng->desc_by_lid.count((uint16_t)SCAR_LID_POINT3D_VEL_TB) > 0u);
-        eng->cfg.enable_point_3d = (((eng->hdr.flags & SCAR_SFIELD_FLAG_HAS_3D) != 0u) || any_3d_desc) ? 1u : 0u;
         if (eng->cfg.enable_point_3d != 0u) {
-            if (!check_desc_min((uint16_t)SCAR_LID_POINT3D_POLES, SCAR_TKIND_POLE_F32, 16u, dw + 3u, 16ULL * (dw + 3u) * 4ULL, true) ||
-                !check_e8_and_tern((uint16_t)SCAR_LID_POINT3D_VEL_E8, (uint16_t)SCAR_LID_POINT3D_VEL_TA, (uint16_t)SCAR_LID_POINT3D_VEL_TB, 64u, dw + 64u, true)) {
+            if (!check_e8_and_tern((uint16_t)SCAR_LID_POINT3D_VEL_E8, (uint16_t)SCAR_LID_POINT3D_VEL_TA, (uint16_t)SCAR_LID_POINT3D_VEL_TB, 64u, dw + 64u, true)) {
                 scar_metal_engine_free(eng);
                 return -9;
             }
@@ -1022,60 +888,9 @@ int scar_metal_engine_load_zero_copy(
             }
         }
 
-        /* Extract HEAD_SCALARS, VALUE_POLE, and mandatory GOLDEN_U_LANG execution caps (BUG-19) */
-        auto it_hs = eng->desc_by_lid.find((uint16_t)SCAR_LID_HEAD_SCALARS);
-        if (it_hs != eng->desc_by_lid.end()) {
-            const ScarTensorDescV9& d_hs_meta = it_hs->second;
-            const float* hs_vals = reinterpret_cast<const float*>(base + d_hs_meta.byte_offset);
-            for (int i = 0; i < 16; ++i) {
-                if (!scar_isfinite_f32(hs_vals[i])) {
-                    scar_metal_engine_free(eng);
-                    return -9;
-                }
-            }
-            if (scar_isfinite_f32(d_hs_meta.tau_base) && d_hs_meta.tau_base >= -2.0f && d_hs_meta.tau_base <= 2.0f) {
-                eng->cfg.vacuum_kappa = d_hs_meta.tau_base;
-            }
-            if (scar_isfinite_f32(d_hs_meta.gamma_scar) && d_hs_meta.gamma_scar >= 0.0f && d_hs_meta.gamma_scar <= 1.0f) {
-                eng->cfg.f2_coalesce_theta = d_hs_meta.gamma_scar;
-                if (d_hs_meta.gamma_scar > 0.0f && eng->cfg.f2_max_patch_bytes <= 1u) {
-                    eng->cfg.f2_max_patch_bytes = 8u;
-                } else if (d_hs_meta.gamma_scar == 0.0f) {
-                    eng->cfg.f2_max_patch_bytes = 1u;
-                }
-            }
-            scar_unpack_sfield_bus_caps(
-                d_hs_meta.rank,
-                eng->hdr.flags,
-                &eng->cfg.ring_len,
-                &eng->cfg.biorth_slots
-            );
-        }
-        auto it_vp = eng->desc_by_lid.find((uint16_t)SCAR_LID_VALUE_POLE);
-        if (it_vp != eng->desc_by_lid.end() &&
-            scar_isfinite_f32(it_vp->second.tau_base) &&
-            it_vp->second.tau_base >= 0.0f && it_vp->second.tau_base <= 2.0f &&
-            scar_isfinite_f32(it_vp->second.gamma_scar) &&
-            it_vp->second.gamma_scar > 0.0f && it_vp->second.gamma_scar <= 2.0f) {
-            eng->cfg.s1_g0_theta       = it_vp->second.tau_base;
-            eng->cfg.s2_surprise_theta = it_vp->second.gamma_scar;
-        }
-        auto it_gu = eng->desc_by_lid.find((uint16_t)SCAR_LID_GOLDEN_U_LANG);
-        if (it_gu != eng->desc_by_lid.end()) {
-            scar_unpack_golden_exec_caps(
-                it_gu->second.rank,
-                it_gu->second.tau_base,
-                it_gu->second.gamma_scar,
-                &eng->cfg.f2_max_patch_bytes,
-                &eng->cfg.wy_chunk_size,
-                &eng->cfg.s1_g0_theta,
-                &eng->cfg.s2_surprise_theta
-            );
-        }
-
         /* Validate all cycles m = 0..M-1 FLOW_F / FLOW_W / MIX_* descriptors */
-        const uint32_t max_ff_cols = ((dw + db + 4u + 63u) & ~63u);
-        const uint32_t max_fw_cols = ((df + db + 4u + 63u) & ~63u);
+        const uint32_t max_ff_cols = scar_model_flow_cond_cols(dw, db);
+        const uint32_t max_fw_cols = scar_model_flow_cond_cols(df, db);
         for (uint32_t m = 0u; m < M; ++m) {
             if (!check_e8_and_tern((uint16_t)SCAR_LID_FLOW_F_E8(m), (uint16_t)SCAR_LID_FLOW_F_TA(m), (uint16_t)SCAR_LID_FLOW_F_TB(m),
                                    2u * df, dw + db + 4u, true) ||
@@ -1135,34 +950,14 @@ int scar_metal_engine_load_zero_copy(
         }
 
         /* Complete 5-descriptor MoS validation across all cycles m = 0..M-1 (BUG-30) */
-        const bool flag_has_mos = (eng->hdr.flags & SCAR_SFIELD_FLAG_HAS_MOS) != 0u;
-        bool any_mos_desc = false;
-        for (uint32_t m = 0u; m < M; ++m) {
-            const uint16_t mos_lids[10] = {
-                (uint16_t)SCAR_LID_FLOW_F_MOS_P(m), (uint16_t)SCAR_LID_FLOW_F_MOS_KG(m),
-                (uint16_t)SCAR_LID_FLOW_F_MOS_U(m), (uint16_t)SCAR_LID_FLOW_F_MOS_A(m),
-                (uint16_t)SCAR_LID_FLOW_F_MOS_B(m),
-                (uint16_t)SCAR_LID_FLOW_W_MOS_P(m), (uint16_t)SCAR_LID_FLOW_W_MOS_KG(m),
-                (uint16_t)SCAR_LID_FLOW_W_MOS_U(m), (uint16_t)SCAR_LID_FLOW_W_MOS_A(m),
-                (uint16_t)SCAR_LID_FLOW_W_MOS_B(m)
-            };
-            for (int li = 0; li < 10; ++li) {
-                if (eng->desc_by_lid.count(mos_lids[li]) > 0u) {
-                    any_mos_desc = true;
-                    break;
-                }
-            }
-            if (any_mos_desc) break;
+        if (scar_sfield_v9_reconcile_mos_presence(
+                descs, eng->hdr.num_descriptors, M, eng->hdr.flags,
+                &eng->cfg.num_mos_experts, &eng->cfg.mos_rank) != 0) {
+            scar_metal_engine_free(eng);
+            return -9;
         }
-        if (!flag_has_mos && !any_mos_desc) {
-            eng->cfg.num_mos_experts = 0u;
-            eng->cfg.mos_rank        = 0u;
-        } else {
+        if (eng->cfg.num_mos_experts > 0u) {
             const uint32_t E = eng->cfg.num_mos_experts;
-            if (E == 0u) {
-                scar_metal_engine_free(eng);
-                return -9;
-            }
             uint32_t expected_rm = 0u;
             for (uint32_t m = 0u; m < M; ++m) {
                 uint32_t rm_f = 0u, rm_w = 0u;
@@ -1188,9 +983,8 @@ int scar_metal_engine_load_zero_copy(
                     scar_metal_engine_free(eng);
                     return -9;
                 }
-                if (m == 0u && d_fkg->gamma_scar >= 1.0f) {
-                    uint32_t tk_m0 = (uint32_t)(d_fkg->gamma_scar + 0.5f);
-                    eng->cfg.mos_top_k = (tk_m0 > 4u) ? 4u : tk_m0;
+                if (m == 0u) {
+                    eng->cfg.mos_top_k = scar_sfield_v9_parse_mos_top_k(d_fkg->gamma_scar, eng->cfg.mos_top_k);
                 }
             }
             eng->cfg.mos_rank = expected_rm;
@@ -1198,7 +992,7 @@ int scar_metal_engine_load_zero_copy(
 
         uint32_t eff_mos_k = 0u;
         if (eng->cfg.num_mos_experts > 0u && eng->cfg.mos_rank > 0u) {
-            if (eng->cfg.mos_top_k > 4u) eng->cfg.mos_top_k = 4u;
+            if (eng->cfg.mos_top_k > SCAR_MOS_MAX_TOPK) eng->cfg.mos_top_k = SCAR_MOS_MAX_TOPK;
             if (eng->cfg.mos_top_k == 0u) {
                 scar_metal_engine_free(eng);
                 return -9;
@@ -1222,9 +1016,9 @@ int scar_metal_engine_load_zero_copy(
                 return -10;
             }
             const uint8_t* ubase = static_cast<const uint8_t*>(eng->uscar_zc.mmap_ptr);
+            /* verify_uscar_v2_header_and_bounds delegates to uscar_v2_verify_full_bytes (already checks payload_crc32) */
             if (!verify_uscar_v2_header_and_bounds(ubase, eng->uscar_zc.file_len, &eng->uscar_hdr) ||
-                eng->uscar_hdr.d_world != eng->cfg.d_world || eng->uscar_hdr.d_bus != eng->cfg.d_bus ||
-                scar_crc32_compute(ubase + 64u, eng->uscar_zc.file_len - 64ULL, 0u) != eng->uscar_hdr.payload_crc32) {
+                eng->uscar_hdr.d_world != eng->cfg.d_world || eng->uscar_hdr.d_bus != eng->cfg.d_bus) {
                 scar_metal_engine_free(eng);
                 return -11;
             }
@@ -1234,19 +1028,13 @@ int scar_metal_engine_load_zero_copy(
         }
         eng->zero_copy_verified = zc_ok ? 1 : 0;
 
-        /* Single 8 KiB Gosset E8 LUT + 64-periodic Rademacher signs (scar_engine_cpu.c:374) */
-        float lut_host[256][8];
-        scar_build_canonical_e8_lut256(lut_host);
-        eng->lut_e8_buf = [dev newBufferWithBytes:lut_host
-                                           length:sizeof(lut_host)
+        /* Single 8 KiB Gosset E8 LUT + 64-periodic Rademacher signs from canonical singletons */
+        eng->lut_e8_buf = [dev newBufferWithBytes:scar_get_canonical_e8_lut()
+                                           length:256u * 8u * sizeof(float)
                                           options:MTLResourceStorageModeShared];
 
-        float signs64_host[64];
-        for (int c = 0; c < 64; ++c) {
-            signs64_host[c] = scar_rademacher_sign(0ULL, c & 63);
-        }
-        eng->signs64_buf = [dev newBufferWithBytes:signs64_host
-                                            length:sizeof(signs64_host)
+        eng->signs64_buf = [dev newBufferWithBytes:scar_get_canonical_signs64()
+                                            length:64u * sizeof(float)
                                            options:MTLResourceStorageModeShared];
 
         eng->zero_pad_buf = [dev newBufferWithLength:65536 options:MTLResourceStorageModeShared];
@@ -1392,27 +1180,12 @@ static int validate_metal_bus_state(
     __strong id<MTLBuffer>* out_st_buf
 ) {
     if (!eng || !state || !state->arena_ptr) return -1;
-    if (req_B > 0u && state->batch_size != req_B) return -2;
-    const uint32_t B  = state->batch_size;
-    const uint32_t db = state->d_bus;
-    const uint32_t dk = state->d_key;
-    const uint32_t dw = state->d_world;
-    const uint32_t rl = state->ring_len;
-    const uint32_t bs = state->biorth_slots;
     const int has_tri = (eng->desc_by_lid.count((uint16_t)SCAR_LID_TRI_COMPASS_E8) > 0u) ? 1 : 0;
-    ScarBusArenaLayout lay;
-    if (B == 0u || state->on_device != 1 ||
-        scar_bus_state_compute_layout(&eng->cfg, B, sizeof(MetalBusArenaPrefix), has_tri, &lay) != 0 ||
-        db != lay.d_bus || dk != lay.d_key ||
-        dw != lay.d_world || state->num_subspaces != lay.num_subspaces ||
-        rl != lay.ring_len || bs != lay.biorth_slots ||
-        state->biorth_buckets != lay.biorth_buckets) {
-        return -2;
-    }
+    const int rc = scar_bus_state_validate(
+        &eng->cfg, state, req_B, 1, sizeof(MetalBusArenaPrefix), has_tri, nullptr
+    );
+    if (rc != 0) return rc;
 
-    if (((uintptr_t)state->arena_ptr & 7u) != 0u || state->total_allocated_bytes < 64ULL) {
-        return -3;
-    }
     const MetalBusArenaPrefix* pfx = static_cast<const MetalBusArenaPrefix*>(state->arena_ptr);
     if (pfx->magic != 0x534341524D544C31ULL || pfx->retained_buffer == nullptr) return -3;
     id<MTLBuffer> st_buf = (__bridge id<MTLBuffer>)pfx->retained_buffer;
@@ -1424,70 +1197,6 @@ static int validate_metal_bus_state(
     if (buf_len < state->total_allocated_bytes || buf_contents != state->arena_ptr) {
         return -3;
     }
-
-    const bool need_tri_hist = (eng->cfg.lean_mode == 0u) &&
-        (eng->desc_by_lid.count((uint16_t)SCAR_LID_TRI_COMPASS_E8) > 0u);
-    if (!state->w_fast || !state->k_prev || !state->has_prev_key || !state->proper_time ||
-        !state->recent_bytes || !state->recent_len || !state->rrr_drain_count ||
-        !state->f2_prev_s_raw || !state->f2_patch_len) {
-        return -2;
-    }
-    if (need_tri_hist && (!state->h_origin || !state->h_prev)) {
-        return -2;
-    }
-    if (rl > 0u && (!state->ring_keys || !state->ring_vals || !state->ring_valid || !state->ring_head)) {
-        return -2;
-    }
-    if (bs > 0u &&
-        (!state->biorth_keys || !state->biorth_dual_keys || !state->biorth_vals ||
-         !state->biorth_world_anchors || !state->biorth_salience || !state->biorth_valid)) {
-        return -2;
-    }
-
-    const uintptr_t base = (uintptr_t)state->arena_ptr + 64u;
-    const uintptr_t base_raw = (uintptr_t)state->arena_ptr;
-    const size_t tot = state->total_allocated_bytes;
-    auto in_arena_mul = [&](const void* ptr, size_t cnt, size_t elem_b, size_t align_b) -> bool {
-        if (!ptr) return false;
-        if (cnt != 0ULL && elem_b > SIZE_MAX / cnt) return false;
-        size_t req_b = cnt * elem_b;
-        if (req_b > tot) return false;
-        uintptr_t u = (uintptr_t)ptr;
-        if ((u & (align_b - 1u)) != 0u || u < base) return false;
-        return (size_t)(u - base_raw) <= tot - req_b;
-    };
-
-    if (!in_arena_mul(state->w_fast,          (size_t)B, (size_t)db * dk * sizeof(float), 4u) ||
-        !in_arena_mul(state->k_prev,          (size_t)B, (size_t)dk * sizeof(float),      4u) ||
-        !in_arena_mul(state->has_prev_key,    (size_t)B, sizeof(uint8_t),                 1u) ||
-        !in_arena_mul(state->proper_time,     (size_t)B, sizeof(float),                   4u) ||
-        !in_arena_mul(state->recent_bytes,    (size_t)B, 64ULL * sizeof(uint8_t),         1u) ||
-        !in_arena_mul(state->recent_len,      (size_t)B, sizeof(uint32_t),                4u) ||
-        !in_arena_mul(state->rrr_drain_count, (size_t)B, sizeof(uint32_t),                4u) ||
-        !in_arena_mul(state->f2_prev_s_raw,   (size_t)B, sizeof(float),                   4u) ||
-        !in_arena_mul(state->f2_patch_len,    (size_t)B, sizeof(uint32_t),                4u)) {
-        return -3;
-    }
-    if (rl > 0u) {
-        if (!in_arena_mul(state->ring_keys,  (size_t)B, (size_t)rl * dk * sizeof(float), 4u) ||
-            !in_arena_mul(state->ring_vals,  (size_t)B, (size_t)rl * db * sizeof(float), 4u) ||
-            !in_arena_mul(state->ring_valid, (size_t)B, (size_t)rl * sizeof(uint8_t),    1u) ||
-            !in_arena_mul(state->ring_head,  (size_t)B, sizeof(uint32_t),                4u)) {
-            return -3;
-        }
-    }
-    if (bs > 0u) {
-        if (!in_arena_mul(state->biorth_keys,          (size_t)B, (size_t)bs * dk * sizeof(float), 4u) ||
-            !in_arena_mul(state->biorth_dual_keys,     (size_t)B, (size_t)bs * dk * sizeof(float), 4u) ||
-            !in_arena_mul(state->biorth_vals,          (size_t)B, (size_t)bs * db * sizeof(float), 4u) ||
-            !in_arena_mul(state->biorth_world_anchors, (size_t)B, (size_t)bs * dw * sizeof(float), 4u) ||
-            !in_arena_mul(state->biorth_salience,      (size_t)B, (size_t)bs * sizeof(float),      4u) ||
-            !in_arena_mul(state->biorth_valid,         (size_t)B, (size_t)bs * sizeof(uint8_t),    1u)) {
-            return -3;
-        }
-    }
-    if (state->h_origin && !in_arena_mul(state->h_origin, (size_t)B, (size_t)dw * sizeof(float), 4u)) return -3;
-    if (state->h_prev   && !in_arena_mul(state->h_prev,   (size_t)B, (size_t)dw * sizeof(float), 4u)) return -3;
 
     if (out_st_buf) *out_st_buf = st_buf;
     return 0;
@@ -1749,207 +1458,144 @@ static void encode_sequence_window(
     [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
     /* 4. Symplectic Macro-Cycles via Hardware GPU Indirect Dispatch */
+    auto encode_flow_halfstep = [&](
+        uint16_t lid_e8, uint16_t lid_ta, uint16_t lid_tb,
+        uint16_t lid_mp, uint16_t lid_mkg, uint16_t lid_mu, uint16_t lid_ma, uint16_t lid_mb,
+        uint32_t d_target, uint32_t d_partner,
+        size_t off_target, size_t off_partner,
+        float tau_m, uint32_t tier, size_t idx_off, size_t ind_off
+    ) {
+        auto it_fl = eng->desc_by_lid.find(lid_e8);
+        if (it_fl == eng->desc_by_lid.end()) return;
+        uint32_t in_cols = it_fl->second.cols;
+        HostFlowPrepParams fp_in = {d_partner, c.d_bus, in_cols, tau_m, tier, 1u, 0, 0};
+        [enc setComputePipelineState:eng->pso_prep_flow_cond];
+        [enc setBytes:&fp_in length:sizeof(fp_in) atIndex:0];
+        [enc setBuffer:eng->ws_buf offset:(NSUInteger)off_partner atIndex:1];
+        [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_bus atIndex:2];
+        [enc setBuffer:eng->ws_buf offset:(NSUInteger)idx_off atIndex:3];
+        [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_tier_counts atIndex:4];
+        [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_flow_cond atIndex:5];
+        [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
+                               indirectBufferOffset:(NSUInteger)ind_off
+                              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+        encode_e8_ternary_gemm(
+            enc, eng, lid_e8, lid_ta, lid_tb,
+            eng->ws_buf, eng->off_flow_cond,
+            eng->ws_buf, eng->off_flow_uv,
+            bt, 1u, tier
+        );
+
+        uint32_t base_act = scar_op_is_active(it_fl->second.tau_base, it_fl->second.rank, it_fl->second.gamma_scar) ? 1u : 0u;
+        uint32_t has_mos  = (c.num_mos_experts > 0u && c.mos_rank > 0u &&
+                             eng->desc_by_lid.count(lid_mp) &&
+                             eng->desc_by_lid.count(lid_mkg) &&
+                             eng->desc_by_lid.count(lid_mu) &&
+                             eng->desc_by_lid.count(lid_ma) &&
+                             eng->desc_by_lid.count(lid_mb)) ? 1u : 0u;
+        HostCayleyMosParams cp = {};
+        cp.D               = d_target;
+        cp.d_pole          = d_partner;
+        cp.d_partner       = d_partner;
+        cp.d_bus           = c.d_bus;
+        cp.base_rank       = c.base_rank;
+        cp.base_active     = base_act;
+        cp.num_mos_experts = c.num_mos_experts;
+        cp.mos_top_k       = c.mos_top_k;
+        cp.mos_rank        = c.mos_rank;
+        cp.dt              = SCAR_CAYLEY_FLOW_DT;
+        cp.tier_slot       = tier;
+        cp.has_mos         = has_mos;
+
+        [enc setComputePipelineState:eng->pso_cayley_mos_step];
+        [enc setBytes:&cp length:sizeof(cp) atIndex:0];
+        [enc setBuffer:eng->ws_buf offset:(NSUInteger)off_target atIndex:1];
+        [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_flow_uv atIndex:2];
+        [enc setBuffer:eng->ws_buf offset:(NSUInteger)off_partner atIndex:3];
+        [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_bus atIndex:4];
+        bind_sfield_or_zero(enc, eng, lid_mp, 5);
+        bind_sfield_or_zero(enc, eng, lid_mkg, 6);
+        bind_sfield_or_zero(enc, eng, lid_mu, 7);
+        bind_sfield_or_zero(enc, eng, lid_ma, 8);
+        bind_sfield_or_zero(enc, eng, lid_mb, 9);
+        [enc setBuffer:eng->ws_buf offset:(NSUInteger)idx_off atIndex:10];
+        [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_tier_counts atIndex:11];
+        [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
+                               indirectBufferOffset:(NSUInteger)ind_off
+                              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    };
+
+    auto encode_harmonic_mixer = [&](
+        uint16_t lid_e8, uint16_t lid_ta, uint16_t lid_tb,
+        uint32_t d_target, uint32_t d_partner,
+        size_t off_target, size_t off_partner,
+        uint32_t tier, size_t idx_off, size_t ind_off
+    ) {
+        auto it_mx = eng->desc_by_lid.find(lid_e8);
+        if (it_mx == eng->desc_by_lid.end() ||
+            !scar_op_is_active(it_mx->second.tau_base, it_mx->second.rank, it_mx->second.gamma_scar)) {
+            return;
+        }
+        HostFlowPrepParams mx_in = {d_partner, c.d_bus, d_partner + c.d_bus, 0.0f, tier, 0u, 0, 0};
+        [enc setComputePipelineState:eng->pso_prep_flow_cond];
+        [enc setBytes:&mx_in length:sizeof(mx_in) atIndex:0];
+        [enc setBuffer:eng->ws_buf offset:(NSUInteger)off_partner atIndex:1];
+        [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_bus atIndex:2];
+        [enc setBuffer:eng->ws_buf offset:(NSUInteger)idx_off atIndex:3];
+        [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_tier_counts atIndex:4];
+        [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_flow_cond atIndex:5];
+        [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
+                               indirectBufferOffset:(NSUInteger)ind_off
+                              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+        encode_e8_ternary_gemm(
+            enc, eng, lid_e8, lid_ta, lid_tb,
+            eng->ws_buf, eng->off_flow_cond, eng->ws_buf, eng->off_flow_uv, bt, 1u, tier
+        );
+
+        HostMixerParams mp = {d_target, tier, SCAR_BLOCK_CAYLEY_DT_MIX, 0};
+        [enc setComputePipelineState:eng->pso_harmonic_mixer];
+        [enc setBytes:&mp length:sizeof(mp) atIndex:0];
+        [enc setBuffer:eng->ws_buf offset:(NSUInteger)off_target atIndex:1];
+        [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_flow_uv atIndex:2];
+        [enc setBuffer:eng->ws_buf offset:(NSUInteger)idx_off atIndex:3];
+        [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_tier_counts atIndex:4];
+        [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
+                               indirectBufferOffset:(NSUInteger)ind_off
+                              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    };
+
     for (uint32_t m = 0; m < c.num_cycles; ++m) {
         uint32_t tier  = (m == 0u) ? 1u : 2u;
         size_t idx_off = (tier == 2u) ? eng->off_idx_s2 : eng->off_idx_s12;
         size_t ind_off = eng->off_indirect_args + (size_t)tier * sizeof(HostIndirectArgs);
-        float tau_m    = (float)(m + 1u) * 0.25f;
+        float tau_m    = (float)(m + 1u) * SCAR_CAYLEY_CYCLE_TAU_STRIDE;
 
-        /* 4a. FLOW_F + In-Generator 2-bit MoS -> Symplectic Cayley-Woodbury (dt = 0.35f) */
-        auto it_ff = eng->desc_by_lid.find((uint16_t)SCAR_LID_FLOW_F_E8(m));
-        if (it_ff != eng->desc_by_lid.end()) {
-            uint32_t in_ff = it_ff->second.cols;
-            HostFlowPrepParams fpf = {c.d_world, c.d_bus, in_ff, tau_m, tier, 1u, 0, 0};
-            [enc setComputePipelineState:eng->pso_prep_flow_cond];
-            [enc setBytes:&fpf length:sizeof(fpf) atIndex:0];
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_hw atIndex:1];
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_bus atIndex:2];
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)idx_off atIndex:3];
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_tier_counts atIndex:4];
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_flow_cond atIndex:5];
-            [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
-                                   indirectBufferOffset:(NSUInteger)ind_off
-                                  threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        /* 4a/4b. FLOW_F & FLOW_W + In-Generator 2-bit MoS -> Symplectic Cayley-Woodbury */
+        encode_flow_halfstep(
+            (uint16_t)SCAR_LID_FLOW_F_E8(m), (uint16_t)SCAR_LID_FLOW_F_TA(m), (uint16_t)SCAR_LID_FLOW_F_TB(m),
+            (uint16_t)SCAR_LID_FLOW_F_MOS_P(m), (uint16_t)SCAR_LID_FLOW_F_MOS_KG(m),
+            (uint16_t)SCAR_LID_FLOW_F_MOS_U(m), (uint16_t)SCAR_LID_FLOW_F_MOS_A(m), (uint16_t)SCAR_LID_FLOW_F_MOS_B(m),
+            c.d_form, c.d_world, eng->off_pulse_hf, eng->off_pulse_hw, tau_m, tier, idx_off, ind_off
+        );
+        encode_flow_halfstep(
+            (uint16_t)SCAR_LID_FLOW_W_E8(m), (uint16_t)SCAR_LID_FLOW_W_TA(m), (uint16_t)SCAR_LID_FLOW_W_TB(m),
+            (uint16_t)SCAR_LID_FLOW_W_MOS_P(m), (uint16_t)SCAR_LID_FLOW_W_MOS_KG(m),
+            (uint16_t)SCAR_LID_FLOW_W_MOS_U(m), (uint16_t)SCAR_LID_FLOW_W_MOS_A(m), (uint16_t)SCAR_LID_FLOW_W_MOS_B(m),
+            c.d_world, c.d_form, eng->off_pulse_hw, eng->off_pulse_hf, tau_m, tier, idx_off, ind_off
+        );
 
-            encode_e8_ternary_gemm(
-                enc, eng,
-                (uint16_t)SCAR_LID_FLOW_F_E8(m),
-                (uint16_t)SCAR_LID_FLOW_F_TA(m),
-                (uint16_t)SCAR_LID_FLOW_F_TB(m),
-                eng->ws_buf, eng->off_flow_cond,
-                eng->ws_buf, eng->off_flow_uv,
-                bt, 1u, tier
-            );
-
-            uint32_t base_act_f = scar_op_is_active(it_ff->second.tau_base, it_ff->second.rank, it_ff->second.gamma_scar) ? 1u : 0u;
-            uint32_t has_mos_f  = (c.num_mos_experts > 0u && c.mos_rank > 0u &&
-                                   eng->desc_by_lid.count((uint16_t)SCAR_LID_FLOW_F_MOS_P(m)) &&
-                                   eng->desc_by_lid.count((uint16_t)SCAR_LID_FLOW_F_MOS_KG(m)) &&
-                                   eng->desc_by_lid.count((uint16_t)SCAR_LID_FLOW_F_MOS_U(m)) &&
-                                   eng->desc_by_lid.count((uint16_t)SCAR_LID_FLOW_F_MOS_A(m)) &&
-                                   eng->desc_by_lid.count((uint16_t)SCAR_LID_FLOW_F_MOS_B(m))) ? 1u : 0u;
-            HostCayleyMosParams cpf = {};
-            cpf.D               = c.d_form;
-            cpf.d_pole          = c.d_world;
-            cpf.d_partner       = c.d_world;
-            cpf.d_bus           = c.d_bus;
-            cpf.base_rank       = c.base_rank;
-            cpf.base_active     = base_act_f;
-            cpf.num_mos_experts = c.num_mos_experts;
-            cpf.mos_top_k       = c.mos_top_k;
-            cpf.mos_rank        = c.mos_rank;
-            cpf.dt              = 0.35f;
-            cpf.tier_slot       = tier;
-            cpf.has_mos         = has_mos_f;
-
-            [enc setComputePipelineState:eng->pso_cayley_mos_step];
-            [enc setBytes:&cpf length:sizeof(cpf) atIndex:0];
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_hf atIndex:1];
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_flow_uv atIndex:2];
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_hw atIndex:3];
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_bus atIndex:4];
-            bind_sfield_or_zero(enc, eng, (uint16_t)SCAR_LID_FLOW_F_MOS_P(m), 5);
-            bind_sfield_or_zero(enc, eng, (uint16_t)SCAR_LID_FLOW_F_MOS_KG(m), 6);
-            bind_sfield_or_zero(enc, eng, (uint16_t)SCAR_LID_FLOW_F_MOS_U(m), 7);
-            bind_sfield_or_zero(enc, eng, (uint16_t)SCAR_LID_FLOW_F_MOS_A(m), 8);
-            bind_sfield_or_zero(enc, eng, (uint16_t)SCAR_LID_FLOW_F_MOS_B(m), 9);
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)idx_off atIndex:10];
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_tier_counts atIndex:11];
-            [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
-                                   indirectBufferOffset:(NSUInteger)ind_off
-                                  threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        }
-
-        /* 4b. FLOW_W + In-Generator 2-bit MoS -> Symplectic Cayley-Woodbury (dt = 0.35f) */
-        auto it_fw = eng->desc_by_lid.find((uint16_t)SCAR_LID_FLOW_W_E8(m));
-        if (it_fw != eng->desc_by_lid.end()) {
-            uint32_t in_fw = it_fw->second.cols;
-            HostFlowPrepParams fpw = {c.d_form, c.d_bus, in_fw, tau_m, tier, 1u, 0, 0};
-            [enc setComputePipelineState:eng->pso_prep_flow_cond];
-            [enc setBytes:&fpw length:sizeof(fpw) atIndex:0];
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_hf atIndex:1];
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_bus atIndex:2];
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)idx_off atIndex:3];
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_tier_counts atIndex:4];
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_flow_cond atIndex:5];
-            [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
-                                   indirectBufferOffset:(NSUInteger)ind_off
-                                  threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-
-            encode_e8_ternary_gemm(
-                enc, eng,
-                (uint16_t)SCAR_LID_FLOW_W_E8(m),
-                (uint16_t)SCAR_LID_FLOW_W_TA(m),
-                (uint16_t)SCAR_LID_FLOW_W_TB(m),
-                eng->ws_buf, eng->off_flow_cond,
-                eng->ws_buf, eng->off_flow_uv,
-                bt, 1u, tier
-            );
-
-            uint32_t base_act_w = scar_op_is_active(it_fw->second.tau_base, it_fw->second.rank, it_fw->second.gamma_scar) ? 1u : 0u;
-            uint32_t has_mos_w  = (c.num_mos_experts > 0u && c.mos_rank > 0u &&
-                                   eng->desc_by_lid.count((uint16_t)SCAR_LID_FLOW_W_MOS_P(m)) &&
-                                   eng->desc_by_lid.count((uint16_t)SCAR_LID_FLOW_W_MOS_KG(m)) &&
-                                   eng->desc_by_lid.count((uint16_t)SCAR_LID_FLOW_W_MOS_U(m)) &&
-                                   eng->desc_by_lid.count((uint16_t)SCAR_LID_FLOW_W_MOS_A(m)) &&
-                                   eng->desc_by_lid.count((uint16_t)SCAR_LID_FLOW_W_MOS_B(m))) ? 1u : 0u;
-            HostCayleyMosParams cpw = {};
-            cpw.D               = c.d_world;
-            cpw.d_pole          = c.d_form;
-            cpw.d_partner       = c.d_form;
-            cpw.d_bus           = c.d_bus;
-            cpw.base_rank       = c.base_rank;
-            cpw.base_active     = base_act_w;
-            cpw.num_mos_experts = c.num_mos_experts;
-            cpw.mos_top_k       = c.mos_top_k;
-            cpw.mos_rank        = c.mos_rank;
-            cpw.dt              = 0.35f;
-            cpw.tier_slot       = tier;
-            cpw.has_mos         = has_mos_w;
-
-            [enc setComputePipelineState:eng->pso_cayley_mos_step];
-            [enc setBytes:&cpw length:sizeof(cpw) atIndex:0];
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_hw atIndex:1];
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_flow_uv atIndex:2];
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_hf atIndex:3];
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_bus atIndex:4];
-            bind_sfield_or_zero(enc, eng, (uint16_t)SCAR_LID_FLOW_W_MOS_P(m), 5);
-            bind_sfield_or_zero(enc, eng, (uint16_t)SCAR_LID_FLOW_W_MOS_KG(m), 6);
-            bind_sfield_or_zero(enc, eng, (uint16_t)SCAR_LID_FLOW_W_MOS_U(m), 7);
-            bind_sfield_or_zero(enc, eng, (uint16_t)SCAR_LID_FLOW_W_MOS_A(m), 8);
-            bind_sfield_or_zero(enc, eng, (uint16_t)SCAR_LID_FLOW_W_MOS_B(m), 9);
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)idx_off atIndex:10];
-            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_tier_counts atIndex:11];
-            [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
-                                   indirectBufferOffset:(NSUInteger)ind_off
-                                  threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-        }
-
-        /* 4c. Reversible FWHT-64 + Block-64 Rank-1 Cayley Harmonic Mixer (dt_mix = 0.20f, skipped in Scar Lean!) */
+        /* 4c. Reversible FWHT-64 + Block-64 Rank-1 Cayley Harmonic Mixer (skipped in Scar Lean!) */
         if (!c.lean_mode) {
-            auto it_mw = eng->desc_by_lid.find((uint16_t)SCAR_LID_MIX_W_E8(m));
-            if (it_mw != eng->desc_by_lid.end() &&
-                scar_op_is_active(it_mw->second.tau_base, it_mw->second.rank, it_mw->second.gamma_scar)) {
-                HostFlowPrepParams mpw_in = {c.d_form, c.d_bus, c.d_form + c.d_bus, 0.0f, tier, 0u, 0, 0};
-                [enc setComputePipelineState:eng->pso_prep_flow_cond];
-                [enc setBytes:&mpw_in length:sizeof(mpw_in) atIndex:0];
-                [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_hf atIndex:1];
-                [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_bus atIndex:2];
-                [enc setBuffer:eng->ws_buf offset:(NSUInteger)idx_off atIndex:3];
-                [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_tier_counts atIndex:4];
-                [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_flow_cond atIndex:5];
-                [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
-                                       indirectBufferOffset:(NSUInteger)ind_off
-                                      threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-
-                encode_e8_ternary_gemm(
-                    enc, eng, (uint16_t)SCAR_LID_MIX_W_E8(m), (uint16_t)SCAR_LID_MIX_W_TA(m), (uint16_t)SCAR_LID_MIX_W_TB(m),
-                    eng->ws_buf, eng->off_flow_cond, eng->ws_buf, eng->off_flow_uv, bt, 1u, tier
-                );
-
-                HostMixerParams mpw = {c.d_world, tier, 0.20f, 0};
-                [enc setComputePipelineState:eng->pso_harmonic_mixer];
-                [enc setBytes:&mpw length:sizeof(mpw) atIndex:0];
-                [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_hw atIndex:1];
-                [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_flow_uv atIndex:2];
-                [enc setBuffer:eng->ws_buf offset:(NSUInteger)idx_off atIndex:3];
-                [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_tier_counts atIndex:4];
-                [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
-                                       indirectBufferOffset:(NSUInteger)ind_off
-                                      threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            }
-
-            auto it_mf = eng->desc_by_lid.find((uint16_t)SCAR_LID_MIX_F_E8(m));
-            if (it_mf != eng->desc_by_lid.end() &&
-                scar_op_is_active(it_mf->second.tau_base, it_mf->second.rank, it_mf->second.gamma_scar)) {
-                HostFlowPrepParams mpf_in = {c.d_world, c.d_bus, c.d_world + c.d_bus, 0.0f, tier, 0u, 0, 0};
-                [enc setComputePipelineState:eng->pso_prep_flow_cond];
-                [enc setBytes:&mpf_in length:sizeof(mpf_in) atIndex:0];
-                [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_hw atIndex:1];
-                [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_bus atIndex:2];
-                [enc setBuffer:eng->ws_buf offset:(NSUInteger)idx_off atIndex:3];
-                [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_tier_counts atIndex:4];
-                [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_flow_cond atIndex:5];
-                [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
-                                       indirectBufferOffset:(NSUInteger)ind_off
-                                      threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-
-                encode_e8_ternary_gemm(
-                    enc, eng, (uint16_t)SCAR_LID_MIX_F_E8(m), (uint16_t)SCAR_LID_MIX_F_TA(m), (uint16_t)SCAR_LID_MIX_F_TB(m),
-                    eng->ws_buf, eng->off_flow_cond, eng->ws_buf, eng->off_flow_uv, bt, 1u, tier
-                );
-
-                HostMixerParams mpf = {c.d_form, tier, 0.20f, 0};
-                [enc setComputePipelineState:eng->pso_harmonic_mixer];
-                [enc setBytes:&mpf length:sizeof(mpf) atIndex:0];
-                [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_hf atIndex:1];
-                [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_flow_uv atIndex:2];
-                [enc setBuffer:eng->ws_buf offset:(NSUInteger)idx_off atIndex:3];
-                [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_tier_counts atIndex:4];
-                [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
-                                       indirectBufferOffset:(NSUInteger)ind_off
-                                      threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-            }
+            encode_harmonic_mixer(
+                (uint16_t)SCAR_LID_MIX_W_E8(m), (uint16_t)SCAR_LID_MIX_W_TA(m), (uint16_t)SCAR_LID_MIX_W_TB(m),
+                c.d_world, c.d_form, eng->off_pulse_hw, eng->off_pulse_hf, tier, idx_off, ind_off
+            );
+            encode_harmonic_mixer(
+                (uint16_t)SCAR_LID_MIX_F_E8(m), (uint16_t)SCAR_LID_MIX_F_TA(m), (uint16_t)SCAR_LID_MIX_F_TB(m),
+                c.d_form, c.d_world, eng->off_pulse_hf, eng->off_pulse_hw, tier, idx_off, ind_off
+            );
         }
     }
 
@@ -2032,6 +1678,20 @@ int scar_metal_forward_sequence(
         if (ensure_workspace_capacity(eng, B, eff_win_t, slots_per_bkt) != 0) return -4;
 
         uint32_t total_pulses_accum = 0u;
+        auto accum_tier_counts = [&](const uint32_t* tc) {
+            const uint32_t n_tot    = tc[0];
+            const uint32_t n_s12    = tc[1];
+            const uint32_t n_s2_raw = tc[2];
+            const uint32_t n_g0     = tc[3];
+            const uint32_t n_uscar  = tc[4];
+            const uint32_t n_s2     = (n_s2_raw <= n_s12) ? n_s2_raw : n_s12;
+            const uint32_t n_s1     = n_s12 - n_s2;
+            total_pulses_accum   += n_tot;
+            eng->last_g0_pulses  += (uint64_t)n_g0;
+            eng->last_s1_pulses  += (uint64_t)n_s1;
+            eng->last_s2_pulses  += (uint64_t)n_s2;
+            eng->last_uscar_hits += (uint64_t)n_uscar;
+        };
 
         if (T <= eff_win_t) {
             /* Single-window fast path: zero staging overhead, single boundary waitUntilCompleted */
@@ -2051,18 +1711,7 @@ int scar_metal_forward_sequence(
 
             const uint8_t* ws_base = static_cast<const uint8_t*>([eng->ws_buf contents]);
             const uint32_t* tier_cnts = reinterpret_cast<const uint32_t*>(ws_base + eng->off_tier_counts);
-            const uint32_t n_tot    = tier_cnts[0];
-            const uint32_t n_s12    = tier_cnts[1];
-            const uint32_t n_s2_raw = tier_cnts[2];
-            const uint32_t n_g0     = tier_cnts[3];
-            const uint32_t n_uscar  = tier_cnts[4];
-            const uint32_t n_s2     = (n_s2_raw <= n_s12) ? n_s2_raw : n_s12;
-            const uint32_t n_s1     = n_s12 - n_s2;
-            total_pulses_accum   = n_tot;
-            eng->last_g0_pulses  = (uint64_t)n_g0;
-            eng->last_s1_pulses  = (uint64_t)n_s1;
-            eng->last_s2_pulses  = (uint64_t)n_s2;
-            eng->last_uscar_hits = (uint64_t)n_uscar;
+            accum_tier_counts(tier_cnts);
 
             if (out_logits) {
                 memcpy(out_logits, ws_base + eng->off_logits, (size_t)bt * c.vocab_size * sizeof(float));
@@ -2224,19 +1873,7 @@ int scar_metal_forward_sequence(
                 const uint8_t*  seq_out_ptr = (out_total > 0ULL) ? static_cast<const uint8_t*>([eng->seq_out_buf contents]) : nullptr;
 
                 for (uint32_t k = 0u; k < w_cnt; ++k) {
-                    const uint32_t* tc = pulses_ptr + (size_t)k * 8ULL;
-                    const uint32_t n_tot    = tc[0];
-                    const uint32_t n_s12    = tc[1];
-                    const uint32_t n_s2_raw = tc[2];
-                    const uint32_t n_g0     = tc[3];
-                    const uint32_t n_uscar  = tc[4];
-                    const uint32_t n_s2     = (n_s2_raw <= n_s12) ? n_s2_raw : n_s12;
-                    const uint32_t n_s1     = n_s12 - n_s2;
-                    total_pulses_accum   += n_tot;
-                    eng->last_g0_pulses  += (uint64_t)n_g0;
-                    eng->last_s1_pulses  += (uint64_t)n_s1;
-                    eng->last_s2_pulses  += (uint64_t)n_s2;
-                    eng->last_uscar_hits += (uint64_t)n_uscar;
+                    accum_tier_counts(pulses_ptr + (size_t)k * 8ULL);
                     if (seq_out_ptr == nullptr) continue;
 
                     uint32_t t0    = win_t0[k];
@@ -2415,14 +2052,7 @@ int scar_metal_encode_world_prompt(
     auto it_gu = eng->desc_by_lid.find((uint16_t)SCAR_LID_GOLDEN_U_LANG);
     if (it_gu != eng->desc_by_lid.end()) {
         const float* golden_u_lang = reinterpret_cast<const float*>(base + it_gu->second.byte_offset);
-        float proj8[8];
-        for (int l = 0; l < 8; ++l) {
-            proj8[l] = scar_simd_dot_f32(out_z_world, golden_u_lang + (size_t)l * dw, (int)dw);
-        }
-        for (int l = 0; l < 8; ++l) {
-            scar_simd_axpy_f32(-proj8[l], golden_u_lang + (size_t)l * dw, out_z_world, (int)dw);
-        }
-        scar_unit_row_2e_f32(out_z_world, out_z_world, (int)dw, 1e-12f);
+        scar_goldenslice_project_f32(out_z_world, golden_u_lang, dw, 1, out_z_world);
     }
     return 0;
 }
@@ -2446,8 +2076,8 @@ int scar_metal_speculative_ghost_jump(
     int val_rc = validate_metal_bus_state(eng, state, 0u, &st_buf);
     if (val_rc != 0) return val_rc;
 
-    const uint32_t K_br = (gj->max_branches <= 64u) ? gj->max_branches : 64u;
-    const uint32_t H_st = (gj->horizon_steps <= 32u) ? gj->horizon_steps : 32u;
+    const uint32_t K_br = (gj->max_branches <= SCAR_GHOST_MAX_BRANCHES) ? gj->max_branches : SCAR_GHOST_MAX_BRANCHES;
+    const uint32_t H_st = (gj->horizon_steps <= SCAR_GHOST_MAX_HORIZON) ? gj->horizon_steps : SCAR_GHOST_MAX_HORIZON;
     const uint32_t H1   = H_st + 1u;
     const ScarEngineConfig& c = eng->cfg;
     const uint32_t V  = c.vocab_size;
@@ -2510,7 +2140,7 @@ int scar_metal_speculative_ghost_jump(
         auto it_ff = eng->desc_by_lid.find((uint16_t)SCAR_LID_FLOW_F_E8(0));
         if (it_ff != eng->desc_by_lid.end()) {
             full_rb_f = it_ff->second.rows / (2u * df);
-            rb_f = (c.base_rank <= 8u) ? c.base_rank : 8u;
+            rb_f = (c.base_rank <= SCAR_GHOST_FLOW_RANK_CAP) ? c.base_rank : SCAR_GHOST_FLOW_RANK_CAP;
             if (rb_f > full_rb_f) rb_f = full_rb_f;
             in_ff_padded = it_ff->second.cols;
             flow_f_active = (rb_f > 0u) &&
@@ -2519,7 +2149,7 @@ int scar_metal_speculative_ghost_jump(
         auto it_fw = eng->desc_by_lid.find((uint16_t)SCAR_LID_FLOW_W_E8(0));
         if (it_fw != eng->desc_by_lid.end()) {
             full_rb_w = it_fw->second.rows / (2u * dw);
-            rb_w = (c.base_rank <= 8u) ? c.base_rank : 8u;
+            rb_w = (c.base_rank <= SCAR_GHOST_FLOW_RANK_CAP) ? c.base_rank : SCAR_GHOST_FLOW_RANK_CAP;
             if (rb_w > full_rb_w) rb_w = full_rb_w;
             in_fw_padded = it_fw->second.cols;
             flow_w_active = (rb_w > 0u) &&
@@ -2529,11 +2159,11 @@ int scar_metal_speculative_ghost_jump(
     const uint32_t max_in_flow   = (in_ff_padded > in_fw_padded) ? in_ff_padded : in_fw_padded;
     const uint32_t max_gen_elems = ((rb_f * df) > (rb_w * dw)) ? (rb_f * df) : (rb_w * dw);
 
-    const uint32_t pref_tail = (prefix_len <= 64u) ? prefix_len : 64u;
+    const uint32_t pref_tail = (prefix_len <= SCAR_RECENT_BYTES_CAP) ? prefix_len : SCAR_RECENT_BYTES_CAP;
     const uint32_t rep_tail_byte = (prefix_len >= 2u && prefix_bytes[prefix_len - 1u] == prefix_bytes[prefix_len - 2u])
         ? (uint32_t)prefix_bytes[prefix_len - 1u]
         : 0u;
-    const float pen = scar_isfinite_f32(anti_loop_penalty) ? fminf(fmaxf(0.0f, anti_loop_penalty), 1e6f) : 0.0f;
+    const float pen = scar_core_ghost_clamp_penalty_f32(anti_loop_penalty);
 
     /* Device workspace inside eng->gj_ws_buf (zero 2048 threadgroup SRAM limits!) */
     size_t off = 0ULL;
@@ -2542,8 +2172,8 @@ int scar_metal_speculative_ghost_jump(
         off += SCAR_ALIGN64(nb > 0ULL ? nb : 64ULL);
         return o;
     };
-    const size_t o_pref        = push_b(64ULL);
-    const size_t o_ctx         = push_b((size_t)K_br * 64ULL);
+    const size_t o_pref        = push_b((size_t)SCAR_RECENT_BYTES_CAP);
+    const size_t o_ctx         = push_b((size_t)K_br * (size_t)SCAR_RECENT_BYTES_CAP);
     const size_t o_clen        = push_b((size_t)K_br * sizeof(uint32_t));
     const size_t o_cur_byte    = push_b((size_t)K_br * sizeof(uint32_t));
     const size_t o_cum_score   = push_b((size_t)K_br * sizeof(float));
@@ -2763,72 +2393,59 @@ int scar_metal_speculative_ghost_jump(
             [enc setBuffer:gj_buf offset:(NSUInteger)o_cond        atIndex:26];
             [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
 
-            /* Stage 4: Optional Cycle-0 Symplectic Geodesic Step (rb <= 8, honoring v_row0 = full_rb * d!) */
+            /* Stage 4: Optional Cycle-0 Symplectic Geodesic Step (rb <= SCAR_GHOST_FLOW_RANK_CAP, honoring v_row0 = full_rb * d!) */
             if (c.num_cycles > 0u) {
-                if (flow_f_active) {
-                    const uint32_t slice_f = rb_f * df;
-                    const uint32_t vrow0_f = full_rb_f * df;
-                    encode_e8_ternary_gemm_slice(
-                        enc, eng,
-                        (uint16_t)SCAR_LID_FLOW_F_E8(0), (uint16_t)SCAR_LID_FLOW_F_TA(0), (uint16_t)SCAR_LID_FLOW_F_TB(0),
-                        0u, slice_f, gj_buf, o_cond, gj_buf, o_u_gen, n_rows, 0u, 0u
-                    );
-                    encode_e8_ternary_gemm_slice(
-                        enc, eng,
-                        (uint16_t)SCAR_LID_FLOW_F_E8(0), (uint16_t)SCAR_LID_FLOW_F_TA(0), (uint16_t)SCAR_LID_FLOW_F_TB(0),
-                        vrow0_f, slice_f, gj_buf, o_cond, gj_buf, o_v_gen, n_rows, 0u, 0u
-                    );
-                }
-                if (flow_f_active || flow_w_active) {
-                    HostGjCayleyParams cpf = {};
-                    cpf.n_rows           = n_rows;
-                    cpf.D                = df;
-                    cpf.rb               = rb_f;
-                    cpf.do_cayley        = flow_f_active ? 1u : 0u;
-                    cpf.dt               = 0.35f;
-                    cpf.pack_next_cond   = flow_w_active ? 1u : 0u;
-                    cpf.d_bus            = db;
-                    cpf.next_cond_padded = flow_w_active ? in_fw_padded : 0u;
-                    [enc setComputePipelineState:eng->pso_gj_cayley_step];
-                    [enc setBytes:&cpf length:sizeof(cpf) atIndex:0];
-                    [enc setBuffer:gj_buf offset:(NSUInteger)o_hf_flow atIndex:1];
-                    [enc setBuffer:gj_buf offset:(NSUInteger)o_u_gen   atIndex:2];
-                    [enc setBuffer:gj_buf offset:(NSUInteger)o_v_gen   atIndex:3];
-                    [enc setBuffer:gj_buf offset:(NSUInteger)o_bus_p   atIndex:4];
-                    [enc setBuffer:gj_buf offset:(NSUInteger)o_cond    atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                }
-                if (flow_w_active) {
-                    const uint32_t slice_w = rb_w * dw;
-                    const uint32_t vrow0_w = full_rb_w * dw;
-                    encode_e8_ternary_gemm_slice(
-                        enc, eng,
-                        (uint16_t)SCAR_LID_FLOW_W_E8(0), (uint16_t)SCAR_LID_FLOW_W_TA(0), (uint16_t)SCAR_LID_FLOW_W_TB(0),
-                        0u, slice_w, gj_buf, o_cond, gj_buf, o_u_gen, n_rows, 0u, 0u
-                    );
-                    encode_e8_ternary_gemm_slice(
-                        enc, eng,
-                        (uint16_t)SCAR_LID_FLOW_W_E8(0), (uint16_t)SCAR_LID_FLOW_W_TA(0), (uint16_t)SCAR_LID_FLOW_W_TB(0),
-                        vrow0_w, slice_w, gj_buf, o_cond, gj_buf, o_v_gen, n_rows, 0u, 0u
-                    );
-                    HostGjCayleyParams cpw = {};
-                    cpw.n_rows           = n_rows;
-                    cpw.D                = dw;
-                    cpw.rb               = rb_w;
-                    cpw.do_cayley        = 1u;
-                    cpw.dt               = 0.35f;
-                    cpw.pack_next_cond   = 0u;
-                    cpw.d_bus            = db;
-                    cpw.next_cond_padded = 0u;
-                    [enc setComputePipelineState:eng->pso_gj_cayley_step];
-                    [enc setBytes:&cpw length:sizeof(cpw) atIndex:0];
-                    [enc setBuffer:gj_buf offset:(NSUInteger)o_hw_flow atIndex:1];
-                    [enc setBuffer:gj_buf offset:(NSUInteger)o_u_gen   atIndex:2];
-                    [enc setBuffer:gj_buf offset:(NSUInteger)o_v_gen   atIndex:3];
-                    [enc setBuffer:gj_buf offset:(NSUInteger)o_bus_p   atIndex:4];
-                    [enc setBuffer:gj_buf offset:(NSUInteger)o_cond    atIndex:5];
-                    [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
-                }
+                auto encode_gj_cycle0_flow = [&](
+                    bool active, uint16_t lid_e8, uint16_t lid_ta, uint16_t lid_tb,
+                    uint32_t dim, uint32_t rb, uint32_t full_rb, size_t state_off,
+                    bool dispatch_step, uint32_t pack_next, uint32_t next_pad
+                ) {
+                    if (active) {
+                        const uint32_t slice_rows = rb * dim;
+                        const uint32_t vrow0      = full_rb * dim;
+                        encode_e8_ternary_gemm_slice(
+                            enc, eng, lid_e8, lid_ta, lid_tb,
+                            0u, slice_rows, gj_buf, o_cond, gj_buf, o_u_gen, n_rows, 0u, 0u
+                        );
+                        encode_e8_ternary_gemm_slice(
+                            enc, eng, lid_e8, lid_ta, lid_tb,
+                            vrow0, slice_rows, gj_buf, o_cond, gj_buf, o_v_gen, n_rows, 0u, 0u
+                        );
+                    }
+                    if (dispatch_step) {
+                        HostGjCayleyParams cp = {};
+                        cp.n_rows           = n_rows;
+                        cp.D                = dim;
+                        cp.rb               = rb;
+                        cp.do_cayley        = active ? 1u : 0u;
+                        cp.dt               = SCAR_CAYLEY_FLOW_DT;
+                        cp.pack_next_cond   = pack_next;
+                        cp.d_bus            = db;
+                        cp.next_cond_padded = next_pad;
+                        [enc setComputePipelineState:eng->pso_gj_cayley_step];
+                        [enc setBytes:&cp length:sizeof(cp) atIndex:0];
+                        [enc setBuffer:gj_buf offset:(NSUInteger)state_off atIndex:1];
+                        [enc setBuffer:gj_buf offset:(NSUInteger)o_u_gen   atIndex:2];
+                        [enc setBuffer:gj_buf offset:(NSUInteger)o_v_gen   atIndex:3];
+                        [enc setBuffer:gj_buf offset:(NSUInteger)o_bus_p   atIndex:4];
+                        [enc setBuffer:gj_buf offset:(NSUInteger)o_cond    atIndex:5];
+                        [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                    }
+                };
+                encode_gj_cycle0_flow(
+                    flow_f_active,
+                    (uint16_t)SCAR_LID_FLOW_F_E8(0), (uint16_t)SCAR_LID_FLOW_F_TA(0), (uint16_t)SCAR_LID_FLOW_F_TB(0),
+                    df, rb_f, full_rb_f, o_hf_flow,
+                    flow_f_active || flow_w_active,
+                    flow_w_active ? 1u : 0u, flow_w_active ? in_fw_padded : 0u
+                );
+                encode_gj_cycle0_flow(
+                    flow_w_active,
+                    (uint16_t)SCAR_LID_FLOW_W_E8(0), (uint16_t)SCAR_LID_FLOW_W_TA(0), (uint16_t)SCAR_LID_FLOW_W_TB(0),
+                    dw, rb_w, full_rb_w, o_hw_flow,
+                    flow_w_active,
+                    0u, 0u
+                );
             }
 
             /* Stage 5: SphericalCapSimplexHead + cap_gain (m_8) + Tsallis-1.5 + Value Align + Anti-Loop */

@@ -106,7 +106,7 @@
    - Metal (`scar_metal_speculative_ghost_jump`) e CUDA (`scar_titan_cuda_speculative_ghost_jump`) projetam `[h_form | h_world]` via `BUS_QKV_E8 + 2-bit` (+ `Behrens–Scharf` em Titan) para `d_key` real em 1 único command buffer/stream (Zero-Sync), preenchendo `VirtualGhostJumpDelta` quando `gj->delta_arena != NULL`.
    - Em CUDA `Ghost-Jump`, indexar linhas de `d_cond` pelo stride exato do fluxo (`in_ff_padded` / `in_padded`, nunca `max_in_flow` quando `df != dw`).
    - Em Metal (`k_gj_scache_ro_dkey`) e CUDA (`scar_gj_scache_ro_dkey_kernel`), ler `const uint has_kp = d_virt_has_kp[row];` **antes** do ramo `if (has_kp != 0u)` e escrever `if (tid == 0 && has_kp == 0u) d_virt_has_kp[row] = 1u;` **somente após** a convergência da barreira (`threadgroup_barrier` / `__syncthreads()`).
-   - Normalização de cossenos sub-unit (`1e-5f`) e subnormais (`1e-42f`): `scar_safe_state_cos_f32` (CPU `FP64`), `msl_safe_state_cos_{serial,tg,dev}` + `hp_amax > 0.0f` (Metal `2^E`) e CUDA `> 1e-300` sem atalho `kn2 <= 4.0`.
+   - Normalização de cossenos sub-unit (`1e-5f`) e subnormais (`1e-42f`): `scar_safe_state_cos_f32` (CPU `FP64`), `msl_safe_state_cos_{serial,dev}` + `hp_amax > 0.0f` (Metal `2^E`) e CUDA `> 1e-300` sem atalho `kn2 <= 4.0`.
 
 ---
 

@@ -94,7 +94,7 @@ SCAR_HD float scar_f16_bits_to_f32(uint16_t h) {
         if (mant == 0u) {
             return scar_bits_to_f32(sign | 0x7F800000u);
         }
-        return scar_bits_to_f32(sign | 0x7FC00000u | (mant << 13));
+        return scar_bits_to_f32(sign | SCAR_IEEE_F32_QNAN_BITS | (mant << 13));
     }
     return scar_bits_to_f32(sign | ((exp + (127u - 15u)) << 23) | (mant << 13));
 }
@@ -182,8 +182,7 @@ SCAR_HD void scar_equilibrate_amax_2e_f64_f16(
     int16_t* out_exp2,
     float* out_m_q
 ) {
-    uint64_t u = 0ULL;
-    memcpy(&u, &amax_d, sizeof(u));
+    uint64_t u = scar_f64_to_bits(amax_d);
     uint64_t mag = u & 0x7FFFFFFFFFFFFFFFULL;
     if (mag == 0ULL || mag >= 0x7FF0000000000000ULL) {
         if (out_m_f16) *out_m_f16 = 0x3C00u; /* +1.0f */
@@ -257,7 +256,7 @@ SCAR_HD double scar_bilateral_rel_elem_ref_f64(
     double upper_cap,
     double max_rel_err
 ) {
-    const double kMinSubF64 = 1.40129846432481707e-45; /* FLT_TRUE_MIN = 2^-149 */
+    const double kMinSubF64 = SCAR_FLT_TRUE_MIN_F64; /* FLT_TRUE_MIN = 2^-149 */
     if (max_rel_err > 0.0 && max_rel_err < 1.0) {
         return (abs_orig > kMinSubF64) ? abs_orig : kMinSubF64;
     }
@@ -281,12 +280,7 @@ SCAR_HD int scar_sci2d_config_validate_tolerances(float max_rel_err, double abs_
     if (!scar_isfinite_f32(max_rel_err) || max_rel_err < 0.0f) {
         return -1;
     }
-    uint64_t u = 0ULL;
-    memcpy(&u, &abs_tolerance, sizeof(u));
-    if (((u >> 52) & 0x7FFULL) == 0x7FFULL) {
-        return -1;
-    }
-    if (abs_tolerance < 0.0) {
+    if (!scar_isfinite_f64(abs_tolerance) || abs_tolerance < 0.0) {
         return -1;
     }
     return 0;
@@ -341,6 +335,54 @@ const ScarTensorDescV9* scar_sfield_v9_find_desc(
     uint16_t lid
 );
 
+ScarTensorDescV9* scar_sfield_v9_find_mut_desc(
+    ScarTensorDescV9* descs,
+    uint32_t n_descs,
+    uint16_t lid
+);
+
+/* Safe parser for FLOW_F_MOS_KG(0)->gamma_scar encoded mos_top_k (immune to NaN/+Inf UB!) */
+SCAR_HD uint32_t scar_sfield_v9_parse_mos_top_k(float encoded_gamma_scar, uint32_t fallback_k) {
+    if (scar_isfinite_f32(encoded_gamma_scar) && encoded_gamma_scar >= 1.0f &&
+        encoded_gamma_scar <= SCAR_MOS_GAMMA_READ_MAX) {
+        uint32_t tk = (uint32_t)(encoded_gamma_scar + 0.5f);
+        return (tk > SCAR_MOS_MAX_TOPK) ? SCAR_MOS_MAX_TOPK : tk;
+    }
+    return (fallback_k > SCAR_MOS_MAX_TOPK) ? SCAR_MOS_MAX_TOPK : fallback_k;
+}
+
+typedef struct {
+    const float* byte_form_poles;
+    const float* byte_world_poles;
+    const float* reflex_poles;
+    const float* out_form_anchors;
+    const float* out_world_anchors;
+    const float* out_bus_anchors;
+    const float* value_pole;
+    const float* golden_u_lang;
+    const float* behrens_scharf;
+    const float* head_scalars;
+    const float* point3d_poles;
+} ScarSFieldV9CorePtrs;
+
+/* Single-source .sfield.scar v9 config extraction + core F32 descriptor validation (CPU/Metal/CUDA):
+ *   Returns  0 on success
+ *   Returns -8 on header geometry / threshold validation failure
+ *   Returns -9 on core F32 descriptor validation failure */
+int scar_sfield_v9_extract_config_and_core_f32(
+    const uint8_t* base,
+    size_t file_len,
+    const ScarFieldHeaderV9* hdr,
+    const ScarTensorDescV9* descs,
+    uint32_t n_descs,
+    const ScarEngineConfig* cfg_override,
+    uint32_t min_vocab_size,
+    uint32_t max_dim_cap,
+    uint32_t max_d_key_cap,
+    ScarEngineConfig* out_cfg,
+    ScarSFieldV9CorePtrs* out_ptrs_opt
+);
+
 /* Validates an F32 pole/buffer descriptor (POLE_F32 or BUF_F32).
  * Fail-closed: if the descriptor is present in `descs` (even when required == 0),
  * any kind/dim/alignment/bounds/NaN/Inf violation returns -1. */
@@ -380,6 +422,25 @@ int scar_sfield_v9_validate_e8_scar_op(
     const ScarTensorDescV9** out_de_opt,
     const ScarTensorDescV9** out_da_opt,
     const ScarTensorDescV9** out_db_opt
+);
+
+/* Returns 1 if any of the 10 MoS descriptors (FLOW_{F,W}_MOS_{P,KG,U,A,B}) exists in cycles [0..num_cycles-1]. */
+int scar_sfield_v9_has_any_mos_desc(
+    const ScarTensorDescV9* descs,
+    uint32_t n_descs,
+    uint32_t num_cycles
+);
+
+/* Single-source MoS header/descriptor presence reconciler (shared by CPU, Metal, and CUDA v9 loaders).
+ * If neither SCAR_SFIELD_FLAG_HAS_MOS nor any MoS descriptor is present, zeros *io_num_mos_experts and *io_mos_rank
+ * and returns 0. If any MoS descriptor or flag is present, requires flag_has_mos and 1 <= *io_num_mos_experts <= SCAR_MAX_MOS_EXPERTS. */
+int scar_sfield_v9_reconcile_mos_presence(
+    const ScarTensorDescV9* descs,
+    uint32_t n_descs,
+    uint32_t num_cycles,
+    uint32_t hdr_flags,
+    uint32_t* io_num_mos_experts,
+    uint32_t* io_mos_rank
 );
 
 /* Validates a 5-descriptor MoS expert bank (MOS_P, MOS_KG, MOS_U, MOS_A, MOS_B). */
@@ -474,6 +535,18 @@ int scar_fit_2d_bilateral_scar_f32_with_arena(
     ScarScratchArena* arena     /* Optional pre-allocated 64B arena (zero malloc!) */
 );
 
+void scar_eval_2d_ternary_scar_slice_ranks_f32(
+    const uint8_t* ta_2bit,
+    const uint8_t* tb_2bit,
+    const uint8_t* gamma_ranks_bytes, /* [eff_rank] packed little-endian f32 (unaligned-safe) */
+    uint32_t row_idx,
+    uint32_t col_start,
+    uint32_t slice_len,
+    uint32_t cols,
+    uint32_t eff_rank,
+    float* out_slice_f32              /* [slice_len] */
+);
+
 void scar_eval_2d_ternary_scar_row_ranks_f32(
     const uint8_t* ta_2bit,
     const uint8_t* tb_2bit,
@@ -503,6 +576,24 @@ int scar_extract_2d_deflated_ternary_ranks_f32(
     ScarScratchArena* arena
 );
 
+/* Single-source FP64 SPD Cholesky factorization & triangular solve (in-place lower factor in `a_mat [n*n]`,
+ * zero malloc). When `clamp_floor != 0`, non-positive / near-singular pivots are clamped to `sqrt(diag_floor_abs)`;
+ * when `clamp_floor == 0`, strict SPD is enforced and pivots `<= diag_floor_abs` return -1. */
+int scar_spd_cholesky_factor_f64(
+    double* a_mat,
+    uint32_t n,
+    double diag_floor_abs,
+    int clamp_floor
+);
+
+/* Solves (L L^T) x = b given pre-factored lower-triangular `L_mat [n*n]` (supports in-place `b_rhs == x_out`). */
+int scar_spd_cholesky_solve_from_L_f64(
+    const double* L_mat,
+    const double* b_rhs,
+    double* x_out,
+    uint32_t n
+);
+
 /* Single-source FP64 SPD Cholesky solver A x = b (in-place lower factor in `a_mat [n*n]`,
  * solution written to `x_out [n]`, zero malloc). Returns 0 on success, -1 if non-SPD/non-finite. */
 int scar_spd_cholesky_solve_f64(
@@ -510,6 +601,79 @@ int scar_spd_cholesky_solve_f64(
     const double* b_rhs,
     double* x_out,
     uint32_t n
+);
+
+/* Single-source CPU MoS Top-K router & 2-bit ternary generator factor builder (shared by scar_engine_cpu.c
+ * and scar_lean_cpu.c). Appends `r_added <= min(top_k, SCAR_MOS_MAX_TOPK, num_experts) * mos_rank` pairs
+ * into `(u_append, v_append)`, and optionally records active `(out_best_e_opt, out_best_g_opt)` for pullback. */
+int scar_mos_append_factors_f32(
+    const float* poles_f32,     /* [num_experts, d_pole] */
+    const float* kg_f32,        /* [2 * num_experts]: kappas[E], gammas[E] */
+    const uint8_t* u_2bit,      /* [num_experts * mos_rank, (d_target+3)>>2] */
+    const uint8_t* a_2bit,      /* [num_experts * mos_rank, (d_ab+3)>>2] */
+    const uint8_t* b_2bit,      /* [num_experts * mos_rank, (d_target+3)>>2] */
+    uint32_t num_experts,
+    uint32_t mos_rank,
+    uint32_t top_k,
+    const float* h_cond_pole,   /* [d_pole] */
+    uint32_t d_pole,
+    const float* cond_ab,       /* [d_ab] */
+    uint32_t d_ab,
+    uint32_t d_target,
+    float* u_append,            /* [k_cap * mos_rank, d_target] */
+    float* v_append,            /* [k_cap * mos_rank, d_target] */
+    int* out_best_e_opt,        /* optional [SCAR_MOS_MAX_TOPK] */
+    float* out_best_g_opt       /* optional [SCAR_MOS_MAX_TOPK] */
+);
+
+/* Single-source GoldenSlice P_perp_lang = I - U_lang^T U_lang projection (CPU / Lean / Metal host).
+ * Safe when src == dst or overlapping; rejects d_world > INT32_MAX; FP64-sanitized against +-FLT_MAX/NaN.
+ * When normalize_unit != 0, applies FTZ-immune 2^E unit normalization to dst. */
+void scar_goldenslice_project_f32(
+    const float* src,
+    const float* u_lang,
+    uint32_t d_world,
+    int normalize_unit,
+    float* dst
+);
+
+/* Single-source Block-64 planar SO(2) relativistic proper-time rotation on pairs (b64 + k, b64 + 32 + k)
+ * with canonical inverse frequency scar_proper_time_inv_freq(k, 64). FP64-sanitized & wraparound-safe.
+ * Pass -prop_t for exact O(1) inverse. */
+void scar_proper_time_so2_rotate_block64_f32(
+    float* vec,
+    uint32_t dim,
+    float prop_t
+);
+
+/* Single-source C99 Tri-Compass 3-segment perceptual input builder [GoldenSlice | Delta-Origin | Velocity]
+ * (3 * d_world floats) with singular cancellation guard and h_prev update. */
+void scar_tricompass_build_f32(
+    const float* hw,
+    const float* golden_u_lang,
+    const float* h_orig,
+    float* h_prev_io,
+    uint32_t d_world,
+    float* tri_out_3dw
+);
+
+/* Single-source C99 64-byte causal boundary ring updater (SCAR_RECENT_BYTES_CAP). */
+void scar_recent_bytes_push_u8(
+    uint8_t* recent,
+    uint32_t* io_rlen,
+    const uint8_t* seq,
+    uint32_t T
+);
+
+/* Single-source C99 causal t=-1 frontend history tail wave + rep1..3 reconstruction. */
+void scar_frontend_reconstruct_hist_tail_f32(
+    const uint8_t* recent,
+    uint32_t rlen,
+    const float* byte_form_poles,
+    uint32_t vocab_size,
+    uint32_t df,
+    const float ngram_w[SCAR_WAVE_NUM_TAPS],
+    float* out_hf_tail
 );
 
 /* ============================================================================
@@ -566,6 +730,78 @@ void scar_bus_state_bind_arena(
     void* arena_base,
     int on_device,
     const ScarBusArenaLayout* lay
+);
+
+/* Single-source Law-1/Law-8 validator for ScarBusStateO1 shared across CPU, Lean, Metal & CUDA:
+ *   Returns  0 on success
+ *   Returns -1 on NULL engine/cfg/state/arena_ptr
+ *   Returns -2 on batch/dim/flag/required-pointer mismatch
+ *   Returns -3 on alignment, arena size, prefix overlap, or out-of-bounds slab pointer */
+int scar_bus_state_validate(
+    const ScarEngineConfig* cfg,
+    const ScarBusStateO1* state,
+    uint32_t req_B,
+    int expected_on_device,
+    size_t prefix_bytes,
+    int has_tri_compass_op,
+    ScarBusArenaLayout* out_lay_opt
+);
+
+/* ============================================================================
+ * 5b. Single-Source Auto-Grow Plan, E8 Block Counter & Stall/Plateau Tracker
+ * ============================================================================ */
+
+typedef struct {
+    uint32_t d0;
+    uint32_t d1;
+    uint32_t dk1;
+    uint32_t M0;
+    uint32_t M1;
+    uint32_t E0;
+    uint32_t E1;
+    uint32_t K0;
+    uint32_t K1;
+    uint32_t batch_size;
+    uint32_t seq_len;
+    uint32_t total_steps;
+    uint32_t min_p1;
+    uint32_t max_p1;
+    uint32_t check_every;
+} ScarAutoGrowPlan;
+
+typedef struct {
+    float ema_loss_cap;
+    float prev_win_loss;
+    float ema_jump_rate;
+    float ema_grad_norm;
+    int   initialized;
+} ScarAutoGrowTracker;
+
+int scar_auto_grow_resolve_plan(
+    const ScarAutoGrowConfig* ag,
+    ScarAutoGrowPlan* out_plan
+);
+
+uint64_t scar_model_count_e8_blocks(
+    const ScarEngineConfig* cfg,
+    int has_tri_compass,
+    int has_point_3d
+);
+
+/* Updates auto-grow stall/plateau EMA tracker and returns non-zero trigger code when promotion fires */
+uint32_t scar_auto_grow_tracker_update(
+    ScarAutoGrowTracker* trk,
+    uint32_t steps_executed,
+    float loss_tsallis_cap,
+    float grad_norm,
+    uint32_t e8_transitions,
+    uint64_t total_e8_blocks,
+    uint32_t min_p1,
+    uint32_t max_p1,
+    float voronoi_thresh,
+    float plateau_tol,
+    float min_live_grad,
+    int check_plateau_now
 );
 
 /* ============================================================================

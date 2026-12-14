@@ -63,20 +63,23 @@ void scar_parallel_chunks_run(size_t total_chunks, size_t min_chunks_for_mt, Sca
  *    -0.0f Sign Bit Preservation, MAD Shock Masking & L_inf abs_tolerance.
  * ============================================================================ */
 
-#define SCAR_SCI2D_CODEC_D4_VQ4      0u
-#define SCAR_SCI2D_CODEC_GOSSET_E8   1u
-#define SCAR_SCI2D_G0_SCALE_SENTINEL (-1.0f) /* Exclusive sentinel for pure Gate G0 all-zero blocks */
+/* SCAR_SCI2D_CODEC_*, SCAR_SCI2D_G0_SCALE_SENTINEL, SCAR_SCI2D_SUBFLAG_*, and SCAR_OBLIQUE_PROJ_MAX_RANK
+ * are defined canonically in scar_math_2e_core.inc (via scar_api.h -> scar_math_2e.h) for C99, CUDA & Metal MSL. */
 
-#define SCAR_SCI2D_SUBFLAG_RAW_BYPASS     0x0001u
-#define SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ  0x0002u
-#define SCAR_SCI2D_SUBFLAG_PER_RANK_GAMMA 0x0004u
-#define SCAR_SCI2D_SUBFLAG_POPCNT_ZMASK   0x0008u
-#define SCAR_SCI2D_SUBFLAG_NEG_ZERO_MASK  0x0010u
-#define SCAR_SCI2D_SUBFLAG_ROW_SPIKE_CSR  0x0020u
-#define SCAR_SCI2D_SUBFLAG_ADAPTIVE_D4    0x0040u
-#define SCAR_SCI2D_SUBFLAG_BIORTH_DUAL    0x0080u
-#define SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK 0x0100u
-#define SCAR_SCI2D_SUBFLAG_KNOWN_MASK     0x01FFu
+static inline int scar_oblique_proj_validate_apply_args(
+    const float* u_j,
+    const float* u_tilde_j,
+    const float* in_mat,
+    float* out_mat,
+    uint32_t dim,
+    uint32_t num_frames,
+    uint32_t eff_rank
+) {
+    if (in_mat == NULL || out_mat == NULL || dim == 0u || num_frames == 0u) return -1;
+    if (eff_rank > SCAR_OBLIQUE_PROJ_MAX_RANK) return -1;
+    if (eff_rank > 0u && (u_j == NULL || u_tilde_j == NULL)) return -1;
+    return 0;
+}
 
 typedef struct {
     uint32_t codec_mode;           /* SCAR_SCI2D_CODEC_D4_VQ4 or SCAR_SCI2D_CODEC_GOSSET_E8 */
@@ -241,6 +244,61 @@ static inline ScarSci2DSpikeEntry scar_bv6_row_spike(const ScarBlockViewV6* v, u
         memcpy(&e, v->row_spikes + (size_t)idx * sizeof(ScarSci2DSpikeEntry), sizeof(ScarSci2DSpikeEntry));
     }
     return e;
+}
+
+#include "scar_gpu_abi_structs.inc"
+
+static inline uint32_t scar_bv6_u8_offset_or(
+    const ScarBlockViewV6* view,
+    const uint8_t* ptr,
+    uint32_t fallback_off
+) {
+    if (view != NULL && view->base_ptr != NULL && ptr != NULL &&
+        ptr >= view->base_ptr && (size_t)(ptr - view->base_ptr) <= view->byte_len &&
+        (size_t)(ptr - view->base_ptr) <= (size_t)UINT32_MAX) {
+        return (uint32_t)(ptr - view->base_ptr);
+    }
+    return fallback_off;
+}
+
+/* Single-source SC2DSCAR v2 GPU gather parameter builder (shared by Apple Metal & NVIDIA CUDA) */
+static inline void scar_sci2d_build_gather_params(
+    const ScarBlockViewV6* view,
+    uint32_t num_queries,
+    ScarGpuSci2DGatherParams* out_p
+) {
+    if (view == NULL || out_p == NULL) return;
+    memset(out_p, 0, sizeof(*out_p));
+    out_p->rows             = view->rows;
+    out_p->cols             = view->cols;
+    out_p->blocks_per_row   = view->blocks_per_row;
+    out_p->codec_mode       = view->hdr.codec_mode;
+    out_p->scar_rank        = view->hdr2d.scar_rank;
+    out_p->subflags2d       = view->subflags2d;
+    out_p->num_blocks       = view->hdr.num_blocks;
+    out_p->num_queries      = num_queries;
+    out_p->deq_offset       = scar_bv6_u8_offset_or(view, view->row_m_f16, view->hdr2d.deq_offset);
+    out_p->gamma_offset     = scar_bv6_u8_offset_or(view, view->gamma_ranks, view->hdr2d.reserved[2]);
+    out_p->ta_offset        = scar_bv6_u8_offset_or(view, view->ta_2bit, view->hdr2d.ta_offset);
+    out_p->tb_offset        = scar_bv6_u8_offset_or(view, view->tb_2bit, view->hdr2d.tb_offset);
+    out_p->codes_offset     = scar_bv6_u8_offset_or(
+        view,
+        (view->raw_bypass_f32 != NULL) ? view->raw_bypass_f32 : view->codes_u8,
+        view->hdr.codes_offset
+    );
+    out_p->scales_offset    = scar_bv6_u8_offset_or(view, view->block_scales, view->hdr.scales_offset);
+    out_p->zmask_offset     = view->hdr2d.reserved[3];
+    out_p->nzero_offset     = view->hdr2d.reserved[4];
+    out_p->spikes_offset    = scar_bv6_u8_offset_or(view, view->row_spike_offsets, view->hdr2d.reserved[5]);
+    out_p->num_spikes       = view->hdr.num_spikes;
+    out_p->zmask_active_cnt = view->zmask_active_cnt;
+    out_p->nzero_active_cnt = view->nzero_active_cnt;
+    out_p->dir_words        = (uint32_t)(((uint64_t)view->hdr.num_blocks + 63ULL) >> 6);
+    out_p->nan_offset       = ((view->subflags2d & SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK) != 0u)
+                                  ? view->hdr.masks_offset
+                                  : 0u;
+    out_p->nan_active_cnt   = view->nan_active_cnt;
+    out_p->pad0             = 0u;
 }
 
 int scar_block_view_v6_bind(

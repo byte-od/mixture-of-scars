@@ -24,8 +24,8 @@
  *             CHG-03 unaligned buf+1 views, TRAP-02 SZR6 v1<->v2 cross-delegation, Metal Oblique Projector)
  */
 
+#include "scar_test_common.h"
 #include "scar_physics_lab.h"
-#include "scar_codec_internal.h"
 
 #include <assert.h>
 #include <float.h>
@@ -73,8 +73,8 @@ static int test_t1_nat01_rank_starvation(void) {
     cfg.mad_shock_sigma = 0.0f;
 
     size_t cap = scar_sci2d_max_encoded_bytes(R, C, &cfg);
-    uint8_t* buf = NULL;
-    CHECK(posix_memalign((void**)&buf, 64u, SCAR_ALIGN64(cap)) == 0, "T1 buf");
+    uint8_t* buf = (uint8_t*)scar_aligned_alloc64(cap);
+    CHECK(buf != NULL, "T1 buf");
     size_t len = scar_sci2d_encode_to_buf(mat, R, C, &cfg, NULL, buf, cap);
     CHECK(len > 0u, "T1 encode ok");
 
@@ -121,8 +121,8 @@ static int test_t2_nat02_heterogeneous_rows(void) {
     cfg.max_rel_err = 0.05f; /* Local relative tolerance must protect weak row 0! */
 
     size_t cap = scar_sci2d_max_encoded_bytes(R, C, &cfg);
-    uint8_t* buf = NULL;
-    CHECK(posix_memalign((void**)&buf, 64u, SCAR_ALIGN64(cap)) == 0, "T2 buf");
+    uint8_t* buf = (uint8_t*)scar_aligned_alloc64(cap);
+    CHECK(buf != NULL, "T2 buf");
     size_t len = scar_sci2d_encode_to_buf(mat, R, C, &cfg, NULL, buf, cap);
     CHECK(len > 0u, "T2 encode");
     CHECK(scar_sci2d_decode_from_buf(buf, len, NULL, rec, (size_t)R * C, NULL, NULL) == (size_t)R * C, "T2 decode");
@@ -155,8 +155,8 @@ static int test_t3_quebra1_coastal_continents(void) {
     cfg.preserve_exact_zeros = -1; /* 'auto' MUST NOT disable zero_mask! */
     cfg.max_point_spikes = 0u;
     size_t cap1 = scar_sci2d_max_encoded_bytes(R1, C1, &cfg);
-    uint8_t* buf1 = NULL;
-    CHECK(posix_memalign((void**)&buf1, 64u, SCAR_ALIGN64(cap1)) == 0, "T3a buf");
+    uint8_t* buf1 = (uint8_t*)scar_aligned_alloc64(cap1);
+    CHECK(buf1 != NULL, "T3a buf");
     size_t len1 = scar_sci2d_encode_to_buf(map1, R1, C1, &cfg, NULL, buf1, cap1);
     CHECK(len1 > 0u, "T3a encode");
     CHECK(scar_sci2d_decode_from_buf(buf1, len1, NULL, rec1, (size_t)R1 * C1, NULL, NULL) == (size_t)R1 * C1, "T3a decode");
@@ -182,8 +182,8 @@ static int test_t3_quebra1_coastal_continents(void) {
         }
     }
     size_t cap2 = scar_sci2d_max_encoded_bytes(R2, C2, &cfg);
-    uint8_t* buf2 = NULL;
-    CHECK(posix_memalign((void**)&buf2, 64u, SCAR_ALIGN64(cap2)) == 0, "T3b buf");
+    uint8_t* buf2 = (uint8_t*)scar_aligned_alloc64(cap2);
+    CHECK(buf2 != NULL, "T3b buf");
     size_t len2 = scar_sci2d_encode_to_buf(map2, R2, C2, &cfg, NULL, buf2, cap2);
     CHECK(len2 > 0u, "T3b encode");
     CHECK(scar_sci2d_decode_from_buf(buf2, len2, NULL, rec2, (size_t)R2 * C2, NULL, NULL) == (size_t)R2 * C2, "T3b decode");
@@ -218,8 +218,8 @@ static int test_t4_quebra5_neg_zero(void) {
     cfg.max_rel_err = 0.02f; /* Lossy mode! */
     cfg.preserve_exact_zeros = -1;
     size_t cap = scar_sci2d_max_encoded_bytes(R, C, &cfg);
-    uint8_t* buf = NULL;
-    CHECK(posix_memalign((void**)&buf, 64u, SCAR_ALIGN64(cap)) == 0, "T4 buf");
+    uint8_t* buf = (uint8_t*)scar_aligned_alloc64(cap);
+    CHECK(buf != NULL, "T4 buf");
     size_t len = scar_sci2d_encode_to_buf(mat, R, C, &cfg, NULL, buf, cap);
     CHECK(len > 0u, "T4 encode");
     CHECK(scar_sci2d_decode_from_buf(buf, len, NULL, rec, (size_t)R * C, NULL, NULL) == (size_t)R * C, "T4 decode");
@@ -256,8 +256,8 @@ static int test_t5_nat05_arena_and_antibloat(void) {
     scar_sci2d_default_config(&cfg, SCAR_SCI2D_CODEC_D4_VQ4);
     cfg.abs_tolerance = 1e-6; /* Tight tolerance on high-entropy data -> must trigger RAW_BYPASS anti-bloat! */
     size_t cap = scar_sci2d_max_encoded_bytes(R, C, &cfg);
-    uint8_t* buf = NULL;
-    CHECK(posix_memalign((void**)&buf, 64u, SCAR_ALIGN64(cap)) == 0, "T5 buf");
+    uint8_t* buf = (uint8_t*)scar_aligned_alloc64(cap);
+    CHECK(buf != NULL, "T5 buf");
 
     ScarScratchArena arena;
     CHECK(scar_arena_init_heap(&arena, scar_sci2d_scratch_bytes(R, C, cfg.max_scar_rank)) == 0, "T5 arena init");
@@ -699,8 +699,8 @@ static int test_t11_ieee754_and_corruption(void) {
     scar_sci2d_default_config(&cfg, SCAR_SCI2D_CODEC_GOSSET_E8);
     cfg.max_point_spikes = 16u;
     size_t cap = scar_sci2d_max_encoded_bytes(R, C, &cfg);
-    uint8_t* buf = NULL;
-    CHECK(posix_memalign((void**)&buf, 64u, SCAR_ALIGN64(cap)) == 0, "T11 buf");
+    uint8_t* buf = (uint8_t*)scar_aligned_alloc64(cap);
+    CHECK(buf != NULL, "T11 buf");
     size_t len = scar_sci2d_encode_to_buf(mat, R, C, &cfg, NULL, buf, cap);
     CHECK(len > 0u, "T11 extreme IEEE-754 encode ok");
     CHECK(scar_sci2d_decode_from_buf(buf, len, NULL, rec, 16u * 64u, NULL, NULL) == 16u * 64u, "T11 decode ok");
@@ -790,15 +790,7 @@ static int test_t12_physics_lab_16files(void) {
     return 0;
 }
 
-/* Helper: recompute valid CRC32 headers/payloads for crafted adversarial .scar v6 / SCARNDv1 blobs */
-static void re_sign_v6_blob(uint8_t* buf, size_t len) {
-    ScarContainerHeaderV6 h;
-    memcpy(&h, buf, sizeof(h));
-    h.payload_crc32 = scar_crc32_compute(buf + 64u, len - 64u, 0u);
-    memcpy(buf, &h, sizeof(h));
-    h.hdr_crc32 = scar_crc32_compute(buf, 60u, 0u);
-    memcpy(buf, &h, sizeof(h));
-}
+/* Helper: recompute valid CRC32 headers/payloads for crafted adversarial SCARNDv1 blobs */
 
 static void re_sign_nd_blob(uint8_t* buf, size_t len) {
     ScarContainerHeaderNDv1 h;
@@ -1077,7 +1069,7 @@ static int test_t13_stage1_adversarial_regressions(void) {
             bad_e.row_col_idx = C + 5u; /* OOB col index! */
             bad_e.exact_val = 1.0f;
             memcpy(mal + sp_off, &bad_e, sizeof(bad_e));
-            re_sign_v6_blob(mal, len);
+            scar_test_reseal_v6_crcs(mal, len);
             ScarBlockViewV6 bad_bv;
             CHECK(scar_block_view_v6_bind(mal, len, 1, &bad_bv) != 0, "T13-R6 C1 OOB CSR row_spike rejected even with valid CRC!");
             free(mal);
@@ -1089,13 +1081,13 @@ static int test_t13_stage1_adversarial_regressions(void) {
             memcpy(mal, buf, len);
             size_t sc_off = (size_t)(bv.block_scales - bv.base_ptr);
             float bad_s = -2.0f;
-            memcpy(mal + sc_off, &bad_s, sizeof(bad_s));
-            re_sign_v6_blob(mal, len);
+            scar_st_f32(mal + sc_off, bad_s);
+            scar_test_reseal_v6_crcs(mal, len);
             ScarBlockViewV6 bad_bv;
             CHECK(scar_block_view_v6_bind(mal, len, 1, &bad_bv) != 0, "T13-R6 H3 negative non-sentinel block_scale rejected!");
             bad_s = (float)NAN;
-            memcpy(mal + sc_off, &bad_s, sizeof(bad_s));
-            re_sign_v6_blob(mal, len);
+            scar_st_f32(mal + sc_off, bad_s);
+            scar_test_reseal_v6_crcs(mal, len);
             CHECK(scar_block_view_v6_bind(mal, len, 1, &bad_bv) != 0, "T13-R6 H3 NaN block_scale rejected!");
             free(mal);
         }
@@ -1106,8 +1098,8 @@ static int test_t13_stage1_adversarial_regressions(void) {
             memcpy(mal, buf, len);
             size_t pf_off = (size_t)(bv.zmask_prefix_u32 - bv.base_ptr);
             uint32_t bad_pf = 999u;
-            memcpy(mal + pf_off, &bad_pf, sizeof(bad_pf));
-            re_sign_v6_blob(mal, len);
+            scar_st_u32(mal + pf_off, bad_pf);
+            scar_test_reseal_v6_crcs(mal, len);
             ScarBlockViewV6 bad_bv;
             CHECK(scar_block_view_v6_bind(mal, len, 1, &bad_bv) != 0, "T13-R6 H2 invalid POPCNT prefix rejected!");
             free(mal);
@@ -1574,10 +1566,6 @@ static void put_be64(uint8_t* p, uint64_t v) {
     put_be32(p, (uint32_t)(v >> 32));
     put_be32(p + 4, (uint32_t)v);
 }
-static void put_le16(uint8_t* p, uint16_t v) { p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); }
-static void put_le32(uint8_t* p, uint32_t v) {
-    p[0] = (uint8_t)v; p[1] = (uint8_t)(v >> 8); p[2] = (uint8_t)(v >> 16); p[3] = (uint8_t)(v >> 24);
-}
 
 /* T15: Stage 3 Pair + Challenger Adversarial Regressions (DEFLATE/GZIP/ZIP, Manifest, FITS, NetCDF-3, EDF+C, WFDB, GeoCSV, DSP/Synth) */
 static int test_t15_stage3_adversarial_regressions(void) {
@@ -1612,12 +1600,12 @@ static int test_t15_stage3_adversarial_regressions(void) {
         gz1[p++] = 0u; gz1[p++] = 0u; gz1[p++] = 0u; gz1[p++] = 0u;
         gz1[p++] = 0u; gz1[p++] = 3u;
         uint32_t hcrc = scar_crc32_compute(gz1, p, 0u);
-        put_le16(gz1 + p, (uint16_t)(hcrc & 0xFFFFu)); p += 2u;
+        scar_st_u16(gz1 + p, (uint16_t)(hcrc & 0xFFFFu)); p += 2u;
         gz1[p++] = 0x01u; gz1[p++] = 0x02u; gz1[p++] = 0x00u; gz1[p++] = 0xFDu; gz1[p++] = 0xFFu;
         gz1[p++] = 'h'; gz1[p++] = 'i';
         uint32_t crc_hi = scar_crc32_compute((const uint8_t*)"hi", 2u, 0u);
-        put_le32(gz1 + p, crc_hi); p += 4u;
-        put_le32(gz1 + p, 2u); p += 4u;
+        scar_st_u32(gz1 + p, crc_hi); p += 4u;
+        scar_st_u32(gz1 + p, 2u); p += 4u;
         size_t gz1_len = p;
 
         out = NULL; out_len = 0u;
@@ -1651,8 +1639,8 @@ static int test_t15_stage3_adversarial_regressions(void) {
         gz_cat[q++] = 0u; gz_cat[q++] = 3u;
         gz_cat[q++] = 0x01u; gz_cat[q++] = 0x01u; gz_cat[q++] = 0x00u; gz_cat[q++] = 0xFEu; gz_cat[q++] = 0xFFu;
         gz_cat[q++] = '!';
-        put_le32(gz_cat + q, scar_crc32_compute((const uint8_t*)"!", 1u, 0u)); q += 4u;
-        put_le32(gz_cat + q, 1u); q += 4u;
+        scar_st_u32(gz_cat + q, scar_crc32_compute((const uint8_t*)"!", 1u, 0u)); q += 4u;
+        scar_st_u32(gz_cat + q, 1u); q += 4u;
         out = NULL; out_len = 0u;
         CHECK(scar_gzip_decompress_buf(gz_cat, q, &out, &out_len, 1024u) == 0 &&
               out_len == 3u && memcmp(out, "hi!", 3u) == 0,
@@ -1664,8 +1652,8 @@ static int test_t15_stage3_adversarial_regressions(void) {
         CHECK(scar_fmt_tmp_path(zpath, sizeof(zpath), "scar_t15_bad_%lu.zip", (unsigned long)getpid()) == 0, "T15-1 tmp zip");
         uint8_t bad_zip[24];
         memset(bad_zip, 0, sizeof(bad_zip));
-        put_le32(bad_zip, 0x06054B50u); /* EOCD sig at offset 0 */
-        put_le16(bad_zip + 20, 0u);     /* Comment len 0, but 2 trailing bytes exist -> mismatch! */
+        scar_st_u32(bad_zip, 0x06054B50u); /* EOCD sig at offset 0 */
+        scar_st_u16(bad_zip + 20, 0u);     /* Comment len 0, but 2 trailing bytes exist -> mismatch! */
         CHECK(write_tmp_bytes(zpath, bad_zip, sizeof(bad_zip)) == 0, "T15-1 write bad zip");
         out = NULL; out_len = 0u;
         CHECK(scar_zip_extract_member_file(zpath, "a", &out, &out_len, 1024u) != 0,
@@ -1885,7 +1873,7 @@ static int test_t15_stage3_adversarial_regressions(void) {
         memcpy(edf + 256 + 216, "4       ", 8u);
         for (int i = 0; i < 8; ++i) {
             int16_t v = (int16_t)(i * 100);
-            put_le16(edf + 512u + (size_t)i * 2u, (uint16_t)v);
+            scar_st_u16(edf + 512u + (size_t)i * 2u, (uint16_t)v);
         }
         ScarPhysicsTensorF32 t = {0};
         CHECK(write_tmp_bytes(path, edf, sizeof(edf)) == 0, "T15-5 write spoof edf");
@@ -1933,7 +1921,7 @@ static int test_t15_stage3_adversarial_regressions(void) {
             for (int r = 0; r < 2; ++r) {
                 for (int j = 0; j < 4; ++j) {
                     int16_t v = (int16_t)((r * 4 + j) * 100);
-                    put_le16(edf2 + 768u + (size_t)r * 12u + (size_t)j * 2u, (uint16_t)v);
+                    scar_st_u16(edf2 + 768u + (size_t)r * 12u + (size_t)j * 2u, (uint16_t)v);
                 }
             }
             CHECK(write_tmp_bytes(path, edf2, sizeof(edf2)) == 0, "T15-5 write synthetic 2ch EDF+C");
@@ -2292,8 +2280,7 @@ static int test_t16_m71_scache_uscar_recall_and_abstention(void) {
             UScarCartridgeMeta mc_i;
             memcpy(&mc_i, ubase + (size_t)(uh.meta_offset + (uint64_t)i * sizeof(UScarCartridgeMeta)), sizeof(mc_i));
             if ((mc_i.flags & USCAR_FLAG_WIPED_0X00) == 0u && mc_i.r_eff > 0u) {
-                float p0 = 0.0f;
-                memcpy(&p0, ubase + (size_t)mc_i.pole_off, sizeof(float));
+                float p0 = scar_ld_f32(ubase + (size_t)mc_i.pole_off);
                 if (fabsf(p0) > 0.1f) {
                     i_hit = i;
                     mc_saved = mc_i;
@@ -2342,14 +2329,7 @@ static int test_t16_m71_scache_uscar_recall_and_abstention(void) {
         /* (d) Overlapping a_off == pole_off even with resealed slot_crc32 -> disjointness check MUST reject! */
         mc_bad = mc_saved;
         mc_bad.a_off = mc_saved.pole_off;
-        {
-            size_t pb = 16u * sizeof(float);
-            size_t abb = (size_t)mc_bad.r_eff * pb;
-            uint32_t fcrc = scar_crc32_compute(ubase + (size_t)mc_bad.pole_off, pb, 0u);
-            fcrc = scar_crc32_compute(ubase + (size_t)mc_bad.a_off, abb, fcrc);
-            fcrc = scar_crc32_compute(ubase + (size_t)mc_bad.b_off, abb, fcrc);
-            mc_bad.slot_crc32 = fcrc;
-        }
+        mc_bad.slot_crc32 = uscar_v2_compute_slot_crc(ubase, &mc_bad, 16u, 16u);
         memcpy(ubase + (size_t)(uh.meta_offset + (uint64_t)i_hit * sizeof(UScarCartridgeMeta)), &mc_bad, sizeof(mc_bad));
         CHECK(scar_phys_scache_recall_partial_uscar_f32(&sc, cue_ev, mask_ev, 1, &umv, rec_tamp) == 0,
               "T16(iv-d) recall with overlapping a_off==pole_off ok");
@@ -2449,10 +2429,7 @@ static int test_t16_m71_scache_uscar_recall_and_abstention(void) {
                     memcpy(ubase + (size_t)mc_other.a_off,    dec_a,    ab_dec);
                     memcpy(ubase + (size_t)mc_other.b_off,    dec_b,    ab_dec);
                     UScarCartridgeMeta mc_dec = mc_other;
-                    uint32_t dcrc = scar_crc32_compute(ubase + (size_t)mc_dec.pole_off, pb_dec, 0u);
-                    dcrc = scar_crc32_compute(ubase + (size_t)mc_dec.a_off, ab_dec, dcrc);
-                    dcrc = scar_crc32_compute(ubase + (size_t)mc_dec.b_off, ab_dec, dcrc);
-                    mc_dec.slot_crc32 = dcrc;
+                    mc_dec.slot_crc32 = uscar_v2_compute_slot_crc(ubase, &mc_dec, 16u, 16u);
                     memcpy(ubase + (size_t)(uh.meta_offset + (uint64_t)i_other * sizeof(UScarCartridgeMeta)),
                            &mc_dec, sizeof(mc_dec));
 
@@ -2892,14 +2869,14 @@ static int test_t17_m72_hardening(void) {
         const uint16_t one_f16 = 0x3C00u;
         const int16_t  zero_e  = 0;
         const float    big_bs  = 1.5e38f;
-        memcpy(buf + (size_t)(bv.row_m_f16 - bv.base_ptr), &one_f16, sizeof(uint16_t));
-        memcpy(buf + (size_t)(bv.row_exp2  - bv.base_ptr), &zero_e,  sizeof(int16_t));
+        scar_st_u16(buf + (size_t)(bv.row_m_f16 - bv.base_ptr), one_f16);
+        scar_st_u16(buf + (size_t)(bv.row_exp2  - bv.base_ptr), (uint16_t)zero_e);
         for (uint32_t c = 0u; c < C; ++c) {
-            memcpy(buf + (size_t)(bv.col_m_f16 - bv.base_ptr) + (size_t)c * sizeof(uint16_t), &one_f16, sizeof(uint16_t));
-            memcpy(buf + (size_t)(bv.col_exp2  - bv.base_ptr) + (size_t)c * sizeof(int16_t),  &zero_e,  sizeof(int16_t));
+            scar_st_u16(buf + (size_t)(bv.col_m_f16 - bv.base_ptr) + (size_t)c * sizeof(uint16_t), one_f16);
+            scar_st_u16(buf + (size_t)(bv.col_exp2  - bv.base_ptr) + (size_t)c * sizeof(int16_t),  (uint16_t)zero_e);
         }
-        memcpy(buf + (size_t)(bv.block_scales - bv.base_ptr), &big_bs, sizeof(float));
-        re_sign_v6_blob(buf, len);
+        scar_st_f32(buf + (size_t)(bv.block_scales - bv.base_ptr), big_bs);
+        scar_test_reseal_v6_crcs(buf, len);
 
         ScarBlockViewV6 bv_hi;
         CHECK(scar_block_view_v6_bind(buf, len, 1, &bv_hi) == 0, "T17(ii-b) bind crafted bscale=1.5e38f ok");
@@ -2958,8 +2935,8 @@ static int test_t17_m72_hardening(void) {
         cfg.preserve_exact_zeros = 1;
         cfg.use_adaptive_d4_lut = 1;
         size_t cap = scar_sci2d_max_encoded_bytes(R, C, &cfg);
-        uint8_t* al_buf = NULL;
-        CHECK(posix_memalign((void**)&al_buf, 64u, SCAR_ALIGN64(cap)) == 0, "T17(iii-a) aligned alloc");
+        uint8_t* al_buf = (uint8_t*)scar_aligned_alloc64(cap);
+        CHECK(al_buf != NULL, "T17(iii-a) aligned alloc");
         size_t len = scar_sci2d_encode_to_buf(mat, R, C, &cfg, NULL, al_buf, cap);
         CHECK(len > 0u, "T17(iii-a) encode ok");
 
@@ -3026,8 +3003,8 @@ static int test_t17_m72_hardening(void) {
         scar_nd_default_config(&ncfg, 3u, SCAR_SCI2D_CODEC_D4_VQ4);
         ncfg.max_3d_spikes = 16u;
         size_t ncap = scar_nd_max_encoded_bytes(sh3, 3u, &ncfg);
-        uint8_t* nb_al = NULL;
-        CHECK(posix_memalign((void**)&nb_al, 64u, SCAR_ALIGN64(ncap)) == 0, "T17(iii-b) alloc aligned");
+        uint8_t* nb_al = (uint8_t*)scar_aligned_alloc64(ncap);
+        CHECK(nb_al != NULL, "T17(iii-b) alloc aligned");
         size_t nlen = scar_nd_encode_to_buf(cube, sh3, 3u, &ncfg, NULL, nb_al, ncap);
         CHECK(nlen > 0u, "T17(iii-b) ND encode ok");
 
@@ -3110,8 +3087,7 @@ static int test_t17_m72_hardening(void) {
         uint8_t* v2_buf = (uint8_t*)malloc(v2_cap);
         CHECK(v2_buf != NULL, "T17(iii-c) alloc v2");
         size_t v2_len = scar_zarr3_nd_encode_strided(&vs_2d, &zcfg, 0, NULL, v2_buf, v2_cap);
-        uint16_t v2_ver = 0u;
-        if (v2_len >= 6u) memcpy(&v2_ver, v2_buf + 4u, sizeof(uint16_t));
+        uint16_t v2_ver = (v2_len >= 6u) ? scar_ld_u16(v2_buf + 4u) : 0u;
         CHECK(v2_len >= 64u && memcmp(v2_buf, "SZR6", 4u) == 0 && v2_ver == 2u, "T17(iii-c) SZR6 v2 encoded");
         CHECK(scar_zarr3_nd_decode_strided(v2_buf, v2_len, NULL, &vd_2d) == 0, "T17(iii-c) SZR6 v2 ref decode");
         CHECK(scar_zarr3_decode_f32(v2_buf, v2_len, NULL, 0u) == 1024u,
@@ -3332,14 +3308,14 @@ static int test_t17_m72_hardening(void) {
         const uint16_t one_f16 = 0x3C00u;
         const int16_t  neg100  = -100;
         const float    bs30    = 1.0e30f;
-        memcpy(buf + (size_t)(bv.row_m_f16 - bv.base_ptr), &one_f16, sizeof(uint16_t));
-        memcpy(buf + (size_t)(bv.row_exp2  - bv.base_ptr), &neg100,  sizeof(int16_t));
+        scar_st_u16(buf + (size_t)(bv.row_m_f16 - bv.base_ptr), one_f16);
+        scar_st_u16(buf + (size_t)(bv.row_exp2  - bv.base_ptr), (uint16_t)neg100);
         for (uint32_t c = 0u; c < C; ++c) {
-            memcpy(buf + (size_t)(bv.col_m_f16 - bv.base_ptr) + (size_t)c * sizeof(uint16_t), &one_f16, sizeof(uint16_t));
-            memcpy(buf + (size_t)(bv.col_exp2  - bv.base_ptr) + (size_t)c * sizeof(int16_t),  &neg100,  sizeof(int16_t));
+            scar_st_u16(buf + (size_t)(bv.col_m_f16 - bv.base_ptr) + (size_t)c * sizeof(uint16_t), one_f16);
+            scar_st_u16(buf + (size_t)(bv.col_exp2  - bv.base_ptr) + (size_t)c * sizeof(int16_t),  (uint16_t)neg100);
         }
-        memcpy(buf + (size_t)(bv.block_scales - bv.base_ptr), &bs30, sizeof(float));
-        re_sign_v6_blob(buf, len);
+        scar_st_f32(buf + (size_t)(bv.block_scales - bv.base_ptr), bs30);
+        scar_test_reseal_v6_crcs(buf, len);
 
         ScarBlockViewV6 bv_neg;
         CHECK(scar_block_view_v6_bind(buf, len, 1, &bv_neg) == 0, "T17(vi) bind tot_e=-200 ok");
@@ -3479,7 +3455,7 @@ static int test_t17_m72_hardening(void) {
         uint8_t* mal = (uint8_t*)calloc(1u, raw_len + 64u);
         CHECK(mal != NULL, "T17(viii) alloc mal");
         memcpy(mal, raw_v2, raw_len);
-        re_sign_v6_blob(mal, raw_len + 64u);
+        scar_test_reseal_v6_crcs(mal, raw_len + 64u);
         ScarBlockViewV6 bv_bad;
         CHECK(scar_block_view_v6_bind(mal, raw_len + 64u, 1, &bv_bad) != 0,
               "T17(viii) CH-6c RAW_BYPASS trailing 64B rejected");
@@ -3490,7 +3466,7 @@ static int test_t17_m72_hardening(void) {
         memcpy(&h2_bad, mal + 64u, sizeof(h2_bad));
         h2_bad.deq_offset = 128u;
         memcpy(mal + 64u, &h2_bad, sizeof(h2_bad));
-        re_sign_v6_blob(mal, raw_len);
+        scar_test_reseal_v6_crcs(mal, raw_len);
         CHECK(scar_block_view_v6_bind(mal, raw_len, 1, &bv_bad) != 0,
               "T17(viii) CH-6c RAW_BYPASS nonzero deq_offset rejected");
 
@@ -3500,7 +3476,7 @@ static int test_t17_m72_hardening(void) {
         memcpy(&h_bad, mal, sizeof(h_bad));
         h_bad.max_rel_err = -0.25f;
         memcpy(mal, &h_bad, sizeof(h_bad));
-        re_sign_v6_blob(mal, raw_len);
+        scar_test_reseal_v6_crcs(mal, raw_len);
         CHECK(scar_block_view_v6_bind(mal, raw_len, 1, &bv_bad) != 0,
               "T17(viii) CH-6c negative max_rel_err rejected");
 
@@ -3509,7 +3485,7 @@ static int test_t17_m72_hardening(void) {
         memcpy(&h2_bad, mal + 64u, sizeof(h2_bad));
         h2_bad.gamma_scar = (float)NAN;
         memcpy(mal + 64u, &h2_bad, sizeof(h2_bad));
-        re_sign_v6_blob(mal, raw_len);
+        scar_test_reseal_v6_crcs(mal, raw_len);
         CHECK(scar_block_view_v6_bind(mal, raw_len, 1, &bv_bad) != 0,
               "T17(viii) CH-6c NaN gamma_scar rejected");
         free(mal); free(raw_v2);
@@ -3624,17 +3600,17 @@ static int test_t17_m72_hardening(void) {
         const uint32_t sub_bs_bits = 0x00400000u; /* 2^-127 subnormal */
         const float    g_tiny = 1.0e-20f;
         const float    d4_hi[4] = {1.0e25f, 1.0e25f, 1.0e25f, 1.0e25f};
-        memcpy(buf + (size_t)(bv.row_m_f16 - bv.base_ptr), &one_f16, 2u);
-        memcpy(buf + (size_t)(bv.row_exp2  - bv.base_ptr), &zero_e,  2u);
+        scar_st_u16(buf + (size_t)(bv.row_m_f16 - bv.base_ptr), one_f16);
+        scar_st_u16(buf + (size_t)(bv.row_exp2  - bv.base_ptr), (uint16_t)zero_e);
         for (uint32_t c = 0u; c < C; ++c) {
-            memcpy(buf + (size_t)(bv.col_m_f16 - bv.base_ptr) + (size_t)c * 2u, &one_f16, 2u);
-            memcpy(buf + (size_t)(bv.col_exp2  - bv.base_ptr) + (size_t)c * 2u, &zero_e,  2u);
+            scar_st_u16(buf + (size_t)(bv.col_m_f16 - bv.base_ptr) + (size_t)c * 2u, one_f16);
+            scar_st_u16(buf + (size_t)(bv.col_exp2  - bv.base_ptr) + (size_t)c * 2u, (uint16_t)zero_e);
         }
-        memcpy(buf + (size_t)(bv.block_scales - bv.base_ptr), &sub_bs_bits, 4u);
-        memcpy(buf + (size_t)(bv.gamma_ranks  - bv.base_ptr), &g_tiny, 4u);
+        scar_st_u32(buf + (size_t)(bv.block_scales - bv.base_ptr), sub_bs_bits);
+        scar_st_f32(buf + (size_t)(bv.gamma_ranks  - bv.base_ptr), g_tiny);
         memset(buf + (size_t)(bv.codes_u8 - bv.base_ptr), 1, 16u);
         memcpy(buf + (size_t)(bv.d4_lut256 - bv.base_ptr) + 4u * sizeof(float), d4_hi, sizeof(d4_hi));
-        re_sign_v6_blob(buf, len);
+        scar_test_reseal_v6_crcs(buf, len);
 
         ScarBlockViewV6 bv_a;
         CHECK(scar_block_view_v6_bind(buf, len, 1, &bv_a) == 0, "T17(x-a) bind ok");
@@ -3662,13 +3638,13 @@ static int test_t17_m72_hardening(void) {
         const float zero_f = 0.0f;
         const uint32_t sub_g_bits = 0x00000200u; /* 2^-140 subnormal */
         const int16_t  pos100 = 100;
-        memcpy(buf + (size_t)(bv_a.block_scales - bv_a.base_ptr), &zero_f, 4u);
-        memcpy(buf + (size_t)(bv_a.gamma_ranks  - bv_a.base_ptr), &sub_g_bits, 4u);
-        memcpy(buf + (size_t)(bv_a.row_exp2     - bv_a.base_ptr), &pos100, 2u);
+        scar_st_f32(buf + (size_t)(bv_a.block_scales - bv_a.base_ptr), zero_f);
+        scar_st_u32(buf + (size_t)(bv_a.gamma_ranks  - bv_a.base_ptr), sub_g_bits);
+        scar_st_u16(buf + (size_t)(bv_a.row_exp2     - bv_a.base_ptr), (uint16_t)pos100);
         for (uint32_t c = 0u; c < C; ++c) {
-            memcpy(buf + (size_t)(bv_a.col_exp2 - bv_a.base_ptr) + (size_t)c * 2u, &pos100, 2u);
+            scar_st_u16(buf + (size_t)(bv_a.col_exp2 - bv_a.base_ptr) + (size_t)c * 2u, (uint16_t)pos100);
         }
-        re_sign_v6_blob(buf, len);
+        scar_test_reseal_v6_crcs(buf, len);
 
         ScarBlockViewV6 bv_b;
         CHECK(scar_block_view_v6_bind(buf, len, 1, &bv_b) == 0, "T17(x-b) bind ok");
@@ -3737,21 +3713,16 @@ static int test_t17_m72_hardening(void) {
         uint8_t* nd_tr = (uint8_t*)calloc(ndl + 64u, 1u);
         CHECK(nd_tr != NULL, "T17(xi) alloc nd_tr");
         memcpy(nd_tr, ndb, ndl);
-        ScarContainerHeaderNDv1 h_tr;
-        memcpy(&h_tr, nd_tr, 64u);
-        h_tr.payload_crc32 = scar_crc32_compute(nd_tr + 64u, (ndl + 64u) - 64u, 0u);
-        memcpy(nd_tr, &h_tr, 60u);
-        h_tr.hdr_crc32 = scar_crc32_compute(nd_tr, 60u, 0u);
-        memcpy(nd_tr, &h_tr, 64u);
+        re_sign_nd_blob(nd_tr, ndl + 64u);
         CHECK(scar_nd_bind_view(nd_tr, ndl + 64u, 1, &nv) != 0,
               "T17(xi) SCARNDv1 RAW_BYPASS trailing garbage rejected");
         /* Forgery B: nonzero u_spec_offset & reseal CRCs */
         memcpy(nd_tr, ndb, ndl);
+        ScarContainerHeaderNDv1 h_tr;
         memcpy(&h_tr, nd_tr, 64u);
         h_tr.u_spec_offset = 64u;
-        memcpy(nd_tr, &h_tr, 60u);
-        h_tr.hdr_crc32 = scar_crc32_compute(nd_tr, 60u, 0u);
-        memcpy(nd_tr, &h_tr, 64u);
+        memcpy(nd_tr, &h_tr, sizeof(h_tr));
+        re_sign_nd_blob(nd_tr, ndl);
         CHECK(scar_nd_bind_view(nd_tr, ndl, 1, &nv) != 0,
               "T17(xi) SCARNDv1 RAW_BYPASS nonzero u_spec_offset rejected");
         free(nd_tr); free(ndb);
@@ -4698,7 +4669,7 @@ static int test_t17_m72_hardening(void) {
                 memcpy(&h2_f, mal_nm + 64u, sizeof(h2_f));
                 h2_f.reserved[0] &= ~SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK;
                 memcpy(mal_nm + 64u, &h2_f, sizeof(h2_f));
-                re_sign_v6_blob(mal_nm, len_nm);
+                scar_test_reseal_v6_crcs(mal_nm, len_nm);
                 CHECK(scar_block_view_v6_bind(mal_nm, len_nm, 1, &bv_bad) != 0,
                       "T17(xiv) Law-1 rejected SUBFLAG_POPCNT_NANMASK vs SCAR_V6_FLAG_NAN_MASK mismatch (1)");
 
@@ -4708,7 +4679,7 @@ static int test_t17_m72_hardening(void) {
                 memcpy(&h1_f, mal_nm, sizeof(h1_f));
                 h1_f.flags &= ~SCAR_V6_FLAG_NAN_MASK;
                 memcpy(mal_nm, &h1_f, sizeof(h1_f));
-                re_sign_v6_blob(mal_nm, len_nm);
+                scar_test_reseal_v6_crcs(mal_nm, len_nm);
                 CHECK(scar_block_view_v6_bind(mal_nm, len_nm, 1, &bv_bad) != 0,
                       "T17(xiv) Law-1 rejected SUBFLAG_POPCNT_NANMASK vs SCAR_V6_FLAG_NAN_MASK mismatch (2)");
 
@@ -4718,26 +4689,22 @@ static int test_t17_m72_hardening(void) {
                     uint32_t blk_mix = 20u * bv_nm.blocks_per_row + 0u;
                     uint32_t nw = blk_mix >> 6;
                     uint32_t nb = blk_mix & 63u;
-                    uint64_t dword = 0ULL;
-                    memcpy(&dword, bv_nm.nan_dir_u64 + (size_t)nw * 8u, 8u);
-                    uint32_t pref = 0u;
-                    memcpy(&pref, bv_nm.nan_prefix_u32 + (size_t)nw * 4u, 4u);
+                    uint64_t dword = scar_ld_u64(bv_nm.nan_dir_u64 + (size_t)nw * 8u);
+                    uint32_t pref = scar_ld_u32(bv_nm.nan_prefix_u32 + (size_t)nw * 4u);
                     uint64_t below = (nb == 0u) ? 0ULL : ((1ULL << nb) - 1ULL);
                     uint32_t slot = pref + (uint32_t)__builtin_popcountll(dword & below);
                     size_t word_off = (size_t)(bv_nm.nan_words_u64 - bv_nm.base_ptr) + (size_t)slot * 8u;
-                    uint64_t nm_orig = 0ULL;
-                    memcpy(&nm_orig, mal_nm + word_off, 8u);
+                    uint64_t nm_orig = scar_ld_u64(mal_nm + word_off);
                     uint64_t nm_ov = nm_orig | (1ULL << 10); /* overlaps zmask col 10! */
-                    memcpy(mal_nm + word_off, &nm_ov, 8u);
-                    re_sign_v6_blob(mal_nm, len_nm);
+                    scar_st_u64(mal_nm + word_off, nm_ov);
+                    scar_test_reseal_v6_crcs(mal_nm, len_nm);
                     CHECK(scar_block_view_v6_bind(mal_nm, len_nm, 1, &bv_bad) != 0,
                           "T17(xiv) Law-1 rejected overlapping nanmask & zmask bit");
 
                     /* Forgery 4: degenerate nm == 0ULL word in nan_words_u64 */
                     memcpy(mal_nm, raw_nm, len_nm);
-                    uint64_t nm_zero = 0ULL;
-                    memcpy(mal_nm + word_off, &nm_zero, 8u);
-                    re_sign_v6_blob(mal_nm, len_nm);
+                    scar_st_u64(mal_nm + word_off, 0ULL);
+                    scar_test_reseal_v6_crcs(mal_nm, len_nm);
                     CHECK(scar_block_view_v6_bind(mal_nm, len_nm, 1, &bv_bad) != 0,
                           "T17(xiv) Law-1 rejected degenerate zero word in POPCNT_NANMASK");
                 }
@@ -4748,18 +4715,15 @@ static int test_t17_m72_hardening(void) {
                     uint32_t blk_tail = 0u * bv_nm.blocks_per_row + 2u;
                     uint32_t nw = blk_tail >> 6;
                     uint32_t nb = blk_tail & 63u;
-                    uint64_t dword = 0ULL;
-                    memcpy(&dword, bv_nm.nan_dir_u64 + (size_t)nw * 8u, 8u);
-                    uint32_t pref = 0u;
-                    memcpy(&pref, bv_nm.nan_prefix_u32 + (size_t)nw * 4u, 4u);
+                    uint64_t dword = scar_ld_u64(bv_nm.nan_dir_u64 + (size_t)nw * 8u);
+                    uint32_t pref = scar_ld_u32(bv_nm.nan_prefix_u32 + (size_t)nw * 4u);
                     uint64_t below = (nb == 0u) ? 0ULL : ((1ULL << nb) - 1ULL);
                     uint32_t slot = pref + (uint32_t)__builtin_popcountll(dword & below);
                     size_t word_off = (size_t)(bv_nm.nan_words_u64 - bv_nm.base_ptr) + (size_t)slot * 8u;
-                    uint64_t nm_pad = 0ULL;
-                    memcpy(&nm_pad, mal_nm + word_off, 8u);
+                    uint64_t nm_pad = scar_ld_u64(mal_nm + word_off);
                     nm_pad |= (1ULL << 5); /* j=5 >= valid=2! */
-                    memcpy(mal_nm + word_off, &nm_pad, 8u);
-                    re_sign_v6_blob(mal_nm, len_nm);
+                    scar_st_u64(mal_nm + word_off, nm_pad);
+                    scar_test_reseal_v6_crcs(mal_nm, len_nm);
                     CHECK(scar_block_view_v6_bind(mal_nm, len_nm, 1, &bv_bad) != 0,
                           "T17(xiv) Law-1 rejected trailing padding lane bit in POPCNT_NANMASK");
                 }
@@ -4825,7 +4789,7 @@ static int test_t17_m72_hardening(void) {
             memcpy(&h_fin, b_fin, sizeof(h_fin));
             h_fin.masks_offset = 128u; /* != zoff (0u) */
             memcpy(b_fin, &h_fin, sizeof(h_fin));
-            re_sign_v6_blob(b_fin, l_fin);
+            scar_test_reseal_v6_crcs(b_fin, l_fin);
             CHECK(scar_block_view_v6_bind(b_fin, l_fin, 1, &bv_fin_bad) != 0,
                   "T17(xiv) Law-1 rejected forged hdr.masks_offset != zoff when POPCNT_NANMASK == 0");
 
@@ -4834,7 +4798,7 @@ static int test_t17_m72_hardening(void) {
             memcpy(&h_fin, b_fin, sizeof(h_fin));
             h_fin.flags |= SCAR_V6_FLAG_NEG_ZERO_MASK;
             memcpy(b_fin, &h_fin, sizeof(h_fin));
-            re_sign_v6_blob(b_fin, l_fin);
+            scar_test_reseal_v6_crcs(b_fin, l_fin);
             CHECK(scar_block_view_v6_bind(b_fin, l_fin, 1, &bv_fin_bad) != 0,
                   "T17(xiv) Law-1 rejected forged SCAR_V6_FLAG_NEG_ZERO_MASK on SC2DSCAR v2 hdr.flags");
 
@@ -4843,7 +4807,7 @@ static int test_t17_m72_hardening(void) {
             memcpy(&h_fin, b_fin, sizeof(h_fin));
             h_fin.flags &= ~SCAR_V6_FLAG_HAS_EXP2E;
             memcpy(b_fin, &h_fin, sizeof(h_fin));
-            re_sign_v6_blob(b_fin, l_fin);
+            scar_test_reseal_v6_crcs(b_fin, l_fin);
             CHECK(scar_block_view_v6_bind(b_fin, l_fin, 1, &bv_fin_bad) != 0,
                   "T17(xiv) Law-1 rejected cleared SCAR_V6_FLAG_HAS_EXP2E on SC2DSCAR v2");
 
@@ -4855,7 +4819,7 @@ static int test_t17_m72_hardening(void) {
             CHECK(h2_fin.scar_rank == 0u, "T17(xiv) rank-0 blob has scar_rank == 0");
             h2_fin.ta_offset = 128u;
             memcpy(b_fin + 64u, &h2_fin, sizeof(h2_fin));
-            re_sign_v6_blob(b_fin, l_fin);
+            scar_test_reseal_v6_crcs(b_fin, l_fin);
             CHECK(scar_block_view_v6_bind(b_fin, l_fin, 1, &bv_fin_bad) != 0,
                   "T17(xiv) Law-1 rejected forged nonzero ta_offset when scar_rank == 0");
             free(b_fin);
@@ -4997,7 +4961,94 @@ static int test_t17_m72_hardening(void) {
         free(src_nm); free(rec_nm); free(rec_v6);
     }
 
-    printf("[PASS] T17: M7-2/v7.0.1 Hardening (CHG-01 46/300-dec Ruiz, ADV-02/V701-ADV-01..02/R2-ADV-01..02/R2-MATH-02, CHG-02/05 FTZ-immune, CHG-03 buf+1, TRAP-02 SZR6 v1<->v2, CH-6b/6c Law-1, POPCNT_NANMASK, Oblique Metal)\n");
+    /* (xv) Wave DRY-1..4 P0 Scientific Regressions:
+     *   - ObliqueProj eff_rank==0 NaN sanitization & Gauss-Jordan NaN pivot fail-closed rejection
+     *   - Bilateral 2^E combined-exponent unscale (col +110, row -110 -> finite) + bitwise -0.0f */
+    {
+        const float qnan_f = scar_bits_to_f32(0x7FC00001u);
+        const float pinf_f = scar_bits_to_f32(0x7F800000u);
+        const float neg0_f = scar_bits_to_f32(0x80000000u);
+
+        /* 1. ObliqueProj eff_rank == 0 must sanitize NaN/Inf on apply (0 NaN leakage) */
+        const uint32_t Dp = 16u, Tp = 8u;
+        float cal_zero[16 * 8];
+        memset(cal_zero, 0, sizeof(cal_zero));
+        ScarObliqueProjector proj0;
+        memset(&proj0, 0, sizeof(proj0));
+        CHECK(scar_oblique_projector_fit_2e_f32(cal_zero, Dp, Tp, NULL, 0u, 2u,
+                                                SCAR_PROJ_MODE_ORTHOGONAL_GOLDEN, 1e-6f, 0.25f, &proj0) == 0 &&
+              proj0.eff_rank == 0u,
+              "T17(xv) zero-cal oblique projector fit eff_rank==0");
+        float x_dirty[16 * 8], y_clean[16 * 8];
+        for (size_t i = 0u; i < Dp * Tp; ++i) {
+            x_dirty[i] = (i % 4u == 0u) ? qnan_f : ((i % 4u == 1u) ? pinf_f : ((i % 4u == 2u) ? neg0_f : (float)(i + 1u)));
+        }
+        CHECK(scar_oblique_projector_apply_2e_f32(&proj0, x_dirty, Tp, y_clean) == 0 &&
+              scar_test_all_finite_f32(y_clean, (size_t)Dp * Tp),
+              "T17(xv) ObliqueProj eff_rank==0 leaked NaN/Inf on apply");
+        scar_oblique_projector_free(&proj0);
+
+        /* 2. Gauss-Jordan NaN signal basis must fail-closed or remain 100% finite (never propagate NaN) */
+        float cal_nz[16 * 8], u_nan[16 * 2];
+        for (uint32_t d = 0u; d < Dp; ++d) {
+            for (uint32_t t = 0u; t < Tp; ++t) cal_nz[d * Tp + t] = sinf(0.3f * (float)(d + 1u) * (float)(t + 1u));
+            u_nan[d * 2u + 0u] = (d == 0u) ? qnan_f : cosf(0.2f * (float)d);
+            u_nan[d * 2u + 1u] = sinf(0.2f * (float)d);
+        }
+        ScarObliqueProjector proj_nan;
+        memset(&proj_nan, 0, sizeof(proj_nan));
+        int rc_nan_fit = scar_oblique_projector_fit_2e_f32(
+            cal_nz, Dp, Tp, u_nan, 2u, 2u, SCAR_PROJ_MODE_OBLIQUE_SIGNAL_FREE, 1e-6f, 0.25f, &proj_nan
+        );
+        if (rc_nan_fit == 0) {
+            CHECK(scar_oblique_projector_apply_2e_f32(&proj_nan, cal_nz, Tp, y_clean) == 0 &&
+                  scar_test_all_finite_f32(y_clean, (size_t)Dp * Tp),
+                  "T17(xv) ObliqueProj with NaN u_sig produced non-finite output");
+            scar_oblique_projector_free(&proj_nan);
+        }
+
+        /* 3. Bilateral 2^E extreme exponent split + exact -0.0f preservation in SC2DSCAR v2 & v3 */
+        const uint32_t Rb = 32u, Cb = 64u;
+        const size_t Nb = (size_t)Rb * Cb;
+        float* mat_b = (float*)calloc(Nb, sizeof(float));
+        float* rec_v2 = (float*)calloc(Nb, sizeof(float));
+        float* rec_v3 = (float*)calloc(Nb, sizeof(float));
+        CHECK(mat_b && rec_v2 && rec_v3, "T17(xv) alloc bilateral");
+        for (uint32_t r = 0u; r < Rb; ++r) {
+            double r_sc = (r < 16u) ? ldexp(1.0, 90) : ldexp(1.0, -90);
+            for (uint32_t c = 0u; c < Cb; ++c) {
+                if (r == 5u && c == 7u) {
+                    mat_b[(size_t)r * Cb + c] = neg0_f;
+                } else {
+                    double c_sc = (c < 4u) ? ldexp(1.0, 20) : ldexp(1.0, -20);
+                    double w = 1.0 + 0.25 * cos(0.1 * (double)(r + c));
+                    mat_b[(size_t)r * Cb + c] = (float)(r_sc * c_sc * w);
+                }
+            }
+        }
+        ScarSci2DConfig c_b;
+        scar_sci2d_default_config(&c_b, SCAR_SCI2D_CODEC_GOSSET_E8);
+        c_b.max_scar_rank = 4u;
+        c_b.max_rel_err   = 0.02f;
+        size_t cap_b2 = scar_sci2d_max_encoded_bytes(Rb, Cb, &c_b);
+        uint8_t* b_v2 = (uint8_t*)malloc(cap_b2);
+        size_t cap_b3 = scar_v6_max_encoded_2d_bytes(Rb, Cb, 4u);
+        uint8_t* b_v3 = (uint8_t*)malloc(cap_b3);
+        CHECK(b_v2 && b_v3, "T17(xv) alloc blobs");
+        size_t len_b2 = scar_sci2d_encode_to_buf(mat_b, Rb, Cb, &c_b, NULL, b_v2, cap_b2);
+        size_t len_b3 = scar_v6_encode_2d_f32_to_buf(mat_b, Rb, Cb, 1, 4u, 0.02f, b_v3, cap_b3);
+        CHECK(len_b2 > 0u && scar_sci2d_decode_from_buf(b_v2, len_b2, NULL, rec_v2, Nb, NULL, NULL) == Nb &&
+              scar_test_all_finite_f32(rec_v2, Nb) &&
+              scar_f32_to_bits(rec_v2[5u * Cb + 7u]) == 0x80000000u,
+              "T17(xv) SC2DSCAR v2 extreme bilateral 2^E + -0.0f preservation failed");
+        CHECK(len_b3 > 0u && scar_v6_decode_f32_from_buf(b_v3, len_b3, rec_v3, Nb) == Nb &&
+              scar_test_all_finite_f32(rec_v3, Nb) &&
+              scar_f32_to_bits(rec_v3[5u * Cb + 7u]) == 0x80000000u,
+              "T17(xv) SC2DSCAR v3 extreme bilateral 2^E + -0.0f preservation failed");
+        free(mat_b); free(rec_v2); free(rec_v3); free(b_v2); free(b_v3);
+    }
+
+    printf("[PASS] T17: M7-2/v7.0.1 Hardening (CHG-01 46/300-dec Ruiz, ADV-02/V701-ADV-01..02/R2-ADV-01..02/R2-MATH-02, CHG-02/05 FTZ-immune, CHG-03 buf+1, TRAP-02 SZR6 v1<->v2, CH-6b/6c Law-1, POPCNT_NANMASK, Oblique Metal, DRY-P0)\n");
     return 0;
 }
 

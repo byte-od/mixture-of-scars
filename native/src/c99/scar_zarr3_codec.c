@@ -14,11 +14,10 @@
 #include <stdlib.h>
 #include <string.h>
 
-#define SCAR_ZFLAG_AUTH_V64  1u
-#define SCAR_ZFLAG_RAW_CHUNK 2u
+/* Canonical SZR6 v1 flag bits imported from scar_codec_internal.h (SCAR_SZR6_V1_FLAG_{AUTH,RAW}) */
 
 /*
- * SZR6 1D <f4 binary prefix layout (exact 32 bytes, matching legacy/packages/scar_codec/zarr_codec.py):
+ * SZR6 1D <f4 binary prefix layout (exact 32 bytes):
  *   [0..3]   magic "SZR6"
  *   [4..11]  dtype "<f4\0\0\0\0\0"
  *   [12..15] uint32_t ndim = 1
@@ -30,10 +29,9 @@ static void scar_szr6_pack_prefix(uint8_t prefix28[28], uint64_t numel, uint32_t
     memset(prefix28, 0, 28u);
     memcpy(prefix28 + 0, "SZR6", 4u);
     memcpy(prefix28 + 4, "<f4", 3u);
-    uint32_t ndim = 1u;
-    memcpy(prefix28 + 12, &ndim, sizeof(uint32_t));
-    memcpy(prefix28 + 16, &numel, sizeof(uint64_t));
-    memcpy(prefix28 + 24, &zflags, sizeof(uint32_t));
+    scar_st_u32(prefix28 + 12u, 1u);
+    scar_st_u64(prefix28 + 16u, numel);
+    scar_st_u32(prefix28 + 24u, zflags);
 }
 
 size_t scar_zarr3_encode_f32(
@@ -89,7 +87,7 @@ size_t scar_zarr3_encode_f32(
         memcpy(dst + 32u, src, raw_bytes);
     }
 
-    uint32_t zflags = SCAR_ZFLAG_AUTH_V64 | (use_raw ? SCAR_ZFLAG_RAW_CHUNK : 0u);
+    uint32_t zflags = SCAR_SZR6_V1_FLAG_AUTH | (use_raw ? SCAR_SZR6_V1_FLAG_RAW : 0u);
     uint8_t prefix28[28];
     scar_szr6_pack_prefix(prefix28, (uint64_t)numel, zflags);
 
@@ -97,7 +95,7 @@ size_t scar_zarr3_encode_f32(
     uint32_t wrap_crc = scar_crc32_compute(dst + 32u, body_len, crc_meta);
 
     memcpy(dst, prefix28, 28u);
-    memcpy(dst + 28u, &wrap_crc, sizeof(uint32_t));
+    scar_st_u32(dst + 28u, wrap_crc);
     return 32u + body_len;
 }
 
@@ -105,11 +103,10 @@ static void scar_szr6_pack_prefix_2d(uint8_t prefix36[36], uint64_t rows, uint64
     memset(prefix36, 0, 36u);
     memcpy(prefix36 + 0,  "SZR6", 4u);
     memcpy(prefix36 + 4,  "<f4",  3u);
-    uint32_t ndim = 2u;
-    memcpy(prefix36 + 12, &ndim,   sizeof(uint32_t));
-    memcpy(prefix36 + 16, &rows,   sizeof(uint64_t));
-    memcpy(prefix36 + 24, &cols,   sizeof(uint64_t));
-    memcpy(prefix36 + 32, &zflags, sizeof(uint32_t));
+    scar_st_u32(prefix36 + 12u, 2u);
+    scar_st_u64(prefix36 + 16u, rows);
+    scar_st_u64(prefix36 + 24u, cols);
+    scar_st_u32(prefix36 + 32u, zflags);
 }
 
 size_t scar_zarr3_encode_2d_f32_with_arena(
@@ -171,7 +168,7 @@ size_t scar_zarr3_encode_2d_f32_with_arena(
         memcpy(dst + 40u, src, raw_bytes);
     }
 
-    uint32_t zflags = SCAR_ZFLAG_AUTH_V64 | (use_raw ? SCAR_ZFLAG_RAW_CHUNK : 0u);
+    uint32_t zflags = SCAR_SZR6_V1_FLAG_AUTH | (use_raw ? SCAR_SZR6_V1_FLAG_RAW : 0u);
     uint8_t prefix36[36];
     scar_szr6_pack_prefix_2d(prefix36, (uint64_t)rows, (uint64_t)cols, zflags);
 
@@ -179,7 +176,7 @@ size_t scar_zarr3_encode_2d_f32_with_arena(
     uint32_t wrap_crc = scar_crc32_compute(dst + 40u, body_len, crc_meta);
 
     memcpy(dst, prefix36, 36u);
-    memcpy(dst + 36u, &wrap_crc, sizeof(uint32_t));
+    scar_st_u32(dst + 36u, wrap_crc);
     return 40u + body_len;
 }
 
@@ -204,15 +201,11 @@ size_t scar_zarr3_decode_f32_v1_internal(
     float* dst,
     size_t dst_numel_cap
 ) {
-    if (src == NULL || src_len <= 32u) {
-        return 0;
-    }
-    if (memcmp(src, "SZR6", 4u) != 0 || memcmp(src + 4u, "<f4\0\0\0\0\0", 8u) != 0) {
+    if (src == NULL || src_len <= 32u || scar_szr6_inspect_version(src, src_len) != 1) {
         return 0;
     }
 
-    uint32_t ndim = 0u;
-    memcpy(&ndim, src + 12u, sizeof(uint32_t));
+    uint32_t ndim = scar_ld_u32(src + 12u);
     if (ndim == 0u || ndim > 8u) {
         return 0;
     }
@@ -224,8 +217,7 @@ size_t scar_zarr3_decode_f32_v1_internal(
     uint64_t total_numel = 1ULL;
     uint64_t dim0 = 0ULL, dim1 = 0ULL;
     for (uint32_t d = 0; d < ndim; ++d) {
-        uint64_t dim_d = 0ULL;
-        memcpy(&dim_d, src + 16u + (size_t)d * sizeof(uint64_t), sizeof(uint64_t));
+        uint64_t dim_d = scar_ld_u64(src + 16u + (size_t)d * sizeof(uint64_t));
         if (dim_d == 0ULL || dim_d > (1ULL << 34) / total_numel) {
             return 0;
         }
@@ -237,12 +229,10 @@ size_t scar_zarr3_decode_f32_v1_internal(
         return 0;
     }
 
-    uint32_t zflags = 0u;
-    uint32_t stored_crc = 0u;
-    memcpy(&zflags, src + 16u + (size_t)ndim * sizeof(uint64_t), sizeof(uint32_t));
-    memcpy(&stored_crc, src + meta_len, sizeof(uint32_t));
-    if ((zflags & ~(SCAR_ZFLAG_AUTH_V64 | SCAR_ZFLAG_RAW_CHUNK)) != 0u ||
-        (zflags & SCAR_ZFLAG_AUTH_V64) == 0u) {
+    uint32_t zflags = scar_ld_u32(src + 16u + (size_t)ndim * sizeof(uint64_t));
+    uint32_t stored_crc = scar_ld_u32(src + meta_len);
+    if ((zflags & ~(SCAR_SZR6_V1_FLAG_AUTH | SCAR_SZR6_V1_FLAG_RAW)) != 0u ||
+        (zflags & SCAR_SZR6_V1_FLAG_AUTH) == 0u) {
         return 0;
     }
 
@@ -254,7 +244,7 @@ size_t scar_zarr3_decode_f32_v1_internal(
         return 0;
     }
 
-    if ((zflags & SCAR_ZFLAG_RAW_CHUNK) != 0u) {
+    if ((zflags & SCAR_SZR6_V1_FLAG_RAW) != 0u) {
         size_t req_raw = (size_t)total_numel * sizeof(float);
         if (body_len != req_raw) {
             return 0;
@@ -300,15 +290,12 @@ size_t scar_zarr3_decode_f32(
     float* dst,
     size_t dst_numel_cap
 ) {
-    if (src == NULL || src_len <= 32u || memcmp(src, "SZR6", 4u) != 0) {
-        return 0;
+    int ver = scar_szr6_inspect_version(src, src_len);
+    if (ver == 2) {
+        return scar_zarr3_nd_decode_f32_contiguous_internal(src, src_len, NULL, dst, dst_numel_cap);
     }
-    if (src_len >= 64u && memcmp(src + 4u, "<f4\0\0\0\0\0", 8u) != 0) {
-        uint16_t ver_v2 = 0u;
-        memcpy(&ver_v2, src + 4u, sizeof(ver_v2));
-        if (ver_v2 == 2u) {
-            return scar_zarr3_nd_decode_f32_contiguous_internal(src, src_len, NULL, dst, dst_numel_cap);
-        }
+    if (ver == 1) {
+        return scar_zarr3_decode_f32_v1_internal(src, src_len, dst, dst_numel_cap);
     }
-    return scar_zarr3_decode_f32_v1_internal(src, src_len, dst, dst_numel_cap);
+    return 0;
 }

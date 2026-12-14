@@ -53,6 +53,124 @@ extern "C" {
 #ifndef SCAR_MAX_MACRO_CYCLES
 #define SCAR_MAX_MACRO_CYCLES       2038u
 #endif
+#ifndef SCAR_MAX_MOS_EXPERTS
+#define SCAR_MAX_MOS_EXPERTS        65535u
+#endif
+#ifndef SCAR_MAX_DIM_ALIGN64
+#define SCAR_MAX_DIM_ALIGN64        65472u
+#endif
+
+/* Canonical UVV Sub-Voronoi Vernier & Symmetric INT8 Momentum Bounds (shared by C99 Lean & CUDA Titan) */
+#define SCAR_UVV_Q4_LO              (-8)
+#define SCAR_UVV_Q4_HI              7
+#define SCAR_UVV_Q8_LO              (-128)
+#define SCAR_UVV_Q8_HI_HOMOTHETIC   112 /* 16 * SCAR_UVV_Q4_HI (0-ULP homothetic nested crystal) */
+#define SCAR_UVV_Q8_HI_FULL         127 /* Full int8_t upper bound for crystal-reassigned fold/gear & momentum */
+
+/* Canonical model dimension alignment & operator width helpers (single source across C99/Metal/CUDA) */
+SCAR_HD uint32_t scar_model_align64_dim(uint32_t d) {
+    if (d >= SCAR_MAX_DIM_ALIGN64) return SCAR_MAX_DIM_ALIGN64;
+    uint32_t a = (d + 63u) & ~63u;
+    if (a < 64u) a = 64u;
+    return a;
+}
+
+SCAR_HD uint32_t scar_model_qkv_rows(uint32_t dk, uint32_t db, uint32_t G) {
+    return (2u * dk + db + G + 63u) & ~63u;
+}
+
+SCAR_HD uint32_t scar_model_flow_cond_cols(uint32_t d_partner, uint32_t db) {
+    return (d_partner + db + 4u + 63u) & ~63u;
+}
+
+/* Single-source Law-10 checkpoint cadence: always >= 10 steps (Zero-Sync friendly) */
+SCAR_HD uint32_t scar_default_ckpt_every(uint32_t total_steps) {
+    return (total_steps >= 100u) ? (total_steps / 10u) : 10u;
+}
+
+/* Canonical operator tau_base / gamma_scar / MoS seeding & update constants */
+#define SCAR_TAU_UPDATE_LO_CUDA          (-4.0f)
+#define SCAR_TAU_UPDATE_HI_CUDA          4.0f
+#define SCAR_TAU_SHELL_ABS_MAX           16.0f
+#define SCAR_TAU_SADDLE_PROBE_EPS        0.05f
+#define SCAR_TAU_ZERO_DEADZONE           1e-4f
+#define SCAR_GAMMA_UPDATE_ABS_MAX        2.5f
+#define SCAR_INIT_TAU_BUS_QKV            0.85f
+#define SCAR_INIT_TAU_TRI_COMPASS        0.55f
+#define SCAR_INIT_TAU_POINT3D_VEL        0.45f
+#define SCAR_INIT_TAU_FLOW               0.50f
+#define SCAR_INIT_TAU_FLOW_COLLINEAR     0.12f
+#define SCAR_INIT_TAU_MIX                0.40f
+#define SCAR_MOS_SEED_T0_KAPPA           0.12f
+#define SCAR_MOS_SEED_T0_GAMMA           0.25f
+#define SCAR_MOS_EXPAND_DORMANT_KAPPA    1.01f
+#define SCAR_MOS_EXPAND_ACTIVE_KAPPA     0.15f
+#define SCAR_MOS_EXPAND_FALLBACK_GAMMA   0.15f
+#define SCAR_MOS_WAKE_GAMMA_THRESH       1e-3f
+#define SCAR_MOS_WAKE_TARGET_KAPPA       0.15f
+#define SCAR_MOS_KG_KAPPA_UPD_LO         (-0.10f)
+#define SCAR_MOS_KG_KAPPA_UPD_HI         0.85f
+#define SCAR_MOS_KG_GAMMA_UPD_LO         0.02f
+#define SCAR_MOS_KG_GAMMA_UPD_HI         2.50f
+#define SCAR_MOS_KG_GRAD_CLAMP           2.0f
+#define SCAR_MOS_KG_KAPPA_LR_MULT        0.15f
+#define SCAR_MOS_KG_GAMMA_LR_MULT        0.25f
+
+/* Single-source HEAD_SCALARS[0..15] seed, update bounds & execution threshold validation */
+SCAR_HD void scar_head_scalar_default_v9(int is_lean, float out_hs[SCAR_HS_COUNT]) {
+    for (uint32_t i = 0u; i < SCAR_HS_COUNT; ++i) {
+        out_hs[i] = scar_core_default_head_scalar_f32(i, is_lean);
+    }
+}
+
+SCAR_HD void scar_head_scalar_update_bounds(uint32_t idx, float* out_lo, float* out_hi, float* out_lr_mult) {
+    float lo = 0.0f, hi = 2.0f, lm = 0.25f;
+    if (idx <= SCAR_HS_MIX_BUS) {
+        lo = 0.05f; hi = 2.50f; lm = 0.25f;
+    } else if (idx == SCAR_HS_HEAD_TEMP || idx == SCAR_HS_REFLEX_TEMP) {
+        lo = 0.25f; hi = 12.0f; lm = 0.25f;
+    } else if (idx == SCAR_HS_CAP_GAIN) {
+        lo = 0.00f; hi = SCAR_CAP_GAIN_MAX_F32; lm = 0.25f;
+    } else if (idx >= SCAR_HS_NGRAM_BASE && idx < SCAR_HS_TIER_WY) {
+        lo = 0.01f; hi = 2.00f; lm = 0.25f;
+    } else if (idx == SCAR_HS_TIER_WY) {
+        lo = 0.05f; hi = 1.50f; lm = 0.25f;
+    } else {
+        lo = 0.00f; hi = 1.50f; lm = 0.25f;
+    }
+    if (out_lo) *out_lo = lo;
+    if (out_hi) *out_hi = hi;
+    if (out_lr_mult) *out_lr_mult = lm;
+}
+
+SCAR_HD int scar_validate_and_clamp_exec_thresholds(
+    float* f2_theta,
+    float* s1_theta,
+    float* s2_theta,
+    float* vacuum_kappa
+) {
+    if (f2_theta) {
+        if (!scar_isfinite_f32(*f2_theta)) return -1;
+        if (*f2_theta < 0.0f) *f2_theta = 0.0f;
+        if (*f2_theta > 1.0f) *f2_theta = 1.0f;
+    }
+    if (s1_theta) {
+        if (!scar_isfinite_f32(*s1_theta)) return -1;
+        if (*s1_theta < 0.0f) *s1_theta = 0.0f;
+        if (*s1_theta > 2.0f) *s1_theta = 2.0f;
+    }
+    if (s2_theta) {
+        if (!scar_isfinite_f32(*s2_theta)) return -1;
+        if (*s2_theta < 0.0f) *s2_theta = 0.0f;
+        if (*s2_theta > 2.0f) *s2_theta = 2.0f;
+    }
+    if (vacuum_kappa) {
+        if (!scar_isfinite_f32(*vacuum_kappa)) return -1;
+        if (*vacuum_kappa < -2.0f) *vacuum_kappa = -2.0f;
+        if (*vacuum_kappa >  2.0f) *vacuum_kappa =  2.0f;
+    }
+    return 0;
+}
 #define SCAR_CYCLE_BASE(m)          (300u + (uint32_t)(m) * 32u)
 #define SCAR_LID_FLOW_F_E8(m)       (SCAR_CYCLE_BASE(m) + 0u)   /* [2*d_form*r_b, pad64(d_world+d_bus+4)] */
 #define SCAR_LID_FLOW_F_TA(m)       (SCAR_CYCLE_BASE(m) + 1u)
@@ -108,24 +226,17 @@ SCAR_HD float scar_unpack_ternary_elem(const uint8_t* packed, size_t elem_idx) {
  * ============================================================================ */
 
 SCAR_HD void scar_encode_tau4(float tau_val, float out4[4]) {
-    const float pi = 3.14159265358979323846f;
-    const float phi = 1.61803398874989484820f;
-    out4[0] = cosf(pi * tau_val);
-    out4[1] = sinf(pi * tau_val);
-    out4[2] = cosf(pi * phi * tau_val);
-    out4[3] = sinf(pi * phi * tau_val);
+    scar_core_encode_tau4(tau_val, out4);
 }
 
 /* Canonical 16-channel cyclic subspace-to-bus channel map (preserves lossless isometric width expansion!) */
 SCAR_HD uint32_t scar_wy_bus_channel(uint32_t db, uint32_t G, uint32_t d_sub, uint32_t g, uint32_t s) {
-    return (G > 0u && (db % (16u * G)) == 0u)
-        ? (((s >> 4) * (16u * G)) + g * 16u + (s & 15u))
-        : (g * d_sub + s);
+    return scar_core_wy_bus_channel(db, G, d_sub, g, s);
 }
 
 /* Exact bijection inverse of scar_wy_bus_channel: maps bus channel b_ch -> physical w_fast row gs = g * d_sub + s */
 SCAR_HD uint32_t scar_wy_subspace_row_from_channel(uint32_t db, uint32_t G, uint32_t d_sub, uint32_t b_ch) {
-    if (G > 0u && (db % (16u * G)) == 0u) {
+    if (G > 0u && G <= (db >> 4u) && (db % (16u * G)) == 0u) {
         uint32_t tile16g = 16u * G;
         uint32_t blk = b_ch / tile16g;
         uint32_t rem = b_ch - blk * tile16g;
@@ -136,8 +247,12 @@ SCAR_HD uint32_t scar_wy_subspace_row_from_channel(uint32_t db, uint32_t G, uint
 
 /* Canonical harmonic inverse frequency for optional planar SO(2) proper-time phase (D1: OFF by default) */
 SCAR_HD float scar_proper_time_inv_freq(uint32_t k, uint32_t d_form) {
-    float df = (d_form >= 2u) ? (float)d_form : 2.0f;
-    return powf(1000.0f, (-2.0f * (float)k) / df);
+    return scar_core_proper_time_inv_freq_f32(k, d_form);
+}
+
+/* Single-source canonical default associative key dimension from d_model (64-aligned). */
+SCAR_HD uint32_t scar_model_default_d_key(uint32_t d_model) {
+    return (d_model >= 256u) ? ((d_model >> 1) & ~63u) : d_model;
 }
 
 /* Pack/unpack (ring_len, biorth_slots) in SCAR_LID_HEAD_SCALARS descriptor.rank.

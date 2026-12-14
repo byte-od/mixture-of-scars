@@ -120,30 +120,37 @@ static inline id<MTLLibrary> scar_metal_load_library_common(
         return nil;
     }
 
-    /* Resolve #include "scar_math_2e_core.inc" in-memory for runtime MSL JIT (newLibraryWithSource) */
-    NSRange inc_range = [msl_source rangeOfString:@"#include \"scar_math_2e_core.inc\""];
-    if (inc_range.location != NSNotFound) {
+    /* Resolve #include "*.inc" in-memory for runtime MSL JIT (newLibraryWithSource) */
+    NSArray<NSString*>* inc_files = @[ @"scar_gpu_abi_structs.inc", @"scar_math_2e_core.inc" ];
+    for (NSString* inc_name in inc_files) {
+        NSString* directive = [NSString stringWithFormat:@"#include \"%@\"", inc_name];
+        NSRange inc_range = [msl_source rangeOfString:directive];
+        if (inc_range.location == NSNotFound) continue;
+
         NSMutableArray<NSString*>* inc_paths = [NSMutableArray array];
         if (loaded_shader_path != nil) {
             NSString* sh_dir = [loaded_shader_path stringByDeletingLastPathComponent];
             if (sh_dir != nil && [sh_dir length] > 0) {
-                [inc_paths addObject:[sh_dir stringByAppendingPathComponent:@"../../include/scar_math_2e_core.inc"]];
-                [inc_paths addObject:[sh_dir stringByAppendingPathComponent:@"scar_math_2e_core.inc"]];
+                [inc_paths addObject:[sh_dir stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"../../include/%@", inc_name]]];
+                [inc_paths addObject:[sh_dir stringByAppendingPathComponent:inc_name]];
             }
         }
         if (dylib_dir != nil) {
-            [inc_paths addObject:[dylib_dir stringByAppendingPathComponent:@"../include/scar_math_2e_core.inc"]];
-            [inc_paths addObject:[dylib_dir stringByAppendingPathComponent:@"scar_math_2e_core.inc"]];
+            [inc_paths addObject:[dylib_dir stringByAppendingPathComponent:
+                [NSString stringWithFormat:@"../include/%@", inc_name]]];
+            [inc_paths addObject:[dylib_dir stringByAppendingPathComponent:inc_name]];
         }
         {
             NSString* file_macro = [NSString stringWithUTF8String:__FILE__];
             NSString* src_dir = [file_macro stringByDeletingLastPathComponent];
             if (src_dir != nil && [src_dir length] > 0) {
-                [inc_paths addObject:[src_dir stringByAppendingPathComponent:@"../../include/scar_math_2e_core.inc"]];
+                [inc_paths addObject:[src_dir stringByAppendingPathComponent:
+                    [NSString stringWithFormat:@"../../include/%@", inc_name]]];
             }
         }
-        [inc_paths addObject:@"include/scar_math_2e_core.inc"];
-        [inc_paths addObject:@"native/include/scar_math_2e_core.inc"];
+        [inc_paths addObject:[NSString stringWithFormat:@"include/%@", inc_name]];
+        [inc_paths addObject:[NSString stringWithFormat:@"native/include/%@", inc_name]];
 
         NSString* inc_source = nil;
         for (NSString* ip in inc_paths) {
@@ -155,7 +162,8 @@ static inline id<MTLLibrary> scar_metal_load_library_common(
             }
         }
         if (inc_source == nil || [inc_source length] == 0) {
-            fprintf(stderr, "[%s] Could not locate include/scar_math_2e_core.inc for runtime MSL JIT\n", tag);
+            fprintf(stderr, "[%s] Could not locate include/%s for runtime MSL JIT\n",
+                    tag, [inc_name UTF8String]);
             return nil;
         }
         msl_source = [msl_source stringByReplacingCharactersInRange:inc_range withString:inc_source];

@@ -57,21 +57,65 @@ SCAR_HD float scar_bits_to_f32(uint32_t u) {
 
 #define SCAR_M2E_FN          SCAR_HD
 #define SCAR_M2E_U32         uint32_t
+#define SCAR_M2E_U64         uint64_t
 #define SCAR_M2E_U8          uint8_t
 #define SCAR_M2E_THR_PTR(T)  T*
 #define SCAR_M2E_F32_BITS    scar_f32_to_bits
 #define SCAR_M2E_BITS_F32    scar_bits_to_f32
 #define SCAR_M2E_FLT_MAX     FLT_MAX
 #define SCAR_M2E_SQRTF(x)    sqrtf(x)
+#define SCAR_M2E_COSF(x)     cosf(x)
+#define SCAR_M2E_SINF(x)     sinf(x)
+#define SCAR_M2E_POWF(a, b)  powf((a), (b))
+#define SCAR_M2E_FLOORF(x)   floorf(x)
 #include "scar_math_2e_core.inc"
+#undef SCAR_M2E_FLOORF
+#undef SCAR_M2E_POWF
+#undef SCAR_M2E_SINF
+#undef SCAR_M2E_COSF
 #undef SCAR_M2E_SQRTF
 #undef SCAR_M2E_FLT_MAX
 #undef SCAR_M2E_BITS_F32
 #undef SCAR_M2E_F32_BITS
 #undef SCAR_M2E_THR_PTR
 #undef SCAR_M2E_U8
+#undef SCAR_M2E_U64
 #undef SCAR_M2E_U32
 #undef SCAR_M2E_FN
+
+/* Canonical single-source FP64 constants (C99/C++20/CUDA — zero mutable VRAM globals) */
+#define SCAR_FLT_TRUE_MIN_F64                 1.40129846432481707e-45
+#define SCAR_UNIT_NORM_SQ_EPS_F64             1e-300
+#define SCAR_TRICOMPASS_SINGULAR_NORM_SQ_F64  1e-8
+#define SCAR_MGS2_ORTHO_FLOOR_SQ_F64          1e-12
+#define SCAR_BEHRENS_UTILDE_NORM_MAX_F64      0.45
+#define SCAR_BEHRENS_CALIB_PIVOT_MIN_F64      1e-4
+#define SCAR_BEHRENS_CALIB_INV_MAX_F64        100.0
+#define SCAR_BEHRENS_CALIB_ROW_NORM_MAX_F64   16.0
+#define SCAR_BEHRENS_CALIB_BIORTH_TOL_F64     1e-2
+#define SCAR_BEHRENS_CALIB_GRAM_RIDGE_F64     1e-6
+#define SCAR_BEHRENS_OBLIQUE_LR_SCALE_F64     0.25
+#define SCAR_GOLDEN_STIEFEL_LR_SCALE_F64      0.25
+#define SCAR_GOLDEN_CALIB_PHASE_F32           0.19634954f
+#define SCAR_PROJ_CALIB_BETA_SCALE_F32        0.15f
+#define SCAR_V1_NULLSPACE_TRACE_EPS_F64       1e-6
+#define SCAR_TSALLIS15_LO_F64                 (-2.0)
+#define SCAR_TSALLIS15_PSUM_EPS_F64           1e-24
+#define SCAR_TSALLIS15_LOSS_CAP_F64           1.0e34
+#define SCAR_BIORTH_LAMBDA_DEFAULT_F64        1e-3
+#define SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F64      1e-12
+#define SCAR_BIORTH_CHOL_DIAG_MIN_F64         1e-6
+#define SCAR_CAYLEY_SCHUR_PIV_A_F64           1e-8
+#define SCAR_CAYLEY_SCHUR_PIV_S_F64           1e-12
+#define SCAR_CAYLEY_GJ_PIV_F64                1e-15
+#define SCAR_BLOCK_CAYLEY_DET_EPS_F64         1e-15
+#define SCAR_TERNARY_THRESH_RMS_COEFF         0.68f
+#define SCAR_TERNARY_GAP_MIN_RMS_COEFF        0.15f
+#define SCAR_C1_PSI_PRIME_FLOOR               0.05f
+#define SCAR_C1_TAU_E8_SCAR                   0.50f
+#define SCAR_C1_TAU_MOS_SCAR                  0.35f
+#define SCAR_QMC_DITHER_LO                    1e-4f
+#define SCAR_QMC_DITHER_HI                    0.9999f
 
 SCAR_HD int scar_isfinite_f32(float x) {
     return scar_core_isfinite_f32(x);
@@ -104,11 +148,200 @@ SCAR_HD double scar_pow2_exact_f64(int e) {
 #endif
 }
 
+SCAR_HD uint64_t scar_f64_to_bits(double x) {
+#ifdef __CUDA_ARCH__
+    return (uint64_t)__double_as_longlong(x);
+#else
+    uint64_t u;
+    memcpy(&u, &x, sizeof(uint64_t));
+    return u;
+#endif
+}
+
+SCAR_HD int scar_isfinite_f64(double x) {
+    return (scar_f64_to_bits(x) & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
+}
+
+SCAR_HD int scar_f64_exponent(double x) {
+    uint64_t bits = scar_f64_to_bits(x) & 0x7FFFFFFFFFFFFFFFULL;
+    if (bits == 0ULL || bits >= 0x7FF0000000000000ULL) return 0;
+    int exp_field = (int)((bits >> 52) & 0x7FFULL);
+    if (exp_field == 0) {
+        double ax;
+#ifdef __CUDA_ARCH__
+        ax = __longlong_as_double((long long)bits);
+#else
+        memcpy(&ax, &bits, sizeof(double));
+#endif
+        double xn = ax * scar_pow2_exact_f64(64);
+        uint64_t nb = scar_f64_to_bits(xn) & 0x7FFFFFFFFFFFFFFFULL;
+        int ne = (int)((nb >> 52) & 0x7FFULL);
+        return (ne > 0) ? (ne - 1023 - 64) : -1075;
+    }
+    return exp_field - 1023;
+}
+
+/* Safe FP64 inverse square root guarded against NaN, +Inf, -0.0, and singular cancellation */
+SCAR_HD double scar_safe_inv_sqrt_f64(double norm_sq, double min_sq_threshold, int strict_gt) {
+    if (!scar_isfinite_f64(norm_sq)) return 0.0;
+    if (strict_gt ? !(norm_sq > min_sq_threshold) : !(norm_sq >= min_sq_threshold)) return 0.0;
+    double inv = 1.0 / sqrt(norm_sq);
+    return scar_isfinite_f64(inv) ? inv : 0.0;
+}
+
+SCAR_HD double scar_unit_inv_norm_f64(double norm_sq) {
+    return scar_safe_inv_sqrt_f64(norm_sq, SCAR_UNIT_NORM_SQ_EPS_F64, 1);
+}
+
+/* Tri-Compass singular cancellation inverse norm: 1/sqrt(norm_sq) iff norm_sq >= 1e-8 (||v|| >= 1e-4), else 0.0 */
+SCAR_HD double scar_tricompass_inv_norm_f64(double norm_sq) {
+    return scar_safe_inv_sqrt_f64(norm_sq, SCAR_TRICOMPASS_SINGULAR_NORM_SQ_F64, 0);
+}
+
+/* Cap-only inverse norm: returns 1/sqrt(norm_sq) iff norm_sq > cap_sq, else 1.0 (leaves sub-cap vectors unscaled) */
+SCAR_HD double scar_cap_inv_norm_f64(double norm_sq, double cap_sq) {
+    if (!scar_isfinite_f64(norm_sq) || !(norm_sq > cap_sq)) return 1.0;
+    double inv = 1.0 / sqrt(norm_sq);
+    return scar_isfinite_f64(inv) ? inv : 1.0;
+}
+
+SCAR_HD double scar_sat_scale_from_n2_f64(double n2) {
+    if (!scar_isfinite_f64(n2) || !(n2 > 0.0)) return 1.0;
+    double s = 1.0 / sqrt(1.0 + n2);
+    return scar_isfinite_f64(s) ? s : 0.0;
+}
+
+/* Exact Fenchel-Young Tsallis-1.5 loss from bisection tau_star & unnormalized u2/u3 sums
+ * (normalizes sum_p15 = sum_u3 / (sum_u2 * sqrt(sum_u2)) so finite bisection never drifts!). */
+SCAR_HD double scar_tsallis15_fy_from_tau_f64(
+    double tau_star,
+    double sum_u2,
+    double sum_u3,
+    double z_tgt_shifted
+) {
+    double sum_p15 = 0.0;
+    if (scar_isfinite_f64(sum_u2) && sum_u2 > SCAR_TSALLIS15_PSUM_EPS_F64 && scar_isfinite_f64(sum_u3)) {
+        double denom = sum_u2 * sqrt(sum_u2);
+        if (scar_isfinite_f64(denom) && denom > 0.0) {
+            sum_p15 = sum_u3 / denom;
+        }
+    }
+    double loss = tau_star + (2.0 / 3.0) * sum_p15 - z_tgt_shifted + (4.0 / 3.0);
+    if (!scar_isfinite_f64(loss) || loss < 0.0) return 0.0;
+    return (loss > SCAR_TSALLIS15_LOSS_CAP_F64) ? SCAR_TSALLIS15_LOSS_CAP_F64 : loss;
+}
+
+/* Single-source FP64 partial-pivoting Gauss-Jordan solver (C99 & CUDA __device__):
+ * fail-closed on invalid dims, non-finite mat/rhs inputs, < SCAR_CAYLEY_GJ_PIV_F64 pivots,
+ * or non-finite elimination outputs; returns min_piv (> 0.0 on success, 0.0 on failure). */
+SCAR_HD double scar_gauss_jordan_f64_inline(int n, int nrhs, double* mat, double* rhs) {
+    if (n <= 0 || nrhs < 0 || n > 46340 || (nrhs > 0 && nrhs > INT32_MAX / n) ||
+        mat == NULL || (nrhs > 0 && rhs == NULL)) return 0.0;
+    for (int i = 0; i < n * n; ++i) {
+        if (!scar_isfinite_f64(mat[i])) return 0.0;
+    }
+    for (int i = 0; i < n * nrhs; ++i) {
+        if (!scar_isfinite_f64(rhs[i])) return 0.0;
+    }
+    double min_piv = DBL_MAX;
+#ifdef __CUDA_ARCH__
+    #pragma unroll 1
+#endif
+    for (int col = 0; col < n; ++col) {
+        int piv = col;
+        double best = fabs(mat[col * n + col]);
+        for (int r = col + 1; r < n; ++r) {
+            double av = fabs(mat[r * n + col]);
+            if (av > best) {
+                best = av;
+                piv = r;
+            }
+        }
+        if (!scar_isfinite_f64(best) || best < SCAR_CAYLEY_GJ_PIV_F64) return 0.0;
+        if (best < min_piv) min_piv = best;
+
+        if (piv != col) {
+            for (int c = col; c < n; ++c) {
+                double t = mat[col * n + c];
+                mat[col * n + c] = mat[piv * n + c];
+                mat[piv * n + c] = t;
+            }
+            for (int c = 0; c < nrhs; ++c) {
+                double t = rhs[col * nrhs + c];
+                rhs[col * nrhs + c] = rhs[piv * nrhs + c];
+                rhs[piv * nrhs + c] = t;
+            }
+        }
+
+        double inv_d = 1.0 / mat[col * n + col];
+        if (!scar_isfinite_f64(inv_d)) return 0.0;
+        mat[col * n + col] = 1.0;
+        for (int c = col + 1; c < n; ++c) {
+            double v = mat[col * n + c] * inv_d;
+            if (!scar_isfinite_f64(v)) return 0.0;
+            mat[col * n + c] = v;
+        }
+        for (int c = 0; c < nrhs; ++c) {
+            double v = rhs[col * nrhs + c] * inv_d;
+            if (!scar_isfinite_f64(v)) return 0.0;
+            rhs[col * nrhs + c] = v;
+        }
+
+        for (int r = 0; r < n; ++r) {
+            if (r == col) continue;
+            double f = mat[r * n + col];
+            if (f == 0.0) continue;
+            mat[r * n + col] = 0.0;
+            for (int c = col + 1; c < n; ++c) {
+                double v = mat[r * n + c] - f * mat[col * n + c];
+                if (!scar_isfinite_f64(v)) return 0.0;
+                mat[r * n + c] = v;
+            }
+            for (int c = 0; c < nrhs; ++c) {
+                double v = rhs[r * nrhs + c] - f * rhs[col * nrhs + c];
+                if (!scar_isfinite_f64(v)) return 0.0;
+                rhs[r * nrhs + c] = v;
+            }
+        }
+    }
+    return min_piv;
+}
+
+/* Single-source post-butterfly bscale multiply in FP64 (avoids premature FP32 clamp before bilateral 2^E unscale!) */
+SCAR_HD double scar_apply_bscale_f64(float x_unscaled, float bscale) {
+    double xs = (double)scar_sanitize_f32(x_unscaled);
+    double bs = (double)scar_sanitize_f32(bscale);
+    return xs * bs;
+}
+
 SCAR_HD float scar_clamp_f64_to_f32(double v) {
     if (!(v == v)) return 0.0f;
     if (v >= (double)FLT_MAX)  return FLT_MAX;
     if (v <= -(double)FLT_MAX) return -FLT_MAX;
     return (float)v;
+}
+
+/* Single-source bilateral 2^E + FP16 unscale (C99 & CUDA __device__):
+ * preserves -0.0f sign bit and handles full tot_e in [-1074, +1023] via 2-step exact 2^E powers. */
+SCAR_HD float scar_unscale_bilateral_2e_f64(double eq_v, float rmq, int16_t re, float cmq, int16_t ce) {
+    double m_prod = eq_v * (double)rmq * (double)cmq;
+    if (!scar_isfinite_f64(m_prod)) return scar_clamp_f64_to_f32(m_prod);
+    if (m_prod == 0.0) {
+        return ((scar_f64_to_bits(m_prod) & 0x8000000000000000ULL) != 0ULL)
+            ? scar_bits_to_f32(SCAR_IEEE_F32_NEG_ZERO_BITS)
+            : 0.0f;
+    }
+    int tot_e = (int)re + (int)ce;
+    if (tot_e > 1023) {
+        return (m_prod < 0.0) ? -FLT_MAX : FLT_MAX;
+    }
+    if (tot_e < -1074) {
+        return (m_prod < 0.0) ? scar_bits_to_f32(SCAR_IEEE_F32_NEG_ZERO_BITS) : 0.0f;
+    }
+    int e1 = tot_e / 2;
+    int e2 = tot_e - e1;
+    double val = (m_prod * scar_pow2_exact_f64(e1)) * scar_pow2_exact_f64(e2);
+    return scar_clamp_f64_to_f32(val);
 }
 
 /*
@@ -298,8 +531,8 @@ SCAR_HD int scar_is_delimiter_byte(uint8_t b) {
  * over unscaled combined anchor cosines comb_scores[0..V-1] (canonical scar_field cap_adapt_gain). */
 SCAR_HD float scar_top8_cap_margin_f32(const float* comb_scores, uint32_t V) {
     if (comb_scores == NULL || V <= 1u) return 0.0f;
-    uint32_t k_cap = (V < 8u) ? V : 8u;
-    float top8[8];
+    uint32_t k_cap = (V < SCAR_CAP_MARGIN_TOP_K) ? V : SCAR_CAP_MARGIN_TOP_K;
+    float top8[SCAR_CAP_MARGIN_TOP_K];
     for (uint32_t j = 0u; j < k_cap; ++j) {
         top8[j] = -FLT_MAX;
     }
@@ -335,9 +568,9 @@ SCAR_HD double scar_adaptive_cap_temp_f64(
 ) {
     float ht = scar_sanitize_f32(h_temp);
     float raw_cg = scar_sanitize_f32(cap_gain_raw);
-    float cg = fminf(fmaxf(raw_cg, 0.0f), 4.0f);
+    float cg = fminf(fmaxf(raw_cg, 0.0f), SCAR_CAP_GAIN_MAX_F32);
     float m8 = fmaxf(scar_sanitize_f32(margin_8), 0.0f);
-    double denom_m = 1.0 + 6.0 * (double)m8;
+    double denom_m = 1.0 + (double)SCAR_CAP_MARGIN_SLOPE_F32 * (double)m8;
     double adapt = (double)cg / denom_m;
     double inv_1pa = 1.0 / (1.0 + adapt);
     double t_eff = (double)ht * inv_1pa;
@@ -345,7 +578,7 @@ SCAR_HD double scar_adaptive_cap_temp_f64(
         *out_inv_1pa = inv_1pa;
     }
     if (out_dteff_dcg != NULL) {
-        *out_dteff_dcg = (raw_cg >= 0.0f && raw_cg <= 4.0f)
+        *out_dteff_dcg = (raw_cg >= 0.0f && raw_cg <= SCAR_CAP_GAIN_MAX_F32)
             ? (-(double)ht * inv_1pa * inv_1pa / denom_m)
             : 0.0;
     }
@@ -429,7 +662,7 @@ SCAR_HD float scar_zero_preserving_sat_vec_f32(const float* v_raw, float* v_out,
         if (v_out != NULL) v_out[d] = vr;
         vn2 += (double)vr * (double)vr;
     }
-    double inv_sat = 1.0 / sqrt(1.0 + vn2);
+    double inv_sat = scar_sat_scale_from_n2_f64(vn2);
     if (v_out != NULL) {
         for (uint32_t d = 0u; d < dim; ++d) {
             v_out[d] = (float)((double)v_out[d] * inv_sat);
@@ -455,7 +688,7 @@ SCAR_HD void scar_zero_preserving_sat_bwd_f32(
             float vr = scar_sanitize_f32(v_raw_or_null[d]);
             vn2 += (double)vr * (double)vr;
         }
-        inv_sat = 1.0 / sqrt(1.0 + vn2);
+        inv_sat = scar_sat_scale_from_n2_f64(vn2);
     }
     double dot_gv = 0.0;
     for (uint32_t d = 0u; d < dim; ++d) {
@@ -463,9 +696,7 @@ SCAR_HD void scar_zero_preserving_sat_bwd_f32(
     }
     for (uint32_t d = 0u; d < dim; ++d) {
         double g_d = inv_sat * ((double)scar_sanitize_f32(dv[d]) - dot_gv * (double)scar_sanitize_f32(v_sat_vec[d]));
-        if (g_d > (double)3.402823466e+38f) g_d = (double)3.402823466e+38f;
-        else if (g_d < -(double)3.402823466e+38f) g_d = -(double)3.402823466e+38f;
-        dx[d] = scar_sanitize_f32((float)g_d);
+        dx[d] = scar_clamp_f64_to_f32(g_d);
     }
 }
 
@@ -623,7 +854,7 @@ SCAR_HD int scar_tsallis15_probs_f32(const float* scores, float* probs, float* o
         if (z > zmax) zmax = z;
     }
     /* Shift z_i' = z_i - zmax <= 0. Solve sum_i [0.5 * (z_i' - tau)]_+^2 = 1 for tau in [-2.0, -2.0/sqrt(V)] */
-    double lo = -2.0;
+    double lo = SCAR_TSALLIS15_LO_F64;
     double hi = -2.0 / sqrt((double)V);
 #ifdef __CUDA_ARCH__
     #pragma unroll 1
@@ -650,9 +881,7 @@ SCAR_HD int scar_tsallis15_probs_f32(const float* scores, float* probs, float* o
     double tau = 0.5 * (lo + hi);
     if (out_lambda) {
         double lam_d = zmax + tau;
-        if (lam_d > (double)FLT_MAX) lam_d = (double)FLT_MAX;
-        if (lam_d < -(double)FLT_MAX) lam_d = -(double)FLT_MAX;
-        *out_lambda = (float)lam_d;
+        *out_lambda = scar_clamp_f64_to_f32(lam_d);
     }
     int active_cnt = 0;
     double p_sum = 0.0;
@@ -671,7 +900,7 @@ SCAR_HD int scar_tsallis15_probs_f32(const float* scores, float* probs, float* o
             probs[i] = 0.0f;
         }
     }
-    if (p_sum > 1e-24) {
+    if (p_sum > SCAR_TSALLIS15_PSUM_EPS_F64) {
         double inv_s = 1.0 / p_sum;
 #ifdef __CUDA_ARCH__
         #pragma unroll 1
@@ -732,12 +961,12 @@ SCAR_HD double scar_tsallis15_fenchel_young_loss_f64(
         double z = (double)scar_sanitize_f32(scores[i]);
         if (z > zmax) zmax = z;
     }
-    double lo = -2.0;
+    double lo = SCAR_TSALLIS15_LO_F64;
     double hi = -2.0 / sqrt((double)V);
 #ifdef __CUDA_ARCH__
     #pragma unroll 1
 #endif
-    for (int it = 0; it < 52; ++it) {
+    for (int it = 0; it < SCAR_TSALLIS15_BISECT_ITERS_EVAL; ++it) {
         double mid = 0.5 * (lo + hi);
         double s = 0.0;
 #ifdef __CUDA_ARCH__
@@ -772,7 +1001,7 @@ SCAR_HD double scar_tsallis15_fenchel_young_loss_f64(
         }
     }
     double sum_p15 = 0.0;
-    if (sum_u2 > 1e-24) {
+    if (sum_u2 > SCAR_TSALLIS15_PSUM_EPS_F64) {
         double inv_s2 = 1.0 / sum_u2;
         sum_p15 = sum_u3 / (sum_u2 * sqrt(sum_u2));
         if (out_probs_opt != NULL) {

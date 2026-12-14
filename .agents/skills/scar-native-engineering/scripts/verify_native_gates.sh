@@ -15,7 +15,7 @@ MODE="${1:---full}"
 cd "${NATIVE_DIR}"
 
 echo "=== [Gate 1/5] Headers C11 & C++20 (-Wall -Wextra -Wconversion -Wshadow -Werror) ==="
-for h in include/*.h; do
+for h in include/*.h tests/scar_test_common.h; do
   clang -std=c11 -x c-header -Iinclude -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$h"
   clang++ -std=c++20 -x c++-header -Iinclude -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$h"
 done
@@ -24,7 +24,7 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     -Wall -Wextra -Wconversion -Wshadow -Werror -ffp-contract=off -fsyntax-only src/metal/scar_metal_loader.h
 fi
 
-echo "=== [Gate 2/5] CUDA sm_80 Syntax & Type Verification (All 8 .cu TUs) ==="
+echo "=== [Gate 2/5] CUDA sm_80 Syntax, Type & LLVM IR Law-6 Verification (All 8 .cu TUs) ==="
 CU_FILES=(
   src/cuda/e8_substrate.cu
   src/cuda/frontend_f2_scouts.cu
@@ -35,17 +35,983 @@ CU_FILES=(
   src/cuda/scar_train_main.cu
   tests/test_titan_cuda.cu
 )
+verify_cuda_law6_ir() {
+  local cu_file="$1"
+  clang++ -std=c++20 -x cuda --cuda-gpu-arch=sm_80 --cuda-device-only -O2 -S -emit-llvm \
+    -nocudainc -nocudalib -D__CUDACC__ \
+    -I"${CUDA_STUB}" -Iinclude -Isrc/cuda -Wall -Wextra -Wno-unused-parameter -Wno-pass-failed -Werror \
+    "$cu_file" -o - | awk -v tu="$cu_file" '
+    function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
+    function strip_ir_comment(s,    n, i, in_q, ch) {
+      if (index(s, ";") == 0) return s
+      n = length(s); in_q = 0
+      for (i = 1; i <= n; ++i) {
+        ch = substr(s, i, 1)
+        if (in_q) { if (ch == "\"") in_q = 0 }
+        else if (ch == "\"") { in_q = 1 }
+        else if (ch == ";") { return substr(s, 1, i - 1) }
+      }
+      return s
+    }
+    function strip_quoted_strings(s,    n, i, in_q, ch, out) {
+      if (index(s, "\"") == 0) return s
+      n = length(s); in_q = 0; out = ""
+      for (i = 1; i <= n; ++i) {
+        ch = substr(s, i, 1)
+        if (in_q) { if (ch == "\"") { in_q = 0; out = out "\"" } }
+        else if (ch == "\"") { in_q = 1; out = out "\"" }
+        else { out = out ch }
+      }
+      return out
+    }
+    function find_matching_delim(s, open_pos, open_ch, close_ch,    n, i, depth, in_q, ch) {
+      n = length(s); depth = 0; in_q = 0
+      for (i = open_pos; i <= n; ++i) {
+        ch = substr(s, i, 1)
+        if (in_q) { if (ch == "\"") in_q = 0; continue }
+        if (ch == "\"") { in_q = 1; continue }
+        if (ch == open_ch) depth++
+        else if (ch == close_ch) { depth--; if (depth == 0) return i }
+      }
+      return 0
+    }
+    function find_matching_lparen(s, close_pos,    i, depth, in_q, ch) {
+      depth = 0; in_q = 0
+      for (i = close_pos; i >= 1; --i) {
+        ch = substr(s, i, 1)
+        if (in_q) { if (ch == "\"") in_q = 0; continue }
+        if (ch == "\"") { in_q = 1; continue }
+        if (ch == ")") depth++
+        else if (ch == "(") { depth--; if (depth == 0) return i }
+      }
+      return 0
+    }
+    function split_top_commas(s, out_arr,    n, i, depth, in_q, ch, cur, cnt) {
+      delete out_arr
+      n = length(s); depth = 0; in_q = 0; cur = ""; cnt = 0
+      for (i = 1; i <= n; ++i) {
+        ch = substr(s, i, 1)
+        if (in_q) {
+          if (ch == "\"") in_q = 0
+          cur = cur ch
+        } else if (ch == "\"") {
+          in_q = 1; cur = cur ch
+        } else if (ch == "(" || ch == "[" || ch == "{" || ch == "<") { depth++; cur = cur ch }
+        else if (ch == ")" || ch == "]" || ch == "}" || ch == ">") { if (depth > 0) depth--; cur = cur ch }
+        else if (ch == "," && depth == 0) { out_arr[++cnt] = trim(cur); cur = "" }
+        else { cur = cur ch }
+      }
+      if (length(trim(cur)) > 0) out_arr[++cnt] = trim(cur)
+      return cnt
+    }
+    function strip_top_meta(s,    parts, np, k, res) {
+      np = split_top_commas(s, parts)
+      res = ""
+      for (k = 1; k <= np; ++k) {
+        if (parts[k] ~ /^![A-Za-z0-9_.-]+/) break
+        res = (k == 1) ? parts[k] : (res ", " parts[k])
+      }
+      return trim(res)
+    }
+    function split_top_to(s, out_lr,    n, i, depth, in_q, ch, prev_ch, rem) {
+      out_lr[1] = trim(s); out_lr[2] = ""
+      n = length(s); depth = 0; in_q = 0
+      for (i = 1; i <= n; ++i) {
+        ch = substr(s, i, 1)
+        if (in_q) { if (ch == "\"") in_q = 0; continue }
+        if (ch == "\"") { in_q = 1; continue }
+        if (ch == "(" || ch == "[" || ch == "{" || ch == "<") depth++
+        else if (ch == ")" || ch == "]" || ch == "}" || ch == ">") { if (depth > 0) depth-- }
+        else if (depth == 0 && ch == "t" && i > 1) {
+          prev_ch = substr(s, i - 1, 1)
+          if (prev_ch ~ /[ \t]/) {
+            rem = substr(s, i)
+            if (rem ~ /^to[ \t]+/) {
+              out_lr[1] = trim(substr(s, 1, i - 1))
+              out_lr[2] = strip_top_meta(substr(rem, 3))
+              return 1
+            }
+          }
+        }
+      }
+      return 0
+    }
+    function ends_with_paren_attr(pre) {
+      return (pre ~ /(^|[ \t])(addrspace|align|alignstack|allockind|allocsize|captures|dead_on_return|denormal_fpenv|dereferenceable(_or_null)?|memory|nofpclass|range|uwtable|vscale_range)$/) ? 1 : 0
+    }
+    function strip_leading_attrs(s, include_cc,    t, lp, rp, moved) {
+      t = trim(s)
+      while (1) {
+        moved = 0
+        if (sub(/^(fast|nnan|ninf|nsz|arcp|contract|afn|reassoc|dso_local|noundef|nonnull|signext|zeroext|noext|inreg|noalias|nocapture|nofree|readonly|writeonly|readnone|returned|immarg|writable|dead_on_unwind|dead_on_return|allocalign|allocptr|nest|swiftself|swifterror|swiftasync|align[ \t]+[0-9]+)[ \t]+/, "", t)) {
+          moved = 1
+        } else if (sub(/^"[^"]*"([ \t]*=[ \t]*"[^"]*")?[ \t]+/, "", t)) {
+          moved = 1
+        } else if (include_cc && sub(/^(cc[ \t]+[0-9]+|[A-Za-z0-9_]+cc|ptx_kernel|ptx_device|spir_func|spir_kernel|amdgpu_[a-z_]+)[ \t]+/, "", t)) {
+          moved = 1
+        } else if (match(t, /^(byval|byref|sret|align|alignstack|addrspace|dereferenceable(_or_null)?|range|nofpclass|captures|initializes|inalloca|preallocated|elementtype|dead_on_return)\(/)) {
+          lp = RLENGTH
+          rp = find_matching_delim(t, lp, "(", ")")
+          if (rp > lp && rp < length(t)) {
+            t = trim(substr(t, rp + 1))
+            moved = 1
+          }
+        }
+        if (!moved) break
+      }
+      return t
+    }
+    function is_pure_as3_type(s,    t) {
+      t = trim(s)
+      if (t ~ /^ptr[ \t]+addrspace\([ \t]*3[ \t]*\)([ \t,]|$)/) return 1
+      if (t ~ /^<[ \t]*(vscale[ \t]+x[ \t]+)?[0-9]+[ \t]+x[ \t]+ptr[ \t]+addrspace\([ \t]*3[ \t]*\)[ \t]*>([ \t,]|$)/) return 1
+      return 0
+    }
+    function is_nonshared_explicit_as_type(s,    t) {
+      t = trim(s)
+      return (!is_pure_as3_type(t) &&
+              t ~ /^(<[ \t]*(vscale[ \t]+x[ \t]+)?[0-9]+[ \t]+x[ \t]+)?ptr[ \t]+addrspace\([ \t]*[0-9]+[ \t]*\)/ &&
+              t !~ /^(<[ \t]*(vscale[ \t]+x[ \t]+)?[0-9]+[ \t]+x[ \t]+)?ptr[ \t]+addrspace\([ \t]*0+[ \t]*\)/) ? 1 : 0
+    }
+    function extract_leading_type_end(s,    c1, c2) {
+      if (match(s, /^ptr[ \t]+addrspace\([ \t]*[0-9]+[ \t]*\)([ \t,]|$)/)) {
+        return index(s, ")")
+      }
+      if (match(s, /^ptr([ \t,]|$)/)) return 3
+      c1 = substr(s, 1, 1); c2 = substr(s, 1, 2)
+      if (c2 == "<{" || c1 == "<") return find_matching_delim(s, 1, "<", ">")
+      if (c1 == "{") return find_matching_delim(s, 1, "{", "}")
+      if (c1 == "[") return find_matching_delim(s, 1, "[", "]")
+      if (c1 == "%") {
+        if (match(s, /^%("[^"]*"|[A-Za-z0-9_.$-]+)/)) return RLENGTH
+        return 0
+      }
+      if (match(s, /^(void|i[0-9]+|half|bfloat|float|double|fp128|x86_fp80|ppc_fp128|x86_mmx|x86_amx|label|metadata|token|opaque)([ \t,]|$)/)) {
+        return match(s, /^[A-Za-z0-9_]+/) ? RLENGTH : 0
+      }
+      return 0
+    }
+    function type_has_ptr_kind(ty, want_as3, vis,    t, inner, elems, ne, k, res) {
+      t = trim(ty)
+      if (t == "") return 0
+      if (t == "opaque") return (want_as3 ? 0 : 1)
+      if (is_pure_as3_type(t)) return (want_as3 ? 1 : 0)
+      if (t ~ /^ptr([ \t]|$)/) return (want_as3 ? 0 : 1)
+      if (t ~ /^<\{/ || t ~ /^\{/) {
+        inner = (substr(t, 1, 2) == "<{") ? substr(t, 3, length(t) - 4) : substr(t, 2, length(t) - 2)
+        ne = split_top_commas(inner, elems)
+        for (k = 1; k <= ne; ++k) if (type_has_ptr_kind(elems[k], want_as3, vis)) return 1
+        return 0
+      }
+      if (t ~ /^</) {
+        inner = trim(substr(t, 2, length(t) - 2))
+        if (match(inner, /^(vscale[ \t]+x[ \t]+)?[0-9]+[ \t]+x[ \t]+/)) {
+          return type_has_ptr_kind(substr(inner, RLENGTH + 1), want_as3, vis)
+        }
+        return 0
+      }
+      if (t ~ /^\[/) {
+        inner = trim(substr(t, 2, length(t) - 2))
+        if (match(inner, /^[0-9]+[ \t]+x[ \t]+/)) {
+          return type_has_ptr_kind(substr(inner, RLENGTH + 1), want_as3, vis)
+        }
+        return 0
+      }
+      if (t ~ /^%("[^"]*"|[A-Za-z0-9_.$-]+)$/) {
+        if (t in vis) return 0
+        if (!(t in type_def)) return (want_as3 ? 0 : 1)
+        vis[t] = 1
+        res = type_has_ptr_kind(type_def[t], want_as3, vis)
+        delete vis[t]
+        return res
+      }
+      return 0
+    }
+    function leading_type_has_ptr_kind(s, want_as3,    t, te, vis) {
+      t = trim(s)
+      if (t == "") return 0
+      te = extract_leading_type_end(t)
+      if (te <= 0) return 0
+      delete vis
+      return type_has_ptr_kind(substr(t, 1, te), want_as3, vis)
+    }
+    function is_ptr_or_agg_type(s) { return leading_type_has_ptr_kind(s, 0) }
+    function is_as3_or_agg_type(s) { return leading_type_has_ptr_kind(s, 1) }
+    function extract_trailing_ssa(s,    tok) {
+      if (match(s, /(^|[ \t])%("[^"]*"|[A-Za-z0-9_.$-]+)$/)) {
+        tok = substr(s, RSTART, RLENGTH)
+        sub(/^[ \t]+/, "", tok)
+        return tok
+      }
+      return ""
+    }
+    function parse_ssa_assign(line, out_lr,    lhs) {
+      if (!match(line, /^[ \t]*%("[^"]*"|[A-Za-z0-9_.$-]+)[ \t]*=/)) return 0
+      lhs = substr(line, RSTART, RLENGTH)
+      sub(/[ \t]*=$/, "", lhs)
+      out_lr[1] = trim(lhs)
+      out_lr[2] = substr(line, RSTART + RLENGTH)
+      return 1
+    }
+    function has_generic_smem_cast(s,    u) {
+      u = strip_quoted_strings(s)
+      return (u ~ /addrspacecast[ \t]*\([ \t]*(<[ \t]*(vscale[ \t]+x[ \t]+)?[0-9]+[ \t]+x[ \t]+)?ptr[ \t]+addrspace\([ \t]*3[ \t]*\)/) ? 1 : 0
+    }
+    function classify_ptr_val(v, out_b,    t, te, val, u, vis, c1, c2, inner, elems, ne, k, eb, tok, ce_lp, ce_op, lr) {
+      t = trim(v)
+      out_b[1] = 0; out_b[2] = 0
+      if (t == "" || t ~ /(^|[ \t])(undef|poison)$/) return
+      val = t
+      te = extract_leading_type_end(t)
+      if (te > 0 && te < length(t)) {
+        val = trim(substr(t, te + 1))
+        if (length(val) > 0 && substr(val, 1, 1) != "(") {
+          delete vis
+          if (!type_has_ptr_kind(substr(t, 1, te), 0, vis)) return
+          val = strip_leading_attrs(val, 0)
+        } else {
+          val = t
+        }
+      }
+      if (val == "" || val ~ /^(undef|poison)$/) return
+      c1 = substr(val, 1, 1); c2 = substr(val, 1, 2)
+      if ((c2 == "<{" && substr(val, length(val) - 1, 2) == "}>" && find_matching_delim(val, 1, "<", ">") == length(val)) ||
+          (c1 == "{" && substr(val, length(val), 1) == "}" && find_matching_delim(val, 1, "{", "}") == length(val)) ||
+          (c1 == "[" && substr(val, length(val), 1) == "]" && find_matching_delim(val, 1, "[", "]") == length(val)) ||
+          (c1 == "<" && c2 != "<{" && substr(val, length(val), 1) == ">" && find_matching_delim(val, 1, "<", ">") == length(val))) {
+        inner = (c2 == "<{") ? substr(val, 3, length(val) - 4) : substr(val, 2, length(val) - 2)
+        ne = split_top_commas(inner, elems)
+        for (k = 1; k <= ne; ++k) {
+          classify_ptr_val(elems[k], eb)
+          if (eb[1]) out_b[1] = 1
+          if (eb[2]) out_b[2] = 1
+        }
+        return
+      }
+      if (substr(val, length(val), 1) == ")" &&
+          match(val, /^(getelementptr([ \t]+(inbounds|nuw|nusw|inrange\([ \t]*-?[0-9]+[ \t]*,[ \t]*-?[0-9]+[ \t]*\)))*|addrspacecast|bitcast|splat|inttoptr|blockaddress|shufflevector|select|insertelement|insertvalue|extractelement|extractvalue)[ \t]*\(/)) {
+        ce_lp = RLENGTH
+        if (find_matching_delim(val, ce_lp, "(", ")") == length(val)) {
+          ce_op = substr(val, 1, ce_lp - 1)
+          sub(/[ \t].*$/, "", ce_op)
+          inner = substr(val, ce_lp + 1, length(val) - ce_lp - 1)
+          if (ce_op == "inttoptr" || ce_op == "blockaddress") {
+            out_b[2] = 1
+            return
+          } else if (ce_op == "splat") {
+            classify_ptr_val(inner, out_b)
+            return
+          } else if (ce_op == "addrspacecast") {
+            if (split_top_to(inner, lr)) {
+              if (is_pure_as3_type(lr[2])) return
+              if (is_pure_as3_type(lr[1])) { out_b[1] = 1; return }
+              classify_ptr_val(lr[1], out_b)
+              return
+            }
+          } else if (ce_op == "bitcast") {
+            if (split_top_to(inner, lr)) {
+              classify_ptr_val(lr[1], out_b)
+              return
+            }
+          } else if (ce_op == "getelementptr") {
+            ne = split_top_commas(inner, elems)
+            if (ne >= 2) classify_ptr_val(elems[2], out_b)
+            return
+          } else if (ce_op == "select") {
+            ne = split_top_commas(inner, elems)
+            if (ne >= 3) {
+              classify_ptr_val(elems[2], eb)
+              if (eb[1]) out_b[1] = 1; if (eb[2]) out_b[2] = 1
+              classify_ptr_val(elems[3], eb)
+              if (eb[1]) out_b[1] = 1; if (eb[2]) out_b[2] = 1
+            }
+            return
+          } else if (ce_op == "shufflevector" || ce_op == "insertelement" || ce_op == "insertvalue") {
+            ne = split_top_commas(inner, elems)
+            if (ne >= 2) {
+              classify_ptr_val(elems[1], eb)
+              if (eb[1]) out_b[1] = 1; if (eb[2]) out_b[2] = 1
+              classify_ptr_val(elems[2], eb)
+              if (eb[1]) out_b[1] = 1; if (eb[2]) out_b[2] = 1
+            }
+            return
+          } else if (ce_op == "extractelement" || ce_op == "extractvalue") {
+            ne = split_top_commas(inner, elems)
+            if (ne >= 1) classify_ptr_val(elems[1], out_b)
+            return
+          }
+        }
+      }
+      if (has_generic_smem_cast(val)) {
+        out_b[1] = 1
+        u = strip_quoted_strings(val)
+        if (u ~ /(^|[^A-Za-z0-9_@%.$-])zeroinitializer([^A-Za-z0-9_.$-]|$)/ ||
+            u ~ /(^|[^A-Za-z0-9_@%.$-])ptr>?[ \t]+(null|inttoptr|blockaddress|addrspacecast[ \t]*\([ \t]*(<[ \t]*(vscale[ \t]+x[ \t]+)?[0-9]+[ \t]+x[ \t]+)?ptr[ \t]+addrspace\([ \t]*[012456789]|@)/) {
+          out_b[2] = 1
+        }
+        return
+      }
+      tok = extract_trailing_ssa(val)
+      if (tok != "") {
+        if (tok in may_smem) out_b[1] = 1
+        if (tok in may_non_smem) out_b[2] = 1
+        return
+      }
+      out_b[2] = 1
+    }
+    function mark_bits(lhs, bs, bn) {
+      if (bs && !(lhs in may_smem)) { may_smem[lhs] = 1; changed = 1 }
+      if (bn && !(lhs in may_non_smem)) { may_non_smem[lhs] = 1; changed = 1 }
+    }
+    function strip_trailing_fn_sig(s,    t, open_pos, pre) {
+      t = trim(s)
+      while (length(t) > 1 && substr(t, length(t), 1) == ")") {
+        open_pos = find_matching_lparen(t, length(t))
+        if (open_pos <= 1) break
+        pre = substr(t, 1, open_pos - 1)
+        if (ends_with_paren_attr(pre)) break
+        t = trim(pre)
+      }
+      return t
+    }
+    function strip_atomic_tail(s,    t) {
+      t = trim(s)
+      sub(/([ \t]+syncscope\("[^"]*"\))?[ \t]+(unordered|monotonic|acquire|release|acq_rel|seq_cst)([ \t]+(unordered|monotonic|acquire|release|acq_rel|seq_cst))?$/, "", t)
+      return trim(t)
+    }
+    function extract_atomic_parts(stmt, is_cmpxchg, out_pv,    ab, parts, np) {
+      out_pv[1] = ""; out_pv[2] = ""
+      ab = stmt
+      if (is_cmpxchg) {
+        sub(/^[ \t]*cmpxchg[ \t]+(weak[ \t]+)?(volatile[ \t]+)?/, "", ab)
+        np = split_top_commas(ab, parts)
+        if (np >= 3) { out_pv[1] = trim(parts[1]); out_pv[2] = strip_atomic_tail(parts[3]); return 1 }
+      } else {
+        sub(/^[ \t]*atomicrmw[ \t]+(volatile[ \t]+)?[A-Za-z0-9_]+[ \t]+/, "", ab)
+        np = split_top_commas(ab, parts)
+        if (np >= 2) { out_pv[1] = trim(parts[1]); out_pv[2] = strip_atomic_tail(parts[2]); return 1 }
+      }
+      return 0
+    }
+    function has_inline_smem_ptrtoint(line,    rest, pos, rpos, expr, lr, vb) {
+      rest = strip_quoted_strings(line)
+      while (match(rest, /(^|[^A-Za-z0-9_@%.$-])ptrtoint[ \t]*\(/)) {
+        pos = RSTART + RLENGTH - 1
+        rpos = find_matching_delim(rest, pos, "(", ")")
+        if (rpos == 0) break
+        expr = substr(rest, pos + 1, rpos - pos - 1)
+        if (split_top_to(expr, lr)) {
+          if (is_pure_as3_type(lr[1])) return 1
+          if (is_ptr_or_agg_type(lr[1])) {
+            classify_ptr_val(lr[1], vb)
+            if (vb[1]) return 1
+          }
+        }
+        rest = substr(rest, pos + 1)
+      }
+      return 0
+    }
+    function has_inline_smem_nonshared_ascast(line,    rest, pos, rpos, expr, lr, vb) {
+      rest = strip_quoted_strings(line)
+      while (match(rest, /(^|[^A-Za-z0-9_@%.$-])addrspacecast[ \t]*\(/)) {
+        pos = RSTART + RLENGTH - 1
+        rpos = find_matching_delim(rest, pos, "(", ")")
+        if (rpos == 0) break
+        expr = substr(rest, pos + 1, rpos - pos - 1)
+        if (split_top_to(expr, lr)) {
+          if (is_ptr_or_agg_type(lr[1])) {
+            classify_ptr_val(lr[1], vb)
+            if (vb[1] && vb[2]) return 1
+            if (is_nonshared_explicit_as_type(lr[2]) && vb[1]) return 1
+          } else if (is_nonshared_explicit_as_type(lr[2]) && is_pure_as3_type(lr[1])) {
+            return 1
+          }
+        }
+        rest = substr(rest, pos + 1)
+      }
+      return 0
+    }
+    function parse_select_arms(rhs, out_v,    body, parts, np, a1, a2) {
+      body = rhs
+      sub(/^[ \t]*select[ \t]+/, "", body)
+      np = split_top_commas(body, parts)
+      if (np < 3) return 0
+      a1 = trim(parts[2]); a2 = trim(parts[3])
+      if (!is_ptr_or_agg_type(a1) || !is_ptr_or_agg_type(a2)) return 0
+      out_v[1] = a1
+      out_v[2] = a2
+      return 1
+    }
+    function parse_phi_bits(rhs, out_b,    rest, te, pairs, np, k, chunk, kv, nkv, vb) {
+      out_b[1] = 0; out_b[2] = 0
+      rest = rhs
+      sub(/^[ \t]*phi[ \t]+/, "", rest)
+      if (!is_ptr_or_agg_type(rest)) return 0
+      te = extract_leading_type_end(rest)
+      if (te <= 0) return 0
+      rest = trim(substr(rest, te + 1))
+      np = split_top_commas(rest, pairs)
+      for (k = 1; k <= np; ++k) {
+        if (pairs[k] ~ /^![A-Za-z0-9_.-]+/) break
+        chunk = trim(pairs[k])
+        if (substr(chunk, 1, 1) != "[" || substr(chunk, length(chunk), 1) != "]") continue
+        chunk = substr(chunk, 2, length(chunk) - 2)
+        nkv = split_top_commas(chunk, kv)
+        if (nkv >= 2) {
+          classify_ptr_val(kv[1], vb)
+          if (vb[1]) out_b[1] = 1
+          if (vb[2]) out_b[2] = 1
+        }
+      }
+      return 1
+    }
+    function find_fn_header_sig(hdr, out_fn,    n, i, depth, in_q, ch, rem, lp) {
+      out_fn[1] = ""; out_fn[2] = 0
+      n = length(hdr); depth = 0; in_q = 0
+      for (i = 1; i <= n; ++i) {
+        ch = substr(hdr, i, 1)
+        if (in_q) { if (ch == "\"") in_q = 0; continue }
+        if (ch == "\"") { in_q = 1; continue }
+        if (ch == "(" || ch == "[" || ch == "{" || ch == "<") depth++
+        else if (ch == ")" || ch == "]" || ch == "}" || ch == ">") { if (depth > 0) depth-- }
+        else if (depth == 0 && ch == "@") {
+          rem = substr(hdr, i)
+          if (match(rem, /^@("[^"]*"|[^(\t ]+)[ \t]*\(/)) {
+            lp = i + RLENGTH - 1
+            out_fn[2] = lp
+            if (match(rem, /^@("[^"]*"|[^(\t ]+)/)) out_fn[1] = substr(rem, 1, RLENGTH)
+            return 1
+          }
+        }
+      }
+      return 0
+    }
+    function find_operand_bundles(tail_s,    n, i, depth, in_q, ch, rem, bclose) {
+      n = length(tail_s); depth = 0; in_q = 0
+      for (i = 1; i <= n; ++i) {
+        ch = substr(tail_s, i, 1)
+        if (in_q) { if (ch == "\"") in_q = 0; continue }
+        if (ch == "\"") { in_q = 1; continue }
+        if (depth == 0 && ch == "[") {
+          rem = substr(tail_s, i)
+          if (rem ~ /^\[[ \t]*"/) {
+            bclose = find_matching_delim(tail_s, i, "[", "]")
+            if (bclose > i + 1) return substr(tail_s, i + 1, bclose - i - 1)
+            return ""
+          }
+        }
+        if (ch == "(" || ch == "[" || ch == "{" || ch == "<") depth++
+        else if (ch == ")" || ch == "]" || ch == "}" || ch == ">") { if (depth > 0) depth-- }
+      }
+      return ""
+    }
+    function find_call_callee(line, out_c,    cpos, crest, c_d, c_q, c_n, c_i, c_ch, rem, j, j_q, j_ch, arg_open, arg_close, rpos, pre, before_args, ce_open, ce_pre, aend) {
+      out_c[1] = ""; out_c[2] = 0; out_c[3] = ""; out_c[4] = ""
+      if (!match(line, /^[ \t]*(%("[^"]*"|[A-Za-z0-9_.$-]+)[ \t]*=[ \t]*)?((tail|musttail|notail)[ \t]+)?(call|callbr|invoke)[ \t]+/)) return 0
+      cpos = RSTART + RLENGTH
+      crest = substr(line, cpos)
+      c_d = 0; c_q = 0; c_n = length(crest)
+      # 1) Inline PTX asm (call/callbr/invoke ... asm ...)
+      for (c_i = 1; c_i <= c_n; ++c_i) {
+        c_ch = substr(crest, c_i, 1)
+        if (c_q) { if (c_ch == "\"") c_q = 0; continue }
+        if (c_ch == "\"") { c_q = 1; continue }
+        if (c_ch == "(" || c_ch == "{" || c_ch == "[" || c_ch == "<") { c_d++ }
+        else if (c_ch == ")" || c_ch == "}" || c_ch == "]" || c_ch == ">") { if (c_d > 0) c_d-- }
+        else if (c_d == 0 && c_ch == "a" && (c_i == 1 || substr(crest, c_i - 1, 1) ~ /[] \t)>}]/)) {
+          rem = substr(crest, c_i)
+          if (rem ~ /^asm([ \t"]|$)/) {
+            j_q = 0
+            for (j = c_i + 3; j <= c_n; ++j) {
+              j_ch = substr(crest, j, 1)
+              if (j_q) { if (j_ch == "\"") j_q = 0; continue }
+              if (j_ch == "\"") { j_q = 1; continue }
+              if (j_ch == "(") {
+                out_c[1] = "asm"
+                out_c[2] = cpos + j
+                out_c[3] = trim(substr(crest, 1, c_i - 1))
+                aend = find_matching_delim(crest, j, "(", ")")
+                if (aend > j) out_c[4] = find_operand_bundles(substr(crest, aend + 1))
+                return 1
+              }
+            }
+          }
+        }
+      }
+      # 2) General call/callbr/invoke: locate last non-attribute top-level (...) before bundles/#N/to label/, !meta
+      c_d = 0; c_q = 0; arg_open = 0; arg_close = 0
+      for (c_i = 1; c_i <= c_n; ++c_i) {
+        c_ch = substr(crest, c_i, 1)
+        if (c_q) { if (c_ch == "\"") c_q = 0; continue }
+        if (c_ch == "\"") { c_q = 1; continue }
+        if (c_d == 0) {
+          rem = substr(crest, c_i)
+          if (c_ch == "[" && rem ~ /^\[[ \t]*"/) break
+          if (c_ch == "#" && rem ~ /^#[0-9]+/) break
+          if (c_ch == "," && rem ~ /^,[ \t]*!/) break
+          if (c_ch == "t" && (c_i == 1 || substr(crest, c_i - 1, 1) ~ /[ \t]/) && rem ~ /^to[ \t]+label[ \t]/) break
+          if (c_ch == "(") {
+            rpos = find_matching_delim(crest, c_i, "(", ")")
+            if (rpos == 0) break
+            pre = substr(crest, 1, c_i - 1)
+            if (!ends_with_paren_attr(pre)) {
+              arg_open = c_i; arg_close = rpos
+            }
+            c_i = rpos
+            continue
+          }
+        }
+        if (c_ch == "(" || c_ch == "{" || c_ch == "[" || c_ch == "<") c_d++
+        else if (c_ch == ")" || c_ch == "}" || c_ch == "]" || c_ch == ">") { if (c_d > 0) c_d-- }
+      }
+      if (arg_open <= 1 || arg_close <= arg_open) return 0
+      out_c[2] = cpos + arg_open
+      out_c[4] = find_operand_bundles(substr(crest, arg_close + 1))
+      before_args = trim(substr(crest, 1, arg_open - 1))
+      if (match(before_args, /(^|[] \t)>}])[@%]("[^"]*"|[A-Za-z0-9_.$-]+)$/)) {
+        if (substr(before_args, RSTART, 1) ~ /^[]}>)]$/) {
+          out_c[1] = substr(before_args, RSTART + 1, RLENGTH - 1)
+          out_c[3] = trim(substr(before_args, 1, RSTART))
+        } else {
+          out_c[1] = trim(substr(before_args, RSTART, RLENGTH))
+          out_c[3] = trim(substr(before_args, 1, RSTART - 1))
+        }
+        return 1
+      }
+      if (substr(before_args, length(before_args), 1) == ")") {
+        ce_open = find_matching_lparen(before_args, length(before_args))
+        if (ce_open > 1) {
+          ce_pre = trim(substr(before_args, 1, ce_open - 1))
+          sub(/[ \t]*(inbounds|nuw|nusw|exact|inrange\([ \t]*-?[0-9]+[ \t]*,[ \t]*-?[0-9]+[ \t]*\))([ \t]+(inbounds|nuw|nusw|exact|inrange\([ \t]*-?[0-9]+[ \t]*,[ \t]*-?[0-9]+[ \t]*\)))*$/, "", ce_pre)
+          if (sub(/(^|[ \t])(inttoptr|addrspacecast|bitcast|getelementptr|select|extractvalue|extractelement)$/, "", ce_pre)) {
+            out_c[1] = "<constexpr>"
+            out_c[3] = trim(ce_pre)
+            return 1
+          }
+        }
+      }
+      out_c[1] = "<indirect>"
+      sub(/(^|[ \t])[^ \t]+$/, "", before_args)
+      out_c[3] = trim(before_args)
+      return 1
+    }
+    function extract_call_args(line, astart, out_arr,    close_pos) {
+      delete out_arr
+      if (astart <= 1) return 0
+      close_pos = find_matching_delim(line, astart - 1, "(", ")")
+      if (close_pos <= astart) return 0
+      return split_top_commas(substr(line, astart, close_pos - astart), out_arr)
+    }
+    function check_mixed_ptr_operand(op, kind, line,    vb) {
+      if (is_ptr_or_agg_type(op)) {
+        classify_ptr_val(op, vb)
+        if (vb[1] && vb[2]) {
+          printf "[FAIL] Law-6 IR violation (%s %s): %s uses mixed .shared/non-.shared ptr: %s\n", tu, fn, kind, trim(line) > "/dev/stderr"
+          bad++
+        }
+      }
+    }
+    function audit_func(    k, line, ssa, has_ssa, lhs, body, parts, np, lr, base, b1, b2, sv, pb, pi, pl, p_parts, p_np, p_te, p_rest, p_tok, next_anon, callee, astart, narg, ai, aarr, val, vb, is_direct, fnsig, p_open, p_close, ci, rty, ldy, st_body, apv, has_s, has_n, has_ptr_arg, is_wl, b_arr, nb, bi, b_open, b_args, nbg, bg_i, pt_idx) {
+      delete may_smem
+      delete may_non_smem
+      # Seed function parameters anchored at top-level @fn_name( outside quotes (handling named, numbered, and unnamed params)
+      p_open = 0
+      if (find_fn_header_sig(fn_hdr, fnsig)) {
+        if (fnsig[1] != "") fn = fnsig[1]
+        p_open = fnsig[2]
+      }
+      if (p_open > 0) {
+        p_close = find_matching_delim(fn_hdr, p_open, "(", ")")
+        if (p_close > p_open + 1) {
+          pl = substr(fn_hdr, p_open + 1, p_close - p_open - 1)
+          p_np = split_top_commas(pl, p_parts)
+          next_anon = 0
+          for (pi = 1; pi <= p_np; ++pi) {
+            if (p_parts[pi] == "...") continue
+            p_te = extract_leading_type_end(p_parts[pi])
+            p_rest = (p_te > 0) ? trim(substr(p_parts[pi], p_te + 1)) : ((p_parts[pi] ~ /[ \t]/) ? p_parts[pi] : "")
+            p_tok = extract_trailing_ssa(p_rest)
+            if (p_tok == "") p_tok = "%" (next_anon++)
+            else if (p_tok ~ /^%[0-9]+$/) next_anon = substr(p_tok, 2) + 1
+            if (is_ptr_or_agg_type(p_parts[pi])) may_non_smem[p_tok] = 1
+          }
+        }
+      }
+      changed = 1
+      while (changed) {
+        changed = 0
+        for (k = 1; k <= ni; ++k) {
+          line = inst[k]
+          if (!parse_ssa_assign(line, ssa)) continue
+          lhs = ssa[1]; body = ssa[2]
+          if (body ~ /^[ \t]*addrspacecast[ \t]+/) {
+            base = body; sub(/^[ \t]*addrspacecast[ \t]+/, "", base)
+            if (split_top_to(base, lr) && !is_pure_as3_type(lr[2])) {
+              if (is_pure_as3_type(lr[1])) {
+                mark_bits(lhs, 1, 0)
+              } else {
+                classify_ptr_val(lr[1], vb)
+                mark_bits(lhs, vb[1], vb[2])
+              }
+            }
+          } else if (body ~ /^[ \t]*getelementptr[ \t]+/) {
+            base = body; sub(/^[ \t]*getelementptr[ \t]+/, "", base)
+            np = split_top_commas(base, parts)
+            if (np >= 2 && is_ptr_or_agg_type(parts[2])) {
+              classify_ptr_val(parts[2], vb)
+              mark_bits(lhs, vb[1], vb[2])
+            }
+          } else if (body ~ /^[ \t]*bitcast[ \t]+/) {
+            base = body; sub(/^[ \t]*bitcast[ \t]+/, "", base)
+            if (split_top_to(base, lr) && is_ptr_or_agg_type(lr[2])) {
+              classify_ptr_val(lr[1], vb)
+              mark_bits(lhs, vb[1], vb[2])
+            }
+          } else if (body ~ /^[ \t]*freeze[ \t]+/) {
+            val = body; sub(/^[ \t]*freeze[ \t]+/, "", val)
+            val = strip_top_meta(val)
+            if (is_ptr_or_agg_type(val)) {
+              classify_ptr_val(val, vb)
+              mark_bits(lhs, vb[1], vb[2])
+            }
+          } else if (body ~ /^[ \t]*phi[ \t]+/) {
+            if (parse_phi_bits(body, pb)) {
+              mark_bits(lhs, pb[1], pb[2])
+            }
+          } else if (body ~ /^[ \t]*select[ \t]+/) {
+            if (parse_select_arms(body, sv)) {
+              classify_ptr_val(sv[1], b1)
+              classify_ptr_val(sv[2], b2)
+              mark_bits(lhs, (b1[1] || b2[1]), (b1[2] || b2[2]))
+            }
+          } else if (body ~ /^[ \t]*(insertvalue|insertelement|shufflevector)[ \t]+/) {
+            base = body; sub(/^[ \t]*(insertvalue|insertelement|shufflevector)[ \t]+/, "", base)
+            np = split_top_commas(base, parts)
+            if (np >= 2) {
+              classify_ptr_val(parts[1], b1)
+              classify_ptr_val(parts[2], b2)
+              mark_bits(lhs, (b1[1] || b2[1]), (b1[2] || b2[2]))
+            }
+          } else if (body ~ /^[ \t]*(extractvalue|extractelement)[ \t]+/) {
+            base = body; sub(/^[ \t]*(extractvalue|extractelement)[ \t]+/, "", base)
+            np = split_top_commas(base, parts)
+            if (np >= 1) {
+              classify_ptr_val(parts[1], vb)
+              mark_bits(lhs, vb[1], vb[2])
+            }
+          } else if (body ~ /^[ \t]*alloca[ \t]+/) {
+            mark_bits(lhs, 0, 1)
+          } else if (body ~ /^[ \t]*inttoptr[ \t]+/) {
+            base = body; sub(/^[ \t]*inttoptr[ \t]+/, "", base)
+            if (split_top_to(base, lr) && !is_pure_as3_type(lr[2])) mark_bits(lhs, 0, 1)
+          } else if (body ~ /^[ \t]*load[ \t]+/) {
+            ldy = body; sub(/^[ \t]*load[ \t]+(atomic[ \t]+)?(volatile[ \t]+)?/, "", ldy)
+            np = split_top_commas(ldy, parts)
+            if (np >= 1 && is_ptr_or_agg_type(parts[1])) {
+              mark_bits(lhs, 0, 1)
+            }
+          } else if (body ~ /^[ \t]*atomicrmw[ \t]+/) {
+            if (extract_atomic_parts(body, 0, apv) && is_ptr_or_agg_type(apv[2])) mark_bits(lhs, 0, 1)
+          } else if (body ~ /^[ \t]*cmpxchg[ \t]+/) {
+            if (extract_atomic_parts(body, 1, apv) && is_ptr_or_agg_type(apv[2])) mark_bits(lhs, 0, 1)
+          } else if (find_call_callee(line, ci)) {
+            rty = strip_leading_attrs(strip_trailing_fn_sig(ci[3]), 1)
+            if (is_ptr_or_agg_type(rty)) {
+              callee = ci[1]
+              if (callee ~ /^@(llvm\.)?nvvm\.ptr\.shared\.to\.gen(\.|$)/) {
+                mark_bits(lhs, 1, 0)
+              } else if (callee ~ /^@llvm\.(masked\.(load|expandload|gather)|vp\.(load|gather)|experimental\.vp\.strided\.load)(\.|$)/) {
+                mark_bits(lhs, 0, 1)
+                narg = extract_call_args(line, ci[2], aarr)
+                pt_idx = (callee ~ /^@llvm\.masked\.(load|expandload|gather)(\.|$)/ && narg >= 3) ? narg : 0
+                if (pt_idx > 0 && is_ptr_or_agg_type(aarr[pt_idx])) {
+                  classify_ptr_val(aarr[pt_idx], vb)
+                  mark_bits(lhs, vb[1], vb[2])
+                }
+              } else if (callee ~ /^@(llvm\.(ptrmask|launder\.invariant\.group|strip\.invariant\.group|ptr\.annotation|preserve\.(array|struct|union)\.access\.index)(\.|$)|memcpy$|memset$|memmove$)/) {
+                narg = extract_call_args(line, ci[2], aarr)
+                if (narg >= 1 && is_as3_or_agg_type(aarr[1])) {
+                  mark_bits(lhs, 1, 0)
+                } else if (narg >= 1 && is_ptr_or_agg_type(aarr[1])) {
+                  classify_ptr_val(aarr[1], vb)
+                  mark_bits(lhs, vb[1], vb[2])
+                } else {
+                  mark_bits(lhs, 0, 1)
+                }
+              } else if (callee == "asm" || callee ~ /^@(llvm|nvvm)\./) {
+                narg = extract_call_args(line, ci[2], aarr)
+                has_ptr_arg = 0; has_s = 0; has_n = 0
+                for (ai = 1; ai <= narg; ++ai) {
+                  if (is_as3_or_agg_type(aarr[ai])) { has_ptr_arg = 1; has_s = 1 }
+                  if (is_ptr_or_agg_type(aarr[ai])) {
+                    has_ptr_arg = 1
+                    classify_ptr_val(aarr[ai], vb)
+                    if (vb[1]) has_s = 1
+                    if (vb[2]) has_n = 1
+                  }
+                }
+                if (has_ptr_arg) mark_bits(lhs, has_s, has_n)
+                else mark_bits(lhs, 0, 1)
+              } else {
+                mark_bits(lhs, 0, 1)
+              }
+            }
+          }
+        }
+      }
+      for (k = 1; k <= ni; ++k) {
+        line = inst[k]
+        if (has_inline_smem_ptrtoint(line)) {
+          printf "[FAIL] Law-6 IR violation (%s %s): constant-expr ptrtoint on .shared generic ptr: %s\n", tu, fn, trim(line) > "/dev/stderr"
+          bad++
+        }
+        if (has_inline_smem_nonshared_ascast(line)) {
+          printf "[FAIL] Law-6 IR violation (%s %s): constant-expr addrspacecast of .shared/mixed ptr to invalid addrspace: %s\n", tu, fn, trim(line) > "/dev/stderr"
+          bad++
+        }
+        has_ssa = parse_ssa_assign(line, ssa)
+        lhs = has_ssa ? ssa[1] : ""
+        body = has_ssa ? ssa[2] : line
+        if (body ~ /^[ \t]*phi[ \t]+/) {
+          if (parse_phi_bits(body, pb)) {
+            if ((has_ssa && (lhs in may_smem) && (lhs in may_non_smem)) || (!has_ssa && pb[1] && pb[2])) {
+              printf "[FAIL] Law-6 IR violation (%s %s): mixed .shared/non-.shared phi: %s\n", tu, fn, trim(line) > "/dev/stderr"
+              bad++
+            }
+          }
+        } else if (body ~ /^[ \t]*select[ \t]+/) {
+          if (parse_select_arms(body, sv)) {
+            classify_ptr_val(sv[1], b1)
+            classify_ptr_val(sv[2], b2)
+            if ((has_ssa && (lhs in may_smem) && (lhs in may_non_smem)) || (!has_ssa && (b1[1] || b2[1]) && (b1[2] || b2[2]))) {
+              printf "[FAIL] Law-6 IR violation (%s %s): mixed .shared/non-.shared select: %s\n", tu, fn, trim(line) > "/dev/stderr"
+              bad++
+            }
+          }
+        } else if (body ~ /^[ \t]*extractelement[ \t]+/) {
+          base = body; sub(/^[ \t]*extractelement[ \t]+/, "", base)
+          np = split_top_commas(base, parts)
+          if (np >= 1 && is_ptr_or_agg_type(parts[1])) {
+            classify_ptr_val(parts[1], vb)
+            if ((has_ssa && (lhs in may_smem) && (lhs in may_non_smem)) || (!has_ssa && vb[1] && vb[2])) {
+              printf "[FAIL] Law-6 IR violation (%s %s): mixed .shared/non-.shared extractelement: %s\n", tu, fn, trim(line) > "/dev/stderr"
+              bad++
+            }
+          }
+        } else if (body ~ /^[ \t]*ptrtoint[ \t]+/) {
+          base = body; sub(/^[ \t]*ptrtoint[ \t]+/, "", base)
+          if (split_top_to(base, lr)) {
+            val = lr[1]
+            if (is_pure_as3_type(val)) {
+              printf "[FAIL] Law-6 IR violation (%s %s): ptrtoint on .shared ptr: %s\n", tu, fn, trim(line) > "/dev/stderr"
+              bad++
+            } else if (is_ptr_or_agg_type(val)) {
+              classify_ptr_val(val, vb)
+              if (vb[1]) {
+                printf "[FAIL] Law-6 IR violation (%s %s): ptrtoint on .shared generic ptr: %s\n", tu, fn, trim(line) > "/dev/stderr"
+                bad++
+              }
+            }
+          }
+        } else if (body ~ /^[ \t]*addrspacecast[ \t]+/) {
+          base = body; sub(/^[ \t]*addrspacecast[ \t]+/, "", base)
+          if (split_top_to(base, lr)) {
+            check_mixed_ptr_operand(lr[1], "addrspacecast", line)
+            if (is_nonshared_explicit_as_type(lr[2])) {
+              if (is_pure_as3_type(lr[1])) {
+                printf "[FAIL] Law-6 IR violation (%s %s): addrspacecast .shared ptr to non-shared addrspace: %s\n", tu, fn, trim(line) > "/dev/stderr"
+                bad++
+              } else if (is_ptr_or_agg_type(lr[1])) {
+                classify_ptr_val(lr[1], vb)
+                if (vb[1]) {
+                  printf "[FAIL] Law-6 IR violation (%s %s): addrspacecast .shared generic ptr to non-shared addrspace: %s\n", tu, fn, trim(line) > "/dev/stderr"
+                  bad++
+                }
+              }
+            }
+          }
+        } else if (body ~ /^[ \t]*load[ \t]+/) {
+          ldy = body; sub(/^[ \t]*load[ \t]+(atomic[ \t]+)?(volatile[ \t]+)?/, "", ldy)
+          np = split_top_commas(ldy, parts)
+          if (np >= 2) check_mixed_ptr_operand(strip_atomic_tail(parts[2]), "load", line)
+        } else if (body ~ /^[ \t]*ret[ \t]+/) {
+          val = body; sub(/^[ \t]*ret[ \t]+/, "", val)
+          val = strip_top_meta(val)
+          if (is_ptr_or_agg_type(val)) {
+            classify_ptr_val(val, vb)
+            if (vb[1]) {
+              printf "[FAIL] Law-6 IR violation (%s %s): returning .shared generic ptr: %s\n", tu, fn, trim(line) > "/dev/stderr"
+              bad++
+            }
+          }
+        } else if (body ~ /^[ \t]*store[ \t]+/) {
+          st_body = body; sub(/^[ \t]*store[ \t]+(atomic[ \t]+)?(volatile[ \t]+)?/, "", st_body)
+          np = split_top_commas(st_body, parts)
+          if (np >= 2) {
+            if (is_ptr_or_agg_type(parts[1])) {
+              classify_ptr_val(parts[1], vb)
+              if (vb[1]) {
+                printf "[FAIL] Law-6 IR violation (%s %s): storing .shared generic ptr to memory: %s\n", tu, fn, trim(line) > "/dev/stderr"
+                bad++
+              }
+            }
+            check_mixed_ptr_operand(strip_atomic_tail(parts[2]), "store", line)
+          }
+        } else if (body ~ /^[ \t]*atomicrmw[ \t]+/) {
+          if (extract_atomic_parts(body, 0, apv)) {
+            check_mixed_ptr_operand(apv[1], "atomicrmw", line)
+            if (is_ptr_or_agg_type(apv[2])) {
+              classify_ptr_val(apv[2], vb)
+              if (vb[1]) {
+                printf "[FAIL] Law-6 IR violation (%s %s): atomicrmw storing .shared generic ptr: %s\n", tu, fn, trim(line) > "/dev/stderr"
+                bad++
+              }
+            }
+          }
+        } else if (body ~ /^[ \t]*cmpxchg[ \t]+/) {
+          if (extract_atomic_parts(body, 1, apv)) {
+            check_mixed_ptr_operand(apv[1], "cmpxchg", line)
+            if (is_ptr_or_agg_type(apv[2])) {
+              classify_ptr_val(apv[2], vb)
+              if (vb[1]) {
+                printf "[FAIL] Law-6 IR violation (%s %s): cmpxchg storing .shared generic ptr: %s\n", tu, fn, trim(line) > "/dev/stderr"
+                bad++
+              }
+            }
+          }
+        } else if (find_call_callee(line, ci)) {
+          callee = ci[1]; astart = ci[2]
+          if (length(callee) > 0 && astart > 0) {
+            is_direct = (substr(callee, 1, 1) == "@") ? 1 : 0
+            is_wl = (is_direct && callee ~ /^@(llvm\.|nvvm\.|memcpy$|memset$|memmove$|_Z(8atomicOr|9atomic(Add|Sub|CAS|Min|Max|And|Xor|Inc|Dec)|10atomicExch)|_ZN6nvcuda4wmma)/) ? 1 : 0
+            narg = extract_call_args(line, astart, aarr)
+            if (!is_wl) {
+              for (ai = 1; ai <= narg; ++ai) {
+                if (is_ptr_or_agg_type(aarr[ai])) {
+                  classify_ptr_val(aarr[ai], vb)
+                  if (vb[1]) {
+                    printf "[FAIL] Law-6 IR violation (%s %s): non-inlined call %s passes .shared as generic ptr: %s\n", tu, fn, callee, trim(line) > "/dev/stderr"
+                    bad++
+                  }
+                }
+              }
+            } else {
+              if (callee ~ /^@llvm\.masked\.(load|expandload|gather)(\.|$)/) {
+                pt_idx = (narg >= 3) ? narg : 0
+                if (has_ssa && (lhs in may_smem) && (lhs in may_non_smem)) {
+                  printf "[FAIL] Law-6 IR violation (%s %s): mixed .shared/non-.shared %s passthru: %s\n", tu, fn, callee, trim(line) > "/dev/stderr"
+                  bad++
+                } else if (!has_ssa && pt_idx > 0 && is_ptr_or_agg_type(aarr[pt_idx])) {
+                  classify_ptr_val(aarr[pt_idx], vb)
+                  if (vb[1]) {
+                    printf "[FAIL] Law-6 IR violation (%s %s): mixed .shared/non-.shared %s passthru: %s\n", tu, fn, callee, trim(line) > "/dev/stderr"
+                    bad++
+                  }
+                }
+              }
+              if (callee ~ /^@llvm\.vp\.(select|merge)(\.|$)/) {
+                if (has_ssa && (lhs in may_smem) && (lhs in may_non_smem)) {
+                  printf "[FAIL] Law-6 IR violation (%s %s): mixed .shared/non-.shared %s: %s\n", tu, fn, callee, trim(line) > "/dev/stderr"
+                  bad++
+                } else if (!has_ssa && narg >= 3 && is_ptr_or_agg_type(aarr[2]) && is_ptr_or_agg_type(aarr[3])) {
+                  classify_ptr_val(aarr[2], b1)
+                  classify_ptr_val(aarr[3], b2)
+                  if ((b1[1] || b2[1]) && (b1[2] || b2[2])) {
+                    printf "[FAIL] Law-6 IR violation (%s %s): mixed .shared/non-.shared %s: %s\n", tu, fn, callee, trim(line) > "/dev/stderr"
+                    bad++
+                  }
+                }
+              }
+              if (callee ~ /^@llvm\.(masked\.(store|compressstore|scatter)|vp\.(store|scatter)|experimental\.vp\.strided\.store)(\.|$)/) {
+                if (narg >= 1 && is_ptr_or_agg_type(aarr[1])) {
+                  classify_ptr_val(aarr[1], vb)
+                  if (vb[1]) {
+                    printf "[FAIL] Law-6 IR violation (%s %s): %s storing .shared generic ptr: %s\n", tu, fn, callee, trim(line) > "/dev/stderr"
+                    bad++
+                  }
+                }
+              } else if (callee ~ /^@(llvm\.)?nvvm\.ptr\.gen\.to\.(global|local|constant|param)(\.|$)/) {
+                if (narg >= 1 && is_ptr_or_agg_type(aarr[1])) {
+                  classify_ptr_val(aarr[1], vb)
+                  if (vb[1]) {
+                    printf "[FAIL] Law-6 IR violation (%s %s): %s casting .shared generic ptr to non-shared addrspace: %s\n", tu, fn, callee, trim(line) > "/dev/stderr"
+                    bad++
+                  }
+                }
+              }
+              if (callee != "@llvm.assume" && callee !~ /^@llvm\.dbg\./) {
+                for (ai = 1; ai <= narg; ++ai) check_mixed_ptr_operand(aarr[ai], callee, line)
+              }
+            }
+            if (length(ci[4]) > 0 && callee != "@llvm.assume") {
+              nb = split_top_commas(ci[4], b_arr)
+              for (bi = 1; bi <= nb; ++bi) {
+                if (match(b_arr[bi], /^"[^"]*"[ \t]*\(/)) {
+                  b_open = RSTART + RLENGTH - 1
+                  nbg = extract_call_args(b_arr[bi], b_open + 1, b_args)
+                  for (bg_i = 1; bg_i <= nbg; ++bg_i) {
+                    if (is_ptr_or_agg_type(b_args[bg_i])) {
+                      classify_ptr_val(b_args[bg_i], vb)
+                      if (vb[1]) {
+                        printf "[FAIL] Law-6 IR violation (%s %s): operand bundle passes .shared as generic ptr: %s\n", tu, fn, trim(line) > "/dev/stderr"
+                        bad++
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+    { raw_ln = strip_ir_comment($0) }
+    !in_fn && raw_ln ~ /^%("[^"]*"|[A-Za-z0-9_.$-]+)[ \t]*=[ \t]*type[ \t]+/ {
+      if (match(raw_ln, /^%("[^"]*"|[A-Za-z0-9_.$-]+)/)) {
+        tname = substr(raw_ln, 1, RLENGTH)
+        tbody = raw_ln
+        sub(/^%("[^"]*"|[A-Za-z0-9_.$-]+)[ \t]*=[ \t]*type[ \t]+/, "", tbody)
+        type_def[tname] = trim(tbody)
+      }
+      next
+    }
+    !in_fn && raw_ln ~ /^@/ {
+      if (raw_ln ~ /^@llvm\.((compiler\.)?used|global\.annotations)[ \t]*=/ || raw_ln ~ /section[ \t]+"llvm\.metadata"/) next
+      if (has_generic_smem_cast(raw_ln) || has_inline_smem_ptrtoint(raw_ln)) {
+        printf "[FAIL] Law-6 IR violation (%s module): global initializer casts .shared to generic ptr/int: %s\n", tu, trim(raw_ln) > "/dev/stderr"
+        bad++
+      }
+      next
+    }
+    raw_ln ~ /^define[ \t]+/ {
+      in_fn = 1; ni = 0; fn_hdr = raw_ln; fn = ""
+      next
+    }
+    in_fn && raw_ln ~ /^}/ {
+      audit_func()
+      in_fn = 0; ni = 0; fn_hdr = ""
+      next
+    }
+    in_fn && length(trim(raw_ln)) > 0 { inst[++ni] = raw_ln }
+    END { exit(bad == 0 ? 0 : 1) }
+  '
+}
 if command -v nvcc >/dev/null 2>&1; then
   make -j4 c99
   make -j8 cuda
+  if command -v clang++ >/dev/null 2>&1; then
+    for cu in "${CU_FILES[@]}"; do
+      verify_cuda_law6_ir "$cu"
+    done
+  fi
 else
   for cu in "${CU_FILES[@]}"; do
-    clang++ -std=c++20 -x cuda --cuda-gpu-arch=sm_80 --cuda-device-only -nocudainc -nocudalib -D__CUDACC__ \
-      -I"${CUDA_STUB}" -Iinclude -Isrc/cuda -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only "$cu"
+    verify_cuda_law6_ir "$cu"
     clang++ -std=c++20 -x cuda --cuda-gpu-arch=sm_80 --cuda-host-only -nocudainc -nocudalib -D__CUDACC__ \
       -I"${CUDA_STUB}" -Iinclude -Isrc/cuda -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only "$cu"
   done
 fi
+echo "[OK] CUDA sm_80 verified (8/8 TUs clean, 0 mixed .shared/non-.shared LLVM IR phi/select/calls)."
 
 echo "=== [Gate 3/5] Static Sovereignty Audit (Zero-Autograd / Zero-Gaussian / Zero-Legacy) ==="
 if grep -rnE '(\.backward\(|torch::|torch\.|autograd::|curand_normal|normal_distribution|\brandn\(|\berfc?f?\(|\bexpf?\(-)' include/ src/ tools/ tests/; then
@@ -60,6 +1026,447 @@ if grep -rnE '(\bO_TRUNC\b|\bfopen\s*\([^,]+,\s*"[wa])' include/ src/ tools/; th
   echo "[FAIL] Non-atomic O_TRUNC or write-mode fopen() detected in native/{include,src,tools}/ — use scar_write_buffer_atomic / scar_open_unique_tmp_fd!" >&2
   exit 1
 fi
+CUDA_LAW6_FILES=( src/cuda/*.(cu|cuh)(N.) )
+if [[ "${#CUDA_LAW6_FILES[@]}" -eq 0 ]]; then
+  echo "[FAIL] Law-6 check found 0 CUDA source files in native/src/cuda/!" >&2
+  exit 1
+fi
+if ! awk '
+  function is_ident_char(ch) { return (ch ~ /[A-Za-z0-9_]/) }
+  function strip_cu(line, dry_run,    n, i, c, c2, out, in_str, in_chr, in_num, prev_c, nxt_c, p, delim, loc_blk, loc_raw, loc_end) {
+    loc_blk = in_blk; loc_raw = in_raw; loc_end = raw_end
+    n = length(line)
+    if (!loc_blk && !loc_raw && line !~ /[\/"'\'']/) {
+      out = line
+    } else {
+      out = ""; i = 1; in_str = 0; in_chr = 0; in_num = 0; prev_c = ""
+      while (i <= n) {
+        c = substr(line, i, 1)
+        c2 = (i < n) ? substr(line, i, 2) : ""
+        if (loc_raw) {
+          if (substr(line, i, length(loc_end)) == loc_end) { loc_raw = 0; i += length(loc_end); out = out " "; prev_c = " " }
+          else { i++ }
+        } else if (loc_blk) {
+          if (c2 == "*/") { loc_blk = 0; i += 2; out = out " "; prev_c = " " }
+          else { i++ }
+        } else if (in_str) {
+          if (c == "\\") { i += 2 }
+          else if (c == "\"") { in_str = 0; i++; out = out " "; prev_c = " " }
+          else { i++ }
+        } else if (in_chr) {
+          if (c == "\\") { i += 2 }
+          else if (c == "'\''") { in_chr = 0; i++; out = out " "; prev_c = " " }
+          else { i++ }
+        } else {
+          if (c2 == "//") { break }
+          else if (c2 == "/*") { loc_blk = 1; in_num = 0; i += 2; out = out " "; prev_c = " " }
+          else if (c2 == "R\"" && (!is_ident_char(prev_c) ||
+                   (prev_c ~ /[uUL]/ && (i <= 2 || !is_ident_char(substr(line, i - 2, 1)))) ||
+                   (i >= 3 && substr(line, i - 2, 2) == "u8" && (i <= 3 || !is_ident_char(substr(line, i - 3, 1)))))) {
+            p = index(substr(line, i + 2), "(")
+            if (p > 0 && p <= 17) {
+              delim = substr(line, i + 2, p - 1)
+              if (delim !~ /[ \t\r\n\v\f()\\]/) {
+                loc_raw = 1; in_num = 0; loc_end = ")" delim "\""; i += 2 + p; out = out " "; prev_c = " "; continue
+              }
+            }
+            out = out c; prev_c = c; i++
+          } else if (c == "\"") { in_str = 1; in_num = 0; i++; out = out " "; prev_c = " " }
+          else if (c == "'\''") {
+            nxt_c = (i < n) ? substr(line, i + 1, 1) : ""
+            if (in_num && nxt_c ~ /[0-9A-Fa-f]/) { out = out c; prev_c = c; i++ }
+            else { in_chr = 1; in_num = 0; i++; out = out " "; prev_c = " " }
+          } else {
+            if (!in_num) { if (c ~ /[0-9]/ && !is_ident_char(prev_c)) in_num = 1 }
+            else { if (c ~ /[0-9A-Za-z_.]/) {} else if ((c == "+" || c == "-") && prev_c ~ /[eEpP]/) {} else in_num = 0 }
+            out = out c; prev_c = c; i++
+          }
+        }
+      }
+    }
+    if (dry_run) return loc_raw
+    in_blk = loc_blk; in_raw = loc_raw; raw_end = loc_end
+    return out
+  }
+  function check_sdred(clean, fname, ln) {
+    if (clean ~ /(^|[^A-Za-z0-9_])sd_red[0-9A-Za-z_]*([^A-Za-z0-9_]|$)/) {
+      printf "[FAIL] Law-6 violation (%s:%d): generic SMEM reduction pointer sd_red* detected!\n", fname, ln > "/dev/stderr"
+      bad++
+    }
+  }
+  FNR == 1 {
+    if (length(logical) > 0) { check_sdred(strip_cu(logical, 0), prev_file, prev_ln); logical = "" }
+    in_blk = 0; in_raw = 0; raw_end = ""; logical = ""
+  }
+  {
+    prev_file = FILENAME; prev_ln = FNR
+    phys = $0
+    sub(/\r$/, "", phys)
+    if (in_raw) {
+      rpos = index(phys, raw_end)
+      if (rpos == 0) next
+      in_raw = 0
+      phys = " " substr(phys, rpos + length(raw_end))
+    }
+    plen = length(phys)
+    if (plen > 0 && substr(phys, plen, 1) == "\\") {
+      cand = logical phys
+      if (index(cand, "R\"") > 0 && strip_cu(cand, 1)) {
+        logical = ""
+        check_sdred(strip_cu(cand, 0), FILENAME, FNR)
+        next
+      }
+      logical = logical substr(phys, 1, plen - 1)
+      next
+    }
+    full = logical phys
+    logical = ""
+    check_sdred(strip_cu(full, 0), FILENAME, FNR)
+  }
+  END {
+    if (length(logical) > 0) check_sdred(strip_cu(logical, 0), prev_file, prev_ln)
+    exit(bad == 0 ? 0 : 1)
+  }
+' "${CUDA_LAW6_FILES[@]}"; then
+  exit 1
+fi
+DRY_CATALOG="${SCRIPT_DIR:h}/references/dry_symbol_catalog.md"
+if [[ ! -f "${DRY_CATALOG}" ]]; then
+  echo "[FAIL] Missing DRY symbol catalog: ${DRY_CATALOG}" >&2
+  exit 1
+fi
+DRY_CHECKED=0
+DRY_S1_CHECKED=0
+DRY_S2_CHECKED=0
+DRY_MISSING=0
+typeset -A DRY_SEEN
+REAL_NATIVE_DIR="$(cd -P "${REPO_ROOT}/native" && pwd -P)"
+DRY_ROWS="$(awk '
+  /^### Estado 1/ { state=1; next }
+  /^### Estado 2/ { state=2; next }
+  /^### Estado 3/ || /^## / { state=0; next }
+  state > 0 && /^[ \t]*\|/ {
+    if ($0 == "| Símbolo Canônico | Fonte Única | Alvos | Contrato / Papel |" ||
+        $0 == "| Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |" ||
+        $0 == "| :--- | :--- | :--- | :--- |" ||
+        $0 == "| :--- | :--- | :--- |") next
+    if ($0 ~ /^\| `[A-Za-z_][A-Za-z0-9_]*` \| `native\/[^`| \t]+` \|/ &&
+        $0 !~ /`native\/(\/|[^`]*(\.\.|\/\/))/) {
+      print state "|" $0
+    } else {
+      raw = $0
+      sub(/^[ \t]*\|/, "", raw)
+      print "BADROW|" NR "|" raw
+    }
+  }
+' "${DRY_CATALOG}")"
+while IFS='|' read -r tag col1 rest; do
+  [[ -n "${tag}" ]] || continue
+  if [[ "${tag}" == "BADROW" ]]; then
+    echo "[FAIL] DRY catalog malformed row at line ${col1}: |${rest}" >&2
+    DRY_MISSING=$((DRY_MISSING + 1))
+    continue
+  fi
+  IFS='|' read -r sym_col file_col _ <<< "${rest}"
+  sym="${sym_col//[\` ]/}"
+  rel="${file_col//[\` ]/}"
+  if [[ ! "${sym}" =~ '^[A-Za-z_][A-Za-z0-9_]*$' || "${rel}" != native/* || "${rel}" == *".."* || "${rel}" == *"//"* ]]; then
+    echo "[FAIL] DRY catalog invalid entry: sym='${sym}' rel='${rel}'" >&2
+    DRY_MISSING=$((DRY_MISSING + 1))
+    continue
+  fi
+  if [[ -n "${DRY_SEEN[$sym]:-}" ]]; then
+    echo "[FAIL] DRY catalog duplicate symbol: '${sym}' (first seen in Estado ${DRY_SEEN[$sym]}, duplicated in Estado ${tag})!" >&2
+    DRY_MISSING=$((DRY_MISSING + 1))
+    continue
+  fi
+  DRY_SEEN[$sym]="${tag}"
+  target="${REPO_ROOT}/${rel}"
+  if [[ ! -f "${target}" || -L "${target}" ]]; then
+    echo "[FAIL] DRY catalog target file missing or symlink: ${rel} (for ${sym})" >&2
+    DRY_MISSING=$((DRY_MISSING + 1))
+    continue
+  fi
+  real_dir="$(cd -P "${target:h}" 2>/dev/null && pwd -P)" || real_dir=""
+  real_target="${real_dir}/${target:t}"
+  if [[ -z "${real_dir}" || "${real_target}" != "${REAL_NATIVE_DIR}/"* ]]; then
+    echo "[FAIL] DRY catalog target escapes native/: ${rel} -> ${real_target} (for ${sym})" >&2
+    DRY_MISSING=$((DRY_MISSING + 1))
+    continue
+  fi
+  local_allow_raw=1
+  if [[ "${rel}" == *.c ]]; then
+    local_allow_raw=0
+  fi
+  if ! awk -v sym="${sym}" -v allow_raw="${local_allow_raw}" '
+    function is_ident_char(ch) {
+      return (ch ~ /[A-Za-z0-9_]/)
+    }
+    function scan_line(line, dry_run,    n, i, c, c2, out, in_str, in_chr, in_num, prev_c, nxt_c, p, delim, loc_blk, loc_raw, loc_end) {
+      loc_blk = in_blk
+      loc_raw = in_raw
+      loc_end = raw_end
+      n = length(line)
+      if (!loc_blk && !loc_raw && line !~ /[\/"'\'']/) {
+        out = line
+      } else {
+        out = ""
+        i = 1
+        in_str = 0
+        in_chr = 0
+        in_num = 0
+        prev_c = ""
+        while (i <= n) {
+          c = substr(line, i, 1)
+          c2 = (i < n) ? substr(line, i, 2) : ""
+          if (loc_raw) {
+            if (substr(line, i, length(loc_end)) == loc_end) {
+              loc_raw = 0
+              i += length(loc_end)
+              out = out " "
+              prev_c = " "
+            } else {
+              i++
+            }
+          } else if (loc_blk) {
+            if (c2 == "*/") { loc_blk = 0; i += 2; out = out " "; prev_c = " " }
+            else { i++ }
+          } else if (in_str) {
+            if (c == "\\") { i += 2 }
+            else if (c == "\"") { in_str = 0; i++; out = out " "; prev_c = " " }
+            else { i++ }
+          } else if (in_chr) {
+            if (c == "\\") { i += 2 }
+            else if (c == "'\''") { in_chr = 0; i++; out = out " "; prev_c = " " }
+            else { i++ }
+          } else {
+            if (c2 == "//") { break }
+            else if (c2 == "/*") { loc_blk = 1; in_num = 0; i += 2; out = out " "; prev_c = " " }
+            else if (allow_raw && c2 == "R\"" && (!is_ident_char(prev_c) ||
+                     (prev_c ~ /[uUL]/ && (i <= 2 || !is_ident_char(substr(line, i - 2, 1)))) ||
+                     (i >= 3 && substr(line, i - 2, 2) == "u8" && (i <= 3 || !is_ident_char(substr(line, i - 3, 1)))))) {
+              p = index(substr(line, i + 2), "(")
+              if (p > 0 && p <= 17) {
+                delim = substr(line, i + 2, p - 1)
+                if (delim !~ /[ \t\r\n\v\f()\\]/) {
+                  loc_raw = 1
+                  in_num = 0
+                  loc_end = ")" delim "\""
+                  i += 2 + p
+                  out = out " "
+                  prev_c = " "
+                  continue
+                }
+              }
+              out = out c
+              prev_c = c
+              i++
+            } else if (c == "\"") { in_str = 1; in_num = 0; i++; out = out " "; prev_c = " " }
+            else if (c == "'\''") {
+              nxt_c = (i < n) ? substr(line, i + 1, 1) : ""
+              if (in_num && nxt_c ~ /[0-9A-Fa-f]/) {
+                out = out c
+                prev_c = c
+                i++
+              } else {
+                in_chr = 1; in_num = 0; i++; out = out " "; prev_c = " "
+              }
+            } else {
+              if (!in_num) {
+                if (c ~ /[0-9]/ && !is_ident_char(prev_c)) in_num = 1
+              } else {
+                if (c ~ /[0-9A-Za-z_.]/) { }
+                else if ((c == "+" || c == "-") && prev_c ~ /[eEpP]/) { }
+                else in_num = 0
+              }
+              out = out c
+              prev_c = c
+              i++
+            }
+          }
+        }
+      }
+      if (dry_run) return loc_raw
+      in_blk = loc_blk
+      in_raw = loc_raw
+      raw_end = loc_end
+      if (out ~ ("(^|[^A-Za-z0-9_])" sym "([^A-Za-z0-9_]|$)")) {
+        found = 1
+      }
+      return 0
+    }
+    BEGIN { in_blk = 0; in_raw = 0; raw_end = ""; logical = ""; found = 0 }
+    {
+      phys = $0
+      sub(/\r$/, "", phys)
+      if (in_raw) {
+        rpos = index(phys, raw_end)
+        if (rpos == 0) next
+        in_raw = 0
+        phys = " " substr(phys, rpos + length(raw_end))
+      }
+      plen = length(phys)
+      if (plen > 0 && substr(phys, plen, 1) == "\\") {
+        cand = logical phys
+        if (allow_raw && index(cand, "R\"") > 0 && scan_line(cand, 1)) {
+          logical = ""
+          scan_line(cand, 0)
+          if (found) exit 0
+          next
+        }
+        logical = logical substr(phys, 1, plen - 1)
+        next
+      }
+      full = logical phys
+      logical = ""
+      scan_line(full, 0)
+      if (found) exit 0
+    }
+    END {
+      if (!found && length(logical) > 0) {
+        scan_line(logical, 0)
+      }
+      exit(found ? 0 : 1)
+    }
+  ' "${real_target}"; then
+    echo "[FAIL] DRY catalog drift (Estado ${tag}): symbol '${sym}' not found in active code of '${rel}'!" >&2
+    DRY_MISSING=$((DRY_MISSING + 1))
+  fi
+  DRY_CHECKED=$((DRY_CHECKED + 1))
+  if [[ "${tag}" == "1" ]]; then
+    DRY_S1_CHECKED=$((DRY_S1_CHECKED + 1))
+  else
+    DRY_S2_CHECKED=$((DRY_S2_CHECKED + 1))
+  fi
+done <<< "${DRY_ROWS}"
+if [[ "${DRY_S1_CHECKED}" -lt 150 || "${DRY_S2_CHECKED}" -lt 20 || "${DRY_MISSING}" -ne 0 ]]; then
+  echo "[FAIL] DRY catalog drift check failed (S1=${DRY_S1_CHECKED}, S2=${DRY_S2_CHECKED}, missing=${DRY_MISSING})!" >&2
+  exit 1
+fi
+DRY_SRC_FILES=( (include|src|tools|tests)/**/*.(c|h|inc|cu|cuh|mm|metal|cpp|hpp)(N.) )
+if [[ "${#DRY_SRC_FILES[@]}" -eq 0 ]]; then
+  echo "[FAIL] DRY catalog usage check found 0 native source files!" >&2
+  exit 1
+fi
+if ! awk '
+  function is_ident_char(ch) { return (ch ~ /[A-Za-z0-9_]/) }
+  function scan_clean(line, dry_run,    n, i, c, c2, out, in_str, in_chr, in_num, prev_c, nxt_c, p, delim, loc_blk, loc_raw, loc_end, nt, toks, k, t) {
+    loc_blk = in_blk; loc_raw = in_raw; loc_end = raw_end
+    n = length(line)
+    if (!loc_blk && !loc_raw && line !~ /[\/"'\'']/) {
+      out = line
+    } else {
+      out = ""; i = 1; in_str = 0; in_chr = 0; in_num = 0; prev_c = ""
+      while (i <= n) {
+        c = substr(line, i, 1)
+        c2 = (i < n) ? substr(line, i, 2) : ""
+        if (loc_raw) {
+          if (substr(line, i, length(loc_end)) == loc_end) { loc_raw = 0; i += length(loc_end); out = out " "; prev_c = " " }
+          else { i++ }
+        } else if (loc_blk) {
+          if (c2 == "*/") { loc_blk = 0; i += 2; out = out " "; prev_c = " " }
+          else { i++ }
+        } else if (in_str) {
+          if (c == "\\") { i += 2 }
+          else if (c == "\"") { in_str = 0; i++; out = out " "; prev_c = " " }
+          else { i++ }
+        } else if (in_chr) {
+          if (c == "\\") { i += 2 }
+          else if (c == "'\''") { in_chr = 0; i++; out = out " "; prev_c = " " }
+          else { i++ }
+        } else {
+          if (c2 == "//") { break }
+          else if (c2 == "/*") { loc_blk = 1; in_num = 0; i += 2; out = out " "; prev_c = " " }
+          else if (allow_raw && c2 == "R\"" && (!is_ident_char(prev_c) ||
+                   (prev_c ~ /[uUL]/ && (i <= 2 || !is_ident_char(substr(line, i - 2, 1)))) ||
+                   (i >= 3 && substr(line, i - 2, 2) == "u8" && (i <= 3 || !is_ident_char(substr(line, i - 3, 1)))))) {
+            p = index(substr(line, i + 2), "(")
+            if (p > 0 && p <= 17) {
+              delim = substr(line, i + 2, p - 1)
+              if (delim !~ /[ \t\r\n\v\f()\\]/) {
+                loc_raw = 1; in_num = 0; loc_end = ")" delim "\""; i += 2 + p; out = out " "; prev_c = " "; continue
+              }
+            }
+            out = out c; prev_c = c; i++
+          } else if (c == "\"") { in_str = 1; in_num = 0; i++; out = out " "; prev_c = " " }
+          else if (c == "'\''") {
+            nxt_c = (i < n) ? substr(line, i + 1, 1) : ""
+            if (in_num && nxt_c ~ /[0-9A-Fa-f]/) { out = out c; prev_c = c; i++ }
+            else { in_chr = 1; in_num = 0; i++; out = out " "; prev_c = " " }
+          } else {
+            if (!in_num) { if (c ~ /[0-9]/ && !is_ident_char(prev_c)) in_num = 1 }
+            else { if (c ~ /[0-9A-Za-z_.]/) {} else if ((c == "+" || c == "-") && prev_c ~ /[eEpP]/) {} else in_num = 0 }
+            out = out c; prev_c = c; i++
+          }
+        }
+      }
+    }
+    if (dry_run) return loc_raw
+    in_blk = loc_blk; in_raw = loc_raw; raw_end = loc_end
+    if (out ~ /^[ \t]*#[ \t]*(ifndef|ifdef|undef)[ \t]+/) return 0
+    nt = split(out, toks, /[^A-Za-z0-9_]+/)
+    for (k = 1; k <= nt; ++k) {
+      t = toks[k]
+      if (t in s1) cnt[t]++
+    }
+    return 0
+  }
+  NR == FNR {
+    if ($0 ~ /^### Estado 1/) { st = 1; next }
+    if ($0 ~ /^### Estado 2/ || $0 ~ /^### Estado 3/ || $0 ~ /^## /) { st = 0; next }
+    if (st == 1 && $0 ~ /^\| `[A-Za-z_][A-Za-z0-9_]*` \|/) {
+      s = $0
+      sub(/^\| `/, "", s)
+      sub(/`.*$/, "", s)
+      s1[s] = 1
+      cnt[s] = 0
+    }
+    next
+  }
+  FNR == 1 {
+    if (length(logical) > 0) { scan_clean(logical, 0); logical = "" }
+    in_blk = 0; in_raw = 0; raw_end = ""; logical = ""
+    allow_raw = (FILENAME ~ /\.c$/) ? 0 : 1
+  }
+  {
+    phys = $0
+    sub(/\r$/, "", phys)
+    if (in_raw) {
+      rpos = index(phys, raw_end)
+      if (rpos == 0) next
+      in_raw = 0
+      phys = " " substr(phys, rpos + length(raw_end))
+    }
+    plen = length(phys)
+    if (plen > 0 && substr(phys, plen, 1) == "\\") {
+      cand = logical phys
+      if (allow_raw && index(cand, "R\"") > 0 && scan_clean(cand, 1)) {
+        logical = ""
+        scan_clean(cand, 0)
+        next
+      }
+      logical = logical substr(phys, 1, plen - 1)
+      next
+    }
+    full = logical phys
+    logical = ""
+    scan_clean(full, 0)
+  }
+  END {
+    if (length(logical) > 0) scan_clean(logical, 0)
+    bad = 0
+    for (s in s1) {
+      if (cnt[s] < 3) {
+        printf "[FAIL] DRY catalog Estado 1 misclassification: '\''%s'\'' has only %d active non-comment occurrences (< 2 uses beyond definition; move to Estado 2 or wire >= 2 uses)!\n", s, cnt[s] > "/dev/stderr"
+        bad++
+      }
+    }
+    exit(bad == 0 ? 0 : 1)
+  }
+' "${DRY_CATALOG}" "${DRY_SRC_FILES[@]}"; then
+  exit 1
+fi
+echo "[OK] DRY Symbol Catalog verified (${DRY_S1_CHECKED} Estado 1 + ${DRY_S2_CHECKED} Estado 2 = ${DRY_CHECKED} symbols matched, 0 duplicates, 0 Estado-1 under-use, 0 drift)."
 
 if [[ "${MODE}" == "--quick" ]]; then
   make clean all test_c99

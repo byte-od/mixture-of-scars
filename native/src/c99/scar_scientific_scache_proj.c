@@ -36,13 +36,8 @@
 
 /* ============================================================================
  * 0. Checked Arithmetic, IEEE-754 Sanitization & Symmetric Jacobi Eigensolver
+ *    (scar_checked_mul_sz & scar_ld_f32 reused 100% DRY from scar_codec_internal.h)
  * ============================================================================ */
-
-static inline int scar_sc2_checked_mul_sz(size_t a, size_t b, size_t* out) {
-    if (a != 0u && b > SIZE_MAX / a) return -1;
-    *out = a * b;
-    return 0;
-}
 
 static inline int scar_sc2_checked_add_sz(size_t a, size_t b, size_t* out) {
     if (b > SIZE_MAX - a) return -1;
@@ -50,12 +45,22 @@ static inline int scar_sc2_checked_add_sz(size_t a, size_t b, size_t* out) {
     return 0;
 }
 
-static inline int scar_sc2_checked_add_align64(size_t* off, size_t add_bytes) {
-    if (add_bytes > SIZE_MAX - 63u) return -1;
-    size_t aligned = SCAR_ALIGN64(add_bytes);
-    if (aligned > SIZE_MAX - *off) return -1;
-    *off += aligned;
-    return 0;
+static void scar_sc2_gram_sym_f64(
+    const double* mat,
+    uint32_t dim,
+    uint32_t num_frames,
+    double* gram_out
+) {
+    for (uint32_t i = 0u; i < dim; ++i) {
+        const double* ri = mat + (size_t)i * (size_t)num_frames;
+        for (uint32_t j = i; j < dim; ++j) {
+            const double* rj = mat + (size_t)j * (size_t)num_frames;
+            double acc = 0.0;
+            for (uint32_t t = 0u; t < num_frames; ++t) acc += ri[t] * rj[t];
+            gram_out[(size_t)i * (size_t)dim + j] = acc;
+            gram_out[(size_t)j * (size_t)dim + i] = acc;
+        }
+    }
 }
 
 static inline double scar_sc2_sanitize_f64(double x) {
@@ -152,16 +157,16 @@ int scar_phys_scache_init(ScarPhysicalSCacheO1* sc, const ScarPhysicalSCacheConf
     size_t M = (size_t)sc->cfg.num_slots;
     size_t mc = 0u, cc = 0u, mm = 0u;
     size_t b_c_f64 = 0u, b_mc_u16 = 0u, b_m_i16 = 0u, b_m_i64 = 0u, b_m_f32 = 0u, b_m_u32 = 0u, b_cc_f32 = 0u;
-    if (scar_sc2_checked_mul_sz(M, C, &mc) != 0 ||
-        scar_sc2_checked_mul_sz(C, C, &cc) != 0 ||
-        scar_sc2_checked_mul_sz(M, M, &mm) != 0 ||
-        scar_sc2_checked_mul_sz(C, sizeof(double), &b_c_f64) != 0 ||
-        scar_sc2_checked_mul_sz(mc, sizeof(uint16_t), &b_mc_u16) != 0 ||
-        scar_sc2_checked_mul_sz(M, sizeof(int16_t), &b_m_i16) != 0 ||
-        scar_sc2_checked_mul_sz(M, sizeof(int64_t), &b_m_i64) != 0 ||
-        scar_sc2_checked_mul_sz(M, sizeof(float), &b_m_f32) != 0 ||
-        scar_sc2_checked_mul_sz(M, sizeof(uint32_t), &b_m_u32) != 0 ||
-        scar_sc2_checked_mul_sz(cc, sizeof(float), &b_cc_f32) != 0) {
+    if (scar_checked_mul_sz(M, C, &mc) != 0 ||
+        scar_checked_mul_sz(C, C, &cc) != 0 ||
+        scar_checked_mul_sz(M, M, &mm) != 0 ||
+        scar_checked_mul_sz(C, sizeof(double), &b_c_f64) != 0 ||
+        scar_checked_mul_sz(mc, sizeof(uint16_t), &b_mc_u16) != 0 ||
+        scar_checked_mul_sz(M, sizeof(int16_t), &b_m_i16) != 0 ||
+        scar_checked_mul_sz(M, sizeof(int64_t), &b_m_i64) != 0 ||
+        scar_checked_mul_sz(M, sizeof(float), &b_m_f32) != 0 ||
+        scar_checked_mul_sz(M, sizeof(uint32_t), &b_m_u32) != 0 ||
+        scar_checked_mul_sz(cc, sizeof(float), &b_cc_f32) != 0) {
         return -1;
     }
 
@@ -191,26 +196,31 @@ int scar_phys_scache_init(ScarPhysicalSCacheO1* sc, const ScarPhysicalSCacheConf
         scar_sc2_checked_add_sz(scr_d, M, &scr_d) != 0 ||
         scar_sc2_checked_add_sz(scr_d, M, &scr_d) != 0 ||
         scar_sc2_checked_add_sz(scr_d, 32u, &scr_d) != 0 ||
-        scar_sc2_checked_mul_sz(scr_d, sizeof(double), &b_scr) != 0) {
+        scar_checked_mul_sz(scr_d, sizeof(double), &b_scr) != 0) {
         return -1;
     }
 
     /* Single fixed O(1) arena allocation (delta_bytes == 0 across all T -> inf!) */
     size_t off = 0u;
-    size_t off_ema_m = off; if (scar_sc2_checked_add_align64(&off, b_c_f64) != 0) return -1;
-    size_t off_ema_v = off; if (scar_sc2_checked_add_align64(&off, b_c_f64) != 0) return -1;
-    size_t off_nom_m = off; if (scar_sc2_checked_add_align64(&off, b_c_f64) != 0) return -1;
-    size_t off_nom_v = off; if (scar_sc2_checked_add_align64(&off, b_c_f64) != 0) return -1;
-    size_t off_sval  = off; if (scar_sc2_checked_add_align64(&off, b_mc_u16) != 0) return -1;
-    size_t off_sexp  = off; if (scar_sc2_checked_add_align64(&off, b_m_i16) != 0) return -1;
-    size_t off_sts   = off; if (scar_sc2_checked_add_align64(&off, b_m_i64) != 0) return -1;
-    size_t off_ssur  = off; if (scar_sc2_checked_add_align64(&off, b_m_f32) != 0) return -1;
-    size_t off_shit  = off; if (scar_sc2_checked_add_align64(&off, b_m_u32) != 0) return -1;
-    size_t off_wfast = off; if (scar_sc2_checked_add_align64(&off, b_cc_f32) != 0) return -1;
-    size_t off_scr   = off; if (scar_sc2_checked_add_align64(&off, b_scr) != 0) return -1;
+    size_t off_ema_m = 0u, off_ema_v = 0u, off_nom_m = 0u, off_nom_v = 0u;
+    size_t off_sval = 0u, off_sexp = 0u, off_sts = 0u, off_ssur = 0u, off_shit = 0u;
+    size_t off_wfast = 0u, off_scr = 0u;
+    if (scar_checked_add_align64(&off, b_c_f64,  &off_ema_m) != 0 ||
+        scar_checked_add_align64(&off, b_c_f64,  &off_ema_v) != 0 ||
+        scar_checked_add_align64(&off, b_c_f64,  &off_nom_m) != 0 ||
+        scar_checked_add_align64(&off, b_c_f64,  &off_nom_v) != 0 ||
+        scar_checked_add_align64(&off, b_mc_u16, &off_sval)  != 0 ||
+        scar_checked_add_align64(&off, b_m_i16,  &off_sexp)  != 0 ||
+        scar_checked_add_align64(&off, b_m_i64,  &off_sts)   != 0 ||
+        scar_checked_add_align64(&off, b_m_f32,  &off_ssur)  != 0 ||
+        scar_checked_add_align64(&off, b_m_u32,  &off_shit)  != 0 ||
+        scar_checked_add_align64(&off, b_cc_f32, &off_wfast) != 0 ||
+        scar_checked_add_align64(&off, b_scr,    &off_scr)   != 0) {
+        return -1;
+    }
 
-    void* mem = NULL;
-    if (posix_memalign(&mem, 64u, off) != 0 || mem == NULL) {
+    void* mem = scar_aligned_alloc64(off);
+    if (mem == NULL) {
         return -1;
     }
     memset(mem, 0, off);
@@ -249,12 +259,12 @@ size_t scar_phys_scache_physical_bytes(const ScarPhysicalSCacheO1* sc) {
     size_t C = (size_t)sc->cfg.channels;
     size_t M = (size_t)sc->cfg.num_slots;
     size_t mc = 0u, cc = 0u, b1 = 0u, b2 = 0u, b3 = 0u, b4 = 0u, tot = 0u;
-    if (scar_sc2_checked_mul_sz(M, C, &mc) != 0 ||
-        scar_sc2_checked_mul_sz(C, C, &cc) != 0 ||
-        scar_sc2_checked_mul_sz(mc, sizeof(uint16_t), &b1) != 0 ||
-        scar_sc2_checked_mul_sz(M, sizeof(int16_t) + sizeof(int64_t) + sizeof(float) + sizeof(uint32_t), &b2) != 0 ||
-        scar_sc2_checked_mul_sz(cc, sizeof(float), &b3) != 0 ||
-        scar_sc2_checked_mul_sz(C, 4u * sizeof(double), &b4) != 0 ||
+    if (scar_checked_mul_sz(M, C, &mc) != 0 ||
+        scar_checked_mul_sz(C, C, &cc) != 0 ||
+        scar_checked_mul_sz(mc, sizeof(uint16_t), &b1) != 0 ||
+        scar_checked_mul_sz(M, sizeof(int16_t) + sizeof(int64_t) + sizeof(float) + sizeof(uint32_t), &b2) != 0 ||
+        scar_checked_mul_sz(cc, sizeof(float), &b3) != 0 ||
+        scar_checked_mul_sz(C, 4u * sizeof(double), &b4) != 0 ||
         scar_sc2_checked_add_sz(b1, b2, &tot) != 0 ||
         scar_sc2_checked_add_sz(tot, b3, &tot) != 0 ||
         scar_sc2_checked_add_sz(tot, b4, &tot) != 0) {
@@ -582,7 +592,7 @@ float scar_phys_scache_ingest_f64(
                 for (uint32_t c = 0u; c < C; ++c) {
                     q_f[c] = scar_f16_bits_to_f32(s_f16[c]);
                 }
-                if (scar_unit_row_2e_f32(q_f, q_f, (int)C, 1e-12f) > 0.0f) {
+                if (scar_unit_row_2e_f32(q_f, q_f, (int)C, SCAR_UNIT_NORM_EPS_F32) > 0.0f) {
                     scar_phys_unpack_slot_f64(sc, evict_slot, tmp_slot);
                     double yn2 = 0.0;
                     int y_overflow = 0;
@@ -629,90 +639,98 @@ float scar_phys_scache_ingest_f32(
     return scar_phys_scache_ingest_f64(sc, f64, timestamp_idx, optional_uscar_store);
 }
 
-static float scar_sc2_read_f32_unaligned(const uint8_t* base, uint64_t byte_off) {
-    float v = 0.0f;
-    memcpy(&v, base + (size_t)byte_off, sizeof(float));
-    return v;
-}
-
-/* 0-malloc, alignment-safe Law-1 .uscar v2 cartridge slot validator (bounds, disjointness, exact chained slot_crc32) */
+/* 0-malloc, alignment-safe Law-1 .uscar v2 cartridge slot validator delegating
+ * geometry + chained slot_crc32 to canonical uscar_v2_validate_cartridge_slot() */
 static int scar_sc2_validate_uscar_slot(
     const uint8_t* ubase,
     size_t ulen,
-    uint32_t C,
-    uint32_t max_rank,
-    uint64_t meta_off,
-    uint32_t num_carts,
+    const UScarHeaderV2* uh,
     const UScarCartridgeMeta* mc
 ) {
-    if (ubase == NULL || mc == NULL || C == 0u || max_rank == 0u || num_carts == 0u) return -1;
+    if (ubase == NULL || uh == NULL || mc == NULL) return -1;
+    const uint32_t C = (uint32_t)uh->d_world;
+    if (C == 0u || uh->max_rank == 0u || uh->num_cartridges == 0u || uh->num_buckets == 0u) return -1;
     if ((mc->flags & USCAR_FLAG_WIPED_0X00) != 0u) return -1;
-    if (mc->r_eff == 0u || mc->r_eff > max_rank) return -1;
     if (!scar_isfinite_f32(mc->horizon_kappa)) return -1;
+
+    size_t slot_off = 0u, slot_len = 0u;
+    if (uscar_v2_validate_cartridge_slot(ubase, ulen, uh, mc, 1, &slot_off, &slot_len) != 0) {
+        return -1;
+    }
 
     const uint64_t ulen64 = (uint64_t)ulen;
     const uint64_t hdr_sz = (uint64_t)sizeof(UScarHeaderV2);
-    if (ulen64 < hdr_sz) return -1;
-    if (meta_off < hdr_sz || meta_off > ulen64 ||
-        (uint64_t)num_carts > (ulen64 - meta_off) / (uint64_t)sizeof(UScarCartridgeMeta)) {
+    if (uh->dir_offset < hdr_sz || uh->dir_offset > ulen64 ||
+        (uint64_t)uh->num_buckets > (ulen64 - uh->dir_offset) / (uint64_t)sizeof(UScarBucketDirEntry) ||
+        uh->meta_offset < hdr_sz || uh->meta_offset > ulen64 ||
+        (uint64_t)uh->num_cartridges > (ulen64 - uh->meta_offset) / (uint64_t)sizeof(UScarCartridgeMeta)) {
         return -1;
     }
-    const uint64_t meta_bytes = (uint64_t)num_carts * (uint64_t)sizeof(UScarCartridgeMeta);
-
-    if ((mc->pole_off & 3ULL) != 0ULL ||
-        (mc->a_off & 3ULL) != 0ULL ||
-        (mc->b_off & 3ULL) != 0ULL) {
-        return -1;
-    }
-
-    const uint64_t pole_bytes = (uint64_t)C * (uint64_t)sizeof(float);
-    if (pole_bytes == 0ULL) return -1;
-    if (mc->pole_off < hdr_sz || mc->pole_off > ulen64 || pole_bytes > ulen64 - mc->pole_off) {
-        return -1;
-    }
-    if (mc->a_off < hdr_sz || mc->a_off > ulen64 ||
-        (uint64_t)mc->r_eff > (ulen64 - mc->a_off) / pole_bytes) {
-        return -1;
-    }
-    if (mc->b_off < hdr_sz || mc->b_off > ulen64 ||
-        (uint64_t)mc->r_eff > (ulen64 - mc->b_off) / pole_bytes) {
-        return -1;
-    }
-    const uint64_t ab_bytes = (uint64_t)mc->r_eff * pole_bytes;
-
-    ScarSpan64 spans[5];
-    spans[0].lo = 0ULL;         spans[0].hi = hdr_sz;
-    spans[1].lo = meta_off;     spans[1].hi = meta_off + meta_bytes;
-    spans[2].lo = mc->pole_off; spans[2].hi = mc->pole_off + pole_bytes;
-    spans[3].lo = mc->a_off;    spans[3].hi = mc->a_off + ab_bytes;
-    spans[4].lo = mc->b_off;    spans[4].hi = mc->b_off + ab_bytes;
-    if (!scar_spans64_verify_disjoint(spans, 5u)) {
-        return -1;
-    }
-
-    /* Bit-exact chained CRC32 over (pole[C], A[r_eff*C], B[C*r_eff]) matching uscar_v2_compute_slot_crc */
-    uint32_t scrc = scar_crc32_compute(ubase + (size_t)mc->pole_off, (size_t)pole_bytes, 0u);
-    scrc = scar_crc32_compute(ubase + (size_t)mc->a_off, (size_t)ab_bytes, scrc);
-    scrc = scar_crc32_compute(ubase + (size_t)mc->b_off, (size_t)ab_bytes, scrc);
-    if (scrc != mc->slot_crc32) {
+    ScarSpan64 spans[4];
+    spans[0].lo = 0ULL;            spans[0].hi = hdr_sz;
+    spans[1].lo = uh->dir_offset;  spans[1].hi = uh->dir_offset + (uint64_t)uh->num_buckets * (uint64_t)sizeof(UScarBucketDirEntry);
+    spans[2].lo = uh->meta_offset; spans[2].hi = uh->meta_offset + (uint64_t)uh->num_cartridges * (uint64_t)sizeof(UScarCartridgeMeta);
+    spans[3].lo = (uint64_t)slot_off; spans[3].hi = (uint64_t)slot_off + (uint64_t)slot_len;
+    if (!scar_spans64_verify_disjoint(spans, 4u)) {
         return -1;
     }
 
     /* Fail-closed IEEE-754 finiteness check across ALL pole[0..C-1], A[0..r_eff*C-1], B[0..C*r_eff-1]
      * BEFORE Pass 1 (eliminates Pass-1/Pass-2 asymmetry and hidden-pole NaN/+-Inf decoy corruption). */
     for (uint32_t c = 0u; c < C; ++c) {
-        if (!scar_isfinite_f32(scar_sc2_read_f32_unaligned(ubase, mc->pole_off + (uint64_t)c * 4ULL))) {
+        if (!scar_isfinite_f32(scar_ld_f32(ubase + (size_t)(mc->pole_off + (uint64_t)c * 4ULL)))) {
             return -1;
         }
     }
     const uint64_t ab_elems = (uint64_t)mc->r_eff * (uint64_t)C;
     for (uint64_t k = 0ULL; k < ab_elems; ++k) {
         const uint64_t off_k = k * 4ULL;
-        if (!scar_isfinite_f32(scar_sc2_read_f32_unaligned(ubase, mc->a_off + off_k)) ||
-            !scar_isfinite_f32(scar_sc2_read_f32_unaligned(ubase, mc->b_off + off_k))) {
+        if (!scar_isfinite_f32(scar_ld_f32(ubase + (size_t)(mc->a_off + off_k))) ||
+            !scar_isfinite_f32(scar_ld_f32(ubase + (size_t)(mc->b_off + off_k)))) {
             return -1;
         }
     }
+    return 0;
+}
+
+/* Single-source 2^E-scaled partial-mask cosine between a validated .uscar v2 cartridge pole and cue_unit */
+static int scar_sc2_uscar_slot_obs_cos(
+    const uint8_t* ubase,
+    uint64_t pole_off,
+    const uint8_t* observed_mask_u8,
+    const double* cue_unit,
+    uint32_t C,
+    double* out_cos_obs,
+    double* out_p_norm_opt,
+    int* out_e_p_opt
+) {
+    double p_amax = 0.0;
+    for (uint32_t c = 0u; c < C; ++c) {
+        if (observed_mask_u8[c]) {
+            float rf = scar_ld_f32(ubase + (size_t)(pole_off + (uint64_t)c * 4ULL));
+            if (!scar_isfinite_f32(rf)) return -1;
+            double a = fabs((double)rf);
+            if (a > p_amax) p_amax = a;
+        }
+    }
+    if (!(p_amax > 0.0)) return -1;
+    int e_p = 0;
+    (void)frexp(p_amax, &e_p);
+    double p_n2 = 0.0, p_dot = 0.0;
+    for (uint32_t c = 0u; c < C; ++c) {
+        if (observed_mask_u8[c]) {
+            double pv = ldexp((double)scar_ld_f32(ubase + (size_t)(pole_off + (uint64_t)c * 4ULL)), -e_p);
+            p_n2  += pv * pv;
+            p_dot += pv * cue_unit[c];
+        }
+    }
+    if (!(p_n2 > 0.0)) return -1;
+    double p_norm = sqrt(p_n2);
+    double cos_obs = p_dot / p_norm;
+    if (!isfinite(cos_obs)) return -1;
+    *out_cos_obs = cos_obs;
+    if (out_p_norm_opt != NULL) *out_p_norm_opt = p_norm;
+    if (out_e_p_opt != NULL)    *out_e_p_opt    = e_p;
     return 0;
 }
 
@@ -843,7 +861,12 @@ int scar_phys_scache_recall_partial_uscar_f32(
             (uint32_t)uh.d_world == C &&
             (uint32_t)uh.d_bus == C &&
             uh.num_cartridges > 0u &&
+            uh.num_buckets > 0u &&
+            uh.max_leaf_cap > 0u &&
             uh.max_rank > 0u &&
+            uh.dir_offset >= sizeof(UScarHeaderV2) &&
+            uh.dir_offset <= ulen &&
+            (uint64_t)uh.num_buckets <= (ulen - uh.dir_offset) / sizeof(UScarBucketDirEntry) &&
             uh.meta_offset >= sizeof(UScarHeaderV2) &&
             uh.meta_offset <= ulen &&
             (uint64_t)uh.num_cartridges <= (ulen - uh.meta_offset) / sizeof(UScarCartridgeMeta)) {
@@ -852,36 +875,15 @@ int scar_phys_scache_recall_partial_uscar_f32(
             for (uint32_t i = 0u; i < uh.num_cartridges; ++i) {
                 UScarCartridgeMeta mc;
                 memcpy(&mc, ubase + (size_t)(uh.meta_offset + (uint64_t)i * sizeof(UScarCartridgeMeta)), sizeof(mc));
-                if (scar_sc2_validate_uscar_slot(ubase, optional_uscar_store->byte_len, C,
-                                                 (uint32_t)uh.max_rank, uh.meta_offset,
-                                                 uh.num_cartridges, &mc) != 0) {
+                if (scar_sc2_validate_uscar_slot(ubase, optional_uscar_store->byte_len, &uh, &mc) != 0) {
                     continue;
                 }
-
-                double p_amax = 0.0;
-                int pole_ok = 1;
-                for (uint32_t c = 0u; c < C; ++c) {
-                    if (observed_mask_u8[c]) {
-                        float rf = scar_sc2_read_f32_unaligned(ubase, mc.pole_off + (uint64_t)c * 4ULL);
-                        if (!scar_isfinite_f32(rf)) { pole_ok = 0; break; }
-                        double a = fabs((double)rf);
-                        if (a > p_amax) p_amax = a;
-                    }
+                double cos_obs = 0.0;
+                if (scar_sc2_uscar_slot_obs_cos(ubase, mc.pole_off, observed_mask_u8, cue_unit, C, &cos_obs, NULL, NULL) != 0) {
+                    continue;
                 }
-                if (!pole_ok || !(p_amax > 0.0)) continue;
-                int e_p = 0;
-                (void)frexp(p_amax, &e_p);
-                double p_n2 = 0.0, p_dot = 0.0;
-                for (uint32_t c = 0u; c < C; ++c) {
-                    if (observed_mask_u8[c]) {
-                        double pv = ldexp((double)scar_sc2_read_f32_unaligned(ubase, mc.pole_off + (uint64_t)c * 4ULL), -e_p);
-                        p_n2  += pv * pv;
-                        p_dot += pv * cue_unit[c];
-                    }
-                }
-                if (!(p_n2 > 0.0)) continue;
-                double abs_cos = fabs(p_dot / sqrt(p_n2));
-                if (isfinite(abs_cos) && abs_cos > best_uscar_sim) {
+                double abs_cos = fabs(cos_obs);
+                if (abs_cos > best_uscar_sim) {
                     best_uscar_sim = abs_cos;
                 }
             }
@@ -892,38 +894,16 @@ int scar_phys_scache_recall_partial_uscar_f32(
                 for (uint32_t i = 0u; i < uh.num_cartridges; ++i) {
                     UScarCartridgeMeta mc;
                     memcpy(&mc, ubase + (size_t)(uh.meta_offset + (uint64_t)i * sizeof(UScarCartridgeMeta)), sizeof(mc));
-                    if (scar_sc2_validate_uscar_slot(ubase, optional_uscar_store->byte_len, C,
-                                                     (uint32_t)uh.max_rank, uh.meta_offset,
-                                                     uh.num_cartridges, &mc) != 0) {
+                    if (scar_sc2_validate_uscar_slot(ubase, optional_uscar_store->byte_len, &uh, &mc) != 0) {
                         continue;
                     }
-
-                    double p_amax = 0.0;
-                    int pole_ok = 1;
-                    for (uint32_t c = 0u; c < C; ++c) {
-                        if (observed_mask_u8[c]) {
-                            float rf = scar_sc2_read_f32_unaligned(ubase, mc.pole_off + (uint64_t)c * 4ULL);
-                            if (!scar_isfinite_f32(rf)) { pole_ok = 0; break; }
-                            double a = fabs((double)rf);
-                            if (a > p_amax) p_amax = a;
-                        }
-                    }
-                    if (!pole_ok || !(p_amax > 0.0)) continue;
+                    double cos_obs = 0.0, p_norm = 1.0;
                     int e_p = 0;
-                    (void)frexp(p_amax, &e_p);
-                    double p_n2 = 0.0, p_dot = 0.0;
-                    for (uint32_t c = 0u; c < C; ++c) {
-                        if (observed_mask_u8[c]) {
-                            double pv = ldexp((double)scar_sc2_read_f32_unaligned(ubase, mc.pole_off + (uint64_t)c * 4ULL), -e_p);
-                            p_n2  += pv * pv;
-                            p_dot += pv * cue_unit[c];
-                        }
+                    if (scar_sc2_uscar_slot_obs_cos(ubase, mc.pole_off, observed_mask_u8, cue_unit, C, &cos_obs, &p_norm, &e_p) != 0) {
+                        continue;
                     }
-                    if (!(p_n2 > 0.0)) continue;
-                    double p_norm = sqrt(p_n2);
-                    double cos_obs = p_dot / p_norm;
                     double abs_cos = fabs(cos_obs);
-                    if (!isfinite(abs_cos) || abs_cos <= (double)uscar_kappa) continue;
+                    if (abs_cos <= (double)uscar_kappa) continue;
 
                     double w_cart = (double)scar_c1_cap_resonance((float)abs_cos, uscar_kappa);
                     if (!(w_cart > 0.0)) continue;
@@ -940,14 +920,14 @@ int scar_phys_scache_recall_partial_uscar_f32(
                             uint64_t a_row_off = mc.a_off + r * (uint64_t)C * 4ULL;
                             for (uint32_t c = 0u; c < C; ++c) {
                                 if (observed_mask_u8[c]) {
-                                    float af = scar_sc2_read_f32_unaligned(ubase, a_row_off + (uint64_t)c * 4ULL);
+                                    float af = scar_ld_f32(ubase + (size_t)(a_row_off + (uint64_t)c * 4ULL));
                                     if (!scar_isfinite_f32(af)) { ab_ok = 0; ab_nonfinite = 1; break; }
                                     z_r += (double)af * cue_unit[c];
                                 }
                             }
                             if (!ab_ok || !isfinite(z_r)) { ab_ok = 0; break; }
                             for (uint32_t c = 0u; c < C; ++c) {
-                                float bf = scar_sc2_read_f32_unaligned(ubase, mc.b_off + ((uint64_t)c * r_eff + r) * 4ULL);
+                                float bf = scar_ld_f32(ubase + (size_t)(mc.b_off + ((uint64_t)c * r_eff + r) * 4ULL));
                                 if (!scar_isfinite_f32(bf)) { ab_ok = 0; ab_nonfinite = 1; break; }
                                 uscar_tmp[c] += (double)bf * z_r;
                             }
@@ -999,7 +979,7 @@ int scar_phys_scache_recall_partial_uscar_f32(
                         int e_tot_p = e_q - e_p;
                         for (uint32_t c = 0u; c < C; ++c) {
                             if (!observed_mask_u8[c]) {
-                                double pv = (double)scar_sc2_read_f32_unaligned(ubase, mc.pole_off + (uint64_t)c * 4ULL);
+                                double pv = (double)scar_ld_f32(ubase + (size_t)(mc.pole_off + (uint64_t)c * 4ULL));
                                 if (!isfinite(pv)) continue;
                                 double scaled_p = scar_clamp_f64_1e150(ldexp(pv, e_tot_p));
                                 double contrib = scar_clamp_f64_1e150(w_cart * gain_p * scaled_p);
@@ -1250,12 +1230,12 @@ int scar_oblique_projector_fit_2e_f32(
         return -1;
     }
     size_t cal_numel = 0u, dim2 = 0u, us_numel = 0u;
-    if (scar_sc2_checked_mul_sz((size_t)dim, (size_t)num_frames, &cal_numel) != 0 ||
-        scar_sc2_checked_mul_sz((size_t)dim, (size_t)dim, &dim2) != 0) {
+    if (scar_checked_mul_sz((size_t)dim, (size_t)num_frames, &cal_numel) != 0 ||
+        scar_checked_mul_sz((size_t)dim, (size_t)dim, &dim2) != 0) {
         return -1;
     }
     if (u_signal_opt != NULL && signal_rank > 0u) {
-        if (scar_sc2_checked_mul_sz((size_t)dim, (size_t)signal_rank, &us_numel) != 0) return -1;
+        if (scar_checked_mul_sz((size_t)dim, (size_t)signal_rank, &us_numel) != 0) return -1;
     }
 
     memset(out_proj, 0, sizeof(*out_proj));
@@ -1352,16 +1332,7 @@ int scar_oblique_projector_fit_2e_f32(
     int rc = 0;
     if (branch == 1) {
         /* Branch A: GoldenSlice orthogonal projector P_perp = I - U U^T on C_eq */
-        for (uint32_t i = 0u; i < dim; ++i) {
-            const double* ri = c_eq + (size_t)i * (size_t)num_frames;
-            for (uint32_t j = i; j < dim; ++j) {
-                const double* rj = c_eq + (size_t)j * (size_t)num_frames;
-                double acc = 0.0;
-                for (uint32_t t = 0u; t < num_frames; ++t) acc += ri[t] * rj[t];
-                gram[(size_t)i * (size_t)dim + j] = acc;
-                gram[(size_t)j * (size_t)dim + i] = acc;
-            }
-        }
+        scar_sc2_gram_sym_f64(c_eq, dim, num_frames, gram);
         if (scar_sc2_psd_eig_f64(dim, gram, u_eig, evals) != 0) { rc = -1; goto done; }
         uint32_t r_eff = 0u;
         double s0 = evals[0];
@@ -1393,16 +1364,7 @@ int scar_oblique_projector_fit_2e_f32(
          *   4. Keep ONLY modes with sin_m >= min_sin_theta, rotate U_J[:, j] = U_cand V[:, m],
          *      U_tilde_J[:, j] = (P_cand V[:, m]) / (lambda_m + ridge_lambda).
          *      Provably guarantees actual thermal noise gain <= 1 / sin^2(theta_min) for ALL ranks >= 1! */
-        for (uint32_t i = 0u; i < dim; ++i) {
-            const double* ri = c_eq + (size_t)i * (size_t)num_frames;
-            for (uint32_t j = i; j < dim; ++j) {
-                const double* rj = c_eq + (size_t)j * (size_t)num_frames;
-                double acc = 0.0;
-                for (uint32_t t = 0u; t < num_frames; ++t) acc += ri[t] * rj[t];
-                gram[(size_t)i * (size_t)dim + j] = acc;
-                gram[(size_t)j * (size_t)dim + i] = acc;
-            }
-        }
+        scar_sc2_gram_sym_f64(c_eq, dim, num_frames, gram);
         if (scar_sc2_psd_eig_f64(dim, gram, u_eig, evals) != 0) { rc = -1; goto done; }
 
         double* tmp_p   = (double*)calloc((size_t)dim, sizeof(double));
@@ -1547,16 +1509,7 @@ int scar_oblique_projector_fit_2e_f32(
         (void)frexp(amax_perp, &e_p);
         for (size_t i = 0u; i < cal_numel; ++i) c_perp[i] = ldexp(c_perp[i], -e_p);
 
-        for (uint32_t i = 0u; i < dim; ++i) {
-            const double* ri = c_perp + (size_t)i * (size_t)num_frames;
-            for (uint32_t j = i; j < dim; ++j) {
-                const double* rj = c_perp + (size_t)j * (size_t)num_frames;
-                double acc = 0.0;
-                for (uint32_t t = 0u; t < num_frames; ++t) acc += ri[t] * rj[t];
-                gram[(size_t)i * (size_t)dim + j] = acc;
-                gram[(size_t)j * (size_t)dim + i] = acc;
-            }
-        }
+        scar_sc2_gram_sym_f64(c_perp, dim, num_frames, gram);
         if (scar_sc2_psd_eig_f64(dim, gram, u_eig, evals) != 0) { rc = -1; goto done; }
 
         /* evals is sorted descending; structural rank is <= eff_bulk = min(free_dims, num_frames) >= 2 */
@@ -1639,38 +1592,39 @@ int scar_oblique_projector_apply_2e_f32(
     uint32_t num_frames,
     float* out_d_by_t
 ) {
-    if (proj == NULL || in_d_by_t == NULL || out_d_by_t == NULL || proj->dim == 0u || num_frames == 0u) {
+    if (proj == NULL) {
         return -1;
     }
     uint32_t D = proj->dim;
     uint32_t R = proj->eff_rank;
+    if (scar_oblique_proj_validate_apply_args(
+            proj->u_j, proj->u_tilde_j, in_d_by_t, out_d_by_t, D, num_frames, R) != 0) {
+        return -1;
+    }
     size_t numel = 0u, total_bytes = 0u;
-    if (scar_sc2_checked_mul_sz((size_t)D, (size_t)num_frames, &numel) != 0 ||
-        scar_sc2_checked_mul_sz(numel, sizeof(float), &total_bytes) != 0) {
+    if (scar_checked_mul_sz((size_t)D, (size_t)num_frames, &numel) != 0 ||
+        scar_checked_mul_sz(numel, sizeof(float), &total_bytes) != 0) {
         return -1;
     }
     if (out_d_by_t != in_d_by_t) {
         memmove(out_d_by_t, in_d_by_t, total_bytes);
     }
-    if (R == 0u || proj->u_j == NULL || proj->u_tilde_j == NULL) {
-        return 0; /* Identity branch: 1.00x preservation */
+    if (R == 0u) {
+        for (size_t i = 0u; i < numel; ++i) {
+            out_d_by_t[i] = scar_sanitize_f32(out_d_by_t[i]);
+        }
+        return 0; /* Sanitized identity branch matching Metal & CUDA */
     }
 
-    /* Zero-malloc hot path for R <= 256 (H8/M5/S2-BUG-07 fix!) */
-    double coeffs_stk[256];
-    double* coeffs = coeffs_stk;
-    if (R > 256u) {
-        coeffs = (double*)calloc((size_t)R, sizeof(double));
-        if (!coeffs) return -1;
-    }
+    double coeffs[SCAR_OBLIQUE_PROJ_MAX_RANK];
 
-    /* P * X = X - U_J * (U_tilde_J^T * X) in FP64 with NaN/Inf sanitization and FLT_MAX clamping */
+    /* P * X = X - U_J * (U_tilde_J^T * X) in FP64 with NaN/Inf sanitization on inputs AND bases */
     for (uint32_t t = 0u; t < num_frames; ++t) {
         for (uint32_t k = 0u; k < R; ++k) {
             double acc = 0.0;
             for (uint32_t d = 0u; d < D; ++d) {
                 double xv = (double)scar_sanitize_f32(out_d_by_t[(size_t)d * (size_t)num_frames + t]);
-                acc += (double)proj->u_tilde_j[(size_t)d * (size_t)R + k] * xv;
+                acc += (double)scar_sanitize_f32(proj->u_tilde_j[(size_t)d * (size_t)R + k]) * xv;
             }
             coeffs[k] = acc;
         }
@@ -1678,14 +1632,12 @@ int scar_oblique_projector_apply_2e_f32(
             double sub = 0.0;
             const float* uj_row = proj->u_j + (size_t)d * (size_t)R;
             for (uint32_t k = 0u; k < R; ++k) {
-                sub += (double)uj_row[k] * coeffs[k];
+                sub += (double)scar_sanitize_f32(uj_row[k]) * coeffs[k];
             }
             double xv = (double)scar_sanitize_f32(out_d_by_t[(size_t)d * (size_t)num_frames + t]);
             out_d_by_t[(size_t)d * (size_t)num_frames + t] = scar_clamp_f64_to_f32(xv - sub);
         }
     }
-
-    if (coeffs != coeffs_stk) free(coeffs);
     return 0;
 }
 

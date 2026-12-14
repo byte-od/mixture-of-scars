@@ -58,10 +58,7 @@ static void sha256_init(ScarSha256Ctx* ctx) {
 static void sha256_transform(ScarSha256Ctx* ctx, const uint8_t block[64]) {
     uint32_t w[64];
     for (int i = 0; i < 16; ++i) {
-        w[i] = ((uint32_t)block[i * 4 + 0] << 24) |
-               ((uint32_t)block[i * 4 + 1] << 16) |
-               ((uint32_t)block[i * 4 + 2] << 8)  |
-               ((uint32_t)block[i * 4 + 3]);
+        w[i] = scar_ld_be32(block + (size_t)i * 4u);
     }
     for (int i = 16; i < 64; ++i) {
         uint32_t s0 = sha_rotr(w[i - 15], 7u) ^ sha_rotr(w[i - 15], 18u) ^ (w[i - 15] >> 3);
@@ -813,14 +810,6 @@ int scar_deflate_inflate_raw(
  * 3. RFC 1952 GZIP Reader (FHCRC + Concatenated Members) & PKZIP Extractor
  * ============================================================================ */
 
-static inline uint16_t rd_le16(const uint8_t* p) {
-    return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
-}
-
-static inline uint32_t rd_le32(const uint8_t* p) {
-    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
-}
-
 int scar_gzip_decompress_buf(
     const uint8_t* gz_buf,
     size_t gz_len,
@@ -849,7 +838,7 @@ int scar_gzip_decompress_buf(
 
         if ((flg & 0x04u) != 0u) { /* FEXTRA */
             if (gz_len - off < 2u) { free(acc); return -1; }
-            uint16_t xlen = rd_le16(gz_buf + off);
+            uint16_t xlen = scar_ld_le16(gz_buf + off);
             off += 2u;
             if (gz_len - off < (size_t)xlen) { free(acc); return -1; }
             off += (size_t)xlen;
@@ -866,7 +855,7 @@ int scar_gzip_decompress_buf(
         }
         if ((flg & 0x02u) != 0u) { /* FHCRC verified! */
             if (gz_len - off < 2u) { free(acc); return -1; }
-            uint16_t expect_hcrc = rd_le16(gz_buf + off);
+            uint16_t expect_hcrc = scar_ld_le16(gz_buf + off);
             uint16_t actual_hcrc = (uint16_t)(scar_crc32_compute(gz_buf + member_start, off - member_start, 0u) & 0xFFFFu);
             if (actual_hcrc != expect_hcrc) { free(acc); return -1; }
             off += 2u;
@@ -883,8 +872,8 @@ int scar_gzip_decompress_buf(
         }
         if (consumed > gz_len - off - 8u) { free(dec); free(acc); return -1; }
         size_t trailer_off = off + consumed;
-        uint32_t expect_crc = rd_le32(gz_buf + trailer_off);
-        uint32_t expect_isize = rd_le32(gz_buf + trailer_off + 4u);
+        uint32_t expect_crc = scar_ld_le32(gz_buf + trailer_off);
+        uint32_t expect_isize = scar_ld_le32(gz_buf + trailer_off + 4u);
         uint32_t actual_crc = scar_crc32_compute(dec, dec_len, 0u);
         if (actual_crc != expect_crc || (uint32_t)(dec_len & 0xFFFFFFFFULL) != expect_isize) {
             free(dec);
@@ -962,8 +951,8 @@ int scar_zip_extract_member_file(
     size_t scan_min = (n > 65557u) ? (n - 65557u) : 0u;
     size_t eocd = n;
     for (size_t p = n - 22u;; --p) {
-        if (rd_le32(b + p) == 0x06054b50u) {
-            uint16_t eocd_cmt = rd_le16(b + p + 20u);
+        if (scar_ld_le32(b + p) == 0x06054b50u) {
+            uint16_t eocd_cmt = scar_ld_le16(b + p + 20u);
             if ((size_t)eocd_cmt == (n - 22u - p)) {
                 eocd = p;
                 break;
@@ -973,11 +962,11 @@ int scar_zip_extract_member_file(
     }
     if (eocd == n) goto done;
 
-    uint16_t disk_no = rd_le16(b + eocd + 4u);
-    uint16_t cd_disk = rd_le16(b + eocd + 6u);
-    uint16_t cd_entries = rd_le16(b + eocd + 10u);
-    uint32_t cd_size = rd_le32(b + eocd + 12u);
-    uint32_t cd_off = rd_le32(b + eocd + 16u);
+    uint16_t disk_no = scar_ld_le16(b + eocd + 4u);
+    uint16_t cd_disk = scar_ld_le16(b + eocd + 6u);
+    uint16_t cd_entries = scar_ld_le16(b + eocd + 10u);
+    uint32_t cd_size = scar_ld_le32(b + eocd + 12u);
+    uint32_t cd_off = scar_ld_le32(b + eocd + 16u);
     /* Reject multi-disk archives and ZIP64 sentinels */
     if (disk_no != 0u || cd_disk != 0u ||
         cd_entries == 0xFFFFu || cd_size == 0xFFFFFFFFu || cd_off == 0xFFFFFFFFu) {
@@ -988,16 +977,16 @@ int scar_zip_extract_member_file(
 
     size_t cur = (size_t)cd_off;
     for (uint16_t e = 0u; e < cd_entries; ++e) {
-        if (cd_end - cur < 46u || rd_le32(b + cur) != 0x02014b50u) goto done;
-        uint16_t gp_flag = rd_le16(b + cur + 8u);
-        uint16_t method = rd_le16(b + cur + 10u);
-        uint32_t expect_crc = rd_le32(b + cur + 16u);
-        uint32_t comp_sz = rd_le32(b + cur + 20u);
-        uint32_t uncomp_sz = rd_le32(b + cur + 24u);
-        uint16_t name_len = rd_le16(b + cur + 28u);
-        uint16_t extra_len = rd_le16(b + cur + 30u);
-        uint16_t cmt_len = rd_le16(b + cur + 32u);
-        uint32_t loc_off = rd_le32(b + cur + 42u);
+        if (cd_end - cur < 46u || scar_ld_le32(b + cur) != 0x02014b50u) goto done;
+        uint16_t gp_flag = scar_ld_le16(b + cur + 8u);
+        uint16_t method = scar_ld_le16(b + cur + 10u);
+        uint32_t expect_crc = scar_ld_le32(b + cur + 16u);
+        uint32_t comp_sz = scar_ld_le32(b + cur + 20u);
+        uint32_t uncomp_sz = scar_ld_le32(b + cur + 24u);
+        uint16_t name_len = scar_ld_le16(b + cur + 28u);
+        uint16_t extra_len = scar_ld_le16(b + cur + 30u);
+        uint16_t cmt_len = scar_ld_le16(b + cur + 32u);
+        uint32_t loc_off = scar_ld_le32(b + cur + 42u);
         size_t entry_tail = (size_t)name_len + (size_t)extra_len + (size_t)cmt_len;
         if (entry_tail > cd_end - cur - 46u) goto done;
 
@@ -1009,13 +998,13 @@ int scar_zip_extract_member_file(
                 comp_sz == 0xFFFFFFFFu || uncomp_sz == 0xFFFFFFFFu || loc_off == 0xFFFFFFFFu) {
                 goto done;
             }
-            if ((size_t)loc_off > n || n - (size_t)loc_off < 30u || rd_le32(b + loc_off) != 0x04034b50u) goto done;
-            uint16_t lf_flags  = rd_le16(b + loc_off + 6u);
-            uint16_t lf_method = rd_le16(b + loc_off + 8u);
-            uint32_t lf_comp   = rd_le32(b + loc_off + 18u);
-            uint32_t lf_uncomp = rd_le32(b + loc_off + 22u);
-            uint16_t lf_nlen   = rd_le16(b + loc_off + 26u);
-            uint16_t lf_xlen   = rd_le16(b + loc_off + 28u);
+            if ((size_t)loc_off > n || n - (size_t)loc_off < 30u || scar_ld_le32(b + loc_off) != 0x04034b50u) goto done;
+            uint16_t lf_flags  = scar_ld_le16(b + loc_off + 6u);
+            uint16_t lf_method = scar_ld_le16(b + loc_off + 8u);
+            uint32_t lf_comp   = scar_ld_le32(b + loc_off + 18u);
+            uint32_t lf_uncomp = scar_ld_le32(b + loc_off + 22u);
+            uint16_t lf_nlen   = scar_ld_le16(b + loc_off + 26u);
+            uint16_t lf_xlen   = scar_ld_le16(b + loc_off + 28u);
             if ((lf_flags & 0x0001u) != 0u || lf_method != method) goto done;
             if ((lf_flags & 0x0008u) == 0u && (lf_comp != comp_sz || lf_uncomp != uncomp_sz)) goto done;
 

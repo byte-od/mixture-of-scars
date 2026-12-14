@@ -32,12 +32,6 @@
 #include <time.h>
 #include <unistd.h>
 
-static double scar_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec * 1000.0 + (double)ts.tv_nsec * 1e-6;
-}
-
 static const char* kSyntheticLeanCorpus =
     "Scar Lean L1..L8 Sovereign Native Architecture: Gosset E8 1.000 bpw lattice + "
     "Rational C1 2-bit ternary scars + SCache O(1) Chunkwise WY associative memory + "
@@ -64,35 +58,14 @@ static int scar_lean_reserve_unique_tmp_path(const char* dst_path, char** out_tm
 
 static int scar_lean_ensure_uscar_dim(const char* uscar_path, uint32_t target_d) {
     if (uscar_path == NULL || uscar_path[0] == '\0') return 0;
-    struct stat st;
-    if (lstat(uscar_path, &st) != 0) {
-        if (errno != ENOENT) {
-            fprintf(stderr, "Error: cannot stat --uscar '%s'\n", uscar_path);
-            return -1;
-        }
-        /* Align with CUDA uvv_titan_engine.cu — auto-create missing .uscar at final target dim */
-        if (uscar_v2_create_file(uscar_path, target_d, target_d, 16u, 16u, 8u) != 0) {
-            fprintf(stderr, "Error: failed creating --uscar '%s' at d=%u\n", uscar_path, target_d);
-            return -1;
-        }
-        return 0;
-    }
-    ScarMmapView umv;
-    memset(&umv, 0, sizeof(umv));
-    umv.fd = -1;
-    if (scar_mmap_open(uscar_path, 0, &umv) != 0 ||
-        umv.byte_len < sizeof(UScarHeaderV2) ||
-        uscar_v2_verify_full_bytes((const uint8_t*)umv.base_ptr, umv.byte_len) != 0) {
-        scar_mmap_close(&umv);
-        fprintf(stderr, "Error: existing --uscar '%s' is invalid or corrupt\n", uscar_path);
+    int rc_u = uscar_v2_verify_or_create_for_dim(uscar_path, target_d, target_d, 16u, 16u, 8u, 0, 1);
+    if (rc_u == -4) {
+        fprintf(stderr, "Error: existing --uscar '%s' does not match target model dimension d=%u\n",
+                uscar_path, target_d);
         return -1;
     }
-    UScarHeaderV2 uhdr;
-    memcpy(&uhdr, umv.base_ptr, sizeof(uhdr));
-    scar_mmap_close(&umv);
-    if (uhdr.d_world != target_d || uhdr.d_bus != target_d) {
-        fprintf(stderr, "Error: existing --uscar '%s' has d_world=%u, d_bus=%u but target model dimension is %u\n",
-                uscar_path, (unsigned)uhdr.d_world, (unsigned)uhdr.d_bus, target_d);
+    if (rc_u != 0) {
+        fprintf(stderr, "Error: failed verifying or creating --uscar '%s' at d=%u\n", uscar_path, target_d);
         return -1;
     }
     return 0;
@@ -112,28 +85,6 @@ static void fill_synthetic_batch(
         for (uint32_t t = 0u; t < T; ++t) {
             row[t] = corp[(off + (size_t)t) % clen];
         }
-    }
-}
-
-static double cosine_similarity_f32(const float* a, const float* b, size_t n) {
-    double dot = 0.0, na = 0.0, nb = 0.0;
-    for (size_t i = 0u; i < n; ++i) {
-        double va = (double)a[i];
-        double vb = (double)b[i];
-        dot += va * vb;
-        na  += va * va;
-        nb  += vb * vb;
-    }
-    if (na <= 1e-30 || nb <= 1e-30) return 0.0;
-    return dot / (sqrt(na) * sqrt(nb));
-}
-
-static const char* scar_grow_trigger_label(uint32_t reason) {
-    switch (reason) {
-        case SCAR_GROW_TRIGGER_VORONOI_STALL:   return "VORONOI_STALL";
-        case SCAR_GROW_TRIGGER_CAP_PLATEAU:     return "CAP_PLATEAU";
-        case SCAR_GROW_TRIGGER_MAX_LEAN_BUDGET: return "MAX_LEAN_BUDGET";
-        default:                                return "NONE";
     }
 }
 
@@ -205,25 +156,21 @@ static int cmd_train(int argc, char** argv) {
     const char* out_path   = NULL;
 
     for (int i = 2; i < argc; ++i) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            print_usage(argv[0]);
-            return 0;
-        }
+        if (scar_cli_is_help_arg(argv[i])) { print_usage(argv[0]); return 0; }
         else if (strcmp(argv[i], "--auto-grow") == 0 || strcmp(argv[i], "--promote-titan") == 0) auto_grow = 1;
         else if (strcmp(argv[i], "--d-model") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; }
-            if (parse_u32_bounded("--d-model", argv[++i], 64u, 65472u, &d_model) != 0) return 1;
-            if ((d_model & 63u) != 0u) { fprintf(stderr, "Error: '--d-model' (%u) must be an exact multiple of 64\n", d_model); return 1; }
+            if (scar_cli_parse_u32_mult64("Error:", "--d-model", argv[++i], 0, &d_model) != 0) return 1;
         }
         else if (strcmp(argv[i], "--steps") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--steps", argv[++i], 1u, 1000000000u, &steps) != 0) return 1; }
         else if (strcmp(argv[i], "--batch") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--batch", argv[++i], 1u, 65535u, &batch) != 0) return 1; }
         else if (strcmp(argv[i], "--seq-len") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--seq-len", argv[++i], 2u, 1073741824u, &seq_len) != 0) return 1; }
-        else if (strcmp(argv[i], "--experts") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--experts", argv[++i], 0u, 65535u, &experts) != 0) return 1; }
-        else if (strcmp(argv[i], "--topk") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--topk", argv[++i], 0u, 4u, &topk) != 0) return 1; }
-        else if (strcmp(argv[i], "--grow-d-world") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--grow-d-world", argv[++i], 0u, 65472u, &grow_d_world) != 0) return 1; }
+        else if (strcmp(argv[i], "--experts") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--experts", argv[++i], 0u, SCAR_MAX_MOS_EXPERTS, &experts) != 0) return 1; }
+        else if (strcmp(argv[i], "--topk") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--topk", argv[++i], 0u, SCAR_MOS_MAX_TOPK, &topk) != 0) return 1; }
+        else if (strcmp(argv[i], "--grow-d-world") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (scar_cli_parse_u32_mult64("Error:", "--grow-d-world", argv[++i], 1, &grow_d_world) != 0) return 1; }
         else if (strcmp(argv[i], "--grow-cycles") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--grow-cycles", argv[++i], 0u, SCAR_MAX_MACRO_CYCLES, &grow_cycles) != 0) return 1; }
-        else if (strcmp(argv[i], "--grow-experts") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--grow-experts", argv[++i], 0u, 65535u, &grow_experts) != 0) return 1; }
-        else if (strcmp(argv[i], "--grow-topk") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--grow-topk", argv[++i], 0u, 4u, &grow_topk) != 0) return 1; }
+        else if (strcmp(argv[i], "--grow-experts") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--grow-experts", argv[++i], 0u, SCAR_MAX_MOS_EXPERTS, &grow_experts) != 0) return 1; }
+        else if (strcmp(argv[i], "--grow-topk") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--grow-topk", argv[++i], 0u, SCAR_MOS_MAX_TOPK, &grow_topk) != 0) return 1; }
         else if (strcmp(argv[i], "--min-lean-steps") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--min-lean-steps", argv[++i], 0u, 1000000000u, &min_lean_steps) != 0) return 1; }
         else if (strcmp(argv[i], "--max-lean-steps") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--max-lean-steps", argv[++i], 0u, 1000000000u, &max_lean_steps) != 0) return 1; }
         else if (strcmp(argv[i], "--voronoi-thresh") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_f32_nonneg_arg("--voronoi-thresh", argv[++i], &voronoi_thresh) != 0) return 1; }
@@ -239,16 +186,15 @@ static int cmd_train(int argc, char** argv) {
         else if (strcmp(argv[i], "--cosine-lr") == 0) { cosine_lr = 1; }
         else if (strcmp(argv[i], "--lr-min-scale") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; }
-            if (parse_f32_nonneg_arg("--lr-min-scale", argv[++i], &lr_min_scale) != 0 || lr_min_scale > 1.0f) {
-                fprintf(stderr, "Error: '--lr-min-scale' must be in [0.0, 1.0]\n");
+            if (scar_cli_parse_f32_bounded("Error:", "--lr-min-scale", argv[++i], 0.0f, 1.0f, &lr_min_scale) != 0) {
                 return 1;
             }
             cosine_lr = 1;
         }
-        else if (strcmp(argv[i], "--shard") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } shard_path = argv[++i]; }
-        else if (strcmp(argv[i], "--uscar") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } uscar_path = argv[++i]; }
-        else if (strcmp(argv[i], "--stel") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } stel_path = argv[++i]; }
-        else if (strcmp(argv[i], "--out") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } out_path = argv[++i]; }
+        else if (strcmp(argv[i], "--shard") == 0) { if (scar_cli_parse_path_arg("Error:", "--shard", argc, argv, &i, &shard_path) != 0) return 1; }
+        else if (strcmp(argv[i], "--uscar") == 0) { if (scar_cli_parse_path_arg("Error:", "--uscar", argc, argv, &i, &uscar_path) != 0) return 1; }
+        else if (strcmp(argv[i], "--stel") == 0) { if (scar_cli_parse_path_arg("Error:", "--stel", argc, argv, &i, &stel_path) != 0) return 1; }
+        else if (strcmp(argv[i], "--out") == 0) { if (scar_cli_parse_path_arg("Error:", "--out", argc, argv, &i, &out_path) != 0) return 1; }
         else {
             fprintf(stderr, "Error: unknown argument '%s'\n", argv[i]);
             return 1;
@@ -256,7 +202,7 @@ static int cmd_train(int argc, char** argv) {
     }
 
     if (out_path == NULL || batch == 0u || seq_len < 2u || steps == 0u ||
-        (grow_d_world != 0u && (grow_d_world < 64u || grow_d_world > 65472u || (grow_d_world & 63u) != 0u)) ||
+        (grow_d_world != 0u && (grow_d_world < 64u || grow_d_world > SCAR_MAX_DIM_ALIGN64 || (grow_d_world & 63u) != 0u)) ||
         (uint64_t)batch * (uint64_t)seq_len > (uint64_t)INT32_MAX ||
         (size_t)batch > SIZE_MAX / (size_t)seq_len) {
         fprintf(stderr, "Error: `scar_lean train` requires `--out <out.sfield.scar>` (batch>=1, seq-len>=2, steps>=1, B*T<=INT32_MAX, grow-d-world=64*k)\n");
@@ -287,34 +233,20 @@ static int cmd_train(int argc, char** argv) {
         }
     }
     {
-        struct { const char* name; const char* path; } outputs[4] = {
-            { "--out",       out_path },
-            { "best crystal", best_path },
-            { "best .uscar", has_uscar ? best_uscar_path : NULL },
-            { "--stel",      has_stel_arg ? stel_path : NULL }
+        const char* out_names[4] = { "--out", "best crystal", "best .uscar", "--stel" };
+        const char* out_paths[4] = {
+            out_path,
+            best_path,
+            has_uscar ? best_uscar_path : NULL,
+            has_stel_arg ? stel_path : NULL
         };
-        struct { const char* name; const char* path; } inputs[2] = {
-            { "--shard", has_shard_arg ? shard_path : NULL },
-            { "--uscar", has_uscar ? uscar_path : NULL }
+        const char* in_names[2]  = { "--shard", "--uscar" };
+        const char* in_paths[2]  = {
+            has_shard_arg ? shard_path : NULL,
+            has_uscar ? uscar_path : NULL
         };
-        for (int oi = 0; oi < 4; ++oi) {
-            if (outputs[oi].path == NULL) continue;
-            for (int oj = oi + 1; oj < 4; ++oj) {
-                if (outputs[oj].path == NULL) continue;
-                if (scar_paths_may_alias(outputs[oi].path, outputs[oj].path)) {
-                    fprintf(stderr, "Error: output paths %s and %s must not alias ('%s')\n",
-                            outputs[oi].name, outputs[oj].name, outputs[oi].path);
-                    return 1;
-                }
-            }
-            for (int ii = 0; ii < 2; ++ii) {
-                if (inputs[ii].path == NULL) continue;
-                if (scar_paths_may_alias(outputs[oi].path, inputs[ii].path)) {
-                    fprintf(stderr, "Error: output %s must not alias input %s ('%s')\n",
-                            outputs[oi].name, inputs[ii].name, outputs[oi].path);
-                    return 1;
-                }
-            }
+        if (scar_cli_check_path_aliasing("Error:", out_names, out_paths, 4u, in_names, in_paths, 2u) != 0) {
+            return 1;
         }
         if (has_shard_arg && has_uscar && scar_paths_may_alias(shard_path, uscar_path)) {
             fprintf(stderr, "Error: --shard and --uscar must not alias ('%s')\n", shard_path);
@@ -426,7 +358,7 @@ static int cmd_train(int argc, char** argv) {
         );
         if (ag_rc == 0) {
             printf("[scar_lean auto-grow | CUDA 80GB] trigger=%s@%u | d=%u->%u M->%u E->%u | loss %.4f->%.4f->%.4f | handoff_cos=%.7f export_cos=%.7f | SCache_delta=%zu B | best='%s' final='%s'\n",
-                   scar_grow_trigger_label(rep.trigger_reason), rep.promote_step,
+                   scar_grow_trigger_str(rep.trigger_reason, 0), rep.promote_step,
                    rep.phase1_d_world, rep.phase2_d_world, rep.phase2_cycles, rep.phase2_experts,
                    rep.loss_t0, rep.loss_at_promote, rep.loss_final,
                    rep.handoff_logit_cos, rep.export_logit_cos, rep.scache_delta_bytes,
@@ -464,10 +396,10 @@ static int cmd_train(int argc, char** argv) {
         }
 
         size_t base_scache = c_st.total_allocated_bytes;
-        double t0 = scar_now_ms();
+        double t0 = scar_monotonic_ms();
         float first_loss = 0.0f, last_loss = 0.0f, best_loss = FLT_MAX;
         int best_saved = 0;
-        const uint32_t ckpt_every = (steps >= 100u) ? (steps / 10u) : 10u;
+        const uint32_t ckpt_every = scar_cli_default_ckpt_every(steps);
 
         for (uint32_t s = 0u; rc == 0 && s < steps; ++s) {
             uint32_t slot = s & 1u;
@@ -504,8 +436,7 @@ static int cmd_train(int argc, char** argv) {
                 }
                 if (s == 0u) first_loss = tm.loss_total;
                 last_loss = tm.loss_total;
-                if (scar_isfinite_f32(tm.loss_tsallis_cap) && tm.loss_tsallis_cap >= 0.0f &&
-                    (!best_saved || tm.loss_tsallis_cap < best_loss)) {
+                if (scar_cli_should_update_best_cap(tm.loss_tsallis_cap, best_saved, best_loss)) {
                     if (scar_titan_cuda_anneal_and_export_v9(c_eng, best_path) != 0 ||
                         (has_uscar && scar_copy_file_atomic(uscar_path, best_uscar_path) != 0)) {
                         rc = 1;
@@ -515,20 +446,31 @@ static int cmd_train(int argc, char** argv) {
                     best_saved = 1;
                 }
                 if (has_stel) {
+                    ScarStelTrainFrame sf;
+                    memset(&sf, 0, sizeof(sf));
+                    sf.loss_total          = tm.loss_total;
+                    sf.loss_tsallis_cap    = tm.loss_tsallis_cap;
+                    sf.loss_reflex         = tm.loss_reflex;
+                    sf.loss_vacuum_0x00    = tm.loss_vacuum_0x00;
+                    sf.grad_norm           = tm.grad_norm;
+                    sf.loss_p1_or_norm_err = tm.loss_p1_contrastive;
+                    sf.e8_cell_transitions = (float)tm.e8_cell_transitions;
+                    sf.num_experts         = (float)cfg.num_mos_experts;
+                    sf.num_cycles          = (float)cfg.num_cycles;
+                    sf.rrr_online_drains   = (float)tm.rrr_online_drains;
+                    sf.scache_state_bytes  = (float)tm.scache_state_bytes;
+                    sf.scache_delta_bytes  = (float)((ptrdiff_t)tm.scache_state_bytes - (ptrdiff_t)base_scache);
+                    sf.vram_mib            = (float)((double)tm.vram_allocated_bytes / (1024.0 * 1024.0));
                     float sc16[16];
-                    memset(sc16, 0, sizeof(sc16));
-                    sc16[0] = tm.loss_total;
-                    sc16[1] = tm.loss_tsallis_cap;
-                    sc16[2] = tm.loss_reflex;
-                    sc16[3] = tm.loss_vacuum_0x00;
-                    scar_stel_append_frame(&stel_mv, (uint64_t)s, sc16, NULL, NULL);
+                    scar_stel_pack_train_scalars16(&sf, sc16);
+                    scar_stel_append_frame(&stel_mv, (uint64_t)(s + 1u), sc16, NULL, NULL);
                 }
             }
         }
         if (scar_titan_cuda_wait_h2d_copy(c_eng) != 0) {
             rc = 1;
         }
-        double dt_ms = scar_now_ms() - t0;
+        double dt_ms = scar_monotonic_ms() - t0;
         if (rc == 0) {
             if (scar_titan_cuda_anneal_and_export_v9(c_eng, out_path) != 0) {
                 rc = 1;
@@ -563,21 +505,47 @@ static int cmd_train(int argc, char** argv) {
     if (c_eng != NULL) scar_titan_cuda_free(c_eng);
 #endif
 
-    /* R2-SOV-02: Compute final target geometry upfront and align --uscar at target dim td */
+    /* R2-SOV-02 + P0-10: Compute final target geometry via single-source scar_auto_grow_resolve_plan */
     uint32_t td  = cfg.d_world;
     uint32_t tdk = cfg.d_key;
     uint32_t tm  = cfg.num_cycles;
     uint32_t te  = cfg.num_mos_experts;
     uint32_t tk  = cfg.mos_top_k;
     int e3d_ovr  = has_3d_ovr ? (enable_3d ? 1 : 0) : 1;
+    ScarAutoGrowConfig ag_cfg;
+    scar_auto_grow_default_config(&ag_cfg, d_model, steps);
+    ag_cfg.lean_cycles        = cfg.num_cycles;
+    ag_cfg.lean_experts       = cfg.num_mos_experts;
+    ag_cfg.lean_topk          = cfg.mos_top_k;
+    ag_cfg.base_rank          = cfg.base_rank;
+    ag_cfg.scar_rank          = cfg.scar_rank;
+    ag_cfg.mos_rank           = cfg.mos_rank;
+    ag_cfg.target_d_world     = grow_d_world;
+    ag_cfg.target_cycles      = grow_cycles;
+    ag_cfg.target_mos_experts = grow_experts;
+    ag_cfg.target_mos_topk    = grow_topk;
+    ag_cfg.batch_size         = batch;
+    ag_cfg.seq_len            = seq_len;
+    ag_cfg.min_lean_steps     = min_lean_steps;
+    ag_cfg.max_lean_steps     = max_lean_steps;
+    ag_cfg.voronoi_stall_thresh = voronoi_thresh;
+    ag_cfg.plateau_rel_tol    = plateau_tol;
+    ScarAutoGrowPlan ag_plan;
     if (auto_grow) {
-        td  = (grow_d_world >= cfg.d_world) ? ((grow_d_world + 63u) & ~63u)
-            : ((2u * cfg.d_world <= 2048u) ? (2u * cfg.d_world) : cfg.d_world);
-        tdk = (td >= 256u) ? ((td >> 1) & ~63u) : td;
-        if (tdk < cfg.d_key) tdk = cfg.d_key;
-        tm  = (grow_cycles > 0u) ? grow_cycles : ((td >= 512u) ? 4u : 3u);
-        te  = (grow_experts > 0u) ? grow_experts : (cfg.num_mos_experts * 4u);
-        tk  = (grow_topk > 0u) ? grow_topk : cfg.mos_top_k;
+        if (scar_auto_grow_resolve_plan(&ag_cfg, &ag_plan) != 0) {
+            fprintf(stderr, "Error: invalid --auto-grow geometry/schedule\n");
+            free(batch_buf); free(ooc_buf);
+            if (has_stel) scar_mmap_close(&stel_mv);
+            if (has_shard) scar_mmap_close(&shard_mv);
+            return 1;
+        }
+        td  = ag_plan.d1;
+        tdk = (ag_plan.dk1 < cfg.d_key) ? cfg.d_key : ag_plan.dk1;
+        tm  = ag_plan.M1;
+        te  = ag_plan.E1;
+        tk  = ag_plan.K1;
+    } else {
+        memset(&ag_plan, 0, sizeof(ag_plan));
     }
 
     if (has_uscar && scar_lean_ensure_uscar_dim(uscar_path, td) != 0) {
@@ -629,17 +597,17 @@ static int cmd_train(int argc, char** argv) {
     uint32_t tot_e8 = 0u, tot_tern = 0u;
     uint32_t steps_executed = 0u;
     uint32_t trigger_reason = SCAR_GROW_TRIGGER_NONE;
-    ScarAutoGrowConfig ag_def;
-    scar_auto_grow_default_config(&ag_def, d_model, steps);
-    const uint32_t min_p1 = (min_lean_steps > 0u) ? min_lean_steps : ag_def.min_lean_steps;
-    const uint32_t max_p1 = (max_lean_steps > 0u) ? max_lean_steps : ag_def.max_lean_steps;
-    const uint32_t ckpt_every = (steps >= 100u) ? (steps / 10u) : 10u;
-    const uint64_t approx_e8_u64 = (512ULL * (uint64_t)cfg.d_world + 2ULL * (uint64_t)cfg.num_cycles * (uint64_t)cfg.base_rank * (uint64_t)cfg.d_world) / 8ULL;
-    const uint32_t approx_e8_blocks = (approx_e8_u64 > (uint64_t)UINT32_MAX) ? UINT32_MAX : (uint32_t)approx_e8_u64;
-    float ema_vor_rate = 1.0f;
-    float ema_cap_loss = 0.0f;
-    float prev_ema_cap = 0.0f;
-    double t0 = scar_now_ms();
+    const uint32_t min_p1 = auto_grow ? ag_plan.min_p1 : ag_cfg.min_lean_steps;
+    const uint32_t max_p1 = auto_grow ? ag_plan.max_p1 : ag_cfg.max_lean_steps;
+    const uint32_t ckpt_every = scar_cli_default_ckpt_every(steps);
+    const uint64_t total_e8_blocks = scar_model_count_e8_blocks(
+        &cfg,
+        (cfg.lean_mode == 0u) ? 1 : 0,
+        (cfg.enable_point_3d != 0u) ? 1 : 0
+    );
+    ScarAutoGrowTracker ag_trk;
+    memset(&ag_trk, 0, sizeof(ag_trk));
+    double t0 = scar_monotonic_ms();
 
     for (uint32_t s = 0u; rc == 0 && s < steps; ++s) {
         if (has_shard) {
@@ -660,57 +628,52 @@ static int cmd_train(int argc, char** argv) {
             break;
         }
         if (s == 0u) {
-            first_loss   = m.loss_total;
-            ema_cap_loss = m.loss_tsallis_cap;
-            prev_ema_cap = m.loss_tsallis_cap;
+            first_loss = m.loss_total;
         }
         last_loss = m.loss_total;
         tot_e8   += m.e8_cell_transitions;
         tot_tern += m.ternary_flips;
         steps_executed = s + 1u;
 
-        if (has_stel) {
-            float sc16[16];
-            memset(sc16, 0, sizeof(sc16));
-            sc16[0] = m.loss_total;
-            sc16[1] = m.loss_tsallis_cap;
-            sc16[2] = m.loss_reflex;
-            sc16[3] = m.loss_vacuum_0x00;
-            sc16[4] = m.grad_norm;
-            sc16[5] = m.max_norm_err;
-            sc16[6] = (float)m.e8_cell_transitions;
-            sc16[7] = (float)m.ternary_flips;
-            scar_stel_append_frame(&stel_mv, (uint64_t)s, sc16, NULL, NULL);
-        }
-
         int will_trigger_grow = 0;
         if (auto_grow) {
-            float step_vor = (approx_e8_blocks > 0u) ? ((float)m.e8_cell_transitions / (float)approx_e8_blocks) : 0.0f;
-            ema_vor_rate = (s == 0u) ? step_vor : (0.75f * ema_vor_rate + 0.25f * step_vor);
-            ema_cap_loss = 0.80f * ema_cap_loss + 0.20f * m.loss_tsallis_cap;
-            if (steps_executed >= min_p1) {
-                float rel_drop = (prev_ema_cap > 1e-6f) ? ((prev_ema_cap - ema_cap_loss) / prev_ema_cap) : 1.0f;
-                if (ema_vor_rate < voronoi_thresh && m.grad_norm > 1e-3f) {
-                    trigger_reason = SCAR_GROW_TRIGGER_VORONOI_STALL;
-                    will_trigger_grow = 1;
-                } else if (steps_executed % 4u == 0u) {
-                    if (steps_executed >= min_p1 + 4u && rel_drop < plateau_tol) {
-                        trigger_reason = SCAR_GROW_TRIGGER_CAP_PLATEAU;
-                        will_trigger_grow = 1;
-                    }
-                    prev_ema_cap = ema_cap_loss;
-                }
-                if (!will_trigger_grow && steps_executed >= max_p1) {
-                    trigger_reason = SCAR_GROW_TRIGGER_MAX_LEAN_BUDGET;
-                    will_trigger_grow = 1;
-                }
+            uint32_t trig = scar_auto_grow_tracker_update(
+                &ag_trk, steps_executed, m.loss_tsallis_cap, m.grad_norm, m.e8_cell_transitions,
+                total_e8_blocks, min_p1, max_p1,
+                voronoi_thresh, plateau_tol, ag_cfg.min_live_grad_norm,
+                ((steps_executed % 4u) == 0u) ? 1 : 0
+            );
+            if (trig != SCAR_GROW_TRIGGER_NONE) {
+                trigger_reason = trig;
+                will_trigger_grow = 1;
             }
+        }
+
+        if (has_stel) {
+            ScarStelTrainFrame sf;
+            memset(&sf, 0, sizeof(sf));
+            sf.loss_total          = m.loss_total;
+            sf.loss_tsallis_cap    = m.loss_tsallis_cap;
+            sf.loss_reflex         = m.loss_reflex;
+            sf.loss_vacuum_0x00    = m.loss_vacuum_0x00;
+            sf.grad_norm           = m.grad_norm;
+            sf.loss_p1_or_norm_err = m.max_norm_err;
+            sf.e8_cell_transitions = (float)m.e8_cell_transitions;
+            sf.ternary_flips       = (float)m.ternary_flips;
+            sf.grow_phase          = auto_grow ? 1.0f : 0.0f;
+            sf.voronoi_rate        = auto_grow ? ag_trk.ema_jump_rate : 0.0f;
+            sf.num_experts         = (float)cfg.num_mos_experts;
+            sf.num_cycles          = (float)cfg.num_cycles;
+            sf.scache_state_bytes  = (float)m.scache_state_bytes;
+            sf.scache_delta_bytes  = (float)((ptrdiff_t)m.scache_state_bytes - (ptrdiff_t)base_scache);
+            float sc16[16];
+            scar_stel_pack_train_scalars16(&sf, sc16);
+            scar_stel_append_frame(&stel_mv, (uint64_t)steps_executed, sc16, NULL, NULL);
         }
 
         /* R2-SOV-02: Enforce ckpt_every >= 10 cadence on best checkpoint export */
         const int ckpt_now = (s == 0u || (s + 1u) == steps || (((s + 1u) % ckpt_every) == 0u) || will_trigger_grow) ? 1 : 0;
-        if (ckpt_now && scar_isfinite_f32(m.loss_tsallis_cap) && m.loss_tsallis_cap >= 0.0f &&
-            (!best_saved || m.loss_tsallis_cap < best_loss)) {
+        if (ckpt_now && scar_cli_should_update_best_cap(m.loss_tsallis_cap, best_saved, best_loss)) {
             if (auto_grow) {
                 if (scar_lean_cpu_export_v9(tr, p1_best_lean_tmp) != 0 ||
                     (p1_best_uscar_tmp != NULL && scar_copy_file_atomic(uscar_path, p1_best_uscar_tmp) != 0)) {
@@ -737,7 +700,7 @@ static int cmd_train(int argc, char** argv) {
             break;
         }
     }
-    double dt_ms = scar_now_ms() - t0;
+    double dt_ms = scar_monotonic_ms() - t0;
 
     if (rc == 0 && auto_grow) {
         if (trigger_reason == SCAR_GROW_TRIGGER_NONE) {
@@ -778,7 +741,7 @@ static int cmd_train(int argc, char** argv) {
                 }
                 if (rc == 0) {
                     printf("[scar_lean auto-grow | Phase-1 Handoff] trigger=%s@%u | V1 consolidated + 7-axis Zero-Shock promoted d=%u->%u M=%u->%u E=%u->%u K=%u->%u -> '%s'\n",
-                           scar_grow_trigger_label(trigger_reason), steps_executed,
+                           scar_grow_trigger_str(trigger_reason, 0), steps_executed,
                            cfg.d_world, td, cfg.num_cycles, tm, cfg.num_mos_experts, te, cfg.mos_top_k, tk, out_path);
                     printf("  [Zero-Facade Notice] Stage-2 Titan UVV(8,16) deep training runs 100%% on CUDA 80GB (`scar_train --auto-grow`); '%s' is ready for Zero-Copy Apple Metal/MPS inference (`scar_lean infer --backend metal`).\n",
                            out_path);
@@ -880,7 +843,7 @@ static void render_and_save_optional_3d(
         }
         ++finite_cnt;
         double r2 = (double)px * (double)px + (double)py * (double)py + (double)pz * (double)pz;
-        float rad = (float)fmin(sqrt(r2), (double)FLT_MAX);
+        float rad = scar_clamp_f64_to_f32(sqrt(r2));
         if (rad < r_min) r_min = rad;
         if (rad > r_max) r_max = rad;
         float fx = fmaxf(-1024.0f, fminf(1024.0f, (px * 0.42f + 0.50f) * (float)(W - 1)));
@@ -899,40 +862,107 @@ static void render_and_save_optional_3d(
         printf("  |%s|\n", canvas[y]);
     }
     if (ply_path != NULL && ply_path[0] != '\0') {
-        size_t plen = strlen(ply_path);
-        if (plen <= SIZE_MAX - 64u) {
-            size_t tcap = plen + 64u;
-            char* tmp_ply = (char*)malloc(tcap);
-            if (tmp_ply != NULL) {
-                int pfd = scar_open_unique_tmp_fd(ply_path, tmp_ply, tcap);
-                if (pfd >= 0) {
-                    FILE* fp = fdopen(pfd, "wb");
-                    if (fp != NULL) {
-                        int prc = 0;
-                        if (fprintf(fp, "ply\nformat ascii 1.0\nelement vertex %u\nproperty float x\nproperty float y\nproperty float z\nend_header\n", n_pts) < 0) {
-                            prc = -1;
-                        }
-                        for (uint32_t i = 0u; prc == 0 && i < n_pts; ++i) {
-                            if (fprintf(fp, "%.6f %.6f %.6f\n", xyz[i * 3u + 0u], xyz[i * 3u + 1u], xyz[i * 3u + 2u]) < 0) {
-                                prc = -1;
-                            }
-                        }
-                        if (prc == 0 && (fflush(fp) != 0 || fsync(fileno(fp)) != 0)) prc = -1;
-                        if (fclose(fp) != 0) prc = -1;
-                        if (prc == 0 && rename(tmp_ply, ply_path) == 0) {
-                            printf("[PointScarFlow 3D] Exported PLY point cloud -> '%s'\n", ply_path);
-                        } else {
-                            unlink(tmp_ply);
-                        }
-                    } else {
-                        close(pfd);
-                        unlink(tmp_ply);
-                    }
+        ScarAtomicFile af;
+        if (scar_atomic_file_open(&af, ply_path, "wb") == 0) {
+            int prc = (fprintf(af.fp, "ply\nformat ascii 1.0\nelement vertex %u\nproperty float x\nproperty float y\nproperty float z\nend_header\n", n_pts) < 0) ? -1 : 0;
+            for (uint32_t i = 0u; prc == 0 && i < n_pts; ++i) {
+                if (fprintf(af.fp, "%.6f %.6f %.6f\n", xyz[i * 3u + 0u], xyz[i * 3u + 1u], xyz[i * 3u + 2u]) < 0) {
+                    prc = -1;
                 }
-                free(tmp_ply);
+            }
+            if (prc == 0 && scar_atomic_file_commit(&af) == 0) {
+                printf("[PointScarFlow 3D] Exported PLY point cloud -> '%s'\n", ply_path);
+            } else {
+                scar_atomic_file_abort(&af);
             }
         }
     }
+}
+
+typedef struct {
+    void* eng;
+    ScarBusStateO1* st;
+    int (*fwd_seq)(void* eng, ScarBusStateO1* st, const uint8_t* seq, uint32_t B, uint32_t T,
+                   float* logits, float* probs, uint8_t* acts, uint32_t* out_np);
+    int (*point3d)(void* eng, const float* zw, uint32_t n_pts, uint32_t steps, float* out_xyz);
+} ScarLeanInferBackend;
+
+#ifdef SCAR_HAS_CUDA
+static int lean_wrap_cuda_fwd(void* eng, ScarBusStateO1* st, const uint8_t* seq, uint32_t B, uint32_t T,
+                              float* logits, float* probs, uint8_t* acts, uint32_t* out_np) {
+    return scar_titan_cuda_forward_sequence((ScarTitanCudaEngine*)eng, st, seq, B, T, logits, probs, acts, out_np);
+}
+static int lean_wrap_cuda_3d(void* eng, const float* zw, uint32_t n_pts, uint32_t steps, float* out_xyz) {
+    return scar_titan_cuda_point_flow_3d_infer((ScarTitanCudaEngine*)eng, zw, n_pts, steps, out_xyz);
+}
+#endif
+
+#ifdef SCAR_HAS_METAL
+static int lean_wrap_metal_fwd(void* eng, ScarBusStateO1* st, const uint8_t* seq, uint32_t B, uint32_t T,
+                               float* logits, float* probs, uint8_t* acts, uint32_t* out_np) {
+    return scar_metal_forward_sequence((ScarMetalEngine*)eng, st, seq, B, T, logits, probs, acts, out_np);
+}
+static int lean_wrap_metal_3d(void* eng, const float* zw, uint32_t n_pts, uint32_t steps, float* out_xyz) {
+    return scar_metal_point_flow_3d_infer((ScarMetalEngine*)eng, zw, n_pts, steps, out_xyz);
+}
+#endif
+
+static int lean_wrap_cpu_fwd(void* eng, ScarBusStateO1* st, const uint8_t* seq, uint32_t B, uint32_t T,
+                             float* logits, float* probs, uint8_t* acts, uint32_t* out_np) {
+    return scar_cpu_forward_sequence((ScarCpuEngine*)eng, st, seq, B, T, logits, probs, acts, out_np);
+}
+static int lean_wrap_cpu_3d(void* eng, const float* zw, uint32_t n_pts, uint32_t steps, float* out_xyz) {
+    return scar_cpu_point_flow_3d_infer((ScarCpuEngine*)eng, zw, n_pts, steps, out_xyz);
+}
+
+static int lean_run_autoregressive_infer(
+    const ScarLeanInferBackend* bk,
+    const uint8_t* prompt,
+    uint32_t plen,
+    uint32_t gen_bytes,
+    uint32_t model_vocab,
+    float* p_logits,
+    float* p_probs,
+    uint8_t* p_acts,
+    float* l1,
+    float* pr1,
+    uint8_t* gen_out,
+    int want_3d,
+    const float* zw_3d,
+    uint32_t pts_3d,
+    uint32_t steps_3d,
+    float* xyz_3d,
+    uint32_t* vac_cnt_io,
+    size_t* scache_b0_out,
+    size_t* scache_b1_out,
+    double* dt_3d_ms_out
+) {
+    *scache_b0_out = bk->st->total_allocated_bytes;
+    uint32_t np = 0u;
+    int rc = bk->fwd_seq(bk->eng, bk->st, prompt, 1u, plen, p_logits, p_probs, p_acts, &np);
+    uint8_t cur = 0u;
+    if (rc == 0) {
+        cur = select_next_utf8_byte(
+            p_acts[plen - 1u], p_probs + (size_t)(plen - 1u) * (size_t)model_vocab, model_vocab, vac_cnt_io
+        );
+    }
+    for (uint32_t g = 0u; g < gen_bytes && rc == 0; ++g) {
+        gen_out[g] = cur;
+        if (g + 1u < gen_bytes) {
+            uint8_t a1 = 0u;
+            rc = bk->fwd_seq(bk->eng, bk->st, &cur, 1u, 1u, l1, pr1, &a1, &np);
+            if (rc == 0) {
+                cur = select_next_utf8_byte(a1, pr1, model_vocab, vac_cnt_io);
+            }
+        }
+    }
+    *scache_b1_out = bk->st->total_allocated_bytes;
+    if (rc == 0 && want_3d) {
+        double t3 = scar_monotonic_ms();
+        rc = bk->point3d(bk->eng, zw_3d, pts_3d, steps_3d, xyz_3d);
+        *dt_3d_ms_out = scar_monotonic_ms() - t3;
+    }
+    return rc;
 }
 
 static int cmd_infer(int argc, char** argv) {
@@ -947,19 +977,16 @@ static int cmd_infer(int argc, char** argv) {
     uint32_t steps_3d      = 8u;
 
     for (int i = 2; i < argc; ++i) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            print_usage(argv[0]);
-            return 0;
-        }
-        else if (strcmp(argv[i], "--model") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } model_path = argv[++i]; }
-        else if (strcmp(argv[i], "--uscar") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } uscar_path = argv[++i]; }
+        if (scar_cli_is_help_arg(argv[i])) { print_usage(argv[0]); return 0; }
+        else if (strcmp(argv[i], "--model") == 0) { if (scar_cli_parse_path_arg("Error:", "--model", argc, argv, &i, &model_path) != 0) return 1; }
+        else if (strcmp(argv[i], "--uscar") == 0) { if (scar_cli_parse_path_arg("Error:", "--uscar", argc, argv, &i, &uscar_path) != 0) return 1; }
         else if (strcmp(argv[i], "--backend") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } backend = argv[++i]; }
         else if (strcmp(argv[i], "--prompt") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } prompt = argv[++i]; }
         else if (strcmp(argv[i], "--gen-bytes") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--gen-bytes", argv[++i], 0u, 16777216u, &gen_bytes) != 0) return 1; }
         else if (strcmp(argv[i], "--3d") == 0) want_3d = 1;
         else if (strcmp(argv[i], "--3d-points") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--3d-points", argv[++i], 1u, 16777216u, &pts_3d) != 0) return 1; want_3d = 1; }
         else if (strcmp(argv[i], "--3d-steps") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--3d-steps", argv[++i], 1u, 4096u, &steps_3d) != 0) return 1; want_3d = 1; }
-        else if (strcmp(argv[i], "--3d-out") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } ply_out = argv[++i]; want_3d = 1; }
+        else if (strcmp(argv[i], "--3d-out") == 0) { if (scar_cli_parse_path_arg("Error:", "--3d-out", argc, argv, &i, &ply_out) != 0) return 1; want_3d = 1; }
         else {
             fprintf(stderr, "Error: unknown argument '%s'\n", argv[i]);
             return 1;
@@ -982,30 +1009,13 @@ static int cmd_infer(int argc, char** argv) {
     uint32_t model_vocab = 256u;
     int model_has_3d = 0;
     {
-        ScarMmapView hmv;
-        memset(&hmv, 0, sizeof(hmv));
-        hmv.fd = -1;
-        if (scar_mmap_open(model_path, 0, &hmv) != 0) {
-            fprintf(stderr, "Error: failed opening model '%s'\n", model_path);
-            return 1;
-        }
-        if (hmv.byte_len < 128u) {
-            scar_mmap_close(&hmv);
-            fprintf(stderr, "Error: invalid or truncated model '%s'\n", model_path);
-            return 1;
-        }
         ScarFieldHeaderV9 h9;
-        memcpy(&h9, hmv.base_ptr, sizeof(h9));
-        uint32_t exp_crc = scar_crc32_compute(&h9, offsetof(ScarFieldHeaderV9, hdr_crc32), 0u);
-        scar_mmap_close(&hmv);
-        if (memcmp(h9.magic, "SCARFDv9", 8u) != 0 || h9.version != 9u || exp_crc != h9.hdr_crc32 ||
-            h9.vocab_size == 0u ||
-            h9.d_world < 64u || h9.d_world > 65472u || (h9.d_world & 63u) != 0u) {
-            fprintf(stderr, "Error: corrupt or unsupported SCARFDv9 header in '%s'\n", model_path);
+        if (scar_sfield_v9_peek_header_file(model_path, &h9) != 0) {
+            fprintf(stderr, "Error: failed opening or validating SCARFDv9 header in '%s'\n", model_path);
             return 1;
         }
-        model_dw    = h9.d_world;
-        model_vocab = (uint32_t)h9.vocab_size;
+        model_dw     = h9.d_world;
+        model_vocab  = (uint32_t)h9.vocab_size;
         model_has_3d = ((h9.flags & SCAR_SFIELD_FLAG_HAS_3D) != 0u) ? 1 : 0;
     }
     if (want_3d && !model_has_3d) {
@@ -1094,7 +1104,7 @@ static int cmd_infer(int argc, char** argv) {
     uint32_t vac_cnt = 0u;
     size_t scache_b0 = 0u, scache_b1 = 0u;
     const char* active_backend = "cpu";
-    double t0 = scar_now_ms();
+    double t0 = scar_monotonic_ms();
     double dt_3d_ms = 0.0;
     int rc = 0;
 
@@ -1106,29 +1116,13 @@ static int cmd_infer(int argc, char** argv) {
         if (scar_titan_cuda_load_crystal_mmap(model_path, uscar_path, &c_eng) == 0 &&
             scar_titan_cuda_bus_state_init(c_eng, 1u, &c_st) == 0) {
             active_backend = "cuda";
-            scache_b0 = c_st.total_allocated_bytes;
-            uint32_t np = 0u;
-            rc = scar_titan_cuda_forward_sequence(c_eng, &c_st, (const uint8_t*)prompt, 1u, plen, p_logits, p_probs, p_acts, &np);
-            uint8_t cur = 0u;
-            if (rc == 0) {
-                cur = select_next_utf8_byte(p_acts[plen - 1u], p_probs + (size_t)(plen - 1u) * (size_t)model_vocab, model_vocab, &vac_cnt);
-            }
-            for (uint32_t g = 0u; g < gen_bytes && rc == 0; ++g) {
-                gen_out[g] = cur;
-                if (g + 1u < gen_bytes) {
-                    uint8_t a1 = 0u;
-                    rc = scar_titan_cuda_forward_sequence(c_eng, &c_st, &cur, 1u, 1u, l1, pr1, &a1, &np);
-                    if (rc == 0) {
-                        cur = select_next_utf8_byte(a1, pr1, model_vocab, &vac_cnt);
-                    }
-                }
-            }
-            scache_b1 = c_st.total_allocated_bytes;
-            if (rc == 0 && want_3d) {
-                double t3 = scar_now_ms();
-                rc = scar_titan_cuda_point_flow_3d_infer(c_eng, zw_3d, pts_3d, steps_3d, xyz_3d);
-                dt_3d_ms = scar_now_ms() - t3;
-            }
+            ScarLeanInferBackend bk = { c_eng, &c_st, lean_wrap_cuda_fwd, lean_wrap_cuda_3d };
+            rc = lean_run_autoregressive_infer(
+                &bk, (const uint8_t*)prompt, plen, gen_bytes, model_vocab,
+                p_logits, p_probs, p_acts, l1, pr1, gen_out,
+                want_3d, zw_3d, pts_3d, steps_3d, xyz_3d,
+                &vac_cnt, &scache_b0, &scache_b1, &dt_3d_ms
+            );
             scar_titan_cuda_bus_state_free(&c_st);
             scar_titan_cuda_free(c_eng);
         } else if (strcmp(backend, "auto") == 0) {
@@ -1149,29 +1143,13 @@ static int cmd_infer(int argc, char** argv) {
         if (scar_metal_engine_load_zero_copy(model_path, uscar_path, &m_eng) == 0 &&
             scar_metal_bus_state_init(m_eng, 1u, &m_st) == 0) {
             active_backend = "metal";
-            scache_b0 = m_st.total_allocated_bytes;
-            uint32_t np = 0u;
-            rc = scar_metal_forward_sequence(m_eng, &m_st, (const uint8_t*)prompt, 1u, plen, p_logits, p_probs, p_acts, &np);
-            uint8_t cur = 0u;
-            if (rc == 0) {
-                cur = select_next_utf8_byte(p_acts[plen - 1u], p_probs + (size_t)(plen - 1u) * (size_t)model_vocab, model_vocab, &vac_cnt);
-            }
-            for (uint32_t g = 0u; g < gen_bytes && rc == 0; ++g) {
-                gen_out[g] = cur;
-                if (g + 1u < gen_bytes) {
-                    uint8_t a1 = 0u;
-                    rc = scar_metal_forward_sequence(m_eng, &m_st, &cur, 1u, 1u, l1, pr1, &a1, &np);
-                    if (rc == 0) {
-                        cur = select_next_utf8_byte(a1, pr1, model_vocab, &vac_cnt);
-                    }
-                }
-            }
-            scache_b1 = m_st.total_allocated_bytes;
-            if (rc == 0 && want_3d) {
-                double t3 = scar_now_ms();
-                rc = scar_metal_point_flow_3d_infer(m_eng, zw_3d, pts_3d, steps_3d, xyz_3d);
-                dt_3d_ms = scar_now_ms() - t3;
-            }
+            ScarLeanInferBackend bk = { m_eng, &m_st, lean_wrap_metal_fwd, lean_wrap_metal_3d };
+            rc = lean_run_autoregressive_infer(
+                &bk, (const uint8_t*)prompt, plen, gen_bytes, model_vocab,
+                p_logits, p_probs, p_acts, l1, pr1, gen_out,
+                want_3d, zw_3d, pts_3d, steps_3d, xyz_3d,
+                &vac_cnt, &scache_b0, &scache_b1, &dt_3d_ms
+            );
             scar_metal_bus_state_free(&m_st);
             scar_metal_engine_free(m_eng);
         } else if (strcmp(backend, "auto") == 0) {
@@ -1196,34 +1174,18 @@ static int cmd_infer(int argc, char** argv) {
             return 1;
         }
         active_backend = "cpu";
-        scache_b0 = st.total_allocated_bytes;
-        uint32_t np = 0u;
-        rc = scar_cpu_forward_sequence(eng, &st, (const uint8_t*)prompt, 1u, plen, p_logits, p_probs, p_acts, &np);
-        uint8_t cur = 0u;
-        if (rc == 0) {
-            cur = select_next_utf8_byte(p_acts[plen - 1u], p_probs + (size_t)(plen - 1u) * (size_t)model_vocab, model_vocab, &vac_cnt);
-        }
-        for (uint32_t g = 0u; g < gen_bytes && rc == 0; ++g) {
-            gen_out[g] = cur;
-            if (g + 1u < gen_bytes) {
-                uint8_t a1 = 0u;
-                rc = scar_cpu_forward_sequence(eng, &st, &cur, 1u, 1u, l1, pr1, &a1, &np);
-                if (rc == 0) {
-                    cur = select_next_utf8_byte(a1, pr1, model_vocab, &vac_cnt);
-                }
-            }
-        }
-        scache_b1 = st.total_allocated_bytes;
-        if (rc == 0 && want_3d) {
-            double t3 = scar_now_ms();
-            rc = scar_cpu_point_flow_3d_infer(eng, zw_3d, pts_3d, steps_3d, xyz_3d);
-            dt_3d_ms = scar_now_ms() - t3;
-        }
+        ScarLeanInferBackend bk = { eng, &st, lean_wrap_cpu_fwd, lean_wrap_cpu_3d };
+        rc = lean_run_autoregressive_infer(
+            &bk, (const uint8_t*)prompt, plen, gen_bytes, model_vocab,
+            p_logits, p_probs, p_acts, l1, pr1, gen_out,
+            want_3d, zw_3d, pts_3d, steps_3d, xyz_3d,
+            &vac_cnt, &scache_b0, &scache_b1, &dt_3d_ms
+        );
         scar_cpu_bus_state_free(&st);
         scar_cpu_engine_free(eng);
     }
 
-    double dt_ms = scar_now_ms() - t0 - dt_3d_ms;
+    double dt_ms = scar_monotonic_ms() - t0 - dt_3d_ms;
     if (rc == 0) {
         printf("[scar_lean infer | backend=%s] prompt_len=%u | gen_bytes=%u | vac_0x00=%u | %.2f ms | SCache=%zu B (delta=%zu B)\n",
                active_backend, plen, gen_bytes, vac_cnt, dt_ms, scache_b1, scache_b1 - scache_b0);
@@ -1261,14 +1223,10 @@ static int cmd_bench(int argc, char** argv) {
     uint32_t steps   = 16u;
 
     for (int i = 2; i < argc; ++i) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
-            print_usage(argv[0]);
-            return 0;
-        }
+        if (scar_cli_is_help_arg(argv[i])) { print_usage(argv[0]); return 0; }
         else if (strcmp(argv[i], "--d-model") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; }
-            if (parse_u32_bounded("--d-model", argv[++i], 64u, 65472u, &d_model) != 0) return 1;
-            if ((d_model & 63u) != 0u) { fprintf(stderr, "Error: '--d-model' (%u) must be an exact multiple of 64\n", d_model); return 1; }
+            if (scar_cli_parse_u32_mult64("Error:", "--d-model", argv[++i], 0, &d_model) != 0) return 1;
         }
         else if (strcmp(argv[i], "--batch") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--batch", argv[++i], 1u, 65535u, &batch) != 0) return 1; }
         else if (strcmp(argv[i], "--seq-len") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--seq-len", argv[++i], 2u, 1048576u, &seq_len) != 0) return 1; }
@@ -1288,14 +1246,10 @@ static int cmd_bench(int argc, char** argv) {
     }
 
     char path_lean0[512], path_lean1[512], path_full[512];
-    char name_lean0[96], name_lean1[96], name_full[96];
     int pid = (int)getpid();
-    snprintf(name_lean0, sizeof(name_lean0), "scar_lean_bench_off_%d.sfield.scar", pid);
-    snprintf(name_lean1, sizeof(name_lean1), "scar_lean_bench_on_%d.sfield.scar",  pid);
-    snprintf(name_full,  sizeof(name_full),  "scar_full_bench_%d.sfield.scar",      pid);
-    if (scar_make_tmp_path(path_lean0, sizeof(path_lean0), name_lean0) != 0 ||
-        scar_make_tmp_path(path_lean1, sizeof(path_lean1), name_lean1) != 0 ||
-        scar_make_tmp_path(path_full,  sizeof(path_full),  name_full) != 0) {
+    if (scar_fmt_tmp_path(path_lean0, sizeof(path_lean0), "scar_lean_bench_off_%d.sfield.scar", pid) != 0 ||
+        scar_fmt_tmp_path(path_lean1, sizeof(path_lean1), "scar_lean_bench_on_%d.sfield.scar",  pid) != 0 ||
+        scar_fmt_tmp_path(path_full,  sizeof(path_full),  "scar_full_bench_%d.sfield.scar",      pid) != 0) {
         return 1;
     }
 
@@ -1344,7 +1298,7 @@ static int cmd_bench(int argc, char** argv) {
     }
 
     float l0_init = 0.0f, l0_end = 0.0f;
-    double t0 = scar_now_ms();
+    double t0 = scar_monotonic_ms();
     for (uint32_t s = 0u; !bench_err && s < steps; ++s) {
         fill_synthetic_batch(batch_buf, batch, seq_len, (uint64_t)s);
         ScarLeanStepMetrics m;
@@ -1355,10 +1309,10 @@ static int cmd_bench(int argc, char** argv) {
         if (s == 0u) l0_init = m.loss_total;
         l0_end = m.loss_total;
     }
-    double ms_train_off = (scar_now_ms() - t0) / (double)steps;
+    double ms_train_off = (scar_monotonic_ms() - t0) / (double)steps;
 
     float l1_init = 0.0f, l1_end = 0.0f;
-    t0 = scar_now_ms();
+    t0 = scar_monotonic_ms();
     for (uint32_t s = 0u; !bench_err && s < steps; ++s) {
         fill_synthetic_batch(batch_buf, batch, seq_len, (uint64_t)s);
         ScarLeanStepMetrics m;
@@ -1369,7 +1323,7 @@ static int cmd_bench(int argc, char** argv) {
         if (s == 0u) l1_init = m.loss_total;
         l1_end = m.loss_total;
     }
-    double ms_train_on = (scar_now_ms() - t0) / (double)steps;
+    double ms_train_on = (scar_monotonic_ms() - t0) / (double)steps;
 
     if (!bench_err &&
         (scar_lean_cpu_export_v9(tr_off, path_lean0) != 0 ||
@@ -1397,7 +1351,7 @@ static int cmd_bench(int argc, char** argv) {
         scar_cpu_forward_sequence(eng_off, &st_post, batch_buf, batch, seq_len, log_post, NULL, NULL, NULL)   != 0)) {
         bench_err = 1;
     }
-    double export_cos = (!bench_err && log_pre && log_post) ? cosine_similarity_f32(log_pre, log_post, bt * 256u) : 0.0;
+    double export_cos = (!bench_err && log_pre && log_post) ? scar_cosine_similarity_f32_f64(log_pre, log_post, bt * 256u) : 0.0;
 
     /* Forward throughput: Scar Lean (OFF) vs Scar Lean (ON) vs Full Multi-Organ */
     if (!bench_err &&
@@ -1406,32 +1360,32 @@ static int cmd_bench(int argc, char** argv) {
         bench_err = 1;
     }
 
-    t0 = scar_now_ms();
+    t0 = scar_monotonic_ms();
     for (uint32_t s = 0u; !bench_err && s < steps; ++s) {
         if (scar_cpu_forward_sequence(eng_off, &st_post, batch_buf, batch, seq_len, log_post, NULL, NULL, NULL) != 0) {
             bench_err = 1;
             break;
         }
     }
-    double ms_infer_off = (scar_now_ms() - t0) / (double)steps;
+    double ms_infer_off = (scar_monotonic_ms() - t0) / (double)steps;
 
-    t0 = scar_now_ms();
+    t0 = scar_monotonic_ms();
     for (uint32_t s = 0u; !bench_err && s < steps; ++s) {
         if (scar_cpu_forward_sequence(eng_on, &st_fw_on, batch_buf, batch, seq_len, log_post, NULL, NULL, NULL) != 0) {
             bench_err = 1;
             break;
         }
     }
-    double ms_infer_on = (scar_now_ms() - t0) / (double)steps;
+    double ms_infer_on = (scar_monotonic_ms() - t0) / (double)steps;
 
-    t0 = scar_now_ms();
+    t0 = scar_monotonic_ms();
     for (uint32_t s = 0u; !bench_err && s < steps; ++s) {
         if (scar_cpu_forward_sequence(eng_full, &st_fw_full, batch_buf, batch, seq_len, log_post, NULL, NULL, NULL) != 0) {
             bench_err = 1;
             break;
         }
     }
-    double ms_infer_full = (scar_now_ms() - t0) / (double)steps;
+    double ms_infer_full = (scar_monotonic_ms() - t0) / (double)steps;
 
     /* (c): SCache O(1) delta_bytes == 0 across T in {32, 128, 512, 2048} (B = 1) */
     if (!bench_err && scar_cpu_bus_state_init(eng_off, 1u, &st_o1) != 0) {
@@ -1521,7 +1475,7 @@ static int cmd_bench(int argc, char** argv) {
                     scar_cpu_bus_state_init(eng_off, batch, &c_st1) == 0 &&
                     scar_cpu_forward_sequence(eng_off, &c_st1, batch_buf, batch, seq_len, log_pre, NULL, NULL, NULL) == 0 &&
                     scar_metal_forward_sequence(m_eng, &m_st, batch_buf, batch, seq_len, log_post, NULL, NULL, NULL) == 0) {
-                    double m_cos = cosine_similarity_f32(log_pre, log_post, bt * 256u);
+                    double m_cos = scar_cosine_similarity_f32_f64(log_pre, log_post, bt * 256u);
                     printf(" [5] Apple Metal Zero-Copy Parity: zero_copy=%d | logit_cos = %.7f\n",
                            scar_metal_is_zero_copy_verified(m_eng), m_cos);
                 } else {
@@ -1548,7 +1502,7 @@ static int cmd_bench(int argc, char** argv) {
                 scar_cpu_bus_state_init(eng_off, batch, &cp_st) == 0 &&
                 scar_cpu_forward_sequence(eng_off, &cp_st, batch_buf, batch, seq_len, log_pre, NULL, NULL, NULL) == 0 &&
                 scar_titan_cuda_forward_sequence(c_eng, &cu_st, batch_buf, batch, seq_len, log_post, NULL, NULL, NULL) == 0) {
-                double cu_cos = cosine_similarity_f32(log_pre, log_post, bt * 256u);
+                double cu_cos = scar_cosine_similarity_f32_f64(log_pre, log_post, bt * 256u);
                 printf(" [5] NVIDIA CUDA Crystal Parity: logit_cos = %.7f\n", cu_cos);
             } else {
                 bench_err = 1;
@@ -1586,7 +1540,7 @@ static int cmd_bench(int argc, char** argv) {
                 bench_err = 1;
             }
 
-            double t_cul = scar_now_ms();
+            double t_cul = scar_monotonic_ms();
             for (uint32_t s = 0u; !bench_err && s < steps; ++s) {
                 if (scar_titan_cuda_wait_h2d_copy(cu_lean) != 0 ||
                     scar_titan_cuda_train_step_no_grad(cu_lean, &st_cu_l, h_bench_pin, NULL, batch, seq_len, 0.08f, 0.08f, 0, 0) != 0) {
@@ -1597,9 +1551,9 @@ static int cmd_bench(int argc, char** argv) {
             if (!bench_err && scar_titan_cuda_flush_metrics(cu_lean, &m_l1) != 0) {
                 bench_err = 1;
             }
-            double ms_cu_lean = (scar_now_ms() - t_cul) / (double)steps;
+            double ms_cu_lean = (scar_monotonic_ms() - t_cul) / (double)steps;
 
-            double t_cuf = scar_now_ms();
+            double t_cuf = scar_monotonic_ms();
             for (uint32_t s = 0u; !bench_err && s < steps; ++s) {
                 if (scar_titan_cuda_wait_h2d_copy(cu_full) != 0 ||
                     scar_titan_cuda_train_step_no_grad(cu_full, &st_cu_f, h_bench_pin, NULL, batch, seq_len, 0.08f, 0.08f, 0, 0) != 0) {
@@ -1610,7 +1564,7 @@ static int cmd_bench(int argc, char** argv) {
             if (!bench_err && scar_titan_cuda_flush_metrics(cu_full, &m_f1) != 0) {
                 bench_err = 1;
             }
-            double ms_cu_full = (scar_now_ms() - t_cuf) / (double)steps;
+            double ms_cu_full = (scar_monotonic_ms() - t_cuf) / (double)steps;
 
             if (!bench_err) {
                 printf(" [6] NVIDIA CUDA Zero-Sync @no_grad Training (d=%u, B=%u, T=%u, steps=%u):\n", d_model, batch, seq_len, steps);
@@ -1686,21 +1640,17 @@ static int cmd_eval(int argc, char** argv) {
     scar_canonical_eval_default_config(&ecfg);
 
     for (int i = 2; i < argc; ++i) {
-        if (strcmp(argv[i], "--help") == 0 || strcmp(argv[i], "-h") == 0) {
+        if (scar_cli_is_help_arg(argv[i])) {
             print_usage(argv[0]);
             return 0;
         } else if (strcmp(argv[i], "--model") == 0) {
-            if (i + 1 >= argc || argv[i + 1][0] == '\0') { fprintf(stderr, "Error: missing or empty value for '%s'\n", argv[i]); return 1; }
-            model_path = argv[++i];
+            if (scar_cli_parse_path_arg("Error:", "--model", argc, argv, &i, &model_path) != 0) return 1;
         } else if (strcmp(argv[i], "--val-shard") == 0) {
-            if (i + 1 >= argc || argv[i + 1][0] == '\0') { fprintf(stderr, "Error: missing or empty value for '%s'\n", argv[i]); return 1; }
-            val_path = argv[++i];
+            if (scar_cli_parse_path_arg("Error:", "--val-shard", argc, argv, &i, &val_path) != 0) return 1;
         } else if (strcmp(argv[i], "--ref-shard") == 0) {
-            if (i + 1 >= argc || argv[i + 1][0] == '\0') { fprintf(stderr, "Error: missing or empty value for '%s'\n", argv[i]); return 1; }
-            ref_path = argv[++i];
+            if (scar_cli_parse_path_arg("Error:", "--ref-shard", argc, argv, &i, &ref_path) != 0) return 1;
         } else if (strcmp(argv[i], "--uscar") == 0) {
-            if (i + 1 >= argc || argv[i + 1][0] == '\0') { fprintf(stderr, "Error: missing or empty value for '%s'\n", argv[i]); return 1; }
-            uscar_path = argv[++i];
+            if (scar_cli_parse_path_arg("Error:", "--uscar", argc, argv, &i, &uscar_path) != 0) return 1;
         } else if (strcmp(argv[i], "--backend") == 0) {
             if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; }
             backend_s = argv[++i];
@@ -1778,7 +1728,7 @@ static int cmd_eval(int argc, char** argv) {
 
     ScarCanonicalEvalReport rep;
     memset(&rep, 0, sizeof(rep));
-    double t0 = scar_now_ms();
+    double t0 = scar_monotonic_ms();
     int rc = -1;
 
     if (ecfg.backend == SCAR_EVAL_BACKEND_CUDA) {
@@ -1806,7 +1756,7 @@ static int cmd_eval(int argc, char** argv) {
         rc = scar_cpu_evaluate_canonical(model_path, uscar_path, &val_mv, has_ref ? &ref_mv : NULL, &ecfg, &rep);
 #endif
     }
-    double dt_ms = scar_now_ms() - t0;
+    double dt_ms = scar_monotonic_ms() - t0;
 
     if (has_ref) scar_mmap_close(&ref_mv);
     scar_mmap_close(&val_mv);
@@ -1859,7 +1809,7 @@ static int cmd_eval(int argc, char** argv) {
 }
 
 int main(int argc, char** argv) {
-    if (argc < 2 || strcmp(argv[1], "--help") == 0 || strcmp(argv[1], "-h") == 0) {
+    if (argc < 2 || scar_cli_is_help_arg(argv[1])) {
         print_usage(argv[0]);
         return (argc < 2) ? 1 : 0;
     }

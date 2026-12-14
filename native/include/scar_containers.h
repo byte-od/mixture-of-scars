@@ -15,6 +15,7 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include "scar_gpu_abi_structs.inc"
 
 #ifdef __cplusplus
 extern "C" {
@@ -193,36 +194,11 @@ typedef struct {
 
 typedef char scar_assert_uscar_hdr_64b[(sizeof(UScarHeaderV2) == 64) ? 1 : -1];
 
-typedef struct {
-    uint32_t bucket_id;
-    uint32_t leaf_count;
-    uint32_t active_count;
-    uint32_t pad0;
-    uint64_t centroid_e8_off;   /* [d_world/8] uint8 E8 code of bucket centroid */
-    uint64_t poles_block_off;   /* [max_leaf_cap, d_world] float32 */
-    uint64_t dual_poles_off;    /* [max_leaf_cap, d_world] float32 CACHED dual poles P_tilde_b! */
-    uint64_t cholesky_l_off;    /* [max_leaf_cap, max_leaf_cap] float32 cached Cholesky factor L_b */
-    uint64_t self_gain_off;     /* [max_leaf_cap] float32 + slot_ids [max_leaf_cap] uint32 */
-    uint64_t reserved;
-} UScarBucketDirEntry;
-
+/* Single-source 64B .uscar v2 ABI structs from scar_gpu_abi_structs.inc (zero mirror copies!) */
+typedef ScarGpuUScarBucketDir UScarBucketDirEntry;
 typedef char scar_assert_uscar_bkt_64b[(sizeof(UScarBucketDirEntry) == 64) ? 1 : -1];
 
-typedef struct {
-    uint64_t cartridge_hash;
-    uint64_t doc_hash;
-    uint32_t bucket_id;
-    uint16_t local_slot;
-    uint16_t r_eff;
-    uint32_t flags;             /* USCAR_FLAG_WIPED_0X00 when wiped */
-    float    horizon_kappa;
-    uint64_t pole_off;          /* [d_world] float32 */
-    uint64_t a_off;             /* [r_eff, d_world] float32 */
-    uint64_t b_off;             /* [d_bus, r_eff] float32 */
-    uint32_t slot_crc32;
-    uint32_t pad1;
-} UScarCartridgeMeta;
-
+typedef ScarGpuUScarMeta UScarCartridgeMeta;
 typedef char scar_assert_uscar_meta_64b[(sizeof(UScarCartridgeMeta) == 64) ? 1 : -1];
 
 /* ============================================================================
@@ -261,6 +237,69 @@ typedef struct {
 } ScarTelemetryHeaderV1;
 
 typedef char scar_assert_stel_64b[(sizeof(ScarTelemetryHeaderV1) == 64) ? 1 : -1];
+
+/* Canonical single-source .stel training telemetry scalar layout (scalars16[0..15]) */
+typedef enum {
+    SCAR_STEL_LOSS_TOTAL      = 0,
+    SCAR_STEL_LOSS_TSALLIS    = 1,
+    SCAR_STEL_LOSS_REFLEX     = 2,
+    SCAR_STEL_LOSS_VACUUM     = 3,
+    SCAR_STEL_GRAD_NORM       = 4,
+    SCAR_STEL_LOSS_P1_OR_NERR = 5,
+    SCAR_STEL_E8_TRANSITIONS  = 6,
+    SCAR_STEL_TERNARY_FLIPS   = 7,
+    SCAR_STEL_GROW_PHASE      = 8,  /* 0=steady, 1=Lean P1, 2=Titan P2 */
+    SCAR_STEL_VORONOI_RATE    = 9,
+    SCAR_STEL_NUM_EXPERTS     = 10,
+    SCAR_STEL_NUM_CYCLES      = 11,
+    SCAR_STEL_RRR_DRAINS      = 12,
+    SCAR_STEL_SCACHE_BYTES    = 13,
+    SCAR_STEL_SCACHE_DELTA    = 14,
+    SCAR_STEL_VRAM_MIB        = 15
+} ScarStelTrainScalarIdx;
+
+typedef struct {
+    float loss_total;
+    float loss_tsallis_cap;
+    float loss_reflex;
+    float loss_vacuum_0x00;
+    float grad_norm;
+    float loss_p1_or_norm_err;
+    float e8_cell_transitions;
+    float ternary_flips;
+    float grow_phase;
+    float voronoi_rate;
+    float num_experts;
+    float num_cycles;
+    float rrr_online_drains;
+    float scache_state_bytes;
+    float scache_delta_bytes;
+    float vram_mib;
+} ScarStelTrainFrame;
+
+static inline void scar_stel_pack_train_scalars16(const ScarStelTrainFrame* f, float out16[16]) {
+    if (out16 == NULL) return;
+    if (f == NULL) {
+        for (int i = 0; i < 16; ++i) out16[i] = 0.0f;
+        return;
+    }
+    out16[SCAR_STEL_LOSS_TOTAL]      = f->loss_total;
+    out16[SCAR_STEL_LOSS_TSALLIS]    = f->loss_tsallis_cap;
+    out16[SCAR_STEL_LOSS_REFLEX]     = f->loss_reflex;
+    out16[SCAR_STEL_LOSS_VACUUM]     = f->loss_vacuum_0x00;
+    out16[SCAR_STEL_GRAD_NORM]       = f->grad_norm;
+    out16[SCAR_STEL_LOSS_P1_OR_NERR] = f->loss_p1_or_norm_err;
+    out16[SCAR_STEL_E8_TRANSITIONS]  = f->e8_cell_transitions;
+    out16[SCAR_STEL_TERNARY_FLIPS]   = f->ternary_flips;
+    out16[SCAR_STEL_GROW_PHASE]      = f->grow_phase;
+    out16[SCAR_STEL_VORONOI_RATE]    = f->voronoi_rate;
+    out16[SCAR_STEL_NUM_EXPERTS]     = f->num_experts;
+    out16[SCAR_STEL_NUM_CYCLES]      = f->num_cycles;
+    out16[SCAR_STEL_RRR_DRAINS]      = f->rrr_online_drains;
+    out16[SCAR_STEL_SCACHE_BYTES]    = f->scache_state_bytes;
+    out16[SCAR_STEL_SCACHE_DELTA]    = f->scache_delta_bytes;
+    out16[SCAR_STEL_VRAM_MIB]        = f->vram_mib;
+}
 
 int scar_stel_create_file(const char* path, uint32_t ring_capacity, uint32_t num_layers, uint32_t num_mos_experts);
 int scar_stel_append_frame(ScarMmapView* stel_mmap, uint64_t step_idx, const float scalars16[16], const float* layer_vals, const float* mos_vals);

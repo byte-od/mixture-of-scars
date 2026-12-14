@@ -103,12 +103,8 @@ if(APPLE AND SCAR_ENABLE_METAL)
             COMMAND xcrun -sdk macosx metallib ${CMAKE_CURRENT_BINARY_DIR}/scar.air -o ${CMAKE_CURRENT_BINARY_DIR}/scar.metallib
             DEPENDS
                 ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/scar_infer_shaders.metal
-                ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_api.h
-                ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_containers.h
-                ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_math_2e.h
                 ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_math_2e_core.inc
-                ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_operator_core.h
-                ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_model_layout.h
+                ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_gpu_abi_structs.inc
             COMMENT "Compiling AOT scar.metallib with strict IEEE-754 (-fno-fast-math)"
         )
         add_custom_target(scar_metallib_aot ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/scar.metallib)
@@ -211,10 +207,11 @@ if(SCAR_ENABLE_CUDA)
     target_compile_options(scar_lean_cuda PRIVATE ${SCAR_SIMD_FLAGS})
     target_compile_definitions(scar_lean_cuda PRIVATE SCAR_HAS_CUDA=1)
     target_link_libraries(scar_lean_cuda PRIVATE scar_titan_cuda scar_codec m)
+    add_dependencies(scar_lean_cuda scar_lean_cpu)
     add_custom_command(TARGET scar_lean_cuda POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:scar_lean_cuda> ${CMAKE_CURRENT_BINARY_DIR}/scar_lean.tmp
-        COMMAND ${CMAKE_COMMAND} -E rename ${CMAKE_CURRENT_BINARY_DIR}/scar_lean.tmp ${CMAKE_CURRENT_BINARY_DIR}/scar_lean
-        COMMENT "Atomically installing scar_lean_cuda -> scar_lean"
+        COMMAND /bin/sh -c "if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then \"\$4\" -E copy \"\$1\" \"\$3.tmp\"; else \"\$4\" -E copy \"\$2\" \"\$3.tmp\"; fi && \"\$4\" -E rename \"\$3.tmp\" \"\$3\"" _ $<TARGET_FILE:scar_lean_cuda> $<TARGET_FILE:scar_lean_cpu> ${CMAKE_CURRENT_BINARY_DIR}/scar_lean ${CMAKE_COMMAND}
+        VERBATIM
+        COMMENT "Atomically installing scar_lean (CUDA when nvidia-smi detects GPU, else CPU)"
     )
 
     add_executable(test_titan_cuda tests/test_titan_cuda.cu)
@@ -225,5 +222,5 @@ if(SCAR_ENABLE_CUDA)
     )
     target_link_libraries(test_titan_cuda PRIVATE scar_titan_cuda scar_codec)
     add_dependencies(test_titan_cuda scar_train scar_lean_cuda)
-    add_test(NAME test_titan_cuda COMMAND test_titan_cuda)
+    add_test(NAME test_titan_cuda COMMAND /bin/sh -c "if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then exec \"$1\"; else echo \"[INFO] No active NVIDIA GPU (nvidia-smi -L unavailable); skipping test_titan_cuda.\"; exit 0; fi" _ $<TARGET_FILE:test_titan_cuda>)
 endif()
