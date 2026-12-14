@@ -8594,6 +8594,9 @@ static int test_gate19_dry_waves1to4_p0_regressions(void) {
                         NULL, 0u, seq4, 3, poles, poles, 64u, 64u, 2u, nw7, af, aw, ms, NULL, NULL, ohf, ohw);
                     CHECK_TRUE(scar_test_all_finite_f32(ohf, 64u) && scar_test_all_finite_f32(ohw, 64u) && ohw[0] != 7.25f,
                                "Gate 19f (ADV-R8 #1): scar_frontend_wave_rep_morpheme_step_f32 failed valid step");
+                    CHECK_TRUE(SCAR_V1_NULLSPACE_TRACE_EPS_F64 > 0.0 && SCAR_V1_NULLSPACE_TRACE_EPS_F64 <= 1e-300 &&
+                               (double)5.6e-41f > SCAR_V1_NULLSPACE_TRACE_EPS_F64,
+                               "Gate 19f (GPU-6): SCAR_V1_NULLSPACE_TRACE_EPS_F64 must remain subnormal-safe (<= 1e-300)");
                 }
             }
         }

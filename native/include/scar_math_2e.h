@@ -98,7 +98,7 @@ SCAR_HD float scar_bits_to_f32(uint32_t u) {
 #define SCAR_GOLDEN_STIEFEL_LR_SCALE_F64      0.25
 #define SCAR_GOLDEN_CALIB_PHASE_F32           0.19634954f
 #define SCAR_PROJ_CALIB_BETA_SCALE_F32        0.15f
-#define SCAR_V1_NULLSPACE_TRACE_EPS_F64       1e-6
+#define SCAR_V1_NULLSPACE_TRACE_EPS_F64       1e-300
 #define SCAR_TSALLIS15_LO_F64                 (-2.0)
 #define SCAR_TSALLIS15_PSUM_EPS_F64           1e-24
 #define SCAR_TSALLIS15_LOSS_CAP_F64           1.0e34

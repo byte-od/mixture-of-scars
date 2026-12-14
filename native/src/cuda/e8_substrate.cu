@@ -1660,7 +1660,7 @@ int cuda_block64_cholesky_solve_k64(
     return 0;
 }
 
-/* Block-64 V1 Nullspace Projector: P_null[b] = I_64 - sym(C_cum[b]) / max(tr(C_cum[b]), 1e-6f) */
+/* Block-64 V1 Nullspace Projector: P_null[b] = I_64 - sym(C_cum[b]) / tr(C_cum[b]) (subnormal-safe > 1e-300) */
 __global__ void scar_block64_nullspace_from_cov_kernel(
     const float* __restrict__ d_cum_cov,
     float* __restrict__ d_null_out,

@@ -59,6 +59,16 @@ Instâncias `G4` (`96 GiB Blackwell`, `~12.35 CU/hr`) e `A100`/`H100` **jamais**
    ```
    Confirme explicitamente **`0` sessões ativas** (`0.00/hr`) antes de iniciar os testes locais no Apple Metal.
 
+### 5.1 Empacotamento Limpo de Payload & Execução Desacoplada Anti-Timeout (CLI `colab`)
+- **Empacotamento limpo (sem artefatos macOS nem `.DS_Store`):** gere sempre o tarball de verificação/treino excluindo builds locais:
+  ```zsh
+  tar --exclude='native/build' --exclude='native/build_san' \
+      --exclude='native/build_physics' --exclude='native/build_physics_san' \
+      --exclude='*.DS_Store' -czf /tmp/scar_ai_cuda_payload.tar.gz -C "$(git rev-parse --show-toplevel)" native
+  ```
+- **Execução desacoplada anti-hang WebSocket:** jamais deixe `colab exec` preso em jobs longos; lance o script remoto via `nohup` (gravando `PID` + log), faça polling com `timeout` curto no OS (`<= 60s` + retries) e garanta `trap cleanup EXIT` (`colab stop`) para impedir idle burn mesmo em falha.
+- **Verificação rápida pós-refatoração (`sm_80` `-O3`):** valide sempre o pipeline completo em 2 estágios (`make clean && make -j4 c99 && make -j8 CUDA_ARCH_FLAGS='-gencode arch=compute_80,code=sm_80' cuda`) seguido de `test_c99_phase0`, `test_scar_lean_native`, `test_titan_cuda` (`104/104`) e smoke `compute-sanitizer --tool memcheck --error-exitcode=1` em `scar_train`.
+
 ---
 
 ## 6. Performance Esperada de Treino, Orçamento de VRAM $\mathcal{O}(1)$ e Dinâmica de Convergência (`v7.0.1`)

@@ -149,3 +149,26 @@
      - **Armadilha Fail-Open do `rename()` Atômico em Auto-Criação (`R3-SOV-01`):** Jamais chame `uscar_v2_create_file` apenas porque `scar_mmap_open` falhou (`rename()` sobrescreveria corrompidos/`0444`). Tanto CUDA (`scar_titan_cuda_load_internal`) quanto CPU/Metal (`scar_lean_ensure_uscar_dim`) DEVEM testar `lstat(uscar_path, &st) != 0 && errno == ENOENT` antes de auto-criar, e validar CRC + `(d_world == d1 && d_bus == d1)` de qualquer `--uscar` pré-existente antes da Fase 1.
      - No `scar_lean train` C99/Metal (`scar_lean_main.c`), aplica-se o mesmo piso `ckpt_every >= 10`, alinha-se `--uscar` com CUDA (`scar_lean_ensure_uscar_dim`), e promove-se `final` e `best` da Fase 1 para `(td, tdk, tm, te, tk, e3d_ovr)`.
    - Em `scar_train_main.cu --resume`, validar `scar_sfield_v9_verify_layout_bytes_ex` + `rh.desc_offset >= 64 && (rh.desc_offset & 7) == 0` + `rh.num_cycles in [1, SCAR_MAX_MACRO_CYCLES]` antes de `.stel` e rejeitar flags arquiteturais/auto-grow conflitantes (incluindo `--base-rank`/`--mos-rank`/`--mos-topk`).
+
+---
+
+## 8. Contratos DRY-First, Polaridade de Helpers, Dispatch Estático SMEM & Verificador LLVM IR Lei 6
+
+1. **Polaridade de `scar_checked_mul_sz` (Armadilha P0):**
+   - `scar_checked_mul_sz(a, b, &out)` (`scar_codec_internal.h`) segue convenção POSIX: retorna **`0` em sucesso** e **`-1` em overflow**.
+   - **Jamais** escreva `if (!scar_checked_mul_sz(...))` (inverte a guarda); use sempre **`if (scar_checked_mul_sz(a, b, &out) != 0)`**, pareado com `a > SIZE_MAX - b` e guardas simétricas `INT32_MAX - headroom` tanto no `forward` quanto no `backward`/`adjoint` (ex.: `cayley_mos_grouped.cu`).
+
+2. **Dispatch Estático `CUDA` Lei 6 (`template <bool UseSmem>` / `<bool WriteOut>`):**
+   - **Zero decay runtime `.shared` $\leftrightarrow$ `.global`:** jamais passe ponteiro `__shared__` em ternário runtime, `if/else`, struct/agregado ou chamada device não-inlined que possa receber ponteiro não-`.shared`.
+   - Especialize caminhos SMEM/global em tempo de compilação com **`template <bool UseSmem>`**: `scar_mos_grouped_2bit_accum_bwd_parallel_kernel` (SMEM dinâmica vs `d_gq_buf` global) e `scar_dev_biorth_solve_2e_block128` + seus chamadores `scar_biorth_refresh_duals_2e_block128` / `scar_dev_biorth_bwd_bucket_step128` com guarda explícita `(!UseSmem || m_bkt <= 64u)`; quando o helper for `__forceinline__` (`SCAR_DEV`, ex.: `scar_dev_rrr_qr_deflate_work128`), invoque-o a partir de ramos `if/else` disjuntos sem mesclar ponteiros. Nos helpers de pesos (`scar_dev_scache_ring_weights128_f32<WriteOut>` e `scar_dev_scache_biorth_weights128_f32<WriteOut, ApplyHgateToOut>`), proteja a escrita com `if constexpr (WriteOut)` + guarda de ponteiro nulo (`out_rw != nullptr` / `out_bw != nullptr`).
+
+3. **Blindagem `FP64` & Anti-Aliasing nos Operadores Unificados:**
+   - `scar_dev_atomic_grad_cap_f64(denom, frac)`: clampa `frac` em `(0, 0.5]`, retorna `0.0` quando `denom == +Inf` (evita `+Inf -> +Inf`) e retorna `base_cap = safe_frac * FLT_MAX` quando `denom` é `-Inf`, `NaN` ou `<= 1.0`.
+   - `scar_dev_goldenslice_project128_f32<NormalizeUnit>`: normalizar em 2 passos `FP64` escalados por `amax_tot` (ortogonalidade exata em `±FLT_MAX` e `FLT_TRUE_MIN`).
+   - `scar_dev_cholesky_qr2_tall`: pré-equilíbrio `2^E` por coluna + piso relativo `dmax` + `#pragma unroll 1` no laço `j`.
+   - Operadores C99 multi-buffer (ex.: `scar_frontend_wave_rep_morpheme_step_f32`): validar sobreposição parcial em **todos** os pares `writable × writable` **e** `writable × readonly` (com testes permanentes em `test_c99_phase0.c` Gate 19).
+
+4. **Regras de Manutenção de Verificadores Estáticos em `verify_native_gates.sh`:**
+   - Propriedades semânticas de C++20/CUDA (espaços de endereço, escapes, `phi`/`select`, `addrspacecast`, `ptrtoint`, chamadas, `atomicrmw`/`cmpxchg`, intrínsecos `nvvm`/`masked`/`vp`) DEVEM ser verificadas sobre **LLVM IR otimizado (`clang++ -std=c++20 -x cuda --cuda-gpu-arch=sm_80 --cuda-device-only -O2 -S -emit-llvm`)**, nunca via regex frágil sobre código-fonte C++.
+   - Todo laço de ponto fixo (`while (changed)`) sobre o reticulado `(may_smem, may_non_smem)` DEVE manter transferências **estritamente monotônicas**: jamais emitir fallback `else mark_bits(lhs, 0, 1)` quando um operando SSA ainda está no fundo `(0, 0)` (envenena BBs invertidos e backedges de laços).
+   - Sempre aplicar `strip_ir_comment` e `strip_quoted_strings` antes de varrer subcadeias, manter ERE estritamente POSIX (ex.: `[] \t)>}]`, `/^}/`, `/^[%{[]/`), e manter o catálogo 3-estados (`dry_symbol_catalog.md`) sem deriva, duplicatas ou Estado 1 com `< 3` ocorrências ativas.
