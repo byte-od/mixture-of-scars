@@ -555,8 +555,8 @@ typedef struct {
 
 static int dyn_ensure(ScarDynOut* out, size_t add) {
     if (add == 0u) return 0;
-    if (add > out->max_cap || out->len > out->max_cap - add) return -1;
-    size_t need = out->len + add;
+    size_t need = 0u;
+    if (scar_checked_add_sz(out->len, add, &need) != 0 || need > out->max_cap) return -1;
     if (need <= out->cap) return 0;
     size_t new_cap = (out->cap == 0u) ? 65536u : out->cap;
     if (new_cap > out->max_cap) new_cap = out->max_cap;
@@ -972,7 +972,7 @@ int scar_zip_extract_member_file(
         cd_entries == 0xFFFFu || cd_size == 0xFFFFFFFFu || cd_off == 0xFFFFFFFFu) {
         goto done;
     }
-    if ((size_t)cd_off > n || (size_t)cd_size > n - (size_t)cd_off) goto done;
+    if (!scar_range_in_bounds_u64((uint64_t)cd_off, (uint64_t)cd_size, (uint64_t)n)) goto done;
     size_t cd_end = (size_t)cd_off + (size_t)cd_size;
 
     size_t cur = (size_t)cd_off;

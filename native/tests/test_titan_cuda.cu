@@ -120,7 +120,7 @@ static void run_gate1_ieee754_2e_extremes(void) {
     float raw_nan = scar_bits_to_f32(0x7FC00001u);
     float raw_pinf = scar_bits_to_f32(0x7F800000u);
     float raw_ninf = scar_bits_to_f32(0xFF800000u);
-    float raw_nzero = scar_bits_to_f32(0x80000000u);
+    float raw_nzero = scar_bits_to_f32(SCAR_IEEE_F32_NEG_ZERO_BITS);
     float raw_sub = 1.40129846e-42f; /* IEEE-754 subnormal */
 
     for (int c = 0; c < I; ++c) {
@@ -3038,8 +3038,8 @@ static void run_gate10_m4_regression_gates(void) {
             scar_build_harmonic_unit_frame_f32(h_gu.data(), 8, (int)dw, 0x103A4ULL);
             scar_build_harmonic_unit_frame_f32(h_bs.data(), 16, (int)dk, 0x11135ULL);
             std::vector<float> h_hs(16u, 0.25f);
-            h_hs[0] = 0.5f; h_hs[1] = 0.5f; h_hs[2] = 0.5f;
-            h_hs[13] = 0.6f; h_hs[14] = 0.4f; h_hs[15] = 0.4f; /* Ring & DualWheel active! */
+            h_hs[SCAR_HS_MIX_FORM] = 0.5f; h_hs[SCAR_HS_MIX_WORLD] = 0.5f; h_hs[SCAR_HS_MIX_BUS] = 0.5f;
+            h_hs[SCAR_HS_TIER_WY] = 0.6f; h_hs[SCAR_HS_TIER_RING] = 0.4f; h_hs[SCAR_HS_TIER_BIORTH] = 0.4f; /* Ring & DualWheel active! */
 
             size_t bw_fl = cuda_scache_bus_workspace_floats(
                 B, max_P, df, dw, db, dk, G, 0, 0, 1,
@@ -3246,8 +3246,8 @@ static void run_gate10_m4_regression_gates(void) {
         /* Couple reflex_poles['a'] with byte_form_poles['a'] so reflex surprise < 0.90 and multi-byte pulses form */
         memcpy(h_rfp.data(), h_bfp.data(), 256u * df * sizeof(float));
         std::vector<float> h_hs(16u, 0.25f);
-        h_hs[5] = 6.0f; /* reflex_temp */
-        for (int k = 0; k < 7; ++k) h_hs[6 + k] = 0.85f - 0.09f * (float)k;
+        h_hs[SCAR_HS_REFLEX_TEMP] = 6.0f; /* reflex_temp */
+        for (int k = 0; k < 7; ++k) h_hs[SCAR_HS_NGRAM_BASE + (uint32_t)k] = 0.85f - 0.09f * (float)k;
 
         std::vector<float> h_gphf(BT * df), h_gphw(BT * dw);
         for (size_t i = 0u; i < h_gphf.size(); ++i) h_gphf[i] = det_harmonic_val(0x104A3ULL, i, 0.7f);
@@ -3381,12 +3381,12 @@ static void run_gate10_m4_regression_gates(void) {
             ana_wp.push_back(h_gwp[idx]); fd_wp.push_back((float)((lpw - lmw) / (2.0 * eps)));
         }
         for (int k = 0; k < 7; ++k) {
-            float on = h_hs[6 + k];
-            h_hs[6 + k] = on + eps; cudaMemcpy(d_hs, h_hs.data(), 16u * sizeof(float), cudaMemcpyHostToDevice);
+            float on = h_hs[SCAR_HS_NGRAM_BASE + (uint32_t)k];
+            h_hs[SCAR_HS_NGRAM_BASE + (uint32_t)k] = on + eps; cudaMemcpy(d_hs, h_hs.data(), 16u * sizeof(float), cudaMemcpyHostToDevice);
             double lp = eval_f2_loss();
-            h_hs[6 + k] = on - eps; cudaMemcpy(d_hs, h_hs.data(), 16u * sizeof(float), cudaMemcpyHostToDevice);
+            h_hs[SCAR_HS_NGRAM_BASE + (uint32_t)k] = on - eps; cudaMemcpy(d_hs, h_hs.data(), 16u * sizeof(float), cudaMemcpyHostToDevice);
             double lm = eval_f2_loss();
-            h_hs[6 + k] = on; cudaMemcpy(d_hs, h_hs.data(), 16u * sizeof(float), cudaMemcpyHostToDevice);
+            h_hs[SCAR_HS_NGRAM_BASE + (uint32_t)k] = on; cudaMemcpy(d_hs, h_hs.data(), 16u * sizeof(float), cudaMemcpyHostToDevice);
             ana_nw.push_back(h_gnw[k]); fd_nw.push_back((float)((lp - lm) / (2.0 * eps)));
         }
         float e_fp = rel_l2_err(ana_fp, fd_fp);
@@ -4078,7 +4078,7 @@ static void run_gate10_m4_regression_gates(void) {
                     memset(&m_r6, 0, sizeof(m_r6));
                     scar_titan_cuda_flush_metrics(e302, &m_r6);
 
-                    SCAR_VERIFY(gj_magic_after == 0x53434152474A4D50ULL && rc_bad_cyc != 0 && rc_bad_mir != 0 &&
+                    SCAR_VERIFY(gj_magic_after == SCAR_GHOST_ARENA_MAGIC && rc_bad_cyc != 0 && rc_bad_mir != 0 &&
                                 rc_r6_tr == 0 && scar_isfinite_f32(m_r6.loss_total) && scar_isfinite_f32(m_r6.grad_norm),
                                 "10.9g R6-CUDA-01..05 gj_magic=0x%llx bad_cyc=%d bad_mir=%d tr=%d loss=%.4f grad=%.4f",
                                 (unsigned long long)gj_magic_after, rc_bad_cyc, rc_bad_mir, rc_r6_tr, m_r6.loss_total, m_r6.grad_norm);
@@ -4408,8 +4408,8 @@ static void run_gate10_m4_regression_gates(void) {
                                     scar_mmap_close(&mvh);
                                 }
                             }
-                            cg_delta = fabsf(hs_post[4] - hs_pre[4]);
-                            rt_delta = fabsf(hs_post[5] - hs_pre[5]);
+                            cg_delta = fabsf(hs_post[SCAR_HS_CAP_GAIN] - hs_pre[SCAR_HS_CAP_GAIN]);
+                            rt_delta = fabsf(hs_post[SCAR_HS_REFLEX_TEMP] - hs_pre[SCAR_HS_REFLEX_TEMP]);
 
                             ScarCpuEngine* ec64 = nullptr;
                             ScarTitanCudaEngine* eg64 = nullptr;
@@ -4932,7 +4932,7 @@ static void run_gate10_m4_regression_gates(void) {
                             float* wg = ref_wm.data() + ((size_t)b * G_m5 + g) * d_sub_m5 * d_key_m5;
                             for (int32_t p = h_off_m5[b]; p < h_off_m5[b + 1]; ++p) {
                                 float bet = h_bm[(size_t)p * G_m5 + g];
-                                float gm  = fminf(fmaxf(1.0f - 0.02f * bet, 0.5f), 2.0f);
+                                float gm  = scar_core_wy_gamma_f32(bet);
                                 const float* kp = h_km.data() + (size_t)p * d_key_m5;
                                 const float* qp = h_qm.data() + (size_t)p * d_key_m5;
                                 for (uint32_t s = 0u; s < d_sub_m5; ++s) {
@@ -6507,7 +6507,7 @@ static void run_gate11_m7_cuda_regression(void) {
             /* Verify bitwise -0.0f on query 1 (row 1) and exact 0.0f on OOB query 5 */
             neg_zero_ok = true;
             for (size_t j = 0u; j < 64u; ++j) {
-                if (scar_f32_to_bits(gpu_d4[64u + j]) != 0x80000000u) neg_zero_ok = false;
+                if (scar_f32_to_bits(gpu_d4[64u + j]) != SCAR_IEEE_F32_NEG_ZERO_BITS) neg_zero_ok = false;
             }
             oob_zero_ok = true;
             for (size_t j = 0u; j < 64u; ++j) {
@@ -6599,7 +6599,7 @@ static void run_gate11_m7_cuda_regression(void) {
             if (len_hi >= 128u && scar_block_view_v6_bind(blob_hi.data(), len_hi, 1, &bv_tmp) == 0 &&
                 (bv_tmp.subflags2d & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) == 0u) {
                 const float    hi_bscale = 1.5e38f;
-                const uint16_t one_f16   = 0x3C00u;
+                const uint16_t one_f16   = SCAR_FP16_ONE_BITS;
                 const int16_t  row_e     = (int16_t)-120;
                 const int16_t  col_e     = (int16_t)0;
                 const uint8_t  codes8[8] = {1u, 0u, 0u, 0u, 0u, 0u, 0u, 0u};
@@ -6669,7 +6669,7 @@ static void run_gate11_m7_cuda_regression(void) {
         bool ok_nanmask = false;
         {
             const uint32_t R_NM = 16u, C_NM = 130u;
-            const uint32_t kCanonQNaN = 0x7FC00000u;
+            const uint32_t kCanonQNaN = SCAR_IEEE_F32_QNAN_BITS;
             const uint32_t kSNaN      = 0x7F800001u;
             const uint32_t kNegQNaN   = 0xFFC00000u;
             std::vector<float> mat_nm((size_t)R_NM * C_NM, 0.0f);
@@ -6724,7 +6724,7 @@ static void run_gate11_m7_cuda_regression(void) {
                     memcpy(&rb, &ref_nm[i], sizeof(uint32_t));
                     memcpy(&gb, &gpu_nm[i], sizeof(uint32_t));
                     bool r_fin = ((rb & 0x7F800000u) != 0x7F800000u);
-                    if (!r_fin || rb == 0x80000000u || rb == 0x00000000u) {
+                    if (!r_fin || rb == SCAR_IEEE_F32_NEG_ZERO_BITS || rb == 0x00000000u) {
                         if (rb != gb) bits_ok = false;
                     } else if ((gb & 0x7F800000u) == 0x7F800000u || fabsf(gpu_nm[i] - ref_nm[i]) > 1e-4f) {
                         bits_ok = false;
@@ -7159,7 +7159,7 @@ static void run_gate11_m7_cuda_regression(void) {
                         gj.byte_footprint = saved_gj_bytes;
                     }
 
-                    ok_gj = (fresh_ok && gj_rc == 0 && hdr.magic == 0x53434152474A4D50ULL && scores_fin &&
+                    ok_gj = (fresh_ok && gj_rc == 0 && hdr.magic == SCAR_GHOST_ARENA_MAGIC && scores_fin &&
                              vdk_norm > 0.5f && vdk_norm < 1.5f &&
                              hwf_norm > 0.5f && hwf_norm < 1.5f &&
                              vgm0 >= 0.49f && vgm0 <= 1.01f &&
@@ -7303,7 +7303,7 @@ static void run_gate11_m7_cuda_regression(void) {
         (void)scar_fmt_tmp_path(p_sh,  sizeof(p_sh),  "scar_g114_ag_%d.scarshard",   (int)getpid());
         (void)scar_fmt_tmp_path(p_us,  sizeof(p_us),  "scar_g114_ag_%d.uscar",       (int)getpid());
         (void)scar_fmt_tmp_path(p_out, sizeof(p_out), "scar_g114_ag_%d.sfield.scar", (int)getpid());
-        (void)scar_fmt_tmp_path(p_best_us, sizeof(p_best_us), "scar_g114_ag_%d.best.uscar", (int)getpid());
+        (void)scar_cli_derive_best_uscar_path(p_us, p_best_us, sizeof(p_best_us));
 
         const char* txt114 =
             "\x02Auto-grow best and final crystal preservation with canonical G0 S1 S2 organ telemetry.\x03"
@@ -7728,6 +7728,20 @@ static void run_gate11_m7_cuda_regression(void) {
                 SCAR_VERIFY(adj_fin && adj_rel < 1e-4 && ext_fin && sk_ok && fd_wy64 < 2e-3 && fd_wyrg < 2e-3,
                             "11.5 M5.4 Hotspots: E8_64x64(adj=%.2e ext=%d) SplitK_UVV(ok=%d) WY_Reg64(fd64=%.2e fdrg=%.2e)",
                             adj_rel, ext_fin ? 1 : 0, sk_ok ? 1 : 0, fd_wy64, fd_wyrg);
+            }
+            /* 11.6 Single-open scar_titan_cuda_engine_get_config contract (TOCTOU elimination) */
+            {
+                ScarEngineConfig cfg116, got116;
+                scar_lean_default_config(&cfg116, 64u);
+                ScarTitanCudaEngine* eng116 = nullptr;
+                bool ok116 = (scar_titan_cuda_engine_get_config(nullptr, &got116) != 0 &&
+                              scar_titan_cuda_init_from_t0(&cfg116, (const uint8_t*)"g116", 4u, nullptr, &eng116) == 0 &&
+                              eng116 != nullptr &&
+                              scar_titan_cuda_engine_get_config(eng116, nullptr) != 0 &&
+                              scar_titan_cuda_engine_get_config(eng116, &got116) == 0 &&
+                              got116.d_world == 64u && got116.vocab_size == 256u);
+                if (eng116) scar_titan_cuda_free(eng116);
+                SCAR_VERIFY(ok116, "11.6 scar_titan_cuda_engine_get_config single-open contract");
             }
         }
     }

@@ -333,6 +333,7 @@ int scar_promote_and_grow_v9(
 
 typedef struct ScarCpuEngine ScarCpuEngine;
 int  scar_cpu_engine_load_mmap(const char* sfield_path, const char* uscar_path, ScarCpuEngine** out_eng);
+int  scar_cpu_engine_get_config(const ScarCpuEngine* eng, ScarEngineConfig* out_cfg);
 void scar_cpu_engine_free(ScarCpuEngine* eng);
 int  scar_cpu_bus_state_init(const ScarCpuEngine* eng, uint32_t batch_size, ScarBusStateO1* out_st);
 void scar_cpu_bus_state_free(ScarBusStateO1* st);
@@ -512,6 +513,7 @@ void scar_auto_grow_default_config(ScarAutoGrowConfig* cfg, uint32_t d_model_ini
 typedef struct ScarMetalEngine ScarMetalEngine;
 
 int  scar_metal_engine_load_zero_copy(const char* sfield_path, const char* uscar_path, ScarMetalEngine** out_eng);
+int  scar_metal_engine_get_config(const ScarMetalEngine* eng, ScarEngineConfig* out_cfg);
 void scar_metal_engine_free(ScarMetalEngine* eng);
 size_t scar_metal_allocated_bytes(const ScarMetalEngine* eng);
 int  scar_metal_is_zero_copy_verified(const ScarMetalEngine* eng);
@@ -586,6 +588,7 @@ typedef struct {
 int  scar_titan_cuda_init_from_t0(const ScarEngineConfig* cfg, const uint8_t* seed_utf8, size_t seed_len, const char* uscar_path, ScarTitanCudaEngine** out_eng);
 int  scar_titan_cuda_load_crystal_mmap(const char* sfield_path, const char* uscar_path, ScarTitanCudaEngine** out_eng);
 int  scar_titan_cuda_load_plastic_v9(const char* sfield_path, const char* uscar_path, uint32_t vernier_bits, uint32_t fast_scar_rank, ScarTitanCudaEngine** out_eng);
+int  scar_titan_cuda_engine_get_config(const ScarTitanCudaEngine* eng, ScarEngineConfig* out_cfg);
 int  scar_titan_cuda_anneal_and_export_v9(ScarTitanCudaEngine* eng, const char* out_sfield_path);
 int  scar_titan_cuda_set_plasticity_gear(ScarTitanCudaEngine* eng, uint32_t vernier_bits, uint32_t fast_scar_rank);
 int  scar_titan_cuda_consolidate_v1_domain(ScarTitanCudaEngine* eng, float alpha_merge);

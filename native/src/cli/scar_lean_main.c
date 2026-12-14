@@ -42,8 +42,8 @@ static int scar_lean_reserve_unique_tmp_path(const char* dst_path, char** out_tm
     *out_tmp = NULL;
     if (dst_path == NULL || dst_path[0] == '\0') return -1;
     size_t dlen = strlen(dst_path);
-    if (dlen > SIZE_MAX - 64u) return -1;
-    size_t cap = dlen + 64u;
+    size_t cap = 0u;
+    if (scar_checked_add_sz(dlen, 64u, &cap) != 0) return -1;
     char* buf = (char*)malloc(cap);
     if (buf == NULL) return -1;
     int fd = scar_open_unique_tmp_fd(dst_path, buf, cap);
@@ -463,7 +463,11 @@ static int cmd_train(int argc, char** argv) {
                     sf.vram_mib            = (float)((double)tm.vram_allocated_bytes / (1024.0 * 1024.0));
                     float sc16[16];
                     scar_stel_pack_train_scalars16(&sf, sc16);
-                    scar_stel_append_frame(&stel_mv, (uint64_t)(s + 1u), sc16, NULL, NULL);
+                    if (scar_stel_append_frame(&stel_mv, (uint64_t)(s + 1u), sc16, NULL, NULL) != 0) {
+                        fprintf(stderr, "Error: failed appending telemetry frame to '%s'\n", stel_path);
+                        rc = 1;
+                        break;
+                    }
                 }
             }
         }
@@ -668,7 +672,11 @@ static int cmd_train(int argc, char** argv) {
             sf.scache_delta_bytes  = (float)((ptrdiff_t)m.scache_state_bytes - (ptrdiff_t)base_scache);
             float sc16[16];
             scar_stel_pack_train_scalars16(&sf, sc16);
-            scar_stel_append_frame(&stel_mv, (uint64_t)steps_executed, sc16, NULL, NULL);
+            if (scar_stel_append_frame(&stel_mv, (uint64_t)steps_executed, sc16, NULL, NULL) != 0) {
+                fprintf(stderr, "Error: failed appending telemetry frame to '%s'\n", stel_path);
+                rc = 1;
+                break;
+            }
         }
 
         /* R2-SOV-02: Enforce ckpt_every >= 10 cadence on best checkpoint export */
@@ -710,8 +718,8 @@ static int cmd_train(int argc, char** argv) {
         if (scar_lean_reserve_unique_tmp_path(out_path, &tmp_lean_v9) != 0) {
             rc = 1;
         } else {
-            (void)scar_lean_cpu_consolidate_v1_domain(tr, 0.50f);
-            if (scar_lean_cpu_export_v9(tr, tmp_lean_v9) != 0 ||
+            if (scar_lean_cpu_consolidate_v1_domain(tr, 0.50f) != 0 ||
+                scar_lean_cpu_export_v9(tr, tmp_lean_v9) != 0 ||
                 scar_promote_and_grow_v9(tmp_lean_v9, out_path, td, td, td, tdk,
                                          tm, te, tk, 1, e3d_ovr) != 0) {
                 rc = 1;
@@ -814,7 +822,7 @@ static uint8_t select_next_utf8_byte(
     return (best_p > 0.0f) ? scar_vocab_token_to_nonvac_byte(best_v) : (uint8_t)' ';
 }
 
-static void render_and_save_optional_3d(
+static int render_and_save_optional_3d(
     const float* xyz,
     uint32_t n_pts,
     uint32_t n_steps,
@@ -863,20 +871,25 @@ static void render_and_save_optional_3d(
     }
     if (ply_path != NULL && ply_path[0] != '\0') {
         ScarAtomicFile af;
-        if (scar_atomic_file_open(&af, ply_path, "wb") == 0) {
-            int prc = (fprintf(af.fp, "ply\nformat ascii 1.0\nelement vertex %u\nproperty float x\nproperty float y\nproperty float z\nend_header\n", n_pts) < 0) ? -1 : 0;
-            for (uint32_t i = 0u; prc == 0 && i < n_pts; ++i) {
-                if (fprintf(af.fp, "%.6f %.6f %.6f\n", xyz[i * 3u + 0u], xyz[i * 3u + 1u], xyz[i * 3u + 2u]) < 0) {
-                    prc = -1;
-                }
-            }
-            if (prc == 0 && scar_atomic_file_commit(&af) == 0) {
-                printf("[PointScarFlow 3D] Exported PLY point cloud -> '%s'\n", ply_path);
-            } else {
-                scar_atomic_file_abort(&af);
+        if (scar_atomic_file_open(&af, ply_path, "wb") != 0) {
+            fprintf(stderr, "Error: failed opening atomic PLY output '%s'\n", ply_path);
+            return -1;
+        }
+        int prc = (fprintf(af.fp, "ply\nformat ascii 1.0\nelement vertex %u\nproperty float x\nproperty float y\nproperty float z\nend_header\n", n_pts) < 0) ? -1 : 0;
+        for (uint32_t i = 0u; prc == 0 && i < n_pts; ++i) {
+            if (fprintf(af.fp, "%.6f %.6f %.6f\n", xyz[i * 3u + 0u], xyz[i * 3u + 1u], xyz[i * 3u + 2u]) < 0) {
+                prc = -1;
             }
         }
+        if (prc == 0 && scar_atomic_file_commit(&af) == 0) {
+            printf("[PointScarFlow 3D] Exported PLY point cloud -> '%s'\n", ply_path);
+        } else {
+            scar_atomic_file_abort(&af);
+            fprintf(stderr, "Error: failed writing or committing PLY output '%s'\n", ply_path);
+            return -1;
+        }
     }
+    return 0;
 }
 
 typedef struct {
@@ -1004,77 +1017,12 @@ static int cmd_infer(int argc, char** argv) {
         return 1;
     }
 
-    /* Inspect container header for d_world, vocab_size, and SCAR_SFIELD_FLAG_HAS_3D */
-    uint32_t model_dw = 64u;
-    uint32_t model_vocab = 256u;
-    int model_has_3d = 0;
-    {
-        ScarFieldHeaderV9 h9;
-        if (scar_sfield_v9_peek_header_file(model_path, &h9) != 0) {
-            fprintf(stderr, "Error: failed opening or validating SCARFDv9 header in '%s'\n", model_path);
-            return 1;
-        }
-        model_dw     = h9.d_world;
-        model_vocab  = (uint32_t)h9.vocab_size;
-        model_has_3d = ((h9.flags & SCAR_SFIELD_FLAG_HAS_3D) != 0u) ? 1 : 0;
-    }
-    if (want_3d && !model_has_3d) {
-        fprintf(stderr, "Error: `--3d` requested, but model '%s' has no 3D organ (train with `--enable-3d 1` or promote via `scar_expand_isometric --promote-titan`).\n", model_path);
-        return 1;
-    }
-
-    uint32_t plen = (uint32_t)strlen(prompt);
-    if (plen == 0u) {
-        prompt = " ";
-        plen = 1u;
-    }
-    if (pts_3d == 0u) pts_3d = 192u;
-    if (steps_3d == 0u) steps_3d = 8u;
-    if ((size_t)plen > (SIZE_MAX / (size_t)model_vocab) / sizeof(float)) {
-        return 1;
-    }
-#if SIZE_MAX <= UINT32_MAX * 16ULL
-    if (want_3d && (size_t)pts_3d > (SIZE_MAX / 3u) / sizeof(float)) {
-        return 1;
-    }
-#endif
-
-    uint8_t* gen_out = (uint8_t*)calloc((size_t)gen_bytes + 1u, sizeof(uint8_t));
-    float* p_logits  = (float*)malloc((size_t)plen * (size_t)model_vocab * sizeof(float));
-    float* p_probs   = (float*)malloc((size_t)plen * (size_t)model_vocab * sizeof(float));
-    uint8_t* p_acts  = (uint8_t*)malloc((size_t)plen);
-    float* l1        = (float*)malloc((size_t)model_vocab * sizeof(float));
-    float* pr1       = (float*)malloc((size_t)model_vocab * sizeof(float));
-    float* zw_3d     = want_3d ? (float*)calloc((size_t)model_dw, sizeof(float)) : NULL;
-    float* xyz_3d    = want_3d ? (float*)calloc((size_t)pts_3d * 3u, sizeof(float)) : NULL;
-    if (!gen_out || !p_logits || !p_probs || !p_acts || !l1 || !pr1 || (want_3d && (!zw_3d || !xyz_3d))) {
-        free(gen_out); free(p_logits); free(p_probs); free(p_acts); free(l1); free(pr1); free(zw_3d); free(xyz_3d);
-        return 1;
-    }
-    if (want_3d) {
-        ScarCpuEngine* z_eng = NULL;
-        int z_rc = scar_cpu_engine_load_mmap(model_path, NULL, &z_eng);
-        if (z_rc == 0 && z_eng != NULL) {
-            z_rc = scar_cpu_encode_world_prompt(z_eng, (const uint8_t*)prompt, plen, zw_3d);
-            scar_cpu_engine_free(z_eng);
-        } else {
-            if (z_eng != NULL) scar_cpu_engine_free(z_eng);
-            z_rc = -1;
-        }
-        if (z_rc != 0) {
-            fprintf(stderr, "Error: failed encoding world prompt for 3D inference on '%s'\n", model_path);
-            free(gen_out); free(p_logits); free(p_probs); free(p_acts); free(l1); free(pr1); free(zw_3d); free(xyz_3d);
-            return 1;
-        }
-    }
-
     int use_mode = 0; /* 0 = cpu, 1 = metal, 2 = cuda */
     if (strcmp(backend, "cuda") == 0) {
 #ifdef SCAR_HAS_CUDA
         use_mode = 2;
 #else
         fprintf(stderr, "Error: CUDA backend requested, but binary built without SCAR_HAS_CUDA=1\n");
-        free(gen_out); free(p_logits); free(p_probs); free(p_acts); free(l1); free(pr1); free(zw_3d); free(xyz_3d);
         return 1;
 #endif
     } else if (strcmp(backend, "metal") == 0) {
@@ -1082,7 +1030,6 @@ static int cmd_infer(int argc, char** argv) {
         use_mode = 1;
 #else
         fprintf(stderr, "Error: Metal backend requested, but binary built without SCAR_HAS_METAL=1\n");
-        free(gen_out); free(p_logits); free(p_probs); free(p_acts); free(l1); free(pr1); free(zw_3d); free(xyz_3d);
         return 1;
 #endif
     } else if (strcmp(backend, "auto") == 0) {
@@ -1097,92 +1044,164 @@ static int cmd_infer(int argc, char** argv) {
         use_mode = 0;
     } else {
         fprintf(stderr, "Error: invalid --backend '%s' (expected auto|cuda|metal|cpu)\n", backend);
-        free(gen_out); free(p_logits); free(p_probs); free(p_acts); free(l1); free(pr1); free(zw_3d); free(xyz_3d);
         return 1;
     }
 
-    uint32_t vac_cnt = 0u;
-    size_t scache_b0 = 0u, scache_b1 = 0u;
+    uint32_t plen = (uint32_t)strlen(prompt);
+    if (plen == 0u) {
+        prompt = " ";
+        plen = 1u;
+    }
+    if (pts_3d == 0u) pts_3d = 192u;
+    if (steps_3d == 0u) steps_3d = 8u;
+#if SIZE_MAX <= UINT32_MAX * 16ULL
+    if (want_3d && (size_t)pts_3d > (SIZE_MAX / 3u) / sizeof(float)) {
+        return 1;
+    }
+#endif
+
+    /* Single-open engine load FIRST (zero peek-then-load TOCTOU race!) */
+    ScarEngineConfig eng_cfg;
+    memset(&eng_cfg, 0, sizeof(eng_cfg));
+    ScarLeanInferBackend bk;
+    memset(&bk, 0, sizeof(bk));
     const char* active_backend = "cpu";
-    double t0 = scar_monotonic_ms();
-    double dt_3d_ms = 0.0;
-    int rc = 0;
+    int loaded_mode = -1;
+#ifdef SCAR_HAS_CUDA
+    ScarTitanCudaEngine* c_eng = NULL;
+    ScarBusStateO1 c_st;
+    memset(&c_st, 0, sizeof(c_st));
+#endif
+#ifdef SCAR_HAS_METAL
+    ScarMetalEngine* m_eng = NULL;
+    ScarBusStateO1 m_st;
+    memset(&m_st, 0, sizeof(m_st));
+#endif
+    ScarCpuEngine* cpu_eng = NULL;
+    ScarBusStateO1 cpu_st;
+    memset(&cpu_st, 0, sizeof(cpu_st));
 
 #ifdef SCAR_HAS_CUDA
     if (use_mode == 2) {
-        ScarTitanCudaEngine* c_eng = NULL;
-        ScarBusStateO1 c_st;
-        memset(&c_st, 0, sizeof(c_st));
         if (scar_titan_cuda_load_crystal_mmap(model_path, uscar_path, &c_eng) == 0 &&
+            scar_titan_cuda_engine_get_config(c_eng, &eng_cfg) == 0 &&
             scar_titan_cuda_bus_state_init(c_eng, 1u, &c_st) == 0) {
             active_backend = "cuda";
-            ScarLeanInferBackend bk = { c_eng, &c_st, lean_wrap_cuda_fwd, lean_wrap_cuda_3d };
-            rc = lean_run_autoregressive_infer(
-                &bk, (const uint8_t*)prompt, plen, gen_bytes, model_vocab,
-                p_logits, p_probs, p_acts, l1, pr1, gen_out,
-                want_3d, zw_3d, pts_3d, steps_3d, xyz_3d,
-                &vac_cnt, &scache_b0, &scache_b1, &dt_3d_ms
-            );
-            scar_titan_cuda_bus_state_free(&c_st);
-            scar_titan_cuda_free(c_eng);
+            loaded_mode = 2;
+            bk.eng = c_eng; bk.st = &c_st; bk.fwd_seq = lean_wrap_cuda_fwd; bk.point3d = lean_wrap_cuda_3d;
         } else if (strcmp(backend, "auto") == 0) {
-            if (c_eng) scar_titan_cuda_free(c_eng);
+            if (c_eng) { scar_titan_cuda_free(c_eng); c_eng = NULL; }
             use_mode = 0;
         } else {
-            if (c_eng) scar_titan_cuda_free(c_eng);
-            rc = 1;
+            if (c_eng) { scar_titan_cuda_free(c_eng); c_eng = NULL; }
+            fprintf(stderr, "Error: failed loading CUDA engine '%s'\n", model_path);
+            return 1;
         }
     }
 #endif
 
 #ifdef SCAR_HAS_METAL
     if (use_mode == 1) {
-        ScarMetalEngine* m_eng = NULL;
-        ScarBusStateO1 m_st;
-        memset(&m_st, 0, sizeof(m_st));
         if (scar_metal_engine_load_zero_copy(model_path, uscar_path, &m_eng) == 0 &&
+            scar_metal_engine_get_config(m_eng, &eng_cfg) == 0 &&
             scar_metal_bus_state_init(m_eng, 1u, &m_st) == 0) {
             active_backend = "metal";
-            ScarLeanInferBackend bk = { m_eng, &m_st, lean_wrap_metal_fwd, lean_wrap_metal_3d };
-            rc = lean_run_autoregressive_infer(
-                &bk, (const uint8_t*)prompt, plen, gen_bytes, model_vocab,
-                p_logits, p_probs, p_acts, l1, pr1, gen_out,
-                want_3d, zw_3d, pts_3d, steps_3d, xyz_3d,
-                &vac_cnt, &scache_b0, &scache_b1, &dt_3d_ms
-            );
-            scar_metal_bus_state_free(&m_st);
-            scar_metal_engine_free(m_eng);
+            loaded_mode = 1;
+            bk.eng = m_eng; bk.st = &m_st; bk.fwd_seq = lean_wrap_metal_fwd; bk.point3d = lean_wrap_metal_3d;
         } else if (strcmp(backend, "auto") == 0) {
-            if (m_eng) scar_metal_engine_free(m_eng);
+            if (m_eng) { scar_metal_engine_free(m_eng); m_eng = NULL; }
             use_mode = 0;
         } else {
-            if (m_eng) scar_metal_engine_free(m_eng);
-            rc = 1;
+            if (m_eng) { scar_metal_engine_free(m_eng); m_eng = NULL; }
+            fprintf(stderr, "Error: failed loading Metal engine '%s'\n", model_path);
+            return 1;
         }
     }
 #endif
 
     if (use_mode == 0) {
-        ScarCpuEngine* eng = NULL;
-        ScarBusStateO1 st;
-        memset(&st, 0, sizeof(st));
-        if (scar_cpu_engine_load_mmap(model_path, uscar_path, &eng) != 0 ||
-            scar_cpu_bus_state_init(eng, 1u, &st) != 0) {
-            if (eng) scar_cpu_engine_free(eng);
-            free(gen_out); free(p_logits); free(p_probs); free(p_acts); free(l1); free(pr1); free(zw_3d); free(xyz_3d);
+        if (scar_cpu_engine_load_mmap(model_path, uscar_path, &cpu_eng) != 0 ||
+            scar_cpu_engine_get_config(cpu_eng, &eng_cfg) != 0 ||
+            scar_cpu_bus_state_init(cpu_eng, 1u, &cpu_st) != 0) {
+            if (cpu_eng) scar_cpu_engine_free(cpu_eng);
             fprintf(stderr, "Error: failed loading CPU engine '%s'\n", model_path);
             return 1;
         }
         active_backend = "cpu";
-        ScarLeanInferBackend bk = { eng, &st, lean_wrap_cpu_fwd, lean_wrap_cpu_3d };
+        loaded_mode = 0;
+        bk.eng = cpu_eng; bk.st = &cpu_st; bk.fwd_seq = lean_wrap_cpu_fwd; bk.point3d = lean_wrap_cpu_3d;
+    }
+
+    uint32_t model_dw    = eng_cfg.d_world;
+    uint32_t model_vocab = eng_cfg.vocab_size;
+    int model_has_3d     = (eng_cfg.enable_point_3d != 0u) ? 1 : 0;
+
+    uint8_t* gen_out = NULL;
+    float* p_logits  = NULL;
+    float* p_probs   = NULL;
+    uint8_t* p_acts  = NULL;
+    float* l1        = NULL;
+    float* pr1       = NULL;
+    float* zw_3d     = NULL;
+    float* xyz_3d    = NULL;
+    int rc = 0;
+
+    if (model_vocab == 0u || model_dw == 0u ||
+        (size_t)plen > (SIZE_MAX / (size_t)model_vocab) / sizeof(float)) {
+        rc = 1;
+    } else if (want_3d && !model_has_3d) {
+        fprintf(stderr, "Error: `--3d` requested, but model '%s' has no 3D organ (train with `--enable-3d 1` or promote via `scar_expand_isometric --promote-titan`).\n", model_path);
+        rc = 1;
+    }
+
+    if (rc == 0) {
+        gen_out  = (uint8_t*)calloc((size_t)gen_bytes + 1u, sizeof(uint8_t));
+        p_logits = (float*)malloc((size_t)plen * (size_t)model_vocab * sizeof(float));
+        p_probs  = (float*)malloc((size_t)plen * (size_t)model_vocab * sizeof(float));
+        p_acts   = (uint8_t*)malloc((size_t)plen);
+        l1       = (float*)malloc((size_t)model_vocab * sizeof(float));
+        pr1      = (float*)malloc((size_t)model_vocab * sizeof(float));
+        zw_3d    = want_3d ? (float*)calloc((size_t)model_dw, sizeof(float)) : NULL;
+        xyz_3d   = want_3d ? (float*)calloc((size_t)pts_3d * 3u, sizeof(float)) : NULL;
+        if (!gen_out || !p_logits || !p_probs || !p_acts || !l1 || !pr1 || (want_3d && (!zw_3d || !xyz_3d))) {
+            rc = 1;
+        }
+    }
+
+    if (rc == 0 && want_3d) {
+        int z_rc = -1;
+        if (loaded_mode == 0 && cpu_eng != NULL) {
+            /* Single-open reuse of loaded CPU engine */
+            z_rc = scar_cpu_encode_world_prompt(cpu_eng, (const uint8_t*)prompt, plen, zw_3d);
+        } else {
+            ScarCpuEngine* z_eng = NULL;
+            ScarEngineConfig z_cfg;
+            memset(&z_cfg, 0, sizeof(z_cfg));
+            if (scar_cpu_engine_load_mmap(model_path, NULL, &z_eng) == 0 && z_eng != NULL &&
+                scar_cpu_engine_get_config(z_eng, &z_cfg) == 0 &&
+                z_cfg.d_world == eng_cfg.d_world && z_cfg.d_form == eng_cfg.d_form &&
+                z_cfg.vocab_size == eng_cfg.vocab_size) {
+                z_rc = scar_cpu_encode_world_prompt(z_eng, (const uint8_t*)prompt, plen, zw_3d);
+            }
+            if (z_eng != NULL) scar_cpu_engine_free(z_eng);
+        }
+        if (z_rc != 0) {
+            fprintf(stderr, "Error: failed encoding world prompt for 3D inference on '%s'\n", model_path);
+            rc = 1;
+        }
+    }
+
+    uint32_t vac_cnt = 0u;
+    size_t scache_b0 = 0u, scache_b1 = 0u;
+    double t0 = scar_monotonic_ms();
+    double dt_3d_ms = 0.0;
+    if (rc == 0) {
         rc = lean_run_autoregressive_infer(
             &bk, (const uint8_t*)prompt, plen, gen_bytes, model_vocab,
             p_logits, p_probs, p_acts, l1, pr1, gen_out,
             want_3d, zw_3d, pts_3d, steps_3d, xyz_3d,
             &vac_cnt, &scache_b0, &scache_b1, &dt_3d_ms
         );
-        scar_cpu_bus_state_free(&st);
-        scar_cpu_engine_free(eng);
     }
 
     double dt_ms = scar_monotonic_ms() - t0 - dt_3d_ms;
@@ -1195,9 +1214,26 @@ static int cmd_infer(int argc, char** argv) {
             putchar((ch >= 0x20u && ch <= 0x7Eu) ? (int)ch : '.');
         }
         putchar('\n');
-        if (want_3d) {
-            render_and_save_optional_3d(xyz_3d, pts_3d, steps_3d, dt_3d_ms, active_backend, ply_out);
+        if (want_3d && render_and_save_optional_3d(xyz_3d, pts_3d, steps_3d, dt_3d_ms, active_backend, ply_out) != 0) {
+            rc = 1;
         }
+    }
+
+#ifdef SCAR_HAS_CUDA
+    if (loaded_mode == 2) {
+        scar_titan_cuda_bus_state_free(&c_st);
+        scar_titan_cuda_free(c_eng);
+    }
+#endif
+#ifdef SCAR_HAS_METAL
+    if (loaded_mode == 1) {
+        scar_metal_bus_state_free(&m_st);
+        scar_metal_engine_free(m_eng);
+    }
+#endif
+    if (loaded_mode == 0) {
+        scar_cpu_bus_state_free(&cpu_st);
+        scar_cpu_engine_free(cpu_eng);
     }
 
     free(gen_out); free(p_logits); free(p_probs); free(p_acts); free(l1); free(pr1); free(zw_3d); free(xyz_3d);

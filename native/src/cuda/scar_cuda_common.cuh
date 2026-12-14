@@ -132,7 +132,7 @@ static inline cudaError_t scar_cuda_free_async(void* ptr, cudaStream_t stream) {
 #define SCAR_DEKKER_FP16_INV_SCALE_SQ       (1.0f / 4194304.0f) /* 2^-22 */
 #define SCAR_DEKKER_FAST_AMAX_HI_F32        16.0f               /* Normal-range upper bound: 0-overflow persistent FP32 WMMA */
 #define SCAR_DEKKER_FAST_AMAX_LO_F32        1.0e-3f             /* Normal-range lower bound: > 2^-14 FP16 subnormal floor */
-#define SCAR_EXP2_SAFE_CLAMP                300                 /* Safe FP64 power-of-two clamp bound [-300, +300] */
+#define SCAR_FAST_SCAR_AP_SEED              0xA9F16000ULL       /* Deterministic harmonic seed for UVV(8,16) ap_f16 frame */
 #define SCAR_UVV_SPLITK_MIN_TOKENS          4096                /* Split-K activation threshold for tall-K gradient GEMMs */
 #define SCAR_UVV_SPLITK_MAX_PARTS           16                  /* Maximum Split-K gridDim.z partitions */
 #define SCAR_UVV_SPLITK_TARGET_CTAS         512                 /* Target total CTAs across A100/H100 SMs for Split-K */
@@ -222,10 +222,7 @@ SCAR_DEV float scar_dev_clamp_f64_to_f32(double v) {
 }
 
 SCAR_DEV double scar_dev_pow2_clamped_f64(int exp2) {
-    if (exp2 == 0) return 1.0;
-    int ec = (exp2 > SCAR_EXP2_SAFE_CLAMP) ? SCAR_EXP2_SAFE_CLAMP
-           : ((exp2 < -SCAR_EXP2_SAFE_CLAMP) ? -SCAR_EXP2_SAFE_CLAMP : exp2);
-    return scar_pow2_exact_f64(ec);
+    return (exp2 == 0) ? 1.0 : scar_pow2_clamped_f64(exp2);
 }
 
 SCAR_DEV float scar_dev_scale_2step(float x, int total_exp) {
@@ -250,6 +247,14 @@ static inline int scar_uvv_compute_split_k(int N, int tiles_xy) {
 SCAR_DEV float scar_dev_ternary_inv_sigma_f32(uint32_t dim) {
     float sigma = (dim > 0u) ? (SCAR_TERNARY_THRESH_RMS_COEFF * rsqrtf((float)dim)) : 0.0f;
     return 1.0f / fmaxf(sigma, 1e-8f);
+}
+
+SCAR_DEV uint32_t scar_warp_reduce_sum_u32(uint32_t val) {
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+        val += __shfl_xor_sync(SCAR_FULL_WARP_MASK, val, mask);
+    }
+    return val;
 }
 
 SCAR_DEV float scar_warp_reduce_sum(float val) {
@@ -1685,9 +1690,10 @@ SCAR_DEV void scar_dev_goldenslice_project128_f32(
     __syncthreads();
 }
 
-/* Single-source CUDA 256-thread cooperative (max_val, min_idx) deterministic argmax in pure .shared.
- * Safe to invoke inside loops (ends with uniform __syncthreads() after all threads read outputs). */
-SCAR_DEV void scar_dev_coop256_argmax_tiebreak_f32(
+/* Single-source CUDA templated cooperative (max_val, min_idx) deterministic NaN-safe argmax in pure .shared.
+ * Supports Threads in {128, 256}. Safe to invoke inside loops (ends with uniform __syncthreads()). */
+template <int Threads>
+SCAR_DEV void scar_dev_coop_argmax_tiebreak_f32(
     float val,
     int idx,
     int tid,
@@ -1696,8 +1702,10 @@ SCAR_DEV void scar_dev_coop256_argmax_tiebreak_f32(
     float* out_val,
     int* out_idx
 ) {
-    __shared__ float s_fmax[8];
-    __shared__ int   s_imax[8];
+    static_assert(Threads == 128 || Threads == 256, "Threads must be 128 or 256");
+    constexpr int NumWarps = Threads / 32;
+    __shared__ float s_fmax[NumWarps];
+    __shared__ int   s_imax[NumWarps];
     auto argmax_better = [](float av, int ai, float bv, int bi) -> bool {
         int a_nan = scar_isnan_f32(av);
         int b_nan = scar_isnan_f32(bv);
@@ -1721,7 +1729,7 @@ SCAR_DEV void scar_dev_coop256_argmax_tiebreak_f32(
     if (tid == 0) {
         float gv = s_fmax[0];
         int   gi = s_imax[0];
-        for (int w = 1; w < 8; ++w) {
+        for (int w = 1; w < NumWarps; ++w) {
             if (argmax_better(s_fmax[w], s_imax[w], gv, gi)) {
                 gv = s_fmax[w];
                 gi = s_imax[w];
@@ -1736,6 +1744,96 @@ SCAR_DEV void scar_dev_coop256_argmax_tiebreak_f32(
     __syncthreads();
     if (out_val != nullptr) *out_val = scar_isnan_f32(res_v) ? -FLT_MAX : scar_dev_sanitize(res_v);
     if (out_idx != nullptr) *out_idx = res_i;
+}
+
+SCAR_DEV void scar_dev_coop256_argmax_tiebreak_f32(
+    float val,
+    int idx,
+    int tid,
+    int warp,
+    int lane,
+    float* out_val,
+    int* out_idx
+) {
+    scar_dev_coop_argmax_tiebreak_f32<256>(val, idx, tid, warp, lane, out_val, out_idx);
+}
+
+/* Single-source CUDA templated FP64 Tsallis-1.5 (Entmax-1.5) bisection + tie-uniform fallback in pure .shared.
+ * Shared identically by frontend_f2_scouts.cu (256T) and uvv_titan_engine.cu (128T) with zero tie-tolerance drift. */
+template <int Threads>
+SCAR_DEV void scar_dev_coop_tsallis15_bisect_f64(
+    const float* z_row,
+    uint32_t V,
+    double zmax,
+    float score_scale,
+    int tid,
+    int warp,
+    int lane,
+    double* out_tau_star,
+    double* out_p_sum_tot,
+    double* out_u3_tot,
+    bool* out_use_tie,
+    double* out_inv_tie
+) {
+    static_assert(Threads == 128 || Threads == 256, "Threads must be 128 or 256");
+    auto coop_sum = [&](double v) -> double {
+        if constexpr (Threads == 128) {
+            return scar_dev_coop128_reduce_sum_f64(v, warp, lane);
+        } else {
+            return scar_dev_coop256_reduce_sum_f64(v, warp, lane);
+        }
+    };
+    auto load_zi = [&](uint32_t i) -> double {
+        float zv = scar_dev_sanitize(z_row[i]);
+        if (score_scale != 1.0f) {
+            zv = scar_dev_sanitize((float)((double)score_scale * (double)zv));
+        }
+        return (double)zv - zmax;
+    };
+
+    double lo = SCAR_TSALLIS15_LO_F64;
+    double hi = -2.0 / sqrt((double)V);
+    #pragma unroll 1
+    for (int it = 0; it < SCAR_TSALLIS15_BISECT_ITERS_F64; ++it) {
+        double mid = 0.5 * (lo + hi);
+        double part = 0.0;
+        #pragma unroll 1
+        for (uint32_t i = (uint32_t)tid; i < V; i += (uint32_t)Threads) {
+            double u = 0.5 * (load_zi(i) - mid);
+            if (u > 0.0) part += u * u;
+        }
+        double tot_p = coop_sum(part);
+        if (tot_p > 1.0) lo = mid; else hi = mid;
+    }
+
+    double tau_star = 0.5 * (lo + hi);
+    double p_sum_loc = 0.0;
+    double u3_sum_loc = 0.0;
+    double tie_loc = 0.0;
+    #pragma unroll 1
+    for (uint32_t i = (uint32_t)tid; i < V; i += (uint32_t)Threads) {
+        double zi = load_zi(i);
+        if (zi >= -SCAR_TSALLIS15_TIE_TOL_F64) tie_loc += 1.0;
+        double u = 0.5 * (zi - tau_star);
+        if (u > 0.0) {
+            double p = u * u;
+            p_sum_loc += p;
+            u3_sum_loc += u * p;
+        }
+    }
+    double p_sum_tot = coop_sum(p_sum_loc);
+    double u3_tot    = coop_sum(u3_sum_loc);
+    bool   use_tie   = !(p_sum_tot > SCAR_TSALLIS15_PSUM_EPS_F64);
+    double inv_tie   = 0.0;
+    if (use_tie) {
+        double n_tie = coop_sum(tie_loc);
+        inv_tie = (n_tie >= 1.0) ? (1.0 / n_tie) : (1.0 / (double)((V > 0u) ? V : 1u));
+    }
+    if (out_tau_star  != nullptr) *out_tau_star  = tau_star;
+    if (out_p_sum_tot != nullptr) *out_p_sum_tot = p_sum_tot;
+    if (out_u3_tot    != nullptr) *out_u3_tot    = u3_tot;
+    if (out_use_tie   != nullptr) *out_use_tie   = use_tie;
+    if (out_inv_tie   != nullptr) *out_inv_tie   = inv_tie;
 }
 
 /* Single-source CUDA Block-64 planar SO(2) proper-time rotation (FP64-sanitized, full-block guarded). */
@@ -2323,20 +2421,6 @@ int cuda_tsallis15_cap_fwd_bwd(
     cudaStream_t stream = 0
 );
 
-int cuda_tsallis15_cap_fwd_bwd_i32(
-    const float* d_scores,          /* [N, V] arbitrary V (256 .. 16384+!) */
-    const int32_t* d_targets,       /* [N] or NULL (inference only); < 0 skips loss */
-    const uint8_t* d_ooc_mask,      /* [N] or NULL (1 = 0x00 out-of-cone target) */
-    float vacuum_kappa,
-    float* d_probs_out,             /* [N, V] or NULL */
-    int32_t* d_actions_i32_out,     /* [N] or NULL (unwrapped int32 argmax or 0 abstain) */
-    float* d_grad_scores_out,       /* [N, V] or NULL */
-    float* d_loss_accum,            /* [4] device {loss_fy_sum, loss_vac_sum, in_cone_cnt, ooc_cnt} or NULL */
-    int N,
-    int V,
-    cudaStream_t stream = 0
-);
-
 int cuda_frontend_f2_csr_fwd(
     const uint8_t* d_batch_bytes,   /* [B, T] */
     uint8_t* d_recent_bytes,        /* [B, 64] updated in-place after causal read! */
@@ -2548,52 +2632,8 @@ int cuda_mos_grouped_2bit_bwd(
     cudaStream_t stream = 0,
     float* d_gtan_u_out = nullptr,  /* Optional Riemannian tangent grad (<g, w> == 0) for Gate 3 */
     float* d_gtan_a_out = nullptr,
-    float* d_gtan_b_out = nullptr
-);
-
-/* 39-arg deterministic step_seed overload (BUG-15; M4A updates cayley_mos_grouped.cu to implement & merge) */
-int cuda_mos_grouped_2bit_bwd(
-    const float* d_h_cond,          /* [M_act, d_cond] */
-    const float* d_bus_ctx,         /* [M_act, d_bus] */
-    const float* d_mos_poles,       /* [E, d_cond] */
-    const float* d_mos_kg,          /* [2, E] */
-    const uint8_t* d_mos_u_2bit,    /* [E * r_m, d_target / 4] */
-    const uint8_t* d_mos_a_2bit,    /* [E * r_m, (d_cond + d_bus) / 4] */
-    const uint8_t* d_mos_b_2bit,    /* [E * r_m, d_target / 4] */
-    const int32_t* d_topk_ids,      /* [M_act, K] */
-    const float* d_topk_gates,      /* [M_act, K] */
-    const int32_t* d_expert_counts, /* [E] */
-    const int32_t* d_expert_offsets,/* [E + 1] */
-    const int32_t* d_sorted_pair_idx,/* [M_act * K] */
-    const float* d_u_mos,           /* [M_act, K * r_m, d_target] */
-    const float* d_v_mos,           /* [M_act, K * r_m, d_target] */
-    const float* d_mos_inv_r,       /* [M_act, K * r_m] */
-    const float* d_gu_mos,          /* [M_act, K * r_m, d_target] */
-    const float* d_gv_mos,          /* [M_act, K * r_m, d_target] */
-    float* d_gh_cond_out,           /* [M_act, d_cond] accumulated (+=) */
-    float* d_gbus_ctx_out,          /* [M_act, d_bus] accumulated (+=) */
-    float* d_gpoles_out,            /* [E, d_cond] or NULL */
-    float* d_gkg_out,               /* [2, E] or NULL */
-    uint8_t* d_mos_u_upd_2bit,      /* In-place Rational C^1 Zero-STE ternary update or NULL */
-    uint8_t* d_mos_a_upd_2bit,
-    uint8_t* d_mos_b_upd_2bit,
-    float* d_mos_latent_u,          /* Optional [E * r_m, d_target] or NULL (Zero-STE C^1 pullback!) */
-    float* d_mos_latent_a,
-    float* d_mos_latent_b,
-    float lr_mos,
-    float c1_tau,
-    int M_act,
-    int d_cond,
-    int d_bus,
-    int d_target,
-    int E,
-    int K,
-    int r_m,
-    cudaStream_t stream,
-    float* d_gtan_u_out,
-    float* d_gtan_a_out,
-    float* d_gtan_b_out,
-    uint64_t step_seed,
+    float* d_gtan_b_out = nullptr,
+    uint64_t step_seed = 0ULL,
     float* d_mos_gq_ws = nullptr
 );
 

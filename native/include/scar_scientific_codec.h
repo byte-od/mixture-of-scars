@@ -26,8 +26,8 @@ extern "C" {
 static inline int scar_arena_init_ext(ScarScratchArena* arena, void* backing_buf, size_t byte_cap) {
     if (arena == NULL || backing_buf == NULL || byte_cap < 64u) return -1;
     uintptr_t p = (uintptr_t)backing_buf;
-    if (p > UINTPTR_MAX - 63u) return -1;
-    uintptr_t aligned = (p + 63u) & ~(uintptr_t)63u;
+    uintptr_t aligned = 0u;
+    if (scar_align64_uptr(p, &aligned) != 0) return -1;
     size_t lead = (size_t)(aligned - p);
     if (lead >= byte_cap) return -1;
     return scar_scratch_arena_init_external(arena, (void*)aligned, byte_cap - lead);
@@ -202,7 +202,7 @@ static inline float scar_bv6_block_scale(const ScarBlockViewV6* v, uint32_t blk)
     return x;
 }
 static inline uint16_t scar_bv6_row_m_f16(const ScarBlockViewV6* v, uint32_t r) {
-    uint16_t x = 0x3C00u;
+    uint16_t x = SCAR_FP16_ONE_BITS;
     if (v != NULL && v->row_m_f16 != NULL && r < v->rows) {
         memcpy(&x, v->row_m_f16 + (size_t)r * sizeof(uint16_t), sizeof(uint16_t));
     }
@@ -216,7 +216,7 @@ static inline int16_t scar_bv6_row_exp2(const ScarBlockViewV6* v, uint32_t r) {
     return x;
 }
 static inline uint16_t scar_bv6_col_m_f16(const ScarBlockViewV6* v, uint32_t c) {
-    uint16_t x = 0x3C00u;
+    uint16_t x = SCAR_FP16_ONE_BITS;
     if (v != NULL && v->col_m_f16 != NULL && c < v->cols) {
         memcpy(&x, v->col_m_f16 + (size_t)c * sizeof(uint16_t), sizeof(uint16_t));
     }

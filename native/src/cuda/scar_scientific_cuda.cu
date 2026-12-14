@@ -35,13 +35,8 @@ __device__ static __forceinline__ uint64_t cuda_popcnt_lookup(
     const uint32_t* pref = reinterpret_cast<const uint32_t*>(words + active_cnt);
     uint32_t w = blk >> 6;
     if (w >= dir_words) return 0ULL;
-    uint32_t bit = blk & 63u;
-    uint64_t dw = dir[w];
-    if (((dw >> bit) & 1ULL) == 0ULL) return 0ULL;
-    uint64_t below = (bit == 0u) ? 0ULL : ((1ULL << bit) - 1ULL);
-    uint64_t slot = static_cast<uint64_t>(pref[w])
-                    + static_cast<uint64_t>(__popcll(static_cast<unsigned long long>(dw & below)));
-    if (slot >= static_cast<uint64_t>(active_cnt)) return 0ULL;
+    uint64_t slot = 0ULL;
+    if (!scar_core_popcnt_dir_slot_u64(dir[w], pref[w], blk & 63u, active_cnt, &slot)) return 0ULL;
     return words[slot];
 }
 

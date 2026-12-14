@@ -565,7 +565,7 @@ static int test_gate5_containers_and_zarr3(void) {
     src[68]  = -1.0e20f;
     src[69]  = 1.0e-42f; /* Subnormal */
     src[70]  = -0.0f;    /* Signed negative zero */
-    src[71]  = scar_bits_to_f32(0x7FC00000u); /* Quiet NaN */
+    src[71]  = scar_bits_to_f32(SCAR_IEEE_F32_QNAN_BITS); /* Quiet NaN */
 
     size_t cap = scar_zarr3_encode_f32(src, N, 1, 0.0f, NULL, 0);
     uint8_t* zbuf = (uint8_t*)malloc(cap);
@@ -1617,7 +1617,7 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
          * ==================================================================== */
         {
             /* 1. V3-15 & V3-13 math primitives: NaN/Inf C^1 cap resonance & FLT_MAX/1e20 V-saturation */
-            float nan_v = scar_bits_to_f32(0x7FC00000u);
+            float nan_v = scar_bits_to_f32(SCAR_IEEE_F32_QNAN_BITS);
             float inf_v = scar_bits_to_f32(0x7F800000u);
             CHECK_TRUE(scar_c1_cap_resonance(nan_v, 0.2f) == 0.0f &&
                        scar_c1_cap_resonance(0.5f, nan_v) == 0.0f &&
@@ -1699,7 +1699,7 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                         d03[i].tensor_crc32 = scar_crc32_compute(anc, (size_t)d03[i].byte_len, 0u);
                     } else if (d03[i].layer_id == SCAR_LID_HEAD_SCALARS) {
                         float* hs = (float*)(void*)(b03 + d03[i].byte_offset);
-                        hs[3] = 20.0f; /* Sharp Tsallis-1.5 peak on v=256 */
+                        hs[SCAR_HS_HEAD_TEMP] = 20.0f; /* Sharp Tsallis-1.5 peak on v=256 */
                         d03[i].tensor_crc32 = scar_crc32_compute(hs, (size_t)d03[i].byte_len, 0u);
                     }
                 }
@@ -2186,7 +2186,7 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                 for (uint32_t i = 0u; i < hgj.num_descriptors; ++i) {
                     if (dgj[i].layer_id == SCAR_LID_HEAD_SCALARS) {
                         float* hs_gj = (float*)(void*)(bgj + dgj[i].byte_offset);
-                        hs_gj[3] = FLT_MAX;
+                        hs_gj[SCAR_HS_HEAD_TEMP] = FLT_MAX;
                         dgj[i].tensor_crc32 = scar_crc32_compute(hs_gj, (size_t)dgj[i].byte_len, 0u);
                     }
                 }
@@ -2316,7 +2316,7 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                     for (uint32_t i = 0u; i < hv7m.num_descriptors; ++i) {
                         if (dv7[i].layer_id == SCAR_LID_HEAD_SCALARS) {
                             float* hs7 = (float*)(void*)(bv7 + dv7[i].byte_offset);
-                            hs7[0] = FLT_MAX; hs7[1] = -FLT_MAX; hs7[3] = FLT_MAX; hs7[5] = FLT_MAX; hs7[13] = FLT_MAX;
+                            hs7[SCAR_HS_MIX_FORM] = FLT_MAX; hs7[SCAR_HS_MIX_WORLD] = -FLT_MAX; hs7[SCAR_HS_HEAD_TEMP] = FLT_MAX; hs7[SCAR_HS_REFLEX_TEMP] = FLT_MAX; hs7[SCAR_HS_TIER_WY] = FLT_MAX;
                             dv7[i].tensor_crc32 = scar_crc32_compute(hs7, (size_t)dv7[i].byte_len, 0u);
                         } else if (dv7[i].layer_id == (uint16_t)SCAR_LID_FLOW_F_MOS_KG(0)) {
                             float* kg7 = (float*)(void*)(bv7 + dv7[i].byte_offset);
@@ -2364,7 +2364,7 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                     for (uint32_t i = 0u; i < hv7m.num_descriptors; ++i) {
                         if (dv7[i].layer_id == SCAR_LID_HEAD_SCALARS) {
                             float* hs7 = (float*)(void*)(bv7 + dv7[i].byte_offset);
-                            hs7[0] = (float)NAN;
+                            hs7[SCAR_HS_MIX_FORM] = (float)NAN;
                             dv7[i].tensor_crc32 = scar_crc32_compute(hs7, (size_t)dv7[i].byte_len, 0u);
                         }
                     }
@@ -2909,7 +2909,7 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                                 for (uint32_t i = 0u; i < hcg.num_descriptors; ++i) {
                                     if (dcg[i].layer_id == SCAR_LID_HEAD_SCALARS) {
                                         float* hsp = (float*)(void*)(bcg + dcg[i].byte_offset);
-                                        hsp[4] = (mode == 0) ? 0.0f : 2.5f;
+                                        hsp[SCAR_HS_CAP_GAIN] = (mode == 0) ? 0.0f : 2.5f;
                                         dcg[i].tensor_crc32 = scar_crc32_compute(hsp, (size_t)dcg[i].byte_len, 0u);
                                     }
                                 }
@@ -4202,9 +4202,9 @@ static int test_gate11_operator_core_and_2d_scar_codec(void) {
     {
         CHECK_TRUE(scar_f32_to_f16_bits(+0.0f) == 0x0000u && scar_f32_to_bits(scar_f16_bits_to_f32(0x0000u)) == 0x00000000u,
                    "Gate 11a: +0.0 FP16 round-trip failed");
-        CHECK_TRUE(scar_f32_to_f16_bits(-0.0f) == 0x8000u && scar_f32_to_bits(scar_f16_bits_to_f32(0x8000u)) == 0x80000000u,
+        CHECK_TRUE(scar_f32_to_f16_bits(-0.0f) == 0x8000u && scar_f32_to_bits(scar_f16_bits_to_f32(0x8000u)) == SCAR_IEEE_F32_NEG_ZERO_BITS,
                    "Gate 11a: -0.0 FP16 round-trip failed");
-        CHECK_TRUE(scar_f32_to_f16_bits(1.0f) == 0x3C00u && scar_f16_bits_to_f32(0x3C00u) == 1.0f,
+        CHECK_TRUE(scar_f32_to_f16_bits(1.0f) == SCAR_FP16_ONE_BITS && scar_f16_bits_to_f32(SCAR_FP16_ONE_BITS) == 1.0f,
                    "Gate 11a: 1.0 FP16 round-trip failed");
         CHECK_TRUE(scar_f32_to_f16_bits(-1.5f) == 0xBE00u && scar_f16_bits_to_f32(0xBE00u) == -1.5f,
                    "Gate 11a: -1.5 FP16 round-trip failed");
@@ -4238,8 +4238,8 @@ static int test_gate11_operator_core_and_2d_scar_codec(void) {
                    scar_decode_equilibration_2e_f16(0xBC00u, 0, NULL, NULL, NULL) != 0 &&
                    scar_decode_equilibration_2e_f16(0x7C00u, 0, NULL, NULL, NULL) != 0 &&
                    scar_decode_equilibration_2e_f16(0x7E00u, 0, NULL, NULL, NULL) != 0 &&
-                   scar_decode_equilibration_2e_f16(0x3C00u, -161, NULL, NULL, NULL) != 0 &&
-                   scar_decode_equilibration_2e_f16(0x3C00u, 131, NULL, NULL, NULL) != 0,
+                   scar_decode_equilibration_2e_f16(SCAR_FP16_ONE_BITS, -161, NULL, NULL, NULL) != 0 &&
+                   scar_decode_equilibration_2e_f16(SCAR_FP16_ONE_BITS, 131, NULL, NULL, NULL) != 0,
                    "Gate 11a: invalid equilibration factors not rejected");
 
         CHECK_TRUE(scar_op_xa_scratch_per_row_floats(0u) == 4u &&
@@ -4443,7 +4443,7 @@ static int test_gate11_operator_core_and_2d_scar_codec(void) {
         src[5]   = -FLT_MAX;
         src[6]   = INFINITY;
         src[7]   = -INFINITY;
-        src[8]   = scar_bits_to_f32(0x7FC00000u);
+        src[8]   = scar_bits_to_f32(SCAR_IEEE_F32_QNAN_BITS);
         src[N-1] = -0.0f;
 
         size_t cap = scar_v6_max_encoded_2d_bytes(R, C, 5u);
@@ -4731,7 +4731,7 @@ static int test_gate11_operator_core_and_2d_scar_codec(void) {
         eh2.deq_offset = 128u;
         eh2.ta_offset  = 192u;
         eh2.tb_offset  = 256u;
-        uint16_t one_f16 = 0x3C00u;
+        uint16_t one_f16 = SCAR_FP16_ONE_BITS;
         int16_t  m100    = -100;
         scar_st_u16(ext_buf + 128u, one_f16);
         scar_st_u16(ext_buf + 130u, (uint16_t)m100);
@@ -4931,10 +4931,10 @@ static int test_gate12_stage_a1_contracts_and_dry(void) {
                 ? (((h1.flags & SCAR_V6_FLAG_NEG_ZERO_MASK) != 0u) && ((h1.flags & SCAR_V6_FLAG_RAW_BYPASS) == 0u))
                 : ((h1.flags & (SCAR_V6_FLAG_NEG_ZERO_MASK | SCAR_V6_FLAG_RAW_BYPASS)) != 0u);
             CHECK_TRUE(h1_ok &&
-                       scar_f32_to_bits(dec[0]) == 0x80000000u &&
-                       scar_f32_to_bits(dec[63]) == 0x80000000u &&
-                       scar_f32_to_bits(dec[64]) == 0x80000000u &&
-                       scar_f32_to_bits(dec[N - 1u]) == 0x80000000u &&
+                       scar_f32_to_bits(dec[0]) == SCAR_IEEE_F32_NEG_ZERO_BITS &&
+                       scar_f32_to_bits(dec[63]) == SCAR_IEEE_F32_NEG_ZERO_BITS &&
+                       scar_f32_to_bits(dec[64]) == SCAR_IEEE_F32_NEG_ZERO_BITS &&
+                       scar_f32_to_bits(dec[N - 1u]) == SCAR_IEEE_F32_NEG_ZERO_BITS &&
                        atan2f(dec[0], -1.0f) < -3.14f &&
                        scar_f32_to_bits(dec[7]) == 0x00000000u,
                        "Gate 12c: 1D -0.0f signbit preservation failed");
@@ -4950,10 +4950,10 @@ static int test_gate12_stage_a1_contracts_and_dry(void) {
                 ? (((h2.flags & SCAR_V6_FLAG_NEG_ZERO_MASK) != 0u) && ((h2.flags & SCAR_V6_FLAG_RAW_BYPASS) == 0u))
                 : ((h2.flags & (SCAR_V6_FLAG_NEG_ZERO_MASK | SCAR_V6_FLAG_RAW_BYPASS)) != 0u);
             CHECK_TRUE(h2_ok &&
-                       scar_f32_to_bits(dec[0]) == 0x80000000u &&
-                       scar_f32_to_bits(dec[63]) == 0x80000000u &&
-                       scar_f32_to_bits(dec[64]) == 0x80000000u &&
-                       scar_f32_to_bits(dec[N - 1u]) == 0x80000000u &&
+                       scar_f32_to_bits(dec[0]) == SCAR_IEEE_F32_NEG_ZERO_BITS &&
+                       scar_f32_to_bits(dec[63]) == SCAR_IEEE_F32_NEG_ZERO_BITS &&
+                       scar_f32_to_bits(dec[64]) == SCAR_IEEE_F32_NEG_ZERO_BITS &&
+                       scar_f32_to_bits(dec[N - 1u]) == SCAR_IEEE_F32_NEG_ZERO_BITS &&
                        atan2f(dec[N - 1u], -1.0f) < -3.14f &&
                        scar_f32_to_bits(dec[7]) == 0x00000000u,
                        "Gate 12c: 2D -0.0f signbit preservation failed");
@@ -5782,7 +5782,7 @@ static int test_gate14_stage_a3_sc2dscar_v3_and_unified_codec(void) {
             eh2.ta_offset = 320u;
             eh2.tb_offset = 384u;
 
-            uint16_t mf16 = 0x3C00u; int16_t e50 = -50;
+            uint16_t mf16 = SCAR_FP16_ONE_BITS; int16_t e50 = -50;
             scar_st_u16(v3b + 128u, mf16); scar_st_u16(v3b + 130u, (uint16_t)e50);
             scar_st_u16(v3b + 192u, mf16); scar_st_u16(v3b + 194u, (uint16_t)e50);
             float gr[2] = { 2.0e38f, 2.0e38f };
@@ -6285,7 +6285,7 @@ static int test_gate15_m71_rank_enforcement_and_organ_counts(void) {
 
             ScarGhostArenaHeader hdr_orig;
             memcpy(&hdr_orig, gj.delta_arena, sizeof(hdr_orig));
-            CHECK_TRUE(hdr_orig.magic == 0x53434152474A4D50ULL &&
+            CHECK_TRUE(hdr_orig.magic == SCAR_GHOST_ARENA_MAGIC &&
                        hdr_orig.max_branches == 2u && hdr_orig.horizon_steps == 2u &&
                        hdr_orig.off_cand_bytes >= sizeof(hdr_orig) &&
                        hdr_orig.off_work_f32 > hdr_orig.off_virt_gm,
@@ -7375,7 +7375,7 @@ static int test_gate17_v7_tri_role_audit_regressions(void) {
         float* dec = (float*)calloc(N, sizeof(float));
         CHECK_TRUE(src && dec, "Gate 17e: OOM");
         const uint32_t kNanBits[5] = {
-            0x7FC00000u, /* canonical +qNaN */
+            SCAR_IEEE_F32_QNAN_BITS, /* canonical +qNaN */
             0x7FC01234u, /* +qNaN diagnostic payload */
             0xFFC00000u, /* -qNaN sign=1 */
             0xFFC05678u, /* -qNaN diagnostic payload */
@@ -7450,7 +7450,7 @@ static int test_gate17_v7_tri_role_audit_regressions(void) {
             float    mq = 0.0f;
             scar_equilibrate_amax_2e_f64_f16(kVals[i], &mf, &ex, &mq);
             double sc = ldexp((double)mq, (int)ex);
-            CHECK_TRUE(mf >= 0x3C00u && mf <= 0x3FFFu && ex <= 130 && sc >= prev_scale,
+            CHECK_TRUE(mf >= SCAR_FP16_ONE_BITS && mf <= SCAR_FP16_MAX_LT2_BITS && ex <= 130 && sc >= prev_scale,
                        "Gate 17f: V701-ADV-03 non-monotonic step drop at e_exp==130!");
             prev_scale = sc;
         }
@@ -7783,7 +7783,7 @@ static int test_gate18_v701_r2_tri_role_regressions(void) {
             CHECK_TRUE(scar_decode_equilibration_2e_f16(mf, ex, &dmq, &is1, &is2) == 0,
                        "Gate 18d: scar_decode_equilibration_2e_f16 failed on valid 1-axis factor");
             float rec = (dmq * is1) * is2;
-            CHECK_TRUE(scar_isfinite_f32(rec) && mf >= 0x3C00u && mf <= 0x3FFFu && ex <= 127 && rec >= prev_sc,
+            CHECK_TRUE(scar_isfinite_f32(rec) && mf >= SCAR_FP16_ONE_BITS && mf <= SCAR_FP16_MAX_LT2_BITS && ex <= 127 && rec >= prev_sc,
                        "Gate 18d: R2-MATH-01 1-axis equilibration overflowed to +Inf or dropped monotonically!");
             if (i == 4) {
                 double rel = fabs((double)rec - (double)FLT_MAX) / (double)FLT_MAX;
@@ -7850,11 +7850,11 @@ static int test_gate18_v701_r2_tri_role_regressions(void) {
 
     /* 18f. Single-source DRY normalization & F2 boundary helpers under IEEE-754 extremes */
     {
-        const float qnan_f  = scar_bits_to_f32(0x7FC00000u);
+        const float qnan_f  = scar_bits_to_f32(SCAR_IEEE_F32_QNAN_BITS);
         const float nnan_f  = scar_bits_to_f32(0xFFC00001u);
         const float pinf_f  = scar_bits_to_f32(0x7F800000u);
         const float ninf_f  = scar_bits_to_f32(0xFF800000u);
-        const float nzero_f = scar_bits_to_f32(0x80000000u);
+        const float nzero_f = scar_bits_to_f32(SCAR_IEEE_F32_NEG_ZERO_BITS);
         const float subn_f  = 1.4e-42f;
 
         CHECK_TRUE(scar_core_clamp_unit_f32(qnan_f) == 0.0f &&
@@ -8597,6 +8597,101 @@ static int test_gate19_dry_waves1to4_p0_regressions(void) {
                     CHECK_TRUE(SCAR_V1_NULLSPACE_TRACE_EPS_F64 > 0.0 && SCAR_V1_NULLSPACE_TRACE_EPS_F64 <= 1e-300 &&
                                (double)5.6e-41f > SCAR_V1_NULLSPACE_TRACE_EPS_F64,
                                "Gate 19f (GPU-6): SCAR_V1_NULLSPACE_TRACE_EPS_F64 must remain subnormal-safe (<= 1e-300)");
+                }
+                /* Gate 19g (Full-Native 5-Auditor Hardening):
+                 * - Single-open scar_cpu_engine_get_config (eliminates TOCTOU peek_header)
+                 * - uscar_v2_verify_or_create_for_dim rejects max_rank > UINT16_MAX (no u32->u16 wrap)
+                 * - scar_checked_add_sz / scar_checked_add_u64 / scar_range_in_bounds_u64 / scar_align64_uptr */
+                {
+                    char p_g19_sf[256], p_g19_us[256];
+                    CHECK_TRUE(scar_fmt_tmp_path(p_g19_sf, sizeof(p_g19_sf), "scar_g19g_%d.sfield.scar", (int)getpid()) == 0 &&
+                               scar_fmt_tmp_path(p_g19_us, sizeof(p_g19_us), "scar_g19g_%d.uscar", (int)getpid()) == 0,
+                               "Gate 19g tmp path format failed");
+                    unlink(p_g19_sf); unlink(p_g19_us);
+                    ScarEngineConfig c19;
+                    scar_default_config(&c19, 64u);
+                    c19.num_cycles = 1u;
+                    c19.enable_point_3d = 1u;
+                    CHECK_TRUE(scar_build_crystal_model_v9(p_g19_sf, &c19, (const uint8_t*)"g19g", 4u) == 0,
+                               "Gate 19g init v9 failed");
+                    ScarCpuEngine* e19 = NULL;
+                    ScarEngineConfig got19;
+                    CHECK_TRUE(scar_cpu_engine_get_config(NULL, &got19) != 0 &&
+                               scar_cpu_engine_load_mmap(p_g19_sf, NULL, &e19) == 0 && e19 != NULL &&
+                               scar_cpu_engine_get_config(e19, NULL) != 0 &&
+                               scar_cpu_engine_get_config(e19, &got19) == 0 &&
+                               got19.d_world == 64u && got19.vocab_size == 256u && got19.enable_point_3d == 1u,
+                               "Gate 19g single-open scar_cpu_engine_get_config failed");
+                    scar_cpu_engine_free(e19);
+                    CHECK_TRUE(uscar_v2_verify_or_create_for_dim(p_g19_us, 64u, 64u, 4u, 8u, 65536u, 1, 1) != 0 &&
+                               uscar_v2_verify_or_create_for_dim(p_g19_us, 64u, 64u, 4u, 8u, 65540u, 1, 1) != 0,
+                               "Gate 19g max_rank > UINT16_MAX must fail closed");
+                    size_t sum_sz = 0u;
+                    uint64_t sum_u64 = UINT64_MAX - 10ULL;
+                    uintptr_t al_u = 0u;
+                    CHECK_TRUE(scar_checked_add_sz(SIZE_MAX - 1u, 2u, &sum_sz) != 0 &&
+                               scar_checked_add_sz(10u, 20u, &sum_sz) == 0 && sum_sz == 30u &&
+                               scar_checked_add_u64(&sum_u64, 11ULL) != 0 &&
+                               scar_checked_add_u64(&sum_u64, 10ULL) == 0 && sum_u64 == UINT64_MAX &&
+                               scar_range_in_bounds_u64(64ULL, 64ULL, 128ULL) == 1 &&
+                               scar_range_in_bounds_u64(64ULL, 65ULL, 128ULL) == 0 &&
+                               scar_range_in_bounds_u64(UINT64_MAX - 10ULL, 11ULL, UINT64_MAX) == 0 &&
+                               scar_align64_uptr(UINTPTR_MAX, &al_u) != 0 &&
+                               scar_align64_uptr((uintptr_t)65u, &al_u) == 0 && al_u == (uintptr_t)128u,
+                               "Gate 19g canonical checked add/range/align64 helpers failed");
+                    unlink(p_g19_sf); unlink(p_g19_us);
+
+                    /* ADV-R22-01: scar_sfield_v9_extract_config_and_core_f32 must extract base_rank, mos_rank, and zero MoS for E==0 */
+                    ScarEngineConfig c_nd;
+                    scar_default_config(&c_nd, 64u);
+                    c_nd.num_cycles = 1u;
+                    c_nd.base_rank = 12u;
+                    c_nd.num_mos_experts = 4u;
+                    c_nd.mos_rank = 6u;
+                    c_nd.mos_top_k = 2u;
+                    CHECK_TRUE(scar_build_crystal_model_v9(p_g19_sf, &c_nd, (const uint8_t*)"r22_nd", 6u) == 0,
+                               "Gate 19g ADV-R22-01 non-default build failed");
+                    ScarMmapView mv_nd;
+                    memset(&mv_nd, 0, sizeof(mv_nd));
+                    mv_nd.fd = -1;
+                    CHECK_TRUE(scar_mmap_open(p_g19_sf, 0, &mv_nd) == 0, "Gate 19g ADV-R22-01 mmap failed");
+                    ScarFieldHeaderV9 h_nd;
+                    memcpy(&h_nd, mv_nd.base_ptr, sizeof(h_nd));
+                    const uint8_t* b_nd = (const uint8_t*)mv_nd.base_ptr;
+                    const ScarTensorDescV9* d_nd = (const ScarTensorDescV9*)(const void*)(b_nd + h_nd.desc_offset);
+                    ScarEngineConfig ext_nd;
+                    CHECK_TRUE(scar_sfield_v9_extract_config_and_core_f32(
+                                   b_nd, mv_nd.byte_len, &h_nd, d_nd, h_nd.num_descriptors, NULL,
+                                   2u, SCAR_MAX_DIM_ALIGN64, SCAR_MAX_DIM_ALIGN64, &ext_nd, NULL) == 0 &&
+                               ext_nd.base_rank == 12u && ext_nd.num_mos_experts == 4u &&
+                               ext_nd.mos_rank == 6u && ext_nd.mos_top_k == 2u,
+                               "Gate 19g ADV-R22-01 non-default base_rank/mos_rank extraction failed");
+                    scar_mmap_close(&mv_nd);
+                    unlink(p_g19_sf);
+
+                    ScarEngineConfig c_e0;
+                    scar_default_config(&c_e0, 64u);
+                    c_e0.num_cycles = 1u;
+                    c_e0.base_rank = 10u;
+                    c_e0.num_mos_experts = 0u;
+                    c_e0.mos_rank = 0u;
+                    c_e0.mos_top_k = 0u;
+                    CHECK_TRUE(scar_build_crystal_model_v9(p_g19_sf, &c_e0, (const uint8_t*)"r22_e0", 6u) == 0,
+                               "Gate 19g ADV-R22-01 E==0 build failed");
+                    memset(&mv_nd, 0, sizeof(mv_nd));
+                    mv_nd.fd = -1;
+                    CHECK_TRUE(scar_mmap_open(p_g19_sf, 0, &mv_nd) == 0, "Gate 19g ADV-R22-01 E==0 mmap failed");
+                    memcpy(&h_nd, mv_nd.base_ptr, sizeof(h_nd));
+                    b_nd = (const uint8_t*)mv_nd.base_ptr;
+                    d_nd = (const ScarTensorDescV9*)(const void*)(b_nd + h_nd.desc_offset);
+                    CHECK_TRUE(scar_sfield_v9_extract_config_and_core_f32(
+                                   b_nd, mv_nd.byte_len, &h_nd, d_nd, h_nd.num_descriptors, NULL,
+                                   2u, SCAR_MAX_DIM_ALIGN64, SCAR_MAX_DIM_ALIGN64, &ext_nd, NULL) == 0 &&
+                               ext_nd.base_rank == 10u && ext_nd.num_mos_experts == 0u &&
+                               ext_nd.mos_rank == 0u && ext_nd.mos_top_k == 0u,
+                               "Gate 19g ADV-R22-01 E==0 must zero mos_rank & mos_top_k");
+                    scar_mmap_close(&mv_nd);
+                    unlink(p_g19_sf);
                 }
             }
         }

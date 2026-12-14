@@ -22,6 +22,23 @@ extern "C" {
  * 0. Alignment-Safe Load/Store, Overflow-Safe Size/Arena & Shared Micro-Helpers
  * ============================================================================ */
 
+static inline int scar_checked_add_sz(size_t a, size_t b, size_t* out) {
+    if (out == NULL) return -1;
+    if (b > SIZE_MAX - a) return -1;
+    *out = a + b;
+    return 0;
+}
+
+static inline int scar_checked_add_u64(uint64_t* acc, uint64_t v) {
+    if (acc == NULL || v > UINT64_MAX - *acc) return -1;
+    *acc += v;
+    return 0;
+}
+
+static inline int scar_range_in_bounds_u64(uint64_t off, uint64_t len, uint64_t file_len) {
+    return (off <= file_len && len <= (file_len - off)) ? 1 : 0;
+}
+
 static inline int scar_checked_mul_sz(size_t a, size_t b, size_t* out) {
     if (out == NULL) return -1;
     if (a != 0u && b > SIZE_MAX / a) return -1;
@@ -159,7 +176,6 @@ static inline double scar_monotonic_ms(void) {
     return scar_monotonic_seconds() * 1000.0;
 }
 const char* scar_grow_trigger_str(uint32_t reason, int verbose);
-int scar_sfield_v9_peek_header_file(const char* path, ScarFieldHeaderV9* out_hdr);
 int scar_cli_check_path_aliasing(
     const char* prog_tag,
     const char* const* out_names,

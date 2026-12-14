@@ -620,8 +620,8 @@ int main(void) {
                 for (uint32_t i = 0; i < th.num_descriptors; ++i) {
                     if (tds[i].layer_id == SCAR_LID_HEAD_SCALARS) {
                         float* hs = reinterpret_cast<float*>(tb + tds[i].byte_offset);
-                        hs[3] = 3.4e38f; /* Extreme head_temp drives top tied anchors to +-FLT_MAX */
-                        hs[5] = 1.0e20f; /* Extreme reflex_temp drives reflex Tsallis-1.5 to 1e20f */
+                        hs[SCAR_HS_HEAD_TEMP]   = 3.4e38f; /* Extreme head_temp drives top tied anchors to +-FLT_MAX */
+                        hs[SCAR_HS_REFLEX_TEMP] = 1.0e20f; /* Extreme reflex_temp drives reflex Tsallis-1.5 to 1e20f */
                         tds[i].tensor_crc32 = scar_crc32_compute(hs, (size_t)tds[i].byte_len, 0u);
                     } else if (tds[i].layer_id == SCAR_LID_OUT_FORM_ANCHORS ||
                                tds[i].layer_id == SCAR_LID_OUT_WORLD_ANCHORS ||
@@ -2032,7 +2032,7 @@ int main(void) {
                         memcpy(anc + 256ULL * cols, wrow.data(), cols * sizeof(float));
                     } else if (ds3[i].layer_id == SCAR_LID_HEAD_SCALARS) {
                         float* hs = reinterpret_cast<float*>(b3 + ds3[i].byte_offset);
-                        hs[3] = 20.0f;
+                        hs[SCAR_HS_HEAD_TEMP] = 20.0f;
                     }
                 }
                 scar_test_reseal_v9_crcs(b3, mv300.byte_len);
@@ -2207,7 +2207,7 @@ int main(void) {
                         for (uint32_t i = 0u; i < h7.num_descriptors; ++i) {
                             if (ds7[i].layer_id == SCAR_LID_HEAD_SCALARS) {
                                 float* hs7 = reinterpret_cast<float*>(b7 + ds7[i].byte_offset);
-                                hs7[0] = FLT_MAX; hs7[1] = -FLT_MAX; hs7[3] = FLT_MAX; hs7[5] = FLT_MAX; hs7[13] = FLT_MAX;
+                                hs7[SCAR_HS_MIX_FORM] = FLT_MAX; hs7[SCAR_HS_MIX_WORLD] = -FLT_MAX; hs7[SCAR_HS_HEAD_TEMP] = FLT_MAX; hs7[SCAR_HS_REFLEX_TEMP] = FLT_MAX; hs7[SCAR_HS_TIER_WY] = FLT_MAX;
                             } else if (ds7[i].layer_id == static_cast<uint16_t>(SCAR_LID_FLOW_F_MOS_KG(0))) {
                                 float* kg7 = reinterpret_cast<float*>(b7 + ds7[i].byte_offset);
                                 kg7[cv7.num_mos_experts] = FLT_MAX;
@@ -2311,7 +2311,7 @@ int main(void) {
                         for (uint32_t i = 0u; i < h7.num_descriptors; ++i) {
                             if (ds7[i].layer_id == SCAR_LID_HEAD_SCALARS) {
                                 float* hs7 = reinterpret_cast<float*>(b7 + ds7[i].byte_offset);
-                                hs7[0] = static_cast<float>(NAN);
+                                hs7[SCAR_HS_MIX_FORM] = static_cast<float>(NAN);
                             }
                         }
                         scar_test_reseal_v9_crcs(b7, mv7.byte_len);
@@ -2430,7 +2430,7 @@ int main(void) {
                             for (uint32_t i = 0u; i < hv4.num_descriptors; ++i) {
                                 if (dv4[i].layer_id == SCAR_LID_HEAD_SCALARS) {
                                     float* hsv4 = reinterpret_cast<float*>(bv4 + dv4[i].byte_offset);
-                                    hsv4[4] = 1.85f;
+                                    hsv4[SCAR_HS_CAP_GAIN] = 1.85f;
                                 }
                             }
                             scar_test_reseal_v9_crcs(bv4, mvv4.byte_len);
@@ -3606,9 +3606,62 @@ int main(void) {
                     }
                 }
             }
-            printf("[Gate 19] Wave DRY-1..4 Metal P0 Regressions (+Inf mos_top_k reject=%d, +-FLT_MAX FWHT-64 & singular BlockCayley=%d, OOM ws no-corrupt=%d)\n",
-                   ok_19a ? 1 : 0, ok_19b ? 1 : 0, ok_19c ? 1 : 0);
-            if (!(ok_19a && ok_19b && ok_19c)) {
+            ScarEngineConfig m_got_cfg, c_got_cfg;
+            bool ok_19d = (scar_metal_engine_get_config(nullptr, &m_got_cfg) != 0 &&
+                           scar_metal_engine_get_config(m_eng, nullptr) != 0 &&
+                           scar_metal_engine_get_config(m_eng, &m_got_cfg) == 0 &&
+                           scar_cpu_engine_get_config(c_eng, &c_got_cfg) == 0 &&
+                           m_got_cfg.d_world == c_got_cfg.d_world &&
+                           m_got_cfg.vocab_size == c_got_cfg.vocab_size &&
+                           m_got_cfg.num_mos_experts == c_got_cfg.num_mos_experts &&
+                           m_got_cfg.mos_top_k == c_got_cfg.mos_top_k &&
+                           m_got_cfg.mos_top_k <= m_got_cfg.num_mos_experts);
+            /* PAIR-R23-01: Metal get_config must return mos_top_k clamped to <= num_mos_experts
+             * even when FLOW_F_MOS_KG(0).gamma_scar encodes top_k > E (e.g. E=1, gamma_scar=4.0f). */
+            if (ok_19d) {
+                ScopedTempFile guard_r23("scar_m19_r23", ".sfield.scar");
+                const char* sf_r23 = guard_r23.path;
+                ScarEngineConfig cfg_r23;
+                scar_default_config(&cfg_r23, 64u);
+                cfg_r23.num_cycles = 1u;
+                cfg_r23.num_mos_experts = 1u;
+                cfg_r23.mos_rank = 2u;
+                cfg_r23.mos_top_k = 1u;
+                if (scar_build_crystal_model_v9(sf_r23, &cfg_r23, reinterpret_cast<const uint8_t*>("r23_mos"), 7u) == 0) {
+                    ScarMmapView mv_r23;
+                    if (scar_mmap_open(sf_r23, 1, &mv_r23) == 0) {
+                        uint8_t* b_r23 = static_cast<uint8_t*>(mv_r23.base_ptr);
+                        ScarFieldHeaderV9 h_r23;
+                        memcpy(&h_r23, b_r23, sizeof(h_r23));
+                        ScarTensorDescV9* ds_r23 = reinterpret_cast<ScarTensorDescV9*>(b_r23 + h_r23.desc_offset);
+                        ScarTensorDescV9* dkg0 = scar_sfield_v9_find_mut_desc(ds_r23, h_r23.num_descriptors, (uint16_t)SCAR_LID_FLOW_F_MOS_KG(0));
+                        if (dkg0 != nullptr) {
+                            dkg0->gamma_scar = 4.0f;
+                            scar_test_reseal_v9_crcs(b_r23, mv_r23.byte_len);
+                        }
+                        scar_mmap_close(&mv_r23);
+                        ScarMetalEngine* m_r23 = nullptr;
+                        ScarCpuEngine*   c_r23 = nullptr;
+                        ScarEngineConfig gm_r23, gc_r23;
+                        bool r23_ok = (scar_metal_engine_load_zero_copy(sf_r23, nullptr, &m_r23) == 0 && m_r23 != nullptr &&
+                                       scar_cpu_engine_load_mmap(sf_r23, nullptr, &c_r23) == 0 && c_r23 != nullptr &&
+                                       scar_metal_engine_get_config(m_r23, &gm_r23) == 0 &&
+                                       scar_cpu_engine_get_config(c_r23, &gc_r23) == 0 &&
+                                       gm_r23.num_mos_experts == 1u && gm_r23.mos_top_k == 1u &&
+                                       gc_r23.num_mos_experts == 1u && gc_r23.mos_top_k == 1u);
+                        if (m_r23) scar_metal_engine_free(m_r23);
+                        if (c_r23) scar_cpu_engine_free(c_r23);
+                        if (!r23_ok) ok_19d = false;
+                    } else {
+                        ok_19d = false;
+                    }
+                } else {
+                    ok_19d = false;
+                }
+            }
+            printf("[Gate 19] Wave DRY-1..4 Metal P0 Regressions (+Inf mos_top_k reject=%d, +-FLT_MAX FWHT-64 & singular BlockCayley=%d, OOM ws no-corrupt=%d, get_config=%d)\n",
+                   ok_19a ? 1 : 0, ok_19b ? 1 : 0, ok_19c ? 1 : 0, ok_19d ? 1 : 0);
+            if (!(ok_19a && ok_19b && ok_19c && ok_19d)) {
                 fprintf(stderr, "FAIL: Gate 19 Metal P0 regression check failed!\n");
                 scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
                 unlink(sfield_path); unlink(uscar_path);

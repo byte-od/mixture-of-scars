@@ -36,12 +36,6 @@ static inline void nd_st_sp3(void* base, uint32_t idx, ScarND3DSpike s) {
     memcpy((uint8_t*)base + (size_t)idx * sizeof(s), &s, sizeof(s));
 }
 
-static inline int nd_add_u64(uint64_t* acc, uint64_t v) {
-    if (v > UINT64_MAX - *acc) return -1;
-    *acc += v;
-    return 0;
-}
-
 /* ============================================================================
  * 1. ScarCodecND & SCARNDv1 (3D / N-D Spectral-Tucker + SC2DSCAR v2 Payload)
  * ============================================================================ */
@@ -258,20 +252,20 @@ size_t scar_nd_encode_to_buf(
     size_t sci2d_scratch = scar_sci2d_scratch_bytes((uint32_t)emap_rows, d2_flat, sp_cfg.max_scar_rank);
     if (sci2d_scratch == 0u) return 0u;
     uint64_t need_arena64 = 65536ULL;
-    if (nd_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)total_numel * (uint64_t)sizeof(float))) != 0 ||
-        nd_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)d2_flat * (uint64_t)sizeof(double))) != 0 ||
-        nd_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)d1 * (uint64_t)sizeof(double))) != 0 ||
-        nd_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)d1)) != 0 ||
-        nd_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)d0 * (uint64_t)d0 * (uint64_t)sizeof(double)) * 2ULL) != 0 ||
-        nd_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)d0 * (uint64_t)sizeof(double))) != 0 ||
-        nd_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)d0 * (uint64_t)sizeof(double))) != 0 ||
-        nd_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)m_spatial * (uint64_t)sizeof(float))) != 0 ||
-        nd_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)d0 * (uint64_t)k_spec * (uint64_t)sizeof(float))) != 0 ||
-        nd_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)emap_numel * (uint64_t)sizeof(float)) * 2ULL) != 0 ||
-        nd_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)zf_words * (uint64_t)sizeof(uint64_t))) != 0 ||
-        nd_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)sc2d_cap)) != 0 ||
-        nd_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)max_3d_sp * (uint64_t)sizeof(ScarNdSpikeCand))) != 0 ||
-        nd_add_u64(&need_arena64, (uint64_t)sci2d_scratch) != 0) {
+    if (scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)total_numel * (uint64_t)sizeof(float))) != 0 ||
+        scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)d2_flat * (uint64_t)sizeof(double))) != 0 ||
+        scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)d1 * (uint64_t)sizeof(double))) != 0 ||
+        scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)d1)) != 0 ||
+        scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)d0 * (uint64_t)d0 * (uint64_t)sizeof(double)) * 2ULL) != 0 ||
+        scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)d0 * (uint64_t)sizeof(double))) != 0 ||
+        scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)d0 * (uint64_t)sizeof(double))) != 0 ||
+        scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)m_spatial * (uint64_t)sizeof(float))) != 0 ||
+        scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)d0 * (uint64_t)k_spec * (uint64_t)sizeof(float))) != 0 ||
+        scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)emap_numel * (uint64_t)sizeof(float)) * 2ULL) != 0 ||
+        scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)zf_words * (uint64_t)sizeof(uint64_t))) != 0 ||
+        scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)sc2d_cap)) != 0 ||
+        scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)max_3d_sp * (uint64_t)sizeof(ScarNdSpikeCand))) != 0 ||
+        scar_checked_add_u64(&need_arena64, (uint64_t)sci2d_scratch) != 0) {
         return 0u;
     }
 #if SIZE_MAX < UINT64_MAX
@@ -401,7 +395,7 @@ size_t scar_nd_encode_to_buf(
         for (uint32_t i = 0u; i < d0; ++i) {
             for (uint32_t k = 0u; k < k_spec; ++k) {
                 float uv = (float)u_svd[(size_t)i * (size_t)d0 + k];
-                u_spec[(size_t)i * (size_t)k_spec + k] = isfinite(uv) ? uv : 0.0f;
+                u_spec[(size_t)i * (size_t)k_spec + k] = scar_isfinite_f32(uv) ? uv : 0.0f;
             }
         }
     } else {
@@ -449,20 +443,20 @@ size_t scar_nd_encode_to_buf(
                 int orig_is_finite = ((orig_bits & 0x7F800000u) != 0x7F800000u);
                 float ov = orig_is_finite ? orig_sl[m] : 0.0f;
                 uint32_t rec_bits = scar_f32_to_bits(rec_v);
-                double d_err = (orig_is_finite && isfinite(rec_v))
+                double d_err = (orig_is_finite && scar_isfinite_f32(rec_v))
                                    ? fabs((double)ov - (double)rec_v)
                                    : (double)INFINITY;
                 int emit = 0;
                 if (use_exact) {
                     if (orig_bits != rec_bits) emit = 1;
                 } else if (use_abs_tol) {
-                    if (!orig_is_finite || !isfinite(rec_v) ||
+                    if (!orig_is_finite || !scar_isfinite_f32(rec_v) ||
                         (orig_bits == SCAR_IEEE_F32_NEG_ZERO_BITS && rec_bits != SCAR_IEEE_F32_NEG_ZERO_BITS) ||
                         d_err > cfg.spatial_cfg.abs_tolerance) {
                         emit = 1;
                     }
                 } else if (use_rel_tol) {
-                    if (!orig_is_finite || !isfinite(rec_v) ||
+                    if (!orig_is_finite || !scar_isfinite_f32(rec_v) ||
                         (orig_bits == SCAR_IEEE_F32_NEG_ZERO_BITS && rec_bits != SCAR_IEEE_F32_NEG_ZERO_BITS)) {
                         emit = 1;
                     } else {
@@ -592,7 +586,7 @@ int scar_nd_bind_view(
     if (verify_crc && scar_crc32_compute(base + 64u, byte_len - 64u, 0u) != hdr.payload_crc32) return -1;
 
     uint64_t shape_bytes = (uint64_t)hdr.ndim * 8ULL;
-    if ((hdr.shape_offset & 63u) != 0u || hdr.shape_offset > byte_len || shape_bytes > byte_len - hdr.shape_offset) return -1;
+    if ((hdr.shape_offset & 63u) != 0u || !scar_range_in_bounds_u64((uint64_t)hdr.shape_offset, shape_bytes, (uint64_t)byte_len)) return -1;
     memcpy(out_view->shape, base + hdr.shape_offset, (size_t)shape_bytes);
 
     uint32_t d0 = 0u, d1 = 0u, d2_flat = 0u, m_sp = 0u, total = 0u;
@@ -633,12 +627,12 @@ int scar_nd_bind_view(
     if (((hdr.flags & SCAR_ND_FLAG_HAS_SPIKES3D) != 0u) != (hdr.num_3d_spikes > 0u)) return -1;
 
     uint64_t uspec_bytes = (uint64_t)d0 * (uint64_t)hdr.k_spec * 4ULL;
-    if ((hdr.u_spec_offset & 63u) != 0u || hdr.u_spec_offset > byte_len || uspec_bytes > byte_len - hdr.u_spec_offset) return -1;
+    if ((hdr.u_spec_offset & 63u) != 0u || !scar_range_in_bounds_u64((uint64_t)hdr.u_spec_offset, uspec_bytes, (uint64_t)byte_len)) return -1;
     spans[n_spans++] = (ScarSpan64){(uint64_t)hdr.u_spec_offset, (uint64_t)hdr.u_spec_offset + uspec_bytes};
 
     if ((hdr.flags & SCAR_ND_FLAG_ZERO_FIBER) != 0u) {
         uint64_t zf_bytes = (((uint64_t)m_sp + 63ULL) >> 6) * 8ULL;
-        if ((hdr.zfiber_offset & 63u) != 0u || hdr.zfiber_offset > byte_len || zf_bytes > byte_len - hdr.zfiber_offset) return -1;
+        if ((hdr.zfiber_offset & 63u) != 0u || !scar_range_in_bounds_u64((uint64_t)hdr.zfiber_offset, zf_bytes, (uint64_t)byte_len)) return -1;
         spans[n_spans++] = (ScarSpan64){(uint64_t)hdr.zfiber_offset, (uint64_t)hdr.zfiber_offset + zf_bytes};
     } else if (hdr.zfiber_offset != 0u) {
         return -1;
@@ -646,14 +640,14 @@ int scar_nd_bind_view(
 
     if (hdr.num_3d_spikes > 0u) {
         uint64_t sp_bytes = (uint64_t)hdr.num_3d_spikes * sizeof(ScarND3DSpike);
-        if ((hdr.spikes3d_offset & 63u) != 0u || hdr.spikes3d_offset > byte_len || sp_bytes > byte_len - hdr.spikes3d_offset) return -1;
+        if ((hdr.spikes3d_offset & 63u) != 0u || !scar_range_in_bounds_u64((uint64_t)hdr.spikes3d_offset, sp_bytes, (uint64_t)byte_len)) return -1;
         spans[n_spans++] = (ScarSpan64){(uint64_t)hdr.spikes3d_offset, (uint64_t)hdr.spikes3d_offset + sp_bytes};
     } else if (hdr.spikes3d_offset != 0u) {
         return -1;
     }
 
     if ((hdr.sc2d_offset & 63u) != 0u || hdr.sc2d_len < 128u ||
-        hdr.sc2d_offset > byte_len || (uint64_t)hdr.sc2d_len > byte_len - hdr.sc2d_offset) return -1;
+        !scar_range_in_bounds_u64((uint64_t)hdr.sc2d_offset, (uint64_t)hdr.sc2d_len, (uint64_t)byte_len)) return -1;
     spans[n_spans++] = (ScarSpan64){(uint64_t)hdr.sc2d_offset, (uint64_t)hdr.sc2d_offset + (uint64_t)hdr.sc2d_len};
 
     /* Law 1: Verify span disjointness BEFORE reading payload contents */
@@ -661,7 +655,7 @@ int scar_nd_bind_view(
 
     out_view->u_spec = base + hdr.u_spec_offset;
     for (uint32_t i = 0u; i < d0 * hdr.k_spec; ++i) {
-        if (!isfinite(scar_ld_f32(out_view->u_spec + (size_t)i * 4u))) return -1;
+        if (!scar_isfinite_f32(scar_ld_f32(out_view->u_spec + (size_t)i * 4u))) return -1;
     }
     if ((hdr.flags & SCAR_ND_FLAG_ZERO_FIBER) != 0u) {
         out_view->zero_fiber_u64 = base + hdr.zfiber_offset;
@@ -1061,7 +1055,7 @@ static inline void scar_u64_bits_to_elem_le(uint64_t u, ScarZarrDtype dt, uint8_
 
 /* M3/BUG-06 fix: clamp EVERY integer/bool dtype to its exact domain [min_dt, max_dt] */
 static inline uint64_t scar_f64_to_u64_modular_pred(double x, ScarZarrDtype dt) {
-    if (!isfinite(x)) return 0ULL;
+    if (!scar_isfinite_f64(x)) return 0ULL;
     double r = nearbyint(x);
     switch (dt) {
         case SCAR_ZARR_DTYPE_BOOL: return (r >= 0.5) ? 1ULL : 0ULL;
@@ -1150,16 +1144,16 @@ size_t scar_zarr3_nd_max_encoded_bytes(const ScarStrideView* src_view, const Sca
     if (raw_bytes64 > UINT64_MAX - 128ULL || core_cap64 > UINT64_MAX - 64ULL) return 0u;
     uint64_t patch_cap64 = SCAR_ALIGN64_U64(raw_bytes64 + 64ULL);
     uint64_t raw_cap64 = 0ULL;
-    if (nd_add_u64(&raw_cap64, hdr_shape64) != 0 ||
-        nd_add_u64(&raw_cap64, SCAR_ALIGN64_U64(raw_bytes64)) != 0 ||
-        nd_add_u64(&raw_cap64, 64ULL) != 0) {
+    if (scar_checked_add_u64(&raw_cap64, hdr_shape64) != 0 ||
+        scar_checked_add_u64(&raw_cap64, SCAR_ALIGN64_U64(raw_bytes64)) != 0 ||
+        scar_checked_add_u64(&raw_cap64, 64ULL) != 0) {
         return 0u;
     }
     uint64_t total64 = 0ULL;
-    if (nd_add_u64(&total64, hdr_shape64) != 0 ||
-        nd_add_u64(&total64, SCAR_ALIGN64_U64(core_cap64)) != 0 ||
-        nd_add_u64(&total64, patch_cap64) != 0 ||
-        nd_add_u64(&total64, 256ULL) != 0) {
+    if (scar_checked_add_u64(&total64, hdr_shape64) != 0 ||
+        scar_checked_add_u64(&total64, SCAR_ALIGN64_U64(core_cap64)) != 0 ||
+        scar_checked_add_u64(&total64, patch_cap64) != 0 ||
+        scar_checked_add_u64(&total64, 256ULL) != 0) {
         return 0u;
     }
     uint64_t res64 = (total64 > raw_cap64) ? total64 : raw_cap64;
@@ -1171,7 +1165,7 @@ size_t scar_zarr3_nd_max_encoded_bytes(const ScarStrideView* src_view, const Sca
 
 static inline double scar_ldexp_f32_to_f64_finite_safe(float f, int exp2_val) {
     double d = ldexp((double)f, exp2_val);
-    if (isfinite(f) && isinf(d)) {
+    if (scar_isfinite_f32(f) && !scar_isfinite_f64(d) && !scar_isnan_f64(d)) {
         d = (d < 0.0) ? -DBL_MAX : DBL_MAX;
     }
     return d;
@@ -1273,9 +1267,9 @@ size_t scar_zarr3_nd_encode_strided(
 
     /* H4/BUG-03/CH-9 fix: checked 64-bit arena sizing for f_count ScarZarrPatchEntryU64 */
     uint64_t need_arena64 = 131072ULL;
-    if (nd_add_u64(&need_arena64, SCAR_ALIGN64_U64(f_count64 * (uint64_t)sizeof(float)) * 2ULL) != 0 ||
-        nd_add_u64(&need_arena64, SCAR_ALIGN64_U64(f_count64 * (uint64_t)sizeof(double))) != 0 ||
-        nd_add_u64(&need_arena64, SCAR_ALIGN64_U64(f_count64 * (uint64_t)sizeof(ScarZarrPatchEntryU64))) != 0) {
+    if (scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64(f_count64 * (uint64_t)sizeof(float)) * 2ULL) != 0 ||
+        scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64(f_count64 * (uint64_t)sizeof(double))) != 0 ||
+        scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64(f_count64 * (uint64_t)sizeof(ScarZarrPatchEntryU64))) != 0) {
         return 0u;
     }
 #if SIZE_MAX < UINT64_MAX
@@ -1335,12 +1329,12 @@ size_t scar_zarr3_nd_encode_strided(
             memcpy(&re, elem, 8u); memcpy(&im, elem + 8u, 8u);
             f64_buf[2u * i + 0u] = re;
             f64_buf[2u * i + 1u] = im;
-            if (isfinite(re)) {
+            if (scar_isfinite_f64(re)) {
                 double are = fabs(re);
                 if (are > amax_d) amax_d = are;
                 if (are > 0.0 && (!has_nz_d || are < amin_nz_d)) { amin_nz_d = are; has_nz_d = 1; }
             }
-            if (isfinite(im)) {
+            if (scar_isfinite_f64(im)) {
                 double aim = fabs(im);
                 if (aim > amax_d) amax_d = aim;
                 if (aim > 0.0 && (!has_nz_d || aim < amin_nz_d)) { amin_nz_d = aim; has_nz_d = 1; }
@@ -1357,7 +1351,7 @@ size_t scar_zarr3_nd_encode_strided(
             }
             double v = scar_elem_le_to_f64(elem, src_view->dtype);
             f64_buf[i] = v;
-            if (isfinite(v)) {
+            if (scar_isfinite_f64(v)) {
                 double av = fabs(v);
                 if (av > amax_d) amax_d = av;
                 if (av > 0.0 && (!has_nz_d || av < amin_nz_d)) { amin_nz_d = av; has_nz_d = 1; }
@@ -1369,7 +1363,7 @@ size_t scar_zarr3_nd_encode_strided(
     int32_t exp2_d = 0;
     int wide_f64_span = 0;
     uint32_t zflags = SCAR_ZND_FLAG_AUTH_V64 | (src_view->big_endian ? SCAR_ZND_FLAG_BIG_ENDIAN : 0u);
-    if ((is_f64_family || is_int) && amax_d > 0.0 && isfinite(amax_d)) {
+    if ((is_f64_family || is_int) && amax_d > 0.0 && scar_isfinite_f64(amax_d)) {
         int e_max = 0, e_min = 0, e_tmp = 0;
         (void)frexp(amax_d, &e_max);
         if (has_nz_d) {
@@ -1390,7 +1384,7 @@ size_t scar_zarr3_nd_encode_strided(
         zflags |= SCAR_ZND_FLAG_F64_EXP2E;
         for (size_t i = 0u; i < f_count; ++i) {
             double v = f64_buf[i];
-            if (!isfinite(v)) {
+            if (!scar_isfinite_f64(v)) {
                 f32_buf[i] = (float)v;
             } else {
                 double sv = ldexp(v, -exp2_d);
@@ -1404,7 +1398,7 @@ size_t scar_zarr3_nd_encode_strided(
     ScarSci2DConfig core_cfg = cfg;
     if (core_cfg.abs_tolerance > 0.0 && (zflags & SCAR_ZND_FLAG_F64_EXP2E) != 0u) {
         double scaled_tol = ldexp(core_cfg.abs_tolerance, -exp2_d);
-        if (!isfinite(scaled_tol) || scaled_tol > (double)FLT_MAX) {
+        if (!scar_isfinite_f64(scaled_tol) || scaled_tol > (double)FLT_MAX) {
             core_cfg.abs_tolerance = 0.0;
         } else {
             core_cfg.abs_tolerance = (scaled_tol > 0.0) ? scaled_tol : DBL_MIN;
@@ -1577,7 +1571,7 @@ size_t scar_zarr3_nd_encode_strided(
                     if (orig_d == 0.0) {
                         int orig_neg = ((orig_u64 >> 63) != 0ULL);
                         int pred_neg = ((pred_u64 >> 63) != 0ULL);
-                        if (!isfinite(pred_d)) {
+                        if (!scar_isfinite_f64(pred_d)) {
                             need_patch = 1;
                         } else if (orig_neg) {
                             if (pred_u64 != 0x8000000000000000ULL) need_patch = 1;
@@ -1590,7 +1584,7 @@ size_t scar_zarr3_nd_encode_strided(
                             }
                         }
                     } else if (f64_bounded_or_wide) {
-                        if (fabsf(f32_buf[fi]) < 1e-30f || f32_rec[fi] == 0.0f || !isfinite(pred_d)) {
+                        if (fabsf(f32_buf[fi]) < 1e-30f || f32_rec[fi] == 0.0f || !scar_isfinite_f64(pred_d)) {
                             need_patch = 1;
                         } else if (wide_f64_span && fabsf(f32_buf[fi]) < 1.0f && fabs(orig_d - pred_d) > 0.25 * fabs(orig_d)) {
                             need_patch = 1;
@@ -1600,7 +1594,7 @@ size_t scar_zarr3_nd_encode_strided(
                                    fabs(orig_d - pred_d) > (double)cfg.max_rel_err * fmax(fabs(orig_d), kDblTrueMin)) {
                             need_patch = 1;
                         }
-                    } else if (!isfinite(pred_d)) {
+                    } else if (!scar_isfinite_f64(pred_d)) {
                         need_patch = 1;
                     }
                 }
@@ -1688,11 +1682,11 @@ size_t scar_zarr3_nd_encode_strided(
     size_t raw_chunk_total = pay_off + SCAR_ALIGN64(raw_bytes);
 
     /* C3/BUG-04 fix: Check anti-bloat AND dst_cap BEFORE copying patches or zeroing gaps! */
-    if (patch_aligned > SIZE_MAX - patch_off) {
+    size_t total = 0u;
+    if (scar_checked_add_sz(patch_off, patch_aligned, &total) != 0) {
         encoded_len = scar_zarr3_write_raw_chunk(src_view, numel, dst, dst_cap);
         goto cleanup;
     }
-    size_t total = patch_off + patch_aligned;
     if (total >= raw_chunk_total) {
         encoded_len = scar_zarr3_write_raw_chunk(src_view, numel, dst, dst_cap);
         goto cleanup;

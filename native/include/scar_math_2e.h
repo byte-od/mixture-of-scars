@@ -68,7 +68,13 @@ SCAR_HD float scar_bits_to_f32(uint32_t u) {
 #define SCAR_M2E_SINF(x)     sinf(x)
 #define SCAR_M2E_POWF(a, b)  powf((a), (b))
 #define SCAR_M2E_FLOORF(x)   floorf(x)
+#ifdef __CUDA_ARCH__
+#define SCAR_M2E_POPCNT64(x) ((uint64_t)__popcll((unsigned long long)(x)))
+#else
+#define SCAR_M2E_POPCNT64(x) ((uint64_t)__builtin_popcountll((unsigned long long)(x)))
+#endif
 #include "scar_math_2e_core.inc"
+#undef SCAR_M2E_POPCNT64
 #undef SCAR_M2E_FLOORF
 #undef SCAR_M2E_POWF
 #undef SCAR_M2E_SINF
@@ -101,6 +107,7 @@ SCAR_HD float scar_bits_to_f32(uint32_t u) {
 #define SCAR_V1_NULLSPACE_TRACE_EPS_F64       1e-300
 #define SCAR_TSALLIS15_LO_F64                 (-2.0)
 #define SCAR_TSALLIS15_PSUM_EPS_F64           1e-24
+#define SCAR_TSALLIS15_TIE_TOL_F64            1e-7
 #define SCAR_TSALLIS15_LOSS_CAP_F64           1.0e34
 #define SCAR_BIORTH_LAMBDA_DEFAULT_F64        1e-3
 #define SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F64      1e-12
@@ -162,6 +169,10 @@ SCAR_HD int scar_isfinite_f64(double x) {
     return (scar_f64_to_bits(x) & 0x7FF0000000000000ULL) != 0x7FF0000000000000ULL;
 }
 
+SCAR_HD int scar_isnan_f64(double x) {
+    return (scar_f64_to_bits(x) & 0x7FFFFFFFFFFFFFFFULL) > 0x7FF0000000000000ULL;
+}
+
 SCAR_HD int scar_f64_exponent(double x) {
     uint64_t bits = scar_f64_to_bits(x) & 0x7FFFFFFFFFFFFFFFULL;
     if (bits == 0ULL || bits >= 0x7FF0000000000000ULL) return 0;
@@ -203,6 +214,16 @@ SCAR_HD double scar_cap_inv_norm_f64(double norm_sq, double cap_sq) {
     if (!scar_isfinite_f64(norm_sq) || !(norm_sq > cap_sq)) return 1.0;
     double inv = 1.0 / sqrt(norm_sq);
     return scar_isfinite_f64(inv) ? inv : 1.0;
+}
+
+#ifndef SCAR_EXP2_SAFE_CLAMP
+#define SCAR_EXP2_SAFE_CLAMP 300
+#endif
+
+SCAR_HD double scar_pow2_clamped_f64(int e) {
+    int ec = (e > SCAR_EXP2_SAFE_CLAMP) ? SCAR_EXP2_SAFE_CLAMP
+           : ((e < -SCAR_EXP2_SAFE_CLAMP) ? -SCAR_EXP2_SAFE_CLAMP : e);
+    return scar_pow2_exact_f64(ec);
 }
 
 SCAR_HD double scar_sat_scale_from_n2_f64(double n2) {
@@ -401,8 +422,7 @@ SCAR_HD float scar_unit_row_2e_f32(const float* x, float* out_u, int d, float ep
         float xs = (scar_sanitize_f32(x[i]) * s1) * s2;
         out_u[i] = xs * inv_nrm;
     }
-    int ec_nrm = (e_exp > 300) ? 300 : ((e_exp < -300) ? -300 : e_exp);
-    return scar_clamp_f64_to_f32((double)nrm_s * scar_pow2_exact_f64(ec_nrm));
+    return scar_clamp_f64_to_f32((double)nrm_s * scar_pow2_clamped_f64(e_exp));
 }
 
 /* Exact pullback of unit_row_2e: du_dx = ((dy - <dy, u> u) / nrm_s) * 2^{e_g - e_x} */
@@ -444,9 +464,7 @@ SCAR_HD void scar_unit_row_bwd_2e_f32(
     float nrm_s = (float)sqrt(sum_sq);
     if (nrm_s < eps) nrm_s = eps;
     double inv_nrm = 1.0 / (double)nrm_s;
-    int e_tot = e_g - e_x;
-    int ec = (e_tot > 300) ? 300 : ((e_tot < -300) ? -300 : e_tot);
-    double scale_tot = scar_pow2_exact_f64(ec);
+    double scale_tot = scar_pow2_clamped_f64(e_g - e_x);
     for (int i = 0; i < d; ++i) {
         float gs = (scar_sanitize_f32(dy[i]) * gs1) * gs2;
         float ui = scar_sanitize_f32(u_out[i]);
@@ -460,15 +478,11 @@ SCAR_HD void scar_unit_row_bwd_2e_f32(
  * ============================================================================ */
 
 SCAR_HD uint64_t scar_splitmix64(uint64_t x) {
-    x += 0x9E3779B97F4A7C15ULL;
-    x = (x ^ (x >> 30)) * 0xBF58476D1CE4E5B9ULL;
-    x = (x ^ (x >> 27)) * 0x94D049BB133111EBULL;
-    return x ^ (x >> 31);
+    return scar_core_splitmix64(x);
 }
 
 SCAR_HD float scar_rademacher_sign(uint64_t seed, int idx) {
-    uint64_t h = scar_splitmix64(seed ^ ((uint64_t)(uint32_t)idx * 0xD1B54A32D192ED03ULL));
-    return (h & 1ULL) ? -1.0f : 1.0f;
+    return scar_core_rademacher_sign(seed, (uint32_t)idx);
 }
 
 /* Deterministic 8D Kronecker Quasi-Monte-Carlo irrational dither in (-0.5, +0.5)

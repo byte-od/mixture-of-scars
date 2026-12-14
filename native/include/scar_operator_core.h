@@ -115,7 +115,7 @@ SCAR_HD void scar_equilibrate_amax_2e_f16(
     (void)inv_s2;
 
     if (is_zero) {
-        if (out_m_f16)  *out_m_f16  = 0x3C00u; /* +1.0f */
+        if (out_m_f16)  *out_m_f16  = SCAR_FP16_ONE_BITS; /* +1.0f */
         if (out_exp2)   *out_exp2   = 0;
         if (out_fwd_s1) *out_fwd_s1 = 1.0f;
         if (out_fwd_s2) *out_fwd_s2 = 1.0f;
@@ -126,21 +126,21 @@ SCAR_HD void scar_equilibrate_amax_2e_f16(
     float m = (scar_core_abs_f32(scar_sanitize_f32(amax)) * s1) * s2;
     if (!(m > 0.0f)) m = 1.0f;
     uint16_t m_f16 = scar_f32_to_f16_bits(m);
-    if (m_f16 == 0x4000u && e_exp < 127) {
+    if (m_f16 == SCAR_FP16_TWO_BITS && e_exp < 127) {
         /* Normalize RNE carry 2.0f -> (1.0f, e_exp + 1) while keeping FP32 (m_q * inv_s1) * inv_s2 finite */
-        m_f16 = 0x3C00u;
+        m_f16 = SCAR_FP16_ONE_BITS;
         ++e_exp;
         int neg_e = -e_exp;
         int e1 = neg_e / 2;
         int e2 = neg_e - e1;
         s1 = scar_pow2_exact_f32(e1);
         s2 = scar_pow2_exact_f32(e2);
-    } else if (m_f16 >= 0x4000u) {
+    } else if (m_f16 >= SCAR_FP16_TWO_BITS) {
         /* Monotonic finite FP32 ceiling at e_exp == 127: 1.9990234375f * 2^127 <= FLT_MAX (R2-MATH-01) */
-        m_f16 = 0x3FFFu;
+        m_f16 = SCAR_FP16_MAX_LT2_BITS;
     }
     if ((m_f16 & 0x8000u) != 0u || (m_f16 & 0x7C00u) == 0x7C00u || (m_f16 & 0x7FFFu) == 0u) {
-        m_f16 = 0x3C00u;
+        m_f16 = SCAR_FP16_ONE_BITS;
     }
     float m_q = scar_f16_bits_to_f32(m_f16);
     if (out_m_f16)  *out_m_f16  = m_f16;
@@ -185,7 +185,7 @@ SCAR_HD void scar_equilibrate_amax_2e_f64_f16(
     uint64_t u = scar_f64_to_bits(amax_d);
     uint64_t mag = u & 0x7FFFFFFFFFFFFFFFULL;
     if (mag == 0ULL || mag >= 0x7FF0000000000000ULL) {
-        if (out_m_f16) *out_m_f16 = 0x3C00u; /* +1.0f */
+        if (out_m_f16) *out_m_f16 = SCAR_FP16_ONE_BITS; /* +1.0f */
         if (out_exp2)  *out_exp2  = 0;
         if (out_m_q)   *out_m_q   = 1.0f;
         return;
@@ -209,14 +209,14 @@ SCAR_HD void scar_equilibrate_amax_2e_f64_f16(
         }
     }
     uint16_t m_f16 = scar_f32_to_f16_bits((float)m_d);
-    if (m_f16 == 0x4000u && e_exp < 130) {
-        m_f16 = 0x3C00u;
+    if (m_f16 == SCAR_FP16_TWO_BITS && e_exp < 130) {
+        m_f16 = SCAR_FP16_ONE_BITS;
         ++e_exp;
-    } else if (m_f16 >= 0x4000u) {
-        m_f16 = 0x3FFFu; /* Monotonic ceiling at e_exp == 130 (V701-ADV-03) */
+    } else if (m_f16 >= SCAR_FP16_TWO_BITS) {
+        m_f16 = SCAR_FP16_MAX_LT2_BITS; /* Monotonic ceiling at e_exp == 130 (V701-ADV-03) */
     }
     if ((m_f16 & 0x8000u) != 0u || (m_f16 & 0x7C00u) == 0x7C00u || (m_f16 & 0x7FFFu) == 0u) {
-        m_f16 = 0x3C00u;
+        m_f16 = SCAR_FP16_ONE_BITS;
     }
     float m_q = scar_f16_bits_to_f32(m_f16);
     if (out_m_f16) *out_m_f16 = m_f16;
@@ -839,6 +839,44 @@ int scar_ghost_arena_verify_header(
     uint32_t min_d_cap,
     ScarGhostArenaHeader* out_hdr
 );
+
+/* Single-source PointScarFlow 3D OT anchor + 21-chunk E8 Euler integration step (CPU & Lean C99) */
+static inline void scar_point3d_ot_e8_step_f32(
+    float* pt,
+    const float* vf64,
+    const float* p_dirs3,
+    const float* w_cap,
+    const float* target_centroid,
+    float dt
+) {
+    float ptx = scar_sanitize_f32(pt[0]);
+    float pty = scar_sanitize_f32(pt[1]);
+    float ptz = scar_sanitize_f32(pt[2]);
+    int near_m = 0;
+    float best_dot = -FLT_MAX;
+    for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
+        float d3 = scar_sanitize_f32(ptx * p_dirs3[m * 3 + 0] + pty * p_dirs3[m * 3 + 1] + ptz * p_dirs3[m * 3 + 2]);
+        float weighted = d3 + SCAR_P3D_ANCHOR_CAP_W * w_cap[m];
+        if (weighted > best_dot) {
+            best_dot = weighted;
+            near_m = m;
+        }
+    }
+    float vx_ot = SCAR_P3D_OT_ANCHOR_W * (p_dirs3[near_m * 3 + 0] - ptx) + SCAR_P3D_OT_CENTROID_W * (target_centroid[0] - ptx);
+    float vy_ot = SCAR_P3D_OT_ANCHOR_W * (p_dirs3[near_m * 3 + 1] - pty) + SCAR_P3D_OT_CENTROID_W * (target_centroid[1] - pty);
+    float vz_ot = SCAR_P3D_OT_ANCHOR_W * (p_dirs3[near_m * 3 + 2] - ptz) + SCAR_P3D_OT_CENTROID_W * (target_centroid[2] - ptz);
+
+    const float inv_chunks = 1.0f / (float)SCAR_P3D_E8_OUT_CHUNKS;
+    float vx_e8 = 0.0f, vy_e8 = 0.0f, vz_e8 = 0.0f;
+    for (uint32_t j = 0u; j < SCAR_P3D_E8_OUT_CHUNKS; ++j) {
+        vx_e8 += inv_chunks * scar_sanitize_f32(vf64[j * 3u + 0u]);
+        vy_e8 += inv_chunks * scar_sanitize_f32(vf64[j * 3u + 1u]);
+        vz_e8 += inv_chunks * scar_sanitize_f32(vf64[j * 3u + 2u]);
+    }
+    pt[0] = scar_sanitize_f32(ptx + dt * scar_sanitize_f32(SCAR_P3D_VEL_OT_W * vx_ot + SCAR_P3D_VEL_E8_W * scar_sanitize_f32(vx_e8)));
+    pt[1] = scar_sanitize_f32(pty + dt * scar_sanitize_f32(SCAR_P3D_VEL_OT_W * vy_ot + SCAR_P3D_VEL_E8_W * scar_sanitize_f32(vy_e8)));
+    pt[2] = scar_sanitize_f32(ptz + dt * scar_sanitize_f32(SCAR_P3D_VEL_OT_W * vz_ot + SCAR_P3D_VEL_E8_W * scar_sanitize_f32(vz_e8)));
+}
 
 #ifdef __cplusplus
 }

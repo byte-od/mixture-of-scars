@@ -20,6 +20,7 @@
  *   SCAR_M2E_SINF(x)     : single-precision sine (sinf in C/CUDA, sin in MSL)
  *   SCAR_M2E_POWF(a, b)  : single-precision power (powf in C/CUDA, pow in MSL)
  *   SCAR_M2E_FLOORF(x)   : single-precision floor (floorf in C/CUDA, floor in MSL)
+ *   SCAR_M2E_POPCNT64(x) : 64-bit population count (__builtin_popcountll / __popcll / popcount)
  */
 
 /* Canonical single-source IEEE-754, Sci2D, Frontend, SCache, Cayley, MoS & Point3D constants
@@ -32,6 +33,11 @@
 #endif
 #ifndef SCAR_FP16_MAX_F32
 #define SCAR_FP16_MAX_F32                     65504.0f
+#endif
+#ifndef SCAR_FP16_ONE_BITS
+#define SCAR_FP16_ONE_BITS                    0x3C00u
+#define SCAR_FP16_MAX_LT2_BITS                0x3FFFu
+#define SCAR_FP16_TWO_BITS                    0x4000u
 #endif
 #ifndef SCAR_SCI2D_CODEC_D4_VQ4
 #define SCAR_SCI2D_CODEC_D4_VQ4               0u
@@ -155,7 +161,11 @@
 #define SCAR_TRICOMPASS_BUS_MIX_F32           0.20f
 #define SCAR_CTRL_PROMPT_START_U8             0x02u
 #define SCAR_CTRL_PROMPT_END_U8               0x03u
+#define SCAR_STATE_UNIT_N2_MIN_F32            0.25f
 #define SCAR_STATE_UNIT_N2_MAX_F32            4.0f
+#define SCAR_STATE_UNIT_AMAX_LO_F32           1e-4f
+#define SCAR_STATE_UNIT_AMAX_HI_F32           2.0f
+#define SCAR_STATE_UNIT_N2_FALLBACK_EPS_F32   1e-24f
 #define SCAR_SAT_FP32_AMAX_FALLBACK_F32       1.0e15f
 #define SCAR_PROPER_TIME_CLAMP_F32            1.0e6f
 #define SCAR_PROPER_TIME_BASE_F32             1000.0f
@@ -210,6 +220,7 @@
 #define SCAR_P3D_FREQ_SILVER                  2.41421356f
 #define SCAR_P3D_FREQ_PI                      3.14159265f
 #define SCAR_P3D_PT_TRIG_CLAMP                1.0e6f
+#define SCAR_P3D_ANCHOR_CAP_W                 0.5f
 #define SCAR_P3D_OT_ANCHOR_W                  0.65f
 #define SCAR_P3D_OT_CENTROID_W                0.35f
 #define SCAR_P3D_VEL_OT_W                     0.75f
@@ -565,12 +576,42 @@ SCAR_M2E_FN void scar_core_encode_tau4(float tau_val, SCAR_M2E_THR_PTR(float) ou
     out4[3] = SCAR_M2E_SINF(pi * phi * t);
 }
 
-SCAR_M2E_FN float scar_core_rademacher0_sign(SCAR_M2E_U32 col_idx) {
-    SCAR_M2E_U64 x = ((SCAR_M2E_U64)col_idx * (SCAR_M2E_U64)0xD1B54A32D192ED03ULL) + (SCAR_M2E_U64)0x9E3779B97F4A7C15ULL;
+SCAR_M2E_FN int scar_core_popcnt_dir_slot_u64(
+    SCAR_M2E_U64 dir_word,
+    SCAR_M2E_U32 prefix_val,
+    SCAR_M2E_U32 bit,
+    SCAR_M2E_U32 active_cnt,
+    SCAR_M2E_THR_PTR(SCAR_M2E_U64) out_slot
+) {
+    if (bit >= (SCAR_M2E_U32)64u) return 0;
+    if (((dir_word >> bit) & (SCAR_M2E_U64)1ULL) == (SCAR_M2E_U64)0ULL) return 0;
+    SCAR_M2E_U64 below = (bit == (SCAR_M2E_U32)0u)
+        ? (SCAR_M2E_U64)0ULL
+        : (((SCAR_M2E_U64)1ULL << bit) - (SCAR_M2E_U64)1ULL);
+    SCAR_M2E_U64 slot = (SCAR_M2E_U64)prefix_val + SCAR_M2E_POPCNT64(dir_word & below);
+    if (slot >= (SCAR_M2E_U64)active_cnt) return 0;
+    *out_slot = slot;
+    return 1;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_model_qkv_rows(SCAR_M2E_U32 dk, SCAR_M2E_U32 db, SCAR_M2E_U32 ng) {
+    return ((SCAR_M2E_U32)2u * dk + db + ng + (SCAR_M2E_U32)63u) & ~(SCAR_M2E_U32)63u;
+}
+
+SCAR_M2E_FN SCAR_M2E_U64 scar_core_splitmix64(SCAR_M2E_U64 x) {
+    x += (SCAR_M2E_U64)0x9E3779B97F4A7C15ULL;
     x = (x ^ (x >> 30)) * (SCAR_M2E_U64)0xBF58476D1CE4E5B9ULL;
     x = (x ^ (x >> 27)) * (SCAR_M2E_U64)0x94D049BB133111EBULL;
-    x = x ^ (x >> 31);
-    return ((x & (SCAR_M2E_U64)1ULL) != (SCAR_M2E_U64)0ULL) ? -1.0f : 1.0f;
+    return x ^ (x >> 31);
+}
+
+SCAR_M2E_FN float scar_core_rademacher_sign(SCAR_M2E_U64 seed, SCAR_M2E_U32 idx) {
+    SCAR_M2E_U64 h = scar_core_splitmix64(seed ^ ((SCAR_M2E_U64)idx * (SCAR_M2E_U64)0xD1B54A32D192ED03ULL));
+    return ((h & (SCAR_M2E_U64)1ULL) != (SCAR_M2E_U64)0ULL) ? -1.0f : 1.0f;
+}
+
+SCAR_M2E_FN float scar_core_rademacher0_sign(SCAR_M2E_U32 col_idx) {
+    return scar_core_rademacher_sign((SCAR_M2E_U64)0ULL, col_idx);
 }
 
 /* Safe 2x2 BlockCayley determinant inverse: returns 1.0f fallback on singular/non-finite det (never 1e12f!) */

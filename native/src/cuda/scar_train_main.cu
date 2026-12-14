@@ -652,6 +652,32 @@ int main(int argc, char** argv) {
         return (ag_rc == 0) ? 0 : 1;
     }
 
+    ScarMmapView stel_mmap;
+    memset(&stel_mmap, 0, sizeof(stel_mmap));
+    stel_mmap.fd = -1;
+    int has_stel = 0;
+    ScarTitanCudaEngine* eng = nullptr;
+    ScarBusStateO1 bus_state;
+    memset(&bus_state, 0, sizeof(bus_state));
+    int has_bus_state = 0;
+    uint8_t* h_batch[2] = {nullptr, nullptr};
+    uint8_t* h_ooc[2]   = {nullptr, nullptr};
+
+    auto cleanup_and_fail = [&]() -> int {
+        for (int k = 0; k < 2; ++k) {
+            if (h_batch[k]) cudaFreeHost(h_batch[k]);
+            if (h_ooc[k])   cudaFreeHost(h_ooc[k]);
+        }
+        if (has_bus_state) scar_titan_cuda_bus_state_free(&bus_state);
+        if (eng)           scar_titan_cuda_free(eng);
+        if (has_stel)      scar_mmap_close(&stel_mmap);
+        if (has_val_shard) scar_mmap_close(&val_mv);
+        scar_mmap_close(&shard_mmap);
+        if (auto_shard_path[0]) unlink(auto_shard_path);
+        free(synth_corpus);
+        return 1;
+    };
+
     ScarEngineConfig cfg;
     uint32_t resume_vb = 4u;
     uint32_t resume_rf = 0u;
@@ -663,156 +689,48 @@ int main(int argc, char** argv) {
             scar_sfield_v9_verify_layout_bytes_ex((const uint8_t*)resume_mv.base_ptr, resume_mv.byte_len, 1) != 0) {
             fprintf(stderr, "[scar_train] Failed to open or verify SCARFDv9 --resume crystal '%s'.\n", resume_arg);
             scar_mmap_close(&resume_mv);
-            if (has_val_shard) scar_mmap_close(&val_mv);
-            scar_mmap_close(&shard_mmap);
-            if (auto_shard_path[0]) unlink(auto_shard_path);
-            free(synth_corpus);
-            return 1;
+            return cleanup_and_fail();
         }
         ScarFieldHeaderV9 rh;
         memcpy(&rh, resume_mv.base_ptr, sizeof(rh));
-        if (memcmp(rh.magic, "SCARFDv9", 8) != 0 || rh.version != 9u ||
-            rh.d_world < 64u || (rh.d_world & 63u) != 0u ||
-            rh.d_form < 64u || (rh.d_form & 63u) != 0u ||
-            rh.num_cycles < 1u || rh.num_cycles > SCAR_MAX_MACRO_CYCLES ||
-            rh.num_mos_experts > SCAR_MAX_MOS_EXPERTS ||
-            rh.desc_offset < 64ULL || (rh.desc_offset & 7ULL) != 0ULL || rh.desc_offset > (uint64_t)resume_mv.byte_len ||
-            (uint64_t)rh.num_descriptors > ((uint64_t)resume_mv.byte_len - rh.desc_offset) / sizeof(ScarTensorDescV9)) {
-            fprintf(stderr, "[scar_train] Invalid SCARFDv9 header/descriptor bounds in --resume '%s'.\n", resume_arg);
-            scar_mmap_close(&resume_mv);
-            if (has_val_shard) scar_mmap_close(&val_mv);
-            scar_mmap_close(&shard_mmap);
-            if (auto_shard_path[0]) unlink(auto_shard_path);
-            free(synth_corpus);
-            return 1;
-        }
+        const uint8_t* rbase = (const uint8_t*)resume_mv.base_ptr;
         const ScarTensorDescV9* descs =
-            (const ScarTensorDescV9*)(const void*)((const uint8_t*)resume_mv.base_ptr + rh.desc_offset);
-        const ScarTensorDescV9* d_ff0 =
-            scar_sfield_v9_find_desc(descs, rh.num_descriptors, (uint16_t)SCAR_LID_FLOW_F_E8(0));
-        if (d_ff0 == nullptr || d_ff0->kind != SCAR_TKIND_E8_CODES ||
-            d_ff0->rows < 2u * rh.d_form || (d_ff0->rows % (2u * rh.d_form)) != 0u) {
-            fprintf(stderr, "[scar_train] Invalid or missing FLOW_F_E8(0) descriptor in --resume '%s'.\n", resume_arg);
+            (const ScarTensorDescV9*)(const void*)(rbase + rh.desc_offset);
+        if (scar_sfield_v9_extract_config_and_core_f32(
+                rbase, resume_mv.byte_len, &rh, descs, rh.num_descriptors, nullptr,
+                2u, SCAR_MAX_DIM_ALIGN64, SCAR_MAX_DIM_ALIGN64, &cfg, nullptr) != 0) {
+            fprintf(stderr, "[scar_train] Failed extracting canonical SCARFDv9 config from --resume '%s'.\n", resume_arg);
             scar_mmap_close(&resume_mv);
-            if (has_val_shard) scar_mmap_close(&val_mv);
-            scar_mmap_close(&shard_mmap);
-            if (auto_shard_path[0]) unlink(auto_shard_path);
-            free(synth_corpus);
-            return 1;
-        }
-        const uint32_t rh_base_rank = d_ff0->rows / (2u * rh.d_form);
-        const int      rh_is_lean   = ((rh.flags & SCAR_SFIELD_FLAG_LEAN_CORE) != 0u) ? 1 : 0;
-        const uint32_t rh_pt        = ((rh.flags & SCAR_SFIELD_FLAG_PROPER_TIME_SO2) != 0u) ? 1u : 0u;
-        const uint32_t rh_3d        = ((rh.flags & SCAR_SFIELD_FLAG_HAS_3D) != 0u) ? 1u : 0u;
-        uint32_t rh_num_mos  = rh.num_mos_experts;
-        uint32_t rh_mos_rank = 0u;
-        uint32_t rh_mos_topk = 0u;
-        if (scar_sfield_v9_reconcile_mos_presence(
-                descs, rh.num_descriptors, rh.num_cycles, rh.flags,
-                &rh_num_mos, &rh_mos_rank) != 0) {
-            fprintf(stderr, "[scar_train] Inconsistent HAS_MOS flag/descriptor in --resume '%s'.\n", resume_arg);
-            scar_mmap_close(&resume_mv);
-            if (has_val_shard) scar_mmap_close(&val_mv);
-            scar_mmap_close(&shard_mmap);
-            if (auto_shard_path[0]) unlink(auto_shard_path);
-            free(synth_corpus);
-            return 1;
-        }
-        rh.num_mos_experts = (uint16_t)rh_num_mos;
-        if (rh_num_mos > 0u) {
-            const ScarTensorDescV9* d_mu0 =
-                scar_sfield_v9_find_desc(descs, rh.num_descriptors, (uint16_t)SCAR_LID_FLOW_F_MOS_U(0));
-            if (d_mu0 == nullptr || d_mu0->kind != SCAR_TKIND_MOS_2BIT ||
-                d_mu0->rows < rh_num_mos || (d_mu0->rows % rh_num_mos) != 0u) {
-                fprintf(stderr, "[scar_train] Invalid or missing MoS descriptors in --resume '%s'.\n", resume_arg);
-                scar_mmap_close(&resume_mv);
-                if (has_val_shard) scar_mmap_close(&val_mv);
-                scar_mmap_close(&shard_mmap);
-                if (auto_shard_path[0]) unlink(auto_shard_path);
-                free(synth_corpus);
-                return 1;
-            }
-            rh_mos_rank = d_mu0->rows / rh_num_mos;
-            if (rh_mos_rank == 0u || rh_mos_rank > 65535u) {
-                fprintf(stderr, "[scar_train] Invalid MoS rank %u in --resume '%s'.\n", rh_mos_rank, resume_arg);
-                scar_mmap_close(&resume_mv);
-                if (has_val_shard) scar_mmap_close(&val_mv);
-                scar_mmap_close(&shard_mmap);
-                if (auto_shard_path[0]) unlink(auto_shard_path);
-                free(synth_corpus);
-                return 1;
-            }
-            /* Match scar_titan_cuda_load_internal default + MOS_KG(0) gamma_scar derivation 100% */
-            ScarEngineConfig def_cfg;
-            if (rh_is_lean) scar_lean_default_config(&def_cfg, rh.d_world);
-            else            scar_default_config(&def_cfg, rh.d_world);
-            rh_mos_topk = def_cfg.mos_top_k;
-            const ScarTensorDescV9* d_mkg0 =
-                scar_sfield_v9_find_desc(descs, rh.num_descriptors, (uint16_t)SCAR_LID_FLOW_F_MOS_KG(0));
-            if (d_mkg0 != nullptr && d_mkg0->kind == SCAR_TKIND_BUF_F32) {
-                rh_mos_topk = scar_sfield_v9_parse_mos_top_k(d_mkg0->gamma_scar, rh_mos_topk);
-            }
-            if (rh_mos_topk > SCAR_MOS_MAX_TOPK) rh_mos_topk = SCAR_MOS_MAX_TOPK;
-            if (rh_mos_topk > rh_num_mos) rh_mos_topk = rh_num_mos;
-            if (rh_mos_topk == 0u) {
-                fprintf(stderr, "[scar_train] Invalid MoS top-k 0 with E=%u in --resume '%s'.\n",
-                        rh_num_mos, resume_arg);
-                scar_mmap_close(&resume_mv);
-                if (has_val_shard) scar_mmap_close(&val_mv);
-                scar_mmap_close(&shard_mmap);
-                if (auto_shard_path[0]) unlink(auto_shard_path);
-                free(synth_corpus);
-                return 1;
-            }
+            return cleanup_and_fail();
         }
         scar_mmap_close(&resume_mv);
 
-        if ((has_d_ovr && d_model != rh.d_world) ||
-            (use_lean && !rh_is_lean) ||
-            (has_cycles_ovr && cycles_ovr != rh.num_cycles) ||
-            (has_brank_ovr && base_rank_ovr != rh_base_rank) ||
-            (has_srank_ovr && scar_rank_ovr != rh.scar_rank) ||
-            (has_mrank_ovr && mos_rank_ovr != rh_mos_rank) ||
-            (has_mos_exp_ovr && mos_exp_ovr != rh.num_mos_experts) ||
-            (has_mos_tk_ovr && mos_topk_ovr != rh_mos_topk) ||
-            (has_pt_ovr && proper_time_ovr != rh_pt) ||
-            (has_3d_ovr && enable_3d_ovr != rh_3d)) {
-            fprintf(stderr, "[scar_train] Explicit CLI architecture flag conflicts with --resume crystal '%s' (d_world=%u lean=%d cycles=%u rb=%u rs=%u rm=%u E=%u K=%u pt=%u 3d=%u).\n",
-                    resume_arg, rh.d_world, rh_is_lean, rh.num_cycles, rh_base_rank, rh.scar_rank,
-                    rh_mos_rank, rh.num_mos_experts, rh_mos_topk, rh_pt, rh_3d);
-            if (has_val_shard) scar_mmap_close(&val_mv);
-            scar_mmap_close(&shard_mmap);
-            if (auto_shard_path[0]) unlink(auto_shard_path);
-            free(synth_corpus);
-            return 1;
+        if ((has_d_ovr && d_model != cfg.d_world) ||
+            (use_lean && !cfg.lean_mode) ||
+            (has_cycles_ovr && cycles_ovr != cfg.num_cycles) ||
+            (has_brank_ovr && base_rank_ovr != cfg.base_rank) ||
+            (has_srank_ovr && scar_rank_ovr != cfg.scar_rank) ||
+            (has_mrank_ovr && mos_rank_ovr != cfg.mos_rank) ||
+            (has_mos_exp_ovr && mos_exp_ovr != cfg.num_mos_experts) ||
+            (has_mos_tk_ovr && mos_topk_ovr != cfg.mos_top_k) ||
+            (has_pt_ovr && proper_time_ovr != cfg.enable_proper_time_phase) ||
+            (has_3d_ovr && enable_3d_ovr != cfg.enable_point_3d)) {
+            fprintf(stderr, "[scar_train] Explicit CLI architecture flag conflicts with --resume crystal '%s' (d_world=%u lean=%u cycles=%u rb=%u rs=%u rm=%u E=%u K=%u pt=%u 3d=%u).\n",
+                    resume_arg, cfg.d_world, cfg.lean_mode, cfg.num_cycles, cfg.base_rank, cfg.scar_rank,
+                    cfg.mos_rank, cfg.num_mos_experts, cfg.mos_top_k, cfg.enable_proper_time_phase, cfg.enable_point_3d);
+            return cleanup_and_fail();
         }
-        d_model = rh.d_world;
-        if (rh_is_lean) {
-            scar_lean_default_config(&cfg, d_model);
+        d_model = cfg.d_world;
+        if (cfg.lean_mode) {
             if (!has_gear_ovr) gear_step = -1;
             resume_vb = has_vb_ovr ? vernier_ovr : 0u;
             resume_rf = 0u;
         } else {
-            scar_default_config(&cfg, d_model);
             resume_vb = has_vb_ovr ? vernier_ovr : 4u;
             resume_rf = (resume_vb == 8u) ? 16u : 0u;
         }
-        cfg.d_form                   = rh.d_form;
-        cfg.d_world                  = rh.d_world;
-        cfg.d_bus                    = rh.d_bus;
-        cfg.d_key                    = rh.d_key;
-        cfg.num_cycles               = rh.num_cycles;
-        cfg.num_subspaces            = rh.num_subspaces;
-        cfg.vocab_size               = rh.vocab_size;
-        cfg.base_rank                = rh_base_rank;
-        cfg.scar_rank                = rh.scar_rank;
-        cfg.mos_rank                 = rh_mos_rank;
-        cfg.num_mos_experts          = rh.num_mos_experts;
-        cfg.mos_top_k                = rh_mos_topk;
-        cfg.vernier_bits             = resume_vb;
-        cfg.fast_scar_rank           = resume_rf;
-        cfg.enable_proper_time_phase = rh_pt;
-        cfg.enable_point_3d          = rh_3d;
+        cfg.vernier_bits   = resume_vb;
+        cfg.fast_scar_rank = resume_rf;
     } else {
         if (use_lean) {
             scar_lean_default_config(&cfg, d_model);
@@ -827,31 +745,11 @@ int main(int argc, char** argv) {
         if (has_mrank_ovr)                        cfg.mos_rank              = mos_rank_ovr;
         if (has_mos_exp_ovr)                      cfg.num_mos_experts       = mos_exp_ovr;
         if (has_mos_tk_ovr)                       cfg.mos_top_k             = mos_topk_ovr;
-        if (has_vb_ovr)                           cfg.vernier_bits             = vernier_ovr;
+        if (has_vb_ovr)                           cfg.vernier_bits          = vernier_ovr;
         if (has_pt_ovr)                           cfg.enable_proper_time_phase = proper_time_ovr;
-        if (has_3d_ovr)                           cfg.enable_point_3d          = enable_3d_ovr;
+        if (has_3d_ovr)                           cfg.enable_point_3d       = enable_3d_ovr;
     }
 
-    const uint32_t stel_num_layers = cfg.lean_mode ? (1u + 2u * cfg.num_cycles) : (3u + 4u * cfg.num_cycles);
-    const uint32_t stel_num_mos    = cfg.num_mos_experts;
-    ScarMmapView stel_mmap;
-    memset(&stel_mmap, 0, sizeof(stel_mmap));
-    stel_mmap.fd = -1;
-    int has_stel = 0;
-    if (stel_arg != nullptr) {
-        if (scar_stel_create_file(stel_arg, 256u, stel_num_layers, stel_num_mos) != 0 ||
-            scar_mmap_open(stel_arg, 1, &stel_mmap) != 0) {
-            fprintf(stderr, "[scar_train] Failed to create/mmap .stel telemetry file: %s\n", stel_arg);
-            if (has_val_shard) scar_mmap_close(&val_mv);
-            scar_mmap_close(&shard_mmap);
-            if (auto_shard_path[0]) unlink(auto_shard_path);
-            free(synth_corpus);
-            return 1;
-        }
-        has_stel = 1;
-    }
-
-    ScarTitanCudaEngine* eng = nullptr;
     int eng_init_rc = (resume_arg != nullptr)
         ? scar_titan_cuda_load_plastic_v9(resume_arg, uscar_arg, resume_vb, resume_rf, &eng)
         : scar_titan_cuda_init_from_t0(&cfg, seed_ptr, seed_len, uscar_arg, &eng);
@@ -859,64 +757,60 @@ int main(int argc, char** argv) {
         fprintf(stderr, "[scar_train] %s failed (rc=%d).\n",
                 resume_arg ? "scar_titan_cuda_load_plastic_v9" : "scar_titan_cuda_init_from_t0",
                 eng_init_rc);
-        if (has_stel) scar_mmap_close(&stel_mmap);
-        if (has_val_shard) scar_mmap_close(&val_mv);
-        scar_mmap_close(&shard_mmap);
-        if (auto_shard_path[0]) unlink(auto_shard_path);
-        free(synth_corpus);
-        return 1;
+        return cleanup_and_fail();
+    }
+    if (resume_arg != nullptr) {
+        ScarEngineConfig loaded_cfg;
+        if (scar_titan_cuda_engine_get_config(eng, &loaded_cfg) != 0 ||
+            loaded_cfg.d_form != cfg.d_form || loaded_cfg.d_world != cfg.d_world ||
+            loaded_cfg.d_bus != cfg.d_bus || loaded_cfg.d_key != cfg.d_key ||
+            loaded_cfg.vocab_size != cfg.vocab_size || loaded_cfg.num_cycles != cfg.num_cycles ||
+            loaded_cfg.base_rank != cfg.base_rank || loaded_cfg.scar_rank != cfg.scar_rank ||
+            loaded_cfg.num_mos_experts != cfg.num_mos_experts || loaded_cfg.mos_rank != cfg.mos_rank ||
+            loaded_cfg.mos_top_k != cfg.mos_top_k ||
+            loaded_cfg.enable_proper_time_phase != cfg.enable_proper_time_phase ||
+            loaded_cfg.enable_point_3d != cfg.enable_point_3d ||
+            loaded_cfg.lean_mode != cfg.lean_mode) {
+            fprintf(stderr, "[scar_train] --resume crystal '%s' changed between validation and load (TOCTOU mismatch).\n", resume_arg);
+            return cleanup_and_fail();
+        }
+        cfg = loaded_cfg;
+    }
+
+    const uint32_t stel_num_layers = cfg.lean_mode ? (1u + 2u * cfg.num_cycles) : (3u + 4u * cfg.num_cycles);
+    const uint32_t stel_num_mos    = cfg.num_mos_experts;
+    if (stel_arg != nullptr) {
+        if (scar_stel_create_file(stel_arg, 256u, stel_num_layers, stel_num_mos) != 0 ||
+            scar_mmap_open(stel_arg, 1, &stel_mmap) != 0) {
+            fprintf(stderr, "[scar_train] Failed to create/mmap .stel telemetry file: %s\n", stel_arg);
+            return cleanup_and_fail();
+        }
+        has_stel = 1;
     }
     free(synth_corpus);
     synth_corpus = nullptr;
 
-    ScarBusStateO1 bus_state;
     if (scar_titan_cuda_bus_state_init(eng, batch_size, &bus_state) != 0) {
         fprintf(stderr, "[scar_train] scar_titan_cuda_bus_state_init failed.\n");
-        scar_titan_cuda_free(eng);
-        if (has_stel) scar_mmap_close(&stel_mmap);
-        if (has_val_shard) scar_mmap_close(&val_mv);
-        scar_mmap_close(&shard_mmap);
-        if (auto_shard_path[0]) unlink(auto_shard_path);
-        return 1;
+        return cleanup_and_fail();
     }
+    has_bus_state = 1;
     const size_t init_scache_bytes = bus_state.total_allocated_bytes;
 
     /* Allocate double-buffered page-locked host DMA buffers (cudaHostAlloc) */
     const size_t bt_bytes = (size_t)batch_size * (size_t)seq_len;
-    uint8_t* h_batch[2] = {nullptr, nullptr};
-    uint8_t* h_ooc[2]   = {nullptr, nullptr};
     for (int buf_i = 0; buf_i < 2; ++buf_i) {
         if (cudaHostAlloc((void**)&h_batch[buf_i], bt_bytes, cudaHostAllocDefault) != cudaSuccess ||
             cudaHostAlloc((void**)&h_ooc[buf_i],   bt_bytes, cudaHostAllocDefault) != cudaSuccess) {
             fprintf(stderr, "[scar_train] cudaHostAlloc failed.\n");
-            for (int k = 0; k < 2; ++k) {
-                if (h_batch[k]) cudaFreeHost(h_batch[k]);
-                if (h_ooc[k])   cudaFreeHost(h_ooc[k]);
-            }
-            scar_titan_cuda_bus_state_free(&bus_state);
-            scar_titan_cuda_free(eng);
-            if (has_stel) scar_mmap_close(&stel_mmap);
-            if (has_val_shard) scar_mmap_close(&val_mv);
-            scar_mmap_close(&shard_mmap);
-            if (auto_shard_path[0]) unlink(auto_shard_path);
-            return 1;
+            return cleanup_and_fail();
         }
     }
 
     /* Prefetch batch 0 before entering the Zero-Sync GPU loop */
     if (scar_shard_sample_frontier_batch(&shard_mmap, 1ULL, batch_size, seq_len, frontier_scouts, h_batch[0], h_ooc[0], nullptr) != 0) {
         fprintf(stderr, "[scar_train] Initial scar_shard_sample_frontier_batch failed.\n");
-        for (int k = 0; k < 2; ++k) {
-            cudaFreeHost(h_batch[k]);
-            cudaFreeHost(h_ooc[k]);
-        }
-        scar_titan_cuda_bus_state_free(&bus_state);
-        scar_titan_cuda_free(eng);
-        if (has_stel) scar_mmap_close(&stel_mmap);
-        if (has_val_shard) scar_mmap_close(&val_mv);
-        scar_mmap_close(&shard_mmap);
-        if (auto_shard_path[0]) unlink(auto_shard_path);
-        return 1;
+        return cleanup_and_fail();
     }
 
     printf("[scar_train] Config (%s%s): d=%u M=%u r=%u rs=%u E=%u K=%u vb=%u pt=%u B=%u T=%u steps=%u scouts=%u rebasin=%u | SCache O(1)=%zu B\n",

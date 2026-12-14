@@ -58,6 +58,24 @@ SCAR_DEV void scar_dev_spd_cholesky_factor_f64(
     }
 }
 
+/* Thread-0 in-place FP64 SPD Cholesky with adaptive diagonal floor max(dmax * 1e-12, diag_floor) */
+SCAR_DEV void scar_dev_spd_cholesky_factor_auto_f64(
+    double* a_mat,
+    uint32_t n,
+    double diag_floor
+) {
+    if (a_mat == nullptr || n == 0u) return;
+    double dmax = 0.0;
+    for (uint32_t i = 0u; i < n; ++i) {
+        double raw_d = a_mat[(size_t)i * (size_t)n + (size_t)i];
+        double di = scar_isfinite_f64(raw_d) ? fabs(raw_d) : 0.0;
+        if (di > dmax) dmax = di;
+    }
+    double diag_sq_min = fmax(dmax * 1e-12, diag_floor);
+    if (!scar_isfinite_f64(diag_sq_min) || !(diag_sq_min > 0.0)) diag_sq_min = diag_floor;
+    scar_dev_spd_cholesky_factor_f64(a_mat, n, diag_sq_min, sqrt(diag_sq_min));
+}
+
 /* Thread-0 in-place FP64 SPD Cholesky solver: A [n, n] * X [n, nrhs] = B [n, nrhs] (n <= 64) */
 SCAR_DEV void scar_dev_spd_cholesky_solve_f64(
     int n,
@@ -66,16 +84,7 @@ SCAR_DEV void scar_dev_spd_cholesky_solve_f64(
     double* b_io    /* [n * nrhs] overwritten with solution X */
 ) {
     if (a_spd == nullptr || b_io == nullptr || n <= 0 || nrhs <= 0) return;
-    double dmax = 0.0;
-    for (int i = 0; i < n; ++i) {
-        double raw_d = a_spd[(size_t)i * (size_t)n + (size_t)i];
-        double di = scar_isfinite_f64(raw_d) ? fabs(raw_d) : 0.0;
-        if (di > dmax) dmax = di;
-    }
-    double diag_eps = fmax(dmax * 1e-12, SCAR_UNIT_NORM_SQ_EPS_F64);
-    if (!scar_isfinite_f64(diag_eps) || !(diag_eps > 0.0)) diag_eps = SCAR_UNIT_NORM_SQ_EPS_F64;
-    double sqrt_eps = sqrt(diag_eps);
-    scar_dev_spd_cholesky_factor_f64(a_spd, (uint32_t)n, diag_eps, sqrt_eps);
+    scar_dev_spd_cholesky_factor_auto_f64(a_spd, (uint32_t)n, SCAR_UNIT_NORM_SQ_EPS_F64);
     #pragma unroll 1
     for (int i = 0; i < n; ++i) {
         double diag = a_spd[(size_t)i * (size_t)n + (size_t)i];
@@ -324,15 +333,7 @@ SCAR_DEV void scar_dev_cholesky_qr2_tall(
 
         /* Cholesky factor L of V^T V + eps I -> R = L^T -> compute R^{-1} = (L^T)^{-1} */
         if (tid == 0) {
-            double dmax = 0.0;
-            for (int i = 0; i < k_cols; ++i) {
-                double dg = s_gram[i * k_cols + i];
-                if (scar_isfinite_f64(dg) && fabs(dg) > dmax) dmax = fabs(dg);
-            }
-            double diag_sq_min = fmax(dmax * 1e-12, 1e-14);
-            if (!scar_isfinite_f64(diag_sq_min) || !(diag_sq_min > 0.0)) diag_sq_min = 1e-14;
-            double diag_min = sqrt(diag_sq_min);
-            scar_dev_spd_cholesky_factor_f64(s_gram, (uint32_t)k_cols, diag_sq_min, diag_min);
+            scar_dev_spd_cholesky_factor_auto_f64(s_gram, (uint32_t)k_cols, 1e-14);
             /* Solve R * R_inv = L^T * R_inv = I_{k_cols} via backward substitution */
             for (int col = 0; col < k_cols; ++col) {
                 for (int i = k_cols - 1; i >= 0; --i) {
@@ -3356,16 +3357,10 @@ __global__ void scar_online_rrr_mint_and_deflate_kernel(
         }
 
         if (tid == 0) {
-            double dmax = 0.0;
             for (int i = 0; i < n_obs; ++i) {
-                double dg = s_gdual[i * n_obs + i];
-                if (scar_isfinite_f64(dg) && fabs(dg) > dmax) dmax = fabs(dg);
                 for (int j = 0; j < n_obs; ++j) s_alpha[i * n_obs + j] = (i == j) ? 1.0 : 0.0;
             }
-            double diag_sq_min = fmax(dmax * 1e-12, SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F64);
-            if (!scar_isfinite_f64(diag_sq_min) || !(diag_sq_min > 0.0)) diag_sq_min = SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F64;
-            double diag_min = sqrt(diag_sq_min);
-            scar_dev_spd_cholesky_factor_f64(s_gdual, (uint32_t)n_obs, diag_sq_min, diag_min);
+            scar_dev_spd_cholesky_factor_auto_f64(s_gdual, (uint32_t)n_obs, SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F64);
             for (int i = 0; i < n_obs; ++i) {
                 double diag = s_gdual[i * n_obs + i];
                 for (int col = 0; col <= i; ++col) {
@@ -4721,8 +4716,8 @@ int cuda_scache_bus_full_fwd_bwd(
             if (cap_bytes <= (size_t)(UINTPTR_MAX - base_addr) && start_bytes <= cap_bytes) {
                 uintptr_t end_addr     = base_addr + (uintptr_t)cap_bytes;
                 uintptr_t start_addr   = base_addr + (uintptr_t)start_bytes;
-                uintptr_t aligned_addr = (start_addr <= UINTPTR_MAX - 63u) ? ((start_addr + 63u) & ~(uintptr_t)63u) : 0u;
-                if (aligned_addr >= start_addr && aligned_addr <= end_addr &&
+                uintptr_t aligned_addr = 0u;
+                if (scar_align64_uptr(start_addr, &aligned_addr) == 0 && aligned_addr <= end_addr &&
                     (end_addr - aligned_addr) >= chol_bytes) {
                     bio_chol_ptr = (double*)(void*)aligned_addr;
                     bio_chol_arena_floor_fl = (size_t)((aligned_addr - base_addr) / sizeof(float));

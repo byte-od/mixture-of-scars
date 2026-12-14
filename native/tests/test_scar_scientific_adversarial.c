@@ -226,8 +226,8 @@ static int test_t4_quebra5_neg_zero(void) {
 
     for (uint32_t r = 0u; r < R; ++r) {
         for (uint32_t c = 0u; c < C; ++c) {
-            if (scar_f32_to_bits(mat[(size_t)r * C + c]) == 0x80000000u) {
-                CHECK(scar_f32_to_bits(rec[(size_t)r * C + c]) == 0x80000000u, "T4 Quebra 5 -0.0f sign bit preserved");
+            if (scar_f32_to_bits(mat[(size_t)r * C + c]) == SCAR_IEEE_F32_NEG_ZERO_BITS) {
+                CHECK(scar_f32_to_bits(rec[(size_t)r * C + c]) == SCAR_IEEE_F32_NEG_ZERO_BITS, "T4 Quebra 5 -0.0f sign bit preserved");
                 float a = atan2f(rec[(size_t)r * C + c], -1.0f);
                 CHECK(a < -3.14f, "T4 atan2(-0.0f, -1.0f) == -pi");
             }
@@ -919,7 +919,7 @@ static int test_t13_stage1_adversarial_regressions(void) {
         float blk[64];
         CHECK(scar_v6_read_2d_block_o1(&bv, 1u, 0u, blk) == 0, "T13-R4 unaligned 2D O(1) read");
         CHECK(scar_sci2d_decode_from_buf(unaligned, len, NULL, rec, 16u * 64u, NULL, NULL) == 16u * 64u, "T13-R4 unaligned 2D decode");
-        CHECK(scar_f32_to_bits(blk[1]) == 0x80000000u && scar_f32_to_bits(rec[65]) == 0x80000000u, "T13-R4 unaligned -0.0f ok");
+        CHECK(scar_f32_to_bits(blk[1]) == SCAR_IEEE_F32_NEG_ZERO_BITS && scar_f32_to_bits(rec[65]) == SCAR_IEEE_F32_NEG_ZERO_BITS, "T13-R4 unaligned -0.0f ok");
         /* Also test unaligned 2D RAW_BYPASS path! */
         ScarSci2DConfig raw_cfg = cfg;
         raw_cfg.abs_tolerance = 1e-7;
@@ -998,7 +998,7 @@ static int test_t13_stage1_adversarial_regressions(void) {
         const uint64_t sh[2] = {4ULL, 16ULL};
         /* F16 exact lossless including -0.0, NaN, Inf */
         uint16_t s16[64], d16[64];
-        for (int i = 0; i < 64; ++i) s16[i] = (uint16_t)(0x3C00u + (unsigned)i * 7u);
+        for (int i = 0; i < 64; ++i) s16[i] = (uint16_t)(SCAR_FP16_ONE_BITS + (unsigned)i * 7u);
         s16[0] = 0x8000u; s16[1] = 0x7C00u; s16[2] = 0xFC00u; s16[3] = 0x7E12u;
         ScarStrideView vs, vd;
         scar_stride_view_init_contiguous(&vs, s16, sh, 2u, SCAR_ZARR_DTYPE_F16, 0);
@@ -2866,7 +2866,7 @@ static int test_t17_m72_hardening(void) {
               bv.col_m_f16 != NULL && bv.col_exp2 != NULL, "T17(ii-b) view pointers valid");
 
         /* Craft unit bilateral Ruiz factors on row 0 + extreme bscale = 1.5e38f on block 0 */
-        const uint16_t one_f16 = 0x3C00u;
+        const uint16_t one_f16 = SCAR_FP16_ONE_BITS;
         const int16_t  zero_e  = 0;
         const float    big_bs  = 1.5e38f;
         scar_st_u16(buf + (size_t)(bv.row_m_f16 - bv.base_ptr), one_f16);
@@ -3305,7 +3305,7 @@ static int test_t17_m72_hardening(void) {
         CHECK(scar_block_view_v6_bind(buf, len, 1, &bv) == 0, "T17(vi) bind ok");
         CHECK((bv.subflags2d & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) == 0u, "T17(vi) non-bypass");
 
-        const uint16_t one_f16 = 0x3C00u;
+        const uint16_t one_f16 = SCAR_FP16_ONE_BITS;
         const int16_t  neg100  = -100;
         const float    bs30    = 1.0e30f;
         scar_st_u16(buf + (size_t)(bv.row_m_f16 - bv.base_ptr), one_f16);
@@ -3595,7 +3595,7 @@ static int test_t17_m72_hardening(void) {
               "T17(x) encode adaptive D4 + rank>=1 ok");
 
         /* (a) subnormal bscale = 2^-127, ADAPTIVE_D4[1] = {1e25f}, codes = 1, gamma[0] = 1e-20f, re=ce=0 */
-        const uint16_t one_f16 = 0x3C00u;
+        const uint16_t one_f16 = SCAR_FP16_ONE_BITS;
         const int16_t  zero_e  = 0;
         const uint32_t sub_bs_bits = 0x00400000u; /* 2^-127 subnormal */
         const float    g_tiny = 1.0e-20f;
@@ -3996,7 +3996,7 @@ static int test_t17_m72_hardening(void) {
 
             /* 3) R2-MATH-02: Compressible (non-RAW_BYPASS) lossy (max_rel_err=0.05f) bit-exact sNaN/-NaN/qNaN/-0.0 */
             {
-                const uint32_t kSpec32[6] = { 0x7F800001u, 0xFFC01234u, 0x7FC05678u, 0x7F800000u, 0xFF800000u, 0x80000000u };
+                const uint32_t kSpec32[6] = { 0x7F800001u, 0xFFC01234u, 0x7FC05678u, 0x7F800000u, 0xFF800000u, SCAR_IEEE_F32_NEG_ZERO_BITS };
                 const uint32_t RS = 16u, CS = 64u;
                 const size_t NS = (size_t)RS * (size_t)CS;
                 float* ms = (float*)malloc(NS * sizeof(float));
@@ -4064,7 +4064,7 @@ static int test_t17_m72_hardening(void) {
                     memcpy(&h2_sub, b2s + 64u, sizeof(h2_sub));
                     CHECK(l2_rel > 0u && l2_rel < NS * 4u && (h2_sub.reserved[0] & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) == 0u &&
                           scar_sci2d_decode_from_buf(b2s, l2_rel, NULL, r_nz0, NS, NULL, NULL) == NS &&
-                          scar_f32_to_bits(r_nz0[0]) == 0x80000000u,
+                          scar_f32_to_bits(r_nz0[0]) == SCAR_IEEE_F32_NEG_ZERO_BITS,
                           "T17(xiii) ADV-R3-01 SC2DSCAR v2 preserve_exact_zeros=0 rel-lossy preserved -0.0f!");
                     c2s.max_rel_err = 0.0f;
                     c2s.abs_tolerance = 1.0e-3;
@@ -4072,7 +4072,7 @@ static int test_t17_m72_hardening(void) {
                     memcpy(&h2_sub, b2s + 64u, sizeof(h2_sub));
                     CHECK(l2_abs > 0u && l2_abs < NS * 4u && (h2_sub.reserved[0] & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) == 0u &&
                           scar_sci2d_decode_from_buf(b2s, l2_abs, NULL, r_nz0, NS, NULL, NULL) == NS &&
-                          scar_f32_to_bits(r_nz0[0]) == 0x80000000u,
+                          scar_f32_to_bits(r_nz0[0]) == SCAR_IEEE_F32_NEG_ZERO_BITS,
                           "T17(xiii) ADV-R3-01 SC2DSCAR v2 preserve_exact_zeros=0 abs-lossy preserved -0.0f!");
                     free(b2s);
                 }
@@ -4273,7 +4273,7 @@ static int test_t17_m72_hardening(void) {
                     uint16_t* mf16 = (uint16_t*)malloc(NS * sizeof(uint16_t));
                     uint16_t* rf16 = (uint16_t*)malloc(NS * sizeof(uint16_t));
                     CHECK(mf16 && rf16, "T17(xiii) alloc F16");
-                    for (size_t i = 0u; i < NS; ++i) mf16[i] = 0x4000u; /* +2.0f in F16 */
+                    for (size_t i = 0u; i < NS; ++i) mf16[i] = SCAR_FP16_TWO_BITS; /* +2.0f in F16 */
                     const uint16_t kSpec16[4] = { 0x7C01u, 0xFE12u, 0x7C00u, 0x8000u };
                     for (size_t k = 0u; k < 4u; ++k) mf16[5u + k * 19u] = kSpec16[k];
                     ScarStrideView sv_f16, dv_f16;
@@ -4445,7 +4445,7 @@ static int test_t17_m72_hardening(void) {
                         memcpy(&h2tk, b2tk + 64u, sizeof(h2tk));
                         CHECK(l2tk > 0u && l2tk < NS * 4u && (h2tk.reserved[0] & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) == 0u &&
                               scar_sci2d_decode_from_buf(b2tk, l2tk, NULL, r_tkz, NS, NULL, NULL) == NS &&
-                              scar_f32_to_bits(r_tkz[0]) == 0x80000000u,
+                              scar_f32_to_bits(r_tkz[0]) == SCAR_IEEE_F32_NEG_ZERO_BITS,
                               "T17(xiii) R3-MATH-ZARR-01 SC2DSCAR v2 Top-K (preserve_exact_zeros=0) preserved -0.0f!");
                         free(b2tk);
 
@@ -4460,7 +4460,7 @@ static int test_t17_m72_hardening(void) {
                         memcpy(&hndtk, bndtk, sizeof(hndtk));
                         CHECK(lndtk > 0u && lndtk < NS * 4u && (hndtk.flags & SCAR_ND_FLAG_RAW_BYPASS) == 0u &&
                               scar_nd_decode_from_buf(bndtk, lndtk, NULL, r_tkz, NS, NULL, NULL) == NS &&
-                              scar_f32_to_bits(r_tkz[0]) == 0x80000000u,
+                              scar_f32_to_bits(r_tkz[0]) == SCAR_IEEE_F32_NEG_ZERO_BITS,
                               "T17(xiii) R3-MATH-ZARR-01 SCARNDv1 Top-K preserved -0.0f!");
                         free(bndtk);
 
@@ -4477,7 +4477,7 @@ static int test_t17_m72_hardening(void) {
                         memcpy(&hz3tk, bz3tk, sizeof(hz3tk));
                         CHECK(lz3tk > 0u && lz3tk < NS * 4u && (hz3tk.zflags & SCAR_ZND_FLAG_ND_TUCKER) != 0u &&
                               scar_zarr3_nd_decode_strided(bz3tk, lz3tk, NULL, &dv3tk) == 0 &&
-                              scar_f32_to_bits(r_tkz[0]) == 0x80000000u,
+                              scar_f32_to_bits(r_tkz[0]) == SCAR_IEEE_F32_NEG_ZERO_BITS,
                               "T17(xiii) R3-MATH-ZARR-01 3D SZR6 v2 ND_TUCKER Top-K preserved -0.0f!");
                         c2tk.max_point_spikes = 0u;
                         size_t lz3z = scar_zarr3_nd_encode_strided(&sv3tk, &c2tk, 0, NULL, bz3tk, cz3tk);
@@ -4504,7 +4504,7 @@ static int test_t17_m72_hardening(void) {
     {
         const uint32_t R_NM = 64u, C_NM = 130u; /* cols % 64 == 2 -> exercises tail block valid==2 */
         const size_t N_NM = (size_t)R_NM * (size_t)C_NM;
-        const uint32_t kCanonQNaN = 0x7FC00000u;
+        const uint32_t kCanonQNaN = SCAR_IEEE_F32_QNAN_BITS;
         const uint32_t kSpecBits[6] = {
             0xFFC00000u, /* -qNaN */
             0x7F800001u, /* +sNaN */
@@ -4584,8 +4584,8 @@ static int test_t17_m72_hardening(void) {
                     if (rb == kCanonQNaN) ++canon_ok;
                 } else if (ob == 0x00000000u) {
                     if (rb != 0x00000000u) ++zero_bleed;
-                } else if (ob == 0x80000000u) {
-                    if (rb != 0x80000000u) ++nzero_bad;
+                } else if (ob == SCAR_IEEE_F32_NEG_ZERO_BITS) {
+                    if (rb != SCAR_IEEE_F32_NEG_ZERO_BITS) ++nzero_bad;
                 } else if ((ob & 0x7F800000u) != 0x7F800000u) {
                     if ((rb & 0x7F800000u) == 0x7F800000u) ++false_nonfin;
                 }
@@ -4629,7 +4629,7 @@ static int test_t17_m72_hardening(void) {
                     uint32_t cb_u = 0u, mb_u = 0u;
                     memcpy(&cb_u, &cpu_g[gi], 4u);
                     memcpy(&mb_u, &mtl_heap[gi], 4u);
-                    if ((cb_u & 0x7F800000u) == 0x7F800000u || cb_u == 0x00000000u || cb_u == 0x80000000u) {
+                    if ((cb_u & 0x7F800000u) == 0x7F800000u || cb_u == 0x00000000u || cb_u == SCAR_IEEE_F32_NEG_ZERO_BITS) {
                         if (cb_u != mb_u) { mtl_heap_ok = 0; break; }
                     } else if ((mb_u & 0x7F800000u) == 0x7F800000u || fabsf(cpu_g[gi] - mtl_heap[gi]) > 1e-4f) {
                         mtl_heap_ok = 0; break;
@@ -4967,7 +4967,7 @@ static int test_t17_m72_hardening(void) {
     {
         const float qnan_f = scar_bits_to_f32(0x7FC00001u);
         const float pinf_f = scar_bits_to_f32(0x7F800000u);
-        const float neg0_f = scar_bits_to_f32(0x80000000u);
+        const float neg0_f = scar_bits_to_f32(SCAR_IEEE_F32_NEG_ZERO_BITS);
 
         /* 1. ObliqueProj eff_rank == 0 must sanitize NaN/Inf on apply (0 NaN leakage) */
         const uint32_t Dp = 16u, Tp = 8u;
@@ -5039,14 +5039,85 @@ static int test_t17_m72_hardening(void) {
         size_t len_b3 = scar_v6_encode_2d_f32_to_buf(mat_b, Rb, Cb, 1, 4u, 0.02f, b_v3, cap_b3);
         CHECK(len_b2 > 0u && scar_sci2d_decode_from_buf(b_v2, len_b2, NULL, rec_v2, Nb, NULL, NULL) == Nb &&
               scar_test_all_finite_f32(rec_v2, Nb) &&
-              scar_f32_to_bits(rec_v2[5u * Cb + 7u]) == 0x80000000u,
+              scar_f32_to_bits(rec_v2[5u * Cb + 7u]) == SCAR_IEEE_F32_NEG_ZERO_BITS,
               "T17(xv) SC2DSCAR v2 extreme bilateral 2^E + -0.0f preservation failed");
         CHECK(len_b3 > 0u && scar_v6_decode_f32_from_buf(b_v3, len_b3, rec_v3, Nb) == Nb &&
               scar_test_all_finite_f32(rec_v3, Nb) &&
-              scar_f32_to_bits(rec_v3[5u * Cb + 7u]) == 0x80000000u,
+              scar_f32_to_bits(rec_v3[5u * Cb + 7u]) == SCAR_IEEE_F32_NEG_ZERO_BITS,
               "T17(xv) SC2DSCAR v3 extreme bilateral 2^E + -0.0f preservation failed");
         free(mat_b); free(rec_v2); free(rec_v3); free(b_v2); free(b_v3);
     }
+
+    /* T17(xvi): Full-Native 5-Auditor Hardening — ObliqueProjector max_jammer_rank > 256 cap + Metal E < -149 -0.0f */
+    {
+        const uint32_t D_hi = 272u, T_hi = 272u;
+        float* cal_hi = (float*)calloc((size_t)D_hi * T_hi, sizeof(float));
+        float* dat_hi = (float*)calloc((size_t)D_hi * 4u, sizeof(float));
+        float* out_hi = (float*)calloc((size_t)D_hi * 4u, sizeof(float));
+        CHECK(cal_hi != NULL && dat_hi != NULL && out_hi != NULL, "T17(xvi) OOM");
+        for (uint32_t i = 0u; i < D_hi; ++i) {
+            cal_hi[(size_t)i * T_hi + i] = 1.0f + 0.001f * (float)i;
+        }
+        for (size_t i = 0u; i < (size_t)D_hi * 4u; ++i) dat_hi[i] = 0.25f * sinf((float)i * 0.37f);
+        ScarObliqueProjector p_hi;
+        CHECK(scar_oblique_projector_fit_2e_f32(
+                  cal_hi, D_hi, T_hi, NULL, 0u, D_hi, SCAR_PROJ_MODE_ORTHOGONAL_GOLDEN,
+                  1e-6f, 0.25f, &p_hi) == 0 &&
+              p_hi.eff_rank <= SCAR_OBLIQUE_PROJ_MAX_RANK,
+              "T17(xvi) oblique fit must enforce eff_rank <= SCAR_OBLIQUE_PROJ_MAX_RANK (256)");
+        CHECK(scar_oblique_projector_apply_2e_f32(&p_hi, dat_hi, 4u, out_hi) == 0 &&
+              scar_test_all_finite_f32(out_hi, (size_t)D_hi * 4u),
+              "T17(xvi) fitted projector with max_jammer_rank > 256 must succeed on apply");
+        scar_oblique_projector_free(&p_hi);
+        free(cal_hi); free(dat_hi); free(out_hi);
+    }
+#if defined(SCAR_HAS_METAL) && SCAR_HAS_METAL
+    if (scar_metal_is_available()) {
+        /* Negative underflow E < -149 in Metal msl_unscale_bilateral_2e_f32 must preserve -0.0f sign bit:
+         * row 0 has amax ~ 1e-28 (re ~ -93), cols 0..7 have amax ~ 1e-20 (ce ~ -66) -> E = re + ce ~ -159 < -149.
+         * FWHT-64 mixes cols 8..63 into cols 0..7 producing negative equilibrated residuals that underflow to -0.0f. */
+        const uint32_t Rm = 8u, Cm = 64u;
+        const size_t Nm = (size_t)Rm * Cm;
+        float* m_in = (float*)calloc(Nm, sizeof(float));
+        uint8_t* b_m = (uint8_t*)malloc(Nm * 8u + 8192u);
+        float* g_cpu = (float*)calloc(64u, sizeof(float));
+        float* g_mtl = (float*)calloc(64u, sizeof(float));
+        CHECK(m_in && b_m && g_cpu && g_mtl, "T17(xvi-metal) OOM");
+        for (uint32_t r = 0u; r < Rm; ++r) {
+            for (uint32_t c = 0u; c < Cm; ++c) {
+                if (r == 0u) {
+                    m_in[(size_t)r * Cm + c] = (c < 8u) ? 0.0f : (-1.0e-28f * (0.25f + 0.75f * sinf((float)c * 0.73f)));
+                } else if (c < 8u) {
+                    m_in[(size_t)r * Cm + c] = -1.0e-20f * (0.5f + 0.1f * (float)(c & 7u));
+                } else {
+                    m_in[(size_t)r * Cm + c] = 1.0f + 0.05f * (float)((r + c) & 7u);
+                }
+            }
+        }
+        ScarSci2DConfig cm_cfg;
+        scar_sci2d_default_config(&cm_cfg, SCAR_SCI2D_CODEC_GOSSET_E8);
+        cm_cfg.max_scar_rank = 0u;
+        cm_cfg.preserve_exact_zeros = 0;
+        cm_cfg.max_point_spikes = 0u;
+        size_t len_m = scar_sci2d_encode_to_buf(m_in, Rm, Cm, &cm_cfg, NULL, b_m, Nm * 8u + 8192u);
+        ScarBlockViewV6 bv;
+        CHECK(len_m > 0u && scar_block_view_v6_bind(b_m, len_m, 1, &bv) == 0, "T17(xvi-metal) encode/bind failed");
+        uint32_t row0 = 0u, blk0 = 0u;
+        CHECK(scar_v6_read_2d_block_o1(&bv, 0u, 0u, g_cpu) == 0 &&
+              scar_metal_sci2d_gather_blocks_zerocopy(&bv, &row0, &blk0, 1u, g_mtl) == 0,
+              "T17(xvi-metal) gather failed");
+        uint32_t neg_zero_hits = 0u;
+        for (uint32_t j = 0u; j < 8u; ++j) {
+            if (scar_f32_to_bits(g_cpu[j]) == SCAR_IEEE_F32_NEG_ZERO_BITS) {
+                ++neg_zero_hits;
+                CHECK(scar_f32_to_bits(g_mtl[j]) == SCAR_IEEE_F32_NEG_ZERO_BITS,
+                      "T17(xvi-metal) E < -149 negative underflow lost -0.0f sign bit on Metal");
+            }
+        }
+        CHECK(neg_zero_hits > 0u, "T17(xvi-metal) expected >= 1 E < -149 -0.0f underflow lane");
+        free(m_in); free(b_m); free(g_cpu); free(g_mtl);
+    }
+#endif
 
     printf("[PASS] T17: M7-2/v7.0.1 Hardening (CHG-01 46/300-dec Ruiz, ADV-02/V701-ADV-01..02/R2-ADV-01..02/R2-MATH-02, CHG-02/05 FTZ-immune, CHG-03 buf+1, TRAP-02 SZR6 v1<->v2, CH-6b/6c Law-1, POPCNT_NANMASK, Oblique Metal, DRY-P0)\n");
     return 0;

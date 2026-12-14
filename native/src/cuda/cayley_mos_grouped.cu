@@ -1609,61 +1609,6 @@ int cuda_mos_grouped_2bit_bwd(
     return 0;
 }
 
-int cuda_mos_grouped_2bit_bwd(
-    const float* d_h_cond,
-    const float* d_bus_ctx,
-    const float* d_mos_poles,
-    const float* d_mos_kg,
-    const uint8_t* d_mos_u_2bit,
-    const uint8_t* d_mos_a_2bit,
-    const uint8_t* d_mos_b_2bit,
-    const int32_t* d_topk_ids,
-    const float* d_topk_gates,
-    const int32_t* d_expert_counts,
-    const int32_t* d_expert_offsets,
-    const int32_t* d_sorted_pair_idx,
-    const float* d_u_mos,
-    const float* d_v_mos,
-    const float* d_mos_inv_r,
-    const float* d_gu_mos,
-    const float* d_gv_mos,
-    float* d_gh_cond_out,
-    float* d_gbus_ctx_out,
-    float* d_gpoles_out,
-    float* d_gkg_out,
-    uint8_t* d_mos_u_upd_2bit,
-    uint8_t* d_mos_a_upd_2bit,
-    uint8_t* d_mos_b_upd_2bit,
-    float* d_mos_latent_u,
-    float* d_mos_latent_a,
-    float* d_mos_latent_b,
-    float lr_mos,
-    float c1_tau,
-    int M_act,
-    int d_cond,
-    int d_bus,
-    int d_target,
-    int E,
-    int K,
-    int r_m,
-    cudaStream_t stream,
-    float* d_gtan_u_out,
-    float* d_gtan_a_out,
-    float* d_gtan_b_out
-) {
-    return cuda_mos_grouped_2bit_bwd(
-        d_h_cond, d_bus_ctx, d_mos_poles, d_mos_kg,
-        d_mos_u_2bit, d_mos_a_2bit, d_mos_b_2bit,
-        d_topk_ids, d_topk_gates, d_expert_counts, d_expert_offsets, d_sorted_pair_idx,
-        d_u_mos, d_v_mos, d_mos_inv_r, d_gu_mos, d_gv_mos,
-        d_gh_cond_out, d_gbus_ctx_out, d_gpoles_out, d_gkg_out,
-        d_mos_u_upd_2bit, d_mos_a_upd_2bit, d_mos_b_upd_2bit,
-        d_mos_latent_u, d_mos_latent_a, d_mos_latent_b,
-        lr_mos, c1_tau, M_act, d_cond, d_bus, d_target, E, K, r_m,
-        stream, d_gtan_u_out, d_gtan_a_out, d_gtan_b_out, 0ULL
-    );
-}
-
 /* ============================================================================
  * 6. Reversible FWHT-64 + BlockCayley Harmonic Mixer (MIX_W_E8, MIX_F_E8)
  *    Replaces non-reversible BipartiteSphericalCapMixer with exact O(1) inversion!

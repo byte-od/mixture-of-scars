@@ -2111,7 +2111,7 @@ void scar_jacobi_svd_tall_f64(
     for (size_t i = 0; i < total_elems; ++i) {
         double v = u_out[i];
         if (!scar_isfinite_f64(v)) {
-            if (isnan(v)) v = 0.0;
+            if (scar_isnan_f64(v)) v = 0.0;
             else v = (v < 0.0) ? -1e150 : 1e150;
             u_out[i] = v;
         }

@@ -41,8 +41,7 @@
 #include <unistd.h>
 
 static inline int uscar_check_range(uint64_t off, size_t len, size_t file_len) {
-    if (off < 64ULL || off > (uint64_t)file_len) return 0;
-    return (uint64_t)len <= (uint64_t)file_len - off;
+    return (off >= 64ULL && scar_range_in_bounds_u64(off, (uint64_t)len, (uint64_t)file_len)) ? 1 : 0;
 }
 
 /* Verify USCARv2 header magic, version, structural bounds, and hdr_crc32 */
@@ -531,11 +530,14 @@ int uscar_v2_verify_or_create_for_dim(
     if (create_if_missing == 0) {
         return 0;
     }
+    if (max_rank > (uint32_t)UINT16_MAX) {
+        return -1;
+    }
     return uscar_v2_create_file(
         uscar_path, d_world, d_bus,
         (num_buckets > 0u) ? num_buckets : 16u,
         (max_leaf_cap > 0u) ? max_leaf_cap : 32u,
-        (max_rank > 0u) ? max_rank : 8u
+        (uint16_t)((max_rank > 0u) ? max_rank : 8u)
     );
 }
 

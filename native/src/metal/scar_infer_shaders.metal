@@ -64,7 +64,9 @@ inline float msl_bits_to_f32(uint u) { return as_type<float>(u); }
 #define SCAR_M2E_POWF(a, b)  pow((a), (b))
 #define SCAR_M2E_FLOORF(x)   floor(x)
 #define SCAR_M2E_FLT_MAX     3.402823466e+38f
+#define SCAR_M2E_POPCNT64(x) ulong(popcount(x))
 #include "scar_math_2e_core.inc"
+#undef SCAR_M2E_POPCNT64
 #undef SCAR_M2E_FLT_MAX
 #undef SCAR_M2E_FLOORF
 #undef SCAR_M2E_POWF
@@ -176,7 +178,7 @@ inline float msl_unscale_bilateral_2e_f32(
         }
         return as_type<float>(sign | q);
     }
-    return 0.0f;
+    return as_type<float>(sign);
 }
 
 /* 64-lane cooperative threadgroup butterfly FWHT-64 (normalized: (1/8) * H_64 * x, prescale-safe at +-FLT_MAX) */
@@ -224,12 +226,8 @@ inline ulong msl_popcnt_lookup(
     device const uint*  pref = (device const uint*)(words + active_cnt);
     uint w = blk >> 6;
     if (w >= dir_words) return 0UL;
-    uint bit = blk & 63u;
-    ulong dw = dir[w];
-    if (((dw >> bit) & 1UL) == 0UL) return 0UL;
-    ulong below = (bit == 0u) ? 0UL : ((1UL << bit) - 1UL);
-    ulong slot = ulong(pref[w]) + ulong(popcount(dw & below));
-    if (slot >= ulong(active_cnt)) return 0UL;
+    ulong slot = 0UL;
+    if (!scar_core_popcnt_dir_slot_u64(dir[w], pref[w], blk & 63u, active_cnt, &slot)) return 0UL;
     return words[slot];
 }
 
@@ -526,14 +524,14 @@ inline float msl_safe_state_cos_serial(
         if (av > amax) amax = av;
     }
     if (amax <= 0.0f) return 0.0f;
-    if (all_fin && amax >= 1e-4f && amax <= 2.0f) {
+    if (all_fin && amax >= SCAR_STATE_UNIT_AMAX_LO_F32 && amax <= SCAR_STATE_UNIT_AMAX_HI_F32) {
         float dp = 0.0f, n2 = 0.0f;
         for (uint c = 0u; c < D; ++c) {
             float kv = k_vec[c];
             dp += q_unit[c] * kv;
             n2 += kv * kv;
         }
-        if (n2 >= 0.25f) {
+        if (n2 >= SCAR_STATE_UNIT_N2_MIN_F32) {
             return msl_sanitize_f32(dp * rsqrt(n2));
         }
     }
@@ -547,7 +545,7 @@ inline float msl_safe_state_cos_serial(
         dp += q_unit[c] * kv;
         n2 += kv * kv;
     }
-    return (n2 > 1e-24f) ? msl_sanitize_f32(dp * rsqrt(n2)) : 0.0f;
+    return (n2 > SCAR_STATE_UNIT_N2_FALLBACK_EPS_F32) ? msl_sanitize_f32(dp * rsqrt(n2)) : 0.0f;
 }
 
 inline float msl_safe_state_dot_serial(
@@ -596,7 +594,7 @@ inline float msl_safe_state_cos_dev(
     }
     float amax = msl_tg_reduce_max(loc_max, s_red, tid, tg_size);
     if (amax <= 0.0f) return 0.0f;
-    if (amax >= 1e-4f && amax <= 2.0f) {
+    if (amax >= SCAR_STATE_UNIT_AMAX_LO_F32 && amax <= SCAR_STATE_UNIT_AMAX_HI_F32) {
         float loc_dp = 0.0f, loc_n2 = 0.0f;
         for (uint c = tid; c < D; c += tg_size) {
             float kv = msl_sanitize_f32(k_vec[c]);
@@ -606,7 +604,7 @@ inline float msl_safe_state_cos_dev(
         }
         float dp = msl_tg_reduce_sum(loc_dp, s_red, tid, tg_size);
         float n2 = msl_tg_reduce_sum(loc_n2, s_red, tid, tg_size);
-        if (n2 >= 0.25f) {
+        if (n2 >= SCAR_STATE_UNIT_N2_MIN_F32) {
             return msl_sanitize_f32(dp * rsqrt(n2));
         }
     }
@@ -623,7 +621,7 @@ inline float msl_safe_state_cos_dev(
     }
     float dp = msl_tg_reduce_sum(loc_dp, s_red, tid, tg_size);
     float n2 = msl_tg_reduce_sum(loc_n2, s_red, tid, tg_size);
-    return (n2 > 1e-24f) ? msl_sanitize_f32(dp * rsqrt(n2)) : 0.0f;
+    return (n2 > SCAR_STATE_UNIT_N2_FALLBACK_EPS_F32) ? msl_sanitize_f32(dp * rsqrt(n2)) : 0.0f;
 }
 
 inline void msl_repair_biorth_bucket_keys_tg(
@@ -646,10 +644,10 @@ inline void msl_repair_biorth_bucket_keys_tg(
             float av = msl_abs_f32(msl_sanitize_f32(k_row[c]));
             if (av > amax) amax = av;
         }
-        if (all_fin && amax <= 2.0f) {
+        if (all_fin && amax <= SCAR_STATE_UNIT_AMAX_HI_F32) {
             float n2 = 0.0f;
             for (uint c = 0u; c < Dk; ++c) n2 += k_row[c] * k_row[c];
-            if (n2 >= 0.25f && n2 <= SCAR_STATE_UNIT_N2_MAX_F32) continue;
+            if (n2 >= SCAR_STATE_UNIT_N2_MIN_F32 && n2 <= SCAR_STATE_UNIT_N2_MAX_F32) continue;
         }
         float s1, s2, inv_s1, inv_s2;
         int e_exp, is_z;
@@ -663,7 +661,7 @@ inline void msl_repair_biorth_bucket_keys_tg(
             float xs = (msl_sanitize_f32(k_row[c]) * s1) * s2;
             n2 += xs * xs;
         }
-        float inv_n = (n2 > 1e-24f) ? rsqrt(n2) : 0.0f;
+        float inv_n = (n2 > SCAR_STATE_UNIT_N2_FALLBACK_EPS_F32) ? rsqrt(n2) : 0.0f;
         for (uint c = 0u; c < Dk; ++c) {
             k_row[c] = ((msl_sanitize_f32(k_row[c]) * s1) * s2) * inv_n;
         }
@@ -748,7 +746,7 @@ inline float msl_sanitize_state_unit_vec_dev(
     }
     float any_bad = msl_tg_reduce_max(loc_bad, s_red, tid, tg_size);
     float amax    = msl_tg_reduce_max(loc_amax, s_red, tid, tg_size);
-    if (any_bad == 0.0f && amax <= 2.0f) {
+    if (any_bad == 0.0f && amax <= SCAR_STATE_UNIT_AMAX_HI_F32) {
         if (amax == 0.0f) return 0.0f;
         float loc_sq = 0.0f;
         for (uint i = tid; i < D; i += tg_size) {
@@ -756,7 +754,7 @@ inline float msl_sanitize_state_unit_vec_dev(
             loc_sq += v * v;
         }
         float n2 = msl_tg_reduce_sum(loc_sq, s_red, tid, tg_size);
-        if (n2 >= 0.25f && n2 <= SCAR_STATE_UNIT_N2_MAX_F32) {
+        if (n2 >= SCAR_STATE_UNIT_N2_MIN_F32 && n2 <= SCAR_STATE_UNIT_N2_MAX_F32) {
             return n2;
         }
     }
@@ -1892,7 +1890,7 @@ kernel void k_bus_prep_qkv_and_tricompass(
     uint G  = max(bp.num_subspaces, 1u);
     uint out_qkv = (bp.qkv_rows >= (2u * Dk + Db + G))
         ? bp.qkv_rows
-        : ((2u * Dk + Db + G + 63u) & ~63u);
+        : scar_core_model_qkv_rows(Dk, Db, G);
 
     /* ~20.2 KiB SRAM total (supports d_model = 2048, d_key = 1024 within <= 24 KiB < 32 KiB limit) */
     threadgroup float s_q[1024];
@@ -3548,7 +3546,7 @@ kernel void k_point_flow_3d_step(
     float best_dot = -3.402823466e+38f;
     for (uint m = 0u; m < SCAR_P3D_NUM_ANCHORS; ++m) {
         float d3 = px * p_dirs3[m * 3u + 0u] + py * p_dirs3[m * 3u + 1u] + pz * p_dirs3[m * 3u + 2u];
-        float weighted = d3 + 0.5f * w_cap[m];
+        float weighted = d3 + SCAR_P3D_ANCHOR_CAP_W * w_cap[m];
         if (weighted > best_dot) {
             best_dot = weighted;
             near_m = m;

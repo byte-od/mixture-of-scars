@@ -36,14 +36,8 @@
 
 /* ============================================================================
  * 0. Checked Arithmetic, IEEE-754 Sanitization & Symmetric Jacobi Eigensolver
- *    (scar_checked_mul_sz & scar_ld_f32 reused 100% DRY from scar_codec_internal.h)
+ *    (scar_checked_{add,mul}_sz & scar_ld_f32 reused 100% DRY from scar_codec_internal.h)
  * ============================================================================ */
-
-static inline int scar_sc2_checked_add_sz(size_t a, size_t b, size_t* out) {
-    if (b > SIZE_MAX - a) return -1;
-    *out = a + b;
-    return 0;
-}
 
 static void scar_sc2_gram_sym_f64(
     const double* mat,
@@ -64,13 +58,13 @@ static void scar_sc2_gram_sym_f64(
 }
 
 static inline double scar_sc2_sanitize_f64(double x) {
-    if (isnan(x)) return 0.0;
-    if (isinf(x)) return (x > 0.0) ? (double)FLT_MAX : -(double)FLT_MAX;
+    if (scar_isnan_f64(x)) return 0.0;
+    if (!scar_isfinite_f64(x)) return (x > 0.0) ? (double)FLT_MAX : -(double)FLT_MAX;
     return x;
 }
 
 static inline double scar_clamp_f64_1e150(double v) {
-    if (isnan(v)) return 0.0;
+    if (scar_isnan_f64(v)) return 0.0;
     if (v > 1e150) return 1e150;
     if (v < -1e150) return -1e150;
     return v;
@@ -87,11 +81,11 @@ static int scar_sc2_psd_eig_f64(uint32_t n, double* a_sym, double* v_out, double
     const size_t nn = (size_t)n;
     if (nn > SIZE_MAX / nn) return -1;
     for (size_t idx = 0u; idx < nn * nn; ++idx) {
-        if (!isfinite(a_sym[idx])) return -1;
+        if (!scar_isfinite_f64(a_sym[idx])) return -1;
     }
     scar_sym_jacobi_eig_f64(n, a_sym, evals_out, v_out);
     for (size_t i = 0u; i < nn; ++i) {
-        if (!isfinite(evals_out[i])) return -1;
+        if (!scar_isfinite_f64(evals_out[i])) return -1;
         if (!(evals_out[i] > 0.0)) evals_out[i] = 0.0;
     }
     return 0;
@@ -182,20 +176,20 @@ int scar_phys_scache_init(ScarPhysicalSCacheO1* sc, const ScarPhysicalSCacheConf
      *   [+ 4*C + 4*M .. + 7*M - 1]    : cone_idx[M], cone_sgn[M], cone_cap[M] (3*M doubles)
      */
     size_t scr_d = 0u, b_scr = 0u;
-    if (scar_sc2_checked_add_sz(mm, M, &scr_d) != 0 ||
-        scar_sc2_checked_add_sz(scr_d, mc, &scr_d) != 0 ||
-        scar_sc2_checked_add_sz(scr_d, C, &scr_d) != 0 ||
-        scar_sc2_checked_add_sz(scr_d, C, &scr_d) != 0 ||
-        scar_sc2_checked_add_sz(scr_d, C, &scr_d) != 0 ||
-        scar_sc2_checked_add_sz(scr_d, C, &scr_d) != 0 ||
-        scar_sc2_checked_add_sz(scr_d, M, &scr_d) != 0 ||
-        scar_sc2_checked_add_sz(scr_d, M, &scr_d) != 0 ||
-        scar_sc2_checked_add_sz(scr_d, M, &scr_d) != 0 ||
-        scar_sc2_checked_add_sz(scr_d, M, &scr_d) != 0 ||
-        scar_sc2_checked_add_sz(scr_d, M, &scr_d) != 0 ||
-        scar_sc2_checked_add_sz(scr_d, M, &scr_d) != 0 ||
-        scar_sc2_checked_add_sz(scr_d, M, &scr_d) != 0 ||
-        scar_sc2_checked_add_sz(scr_d, 32u, &scr_d) != 0 ||
+    if (scar_checked_add_sz(mm, M, &scr_d) != 0 ||
+        scar_checked_add_sz(scr_d, mc, &scr_d) != 0 ||
+        scar_checked_add_sz(scr_d, C, &scr_d) != 0 ||
+        scar_checked_add_sz(scr_d, C, &scr_d) != 0 ||
+        scar_checked_add_sz(scr_d, C, &scr_d) != 0 ||
+        scar_checked_add_sz(scr_d, C, &scr_d) != 0 ||
+        scar_checked_add_sz(scr_d, M, &scr_d) != 0 ||
+        scar_checked_add_sz(scr_d, M, &scr_d) != 0 ||
+        scar_checked_add_sz(scr_d, M, &scr_d) != 0 ||
+        scar_checked_add_sz(scr_d, M, &scr_d) != 0 ||
+        scar_checked_add_sz(scr_d, M, &scr_d) != 0 ||
+        scar_checked_add_sz(scr_d, M, &scr_d) != 0 ||
+        scar_checked_add_sz(scr_d, M, &scr_d) != 0 ||
+        scar_checked_add_sz(scr_d, 32u, &scr_d) != 0 ||
         scar_checked_mul_sz(scr_d, sizeof(double), &b_scr) != 0) {
         return -1;
     }
@@ -265,9 +259,9 @@ size_t scar_phys_scache_physical_bytes(const ScarPhysicalSCacheO1* sc) {
         scar_checked_mul_sz(M, sizeof(int16_t) + sizeof(int64_t) + sizeof(float) + sizeof(uint32_t), &b2) != 0 ||
         scar_checked_mul_sz(cc, sizeof(float), &b3) != 0 ||
         scar_checked_mul_sz(C, 4u * sizeof(double), &b4) != 0 ||
-        scar_sc2_checked_add_sz(b1, b2, &tot) != 0 ||
-        scar_sc2_checked_add_sz(tot, b3, &tot) != 0 ||
-        scar_sc2_checked_add_sz(tot, b4, &tot) != 0) {
+        scar_checked_add_sz(b1, b2, &tot) != 0 ||
+        scar_checked_add_sz(tot, b3, &tot) != 0 ||
+        scar_checked_add_sz(tot, b4, &tot) != 0) {
         return 0u;
     }
     return tot;
@@ -299,7 +293,7 @@ static void scar_phys_store_slot_2e(
         double v = ldexp(scar_sc2_sanitize_f64(frame_c[c]), -exp_i);
         uint16_t h = scar_f32_to_f16_bits(scar_clamp_f64_to_f32(v));
         /* D4 fix: at exp_i == 1024 (DBL_MAX), RNE rounding 0.99999 -> 1.0f would make ldexp(1.0, 1024) == +Inf! */
-        if (exp_i == 1024 && (h & 0x7FFFu) >= 0x3C00u) {
+        if (exp_i == 1024 && (h & 0x7FFFu) >= SCAR_FP16_ONE_BITS) {
             h = (uint16_t)((h & 0x8000u) | 0x3BFFu);
         }
         dst_f16[c] = h;
@@ -337,7 +331,7 @@ static int scar_phys_unitize_2e_f64(const double* src, uint32_t n, double* out_u
         out_unit[i] = v;
         n2 += v * v;
     }
-    if (!(n2 > 0.0) || !isfinite(n2)) {
+    if (!(n2 > 0.0) || !scar_isfinite_f64(n2)) {
         memset(out_unit, 0, (size_t)n * sizeof(double));
         return 0;
     }
@@ -383,17 +377,17 @@ float scar_phys_scache_ingest_f64(
         for (uint32_t c = 0u; c < C; ++c) {
             double v = scar_sc2_sanitize_f64(frame_c[c]);
             double delta = v - sc->nominal_mean[c];
-            if (!isfinite(delta)) {
+            if (!scar_isfinite_f64(delta)) {
                 /* Safe 2^-1 scaled mean/delta when v and mean sit at opposite +-DBL_MAX extremes */
                 double half_d = ldexp(v, -1) - ldexp(sc->nominal_mean[c], -1);
                 sc->nominal_mean[c] += ldexp(half_d * inv_n, 1);
                 double next_r = hypot(ldexp(sc->nominal_std[c], -1), w_k * fabs(half_d));
                 double scaled_r = ldexp(next_r, 1);
-                sc->nominal_std[c] = isfinite(scaled_r) ? scaled_r : (DBL_MAX * 0.5);
+                sc->nominal_std[c] = scar_isfinite_f64(scaled_r) ? scaled_r : (DBL_MAX * 0.5);
             } else {
                 sc->nominal_mean[c] += delta * inv_n;
                 double next_r = hypot(sc->nominal_std[c], w_k * fabs(delta));
-                sc->nominal_std[c] = isfinite(next_r) ? next_r : (DBL_MAX * 0.5);
+                sc->nominal_std[c] = scar_isfinite_f64(next_r) ? next_r : (DBL_MAX * 0.5);
             }
             sc->ema_mean[c] = sc->nominal_mean[c];
             sc->ema_std[c] = sc->nominal_std[c] * inv_sqrt_n;
@@ -426,19 +420,19 @@ float scar_phys_scache_ingest_f64(
         double d_ema = fabs(v - sc->ema_mean[c]);
         double std_ema = fmax(fmax(sc->ema_std[c], 0.0), eps_c);
         double z_ema = (d_ema == 0.0) ? 0.0 : (d_ema / std_ema);
-        if (!isfinite(z_ema) || z_ema > z_cap) z_ema = z_cap;
+        if (!scar_isfinite_f64(z_ema) || z_ema > z_cap) z_ema = z_cap;
         sum_z2_ema += z_ema * z_ema;
 
         double d_nom = fabs(v - sc->nominal_mean[c]);
         double std_nom = fmax(nom_std, eps_c);
         double z_nom = (d_nom == 0.0) ? 0.0 : (d_nom / std_nom);
-        if (!isfinite(z_nom) || z_nom > z_cap) z_nom = z_cap;
+        if (!scar_isfinite_f64(z_nom) || z_nom > z_cap) z_nom = z_cap;
         sum_z2_nom += z_nom * z_nom;
     }
     double surp_ema = sqrt(sum_z2_ema / (double)C);
     double surp_nom = sqrt(sum_z2_nom / (double)C);
-    if (!isfinite(surp_ema)) surp_ema = z_cap;
-    if (!isfinite(surp_nom)) surp_nom = z_cap;
+    if (!scar_isfinite_f64(surp_ema)) surp_ema = z_cap;
+    if (!scar_isfinite_f64(surp_nom)) surp_nom = z_cap;
 
     /* Anti-DC-Inversion Rule (Quebra 4.3):
      * If frame has returned to the nominal calm distribution (surp_nom <= thr),
@@ -452,17 +446,17 @@ float scar_phys_scache_ingest_f64(
         for (uint32_t c = 0u; c < C; ++c) {
             double v = scar_sc2_sanitize_f64(frame_c[c]);
             double next_em = d_fast * sc->ema_mean[c] + (1.0 - d_fast) * v;
-            if (isfinite(next_em)) sc->ema_mean[c] = next_em;
+            if (scar_isfinite_f64(next_em)) sc->ema_mean[c] = next_em;
             double diff = fabs(v - sc->ema_mean[c]);
             double alpha_v = (diff < sc->ema_std[c]) ? (1.0 - d_fast) : (1.0 - d_calm);
             double next_es = hypot(sqrt(1.0 - alpha_v) * sc->ema_std[c], sqrt(alpha_v) * diff);
-            sc->ema_std[c] = isfinite(next_es) ? next_es : sc->nominal_std[c];
+            sc->ema_std[c] = scar_isfinite_f64(next_es) ? next_es : sc->nominal_std[c];
 
             double next_nm = 0.998 * sc->nominal_mean[c] + 0.002 * v;
-            if (isfinite(next_nm)) sc->nominal_mean[c] = next_nm;
+            if (scar_isfinite_f64(next_nm)) sc->nominal_mean[c] = next_nm;
             double nd = fabs(v - sc->nominal_mean[c]);
             double next_ns = hypot(s_keep_nom * sc->nominal_std[c], s_add_nom * nd);
-            if (isfinite(next_ns)) sc->nominal_std[c] = next_ns;
+            if (scar_isfinite_f64(next_ns)) sc->nominal_std[c] = next_ns;
         }
         return scar_clamp_f64_to_f32(surp_nom);
     }
@@ -483,13 +477,13 @@ float scar_phys_scache_ingest_f64(
         double eps_c = fmax(nom_ref * 1e-12, DBL_MIN);
         double s_cap = 3.0 * fmax(nom_std, eps_c);
         if (s_cap > 1e140) s_cap = 1e140;
-        if (!isfinite(d)) d = (v >= sc->ema_mean[c]) ? s_cap : -s_cap;
+        if (!scar_isfinite_f64(d)) d = (v >= sc->ema_mean[c]) ? s_cap : -s_cap;
         else if (d > s_cap) d = s_cap;
         else if (d < -s_cap) d = -s_cap;
         double next_m = sc->ema_mean[c] + 0.02 * d;
-        if (isfinite(next_m)) sc->ema_mean[c] = next_m;
+        if (scar_isfinite_f64(next_m)) sc->ema_mean[c] = next_m;
         double next_s = hypot(s_keep_anom * sc->ema_std[c], s_add_anom * fabs(d));
-        if (isfinite(next_s)) sc->ema_std[c] = next_s;
+        if (scar_isfinite_f64(next_s)) sc->ema_std[c] = next_s;
     }
 
     if (surprise_raw <= thr) {
@@ -597,13 +591,13 @@ float scar_phys_scache_ingest_f64(
                     double yn2 = 0.0;
                     int y_overflow = 0;
                     for (uint32_t c = 0u; c < C; ++c) {
-                        if (!isfinite(tmp_slot[c]) || fabs(tmp_slot[c]) > (double)FLT_MAX) {
+                        if (!scar_isfinite_f64(tmp_slot[c]) || fabs(tmp_slot[c]) > (double)FLT_MAX) {
                             y_overflow = 1;
                         }
                         y_f[c] = scar_clamp_f64_to_f32(tmp_slot[c]);
                         yn2 += (double)y_f[c] * (double)y_f[c];
                     }
-                    const float* y_arg = (!y_overflow && yn2 > 0.0 && isfinite(yn2)) ? y_f : q_f;
+                    const float* y_arg = (!y_overflow && yn2 > 0.0 && scar_isfinite_f64(yn2)) ? y_f : q_f;
                     uint64_t chash = scar_splitmix64((uint64_t)sc->slot_ts[evict_slot] ^
                                                      ((uint64_t)evict_slot << 32) ^
                                                      0x9E3779B97F4A7C15ULL);
@@ -727,7 +721,7 @@ static int scar_sc2_uscar_slot_obs_cos(
     if (!(p_n2 > 0.0)) return -1;
     double p_norm = sqrt(p_n2);
     double cos_obs = p_dot / p_norm;
-    if (!isfinite(cos_obs)) return -1;
+    if (!scar_isfinite_f64(cos_obs)) return -1;
     *out_cos_obs = cos_obs;
     if (out_p_norm_opt != NULL) *out_p_norm_opt = p_norm;
     if (out_e_p_opt != NULL)    *out_e_p_opt    = e_p;
@@ -836,8 +830,8 @@ int scar_phys_scache_recall_partial_uscar_f32(
             if (observed_mask_u8[c]) d_cue += su[c] * cue_unit[c];
         }
         double ad = fabs(d_cue);
-        if (isfinite(ad) && ad > max_abs_sim) max_abs_sim = ad;
-        rhs[n_act]       = isfinite(d_cue) ? d_cue : 0.0;
+        if (scar_isfinite_f64(ad) && ad > max_abs_sim) max_abs_sim = ad;
+        rhs[n_act]       = scar_isfinite_f64(d_cue) ? d_cue : 0.0;
         act_idx_d[n_act] = (double)m;
         obs_exp_d[n_act] = (double)((int)sc->slot_exp2[m] + e_loc);
         obs_nrm_d[n_act] = sn;
@@ -925,7 +919,7 @@ int scar_phys_scache_recall_partial_uscar_f32(
                                     z_r += (double)af * cue_unit[c];
                                 }
                             }
-                            if (!ab_ok || !isfinite(z_r)) { ab_ok = 0; break; }
+                            if (!ab_ok || !scar_isfinite_f64(z_r)) { ab_ok = 0; break; }
                             for (uint32_t c = 0u; c < C; ++c) {
                                 float bf = scar_ld_f32(ubase + (size_t)(mc.b_off + ((uint64_t)c * r_eff + r) * 4ULL));
                                 if (!scar_isfinite_f32(bf)) { ab_ok = 0; ab_nonfinite = 1; break; }
@@ -938,7 +932,7 @@ int scar_phys_scache_recall_partial_uscar_f32(
                             double ab_obs_amax = 0.0, ab_hid_amax = 0.0;
                             for (uint32_t c = 0u; c < C; ++c) {
                                 double v = uscar_tmp[c];
-                                if (!isfinite(v)) { ab_ok = 0; break; }
+                                if (!scar_isfinite_f64(v)) { ab_ok = 0; break; }
                                 double a = fabs(v);
                                 if (observed_mask_u8[c]) { if (a > ab_obs_amax) ab_obs_amax = a; }
                                 else                     { if (a > ab_hid_amax) ab_hid_amax = a; }
@@ -954,7 +948,7 @@ int scar_phys_scache_recall_partial_uscar_f32(
                                         ab_dot += v * cue_unit[c];
                                     }
                                 }
-                                if (ab_n2 > 0.0 && isfinite(ab_n2)) {
+                                if (ab_n2 > 0.0 && scar_isfinite_f64(ab_n2)) {
                                     double ab_norm = sqrt(ab_n2);
                                     if (fabs(ab_dot) > 0.15 * ab_norm) {
                                         double ab_sgn = (ab_dot < 0.0) ? -1.0 : 1.0;
@@ -980,7 +974,7 @@ int scar_phys_scache_recall_partial_uscar_f32(
                         for (uint32_t c = 0u; c < C; ++c) {
                             if (!observed_mask_u8[c]) {
                                 double pv = (double)scar_ld_f32(ubase + (size_t)(mc.pole_off + (uint64_t)c * 4ULL));
-                                if (!isfinite(pv)) continue;
+                                if (!scar_isfinite_f64(pv)) continue;
                                 double scaled_p = scar_clamp_f64_1e150(ldexp(pv, e_tot_p));
                                 double contrib = scar_clamp_f64_1e150(w_cart * gain_p * scaled_p);
                                 uscar_rec[c] = scar_clamp_f64_1e150(uscar_rec[c] + contrib);
@@ -1245,6 +1239,7 @@ int scar_oblique_projector_fit_2e_f32(
 
     if (max_jammer_rank == 0u) return 0;
     if (max_jammer_rank > dim) max_jammer_rank = dim;
+    if (max_jammer_rank > SCAR_OBLIQUE_PROJ_MAX_RANK) max_jammer_rank = SCAR_OBLIQUE_PROJ_MAX_RANK;
     /* D3 fix: enforce min_sin_theta >= 1e-3f (matching 1/sin^2 <= 1e6x gain bound) */
     if (!scar_isfinite_f32(min_sin_theta) || min_sin_theta < 1e-3f || min_sin_theta > 0.99f) {
         min_sin_theta = 0.25f;

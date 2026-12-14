@@ -45,8 +45,9 @@
 
 namespace {
 
-constexpr size_t kMetalHardCapBytes     = 1536ULL * 1024ULL * 1024ULL; /* Hard 1.5 GiB Unified Memory cap */
-constexpr size_t kPointFlow3DMaxWsBytes = 4ULL * 1024ULL * 1024ULL;    /* Hard 4.0 MiB PointScarFlow 3D cap */
+constexpr size_t   kMetalHardCapBytes     = 1536ULL * 1024ULL * 1024ULL; /* Hard 1.5 GiB Unified Memory cap */
+constexpr size_t   kPointFlow3DMaxWsBytes = SCAR_P3D_MAX_WS_BYTES;       /* Hard 4.0 MiB PointScarFlow 3D cap */
+constexpr uint64_t kMetalBusArenaMagic    = 0x534341524D544C31ULL;       /* "SCARMTL1" */
 
 /* ============================================================================
  * 1. Host <-> MSL Constant Structs (Single-Source from scar_gpu_abi_structs.inc)
@@ -961,13 +962,12 @@ int scar_metal_engine_load_zero_copy(
             uint32_t expected_rm = 0u;
             for (uint32_t m = 0u; m < M; ++m) {
                 uint32_t rm_f = 0u, rm_w = 0u;
-                const ScarTensorDescV9* d_fkg = nullptr;
                 if (scar_sfield_v9_validate_mos_bank(
                         base, eng->sfield_zc.file_len, descs, eng->hdr.num_descriptors,
                         (uint16_t)SCAR_LID_FLOW_F_MOS_P(m), (uint16_t)SCAR_LID_FLOW_F_MOS_KG(m),
                         (uint16_t)SCAR_LID_FLOW_F_MOS_U(m), (uint16_t)SCAR_LID_FLOW_F_MOS_A(m),
                         (uint16_t)SCAR_LID_FLOW_F_MOS_B(m),
-                        E, dw, dw + db, df, &rm_f, nullptr, &d_fkg, nullptr, nullptr, nullptr) != 0 ||
+                        E, dw, dw + db, df, &rm_f, nullptr, nullptr, nullptr, nullptr, nullptr) != 0 ||
                     scar_sfield_v9_validate_mos_bank(
                         base, eng->sfield_zc.file_len, descs, eng->hdr.num_descriptors,
                         (uint16_t)SCAR_LID_FLOW_W_MOS_P(m), (uint16_t)SCAR_LID_FLOW_W_MOS_KG(m),
@@ -983,9 +983,6 @@ int scar_metal_engine_load_zero_copy(
                     scar_metal_engine_free(eng);
                     return -9;
                 }
-                if (m == 0u) {
-                    eng->cfg.mos_top_k = scar_sfield_v9_parse_mos_top_k(d_fkg->gamma_scar, eng->cfg.mos_top_k);
-                }
             }
             eng->cfg.mos_rank = expected_rm;
         }
@@ -1000,6 +997,7 @@ int scar_metal_engine_load_zero_copy(
             eff_mos_k = (eng->cfg.mos_top_k < eng->cfg.num_mos_experts)
                 ? eng->cfg.mos_top_k
                 : eng->cfg.num_mos_experts;
+            eng->cfg.mos_top_k = eff_mos_k;
         }
         const uint64_t max_r_tot = (uint64_t)eng->cfg.base_rank + (uint64_t)eff_mos_k * (uint64_t)eng->cfg.mos_rank;
         if (eng->cfg.base_rank > 48u || max_r_tot > 64ULL) {
@@ -1099,6 +1097,12 @@ int scar_metal_engine_load_zero_copy(
     }
 }
 
+int scar_metal_engine_get_config(const ScarMetalEngine* eng, ScarEngineConfig* out_cfg) {
+    if (!eng || !out_cfg) return -1;
+    *out_cfg = eng->cfg;
+    return 0;
+}
+
 void scar_metal_engine_free(ScarMetalEngine* eng) {
     if (!eng) return;
     @autoreleasepool {
@@ -1164,7 +1168,7 @@ int scar_metal_bus_state_init(
         memset(raw, 0, cur);
 
         MetalBusArenaPrefix* pfx = reinterpret_cast<MetalBusArenaPrefix*>(raw);
-        pfx->magic           = 0x534341524D544C31ULL;
+        pfx->magic           = kMetalBusArenaMagic;
         pfx->retained_buffer = CFBridgingRetain(buf);
         pfx->total_bytes     = cur;
 
@@ -1187,7 +1191,7 @@ static int validate_metal_bus_state(
     if (rc != 0) return rc;
 
     const MetalBusArenaPrefix* pfx = static_cast<const MetalBusArenaPrefix*>(state->arena_ptr);
-    if (pfx->magic != 0x534341524D544C31ULL || pfx->retained_buffer == nullptr) return -3;
+    if (pfx->magic != kMetalBusArenaMagic || pfx->retained_buffer == nullptr) return -3;
     id<MTLBuffer> st_buf = (__bridge id<MTLBuffer>)pfx->retained_buffer;
     const size_t buf_len = (size_t)[st_buf length];
     const void* buf_contents = nullptr;
@@ -1206,7 +1210,7 @@ void scar_metal_bus_state_free(ScarBusStateO1* st) {
     if (!st || !st->arena_ptr) return;
     @autoreleasepool {
         MetalBusArenaPrefix* pfx = static_cast<MetalBusArenaPrefix*>(st->arena_ptr);
-        if (pfx->magic == 0x534341524D544C31ULL && pfx->retained_buffer != nullptr) {
+        if (pfx->magic == kMetalBusArenaMagic && pfx->retained_buffer != nullptr) {
             pfx->magic = 0ULL;
             id<MTLBuffer> released = (__bridge_transfer id<MTLBuffer>)pfx->retained_buffer;
             (void)released;

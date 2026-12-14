@@ -360,9 +360,6 @@ int scar_cpu_engine_bind_v9_image(
             }
             if (m == 0u) {
                 eng->cfg.mos_rank = rm_f;
-                if (cfg_override == NULL) {
-                    eng->cfg.mos_top_k = scar_sfield_v9_parse_mos_top_k(d_kgf->gamma_scar, eng->cfg.mos_top_k);
-                }
             } else if (rm_f != eng->cfg.mos_rank) {
                 scar_cpu_engine_free(eng);
                 return -1;
@@ -499,6 +496,12 @@ int scar_cpu_engine_load_mmap(const char* sfield_path, const char* uscar_path, S
     }
     eng->sfield_mmap = mv;
     *out_eng = eng;
+    return 0;
+}
+
+int scar_cpu_engine_get_config(const ScarCpuEngine* eng, ScarEngineConfig* out_cfg) {
+    if (eng == NULL || out_cfg == NULL) return -1;
+    *out_cfg = eng->cfg;
     return 0;
 }
 
@@ -1817,7 +1820,7 @@ int scar_cpu_point_flow_3d_infer(
     /* Strict single workspace <= 4 MiB (actual size: tile_pts * (in_vel + 64) + dw < 1.1 MiB even at dw=2048!) */
     size_t ws_floats = (size_t)dw + (size_t)tile_pts * (size_t)(in_vel + 64u) + 64u;
     size_t ws_bytes = ws_floats * sizeof(float);
-    if (ws_bytes > (4ULL * 1024ULL * 1024ULL)) {
+    if (ws_bytes > SCAR_P3D_MAX_WS_BYTES) {
         return -1;
     }
 
@@ -1880,37 +1883,8 @@ int scar_cpu_point_flow_3d_infer(
 
             for (uint32_t k = 0; k < cnt; ++k) {
                 float* pt = out_xyz + (size_t)(p0 + k) * 3u;
-                float ptx = scar_sanitize_f32(pt[0]);
-                float pty = scar_sanitize_f32(pt[1]);
-                float ptz = scar_sanitize_f32(pt[2]);
                 const float* vf = vel_out + (size_t)k * 64u;
-
-                /* Local pole-attractor OT drift + E8 harmonic velocity field */
-                int near_m = 0;
-                float best_dot = -FLT_MAX;
-                for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
-                    float d3 = scar_sanitize_f32(ptx * p_dirs3[m * 3 + 0] + pty * p_dirs3[m * 3 + 1] + ptz * p_dirs3[m * 3 + 2]);
-                    float weighted = d3 + 0.5f * w_cap[m];
-                    if (weighted > best_dot) {
-                        best_dot = weighted;
-                        near_m = m;
-                    }
-                }
-                float vx_ot = SCAR_P3D_OT_ANCHOR_W * (p_dirs3[near_m * 3 + 0] - ptx) + SCAR_P3D_OT_CENTROID_W * (target_centroid[0] - ptx);
-                float vy_ot = SCAR_P3D_OT_ANCHOR_W * (p_dirs3[near_m * 3 + 1] - pty) + SCAR_P3D_OT_CENTROID_W * (target_centroid[1] - pty);
-                float vz_ot = SCAR_P3D_OT_ANCHOR_W * (p_dirs3[near_m * 3 + 2] - ptz) + SCAR_P3D_OT_CENTROID_W * (target_centroid[2] - ptz);
-
-                const float inv_chunks = 1.0f / (float)SCAR_P3D_E8_OUT_CHUNKS;
-                float vx_e8 = 0.0f, vy_e8 = 0.0f, vz_e8 = 0.0f;
-                for (uint32_t j = 0u; j < SCAR_P3D_E8_OUT_CHUNKS; ++j) {
-                    vx_e8 += inv_chunks * scar_sanitize_f32(vf[j * 3u + 0u]);
-                    vy_e8 += inv_chunks * scar_sanitize_f32(vf[j * 3u + 1u]);
-                    vz_e8 += inv_chunks * scar_sanitize_f32(vf[j * 3u + 2u]);
-                }
-
-                pt[0] = scar_sanitize_f32(ptx + dt * scar_sanitize_f32(SCAR_P3D_VEL_OT_W * vx_ot + SCAR_P3D_VEL_E8_W * scar_sanitize_f32(vx_e8)));
-                pt[1] = scar_sanitize_f32(pty + dt * scar_sanitize_f32(SCAR_P3D_VEL_OT_W * vy_ot + SCAR_P3D_VEL_E8_W * scar_sanitize_f32(vy_e8)));
-                pt[2] = scar_sanitize_f32(ptz + dt * scar_sanitize_f32(SCAR_P3D_VEL_OT_W * vz_ot + SCAR_P3D_VEL_E8_W * scar_sanitize_f32(vz_e8)));
+                scar_point3d_ot_e8_step_f32(pt, vf, p_dirs3, w_cap, target_centroid, dt);
             }
         }
     }

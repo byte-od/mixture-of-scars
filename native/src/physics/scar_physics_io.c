@@ -70,6 +70,32 @@ static int fits_card_match_key(const char card[80], const char* key) {
     return (card[8] == '=');
 }
 
+static int parse_trimmed_f64_str(char* s, double* out_val) {
+    while (*s == ' ' || *s == '\t') ++s;
+    if (*s == '\0') return -1;
+    errno = 0;
+    char* endp = NULL;
+    double v = strtod(s, &endp);
+    if (endp == s || errno == ERANGE || !scar_isfinite_f64(v)) return -1;
+    while (*endp == ' ' || *endp == '\t') ++endp;
+    if (*endp != '\0') return -1;
+    *out_val = v;
+    return 0;
+}
+
+static int parse_trimmed_i64_str(char* s, int64_t* out_val) {
+    while (*s == ' ' || *s == '\t') ++s;
+    if (*s == '\0') return -1;
+    errno = 0;
+    char* endp = NULL;
+    long long v = strtoll(s, &endp, 10);
+    if (endp == s || errno == ERANGE) return -1;
+    while (*endp == ' ' || *endp == '\t') ++endp;
+    if (*endp != '\0') return -1;
+    *out_val = (int64_t)v;
+    return 0;
+}
+
 static int fits_card_parse_f64(const char card[80], double* out_val) {
     char buf[72];
     memcpy(buf, card + 9, 71u);
@@ -79,17 +105,7 @@ static int fits_card_parse_f64(const char card[80], double* out_val) {
     for (size_t i = 0u; buf[i] != '\0'; ++i) {
         if (buf[i] == 'D' || buf[i] == 'd') buf[i] = 'E';
     }
-    char* p = buf;
-    while (*p == ' ' || *p == '\t') ++p;
-    if (*p == '\0') return -1;
-    errno = 0;
-    char* endp = NULL;
-    double v = strtod(p, &endp);
-    if (endp == p || errno == ERANGE || !isfinite(v)) return -1;
-    while (*endp == ' ' || *endp == '\t') ++endp;
-    if (*endp != '\0') return -1;
-    *out_val = v;
-    return 0;
+    return parse_trimmed_f64_str(buf, out_val);
 }
 
 static int fits_card_parse_i64(const char card[80], int64_t* out_val) {
@@ -98,17 +114,7 @@ static int fits_card_parse_i64(const char card[80], int64_t* out_val) {
     buf[71] = '\0';
     char* slash = strchr(buf, '/');
     if (slash) *slash = '\0';
-    char* p = buf;
-    while (*p == ' ' || *p == '\t') ++p;
-    if (*p == '\0') return -1;
-    errno = 0;
-    char* endp = NULL;
-    long long v = strtoll(p, &endp, 10);
-    if (endp == p || errno == ERANGE) return -1;
-    while (*endp == ' ' || *endp == '\t') ++endp;
-    if (*endp != '\0') return -1;
-    *out_val = (int64_t)v;
-    return 0;
+    return parse_trimmed_i64_str(buf, out_val);
 }
 
 static int fits_card_is_simple_true(const char card[80]) {
@@ -179,7 +185,7 @@ int scar_io_load_fits_f32(const char* path, int nan_to_zero, ScarPhysicsTensorF3
         }
     }
     if (!found_end || naxis < 1 || naxis > 4) goto done;
-    if (!isfinite(bscale) || bscale == 0.0 || !isfinite(bzero)) goto done;
+    if (!scar_isfinite_f64(bscale) || bscale == 0.0 || !scar_isfinite_f64(bzero)) goto done;
 
     /* Validate bitpix via switch (eliminates abs(INT_MIN) UB: C5/S3-BUG-07!) */
     size_t elem_bytes = 0u;
@@ -232,12 +238,12 @@ int scar_io_load_fits_f32(const char* path, int nan_to_zero, ScarPhysicsTensorF3
             if (has_blank && raw_i == blank_val) is_null = 1;
             else v = (double)raw_i;
         }
-        if (is_null || !isfinite(v)) {
+        if (is_null || !scar_isfinite_f64(v)) {
             arr[i] = nan_to_zero ? 0.0f : (float)NAN;
         } else {
             double scaled = v * bscale + bzero;
             float fv = (float)scaled;
-            if (!isfinite(fv)) {
+            if (!scar_isfinite_f32(fv)) {
                 arr[i] = nan_to_zero ? 0.0f : (float)NAN;
             } else {
                 arr[i] = fv;
@@ -356,10 +362,10 @@ static int nc3_parse_attrs(Nc3Reader* r, Nc3VarMeta* vm_opt) {
         if (vm_opt != NULL && ne >= 1u && tp != 2u) { /* Numeric attributes only (reject NC_CHAR!) */
             double v0 = nc3_read_elem_f64(r->b + r->off, tp);
             if (strcmp(aname, "scale_factor") == 0) {
-                if (!isfinite(v0)) return -1;
+                if (!scar_isfinite_f64(v0)) return -1;
                 vm_opt->scale_factor = v0;
             } else if (strcmp(aname, "add_offset") == 0) {
-                if (!isfinite(v0)) return -1;
+                if (!scar_isfinite_f64(v0)) return -1;
                 vm_opt->add_offset = v0;
             } else if (strcmp(aname, "missing_value") == 0 || strcmp(aname, "_FillValue") == 0) {
                 vm_opt->has_missing = 1;
@@ -448,8 +454,7 @@ int scar_io_load_netcdf3_var_f32(
     for (uint32_t i = 0u; i < vcnt; ++i) {
         if (vars[i].is_record) {
             uint64_t vs = (rec_var_cnt == 1u) ? (uint64_t)vars[i].vsize : (((uint64_t)vars[i].vsize + 3ULL) & ~3ULL);
-            if (vs > UINT64_MAX - recsize) goto done;
-            recsize += vs;
+            if (scar_checked_add_u64(&recsize, vs) != 0) goto done;
         }
     }
 
@@ -491,9 +496,9 @@ int scar_io_load_netcdf3_var_f32(
         float* dst_r = arr + (size_t)(r * per_rec_elems);
         for (size_t j = 0u; j < (size_t)per_rec_elems; ++j) {
             double raw_v = nc3_read_elem_f64(p + j * esz, tv->nc_type);
-            int is_miss = !isfinite(raw_v);
+            int is_miss = !scar_isfinite_f64(raw_v);
             if (!is_miss && tv->has_missing) {
-                if (isnan(tv->missing_val)) {
+                if (scar_isnan_f64(tv->missing_val)) {
                     /* NaN already caught above */
                 } else if (is_int_tp) {
                     is_miss = (raw_v == tv->missing_val);
@@ -506,7 +511,7 @@ int scar_io_load_netcdf3_var_f32(
                 dst_r[j] = nan_to_zero ? 0.0f : (float)NAN;
             } else {
                 float fv = (float)(raw_v * tv->scale_factor + tv->add_offset);
-                dst_r[j] = isfinite(fv) ? fv : (nan_to_zero ? 0.0f : (float)NAN);
+                dst_r[j] = scar_isfinite_f32(fv) ? fv : (nan_to_zero ? 0.0f : (float)NAN);
             }
         }
     }
@@ -531,17 +536,7 @@ static int edf_parse_f64(const uint8_t* p, size_t len, double* out_val) {
     if (len >= sizeof(buf)) len = sizeof(buf) - 1u;
     memcpy(buf, p, len);
     buf[len] = '\0';
-    char* s = buf;
-    while (*s == ' ' || *s == '\t') ++s;
-    if (*s == '\0') return -1;
-    errno = 0;
-    char* endp = NULL;
-    double v = strtod(s, &endp);
-    if (endp == s || errno == ERANGE || !isfinite(v)) return -1;
-    while (*endp == ' ' || *endp == '\t') ++endp;
-    if (*endp != '\0') return -1;
-    *out_val = v;
-    return 0;
+    return parse_trimmed_f64_str(buf, out_val);
 }
 
 static int edf_parse_i64(const uint8_t* p, size_t len, int64_t* out_val) {
@@ -549,17 +544,7 @@ static int edf_parse_i64(const uint8_t* p, size_t len, int64_t* out_val) {
     if (len >= sizeof(buf)) len = sizeof(buf) - 1u;
     memcpy(buf, p, len);
     buf[len] = '\0';
-    char* s = buf;
-    while (*s == ' ' || *s == '\t') ++s;
-    if (*s == '\0') return -1;
-    errno = 0;
-    char* endp = NULL;
-    long long v = strtoll(s, &endp, 10);
-    if (endp == s || errno == ERANGE) return -1;
-    while (*endp == ' ' || *endp == '\t') ++endp;
-    if (*endp != '\0') return -1;
-    *out_val = (int64_t)v;
-    return 0;
+    return parse_trimmed_i64_str(buf, out_val);
 }
 
 int scar_io_load_edf_f32(const char* path, uint32_t max_channels, ScarPhysicsTensorF32* out_tensor) {
@@ -617,8 +602,8 @@ int scar_io_load_edf_f32(const char* path, uint32_t max_channels, ScarPhysicsTen
             double ov = pmin - g * dmin;
             float gf = (float)g;
             float ovf = (float)ov;
-            if (!isfinite(g) || !isfinite(ov) || !isfinite(gf) || !isfinite(ovf) ||
-                !isfinite((float)(32768.0 * fabs(g) + fabs(ov)))) goto done;
+            if (!scar_isfinite_f64(g) || !scar_isfinite_f64(ov) || !scar_isfinite_f32(gf) || !scar_isfinite_f32(ovf) ||
+                !scar_isfinite_f32((float)(32768.0 * fabs(g) + fabs(ov)))) goto done;
             gain[use_ch] = gf;
             off_v[use_ch] = ovf;
             sel_ch[use_ch] = (uint32_t)i;
@@ -719,8 +704,8 @@ int scar_io_load_wfdb212(const char* hea_path, const char* dat_path, const char*
                 char* gep = NULL;
                 double gd = strtod(gtok, &gep);
                 float gf = (float)gd;
-                if (gep == gtok || !isfinite(gd) || gd <= 0.0 ||
-                    !isfinite(gf) || !(gf > 0.0f) || !isfinite(1.0f / gf)) {
+                if (gep == gtok || !scar_isfinite_f64(gd) || gd <= 0.0 ||
+                    !scar_isfinite_f32(gf) || !(gf > 0.0f) || !scar_isfinite_f32(1.0f / gf)) {
                     fclose(fh);
                     return -1;
                 }
@@ -927,7 +912,7 @@ int scar_io_load_geocsv_3axis_f32(
                 char* endp = NULL;
                 double dval = strtod(comma + 1, &endp);
                 float fval = (float)dval;
-                if (endp == comma + 1 || !isfinite(dval) || !isfinite(fval)) {
+                if (endp == comma + 1 || !scar_isfinite_f64(dval) || !scar_isfinite_f32(fval)) {
                     fclose(f);
                     free(arr);
                     return -1; /* H8/R3/S3-BUG-11: reject NaN/Inf/f32-overflow/garbage (prevents qsort UB!) */
@@ -955,10 +940,10 @@ int scar_io_load_geocsv_3axis_f32(
             for (size_t i = 0u; i < bs; ++i) tmp[i] = (double)row[i];
             qsort(tmp, bs, sizeof(double), scar_cmp_f64_asc);
             double med = (bs & 1u) ? tmp[bs >> 1] : (0.5 * tmp[(bs >> 1) - 1u] + 0.5 * tmp[bs >> 1]);
-            if (!isfinite(med)) { free(tmp); free(arr); return -1; }
+            if (!scar_isfinite_f64(med)) { free(tmp); free(arr); return -1; }
             for (size_t i = 0u; i < (size_t)max_per_axis; ++i) {
                 float diff = (float)((double)row[i] - med);
-                if (!isfinite(diff)) { free(tmp); free(arr); return -1; }
+                if (!scar_isfinite_f32(diff)) { free(tmp); free(arr); return -1; }
                 row[i] = diff;
             }
         }
@@ -1005,7 +990,7 @@ int scar_io_load_ligo_gz_f64(const char* gz_path, double** out_samples, size_t* 
             while (*p != '\0' && *p != '\n') ++p;
             continue;
         }
-        if (!isfinite(v)) { free(arr); free(txt); return -1; }
+        if (!scar_isfinite_f64(v)) { free(arr); free(txt); return -1; }
         if (cnt == cap) {
             if (cap > SIZE_MAX / (2u * sizeof(double))) { free(arr); free(txt); return -1; }
             cap *= 2u;
@@ -1059,7 +1044,7 @@ int scar_io_load_shuttle_zip(const char* zip_path, ScarShuttleDataset* out_ds) {
         for (int k = 0; k < 10; ++k) {
             char* ep = NULL;
             vals[k] = strtod(p, &ep);
-            if (ep == p || !isfinite(vals[k])) { ok = 0; break; }
+            if (ep == p || !scar_isfinite_f64(vals[k])) { ok = 0; break; }
             p = ep;
         }
         while (*p != '\0' && *p != '\n') ++p;

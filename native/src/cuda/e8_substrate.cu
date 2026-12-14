@@ -715,10 +715,7 @@ SCAR_DEV float scar_dev_unpack_mom_elem(
 /* Single-source warp-0 E8 flip counter reduction & atomic commit */
 SCAR_DEV void scar_dev_warp0_accum_flips(uint32_t flips, int tid, uint32_t* d_flips_counter) {
     if (tid < 32) {
-        #pragma unroll
-        for (int m = 16; m >= 1; m >>= 1) {
-            flips += __shfl_xor_sync(SCAR_FULL_WARP_MASK, flips, m);
-        }
+        flips = scar_warp_reduce_sum_u32(flips);
         if (tid == 0 && flips > 0u && d_flips_counter) {
             atomicAdd(d_flips_counter, flips);
         }
@@ -2730,11 +2727,7 @@ __global__ void scar_l8_velocity_retract_kernel(
         int col = (b << 6) + tid;
         float up = scar_dev_nullspace_proj_vel_elem(u_row, d_null_mats, b, col, tid);
         float ut_unit = (up - f_dot_uw * w_row[col]) * inv_unrm;
-        float vel_old = 0.0f;
-        if (has_mom) {
-            float sc_old = scar_dev_sanitize(__half2float(sc_row[b]));
-            vel_old = (float)mq_row[col] * sc_old;
-        }
+        float vel_old = has_mom ? scar_dev_unpack_mom_elem(d_mom_q, d_mom_sc_f16, 8u, (size_t)go, b, n_blk, col, I) : 0.0f;
         float v_raw = SCAR_MUON_DEFAULT_MOMENTUM * vel_old - lr_c * ut_unit;
         dot_vw += (double)v_raw * (double)w_row[col];
     }
@@ -2746,11 +2739,7 @@ __global__ void scar_l8_velocity_retract_kernel(
         int col = (b << 6) + tid;
         float up = scar_dev_nullspace_proj_vel_elem(u_row, d_null_mats, b, col, tid);
         float ut_unit = (up - f_dot_uw * w_row[col]) * inv_unrm;
-        float vel_old = 0.0f;
-        if (has_mom) {
-            float sc_old = scar_dev_sanitize(__half2float(sc_row[b]));
-            vel_old = (float)mq_row[col] * sc_old;
-        }
+        float vel_old = has_mom ? scar_dev_unpack_mom_elem(d_mom_q, d_mom_sc_f16, 8u, (size_t)go, b, n_blk, col, I) : 0.0f;
         float m_tan = (SCAR_MUON_DEFAULT_MOMENTUM * vel_old - lr_c * ut_unit) - f_dot_vw * w_row[col];
         vel_sq += (double)m_tan * (double)m_tan;
     }
@@ -2767,11 +2756,7 @@ __global__ void scar_l8_velocity_retract_kernel(
         int col = (b << 6) + tid;
         float up = scar_dev_nullspace_proj_vel_elem(u_row, d_null_mats, b, col, tid);
         float ut_unit = (up - f_dot_uw * w_row[col]) * inv_unrm;
-        float vel_old = 0.0f;
-        if (has_mom) {
-            float sc_old = scar_dev_sanitize(__half2float(sc_row[b]));
-            vel_old = (float)mq_row[col] * sc_old;
-        }
+        float vel_old = has_mom ? scar_dev_unpack_mom_elem(d_mom_q, d_mom_sc_f16, 8u, (size_t)go, b, n_blk, col, I) : 0.0f;
         float m_tan = scar_dev_clamp_finite(((SCAR_MUON_DEFAULT_MOMENTUM * vel_old - lr_c * ut_unit) - f_dot_vw * w_row[col]) * vel_clip, -2.0f, 2.0f);
 
         if (has_mom) {
@@ -2799,6 +2784,70 @@ __global__ void scar_l8_velocity_retract_kernel(
         for (int col = tid; col < I; col += 64) {
             w_row[col] = (float)((double)w_row[col] * inv_w);
         }
+    }
+}
+
+/* Single-source 64T cooperative fast-scar bp_delta projection & 65% consolidation tile helper */
+SCAR_DEV void scar_dev_project_and_consolidate_bp_tile64(
+    const float* wn_row,
+    const float* w0_row,
+    const __half* d_ap_f16,
+    __half* d_bp_f16,
+    const float* d_signs,
+    float smem64[64],
+    float bp_delta[32],
+    int n_blk64,
+    int I,
+    int go,
+    int r_fast,
+    int rf0,
+    int rf_cnt,
+    float fast_lr_blend,
+    bool consolidate_65pct,
+    int tid,
+    int warp,
+    int lane
+) {
+    __shared__ float s_nbp[32];
+    for (int rf = 0; rf < rf_cnt; ++rf) bp_delta[rf] = 0.0f;
+    #pragma unroll 1
+    for (int b64 = 0; b64 < n_blk64; ++b64) {
+        int col = (b64 << 6) + tid;
+        float sgn = d_signs ? d_signs[col] : scar_rademacher_sign(0ULL, col & 63);
+        float d_rot_u = scar_dev_fwht64_2stage_smem(wn_row[col] - w0_row[col], sgn, tid, smem64, 0);
+        #pragma unroll 1
+        for (int rf = 0; rf < rf_cnt; ++rf) {
+            const __half* ap_r = d_ap_f16 + (size_t)(rf0 + rf) * (size_t)I;
+            double p = scar_dev_coop64_reduce_sum_f64(
+                (double)d_rot_u * (double)scar_dev_sanitize(__half2float(ap_r[col])), warp, lane
+            );
+            bp_delta[rf] += (float)p * fast_lr_blend;
+        }
+    }
+    if (consolidate_65pct) {
+        for (int rf = 0; rf < rf_cnt; ++rf) {
+            float old_bp = scar_dev_sanitize(__half2float(d_bp_f16[(size_t)go * (size_t)r_fast + (size_t)(rf0 + rf)]));
+            float cand_bp = scar_dev_clamp_finite(0.35f * old_bp + bp_delta[rf], -64.0f, 64.0f);
+            __half h_new = __float2half(cand_bp);
+            float new_bp = scar_dev_sanitize(__half2float(h_new));
+            bp_delta[rf] = new_bp - old_bp;
+            if (tid == 0) s_nbp[rf] = new_bp;
+        }
+        __syncthreads();
+        for (int rf = tid; rf < rf_cnt; rf += 64) {
+            d_bp_f16[(size_t)go * (size_t)r_fast + (size_t)(rf0 + rf)] = __float2half(s_nbp[rf]);
+        }
+        __syncthreads();
+    } else {
+        if (tid == 0) {
+            for (int rf = 0; rf < rf_cnt; ++rf) {
+                float old_bp = scar_dev_sanitize(__half2float(d_bp_f16[(size_t)go * (size_t)r_fast + (size_t)(rf0 + rf)]));
+                d_bp_f16[(size_t)go * (size_t)r_fast + (size_t)(rf0 + rf)] = __float2half(
+                    scar_dev_clamp_finite(old_bp + bp_delta[rf], -64.0f, 64.0f)
+                );
+            }
+        }
+        __syncthreads();
     }
 }
 
@@ -2859,35 +2908,11 @@ __global__ void scar_uvv_commit_vernier_crystal_kernel(
                              ? (d_res_rot_scratch + (size_t)rr * (size_t)I)
                              : nullptr;
 
-    __shared__ float s_nbp[32];
     if (eff_rf > 0 && eff_rf <= 32) {
-        for (int rf = 0; rf < eff_rf; ++rf) bp_delta[rf] = 0.0f;
-        #pragma unroll 1
-        for (int b64 = 0; b64 < n_blk64; ++b64) {
-            int col = (b64 << 6) + tid;
-            float sgn = d_signs ? d_signs[col] : scar_rademacher_sign(0ULL, col & 63);
-            float d_rot_u = scar_dev_fwht64_2stage_smem(wn_row[col] - w0_row[col], sgn, tid, smem64, 0);
-            #pragma unroll 1
-            for (int rf = 0; rf < eff_rf; ++rf) {
-                const __half* ap_r = d_ap_f16 + (size_t)rf * (size_t)I;
-                double p = scar_dev_coop64_reduce_sum_f64((double)d_rot_u * (double)scar_dev_sanitize(__half2float(ap_r[col])), warp, lane);
-                bp_delta[rf] += (float)p * fast_lr_blend;
-            }
-        }
-        /* Continuous 65% consolidation of old_bp into Gosset E8 + Vernier with 0-ULP FP16 residual conservation */
-        for (int rf = 0; rf < eff_rf; ++rf) {
-            float old_bp = scar_dev_sanitize(__half2float(d_bp_f16[(size_t)go * (size_t)r_fast + (size_t)rf]));
-            float cand_bp = scar_dev_clamp_finite(0.35f * old_bp + bp_delta[rf], -64.0f, 64.0f);
-            __half h_new = __float2half(cand_bp);
-            float new_bp = scar_dev_sanitize(__half2float(h_new));
-            bp_delta[rf] = new_bp - old_bp;
-            if (tid == 0) s_nbp[rf] = new_bp;
-        }
-        __syncthreads();
-        for (int rf = tid; rf < eff_rf; rf += 64) {
-            d_bp_f16[(size_t)go * (size_t)r_fast + (size_t)rf] = __float2half(s_nbp[rf]);
-        }
-        __syncthreads();
+        scar_dev_project_and_consolidate_bp_tile64(
+            wn_row, w0_row, d_ap_f16, d_bp_f16, d_signs, smem64, bp_delta,
+            n_blk64, I, go, r_fast, 0, eff_rf, fast_lr_blend, true, tid, warp, lane
+        );
     } else if (eff_rf > 32) {
         if (res_rot_row != nullptr) {
             #pragma unroll 1
@@ -2900,42 +2925,11 @@ __global__ void scar_uvv_commit_vernier_crystal_kernel(
         #pragma unroll 1
         for (int rf0 = 0; rf0 < eff_rf; rf0 += 32) {
             int rf_cnt = (eff_rf - rf0 > 32) ? 32 : (eff_rf - rf0);
-            for (int rf = 0; rf < rf_cnt; ++rf) bp_delta[rf] = 0.0f;
-            #pragma unroll 1
-            for (int b64 = 0; b64 < n_blk64; ++b64) {
-                int col = (b64 << 6) + tid;
-                float sgn = d_signs ? d_signs[col] : scar_rademacher_sign(0ULL, col & 63);
-                float d_rot_u = scar_dev_fwht64_2stage_smem(wn_row[col] - w0_row[col], sgn, tid, smem64, 0);
-                #pragma unroll 1
-                for (int rf = 0; rf < rf_cnt; ++rf) {
-                    const __half* ap_r = d_ap_f16 + (size_t)(rf0 + rf) * (size_t)I;
-                    double p = scar_dev_coop64_reduce_sum_f64((double)d_rot_u * (double)scar_dev_sanitize(__half2float(ap_r[col])), warp, lane);
-                    bp_delta[rf] += (float)p * fast_lr_blend;
-                }
-            }
-            if (res_rot_row != nullptr) {
-                for (int rf = 0; rf < rf_cnt; ++rf) {
-                    float old_bp = scar_dev_sanitize(__half2float(d_bp_f16[(size_t)go * (size_t)r_fast + (size_t)(rf0 + rf)]));
-                    float cand_bp = scar_dev_clamp_finite(0.35f * old_bp + bp_delta[rf], -64.0f, 64.0f);
-                    __half h_new = __float2half(cand_bp);
-                    float new_bp = scar_dev_sanitize(__half2float(h_new));
-                    bp_delta[rf] = new_bp - old_bp;
-                    if (tid == 0) s_nbp[rf] = new_bp;
-                }
-                __syncthreads();
-                for (int rf = tid; rf < rf_cnt; rf += 64) {
-                    d_bp_f16[(size_t)go * (size_t)r_fast + (size_t)(rf0 + rf)] = __float2half(s_nbp[rf]);
-                }
-                __syncthreads();
-            } else {
-                if (tid == 0) {
-                    for (int rf = 0; rf < rf_cnt; ++rf) {
-                        float old_bp = scar_dev_sanitize(__half2float(d_bp_f16[(size_t)go * (size_t)r_fast + (size_t)(rf0 + rf)]));
-                        d_bp_f16[(size_t)go * (size_t)r_fast + (size_t)(rf0 + rf)] = __float2half(scar_dev_clamp_finite(old_bp + bp_delta[rf], -64.0f, 64.0f));
-                    }
-                }
-                __syncthreads();
-            }
+            scar_dev_project_and_consolidate_bp_tile64(
+                wn_row, w0_row, d_ap_f16, d_bp_f16, d_signs, smem64, bp_delta,
+                n_blk64, I, go, r_fast, rf0, rf_cnt, fast_lr_blend,
+                (res_rot_row != nullptr), tid, warp, lane
+            );
             if (res_rot_row != nullptr) {
                 for (int b64 = 0; b64 < n_blk64; ++b64) {
                     int col = (b64 << 6) + tid;
@@ -3023,8 +3017,7 @@ __global__ void scar_uvv_commit_vernier_crystal_kernel(
 
                 __half* sc_ptr = d_mom_sc_f16 + (size_t)go * (size_t)n_blk64 + (size_t)b64;
                 int8_t* mq = (int8_t*)d_mom_q + (size_t)go * (size_t)I + (size_t)(b64 << 6);
-                float sc_old = scar_dev_sanitize(__half2float(sc_ptr[0]));
-                float m_tan = (float)mq[tid] * sc_old;
+                float m_tan = scar_dev_unpack_mom_elem(d_mom_q, d_mom_sc_f16, 8u, (size_t)go, b64, n_blk64, col, I);
                 float m_rem = scar_dev_clamp_finite(m_tan - delta_e8_std, -2.0f, 2.0f);
 
                 float blk_max = scar_dev_coop64_reduce_amax_f32(fabsf(m_rem), warp, lane);
@@ -3101,9 +3094,7 @@ __global__ void scar_uvv_commit_vernier_crystal_kernel(
 
     /* Reduce row_flips across BOTH warps (octads 0..3 in warp 0, octads 4..7 in warp 1) and atomicAdd once per row */
     __shared__ uint32_t s_flips[2];
-    for (int m = 16; m >= 1; m >>= 1) {
-        row_flips += __shfl_xor_sync(SCAR_FULL_WARP_MASK, row_flips, m);
-    }
+    row_flips = scar_warp_reduce_sum_u32(row_flips);
     if (lane == 0) s_flips[warp] = row_flips;
     __syncthreads();
     if (tid == 0) {
@@ -4085,7 +4076,7 @@ __global__ void scar_atls_ap_mgs2_commit_f16_kernel(
         double n2_tot = mgs2_ortho_and_norm_sq();
         if (!(n2_tot > 1e-24)) {
             for (int c = tid; c < I; c += 256) {
-                row[c] = scar_rademacher_sign(0xA9F16000ULL + (uint64_t)rf, c);
+                row[c] = scar_rademacher_sign(SCAR_FAST_SCAR_AP_SEED + (uint64_t)rf, c);
             }
             __syncthreads();
             n2_tot = mgs2_ortho_and_norm_sq();

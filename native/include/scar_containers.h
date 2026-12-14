@@ -24,6 +24,13 @@ extern "C" {
 #define SCAR_ALIGN64(x) (((size_t)(x) + 63ULL) & ~63ULL)
 #define SCAR_ALIGN64_U64(x) (((uint64_t)(x) + 63ULL) & ~63ULL)
 
+/* Overflow-safe 64-byte pointer/address upward alignment (shared by C99/C++20/CUDA) */
+static inline int scar_align64_uptr(uintptr_t addr, uintptr_t* out_aligned) {
+    if (out_aligned == NULL || addr > UINTPTR_MAX - (uintptr_t)63u) return -1;
+    *out_aligned = (addr + (uintptr_t)63u) & ~(uintptr_t)63u;
+    return 0;
+}
+
 /* ============================================================================
  * 1. Hardware/Table CRC32 & Mmap Handle
  * ============================================================================ */

@@ -39,7 +39,7 @@
  * ============================================================================ */
 
 static double clean_f64(double v) {
-    return isfinite(v) ? v : 0.0;
+    return scar_isfinite_f64(v) ? v : 0.0;
 }
 
 static int parse_f32_bounded_cli(const char* flag, const char* s, float min_v, float max_v, float* out_v) {
@@ -672,7 +672,7 @@ static int bench_sol2_adaptive_and_raw_nan(const char* data_dir, Sol2ExtRes* out
         float* rec = (float*)malloc(bol.numel * sizeof(float));
         if (!rec) { scar_physics_tensor_free(&bol); return -1; }
         for (size_t i = 0u; i < bol.numel; ++i) {
-            if (isnan(bol.data[i])) out->bolocam_nan_total++;
+            if (scar_isnan_f32(bol.data[i])) out->bolocam_nan_total++;
         }
         for (int pass = 0; pass < 2; ++pass) {
             ScarSci2DConfig cfg;
@@ -694,10 +694,10 @@ static int bench_sol2_adaptive_and_raw_nan(const char* data_dir, Sol2ExtRes* out
             size_t kept = 0u, fin_n = 0u;
             double se = 0.0;
             for (size_t i = 0u; i < bol.numel; ++i) {
-                if (isnan(bol.data[i])) {
-                    if (isnan(rec[i])) kept++;
+                if (scar_isnan_f32(bol.data[i])) {
+                    if (scar_isnan_f32(rec[i])) kept++;
                 } else {
-                    if (!isfinite(rec[i])) { free(blob); free(rec); scar_physics_tensor_free(&bol); return -1; }
+                    if (!scar_isfinite_f32(rec[i])) { free(blob); free(rec); scar_physics_tensor_free(&bol); return -1; }
                     double d = (double)bol.data[i] - (double)rec[i];
                     se += d * d;
                     fin_n++;
@@ -735,7 +735,7 @@ static int bench_sol2_adaptive_and_raw_nan(const char* data_dir, Sol2ExtRes* out
         }
         uint32_t R = (uint32_t)sp.shape[0], C = (uint32_t)sp.shape[1];
         for (size_t i = 0u; i < sp.numel; ++i) {
-            if (isnan(sp.data[i])) out->spitzer_nan_total++;
+            if (scar_isnan_f32(sp.data[i])) out->spitzer_nan_total++;
         }
         ScarSci2DConfig cfg;
         scar_sci2d_default_config(&cfg, SCAR_SCI2D_CODEC_GOSSET_E8);
@@ -754,9 +754,9 @@ static int bench_sol2_adaptive_and_raw_nan(const char* data_dir, Sol2ExtRes* out
             return -1;
         }
         for (size_t i = 0u; i < sp.numel; ++i) {
-            if (isnan(sp.data[i])) {
-                if (isnan(rec[i])) out->spitzer_nan_kept_e8++;
-            } else if (!isfinite(rec[i])) {
+            if (scar_isnan_f32(sp.data[i])) {
+                if (scar_isnan_f32(rec[i])) out->spitzer_nan_kept_e8++;
+            } else if (!scar_isfinite_f32(rec[i])) {
                 free(blob); free(rec); scar_physics_tensor_free(&sp);
                 return -1;
             }
@@ -1243,8 +1243,7 @@ static int bench_sol6_mitbih_pvc_and_uscar_gdpr(const char* data_dir, Sol6ExtRes
         UScarHeaderV2 uhdr;
         memcpy(&uhdr, umv.base_ptr, sizeof(uhdr));
         if (uhdr.num_cartridges == 0u ||
-            uhdr.meta_offset > umv.byte_len ||
-            sizeof(UScarCartridgeMeta) > umv.byte_len - uhdr.meta_offset) {
+            !scar_range_in_bounds_u64(uhdr.meta_offset, (uint64_t)sizeof(UScarCartridgeMeta), (uint64_t)umv.byte_len)) {
             scar_phys_scache_free(&sc); scar_mmap_close(&umv); remove(upath);
             return -1;
         }

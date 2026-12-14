@@ -49,15 +49,15 @@ extern "C" {
 #define SCAR_LID_POINT3D_VEL_TB     222u  /* 2-bit [64, (r_s + 3)/4] */
 
 /* Per Macro-Cycle m in [0 .. num_cycles-1], base = 300 + m * 32.
- * SCAR_MAX_MACRO_CYCLES = 2038 guarantees 300 + (m * 32) + 25 <= 65509 <= 65535 (zero uint16_t layer_id wraparound!). */
-#ifndef SCAR_MAX_MACRO_CYCLES
-#define SCAR_MAX_MACRO_CYCLES       2038u
-#endif
+ * SCAR_MAX_MACRO_CYCLES (2038u, single-source in scar_api.h) guarantees 300 + (m * 32) + 25 <= 65509 <= 65535. */
 #ifndef SCAR_MAX_MOS_EXPERTS
 #define SCAR_MAX_MOS_EXPERTS        65535u
 #endif
 #ifndef SCAR_MAX_DIM_ALIGN64
 #define SCAR_MAX_DIM_ALIGN64        65472u
+#endif
+#ifndef SCAR_P3D_MAX_WS_BYTES
+#define SCAR_P3D_MAX_WS_BYTES       (4ULL * 1024ULL * 1024ULL)
 #endif
 
 /* Canonical UVV Sub-Voronoi Vernier & Symmetric INT8 Momentum Bounds (shared by C99 Lean & CUDA Titan) */
@@ -76,7 +76,7 @@ SCAR_HD uint32_t scar_model_align64_dim(uint32_t d) {
 }
 
 SCAR_HD uint32_t scar_model_qkv_rows(uint32_t dk, uint32_t db, uint32_t G) {
-    return (2u * dk + db + G + 63u) & ~63u;
+    return scar_core_model_qkv_rows(dk, db, G);
 }
 
 SCAR_HD uint32_t scar_model_flow_cond_cols(uint32_t d_partner, uint32_t db) {

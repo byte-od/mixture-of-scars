@@ -116,7 +116,7 @@ static int test_gate1_lean_config_and_container(void) {
             scar_unpack_sfield_bus_caps(ds[i].rank, hdr.flags, &rl, &bs);
             CHECK_TRUE(rl == 0u && bs == 0u, "Unpacked bus_caps != (0, 0)");
             const float* hs = (const float*)(const void*)(base + ds[i].byte_offset);
-            CHECK_TRUE(hs[13] == 1.0f && hs[14] == 0.0f && hs[15] == 0.0f, "Lean tier_mix != {1, 0, 0}");
+            CHECK_TRUE(hs[SCAR_HS_TIER_WY] == 1.0f && hs[SCAR_HS_TIER_RING] == 0.0f && hs[SCAR_HS_TIER_BIORTH] == 0.0f, "Lean tier_mix != {1, 0, 0}");
         }
     }
 
@@ -223,7 +223,7 @@ static int test_gate3_and_gate4_training_and_zero_drift_export(void) {
         float x_ext[64], u_ext[64], dy_ext[64], dx_ext[64];
         memset(x_ext, 0, sizeof(x_ext));
         memset(dy_ext, 0, sizeof(dy_ext));
-        x_ext[0] = 1e20f; x_ext[1] = -1e20f; x_ext[2] = -0.0f; x_ext[3] = scar_bits_to_f32(0x7FC00000u);
+        x_ext[0] = 1e20f; x_ext[1] = -1e20f; x_ext[2] = -0.0f; x_ext[3] = scar_bits_to_f32(SCAR_IEEE_F32_QNAN_BITS);
         dy_ext[0] = 1e18f; dy_ext[1] = 2e18f;
         scar_unit_row_2e_f32(x_ext, u_ext, 64, SCAR_UNIT_NORM_EPS_F32);
         scar_unit_row_bwd_2e_f32(x_ext, u_ext, dy_ext, dx_ext, 64, SCAR_UNIT_NORM_EPS_F32);
@@ -1092,8 +1092,8 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
             for (uint32_t i = 0u; i < hcg.num_descriptors; ++i) {
                 if (dcg[i].layer_id == SCAR_LID_HEAD_SCALARS) {
                     const float* hsp = (const float*)(const void*)(bcg + dcg[i].byte_offset);
-                    if (pass == 0) cg_pre = hsp[4];
-                    else cg_post = hsp[4];
+                    if (pass == 0) cg_pre = hsp[SCAR_HS_CAP_GAIN];
+                    else cg_post = hsp[SCAR_HS_CAP_GAIN];
                 }
             }
             scar_mmap_close(&mvcg);
@@ -1842,6 +1842,61 @@ static int test_gate7_m71_multicycle_and_goldenslice_adjoint(void) {
             }
 
             unlink(p_ag_f); unlink(p_ag_b); unlink(p_ag_u); unlink(p_ag_bu);
+
+            /* Gate 7d (Full-Native 5-Auditor Hardening):
+             * 1. O(1) 12-slot 2-level sqrt(N_chunks) WY backward with N_chunks > 12 (T=768, wy_chunk_size=16)
+             *    exercises BOTH cached_local==1 and cached_local==0 replay branches cleanly!
+             * 2. --3d-out to unwritable path fails closed (non-zero CLI exit, no silent swallow). */
+            {
+                ScarEngineConfig c_wy;
+                scar_lean_default_config(&c_wy, 64u);
+                c_wy.num_cycles    = 1u;
+                c_wy.wy_chunk_size = 16u;
+                c_wy.f2_coalesce_theta = 0.0f; /* Force high pulse count (> 12 chunks!) */
+                ScarLeanCpuTrainer* tr_wy = NULL;
+                CHECK_TRUE(scar_lean_cpu_init_from_t0(&c_wy, (const uint8_t*)"wy_o1_ckpt_seed", 15u, NULL, &tr_wy) == 0 && tr_wy != NULL,
+                           "Gate 7d WY O(1) init failed");
+                ScarBusStateO1 st_wy;
+                CHECK_TRUE(scar_lean_cpu_bus_state_init(tr_wy, 1u, &st_wy) == 0, "Gate 7d WY O(1) bus init failed");
+                const uint32_t T_long = 768u;
+                uint8_t* seq_long = (uint8_t*)malloc(T_long);
+                CHECK_TRUE(seq_long != NULL, "Gate 7d OOM");
+                for (uint32_t i = 0u; i < T_long; ++i) {
+                    seq_long[i] = (uint8_t)('A' + (i % 26u));
+                }
+                size_t sb_wy0 = st_wy.total_allocated_bytes;
+                ScarLeanStepMetrics m_wy0, m_wy1;
+                CHECK_TRUE(scar_lean_cpu_train_step_no_grad(tr_wy, &st_wy, seq_long, NULL, 1u, T_long, 0.05f, 0.05f, &m_wy0) == 0 &&
+                           scar_isfinite_f32(m_wy0.loss_total) && m_wy0.grad_norm > 0.0f &&
+                           st_wy.total_allocated_bytes == sb_wy0,
+                           "Gate 7d O(1) 12-slot WY step 0 failed");
+                CHECK_TRUE(scar_lean_cpu_train_step_no_grad(tr_wy, &st_wy, seq_long, NULL, 1u, T_long, 0.05f, 0.05f, &m_wy1) == 0 &&
+                           scar_isfinite_f32(m_wy1.loss_total) && m_wy1.loss_total < m_wy0.loss_total &&
+                           st_wy.total_allocated_bytes == sb_wy0,
+                           "Gate 7d O(1) 12-slot WY step 1 did not decrease loss");
+                free(seq_long);
+                scar_cpu_bus_state_free(&st_wy);
+                scar_lean_cpu_free(tr_wy);
+
+                /* Verify --3d-out error is surfaced (not silently swallowed!) */
+                char p_3d_m[256];
+                CHECK_TRUE(scar_fmt_tmp_path(p_3d_m, sizeof(p_3d_m), "scar_g7d_3d_%d.sfield.scar", (int)getpid()) == 0,
+                           "Gate 7d tmp path failed");
+                unlink(p_3d_m);
+                ScarEngineConfig c_3d;
+                scar_lean_default_config(&c_3d, 64u);
+                c_3d.enable_point_3d = 1u;
+                CHECK_TRUE(scar_build_crystal_model_v9(p_3d_m, &c_3d, (const uint8_t*)"g7d_3d", 6u) == 0,
+                           "Gate 7d init 3d model failed");
+                char cmd_ply[1024];
+                snprintf(cmd_ply, sizeof(cmd_ply),
+                         "%s infer --backend cpu --model %s --prompt hi --gen-bytes 2 --3d --3d-points 16 --3d-steps 2 --3d-out /nonexistent_scar_dir_7d_%d/out.ply >/dev/null 2>&1",
+                         lean_bin, p_3d_m, (int)getpid());
+                int rc_ply = system(cmd_ply);
+                CHECK_TRUE(rc_ply != -1 && WIFEXITED(rc_ply) && WEXITSTATUS(rc_ply) != 0,
+                           "Gate 7d: --3d-out unwritable path was silently swallowed (exited 0)!");
+                unlink(p_3d_m);
+            }
         }
 
         unlink(p_final); unlink(p_best); unlink(p_us); unlink(p_best_us); unlink(p_stel);

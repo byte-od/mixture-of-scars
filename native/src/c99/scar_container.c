@@ -546,8 +546,8 @@ int scar_write_buffer_atomic(const char* dst_path, const void* data, size_t byte
     if (dst_path == NULL || dst_path[0] == '\0') return -1;
     if (data == NULL && byte_len > 0u) return -1;
     size_t dlen = strlen(dst_path);
-    if (dlen > SIZE_MAX - 64u) return -1;
-    size_t tmp_cap = dlen + 64u;
+    size_t tmp_cap = 0u;
+    if (scar_checked_add_sz(dlen, 64u, &tmp_cap) != 0) return -1;
     char* tmp_path = (char*)malloc(tmp_cap);
     if (tmp_path == NULL) return -1;
 
@@ -585,8 +585,8 @@ int scar_copy_file_atomic(const char* src_path, const char* dst_path) {
     if (scar_paths_may_alias(src_path, dst_path)) return -1;
 
     size_t dlen = strlen(dst_path);
-    if (dlen > SIZE_MAX - 64u) return -1;
-    size_t tmp_cap = dlen + 64u;
+    size_t tmp_cap = 0u;
+    if (scar_checked_add_sz(dlen, 64u, &tmp_cap) != 0) return -1;
     char* tmp_path = (char*)malloc(tmp_cap);
     if (tmp_path == NULL) return -1;
 
@@ -1209,10 +1209,11 @@ size_t scar_v6_2d_scratch_bytes(uint32_t rows, uint32_t cols, uint32_t max_scar_
             return 0u;
         }
     }
-    if (fit_bytes > SIZE_MAX - total) {
+    size_t out_total = 0u;
+    if (scar_checked_add_sz(total, fit_bytes, &out_total) != 0) {
         return 0u;
     }
-    return total + fit_bytes;
+    return out_total;
 }
 
 size_t scar_v6_encode_2d_f32_with_arena(
@@ -1783,7 +1784,7 @@ size_t scar_v6_decode_f32_with_arena(
             }
             row_deq_bytes = (size_t)rdeq64;
             if ((size_t)row_deq_off < 128u || (row_deq_off & 63u) != 0u ||
-                (size_t)row_deq_off > src_len || row_deq_bytes > src_len - (size_t)row_deq_off) {
+                !scar_range_in_bounds_u64((uint64_t)row_deq_off, (uint64_t)row_deq_bytes, (uint64_t)src_len)) {
                 return 0;
             }
             if (h2d.scar_rank == 0u) {
@@ -1797,7 +1798,7 @@ size_t scar_v6_decode_f32_with_arena(
                 }
                 gamma_bytes = (size_t)g64;
                 if ((size_t)gamma_off < 128u || (gamma_off & 63u) != 0u ||
-                    (size_t)gamma_off > src_len || gamma_bytes > src_len - (size_t)gamma_off) {
+                    !scar_range_in_bounds_u64((uint64_t)gamma_off, (uint64_t)gamma_bytes, (uint64_t)src_len)) {
                     return 0;
                 }
             }
@@ -1808,7 +1809,7 @@ size_t scar_v6_decode_f32_with_arena(
         }
         deq_bytes = (size_t)deq64;
         if ((size_t)h2d.deq_offset < 128u || (h2d.deq_offset & 63u) != 0u ||
-            (size_t)h2d.deq_offset > src_len || deq_bytes > src_len - (size_t)h2d.deq_offset) {
+            !scar_range_in_bounds_u64((uint64_t)h2d.deq_offset, (uint64_t)deq_bytes, (uint64_t)src_len)) {
             return 0;
         }
         if (h2d.scar_rank == 0u) {
@@ -1824,9 +1825,9 @@ size_t scar_v6_decode_f32_with_arena(
             ta_bytes = (size_t)ta64;
             tb_bytes = (size_t)tb64;
             if ((size_t)h2d.ta_offset < 128u || (h2d.ta_offset & 63u) != 0u ||
-                (size_t)h2d.ta_offset > src_len || ta_bytes > src_len - (size_t)h2d.ta_offset ||
+                !scar_range_in_bounds_u64((uint64_t)h2d.ta_offset, (uint64_t)ta_bytes, (uint64_t)src_len) ||
                 (size_t)h2d.tb_offset < 128u || (h2d.tb_offset & 63u) != 0u ||
-                (size_t)h2d.tb_offset > src_len || tb_bytes > src_len - (size_t)h2d.tb_offset) {
+                !scar_range_in_bounds_u64((uint64_t)h2d.tb_offset, (uint64_t)tb_bytes, (uint64_t)src_len)) {
                 return 0;
             }
         }
@@ -1844,10 +1845,10 @@ size_t scar_v6_decode_f32_with_arena(
     }
     size_t spike_bytes = (size_t)hdr.num_spikes * sizeof(ScarSpikeExactV6);
 
-    if ((size_t)hdr.codes_offset < min_off || (size_t)hdr.codes_offset > src_len || code_bytes > src_len - (size_t)hdr.codes_offset ||
-        (size_t)hdr.scales_offset < min_off || (size_t)hdr.scales_offset > src_len || scale_bytes > src_len - (size_t)hdr.scales_offset ||
-        (size_t)hdr.masks_offset < min_off || (size_t)hdr.masks_offset > src_len || mask_bytes > src_len - (size_t)hdr.masks_offset ||
-        (size_t)hdr.spikes_offset < min_off || (size_t)hdr.spikes_offset > src_len || spike_bytes > src_len - (size_t)hdr.spikes_offset ||
+    if ((size_t)hdr.codes_offset < min_off || !scar_range_in_bounds_u64((uint64_t)hdr.codes_offset, (uint64_t)code_bytes, (uint64_t)src_len) ||
+        (size_t)hdr.scales_offset < min_off || !scar_range_in_bounds_u64((uint64_t)hdr.scales_offset, (uint64_t)scale_bytes, (uint64_t)src_len) ||
+        (size_t)hdr.masks_offset < min_off || !scar_range_in_bounds_u64((uint64_t)hdr.masks_offset, (uint64_t)mask_bytes, (uint64_t)src_len) ||
+        (size_t)hdr.spikes_offset < min_off || !scar_range_in_bounds_u64((uint64_t)hdr.spikes_offset, (uint64_t)spike_bytes, (uint64_t)src_len) ||
         (hdr.scales_offset & 3u) != 0u || (hdr.masks_offset & 7u) != 0u || (hdr.spikes_offset & 3u) != 0u) {
         return 0;
     }
@@ -3778,8 +3779,7 @@ int scar_sfield_v9_verify_layout_bytes_ex(const uint8_t* base, size_t byte_len, 
         if (td.byte_offset < 64ULL ||
             (td.byte_offset & 63ULL) != 0ULL ||
             td.byte_len == 0ULL ||
-            td.byte_offset > (uint64_t)byte_len ||
-            td.byte_len > (uint64_t)byte_len - td.byte_offset) {
+            !scar_range_in_bounds_u64(td.byte_offset, td.byte_len, (uint64_t)byte_len)) {
             free(spans);
             return -9;
         }

@@ -17,71 +17,7 @@
  *    Removes Triton V <= 4096 cap; exact to < 1e-6 across V in [2 .. 131072+]!
  * ============================================================================ */
 
-/* Single-source 256T FP64 Tsallis-1.5 (Entmax-1.5) bisection + tie-uniform fallback (pure .shared) */
-SCAR_DEV void scar_dev_tsallis15_bisect256_f64(
-    const float* z_row,
-    uint32_t V,
-    double zmax,
-    float score_scale,
-    int tid,
-    int warp,
-    int lane,
-    double* out_tau_star,
-    double* out_p_sum_tot,
-    double* out_u3_tot,
-    bool* out_use_tie,
-    double* out_inv_tie
-) {
-    auto load_zi = [&](uint32_t i) -> double {
-        float zv = scar_dev_sanitize(z_row[i]);
-        if (score_scale != 1.0f) {
-            zv = scar_dev_sanitize((float)((double)score_scale * (double)zv));
-        }
-        return (double)zv - zmax;
-    };
-
-    double lo = SCAR_TSALLIS15_LO_F64;
-    double hi = -2.0 / sqrt((double)V);
-    #pragma unroll 1
-    for (int it = 0; it < SCAR_TSALLIS15_BISECT_ITERS_F64; ++it) {
-        double mid = 0.5 * (lo + hi);
-        double part = 0.0;
-        for (uint32_t i = (uint32_t)tid; i < V; i += 256u) {
-            double u = 0.5 * (load_zi(i) - mid);
-            if (u > 0.0) part += u * u;
-        }
-        double tot_p = scar_dev_coop256_reduce_sum_f64(part, warp, lane);
-        if (tot_p > 1.0) lo = mid; else hi = mid;
-    }
-
-    double tau_star = 0.5 * (lo + hi);
-    double p_sum_loc = 0.0;
-    double u3_sum_loc = 0.0;
-    double tie_loc = 0.0;
-    for (uint32_t i = (uint32_t)tid; i < V; i += 256u) {
-        double zi = load_zi(i);
-        if (zi >= -1e-7) tie_loc += 1.0;
-        double u = 0.5 * (zi - tau_star);
-        if (u > 0.0) {
-            double p = u * u;
-            p_sum_loc += p;
-            u3_sum_loc += u * p;
-        }
-    }
-    double p_sum_tot = scar_dev_coop256_reduce_sum_f64(p_sum_loc, warp, lane);
-    double u3_tot    = scar_dev_coop256_reduce_sum_f64(u3_sum_loc, warp, lane);
-    bool   use_tie   = !(p_sum_tot > SCAR_TSALLIS15_PSUM_EPS_F64);
-    double inv_tie   = 0.0;
-    if (use_tie) {
-        double n_tie = scar_dev_coop256_reduce_sum_f64(tie_loc, warp, lane);
-        inv_tie = (n_tie >= 1.0) ? (1.0 / n_tie) : (1.0 / (double)((V > 0u) ? V : 1u));
-    }
-    *out_tau_star  = tau_star;
-    *out_p_sum_tot = p_sum_tot;
-    *out_u3_tot    = u3_tot;
-    *out_use_tie   = use_tie;
-    *out_inv_tie   = inv_tie;
-}
+/* Single-source 256T FP64 Tsallis-1.5 bisection lives in scar_cuda_common.cuh (scar_dev_coop_tsallis15_bisect_f64<256>) */
 
 __global__ void scar_tsallis15_cap_fwd_bwd_kernel(
     const float* __restrict__ d_scores,     /* [N, V] */
@@ -90,7 +26,6 @@ __global__ void scar_tsallis15_cap_fwd_bwd_kernel(
     float vacuum_kappa,
     float* __restrict__ d_probs_out,        /* [N, V] or NULL */
     uint8_t* __restrict__ d_actions_out,    /* [N] or NULL */
-    int32_t* __restrict__ d_actions_i32_out,/* [N] or NULL */
     float* __restrict__ d_grad_scores_out,  /* [N, V] or NULL */
     float* __restrict__ d_loss_accum,       /* [4] {loss_fy_sum, loss_vac_sum, in_cone_cnt, ooc_cnt} or NULL */
     int N,
@@ -124,7 +59,7 @@ __global__ void scar_tsallis15_cap_fwd_bwd_kernel(
         /* Pass 2 & 3: FP64 Tsallis-1.5 bisection + normalized Fenchel-Young + tie-uniform fallback */
         double tau_star = 0.0, p_sum_tot = 0.0, u3_tot = 0.0, inv_tie = 0.0;
         bool use_tie = false;
-        scar_dev_tsallis15_bisect256_f64(
+        scar_dev_coop_tsallis15_bisect_f64<256>(
             z_row, (uint32_t)V, zmax, 1.0f, tid, warp, lane,
             &tau_star, &p_sum_tot, &u3_tot, &use_tie, &inv_tie
         );
@@ -139,7 +74,7 @@ __global__ void scar_tsallis15_cap_fwd_bwd_kernel(
             double zi = (double)scar_dev_sanitize(z_row[i]) - zmax;
             float p_i;
             if (use_tie) {
-                p_i = (zi >= -1e-7) ? (float)inv_tie : 0.0f;
+                p_i = (zi >= -SCAR_TSALLIS15_TIE_TOL_F64) ? (float)inv_tie : 0.0f;
             } else {
                 double u = 0.5 * (zi - tau_star);
                 p_i = (u > 0.0) ? (float)((u * u) / p_sum_tot) : 0.0f;
@@ -159,16 +94,11 @@ __global__ void scar_tsallis15_cap_fwd_bwd_kernel(
             }
         }
 
-        /* Emit action (full int32_t if requested + collision-safe non-zero uint8_t avoiding best_idx >= 256 wrap to 0x00!) */
-        if ((d_actions_out || d_actions_i32_out) && (tid == (best_idx & 255))) {
+        /* Emit collision-safe non-zero uint8_t action (avoiding best_idx >= 256 wrap to 0x00!) */
+        if (d_actions_out && (tid == (best_idx & 255))) {
             /* Abstain to 0x00 when channel 0 wins OR peak score falls below vacuum_kappa */
             bool abstain = (best_idx == 0) || (vacuum_kappa > 0.0f && (float)zmax < vacuum_kappa && max_p < 0.15f);
-            if (d_actions_i32_out) {
-                d_actions_i32_out[n] = abstain ? 0 : best_idx;
-            }
-            if (d_actions_out) {
-                d_actions_out[n] = abstain ? 0u : scar_vocab_token_to_nonvac_byte((uint32_t)best_idx);
-            }
+            d_actions_out[n] = abstain ? 0u : scar_vocab_token_to_nonvac_byte((uint32_t)best_idx);
         }
 
         if (tid == 0 && d_loss_accum && tgt >= 0 && tgt < V) {
@@ -187,30 +117,6 @@ __global__ void scar_tsallis15_cap_fwd_bwd_kernel(
     }
 }
 
-static int cuda_tsallis15_cap_fwd_bwd_impl(
-    const float* d_scores,
-    const int32_t* d_targets,
-    const uint8_t* d_ooc_mask,
-    float vacuum_kappa,
-    float* d_probs_out,
-    uint8_t* d_actions_out,
-    int32_t* d_actions_i32_out,
-    float* d_grad_scores_out,
-    float* d_loss_accum,
-    int N,
-    int V,
-    cudaStream_t stream
-) {
-    if (N <= 0 || V <= 0) return 0;
-    uint32_t gx = ((size_t)N > 2147483647ULL) ? 2147483647u : (uint32_t)N;
-    scar_tsallis15_cap_fwd_bwd_kernel<<<gx, 256, 0, stream>>>(
-        d_scores, d_targets, d_ooc_mask, vacuum_kappa,
-        d_probs_out, d_actions_out, d_actions_i32_out, d_grad_scores_out, d_loss_accum, N, V
-    );
-    SCAR_CUDA_CHECK(cudaGetLastError());
-    return 0;
-}
-
 int cuda_tsallis15_cap_fwd_bwd(
     const float* d_scores,
     const int32_t* d_targets,
@@ -224,29 +130,14 @@ int cuda_tsallis15_cap_fwd_bwd(
     int V,
     cudaStream_t stream
 ) {
-    return cuda_tsallis15_cap_fwd_bwd_impl(
+    if (N <= 0 || V <= 0) return 0;
+    uint32_t gx = ((size_t)N > 2147483647ULL) ? 2147483647u : (uint32_t)N;
+    scar_tsallis15_cap_fwd_bwd_kernel<<<gx, 256, 0, stream>>>(
         d_scores, d_targets, d_ooc_mask, vacuum_kappa,
-        d_probs_out, d_actions_out, nullptr, d_grad_scores_out, d_loss_accum, N, V, stream
+        d_probs_out, d_actions_out, d_grad_scores_out, d_loss_accum, N, V
     );
-}
-
-int cuda_tsallis15_cap_fwd_bwd_i32(
-    const float* d_scores,
-    const int32_t* d_targets,
-    const uint8_t* d_ooc_mask,
-    float vacuum_kappa,
-    float* d_probs_out,
-    int32_t* d_actions_i32_out,
-    float* d_grad_scores_out,
-    float* d_loss_accum,
-    int N,
-    int V,
-    cudaStream_t stream
-) {
-    return cuda_tsallis15_cap_fwd_bwd_impl(
-        d_scores, d_targets, d_ooc_mask, vacuum_kappa,
-        d_probs_out, nullptr, d_actions_i32_out, d_grad_scores_out, d_loss_accum, N, V, stream
-    );
+    SCAR_CUDA_CHECK(cudaGetLastError());
+    return 0;
 }
 
 /* ============================================================================
@@ -542,7 +433,7 @@ __global__ void scar_frontend_reflex_tsallis_and_dz_kernel(
 
         double tau_star = 0.0, p_sum_tot = 0.0, u3_tot = 0.0, inv_tie = 0.0;
         bool use_tie = false;
-        scar_dev_tsallis15_bisect256_f64(
+        scar_dev_coop_tsallis15_bisect_f64<256>(
             z_buf, V, zmax, r_temp, tid, warp, lane,
             &tau_star, &p_sum_tot, &u3_tot, &use_tie, &inv_tie
         );
@@ -553,7 +444,7 @@ __global__ void scar_frontend_reflex_tsallis_and_dz_kernel(
                 double zi = (double)scar_dev_sanitize((float)((double)r_temp * (double)scar_dev_sanitize(z_buf[v_idx]))) - zmax;
                 float p_tgt;
                 if (use_tie) {
-                    p_tgt = (zi >= -1e-7) ? (float)inv_tie : 0.0f;
+                    p_tgt = (zi >= -SCAR_TSALLIS15_TIE_TOL_F64) ? (float)inv_tie : 0.0f;
                 } else {
                     double u_v = 0.5 * (zi - tau_star);
                     p_tgt = (u_v > 0.0) ? (float)((u_v * u_v) / p_sum_tot) : 0.0f;
@@ -580,7 +471,7 @@ __global__ void scar_frontend_reflex_tsallis_and_dz_kernel(
                 double zi = (double)scar_dev_sanitize((float)((double)r_temp * cos_v_d)) - zmax;
                 float p_v;
                 if (use_tie) {
-                    p_v = (zi >= -1e-7) ? (float)inv_tie : 0.0f;
+                    p_v = (zi >= -SCAR_TSALLIS15_TIE_TOL_F64) ? (float)inv_tie : 0.0f;
                 } else {
                     double u_v = 0.5 * (zi - tau_star);
                     p_v = (u_v > 0.0) ? (float)((u_v * u_v) / p_sum_tot) : 0.0f;

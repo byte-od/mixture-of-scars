@@ -90,7 +90,7 @@ int scar_dsp_welch_psd_f64(
     double* out_freqs,
     double* out_psd
 ) {
-    if (x == NULL || out_freqs == NULL || out_psd == NULL || !isfinite(fs_hz) || fs_hz <= 0.0) return -1;
+    if (x == NULL || out_freqs == NULL || out_psd == NULL || !scar_isfinite_f64(fs_hz) || fs_hz <= 0.0) return -1;
     if (nperseg < 4u || (nperseg & (nperseg - 1u)) != 0u || n < nperseg || nperseg > SIZE_MAX / sizeof(double)) {
         return -1;
     }
@@ -118,12 +118,12 @@ int scar_dsp_welch_psd_f64(
     for (size_t start = 0u; ; start += hop) {
         double mean = 0.0;
         for (size_t i = 0u; i < nperseg; ++i) {
-            double v = isfinite(x[start + i]) ? x[start + i] : 0.0;
+            double v = scar_isfinite_f64(x[start + i]) ? x[start + i] : 0.0;
             mean += v;
         }
         mean /= (double)nperseg;
         for (size_t i = 0u; i < nperseg; ++i) {
-            double v = isfinite(x[start + i]) ? x[start + i] : 0.0;
+            double v = scar_isfinite_f64(x[start + i]) ? x[start + i] : 0.0;
             re[i] = (v - mean) * win[i];
             im[i] = 0.0;
         }
@@ -157,10 +157,10 @@ static inline CpxD cpx_sub(CpxD a, CpxD b) { return (CpxD){a.re - b.re, a.im - b
 static inline CpxD cpx_mul(CpxD a, CpxD b) { return (CpxD){a.re*b.re - a.im*b.im, a.re*b.im + a.im*b.re}; }
 static inline int cpx_div_safe(CpxD a, CpxD b, CpxD* out) {
     double d = b.re * b.re + b.im * b.im;
-    if (!(d > 0.0) || !isfinite(d)) return -1;
+    if (!(d > 0.0) || !scar_isfinite_f64(d)) return -1;
     out->re = (a.re * b.re + a.im * b.im) / d;
     out->im = (a.im * b.re - a.re * b.im) / d;
-    return (isfinite(out->re) && isfinite(out->im)) ? 0 : -1;
+    return (scar_isfinite_f64(out->re) && scar_isfinite_f64(out->im)) ? 0 : -1;
 }
 static inline CpxD cpx_sqrt(CpxD z) {
     double r = hypot(z.re, z.im);
@@ -171,7 +171,7 @@ static inline CpxD cpx_sqrt(CpxD z) {
 }
 
 int scar_dsp_butter4_bandpass_sos(double f_lo_hz, double f_hi_hz, double fs_hz, double out_sos[4][6]) {
-    if (out_sos == NULL || !isfinite(fs_hz) || !isfinite(f_lo_hz) || !isfinite(f_hi_hz) ||
+    if (out_sos == NULL || !scar_isfinite_f64(fs_hz) || !scar_isfinite_f64(f_lo_hz) || !scar_isfinite_f64(f_hi_hz) ||
         fs_hz <= 0.0 || f_lo_hz <= 0.0 || f_hi_hz <= f_lo_hz || f_hi_hz >= 0.5 * fs_hz) {
         return -1;
     }
@@ -180,7 +180,7 @@ int scar_dsp_butter4_bandpass_sos(double f_lo_hz, double f_hi_hz, double fs_hz, 
     double w2 = two_fs * tan(M_PI * f_hi_hz / fs_hz);
     double bw = w2 - w1;
     double w0_sq = w1 * w2;
-    if (!isfinite(bw) || !(bw > 0.0) || !isfinite(w0_sq) || !(w0_sq > 0.0)) return -1;
+    if (!scar_isfinite_f64(bw) || !(bw > 0.0) || !scar_isfinite_f64(w0_sq) || !(w0_sq > 0.0)) return -1;
 
     CpxD z_poles[4];
     int pi = 0;
@@ -207,7 +207,7 @@ int scar_dsp_butter4_bandpass_sos(double f_lo_hz, double f_hi_hz, double fs_hz, 
         double a1 = -2.0 * z_poles[m].re;
         double a2 = z_poles[m].re * z_poles[m].re + z_poles[m].im * z_poles[m].im;
         /* Jury stability criterion for strictly stable causal biquad: |z_p| < 1 */
-        if (!isfinite(a1) || !isfinite(a2) || !(a2 < 1.0) || !(fabs(a1) < 1.0 + a2)) {
+        if (!scar_isfinite_f64(a1) || !scar_isfinite_f64(a2) || !(a2 < 1.0) || !(fabs(a1) < 1.0 + a2)) {
             return -1;
         }
         double b0 = 1.0, b1 = 0.0, b2 = -1.0;
@@ -216,7 +216,7 @@ int scar_dsp_butter4_bandpass_sos(double f_lo_hz, double f_hi_hz, double fs_hz, 
         CpxD h;
         if (cpx_div_safe(num, den, &h) != 0) return -1;
         double mag = hypot(h.re, h.im);
-        if (!(mag > 1e-18) || !isfinite(mag)) return -1;
+        if (!(mag > 1e-18) || !scar_isfinite_f64(mag)) return -1;
         double inv_g = 1.0 / mag;
         out_sos[m][0] = b0 * inv_g;
         out_sos[m][1] = b1 * inv_g;
@@ -225,7 +225,7 @@ int scar_dsp_butter4_bandpass_sos(double f_lo_hz, double f_hi_hz, double fs_hz, 
         out_sos[m][4] = a1;
         out_sos[m][5] = a2;
         for (int j = 0; j < 6; ++j) {
-            if (!isfinite(out_sos[m][j])) return -1;
+            if (!scar_isfinite_f64(out_sos[m][j])) return -1;
         }
     }
     return 0;
@@ -239,7 +239,7 @@ void scar_dsp_sosfilt_f64(const double sos[][6], size_t n_sections, const double
         double a1 = sos[s][4], a2 = sos[s][5];
         double z1 = 0.0, z2 = 0.0;
         for (size_t i = 0u; i < n; ++i) {
-            double xi = isfinite(y[i]) ? y[i] : 0.0;
+            double xi = scar_isfinite_f64(y[i]) ? y[i] : 0.0;
             double yi = b0 * xi + z1;
             z1 = b1 * xi - a1 * yi + z2;
             z2 = b2 * xi - a2 * yi;
@@ -260,7 +260,7 @@ int scar_dsp_ligo_whiten_bandpass_f64(
 ) {
     /* C6/S3-BUG-04 fix: strict fail-closed entry validation & pre-compute bandpass SOS */
     if (strain == NULL || psd_ref == NULL || out_whitened == NULL || n_samples == 0u) return -1;
-    if (nperseg < 4u || (nperseg & (nperseg - 1u)) != 0u || !isfinite(fs_hz) || fs_hz <= 0.0) return -1;
+    if (nperseg < 4u || (nperseg & (nperseg - 1u)) != 0u || !scar_isfinite_f64(fs_hz) || fs_hz <= 0.0) return -1;
     if (n_samples > (SIZE_MAX >> 1) / sizeof(double)) return -1;
 
     double sos[4][6];
@@ -279,7 +279,7 @@ int scar_dsp_ligo_whiten_bandpass_f64(
     if (!re || !im) { free(re); free(im); return -1; }
 
     for (size_t i = 0u; i < n_samples; ++i) {
-        re[i] = isfinite(strain[i]) ? strain[i] : 0.0;
+        re[i] = scar_isfinite_f64(strain[i]) ? strain[i] : 0.0;
     }
     scar_dsp_fft_radix2_f64(re, im, n_fft, 0);
 
@@ -291,7 +291,7 @@ int scar_dsp_ligo_whiten_bandpass_f64(
         double f = (double)k * df_fft;
         double pos = f / df_psd;
         size_t i0 = 0u;
-        if (!isfinite(pos) || pos <= 0.0) {
+        if (!scar_isfinite_f64(pos) || pos <= 0.0) {
             i0 = 0u;
             pos = 0.0;
         } else if (pos >= (double)(psd_bins - 1u)) {
@@ -304,8 +304,8 @@ int scar_dsp_ligo_whiten_bandpass_f64(
         double frac = pos - (double)i0;
         if (frac < 0.0) frac = 0.0;
         if (frac > 1.0) frac = 1.0;
-        double p0 = isfinite(psd_ref[i0]) ? psd_ref[i0] : 0.0;
-        double p1 = isfinite(psd_ref[i0 + 1u]) ? psd_ref[i0 + 1u] : 0.0;
+        double p0 = scar_isfinite_f64(psd_ref[i0]) ? psd_ref[i0] : 0.0;
+        double p1 = scar_isfinite_f64(psd_ref[i0 + 1u]) ? psd_ref[i0 + 1u] : 0.0;
         double asd0 = sqrt(fmax(p0, 1e-50));
         double asd1 = sqrt(fmax(p1, 1e-50));
         double asd = asd0 + frac * (asd1 - asd0);
@@ -330,10 +330,10 @@ int scar_dsp_ligo_whiten_bandpass_f64(
 
 /* H12/S3-BUG-14/R1 fix: NaN-safe, cancellation-free immediate+periodic refresh, DBL_MIN scale-equivariant STA/LTA */
 static double stalta_energy_f64(float v) {
-    if (!isfinite(v)) return 0.0;
+    if (!scar_isfinite_f32(v)) return 0.0;
     double d = (double)v;
     double e = d * d;
-    return isfinite(e) ? e : (double)FLT_MAX;
+    return scar_isfinite_f64(e) ? e : (double)FLT_MAX;
 }
 
 int scar_dsp_stalta_f32(const float* x, size_t n, uint32_t sta_len, uint32_t lta_len, float* out_ratio) {
@@ -356,7 +356,7 @@ int scar_dsp_stalta_f32(const float* x, size_t n, uint32_t sta_len, uint32_t lta
         }
         int periodic = (i + 1u >= (size_t)lta_len && ((i + 1u) % (size_t)lta_len == 0u));
         if (i + 1u >= (size_t)sta_len &&
-            (periodic || sta_sum < 0.0 || !isfinite(sta_sum) ||
+            (periodic || sta_sum < 0.0 || !scar_isfinite_f64(sta_sum) ||
              (old_s_e > 0.0 && old_s_e >= 0.25 * prev_sta))) {
             sta_sum = 0.0;
             for (size_t k = 0u; k < (size_t)sta_len; ++k) {
@@ -364,7 +364,7 @@ int scar_dsp_stalta_f32(const float* x, size_t n, uint32_t sta_len, uint32_t lta
             }
         }
         if (i + 1u >= (size_t)lta_len &&
-            (periodic || lta_sum < 0.0 || !isfinite(lta_sum) || lta_sum < sta_sum ||
+            (periodic || lta_sum < 0.0 || !scar_isfinite_f64(lta_sum) || lta_sum < sta_sum ||
              (old_l_e > 0.0 && old_l_e >= 0.25 * prev_lta))) {
             lta_sum = 0.0;
             for (size_t k = 0u; k < (size_t)lta_len; ++k) {

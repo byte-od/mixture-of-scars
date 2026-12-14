@@ -259,13 +259,13 @@ static inline uint64_t scar_popcnt_prefix_lookup(
     }
     uint32_t w = blk_idx >> 6;
     if (w >= dir_words) return 0ULL;
-    uint32_t bit = blk_idx & 63u;
-    uint64_t dw = scar_ld_u64(dir_u64 + (size_t)w * 8u);
-    if (((dw >> bit) & 1ULL) == 0ULL) return 0ULL;
-    uint64_t below_mask = (bit == 0u) ? 0ULL : ((1ULL << bit) - 1ULL);
-    uint64_t slot = (uint64_t)scar_ld_u32(prefix_u32 + (size_t)w * 4u)
-                    + scar_popcnt_u64(dw & below_mask);
-    if (slot >= (uint64_t)active_cnt) return 0ULL;
+    uint64_t slot = 0ULL;
+    if (!scar_core_popcnt_dir_slot_u64(
+            scar_ld_u64(dir_u64 + (size_t)w * 8u),
+            scar_ld_u32(prefix_u32 + (size_t)w * 4u),
+            blk_idx & 63u, active_cnt, &slot)) {
+        return 0ULL;
+    }
     return scar_ld_u64(words_u64 + (size_t)slot * 8u);
 }
 
@@ -287,7 +287,7 @@ static float scar_estimate_mad_f32(const float* x_eq, size_t numel) {
     size_t stride = (numel > 4096u) ? (numel / 4096u) : 1u;
     for (size_t i = 0u; i < numel && count < 4096u; i += stride) {
         float v = x_eq[i];
-        if (isfinite(v) && v != 0.0f) samples[count++] = (double)v;
+        if (scar_isfinite_f32(v) && v != 0.0f) samples[count++] = (double)v;
     }
     if (count < 8u) return 0.0f;
     qsort(samples, count, sizeof(double), scar_cmp_f64_asc);
@@ -615,12 +615,12 @@ static int scar_sci2d_validate_popcnt_section(
     ScarSpan64* spans,
     size_t* n_spans_io
 ) {
-    if ((sec_off & 63u) != 0u || sec_off > byte_len || 8u > byte_len - sec_off) return -1;
+    if ((sec_off & 63u) != 0u || !scar_range_in_bounds_u64((uint64_t)sec_off, 8ULL, (uint64_t)byte_len)) return -1;
     uint32_t active = scar_ld_u32(base + sec_off);
     uint32_t dw = scar_ld_u32(base + sec_off + 4u);
     if (dw != dir_words || active == 0u || active > num_blocks) return -1;
     uint64_t sec_bytes = 8ULL + (uint64_t)dir_words * 12ULL + (uint64_t)active * 8ULL;
-    if (sec_bytes > byte_len - sec_off) return -1;
+    if (!scar_range_in_bounds_u64((uint64_t)sec_off, sec_bytes, (uint64_t)byte_len)) return -1;
     if (out_active != NULL) *out_active = active;
     spans[(*n_spans_io)++] = (ScarSpan64){(uint64_t)sec_off, (uint64_t)sec_off + sec_bytes};
     return 0;
@@ -786,7 +786,7 @@ size_t scar_sci2d_encode_to_buf(
     /* Coastal Option B + NaN-border FP64 local median infill on non-G0 masked blocks */
     if (partial_z_blocks > 0u || nan_blocks > 0u) {
         double global_fill = (global_nz_cnt > 0u) ? (global_nz_sum / (double)global_nz_cnt) : 0.0;
-        if (!isfinite(global_fill)) global_fill = 0.0;
+        if (!scar_isfinite_f64(global_fill)) global_fill = 0.0;
         double local_vals[64];
         for (uint32_t r = 0u; r < rows; ++r) {
             const float* srow = src + (size_t)r * (size_t)cols;
@@ -865,7 +865,7 @@ size_t scar_sci2d_encode_to_buf(
                 if (a_eq > ramax_eq) ramax_eq = a_eq;
             }
             if (ramax_eq <= 0.0 || (ramax_eq >= 0.25 && ramax_eq <= 4.0)) {
-                row_m_f16[r] = 0x3C00u;
+                row_m_f16[r] = SCAR_FP16_ONE_BITS;
                 row_exp2[r]  = 0;
                 row_m_q[r]   = 1.0f;
             } else {
@@ -889,7 +889,7 @@ size_t scar_sci2d_encode_to_buf(
                 if (a_eq > camax_eq) camax_eq = a_eq;
             }
             if (camax_eq <= 0.0) {
-                col_m_f16[c] = 0x3C00u;
+                col_m_f16[c] = SCAR_FP16_ONE_BITS;
                 col_exp2[c]  = 0;
                 col_m_q[c]   = 1.0f;
             } else {
@@ -976,7 +976,7 @@ size_t scar_sci2d_encode_to_buf(
                 double zn2 = 0.0;
                 for (int i = 0; i < 64; ++i) zn2 += (double)z[i] * (double)z[i];
                 float sc = (float)(sqrt(zn2 * (1.0 / 64.0)) * 1.10);
-                if (!(sc > SCAR_UNIT_NORM_EPS_F32) || !isfinite(sc)) continue;
+                if (!(sc > SCAR_UNIT_NORM_EPS_F32) || !scar_isfinite_f32(sc)) continue;
                 float inv_sc = 1.0f / sc;
                 for (int t = 0; t < 16; ++t) {
                     float v4[4] = {z[t*4]*inv_sc, z[t*4+1]*inv_sc, z[t*4+2]*inv_sc, z[t*4+3]*inv_sc};
@@ -993,7 +993,7 @@ size_t scar_sci2d_encode_to_buf(
                     float n2 = 0.0f;
                     for (int j = 0; j < 4; ++j) {
                         float nv = sum_c[i][j] * inv_w;
-                        adapt_d4_lut[i][j] = isfinite(nv) ? nv : g_sci_d4_lut[i][j];
+                        adapt_d4_lut[i][j] = scar_isfinite_f32(nv) ? nv : g_sci_d4_lut[i][j];
                         n2 += adapt_d4_lut[i][j] * adapt_d4_lut[i][j];
                     }
                     adapt_d4_half_n2[i] = 0.5f * n2;
@@ -1053,7 +1053,7 @@ size_t scar_sci2d_encode_to_buf(
             double den = den_a * den_b;
             if (den > 0.0) {
                 double ng_d = num / den;
-                if (ng_d > 0.0 && isfinite(ng_d) && ng_d <= (double)FLT_MAX) gamma_ranks[k] = (float)ng_d;
+                if (ng_d > 0.0 && scar_isfinite_f64(ng_d) && ng_d <= (double)FLT_MAX) gamma_ranks[k] = (float)ng_d;
             }
         }
         for (uint32_t r = 0u; r < rows; ++r) {
@@ -1463,7 +1463,7 @@ int scar_block_view_v6_bind(
     spans[n_spans++] = (ScarSpan64){0ULL, 128ULL};
 
     uint64_t deq_bytes = ((uint64_t)h2.rows + (uint64_t)h2.cols) * 4ULL;
-    if ((h2.deq_offset & 63u) != 0u || (uint64_t)h2.deq_offset > byte_len || deq_bytes > byte_len - h2.deq_offset) return -1;
+    if ((h2.deq_offset & 63u) != 0u || !scar_range_in_bounds_u64((uint64_t)h2.deq_offset, deq_bytes, (uint64_t)byte_len)) return -1;
     spans[n_spans++] = (ScarSpan64){(uint64_t)h2.deq_offset, (uint64_t)h2.deq_offset + deq_bytes};
 
     uint32_t gamma_off = h2.reserved[2];
@@ -1472,9 +1472,9 @@ int scar_block_view_v6_bind(
         uint64_t ta_bytes = scar_op_ta_bytes(h2.scar_rank, h2.cols);
         uint64_t tb_bytes = scar_op_tb_bytes(h2.rows, h2.scar_rank);
         if ((gamma_off & 63u) != 0u || (h2.ta_offset & 63u) != 0u || (h2.tb_offset & 63u) != 0u) return -1;
-        if (gamma_off > byte_len || gamma_bytes > byte_len - gamma_off) return -1;
-        if (h2.ta_offset > byte_len || ta_bytes > byte_len - h2.ta_offset) return -1;
-        if (h2.tb_offset > byte_len || tb_bytes > byte_len - h2.tb_offset) return -1;
+        if (!scar_range_in_bounds_u64((uint64_t)gamma_off, gamma_bytes, (uint64_t)byte_len)) return -1;
+        if (!scar_range_in_bounds_u64((uint64_t)h2.ta_offset, ta_bytes, (uint64_t)byte_len)) return -1;
+        if (!scar_range_in_bounds_u64((uint64_t)h2.tb_offset, tb_bytes, (uint64_t)byte_len)) return -1;
         spans[n_spans++] = (ScarSpan64){(uint64_t)gamma_off, (uint64_t)gamma_off + gamma_bytes};
         spans[n_spans++] = (ScarSpan64){(uint64_t)h2.ta_offset, (uint64_t)h2.ta_offset + ta_bytes};
         spans[n_spans++] = (ScarSpan64){(uint64_t)h2.tb_offset, (uint64_t)h2.tb_offset + tb_bytes};
@@ -1487,8 +1487,8 @@ int scar_block_view_v6_bind(
     int has_adapt_d4 = ((subflags & SCAR_SCI2D_SUBFLAG_ADAPTIVE_D4) != 0u) ? 1 : 0;
     uint64_t scales_bytes = (uint64_t)hdr.num_blocks * 4ULL + (has_adapt_d4 ? (256ULL * 16ULL) : 0ULL);
     if ((hdr.codes_offset & 63u) != 0u || (hdr.scales_offset & 63u) != 0u) return -1;
-    if (hdr.codes_offset > byte_len || codes_bytes > byte_len - hdr.codes_offset) return -1;
-    if (hdr.scales_offset > byte_len || scales_bytes > byte_len - hdr.scales_offset) return -1;
+    if (!scar_range_in_bounds_u64((uint64_t)hdr.codes_offset, codes_bytes, (uint64_t)byte_len)) return -1;
+    if (!scar_range_in_bounds_u64((uint64_t)hdr.scales_offset, scales_bytes, (uint64_t)byte_len)) return -1;
     spans[n_spans++] = (ScarSpan64){(uint64_t)hdr.codes_offset, (uint64_t)hdr.codes_offset + codes_bytes};
     spans[n_spans++] = (ScarSpan64){(uint64_t)hdr.scales_offset, (uint64_t)hdr.scales_offset + scales_bytes};
 
@@ -1520,7 +1520,7 @@ int scar_block_view_v6_bind(
         if (hdr.spikes_offset != soff) return -1;
         offs_aligned = SCAR_ALIGN64_U64(((uint64_t)h2.rows + 1ULL) * 4ULL);
         uint64_t sp_bytes = offs_aligned + (uint64_t)hdr.num_spikes * sizeof(ScarSci2DSpikeEntry);
-        if ((soff & 63u) != 0u || soff > byte_len || sp_bytes > byte_len - soff) return -1;
+        if ((soff & 63u) != 0u || !scar_range_in_bounds_u64((uint64_t)soff, sp_bytes, (uint64_t)byte_len)) return -1;
         spans[n_spans++] = (ScarSpan64){(uint64_t)soff, (uint64_t)soff + sp_bytes};
     } else if (soff != 0u || hdr.spikes_offset != 0u) {
         return -1;
@@ -1554,7 +1554,7 @@ int scar_block_view_v6_bind(
         out_view->tb_2bit = base + h2.tb_offset;
         for (uint32_t k = 0u; k < h2.scar_rank; ++k) {
             float gk = scar_ld_f32(base + gamma_off + (size_t)k * 4u);
-            if (!isfinite(gk) || gk < 0.0f) return -1;
+            if (!scar_isfinite_f32(gk) || gk < 0.0f) return -1;
         }
         if (scar_ternary_matrix_validate_2bit(out_view->ta_2bit, h2.scar_rank, h2.cols) != 0 ||
             scar_ternary_matrix_validate_2bit(out_view->tb_2bit, h2.rows, h2.scar_rank) != 0) {
@@ -1566,7 +1566,7 @@ int scar_block_view_v6_bind(
     out_view->block_scales = base + hdr.scales_offset;
     for (uint32_t b = 0u; b < hdr.num_blocks; ++b) {
         float s = scar_ld_f32(base + hdr.scales_offset + (size_t)b * 4u);
-        if (!isfinite(s) || (s < 0.0f && s != SCAR_SCI2D_G0_SCALE_SENTINEL)) return -1;
+        if (!scar_isfinite_f32(s) || (s < 0.0f && s != SCAR_SCI2D_G0_SCALE_SENTINEL)) return -1;
     }
     if (has_adapt_d4) {
         const uint8_t* lut_p = base + hdr.scales_offset + (size_t)hdr.num_blocks * 4u;
@@ -1575,7 +1575,7 @@ int scar_block_view_v6_bind(
             if (scar_ld_f32(lut_p + (size_t)i * 4u) != 0.0f) return -1; /* Vacuum slot must be 0 */
         }
         for (uint32_t i = 0u; i < 256u * 4u; ++i) {
-            if (!isfinite(scar_ld_f32(lut_p + (size_t)i * 4u))) return -1;
+            if (!scar_isfinite_f32(scar_ld_f32(lut_p + (size_t)i * 4u))) return -1;
         }
     }
 

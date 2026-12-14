@@ -19,12 +19,22 @@
 | `SCAR_IEEE_F32_QNAN_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit-pattern `0x7FC00000u` canônico de `qNaN` |
 | `SCAR_IEEE_F32_NEG_ZERO_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit-pattern `0x80000000u` canônico de `-0.0f` |
 | `SCAR_FP16_MAX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto normal máximo `65504.0f` de IEEE-754 binary16 |
+| `SCAR_FP16_ONE_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit-pattern `0x3C00u` (`+1.0`) de IEEE-754 binary16 |
+| `SCAR_FP16_MAX_LT2_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit-pattern `0x3FFFu` (`2.0 - 2^-10`) de IEEE-754 binary16 |
+| `SCAR_FP16_TWO_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit-pattern `0x4000u` (`+2.0`) de IEEE-754 binary16 (detecção de carry RNE) |
 | `SCAR_UNIT_NORM_EPS_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limiar `1e-12f` de norma unitária `2^E` |
 | `SCAR_TRICOMPASS_SINGULAR_NORM_MIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limiar `1e-4f` singular do `Tri-Compass` |
 | `SCAR_TRICOMPASS_SINGULAR_NORM_SQ_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `1e-8f` de norma quadrática de `h_origin` inicializado (`4×` em C99/MSL) |
 | `SCAR_BSCALE_SPLIT_THRESH_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limiar `1.0e35f` de split 2-passos para `bscale` |
 | `SCAR_SAT_FP32_AMAX_FALLBACK_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limiar `1e15f` de saturação segura `amax` em FP32 |
 | `SCAR_STATE_UNIT_N2_MAX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `4.0f` de norma quadrática unitária antes de renormalização |
+| `SCAR_STATE_UNIT_N2_MIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `0.25f` de norma quadrática unitária antes de renormalização |
+| `SCAR_STATE_UNIT_AMAX_LO_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `1e-4f` de `amax` para gatilho de renormalização `2^E` de estado unitário |
+| `SCAR_STATE_UNIT_AMAX_HI_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `2.0f` de `amax` para gatilho de renormalização `2^E` de estado unitário |
+| `SCAR_STATE_UNIT_N2_FALLBACK_EPS_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `1e-24f` de fallback de norma unitária em MSL |
+| `scar_core_popcnt_dir_slot_u64` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Consulta O(1) de diretório POPCNT 64-bit compartilhada por C99, CUDA e MSL |
+| `scar_core_splitmix64` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Hash determinístico 64-bit (Zero-Gaussiana, fonte única de `scar_splitmix64`) |
+| `scar_core_rademacher_sign` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Sinal determinístico Rademacher `±1.0f` (fonte única de `scar_rademacher_sign`) |
 | `SCAR_CAP_RES_DENOM_MIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `1e-6f` do denominador `1 - kappa` na calota esférica $C^1$ |
 | `scar_core_isfinite_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Verificação IEEE-754 por bits (imune a `-ffast-math`) |
 | `scar_core_sanitize_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | `NaN -> +0.0f`, `±Inf -> ±FLT_MAX` |
@@ -44,7 +54,6 @@
 | `scar_f64_to_bits` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Conversão estrita `double -> uint64_t` sem punning UB |
 | `scar_isfinite_f32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Verificação IEEE-754 `float` por bits (wrapper `scar_core_isfinite_f32`) |
 | `scar_isnan_f32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Predicado bit-exato de `NaN` FP32 (wrapper `scar_core_isnan_f32`) |
-| `scar_algebraic_sigmoid_f32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Sigmoide algébrica Zero-Exp em C/C++/CUDA (wrapper `scar_core_algebraic_sigmoid_f32`) |
 | `ScarSpan64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Intervalo semiaberto 64-bit `[lo, hi)` para verificação global de disjunção Lei 1 |
 | `scar_sanitize_f32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Sanitização `NaN -> 0.0f`, `±Inf -> ±FLT_MAX` (wrapper `scar_core_sanitize_f32`) |
 | `scar_pow2_exact_f32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Potência exata $2^e$ normal em FP32 (`[-126, +127]`) |
@@ -52,8 +61,12 @@
 | `scar_c1_cap_resonance` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Ressonância de calota esférica $C^1$ racional em C/C++/CUDA |
 | `scar_c1_cap_resonance_deriv` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Derivada analítica da calota esférica $C^1$ racional |
 | `scar_isfinite_f64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Verificação IEEE-754 `double` por bits (fail-closed) |
+| `scar_isnan_f64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Predicado bit-exato de `NaN` FP64 (imune a `-ffast-math`) |
 | `scar_f64_exponent` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Extrator exato de expoente `2^E` em IEEE-754 FP64 |
 | `scar_pow2_exact_f64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Potência exata $2^e$ normal em FP64 (`[-1022, +1023]`) |
+| `SCAR_EXP2_SAFE_CLAMP` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Limite de clamp seguro `[-300, +300]` para potência `2^E` em FP64 |
+| `scar_pow2_clamped_f64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Potência exata `2^E` FP64 clampada em `[-SCAR_EXP2_SAFE_CLAMP, +SCAR_EXP2_SAFE_CLAMP]` |
+| `scar_gf2_mat_times` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Produto matriz×vetor em $\text{GF}(2)$ para `CRC32` incremental (`scar_crc32_shift_zeros`) |
 | `scar_safe_inv_sqrt_f64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | $1/\sqrt{x}$ parametrizado por piso `min_sq` (fail-closed -> `0.0`) |
 | `scar_unit_inv_norm_f64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | $1/\sqrt{n_2}$ seguro (`> 1e-300` finito -> `0.0` fora) |
 | `scar_tricompass_inv_norm_f64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | $1/\sqrt{n_2}$ seguro do `Tri-Compass` (`>= 1e-8` finito) |
@@ -88,13 +101,18 @@
 | `msl_two_sum` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Soma compensada Knuth `float2` (`2×` em MSL) |
 | `msl_two_prod` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Produto exato FMA `float2` (`2×` em MSL) |
 | `msl_dd_add` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Adição *double-float* 48-bit (`8×` em MSL) |
+| `msl_add_scaled_2e_f32` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Adição escalada `2^E` FTZ-imune em MSL |
+| `msl_f16_to_f32` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Decodificador IEEE-754 binary16 -> binary32 em MSL |
+| `msl_popcnt_lookup` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Consulta O(1) de máscara POPCNT 64-bit delegando a `scar_core_popcnt_dir_slot_u64` |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
 | `scar_scache_biorth_recall_unbounded_f32` | `native/include/scar_api.h` | Já na C ABI pública (`scar_api.h`; exercitada atualmente em `test_c99_phase0.c`, `0` chamadores de produção) |
+| `scar_algebraic_sigmoid_f32` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (oráculo exclusivo de teste em `test_c99_phase0.c`/`test_titan_cuda.cu`, `0` chamadores de produção) |
 | `scar_sc2_gram_sym_f64` | `native/src/c99/scar_scientific_scache_proj.c` | `native/include/scar_operator_core.h` (se outro módulo C99 calcular Gram simétrico `C @ C^T`) |
-| `scar_dev_spd_cholesky_factor_f64` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (fatoração Cholesky SPD FP64 in-place com piso diagonal, `4×` local em `scache_uscar_rrr.cu`) |
+| `scar_dev_spd_cholesky_factor_f64` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (fatoração Cholesky SPD FP64 in-place com piso diagonal, local em `scache_uscar_rrr.cu`) |
+| `scar_dev_spd_cholesky_factor_auto_f64` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (Cholesky SPD FP64 com cálculo automático de piso diagonal, `3×` local em `scache_uscar_rrr.cu`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**
@@ -142,11 +160,11 @@
 | `SCAR_VAC_BUS_W_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Peso `0.30f` do suporte de barramento para abstenção `0x00` |
 | `SCAR_REFLEX_TEMP_DEFAULT_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Temperatura padrão `8.0f` do sensor reflexo `System 1` |
 | `SCAR_REFLEX_LOSS_WEIGHT_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Peso `0.15f` da perda reflexa `System 1` no treino |
-| `SCAR_TSALLIS15_BISECT_ITERS_F64` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | `36` iterações de bisseção FP64 `Tsallis-1.5` |
 | `SCAR_TSALLIS15_SHIFT_MIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `-16.0f` de shift da bisseção `Tsallis-1.5` em FP32/MSL |
 | `SCAR_TSALLIS15_PSUM_EPS_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `1e-20f` de normalização `p_sum` `Tsallis-1.5` em FP32/MSL |
 | `SCAR_TSALLIS15_LO_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Piso `-2.0` FP64 da bisseção shift-invariante `Tsallis-1.5` |
 | `SCAR_TSALLIS15_PSUM_EPS_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Piso `1e-24` de normalização `p_sum` `Tsallis-1.5` em FP64 |
+| `SCAR_TSALLIS15_TIE_TOL_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Tolerância `1e-7` de detecção de empate máximo `Tsallis-1.5` em FP64 |
 | `SCAR_TSALLIS15_LOSS_CAP_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Teto finito `1.0e34` da perda Fenchel–Young `Tsallis-1.5` |
 | `scar_core_f2_boundary_step_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Regra única `F2` de fronteira/FIR/carry entre janelas |
 | `scar_core_rolled64_src_col` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Rotação intra-bloco-64 de fonte de onda |
@@ -182,6 +200,8 @@
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
 | `SCAR_F2_FIR_DECAY_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` interno em `scar_core_f2_boundary_step_f32`; promover no 2º uso direto) |
+| `SCAR_TSALLIS15_BISECT_ITERS_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`28` iterações; `1×` em `msl_tsallis15_bisect_tau_generic`) |
+| `SCAR_TSALLIS15_BISECT_ITERS_F64` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`36` iterações; `1×` em `scar_dev_coop_tsallis15_bisect_f64`) |
 | `SCAR_TSALLIS15_BISECT_ITERS_EVAL` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`52` iterações; `1×` em `scar_tsallis15_fenchel_young_loss_f64`) |
 | `scar_core_tsallis15_hi_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_infer_shaders.metal`; promover no 2º uso direto) |
 | `scar_core_adaptive_cap_temp_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_infer_shaders.metal`; promover no 2º uso direto) |
@@ -268,6 +288,7 @@
 | `SCAR_BIORTH_CHOL_DIAG_MIN_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Piso de diagonal Cholesky biortogonal em FP64 |
 | `scar_wy_bus_channel` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Mapeamento canônico `(g, s) -> canal` no barramento `d_bus` |
 | `scar_proper_time_inv_freq` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Frequência inversa planar `SO(2)` por bloco em C/C++/CUDA |
+| `SCAR_GHOST_ARENA_MAGIC` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Magic canônico `0x53434152474A4D50ULL` (`"SCARGJMP"`) de `ScarGhostArenaHeader` |
 | `scar_bus_state_compute_layout` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Layout único $\mathcal{O}(1)$ da arena `ScarBusStateO1` (CPU/Metal/CUDA) |
 | `scar_bus_state_bind_arena` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Ligação determinística dos ponteiros de `ScarBusStateO1` |
 | `scar_bus_state_validate` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Validador fail-closed de alinhamento/bounds/disjunção/device de `ScarBusStateO1` |
@@ -288,10 +309,12 @@
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
 | `SCAR_BEHRENS_CALIB_GRAM_RIDGE_F64` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`1×` em `uvv_titan_engine.cu`; promover no 2º calibrador) |
+| `scar_wy_subspace_row_from_channel` | `native/include/scar_model_layout.h` | Já em `scar_model_layout.h` (oráculo exclusivo de teste `test_c99_phase0.c`, `0` chamadores de produção) |
 | `scar_dev_wy_build_and_invert_L_tile` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (se outro `.cu` precisar de `Chunkwise WY`) |
 | `scar_dev_wy_solve_u_warp` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (se outro `.cu` precisar de `Chunkwise WY`) |
 | `scar_dev_wy_commit_row_warp` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (se outro `.cu` precisar de `Chunkwise WY`) |
 | `scar_sc2_uscar_slot_obs_cos` | `native/src/c99/scar_scientific_scache_proj.c` | `native/include/scar_codec_internal.h` (se recall parcial mascarado `.uscar v2` for usado fora do módulo científico) |
+| `scar_lean_wy_advance_chunk_f32` | `native/src/c99/scar_lean_cpu.c` | `native/include/scar_operator_core.h` (avanço de chunk `Chunkwise WY` para checkpointing $\mathcal{O}(1)$ 12-slots, local em `scar_lean_cpu.c`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**
@@ -324,12 +347,25 @@
 | `SCAR_SCI2D_CODEC_D4_VQ4` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo canônico `D4 VQ4` em `SC2DSCAR v2/v3` |
 | `SCAR_SCI2D_CODEC_GOSSET_E8` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo canônico `Gosset E8` em `SC2DSCAR v2/v3` |
 | `SCAR_SCI2D_G0_SCALE_SENTINEL` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Sentinela `-1.0f` de bloco Gate G0 puro (`+0.0f` preserva cicatriz ativa) |
+| `SCAR_SCI2D_SUBFLAG_RAW_BYPASS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x0001u` de bypass bruto 0-ULP em `SC2DSCAR v2` |
+| `SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x0002u` de equilibração bilateral Ruiz em `SC2DSCAR v2` |
+| `SCAR_SCI2D_SUBFLAG_PER_RANK_GAMMA` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x0004u` de ganho per-rank ternário em `SC2DSCAR v2` |
+| `SCAR_SCI2D_SUBFLAG_POPCNT_ZMASK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x0008u` de máscara POPCNT de zeros exatos em `SC2DSCAR v2` |
+| `SCAR_SCI2D_SUBFLAG_NEG_ZERO_MASK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x0010u` de preservação de `-0.0f` em `SC2DSCAR v2` |
+| `SCAR_SCI2D_SUBFLAG_ROW_SPIKE_CSR` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x0020u` de patches CSR por linha em `SC2DSCAR v2` |
+| `SCAR_SCI2D_SUBFLAG_ADAPTIVE_D4` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x0040u` de codec adaptativo `D4 VQ4` em `SC2DSCAR v2` |
+| `SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x0100u` de máscara POPCNT lossless de `NaN`/`sNaN` em `SC2DSCAR v2` |
 | `SCAR_P3D_CAP_TEMP` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Temperatura `6.0f` da calota `Tsallis-1.5` de `PointScarFlow 3D` |
+| `SCAR_P3D_ANCHOR_CAP_W` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Peso `0.50f` do centroide de calota âncora em `PointScarFlow 3D` |
 | `SCAR_P3D_OT_ANCHOR_W` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Peso `0.65f` da âncora OT em `PointScarFlow 3D` |
 | `SCAR_P3D_OT_CENTROID_W` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Peso `0.35f` do centroide OT em `PointScarFlow 3D` |
 | `SCAR_P3D_VEL_OT_W` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Peso `0.75f` da velocidade OT em `PointScarFlow 3D` |
 | `SCAR_P3D_VEL_E8_W` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Peso `0.25f` da velocidade residual `E8` em `PointScarFlow 3D` |
 | `SCAR_P3D_E8_OUT_CHUNKS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Número de chunks `21` de saída 3D de `POINT3D_VEL_E8` |
+| `SCAR_P3D_PT_TRIG_CLAMP` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Clamp trigonométrico seguro de `PointScarFlow 3D` / `encode_tau4` |
+| `SCAR_P3D_GOLDEN_RATIO_INV` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Inverso da razão áurea `0.6180339887498949f` da esfera de Fibonacci $S^2$ |
+| `SCAR_P3D_TWO_PI_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Constante `2*pi` em FP32 para esfera de Fibonacci $S^2$ |
+| `scar_core_model_qkv_rows` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Linhas de saída de `BUS_QKV_E8`: `align64(2*dk + db + G)` (C/C++/CUDA/MSL) |
 | `scar_core_op_is_active` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Predicado canônico de operador `E8+Ternário` ativo |
 | `scar_core_ternary_row_bytes` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura empacotada overflow-safe `ceil(cols / 4)` |
 | `scar_core_unpack_ternary_elem` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Desempacotador branchless 2-bit (`0b01 -> +1`, `0b10 -> -1`, demais -> `0`) |
@@ -357,7 +393,8 @@
 | `scar_rational_c1_ternary_psi_prime` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Derivada analítica $C^1$ ternária (Zero-STE) |
 | `scar_build_canonical_e8_lut256` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | LUT canônica `Gosset E8` (`RMS = 1.000` + `0x00` + `H_8`) |
 | `scar_fwht64_inplace` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Transformada `FWHT-64` ortogonal in-place |
-| `SCAR_MAX_MACRO_CYCLES` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Teto `2038u` garantindo `layer_id` sem wrap `uint16_t` |
+| `SCAR_MAX_MACRO_CYCLES` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Teto `2038u` garantindo `layer_id` sem wrap `uint16_t` |
+| `SCAR_P3D_MAX_WS_BYTES` | `native/include/scar_model_layout.h` | C11 / C++20 / ObjC++ | Teto canônico `4 MiB` do workspace disjunto de `PointScarFlow 3D` |
 | `SCAR_MAX_MOS_EXPERTS` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Teto `65535u` de especialistas `MoS` por macro-ciclo |
 | `SCAR_MAX_DIM_ALIGN64` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Teto `65472u` de dimensão alinhada a 64 em `uint16_t` |
 | `SCAR_UVV_Q4_LO` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Piso `-8` de quantização Vernier 4-bit `UVV` |
@@ -412,6 +449,7 @@
 | `scar_eval_2d_ternary_scar_slice_ranks_f32` | `native/include/scar_operator_core.h` | C11 / C++20 | Avaliador SIMD de fatia 2D ternária per-rank (`SC2DSCAR v2/v3`) |
 | `scar_extract_2d_deflated_ternary_ranks_f32` | `native/include/scar_operator_core.h` | C11 / C++20 | Fatorador transacional ALS/ICM 2D per-rank ternário (`NAT-01`) |
 | `scar_model_count_e8_blocks` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Contador único de blocos `E8` (Lean vs Titan, `Auto-Grow`) |
+| `scar_point3d_ot_e8_step_f32` | `native/include/scar_operator_core.h` | C11 / C++20 | Passo único de transporte ótimo `OT + E8` em `PointScarFlow 3D` (CPU + Lean) |
 | `scar_quantize_block64_custom_f32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Quantizador Block-64 único (`Gosset E8` / `D4 VQ4` / `CHG-05`) |
 | `scar_conway_sloane_encode_vec8_fast` | `native/include/scar_codec_internal.h` | C11 / C++20 | Decodificador rápido Conway–Sloane para `Gosset E8` |
 | `scar_get_canonical_signs64` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Tabela única read-only de 64 sinais Rademacher-0 para `FWHT-64` |
@@ -425,6 +463,7 @@
 | `SCAR_DEKKER_FP16_INV_SCALE` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Fator inverso `1/2048` (`2^-11`) do split 2-slice `Dekker-WMMA` FP16 |
 | `SCAR_E8_SUBUNIT_NORM_SQ_THRESH` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Limiar `0.25` da guarda anti-explosão `was_subunit` no cristal `E8` |
 | `SCAR_MAX_STREAM_WORKSPACE_BYTES` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Teto `< 4.5 MiB` do workspace de tiles streaming `E8` |
+| `SCAR_FAST_SCAR_AP_SEED` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Seed determinística `0xA9F16000ULL` para `ap_f16` fast-scar `UVV` |
 | `scar_unpack_s4_nibble` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Desempacotador de nibble com sinal 4-bit `UVV` |
 | `scar_pack_s4_pair` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Empacotador de par 4-bit `UVV` em `uint8_t` |
 | `ScarStreamingE8Accum` | `native/src/cuda/scar_cuda_common.cuh` | CUDA Host | Acumulador de tiles streaming `E8` + `ATLS` (`< 4.5 MiB`) |
@@ -438,6 +477,8 @@
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
 | `SCAR_BLOCK_CAYLEY_DET_EPS_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` interno em `scar_core_safe_inv_det_f32`) |
+| `SCAR_SCI2D_SUBFLAG_BIORTH_DUAL` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (subflag `0x0080u` de `SC2DSCAR v2`; `1×` em `scar_scientific_2d.c`) |
+| `SCAR_SCI2D_SUBFLAG_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (máscara `0x01FFu` de validação `SC2DSCAR v2`; `1×` em `scar_scientific_2d.c`) |
 | `scar_core_rademacher0_sign` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_infer_shaders.metal`) |
 | `scar_ternary_byte_has_invalid_11` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`1×` em `scar_operator_core.c`) |
 | `scar_encode_e8_vec8` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (oráculo de referência 8D exercitado apenas em `test_c99_phase0.c`) |
@@ -450,6 +491,11 @@
 | `scar_sinkhorn_update_dual_kernel` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/cayley_mos_grouped.cu` (se outro pipeline CUDA usar re-basin Sinkhorn) |
 | `scar_atls_compute_ws_layout` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (se outro `.cu` compartilhar workspace `ATLS`) |
 | `scar_dev_e8_lut_score_f64` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (escore Voronoi 8D `dot - 0.5*n2` sobre `c_lut_e8`, `4×` local em `e8_substrate.cu`) |
+| `scar_dev_unpack_mom_elem` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (desempacotador unificado INT4/INT8 de momento `UVV`, `7×` local em `e8_substrate.cu`) |
+| `scar_dev_project_and_consolidate_bp_tile64` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (projeção fast-scar `ap_f16` via `FWHT-64` + consolidação `65%` de `bp_delta`, `2×` local em `e8_substrate.cu`) |
+| `kScarTernaryGridThresh` | `native/src/c99/scar_operator_core.c` | `native/include/scar_operator_core.h` (grade `{ 0.20, 0.35, 0.50, 0.65, 0.80 }` de busca de limiar ternário 2D, `4×` local em `scar_operator_core.c`) |
+| `scar_extract_2d_deflated_scratch_add_bytes` | `native/src/c99/scar_operator_core.c` | `native/include/scar_operator_core.h` (orçamento adicional de arena para deflação 2D, `2×` local em `scar_operator_core.c`) |
+| `scar_layer_rademacher_sign` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (oráculo exclusivo de teste `test_titan_cuda.cu`, `0` chamadores de produção) |
 | `scar_blocks_gather_bounded_common_f32` | `native/src/c99/scar_codec_simd.c` | `native/include/scar_codec_internal.h` (se outro gather SIMD E8/D4 surgir) |
 | `scar_resolve_d4_half_n2` | `native/src/c99/scar_codec_simd.c` | `native/include/scar_codec_internal.h` (se outro encoder `D4 VQ4` externo precisar de `half_n2`) |
 | `scar_lean_project_v1_nullspace_block64` | `native/src/c99/scar_lean_cpu.c` | `native/include/scar_operator_core.h` (se outro treinador C99 projetar gradientes no subespaço nulo `V1` Block-64) |
@@ -484,8 +530,8 @@
 | `ScarGpuObliqueProjParams` | `native/include/scar_gpu_abi_structs.inc` | ObjC++ / MSL | ABI projetor oblíquo `Behrens–Scharf` em GPU (`16B`) |
 | `SCAR_CUDA_CHECK` | `native/src/cuda/scar_cuda_common.cuh` | CUDA Host | Checagem fail-closed de `cudaError_t` com diagnóstico |
 | `SCAR_CUDA_ATOMIC_GRAD_CAP_FRAC_MED_F64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Fração `0.05` de guarda anti-overflow de `atomicAdd` (`3×` em 2 `.cu`) |
-| `SCAR_CUDA_ATOMIC_GRAD_CAP_FRAC_HI_F64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Fração `0.25` de guarda anti-overflow de `atomicAdd` (`4×` em 2 `.cu`) |
-| `scar_dev_atomic_grad_cap_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Teto fail-closed `frac * FLT_MAX / denom` para gradientes atômicos (`20×` em 5 `.cu`) |
+| `SCAR_CUDA_ATOMIC_GRAD_CAP_FRAC_HI_F64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Fração `0.25` de guarda anti-overflow de `atomicAdd` (`5×` em 3 `.cu`) |
+| `scar_dev_atomic_grad_cap_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Teto fail-closed `frac * FLT_MAX / denom` para gradientes atômicos (`21×` em 5 `.cu`) |
 | `SCAR_FULL_WARP_MASK` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Máscara `0xFFFFFFFFu` de warp completo em shuffles |
 | `scar_cuda_malloc_async` | `native/src/cuda/scar_cuda_common.cuh` | CUDA Host | Alocação VRAM stream-ordered `cudaMallocAsync` com fallback seguro |
 | `scar_cuda_free_async` | `native/src/cuda/scar_cuda_common.cuh` | CUDA Host | Liberação VRAM stream-ordered `cudaFreeAsync` com nulificação |
@@ -494,10 +540,11 @@
 | `scar_dev_clamp_f64_to_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Clamp FP64 -> FP32 finito `[-FLT_MAX, +FLT_MAX]` em device |
 | `scar_dev_scale_2step` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Escalonamento `2^E` em 2 passos imune a overflow/FTZ |
 | `scar_warp_reduce_sum` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Redução warp-level soma FP32 via `__shfl_xor_sync` |
+| `scar_warp_reduce_sum_u32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Redução warp-level soma `uint32_t` via `__shfl_xor_sync` |
 | `scar_warp_reduce_sum_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Redução warp-level soma FP64 via `__shfl_xor_sync` |
 | `scar_warp_reduce_max` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Redução warp-level máximo `fmaxf` FP32 via `__shfl_xor_sync` |
 | `scar_warp_reduce_max_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Redução warp-level máximo `fmax` FP64 (`NaN`-seguro) via `__shfl_xor_sync` |
-| `scar_dev_fwht64_2stage_smem` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Transformada `FWHT-64` 2-estágios sobre buffer `smem64[64]` fornecido pelo chamador (`28×` em 3 `.cu`) |
+| `scar_dev_fwht64_2stage_smem` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Transformada `FWHT-64` 2-estágios sobre buffer `smem64[64]` fornecido pelo chamador (`27×` em 3 `.cu`) |
 | `scar_dev_coop128_reduce_sum_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Redução cooperativa 128T soma FP64 em `.shared` puro (`0` `sd_red*`) |
 | `scar_dev_coop128_reduce_amax_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Redução cooperativa 128T `\|max\|` FP64 em `.shared` puro |
 | `scar_dev_coop128_reduce_sum_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Redução cooperativa 128T soma FP32 em `.shared` puro |
@@ -506,14 +553,17 @@
 | `scar_dev_coop64_reduce_amax_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Redução cooperativa 64T `\|max\|` FP32 em `.shared` puro |
 | `scar_dev_coop256_reduce_sum_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Redução cooperativa 256T soma FP64 em `.shared` puro |
 | `scar_dev_coop256_reduce_amax_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Redução cooperativa 256T `\|max\|` FP32 em `.shared` puro |
-| `scar_dev_coop256_argmax_tiebreak_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Redução cooperativa 256T `(max_val, min_idx)` determinística em `.shared` puro (`2×` em 2 `.cu`) |
+| `scar_dev_coop_argmax_tiebreak_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Template cooperativo `<Threads>` `(max_val, min_idx)` `NaN`-seguro em `.shared` puro (`128T` e `256T`) |
+| `scar_dev_coop256_argmax_tiebreak_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Wrapper 256T de `scar_dev_coop_argmax_tiebreak_f32<256>` em `.shared` puro (`2×` em 2 `.cu`) |
+| `scar_dev_coop_tsallis15_bisect_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Template cooperativo `<Threads>` de bisseção FP64 $\tau^*$ `Tsallis-1.5` em `.shared` puro (`128T` e `256T`) |
 | `scar_dev_safe_cos_from_dots_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Cosseno unitário seguro `dp / sqrt(k_norm_sq)` |
 | `scar_dev_quant_clamped_rn` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Quantizador RNE clampado para Vernier/momento `UVV` |
 | `scar_dev_coop128_mgs2_row_orthonormalize_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Ortonormalização cooperativa 128T `MGS2` em `.shared` puro |
-| `SCAR_EXP2_SAFE_CLAMP` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Limite de clamp seguro `[-300, +300]` para potência `2^E` em FP64 |
-| `scar_dev_pow2_clamped_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Potência exata `2^E` FP64 clampada em `[-SCAR_EXP2_SAFE_CLAMP, +SCAR_EXP2_SAFE_CLAMP]` (`scale_2step`, `fwd`, `bwd_dxrot`) |
+| `scar_dev_pow2_clamped_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Wrapper CUDA device de `scar_pow2_clamped_f64` (`scale_2step`, `fwd`, `bwd_dxrot`) |
 | `scar_dev_dekker_row_scale_2e` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Política única fast-normal/extremo `2^E` por linha para empacotadores Dekker-WMMA (`32x32` e `64x64`) |
 | `scar_dev_dekker_split_f32_to_u16` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Split `2-Slice FP16 Dekker` `vs -> (hi, lo)` compartilhado por `32x32` e `64x64` |
+| `scar_dev_dekker_load_reg16` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Carregamento strided de 16 elementos de `ScarDekkerSlice32x64::f_stage` para `32x32` |
+| `scar_dev_dekker_pack_reg16` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Split `2-Slice FP16 Dekker` de `reg16` para SMEM em `ScarDekkerSlice32x64` (`32x32` padrão e persistente) |
 | `scar_dev_dekker_wmma_mma_32x32_k64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Laço interno `WMMA` `K=64` templated (`<IncludeLL, BExactHalf>`) compartilhado por `32x32` padrão e persistente |
 | `scar_dev_dekker_wmma_flush_32x32_k64_to_acc8` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Flush `32x32x64` exato `2^E` para `double acc8[8]` compartilhado por `32x32` padrão e fallback extremo persistente |
 | `scar_dev_dekker_wmma_step_32x32_k64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Passo `2-Slice FP16 Dekker-WMMA` `m16n16k16` warp-uniforme |
@@ -584,6 +634,7 @@
 | `msl_tsallis15_prob_at_generic` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`1×` em `msl_reflex_score_and_surprise_generic`) |
 | `ScarMetalWorkspaceLayout` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (se `scar_scientific_metal.mm` compartilhar layout de sequência) |
 | `scar_metal_compute_ws_layout` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (se `scar_scientific_metal.mm` compartilhar layout de sequência) |
+| `kMetalBusArenaMagic` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (constante magic `0x534341524D544C31ULL` (`"SCARMTL1"`) da arena `ScarBusStateO1` Metal, `3×` local) |
 | `scar_dev_coop128_reduce_max_f32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` em `uvv_titan_engine.cu`; promover para Estado 1 no 2º consumidor) |
 | `scar_dev_coop128_reduce_max_f64` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` em `uvv_titan_engine.cu`; promover para Estado 1 no 2º consumidor) |
 | `scar_dev_coop256_reduce_max_f32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` em `frontend_f2_scouts.cu`; promover para Estado 1 no 2º consumidor) |
@@ -610,9 +661,21 @@
 | `scar_spans64_verify_disjoint` | `native/include/scar_math_2e.h` | C11 / C++20 | Validador global Lei 1 de intervalos disjuntos 64-bit |
 | `scar_pack_golden_exec_caps` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Empacotador de capacidades `f2_max_patch_bytes`/`wy_chunk_size` em v9 |
 | `scar_unpack_golden_exec_caps` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Desempacotador de capacidades de execução em `GOLDEN_U_LANG` v9 |
+| `SCAR_SFIELD_BUS_CAPS_TAG` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Bit 31 `0x80000000u` marcador de capacidades `ring_len`/`biorth_slots` em `HEAD_SCALARS` v9 |
 | `scar_pack_sfield_bus_caps` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Empacotador de capacidades `ring_len`/`biorth_slots` em `HEAD_SCALARS` v9 |
 | `scar_unpack_sfield_bus_caps` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Desempacotador de capacidades `ring_len`/`biorth_slots` em `HEAD_SCALARS` v9 |
 | `scar_sfield_v9_is_primary_e8_lid` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Predicado de camada `E8` primária obrigatória com `rank >= 1` |
+| `SCAR_V6_2D_V3_ROW_DEQ_IDX` | `native/include/scar_containers.h` | C11 / C++20 | Índice `0u` de metadado `row_deq` no cabeçalho `.scar v6` 2D v3 |
+| `SCAR_V6_2D_V3_GAMMA_OFF_IDX` | `native/include/scar_containers.h` | C11 / C++20 | Índice `1u` de offset `gamma` per-rank no cabeçalho `.scar v6` 2D v3 |
+| `SCAR_V6_2D_V3_PADDED_COLS_IDX` | `native/include/scar_containers.h` | C11 / C++20 | Índice `2u` de `padded_cols` no cabeçalho `.scar v6` 2D v3 |
+| `SCAR_ND_MAX_DIMS` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Posto dimensional máximo `32u` de containers `SCARNDv1` / `SZR6 v2` |
+| `SCAR_ZND_FLAG_RAW_CHUNK` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Flag `0x0001u` de chunk bruto 0-ULP em `SZR6 v2` (`ScarZarr3NdHeaderV2.zflags`) |
+| `SCAR_ZND_FLAG_AUTH_V64` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Flag `0x0002u` de autenticação 64-bit em `SZR6 v2` (`ScarZarr3NdHeaderV2.zflags`) |
+| `SCAR_ZND_FLAG_BIG_ENDIAN` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Flag `0x0004u` de ordenação big-endian em `SZR6 v2` (`ScarZarr3NdHeaderV2.zflags`) |
+| `SCAR_ZND_FLAG_ND_TUCKER` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Flag `0x0008u` de decomposição Tucker N-D em `SZR6 v2` (`ScarZarr3NdHeaderV2.zflags`) |
+| `SCAR_ZND_FLAG_F64_EXP2E` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Flag `0x0010u` de expoente FP64 `2^E` em `SZR6 v2` (`ScarZarr3NdHeaderV2.zflags`) |
+| `SCAR_ZND_FLAG_F64_PATCH` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Flag `0x0020u` de patches FP64 exatos em `SZR6 v2` (`ScarZarr3NdHeaderV2.zflags`) |
+| `SCAR_ZND_FLAG_EXACT_ELEM_U64` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Flag `0x0040u` de transporte lossless `uint64_t` bit-exato em `SZR6 v2` (`ScarZarr3NdHeaderV2.zflags`) |
 | `scar_mmap_open` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Abertura `mmap` segura (regular file only, sem symlink-race) |
 | `scar_mmap_close` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Fechamento seguro `munmap` + `close` de `ScarMmapView` |
 | `scar_v6_max_encoded_bytes` | `native/include/scar_codec_internal.h` | C11 / C++20 | Capacidade máxima determinística de container `.scar v6` 1D |
@@ -632,7 +695,9 @@
 | `scar_sfield_v9_validate_mos_bank` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Validador fail-closed de banco `MoS` (5 descritores) v9 |
 | `scar_sfield_v9_verify_layout_bytes` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Verificador canônico Lei 1 de `.sfield.scar v9` (wrapper de `_ex`) |
 | `scar_sfield_v9_verify_layout_bytes_ex` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Verificador granular Lei 1 (magic/CRC/disjunção/unicidade `layer_id`) |
-| `scar_sfield_v9_peek_header_file` | `native/include/scar_codec_internal.h` | C11 / C++20 | Inspeção fail-closed de cabeçalho `.sfield.scar v9` em CLIs |
+| `scar_cpu_engine_get_config` | `native/include/scar_api.h` | C11 / C++20 | Acessor TOCTOU-free da configuração carregada em `ScarCpuEngine` |
+| `scar_metal_engine_get_config` | `native/include/scar_api.h` | C11 / ObjC++ | Acessor TOCTOU-free da configuração carregada em `ScarMetalEngine` |
+| `scar_titan_cuda_engine_get_config` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Acessor TOCTOU-free da configuração carregada em `ScarTitanCudaEngine` |
 | `scar_sci2d_config_validate_tolerances` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Validador fail-closed de `max_rel_err` e `abs_tolerance` |
 | `scar_szr6_inspect_version` | `native/include/scar_codec_internal.h` | C11 / C++20 | Discriminador único `SZR6 v1` (`<f4`) vs `SZR6 v2` (`N-D`) |
 | `scar_zarr3_nd_verify_v2_bytes` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Verificador fail-closed Lei 1 de container `SZR6 v2` |
@@ -656,6 +721,9 @@
 | `scar_v9_reserve_model_descriptors` | `native/src/c99/scar_container.c` | `native/include/scar_codec_internal.h` (se outro construtor de `.sfield.scar v9` surgir) |
 | `scar_sci2d_reserve_popcnt_section` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (se outro container científico usar seções POPCNT) |
 | `scar_sci2d_validate_popcnt_section` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (se outro validador científico verificar seções POPCNT) |
+| `SCAR_ZND_FLAG_KNOWN_MASK` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (máscara `0x007Fu` de validação `SZR6 v2`; `1×` em `scar_scientific_nd_zarr.c`) |
+| `scar_bv6_block_scale` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (oráculo exclusivo de teste em `test_scar_scientific_adversarial.c`/`test_titan_cuda.cu`, `0` chamadores de produção) |
+| `scar_bv6_row_exp2` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (oráculo exclusivo de teste em `test_scar_scientific_adversarial.c`/`test_titan_cuda.cu`, `0` chamadores de produção) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**
@@ -669,14 +737,23 @@
 | :--- | :--- | :--- | :--- |
 | `SCAR_ALIGN64` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Alinhamento `size_t` a 64 bytes |
 | `SCAR_ALIGN64_U64` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Alinhamento `uint64_t` a 64 bytes |
+| `scar_align64_uptr` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Alinhamento `uintptr_t` a 64 bytes (arenas host/GPU) |
 | `scar_make_tmp_path` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Composição segura de caminho temporário com checagem de truncamento |
 | `scar_fmt_tmp_path` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Formatação `printf`-checked de caminho temporário seguro |
 | `scar_checked_mul_sz` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Multiplicação `size_t` *overflow-safe* |
 | `scar_checked_mul3_sz` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Multiplicação tripla `a * b * c` em `size_t` *overflow-safe* |
+| `scar_checked_add_sz` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Adição `size_t` *overflow-safe* |
+| `scar_checked_add_u64` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Adição `uint64_t` *overflow-safe* |
+| `scar_range_in_bounds_u64` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Verificação *overflow-safe* `[off, off + len) <= total` em `uint64_t` |
 | `scar_checked_add_align64` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Acumulação 64B-alinhada *overflow-safe* |
 | `scar_scratch_arena_init` | `native/include/scar_api.h` | C11 / C++20 | Inicializador 64B-alinhado de `ScarScratchArena` (0-malloc steady-state) |
 | `scar_scratch_arena_alloc64` | `native/include/scar_api.h` | C11 / C++20 | Alocador bump 64B-alinhado em `ScarScratchArena` |
 | `scar_scratch_arena_free` | `native/include/scar_api.h` | C11 / C++20 | Liberação segura de `ScarScratchArena` |
+| `scar_arena_init_heap` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Wrapper público científico de inicialização heap de `ScarScratchArena` |
+| `scar_arena_destroy` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Wrapper público científico de liberação de `ScarScratchArena` |
+| `scar_arena_alloc64` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Wrapper público científico de alocação bump 64B em `ScarScratchArena` |
+| `scar_arena_mark` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Checkpoint de topo de `ScarScratchArena` (escopos aninhados 0-malloc) |
+| `scar_arena_reset` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Restauração de topo de `ScarScratchArena` para marca anterior |
 | `scar_arena_has_room` | `native/include/scar_codec_internal.h` | C11 / C++20 | Verificação *overflow-safe* de folga em `ScarScratchArena` |
 | `scar_aligned_alloc64` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Alocação heap 64B-alinhada única (`posix_memalign` centralizado) |
 | `scar_cmp_f64_asc` | `native/include/scar_codec_internal.h` | C11 / C++20 | Comparador `qsort` ascendente `double` (imune a subtração overflow) |
@@ -745,6 +822,9 @@
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
 | `scar_resolve_tmpdir` | `native/include/scar_containers.h` | Já em `scar_containers.h` (`1×` em `scar_container.c`; promover para Estado 1 no 2º chamador) |
+| `scar_arena_init_ext` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (API pública de arena sobre buffer externo 64B via `scar_align64_uptr`) |
+| `parse_trimmed_f64_str` | `native/src/physics/scar_physics_io.c` | `native/include/scar_cli_args.h` (parser `strtod` com trim local em `scar_physics_io.c`, `2×` local) |
+| `parse_trimmed_i64_str` | `native/src/physics/scar_physics_io.c` | `native/include/scar_cli_args.h` (parser `strtoll` com trim local em `scar_physics_io.c`, `2×` local) |
 | `scar_canonical_eval_print_summary` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (`1×` em `scar_train_main.cu`; promover para Estado 1 no 2º chamador) |
 | `scar_cli_parse_f64_nonneg` | `native/include/scar_cli_args.h` | Já em `scar_cli_args.h` (`1×` em `scar_cli.c`; promover para Estado 1 no 2º chamador) |
 | `bench_ligo_detector` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (se surgir 2ª ferramenta de benchmark físico) |

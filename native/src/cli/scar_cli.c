@@ -450,10 +450,9 @@ int main(int argc, char** argv) {
                 }
             } else if (has_rows) {
                 size_t cap = scar_v6_max_encoded_2d_bytes(rows, cols, scar_rank);
-                if (cap == 0u || cap > SIZE_MAX - 64u) {
+                if (cap == 0u || scar_checked_add_sz(cap, 64u, &cap) != 0) {
                     rc = -1;
                 } else {
-                    cap += 64u;
                     uint8_t* out_b = (uint8_t*)malloc(cap);
                     size_t nw = (out_b != NULL)
                         ? scar_zarr3_encode_2d_f32((const float*)mv.base_ptr, rows, cols, use_e8, scar_rank, rel_err, out_b, cap)
@@ -463,10 +462,9 @@ int main(int argc, char** argv) {
                 }
             } else {
                 size_t cap = scar_v6_max_encoded_bytes(numel);
-                if (cap == 0u || cap > SIZE_MAX - 64u) {
+                if (cap == 0u || scar_checked_add_sz(cap, 64u, &cap) != 0) {
                     rc = -1;
                 } else {
-                    cap += 64u;
                     uint8_t* out_b = (uint8_t*)malloc(cap);
                     size_t nw = (out_b != NULL)
                         ? scar_zarr3_encode_f32((const float*)mv.base_ptr, numel, use_e8, rel_err, out_b, cap)
@@ -814,20 +812,18 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
-        uint32_t vocab_size = 256u;
-        {
-            ScarFieldHeaderV9 h9;
-            if (scar_sfield_v9_peek_header_file(sfield_path, &h9) != 0) {
-                fprintf(stderr, "Error: failed opening or validating SCARFDv9 header in '%s'\n", sfield_path);
-                return 1;
-            }
-            vocab_size = (uint32_t)h9.vocab_size;
-        }
         ScarCpuEngine* eng = NULL;
         if (scar_cpu_engine_load_mmap(sfield_path, uscar_path, &eng) != 0) {
             fprintf(stderr, "Error: failed loading engine '%s'\n", sfield_path);
             return 1;
         }
+        ScarEngineConfig eng_cfg;
+        if (scar_cpu_engine_get_config(eng, &eng_cfg) != 0 || eng_cfg.vocab_size == 0u) {
+            scar_cpu_engine_free(eng);
+            fprintf(stderr, "Error: failed reading config from loaded engine '%s'\n", sfield_path);
+            return 1;
+        }
+        uint32_t vocab_size = eng_cfg.vocab_size;
         ScarBusStateO1 st;
         memset(&st, 0, sizeof(st));
         if (scar_cpu_bus_state_init(eng, 1u, &st) != 0) {
@@ -909,13 +905,8 @@ int main(int argc, char** argv) {
         }
         ScarCpuEngine* eng = NULL;
         if (scar_cpu_engine_load_mmap(sfield_path, NULL, &eng) != 0) return 1;
-        ScarFieldHeaderV9 hdr;
-        if (scar_sfield_v9_peek_header_file(sfield_path, &hdr) != 0) {
-            scar_cpu_engine_free(eng);
-            return 1;
-        }
-
-        if (hdr.d_world == 0u || n_pts == 0u) {
+        ScarEngineConfig eng_cfg;
+        if (scar_cpu_engine_get_config(eng, &eng_cfg) != 0 || eng_cfg.d_world == 0u || n_pts == 0u) {
             scar_cpu_engine_free(eng);
             return 1;
         }
@@ -925,7 +916,7 @@ int main(int argc, char** argv) {
             return 1;
         }
 #endif
-        float* zw = (float*)malloc((size_t)hdr.d_world * sizeof(float));
+        float* zw = (float*)malloc((size_t)eng_cfg.d_world * sizeof(float));
         float* xyz = (float*)malloc((size_t)n_pts * 3u * sizeof(float));
         if (!zw || !xyz) {
             free(zw);
@@ -933,7 +924,7 @@ int main(int argc, char** argv) {
             scar_cpu_engine_free(eng);
             return 1;
         }
-        scar_build_harmonic_unit_frame_f32(zw, 1, (int)hdr.d_world, 777ULL);
+        scar_build_harmonic_unit_frame_f32(zw, 1, (int)eng_cfg.d_world, 777ULL);
         int rc = scar_cpu_point_flow_3d_infer(eng, zw, n_pts, n_steps, xyz);
         if (rc == 0) {
             rc = write_bytes_to_file(out_xyz_path, (const uint8_t*)xyz, (size_t)n_pts * 3u * sizeof(float));
