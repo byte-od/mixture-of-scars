@@ -94,7 +94,7 @@ static void print_usage(const char* prog) {
     printf("           [--experts 4] [--topk 1] [--grow-d-world 0] [--grow-cycles 0] [--grow-experts 0] [--grow-topk 0]\n");
     printf("           [--min-lean-steps 0] [--max-lean-steps 0] [--voronoi-thresh 0.0025] [--plateau-tol 0.010]\n");
     printf("           [--base-rank 4] [--scar-rank 4] [--mos-rank 4] [--proper-time 0|1] [--enable-3d 0|1] [--shard <path>]\n");
-    printf("           [--lr-e8 0.08] [--lr-pole 0.08] [--cosine-lr] [--lr-min-scale 0.10]\n");
+    printf("           [--lr-e8 0.08] [--lr-pole 0.08] [--cosine-lr] [--lr-min-scale 0.10] [--warmup-steps 0]\n");
     printf("           [--uscar <path>] [--stel <path>] --out <out.sfield.scar>\n");
     printf("  %s infer --model <path.sfield.scar> [--uscar <path>] [--backend auto|cuda|metal|cpu]\n", prog);
     printf("           [--prompt <utf8>] [--gen-bytes 64] [--3d] [--3d-points 192] [--3d-steps 8] [--3d-out <out.ply>]\n");
@@ -150,6 +150,7 @@ static int cmd_train(int argc, char** argv) {
     float    lr_pole        = 0.08f;
     int      cosine_lr      = 0;
     float    lr_min_scale   = 0.10f;
+    uint32_t warmup_steps   = 0u;
     const char* shard_path = NULL;
     const char* uscar_path = NULL;
     const char* stel_path  = NULL;
@@ -191,6 +192,10 @@ static int cmd_train(int argc, char** argv) {
             }
             cosine_lr = 1;
         }
+        else if (strcmp(argv[i], "--warmup-steps") == 0) {
+            if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; }
+            if (parse_u32_bounded("--warmup-steps", argv[++i], 0u, 1000000000u, &warmup_steps) != 0) return 1;
+        }
         else if (strcmp(argv[i], "--shard") == 0) { if (scar_cli_parse_path_arg("Error:", "--shard", argc, argv, &i, &shard_path) != 0) return 1; }
         else if (strcmp(argv[i], "--uscar") == 0) { if (scar_cli_parse_path_arg("Error:", "--uscar", argc, argv, &i, &uscar_path) != 0) return 1; }
         else if (strcmp(argv[i], "--stel") == 0) { if (scar_cli_parse_path_arg("Error:", "--stel", argc, argv, &i, &stel_path) != 0) return 1; }
@@ -212,6 +217,12 @@ static int cmd_train(int argc, char** argv) {
         fprintf(stderr, "Error: `scar_lean train --auto-grow` requires `--steps >= 2` (got %u)\n", steps);
         return 1;
     }
+#ifdef SCAR_HAS_CUDA
+    if (auto_grow && warmup_steps > 0u) {
+        fprintf(stderr, "Error: `scar_lean train --auto-grow` on CUDA does not accept `--warmup-steps`.\n");
+        return 1;
+    }
+#endif
 
     const int has_uscar = (uscar_path != NULL && uscar_path[0] != '\0') ? 1 : 0;
     const int has_shard_arg = (shard_path != NULL && shard_path[0] != '\0') ? 1 : 0;
@@ -418,7 +429,7 @@ static int cmd_train(int argc, char** argv) {
                 fill_synthetic_batch(h_batch_pin[slot], batch, seq_len, (uint64_t)s);
                 memset(h_ooc_pin[slot], 0, bt);
             }
-            float lr_scale = scar_cli_cosine_lr_scale(s, steps, cosine_lr, lr_min_scale);
+            float lr_scale = scar_cli_warmup_cosine_lr_scale(s, steps, warmup_steps, cosine_lr, lr_min_scale);
             int sync_now = (s == 0u || s + 1u == steps || ((s + 1u) % ckpt_every == 0u)) ? 1 : 0;
             /* Always keep hot step 100% Zero-Sync on GPU; flush telemetry only at explicit boundaries */
             if (scar_titan_cuda_train_step_no_grad(
@@ -624,7 +635,7 @@ static int cmd_train(int argc, char** argv) {
             memset(ooc_buf, 0, bt);
         }
         uint32_t cos_steps = auto_grow ? max_p1 : steps;
-        float lr_scale = scar_cli_cosine_lr_scale(s, cos_steps, cosine_lr, lr_min_scale);
+        float lr_scale = scar_cli_warmup_cosine_lr_scale(s, cos_steps, warmup_steps, cosine_lr, lr_min_scale);
         ScarLeanStepMetrics m;
         if (scar_lean_cpu_train_step_no_grad(
                 tr, &st, batch_buf, ooc_buf, batch, seq_len, lr_e8 * lr_scale, lr_pole * lr_scale, &m) != 0) {

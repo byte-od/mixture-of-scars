@@ -152,23 +152,38 @@ SCAR_HD int scar_validate_and_clamp_exec_thresholds(
     if (f2_theta) {
         if (!scar_isfinite_f32(*f2_theta)) return -1;
         if (*f2_theta < 0.0f) *f2_theta = 0.0f;
-        if (*f2_theta > 1.0f) *f2_theta = 1.0f;
+        if (*f2_theta > SCAR_EXEC_F2_THETA_MAX_F32) *f2_theta = SCAR_EXEC_F2_THETA_MAX_F32;
     }
     if (s1_theta) {
         if (!scar_isfinite_f32(*s1_theta)) return -1;
         if (*s1_theta < 0.0f) *s1_theta = 0.0f;
-        if (*s1_theta > 2.0f) *s1_theta = 2.0f;
+        if (*s1_theta > SCAR_EXEC_GATE_THETA_MAX_F32) *s1_theta = SCAR_EXEC_GATE_THETA_MAX_F32;
     }
     if (s2_theta) {
         if (!scar_isfinite_f32(*s2_theta)) return -1;
         if (*s2_theta < 0.0f) *s2_theta = 0.0f;
-        if (*s2_theta > 2.0f) *s2_theta = 2.0f;
+        if (*s2_theta > SCAR_EXEC_GATE_THETA_MAX_F32) *s2_theta = SCAR_EXEC_GATE_THETA_MAX_F32;
     }
     if (vacuum_kappa) {
         if (!scar_isfinite_f32(*vacuum_kappa)) return -1;
-        if (*vacuum_kappa < -2.0f) *vacuum_kappa = -2.0f;
-        if (*vacuum_kappa >  2.0f) *vacuum_kappa =  2.0f;
+        if (*vacuum_kappa < -SCAR_EXEC_VACUUM_KAPPA_ABS_F32) *vacuum_kappa = -SCAR_EXEC_VACUUM_KAPPA_ABS_F32;
+        if (*vacuum_kappa >  SCAR_EXEC_VACUUM_KAPPA_ABS_F32) *vacuum_kappa =  SCAR_EXEC_VACUUM_KAPPA_ABS_F32;
     }
+    return 0;
+}
+
+/* Single-source fail-closed strict execution threshold validator (zero silent clamping). */
+SCAR_HD int scar_validate_exec_thresholds_strict(
+    float f2_theta,
+    uint32_t f2_max_patch_bytes,
+    float s1_theta,
+    float s2_theta
+) {
+    float f2_c = f2_theta, s1_c = s1_theta, s2_c = s2_theta;
+    if (scar_validate_and_clamp_exec_thresholds(&f2_c, &s1_c, &s2_c, NULL) != 0) return -2;
+    if (f2_c != f2_theta || s1_c != s1_theta || s2_c != s2_theta) return -2;
+    if (f2_max_patch_bytes < SCAR_EXEC_F2_PATCH_BYTES_MIN || f2_max_patch_bytes > SCAR_EXEC_F2_PATCH_BYTES_MAX) return -2;
+    if (s1_theta > s2_theta) return -2;
     return 0;
 }
 #define SCAR_CYCLE_BASE(m)          (300u + (uint32_t)(m) * 32u)

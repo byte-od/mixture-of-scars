@@ -4108,6 +4108,25 @@ extern "C" int scar_titan_cuda_engine_get_config(const ScarTitanCudaEngine* eng,
     return 0;
 }
 
+extern "C" int scar_titan_cuda_set_exec_thresholds(
+    ScarTitanCudaEngine* eng,
+    float f2_coalesce_theta,
+    uint32_t f2_max_patch_bytes,
+    float s1_g0_theta,
+    float s2_surprise_theta
+) {
+    if (!eng) return -1;
+    if (scar_validate_exec_thresholds_strict(
+            f2_coalesce_theta, f2_max_patch_bytes, s1_g0_theta, s2_surprise_theta) != 0) {
+        return -2;
+    }
+    eng->cfg.f2_coalesce_theta  = f2_coalesce_theta;
+    eng->cfg.f2_max_patch_bytes = f2_max_patch_bytes;
+    eng->cfg.s1_g0_theta        = s1_g0_theta;
+    eng->cfg.s2_surprise_theta  = s2_surprise_theta;
+    return 0;
+}
+
 extern "C" void scar_titan_cuda_free(ScarTitanCudaEngine* eng) {
     if (!eng) return;
     if (eng->stream) cudaStreamSynchronize(eng->stream);
@@ -8478,10 +8497,9 @@ extern "C" int scar_titan_cuda_auto_grow_train(
 
     /* Activate Full Stage-2 Titan Runtime Schedule (Top-K1 MoS + F2 Concept Coalescing + Gate G0 + S1->S2 + P1) */
     eng2->cfg.mos_top_k             = (K1 > E1) ? E1 : ((K1 > SCAR_MOS_MAX_TOPK) ? SCAR_MOS_MAX_TOPK : K1);
-    eng2->cfg.f2_coalesce_theta     = 0.32f;
-    eng2->cfg.f2_max_patch_bytes    = 8u;
-    eng2->cfg.s1_g0_theta           = 0.18f;
-    eng2->cfg.s2_surprise_theta     = 0.42f;
+    if (rc == 0 && scar_titan_cuda_set_exec_thresholds(eng2, 0.32f, 8u, 0.18f, 0.42f) != 0) {
+        rc = -1;
+    }
     eng2->cfg.wy_chunk_size         = 64u;
     eng2->cfg.enable_p1_contrastive = 1u;
 

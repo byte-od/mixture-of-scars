@@ -589,6 +589,13 @@ int  scar_titan_cuda_init_from_t0(const ScarEngineConfig* cfg, const uint8_t* se
 int  scar_titan_cuda_load_crystal_mmap(const char* sfield_path, const char* uscar_path, ScarTitanCudaEngine** out_eng);
 int  scar_titan_cuda_load_plastic_v9(const char* sfield_path, const char* uscar_path, uint32_t vernier_bits, uint32_t fast_scar_rank, ScarTitanCudaEngine** out_eng);
 int  scar_titan_cuda_engine_get_config(const ScarTitanCudaEngine* eng, ScarEngineConfig* out_cfg);
+int  scar_titan_cuda_set_exec_thresholds(
+    ScarTitanCudaEngine* eng,
+    float f2_coalesce_theta,
+    uint32_t f2_max_patch_bytes,
+    float s1_g0_theta,
+    float s2_surprise_theta
+);
 int  scar_titan_cuda_anneal_and_export_v9(ScarTitanCudaEngine* eng, const char* out_sfield_path);
 int  scar_titan_cuda_set_plasticity_gear(ScarTitanCudaEngine* eng, uint32_t vernier_bits, uint32_t fast_scar_rank);
 int  scar_titan_cuda_consolidate_v1_domain(ScarTitanCudaEngine* eng, float alpha_merge);

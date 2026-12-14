@@ -8693,6 +8693,48 @@ static int test_gate19_dry_waves1to4_p0_regressions(void) {
                     scar_mmap_close(&mv_nd);
                     unlink(p_g19_sf);
                 }
+                /* Gate 19h (M5.5): scar_cli_warmup_cosine_lr_scale linear warmup + cosine cooling + adversarial bounds */
+                {
+                    /* warmup == 0 matches scar_cli_cosine_lr_scale identically */
+                    for (uint32_t s = 0u; s < 10u; ++s) {
+                        float a = scar_cli_warmup_cosine_lr_scale(s, 10u, 0u, 1, 0.10f);
+                        float b = scar_cli_cosine_lr_scale(s, 10u, 1, 0.10f);
+                        CHECK_TRUE(fabsf(a - b) < 1e-7f, "Gate 19h warmup=0 must match cosine_lr_scale");
+                        CHECK_TRUE(scar_cli_warmup_cosine_lr_scale(s, 10u, 0u, 0, 0.10f) == 1.0f,
+                                   "Gate 19h warmup=0 cosine=0 must return 1.0");
+                    }
+                    /* Linear ramp [0.10 -> 1.0] over warmup_steps=4, then flat 1.0 (cosine=0) or cosine decay (cosine=1) */
+                    float w0 = scar_cli_warmup_cosine_lr_scale(0u, 20u, 4u, 1, 0.10f);
+                    float w2 = scar_cli_warmup_cosine_lr_scale(2u, 20u, 4u, 1, 0.10f);
+                    float w4 = scar_cli_warmup_cosine_lr_scale(4u, 20u, 4u, 1, 0.10f);
+                    float w19 = scar_cli_warmup_cosine_lr_scale(19u, 20u, 4u, 1, 0.10f);
+                    float w19_flat = scar_cli_warmup_cosine_lr_scale(19u, 20u, 4u, 0, 0.10f);
+                    CHECK_TRUE(fabsf(w0 - 0.10f) < 1e-6f &&
+                               fabsf(w2 - 0.55f) < 1e-6f &&
+                               fabsf(w4 - 1.00f) < 1e-6f &&
+                               fabsf(w19 - 0.10f) < 1e-5f &&
+                               fabsf(w19_flat - 1.00f) < 1e-6f,
+                               "Gate 19h warmup+cosine ramp/decay values mismatch");
+                    /* Adversarial: warmup > total_steps, NaN/negative/>1 min_scale, total_steps == 0 */
+                    float w_nan = scar_cli_warmup_cosine_lr_scale(1u, 10u, 5u, 1, (float)NAN);
+                    float w_neg = scar_cli_warmup_cosine_lr_scale(0u, 10u, 5u, 1, -3.0f);
+                    float w_gt1 = scar_cli_warmup_cosine_lr_scale(0u, 10u, 5u, 1, 4.0f);
+                    float w_big = scar_cli_warmup_cosine_lr_scale(5u, 10u, 100u, 1, 0.20f);
+                    float w_z   = scar_cli_warmup_cosine_lr_scale(0u, 0u, 5u, 1, 0.20f);
+                    CHECK_TRUE(scar_isfinite_f32(w_nan) && w_nan >= 0.0f && w_nan <= 1.0f &&
+                               fabsf(w_neg - 0.0f) < 1e-6f &&
+                               fabsf(w_gt1 - 1.0f) < 1e-6f &&
+                               scar_isfinite_f32(w_big) && w_big >= 0.20f && w_big <= 1.0f &&
+                               fabsf(w_z - 1.0f) < 1e-6f,
+                               "Gate 19h adversarial warmup_cosine_lr_scale bounds failed");
+                    CHECK_TRUE(scar_validate_exec_thresholds_strict(0.32f, 8u, 0.18f, 0.42f) == 0 &&
+                               scar_validate_exec_thresholds_strict((float)NAN, 8u, 0.18f, 0.42f) != 0 &&
+                               scar_validate_exec_thresholds_strict(1.5f, 8u, 0.18f, 0.42f) != 0 &&
+                               scar_validate_exec_thresholds_strict(0.32f, 0u, 0.18f, 0.42f) != 0 &&
+                               scar_validate_exec_thresholds_strict(0.32f, 65u, 0.18f, 0.42f) != 0 &&
+                               scar_validate_exec_thresholds_strict(0.32f, 8u, 0.50f, 0.42f) != 0,
+                               "Gate 19h scar_validate_exec_thresholds_strict contract failed");
+                }
             }
         }
     }

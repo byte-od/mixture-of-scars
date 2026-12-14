@@ -124,6 +124,11 @@ static void scar_print_usage(const char* prog) {
     printf("  --lr-pole <float>         Riemannian Muon unit-sphere pole learning rate (default: 0.020)\n");
     printf("  --cosine-lr               Smooth deterministic cosine cooling of lr-e8, lr-pole & Noble-8 QMC dither\n");
     printf("  --lr-min-scale <float>    Minimum cosine lr ratio in [0.0, 1.0] (default: 0.10)\n");
+    printf("  --warmup-steps <uint>     Linear deterministic LR warmup steps (from lr-min-scale to 1.0, default: 0)\n");
+    printf("  --f2-theta <float>        Override F2 reflex pulse coalescing threshold in [0.0, 1.0] (0.0 = raw byte pulses)\n");
+    printf("  --f2-max-patch <uint>     Override F2 max UTF-8 bytes per compacted pulse in [1..64]\n");
+    printf("  --s1-g0-theta <float>     Override Gate G0 bypass surprise threshold in [0.0, 2.0] (must be <= s2-theta)\n");
+    printf("  --s2-theta <float>        Override Gate S2 full-depth surprise threshold in [0.0, 2.0]\n");
     printf("  --log-every <uint>        Explicit telemetry flush interval (default: 10)\n");
     printf("  --gear-switch-step <int>  Step to shift UVV(4,0) -> UVV(8,16) + V1 (default: 25, -1 in --lean)\n");
     printf("  --rebasin-every <uint>    Periodic Sinkhorn-Knopp MoS re-basin interval in steps (0 = off, default: 0)\n");
@@ -184,6 +189,15 @@ int main(int argc, char** argv) {
     float    lr_pole         = 0.020f;
     int      cosine_lr       = 0;
     float    lr_min_scale    = 0.10f;
+    uint32_t warmup_steps    = 0u;
+    int      has_f2_th_ovr   = 0;
+    float    f2_th_ovr       = 0.0f;
+    int      has_f2_mp_ovr   = 0;
+    uint32_t f2_mp_ovr       = 1u;
+    int      has_s1_th_ovr   = 0;
+    float    s1_th_ovr       = 0.0f;
+    int      has_s2_th_ovr   = 0;
+    float    s2_th_ovr       = 0.0f;
     int      has_log_ovr     = 0;
     uint32_t log_every       = 10u;
     int      has_gear_ovr    = 0;
@@ -308,6 +322,26 @@ int main(int argc, char** argv) {
                 return 1;
             }
             cosine_lr = 1;
+        } else if (strcmp(argv[i], "--warmup-steps") == 0 && i + 1 < argc) {
+            if (!parse_u32_bounded("--warmup-steps", argv[++i], 0u, (uint32_t)INT32_MAX, &warmup_steps)) return 1;
+        } else if (strcmp(argv[i], "--f2-theta") == 0 && i + 1 < argc) {
+            if (scar_cli_parse_f32_bounded("[scar_train]", "--f2-theta", argv[++i], 0.0f, SCAR_EXEC_F2_THETA_MAX_F32, &f2_th_ovr) != 0) {
+                return 1;
+            }
+            has_f2_th_ovr = 1;
+        } else if (strcmp(argv[i], "--f2-max-patch") == 0 && i + 1 < argc) {
+            if (!parse_u32_bounded("--f2-max-patch", argv[++i], SCAR_EXEC_F2_PATCH_BYTES_MIN, SCAR_EXEC_F2_PATCH_BYTES_MAX, &f2_mp_ovr)) return 1;
+            has_f2_mp_ovr = 1;
+        } else if (strcmp(argv[i], "--s1-g0-theta") == 0 && i + 1 < argc) {
+            if (scar_cli_parse_f32_bounded("[scar_train]", "--s1-g0-theta", argv[++i], 0.0f, SCAR_EXEC_GATE_THETA_MAX_F32, &s1_th_ovr) != 0) {
+                return 1;
+            }
+            has_s1_th_ovr = 1;
+        } else if (strcmp(argv[i], "--s2-theta") == 0 && i + 1 < argc) {
+            if (scar_cli_parse_f32_bounded("[scar_train]", "--s2-theta", argv[++i], 0.0f, SCAR_EXEC_GATE_THETA_MAX_F32, &s2_th_ovr) != 0) {
+                return 1;
+            }
+            has_s2_th_ovr = 1;
         } else if (strcmp(argv[i], "--log-every") == 0 && i + 1 < argc) {
             if (!parse_u32_bounded("--log-every", argv[++i], 1u, UINT32_MAX, &log_every)) return 1;
             has_log_ovr = 1;
@@ -344,6 +378,11 @@ int main(int argc, char** argv) {
 
     if ((auto_grow || has_grow_ovr) && resume_arg != nullptr) {
         fprintf(stderr, "[scar_train] '--resume' cannot be combined with '--auto-grow' or auto-grow flags.\n");
+        return 1;
+    }
+    if ((auto_grow || has_grow_ovr) &&
+        (warmup_steps > 0u || has_f2_th_ovr || has_f2_mp_ovr || has_s1_th_ovr || has_s2_th_ovr)) {
+        fprintf(stderr, "[scar_train] '--warmup-steps' and '--f2-*'/'--s1-g0-theta'/'--s2-theta' are supported in direct/resume training (not '--auto-grow').\n");
         return 1;
     }
     if (auto_grow) {
@@ -776,6 +815,23 @@ int main(int argc, char** argv) {
         }
         cfg = loaded_cfg;
     }
+    if (has_f2_th_ovr || has_f2_mp_ovr || has_s1_th_ovr || has_s2_th_ovr) {
+        ScarEngineConfig cur_cfg;
+        if (scar_titan_cuda_engine_get_config(eng, &cur_cfg) != 0) {
+            fprintf(stderr, "[scar_train] scar_titan_cuda_engine_get_config failed.\n");
+            return cleanup_and_fail();
+        }
+        float    eff_f2_th = has_f2_th_ovr ? f2_th_ovr : cur_cfg.f2_coalesce_theta;
+        uint32_t eff_f2_mp = has_f2_mp_ovr ? f2_mp_ovr : cur_cfg.f2_max_patch_bytes;
+        float    eff_s1_th = has_s1_th_ovr ? s1_th_ovr : cur_cfg.s1_g0_theta;
+        float    eff_s2_th = has_s2_th_ovr ? s2_th_ovr : cur_cfg.s2_surprise_theta;
+        if (scar_titan_cuda_set_exec_thresholds(eng, eff_f2_th, eff_f2_mp, eff_s1_th, eff_s2_th) != 0 ||
+            scar_titan_cuda_engine_get_config(eng, &cfg) != 0) {
+            fprintf(stderr, "[scar_train] Invalid execution thresholds: f2_theta=%.4f f2_max_patch=%u s1_g0_theta=%.4f s2_theta=%.4f (require 0<=f2<=1, 1<=patch<=64, 0<=s1<=s2<=2).\n",
+                    eff_f2_th, eff_f2_mp, eff_s1_th, eff_s2_th);
+            return cleanup_and_fail();
+        }
+    }
 
     const uint32_t stel_num_layers = cfg.lean_mode ? (1u + 2u * cfg.num_cycles) : (3u + 4u * cfg.num_cycles);
     const uint32_t stel_num_mos    = cfg.num_mos_experts;
@@ -813,12 +869,14 @@ int main(int argc, char** argv) {
         return cleanup_and_fail();
     }
 
-    printf("[scar_train] Config (%s%s): d=%u M=%u r=%u rs=%u E=%u K=%u vb=%u pt=%u B=%u T=%u steps=%u scouts=%u rebasin=%u | SCache O(1)=%zu B\n",
+    printf("[scar_train] Config (%s%s): d=%u M=%u r=%u rs=%u E=%u K=%u vb=%u pt=%u B=%u T=%u steps=%u warmup=%u scouts=%u rebasin=%u | F2=(%.2f,%u) G0/S2=(%.2f,%.2f) | SCache O(1)=%zu B\n",
            cfg.lean_mode ? "ScarLean L1..L8" : "Titan Full",
            resume_arg ? " RESUME" : "",
            d_model, cfg.num_cycles, cfg.base_rank, cfg.scar_rank,
            cfg.num_mos_experts, cfg.mos_top_k, cfg.vernier_bits, cfg.enable_proper_time_phase,
-           batch_size, seq_len, steps, frontier_scouts, rebasin_every, init_scache_bytes);
+           batch_size, seq_len, steps, warmup_steps, frontier_scouts, rebasin_every,
+           cfg.f2_coalesce_theta, cfg.f2_max_patch_bytes, cfg.s1_g0_theta, cfg.s2_surprise_theta,
+           init_scache_bytes);
 
     double t_start = scar_monotonic_seconds();
     float loss_step0 = 0.0f;
@@ -856,7 +914,7 @@ int main(int argc, char** argv) {
         }
 
         /* Enqueue step asynchronously on GPU with sync_metrics_to_host = 0 (100% Zero-Sync!) */
-        float lr_scale = scar_cli_cosine_lr_scale(step, steps, cosine_lr, lr_min_scale);
+        float lr_scale = scar_cli_warmup_cosine_lr_scale(step, steps, warmup_steps, cosine_lr, lr_min_scale);
         int rc = scar_titan_cuda_train_step_no_grad(
             eng, &bus_state, h_batch[cur], h_ooc[cur],
             batch_size, seq_len, lr_e8 * lr_scale, lr_pole * lr_scale, do_heal, 0

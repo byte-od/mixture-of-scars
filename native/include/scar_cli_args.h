@@ -319,13 +319,31 @@ static inline float scar_cli_cosine_lr_scale(
     if (!enable_cosine || total_steps <= 1u) {
         return 1.0f;
     }
-    float ms = scar_sanitize_f32(lr_min_scale);
-    if (ms < 0.0f) ms = 0.0f;
-    if (ms > 1.0f) ms = 1.0f;
+    float ms = scar_core_clamp_unit_f32(lr_min_scale);
     uint32_t s = (step >= total_steps) ? (total_steps - 1u) : step;
     double progress = (double)s / (double)(total_steps - 1u);
     double cos_val = 0.5 * (1.0 + cos(3.14159265358979323846 * progress));
     return (float)((double)ms + (1.0 - (double)ms) * cos_val);
+}
+
+/* Smooth deterministic linear warmup (from lr_min_scale at step=0 to 1.0 at step=w) + cosine LR decay (Zero-Gaussian) */
+static inline float scar_cli_warmup_cosine_lr_scale(
+    uint32_t step,
+    uint32_t total_steps,
+    uint32_t warmup_steps,
+    int enable_cosine,
+    float lr_min_scale
+) {
+    float ms = scar_core_clamp_unit_f32(lr_min_scale);
+    if (warmup_steps == 0u || total_steps <= 1u) {
+        return scar_cli_cosine_lr_scale(step, total_steps, enable_cosine, ms);
+    }
+    uint32_t w = (warmup_steps >= total_steps) ? (total_steps - 1u) : warmup_steps;
+    if (step < w) {
+        double frac = (double)step / (double)w;
+        return (float)((double)ms + (1.0 - (double)ms) * frac);
+    }
+    return scar_cli_cosine_lr_scale(step - w, total_steps - w, enable_cosine, ms);
 }
 
 /* Single-source "<stem>.sfield.scar" -> "<stem>.best.sfield.scar" path derivation (AGENTS.md §4.3) */

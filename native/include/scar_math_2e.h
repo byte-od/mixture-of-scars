@@ -1061,6 +1061,13 @@ SCAR_HD double scar_tsallis15_fenchel_young_loss_f64(
 
 uint32_t scar_crc32_compute(const void* data, size_t len, uint32_t seed);
 
+/* Single-source canonical execution-threshold bounds shared across SCARFDv9, CUDA engine & CLIs */
+#define SCAR_EXEC_F2_THETA_MAX_F32      1.0f
+#define SCAR_EXEC_F2_PATCH_BYTES_MIN    1u
+#define SCAR_EXEC_F2_PATCH_BYTES_MAX    64u
+#define SCAR_EXEC_GATE_THETA_MAX_F32    2.0f
+#define SCAR_EXEC_VACUUM_KAPPA_ABS_F32  2.0f
+
 SCAR_HD uint32_t scar_pack_golden_exec_caps(uint32_t f2_max_patch_bytes, uint32_t wy_chunk_size) {
     uint32_t f2p = (f2_max_patch_bytes > 0xFFFFu) ? 0xFFFFu : f2_max_patch_bytes;
     uint32_t wyc = (wy_chunk_size > 0xFFFFu) ? 0xFFFFu : wy_chunk_size;
@@ -1081,14 +1088,14 @@ SCAR_HD void scar_unpack_golden_exec_caps(
         uint32_t wyc = desc_rank & 0xFFFFu;
         if (f2p > 0u && io_f2_max_patch_bytes) *io_f2_max_patch_bytes = f2p;
         if (wyc > 0u && io_wy_chunk_size)      *io_wy_chunk_size      = wyc;
-        if (scar_isfinite_f32(tau_base) && tau_base >= 0.0f && tau_base <= 2.0f && io_s1_g0_theta) {
+        if (scar_isfinite_f32(tau_base) && tau_base >= 0.0f && tau_base <= SCAR_EXEC_GATE_THETA_MAX_F32 && io_s1_g0_theta) {
             *io_s1_g0_theta = tau_base;
         }
-        if (scar_isfinite_f32(gamma_scar) && gamma_scar >= 0.0f && gamma_scar <= 2.0f && io_s2_surprise_theta) {
+        if (scar_isfinite_f32(gamma_scar) && gamma_scar >= 0.0f && gamma_scar <= SCAR_EXEC_GATE_THETA_MAX_F32 && io_s2_surprise_theta) {
             *io_s2_surprise_theta = gamma_scar;
         }
-    } else if (scar_isfinite_f32(gamma_scar) && gamma_scar > 0.0f && gamma_scar <= 2.0f &&
-               scar_isfinite_f32(tau_base) && tau_base >= 0.0f && tau_base <= 2.0f) {
+    } else if (scar_isfinite_f32(gamma_scar) && gamma_scar > 0.0f && gamma_scar <= SCAR_EXEC_GATE_THETA_MAX_F32 &&
+               scar_isfinite_f32(tau_base) && tau_base >= 0.0f && tau_base <= SCAR_EXEC_GATE_THETA_MAX_F32) {
         if (io_s1_g0_theta)       *io_s1_g0_theta       = tau_base;
         if (io_s2_surprise_theta) *io_s2_surprise_theta = gamma_scar;
     }

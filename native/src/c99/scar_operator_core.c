@@ -2742,10 +2742,12 @@ int scar_sfield_v9_extract_config_and_core_f32(
 
     if (cfg_override == NULL) {
         if (d_hs != NULL) {
-            if (scar_isfinite_f32(d_hs->tau_base) && d_hs->tau_base >= -2.0f && d_hs->tau_base <= 2.0f) {
+            if (scar_isfinite_f32(d_hs->tau_base) &&
+                d_hs->tau_base >= -SCAR_EXEC_VACUUM_KAPPA_ABS_F32 && d_hs->tau_base <= SCAR_EXEC_VACUUM_KAPPA_ABS_F32) {
                 cfg.vacuum_kappa = d_hs->tau_base;
             }
-            if (scar_isfinite_f32(d_hs->gamma_scar) && d_hs->gamma_scar >= 0.0f && d_hs->gamma_scar <= 1.0f) {
+            if (scar_isfinite_f32(d_hs->gamma_scar) &&
+                d_hs->gamma_scar >= 0.0f && d_hs->gamma_scar <= SCAR_EXEC_F2_THETA_MAX_F32) {
                 cfg.f2_coalesce_theta = d_hs->gamma_scar;
                 if (d_hs->gamma_scar > 0.0f && cfg.f2_max_patch_bytes <= 1u) {
                     cfg.f2_max_patch_bytes = 8u;
@@ -2756,8 +2758,8 @@ int scar_sfield_v9_extract_config_and_core_f32(
             scar_unpack_sfield_bus_caps(d_hs->rank, hdr->flags, &cfg.ring_len, &cfg.biorth_slots);
         }
         if (d_vp != NULL &&
-            scar_isfinite_f32(d_vp->tau_base) && d_vp->tau_base >= 0.0f && d_vp->tau_base <= 2.0f &&
-            scar_isfinite_f32(d_vp->gamma_scar) && d_vp->gamma_scar > 0.0f && d_vp->gamma_scar <= 2.0f) {
+            scar_isfinite_f32(d_vp->tau_base) && d_vp->tau_base >= 0.0f && d_vp->tau_base <= SCAR_EXEC_GATE_THETA_MAX_F32 &&
+            scar_isfinite_f32(d_vp->gamma_scar) && d_vp->gamma_scar > 0.0f && d_vp->gamma_scar <= SCAR_EXEC_GATE_THETA_MAX_F32) {
             cfg.s1_g0_theta       = d_vp->tau_base;
             cfg.s2_surprise_theta = d_vp->gamma_scar;
         }

@@ -817,9 +817,224 @@ SCAR_DEV void scar_dev_mos_eval_row_norms_128(
     *out_inv_bn   = scar_unit_inv_norm_f64(scar_dev_coop128_reduce_sum_f64(b_sq, warp, lane));
 }
 
+SCAR_DEV void scar_dev_mos_eval_chunk_norms_128(
+    const uint8_t* u_e,
+    const uint8_t* b_e,
+    const float* d_c1_u,
+    const float* d_c1_a,
+    const float* d_c1_b,
+    size_t er_base,
+    int r0,
+    int r_chunk,
+    int d_target,
+    int d_in,
+    int dt_q,
+    float inv_sig_t,
+    float c1_tau,
+    double s_inv_wn_u[32],
+    double s_inv_wn_a[32],
+    double s_inv_wn_b[32],
+    double s_inv_un[32],
+    double s_inv_bn[32],
+    int tid,
+    int warp,
+    int lane
+) {
+    #pragma unroll 1
+    for (int rr = 0; rr < r_chunk; ++rr) {
+        size_t r_abs = (size_t)(r0 + rr);
+        size_t er = er_base + r_abs;
+        const uint8_t* u_r = u_e + r_abs * (size_t)dt_q;
+        const uint8_t* b_r = b_e + r_abs * (size_t)dt_q;
+        const float* cu_r = d_c1_u ? (d_c1_u + er * (size_t)d_target) : nullptr;
+        const float* ca_r = d_c1_a ? (d_c1_a + er * (size_t)d_in)     : nullptr;
+        const float* cb_r = d_c1_b ? (d_c1_b + er * (size_t)d_target) : nullptr;
+        double inv_wn_u = 1.0, inv_wn_a = 1.0, inv_wn_b = 1.0, inv_un = 0.0, inv_bn = 0.0;
+        scar_dev_mos_eval_row_norms_128(
+            u_r, b_r, cu_r, ca_r, cb_r, d_target, d_in, inv_sig_t, c1_tau, tid, warp, lane,
+            &inv_wn_u, &inv_wn_a, &inv_wn_b, &inv_un, &inv_bn
+        );
+        if (tid == 0) {
+            s_inv_wn_u[rr] = inv_wn_u;
+            s_inv_wn_a[rr] = inv_wn_a;
+            s_inv_wn_b[rr] = inv_wn_b;
+            s_inv_un[rr]   = inv_un;
+            s_inv_bn[rr]   = inv_bn;
+        }
+    }
+    __syncthreads();
+}
+
+SCAR_DEV void scar_dev_mos_load_chunk_meta_128(
+    const int32_t* d_sorted_pair_idx,
+    const float* d_topk_gates,
+    const uint32_t* d_N_active,
+    int off0,
+    size_t idx0,
+    int cnt_chunk,
+    int M_act,
+    int K,
+    int32_t s_m[32],
+    int32_t s_kslot[32],
+    float s_rt_g[32],
+    int tid
+) {
+    if (tid < 32) {
+        int m_val = -1;
+        int ks_val = 0;
+        float rtg_val = 0.0f;
+        if (tid < cnt_chunk) {
+            int mk = d_sorted_pair_idx[(size_t)off0 + idx0 + (size_t)tid];
+            if (mk >= 0) {
+                int m = mk / K;
+                int k_slot = mk - m * K;
+                if (m >= 0 && m < M_act && k_slot >= 0 && k_slot < K &&
+                    (d_N_active == nullptr || (uint32_t)m < d_N_active[0])) {
+                    float g = scar_dev_sanitize(d_topk_gates[mk]);
+                    if (g > 0.0f) {
+                        m_val = m;
+                        ks_val = k_slot;
+                        rtg_val = sqrtf(g);
+                    }
+                }
+            }
+        }
+        s_m[tid] = m_val;
+        s_kslot[tid] = ks_val;
+        s_rt_g[tid] = rtg_val;
+    }
+    __syncthreads();
+}
+
+SCAR_DEV void scar_dev_mos_stage_ub_tile_128(
+    const uint8_t* u_e,
+    const uint8_t* b_e,
+    const float* d_c1_u,
+    const float* d_c1_b,
+    const double s_inv_wn_u[32],
+    const double s_inv_wn_b[32],
+    const double s_inv_un[32],
+    const double s_inv_bn[32],
+    size_t er_base,
+    int r0,
+    int r_chunk,
+    int d0,
+    int d_target,
+    int dt_q,
+    float inv_sig_t,
+    float c1_tau,
+    float dst_u_unit[32][65],
+    float dst_b_unit[32][65],
+    int tid
+) {
+    int total_rc = r_chunk * 64;
+    #pragma unroll 1
+    for (int idx = tid; idx < total_rc; idx += 128) {
+        int rr = idx >> 6;
+        int ld = idx & 63;
+        int d = d0 + ld;
+        float uu = 0.0f, bu = 0.0f;
+        if (d < d_target) {
+            size_t r_abs = (size_t)(r0 + rr);
+            size_t er = er_base + r_abs;
+            const uint8_t* u_r = u_e + r_abs * (size_t)dt_q;
+            const uint8_t* b_r = b_e + r_abs * (size_t)dt_q;
+            const float* cu_r = d_c1_u ? (d_c1_u + er * (size_t)d_target) : nullptr;
+            const float* cb_r = d_c1_b ? (d_c1_b + er * (size_t)d_target) : nullptr;
+            float uv = scar_dev_eval_mos_elem(u_r, cu_r, s_inv_wn_u[rr], inv_sig_t, c1_tau, d);
+            float bv = scar_dev_eval_mos_elem(b_r, cb_r, s_inv_wn_b[rr], inv_sig_t, c1_tau, d);
+            uu = scar_dev_clamp_f64_to_f32((double)uv * s_inv_un[rr]);
+            bu = scar_dev_clamp_f64_to_f32((double)bv * s_inv_bn[rr]);
+        }
+        dst_u_unit[rr][ld] = uu;
+        dst_b_unit[rr][ld] = bu;
+    }
+    __syncthreads();
+}
+
+/* Single-source Tensor Core Dekker-WMMA projection s_j[32, r_chunk] = X_chunk[32, d_in] @ A_e[r_chunk, d_in]^T * rsqrt(d_in).
+ * Shared by both MoS forward and MoS backward (BExactHalf=true for 2-bit ternary {-1,0,+1}, false for continuous C^1). */
+template <bool HasC1A>
+SCAR_DEV void scar_dev_mos_wmma_proj_a_32x32(
+    ScarDekkerWmmaSmem32x32K64& wm,
+    const float* d_h_cond,
+    const float* d_bus_ctx,
+    const uint8_t* a_e,
+    const float* d_c1_a,
+    const int32_t s_m[32],
+    const double s_inv_wn_a[32],
+    size_t er_base,
+    int r0,
+    int r_chunk,
+    int d_cond,
+    int d_bus,
+    int d_in,
+    int di_q,
+    float inv_sig_i,
+    float c1_tau,
+    float inv_sqrt_ab,
+    float s_sj_out[32][33],
+    int tid
+) {
+    ScarDekkerWmmaAcc32x32 acc;
+    scar_dev_dekker_wmma_acc32x32_init(wm, acc, tid);
+
+    #pragma unroll 1
+    for (int k0 = 0; k0 < d_in; k0 += 64) {
+        #pragma unroll
+        for (int u = 0; u < 16; ++u) {
+            int idx = tid + u * 128;
+            int row = idx >> 6;
+            int lk  = idx & 63;
+            int c   = k0 + lk;
+
+            float xv = 0.0f;
+            int m = s_m[row];
+            if (m >= 0 && c < d_in) {
+                xv = (c < d_cond)
+                     ? scar_dev_sanitize(d_h_cond[(size_t)m * (size_t)d_cond + (size_t)c])
+                     : scar_dev_sanitize(d_bus_ctx[(size_t)m * (size_t)d_bus + (size_t)(c - d_cond)]);
+            }
+            wm.a.f_stage[row][lk] = xv;
+
+            float av = 0.0f;
+            if (row < r_chunk && c < d_in) {
+                size_t r_abs = (size_t)(r0 + row);
+                if constexpr (HasC1A) {
+                    const float* ca_r = d_c1_a + (er_base + r_abs) * (size_t)d_in;
+                    av = scar_dev_eval_mos_elem(a_e + r_abs * (size_t)di_q, ca_r, s_inv_wn_a[row], inv_sig_i, c1_tau, c);
+                } else {
+                    av = scar_unpack_ternary_elem(a_e + r_abs * (size_t)di_q, (size_t)c);
+                }
+            }
+            if constexpr (HasC1A) {
+                wm.b.f_stage[row][lk] = av;
+            } else {
+                wm.b.h.hi[row][lk] = __half_as_ushort(__float2half_rn(av));
+            }
+        }
+        scar_dev_dekker_wmma_step_32x32_k64_persist<!HasC1A, false>(wm, acc, tid);
+    }
+    scar_dev_dekker_wmma_acc32x32_finalize(wm, acc, tid);
+
+    #pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        int idx = tid + u * 128;
+        int rm = idx >> 5;
+        int cn = idx & 31;
+        float sj = 0.0f;
+        if (cn < r_chunk && s_m[rm] >= 0) {
+            sj = scar_dev_clamp_f64_to_f32(acc.acc8[u] * (double)inv_sqrt_ab);
+        }
+        s_sj_out[rm][cn] = sj;
+    }
+    __syncthreads();
+}
+
 /*
- * Pass 4: Persistent Grouped 2-Bit Ternary MoS GEMM!
+ * Pass 4: Persistent Grouped 2-Bit Ternary MoS WMMA GEMM!
  * ONLY experts with d_expert_counts[e] > 0 execute; inactive experts exit on line 1 with 0 memory reads!
+ * Uses persistent 32x32x64 Dekker-WMMA for X @ A_e^T and 64-col SMEM staging of u_unit/b_unit (28.5 KiB SMEM).
  * Matches scar_append_mos_in_generator_factors in scar_engine_cpu.c 1-to-1!
  */
 __global__ void scar_mos_grouped_2bit_exec_fwd_kernel(
@@ -853,13 +1068,13 @@ __global__ void scar_mos_grouped_2bit_exec_fwd_kernel(
     int cnt = d_expert_counts[e];
     size_t chunk_base = (size_t)blockIdx.y * 32ULL;
     if (cnt <= 0 || chunk_base >= (size_t)cnt) return; /* Exact 0-leakage skip for inactive/excess CTAs! */
+    int off0 = d_expert_offsets[e];
+    if (off0 < 0) return;
 
-    int tid = (int)threadIdx.x; /* 128 threads = 4 independent warps */
+    int tid = (int)threadIdx.x; /* 128 threads = 4 warps */
     int warp = tid >> 5;
     int lane = tid & 31;
 
-    int off0 = d_expert_offsets[e];
-    if (off0 < 0) return;
     int d_in = d_cond + d_bus;
     int dt_q = (int)scar_ternary_row_bytes((uint32_t)d_target);
     int di_q = (int)scar_ternary_row_bytes((uint32_t)d_in);
@@ -873,66 +1088,98 @@ __global__ void scar_mos_grouped_2bit_exec_fwd_kernel(
     const uint8_t* a_e = d_mos_a_2bit + er_base * (size_t)di_q;
     const uint8_t* b_e = d_mos_b_2bit + er_base * (size_t)dt_q;
 
-    #pragma unroll 1
-    for (int r = 0; r < r_m; ++r) {
-        size_t er = er_base + (size_t)r;
-        const uint8_t* a_r = a_e + (size_t)r * (size_t)di_q;
-        const uint8_t* u_r = u_e + (size_t)r * (size_t)dt_q;
-        const uint8_t* b_r = b_e + (size_t)r * (size_t)dt_q;
-        const float* cu_r = d_mos_c1_u ? (d_mos_c1_u + (size_t)er * (size_t)d_target) : nullptr;
-        const float* ca_r = d_mos_c1_a ? (d_mos_c1_a + (size_t)er * (size_t)d_in)     : nullptr;
-        const float* cb_r = d_mos_c1_b ? (d_mos_c1_b + (size_t)er * (size_t)d_target) : nullptr;
+    __shared__ union alignas(16) {
+        ScarDekkerWmmaSmem32x32K64 wm;
+        struct {
+            float u_unit[32][65];
+            float b_unit[32][65];
+        } ub;
+    } u_sm;
+    __shared__ float   s_sj[32][33];
+    __shared__ int32_t s_m[32];
+    __shared__ int32_t s_kslot[32];
+    __shared__ float   s_rt_g[32];
+    __shared__ double  s_inv_wn_u[32];
+    __shared__ double  s_inv_wn_a[32];
+    __shared__ double  s_inv_wn_b[32];
+    __shared__ double  s_inv_un[32];
+    __shared__ double  s_inv_bn[32];
 
-        double inv_wn_u = 1.0, inv_wn_a = 1.0, inv_wn_b = 1.0, inv_un = 0.0, inv_bn = 0.0;
-        scar_dev_mos_eval_row_norms_128(
-            u_r, b_r, cu_r, ca_r, cb_r, d_target, d_in, inv_sig_t, c1_tau, tid, warp, lane,
-            &inv_wn_u, &inv_wn_a, &inv_wn_b, &inv_un, &inv_bn
+    #pragma unroll 1
+    for (int r0 = 0; r0 < r_m; r0 += 32) {
+        int r_chunk = ((r_m - r0) > 32) ? 32 : (r_m - r0);
+        scar_dev_mos_eval_chunk_norms_128(
+            u_e, b_e, d_mos_c1_u, d_mos_c1_a, d_mos_c1_b,
+            er_base, r0, r_chunk, d_target, d_in, dt_q, inv_sig_t, c1_tau,
+            s_inv_wn_u, s_inv_wn_a, s_inv_wn_b, s_inv_un, s_inv_bn, tid, warp, lane
         );
 
-        /* 4 warps process independent tokens across multi-CTA chunks (0 __syncthreads per token!) */
+        #pragma unroll 1
         for (size_t idx0 = chunk_base; idx0 < (size_t)cnt; idx0 += (size_t)gridDim.y * 32ULL) {
-            size_t c_end = ((size_t)cnt - idx0 > 32ULL) ? (idx0 + 32ULL) : (size_t)cnt;
-            for (size_t idx = idx0 + (size_t)warp; idx < c_end; idx += 4ULL) {
-                int mk = d_sorted_pair_idx[(size_t)off0 + idx];
-                if (mk < 0) continue;
-                int m = mk / K;
-                int k_slot = mk - m * K;
-                if (m < 0 || m >= M_act || k_slot < 0 || k_slot >= K) continue;
-                if (d_N_active != nullptr && (uint32_t)m >= d_N_active[0]) continue;
+            int cnt_chunk = (int)((((size_t)cnt - idx0) > 32ULL) ? 32ULL : ((size_t)cnt - idx0));
+            scar_dev_mos_load_chunk_meta_128(
+                d_sorted_pair_idx, d_topk_gates, d_N_active, off0, idx0, cnt_chunk, M_act, K,
+                s_m, s_kslot, s_rt_g, tid
+            );
 
-                float g = scar_dev_sanitize(d_topk_gates[mk]);
-                if (!(g > 0.0f)) continue;
-                float rt_g = sqrtf(g);
+            if (d_mos_c1_a == nullptr) {
+                scar_dev_mos_wmma_proj_a_32x32<false>(
+                    u_sm.wm, d_h_cond, d_bus_ctx, a_e, nullptr, s_m, s_inv_wn_a,
+                    er_base, r0, r_chunk, d_cond, d_bus, d_in, di_q, inv_sig_i, c1_tau, inv_sqrt_ab,
+                    s_sj, tid
+                );
+            } else {
+                scar_dev_mos_wmma_proj_a_32x32<true>(
+                    u_sm.wm, d_h_cond, d_bus_ctx, a_e, d_mos_c1_a, s_m, s_inv_wn_a,
+                    er_base, r0, r_chunk, d_cond, d_bus, d_in, di_q, inv_sig_i, c1_tau, inv_sqrt_ab,
+                    s_sj, tid
+                );
+            }
 
-                const float* hc = d_h_cond + (size_t)m * (size_t)d_cond;
-                const float* bc = d_bus_ctx + (size_t)m * (size_t)d_bus;
-
-                double dot_a = 0.0;
-                for (int c = lane; c < d_in; c += 32) {
-                    float jv = (c < d_cond) ? scar_dev_sanitize(hc[c]) : scar_dev_sanitize(bc[c - d_cond]);
-                    float av = scar_dev_eval_mos_elem(a_r, ca_r, inv_wn_a, inv_sig_i, c1_tau, c);
-                    dot_a += (double)jv * (double)av;
-                }
-                dot_a = scar_warp_reduce_sum_f64(dot_a);
-
-                double s_j_d = dot_a * (double)inv_sqrt_ab;
-                float s_j = scar_dev_clamp_f64_to_f32(s_j_d);
-                size_t r_out_idx = (size_t)k_slot * (size_t)r_m + (size_t)r;
-                size_t base_off = ((size_t)m * ((size_t)K * (size_t)r_m) + r_out_idx) * (size_t)d_target;
-                if (lane == 0 && d_mos_inv_r_out) {
-                    d_mos_inv_r_out[(size_t)m * ((size_t)K * (size_t)r_m) + r_out_idx] = s_j;
-                }
-                double su = (double)rt_g * inv_un;
-                double sv = (double)rt_g * s_j_d * inv_bn;
-                for (int d = lane; d < d_target; d += 32) {
-                    float uv = scar_dev_eval_mos_elem(u_r, cu_r, inv_wn_u, inv_sig_t, c1_tau, d);
-                    float bv = scar_dev_eval_mos_elem(b_r, cb_r, inv_wn_b, inv_sig_t, c1_tau, d);
-                    d_u_mos_out[base_off + (size_t)d] = scar_dev_clamp_f64_to_f32(su * (double)uv);
-                    d_v_mos_out[base_off + (size_t)d] = scar_dev_clamp_f64_to_f32(sv * (double)bv);
+            if (d_mos_inv_r_out) {
+                #pragma unroll
+                for (int u = 0; u < 8; ++u) {
+                    int idx = tid + u * 128;
+                    int t = idx >> 5;
+                    int rr = idx & 31;
+                    if (t < cnt_chunk && rr < r_chunk && s_m[t] >= 0) {
+                        size_t r_out_idx = (size_t)s_kslot[t] * (size_t)r_m + (size_t)(r0 + rr);
+                        d_mos_inv_r_out[(size_t)s_m[t] * ((size_t)K * (size_t)r_m) + r_out_idx] = s_sj[t][rr];
+                    }
                 }
             }
+
+            #pragma unroll 1
+            for (int d0 = 0; d0 < d_target; d0 += 64) {
+                scar_dev_mos_stage_ub_tile_128(
+                    u_e, b_e, d_mos_c1_u, d_mos_c1_b,
+                    s_inv_wn_u, s_inv_wn_b, s_inv_un, s_inv_bn,
+                    er_base, r0, r_chunk, d0, d_target, dt_q, inv_sig_t, c1_tau,
+                    u_sm.ub.u_unit, u_sm.ub.b_unit, tid
+                );
+                for (int t = warp; t < cnt_chunk; t += 4) {
+                    int m = s_m[t];
+                    if (m < 0) continue;
+                    double rt_g_d = (double)s_rt_g[t];
+                    size_t mk_base = (size_t)m * ((size_t)K * (size_t)r_m) + (size_t)s_kslot[t] * (size_t)r_m + (size_t)r0;
+                    for (int rr = 0; rr < r_chunk; ++rr) {
+                        double rt_sj_d = rt_g_d * (double)s_sj[t][rr];
+                        size_t base_off = (mk_base + (size_t)rr) * (size_t)d_target + (size_t)d0;
+                        int d_lo = d0 + lane;
+                        if (d_lo < d_target) {
+                            d_u_mos_out[base_off + (size_t)lane] = scar_dev_clamp_f64_to_f32(rt_g_d * (double)u_sm.ub.u_unit[rr][lane]);
+                            d_v_mos_out[base_off + (size_t)lane] = scar_dev_clamp_f64_to_f32(rt_sj_d * (double)u_sm.ub.b_unit[rr][lane]);
+                        }
+                        int d_hi = d0 + 32 + lane;
+                        if (d_hi < d_target) {
+                            d_u_mos_out[base_off + (size_t)(32 + lane)] = scar_dev_clamp_f64_to_f32(rt_g_d * (double)u_sm.ub.u_unit[rr][32 + lane]);
+                            d_v_mos_out[base_off + (size_t)(32 + lane)] = scar_dev_clamp_f64_to_f32(rt_sj_d * (double)u_sm.ub.b_unit[rr][32 + lane]);
+                        }
+                    }
+                }
+                __syncthreads();
+            }
         }
-        __syncthreads();
     }
 }
 
@@ -1056,7 +1303,11 @@ SCAR_DEV void scar_dev_apply_rational_c1_row_update(
     );
 }
 
-template <bool UseSmem>
+/* Static-SMEM (38.0 KiB < 48 KiB) Tensor-Core Dekker-WMMA Grouped 2-Bit MoS Pullback:
+ * - Zero dynamic SMEM cliff (works at full WMMA speed for arbitrary d_cond, d_bus, d_target)
+ * - Zero SMEM atomicAdd (FP64 register reductions for g_u, g_b, g_poles + 1 CTA-level flush)
+ * - Computes token norms, cosines, cap derivatives, g_poles & ghc_gate ONCE per token chunk (not r_m times)
+ * - Uses persistent 32x32x64 WMMA for X @ A_e^T and 32x64x32 WMMA for g_a = d_dot_a^T @ X & g_x = d_dot_a @ A_e */
 __global__ void scar_mos_grouped_2bit_accum_bwd_parallel_kernel(
     const float* __restrict__ d_h_cond,
     const float* __restrict__ d_bus_ctx,
@@ -1093,30 +1344,17 @@ __global__ void scar_mos_grouped_2bit_accum_bwd_parallel_kernel(
     int cnt = d_expert_counts[e];
     size_t chunk_base = (size_t)blockIdx.y * 32ULL;
     if (cnt <= 0 || chunk_base >= (size_t)cnt) return;
+    int off0 = d_expert_offsets[e];
+    if (off0 < 0) return;
 
     int tid = (int)threadIdx.x; /* 128 threads = 4 warps */
     int warp = tid >> 5;
     int lane = tid & 31;
 
-    extern __shared__ float s_gq_dyn[];
-
-    int off0 = d_expert_offsets[e];
-    if (off0 < 0) return;
     int d_in = d_cond + d_bus;
     int dt_q = (int)scar_ternary_row_bytes((uint32_t)d_target);
     int di_q = (int)scar_ternary_row_bytes((uint32_t)d_in);
     size_t gq_stride = (size_t)d_target * 2ULL + (size_t)d_in;
-    const size_t s_a_off = (size_t)d_target;
-    const size_t s_b_off = s_a_off + (size_t)d_in;
-    const size_t s_p_off = s_b_off + (size_t)d_target;
-
-    if constexpr (UseSmem) {
-        if (d_gpoles_out) {
-            for (int c = tid; c < d_cond; c += 128) {
-                s_gq_dyn[s_p_off + (size_t)c] = 0.0f;
-            }
-        }
-    }
 
     float raw_kap_e = d_mos_kg[e];
     float kap_e = scar_isfinite_f32(raw_kap_e)
@@ -1124,11 +1362,10 @@ __global__ void scar_mos_grouped_2bit_accum_bwd_parallel_kernel(
         : SCAR_MOS_KAPPA_DORMANT_CEIL;
     float raw_gam_e = scar_dev_sanitize(d_mos_kg[(size_t)E + (size_t)e]);
     float gam_e = fminf(fmaxf(raw_gam_e, 0.0f), SCAR_MOS_GAMMA_READ_MAX);
-    size_t denom_kr = 2ULL * (size_t)((K > 0) ? K : 1) * (size_t)((r_m > 0) ? r_m : 1);
-    size_t denom_pr = (size_t)((cnt > 0) ? cnt : 1) * (size_t)((r_m > 0) ? r_m : 1);
-    double atomic_cap_kr  = scar_dev_atomic_grad_cap_f64((double)denom_kr, SCAR_CUDA_ATOMIC_GRAD_CAP_FRAC_HI_F64);
-    double atomic_cap_pr  = scar_dev_atomic_grad_cap_f64((double)denom_pr, SCAR_CUDA_ATOMIC_GRAD_CAP_FRAC_HI_F64);
-    double atomic_cap_cta = scar_dev_atomic_grad_cap_f64((double)((gridDim.y > 0u) ? gridDim.y : 1u), SCAR_CUDA_ATOMIC_GRAD_CAP_FRAC_HI_F64);
+    size_t denom_kr = 2ULL * (size_t)K * (size_t)r_m;
+    size_t n_chunks = ((size_t)cnt + 31ULL) / 32ULL;
+    double atomic_cap_kr    = scar_dev_atomic_grad_cap_f64((double)denom_kr, SCAR_CUDA_ATOMIC_GRAD_CAP_FRAC_HI_F64);
+    double atomic_cap_chunk = scar_dev_atomic_grad_cap_f64((double)((n_chunks > 0ULL) ? n_chunks : 1ULL), SCAR_CUDA_ATOMIC_GRAD_CAP_FRAC_HI_F64);
     float inv_sqrt_ab = rsqrtf((float)d_in);
     float inv_sig_t = scar_dev_ternary_inv_sigma_f32((uint32_t)d_target);
     float inv_sig_i = scar_dev_ternary_inv_sigma_f32((uint32_t)d_in);
@@ -1146,218 +1383,406 @@ __global__ void scar_mos_grouped_2bit_accum_bwd_parallel_kernel(
     }
     double inv_pn_d = scar_unit_inv_norm_f64(scar_dev_coop128_reduce_sum_f64(p_sq, warp, lane));
 
+    __shared__ union alignas(16) {
+        ScarDekkerWmmaSmem32x32K64 wm32;
+        ScarDekkerWmmaSmem32x64K32 wm32x64;
+        struct {
+            float u_unit[32][65];
+            float b_unit[32][65];
+        } ub;
+    } u_sm;
+    __shared__ float   s_sj[32][33];
+    __shared__ float   s_fgu[32][33];
+    __shared__ float   s_fgv[32][33]; /* Holds f_dot_gv during B3-B4, then d_dot_a during B5-B7 */
+    __shared__ int32_t s_m[32];
+    __shared__ int32_t s_kslot[32];
+    __shared__ float   s_rt_g[32];
+    __shared__ double  s_inv_hcn[32];
+    __shared__ float   s_cos_e[32];
+    __shared__ double  s_dgate_tot[32];
+    __shared__ double  s_inv_wn_u[32];
+    __shared__ double  s_inv_wn_a[32];
+    __shared__ double  s_inv_wn_b[32];
+    __shared__ double  s_inv_un[32];
+    __shared__ double  s_inv_bn[32];
+
     double g_kap_w = 0.0;
     double g_gam_w = 0.0;
 
     #pragma unroll 1
-    for (int r = 0; r < r_m; ++r) {
-        size_t er = er_base + (size_t)r;
-        const uint8_t* u_r = u_e + (size_t)r * (size_t)dt_q;
-        const uint8_t* a_r = a_e + (size_t)r * (size_t)di_q;
-        const uint8_t* b_r = b_e + (size_t)r * (size_t)dt_q;
-        const float* cu_r = d_mos_latent_u ? (d_mos_latent_u + er * (size_t)d_target) : nullptr;
-        const float* ca_r = d_mos_latent_a ? (d_mos_latent_a + er * (size_t)d_in)     : nullptr;
-        const float* cb_r = d_mos_latent_b ? (d_mos_latent_b + er * (size_t)d_target) : nullptr;
+    for (size_t idx0 = chunk_base; idx0 < (size_t)cnt; idx0 += (size_t)gridDim.y * 32ULL) {
+        int cnt_chunk = (int)((((size_t)cnt - idx0) > 32ULL) ? 32ULL : ((size_t)cnt - idx0));
 
-        double inv_wn_u = 1.0, inv_wn_a = 1.0, inv_wn_b = 1.0, inv_un_d = 0.0, inv_bn_d = 0.0;
-        scar_dev_mos_eval_row_norms_128(
-            u_r, b_r, cu_r, ca_r, cb_r, d_target, d_in, inv_sig_t, c1_tau, tid, warp, lane,
-            &inv_wn_u, &inv_wn_a, &inv_wn_b, &inv_un_d, &inv_bn_d
+        /* Phase A: Load chunk metadata & compute token inv_hcn + cos_e ONCE per token (not r_m times!) */
+        scar_dev_mos_load_chunk_meta_128(
+            d_sorted_pair_idx, d_topk_gates, nullptr, off0, idx0, cnt_chunk, M_act, K,
+            s_m, s_kslot, s_rt_g, tid
         );
+        if (tid < 32) {
+            s_inv_hcn[tid]   = 0.0;
+            s_cos_e[tid]     = 0.0f;
+            s_dgate_tot[tid] = 0.0;
+        }
+        __syncthreads();
 
-        float* g_u_glob = d_gq_accum + er * gq_stride;
-        float* g_a_glob = g_u_glob + (size_t)d_target;
-        float* g_b_glob = g_a_glob + (size_t)d_in;
+        for (int t = warp; t < cnt_chunk; t += 4) {
+            int m = s_m[t];
+            if (m < 0) continue;
+            const float* hc = d_h_cond + (size_t)m * (size_t)d_cond;
+            double hc_sq = 0.0, hc_pole = 0.0;
+            for (int c = lane; c < d_cond; c += 32) {
+                double hv = (double)scar_dev_sanitize(hc[c]);
+                double pv = (double)scar_dev_sanitize(pole_e[c]);
+                hc_sq   += hv * hv;
+                hc_pole += hv * pv;
+            }
+            hc_sq   = scar_warp_reduce_sum_f64(hc_sq);
+            hc_pole = scar_warp_reduce_sum_f64(hc_pole);
+            double inv_hcn_d = scar_unit_inv_norm_f64(hc_sq);
+            double cos_d = (inv_hcn_d > 0.0 && inv_pn_d > 0.0) ? (hc_pole * inv_hcn_d * inv_pn_d) : 0.0;
+            if (!scar_isfinite_f64(cos_d)) cos_d = 0.0;
+            if (cos_d < -1.0) cos_d = -1.0;
+            if (cos_d >  1.0) cos_d =  1.0;
+            if (lane == 0) {
+                s_inv_hcn[t] = inv_hcn_d;
+                s_cos_e[t]   = (float)cos_d;
+            }
+        }
+        __syncthreads();
 
+        /* Phase B: Process ranks in chunks of up to 32 via Tensor Core Dekker-WMMA */
         #pragma unroll 1
-        for (size_t idx0 = chunk_base; idx0 < (size_t)cnt; idx0 += (size_t)gridDim.y * 32ULL) {
-            if constexpr (UseSmem) {
-                for (int d = tid; d < d_target; d += 128) {
-                    s_gq_dyn[(size_t)d] = 0.0f;
-                    s_gq_dyn[s_b_off + (size_t)d] = 0.0f;
-                }
-                for (int c = tid; c < d_in; c += 128) {
-                    s_gq_dyn[s_a_off + (size_t)c] = 0.0f;
+        for (int r0 = 0; r0 < r_m; r0 += 32) {
+            int r_chunk = ((r_m - r0) > 32) ? 32 : (r_m - r0);
+
+            /* B1: Per-rank norms */
+            scar_dev_mos_eval_chunk_norms_128(
+                u_e, b_e, d_mos_latent_u, d_mos_latent_a, d_mos_latent_b,
+                er_base, r0, r_chunk, d_target, d_in, dt_q, inv_sig_t, c1_tau,
+                s_inv_wn_u, s_inv_wn_a, s_inv_wn_b, s_inv_un, s_inv_bn, tid, warp, lane
+            );
+
+            /* B2: s_sj[32, r_chunk] = X_chunk @ A_e^T * rsqrt(d_in) via persistent 32x32x64 WMMA */
+            if (d_mos_latent_a == nullptr) {
+                scar_dev_mos_wmma_proj_a_32x32<false>(
+                    u_sm.wm32, d_h_cond, d_bus_ctx, a_e, nullptr, s_m, s_inv_wn_a,
+                    er_base, r0, r_chunk, d_cond, d_bus, d_in, di_q, inv_sig_i, c1_tau, inv_sqrt_ab,
+                    s_sj, tid
+                );
+            } else {
+                scar_dev_mos_wmma_proj_a_32x32<true>(
+                    u_sm.wm32, d_h_cond, d_bus_ctx, a_e, d_mos_latent_a, s_m, s_inv_wn_a,
+                    er_base, r0, r_chunk, d_cond, d_bus, d_in, di_q, inv_sig_i, c1_tau, inv_sqrt_ab,
+                    s_sj, tid
+                );
+            }
+
+            /* B3: Compute f_dot_gu[t, rr] = <gu, u_unit> and f_dot_gv[t, rr] = <gv, b_unit> */
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                int idx = tid + u * 128;
+                s_fgu[idx >> 5][idx & 31] = 0.0f;
+                s_fgv[idx >> 5][idx & 31] = 0.0f;
+            }
+            __syncthreads();
+
+            #pragma unroll 1
+            for (int d0 = 0; d0 < d_target; d0 += 64) {
+                scar_dev_mos_stage_ub_tile_128(
+                    u_e, b_e, d_mos_latent_u, d_mos_latent_b,
+                    s_inv_wn_u, s_inv_wn_b, s_inv_un, s_inv_bn,
+                    er_base, r0, r_chunk, d0, d_target, dt_q, inv_sig_t, c1_tau,
+                    u_sm.ub.u_unit, u_sm.ub.b_unit, tid
+                );
+                for (int t = warp; t < cnt_chunk; t += 4) {
+                    int m = s_m[t];
+                    if (m < 0) continue;
+                    size_t mk_base = (size_t)m * ((size_t)K * (size_t)r_m) + (size_t)s_kslot[t] * (size_t)r_m + (size_t)r0;
+                    for (int rr = 0; rr < r_chunk; ++rr) {
+                        size_t base_off = (mk_base + (size_t)rr) * (size_t)d_target + (size_t)d0;
+                        double p_gu = 0.0, p_gv = 0.0;
+                        if (d0 + lane < d_target) {
+                            p_gu += (double)scar_dev_sanitize(d_gu_mos[base_off + (size_t)lane]) * (double)u_sm.ub.u_unit[rr][lane];
+                            p_gv += (double)scar_dev_sanitize(d_gv_mos[base_off + (size_t)lane]) * (double)u_sm.ub.b_unit[rr][lane];
+                        }
+                        if (d0 + 32 + lane < d_target) {
+                            p_gu += (double)scar_dev_sanitize(d_gu_mos[base_off + (size_t)(32 + lane)]) * (double)u_sm.ub.u_unit[rr][32 + lane];
+                            p_gv += (double)scar_dev_sanitize(d_gv_mos[base_off + (size_t)(32 + lane)]) * (double)u_sm.ub.b_unit[rr][32 + lane];
+                        }
+                        p_gu = scar_warp_reduce_sum_f64(p_gu);
+                        p_gv = scar_warp_reduce_sum_f64(p_gv);
+                        if (lane == 0) {
+                            s_fgu[t][rr] = scar_dev_clamp_f64_to_f32((double)s_fgu[t][rr] + p_gu);
+                            s_fgv[t][rr] = scar_dev_clamp_f64_to_f32((double)s_fgv[t][rr] + p_gv);
+                        }
+                    }
                 }
                 __syncthreads();
             }
 
-            size_t c_end = ((size_t)cnt - idx0 > 32ULL) ? (idx0 + 32ULL) : (size_t)cnt;
-            for (size_t idx = idx0 + (size_t)warp; idx < c_end; idx += 4ULL) {
-                int mk = d_sorted_pair_idx[(size_t)off0 + idx];
-                if (mk < 0) continue;
-                int m = mk / K;
-                int k_slot = mk - m * K;
-                if (m < 0 || m >= M_act || k_slot < 0 || k_slot >= K) continue;
-
-                float g = scar_dev_sanitize(d_topk_gates[mk]);
-                if (!(g > 0.0f)) continue;
-                float rt_g = sqrtf(g);
-
-                size_t r_out_idx = (size_t)k_slot * (size_t)r_m + (size_t)r;
-                size_t base_off = ((size_t)m * ((size_t)K * (size_t)r_m) + r_out_idx) * (size_t)d_target;
-
-                const float* hc = d_h_cond + (size_t)m * (size_t)d_cond;
-                const float* bc = d_bus_ctx + (size_t)m * (size_t)d_bus;
-
-                double hc_sq = 0.0;
-                for (int c = lane; c < d_cond; c += 32) {
-                    float hv = scar_dev_sanitize(hc[c]);
-                    hc_sq += (double)hv * (double)hv;
-                }
-                hc_sq = scar_warp_reduce_sum_f64(hc_sq);
-                double inv_hcn_d = scar_unit_inv_norm_f64(hc_sq);
-
-                double dot_a_d = 0.0;
-                for (int c = lane; c < d_in; c += 32) {
-                    float jv = (c < d_cond) ? scar_dev_sanitize(hc[c]) : scar_dev_sanitize(bc[c - d_cond]);
-                    float av = scar_dev_eval_mos_elem(a_r, ca_r, inv_wn_a, inv_sig_i, c1_tau, c);
-                    dot_a_d += (double)jv * (double)av;
-                }
-                dot_a_d = scar_warp_reduce_sum_f64(dot_a_d);
-                double s_j_d = dot_a_d * (double)inv_sqrt_ab;
-
-                double dot_gu_d = 0.0, dot_gv_d = 0.0;
-                for (int d = lane; d < d_target; d += 32) {
-                    float u_unit = (float)((double)scar_dev_eval_mos_elem(u_r, cu_r, inv_wn_u, inv_sig_t, c1_tau, d) * inv_un_d);
-                    float b_unit = (float)((double)scar_dev_eval_mos_elem(b_r, cb_r, inv_wn_b, inv_sig_t, c1_tau, d) * inv_bn_d);
-                    float gu_s = scar_dev_sanitize(d_gu_mos[base_off + (size_t)d]);
-                    float gv_s = scar_dev_sanitize(d_gv_mos[base_off + (size_t)d]);
-                    dot_gu_d += (double)gu_s * (double)u_unit;
-                    dot_gv_d += (double)gv_s * (double)b_unit;
-                }
-                double f_dot_gu_d = scar_warp_reduce_sum_f64(dot_gu_d);
-                double f_dot_gv_d = scar_warp_reduce_sum_f64(dot_gv_d);
-
-                double sc_u_pb = (double)rt_g * inv_un_d;
-                double sc_b_pb = (double)rt_g * s_j_d * inv_bn_d;
-                for (int d = lane; d < d_target; d += 32) {
-                    float u_unit = (float)((double)scar_dev_eval_mos_elem(u_r, cu_r, inv_wn_u, inv_sig_t, c1_tau, d) * inv_un_d);
-                    float b_unit = (float)((double)scar_dev_eval_mos_elem(b_r, cb_r, inv_wn_b, inv_sig_t, c1_tau, d) * inv_bn_d);
-                    float gu_s = scar_dev_sanitize(d_gu_mos[base_off + (size_t)d]);
-                    float gv_s = scar_dev_sanitize(d_gv_mos[base_off + (size_t)d]);
-                    float du = scar_dev_clamp_f64_to_f32(fmin(fmax(sc_u_pb * ((double)gu_s - f_dot_gu_d * (double)u_unit), -atomic_cap_pr), atomic_cap_pr));
-                    float db_v = scar_dev_clamp_f64_to_f32(fmin(fmax(sc_b_pb * ((double)gv_s - f_dot_gv_d * (double)b_unit), -atomic_cap_pr), atomic_cap_pr));
-                    if constexpr (UseSmem) {
-                        if (du != 0.0f) atomicAdd(&s_gq_dyn[(size_t)d], du);
-                        if (db_v != 0.0f) atomicAdd(&s_gq_dyn[s_b_off + (size_t)d], db_v);
-                    } else {
-                        if (du != 0.0f) atomicAdd(&g_u_glob[d], du);
-                        if (db_v != 0.0f) atomicAdd(&g_b_glob[d], db_v);
-                    }
-                }
-
-                double d_rt_g_d  = f_dot_gu_d + s_j_d * f_dot_gv_d;
-                double d_gate_d  = d_rt_g_d * (0.5 / fmax((double)rt_g, 1e-12));
-                double d_s_j_d   = (double)rt_g * f_dot_gv_d;
-                double d_dot_a_d = d_s_j_d * (double)inv_sqrt_ab;
-
-                for (int c = lane; c < d_in; c += 32) {
-                    float jv = (c < d_cond) ? scar_dev_sanitize(hc[c]) : scar_dev_sanitize(bc[c - d_cond]);
-                    float av = scar_dev_eval_mos_elem(a_r, ca_r, inv_wn_a, inv_sig_i, c1_tau, c);
-                    float da = scar_dev_clamp_f64_to_f32(fmin(fmax(d_dot_a_d * (double)jv, -atomic_cap_pr), atomic_cap_pr));
-                    if (da != 0.0f) {
-                        if constexpr (UseSmem) {
-                            atomicAdd(&s_gq_dyn[s_a_off + (size_t)c], da);
+            /* B4: Accumulate g_u and g_b in FP64 registers (0 SMEM atomics, 1 coalesced CTA flush per element!) */
+            int is_b_half = tid >> 6; /* 0 = g_u (threads 0..63), 1 = g_b (threads 64..127) */
+            int ld = tid & 63;
+            #pragma unroll 1
+            for (int d0 = 0; d0 < d_target; d0 += 64) {
+                scar_dev_mos_stage_ub_tile_128(
+                    u_e, b_e, d_mos_latent_u, d_mos_latent_b,
+                    s_inv_wn_u, s_inv_wn_b, s_inv_un, s_inv_bn,
+                    er_base, r0, r_chunk, d0, d_target, dt_q, inv_sig_t, c1_tau,
+                    u_sm.ub.u_unit, u_sm.ub.b_unit, tid
+                );
+                int d = d0 + ld;
+                if (d < d_target) {
+                    for (int rr = 0; rr < r_chunk; ++rr) {
+                        double acc_g = 0.0;
+                        if (!is_b_half) {
+                            double u_unit = (double)u_sm.ub.u_unit[rr][ld];
+                            double inv_un_d = s_inv_un[rr];
+                            for (int t = 0; t < cnt_chunk; ++t) {
+                                int m = s_m[t];
+                                if (m < 0) continue;
+                                size_t r_out_idx = (size_t)s_kslot[t] * (size_t)r_m + (size_t)(r0 + rr);
+                                size_t off = ((size_t)m * ((size_t)K * (size_t)r_m) + r_out_idx) * (size_t)d_target + (size_t)d;
+                                double gu_s = (double)scar_dev_sanitize(d_gu_mos[off]);
+                                acc_g += ((double)s_rt_g[t] * inv_un_d) * (gu_s - (double)s_fgu[t][rr] * u_unit);
+                            }
+                            double vu_d = fmin(fmax(acc_g, -atomic_cap_chunk), atomic_cap_chunk);
+                            float vu = scar_dev_clamp_f64_to_f32(vu_d);
+                            if (vu != 0.0f) {
+                                float* g_u_r = d_gq_accum + (er_base + (size_t)(r0 + rr)) * gq_stride;
+                                atomicAdd(&g_u_r[d], vu);
+                            }
                         } else {
-                            atomicAdd(&g_a_glob[c], da);
-                        }
-                    }
-                    double gj_d = fmin(fmax(d_dot_a_d * (double)av, -atomic_cap_kr), atomic_cap_kr);
-                    float gj = scar_dev_sanitize((float)gj_d);
-                    if (c < d_cond) {
-                        if (d_gh_cond_out && gj != 0.0f) atomicAdd(&d_gh_cond_out[(size_t)m * (size_t)d_cond + (size_t)c], gj);
-                    } else {
-                        if (d_gbus_ctx_out && gj != 0.0f) atomicAdd(&d_gbus_ctx_out[(size_t)m * (size_t)d_bus + (size_t)(c - d_cond)], gj);
-                    }
-                }
-
-                double cos_d = 0.0;
-                for (int c = lane; c < d_cond; c += 32) {
-                    float hu = (float)((double)scar_dev_sanitize(hc[c]) * inv_hcn_d);
-                    float pu = (float)((double)scar_dev_sanitize(pole_e[c]) * inv_pn_d);
-                    cos_d += (double)hu * (double)pu;
-                }
-                float cos_e = (float)scar_warp_reduce_sum_f64(cos_d);
-
-                float cap_val = scar_c1_cap_resonance(cos_e, kap_e);
-                float dcap_dcos = scar_c1_cap_resonance_deriv(cos_e, kap_e);
-                double d_cap_d = d_gate_d * (double)gam_e;
-                double d_cos_d = d_cap_d * (double)dcap_dcos;
-
-                if (lane == 0) {
-                    if (raw_gam_e <= SCAR_MOS_GAMMA_READ_MAX) {
-                        g_gam_w += d_gate_d * (double)cap_val;
-                    }
-                    if (dcap_dcos > 0.0f) {
-                        float denom_k = fmaxf(1.0f - kap_e, SCAR_CAP_RES_DENOM_MIN_F32);
-                        double dcap_dkap_d = -(double)dcap_dcos * ((1.0 - (double)cos_e) / (double)denom_k);
-                        g_kap_w += d_cap_d * dcap_dkap_d;
-                    }
-                }
-                if (fabs(d_cos_d) > 1e-14) {
-                    for (int c = lane; c < d_cond; c += 32) {
-                        float hu = (float)((double)scar_dev_sanitize(hc[c]) * inv_hcn_d);
-                        float pu = (float)((double)scar_dev_sanitize(pole_e[c]) * inv_pn_d);
-                        if (d_gh_cond_out) {
-                            double ghc_d = fmin(fmax(d_cos_d * ((double)pu - (double)cos_e * (double)hu) * inv_hcn_d, -atomic_cap_kr), atomic_cap_kr);
-                            float ghc_f = scar_dev_sanitize((float)ghc_d);
-                            if (ghc_f != 0.0f) atomicAdd(&d_gh_cond_out[(size_t)m * (size_t)d_cond + (size_t)c], ghc_f);
-                        }
-                        if (d_gpoles_out) {
-                            double gpo_d = fmin(fmax(d_cos_d * ((double)hu - (double)cos_e * (double)pu) * inv_pn_d, -atomic_cap_pr), atomic_cap_pr);
-                            float gpo_f = scar_dev_sanitize((float)gpo_d);
-                            if (gpo_f != 0.0f) {
-                                if constexpr (UseSmem) {
-                                    atomicAdd(&s_gq_dyn[s_p_off + (size_t)c], gpo_f);
-                                } else {
-                                    atomicAdd(&d_gpoles_out[(size_t)e * (size_t)d_cond + (size_t)c], gpo_f);
-                                }
+                            double b_unit = (double)u_sm.ub.b_unit[rr][ld];
+                            double inv_bn_d = s_inv_bn[rr];
+                            for (int t = 0; t < cnt_chunk; ++t) {
+                                int m = s_m[t];
+                                if (m < 0) continue;
+                                size_t r_out_idx = (size_t)s_kslot[t] * (size_t)r_m + (size_t)(r0 + rr);
+                                size_t off = ((size_t)m * ((size_t)K * (size_t)r_m) + r_out_idx) * (size_t)d_target + (size_t)d;
+                                double gv_s = (double)scar_dev_sanitize(d_gv_mos[off]);
+                                acc_g += ((double)s_rt_g[t] * (double)s_sj[t][rr] * inv_bn_d) * (gv_s - (double)s_fgv[t][rr] * b_unit);
+                            }
+                            double vb_d = fmin(fmax(acc_g, -atomic_cap_chunk), atomic_cap_chunk);
+                            float vb = scar_dev_clamp_f64_to_f32(vb_d);
+                            if (vb != 0.0f) {
+                                float* g_b_r = d_gq_accum + (er_base + (size_t)(r0 + rr)) * gq_stride + (size_t)d_target + (size_t)d_in;
+                                atomicAdd(&g_b_r[d], vb);
                             }
                         }
                     }
                 }
+                __syncthreads();
             }
 
-            if constexpr (UseSmem) {
-                __syncthreads();
-                for (int d = tid; d < d_target; d += 128) {
-                    double vu_d = fmin(fmax((double)scar_dev_sanitize(s_gq_dyn[(size_t)d]), -atomic_cap_cta), atomic_cap_cta);
-                    double vb_d = fmin(fmax((double)scar_dev_sanitize(s_gq_dyn[s_b_off + (size_t)d]), -atomic_cap_cta), atomic_cap_cta);
-                    float vu = scar_dev_clamp_f64_to_f32(vu_d);
-                    float vb = scar_dev_clamp_f64_to_f32(vb_d);
-                    if (vu != 0.0f) atomicAdd(&g_u_glob[d], vu);
-                    if (vb != 0.0f) atomicAdd(&g_b_glob[d], vb);
+            /* B5: Accumulate total d_gate per token & convert s_fgv[t][rr] in-place into d_dot_a[t][rr] */
+            if (tid < 32) {
+                int t = tid;
+                if (t < cnt_chunk && s_m[t] >= 0) {
+                    double rt_g_d = (double)s_rt_g[t];
+                    double inv_2rt = 0.5 / fmax(rt_g_d, 1e-12);
+                    double dg_add = 0.0;
+                    for (int rr = 0; rr < r_chunk; ++rr) {
+                        double fgu = (double)s_fgu[t][rr];
+                        double fgv = (double)s_fgv[t][rr];
+                        double sj  = (double)s_sj[t][rr];
+                        dg_add += (fgu + sj * fgv) * inv_2rt;
+                        s_fgv[t][rr] = scar_dev_clamp_f64_to_f32(rt_g_d * fgv * (double)inv_sqrt_ab);
+                    }
+                    s_dgate_tot[t] += dg_add;
+                    for (int rr = r_chunk; rr < 32; ++rr) s_fgv[t][rr] = 0.0f;
+                } else {
+                    for (int rr = 0; rr < 32; ++rr) s_fgv[t][rr] = 0.0f;
                 }
-                for (int c = tid; c < d_in; c += 128) {
-                    double va_d = fmin(fmax((double)scar_dev_sanitize(s_gq_dyn[s_a_off + (size_t)c]), -atomic_cap_cta), atomic_cap_cta);
-                    float va = scar_dev_clamp_f64_to_f32(va_d);
-                    if (va != 0.0f) atomicAdd(&g_a_glob[c], va);
+            }
+            __syncthreads();
+
+            /* B6: g_a[r_chunk, d_in] += d_dot_a^T[r_chunk, 32] @ X_chunk[32, d_in] via 32x64x32 WMMA!
+             *     Pack L = d_dot_a^T ONCE outside the c0 loop! */
+            {
+                int rr = tid >> 2;
+                int sub = tid & 3;
+                float vl8[8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    int t = j * 4 + sub;
+                    vl8[j] = (rr < r_chunk && t < cnt_chunk && s_m[t] >= 0) ? s_fgv[t][rr] : 0.0f;
                 }
-                __syncthreads();
+                scar_dev_dekker_pack_l32x32_from_reg8(u_sm.wm32x64, vl8, tid);
+
+                #pragma unroll 1
+                for (int c0 = 0; c0 < d_in; c0 += 64) {
+                    int lc = tid >> 1;
+                    int k0 = (tid & 1) * 16;
+                    int c = c0 + lc;
+                    float vr16[16];
+                    #pragma unroll
+                    for (int j = 0; j < 16; ++j) {
+                        int t = k0 + j;
+                        float xv = 0.0f;
+                        if (c < d_in && t < cnt_chunk && s_m[t] >= 0) {
+                            int m = s_m[t];
+                            xv = (c < d_cond)
+                                 ? scar_dev_sanitize(d_h_cond[(size_t)m * (size_t)d_cond + (size_t)c])
+                                 : scar_dev_sanitize(d_bus_ctx[(size_t)m * (size_t)d_bus + (size_t)(c - d_cond)]);
+                        }
+                        vr16[j] = xv;
+                    }
+                    scar_dev_dekker_pack_r32x64_from_reg16(u_sm.wm32x64, vr16, tid);
+                    scar_dev_dekker_wmma_exec_32x64_k32<false>(u_sm.wm32x64, tid);
+
+                    #pragma unroll
+                    for (int u = 0; u < 16; ++u) {
+                        int idx = tid + u * 128;
+                        int rm = idx >> 6;
+                        int cn = idx & 63;
+                        int col = c0 + cn;
+                        if (rm < r_chunk && col < d_in) {
+                            double va_d = fmin(fmax((double)scar_dev_sanitize(u_sm.wm32x64.c_out[rm][cn]), -atomic_cap_chunk), atomic_cap_chunk);
+                            float va = scar_dev_clamp_f64_to_f32(va_d);
+                            if (va != 0.0f) {
+                                float* g_a_r = d_gq_accum + (er_base + (size_t)(r0 + rm)) * gq_stride + (size_t)d_target;
+                                atomicAdd(&g_a_r[col], va);
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+
+            /* B7: g_x[32, d_in] += d_dot_a[32, r_chunk] @ A_e[r_chunk, d_in] via 32x64x32 WMMA!
+             *     Sums all r_chunk ranks in Tensor Cores -> 4x-32x fewer global atomics on d_gh_cond/d_gbus_ctx! */
+            if (d_gh_cond_out != nullptr || d_gbus_ctx_out != nullptr) {
+                int t = tid >> 2;
+                int sub = tid & 3;
+                float vl8[8];
+                #pragma unroll
+                for (int j = 0; j < 8; ++j) {
+                    int rr = j * 4 + sub;
+                    vl8[j] = (t < cnt_chunk && s_m[t] >= 0 && rr < r_chunk) ? s_fgv[t][rr] : 0.0f;
+                }
+                scar_dev_dekker_pack_l32x32_from_reg8(u_sm.wm32x64, vl8, tid);
+
+                #pragma unroll 1
+                for (int c0 = 0; c0 < d_in; c0 += 64) {
+                    if (d_mos_latent_a == nullptr) {
+                        #pragma unroll
+                        for (int u = 0; u < 16; ++u) {
+                            int idx = tid + u * 128;
+                            int rr = idx >> 6;
+                            int lc = idx & 63;
+                            int c = c0 + lc;
+                            float av = (rr < r_chunk && c < d_in)
+                                       ? scar_unpack_ternary_elem(a_e + (size_t)(r0 + rr) * (size_t)di_q, (size_t)c)
+                                       : 0.0f;
+                            u_sm.wm32x64.r_hi[rr][lc] = __half_as_ushort(__float2half_rn(av));
+                        }
+                        __syncthreads();
+                        scar_dev_dekker_wmma_exec_32x64_k32<true>(u_sm.wm32x64, tid);
+                    } else {
+                        int lc = tid >> 1;
+                        int k0 = (tid & 1) * 16;
+                        int c = c0 + lc;
+                        float vr16[16];
+                        #pragma unroll
+                        for (int j = 0; j < 16; ++j) {
+                            int rr = k0 + j;
+                            float av = 0.0f;
+                            if (rr < r_chunk && c < d_in) {
+                                size_t r_abs = (size_t)(r0 + rr);
+                                const float* ca_r = d_mos_latent_a + (er_base + r_abs) * (size_t)d_in;
+                                av = scar_dev_eval_mos_elem(a_e + r_abs * (size_t)di_q, ca_r, s_inv_wn_a[rr], inv_sig_i, c1_tau, c);
+                            }
+                            vr16[j] = av;
+                        }
+                        scar_dev_dekker_pack_r32x64_from_reg16(u_sm.wm32x64, vr16, tid);
+                        scar_dev_dekker_wmma_exec_32x64_k32<false>(u_sm.wm32x64, tid);
+                    }
+
+                    #pragma unroll
+                    for (int u = 0; u < 16; ++u) {
+                        int idx = tid + u * 128;
+                        int tm = idx >> 6;
+                        int cn = idx & 63;
+                        int col = c0 + cn;
+                        if (tm < cnt_chunk && s_m[tm] >= 0 && col < d_in) {
+                            double gj_d = fmin(fmax((double)scar_dev_sanitize(u_sm.wm32x64.c_out[tm][cn]), -atomic_cap_kr), atomic_cap_kr);
+                            float gj = scar_dev_sanitize((float)gj_d);
+                            if (gj != 0.0f) {
+                                int m = s_m[tm];
+                                if (col < d_cond) {
+                                    if (d_gh_cond_out) atomicAdd(&d_gh_cond_out[(size_t)m * (size_t)d_cond + (size_t)col], gj);
+                                } else {
+                                    if (d_gbus_ctx_out) atomicAdd(&d_gbus_ctx_out[(size_t)m * (size_t)d_bus + (size_t)(col - d_cond)], gj);
+                                }
+                            }
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+        }
+
+        /* Phase C: ONCE per chunk after ALL ranks complete — accumulate g_kap_w, g_gam_w, ghc_gate & g_poles! */
+        if (tid < 32) {
+            double d_cos_t = 0.0;
+            if (tid < cnt_chunk && s_m[tid] >= 0) {
+                double d_gate_d = s_dgate_tot[tid];
+                float cos_e = s_cos_e[tid];
+                float cap_val = scar_c1_cap_resonance(cos_e, kap_e);
+                float dcap_dcos = scar_c1_cap_resonance_deriv(cos_e, kap_e);
+                double d_cap_d = d_gate_d * (double)gam_e;
+                d_cos_t = d_cap_d * (double)dcap_dcos;
+                if (raw_gam_e <= SCAR_MOS_GAMMA_READ_MAX) {
+                    g_gam_w += d_gate_d * (double)cap_val;
+                }
+                if (dcap_dcos > 0.0f) {
+                    float denom_k = fmaxf(1.0f - kap_e, SCAR_CAP_RES_DENOM_MIN_F32);
+                    double dcap_dkap_d = -(double)dcap_dcos * ((1.0 - (double)cos_e) / (double)denom_k);
+                    g_kap_w += d_cap_d * dcap_dkap_d;
+                }
+            }
+            s_dgate_tot[tid] = d_cos_t; /* Reuse s_dgate_tot[t] to hold d_cos_d[t] */
+        }
+        __syncthreads();
+
+        if (d_gh_cond_out != nullptr || d_gpoles_out != nullptr) {
+            float* gp_glob = d_gpoles_out ? (d_gpoles_out + (size_t)e * (size_t)d_cond) : nullptr;
+            for (int c = tid; c < d_cond; c += 128) {
+                double pu = (double)scar_dev_sanitize(pole_e[c]) * inv_pn_d;
+                double gpo_acc = 0.0;
+                for (int t = 0; t < cnt_chunk; ++t) {
+                    int m = s_m[t];
+                    double d_cos_d = s_dgate_tot[t];
+                    if (m < 0 || !(fabs(d_cos_d) > 1e-14)) continue;
+                    double inv_hcn_d = s_inv_hcn[t];
+                    double cos_e = (double)s_cos_e[t];
+                    double hu = (double)scar_dev_sanitize(d_h_cond[(size_t)m * (size_t)d_cond + (size_t)c]) * inv_hcn_d;
+                    if (d_gh_cond_out) {
+                        double ghc_d = fmin(fmax(d_cos_d * (pu - cos_e * hu) * inv_hcn_d, -atomic_cap_kr), atomic_cap_kr);
+                        float ghc_f = scar_dev_sanitize((float)ghc_d);
+                        if (ghc_f != 0.0f) atomicAdd(&d_gh_cond_out[(size_t)m * (size_t)d_cond + (size_t)c], ghc_f);
+                    }
+                    if (gp_glob) {
+                        gpo_acc += d_cos_d * (hu - cos_e * pu) * inv_pn_d;
+                    }
+                }
+                if (gp_glob) {
+                    double vp_d = fmin(fmax(gpo_acc, -atomic_cap_chunk), atomic_cap_chunk);
+                    float vp = scar_dev_clamp_f64_to_f32(vp_d);
+                    if (vp != 0.0f) atomicAdd(&gp_glob[c], vp);
+                }
             }
         }
         __syncthreads();
     }
 
-    if constexpr (UseSmem) {
-        if (d_gpoles_out) {
-            __syncthreads();
-            float* gp_glob = d_gpoles_out + (size_t)e * (size_t)d_cond;
-            for (int c = tid; c < d_cond; c += 128) {
-                double vp_d = fmin(fmax((double)scar_dev_sanitize(s_gq_dyn[s_p_off + (size_t)c]), -atomic_cap_cta), atomic_cap_cta);
-                float vp = scar_dev_clamp_f64_to_f32(vp_d);
-                if (vp != 0.0f) atomicAdd(&gp_glob[c], vp);
-            }
-        }
-    }
-
     if (d_gkg_out) {
-        double kap_sum = scar_dev_coop128_reduce_sum_f64((lane == 0) ? g_kap_w : 0.0, warp, lane);
-        double gam_sum = scar_dev_coop128_reduce_sum_f64((lane == 0) ? g_gam_w : 0.0, warp, lane);
+        double kap_sum = scar_dev_coop128_reduce_sum_f64(g_kap_w, warp, lane);
+        double gam_sum = scar_dev_coop128_reduce_sum_f64(g_gam_w, warp, lane);
         if (tid == 0) {
-            double kap_tot = fmin(fmax(kap_sum, -atomic_cap_cta), atomic_cap_cta);
-            double gam_tot = fmin(fmax(gam_sum, -atomic_cap_cta), atomic_cap_cta);
+            double kap_tot = fmin(fmax(kap_sum, -atomic_cap_chunk), atomic_cap_chunk);
+            double gam_tot = fmin(fmax(gam_sum, -atomic_cap_chunk), atomic_cap_chunk);
             if (kap_tot != 0.0) atomicAdd(&d_gkg_out[e], scar_dev_clamp_f64_to_f32(kap_tot));
             if (gam_tot != 0.0) atomicAdd(&d_gkg_out[(size_t)E + (size_t)e], scar_dev_clamp_f64_to_f32(gam_tot));
         }
@@ -1527,21 +1952,11 @@ int cuda_mos_grouped_2bit_bwd(
 
     int d_in = d_cond + d_bus;
     size_t dt2 = 0u, gq_floats = 0u, er_tot = 0u, total_gq_floats = 0u, total_gq_bytes = 0u;
-    size_t smem_extra = d_gpoles_out ? (size_t)d_cond : 0u;
-    size_t smem_floats = 0u, smem_bytes = 0u;
     if (scar_checked_mul_sz((size_t)d_target, 2u, &dt2) != 0 ||
-        dt2 > SIZE_MAX - (size_t)d_in) {
-        return -2;
-    }
-    gq_floats = dt2 + (size_t)d_in;
-    if (gq_floats > SIZE_MAX - smem_extra) {
-        return -2;
-    }
-    smem_floats = gq_floats + smem_extra;
-    if (scar_checked_mul_sz((size_t)E, (size_t)r_m, &er_tot) != 0 ||
+        scar_checked_add_sz(dt2, (size_t)d_in, &gq_floats) != 0 ||
+        scar_checked_mul_sz((size_t)E, (size_t)r_m, &er_tot) != 0 ||
         scar_checked_mul_sz(er_tot, gq_floats, &total_gq_floats) != 0 ||
-        scar_checked_mul_sz(total_gq_floats, sizeof(float), &total_gq_bytes) != 0 ||
-        scar_checked_mul_sz(smem_floats, sizeof(float), &smem_bytes) != 0) {
+        scar_checked_mul_sz(total_gq_floats, sizeof(float), &total_gq_bytes) != 0) {
         return -2;
     }
 
@@ -1557,33 +1972,19 @@ int cuda_mos_grouped_2bit_bwd(
         SCAR_CUDA_CHECK(err);
     }
 
-    int use_smem = (smem_bytes <= 46080ULL) ? 1 : 0; /* strictly <= 45 KiB + static <= 48 KiB! */
-
     size_t total_mk = (size_t)M_act * (size_t)K;
     size_t chunks_mk = (total_mk + 31ULL) / 32ULL;
     uint32_t gy_chunks = (chunks_mk > 65535ULL) ? 65535u : ((chunks_mk > 0ULL) ? (uint32_t)chunks_mk : 1u);
 
-    if (use_smem) {
-        scar_mos_grouped_2bit_accum_bwd_parallel_kernel<true><<<dim3((uint32_t)E, gy_chunks, 1u), 128, smem_bytes, stream>>>(
-            d_h_cond, d_bus_ctx, d_mos_poles, d_mos_kg,
-            d_mos_u_2bit, d_mos_a_2bit, d_mos_b_2bit,
-            d_topk_gates, d_expert_counts, d_expert_offsets, d_sorted_pair_idx,
-            d_gu_mos, d_gv_mos,
-            d_gh_cond_out, d_gbus_ctx_out, d_gpoles_out, d_gkg_out,
-            d_mos_latent_u, d_mos_latent_a, d_mos_latent_b,
-            d_gq, c1_tau, M_act, d_cond, d_bus, d_target, E, K, r_m
-        );
-    } else {
-        scar_mos_grouped_2bit_accum_bwd_parallel_kernel<false><<<dim3((uint32_t)E, gy_chunks, 1u), 128, 0, stream>>>(
-            d_h_cond, d_bus_ctx, d_mos_poles, d_mos_kg,
-            d_mos_u_2bit, d_mos_a_2bit, d_mos_b_2bit,
-            d_topk_gates, d_expert_counts, d_expert_offsets, d_sorted_pair_idx,
-            d_gu_mos, d_gv_mos,
-            d_gh_cond_out, d_gbus_ctx_out, d_gpoles_out, d_gkg_out,
-            d_mos_latent_u, d_mos_latent_a, d_mos_latent_b,
-            d_gq, c1_tau, M_act, d_cond, d_bus, d_target, E, K, r_m
-        );
-    }
+    scar_mos_grouped_2bit_accum_bwd_parallel_kernel<<<dim3((uint32_t)E, gy_chunks, 1u), 128, 0, stream>>>(
+        d_h_cond, d_bus_ctx, d_mos_poles, d_mos_kg,
+        d_mos_u_2bit, d_mos_a_2bit, d_mos_b_2bit,
+        d_topk_gates, d_expert_counts, d_expert_offsets, d_sorted_pair_idx,
+        d_gu_mos, d_gv_mos,
+        d_gh_cond_out, d_gbus_ctx_out, d_gpoles_out, d_gkg_out,
+        d_mos_latent_u, d_mos_latent_a, d_mos_latent_b,
+        d_gq, c1_tau, M_act, d_cond, d_bus, d_target, E, K, r_m
+    );
     err = cudaGetLastError();
 
     if (err == cudaSuccess &&
