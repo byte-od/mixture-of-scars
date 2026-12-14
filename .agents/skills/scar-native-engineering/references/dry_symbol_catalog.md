@@ -510,7 +510,21 @@
 | `scar_dev_safe_cos_from_dots_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Cosseno unitário seguro `dp / sqrt(k_norm_sq)` |
 | `scar_dev_quant_clamped_rn` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Quantizador RNE clampado para Vernier/momento `UVV` |
 | `scar_dev_coop128_mgs2_row_orthonormalize_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Ortonormalização cooperativa 128T `MGS2` em `.shared` puro |
+| `SCAR_EXP2_SAFE_CLAMP` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Limite de clamp seguro `[-300, +300]` para potência `2^E` em FP64 |
+| `scar_dev_pow2_clamped_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Potência exata `2^E` FP64 clampada em `[-SCAR_EXP2_SAFE_CLAMP, +SCAR_EXP2_SAFE_CLAMP]` (`scale_2step`, `fwd`, `bwd_dxrot`) |
+| `scar_dev_dekker_row_scale_2e` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Política única fast-normal/extremo `2^E` por linha para empacotadores Dekker-WMMA (`32x32` e `64x64`) |
+| `scar_dev_dekker_split_f32_to_u16` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Split `2-Slice FP16 Dekker` `vs -> (hi, lo)` compartilhado por `32x32` e `64x64` |
+| `scar_dev_dekker_wmma_mma_32x32_k64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Laço interno `WMMA` `K=64` templated (`<IncludeLL, BExactHalf>`) compartilhado por `32x32` padrão e persistente |
+| `scar_dev_dekker_wmma_flush_32x32_k64_to_acc8` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Flush `32x32x64` exato `2^E` para `double acc8[8]` compartilhado por `32x32` padrão e fallback extremo persistente |
 | `scar_dev_dekker_wmma_step_32x32_k64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Passo `2-Slice FP16 Dekker-WMMA` `m16n16k16` warp-uniforme |
+| `ScarDekkerWmmaSmem64x64K32E8` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Arena SMEM `32.22 KiB` 16B-alinhada para motor persistente `64x64x32` `E8` exact-half (`fwd` + `bwd_dxrot`) |
+| `ScarDekkerWmmaAcc64x64E8` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Acumuladores persistentes `2x2` `WMMA` (`c_hh`, `c_lh`) entre blocos `K=32` (`fwd` + `bwd_dxrot`) |
+| `scar_dev_dekker_wmma_64x64_e8_init` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Inicialização CTA-uniforme dos acumuladores `64x64x32` `E8` persistentes |
+| `scar_dev_dekker_pack_a64x32_from_reg16` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Split Dekker `half2` direto registrador->SMEM `64x32` sem `f_stage` (com detecção de extremos `ext_warp[4]`) |
+| `scar_dev_dekker_wmma_mma_64x64_k32_e8` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Laço interno `2x2 WMMA` `K=32` compartilhado pelos caminhos rápido e extremo `64x64x32` |
+| `scar_dev_dekker_wmma_merge_64x64_to_cacc` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Fusão `2x2` (`c_hh + c_lh * 2^-11`) em `sm.c_acc` compartilhada por `step` e `finalize` `64x64x32` |
+| `scar_dev_dekker_wmma_step_64x64_k32_e8` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Passo `64x64x32` `Dekker-WMMA` persistente (`2` barreiras) + fallback exato `2^E` (`[1e-42, +-FLT_MAX]`) |
+| `scar_dev_dekker_wmma_64x64_e8_finalize` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Materialização epílogo `64x64` (`c_hh + c_lh * 2^-11` + fusão de blocos extremos `2^E`) em `sm.c_acc` |
 | `scar_dev_apply_rational_c1_ternary_row_common` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Atualizador ternário $C^1$ unificado `<64>` (`E8`) & `<128>` (`MoS`) |
 | `ScarCudaArenaBuilder` | `native/src/cuda/scar_cuda_common.cuh` | CUDA Host | Construtor 64B-alinhado *overflow-safe* para arenas VRAM/pinned |
 | `scar_cuda_env_flag_cached` | `native/src/cuda/scar_cuda_common.cuh` | CUDA Host | Leitura atômica em cache de flags `getenv` (`SCAR_CUDA_*`) |
@@ -548,6 +562,23 @@
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
 | `SCAR_CUDA_ATOMIC_GRAD_CAP_FRAC_F64` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` interno em `scar_dev_atomic_grad_cap_f64`; promover para Estado 1 no 2º uso direto) |
+| `SCAR_DEKKER_FAST_AMAX_HI_F32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` interno em `scar_dev_dekker_row_scale_2e`; promover para Estado 1 no 2º uso direto) |
+| `SCAR_DEKKER_FAST_AMAX_LO_F32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` interno em `scar_dev_dekker_row_scale_2e`; promover para Estado 1 no 2º uso direto) |
+| `SCAR_UVV_SPLITK_MIN_TOKENS` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` em `scar_uvv_compute_split_k`; promover no 2º GEMM Split-K) |
+| `SCAR_UVV_SPLITK_MAX_PARTS` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` em `scar_uvv_compute_split_k`; promover no 2º GEMM Split-K) |
+| `SCAR_UVV_SPLITK_TARGET_CTAS` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` em `scar_uvv_compute_split_k`; promover no 2º GEMM Split-K) |
+| `SCAR_UVV_SPLITK_MIN_TOKENS_PER_PART` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` em `scar_uvv_compute_split_k`; promover no 2º GEMM Split-K) |
+| `scar_uvv_compute_split_k` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` em `e8_substrate.cu` Split-K `uvv_tile_grad`; promover no 2º GEMM Split-K) |
+| `ScarDekkerWmmaAcc32x32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` consumidor `scar_uvv_tile_grad_gemm_kernel`; promover ao migrar `uvv_tern_*`/readout) |
+| `scar_dev_dekker_wmma_acc32x32_init` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` consumidor `scar_uvv_tile_grad_gemm_kernel`; promover no 2º consumidor persistente `32x32`) |
+| `scar_dev_dekker_wmma_step_32x32_k64_persist` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` consumidor `scar_uvv_tile_grad_gemm_kernel`; promover no 2º consumidor persistente `32x32`) |
+| `scar_dev_dekker_wmma_acc32x32_finalize` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` consumidor `scar_uvv_tile_grad_gemm_kernel`; promover no 2º consumidor persistente `32x32`) |
+| `scar_dev_decode_e8_vernier_cw_h16` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (acoplado a `static __constant__ c_lut_e8*`, `2×` local em `e8_substrate.cu`) |
+| `scar_dev_load16_sanitized_f32` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (load vetorizado `float4`/escalar 16× local em `e8_substrate.cu`, `2×` local) |
+| `scar_dev_wy_readout_row_warp` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (helper causal readout local de `scache_uscar_rrr.cu`, `2×` local) |
+| `scar_dev_wy_gamma_and_deriv_f32` | `native/src/cuda/scache_uscar_rrr.cu` | `native/include/scar_math_2e_core.inc` (derivada `dgam/dbet` local de `scache_uscar_rrr.cu`, `2×` local) |
+| `scar_dev_wy_row_chunk_reg64` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (helper register-resident `d_key <= 64` local de `scache_uscar_rrr.cu`, `2×` local) |
+| `scar_dev_wy_process_chunk_rows` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (processador unificado de linhas WY local de `scache_uscar_rrr.cu`, `3×` local) |
 | `scar_dev_rrr_qr_deflate_work128` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (helper `.shared`/`.global` estático local de `scache_uscar_rrr.cu`, `2×` local) |
 | `scar_dev_biorth_bwd_bucket_step128` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (helper `<UseSmem>` local de `scache_uscar_rrr.cu`, `2×` local) |
 | `msl_tsallis15_prob_at_generic` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`1×` em `msl_reflex_score_and_surprise_generic`) |
