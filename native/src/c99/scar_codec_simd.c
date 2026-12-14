@@ -1321,20 +1321,24 @@ int scar_biorth_refresh_duals_2e_f32(
     if (m > 64u && scratch_f64 == NULL) {
         return -1;
     }
-    if (chol_out != NULL &&
-        (chol_stride < m ||
-         (size_t)chol_stride > SIZE_MAX / sizeof(float) ||
-         (size_t)m > SIZE_MAX / ((size_t)chol_stride * sizeof(float)))) {
-        return -1;
+    if (chol_out != NULL) {
+        size_t chol_row_b = 0u, chol_tot_b = 0u;
+        if (chol_stride < m ||
+            scar_checked_mul_sz((size_t)chol_stride, sizeof(float), &chol_row_b) != 0 ||
+            scar_checked_mul_sz((size_t)m, chol_row_b, &chol_tot_b) != 0) {
+            return -1;
+        }
+        (void)chol_tot_b;
     }
-    if ((size_t)dim > SIZE_MAX / sizeof(float) ||
-        (size_t)m > SIZE_MAX / ((size_t)dim * sizeof(float)) ||
-        (size_t)m > 65536u ||
+    size_t dim_row_b = 0u, duals_b = 0u;
+    if (scar_checked_mul_sz((size_t)dim, sizeof(float), &dim_row_b) != 0 ||
+        scar_checked_mul_sz((size_t)m, dim_row_b, &duals_b) != 0 ||
+        m > 65536u ||
         (size_t)m > (SIZE_MAX / sizeof(double) - 2u * (size_t)m) / (size_t)m) {
         return -1;
     }
 
-    memset(duals_out, 0, (size_t)m * (size_t)dim * sizeof(float));
+    memset(duals_out, 0, duals_b);
     if (chol_out != NULL) {
         for (uint32_t i = 0u; i < m; ++i) {
             memset(chol_out + (size_t)i * (size_t)chol_stride, 0, (size_t)chol_stride * sizeof(float));
@@ -2027,10 +2031,11 @@ void scar_cayley_woodbury_schur_strang_step_f32(
     int reverse_strang,     /* 0 on forward, 1 on exact inverse */
     float* y_out            /* [D] unit output */
 ) {
-    if (y_out == NULL || x == NULL || D <= 0 || (size_t)D > SIZE_MAX / sizeof(float)) {
+    size_t y_bytes = 0u;
+    if (y_out == NULL || x == NULL || D <= 0 ||
+        scar_checked_mul_sz((size_t)D, sizeof(float), &y_bytes) != 0) {
         return;
     }
-    const size_t y_bytes = (size_t)D * sizeof(float);
     if (u_cols != NULL && v_cols != NULL && r_tot > 0 && dt != 0.0f && scar_isfinite_f32(dt)) {
         size_t uv_elems = 0u, uv_bytes = 0u;
         if (scar_checked_mul_sz((size_t)r_tot, (size_t)D, &uv_elems) != 0 ||

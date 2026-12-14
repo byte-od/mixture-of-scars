@@ -3578,17 +3578,15 @@ void scar_goldenslice_project_f32(
     int normalize_unit,
     float* dst
 ) {
+    size_t nb1 = 0u;
     if (src == NULL || dst == NULL || d_world == 0u || d_world > (uint32_t)INT32_MAX ||
-        (size_t)d_world > SIZE_MAX / sizeof(float)) {
+        scar_checked_mul_sz((size_t)d_world, sizeof(float), &nb1) != 0) {
         return;
     }
-    const size_t nb1 = (size_t)d_world * sizeof(float);
     if (u_lang != NULL) {
-        if ((size_t)d_world > SIZE_MAX / ((size_t)SCAR_GOLDEN_SLICE_ROWS * sizeof(float))) {
-            return;
-        }
-        const size_t nb_u = (size_t)SCAR_GOLDEN_SLICE_ROWS * nb1;
-        if (scar_byte_ranges_overlap(dst, nb1, u_lang, nb_u)) {
+        size_t nb_u = 0u;
+        if (scar_checked_mul_sz((size_t)SCAR_GOLDEN_SLICE_ROWS, nb1, &nb_u) != 0 ||
+            scar_byte_ranges_overlap(dst, nb1, u_lang, nb_u)) {
             return;
         }
     }
@@ -3653,20 +3651,24 @@ void scar_tricompass_build_f32(
     uint32_t d_world,
     float* tri_out_3dw
 ) {
+    size_t nb1 = 0u, nb3 = 0u;
     if (hw == NULL || h_orig == NULL || h_prev_io == NULL || tri_out_3dw == NULL ||
         d_world == 0u || d_world > (uint32_t)INT32_MAX ||
-        (size_t)d_world > SIZE_MAX / (3u * sizeof(float))) {
+        scar_checked_mul_sz((size_t)d_world, sizeof(float), &nb1) != 0 ||
+        scar_checked_mul_sz(3u, nb1, &nb3) != 0) {
         return;
     }
-    const size_t nb1 = (size_t)d_world * sizeof(float);
-    const size_t nb3 = 3u * nb1;
     if (scar_byte_ranges_overlap(tri_out_3dw, nb3, hw, nb1) ||
         scar_byte_ranges_overlap(tri_out_3dw, nb3, h_orig, nb1) ||
-        scar_byte_ranges_overlap(tri_out_3dw, nb3, h_prev_io, nb1) ||
-        (golden_u_lang != NULL &&
-         ((size_t)d_world > SIZE_MAX / ((size_t)SCAR_GOLDEN_SLICE_ROWS * sizeof(float)) ||
-          scar_byte_ranges_overlap(tri_out_3dw, nb3, golden_u_lang, (size_t)SCAR_GOLDEN_SLICE_ROWS * nb1)))) {
+        scar_byte_ranges_overlap(tri_out_3dw, nb3, h_prev_io, nb1)) {
         return;
+    }
+    if (golden_u_lang != NULL) {
+        size_t nb_u = 0u;
+        if (scar_checked_mul_sz((size_t)SCAR_GOLDEN_SLICE_ROWS, nb1, &nb_u) != 0 ||
+            scar_byte_ranges_overlap(tri_out_3dw, nb3, golden_u_lang, nb_u)) {
+            return;
+        }
     }
     /* Compass 1: GoldenSlice P_perp_lang(hw) */
     scar_goldenslice_project_f32(hw, golden_u_lang, d_world, 1, tri_out_3dw);
@@ -3758,13 +3760,14 @@ void scar_frontend_reconstruct_hist_tail_f32(
     const float ngram_w[SCAR_WAVE_NUM_TAPS],
     float* out_hf_tail
 ) {
+    size_t df_bytes = 0u;
     if (recent == NULL || byte_form_poles == NULL || ngram_w == NULL || out_hf_tail == NULL ||
         vocab_size == 0u || df == 0u || df > (uint32_t)INT32_MAX ||
-        (size_t)df > SIZE_MAX / sizeof(float)) {
+        scar_checked_mul_sz((size_t)df, sizeof(float), &df_bytes) != 0) {
         return;
     }
     if (rlen > SCAR_RECENT_BYTES_CAP) rlen = SCAR_RECENT_BYTES_CAP;
-    memset(out_hf_tail, 0, (size_t)df * sizeof(float));
+    memset(out_hf_tail, 0, df_bytes);
     if (rlen == 0u) return;
 
     static const int wave_lags[SCAR_WAVE_NUM_TAPS] = SCAR_WAVE_LAGS_INIT;
@@ -3812,17 +3815,16 @@ void scar_frontend_wave_rep_morpheme_step_f32(
     float* out_hf,
     float* out_hw
 ) {
+    size_t nf_bytes = 0u, nw_bytes = 0u, fp_bytes = 0u, wp_bytes = 0u;
     if (seq == NULL || byte_form_poles == NULL || byte_world_poles == NULL || ngram_w == NULL ||
         acc_f_buf == NULL || acc_w_buf == NULL || m_span_raw_buf == NULL ||
         out_hf == NULL || out_hw == NULL ||
         d_form == 0u || d_world == 0u || d_form > (uint32_t)INT32_MAX || d_world > (uint32_t)INT32_MAX ||
-        (size_t)d_form > SIZE_MAX / sizeof(float) || (size_t)d_world > SIZE_MAX / sizeof(float) ||
-        vocab_size == 0u || t_pos < 0) {
-        return;
-    }
-    const size_t nf_bytes = (size_t)d_form * sizeof(float);
-    const size_t nw_bytes = (size_t)d_world * sizeof(float);
-    if ((size_t)vocab_size > SIZE_MAX / nf_bytes || (size_t)vocab_size > SIZE_MAX / nw_bytes) {
+        vocab_size == 0u || t_pos < 0 ||
+        scar_checked_mul_sz((size_t)d_form, sizeof(float), &nf_bytes) != 0 ||
+        scar_checked_mul_sz((size_t)d_world, sizeof(float), &nw_bytes) != 0 ||
+        scar_checked_mul_sz((size_t)vocab_size, nf_bytes, &fp_bytes) != 0 ||
+        scar_checked_mul_sz((size_t)vocab_size, nw_bytes, &wp_bytes) != 0) {
         return;
     }
     const void* w_ptrs[7] = {
@@ -3833,8 +3835,6 @@ void scar_frontend_wave_rep_morpheme_step_f32(
         nf_bytes, nw_bytes, nw_bytes, nf_bytes, nw_bytes,
         nw_bytes, nw_bytes
     };
-    const size_t fp_bytes = (size_t)vocab_size * nf_bytes;
-    const size_t wp_bytes = (size_t)vocab_size * nw_bytes;
     const size_t nw7_bytes = (size_t)SCAR_WAVE_NUM_TAPS * sizeof(float);
     const size_t seq_bytes = (size_t)t_pos + 1u;
     const uint32_t rlen = (recent != NULL)

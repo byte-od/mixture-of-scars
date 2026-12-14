@@ -1566,11 +1566,13 @@ size_t scar_v6_2d_scratch_bytes(uint32_t rows, uint32_t cols, uint32_t max_scar_
         return 0u;
     }
     size_t numel = (size_t)numel64;
-    if ((size_t)cols > SIZE_MAX / sizeof(float) ||
-        (size_t)rows > SIZE_MAX / sizeof(float) ||
-        numel > SIZE_MAX / sizeof(ScarSpikeExactV6)) {
+    size_t cols_f = 0u, rows_f = 0u, spikes_b = 0u;
+    if (scar_checked_mul_sz((size_t)cols, sizeof(float), &cols_f) != 0 ||
+        scar_checked_mul_sz((size_t)rows, sizeof(float), &rows_f) != 0 ||
+        scar_checked_mul_sz(numel, sizeof(ScarSpikeExactV6), &spikes_b) != 0) {
         return 0u;
     }
+    (void)spikes_b;
     size_t fit_bytes = scar_fit_2d_bilateral_scratch_bytes(rows, cols, max_scar_rank);
     if (fit_bytes == 0u) {
         return 0u;
@@ -1578,11 +1580,11 @@ size_t scar_v6_2d_scratch_bytes(uint32_t rows, uint32_t cols, uint32_t max_scar_
     size_t total = 0u;
     if (scar_checked_add_align64(&total, (size_t)cols * sizeof(uint16_t), NULL)  != 0 || /* col_f16 */
         scar_checked_add_align64(&total, (size_t)cols * sizeof(int16_t), NULL)   != 0 || /* col_exp2 */
-        scar_checked_add_align64(&total, (size_t)cols * sizeof(float), NULL)     != 0 || /* col_amax */
-        scar_checked_add_align64(&total, (size_t)cols * sizeof(float), NULL)     != 0 || /* col_mq */
+        scar_checked_add_align64(&total, cols_f, NULL)                           != 0 || /* col_amax */
+        scar_checked_add_align64(&total, cols_f, NULL)                           != 0 || /* col_mq */
         scar_checked_add_align64(&total, (size_t)rows * sizeof(uint16_t), NULL)  != 0 || /* row_f16 */
         scar_checked_add_align64(&total, (size_t)rows * sizeof(int16_t), NULL)   != 0 || /* row_exp2 */
-        scar_checked_add_align64(&total, (size_t)rows * sizeof(float), NULL)     != 0 || /* row_amax */
+        scar_checked_add_align64(&total, rows_f, NULL)                           != 0 || /* row_amax */
         scar_checked_add_align64(&total, (size_t)rows * sizeof(float), NULL)     != 0 || /* row_mq */
         scar_checked_add_align64(&total, numel * sizeof(float), NULL)            != 0 || /* residual_eq */
         scar_checked_add_align64(&total, numel * sizeof(ScarSpikeExactV6), NULL) != 0) { /* spikes_tmp */
@@ -2126,10 +2128,10 @@ size_t scar_v6_decode_f32_with_arena(
     int has_neg_zero = (hdr.flags & SCAR_V6_FLAG_NEG_ZERO_MASK) != 0u;
     size_t mask_planes = 1u + (has_nan ? 1u : 0u) + (has_neg_zero ? 1u : 0u);
     size_t mask_bytes = num_blocks * mask_planes * sizeof(uint64_t);
-    if ((uint64_t)hdr.num_spikes > (uint64_t)(SIZE_MAX / sizeof(ScarSpikeExactV6))) {
+    size_t spike_bytes = 0u;
+    if (scar_checked_mul_sz((size_t)hdr.num_spikes, sizeof(ScarSpikeExactV6), &spike_bytes) != 0) {
         return 0;
     }
-    size_t spike_bytes = (size_t)hdr.num_spikes * sizeof(ScarSpikeExactV6);
 
     if ((size_t)hdr.codes_offset < min_off || !scar_range_in_bounds_u64((uint64_t)hdr.codes_offset, (uint64_t)code_bytes, (uint64_t)src_len) ||
         (size_t)hdr.scales_offset < min_off || !scar_range_in_bounds_u64((uint64_t)hdr.scales_offset, (uint64_t)scale_bytes, (uint64_t)src_len) ||
@@ -2312,12 +2314,12 @@ size_t scar_v6_decode_f32_with_arena(
     size_t arena_mark = 0u;
 
     if (is_2d) {
-        size_t dec_req = 0u;
-        if ((size_t)h2d.cols > SIZE_MAX / sizeof(float) ||
-            (size_t)h2d.rows > SIZE_MAX / sizeof(float) ||
-            scar_checked_add_align64(&dec_req, (size_t)h2d.cols * sizeof(float), NULL)   != 0 ||
+        size_t dec_req = 0u, cols_f = 0u, rows_f = 0u;
+        if (scar_checked_mul_sz((size_t)h2d.cols, sizeof(float), &cols_f) != 0 ||
+            scar_checked_mul_sz((size_t)h2d.rows, sizeof(float), &rows_f) != 0 ||
+            scar_checked_add_align64(&dec_req, cols_f, NULL) != 0 ||
             scar_checked_add_align64(&dec_req, (size_t)h2d.cols * sizeof(int16_t), NULL) != 0 ||
-            (is_v3 && (scar_checked_add_align64(&dec_req, (size_t)h2d.rows * sizeof(float), NULL)   != 0 ||
+            (is_v3 && (scar_checked_add_align64(&dec_req, rows_f, NULL) != 0 ||
                        scar_checked_add_align64(&dec_req, (size_t)h2d.rows * sizeof(int16_t), NULL) != 0))) {
             free(aligned_bounce);
             return 0;

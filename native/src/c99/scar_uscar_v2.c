@@ -635,15 +635,13 @@ int uscar_v2_build_bucket_centroids_e8(
         d_world < 8u || d_world > 65535u || (d_world & 7u) != 0u) {
         return -1;
     }
-    if ((size_t)d_world > SIZE_MAX / sizeof(float)) {
-        return -1;
-    }
-    size_t row_bytes = (size_t)d_world * sizeof(float);
-    if ((size_t)num_buckets > SIZE_MAX / row_bytes) {
+    size_t row_bytes = 0u, cent_bytes = 0u;
+    if (scar_checked_mul_sz((size_t)d_world, sizeof(float), &row_bytes) != 0 ||
+        scar_checked_mul_sz((size_t)num_buckets, row_bytes, &cent_bytes) != 0) {
         return -1;
     }
     scar_ensure_global_luts();
-    float* centroids_f32 = (float*)malloc((size_t)num_buckets * row_bytes);
+    float* centroids_f32 = (float*)malloc(cent_bytes);
     float* rot_buf = (float*)malloc(row_bytes);
     if (centroids_f32 == NULL || rot_buf == NULL) {
         free(centroids_f32);
