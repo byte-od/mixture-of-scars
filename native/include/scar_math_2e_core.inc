@@ -100,6 +100,7 @@
 #define SCAR_ND_K_TILE                        32u
 #define SCAR_GPU_1D_BLOCK_256                 256u
 #define SCAR_GPU_1D_BLOCK_256_SHIFT           8u
+#define SCAR_METAL_GEMM_O_TILE_ROWS           256u
 #endif
 #ifndef SCAR_BSCALE_SPLIT_THRESH_F32
 #define SCAR_BSCALE_SPLIT_THRESH_F32          1.0e35f

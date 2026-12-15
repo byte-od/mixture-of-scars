@@ -48,6 +48,16 @@ namespace {
 constexpr size_t   kMetalHardCapBytes     = 1536ULL * 1024ULL * 1024ULL; /* Hard 1.5 GiB Unified Memory cap */
 constexpr size_t   kPointFlow3DMaxWsBytes = SCAR_P3D_MAX_WS_BYTES;       /* Hard 4.0 MiB PointScarFlow 3D cap */
 constexpr uint64_t kMetalBusArenaMagic    = 0x534341524D544C31ULL;       /* "SCARMTL1" */
+constexpr uint32_t kMetalGemmDirectNMax   = 64u;                         /* Use 2D (N_max, o_tiles) direct grid for low-batch decode/prefill */
+constexpr uint32_t kMetalGemmMaxTargetTgs = 256u;                        /* Target total threadgroups across Apple Silicon GPU cores */
+
+static inline NSUInteger metal_clamped_tg_256(id<MTLComputePipelineState> pso) {
+    NSUInteger max_tg = pso ? [pso maxTotalThreadsPerThreadgroup] : (NSUInteger)SCAR_GPU_1D_BLOCK_256;
+    NSUInteger tg = (max_tg < (NSUInteger)SCAR_GPU_1D_BLOCK_256) ? max_tg : (NSUInteger)SCAR_GPU_1D_BLOCK_256;
+    NSUInteger sg_w = (pso && [pso threadExecutionWidth] > 0u) ? [pso threadExecutionWidth] : 32u;
+    if (tg >= sg_w) tg = (tg / sg_w) * sg_w;
+    return (tg > 0u) ? tg : 1u;
+}
 
 /* ============================================================================
  * 1. Host <-> MSL Constant Structs (Single-Source from scar_gpu_abi_structs.inc)
@@ -685,22 +695,38 @@ static void encode_e8_ternary_gemm_slice(
     [enc setBuffer:eng->signs64_buf offset:0 atIndex:5];
     [enc setBuffer:eng->lut_e8_buf offset:0 atIndex:6];
 
+    const uint32_t n_grid_x = (N_max > 0u) ? N_max : 1u;
+    const uint32_t max_o_tiles = (num_rows_o + (SCAR_METAL_GEMM_O_TILE_ROWS - 1u)) / SCAR_METAL_GEMM_O_TILE_ROWS;
+    uint32_t o_tiles = 1u;
+    if (n_grid_x <= kMetalGemmDirectNMax && max_o_tiles > 1u) {
+        uint32_t budget = kMetalGemmMaxTargetTgs / n_grid_x;
+        if (budget < 1u) budget = 1u;
+        o_tiles = (max_o_tiles < budget) ? max_o_tiles : budget;
+    }
+    const NSUInteger gemm_tg = metal_clamped_tg_256(eng->pso_e8_ternary_gemm);
+
     if (tier_slot == 0u) {
         [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:7];
         [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:8];
         [enc setBuffer:y_buf offset:(NSUInteger)y_off atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(N_max > 0 ? N_max : 1, 1, 1)
-            threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        [enc dispatchThreadgroups:MTLSizeMake(n_grid_x, o_tiles, 1)
+            threadsPerThreadgroup:MTLSizeMake(gemm_tg, 1, 1)];
     } else {
         size_t idx_off = (tier_slot == 2u) ? eng->off_idx_s2 : eng->off_idx_s12;
         [enc setBuffer:eng->ws_buf offset:(NSUInteger)idx_off atIndex:7];
         [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_tier_counts atIndex:8];
         [enc setBuffer:y_buf offset:(NSUInteger)y_off atIndex:9];
-        uint32_t ind_slot = (tier_slot == 3u) ? 0u : tier_slot;
-        size_t ind_off = eng->off_indirect_args + (size_t)ind_slot * sizeof(HostIndirectArgs);
-        [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
-                               indirectBufferOffset:(NSUInteger)ind_off
-                              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+        if (o_tiles > 1u) {
+            /* Zero-Sync 2D output-tiled dispatch: kernel checks tg_pos.x < d_tier_counts[tier_slot] on GPU */
+            [enc dispatchThreadgroups:MTLSizeMake(n_grid_x, o_tiles, 1)
+                threadsPerThreadgroup:MTLSizeMake(gemm_tg, 1, 1)];
+        } else {
+            uint32_t ind_slot = (tier_slot == 3u) ? 0u : tier_slot;
+            size_t ind_off = eng->off_indirect_args + (size_t)ind_slot * sizeof(HostIndirectArgs);
+            [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
+                                   indirectBufferOffset:(NSUInteger)ind_off
+                                  threadsPerThreadgroup:MTLSizeMake(gemm_tg, 1, 1)];
+        }
     }
 }
 
@@ -1443,7 +1469,8 @@ static void encode_sequence_window(
     [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_bus atIndex:23];
     [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_bio_chol atIndex:24];
     [enc setBuffer:eng->ws_buf offset:(NSUInteger)(eng->off_tier_counts + 4ULL * sizeof(uint32_t)) atIndex:25];
-    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(metal_clamped_tg_256(eng->pso_scache_bus_scan), 1, 1)];
 
     /* 4. Symplectic Macro-Cycles via Hardware GPU Indirect Dispatch */
     auto encode_flow_halfstep = [&](
@@ -1511,7 +1538,7 @@ static void encode_sequence_window(
         [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_tier_counts atIndex:11];
         [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
                                indirectBufferOffset:(NSUInteger)ind_off
-                              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                              threadsPerThreadgroup:MTLSizeMake(metal_clamped_tg_256(eng->pso_cayley_mos_step), 1, 1)];
     };
 
     auto encode_harmonic_mixer = [&](
@@ -1551,7 +1578,7 @@ static void encode_sequence_window(
         [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_tier_counts atIndex:4];
         [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
                                indirectBufferOffset:(NSUInteger)ind_off
-                              threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                              threadsPerThreadgroup:MTLSizeMake(metal_clamped_tg_256(eng->pso_harmonic_mixer), 1, 1)];
     };
 
     for (uint32_t m = 0; m < c.num_cycles; ++m) {
@@ -1619,7 +1646,8 @@ static void encode_sequence_window(
     [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_logits atIndex:10];
     [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_probs atIndex:11];
     [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_actions atIndex:12];
-    [enc dispatchThreadgroups:MTLSizeMake(bt, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+    [enc dispatchThreadgroups:MTLSizeMake(bt, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(metal_clamped_tg_256(eng->pso_head_tsallis15), 1, 1)];
 }
 
 int scar_metal_forward_sequence(

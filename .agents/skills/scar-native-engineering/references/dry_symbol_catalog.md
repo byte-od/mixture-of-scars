@@ -64,7 +64,8 @@
 | `SCAR_ND_TILE_T` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Profundidade temporal de tile `8u` dos kernels 3D Tucker (`nd_synth_3d` & `nd_project_3d`) em Metal e CUDA |
 | `SCAR_ND_TILE_T_SHIFT` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Shift `3u` (`1u << 3 == 8`) da geometria de tile temporal 3D em Metal e CUDA |
 | `SCAR_ND_K_TILE` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Tamanho de fatia de posto `32u` na redução `K` dos kernels 3D Tucker em Metal e CUDA |
-| `SCAR_GPU_1D_BLOCK_256` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Tamanho de bloco/threadgroup 1D canônico `256u` nos kernels científicos Metal e CUDA |
+| `SCAR_GPU_1D_BLOCK_256` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Tamanho de bloco/threadgroup 1D canônico `256u` nos kernels científicos e de inferência Metal e CUDA |
+| `SCAR_METAL_GEMM_O_TILE_ROWS` | `native/include/scar_math_2e_core.inc` | ObjC++ / MSL | Contrato único de `256u` linhas/tile (`s_yacc[256]`) no despacho 2D de `k_e8_fwht64_ternary_gemm` |
 | `scar_core_nd_tiles_128x8_u64` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Cálculo de grade `(ceil(M/128), ceil(T/8))` 64-bit overflow-safe compartilhado por Metal e CUDA |
 | `scar_core_ceil_div_256_u64` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Cálculo de blocos 1D `ceil(n / 256)` 64-bit overflow-safe compartilhado por Metal e CUDA |
 | `SCAR_FLT_TRUE_MIN_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | `2^-149` em FP64 para pisos monotônicos |
@@ -791,6 +792,10 @@
 | `msl_frexp_ieee_bits` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Extração bit-exata de expoente `2^E` em MSL (`25×`) |
 | `msl_fwht64_simd32_norm` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | `FWHT-64` 32-lane SIMD normalizada prescale-safe (`4×`) |
 | `msl_tg_reduce_sum` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Redução threadgroup soma FP32 (`30×`) |
+| `msl_num_simdgroups` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Contador único `max(tg_size >> 5u, 1u)` de SIMD groups ativos por threadgroup (`6×` em MSL) |
+| `SCAR_MSL_E8_LUT_H4_STRIDE` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Stride coprimo `3u` de `s_lut_h4[256*3]` 0-ULP `half4` em `k_e8_fwht64_ternary_gemm` (`7×` em MSL) |
+| `SCAR_MSL_MOS_CHUNK_SIMDS` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Largura `8u` (`SCAR_GPU_1D_BLOCK_256 >> 5u`) do buffer `s_mos_chunk_g` de roteamento paralelo `MoS` (`2×` em MSL) |
+| `SCAR_MSL_CAYLEY_UV_TILE_C` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Largura `128u` do tile SRAM `U/V` em `s_cond_ab[4096]` no `k_cayley_mos_schur_strang_indirect` (`11×` em MSL) |
 | `msl_tg_reduce_max` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Redução threadgroup máximo FP32 (`24×`) |
 | `msl_tg_reduce_min_uint` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Redução threadgroup mínimo `uint` para desempate/limites determinísticos (`6×`) |
 | `msl_tg_reduce_max_uint` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Redução threadgroup máximo `uint` 100% FTZ-imune para bit-max IEEE-754 (`6×`) |
@@ -815,7 +820,7 @@
 | `msl_uscar_v2_query_row_o1` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template único de consulta `.uscar v2` (`SCache` e `Ghost-Jump`, `2×`) |
 | `msl_scache_ring_biorth_readout_generic` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template único de leitura `SlidingRing + BiorthogonalDualWheel` (`SCache` e `Ghost-Jump`, `2×`) |
 | `msl_schur_solve_tile16` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Solver Schur `2x2` + fallback `2r x 2r` para `Cayley–Woodbury` (`2×`) |
-| `msl_eval_uv_factor` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Avaliador on-the-fly de fatores `(U, V)` base + `MoS` 2-bit (`8×`) |
+| `msl_eval_uv_factor` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Avaliador on-the-fly de fatores `(U, V)` base + `MoS` 2-bit (`4×`) |
 | `msl_compute_uv_2e_scales_tg` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Normalizador `2^E` de colunas geradoras `(U, V)` em MSL (`2×`) |
 | `msl_sci2d_decode_one_block64` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Decodificador único de bloco-64 `SC2DSCAR v2` compartilhado por `gather` e `decode` (`2×`) |
 | `msl_sci2d_quant_write_zero_blk` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Emissor unificado de bloco-zero / Gate G0 em `scar_metal_sci2d_quantize_blocks_kernel` (`2×`) |
@@ -904,6 +909,9 @@
 | `ScarMetalWorkspaceLayout` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (se `scar_scientific_metal.mm` compartilhar layout de sequência) |
 | `scar_metal_compute_ws_layout` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (se `scar_scientific_metal.mm` compartilhar layout de sequência) |
 | `kMetalBusArenaMagic` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (constante magic `0x534341524D544C31ULL` (`"SCARMTL1"`) da arena `ScarBusStateO1` Metal, `3×` local) |
+| `kMetalGemmDirectNMax` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (limiar `64u` de tokens para despacho direto 2D `(N_max, o_tiles)` Zero-Sync em `scar_metal_infer.mm`, `1×` local) |
+| `kMetalGemmMaxTargetTgs` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (teto-alvo `256u` de threadgroups 2D em `k_e8_fwht64_ternary_gemm`, `1×` local em `scar_metal_infer.mm`) |
+| `metal_clamped_tg_256` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (clamp portátil de `SCAR_GPU_1D_BLOCK_256` ao múltiplo de `threadExecutionWidth <= maxTotalThreadsPerThreadgroup`, `5×` local em `scar_metal_infer.mm`) |
 | `scar_cuda_ptr_is_device_or_managed` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` interno em `scar_cuda_ptr_is_device_aligned`; promover para Estado 1 no 2º uso direto) |
 | `kSciMetalKernelNames` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (tabela única dos 11 nomes de kernels científicos Metal, local em `scar_scientific_metal.mm`) |
 | `kSciMetalKernelCount` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (contagem derivável `sizeof(kSciMetalKernelNames)/sizeof(...)` = `11`, local em `scar_scientific_metal.mm`) |

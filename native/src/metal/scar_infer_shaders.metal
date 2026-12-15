@@ -367,6 +367,10 @@ inline void msl_fwht64_simd32_norm(thread float& v0, thread float& v1, uint lane
     }
 }
 
+inline uint msl_num_simdgroups(uint tg_size) {
+    return max(tg_size >> 5u, 1u);
+}
+
 inline float msl_tg_reduce_sum(
     float val,
     threadgroup float* s_red,
@@ -1751,6 +1755,8 @@ kernel void k_f2_pool_compacted_pulses(
  *        + (gamma_scar / sqrt(I * max(1, r_s))) * ((x_rot @ A_tern^T) @ B_tern^T)
  * ============================================================================ */
 
+#define SCAR_MSL_E8_LUT_H4_STRIDE 3u
+
 kernel void k_e8_fwht64_ternary_gemm(
     constant ScarMslGemmParams& gp             [[buffer(0)]],
     device const float* x_in                   [[buffer(1)]],
@@ -1758,45 +1764,53 @@ kernel void k_e8_fwht64_ternary_gemm(
     device const uchar* a_tern_2bit            [[buffer(3)]],
     device const uchar* b_tern_2bit            [[buffer(4)]],
     device const float* signs_in64             [[buffer(5)]], /* [64] 64-periodic signs */
-    device const float* lut_e8_global          [[buffer(6)]], /* [256 * 8] */
+    device const float4* lut_e8_f4             [[buffer(6)]], /* [256 * 2] float4 staged into 0-ULP half4 SRAM */
     device const uint*  idx_map                [[buffer(7)]],
     device const uint*  d_tier_counts          [[buffer(8)]],
     device float*       y_out                  [[buffer(9)]],
-    uint tg_id                                 [[threadgroup_position_in_grid]],
-    uint tid                                   [[thread_index_in_threadgroup]],
-    uint tg_size                               [[threads_per_threadgroup]],
-    uint simd_lane                             [[thread_index_in_simdgroup]],
-    uint simd_id                               [[simdgroup_index_in_threadgroup]]
+    uint2 tg_pos                               [[threadgroup_position_in_grid]],
+    uint2 num_tgs                              [[threadgroups_per_grid]],
+    uint  tid                                  [[thread_index_in_threadgroup]],
+    uint2 tg_dims                              [[threads_per_threadgroup]],
+    uint  simd_lane                            [[thread_index_in_simdgroup]],
+    uint  simd_id                              [[simdgroup_index_in_threadgroup]]
 ) {
+    uint tg_size  = tg_dims.x;
+    uint tok_id   = tg_pos.x;
     uint n_active = (gp.tier_slot == 0u) ? gp.N_max :
                     ((gp.tier_slot == 3u) ? d_tier_counts[0] : d_tier_counts[gp.tier_slot]);
-    if (tg_id >= n_active) return;
+    if (tok_id >= n_active) return;
 
-    uint row_idx = (gp.use_indirect != 0u) ? idx_map[tg_id] : tg_id;
-    uint I = gp.I;
     uint O = gp.O;
+    uint n_o_tiles     = max(num_tgs.y, 1u);
+    uint rows_per_tile = (O + n_o_tiles - 1u) / n_o_tiles;
+    uint o_begin       = tg_pos.y * rows_per_tile;
+    uint o_end         = min(O, o_begin + rows_per_tile);
+    if (o_begin >= o_end) return;
+
+    uint tile_o     = o_end - o_begin;
+    bool use_s_yacc = (tile_o <= SCAR_METAL_GEMM_O_TILE_ROWS);
+    uint row_idx    = (gp.use_indirect != 0u) ? idx_map[tok_id] : tok_id;
+    uint I          = gp.I;
     float tau_clean = msl_sanitize_f32(gp.tau_base);
     float gam_clean = msl_sanitize_f32(gp.gamma_scar);
-    bool has_scar = (gp.r_s > 0u && msl_abs_f32(gam_clean) > 0.0f);
+    bool has_scar   = (gp.r_s > 0u && msl_abs_f32(gam_clean) > 0.0f);
 
-    threadgroup float s_lut[256 * 8]; /* 8 KiB */
-    threadgroup float s_xrot[1024];   /* 4 KiB */
-    threadgroup float s_ztern[256];   /* 1 KiB */
-    threadgroup float s_red[32];      /* 128 B */
+    /* ~12.125 KiB SRAM total: all 256 Gosset E8 entries are exact half-integers {-2,-1.5,-1,0,1,1.5,2} (0-ULP in half4!) */
+    threadgroup half4  s_lut_h4[256u * SCAR_MSL_E8_LUT_H4_STRIDE]; /* 6 KiB (stride-3 coprime to 8 bank-pairs) */
+    threadgroup float4 s_xrot4[256];                               /* 4 KiB (16B-aligned; narrowed to float*) */
+    threadgroup float* s_xrot = (threadgroup float*)s_xrot4;
+    threadgroup float  s_ztern[256];                               /* 1 KiB */
+    threadgroup float  s_yacc[SCAR_METAL_GEMM_O_TILE_ROWS];        /* 1 KiB */
+    threadgroup float  s_red[32];                                  /* 128 B */
 
-    for (uint i = tid; i < 2048u; i += tg_size) s_lut[i] = lut_e8_global[i];
-    for (uint o = tid; o < O; o += tg_size) {
-        y_out[row_idx * O + o] = 0.0f;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
+    device float* y_row = y_out + ulong(row_idx) * ulong(O);
     if (!msl_op_is_active(tau_clean, gp.r_s, gam_clean)) {
+        for (uint o = o_begin + tid; o < o_end; o += tg_size) y_row[o] = 0.0f;
         return;
     }
 
-    device const float* x_row = x_in + row_idx * I;
-    device float*       y_row = y_out + row_idx * O;
-
+    device const float* x_row = x_in + ulong(row_idx) * ulong(I);
     float local_amax = 0.0f;
     for (uint c = tid; c < I; c += tg_size) {
         float ax = msl_abs_f32(msl_sanitize_f32(x_row[c]));
@@ -1804,7 +1818,20 @@ kernel void k_e8_fwht64_ternary_gemm(
     }
     float row_amax = msl_tg_reduce_max(local_amax, s_red, tid, tg_size);
     if (row_amax == 0.0f) {
+        for (uint o = o_begin + tid; o < o_end; o += tg_size) y_row[o] = 0.0f;
         return;
+    }
+
+    for (uint cw = tid; cw < 256u; cw += tg_size) {
+        s_lut_h4[cw * SCAR_MSL_E8_LUT_H4_STRIDE + 0u] = half4(lut_e8_f4[cw * 2u + 0u]);
+        s_lut_h4[cw * SCAR_MSL_E8_LUT_H4_STRIDE + 1u] = half4(lut_e8_f4[cw * 2u + 1u]);
+    }
+    if (use_s_yacc) {
+        for (uint oi = tid; oi < tile_o; oi += tg_size) s_yacc[oi] = 0.0f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
+        for (uint o = o_begin + tid; o < o_end; o += tg_size) y_row[o] = 0.0f;
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     }
 
     float row_s1 = 1.0f, row_s2 = 1.0f, row_inv_s1 = 1.0f, row_inv_s2 = 1.0f;
@@ -1814,12 +1841,12 @@ kernel void k_e8_fwht64_ternary_gemm(
         msl_pow2_scales_from_amax_2e(row_amax, row_s1, row_s2, row_inv_s1, row_inv_s2, e_dum, z_dum);
     }
 
-    float scale_base = tau_clean / sqrt(float(max(I, 1u)));
-    float scale_scar = has_scar ? (gam_clean / sqrt(float(max(I, 1u)) * float(max(gp.r_s, 1u)))) : 0.0f;
+    float scale_base     = tau_clean / sqrt(float(max(I, 1u)));
+    float scale_scar     = has_scar ? (gam_clean / sqrt(float(max(I, 1u)) * float(max(gp.r_s, 1u)))) : 0.0f;
     uint total_e8_groups = I / 8u;
     uint total_a_bytes   = scar_core_ternary_row_bytes(I);
     uint b_packed_bytes  = scar_core_ternary_row_bytes(gp.r_s);
-    uint num_simd_groups = max(tg_size / 32u, 1u);
+    uint num_simd_groups = msl_num_simdgroups(tg_size);
 
     uint r_lim_outer = has_scar ? gp.r_s : 1u;
     for (uint r_base = 0u; r_base < r_lim_outer; r_base += 256u) {
@@ -1830,7 +1857,7 @@ kernel void k_e8_fwht64_ternary_gemm(
         }
 
         for (uint i_base = 0u; i_base < I; i_base += 1024u) {
-            uint tile_I = min(1024u, I - i_base);
+            uint tile_I      = min(1024u, I - i_base);
             uint tile_blks64 = tile_I / 64u;
 
             for (uint blk = simd_id; blk < tile_blks64; blk += num_simd_groups) {
@@ -1852,12 +1879,12 @@ kernel void k_e8_fwht64_ternary_gemm(
             threadgroup_barrier(mem_flags::mem_threadgroup);
 
             if (r_tile > 0u) {
-                uint a_byte_off = i_base >> 2u;
+                uint a_byte_off   = i_base >> 2u;
                 uint tile_a_bytes = scar_core_ternary_row_bytes(tile_I);
-                for (uint r_loc = tid; r_loc < r_tile; r_loc += tg_size) {
-                    device const uchar* a_row = a_tern_2bit + (r_base + r_loc) * total_a_bytes + a_byte_off;
-                    float acc_a = 0.0f;
-                    for (uint bi = 0u; bi < tile_a_bytes; ++bi) {
+                for (uint r_loc = simd_id; r_loc < r_tile; r_loc += num_simd_groups) {
+                    device const uchar* a_row = a_tern_2bit + ulong(r_base + r_loc) * ulong(total_a_bytes) + ulong(a_byte_off);
+                    float acc_lane = 0.0f;
+                    for (uint bi = simd_lane; bi < tile_a_bytes; bi += 32u) {
                         uchar pk = a_row[bi];
                         if (pk == 0u) continue;
                         uint cb = bi * 4u;
@@ -1865,39 +1892,65 @@ kernel void k_e8_fwht64_ternary_gemm(
                             uint c_idx = cb + sub;
                             if (c_idx >= tile_I) break;
                             uchar cd = (pk >> (sub * 2u)) & 3u;
-                            if (cd == 1u) acc_a += s_xrot[c_idx];
-                            else if (cd == 2u) acc_a -= s_xrot[c_idx];
+                            if (cd == 1u) acc_lane += s_xrot[c_idx];
+                            else if (cd == 2u) acc_lane -= s_xrot[c_idx];
                         }
                     }
-                    s_ztern[r_loc] = msl_sanitize_f32(s_ztern[r_loc] + acc_a);
+                    float acc_a = simd_sum(msl_sanitize_f32(acc_lane));
+                    if (simd_lane == 0u) {
+                        s_ztern[r_loc] = msl_sanitize_f32(s_ztern[r_loc] + msl_sanitize_f32(acc_a));
+                    }
                 }
             }
 
             if (r_base == 0u && tau_clean != 0.0f) {
-                uint g_off = i_base / 8u;
-                uint tile_groups = tile_I / 8u;
-                for (uint o = tid; o < O; o += tg_size) {
-                    device const uchar* w_codes = codes_u8 + o * total_e8_groups + g_off;
-                    float dot_e8 = 0.0f;
-                    for (uint g = 0u; g < tile_groups; ++g) {
-                        uchar c_u8 = w_codes[g];
-                        if (c_u8 == 0u) continue;
-                        threadgroup const float* cell = s_lut + uint(c_u8) * 8u;
-                        threadgroup const float* xr   = s_xrot + g * 8u;
-                        dot_e8 += xr[0] * cell[0] + xr[1] * cell[1] + xr[2] * cell[2] + xr[3] * cell[3]
-                                + xr[4] * cell[4] + xr[5] * cell[5] + xr[6] * cell[6] + xr[7] * cell[7];
+                uint g_off        = i_base / 8u;
+                uint tile_groups4 = (tile_I / 8u) >> 2u; /* exact: 2..32 since tile_I <= 1024 and tile_I % 64 == 0 */
+                bool lane_active  = (simd_lane < tile_groups4);
+                /* Hoist this lane's 4 octads (8 float4s) into registers once: 0 s_xrot4 SRAM traffic in o-loop! */
+                float4 rx0 = float4(0.0f), rx1 = float4(0.0f), rx2 = float4(0.0f), rx3 = float4(0.0f);
+                float4 rx4 = float4(0.0f), rx5 = float4(0.0f), rx6 = float4(0.0f), rx7 = float4(0.0f);
+                if (lane_active) {
+                    uint xb = simd_lane * 8u;
+                    rx0 = s_xrot4[xb + 0u]; rx1 = s_xrot4[xb + 1u];
+                    rx2 = s_xrot4[xb + 2u]; rx3 = s_xrot4[xb + 3u];
+                    rx4 = s_xrot4[xb + 4u]; rx5 = s_xrot4[xb + 5u];
+                    rx6 = s_xrot4[xb + 6u]; rx7 = s_xrot4[xb + 7u];
+                }
+                /* 100% coalesced 128B uchar4 burst + register rx0..rx7 + exact 0-ULP half4 E8 LUT (branchless) */
+                for (uint o = o_begin + simd_id; o < o_end; o += num_simd_groups) {
+                    float dot_lane = 0.0f;
+                    if (lane_active) {
+                        device const uchar4* w_codes4 = (device const uchar4*)(codes_u8 + ulong(o) * ulong(total_e8_groups) + ulong(g_off));
+                        uchar4 c4 = w_codes4[simd_lane];
+                        if (as_type<uint>(c4) != 0u) {
+                            uint l0 = uint(c4.x) * SCAR_MSL_E8_LUT_H4_STRIDE;
+                            uint l1 = uint(c4.y) * SCAR_MSL_E8_LUT_H4_STRIDE;
+                            uint l2 = uint(c4.z) * SCAR_MSL_E8_LUT_H4_STRIDE;
+                            uint l3 = uint(c4.w) * SCAR_MSL_E8_LUT_H4_STRIDE;
+                            dot_lane += dot(rx0, float4(s_lut_h4[l0 + 0u])) + dot(rx1, float4(s_lut_h4[l0 + 1u]))
+                                      + dot(rx2, float4(s_lut_h4[l1 + 0u])) + dot(rx3, float4(s_lut_h4[l1 + 1u]))
+                                      + dot(rx4, float4(s_lut_h4[l2 + 0u])) + dot(rx5, float4(s_lut_h4[l2 + 1u]))
+                                      + dot(rx6, float4(s_lut_h4[l3 + 0u])) + dot(rx7, float4(s_lut_h4[l3 + 1u]));
+                        }
                     }
-                    y_row[o] = msl_sanitize_f32(y_row[o] + msl_sanitize_f32(scale_base * msl_sanitize_f32(dot_e8)));
+                    float dot_e8 = simd_sum(msl_sanitize_f32(dot_lane));
+                    if (simd_lane == 0u) {
+                        float add_e8 = msl_sanitize_f32(scale_base * msl_sanitize_f32(dot_e8));
+                        if (use_s_yacc) s_yacc[o - o_begin] = msl_sanitize_f32(s_yacc[o - o_begin] + add_e8);
+                        else            y_row[o]            = msl_sanitize_f32(y_row[o] + add_e8);
+                    }
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (use_s_yacc) threadgroup_barrier(mem_flags::mem_threadgroup);
+            else            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         }
 
         if (r_tile > 0u) {
             uint r_bytes_lim = scar_core_ternary_row_bytes(r_tile);
             uint b_byte_off  = r_base >> 2u;
-            for (uint o = tid; o < O; o += tg_size) {
-                device const uchar* b_row = b_tern_2bit + o * b_packed_bytes + b_byte_off;
+            for (uint o = o_begin + tid; o < o_end; o += tg_size) {
+                device const uchar* b_row = b_tern_2bit + ulong(o) * ulong(b_packed_bytes) + ulong(b_byte_off);
                 float dot_b = 0.0f;
                 for (uint bi = 0u; bi < r_bytes_lim; ++bi) {
                     uchar pk = b_row[bi];
@@ -1911,14 +1964,23 @@ kernel void k_e8_fwht64_ternary_gemm(
                         else if (cd == 2u) dot_b -= s_ztern[r_idx];
                     }
                 }
-                y_row[o] = msl_sanitize_f32(y_row[o] + msl_sanitize_f32(scale_scar * msl_sanitize_f32(dot_b)));
+                float add_b = msl_sanitize_f32(scale_scar * msl_sanitize_f32(dot_b));
+                if (use_s_yacc) s_yacc[o - o_begin] = msl_sanitize_f32(s_yacc[o - o_begin] + add_b);
+                else            y_row[o]            = msl_sanitize_f32(y_row[o] + add_b);
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (use_s_yacc) threadgroup_barrier(mem_flags::mem_threadgroup);
+            else            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         }
     }
 
-    if (need_row_2e) {
-        for (uint o = tid; o < O; o += tg_size) {
+    if (use_s_yacc) {
+        for (uint o = o_begin + tid; o < o_end; o += tg_size) {
+            float v = msl_sanitize_f32(s_yacc[o - o_begin]);
+            if (need_row_2e) v = msl_sanitize_f32((v * row_inv_s1) * row_inv_s2);
+            y_row[o] = v;
+        }
+    } else if (need_row_2e) {
+        for (uint o = o_begin + tid; o < o_end; o += tg_size) {
             y_row[o] = msl_sanitize_f32((msl_sanitize_f32(y_row[o]) * row_inv_s1) * row_inv_s2);
         }
     }
@@ -2273,7 +2335,7 @@ inline uint msl_uscar_v2_query_row_o1(
     device const ScarMslUScarBucketDir* bdirs = (device const ScarMslUScarBucketDir*)(uscar_mmap_base + dir_off);
     device const ScarMslUScarMeta* metas      = (device const ScarMslUScarMeta*)(uscar_mmap_base + meta_off);
 
-    uint num_simd_groups = max(tg_size / 32u, 1u);
+    uint num_simd_groups = msl_num_simdgroups(tg_size);
     uint simd_lane = tid & 31u;
     uint simd_id   = tid >> 5u;
     for (uint blk = simd_id; blk < (Dw / 64u); blk += num_simd_groups) {
@@ -2568,7 +2630,9 @@ kernel void k_scache_bus_o1_scan(
     device atomic_uint* d_uscar_hits           [[buffer(25)]],
     uint b                                     [[threadgroup_position_in_grid]],
     uint tid                                   [[thread_index_in_threadgroup]],
-    uint tg_size                               [[threads_per_threadgroup]]
+    uint tg_size                               [[threads_per_threadgroup]],
+    uint simd_lane                             [[thread_index_in_simdgroup]],
+    uint simd_id                               [[simdgroup_index_in_threadgroup]]
 ) {
     if (b >= bp.B) return;
     uint p0 = pulse_offsets[b];
@@ -2607,6 +2671,7 @@ kernel void k_scache_bus_o1_scan(
     device float* b_wanc  = biorth_world_anchors + b * bslots * Dw;
     device float* b_sal   = biorth_salience      + b * bslots;
     device uchar* b_val   = biorth_valid         + b * bslots;
+    uint num_simds        = msl_num_simdgroups(tg_size);
 
     for (uint p = p0; p < p1; ++p) {
         device const float* qp  = q_all  + p * Dk;
@@ -2616,25 +2681,31 @@ kernel void k_scache_bus_o1_scan(
         device const float* hwp = pulse_hw + p * Dw;
         float surp = pulse_surprise[p];
 
-        /* 1. Exact Chunkwise WY Equivalent Update + Readout (y_c = W_g^{(c+1)} q_c, 16-ch cyclic map!) */
-        for (uint gs = tid; gs < G * d_sub; gs += tg_size) {
+        /* 1. Exact Chunkwise WY Equivalent Update + Readout (coalesced 32-lane SIMD-per-row w_fast stream!) */
+        for (uint gs = simd_id; gs < G * d_sub; gs += num_simds) {
             uint g = gs / d_sub;
             uint s = gs % d_sub;
             uint d_ch = scar_core_wy_bus_channel(Db, G, d_sub, g, s);
             float b_val_g = bet[g];
             float gm = scar_core_wy_gamma_f32(b_val_g);
 
-            device float* w_row = w_fast + ((b * G + g) * d_sub + s) * Dk;
-            float wk = 0.0f;
-            for (uint c = 0u; c < Dk; ++c) wk += msl_sanitize_f32(w_row[c]) * kp[c];
+            device float* w_row = w_fast + ulong((b * G + g) * d_sub + s) * ulong(Dk);
+            float wk_lane = 0.0f;
+            for (uint c = simd_lane; c < Dk; c += 32u) {
+                wk_lane += msl_sanitize_f32(w_row[c]) * kp[c];
+            }
+            float wk  = simd_sum(msl_sanitize_f32(wk_lane));
             float u_s = msl_sanitize_f32(b_val_g * (vp[d_ch] - gm * msl_sanitize_f32(wk)));
-            float y_s = 0.0f;
-            for (uint c = 0u; c < Dk; ++c) {
+            float y_lane = 0.0f;
+            for (uint c = simd_lane; c < Dk; c += 32u) {
                 float wn = msl_sanitize_f32(gm * msl_sanitize_f32(w_row[c]) + u_s * kp[c]);
                 w_row[c] = wn;
-                y_s += wn * qp[c];
+                y_lane += wn * qp[c];
             }
-            s_wy[d_ch] = msl_sanitize_f32(tier_w0 * msl_sanitize_f32(y_s));
+            float y_s = simd_sum(msl_sanitize_f32(y_lane));
+            if (simd_lane == 0u) {
+                s_wy[d_ch] = msl_sanitize_f32(tier_w0 * msl_sanitize_f32(y_s));
+            }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
@@ -3061,6 +3132,11 @@ inline void msl_compute_uv_2e_scales_tg(
     }
 }
 
+#define SCAR_MSL_MOS_CHUNK_SIMDS (SCAR_GPU_1D_BLOCK_256 >> 5u)
+#define SCAR_MSL_CAYLEY_UV_TILE_C 128u
+static_assert(2u * uint(SCAR_CAYLEY_R_TILE_MAX) * SCAR_MSL_CAYLEY_UV_TILE_C <= 4096u,
+              "Cayley U/V SRAM tile must fit inside s_cond_ab[4096]");
+
 kernel void k_cayley_mos_schur_strang_indirect(
     constant ScarMslCayleyMosParams& cp        [[buffer(0)]],
     device float*       h_state                [[buffer(1)]], /* [T_pulsos, D] */
@@ -3076,7 +3152,9 @@ kernel void k_cayley_mos_schur_strang_indirect(
     device const uint*  d_tier_counts          [[buffer(11)]],
     uint tg_id                                 [[threadgroup_position_in_grid]],
     uint tid                                   [[thread_index_in_threadgroup]],
-    uint tg_size                               [[threads_per_threadgroup]]
+    uint tg_size                               [[threads_per_threadgroup]],
+    uint simd_lane                             [[thread_index_in_simdgroup]],
+    uint simd_id                               [[simdgroup_index_in_threadgroup]]
 ) {
     if (tg_id >= d_tier_counts[cp.tier_slot]) return;
     uint pid = idx_map[tg_id];
@@ -3084,10 +3162,11 @@ kernel void k_cayley_mos_schur_strang_indirect(
     uint rb  = cp.base_rank;
     uint r_cur = (cp.base_active != 0u) ? min(rb, 48u) : 0u;
 
-    /* ~29.16 KiB SRAM total (<= 32 KiB Apple Silicon limit) */
+    /* ~29.19 KiB SRAM total (<= 32 KiB Apple Silicon limit) */
     threadgroup float s_x[2048];
     threadgroup float s_cond_ab[4096];
     threadgroup float s_red[32];
+    threadgroup float s_mos_chunk_g[SCAR_MSL_MOS_CHUNK_SIMDS];
     threadgroup float s_vtu[SCAR_CAYLEY_R_TILE_MAX * SCAR_CAYLEY_R_TILE_MAX];
     threadgroup float s_vtv[SCAR_CAYLEY_R_TILE_MAX * SCAR_CAYLEY_R_TILE_MAX];
     threadgroup float s_utu[SCAR_CAYLEY_R_TILE_MAX * SCAR_CAYLEY_R_TILE_MAX];
@@ -3132,26 +3211,41 @@ kernel void k_cayley_mos_schur_strang_indirect(
 
         if (tid == 0u) {
             for (uint s = 0u; s < SCAR_MOS_MAX_TOPK; ++s) { s_best_e[s] = -1; s_best_g[s] = 0.0f; }
-            for (uint e = 0u; e < E; ++e) {
-                device const float* p_e = mos_poles + e * cp.d_pole;
-                float cs = 0.0f;
-                for (uint c = 0u; c < cp.d_pole; ++c) cs += s_cond_ab[c] * p_e[c];
-                float gate = scar_core_mos_effective_gate(cs, mos_kg[e], mos_kg[E + e]);
-                if (gate <= 0.0f) continue;
-                for (uint slot = 0u; slot < K; ++slot) {
-                    if (gate > s_best_g[slot]) {
-                        for (uint sh = K - 1u; sh > slot; --sh) {
-                            s_best_g[sh] = s_best_g[sh - 1u];
-                            s_best_e[sh] = s_best_e[sh - 1u];
+        }
+        uint num_simds = min(msl_num_simdgroups(tg_size), SCAR_MSL_MOS_CHUNK_SIMDS);
+        for (uint e_base = 0u; e_base < E; e_base += num_simds) {
+            uint e_cnt = min(num_simds, E - e_base);
+            if (simd_id < e_cnt) {
+                uint e = e_base + simd_id;
+                device const float* p_e = mos_poles + ulong(e) * ulong(cp.d_pole);
+                float cs_lane = 0.0f;
+                for (uint c = simd_lane; c < cp.d_pole; c += 32u) cs_lane += s_cond_ab[c] * p_e[c];
+                float cs = simd_sum(msl_sanitize_f32(cs_lane));
+                if (simd_lane == 0u) {
+                    s_mos_chunk_g[simd_id] = scar_core_mos_effective_gate(cs, mos_kg[e], mos_kg[E + e]);
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (tid == 0u) {
+                for (uint ei = 0u; ei < e_cnt; ++ei) {
+                    float gate = s_mos_chunk_g[ei];
+                    if (gate <= 0.0f) continue;
+                    uint e = e_base + ei;
+                    for (uint slot = 0u; slot < K; ++slot) {
+                        if (gate > s_best_g[slot]) {
+                            for (uint sh = K - 1u; sh > slot; --sh) {
+                                s_best_g[sh] = s_best_g[sh - 1u];
+                                s_best_e[sh] = s_best_e[sh - 1u];
+                            }
+                            s_best_g[slot] = gate;
+                            s_best_e[slot] = int(e);
+                            break;
                         }
-                        s_best_g[slot] = gate;
-                        s_best_e[slot] = int(e);
-                        break;
                     }
                 }
             }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float inv_sqrt_ab = 1.0f / sqrt(float(max(Dab, 1u)));
         uint a_row_bytes  = scar_core_ternary_row_bytes(Dab);
@@ -3209,35 +3303,67 @@ kernel void k_cayley_mos_schur_strang_indirect(
         uint r0 = t_idx * kTile;
         uint rt = min(kTile, r_tot - r0);
 
+        /* Zero tile Gram matrices and projections */
         for (uint ij = tid; ij < rt * rt; ij += tg_size) {
             uint i = ij / rt;
             uint j = ij % rt;
-            float vtu = 0.0f, vtv = 0.0f, utu = 0.0f;
-            for (uint c = 0u; c < D; ++c) {
-                float ui = msl_eval_uv_factor(false, r0 + i, c, D, r_cur, rb, cp.mos_rank, uv_row, mos_u_2bit, mos_b_2bit, s_u_s1, s_u_s2, s_u_scale, s_v_s1, s_v_s2, s_v_scale, s_mos_row);
-                float vi = msl_eval_uv_factor(true,  r0 + i, c, D, r_cur, rb, cp.mos_rank, uv_row, mos_u_2bit, mos_b_2bit, s_u_s1, s_u_s2, s_u_scale, s_v_s1, s_v_s2, s_v_scale, s_mos_row);
-                float uj = msl_eval_uv_factor(false, r0 + j, c, D, r_cur, rb, cp.mos_rank, uv_row, mos_u_2bit, mos_b_2bit, s_u_s1, s_u_s2, s_u_scale, s_v_s1, s_v_s2, s_v_scale, s_mos_row);
-                float vj = msl_eval_uv_factor(true,  r0 + j, c, D, r_cur, rb, cp.mos_rank, uv_row, mos_u_2bit, mos_b_2bit, s_u_s1, s_u_s2, s_u_scale, s_v_s1, s_v_s2, s_v_scale, s_mos_row);
-                vtu += vi * uj;
-                vtv += vi * vj;
-                utu += ui * uj;
-            }
-            s_vtu[i * kTile + j] = vtu;
-            s_vtv[i * kTile + j] = vtv;
-            s_utu[i * kTile + j] = utu;
+            s_vtu[i * kTile + j] = 0.0f;
+            s_vtv[i * kTile + j] = 0.0f;
+            s_utu[i * kTile + j] = 0.0f;
         }
-        for (uint i = tid; i < rt; i += tg_size) {
-            float vx = 0.0f, ux = 0.0f;
-            for (uint c = 0u; c < D; ++c) {
-                float ui = msl_eval_uv_factor(false, r0 + i, c, D, r_cur, rb, cp.mos_rank, uv_row, mos_u_2bit, mos_b_2bit, s_u_s1, s_u_s2, s_u_scale, s_v_s1, s_v_s2, s_v_scale, s_mos_row);
-                float vi = msl_eval_uv_factor(true,  r0 + i, c, D, r_cur, rb, cp.mos_rank, uv_row, mos_u_2bit, mos_b_2bit, s_u_s1, s_u_s2, s_u_scale, s_v_s1, s_v_s2, s_v_scale, s_mos_row);
-                ux += ui * s_x[c];
-                vx += vi * s_x[c];
-            }
-            s_b1[i] = vx;
-            s_b2[i] = ux;
+        if (tid < rt) {
+            s_b1[tid] = 0.0f;
+            s_b2[tid] = 0.0f;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* Reuse s_cond_ab[4096] as U[16][128] + V[16][128] SRAM tile cache (32x fewer global/ternary unpacks!) */
+        threadgroup float* s_u_tile = s_cond_ab;
+        threadgroup float* s_v_tile = s_cond_ab + kTile * SCAR_MSL_CAYLEY_UV_TILE_C;
+        for (uint c_base = 0u; c_base < D; c_base += SCAR_MSL_CAYLEY_UV_TILE_C) {
+            uint c_cnt = min(SCAR_MSL_CAYLEY_UV_TILE_C, D - c_base);
+            uint n_uv  = rt * c_cnt;
+            for (uint idx = tid; idx < n_uv; idx += tg_size) {
+                uint i = idx / c_cnt;
+                uint cl = idx % c_cnt;
+                uint c = c_base + cl;
+                s_u_tile[i * SCAR_MSL_CAYLEY_UV_TILE_C + cl] = msl_eval_uv_factor(false, r0 + i, c, D, r_cur, rb, cp.mos_rank, uv_row, mos_u_2bit, mos_b_2bit, s_u_s1, s_u_s2, s_u_scale, s_v_s1, s_v_s2, s_v_scale, s_mos_row);
+                s_v_tile[i * SCAR_MSL_CAYLEY_UV_TILE_C + cl] = msl_eval_uv_factor(true,  r0 + i, c, D, r_cur, rb, cp.mos_rank, uv_row, mos_u_2bit, mos_b_2bit, s_u_s1, s_u_s2, s_u_scale, s_v_s1, s_v_s2, s_v_scale, s_mos_row);
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+
+            for (uint ij = tid; ij < rt * rt; ij += tg_size) {
+                uint i = ij / rt;
+                uint j = ij % rt;
+                threadgroup const float* ui_p = s_u_tile + i * SCAR_MSL_CAYLEY_UV_TILE_C;
+                threadgroup const float* vi_p = s_v_tile + i * SCAR_MSL_CAYLEY_UV_TILE_C;
+                threadgroup const float* uj_p = s_u_tile + j * SCAR_MSL_CAYLEY_UV_TILE_C;
+                threadgroup const float* vj_p = s_v_tile + j * SCAR_MSL_CAYLEY_UV_TILE_C;
+                float vtu = 0.0f, vtv = 0.0f, utu = 0.0f;
+                for (uint cl = 0u; cl < c_cnt; ++cl) {
+                    float ui = ui_p[cl], vi = vi_p[cl], uj = uj_p[cl], vj = vj_p[cl];
+                    vtu += vi * uj;
+                    vtv += vi * vj;
+                    utu += ui * uj;
+                }
+                s_vtu[i * kTile + j] += vtu;
+                s_vtv[i * kTile + j] += vtv;
+                s_utu[i * kTile + j] += utu;
+            }
+            if (tid < rt) {
+                threadgroup const float* ui_p = s_u_tile + tid * SCAR_MSL_CAYLEY_UV_TILE_C;
+                threadgroup const float* vi_p = s_v_tile + tid * SCAR_MSL_CAYLEY_UV_TILE_C;
+                float vx = 0.0f, ux = 0.0f;
+                for (uint cl = 0u; cl < c_cnt; ++cl) {
+                    float xc = s_x[c_base + cl];
+                    ux += ui_p[cl] * xc;
+                    vx += vi_p[cl] * xc;
+                }
+                s_b1[tid] += vx;
+                s_b2[tid] += ux;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
 
         if (tid == 0u) {
             msl_schur_solve_tile16(s_vtu, s_vtv, s_utu, s_b1, s_b2, rt, alpha, s_z1, s_z2, s_cond_ab);
@@ -3287,7 +3413,7 @@ kernel void k_fwht64_block_cayley_mixer_indirect(
     device const float* v_row = mix_vel  + pid * D;
 
     uint num_blocks64    = D / 64u;
-    uint num_simd_groups = max(tg_size / 32u, 1u);
+    uint num_simd_groups = msl_num_simdgroups(tg_size);
 
     for (uint blk = simd_id; blk < num_blocks64; blk += num_simd_groups) {
         uint base = blk * 64u;
@@ -3410,7 +3536,9 @@ kernel void k_head_tsallis15_readout(
     device uchar*       out_actions            [[buffer(12)]],
     uint tg_id                                 [[threadgroup_position_in_grid]],
     uint tid                                   [[thread_index_in_threadgroup]],
-    uint tg_size                               [[threads_per_threadgroup]]
+    uint tg_size                               [[threads_per_threadgroup]],
+    uint simd_lane                             [[thread_index_in_simdgroup]],
+    uint simd_id                               [[simdgroup_index_in_threadgroup]]
 ) {
     uint total_bt = hp.B * hp.T;
     if (tg_id >= total_bt) return;
@@ -3446,25 +3574,31 @@ kernel void k_head_tsallis15_readout(
     float head_temp = msl_sanitize_f32(head_scalars[SCAR_HS_HEAD_TEMP]);
 
     float local_max_sup = -2.0f;
-    for (uint v = tid; v < V; v += tg_size) {
-        float cf = 0.0f, cw = 0.0f, cb = 0.0f;
+    uint num_simds = msl_num_simdgroups(tg_size);
+    for (uint v = simd_id; v < V; v += num_simds) {
+        float cf_lane = 0.0f, cw_lane = 0.0f, cb_lane = 0.0f;
         device const float* af = out_form_anchors  + ulong(v) * ulong(Df);
         device const float* aw = out_world_anchors + ulong(v) * ulong(Dw);
         device const float* ab = out_bus_anchors   + ulong(v) * ulong(Db);
-        for (uint c = 0u; c < Df; ++c) cf += s_hf[c] * af[c];
-        for (uint c = 0u; c < Dw; ++c) cw += p_hw[c] * aw[c];
-        for (uint c = 0u; c < Db; ++c) cb += p_bs[c] * ab[c];
+        for (uint c = simd_lane; c < Df; c += 32u) cf_lane += s_hf[c] * af[c];
+        for (uint c = simd_lane; c < Dw; c += 32u) cw_lane += p_hw[c] * aw[c];
+        for (uint c = simd_lane; c < Db; c += 32u) cb_lane += p_bs[c] * ab[c];
+        float cf = simd_sum(msl_sanitize_f32(cf_lane));
+        float cw = simd_sum(msl_sanitize_f32(cw_lane));
+        float cb = simd_sum(msl_sanitize_f32(cb_lane));
 
-        float mix_sum = msl_sanitize_f32(
-            msl_sanitize_f32(mix_w0 * cf) +
-            msl_sanitize_f32(mix_w1 * cw) +
-            msl_sanitize_f32(mix_w2 * cb)
-        );
-        row_logits[v] = mix_sum;
+        if (simd_lane == 0u) {
+            float mix_sum = msl_sanitize_f32(
+                msl_sanitize_f32(mix_w0 * cf) +
+                msl_sanitize_f32(mix_w1 * cw) +
+                msl_sanitize_f32(mix_w2 * cb)
+            );
+            row_logits[v] = mix_sum;
 
-        if (v > 0u) {
-            float sup = scar_core_world_support_f32(cw, cb);
-            if (sup > local_max_sup) local_max_sup = sup;
+            if (v > 0u) {
+                float sup = scar_core_world_support_f32(cw, cb);
+                if (sup > local_max_sup) local_max_sup = sup;
+            }
         }
     }
     float zmax = msl_apply_cap_gain_and_zmax_dev(

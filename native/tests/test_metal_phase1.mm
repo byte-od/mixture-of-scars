@@ -3669,6 +3669,180 @@ int main(void) {
             }
         }
 
+        /* =====================================================================
+         * Gate 20: P3 Apple Metal 2D Output-Tiled GEMM (half4 0-ULP E8 LUT + rx0..rx7)
+         *          + Cayley s_cond_ab SRAM Tile + Parallel MoS (E=11) + Coalesced SCache/Head:
+         *          Tests non-128-mult D=192, r_tot=20 (>16), r_s=5 across:
+         *            (a) Autoregressive T=1 x 12 (N_max=1 <= 64, 2D o_tiles, use_s_yacc=1)
+         *            (b) Prefill T=48 (N_max=48 <= 64, 2D o_tiles, mixed use_s_yacc)
+         *            (c) Batch B=2, T=80 (N_max=160 > 64, indirect buffer path)
+         * ===================================================================== */
+        {
+            ScopedTempFile p3_f("scar_p3_g20", ".sfield.scar");
+            ScarEngineConfig cfg20;
+            scar_default_config(&cfg20, 192u);
+            cfg20.d_key           = 128u;
+            cfg20.num_cycles      = 2u;
+            cfg20.base_rank       = 12u;
+            cfg20.scar_rank       = 5u;
+            cfg20.num_mos_experts = 11u; /* non-multiple of 8 SIMD groups! */
+            cfg20.mos_top_k       = 2u;
+            cfg20.mos_rank        = 4u;  /* r_tot = 20 > 16 multi-tile Cayley */
+            cfg20.s1_g0_theta     = 0.15f;
+            if (scar_build_crystal_model_v9(p3_f.path, &cfg20,
+                                            reinterpret_cast<const uint8_t*>(seed_corpus), strlen(seed_corpus)) != 0) {
+                fprintf(stderr, "FAIL: Gate 20 build crystal failed!\n");
+                scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
+                unlink(sfield_path); unlink(uscar_path);
+                return 56;
+            }
+            ScarCpuEngine*   c20 = nullptr;
+            ScarMetalEngine* m20 = nullptr;
+            if (scar_cpu_engine_load_mmap(p3_f.path, nullptr, &c20) != 0 ||
+                scar_metal_engine_load_zero_copy(p3_f.path, nullptr, &m20) != 0 || !c20 || !m20) {
+                if (c20) scar_cpu_engine_free(c20);
+                if (m20) scar_metal_engine_free(m20);
+                fprintf(stderr, "FAIL: Gate 20 load failed!\n");
+                scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
+                unlink(sfield_path); unlink(uscar_path);
+                return 56;
+            }
+            /* (a) Autoregressive T=1 x 12 + (b) Prefill T=48 */
+            ScarBusStateO1 cst20 = {}, mst20 = {};
+            scar_cpu_bus_state_init(c20, 1u, &cst20);
+            scar_metal_bus_state_init(m20, 1u, &mst20);
+            const size_t sc20_b0 = mst20.total_allocated_bytes;
+            std::vector<uint8_t> seq20_a;
+            fill_nonsingular_seq(seq20_a, 1u, 60u, 2020ULL);
+            bool ok_t1 = true;
+            double min_cos_t1 = 1.0;
+            for (uint32_t s = 0u; s < 12u; ++s) {
+                std::vector<float> lc(256u), lm(256u), pc(256u), pm(256u);
+                uint8_t ac = 0u, am = 0u;
+                uint32_t npc = 0u, npm = 0u;
+                int rcc = scar_cpu_forward_sequence(c20, &cst20, &seq20_a[s], 1u, 1u, lc.data(), pc.data(), &ac, &npc);
+                int rcm = scar_metal_forward_sequence(m20, &mst20, &seq20_a[s], 1u, 1u, lm.data(), pm.data(), &am, &npm);
+                double cs = scar_test_cos_strict_f64(lc.data(), lm.data(), 256u);
+                if (cs < min_cos_t1) min_cos_t1 = cs;
+                if (rcc != 0 || rcm != 0 || npc != npm || ac != am || cs <= 0.99999) ok_t1 = false;
+            }
+            std::vector<float> lc48(48u * 256u), lm48(48u * 256u), pc48(48u * 256u), pm48(48u * 256u);
+            std::vector<uint8_t> ac48(48u), am48(48u);
+            uint32_t npc48 = 0u, npm48 = 0u;
+            int rcc48 = scar_cpu_forward_sequence(c20, &cst20, &seq20_a[12], 1u, 48u, lc48.data(), pc48.data(), ac48.data(), &npc48);
+            int rcm48 = scar_metal_forward_sequence(m20, &mst20, &seq20_a[12], 1u, 48u, lm48.data(), pm48.data(), am48.data(), &npm48);
+            double cos48 = cosine_similarity_ns_f32(lc48.data(), lm48.data(), 1u, 48u, 256u);
+            bool ok_t48 = (rcc48 == 0 && rcm48 == 0 && npc48 == npm48 && cos48 > 0.99999 && ac48 == am48 &&
+                           mst20.total_allocated_bytes == sc20_b0);
+            scar_cpu_bus_state_free(&cst20);
+            scar_metal_bus_state_free(&mst20);
+
+            /* (c) Large batch B=2, T=80 (N_max=160 > 64 -> indirect path) */
+            ScarBusStateO1 cst20b = {}, mst20b = {};
+            scar_cpu_bus_state_init(c20, 2u, &cst20b);
+            scar_metal_bus_state_init(m20, 2u, &mst20b);
+            std::vector<uint8_t> seq20_b;
+            fill_nonsingular_seq(seq20_b, 2u, 80u, 2021ULL);
+            std::vector<float> lcb(160u * 256u), lmb(160u * 256u), pcb(160u * 256u), pmb(160u * 256u);
+            std::vector<uint8_t> acb(160u), amb(160u);
+            uint32_t npcb = 0u, npmb = 0u;
+            int rccb = scar_cpu_forward_sequence(c20, &cst20b, seq20_b.data(), 2u, 80u, lcb.data(), pcb.data(), acb.data(), &npcb);
+            int rcmb = scar_metal_forward_sequence(m20, &mst20b, seq20_b.data(), 2u, 80u, lmb.data(), pmb.data(), amb.data(), &npmb);
+            double cosb = cosine_similarity_ns_f32(lcb.data(), lmb.data(), 2u, 80u, 256u);
+            bool ok_b160 = (rccb == 0 && rcmb == 0 && npcb == npmb && cosb > 0.99999 && acb == amb);
+            scar_cpu_bus_state_free(&cst20b);
+            scar_metal_bus_state_free(&mst20b);
+            scar_cpu_engine_free(c20);
+            scar_metal_engine_free(m20);
+
+            /* (d) Adversarial Gate G0 (d_tier_counts==0 under 2D direct o_tiles>1, N_max=16<=64)
+             *     + need_row_2e (+-FLT_MAX pole) under !use_s_yacc (B=2, T=80 -> indirect tile_o>256) */
+            bool ok_g0_ext = false;
+            {
+                ScopedTempFile p3_g0_f("scar_p3_g20_g0", ".sfield.scar");
+                ScarEngineConfig cg0 = cfg20;
+                cg0.s1_g0_theta = 2.0f; /* forces Gate G0 (0 S12/S2 pulses) under 2D direct o_tiles > 1 */
+                if (scar_build_crystal_model_v9(p3_g0_f.path, &cg0,
+                                                reinterpret_cast<const uint8_t*>(seed_corpus), strlen(seed_corpus)) == 0) {
+                    ScarCpuEngine* cg0_e = nullptr;
+                    ScarMetalEngine* mg0_e = nullptr;
+                    if (scar_cpu_engine_load_mmap(p3_g0_f.path, nullptr, &cg0_e) == 0 &&
+                        scar_metal_engine_load_zero_copy(p3_g0_f.path, nullptr, &mg0_e) == 0 && cg0_e && mg0_e) {
+                        ScarBusStateO1 cs_g0 = {}, ms_g0 = {};
+                        scar_cpu_bus_state_init(cg0_e, 1u, &cs_g0);
+                        scar_metal_bus_state_init(mg0_e, 1u, &ms_g0);
+                        std::vector<uint8_t> sq16(16u, (uint8_t)'A');
+                        std::vector<float> lc16(16u * 256u), lm16(16u * 256u), pc16(16u * 256u), pm16(16u * 256u);
+                        std::vector<uint8_t> ac16(16u), am16(16u);
+                        uint32_t npc16 = 0u, npm16 = 0u;
+                        int rcc16 = scar_cpu_forward_sequence(cg0_e, &cs_g0, sq16.data(), 1u, 16u, lc16.data(), pc16.data(), ac16.data(), &npc16);
+                        int rcm16 = scar_metal_forward_sequence(mg0_e, &ms_g0, sq16.data(), 1u, 16u, lm16.data(), pm16.data(), am16.data(), &npm16);
+                        double cos16 = cosine_similarity_ns_f32(lc16.data(), lm16.data(), 1u, 16u, 256u);
+                        bool g0_ok = (rcc16 == 0 && rcm16 == 0 && npc16 == npm16 && cos16 > 0.99999 && ac16 == am16);
+                        scar_cpu_bus_state_free(&cs_g0);
+                        scar_metal_bus_state_free(&ms_g0);
+                        scar_cpu_engine_free(cg0_e);
+                        scar_metal_engine_free(mg0_e);
+
+                        /* Build a fresh S2-forced crystal (s1_g0_theta=0, s2_surprise_theta=0), mutate byte world
+                         * pole 'A' to +-0.5*FLT_MAX, and run indirect B=2,T=80 (!use_s_yacc device fence + need_row_2e!) */
+                        bool ext_ok = false;
+                        ScopedTempFile p3_ex_f("scar_p3_g20_ex", ".sfield.scar");
+                        ScarEngineConfig cex = cfg20;
+                        cex.s1_g0_theta       = 0.0f;
+                        cex.s2_surprise_theta = 0.0f;
+                        ScarMmapView mv_ex;
+                        if (g0_ok &&
+                            scar_build_crystal_model_v9(p3_ex_f.path, &cex,
+                                                        reinterpret_cast<const uint8_t*>(seed_corpus), strlen(seed_corpus)) == 0 &&
+                            scar_mmap_open(p3_ex_f.path, 1, &mv_ex) == 0) {
+                            uint8_t* bex = static_cast<uint8_t*>(mv_ex.base_ptr);
+                            ScarFieldHeaderV9 hex;
+                            memcpy(&hex, bex, sizeof(hex));
+                            ScarTensorDescV9* dex = reinterpret_cast<ScarTensorDescV9*>(bex + hex.desc_offset);
+                            ScarTensorDescV9* dbw = scar_sfield_v9_find_mut_desc(dex, hex.num_descriptors, (uint16_t)SCAR_LID_BYTE_WORLD_POLES);
+                            if (dbw != nullptr) {
+                                float* pa = reinterpret_cast<float*>(bex + dbw->byte_offset) + (size_t)'A' * hex.d_world;
+                                for (uint32_t d = 0u; d < hex.d_world; ++d) pa[d] = ((d & 1u) == 0u) ? (0.5f * FLT_MAX) : (-0.5f * FLT_MAX);
+                                scar_test_reseal_v9_crcs(bex, mv_ex.byte_len);
+                            }
+                            scar_mmap_close(&mv_ex);
+
+                            ScarMetalEngine* mex = nullptr;
+                            if (scar_metal_engine_load_zero_copy(p3_ex_f.path, nullptr, &mex) == 0 && mex != nullptr) {
+                                ScarBusStateO1 msex = {};
+                                if (scar_metal_bus_state_init(mex, 2u, &msex) == 0) {
+                                    std::vector<uint8_t> sqex(160u, (uint8_t)'A');
+                                    std::vector<float> lex(160u * 256u), pex(160u * 256u);
+                                    std::vector<uint8_t> aex(160u);
+                                    uint32_t npex = 0u;
+                                    int rcex = scar_metal_forward_sequence(mex, &msex, sqex.data(), 2u, 80u, lex.data(), pex.data(), aex.data(), &npex);
+                                    ext_ok = (rcex == 0 && npex > 0u &&
+                                              scar_test_all_finite_f32(lex.data(), lex.size()) &&
+                                              scar_test_all_finite_f32(pex.data(), pex.size()));
+                                    scar_metal_bus_state_free(&msex);
+                                }
+                                scar_metal_engine_free(mex);
+                            }
+                        }
+                        ok_g0_ext = (g0_ok && ext_ok);
+                    } else {
+                        if (cg0_e) scar_cpu_engine_free(cg0_e);
+                        if (mg0_e) scar_metal_engine_free(mg0_e);
+                    }
+                }
+            }
+
+            printf("[Gate 20] P3 Metal 2D-Tiled Half4-E8 + Cayley-SRAM (D=192, E=11, r_tot=20, r_s=5): T1(ok=%d cos=%.7f) T48(ok=%d cos=%.7f) B2x80(ok=%d cos=%.7f) G0+2E(ok=%d)\n",
+                   ok_t1 ? 1 : 0, min_cos_t1, ok_t48 ? 1 : 0, cos48, ok_b160 ? 1 : 0, cosb, ok_g0_ext ? 1 : 0);
+            if (!(ok_t1 && ok_t48 && ok_b160 && ok_g0_ext)) {
+                fprintf(stderr, "FAIL: Gate 20 P3 Metal parity failed!\n");
+                scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
+                unlink(sfield_path); unlink(uscar_path);
+                return 56;
+            }
+        }
+
         scar_metal_engine_free(m_eng);
         scar_cpu_engine_free(c_eng);
         unlink(sfield_path);
