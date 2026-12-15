@@ -5756,9 +5756,13 @@ extern "C" int scar_titan_cuda_train_step_no_grad(
     size_t g_rot_fl   = mul_sz((size_t)max_P, (size_t)max_g_dim);
     uint32_t max_plastic_I = (eng->e8_accum.max_in_features >= 64u) ? eng->e8_accum.max_in_features : 64u;
     uint32_t uvv_tile_r = (max_plastic_I <= SCAR_UVV_EXT_WIDE_I_THRESH) ? SCAR_UVV_EXT_TILE_ROWS_MAX : SCAR_UVV_EXT_TILE_ROWS_WIDE_I;
-    size_t uvv_ext_fl = mul_sz(3ULL * (size_t)uvv_tile_r, (size_t)max_plastic_I)
-                      + (size_t)(uvv_tile_r >> 5) * 1024ULL
-                      + mul_sz(2ULL * (size_t)max_P, 32ULL);
+    size_t uvv_prepack_fl = scar_uvv_prepack_workspace_floats((size_t)max_P, (size_t)max_plastic_I, (size_t)uvv_tile_r);
+    if (uvv_prepack_fl == SIZE_MAX) return -1;
+    size_t uvv_ext_fl = ab.add_sz(
+        ab.add_sz(mul_sz(3ULL * (size_t)uvv_tile_r, (size_t)max_plastic_I),
+                  ab.add_sz((size_t)(uvv_tile_r >> 5) * 1024ULL, mul_sz(2ULL * (size_t)max_P, 32ULL))),
+        ab.add_sz(16ULL, uvv_prepack_fl)
+    );
     size_t o_f2_wrk   = push_bytes(mul_sz((size_t)B + (size_t)max_P + 4u, sizeof(int32_t)));
     size_t o_ref_invn = push_bytes(mul_sz((size_t)V, sizeof(double)));
     size_t o_mos_gq   = push_bytes(mul_sz(mos_gq_fl, sizeof(float)));

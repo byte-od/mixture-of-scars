@@ -370,7 +370,10 @@ SCAR_DEV void scar_dev_cholesky_qr2_tall(
  * ============================================================================ */
 
 #define SCAR_WY_FWD_S_TILE_SHIFT 4u
-#define SCAR_WY_FWD_S_TILE_ROWS  (1u << SCAR_WY_FWD_S_TILE_SHIFT) /* 16 rows/CTA for fwd gridDim.z */
+#define SCAR_WY_FWD_S_TILE_ROWS  (1u << SCAR_WY_FWD_S_TILE_SHIFT) /* 16 rows/CTA floor for fwd gridDim.z */
+#define SCAR_WY_FWD_S_TILE_MID   32u                              /* 32 rows/CTA intermediate adaptive fwd tile */
+#define SCAR_WY_FWD_S_TILE_MAX   64u                              /* 64 rows/CTA wide adaptive fwd tile (4x less L^-1) */
+#define SCAR_WY_FWD_TARGET_CTAS  216ULL                           /* Target >= 2 CTAs/SM on A100 for adaptive fwd tile */
 #define SCAR_WY_BWD_S_TILE_SHIFT 6u
 #define SCAR_WY_BWD_S_TILE_ROWS  (1u << SCAR_WY_BWD_S_TILE_SHIFT) /* 64 rows/CTA for bwd gridDim.z */
 
@@ -1015,6 +1018,23 @@ SCAR_DEV void scar_dev_wy_process_chunk_rows_tiled16(
     }
 }
 
+/* Single-source adaptive s_tile_rows selector for WY forward (minimizes redundant L^{-1}/KQ recomputation
+ * while saturating >= SCAR_WY_FWD_TARGET_CTAS across A100/H100 SMs; falls back to SCAR_WY_FWD_S_TILE_ROWS for small B*G). */
+static inline uint32_t scar_wy_fwd_choose_s_tile_rows(uint32_t B, uint32_t G, uint32_t d_sub, uint32_t d_key) {
+    if (d_key <= 64u || d_sub <= SCAR_WY_FWD_S_TILE_ROWS) return d_sub;
+    const uint64_t bg = (uint64_t)B * (uint64_t)G;
+    if (bg >= SCAR_WY_FWD_TARGET_CTAS && d_sub <= SCAR_WY_FWD_S_TILE_MAX) return d_sub;
+    const uint32_t cands[3] = { SCAR_WY_FWD_S_TILE_MAX, SCAR_WY_FWD_S_TILE_MID, SCAR_WY_FWD_S_TILE_ROWS };
+    for (int i = 0; i < 3; ++i) {
+        uint32_t t = cands[i];
+        if (t < d_sub) {
+            uint64_t tiles = ((uint64_t)d_sub + (uint64_t)t - 1ULL) / (uint64_t)t;
+            if (tiles <= (uint64_t)UINT16_MAX && bg * tiles >= SCAR_WY_FWD_TARGET_CTAS) return t;
+        }
+    }
+    return SCAR_WY_FWD_S_TILE_ROWS;
+}
+
 __global__ void scar_wy_fwd_scan_kernel(
     const float* __restrict__ d_q,              /* [total_P, d_key] */
     const float* __restrict__ d_k,              /* [total_P, d_key] */
@@ -1029,7 +1049,8 @@ __global__ void scar_wy_fwd_scan_kernel(
     uint32_t d_sub,
     uint32_t d_key,
     uint32_t wy_chunk_size,
-    int enable_gamma_decay
+    int enable_gamma_decay,
+    uint32_t s_tile_rows = SCAR_WY_FWD_S_TILE_ROWS
 ) {
     uint32_t b = blockIdx.x;
     uint32_t g = blockIdx.y;
@@ -1064,9 +1085,10 @@ __global__ void scar_wy_fwd_scan_kernel(
         } t16;
     } s_work;
 
-    /* Row range owned by this CTA (parallelized across blockIdx.z when d_key > 64 & d_sub > SCAR_WY_FWD_S_TILE_ROWS!) */
-    uint32_t s_beg = (gridDim.z > 1u) ? (blockIdx.z * SCAR_WY_FWD_S_TILE_ROWS) : 0u;
-    uint32_t s_end = (gridDim.z > 1u) ? ((s_beg + SCAR_WY_FWD_S_TILE_ROWS < d_sub) ? (s_beg + SCAR_WY_FWD_S_TILE_ROWS) : d_sub) : d_sub;
+    /* Row range owned by this CTA (parallelized across blockIdx.z when d_key > 64 & d_sub > s_tile_rows!) */
+    uint32_t eff_s_tile = (s_tile_rows > 0u) ? s_tile_rows : SCAR_WY_FWD_S_TILE_ROWS;
+    uint32_t s_beg = (gridDim.z > 1u) ? (blockIdx.z * eff_s_tile) : 0u;
+    uint32_t s_end = (gridDim.z > 1u) ? ((s_beg + eff_s_tile < d_sub) ? (s_beg + eff_s_tile) : d_sub) : d_sub;
     if (s_beg >= d_sub) return;
 
     int step_chunk = (int)scar_wy_clamp_chunk_size(wy_chunk_size);
@@ -1119,16 +1141,17 @@ int cuda_wy_fwd_scan(
     if (B == 0u || G == 0u || d_sub == 0u || d_key == 0u) return 0;
     if (B > (uint32_t)INT32_MAX || G > 65535u) return -2;
 
+    uint32_t s_tile_rows = scar_wy_fwd_choose_s_tile_rows(B, G, d_sub, d_key);
     uint32_t gz = 1u;
-    if (d_key > 64u && d_sub > SCAR_WY_FWD_S_TILE_ROWS) {
-        uint32_t s_tiles = ((d_sub - 1u) >> SCAR_WY_FWD_S_TILE_SHIFT) + 1u;
+    if (d_key > 64u && s_tile_rows > 0u && d_sub > s_tile_rows) {
+        uint32_t s_tiles = (d_sub - 1u) / s_tile_rows + 1u;
         if (s_tiles <= 65535u) gz = s_tiles;
     }
     dim3 grid(B, G, gz);
     scar_wy_fwd_scan_kernel<<<grid, 128, 0, stream>>>(
         d_q, d_k, d_v, d_beta, d_pulse_offsets,
         d_w_fast_inout, d_wy_out,
-        B, L_dense, G, d_sub, d_key, wy_chunk_size, enable_gamma_decay
+        B, L_dense, G, d_sub, d_key, wy_chunk_size, enable_gamma_decay, s_tile_rows
     );
     SCAR_CUDA_CHECK(cudaGetLastError());
     return 0;
@@ -1761,9 +1784,12 @@ __global__ void __launch_bounds__(128, 2) scar_wy_bwd_scan_kernel(
     float* g_ckpts = bg_base + (size_t)rsv_slots * mat_sz;
     int avail_ckpt = (slots_per_bg > rsv_slots) ? (int)(slots_per_bg - rsv_slots) : 1;
 
-    /* 2-Level sqrt(N_chunks) partition: half of avail_ckpt for macro checkpoints, half for intra-segment! */
-    int k_macro = (avail_ckpt >= 4) ? (avail_ckpt / 2) : 1;
-    int seg_len = (n_chunks + k_macro - 1) / k_macro;
+    /* 2-Level sqrt(N_chunks) partition in strictly O(1) slots:
+     * When n_chunks <= avail_ckpt (e.g. T <= 512 with 12 slots -> 8 ckpts), cache every chunk directly in Level 1
+     * (seg_len = 1 -> ZERO Level-2 forward replay and ZERO global g_w_c0 copy!). */
+    const bool direct_ckpt = (n_chunks <= avail_ckpt);
+    int k_macro = direct_ckpt ? n_chunks : ((avail_ckpt >= 4) ? (avail_ckpt / 2) : 1);
+    int seg_len = direct_ckpt ? 1 : ((n_chunks + k_macro - 1) / k_macro);
     if (seg_len < 1) seg_len = 1;
     int n_macro = (n_chunks + seg_len - 1) / seg_len;
     int k_local = avail_ckpt - n_macro;
@@ -1855,8 +1881,8 @@ __global__ void __launch_bounds__(128, 2) scar_wy_bwd_scan_kernel(
         if (c_end > n_chunks) c_end = n_chunks;
         int seg_cnt = c_end - c_start;
 
-        /* If k_local >= seg_cnt, cache every chunk's W_c0 inside this macro-segment in 1 pass! */
-        bool cached_local = (k_local >= seg_cnt);
+        /* If seg_cnt > 1 and k_local >= seg_cnt, cache every chunk's W_c0 inside this macro-segment in 1 pass! */
+        bool cached_local = (seg_cnt > 1) && (k_local >= seg_cnt);
         if (cached_local) {
             const float* src_m = g_ckpts + (size_t)m_seg * mat_sz;
             for (size_t idx = sub_off + (size_t)tid; idx < sub_end; idx += 128ULL) {
@@ -1886,12 +1912,11 @@ __global__ void __launch_bounds__(128, 2) scar_wy_bwd_scan_kernel(
         /* Reverse chunks inside segment: c_idx = c_end - 1 .. c_start */
         #pragma unroll 1
         for (int c_idx = c_end - 1; c_idx >= c_start; --c_idx) {
-            if (cached_local) {
-                const float* src_loc = g_ckpts + (size_t)(n_macro + (c_idx - c_start)) * mat_sz;
-                for (size_t idx = sub_off + (size_t)tid; idx < sub_end; idx += 128ULL) {
-                    g_w_c0[idx] = src_loc[idx];
-                }
-                __syncthreads();
+            const float* w_c0_ptr = g_w_c0;
+            if (seg_cnt == 1) {
+                w_c0_ptr = g_ckpts + (size_t)m_seg * mat_sz;
+            } else if (cached_local) {
+                w_c0_ptr = g_ckpts + (size_t)(n_macro + (c_idx - c_start)) * mat_sz;
             } else {
                 const float* src_m = g_ckpts + (size_t)m_seg * mat_sz;
                 for (size_t idx = sub_off + (size_t)tid; idx < sub_end; idx += 128ULL) {
@@ -1928,7 +1953,7 @@ __global__ void __launch_bounds__(128, 2) scar_wy_bwd_scan_kernel(
                 );
                 scar_dev_wy_chunk_bwd_exact_tiled16(
                     d_q, d_k, d_v, d_grad_wy_out,
-                    g_w_c0, g_dw, g_u_ext + sub_off, g_w_cur + sub_off,
+                    w_c0_ptr, g_dw, g_u_ext + sub_off, g_w_cur + sub_off,
                     d_dq_out, d_dk_out, d_dv_out, d_dbeta_out,
                     s_Lkq, s_bet, s_cprod, s_dec_end,
                     s_u.cb.dmat, s_u.cb.tile, s_u.cb.w16, s_u.cb.m16,
@@ -1948,7 +1973,7 @@ __global__ void __launch_bounds__(128, 2) scar_wy_bwd_scan_kernel(
                 for (int r = 0; r < 16; ++r) {
                     uint32_t s = (uint32_t)(warp * 16 + r);
                     if (s >= d_sub) break;
-                    const float* w0_row = g_w_c0 + (size_t)s * (size_t)d_key;
+                    const float* w0_row = w_c0_ptr + (size_t)s * (size_t)d_key;
                     uint32_t ch = scar_wy_bus_channel(db, G, d_sub, g, s);
                     float w0 = (d0 < d_key) ? scar_dev_sanitize(w0_row[d0]) : 0.0f;
                     float w1 = (d1 < d_key) ? scar_dev_sanitize(w0_row[d1]) : 0.0f;
@@ -2061,7 +2086,7 @@ __global__ void __launch_bounds__(128, 2) scar_wy_bwd_scan_kernel(
             } else {
                 /* Rare fallback only when d_sub > 64 && (d_key < C_max || slots_per_bg < 8) */
                 for (size_t idx = (size_t)tid; idx < mat_sz; idx += 128ULL) {
-                    g_w_cur[idx] = g_w_c0[idx];
+                    g_w_cur[idx] = w_c0_ptr[idx];
                 }
                 __syncthreads();
 
@@ -2126,7 +2151,7 @@ __global__ void __launch_bounds__(128, 2) scar_wy_bwd_scan_kernel(
                     double udp_part   = 0.0;
 
                     auto recompute_uc_row = [&](uint32_t s_row, uint32_t ch_row) -> float {
-                        const float* w0_row = g_w_c0 + (size_t)s_row * (size_t)d_key;
+                        const float* w0_row = w_c0_ptr + (size_t)s_row * (size_t)d_key;
                         for (int cc = 0; cc <= c; ++cc) {
                             const float* k_cc = d_k + (size_t)(pc + cc) * (size_t)d_key;
                             double w0k_d = 0.0;
