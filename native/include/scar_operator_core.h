@@ -321,7 +321,7 @@ SCAR_HD uint64_t scar_op_tb_bytes(uint32_t rows, uint32_t rank_scar) {
     return (uint64_t)rows * (uint64_t)scar_ternary_row_bytes(rank_scar);
 }
 
-/* Per-row float stride for cuda_e8_ternary_gemm_fwd xa_scratch: reserves +2 trailing slots for (d_row_exp, d_row_zero) */
+/* Per-row float stride for cuda_e8_ternary_gemm_fwd xa_scratch: reserves +2 trailing slots for (d_row_exp, d_row_flags + d_any_ext) */
 SCAR_HD uint32_t scar_op_xa_scratch_per_row_floats(uint32_t r_tot) {
     uint32_t need = r_tot + 2u;
     return (need < 4u) ? 4u : need;

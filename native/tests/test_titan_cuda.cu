@@ -9010,6 +9010,251 @@ static void run_gate11_m7_cuda_regression(void) {
                             cudaFree(dcd9); cudaFree(dvor4); cudaFree(dvor8);
                         }
 
+                        /* M5.11 regression: 1x octad-prepacked E8 fwd + zero-spill bwd_dxrot_fast:
+                         *   (a) Mixed 64-row tile (PREPACKED + EXT 1e30/1e-20 + 1e-42 subnormal + 1e35 + ZERO) +
+                         *       pure PREPACKED tile 1 + inactive tail (d_N_active=67 < N=70) + r_s=4, r_fast=2 +
+                         *       NaN-poisoned outputs & scratches + vacuum-0x00 1e-20 preservation + exact adjoint!
+                         *   (b) N=1 (d_any_ext == nullptr) exact-sized xa/dyb scratch (both PREPACKED and EXT)! */
+                        {
+                            const int N11 = 70, N11_act = 67, O11 = 196, I11 = 192, rs11 = 4, rf11 = 2;
+                            std::vector<float> hx11((size_t)N11 * I11), hdy11((size_t)N11 * O11);
+                            for (size_t i = 0; i < hx11.size(); ++i)  hx11[i]  = det_harmonic_val(0x5B01ULL, i, 0.5f);
+                            for (size_t i = 0; i < hdy11.size(); ++i) hdy11[i] = det_harmonic_val(0x5B02ULL, i, 0.5f);
+                            std::vector<uint8_t> hcd11(scar_op_e8_bytes((uint32_t)O11, (uint32_t)I11));
+                            for (size_t i = 0; i < hcd11.size(); ++i) hcd11[i] = (uint8_t)(1u + ((i * 37u + 13u) % 240u));
+                            /* Set block 0 (cols 0..63) of output row 0 to vacuum 0x00 to test 1e-20 preservation */
+                            for (int b8 = 0; b8 < 8; ++b8) hcd11[b8] = 0u;
+                            std::vector<uint8_t> hta11(scar_op_ta_bytes((uint32_t)rs11, (uint32_t)I11));
+                            std::vector<uint8_t> htb11(scar_op_tb_bytes((uint32_t)O11, (uint32_t)rs11));
+                            for (size_t i = 0; i < hta11.size(); ++i) hta11[i] = (uint8_t)((i * 59u + 7u) & 0xFFu);
+                            for (size_t i = 0; i < htb11.size(); ++i) htb11[i] = (uint8_t)((i * 83u + 11u) & 0xFFu);
+                            std::vector<__half> hbp11((size_t)O11 * rf11), hap11((size_t)rf11 * I11);
+                            for (size_t i = 0; i < hbp11.size(); ++i) hbp11[i] = __float2half_rn(det_harmonic_val(0x5B03ULL, i, 0.25f));
+                            for (size_t i = 0; i < hap11.size(); ++i) hap11[i] = __float2half_rn(det_harmonic_val(0x5B04ULL, i, 0.25f));
+                            std::vector<float> hny11((size_t)N11 * O11, (float)NAN);
+                            std::vector<float> hnx11((size_t)N11 * I11, (float)NAN);
+                            const size_t xa11_fl = (size_t)N11 * (size_t)scar_op_xa_scratch_per_row_floats((uint32_t)(rs11 + rf11));
+                            std::vector<float> hnxa11(xa11_fl, (float)NAN);
+                            uint32_t h_nact11 = (uint32_t)N11_act;
+
+                            float *dx11 = nullptr, *ddy11 = nullptr, *dy11 = nullptr, *ddx11 = nullptr;
+                            float *drot11 = nullptr, *dxa11 = nullptr;
+                            uint8_t *dcd11 = nullptr, *dta11 = nullptr, *dtb11 = nullptr;
+                            __half *dbp11 = nullptr, *dap11 = nullptr;
+                            uint32_t* dnact11 = nullptr;
+                            cudaMalloc(&dx11,    hx11.size() * 4u);  cudaMalloc(&ddy11,  hdy11.size() * 4u);
+                            cudaMalloc(&dy11,    hdy11.size() * 4u); cudaMalloc(&ddx11,  hx11.size() * 4u);
+                            cudaMalloc(&drot11,  hx11.size() * 4u);  cudaMalloc(&dxa11,  xa11_fl * 4u);
+                            cudaMalloc(&dcd11,   hcd11.size());      cudaMalloc(&dta11,  hta11.size());
+                            cudaMalloc(&dtb11,   htb11.size());      cudaMalloc(&dbp11,  hbp11.size() * sizeof(__half));
+                            cudaMalloc(&dap11,   hap11.size() * sizeof(__half));
+                            cudaMalloc(&dnact11, sizeof(uint32_t));
+                            cudaMemcpy(dcd11,   hcd11.data(), hcd11.size(), cudaMemcpyHostToDevice);
+                            cudaMemcpy(dta11,   hta11.data(), hta11.size(), cudaMemcpyHostToDevice);
+                            cudaMemcpy(dtb11,   htb11.data(), htb11.size(), cudaMemcpyHostToDevice);
+                            cudaMemcpy(dbp11,   hbp11.data(), hbp11.size() * sizeof(__half), cudaMemcpyHostToDevice);
+                            cudaMemcpy(dap11,   hap11.data(), hap11.size() * sizeof(__half), cudaMemcpyHostToDevice);
+                            cudaMemcpy(dnact11, &h_nact11,    sizeof(uint32_t), cudaMemcpyHostToDevice);
+
+                            /* Pass 1: Pure PREPACKED + ternary + fast-scar adjoint check with ragged d_N_active=67 < N=70 */
+                            cudaMemcpy(dx11,   hx11.data(),   hx11.size() * 4u,   cudaMemcpyHostToDevice);
+                            cudaMemcpy(ddy11,  hdy11.data(),  hdy11.size() * 4u,  cudaMemcpyHostToDevice);
+                            cudaMemcpy(dy11,   hny11.data(),  hny11.size() * 4u,  cudaMemcpyHostToDevice);
+                            cudaMemcpy(ddx11,  hnx11.data(),  hnx11.size() * 4u,  cudaMemcpyHostToDevice);
+                            cudaMemcpy(drot11, hnx11.data(),  hnx11.size() * 4u,  cudaMemcpyHostToDevice);
+                            cudaMemcpy(dxa11,  hnxa11.data(), xa11_fl * 4u,       cudaMemcpyHostToDevice);
+                            int rcf11a = cuda_e8_fwht64_vernier_ternary_gemm_fwd(
+                                dx11, dcd11, nullptr, 0u, dta11, dtb11, dbp11, dap11,
+                                nullptr, nullptr, 1.0f, 0.35f, dy11, drot11, dxa11,
+                                N11, O11, I11, rs11, rf11, 0, dnact11
+                            );
+                            cudaMemcpy(drot11, hnx11.data(),  hnx11.size() * 4u,  cudaMemcpyHostToDevice);
+                            cudaMemcpy(dxa11,  hnxa11.data(), xa11_fl * 4u,       cudaMemcpyHostToDevice);
+                            int rcb11a = cuda_e8_fwht64_vernier_ternary_gemm_bwd_x(
+                                ddy11, dcd11, nullptr, 0u, dta11, dtb11, dbp11, dap11,
+                                nullptr, nullptr, 1.0f, 0.35f, ddx11, drot11, dxa11,
+                                N11, O11, I11, rs11, rf11, 0, dnact11
+                            );
+                            std::vector<float> hy11(hdy11.size()), hdx11(hx11.size());
+                            cudaMemcpy(hy11.data(),  dy11,  hy11.size() * 4u,  cudaMemcpyDeviceToHost);
+                            cudaMemcpy(hdx11.data(), ddx11, hdx11.size() * 4u, cudaMemcpyDeviceToHost);
+                            double lhs11 = dot_f64(hy11.data(),  hdy11.data(), (size_t)N11_act * O11);
+                            double rhs11 = dot_f64(hdx11.data(), hx11.data(),  (size_t)N11_act * I11);
+                            double rel11 = fabs(lhs11 - rhs11) / fmax(1e-12, fabs(lhs11));
+                            bool tail11_zero = true;
+                            for (size_t idx = (size_t)N11_act * O11; idx < hy11.size(); ++idx) {
+                                if (hy11[idx] != 0.0f) tail11_zero = false;
+                            }
+                            for (size_t idx = (size_t)N11_act * I11; idx < hdx11.size(); ++idx) {
+                                if (hdx11[idx] != 0.0f) tail11_zero = false;
+                            }
+                            if (rcf11a != 0 || rcb11a != 0 || !all_finite_f32(hy11) || !all_finite_f32(hdx11) ||
+                                !tail11_zero || fabs(lhs11) <= 1e-6 || rel11 > 1e-4) {
+                                uvv_m57_ok = false;
+                            }
+
+                            /* Pass 2: Mixed tile 0 (normal + EXT 1e30/1e-20 + 1e-42 + 1e35 + ZERO) + pure PREPACKED tile 1 */
+                            for (int i = 0; i < I11; ++i) {
+                                hx11[(size_t)1 * I11 + i] = (i < 64) ? 1.0e30f : ((i < 128) ? 1.0e-20f : 0.0f);
+                                hx11[(size_t)2 * I11 + i] = det_harmonic_val(0x5B05ULL, (size_t)i, 1.0e-42f);
+                                hx11[(size_t)3 * I11 + i] = det_harmonic_val(0x5B06ULL, (size_t)i, 1.0e35f);
+                                hx11[(size_t)4 * I11 + i] = 0.0f;
+                            }
+                            for (int o = 0; o < O11; ++o) {
+                                hdy11[(size_t)1 * O11 + o] = (o < 32) ? 1.0e28f : ((o < 64) ? 1.0e-20f : 0.0f);
+                                hdy11[(size_t)2 * O11 + o] = det_harmonic_val(0x5B07ULL, (size_t)o, 1.0e-42f);
+                                hdy11[(size_t)4 * O11 + o] = 0.0f;
+                            }
+                            cudaMemcpy(dx11,   hx11.data(),   hx11.size() * 4u,   cudaMemcpyHostToDevice);
+                            cudaMemcpy(ddy11,  hdy11.data(),  hdy11.size() * 4u,  cudaMemcpyHostToDevice);
+                            cudaMemcpy(dy11,   hny11.data(),  hny11.size() * 4u,  cudaMemcpyHostToDevice);
+                            cudaMemcpy(ddx11,  hnx11.data(),  hnx11.size() * 4u,  cudaMemcpyHostToDevice);
+                            cudaMemcpy(drot11, hnx11.data(),  hnx11.size() * 4u,  cudaMemcpyHostToDevice);
+                            cudaMemcpy(dxa11,  hnxa11.data(), xa11_fl * 4u,       cudaMemcpyHostToDevice);
+                            int rcf11b = cuda_e8_fwht64_vernier_ternary_gemm_fwd(
+                                dx11, dcd11, nullptr, 0u, nullptr, nullptr, nullptr, nullptr,
+                                nullptr, nullptr, 1.0f, 0.0f, dy11, drot11, dxa11,
+                                N11, O11, I11, 0, 0, 0, dnact11
+                            );
+                            cudaMemcpy(drot11, hnx11.data(),  hnx11.size() * 4u,  cudaMemcpyHostToDevice);
+                            cudaMemcpy(dxa11,  hnxa11.data(), xa11_fl * 4u,       cudaMemcpyHostToDevice);
+                            int rcb11b = cuda_e8_fwht64_vernier_ternary_gemm_bwd_x(
+                                ddy11, dcd11, nullptr, 0u, nullptr, nullptr, nullptr, nullptr,
+                                nullptr, nullptr, 1.0f, 0.0f, ddx11, drot11, dxa11,
+                                N11, O11, I11, 0, 0, 0, dnact11
+                            );
+                            cudaMemcpy(hy11.data(),  dy11,  hy11.size() * 4u,  cudaMemcpyDeviceToHost);
+                            cudaMemcpy(hdx11.data(), ddx11, hdx11.size() * 4u, cudaMemcpyDeviceToHost);
+                            bool row4_zero = true;
+                            for (int o = 0; o < O11; ++o) if (hy11[(size_t)4 * O11 + o] != 0.0f) row4_zero = false;
+                            for (int i = 0; i < I11; ++i) if (hdx11[(size_t)4 * I11 + i] != 0.0f) row4_zero = false;
+                            bool tail11b_zero = true;
+                            for (size_t idx = (size_t)N11_act * O11; idx < hy11.size(); ++idx) {
+                                if (hy11[idx] != 0.0f) tail11b_zero = false;
+                            }
+                            for (size_t idx = (size_t)N11_act * I11; idx < hdx11.size(); ++idx) {
+                                if (hdx11[idx] != 0.0f) tail11b_zero = false;
+                            }
+                            /* Row 1 col 0 has vacuum 0x00 on block 0 (1e30) -> output MUST preserve 1e-20 block 1 signal! */
+                            bool mixed_1e20_ok = (fabsf(hy11[(size_t)1 * O11 + 0]) > 1.0e-24f && fabsf(hy11[(size_t)1 * O11 + 0]) < 1.0e-15f);
+                            double sub_nrm = 0.0, huge_nrm = 0.0, sub_nrm_dx = 0.0;
+                            for (int o = 0; o < O11; ++o) {
+                                sub_nrm  += fabs((double)hy11[(size_t)2 * O11 + o]);
+                                huge_nrm += fabs((double)hy11[(size_t)3 * O11 + o]);
+                            }
+                            for (int i = 0; i < I11; ++i) {
+                                sub_nrm_dx += fabs((double)hdx11[(size_t)2 * I11 + i]);
+                            }
+                            /* Separate exact adjoint checks on mixed-tile PREPACKED rows [5..63] AND pure PREPACKED tile 1 [64..66] */
+                            double l_mix = dot_f64(&hy11[(size_t)5 * O11],  &hdy11[(size_t)5 * O11],  (size_t)(64 - 5) * O11);
+                            double r_mix = dot_f64(&hdx11[(size_t)5 * I11], &hx11[(size_t)5 * I11],   (size_t)(64 - 5) * I11);
+                            double e_mix = fabs(l_mix - r_mix) / fmax(1e-12, fabs(l_mix));
+                            double l_t1  = dot_f64(&hy11[(size_t)64 * O11],  &hdy11[(size_t)64 * O11], (size_t)(N11_act - 64) * O11);
+                            double r_t1  = dot_f64(&hdx11[(size_t)64 * I11], &hx11[(size_t)64 * I11],  (size_t)(N11_act - 64) * I11);
+                            double e_t1  = fabs(l_t1 - r_t1) / fmax(1e-12, fabs(l_t1));
+                            if (rcf11b != 0 || rcb11b != 0 || !all_finite_f32(hy11) || !all_finite_f32(hdx11) ||
+                                !row4_zero || !tail11b_zero || !mixed_1e20_ok ||
+                                !(sub_nrm > 0.0) || !(sub_nrm_dx > 0.0) || !(huge_nrm > 1.0e34) ||
+                                fabs(l_mix) <= 1e-6 || e_mix > 1e-4 || fabs(l_t1) <= 1e-6 || e_t1 > 1e-4) {
+                                uvv_m57_ok = false;
+                            }
+
+                            /* Pass 3: N=1 boundary (d_any_ext == nullptr) with exact-sized NaN-poisoned xa/dyb scratch (PREPACKED & EXT) */
+                            const size_t xa1_fl = (size_t)scar_op_xa_scratch_per_row_floats((uint32_t)(rs11 + rf11));
+                            float* dxa1 = nullptr;
+                            cudaMalloc(&dxa1, xa1_fl * 4u);
+                            for (int mode1 = 0; mode1 < 2; ++mode1) {
+                                std::vector<float> hx1(I11), hdy1(O11);
+                                for (int i = 0; i < I11; ++i) {
+                                    hx1[i] = (mode1 == 0)
+                                        ? det_harmonic_val(0x5B10ULL, (size_t)i, 0.4f)
+                                        : ((i < 64) ? 1.0e28f : ((i < 128) ? 1.0e-20f : 0.0f));
+                                }
+                                for (int o = 0; o < O11; ++o) {
+                                    hdy1[o] = (mode1 == 0)
+                                        ? det_harmonic_val(0x5B11ULL, (size_t)o, 0.4f)
+                                        : ((o < 32) ? 1.0e28f : ((o < 64) ? 1.0e-20f : 0.0f));
+                                }
+                                cudaMemcpy(dx11,   hx1.data(),    (size_t)I11 * 4u, cudaMemcpyHostToDevice);
+                                cudaMemcpy(ddy11,  hdy1.data(),   (size_t)O11 * 4u, cudaMemcpyHostToDevice);
+                                cudaMemcpy(dy11,   hny11.data(),  (size_t)O11 * 4u, cudaMemcpyHostToDevice);
+                                cudaMemcpy(ddx11,  hnx11.data(),  (size_t)I11 * 4u, cudaMemcpyHostToDevice);
+                                cudaMemcpy(drot11, hnx11.data(),  (size_t)I11 * 4u, cudaMemcpyHostToDevice);
+                                cudaMemcpy(dxa1,   hnxa11.data(), xa1_fl * 4u,      cudaMemcpyHostToDevice);
+                                int rcf1 = cuda_e8_fwht64_vernier_ternary_gemm_fwd(
+                                    dx11, dcd11, nullptr, 0u, dta11, dtb11, dbp11, dap11,
+                                    nullptr, nullptr, 1.0f, 0.25f, dy11, drot11, dxa1,
+                                    1, O11, I11, rs11, rf11, 0, nullptr
+                                );
+                                cudaMemcpy(drot11, hnx11.data(),  (size_t)I11 * 4u, cudaMemcpyHostToDevice);
+                                cudaMemcpy(dxa1,   hnxa11.data(), xa1_fl * 4u,      cudaMemcpyHostToDevice);
+                                int rcb1 = cuda_e8_fwht64_vernier_ternary_gemm_bwd_x(
+                                    ddy11, dcd11, nullptr, 0u, dta11, dtb11, dbp11, dap11,
+                                    nullptr, nullptr, 1.0f, 0.25f, ddx11, drot11, dxa1,
+                                    1, O11, I11, rs11, rf11, 0, nullptr
+                                );
+                                std::vector<float> hy1(O11), hdx1(I11);
+                                cudaMemcpy(hy1.data(),  dy11,  (size_t)O11 * 4u, cudaMemcpyDeviceToHost);
+                                cudaMemcpy(hdx1.data(), ddx11, (size_t)I11 * 4u, cudaMemcpyDeviceToHost);
+                                if (rcf1 != 0 || rcb1 != 0 || !all_finite_f32(hy1) || !all_finite_f32(hdx1)) {
+                                    uvv_m57_ok = false;
+                                }
+                                if (mode1 == 0) {
+                                    double l1 = dot_f64(hy1.data(),  hdy1.data(), (size_t)O11);
+                                    double r1 = dot_f64(hdx1.data(), hx1.data(),  (size_t)I11);
+                                    double e1 = fabs(l1 - r1) / fmax(1e-12, fabs(l1));
+                                    if (fabs(l1) <= 1e-6 || e1 > 1e-4) uvv_m57_ok = false;
+                                }
+                            }
+                            cudaFree(dxa1);
+
+                            /* Pass 4 (Adv-BUG-1 regression): Post-FWHT-64 32-slice exact cancellation (2^-37) + vacuum 0x00
+                             * MUST downgrade from prepack to exact raw float32 fallback instead of flushing to 0.0f! */
+                            {
+                                float lut_c[256][8];
+                                scar_build_canonical_e8_lut256(lut_c);
+                                uint8_t c_act = 1u;
+                                double sum8 = 0.0;
+                                for (int c = 1; c < 256; ++c) {
+                                    double s = 0.0;
+                                    for (int j = 0; j < 8; ++j) s += (double)lut_c[c][j];
+                                    if (fabs(s) > 1.0) { c_act = (uint8_t)c; sum8 = s; break; }
+                                }
+                                std::vector<float> hxc(128, 0.0f), hsgc(128, 1.0f);
+                                hxc[0]  = 1.0f;
+                                hxc[64] = ldexpf(1.0f + ldexpf(1.0f, -23), -11); /* 2^-11 * (1 + 2^-23) */
+                                hxc[96] = -ldexpf(1.0f, -11);                    /* -2^-11 -> y_rot[64..95] == 2^-37! */
+                                std::vector<uint8_t> hcdc(scar_op_e8_bytes(1u, 128u), 0u);
+                                for (int b8 = 8; b8 < 12; ++b8) hcdc[b8] = c_act; /* active ONLY on K-slice cols 64..95 */
+                                float *dxc = nullptr, *dsgc = nullptr, *dyc = nullptr;
+                                uint8_t* dcdc = nullptr;
+                                cudaMalloc(&dxc, 128u * 4u); cudaMalloc(&dsgc, 128u * 4u);
+                                cudaMalloc(&dyc, 4u);        cudaMalloc(&dcdc, hcdc.size());
+                                cudaMemcpy(dxc,  hxc.data(),  128u * 4u,   cudaMemcpyHostToDevice);
+                                cudaMemcpy(dsgc, hsgc.data(), 128u * 4u,   cudaMemcpyHostToDevice);
+                                cudaMemcpy(dcdc, hcdc.data(), hcdc.size(), cudaMemcpyHostToDevice);
+                                cudaMemcpy(dyc,  hny11.data(), 4u,         cudaMemcpyHostToDevice);
+                                cudaMemcpy(drot11, hnx11.data(), 128u * 4u, cudaMemcpyHostToDevice);
+                                cudaMemcpy(dxa11,  hnxa11.data(), 4u * 4u,  cudaMemcpyHostToDevice);
+                                int rcc = cuda_e8_fwht64_vernier_ternary_gemm_fwd(
+                                    dxc, dcdc, nullptr, 0u, nullptr, nullptr, nullptr, nullptr,
+                                    dsgc, nullptr, 1.0f, 0.0f, dyc, drot11, dxa11, 1, 1, 128, 0, 0, 0, nullptr
+                                );
+                                float hyc = 0.0f;
+                                cudaMemcpy(&hyc, dyc, 4u, cudaMemcpyDeviceToHost);
+                                double y_ref = (4.0 * sum8 * ldexp(1.0, -37)) / sqrt(128.0);
+                                double rel_c = fabs((double)hyc - y_ref) / fmax(1e-30, fabs(y_ref));
+                                if (rcc != 0 || !scar_isfinite_f32(hyc) || !(fabsf(hyc) > 0.0f) || rel_c > 1e-4) {
+                                    uvv_m57_ok = false;
+                                }
+                                cudaFree(dxc); cudaFree(dsgc); cudaFree(dyc); cudaFree(dcdc);
+                            }
+
+                            cudaFree(dx11); cudaFree(ddy11); cudaFree(dy11); cudaFree(ddx11);
+                            cudaFree(drot11); cudaFree(dxa11); cudaFree(dcd11); cudaFree(dta11);
+                            cudaFree(dtb11); cudaFree(dbp11); cudaFree(dap11); cudaFree(dnact11);
+                        }
+
                         /* Adversarial extremes (+-FLT_MAX, 1e-20, 1.4e-42, NaN) in anchored UVV + E8 encode */
                         h_xu[0] = FLT_MAX; h_xu[1] = -FLT_MAX; h_xu[2] = (float)NAN; h_xu[3] = 1.4e-42f;
                         h_dyu[0] = 1.0e20f; h_dyu[1] = 1.0e-20f; h_dyu[2] = (float)NAN;
