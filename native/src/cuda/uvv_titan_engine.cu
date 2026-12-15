@@ -5755,7 +5755,7 @@ extern "C" int scar_titan_cuda_train_step_no_grad(
                                3ULL * (size_t)max_d + (size_t)db + 8ULL);
     size_t g_rot_fl   = mul_sz((size_t)max_P, (size_t)max_g_dim);
     uint32_t max_plastic_I = (eng->e8_accum.max_in_features >= 64u) ? eng->e8_accum.max_in_features : 64u;
-    uint32_t uvv_tile_r = (max_plastic_I <= 2048u) ? 512u : 256u;
+    uint32_t uvv_tile_r = (max_plastic_I <= 4096u) ? SCAR_UVV_EXT_TILE_ROWS_MAX : 512u;
     size_t uvv_ext_fl = mul_sz(3ULL * (size_t)uvv_tile_r, (size_t)max_plastic_I)
                       + (size_t)(uvv_tile_r >> 5) * 1024ULL
                       + mul_sz(2ULL * (size_t)max_P, 32ULL);

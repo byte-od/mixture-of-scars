@@ -37,7 +37,7 @@
   - `o_mos_gq`: `[E * r_m, 3 * max_d + d_bus + 8]` `float`, vivo apenas dentro de `cuda_mos_grouped_2bit_bwd` (Estágio 5a).
   - `o_muon_wrk`: `[2 * max(V,E) * max(d_form,d_world,d_bus) + ...]` `float`; reutilizado no Estágio 1 como `d_reflex_gpoles_ws [V, d_form]` (morto antes do Estágio 6/7 de Muon).
   - `o_act_h` (`d_ghfb_ws`), `o_act_hy` (`d_ghw_ws`, dimensionado com **`max_d_hy = max(max(df, dw), db)`** para não invadir `o_act_hc` quando `db > max(df, dw)`), `o_act_bp` (`d_gbus_ws`): mortos após o Estágio 4/5b, reutilizados no Estágio 5c; `o_act_h` (`[max_P, max_d >= d_world]`) fica morto após o Estágio 7 e é reutilizado no Estágio 9 como `d_scratch_byte_gms` na redução `SMEM` bijetiva de `cuda_frontend_f2_csr_bwd` (`0` bytes extras de VRAM).
-  - `o_uvv_ext`: slab disjunto para `uvv_tile_r = 512` (`max_plastic_I <= 2048`) ou `256` (`> 2048`): `3 * uvv_tile_r * max_plastic_I + (uvv_tile_r >> 5) * 1024 + 2 * max_P * 32` floats, passado como `d_ext_work` (com `d_g_rot` como `d_ext_x_rot`) nas 7 chamadas `scar_step_e8_plastic`, preservando `ScarStreamingE8Accum::workspace_bytes < 4.5 MiB`.
+  - `o_uvv_ext`: slab disjunto para `uvv_tile_r = 1024` (`SCAR_UVV_EXT_TILE_ROWS_MAX`, `max_plastic_I <= 4096`) ou `512` (`> 4096`): `3 * uvv_tile_r * max_plastic_I + (uvv_tile_r >> 5) * 1024 + 2 * max_P * 32` floats, passado como `d_ext_work` (com `d_g_rot` como `d_ext_x_rot`) nas 7 chamadas `scar_step_e8_plastic`, preservando `ScarStreamingE8Accum::workspace_bytes < 4.5 MiB`.
 - **Janela Tripartida de `o_logits` (`[B * T, V]`):**
   1. Estágio 1 (`cuda_frontend_f2_csr_fwd`): workspace `d_reflex_z_ws` (`2 <= V <= 65535`).
   2. Estágio 4 (`scar_launch_simplex_head_logits_fwd`): logits finais até `scar_tsallis15_loss_bwd` concluir.
@@ -47,7 +47,7 @@
 
 | Caminho / Função | Slots Usados em `accum->d_scalars` | Papel e Invariante de Disjunção |
 | :--- | :--- | :--- |
-| **`cuda_uvv_step_local_tiled`** | `[0]` (`g_tau`), `[1]` (`g_gam`), `[8 .. 8 + ceil(tile_rows/32) - 1]` (`frob_sq_tile`, até `56` slots -> `tile_rows <= 512`, `n_ns_tiles <= 16`) | Consumidos por `scar_uvv_update_tau_gamma_saddle_kernel` **antes** de qualquer chamada `scar_run_atls_pass_internal`. |
+| **`cuda_uvv_step_local_tiled`** | `[0]` (`g_tau`), `[1]` (`g_gam`), `[8 .. 8 + ceil(tile_rows/32) - 1]` (`frob_sq_tile`, até `56` slots -> `tile_rows <= 1024`, `n_ns_tiles <= 32`) | Consumidos por `scar_uvv_update_tau_gamma_saddle_kernel` **antes** de qualquer chamada `scar_run_atls_pass_internal`. |
 | **`scar_run_atls_pass_internal`** | `[0..3]` (zerados antes de `gamma_scar` global; `[0..1]` `{num_gam, den_gam}`), `[4..5]` (`d_tau_gamma_new`), `[6..7]` (`d_tau_gamma_orig`) | `[6..7]` (com `d_codes_orig`, `d_a_orig`, `d_b_orig`) é fotografado **uma vez antes de `p = 0`**. Em cada passe `p`, `scar_atls_rank_quant_b_and_alpha_kernel` reduz $\alpha_r$ em SRAM (`sd_a[8], sd_b[8]`) para `d_alpha_r[0..eff_rs-1]`, e `[0..3]` é zerado antes de `scar_atls_accum_gamma_ls_kernel`. |
 | **`cuda_uvv_fold_fast_scar_into_vernier`** | `[2..3]` (`{mean_sq_all, act_frac}`), `[4]` (`alpha`) | Mede `rms_act = sqrt(mean_sq_all / act_frac)` apenas em blocos-8 não-vácuo (`blk8_sq > 1e-10`) sobre a casca `Gosset E8` (`RMS == 1.000`) e aplica `alpha <= 1.0f` somente se `rms_act > 1.15` com `r_fast > 0`. |
 
@@ -78,7 +78,7 @@
 
 1. **Cristal Aninhado (`0.0-ULP`, `logit_cos == 1.0000000`) & Escape sem Armadilha `0x00`:**
    - Em `ScarTitanCudaEngine`, `forward` e `bwd_x` avaliam estritamente o cristal alvo `(d_codes_u8, nullptr, 0u, d_ta_2bit, d_tb_2bit, nullptr, nullptr, ..., r_fast = 0)`, enquanto `scar_step_e8_plastic` evolui o estado composto `(d_codes_u8, d_vor, bp_f16 @ ap_f16, d_mom_q, d_ta_2bit, d_tb_2bit, d_tau_gamma)` com atualização ternária `2-bit` em todas as marchas `{0, 4, 8}`.
-   - `scar_uvv_commit_vernier_crystal_kernel` codifica `best_code` sobre `w_base_target = c_lut_e8[old_c] + (q_old + dq) * v_del` **sem clampar** `q_old + dq` antes de `scar_dev_encode_e8_lut_f64`; o clamp para `[q_lo, q_hi]` ocorre apenas sobre o resíduo recentrado em `new_c`.
+   - `scar_uvv_commit_vernier_crystal_kernel` codifica `best_code` sobre `w_base_target = c_lut_e8[old_c] + (q_old + dq) * v_del` **sem clampar** `q_old + dq` antes de `scar_dev_encode_e8_smem_octad` (`scar_core_conway_sloane_encode_vec8`); o clamp para `[q_lo, q_hi]` ocorre apenas sobre o resíduo recentrado em `new_c`.
    - `scar_stage_op_gear` chama `cuda_uvv_switch_gear_buffers` em modo **pura-fase (`d_codes_u8 = nullptr`)** (envelope homotético `16:1` `[-128, +112]` em `8-bit` vs `[-8, +7]` em `4-bit`, ou *carry* para `d_new_mom_q` em `0-bit`), preservando `(d_codes_u8, d_ta_2bit, d_tb_2bit, d_tau_gamma)` bit-a-bit (`max_abs_diff == 0.0f` em `8 <-> 4 <-> 0` e em `anneal_and_export_v9`). `scar_flush_op_crystal` é não-destrutivo e `scar_titan_cuda_set_plasticity_gear` aloca `d_atls_ws` na Fase 1 antes de mutar `eng->cfg`.
 
 2. **Deflação `ATLS` Posto-a-Posto, `ap_f16` Vivo (`r_s == 0`) & Calibração Zero-Sync (`V1`/`GoldenSlice`/`Behrens–Scharf`):**
@@ -97,9 +97,9 @@
 ## 5. `Chunkwise WY` em SRAM $\mathcal{O}(1)$, Gating Zero-Sync `RRR` & `Ghost-Jump` `d_key`
 
 1. **`Chunkwise WY` Cooperativo (`scache_uscar_rrr.cu`):**
-   - `scar_dev_wy_invert_unit_lower64_inplace` inverte `s_L[64][65]` *in-place* (`diag == 1.0f`, `#pragma unroll 1`, barreiras uniformes), mantendo `beta[c]` fora de `N` para preservar a faixa `FP64` de `(double)s_bet[c] * (vc_s - g_inc * w0_k_d)`.
-   - Orçamentos estritos de `__shared__` (`<= 48 KiB`, `0` `.local`): `scar_wy_fwd_scan_kernel` = **`37.76 KiB`**, `scar_wy_bwd_scan_kernel` = **`39.79 KiB`**, solver biortogonal `2^E` (`scar_bus_ring_biorth_{fuse,bwd}_kernel`) com `__shared__ double s_bio_y[64 * 16]` (sem `__restrict__` para chamadas in-place `(gb_duals, gb_duals)` e `uint64_t num_pairs`) = **`40.30 KiB`**.
-   - **Cache $\mathcal{O}(1)$ `g_u_ext`:** jamais aloque fitas `[max_chunks * G, dk, dk]`. Para `d_sub > 64 && d_key >= C_max && slots_per_bg >= 8`, `scar_wy_bwd_scan_kernel` reutiliza `1` slot fixo de `d_wy_ckpt` (`bg_base + 3 * mat_sz`) com `0` bytes extras.
+   - `scar_dev_wy_invert_unit_lower64_inplace` inverte a metade inferior de `s_Lkq[64][66]` *in-place* (`diag == 1.0f`, `#pragma unroll 1`, barreiras uniformes; metade superior `col = c + 1` empacota `M = kq`), mantendo `beta[c]` fora de `N` para preservar a faixa `FP64` de `(double)s_bet[c] * (vc_s - g_inc * w0_k_d)`.
+   - Orçamentos estritos de `__shared__` (`<= 48 KiB`, `0` `.local`): `scar_wy_fwd_scan_kernel` = **`27.13 KiB`** (`27,784 B`, paralelizado em `gridDim.z = ceil(d_sub / 16)` quando `d_key > 64`), `scar_wy_bwd_scan_kernel` = **`44.64 KiB`** (`45,712 B`, `<= 44.77 KiB` incl. `coop128`), solver biortogonal `2^E` (`scar_bus_ring_biorth_{fuse,bwd}_kernel`) com `__shared__ double s_bio_y[64 * 16]` (sem `__restrict__` para chamadas in-place `(gb_duals, gb_duals)` e `uint64_t num_pairs`) = **`40.30 KiB`**.
+   - **Cache $\mathcal{O}(1)$ `g_u_ext` & Adjunto Reverso 2-Passos (`use_chunk_bwd`):** jamais aloque fitas `[max_chunks * G, dk, dk]`. Para `(d_sub > 64 || d_key > 64) && d_key >= C_max && slots_per_bg >= 8`, `scar_wy_bwd_scan_kernel` armazena `U` em `g_u_ext` (`bg_base + 3 * mat_sz`) e `A -> dA` in-place no slot morto `g_w_cur` (`bg_base + mat_sz`) com `0` slots extras em `d_wy_ckpt` (`slots_per_bg == 12`, `SCache_dB == 0`).
    - **Gating Zero-Sync `.uscar v2`/`RRR`:** `cuda_uscar_route_e8_top_buckets` e `scar_uscar_eval_top_buckets_kernel` curto-circuitam na GPU via `d_total_minted` e `d_gate_nonzero` (`d_any_tr`) sem `cudaMemcpy` D2H.
 
 2. **`Ghost-Jump` em `d_key`, Livre de WAR-Race & Cossenos Subnormais:**
@@ -110,7 +110,7 @@
 
 ---
 
-## 6. Aceleração `M5.2` & `M5.3` (`Dekker-WMMA`, Zero-Atomic, `E8` Octad-8 & `F2` SMEM)
+## 6. Aceleração `M5.2`–`M5.7` (`Dekker-WMMA` Ancorado, Zero-Atomic, `E8` Conway–Sloane & `F2` SMEM)
 
 1. **`2-Slice FP16 Dekker-WMMA` (`m16n16k16` `FP16 -> FP32`):**
    - `Gosset E8` + `Vernier` têm `<= 9` bits de mantissa -> `1` fatia `__half` com `0.0-ULP`. Ativações/gradientes `float32` equilibrados por linha/tile em `[-2, +2]` via `scar_pow2_scales_from_amax_2e` dividem-se em `h_hi` + `h_lo * 2048`, reconstruindo `22+` bits `FP32`.
@@ -120,9 +120,9 @@
    - **`SphericalCapSimplexHead` (`uvv_titan_engine.cu`):** gather `d_byte_to_pulse[bt]` no loader de tile (`0` buffers extras `[B*T, D]`) e `0` `atomicAdd` em `d_grad_out_{form,world,bus}`.
    - **`Grouped 2-Bit MoS` Multi-CTA & `Cayley` (`cayley_mos_grouped.cu`):** grid `dim3(E, grid_chunks)` com redução local SMEM + clamp `[-atomic_cap_cta, +atomic_cap_cta]`, atualização $C^1$ passando **`expert_id` explícito** (nunca `blockIdx.x` bruto) em `Noble-8 QMC`, e Gram `s_vtu/s_vtv/s_utu` cooperativo entre 4 warps.
    - **Pullback Ternário Fatorado (`e8_substrate.cu`):** `FWHT-64` única (`d_ext_x_rot = d_g_rot`), `XA = X_rot @ A_pre^T` e `DYB = clamp(dY) @ B_pre` via `Dekker-WMMA`, `g_gamma` em `FP64`, `ga`/`gb` com `0` `atomicAdd` (suportando `r_s > min(32, tile_rows)` via `d_a_snap`, `O` arbitrário e `n_act == 0`).
-3. **Tiles Largos `UVV`, `Newton–Schulz` SMEM, `E8` Octad-8 & `F2` SMEM Bijetivo:**
-   - `ScarStreamingE8Accum < 4.5 MiB` (`Gate 10.1a`); tiles `256..512` linhas vêm exclusivamente de `o_uvv_ext`. `scar_ns_tile32_gram_bmat_kernel` (`s_x[32][65] = 12.25 KiB`, `0.0-ULP`) é compartilhado entre `UVV` e `Muon`.
-   - `scar_dev_encode_e8_lut_octad8_f64` (`64` threads, `8` lanes/octade, ordem estrita `(score DESC, half_n2 ASC, c ASC)`, `0.0-ULP`) reduz `row_flips` sobre ambos os warps via `__shared__ uint32_t s_flips[2]`.
+3. **Tiles Largos `UVV`, `Newton–Schulz` SMEM, `E8` Conway–Sloane & `F2` SMEM Bijetivo:**
+   - `ScarStreamingE8Accum < 4.5 MiB` (`Gate 10.1a`); tiles `256..1024` linhas (`SCAR_UVV_EXT_TILE_ROWS_MAX`, `<= 32` NS tiles `<= 56` slots `d_scalars[8..63]`) vêm exclusivamente de `o_uvv_ext`. `scar_ns_tile32_gram_bmat_kernel` usa `scar_dev_dekker_wmma_step_32x32_k64_persist_reg` direto em registradores e é compartilhado entre `UVV` e `Muon`.
+   - `scar_dev_encode_e8_smem_octad` (`tid < 8`, 1 thread/octade em `.shared` puro delegando a `scar_core_conway_sloane_encode_vec8`, ordem estrita Voronoi `D8`/`Spinor`/`H_8`) reduz `row_flips` estritamente em warp 0 via `scar_dev_warp0_accum_flips`.
    - `scar_f2_poles_smem_reduce_bwd_kernel` (`64` threads, `33.0 KiB < 48 KiB`, índice bijetivo `(tid + (sh & 63)) & 63`, skip CTA-uniforme `any_hit`) reutiliza `d_act_h` (`d_scratch_byte_gms`) para qualquer `V >= 2`.
    - `SCAR_CUDA_PROFILE_STAGES=1` só cria/registra `cudaEvent_t` quando `sync_metrics_to_host != 0` (`0` sincronismos extras).
 

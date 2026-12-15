@@ -703,7 +703,130 @@ __global__ void scar_cuda_oblique_proj_apply_tiled64_f64_kernel(
     }
 }
 
-/* Symmetric Gram G[rows, rows] = M[rows, cols] @ M^T[cols, rows] via M5.5 Dekker-WMMA 32x32x64 (23.27 KiB <= 48 KiB):
+/* Single-source K-range 32x32x64 symmetric Dekker-WMMA tile engine (shared by single-pass and tall-skinny Split-K Gram!). */
+SCAR_DEV void scar_dev_gram_sym_tile32_k64_range(
+    const float* d_mat,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t r0,
+    uint32_t c0,
+    bool is_diag,
+    uint64_t k_beg,
+    uint64_t k_end,
+    ScarDekkerWmmaSmem32x32K64& sm,
+    double s_row_n2_a[32],
+    double s_row_n2_b[32],
+    uint8_t s_row_hi_c_a[32],
+    uint8_t s_row_hi_c_b[32],
+    double acc8[8],
+    int tid
+) {
+    if (tid < 32) {
+        s_row_n2_a[tid]   = 0.0;
+        s_row_n2_b[tid]   = 0.0;
+        s_row_hi_c_a[tid] = 0u;
+        s_row_hi_c_b[tid] = 0u;
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int u = 0; u < 8; ++u) acc8[u] = 0.0;
+
+    int lr = tid >> 2;
+    int lsub = tid & 3;
+
+    #pragma unroll 1
+    for (uint64_t k0 = k_beg; k0 < k_end; k0 += 64ULL) {
+        float a16[16];
+        uint32_t ra = r0 + static_cast<uint32_t>(lr);
+        #pragma unroll
+        for (int j = 0; j < 16; ++j) {
+            uint64_t kc = k0 + static_cast<uint64_t>(j * 4 + lsub);
+            float va = (ra < rows && kc < k_end)
+                ? scar_core_sanitize_f32(d_mat[static_cast<size_t>(ra) * cols + static_cast<size_t>(kc)])
+                : 0.0f;
+            a16[j] = va;
+            sm.a.f_stage[lr][j * 4 + lsub] = va;
+        }
+        {
+            double a_n2 = 0.0;
+            uint8_t a_hc = scar_dev_dekker_group_hi_contrast_f32<16, 4>(a16, a_n2);
+            if (lsub == 0) {
+                if (a_hc != 0u) s_row_hi_c_a[lr] = 1u;
+                s_row_n2_a[lr] += a_n2;
+            }
+        }
+        if (!is_diag) {
+            float b16[16];
+            uint32_t rb = c0 + static_cast<uint32_t>(lr);
+            #pragma unroll
+            for (int j = 0; j < 16; ++j) {
+                uint64_t kc = k0 + static_cast<uint64_t>(j * 4 + lsub);
+                float vb = (rb < rows && kc < k_end)
+                    ? scar_core_sanitize_f32(d_mat[static_cast<size_t>(rb) * cols + static_cast<size_t>(kc)])
+                    : 0.0f;
+                b16[j] = vb;
+                sm.b.f_stage[lr][j * 4 + lsub] = vb;
+            }
+            {
+                double b_n2 = 0.0;
+                uint8_t b_hc = scar_dev_dekker_group_hi_contrast_f32<16, 4>(b16, b_n2);
+                if (lsub == 0) {
+                    if (b_hc != 0u) s_row_hi_c_b[lr] = 1u;
+                    s_row_n2_b[lr] += b_n2;
+                }
+            }
+            scar_dev_dekker_wmma_step_32x32_k64<false>(sm, acc8, tid, 0);
+        } else {
+            scar_dev_dekker_wmma_step_32x32_k64<true>(sm, acc8, tid, 0);
+        }
+    }
+}
+
+/* Single-source a posteriori Cauchy-Schwarz (kMinCos=0.20) + contrast FP64 certification & symmetric Gram write. */
+SCAR_DEV void scar_dev_gram_sym_certify_and_store(
+    const float* d_mat,
+    float* d_gram,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t gr,
+    uint32_t gc,
+    bool is_diag,
+    double g_val,
+    double n2_a,
+    double n2_b,
+    uint8_t hc_pair
+) {
+    constexpr double kMinCos   = 0.20;
+    constexpr double kMinCosSq = kMinCos * kMinCos;
+
+    if (is_diag && gc == gr) {
+        g_val = n2_a;
+    } else {
+        bool need_fp64 = (hc_pair != 0u) || !scar_isfinite_f64(g_val);
+        if (!need_fp64 && n2_a > 0.0 && n2_b > 0.0) {
+            if ((g_val * g_val) < kMinCosSq * (n2_a * n2_b)) {
+                need_fp64 = true;
+            }
+        }
+        if (need_fp64) {
+            g_val = 0.0;
+            const float* row_r = d_mat + static_cast<size_t>(gr) * cols;
+            const float* row_c = d_mat + static_cast<size_t>(gc) * cols;
+            for (uint64_t k = 0ULL; k < static_cast<uint64_t>(cols); ++k) {
+                g_val += static_cast<double>(scar_core_sanitize_f32(row_r[k]))
+                       * static_cast<double>(scar_core_sanitize_f32(row_c[k]));
+            }
+        }
+    }
+    float gv = scar_dev_clamp_f64_to_f32(g_val);
+    d_gram[static_cast<size_t>(gr) * rows + gc] = gv;
+    if (!is_diag || gc > gr) {
+        d_gram[static_cast<size_t>(gc) * rows + gr] = gv;
+    }
+}
+
+/* Symmetric Gram G[rows, rows] = M[rows, cols] @ M^T[cols, rows] via M5.5/M5.7 Dekker-WMMA 32x32x64 (23.30 KiB <= 48 KiB):
  * Diagonal tiles execute SymmetricA = true (halves SMEM packing! Exact 0-ULP diagonal directly from s_row_n2_a),
  * upper tiles mirror lower triangle for 2x Tensor Core throughput and bit-exact symmetry G[i, j] == G[j, i].
  * Per-K=64 FP64 flush with IncludeLL = true (scar_dev_dekker_wmma_step_32x32_k64<SymmetricA>) eliminates lo*lo omission
@@ -730,74 +853,13 @@ __global__ void scar_cuda_gram_sym_f32_kernel(
     __shared__ double  s_row_n2_b[32];
     __shared__ uint8_t s_row_hi_c_a[32];
     __shared__ uint8_t s_row_hi_c_b[32];
-    if (tid < 32) {
-        s_row_n2_a[tid]   = 0.0;
-        s_row_n2_b[tid]   = 0.0;
-        s_row_hi_c_a[tid] = 0u;
-        s_row_hi_c_b[tid] = 0u;
-    }
-    __syncthreads();
 
-    double acc8[8];
-    #pragma unroll
-    for (int u = 0; u < 8; ++u) acc8[u] = 0.0;
-
-    int lr = tid >> 2;
-    int lsub = tid & 3;
     const bool is_diag = (by == bx);
-
-    #pragma unroll 1
-    for (uint64_t k0 = 0ULL; k0 < static_cast<uint64_t>(cols); k0 += 64ULL) {
-        float a16[16];
-        uint32_t ra = r0 + static_cast<uint32_t>(lr);
-        #pragma unroll
-        for (int j = 0; j < 16; ++j) {
-            uint64_t kc = k0 + static_cast<uint64_t>(j * 4 + lsub);
-            float va = (ra < rows && kc < static_cast<uint64_t>(cols))
-                ? scar_core_sanitize_f32(d_mat[static_cast<size_t>(ra) * cols + static_cast<size_t>(kc)])
-                : 0.0f;
-            a16[j] = va;
-            sm.a.f_stage[lr][j * 4 + lsub] = va;
-        }
-        {
-            double a_n2 = 0.0;
-            uint8_t a_hc = scar_dev_dekker_group_hi_contrast_f32<16, 4>(a16, a_n2);
-            if (lsub == 0) {
-                if (a_hc != 0u) s_row_hi_c_a[lr] = 1u;
-                s_row_n2_a[lr] += a_n2;
-            }
-        }
-        if (!is_diag) {
-            float b16[16];
-            uint32_t rb = c0 + static_cast<uint32_t>(lr);
-            #pragma unroll
-            for (int j = 0; j < 16; ++j) {
-                uint64_t kc = k0 + static_cast<uint64_t>(j * 4 + lsub);
-                float vb = (rb < rows && kc < static_cast<uint64_t>(cols))
-                    ? scar_core_sanitize_f32(d_mat[static_cast<size_t>(rb) * cols + static_cast<size_t>(kc)])
-                    : 0.0f;
-                b16[j] = vb;
-                sm.b.f_stage[lr][j * 4 + lsub] = vb;
-            }
-            {
-                double b_n2 = 0.0;
-                uint8_t b_hc = scar_dev_dekker_group_hi_contrast_f32<16, 4>(b16, b_n2);
-                if (lsub == 0) {
-                    if (b_hc != 0u) s_row_hi_c_b[lr] = 1u;
-                    s_row_n2_b[lr] += b_n2;
-                }
-            }
-            scar_dev_dekker_wmma_step_32x32_k64<false>(sm, acc8, tid, 0);
-        } else {
-            scar_dev_dekker_wmma_step_32x32_k64<true>(sm, acc8, tid, 0);
-        }
-    }
-
-    /* Per-K=64 FP64 flush with IncludeLL=true bounds true NVIDIA HMMA (K_fma, n_eab) pre-addition alignment-truncation
-     * + Dekker/FP64 error to <= ((64/K_fma)*((K_fma-1)*2^-n_eab + 1) + 5.3)*2^-23 * ||a||*||b|| independent of cols:
-     * kMinCos = 0.20 => rel err <= 4.13e-5 (sm_70), 2.70e-5 (sm_75), 2.46e-5 (sm_80), 1.45e-5 (sm_90), 2.15e-5 (<sm_70). */
-    constexpr double kMinCos   = 0.20;
-    constexpr double kMinCosSq = kMinCos * kMinCos;
+    double acc8[8];
+    scar_dev_gram_sym_tile32_k64_range(
+        d_mat, rows, cols, r0, c0, is_diag, 0ULL, static_cast<uint64_t>(cols),
+        sm, s_row_n2_a, s_row_n2_b, s_row_hi_c_a, s_row_hi_c_b, acc8, tid
+    );
 
     #pragma unroll
     for (int u = 0; u < 8; ++u) {
@@ -807,35 +869,149 @@ __global__ void scar_cuda_gram_sym_f32_kernel(
         uint32_t gr = r0 + static_cast<uint32_t>(rm);
         uint32_t gc = c0 + static_cast<uint32_t>(cn);
         if (gr < rows && gc < rows && (!is_diag || cn >= rm)) {
-            double g_val = 0.0;
-            if (is_diag && cn == rm) {
-                g_val = s_row_n2_a[rm];
-            } else {
-                uint8_t hc_pair = static_cast<uint8_t>(s_row_hi_c_a[rm] | (is_diag ? s_row_hi_c_a[cn] : s_row_hi_c_b[cn]));
-                double n2_a = s_row_n2_a[rm];
-                double n2_b = is_diag ? s_row_n2_a[cn] : s_row_n2_b[cn];
-                g_val = acc8[u];
-                bool need_fp64 = (hc_pair != 0u) || !scar_isfinite_f64(g_val);
-                if (!need_fp64 && n2_a > 0.0 && n2_b > 0.0) {
-                    if ((g_val * g_val) < kMinCosSq * (n2_a * n2_b)) {
-                        need_fp64 = true;
-                    }
-                }
-                if (need_fp64) {
-                    g_val = 0.0;
-                    const float* row_r = d_mat + static_cast<size_t>(gr) * cols;
-                    const float* row_c = d_mat + static_cast<size_t>(gc) * cols;
-                    for (uint64_t k = 0ULL; k < static_cast<uint64_t>(cols); ++k) {
-                        g_val += static_cast<double>(scar_core_sanitize_f32(row_r[k]))
-                               * static_cast<double>(scar_core_sanitize_f32(row_c[k]));
-                    }
-                }
+            uint8_t hc_pair = static_cast<uint8_t>(s_row_hi_c_a[rm] | (is_diag ? s_row_hi_c_a[cn] : s_row_hi_c_b[cn]));
+            double n2_a = s_row_n2_a[rm];
+            double n2_b = is_diag ? s_row_n2_a[cn] : s_row_n2_b[cn];
+            scar_dev_gram_sym_certify_and_store(d_mat, d_gram, rows, cols, gr, gc, is_diag, acc8[u], n2_a, n2_b, hc_pair);
+        }
+    }
+}
+
+/* M5.7 Tall-Skinny Split-K Stage 1: partitions cols into 64-aligned strips across blockIdx.z for full SM saturation! */
+__global__ void scar_cuda_gram_sym_splitk_f32_kernel(
+    const float* __restrict__ d_mat,
+    double*      d_part_g,
+    double*      d_part_n2,
+    uint8_t*     d_part_hc,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t split_k
+) {
+    uint32_t by = blockIdx.y;
+    uint32_t bx = blockIdx.x;
+    uint32_t kz = blockIdx.z;
+    if (by > bx || kz >= split_k) return;
+    int tid = static_cast<int>(threadIdx.x);
+    if (tid >= 128) return;
+
+    uint32_t r0 = by << 5;
+    uint32_t c0 = bx << 5;
+    if (r0 >= rows || c0 >= rows) return;
+
+    uint64_t k_beg = 0ULL, k_end = 0ULL;
+    scar_dev_splitk_chunk_range_u64(static_cast<uint64_t>(cols), split_k, kz, 6u, &k_beg, &k_end);
+
+    __shared__ ScarDekkerWmmaSmem32x32K64 sm;
+    __shared__ double  s_row_n2_a[32];
+    __shared__ double  s_row_n2_b[32];
+    __shared__ uint8_t s_row_hi_c_a[32];
+    __shared__ uint8_t s_row_hi_c_b[32];
+
+    const bool is_diag = (by == bx);
+    double acc8[8];
+    if (k_beg < k_end) {
+        scar_dev_gram_sym_tile32_k64_range(
+            d_mat, rows, cols, r0, c0, is_diag, k_beg, k_end,
+            sm, s_row_n2_a, s_row_n2_b, s_row_hi_c_a, s_row_hi_c_b, acc8, tid
+        );
+    } else {
+        if (tid < 32) {
+            s_row_n2_a[tid]   = 0.0;
+            s_row_hi_c_a[tid] = 0u;
+        }
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) acc8[u] = 0.0;
+        __syncthreads();
+    }
+
+    size_t rr_sz = static_cast<size_t>(rows) * static_cast<size_t>(rows);
+    double* pg_base = d_part_g + static_cast<size_t>(kz) * rr_sz;
+    #pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        int idx = tid + u * 128;
+        int rm = idx >> 5;
+        int cn = idx & 31;
+        uint32_t gr = r0 + static_cast<uint32_t>(rm);
+        uint32_t gc = c0 + static_cast<uint32_t>(cn);
+        if (gr < rows && gc < rows && (!is_diag || cn >= rm)) {
+            pg_base[static_cast<size_t>(gr) * rows + gc] = acc8[u];
+        }
+    }
+    if (is_diag && tid < 32) {
+        uint32_t gr = r0 + static_cast<uint32_t>(tid);
+        if (gr < rows) {
+            d_part_n2[static_cast<size_t>(kz) * rows + gr] = s_row_n2_a[tid];
+            d_part_hc[static_cast<size_t>(kz) * rows + gr] = s_row_hi_c_a[tid];
+        }
+    }
+}
+
+/* M5.7 Tall-Skinny Split-K Stage 2: reduces FP64 partials and applies identical Cauchy-Schwarz + contrast certification. */
+__global__ void scar_cuda_gram_sym_splitk_reduce_kernel(
+    const float*   __restrict__ d_mat,
+    const double*  __restrict__ d_part_g,
+    const double*  __restrict__ d_part_n2,
+    const uint8_t* __restrict__ d_part_hc,
+    float*         d_gram,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t split_k
+) {
+    uint32_t by = blockIdx.y;
+    uint32_t bx = blockIdx.x;
+    if (by > bx) return;
+    int tid = static_cast<int>(threadIdx.x);
+    if (tid >= 128) return;
+
+    uint32_t r0 = by << 5;
+    uint32_t c0 = bx << 5;
+    if (r0 >= rows || c0 >= rows) return;
+    const bool is_diag = (by == bx);
+
+    __shared__ double  s_n2_a[32];
+    __shared__ double  s_n2_b[32];
+    __shared__ uint8_t s_hc_a[32];
+    __shared__ uint8_t s_hc_b[32];
+    if (tid < 32 || (!is_diag && tid < 64)) {
+        const bool is_b = (tid >= 32);
+        int loc = is_b ? (tid - 32) : tid;
+        uint32_t g_idx = (is_b ? c0 : r0) + static_cast<uint32_t>(loc);
+        double n2 = 0.0;
+        uint8_t hc = 0u;
+        if (g_idx < rows) {
+            for (uint32_t kz = 0u; kz < split_k; ++kz) {
+                n2 += d_part_n2[static_cast<size_t>(kz) * rows + g_idx];
+                hc = static_cast<uint8_t>(hc | d_part_hc[static_cast<size_t>(kz) * rows + g_idx]);
             }
-            float gv = scar_dev_clamp_f64_to_f32(g_val);
-            d_gram[static_cast<size_t>(gr) * rows + gc] = gv;
-            if (!is_diag || cn > rm) {
-                d_gram[static_cast<size_t>(gc) * rows + gr] = gv;
+        }
+        if (is_b) {
+            s_n2_b[loc] = n2;
+            s_hc_b[loc] = hc;
+        } else {
+            s_n2_a[loc] = n2;
+            s_hc_a[loc] = hc;
+        }
+    }
+    __syncthreads();
+
+    size_t rr_sz = static_cast<size_t>(rows) * static_cast<size_t>(rows);
+    #pragma unroll
+    for (int u = 0; u < 8; ++u) {
+        int idx = tid + u * 128;
+        int rm = idx >> 5;
+        int cn = idx & 31;
+        uint32_t gr = r0 + static_cast<uint32_t>(rm);
+        uint32_t gc = c0 + static_cast<uint32_t>(cn);
+        if (gr < rows && gc < rows && (!is_diag || cn >= rm)) {
+            double g_sum = 0.0;
+            size_t cell_off = static_cast<size_t>(gr) * rows + gc;
+            for (uint32_t kz = 0u; kz < split_k; ++kz) {
+                g_sum += d_part_g[static_cast<size_t>(kz) * rr_sz + cell_off];
             }
+            uint8_t hc_pair = static_cast<uint8_t>(s_hc_a[rm] | (is_diag ? s_hc_a[cn] : s_hc_b[cn]));
+            double n2_a = s_n2_a[rm];
+            double n2_b = is_diag ? s_n2_a[cn] : s_n2_b[cn];
+            scar_dev_gram_sym_certify_and_store(d_mat, d_gram, rows, cols, gr, gc, is_diag, g_sum, n2_a, n2_b, hc_pair);
         }
     }
 }
@@ -1185,6 +1361,44 @@ extern "C" int scar_cuda_gram_sym_f32_async(
     }
     unsigned int n_tiles = static_cast<unsigned int>(n_tiles64);
     cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream_opaque);
+    uint64_t upper_tiles = (n_tiles64 * (n_tiles64 + 1ULL)) / 2ULL;
+    int split_k = 1;
+    if (upper_tiles < 64ULL && cols >= static_cast<uint32_t>(SCAR_UVV_SPLITK_MIN_TOKENS) &&
+        cols <= static_cast<uint32_t>(INT32_MAX)) {
+        split_k = scar_uvv_compute_split_k(static_cast<int>(cols), static_cast<int>(upper_tiles));
+    }
+    if (split_k > 1) {
+        ScarCudaArenaBuilder ab;
+        size_t rr_sz = ab.mul_sz(static_cast<size_t>(rows), static_cast<size_t>(rows));
+        size_t sk_rr = ab.mul_sz(static_cast<size_t>(split_k), rr_sz);
+        size_t sk_r  = ab.mul_sz(static_cast<size_t>(split_k), static_cast<size_t>(rows));
+        size_t o_pg  = ab.push_bytes(ab.mul_sz(sk_rr, sizeof(double)));
+        size_t o_n2  = ab.push_bytes(ab.mul_sz(sk_r,  sizeof(double)));
+        size_t o_hc  = ab.push_bytes(sk_r);
+        if (!ab.ovf && ab.off > 0u) {
+            uint8_t* d_ws = nullptr;
+            SCAR_CUDA_CHECK(scar_cuda_malloc_async(reinterpret_cast<void**>(&d_ws), ab.off, stream));
+            double*  d_part_g  = reinterpret_cast<double*>(d_ws + o_pg);
+            double*  d_part_n2 = reinterpret_cast<double*>(d_ws + o_n2);
+            uint8_t* d_part_hc = d_ws + o_hc;
+            dim3 grid_sk(n_tiles, n_tiles, static_cast<unsigned int>(split_k));
+            scar_cuda_gram_sym_splitk_f32_kernel<<<grid_sk, 128u, 0u, stream>>>(
+                d_mat, d_part_g, d_part_n2, d_part_hc, rows, cols, static_cast<uint32_t>(split_k)
+            );
+            cudaError_t err = cudaGetLastError();
+            if (err == cudaSuccess) {
+                dim3 grid_red(n_tiles, n_tiles, 1u);
+                scar_cuda_gram_sym_splitk_reduce_kernel<<<grid_red, 128u, 0u, stream>>>(
+                    d_mat, d_part_g, d_part_n2, d_part_hc, d_gram, rows, cols, static_cast<uint32_t>(split_k)
+                );
+                err = cudaGetLastError();
+            }
+            cudaError_t ferr = scar_cuda_free_async(d_ws, stream);
+            if (err == cudaSuccess) err = ferr;
+            if (err != cudaSuccess) return -static_cast<int>(err);
+            return 0;
+        }
+    }
     dim3 grid(n_tiles, n_tiles, 1u);
     scar_cuda_gram_sym_f32_kernel<<<grid, 128u, 0u, stream>>>(d_mat, d_gram, rows, cols);
     SCAR_CUDA_CHECK(cudaGetLastError());
