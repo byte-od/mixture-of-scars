@@ -207,6 +207,115 @@ static inline void scar_test_fill_m56_oblique_frames(float* x_in, uint32_t Dp, u
     }
 }
 
+/* Single-source P4 3D SCARNDv1 + SZR6 v2 (14-dtype LE/BE) test fixtures (DRY shared by T19 & Gate 11.12) */
+static inline void scar_test_fill_p4_nd_cube_and_spikes(
+    float* cube,
+    uint32_t d0,
+    uint32_t d1,
+    uint32_t d2,
+    uint32_t sp_idx[4],
+    uint32_t sp_bits[4]
+) {
+    if (cube == NULL || d0 == 0u || d1 == 0u || d2 == 0u) return;
+    const size_t m_sp = (size_t)d1 * (size_t)d2;
+    const size_t total = (size_t)d0 * m_sp;
+    memset(cube, 0, total * sizeof(float));
+    /* Rows 0..5 stay exact +0.0f across all slices (coastal zero-fibers) */
+    for (uint32_t t = 0u; t < d0; ++t) {
+        for (uint32_t y = (d1 > 6u) ? 6u : 0u; y < d1; ++y) {
+            for (uint32_t x = 0u; x < d2; ++x) {
+                cube[(size_t)t * m_sp + (size_t)y * (size_t)d2 + (size_t)x] =
+                    3.0f + 2.0f * cosf(0.39f * (float)t) * sinf(0.11f * (float)y + 0.05f * (float)x)
+                    + 0.4f * sinf(0.78f * (float)t + 0.07f * (float)x);
+            }
+        }
+    }
+    const uint32_t idx_local[4] = {
+        (uint32_t)((size_t)(3u  % d0) * m_sp + (size_t)(10u % d1) * (size_t)d2 + (size_t)(17u % d2)),
+        (uint32_t)((size_t)(7u  % d0) * m_sp + (size_t)(15u % d1) * (size_t)d2 + (size_t)(63u % d2)),
+        (uint32_t)((size_t)(11u % d0) * m_sp + (size_t)(22u % d1) * (size_t)d2 + (size_t)(99u % d2)),
+        (uint32_t)((size_t)(14u % d0) * m_sp + (size_t)(29u % d1) * (size_t)d2 + (size_t)(5u  % d2))
+    };
+    const uint32_t bits_local[4] = {
+        0x7F800001u,                   /* sNaN payload */
+        SCAR_IEEE_F32_NEG_ZERO_BITS,   /* -0.0f */
+        scar_f32_to_bits(-4321.25f),
+        scar_f32_to_bits(9876.5f)
+    };
+    for (int s = 0; s < 4; ++s) {
+        scar_st_u32(&cube[idx_local[s]], bits_local[s]);
+        if (sp_idx  != NULL) sp_idx[s]  = idx_local[s];
+        if (sp_bits != NULL) sp_bits[s] = bits_local[s];
+    }
+}
+
+static inline void scar_test_fill_p4_szr6_dtype_buf(
+    uint8_t* dst,
+    size_t n_elems,
+    uint32_t dt_code,
+    int big_endian
+) {
+    if (dst == NULL || n_elems == 0u) return;
+    const size_t esz = (size_t)scar_core_zarr_dtype_elem_bytes(dt_code);
+    if (esz == 0u) return;
+    for (size_t i = 0u; i < n_elems; ++i) {
+        uint8_t le[16];
+        memset(le, 0, sizeof(le));
+        const double w = sin(0.11 * (double)i) + 0.35 * cos(0.07 * (double)i);
+        switch (dt_code) {
+            case SCAR_ZARR_DT_BOOL: le[0] = (i % 3u == 0u) ? 1u : 0u; break;
+            case SCAR_ZARR_DT_I8:   { int8_t   v = (i == 0u) ? INT8_MIN  : ((i == 1u) ? INT8_MAX  : (int8_t)(40.0 * w)); memcpy(le, &v, 1u); break; }
+            case SCAR_ZARR_DT_U8:   le[0] = (i == 0u) ? 0u : ((i == 1u) ? 255u : (uint8_t)(120.0 + 80.0 * w)); break;
+            case SCAR_ZARR_DT_I16:  { int16_t  v = (i == 0u) ? INT16_MIN : ((i == 1u) ? INT16_MAX : (int16_t)(9000.0 * w)); memcpy(le, &v, 2u); break; }
+            case SCAR_ZARR_DT_U16:  { uint16_t v = (i == 1u) ? UINT16_MAX : (uint16_t)(30000.0 + 15000.0 * w); memcpy(le, &v, 2u); break; }
+            case SCAR_ZARR_DT_I32:  { int32_t  v = (i == 0u) ? INT32_MIN : ((i == 1u) ? INT32_MAX : (int32_t)(500000.0 * w)); memcpy(le, &v, 4u); break; }
+            case SCAR_ZARR_DT_U32:  { uint32_t v = (i == 1u) ? UINT32_MAX : (uint32_t)(1000000.0 + 400000.0 * w); memcpy(le, &v, 4u); break; }
+            case SCAR_ZARR_DT_I64:  { int64_t  v = (i == 0u) ? INT64_MIN : ((i == 1u) ? INT64_MAX : (int64_t)(1000000000LL * (int64_t)(100.0 * w))); memcpy(le, &v, 8u); break; }
+            case SCAR_ZARR_DT_U64:  { uint64_t v = (i == 1u) ? UINT64_MAX : (uint64_t)(100000000000ULL + (uint64_t)((i + 1u) * 777777ULL)); memcpy(le, &v, 8u); break; }
+            case SCAR_ZARR_DT_F16:  { uint16_t h = (i == 0u) ? 0x8000u : ((i == 1u) ? 0x7C00u : scar_f32_to_f16_bits((float)(5.0 * w))); scar_st_u16(le, h); break; }
+            case SCAR_ZARR_DT_F32:  {
+                uint32_t b = (i == 0u) ? SCAR_IEEE_F32_NEG_ZERO_BITS : ((i == 1u) ? 0x7F800001u : scar_f32_to_bits((float)(10.0 * w)));
+                scar_st_u32(le, b);
+                break;
+            }
+            case SCAR_ZARR_DT_F64:  {
+                double v = ((i < 16u) ? 1e-120 : 1e+120) * (1.0 + 0.3 * w);
+                uint64_t b = (i == 1u) ? 0x7FF0000000000001ULL : scar_f64_to_bits(v);
+                scar_st_u64(le, b);
+                break;
+            }
+            case SCAR_ZARR_DT_C64:  {
+                scar_st_f32(le, (float)(3.0 * w));
+                scar_st_f32(le + 4u, (float)(2.0 * cos(0.13 * (double)i)));
+                break;
+            }
+            case SCAR_ZARR_DT_C128: {
+                double r = 1e-25 * (1.0 + 0.2 * w), im = 1e-25 * (0.5 + 0.2 * cos(0.13 * (double)i));
+                scar_st_u64(le, scar_f64_to_bits(r));
+                scar_st_u64(le + 8u, scar_f64_to_bits(im));
+                break;
+            }
+            default: break;
+        }
+        uint8_t* dst_e = dst + i * esz;
+        if (esz == 1u) {
+            dst_e[0] = le[0];
+        } else if (dt_code == SCAR_ZARR_DT_C64) {
+            scar_st_u32(dst_e,      scar_core_maybe_bswap32(scar_ld_u32(le),      big_endian));
+            scar_st_u32(dst_e + 4u, scar_core_maybe_bswap32(scar_ld_u32(le + 4u), big_endian));
+        } else if (dt_code == SCAR_ZARR_DT_C128) {
+            scar_st_u64(dst_e,      scar_core_maybe_bswap64(scar_ld_u64(le),      big_endian));
+            scar_st_u64(dst_e + 8u, scar_core_maybe_bswap64(scar_ld_u64(le + 8u), big_endian));
+        } else if (esz == 2u) {
+            scar_st_u16(dst_e, (uint16_t)scar_core_maybe_bswap16_u32(scar_ld_u16(le), big_endian));
+        } else if (esz == 4u) {
+            scar_st_u32(dst_e, scar_core_maybe_bswap32(scar_ld_u32(le), big_endian));
+        } else {
+            scar_st_u64(dst_e, scar_core_maybe_bswap64(scar_ld_u64(le), big_endian));
+        }
+    }
+}
+
 #ifdef __cplusplus
 }
 #endif

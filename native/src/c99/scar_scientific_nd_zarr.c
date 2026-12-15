@@ -960,23 +960,7 @@ int scar_nd_write_file(const char* path, const float* src, const uint64_t* shape
  * ============================================================================ */
 
 size_t scar_zarr_dtype_elem_bytes(ScarZarrDtype dtype) {
-    switch (dtype) {
-        case SCAR_ZARR_DTYPE_BOOL:
-        case SCAR_ZARR_DTYPE_I8:
-        case SCAR_ZARR_DTYPE_U8:   return 1u;
-        case SCAR_ZARR_DTYPE_I16:
-        case SCAR_ZARR_DTYPE_U16:
-        case SCAR_ZARR_DTYPE_F16:  return 2u;
-        case SCAR_ZARR_DTYPE_I32:
-        case SCAR_ZARR_DTYPE_U32:
-        case SCAR_ZARR_DTYPE_F32:  return 4u;
-        case SCAR_ZARR_DTYPE_I64:
-        case SCAR_ZARR_DTYPE_U64:
-        case SCAR_ZARR_DTYPE_F64:
-        case SCAR_ZARR_DTYPE_C64:  return 8u;
-        case SCAR_ZARR_DTYPE_C128: return 16u;
-        default:                   return 0u;
-    }
+    return (size_t)scar_core_zarr_dtype_elem_bytes((uint32_t)dtype);
 }
 
 int scar_stride_view_init_contiguous(
@@ -1007,13 +991,11 @@ int scar_stride_view_init_contiguous(
 }
 
 static inline int scar_dtype_is_int(ScarZarrDtype dt) {
-    return dt == SCAR_ZARR_DTYPE_BOOL || dt == SCAR_ZARR_DTYPE_I8 || dt == SCAR_ZARR_DTYPE_I16 ||
-           dt == SCAR_ZARR_DTYPE_I32 || dt == SCAR_ZARR_DTYPE_I64 || dt == SCAR_ZARR_DTYPE_U8 ||
-           dt == SCAR_ZARR_DTYPE_U16 || dt == SCAR_ZARR_DTYPE_U32 || dt == SCAR_ZARR_DTYPE_U64;
+    return scar_core_zarr_dtype_is_int((uint32_t)dt);
 }
 
 static inline int scar_dtype_is_complex(ScarZarrDtype dt) {
-    return dt == SCAR_ZARR_DTYPE_C64 || dt == SCAR_ZARR_DTYPE_C128;
+    return scar_core_zarr_dtype_is_complex((uint32_t)dt);
 }
 
 /* Validate stride view numel, complex 2*numel bound, raw_bytes <= UINT32_MAX, and int64 offset safety (C6/C7/M4) */
@@ -1056,6 +1038,9 @@ static int scar_stride_view_validate(const ScarStrideView* v, int for_write, uin
 
 static inline void scar_bswap_copy(uint8_t* dst, const uint8_t* src, size_t n, int do_swap) {
     if (!do_swap || n <= 1u) { memcpy(dst, src, n); return; }
+    if (n == 2u) { scar_st_u16(dst, (uint16_t)scar_core_bswap16_u32(scar_ld_u16(src))); return; }
+    if (n == 4u) { scar_st_u32(dst, scar_core_bswap32(scar_ld_u32(src))); return; }
+    if (n == 8u) { scar_st_u64(dst, scar_core_bswap64(scar_ld_u64(src))); return; }
     for (size_t i = 0u; i < n; ++i) dst[i] = src[n - 1u - i];
 }
 
@@ -1149,54 +1134,10 @@ static inline void scar_u64_bits_to_elem_le(uint64_t u, ScarZarrDtype dt, uint8_
     }
 }
 
-/* M3/BUG-06 fix: clamp EVERY integer/bool dtype to its exact domain [min_dt, max_dt] */
-static inline uint64_t scar_f64_to_u64_modular_pred(double x, ScarZarrDtype dt) {
-    if (!scar_isfinite_f64(x)) return 0ULL;
-    double r = nearbyint(x);
-    switch (dt) {
-        case SCAR_ZARR_DTYPE_BOOL: return (r >= 0.5) ? 1ULL : 0ULL;
-        case SCAR_ZARR_DTYPE_I8:
-            if (r < -128.0) r = -128.0;
-            if (r > 127.0) r = 127.0;
-            return (uint64_t)(int64_t)r;
-        case SCAR_ZARR_DTYPE_U8:
-            if (r < 0.0) r = 0.0;
-            if (r > 255.0) r = 255.0;
-            return (uint64_t)r;
-        case SCAR_ZARR_DTYPE_I16:
-            if (r < -32768.0) r = -32768.0;
-            if (r > 32767.0) r = 32767.0;
-            return (uint64_t)(int64_t)r;
-        case SCAR_ZARR_DTYPE_U16:
-            if (r < 0.0) r = 0.0;
-            if (r > 65535.0) r = 65535.0;
-            return (uint64_t)r;
-        case SCAR_ZARR_DTYPE_I32:
-            if (r < -2147483648.0) r = -2147483648.0;
-            if (r > 2147483647.0) r = 2147483647.0;
-            return (uint64_t)(int64_t)r;
-        case SCAR_ZARR_DTYPE_U32:
-            if (r < 0.0) r = 0.0;
-            if (r > 4294967295.0) r = 4294967295.0;
-            return (uint64_t)r;
-        case SCAR_ZARR_DTYPE_I64:
-            if (r <= -9223372036854775808.0) return (uint64_t)INT64_MIN;
-            if (r >=  9223372036854775808.0) return (uint64_t)INT64_MAX;
-            return (uint64_t)(int64_t)r;
-        case SCAR_ZARR_DTYPE_U64:
-            if (r <= 0.0) return 0ULL;
-            if (r >= 18446744073709551616.0) return UINT64_MAX;
-            return (uint64_t)r;
-        default:
-            return 0ULL;
-    }
-}
+/* Single-source bit-exact integer modular predictor lives in scar_math_2e_core.inc
+ * (scar_core_f32_exp2_to_u64_modular_pred), guaranteeing 0-ULP parity across C11, CUDA & Metal MSL. */
 
-typedef struct {
-    uint32_t elem_idx;
-    uint32_t pad0;
-    uint64_t payload_u64;
-} ScarZarrPatchEntryU64;
+/* ScarZarrPatchEntryU64 lives canonically in scar_gpu_abi_structs.inc / scar_scientific_codec.h */
 
 static inline ScarZarrPatchEntryU64 zarr_ld_patch(const uint8_t* base, uint32_t idx) {
     ScarZarrPatchEntryU64 e;
@@ -1266,10 +1207,9 @@ size_t scar_zarr3_nd_max_encoded_bytes(const ScarStrideView* src_view, const Sca
 }
 
 static inline double scar_ldexp_f32_to_f64_finite_safe(float f, int exp2_val) {
-    double d = ldexp((double)f, exp2_val);
-    if (scar_isfinite_f32(f) && !scar_isfinite_f64(d) && !scar_isnan_f64(d)) {
-        d = (d < 0.0) ? -DBL_MAX : DBL_MAX;
-    }
+    uint64_t bits = scar_core_f32_ldexp_to_f64_bits(f, exp2_val, 1);
+    double d = 0.0;
+    memcpy(&d, &bits, sizeof(double));
     return d;
 }
 
@@ -1559,10 +1499,8 @@ size_t scar_zarr3_nd_encode_strided(
             for (uint64_t i = 0ULL; i < numel; ++i) {
                 scar_read_strided_elem(src_view, coords, elem);
                 uint64_t orig_u = scar_elem_le_to_u64_bits(elem, src_view->dtype);
-                double pred_d = ((zflags & SCAR_ZND_FLAG_F64_EXP2E) != 0u)
-                                    ? ldexp((double)f32_rec[i], exp2_d)
-                                    : (double)f32_rec[i];
-                uint64_t pred_u = scar_f64_to_u64_modular_pred(pred_d, src_view->dtype);
+                int eff_exp2 = ((zflags & SCAR_ZND_FLAG_F64_EXP2E) != 0u) ? exp2_d : 0;
+                uint64_t pred_u = scar_core_f32_exp2_to_u64_modular_pred(f32_rec[i], eff_exp2, (uint32_t)src_view->dtype);
                 uint64_t delta_u = orig_u - pred_u;
                 if (delta_u != 0ULL) {
                     patches[np].elem_idx = (uint32_t)i;
@@ -1612,13 +1550,11 @@ size_t scar_zarr3_nd_encode_strided(
                     }
                 } else { /* F64 or C128 */
                     uint32_t n_parts = (src_view->dtype == SCAR_ZARR_DTYPE_C128) ? 2u : 1u;
+                    int eff_exp2 = ((zflags & SCAR_ZND_FLAG_F64_EXP2E) != 0u) ? exp2_d : 0;
                     for (uint32_t part = 0u; part < n_parts; ++part) {
                         size_t fi = (size_t)(n_parts * i + part);
-                        double pred_d = ((zflags & SCAR_ZND_FLAG_F64_EXP2E) != 0u)
-                                            ? scar_ldexp_f32_to_f64_finite_safe(f32_rec[fi], exp2_d)
-                                            : (double)f32_rec[fi];
                         uint64_t ob = scar_ld_u64(elem + (size_t)part * 8u);
-                        uint64_t pb = scar_ld_u64(&pred_d);
+                        uint64_t pb = scar_core_f32_ldexp_to_f64_bits(f32_rec[fi], eff_exp2, 1);
                         if (ob != pb) {
                             patches[np].elem_idx = (uint32_t)fi;
                             patches[np].pad0 = 0u;
@@ -2131,8 +2067,8 @@ int scar_zarr3_nd_decode_strided(
         uint8_t elem[16];
         memset(elem, 0, sizeof(elem));
         if (scar_dtype_is_int(dst_view->dtype)) {
-            double pred_d = has_exp ? ldexp((double)f32_rec[i], hdr.f64_exp2_val) : (double)f32_rec[i];
-            uint64_t u = scar_f64_to_u64_modular_pred(pred_d, dst_view->dtype);
+            int eff_exp2 = has_exp ? hdr.f64_exp2_val : 0;
+            uint64_t u = scar_core_f32_exp2_to_u64_modular_pred(f32_rec[i], eff_exp2, (uint32_t)dst_view->dtype);
             if (has_u64_patch && pcur < np) {
                 ScarZarrPatchEntryU64 pe = zarr_ld_patch(patches_bytes, pcur);
                 if (pe.elem_idx == (uint32_t)i) { u += pe.payload_u64; ++pcur; }
@@ -2153,8 +2089,7 @@ int scar_zarr3_nd_decode_strided(
             }
             scar_st_u32(elem, fb);
         } else if (dst_view->dtype == SCAR_ZARR_DTYPE_F64) {
-            double d = has_exp ? scar_ldexp_f32_to_f64_finite_safe(f32_rec[i], hdr.f64_exp2_val) : (double)f32_rec[i];
-            uint64_t db = scar_ld_u64(&d);
+            uint64_t db = scar_core_f32_ldexp_to_f64_bits(f32_rec[i], has_exp ? hdr.f64_exp2_val : 0, 1);
             if (has_f64_patch && pcur < np) {
                 ScarZarrPatchEntryU64 pe = zarr_ld_patch(patches_bytes, pcur);
                 if (pe.elem_idx == (uint32_t)i) { db = pe.payload_u64; ++pcur; }
@@ -2171,8 +2106,7 @@ int scar_zarr3_nd_decode_strided(
             }
         } else if (dst_view->dtype == SCAR_ZARR_DTYPE_C128) {
             for (uint32_t part = 0u; part < 2u; ++part) {
-                double d = has_exp ? scar_ldexp_f32_to_f64_finite_safe(f32_rec[2u * i + part], hdr.f64_exp2_val) : (double)f32_rec[2u * i + part];
-                uint64_t db = scar_ld_u64(&d);
+                uint64_t db = scar_core_f32_ldexp_to_f64_bits(f32_rec[2u * i + part], has_exp ? hdr.f64_exp2_val : 0, 1);
                 if (has_f64_patch && pcur < np) {
                     ScarZarrPatchEntryU64 pe = zarr_ld_patch(patches_bytes, pcur);
                     if (pe.elem_idx == (uint32_t)(2u * i + part)) { db = pe.payload_u64; ++pcur; }

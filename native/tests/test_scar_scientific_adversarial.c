@@ -32,6 +32,7 @@
 
 #include <assert.h>
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -5937,6 +5938,355 @@ static int test_t18_m56_acceleration(void) {
     return 0;
 }
 
+/* ============================================================================
+ * T19: P4 3D Scientific Codec (SCARNDv1 + SZR6 v2 14-Dtype) GPU Acceleration
+ *      & Single-Source Bit-Exact IEEE-754 Converters (C11 / Metal / CUDA)
+ * ============================================================================ */
+static int test_t19_p4_gpu_3d_and_szr6_v2(void) {
+    /* T19(a): Single-source pure-integer IEEE-754 converters (scar_core_f32_ldexp_to_f64_bits & modular int pred) */
+    {
+        const struct { float v; int e; int clamp; } f64_cases[] = {
+            {  0.0f,         0, 1 },
+            { -0.0f,         0, 1 },
+            {  1.0f,      -1074, 1 }, /* exact DBL_TRUE_MIN = 2^-1074 */
+            {  1.0f,      -1075, 1 }, /* exact 0.5 * 2^-1074 -> RNE ties to even 0.0 */
+            {  1.5f,      -1075, 1 }, /* 0.75 * 2^-1074 -> RNE rounds up to 2^-1074 */
+            {  3.0f,      -1075, 1 }, /* 1.5 * 2^-1074 -> RNE ties to even 2 * 2^-1074 */
+            { -1.25f,     -1022, 1 }, /* binary64 normal boundary */
+            {  1.0e-42f,   -900, 1 }, /* f32 subnormal -> f64 subnormal */
+            {  1.0e-42f,    500, 1 }, /* f32 subnormal -> f64 normal */
+            {  FLT_MAX,    1024, 1 }, /* finite overflow -> +DBL_MAX */
+            { -FLT_MAX,    1024, 1 }, /* finite overflow -> -DBL_MAX */
+            {  FLT_MAX,    1024, 0 }, /* unclamped overflow -> +Inf */
+            {  INFINITY,   -100, 1 },
+            { -INFINITY,    100, 1 }
+        };
+        for (size_t i = 0u; i < sizeof(f64_cases) / sizeof(f64_cases[0]); ++i) {
+            uint64_t got = scar_core_f32_ldexp_to_f64_bits(f64_cases[i].v, f64_cases[i].e, f64_cases[i].clamp);
+            double ref_d = ldexp((double)f64_cases[i].v, f64_cases[i].e);
+            if (f64_cases[i].clamp && isfinite(f64_cases[i].v) && !isfinite(ref_d) && !isnan(ref_d)) {
+                ref_d = (ref_d < 0.0) ? -DBL_MAX : DBL_MAX;
+            }
+            uint64_t ref = scar_f64_to_bits(ref_d);
+            CHECK(got == ref, "T19(a) scar_core_f32_ldexp_to_f64_bits 0-ULP bit-exact vs libm ldexp");
+        }
+        /* NaN preservation & INT_MAX/INT_MIN exponent clamping (zero signed int overflow UB) */
+        uint64_t nan_b = scar_core_f32_ldexp_to_f64_bits(scar_bits_to_f32(0x7FC12345u), 0, 1);
+        CHECK((nan_b & 0x7FF0000000000000ULL) == 0x7FF0000000000000ULL &&
+              (nan_b & 0x000FFFFFFFFFFFFFULL) != 0ULL,
+              "T19(a) scar_core_f32_ldexp_to_f64_bits preserves NaN");
+        CHECK(scar_core_f32_ldexp_to_f64_bits(1.0f, INT_MAX, 1) == scar_f64_to_bits(DBL_MAX) &&
+              scar_core_f32_ldexp_to_f64_bits(-1.0f, INT_MAX, 1) == scar_f64_to_bits(-DBL_MAX) &&
+              scar_core_f32_ldexp_to_f64_bits(1.0f, INT_MAX, 0) == 0x7FF0000000000000ULL &&
+              scar_core_f32_ldexp_to_f64_bits(1.0e-42f, INT_MIN, 1) == 0ULL &&
+              scar_core_f32_ldexp_to_f64_bits(-1.0e-42f, INT_MIN, 1) == 0x8000000000000000ULL,
+              "T19(a) scar_core_f32_ldexp_to_f64_bits handles INT_MAX/INT_MIN exp2_val without UB");
+
+        /* Integer modular prediction RNE ties & domain clamps across all 9 integer/bool dtypes */
+        CHECK(scar_core_f32_exp2_to_u64_modular_pred(0.5f, 0, SCAR_ZARR_DT_BOOL) == 0ULL,
+              "T19(a) BOOL RNE 0.5 -> 0");
+        CHECK(scar_core_f32_exp2_to_u64_modular_pred(0.50000006f, 0, SCAR_ZARR_DT_BOOL) == 1ULL,
+              "T19(a) BOOL RNE 0.50000006 -> 1");
+        CHECK(scar_core_f32_exp2_to_u64_modular_pred(-1.5f, 0, SCAR_ZARR_DT_I8) == (uint64_t)(int64_t)(-2),
+              "T19(a) I8 RNE -1.5 -> -2");
+        CHECK(scar_core_f32_exp2_to_u64_modular_pred(-2.5f, 0, SCAR_ZARR_DT_I8) == (uint64_t)(int64_t)(-2),
+              "T19(a) I8 RNE -2.5 -> -2");
+        CHECK(scar_core_f32_exp2_to_u64_modular_pred(1.0f, 63, SCAR_ZARR_DT_I64) == (uint64_t)INT64_MAX,
+              "T19(a) I64 +2^63 clamps to INT64_MAX");
+        CHECK(scar_core_f32_exp2_to_u64_modular_pred(-1.0f, 63, SCAR_ZARR_DT_I64) == (uint64_t)INT64_MIN,
+              "T19(a) I64 -2^63 clamps to INT64_MIN");
+        CHECK(scar_core_f32_exp2_to_u64_modular_pred(1.0f, 64, SCAR_ZARR_DT_U64) == UINT64_MAX,
+              "T19(a) U64 +2^64 clamps to UINT64_MAX");
+        CHECK(scar_core_f32_exp2_to_u64_modular_pred(-1.0f, 5, SCAR_ZARR_DT_U64) == 0ULL,
+              "T19(a) U64 negative clamps to 0");
+        CHECK(scar_core_f32_exp2_to_u64_modular_pred(INFINITY, 0, SCAR_ZARR_DT_I32) == 0ULL &&
+              scar_core_f32_exp2_to_u64_modular_pred(NAN, 0, SCAR_ZARR_DT_U32) == 0ULL,
+              "T19(a) non-finite int pred returns 0");
+    }
+
+#if defined(SCAR_HAS_METAL)
+    if (scar_metal_is_available()) {
+        /* T19(b): Metal Zero-Copy SCARNDv1 3D Decode (compressed + zero_fiber + 3D spikes sNaN/-0.0/Inf + RAW_BYPASS + extreme) */
+        {
+            const uint64_t sh[3] = {16ULL, 32ULL, 128ULL};
+            const size_t m_sp = 32u * 128u;
+            const size_t total = 16u * m_sp;
+            float* cube    = (float*)calloc(total, sizeof(float));
+            float* rec_cpu = (float*)calloc(total, sizeof(float));
+            float* rec_gpu = (float*)calloc(total, sizeof(float));
+            CHECK(cube && rec_cpu && rec_gpu, "T19(b) alloc");
+            uint32_t sp_idx[4] = {0u, 0u, 0u, 0u};
+            uint32_t sp_bits[4] = {0u, 0u, 0u, 0u};
+            scar_test_fill_p4_nd_cube_and_spikes(cube, 16u, 32u, 128u, sp_idx, sp_bits);
+
+            ScarNDConfig ncfg;
+            scar_nd_default_config(&ncfg, 6u, SCAR_SCI2D_CODEC_D4_VQ4);
+            ncfg.max_3d_spikes = 64u;
+            ncfg.spatial_cfg.abs_tolerance = 0.5; /* Bounded mode guarantees all specials (sNaN/-0.0) + outliers emit as 3D spikes while staying compressed */
+            size_t cap = scar_nd_max_encoded_bytes(sh, 3u, &ncfg);
+            uint8_t* blob = (uint8_t*)scar_aligned_alloc64(cap);
+            CHECK(blob != NULL, "T19(b) blob alloc");
+            size_t blen = scar_nd_encode_to_buf(cube, sh, 3u, &ncfg, NULL, blob, cap);
+            CHECK(blen > 0u, "T19(b) ND encode ok");
+            ScarNDMmapView nv;
+            CHECK(scar_nd_bind_view(blob, blen, 1, &nv) == 0, "T19(b) ND bind ok");
+            CHECK((nv.hdr.flags & SCAR_ND_FLAG_RAW_BYPASS) == 0u &&
+                  (nv.hdr.flags & SCAR_ND_FLAG_ZERO_FIBER) != 0u &&
+                  (nv.hdr.flags & SCAR_ND_FLAG_HAS_SPIKES3D) != 0u,
+                  "T19(b) SCARNDv1 compressed with zero_fiber & spikes3d active");
+            CHECK(scar_nd_decode_from_buf(blob, blen, NULL, rec_cpu, total, NULL, NULL) == total, "T19(b) CPU decode ok");
+            CHECK(scar_metal_nd_decode_zerocopy(&nv, rec_gpu, total) == 0, "T19(b) Metal ND decode ok");
+            for (int s = 0; s < 4; ++s) {
+                CHECK(scar_ld_u32(&rec_cpu[sp_idx[s]]) == sp_bits[s] &&
+                      scar_ld_u32(&rec_gpu[sp_idx[s]]) == sp_bits[s],
+                      "T19(b) Metal ND 3D spike bit-exact (sNaN/-0.0/+Inf/outlier)");
+            }
+            for (uint32_t t = 0u; t < 16u; ++t) {
+                for (uint32_t y = 0u; y < 6u; ++y) {
+                    for (uint32_t x = 0u; x < 128u; ++x) {
+                        size_t idx = (size_t)t * m_sp + (size_t)y * 128u + x;
+                        CHECK(scar_ld_u32(&rec_gpu[idx]) == 0u, "T19(b) Metal ND zero-fiber exact +0.0f");
+                    }
+                }
+            }
+            double max_rel = 0.0;
+            for (size_t i = 0u; i < total; ++i) {
+                uint32_t cb = scar_ld_u32(&rec_cpu[i]), gb = scar_ld_u32(&rec_gpu[i]);
+                if (cb == gb) continue;
+                CHECK(isfinite(rec_cpu[i]) && isfinite(rec_gpu[i]), "T19(b) Metal ND non-spike voxel finite");
+                double r = fabs((double)rec_cpu[i] - (double)rec_gpu[i]) / fmax(fabs((double)rec_cpu[i]), 1e-6);
+                if (r > max_rel) max_rel = r;
+            }
+            CHECK(max_rel < 1e-5, "T19(b) Metal ND compressed 3D decode matches CPU (< 1e-5 rel)");
+
+            /* Fail-closed checks: small cap, corrupt flags, forged spatial_view.hdr.num_blocks / blocks_per_row / spatial_off */
+            CHECK(scar_metal_nd_decode_zerocopy(&nv, rec_gpu, total - 1u) != 0, "T19(b) Metal ND rejects small cap");
+            ScarNDMmapView nv_bad = nv;
+            nv_bad.hdr.flags |= 0x80u;
+            CHECK(scar_metal_nd_decode_zerocopy(&nv_bad, rec_gpu, total) != 0, "T19(b) Metal ND rejects unknown flags");
+            nv_bad = nv;
+            nv_bad.spatial_view.hdr.num_blocks = 0u;
+            CHECK(scar_metal_nd_decode_zerocopy(&nv_bad, rec_gpu, total) != 0, "T19(b) Metal ND rejects forged num_blocks=0");
+            nv_bad = nv;
+            nv_bad.spatial_view.blocks_per_row = 0u;
+            CHECK(scar_metal_nd_decode_zerocopy(&nv_bad, rec_gpu, total) != 0, "T19(b) Metal ND rejects forged blocks_per_row=0");
+            nv_bad = nv;
+            nv_bad.hdr.sc2d_offset = 32u;
+            CHECK(scar_metal_nd_decode_zerocopy(&nv_bad, rec_gpu, total) != 0, "T19(b) Metal ND rejects forged sc2d_offset<64");
+
+            /* RAW_BYPASS 3D volume (exact lossless incompressible) */
+            ScarNDConfig rcfg;
+            scar_nd_default_config(&rcfg, 4u, SCAR_SCI2D_CODEC_GOSSET_E8);
+            rcfg.spatial_cfg.exact_lossless = 1;
+            const uint64_t rsh[3] = {4ULL, 4ULL, 16ULL};
+            const size_t rtot = 4u * 4u * 16u;
+            float r_in[256], r_gpu[256];
+            for (uint32_t i = 0u; i < rtot; ++i) {
+                uint32_t bits = 0x3F800000u ^ (uint32_t)(scar_splitmix64((uint64_t)i + 77ULL) & 0x007FFFFFu);
+                memcpy(&r_in[i], &bits, 4u);
+            }
+            size_t rcap = scar_nd_max_encoded_bytes(rsh, 3u, &rcfg);
+            uint8_t* rblob = (uint8_t*)malloc(rcap);
+            CHECK(rblob != NULL, "T19(b) rblob alloc");
+            size_t rlen = scar_nd_encode_to_buf(r_in, rsh, 3u, &rcfg, NULL, rblob, rcap);
+            ScarNDMmapView rnv;
+            CHECK(rlen > 0u && scar_nd_bind_view(rblob, rlen, 1, &rnv) == 0 &&
+                  (rnv.hdr.flags & SCAR_ND_FLAG_RAW_BYPASS) != 0u,
+                  "T19(b) RAW_BYPASS ND encoded");
+            CHECK(scar_metal_nd_decode_zerocopy(&rnv, r_gpu, rtot) == 0, "T19(b) Metal ND RAW_BYPASS ok");
+            CHECK(memcmp(r_in, r_gpu, rtot * sizeof(float)) == 0, "T19(b) Metal ND RAW_BYPASS 0-ULP bit-exact");
+            free(rblob);
+            free(blob); free(cube); free(rec_cpu); free(rec_gpu);
+        }
+
+        /* T19(c): Metal Zero-Copy 3D Tucker Projection (normal + extreme 1e-40f/1e+35f MslDdExp fallback) */
+        {
+            const uint32_t d0 = 12u, m_sp = 512u, k_sp = 5u;
+            float* w3d   = (float*)calloc((size_t)d0 * m_sp, sizeof(float));
+            float* uspec = (float*)calloc((size_t)d0 * k_sp, sizeof(float));
+            float* e_cpu = (float*)calloc((size_t)k_sp * m_sp, sizeof(float));
+            float* e_gpu = (float*)calloc((size_t)k_sp * m_sp, sizeof(float));
+            CHECK(w3d && uspec && e_cpu && e_gpu, "T19(c) alloc");
+            for (int mode = 0; mode < 2; ++mode) {
+                float amp = (mode == 0) ? 1.0f : 1e-40f;
+                for (uint32_t t = 0u; t < d0; ++t) {
+                    for (uint32_t k = 0u; k < k_sp; ++k) {
+                        uspec[t * k_sp + k] = (mode == 0)
+                            ? (0.25f * cosf(0.31f * (float)(t + 1u) * (float)(k + 1u)))
+                            : ((t == 0u) ? 1e+35f : 0.25f * sinf((float)(t + k + 1u)));
+                    }
+                    for (uint32_t m = 0u; m < m_sp; ++m) {
+                        w3d[t * m_sp + m] = amp * (1.0f + 0.5f * sinf(0.13f * (float)t + 0.07f * (float)m));
+                    }
+                }
+                for (uint32_t k = 0u; k < k_sp; ++k) {
+                    for (uint32_t m = 0u; m < m_sp; ++m) {
+                        double acc = 0.0;
+                        for (uint32_t t = 0u; t < d0; ++t) {
+                            acc += (double)uspec[t * k_sp + k] * (double)w3d[t * m_sp + m];
+                        }
+                        e_cpu[k * m_sp + m] = scar_clamp_f64_to_f32(acc);
+                    }
+                }
+                CHECK(scar_metal_nd_project_3d_zerocopy(w3d, uspec, d0, m_sp, k_sp, e_gpu) == 0,
+                      "T19(c) Metal ND project_3d ok");
+                double max_rel = 0.0;
+                for (size_t i = 0u; i < (size_t)k_sp * m_sp; ++i) {
+                    CHECK(isfinite(e_gpu[i]), "T19(c) Metal ND project_3d finite");
+                    double r = fabs((double)e_cpu[i] - (double)e_gpu[i]) / fmax(fabs((double)e_cpu[i]), 1e-44);
+                    if (r > max_rel) max_rel = r;
+                }
+                CHECK(max_rel < 1e-5, "T19(c) Metal ND project_3d matches FP64 CPU (< 1e-5 rel, normal & 1e-40/1e+35)");
+            }
+            CHECK(scar_metal_nd_project_3d_zerocopy(w3d, uspec, d0, m_sp, k_sp, w3d) != 0,
+                  "T19(c) Metal ND project_3d rejects aliased output");
+            free(w3d); free(uspec); free(e_cpu); free(e_gpu);
+
+            /* P4-R2 Adversarial Metal FTZ repros (d0 = 2048):
+             * (1) 1024 cancelling pairs at ~2^-42 -> exact 2^-120 (0x03800000u, NOT 0.0f FTZ!)
+             * (2) 2^25 * 2^-95 + 2047 * (2^25 * max_subnormal) -> exact 0x1C800008u (NOT 0x1C800000u!) */
+            {
+                const uint32_t d0_ftz = 2048u, m_ftz = 4u, k_ftz = 1u;
+                float* fw = (float*)calloc((size_t)d0_ftz * m_ftz, sizeof(float));
+                float* fu = (float*)calloc((size_t)d0_ftz * k_ftz, sizeof(float));
+                float* fe = (float*)calloc((size_t)k_ftz * m_ftz, sizeof(float));
+                CHECK(fw && fu && fe, "T19(c) ftz repro alloc");
+
+                for (uint32_t j = 0u; j < 1024u; ++j) {
+                    fu[2u * j]      = scar_bits_to_f32(0x2A800001u);
+                    fu[2u * j + 1u] = scar_bits_to_f32(0xAA800002u);
+                    for (uint32_t m = 0u; m < m_ftz; ++m) {
+                        fw[(size_t)(2u * j)      * m_ftz + m] = scar_bits_to_f32(0x2A800001u);
+                        fw[(size_t)(2u * j + 1u) * m_ftz + m] = scar_bits_to_f32(0x2A800000u);
+                    }
+                }
+                CHECK(scar_metal_nd_project_3d_zerocopy(fw, fu, d0_ftz, m_ftz, k_ftz, fe) == 0,
+                      "T19(c) Metal FTZ repro 1 ok");
+                for (uint32_t m = 0u; m < m_ftz; ++m) {
+                    CHECK(scar_f32_to_bits(fe[m]) == 0x03800000u,
+                          "T19(c) P4-R2 Metal FTZ repro 1 exact 2^-120 (0x03800000u, zero FTZ collapse)");
+                }
+
+                const float p2_25 = ldexpf(1.0f, 25);
+                const float p2_m95 = ldexpf(1.0f, -95);
+                const float max_sub = scar_bits_to_f32(0x007FFFFFu);
+                fu[0] = p2_25;
+                for (uint32_t m = 0u; m < m_ftz; ++m) fw[m] = p2_m95;
+                for (uint32_t t = 1u; t < d0_ftz; ++t) {
+                    fu[t] = p2_25;
+                    for (uint32_t m = 0u; m < m_ftz; ++m) fw[(size_t)t * m_ftz + m] = max_sub;
+                }
+                CHECK(scar_metal_nd_project_3d_zerocopy(fw, fu, d0_ftz, m_ftz, k_ftz, fe) == 0,
+                      "T19(c) Metal FTZ repro 2 ok");
+                for (uint32_t m = 0u; m < m_ftz; ++m) {
+                    CHECK(scar_f32_to_bits(fe[m]) == 0x1C800008u,
+                          "T19(c) P4-R2 Metal FTZ repro 2 exact 0x1C800008u (zero subnormal FTZ erasure)");
+                }
+                free(fw); free(fu); free(fe);
+            }
+        }
+
+        /* T19(d): Metal Zero-Copy SZR6 v2 Decode across ALL 14 Zarr v3 Dtypes (LE & BE, 3D Tucker, 2D, RAW_CHUNK, lossless & 300-dec F64 lossy) */
+        {
+            const uint64_t sh3[3] = {6ULL, 8ULL, 16ULL}; /* 768 elems -> triggers 3D ND_TUCKER on non-complex */
+            const size_t n3 = 6u * 8u * 16u;
+            ScarSci2DConfig zcfg;
+            scar_sci2d_default_config(&zcfg, SCAR_SCI2D_CODEC_D4_VQ4);
+
+            for (int dt_i = 0; dt_i <= (int)SCAR_ZARR_DTYPE_C128; ++dt_i) {
+                ScarZarrDtype dt = (ScarZarrDtype)dt_i;
+                size_t esz = scar_zarr_dtype_elem_bytes(dt);
+                size_t raw_b = n3 * esz;
+                uint8_t* src_b = (uint8_t*)calloc(raw_b, 1u);
+                uint8_t* cpu_b = (uint8_t*)calloc(raw_b, 1u);
+                uint8_t* gpu_b = (uint8_t*)calloc(raw_b, 1u);
+                CHECK(src_b && cpu_b && gpu_b, "T19(d) alloc dtype");
+
+                for (int be = 0; be < 2; ++be) {
+                    scar_test_fill_p4_szr6_dtype_buf(src_b, n3, (uint32_t)dt, be);
+
+                    ScarStrideView vs, vd_cpu;
+                    CHECK(scar_stride_view_init_contiguous(&vs, src_b, sh3, 3u, dt, be) == 0 &&
+                          scar_stride_view_init_contiguous(&vd_cpu, cpu_b, sh3, 3u, dt, be) == 0,
+                          "T19(d) init views");
+                    size_t zcap = scar_zarr3_nd_max_encoded_bytes(&vs, &zcfg);
+                    uint8_t* zbuf = (uint8_t*)malloc(zcap);
+                    CHECK(zbuf != NULL, "T19(d) alloc zbuf");
+
+                    /* Mode 1: Lossless (0-ULP bit-exact vs src AND CPU across all 14 dtypes LE & BE!) */
+                    size_t zl = scar_zarr3_nd_encode_strided(&vs, &zcfg, 1, NULL, zbuf, zcap);
+                    CHECK(zl > 0u, "T19(d) lossless encode ok");
+                    memset(cpu_b, 0xA5, raw_b);
+                    memset(gpu_b, 0x5A, raw_b);
+                    CHECK(scar_zarr3_nd_decode_strided(zbuf, zl, NULL, &vd_cpu) == 0, "T19(d) CPU lossless decode ok");
+                    CHECK(scar_metal_zarr3_nd_decode_contig_zerocopy(zbuf, zl, gpu_b, raw_b, dt, be) == 0,
+                          "T19(d) Metal SZR6 v2 lossless decode ok");
+                    CHECK(memcmp(src_b, gpu_b, raw_b) == 0 && memcmp(cpu_b, gpu_b, raw_b) == 0,
+                          "T19(d) Metal SZR6 v2 lossless 0-ULP bit-exact across all 14 dtypes LE & BE");
+
+                    /* Mode 2: Lossy compressed (tests F64_EXP2E + sparse F64_PATCH + ND_TUCKER + SC2DSCAR v2) */
+                    zl = scar_zarr3_nd_encode_strided(&vs, &zcfg, 0, NULL, zbuf, zcap);
+                    CHECK(zl > 0u, "T19(d) lossy encode ok");
+                    memset(cpu_b, 0xA5, raw_b);
+                    memset(gpu_b, 0x5A, raw_b);
+                    CHECK(scar_zarr3_nd_decode_strided(zbuf, zl, NULL, &vd_cpu) == 0, "T19(d) CPU lossy decode ok");
+                    CHECK(scar_metal_zarr3_nd_decode_contig_zerocopy(zbuf, zl, gpu_b, raw_b, dt, be) == 0,
+                          "T19(d) Metal SZR6 v2 lossy decode ok");
+                    if (dt == SCAR_ZARR_DTYPE_F64 && be == 0) {
+                        /* Verify 240-decade F64 (1e-120 & 1e+120) preserved with <1e-4 rel vs CPU and sNaN exact! */
+                        const double* cd = (const double*)cpu_b;
+                        const double* gd = (const double*)gpu_b;
+                        CHECK(scar_ld_u64(gpu_b + 8u) == 0x7FF0000000000001ULL,
+                              "T19(d) Metal SZR6 v2 F64 lossy preserved sNaN bit-exact via F64_PATCH");
+                        for (size_t i = 0u; i < n3; ++i) {
+                            if (i == 1u) continue;
+                            CHECK(isfinite(gd[i]), "T19(d) Metal SZR6 v2 F64 lossy finite");
+                            double r = fabs(cd[i] - gd[i]) / fmax(fabs(cd[i]), 1e-300);
+                            CHECK(r < 1e-4, "T19(d) Metal SZR6 v2 F64 lossy matches CPU (<1e-4 rel)");
+                        }
+                    }
+
+                    /* Fail-closed checks on first dtype */
+                    if (dt_i == 0 && be == 0) {
+                        CHECK(scar_metal_zarr3_nd_decode_contig_zerocopy(zbuf, zl, gpu_b, raw_b - 1u, dt, be) != 0,
+                              "T19(d) Metal SZR6 rejects undersized dst");
+                        CHECK(scar_metal_zarr3_nd_decode_contig_zerocopy(zbuf, zl, gpu_b, raw_b, SCAR_ZARR_DTYPE_F32, be) != 0,
+                              "T19(d) Metal SZR6 rejects dtype mismatch");
+                        zbuf[zl - 1u] ^= 0xFFu;
+                        CHECK(scar_metal_zarr3_nd_decode_contig_zerocopy(zbuf, zl, gpu_b, raw_b, dt, be) != 0,
+                              "T19(d) Metal SZR6 rejects corrupted CRC");
+                    }
+                    free(zbuf);
+                }
+                free(src_b); free(cpu_b); free(gpu_b);
+            }
+
+            /* RAW_CHUNK (<= 32 elems) in Big-Endian F64 + C128 */
+            const uint64_t sh_sm[1] = {16ULL};
+            double sm_in[16], sm_gpu[16];
+            for (int i = 0; i < 16; ++i) {
+                double v = (double)(i - 7) * 1.25;
+                uint64_t b = scar_core_bswap64(scar_f64_to_bits(v));
+                memcpy(&sm_in[i], &b, 8u);
+            }
+            ScarStrideView vsm;
+            scar_stride_view_init_contiguous(&vsm, sm_in, sh_sm, 1u, SCAR_ZARR_DTYPE_F64, 1);
+            size_t sm_cap = scar_zarr3_nd_max_encoded_bytes(&vsm, &zcfg);
+            uint8_t* sm_z = (uint8_t*)malloc(sm_cap);
+            CHECK(sm_z != NULL, "T19(d) sm alloc");
+            size_t sm_l = scar_zarr3_nd_encode_strided(&vsm, &zcfg, 1, NULL, sm_z, sm_cap);
+            CHECK(sm_l > 0u && scar_metal_zarr3_nd_decode_contig_zerocopy(sm_z, sm_l, sm_gpu, sizeof(sm_gpu), SCAR_ZARR_DTYPE_F64, 1) == 0 &&
+                  memcmp(sm_in, sm_gpu, sizeof(sm_in)) == 0,
+                  "T19(d) Metal SZR6 v2 RAW_CHUNK Big-Endian F64 0-ULP bit-exact");
+            free(sm_z);
+        }
+    }
+#endif
+
+    printf("[PASS] T19: P4 3D SCARNDv1 + SZR6 v2 (14-Dtype LE/BE) Single-Source IEEE-754 & Metal Zero-Copy GPU\n");
+    return 0;
+}
+
 int main(void) {
 #if defined(SCAR_HAS_METAL) && SCAR_HAS_METAL
     if (!scar_metal_is_available()) {
@@ -5967,6 +6317,7 @@ int main(void) {
     if (test_t16_m71_scache_uscar_recall_and_abstention() != 0) return 1;
     if (test_t17_m72_hardening() != 0) return 1;
     if (test_t18_m56_acceleration() != 0) return 1;
-    printf("=== ALL 18 ADVERSARIAL GATES PASSED (%d assertions, 0 failures) ===\n", g_checks_passed);
+    if (test_t19_p4_gpu_3d_and_szr6_v2() != 0) return 1;
+    printf("=== ALL 19 ADVERSARIAL GATES PASSED (%d assertions, 0 failures) ===\n", g_checks_passed);
     return 0;
 }

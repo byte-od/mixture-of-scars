@@ -35,20 +35,29 @@
 using MetalSci2DGatherParams = ScarGpuSci2DGatherParams;
 using MetalSci2DQuantParams  = ScarGpuSci2DQuantParams;
 using MetalObliqueProjParams = ScarGpuObliqueProjParams;
+using MetalNdSynthParams     = ScarGpuNdSynthParams;
+using MetalNdProjParams      = ScarGpuNdProjParams;
+using MetalSzr6UnpackParams  = ScarGpuSzr6UnpackParams;
 
-static const char* const kSciMetalKernelNames[6] = {
+static const char* const kSciMetalKernelNames[] = {
     "scar_metal_sci2d_gather_kernel",
     "scar_metal_sci2d_decode_kernel",
     "scar_metal_sci2d_quantize_blocks_kernel",
     "scar_metal_oblique_proj_apply_kernel",
     "scar_metal_oblique_proj_apply_tiled32_r16_kernel",
-    "scar_metal_oblique_proj_apply_tiled32_kernel"
+    "scar_metal_oblique_proj_apply_tiled32_kernel",
+    "scar_metal_nd_synth_3d_kernel",
+    "scar_metal_nd_apply_spikes3d_kernel",
+    "scar_metal_nd_project_3d_kernel",
+    "scar_metal_szr6_v2_unpack_kernel",
+    "scar_metal_szr6_v2_apply_patches_kernel"
 };
+static constexpr size_t kSciMetalKernelCount = sizeof(kSciMetalKernelNames) / sizeof(kSciMetalKernelNames[0]);
 
 /* Single-source Metal AOT/JIT loader shared via scar_metal_loader.h (PAIR-03) */
 static id<MTLLibrary> scar_metal_load_shared_library(id<MTLDevice> device) {
-    NSMutableArray<NSString*>* req = [NSMutableArray arrayWithCapacity:6];
-    for (size_t i = 0u; i < 6u; ++i) {
+    NSMutableArray<NSString*>* req = [NSMutableArray arrayWithCapacity:kSciMetalKernelCount];
+    for (size_t i = 0u; i < kSciMetalKernelCount; ++i) {
         [req addObject:[NSString stringWithUTF8String:kSciMetalKernelNames[i]]];
     }
     return scar_metal_load_library_common(
@@ -68,6 +77,11 @@ struct MetalSciContext {
     id<MTLComputePipelineState> pso_oblique_proj;
     id<MTLComputePipelineState> pso_oblique_proj_tiled32_r16;
     id<MTLComputePipelineState> pso_oblique_proj_tiled32;
+    id<MTLComputePipelineState> pso_nd_synth_3d;
+    id<MTLComputePipelineState> pso_nd_spikes_3d;
+    id<MTLComputePipelineState> pso_nd_proj_3d;
+    id<MTLComputePipelineState> pso_szr6_unpack;
+    id<MTLComputePipelineState> pso_szr6_patches;
     id<MTLBuffer>               buf_e8_lut;
     id<MTLBuffer>               buf_d4_lut;
     id<MTLBuffer>               buf_signs64;
@@ -75,7 +89,9 @@ struct MetalSciContext {
     int                         ready;
 };
 
-static MetalSciContext g_metal_sci = {nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, 0};
+static MetalSciContext g_metal_sci = {
+    nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, 0
+};
 
 static int ensure_metal_sci_context(void) {
     static dispatch_once_t once_tok;
@@ -87,8 +103,8 @@ static int ensure_metal_sci_context(void) {
             if (!q) { g_metal_sci.ready = -1; return; }
             id<MTLLibrary> lib = scar_metal_load_shared_library(dev);
             if (!lib) { g_metal_sci.ready = -1; return; }
-            id<MTLComputePipelineState> psos[6] = {nil, nil, nil, nil, nil, nil};
-            for (size_t i = 0u; i < 6u; ++i) {
+            id<MTLComputePipelineState> psos[kSciMetalKernelCount];
+            for (size_t i = 0u; i < kSciMetalKernelCount; ++i) {
                 psos[i] = scar_metal_make_pso_common(dev, lib, kSciMetalKernelNames[i], "ScarSciMetal");
                 if (!psos[i]) { g_metal_sci.ready = -1; return; }
             }
@@ -112,6 +128,11 @@ static int ensure_metal_sci_context(void) {
             g_metal_sci.pso_oblique_proj             = psos[3];
             g_metal_sci.pso_oblique_proj_tiled32_r16 = psos[4];
             g_metal_sci.pso_oblique_proj_tiled32     = psos[5];
+            g_metal_sci.pso_nd_synth_3d              = psos[6];
+            g_metal_sci.pso_nd_spikes_3d             = psos[7];
+            g_metal_sci.pso_nd_proj_3d               = psos[8];
+            g_metal_sci.pso_szr6_unpack              = psos[9];
+            g_metal_sci.pso_szr6_patches             = psos[10];
             g_metal_sci.buf_e8_lut                   = b_e8;
             g_metal_sci.buf_d4_lut                   = b_d4;
             g_metal_sci.buf_signs64                  = b_sg;
@@ -120,6 +141,60 @@ static int ensure_metal_sci_context(void) {
         }
     });
     return (g_metal_sci.ready == 1) ? 0 : -1;
+}
+
+static void encode_metal_sci_stage(
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLComputePipelineState> pso,
+    id<MTLBuffer> __strong const* bufs,
+    const NSUInteger* offsets_opt,
+    NSUInteger n_bufs,
+    const void* params,
+    NSUInteger params_len,
+    MTLSize grid_tgs,
+    NSUInteger tg_size
+) {
+    [enc setComputePipelineState:pso];
+    for (NSUInteger i = 0u; i < n_bufs; ++i) {
+        [enc setBuffer:bufs[i] offset:(offsets_opt != NULL ? offsets_opt[i] : 0u) atIndex:i];
+    }
+    [enc setBytes:params length:params_len atIndex:n_bufs];
+    [enc dispatchThreadgroups:grid_tgs threadsPerThreadgroup:MTLSizeMake(tg_size, 1, 1)];
+}
+
+static int commit_metal_sci_cmd(
+    id<MTLCommandBuffer> cmd,
+    id<MTLComputeCommandEncoder> enc,
+    void* out_host_opt,
+    id<MTLBuffer> out_buf_opt,
+    size_t out_bytes,
+    bool out_is_zc
+) {
+    [enc endEncoding];
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if (cmd.status != MTLCommandBufferStatusCompleted) return -1;
+    if (out_host_opt != NULL && out_buf_opt != nil && !out_is_zc) {
+        memcpy(out_host_opt, [out_buf_opt contents], out_bytes);
+    }
+    return 0;
+}
+
+static int dispatch_metal_sci_grid(
+    id<MTLComputePipelineState> pso,
+    id<MTLBuffer> __strong const* bufs,
+    NSUInteger n_bufs,
+    const void* params,
+    NSUInteger params_len,
+    MTLSize grid_tgs,
+    NSUInteger tg_size
+) {
+    id<MTLCommandBuffer> cmd = [g_metal_sci.queue commandBuffer];
+    if (!cmd) return -1;
+    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+    if (!enc) return -1;
+    encode_metal_sci_stage(enc, pso, bufs, NULL, n_bufs, params, params_len, grid_tgs, tg_size);
+    return commit_metal_sci_cmd(cmd, enc, NULL, nil, 0u, true);
 }
 
 static int dispatch_metal_sci_1d(
@@ -131,21 +206,7 @@ static int dispatch_metal_sci_1d(
     NSUInteger grid_tgs,
     NSUInteger tg_size
 ) {
-    id<MTLCommandBuffer> cmd = [g_metal_sci.queue commandBuffer];
-    if (!cmd) return -1;
-    id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
-    if (!enc) return -1;
-    [enc setComputePipelineState:pso];
-    for (NSUInteger i = 0u; i < n_bufs; ++i) {
-        [enc setBuffer:bufs[i] offset:0 atIndex:i];
-    }
-    [enc setBytes:params length:params_len atIndex:n_bufs];
-    [enc dispatchThreadgroups:MTLSizeMake(grid_tgs, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(tg_size, 1, 1)];
-    [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-    return (cmd.status == MTLCommandBufferStatusCompleted) ? 0 : -1;
+    return dispatch_metal_sci_grid(pso, bufs, n_bufs, params, params_len, MTLSizeMake(grid_tgs, 1, 1), tg_size);
 }
 
 static id<MTLBuffer> bind_or_stage_mtl_buffer(
@@ -267,6 +328,26 @@ extern "C" int scar_metal_sci2d_gather_blocks_zerocopy(
     return 0;
 }
 
+/* Single-source Metal encoder helper: appends SC2DSCAR v2 decode into an open compute encoder */
+static void encode_metal_sci2d_decode_into(
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> blob_buf,
+    NSUInteger blob_off,
+    id<MTLBuffer> out_buf,
+    const ScarBlockViewV6* view
+) {
+    MetalSci2DGatherParams p2d;
+    scar_sci2d_build_gather_params(view, view->hdr.num_blocks, &p2d);
+    id<MTLBuffer> bufs[5] = {
+        blob_buf, g_metal_sci.buf_e8_lut, g_metal_sci.buf_d4_lut, g_metal_sci.buf_signs64, out_buf
+    };
+    const NSUInteger offs[5] = { blob_off, 0u, 0u, 0u, 0u };
+    encode_metal_sci_stage(
+        enc, g_metal_sci.pso_decode, bufs, offs, 5u, &p2d, sizeof(p2d),
+        MTLSizeMake((NSUInteger)view->hdr.num_blocks, 1, 1), 64u
+    );
+}
+
 extern "C" int scar_metal_sci2d_decode_zerocopy(
     const ScarBlockViewV6* view,
     float* out_mat,
@@ -296,18 +377,13 @@ extern "C" int scar_metal_sci2d_decode_zerocopy(
         );
         if (!out_buf) return -1;
 
-        MetalSci2DGatherParams params;
-        scar_sci2d_build_gather_params(view, view->hdr.num_blocks, &params);
-
-        id<MTLBuffer> bufs[5] = {
-            blob_buf, g_metal_sci.buf_e8_lut, g_metal_sci.buf_d4_lut, g_metal_sci.buf_signs64, out_buf
-        };
-        if (dispatch_metal_sci_1d(
-                g_metal_sci.pso_decode, bufs, 5u, &params, sizeof(params), (NSUInteger)view->hdr.num_blocks, 64u) != 0) {
+        id<MTLCommandBuffer> cmd = [g_metal_sci.queue commandBuffer];
+        if (!cmd) return -1;
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        if (!enc) return -1;
+        encode_metal_sci2d_decode_into(enc, blob_buf, 0u, out_buf, view);
+        if (commit_metal_sci_cmd(cmd, enc, out_mat, out_buf, out_bytes, out_zc) != 0) {
             return -1;
-        }
-        if (!out_zc) {
-            memcpy(out_mat, [out_buf contents], out_bytes);
         }
     }
     return 0;
@@ -510,4 +586,235 @@ extern "C" int scar_metal_is_available(void) {
         id<MTLCommandQueue> q = [dev newCommandQueue];
         return (q != nil) ? 1 : 0;
     }
+}
+
+/* Single-source Metal encoder helper: appends SCARNDv1 (2D decode -> 3D synth -> spikes3d) in 1 cmd buffer */
+static void encode_metal_nd_decode_into(
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> blob_buf,
+    NSUInteger nd_off,
+    id<MTLBuffer> emap_buf,
+    id<MTLBuffer> out_3d_buf,
+    const ScarNDMmapView* view
+) {
+    encode_metal_sci2d_decode_into(enc, blob_buf, nd_off + (NSUInteger)view->hdr.sc2d_offset, emap_buf, &view->spatial_view);
+
+    MetalNdSynthParams ps;
+    scar_nd_build_synth_params(view, &ps);
+    NSUInteger gx = ((NSUInteger)ps.m_spatial + (SCAR_ND_TILE_M - 1u)) >> SCAR_ND_TILE_M_SHIFT;
+    NSUInteger gy = ((NSUInteger)ps.d0 + (SCAR_ND_TILE_T - 1u)) >> SCAR_ND_TILE_T_SHIFT;
+    id<MTLBuffer> sbufs[3] = { blob_buf, emap_buf, out_3d_buf };
+    const NSUInteger soffs[3] = { nd_off, 0u, 0u };
+    encode_metal_sci_stage(
+        enc, g_metal_sci.pso_nd_synth_3d, sbufs, soffs, 3u, &ps, sizeof(ps),
+        MTLSizeMake(gx, gy, 1), SCAR_ND_TILE_M
+    );
+
+    if (ps.num_3d_spikes > 0u) {
+        NSUInteger sg = (NSUInteger)scar_core_ceil_div_256_u64((uint64_t)ps.num_3d_spikes);
+        id<MTLBuffer> spbufs[2] = { blob_buf, out_3d_buf };
+        const NSUInteger spoffs[2] = { nd_off, 0u };
+        encode_metal_sci_stage(
+            enc, g_metal_sci.pso_nd_spikes_3d, spbufs, spoffs, 2u, &ps, sizeof(ps),
+            MTLSizeMake(sg, 1, 1), SCAR_GPU_1D_BLOCK_256
+        );
+    }
+}
+
+extern "C" int scar_metal_nd_decode_zerocopy(
+    const ScarNDMmapView* view,
+    float* out_3d,
+    size_t out_numel_cap
+) {
+    size_t m_sp = 0u, total = 0u, out_bytes = 0u;
+    if (scar_nd_validate_decode_args(view, out_3d, out_numel_cap, &m_sp, &total, &out_bytes) != 0) {
+        return -1;
+    }
+    if (scar_byte_ranges_overlap(out_3d, out_bytes, view->base_ptr, view->byte_len)) {
+        return -1;
+    }
+    if ((view->hdr.flags & SCAR_ND_FLAG_RAW_BYPASS) != 0u) {
+        memcpy(out_3d, view->base_ptr + view->hdr.sc2d_offset, out_bytes);
+        return 0;
+    }
+    size_t emap_bytes = 0u;
+    if (scar_checked_mul3_sz((size_t)view->hdr.k_spec, m_sp, sizeof(float), &emap_bytes) != 0) {
+        return -1;
+    }
+    if (ensure_metal_sci_context() != 0) {
+        return -1;
+    }
+
+    @autoreleasepool {
+        size_t max_buf_len = (size_t)[g_metal_sci.dev maxBufferLength];
+        if (view->byte_len > max_buf_len || out_bytes > max_buf_len || emap_bytes > max_buf_len) {
+            return -1;
+        }
+        size_t page_sz = (size_t)getpagesize();
+        id<MTLBuffer> blob_buf = bind_or_stage_mtl_buffer(
+            g_metal_sci.dev, view->base_ptr, view->byte_len, page_sz, max_buf_len, true, true, NULL
+        );
+        id<MTLBuffer> emap_buf = [g_metal_sci.dev newBufferWithLength:emap_bytes options:MTLResourceStorageModePrivate];
+        bool out_zc = false;
+        id<MTLBuffer> out_buf = bind_or_stage_mtl_buffer(
+            g_metal_sci.dev, out_3d, out_bytes, page_sz, max_buf_len, true, false, &out_zc
+        );
+        if (!blob_buf || !emap_buf || !out_buf) return -1;
+
+        id<MTLCommandBuffer> cmd = [g_metal_sci.queue commandBuffer];
+        if (!cmd) return -1;
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        if (!enc) return -1;
+        encode_metal_nd_decode_into(enc, blob_buf, 0u, emap_buf, out_buf, view);
+        if (commit_metal_sci_cmd(cmd, enc, out_3d, out_buf, out_bytes, out_zc) != 0) return -1;
+    }
+    return 0;
+}
+
+extern "C" int scar_metal_nd_project_3d_zerocopy(
+    const float* work_3d,
+    const float* u_spec,
+    uint32_t d0,
+    uint32_t m_spatial,
+    uint32_t k_spec,
+    float* out_emap
+) {
+    size_t work_bytes = 0u, uspec_bytes = 0u, emap_bytes = 0u;
+    if (scar_nd_validate_project_args(
+            work_3d, u_spec, out_emap, d0, m_spatial, k_spec,
+            &work_bytes, &uspec_bytes, &emap_bytes) != 0) {
+        return -1;
+    }
+    if (scar_byte_ranges_overlap(out_emap, emap_bytes, work_3d, work_bytes) ||
+        scar_byte_ranges_overlap(out_emap, emap_bytes, u_spec, uspec_bytes)) {
+        return -1;
+    }
+    if (ensure_metal_sci_context() != 0) {
+        return -1;
+    }
+
+    @autoreleasepool {
+        size_t max_buf_len = (size_t)[g_metal_sci.dev maxBufferLength];
+        if (work_bytes > max_buf_len || uspec_bytes > max_buf_len || emap_bytes > max_buf_len) {
+            return -1;
+        }
+        size_t page_sz = (size_t)getpagesize();
+        id<MTLBuffer> w_buf = bind_or_stage_mtl_buffer(g_metal_sci.dev, work_3d, work_bytes, page_sz, max_buf_len, true, true, NULL);
+        id<MTLBuffer> u_buf = bind_or_stage_mtl_buffer(g_metal_sci.dev, u_spec, uspec_bytes, page_sz, max_buf_len, true, true, NULL);
+        bool out_zc = false;
+        id<MTLBuffer> e_buf = bind_or_stage_mtl_buffer(g_metal_sci.dev, out_emap, emap_bytes, page_sz, max_buf_len, true, false, &out_zc);
+        if (!w_buf || !u_buf || !e_buf) return -1;
+
+        MetalNdProjParams pp;
+        pp.d0        = d0;
+        pp.m_spatial = m_spatial;
+        pp.k_spec    = k_spec;
+        pp.pad0      = 0u;
+
+        id<MTLBuffer> bufs[3] = { w_buf, u_buf, e_buf };
+        MTLSize grid = MTLSizeMake(
+            ((NSUInteger)m_spatial + (SCAR_ND_TILE_M - 1u)) >> SCAR_ND_TILE_M_SHIFT,
+            ((NSUInteger)k_spec + (SCAR_ND_TILE_T - 1u)) >> SCAR_ND_TILE_T_SHIFT,
+            1
+        );
+        if (dispatch_metal_sci_grid(g_metal_sci.pso_nd_proj_3d, bufs, 3u, &pp, sizeof(pp), grid, SCAR_ND_TILE_M) != 0) {
+            return -1;
+        }
+        if (!out_zc) {
+            memcpy(out_emap, [e_buf contents], emap_bytes);
+        }
+    }
+    return 0;
+}
+
+extern "C" int scar_metal_zarr3_nd_decode_contig_zerocopy(
+    const uint8_t* src,
+    size_t src_len,
+    void* dst_buf,
+    size_t dst_byte_cap,
+    ScarZarrDtype expected_dtype,
+    int dst_big_endian
+) {
+    ScarZarr3GpuDecodePlan plan;
+    if (scar_zarr3_nd_prepare_gpu_plan(src, src_len, dst_buf, dst_byte_cap, expected_dtype, &plan) != 0) {
+        return -1;
+    }
+    size_t out_bytes = (size_t)plan.hdr.raw_bytes;
+    if (scar_byte_ranges_overlap(dst_buf, out_bytes, src, src_len)) {
+        return -1;
+    }
+    if (ensure_metal_sci_context() != 0) {
+        return -1;
+    }
+
+    @autoreleasepool {
+        size_t max_buf_len = (size_t)[g_metal_sci.dev maxBufferLength];
+        if (src_len > max_buf_len || out_bytes > max_buf_len ||
+            plan.f32_bytes > max_buf_len || plan.emap_bytes > max_buf_len) {
+            return -1;
+        }
+        size_t page_sz = (size_t)getpagesize();
+        id<MTLBuffer> blob_buf = bind_or_stage_mtl_buffer(
+            g_metal_sci.dev, src, src_len, page_sz, max_buf_len, true, true, NULL
+        );
+        bool out_zc = false;
+        id<MTLBuffer> out_buf = bind_or_stage_mtl_buffer(
+            g_metal_sci.dev, dst_buf, out_bytes, page_sz, max_buf_len, true, false, &out_zc
+        );
+        if (!blob_buf || !out_buf) return -1;
+
+        id<MTLBuffer> f32_buf  = g_metal_sci.buf_dummy64;
+        NSUInteger    f32_off  = 0u;
+        id<MTLBuffer> emap_buf = nil;
+        if (!plan.is_raw) {
+            if (plan.is_tucker && plan.nd_raw_bypass) {
+                f32_buf = blob_buf;
+                f32_off = (NSUInteger)(plan.pay_off + (size_t)plan.nd_view.hdr.sc2d_offset);
+            } else {
+                f32_buf = [g_metal_sci.dev newBufferWithLength:plan.f32_bytes options:MTLResourceStorageModePrivate];
+                if (!f32_buf) return -1;
+                if (plan.is_tucker) {
+                    emap_buf = [g_metal_sci.dev newBufferWithLength:plan.emap_bytes options:MTLResourceStorageModePrivate];
+                    if (!emap_buf) return -1;
+                }
+            }
+        }
+
+        id<MTLCommandBuffer> cmd = [g_metal_sci.queue commandBuffer];
+        if (!cmd) return -1;
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        if (!enc) return -1;
+
+        if (!plan.is_raw) {
+            if (plan.is_tucker) {
+                if (!plan.nd_raw_bypass) {
+                    encode_metal_nd_decode_into(enc, blob_buf, (NSUInteger)plan.pay_off, emap_buf, f32_buf, &plan.nd_view);
+                }
+            } else {
+                encode_metal_sci2d_decode_into(enc, blob_buf, (NSUInteger)plan.pay_off, f32_buf, &plan.b2d_view);
+            }
+        }
+
+        MetalSzr6UnpackParams up;
+        scar_zarr3_nd_build_unpack_params(&plan.hdr, plan.pay_off, plan.patch_off, dst_big_endian, &up);
+        NSUInteger ug = (NSUInteger)scar_core_ceil_div_256_u64((uint64_t)up.numel);
+        id<MTLBuffer> ubufs[3] = { blob_buf, f32_buf, out_buf };
+        const NSUInteger uoffs[3] = { 0u, f32_off, 0u };
+        encode_metal_sci_stage(
+            enc, g_metal_sci.pso_szr6_unpack, ubufs, uoffs, 3u, &up, sizeof(up),
+            MTLSizeMake(ug, 1, 1), SCAR_GPU_1D_BLOCK_256
+        );
+
+        if (!plan.is_raw && up.num_patches > 0u) {
+            NSUInteger pg = (NSUInteger)scar_core_ceil_div_256_u64((uint64_t)up.num_patches);
+            id<MTLBuffer> pbufs[2] = { blob_buf, out_buf };
+            encode_metal_sci_stage(
+                enc, g_metal_sci.pso_szr6_patches, pbufs, NULL, 2u, &up, sizeof(up),
+                MTLSizeMake(pg, 1, 1), SCAR_GPU_1D_BLOCK_256
+            );
+        }
+
+        if (commit_metal_sci_cmd(cmd, enc, dst_buf, out_buf, out_bytes, out_zc) != 0) return -1;
+    }
+    return 0;
 }

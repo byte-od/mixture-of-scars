@@ -2981,6 +2981,160 @@ static int run_codec_bench(uint32_t rows, uint32_t cols, uint32_t codec_mode, ui
         } else {
             printf("\n");
         }
+
+        /* 5-7. P4 3D Scientific Codec (SCARNDv1 3D Decode/Project + SZR6 v2 3D F64 Decode) */
+        {
+            const uint64_t sh3[3] = {32ULL, 128ULL, 512ULL}; /* 2,097,152 voxels = 8.39 MB F32 / 16.78 MB F64 */
+            const uint32_t nd0 = 32u, nd1 = 128u, nd2 = 512u, nk = 8u;
+            const size_t nm_sp = (size_t)nd1 * (size_t)nd2;
+            const size_t n3    = (size_t)nd0 * nm_sp;
+            const size_t b3_f32 = n3 * sizeof(float);
+            const size_t b3_f64 = n3 * sizeof(double);
+            float*  cube3  = (float*)scar_aligned_alloc_page(b3_f32);
+            float*  rec3   = (float*)scar_aligned_alloc_page(b3_f32);
+            float*  uspec3 = (float*)scar_aligned_alloc_page((size_t)nd0 * nk * sizeof(float));
+            float*  emap3  = (float*)scar_aligned_alloc_page((size_t)nk * nm_sp * sizeof(float));
+            double* f64_3  = (double*)scar_aligned_alloc_page(b3_f64);
+            double* rec_f64_3 = (double*)scar_aligned_alloc_page(b3_f64);
+            if (cube3 && rec3 && uspec3 && emap3 && f64_3 && rec_f64_3) {
+                for (uint32_t t = 0u; t < nd0; ++t) {
+                    float c_t = cosf(0.1963495f * (float)t);
+                    float s_t = sinf(0.3926991f * (float)t);
+                    for (uint32_t k = 0u; k < nk; ++k) {
+                        uspec3[(size_t)t * nk + k] = 0.25f * cosf(0.1963495f * (float)(t + 1u) * (float)(k + 1u));
+                    }
+                    for (uint32_t y = 0u; y < nd1; ++y) {
+                        for (uint32_t x = 0u; x < nd2; ++x) {
+                            size_t idx = (size_t)t * nm_sp + (size_t)y * nd2 + x;
+                            float v = 2.0f + c_t * sinf(0.05f * (float)y + 0.02f * (float)x) +
+                                      0.35f * s_t * cosf(0.08f * (float)y - 0.03f * (float)x);
+                            cube3[idx] = v;
+                            f64_3[idx] = 1e-19 * (double)v; /* LIGO-scale F64 3D volume */
+                        }
+                    }
+                }
+
+                ScarNDConfig ncfg;
+                scar_nd_default_config(&ncfg, nk, codec_mode);
+                size_t ncap = scar_nd_max_encoded_bytes(sh3, 3u, &ncfg);
+                uint8_t* nblob = (ncap > 0u) ? (uint8_t*)scar_aligned_alloc_page(ncap) : NULL;
+                size_t nlen = (nblob != NULL) ? scar_nd_encode_to_buf(cube3, sh3, 3u, &ncfg, NULL, nblob, ncap) : 0u;
+                ScarNDMmapView nv;
+                if (nlen > 0u && scar_nd_bind_view(nblob, nlen, 1, &nv) == 0) {
+                    scar_parallel_set_max_threads(1u);
+                    (void)scar_nd_decode_from_buf(nblob, nlen, NULL, rec3, n3, NULL, NULL);
+                    t0 = scar_monotonic_seconds();
+                    for (uint32_t it = 0u; it < iters; ++it) {
+                        (void)scar_nd_decode_from_buf(nblob, nlen, NULL, rec3, n3, NULL, NULL);
+                    }
+                    double nd_1t_s = (scar_monotonic_seconds() - t0) / (double)iters;
+
+                    scar_parallel_set_max_threads(0u);
+                    (void)scar_nd_decode_from_buf(nblob, nlen, NULL, rec3, n3, NULL, NULL);
+                    t0 = scar_monotonic_seconds();
+                    for (uint32_t it = 0u; it < iters; ++it) {
+                        (void)scar_nd_decode_from_buf(nblob, nlen, NULL, rec3, n3, NULL, NULL);
+                    }
+                    double nd_mt_s = (scar_monotonic_seconds() - t0) / (double)iters;
+
+                    double nd_mtl_s = 0.0, prj_mtl_s = 0.0;
+                    int nd_mtl_ok = 0, prj_mtl_ok = 0;
+#ifdef SCAR_HAS_METAL
+                    if (scar_metal_is_available() && scar_metal_nd_decode_zerocopy(&nv, rec3, n3) == 0) {
+                        t0 = scar_monotonic_seconds();
+                        for (uint32_t it = 0u; it < iters; ++it) {
+                            (void)scar_metal_nd_decode_zerocopy(&nv, rec3, n3);
+                        }
+                        nd_mtl_s = (scar_monotonic_seconds() - t0) / (double)iters;
+                        nd_mtl_ok = 1;
+                    }
+                    if (scar_metal_is_available() &&
+                        scar_metal_nd_project_3d_zerocopy(cube3, uspec3, nd0, (uint32_t)nm_sp, nk, emap3) == 0) {
+                        t0 = scar_monotonic_seconds();
+                        for (uint32_t it = 0u; it < iters; ++it) {
+                            (void)scar_metal_nd_project_3d_zerocopy(cube3, uspec3, nd0, (uint32_t)nm_sp, nk, emap3);
+                        }
+                        prj_mtl_s = (scar_monotonic_seconds() - t0) / (double)iters;
+                        prj_mtl_ok = 1;
+                    }
+#endif
+                    double b3_mb = (double)b3_f32 / 1e6;
+                    printf("  5. SCARNDv1 3D Decode (comp=%.2fx):  CPU-1T=%.1f MB/s | CPU-MT=%.1f MB/s (%.2fx)",
+                           (double)b3_f32 / (double)nlen,
+                           b3_mb / fmax(nd_1t_s, 1e-9),
+                           b3_mb / fmax(nd_mt_s, 1e-9),
+                           nd_1t_s / fmax(nd_mt_s, 1e-9));
+                    if (nd_mtl_ok) {
+                        printf(" | Metal-ZC=%.1f MB/s (%.2fx vs 1T)\n",
+                               b3_mb / fmax(nd_mtl_s, 1e-9), nd_1t_s / fmax(nd_mtl_s, 1e-9));
+                    } else {
+                        printf("\n");
+                    }
+                    if (prj_mtl_ok) {
+                        printf("  6. SCARNDv1 3D Tucker Project:       Metal-ZC=%.1f MB/s\n",
+                               b3_mb / fmax(prj_mtl_s, 1e-9));
+                    }
+                }
+                free(nblob);
+
+                /* SZR6 v2 3D F64 Decode (16.78 MB LIGO-scale F64) */
+                ScarStrideView vs64, vd64;
+                scar_stride_view_init_contiguous(&vs64, f64_3, sh3, 3u, SCAR_ZARR_DTYPE_F64, 0);
+                scar_stride_view_init_contiguous(&vd64, rec_f64_3, sh3, 3u, SCAR_ZARR_DTYPE_F64, 0);
+                size_t zcap64 = scar_zarr3_nd_max_encoded_bytes(&vs64, &cfg);
+                uint8_t* zblob64 = (zcap64 > 0u) ? (uint8_t*)scar_aligned_alloc_page(zcap64) : NULL;
+                size_t zlen64 = (zblob64 != NULL)
+                    ? scar_zarr3_nd_encode_strided(&vs64, &cfg, 0, NULL, zblob64, zcap64)
+                    : 0u;
+                if (zlen64 > 0u) {
+                    scar_parallel_set_max_threads(1u);
+                    (void)scar_zarr3_nd_decode_strided(zblob64, zlen64, NULL, &vd64);
+                    t0 = scar_monotonic_seconds();
+                    for (uint32_t it = 0u; it < iters; ++it) {
+                        (void)scar_zarr3_nd_decode_strided(zblob64, zlen64, NULL, &vd64);
+                    }
+                    double z_1t_s = (scar_monotonic_seconds() - t0) / (double)iters;
+
+                    scar_parallel_set_max_threads(0u);
+                    (void)scar_zarr3_nd_decode_strided(zblob64, zlen64, NULL, &vd64);
+                    t0 = scar_monotonic_seconds();
+                    for (uint32_t it = 0u; it < iters; ++it) {
+                        (void)scar_zarr3_nd_decode_strided(zblob64, zlen64, NULL, &vd64);
+                    }
+                    double z_mt_s = (scar_monotonic_seconds() - t0) / (double)iters;
+
+                    double z_mtl_s = 0.0;
+                    int z_mtl_ok = 0;
+#ifdef SCAR_HAS_METAL
+                    if (scar_metal_is_available() &&
+                        scar_metal_zarr3_nd_decode_contig_zerocopy(
+                            zblob64, zlen64, rec_f64_3, b3_f64, SCAR_ZARR_DTYPE_F64, 0) == 0) {
+                        t0 = scar_monotonic_seconds();
+                        for (uint32_t it = 0u; it < iters; ++it) {
+                            (void)scar_metal_zarr3_nd_decode_contig_zerocopy(
+                                zblob64, zlen64, rec_f64_3, b3_f64, SCAR_ZARR_DTYPE_F64, 0);
+                        }
+                        z_mtl_s = (scar_monotonic_seconds() - t0) / (double)iters;
+                        z_mtl_ok = 1;
+                    }
+#endif
+                    double b64_mb = (double)b3_f64 / 1e6;
+                    printf("  7. SZR6 v2 3D F64 Decode (comp=%.2fx): CPU-1T=%.1f MB/s | CPU-MT=%.1f MB/s (%.2fx)",
+                           (double)b3_f64 / (double)zlen64,
+                           b64_mb / fmax(z_1t_s, 1e-9),
+                           b64_mb / fmax(z_mt_s, 1e-9),
+                           z_1t_s / fmax(z_mt_s, 1e-9));
+                    if (z_mtl_ok) {
+                        printf(" | Metal-ZC=%.1f MB/s (%.2fx vs 1T)\n",
+                               b64_mb / fmax(z_mtl_s, 1e-9), z_1t_s / fmax(z_mtl_s, 1e-9));
+                    } else {
+                        printf("\n");
+                    }
+                }
+                free(zblob64);
+            }
+            free(cube3); free(rec3); free(uspec3); free(emap3); free(f64_3); free(rec_f64_3);
+        }
         rc = 0;
     }
 

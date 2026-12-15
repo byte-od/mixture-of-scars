@@ -22,6 +22,9 @@
 
 using CudaSci2DParams      = ScarGpuSci2DGatherParams;
 using CudaSci2DQuantParams = ScarGpuSci2DQuantParams;
+using CudaNdSynthParams    = ScarGpuNdSynthParams;
+using CudaNdProjParams     = ScarGpuNdProjParams;
+using CudaSzr6UnpackParams = ScarGpuSzr6UnpackParams;
 
 union ScarCudaBlk64Smem {
     float    f[64];
@@ -1403,4 +1406,466 @@ extern "C" int scar_cuda_gram_sym_f32_async(
     scar_cuda_gram_sym_f32_kernel<<<grid, 128u, 0u, stream>>>(d_mat, d_gram, rows, cols);
     SCAR_CUDA_CHECK(cudaGetLastError());
     return 0;
+}
+
+/* ============================================================================
+ * P4: 3D Spectral-Tucker SCARNDv1 & SZR6 v2 (14-Dtype) Zero-Sync CUDA Kernels
+ *     Native FP64 accumulation for 3D synthesis/projection + single-source
+ *     bit-exact IEEE-754 converters from scar_math_2e_core.inc.
+ * ============================================================================ */
+
+SCAR_DEV void scar_cuda_szr6_store_scalar(uint8_t* dst_u8, size_t elem_slot, uint32_t align_b, uint64_t val, int be) {
+    if (align_b == 1u) {
+        dst_u8[elem_slot] = static_cast<uint8_t>(val & 0xFFULL);
+    } else if (align_b == 2u) {
+        reinterpret_cast<uint16_t*>(dst_u8)[elem_slot] =
+            static_cast<uint16_t>(scar_core_maybe_bswap16_u32(static_cast<uint32_t>(val), be));
+    } else if (align_b == 4u) {
+        reinterpret_cast<uint32_t*>(dst_u8)[elem_slot] =
+            scar_core_maybe_bswap32(static_cast<uint32_t>(val), be);
+    } else if (align_b == 8u) {
+        reinterpret_cast<uint64_t*>(dst_u8)[elem_slot] = scar_core_maybe_bswap64(val, be);
+    }
+}
+
+__global__ void scar_cuda_nd_synth_3d_kernel(
+    const uint8_t* blob,
+    const float*   __restrict__ emap,
+    float*         dst_3d,
+    CudaNdSynthParams P
+) {
+    uint32_t tid = threadIdx.x;
+    if (tid >= SCAR_ND_TILE_M) return;
+
+    __shared__ double s_u[SCAR_ND_TILE_T][SCAR_ND_K_TILE];
+
+    const uint64_t m_sp        = static_cast<uint64_t>(P.m_spatial);
+    const uint32_t d0          = P.d0;
+    const uint32_t k_sp        = P.k_spec;
+    const uint64_t n_mtiles    = (m_sp + (SCAR_ND_TILE_M - 1ULL)) >> SCAR_ND_TILE_M_SHIFT;
+    const uint64_t total_tiles = scar_core_nd_tiles_128x8_u64(P.m_spatial, d0);
+    const float* u_spec        = reinterpret_cast<const float*>(blob + P.u_spec_offset);
+    const uint64_t* zf_u64     = ((P.flags & SCAR_ND_FLAG_ZERO_FIBER) != 0u)
+                                     ? reinterpret_cast<const uint64_t*>(blob + P.zfiber_offset)
+                                     : nullptr;
+    uint32_t* dst_u32          = reinterpret_cast<uint32_t*>(dst_3d);
+
+    #pragma unroll 1
+    for (uint64_t tile = static_cast<uint64_t>(blockIdx.x);
+         tile < total_tiles;
+         tile += static_cast<uint64_t>(gridDim.x)) {
+        uint64_t ty = tile / n_mtiles;
+        uint64_t tx = tile - ty * n_mtiles;
+        uint32_t t0 = static_cast<uint32_t>(ty << SCAR_ND_TILE_T_SHIFT);
+        uint64_t m  = (tx << SCAR_ND_TILE_M_SHIFT) + static_cast<uint64_t>(tid);
+        bool valid_m = (m < m_sp);
+        bool is_zf = false;
+        if (valid_m && zf_u64 != nullptr) {
+            is_zf = (((zf_u64[m >> 6] >> (m & 63ULL)) & 1ULL) != 0ULL);
+        }
+
+        double acc[SCAR_ND_TILE_T];
+        #pragma unroll
+        for (uint32_t r = 0u; r < SCAR_ND_TILE_T; ++r) acc[r] = 0.0;
+
+        #pragma unroll 1
+        for (uint32_t k0 = 0u; k0 < k_sp; k0 += SCAR_ND_K_TILE) {
+            uint32_t k_tile = (k_sp - k0 < SCAR_ND_K_TILE) ? (k_sp - k0) : SCAR_ND_K_TILE;
+            uint32_t rr0 = tid >> 5;
+            uint32_t kk  = tid & 31u;
+            uint32_t r0  = rr0;
+            uint32_t r1  = rr0 + 4u;
+            s_u[r0][kk] = (t0 + r0 < d0 && kk < k_tile)
+                ? static_cast<double>(scar_core_sanitize_f32(u_spec[static_cast<size_t>(t0 + r0) * k_sp + (k0 + kk)]))
+                : 0.0;
+            s_u[r1][kk] = (t0 + r1 < d0 && kk < k_tile)
+                ? static_cast<double>(scar_core_sanitize_f32(u_spec[static_cast<size_t>(t0 + r1) * k_sp + (k0 + kk)]))
+                : 0.0;
+            __syncthreads();
+
+            if (valid_m && !is_zf) {
+                for (uint32_t k = 0u; k < k_tile; ++k) {
+                    double ek = static_cast<double>(scar_core_sanitize_f32(
+                        emap[static_cast<size_t>(k0 + k) * static_cast<size_t>(m_sp) + static_cast<size_t>(m)]));
+                    #pragma unroll
+                    for (uint32_t r = 0u; r < SCAR_ND_TILE_T; ++r) {
+                        double utk = s_u[r][k];
+                        if (utk != 0.0) acc[r] += utk * ek;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if (valid_m) {
+            #pragma unroll
+            for (uint32_t r = 0u; r < SCAR_ND_TILE_T; ++r) {
+                uint32_t t = t0 + r;
+                if (t >= d0) break;
+                uint32_t bits = is_zf ? 0u : scar_f32_to_bits(scar_dev_clamp_f64_to_f32(acc[r]));
+                dst_u32[static_cast<size_t>(t) * static_cast<size_t>(m_sp) + static_cast<size_t>(m)] = bits;
+            }
+        }
+    }
+}
+
+__global__ void scar_cuda_nd_apply_spikes3d_kernel(
+    const uint8_t* blob,
+    uint32_t*      dst_3d_u32,
+    CudaNdSynthParams P
+) {
+    const ScarGpuNd3DSpike* sp = reinterpret_cast<const ScarGpuNd3DSpike*>(blob + P.spikes3d_offset);
+    const uint64_t total = static_cast<uint64_t>(P.d0) * static_cast<uint64_t>(P.m_spatial);
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * static_cast<uint64_t>(blockDim.x);
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * static_cast<uint64_t>(blockDim.x) + threadIdx.x;
+         i < static_cast<uint64_t>(P.num_3d_spikes);
+         i += stride) {
+        ScarGpuNd3DSpike e = sp[i];
+        if (static_cast<uint64_t>(e.flat_idx) < total) {
+            dst_3d_u32[e.flat_idx] = e.exact_bits;
+        }
+    }
+}
+
+__global__ void scar_cuda_nd_project_3d_kernel(
+    const float* __restrict__ work_3d,
+    const float* __restrict__ u_spec,
+    float*       out_emap,
+    CudaNdProjParams P
+) {
+    uint32_t tid = threadIdx.x;
+    if (tid >= SCAR_ND_TILE_M) return;
+
+    __shared__ double s_u[SCAR_ND_K_TILE][SCAR_ND_TILE_T];
+
+    const uint64_t m_sp        = static_cast<uint64_t>(P.m_spatial);
+    const uint32_t d0          = P.d0;
+    const uint32_t k_sp        = P.k_spec;
+    const uint64_t n_mtiles    = (m_sp + (SCAR_ND_TILE_M - 1ULL)) >> SCAR_ND_TILE_M_SHIFT;
+    const uint64_t total_tiles = scar_core_nd_tiles_128x8_u64(P.m_spatial, k_sp);
+
+    #pragma unroll 1
+    for (uint64_t tile = static_cast<uint64_t>(blockIdx.x);
+         tile < total_tiles;
+         tile += static_cast<uint64_t>(gridDim.x)) {
+        uint64_t ky = tile / n_mtiles;
+        uint64_t tx = tile - ky * n_mtiles;
+        uint32_t k0 = static_cast<uint32_t>(ky << SCAR_ND_TILE_T_SHIFT);
+        uint64_t m  = (tx << SCAR_ND_TILE_M_SHIFT) + static_cast<uint64_t>(tid);
+        bool valid_m = (m < m_sp);
+
+        double acc[SCAR_ND_TILE_T];
+        #pragma unroll
+        for (uint32_t r = 0u; r < SCAR_ND_TILE_T; ++r) acc[r] = 0.0;
+
+        #pragma unroll 1
+        for (uint32_t t0 = 0u; t0 < d0; t0 += SCAR_ND_K_TILE) {
+            uint32_t t_tile = (d0 - t0 < SCAR_ND_K_TILE) ? (d0 - t0) : SCAR_ND_K_TILE;
+            for (uint32_t idx = tid; idx < SCAR_ND_K_TILE * SCAR_ND_TILE_T; idx += SCAR_ND_TILE_M) {
+                uint32_t tt = idx >> SCAR_ND_TILE_T_SHIFT;
+                uint32_t kr = idx & (SCAR_ND_TILE_T - 1u);
+                s_u[tt][kr] = (tt < t_tile && k0 + kr < k_sp)
+                    ? static_cast<double>(scar_core_sanitize_f32(
+                          u_spec[static_cast<size_t>(t0 + tt) * k_sp + (k0 + kr)]))
+                    : 0.0;
+            }
+            __syncthreads();
+
+            if (valid_m) {
+                for (uint32_t tt = 0u; tt < t_tile; ++tt) {
+                    double wt = static_cast<double>(scar_core_sanitize_f32(
+                        work_3d[static_cast<size_t>(t0 + tt) * static_cast<size_t>(m_sp) + static_cast<size_t>(m)]));
+                    #pragma unroll
+                    for (uint32_t r = 0u; r < SCAR_ND_TILE_T; ++r) {
+                        double utk = s_u[tt][r];
+                        if (utk != 0.0) acc[r] += utk * wt;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+
+        if (valid_m) {
+            #pragma unroll
+            for (uint32_t r = 0u; r < SCAR_ND_TILE_T; ++r) {
+                uint32_t k = k0 + r;
+                if (k >= k_sp) break;
+                out_emap[static_cast<size_t>(k) * static_cast<size_t>(m_sp) + static_cast<size_t>(m)] =
+                    scar_dev_clamp_f64_to_f32(acc[r]);
+            }
+        }
+    }
+}
+
+__global__ void scar_cuda_szr6_v2_unpack_kernel(
+    const uint8_t*  src_blob,
+    const uint32_t* f32_rec_u32,
+    uint8_t*        dst_u8,
+    CudaSzr6UnpackParams P
+) {
+    const uint32_t dt      = P.dtype_u32;
+    const int      be      = (P.dst_big_endian != 0u) ? 1 : 0;
+    const uint32_t align_b = scar_core_zarr_dtype_natural_align(dt);
+    const uint32_t n_parts = (scar_core_zarr_dtype_is_complex(dt) != 0) ? 2u : 1u;
+    const int      eff_exp2 = ((P.zflags & SCAR_ZND_FLAG_F64_EXP2E) != 0u) ? P.f64_exp2_val : 0;
+    const bool     is_raw  = ((P.zflags & SCAR_ZND_FLAG_RAW_CHUNK) != 0u);
+    const bool     is_int  = (scar_core_zarr_dtype_is_int(dt) != 0);
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * static_cast<uint64_t>(blockDim.x);
+
+    for (uint64_t i = static_cast<uint64_t>(blockIdx.x) * static_cast<uint64_t>(blockDim.x) + threadIdx.x;
+         i < static_cast<uint64_t>(P.numel);
+         i += stride) {
+        size_t idx = static_cast<size_t>(i);
+        if (is_raw) {
+            const uint8_t* raw_p = src_blob + P.raw_pay_offset;
+            for (uint32_t part = 0u; part < n_parts; ++part) {
+                size_t slot = idx * n_parts + part;
+                uint64_t v = 0ULL;
+                if (align_b == 1u)      v = static_cast<uint64_t>(raw_p[slot]);
+                else if (align_b == 2u) v = static_cast<uint64_t>(reinterpret_cast<const uint16_t*>(raw_p)[slot]);
+                else if (align_b == 4u) v = static_cast<uint64_t>(reinterpret_cast<const uint32_t*>(raw_p)[slot]);
+                else if (align_b == 8u) v = reinterpret_cast<const uint64_t*>(raw_p)[slot];
+                scar_cuda_szr6_store_scalar(dst_u8, slot, align_b, v, be);
+            }
+            continue;
+        }
+
+        if (is_int) {
+            uint64_t u = scar_core_f32_exp2_to_u64_modular_pred(scar_bits_to_f32(f32_rec_u32[idx]), eff_exp2, dt);
+            if (dt == SCAR_ZARR_DT_BOOL) u = (u != 0ULL) ? 1ULL : 0ULL;
+            scar_cuda_szr6_store_scalar(dst_u8, idx, align_b, u, be);
+            continue;
+        }
+
+        for (uint32_t part = 0u; part < n_parts; ++part) {
+            size_t slot = idx * n_parts + part;
+            uint32_t fb = f32_rec_u32[slot];
+            uint64_t out_v = 0ULL;
+            if (dt == SCAR_ZARR_DT_F16) {
+                out_v = static_cast<uint64_t>(scar_core_f32_to_f16_bits(scar_bits_to_f32(fb)));
+            } else if (dt == SCAR_ZARR_DT_F32 || dt == SCAR_ZARR_DT_C64) {
+                out_v = static_cast<uint64_t>(fb);
+            } else if (dt == SCAR_ZARR_DT_F64 || dt == SCAR_ZARR_DT_C128) {
+                out_v = scar_core_f32_ldexp_to_f64_bits(scar_bits_to_f32(fb), eff_exp2, 1);
+            }
+            scar_cuda_szr6_store_scalar(dst_u8, slot, align_b, out_v, be);
+        }
+    }
+}
+
+__global__ void scar_cuda_szr6_v2_apply_patches_kernel(
+    const uint8_t* src_blob,
+    uint8_t*       dst_u8,
+    CudaSzr6UnpackParams P
+) {
+    const ScarGpuZarrPatchEntryU64* patches =
+        reinterpret_cast<const ScarGpuZarrPatchEntryU64*>(src_blob + P.patch_offset);
+    const uint32_t dt      = P.dtype_u32;
+    const int      be      = (P.dst_big_endian != 0u) ? 1 : 0;
+    const uint32_t align_b = scar_core_zarr_dtype_natural_align(dt);
+    const uint64_t f_lim   = (scar_core_zarr_dtype_is_complex(dt) != 0)
+                                 ? (static_cast<uint64_t>(P.numel) * 2ULL)
+                                 : static_cast<uint64_t>(P.numel);
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * static_cast<uint64_t>(blockDim.x);
+
+    for (uint64_t p = static_cast<uint64_t>(blockIdx.x) * static_cast<uint64_t>(blockDim.x) + threadIdx.x;
+         p < static_cast<uint64_t>(P.num_patches);
+         p += stride) {
+        ScarGpuZarrPatchEntryU64 pe = patches[p];
+        uint32_t ei      = pe.elem_idx;
+        uint64_t payload = pe.payload_u64;
+
+        if ((P.zflags & SCAR_ZND_FLAG_EXACT_ELEM_U64) != 0u) {
+            if (static_cast<uint64_t>(ei) >= static_cast<uint64_t>(P.numel)) continue;
+            uint64_t cur = 0ULL;
+            if (align_b == 1u) {
+                cur = (dt == SCAR_ZARR_DT_BOOL) ? ((dst_u8[ei] != 0u) ? 1ULL : 0ULL)
+                                                : static_cast<uint64_t>(dst_u8[ei]);
+            } else if (align_b == 2u) {
+                cur = static_cast<uint64_t>(scar_core_maybe_bswap16_u32(reinterpret_cast<uint16_t*>(dst_u8)[ei], be));
+            } else if (align_b == 4u) {
+                cur = static_cast<uint64_t>(scar_core_maybe_bswap32(reinterpret_cast<uint32_t*>(dst_u8)[ei], be));
+            } else if (align_b == 8u) {
+                cur = scar_core_maybe_bswap64(reinterpret_cast<uint64_t*>(dst_u8)[ei], be);
+            }
+            uint64_t res = cur + payload;
+            if (dt == SCAR_ZARR_DT_BOOL) res = (res != 0ULL) ? 1ULL : 0ULL;
+            scar_cuda_szr6_store_scalar(dst_u8, static_cast<size_t>(ei), align_b, res, be);
+        } else if ((P.zflags & SCAR_ZND_FLAG_F64_PATCH) != 0u) {
+            if (static_cast<uint64_t>(ei) >= f_lim) continue;
+            scar_cuda_szr6_store_scalar(dst_u8, static_cast<size_t>(ei), align_b, payload, be);
+        }
+    }
+}
+
+extern "C" int scar_cuda_nd_decode_async(
+    const ScarNDMmapView* view,
+    const uint8_t* d_blob_base,
+    float* d_out_3d,
+    size_t out_numel_cap,
+    void* cuda_stream_opaque
+) {
+    size_t m_sp = 0u, total = 0u, out_bytes = 0u;
+    if (scar_nd_validate_decode_args(view, d_out_3d, out_numel_cap, &m_sp, &total, &out_bytes) != 0 ||
+        d_blob_base == NULL ||
+        !scar_cuda_ptr_is_device_aligned(d_blob_base, 8u) ||
+        !scar_cuda_ptr_is_device_aligned(d_out_3d, 4u) ||
+        scar_byte_ranges_overlap(d_out_3d, out_bytes, d_blob_base, view->byte_len)) {
+        return -1;
+    }
+
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream_opaque);
+    if ((view->hdr.flags & SCAR_ND_FLAG_RAW_BYPASS) != 0u) {
+        SCAR_CUDA_CHECK(cudaMemcpyAsync(
+            d_out_3d, d_blob_base + view->hdr.sc2d_offset, out_bytes, cudaMemcpyDeviceToDevice, stream
+        ));
+        return 0;
+    }
+
+    size_t emap_numel = 0u, emap_bytes = 0u;
+    if (scar_checked_mul_sz(static_cast<size_t>(view->hdr.k_spec), m_sp, &emap_numel) != 0 ||
+        scar_checked_mul_sz(emap_numel, sizeof(float), &emap_bytes) != 0) {
+        return -1;
+    }
+
+    float* d_emap = nullptr;
+    SCAR_CUDA_CHECK(scar_cuda_malloc_async(reinterpret_cast<void**>(&d_emap), emap_bytes, stream));
+
+    int rc = scar_cuda_sci2d_decode_async(
+        &view->spatial_view, d_blob_base + view->hdr.sc2d_offset, d_emap, emap_numel, cuda_stream_opaque
+    );
+    if (rc == 0) {
+        CudaNdSynthParams P;
+        scar_nd_build_synth_params(view, &P);
+        unsigned int grid = static_cast<unsigned int>(
+            scar_cuda_grid1d_cap(static_cast<size_t>(scar_core_nd_tiles_128x8_u64(P.m_spatial, P.d0)))
+        );
+        scar_cuda_nd_synth_3d_kernel<<<grid, SCAR_ND_TILE_M, 0u, stream>>>(d_blob_base, d_emap, d_out_3d, P);
+        cudaError_t err = cudaGetLastError();
+        if (err == cudaSuccess && P.num_3d_spikes > 0u) {
+            unsigned int sgrid = static_cast<unsigned int>(
+                scar_cuda_grid1d_cap(static_cast<size_t>(scar_core_ceil_div_256_u64(P.num_3d_spikes)))
+            );
+            scar_cuda_nd_apply_spikes3d_kernel<<<sgrid, SCAR_GPU_1D_BLOCK_256, 0u, stream>>>(
+                d_blob_base, reinterpret_cast<uint32_t*>(d_out_3d), P
+            );
+            err = cudaGetLastError();
+        }
+        if (err != cudaSuccess) rc = -static_cast<int>(err);
+    }
+    cudaError_t ferr = scar_cuda_free_async(d_emap, stream);
+    if (rc == 0 && ferr != cudaSuccess) rc = -static_cast<int>(ferr);
+    return rc;
+}
+
+extern "C" int scar_cuda_nd_project_3d_async(
+    const float* d_work_3d,
+    const float* d_u_spec,
+    uint32_t d0,
+    uint32_t m_spatial,
+    uint32_t k_spec,
+    float* d_out_emap,
+    void* cuda_stream_opaque
+) {
+    size_t work_bytes = 0u, uspec_bytes = 0u, emap_bytes = 0u;
+    if (scar_nd_validate_project_args(
+            d_work_3d, d_u_spec, d_out_emap, d0, m_spatial, k_spec,
+            &work_bytes, &uspec_bytes, &emap_bytes) != 0 ||
+        !scar_cuda_ptr_is_device_aligned(d_work_3d, 4u) ||
+        !scar_cuda_ptr_is_device_aligned(d_u_spec, 4u) ||
+        !scar_cuda_ptr_is_device_aligned(d_out_emap, 4u) ||
+        scar_byte_ranges_overlap(d_out_emap, emap_bytes, d_work_3d, work_bytes) ||
+        scar_byte_ranges_overlap(d_out_emap, emap_bytes, d_u_spec, uspec_bytes)) {
+        return -1;
+    }
+
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream_opaque);
+    CudaNdProjParams P;
+    P.d0        = d0;
+    P.m_spatial = m_spatial;
+    P.k_spec    = k_spec;
+    P.pad0      = 0u;
+
+    unsigned int grid = static_cast<unsigned int>(
+        scar_cuda_grid1d_cap(static_cast<size_t>(scar_core_nd_tiles_128x8_u64(m_spatial, k_spec)))
+    );
+    scar_cuda_nd_project_3d_kernel<<<grid, SCAR_ND_TILE_M, 0u, stream>>>(d_work_3d, d_u_spec, d_out_emap, P);
+    SCAR_CUDA_CHECK(cudaGetLastError());
+    return 0;
+}
+
+extern "C" int scar_cuda_zarr3_nd_decode_contig_async(
+    const uint8_t* h_src_hdr_view,
+    size_t src_len,
+    const uint8_t* d_src_blob,
+    void* d_dst_buf,
+    size_t dst_byte_cap,
+    ScarZarrDtype expected_dtype,
+    int dst_big_endian,
+    void* cuda_stream_opaque
+) {
+    ScarZarr3GpuDecodePlan plan;
+    if (scar_zarr3_nd_prepare_gpu_plan(
+            h_src_hdr_view, src_len, d_dst_buf, dst_byte_cap, expected_dtype, &plan) != 0) {
+        return -1;
+    }
+    size_t nat_align = static_cast<size_t>(scar_core_zarr_dtype_natural_align(static_cast<uint32_t>(expected_dtype)));
+    if (nat_align == 0u || d_src_blob == NULL ||
+        !scar_cuda_ptr_is_device_aligned(d_src_blob, 8u) ||
+        !scar_cuda_ptr_is_device_aligned(d_dst_buf, nat_align) ||
+        scar_byte_ranges_overlap(d_dst_buf, static_cast<size_t>(plan.hdr.raw_bytes), d_src_blob, src_len)) {
+        return -1;
+    }
+
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream_opaque);
+    CudaSzr6UnpackParams up;
+    scar_zarr3_nd_build_unpack_params(&plan.hdr, plan.pay_off, plan.patch_off, dst_big_endian, &up);
+
+    float* d_f32_tmp = nullptr;
+    const uint32_t* d_f32_src = nullptr;
+    int rc = 0;
+
+    if (!plan.is_raw) {
+        if (plan.is_tucker && plan.nd_raw_bypass) {
+            d_f32_src = reinterpret_cast<const uint32_t*>(d_src_blob + plan.pay_off + plan.nd_view.hdr.sc2d_offset);
+        } else {
+            SCAR_CUDA_CHECK(scar_cuda_malloc_async(reinterpret_cast<void**>(&d_f32_tmp), plan.f32_bytes, stream));
+            if (plan.is_tucker) {
+                rc = scar_cuda_nd_decode_async(
+                    &plan.nd_view, d_src_blob + plan.pay_off, d_f32_tmp, plan.f_count, cuda_stream_opaque
+                );
+            } else {
+                rc = scar_cuda_sci2d_decode_async(
+                    &plan.b2d_view, d_src_blob + plan.pay_off, d_f32_tmp, plan.f_count, cuda_stream_opaque
+                );
+            }
+            d_f32_src = reinterpret_cast<const uint32_t*>(d_f32_tmp);
+        }
+    }
+
+    if (rc == 0) {
+        unsigned int ugrid = static_cast<unsigned int>(
+            scar_cuda_grid1d_cap(static_cast<size_t>(scar_core_ceil_div_256_u64(up.numel)))
+        );
+        scar_cuda_szr6_v2_unpack_kernel<<<ugrid, SCAR_GPU_1D_BLOCK_256, 0u, stream>>>(
+            d_src_blob, d_f32_src, static_cast<uint8_t*>(d_dst_buf), up
+        );
+        cudaError_t err = cudaGetLastError();
+        if (err == cudaSuccess && !plan.is_raw && up.num_patches > 0u) {
+            unsigned int pgrid = static_cast<unsigned int>(
+                scar_cuda_grid1d_cap(static_cast<size_t>(scar_core_ceil_div_256_u64(up.num_patches)))
+            );
+            scar_cuda_szr6_v2_apply_patches_kernel<<<pgrid, SCAR_GPU_1D_BLOCK_256, 0u, stream>>>(
+                d_src_blob, static_cast<uint8_t*>(d_dst_buf), up
+            );
+            err = cudaGetLastError();
+        }
+        if (err != cudaSuccess) rc = -static_cast<int>(err);
+    }
+
+    if (d_f32_tmp != nullptr) {
+        cudaError_t ferr = scar_cuda_free_async(d_f32_tmp, stream);
+        if (rc == 0 && ferr != cudaSuccess) rc = -static_cast<int>(ferr);
+    }
+    return rc;
 }

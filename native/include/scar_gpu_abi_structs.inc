@@ -12,11 +12,13 @@
 
 #ifdef __METAL_VERSION__
 #define SCAR_ABI_U16 ushort
+#define SCAR_ABI_I32 int
 #define SCAR_ABI_U32 uint
 #define SCAR_ABI_U64 ulong
 #define SCAR_ABI_STATIC_ASSERT(cond, msg) static_assert(cond, msg)
 #else
 #define SCAR_ABI_U16 uint16_t
+#define SCAR_ABI_I32 int32_t
 #define SCAR_ABI_U32 uint32_t
 #define SCAR_ABI_U64 uint64_t
 #ifdef __cplusplus
@@ -281,9 +283,55 @@ typedef struct ScarGpuSci2DQuantParams {
 } ScarGpuSci2DQuantParams;
 SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuSci2DQuantParams) == 32, "ScarGpuSci2DQuantParams must be 32 bytes");
 
+typedef struct ScarGpuNdSynthParams {
+    SCAR_ABI_U32 d0;
+    SCAR_ABI_U32 m_spatial;
+    SCAR_ABI_U32 k_spec;
+    SCAR_ABI_U32 flags;           /* SCAR_ND_FLAG_* */
+    SCAR_ABI_U32 u_spec_offset;   /* byte offset inside SCARNDv1 blob */
+    SCAR_ABI_U32 zfiber_offset;   /* byte offset inside SCARNDv1 blob (0 if !ZERO_FIBER) */
+    SCAR_ABI_U32 spikes3d_offset; /* byte offset inside SCARNDv1 blob (0 if !HAS_SPIKES3D) */
+    SCAR_ABI_U32 num_3d_spikes;
+} ScarGpuNdSynthParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuNdSynthParams) == 32, "ScarGpuNdSynthParams must be 32 bytes");
+
+typedef struct ScarGpuNdProjParams {
+    SCAR_ABI_U32 d0;
+    SCAR_ABI_U32 m_spatial;
+    SCAR_ABI_U32 k_spec;
+    SCAR_ABI_U32 pad0;
+} ScarGpuNdProjParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuNdProjParams) == 16, "ScarGpuNdProjParams must be 16 bytes");
+
+typedef struct ScarGpuNd3DSpike {
+    SCAR_ABI_U32 flat_idx;
+    SCAR_ABI_U32 exact_bits;
+} ScarGpuNd3DSpike;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuNd3DSpike) == 8, "ScarGpuNd3DSpike must be 8 bytes");
+
+typedef struct ScarGpuZarrPatchEntryU64 {
+    SCAR_ABI_U32 elem_idx;
+    SCAR_ABI_U32 pad0;
+    SCAR_ABI_U64 payload_u64;
+} ScarGpuZarrPatchEntryU64;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuZarrPatchEntryU64) == 16, "ScarGpuZarrPatchEntryU64 must be 16 bytes");
+
+typedef struct ScarGpuSzr6UnpackParams {
+    SCAR_ABI_U32 numel;           /* Logical elements (<= 0x7FFFFFFFu) */
+    SCAR_ABI_U32 dtype_u32;       /* SCAR_ZARR_DT_* (0..13) */
+    SCAR_ABI_U32 zflags;          /* SCAR_ZND_FLAG_* */
+    SCAR_ABI_U32 dst_big_endian;  /* 1 iff output requires big-endian scalar bytes */
+    SCAR_ABI_I32 f64_exp2_val;    /* Power-of-two exponent [-1075..1024] when F64_EXP2E set */
+    SCAR_ABI_U32 num_patches;     /* Count of ScarZarrPatchEntryU64 entries */
+    SCAR_ABI_U32 patch_offset;    /* 64B-aligned byte offset of patch table in SZR6 v2 blob */
+    SCAR_ABI_U32 raw_pay_offset;  /* 64B-aligned byte offset of raw chunk payload in SZR6 v2 blob */
+} ScarGpuSzr6UnpackParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuSzr6UnpackParams) == 32, "ScarGpuSzr6UnpackParams must be 32 bytes");
+
 #undef SCAR_ABI_STATIC_ASSERT
 #undef SCAR_ABI_U64
 #undef SCAR_ABI_U32
+#undef SCAR_ABI_I32
 #undef SCAR_ABI_U16
 
 #endif /* SCAR_GPU_ABI_STRUCTS_INC */

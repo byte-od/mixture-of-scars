@@ -10283,6 +10283,172 @@ static void run_gate11_m7_cuda_regression(void) {
                             "11.11 M5.13 SCache+WY Acceleration: prep(ok=%d nb0=%.2e fd=%.2e) rb256(ok=%d) wy_wmma(ok=%d err=%.2e fd=%.2e)",
                             prep_m513_ok ? 1 : 0, prep_nb0_diff, prep_fd_rel, rb_m513_ok ? 1 : 0,
                             wy_m513_ok ? 1 : 0, wy_m513_err, wy_m513_fd);
+
+                /* 11.12 (P4): 3D Scientific Codec (SCARNDv1 Decode/Project + SZR6 v2 14-Dtype LE/BE Zero-Sync CUDA) */
+                {
+                    cudaStream_t st_p4 = nullptr;
+                    cudaStreamCreate(&st_p4);
+                    bool p4_nd_ok = true, p4_proj_ok = true, p4_szr6_ok = true;
+                    double p4_nd_max_rel = 0.0, p4_proj_max_rel = 0.0;
+                    int p4_dtypes_exact = 0;
+
+                    /* (a) SCARNDv1 3D Decode: compressed + zero_fiber + 3D spikes (sNaN/-0.0/+Inf/outlier) + RAW_BYPASS */
+                    {
+                        const uint64_t sh[3] = {16ULL, 32ULL, 128ULL};
+                        const size_t m_sp = 32u * 128u;
+                        const size_t total = 16u * m_sp;
+                        std::vector<float> cube(total, 0.0f), rec_cpu(total, 0.0f), rec_gpu(total, 0.0f);
+                        uint32_t sp_idx[4] = {}, sp_bits[4] = {};
+                        scar_test_fill_p4_nd_cube_and_spikes(cube.data(), 16u, 32u, 128u, sp_idx, sp_bits);
+
+                        ScarNDConfig ncfg;
+                        scar_nd_default_config(&ncfg, 6u, SCAR_SCI2D_CODEC_D4_VQ4);
+                        ncfg.max_3d_spikes = 64u;
+                        ncfg.spatial_cfg.abs_tolerance = 0.5; /* Bounded mode guarantees all specials (sNaN/-0.0) + outliers emit as 3D spikes while staying compressed */
+                        size_t cap = scar_nd_max_encoded_bytes(sh, 3u, &ncfg);
+                        std::vector<uint8_t> blob(cap, 0u);
+                        size_t blen = scar_nd_encode_to_buf(cube.data(), sh, 3u, &ncfg, nullptr, blob.data(), cap);
+                        ScarNDMmapView nv;
+                        if (blen == 0u || scar_nd_bind_view(blob.data(), blen, 1, &nv) != 0 ||
+                            (nv.hdr.flags & SCAR_ND_FLAG_RAW_BYPASS) != 0u ||
+                            scar_nd_decode_from_buf(blob.data(), blen, nullptr, rec_cpu.data(), total, nullptr, nullptr) != total) {
+                            p4_nd_ok = false;
+                        } else {
+                            uint8_t* d_blob = nullptr;
+                            float*   d_out  = nullptr;
+                            cudaMalloc(&d_blob, blen);
+                            cudaMalloc(&d_out, total * sizeof(float));
+                            cudaMemcpyAsync(d_blob, blob.data(), blen, cudaMemcpyHostToDevice, st_p4);
+                            int rc_d = scar_cuda_nd_decode_async(&nv, d_blob, d_out, total, st_p4);
+                            /* Fail-closed checks: host ptr, small cap, overlap */
+                            if (scar_cuda_nd_decode_async(&nv, blob.data(), d_out, total, st_p4) == 0 ||
+                                scar_cuda_nd_decode_async(&nv, d_blob, d_out, total - 1u, st_p4) == 0 ||
+                                scar_cuda_nd_decode_async(&nv, d_blob, reinterpret_cast<float*>(d_blob), total, st_p4) == 0) {
+                                p4_nd_ok = false;
+                            }
+                            cudaMemcpyAsync(rec_gpu.data(), d_out, total * sizeof(float), cudaMemcpyDeviceToHost, st_p4);
+                            cudaStreamSynchronize(st_p4);
+                            cudaFree(d_blob); cudaFree(d_out);
+                            if (rc_d != 0) p4_nd_ok = false;
+                            for (int s = 0; p4_nd_ok && s < 4; ++s) {
+                                if (scar_ld_u32(&rec_gpu[sp_idx[s]]) != sp_bits[s]) p4_nd_ok = false;
+                            }
+                            for (size_t i = 0u; p4_nd_ok && i < total; ++i) {
+                                if (scar_ld_u32(&rec_cpu[i]) == scar_ld_u32(&rec_gpu[i])) continue;
+                                if (!scar_isfinite_f32(rec_cpu[i]) || !scar_isfinite_f32(rec_gpu[i])) { p4_nd_ok = false; break; }
+                                double r = fabs((double)rec_cpu[i] - (double)rec_gpu[i]) / fmax(fabs((double)rec_cpu[i]), 1e-6);
+                                if (r > p4_nd_max_rel) p4_nd_max_rel = r;
+                                if (r > 1e-5) p4_nd_ok = false;
+                            }
+                        }
+
+                        /* RAW_BYPASS 3D */
+                        ScarNDConfig rcfg;
+                        scar_nd_default_config(&rcfg, 4u, SCAR_SCI2D_CODEC_GOSSET_E8);
+                        rcfg.spatial_cfg.exact_lossless = 1;
+                        const uint64_t rsh[3] = {4ULL, 4ULL, 16ULL};
+                        const size_t rtot = 256u;
+                        std::vector<float> r_in(rtot), r_gpu(rtot, 0.0f);
+                        for (uint32_t i = 0u; i < rtot; ++i) {
+                            uint32_t bits = 0x3F800000u ^ (uint32_t)(scar_splitmix64((uint64_t)i + 91ULL) & 0x007FFFFFu);
+                            memcpy(&r_in[i], &bits, 4u);
+                        }
+                        std::vector<uint8_t> rblob(scar_nd_max_encoded_bytes(rsh, 3u, &rcfg));
+                        size_t rlen = scar_nd_encode_to_buf(r_in.data(), rsh, 3u, &rcfg, nullptr, rblob.data(), rblob.size());
+                        ScarNDMmapView rnv;
+                        if (rlen == 0u || scar_nd_bind_view(rblob.data(), rlen, 1, &rnv) != 0 ||
+                            (rnv.hdr.flags & SCAR_ND_FLAG_RAW_BYPASS) == 0u) {
+                            p4_nd_ok = false;
+                        } else {
+                            uint8_t* d_rb = nullptr; float* d_ro = nullptr;
+                            cudaMalloc(&d_rb, rlen); cudaMalloc(&d_ro, rtot * 4u);
+                            cudaMemcpyAsync(d_rb, rblob.data(), rlen, cudaMemcpyHostToDevice, st_p4);
+                            int rc_r = scar_cuda_nd_decode_async(&rnv, d_rb, d_ro, rtot, st_p4);
+                            cudaMemcpyAsync(r_gpu.data(), d_ro, rtot * 4u, cudaMemcpyDeviceToHost, st_p4);
+                            cudaStreamSynchronize(st_p4);
+                            cudaFree(d_rb); cudaFree(d_ro);
+                            if (rc_r != 0 || memcmp(r_in.data(), r_gpu.data(), rtot * 4u) != 0) p4_nd_ok = false;
+                        }
+                    }
+
+                    /* (b) SCARNDv1 3D Tucker Projection */
+                    {
+                        const uint32_t d0 = 12u, m_sp = 512u, k_sp = 5u;
+                        std::vector<float> w3d(d0 * m_sp), uspec(d0 * k_sp), e_cpu(k_sp * m_sp), e_gpu(k_sp * m_sp);
+                        for (uint32_t t = 0u; t < d0; ++t) {
+                            for (uint32_t k = 0u; k < k_sp; ++k) uspec[t * k_sp + k] = 0.25f * cosf(0.31f * (float)(t + 1u) * (float)(k + 1u));
+                            for (uint32_t m = 0u; m < m_sp; ++m) w3d[t * m_sp + m] = 1.0f + 0.5f * sinf(0.13f * (float)t + 0.07f * (float)m);
+                        }
+                        for (uint32_t k = 0u; k < k_sp; ++k) {
+                            for (uint32_t m = 0u; m < m_sp; ++m) {
+                                double acc = 0.0;
+                                for (uint32_t t = 0u; t < d0; ++t) acc += (double)uspec[t * k_sp + k] * (double)w3d[t * m_sp + m];
+                                e_cpu[k * m_sp + m] = scar_clamp_f64_to_f32(acc);
+                            }
+                        }
+                        float *d_w = nullptr, *d_u = nullptr, *d_e = nullptr;
+                        cudaMalloc(&d_w, w3d.size() * 4u); cudaMalloc(&d_u, uspec.size() * 4u); cudaMalloc(&d_e, e_gpu.size() * 4u);
+                        cudaMemcpyAsync(d_w, w3d.data(), w3d.size() * 4u, cudaMemcpyHostToDevice, st_p4);
+                        cudaMemcpyAsync(d_u, uspec.data(), uspec.size() * 4u, cudaMemcpyHostToDevice, st_p4);
+                        int rc_p = scar_cuda_nd_project_3d_async(d_w, d_u, d0, m_sp, k_sp, d_e, st_p4);
+                        if (scar_cuda_nd_project_3d_async(d_w, d_u, d0, m_sp, k_sp, d_w, st_p4) == 0) p4_proj_ok = false;
+                        cudaMemcpyAsync(e_gpu.data(), d_e, e_gpu.size() * 4u, cudaMemcpyDeviceToHost, st_p4);
+                        cudaStreamSynchronize(st_p4);
+                        cudaFree(d_w); cudaFree(d_u); cudaFree(d_e);
+                        if (rc_p != 0) p4_proj_ok = false;
+                        for (size_t i = 0u; p4_proj_ok && i < e_cpu.size(); ++i) {
+                            double r = fabs((double)e_cpu[i] - (double)e_gpu[i]) / fmax(fabs((double)e_cpu[i]), 1e-12);
+                            if (r > p4_proj_max_rel) p4_proj_max_rel = r;
+                            if (r > 1e-6) p4_proj_ok = false;
+                        }
+                    }
+
+                    /* (c) SZR6 v2 All 14 Dtypes (LE & BE, Lossless 3D Tucker/2D + RAW_CHUNK) */
+                    {
+                        const uint64_t sh3[3] = {6ULL, 8ULL, 16ULL};
+                        const size_t n3 = 6u * 8u * 16u;
+                        ScarSci2DConfig zcfg;
+                        scar_sci2d_default_config(&zcfg, SCAR_SCI2D_CODEC_D4_VQ4);
+
+                        for (int dt_i = 0; dt_i <= (int)SCAR_ZARR_DTYPE_C128; ++dt_i) {
+                            ScarZarrDtype dt = (ScarZarrDtype)dt_i;
+                            size_t esz = scar_zarr_dtype_elem_bytes(dt);
+                            size_t raw_b = n3 * esz;
+                            std::vector<uint8_t> src_b(raw_b, 0u), gpu_b(raw_b, 0u);
+                            bool dt_both_ok = true;
+                            for (int be = 0; be < 2; ++be) {
+                                scar_test_fill_p4_szr6_dtype_buf(src_b.data(), n3, (uint32_t)dt, be);
+                                ScarStrideView vs;
+                                scar_stride_view_init_contiguous(&vs, src_b.data(), sh3, 3u, dt, be);
+                                std::vector<uint8_t> zbuf(scar_zarr3_nd_max_encoded_bytes(&vs, &zcfg));
+                                size_t zl = scar_zarr3_nd_encode_strided(&vs, &zcfg, 1, nullptr, zbuf.data(), zbuf.size());
+                                uint8_t *d_z = nullptr, *d_o = nullptr;
+                                cudaMalloc(&d_z, zl > 0u ? zl : 64u); cudaMalloc(&d_o, raw_b);
+                                cudaMemcpyAsync(d_z, zbuf.data(), zl, cudaMemcpyHostToDevice, st_p4);
+                                int rc_z = (zl > 0u)
+                                    ? scar_cuda_zarr3_nd_decode_contig_async(zbuf.data(), zl, d_z, d_o, raw_b, dt, be, st_p4)
+                                    : -1;
+                                if (dt_i == 0 && be == 0) {
+                                    if (scar_cuda_zarr3_nd_decode_contig_async(zbuf.data(), zl, zbuf.data(), d_o, raw_b, dt, be, st_p4) == 0 ||
+                                        scar_cuda_zarr3_nd_decode_contig_async(zbuf.data(), zl, d_z, d_o, raw_b, SCAR_ZARR_DTYPE_F32, be, st_p4) == 0) {
+                                        dt_both_ok = false;
+                                    }
+                                }
+                                cudaMemcpyAsync(gpu_b.data(), d_o, raw_b, cudaMemcpyDeviceToHost, st_p4);
+                                cudaStreamSynchronize(st_p4);
+                                cudaFree(d_z); cudaFree(d_o);
+                                if (rc_z != 0 || memcmp(src_b.data(), gpu_b.data(), raw_b) != 0) dt_both_ok = false;
+                            }
+                            if (dt_both_ok) ++p4_dtypes_exact;
+                            else p4_szr6_ok = false;
+                        }
+                    }
+                    cudaStreamDestroy(st_p4);
+                    SCAR_VERIFY(p4_nd_ok && p4_proj_ok && p4_szr6_ok && p4_dtypes_exact == 14,
+                                "11.12 P4 CUDA 3D Scientific Codec: nd3d(ok=%d rel=%.2e) proj3d(ok=%d rel=%.2e) szr6_v2(ok=%d %d/14 dtypes LE+BE 0-ULP)",
+                                p4_nd_ok ? 1 : 0, p4_nd_max_rel, p4_proj_ok ? 1 : 0, p4_proj_max_rel,
+                                p4_szr6_ok ? 1 : 0, p4_dtypes_exact);
+                }
             }
         }
     }

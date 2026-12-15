@@ -44,6 +44,11 @@ using ScarMslUScarMeta         = ScarGpuUScarMeta;
 using ScarMslSci2DGatherParams = ScarGpuSci2DGatherParams;
 using ScarMslObliqueProjParams = ScarGpuObliqueProjParams;
 using ScarMslSci2DQuantParams  = ScarGpuSci2DQuantParams;
+using ScarMslNdSynthParams     = ScarGpuNdSynthParams;
+using ScarMslNdProjParams      = ScarGpuNdProjParams;
+using ScarMslNd3DSpike         = ScarGpuNd3DSpike;
+using ScarMslZarrPatchEntryU64 = ScarGpuZarrPatchEntryU64;
+using ScarMslSzr6UnpackParams  = ScarGpuSzr6UnpackParams;
 
 /* ============================================================================
  * 1. IEEE-754 Bit-Exact Sterbenz-Dekker 2^E Primitives (FTZ-Immune!)
@@ -5639,5 +5644,332 @@ kernel void scar_metal_oblique_proj_apply_kernel(
                 in_dt[idx], u_j + d * ulong(R), s_coeff_hi, s_coeff_lo, s_coeff_e, R, 0u
             );
         }
+    }
+}
+
+/* ============================================================================
+ * 13. P4: 3D Spectral-Tucker SCARNDv1 & SZR6 v2 (14-Dtype) Zero-Copy GPU Kernels
+ *     Algebraic FTZ/Overflow Proof for Fast 48-bit DD Path:
+ *       - HUGE = 2^+16 (0x47800000u), TINY = 2^-40 (0x2B800000u), FALLBACK = 2^-40.
+ *       - When !HUGE && !TINY: every nonzero factor in [2^-40, 2^+16] is an exact
+ *         multiple of 2^-63 -> every product & fma tail is an exact multiple of
+ *         2^-126 (ZERO FTZ under arbitrary cancellation) and |sum| <= 2048*2^32 = 2^43
+ *         (ZERO overflow).
+ *       - When !HUGE && TINY && |res_fast| >= 2^-40: every FTZ-dropped term is
+ *         <= 2^+16 * 2^-126 = 2^-110 -> total error over <= 2048 terms <= 2^-99
+ *         <= 2^-59 * |res_fast| (< 1/64 binary64 ULP).
+ *       - Otherwise exact MslDdExp fallback executes (0-ULP FTZ-immune & overflow-free).
+ * ============================================================================ */
+
+#define SCAR_MSL_ND_HUGE_MAG_BITS      0x47800000u /* 2^+16 = 65536.0f */
+#define SCAR_MSL_ND_TINY_MAG_BITS      0x2B800000u /* 2^-40 */
+#define SCAR_MSL_ND_FALLBACK_MAG_BITS  0x2B800000u /* 2^-40 */
+#define SCAR_MSL_ND_FLAG_HUGE          1u
+#define SCAR_MSL_ND_FLAG_TINY          2u
+
+inline uint msl_nd_range_flags_f32(float v) {
+    uint mag = as_type<uint>(v) & 0x7FFFFFFFu;
+    return ((mag > SCAR_MSL_ND_HUGE_MAG_BITS) ? SCAR_MSL_ND_FLAG_HUGE : 0u) |
+           ((mag != 0u && mag < SCAR_MSL_ND_TINY_MAG_BITS) ? SCAR_MSL_ND_FLAG_TINY : 0u);
+}
+
+inline bool msl_nd_needs_dd_exp_fallback(uint flags, float res_fast) {
+    if ((flags & SCAR_MSL_ND_FLAG_HUGE) != 0u) return true;
+    if ((flags & SCAR_MSL_ND_FLAG_TINY) == 0u) return false;
+    return (as_type<uint>(res_fast) & 0x7FFFFFFFu) < SCAR_MSL_ND_FALLBACK_MAG_BITS;
+}
+
+/* 3D Tucker Synthesis: dst[t, m] = zf[m] ? 0.0f : clamp(sum_{k=0}^{k_spec-1} U_spec[t, k] * emap[k, m])
+ * Grid: ((m_spatial + 127) / 128, (d0 + 7) / 8, 1), TG: (128, 1, 1). 1 KiB TG SRAM! */
+kernel void scar_metal_nd_synth_3d_kernel(
+    device const uchar* blob            [[buffer(0)]], /* SCARNDv1 container bytes */
+    device const float* emap            [[buffer(1)]], /* [k_spec, m_spatial] decoded 2D eigenmaps */
+    device float*       dst_3d          [[buffer(2)]], /* [d0, m_spatial] */
+    constant ScarMslNdSynthParams& P    [[buffer(3)]],
+    uint2 tg_id                         [[threadgroup_position_in_grid]],
+    uint  tid                           [[thread_index_in_threadgroup]]
+) {
+    if (tid >= SCAR_ND_TILE_M) return;
+    ulong m_sp = ulong(P.m_spatial);
+    uint  d0   = P.d0;
+    uint  k_sp = P.k_spec;
+    ulong m    = (ulong(tg_id.x) << SCAR_ND_TILE_M_SHIFT) + ulong(tid);
+    uint  t0   = tg_id.y << SCAR_ND_TILE_T_SHIFT;
+    bool  valid_m = (m < m_sp);
+
+    bool is_zf = false;
+    if (valid_m && (P.flags & SCAR_ND_FLAG_ZERO_FIBER) != 0u) {
+        device const ulong* zf = (device const ulong*)(blob + P.zfiber_offset);
+        is_zf = (((zf[m >> 6] >> (m & 63UL)) & 1UL) != 0UL);
+    }
+
+    device const float* u_spec = (device const float*)(blob + P.u_spec_offset);
+    threadgroup float s_u[SCAR_ND_TILE_T][SCAR_ND_K_TILE];
+    threadgroup uint  s_u_flags[SCAR_ND_TILE_T];
+
+    float2 acc_fast[SCAR_ND_TILE_T];
+    for (uint r = 0u; r < SCAR_ND_TILE_T; ++r) acc_fast[r] = float2(0.0f, 0.0f);
+    uint u_flags_seen = 0u;
+    uint e_flags_seen = 0u;
+
+    for (uint k0 = 0u; k0 < k_sp; k0 += SCAR_ND_K_TILE) {
+        uint k_tile = min(SCAR_ND_K_TILE, k_sp - k0);
+        uint rr0 = tid >> 5;       /* 0..3 */
+        uint kk  = tid & 31u;      /* 0..31 */
+        uint r0  = rr0;
+        uint r1  = rr0 + 4u;
+        float uv0 = (t0 + r0 < d0 && kk < k_tile)
+            ? msl_sanitize_f32(u_spec[ulong(t0 + r0) * ulong(k_sp) + ulong(k0 + kk)])
+            : 0.0f;
+        float uv1 = (t0 + r1 < d0 && kk < k_tile)
+            ? msl_sanitize_f32(u_spec[ulong(t0 + r1) * ulong(k_sp) + ulong(k0 + kk)])
+            : 0.0f;
+        s_u[r0][kk] = uv0;
+        s_u[r1][kk] = uv1;
+        uint sg_f0 = simd_or(msl_nd_range_flags_f32(uv0));
+        uint sg_f1 = simd_or(msl_nd_range_flags_f32(uv1));
+        if (kk == 0u) {
+            s_u_flags[r0] = sg_f0;
+            s_u_flags[r1] = sg_f1;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (valid_m && !is_zf) {
+            u_flags_seen |= s_u_flags[0] | s_u_flags[1] | s_u_flags[2] | s_u_flags[3] |
+                            s_u_flags[4] | s_u_flags[5] | s_u_flags[6] | s_u_flags[7];
+            for (uint k = 0u; k < k_tile; ++k) {
+                float ek = msl_sanitize_f32(emap[ulong(k0 + k) * m_sp + m]);
+                e_flags_seen |= msl_nd_range_flags_f32(ek);
+                for (uint r = 0u; r < SCAR_ND_TILE_T; ++r) {
+                    acc_fast[r] = msl_dd_add(acc_fast[r], msl_two_prod(s_u[r][k], ek));
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (valid_m) {
+        device uint* dst_u = (device uint*)dst_3d;
+        uint all_flags = u_flags_seen | e_flags_seen;
+        for (uint r = 0u; r < SCAR_ND_TILE_T; ++r) {
+            uint t = t0 + r;
+            if (t >= d0) break;
+            uint bits = 0u;
+            if (!is_zf) {
+                float res_fast = msl_sanitize_f32(acc_fast[r].x + acc_fast[r].y);
+                if (msl_nd_needs_dd_exp_fallback(all_flags, res_fast)) {
+                    MslDdExp acc_e;
+                    acc_e.v = float2(0.0f, 0.0f);
+                    acc_e.e = 0;
+                    ulong u_base = ulong(t) * ulong(k_sp);
+                    for (uint k = 0u; k < k_sp; ++k) {
+                        acc_e = msl_dd_exp_add(acc_e, msl_dd_exp_mul_f32(u_spec[u_base + ulong(k)], emap[ulong(k) * m_sp + m]));
+                    }
+                    bits = msl_dd_exp_to_f32_bits(acc_e);
+                } else {
+                    bits = as_type<uint>(res_fast);
+                }
+            }
+            dst_u[ulong(t) * m_sp + m] = bits;
+        }
+    }
+}
+
+/* Bit-exact 3D spike overlay (preserves sNaN/qNaN/-NaN/+-Inf/-0.0f via ScarMslNd3DSpike) */
+kernel void scar_metal_nd_apply_spikes3d_kernel(
+    device const uchar* blob            [[buffer(0)]],
+    device uint*        dst_3d_u32      [[buffer(1)]],
+    constant ScarMslNdSynthParams& P    [[buffer(2)]],
+    uint gid                            [[thread_position_in_grid]]
+) {
+    if (gid >= P.num_3d_spikes) return;
+    device const ScarMslNd3DSpike* sp = (device const ScarMslNd3DSpike*)(blob + P.spikes3d_offset);
+    ScarMslNd3DSpike e = sp[gid];
+    ulong total = ulong(P.d0) * ulong(P.m_spatial);
+    if (ulong(e.flat_idx) < total) {
+        dst_3d_u32[e.flat_idx] = e.exact_bits;
+    }
+}
+
+/* 3D Tucker Spectral Projection: out_emap[k, m] = clamp(sum_{t=0}^{d0-1} U_spec[t, k] * work_3d[t, m])
+ * Grid: ((m_spatial + 127) / 128, (k_spec + 7) / 8, 1), TG: (128, 1, 1). 1 KiB TG SRAM! */
+kernel void scar_metal_nd_project_3d_kernel(
+    device const float* work_3d         [[buffer(0)]], /* [d0, m_spatial] */
+    device const float* u_spec          [[buffer(1)]], /* [d0, k_spec] */
+    device float*       out_emap        [[buffer(2)]], /* [k_spec, m_spatial] */
+    constant ScarMslNdProjParams& P     [[buffer(3)]],
+    uint2 tg_id                         [[threadgroup_position_in_grid]],
+    uint  tid                           [[thread_index_in_threadgroup]]
+) {
+    if (tid >= SCAR_ND_TILE_M) return;
+    ulong m_sp = ulong(P.m_spatial);
+    uint  d0   = P.d0;
+    uint  k_sp = P.k_spec;
+    ulong m    = (ulong(tg_id.x) << SCAR_ND_TILE_M_SHIFT) + ulong(tid);
+    uint  k0   = tg_id.y << SCAR_ND_TILE_T_SHIFT;
+    bool  valid_m = (m < m_sp);
+
+    threadgroup float s_u[SCAR_ND_K_TILE][SCAR_ND_TILE_T];
+    threadgroup uint  s_u_flags[4];
+
+    float2 acc_fast[SCAR_ND_TILE_T];
+    for (uint r = 0u; r < SCAR_ND_TILE_T; ++r) acc_fast[r] = float2(0.0f, 0.0f);
+    uint u_flags_seen = 0u;
+    uint w_flags_seen = 0u;
+
+    for (uint t0 = 0u; t0 < d0; t0 += SCAR_ND_K_TILE) {
+        uint t_tile = min(SCAR_ND_K_TILE, d0 - t0);
+        uint sg_id = tid >> 5;
+        uint lane  = tid & 31u;
+        uint loc_f = 0u;
+        for (uint idx = tid; idx < SCAR_ND_K_TILE * SCAR_ND_TILE_T; idx += SCAR_ND_TILE_M) {
+            uint tt = idx >> SCAR_ND_TILE_T_SHIFT;
+            uint kr = idx & (SCAR_ND_TILE_T - 1u);
+            float uv = (tt < t_tile && k0 + kr < k_sp)
+                ? msl_sanitize_f32(u_spec[ulong(t0 + tt) * ulong(k_sp) + ulong(k0 + kr)])
+                : 0.0f;
+            s_u[tt][kr] = uv;
+            loc_f |= msl_nd_range_flags_f32(uv);
+        }
+        uint sg_f = simd_or(loc_f);
+        if (lane == 0u) s_u_flags[sg_id] = sg_f;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (valid_m) {
+            u_flags_seen |= s_u_flags[0] | s_u_flags[1] | s_u_flags[2] | s_u_flags[3];
+            for (uint tt = 0u; tt < t_tile; ++tt) {
+                float wt = msl_sanitize_f32(work_3d[ulong(t0 + tt) * m_sp + m]);
+                w_flags_seen |= msl_nd_range_flags_f32(wt);
+                for (uint r = 0u; r < SCAR_ND_TILE_T; ++r) {
+                    acc_fast[r] = msl_dd_add(acc_fast[r], msl_two_prod(s_u[tt][r], wt));
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (valid_m) {
+        device uint* dst_u = (device uint*)out_emap;
+        uint all_flags = u_flags_seen | w_flags_seen;
+        for (uint r = 0u; r < SCAR_ND_TILE_T; ++r) {
+            uint k = k0 + r;
+            if (k >= k_sp) break;
+            float res_fast = msl_sanitize_f32(acc_fast[r].x + acc_fast[r].y);
+            uint  bits;
+            if (msl_nd_needs_dd_exp_fallback(all_flags, res_fast)) {
+                MslDdExp acc_e;
+                acc_e.v = float2(0.0f, 0.0f);
+                acc_e.e = 0;
+                for (uint t = 0u; t < d0; ++t) {
+                    acc_e = msl_dd_exp_add(acc_e, msl_dd_exp_mul_f32(u_spec[ulong(t) * ulong(k_sp) + ulong(k)], work_3d[ulong(t) * m_sp + m]));
+                }
+                bits = msl_dd_exp_to_f32_bits(acc_e);
+            } else {
+                bits = as_type<uint>(res_fast);
+            }
+            dst_u[ulong(k) * m_sp + m] = bits;
+        }
+    }
+}
+
+/* Single-source width-based scalar store (reuses scar_core_zarr_dtype_natural_align + scar_core_maybe_bswap*) */
+inline void msl_szr6_store_scalar(device uchar* dst_u8, ulong elem_slot, uint align_b, ulong val, int be) {
+    if (align_b == 1u) {
+        dst_u8[elem_slot] = uchar(val & 0xFFUL);
+    } else if (align_b == 2u) {
+        ((device ushort*)dst_u8)[elem_slot] = ushort(scar_core_maybe_bswap16_u32(uint(val), be));
+    } else if (align_b == 4u) {
+        ((device uint*)dst_u8)[elem_slot] = scar_core_maybe_bswap32(uint(val), be);
+    } else if (align_b == 8u) {
+        ((device ulong*)dst_u8)[elem_slot] = scar_core_maybe_bswap64(val, be);
+    }
+}
+
+/* SZR6 v2 14-Dtype Unpack (handles RAW_CHUNK LE->LE/BE and decoded f32_rec -> all 14 dtypes LE/BE) */
+kernel void scar_metal_szr6_v2_unpack_kernel(
+    device const uchar* src_blob        [[buffer(0)]], /* Full SZR6 v2 bytes (for RAW_CHUNK) */
+    device const uint*  f32_rec_u32     [[buffer(1)]], /* Decoded float32 bit patterns (dummy if RAW_CHUNK) */
+    device uchar*       dst_u8          [[buffer(2)]], /* Naturally aligned contiguous output */
+    constant ScarMslSzr6UnpackParams& P [[buffer(3)]],
+    uint gid                            [[thread_position_in_grid]]
+) {
+    if (gid >= P.numel) return;
+    uint dt      = P.dtype_u32;
+    int  be      = (P.dst_big_endian != 0u) ? 1 : 0;
+    uint align_b = scar_core_zarr_dtype_natural_align(dt);
+    uint n_parts = (scar_core_zarr_dtype_is_complex(dt) != 0) ? 2u : 1u;
+
+    if ((P.zflags & SCAR_ZND_FLAG_RAW_CHUNK) != 0u) {
+        device const uchar* raw_p = src_blob + P.raw_pay_offset;
+        for (uint part = 0u; part < n_parts; ++part) {
+            ulong slot = ulong(gid) * ulong(n_parts) + ulong(part);
+            ulong v = 0UL;
+            if (align_b == 1u)      v = ulong(raw_p[slot]);
+            else if (align_b == 2u) v = ulong(((device const ushort*)raw_p)[slot]);
+            else if (align_b == 4u) v = ulong(((device const uint*)raw_p)[slot]);
+            else if (align_b == 8u) v = ((device const ulong*)raw_p)[slot];
+            msl_szr6_store_scalar(dst_u8, slot, align_b, v, be);
+        }
+        return;
+    }
+
+    int eff_exp2 = ((P.zflags & SCAR_ZND_FLAG_F64_EXP2E) != 0u) ? P.f64_exp2_val : 0;
+    if (scar_core_zarr_dtype_is_int(dt) != 0) {
+        ulong u = scar_core_f32_exp2_to_u64_modular_pred(as_type<float>(f32_rec_u32[gid]), eff_exp2, dt);
+        if (dt == SCAR_ZARR_DT_BOOL) u = (u != 0UL) ? 1UL : 0UL;
+        msl_szr6_store_scalar(dst_u8, ulong(gid), align_b, u, be);
+        return;
+    }
+
+    for (uint part = 0u; part < n_parts; ++part) {
+        ulong slot = ulong(gid) * ulong(n_parts) + ulong(part);
+        uint  fb   = f32_rec_u32[slot];
+        ulong out_v = 0UL;
+        if (dt == SCAR_ZARR_DT_F16) {
+            out_v = ulong(scar_core_f32_to_f16_bits(as_type<float>(fb)));
+        } else if (dt == SCAR_ZARR_DT_F32 || dt == SCAR_ZARR_DT_C64) {
+            out_v = ulong(fb);
+        } else if (dt == SCAR_ZARR_DT_F64 || dt == SCAR_ZARR_DT_C128) {
+            out_v = scar_core_f32_ldexp_to_f64_bits(as_type<float>(fb), eff_exp2, 1);
+        }
+        msl_szr6_store_scalar(dst_u8, slot, align_b, out_v, be);
+    }
+}
+
+/* SZR6 v2 Parallel Patch Overlay (EXACT_ELEM_U64 modular delta + F64_PATCH exact overwrite) */
+kernel void scar_metal_szr6_v2_apply_patches_kernel(
+    device const uchar* src_blob        [[buffer(0)]],
+    device uchar*       dst_u8          [[buffer(1)]],
+    constant ScarMslSzr6UnpackParams& P [[buffer(2)]],
+    uint gid                            [[thread_position_in_grid]]
+) {
+    if (gid >= P.num_patches) return;
+    device const ScarMslZarrPatchEntryU64* patches = (device const ScarMslZarrPatchEntryU64*)(src_blob + P.patch_offset);
+    ScarMslZarrPatchEntryU64 pe = patches[gid];
+    uint  ei      = pe.elem_idx;
+    ulong payload = pe.payload_u64;
+    uint  dt      = P.dtype_u32;
+    int   be      = (P.dst_big_endian != 0u) ? 1 : 0;
+    uint  align_b = scar_core_zarr_dtype_natural_align(dt);
+    ulong f_lim   = (scar_core_zarr_dtype_is_complex(dt) != 0) ? (ulong(P.numel) * 2UL) : ulong(P.numel);
+
+    if ((P.zflags & SCAR_ZND_FLAG_EXACT_ELEM_U64) != 0u) {
+        if (ulong(ei) >= ulong(P.numel)) return;
+        ulong cur = 0UL;
+        if (align_b == 1u) {
+            cur = (dt == SCAR_ZARR_DT_BOOL) ? ((dst_u8[ei] != uchar(0u)) ? 1UL : 0UL) : ulong(dst_u8[ei]);
+        } else if (align_b == 2u) {
+            cur = ulong(scar_core_maybe_bswap16_u32(uint(((device ushort*)dst_u8)[ei]), be));
+        } else if (align_b == 4u) {
+            cur = ulong(scar_core_maybe_bswap32(((device uint*)dst_u8)[ei], be));
+        } else if (align_b == 8u) {
+            cur = scar_core_maybe_bswap64(((device ulong*)dst_u8)[ei], be);
+        }
+        ulong res = cur + payload;
+        if (dt == SCAR_ZARR_DT_BOOL) res = (res != 0UL) ? 1UL : 0UL;
+        msl_szr6_store_scalar(dst_u8, ulong(ei), align_b, res, be);
+    } else if ((P.zflags & SCAR_ZND_FLAG_F64_PATCH) != 0u) {
+        if (ulong(ei) >= f_lim) return;
+        msl_szr6_store_scalar(dst_u8, ulong(ei), align_b, payload, be);
     }
 }

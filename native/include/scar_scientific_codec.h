@@ -486,14 +486,9 @@ int scar_cuda_gram_sym_f32_async(
 
 /* ============================================================================
  * 4. ScarCodecND & SCARNDv1 3D/N-D Spectral-Tucker Container (MIG-03, Quebra 7)
+ *    SCAR_ND_MAX_DIMS, SCAR_ND_MAX_D0, and SCAR_ND_FLAG_* live canonically
+ *    in scar_math_2e_core.inc (shared by C11, C++20, CUDA & Metal MSL).
  * ============================================================================ */
-
-#define SCAR_ND_MAX_DIMS          32u
-#define SCAR_ND_MAX_D0            2048u
-#define SCAR_ND_FLAG_ZERO_FIBER   0x01u
-#define SCAR_ND_FLAG_HAS_SPIKES3D 0x04u
-#define SCAR_ND_FLAG_RAW_BYPASS   0x08u
-#define SCAR_ND_FLAG_KNOWN_MASK   0x0Du
 
 typedef struct {
     char     magic[8];          /* "SCARNDv1" */
@@ -604,35 +599,194 @@ int scar_nd_write_file(
     const ScarNDConfig* cfg
 );
 
+/* Single-source SCARNDv1 GPU decode validator & parameter builder (shared by Metal & CUDA) */
+static inline int scar_nd_validate_decode_args(
+    const ScarNDMmapView* view,
+    const void* out_3d,
+    size_t out_numel_cap,
+    size_t* out_m_spatial,
+    size_t* out_total,
+    size_t* out_bytes
+) {
+    if (view == NULL || view->base_ptr == NULL || view->byte_len < 128u || out_3d == NULL) {
+        return -1;
+    }
+    if (view->d0 == 0u || view->d0 > SCAR_ND_MAX_D0 || view->d1 == 0u || view->d2_flat == 0u) {
+        return -1;
+    }
+    if ((uint64_t)view->d1 > (uint64_t)UINT32_MAX / (uint64_t)view->d2_flat) return -1;
+    uint64_t m_sp64 = (uint64_t)view->d1 * (uint64_t)view->d2_flat;
+    if ((uint64_t)view->d0 > 0x7FFFFFFFULL / m_sp64) return -1;
+    uint64_t tot64 = (uint64_t)view->d0 * m_sp64;
+    if (tot64 == 0ULL || tot64 > (uint64_t)SIZE_MAX / (uint64_t)sizeof(float)) return -1;
+    size_t total = (size_t)tot64;
+    if (out_numel_cap < total) return -1;
+
+    if ((view->hdr.flags & ~SCAR_ND_FLAG_KNOWN_MASK) != 0u) return -1;
+    if ((view->hdr.flags & SCAR_ND_FLAG_RAW_BYPASS) != 0u) {
+        if (view->hdr.flags != SCAR_ND_FLAG_RAW_BYPASS || view->hdr.num_3d_spikes != 0u ||
+            view->hdr.k_spec != 0u || view->hdr.u_spec_offset != 0u ||
+            view->hdr.zfiber_offset != 0u || view->hdr.spikes3d_offset != 0u) {
+            return -1;
+        }
+        uint64_t raw_bytes = tot64 * 4ULL;
+        if (view->hdr.sc2d_offset < 64u || (view->hdr.sc2d_offset & 63u) != 0u ||
+            (uint64_t)view->hdr.sc2d_len != raw_bytes ||
+            (uint64_t)view->hdr.sc2d_offset > (uint64_t)view->byte_len ||
+            raw_bytes > (uint64_t)view->byte_len - (uint64_t)view->hdr.sc2d_offset) {
+            return -1;
+        }
+    } else {
+        uint32_t k_spec = view->hdr.k_spec;
+        if (k_spec == 0u || k_spec > view->d0 || k_spec > SCAR_ND_MAX_D0) return -1;
+        if (view->d2_flat > UINT32_MAX - 63u) return -1;
+        if (((view->hdr.flags & SCAR_ND_FLAG_HAS_SPIKES3D) != 0u) != (view->hdr.num_3d_spikes > 0u)) return -1;
+        uint64_t uspec_bytes = (uint64_t)view->d0 * (uint64_t)k_spec * 4ULL;
+        if (view->hdr.u_spec_offset < 64u || (view->hdr.u_spec_offset & 63u) != 0u ||
+            (uint64_t)view->hdr.u_spec_offset > (uint64_t)view->byte_len ||
+            uspec_bytes > (uint64_t)view->byte_len - (uint64_t)view->hdr.u_spec_offset) {
+            return -1;
+        }
+        if ((view->hdr.flags & SCAR_ND_FLAG_ZERO_FIBER) != 0u) {
+            uint64_t zf_bytes = ((m_sp64 + 63ULL) >> 6) * 8ULL;
+            if (view->hdr.zfiber_offset < 64u || (view->hdr.zfiber_offset & 63u) != 0u ||
+                (uint64_t)view->hdr.zfiber_offset > (uint64_t)view->byte_len ||
+                zf_bytes > (uint64_t)view->byte_len - (uint64_t)view->hdr.zfiber_offset) {
+                return -1;
+            }
+        } else if (view->hdr.zfiber_offset != 0u) {
+            return -1;
+        }
+        if (view->hdr.num_3d_spikes > 0u) {
+            uint64_t sp_bytes = (uint64_t)view->hdr.num_3d_spikes * (uint64_t)sizeof(ScarND3DSpike);
+            if (view->hdr.spikes3d_offset < 64u || (view->hdr.spikes3d_offset & 63u) != 0u ||
+                (uint64_t)view->hdr.spikes3d_offset > (uint64_t)view->byte_len ||
+                sp_bytes > (uint64_t)view->byte_len - (uint64_t)view->hdr.spikes3d_offset) {
+                return -1;
+            }
+        } else if (view->hdr.spikes3d_offset != 0u) {
+            return -1;
+        }
+        if (view->hdr.sc2d_offset < 64u || (view->hdr.sc2d_offset & 63u) != 0u || view->hdr.sc2d_len < 128u ||
+            (uint64_t)view->hdr.sc2d_offset > (uint64_t)view->byte_len ||
+            (uint64_t)view->hdr.sc2d_len > (uint64_t)view->byte_len - (uint64_t)view->hdr.sc2d_offset) {
+            return -1;
+        }
+        uint32_t exp_bpr = (view->d2_flat + 63u) >> 6;
+        uint64_t exp_nblk = (uint64_t)k_spec * (uint64_t)view->d1 * (uint64_t)exp_bpr;
+        if (!view->spatial_view.is_2d || view->spatial_view.base_ptr != view->base_ptr + view->hdr.sc2d_offset ||
+            view->spatial_view.byte_len != (size_t)view->hdr.sc2d_len ||
+            view->spatial_view.rows != k_spec * view->d1 ||
+            view->spatial_view.cols != view->d2_flat ||
+            view->spatial_view.blocks_per_row != exp_bpr ||
+            view->spatial_view.hdr.num_blocks == 0u ||
+            (uint64_t)view->spatial_view.hdr.num_blocks != exp_nblk) {
+            return -1;
+        }
+    }
+
+    if (out_m_spatial != NULL) *out_m_spatial = (size_t)m_sp64;
+    if (out_total != NULL)     *out_total     = total;
+    if (out_bytes != NULL)     *out_bytes     = total * sizeof(float);
+    return 0;
+}
+
+static inline void scar_nd_build_synth_params(
+    const ScarNDMmapView* view,
+    ScarGpuNdSynthParams* out_p
+) {
+    if (view == NULL || out_p == NULL) return;
+    memset(out_p, 0, sizeof(*out_p));
+    out_p->d0              = view->d0;
+    out_p->m_spatial       = view->d1 * view->d2_flat;
+    out_p->k_spec          = view->hdr.k_spec;
+    out_p->flags           = view->hdr.flags;
+    out_p->u_spec_offset   = view->hdr.u_spec_offset;
+    out_p->zfiber_offset   = ((view->hdr.flags & SCAR_ND_FLAG_ZERO_FIBER) != 0u) ? view->hdr.zfiber_offset : 0u;
+    out_p->spikes3d_offset = (view->hdr.num_3d_spikes > 0u) ? view->hdr.spikes3d_offset : 0u;
+    out_p->num_3d_spikes   = view->hdr.num_3d_spikes;
+}
+
+static inline int scar_nd_validate_project_args(
+    const float* work_3d,
+    const float* u_spec,
+    float* out_emap,
+    uint32_t d0,
+    uint32_t m_spatial,
+    uint32_t k_spec,
+    size_t* out_work_bytes,
+    size_t* out_uspec_bytes,
+    size_t* out_emap_bytes
+) {
+    if (work_3d == NULL || u_spec == NULL || out_emap == NULL) return -1;
+    if (d0 == 0u || d0 > SCAR_ND_MAX_D0 || m_spatial == 0u || k_spec == 0u || k_spec > d0) return -1;
+    if ((uint64_t)d0 > 0x7FFFFFFFULL / (uint64_t)m_spatial) return -1;
+    size_t wn = (size_t)d0 * (size_t)m_spatial;
+    size_t un = (size_t)d0 * (size_t)k_spec;
+    size_t en = (size_t)k_spec * (size_t)m_spatial;
+    if (wn > SIZE_MAX / sizeof(float) || un > SIZE_MAX / sizeof(float) || en > SIZE_MAX / sizeof(float)) {
+        return -1;
+    }
+    if (out_work_bytes != NULL)  *out_work_bytes  = wn * sizeof(float);
+    if (out_uspec_bytes != NULL) *out_uspec_bytes = un * sizeof(float);
+    if (out_emap_bytes != NULL)  *out_emap_bytes  = en * sizeof(float);
+    return 0;
+}
+
+int scar_metal_nd_decode_zerocopy(
+    const ScarNDMmapView* view,
+    float* out_3d,
+    size_t out_numel_cap
+);
+
+int scar_metal_nd_project_3d_zerocopy(
+    const float* work_3d,           /* [d0, m_spatial] row-major */
+    const float* u_spec,            /* [d0, k_spec] row-major */
+    uint32_t d0,
+    uint32_t m_spatial,
+    uint32_t k_spec,
+    float* out_emap                 /* [k_spec, m_spatial] row-major */
+);
+
+int scar_cuda_nd_decode_async(
+    const ScarNDMmapView* view,
+    const uint8_t* d_blob_base,     /* Device-resident 8B-aligned SCARNDv1 bytes */
+    float* d_out_3d,                /* Device-resident [d0 * d1 * d2_flat] */
+    size_t out_numel_cap,
+    void* cuda_stream_opaque
+);
+
+int scar_cuda_nd_project_3d_async(
+    const float* d_work_3d,         /* Device [d0, m_spatial] row-major */
+    const float* d_u_spec,          /* Device [d0, k_spec] row-major */
+    uint32_t d0,
+    uint32_t m_spatial,
+    uint32_t k_spec,
+    float* d_out_emap,              /* Device [k_spec, m_spatial] row-major */
+    void* cuda_stream_opaque
+);
+
 /* ============================================================================
  * 5. Extended SZR6 N-D 14-Dtype Strided Zarr v3 Codec (MIG-04, Quebra 3 & 7)
+ *    SCAR_ZARR_DT_* and SCAR_ZND_FLAG_* live canonically in scar_math_2e_core.inc.
  * ============================================================================ */
 
 typedef enum {
-    SCAR_ZARR_DTYPE_BOOL = 0,
-    SCAR_ZARR_DTYPE_I8   = 1,
-    SCAR_ZARR_DTYPE_I16  = 2,
-    SCAR_ZARR_DTYPE_I32  = 3,
-    SCAR_ZARR_DTYPE_I64  = 4,
-    SCAR_ZARR_DTYPE_U8   = 5,
-    SCAR_ZARR_DTYPE_U16  = 6,
-    SCAR_ZARR_DTYPE_U32  = 7,
-    SCAR_ZARR_DTYPE_U64  = 8,
-    SCAR_ZARR_DTYPE_F16  = 9,
-    SCAR_ZARR_DTYPE_F32  = 10,
-    SCAR_ZARR_DTYPE_F64  = 11,
-    SCAR_ZARR_DTYPE_C64  = 12,
-    SCAR_ZARR_DTYPE_C128 = 13
+    SCAR_ZARR_DTYPE_BOOL = SCAR_ZARR_DT_BOOL,
+    SCAR_ZARR_DTYPE_I8   = SCAR_ZARR_DT_I8,
+    SCAR_ZARR_DTYPE_I16  = SCAR_ZARR_DT_I16,
+    SCAR_ZARR_DTYPE_I32  = SCAR_ZARR_DT_I32,
+    SCAR_ZARR_DTYPE_I64  = SCAR_ZARR_DT_I64,
+    SCAR_ZARR_DTYPE_U8   = SCAR_ZARR_DT_U8,
+    SCAR_ZARR_DTYPE_U16  = SCAR_ZARR_DT_U16,
+    SCAR_ZARR_DTYPE_U32  = SCAR_ZARR_DT_U32,
+    SCAR_ZARR_DTYPE_U64  = SCAR_ZARR_DT_U64,
+    SCAR_ZARR_DTYPE_F16  = SCAR_ZARR_DT_F16,
+    SCAR_ZARR_DTYPE_F32  = SCAR_ZARR_DT_F32,
+    SCAR_ZARR_DTYPE_F64  = SCAR_ZARR_DT_F64,
+    SCAR_ZARR_DTYPE_C64  = SCAR_ZARR_DT_C64,
+    SCAR_ZARR_DTYPE_C128 = SCAR_ZARR_DT_C128
 } ScarZarrDtype;
-
-#define SCAR_ZND_FLAG_RAW_CHUNK       0x0001u
-#define SCAR_ZND_FLAG_AUTH_V64        0x0002u
-#define SCAR_ZND_FLAG_BIG_ENDIAN      0x0004u
-#define SCAR_ZND_FLAG_ND_TUCKER       0x0008u
-#define SCAR_ZND_FLAG_F64_EXP2E       0x0010u
-#define SCAR_ZND_FLAG_F64_PATCH       0x0020u
-#define SCAR_ZND_FLAG_EXACT_ELEM_U64  0x0040u
-#define SCAR_ZND_FLAG_KNOWN_MASK      0x007Fu
 
 typedef struct {
     void*         data;
@@ -662,6 +816,8 @@ typedef struct {
 } ScarZarr3NdHeaderV2;
 
 typedef char scar_assert_zarr3_nd_hdr_64b[(sizeof(ScarZarr3NdHeaderV2) == 64) ? 1 : -1];
+
+typedef ScarGpuZarrPatchEntryU64 ScarZarrPatchEntryU64;
 
 size_t scar_zarr_dtype_elem_bytes(ScarZarrDtype dtype);
 int    scar_stride_view_init_contiguous(
@@ -697,6 +853,135 @@ int scar_zarr3_nd_verify_v2_bytes(
     const uint8_t* src,
     size_t src_len,
     ScarZarr3NdHeaderV2* out_hdr
+);
+
+/* Single-source Law-1 SZR6 v2 contiguous GPU decode validator, view planner & param builder (Metal & CUDA) */
+static inline int scar_zarr3_nd_validate_gpu_decode_args(
+    const uint8_t* src,
+    size_t src_len,
+    const void* dst_buf,
+    size_t dst_byte_cap,
+    ScarZarrDtype expected_dtype,
+    ScarZarr3NdHeaderV2* out_hdr,
+    size_t* out_pay_off,
+    size_t* out_patch_off
+) {
+    if (src == NULL || dst_buf == NULL || out_hdr == NULL) return -1;
+    if (scar_zarr3_nd_verify_v2_bytes(src, src_len, out_hdr) != 0) return -1;
+    if ((ScarZarrDtype)out_hdr->dtype_u16 != expected_dtype) return -1;
+    if (out_hdr->numel == 0ULL || out_hdr->numel > 0x7FFFFFFFULL) return -1;
+    if (out_hdr->raw_bytes == 0ULL || (uint64_t)dst_byte_cap < out_hdr->raw_bytes) return -1;
+    uint64_t shape_bytes64 = (uint64_t)out_hdr->ndim * (uint64_t)sizeof(uint64_t);
+    uint64_t pay_off64     = 64ULL + SCAR_ALIGN64_U64(shape_bytes64);
+    uint64_t pay_al64      = SCAR_ALIGN64_U64((uint64_t)out_hdr->payload_len);
+    uint64_t patch_off64   = pay_off64 + pay_al64;
+    if (pay_off64 > (uint64_t)src_len || patch_off64 > (uint64_t)src_len ||
+        pay_off64 > (uint64_t)UINT32_MAX || patch_off64 > (uint64_t)UINT32_MAX) {
+        return -1;
+    }
+    if (out_pay_off != NULL)   *out_pay_off   = (size_t)pay_off64;
+    if (out_patch_off != NULL) *out_patch_off = (size_t)patch_off64;
+    return 0;
+}
+
+typedef struct {
+    ScarZarr3NdHeaderV2 hdr;
+    size_t              pay_off;
+    size_t              patch_off;
+    int                 is_raw;
+    int                 is_tucker;
+    int                 nd_raw_bypass;
+    size_t              f_count;
+    size_t              f32_bytes;
+    size_t              emap_bytes;
+    ScarNDMmapView      nd_view;
+    ScarBlockViewV6     b2d_view;
+} ScarZarr3GpuDecodePlan;
+
+static inline int scar_zarr3_nd_prepare_gpu_plan(
+    const uint8_t* src,
+    size_t src_len,
+    const void* dst_buf,
+    size_t dst_byte_cap,
+    ScarZarrDtype expected_dtype,
+    ScarZarr3GpuDecodePlan* out_plan
+) {
+    if (out_plan == NULL) return -1;
+    memset(out_plan, 0, sizeof(*out_plan));
+    if (scar_zarr3_nd_validate_gpu_decode_args(
+            src, src_len, dst_buf, dst_byte_cap, expected_dtype,
+            &out_plan->hdr, &out_plan->pay_off, &out_plan->patch_off) != 0) {
+        return -1;
+    }
+    out_plan->is_raw    = ((out_plan->hdr.zflags & SCAR_ZND_FLAG_RAW_CHUNK) != 0u) ? 1 : 0;
+    out_plan->is_tucker = ((out_plan->hdr.zflags & SCAR_ZND_FLAG_ND_TUCKER) != 0u) ? 1 : 0;
+    if (out_plan->is_raw) return 0;
+
+    int is_cplx = scar_core_zarr_dtype_is_complex((uint32_t)expected_dtype);
+    uint64_t fc64 = is_cplx ? (out_plan->hdr.numel * 2ULL) : out_plan->hdr.numel;
+    if (fc64 == 0ULL || fc64 > 0x7FFFFFFFULL || fc64 > (uint64_t)SIZE_MAX / (uint64_t)sizeof(float)) {
+        return -1;
+    }
+    out_plan->f_count   = (size_t)fc64;
+    out_plan->f32_bytes = out_plan->f_count * sizeof(float);
+
+    if (out_plan->is_tucker) {
+        if (scar_nd_bind_view(src + out_plan->pay_off, (size_t)out_plan->hdr.payload_len, 0, &out_plan->nd_view) != 0) {
+            return -1;
+        }
+        if ((out_plan->nd_view.hdr.flags & SCAR_ND_FLAG_RAW_BYPASS) != 0u) {
+            out_plan->nd_raw_bypass = 1;
+        } else {
+            uint64_t m_sp = (uint64_t)out_plan->nd_view.d1 * (uint64_t)out_plan->nd_view.d2_flat;
+            uint64_t en = (uint64_t)out_plan->nd_view.hdr.k_spec * m_sp;
+            if (en == 0ULL || en > (uint64_t)SIZE_MAX / (uint64_t)sizeof(float)) return -1;
+            out_plan->emap_bytes = (size_t)en * sizeof(float);
+        }
+    } else {
+        if (scar_block_view_v6_bind(src + out_plan->pay_off, (size_t)out_plan->hdr.payload_len, 0, &out_plan->b2d_view) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static inline void scar_zarr3_nd_build_unpack_params(
+    const ScarZarr3NdHeaderV2* hdr,
+    size_t pay_off,
+    size_t patch_off,
+    int dst_big_endian,
+    ScarGpuSzr6UnpackParams* out_p
+) {
+    if (hdr == NULL || out_p == NULL) return;
+    memset(out_p, 0, sizeof(*out_p));
+    out_p->numel          = (uint32_t)hdr->numel;
+    out_p->dtype_u32      = (uint32_t)hdr->dtype_u16;
+    out_p->zflags         = hdr->zflags;
+    out_p->dst_big_endian = (dst_big_endian != 0) ? 1u : 0u;
+    out_p->f64_exp2_val   = ((hdr->zflags & SCAR_ZND_FLAG_F64_EXP2E) != 0u) ? hdr->f64_exp2_val : 0;
+    out_p->num_patches    = (hdr->patch_len > 0u) ? (hdr->patch_len / (uint32_t)sizeof(ScarZarrPatchEntryU64)) : 0u;
+    out_p->patch_offset   = (hdr->patch_len > 0u) ? (uint32_t)patch_off : 0u;
+    out_p->raw_pay_offset = ((hdr->zflags & SCAR_ZND_FLAG_RAW_CHUNK) != 0u) ? (uint32_t)pay_off : 0u;
+}
+
+int scar_metal_zarr3_nd_decode_contig_zerocopy(
+    const uint8_t* src,
+    size_t src_len,
+    void* dst_buf,
+    size_t dst_byte_cap,
+    ScarZarrDtype expected_dtype,
+    int dst_big_endian
+);
+
+int scar_cuda_zarr3_nd_decode_contig_async(
+    const uint8_t* h_src_hdr_view,  /* Host SZR6 v2 bytes for Law-1 header/view binding */
+    size_t src_len,
+    const uint8_t* d_src_blob,      /* Device-resident 8B-aligned SZR6 v2 bytes */
+    void* d_dst_buf,                /* Device-resident contiguous output (naturally aligned to dtype) */
+    size_t dst_byte_cap,
+    ScarZarrDtype expected_dtype,
+    int dst_big_endian,
+    void* cuda_stream_opaque
 );
 
 /* ============================================================================

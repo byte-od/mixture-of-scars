@@ -44,52 +44,7 @@ void scar_parallel_chunks_run(size_t total_chunks, size_t min_chunks_for_mt, Sca
  * ============================================================================ */
 
 SCAR_HD uint16_t scar_f32_to_f16_bits(float x) {
-    uint32_t bits = scar_f32_to_bits(x);
-    uint16_t sign = (uint16_t)((bits >> 16) & 0x8000u);
-    int32_t  exp  = (int32_t)((bits >> 23) & 0xFFu);
-    uint32_t mant = bits & 0x007FFFFFu;
-
-    if (exp == 255) {
-        if (mant == 0u) {
-            return (uint16_t)(sign | 0x7C00u);
-        }
-        uint16_t qnan_payload = (uint16_t)(mant >> 13);
-        return (uint16_t)(sign | 0x7E00u | qnan_payload);
-    }
-
-    int32_t h_exp = exp - 127 + 15;
-    if (h_exp >= 31) {
-        return (uint16_t)(sign | 0x7C00u);
-    }
-    if (h_exp <= 0) {
-        if (h_exp < -10) {
-            return sign;
-        }
-        uint32_t sig      = mant | 0x00800000u;
-        uint32_t shift    = (uint32_t)(14 - h_exp);
-        uint32_t half_ulp = 1u << (shift - 1u);
-        uint32_t rem_mask = (1u << shift) - 1u;
-        uint32_t rem      = sig & rem_mask;
-        uint32_t h_mant   = sig >> shift;
-        if (rem > half_ulp || (rem == half_ulp && (h_mant & 1u) != 0u)) {
-            ++h_mant;
-        }
-        return (uint16_t)(sign | (uint16_t)h_mant);
-    }
-
-    uint32_t rem    = mant & 0x1FFFu;
-    uint32_t h_mant = mant >> 13;
-    if (rem > 0x1000u || (rem == 0x1000u && (h_mant & 1u) != 0u)) {
-        ++h_mant;
-        if (h_mant == 0x0400u) {
-            h_mant = 0u;
-            ++h_exp;
-            if (h_exp >= 31) {
-                return (uint16_t)(sign | 0x7C00u);
-            }
-        }
-    }
-    return (uint16_t)(sign | (uint16_t)((uint32_t)h_exp << 10) | (uint16_t)h_mant);
+    return (uint16_t)scar_core_f32_to_f16_bits(x);
 }
 
 SCAR_HD float scar_f16_bits_to_f32(uint16_t h) {
