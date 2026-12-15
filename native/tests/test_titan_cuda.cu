@@ -8921,6 +8921,95 @@ static void run_gate11_m7_cuda_regression(void) {
                             cudaFree(dmomr); cudaFree(dmscr); cudaFree(dcovr); cudaFree(dtgr); cudaFree(dflr);
                         }
 
+                        /* M5.9 regression: 2-stage 64x128x32 E8 fwd/bwd + L2-swizzled multi-CTA grid + 4/8-bit HFMA2 SMEM decode:
+                         *   - Ragged N=165 (3 M-tiles), O=196 (>128, ragged 2nd half!), I=192 (>128, ragged 2nd half!)
+                         *   - Pre-poisoned NaN in d_y_out & d_dx_rot_scratch on BOTH fast path (vernier 4-bit & 8-bit) AND extreme
+                         *     has_exact=1 + upward re-anchor path (1e-20 -> 1e+10 -> FLT_MAX) to prove lazy d_out zeroing! */
+                        {
+                            const int Nm9 = 165, Om9 = 196, Im9 = 192;
+                            std::vector<float> hx9((size_t)Nm9 * Im9), hdy9((size_t)Nm9 * Om9);
+                            for (size_t i = 0; i < hx9.size(); ++i)  hx9[i]  = det_harmonic_val(0x5901ULL, i, 0.5f);
+                            for (size_t i = 0; i < hdy9.size(); ++i) hdy9[i] = det_harmonic_val(0x5902ULL, i, 0.5f);
+                            std::vector<uint8_t> hcd9(scar_op_e8_bytes((uint32_t)Om9, (uint32_t)Im9));
+                            for (size_t i = 0; i < hcd9.size(); ++i) hcd9[i] = (uint8_t)(1u + ((i * 43u + 11u) % 240u));
+                            std::vector<uint8_t> hvor4(scar_op_uvv_vor_bytes((uint32_t)Om9, (uint32_t)Im9, 4u));
+                            for (size_t i = 0; i < hvor4.size(); ++i) hvor4[i] = (uint8_t)((i * 73u + 19u) & 0xFFu);
+                            std::vector<int8_t> hvor8(scar_op_uvv_vor_bytes((uint32_t)Om9, (uint32_t)Im9, 8u));
+                            for (size_t i = 0; i < hvor8.size(); ++i) hvor8[i] = (int8_t)((int)((i * 53u + 7u) % 255u) - 128);
+                            std::vector<float> hnan_y((size_t)Nm9 * Om9, (float)NAN);
+                            std::vector<float> hnan_x((size_t)Nm9 * Im9, (float)NAN);
+                            float *dx9 = nullptr, *ddy9 = nullptr, *dy9 = nullptr, *ddx9 = nullptr, *ddx_rot9 = nullptr;
+                            uint8_t *dcd9 = nullptr, *dvor4 = nullptr;
+                            int8_t* dvor8 = nullptr;
+                            cudaMalloc(&dx9,      hx9.size() * 4u);  cudaMalloc(&ddy9,  hdy9.size() * 4u);
+                            cudaMalloc(&dy9,      hdy9.size() * 4u); cudaMalloc(&ddx9,  hx9.size() * 4u);
+                            cudaMalloc(&ddx_rot9, hx9.size() * 4u);  cudaMalloc(&dcd9,  hcd9.size());
+                            cudaMalloc(&dvor4,    hvor4.size());     cudaMalloc(&dvor8, hvor8.size());
+                            cudaMemcpy(dx9,   hx9.data(),   hx9.size() * 4u,   cudaMemcpyHostToDevice);
+                            cudaMemcpy(ddy9,  hdy9.data(),  hdy9.size() * 4u,  cudaMemcpyHostToDevice);
+                            cudaMemcpy(dcd9,  hcd9.data(),  hcd9.size(),       cudaMemcpyHostToDevice);
+                            cudaMemcpy(dvor4, hvor4.data(), hvor4.size(),      cudaMemcpyHostToDevice);
+                            cudaMemcpy(dvor8, hvor8.data(), hvor8.size(),      cudaMemcpyHostToDevice);
+                            for (int vpass = 0; vpass < 2; ++vpass) {
+                                const uint32_t vb = (vpass == 0) ? 4u : 8u;
+                                const void* dvp = (vpass == 0) ? (const void*)dvor4 : (const void*)dvor8;
+                                cudaMemcpy(dy9,      hnan_y.data(), hnan_y.size() * 4u, cudaMemcpyHostToDevice);
+                                cudaMemcpy(ddx9,     hnan_x.data(), hnan_x.size() * 4u, cudaMemcpyHostToDevice);
+                                cudaMemcpy(ddx_rot9, hnan_x.data(), hnan_x.size() * 4u, cudaMemcpyHostToDevice);
+                                int rcf9 = cuda_e8_fwht64_vernier_ternary_gemm_fwd(
+                                    dx9, dcd9, dvp, vb, nullptr, nullptr, nullptr, nullptr,
+                                    nullptr, nullptr, 1.0f, 0.0f, dy9, nullptr, nullptr, Nm9, Om9, Im9, 0, 0, 0, nullptr
+                                );
+                                int rcb9 = cuda_e8_fwht64_vernier_ternary_gemm_bwd_x(
+                                    ddy9, dcd9, dvp, vb, nullptr, nullptr, nullptr, nullptr,
+                                    nullptr, nullptr, 1.0f, 0.0f, ddx9, ddx_rot9, nullptr, Nm9, Om9, Im9, 0, 0, 0, nullptr
+                                );
+                                std::vector<float> hy9(hdy9.size()), hdx9(hx9.size());
+                                cudaMemcpy(hy9.data(),  dy9,  hy9.size() * 4u,  cudaMemcpyDeviceToHost);
+                                cudaMemcpy(hdx9.data(), ddx9, hdx9.size() * 4u, cudaMemcpyDeviceToHost);
+                                double lhs9 = dot_f64(hy9.data(),  hdy9.data(), hy9.size());
+                                double rhs9 = dot_f64(hdx9.data(), hx9.data(),  hdx9.size());
+                                double rel9 = fabs(lhs9 - rhs9) / fmax(1e-12, fabs(lhs9));
+                                if (rcf9 != 0 || rcb9 != 0 || !all_finite_f32(hy9) || !all_finite_f32(hdx9) ||
+                                    fabs(lhs9) <= 1e-6 || rel9 > 1e-4) {
+                                    uvv_m57_ok = false;
+                                }
+                            }
+                            /* Extreme has_exact=1 + upward re-anchor + pre-poisoned NaN output on ragged 64x128! */
+                            for (int n = 0; n < Nm9; ++n) {
+                                for (int i = 0; i < Im9; ++i) {
+                                    float sc = (i < 32) ? 1.0f : ((i < 64) ? 1.0e-20f : ((i < 128) ? 1.0e+10f : 1.0e-20f));
+                                    hx9[(size_t)n * Im9 + i] = det_harmonic_val(0x5903ULL, (size_t)n * Im9 + i, sc);
+                                }
+                                for (int o = 0; o < Om9; ++o) {
+                                    float sc = (o < 32) ? 1.0f : ((o < 64) ? 1.0e-20f : ((o < 128) ? 1.0e+10f : 1.0e-20f));
+                                    hdy9[(size_t)n * Om9 + o] = det_harmonic_val(0x5904ULL, (size_t)n * Om9 + o, sc);
+                                }
+                            }
+                            hx9[0] = FLT_MAX; hx9[1] = -FLT_MAX; hdy9[0] = 1.0e20f; hdy9[1] = 1.4e-42f;
+                            cudaMemcpy(dx9,      hx9.data(),    hx9.size() * 4u,    cudaMemcpyHostToDevice);
+                            cudaMemcpy(ddy9,     hdy9.data(),   hdy9.size() * 4u,   cudaMemcpyHostToDevice);
+                            cudaMemcpy(dy9,      hnan_y.data(), hnan_y.size() * 4u, cudaMemcpyHostToDevice);
+                            cudaMemcpy(ddx9,     hnan_x.data(), hnan_x.size() * 4u, cudaMemcpyHostToDevice);
+                            cudaMemcpy(ddx_rot9, hnan_x.data(), hnan_x.size() * 4u, cudaMemcpyHostToDevice);
+                            int rcf9e = cuda_e8_fwht64_vernier_ternary_gemm_fwd(
+                                dx9, dcd9, dvor8, 8u, nullptr, nullptr, nullptr, nullptr,
+                                nullptr, nullptr, 1.0f, 0.0f, dy9, nullptr, nullptr, Nm9, Om9, Im9, 0, 0, 0, nullptr
+                            );
+                            int rcb9e = cuda_e8_fwht64_vernier_ternary_gemm_bwd_x(
+                                ddy9, dcd9, dvor8, 8u, nullptr, nullptr, nullptr, nullptr,
+                                nullptr, nullptr, 1.0f, 0.0f, ddx9, ddx_rot9, nullptr, Nm9, Om9, Im9, 0, 0, 0, nullptr
+                            );
+                            std::vector<float> hy9e(hdy9.size()), hdx9e(hx9.size());
+                            cudaMemcpy(hy9e.data(),  dy9,  hy9e.size() * 4u,  cudaMemcpyDeviceToHost);
+                            cudaMemcpy(hdx9e.data(), ddx9, hdx9e.size() * 4u, cudaMemcpyDeviceToHost);
+                            if (rcf9e != 0 || rcb9e != 0 || !all_finite_f32(hy9e) || !all_finite_f32(hdx9e)) {
+                                uvv_m57_ok = false;
+                            }
+                            cudaFree(dx9); cudaFree(ddy9); cudaFree(dy9); cudaFree(ddx9); cudaFree(ddx_rot9);
+                            cudaFree(dcd9); cudaFree(dvor4); cudaFree(dvor8);
+                        }
+
                         /* Adversarial extremes (+-FLT_MAX, 1e-20, 1.4e-42, NaN) in anchored UVV + E8 encode */
                         h_xu[0] = FLT_MAX; h_xu[1] = -FLT_MAX; h_xu[2] = (float)NAN; h_xu[3] = 1.4e-42f;
                         h_dyu[0] = 1.0e20f; h_dyu[1] = 1.0e-20f; h_dyu[2] = (float)NAN;

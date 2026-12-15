@@ -141,6 +141,14 @@ static inline cudaError_t scar_cuda_free_async(void* ptr, cudaStream_t stream) {
 #define SCAR_DEKKER_ANCHOR_ZERO_HI          2                   /* Upper bound of zero-snap exponent band (avoids rescaling ~1.0) */
 #define SCAR_DEKKER_MAX_REANCHORS           3u                  /* Max CTA-uniform upward re-anchors per GEMM K-loop */
 #define SCAR_UVV_EXT_TILE_ROWS_MAX          1024u               /* Max wide-arena UVV tile rows (32 NS tiles <= 56 frob slots) */
+#define SCAR_UVV_EXT_WIDE_I_THRESH          6144u               /* Max plastic_I using full 1024-row UVV arena (covers Giant I=4608!) */
+#define SCAR_UVV_EXT_TILE_ROWS_WIDE_I       512u                /* Fallback UVV tile rows when max_plastic_I > SCAR_UVV_EXT_WIDE_I_THRESH */
+#define SCAR_DEKKER_K32_SMEM_LDM            40                  /* 16B-aligned padded SMEM row stride for K=32 FP16 Dekker tiles */
+#define SCAR_DEKKER_TILE_M_64               64u                 /* 256-thread Dekker-WMMA M-tile (and UVV 64x64 N-tile) width */
+#define SCAR_DEKKER_TILE_N_128              128u                /* 256-thread 2-stage 64x128x32 E8 N-tile width */
+#define SCAR_L2_SWIZZLE_GROUP_E8_FWD        8u                  /* L2 CTA swizzle X-group for e8_fwd (512 rows ~6.4 MiB << 40 MiB L2) */
+#define SCAR_L2_SWIZZLE_GROUP_E8_BWD        4u                  /* L2 CTA swizzle X-group for e8_bwd_dxrot (256 rows ~25 MiB < 40 MiB L2) */
+#define SCAR_L2_SWIZZLE_GROUP_UVV_GRAD      8u                  /* L2 CTA swizzle X-group for uvv_tile_grad (8 X-tiles + 16 Y-tiles < 40 MiB L2) */
 #define SCAR_FAST_SCAR_AP_SEED              0xA9F16000ULL       /* Deterministic harmonic seed for UVV(8,16) ap_f16 frame */
 #define SCAR_UVV_SPLITK_MIN_TOKENS          4096                /* Split-K activation threshold for tall-K gradient GEMMs */
 #define SCAR_UVV_SPLITK_MAX_PARTS           16                  /* Maximum Split-K gridDim.z partitions */
@@ -1192,6 +1200,17 @@ SCAR_DEV void scar_dev_dekker_wmma_mma_32x32_k64(
         }
     }
 }
+
+/* Single-source Dekker 2-slice WMMA accumulator fold: c_hh += c_mid * 2^-11 (shared across 32x32, 64x64, 64x128, 32x64). */
+SCAR_DEV void scar_dev_dekker_wmma_fold_hl_frag(
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float>& c_hh,
+    const nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float>& c_mid
+) {
+    #pragma unroll
+    for (int t = 0; t < c_hh.num_elements; ++t) {
+        c_hh.x[t] = c_hh.x[t] + c_mid.x[t] * SCAR_DEKKER_FP16_INV_SCALE;
+    }
+}
 #endif
 
 /* Single-source K=64 exact-2E tile flush into double acc8[8] (handles both WMMA & non-WMMA fallback) */
@@ -1215,10 +1234,7 @@ SCAR_DEV void scar_dev_dekker_wmma_flush_32x32_k64_to_acc8(
         }
         scar_dev_dekker_wmma_mma_32x32_k64<!BExactHalf, BExactHalf, SymmetricA>(sm, c_hh, c_mid, c_ll, wm, wn);
         if constexpr (BExactHalf) {
-            #pragma unroll
-            for (int t = 0; t < c_hh.num_elements; ++t) {
-                c_hh.x[t] = c_hh.x[t] + c_mid.x[t] * SCAR_DEKKER_FP16_INV_SCALE;
-            }
+            scar_dev_dekker_wmma_fold_hl_frag(c_hh, c_mid);
         } else {
             #pragma unroll
             for (int t = 0; t < c_hh.num_elements; ++t) {
@@ -1371,10 +1387,7 @@ SCAR_DEV void scar_dev_dekker_wmma_acc32x32_flush_persist(
         int warp = tid >> 5;
         int wm = (warp >> 1) * 16;
         int wn = (warp & 1) * 16;
-        #pragma unroll
-        for (int t = 0; t < acc.c_hh.num_elements; ++t) {
-            acc.c_hh.x[t] = acc.c_hh.x[t] + acc.c_mid.x[t] * SCAR_DEKKER_FP16_INV_SCALE;
-        }
+        scar_dev_dekker_wmma_fold_hl_frag(acc.c_hh, acc.c_mid);
         wmma::store_matrix_sync(&sm.c_tmp[wm][wn], acc.c_hh, 36, wmma::mem_row_major);
         if constexpr (ResetFragments) {
             wmma::fill_fragment(acc.c_hh, 0.0f);
@@ -1514,38 +1527,72 @@ SCAR_DEV void scar_dev_dekker_wmma_acc32x32_finalize(
 }
 
 /* ============================================================================
- * 1D. High-Throughput M5.8b 256-Thread (8-Warp, 1x2 WMMA/Warp) 64x64x32 Anchored
- *     Persistent-WMMA Engine (39.25 KiB E8 / 44.48 KiB Full < 48 KiB -> 2+ CTAs/SM on A100!)
- *     Shared by E8 fwd/bwd_dxrot (BExactHalf=true) and coalesced LDG.128 UVV tile_grad (BExactHalf=false).
- *     - Halves live accumulator registers (32 vs 64 -> 0 .local spills & 2x-3x warp occupancy!)
- *     - 128-bit uint4 (STS.128) + hardware half2 Dekker packing (2x packing throughput!)
- *     - Zero-extra-SMEM unioned XOR-swizzled 32x64 float4 staging for UVV tile_grad (0 bank conflicts!)
+ * 1D. High-Throughput M5.9 256-Thread (8-Warp) Anchored Persistent-WMMA Engines
+ *     - Bijective 64-bit 2D CTA Grid Swizzle (L2 Cache Reuse across M/X-tiles!)
+ *     - 64x64x32 Full 2-Slice Engine (44.48 KiB < 48 KiB, 1x2 WMMA/Warp, 32 acc regs,
+ *       overlapped non-blocking LDG.128 prefetch + XOR-swizzled STS.128 for UVV tile_grad)
+ *     - 2-Stage Double-Buffered 64x128x32 E8 Engine (40.52 KiB < 48 KiB, 1x4 WMMA/Warp,
+ *       1 barrier/K-tile fast path, overlapped LDG.128+LDG.64 prefetch, exact d_out+t_tmp 2^E!)
  * ============================================================================ */
 
-struct alignas(16) ScarDekkerWmmaSmem64x64K32E8 {
-    struct {
-        struct {
-            uint16_t a_hi[64][40];      /* 5,120 B (ldm=40, 16B aligned) */
-            uint16_t a_lo[64][40];      /* 5,120 B */
-            uint16_t b_hi[64][40];      /* 5,120 B (0.0-ULP exact E8 + Vernier __half) */
-        } ab;                           /* 15,360 B */
-    } u;
-    float    t_tmp[8][16][16];          /* 8,192 B (disjoint per-warp 16x16 scratch, 8 warps, ldm=16) */
-    float    c_acc[64][64];             /* 16,384 B (epilogue + rare exact-2E acc, ldm=64) */
-    int16_t  exp_a[64];                 /* 128 B */
-    uint8_t  zero_a[64];                /* 64 B */
-    uint32_t ext_warp[8];               /* 32 B */
-    int      max_e_warp_a[8];           /* 32 B */
-    int      has_exact;                 /* 4 B */
-};
+/* Exact 64-bit bijective 2D CTA grid swizzle: groups `group_x` consecutive X-tiles across all Y-tiles
+ * so large shared X-operand slabs stay L2-resident (eliminating 10x-30x HBM thrashing on A100 40MB L2). */
+SCAR_DEV void scar_dev_swizzle_grid2d_group_x(
+    uint32_t bx,
+    uint32_t by,
+    uint32_t gx,
+    uint32_t gy,
+    uint32_t group_x,
+    uint32_t* out_x,
+    uint32_t* out_y
+) {
+    if (group_x <= 1u || gx <= 1u || gy <= 1u) {
+        *out_x = bx;
+        *out_y = by;
+        return;
+    }
+    const uint64_t linear   = (uint64_t)by * (uint64_t)gx + (uint64_t)bx;
+    const uint64_t group_sz = (uint64_t)group_x * (uint64_t)gy;
+    const uint64_t group_id = linear / group_sz;
+    const uint64_t rem      = linear - group_id * group_sz;
+    const uint32_t first_x  = (uint32_t)(group_id * (uint64_t)group_x);
+    const uint32_t rem_x    = gx - first_x;
+    const uint32_t width    = (rem_x < group_x) ? rem_x : group_x;
+    *out_y = (uint32_t)(rem / (uint64_t)width);
+    *out_x = first_x + (uint32_t)(rem % (uint64_t)width);
+}
+
+/* Cooperative 256-thread zero-fill of a global 64x128 output patch [m0..m0+63, n0..n0+127] (bounds-guarded). */
+SCAR_DEV void scar_dev_zero_tile_64x128_256t(
+    float* d_out,
+    size_t m0,
+    size_t n0,
+    size_t row_lim,
+    size_t col_lim,
+    size_t out_stride,
+    int tid
+) {
+    #pragma unroll
+    for (int half = 0; half < 2; ++half) {
+        #pragma unroll
+        for (int u = 0; u < 16; ++u) {
+            int idx = tid + u * 256;
+            size_t gm = m0 + (size_t)(idx >> 6);
+            size_t gn = n0 + (size_t)(half * (int)SCAR_DEKKER_TILE_M_64 + (idx & 63));
+            if (gm < row_lim && gn < col_lim) {
+                d_out[gm * out_stride + gn] = 0.0f;
+            }
+        }
+    }
+}
 
 struct alignas(16) ScarDekkerWmmaSmem64x64K32Full {
     union {
         struct {
-            uint16_t a_hi[64][40];      /* 5,120 B */
-            uint16_t a_lo[64][40];      /* 5,120 B */
-            uint16_t b_hi[64][40];      /* 5,120 B */
-            uint16_t b_lo[64][40];      /* 5,120 B */
+            uint16_t a_hi[64][SCAR_DEKKER_K32_SMEM_LDM]; /* 5,120 B */
+            uint16_t a_lo[64][SCAR_DEKKER_K32_SMEM_LDM]; /* 5,120 B */
+            uint16_t b_hi[64][SCAR_DEKKER_K32_SMEM_LDM]; /* 5,120 B */
+            uint16_t b_lo[64][SCAR_DEKKER_K32_SMEM_LDM]; /* 5,120 B */
         } ab;                           /* 20,480 B */
         struct {
             float a[32][64];            /* 8,192 B (XOR-swizzled c^((k>>3)<<3), 0 bank conflicts!) */
@@ -1564,7 +1611,7 @@ struct alignas(16) ScarDekkerWmmaSmem64x64K32Full {
     int      has_exact;                 /* 4 B */
 };
 
-struct ScarDekkerWmmaAcc64x64E8 {
+struct ScarDekkerWmmaAcc64x64Full {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c_hh[2];
     nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c_lh[2];
@@ -1576,10 +1623,9 @@ struct ScarDekkerWmmaAcc64x64E8 {
     uint8_t reanchors;
 };
 
-template <typename Smem64>
-SCAR_DEV void scar_dev_dekker_wmma_64x64_init_common(
-    Smem64& sm,
-    ScarDekkerWmmaAcc64x64E8& acc,
+SCAR_DEV void scar_dev_dekker_wmma_64x64_full_init(
+    ScarDekkerWmmaSmem64x64K32Full& sm,
+    ScarDekkerWmmaAcc64x64Full& acc,
     int tid
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
@@ -1603,29 +1649,10 @@ SCAR_DEV void scar_dev_dekker_wmma_64x64_init_common(
     if (tid < 8) {
         sm.ext_warp[tid]     = 0u;
         sm.max_e_warp_a[tid] = SCAR_DEKKER_EXP_EMPTY_SENTINEL;
+        sm.max_e_warp_b[tid] = SCAR_DEKKER_EXP_EMPTY_SENTINEL;
     }
     if (tid == 0) sm.has_exact = 0;
     __syncthreads();
-}
-
-SCAR_DEV void scar_dev_dekker_wmma_64x64_e8_init(
-    ScarDekkerWmmaSmem64x64K32E8& sm,
-    ScarDekkerWmmaAcc64x64E8& acc,
-    int tid
-) {
-    scar_dev_dekker_wmma_64x64_init_common(sm, acc, tid);
-    acc.exp_init_b = 1u; /* E8 + Vernier B is always exact half in [-2.5, +2.5], base_exp = 0 */
-}
-
-SCAR_DEV void scar_dev_dekker_wmma_64x64_full_init(
-    ScarDekkerWmmaSmem64x64K32Full& sm,
-    ScarDekkerWmmaAcc64x64E8& acc,
-    int tid
-) {
-    if (tid < 8) {
-        sm.max_e_warp_b[tid] = SCAR_DEKKER_EXP_EMPTY_SENTINEL;
-    }
-    scar_dev_dekker_wmma_64x64_init_common(sm, acc, tid);
 }
 
 /* Single-source 16B-alignment + full-64-col bounds predicate for vectorized float4 (LDG.128) tile staging. */
@@ -1639,17 +1666,18 @@ SCAR_DEV bool scar_dev_tile64_vec4_aligned(
            ((stride & 3u) == 0u) && (((uintptr_t)(src + col_start) & 15u) == 0u);
 }
 
-/* Cooperative 256-thread coalesced LDG.128 (float4) -> XOR-swizzled STS.128 staging of a 32x64 tile [t0..t0+31][col0..col0+63].
- * Fail-closed alignment check via scar_dev_tile64_vec4_aligned; swizzle c_swz = c4 ^ ((k>>3)<<3) gives 0 SMEM bank conflicts! */
-SCAR_DEV void scar_dev_stage_32x64_swizzled_256t(
+/* Non-blocking 256-thread coalesced LDG.128 (float4) prefetch of a 32x64 tile [t0..t0+31][col0..col0+63].
+ * Deliberately performs ZERO ALU on loaded lanes so LDG.128 overlaps with Tensor Core HMMA!
+ * Clamping/sanitization happens on consumption in scar_dev_store_32x64_swizzled_256t. */
+SCAR_DEV void scar_dev_prefetch_32x64_swizzled_256t(
     const float* src,
-    float dst_tr[32][64],
     size_t t0,
     size_t t_end,
     size_t stride,
     size_t col_start,
     size_t col_lim,
-    int tid
+    int tid,
+    float4 out_v4[2]
 ) {
     const bool vec4_aligned = scar_dev_tile64_vec4_aligned(src, stride, col_start, col_lim);
     const int row0 = tid >> 4;          /* 0..15 (16 rows/pass, 16 threads = 64 floats/row = 2x128B cache lines!) */
@@ -1657,25 +1685,41 @@ SCAR_DEV void scar_dev_stage_32x64_swizzled_256t(
     #pragma unroll
     for (int u = 0; u < 2; ++u) {
         const int k = row0 + (u << 4);  /* 0..31 */
-        const int c_swz = c4 ^ ((k >> 3) << 3);
         const size_t gn = t0 + (size_t)k;
         float4 v4 = {0.0f, 0.0f, 0.0f, 0.0f};
         if (gn < t_end) {
             const size_t row_off = gn * stride + col_start + (size_t)c4;
             if (vec4_aligned) {
-                float4 raw = *reinterpret_cast<const float4*>(src + row_off);
-                v4.x = scar_dev_clamp_finite(raw.x, -SCAR_SAT_FP32_AMAX_FALLBACK_F32, SCAR_SAT_FP32_AMAX_FALLBACK_F32);
-                v4.y = scar_dev_clamp_finite(raw.y, -SCAR_SAT_FP32_AMAX_FALLBACK_F32, SCAR_SAT_FP32_AMAX_FALLBACK_F32);
-                v4.z = scar_dev_clamp_finite(raw.z, -SCAR_SAT_FP32_AMAX_FALLBACK_F32, SCAR_SAT_FP32_AMAX_FALLBACK_F32);
-                v4.w = scar_dev_clamp_finite(raw.w, -SCAR_SAT_FP32_AMAX_FALLBACK_F32, SCAR_SAT_FP32_AMAX_FALLBACK_F32);
+                v4 = *reinterpret_cast<const float4*>(src + row_off);
             } else {
                 const size_t c_base = col_start + (size_t)c4;
-                if (c_base + 0u < col_lim) v4.x = scar_dev_clamp_finite(src[row_off + 0u], -SCAR_SAT_FP32_AMAX_FALLBACK_F32, SCAR_SAT_FP32_AMAX_FALLBACK_F32);
-                if (c_base + 1u < col_lim) v4.y = scar_dev_clamp_finite(src[row_off + 1u], -SCAR_SAT_FP32_AMAX_FALLBACK_F32, SCAR_SAT_FP32_AMAX_FALLBACK_F32);
-                if (c_base + 2u < col_lim) v4.z = scar_dev_clamp_finite(src[row_off + 2u], -SCAR_SAT_FP32_AMAX_FALLBACK_F32, SCAR_SAT_FP32_AMAX_FALLBACK_F32);
-                if (c_base + 3u < col_lim) v4.w = scar_dev_clamp_finite(src[row_off + 3u], -SCAR_SAT_FP32_AMAX_FALLBACK_F32, SCAR_SAT_FP32_AMAX_FALLBACK_F32);
+                if (c_base + 0u < col_lim) v4.x = src[row_off + 0u];
+                if (c_base + 1u < col_lim) v4.y = src[row_off + 1u];
+                if (c_base + 2u < col_lim) v4.z = src[row_off + 2u];
+                if (c_base + 3u < col_lim) v4.w = src[row_off + 3u];
             }
         }
+        out_v4[u] = v4;
+    }
+}
+
+/* Sanitizes prefetched float4 lanes and commits via 128-bit STS.128 into XOR-swizzled 32x64 SMEM (0 bank conflicts!). */
+SCAR_DEV void scar_dev_store_32x64_swizzled_256t(
+    float dst_tr[32][64],
+    const float4 in_v4[2],
+    int tid
+) {
+    const int row0 = tid >> 4;
+    const int c4   = (tid & 15) << 2;
+    #pragma unroll
+    for (int u = 0; u < 2; ++u) {
+        const int k = row0 + (u << 4);
+        const int c_swz = c4 ^ ((k >> 3) << 3);
+        float4 v4;
+        v4.x = scar_dev_clamp_finite(in_v4[u].x, -SCAR_SAT_FP32_AMAX_FALLBACK_F32, SCAR_SAT_FP32_AMAX_FALLBACK_F32);
+        v4.y = scar_dev_clamp_finite(in_v4[u].y, -SCAR_SAT_FP32_AMAX_FALLBACK_F32, SCAR_SAT_FP32_AMAX_FALLBACK_F32);
+        v4.z = scar_dev_clamp_finite(in_v4[u].z, -SCAR_SAT_FP32_AMAX_FALLBACK_F32, SCAR_SAT_FP32_AMAX_FALLBACK_F32);
+        v4.w = scar_dev_clamp_finite(in_v4[u].w, -SCAR_SAT_FP32_AMAX_FALLBACK_F32, SCAR_SAT_FP32_AMAX_FALLBACK_F32);
         *reinterpret_cast<float4*>(&dst_tr[k][c_swz]) = v4;
     }
 }
@@ -1697,10 +1741,10 @@ SCAR_DEV void scar_dev_load_reg8_from_swizzled_32x64_256t(
 }
 
 /* Single-source direct register->SMEM 128-bit (uint4 STS.128) 64x32 anchored Dekker packer for 256 threads
- * (row-major 4 threads/row: r = tid>>2, sub = tid&3, col0 = sub*8). Shared by E8 fwd/bwd_dxrot and UVV tile_grad! */
+ * (row-major 4 threads/row: r = tid>>2, sub = tid&3, col0 = sub*8). Shared by 64x128 E8 and 64x64 Full UVV! */
 SCAR_DEV int scar_dev_dekker_pack_64x32_slice_from_reg8(
-    uint16_t dst_hi[64][40],
-    uint16_t dst_lo[64][40],
+    uint16_t dst_hi[64][SCAR_DEKKER_K32_SMEM_LDM],
+    uint16_t dst_lo[64][SCAR_DEKKER_K32_SMEM_LDM],
     int16_t dst_exp[64],
     uint8_t dst_zero[64],
     const float vals8[8],
@@ -1742,33 +1786,10 @@ SCAR_DEV int scar_dev_dekker_pack_64x32_slice_from_reg8(
     return is_ext;
 }
 
-/* Pack 8 contiguous sanitized floats of row r = (tid >> 2), quarter = (tid & 3)*8 directly
- * from registers into sm.u.ab.a_hi[r] & a_lo[r] with one-time CTA-uniform dynamic exponent anchoring. */
-SCAR_DEV void scar_dev_dekker_pack_a64x32_from_reg8(
-    ScarDekkerWmmaSmem64x64K32E8& sm,
-    ScarDekkerWmmaAcc64x64E8& acc,
-    const float vals8[8],
-    int tid
-) {
-    int warp = tid >> 5;
-    int lane = tid & 31;
-    scar_dev_dekker_init_anchor_from_reg<8, 256>(vals8, &acc.acc_exp_a, &acc.exp_init_a, warp, lane);
-    int e_raw_a = SCAR_DEKKER_EXP_EMPTY_SENTINEL;
-    int is_ext = scar_dev_dekker_pack_64x32_slice_from_reg8(
-        sm.u.ab.a_hi, sm.u.ab.a_lo, sm.exp_a, sm.zero_a, vals8, acc.acc_exp_a, tid, &e_raw_a
-    );
-    uint32_t w_ext = (__ballot_sync(SCAR_FULL_WARP_MASK, is_ext != 0) != 0u) ? 1u : 0u;
-    int w_ea = scar_warp_reduce_max_i32(e_raw_a);
-    if (lane == 0) {
-        sm.ext_warp[warp]     = w_ext;
-        sm.max_e_warp_a[warp] = w_ea;
-    }
-}
-
 /* Direct register packer for BOTH A[64, 32] and B[64, 32] (row-major reg8 from coalesced swizzled SMEM) into ScarDekkerWmmaSmem64x64K32Full. */
 SCAR_DEV void scar_dev_dekker_pack_ab64x32_from_reg8(
     ScarDekkerWmmaSmem64x64K32Full& sm,
-    ScarDekkerWmmaAcc64x64E8& acc,
+    ScarDekkerWmmaAcc64x64Full& acc,
     const float va8[8],
     const float vb8[8],
     int tid
@@ -1795,10 +1816,9 @@ SCAR_DEV void scar_dev_dekker_pack_ab64x32_from_reg8(
 }
 
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
-/* Single-source K=32 1x2 WMMA inner loop for 8-warp 64x64 tiles (halved live acc + fragment regs -> 0 spills!) */
-template <bool BExactHalf, typename Smem64>
-SCAR_DEV void scar_dev_dekker_wmma_mma_64x64_k32(
-    const Smem64& sm,
+/* K=32 1x2 WMMA inner loop for 8-warp 64x64 Full 2-slice tiles (32 live acc regs -> 0 spills!) */
+SCAR_DEV void scar_dev_dekker_wmma_mma_64x64_k32_full(
+    const ScarDekkerWmmaSmem64x64K32Full& sm,
     nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c_hh[2],
     nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c_mid[2],
     int wm_base,
@@ -1809,27 +1829,27 @@ SCAR_DEV void scar_dev_dekker_wmma_mma_64x64_k32(
     for (int ks = 0; ks < 32; ks += 16) {
         wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
         wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb[2];
-        wmma::load_matrix_sync(fa, reinterpret_cast<const __half*>(&sm.u.ab.a_hi[wm_base][ks]), 40);
+        wmma::load_matrix_sync(fa, reinterpret_cast<const __half*>(&sm.u.ab.a_hi[wm_base][ks]), SCAR_DEKKER_K32_SMEM_LDM);
         #pragma unroll
         for (int ni = 0; ni < 2; ++ni) {
-            wmma::load_matrix_sync(fb[ni], reinterpret_cast<const __half*>(&sm.u.ab.b_hi[wn_base + ni * 16][ks]), 40);
+            wmma::load_matrix_sync(fb[ni], reinterpret_cast<const __half*>(&sm.u.ab.b_hi[wn_base + ni * 16][ks]), SCAR_DEKKER_K32_SMEM_LDM);
         }
         #pragma unroll
         for (int ni = 0; ni < 2; ++ni) {
             wmma::mma_sync(c_hh[ni], fa, fb[ni], c_hh[ni]);
         }
-        if constexpr (!BExactHalf) {
+        {
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb_lo[2];
             #pragma unroll
             for (int ni = 0; ni < 2; ++ni) {
-                wmma::load_matrix_sync(fb_lo[ni], reinterpret_cast<const __half*>(&sm.u.ab.b_lo[wn_base + ni * 16][ks]), 40);
+                wmma::load_matrix_sync(fb_lo[ni], reinterpret_cast<const __half*>(&sm.u.ab.b_lo[wn_base + ni * 16][ks]), SCAR_DEKKER_K32_SMEM_LDM);
             }
             #pragma unroll
             for (int ni = 0; ni < 2; ++ni) {
                 wmma::mma_sync(c_mid[ni], fa, fb_lo[ni], c_mid[ni]);
             }
         }
-        wmma::load_matrix_sync(fa, reinterpret_cast<const __half*>(&sm.u.ab.a_lo[wm_base][ks]), 40);
+        wmma::load_matrix_sync(fa, reinterpret_cast<const __half*>(&sm.u.ab.a_lo[wm_base][ks]), SCAR_DEKKER_K32_SMEM_LDM);
         #pragma unroll
         for (int ni = 0; ni < 2; ++ni) {
             wmma::mma_sync(c_mid[ni], fa, fb[ni], c_mid[ni]);
@@ -1837,10 +1857,9 @@ SCAR_DEV void scar_dev_dekker_wmma_mma_64x64_k32(
     }
 }
 
-/* Single-source low-register 1x1 subtile K=32 exact-2E fallback for 8-warp 64x64 tiles (2 subtiles/warp!) */
-template <bool BExactHalf, typename Smem64>
-SCAR_DEV void scar_dev_dekker_wmma_ext_64x64_k32_1x1(
-    Smem64& sm,
+/* Low-register 1x1 subtile K=32 exact-2E fallback for 8-warp 64x64 Full tiles */
+SCAR_DEV void scar_dev_dekker_wmma_ext_64x64_k32_full_1x1(
+    ScarDekkerWmmaSmem64x64K32Full& sm,
     int warp,
     int lane,
     int wm_base,
@@ -1856,21 +1875,18 @@ SCAR_DEV void scar_dev_dekker_wmma_ext_64x64_k32_1x1(
         for (int ks = 0; ks < 32; ks += 16) {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
             wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
-            wmma::load_matrix_sync(fa, reinterpret_cast<const __half*>(&sm.u.ab.a_hi[wm_base][ks]), 40);
-            wmma::load_matrix_sync(fb, reinterpret_cast<const __half*>(&sm.u.ab.b_hi[wn_base + ni * 16][ks]), 40);
+            wmma::load_matrix_sync(fa, reinterpret_cast<const __half*>(&sm.u.ab.a_hi[wm_base][ks]), SCAR_DEKKER_K32_SMEM_LDM);
+            wmma::load_matrix_sync(fb, reinterpret_cast<const __half*>(&sm.u.ab.b_hi[wn_base + ni * 16][ks]), SCAR_DEKKER_K32_SMEM_LDM);
             wmma::mma_sync(t_hh, fa, fb, t_hh);
-            if constexpr (!BExactHalf) {
+            {
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb_lo;
-                wmma::load_matrix_sync(fb_lo, reinterpret_cast<const __half*>(&sm.u.ab.b_lo[wn_base + ni * 16][ks]), 40);
+                wmma::load_matrix_sync(fb_lo, reinterpret_cast<const __half*>(&sm.u.ab.b_lo[wn_base + ni * 16][ks]), SCAR_DEKKER_K32_SMEM_LDM);
                 wmma::mma_sync(t_lh, fa, fb_lo, t_lh);
             }
-            wmma::load_matrix_sync(fa, reinterpret_cast<const __half*>(&sm.u.ab.a_lo[wm_base][ks]), 40);
+            wmma::load_matrix_sync(fa, reinterpret_cast<const __half*>(&sm.u.ab.a_lo[wm_base][ks]), SCAR_DEKKER_K32_SMEM_LDM);
             wmma::mma_sync(t_lh, fa, fb, t_lh);
         }
-        #pragma unroll
-        for (int t = 0; t < t_hh.num_elements; ++t) {
-            t_hh.x[t] = t_hh.x[t] + t_lh.x[t] * SCAR_DEKKER_FP16_INV_SCALE;
-        }
+        scar_dev_dekker_wmma_fold_hl_frag(t_hh, t_lh);
         wmma::store_matrix_sync(&sm.t_tmp[warp][0][0], t_hh, 16, wmma::mem_row_major);
         __syncwarp(SCAR_FULL_WARP_MASK);
         #pragma unroll
@@ -1880,29 +1896,21 @@ SCAR_DEV void scar_dev_dekker_wmma_ext_64x64_k32_1x1(
             int c = idx & 15;
             int rm = wm_base + r;
             int cn = wn_base + ni * 16 + c;
-            if constexpr (!BExactHalf) {
-                if (!sm.zero_a[rm] && !sm.zero_b[cn]) {
-                    double sc = scar_pow2_exact_f64((int)sm.exp_a[rm] + (int)sm.exp_b[cn]);
-                    double add_d = (double)scar_dev_sanitize(sm.t_tmp[warp][r][c]) * sc;
-                    sm.c_acc[rm][cn] = scar_dev_clamp_f64_to_f32((double)sm.c_acc[rm][cn] + add_d);
-                }
-            } else {
-                if (!sm.zero_a[rm]) {
-                    double sc = scar_pow2_exact_f64((int)sm.exp_a[rm]);
-                    double add_d = (double)scar_dev_sanitize(sm.t_tmp[warp][r][c]) * sc;
-                    sm.c_acc[rm][cn] = scar_dev_clamp_f64_to_f32((double)sm.c_acc[rm][cn] + add_d);
-                }
+            if (!sm.zero_a[rm] && !sm.zero_b[cn]) {
+                double sc = scar_pow2_exact_f64((int)sm.exp_a[rm] + (int)sm.exp_b[cn]);
+                double add_d = (double)scar_dev_sanitize(sm.t_tmp[warp][r][c]) * sc;
+                sm.c_acc[rm][cn] = scar_dev_clamp_f64_to_f32((double)sm.c_acc[rm][cn] + add_d);
             }
         }
         __syncwarp(SCAR_FULL_WARP_MASK);
     }
 }
 
-/* Single-source 1x2 persistent fragment flush into sm.c_acc scaled by 2^acc_e_tot (DirectStore vs additive FP64 merge) */
-template <bool DirectStore, bool ResetFragments, typename Smem64>
+/* 1x2 persistent fragment flush into sm.c_acc scaled by 2^acc_e_tot (DirectStore vs additive FP64 merge) */
+template <bool DirectStore, bool ResetFragments>
 SCAR_DEV void scar_dev_dekker_wmma_merge_64x64_to_cacc(
-    Smem64& sm,
-    ScarDekkerWmmaAcc64x64E8& acc,
+    ScarDekkerWmmaSmem64x64K32Full& sm,
+    ScarDekkerWmmaAcc64x64Full& acc,
     double acc_scale_d,
     int warp,
     int lane,
@@ -1912,10 +1920,7 @@ SCAR_DEV void scar_dev_dekker_wmma_merge_64x64_to_cacc(
     using namespace nvcuda;
     #pragma unroll
     for (int ni = 0; ni < 2; ++ni) {
-        #pragma unroll
-        for (int t = 0; t < acc.c_hh[ni].num_elements; ++t) {
-            acc.c_hh[ni].x[t] = acc.c_hh[ni].x[t] + acc.c_lh[ni].x[t] * SCAR_DEKKER_FP16_INV_SCALE;
-        }
+        scar_dev_dekker_wmma_fold_hl_frag(acc.c_hh[ni], acc.c_lh[ni]);
         if constexpr (DirectStore) {
             wmma::store_matrix_sync(&sm.c_acc[wm_base][wn_base + ni * 16],
                                     acc.c_hh[ni], 64, wmma::mem_row_major);
@@ -1942,15 +1947,13 @@ SCAR_DEV void scar_dev_dekker_wmma_merge_64x64_to_cacc(
 }
 #endif
 
-/* Single-source K=32 anchored persistent 64x64 Dekker-WMMA step driver (256 threads = 8 warps, E8 & Full). */
-template <bool BExactHalf, typename Smem64>
-SCAR_DEV void scar_dev_dekker_wmma_step_64x64_k32_common(
-    Smem64& sm,
-    ScarDekkerWmmaAcc64x64E8& acc,
+/* Executes 1 K=32 step on 64x64 Full 2-Slice Dekker tile after caller packs A & B and issues __syncthreads()
+ * (+ optional non-blocking prefetch of next tile's LDG.128 right before calling!). */
+SCAR_DEV void scar_dev_dekker_wmma_step_64x64_k32_full_presynced(
+    ScarDekkerWmmaSmem64x64K32Full& sm,
+    ScarDekkerWmmaAcc64x64Full& acc,
     int tid
 ) {
-    __syncthreads();
-
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
     {
         uint32_t ext_or = (sm.ext_warp[0] | sm.ext_warp[1] | sm.ext_warp[2] | sm.ext_warp[3]) |
@@ -1961,12 +1964,11 @@ SCAR_DEV void scar_dev_dekker_wmma_step_64x64_k32_common(
         int wn_base = (warp & 1) * 32;
 
         if (!ext_or) {
-            scar_dev_dekker_wmma_mma_64x64_k32<BExactHalf>(sm, acc.c_hh, acc.c_lh, wm_base, wn_base);
+            scar_dev_dekker_wmma_mma_64x64_k32_full(sm, acc.c_hh, acc.c_lh, wm_base, wn_base);
             __syncthreads();
             return;
         }
 
-        /* Capture sm.has_exact & sm.max_e_warp_{a,b}[0..7] BEFORE any writes or trailing __syncthreads() (0 WAR race!) */
         const bool had_exact = (sm.has_exact != 0);
         int max_ea = SCAR_DEKKER_EXP_EMPTY_SENTINEL, max_eb = SCAR_DEKKER_EXP_EMPTY_SENTINEL;
         bool up_a = false, up_b = false;
@@ -1976,13 +1978,11 @@ SCAR_DEV void scar_dev_dekker_wmma_step_64x64_k32_common(
                 sm.max_e_warp_a[4], sm.max_e_warp_a[5], sm.max_e_warp_a[6], sm.max_e_warp_a[7],
                 acc.acc_exp_a, &max_ea
             );
-            if constexpr (!BExactHalf) {
-                up_b = scar_dev_dekker_check_upward_reanchor8(
-                    sm.max_e_warp_b[0], sm.max_e_warp_b[1], sm.max_e_warp_b[2], sm.max_e_warp_b[3],
-                    sm.max_e_warp_b[4], sm.max_e_warp_b[5], sm.max_e_warp_b[6], sm.max_e_warp_b[7],
-                    acc.acc_exp_b, &max_eb
-                );
-            }
+            up_b = scar_dev_dekker_check_upward_reanchor8(
+                sm.max_e_warp_b[0], sm.max_e_warp_b[1], sm.max_e_warp_b[2], sm.max_e_warp_b[3],
+                sm.max_e_warp_b[4], sm.max_e_warp_b[5], sm.max_e_warp_b[6], sm.max_e_warp_b[7],
+                acc.acc_exp_b, &max_eb
+            );
         }
         if (!had_exact) {
             #pragma unroll
@@ -1993,17 +1993,14 @@ SCAR_DEV void scar_dev_dekker_wmma_step_64x64_k32_common(
             __syncthreads();
             if (tid == 0) sm.has_exact = 1;
         }
-        scar_dev_dekker_wmma_ext_64x64_k32_1x1<BExactHalf>(sm, warp, lane, wm_base, wn_base);
+        scar_dev_dekker_wmma_ext_64x64_k32_full_1x1(sm, warp, lane, wm_base, wn_base);
         __syncthreads();
 
-        /* Upward re-anchor (at most SCAR_DEKKER_MAX_REANCHORS per CTA) if a later K-tile jumps > 16x above anchor */
         if (up_a || up_b) {
             double old_sc = scar_pow2_exact_f64(acc.acc_exp_a + acc.acc_exp_b);
             scar_dev_dekker_wmma_merge_64x64_to_cacc<false, true>(sm, acc, old_sc, warp, lane, wm_base, wn_base);
             if (up_a) { acc.acc_exp_a = max_ea; acc.exp_init_a = 1u; }
-            if constexpr (!BExactHalf) {
-                if (up_b) { acc.acc_exp_b = max_eb; acc.exp_init_b = 1u; }
-            }
+            if (up_b) { acc.acc_exp_b = max_eb; acc.exp_init_b = 1u; }
             acc.reanchors += 1u;
             __syncthreads();
         }
@@ -2016,24 +2013,16 @@ SCAR_DEV void scar_dev_dekker_wmma_step_64x64_k32_common(
             int idx = tid + u * 256;
             int rm = idx >> 6;
             int cn = idx & 63;
-            bool skip = sm.zero_a[rm] != 0u;
-            if constexpr (!BExactHalf) {
-                if (sm.zero_b[cn] != 0u) skip = true;
-            }
-            if (!skip) {
+            if (!sm.zero_a[rm] && !sm.zero_b[cn]) {
                 double sum = 0.0;
                 for (int k = 0; k < 32; ++k) {
                     float a_f = __half2float(__ushort_as_half(sm.u.ab.a_hi[rm][k]))
                               + __half2float(__ushort_as_half(sm.u.ab.a_lo[rm][k])) * SCAR_DEKKER_FP16_INV_SCALE;
-                    float b_f = __half2float(__ushort_as_half(sm.u.ab.b_hi[cn][k]));
-                    if constexpr (!BExactHalf) {
-                        b_f += __half2float(__ushort_as_half(sm.u.ab.b_lo[cn][k])) * SCAR_DEKKER_FP16_INV_SCALE;
-                    }
+                    float b_f = __half2float(__ushort_as_half(sm.u.ab.b_hi[cn][k]))
+                              + __half2float(__ushort_as_half(sm.u.ab.b_lo[cn][k])) * SCAR_DEKKER_FP16_INV_SCALE;
                     sum += (double)a_f * (double)b_f;
                 }
-                int e_tot = (int)sm.exp_a[rm];
-                if constexpr (!BExactHalf) e_tot += (int)sm.exp_b[cn];
-                double sc = scar_pow2_exact_f64(e_tot);
+                double sc = scar_pow2_exact_f64((int)sm.exp_a[rm] + (int)sm.exp_b[cn]);
                 sm.c_acc[rm][cn] = scar_dev_clamp_f64_to_f32((double)sm.c_acc[rm][cn] + sum * sc);
             }
         }
@@ -2043,20 +2032,9 @@ SCAR_DEV void scar_dev_dekker_wmma_step_64x64_k32_common(
 #endif
 }
 
-/* Executes 1 K=32 step on 64x64 exact-half E8 tile after caller populates sm.u.ab.{a_hi,a_lo,b_hi}. */
-SCAR_DEV void scar_dev_dekker_wmma_step_64x64_k32_e8(
-    ScarDekkerWmmaSmem64x64K32E8& sm,
-    ScarDekkerWmmaAcc64x64E8& acc,
-    int tid
-) {
-    scar_dev_dekker_wmma_step_64x64_k32_common<true>(sm, acc, tid);
-}
-
-/* Single-source materialization of final 64x64 accumulated output matrix into sm.c_acc[64][64] (100% CTA-uniform, 256 threads). */
-template <typename Smem64>
-SCAR_DEV void scar_dev_dekker_wmma_64x64_finalize_common(
-    Smem64& sm,
-    ScarDekkerWmmaAcc64x64E8& acc,
+SCAR_DEV void scar_dev_dekker_wmma_64x64_full_finalize(
+    ScarDekkerWmmaSmem64x64K32Full& sm,
+    ScarDekkerWmmaAcc64x64Full& acc,
     int tid
 ) {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
@@ -2093,29 +2071,359 @@ SCAR_DEV void scar_dev_dekker_wmma_64x64_finalize_common(
 #endif
 }
 
-SCAR_DEV void scar_dev_dekker_wmma_64x64_e8_finalize(
-    ScarDekkerWmmaSmem64x64K32E8& sm,
-    ScarDekkerWmmaAcc64x64E8& acc,
+/* ============================================================================
+ * 1D-bis. 2-Stage Double-Buffered 256-Thread (8-Warp, 1x4 WMMA/Warp) 64x128x32
+ *         Exact-Half E8 Engine (40.52 KiB SMEM < 48 KiB, 1 barrier/K-tile fast path!)
+ *         Shared by scar_e8_vernier_ternary_gemm_fwd_kernel & scar_e8_vernier_bwd_dxrot_kernel.
+ * ============================================================================ */
+
+union alignas(16) ScarDekkerStage64x128E8 {
+    struct {
+        uint16_t a_hi[64][SCAR_DEKKER_K32_SMEM_LDM];  /*  5,120 B (ldm=40, 16B aligned) */
+        uint16_t a_lo[64][SCAR_DEKKER_K32_SMEM_LDM];  /*  5,120 B */
+        uint16_t b_hi[128][SCAR_DEKKER_K32_SMEM_LDM]; /* 10,240 B (0.0-ULP exact E8 + Vernier __half) */
+    } ab;                                             /* 20,480 B */
+    float t_tmp[8][16][16];             /*  8,192 B (disjoint per-warp 16x16 scratch on idle stage!) */
+    float c_acc[64][64];                /* 16,384 B (epilogue single-shot 2-half flush, ldm=64) */
+};
+
+struct alignas(16) ScarDekkerWmmaSmem64x128K32E8 {
+    ScarDekkerStage64x128E8 st[2];      /* 40,960 B (2 stages -> 1-barrier double buffering!) */
+    int16_t  exp_a[2][64];              /*    256 B */
+    uint8_t  zero_a[2][64];             /*    128 B */
+    uint32_t ext_warp[2][8];            /*     64 B */
+    int      max_e_warp_a[2][8];        /*     64 B */
+    int      has_exact;                 /*      4 B */
+};
+
+struct ScarDekkerWmmaAcc64x128E8 {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c_hh[4];
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c_lh[4];
+#endif
+    int     acc_exp_a;
+    uint8_t exp_init_a;
+    uint8_t reanchors;
+};
+
+SCAR_DEV void scar_dev_dekker_wmma_64x128_e8_init(
+    ScarDekkerWmmaSmem64x128K32E8& sm,
+    ScarDekkerWmmaAcc64x128E8& acc,
     int tid
 ) {
-    scar_dev_dekker_wmma_64x64_finalize_common(sm, acc, tid);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+        nvcuda::wmma::fill_fragment(acc.c_hh[ni], 0.0f);
+        nvcuda::wmma::fill_fragment(acc.c_lh[ni], 0.0f);
+    }
+#endif
+    acc.acc_exp_a  = 0;
+    acc.exp_init_a = 0u;
+    acc.reanchors  = 0u;
+    if (tid < 8) {
+        sm.ext_warp[0][tid]     = 0u;
+        sm.ext_warp[1][tid]     = 0u;
+        sm.max_e_warp_a[0][tid] = SCAR_DEKKER_EXP_EMPTY_SENTINEL;
+        sm.max_e_warp_a[1][tid] = SCAR_DEKKER_EXP_EMPTY_SENTINEL;
+    }
+    if (tid == 0) sm.has_exact = 0;
+    __syncthreads();
 }
 
-/* Executes 1 K=32 step on 64x64 Full 2-Slice Dekker tile after caller packs A & B via scar_dev_dekker_pack_ab64x32_from_reg8. */
-SCAR_DEV void scar_dev_dekker_wmma_step_64x64_k32_full(
-    ScarDekkerWmmaSmem64x64K32Full& sm,
-    ScarDekkerWmmaAcc64x64E8& acc,
+/* Pack 8 sanitized floats of row r=(tid>>2), quarter=(tid&3)*8 directly into sm.st[stage].ab.a_{hi,lo}. */
+SCAR_DEV void scar_dev_dekker_pack_a64x32_stage_from_reg8(
+    ScarDekkerWmmaSmem64x128K32E8& sm,
+    ScarDekkerWmmaAcc64x128E8& acc,
+    int stage,
+    const float vals8[8],
     int tid
 ) {
-    scar_dev_dekker_wmma_step_64x64_k32_common<false>(sm, acc, tid);
+    int warp = tid >> 5;
+    int lane = tid & 31;
+    scar_dev_dekker_init_anchor_from_reg<8, 256>(vals8, &acc.acc_exp_a, &acc.exp_init_a, warp, lane);
+    int e_raw_a = SCAR_DEKKER_EXP_EMPTY_SENTINEL;
+    int is_ext = scar_dev_dekker_pack_64x32_slice_from_reg8(
+        sm.st[stage].ab.a_hi, sm.st[stage].ab.a_lo,
+        sm.exp_a[stage], sm.zero_a[stage],
+        vals8, acc.acc_exp_a, tid, &e_raw_a
+    );
+    uint32_t w_ext = (__ballot_sync(SCAR_FULL_WARP_MASK, is_ext != 0) != 0u) ? 1u : 0u;
+    int w_ea = scar_warp_reduce_max_i32(e_raw_a);
+    if (lane == 0) {
+        sm.ext_warp[stage][warp]     = w_ext;
+        sm.max_e_warp_a[stage][warp] = w_ea;
+    }
 }
 
-SCAR_DEV void scar_dev_dekker_wmma_64x64_full_finalize(
-    ScarDekkerWmmaSmem64x64K32Full& sm,
-    ScarDekkerWmmaAcc64x64E8& acc,
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+/* K=32 1x4 WMMA inner loop for 8-warp 64x128 E8 tiles (loads fa_hi/fa_lo once & streams single fb -> 16 HMMA/tile!) */
+SCAR_DEV void scar_dev_dekker_wmma_mma_64x128_k32_e8(
+    const ScarDekkerStage64x128E8& st,
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c_hh[4],
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, 16, 16, 16, float> c_lh[4],
+    int wm_base,
+    int wn_base
+) {
+    using namespace nvcuda;
+    #pragma unroll
+    for (int ks = 0; ks < 32; ks += 16) {
+        wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa_hi, fa_lo;
+        wmma::load_matrix_sync(fa_hi, reinterpret_cast<const __half*>(&st.ab.a_hi[wm_base][ks]), SCAR_DEKKER_K32_SMEM_LDM);
+        wmma::load_matrix_sync(fa_lo, reinterpret_cast<const __half*>(&st.ab.a_lo[wm_base][ks]), SCAR_DEKKER_K32_SMEM_LDM);
+        #pragma unroll
+        for (int ni = 0; ni < 4; ++ni) {
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            wmma::load_matrix_sync(fb, reinterpret_cast<const __half*>(&st.ab.b_hi[wn_base + ni * 16][ks]), SCAR_DEKKER_K32_SMEM_LDM);
+            wmma::mma_sync(c_hh[ni], fa_hi, fb, c_hh[ni]);
+            wmma::mma_sync(c_lh[ni], fa_lo, fb, c_lh[ni]);
+        }
+    }
+}
+
+/* Rare exact-2E 1x1 subtile fallback for 64x128 E8: uses idle sm.st[cur^1].t_tmp[warp] and accumulates
+ * exact FP64 sums into the CTA's disjoint global output patch d_out[m0..m0+63, n0..n0+127]. */
+SCAR_DEV void scar_dev_dekker_wmma_ext_64x128_k32_1x1(
+    ScarDekkerWmmaSmem64x128K32E8& sm,
+    int cur,
+    float* d_out,
+    size_t m0,
+    size_t n0,
+    size_t n_lim,
+    size_t out_cols,
+    size_t out_stride,
+    int warp,
+    int lane,
+    int wm_base,
+    int wn_base
+) {
+    using namespace nvcuda;
+    const int scratch = cur ^ 1;
+    #pragma unroll 1
+    for (int ni = 0; ni < 4; ++ni) {
+        wmma::fragment<wmma::accumulator, 16, 16, 16, float> t_hh, t_lh;
+        wmma::fill_fragment(t_hh, 0.0f);
+        wmma::fill_fragment(t_lh, 0.0f);
+        #pragma unroll
+        for (int ks = 0; ks < 32; ks += 16) {
+            wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa;
+            wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::col_major> fb;
+            wmma::load_matrix_sync(fa, reinterpret_cast<const __half*>(&sm.st[cur].ab.a_hi[wm_base][ks]), SCAR_DEKKER_K32_SMEM_LDM);
+            wmma::load_matrix_sync(fb, reinterpret_cast<const __half*>(&sm.st[cur].ab.b_hi[wn_base + ni * 16][ks]), SCAR_DEKKER_K32_SMEM_LDM);
+            wmma::mma_sync(t_hh, fa, fb, t_hh);
+            wmma::load_matrix_sync(fa, reinterpret_cast<const __half*>(&sm.st[cur].ab.a_lo[wm_base][ks]), SCAR_DEKKER_K32_SMEM_LDM);
+            wmma::mma_sync(t_lh, fa, fb, t_lh);
+        }
+        scar_dev_dekker_wmma_fold_hl_frag(t_hh, t_lh);
+        wmma::store_matrix_sync(&sm.st[scratch].t_tmp[warp][0][0], t_hh, 16, wmma::mem_row_major);
+        __syncwarp(SCAR_FULL_WARP_MASK);
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            int idx = lane + u * 32;
+            int r = idx >> 4;
+            int c = idx & 15;
+            int rm = wm_base + r;
+            int cn = wn_base + ni * 16 + c;
+            size_t gm = m0 + (size_t)rm;
+            size_t gn = n0 + (size_t)cn;
+            if (gm < n_lim && gn < out_cols && !sm.zero_a[cur][rm]) {
+                double sc = scar_pow2_exact_f64((int)sm.exp_a[cur][rm]);
+                double add_d = (double)scar_dev_sanitize(sm.st[scratch].t_tmp[warp][r][c]) * sc;
+                size_t oi = gm * out_stride + gn;
+                d_out[oi] = scar_dev_clamp_f64_to_f32((double)d_out[oi] + add_d);
+            }
+        }
+        __syncwarp(SCAR_FULL_WARP_MASK);
+    }
+}
+
+/* Flush & reset 1x4 persistent fragments into disjoint global d_out patch during rare upward re-anchor. */
+SCAR_DEV void scar_dev_dekker_wmma_merge_64x128_to_global(
+    ScarDekkerWmmaSmem64x128K32E8& sm,
+    ScarDekkerWmmaAcc64x128E8& acc,
+    int scratch_stage,
+    double acc_scale_d,
+    float* d_out,
+    size_t m0,
+    size_t n0,
+    size_t n_lim,
+    size_t out_cols,
+    size_t out_stride,
+    int warp,
+    int lane,
+    int wm_base,
+    int wn_base
+) {
+    using namespace nvcuda;
+    /* MUST be fully unrolled so acc.c_hh[0..3]/c_lh[0..3] never spill to a 264B .local stack frame! */
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+        scar_dev_dekker_wmma_fold_hl_frag(acc.c_hh[ni], acc.c_lh[ni]);
+        wmma::store_matrix_sync(&sm.st[scratch_stage].t_tmp[warp][0][0], acc.c_hh[ni], 16, wmma::mem_row_major);
+        __syncwarp(SCAR_FULL_WARP_MASK);
+        #pragma unroll
+        for (int u = 0; u < 8; ++u) {
+            int idx = lane + u * 32;
+            int r = idx >> 4;
+            int c = idx & 15;
+            size_t gm = m0 + (size_t)(wm_base + r);
+            size_t gn = n0 + (size_t)(wn_base + ni * 16 + c);
+            if (gm < n_lim && gn < out_cols) {
+                double add_d = (double)scar_dev_sanitize(sm.st[scratch_stage].t_tmp[warp][r][c]) * acc_scale_d;
+                size_t oi = gm * out_stride + gn;
+                d_out[oi] = scar_dev_clamp_f64_to_f32((double)d_out[oi] + add_d);
+            }
+        }
+        __syncwarp(SCAR_FULL_WARP_MASK);
+        wmma::fill_fragment(acc.c_hh[ni], 0.0f);
+        wmma::fill_fragment(acc.c_lh[ni], 0.0f);
+    }
+}
+#endif
+
+/* Executes 1 K=32 step on pre-synced stage `cur` of 2-stage 64x128x32 E8 engine:
+ * - Fast path (!ext_or, >99.999%): executes 16 HMMA with ZERO internal barriers; caller immediately
+ *   packs prefetched tile k+1 into idle stage cur^1 and executes the single trailing __syncthreads().
+ * - Rare extreme path (ext_or != 0): uses idle stage cur^1 t_tmp + disjoint d_out patch, handles upward
+ *   re-anchor, and calls __syncthreads() before returning so stage cur^1 is completely free for tile k+1! */
+SCAR_DEV void scar_dev_dekker_wmma_step_64x128_k32_e8(
+    ScarDekkerWmmaSmem64x128K32E8& sm,
+    ScarDekkerWmmaAcc64x128E8& acc,
+    int cur,
+    float* d_out,
+    size_t m0,
+    size_t n0,
+    size_t n_lim,
+    size_t out_cols,
+    size_t out_stride,
     int tid
 ) {
-    scar_dev_dekker_wmma_64x64_finalize_common(sm, acc, tid);
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    {
+        uint32_t ext_or = (sm.ext_warp[cur][0] | sm.ext_warp[cur][1] | sm.ext_warp[cur][2] | sm.ext_warp[cur][3]) |
+                          (sm.ext_warp[cur][4] | sm.ext_warp[cur][5] | sm.ext_warp[cur][6] | sm.ext_warp[cur][7]);
+        int warp = tid >> 5;
+        int lane = tid & 31;
+        int wm_base = (warp >> 1) * 16;
+        int wn_base = (warp & 1) * 64;
+
+        if (!ext_or) {
+            scar_dev_dekker_wmma_mma_64x128_k32_e8(sm.st[cur], acc.c_hh, acc.c_lh, wm_base, wn_base);
+            return;
+        }
+
+        const bool had_exact = (sm.has_exact != 0);
+        int max_ea = SCAR_DEKKER_EXP_EMPTY_SENTINEL;
+        bool up_a = false;
+        if (acc.reanchors < SCAR_DEKKER_MAX_REANCHORS) {
+            up_a = scar_dev_dekker_check_upward_reanchor8(
+                sm.max_e_warp_a[cur][0], sm.max_e_warp_a[cur][1], sm.max_e_warp_a[cur][2], sm.max_e_warp_a[cur][3],
+                sm.max_e_warp_a[cur][4], sm.max_e_warp_a[cur][5], sm.max_e_warp_a[cur][6], sm.max_e_warp_a[cur][7],
+                acc.acc_exp_a, &max_ea
+            );
+        }
+        if (!had_exact) {
+            scar_dev_zero_tile_64x128_256t(d_out, m0, n0, n_lim, out_cols, out_stride, tid);
+            __syncthreads();
+            if (tid == 0) sm.has_exact = 1;
+        }
+        scar_dev_dekker_wmma_ext_64x128_k32_1x1(
+            sm, cur, d_out, m0, n0, n_lim, out_cols, out_stride, warp, lane, wm_base, wn_base
+        );
+        if (up_a) {
+            double old_sc = scar_pow2_exact_f64(acc.acc_exp_a);
+            scar_dev_dekker_wmma_merge_64x128_to_global(
+                sm, acc, cur ^ 1, old_sc, d_out, m0, n0, n_lim, out_cols, out_stride, warp, lane, wm_base, wn_base
+            );
+            acc.acc_exp_a  = max_ea;
+            acc.exp_init_a = 1u;
+            acc.reanchors += 1u;
+        }
+        /* Release idle stage cur^1 (t_tmp) before caller packs tile k+1 into sm.st[cur^1].ab */
+        __syncthreads();
+    }
+#else
+    {
+        (void)acc;
+        const bool had_exact = (sm.has_exact != 0);
+        if (!had_exact) {
+            scar_dev_zero_tile_64x128_256t(d_out, m0, n0, n_lim, out_cols, out_stride, tid);
+            __syncthreads();
+            if (tid == 0) sm.has_exact = 1;
+        }
+        #pragma unroll
+        for (int half = 0; half < 2; ++half) {
+            #pragma unroll
+            for (int u = 0; u < 16; ++u) {
+                int idx = tid + u * 256;
+                int rm = idx >> 6;
+                int cn = half * 64 + (idx & 63);
+                size_t gm = m0 + (size_t)rm;
+                size_t gn = n0 + (size_t)cn;
+                if (gm < n_lim && gn < out_cols && !sm.zero_a[cur][rm]) {
+                    double sum = 0.0;
+                    for (int k = 0; k < 32; ++k) {
+                        float a_f = __half2float(__ushort_as_half(sm.st[cur].ab.a_hi[rm][k]))
+                                  + __half2float(__ushort_as_half(sm.st[cur].ab.a_lo[rm][k])) * SCAR_DEKKER_FP16_INV_SCALE;
+                        float b_f = __half2float(__ushort_as_half(sm.st[cur].ab.b_hi[cn][k]));
+                        sum += (double)a_f * (double)b_f;
+                    }
+                    double sc = scar_pow2_exact_f64((int)sm.exp_a[cur][rm]);
+                    size_t oi = gm * out_stride + gn;
+                    d_out[oi] = scar_dev_clamp_f64_to_f32((double)d_out[oi] + sum * sc);
+                }
+            }
+        }
+        __syncthreads();
+    }
+#endif
+}
+
+/* Single-shot 8-warp flush of all 64x128 persistent WMMA accumulators into sm.st[0..1].c_acc[64][64] (1 barrier!).
+ * Returns 2^acc.acc_exp_a for exact FP64 epilogue scaling via scar_dev_dekker_wmma_64x128_e8_read_elem_f64. */
+SCAR_DEV double scar_dev_dekker_wmma_64x128_e8_finalize(
+    ScarDekkerWmmaSmem64x128K32E8& sm,
+    ScarDekkerWmmaAcc64x128E8& acc,
+    int tid
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    using namespace nvcuda;
+    const int warp = tid >> 5;
+    const int wm_base = (warp >> 1) * 16;
+    const int half = warp & 1; /* even warps -> st[0].c_acc (cols 0..63), odd warps -> st[1].c_acc (cols 64..127) */
+    #pragma unroll
+    for (int ni = 0; ni < 4; ++ni) {
+        scar_dev_dekker_wmma_fold_hl_frag(acc.c_hh[ni], acc.c_lh[ni]);
+        wmma::store_matrix_sync(&sm.st[half].c_acc[wm_base][ni * 16], acc.c_hh[ni], 64, wmma::mem_row_major);
+    }
+    __syncthreads();
+    return scar_pow2_exact_f64(acc.acc_exp_a);
+#else
+    (void)sm; (void)acc; (void)tid;
+    return 1.0;
+#endif
+}
+
+/* Reads exact FP64 accumulated element (rm, half*64+cn) merging persistent st[half].c_acc * acc_scale_d + rare d_out[out_idx]. */
+SCAR_DEV double scar_dev_dekker_wmma_64x128_e8_read_elem_f64(
+    const ScarDekkerWmmaSmem64x128K32E8& sm,
+    double acc_scale_d,
+    const float* d_out,
+    int half,
+    int rm,
+    int cn,
+    size_t out_idx
+) {
+#if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
+    double v = (double)scar_dev_sanitize(sm.st[half].c_acc[rm][cn]) * acc_scale_d;
+    if (sm.has_exact) {
+        v += (double)scar_dev_sanitize(d_out[out_idx]);
+    }
+    return v;
+#else
+    (void)acc_scale_d; (void)half; (void)rm; (void)cn;
+    return sm.has_exact ? (double)scar_dev_sanitize(d_out[out_idx]) : 0.0;
+#endif
 }
 
 /* ============================================================================
@@ -2126,8 +2434,8 @@ SCAR_DEV void scar_dev_dekker_wmma_64x64_full_finalize(
  * ============================================================================ */
 
 struct alignas(16) ScarDekkerWmmaSmem32x64K32 {
-    uint16_t l_hi[32][40];      /* 2,560 B (L[32, 32] row-major, ldm=40) */
-    uint16_t l_lo[32][40];      /* 2,560 B */
+    uint16_t l_hi[32][SCAR_DEKKER_K32_SMEM_LDM]; /* 2,560 B (L[32, 32] row-major, ldm=40) */
+    uint16_t l_lo[32][SCAR_DEKKER_K32_SMEM_LDM]; /* 2,560 B */
     uint16_t r_hi[32][72];      /* 4,608 B (R[32, 64] row-major, ldm=72) */
     uint16_t r_lo[32][72];      /* 4,608 B */
     float    c_out[32][68];     /* 8,704 B (output C[32, 64], ldm=68) */
@@ -2233,8 +2541,8 @@ SCAR_DEV void scar_dev_dekker_wmma_exec_32x64_k32(
         #pragma unroll
         for (int ks = 0; ks < 32; ks += 16) {
             wmma::fragment<wmma::matrix_a, 16, 16, 16, __half, wmma::row_major> fa_hi, fa_lo;
-            wmma::load_matrix_sync(fa_hi, reinterpret_cast<const __half*>(&sm.l_hi[wm][ks]), 40);
-            wmma::load_matrix_sync(fa_lo, reinterpret_cast<const __half*>(&sm.l_lo[wm][ks]), 40);
+            wmma::load_matrix_sync(fa_hi, reinterpret_cast<const __half*>(&sm.l_hi[wm][ks]), SCAR_DEKKER_K32_SMEM_LDM);
+            wmma::load_matrix_sync(fa_lo, reinterpret_cast<const __half*>(&sm.l_lo[wm][ks]), SCAR_DEKKER_K32_SMEM_LDM);
             #pragma unroll
             for (int ni = 0; ni < 2; ++ni) {
                 wmma::fragment<wmma::matrix_b, 16, 16, 16, __half, wmma::row_major> fb_hi;
@@ -2250,10 +2558,7 @@ SCAR_DEV void scar_dev_dekker_wmma_exec_32x64_k32(
         }
         #pragma unroll
         for (int ni = 0; ni < 2; ++ni) {
-            #pragma unroll
-            for (int t = 0; t < c_hh[ni].num_elements; ++t) {
-                c_hh[ni].x[t] = c_hh[ni].x[t] + c_mid[ni].x[t] * SCAR_DEKKER_FP16_INV_SCALE;
-            }
+            scar_dev_dekker_wmma_fold_hl_frag(c_hh[ni], c_mid[ni]);
             wmma::store_matrix_sync(&sm.c_out[wm][wn_base + ni * 16], c_hh[ni], 68, wmma::mem_row_major);
         }
     }
