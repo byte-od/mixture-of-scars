@@ -2686,13 +2686,17 @@ static void run_gate10_m4_regression_gates(void) {
             cudaMemcpy(d_wi, h_wi.data(), h_wi.size() * sizeof(float), cudaMemcpyHostToDevice);
             cudaMemcpy(d_go, h_gout.data(), h_gout.size() * sizeof(float), cudaMemcpyHostToDevice);
 
+            std::vector<float> h_db_poison(h_bet.size(), 1234.5f);
+            cudaMemcpy(d_db, h_db_poison.data(), h_db_poison.size() * sizeof(float), cudaMemcpyHostToDevice);
+
             int wy_rc = cuda_wy_bwd_scan(
                 d_q, d_k, d_v, d_bet, d_wi, d_go, nullptr,
                 d_dq, d_dk, d_dv, d_db, nullptr, 8u, B, L, G, d_sub, d_key, 64u, 1
             );
             cudaDeviceSynchronize();
-            std::vector<float> h_dk(h_k.size()), h_ot(h_gout.size());
+            std::vector<float> h_dk(h_k.size()), h_db(h_bet.size()), h_ot(h_gout.size());
             cudaMemcpy(h_dk.data(), d_dk, h_dk.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(h_db.data(), d_db, h_db.size() * sizeof(float), cudaMemcpyDeviceToHost);
 
             auto eval_wy10 = [&]() -> double {
                 cudaMemcpy(d_ww, d_wi, h_wi.size() * sizeof(float), cudaMemcpyDeviceToDevice);
@@ -2700,7 +2704,7 @@ static void run_gate10_m4_regression_gates(void) {
                 cudaMemcpy(h_ot.data(), d_out, h_ot.size() * sizeof(float), cudaMemcpyDeviceToHost);
                 return dot_f64(h_ot.data(), h_gout.data(), h_gout.size());
             };
-            std::vector<float> ana_k, fd_k;
+            std::vector<float> ana_k, fd_k, ana_b, fd_b;
             for (size_t idx = 0u; idx < h_k.size(); idx += 12007u) {
                 float ok = h_k[idx];
                 h_k[idx] = ok + eps; cudaMemcpy(d_k, h_k.data(), h_k.size() * sizeof(float), cudaMemcpyHostToDevice);
@@ -2711,11 +2715,22 @@ static void run_gate10_m4_regression_gates(void) {
                 ana_k.push_back(h_dk[idx]);
                 fd_k.push_back((float)((lp - lm) / (2.0 * eps)));
             }
+            for (size_t idx : { (size_t)0u, (size_t)15u, (size_t)37u, (size_t)63u }) {
+                float ob = h_bet[idx];
+                h_bet[idx] = ob + eps; cudaMemcpy(d_bet, h_bet.data(), h_bet.size() * sizeof(float), cudaMemcpyHostToDevice);
+                double lp = eval_wy10();
+                h_bet[idx] = ob - eps; cudaMemcpy(d_bet, h_bet.data(), h_bet.size() * sizeof(float), cudaMemcpyHostToDevice);
+                double lm = eval_wy10();
+                h_bet[idx] = ob; cudaMemcpy(d_bet, h_bet.data(), h_bet.size() * sizeof(float), cudaMemcpyHostToDevice);
+                ana_b.push_back(h_db[idx]);
+                fd_b.push_back((float)((lp - lm) / (2.0 * eps)));
+            }
             double dk_nrm = sqrt(dot_f64(h_dk.data(), h_dk.data(), h_dk.size()));
             float err_wy10 = rel_l2_err(ana_k, fd_k);
-            SCAR_VERIFY(wy_rc == 0 && all_finite_f32(h_dk) && dk_nrm > 1e-6 && err_wy10 < 2e-3f,
-                        "10.1c WY bwd (d_sub=1024, d_key=2560): rc=%d, dk_nrm=%.3e, rel_err=%.2e",
-                        wy_rc, dk_nrm, err_wy10);
+            float err_db10 = rel_l2_err(ana_b, fd_b);
+            SCAR_VERIFY(wy_rc == 0 && all_finite_f32(h_dk) && all_finite_f32(h_db) && dk_nrm > 1e-6 && err_wy10 < 2e-3f && err_db10 < 2e-3f,
+                        "10.1c WY bwd (d_sub=1024, d_key=2560, gz=16): rc=%d, dk_nrm=%.3e, rel_err=%.2e, db_err=%.2e",
+                        wy_rc, dk_nrm, err_wy10, err_db10);
 
             cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_bet);
             cudaFree(d_wi); cudaFree(d_ww); cudaFree(d_out); cudaFree(d_go);
@@ -8869,6 +8884,43 @@ static void run_gate11_m7_cuda_regression(void) {
                             cudaFree(dx8); cudaFree(ddy8); cudaFree(dy8); cudaFree(ddx8); cudaFree(dcd8);
                         }
 
+                        /* M5.8b regression: ragged O=100 (O%64!=0) + +1-float unaligned d_x in cuda_uvv_step_local_tiled (scalar fallback!) */
+                        {
+                            const int Nr = 73, Or = 100, Ir = 128;
+                            std::vector<float> hxr((size_t)Nr * Ir + 1u, 0.0f), hdyr((size_t)Nr * Or);
+                            for (size_t i = 0; i < (size_t)Nr * Ir; ++i) hxr[i + 1u] = det_harmonic_val(0x58B1ULL, i, 0.25f);
+                            for (size_t i = 0; i < hdyr.size(); ++i)     hdyr[i]     = det_harmonic_val(0x58B2ULL, i, 0.25f);
+                            float *dxr_raw = nullptr, *ddyr = nullptr, *dcovr = nullptr, *dtgr = nullptr;
+                            uint8_t* dcdr = nullptr; int8_t *dvorr = nullptr, *dmomr = nullptr; __half* dmscr = nullptr; uint32_t* dflr = nullptr;
+                            const size_t vorr_bytes = scar_op_uvv_vor_bytes((uint32_t)Or, (uint32_t)Ir, 8u);
+                            const size_t momr_bytes = scar_op_uvv_mom_bytes((uint32_t)Or, (uint32_t)Ir, 8u);
+                            const size_t mscr_bytes = (size_t)Or * (size_t)(Ir >> 6) * sizeof(__half);
+                            cudaMalloc(&dxr_raw, hxr.size() * 4u); cudaMalloc(&ddyr, hdyr.size() * 4u);
+                            cudaMalloc(&dcdr, scar_op_e8_bytes((uint32_t)Or, (uint32_t)Ir));
+                            cudaMalloc(&dvorr, vorr_bytes); cudaMalloc(&dmomr, momr_bytes);
+                            cudaMalloc(&dmscr, mscr_bytes); cudaMalloc(&dcovr, (size_t)(Ir >> 6) * 4096u * 4u);
+                            cudaMalloc(&dtgr, 8u); cudaMalloc(&dflr, 4u);
+                            cudaMemcpy(dxr_raw, hxr.data(), hxr.size() * 4u, cudaMemcpyHostToDevice);
+                            cudaMemcpy(ddyr, hdyr.data(), hdyr.size() * 4u, cudaMemcpyHostToDevice);
+                            cudaMemset(dcdr, 1, scar_op_e8_bytes((uint32_t)Or, (uint32_t)Ir));
+                            cudaMemset(dvorr, 0, vorr_bytes); cudaMemset(dmomr, 0, momr_bytes);
+                            cudaMemset(dmscr, 0, mscr_bytes); cudaMemset(dcovr, 0, (size_t)(Ir >> 6) * 4096u * 4u);
+                            float tgr_init[2] = { 1.0f, 0.0f };
+                            cudaMemcpy(dtgr, tgr_init, 8u, cudaMemcpyHostToDevice); cudaMemset(dflr, 0, 4u);
+                            int rc_ur = cuda_uvv_step_local_tiled(
+                                &acc_u, dxr_raw + 1, ddyr, dcdr, dvorr, dmomr, dmscr, dcovr, nullptr, nullptr,
+                                nullptr, nullptr, nullptr, nullptr, nullptr, dtgr, dflr, 8u,
+                                Nr, Or, Ir, 0, 0, 1ULL, 0.05f, 0, 0, nullptr, 0, d_ext, ext_fl, nullptr, 0u
+                            );
+                            float tgr_post[2] = { 0.0f, 0.0f };
+                            cudaMemcpy(tgr_post, dtgr, 8u, cudaMemcpyDeviceToHost);
+                            if (rc_ur != 0 || !scar_isfinite_f32(tgr_post[0]) || fabsf(tgr_post[0] - 1.0f) <= 1e-8f) {
+                                uvv_m57_ok = false;
+                            }
+                            cudaFree(dxr_raw); cudaFree(ddyr); cudaFree(dcdr); cudaFree(dvorr);
+                            cudaFree(dmomr); cudaFree(dmscr); cudaFree(dcovr); cudaFree(dtgr); cudaFree(dflr);
+                        }
+
                         /* Adversarial extremes (+-FLT_MAX, 1e-20, 1.4e-42, NaN) in anchored UVV + E8 encode */
                         h_xu[0] = FLT_MAX; h_xu[1] = -FLT_MAX; h_xu[2] = (float)NAN; h_xu[3] = 1.4e-42f;
                         h_dyu[0] = 1.0e20f; h_dyu[1] = 1.0e-20f; h_dyu[2] = (float)NAN;
@@ -9080,6 +9132,53 @@ static void run_gate11_m7_cuda_regression(void) {
                         cudaFree(q1_d); cudaFree(k1_d); cudaFree(v1_d); cudaFree(b1_d);
                         cudaFree(w1_d); cudaFree(dy1_d); cudaFree(dq1_d); cudaFree(dk1_d);
                         cudaFree(dv1_d); cudaFree(db1_d);
+
+                        /* M5.8b-R1 P0 regression: d_sub=96 > 64 & d_key=64 <= 64, L=130 (3 chunks, gz=2, dense nullptr)
+                         * exercises scar_dev_wy_process_chunk_rows_reg64 [s_beg, s_end) slice isolation + pre-poisoned d_db! */
+                        const uint32_t ds64 = 96u, dk64 = 64u, L64 = 130u;
+                        std::vector<float> q64((size_t)L64 * dk64), k64((size_t)L64 * dk64), v64((size_t)L64 * ds64);
+                        std::vector<float> b64(L64), w64((size_t)ds64 * dk64), dy64((size_t)L64 * ds64);
+                        for (size_t i = 0; i < q64.size(); ++i)  { q64[i] = det_harmonic_val(0x58C1ULL, i, 0.08f); k64[i] = det_harmonic_val(0x58C2ULL, i, 0.08f); }
+                        for (size_t i = 0; i < v64.size(); ++i)  { v64[i] = det_harmonic_val(0x58C3ULL, i, 0.20f); dy64[i] = det_harmonic_val(0x58C4ULL, i, 0.20f); }
+                        for (size_t i = 0; i < b64.size(); ++i)  b64[i] = 0.15f + 0.45f * fabsf(det_harmonic_val(0x58C5ULL, i, 1.0f));
+                        for (size_t i = 0; i < w64.size(); ++i)  w64[i] = det_harmonic_val(0x58C6ULL, i, 0.06f);
+                        float *dq64_i = nullptr, *dk64_i = nullptr, *dv64_i = nullptr, *db64_i = nullptr;
+                        float *dw64_i = nullptr, *dw64_f = nullptr, *dy64_i = nullptr, *dy64_o = nullptr;
+                        float *gdq64 = nullptr, *gdk64 = nullptr, *gdv64 = nullptr, *gdb64 = nullptr;
+                        cudaMalloc(&dq64_i, q64.size() * 4u); cudaMalloc(&dk64_i, k64.size() * 4u);
+                        cudaMalloc(&dv64_i, v64.size() * 4u); cudaMalloc(&db64_i, b64.size() * 4u);
+                        cudaMalloc(&dw64_i, w64.size() * 4u); cudaMalloc(&dw64_f, w64.size() * 4u);
+                        cudaMalloc(&dy64_i, dy64.size() * 4u); cudaMalloc(&dy64_o, dy64.size() * 4u);
+                        cudaMalloc(&gdq64, q64.size() * 4u); cudaMalloc(&gdk64, k64.size() * 4u);
+                        cudaMalloc(&gdv64, v64.size() * 4u); cudaMalloc(&gdb64, b64.size() * 4u);
+                        cudaMemcpy(dq64_i, q64.data(), q64.size() * 4u, cudaMemcpyHostToDevice);
+                        cudaMemcpy(dk64_i, k64.data(), k64.size() * 4u, cudaMemcpyHostToDevice);
+                        cudaMemcpy(dv64_i, v64.data(), v64.size() * 4u, cudaMemcpyHostToDevice);
+                        cudaMemcpy(db64_i, b64.data(), b64.size() * 4u, cudaMemcpyHostToDevice);
+                        cudaMemcpy(dw64_i, w64.data(), w64.size() * 4u, cudaMemcpyHostToDevice);
+                        cudaMemcpy(dy64_i, dy64.data(), dy64.size() * 4u, cudaMemcpyHostToDevice);
+                        std::vector<float> db64_poison(L64, 777.0f);
+                        cudaMemcpy(gdb64, db64_poison.data(), db64_poison.size() * 4u, cudaMemcpyHostToDevice);
+                        int rc_wb64 = cuda_wy_bwd_scan(dq64_i, dk64_i, dv64_i, db64_i, dw64_i, dy64_i, nullptr, gdq64, gdk64, gdv64, gdb64, nullptr, 12u, 1u, L64, 1u, ds64, dk64, 64u, 1, 0);
+                        std::vector<float> h_dk64(k64.size()), h_db64(L64), h_yo64(dy64.size());
+                        cudaMemcpy(h_dk64.data(), gdk64, h_dk64.size() * 4u, cudaMemcpyDeviceToHost);
+                        cudaMemcpy(h_db64.data(), gdb64, h_db64.size() * 4u, cudaMemcpyDeviceToHost);
+                        auto eval_wy64 = [&]() -> double {
+                            cudaMemcpy(dw64_f, w64.data(), w64.size() * 4u, cudaMemcpyHostToDevice);
+                            cuda_wy_fwd_scan(dq64_i, dk64_i, dv64_i, db64_i, nullptr, dw64_f, dy64_o, 1u, L64, 1u, ds64, dk64, 64u, 1, 0);
+                            cudaMemcpy(h_yo64.data(), dy64_o, h_yo64.size() * 4u, cudaMemcpyDeviceToHost);
+                            return dot_f64(h_yo64.data(), dy64.data(), dy64.size());
+                        };
+                        double rel_k64 = probe_gpu_central_fd_rel(dk64_i, k64, h_dk64, (size_t)70u * dk64 + 19u, eps_w, eval_wy64);
+                        double rel_b64 = probe_gpu_central_fd_rel(db64_i, b64, h_db64, (size_t)70u, eps_w, eval_wy64);
+                        if (rc_wb64 != 0 || !scar_test_all_finite_f32(h_db64.data(), h_db64.size()) || rel_k64 > 2e-3 || rel_b64 > 2e-3) {
+                            wy_m57_ok = false;
+                        }
+                        if (rel_k64 > wy_fd_max_rel) wy_fd_max_rel = rel_k64;
+                        if (rel_b64 > wy_fd_max_rel) wy_fd_max_rel = rel_b64;
+                        cudaFree(dq64_i); cudaFree(dk64_i); cudaFree(dv64_i); cudaFree(db64_i);
+                        cudaFree(dw64_i); cudaFree(dw64_f); cudaFree(dy64_i); cudaFree(dy64_o);
+                        cudaFree(gdq64); cudaFree(gdk64); cudaFree(gdv64); cudaFree(gdb64);
                     }
 
                     /* Extreme +-FLT_MAX / NaN finiteness on chunkwise WY fwd & bwd */

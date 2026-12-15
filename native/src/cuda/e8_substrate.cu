@@ -2269,11 +2269,11 @@ __global__ void scar_uvv_batch_cov64_kernel(
     }
 }
 
-/* M5.8 High-Occupancy 256-Thread (8-Warp, 1x2 WMMA/Warp) Zero-Transpose Anchored Persistent Full Dekker-WMMA Tile-Grad GEMM:
+/* M5.8b High-Occupancy 256-Thread (8-Warp, 1x2 WMMA/Warp) Coalesced LDG.128 + XOR-Swizzled STS.128 Full Dekker-WMMA Tile-Grad GEMM:
  *   d_tile_grad[c_rows, I] = (1/n_act) * d_dy[:, r0:r0+c_rows]^T @ d_x[:, :]
- *   - 0 SMEM transpose buffer & 2 fewer barriers/K-tile (only 2 barriers/K-tile vs 4 in M5.7!)
- *   - Coalesced 32B warp-sector loads (8 contiguous cols x 4 k-groups/warp) + in-warp amax shuffle + 128-bit STS.128!
- *   - 44.47 KiB SMEM (< 48 KiB) + halved live acc regs (32 vs 64) -> 2-3 CTAs/SM = 16-24 warps/SM on A100! */
+ *   - Restores 100% coalesced 128B (float4) global loads for BOTH d_dy & d_x into zero-extra-SMEM unioned tr.{a,b}!
+ *   - XOR swizzle c^((k>>3)<<3) gives 0 SMEM bank conflicts on both STS.128 write and transpose read!
+ *   - 44.48 KiB SMEM (< 48 KiB) + halved live acc regs (32 vs 64) + half2 Dekker -> 2+ CTAs/SM on A100! */
 __global__ void __launch_bounds__(256, 2) scar_uvv_tile_grad_gemm_kernel(
     const float* __restrict__ d_x,              /* [N, I] */
     const float* __restrict__ d_dy,             /* [N, O] */
@@ -2324,34 +2324,23 @@ __global__ void __launch_bounds__(256, 2) scar_uvv_tile_grad_gemm_kernel(
     ScarDekkerWmmaAcc64x64E8 acc;
     scar_dev_dekker_wmma_64x64_full_init(sm, acc, tid);
 
-    size_t dy_col_lim = (c_rows < O - r0) ? ((size_t)r0 + (size_t)c_rows) : (size_t)O;
-    const int warp   = tid >> 5;                    /* 0..7 */
-    const int lane   = tid & 31;                    /* 0..31 */
-    const int lc     = (warp << 3) + (lane & 7);    /* 0..63 channel (8 consecutive cols/warp = 32B coalesced sectors!) */
-    const int k_base = (lane >> 3) << 3;            /* 0, 8, 16, 24 */
-    const size_t dy_col = (size_t)r0 + (size_t)row_sub + (size_t)lc;
-    const size_t x_col  = (size_t)col0 + (size_t)lc;
-    const bool dy_valid = (dy_col < dy_col_lim);
-    const bool x_valid  = (x_col < (size_t)I);
-    const float* dy_col_ptr = dy_valid ? (d_dy + dy_col) : nullptr;
-    const float* x_col_ptr  = x_valid  ? (d_x  + x_col)  : nullptr;
-    const size_t o_stride = (size_t)O;
-    const size_t i_stride = (size_t)I;
+    const size_t o_stride   = (size_t)O;
+    const size_t i_stride   = (size_t)I;
+    const size_t dy_col0    = (size_t)r0 + (size_t)row_sub;
+    const size_t dy_col_lim = (c_rows < O - r0) ? ((size_t)r0 + (size_t)c_rows) : (size_t)O;
+    const size_t x_col0     = (size_t)col0;
 
     #pragma unroll 1
     for (size_t t0 = t_beg; t0 < t_end; t0 += 32u) {
+        scar_dev_stage_32x64_swizzled_256t(d_dy, sm.u.tr.a, t0, t_end, o_stride, dy_col0, dy_col_lim, tid);
+        scar_dev_stage_32x64_swizzled_256t(d_x,  sm.u.tr.b, t0, t_end, i_stride, x_col0,  i_stride,   tid);
+        __syncthreads();
+
         float va8[8], vb8[8];
-        #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-            size_t gn = t0 + (size_t)(k_base + j);
-            bool tok_ok = (gn < t_end);
-            va8[j] = (tok_ok && dy_valid)
-                ? scar_dev_clamp_finite(dy_col_ptr[gn * o_stride], -SCAR_SAT_FP32_AMAX_FALLBACK_F32, SCAR_SAT_FP32_AMAX_FALLBACK_F32)
-                : 0.0f;
-            vb8[j] = (tok_ok && x_valid)
-                ? scar_dev_clamp_finite(x_col_ptr[gn * i_stride],  -SCAR_SAT_FP32_AMAX_FALLBACK_F32, SCAR_SAT_FP32_AMAX_FALLBACK_F32)
-                : 0.0f;
-        }
+        scar_dev_load_reg8_from_swizzled_32x64_256t(sm.u.tr.a, va8, tid);
+        scar_dev_load_reg8_from_swizzled_32x64_256t(sm.u.tr.b, vb8, tid);
+        __syncthreads();
+
         scar_dev_dekker_pack_ab64x32_from_reg8(sm, acc, va8, vb8, tid);
         scar_dev_dekker_wmma_step_64x64_k32_full(sm, acc, tid);
     }
