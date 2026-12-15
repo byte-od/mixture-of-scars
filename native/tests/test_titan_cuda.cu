@@ -8921,8 +8921,8 @@ static void run_gate11_m7_cuda_regression(void) {
                             cudaFree(dmomr); cudaFree(dmscr); cudaFree(dcovr); cudaFree(dtgr); cudaFree(dflr);
                         }
 
-                        /* M5.9 regression: 2-stage 64x128x32 E8 fwd/bwd + L2-swizzled multi-CTA grid + 4/8-bit HFMA2 SMEM decode:
-                         *   - Ragged N=165 (3 M-tiles), O=196 (>128, ragged 2nd half!), I=192 (>128, ragged 2nd half!)
+                        /* M5.9/M5.10 regression: 2-stage 64x64x32 (2 CTAs/SM) E8 fwd/bwd + L2-swizzled multi-CTA grid + 4/8-bit HFMA2 SMEM decode:
+                         *   - Ragged N=165 (3 M-tiles), O=196 (3x64+4 ragged!), I=192 (3x64 multi-CTA!)
                          *   - Pre-poisoned NaN in d_y_out & d_dx_rot_scratch on BOTH fast path (vernier 4-bit & 8-bit) AND extreme
                          *     has_exact=1 + upward re-anchor path (1e-20 -> 1e+10 -> FLT_MAX) to prove lazy d_out zeroing! */
                         {
@@ -8975,7 +8975,7 @@ static void run_gate11_m7_cuda_regression(void) {
                                     uvv_m57_ok = false;
                                 }
                             }
-                            /* Extreme has_exact=1 + upward re-anchor + pre-poisoned NaN output on ragged 64x128! */
+                            /* Extreme has_exact=1 + upward re-anchor + pre-poisoned NaN output on ragged 64x64! */
                             for (int n = 0; n < Nm9; ++n) {
                                 for (int i = 0; i < Im9; ++i) {
                                     float sc = (i < 32) ? 1.0f : ((i < 64) ? 1.0e-20f : ((i < 128) ? 1.0e+10f : 1.0e-20f));

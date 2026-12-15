@@ -110,7 +110,7 @@
 
 ---
 
-## 6. Aceleração `M5.2`–`M5.7` (`Dekker-WMMA` Ancorado, Zero-Atomic, `E8` Conway–Sloane & `F2` SMEM)
+## 6. Aceleração `M5.2`–`M5.10` (`Dekker-WMMA` Ancorado, Zero-Atomic, Zero-Spill, `E8` Conway–Sloane & `F2` SMEM)
 
 1. **`2-Slice FP16 Dekker-WMMA` (`m16n16k16` `FP16 -> FP32`):**
    - `Gosset E8` + `Vernier` têm `<= 9` bits de mantissa -> `1` fatia `__half` com `0.0-ULP`. Ativações/gradientes `float32` equilibrados por linha/tile em `[-2, +2]` via `scar_pow2_scales_from_amax_2e` dividem-se em `h_hi` + `h_lo * 2048`, reconstruindo `22+` bits `FP32`.
@@ -125,6 +125,11 @@
    - `scar_dev_encode_e8_smem_octad` (`tid < 8`, 1 thread/octade em `.shared` puro delegando a `scar_core_conway_sloane_encode_vec8`, ordem estrita Voronoi `D8`/`Spinor`/`H_8`) reduz `row_flips` estritamente em warp 0 via `scar_dev_warp0_accum_flips`.
    - `scar_f2_poles_smem_reduce_bwd_kernel` (`64` threads, `33.0 KiB < 48 KiB`, índice bijetivo `(tid + (sh & 63)) & 63`, skip CTA-uniforme `any_hit`) reutiliza `d_act_h` (`d_scratch_byte_gms`) para qualquer `V >= 2`.
    - `SCAR_CUDA_PROFILE_STAGES=1` só cria/registra `cudaEvent_t` quando `sync_metrics_to_host != 0` (`0` sincronismos extras).
+4. **Disciplina `M5.8–M5.10+` (`2 CTAs/SM`, Zero-Spill WMMA, Pré-Empacotamento `1×`, Stub Clang & `NaN`-Poisoning Real):**
+   - **Zero `#pragma unroll 1` em arrays de fragmentos WMMA:** jamais anote `#pragma unroll 1` em laços que indexem `nvcuda::wmma::fragment` (`c_hh[ni]`/`c_lh[ni]`), pois força `nvcc` a alocar `264 B+` na pilha `.local` (`+0.75 s/step`); use `#pragma unroll` com `__syncthreads()` fora do laço (apenas `__syncwarp()` dentro).
+   - **Teto de registradores & `ptxas -v` obrigatório:** sob `__launch_bounds__(256, 2)` (`128 regs/thread` em `sm_80`), evite manter prefetches pesados (`va_next[8]` + `v_next` + `c_next`) vivos através de `mma`; valide **`ptxas -v`** (`0 B stack / 0 B spill`, `smem <= 48 KiB` via `union` `st[2]`/`c_acc`, swizzle 64-bit de CTA para L2, 2-stage 1-barreira e `s_e8_h16` com `4× HFMA2`) junto de `nsys` 2-step e Bench A 12-step.
+   - **Pré-empacotamento `1×` no produtor (`M5.11+`):** quando um buffer scratch interno (`x_rot_buf`, `dy`) é produzido 1× por linha e relido `N/64×` pelo GEMM `Dekker-WMMA`, normalize `2^E` por linha e grave já pré-empacotado `(h_hi, h_lo)` em `uint32_t` (`4 B/elem`, `0 B` extra de VRAM) no produtor em vez de repetir `amax`/`2^E`/Dekker no inner loop do GEMM.
+   - **Stub Clang CUDA (Gate 2) & `NaN`-Poisoning Real (`Gate 11.9`):** use tipos padrão (`uint64_t` para `LDG.64`, `{0.0f, ...}` em vez de `uint2`/`make_float4`) para preservar o verificador LLVM IR da Lei 6; em testes de *lazy zeroing*/*re-anchor*, aloque e envenene explicitamente com `NaN` **tanto `d_y_out` quanto `d_dx_rot_scratch`**, passe o scratch explicitamente (nunca `nullptr`), valide `fabs(lhs) > 1e-6` e rode **`memcheck` + `racecheck`** (`0` erros, `0` hazards).
 
 ---
 
