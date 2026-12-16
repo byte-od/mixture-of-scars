@@ -13,49 +13,55 @@
 #define __forceinline__ inline __attribute__((always_inline))
 #define __launch_bounds__(...)
 
+#if defined(__GLIBC__) && defined(__THROW)
+#define SCAR_STUB_NOEXCEPT __THROW
+#else
+#define SCAR_STUB_NOEXCEPT
+#endif
+
 extern "C" {
-__device__ void* memcpy(void*, const void*, size_t);
-__device__ void* memset(void*, int, size_t);
-__device__ float fabsf(float);
-__device__ double fabs(double);
-__device__ float fmaxf(float, float);
-__device__ float fminf(float, float);
-__device__ double fmax(double, double);
-__device__ double fmin(double, double);
-__device__ float sqrtf(float);
-__device__ double sqrt(double);
-__device__ float cbrtf(float);
-__device__ float floorf(float);
-__device__ double floor(double);
-__device__ float ceilf(float);
-__device__ double ceil(double);
-__device__ float roundf(float);
-__device__ double round(double);
-__device__ float truncf(float);
-__device__ float fmaf(float, float, float);
-__device__ double fma(double, double, double);
-__device__ float cosf(float);
-__device__ float sinf(float);
-__device__ double cos(double);
-__device__ double sin(double);
-__device__ void sincosf(float, float*, float*);
-__device__ float acosf(float);
-__device__ float asinf(float);
-__device__ float atan2f(float, float);
-__device__ float tanhf(float);
-__device__ float expf(float);
-__device__ double exp(double);
-__device__ float exp2f(float);
-__device__ float logf(float);
-__device__ double log(double);
-__device__ float log2f(float);
-__device__ float log1pf(float);
-__device__ float powf(float, float);
-__device__ float fmodf(float, float);
-__device__ double fmod(double, double);
-__device__ float ldexpf(float, int);
-__device__ float frexpf(float, int*);
-__device__ float copysignf(float, float);
+__device__ void* memcpy(void*, const void*, size_t) SCAR_STUB_NOEXCEPT;
+__device__ void* memset(void*, int, size_t) SCAR_STUB_NOEXCEPT;
+__device__ float fabsf(float) SCAR_STUB_NOEXCEPT;
+__device__ double fabs(double) SCAR_STUB_NOEXCEPT;
+__device__ float fmaxf(float, float) SCAR_STUB_NOEXCEPT;
+__device__ float fminf(float, float) SCAR_STUB_NOEXCEPT;
+__device__ double fmax(double, double) SCAR_STUB_NOEXCEPT;
+__device__ double fmin(double, double) SCAR_STUB_NOEXCEPT;
+__device__ float sqrtf(float) SCAR_STUB_NOEXCEPT;
+__device__ double sqrt(double) SCAR_STUB_NOEXCEPT;
+__device__ float cbrtf(float) SCAR_STUB_NOEXCEPT;
+__device__ float floorf(float) SCAR_STUB_NOEXCEPT;
+__device__ double floor(double) SCAR_STUB_NOEXCEPT;
+__device__ float ceilf(float) SCAR_STUB_NOEXCEPT;
+__device__ double ceil(double) SCAR_STUB_NOEXCEPT;
+__device__ float roundf(float) SCAR_STUB_NOEXCEPT;
+__device__ double round(double) SCAR_STUB_NOEXCEPT;
+__device__ float truncf(float) SCAR_STUB_NOEXCEPT;
+__device__ float fmaf(float, float, float) SCAR_STUB_NOEXCEPT;
+__device__ double fma(double, double, double) SCAR_STUB_NOEXCEPT;
+__device__ float cosf(float) SCAR_STUB_NOEXCEPT;
+__device__ float sinf(float) SCAR_STUB_NOEXCEPT;
+__device__ double cos(double) SCAR_STUB_NOEXCEPT;
+__device__ double sin(double) SCAR_STUB_NOEXCEPT;
+__device__ void sincosf(float, float*, float*) SCAR_STUB_NOEXCEPT;
+__device__ float acosf(float) SCAR_STUB_NOEXCEPT;
+__device__ float asinf(float) SCAR_STUB_NOEXCEPT;
+__device__ float atan2f(float, float) SCAR_STUB_NOEXCEPT;
+__device__ float tanhf(float) SCAR_STUB_NOEXCEPT;
+__device__ float expf(float) SCAR_STUB_NOEXCEPT;
+__device__ double exp(double) SCAR_STUB_NOEXCEPT;
+__device__ float exp2f(float) SCAR_STUB_NOEXCEPT;
+__device__ float logf(float) SCAR_STUB_NOEXCEPT;
+__device__ double log(double) SCAR_STUB_NOEXCEPT;
+__device__ float log2f(float) SCAR_STUB_NOEXCEPT;
+__device__ float log1pf(float) SCAR_STUB_NOEXCEPT;
+__device__ float powf(float, float) SCAR_STUB_NOEXCEPT;
+__device__ float fmodf(float, float) SCAR_STUB_NOEXCEPT;
+__device__ double fmod(double, double) SCAR_STUB_NOEXCEPT;
+__device__ float ldexpf(float, int) SCAR_STUB_NOEXCEPT;
+__device__ float frexpf(float, int*) SCAR_STUB_NOEXCEPT;
+__device__ float copysignf(float, float) SCAR_STUB_NOEXCEPT;
 }
 #if !defined(__GLIBCXX__) && (__cplusplus < 202302L)
 namespace std {

@@ -1635,7 +1635,7 @@ if [[ "${MODE}" == "--full" ]]; then
     src/physics/scar_deflate_sha256.c src/physics/scar_physics_io.c src/physics/scar_physics_dsp_synth.c \
     src/corpus/scar_corpus_ppmi.c -o "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_HOST_LIBS[@]}"
 
-  if [[ "$(uname -s)" == "Darwin" ]] && xcrun -sdk macosx -f metal >/dev/null 2>&1; then
+  if [[ "$(uname -s)" == "Darwin" ]] && xcrun -sdk macosx metal --version >/dev/null 2>&1; then
     xcrun -sdk macosx metal -fno-fast-math -Iinclude -c src/metal/scar_infer_shaders.metal -o build_san/scar.air
     xcrun -sdk macosx metallib build_san/scar.air -o build_san/scar.metallib
   fi

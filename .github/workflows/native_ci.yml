@@ -16,7 +16,7 @@ jobs:
     name: Sovereign Native Full Gate (macOS Apple Silicon + Metal AOT Build)
     runs-on: macos-15
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           lfs: false
 
@@ -52,14 +52,14 @@ jobs:
     name: Sovereign Native Full Gate (Ubuntu Linux x86_64 AVX2/FMA + CUDA sm_80 Syntax)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v6
         with:
           lfs: false
 
-      - name: Install Clang, CMake & Zsh (Zero Python / Zero PyTorch)
+      - name: Install Clang, CMake, Zsh & Gawk (Zero Python / Zero PyTorch)
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y clang cmake make zsh
+          sudo apt-get install -y clang cmake make zsh gawk
 
       - name: Run 5-Gate Sovereign Native Verification (C11/C++20 Headers, 8x CUDA sm_80, ASan+UBSan, -O3)
         shell: zsh -euo pipefail {0}

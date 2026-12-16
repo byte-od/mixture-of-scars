@@ -72,7 +72,7 @@ C99_TARGETS := \
 
 ifeq ($(UNAME_S),Darwin)
     C99_TARGETS += $(BUILD)/scar-physics-bench_cpu $(BUILD)/test_scar_scientific_adversarial_cpu
-    METAL_COMPILER := $(shell xcrun -sdk macosx -f metal 2>/dev/null)
+    METAL_COMPILER := $(shell xcrun -sdk macosx metal --version >/dev/null 2>&1 && xcrun -sdk macosx -f metal 2>/dev/null)
     METAL_TARGETS := \
         $(if $(METAL_COMPILER),$(BUILD)/scar.metallib,) \
         $(BUILD)/libscar_metal_infer.dylib \

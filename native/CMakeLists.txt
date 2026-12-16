@@ -97,8 +97,8 @@ endif()
 # 2. libscar_metal_infer (macOS Apple Silicon Zero-Copy Crystal-Only)
 if(APPLE AND SCAR_ENABLE_METAL)
     enable_language(OBJCXX)
-    execute_process(COMMAND xcrun -sdk macosx -f metal OUTPUT_VARIABLE SCAR_METAL_COMPILER ERROR_QUIET OUTPUT_STRIP_TRAILING_WHITESPACE)
-    if(SCAR_METAL_COMPILER)
+    execute_process(COMMAND xcrun -sdk macosx metal --version RESULT_VARIABLE SCAR_METAL_RC OUTPUT_QUIET ERROR_QUIET)
+    if(SCAR_METAL_RC EQUAL 0)
         add_custom_command(
             OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/scar.air ${CMAKE_CURRENT_BINARY_DIR}/scar.metallib
             COMMAND xcrun -sdk macosx metal -fno-fast-math -I${CMAKE_CURRENT_SOURCE_DIR}/include -c ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/scar_infer_shaders.metal -o ${CMAKE_CURRENT_BINARY_DIR}/scar.air
