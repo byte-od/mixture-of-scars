@@ -1,0 +1,100 @@
+# Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
+
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`26` Estado 1 + `58` Estado 2 = `84` símbolos (`0` Estado 3)**
+
+## Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
+
+### Estado 1 — Canônico Compartilhado (Reuso Obrigatório, Zero Bypass)
+| Símbolo Canônico | Fonte Única | Alvos | Contrato / Papel |
+| :--- | :--- | :--- | :--- |
+| `ScarGpuIndirectArgs` | `native/include/scar_gpu_abi_structs.inc` | ObjC++ / MSL | Despacho indireto GPU (`12B`, `static_assert`) |
+| `ScarGpuFrontendParams` | `native/include/scar_gpu_abi_structs.inc` | ObjC++ / MSL | ABI Frontend + `F2 CSR` (`48B`) |
+| `ScarGpuGemmParams` | `native/include/scar_gpu_abi_structs.inc` | ObjC++ / MSL | ABI GEMM `E8+Ternário` (`32B`) |
+| `ScarGpuBusParams` | `native/include/scar_gpu_abi_structs.inc` | ObjC++ / MSL | ABI `SCache` + `WY` + `Biorth` (`96B`) |
+| `ScarGpuFlowPrepParams` | `native/include/scar_gpu_abi_structs.inc` | ObjC++ / MSL | ABI preparação de condicionamento de fluxo (`32B`) |
+| `ScarGpuCayleyMosParams` | `native/include/scar_gpu_abi_structs.inc` | ObjC++ / MSL | ABI `Cayley–Woodbury + MoS` (`48B`) |
+| `ScarGpuMixerParams` | `native/include/scar_gpu_abi_structs.inc` | ObjC++ / MSL | ABI `BlockCayley` harmonic mixer (`16B`) |
+| `ScarGpuHeadParams` | `native/include/scar_gpu_abi_structs.inc` | ObjC++ / MSL | ABI `SphericalCapSimplexHead` (`32B`) |
+| `ScarGpuPoint3DParams` | `native/include/scar_gpu_abi_structs.inc` | ObjC++ / MSL | ABI `PointScarFlow 3D` (`32B`) |
+| `ScarGpuUscarQueryParams` | `native/include/scar_gpu_abi_structs.inc` | ObjC++ / MSL | ABI consulta $\mathcal{O}(1)$ `.uscar v2` (`32B`) |
+| `ScarGpuGjCayleyParams` | `native/include/scar_gpu_abi_structs.inc` | ObjC++ / MSL | ABI `Cayley` no `Ghost-Jump` (`32B`) |
+| `ScarGpuGhostJumpParams` | `native/include/scar_gpu_abi_structs.inc` | ObjC++ / MSL | ABI `VirtualGhostJumpDelta` (`112B`) |
+| `ScarGpuUScarBucketDir` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | Diretório único de bucket `.uscar v2` (`64B`, typedef `UScarBucketDirEntry`) |
+| `ScarGpuUScarMeta` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | Metadado único de cartucho `.uscar v2` (`64B`, typedef `UScarCartridgeMeta`) |
+| `ScarGpuSci2DGatherParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | ABI gather $\mathcal{O}(1)$ `SC2DSCAR v2` (`96B`) |
+| `ScarGpuSci2DQuantParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | ABI batch Block-64 quantize `SC2DSCAR v2` (`32B`) |
+| `ScarGpuSci2DEncPrepParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | ABI preparação/Ruiz/pad64 de encode `SC2DSCAR v2` (`32B`, `Metal` + `CUDA`) |
+| `ScarGpuSci2DEncRecParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | ABI reconstrução `rec_bits` para spikes CSR de encode `SC2DSCAR v2` (`32B`, `Metal` + `CUDA`) |
+| `ScarGpuNdGramParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | ABI Gram espectral 3D `SCARNDv1` (`32B`, `Metal` + `CUDA`) |
+| `ScarGpuNdSynthParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | ABI síntese 3D Tucker & spikes3d `SCARNDv1` (`32B`) |
+| `ScarGpuNdProjParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | ABI projeção espectral Tucker 3D `SCARNDv1` (`16B`) |
+| `ScarGpuNd3DSpike` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | Registro único de spike 3D (`8B`, `flat_idx` + `exact_bits`) em `SCARNDv1` (Metal + CUDA) |
+| `ScarGpuZarrPatchEntryU64` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | Registro único de patch exato 64-bit (`16B`, typedef `ScarZarrPatchEntryU64`) em `SZR6 v2` (C99 + Metal + CUDA) |
+| `ScarZarrPatchEntryU64` | `native/include/scar_scientific_codec.h` | C11 / C++20 / CUDA | Typedef canônico para `ScarGpuZarrPatchEntryU64` (`16B`, zero struct privada em C99) |
+| `ScarGpuSzr6UnpackParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | ABI unpack 14-dtype & patches `SZR6 v2` (`32B`) |
+| `ScarGpuObliqueProjParams` | `native/include/scar_gpu_abi_structs.inc` | ObjC++ / MSL | ABI projetor oblíquo `Behrens–Scharf` em GPU (`16B`) |
+
+### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
+| Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
+| :--- | :--- | :--- |
+| `scar_dev_mos_eval_chunk_norms_128` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (normas de bloco de postos `MoS` `<= 32`, `2×` local em `cayley_mos_grouped.cu`) |
+| `scar_dev_mos_load_chunk_meta_128` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (carregador de metadados de 32 tokens `MoS`, `2×` local em `cayley_mos_grouped.cu`) |
+| `scar_dev_mos_stage_ub_tile_128` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (staging 64-col `u_unit`/`b_unit` `MoS`, `3×` local em `cayley_mos_grouped.cu`) |
+| `scar_dev_mos_wmma_proj_a_32x32` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (projeção `WMMA` `X@A_e^T` compartilhada por `MoS` `fwd`/`bwd`, `4×` local em `cayley_mos_grouped.cu`) |
+| `scar_dev_prefetch_e8_vernier_raw` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (prefetch não-bloqueante `LDG.32`/`LDG.64` de Vernier 4/8-bit, `8×` local em `e8_substrate.cu`) |
+| `scar_dev_hadd_e8_pair_u32` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (`HFMA2` 0.0-ULP exato E8+Vernier em pares FP16, `8×` local em `e8_substrate.cu`) |
+| `scar_dev_decode_e8_vernier_cw_h16` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (decodificador 100% 32-bank SMEM `s_e8_h16` + `HFMA2` sem `__constant__`, `2×` local em `e8_substrate.cu`) |
+| `scar_dev_load_sanitized_f32` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (load vetorizado templated `<N, CheckBounds, Sanitize>` `float4`/escalar em `e8_substrate.cu`, `6×` local) |
+| `scar_dev_store_b64x32_fwd_h16` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (decodificador 1-codeword/thread `STS.128` para `b_hi[64][40]` row-major, `4×` local em `e8_substrate.cu`) |
+| `scar_dev_store_b64x32_bwd_h16` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (decodificador 1-codeword/thread transposto `0`-bank-conflict para `b_hi[64][40]`, `4×` local em `e8_substrate.cu`) |
+| `scar_dev_scale_reg8_2step` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (reescala pós-prefetch 2-passos `2^E` em 8 registradores, `2×` local em `e8_substrate.cu`) |
+| `SCAR_E8_PREPACK_RANGE_MAX` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (teto unificado de faixa dinâmica `2^22 = 4194304.0` para pré-empacotamento `fwd_prep` e `bwd_prep`, `rel_err <= 2^-14 < 1e-4`, `3×` em `e8_substrate.cu`) |
+| `scar_e8_any_ext_ptr` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (ponteiro alinhado `uint32_t*` `d_any_ext` dentro de `xa_scratch` quando `N >= 2`, `2×` em `e8_substrate.cu`) |
+| `scar_dev_e8_reduce4_max_min_nz` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (redutor escalar Lei-6-puro 4-vias `(max, min_nz, any_nz)`, `2×` em `e8_substrate.cu`) |
+| `scar_dev_e8_classify_row_2e_policy` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (classificador único `prepack` vs `ext` + escala `2^E` + `atomicOr(d_any_ext)`, `2×` em `e8_substrate.cu`) |
+| `scar_dev_load_prepack_octad_u4` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (load `2× LDG.128` de octade `(hi8, lo8)` em `x_rot_buf`, `3×` em `e8_substrate.cu`) |
+| `scar_dev_unpack_prepack_octad_elem_f32` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (unpack escalar de octade `(hi8, lo8)` em `scar_lowrank_proj_fwd_kernel`, `2×` local em `e8_substrate.cu`) |
+| `scar_dev_load_xrot_8_f32` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (load transparente `8× f32` ou unpack octad em tiles mistos `e8_fwd_ext`, `2×` local em `e8_substrate.cu`) |
+| `scar_dev_e8_fwd_write_epilogue_elem` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (epílogo único low-rank ternário + fast scar + unscale `2^E` de `e8_fwd_prepack` e `e8_fwd_ext`, `2×` em `e8_substrate.cu`) |
+| `scar_dev_dekker_pack_a64x32_fast_from_reg8` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (empacotador zero-shuffle `4× F2FP -> 2× STS.128` para `e8_bwd_dxrot_fast`, `2×` local em `e8_substrate.cu`) |
+| `scar_dev_ns_tile32_sym_bmat_from_sg` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (espelhamento simétrico `32x32` + `B = b*G + c*G^2` compartilhado por `ns_gram_bmat` e `ns_bmat_from_gram`, `2×` local em `e8_substrate.cu`) |
+| `scar_dev_ns_tile32_gram_range` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (acumulador de faixa `K` do Gram `32x32` compartilhado por `ns_gram_bmat` e `ns_gram_part`, `2×` local em `e8_substrate.cu`) |
+| `scar_dev_uvv_prepack_stage_k32` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (estágio K=32 swizzled + prefetch sobreposto compartilhado por Pass 1 e Pass 2 de `uvv_prepack_mat_t`, `2×` local em `e8_substrate.cu`) |
+| `scar_dev_uvv_prepack_write_elem` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (epílogo único `2^(ea+eb)` de `uvv_tile_grad_prepack` compartilhado entre `sm_70+` e `< sm_70`, `2×` local em `e8_substrate.cu`) |
+| `scar_cuda_launch_ns_tile32_steps` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (launcher único `Newton–Schulz` com Split-K automático `n_tiles < 64 && D >= 1024`, `2×` local em `e8_substrate.cu`) |
+| `scar_wy_fwd_choose_s_tile_rows` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (seletor adaptativo `s_tile_rows ∈ {64, 32, 16}` para `cuda_wy_fwd_scan`, `1×` local em `scache_uscar_rrr.cu`) |
+| `SCAR_WY_FWD_S_TILE_MID` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (tile intermediário `32u` do seletor adaptativo `WY` forward, `1×` local em `scache_uscar_rrr.cu`) |
+| `SCAR_WY_FWD_S_TILE_MAX` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (tile amplo `64u` do seletor adaptativo `WY` forward, `2×` local em `scache_uscar_rrr.cu`) |
+| `SCAR_WY_FWD_TARGET_CTAS` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (meta `216ULL` CTAs do seletor adaptativo `WY` forward, `2×` local em `scache_uscar_rrr.cu`) |
+| `scar_dev_wy_readout_row_warp` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (helper causal readout local de `scache_uscar_rrr.cu`, `1×` local) |
+| `scar_dev_wy_gamma_and_deriv_f32` | `native/src/cuda/scache_uscar_rrr.cu` | `native/include/scar_math_2e_core.inc` (derivada `dgam/dbet` local de `scache_uscar_rrr.cu`, `3×` local) |
+| `scar_dev_wy_row_chunk_reg64` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (helper register-resident `d_key <= 64` local de `scache_uscar_rrr.cu`, `2×` local) |
+| `scar_dev_rrr_qr_deflate_work128` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (helper `.shared`/`.global` estático local de `scache_uscar_rrr.cu`, `2×` local) |
+| `scar_dev_biorth_row_exp_2e_warp_f32` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (expoente `2^E` warp-paralelo 32-lanes coalescido compartilhado por `Biorth` e `Online RRR`, `3×` local em `scache_uscar_rrr.cu`) |
+| `scar_dev_biorth_factor_gram_2e_block256` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (Gram warp-paralelo + Cholesky `2^E` `256T`, `3×` local em `scache_uscar_rrr.cu`) |
+| `scar_dev_biorth_solve_2e_block256` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (TRSM `256T` largura dinâmica `min(256, 1024/m_bkt)` em `8 KiB` SMEM, `3×` local em `scache_uscar_rrr.cu`) |
+| `scar_biorth_refresh_duals_2e_block256` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (refresh de polos duais `2^E` `256T`, `4×` local em `scache_uscar_rrr.cu`) |
+| `scar_dev_biorth_bwd_bucket_step256` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (helper `<UseSmem>` `256T` warp-paralelo de pullback de bucket biortogonal, `3×` local em `scache_uscar_rrr.cu`) |
+| `scar_cuda_szr6_store_scalar` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (gravador escalar unificado por largura `{1,2,4,8}` + `scar_core_maybe_bswap*` em `SZR6 v2` unpack & patch CUDA, `5×` local) |
+| `cuda_popcnt_lookup` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (consulta O(1) de máscara POPCNT 64-bit delegando a `scar_core_popcnt_dir_slot_u64`, `3×` local em `scar_scientific_cuda.cu`) |
+| `ScarCudaBlk64Smem` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (arena SMEM de decodificação de bloco-64 `SC2DSCAR v2`, `3×` local em `scar_scientific_cuda.cu`) |
+| `ScarCudaQuant64Smem` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (arena SMEM de quantização cooperativa 64T `E8`/`D4`, `3×` local em `scar_scientific_cuda.cu`) |
+| `scar_cuda_sci2d_decode_one_block64` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (decodificador único de bloco-64 `SC2DSCAR v2` em `.shared` puro, `2×` local em `scar_scientific_cuda.cu`) |
+| `scar_cuda_sci2d_quant_eval_cand64` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (avaliador cooperativo 64T `E8`/`D4` + FP64 Dual-LS em `.shared` puro, `4×` local em `scar_scientific_cuda.cu`) |
+| `scar_cuda_sci2d_quant_write_zero_blk` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (emissor unificado de bloco-zero / Gate G0 no quantizador CUDA, `3×` local em `scar_scientific_cuda.cu`) |
+| `scar_cuda_sci2d_quant_commit_best` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (commit unificado de melhor candidato `(s_best_u, s_best_c)` em `.shared` puro, `4×` local em `scar_scientific_cuda.cu`) |
+| `SCAR_DEKKER_FP16_NORM_MIN_F64` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (piso normal FP16 `2^-14` de guarda intra-tile no Gram Dekker-WMMA, `2×` local em `scar_scientific_cuda.cu`) |
+| `scar_dev_dekker_is_hi_contrast_f32` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (predicado de contraste `> 2^14` para fallback FP64 em `scar_scientific_cuda.cu`, `1×` interno em `scar_dev_dekker_group_hi_contrast_f32`) |
+| `scar_dev_dekker_group_hi_contrast_f32` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (redutor warp templated `<N, GroupThreads>` de contraste `> 2^14` + norma `L2^2` FP64 em `scar_dev_gram_sym_tile32_k64_range`, `2×` local em `scar_scientific_cuda.cu`) |
+| `scar_dev_gram_sym_tile32_k64_range` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (motor de tile `32x32x64` por faixa `K` compartilhado por Gram single-pass e Split-K, `2×` local em `scar_scientific_cuda.cu`) |
+| `scar_dev_gram_sym_certify_and_store` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (certificador Cauchy–Schwarz `kMinCos=0.20` + contraste FP64 + espelhamento simétrico, `2×` local em `scar_scientific_cuda.cu`) |
+| `scar_cuda_atomic_max_pos_f64` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (`atomicCAS` monotonic FP64 `> 0` para Ruiz Pass-2 Zero-Sync em `scar_scientific_cuda.cu`, `2×` local) |
+| `cuda_sci2d_encode_r0_fast_hook` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (hook CUDA de encode `SC2DSCAR v2 r=0` delegando a `scar_cuda_sci2d_encode_core_async`, `1×` local) |
+| `cuda_sci2d_quantize_padded_2d_hook` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (hook CUDA de quantização Block-64 `r>0` sobre `scar_sci2d_{pack,unpack}_padded64_*`, `1×` local) |
+| `cuda_nd_gram_3d_hook` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (hook CUDA FP64 de Gram espectral 3D `SCARNDv1`, `1×` local) |
+| `cuda_nd_project_3d_hook` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (hook CUDA de projeção Tucker 3D `SCARNDv1`, `1×` local) |
+| `cuda_nd_encode_2d_hook` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (hook CUDA de encode 2D de eigenmaps 3D `SCARNDv1`, `1×` local) |
+| `cuda_nd_decode_2d_hook` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (hook CUDA de decode 2D de eigenmaps 3D `SCARNDv1`, `1×` local) |
+
+### Estado 3 — Dívida DRY Aberta
+- **0 itens.**

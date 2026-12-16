@@ -1131,8 +1131,29 @@ if ! awk '
   exit 1
 fi
 DRY_CATALOG="${SCRIPT_DIR:h}/references/dry_symbol_catalog.md"
-if [[ ! -f "${DRY_CATALOG}" ]]; then
-  echo "[FAIL] Missing DRY symbol catalog: ${DRY_CATALOG}" >&2
+DRY_CATALOG_DIR="${SCRIPT_DIR:h}/references/dry_catalog"
+if [[ ! -f "${DRY_CATALOG}" || -L "${DRY_CATALOG}" ]]; then
+  echo "[FAIL] Missing or symlink DRY symbol catalog index: ${DRY_CATALOG}" >&2
+  exit 1
+fi
+if [[ ! -d "${DRY_CATALOG_DIR}" || -L "${DRY_CATALOG_DIR}" ]]; then
+  echo "[FAIL] Missing or symlink DRY catalog shard directory: ${DRY_CATALOG_DIR}" >&2
+  exit 1
+fi
+DRY_CATALOG_SHARDS=( "${DRY_CATALOG_DIR}"/*.md(N.) )
+if [[ "${#DRY_CATALOG_SHARDS[@]}" -eq 0 ]]; then
+  echo "[FAIL] No DRY catalog shards found in ${DRY_CATALOG_DIR}" >&2
+  exit 1
+fi
+# Reject symlinks inside dry_catalog/ and stray symbol rows inside the master index.
+for shard_any in "${DRY_CATALOG_DIR}"/*(N); do
+  if [[ -L "${shard_any}" || "${shard_any}" != *.md || ! -f "${shard_any}" ]]; then
+    echo "[FAIL] Invalid or symlink entry in DRY catalog directory: ${shard_any}" >&2
+    exit 1
+  fi
+done
+if grep -Eq '^### Estado [123]' "${DRY_CATALOG}"; then
+  echo "[FAIL] Master DRY index ${DRY_CATALOG} must not contain inline symbol tables (use dry_catalog/*.md shards)" >&2
   exit 1
 fi
 DRY_CHECKED=0
@@ -1140,8 +1161,15 @@ DRY_S1_CHECKED=0
 DRY_S2_CHECKED=0
 DRY_MISSING=0
 typeset -A DRY_SEEN
+typeset -A DRY_SEEN_SHARD
+typeset -A DRY_SHARD_S1
+typeset -A DRY_SHARD_S2
+typeset -A DRY_FILE_SHARD_S1
+typeset -A DRY_FILE_SHARD_S2
+typeset -A DRY_FILE_SEEN
 REAL_NATIVE_DIR="$(cd -P "${REPO_ROOT}/native" && pwd -P)"
 DRY_ROWS="$(awk '
+  FNR == 1 { state = 0; shard = FILENAME; sub(/^.*\//, "", shard) }
   /^### Estado 1/ { state=1; next }
   /^### Estado 2/ { state=2; next }
   /^### Estado 3/ || /^## / { state=0; next }
@@ -1152,18 +1180,18 @@ DRY_ROWS="$(awk '
         $0 == "| :--- | :--- | :--- |") next
     if ($0 ~ /^\| `[A-Za-z_][A-Za-z0-9_]*` \| `native\/[^`| \t]+` \|/ &&
         $0 !~ /`native\/(\/|[^`]*(\.\.|\/\/))/) {
-      print state "|" $0
+      print state "|" shard "|" $0
     } else {
       raw = $0
       sub(/^[ \t]*\|/, "", raw)
-      print "BADROW|" NR "|" raw
+      print "BADROW|" shard ":" NR "|" raw
     }
   }
-' "${DRY_CATALOG}")"
-while IFS='|' read -r tag col1 rest; do
+' "${DRY_CATALOG_SHARDS[@]}")"
+while IFS='|' read -r tag shard_name col1 rest; do
   [[ -n "${tag}" ]] || continue
   if [[ "${tag}" == "BADROW" ]]; then
-    echo "[FAIL] DRY catalog malformed row at line ${col1}: |${rest}" >&2
+    echo "[FAIL] DRY catalog malformed row at ${shard_name}: |${col1}|${rest}" >&2
     DRY_MISSING=$((DRY_MISSING + 1))
     continue
   fi
@@ -1171,26 +1199,27 @@ while IFS='|' read -r tag col1 rest; do
   sym="${sym_col//[\` ]/}"
   rel="${file_col//[\` ]/}"
   if [[ ! "${sym}" =~ '^[A-Za-z_][A-Za-z0-9_]*$' || "${rel}" != native/* || "${rel}" == *".."* || "${rel}" == *"//"* ]]; then
-    echo "[FAIL] DRY catalog invalid entry: sym='${sym}' rel='${rel}'" >&2
+    echo "[FAIL] DRY catalog invalid entry in ${shard_name}: sym='${sym}' rel='${rel}'" >&2
     DRY_MISSING=$((DRY_MISSING + 1))
     continue
   fi
   if [[ -n "${DRY_SEEN[$sym]:-}" ]]; then
-    echo "[FAIL] DRY catalog duplicate symbol: '${sym}' (first seen in Estado ${DRY_SEEN[$sym]}, duplicated in Estado ${tag})!" >&2
+    echo "[FAIL] DRY catalog duplicate symbol: '${sym}' (first seen in ${DRY_SEEN_SHARD[$sym]} Estado ${DRY_SEEN[$sym]}, duplicated in ${shard_name} Estado ${tag})!" >&2
     DRY_MISSING=$((DRY_MISSING + 1))
     continue
   fi
   DRY_SEEN[$sym]="${tag}"
+  DRY_SEEN_SHARD[$sym]="${shard_name}"
   target="${REPO_ROOT}/${rel}"
   if [[ ! -f "${target}" || -L "${target}" ]]; then
-    echo "[FAIL] DRY catalog target file missing or symlink: ${rel} (for ${sym})" >&2
+    echo "[FAIL] DRY catalog target file missing or symlink: ${rel} (for ${sym} in ${shard_name})" >&2
     DRY_MISSING=$((DRY_MISSING + 1))
     continue
   fi
   real_dir="$(cd -P "${target:h}" 2>/dev/null && pwd -P)" || real_dir=""
   real_target="${real_dir}/${target:t}"
   if [[ -z "${real_dir}" || "${real_target}" != "${REAL_NATIVE_DIR}/"* ]]; then
-    echo "[FAIL] DRY catalog target escapes native/: ${rel} -> ${real_target} (for ${sym})" >&2
+    echo "[FAIL] DRY catalog target escapes native/: ${rel} -> ${real_target} (for ${sym} in ${shard_name})" >&2
     DRY_MISSING=$((DRY_MISSING + 1))
     continue
   fi
@@ -1329,18 +1358,143 @@ while IFS='|' read -r tag col1 rest; do
       exit(found ? 0 : 1)
     }
   ' "${real_target}"; then
-    echo "[FAIL] DRY catalog drift (Estado ${tag}): symbol '${sym}' not found in active code of '${rel}'!" >&2
+    echo "[FAIL] DRY catalog drift (${shard_name} Estado ${tag}): symbol '${sym}' not found in active code of '${rel}'!" >&2
     DRY_MISSING=$((DRY_MISSING + 1))
   fi
   DRY_CHECKED=$((DRY_CHECKED + 1))
+  DRY_FILE_SEEN[$rel]=1
   if [[ "${tag}" == "1" ]]; then
     DRY_S1_CHECKED=$((DRY_S1_CHECKED + 1))
+    DRY_SHARD_S1[$shard_name]=$(( ${DRY_SHARD_S1[$shard_name]:-0} + 1 ))
+    DRY_FILE_SHARD_S1["${rel}|${shard_name}"]=$(( ${DRY_FILE_SHARD_S1["${rel}|${shard_name}"]:-0} + 1 ))
   else
     DRY_S2_CHECKED=$((DRY_S2_CHECKED + 1))
+    DRY_SHARD_S2[$shard_name]=$(( ${DRY_SHARD_S2[$shard_name]:-0} + 1 ))
+    DRY_FILE_SHARD_S2["${rel}|${shard_name}"]=$(( ${DRY_FILE_SHARD_S2["${rel}|${shard_name}"]:-0} + 1 ))
   fi
 done <<< "${DRY_ROWS}"
 if [[ "${DRY_S1_CHECKED}" -lt 150 || "${DRY_S2_CHECKED}" -lt 20 || "${DRY_MISSING}" -ne 0 ]]; then
   echo "[FAIL] DRY catalog drift check failed (S1=${DRY_S1_CHECKED}, S2=${DRY_S2_CHECKED}, missing=${DRY_MISSING})!" >&2
+  exit 1
+fi
+# Verify master index tables (Table 1: category shards + counts; Table 2: reverse file index + counts) match shards 1:1.
+typeset -A DRY_IDX_SHARDS
+typeset -A DRY_IDX_FILES
+DRY_IDX_ERR=0
+DRY_IDX_HAS_TOT=0
+DRY_IDX_ROWS="$(awk '
+  /^## 1\./ { sec = 1; next }
+  /^## 2\./ { sec = 2; next }
+  /^## / { sec = 0; next }
+  sec == 1 && /^\| `[A-Za-z0-9]+` \| \[`dry_catalog\// {
+    print "T1|" $0
+    next
+  }
+  sec == 1 && /^\| \*\*Total\*\* \|/ {
+    print "T1TOT|" $0
+    next
+  }
+  sec == 2 && /^\| `native\// {
+    print "T2|" $0
+    next
+  }
+' "${DRY_CATALOG}")"
+while IFS='|' read -r kind _ c1 c2 c3 c4 c5 c6 _; do
+  [[ -n "${kind}" ]] || continue
+  if [[ "${kind}" == "T1" ]]; then
+    sname="${c2}"
+    sname="${sname#*dry_catalog/}"
+    sname="${sname%%\`*}"
+    idx_e1="${c3//[\` ]/}"
+    idx_e2="${c4//[\` ]/}"
+    idx_e3="${c5//[\` ]/}"
+    idx_tot="${c6//[\` ]/}"
+    if [[ -n "${DRY_IDX_SHARDS[$sname]:-}" ]]; then
+      echo "[FAIL] DRY index duplicate shard row: ${sname}" >&2
+      DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
+      continue
+    fi
+    DRY_IDX_SHARDS[$sname]=1
+    act_e1="${DRY_SHARD_S1[$sname]:-0}"
+    act_e2="${DRY_SHARD_S2[$sname]:-0}"
+    act_tot=$((act_e1 + act_e2))
+    if [[ "${idx_e1}" != "${act_e1}" || "${idx_e2}" != "${act_e2}" || "${idx_e3}" != "0" || "${idx_tot}" != "${act_tot}" ]]; then
+      echo "[FAIL] DRY index count mismatch for ${sname}: index=(${idx_e1}/${idx_e2}/${idx_e3}/${idx_tot}) vs actual=(${act_e1}/${act_e2}/0/${act_tot})" >&2
+      DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
+    fi
+  elif [[ "${kind}" == "T1TOT" ]]; then
+    DRY_IDX_HAS_TOT=$((DRY_IDX_HAS_TOT + 1))
+    tot_e1="${c3//[\`\* ]/}"
+    tot_e2="${c4//[\`\* ]/}"
+    tot_e3="${c5//[\`\* ]/}"
+    tot_all="${c6//[\`\* ]/}"
+    if [[ "${tot_e1}" != "${DRY_S1_CHECKED}" || "${tot_e2}" != "${DRY_S2_CHECKED}" || "${tot_e3}" != "0" || "${tot_all}" != "${DRY_CHECKED}" ]]; then
+      echo "[FAIL] DRY index Total row mismatch: index=(${tot_e1}/${tot_e2}/${tot_e3}/${tot_all}) vs actual=(${DRY_S1_CHECKED}/${DRY_S2_CHECKED}/0/${DRY_CHECKED})" >&2
+      DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
+    fi
+  elif [[ "${kind}" == "T2" ]]; then
+    fpath="${c1//[\` ]/}"
+    ftot_idx="${c3//[\` ]/}"
+    if [[ -n "${DRY_IDX_FILES[$fpath]:-}" ]]; then
+      echo "[FAIL] DRY reverse index duplicate file row: ${fpath}" >&2
+      DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
+      continue
+    fi
+    DRY_IDX_FILES[$fpath]=1
+    if [[ -z "${DRY_FILE_SEEN[$fpath]:-}" ]]; then
+      echo "[FAIL] DRY reverse index stale file not present in any shard: ${fpath}" >&2
+      DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
+      continue
+    fi
+    act_ftot=0
+    for sp in "${DRY_CATALOG_SHARDS[@]}"; do
+      sn="${sp:t}"
+      fe1="${DRY_FILE_SHARD_S1["${fpath}|${sn}"]:-0}"
+      fe2="${DRY_FILE_SHARD_S2["${fpath}|${sn}"]:-0}"
+      act_ftot=$((act_ftot + fe1 + fe2))
+      if (( fe1 + fe2 > 0 )); then
+        if [[ "${c2}" != *"./dry_catalog/${sn}) (\`${fe1}/${fe2}\`)"* ]]; then
+          echo "[FAIL] DRY reverse index shard entry mismatch for ${fpath} -> ${sn} (expected ${fe1}/${fe2})" >&2
+          DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
+        fi
+      else
+        if [[ "${c2}" == *"./dry_catalog/${sn})"* ]]; then
+          echo "[FAIL] DRY reverse index stale shard reference for ${fpath} -> ${sn} (0 symbols)" >&2
+          DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
+        fi
+      fi
+    done
+    if [[ "${ftot_idx}" != "${act_ftot}" ]]; then
+      echo "[FAIL] DRY reverse index count mismatch for ${fpath}: index=${ftot_idx} vs actual=${act_ftot}" >&2
+      DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
+    fi
+  fi
+done <<< "${DRY_IDX_ROWS}"
+if [[ "${DRY_IDX_HAS_TOT}" -ne 1 ]]; then
+  echo "[FAIL] DRY index missing or duplicate Total row (count=${DRY_IDX_HAS_TOT})" >&2
+  DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
+fi
+for sp in "${DRY_CATALOG_SHARDS[@]}"; do
+  sn="${sp:t}"
+  if [[ -z "${DRY_IDX_SHARDS[$sn]:-}" ]]; then
+    echo "[FAIL] Orphan DRY catalog shard not listed in ${DRY_CATALOG}: ${sn}" >&2
+    DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
+  fi
+done
+for sn in "${(@k)DRY_IDX_SHARDS}"; do
+  if [[ ! -f "${DRY_CATALOG_DIR}/${sn}" ]]; then
+    echo "[FAIL] DRY index references missing shard: ${sn}" >&2
+    DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
+  fi
+done
+for fpath in "${(@k)DRY_FILE_SEEN}"; do
+  if [[ -z "${DRY_IDX_FILES[$fpath]:-}" ]]; then
+    echo "[FAIL] DRY reverse index missing source file: ${fpath}" >&2
+    DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
+  fi
+done
+if [[ "${DRY_IDX_ERR}" -ne 0 ]]; then
+  echo "[FAIL] DRY master index verification failed (${DRY_IDX_ERR} errors)!" >&2
   exit 1
 fi
 DRY_SRC_FILES=( (include|src|tools|tests)/**/*.(c|h|inc|cu|cuh|mm|metal|cpp|hpp)(N.) )
@@ -1348,7 +1502,7 @@ if [[ "${#DRY_SRC_FILES[@]}" -eq 0 ]]; then
   echo "[FAIL] DRY catalog usage check found 0 native source files!" >&2
   exit 1
 fi
-if ! awk '
+if ! awk -v n_cat="${#DRY_CATALOG_SHARDS[@]}" '
   function is_ident_char(ch) { return (ch ~ /[A-Za-z0-9_]/) }
   function scan_clean(line, dry_run,    n, i, c, c2, out, in_str, in_chr, in_num, prev_c, nxt_c, p, delim, loc_blk, loc_raw, loc_end, nt, toks, k, t) {
     loc_blk = in_blk; loc_raw = in_raw; loc_end = raw_end
@@ -1411,7 +1565,17 @@ if ! awk '
     }
     return 0
   }
-  NR == FNR {
+  FNR == 1 {
+    file_idx++
+    if (file_idx <= n_cat) {
+      st = 0
+    } else {
+      if (length(logical) > 0) { scan_clean(logical, 0); logical = "" }
+      in_blk = 0; in_raw = 0; raw_end = ""; logical = ""
+      allow_raw = (FILENAME ~ /\.c$/) ? 0 : 1
+    }
+  }
+  file_idx <= n_cat {
     if ($0 ~ /^### Estado 1/) { st = 1; next }
     if ($0 ~ /^### Estado 2/ || $0 ~ /^### Estado 3/ || $0 ~ /^## /) { st = 0; next }
     if (st == 1 && $0 ~ /^\| `[A-Za-z_][A-Za-z0-9_]*` \|/) {
@@ -1422,11 +1586,6 @@ if ! awk '
       cnt[s] = 0
     }
     next
-  }
-  FNR == 1 {
-    if (length(logical) > 0) { scan_clean(logical, 0); logical = "" }
-    in_blk = 0; in_raw = 0; raw_end = ""; logical = ""
-    allow_raw = (FILENAME ~ /\.c$/) ? 0 : 1
   }
   {
     phys = $0
@@ -1463,10 +1622,10 @@ if ! awk '
     }
     exit(bad == 0 ? 0 : 1)
   }
-' "${DRY_CATALOG}" "${DRY_SRC_FILES[@]}"; then
+' "${DRY_CATALOG_SHARDS[@]}" "${DRY_SRC_FILES[@]}"; then
   exit 1
 fi
-echo "[OK] DRY Symbol Catalog verified (${DRY_S1_CHECKED} Estado 1 + ${DRY_S2_CHECKED} Estado 2 = ${DRY_CHECKED} symbols matched, 0 duplicates, 0 Estado-1 under-use, 0 drift)."
+echo "[OK] DRY Symbol Catalog verified (${#DRY_CATALOG_SHARDS[@]} shards, ${DRY_S1_CHECKED} Estado 1 + ${DRY_S2_CHECKED} Estado 2 = ${DRY_CHECKED} symbols matched, 0 duplicates, 0 index drift, 0 Estado-1 under-use, 0 code drift)."
 
 if [[ "${MODE}" == "--quick" ]]; then
   make clean all test_c99
