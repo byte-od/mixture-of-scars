@@ -62,6 +62,8 @@ __device__ double fmod(double, double) SCAR_STUB_NOEXCEPT;
 __device__ float ldexpf(float, int) SCAR_STUB_NOEXCEPT;
 __device__ float frexpf(float, int*) SCAR_STUB_NOEXCEPT;
 __device__ float copysignf(float, float) SCAR_STUB_NOEXCEPT;
+__device__ float rsqrtf(float) SCAR_STUB_NOEXCEPT;
+__device__ double rsqrt(double) SCAR_STUB_NOEXCEPT;
 }
 #if !defined(__GLIBCXX__) && (__cplusplus < 202302L)
 namespace std {
@@ -102,8 +104,6 @@ __device__ double __longlong_as_double(long long x);
 __device__ int __double2hiint(double x);
 __device__ int __double2loint(double x);
 __device__ double __hiloint2double(int hi, int lo);
-__host__ __device__ float rsqrtf(float x);
-__host__ __device__ double rsqrt(double x);
 __device__ float __frsqrt_rn(float x);
 __device__ float __fmaf_rn(float x, float y, float z);
 __device__ double __fma_rn(double x, double y, double z);
