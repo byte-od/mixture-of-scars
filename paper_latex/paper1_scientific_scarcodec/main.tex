@@ -1,0 +1,266 @@
+\pdfoutput=1
+% ==============================================================================
+% Paper 1: Sovereign Scientific ScarCodec, O(1) Physical SCache & Behrens-Scharf
+% Target: arXiv (cs.DC / astro-ph.IM) / SC / ACM TOMS / IEEE TPDS
+% ==============================================================================
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[utf8]{inputenc}
+\usepackage[T1]{fontenc}
+\usepackage{lmodern}
+\usepackage{microtype}
+\usepackage[margin=0.65in,columnsep=0.22in]{geometry}
+\usepackage{amsmath,amssymb,amsfonts,amsthm}
+\usepackage{mathtools}
+\usepackage{booktabs}
+\usepackage{graphicx}
+\usepackage{xcolor}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!60!black,citecolor=blue!60!black,urlcolor=blue!65!black]{hyperref}
+
+\newtheorem{proposition}{Proposition}
+\newtheorem{theorem}{Theorem}
+\newtheorem{remark}{Remark}
+
+\title{\textbf{Sovereign Zero-Dependency Scientific Compression, $\mathcal{O}(1)$ Associative Telemetry, and Oblique Subspace Conditioning Across 25 Public Physical Archives (2004--2026)}}
+
+\author{
+  \textbf{Julio Cesar Reis Filho}\\
+  Byte-OD Research\\
+  \texttt{\href{https://github.com/byte-od/mixture-of-scars}{github.com/byte-od/mixture-of-scars}}
+  \quad|\quad
+  \texttt{DOI: \href{https://doi.org/10.5281/zenodo.24172784}{10.5281/zenodo.24172784}}
+}
+
+\date{December 16, 2026 \quad (Commit \texttt{1582b68} --- Zero Third-Party Runtime Dependencies)}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Scientific archives from modern observatories and sensor networks combine extreme dynamic range, non-convex valid-pixel masks, IEEE-754 \texttt{NaN} borders, sparse impulsive peaks, and unbounded streaming requirements. Existing lossy scientific compressors trade off random access against global rate-distortion: entropy-coded predictors (\texttt{SZ3}, \texttt{SPERR}) achieve low full-chunk RMSE but lack $\mathcal{O}(1)$ sub-block seek, bleed across masked zero boundaries, or abort on raw \texttt{NaN}s (\texttt{SIGABRT} in \texttt{SPERR}), whereas fixed-rate block codecs (\texttt{ZFP}) erase \texttt{NaN} masks in lossy mode and suffer severe boundary bleed. We present a single, zero-third-party-dependency sovereign native stack in C11/SIMD, Apple Metal Zero-Copy, and NVIDIA CUDA Zero-Sync uniting: (1)~bilateral $2^E$-equilibrated lattice codecs (\texttt{SC2DSCAR v2/v3}, \texttt{SCARNDv1} 3D Tucker, \texttt{SZR6 v2} 14-dtype Zarr v3) built on Gosset $E_8$, 5-shell $D_4/F_4$ VQ4, FWHT-64, and 2D \texttt{POPCNT\_NANMASK}; (2)~$\mathcal{O}(1)$ memory-mapped random block gather (\texttt{ScarBlockViewV6}); (3)~strictly constant-memory ($\Delta\text{bytes}=0$) biorthogonal telemetry (\texttt{SCache} $\mathcal{O}(1)$) with modular \texttt{.uscar v2} cartridges; and (4)~a complementary interference-nulling oblique projector (\texttt{Behrens--Scharf} + fail-closed \texttt{Branch C}) for interferometric RFI and gravitational-wave strain conditioning. Evaluated across \textbf{25 SHA-256-verified public physical archives} (\textbf{82.85\,MB}: 16 Legacy v2 baseline archives, 2004--2016, plus 9 Modern Era v3 archives, 2021--2026, including NASA JWST MIRI 2D/3D, SRG/eROSITA DR1, NOAA OISST v2.1, EarthScope 2024 $M_w\,7.5$ Noto, and LIGO O4a/GWTC-3), our stack outperforms \texttt{ZFP 1.0.1} in RMSE in \texttt{VQ4} mode on \textbf{7/8} Legacy v2 ($1.10\times$--$2.74\times$) and \textbf{8/8} Modern v3 datasets ($1.40\times$--$4.27\times$; reaching $4.66\times$ lower RMSE and $157.2\times$ lower X-ray peak error on eROSITA $E_8$, $6.21\times$ lower \texttt{float64} LIGO O4a error, and $0.000000$ boundary bleed vs.\ $25$--$41\,^\circ\text{C}$), preserves \textbf{100\%} of raw 2D FITS \texttt{NaN}s (up to $1.59\text{M}$ \texttt{NaN}s) with $\mathcal{O}(1)$ access where \texttt{SPERR} crashes in 5/5 raw-\texttt{NaN} files, achieves \textbf{141.9\,GB/s} 2D kernel decode on H100 and \textbf{44.3\,GB/s} 3D kernel projection on L4, and ranks \textbf{1st overall} in 40\,Hz seismic STA/LTA profile fidelity ($0.99809$). We include an explicit \emph{Scope \& Limitations} section detailing where \texttt{SZ3}, \texttt{SPERR}, \texttt{ZFP}, and \texttt{C-Blosc2} remain superior.
+\end{abstract}
+
+% ==============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Modern physical instruments generate floating-point arrays with structural irregularities that violate the smoothness assumptions of classical transform and predictive codecs. NASA JWST MIRI integral-field cubes~\cite{argyriou2023mrs} carry $52.75\%$ out-of-FOV IEEE-754 \texttt{NaN} voxels; SRG/eROSITA eRASS1 DR1 X-ray sky maps~\cite{merloni2024erass1,zheng2024ovii} contain $1.59\times 10^6$ Eastern-hemisphere \texttt{NaN} pixels alongside $6.17\times 10^5$ dark-sky zeros and sharp astrophysical peaks; NOAA OISST v2.1 ocean climatologies~\cite{huang2021oisst21} embed sharp continental coastlines; LIGO O4a gravitational-wave strain~\cite{abac2024gw230529} lies near $10^{-19}$ beneath non-stationary narrowband lines; and continuous aerospace/biomedical telemetry streams require anomaly retention over unbounded horizons $T \to \infty$ with bounded RAM.
+
+State-of-the-art compressors occupy two distinct regimes:
+\begin{itemize}
+  \item \textbf{Entropy-coded full-chunk codecs} (\texttt{SZ3}~\cite{zhao2021sz3}, \texttt{SPERR}~\cite{li2023sperr}) achieve superior global RMSE and strict $L_\infty$ compression ratios on smooth finite arrays, but require full-chunk decompression for any sub-region query, exhibit nonzero boundary bleed across masked zero regions, and---in \texttt{SPERR 0.8.5}---abort with \texttt{SIGABRT} on uncleaned FITS archives containing IEEE-754 \texttt{NaN}s.
+  \item \textbf{Fixed-rate block codecs} (\texttt{ZFP}~\cite{lindstrom2014zfp}) provide fast random access and high CPU/GPU throughput, but erase $100\%$ of \texttt{NaN} bitmasks in lossy mode, leak up to $25$--$41\,^\circ\text{C}$ across ocean-land masks, and suffer $10^{14}\times$ cross-channel contamination on multi-decade heterogeneous tables.
+\end{itemize}
+
+This paper presents a unified, zero-third-party-dependency sovereign native library (\texttt{native/}, linking only standard OS/GPU system libraries and compiled under strict C11/C++20 \texttt{-Werror}) spanning C11 SIMD, Apple Metal Zero-Copy, and NVIDIA CUDA Zero-Sync (Figure~\ref{fig:arch_pareto}a). Our contributions are:
+\begin{enumerate}
+  \item \textbf{Unified Lattice-Shock Scientific Codecs} (\texttt{SC2DSCAR v2/v3}, \texttt{SCARNDv1} 3D Tucker~\cite{tucker1966}, \texttt{SZR6 v2} 14-dtype Zarr v3~\cite{zarrv3}): combining 1-sweep adaptive-axis bilateral $L_\infty$ equilibration~\cite{ruiz2001scaling} with exact IEEE-754 power-of-two exponent--mantissa factoring, FWHT-64 orthogonal mixing, Gosset $E_8$ / 5-shell $D_4/F_4$ VQ4 quantization~\cite{conway1999sphere}, sparse spike tables, strict \texttt{ZERO\_MASK}/\texttt{NEG\_ZERO\_MASK} (preserving $-0.0\text{f}$), and 2D \texttt{POPCNT\_NANMASK} ($100\%$ raw canonical \texttt{+qNaN} fidelity with zero spike budget wasted).
+  \item \textbf{$\mathcal{O}(1)$ Zero-Copy Gather and Full GPU Coverage}: memory-mapped random block gather (\texttt{ScarBlockViewV6}, $0.337$--$0.402\,\mu\text{s}$ CPU 1T, $0.206\,\mu\text{s}$/blk amortized over 4,096-block batches on Apple Metal for eROSITA DR1), 11 Zero-Sync NVIDIA CUDA APIs (up to $141.9\,\text{GB/s}$ 2D kernel decode on H100 and $44.3\,\text{GB/s}$ 3D kernel projection on L4), and 9 Apple Metal Zero-Copy APIs (including single-command-buffer 2D $r=0$ and 3D encode with $0$-ULP \texttt{uint64} unscaling up to $519.4\,\text{MB/s}$).
+  \item \textbf{Strictly $\mathcal{O}(1)$ Physical \texttt{SCache} + \texttt{.uscar v2} RRR}: constant-memory ($\Delta\text{bytes}=0$) biorthogonal associative telemetry with online Ridge-Rank-Reduced draining and $55$--$95\,\mu\text{s}$ RAM \texttt{mmap} \texttt{0x00} erasure with GF(2) \texttt{CRC32} integrity.
+  \item \textbf{Complementary Oblique Projector (\texttt{Behrens--Scharf} + \texttt{Branch C})}: signal-preserving oblique interference nulling~\cite{behrens1994signal} paired with a fail-closed blind-coexistence guard using $U_S^\perp$ projection and a Marchenko--Pastur spectral gate~\cite{marchenko1967} ($\le 1.00\times$ jammer gain under $100\times$ target contamination).
+  \item \textbf{Dual-Era Public Benchmark Corpus (25/25 SHA-256 Archives, 82.85\,MB)}: preserving all 16 Legacy v2 archives (2004--2016) untouched while introducing 9 Modern Era v3 archives (2021--2026) parsed by a hardened pure-C11 FITS 4.0 MEF parser~\cite{pence2010fits,fits40}, benchmarked head-to-head against \texttt{ZFP 1.0.1}, \texttt{SZ3 3.4.0}, \texttt{SPERR 0.8.5}, and \texttt{C-Blosc2 3.6.1}~\cite{blosc2} with equal-thread CPU comparisons and explicit limitations.
+\end{enumerate}
+
+% ==============================================================================
+\section{Mathematical Primitives and Architecture}
+\label{sec:math}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_architecture_pareto.pdf}
+  \caption{\textbf{(a)}~End-to-end zero-third-party-dependency sovereign scientific stack (\texttt{native/}) uniting pure-C11 format parsers, adaptive bilateral $2^E$ equilibration, exact bitmask isolation, lattice-shock codecs, $\mathcal{O}(1)$ \texttt{SCache} telemetry, complementary \texttt{Behrens--Scharf} / \texttt{Branch C} conditioning, and C11/Metal/CUDA backends. \textbf{(b)}~Modern Era v3 (2021--2026) error-reduction factors over \texttt{ZFP 1.0.1} ($\mathcal{O}(1)$ rival) on RMSE and Top-32 peak error (log scale; gray bars denote the two regimes where \texttt{ZFP} leads: JWST 2D $E_8$ RMSE and Noto 2024 \texttt{VQ4} Top-32).}
+  \label{fig:arch_pareto}
+\end{figure*}
+
+\subsection{Adaptive-Axis Bilateral $2^E$ Equilibration and Mask Isolation}
+Given a scientific matrix $X \in \mathbb{R}^{R \times C}$ whose rows or columns span up to 18 orders of magnitude, global normalization destroys weak channels. \texttt{SC2DSCAR v2/v3} applies a 1-sweep adaptive-axis bilateral $L_\infty$ equilibration inspired by Ruiz~\cite{ruiz2001scaling} (switching to column-first ordering when column dynamic spread exceeds $10^{35}$ and dominates row spread, with a $[0.25, 4.0]$ identity deadband on the secondary pass), computed in \texttt{FP64} (or exact \texttt{uint64} software emulation on FP32-only Apple Metal GPUs). Each positive scale factor is decomposed via exact IEEE-754 power-of-two exponent--mantissa factoring $a = m \cdot 2^{e}$ ($m \in [1, 2)$ quantized to \texttt{FP16}, $e \in [-300, 130]$, with identity $m=1, e=0$ for zero rows/columns) and applied via two-step subnormal-safe $2^{e_1} 2^{e_2}$ scaling:
+\begin{equation}
+  \tilde{X}_{ij} = \left(2^{-e^{(r)}_i} \bigl(m^{(r)}_i\bigr)^{-1}\right) X_{ij} \left(2^{-e^{(c)}_j} \bigl(m^{(c)}_j\bigr)^{-1}\right).
+\end{equation}
+Because power-of-two scaling leaves IEEE-754 mantissas exact outside overflow/underflow, channels at $10^{-12}$ and $10^{+6}$ are simultaneously brought to $\mathcal{O}(1)$ before low-rank scar extraction and Block-64 transform coding. (Error-free Dekker double-single arithmetic~\cite{dekker1971} is separately employed in Apple Metal and CUDA Gram/projector kernels.)
+
+\begin{proposition}[Exact 2D Zero and Canonical \texttt{+qNaN} Isolation]
+For 2D \texttt{SC2DSCAR v2/v3}, let $\mathcal{M}_0 = \{(i,j) : X_{ij} = \pm 0.0\}$ and let $\mathcal{M}_{\mathrm{qNaN}} = \{(i,j) : X_{ij} = \texttt{0x7FC00000}\}$ denote canonical quiet-\texttt{NaN} entries. By storing $\mathcal{M}_0$ (\texttt{ZERO\_MASK}), negative-zero sign bits (\texttt{NEG\_ZERO\_MASK}), and $\mathcal{M}_{\mathrm{qNaN}}$ (\texttt{POPCNT\_NANMASK}) as compact 64-bit bitmasks, excluding \texttt{NaN} positions from bilateral norms and spike selection, and restoring masks post-decoding, the reconstructed matrix $\hat{X}$ satisfies:
+\begin{equation}
+  \max_{(i,j)\in\mathcal{M}_0} |\hat{X}_{ij}| = 0.0, \qquad
+  \hat{X}_{ij} = \texttt{+qNaN}\ \ \forall (i,j)\in\mathcal{M}_{\mathrm{qNaN}},
+\end{equation}
+with zero spike slots consumed by canonical \texttt{+qNaN} pixels and $+0\,\text{B}$ overhead on finite arrays (non-canonical \texttt{NaN} payloads and $\pm\infty$ fall back to sparse CSR spikes in bounded/exact modes). In 3D \texttt{SCARNDv1}, the spatial \texttt{ZERO\_FIBER} bitmask guarantees $\max |\hat{X}| = 0.0$ across any spatially invariant zero mask (such as land/Antarctica coastlines across all time steps), whereas wavelength-varying 3D \texttt{NaN} footprints are left to external masks (native 3D voxel \texttt{POPCNT\_NANMASK} is future work).
+\end{proposition}
+
+\subsection{FWHT-64, Gosset $E_8$, and 5-Shell $D_4/F_4$ Block Coding}
+Each 64-element row strip $x \in \mathbb{R}^{64}$ undergoes a multiplication-free Fast Walsh--Hadamard Transform $\tilde{x} = \frac{1}{8} H_{64} D_s x$ with Rademacher sign diagonal $D_s = \operatorname{diag}(\pm 1)$ (where $\frac{1}{8}=2^{-3}$ is an exact exponent shift), spreading local energy isotropically onto 8-tuples or 4-tuples before nearest-lattice quantization~\cite{conway1999sphere}:
+\begin{itemize}
+  \item \textbf{Gosset $E_8$ ($1.000$\,bpw code payload):} Conway--Sloane $\mathcal{O}(8)$ decoding onto the $240$-root minimal shell $H_8$ plus exact vacuum symbol \texttt{0x00} (1 byte per 8 floats, plus $0.50$\,bpp per-64-block \texttt{FP32} scale and low-rank/spike headers).
+  \item \textbf{$D_4$ VQ4 ($2.0$\,bpw code payload):} 8-bit indexing into a 256-entry 5-shell $D_4/F_4$ 24-cell codebook plus exact \texttt{0x00} vacuum (with optional dataset-adapted codebook \texttt{ADAPTIVE\_D4}).
+  \item \textbf{Strict $L_\infty$ \& Anti-Bloat Fallback:} Residual outliers exceeding $\tau$ are stored in a sorted sparse CSR spike table; whenever encoded length exceeds raw size, universal \texttt{RAW\_BYPASS} guarantees ratio $\ge 1.00\times$ minus fixed header.
+\end{itemize}
+For 3D/N-D tensors (\texttt{SCARNDv1}), mode-0 spectral compression projects $X \in \mathbb{R}^{D_0 \times D_1 \times D_2}$ onto an orthonormal spectral basis $U_{\mathrm{spec}} \in \mathbb{R}^{D_0 \times k_{\mathrm{spec}}}$ ($k_{\mathrm{spec}} \ll D_0$) while storing spatial factor maps in \texttt{SC2DSCAR v2}, enabling single-voxel spectral strip reads in $\mathcal{O}(k_{\mathrm{spec}})$ random 2D block fetches and $\mathcal{O}(D_0 k_{\mathrm{spec}})$ synthesis FLOPs (independent of spatial grid size $D_1 D_2$). \texttt{SZR6 v2} wraps all 14 Zarr v3 scientific dtypes~\cite{zarrv3} (\texttt{BOOL/F16/F32/F64/C64/C128/I8..I64/U8..U64}, LE/BE, strided in-place) using pure 64-bit integer IEEE-754 converters for $0$-ULP cross-backend consistency.
+
+\subsection{Strictly $\mathcal{O}(1)$ Physical \texttt{SCache} and \texttt{.uscar v2}}
+Streaming anomaly monitors either keep a finite FIFO ring (forgetting early faults once $T > L$) or maintain dense linear sketches such as Frequent Directions SVD~\cite{ghashami2016fd} (which can suffer singular-value collapse under correlated sensor plateaus). \texttt{ScarPhysicalSCacheO1} allocates a fixed memory arena ($\Delta\text{bytes} = 0\ \forall T \ge 1$) storing a Biorthogonal Dual Wheel of surprise-gated anomaly poles, coupled with online Ridge-Rank-Reduced (RRR) draining into memory-mapped \texttt{.uscar v2} cartridges supporting incremental GF(2) \texttt{CRC32} updates and surgical RAM \texttt{0x00} erasure in $55$--$95\,\mu\text{s}$.
+
+\subsection{Complementary Oblique Subspace Projector and Branch C}
+Given orthonormal target basis $U_S \in \mathbb{R}^{d \times r_s}$ and calibration-estimated interference basis $U_J \in \mathbb{R}^{d \times r_j}$ separated by principal angles $\theta_m \in (0, \pi/2]$, orthogonal projection $P_{\perp J} = I - U_J U_J^\top$ attenuates target \emph{power} $\|P_{\perp J} u_s\|_2^2$ (and $u_s^\top$-beamformed amplitude $u_s^\top P_{\perp J} u_s$) by $\sin^2\theta$ (vector norm by $\sin\theta$). Rather than collapsing the orthogonal complement $(U_S + U_J)^\perp$, our solver implements the complementary rank-$(d - r_j)$ interference-nulling Behrens--Scharf oblique projector~\cite{behrens1994signal}:
+\begin{equation}
+  P_{\mathrm{BS}} = I - E_{JS} = I - U_J \left(U_J^\top P_{\perp S} U_J + \lambda I\right)^{-1} U_J^\top P_{\perp S},
+\end{equation}
+where $P_{\perp S} = I - U_S U_S^\top$. Eigendecomposition of $M_0 = (P_{\perp S} U_{\mathrm{cand}})^\top (P_{\perp S} U_{\mathrm{cand}}) = V \operatorname{diag}(\sin^2\theta_m) V^\top$ prunes near-collinear modes with $\sin\theta_m < \sin\theta_{\min}$ ($0.25$) before adding ridge $\lambda > 0$, guaranteeing invertibility, $P_{\mathrm{BS}} U_S = U_S$ ($100\%$ target retention), $P_{\mathrm{BS}} U_J \to 0$ as $\lambda \to 0$, $P_{\mathrm{BS}} z = z\ \forall z \in (U_S + U_J)^\perp$ (essential for broadband LIGO whitening), and bounded thermal noise gain $\le 1/\sin^2\theta_{\min}$. When calibration data may be contaminated by the target signal, \textbf{Branch C} (fail-closed blind-coexistence mode) projects calibration frames onto $U_S^\perp$, applies a Marchenko--Pastur spectral ratio gate~\cite{marchenko1967} ($\tau_{\mathrm{MP}} = 4(1+\sqrt{q})^2 \lambda_{\mathrm{floor}}$), falls back to the identity ($1.00\times$ thermal noise) when no outlier exceeds the bulk, and restricts $U_J \subset U_S^\perp$, bounding jammer gain to $\le 1.00\times$ (preventing oblique blow-up rather than nulling in-band oblique jammers).
+
+% ==============================================================================
+\section{Experimental Setup and Corpus Provenance}
+\label{sec:setup}
+
+\textbf{Native Core vs.\ External Drivers.} All proprietary codecs, format parsers, DSP evaluators, and GPU kernels execute 100\% natively in \texttt{native/} (C11/C++20, Metal MSL, CUDA). External market baselines---\texttt{ZFP 1.0.1}~\cite{lindstrom2014zfp}, \texttt{SZ3 3.4.0}~\cite{zhao2021sz3}, \texttt{SPERR 0.8.5}~\cite{li2023sperr}, and \texttt{C-Blosc2 3.6.1}~\cite{blosc2} (\texttt{Zstd-5 + Bitshuffle})---are invoked via isolated drivers in \texttt{scratch/} (\texttt{imagecodecs 2026.11.11} and C \texttt{libzfp}/\texttt{cuZFP}) on bit-identical binary tensors exported by our C11 parsers.
+
+\textbf{Hardware and Verification.} CPU and Apple Metal measurements run on Apple M2 (4P+4E cores, unified memory, \texttt{-O3 -ffp-contract=off}). NVIDIA CUDA measurements run on H100-80GB HBM3 (\texttt{sm\_90}), A100-SXM4-40GB/80GB (\texttt{sm\_80}), and L4-24GB (\texttt{sm\_89}, CUDA 13.0). Per our target-division policy, no bit-for-bit FMA parity is forced across CPU, Metal, and CUDA; each backend is verified against ground truth and IEEE-754 bounds (\texttt{195k+} adversarial assertions under \texttt{ASan+UBSan+alignment+-Werror}, and \texttt{compute-sanitizer memcheck/racecheck} = 0 errors on all live-tested \texttt{M5.6}/\texttt{P4} CUDA kernels).
+
+\textbf{25 Public Physical Archives (82.85\,MB, 100\% FIPS 180-4 SHA-256).}
+\begin{itemize}
+  \item \textbf{Legacy / Outdated Baseline (v2, 16 archives, 26.23\,MB, 2004--2016):} NASA Spitzer IRAC~\cite{fazio2004spitzer}, CSO Bolocam~\cite{ginsburg2013bolocam}, ROSAT X-Ray~\cite{voges1999rosat}, FCRAO 3D CO cube~\cite{ridge2006fcrao}, NOAA OISST v2 3D~\cite{reynolds2002oisst} + \texttt{lsmask}, IRIS 2011 $M_w\,9.1$ Tohoku (20\,Hz)~\cite{iu1988gsn}, MIT-BIH 119 Holter ECG (444 PVCs)~\cite{moody2001mitbih}, LIGO O1 \texttt{GW150914} H1/L1~\cite{abbott2016gw150914}, PhysioNet 64-ch EEG~\cite{goldberger2000physionet,schalk2004bci}, and NASA Space Shuttle telemetry. Preserved byte-for-byte untouched in \texttt{manifest\_expanded\_v2\_sha256.json}.
+  \item \textbf{Modern Era (v3, 9 archives, 56.62\,MB, 2021--2026):} NASA JWST MIRI F1000W 2D~\cite{wright2023miri} (MEF \texttt{SCI}, \texttt{DATE-OBS 2026-04-29}, \texttt{CAL\_VER 3.0.0}, $295\times 294$, $1{,}469$ \texttt{NaN}s, $\text{MJy/sr}$), JWST MIRI MRS Ch4 3D IFU~\cite{argyriou2023mrs} (MEF \texttt{SCI}, commissioning \texttt{2022-04-13}, \texttt{CAL\_VER 1.11.4}, $544\times 35\times 33$, $331{,}469$ \texttt{NaN}s, $\text{MJy/sr}$), MPE SRG/eROSITA eRASS1 DR1 O\,\textsc{vii} Western Half-Sky~\cite{merloni2024erass1,zheng2024ovii} ($2024$, $2100\times 2100 = 38.3\times$ ROSAT grid, $1{,}594{,}756$ \texttt{NaN}s, $\text{cts/s/deg}^2$), NOAA OISST v2.1 1991--2020~\cite{huang2021oisst21} ($0.5^\circ$ \texttt{horizStride=2} subsample of native $0.25^\circ$, $12\times 360\times 720 = 4\times$ v2 points + pixel-aligned \texttt{lsmask}, $^\circ\text{C}$), EarthScope NGF 2024 $M_w\,7.5$ Noto (\texttt{IU.MAJO}~\cite{iu1988gsn}, 40\,Hz 3-axis, raw ADC counts), LIGO GWOSC~\cite{abbott2023gwosc} O4a \texttt{GW230529\_181500} L1~\cite{abac2024gw230529} (single-detector NS--mass-gap BH, 160--350\,Hz chirp band, post-merger $[20,28]\,\text{s}$ calibration), and GWTC-3 \texttt{GW200129\_065458} H1/L1~\cite{abbott2023gwtc3} (BBH, 110--225\,Hz, pre-merger $[0,8]\,\text{s}$ calibration). Verified in \texttt{manifest\_modern\_v3\_sha256.json}.
+\end{itemize}
+All FITS files (including JWST MEF) are parsed by our hardened pure-C11 FITS 4.0 parser~\cite{pence2010fits,fits40} verified against 16 FITS 4.0 MEF acceptance and rejection cases (\texttt{MEF-1..16}: 2 valid MEF acceptance tests plus 14 fail-closed corruption rejections covering truncated 2880\,B blocks, duplicate/misplaced \texttt{SIMPLE}/\texttt{XTENSION}, embedded \texttt{NUL}, contradictory \texttt{NAXIS}$_k$, \texttt{EXTEND=F}, \texttt{GROUPS=T}) alongside \texttt{BLANK}-on-float rejection and codec $-0.0\text{f}$ sign preservation.
+
+% ==============================================================================
+\section{Experimental Results}
+\label{sec:results}
+
+\subsection{Modern Era v3 (2021--2026): Head-to-Head SOTA}
+Table~\ref{tab:v3_iso} reports iso-ratio quality across all Modern Era v3 archives using bit-identical tensors exported by \texttt{bench\_native\_v3}. On LIGO archives, \texttt{Behrens--Scharf} conditioning is applied identically to all 4 codecs prior to compression.
+
+\begin{table*}[t]
+\centering
+\caption{Modern Era v3 (2021--2026) iso-ratio head-to-head comparison. Rows 1--7 report \texttt{RMSE / Top-32 Peak Error / Zero or Land Bleed}; rows 8--10 report post-\texttt{Behrens--Scharf} dimensionless strain \texttt{RMSE $\cdot$ Merger Cosine} (shared 1.0\,s window). Best random-access ($\mathcal{O}(1)$) values between \texttt{ScarCodec} and \texttt{ZFP 1.0.1} are in \textbf{bold}. \texttt{SZ3} and \texttt{SPERR} are full-chunk baselines (no $\mathcal{O}(1)$ seek).}
+\label{tab:v3_iso}
+\scriptsize
+\setlength{\tabcolsep}{3.8pt}
+\begin{tabular}{@{}lcllll@{}}
+\toprule
+\textbf{Modern Era v3 Archive (Shape, Units)} & \textbf{Ratio} & \textbf{\texttt{ScarCodec} ($\mathcal{O}(1)$)} & \textbf{\texttt{ZFP 1.0.1} ($\mathcal{O}(1)$)} & \textbf{\texttt{SZ3 3.4.0} (Full)} & \textbf{\texttt{SPERR 0.8.5} (Full)} \\
+\midrule
+JWST MIRI F1000W 2D ($295\times 294$, MJy/sr) & $8.50\times$ & \textbf{0.476} / \textbf{1.21} / \textbf{0.0} & 0.678 / 66.23 / 3.75 & 0.039 / 0.068 / 0.068 & 0.045 / 0.078 / 0.137 \\
+JWST MIRI F1000W 2D ($E_8$, MJy/sr) & $11.94\times$ & 3.231 / \textbf{12.54} / \textbf{0.0} & \textbf{1.265} / 144.86 / 6.25 & 0.087 / 0.150 / 0.151 & 0.096 / 0.156 / 0.246 \\
+JWST MIRI MRS 3D ($544\times 35\times 33$, MJy/sr) & $42.59\times^\S$ & \textbf{23.02}$^\dagger$ / \textbf{105.2} / \textbf{109.9}$^\dagger$ & 66.41$^\dagger$ / 1192.7 / 704 & 18.31$^\dagger$ / 34.6 / 35.5 & 10.84$^\dagger$ / 33.7 / 50.9 \\
+SRG/eROSITA DR1 2D ($2100^2$, $\text{cts/s/deg}^2$) & $9.89\times$ & \textbf{0.00748} / \textbf{0.283} / \textbf{0.0} & 0.03195 / 23.23 / 0.609 & 0.00066 / 0.0014 / 0.0015 & 0.00071 / 0.0024 / 0.0038 \\
+SRG/eROSITA DR1 ($E_8$, $\text{cts/s/deg}^2$) & $14.34\times$ & \textbf{0.01465} / \textbf{0.345} / \textbf{0.0} & 0.06826 / 54.23 / 2.25 & 0.00182 / 0.0040 / 0.0041 & 0.00211 / 0.0051 / 0.0149 \\
+NOAA OISST v2.1 3D ($12\times 360\times 720$, $^\circ\text{C}$) & $20.96\times$ & \textbf{0.349}$^\ddagger$ / \textbf{1.39} / \textbf{0.000} & 0.875$^\ddagger$ / 16.35 / \textcolor{red!70!black}{40.0} & 0.020$^\ddagger$ / 0.037 / 0.038 & 0.016$^\ddagger$ / 0.074 / 0.100 \\
+EarthScope Noto 2024 ($336\times 640$, counts) & $10.56\times$ & \textbf{286.8k} / 3.13M / \textbf{0.0} & 401.5k / \textbf{1.80M} / 28.7k & 6.6k / 14.3k / 7.4k & 3.3k / 8.0k / 5.2k \\
+LIGO O4a \texttt{GW230529} L1 (strain, post-BS) & $9.99\times$ & \textbf{6.58e-23} $\cdot$ \textbf{cos 0.700} & 1.19e-22 $\cdot$ cos 0.660 & 4.07e-23 $\cdot$ cos 0.741 & 4.26e-23 $\cdot$ cos 0.744 \\
+LIGO GWTC-3 \texttt{GW200129} H1 (strain, post-BS) & $9.99\times$ & \textbf{1.15e-22} $\cdot$ \textbf{cos 0.784} & 2.12e-22 $\cdot$ cos 0.730 & 7.06e-23 $\cdot$ cos 0.828 & 7.20e-23 $\cdot$ cos 0.831 \\
+LIGO GWTC-3 \texttt{GW200129} L1 (strain, post-BS) & $9.99\times$ & \textbf{9.46e-23} $\cdot$ \textbf{cos 0.853} & 1.67e-22 $\cdot$ cos 0.818 & 5.68e-23 $\cdot$ cos 0.886 & 5.93e-23 $\cdot$ cos 0.889 \\
+\bottomrule
+\end{tabular}
+\par\vspace{2pt}\noindent\parbox{\textwidth}{\raggedright\tiny $^\dagger$Valid-FOV finite RMSE over the $47.25\%$ non-\texttt{NaN} voxels; wavelength-varying IFU footprints prevent \texttt{ZERO\_FIBER} triggering on partial-FOV fibers, yielding $109.9$ bleed ($6.4\times$ below \texttt{ZFP}'s $704$). $^\ddagger$Ocean-only RMSE (land masked by \texttt{lsmask}). $^\S$\texttt{ZFP} achieved $38.02\times$ ($12\%$ more bits than $42.59\times$) yet still had $2.88\times$ worse RMSE. LIGO rows use a shared 1.0\,s window ($512$ spikes, $9.99\times$); in \texttt{scar-physics-bench bench-all}, tighter merger-centered $0.30\,\text{s}$/\,$0.25\,\text{s}$ windows ($256$ spikes, $10.40\times$) yield cosines $0.74209$ / $0.85068$ / $0.88913$.}
+\end{table*}
+
+Against \texttt{ZFP 1.0.1} (our direct $\mathcal{O}(1)$ random-access rival; Figure~\ref{fig:arch_pareto}b and Figure~\ref{fig:obs_maps}), \texttt{ScarCodec VQ4} wins RMSE on \textbf{8/8} Modern Era v3 datasets by \textbf{$1.40\times$--$4.27\times$}, reduces Top-32 peak error by \textbf{$82.1\times$} on SRG/eROSITA DR1 \texttt{VQ4} and \textbf{$54.6\times$} on the JWST \texttt{BD+60 1753} stellar PSF, and maintains \textbf{$0.000000\,^\circ\text{C}$} land/Antarctica bleed on NOAA OISST v2.1 (where \texttt{ZFP} injects $40.0\,^\circ\text{C}$ over Antarctica; Figure~\ref{fig:obs_maps}h--i). In $E_8$ mode, \texttt{ScarCodec} widens its lead on SRG/eROSITA DR1 to \textbf{$4.66\times$} lower RMSE and \textbf{$157.2\times$} lower Top-32 peak error (and wins $3/3$ LIGO $E_8$ cosines), while \texttt{ZFP 1.0.1} leads in RMSE on JWST 2D $E_8$ ($1.265$ vs.\ $3.231$, at the cost of $11.6\times$ worse peak error and $6.25$ border bleed). On Legacy v2, \texttt{ScarCodec VQ4} similarly beats \texttt{ZFP 1.0.1} in RMSE on \textbf{7/8} datasets ($1.10\times$--$2.74\times$) and Top-32 peaks on \textbf{6/8} datasets.
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_real_observatory_maps.pdf}
+  \caption{Pixel-level reconstructions directly from real Modern Era v3 archives (identical error color scales per row). Panels (a,d) overlay raw FITS \texttt{NaN}s in magenta; error maps (b--c, e--f) show iso-ratio finite reconstruction errors on identical zero-filled inputs (raw-\texttt{NaN} preservation rates in Table~\ref{tab:raw_nan}). \textbf{Top (a--c):} NASA JWST MIRI F1000W 2D ($295\times 294$, $1{,}469$ raw magenta \texttt{NaN}s); \texttt{ScarCodec VQ4} ($8.50\times$) preserves $100\%$ of \texttt{NaN}s with $1.21\,\text{MJy/sr}$ PSF peak error vs.\ $66.23\,\text{MJy/sr}$ ($55\times$ worse) and $0\%$ \texttt{NaN}s in \texttt{ZFP 1.0.1}. \textbf{Middle (d--f):} MPE SRG/eROSITA DR1 O\,\textsc{vii} ($2100\times 2100$, $1.59\text{M}$ Eastern-hemisphere \texttt{NaN}s); peak zoom highlights $82\times$ lower peak error and zero dark-sky bleed vs.\ \texttt{ZFP} (\texttt{SPERR 0.8.5} aborts with \texttt{SIGABRT} on both). \textbf{Bottom (g--i):} NOAA OISST v2.1 3D Month-1 slice ($12\times 360\times 720$); \texttt{SCARNDv1} ($20.96\times$) maintains $0.000000\,^\circ\text{C}$ continental/Antarctica bleed whereas \texttt{ZFP 1.0.1} ($20.90\times$) leaks up to $40.0\,^\circ\text{C}$ along coastlines and Antarctica.}
+  \label{fig:obs_maps}
+\end{figure*}
+
+\subsection{Raw FITS \texttt{NaN} Preservation (5 Archives Across v2+v3)}
+Table~\ref{tab:raw_nan} exposes a critical robustness gap on uncleaned observatory FITS files. \texttt{SPERR 0.8.5} aborts with \texttt{SIGABRT (-6)} on \textbf{5/5} raw-\texttt{NaN} FITS archives (Spitzer, Bolocam, JWST 2D, JWST 3D, eROSITA DR1), while lossy \texttt{ZFP 1.0.1} erases \textbf{100\%} of \texttt{NaN} masks. \texttt{ScarCodec} with \texttt{POPCNT\_NANMASK} is the only lossy $\mathcal{O}(1)$ random-access codec preserving \textbf{100\%} of canonical \texttt{NaN}s across all 4 raw 2D FITS files (from $3$ to $1.59\text{M}$ \texttt{NaN}s at $12.29\times$--$17.88\times$ with zero spikes spent on \texttt{NaN}s).
+
+\begin{table}[t]
+\centering
+\caption{Raw FITS \texttt{NaN} preservation across Modern Era v3 archives.}
+\label{tab:raw_nan}
+\scriptsize
+\setlength{\tabcolsep}{3.0pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Codec} & \textbf{JWST 2D} & \textbf{JWST 3D} & \textbf{eROSITA DR1} \\
+ & ($1{,}469$ \texttt{NaN}s) & ($331{,}469$ \texttt{NaN}s) & ($1{,}594{,}756$ \texttt{NaN}s) \\
+\midrule
+\texttt{SPERR 0.8.5} & \textcolor{red!70!black}{\texttt{SIGABRT (-6)}} & \textcolor{red!70!black}{\texttt{SIGABRT (-6)}} & \textcolor{red!70!black}{\texttt{SIGABRT (-6)}} \\
+\texttt{ZFP 1.0.1} lossy & 0\% ($10.55\times$) & 0\% ($9.51\times$) & 0\% ($10.67\times$) \\
+\texttt{ZFP} rev.\ / \texttt{Blosc2} & 100\% ($1.30$/$1.45\times$) & 100\% ($1.80$/$2.02\times$) & 100\% ($1.66$/$2.01\times$) \\
+\texttt{SZ3 3.4.0} (full) & 100\% ($24.37\times$) & 100\% ($9.37\times$) & 100\% ($95.58\times$) \\
+\textbf{\texttt{ScarCodec} ($\mathcal{O}(1)$)} & \textbf{100\% ($15.36\times$)} & 0\% native$^\ddagger$ ($31.9\times$) & \textbf{100\% ($12.29\times$)} \\
+\bottomrule
+\end{tabular}
+\par\vspace{2pt}\noindent\parbox{\columnwidth}{\raggedright\tiny $^\ddagger$\texttt{SCARNDv1} currently zero-fills 3D \texttt{NaN}s on load using an external FOV mask; native 3D voxel \texttt{POPCNT\_NANMASK} is future work.}
+\end{table}
+
+\subsection{Downstream Physical Tasks and Controlled Testbeds}
+Figure~\ref{fig:waveforms} illustrates real time-series recovery on 40\,Hz seismic P-wave detection and gravitational-wave merger chirps; Figure~\ref{fig:systems}c summarizes constant-memory \texttt{SCache} telemetry.
+\begin{itemize}
+  \item \textbf{Real Seismic STA/LTA (EarthScope Noto 2024 40\,Hz, 2\,s/20\,s = 80/800~\cite{allen1978stalta}, matched $\approx 8.55\times$ [$8.53\times$--$8.57\times$], identical C11 DSP):} \texttt{ScarCodec VQ4} achieves the \textbf{highest profile cosine overall} (\textbf{$0.99809$}, trigger $\Delta = -19$ samples $= -0.475\,\text{s}$), outperforming \texttt{SPERR 0.8.5} ($0.99730$, $\Delta=+5$), \texttt{SZ3 3.4.0} ($0.98938$, $\Delta=+26$), and \texttt{ZFP 1.0.1} ($0.90099$, catastrophic false trigger $\Delta = -967$ samples $= -24.2\,\text{s}$).
+  \item \textbf{Real \texttt{float64} $10^{-19}$ Strain (\texttt{LIGO O4a GW230529 L1}, $20.74\times$):} \texttt{SZR6 v2 F64} achieves $\text{rel\_rmse} = \mathbf{0.03095}$, beating \texttt{ZFP 1.0.1 F64} ($0.19233$) by \textbf{$6.21\times$} (\texttt{SZ3} $0.00555$, \texttt{SPERR} $0.00176$ full-chunk; \texttt{Blosc2} lossless $1.25\times$).
+  \item \textbf{Controlled Synthetic 18-Decade Heterogeneous Matrix ($[32\times 77]$, row~0 at $10^{-12}$ vs.\ rows~1--31 at $10^{+6}$, $3.67\times$, evaluated without external per-row pre-normalization):} \texttt{SC2DSCAR v3} preserves row~0 with \textbf{$1.53\%$} relative RMSE, whereas \texttt{SZ3} zeroes $100\%$ of row~0 and \texttt{SPERR}/\texttt{ZFP} contaminate it by $2.89\times 10^{11}\times$ and $6.39\times 10^{14}\times$.
+  \item \textbf{$\mathcal{O}(1)$ \texttt{SCache} Telemetry ($\Delta\text{bytes}=0$):} On \emph{real} PhysioNet 64-ch EEG (\texttt{S001R04}, $33$ anomalies), biorthogonal \texttt{SCache} reaches cosine \textbf{$0.9885$} vs.\ Frequent Directions SVD $0.9776$. On \emph{real} NASA Space Shuttle Class-5 ($809$ faults), \texttt{SCache} ($48$ episodic poles) recovers \textbf{$+0.5554$} where rank-4 FD collapses to $-0.3303$. On \emph{synthetic} micro-benchmarks, \texttt{SCache} retains \textbf{4/4} early faults over $50{,}000$ frames ($\cos = 1.0000$) vs.\ $0/4$ for FIFO Ring-512, and a $d=16$, 16-slot \texttt{.uscar v2} RAM \texttt{mmap} store achieves RRR drain recall $1.0000$ with logical \texttt{0x00} wipe + non-cryptographic GF(2) \texttt{CRC32} in $55$--$95\,\mu\text{s}$ (median $66\,\mu\text{s}$; physical NAND SSDs require crypto-shredding).
+  \item \textbf{Oblique RFI \& LIGO Conditioning:} On \emph{real} Legacy LIGO \texttt{GW150914} H1/L1, all four codecs fail on raw strain (merger cosine $-0.143$ to $+0.118$) and recover to $0.785$/$0.727$ with \texttt{Behrens--Scharf} conditioning. On \emph{controlled synthetic} 64-antenna arrays under $-60\,\text{dB}$ rank-1 oblique interference ($31.8^\circ$, known $u_s$), \texttt{Behrens--Scharf} retains \textbf{$100.0\%$} beamformed amplitude ($\cos=0.99999$) vs.\ $27.7\%$ ($\sin^2 31.8^\circ$) orthogonal $P_\perp$ and $0.0018$ Nita--Gary SK~\cite{nita2010sk}; under $100\times$ target contamination in blind calibration, \texttt{Branch C} caps jammer gain at $1.0000\times$ and thermal gain at $1.00\times$.
+\end{itemize}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig3_waveforms_stalta_ligo.pdf}
+  \caption{Real Modern Era v3 time-series physics evaluated with identical C11 DSP pipelines. \textbf{(a--b)}~EarthScope 2024 $M_w\,7.5$ Noto (\texttt{IU.MAJO}, 40\,Hz BHZ, STA/LTA $80/800$, matched $\approx 8.55\times$): \texttt{ScarCodec VQ4} ranks 1st overall in profile fidelity ($\cos=0.99809$, $\Delta=-19$ samples) while \texttt{ZFP 1.0.1} triggers prematurely by $-967$ samples ($-24.2\,\text{s}$). \textbf{(c)}~LIGO GWTC-3 \texttt{GW200129} L1 whitened merger chirp ($35$--$350$\,Hz, $0.25\,\text{s}$ merger-centered window, $256$ spikes, $10.40\times$, $\cos=0.889$) recovered after \texttt{Behrens--Scharf} conditioning. \textbf{(d)}~Cross-detector merger cosine across Modern v3 LIGO events (shared $1.0\,\text{s}$ window, $512$ spikes, $9.99\times$) alongside \texttt{GW230529} O4a \texttt{float64} $10^{-19}$ strain relative RMSE ($20.74\times$, where \texttt{SZR6 v2} beats \texttt{ZFP F64} by $6.21\times$).}
+  \label{fig:waveforms}
+\end{figure*}
+
+\subsection{Random Access Latency and Sovereign GPU Throughput}
+Table~\ref{tab:gpu_perf} and Figure~\ref{fig:systems}a--b report measured throughput on Apple M2 Metal Zero-Copy (\texttt{M5.6+P4+P5}) and NVIDIA CUDA Zero-Sync (\texttt{M5.6+P4}), alongside random-access seek latency and the strict-$L_\infty$ vs.\ boundary-bleed trade-off (Figure~\ref{fig:systems}d).
+
+\begin{table}[t]
+\centering
+\caption{Measured sovereign GPU throughput on synthetic benchmark grids (rows 1--10) and real FITS gather (row 11). NVIDIA CUDA numbers are device-resident \emph{kernel-only} (\texttt{cudaEvent}, excluding PCIe H2D/D2H); Apple Metal uses unified-memory \texttt{bytesNoCopy} in single command buffers (parenthetical Metal speedups vs.\ CPU 8T).}
+\label{tab:gpu_perf}
+\scriptsize
+\setlength{\tabcolsep}{2.5pt}
+\begin{tabular}{@{}lccc@{}}
+\toprule
+\textbf{Scientific Operation} & \textbf{CPU 1T/8T} & \textbf{Apple M2 Metal} & \textbf{NVIDIA CUDA} \\
+\midrule
+2D Decode $E_8$ $[1024\times 4096]$ & 0.68 / 3.15\,GB/s & 3.32\,GB/s & \textbf{141.90\,GB/s} (H100) \\
+2D Decode $D_4$ $[1024\times 4096]$ & 0.72 / 3.18\,GB/s & 3.04\,GB/s & \textbf{140.03\,GB/s} (H100) \\
+Oblique Proj $[64\times 65536]$ & 0.73 / 3.31\,GB/s & 3.16\,GB/s & \textbf{118.80\,GB/s} (H100) \\
+3D Decode $D_4$/$E_8$ $[32\times 128\times 512]^\dagger$ & 1.2--1.3 / 5.1\,GB/s & 4.03 / 3.82\,GB/s & \textbf{37.1 / 36.6\,GB/s} (L4) \\
+3D Tucker Project & --- & 8.59\,GB/s & \textbf{44.28\,GB/s} (L4) \\
+\texttt{SZR6 v2} 3D F64 $E_8$ & 0.70 / 0.86\,GB/s & \textbf{6.42\,GB/s} ($7.5\times$) & \textbf{43.97\,GB/s} (L4) \\
+2D Encode $r=0$ $E_8$ (\texttt{P5})$^\ddagger$ & 130 / 350\,MB/s & \textbf{519\,MB/s} ($1.48\times$) & Zero-Sync ready \\
+2D Encode $r=0$ $D_4$ (\texttt{P5})$^\ddagger$ & 42.3 / 159\,MB/s & \textbf{336\,MB/s} ($2.11\times$) & Zero-Sync ready \\
+3D Encode $E_8$ (\texttt{P5}) & 140 / 290\,MB/s & \textbf{290\,MB/s} (pk 315) & Zero-Sync ready \\
+3D Encode $D_4$ (\texttt{P5}) & 90.8 / 233\,MB/s & \textbf{286\,MB/s} ($1.23\times$) & Zero-Sync ready \\
+FITS $\mathcal{O}(1)$ Gather$^\S$ & 0.337\,$\mu$s (Spitz 1T) & \textbf{0.206\,$\mu$s} (eROS 4k) & Async ready \\
+\bottomrule
+\end{tabular}
+\par\vspace{2pt}\noindent\parbox{\columnwidth}{\raggedright\tiny $^\dagger$Exact CPU 3D Decode: $1.30$/$5.12$\,GB/s ($D_4$), $1.22$/$5.06$\,GB/s ($E_8$); CUDA L4: $37.08$/$36.56$\,GB/s on smooth $k_{\mathrm{spec}}=4$ ($81\times$/$119\times$) vs.\ coastal/spike cubes ($44\times$/$66\times$) in CPU/Metal. $^\ddagger$Rank-$0$ single-buffer encode ($r=8$ Metal encode is $62.4$/$55.8$\,MB/s). $^\S$Metal gather is amortized over a 4,096-block batch ($1.24$\,GB/s on eROSITA DR1); a single isolated Metal block costs $\sim 215$--$225\,\mu\text{s}$.}
+\end{table}
+
+On single-threaded CPU random access ($20{,}000$ random $1\times 64$ strips), \texttt{ScarBlockViewV6} \texttt{mmap} achieves \textbf{$0.337$--$0.402\,\mu\text{s}$}, which is \textbf{$3.0\times$--$3.6\times$} faster than C \texttt{libzfp 1.0.1} (1T) on $1\times 64$ strips and \textbf{$7{,}201\times$--$33{,}269\times$} faster than full-chunk \texttt{SZ3}/\texttt{SPERR} (Python \texttt{imagecodecs}, 1T). Single-voxel 3D spectral strips decode in \textbf{$1.84\,\mu\text{s}$} (NOAA v2.1, 12 months) and \textbf{$10.08\,\mu\text{s}$} (JWST MRS, 544 channels).
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig4_systems_gpu_scache_tradeoffs.pdf}
+  \caption{\textbf{(a)}~Sovereign hardware throughput scaling across CPU 1T/8T (M2), Apple M2 Metal Zero-Copy (\texttt{P4+P5}), and device-resident kernel-only NVIDIA CUDA (\texttt{H100}/\texttt{L4}). \textbf{(b)}~Random-access seek latency (log scale, Spitzer $E_8$-tier 1T and Modern v3 strips): \texttt{ScarCodec} \texttt{mmap} ($0.337\,\mu\text{s}$ $E_8$; $0.402\,\mu\text{s}$ \texttt{VQ4}) is $3.0\times$--$3.6\times$ faster than \texttt{libzfp} on $1\times 64$ strips and $7{,}201\times$--$33{,}269\times$ faster than full-chunk \texttt{SZ3} ($2.43\,\text{ms}$) / \texttt{SPERR} ($11.23\,\text{ms}$); $^*$\,isolated single Metal block costs $\sim 220\,\mu\text{s}$, whereas 4k-block Metal batching reaches $0.206\,\mu\text{s}$/blk. \textbf{(c)}~Strictly $\mathcal{O}(1)$ \texttt{SCache} ($\Delta\text{bytes}=0$) vs.\ Frequent Directions SVD and FIFO Ring-512. \textbf{(d)}~Honest strict-$L_\infty$ trade-off frontier on Modern v3: \texttt{SZ3}/\texttt{SPERR} achieve higher full-chunk ratios while \texttt{ScarCodec} is the only codec maintaining exact zero bleed across all $4/4$ datasets (\texttt{ZFP} achieves zero bleed on Noto but leaks on JWST, eROSITA, and NOAA).}
+  \label{fig:systems}
+\end{figure*}
+
+% ==============================================================================
+\section{Scope, Limitations, and Honest Boundaries}
+\label{sec:limitations}
+
+To uphold strict reproducibility, we explicitly delimit where market baselines outperform our stack:
+\begin{enumerate}
+  \item \textbf{Global Full-Chunk RMSE and Strict $L_\infty$ Compression:} On smooth finite arrays where full-chunk decompression is acceptable and boundary bleed is tolerable, \texttt{SZ3 3.4.0} and \texttt{SPERR 0.8.5} achieve $1.23\times$--$145\times$ lower global RMSE and $4.7\times$--$45\times$ smaller strict-$L_\infty$ archives (e.g., JWST $\tau=5.0$: \texttt{SZ3} $412\times$, \texttt{SPERR} $342\times$ vs.\ \texttt{ScarCodec} $9.17\times$, though \texttt{SZ3}/\texttt{SPERR} bleed $4.98$/$4.54$ into zero borders vs.\ our $0.000000$).
+  \item \textbf{Equal-Thread Full-Array CPU Speed and Paired GPU Comparisons:} Under an identical GCD \texttt{dispatch\_apply} scheduler ($1$ vs.\ $1$ and $8$ vs.\ $8$ threads on Apple M2), \texttt{ZFP 1.0.1} wins full-array CPU decode in $16/16$ Legacy cases (2D: $1.01\times$--$2.0\times$; 3D: $5.1\times$--$6.1\times$) and CPU encode by $18\times$--$170\times$; \texttt{libzfp} also wins isolated $4\times 4$ square patches ($0.066$--$0.095\,\mu\text{s}$ vs.\ $4$ horizontal $1\times 64$ strips). On Legacy v2 archives, Apple M2 Metal full 2D decode trailed 8T CPU ($0.26\times$--$0.59\times$), and on paired A100-40GB tests \texttt{cuZFP} won $10/12$ 2D kernels and $12/12$ PCIe end-to-end decodes ($1.01\times$--$1.35\times$, $5.18$--$11.12$ vs.\ $4.95$--$8.64$\,GB/s) while \texttt{ScarCodec} won RMSE on $10/12$ cases.
+  \item \textbf{Continuous $0$-ULP Lossless and 3D Native \texttt{NaN}s:} Without an entropy stage, our $0$-ULP \texttt{SZR6 RAW\_CHUNK}/\texttt{RAW\_BYPASS} mode yields $\approx 1.00\times$ vs.\ \texttt{C-Blosc2} ($1.14\times$--$2.11\times$) and \texttt{ZFP Reversible} ($0.99\times$--$1.92\times$). Native 3D voxel-level \texttt{POPCNT\_NANMASK} for wavelength-varying IFU cubes remains future work.
+  \item \textbf{Dense Stationary Streams, Smooth PDEs, and Conditioning Baselines:} Frequent Directions SVD achieves higher cosine on stationary MIT-BIH 119 PVCs ($0.9951$ vs.\ $0.9766$, without timestamps or selective erasure); \texttt{SZ3}/\texttt{SPERR}/\texttt{rFFT} dominate smooth unmasked 2D Burgers PDEs ($0.00000$ vs.\ $0.02035$ RMSE); and LIGO conditioning was benchmarked against raw-strain compression rather than frequency-domain pre-whitening pipelines.
+\end{enumerate}
+
+% ==============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+Across 25 SHA-256-verified public physical archives spanning 2004--2026, our zero-third-party-dependency C11/Metal/CUDA stack establishes a reproducible Pareto frontier for modern scientific workflows requiring $\mathcal{O}(1)$ random access, exact zero-bleed masking, $100\%$ raw 2D \texttt{NaN} preservation, multi-decade dynamic range, constant-memory telemetry, and oblique interference conditioning. Future work comprises native 3D voxel \texttt{POPCNT\_NANMASK}, an optional lightweight entropy coder for $0$-ULP/$L_\infty$ archival tiers, and live GPU benchmarks of the \texttt{P5} CUDA encode kernels.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+\end{document}
