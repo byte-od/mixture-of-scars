@@ -13,7 +13,7 @@ on:
 
 jobs:
   macos-native-metal:
-    name: Sovereign Native Full Gate (macOS Apple Silicon + Metal Zero-Copy)
+    name: Sovereign Native Full Gate (macOS Apple Silicon + Metal AOT Build)
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
@@ -25,18 +25,19 @@ jobs:
         run: |
           zsh .agents/skills/scar-native-engineering/scripts/verify_native_gates.sh --full
 
-      - name: Out-of-Source CMake Smoke Build (macOS CMakeLists.txt Parity Check)
+      - name: Out-of-Source CMake Build & CTest Parity Check (macOS)
         shell: zsh -euo pipefail {0}
         run: |
           cmake -S native -B native/build_cmake -DCMAKE_BUILD_TYPE=Release
           cmake --build native/build_cmake -j
           ./native/build_cmake/scar-cli --help >/dev/null
+          ctest --test-dir native/build_cmake --output-on-failure
           rm -rf native/build_cmake
 
       - name: Verify Zero External Shared Library Dependencies (otool -L)
         shell: zsh -euo pipefail {0}
         run: |
-          for bin in native/build/libscar_codec.dylib native/build/libscar_metal_infer.dylib native/build/scar-cli native/build/scar_lean native/build/scar_lean_cpu native/build/scar_lean_metal native/build/scar-physics-bench native/build/scar_expand_isometric; do
+          for bin in native/build/libscar_codec.dylib native/build/libscar_metal_infer.dylib native/build/scar-cli native/build/scar_lean native/build/scar_lean_cpu native/build/scar_lean_metal native/build/scar-physics-bench native/build/scar-physics-bench_cpu native/build/scar-physics-bench_metal native/build/scar_expand_isometric; do
             [[ -f "${bin}" ]] || { echo "[FAIL] Missing expected binary: ${bin}" >&2; exit 1; }
             echo "=== otool -L ${bin} ==="
             out="$(otool -L "${bin}")"
@@ -65,12 +66,13 @@ jobs:
         run: |
           zsh .agents/skills/scar-native-engineering/scripts/verify_native_gates.sh --full
 
-      - name: Out-of-Source CMake Smoke Build (CMakeLists.txt Parity Check)
+      - name: Out-of-Source CMake Build & CTest Parity Check (Linux)
         run: |
           set -euo pipefail
           cmake -S native -B native/build_cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
           cmake --build native/build_cmake -j
           ./native/build_cmake/scar-cli --help >/dev/null
+          ctest --test-dir native/build_cmake --output-on-failure
           rm -rf native/build_cmake
 
       - name: Verify Zero External Shared Library Dependencies (ldd)

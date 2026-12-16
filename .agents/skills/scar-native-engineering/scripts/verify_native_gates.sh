@@ -10,12 +10,21 @@ REPO_ROOT="${SCRIPT_DIR:h:h:h:h}"
 [[ -d "${REPO_ROOT}/native" ]] || REPO_ROOT="$(pwd)"
 NATIVE_DIR="${REPO_ROOT}/native"
 CUDA_STUB="${SCRIPT_DIR:h}/resources/cuda_stub"
-MODE="${1:---full}"
+MODE="${1---full}"
+if [[ "$#" -gt 1 || ( "${MODE}" != "--full" && "${MODE}" != "--quick" ) ]]; then
+  echo "[FAIL] Usage: $0 [--full|--quick] (got: $*)" >&2
+  exit 2
+fi
 
 cd "${NATIVE_DIR}"
 
 echo "=== [Gate 1/5] Headers C11 & C++20 (-Wall -Wextra -Wconversion -Wshadow -Werror) ==="
-for h in include/*.h tests/scar_test_common.h; do
+HDR_FILES=( include/*.h(N.) )
+if [[ "${#HDR_FILES[@]}" -lt 9 ]]; then
+  echo "[FAIL] Gate 1 expected >= 9 headers in native/include/*.h (found ${#HDR_FILES[@]})!" >&2
+  exit 1
+fi
+for h in "${HDR_FILES[@]}" tests/scar_test_common.h; do
   clang -std=c11 -x c-header -Iinclude -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$h"
   clang++ -std=c++20 -x c++-header -Iinclude -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$h"
 done
@@ -24,17 +33,16 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     -Wall -Wextra -Wconversion -Wshadow -Werror -ffp-contract=off -fsyntax-only src/metal/scar_metal_loader.h
 fi
 
-echo "=== [Gate 2/5] CUDA sm_80 Syntax, Type & LLVM IR Law-6 Verification (All 8 .cu TUs) ==="
-CU_FILES=(
-  src/cuda/e8_substrate.cu
-  src/cuda/frontend_f2_scouts.cu
-  src/cuda/cayley_mos_grouped.cu
-  src/cuda/scache_uscar_rrr.cu
-  src/cuda/uvv_titan_engine.cu
-  src/cuda/scar_scientific_cuda.cu
-  src/cuda/scar_train_main.cu
-  tests/test_titan_cuda.cu
-)
+if [[ ! -f tests/test_titan_cuda.cu || -L tests/test_titan_cuda.cu ]]; then
+  echo "[FAIL] Gate 2 missing required regular CUDA test file: tests/test_titan_cuda.cu!" >&2
+  exit 1
+fi
+CU_FILES=( src/cuda/*.cu(N.) tests/*.cu(N.) )
+if [[ "${#CU_FILES[@]}" -lt 8 ]]; then
+  echo "[FAIL] Gate 2 expected >= 8 CUDA .cu translation units (found ${#CU_FILES[@]})!" >&2
+  exit 1
+fi
+echo "=== [Gate 2/5] CUDA sm_80 Syntax, Type & LLVM IR Law-6 Verification (All ${#CU_FILES[@]} .cu TUs) ==="
 verify_cuda_law6_ir() {
   local cu_file="$1"
   clang++ -std=c++20 -x cuda --cuda-gpu-arch=sm_80 --cuda-device-only -O2 -S -emit-llvm \
@@ -999,36 +1007,34 @@ verify_cuda_law6_ir() {
 if command -v nvcc >/dev/null 2>&1; then
   make -j4 c99
   make -j8 cuda
-  if command -v clang++ >/dev/null 2>&1; then
-    for cu in "${CU_FILES[@]}"; do
-      verify_cuda_law6_ir "$cu"
-    done
+  if ! command -v clang++ >/dev/null 2>&1; then
+    echo "[FAIL] clang++ is required for compiler-exact CUDA Law-6 LLVM IR verification even when nvcc is present!" >&2
+    exit 1
   fi
-else
-  for cu in "${CU_FILES[@]}"; do
-    verify_cuda_law6_ir "$cu"
-    clang++ -std=c++20 -x cuda --cuda-gpu-arch=sm_80 --cuda-host-only -nocudainc -nocudalib -D__CUDACC__ \
-      -I"${CUDA_STUB}" -Iinclude -Isrc/cuda -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only "$cu"
-  done
 fi
-echo "[OK] CUDA sm_80 verified (8/8 TUs clean, 0 mixed .shared/non-.shared LLVM IR phi/select/calls)."
+for cu in "${CU_FILES[@]}"; do
+  verify_cuda_law6_ir "$cu"
+  clang++ -std=c++20 -x cuda --cuda-gpu-arch=sm_80 --cuda-host-only -nocudainc -nocudalib -D__CUDACC__ \
+    -I"${CUDA_STUB}" -Iinclude -Isrc/cuda -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only "$cu"
+done
+echo "[OK] CUDA sm_80 verified (${#CU_FILES[@]}/${#CU_FILES[@]} TUs clean, 0 mixed .shared/non-.shared LLVM IR phi/select/calls)."
 
 echo "=== [Gate 3/5] Static Sovereignty Audit (Zero-Autograd / Zero-Gaussian / Zero-Legacy) ==="
-if grep -rnE '(\.backward\(|torch::|torch\.|autograd::|curand_normal|normal_distribution|\brandn\(|\berfc?f?\(|\bexpf?\(-)' include/ src/ tools/ tests/; then
-  echo "[FAIL] Forbidden autograd, Gaussian, or PyTorch token detected in native/!" >&2
+if grep -rnE '(\.backward\(|torch::|torch\.|autograd::|Python\.h|Py_Initialize|\bnumpy\b|curand_normal|normal_distribution|\brandn\s*\(|\berfc?[fl]?\s*\(|\bexp[fl]?\s*\(\s*-)' include/ src/ tools/ tests/; then
+  echo "[FAIL] Forbidden autograd, Gaussian, or PyTorch/Python token detected in native/!" >&2
   exit 1
 fi
-if grep -rnE '\b(ScarGhostArenaHeaderMirror|ScarGhostArenaHeader2|TestGhostArenaHdr|LocalGjHdr)\b' tests/; then
-  echo "[FAIL] Duplicate GhostArena mirror header struct detected in tests/ — use canonical ScarGhostArenaHeader!" >&2
+if grep -rnE '(^\s*(typedef\s+)?struct\s+(Scar[A-Za-z0-9_]*Header[A-Za-z0-9_]*|UScarHeader[A-Za-z0-9_]*|ScarTensorDesc[A-Za-z0-9_]*|ScarBusArenaLayout)\b|\}\s*[A-Za-z0-9_]*(Header[A-Za-z0-9_]*|Hdr[A-Za-z0-9_]*|TensorDesc[A-Za-z0-9_]*|ArenaLayout[A-Za-z0-9_]*)\s*;|\b[A-Za-z0-9_]*(HeaderMirror|ArenaHeader2|(Local|Test)[A-Za-z0-9_]*Hdr)\b)' tests/; then
+  echo "[FAIL] Duplicate container/arena mirror header struct detected in tests/ — use canonical headers from native/include/!" >&2
   exit 1
 fi
-if grep -rnE '(\bO_TRUNC\b|\bfopen\s*\([^,]+,\s*"[wa])' include/ src/ tools/; then
-  echo "[FAIL] Non-atomic O_TRUNC or write-mode fopen() detected in native/{include,src,tools}/ — use scar_write_buffer_atomic / scar_open_unique_tmp_fd!" >&2
+if grep -rnE '(\bO_TRUNC\b|\b(fopen|freopen)\s*\([^,]+,\s*"([wa]|r[^"]*\+))' include/ src/ tools/; then
+  echo "[FAIL] Non-atomic O_TRUNC or write-mode fopen()/freopen() detected in native/{include,src,tools}/ — use scar_write_buffer_atomic / scar_open_unique_tmp_fd!" >&2
   exit 1
 fi
-CUDA_LAW6_FILES=( src/cuda/*.(cu|cuh)(N.) )
-if [[ "${#CUDA_LAW6_FILES[@]}" -eq 0 ]]; then
-  echo "[FAIL] Law-6 check found 0 CUDA source files in native/src/cuda/!" >&2
+CUDA_LAW6_FILES=( src/cuda/*.(cu|cuh)(N.) tests/*.cu(N.) )
+if [[ "${#CUDA_LAW6_FILES[@]}" -lt 8 ]]; then
+  echo "[FAIL] Law-6 check expected >= 8 CUDA source files (found ${#CUDA_LAW6_FILES[@]})!" >&2
   exit 1
 fi
 if ! awk '
@@ -1159,6 +1165,7 @@ fi
 DRY_CHECKED=0
 DRY_S1_CHECKED=0
 DRY_S2_CHECKED=0
+DRY_S3_FOUND=0
 DRY_MISSING=0
 typeset -A DRY_SEEN
 typeset -A DRY_SEEN_SHARD
@@ -1167,13 +1174,18 @@ typeset -A DRY_SHARD_S2
 typeset -A DRY_FILE_SHARD_S1
 typeset -A DRY_FILE_SHARD_S2
 typeset -A DRY_FILE_SEEN
+typeset -A DRY_FILE_VALIDATED
 REAL_NATIVE_DIR="$(cd -P "${REPO_ROOT}/native" && pwd -P)"
 DRY_ROWS="$(awk '
-  FNR == 1 { state = 0; shard = FILENAME; sub(/^.*\//, "", shard) }
+  FNR == 1 {
+    if (NR > 1 && !seen_e3) print "MISSING_E3|" shard "|missing ### Estado 3 section"
+    state = 0; seen_e3 = 0; shard = FILENAME; sub(/^.*\//, "", shard)
+  }
   /^### Estado 1/ { state=1; next }
   /^### Estado 2/ { state=2; next }
-  /^### Estado 3/ || /^## / { state=0; next }
-  state > 0 && /^[ \t]*\|/ {
+  /^### Estado 3/ { state=3; seen_e3=1; next }
+  /^## / { if (state != 3) state=0; next }
+  (state == 1 || state == 2) && /^[ \t]*\|/ {
     if ($0 == "| Símbolo Canônico | Fonte Única | Alvos | Contrato / Papel |" ||
         $0 == "| Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |" ||
         $0 == "| :--- | :--- | :--- | :--- |" ||
@@ -1184,15 +1196,35 @@ DRY_ROWS="$(awk '
     } else {
       raw = $0
       sub(/^[ \t]*\|/, "", raw)
-      print "BADROW|" shard ":" NR "|" raw
+      print "BADROW|" shard ":" FNR "|" raw
     }
+    next
+  }
+  state == 3 {
+    line = $0
+    gsub(/^[ \t]+|[ \t]+$/, "", line)
+    if (line == "" || line == "- **0 itens.**") next
+    print "E3DEBT|" shard ":" FNR "|" line
+  }
+  END {
+    if (NR > 0 && !seen_e3) print "MISSING_E3|" shard "|missing ### Estado 3 section"
   }
 ' "${DRY_CATALOG_SHARDS[@]}")"
 while IFS='|' read -r tag shard_name col1 rest; do
   [[ -n "${tag}" ]] || continue
+  if [[ "${tag}" == "MISSING_E3" ]]; then
+    echo "[FAIL] DRY catalog shard missing required '### Estado 3' section: ${shard_name}" >&2
+    DRY_MISSING=$((DRY_MISSING + 1))
+    continue
+  fi
   if [[ "${tag}" == "BADROW" ]]; then
     echo "[FAIL] DRY catalog malformed row at ${shard_name}: |${col1}|${rest}" >&2
     DRY_MISSING=$((DRY_MISSING + 1))
+    continue
+  fi
+  if [[ "${tag}" == "E3DEBT" ]]; then
+    echo "[FAIL] DRY catalog open Estado 3 debt at ${shard_name}: ${col1}${rest}" >&2
+    DRY_S3_FOUND=$((DRY_S3_FOUND + 1))
     continue
   fi
   IFS='|' read -r sym_col file_col _ <<< "${rest}"
@@ -1210,156 +1242,21 @@ while IFS='|' read -r tag shard_name col1 rest; do
   fi
   DRY_SEEN[$sym]="${tag}"
   DRY_SEEN_SHARD[$sym]="${shard_name}"
-  target="${REPO_ROOT}/${rel}"
-  if [[ ! -f "${target}" || -L "${target}" ]]; then
-    echo "[FAIL] DRY catalog target file missing or symlink: ${rel} (for ${sym} in ${shard_name})" >&2
-    DRY_MISSING=$((DRY_MISSING + 1))
-    continue
-  fi
-  real_dir="$(cd -P "${target:h}" 2>/dev/null && pwd -P)" || real_dir=""
-  real_target="${real_dir}/${target:t}"
-  if [[ -z "${real_dir}" || "${real_target}" != "${REAL_NATIVE_DIR}/"* ]]; then
-    echo "[FAIL] DRY catalog target escapes native/: ${rel} -> ${real_target} (for ${sym} in ${shard_name})" >&2
-    DRY_MISSING=$((DRY_MISSING + 1))
-    continue
-  fi
-  local_allow_raw=1
-  if [[ "${rel}" == *.c ]]; then
-    local_allow_raw=0
-  fi
-  if ! awk -v sym="${sym}" -v allow_raw="${local_allow_raw}" '
-    function is_ident_char(ch) {
-      return (ch ~ /[A-Za-z0-9_]/)
-    }
-    function scan_line(line, dry_run,    n, i, c, c2, out, in_str, in_chr, in_num, prev_c, nxt_c, p, delim, loc_blk, loc_raw, loc_end) {
-      loc_blk = in_blk
-      loc_raw = in_raw
-      loc_end = raw_end
-      n = length(line)
-      if (!loc_blk && !loc_raw && line !~ /[\/"'\'']/) {
-        out = line
-      } else {
-        out = ""
-        i = 1
-        in_str = 0
-        in_chr = 0
-        in_num = 0
-        prev_c = ""
-        while (i <= n) {
-          c = substr(line, i, 1)
-          c2 = (i < n) ? substr(line, i, 2) : ""
-          if (loc_raw) {
-            if (substr(line, i, length(loc_end)) == loc_end) {
-              loc_raw = 0
-              i += length(loc_end)
-              out = out " "
-              prev_c = " "
-            } else {
-              i++
-            }
-          } else if (loc_blk) {
-            if (c2 == "*/") { loc_blk = 0; i += 2; out = out " "; prev_c = " " }
-            else { i++ }
-          } else if (in_str) {
-            if (c == "\\") { i += 2 }
-            else if (c == "\"") { in_str = 0; i++; out = out " "; prev_c = " " }
-            else { i++ }
-          } else if (in_chr) {
-            if (c == "\\") { i += 2 }
-            else if (c == "'\''") { in_chr = 0; i++; out = out " "; prev_c = " " }
-            else { i++ }
-          } else {
-            if (c2 == "//") { break }
-            else if (c2 == "/*") { loc_blk = 1; in_num = 0; i += 2; out = out " "; prev_c = " " }
-            else if (allow_raw && c2 == "R\"" && (!is_ident_char(prev_c) ||
-                     (prev_c ~ /[uUL]/ && (i <= 2 || !is_ident_char(substr(line, i - 2, 1)))) ||
-                     (i >= 3 && substr(line, i - 2, 2) == "u8" && (i <= 3 || !is_ident_char(substr(line, i - 3, 1)))))) {
-              p = index(substr(line, i + 2), "(")
-              if (p > 0 && p <= 17) {
-                delim = substr(line, i + 2, p - 1)
-                if (delim !~ /[ \t\r\n\v\f()\\]/) {
-                  loc_raw = 1
-                  in_num = 0
-                  loc_end = ")" delim "\""
-                  i += 2 + p
-                  out = out " "
-                  prev_c = " "
-                  continue
-                }
-              }
-              out = out c
-              prev_c = c
-              i++
-            } else if (c == "\"") { in_str = 1; in_num = 0; i++; out = out " "; prev_c = " " }
-            else if (c == "'\''") {
-              nxt_c = (i < n) ? substr(line, i + 1, 1) : ""
-              if (in_num && nxt_c ~ /[0-9A-Fa-f]/) {
-                out = out c
-                prev_c = c
-                i++
-              } else {
-                in_chr = 1; in_num = 0; i++; out = out " "; prev_c = " "
-              }
-            } else {
-              if (!in_num) {
-                if (c ~ /[0-9]/ && !is_ident_char(prev_c)) in_num = 1
-              } else {
-                if (c ~ /[0-9A-Za-z_.]/) { }
-                else if ((c == "+" || c == "-") && prev_c ~ /[eEpP]/) { }
-                else in_num = 0
-              }
-              out = out c
-              prev_c = c
-              i++
-            }
-          }
-        }
-      }
-      if (dry_run) return loc_raw
-      in_blk = loc_blk
-      in_raw = loc_raw
-      raw_end = loc_end
-      if (out ~ ("(^|[^A-Za-z0-9_])" sym "([^A-Za-z0-9_]|$)")) {
-        found = 1
-      }
-      return 0
-    }
-    BEGIN { in_blk = 0; in_raw = 0; raw_end = ""; logical = ""; found = 0 }
-    {
-      phys = $0
-      sub(/\r$/, "", phys)
-      if (in_raw) {
-        rpos = index(phys, raw_end)
-        if (rpos == 0) next
-        in_raw = 0
-        phys = " " substr(phys, rpos + length(raw_end))
-      }
-      plen = length(phys)
-      if (plen > 0 && substr(phys, plen, 1) == "\\") {
-        cand = logical phys
-        if (allow_raw && index(cand, "R\"") > 0 && scan_line(cand, 1)) {
-          logical = ""
-          scan_line(cand, 0)
-          if (found) exit 0
-          next
-        }
-        logical = logical substr(phys, 1, plen - 1)
-        next
-      }
-      full = logical phys
-      logical = ""
-      scan_line(full, 0)
-      if (found) exit 0
-    }
-    END {
-      if (!found && length(logical) > 0) {
-        scan_line(logical, 0)
-      }
-      exit(found ? 0 : 1)
-    }
-  ' "${real_target}"; then
-    echo "[FAIL] DRY catalog drift (${shard_name} Estado ${tag}): symbol '${sym}' not found in active code of '${rel}'!" >&2
-    DRY_MISSING=$((DRY_MISSING + 1))
+  if [[ -z "${DRY_FILE_VALIDATED[$rel]:-}" ]]; then
+    target="${REPO_ROOT}/${rel}"
+    if [[ ! -f "${target}" || -L "${target}" ]]; then
+      echo "[FAIL] DRY catalog target file missing or symlink: ${rel} (for ${sym} in ${shard_name})" >&2
+      DRY_MISSING=$((DRY_MISSING + 1))
+      continue
+    fi
+    real_dir="$(cd -P "${target:h}" 2>/dev/null && pwd -P)" || real_dir=""
+    real_target="${real_dir}/${target:t}"
+    if [[ -z "${real_dir}" || "${real_target}" != "${REAL_NATIVE_DIR}/"* ]]; then
+      echo "[FAIL] DRY catalog target escapes native/: ${rel} -> ${real_target} (for ${sym} in ${shard_name})" >&2
+      DRY_MISSING=$((DRY_MISSING + 1))
+      continue
+    fi
+    DRY_FILE_VALIDATED[$rel]=1
   fi
   DRY_CHECKED=$((DRY_CHECKED + 1))
   DRY_FILE_SEEN[$rel]=1
@@ -1373,38 +1270,56 @@ while IFS='|' read -r tag shard_name col1 rest; do
     DRY_FILE_SHARD_S2["${rel}|${shard_name}"]=$(( ${DRY_FILE_SHARD_S2["${rel}|${shard_name}"]:-0} + 1 ))
   fi
 done <<< "${DRY_ROWS}"
-if [[ "${DRY_S1_CHECKED}" -lt 150 || "${DRY_S2_CHECKED}" -lt 20 || "${DRY_MISSING}" -ne 0 ]]; then
-  echo "[FAIL] DRY catalog drift check failed (S1=${DRY_S1_CHECKED}, S2=${DRY_S2_CHECKED}, missing=${DRY_MISSING})!" >&2
+if [[ "${DRY_S1_CHECKED}" -lt 700 || "${DRY_S2_CHECKED}" -lt 150 || "${DRY_S3_FOUND}" -ne 0 || "${DRY_MISSING}" -ne 0 ]]; then
+  echo "[FAIL] DRY catalog structure check failed (S1=${DRY_S1_CHECKED}, S2=${DRY_S2_CHECKED}, E3_debt=${DRY_S3_FOUND}, errors=${DRY_MISSING})!" >&2
   exit 1
 fi
-# Verify master index tables (Table 1: category shards + counts; Table 2: reverse file index + counts) match shards 1:1.
+# Verify master index tables (Table 1: category shards + counts; Table 2: reverse file index + counts) and shard banners/size budget match shards 1:1.
 typeset -A DRY_IDX_SHARDS
 typeset -A DRY_IDX_FILES
+typeset -A DRY_VALID_SHARDS
+for sp in "${DRY_CATALOG_SHARDS[@]}"; do
+  DRY_VALID_SHARDS[${sp:t}]=1
+done
 DRY_IDX_ERR=0
 DRY_IDX_HAS_TOT=0
+if ! grep -Fq "## 1. Índice Rápido por Categoria (\`${#DRY_CATALOG_SHARDS[@]}\` Shards · \`${DRY_S1_CHECKED}\` E1 + \`${DRY_S2_CHECKED}\` E2 = \`${DRY_CHECKED}\` Símbolos · \`0\` E3)" "${DRY_CATALOG}"; then
+  echo "[FAIL] DRY master index Section 1 heading count mismatch (expected ${#DRY_CATALOG_SHARDS[@]} Shards · ${DRY_S1_CHECKED} E1 + ${DRY_S2_CHECKED} E2 = ${DRY_CHECKED} Símbolos · 0 E3)" >&2
+  DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
+fi
 DRY_IDX_ROWS="$(awk '
   /^## 1\./ { sec = 1; next }
   /^## 2\./ { sec = 2; next }
   /^## / { sec = 0; next }
-  sec == 1 && /^\| `[A-Za-z0-9]+` \| \[`dry_catalog\// {
-    print "T1|" $0
+  sec == 1 && /^[ \t]*\|/ {
+    if ($0 ~ /^\| Cat \|/ || $0 ~ /^\| :---/) next
+    if ($0 ~ /^\| `[A-Za-z0-9]+` \| \[`dry_catalog\//) { print "T1|" $0; next }
+    if ($0 ~ /^\| \*\*Total\*\* \|/) { print "T1TOT|" $0; next }
+    print "BADIDX|sec1:" FNR "|" $0
     next
   }
-  sec == 1 && /^\| \*\*Total\*\* \|/ {
-    print "T1TOT|" $0
-    next
-  }
-  sec == 2 && /^\| `native\// {
-    print "T2|" $0
+  sec == 2 && /^[ \t]*\|/ {
+    if ($0 ~ /^\| Arquivo-Fonte/ || $0 ~ /^\| :---/) next
+    if ($0 ~ /^\| `native\//) { print "T2|" $0; next }
+    print "BADIDX|sec2:" FNR "|" $0
     next
   }
 ' "${DRY_CATALOG}")"
 while IFS='|' read -r kind _ c1 c2 c3 c4 c5 c6 _; do
   [[ -n "${kind}" ]] || continue
-  if [[ "${kind}" == "T1" ]]; then
+  if [[ "${kind}" == "BADIDX" ]]; then
+    echo "[FAIL] DRY master index malformed table row: ${c1} ${c2}" >&2
+    DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
+    continue
+  elif [[ "${kind}" == "T1" ]]; then
     sname="${c2}"
     sname="${sname#*dry_catalog/}"
     sname="${sname%%\`*}"
+    if [[ -z "${sname}" || "${sname}" == *"/"* || "${sname}" != *.md || -z "${DRY_VALID_SHARDS[$sname]:-}" ]]; then
+      echo "[FAIL] DRY index invalid or unknown shard reference in Table 1: '${sname}'" >&2
+      DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
+      continue
+    fi
     idx_e1="${c3//[\` ]/}"
     idx_e2="${c4//[\` ]/}"
     idx_e3="${c5//[\` ]/}"
@@ -1428,8 +1343,8 @@ while IFS='|' read -r kind _ c1 c2 c3 c4 c5 c6 _; do
     tot_e2="${c4//[\`\* ]/}"
     tot_e3="${c5//[\`\* ]/}"
     tot_all="${c6//[\`\* ]/}"
-    if [[ "${tot_e1}" != "${DRY_S1_CHECKED}" || "${tot_e2}" != "${DRY_S2_CHECKED}" || "${tot_e3}" != "0" || "${tot_all}" != "${DRY_CHECKED}" ]]; then
-      echo "[FAIL] DRY index Total row mismatch: index=(${tot_e1}/${tot_e2}/${tot_e3}/${tot_all}) vs actual=(${DRY_S1_CHECKED}/${DRY_S2_CHECKED}/0/${DRY_CHECKED})" >&2
+    if [[ "${c2}" != *"\`${#DRY_CATALOG_SHARDS[@]}\` shards"* || "${tot_e1}" != "${DRY_S1_CHECKED}" || "${tot_e2}" != "${DRY_S2_CHECKED}" || "${tot_e3}" != "0" || "${tot_all}" != "${DRY_CHECKED}" ]]; then
+      echo "[FAIL] DRY index Total row mismatch: shards='${c2}' index=(${tot_e1}/${tot_e2}/${tot_e3}/${tot_all}) vs actual=(${#DRY_CATALOG_SHARDS[@]} shards, ${DRY_S1_CHECKED}/${DRY_S2_CHECKED}/0/${DRY_CHECKED})" >&2
       DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
     fi
   elif [[ "${kind}" == "T2" ]]; then
@@ -1446,6 +1361,16 @@ while IFS='|' read -r kind _ c1 c2 c3 c4 c5 c6 _; do
       DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
       continue
     fi
+    # Reject any bogus ./dry_catalog/<link>) reference inside c2 that is not an authorized shard
+    c2_rest="${c2}"
+    while [[ "${c2_rest}" == *"./dry_catalog/"* ]]; do
+      c2_rest="${c2_rest#*./dry_catalog/}"
+      lsn="${c2_rest%%\)*}"
+      if [[ -z "${lsn}" || "${lsn}" == *"/"* || -z "${DRY_VALID_SHARDS[$lsn]:-}" ]]; then
+        echo "[FAIL] DRY reverse index references invalid/unknown shard '${lsn}' for ${fpath}" >&2
+        DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
+      fi
+    done
     act_ftot=0
     for sp in "${DRY_CATALOG_SHARDS[@]}"; do
       sn="${sp:t}"
@@ -1474,16 +1399,32 @@ if [[ "${DRY_IDX_HAS_TOT}" -ne 1 ]]; then
   echo "[FAIL] DRY index missing or duplicate Total row (count=${DRY_IDX_HAS_TOT})" >&2
   DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
 fi
+if [[ "${#DRY_IDX_SHARDS[@]}" -ne "${#DRY_CATALOG_SHARDS[@]}" ]]; then
+  echo "[FAIL] DRY index Table 1 shard count mismatch (index=${#DRY_IDX_SHARDS[@]} vs actual=${#DRY_CATALOG_SHARDS[@]})" >&2
+  DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
+fi
 for sp in "${DRY_CATALOG_SHARDS[@]}"; do
   sn="${sp:t}"
   if [[ -z "${DRY_IDX_SHARDS[$sn]:-}" ]]; then
     echo "[FAIL] Orphan DRY catalog shard not listed in ${DRY_CATALOG}: ${sn}" >&2
     DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
   fi
+  sbytes="$(wc -c < "${sp}")"
+  if (( sbytes > 45056 )); then
+    echo "[FAIL] DRY catalog shard ${sn} exceeds 44 KiB single-read cap (${sbytes} B > 45056 B) — split shard!" >&2
+    DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
+  fi
+  act_e1="${DRY_SHARD_S1[$sn]:-0}"
+  act_e2="${DRY_SHARD_S2[$sn]:-0}"
+  act_tot=$((act_e1 + act_e2))
+  if ! grep -Fq "**\`${act_e1}\` Estado 1 + \`${act_e2}\` Estado 2 = \`${act_tot}\` símbolos (\`0\` Estado 3)**" "${sp}"; then
+    echo "[FAIL] DRY shard banner count mismatch in ${sn} (expected ${act_e1}/${act_e2}/${act_tot}/0; run sync_dry_catalog_index.sh)" >&2
+    DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
+  fi
 done
 for sn in "${(@k)DRY_IDX_SHARDS}"; do
-  if [[ ! -f "${DRY_CATALOG_DIR}/${sn}" ]]; then
-    echo "[FAIL] DRY index references missing shard: ${sn}" >&2
+  if [[ ! -f "${DRY_CATALOG_DIR}/${sn}" || -L "${DRY_CATALOG_DIR}/${sn}" ]]; then
+    echo "[FAIL] DRY index references missing or symlink shard: ${sn}" >&2
     DRY_IDX_ERR=$((DRY_IDX_ERR + 1))
   fi
 done
@@ -1502,9 +1443,11 @@ if [[ "${#DRY_SRC_FILES[@]}" -eq 0 ]]; then
   echo "[FAIL] DRY catalog usage check found 0 native source files!" >&2
   exit 1
 fi
+# Single-pass AWK verifier: checks BOTH per-file active-code existence (Estado 1+2 drift)
+# AND global >= 3 active non-comment occurrences (Estado 1 under-use) across all native/ sources.
 if ! awk -v n_cat="${#DRY_CATALOG_SHARDS[@]}" '
   function is_ident_char(ch) { return (ch ~ /[A-Za-z0-9_]/) }
-  function scan_clean(line, dry_run,    n, i, c, c2, out, in_str, in_chr, in_num, prev_c, nxt_c, p, delim, loc_blk, loc_raw, loc_end, nt, toks, k, t) {
+  function scan_clean(line, dry_run,    n, i, c, c2, out, in_str, in_chr, in_num, prev_c, nxt_c, p, delim, loc_blk, loc_raw, loc_end, nt, toks, k, t, is_pp_guard) {
     loc_blk = in_blk; loc_raw = in_raw; loc_end = raw_end
     n = length(line)
     if (!loc_blk && !loc_raw && line !~ /[\/"'\'']/) {
@@ -1557,11 +1500,12 @@ if ! awk -v n_cat="${#DRY_CATALOG_SHARDS[@]}" '
     }
     if (dry_run) return loc_raw
     in_blk = loc_blk; in_raw = loc_raw; raw_end = loc_end
-    if (out ~ /^[ \t]*#[ \t]*(ifndef|ifdef|undef)[ \t]+/) return 0
+    is_pp_guard = (out ~ /^[ \t]*#[ \t]*(ifndef|ifdef|undef)[ \t]+/) ? 1 : 0
     nt = split(out, toks, /[^A-Za-z0-9_]+/)
     for (k = 1; k <= nt; ++k) {
       t = toks[k]
-      if (t in s1) cnt[t]++
+      if (t in sym_rel && sym_rel[t] == cur_rel) found_in_rel[t] = 1
+      if (!is_pp_guard && (t in s1)) cnt[t]++
     }
     return 0
   }
@@ -1569,21 +1513,31 @@ if ! awk -v n_cat="${#DRY_CATALOG_SHARDS[@]}" '
     file_idx++
     if (file_idx <= n_cat) {
       st = 0
+      cur_shard = FILENAME
+      sub(/^.*\//, "", cur_shard)
     } else {
       if (length(logical) > 0) { scan_clean(logical, 0); logical = "" }
       in_blk = 0; in_raw = 0; raw_end = ""; logical = ""
+      cur_rel = "native/" FILENAME
       allow_raw = (FILENAME ~ /\.c$/) ? 0 : 1
     }
   }
   file_idx <= n_cat {
     if ($0 ~ /^### Estado 1/) { st = 1; next }
-    if ($0 ~ /^### Estado 2/ || $0 ~ /^### Estado 3/ || $0 ~ /^## /) { st = 0; next }
-    if (st == 1 && $0 ~ /^\| `[A-Za-z_][A-Za-z0-9_]*` \|/) {
-      s = $0
-      sub(/^\| `/, "", s)
-      sub(/`.*$/, "", s)
-      s1[s] = 1
-      cnt[s] = 0
+    if ($0 ~ /^### Estado 2/) { st = 2; next }
+    if ($0 ~ /^### Estado 3/ || $0 ~ /^## /) { st = 0; next }
+    if ((st == 1 || st == 2) && $0 ~ /^\| `[A-Za-z_][A-Za-z0-9_]*` \| `native\//) {
+      split($0, cols, "|")
+      s = cols[2]; gsub(/[` ]/, "", s)
+      r = cols[3]; gsub(/[` ]/, "", r)
+      sym_rel[s] = r
+      sym_st[s] = st
+      sym_sh[s] = cur_shard
+      found_in_rel[s] = 0
+      if (st == 1) {
+        s1[s] = 1
+        cnt[s] = 0
+      }
     }
     next
   }
@@ -1614,6 +1568,12 @@ if ! awk -v n_cat="${#DRY_CATALOG_SHARDS[@]}" '
   END {
     if (length(logical) > 0) scan_clean(logical, 0)
     bad = 0
+    for (s in sym_rel) {
+      if (!found_in_rel[s]) {
+        printf "[FAIL] DRY catalog drift (%s Estado %d): symbol '\''%s'\'' not found in active code of '\''%s'\''!\n", sym_sh[s], sym_st[s], s, sym_rel[s] > "/dev/stderr"
+        bad++
+      }
+    }
     for (s in s1) {
       if (cnt[s] < 3) {
         printf "[FAIL] DRY catalog Estado 1 misclassification: '\''%s'\'' has only %d active non-comment occurrences (< 2 uses beyond definition; move to Estado 2 or wire >= 2 uses)!\n", s, cnt[s] > "/dev/stderr"
@@ -1625,99 +1585,126 @@ if ! awk -v n_cat="${#DRY_CATALOG_SHARDS[@]}" '
 ' "${DRY_CATALOG_SHARDS[@]}" "${DRY_SRC_FILES[@]}"; then
   exit 1
 fi
-echo "[OK] DRY Symbol Catalog verified (${#DRY_CATALOG_SHARDS[@]} shards, ${DRY_S1_CHECKED} Estado 1 + ${DRY_S2_CHECKED} Estado 2 = ${DRY_CHECKED} symbols matched, 0 duplicates, 0 index drift, 0 Estado-1 under-use, 0 code drift)."
+echo "[OK] DRY Symbol Catalog verified (${#DRY_CATALOG_SHARDS[@]} shards, ${DRY_S1_CHECKED} Estado 1 + ${DRY_S2_CHECKED} Estado 2 = ${DRY_CHECKED} symbols matched, 0 E3 debt, 0 duplicates, 0 index drift, 0 Estado-1 under-use, 0 code drift)."
 
-if [[ "${MODE}" == "--quick" ]]; then
-  make clean all test_c99
-  find /tmp -maxdepth 1 -name 'scar_*' ! -name 'scar_mps_gpu.lock' -exec rm -rf {} + 2>/dev/null || true
-  echo "=== QUICK NATIVE GATES PASSED 100% ==="
-  exit 0
+run_gpu_cmd() {
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    /usr/bin/lockf -k /tmp/scar_mps_gpu.lock "$@"
+  else
+    "$@"
+  fi
+}
+
+assert_cli_clean_reject() {
+  local label="$1"
+  shift
+  local rc=0
+  "$@" 2>/dev/null || rc=$?
+  if (( rc <= 0 || rc >= 126 )); then
+    echo "[FAIL] ${label} returned ${rc} (expected clean rejection 1..125, not success/crash/127)!" >&2
+    exit 1
+  fi
+}
+
+if [[ "${MODE}" == "--full" ]]; then
+  echo "=== [Gate 4/5] ASan + UBSan + Alignment + -Werror Build & Suite Execution ==="
+  cleanup_san() { rm -rf "${NATIVE_DIR}/build_san"; }
+  trap cleanup_san EXIT
+  trap 'cleanup_san; exit 130' INT
+  trap 'cleanup_san; exit 143' TERM
+  rm -rf build_san
+  mkdir -p build_san
+  SAN_FLAGS=(-O1 -g -fPIC -fno-omit-frame-pointer -fsanitize=address,undefined,alignment -fno-sanitize-recover=all -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Werror -Iinclude)
+
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    SAN_SHARED_EXT="dylib"
+    SAN_CODEC_LINK=(-dynamiclib -Wl,-install_name,@rpath/libscar_codec.dylib)
+    SAN_RPATH=(-Wl,-rpath,@loader_path)
+    SAN_HOST_LIBS=(-lm)
+  else
+    SAN_SHARED_EXT="so"
+    SAN_CODEC_LINK=(-shared -Wl,-soname,libscar_codec.so)
+    SAN_RPATH=(-Wl,-rpath,'$ORIGIN')
+    SAN_HOST_LIBS=(-lm -lpthread)
+  fi
+
+  clang -std=c11 "${SAN_FLAGS[@]}" "${SAN_CODEC_LINK[@]}" \
+    src/c99/scar_codec_simd.c src/c99/scar_operator_core.c src/c99/scar_container.c src/c99/scar_zarr3_codec.c \
+    src/c99/scar_uscar_v2.c src/c99/scar_engine_cpu.c src/c99/scar_lean_cpu.c \
+    src/c99/scar_scientific_2d.c src/c99/scar_scientific_nd_zarr.c src/c99/scar_scientific_scache_proj.c \
+    src/physics/scar_deflate_sha256.c src/physics/scar_physics_io.c src/physics/scar_physics_dsp_synth.c \
+    src/corpus/scar_corpus_ppmi.c -o "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_HOST_LIBS[@]}"
+
+  if [[ "$(uname -s)" == "Darwin" ]] && xcrun -sdk macosx -f metal >/dev/null 2>&1; then
+    xcrun -sdk macosx metal -fno-fast-math -Iinclude -c src/metal/scar_infer_shaders.metal -o build_san/scar.air
+    xcrun -sdk macosx metallib build_san/scar.air -o build_san/scar.metallib
+  fi
+
+  if [[ "$(uname -s)" == "Darwin" ]]; then
+    clang++ -std=c++20 "${SAN_FLAGS[@]}" -fobjc-arc -dynamiclib -Wl,-install_name,@rpath/libscar_metal_infer.dylib \
+      src/metal/scar_metal_infer.mm src/metal/scar_scientific_metal.mm build_san/libscar_codec.dylib -Wl,-rpath,@loader_path \
+      -framework Metal -framework Foundation -o build_san/libscar_metal_infer.dylib
+    clang -std=c11 "${SAN_FLAGS[@]}" -DSCAR_HAS_METAL=1 src/cli/scar_lean_main.c \
+      build_san/libscar_metal_infer.dylib build_san/libscar_codec.dylib -Wl,-rpath,@loader_path \
+      -framework Metal -framework Foundation -o build_san/scar_lean_metal -lm
+    clang++ -std=c++20 "${SAN_FLAGS[@]}" -fobjc-arc tests/test_metal_phase1.mm \
+      build_san/libscar_metal_infer.dylib build_san/libscar_codec.dylib -Wl,-rpath,@loader_path \
+      -framework Metal -framework Foundation -o build_san/test_metal_phase1
+    clang -std=c11 "${SAN_FLAGS[@]}" -DSCAR_HAS_METAL=1 tests/test_scar_scientific_adversarial.c \
+      build_san/libscar_metal_infer.dylib build_san/libscar_codec.dylib -Wl,-rpath,@loader_path \
+      -framework Metal -framework Foundation -o build_san/test_scar_scientific_adversarial -lm
+    clang -std=c11 "${SAN_FLAGS[@]}" -DSCAR_HAS_METAL=1 tools/scar_physics_bench.c \
+      build_san/libscar_metal_infer.dylib build_san/libscar_codec.dylib -Wl,-rpath,@loader_path \
+      -framework Metal -framework Foundation -o build_san/scar-physics-bench -lm
+  else
+    clang -std=c11 "${SAN_FLAGS[@]}" tests/test_scar_scientific_adversarial.c \
+      "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/test_scar_scientific_adversarial "${SAN_HOST_LIBS[@]}"
+    clang -std=c11 "${SAN_FLAGS[@]}" tools/scar_physics_bench.c \
+      "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar-physics-bench "${SAN_HOST_LIBS[@]}"
+  fi
+
+  clang -std=c11 "${SAN_FLAGS[@]}" src/cli/scar_cli.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar-cli "${SAN_HOST_LIBS[@]}"
+  clang -std=c11 "${SAN_FLAGS[@]}" src/cli/scar_lean_main.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar_lean_cpu "${SAN_HOST_LIBS[@]}"
+  clang -std=c11 "${SAN_FLAGS[@]}" tools/scar_expand_isometric.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar_expand_isometric "${SAN_HOST_LIBS[@]}"
+  clang -std=c11 "${SAN_FLAGS[@]}" tests/test_c99_phase0.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/test_c99_phase0 "${SAN_HOST_LIBS[@]}"
+  clang -std=c11 "${SAN_FLAGS[@]}" tests/test_scar_lean_native.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/test_scar_lean_native "${SAN_HOST_LIBS[@]}"
+
+  # Force sanitizer crashes to abort / exit 134 (>= 126) so negative CLI tests never swallow ASan/UBSan exitcode=1 on Linux.
+  (
+    export ASAN_OPTIONS="${ASAN_OPTIONS:+${ASAN_OPTIONS}:}abort_on_error=1:exitcode=134"
+    export UBSAN_OPTIONS="${UBSAN_OPTIONS:+${UBSAN_OPTIONS}:}halt_on_error=1:abort_on_error=1:exitcode=134"
+    ./build_san/test_c99_phase0
+    ./build_san/test_scar_lean_native
+    if [[ "$(uname -s)" == "Darwin" ]]; then
+      run_gpu_cmd ./build_san/test_metal_phase1
+      run_gpu_cmd ./build_san/test_scar_scientific_adversarial
+      run_gpu_cmd ./build_san/scar_lean_metal bench --d-model 64 --batch 1 --seq-len 32 --steps 2
+    else
+      ./build_san/test_scar_scientific_adversarial
+      ./build_san/scar_lean_cpu bench --d-model 64 --batch 1 --seq-len 32 --steps 2
+    fi
+    run_gpu_cmd ./build_san/scar-physics-bench rfi-filter --n-ant 16 --jammer-amp 1000
+    run_gpu_cmd ./build_san/scar-physics-bench codec-bench --rows 64 --cols 128 --iters 1
+    ./build_san/scar-physics-bench gather-bench --rows 64 --cols 128 --iters 200
+    assert_cli_clean_reject "scar-physics-bench --bad-flag" ./build_san/scar-physics-bench gather-bench --bad-flag
+    assert_cli_clean_reject "scar-physics-bench --rows 0" ./build_san/scar-physics-bench gather-bench --rows 0
+    if [[ -f "../data/public_physical_benchmarks/spitzer_irac.fits" ]]; then
+      ./build_san/scar-physics-bench verify-sha256 --data-dir ../data/public_physical_benchmarks
+    elif [[ "${SCAR_REQUIRE_PHYSICS_CORPUS:-0}" == "1" ]]; then
+      echo "[FAIL] SCAR_REQUIRE_PHYSICS_CORPUS=1 but ../data/public_physical_benchmarks/spitzer_irac.fits is missing!" >&2
+      exit 1
+    fi
+  )
+  rm -rf build_san
 fi
 
-echo "=== [Gate 4/5] ASan + UBSan + Alignment + -Werror Build & Suite Execution ==="
-trap 'rm -rf "${NATIVE_DIR}/build_san"' EXIT
-rm -rf build_san
-mkdir -p build_san
-SAN_FLAGS=(-O1 -g -fPIC -fno-omit-frame-pointer -fsanitize=address,undefined,alignment -fno-sanitize-recover=all -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Werror -Iinclude)
-
-if [[ "$(uname -s)" == "Darwin" ]]; then
-  SAN_SHARED_EXT="dylib"
-  SAN_CODEC_LINK=(-dynamiclib -Wl,-install_name,@rpath/libscar_codec.dylib)
-  SAN_RPATH=(-Wl,-rpath,@loader_path)
-  SAN_HOST_LIBS=(-lm)
-else
-  SAN_SHARED_EXT="so"
-  SAN_CODEC_LINK=(-shared -Wl,-soname,libscar_codec.so)
-  SAN_RPATH=(-Wl,-rpath,'$ORIGIN')
-  SAN_HOST_LIBS=(-lm -lpthread)
-fi
-
-clang -std=c11 "${SAN_FLAGS[@]}" "${SAN_CODEC_LINK[@]}" \
-  src/c99/scar_codec_simd.c src/c99/scar_operator_core.c src/c99/scar_container.c src/c99/scar_zarr3_codec.c \
-  src/c99/scar_uscar_v2.c src/c99/scar_engine_cpu.c src/c99/scar_lean_cpu.c \
-  src/c99/scar_scientific_2d.c src/c99/scar_scientific_nd_zarr.c src/c99/scar_scientific_scache_proj.c \
-  src/physics/scar_deflate_sha256.c src/physics/scar_physics_io.c src/physics/scar_physics_dsp_synth.c \
-  src/corpus/scar_corpus_ppmi.c -o "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_HOST_LIBS[@]}"
-
-if [[ "$(uname -s)" == "Darwin" ]] && xcrun -sdk macosx -f metal >/dev/null 2>&1; then
-  xcrun -sdk macosx metal -fno-fast-math -Iinclude -c src/metal/scar_infer_shaders.metal -o build_san/scar.air
-  xcrun -sdk macosx metallib build_san/scar.air -o build_san/scar.metallib
-fi
-
-if [[ "$(uname -s)" == "Darwin" ]]; then
-  clang++ -std=c++20 "${SAN_FLAGS[@]}" -fobjc-arc -dynamiclib -Wl,-install_name,@rpath/libscar_metal_infer.dylib \
-    src/metal/scar_metal_infer.mm src/metal/scar_scientific_metal.mm build_san/libscar_codec.dylib -Wl,-rpath,@loader_path \
-    -framework Metal -framework Foundation -o build_san/libscar_metal_infer.dylib
-  clang -std=c11 "${SAN_FLAGS[@]}" -DSCAR_HAS_METAL=1 src/cli/scar_lean_main.c \
-    build_san/libscar_metal_infer.dylib build_san/libscar_codec.dylib -Wl,-rpath,@loader_path \
-    -framework Metal -framework Foundation -o build_san/scar_lean_metal -lm
-  clang++ -std=c++20 "${SAN_FLAGS[@]}" -fobjc-arc tests/test_metal_phase1.mm \
-    build_san/libscar_metal_infer.dylib build_san/libscar_codec.dylib -Wl,-rpath,@loader_path \
-    -framework Metal -framework Foundation -o build_san/test_metal_phase1
-  clang -std=c11 "${SAN_FLAGS[@]}" -DSCAR_HAS_METAL=1 tests/test_scar_scientific_adversarial.c \
-    build_san/libscar_metal_infer.dylib build_san/libscar_codec.dylib -Wl,-rpath,@loader_path \
-    -framework Metal -framework Foundation -o build_san/test_scar_scientific_adversarial -lm
-  clang -std=c11 "${SAN_FLAGS[@]}" -DSCAR_HAS_METAL=1 tools/scar_physics_bench.c \
-    build_san/libscar_metal_infer.dylib build_san/libscar_codec.dylib -Wl,-rpath,@loader_path \
-    -framework Metal -framework Foundation -o build_san/scar-physics-bench -lm
-else
-  clang -std=c11 "${SAN_FLAGS[@]}" tests/test_scar_scientific_adversarial.c \
-    "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/test_scar_scientific_adversarial "${SAN_HOST_LIBS[@]}"
-  clang -std=c11 "${SAN_FLAGS[@]}" tools/scar_physics_bench.c \
-    "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar-physics-bench "${SAN_HOST_LIBS[@]}"
-fi
-
-clang -std=c11 "${SAN_FLAGS[@]}" src/cli/scar_cli.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar-cli "${SAN_HOST_LIBS[@]}"
-clang -std=c11 "${SAN_FLAGS[@]}" src/cli/scar_lean_main.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar_lean_cpu "${SAN_HOST_LIBS[@]}"
-clang -std=c11 "${SAN_FLAGS[@]}" tools/scar_expand_isometric.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar_expand_isometric "${SAN_HOST_LIBS[@]}"
-clang -std=c11 "${SAN_FLAGS[@]}" tests/test_c99_phase0.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/test_c99_phase0 "${SAN_HOST_LIBS[@]}"
-clang -std=c11 "${SAN_FLAGS[@]}" tests/test_scar_lean_native.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/test_scar_lean_native "${SAN_HOST_LIBS[@]}"
-
-./build_san/test_c99_phase0
-./build_san/test_scar_lean_native
-if [[ "$(uname -s)" == "Darwin" ]]; then
-  /usr/bin/lockf -k /tmp/scar_mps_gpu.lock ./build_san/test_metal_phase1
-  /usr/bin/lockf -k /tmp/scar_mps_gpu.lock ./build_san/test_scar_scientific_adversarial
-  /usr/bin/lockf -k /tmp/scar_mps_gpu.lock ./build_san/scar_lean_metal bench --d-model 64 --batch 1 --seq-len 32 --steps 2
-else
-  ./build_san/test_scar_scientific_adversarial
-fi
-./build_san/scar-physics-bench gather-bench --rows 64 --cols 128 --iters 200
-if ./build_san/scar-physics-bench gather-bench --bad-flag 2>/dev/null; then echo "[FAIL] scar-physics-bench accepted unknown flag!" >&2; exit 1; fi
-if ./build_san/scar-physics-bench gather-bench --rows 0 2>/dev/null; then echo "[FAIL] scar-physics-bench accepted --rows 0!" >&2; exit 1; fi
-if [[ -f "../data/public_physical_benchmarks/spitzer_irac.fits" ]]; then
-  ./build_san/scar-physics-bench verify-sha256 --data-dir ../data/public_physical_benchmarks
-elif [[ "${SCAR_REQUIRE_PHYSICS_CORPUS:-0}" == "1" ]]; then
-  echo "[FAIL] SCAR_REQUIRE_PHYSICS_CORPUS=1 but ../data/public_physical_benchmarks/spitzer_irac.fits is missing!" >&2
-  exit 1
-fi
-rm -rf build_san
-
-echo "=== [Gate 5/5] Production -O3 Build & Execution ==="
+echo "=== [Gate 5/5] Production -O3 Build & Execution (${MODE}) ==="
 make clean all test_c99
 if [[ "$(uname -s)" == "Darwin" ]]; then
-  /usr/bin/lockf -k /tmp/scar_mps_gpu.lock ./build/test_metal_phase1
+  run_gpu_cmd ./build/test_metal_phase1
 fi
+run_gpu_cmd ./build/scar-physics-bench rfi-filter --n-ant 16 --jammer-amp 1000
+run_gpu_cmd ./build/scar-physics-bench codec-bench --rows 64 --cols 128 --iters 1
 ./build/scar-physics-bench gather-bench --rows 64 --cols 128 --iters 200
 if command -v nvcc >/dev/null 2>&1; then
   make -j8 cuda
@@ -1728,4 +1715,8 @@ if command -v nvcc >/dev/null 2>&1; then
   fi
 fi
 find /tmp -maxdepth 1 -name 'scar_*' ! -name 'scar_mps_gpu.lock' -exec rm -rf {} + 2>/dev/null || true
-echo "=== ALL SOVEREIGN NATIVE GATES PASSED 100% ==="
+if [[ "${MODE}" == "--quick" ]]; then
+  echo "=== QUICK NATIVE GATES PASSED 100% ==="
+else
+  echo "=== ALL SOVEREIGN NATIVE GATES PASSED 100% ==="
+fi

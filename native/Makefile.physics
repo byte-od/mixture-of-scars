@@ -7,7 +7,6 @@ UNAME_M := $(shell uname -m)
 
 CC      ?= clang
 CXX     ?= clang++
-NVCC    ?= nvcc
 
 BUILD     := build_physics
 BUILD_SAN := build_physics_san
@@ -33,7 +32,6 @@ ifeq ($(UNAME_S),Darwin)
 else
     SHARED_EXT     := so
     DYLIB_SCI      := -shared -Wl,-soname,libscar_scientific.so
-    DYLIB_METAL    := -shared
     RPATH_FLAG     := -Wl,-rpath,'$$ORIGIN'
     HOST_LIBS      := -lm -lpthread
     METAL_LIBS     :=
@@ -133,30 +131,33 @@ gates:
 	$(CXX) -std=c++20 -x cuda --cuda-gpu-arch=sm_80 --cuda-host-only -nocudainc -nocudalib -D__CUDACC__ \
 	    -I$(CUDA_STUB) $(INCLUDES) -Isrc/cuda -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only src/cuda/scar_scientific_cuda.cu
 	@echo "=== [Physics Gate 3/5] Static Sovereignty Audit (Zero-Autograd / Zero-Gaussian / Zero-Legacy) ==="
-	@if grep -rnE '(\.backward\(|torch::|torch\.|autograd::|curand_normal|normal_distribution|\brandn\(|\berfc?f?\(|\bexpf?\(-)' \
+	@if grep -rnE '(\.backward\(|torch::|torch\.|autograd::|Python\.h|Py_Initialize|\bnumpy\b|curand_normal|normal_distribution|\brandn\s*\(|\berfc?[fl]?\s*\(|\bexp[fl]?\s*\(\s*-)' \
 	    include/scar_scientific_codec.h include/scar_physics_lab.h \
-	    src/c99/scar_scientific_*.c src/physics/ src/metal/scar_scientific_metal.mm \
+	    src/c99/scar_scientific_*.c src/physics/ src/metal/scar_scientific_metal.mm src/metal/scar_infer_shaders.metal src/metal/scar_metal_loader.h \
 	    src/cuda/scar_scientific_cuda.cu tools/scar_physics_bench.c tests/test_scar_scientific_adversarial.c; then \
 	    echo "[FAIL] Forbidden token detected!" >&2; exit 1; \
 	fi
-	@if grep -rnE '(\bO_TRUNC\b|\bfopen\s*\([^,]+,\s*"[wa])' \
+	@if grep -rnE '(\bO_TRUNC\b|\b(fopen|freopen)\s*\([^,]+,\s*"([wa]|r[^"]*\+))' \
 	    include/scar_scientific_codec.h include/scar_physics_lab.h \
-	    src/c99/scar_scientific_*.c src/physics/ src/metal/scar_scientific_metal.mm \
+	    src/c99/scar_scientific_*.c src/physics/ src/metal/scar_scientific_metal.mm src/metal/scar_infer_shaders.metal src/metal/scar_metal_loader.h \
 	    src/cuda/scar_scientific_cuda.cu tools/scar_physics_bench.c; then \
-	    echo "[FAIL] Non-atomic O_TRUNC or write-mode fopen() detected!" >&2; exit 1; \
+	    echo "[FAIL] Non-atomic O_TRUNC or write-mode fopen()/freopen() detected!" >&2; exit 1; \
 	fi
 	@echo "=== [Physics Gate 4/5] ASan + UBSan + Alignment + -Werror Suite ==="
 	$(MAKE) -f Makefile.physics build_san
 ifeq ($(UNAME_S),Darwin)
-	/usr/bin/lockf -k /tmp/scar_mps_gpu.lock env SCAR_REQUIRE_PHYSICS_CORPUS=1 ./$(BUILD_SAN)/test_scar_scientific_adversarial
+	/usr/bin/lockf -k /tmp/scar_mps_gpu.lock env ASAN_OPTIONS=abort_on_error=1:exitcode=134 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:exitcode=134 SCAR_REQUIRE_PHYSICS_CORPUS=1 ./$(BUILD_SAN)/test_scar_scientific_adversarial
+	/usr/bin/lockf -k /tmp/scar_mps_gpu.lock env ASAN_OPTIONS=abort_on_error=1:exitcode=134 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:exitcode=134 ./$(BUILD_SAN)/scar-physics-bench rfi-filter --n-ant 32 --jammer-amp 1000
+	/usr/bin/lockf -k /tmp/scar_mps_gpu.lock env ASAN_OPTIONS=abort_on_error=1:exitcode=134 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:exitcode=134 ./$(BUILD_SAN)/scar-physics-bench codec-bench --rows 64 --cols 128 --iters 1
 else
-	SCAR_REQUIRE_PHYSICS_CORPUS=1 ./$(BUILD_SAN)/test_scar_scientific_adversarial
+	ASAN_OPTIONS=abort_on_error=1:exitcode=134 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:exitcode=134 SCAR_REQUIRE_PHYSICS_CORPUS=1 ./$(BUILD_SAN)/test_scar_scientific_adversarial
+	ASAN_OPTIONS=abort_on_error=1:exitcode=134 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:exitcode=134 ./$(BUILD_SAN)/scar-physics-bench rfi-filter --n-ant 32 --jammer-amp 1000
+	ASAN_OPTIONS=abort_on_error=1:exitcode=134 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:exitcode=134 ./$(BUILD_SAN)/scar-physics-bench codec-bench --rows 64 --cols 128 --iters 1
 endif
-	./$(BUILD_SAN)/scar-physics-bench verify-sha256 --data-dir ../data/public_physical_benchmarks
-	./$(BUILD_SAN)/scar-physics-bench gather-bench --rows 64 --cols 128 --iters 200
-	./$(BUILD_SAN)/scar-physics-bench rfi-filter --n-ant 32 --jammer-amp 1000
-	@if ./$(BUILD_SAN)/scar-physics-bench gather-bench --bad-flag 2>/dev/null; then echo "[FAIL] CLI accepted unknown flag!" >&2; exit 1; fi
-	@if ./$(BUILD_SAN)/scar-physics-bench gather-bench --rows 0 2>/dev/null; then echo "[FAIL] CLI accepted --rows 0!" >&2; exit 1; fi
+	ASAN_OPTIONS=abort_on_error=1:exitcode=134 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:exitcode=134 ./$(BUILD_SAN)/scar-physics-bench verify-sha256 --data-dir ../data/public_physical_benchmarks
+	ASAN_OPTIONS=abort_on_error=1:exitcode=134 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:exitcode=134 ./$(BUILD_SAN)/scar-physics-bench gather-bench --rows 64 --cols 128 --iters 200
+	@rc=0; ASAN_OPTIONS=abort_on_error=1:exitcode=134 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:exitcode=134 ./$(BUILD_SAN)/scar-physics-bench gather-bench --bad-flag 2>/dev/null || rc=$$?; if [ "$$rc" -le 0 ] || [ "$$rc" -ge 126 ]; then echo "[FAIL] CLI --bad-flag returned $$rc (expected clean 1..125)!" >&2; exit 1; fi
+	@rc=0; ASAN_OPTIONS=abort_on_error=1:exitcode=134 UBSAN_OPTIONS=halt_on_error=1:abort_on_error=1:exitcode=134 ./$(BUILD_SAN)/scar-physics-bench gather-bench --rows 0 2>/dev/null || rc=$$?; if [ "$$rc" -le 0 ] || [ "$$rc" -ge 126 ]; then echo "[FAIL] CLI --rows 0 returned $$rc (expected clean 1..125)!" >&2; exit 1; fi
 	rm -rf $(BUILD_SAN)
 	@echo "=== [Physics Gate 5/5] Production -O3 Suite + Live 16-File SHA-256 Physics Lab Benchmark ==="
 	$(MAKE) -f Makefile.physics build_prod

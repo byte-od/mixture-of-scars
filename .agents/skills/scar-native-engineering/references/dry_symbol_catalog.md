@@ -2,16 +2,16 @@
 
 > [!IMPORTANT]
 > **Consulta Obrigatória no Passo 0b (`AGENTS.md §4.1` & `SKILL.md §5`):**
-> Antes de escrever, corrigir ou otimizar qualquer constante, struct ABI, validador, redução GPU, solver, primitiva matemática ou helper em `native/`, localize o shard correspondente nas tabelas abaixo (todos os 9 shards têm `< 42 KiB` e cabem em **1 única leitura**):
+> Antes de escrever, corrigir ou otimizar qualquer constante, struct ABI, validador, redução GPU, solver, primitiva matemática ou helper em `native/`, localize o shard correspondente nas tabelas abaixo (todos os 9 shards têm `< 44 KiB` e cabem em **1 única leitura**):
 > 1. **Estado 1 — Canônico Compartilhado (`>= 2` usos ativos não-comentário):** reuso **obrigatório**, **zero bypass** (jamais escreva fórmula/constante/loop manual local).
 > 2. **Estado 2 — Uso Único (`<= 1` uso ativo em header compartilhado, oráculo exclusivo de teste, ou helper `static` restrito a `1` TU):** ao surgir o **2º consumidor** (ou 2º TU no caso de helper local), é **obrigatório promover primeiro** para o alvo designado (precedência **DRY-First**) e mover a entrada para o Estado 1 na mesma entrega.
-> 3. **Estado 3 — Dívida DRY Aberta:** deve permanecer **`0` itens**. Todo símbolo listado nos 9 shards em `./dry_catalog/*.md` (1 símbolo verbatim por linha) **e** as contagens deste índice são validados automaticamente contra código ativo (sem comentários) em [verify_native_gates.sh](../scripts/verify_native_gates.sh) (**Gate 3/5 — DRY Catalog Drift & Index Check**, fail-closed). Após editar qualquer shard, execute `zsh .agents/skills/scar-native-engineering/scripts/sync_dry_catalog_index.sh`.
+> 3. **Estado 3 — Dívida DRY Aberta:** deve permanecer **`0` itens**. Todo símbolo listado nos 9 shards em `./dry_catalog/*.md` (1 símbolo verbatim por linha), a ausência de dívida em `### Estado 3` **e** as contagens deste índice são validados automaticamente contra código ativo (sem comentários) em [verify_native_gates.sh](../scripts/verify_native_gates.sh) (**Gate 3/5 — DRY Catalog Drift & Index Check**, fail-closed). Após editar qualquer shard, execute `zsh .agents/skills/scar-native-engineering/scripts/sync_dry_catalog_index.sh`.
 >
 > **Regra Inviolável de GPU:** toda abstração compartilhada consiste exclusivamente em **constantes *compile-time* (`#define`/`constexpr`) e funções *inline*/*device* sem estado (`SCAR_M2E_FN`/`SCAR_HD`/`SCAR_DEV`) — ZERO variáveis globais mutáveis em VRAM**.
 
 ---
 
-## 1. Índice Rápido por Categoria (`9` Shards · `874` E1 + `254` E2 = `1128` Símbolos · `0` E3)
+## 1. Índice Rápido por Categoria (`9` Shards · `878` E1 + `254` E2 = `1132` Símbolos · `0` E3)
 
 | Cat | Shard | E1 | E2 | E3 | Total | Escopo & Palavras-Chave |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -23,8 +23,8 @@
 | `E2` | [`dry_catalog/cat_e2_gpu_abi_cuda_engines.md`](./dry_catalog/cat_e2_gpu_abi_cuda_engines.md) | `26` | `58` | `0` | `84` | `scar_gpu_abi_structs.inc`, `scar_scientific_cuda.cu`, `e8_substrate.cu`, `scache_uscar_rrr.cu`, `cayley_mos_grouped.cu` |
 | `E3` | [`dry_catalog/cat_e3_metal_msl.md`](./dry_catalog/cat_e3_metal_msl.md) | `50` | `29` | `0` | `79` | `scar_infer_shaders.metal`, `scar_scientific_metal.mm`, `scar_metal_infer.mm`, `scar_metal_loader.h`, `MslDdExp`, `half4` E8 |
 | `F` | [`dry_catalog/cat_f_containers_law1.md`](./dry_catalog/cat_f_containers_law1.md) | `78` | `18` | `0` | `96` | Containers `mmap`, `CRC32`, Lei 1 disjunção, `.scar v6`, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard`, `SZR6` |
-| `G` | [`dry_catalog/cat_g_io_cli_autogrow_tests.md`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) | `100` | `12` | `0` | `112` | I/O atômico `O_EXCL`, `scar_paths_may_alias`, alinhamento `64B`, overflow-safe, `scar_cli_args.h`, `Auto-Grow`, `scar_test_common.h` |
-| **Total** | **`9` shards em `./dry_catalog/`** | **`874`** | **`254`** | **`0`** | **`1128`** | Todos `< 42 KiB` (leitura em 1 passo) |
+| `G` | [`dry_catalog/cat_g_io_cli_autogrow_tests.md`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) | `104` | `12` | `0` | `116` | I/O atômico `O_EXCL`, `scar_paths_may_alias`, alinhamento `64B`, overflow-safe, `scar_cli_args.h`, `Auto-Grow`, `scar_test_common.h` |
+| **Total** | **`9` shards em `./dry_catalog/`** | **`878`** | **`254`** | **`0`** | **`1132`** | Todos `< 44 KiB` (leitura em 1 passo) |
 
 ---
 
@@ -66,7 +66,7 @@ Ao editar qualquer arquivo em `native/`, abra diretamente o(s) shard(s) listado(
 | `native/src/metal/scar_metal_loader.h` | [`E3`](./dry_catalog/cat_e3_metal_msl.md) (`2/0`) | `2` |
 | `native/src/metal/scar_scientific_metal.mm` | [`E3`](./dry_catalog/cat_e3_metal_msl.md) (`0/19`) | `19` |
 | `native/src/physics/scar_physics_io.c` | [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`0/2`) | `2` |
-| `native/tests/scar_test_common.h` | [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`21/0`) | `21` |
+| `native/tests/scar_test_common.h` | [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`25/0`) | `25` |
 | `native/tools/scar_physics_bench.c` | [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`0/3`) | `3` |
 
 ---

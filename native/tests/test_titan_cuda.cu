@@ -1,7 +1,7 @@
 /*
  * native/tests/test_titan_cuda.cu
  *
- * Comprehensive C++20 / CUDA Adversarial Verification Suite for Phases 2-4 (libscar_titan_cuda):
+ * Comprehensive C++20 / CUDA Adversarial Verification Suite for Phases 2-5 (libscar_titan_cuda, Gates 1-11.13):
  *   Gate 1: IEEE-754 2^E Extremes (+-FLT_MAX, +-1e20, +-1e-42 subnormals, +-0.0, NaN/Inf)
  *           + Block-64 16 KiB SMEM Cholesky Inverse + Conflict-Free Tangent Merge (0 1/M dilution)
  *   Gate 2: Unrestricted-Rank Symplectic Reversibility (r = 32 > 16 Schur 2x2 + Strang,
@@ -19,6 +19,8 @@
  *   Gate 6: Real T = 0 Unpruned Titan CUDA @no_grad Learning (40 Zero-Sync steps, sync=0 in loop),
  *           Elastic UVV(4,0) -> UVV(8,16) Gear Shift (0.0 idle shock), V1 Consolidation,
  *           PointScarFlow 3D Learning, Annealed SCARFDv9 Export, & CPU vs CUDA Parity (cos > 0.9999)
+ *   Gates 7-11.13: Isometric Expansion, Sovereign Scar Lean, Auto-Grow, M4/M5/M7 Regressions,
+ *           Sci2D/ND3D/SZR6 GPU Encode & Decode, Oblique FP64 Projector, GramSym, & Dekker-WMMA WY.
  */
 
 #if !defined(_POSIX_C_SOURCE) || _POSIX_C_SOURCE < 200809L
@@ -289,9 +291,9 @@ static void run_gate1_ieee754_2e_extremes(void) {
             }
         }
         double rel = sqrt(fro_err2) / 8.0;
-        if (rel > max_chol_err) max_chol_err = rel;
+        max_chol_err = scar_test_fmax_nan_prop_f64(max_chol_err, rel);
     }
-    SCAR_VERIFY(max_chol_err < 1e-4, "Single-launch 16 KiB SMEM Block-64 Cholesky inverse err=%.2e (< 1e-4)", max_chol_err);
+    SCAR_VERIFY(scar_test_err_within_f64(max_chol_err, 1e-4), "Single-launch 16 KiB SMEM Block-64 Cholesky inverse err=%.2e (< 1e-4)", max_chol_err);
 
     /* Conflict-free geodesic tangent merge on S^{D-1} (no 1/M dilution on orthogonal deltas!) */
     const int Dm = 64, Mw = 4;
@@ -435,15 +437,15 @@ static void run_gate2_unrestricted_rank_symplectic_mos(void) {
     double max_inv_err = 0.0, max_norm_dev = 0.0;
     for (int n = 0; n < N; ++n) {
         double yn = sqrt(dot_f64(&h_y[(size_t)n * D], &h_y[(size_t)n * D], D));
-        if (fabs(yn - 1.0) > max_norm_dev) max_norm_dev = fabs(yn - 1.0);
+        max_norm_dev = scar_test_fmax_nan_prop_f64(max_norm_dev, fabs(yn - 1.0));
         double d2 = 0.0;
         for (int d = 0; d < D; ++d) {
             double diff = (double)h_x[(size_t)n * D + d] - (double)h_xrec[(size_t)n * D + d];
             d2 += diff * diff;
         }
-        if (sqrt(d2) > max_inv_err) max_inv_err = sqrt(d2);
+        max_inv_err = scar_test_fmax_nan_prop_f64(max_inv_err, sqrt(d2));
     }
-    SCAR_VERIFY(max_inv_err < 1e-5 && max_norm_dev < 1e-5,
+    SCAR_VERIFY(scar_test_err_within_f64(max_inv_err, 1e-5) && scar_test_err_within_f64(max_norm_dev, 1e-5),
                 "Symplectic Cayley-Woodbury Schur+Strang (r=%d > 16): inv_err=%.2e, | ||y||-1 |=%.2e (< 1e-5)",
                 r_tot, max_inv_err, max_norm_dev);
 
@@ -479,9 +481,9 @@ static void run_gate2_unrestricted_rank_symplectic_mos(void) {
             double diff = (double)h_x[(size_t)n * D + d] - (double)h_xrec[(size_t)n * D + d];
             d2 += diff * diff;
         }
-        if (sqrt(d2) > mix_err) mix_err = sqrt(d2);
+        mix_err = scar_test_fmax_nan_prop_f64(mix_err, sqrt(d2));
     }
-    SCAR_VERIFY(mix_err < 1e-5, "FWHT-64 + BlockCayley Harmonic Mixer exact O(1) inverse err=%.2e (< 1e-5)", mix_err);
+    SCAR_VERIFY(scar_test_err_within_f64(mix_err, 1e-5), "FWHT-64 + BlockCayley Harmonic Mixer exact O(1) inverse err=%.2e (< 1e-5)", mix_err);
 
     cudaFree(d_x); cudaFree(d_y); cudaFree(d_xrec); cudaFree(d_hc); cudaFree(d_bc);
     cudaFree(d_poles); cudaFree(d_kg); cudaFree(d_tkg);
@@ -831,9 +833,9 @@ static void run_gate3_central_fd_adjoints(void) {
                     double ip_u = fabs(dot_f64(&h_gtu[(size_t)er * d_target], &h_cu[(size_t)er * d_target], d_target));
                     double ip_a = fabs(dot_f64(&h_gta[(size_t)er * d_in], &h_ca[(size_t)er * d_in], d_in));
                     double ip_b = fabs(dot_f64(&h_gtb[(size_t)er * d_target], &h_cb[(size_t)er * d_target], d_target));
-                    if (ip_u > max_tan_ip) max_tan_ip = ip_u;
-                    if (ip_a > max_tan_ip) max_tan_ip = ip_a;
-                    if (ip_b > max_tan_ip) max_tan_ip = ip_b;
+                    max_tan_ip = scar_test_fmax_nan_prop_f64(max_tan_ip, ip_u);
+                    max_tan_ip = scar_test_fmax_nan_prop_f64(max_tan_ip, ip_a);
+                    max_tan_ip = scar_test_fmax_nan_prop_f64(max_tan_ip, ip_b);
                 }
             }
         }
@@ -1167,9 +1169,9 @@ static void run_gate5_scache_o1_online_rrr_uscar(void) {
         const UScarCartridgeMeta* metas = (const UScarCartridgeMeta*)((const uint8_t*)umv.base_ptr + uhdr.meta_offset);
         uint64_t target_hash = (uhdr.num_cartridges > 0u) ? metas[0].cartridge_hash : 0ULL;
 
-        double t0 = scar_test_wall_sec();
+        double t0_ms = scar_test_now_ms();
         int wrc = uscar_v2_wipe_gdpr_0x00(&umv, target_hash);
-        double wipe_ms = (scar_test_wall_sec() - t0) * 1000.0;
+        double wipe_ms = scar_test_now_ms() - t0_ms;
 
         memcpy(&uhdr, umv.base_ptr, sizeof(uhdr));
         uint32_t hcrc = scar_crc32_compute(&uhdr, offsetof(UScarHeaderV2, hdr_crc32), 0u);
@@ -2028,11 +2030,11 @@ static void run_gate7_remediation_adversarial_suite(void) {
         for (uint32_t l = 0u; l < Lw; ++l) {
             for (uint32_t c = 0u; c < db64; ++c) {
                 float df = fabsf(ho128[(size_t)l * db128 + c] - ho64[(size_t)l * db64 + c]);
-                if (df > max_act_err) max_act_err = df;
+                max_act_err = scar_test_fmax_nan_prop_f32(max_act_err, df);
             }
             for (uint32_t c = db64; c < db128; ++c) {
                 float df = fabsf(ho128[(size_t)l * db128 + c]);
-                if (df > max_pad_err) max_pad_err = df;
+                max_pad_err = scar_test_fmax_nan_prop_f32(max_pad_err, df);
             }
         }
         for (uint32_t g = 0u; g < Gw; ++g) {
@@ -2040,11 +2042,13 @@ static void run_gate7_remediation_adversarial_suite(void) {
                 for (uint32_t d = 0u; d < dkw; ++d) {
                     float df = fabsf(hw128_out[((size_t)g * dsub128 + s) * dkw + d] -
                                      hw64_out[((size_t)g * dsub64  + s) * dkw + d]);
-                    if (df > max_wf_err) max_wf_err = df;
+                    max_wf_err = scar_test_fmax_nan_prop_f32(max_wf_err, df);
                 }
             }
         }
-        SCAR_VERIFY(max_act_err < 1e-6f && max_pad_err == 0.0f && max_wf_err < 1e-6f,
+        SCAR_VERIFY(scar_test_err_within_f64((double)max_act_err, 1e-6) &&
+                    scar_isfinite_f32(max_pad_err) && max_pad_err == 0.0f &&
+                    scar_test_err_within_f64((double)max_wf_err, 1e-6),
                     "Isometric 64 -> 128 W_fast Cyclic Channel Expansion: act_err=%.2e, pad_err=%.2e, w_fast_err=%.2e (< 1e-6)",
                     max_act_err, max_pad_err, max_wf_err);
 
@@ -2243,8 +2247,7 @@ static void run_gate8_sovereign_scar_lean(void) {
                 scar_mmap_close(&mv0);
             }
 
-            SCAR_VERIFY(steps_clean && loss_end < loss0 * 0.92f &&
-                        (sampled_e8_flips > 0ULL || committed_e8_diff > 0ULL) && committed_e8_diff > 0ULL,
+            SCAR_VERIFY(steps_clean && loss_end < loss0 * 0.92f && committed_e8_diff > 0ULL,
                         "8.3 24 Zero-Sync @no_grad Scar Lean Steps: loss %.4f -> %.4f, sampled_flips=%llu, committed_e8_diff=%llu, tern_upd=%d",
                         loss0, loss_end,
                         (unsigned long long)sampled_e8_flips,
@@ -2605,7 +2608,7 @@ static void run_gate10_m4_regression_gates(void) {
     const int pid = (int)getpid();
     const float eps = 1.0e-3f;
 
-    /* --- 10.1 (BUG-03/04): d_model > 2048 (2560 / 4096) Subsystems [M4A-ready] & Engine [M4B-gated] --- */
+    /* --- 10.1 (BUG-03/04): d_model > 2048 (2560 / 4096) Subsystems & Engine --- */
     {
         /* 10.1a: ScarStreamingE8Accum max_I = 12288 (d_model = 4096 -> proportional > 4.5 MiB) */
         ScarStreamingE8Accum acc4k;
@@ -2841,14 +2844,15 @@ static void run_gate10_m4_regression_gates(void) {
                         double iu = fabs(dot_f64(&h_gtu[(size_t)er * dt_m], &h_cu[(size_t)er * dt_m], dt_m));
                         double ia = fabs(dot_f64(&h_gta[(size_t)er * d_in], &h_ca[(size_t)er * d_in], d_in));
                         double ib = fabs(dot_f64(&h_gtb[(size_t)er * dt_m], &h_cb[(size_t)er * dt_m], dt_m));
-                        if (iu > max_ip) max_ip = iu;
-                        if (ia > max_ip) max_ip = ia;
-                        if (ib > max_ip) max_ip = ib;
+                        max_ip = scar_test_fmax_nan_prop_f64(max_ip, iu);
+                        max_ip = scar_test_fmax_nan_prop_f64(max_ip, ia);
+                        max_ip = scar_test_fmax_nan_prop_f64(max_ip, ib);
                     }
                 }
             }
-            SCAR_VERIFY(mf_rc == 0 && mb_rc == 0 && all_finite_f32(h_gtu) && all_finite_f32(h_gta) &&
-                        gtu_nrm > 1e-6 && max_ip < 1e-5,
+            SCAR_VERIFY(mf_rc == 0 && mb_rc == 0 &&
+                        all_finite_f32(h_gtu) && all_finite_f32(h_gta) && all_finite_f32(h_gtb) &&
+                        gtu_nrm > 1e-6 && scar_test_err_within_f64(max_ip, 1e-5),
                         "10.1d MoS 2-bit bwd (d_target=2560, d_in=5120): rc=(%d,%d), |<gtan,w>|=%.2e, nrm=%.3e",
                         mf_rc, mb_rc, max_ip, gtu_nrm);
 
@@ -2860,7 +2864,7 @@ static void run_gate10_m4_regression_gates(void) {
             cudaFree(d_tk); cudaFree(d_ec); cudaFree(d_eo); cudaFree(d_ew); cudaFree(d_sp);
         }
 
-        /* 10.1e [M4B-gated]: Engine-level d_model = 2560 */
+        /* 10.1e: Engine-level d_model = 2560 */
         {
             ScarEngineConfig cfg2560;
             scar_default_config(&cfg2560, 2560u);
@@ -2899,12 +2903,12 @@ static void run_gate10_m4_regression_gates(void) {
                 scar_titan_cuda_bus_state_free(&st2560);
                 scar_titan_cuda_free(eng2560);
             }
-            SCAR_VERIFY(ok2560, "10.1e [M4B-gated] Engine d_model=2560 train 2 steps: ok=%d, loss=%.4f",
+            SCAR_VERIFY(ok2560, "10.1e Engine d_model=2560 train 2 steps: ok=%d, loss=%.4f",
                         ok2560 ? 1 : 0, l2560);
         }
     }
 
-    /* --- 10.2 (BUG-08) [M4B-gated]: Auto-grow E0=2 -> E1=8 Stage-2 Expert Wake after Day-0 cos > 0.999999 --- */
+    /* --- 10.2 (BUG-08): Auto-grow E0=2 -> E1=8 Stage-2 Expert Wake after Day-0 cos > 0.999999 --- */
     {
         char p1_path[512], p2_path[512], p3_path[512];
         (void)scar_fmt_tmp_path(p1_path, sizeof(p1_path), "scar_g10_2_p1_%d.sfield.scar", pid);
@@ -3009,7 +3013,7 @@ static void run_gate10_m4_regression_gates(void) {
             }
         }
         SCAR_VERIFY(day0_gamma_ok && day0_cos > 0.999999 && wake_ok,
-                    "10.2 [M4B-gated] BUG-08 Auto-grow E0=2->E1=8: day0_gamma_1e-4=%d, day0_cos=%.7f, stage2_wake=%d",
+                    "10.2 BUG-08 Auto-grow E0=2->E1=8: day0_gamma_1e-4=%d, day0_cos=%.7f, stage2_wake=%d",
                     day0_gamma_ok ? 1 : 0, day0_cos, wake_ok ? 1 : 0);
         unlink(p1_path); unlink(p2_path); unlink(p3_path);
     }
@@ -3220,7 +3224,7 @@ static void run_gate10_m4_regression_gates(void) {
         }
         if (eng103) scar_titan_cuda_free(eng103);
 
-        /* 10.3c [M4B-gated]: Engine replay training consistency (BUG-10 + BUG-11) */
+        /* 10.3c: Engine replay training consistency (BUG-10 + BUG-11) */
         {
             char p103_us_tr[512];
             (void)scar_fmt_tmp_path(p103_us_tr, sizeof(p103_us_tr), "scar_g10_3_tr_%d.uscar", pid);
@@ -3258,7 +3262,7 @@ static void run_gate10_m4_regression_gates(void) {
                 scar_titan_cuda_free(e_tr);
             }
             SCAR_VERIFY(ok_tr && drains > 0u && l2 < l0,
-                        "10.3c [M4B-gated] Engine RRR+Replay training: ok=%d, drains=%u, loss %.4f->%.4f",
+                        "10.3c Engine RRR+Replay training: ok=%d, drains=%u, loss %.4f->%.4f",
                         ok_tr ? 1 : 0, drains, l0, l2);
             unlink(p103_us_tr);
         }
@@ -3266,7 +3270,7 @@ static void run_gate10_m4_regression_gates(void) {
         unlink(p103_us);
     }
 
-    /* --- 10.4 (BUG-12) [M4A-ready]: F2 CSR Backward 1/||a||_2 + Stem Jacobian FD Check --- */
+    /* --- 10.4 (BUG-12): F2 CSR Backward 1/||a||_2 + Stem Jacobian FD Check --- */
     {
         const uint32_t B = 2u, T = 16u, df = 128u, dw = 128u, f2_max = 6u;
         const float f2_theta = 0.90f;
@@ -3443,7 +3447,7 @@ static void run_gate10_m4_regression_gates(void) {
         cudaFree(d_sghf); cudaFree(d_sghw);
     }
 
-    /* --- 10.5 (BUG-13) [M4B-gated]: PointScarFlow 3D Descent, FD Sensitivity, & Crystal Export Parity --- */
+    /* --- 10.5 (BUG-13): PointScarFlow 3D Descent, FD Sensitivity, & Crystal Export Parity --- */
     {
         char p105_sf[512];
         (void)scar_fmt_tmp_path(p105_sf, sizeof(p105_sf), "scar_g10_5_3d_%d.sfield.scar", pid);
@@ -3516,12 +3520,12 @@ static void run_gate10_m4_regression_gates(void) {
             scar_titan_cuda_free(eng3d);
         }
         SCAR_VERIFY(ok3d && l3d_7 < l3d_0 && fd3d_rms > 1e-4 && cos3d_exp > 0.999999,
-                    "10.5 [M4B-gated] BUG-13 PointScarFlow 3D: loss %.4f->%.4f, fd_rms=%.3e, export_cos=%.7f",
+                    "10.5 BUG-13 PointScarFlow 3D: loss %.4f->%.4f, fd_rms=%.3e, export_cos=%.7f",
                     l3d_0, l3d_7, fd3d_rms, cos3d_exp);
         unlink(p105_sf);
     }
 
-    /* --- 10.6 (BUG-18) [M4A-ready]: r_s = 5, 13 in CUDA E8+Ternary GEMM fwd/bwd_x + 0xAA Poison + UVV --- */
+    /* --- 10.6 (BUG-18): r_s = 5, 13 in CUDA E8+Ternary GEMM fwd/bwd_x + 0xAA Poison + UVV --- */
     {
         const int N = 4, O = 64, I = 128;
         const int kRs[2] = {5, 13};
@@ -3616,10 +3620,29 @@ static void run_gate10_m4_regression_gates(void) {
                 );
                 cudaDeviceSynchronize();
                 float h_tg_out[2] = {0.0f, 0.0f};
+                std::vector<uint8_t> h_ta_out(h_ta.size(), 0u), h_tb_out(h_tb.size(), 0u);
+                std::vector<__half> h_msc_out((size_t)O * (size_t)(I / 64));
                 cudaMemcpy(h_tg_out, d_tg, 2u * sizeof(float), cudaMemcpyDeviceToHost);
-                SCAR_VERIFY(uvv_rc == 0 && isfinite(h_tg_out[0]) && isfinite(h_tg_out[1]),
-                            "10.6b BUG-18 cuda_uvv_step_local_tiled (r_s=5): rc=%d, tg=(%.4f,%.4f)",
-                            uvv_rc, h_tg_out[0], h_tg_out[1]);
+                cudaMemcpy(h_ta_out.data(), d_ta, h_ta_out.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(h_tb_out.data(), d_tb, h_tb_out.size(), cudaMemcpyDeviceToHost);
+                cudaMemcpy(h_msc_out.data(), d_msc, h_msc_out.size() * sizeof(__half), cudaMemcpyDeviceToHost);
+                bool uvv18_tern_ok = (scar_test_check_2bit_ternary(h_ta_out.data(), (uint32_t)rs, (uint32_t)I) == 1);
+                for (int o = 0; o < O && uvv18_tern_ok; ++o) {
+                    for (int s = 0; s < rs; ++s) {
+                        uint8_t lane = (uint8_t)((h_tb_out[(size_t)o * tb_st + (s >> 2)] >> ((s & 3) * 2)) & 3u);
+                        if (lane == 3u) { uvv18_tern_ok = false; break; }
+                    }
+                }
+                bool uvv18_msc_fin = true, uvv18_msc_nz = false;
+                for (size_t i = 0u; i < h_msc_out.size(); ++i) {
+                    float mv = __half2float(h_msc_out[i]);
+                    if (!scar_isfinite_f32(mv)) { uvv18_msc_fin = false; break; }
+                    if (mv > 0.0f) uvv18_msc_nz = true;
+                }
+                SCAR_VERIFY(uvv_rc == 0 && scar_isfinite_f32(h_tg_out[0]) && scar_isfinite_f32(h_tg_out[1]) &&
+                            uvv18_tern_ok && uvv18_msc_fin && uvv18_msc_nz,
+                            "10.6b BUG-18 cuda_uvv_step_local_tiled (r_s=5): rc=%d, tg=(%.4f,%.4f), tern=%d, msc=(%d,%d)",
+                            uvv_rc, h_tg_out[0], h_tg_out[1], uvv18_tern_ok ? 1 : 0, uvv18_msc_fin ? 1 : 0, uvv18_msc_nz ? 1 : 0);
 
                 cudaFree(d_vor); cudaFree(d_mq); cudaFree(d_msc); cudaFree(d_rema);
                 cudaFree(d_cov); cudaFree(d_tg); cudaFree(d_fl);
@@ -3630,7 +3653,7 @@ static void run_gate10_m4_regression_gates(void) {
         }
     }
 
-    /* --- 10.7 (BUG-19) [M4B-gated]: SCAR_LID_GOLDEN_U_LANG Custom Exec Caps Export & Reload Round-Trip --- */
+    /* --- 10.7 (BUG-19): SCAR_LID_GOLDEN_U_LANG Custom Exec Caps Export & Reload Round-Trip --- */
     {
         char p107_sf[512], p107_def[512];
         (void)scar_fmt_tmp_path(p107_sf, sizeof(p107_sf), "scar_g10_7_%d.sfield.scar",     pid);
@@ -3701,7 +3724,7 @@ static void run_gate10_m4_regression_gates(void) {
         if (cpu19)    scar_cpu_engine_free(cpu19);
 
         SCAR_VERIFY(desc_ok && np_cuda > 0u && np_cuda == np_cpu && np_cuda != np_def && cos19 > 0.999999,
-                    "10.7 [M4B-gated] BUG-19 GOLDEN_U_LANG round-trip: desc_ok=%d, pulses=%u/%u (def=%u), cos=%.7f",
+                    "10.7 BUG-19 GOLDEN_U_LANG round-trip: desc_ok=%d, pulses=%u/%u (def=%u), cos=%.7f",
                     desc_ok ? 1 : 0, np_cuda, np_cpu, np_def, cos19);
         unlink(p107_sf);
         unlink(p107_def);
@@ -3710,21 +3733,13 @@ static void run_gate10_m4_regression_gates(void) {
     /* --- 10.8 (BUG-17): scar_train CLI Failure Exit-Code & No-Export Guard --- */
     {
         static const char* const kTrainBins[3] = {
+            "./scar_train",
             "build/scar_train",
-            "native/build/scar_train",
-            "./scar_train"
+            "native/build/scar_train"
         };
-        const char* train_bin = nullptr;
-        for (int bi = 0; bi < 3; ++bi) {
-            if (access(kTrainBins[bi], X_OK) == 0) {
-                train_bin = kTrainBins[bi];
-                break;
-            }
-        }
-
-        if (train_bin == nullptr) {
-            printf("  [INFO] 10.8 BUG-17: scar_train binary not adjacent (run make cuda test_cuda)\n");
-        } else {
+        const char* train_bin = scar_test_find_cli_bin(kTrainBins, 3u);
+        SCAR_VERIFY(train_bin != nullptr, "10.8 BUG-17: scar_train CLI binary present (fail-closed, run make cuda)");
+        if (train_bin != nullptr) {
             char p_missing[512], p_corrupt[512], p_valid[512], p_out[512];
             char cmd[2048];
             (void)scar_fmt_tmp_path(p_missing, sizeof(p_missing), "scar_bug17_missing_%d.scarshard", pid);
@@ -3741,9 +3756,7 @@ static void run_gate10_m4_regression_gates(void) {
             snprintf(cmd, sizeof(cmd), "%s --shard %s --out %s >/dev/null 2>&1",
                      train_bin, p_missing, p_out);
             int rc_a = system(cmd);
-            bool ok_a = (rc_a != -1) && WIFEXITED(rc_a) &&
-                        (WEXITSTATUS(rc_a) > 0 && WEXITSTATUS(rc_a) < 126) &&
-                        (access(p_out, F_OK) != 0);
+            bool ok_a = scar_test_cli_rejected_cleanly(rc_a) && (access(p_out, F_OK) != 0);
             SCAR_VERIFY(ok_a,
                         "10.8a BUG-17 missing shard: exited=%d status=%d no_export=%d",
                         (rc_a != -1 && WIFEXITED(rc_a)) ? 1 : 0,
@@ -3762,9 +3775,7 @@ static void run_gate10_m4_regression_gates(void) {
             snprintf(cmd, sizeof(cmd), "%s --shard %s --steps 2 --d-model 64 --out %s >/dev/null 2>&1",
                      train_bin, p_corrupt, p_out);
             int rc_b = wrote_corrupt ? system(cmd) : -1;
-            bool ok_b = wrote_corrupt && (rc_b != -1) && WIFEXITED(rc_b) &&
-                        (WEXITSTATUS(rc_b) > 0 && WEXITSTATUS(rc_b) < 126) &&
-                        (access(p_out, F_OK) != 0);
+            bool ok_b = wrote_corrupt && scar_test_cli_rejected_cleanly(rc_b) && (access(p_out, F_OK) != 0);
             SCAR_VERIFY(ok_b,
                         "10.8b BUG-17 corrupt 4B shard: wrote=%d exited=%d status=%d no_export=%d",
                         wrote_corrupt ? 1 : 0,
@@ -3782,9 +3793,7 @@ static void run_gate10_m4_regression_gates(void) {
             snprintf(cmd, sizeof(cmd), "%s --d-model 65536 --shard %s --out %s >/dev/null 2>&1",
                      train_bin, c_shard, p_out);
             int rc_c = system(cmd);
-            bool ok_c = (rc_c != -1) && WIFEXITED(rc_c) &&
-                        (WEXITSTATUS(rc_c) > 0 && WEXITSTATUS(rc_c) < 126) &&
-                        (access(p_out, F_OK) != 0);
+            bool ok_c = scar_test_cli_rejected_cleanly(rc_c) && (access(p_out, F_OK) != 0);
             SCAR_VERIFY(ok_c,
                         "10.8c BUG-17 invalid d-model=65536: exited=%d status=%d no_export=%d",
                         (rc_c != -1 && WIFEXITED(rc_c)) ? 1 : 0,
@@ -4488,8 +4497,8 @@ static void run_gate10_m4_regression_gates(void) {
                     (void)scar_fmt_tmp_path(p_ov_cu, sizeof(p_ov_cu), "scar_cuda_v407_%d.sfield.scar", (int)getpid());
                     ScarEngineConfig cov;
                     scar_lean_default_config(&cov, 64u);
-                    scar_build_crystal_model_v9(p_ov_cu, &cov, nullptr, 0u);
-                    {
+                    int rc_ov_cu = 0; /* fail-closed: only load if build+tamper succeeded */
+                    if (scar_build_crystal_model_v9(p_ov_cu, &cov, nullptr, 0u) == 0) {
                         ScarMmapView mvov = {};
                         if (scar_mmap_open(p_ov_cu, 1, &mvov) == 0) {
                             uint8_t* bov = (uint8_t*)mvov.base_ptr;
@@ -4497,13 +4506,13 @@ static void run_gate10_m4_regression_gates(void) {
                             memcpy(&hov, bov, sizeof(hov));
                             ScarTensorDescV9* dov = (ScarTensorDescV9*)(bov + hov.desc_offset);
                             dov[1].byte_offset = dov[0].byte_offset;
-                            scar_test_reseal_v9_hdr_payload_only(bov, mvov.byte_len);
+                            scar_test_reseal_v9_crcs(bov, mvov.byte_len);
                             scar_mmap_close(&mvov);
+                            ScarTitanCudaEngine* e_ov_cu = nullptr;
+                            rc_ov_cu = scar_titan_cuda_load_crystal_mmap(p_ov_cu, nullptr, &e_ov_cu);
+                            if (e_ov_cu) scar_titan_cuda_free(e_ov_cu);
                         }
                     }
-                    ScarTitanCudaEngine* e_ov_cu = nullptr;
-                    int rc_ov_cu = scar_titan_cuda_load_crystal_mmap(p_ov_cu, nullptr, &e_ov_cu);
-                    if (e_ov_cu) scar_titan_cuda_free(e_ov_cu);
                     unlink(p_ov_cu);
 
                     SCAR_VERIFY(v4_vocab_ok && cg_delta > 1e-6f && rt_delta > 1e-6f &&
@@ -4696,9 +4705,8 @@ static void run_gate10_m4_regression_gates(void) {
                             if (rc_us_wipenz == 0) scar_cuda_uscar_mirror_free(&mir);
                             bu[mt[1].pole_off] = 0x00u;
 
-                            /* Unwiped r_eff == 0 rejected */
+                            /* Unwiped r_eff == 0 rejected (preserve valid non-zero slot_crc32 so r_eff==0 check triggers!) */
                             mt[0].r_eff = 0u;
-                            mt[0].slot_crc32 = 0u;
                             scar_test_reseal_uscar_v2_crcs(bu, mvu.byte_len);
                             rc_us_r0 = scar_cuda_uscar_mirror_init(&mir, 64u, 64u, 4u, 8u, 4u, &mvu);
                             if (rc_us_r0 == 0) scar_cuda_uscar_mirror_free(&mir);
@@ -4825,7 +4833,7 @@ static void run_gate10_m4_regression_gates(void) {
                                     uint32_t nz_b = 0u;
                                     for (int w = 0; w < 64; ++w) {
                                         double ref = (double)bp[sa * 64 + w] / (n2 + lam);
-                                        err = fmax(err, fabs((double)bd[sa * 64 + w] - ref));
+                                        err = scar_test_fmax_nan_prop_f64(err, fabs((double)bd[sa * 64 + w] - ref));
                                         uint32_t ub;
                                         memcpy(&ub, &bd[sb * 64 + w], sizeof(ub));
                                         nz_b |= ub;
@@ -4840,7 +4848,7 @@ static void run_gate10_m4_regression_gates(void) {
                                     double a_abs = 0.0;
                                     for (float x : h_a_b) a_abs += fabs((double)x);
                                     vram_ok = ((h_flag_b & USCAR_FLAG_WIPED_0X00) != 0u) && (a_abs == 0.0);
-                                    bio_ok = (err < 1e-5) && (nz_b == 0u) && (ug == 0u) &&
+                                    bio_ok = scar_test_err_within_f64(err, 1e-5) && (nz_b == 0u) && (ug == 0u) &&
                                              uscar_v2_verify_full_bytes(bb, mvb.byte_len) == 0;
                                 }
                             }
@@ -5033,8 +5041,8 @@ static void run_gate10_m4_regression_gates(void) {
                     cudaMemcpy(ana_dbm.data(), d_dbm, ana_dbm.size() * sizeof(float), cudaMemcpyDeviceToHost);
 
                     float wy_y_err = 0.0f, wy_w_err = 0.0f;
-                    for (size_t i = 0; i < gpu_ym.size(); ++i) wy_y_err = fmaxf(wy_y_err, fabsf(gpu_ym[i] - ref_ym[i]));
-                    for (size_t i = 0; i < gpu_wm.size(); ++i) wy_w_err = fmaxf(wy_w_err, fabsf(gpu_wm[i] - ref_wm[i]));
+                    for (size_t i = 0; i < gpu_ym.size(); ++i) wy_y_err = scar_test_fmax_nan_prop_f32(wy_y_err, fabsf(gpu_ym[i] - ref_ym[i]));
+                    for (size_t i = 0; i < gpu_wm.size(); ++i) wy_w_err = scar_test_fmax_nan_prop_f32(wy_w_err, fabsf(gpu_wm[i] - ref_wm[i]));
 
                     /* Sampled Central FD on multi-chunk ragged g_u_ext backward (indices across chunk 0, chunk 1, & item 2) */
                     auto eval_wy_m5 = [&](const std::vector<float>& qv, const std::vector<float>& kv,
@@ -5138,7 +5146,7 @@ static void run_gate10_m4_regression_gates(void) {
                         max_iso_diff = 0.0f;
                         auto accum_diff = [&]() {
                             for (size_t i = 0; i < l_ref.size(); ++i) {
-                                max_iso_diff = fmaxf(max_iso_diff, fabsf(l_ref[i] - l_cmp[i]));
+                                max_iso_diff = scar_test_fmax_nan_prop_f32(max_iso_diff, fabsf(l_ref[i] - l_cmp[i]));
                             }
                         };
                         if (!probe_m5(em5, l_ref)) iso_ok = false;
@@ -5283,8 +5291,14 @@ static void run_gate10_m4_regression_gates(void) {
                         /* Both 2-pass ATLS branch (atls_iters=4, 18 args) and direct recenter branch (atls_iters=0, 18 args)
                          * of cuda_uvv_flush_and_heal_crystal_only zero d_v8 & d_bps while absorbing into crystal;
                          * also verify Noble-8 QMC clamp + 0.5f < 1.0f under IEEE-754 RN ties-to-even! */
-                        volatile float qmc_hi_cu = 0.49999994f;
-                        if (!((qmc_hi_cu + 0.5f) < 1.0f && (-qmc_hi_cu + 0.5f) > 0.0f)) st_uvv_ok = false;
+                        /* Verify actual scar_noble8_kronecker_dither stays strictly inside (-0.5f, +0.5f) so d + 0.5f in (0, 1)! */
+                        for (uint64_t qs = 0ULL; qs < 64ULL; ++qs) {
+                            float dq = scar_noble8_kronecker_dither(qs, (int)(qs * 13ULL), (int)(qs & 7ULL));
+                            if (!scar_isfinite_f32(dq) || !(dq >= -0.49999994f && dq <= 0.49999994f) ||
+                                !((dq + 0.5f) < 1.0f && (dq + 0.5f) > 0.0f)) {
+                                st_uvv_ok = false;
+                            }
+                        }
                         for (int pass_ai = 0; pass_ai < 2; ++pass_ai) {
                             int ai = (pass_ai == 0) ? 4 : 0;
                             std::fill(h_v8.begin(), h_v8.end(), 24);
@@ -5320,12 +5334,9 @@ static void run_gate10_m4_regression_gates(void) {
                     unlink(p_ag_cos);
                     unlink(p_ag_cos_best);
 
-                    bool cli_cos_ok = true;
-                    static const char* const kTrBins[3] = {"build/scar_train", "native/build/scar_train", "./scar_train"};
-                    const char* tr_bin = nullptr;
-                    for (int bi = 0; bi < 3; ++bi) {
-                        if (access(kTrBins[bi], X_OK) == 0) { tr_bin = kTrBins[bi]; break; }
-                    }
+                    static const char* const kTrBins[3] = {"./scar_train", "build/scar_train", "native/build/scar_train"};
+                    const char* tr_bin = scar_test_find_cli_bin(kTrBins, 3u);
+                    bool cli_cos_ok = (tr_bin != nullptr);
                     if (tr_bin != nullptr) {
                         char p_tr_ok[512], p_tr_ok_best[512], p_tr_bad[512], p_tr_bad_best[512], cmd_tr[2048];
                         (void)scar_fmt_tmp_path(p_tr_ok,  sizeof(p_tr_ok),  "scar_tr_cos_ok_%d.sfield.scar",  (int)getpid());
@@ -5361,19 +5372,22 @@ static void run_gate10_m4_regression_gates(void) {
                                      "%s --lean --d-model 64 --batch-size 2 --seq-len 32 --steps 2 %s --out %s >/dev/null 2>&1",
                                      tr_bin, kBadTr[bi], p_tr_bad);
                             int r_b = system(cmd_tr);
-                            cli_cos_ok = cli_cos_ok && (r_b != -1 && WIFEXITED(r_b) && WEXITSTATUS(r_b) > 0 && WEXITSTATUS(r_b) < 126 && access(p_tr_bad, F_OK) != 0);
+                            cli_cos_ok = cli_cos_ok && (scar_test_cli_rejected_cleanly(r_b) && access(p_tr_bad, F_OK) != 0);
                         }
                         snprintf(cmd_tr, sizeof(cmd_tr),
                                  "%s --lean --d-model 64 --batch-size 2 --seq-len 32 --steps 2 --out %s --lr-min-scale >/dev/null 2>&1",
                                  tr_bin, p_tr_bad);
                         int r_bm = system(cmd_tr);
-                        cli_cos_ok = cli_cos_ok && (r_bm != -1 && WIFEXITED(r_bm) && WEXITSTATUS(r_bm) > 0 && WEXITSTATUS(r_bm) < 126 && access(p_tr_bad, F_OK) != 0);
+                        cli_cos_ok = cli_cos_ok && (scar_test_cli_rejected_cleanly(r_bm) && access(p_tr_bad, F_OK) != 0);
                         unlink(p_tr_bad);
                     }
 
-                    SCAR_VERIFY(rc_mf == 0 && rc_mb == 0 && wy_y_err < 2e-5f && wy_w_err < 2e-5f &&
-                                wy_fd_rel < 2e-3f && wy_ext_ok &&
-                                iso_ok && max_iso_diff == 0.0f && gate_zsync_ok && st_uvv_ok && cli_cos_ok,
+                    SCAR_VERIFY(rc_mf == 0 && rc_mb == 0 &&
+                                scar_test_err_within_f64((double)wy_y_err, 2e-5) &&
+                                scar_test_err_within_f64((double)wy_w_err, 2e-5) &&
+                                scar_test_err_within_f64((double)wy_fd_rel, 2e-3) && wy_ext_ok &&
+                                iso_ok && scar_isfinite_f32(max_iso_diff) && max_iso_diff == 0.0f &&
+                                gate_zsync_ok && st_uvv_ok && cli_cos_ok,
                                 "10.9o M5 SRAM-WY+g_u_ext(y=%.2e,w=%.2e,fd=%.2e,ext=%d) UVV-0ULP(ok=%d,diff=%.2e) ZSync=%d StUVV=%d CLI=%d",
                                 wy_y_err, wy_w_err, wy_fd_rel, wy_ext_ok ? 1 : 0,
                                 iso_ok ? 1 : 0, max_iso_diff, gate_zsync_ok ? 1 : 0, st_uvv_ok ? 1 : 0, cli_cos_ok ? 1 : 0);
@@ -6064,9 +6078,9 @@ static void run_gate10_m4_regression_gates(void) {
                             en += d * d; nn += (double)hgng_a[i] * (double)hgng_a[i];
                         }
                         float rng = (float)(sqrt(en) / fmax(sqrt(nn), 1e-12));
-                        float mrel = fmaxf(rf, fmaxf(rw, rng));
+                        float mrel = scar_test_fmax_nan_prop_f32(rf, scar_test_fmax_nan_prop_f32(rw, rng));
                         *out_max_rel = mrel;
-                        return fin_ok && nf > 1e-3 && nw > 1e-3 && mrel < 1e-5f;
+                        return fin_ok && nf > 1e-3 && nw > 1e-3 && scar_test_err_within_f64((double)mrel, 1e-5);
                     };
 
                     float f2_rel256 = 1.0f, f2_rel259 = 1.0f;
@@ -6534,12 +6548,12 @@ static void run_gate11_m7_cuda_regression(void) {
             max_diff_d4 = 0.0f;
             for (size_t i = 0u; i < 5u * 64u; ++i) {
                 float d = fabsf(gpu_d4[i] - ref_d4[i]);
-                if (d > max_diff_d4) max_diff_d4 = d;
+                max_diff_d4 = scar_test_fmax_nan_prop_f32(max_diff_d4, d);
             }
             max_diff_rb = 0.0f;
             for (size_t i = 0u; i < 5u * 64u; ++i) {
                 float d = fabsf(gpu_rb[i] - ref_rb[i]);
-                if (d > max_diff_rb) max_diff_rb = d;
+                max_diff_rb = scar_test_fmax_nan_prop_f32(max_diff_rb, d);
             }
             /* Verify bitwise -0.0f on query 1 (row 1) and exact 0.0f on OOB query 5 */
             neg_zero_ok = true;
@@ -6551,7 +6565,8 @@ static void run_gate11_m7_cuda_regression(void) {
                 if (gpu_d4[5u * 64u + j] != 0.0f) oob_zero_ok = false;
             }
             ok_d4_rb = (rc_c1 == 0 && rc_c2 == 0 && rc_g1 == 0 && rc_g2 == 0 &&
-                        max_diff_d4 < 1e-4f && max_diff_rb < 1e-6f &&
+                        scar_test_err_within_f64((double)max_diff_d4, 1e-4) &&
+                        scar_test_err_within_f64((double)max_diff_rb, 1e-6) &&
                         neg_zero_ok && oob_zero_ok);
 
             cudaFree(d_bd4); cudaFree(d_brb); cudaFree(d_qr); cudaFree(d_qc);
@@ -6605,11 +6620,12 @@ static void run_gate11_m7_cuda_regression(void) {
             for (size_t i = 0u; i < obs.size(); ++i) {
                 float d1 = fabsf(gpu_oop[i] - cpu_cln[i]);
                 float d2 = fabsf(gpu_inp[i] - cpu_cln[i]);
-                if (d1 > max_diff_oop) max_diff_oop = d1;
-                if (d2 > max_diff_inp) max_diff_inp = d2;
+                max_diff_oop = scar_test_fmax_nan_prop_f32(max_diff_oop, d1);
+                max_diff_inp = scar_test_fmax_nan_prop_f32(max_diff_inp, d2);
             }
             ok_proj = (rc_pc == 0 && rc_over_rank == -1 && rc_oop == 0 && rc_inp == 0 &&
-                       max_diff_oop < 1e-4f && max_diff_inp < 1e-4f);
+                       scar_test_err_within_f64((double)max_diff_oop, 1e-4) &&
+                       scar_test_err_within_f64((double)max_diff_inp, 1e-4));
 
             cudaFree(d_uj); cudaFree(d_ut); cudaFree(d_in); cudaFree(d_out);
             scar_oblique_projector_free(&proj);
@@ -6691,11 +6707,12 @@ static void run_gate11_m7_cuda_regression(void) {
                         double d_ana = fabs((double)gpu_hi[j] - expected);
                         double d_cpu = fabs((double)gpu_hi[j] - (double)ref_hi[j]);
                         double denom = fmax(fabs(expected), 1.0);
-                        float rel = (float)(fmax(d_ana, d_cpu) / denom);
-                        if (rel > max_rel_hi) max_rel_hi = rel;
+                        float rel = (float)(scar_test_fmax_nan_prop_f64(d_ana, d_cpu) / denom);
+                        max_rel_hi = scar_test_fmax_nan_prop_f32(max_rel_hi, rel);
                         if (!scar_isfinite_f32(gpu_hi[j])) exact_match = false;
                     }
-                    ok_chg05 = (rc_cpu_hi == 0 && rc_gpu_hi == 0 && exact_match && max_rel_hi < 1e-4f);
+                    ok_chg05 = (rc_cpu_hi == 0 && rc_gpu_hi == 0 && exact_match &&
+                                scar_test_err_within_f64((double)max_rel_hi, 1e-4));
 
                     cudaFree(d_bhi); cudaFree(d_r0); cudaFree(d_c0); cudaFree(d_ohi);
                 }
@@ -6917,10 +6934,10 @@ static void run_gate11_m7_cuda_regression(void) {
                                 for (int j = 0; j < 8; ++j) {
                                     double ip = dot_f64(gs4 + (size_t)i * dw_c, gs4 + (size_t)j * dw_c, dw_c);
                                     float e = (float)fabs(ip - ((i == j) ? 1.0 : 0.0));
-                                    if (e > gs_ortho_err) gs_ortho_err = e;
+                                    gs_ortho_err = scar_test_fmax_nan_prop_f32(gs_ortho_err, e);
                                     double ip5 = dot_f64(gs5 + (size_t)i * dw_c, gs5 + (size_t)j * dw_c, dw_c);
                                     float e5 = (float)fabs(ip5 - ((i == j) ? 1.0 : 0.0));
-                                    if (e5 > gs_ortho_err) gs_ortho_err = e5;
+                                    gs_ortho_err = scar_test_fmax_nan_prop_f32(gs_ortho_err, e5);
                                 }
                             }
 
@@ -6937,17 +6954,17 @@ static void run_gate11_m7_cuda_regression(void) {
                                 for (int j = 0; j < 8; ++j) {
                                     double ip = dot_f64(ujam4 + (size_t)i * dk_c, ujam4 + (size_t)j * dk_c, dk_c);
                                     float e = (float)fabs(ip - ((i == j) ? 1.0 : 0.0));
-                                    if (e > bs_jam_ortho) bs_jam_ortho = e;
+                                    bs_jam_ortho = scar_test_fmax_nan_prop_f32(bs_jam_ortho, e);
                                     double ip5 = dot_f64(ujam5 + (size_t)i * dk_c, ujam5 + (size_t)j * dk_c, dk_c);
                                     float e5 = (float)fabs(ip5 - ((i == j) ? 1.0 : 0.0));
-                                    if (e5 > bs_jam_ortho) bs_jam_ortho = e5;
+                                    bs_jam_ortho = scar_test_fmax_nan_prop_f32(bs_jam_ortho, e5);
                                 }
                             }
                             bs_tilde_max = 0.0f;
                             bool bs5_biorth_ok = true;
                             for (int i = 0; i < 8; ++i) {
                                 float nrm = (float)sqrt(dot_f64(bs4 + (size_t)i * dk_c, bs4 + (size_t)i * dk_c, dk_c));
-                                if (nrm > bs_tilde_max) bs_tilde_max = nrm;
+                                bs_tilde_max = scar_test_fmax_nan_prop_f32(bs_tilde_max, nrm);
                                 float nrm5 = (float)sqrt(dot_f64(bs5 + (size_t)i * dk_c, bs5 + (size_t)i * dk_c, dk_c));
                                 if (!isfinite(nrm5) || nrm5 < 0.95f || nrm5 > (float)SCAR_BEHRENS_CALIB_ROW_NORM_MAX_F64 + 0.05f) {
                                     bs5_biorth_ok = false;
@@ -6964,14 +6981,15 @@ static void run_gate11_m7_cuda_regression(void) {
                             dirs3_diff = 0.0f;
                             for (size_t i = 0u; i < 48u; ++i) {
                                 float df3 = fabsf(f3d5[16ULL * dw_c + i] - f3d0[16ULL * dw_c + i]);
-                                if (df3 > dirs3_diff) dirs3_diff = df3;
+                                dirs3_diff = scar_test_fmax_nan_prop_f32(dirs3_diff, df3);
                             }
 
                             ok_112 = (arena_m1 > 0u && arena_m4 == arena_m1 &&
                                       isfinite(loss_m4_0) && isfinite(loss_m4_end) &&
-                                      gs_delta > 1e-6f && gs_ortho_err < 1e-4f &&
-                                      bs_delta > 1e-6f && bs_jam_ortho < 1e-4f && bs_tilde_max <= 0.4501f &&
-                                      bs5_biorth_ok && dirs3_diff < 1e-6f);
+                                      gs_delta > 1e-6f && scar_test_err_within_f64((double)gs_ortho_err, 1e-4) &&
+                                      bs_delta > 1e-6f && scar_test_err_within_f64((double)bs_jam_ortho, 1e-4) &&
+                                      scar_test_err_within_f64((double)bs_tilde_max, 0.4501) &&
+                                      bs5_biorth_ok && scar_test_err_within_f64((double)dirs3_diff, 1e-6));
                         }
                     }
                     scar_mmap_close(&mv5);
@@ -7307,16 +7325,18 @@ static void run_gate11_m7_cuda_regression(void) {
                                         double ng = sqrt(dot_f64(vfg, vfg, 128u));
                                         double nc = sqrt(dot_f64(vfc, vfc, 128u));
                                         float cos_br = (ng > 1e-12 && nc > 1e-12) ? (float)(dp / (ng * nc)) : 0.0f;
-                                        if (cos_br < min_br_cos) min_br_cos = cos_br;
+                                        if (!scar_isfinite_f32(cos_br) || cos_br < min_br_cos) min_br_cos = cos_br;
                                         float sd = fabsf(sg_sc[br] - sc_sc[cbr]);
-                                        if (sd > max_sc_diff) max_sc_diff = sd;
+                                        max_sc_diff = scar_test_fmax_nan_prop_f32(max_sc_diff, sd);
                                         ++matched_br;
                                         break;
                                     }
                                 }
                             }
                             if (matched_br == 0u) min_br_cos = 0.0f;
-                            ok_113b = (all_bounded && matched_br >= 3u && min_br_cos > 0.98f && max_sc_diff < 0.15f);
+                            ok_113b = (all_bounded && matched_br >= 3u &&
+                                       scar_isfinite_f32(min_br_cos) && min_br_cos > 0.98f &&
+                                       scar_test_err_within_f64((double)max_sc_diff, 0.15));
                         }
                     }
                     scar_ghost_jump_free(&gj_g);
@@ -7430,11 +7450,9 @@ static void run_gate11_m7_cuda_regression(void) {
 
         /* V701-SOV-01: scar_lean_cuda train --uscar exports .best.sfield.scar + .best.uscar & rejects aliasing */
         {
-            static const char* const kLeanCudaBins[3] = {"build/scar_lean_cuda", "native/build/scar_lean_cuda", "./scar_lean_cuda"};
-            const char* lc_bin = nullptr;
-            for (int bi = 0; bi < 3; ++bi) {
-                if (access(kLeanCudaBins[bi], X_OK) == 0) { lc_bin = kLeanCudaBins[bi]; break; }
-            }
+            static const char* const kLeanCudaBins[3] = {"./scar_lean_cuda", "build/scar_lean_cuda", "native/build/scar_lean_cuda"};
+            const char* lc_bin = scar_test_find_cli_bin(kLeanCudaBins, 3u);
+            bool lc_ok = false;
             if (lc_bin != nullptr) {
                 char p_lc_out[512], p_lc_best[512], p_lc_us[512], p_lc_best_us[512], cmd_lc[2048];
                 int lpid = (int)getpid();
@@ -7443,7 +7461,6 @@ static void run_gate11_m7_cuda_regression(void) {
                 (void)scar_cli_derive_best_sfield_path(p_lc_out, p_lc_best, sizeof(p_lc_best));
                 (void)scar_cli_derive_best_uscar_path(p_lc_us, p_lc_best_us, sizeof(p_lc_best_us));
                 unlink(p_lc_out); unlink(p_lc_best); unlink(p_lc_us); unlink(p_lc_best_us);
-                bool lc_ok = false;
                 if (uscar_v2_create_file(p_lc_us, 64u, 64u, 4u, 4u, 4u) == 0) {
                     snprintf(cmd_lc, sizeof(cmd_lc),
                              "%s train --d-model 64 --batch 2 --seq-len 32 --steps 3 --uscar %s --out %s >/dev/null 2>&1",
@@ -7456,17 +7473,19 @@ static void run_gate11_m7_cuda_regression(void) {
                              "%s train --d-model 64 --batch 1 --seq-len 16 --steps 1 --uscar %s --out %s >/dev/null 2>&1",
                              lc_bin, p_lc_us, p_lc_us);
                     int r_al = system(cmd_lc);
-                    bool alias_rej = (r_al != -1 && WIFEXITED(r_al) && WEXITSTATUS(r_al) != 0);
+                    bool alias_rej = scar_test_cli_rejected_cleanly(r_al);
                     snprintf(cmd_lc, sizeof(cmd_lc),
                              "%s train --d-model 64 --batch 1 --seq-len 16 --steps 1 --auto-grow --out %s >/dev/null 2>&1",
                              lc_bin, p_lc_out);
                     int r_ag1 = system(cmd_lc);
-                    bool ag1_rej = (r_ag1 != -1 && WIFEXITED(r_ag1) && WEXITSTATUS(r_ag1) != 0);
+                    bool ag1_rej = scar_test_cli_rejected_cleanly(r_ag1);
                     lc_ok = main_ok && alias_rej && ag1_rej;
                 }
                 unlink(p_lc_out); unlink(p_lc_best); unlink(p_lc_us); unlink(p_lc_best_us);
-                SCAR_VERIFY(lc_ok, "11.4b V701-SOV-01/R2-SOV-01 scar_lean_cuda train --uscar .best + anti-aliasing + --auto-grow --steps 1 fail-closed");
             }
+            SCAR_VERIFY(lc_bin != nullptr && lc_ok,
+                        "11.4b V701-SOV-01/R2-SOV-01 scar_lean_cuda train --uscar .best + anti-aliasing + --auto-grow --steps 1 fail-closed (bin=%d)",
+                        lc_bin != nullptr ? 1 : 0);
 
             /* R2-SOV-01: Zero-Sync check_every >= 10 in short auto-grow runs (steps=8 & steps=2) + Phase-1 best monotonic seeding */
             {
@@ -7692,8 +7711,17 @@ static void run_gate11_m7_cuda_regression(void) {
                     cudaDeviceSynchronize();
                     scar_streaming_e8_accum_free(&acc_sk);
                 }
+                std::vector<__half> h_msc_sk((size_t)O_sk * (size_t)(I_sk / 64));
                 cudaMemcpy(h_tg_sk, d_tg_sk, sizeof(h_tg_sk), cudaMemcpyDeviceToHost);
-                bool sk_ok = (rc_sk == 0 && scar_isfinite_f32(h_tg_sk[0]) && scar_isfinite_f32(h_tg_sk[1]));
+                cudaMemcpy(h_msc_sk.data(), d_msc_sk, h_msc_sk.size() * sizeof(__half), cudaMemcpyDeviceToHost);
+                bool sk_msc_fin = true, sk_msc_nz = false;
+                for (size_t i = 0u; i < h_msc_sk.size(); ++i) {
+                    float mv = __half2float(h_msc_sk[i]);
+                    if (!scar_isfinite_f32(mv)) { sk_msc_fin = false; break; }
+                    if (mv > 0.0f) sk_msc_nz = true;
+                }
+                bool sk_ok = (rc_sk == 0 && scar_isfinite_f32(h_tg_sk[0]) && scar_isfinite_f32(h_tg_sk[1]) &&
+                              sk_msc_fin && sk_msc_nz);
                 cudaFree(d_xsk); cudaFree(d_dysk); cudaFree(d_cd_sk);
                 cudaFree(d_mom_sk); cudaFree(d_msc_sk); cudaFree(d_cov_sk); cudaFree(d_tg_sk); cudaFree(d_fl_sk);
 
@@ -7739,7 +7767,7 @@ static void run_gate11_m7_cuda_regression(void) {
                     double max_rel = (rcb == 0) ? 0.0 : 1.0;
                     auto chk = [&](float* dev_arr, std::vector<float>& host_arr, const std::vector<float>& ana, size_t idx) {
                         double rel = probe_gpu_central_fd_rel(dev_arr, host_arr, ana, idx, eps, eval_loss);
-                        if (rel > max_rel) max_rel = rel;
+                        max_rel = scar_test_fmax_nan_prop_f64(max_rel, rel);
                     };
                     chk(q_d, hq, hdq, (size_t)(L_t / 2u) * d_key_t + 3u);
                     chk(k_d, hk, hdk, (size_t)(L_t / 3u) * d_key_t + (d_key_t - 1u));
@@ -7753,7 +7781,8 @@ static void run_gate11_m7_cuda_regression(void) {
                 double fd_wy64 = check_wy_fd(64u, 64u, 130u);
                 double fd_wyrg = check_wy_fd(20u, 32u, 70u);
 
-                SCAR_VERIFY(adj_fin && adj_rel < 1e-4 && ext_fin && sk_ok && fd_wy64 < 2e-3 && fd_wyrg < 2e-3,
+                SCAR_VERIFY(adj_fin && scar_test_err_within_f64(adj_rel, 1e-4) && ext_fin && sk_ok &&
+                            scar_test_err_within_f64(fd_wy64, 2e-3) && scar_test_err_within_f64(fd_wyrg, 2e-3),
                             "11.5 M5.4 Hotspots: E8_64x64(adj=%.2e ext=%d) SplitK_UVV(ok=%d) WY_Reg64(fd64=%.2e fdrg=%.2e)",
                             adj_rel, ext_fin ? 1 : 0, sk_ok ? 1 : 0, fd_wy64, fd_wyrg);
             }
@@ -8058,7 +8087,10 @@ static void run_gate11_m7_cuda_regression(void) {
                 int probe_id = 0;
                 auto chk_mos = [&](float* dev_a, std::vector<float>& host_a, const std::vector<float>& ana, size_t idx) {
                     double rel = probe_gpu_central_fd_rel(dev_a, host_a, ana, idx, eps_m, eval_mos_loss);
-                    if (rel > max_mos_fd_rel) { max_mos_fd_rel = rel; max_mos_probe = probe_id; }
+                    if (!scar_isfinite_f64(rel) || rel > max_mos_fd_rel) {
+                        max_mos_fd_rel = scar_test_fmax_nan_prop_f64(max_mos_fd_rel, rel);
+                        max_mos_probe = probe_id;
+                    }
                     ++probe_id;
                 };
                 /* Probe chunk-0 (m=3) AND guaranteed ragged chunk-1 (m=34 >= 32), bus_ctx, pole, kappa & gamma! */
@@ -8325,7 +8357,7 @@ static void run_gate11_m7_cuda_regression(void) {
                                     );
                                     double cos_gpu = scar_cosine_similarity_f32_f64(h_in.data() + b * 64u, h_rec.data() + b * 64u, 64u);
                                     double cos_cpu = scar_cosine_similarity_f32_f64(h_in.data() + b * 64u, c_rec, 64u);
-                                    if (fabs(cos_gpu - cos_cpu) > 2e-3) quant_ok = false;
+                                    if (!scar_test_err_within_f64(fabs(cos_gpu - cos_cpu), 2e-3)) quant_ok = false;
                                 }
                             }
                         }
@@ -8396,7 +8428,7 @@ static void run_gate11_m7_cuda_regression(void) {
                                 float g = h_oop[(size_t)d * Tp + t];
                                 double sc = (t == 0u) ? 1e-40 : ((t == 1u) ? 1e+35 : 1.0);
                                 double rel = fabs((double)c - (double)g) / fmax(fabs((double)c), sc * 1e-3);
-                                if (rel >= 1e-3) { proj_ok = false; break; }
+                                if (!scar_test_err_within_f64(rel, 1e-3)) { proj_ok = false; break; }
                             }
                         }
                     }
@@ -8454,7 +8486,8 @@ static void run_gate11_m7_cuda_regression(void) {
                             std::vector<float> uj = {1.0f, 1.0f, 0.0f, 0.0f};
                             std::vector<float> x(4u * Tc, 0.0f);
                             for (uint32_t t = 0u; t < Tc; ++t) { x[t] = 1.0e11f; x[Tc + t] = 1.0f; }
-                            if (!run_cuda_proj_case(uj, ut, x, 4u, Tc, 1u, out_c) || fabsf(out_c[Tc]) >= 1e-5f) {
+                            if (!run_cuda_proj_case(uj, ut, x, 4u, Tc, 1u, out_c) ||
+                                !scar_test_err_within_f64(fabs((double)out_c[Tc]), 1e-5)) {
                                 proj_ok = false;
                             }
                         }
@@ -8464,7 +8497,9 @@ static void run_gate11_m7_cuda_regression(void) {
                             u[0u * 2u + 0u] = 1.0f; u[1u * 2u + 1u] = 1.0f;
                             for (uint32_t t = 0u; t < Tc; ++t) { x[t] = 1.0e11f; x[Tc + t] = 1.0f; x[2u * Tc + t] = 3.0f; }
                             if (!run_cuda_proj_case(u, u, x, 4u, Tc, 2u, out_c) ||
-                                fabsf(out_c[0]) >= 1e-3f || fabsf(out_c[Tc]) >= 1e-5f || fabsf(out_c[2u * Tc] - 3.0f) >= 1e-5f) {
+                                !scar_test_err_within_f64(fabs((double)out_c[0]), 1e-3) ||
+                                !scar_test_err_within_f64(fabs((double)out_c[Tc]), 1e-5) ||
+                                !scar_test_err_within_f64(fabs((double)out_c[2u * Tc] - 3.0), 1e-5)) {
                                 proj_ok = false;
                             }
                         }
@@ -8479,7 +8514,9 @@ static void run_gate11_m7_cuda_regression(void) {
                                     x[t] = x0_vals[xi]; x[Tc + t] = 1.0e11f; x[2u * Tc + t] = 3.0f;
                                 }
                                 if (!run_cuda_proj_case(uj, ut, x, 4u, Tc, 2u, out_c) ||
-                                    fabsf(out_c[0]) >= 1e-4f || fabsf(out_c[Tc]) >= 1e-3f || fabsf(out_c[2u * Tc] - 3.0f) >= 1e-5f) {
+                                    !scar_test_err_within_f64(fabs((double)out_c[0]), 1e-4) ||
+                                    !scar_test_err_within_f64(fabs((double)out_c[Tc]), 1e-3) ||
+                                    !scar_test_err_within_f64(fabs((double)out_c[2u * Tc] - 3.0), 1e-5)) {
                                     proj_ok = false;
                                 }
                             }
@@ -8487,7 +8524,8 @@ static void run_gate11_m7_cuda_regression(void) {
                             const std::vector<float> ut16 = {0.0625f, 0.0f, -1.0f, 1.0f, 0.0f, 0.0f,  0.0f, 0.0f};
                             std::vector<float> x16(4u * Tc, 0.0f);
                             for (uint32_t t = 0u; t < Tc; ++t) { x16[t] = 1.0e7f; x16[Tc + t] = 1.0e11f; x16[2u * Tc + t] = 1.0e7f; }
-                            if (!run_cuda_proj_case(uj16, ut16, x16, 4u, Tc, 2u, out_c) || fabsf(out_c[0]) >= 1e-2f) {
+                            if (!run_cuda_proj_case(uj16, ut16, x16, 4u, Tc, 2u, out_c) ||
+                                !scar_test_err_within_f64(fabs((double)out_c[0]), 1e-2)) {
                                 proj_ok = false;
                             }
                         }
@@ -8500,7 +8538,8 @@ static void run_gate11_m7_cuda_regression(void) {
                                 x_b[t] = ldexpf(scar_bits_to_f32(0x3F801000u), 30);
                                 x_b[Tc + t] = ldexpf(1.0f, 30);
                             }
-                            if (!run_cuda_proj_case(uj_b, ut_b, x_b, 3u, Tc, 1u, out_c) || fabsf(out_c[2u * Tc] - (-256.0f)) >= 1e-3f) {
+                            if (!run_cuda_proj_case(uj_b, ut_b, x_b, 3u, Tc, 1u, out_c) ||
+                                !scar_test_err_within_f64(fabs((double)out_c[2u * Tc] - (-256.0)), 1e-3)) {
                                 proj_ok = false;
                             }
                             std::vector<float> uj_c(34u, 0.0f), ut_c(34u, 0.0f), x_c(34u * Tc, 0.0f);
@@ -8509,7 +8548,8 @@ static void run_gate11_m7_cuda_regression(void) {
                                 x_c[t] = scar_bits_to_f32(0x51801001u);
                                 x_c[32u * Tc + t] = scar_bits_to_f32(0xD1801000u);
                             }
-                            if (!run_cuda_proj_case(uj_c, ut_c, x_c, 34u, Tc, 1u, out_c) || fabsf(out_c[33u * Tc] - (-8192.0f)) >= 1e-2f) {
+                            if (!run_cuda_proj_case(uj_c, ut_c, x_c, 34u, Tc, 1u, out_c) ||
+                                !scar_test_err_within_f64(fabs((double)out_c[33u * Tc] - (-8192.0)), 1e-2)) {
                                 proj_ok = false;
                             }
                             const std::vector<float> uj_d = {scar_bits_to_f32(0x3F801000u), 1.0f, 0.0f, 0.0f};
@@ -8519,7 +8559,8 @@ static void run_gate11_m7_cuda_regression(void) {
                                 x_d[t] = scar_bits_to_f32(0x3F802002u);
                                 x_d[Tc + t] = scar_bits_to_f32(0x3F801000u);
                             }
-                            if (!run_cuda_proj_case(uj_d, ut_d, x_d, 4u, Tc, 1u, out_c) || fabsf(out_c[0]) >= 1e-8f) {
+                            if (!run_cuda_proj_case(uj_d, ut_d, x_d, 4u, Tc, 1u, out_c) ||
+                                !scar_test_err_within_f64(fabs((double)out_c[0]), 1e-8)) {
                                 proj_ok = false;
                             }
                         }
@@ -8585,7 +8626,7 @@ static void run_gate11_m7_cuda_regression(void) {
                             float ref = scar_clamp_f64_to_f32(acc);
                             double denom = fmax(fabs((double)ref), (i == 0u || j == 0u) ? 1e-40 : 1e-5);
                             double rel = fabs((double)ref - (double)h_g[(size_t)i * Rg + j]) / denom;
-                            if (rel > 1e-4) { gram_ok = false; break; }
+                            if (!scar_test_err_within_f64(rel, 1e-4)) { gram_ok = false; break; }
                         }
                     }
 
@@ -8613,7 +8654,7 @@ static void run_gate11_m7_cuda_regression(void) {
                             h_hc[0] = m00[ci]; h_hc[1] = m01[ci]; h_hc[64u + 1u] = m11[ci];
                             if (!run_cuda_gram_case(h_hc, 2u, 64u, hg2) ||
                                 scar_f32_to_bits(hg2[1]) != scar_f32_to_bits(hg2[2]) ||
-                                fabsf(hg2[1] - 1.0f) >= 1e-5f) {
+                                !scar_test_err_within_f64(fabs((double)hg2[1] - 1.0), 1e-5)) {
                                 gram_ok = false;
                             }
                         }
@@ -8627,7 +8668,7 @@ static void run_gate11_m7_cuda_regression(void) {
                             h3[64] = ldexpf(1.0f, -9); h3[192u + 64u] = ldexpf(1.0f, -9);
                             if (!run_cuda_gram_case(h3, 2u, 192u, hg2) ||
                                 scar_f32_to_bits(hg2[1]) != scar_f32_to_bits(hg2[2]) ||
-                                fabsf(hg2[1] - ldexpf(1.0f, -18)) >= 1e-9f) {
+                                !scar_test_err_within_f64(fabs((double)hg2[1] - ldexp(1.0, -18)), 1e-9)) {
                                 gram_ok = false;
                             }
                         }
@@ -8646,7 +8687,7 @@ static void run_gate11_m7_cuda_regression(void) {
                             std::vector<float> hll = {p11, 1.0f, p11, m10};
                             if (!run_cuda_gram_case(hll, 2u, 2u, hg2) ||
                                 scar_f32_to_bits(hg2[1]) != scar_f32_to_bits(hg2[2]) ||
-                                fabsf(hg2[1] - ldexpf(1.0f, -22)) >= 1e-10f) {
+                                !scar_test_err_within_f64(fabs((double)hg2[1] - ldexp(1.0, -22)), 1e-10)) {
                                 gram_ok = false;
                             }
                         }
@@ -8663,8 +8704,8 @@ static void run_gate11_m7_cuda_regression(void) {
                             const double ref_sw = 16384.0 + 789.0 * 64.0 * ldexp(1.0, -14);
                             if (!run_cuda_gram_case(h_sw, 2u, C_sw, hg2) ||
                                 scar_f32_to_bits(hg2[1]) != scar_f32_to_bits(hg2[2]) ||
-                                fabs((double)hg2[0] - ref_sw) / ref_sw >= 1e-6 ||
-                                fabs((double)hg2[1] - ref_sw) / ref_sw >= 5e-5) {
+                                !scar_test_err_within_f64(fabs((double)hg2[0] - ref_sw) / ref_sw, 1e-6) ||
+                                !scar_test_err_within_f64(fabs((double)hg2[1] - ref_sw) / ref_sw, 5e-5)) {
                                 gram_ok = false;
                             }
                             const uint32_t C_pc = 2688u;
@@ -8684,7 +8725,7 @@ static void run_gate11_m7_cuda_regression(void) {
                             const double ref_pc = 3072.0 + 40.0 * 64.0 * ldexp(1.0, -14);
                             if (!run_cuda_gram_case(h_pc, 2u, C_pc, hg2) ||
                                 scar_f32_to_bits(hg2[1]) != scar_f32_to_bits(hg2[2]) ||
-                                fabs((double)hg2[1] - ref_pc) / ref_pc >= 5e-5) {
+                                !scar_test_err_within_f64(fabs((double)hg2[1] - ref_pc) / ref_pc, 5e-5)) {
                                 gram_ok = false;
                             }
                             /* R8 HMMA (K_fma=8, n_eab=1) alignment-truncation test on WMMA fast path (cos=0.2005 > 0.20) */
@@ -8716,7 +8757,7 @@ static void run_gate11_m7_cuda_regression(void) {
                             }
                             if (!run_cuda_gram_case(h_at, 2u, C_at, hg2) ||
                                 scar_f32_to_bits(hg2[1]) != scar_f32_to_bits(hg2[2]) ||
-                                fabs((double)hg2[1] - ref_at) / ref_at >= 5e-5) {
+                                !scar_test_err_within_f64(fabs((double)hg2[1] - ref_at) / ref_at, 5e-5)) {
                                 gram_ok = false;
                             }
                         }
@@ -9396,13 +9437,13 @@ static void run_gate11_m7_cuda_regression(void) {
                     if (rc_wf != 0 || rc_wb != 0) wy_m57_ok = false;
                     for (size_t i = 0; i < ref_y.size(); ++i) {
                         double e = fabs((double)gpu_y[i] - (double)ref_y[i]);
-                        if (e > wy_fwd_max_err) wy_fwd_max_err = e;
+                        wy_fwd_max_err = scar_test_fmax_nan_prop_f64(wy_fwd_max_err, e);
                     }
                     for (size_t i = 0; i < ref_wf.size(); ++i) {
                         double e = fabs((double)gpu_wf[i] - (double)ref_wf[i]);
-                        if (e > wy_fwd_max_err) wy_fwd_max_err = e;
+                        wy_fwd_max_err = scar_test_fmax_nan_prop_f64(wy_fwd_max_err, e);
                     }
-                    if (wy_fwd_max_err > 5e-4) wy_m57_ok = false;
+                    if (!scar_test_err_within_f64(wy_fwd_max_err, 5e-4)) wy_m57_ok = false;
 
                     auto eval_wy_loss = [&]() -> double {
                         cudaMemcpy(d_wf, h_w0.data(), h_w0.size() * 4u, cudaMemcpyHostToDevice);
@@ -9413,7 +9454,7 @@ static void run_gate11_m7_cuda_regression(void) {
                     const float eps_w = 1e-3f;
                     auto chk_wy = [&](float* dev_a, std::vector<float>& host_a, const std::vector<float>& ana, size_t idx) {
                         double rel = probe_gpu_central_fd_rel(dev_a, host_a, ana, idx, eps_w, eval_wy_loss);
-                        if (rel > wy_fd_max_rel) wy_fd_max_rel = rel;
+                        wy_fd_max_rel = scar_test_fmax_nan_prop_f64(wy_fd_max_rel, rel);
                     };
                     /* Probe across chunk 0 (p=13, beta=0!), chunk 1 (p=77), ragged tail (p=133), and batch 1 (p=150) */
                     chk_wy(d_qw, h_qw, h_dq, (size_t)13u  * dk_w + 17u);
@@ -9424,7 +9465,7 @@ static void run_gate11_m7_cuda_regression(void) {
                     chk_wy(d_bw, h_bw, h_db, (size_t)13u  * G_w  + 1u);
                     chk_wy(d_bw, h_bw, h_db, (size_t)77u  * G_w  + 0u);
                     chk_wy(d_bw, h_bw, h_db, (size_t)150u * G_w  + 1u);
-                    if (wy_fd_max_rel > 2e-3) wy_m57_ok = false;
+                    if (!scar_test_err_within_f64(wy_fd_max_rel, 2e-3)) wy_m57_ok = false;
 
                     /* M5.7-R1 Finding 5 regression: C=1 chunk (wy_chunk_size=1u, L=2, gam=1) with huge dW_1 (1.98e37f) & W_0=0, Q[0]=0
                      * must have exact zero G_C/G_C cancellation in s_dlog_gam[1] (no spurious -1e38 clamp corruption on d_dbeta_out[0]!) */
@@ -9505,11 +9546,16 @@ static void run_gate11_m7_cuda_regression(void) {
                         };
                         double rel_k64 = probe_gpu_central_fd_rel(dk64_i, k64, h_dk64, (size_t)70u * dk64 + 19u, eps_w, eval_wy64);
                         double rel_b64 = probe_gpu_central_fd_rel(db64_i, b64, h_db64, (size_t)70u, eps_w, eval_wy64);
-                        if (rc_wb64 != 0 || !scar_test_all_finite_f32(h_db64.data(), h_db64.size()) || rel_k64 > 2e-3 || rel_b64 > 2e-3) {
+                        if (rc_wb64 != 0 ||
+                            !scar_test_all_finite_f32(h_dk64.data(), h_dk64.size()) ||
+                            !scar_test_all_finite_f32(h_db64.data(), h_db64.size()) ||
+                            !scar_test_all_finite_f32(h_yo64.data(), h_yo64.size()) ||
+                            !scar_test_err_within_f64(rel_k64, 2e-3) ||
+                            !scar_test_err_within_f64(rel_b64, 2e-3)) {
                             wy_m57_ok = false;
                         }
-                        if (rel_k64 > wy_fd_max_rel) wy_fd_max_rel = rel_k64;
-                        if (rel_b64 > wy_fd_max_rel) wy_fd_max_rel = rel_b64;
+                        wy_fd_max_rel = scar_test_fmax_nan_prop_f64(wy_fd_max_rel, rel_k64);
+                        wy_fd_max_rel = scar_test_fmax_nan_prop_f64(wy_fd_max_rel, rel_b64);
                         cudaFree(dq64_i); cudaFree(dk64_i); cudaFree(dv64_i); cudaFree(db64_i);
                         cudaFree(dw64_i); cudaFree(dw64_f); cudaFree(dy64_i); cudaFree(dy64_o);
                         cudaFree(gdq64); cudaFree(gdk64); cudaFree(gdv64); cudaFree(gdb64);
@@ -9800,9 +9846,9 @@ static void run_gate11_m7_cuda_regression(void) {
                                     y_ref += w_row[d] * (double)hq[p_abs * dk_a + d];
                                 }
                                 double err = fabs((double)hy[p_abs * db_a + ch_chk] - y_ref);
-                                if (err > wy_m512_max_err) wy_m512_max_err = err;
+                                wy_m512_max_err = scar_test_fmax_nan_prop_f64(wy_m512_max_err, err);
                             }
-                            if (wy_m512_max_err > 1e-4) wy_m512_ok = false;
+                            if (!scar_test_err_within_f64(wy_m512_max_err, 1e-4)) wy_m512_ok = false;
                         }
                         cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(db); cudaFree(dw); cudaFree(dy);
 
@@ -9846,9 +9892,10 @@ static void run_gate11_m7_cuda_regression(void) {
                         double rk0 = probe_gpu_central_fd_rel(dkr, kr, h_dkr, (size_t)17u * dk_r + 11u, 1e-3f, eval_r);
                         double rk9 = probe_gpu_central_fd_rel(dkr, kr, h_dkr, (size_t)590u * dk_r + 73u, 1e-3f, eval_r);
                         double rb9 = probe_gpu_central_fd_rel(dbr, br, h_dbr, (size_t)590u, 1e-3f, eval_r);
-                        wy_m512_fd_rel = fmax(rk0, fmax(rk9, rb9));
+                        wy_m512_fd_rel = scar_test_fmax_nan_prop_f64(rk0, scar_test_fmax_nan_prop_f64(rk9, rb9));
                         if (rc_rb != 0 || !scar_test_all_finite_f32(h_dkr.data(), h_dkr.size()) ||
-                            !scar_test_all_finite_f32(h_dbr.data(), h_dbr.size()) || wy_m512_fd_rel > 2e-3) {
+                            !scar_test_all_finite_f32(h_dbr.data(), h_dbr.size()) ||
+                            !scar_test_err_within_f64(wy_m512_fd_rel, 2e-3)) {
                             wy_m512_ok = false;
                         }
                         cudaFree(dqr); cudaFree(dkr); cudaFree(dvr); cudaFree(dbr);
@@ -9889,9 +9936,9 @@ static void run_gate11_m7_cuda_regression(void) {
                             for (int r = 0; r < Rn; ++r) {
                                 double n2 = dot_f64(&hp_out[(size_t)r * (size_t)Dn], &hp_out[(size_t)r * (size_t)Dn], (size_t)Dn);
                                 double ne = fabs(sqrt(n2) - 1.0);
-                                if (ne > max_nerr) max_nerr = ne;
+                                max_nerr = scar_test_fmax_nan_prop_f64(max_nerr, ne);
                             }
-                            return (max_nerr < 1e-4);
+                            return scar_test_err_within_f64(max_nerr, 1e-4);
                         };
                         if (!test_ns_case(64, 1024, false)) ns_m512_ok = false; /* aligned float4 + Split-K sk=4 */
                         if (!test_ns_case(37, 1028, false)) ns_m512_ok = false; /* ragged R%32!=0, D%64!=0 + Split-K */
@@ -10017,9 +10064,12 @@ static void run_gate11_m7_cuda_regression(void) {
                         cudaMemcpy(h_ctx1.data(), d_bctx, h_ctx1.size() * 4u, cudaMemcpyDeviceToHost);
                         for (size_t i = 0u; i < h_ctx0.size(); ++i) {
                             double df_v = fabs((double)h_ctx0[i] - (double)h_ctx1[i]);
-                            if (df_v > prep_nb0_diff) prep_nb0_diff = df_v;
+                            prep_nb0_diff = scar_test_fmax_nan_prop_f64(prep_nb0_diff, df_v);
                         }
-                        if (rc_nb0 != 0 || rc_nb1 != 0 || prep_nb0_diff > 1e-6) prep_m513_ok = false;
+                        if (rc_nb0 != 0 || rc_nb1 != 0 ||
+                            !scar_test_all_finite_f32(h_ctx0.data(), h_ctx0.size()) ||
+                            !scar_test_all_finite_f32(h_ctx1.data(), h_ctx1.size()) ||
+                            !scar_test_err_within_f64(prep_nb0_diff, 1e-6)) prep_m513_ok = false;
 
                         std::vector<float> h_ghf(h_phf.size()), h_ghw(h_phw.size()), h_gbs(h_bs.size()), h_btmp(h_gbus.size());
                         cudaMemcpy(h_ghf.data(), d_ghf, h_ghf.size() * 4u, cudaMemcpyDeviceToHost);
@@ -10044,8 +10094,13 @@ static void run_gate11_m7_cuda_regression(void) {
                         double r_hf6 = probe_gpu_central_fd_rel(d_phf, h_phf, h_ghf, (size_t)6u * df_p + 11u, eps_p13, eval_p13);
                         double r_bs0 = probe_gpu_central_fd_rel(d_bs,  h_bs,  h_gbs, (size_t)2u * dk_p + 5u,  eps_p13, eval_p13);
                         double r_bs8 = probe_gpu_central_fd_rel(d_bs,  h_bs,  h_gbs, (size_t)10u * dk_p + 9u, eps_p13, eval_p13);
-                        prep_fd_rel = fmax(fmax(fmax(r_hw1, r_hw7), fmax(r_hf6, r_bs0)), r_bs8);
-                        if (prep_fd_rel > 2e-3 || !scar_test_all_finite_f32(h_ghw.data(), h_ghw.size()) ||
+                        prep_fd_rel = scar_test_fmax_nan_prop_f64(
+                            scar_test_fmax_nan_prop_f64(scar_test_fmax_nan_prop_f64(r_hw1, r_hw7),
+                                                        scar_test_fmax_nan_prop_f64(r_hf6, r_bs0)),
+                            r_bs8);
+                        if (!scar_test_err_within_f64(prep_fd_rel, 2e-3) ||
+                            !scar_test_all_finite_f32(h_ghf.data(), h_ghf.size()) ||
+                            !scar_test_all_finite_f32(h_ghw.data(), h_ghw.size()) ||
                             !scar_test_all_finite_f32(h_gbs.data(), h_gbs.size())) {
                             prep_m513_ok = false;
                         }
@@ -10253,7 +10308,7 @@ static void run_gate11_m7_cuda_regression(void) {
                                 double yr = 0.0;
                                 for (uint32_t d = 0u; d < dk_c; ++d) { w_row[d] += u * (double)hk[pa * dk_c + d]; yr += w_row[d] * (double)hq[pa * dk_c + d]; }
                                 double e = fabs((double)hy[pa * db_c + chc] - yr);
-                                if (e > wy_m513_err) wy_m513_err = e;
+                                wy_m513_err = scar_test_fmax_nan_prop_f64(wy_m513_err, e);
                             }
                             auto eval_c = [&]() -> double {
                                 cudaMemcpy(dwf, hw.data(), hw.size() * 4u, cudaMemcpyHostToDevice);
@@ -10267,9 +10322,12 @@ static void run_gate11_m7_cuda_regression(void) {
                             double rk = probe_gpu_central_fd_rel(dk, hk, h_dk, p_mid * dk_c + 11u,        eps_c, eval_c);
                             double rv = probe_gpu_central_fd_rel(dv, hv, h_dv, p_mid * db_c + (db_c - 1u), eps_c, eval_c);
                             double rb = probe_gpu_central_fd_rel(db, hb, h_db, p_mid * G_c  + gc,          eps_c, eval_c);
-                            double fdm = fmax(fmax(rq, rk), fmax(rv, rb));
-                            if (fdm > wy_m513_fd) wy_m513_fd = fdm;
-                            if (wy_m513_err > 1e-4 || fdm > 2e-3) ok = false;
+                            double fdm = scar_test_fmax_nan_prop_f64(
+                                scar_test_fmax_nan_prop_f64(rq, rk),
+                                scar_test_fmax_nan_prop_f64(rv, rb));
+                            wy_m513_fd = scar_test_fmax_nan_prop_f64(wy_m513_fd, fdm);
+                            if (!scar_test_err_within_f64(wy_m513_err, 1e-4) ||
+                                !scar_test_err_within_f64(fdm, 2e-3)) ok = false;
                         }
                         cudaFree(dq); cudaFree(dk); cudaFree(dv); cudaFree(db); cudaFree(dw0); cudaFree(dwf);
                         cudaFree(ddy); cudaFree(dyo); cudaFree(gdq); cudaFree(gdk); cudaFree(gdv); cudaFree(gdb);
@@ -10334,11 +10392,16 @@ static void run_gate11_m7_cuda_regression(void) {
                                 if (scar_ld_u32(&rec_gpu[sp_idx[s]]) != sp_bits[s]) p4_nd_ok = false;
                             }
                             for (size_t i = 0u; p4_nd_ok && i < total; ++i) {
-                                if (scar_ld_u32(&rec_cpu[i]) == scar_ld_u32(&rec_gpu[i])) continue;
+                                bool is_sp = (i == sp_idx[0] || i == sp_idx[1] || i == sp_idx[2] || i == sp_idx[3]);
+                                if (is_sp) {
+                                    if (scar_ld_u32(&rec_cpu[i]) != scar_ld_u32(&rec_gpu[i])) { p4_nd_ok = false; break; }
+                                    continue;
+                                }
                                 if (!scar_isfinite_f32(rec_cpu[i]) || !scar_isfinite_f32(rec_gpu[i])) { p4_nd_ok = false; break; }
+                                if (scar_ld_u32(&rec_cpu[i]) == scar_ld_u32(&rec_gpu[i])) continue;
                                 double r = fabs((double)rec_cpu[i] - (double)rec_gpu[i]) / fmax(fabs((double)rec_cpu[i]), 1e-6);
-                                if (r > p4_nd_max_rel) p4_nd_max_rel = r;
-                                if (r > 1e-5) p4_nd_ok = false;
+                                p4_nd_max_rel = scar_test_fmax_nan_prop_f64(p4_nd_max_rel, r);
+                                if (!scar_test_err_within_f64(r, 1e-5)) p4_nd_ok = false;
                             }
                         }
 
@@ -10395,11 +10458,11 @@ static void run_gate11_m7_cuda_regression(void) {
                         cudaMemcpyAsync(e_gpu.data(), d_e, e_gpu.size() * 4u, cudaMemcpyDeviceToHost, st_p4);
                         cudaStreamSynchronize(st_p4);
                         cudaFree(d_w); cudaFree(d_u); cudaFree(d_e);
-                        if (rc_p != 0) p4_proj_ok = false;
+                        if (rc_p != 0 || !scar_test_all_finite_f32(e_gpu.data(), e_gpu.size())) p4_proj_ok = false;
                         for (size_t i = 0u; p4_proj_ok && i < e_cpu.size(); ++i) {
                             double r = fabs((double)e_cpu[i] - (double)e_gpu[i]) / fmax(fabs((double)e_cpu[i]), 1e-12);
-                            if (r > p4_proj_max_rel) p4_proj_max_rel = r;
-                            if (r > 1e-6) p4_proj_ok = false;
+                            p4_proj_max_rel = scar_test_fmax_nan_prop_f64(p4_proj_max_rel, r);
+                            if (!scar_test_err_within_f64(r, 1e-6)) p4_proj_ok = false;
                         }
                     }
 
@@ -10526,7 +10589,8 @@ static void run_gate11_m7_cuda_regression(void) {
                                 uint32_t sb = scar_ld_u32(&src[i]), rb = scar_ld_u32(&rec[i]);
                                 if ((sb & 0x7F800000u) == 0x7F800000u || sb == SCAR_IEEE_F32_NEG_ZERO_BITS) {
                                     if (sb != rb) p5_tol_ok = false;
-                                } else if (fabs((double)src[i] - (double)rec[i]) > 0.05 + 1e-12) {
+                                } else if (!scar_isfinite_f32(rec[i]) ||
+                                           !scar_test_err_within_f64(fabs((double)src[i] - (double)rec[i]), 0.05 + 1e-12)) {
                                     p5_tol_ok = false;
                                 }
                             }
@@ -10640,7 +10704,8 @@ static void run_gate11_m7_cuda_regression(void) {
                                 uint32_t vb = scar_ld_u32(&vol[i]), rb = scar_ld_u32(&rec3[i]);
                                 if ((vb & 0x7F800000u) == 0x7F800000u || vb == SCAR_IEEE_F32_NEG_ZERO_BITS) {
                                     if (vb != rb) p5_3d_ok = false;
-                                } else if (fabs((double)vol[i] - (double)rec3[i]) > 1.5 + 1e-6) {
+                                } else if (!scar_isfinite_f32(rec3[i]) ||
+                                           !scar_test_err_within_f64(fabs((double)vol[i] - (double)rec3[i]), 1.5 + 1e-6)) {
                                     p5_3d_ok = false;
                                 }
                             }
@@ -10699,7 +10764,7 @@ static void run_gate11_m7_cuda_regression(void) {
 
 int main(void) {
     printf("========================================================================\n");
-    printf("  Sovereign Titan CUDA C++20 Verification Suite (Phases 2-4, Gates 1-10)\n");
+    printf("  Sovereign Titan CUDA C++20 Verification Suite (Phases 2-5, Gates 1-11.13)\n");
     printf("========================================================================\n");
 
     int dev_count = 0;

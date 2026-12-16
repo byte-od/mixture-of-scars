@@ -29,7 +29,6 @@ ifeq ($(UNAME_S),Darwin)
 else
     SHARED_EXT := so
     SHARED_LDFLAGS := -shared -Wl,-soname,libscar_codec.so
-    METAL_DYLIB_FLAGS := -shared
     RPATH_FLAG := -Wl,-rpath,'$$ORIGIN'
     HOST_LIBS := -lm -lpthread
 endif
@@ -150,7 +149,7 @@ $(BUILD)/scar.metallib: src/metal/scar_infer_shaders.metal $(C99_HDRS) | $(BUILD
 	xcrun -sdk macosx metal -fno-fast-math $(INCLUDES) -c src/metal/scar_infer_shaders.metal -o $(BUILD)/scar.air
 	xcrun -sdk macosx metallib $(BUILD)/scar.air -o $@
 
-$(BUILD)/libscar_metal_infer.dylib: src/metal/scar_metal_infer.mm src/metal/scar_scientific_metal.mm $(METAL_HDRS) $(BUILD)/libscar_codec.dylib | $(BUILD)
+$(BUILD)/libscar_metal_infer.dylib: src/metal/scar_metal_infer.mm src/metal/scar_scientific_metal.mm $(METAL_HDRS) $(BUILD)/libscar_codec.dylib $(if $(METAL_COMPILER),$(BUILD)/scar.metallib,) | $(BUILD)
 	$(CXX) $(CXXFLAGS_BASE) -fobjc-arc $(METAL_DYLIB_FLAGS) src/metal/scar_metal_infer.mm src/metal/scar_scientific_metal.mm $(BUILD)/libscar_codec.dylib -Wl,-rpath,@loader_path -framework Metal -framework Foundation -o $@
 
 $(BUILD)/scar_lean_metal: src/cli/scar_lean_main.c $(C99_HDRS) $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)

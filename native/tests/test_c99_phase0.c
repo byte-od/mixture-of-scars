@@ -5,7 +5,7 @@
  *   Gate 1: IEEE-754 Sterbenz-Dekker 2^E extremes (+-FLT_MAX, +-1e20, subnormals 1e-42, +-0.0, NaN),
  *           2^E unit pullback vs finite differences, C^1 rational ternary derivative, Tsallis-1.5 V=8192.
  *   Gate 2: Hardware SIMD (NEON/AVX2) FWHT-64 involution, E8+2bit Ternary GEMM vs scalar reference,
- *           and O(1) scar_e8_blocks_gather_f32 with uint64 Zero-Bleed masks.
+ *           and O(1) scar_e8_blocks_gather_bounded_f32 with uint64 Zero-Bleed masks.
  *   Gate 3: Unbounded scar_scache_biorth_recall_unbounded_f32 (M=192 > 128, D=384 > 256, 0 malloc).
  *   Gate 4: Zero-Gaussian scar_build_harmonic_unit_frame_f32 & Unrestricted-Rank (r=4,8,16,32,64)
  *           2x2 Schur + Strang Symplectic Cayley-Woodbury norm preservation + exact -dt inversion.
@@ -15,9 +15,8 @@
  *           O(1) 2-level Gosset E8 query (0.0 OOC leak), and < 1 ms GDPR 0x00 surgical wipe.
  *   Gate 7: libscar_corpus: .scarshard ("SCSHARD1") 4K..8K long horizons, Tsallis-1.5 PPMI (0 log(),
  *           S_form perp S_world), and linear-time Suffix Automaton O(|corpus| + |gen|) vs exact DP.
- *   Gate 8: .sfield.scar v9 ("SCARFDv9") 64B-aligned model build, zero-copy mmap CPU engine, F2 physical
- *           compaction (T_pulsos < B*T), strict SCache O(1) (delta_bytes == 0 across T=64..8192),
- *           0x00 vacuum abstention, <= 4 MiB PointScarFlow 3D, and lossless scar_expand_isometric!
+ *   Gate 8..19: .sfield.scar v9 zero-copy mmap CPU engine, F2 compaction, SCache O(1), 0x00 abstention,
+ *           PointScarFlow 3D, isometric expansion, Wave-2/M7/v7.0.1/DRY-1..4 regressions & scar-cli E2E.
  */
 
 #if !defined(_POSIX_C_SOURCE) || _POSIX_C_SOURCE < 200809L
@@ -72,7 +71,10 @@ static int test_gate1_math_2e_and_tsallis(void) {
     float nan_vec[8] = {scar_bits_to_f32(0x7FC00001u), -0.0f, +0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
     float nan_out[8];
     float zn = scar_unit_row_2e_f32(nan_vec, nan_out, 8, SCAR_UNIT_NORM_EPS_F32);
-    CHECK_TRUE(zn == 0.0f && scar_isfinite_f32(nan_out[0]), "NaN/zero row sanitization failed");
+    CHECK_TRUE(zn == 0.0f && scar_test_all_finite_f32(nan_out, 8u), "NaN/zero row sanitization failed");
+    for (int i = 0; i < 8; ++i) {
+        CHECK_TRUE(nan_out[i] == 0.0f, "NaN/zero row output lane non-zero");
+    }
 
     /* 2. Pullback scar_unit_row_bwd_2e_f32 vs central finite differences & tangent orthogonality */
     float x_fd[16], u_fd[16], dy[16], dx_ana[16];
@@ -82,10 +84,30 @@ static int test_gate1_math_2e_and_tsallis(void) {
     }
     scar_unit_row_2e_f32(x_fd, u_fd, 16, SCAR_UNIT_NORM_EPS_F32);
     scar_unit_row_bwd_2e_f32(x_fd, u_fd, dy, dx_ana, 16, SCAR_UNIT_NORM_EPS_F32);
+    CHECK_TRUE(scar_test_all_finite_f32(dx_ana, 16u), "Pullback produced non-finite gradient");
 
-    double dot_tan = 0.0;
-    for (int i = 0; i < 16; ++i) dot_tan += (double)dx_ana[i] * (double)x_fd[i];
-    CHECK_TRUE(fabs(dot_tan) < 1e-5, "Riemannian tangent orthogonality <dx, x> == 0 failed");
+    double dot_tan = 0.0, dx_n2 = 0.0, max_fd_err = 0.0;
+    const float eps_fd = 1.0e-3f;
+    for (int i = 0; i < 16; ++i) {
+        dot_tan += (double)dx_ana[i] * (double)x_fd[i];
+        dx_n2   += (double)dx_ana[i] * (double)dx_ana[i];
+        float xp[16], xm[16], up[16], um[16];
+        memcpy(xp, x_fd, sizeof(x_fd));
+        memcpy(xm, x_fd, sizeof(x_fd));
+        xp[i] += eps_fd;
+        xm[i] -= eps_fd;
+        scar_unit_row_2e_f32(xp, up, 16, SCAR_UNIT_NORM_EPS_F32);
+        scar_unit_row_2e_f32(xm, um, 16, SCAR_UNIT_NORM_EPS_F32);
+        double lp = 0.0, lm = 0.0;
+        for (int j = 0; j < 16; ++j) {
+            lp += (double)dy[j] * (double)up[j];
+            lm += (double)dy[j] * (double)um[j];
+        }
+        double fd_i = (lp - lm) / (2.0 * (double)eps_fd);
+        max_fd_err = scar_test_fmax_nan_prop_f64(max_fd_err, fabs((double)dx_ana[i] - fd_i));
+    }
+    CHECK_TRUE(dx_n2 > 1e-4 && fabs(dot_tan) < 1e-5 && scar_test_err_within_f64(max_fd_err, 5e-3),
+               "Riemannian tangent orthogonality or central-FD pullback verification failed");
 
     /* 3. Rational C^1 ternary derivative positivity & boundedness */
     float p0 = scar_rational_c1_ternary_psi_prime(0.0f, 0.5f);
@@ -171,9 +193,9 @@ static int test_gate2_simd_e8_gemm_and_gather(void) {
     float max_inv_err = 0.0f;
     for (int i = 0; i < 256; ++i) {
         float e = fabsf(x_work[i] - x_orig[i]);
-        if (e > max_inv_err) max_inv_err = e;
+        max_inv_err = scar_test_fmax_nan_prop_f32(max_inv_err, e);
     }
-    CHECK_TRUE(max_inv_err < 1e-6f, "SIMD FWHT-64 orthogonal involution failed");
+    CHECK_TRUE(scar_test_err_within_f64((double)max_inv_err, 1e-6), "SIMD FWHT-64 orthogonal involution failed");
 
     /* E8 + 2-bit Ternary GEMM exact match vs explicit scalar formula */
     const int N = 3, I = 128, O = 64, r_s = 8;
@@ -223,9 +245,9 @@ static int test_gate2_simd_e8_gemm_and_gather(void) {
     float max_gemm_diff = 0.0f;
     for (int i = 0; i < N * O; ++i) {
         float d = fabsf(y_simd[i] - y_ref[i]);
-        if (d > max_gemm_diff) max_gemm_diff = d;
+        max_gemm_diff = scar_test_fmax_nan_prop_f32(max_gemm_diff, d);
     }
-    CHECK_TRUE(max_gemm_diff < 1e-5f, "SIMD E8+Ternary GEMM parity vs scalar reference failed");
+    CHECK_TRUE(scar_test_err_within_f64((double)max_gemm_diff, 1e-5), "SIMD E8+Ternary GEMM parity vs scalar reference failed");
 
     /* BUG-18: Unaligned r_s in {5, 13} with (r_s+3)>>2 stride & 0xAA (-1.0f) trailing-slot poison */
     {
@@ -277,12 +299,12 @@ static int test_gate2_simd_e8_gemm_and_gather(void) {
                     for (int r = 0; r < rs_u; ++r) db_v += zt[r] * scar_unpack_ternary_elem(tb_u + (size_t)o * tb_stride, (size_t)r);
                     float ref_v = de8 * (tau / sqrtf((float)I)) + db_v * (gam / sqrtf((float)(I * rs_u)));
                     float d = fabsf(y_simd[n * O + o] - ref_v);
-                    if (d > max_u_diff) max_u_diff = d;
+                    max_u_diff = scar_test_fmax_nan_prop_f32(max_u_diff, d);
                 }
             }
             free(ta_u);
             free(tb_u);
-            CHECK_TRUE(max_u_diff < 1e-5f, "BUG-18 unaligned r_s SIMD E8+Ternary GEMM failed trailing-slot masking");
+            CHECK_TRUE(scar_test_err_within_f64((double)max_u_diff, 1e-5), "BUG-18 unaligned r_s SIMD E8+Ternary GEMM failed trailing-slot masking");
         }
     }
 
@@ -294,8 +316,23 @@ static int test_gate2_simd_e8_gemm_and_gather(void) {
     int64_t q_idx[2] = {2, 1};
     float g_out[2 * 64];
     scar_e8_blocks_gather_bounded_f32(g_codes, g_scales, g_zmasks, 3u, q_idx, 2u, g_out);
+    CHECK_TRUE(scar_test_all_finite_f32(g_out, 128u), "Non-finite output in scar_e8_blocks_gather_bounded_f32");
     for (int i = 0; i < 32; ++i) {
-        CHECK_TRUE(g_out[i] == 0.0f, "Zero-Bleed lower 32-bit mask failed in scar_e8_blocks_gather_f32");
+        CHECK_TRUE(g_out[i] == 0.0f, "Zero-Bleed lower 32-bit mask failed in scar_e8_blocks_gather_bounded_f32");
+    }
+    /* Non-vacuous check: upper 32 unmasked lanes of block 2 must match exact decoded E8 * scale */
+    {
+        float g_ref2[64];
+        int64_t q_ref2[1] = {2};
+        uint64_t no_mask[3] = {0ULL, 0ULL, 0ULL};
+        scar_e8_blocks_gather_bounded_f32(g_codes, g_scales, no_mask, 3u, q_ref2, 1u, g_ref2);
+        double hi_energy = 0.0;
+        for (int i = 32; i < 64; ++i) {
+            CHECK_TRUE(scar_f32_to_bits(g_out[i]) == scar_f32_to_bits(g_ref2[i]),
+                       "Unmasked upper 32 lanes of scar_e8_blocks_gather_bounded_f32 mismatch");
+            hi_energy += (double)g_out[i] * (double)g_out[i];
+        }
+        CHECK_TRUE(hi_energy > 1.0, "Unmasked upper 32 lanes of block 2 unexpectedly collapsed to zero");
     }
     for (int i = 0; i < 64; ++i) {
         CHECK_TRUE(g_out[64 + i] == 0.0f, "Gate G0 zero-scale block gather failed");
@@ -408,8 +445,8 @@ static int test_gate3_unbounded_biorth_recall(void) {
                 for (int r = 0; r < 6; ++r)  dv += v_a[r * 6 + i] * v_a[r * 6 + j];
                 double eu = fabs(du - ((i == j) ? 1.0 : 0.0));
                 double ev = fabs(dv - ((i == j) ? 1.0 : 0.0));
-                if (eu > max_utu) max_utu = eu;
-                if (ev > max_vtv) max_vtv = ev;
+                max_utu = scar_test_fmax_nan_prop_f64(max_utu, eu);
+                max_vtv = scar_test_fmax_nan_prop_f64(max_vtv, ev);
             }
         }
         for (int r = 0; r < 16; ++r) {
@@ -417,10 +454,12 @@ static int test_gate3_unbounded_biorth_recall(void) {
                 double rec = 0.0;
                 for (int k = 0; k < 6; ++k) rec += u_a[r * 6 + k] * s_a[k] * v_a[c * 6 + k];
                 double er = fabs(rec - w_a[r * 6 + c]);
-                if (er > max_rec) max_rec = er;
+                max_rec = scar_test_fmax_nan_prop_f64(max_rec, er);
             }
         }
-        CHECK_TRUE(max_utu < 1e-10 && max_vtv < 1e-10 && max_rec < 1e-10,
+        CHECK_TRUE(scar_test_err_within_f64(max_utu, 1e-10) &&
+                   scar_test_err_within_f64(max_vtv, 1e-10) &&
+                   scar_test_err_within_f64(max_rec, 1e-10),
                    "BUG-28 Jacobi SVD rank-deficient U^T U / V^T V / reconstruction failed");
 
         /* Case B: All-zero 12x4 matrix */
@@ -434,10 +473,10 @@ static int test_gate3_unbounded_biorth_recall(void) {
                 double d = 0.0;
                 for (int r = 0; r < 12; ++r) d += u_z[r * 4 + i] * u_z[r * 4 + j];
                 double e = fabs(d - ((i == j) ? 1.0 : 0.0));
-                if (e > max_uz) max_uz = e;
+                max_uz = scar_test_fmax_nan_prop_f64(max_uz, e);
             }
         }
-        CHECK_TRUE(max_uz < 1e-10, "BUG-28 Jacobi SVD zero matrix U^T U == I failed");
+        CHECK_TRUE(scar_test_err_within_f64(max_uz, 1e-10), "BUG-28 Jacobi SVD zero matrix U^T U == I failed");
 
         /* Case C: 1e200 and 1e-200 extreme scaling with in-place u_out == w_in */
         const double svd_ext[2] = {1.0e200, 1.0e-200};
@@ -460,11 +499,11 @@ static int test_gate3_unbounded_biorth_recall(void) {
                     double d = 0.0;
                     for (int r = 0; r < 12; ++r) d += w_ip[r * 4 + i] * w_ip[r * 4 + j];
                     double e = fabs(d - ((i == j) ? 1.0 : 0.0));
-                    if (e > max_uip) max_uip = e;
+                    max_uip = scar_test_fmax_nan_prop_f64(max_uip, e);
                 }
             }
-            CHECK_TRUE(max_uip < 1e-10 && isfinite(s_ip[0]) &&
-                       fabs(s_ip[0] - s_ref[0] * svd_ext[ei]) <= 1e-10 * fabs(s_ref[0] * svd_ext[ei]),
+            CHECK_TRUE(scar_test_err_within_f64(max_uip, 1e-10) && isfinite(s_ip[0]) &&
+                       scar_test_err_within_f64(fabs(s_ip[0] - s_ref[0] * svd_ext[ei]), 1e-10 * fabs(s_ref[0] * svd_ext[ei])),
                        "BUG-28 Jacobi SVD 1e200/1e-200 in-place check failed");
         }
     }
@@ -487,10 +526,10 @@ static int test_gate4_harmonic_and_cayley_schur(void) {
             float d = 0.0f;
             for (int c = 0; c < 64; ++c) d += f_orth[i * 64 + c] * f_orth[j * 64 + c];
             float err = fabsf(d - ((i == j) ? 1.0f : 0.0f));
-            if (err > max_off) max_off = err;
+            max_off = scar_test_fmax_nan_prop_f32(max_off, err);
         }
     }
-    CHECK_TRUE(max_off < 1e-5f, "MGS2 harmonic orthonormal frame orthogonality failed");
+    CHECK_TRUE(scar_test_err_within_f64((double)max_off, 1e-5), "MGS2 harmonic orthonormal frame orthogonality failed");
 
     /* 2. Overcomplete MUB/Hadamard tight frame (rows > cols) */
     float f_over[256 * 64];
@@ -1179,7 +1218,9 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
         CHECK_TRUE(st.total_allocated_bytes == base_scache_bytes && st.arena_ptr == base_arena_ptr,
                    "SCache O(1) delta_bytes != 0 violation!");
         CHECK_TRUE(n_pulses < 2u * T, "F2 physical compaction failed to coalesce predictable runs");
-        CHECK_TRUE(scar_isfinite_f32(logits[0]) && scar_isfinite_f32(probs[0]), "Non-finite logits/probs");
+        CHECK_TRUE(scar_test_all_finite_f32(logits, (size_t)(2u * T * 256u)) &&
+                   scar_test_all_finite_f32(probs,  (size_t)(2u * T * 256u)),
+                   "Non-finite logits/probs");
 
         free(seq); free(logits); free(probs); free(acts);
     }
@@ -1240,33 +1281,31 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
         unlink(bad_uscar);
     }
 
-    /* Verify lossless isometric expansion (CWD-independent CLI probe + direct API fallback, asymmetric 64 -> 128/192/128, c=2->4) */
+    /* Verify lossless isometric expansion via scar_expand_isometric CLI (fail-closed, asymmetric 64 -> 128/192/128, c=2->4) */
     {
-        const char* expand_bin = NULL;
-        if (access("build_san/scar_expand_isometric", X_OK) == 0) {
-            expand_bin = "build_san/scar_expand_isometric";
-        } else if (access("build/scar_expand_isometric", X_OK) == 0) {
-            expand_bin = "build/scar_expand_isometric";
-        } else if (access("native/build/scar_expand_isometric", X_OK) == 0) {
-            expand_bin = "native/build/scar_expand_isometric";
-        }
-        if (expand_bin != NULL) {
+        const char* exp_cands[4] = {
+            "build_san/scar_expand_isometric",
+            "./scar_expand_isometric",
+            "build/scar_expand_isometric",
+            "native/build/scar_expand_isometric"
+        };
+        const char* expand_bin = scar_test_find_cli_bin(exp_cands, 4u);
+        CHECK_TRUE(expand_bin != NULL, "scar_expand_isometric CLI binary not found");
+        {
             char cmd[2048];
             snprintf(cmd, sizeof(cmd),
                      "%s %s %s --d-form 128 --d-world 192 --d-bus 128 --d-key 128 --cycles 4 >/dev/null",
                      expand_bin, sfield_64, sfield_128);
             CHECK_TRUE(system(cmd) == 0, "scar_expand_isometric CLI execution failed");
-        } else {
-            CHECK_TRUE(scar_expand_model_v9_isometric(sfield_64, sfield_128, 128u, 192u, 128u, 128u, 4u) == 0,
-                       "scar_expand_model_v9_isometric fallback failed");
         }
 
         ScarCpuEngine* eng128 = NULL;
         CHECK_TRUE(scar_cpu_engine_load_mmap(sfield_128, NULL, &eng128) == 0, "Failed loading expanded v9 model");
 
         ScarBusStateO1 st64, st128;
-        scar_cpu_bus_state_init(eng,    1u, &st64);
-        scar_cpu_bus_state_init(eng128, 1u, &st128);
+        CHECK_TRUE(scar_cpu_bus_state_init(eng,    1u, &st64) == 0 &&
+                   scar_cpu_bus_state_init(eng128, 1u, &st128) == 0,
+                   "Isometric bus state init failed");
 
         const char* test_msg_str = "\x02ScarField Isometric\x03 Test 2026!";
         const uint8_t* test_msg = (const uint8_t*)test_msg_str;
@@ -1274,8 +1313,9 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
         uint8_t a64[32], a128[32];
         uint32_t np64 = 0u, np128 = 0u;
 
-        scar_cpu_forward_sequence(eng,    &st64,  test_msg, 1u, 32u, l64,  p64,  a64,  &np64);
-        scar_cpu_forward_sequence(eng128, &st128, test_msg, 1u, 32u, l128, p128, a128, &np128);
+        CHECK_TRUE(scar_cpu_forward_sequence(eng,    &st64,  test_msg, 1u, 32u, l64,  p64,  a64,  &np64) == 0 &&
+                   scar_cpu_forward_sequence(eng128, &st128, test_msg, 1u, 32u, l128, p128, a128, &np128) == 0,
+                   "Isometric forward sequence failed");
 
         float cos_iso = scar_test_cos_f32(l64, l128, 32u * 256u);
         CHECK_TRUE(np64 == np128 && cos_iso > 0.999999f, "Isometric geodesic expansion logit parity failed");
@@ -1302,7 +1342,7 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
         char sfield_vac[512];
         (void)scar_fmt_tmp_path(sfield_vac, sizeof(sfield_vac), "scar_test_v9_vac_%d.sfield.scar", pid);
         ScarEngineConfig vcfg = cfg;
-        scar_build_crystal_model_v9(sfield_vac, &vcfg, NULL, 0u);
+        CHECK_TRUE(scar_build_crystal_model_v9(sfield_vac, &vcfg, NULL, 0u) == 0, "vac crystal build failed");
         /* Zero out world & bus anchors in mmap so semantic support == 0.0 < vacuum_kappa (0.15) */
         ScarMmapView vmv;
         CHECK_TRUE(scar_mmap_open(sfield_vac, 1, &vmv) == 0, "vac mmap open failed");
@@ -1310,12 +1350,15 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
         ScarFieldHeaderV9 vh;
         memcpy(&vh, vb, sizeof(vh));
         ScarTensorDescV9* vds = (ScarTensorDescV9*)(void*)(vb + vh.desc_offset);
+        int found_vac_anc = 0;
         for (uint32_t i = 0; i < vh.num_descriptors; ++i) {
             if (vds[i].layer_id == SCAR_LID_OUT_WORLD_ANCHORS || vds[i].layer_id == SCAR_LID_OUT_BUS_ANCHORS) {
                 memset(vb + vds[i].byte_offset, 0, (size_t)vds[i].byte_len);
                 vds[i].tensor_crc32 = scar_crc32_compute(vb + vds[i].byte_offset, (size_t)vds[i].byte_len, 0u);
+                found_vac_anc++;
             }
         }
+        CHECK_TRUE(found_vac_anc == 2, "vac anchor descriptors missing");
         memcpy(vb, &vh, sizeof(vh));
         scar_test_reseal_v9_hdr_payload_only(vb, vmv.byte_len);
         scar_mmap_close(&vmv);
@@ -1323,12 +1366,14 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
         ScarCpuEngine* veng = NULL;
         CHECK_TRUE(scar_cpu_engine_load_mmap(sfield_vac, NULL, &veng) == 0, "vac engine load failed");
         ScarBusStateO1 vst;
-        scar_cpu_bus_state_init(veng, 1u, &vst);
+        CHECK_TRUE(scar_cpu_bus_state_init(veng, 1u, &vst) == 0, "vac bus init failed");
         const char* q_ooc_str = "UNKNOWN!";
         const uint8_t* q_ooc = (const uint8_t*)q_ooc_str;
         float vl[8 * 256], vp[8 * 256];
         uint8_t va[8];
-        scar_cpu_forward_sequence(veng, &vst, q_ooc, 1u, 8u, vl, vp, va, NULL);
+        memset(va, 0xFF, sizeof(va));
+        CHECK_TRUE(scar_cpu_forward_sequence(veng, &vst, q_ooc, 1u, 8u, vl, vp, va, NULL) == 0,
+                   "vac forward failed");
         for (int t = 0; t < 8; ++t) {
             CHECK_TRUE(va[t] == 0x00u, "world_gated 0x00 vacuum abstention failed");
         }
@@ -1665,10 +1710,11 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                 ScarCpuEngine* ev0 = NULL;
                 CHECK_TRUE(scar_cpu_engine_load_mmap(pv3_03, NULL, &ev0) == 0 && ev0 != NULL, "V3-03 load0 failed");
                 ScarBusStateO1 sv0;
-                scar_cpu_bus_state_init(ev0, 1u, &sv0);
+                CHECK_TRUE(scar_cpu_bus_state_init(ev0, 1u, &sv0) == 0, "V3-03 bus0 init failed");
                 const uint8_t seq1[4] = {'A', 'B', 'C', 'D'};
                 float log0[4 * 300];
-                scar_cpu_forward_sequence(ev0, &sv0, seq1, 1u, 4u, log0, NULL, NULL, NULL);
+                CHECK_TRUE(scar_cpu_forward_sequence(ev0, &sv0, seq1, 1u, 4u, log0, NULL, NULL, NULL) == 0,
+                           "V3-03 forward0 failed");
                 /* Find current winning token win_v at t=0, copy its anchors to v=256 and negate all other anchors! */
                 uint32_t win_v = 1u;
                 float win_l = log0[1];
@@ -1710,7 +1756,7 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                 ScarCpuEngine* ev3 = NULL;
                 CHECK_TRUE(scar_cpu_engine_load_mmap(pv3_03, NULL, &ev3) == 0 && ev3 != NULL, "V3-03 load1 failed");
                 ScarBusStateO1 sv3;
-                scar_cpu_bus_state_init(ev3, 1u, &sv3);
+                CHECK_TRUE(scar_cpu_bus_state_init(ev3, 1u, &sv3) == 0, "V3-03 bus3 init failed");
                 float prb3[4 * 300];
                 uint8_t act3[4] = {0, 0, 0, 0};
                 CHECK_TRUE(scar_cpu_forward_sequence(ev3, &sv3, seq1, 1u, 4u, NULL, prb3, act3, NULL) == 0,
@@ -1970,14 +2016,27 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                 ScarFieldHeaderV9 h16;
                 memcpy(&h16, b16, sizeof(h16));
                 ScarTensorDescV9* d16 = (ScarTensorDescV9*)(void*)(b16 + h16.desc_offset);
+                int found_ff0 = 0, found_tb0 = 0;
+                uint32_t ff0_rank = 0u;
                 for (uint32_t i = 0u; i < h16.num_descriptors; ++i) {
                     if (d16[i].layer_id == SCAR_LID_FLOW_F_E8(0)) {
-                        d16[i].rows = 64u; /* < 2 * df = 128 -> base_rank = 0! */
+                        d16[i].rows = 64u; /* < 2 * df = 128; also shrink FLOW_F_TB(0) below so scar_v9_tern_pair_ok passes and hits rows % (2*df) != 0! */
                         d16[i].byte_len = scar_op_e8_bytes(64u, d16[i].cols);
-                        d16[i].rank = 0u;
                         d16[i].tensor_crc32 = scar_crc32_compute(b16 + d16[i].byte_offset, (size_t)d16[i].byte_len, 0u);
+                        ff0_rank = d16[i].rank;
+                        found_ff0 = 1;
                     }
                 }
+                for (uint32_t i = 0u; i < h16.num_descriptors; ++i) {
+                    if (d16[i].layer_id == SCAR_LID_FLOW_F_TB(0)) {
+                        d16[i].rows = 64u;
+                        d16[i].byte_len = scar_op_tb_bytes(64u, ff0_rank);
+                        d16[i].tensor_crc32 = scar_crc32_compute(b16 + d16[i].byte_offset, (size_t)d16[i].byte_len, 0u);
+                        found_tb0 = 1;
+                    }
+                }
+                CHECK_TRUE(found_ff0 == 1 && found_tb0 == 1 && ff0_rank > 0u,
+                           "V3-16 FLOW_F_E8(0)/FLOW_F_TB(0) descriptors missing");
                 memcpy(b16, &h16, sizeof(h16));
                 scar_test_reseal_v9_hdr_payload_only(b16, mv16.byte_len);
                 scar_mmap_close(&mv16);
@@ -2276,7 +2335,7 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                     float g_out[64];
                     scar_e8_blocks_gather_bounded_f32(g_codes, g_sc, NULL, 1u, g_idx, 1u, g_out);
                     for (int i = 0; i < 64; ++i) {
-                        CHECK_TRUE(scar_isfinite_f32(g_out[i]), "V7-METAL-C99-01 scar_e8_blocks_gather_f32 overflowed on FLT_MAX scale!");
+                        CHECK_TRUE(scar_isfinite_f32(g_out[i]), "V7-METAL-C99-01 scar_e8_blocks_gather_bounded_f32 overflowed on FLT_MAX scale!");
                     }
 
                     /* Crafted .scar v6 buffer with NaN block scale -> rejected on decode */
@@ -2922,25 +2981,27 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                                        scar_cpu_engine_load_mmap(p_sf_cg2, NULL, &ecg2) == 0,
                                        "V4-03 load failed");
                             ScarBusStateO1 scg0, scg2;
-                            scar_cpu_bus_state_init(ecg0, 1u, &scg0);
-                            scar_cpu_bus_state_init(ecg2, 1u, &scg2);
+                            CHECK_TRUE(scar_cpu_bus_state_init(ecg0, 1u, &scg0) == 0 &&
+                                       scar_cpu_bus_state_init(ecg2, 1u, &scg2) == 0,
+                                       "V4-03 bus init failed");
                             const uint8_t sq_cg[4] = {'S', 'C', 'A', 'R'};
                             float l_cg0[4 * 256], l_cg2[4 * 256];
-                            scar_cpu_forward_sequence(ecg0, &scg0, sq_cg, 1u, 4u, l_cg0, NULL, NULL, NULL);
-                            scar_cpu_forward_sequence(ecg2, &scg2, sq_cg, 1u, 4u, l_cg2, NULL, NULL, NULL);
+                            CHECK_TRUE(scar_cpu_forward_sequence(ecg0, &scg0, sq_cg, 1u, 4u, l_cg0, NULL, NULL, NULL) == 0 &&
+                                       scar_cpu_forward_sequence(ecg2, &scg2, sq_cg, 1u, 4u, l_cg2, NULL, NULL, NULL) == 0,
+                                       "V4-03 forward failed");
                             float max_cg_diff = 0.0f;
                             for (int i = 0; i < 4 * 256; ++i) {
-                                float dfv = fabsf(l_cg0[i] - l_cg2[i]);
-                                if (dfv > max_cg_diff) max_cg_diff = dfv;
+                                max_cg_diff = scar_test_fmax_nan_prop_f32(max_cg_diff, fabsf(l_cg0[i] - l_cg2[i]));
                             }
-                            CHECK_TRUE(max_cg_diff > 0.05f, "V4-03 cap_gain (head_scalars[4]) had zero effect on forward logits!");
+                            CHECK_TRUE(scar_isfinite_f32(max_cg_diff) && max_cg_diff > 0.05f,
+                                       "V4-03 cap_gain (head_scalars[4]) had zero effect on forward logits!");
                             scar_cpu_bus_state_free(&scg0);
                             scar_cpu_bus_state_free(&scg2);
                             scar_cpu_engine_free(ecg0);
                             scar_cpu_engine_free(ecg2);
                             unlink(p_sf_cg0);
 
-                            /* V4-07 (.sfield.scar v9): Duplicate layer_id and overlapping tensor byte_offset rejected */
+                            /* V4-07 (.sfield.scar v9): Duplicate layer_id and overlapping tensor byte_offset rejected (with valid tensor_crc32!) */
                             {
                                 ScarMmapView mvv9;
                                 CHECK_TRUE(scar_mmap_open(p_sf_cg2, 1, &mvv9) == 0, "V4-07 v9 open failed");
@@ -2949,9 +3010,10 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                                 memcpy(&hv9, bv9, sizeof(hv9));
                                 ScarTensorDescV9* dv9 = (ScarTensorDescV9*)(void*)(bv9 + hv9.desc_offset);
                                 uint64_t saved_off1 = dv9[1].byte_offset;
-                                dv9[1].byte_offset = dv9[0].byte_offset; /* overlap! */
+                                uint32_t saved_crc1 = dv9[1].tensor_crc32;
+                                dv9[1].byte_offset = dv9[0].byte_offset; /* overlap with valid recomputed tensor_crc32! */
                                 memcpy(bv9, &hv9, sizeof(hv9));
-                                scar_test_reseal_v9_hdr_payload_only(bv9, mvv9.byte_len);
+                                scar_test_reseal_v9_crcs(bv9, mvv9.byte_len);
                                 scar_mmap_close(&mvv9);
 
                                 ScarCpuEngine* e_ov = NULL;
@@ -2964,9 +3026,10 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                                 memcpy(&hv9, bv9, sizeof(hv9));
                                 dv9 = (ScarTensorDescV9*)(void*)(bv9 + hv9.desc_offset);
                                 dv9[1].byte_offset = saved_off1;
+                                dv9[1].tensor_crc32 = saved_crc1;
                                 dv9[1].layer_id = dv9[0].layer_id; /* duplicate layer_id! */
                                 memcpy(bv9, &hv9, sizeof(hv9));
-                                scar_test_reseal_v9_hdr_payload_only(bv9, mvv9.byte_len);
+                                scar_test_reseal_v9_crcs(bv9, mvv9.byte_len);
                                 scar_mmap_close(&mvv9);
                                 CHECK_TRUE(scar_cpu_engine_load_mmap(p_sf_cg2, NULL, &e_ov) != 0,
                                            "V4-07 .sfield.scar v9 failed to reject duplicate layer_id!");
@@ -2978,24 +3041,52 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                             scar_default_config(&cv1k, 64u);
                             cv1k.vocab_size = 1024u;
                             CHECK_TRUE(scar_build_crystal_model_v9(p_sf_v1k, &cv1k, NULL, 0u) == 0, "V4-08 V=1024 build failed");
-                            /* Force tokens 1 and 256 (which both map to non-vacuum byte 1!) to tie at top */
+                            /* Probe winning token on sq_cg, then force tokens 1 and 256 (both map to byte 1!) to tie at top */
                             {
+                                ScarCpuEngine* ep1k = NULL;
+                                CHECK_TRUE(scar_cpu_engine_load_mmap(p_sf_v1k, NULL, &ep1k) == 0 && ep1k != NULL, "V4-08 probe load failed");
+                                ScarBusStateO1 sp1k;
+                                CHECK_TRUE(scar_cpu_bus_state_init(ep1k, 1u, &sp1k) == 0, "V4-08 probe bus failed");
+                                float* lp1k = (float*)malloc(4u * 1024u * sizeof(float));
+                                CHECK_TRUE(lp1k != NULL &&
+                                           scar_cpu_forward_sequence(ep1k, &sp1k, sq_cg, 1u, 4u, lp1k, NULL, NULL, NULL) == 0,
+                                           "V4-08 probe forward failed");
+                                uint32_t win_1k = 1u;
+                                float win_l1k = lp1k[3u * 1024u + 1u];
+                                for (uint32_t v = 2u; v < 1024u; ++v) {
+                                    if (lp1k[3u * 1024u + v] > win_l1k) { win_l1k = lp1k[3u * 1024u + v]; win_1k = v; }
+                                }
+                                free(lp1k);
+                                scar_cpu_bus_state_free(&sp1k);
+                                scar_cpu_engine_free(ep1k);
+
                                 ScarMmapView mvv1k;
                                 CHECK_TRUE(scar_mmap_open(p_sf_v1k, 1, &mvv1k) == 0, "V4-08 V=1024 open failed");
                                 uint8_t* b1k = (uint8_t*)mvv1k.base_ptr;
                                 ScarFieldHeaderV9 h1k;
                                 memcpy(&h1k, b1k, sizeof(h1k));
                                 ScarTensorDescV9* d1k = (ScarTensorDescV9*)(void*)(b1k + h1k.desc_offset);
+                                int found_anc1k = 0;
                                 for (uint32_t i = 0u; i < h1k.num_descriptors; ++i) {
                                     if (d1k[i].layer_id == SCAR_LID_OUT_FORM_ANCHORS ||
                                         d1k[i].layer_id == SCAR_LID_OUT_WORLD_ANCHORS ||
                                         d1k[i].layer_id == SCAR_LID_OUT_BUS_ANCHORS) {
                                         float* anc = (float*)(void*)(b1k + d1k[i].byte_offset);
-                                        memcpy(anc + (size_t)256u * d1k[i].cols, anc + (size_t)1u * d1k[i].cols,
-                                               (size_t)d1k[i].cols * sizeof(float));
+                                        uint32_t cols = d1k[i].cols;
+                                        float win_row[64];
+                                        memcpy(win_row, anc + (size_t)win_1k * cols, cols * sizeof(float));
+                                        for (uint32_t v = 0u; v < 1024u; ++v) {
+                                            if (v == 1u || v == 256u) {
+                                                memcpy(anc + (size_t)v * cols, win_row, cols * sizeof(float));
+                                            } else if (v != 2u && v != 3u && v != 4u) {
+                                                for (uint32_t c = 0u; c < cols; ++c) anc[(size_t)v * cols + c] = -win_row[c];
+                                            }
+                                        }
                                         d1k[i].tensor_crc32 = scar_crc32_compute(anc, (size_t)d1k[i].byte_len, 0u);
+                                        found_anc1k++;
                                     }
                                 }
+                                CHECK_TRUE(found_anc1k == 3, "V4-08 anchor descriptors missing");
                                 memcpy(b1k, &h1k, sizeof(h1k));
                                 scar_test_reseal_v9_hdr_payload_only(b1k, mvv1k.byte_len);
                                 scar_mmap_close(&mvv1k);
@@ -3003,7 +3094,7 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                             ScarCpuEngine* ev1k = NULL;
                             CHECK_TRUE(scar_cpu_engine_load_mmap(p_sf_v1k, NULL, &ev1k) == 0 && ev1k != NULL, "V4-08 V=1024 load failed");
                             ScarBusStateO1 sv1k;
-                            scar_cpu_bus_state_init(ev1k, 1u, &sv1k);
+                            CHECK_TRUE(scar_cpu_bus_state_init(ev1k, 1u, &sv1k) == 0, "V4-08 bus init failed");
                             VirtualGhostJumpDelta gj_bad_dw, gj_ok_1k;
                             CHECK_TRUE(scar_ghost_jump_init(&gj_bad_dw, 4u, 1u, 128u) == 0 &&
                                        scar_ghost_jump_init(&gj_ok_1k, 4u, 1u, 64u) == 0,
@@ -3013,18 +3104,21 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                             CHECK_TRUE(scar_cpu_speculative_ghost_jump(ev1k, &sv1k, &gj_bad_dw, sq_cg, 4u, 0.25f, gj_best1k, gj_sc1k) != 0,
                                        "V4-08 CPU Ghost-Jump failed to reject gj.d_world != dw!");
                             CHECK_TRUE(scar_cpu_speculative_ghost_jump(ev1k, &sv1k, &gj_ok_1k, sq_cg, 4u, 0.25f, gj_best1k, gj_sc1k) == 0 &&
-                                       gj_best1k[0] != 0u && scar_isfinite_f32(gj_sc1k[0]),
+                                       gj_best1k[0] != 0u && scar_test_all_finite_f32(gj_sc1k, 4u),
                                        "V4-08 CPU Ghost-Jump failed at V=1024!");
-                            /* Inspect internal cand_bytes at off_cand_bytes (offset 24 in ScarGhostArenaHeader == 128u) */
-                            size_t off_cand_v4 = 0u;
-                            memcpy(&off_cand_v4, (const uint8_t*)gj_ok_1k.delta_arena + 24u, sizeof(size_t));
-                            const uint8_t* cand4 = (const uint8_t*)gj_ok_1k.delta_arena + off_cand_v4;
+                            /* Inspect internal cand_bytes via canonical ScarGhostArenaHeader (zero raw offset!) */
+                            ScarGhostArenaHeader gj_hdr_v4;
+                            memcpy(&gj_hdr_v4, gj_ok_1k.delta_arena, sizeof(gj_hdr_v4));
+                            const uint8_t* cand4 = (const uint8_t*)gj_ok_1k.delta_arena + gj_hdr_v4.off_cand_bytes;
+                            int has_byte1 = 0;
                             for (int a = 0; a < 4; ++a) {
                                 CHECK_TRUE(cand4[a] != 0u, "V4-08 Ghost-Jump emitted 0x00 vacuum branch starter!");
+                                if (cand4[a] == 1u) has_byte1 = 1;
                                 for (int b = a + 1; b < 4; ++b) {
                                     CHECK_TRUE(cand4[a] != cand4[b], "V4-08 Ghost-Jump emitted duplicate mapped starter bytes at V=1024!");
                                 }
                             }
+                            CHECK_TRUE(has_byte1 == 1, "V4-08 forced top tie tokens (1, 256 -> byte 1) did not appear in starters!");
                             scar_ghost_jump_free(&gj_bad_dw);
                             scar_ghost_jump_free(&gj_ok_1k);
                             scar_cpu_bus_state_free(&sv1k);
@@ -3078,7 +3172,7 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                                 uint32_t mid_a = 0u;
                                 uint32_t mid_b = 1u;
 
-                                /* Case 1: Unwiped cartridge with r_eff == 0 must be rejected everywhere */
+                                /* Case 1: Unwiped cartridge with r_eff == 0 (preserving non-zero slot_crc32!) must be rejected everywhere */
                                 uint8_t* bu2 = (uint8_t*)mvu2.base_ptr;
                                 UScarHeaderV2 hu2;
                                 memcpy(&hu2, bu2, sizeof(hu2));
@@ -3086,7 +3180,7 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                                 uint16_t saved_reff = metas2[mid_a].r_eff;
                                 uint32_t saved_scrc = metas2[mid_a].slot_crc32;
                                 metas2[mid_a].r_eff = 0u;
-                                metas2[mid_a].slot_crc32 = 0u;
+                                /* Keep valid non-zero saved_scrc so rejection is genuinely triggered by r_eff == 0u (not slot_crc32 == 0u)! */
                                 scar_test_reseal_uscar_v2_crcs(bu2, mvu2.byte_len);
                                 out_bd2[0] = 99.0f;
                                 out_res2[0] = 99.0f;
@@ -3881,9 +3975,9 @@ static int test_gate10_wave2_unified_scars_and_scouts(void) {
         float max_diff = 0.0f;
         for (size_t i = 0u; i < 48u * 256u; ++i) {
             float d = fabsf(lbuf_b[i] - lbuf_a[i]);
-            if (d > max_diff) max_diff = d;
+            max_diff = scar_test_fmax_nan_prop_f32(max_diff, d);
         }
-        CHECK_TRUE(max_diff > 1e-4f, "Gate 10b: pure-scar mixer gate (tau==0, gamma>0) had no effect!");
+        CHECK_TRUE(scar_isfinite_f32(max_diff) && max_diff > 1e-4f, "Gate 10b: pure-scar mixer gate (tau==0, gamma>0) had no finite effect!");
     }
 
     /* 10c. Lean (d=64, rs=5) -> Titan (d=128, M=2, rs=5) Day-0 handoff_logit_cos >= 0.999999 + masked MIX TA/TB */
@@ -4023,7 +4117,11 @@ static int test_gate10_wave2_unified_scars_and_scouts(void) {
                            slive.total_allocated_bytes == b0, "Gate 10d: live d1024 forward or O(1) invariant failed");
                 scar_cpu_bus_state_free(&slive);
                 scar_cpu_engine_free(elive);
+            } else {
+                printf("       -> [Gate 10d] [SKIP] %s is a Git-LFS pointer stub (optional live legacy check skipped)\n", live_leg);
             }
+        } else {
+            printf("       -> [Gate 10d] [SKIP] Optional live legacy crystal not present locally (skipped)\n");
         }
     }
 
@@ -4381,9 +4479,7 @@ static int test_gate11_operator_core_and_2d_scar_codec(void) {
                     }
                 }
                 if (si == 0 && mode == 1) {
-                    g11_sp1d_e8 = h1.num_spikes; g11_sp2d_e8 = h2.num_spikes;
-                    g11_b1d_e8  = l1;            g11_b2d_e8  = l2;
-                    g11_rmse1d  = rmse1;         g11_rmse2d  = rmse2;
+                    g11_rmse1d = rmse1; g11_rmse2d = rmse2;
                 }
                 /* On uniform-scale low-rank matrix (si==0/1), compare spikes/bytes on equal scale too */
                 free(buf1);
@@ -4749,11 +4845,8 @@ static int test_gate11_operator_core_and_2d_scar_codec(void) {
 
     /* 11f: scar-cli 2D E2E round-trip & Law-10 fail-closed checks */
     {
-        const char* cli_cands[4] = { "build_san/scar-cli", "build/scar-cli", "./scar-cli", "native/build/scar-cli" };
-        const char* cli_bin = NULL;
-        for (int ci = 0; ci < 4; ++ci) {
-            if (access(cli_cands[ci], X_OK) == 0) { cli_bin = cli_cands[ci]; break; }
-        }
+        const char* cli_cands[4] = { "build_san/scar-cli", "./scar-cli", "build/scar-cli", "native/build/scar-cli" };
+        const char* cli_bin = scar_test_find_cli_bin(cli_cands, 4u);
         CHECK_TRUE(cli_bin != NULL, "Gate 11f: scar-cli binary not found");
 
         char p_in[512], p_sc[512], p_out[512], cmd[2048];
@@ -4813,7 +4906,8 @@ static int test_gate11_operator_core_and_2d_scar_codec(void) {
         };
         for (int bi = 0; bi < 7; ++bi) {
             snprintf(cmd, sizeof(cmd), "%s compress %s %s %s >/dev/null 2>&1", cli_bin, p_in, p_sc, bad_flags[bi]);
-            CHECK_TRUE(system(cmd) != 0, "Gate 11f: scar-cli failed to reject invalid 2D CLI flags");
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
+                       "Gate 11f: scar-cli failed to cleanly reject invalid 2D CLI flags");
         }
         unlink(p_in); unlink(p_sc); unlink(p_out);
     }
@@ -5890,11 +5984,8 @@ static int test_gate14_stage_a3_sc2dscar_v3_and_unified_codec(void) {
         }
 
         /* scar-cli info verification on SC2DSCAR v2, SCARNDv1, SZR6 v1, and SZR6 v2 */
-        const char* cli_cands[4] = { "build_san/scar-cli", "build/scar-cli", "./scar-cli", "native/build/scar-cli" };
-        const char* cli_bin = NULL;
-        for (int ci = 0; ci < 4; ++ci) {
-            if (access(cli_cands[ci], X_OK) == 0) { cli_bin = cli_cands[ci]; break; }
-        }
+        const char* cli_cands[4] = { "build_san/scar-cli", "./scar-cli", "build/scar-cli", "native/build/scar-cli" };
+        const char* cli_bin = scar_test_find_cli_bin(cli_cands, 4u);
         CHECK_TRUE(cli_bin != NULL, "Gate 14c: scar-cli binary not found");
 
         int pid = (int)getpid();
@@ -5984,7 +6075,8 @@ static int test_gate14_stage_a3_sc2dscar_v3_and_unified_codec(void) {
             CHECK_TRUE(fb != NULL && fwrite(bad, 1u, z2l, fb) == z2l, "Gate 14c: write forged z2 A failed");
             fclose(fb);
             snprintf(cmd, sizeof(cmd), "%s info %s >/dev/null 2>&1", cli_bin, p_bad);
-            CHECK_TRUE(system(cmd) != 0, "Gate 14c: scar-cli info failed to reject SZR6 v2 outer/inner numel mismatch");
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
+                       "Gate 14c: scar-cli info failed to cleanly reject SZR6 v2 outer/inner numel mismatch");
 
             /* Forgery B & C on a patched SZR6 v2 (F32 with 16-byte patch section) */
             size_t pay_off = 64u + SCAR_ALIGN64(3u * sizeof(uint64_t));
@@ -6008,7 +6100,8 @@ static int test_gate14_stage_a3_sc2dscar_v3_and_unified_codec(void) {
             CHECK_TRUE(fb != NULL && fwrite(pbuf, 1u, patched_len, fb) == patched_len, "Gate 14c: write forged z2 B failed");
             fclose(fb);
             snprintf(cmd, sizeof(cmd), "%s info %s >/dev/null 2>&1", cli_bin, p_bad);
-            CHECK_TRUE(system(cmd) != 0, "Gate 14c: scar-cli info failed to reject SZR6 v2 U64 patch flag on F32");
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
+                       "Gate 14c: scar-cli info failed to cleanly reject SZR6 v2 U64 patch flag on F32");
 
             /* Forgery C: F32 with SCAR_ZND_FLAG_F64_PATCH but OOB patch elem_idx == 0xFFFFFFFFu */
             zh.zflags = (zh.zflags & ~SCAR_ZND_FLAG_EXACT_ELEM_U64) | SCAR_ZND_FLAG_F64_PATCH;
@@ -6019,7 +6112,8 @@ static int test_gate14_stage_a3_sc2dscar_v3_and_unified_codec(void) {
             CHECK_TRUE(fb != NULL && fwrite(pbuf, 1u, patched_len, fb) == patched_len, "Gate 14c: write forged z2 C failed");
             fclose(fb);
             snprintf(cmd, sizeof(cmd), "%s info %s >/dev/null 2>&1", cli_bin, p_bad);
-            CHECK_TRUE(system(cmd) != 0, "Gate 14c: scar-cli info failed to reject SZR6 v2 OOB patch elem_idx");
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
+                       "Gate 14c: scar-cli info failed to cleanly reject SZR6 v2 OOB patch elem_idx");
 
             /* Forgery D (Round-2): non-raw SZR6 v2 with patch_len == 0 && patch_crc32 != 0 must be rejected by BOTH decoder & CLI */
             memcpy(bad, z2b, z2l);
@@ -6032,7 +6126,8 @@ static int test_gate14_stage_a3_sc2dscar_v3_and_unified_codec(void) {
             CHECK_TRUE(fb != NULL && fwrite(bad, 1u, z2l, fb) == z2l, "Gate 14c: write forged z2 D failed");
             fclose(fb);
             snprintf(cmd, sizeof(cmd), "%s info %s >/dev/null 2>&1", cli_bin, p_bad);
-            CHECK_TRUE(system(cmd) != 0, "Gate 14c: scar-cli info failed to reject non-raw patch_len==0 && patch_crc32!=0");
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
+                       "Gate 14c: scar-cli info failed to cleanly reject non-raw patch_len==0 && patch_crc32!=0");
             float* dec_chk = (float*)malloc(n3 * sizeof(float));
             CHECK_TRUE(dec_chk != NULL, "Gate 14c: OOM dec_chk");
             ScarStrideView sv_chk;
@@ -6182,16 +6277,12 @@ static int test_gate15_m71_rank_enforcement_and_organ_counts(void) {
         const char* cli_cands[4] = {
             "./build_san/scar-cli", "./scar-cli", "./build/scar-cli", "./native/build/scar-cli"
         };
-        const char* cli_bin = NULL;
-        for (int ci = 0; ci < 4; ++ci) {
-            if (access(cli_cands[ci], X_OK) == 0) { cli_bin = cli_cands[ci]; break; }
-        }
+        const char* cli_bin = scar_test_find_cli_bin(cli_cands, 4u);
         CHECK_TRUE(cli_bin != NULL, "Gate 15a: scar-cli binary not found!");
         {
             char cmd[1024];
             snprintf(cmd, sizeof(cmd), "%s build-v9 %s --dim 64 --cycles 1 --scar-rank 0 >/dev/null 2>&1", cli_bin, p_cli_bad);
-            int rc0 = system(cmd);
-            CHECK_TRUE(rc0 != -1 && WIFEXITED(rc0) && WEXITSTATUS(rc0) > 0 && WEXITSTATUS(rc0) < 126,
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
                        "Gate 15a: scar-cli build-v9 accepted --scar-rank 0!");
             snprintf(cmd, sizeof(cmd), "%s build-v9 %s --dim 64 --cycles 1 --scar-rank 4 >/dev/null 2>&1", cli_bin, p_cli_ok);
             int rc4 = system(cmd);
@@ -6731,10 +6822,10 @@ static int test_gate16_m72_dry_raw_bypass_and_interop(void) {
                                "Gate 16b: NaN hole residual non-zero");
                 } else {
                     float ar = fabsf(m_nan_res[i]);
-                    if (ar > max_abs_res) max_abs_res = ar;
+                    max_abs_res = scar_test_fmax_nan_prop_f32(max_abs_res, ar);
                 }
             }
-            CHECK_TRUE(max_abs_res < 1e-3f,
+            CHECK_TRUE(scar_test_err_within_f64((double)max_abs_res, 1e-3),
                        "Gate 16b: rank-2 16x16 25% NaN holes residual >= 1e-3f");
         }
 
@@ -6795,7 +6886,7 @@ static int test_gate16_m72_dry_raw_bypass_and_interop(void) {
                    scar_zarr3_decode_f32(z2buf, z2len, dec3, n3) == n3,
                    "Gate 16c: scar_zarr3_decode_f32 failed cross-delegating SZR6 v2");
         for (size_t i = 0u; i < n3; ++i) {
-            CHECK_TRUE(scar_isfinite_f32(dec3[i]) && fabsf(v3[i] - dec3[i]) <= 0.15f,
+            CHECK_TRUE(scar_isfinite_f32(dec3[i]) && fabsf(v3[i] - dec3[i]) <= 0.055f,
                        "Gate 16c: SZR6 v2 via v1 decoder tolerance exceeded");
         }
         free(z2buf);
@@ -6863,11 +6954,8 @@ static int test_gate16_m72_dry_raw_bypass_and_interop(void) {
 
     /* 16d: scar-cli E2E (--sci2d O(1) bindable, --nd, --zarr, universal decompress, RAW_BYPASS info, fail-closed) */
     {
-        const char* cli_cands[4] = { "build_san/scar-cli", "build/scar-cli", "./scar-cli", "native/build/scar-cli" };
-        const char* cli_bin = NULL;
-        for (int ci = 0; ci < 4; ++ci) {
-            if (access(cli_cands[ci], X_OK) == 0) { cli_bin = cli_cands[ci]; break; }
-        }
+        const char* cli_cands[4] = { "build_san/scar-cli", "./scar-cli", "build/scar-cli", "native/build/scar-cli" };
+        const char* cli_bin = scar_test_find_cli_bin(cli_cands, 4u);
         CHECK_TRUE(cli_bin != NULL, "Gate 16d: scar-cli binary not found");
 
         int pid = (int)getpid();
@@ -6944,7 +7032,7 @@ static int test_gate16_m72_dry_raw_bypass_and_interop(void) {
         CHECK_TRUE(fp && fread(fdec, sizeof(float), n3d, fp) == n3d, "Gate 16d: read dec nd failed");
         fclose(fp);
         for (size_t i = 0u; i < n3d; ++i) {
-            CHECK_TRUE(scar_isfinite_f32(fdec[i]) && fabsf(f3d[i] - fdec[i]) <= 0.15f,
+            CHECK_TRUE(scar_isfinite_f32(fdec[i]) && fabsf(f3d[i] - fdec[i]) <= 0.055f,
                        "Gate 16d: --nd abs_tol violated");
         }
 
@@ -6959,7 +7047,7 @@ static int test_gate16_m72_dry_raw_bypass_and_interop(void) {
         CHECK_TRUE(fp && fread(fdec, sizeof(float), n3d, fp) == n3d, "Gate 16d: read dec szr6 v2 failed");
         fclose(fp);
         for (size_t i = 0u; i < n3d; ++i) {
-            CHECK_TRUE(scar_isfinite_f32(fdec[i]) && fabsf(f3d[i] - fdec[i]) <= 0.15f,
+            CHECK_TRUE(scar_isfinite_f32(fdec[i]) && fabsf(f3d[i] - fdec[i]) <= 0.055f,
                        "Gate 16d: --nd --zarr abs_tol violated");
         }
 
@@ -6978,11 +7066,14 @@ static int test_gate16_m72_dry_raw_bypass_and_interop(void) {
 
         /* Fail-closed CLI rejections */
         snprintf(cmd, sizeof(cmd), "%s compress %s %s --sci2d >/dev/null 2>&1", cli_bin, p_in2d, p_sci2d);
-        CHECK_TRUE(system(cmd) != 0, "Gate 16d: scar-cli accepted --sci2d without --rows/--cols");
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
+                   "Gate 16d: scar-cli accepted --sci2d without --rows/--cols");
         snprintf(cmd, sizeof(cmd), "%s compress %s %s --nd 4,8 >/dev/null 2>&1", cli_bin, p_in3d, p_nd);
-        CHECK_TRUE(system(cmd) != 0, "Gate 16d: scar-cli accepted --nd with < 3 dims");
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
+                   "Gate 16d: scar-cli accepted --nd with < 3 dims");
         snprintf(cmd, sizeof(cmd), "%s compress %s %s --codec bogus >/dev/null 2>&1", cli_bin, p_in2d, p_sci2d);
-        CHECK_TRUE(system(cmd) != 0, "Gate 16d: scar-cli accepted unknown --codec");
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
+                   "Gate 16d: scar-cli accepted unknown --codec");
 
         unlink(p_in2d); unlink(p_in3d); unlink(p_inraw);
         unlink(p_sci2d); unlink(p_nd); unlink(p_z2); unlink(p_raw); unlink(p_dec);
@@ -7201,11 +7292,8 @@ static int test_gate17_v7_tri_role_audit_regressions(void) {
 
     /* 17c (PAIR-01): scar-cli 0-ULP lossless default on --sci2d/--nd, --max-spikes, RAW_BYPASS info & gather */
     {
-        const char* cli_cands[4] = { "build_san/scar-cli", "build/scar-cli", "./scar-cli", "native/build/scar-cli" };
-        const char* cli_bin = NULL;
-        for (int ci = 0; ci < 4; ++ci) {
-            if (access(cli_cands[ci], X_OK) == 0) { cli_bin = cli_cands[ci]; break; }
-        }
+        const char* cli_cands[4] = { "build_san/scar-cli", "./scar-cli", "build/scar-cli", "native/build/scar-cli" };
+        const char* cli_bin = scar_test_find_cli_bin(cli_cands, 4u);
         CHECK_TRUE(cli_bin != NULL, "Gate 17c: scar-cli binary not found");
 
         char p_in2d[512], p_in3d[512], p_tiny2[512], p_tiny3[512];
@@ -7266,13 +7354,17 @@ static int test_gate17_v7_tri_role_audit_regressions(void) {
         snprintf(cmd, sizeof(cmd), "%s compress %s %s --rows 16 --cols 128 --sci2d --max-spikes 4 >/dev/null 2>&1", cli_bin, p_in2d, p_s2cap);
         CHECK_TRUE(system(cmd) == 0, "Gate 17c: --sci2d --max-spikes 4 failed");
         snprintf(cmd, sizeof(cmd), "%s compress %s %s --max-spikes 4 >/dev/null 2>&1", cli_bin, p_in2d, p_s2cap);
-        CHECK_TRUE(system(cmd) != 0, "Gate 17c: accepted --max-spikes without --sci2d/--nd");
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
+                   "Gate 17c: accepted --max-spikes without --sci2d/--nd");
         snprintf(cmd, sizeof(cmd), "%s compress %s %s --rows 16 --cols 128 --sci2d --zarr --max-spikes 4 >/dev/null 2>&1", cli_bin, p_in2d, p_s2cap);
-        CHECK_TRUE(system(cmd) != 0, "Gate 17c: accepted --max-spikes with --zarr");
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
+                   "Gate 17c: accepted --max-spikes with --zarr");
         snprintf(cmd, sizeof(cmd), "%s compress %s %s --rows 16 --cols 128 --sci2d --max-spikes 4 --rel-err 0.05 >/dev/null 2>&1", cli_bin, p_in2d, p_s2cap);
-        CHECK_TRUE(system(cmd) != 0, "Gate 17c: V701-PAIR-01 accepted --max-spikes with --rel-err > 0");
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
+                   "Gate 17c: V701-PAIR-01 accepted --max-spikes with --rel-err > 0");
         snprintf(cmd, sizeof(cmd), "%s compress %s %s --rows 16 --cols 128 --sci2d --max-spikes 4 --abs-tol 0.1 >/dev/null 2>&1", cli_bin, p_in2d, p_s2cap);
-        CHECK_TRUE(system(cmd) != 0, "Gate 17c: V701-PAIR-01 accepted --max-spikes with --abs-tol > 0");
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
+                   "Gate 17c: V701-PAIR-01 accepted --max-spikes with --abs-tol > 0");
 
         /* 4. SC2DSCAR v2 RAW_BYPASS and SCARNDv1 RAW_BYPASS reported by `scar-cli info` */
         snprintf(cmd, sizeof(cmd), "%s compress %s %s --rows 2 --cols 4 --sci2d >%s 2>&1", cli_bin, p_tiny2, p_t2s, p_info);
@@ -7308,11 +7400,11 @@ static int test_gate17_v7_tri_role_audit_regressions(void) {
                    "Gate 17c: PAIR-01 scar-cli gather output mismatch!");
         fclose(fp);
         snprintf(cmd, sizeof(cmd), "%s gather %s %s --row 99 --col-block 0 >/dev/null 2>&1", cli_bin, p_s2, p_blk);
-        CHECK_TRUE(system(cmd) != 0, "Gate 17c: scar-cli gather accepted OOB --row 99");
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 17c: scar-cli gather accepted OOB --row 99");
         snprintf(cmd, sizeof(cmd), "%s compress %s %s --rows 16 --cols 128 >/dev/null 2>&1", cli_bin, p_in2d, p_v3);
         CHECK_TRUE(system(cmd) == 0, "Gate 17c: bare --rows/--cols v3 compress failed");
         snprintf(cmd, sizeof(cmd), "%s gather %s %s --row 0 --col-block 0 >/dev/null 2>&1", cli_bin, p_v3, p_blk);
-        CHECK_TRUE(system(cmd) != 0, "Gate 17c: scar-cli gather accepted SC2DSCAR v3 container");
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 17c: scar-cli gather accepted SC2DSCAR v3 container");
 
         unlink(p_in2d); unlink(p_in3d); unlink(p_tiny2); unlink(p_tiny3);
         unlink(p_s2); unlink(p_s2cap); unlink(p_v3); unlink(p_nd); unlink(p_t2s); unlink(p_t3s);
@@ -7515,14 +7607,10 @@ static int test_gate18_v701_r2_tri_role_regressions(void) {
 
     /* 18a (R2-SYS-01): scar-cli & scar_expand_isometric reject mmap self-aliasing without SIGBUS or truncation */
     {
-        const char* cli_cands[4] = { "build_san/scar-cli", "build/scar-cli", "./scar-cli", "native/build/scar-cli" };
-        const char* exp_cands[4] = { "build_san/scar_expand_isometric", "build/scar_expand_isometric", "./scar_expand_isometric", "native/build/scar_expand_isometric" };
-        const char* cli_bin = NULL;
-        const char* exp_bin = NULL;
-        for (int i = 0; i < 4; ++i) {
-            if (cli_bin == NULL && access(cli_cands[i], X_OK) == 0) cli_bin = cli_cands[i];
-            if (exp_bin == NULL && access(exp_cands[i], X_OK) == 0) exp_bin = exp_cands[i];
-        }
+        const char* cli_cands[4] = { "build_san/scar-cli", "./scar-cli", "build/scar-cli", "native/build/scar-cli" };
+        const char* exp_cands[4] = { "build_san/scar_expand_isometric", "./scar_expand_isometric", "build/scar_expand_isometric", "native/build/scar_expand_isometric" };
+        const char* cli_bin = scar_test_find_cli_bin(cli_cands, 4u);
+        const char* exp_bin = scar_test_find_cli_bin(exp_cands, 4u);
         CHECK_TRUE(cli_bin != NULL && exp_bin != NULL, "Gate 18a: scar-cli or scar_expand_isometric not found");
 
         char p_corp[512], p_corp_lnk[512], p_f32[512], p_sci[512], p_v9[512], cmd[2048];
@@ -7547,14 +7635,12 @@ static int test_gate18_v701_r2_tri_role_regressions(void) {
         CHECK_TRUE(len0 == kCorpBytes && crc0 != 0u, "Gate 18a: initial corp crc failed");
 
         snprintf(cmd, sizeof(cmd), "%s pack-shard %s %s >/dev/null 2>&1", cli_bin, p_corp, p_corp);
-        int rc1 = system(cmd);
-        CHECK_TRUE(rc1 != -1 && WIFEXITED(rc1) && WEXITSTATUS(rc1) != 0 &&
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)) &&
                    g18_file_crc32(p_corp, &len1) == crc0 && len1 == len0,
                    "Gate 18a: pack-shard self-alias crashed or corrupted input!");
 
         snprintf(cmd, sizeof(cmd), "%s pack-shard %s %s >/dev/null 2>&1", cli_bin, p_corp, p_corp_lnk);
-        int rc2 = system(cmd);
-        CHECK_TRUE(rc2 != -1 && WIFEXITED(rc2) && WEXITSTATUS(rc2) != 0 &&
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)) &&
                    g18_file_crc32(p_corp, &len1) == crc0 && len1 == len0,
                    "Gate 18a: pack-shard symlink-alias crashed or corrupted input!");
 
@@ -7565,8 +7651,7 @@ static int test_gate18_v701_r2_tri_role_regressions(void) {
         uint32_t f32_crc = g18_file_crc32(p_f32, &len0);
 
         snprintf(cmd, sizeof(cmd), "%s compress %s %s --rows 8 --cols 64 --sci2d >/dev/null 2>&1", cli_bin, p_f32, p_f32);
-        int rc3 = system(cmd);
-        CHECK_TRUE(rc3 != -1 && WIFEXITED(rc3) && WEXITSTATUS(rc3) != 0 &&
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)) &&
                    g18_file_crc32(p_f32, &len1) == f32_crc && len1 == len0,
                    "Gate 18a: compress self-alias corrupted input!");
 
@@ -7576,14 +7661,12 @@ static int test_gate18_v701_r2_tri_role_regressions(void) {
         uint32_t sci_crc = g18_file_crc32(p_sci, &len0);
 
         snprintf(cmd, sizeof(cmd), "%s decompress %s %s >/dev/null 2>&1", cli_bin, p_sci, p_sci);
-        int rc5 = system(cmd);
-        CHECK_TRUE(rc5 != -1 && WIFEXITED(rc5) && WEXITSTATUS(rc5) != 0 &&
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)) &&
                    g18_file_crc32(p_sci, &len1) == sci_crc && len1 == len0,
                    "Gate 18a: decompress self-alias corrupted input!");
 
         snprintf(cmd, sizeof(cmd), "%s gather %s %s --row 0 --col-block 0 >/dev/null 2>&1", cli_bin, p_sci, p_sci);
-        int rc6 = system(cmd);
-        CHECK_TRUE(rc6 != -1 && WIFEXITED(rc6) && WEXITSTATUS(rc6) != 0 &&
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)) &&
                    g18_file_crc32(p_sci, &len1) == sci_crc && len1 == len0,
                    "Gate 18a: gather self-alias corrupted input!");
 
@@ -7596,14 +7679,12 @@ static int test_gate18_v701_r2_tri_role_regressions(void) {
         uint32_t v9_crc = g18_file_crc32(p_v9, &len0);
 
         snprintf(cmd, sizeof(cmd), "%s point3d %s %s --points 16 --steps 2 >/dev/null 2>&1", cli_bin, p_v9, p_v9);
-        int rc7 = system(cmd);
-        CHECK_TRUE(rc7 != -1 && WIFEXITED(rc7) && WEXITSTATUS(rc7) != 0 &&
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)) &&
                    g18_file_crc32(p_v9, &len1) == v9_crc && len1 == len0,
                    "Gate 18a: point3d self-alias corrupted input!");
 
         snprintf(cmd, sizeof(cmd), "%s %s %s --d-world 128 >/dev/null 2>&1", exp_bin, p_v9, p_v9);
-        int rc8 = system(cmd);
-        CHECK_TRUE(rc8 != -1 && WIFEXITED(rc8) && WEXITSTATUS(rc8) != 0 &&
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)) &&
                    g18_file_crc32(p_v9, &len1) == v9_crc && len1 == len0,
                    "Gate 18a: scar_expand_isometric self-alias corrupted input!");
 
@@ -8105,7 +8186,8 @@ static int test_gate19_dry_waves1to4_p0_regressions(void) {
                    "Gate 19d: matching dim verification failed");
         CHECK_TRUE(uscar_v2_verify_or_create_for_dim(p_us, 128u, 128u, 4u, 8u, 4u, 1, 1) == -4,
                    "Gate 19d: mismatched dim must return -4");
-        if (chmod(p_us, 0444) == 0) {
+        CHECK_TRUE(chmod(p_us, 0444) == 0, "Gate 19d: chmod 0444 failed");
+        {
             int ro_ok = uscar_v2_verify_or_create_for_dim(p_us, 64u, 64u, 4u, 8u, 4u, 0, 0);
             int rw_rej = uscar_v2_verify_or_create_for_dim(p_us, 64u, 64u, 4u, 8u, 4u, 1, 0);
             (void)chmod(p_us, 0644);
@@ -8376,9 +8458,9 @@ static int test_gate19_dry_waves1to4_p0_regressions(void) {
             float max_ov_diff = 0.0f;
             for (int k = 0; k < 64; ++k) {
                 float d = fabsf(ov_buf[k + 1] - ref_buf[k]);
-                if (d > max_ov_diff) max_ov_diff = d;
+                max_ov_diff = scar_test_fmax_nan_prop_f32(max_ov_diff, d);
             }
-            CHECK_TRUE(max_ov_diff == 0.0f,
+            CHECK_TRUE(scar_test_err_within_f64((double)max_ov_diff, 0.0),
                        "Gate 19f (ADV-R3 #3): GoldenSlice overlapping src/dst diverged");
 
             /* d_world > INT32_MAX must no-op cleanly without copying or truncating */

@@ -21,7 +21,13 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#if !defined(_WIN32)
+#include <sys/stat.h>
+#include <sys/wait.h>
+#include <unistd.h>
+#endif
 
 #ifdef __cplusplus
 extern "C" {
@@ -41,16 +47,85 @@ static inline double scar_test_now_ms(void) {
     return scar_monotonic_ms();
 }
 
-static inline double scar_test_wall_sec(void) {
-    return scar_monotonic_seconds();
-}
-
 static inline int scar_test_all_finite_f32(const float* x, size_t n) {
     if (x == NULL) return (n == 0u) ? 1 : 0;
     for (size_t i = 0u; i < n; ++i) {
         if (!scar_isfinite_f32(x[i])) return 0;
     }
     return 1;
+}
+
+/* NaN/Inf-propagating max: NEVER swallows NaN like IEEE fmax/fmaxf or `if (v > cur)` */
+static inline double scar_test_fmax_nan_prop_f64(double cur, double val) {
+    if (!scar_isfinite_f64(cur) || !scar_isfinite_f64(val)) {
+        return (double)scar_bits_to_f32(SCAR_IEEE_F32_QNAN_BITS);
+    }
+    return (val > cur) ? val : cur;
+}
+
+static inline float scar_test_fmax_nan_prop_f32(float cur, float val) {
+    if (!scar_isfinite_f32(cur) || !scar_isfinite_f32(val)) {
+        return scar_bits_to_f32(SCAR_IEEE_F32_QNAN_BITS);
+    }
+    return (val > cur) ? val : cur;
+}
+
+/* NaN-safe non-negative bounded error check: returns 1 iff val, tol finite and 0 <= val <= tol */
+static inline int scar_test_err_within_f64(double val, double tol) {
+    return (scar_isfinite_f64(val) && scar_isfinite_f64(tol) &&
+            val >= 0.0 && tol >= 0.0 && val <= tol) ? 1 : 0;
+}
+
+/* Single-source CLI executable resolver for out-of-tree CMake (SCAR_TEST_BIN_DIR), build_san, and build/ */
+static inline const char* scar_test_find_cli_bin(const char* const* cands, size_t n_cands) {
+    if (cands == NULL) return NULL;
+#if !defined(_WIN32)
+    {
+        const char* env_dir = getenv("SCAR_TEST_BIN_DIR");
+        if (env_dir != NULL && env_dir[0] != '\0') {
+            static char s_cli_ring[8][512];
+            static unsigned s_cli_slot = 0u;
+            const char* base = NULL;
+            for (size_t i = 0u; i < n_cands; ++i) {
+                if (cands[i] != NULL && cands[i][0] != '\0') {
+                    const char* slash = strrchr(cands[i], '/');
+                    base = (slash != NULL) ? (slash + 1) : cands[i];
+                    break;
+                }
+            }
+            if (base == NULL || base[0] == '\0') return NULL;
+            char* dst = s_cli_ring[s_cli_slot & 7u];
+            s_cli_slot = (s_cli_slot + 1u) & 7u;
+            int n = snprintf(dst, 512u, "%s/%s", env_dir, base);
+            struct stat st;
+            if (n > 0 && (size_t)n < 512u &&
+                stat(dst, &st) == 0 && S_ISREG(st.st_mode) && access(dst, X_OK) == 0) {
+                return dst;
+            }
+            return NULL; /* Fail-closed: never fall back to stale Makefile build/ when SCAR_TEST_BIN_DIR is set */
+        }
+    }
+    for (size_t i = 0u; i < n_cands; ++i) {
+        struct stat st;
+        if (cands[i] != NULL && stat(cands[i], &st) == 0 &&
+            S_ISREG(st.st_mode) && access(cands[i], X_OK) == 0) {
+            return cands[i];
+        }
+    }
+#else
+    (void)n_cands;
+#endif
+    return NULL;
+}
+
+/* Fail-closed negative CLI exit check: rejects SIGSEGV/SIGABRT and shell 126/127 */
+static inline int scar_test_cli_rejected_cleanly(int sys_rc) {
+#if !defined(_WIN32)
+    return (sys_rc != -1 && WIFEXITED(sys_rc) &&
+            WEXITSTATUS(sys_rc) > 0 && WEXITSTATUS(sys_rc) < 126) ? 1 : 0;
+#else
+    return (sys_rc != 0) ? 1 : 0;
+#endif
 }
 
 static inline float scar_test_cos_f32(const float* a, const float* b, size_t n) {
@@ -69,8 +144,8 @@ static inline double scar_test_cos_strict_f64(const float* a, const float* b, si
         na  += va * va;
         nb  += vb * vb;
     }
-    if (na <= 1e-30 && nb <= 1e-30) return 1.0;
-    if (na <= 1e-30 || nb <= 1e-30) return 0.0;
+    if (na <= SCAR_UNIT_NORM_SQ_EPS_F64 && nb <= SCAR_UNIT_NORM_SQ_EPS_F64) return 1.0;
+    if (na <= SCAR_UNIT_NORM_SQ_EPS_F64 || nb <= SCAR_UNIT_NORM_SQ_EPS_F64) return 0.0;
     return dot / (sqrt(na) * sqrt(nb));
 }
 
@@ -78,7 +153,8 @@ static inline void scar_test_reseal_v9_hdr_payload_only(uint8_t* base, size_t fi
     if (base == NULL || file_len < sizeof(ScarFieldHeaderV9)) return;
     ScarFieldHeaderV9 hdr;
     memcpy(&hdr, base, sizeof(hdr));
-    hdr.payload_crc32 = scar_crc32_compute(base + 64u, file_len - 64u, 0u);
+    hdr.payload_crc32 = scar_crc32_compute(base + sizeof(ScarFieldHeaderV9),
+                                           file_len - sizeof(ScarFieldHeaderV9), 0u);
     hdr.hdr_crc32 = scar_crc32_compute(&hdr, offsetof(ScarFieldHeaderV9, hdr_crc32), 0u);
     memcpy(base, &hdr, sizeof(hdr));
 }
@@ -87,13 +163,14 @@ static inline void scar_test_reseal_v9_crcs(uint8_t* base, size_t file_len) {
     if (base == NULL || file_len < sizeof(ScarFieldHeaderV9)) return;
     ScarFieldHeaderV9 hdr;
     memcpy(&hdr, base, sizeof(hdr));
-    if (hdr.desc_offset >= 64ULL && hdr.desc_offset <= (uint64_t)file_len &&
+    if (hdr.desc_offset >= (uint64_t)sizeof(ScarFieldHeaderV9) &&
+        hdr.desc_offset <= (uint64_t)file_len &&
         (uint64_t)hdr.num_descriptors <= ((uint64_t)file_len - hdr.desc_offset) / sizeof(ScarTensorDescV9)) {
         for (uint32_t i = 0u; i < hdr.num_descriptors; ++i) {
             size_t doff = (size_t)hdr.desc_offset + (size_t)i * sizeof(ScarTensorDescV9);
             ScarTensorDescV9 d;
             memcpy(&d, base + doff, sizeof(d));
-            if (d.byte_offset >= 64ULL &&
+            if (d.byte_offset >= (uint64_t)sizeof(ScarFieldHeaderV9) &&
                 d.byte_offset <= (uint64_t)file_len &&
                 d.byte_len <= (uint64_t)file_len - d.byte_offset) {
                 d.tensor_crc32 = scar_crc32_compute(
@@ -119,7 +196,8 @@ static inline void scar_test_reseal_uscar_v2_crcs(uint8_t* base, size_t file_len
     if (base == NULL || file_len < sizeof(UScarHeaderV2)) return;
     UScarHeaderV2 hdr;
     memcpy(&hdr, base, sizeof(hdr));
-    hdr.payload_crc32 = scar_crc32_compute(base + 64u, file_len - 64u, 0u);
+    hdr.payload_crc32 = scar_crc32_compute(base + sizeof(UScarHeaderV2),
+                                           file_len - sizeof(UScarHeaderV2), 0u);
     hdr.hdr_crc32 = scar_crc32_compute(&hdr, offsetof(UScarHeaderV2, hdr_crc32), 0u);
     memcpy(base, &hdr, sizeof(hdr));
 }

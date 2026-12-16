@@ -12,6 +12,25 @@ if [[ ! -d "${SHARD_DIR}" || -L "${SHARD_DIR}" ]]; then
   echo "[FAIL] Missing or symlink shard directory: ${SHARD_DIR}" >&2
   exit 1
 fi
+if [[ -L "${INDEX_FILE}" ]]; then
+  echo "[FAIL] Index file must not be a symlink: ${INDEX_FILE}" >&2
+  exit 1
+fi
+
+for entry in "${SHARD_DIR}"/*(N); do
+  if [[ -L "${entry}" || "${entry}" != *.md || ! -f "${entry}" ]]; then
+    echo "[FAIL] Invalid or symlink entry in ${SHARD_DIR}: ${entry}" >&2
+    exit 1
+  fi
+done
+
+cleanup_tmp() {
+  setopt local_options null_glob
+  rm -f "${SHARD_DIR}"/*.tmp.$$ "${INDEX_FILE}.tmp.$$" 2>/dev/null || true
+}
+trap cleanup_tmp EXIT
+trap 'cleanup_tmp; exit 130' INT
+trap 'cleanup_tmp; exit 143' TERM
 
 SHARDS=( "${SHARD_DIR}"/*.md(N.) )
 if [[ "${#SHARDS[@]}" -eq 0 ]]; then
@@ -38,14 +57,25 @@ fi
 
 typeset -A S1_CNT
 typeset -A S2_CNT
+typeset -A S3_CNT
 typeset -A F_S1
 typeset -A F_S2
 typeset -A ALL_FILES
 TOTAL_E1=0
 TOTAL_E2=0
+TOTAL_E3=0
 
 while IFS='|' read -r st sn rel; do
   [[ -n "${st}" ]] || continue
+  if [[ "${st}" == "MISSING_E3" ]]; then
+    echo "[FAIL] DRY catalog shard missing required '### Estado 3' section: ${sn}" >&2
+    exit 1
+  fi
+  if [[ "${st}" == "3" ]]; then
+    TOTAL_E3=$((TOTAL_E3 + 1))
+    S3_CNT[$sn]=$(( ${S3_CNT[$sn]:-0} + 1 ))
+    continue
+  fi
   ALL_FILES[$rel]=1
   if [[ "${st}" == "1" ]]; then
     TOTAL_E1=$((TOTAL_E1 + 1))
@@ -57,31 +87,47 @@ while IFS='|' read -r st sn rel; do
     F_S2["${rel}|${sn}"]=$(( ${F_S2["${rel}|${sn}"]:-0} + 1 ))
   fi
 done < <(awk '
-  FNR == 1 { st = 0; sn = FILENAME; sub(/^.*\//, "", sn) }
+  FNR == 1 {
+    if (NR > 1 && !seen_e3) print "MISSING_E3|" sn "|MISSING"
+    st = 0; seen_e3 = 0; sn = FILENAME; sub(/^.*\//, "", sn)
+  }
   /^### Estado 1/ { st = 1; next }
   /^### Estado 2/ { st = 2; next }
-  /^### Estado 3/ || /^## / { st = 0; next }
-  st > 0 && /^\| `[A-Za-z_][A-Za-z0-9_]*` \| `native\/[^`| \t]+` \|/ {
+  /^### Estado 3/ { st = 3; seen_e3 = 1; next }
+  /^## / { if (st != 3) st = 0; next }
+  (st == 1 || st == 2) && /^\| `[A-Za-z_][A-Za-z0-9_]*` \| `native\/[^`| \t]+` \|/ {
     split($0, a, "|")
     f = a[3]
     gsub(/[` ]/, "", f)
     print st "|" sn "|" f
+    next
+  }
+  st == 3 {
+    line = $0
+    gsub(/^[ \t]+|[ \t]+$/, "", line)
+    if (line == "" || line == "- **0 itens.**") next
+    print "3|" sn "|DEBT"
+  }
+  END {
+    if (NR > 0 && !seen_e3) print "MISSING_E3|" sn "|MISSING"
   }
 ' "${SHARDS[@]}")
 
 TOTAL_ALL=$((TOTAL_E1 + TOTAL_E2))
 
-# Also sync each shard's top banner count line in place (atomic via tmp+mv).
+# Sync each shard's top banner count line in place (atomic via tmp+mv).
 for sp in "${SHARDS[@]}"; do
   sn="${sp:t}"
   code="${SHARD_CODE[$sn]:-${sn%.md}}"
   c1="${S1_CNT[$sn]:-0}"
   c2="${S2_CNT[$sn]:-0}"
+  c3="${S3_CNT[$sn]:-0}"
   ct=$((c1 + c2))
   tmp_s="${sp}.tmp.$$"
-  awk -v code="${code}" -v c1="${c1}" -v c2="${c2}" -v ct="${ct}" '
-    NR == 3 && /^> \[← Voltar ao Índice Principal/ {
-      printf "> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `%s`** · **`%d` Estado 1 + `%d` Estado 2 = `%d` símbolos (`0` Estado 3)**\n", code, c1, c2, ct
+  awk -v code="${code}" -v c1="${c1}" -v c2="${c2}" -v c3="${c3}" -v ct="${ct}" '
+    !done && /^> \[← Voltar ao Índice Principal/ {
+      printf "> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `%s`** · **`%d` Estado 1 + `%d` Estado 2 = `%d` símbolos (`%d` Estado 3)**\n", code, c1, c2, ct, c3
+      done = 1
       next
     }
     { print }
@@ -96,16 +142,16 @@ TMP_IDX="${INDEX_FILE}.tmp.$$"
 
 > [!IMPORTANT]
 > **Consulta Obrigatória no Passo 0b (\`AGENTS.md §4.1\` & \`SKILL.md §5\`):**
-> Antes de escrever, corrigir ou otimizar qualquer constante, struct ABI, validador, redução GPU, solver, primitiva matemática ou helper em \`native/\`, localize o shard correspondente nas tabelas abaixo (todos os ${#SHARDS[@]} shards têm \`< 42 KiB\` e cabem em **1 única leitura**):
+> Antes de escrever, corrigir ou otimizar qualquer constante, struct ABI, validador, redução GPU, solver, primitiva matemática ou helper em \`native/\`, localize o shard correspondente nas tabelas abaixo (todos os ${#SHARDS[@]} shards têm \`< 44 KiB\` e cabem em **1 única leitura**):
 > 1. **Estado 1 — Canônico Compartilhado (\`>= 2\` usos ativos não-comentário):** reuso **obrigatório**, **zero bypass** (jamais escreva fórmula/constante/loop manual local).
 > 2. **Estado 2 — Uso Único (\`<= 1\` uso ativo em header compartilhado, oráculo exclusivo de teste, ou helper \`static\` restrito a \`1\` TU):** ao surgir o **2º consumidor** (ou 2º TU no caso de helper local), é **obrigatório promover primeiro** para o alvo designado (precedência **DRY-First**) e mover a entrada para o Estado 1 na mesma entrega.
-> 3. **Estado 3 — Dívida DRY Aberta:** deve permanecer **\`0\` itens**. Todo símbolo listado nos ${#SHARDS[@]} shards em \`./dry_catalog/*.md\` (1 símbolo verbatim por linha) **e** as contagens deste índice são validados automaticamente contra código ativo (sem comentários) em [verify_native_gates.sh](../scripts/verify_native_gates.sh) (**Gate 3/5 — DRY Catalog Drift & Index Check**, fail-closed). Após editar qualquer shard, execute \`zsh .agents/skills/scar-native-engineering/scripts/sync_dry_catalog_index.sh\`.
+> 3. **Estado 3 — Dívida DRY Aberta:** deve permanecer **\`0\` itens**. Todo símbolo listado nos ${#SHARDS[@]} shards em \`./dry_catalog/*.md\` (1 símbolo verbatim por linha), a ausência de dívida em \`### Estado 3\` **e** as contagens deste índice são validados automaticamente contra código ativo (sem comentários) em [verify_native_gates.sh](../scripts/verify_native_gates.sh) (**Gate 3/5 — DRY Catalog Drift & Index Check**, fail-closed). Após editar qualquer shard, execute \`zsh .agents/skills/scar-native-engineering/scripts/sync_dry_catalog_index.sh\`.
 >
 > **Regra Inviolável de GPU:** toda abstração compartilhada consiste exclusivamente em **constantes *compile-time* (\`#define\`/\`constexpr\`) e funções *inline*/*device* sem estado (\`SCAR_M2E_FN\`/\`SCAR_HD\`/\`SCAR_DEV\`) — ZERO variáveis globais mutáveis em VRAM**.
 
 ---
 
-## 1. Índice Rápido por Categoria (\`${#SHARDS[@]}\` Shards · \`${TOTAL_E1}\` E1 + \`${TOTAL_E2}\` E2 = \`${TOTAL_ALL}\` Símbolos · \`0\` E3)
+## 1. Índice Rápido por Categoria (\`${#SHARDS[@]}\` Shards · \`${TOTAL_E1}\` E1 + \`${TOTAL_E2}\` E2 = \`${TOTAL_ALL}\` Símbolos · \`${TOTAL_E3}\` E3)
 
 | Cat | Shard | E1 | E2 | E3 | Total | Escopo & Palavras-Chave |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -116,12 +162,13 @@ EOF
     kw="${SHARD_KW[$sn]:-Shard ${code}}"
     c1="${S1_CNT[$sn]:-0}"
     c2="${S2_CNT[$sn]:-0}"
+    c3="${S3_CNT[$sn]:-0}"
     ct=$((c1 + c2))
-    printf '| `%s` | [`dry_catalog/%s`](./dry_catalog/%s) | `%d` | `%d` | `0` | `%d` | %s |\n' \
-      "${code}" "${sn}" "${sn}" "${c1}" "${c2}" "${ct}" "${kw}"
+    printf '| `%s` | [`dry_catalog/%s`](./dry_catalog/%s) | `%d` | `%d` | `%d` | `%d` | %s |\n' \
+      "${code}" "${sn}" "${sn}" "${c1}" "${c2}" "${c3}" "${ct}" "${kw}"
   done
-  printf '| **Total** | **`%d` shards em `./dry_catalog/`** | **`%d`** | **`%d`** | **`0`** | **`%d`** | Todos `< 42 KiB` (leitura em 1 passo) |\n' \
-    "${#SHARDS[@]}" "${TOTAL_E1}" "${TOTAL_E2}" "${TOTAL_ALL}"
+  printf '| **Total** | **`%d` shards em `./dry_catalog/`** | **`%d`** | **`%d`** | **`%d`** | **`%d`** | Todos `< 44 KiB` (leitura em 1 passo) |\n' \
+    "${#SHARDS[@]}" "${TOTAL_E1}" "${TOTAL_E2}" "${TOTAL_E3}" "${TOTAL_ALL}"
 
   cat <<'EOF'
 
@@ -168,4 +215,4 @@ EOF
 } > "${TMP_IDX}"
 
 mv -f "${TMP_IDX}" "${INDEX_FILE}"
-echo "[OK] Synced DRY catalog master index: ${#SHARDS[@]} shards, ${TOTAL_E1} E1 + ${TOTAL_E2} E2 = ${TOTAL_ALL} symbols -> ${INDEX_FILE}"
+echo "[OK] Synced DRY catalog master index: ${#SHARDS[@]} shards, ${TOTAL_E1} E1 + ${TOTAL_E2} E2 = ${TOTAL_ALL} symbols (${TOTAL_E3} E3) -> ${INDEX_FILE}"

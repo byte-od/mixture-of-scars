@@ -1,14 +1,12 @@
 /*
  * native/tests/test_metal_phase1.mm
  *
- * Phase 1 Adversarial Verification Suite for Apple Silicon Zero-Copy Metal Inference:
- *   1. True Zero-Copy Unified Memory: scar_metal_is_zero_copy_verified(m_eng) == 1 (MTLBuffer bytesNoCopy)
- *   2. Mac Unified Memory Anti-OOM Gate: scar_metal_allocated_bytes(m_eng) < 256 MiB (<< 1.5 GiB envelope)
- *   3. Strict SCache O(1) Invariance: delta_bytes == 0 across T = 64, 512, 4096, 16384
- *   4. Physical F2 CSR Compaction (T_pulsos < B * T) + Hardware Indirect Dispatch (Gate G0 / S1 / S2)
- *   5. Cross-Backend Parity vs C99 Reference (cos > 0.9999 on pre-cap logits, exact 0x00 vacuum & argmax)
- *      + IEEE-754 Extreme Value Torture (+-FLT_MAX, +-1e20, 1e-42 subnormals, +-0.0, NaN/Inf)
- *      + Live USCARv2 <1ms GDPR 0x00 Wipe Verification
+ * Phase 1 Adversarial Verification Suite for Apple Silicon Zero-Copy Metal Inference (Gates 1-20):
+ *   1-4. Zero-Copy bytesNoCopy, Unified Memory Anti-OOM (< 256 MiB), SCache O(1) delta_bytes==0, F2 CSR + G0/S1/S2
+ *   5.   Cross-Backend Parity vs C99 (multi-bucket USCARv2, multi-window, IEEE-754 extremes, 0x00 vacuum, 3D Flow, d=2048)
+ *   6-7. Sovereign Scar Lean (ProperTime SO(2), r_tot=16, Optional 3D) + 7-Axis Zero-Shock Lean -> Titan Promotion
+ *   8-15. Multi-tile Schur-Strang r_tot=24, unaligned r_s, GOLDEN_U_LANG caps, DualWheel64/V=2560, forged v9/USCARv2
+ *   16-20. Canonical L_FY Eval, Wave 2 Unified Scars, Full-Fidelity GhostJump + Organ Telemetry, DRY P0 & P3 2D-Tiled Half4-E8
  */
 
 #import <Foundation/Foundation.h>
@@ -197,6 +195,14 @@ int main(void) {
             return 7;
         }
 
+        auto free_outer_and_return = [&](int rc) -> int {
+            if (m_eng) { scar_metal_engine_free(m_eng); m_eng = nullptr; }
+            if (c_eng) { scar_cpu_engine_free(c_eng);   c_eng = nullptr; }
+            unlink(sfield_path);
+            unlink(uscar_path);
+            return rc;
+        };
+
         /* ====================================================================
          * GATE 1: True Zero-Copy Unified Memory Verification (bytesNoCopy)
          * ==================================================================== */
@@ -346,20 +352,32 @@ int main(void) {
 
             /* Also verify USCARv2 multi-bucket cartridges genuinely fired (non-vacuous delta vs no-USCAR) */
             ScarCpuEngine* no_u_eng = nullptr;
-            scar_cpu_engine_load_mmap(sfield_path, nullptr, &no_u_eng);
+            if (scar_cpu_engine_load_mmap(sfield_path, nullptr, &no_u_eng) != 0 || !no_u_eng) {
+                fprintf(stderr, "FAIL: Gate 5A no-USCAR CPU load failed!\n");
+                if (no_u_eng) scar_cpu_engine_free(no_u_eng);
+                return free_outer_and_return(16);
+            }
             ScarBusStateO1 no_u_st = {};
-            scar_cpu_bus_state_init(no_u_eng, B, &no_u_st);
+            if (scar_cpu_bus_state_init(no_u_eng, B, &no_u_st) != 0) {
+                fprintf(stderr, "FAIL: Gate 5A no-USCAR bus_state_init failed!\n");
+                scar_cpu_engine_free(no_u_eng);
+                return free_outer_and_return(16);
+            }
             std::vector<float> no_u_logits((size_t)B * Tp * cfg.vocab_size);
             std::vector<float> no_u_probs((size_t)B * Tp * cfg.vocab_size);
             std::vector<uint8_t> no_u_act((size_t)B * Tp);
-            scar_cpu_forward_sequence(no_u_eng, &no_u_st, seq.data(), B, Tp,
-                                      no_u_logits.data(), no_u_probs.data(), no_u_act.data(), nullptr);
+            int rc_no_u = scar_cpu_forward_sequence(no_u_eng, &no_u_st, seq.data(), B, Tp,
+                                                    no_u_logits.data(), no_u_probs.data(), no_u_act.data(), nullptr);
             double cos_vs_nouscar = scar_test_cos_strict_f64(m_logits.data(), no_u_logits.data(), m_logits.size());
             scar_cpu_bus_state_free(&no_u_st);
             scar_cpu_engine_free(no_u_eng);
-            if (cos_vs_nouscar > 0.999999) {
-                fprintf(stderr, "FAIL: Multi-bucket USCARv2 did not inject non-zero delta!\n");
-                return 16;
+            if (rc_no_u != 0 ||
+                !scar_test_all_finite_f32(no_u_logits.data(), no_u_logits.size()) ||
+                !scar_isfinite_f64(cos_vs_nouscar) ||
+                cos_vs_nouscar > 0.999999) {
+                fprintf(stderr, "FAIL: Multi-bucket USCARv2 did not inject finite non-zero delta (rc=%d, cos=%.7f)!\n",
+                        rc_no_u, cos_vs_nouscar);
+                return free_outer_and_return(16);
             }
         }
 
@@ -375,8 +393,13 @@ int main(void) {
                 }
             }
             ScarBusStateO1 c_mw = {}, m_mw = {};
-            scar_cpu_bus_state_init(c_eng, B, &c_mw);
-            scar_metal_bus_state_init(m_eng, B, &m_mw);
+            if (scar_cpu_bus_state_init(c_eng, B, &c_mw) != 0 ||
+                scar_metal_bus_state_init(m_eng, B, &m_mw) != 0) {
+                fprintf(stderr, "FAIL: Gate 5A-2 bus_state_init failed!\n");
+                scar_cpu_bus_state_free(&c_mw);
+                scar_metal_bus_state_free(&m_mw);
+                return free_outer_and_return(16);
+            }
 
             std::vector<float> c_log_mw((size_t)B * Tm * cfg.vocab_size);
             std::vector<float> c_prb_mw((size_t)B * Tm * cfg.vocab_size);
@@ -388,10 +411,10 @@ int main(void) {
             std::vector<uint8_t> m_act_mw((size_t)B * Tm);
             uint32_t mp_mw = 0u;
 
-            scar_cpu_forward_sequence(c_eng, &c_mw, seq_mw.data(), B, Tm,
-                                      c_log_mw.data(), c_prb_mw.data(), c_act_mw.data(), &cp_mw);
-            scar_metal_forward_sequence(m_eng, &m_mw, seq_mw.data(), B, Tm,
-                                        m_log_mw.data(), m_prb_mw.data(), m_act_mw.data(), &mp_mw);
+            int rc_cmw = scar_cpu_forward_sequence(c_eng, &c_mw, seq_mw.data(), B, Tm,
+                                                   c_log_mw.data(), c_prb_mw.data(), c_act_mw.data(), &cp_mw);
+            int rc_mmw = scar_metal_forward_sequence(m_eng, &m_mw, seq_mw.data(), B, Tm,
+                                                     m_log_mw.data(), m_prb_mw.data(), m_act_mw.data(), &mp_mw);
 
             double mw_cos = scar_test_cos_strict_f64(c_log_mw.data(), m_log_mw.data(), c_log_mw.size());
             uint32_t mw_match = 0u;
@@ -404,8 +427,9 @@ int main(void) {
             scar_cpu_bus_state_free(&c_mw);
             scar_metal_bus_state_free(&m_mw);
 
-            if (mw_cos <= 0.99999 || mp_mw != cp_mw || mw_match != c_act_mw.size()) {
-                fprintf(stderr, "FAIL: Multi-window B=2, T=2500 CPU vs Metal parity failed!\n");
+            if (rc_cmw != 0 || rc_mmw != 0 || !scar_isfinite_f64(mw_cos) ||
+                mw_cos <= 0.99999 || mp_mw != cp_mw || mw_match != c_act_mw.size()) {
+                fprintf(stderr, "FAIL: Multi-window B=2, T=2500 CPU vs Metal parity failed (rc=%d/%d)!\n", rc_cmw, rc_mmw);
                 return 16;
             }
         }
@@ -522,12 +546,27 @@ int main(void) {
 
             ScarCpuEngine*   ac_eng = nullptr;
             ScarMetalEngine* am_eng = nullptr;
-            scar_cpu_engine_load_mmap(asym_path, nullptr, &ac_eng);
-            scar_metal_engine_load_zero_copy(asym_path, nullptr, &am_eng);
+            if (scar_cpu_engine_load_mmap(asym_path, nullptr, &ac_eng) != 0 ||
+                scar_metal_engine_load_zero_copy(asym_path, nullptr, &am_eng) != 0 ||
+                !ac_eng || !am_eng) {
+                fprintf(stderr, "FAIL: Gate 5C asymmetric engine load failed!\n");
+                if (ac_eng) scar_cpu_engine_free(ac_eng);
+                if (am_eng) scar_metal_engine_free(am_eng);
+                unlink(asym_path);
+                return free_outer_and_return(18);
+            }
 
             ScarBusStateO1 ac_st = {}, am_st = {};
-            scar_cpu_bus_state_init(ac_eng, 1u, &ac_st);
-            scar_metal_bus_state_init(am_eng, 1u, &am_st);
+            if (scar_cpu_bus_state_init(ac_eng, 1u, &ac_st) != 0 ||
+                scar_metal_bus_state_init(am_eng, 1u, &am_st) != 0) {
+                fprintf(stderr, "FAIL: Gate 5C asymmetric bus_state_init failed!\n");
+                scar_cpu_bus_state_free(&ac_st);
+                scar_metal_bus_state_free(&am_st);
+                scar_cpu_engine_free(ac_eng);
+                scar_metal_engine_free(am_eng);
+                unlink(asym_path);
+                return free_outer_and_return(18);
+            }
 
             const uint32_t Ta = 96u;
             std::vector<uint8_t> a_seq(Ta);
@@ -537,8 +576,8 @@ int main(void) {
             std::vector<uint8_t> ac_act(Ta), am_act(Ta);
             uint32_t ac_p = 0u, am_p = 0u;
 
-            scar_cpu_forward_sequence(ac_eng, &ac_st, a_seq.data(), 1u, Ta, ac_log.data(), ac_prb.data(), ac_act.data(), &ac_p);
-            scar_metal_forward_sequence(am_eng, &am_st, a_seq.data(), 1u, Ta, am_log.data(), am_prb.data(), am_act.data(), &am_p);
+            int rc_ac = scar_cpu_forward_sequence(ac_eng, &ac_st, a_seq.data(), 1u, Ta, ac_log.data(), ac_prb.data(), ac_act.data(), &ac_p);
+            int rc_am = scar_metal_forward_sequence(am_eng, &am_st, a_seq.data(), 1u, Ta, am_log.data(), am_prb.data(), am_act.data(), &am_p);
 
             double a_cos = scar_test_cos_strict_f64(ac_log.data(), am_log.data(), ac_log.size());
             uint32_t a_match = 0u;
@@ -552,8 +591,9 @@ int main(void) {
             scar_metal_engine_free(am_eng);
             unlink(asym_path);
 
-            if (a_cos <= 0.9999 || am_p != ac_p || a_match != Ta) {
-                fprintf(stderr, "FAIL: Asymmetric parity failed!\n");
+            if (rc_ac != 0 || rc_am != 0 || !scar_isfinite_f64(a_cos) ||
+                a_cos <= 0.9999 || am_p != ac_p || a_match != Ta) {
+                fprintf(stderr, "FAIL: Asymmetric parity failed (rc=%d/%d)!\n", rc_ac, rc_am);
                 scar_metal_engine_free(m_eng);
                 scar_cpu_engine_free(c_eng);
                 unlink(sfield_path);
@@ -593,26 +633,42 @@ int main(void) {
             /* 1. Verify scar_metal_engine_load_zero_copy rejects tampered USCARv2 payload_crc32 */
             char bad_uscar[512];
             (void)scar_fmt_tmp_path(bad_uscar, sizeof(bad_uscar), "scar_phase1_bad_%d.uscar", (int)pid);
-            uscar_v2_create_file(bad_uscar, cfg.d_world, cfg.d_bus, 4u, 8u, 4u);
-            ScarMmapView bmv = {nullptr, 0, -1, 0};
-            if (scar_mmap_open(bad_uscar, 1, &bmv) == 0) {
-                static_cast<uint8_t*>(bmv.base_ptr)[128] ^= 0x40u;
-                scar_mmap_close(&bmv);
+            if (uscar_v2_create_file(bad_uscar, cfg.d_world, cfg.d_bus, 4u, 8u, 4u) != 0) {
+                fprintf(stderr, "FAIL: Gate 5E uscar_v2_create_file failed!\n");
+                return free_outer_and_return(20);
             }
+            ScarMmapView bmv = {nullptr, 0, -1, 0};
+            if (scar_mmap_open(bad_uscar, 1, &bmv) != 0 || bmv.byte_len <= 128u) {
+                fprintf(stderr, "FAIL: Gate 5E mmap open for USCARv2 tamper failed!\n");
+                scar_mmap_close(&bmv);
+                unlink(bad_uscar);
+                return free_outer_and_return(20);
+            }
+            static_cast<uint8_t*>(bmv.base_ptr)[128] ^= 0x40u;
+            scar_mmap_close(&bmv);
             ScarMetalEngine* bad_meng = nullptr;
             int bad_rc = scar_metal_engine_load_zero_copy(sfield_path, bad_uscar, &bad_meng);
             unlink(bad_uscar);
             if (bad_rc == 0 || bad_meng != nullptr) {
                 fprintf(stderr, "FAIL: scar_metal_engine_load_zero_copy accepted tampered USCARv2!\n");
-                return 20;
+                if (bad_meng) scar_metal_engine_free(bad_meng);
+                return free_outer_and_return(20);
             }
 
             /* 2. Tied 1e20f / FLT_MAX Tsallis-1.5 on Metal GPU (head_temp = 1e22f + identical anchors -> tied FLT_MAX/1e20f!) */
             char tie_path[512];
             (void)scar_fmt_tmp_path(tie_path, sizeof(tie_path), "scar_phase1_tie_%d.sfield.scar", (int)pid);
-            scar_build_crystal_model_v9(tie_path, &cfg, nullptr, 0);
+            if (scar_build_crystal_model_v9(tie_path, &cfg, nullptr, 0) != 0) {
+                fprintf(stderr, "FAIL: Gate 5E scar_build_crystal_model_v9 failed!\n");
+                return free_outer_and_return(21);
+            }
             ScarMmapView tmv = {nullptr, 0, -1, 0};
-            if (scar_mmap_open(tie_path, 1, &tmv) == 0) {
+            if (scar_mmap_open(tie_path, 1, &tmv) != 0) {
+                fprintf(stderr, "FAIL: Gate 5E mmap open for tie crystal failed!\n");
+                unlink(tie_path);
+                return free_outer_and_return(21);
+            }
+            {
                 uint8_t* tb = static_cast<uint8_t*>(tmv.base_ptr);
                 ScarFieldHeaderV9 th;
                 memcpy(&th, tb, sizeof(th));
@@ -645,19 +701,29 @@ int main(void) {
             }
 
             ScarMetalEngine* tm_eng = nullptr;
-            scar_metal_engine_load_zero_copy(tie_path, nullptr, &tm_eng);
+            if (scar_metal_engine_load_zero_copy(tie_path, nullptr, &tm_eng) != 0 || !tm_eng) {
+                fprintf(stderr, "FAIL: Gate 5E Metal tie crystal load failed!\n");
+                if (tm_eng) scar_metal_engine_free(tm_eng);
+                unlink(tie_path);
+                return free_outer_and_return(21);
+            }
             ScarBusStateO1 tm_st = {};
-            scar_metal_bus_state_init(tm_eng, 1u, &tm_st);
+            if (scar_metal_bus_state_init(tm_eng, 1u, &tm_st) != 0) {
+                fprintf(stderr, "FAIL: Gate 5E Metal tie bus_state_init failed!\n");
+                scar_metal_engine_free(tm_eng);
+                unlink(tie_path);
+                return free_outer_and_return(21);
+            }
             const uint8_t tie_seq[8] = {'A', 'B', 'C', 'D', 'E', 'F', 'G', 'H'};
             std::vector<float> t_log(8u * 256u), t_prb(8u * 256u);
             uint8_t t_act[8];
-            scar_metal_forward_sequence(tm_eng, &tm_st, tie_seq, 1u, 8u, t_log.data(), t_prb.data(), t_act, nullptr);
+            int rc_tie = scar_metal_forward_sequence(tm_eng, &tm_st, tie_seq, 1u, 8u, t_log.data(), t_prb.data(), t_act, nullptr);
 
-            bool tie_ok = scar_test_all_finite_f32(t_prb.data(), t_prb.size());
+            bool tie_ok = (rc_tie == 0) && scar_test_all_finite_f32(t_prb.data(), t_prb.size());
             for (uint32_t t = 0u; t < 8u; ++t) {
                 double psum = 0.0;
                 for (uint32_t v = 0u; v < 256u; ++v) psum += (double)t_prb[(size_t)t * 256u + v];
-                if (fabs(psum - 1.0) > 1e-4) tie_ok = false;
+                if (!scar_test_err_within_f64(fabs(psum - 1.0), 1e-4)) tie_ok = false;
             }
             printf("[Gate 5E] Metal Tied 1e20f/FLT_MAX Tsallis-1.5 + USCARv2 CRC32 Tamper Gate: ok=%d\n", tie_ok ? 1 : 0);
 
@@ -875,8 +941,8 @@ int main(void) {
             unlink(lean_off_path);
             unlink(lean_on_path);
 
-            if (cos_off_vs_on > 0.99999) {
-                fprintf(stderr, "FAIL: ProperTime SO(2) flag had no observable effect on logits!\n");
+            if (!scar_isfinite_f64(cos_off_vs_on) || cos_off_vs_on > 0.99999) {
+                fprintf(stderr, "FAIL: ProperTime SO(2) flag had no observable finite effect on logits (cos=%.7f)!\n", cos_off_vs_on);
                 return 32;
             }
 
@@ -904,7 +970,12 @@ int main(void) {
             /* Set MoS horizon kappa = -0.25f so top_k=2 specialists unconditionally fire (r_tot = 16 on every pulse!) */
             {
                 ScarMmapView mv16 = {nullptr, 0, -1, 0};
-                if (scar_mmap_open(lean_r16_path, 1, &mv16) == 0) {
+                if (scar_mmap_open(lean_r16_path, 1, &mv16) != 0) {
+                    fprintf(stderr, "FAIL: Gate 6B mmap open for r_tot=16 failed!\n");
+                    unlink(lean_r16_path);
+                    return free_outer_and_return(33);
+                }
+                {
                     uint8_t* b16 = static_cast<uint8_t*>(mv16.base_ptr);
                     ScarFieldHeaderV9 h16;
                     memcpy(&h16, b16, sizeof(h16));
@@ -947,8 +1018,16 @@ int main(void) {
             }
 
             ScarBusStateO1 cst_r16 = {}, mst_r16 = {};
-            scar_cpu_bus_state_init(lc_r16, Br16, &cst_r16);
-            scar_metal_bus_state_init(lm_r16, Br16, &mst_r16);
+            if (scar_cpu_bus_state_init(lc_r16, Br16, &cst_r16) != 0 ||
+                scar_metal_bus_state_init(lm_r16, Br16, &mst_r16) != 0) {
+                fprintf(stderr, "FAIL: Gate 6B bus_state_init failed!\n");
+                scar_cpu_bus_state_free(&cst_r16);
+                scar_metal_bus_state_free(&mst_r16);
+                scar_cpu_engine_free(lc_r16);
+                scar_metal_engine_free(lm_r16);
+                unlink(lean_r16_path);
+                return free_outer_and_return(34);
+            }
 
             std::vector<float> cl_r16((size_t)Br16 * Tr16 * 256u), ml_r16((size_t)Br16 * Tr16 * 256u);
             std::vector<float> cp_r16((size_t)Br16 * Tr16 * 256u), mp_r16((size_t)Br16 * Tr16 * 256u);
@@ -1008,19 +1087,19 @@ int main(void) {
             }
 
             std::vector<float> zw64(64), xyz_c(128 * 3), xyz_m(128 * 3);
-            scar_cpu_encode_world_prompt(c_l3d, reinterpret_cast<const uint8_t*>(natural_phrase), (uint32_t)phrase_len, zw64.data());
+            int rc_enc6c = scar_cpu_encode_world_prompt(c_l3d, reinterpret_cast<const uint8_t*>(natural_phrase), (uint32_t)phrase_len, zw64.data());
             int rc_3dc = scar_cpu_point_flow_3d_infer(c_l3d, zw64.data(), 128u, 8u, xyz_c.data());
             int rc_3dm = scar_metal_point_flow_3d_infer(m_l3d, zw64.data(), 128u, 8u, xyz_m.data());
             double cos_l3d = scar_test_cos_strict_f64(xyz_c.data(), xyz_m.data(), xyz_c.size());
 
             ScarBusStateO1 s_l3d = {}, s_mtit = {};
-            scar_cpu_bus_state_init(c_l3d, 1u, &s_l3d);
-            scar_metal_bus_state_init(m_ptit, 1u, &s_mtit);
+            int rc_init6c_c = scar_cpu_bus_state_init(c_l3d, 1u, &s_l3d);
+            int rc_init6c_m = scar_metal_bus_state_init(m_ptit, 1u, &s_mtit);
             std::vector<float> log_lean64(64 * 256), log_tit128_m(64 * 256);
-            scar_cpu_forward_sequence(c_l3d, &s_l3d, reinterpret_cast<const uint8_t*>(natural_phrase), 1u, 64u,
-                                      log_lean64.data(), nullptr, nullptr, nullptr);
-            scar_metal_forward_sequence(m_ptit, &s_mtit, reinterpret_cast<const uint8_t*>(natural_phrase), 1u, 64u,
-                                        log_tit128_m.data(), nullptr, nullptr, nullptr);
+            int rc_fwd6c_c = (rc_init6c_c == 0) ? scar_cpu_forward_sequence(c_l3d, &s_l3d, reinterpret_cast<const uint8_t*>(natural_phrase), 1u, 64u,
+                                                                            log_lean64.data(), nullptr, nullptr, nullptr) : -1;
+            int rc_fwd6c_m = (rc_init6c_m == 0) ? scar_metal_forward_sequence(m_ptit, &s_mtit, reinterpret_cast<const uint8_t*>(natural_phrase), 1u, 64u,
+                                                                              log_tit128_m.data(), nullptr, nullptr, nullptr) : -1;
             double cos_prom_cm = scar_test_cos_strict_f64(log_lean64.data(), log_tit128_m.data(), log_lean64.size());
 
             printf("[Gate 6C] Lean Optional 3D + Zero-Shock Lean(64,M=1)->Titan(128,M=3): cos_3d=%.7f | cos_promoted_metal=%.7f\n",
@@ -1035,7 +1114,9 @@ int main(void) {
             unlink(lean_3d_path);
             unlink(prom_titan_path);
 
-            if (rc_3dc != 0 || rc_3dm != 0 || cos_l3d <= 0.999999 || cos_prom_cm <= 0.999999) {
+            if (rc_enc6c != 0 || rc_3dc != 0 || rc_3dm != 0 ||
+                rc_init6c_c != 0 || rc_init6c_m != 0 || rc_fwd6c_c != 0 || rc_fwd6c_m != 0 ||
+                cos_l3d <= 0.999999 || cos_prom_cm <= 0.999999) {
                 fprintf(stderr, "FAIL: Gate 6C Lean Optional 3D or Zero-Shock Lean->Titan promotion failed!\n");
                 return 38;
             }
@@ -1043,7 +1124,7 @@ int main(void) {
 
         /* ====================================================================
          * GATE 7: 7-Axis Zero-Shock Promotion & MoS Growth on Zero-Copy Apple Metal
-         *         (Trained Lean d=64,M=1,E=4,K=1 -> Titan d=128,M=3,E=8,K=2, 3D=1 & 3D=0)
+         *         (Trained Lean d=64,M=1,E=2,K=2 -> Titan d=128,M=3,E=8,K=2, 3D=1 & 3D=0)
          * ==================================================================== */
         {
             char g7_lean_path[512], g7_tit3d_path[512], g7_titno3d_path[512];
@@ -1063,16 +1144,30 @@ int main(void) {
                 return 39;
             }
             ScarBusStateO1 g7_tr_st = {};
-            scar_lean_cpu_bus_state_init(g7_tr, 2u, &g7_tr_st);
+            if (scar_lean_cpu_bus_state_init(g7_tr, 2u, &g7_tr_st) != 0) {
+                fprintf(stderr, "FAIL: Gate 7 scar_lean_cpu_bus_state_init failed!\n");
+                scar_lean_cpu_free(g7_tr);
+                return free_outer_and_return(39);
+            }
             std::vector<uint8_t> g7_batch(2u * 64u), g7_ooc(2u * 64u, 0u);
             for (size_t i = 0; i < g7_batch.size(); ++i) {
                 g7_batch[i] = static_cast<uint8_t>(natural_phrase[(i * 7u) % phrase_len]);
             }
             for (int s = 0; s < 4; ++s) {
                 ScarLeanStepMetrics sm = {};
-                scar_lean_cpu_train_step_no_grad(g7_tr, &g7_tr_st, g7_batch.data(), g7_ooc.data(), 2u, 64u, 0.05f, 0.05f, &sm);
+                if (scar_lean_cpu_train_step_no_grad(g7_tr, &g7_tr_st, g7_batch.data(), g7_ooc.data(), 2u, 64u, 0.05f, 0.05f, &sm) != 0) {
+                    fprintf(stderr, "FAIL: Gate 7 train_step_no_grad failed at step %d!\n", s);
+                    scar_cpu_bus_state_free(&g7_tr_st);
+                    scar_lean_cpu_free(g7_tr);
+                    return free_outer_and_return(40);
+                }
             }
-            scar_lean_cpu_consolidate_v1_domain(g7_tr, 0.50f);
+            if (scar_lean_cpu_consolidate_v1_domain(g7_tr, 0.50f) != 0) {
+                fprintf(stderr, "FAIL: Gate 7 consolidate_v1_domain failed!\n");
+                scar_cpu_bus_state_free(&g7_tr_st);
+                scar_lean_cpu_free(g7_tr);
+                return free_outer_and_return(40);
+            }
             int exp_rc = scar_lean_cpu_export_v9(g7_tr, g7_lean_path);
             scar_cpu_bus_state_free(&g7_tr_st);
             scar_lean_cpu_free(g7_tr);
@@ -1110,9 +1205,21 @@ int main(void) {
             }
 
             ScarBusStateO1 st_ml = {}, st_mt3 = {}, st_mt0 = {};
-            scar_metal_bus_state_init(m_g7_lean,  2u, &st_ml);
-            scar_metal_bus_state_init(m_g7_t3d,   2u, &st_mt3);
-            scar_metal_bus_state_init(m_g7_tno3d, 2u, &st_mt0);
+            if (scar_metal_bus_state_init(m_g7_lean,  2u, &st_ml)  != 0 ||
+                scar_metal_bus_state_init(m_g7_t3d,   2u, &st_mt3) != 0 ||
+                scar_metal_bus_state_init(m_g7_tno3d, 2u, &st_mt0) != 0) {
+                fprintf(stderr, "FAIL: Gate 7 Metal bus_state_init failed!\n");
+                scar_metal_bus_state_free(&st_ml);
+                scar_metal_bus_state_free(&st_mt3);
+                scar_metal_bus_state_free(&st_mt0);
+                scar_metal_engine_free(m_g7_lean);
+                scar_metal_engine_free(m_g7_t3d);
+                scar_metal_engine_free(m_g7_tno3d);
+                unlink(g7_lean_path);
+                unlink(g7_tit3d_path);
+                unlink(g7_titno3d_path);
+                return free_outer_and_return(42);
+            }
             const size_t base_mt3_bytes = st_mt3.total_allocated_bytes;
 
             std::vector<float> log_ml(2u * Tg7 * 256u), log_mt3(2u * Tg7 * 256u), log_mt0(2u * Tg7 * 256u);
@@ -1120,9 +1227,9 @@ int main(void) {
             std::vector<uint8_t> act_ml(2u * Tg7), act_mt3(2u * Tg7), act_mt0(2u * Tg7);
             uint32_t np_ml = 0u, np_mt3 = 0u, np_mt0 = 0u;
 
-            scar_metal_forward_sequence(m_g7_lean,  &st_ml,  seq_g7.data(), 2u, Tg7, log_ml.data(),  prb_ml.data(),  act_ml.data(),  &np_ml);
-            scar_metal_forward_sequence(m_g7_t3d,   &st_mt3, seq_g7.data(), 2u, Tg7, log_mt3.data(), prb_mt3.data(), act_mt3.data(), &np_mt3);
-            scar_metal_forward_sequence(m_g7_tno3d, &st_mt0, seq_g7.data(), 2u, Tg7, log_mt0.data(), prb_mt0.data(), act_mt0.data(), &np_mt0);
+            int rc_g7_ml  = scar_metal_forward_sequence(m_g7_lean,  &st_ml,  seq_g7.data(), 2u, Tg7, log_ml.data(),  prb_ml.data(),  act_ml.data(),  &np_ml);
+            int rc_g7_mt3 = scar_metal_forward_sequence(m_g7_t3d,   &st_mt3, seq_g7.data(), 2u, Tg7, log_mt3.data(), prb_mt3.data(), act_mt3.data(), &np_mt3);
+            int rc_g7_mt0 = scar_metal_forward_sequence(m_g7_tno3d, &st_mt0, seq_g7.data(), 2u, Tg7, log_mt0.data(), prb_mt0.data(), act_mt0.data(), &np_mt0);
 
             double cos_7ax_3d   = scar_test_cos_strict_f64(log_ml.data(), log_mt3.data(), log_ml.size());
             double cos_7ax_no3d = scar_test_cos_strict_f64(log_ml.data(), log_mt0.data(), log_ml.size());
@@ -1137,7 +1244,7 @@ int main(void) {
             std::vector<float> log_1k(2u * 1024u * 256u), prb_1k(2u * 1024u * 256u);
             std::vector<uint8_t> act_1k(2u * 1024u);
             uint32_t np_1k = 0u;
-            scar_metal_forward_sequence(m_g7_t3d, &st_mt3, seq_1k.data(), 2u, 1024u, log_1k.data(), prb_1k.data(), act_1k.data(), &np_1k);
+            int rc_g7_1k = scar_metal_forward_sequence(m_g7_t3d, &st_mt3, seq_1k.data(), 2u, 1024u, log_1k.data(), prb_1k.data(), act_1k.data(), &np_1k);
             size_t g7_delta_b = st_mt3.total_allocated_bytes - base_mt3_bytes;
 
             /* Verify optional 3D behavior on grown Titan: 3D=1 succeeds, 3D=0 cleanly returns -1 */
@@ -1146,7 +1253,7 @@ int main(void) {
             int rc_3d_on  = scar_metal_point_flow_3d_infer(m_g7_t3d,   zw128.data(), 96u, 6u, xyz_g7.data());
             int rc_3d_off = scar_metal_point_flow_3d_infer(m_g7_tno3d, zw128.data(), 96u, 6u, xyz_g7.data());
 
-            printf("[Gate 7] 7-Axis Zero-Shock Promotion on Metal (d=64->128, M=1->3, E=4->8, K=1->2, bytesNoCopy=%d/%d/%d): cos_3d=%.7f | cos_no3d=%.7f | act=%u/%zu | SCache_dB=%zu | 3D(on=%d,off=%d)\n",
+            printf("[Gate 7] 7-Axis Zero-Shock Promotion on Metal (d=64->128, M=1->3, E=2->8, K=2->2, bytesNoCopy=%d/%d/%d): cos_3d=%.7f | cos_no3d=%.7f | act=%u/%zu | SCache_dB=%zu | 3D(on=%d,off=%d)\n",
                    zc_a, zc_b, zc_c, cos_7ax_3d, cos_7ax_no3d, match_7ax, act_ml.size(), g7_delta_b, rc_3d_on, rc_3d_off);
 
             scar_metal_bus_state_free(&st_ml);
@@ -1158,6 +1265,11 @@ int main(void) {
             unlink(g7_lean_path);
             unlink(g7_tit3d_path);
             unlink(g7_titno3d_path);
+            if (rc_g7_ml != 0 || rc_g7_mt3 != 0 || rc_g7_mt0 != 0 || rc_g7_1k != 0) {
+                fprintf(stderr, "FAIL: Gate 7 Metal forward_sequence failed (rc=%d/%d/%d/%d)!\n",
+                        rc_g7_ml, rc_g7_mt3, rc_g7_mt0, rc_g7_1k);
+                return free_outer_and_return(43);
+            }
 
             if (zc_a != 1 || zc_b != 1 || zc_c != 1 ||
                 cos_7ax_3d <= 0.999999 || cos_7ax_no3d <= 0.999999 ||
@@ -1583,13 +1695,13 @@ int main(void) {
                 return 46;
             }
             ScarBusStateO1 cst10c = {}, mst10c = {};
-            scar_cpu_bus_state_init(c10c, 1u, &cst10c);
-            scar_metal_bus_state_init(m10c, 1u, &mst10c);
+            int rc_i10c_c = scar_cpu_bus_state_init(c10c, 1u, &cst10c);
+            int rc_i10c_m = scar_metal_bus_state_init(m10c, 1u, &mst10c);
             std::vector<float> cl10c(128u * 256u), ml10c(128u * 256u);
             std::vector<uint8_t> ca10c(128u), ma10c(128u);
             uint32_t np_c10c = 0u, np_m10c = 0u;
-            scar_cpu_forward_sequence(c10c, &cst10c, seq10b.data(), 1u, 128u, cl10c.data(), nullptr, ca10c.data(), &np_c10c);
-            scar_metal_forward_sequence(m10c, &mst10c, seq10b.data(), 1u, 128u, ml10c.data(), nullptr, ma10c.data(), &np_m10c);
+            int rc_f10c_c = (rc_i10c_c == 0) ? scar_cpu_forward_sequence(c10c, &cst10c, seq10b.data(), 1u, 128u, cl10c.data(), nullptr, ca10c.data(), &np_c10c) : -1;
+            int rc_f10c_m = (rc_i10c_m == 0) ? scar_metal_forward_sequence(m10c, &mst10c, seq10b.data(), 1u, 128u, ml10c.data(), nullptr, ma10c.data(), &np_m10c) : -1;
             double cos_ns10c = cosine_similarity_ns_f32(cl10c.data(), ml10c.data(), 1u, 128u, 256u);
             uint32_t act10c = 0u;
             for (uint32_t i = 0u; i < 128u; ++i) if (ca10c[i] == ma10c[i]) ++act10c;
@@ -1597,7 +1709,8 @@ int main(void) {
             scar_cpu_engine_free(c10c); scar_metal_engine_free(m10c);
             printf("[Gate 10] BUG-19 GOLDEN_U_LANG Caps: Lean(cos=%.7f, p=%u) | Titan(cos_ns=%.7f, p=%u) | Legacy(cos_ns=%.7f, p=%u)\n",
                    cos10a, np_m10a, cos_ns10b, np_m10b, cos_ns10c, np_m10c);
-            if (np_m10c != np_c10c || act10c != 128u || cos_ns10c <= 0.99999) {
+            if (rc_i10c_c != 0 || rc_i10c_m != 0 || rc_f10c_c != 0 || rc_f10c_m != 0 ||
+                np_m10c != np_c10c || act10c != 128u || !scar_isfinite_f64(cos_ns10c) || cos_ns10c <= 0.99999) {
                 fprintf(stderr, "FAIL: Gate 10C legacy fallback parity failed!\n");
                 scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
                 unlink(sfield_path); unlink(uscar_path);
@@ -2070,19 +2183,22 @@ int main(void) {
             scar_default_config(&ct128, 128u);
             ct128.d_key = 128u;
             cl128.d_key = 128u;
-            scar_build_crystal_model_v9(f_lean128.path, &cl128, reinterpret_cast<const uint8_t*>(seed_corpus), strlen(seed_corpus));
-            scar_build_crystal_model_v9(f_tit128.path,  &ct128, reinterpret_cast<const uint8_t*>(seed_corpus), strlen(seed_corpus));
-            ScarMetalEngine *ml128 = nullptr, *mt128 = nullptr;
-            int rc_lean_vs_tit = -1;
-            if (scar_metal_engine_load_zero_copy(f_lean128.path, nullptr, &ml128) == 0 &&
-                scar_metal_engine_load_zero_copy(f_tit128.path,  nullptr, &mt128) == 0) {
-                ScarBusStateO1 sl128 = {};
-                scar_metal_bus_state_init(ml128, 1u, &sl128);
-                rc_lean_vs_tit = scar_metal_forward_sequence(mt128, &sl128, seq300, 1u, 4u, nullptr, nullptr, nullptr, nullptr);
-                scar_metal_bus_state_free(&sl128);
+            int rc_lean_vs_tit = 0; /* fail-closed: must be set < 0 by genuine forward_sequence rejection */
+            if (scar_build_crystal_model_v9(f_lean128.path, &cl128, reinterpret_cast<const uint8_t*>(seed_corpus), strlen(seed_corpus)) == 0 &&
+                scar_build_crystal_model_v9(f_tit128.path,  &ct128, reinterpret_cast<const uint8_t*>(seed_corpus), strlen(seed_corpus)) == 0) {
+                ScarMetalEngine *ml128 = nullptr, *mt128 = nullptr;
+                if (scar_metal_engine_load_zero_copy(f_lean128.path, nullptr, &ml128) == 0 &&
+                    scar_metal_engine_load_zero_copy(f_tit128.path,  nullptr, &mt128) == 0 &&
+                    ml128 && mt128) {
+                    ScarBusStateO1 sl128 = {};
+                    if (scar_metal_bus_state_init(ml128, 1u, &sl128) == 0) {
+                        rc_lean_vs_tit = scar_metal_forward_sequence(mt128, &sl128, seq300, 1u, 4u, nullptr, nullptr, nullptr, nullptr);
+                        scar_metal_bus_state_free(&sl128);
+                    }
+                }
+                if (ml128) scar_metal_engine_free(ml128);
+                if (mt128) scar_metal_engine_free(mt128);
             }
-            if (ml128) scar_metal_engine_free(ml128);
-            if (mt128) scar_metal_engine_free(mt128);
 
             /* V4-HOST-02: HAS_3D == 0 + malformed POINT3D_VEL_E8 rejected (-9) on Metal */
             int rc_bad_opt3d = 0;
@@ -2100,10 +2216,10 @@ int main(void) {
                     memcpy(bo, &ho, sizeof(ho));
                     scar_test_reseal_v9_crcs(bo, mv_o3d.byte_len);
                     scar_mmap_close(&mv_o3d);
+                    ScarMetalEngine* mbad3d = nullptr;
+                    rc_bad_opt3d = scar_metal_engine_load_zero_copy(f_tit128.path, nullptr, &mbad3d);
+                    if (mbad3d) scar_metal_engine_free(mbad3d);
                 }
-                ScarMetalEngine* mbad3d = nullptr;
-                rc_bad_opt3d = scar_metal_engine_load_zero_copy(f_tit128.path, nullptr, &mbad3d);
-                if (mbad3d) scar_metal_engine_free(mbad3d);
             }
 
             VirtualGhostJumpDelta gj14 = {};
@@ -2367,7 +2483,9 @@ int main(void) {
                     cr8.num_mos_experts = 8u;
                     cr8.mos_rank = 4u;
                     cr8.mos_top_k = 8u;
-                    scar_build_crystal_model_v9(f_r8.path, &cr8, reinterpret_cast<const uint8_t*>(seed_corpus), strlen(seed_corpus));
+                    if (scar_build_crystal_model_v9(f_r8.path, &cr8, reinterpret_cast<const uint8_t*>(seed_corpus), strlen(seed_corpus)) != 0) {
+                        v7_metal_finite = false;
+                    }
                     ScarMmapView mvr8 = {nullptr, 0, -1, 0};
                     if (scar_mmap_open(f_r8.path, 1, &mvr8) == 0) {
                         uint8_t* br8 = static_cast<uint8_t*>(mvr8.base_ptr);
@@ -2387,6 +2505,8 @@ int main(void) {
                         }
                         scar_test_reseal_v9_crcs(br8, mvr8.byte_len);
                         scar_mmap_close(&mvr8);
+                    } else {
+                        v7_metal_finite = false;
                     }
                     ScarCpuEngine* c_r8 = nullptr;
                     ScarMetalEngine* m_r8 = nullptr;
@@ -2394,17 +2514,21 @@ int main(void) {
                         scar_metal_engine_load_zero_copy(f_r8.path, nullptr, &m_r8) != 0) {
                         v7_metal_finite = false;
                     } else {
-                        ScarBusStateO1 sc_r8, sm_r8;
-                        scar_cpu_bus_state_init(c_r8, 1u, &sc_r8);
-                        scar_metal_bus_state_init(m_r8, 1u, &sm_r8);
-                        std::vector<float> lc_r8(4u * 256u), lm_r8(4u * 256u), pc_r8(4u * 256u), pm_r8(4u * 256u);
-                        uint8_t ac_r8[4] = {0, 0, 0, 0}, am_r8[4] = {0, 0, 0, 0};
-                        const uint8_t sq_r8[4] = {'S', 'C', 'A', 'R'};
-                        scar_cpu_forward_sequence(c_r8, &sc_r8, sq_r8, 1u, 4u, lc_r8.data(), pc_r8.data(), ac_r8, nullptr);
-                        scar_metal_forward_sequence(m_r8, &sm_r8, sq_r8, 1u, 4u, lm_r8.data(), pm_r8.data(), am_r8, nullptr);
-                        double cos_r8 = scar_test_cos_strict_f64(lc_r8.data(), lm_r8.data(), lc_r8.size());
-                        if (cos_r8 <= 0.999999 || ac_r8[0] == 0u || am_r8[0] == 0u || ac_r8[0] != am_r8[0]) {
+                        ScarBusStateO1 sc_r8 = {}, sm_r8 = {};
+                        if (scar_cpu_bus_state_init(c_r8, 1u, &sc_r8) != 0 ||
+                            scar_metal_bus_state_init(m_r8, 1u, &sm_r8) != 0) {
                             v7_metal_finite = false;
+                        } else {
+                            std::vector<float> lc_r8(4u * 256u), lm_r8(4u * 256u), pc_r8(4u * 256u), pm_r8(4u * 256u);
+                            uint8_t ac_r8[4] = {0, 0, 0, 0}, am_r8[4] = {0, 0, 0, 0};
+                            const uint8_t sq_r8[4] = {'S', 'C', 'A', 'R'};
+                            int rc_cr8 = scar_cpu_forward_sequence(c_r8, &sc_r8, sq_r8, 1u, 4u, lc_r8.data(), pc_r8.data(), ac_r8, nullptr);
+                            int rc_mr8 = scar_metal_forward_sequence(m_r8, &sm_r8, sq_r8, 1u, 4u, lm_r8.data(), pm_r8.data(), am_r8, nullptr);
+                            double cos_r8 = scar_test_cos_strict_f64(lc_r8.data(), lm_r8.data(), lc_r8.size());
+                            if (rc_cr8 != 0 || rc_mr8 != 0 || !scar_isfinite_f64(cos_r8) ||
+                                cos_r8 <= 0.999999 || ac_r8[0] == 0u || am_r8[0] == 0u || ac_r8[0] != am_r8[0]) {
+                                v7_metal_finite = false;
+                            }
                         }
                         scar_cpu_bus_state_free(&sc_r8);
                         scar_metal_bus_state_free(&sm_r8);
@@ -2419,7 +2543,9 @@ int main(void) {
                     ScopedTempFile f_v4_cg("v4_capgain_v1k", ".sfield.scar");
                     ScarEngineConfig cv4 = cv7;
                     cv4.vocab_size = 1024u;
-                    scar_build_crystal_model_v9(f_v4_cg.path, &cv4, reinterpret_cast<const uint8_t*>(seed_corpus), strlen(seed_corpus));
+                    if (scar_build_crystal_model_v9(f_v4_cg.path, &cv4, reinterpret_cast<const uint8_t*>(seed_corpus), strlen(seed_corpus)) != 0) {
+                        v7_metal_finite = false;
+                    }
                     {
                         ScarMmapView mvv4 = {nullptr, 0, -1, 0};
                         if (scar_mmap_open(f_v4_cg.path, 1, &mvv4) == 0) {
@@ -2435,6 +2561,8 @@ int main(void) {
                             }
                             scar_test_reseal_v9_crcs(bv4, mvv4.byte_len);
                             scar_mmap_close(&mvv4);
+                        } else {
+                            v7_metal_finite = false;
                         }
                     }
                     ScarCpuEngine* c_v4 = nullptr;
@@ -2444,27 +2572,34 @@ int main(void) {
                         v7_metal_finite = false;
                     } else {
                         ScarBusStateO1 sc_v4 = {}, sm_v4 = {};
-                        scar_cpu_bus_state_init(c_v4, 1u, &sc_v4);
-                        scar_metal_bus_state_init(m_v4, 1u, &sm_v4);
-                        const uint8_t sq_v4[8] = {'S', 'C', 'A', 'R', 'V', '4', 'O', 'K'};
-                        std::vector<float> lc_v4(8u * 1024u), lm_v4(8u * 1024u);
-                        scar_cpu_forward_sequence(c_v4, &sc_v4, sq_v4, 1u, 8u, lc_v4.data(), nullptr, nullptr, nullptr);
-                        scar_metal_forward_sequence(m_v4, &sm_v4, sq_v4, 1u, 8u, lm_v4.data(), nullptr, nullptr, nullptr);
-                        if (scar_test_cos_strict_f64(lc_v4.data(), lm_v4.data(), lc_v4.size()) <= 0.999999) {
+                        if (scar_cpu_bus_state_init(c_v4, 1u, &sc_v4) != 0 ||
+                            scar_metal_bus_state_init(m_v4, 1u, &sm_v4) != 0) {
                             v7_metal_finite = false;
+                        } else {
+                            const uint8_t sq_v4[8] = {'S', 'C', 'A', 'R', 'V', '4', 'O', 'K'};
+                            std::vector<float> lc_v4(8u * 1024u), lm_v4(8u * 1024u);
+                            int rc_cv4 = scar_cpu_forward_sequence(c_v4, &sc_v4, sq_v4, 1u, 8u, lc_v4.data(), nullptr, nullptr, nullptr);
+                            int rc_mv4 = scar_metal_forward_sequence(m_v4, &sm_v4, sq_v4, 1u, 8u, lm_v4.data(), nullptr, nullptr, nullptr);
+                            double cos_v4 = scar_test_cos_strict_f64(lc_v4.data(), lm_v4.data(), lc_v4.size());
+                            if (rc_cv4 != 0 || rc_mv4 != 0 || !scar_isfinite_f64(cos_v4) || cos_v4 <= 0.999999) {
+                                v7_metal_finite = false;
+                            }
+                            VirtualGhostJumpDelta gj_bad_dw = {}, gj_ok_v4 = {};
+                            if (scar_ghost_jump_init(&gj_bad_dw, 4u, 2u, 128u) != 0 ||
+                                scar_ghost_jump_init(&gj_ok_v4, 4u, 2u, 64u) != 0) {
+                                v7_metal_finite = false;
+                            } else {
+                                uint8_t gj_bytes_m[2] = {0, 0};
+                                float gj_sc_m[4] = {0, 0, 0, 0};
+                                if (scar_metal_speculative_ghost_jump(m_v4, &sm_v4, &gj_bad_dw, sq_v4, 8u, 0.20f, gj_bytes_m, gj_sc_m) >= 0 ||
+                                    scar_metal_speculative_ghost_jump(m_v4, &sm_v4, &gj_ok_v4,  sq_v4, 8u, 0.20f, gj_bytes_m, gj_sc_m) != 0 ||
+                                    gj_bytes_m[0] == 0u || !scar_isfinite_f32(gj_sc_m[0])) {
+                                    v7_metal_finite = false;
+                                }
+                            }
+                            scar_ghost_jump_free(&gj_bad_dw);
+                            scar_ghost_jump_free(&gj_ok_v4);
                         }
-                        VirtualGhostJumpDelta gj_bad_dw = {}, gj_ok_v4 = {};
-                        scar_ghost_jump_init(&gj_bad_dw, 4u, 2u, 128u);
-                        scar_ghost_jump_init(&gj_ok_v4, 4u, 2u, 64u);
-                        uint8_t gj_bytes_m[2] = {0, 0};
-                        float gj_sc_m[4] = {0, 0, 0, 0};
-                        if (scar_metal_speculative_ghost_jump(m_v4, &sm_v4, &gj_bad_dw, sq_v4, 8u, 0.20f, gj_bytes_m, gj_sc_m) >= 0 ||
-                            scar_metal_speculative_ghost_jump(m_v4, &sm_v4, &gj_ok_v4,  sq_v4, 8u, 0.20f, gj_bytes_m, gj_sc_m) != 0 ||
-                            gj_bytes_m[0] == 0u || !scar_isfinite_f32(gj_sc_m[0])) {
-                            v7_metal_finite = false;
-                        }
-                        scar_ghost_jump_free(&gj_bad_dw);
-                        scar_ghost_jump_free(&gj_ok_v4);
                         scar_cpu_bus_state_free(&sc_v4);
                         scar_metal_bus_state_free(&sm_v4);
                     }
@@ -2552,11 +2687,11 @@ int main(void) {
                    prb_m300[256], (unsigned)act_c300[0], (unsigned)act_m300[0],
                    rc_bad_dim, rc_bad_gj, rc_bad_ptr, rc_lean_vs_tit, rc_bad_opt3d, rc_bad_bt, rc_bad_usc, cos_qkv196, rc_nan_tau, rc_nan_hs, v7_metal_finite ? 1 : 0);
 
-            if (rc_c300 != 0 || rc_m300 != 0 || prb_m300[256] <= 0.90f ||
+            if (rc_c300 != 0 || rc_m300 != 0 || !scar_isfinite_f32(prb_m300[256]) || prb_m300[256] <= 0.90f ||
                 act_c300[0] != 1u || act_m300[0] != 1u ||
                 rc_bad_dim >= 0 || rc_bad_gj >= 0 || rc_bad_ptr >= 0 ||
                 rc_lean_vs_tit >= 0 || rc_bad_opt3d != -9 || rc_bad_bt >= 0 || rc_bad_usc >= 0 ||
-                cos_qkv196 <= 0.999999 || rc_nan_tau != -9 || rc_nan_hs != -9 || !v7_metal_finite) {
+                !scar_isfinite_f64(cos_qkv196) || cos_qkv196 <= 0.999999 || rc_nan_tau != -9 || rc_nan_hs != -9 || !v7_metal_finite) {
                 fprintf(stderr, "FAIL: Gate 14 V3-03/V3-14/V4 Metal verification failed!\n");
                 scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
                 unlink(sfield_path); unlink(uscar_path);
@@ -2687,9 +2822,10 @@ int main(void) {
             ScopedTempFile f_us_m15("r2_bad_us15", ".uscar");
             ScarEngineConfig c15;
             scar_default_config(&c15, 64u);
-            scar_build_crystal_model_v9(f_ok_m15.path, &c15, nullptr, 0u);
-            uscar_v2_create_file(f_us_m15.path, 64u, 64u, 4u, 8u, 4u);
-            {
+            if (scar_build_crystal_model_v9(f_ok_m15.path, &c15, nullptr, 0u) != 0 ||
+                uscar_v2_create_file(f_us_m15.path, 64u, 64u, 4u, 8u, 4u) != 0) {
+                ok_15c = false;
+            } else {
                 ScarMmapView mvu15 = {nullptr, 0, -1, 0};
                 if (scar_mmap_open(f_us_m15.path, 1, &mvu15) == 0) {
                     float k15[8 * 64], v15[8 * 64];
@@ -2708,8 +2844,7 @@ int main(void) {
                     UScarCartridgeMeta* mt15 = reinterpret_cast<UScarCartridgeMeta*>(bu15 + hu15.meta_offset);
                     uint16_t sv_r = mt15[m0].r_eff;
                     uint32_t sv_c = mt15[m0].slot_crc32;
-                    mt15[m0].r_eff = 0u;
-                    mt15[m0].slot_crc32 = 0u;
+                    mt15[m0].r_eff = 0u; /* preserve valid non-zero slot_crc32 so r_eff==0 check itself triggers! */
                     scar_test_reseal_uscar_v2_crcs(bu15, mvu15.byte_len);
                     scar_mmap_close(&mvu15);
 
@@ -2725,12 +2860,13 @@ int main(void) {
                         mt15 = reinterpret_cast<UScarCartridgeMeta*>(bu15 + hu15.meta_offset);
                         UScarBucketDirEntry* dr15 = reinterpret_cast<UScarBucketDirEntry*>(bu15 + hu15.dir_offset);
                         mt15[m0].r_eff = sv_r;
-                        mt15[m0].slot_crc32 = sv_c;
                         uint32_t* sm15 = reinterpret_cast<uint32_t*>(
                             bu15 + dr15[mt15[m1].bucket_id].self_gain_off + (size_t)hu15.max_leaf_cap * sizeof(float));
                         sm15[mt15[m1].local_slot] = m0; /* duplicate meta_id! */
                         scar_test_reseal_uscar_v2_crcs(bu15, mvu15.byte_len);
                         scar_mmap_close(&mvu15);
+                    } else {
+                        ok_15c = false;
                     }
                     ScarMetalEngine* em_bad_dup = nullptr;
                     if (scar_metal_engine_load_zero_copy(f_ok_m15.path, f_us_m15.path, &em_bad_dup) != -11) {
@@ -2750,6 +2886,8 @@ int main(void) {
                         mt15[m0].slot_crc32 = 0u; /* active slot_crc32 == 0 bypass attempt! */
                         scar_test_reseal_uscar_v2_crcs(bu15, mvu15.byte_len);
                         scar_mmap_close(&mvu15);
+                    } else {
+                        ok_15c = false;
                     }
                     ScarMetalEngine* em_bad_scrc0 = nullptr;
                     if (scar_metal_engine_load_zero_copy(f_ok_m15.path, f_us_m15.path, &em_bad_scrc0) != -11) {
@@ -2765,6 +2903,8 @@ int main(void) {
                         bu15[mt15[m1].pole_off] = 0x7Fu; /* non-0x00 residual inside GDPR wiped slot! */
                         scar_test_reseal_uscar_v2_crcs(bu15, mvu15.byte_len);
                         scar_mmap_close(&mvu15);
+                    } else {
+                        ok_15c = false;
                     }
                     ScarMetalEngine* em_bad_wipe_nz = nullptr;
                     if (scar_metal_engine_load_zero_copy(f_ok_m15.path, f_us_m15.path, &em_bad_wipe_nz) != -11) {
@@ -2781,6 +2921,8 @@ int main(void) {
                         dtc15[0].tensor_crc32 ^= 0x1u;
                         scar_test_reseal_v9_hdr_payload_only(btc15, mv_tc15.byte_len);
                         scar_mmap_close(&mv_tc15);
+                    } else {
+                        ok_15c = false;
                     }
                     ScarMetalEngine* em_bad_tcrc = nullptr;
                     if (scar_metal_engine_load_zero_copy(f_ok_m15.path, nullptr, &em_bad_tcrc) != -9) {
@@ -3090,7 +3232,11 @@ int main(void) {
                         }
                         scar_metal_engine_free(mlive);
                     }
+                } else {
+                    printf("[Gate 17D] [SKIP] %s is a Git-LFS pointer stub (optional live legacy check skipped)\n", live_leg17);
                 }
+            } else {
+                printf("[Gate 17D] [SKIP] Optional live legacy crystal not present locally (skipped)\n");
             }
 
             printf("[Gate 17] Wave 2 Unified Scar Metal (r=5): fwd_cos=%.7f | 3d_cos=%.7f | pure_scar_cos=%.7f (delta=%.3e) | neg=%d | legacy=%d\n",
@@ -3147,9 +3293,11 @@ int main(void) {
                     gj_null.horizon_steps = H18;
                     gj_null.d_world       = cfg.d_world;
                     int rg_null = scar_metal_speculative_ghost_jump(m_eng, &m_st18, &gj_null, pref18, 12u, 0.35f, best_null, scores_null);
-                    bool null_match = (rg_null == 0 && memcmp(best_m, best_null, H18) == 0);
+                    bool null_match = (rg_null == 0 && memcmp(best_m, best_null, H18) == 0 &&
+                                       scar_test_all_finite_f32(scores_m, K18) &&
+                                       scar_test_all_finite_f32(scores_null, K18));
                     for (uint32_t k = 0u; k < K18 && null_match; ++k) {
-                        if (fabsf(scores_m[k] - scores_null[k]) > 1e-6f) null_match = false;
+                        if (!scar_test_err_within_f64(fabs((double)scores_m[k] - (double)scores_null[k]), 1e-6)) null_match = false;
                     }
 
                     /* Inspect every populated VirtualGhostJumpDelta arena slab */
@@ -3197,7 +3345,9 @@ int main(void) {
                         const float* pref_c = reinterpret_cast<const float*>(ac + hc.off_pref_hw_raw);
                         /* Note: CPU stores up to 16 prefix steps; last prefix step is at index min(12,16)-1 = 11 */
                         cos_gj_pref = scar_test_cos_strict_f64(pref_m, pref_c + (size_t)11u * hc.d_cap, cfg.d_world);
-                        if (fabs(l2_norm_f32(pref_m, cfg.d_world) - 1.0) > 1e-3 || cos_gj_pref < 0.9999) {
+                        if (!scar_test_all_finite_f32(pref_m, cfg.d_world) ||
+                            !scar_test_err_within_f64(fabs(l2_norm_f32(pref_m, cfg.d_world) - 1.0), 1e-3) ||
+                            !scar_isfinite_f64(cos_gj_pref) || cos_gj_pref < 0.9999) {
                             slabs_ok = false;
                         }
 
@@ -3230,7 +3380,7 @@ int main(void) {
                         /* Prove virt_dk[1] is a true BUS_QKV_E8 d_key=64 projection, NOT hw_flow[0..63] shortcut */
                         const float* best_hw0 = bflow_m + ((size_t)best_br * hm.horizon_steps) * hm.d_cap;
                         double cos_vs_shortcut = fabs(scar_test_cos_strict_f64(vdk_m + hm.d_cap, best_hw0, cfg.d_key));
-                        if (cos_vs_shortcut > 0.98) {
+                        if (!scar_isfinite_f64(cos_vs_shortcut) || cos_vs_shortcut > 0.98) {
                             slabs_ok = false;
                         }
                         for (uint32_t st = 0u; st <= H18 && slabs_ok; ++st) {
@@ -3317,36 +3467,16 @@ int main(void) {
                             gj_m.byte_footprint = saved_bytes;
                             if (rc_trunc == 0) slabs_ok = false;
                         }
-                        /* 5i (ADV-03). Metal loader rejects SCARFDv9 with shdr.scar_rank==0 or 0b11 in TERN_PACKED */
+                        /* 5i (ADV-03). Metal loader rejects illegal 0b11 lane in TERN_PACKED
+                         * (forged shdr.scar_rank==0 / 65535 is already strictly verified in Gate 14B V5-02). */
                         {
                             ScarMmapView mv18a = {nullptr, 0, -1, 0};
                             if (scar_mmap_open(sfield_path, 0, &mv18a) == 0 && mv18a.byte_len >= 128u) {
-                                std::vector<uint8_t> raw_v9(mv18a.byte_len);
-                                memcpy(raw_v9.data(), mv18a.base_ptr, mv18a.byte_len);
+                                std::vector<uint8_t> b_t11(mv18a.byte_len);
+                                memcpy(b_t11.data(), mv18a.base_ptr, mv18a.byte_len);
                                 scar_mmap_close(&mv18a);
                                 ScopedTempFile bad_v9_f("g18_adv03", ".sfield.scar");
 
-                                auto try_bad_v9 = [&](std::vector<uint8_t>& buf_v9) -> bool {
-                                    scar_test_reseal_v9_hdr_payload_only(buf_v9.data(), buf_v9.size());
-                                    FILE* fp = fopen(bad_v9_f.path, "wb");
-                                    if (!fp) return false;
-                                    bool wr = (fwrite(buf_v9.data(), 1u, buf_v9.size(), fp) == buf_v9.size());
-                                    fclose(fp);
-                                    if (!wr) return false;
-                                    ScarMetalEngine* bad_me = nullptr;
-                                    int lrc = scar_metal_engine_load_zero_copy(bad_v9_f.path, nullptr, &bad_me);
-                                    if (bad_me) scar_metal_engine_free(bad_me);
-                                    return (lrc != 0 && bad_me == nullptr);
-                                };
-
-                                std::vector<uint8_t> b_r0 = raw_v9;
-                                ScarFieldHeaderV9 h0;
-                                memcpy(&h0, b_r0.data(), sizeof(h0));
-                                h0.scar_rank = 0u;
-                                memcpy(b_r0.data(), &h0, sizeof(h0));
-                                if (!try_bad_v9(b_r0)) slabs_ok = false;
-
-                                std::vector<uint8_t> b_t11 = raw_v9;
                                 ScarFieldHeaderV9 h1;
                                 memcpy(&h1, b_t11.data(), sizeof(h1));
                                 bool found_ta = false;
@@ -3361,7 +3491,14 @@ int main(void) {
                                         break;
                                     }
                                 }
-                                if (!found_ta || !try_bad_v9(b_t11)) slabs_ok = false;
+                                scar_test_reseal_v9_hdr_payload_only(b_t11.data(), b_t11.size());
+                                FILE* fp = fopen(bad_v9_f.path, "wb");
+                                bool wr = (fp != nullptr && fwrite(b_t11.data(), 1u, b_t11.size(), fp) == b_t11.size());
+                                if (fp) fclose(fp);
+                                ScarMetalEngine* bad_me = nullptr;
+                                int lrc = wr ? scar_metal_engine_load_zero_copy(bad_v9_f.path, nullptr, &bad_me) : 0;
+                                if (bad_me) scar_metal_engine_free(bad_me);
+                                if (!found_ta || !wr || lrc == 0 || bad_me != nullptr) slabs_ok = false;
                             } else {
                                 scar_mmap_close(&mv18a);
                                 slabs_ok = false;

@@ -1,6 +1,6 @@
 # Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`100` Estado 1 + `12` Estado 2 = `112` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`104` Estado 1 + `12` Estado 2 = `116` símbolos (`0` Estado 3)**
 
 ## Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
@@ -88,7 +88,11 @@
 | `scar_parallel_get_max_threads` | `native/include/scar_operator_core.h` | C11 / C++20 | Leitor atômico de concorrência efetiva (override -> `SCAR_NUM_THREADS` -> CPUs online) |
 | `SCAR_TEST_CHECK_TRUE` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Macro padrão fail-closed de asserção em suítes nativas |
 | `scar_test_now_ms` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Wrapper monotônico em ms para testes |
-| `scar_test_wall_sec` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Wrapper monotônico em segundos para testes |
+| `scar_test_fmax_nan_prop_f64` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Máximo `FP64` propagador de `NaN`/`Inf` (jamais engole `NaN` como `fmax`/`if (v > m)`) |
+| `scar_test_fmax_nan_prop_f32` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Máximo `FP32` propagador de `NaN`/`Inf` (jamais engole `NaN` como `fmaxf`/`if (v > m)`) |
+| `scar_test_err_within_f64` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Predicado `NaN`-safe `scar_isfinite_f64(val) && scar_isfinite_f64(tol) && val <= tol` |
+| `scar_test_find_cli_bin` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Resolvedor único `access(X_OK)` de binários CLI em `build/`, `build_san/` e CMake |
+| `scar_test_cli_rejected_cleanly` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Predicado `WIFEXITED && 0 < WEXITSTATUS < 126` para rejeição CLI sem crash/127 |
 | `scar_test_cos_f32` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Cosseno FP32 delegando a `scar_cosine_similarity_f32_f64` |
 | `scar_test_v9_has_lid` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Predicado de presença de `layer_id` delegando a `scar_sfield_v9_find_desc` |
 | `scar_test_reseal_v9_hdr_payload_only` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Resselo de `payload_crc32` + `hdr_crc32` em `.sfield.scar v9` (preserva `tensor_crc32`) |

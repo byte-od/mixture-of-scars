@@ -11,7 +11,9 @@
  *           produces logit_cos > 0.999999 exact!)
  *   Gate 5: Unrestricted Cayley rank > 8 (base_rank=12, mos_top_k=2, mos_rank=4 -> total_cayley_rank=20)
  *           + .uscar v2 O(1) cartridge integration + Isometric 64 -> 128 Lean expansion (w_fast_err == 0.0, act_err < 1e-5)
- *           + ProperTime SO(2) toggle (enable_proper_time_phase = 0 vs 1)
+ *           + ProperTime SO(2) toggle + Wave-2 / M5 cosine LR / CLI checks.
+ *   Gate 6..7: Wave-2 Lean 3D Unified Scar r=5, M=2 O(1)-in-M inline cycle, GoldenSlice Stiefel adjoint,
+ *           dual best/final + .best.uscar CLI export & O(1) 12-slot 2-level WY replay.
  */
 
 #if !defined(_POSIX_C_SOURCE) || _POSIX_C_SOURCE < 200809L
@@ -110,6 +112,7 @@ static int test_gate1_lean_config_and_container(void) {
     }
 
     /* Verify HEAD_SCALARS tier_mix == {1, 0, 0} and bus_caps == (0, 0) */
+    int found_hs = 0;
     for (uint32_t i = 0u; i < hdr.num_descriptors; ++i) {
         if (ds[i].layer_id == SCAR_LID_HEAD_SCALARS) {
             uint32_t rl = 99u, bs = 99u;
@@ -117,8 +120,10 @@ static int test_gate1_lean_config_and_container(void) {
             CHECK_TRUE(rl == 0u && bs == 0u, "Unpacked bus_caps != (0, 0)");
             const float* hs = (const float*)(const void*)(base + ds[i].byte_offset);
             CHECK_TRUE(hs[SCAR_HS_TIER_WY] == 1.0f && hs[SCAR_HS_TIER_RING] == 0.0f && hs[SCAR_HS_TIER_BIORTH] == 0.0f, "Lean tier_mix != {1, 0, 0}");
+            found_hs = 1;
         }
     }
+    CHECK_TRUE(found_hs == 1, "HEAD_SCALARS descriptor missing in Lean container");
 
     size_t lean_len = mv_lean.byte_len;
     size_t full_len = mv_full.byte_len;
@@ -315,8 +320,9 @@ static int test_gate3_and_gate4_training_and_zero_drift_export(void) {
                "Failed reloading exported Lean SCARFDv9");
 
     ScarBusStateO1 st_live, st_reload;
-    scar_lean_cpu_bus_state_init(tr, B, &st_live);
-    scar_cpu_bus_state_init(eng_reloaded, B, &st_reload);
+    CHECK_TRUE(scar_lean_cpu_bus_state_init(tr, B, &st_live) == 0 &&
+               scar_cpu_bus_state_init(eng_reloaded, B, &st_reload) == 0,
+               "Gate 4 bus state init failed");
 
     float* log_live   = (float*)malloc((size_t)B * T * 256u * sizeof(float));
     float* log_reload = (float*)malloc((size_t)B * T * 256u * sizeof(float));
@@ -331,10 +337,11 @@ static int test_gate3_and_gate4_training_and_zero_drift_export(void) {
     float cos_drift = scar_test_cos_f32(log_live, log_reload, (size_t)B * T * 256u);
     float max_logit_diff = 0.0f;
     for (size_t i = 0u; i < (size_t)B * T * 256u; ++i) {
-        float df_i = fabsf(log_live[i] - log_reload[i]);
-        if (df_i > max_logit_diff) max_logit_diff = df_i;
+        max_logit_diff = scar_test_fmax_nan_prop_f32(max_logit_diff, fabsf(log_live[i] - log_reload[i]));
     }
-    CHECK_TRUE(cos_drift > 0.999999f && max_logit_diff < 1e-6f, "Export anneal drift != 0.0!");
+    CHECK_TRUE(scar_isfinite_f32(cos_drift) && cos_drift > 0.999999f &&
+               scar_isfinite_f32(max_logit_diff) && max_logit_diff < 1e-6f,
+               "Export anneal drift != 0.0!");
     CHECK_TRUE(memcmp(act_live, act_reload, (size_t)B * T) == 0, "Exported actions mismatch");
 
     printf("[PASS] Gate 4: Zero Export Drift verified (logit_cos = %.7f, max_abs_diff = %.2e)\n",
@@ -422,17 +429,21 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
                    scar_lean_cpu_train_step_no_grad(tr20, &st20, b_seq, NULL, 2u, 32u, -0.01f, 0.08f, NULL) != 0,
                    "V6-HOST-03 failed to reject NaN/Inf/negative LR!");
         ScarBusStateO1 s_pre, s_post;
-        scar_lean_cpu_bus_state_init(tr20, 1u, &s_pre);
-        scar_lean_cpu_bus_state_init(tr20, 1u, &s_post);
+        CHECK_TRUE(scar_lean_cpu_bus_state_init(tr20, 1u, &s_pre) == 0 &&
+                   scar_lean_cpu_bus_state_init(tr20, 1u, &s_post) == 0,
+                   "V6-HOST-03 bus init failed");
         float l_pre[32 * 256], l_post[32 * 256];
-        scar_lean_cpu_forward_sequence(tr20, &s_pre, b_seq, 1u, 32u, l_pre, NULL, NULL, NULL);
+        CHECK_TRUE(scar_lean_cpu_forward_sequence(tr20, &s_pre, b_seq, 1u, 32u, l_pre, NULL, NULL, NULL) == 0,
+                   "V6-HOST-03 pre forward failed");
         memset(st20.arena_ptr, 0, st20.total_allocated_bytes);
         ScarLeanStepMetrics m_z;
         CHECK_TRUE(scar_lean_cpu_train_step_no_grad(tr20, &st20, b_seq, NULL, 2u, 32u, 0.0f, 0.0f, &m_z) == 0 &&
                    m_z.e8_cell_transitions == 0u && m_z.ternary_flips == 0u,
                    "V6-HOST-03 lr=(0,0) mutated E8 or ternary weights via residual momentum!");
-        scar_lean_cpu_forward_sequence(tr20, &s_post, b_seq, 1u, 32u, l_post, NULL, NULL, NULL);
-        CHECK_TRUE(memcmp(l_pre, l_post, sizeof(l_pre)) == 0,
+        CHECK_TRUE(scar_lean_cpu_forward_sequence(tr20, &s_post, b_seq, 1u, 32u, l_post, NULL, NULL, NULL) == 0,
+                   "V6-HOST-03 post forward failed");
+        CHECK_TRUE(scar_test_all_finite_f32(l_pre, 32u * 256u) &&
+                   memcmp(l_pre, l_post, sizeof(l_pre)) == 0,
                    "V6-HOST-03 lr=(0,0) drifted forward logits!");
         scar_cpu_bus_state_free(&s_pre);
         scar_cpu_bus_state_free(&s_post);
@@ -447,14 +458,16 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         CHECK_TRUE(scar_cpu_engine_load_mmap(p_lean64, NULL,    &eng_no_u)   == 0, "load without uscar failed");
 
         ScarBusStateO1 s_tr, s_wu, s_nu;
-        scar_lean_cpu_bus_state_init(tr20, 1u, &s_tr);
-        scar_cpu_bus_state_init(eng_with_u, 1u, &s_wu);
-        scar_cpu_bus_state_init(eng_no_u,   1u, &s_nu);
+        CHECK_TRUE(scar_lean_cpu_bus_state_init(tr20, 1u, &s_tr) == 0 &&
+                   scar_cpu_bus_state_init(eng_with_u, 1u, &s_wu) == 0 &&
+                   scar_cpu_bus_state_init(eng_no_u,   1u, &s_nu) == 0,
+                   "USCARv2 bus init failed");
 
         float l_tr[32 * 256], l_wu[32 * 256], l_nu[32 * 256];
-        scar_lean_cpu_forward_sequence(tr20, &s_tr, b_seq, 1u, 32u, l_tr, NULL, NULL, NULL);
-        scar_cpu_forward_sequence(eng_with_u, &s_wu, b_seq, 1u, 32u, l_wu, NULL, NULL, NULL);
-        scar_cpu_forward_sequence(eng_no_u,   &s_nu, b_seq, 1u, 32u, l_nu, NULL, NULL, NULL);
+        CHECK_TRUE(scar_lean_cpu_forward_sequence(tr20, &s_tr, b_seq, 1u, 32u, l_tr, NULL, NULL, NULL) == 0 &&
+                   scar_cpu_forward_sequence(eng_with_u, &s_wu, b_seq, 1u, 32u, l_wu, NULL, NULL, NULL) == 0 &&
+                   scar_cpu_forward_sequence(eng_no_u,   &s_nu, b_seq, 1u, 32u, l_nu, NULL, NULL, NULL) == 0,
+                   "USCARv2 forward failed");
 
         CHECK_TRUE(scar_test_cos_f32(l_tr, l_wu, 32u * 256u) > 0.999999f, "Rank-20 + USCARv2 export parity failed");
         float uscar_delta = 0.0f;
@@ -491,8 +504,9 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         CHECK_TRUE(scar_cpu_engine_load_mmap(p_lean128, NULL, &eng128) == 0, "load lean128 failed");
 
         ScarBusStateO1 st64, st128;
-        scar_cpu_bus_state_init(eng64,  1u, &st64);
-        scar_cpu_bus_state_init(eng128, 1u, &st128);
+        CHECK_TRUE(scar_cpu_bus_state_init(eng64,  1u, &st64) == 0 &&
+                   scar_cpu_bus_state_init(eng128, 1u, &st128) == 0,
+                   "Isometric 64->128 bus init failed");
 
         float l64[32 * 256], l128[32 * 256];
         uint32_t np64 = 0u, np128 = 0u;
@@ -511,10 +525,10 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
                 for (uint32_t k = 0u; k < 128u; ++k) {
                     if (s < 16u && k < 64u) {
                         float diff = fabsf(w128[s * 128u + k] - w64[s * 64u + k]);
-                        if (diff > w_fast_err) w_fast_err = diff;
+                        w_fast_err = scar_test_fmax_nan_prop_f32(w_fast_err, diff);
                     } else {
                         float pd = fabsf(w128[s * 128u + k]);
-                        if (pd > w_pad_err) w_pad_err = pd;
+                        w_pad_err = scar_test_fmax_nan_prop_f32(w_pad_err, pd);
                     }
                 }
             }
@@ -523,9 +537,9 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         float max_l_abs = 1.0f;
         float max_l_err = 0.0f;
         for (int i = 0; i < 32 * 256; ++i) {
-            if (fabsf(l64[i]) > max_l_abs) max_l_abs = fabsf(l64[i]);
+            max_l_abs = scar_test_fmax_nan_prop_f32(max_l_abs, fabsf(l64[i]));
             float df_i = fabsf(l128[i] - l64[i]);
-            if (df_i > max_l_err) max_l_err = df_i;
+            max_l_err = scar_test_fmax_nan_prop_f32(max_l_err, df_i);
         }
         float act_err = max_l_err / max_l_abs;
         float cos_iso = scar_test_cos_f32(l64, l128, 32u * 256u);
@@ -553,8 +567,9 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         CHECK_TRUE(scar_lean_cpu_init_from_t0(&c1, (const uint8_t*)seed, strlen(seed), NULL, &t1) == 0, "init pt1 failed");
 
         ScarBusStateO1 s0, s1;
-        scar_lean_cpu_bus_state_init(t0, 2u, &s0);
-        scar_lean_cpu_bus_state_init(t1, 2u, &s1);
+        CHECK_TRUE(scar_lean_cpu_bus_state_init(t0, 2u, &s0) == 0 &&
+                   scar_lean_cpu_bus_state_init(t1, 2u, &s1) == 0,
+                   "ProperTime bus init failed");
 
         ScarLeanStepMetrics m0, m1;
         CHECK_TRUE(scar_lean_cpu_train_step_no_grad(t0, &s0, b_seq, NULL, 2u, 32u, 0.0f, 0.0f, &m0) == 0, "step pt0 failed");
@@ -570,12 +585,14 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         CHECK_TRUE(scar_cpu_engine_load_mmap(p_pt1, NULL, &e1) == 0, "load pt1 failed");
 
         ScarBusStateO1 es0, es1;
-        scar_cpu_bus_state_init(e0, 1u, &es0);
-        scar_cpu_bus_state_init(e1, 1u, &es1);
+        CHECK_TRUE(scar_cpu_bus_state_init(e0, 1u, &es0) == 0 &&
+                   scar_cpu_bus_state_init(e1, 1u, &es1) == 0,
+                   "ProperTime reload bus init failed");
 
         float l0[32 * 256], l1[32 * 256];
-        scar_cpu_forward_sequence(e0, &es0, b_seq, 1u, 32u, l0, NULL, NULL, NULL);
-        scar_cpu_forward_sequence(e1, &es1, b_seq, 1u, 32u, l1, NULL, NULL, NULL);
+        CHECK_TRUE(scar_cpu_forward_sequence(e0, &es0, b_seq, 1u, 32u, l0, NULL, NULL, NULL) == 0 &&
+                   scar_cpu_forward_sequence(e1, &es1, b_seq, 1u, 32u, l1, NULL, NULL, NULL) == 0,
+                   "ProperTime reload forward failed");
 
         float pt_diff = 0.0f;
         for (int i = 0; i < 32 * 256; ++i) {
@@ -591,9 +608,10 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         ScarCpuEngine* e1_128 = NULL;
         CHECK_TRUE(scar_cpu_engine_load_mmap(p_pt1_128, NULL, &e1_128) == 0, "load pt1_128 failed");
         ScarBusStateO1 es1_128;
-        scar_cpu_bus_state_init(e1_128, 1u, &es1_128);
+        CHECK_TRUE(scar_cpu_bus_state_init(e1_128, 1u, &es1_128) == 0, "pt1_128 bus init failed");
         float l1_128[32 * 256];
-        scar_cpu_forward_sequence(e1_128, &es1_128, b_seq, 1u, 32u, l1_128, NULL, NULL, NULL);
+        CHECK_TRUE(scar_cpu_forward_sequence(e1_128, &es1_128, b_seq, 1u, 32u, l1_128, NULL, NULL, NULL) == 0,
+                   "pt1_128 forward failed");
         float cos_pt_iso = scar_test_cos_f32(l1, l1_128, 32u * 256u);
         CHECK_TRUE(cos_pt_iso > 0.999999f, "ProperTime SO(2) broke isometric 64->128 expansion!");
         scar_cpu_bus_state_free(&es1_128);
@@ -609,7 +627,7 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         ScarLeanCpuTrainer* tasym = NULL;
         CHECK_TRUE(scar_lean_cpu_init_from_t0(&casym, (const uint8_t*)seed, strlen(seed), NULL, &tasym) == 0, "init asym failed");
         ScarBusStateO1 sasym;
-        scar_lean_cpu_bus_state_init(tasym, 2u, &sasym);
+        CHECK_TRUE(scar_lean_cpu_bus_state_init(tasym, 2u, &sasym) == 0, "asym bus init failed");
         ScarLeanStepMetrics masym;
         CHECK_TRUE(scar_lean_cpu_train_step_no_grad(tasym, &sasym, b_seq, NULL, 2u, 32u, 0.08f, 0.08f, &masym) == 0, "step1 asym failed");
         CHECK_TRUE(scar_lean_cpu_consolidate_v1_domain(tasym, 0.50f) == 0, "consolidate v1 cpu failed");
@@ -807,63 +825,9 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         free(v_f);
     }
 
-    /* 5i. BUG-18: r_s = 5, 13 GEMM parity with trailing-byte poison + scar_rank=5, mos_rank=5 Lean trainer */
+    /* 5i. BUG-18: scar_rank=5, mos_rank=3 Lean trainer + promoted Titan export parity
+     *     (Note: raw r_s={5,13} SIMD GEMM trailing-byte poison parity is already verified in test_c99_phase0 Gate 2) */
     {
-        float lut[256][8];
-        scar_build_canonical_e8_lut256(lut);
-        const int N = 2, O = 64, I = 128;
-        float xg[2 * 128], sg[128], y_s[2 * 64];
-        uint8_t cg[64 * 16];
-        for (int i = 0; i < N * I; ++i) xg[i] = scar_noble8_kronecker_dither(71ULL, i / I, i % I);
-        for (int i = 0; i < I; ++i) sg[i] = scar_rademacher_sign(13ULL, i & 63);
-        for (uint64_t i = 0ULL; i < scar_op_e8_bytes((uint32_t)O, (uint32_t)I); ++i) cg[i] = (uint8_t)((i * 29u + 5u) & 0xFFu);
-
-        const int rs_list[2] = {5, 13};
-        const uint8_t poisons[2] = {0xAAu, 0xAAu};
-        for (int ri = 0; ri < 2; ++ri) {
-            int rs = rs_list[ri];
-            int tb_st = (int)scar_ternary_row_bytes((uint32_t)rs);
-            uint64_t ta_nb = scar_op_ta_bytes((uint32_t)rs, (uint32_t)I);
-            uint8_t* ta = (uint8_t*)malloc((size_t)ta_nb);
-            uint8_t* tb = (uint8_t*)malloc((size_t)scar_op_tb_bytes((uint32_t)O, (uint32_t)rs));
-            for (uint64_t i = 0ULL; i < ta_nb; ++i) ta[i] = scar_pack_ternary4(1, 0, -1, 1);
-            uint8_t keep = scar_ternary_tail_mask((uint32_t)rs);
-            uint8_t pois = (uint8_t)(poisons[ri] & (uint8_t)(~keep));
-            for (int o = 0; o < O; ++o) {
-                for (int q = 0; q < tb_st; ++q) tb[(size_t)o * tb_st + q] = scar_pack_ternary4(-1, 1, 0, 1);
-                tb[(size_t)o * tb_st + (tb_st - 1)] = (uint8_t)((tb[(size_t)o * tb_st + (tb_st - 1)] & keep) | pois);
-            }
-            scar_simd_e8_ternary_gemm_f32(xg, cg, ta, tb, sg, 0.70f, 0.25f, y_s, N, O, I, rs);
-            float max_d = 0.0f;
-            for (int n = 0; n < N; ++n) {
-                float xr[128], zt[16];
-                for (int b = 0; b < I; b += 64) {
-                    for (int k = 0; k < 64; ++k) xr[b + k] = xg[n * I + b + k] * sg[b + k];
-                    scar_fwht64_inplace(xr + b);
-                    for (int k = 0; k < 64; ++k) xr[b + k] *= 0.125f;
-                }
-                for (int r = 0; r < rs; ++r) {
-                    float acc = 0.0f;
-                    for (int c = 0; c < I; ++c) acc += xr[c] * scar_unpack_ternary_elem(ta + (size_t)r * (I / 4), (size_t)c);
-                    zt[r] = acc;
-                }
-                for (int o = 0; o < O; ++o) {
-                    float de8 = 0.0f;
-                    for (int g = 0; g < I / 8; ++g) {
-                        uint8_t code = cg[o * (I / 8) + g];
-                        for (int d = 0; d < 8; ++d) de8 += xr[g * 8 + d] * lut[code][d];
-                    }
-                    float db_v = 0.0f;
-                    for (int r = 0; r < rs; ++r) db_v += zt[r] * scar_unpack_ternary_elem(tb + (size_t)o * tb_st, (size_t)r);
-                    float ref = de8 * (0.70f / sqrtf((float)I)) + db_v * (0.25f / sqrtf((float)(I * rs)));
-                    float df = fabsf(y_s[n * O + o] - ref);
-                    if (df > max_d) max_d = df;
-                }
-            }
-            free(ta); free(tb);
-            CHECK_TRUE(max_d < 1e-5f, "BUG-18 Lean test r_s=5/13 GEMM parity failed");
-        }
-
         ScarEngineConfig c18;
         scar_lean_default_config(&c18, 64u);
         c18.scar_rank = 5u;
@@ -924,7 +888,7 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
             CHECK_TRUE(scar_cpu_bus_state_init(e18p, 1u, &s18p) == 0, "R2-1 promoted bus init failed");
             float l18p[8 * 256];
             CHECK_TRUE(scar_cpu_forward_sequence(e18p, &s18p, b_seq, 1u, 8u, l18p, NULL, NULL, NULL) == 0 &&
-                       scar_isfinite_f32(l18p[0]),
+                       scar_test_all_finite_f32(l18p, 8u * 256u),
                        "R2-1 promoted Titan unaligned forward failed");
             scar_cpu_bus_state_free(&s18p);
             scar_cpu_engine_free(e18p);
@@ -933,8 +897,9 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         ScarCpuEngine* e18 = NULL;
         CHECK_TRUE(scar_cpu_engine_load_mmap(p18_exp, NULL, &e18) == 0 && e18 != NULL, "BUG-18 reload failed");
         ScarBusStateO1 se18;
-        scar_lean_cpu_bus_state_init(tr18, 1u, &st18_e);
-        scar_cpu_bus_state_init(e18, 1u, &se18);
+        CHECK_TRUE(scar_lean_cpu_bus_state_init(tr18, 1u, &st18_e) == 0 &&
+                   scar_cpu_bus_state_init(e18, 1u, &se18) == 0,
+                   "BUG-18 reload bus init failed");
         float l18_a[32 * 256], l18_b[32 * 256];
         CHECK_TRUE(scar_lean_cpu_forward_sequence(tr18, &st18_e, b_seq, 1u, 32u, l18_a, NULL, NULL, NULL) == 0 &&
                    scar_cpu_forward_sequence(e18, &se18, b_seq, 1u, 32u, l18_b, NULL, NULL, NULL) == 0,
@@ -1002,7 +967,7 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
                 ScarCpuEngine* ewy = NULL;
                 CHECK_TRUE(scar_cpu_engine_load_mmap(p_wy_exp[wi], NULL, &ewy) == 0 && ewy != NULL, "BUG-27 reload failed");
                 ScarBusStateO1 sewy;
-                scar_cpu_bus_state_init(ewy, B_wy, &sewy);
+                CHECK_TRUE(scar_cpu_bus_state_init(ewy, B_wy, &sewy) == 0, "BUG-27 reload bus init failed");
                 float* l_rel = (float*)malloc((size_t)B_wy * T_wy * 256u * sizeof(float));
                 CHECK_TRUE(scar_cpu_forward_sequence(ewy, &sewy, seq_wy, B_wy, T_wy, l_rel, NULL, NULL, NULL) == 0,
                            "BUG-27 reloaded forward failed");
@@ -1109,12 +1074,11 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
 
     /* 5l. M5 Cosine LR + Noble-8 QMC Dither Cooling & scar_lean CLI --cosine-lr / --lr-min-scale Validation */
     {
-        /* Verify Noble-8 QMC dither stays strictly inside open (-0.5f, +0.5f) AND upper bound + 0.5f < 1.0f under RN ties-to-even */
-        volatile float qmc_hi = 0.49999994f;
-        CHECK_TRUE((qmc_hi + 0.5f) < 1.0f && (-qmc_hi + 0.5f) > 0.0f, "QMC clamp + 0.5f rounded to boundary!");
+        /* Verify Noble-8 QMC dither stays strictly inside open (-0.5f, +0.5f) AND d + 0.5f stays in (0.0f, 1.0f) under RNE */
         for (uint64_t ds = 0ULL; ds < 4096ULL; ++ds) {
             float d = scar_noble8_kronecker_dither(ds * 982451653ULL, (int)(ds & 63ULL), (int)((ds >> 3) & 63ULL));
-            CHECK_TRUE(d >= -0.49999994f && d <= 0.49999994f && (d + 0.5f) < 1.0f && (d + 0.5f) > 0.0f,
+            CHECK_TRUE(scar_isfinite_f32(d) && d >= -0.49999994f && d <= 0.49999994f &&
+                       (d + 0.5f) < 1.0f && (d + 0.5f) > 0.0f,
                        "scar_noble8_kronecker_dither rounded to +-0.5f!");
         }
 
@@ -1150,24 +1114,18 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         scar_lean_cpu_free(t_cos);
 
         static const char* const kLeanBins[8] = {
-            "build_san/scar_lean_metal",
             "build_san/scar_lean_cpu",
-            "build/scar_lean_cpu",
-            "build/scar_lean",
-            "native/build/scar_lean_cpu",
-            "native/build/scar_lean",
             "./scar_lean_cpu",
-            "./scar_lean"
+            "build/scar_lean_cpu",
+            "native/build/scar_lean_cpu",
+            "build_san/scar_lean_metal",
+            "./scar_lean",
+            "build/scar_lean",
+            "native/build/scar_lean"
         };
-        const char* lean_bin = NULL;
-        for (int bi = 0; bi < 8; ++bi) {
-            struct stat st_bin;
-            if (stat(kLeanBins[bi], &st_bin) == 0 && S_ISREG(st_bin.st_mode) && access(kLeanBins[bi], X_OK) == 0) {
-                lean_bin = kLeanBins[bi];
-                break;
-            }
-        }
-        if (lean_bin != NULL) {
+        const char* lean_bin = scar_test_find_cli_bin(kLeanBins, 8u);
+        CHECK_TRUE(lean_bin != NULL, "Gate 5l: scar_lean CLI binary not found (refusing silent skip!)");
+        {
             char p_cli_ok[512], p_cli_ok_best[512], p_cli_bad[512], p_cli_bad_best[512], cmd[2048];
             (void)scar_fmt_tmp_path(p_cli_ok,  sizeof(p_cli_ok),  "scar_lean_cli_cos_%d.sfield.scar",     pid);
             (void)scar_fmt_tmp_path(p_cli_bad, sizeof(p_cli_bad), "scar_lean_cli_bad_%d.sfield.scar",     pid);
@@ -1222,16 +1180,14 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
                          "%s train --d-model 64 --steps 2 --batch 1 --seq-len 16 %s --out %s >/dev/null 2>&1",
                          lean_bin, kBadArgs[bi], p_cli_bad);
                 int rcb = system(cmd);
-                CHECK_TRUE(rcb != -1 && WIFEXITED(rcb) && WEXITSTATUS(rcb) > 0 && WEXITSTATUS(rcb) < 126 &&
-                           access(p_cli_bad, F_OK) != 0,
+                CHECK_TRUE(scar_test_cli_rejected_cleanly(rcb) && access(p_cli_bad, F_OK) != 0,
                            "scar_lean failed to cleanly reject invalid --lr-min-scale");
             }
             snprintf(cmd, sizeof(cmd),
                      "%s train --d-model 64 --steps 2 --batch 1 --seq-len 16 --out %s --lr-min-scale >/dev/null 2>&1",
                      lean_bin, p_cli_bad);
             int rc_miss = system(cmd);
-            CHECK_TRUE(rc_miss != -1 && WIFEXITED(rc_miss) && WEXITSTATUS(rc_miss) > 0 && WEXITSTATUS(rc_miss) < 126 &&
-                       access(p_cli_bad, F_OK) != 0,
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(rc_miss) && access(p_cli_bad, F_OK) != 0,
                        "scar_lean failed to reject trailing --lr-min-scale without value");
             unlink(p_cli_bad);
 
@@ -1255,13 +1211,13 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
             snprintf(cmd, sizeof(cmd), "%s eval --model %s --val-shard %s --backend bogus >/dev/null 2>&1",
                      lean_bin, p_lean64, p_eval_sh);
             int rc_ev_bad = system(cmd);
-            CHECK_TRUE(rc_ev_bad != -1 && WIFEXITED(rc_ev_bad) && WEXITSTATUS(rc_ev_bad) > 0 && WEXITSTATUS(rc_ev_bad) < 126,
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(rc_ev_bad),
                        "scar_lean eval failed to reject invalid --backend");
 
             snprintf(cmd, sizeof(cmd), "%s eval --model %s --val-shard %s --unknown-flag >/dev/null 2>&1",
                      lean_bin, p_lean64, p_eval_sh);
             int rc_ev_unk = system(cmd);
-            CHECK_TRUE(rc_ev_unk != -1 && WIFEXITED(rc_ev_unk) && WEXITSTATUS(rc_ev_unk) > 0 && WEXITSTATUS(rc_ev_unk) < 126,
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(rc_ev_unk),
                        "scar_lean eval failed to reject unknown flag");
 
             snprintf(cmd, sizeof(cmd), "%s eval --model %s --val-shard %s --backend cpu --batch 1 --seq-len 16 --windows 2 --ghost-branches 0 --ghost-horizon 0 >/dev/null 2>&1",
@@ -1273,19 +1229,19 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
             snprintf(cmd, sizeof(cmd), "%s eval --model %s --val-shard %s --ghost-branches 2 --ghost-horizon 0 >/dev/null 2>&1",
                      lean_bin, p_lean64, p_eval_sh);
             int rc_ev_gh0 = system(cmd);
-            CHECK_TRUE(rc_ev_gh0 != -1 && WIFEXITED(rc_ev_gh0) && WEXITSTATUS(rc_ev_gh0) > 0 && WEXITSTATUS(rc_ev_gh0) < 126,
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(rc_ev_gh0),
                        "scar_lean eval failed to reject --ghost-branches 2 --ghost-horizon 0");
 
             snprintf(cmd, sizeof(cmd), "%s eval --model %s --val-shard %s --ref-shard '' >/dev/null 2>&1",
                      lean_bin, p_lean64, p_eval_sh);
             int rc_ev_er = system(cmd);
-            CHECK_TRUE(rc_ev_er != -1 && WIFEXITED(rc_ev_er) && WEXITSTATUS(rc_ev_er) > 0 && WEXITSTATUS(rc_ev_er) < 126,
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(rc_ev_er),
                        "scar_lean eval failed to reject empty --ref-shard");
 
             snprintf(cmd, sizeof(cmd), "%s eval --model %s --val-shard %s --uscar '' >/dev/null 2>&1",
                      lean_bin, p_lean64, p_eval_sh);
             int rc_ev_eu = system(cmd);
-            CHECK_TRUE(rc_ev_eu != -1 && WIFEXITED(rc_ev_eu) && WEXITSTATUS(rc_ev_eu) > 0 && WEXITSTATUS(rc_ev_eu) < 126,
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(rc_ev_eu),
                        "scar_lean eval failed to reject empty --uscar");
             unlink(p_eval_sh);
         }
@@ -1421,16 +1377,12 @@ static int test_gate7_m71_multicycle_and_goldenslice_adjoint(void) {
         const char* lean_cands[4] = {
             "./build_san/scar_lean_cpu", "./scar_lean_cpu", "./build/scar_lean_cpu", "./native/build/scar_lean_cpu"
         };
-        const char* lean_bin = NULL;
-        for (int li = 0; li < 4; ++li) {
-            if (access(lean_cands[li], X_OK) == 0) { lean_bin = lean_cands[li]; break; }
-        }
+        const char* lean_bin = scar_test_find_cli_bin(lean_cands, 4u);
         CHECK_TRUE(lean_bin != NULL, "Gate 7a: scar_lean_cpu binary not found!");
         {
             char cmd[1024];
             snprintf(cmd, sizeof(cmd), "%s train --d-model 64 --steps 1 --scar-rank 0 --out %s >/dev/null 2>&1", lean_bin, p_bad);
-            int rc = system(cmd);
-            CHECK_TRUE(rc != -1 && WIFEXITED(rc) && WEXITSTATUS(rc) > 0 && WEXITSTATUS(rc) < 126,
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
                        "Gate 7a: scar_lean_cpu train accepted --scar-rank 0!");
             unlink(p_bad);
         }
@@ -1612,9 +1564,9 @@ static int test_gate7_m71_multicycle_and_goldenslice_adjoint(void) {
     float max_ld = 0.0f;
     for (size_t i = 0u; i < 2u * 64u * 256u; ++i) {
         float d = fabsf(log_tr[i] - log_eg[i]);
-        if (d > max_ld) max_ld = d;
+        max_ld = scar_test_fmax_nan_prop_f32(max_ld, d);
     }
-    CHECK_TRUE(max_ld < 1e-5f, "Gate 7b: live M=2 trainer vs exported engine drifted!");
+    CHECK_TRUE(scar_test_err_within_f64((double)max_ld, 1e-5), "Gate 7b: live M=2 trainer vs exported engine drifted!");
 
     free(log_tr); free(log_eg);
     scar_cpu_bus_state_free(&st_e7);
@@ -1626,12 +1578,9 @@ static int test_gate7_m71_multicycle_and_goldenslice_adjoint(void) {
     /* Gate 7c (SOV-01): scar_lean_cpu CLI train exports BOTH atomic best (.best.sfield.scar) & final crystals */
     {
         const char* lean_cands[4] = {
-            "./build_san/scar_lean_cpu", "./build/scar_lean_cpu", "./scar_lean_cpu", "./native/build/scar_lean_cpu"
+            "./build_san/scar_lean_cpu", "./scar_lean_cpu", "./build/scar_lean_cpu", "./native/build/scar_lean_cpu"
         };
-        const char* lean_bin = NULL;
-        for (int ci = 0; ci < 4; ++ci) {
-            if (access(lean_cands[ci], X_OK) == 0) { lean_bin = lean_cands[ci]; break; }
-        }
+        const char* lean_bin = scar_test_find_cli_bin(lean_cands, 4u);
         CHECK_TRUE(lean_bin != NULL, "Gate 7c: scar_lean_cpu binary not found");
 
         char p_final[512], p_best[512], p_us[512], p_best_us[512], p_stel[512], cmd[2048];
@@ -1695,14 +1644,12 @@ static int test_gate7_m71_multicycle_and_goldenslice_adjoint(void) {
         snprintf(cmd, sizeof(cmd),
                  "%s train --d-model 64 --batch 1 --seq-len 16 --steps 1 --uscar %s --out %s >/dev/null 2>&1",
                  lean_bin, p_us, p_us);
-        rc_cli = system(cmd);
-        CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) != 0,
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
                    "Gate 7c: V701-SOV-01 accepted --out aliasing --uscar!");
         snprintf(cmd, sizeof(cmd),
                  "%s train --d-model 64 --batch 1 --seq-len 16 --steps 1 --stel %s --out %s >/dev/null 2>&1",
                  lean_bin, p_stel, p_stel);
-        rc_cli = system(cmd);
-        CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) != 0 && access(p_stel, F_OK) != 0,
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)) && access(p_stel, F_OK) != 0,
                    "Gate 7c: V701-SOV-01 accepted --out aliasing --stel or created aliased .stel!");
 
         /* R2-SOV-02: CPU/Metal --auto-grow (d=64 -> td=128) auto-creates --uscar at td=128, promotes BOTH final & best to td=128, and passes infer */
@@ -1769,25 +1716,25 @@ static int test_gate7_m71_multicycle_and_goldenslice_adjoint(void) {
             /* On macOS with local Metal GPU, also verify Zero-Copy Metal infer on BOTH final & best */
 #ifdef __APPLE__
             if (getenv("GITHUB_ACTIONS") == NULL) {
-                const char* m_cands[2] = { "./build_san/scar_lean_metal", "./build/scar_lean_metal" };
-                const char* m_bin = NULL;
-                for (int mi = 0; mi < 2; ++mi) {
-                    if (access(m_cands[mi], X_OK) == 0) { m_bin = m_cands[mi]; break; }
-                }
-                if (m_bin != NULL) {
-                    snprintf(cmd, sizeof(cmd),
-                             "/usr/bin/lockf -k /tmp/scar_mps_gpu.lock %s infer --backend metal --model %s --uscar %s --gen-bytes 8 >/dev/null 2>&1",
-                             m_bin, p_ag_f, p_ag_u);
-                    rc_cli = system(cmd);
-                    CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) == 0,
-                               "Gate 7c: R2-SOV-02 Metal infer failed on auto-grow final + uscar!");
-                    snprintf(cmd, sizeof(cmd),
-                             "/usr/bin/lockf -k /tmp/scar_mps_gpu.lock %s infer --backend metal --model %s --uscar %s --gen-bytes 8 >/dev/null 2>&1",
-                             m_bin, p_ag_b, p_ag_bu);
-                    rc_cli = system(cmd);
-                    CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) == 0,
-                               "Gate 7c: R2-SOV-02 Metal infer failed on auto-grow best + best.uscar!");
-                }
+                const char* m_cands[4] = {
+                    "./build_san/scar_lean_metal", "./scar_lean_metal", "./build/scar_lean_metal", "./native/build/scar_lean_metal"
+                };
+                const char* m_bin = scar_test_find_cli_bin(m_cands, 4u);
+                CHECK_TRUE(m_bin != NULL, "Gate 7c: scar_lean_metal binary not found on local macOS");
+                snprintf(cmd, sizeof(cmd),
+                         "/usr/bin/lockf -k /tmp/scar_mps_gpu.lock %s infer --backend metal --model %s --uscar %s --gen-bytes 8 >/dev/null 2>&1",
+                         m_bin, p_ag_f, p_ag_u);
+                rc_cli = system(cmd);
+                CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) == 0,
+                           "Gate 7c: R2-SOV-02 Metal infer failed on auto-grow final + uscar!");
+                snprintf(cmd, sizeof(cmd),
+                         "/usr/bin/lockf -k /tmp/scar_mps_gpu.lock %s infer --backend metal --model %s --uscar %s --gen-bytes 8 >/dev/null 2>&1",
+                         m_bin, p_ag_b, p_ag_bu);
+                rc_cli = system(cmd);
+                CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) == 0,
+                           "Gate 7c: R2-SOV-02 Metal infer failed on auto-grow best + best.uscar!");
+            } else {
+                printf("  [Gate 7c] [SKIP] GITHUB_ACTIONS headless macOS runner: skipping live Metal GPU infer\n");
             }
 #endif
 
@@ -1795,15 +1742,13 @@ static int test_gate7_m71_multicycle_and_goldenslice_adjoint(void) {
             snprintf(cmd, sizeof(cmd),
                      "%s train --d-model 64 --batch 1 --seq-len 16 --steps 1 --auto-grow --out %s >/dev/null 2>&1",
                      lean_bin, p_ag_f);
-            rc_cli = system(cmd);
-            CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) != 0,
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
                        "Gate 7c: R2-SOV-01/02 accepted --auto-grow --steps 1!");
 
             snprintf(cmd, sizeof(cmd),
                      "%s train --d-model 64 --batch 2 --seq-len 32 --steps 4 --auto-grow --uscar %s --out %s >/dev/null 2>&1",
                      lean_bin, p_us, p_ag_f);
-            rc_cli = system(cmd);
-            CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) != 0,
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
                        "Gate 7c: R2-SOV-02 accepted mismatched pre-existing d=64 --uscar for td=128!");
             CHECK_TRUE(scar_mmap_open(p_us, 0, &mv_au) == 0 &&
                        uscar_v2_verify_full_bytes((const uint8_t*)mv_au.base_ptr, mv_au.byte_len) == 0,
@@ -1823,9 +1768,8 @@ static int test_gate7_m71_multicycle_and_goldenslice_adjoint(void) {
                 snprintf(cmd, sizeof(cmd),
                          "%s train --d-model 64 --batch 2 --seq-len 32 --steps 4 --auto-grow --uscar %s --out %s >/dev/null 2>&1",
                          lean_bin, p_zero_u, p_ag_f);
-                rc_cli = system(cmd);
                 struct stat st_z;
-                CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) != 0 &&
+                CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)) &&
                            lstat(p_zero_u, &st_z) == 0 && st_z.st_size == 0,
                            "Gate 7c: R3-SOV-01 overwrote or accepted pre-existing 0-byte --uscar!");
 
@@ -1833,9 +1777,8 @@ static int test_gate7_m71_multicycle_and_goldenslice_adjoint(void) {
                 snprintf(cmd, sizeof(cmd),
                          "%s train --d-model 64 --batch 2 --seq-len 32 --steps 4 --auto-grow --uscar %s --out %s >/dev/null 2>&1",
                          lean_bin, p_dang_u, p_ag_f);
-                rc_cli = system(cmd);
                 struct stat st_d;
-                CHECK_TRUE(rc_cli != -1 && WIFEXITED(rc_cli) && WEXITSTATUS(rc_cli) != 0 &&
+                CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)) &&
                            lstat(p_dang_u, &st_d) == 0 && S_ISLNK(st_d.st_mode),
                            "Gate 7c: R3-SOV-01 overwrote or accepted dangling --uscar symlink!");
                 unlink(p_zero_u); unlink(p_dang_u); unlink(p_dang_tgt);
@@ -1892,8 +1835,7 @@ static int test_gate7_m71_multicycle_and_goldenslice_adjoint(void) {
                 snprintf(cmd_ply, sizeof(cmd_ply),
                          "%s infer --backend cpu --model %s --prompt hi --gen-bytes 2 --3d --3d-points 16 --3d-steps 2 --3d-out /nonexistent_scar_dir_7d_%d/out.ply >/dev/null 2>&1",
                          lean_bin, p_3d_m, (int)getpid());
-                int rc_ply = system(cmd_ply);
-                CHECK_TRUE(rc_ply != -1 && WIFEXITED(rc_ply) && WEXITSTATUS(rc_ply) != 0,
+                CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd_ply)),
                            "Gate 7d: --3d-out unwritable path was silently swallowed (exited 0)!");
                 unlink(p_3d_m);
             }
