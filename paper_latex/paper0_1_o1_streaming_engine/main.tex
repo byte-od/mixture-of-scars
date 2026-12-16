@@ -1,0 +1,624 @@
+\pdfoutput=1
+\documentclass[10pt,twocolumn]{article}
+
+\usepackage[T1]{fontenc}
+\usepackage[utf8]{inputenc}
+\usepackage{lmodern}
+\usepackage[margin=0.72in,columnsep=0.26in]{geometry}
+\usepackage{amsmath,amssymb,amsfonts}
+\usepackage{graphicx}
+\usepackage{booktabs}
+\usepackage{xcolor}
+\usepackage{microtype}
+\usepackage[numbers,sort&compress]{natbib}
+\usepackage[colorlinks=true,linkcolor=blue!65!black,citecolor=blue!65!black,urlcolor=blue!65!black]{hyperref}
+
+% Break inline identifiers and URLs cleanly at slashes, underscores, hyphens, and dots
+% without mid-word character splits or inter-letter stretching.
+\makeatletter
+\g@addto@macro{\UrlBreaks}{\do\/\do\_\do\-\do\.}
+\makeatother
+\DeclareRobustCommand{\code}[1]{\nolinkurl{#1}}
+
+\title{\textbf{Constant-RAM \texorpdfstring{$O(1)$}{O(1)} Continuous Streaming Memory with Biorthogonal Associative Recall and Memory-Mapped Cartridge Spillover}}
+
+\author{
+  \textbf{Julio Cesar Reis Filho}\\
+  Byte-OD (Independent Researcher) \quad|\quad ORCID: \href{https://orcid.org/0009-0002-0030-5296}{\texttt{0009-0002-0030-5296}}\\
+  Code: \href{https://github.com/byte-od/mixture-of-scars}{\texttt{github.com/byte-od/mixture-of-scars}}\\
+  Suite: \texttt{paper\_latex/paper0\_1\_o1\_streaming\_engine/reproducibility/}
+}
+\date{December 2026}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Long-running telemetry pipelines in cloud infrastructure, industrial sensors, spacecraft buses, clinical monitors, and geophysical arrays emit continuous multivariate floating-point streams over unbounded horizons $T \to \infty$ while spanning hundreds of orders of magnitude in signal amplitude.
+Existing streaming systems separate bounded-memory detection from long-horizon associative state: sliding windows and FIFO rings forget rare early events once $T$ exceeds the window length; deterministic matrix sketches (Frequent Directions) track stationary principal subspaces well but attenuate rare impulsive faults; and tree ensembles (Isolation Forest) require roughly a megabyte of model storage and millisecond-scale scoring latency per frame.
+We present the design, C11 implementation, and empirical systems evaluation of a self-contained, zero-third-party-dependency streaming memory architecture composed of a single-allocation $O(1)$ RAM arena (\code{ScarPhysicalSCacheO1}) paired with a memory-mapped spillover store (\texttt{.uscar v2}).
+Inside the fixed RAM arena, the engine combines $2^E$-equivariant \code{hypot}-Welford/EWMA scale tracking, an anti-DC-inversion nominal anchor with bidirectional post-burst variance relaxation, sign-aligned Grassmannian slot fusion, a Widrow--Hoff fast residual, and two zero-\code{malloc} partial-cue recall operators: Biorthogonal Dual Gram Cholesky and sparse \code{Tsallis-1.5} (\code{Entmax-1.5}).
+When the RAM ring overflows, evicted patterns drain online via ridge-rank reduction (RRR) into a \code{CRC32}-verified \texttt{.uscar v2} \code{mmap} file supporting cached-dual-pole lookup and surgical \code{0x00} slot erasure with incremental $\mathrm{GF}(2)$ checksum updates.
+
+Across controlled $T = 10^4 \to 10^7$ horizon stress tests (2.38\,GiB / 2.56\,GB of continuous 64-channel float32 frames), the engine maintains a fixed 73,856\,B (72.1\,KiB) total arena ($\Delta\text{arena} = 0$\,B, steady-state $\Delta\text{RSS} = 0$\,B), sustains 402.6\,MiB/s single-thread C11 calm-path throughput over an L2-resident input cycle (0.625\,$\mu$s p50, 0.833\,$\mu$s p99), and retains 4/4 strictly orthogonal early faults at 0.99903 unobserved-channel cosine where a matched FIFO ring retains 0/4 ($-0.0428$ cosine).
+With a 30,656\,B (29.9\,KiB) Tier-1 arena ($M=12$) draining 18 times into a 1.45\,MiB \texttt{.uscar v2} file, retrospective unobserved-channel recall on 18 verified-evicted orthogonal faults rises from 0.0000 (RAM-only vacuum abstention) to 1.0000.
+Across 14 SHA-256-verified public streams (22 files, 63.83\,MiB) from 7 domains (SMD, SKAB, NAB, NASA Shuttle, MIT-BIH 119, PhysioNet 64-Ch EEG, and EarthScope 2024 Noto), the engine achieves the highest strictly causal anomaly detection (AD) AUROC on 7 of 12 labeled streams---beating Causal EWMA, Frequent Directions, and 0.63--1.65\,MiB Isolation Forests in 14.1--48.1\,KiB of RAM (e.g., 0.7116 vs.\ 0.5919 runner-up on SMD \code{machine-3-2}, 0.8795 vs.\ 0.6136 on NAB machine temperature, 0.9955 vs.\ 0.9276 on ultra-rare NASA Shuttle faults, and 0.9838 vs.\ 0.9468 Causal EWMA / 0.8342 Isolation Forest on MIT-BIH 119 arrhythmias)---while leading retrospective 50\%-masked unobserved-channel recall on 64-channel EEG (0.9598), Noto seismograms (0.9954), and NAB \code{ec2_24ae8d} (0.9607).
+A dedicated Scope and Limitations section details where Isolation Forest, Reservoir Sampling, and Frequent Directions outperform our engine, quantifies $O(M^3)$ Cholesky, 2-pass \texttt{.uscar v2} scan, and per-call disjoint-span layout verification scaling, and separates RAM-mapped \code{0x00} erasure (0.102--0.953\,ms median; 1.122\,ms p99 at $N=4096$) from durable NVMe \code{F_FULLFSYNC} barriers (2.72--4.12\,ms).
+\end{abstract}
+
+% ============================================================================
+\section{Introduction}
+\label{sec:intro}
+
+Continuous cyber-physical and datacenter streams routinely run for weeks or years across dozens of correlated sensors.
+Production server fleets emit multi-metric telemetry over tens of channels~\cite{su2019omnianomaly}; industrial control loops sample vibration, current, pressure, and temperature at 1--100\,Hz~\cite{katser2020skab}; clinical Holter and cortical monitors record continuous biopotentials~\cite{goldberger2000physionet,moody2001mitbih,schalk2004bci2000}; and geophysical arrays record broadband seismic and interferometric waveforms spanning extreme dynamic ranges~\cite{earthscope2024noto}.
+Operating on such streams under strict latency and edge-memory budgets requires solving three coupled systems problems simultaneously:
+\begin{enumerate}
+  \item \textbf{Unbounded horizon under constant RAM ($O(1)$ in $T$):} Working memory must remain strictly invariant as stream length $T \to \infty$, avoiding garbage-collection pauses, heap fragmentation, and unbounded window buffers.
+  \item \textbf{Scale-equivariant causal detection without blind spots:} Online anomaly detection (AD) must be invariant across floating-point magnitudes ($10^{-300}$ to $10^{100}$), resist post-burst variance inflation (``blinding'') after extreme transients, and avoid false alarms when a stuck sensor returns to nominal operation (``DC inversion'').
+  \item \textbf{Associative partial-cue recall and bounded spillover:} Beyond flagging scalar anomalies, post-incident diagnostics often observe only a subset of intact sensors (e.g., 50\% channel dropout) and must reconstruct unobserved channels from rare historical fault signatures---spilling evicted signatures out of L1/L2-resident RAM into mapped storage without unbounded memory growth, and supporting targeted deletion of individual cartridges.
+\end{enumerate}
+
+Existing streaming primitives each address only a slice of this triad.
+Stream processing engines such as Apache Flink~\cite{carbone2015flink} and Spark D-Streams~\cite{zaharia2013dstreams} provide scalable distributed state backends but rely on managed runtimes, windowed eviction, and linear state growth for retained history.
+Sublinear sketches such as Count-Min~\cite{cormode2005countmin} and HyperLogLog~\cite{flajolet2007hyperloglog} operate in constant memory for discrete frequencies and cardinalities, not continuous multivariate vector recall.
+Deterministic matrix sketches such as Frequent Directions (FD)~\cite{liberty2013frequent,ghashami2016frequent} maintain a compact $O(\ell C)$ low-rank subspace that excels on stationary correlated streams, but singular-value shrinkage progressively erases rare, low-prevalence anomalies.
+Vitter's Reservoir Sampling~\cite{vitter1985random} maintains uniform $O(M)$ snapshots over arbitrary horizons, but an isolated fault occurring $k$ times in $T=10^7$ frames survives with probability $kM/T \ll 10^{-4}$.
+Conversely, Isolation Forests~\cite{liu2008isolation} and Half-Space Trees~\cite{tan2011hstrees} provide strong nonparametric anomaly scores, yet require megabyte-scale tree ensembles and cannot reconstruct missing sensor channels.
+
+\paragraph{Contributions and Scope.}
+This paper isolates and evaluates the constant-memory streaming engine and its \code{mmap} spillover store inside a self-contained C11 library (\path{native/}, linking only standard OS/math libraries).
+Our companion work~\cite{reisfilho2026scarcodec} studied static 2D/3D/Zarr scientific array compression across 25 observatory archives and only briefly referenced streaming memory as a companion module.
+Here we contribute a dedicated systems study of the streaming engine itself:
+\begin{itemize}
+  \item \textbf{Single-Arena $O(1)$ Streaming Memory (\S\ref{sec:arch}):} Exact byte accounting (persistent state plus pre-allocated FP64 scratch) of \code{ScarPhysicalSCacheO1}, $2^E$-equivariant \code{hypot}-Welford/EWMA statistics, anti-DC-inversion nominal anchoring, bidirectional post-burst relaxation, Grassmannian slot fusion, and zero-\code{malloc} dual Biorthogonal Cholesky and \code{Tsallis-1.5} partial-cue recall, alongside explicit concurrency and crash-recovery semantics.
+  \item \textbf{Tier-2 \texttt{.uscar v2} \texttt{mmap} Spillover and Surgical Erasure (\S\ref{sec:uscar}):} Online ridge-rank reduction (RRR; primal Cholesky for $n \ge d_w$ and dual Woodbury for $n < d_w$) into a \code{CRC32}-checked \code{mmap} container, cached-dual-pole bucket lookup, disjoint-span layout verification, and \code{0x00} cartridge erasure with incremental $\mathrm{GF}(2)$ checksum updates.
+  \item \textbf{End-to-End Empirical Evaluation Across 14 Public Streams and $T=10^7$ Horizons (\S\ref{sec:eval}):} Reproducible benchmarks comparing native C11 execution against Frequent Directions, Causal EWMA, Surprise-Gated NN-Proto, 25-trial Vitter Reservoir Sampling, strictly causal Isolation Forest, and FIFO rings on 22 SHA-256-verified public files (63.83\,MiB) across 7 domains, plus controlled $T=10^7$ (2.38\,GiB) horizon, 400-decade equivariance, Tier-1$\to$Tier-2 spillover, and durable storage flush measurements.
+  \item \textbf{Real C11 Component Ablations, Scaling Envelope, and Candid Limitations (\S\ref{sec:ablation}--\S\ref{sec:limits}):} Eight-variant C11 ablations, a 30-point $(C, M)$ latency/memory grid separating $O(C)$ calm ingest from $O(C^2 + MC)$ anomaly-write ingest and $O(M^3 + M^2C + C^2)$ vs.\ $O(MC)$ recall crossovers, and an explicit analysis of regimes where competing algorithms remain superior.
+\end{itemize}
+
+% ============================================================================
+\section{Related Work and Capability Matrix}
+\label{sec:related}
+
+Streaming memory architectures span four distinct research lineages, summarized in Table~\ref{tab:capability}.
+
+\paragraph{Distributed Stream Processors and Sliding Windows.}
+Apache Flink~\cite{carbone2015flink} and Spark D-Streams~\cite{zaharia2013dstreams} deliver fault-tolerant distributed stream execution with RocksDB or heap state backends.
+While indispensable for cluster-scale SQL and event-time aggregations, they target millisecond-to-second distributed windows rather than single-core sub-microsecond, kilobyte-bounded numerical telemetry memory.
+Fixed-size FIFO ring buffers achieve $O(1)$ RAM and sub-microsecond writes, but unconditionally evict rare early anomalies after $M$ frames.
+
+\paragraph{Sublinear Sketching and Reservoir Sampling.}
+Count-Min Sketch~\cite{cormode2005countmin} and HyperLogLog~\cite{flajolet2007hyperloglog} summarize discrete streams in $O(1)$ space but do not preserve multivariate continuous vectors.
+Vitter's Algorithm~R reservoir sampling~\cite{vitter1985random} retains an unbiased uniform sample of $M$ vectors over unbounded $T$; however, uniform sampling discards ultra-rare faults with probability approaching $1$ as $T$ grows.
+Frequent Directions (FD)~\cite{liberty2013frequent,ghashami2016frequent} deterministically tracks the top-$\ell$ covariance subspace of a stream in $O(\ell C)$ space via periodic SVD shrinkage, offering strong stationary reconstruction and orthogonal-residual anomaly scores.
+Because FD shrinks singular values along all directions equally, isolated low-prevalence anomalies outside the dominant covariance subspace are attenuated or erased.
+
+\paragraph{Online Anomaly Detectors.}
+Per-channel EWMA $z$-scores provide minimal memory ($O(C)$) and fast updates, but suffer from post-burst variance inflation (a single large transient inflates $\sigma$ for hundreds of frames) and DC inversion (adapting to a stuck sensor and alarming when it recovers), and offer no associative recall.
+Isolation Forest~\cite{liu2008isolation} and streaming Half-Space Trees~\cite{tan2011hstrees} isolate anomalies via random axis-aligned partitions without Gaussianity assumptions, but require $O(E \cdot 2^h)$ memory (typically 0.63--1.65\,MiB serialized for 100 trees) and cannot reconstruct missing sensor channels.
+
+\paragraph{Relation to Prior Companion Work.}
+Our prior preprint~\cite{reisfilho2026scarcodec} focused on static scientific array compression (\code{SC2DSCAR}, \code{SCARNDv1}, \code{SZR6} Zarr~v3) and interferometric pre-conditioning across 25 observatory datasets.
+In contrast, the present manuscript evaluates the streaming engine (\code{ScarPhysicalSCacheO1}, companion \code{ScarBusStateO1}, and \texttt{.uscar v2} \code{mmap} spillover) on standard streaming anomaly and recall benchmarks (SMD, SKAB, NAB, NASA Shuttle, MIT-BIH, EEG, Noto), with full horizon, tail-latency, durability, and C11 ablation analyses.
+Cryptographic erasure (AEAD/Ed25519), membership-inference unlearning proofs, and network intrusion threat models are explicitly out of scope here and deferred to a separate security study.
+
+\begin{table*}[t]
+\centering
+\caption{Capability comparison of constant-memory and streaming telemetry architectures.}
+\label{tab:capability}
+\scriptsize\setlength{\tabcolsep}{3pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lccccccc}
+\toprule
+\textbf{System / Method} & \textbf{RAM vs.\ $T$} & \textbf{Typical RAM} & \textbf{Causal AD} & \textbf{Partial-Cue Recall} & \textbf{Rare Early Fault ($T=10^7$)} & \textbf{Scale Equiv.\ ($2^E$)} & \textbf{Tier-2 \texttt{mmap} + Wipe} \\
+\midrule
+FIFO Ring Buffer & $O(1)$ ($M$ slots) & 1--32\,KiB & No & Recency only & Evicted ($0/4$) & N/A & No \\
+Causal EWMA Z-Score & $O(1)$ ($2C$ FP64) & 0.1--1\,KiB & Yes & No & No state bank & Needs $\epsilon$ & No \\
+Vitter Reservoir~\cite{vitter1985random} & $O(1)$ ($M$ slots) & 1--32\,KiB & No & Uniform NN & Prob.\ $\approx M/T$ & Yes & No \\
+Frequent Directions~\cite{liberty2013frequent} & $O(1)$ ($(3\ell{+}2)C$ FP64) & 0.9--19\,KiB & Subspace resid. & Ridge proj. & Shrunk by SVD & Needs norm & No \\
+Isolation Forest~\cite{liu2008isolation} & $O(1)$ (fixed fit) & 0.63--1.65\,MiB & Yes & No & No & Tree-invariant & No \\
+Flink / D-Streams~\cite{carbone2015flink,zaharia2013dstreams} & Window / RocksDB & 10s--100s\,MiB & Operator & Custom & State backend & Custom & Compaction \\
+\midrule
+\textbf{SCache + \texttt{.uscar v2} (Ours)} & \textbf{Strict $O(1)$} & \textbf{14.1--72.1\,KiB} & \textbf{Yes} & \textbf{Biorth / Tsallis-1.5} & \textbf{Retained ($4/4$)} & \textbf{$10^{-300}\dots 10^{100}$} & \textbf{Yes (CRC32 \texttt{0x00})} \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+% ============================================================================
+\section{System Architecture and Numerical Core}
+\label{sec:arch}
+
+The engine separates hot-path streaming state into two tiers: a fixed, single-allocation C11 RAM arena (\code{ScarPhysicalSCacheO1}) that executes every RAM ingest and recall with zero dynamic allocations, and an optional \code{mmap}-backed cartridge store (\texttt{.uscar v2}) that absorbs evicted patterns via online RRR.
+
+\subsection{Single-Allocation \texorpdfstring{$O(1)$}{O(1)} Arena and Exact Byte Accounting}
+\label{sec:arena}
+
+Given channel count $C \in [1, 65536]$ and slot capacity $M \in [1, 65536]$, \code{scar_phys_scache_init} allocates a single 64-byte-aligned contiguous memory block via \code{scar_aligned_alloc64}.
+To maintain strict byte transparency, we distinguish between the \emph{persistent state footprint} $B_{\mathrm{phys}}(C, M)$ (returned by \code{scar_phys_scache_physical_bytes}) and the \emph{total arena allocation} $B_{\mathrm{arena}}(C, M)$ (\code{total_allocated_bytes}), which embeds the pre-allocated FP64 recall and staging workspace plus 64-byte slab alignment padding so that hot-path calls never invoke \code{malloc}:
+\begin{align}
+  B_{\mathrm{phys}}(C, M) &= 32C + 2MC \nonumber\\
+                          &\quad + 18M + 4C^2, \label{eq:bphys} \\
+  B_{\mathrm{scr}}(C, M)  &= 8\bigl(M^2 + 8M + MC + 4C + 32\bigr), \label{eq:bscr} \\
+  B_{\mathrm{arena}}(C, M) &= \sum_{k=1}^{11} \operatorname{align}_{64}\!\bigl(s_k\bigr), \label{eq:barena}
+\end{align}
+where the eleven 64-byte-aligned slabs $s_k$ store: four FP64 channel statistic vectors (\code{ema_mean}, \code{ema_std}, \code{nominal_mean}, \code{nominal_std}, $8C$ bytes each = $32C$), FP16 slot mantissas (\code{slot_vals_f16}, $2MC$ bytes), per-slot metadata ($18M$ bytes: \code{slot_exp2} $2M$, signed 64-bit \code{slot_ts} $8M$, \code{slot_surprise} $4M$, and Grassmannian hit counter \code{slot_hits} $4M$, where $0$ denotes an empty slot), the fast Widrow--Hoff matrix (\code{w_fast}, $4C^2$ bytes), and \code{recall_scratch} ($B_{\mathrm{scr}}$ bytes).
+For example, at $(C=64, M=48)$, $B_{\mathrm{phys}} = 25,440$\,B (24.8\,KiB) and $B_{\mathrm{arena}} = 73,856$\,B (72.1\,KiB, comprising $B_{\mathrm{phys}}$ plus 48,384\,B scratch and 32\,B slab padding); at $(C=8, M=32)$, $B_{\mathrm{phys}} = 1,600$\,B (1.6\,KiB) and $B_{\mathrm{arena}} = 14,400$\,B (14.1\,KiB).
+Both quantities are strictly independent of stream horizon $T$.
+
+\subsection{\texorpdfstring{$2^E$}{2\textasciicircum E}-Equivariant \texttt{hypot}-Welford Warmup and Bidirectional Tracking}
+\label{sec:hypot}
+
+Standard streaming mean/variance trackers square $(x_t - \mu)^2$, causing silent underflow to zero on small scientific amplitudes (e.g., $10^{-19}$ interferometric strain where $(10^{-19})^2 = 10^{-38}$ underflows float32 and $(10^{-200})^2$ underflows FP64) or overflow to $+\infty$ on large inputs, and inject a fixed additive floor $\epsilon = 10^{-6}$ that breaks scale invariance.
+Instead, \code{ScarPhysicalSCacheO1} tracks standard deviations directly in FP64 via the exact hypotenuse Welford~\cite{welford1962note} recurrence during the first $W$ warmup frames: at $k=1$, $\mu_1 = x_1, r_1 = 0$; for $k = 2, \dots, W$,
+\begin{align}
+  \mu_k &= \mu_{k-1} + \frac{x_k - \mu_{k-1}}{k}, \\
+  r_k &= \operatorname{hypot}\!\left(r_{k-1},\; \sqrt{\frac{k-1}{k}}\,|x_k - \mu_{k-1}|\right),
+\end{align}
+setting $\sigma_{\mathrm{nom}} = \sigma_{\mathrm{ema}} = r_W / \sqrt{W}$ at $k=W$, with a $2^{-1}$-scaled fallback when $x_k$ and $\mu_{k-1}$ sit at opposite $\pm\text{DBL\_MAX}$ extremes.
+
+Let $\theta > 0$ denote the anomaly surprise threshold (library default $\theta = 3.5$).
+For every subsequent frame $x_t \in \mathbb{R}^C$ (sanitizing \code{NaN} $\to 0$ and $\pm\infty \to \pm\text{FLT\_MAX}$), per-channel scale floors depend solely on the channel's own nominal state:
+\begin{equation}
+  \epsilon_c = \max\!\bigl(10^{-12}\max(\sigma_{\mathrm{nom},c}, |\mu_{\mathrm{nom},c}|),\, \text{DBL\_MIN}\bigr).
+\end{equation}
+Two RMS $z$-scores are computed with cap $z_{\max} = \min(\max(10^6, 2\theta), 10^{150})$: $S_{\mathrm{ema}}(x_t)$ against $(\mu_{\mathrm{ema}}, \sigma_{\mathrm{ema}})$ and $S_{\mathrm{nom}}(x_t)$ against the calm nominal anchor $(\mu_{\mathrm{nom}}, \sigma_{\mathrm{nom}})$:
+\begin{align}
+  z_{\mathrm{ref},c} &= \min\!\left(\frac{|x_{t,c} - \mu_{\mathrm{ref},c}|}{\max(\sigma_{\mathrm{ref},c}, \epsilon_c)},\; z_{\max}\right), \nonumber\\
+  S_{\mathrm{ref}}(x_t) &= \sqrt{\frac{1}{C}\sum_{c=1}^{C} z_{\mathrm{ref},c}^2}.
+\end{align}
+Because $\epsilon_c$ scales homogeneously with $(\mu_{\mathrm{nom},c}, \sigma_{\mathrm{nom},c})$ everywhere above $\text{DBL\_MIN}$, $S(\alpha x_t) = S(x_t)$ holds identically across hundreds of decades of $\alpha$.
+
+\paragraph{Anti-DC-Inversion and Bidirectional Post-Burst Relaxation.}
+If $S_{\mathrm{nom}}(x_t) \le \theta$, the frame lies inside the calm nominal envelope: the engine never flags return-to-nominal after a stuck DC fault as an anomaly, immediately updates $\mu_{\mathrm{ema},c} \leftarrow d_{\mathrm{fast}}\mu_{\mathrm{ema},c} + (1 - d_{\mathrm{fast}}) x_{t,c}$ with fast decay $d_{\mathrm{fast}} = 0.80$, and updates $\sigma_{\mathrm{ema},c}$ asymmetrically using the post-update residual $\delta_c = |x_{t,c} - \mu_{\mathrm{ema},c}|$:
+\begin{equation}
+  \alpha_{v,c} =
+  \begin{cases}
+    1 - d_{\mathrm{fast}} & \text{if } \delta_c < \sigma_{\mathrm{ema},c}, \\
+    1 - d_{\mathrm{calm}} & \text{otherwise},
+  \end{cases}
+\end{equation}
+via $\sigma_{\mathrm{ema},c} \leftarrow \operatorname{hypot}(\sqrt{1-\alpha_{v,c}}\,\sigma_{\mathrm{ema},c},\, \sqrt{\alpha_{v,c}}\,\delta_c)$ while slowly drifting the nominal anchor at rate $0.002$.
+When $\delta_c < \sigma_{\mathrm{ema},c}$ after an extreme burst, $\sigma_{\mathrm{ema},c}$ contracts rapidly at $d_{\mathrm{fast}}=0.80$ instead of lingering at $d_{\mathrm{calm}}=0.99$, accelerating recovery from post-burst variance inflation.
+When $S_{\mathrm{nom}}(x_t) > \theta$, the effective surprise is $S(x_t) = \max(S_{\mathrm{ema}}(x_t), S_{\mathrm{nom}}(x_t))$, and running updates to $(\mu_{\mathrm{ema}}, \sigma_{\mathrm{ema}})$ clip per-channel deviations to $\pm 3\max(\sigma_{\mathrm{nom},c}, \epsilon_c)$ so that \code{FLT_MAX} transients cannot poison the baseline.
+
+\subsection{Scale-Factored Slots, Grassmannian Fusion, and \texorpdfstring{$W_{\mathrm{fast}}$}{W\_fast}}
+\label{sec:slots}
+
+Each stored slot $m \in \{0,\dots,M-1\}$ factors out its exact power-of-two exponent $E_m = \lfloor \log_2 \max_c |x_c| \rfloor + 1$ via \code{frexp} when $\max_c |x_c| > 0$ (and $E_m = 0$ otherwise) and stores normalized FP16 mantissas $\tilde{v}_{m,c} = \mathrm{fp16}(\operatorname{ldexp}(x_c, -E_m))$, guarding $E_m = 1024$ against round-to-nearest-even (RNE) rounding to $1.0$ so $\operatorname{ldexp}(1.0, 1024)$ never overflows.
+This preserves both $10^{-300}$ and $10^{100}$ signals in 2 bytes/channel plus one \code{int16_t} per slot.
+
+Slot capture fires strictly when $S(x_t) > \theta$.
+First, the $C \times C$ fast associative matrix $W_{\mathrm{fast}}$ performs a Widrow--Hoff~\cite{widrow1960adaptive} update on the $2^E$-unitized anomalous direction $u_t$:
+\begin{equation}
+  W_{\mathrm{fast}} \leftarrow \operatorname{clamp}_{\mathrm{f32}}\!\bigl(W_{\mathrm{fast}} + \eta (u_t - W_{\mathrm{fast}} u_t) u_t^\top\bigr),
+\end{equation}
+with $\eta = 0.05$ and entrywise finite float32 clamping (\code{scar_clamp_f64_to_f32}).
+Next, the engine checks absolute cosine similarity $|\langle u_t, \hat{v}_m \rangle|$ against all occupied slots.
+If the closest slot satisfies strictly $|\langle u_t, \hat{v}_{m^*} \rangle| > \tau_{\mathrm{merge}}$ (default $0.94$), the incoming frame is sign-aligned ($\operatorname{sgn} = \pm 1$) and fused into slot $m^*$ using inverse hit-multiplicity weighting $w = 1 / (\text{hits}_{m^*} + 1)$, preventing repeated bursts of the same fault from locking out the entire slot bank.
+Otherwise, the engine allocates an empty slot if one exists; when all $M$ slots are occupied, it locates the slot $m_{\min} = \arg\min_m S_m$ with the lowest stored surprise score and evicts it \emph{only if} the incoming surprise satisfies $S(x_t) \ge S_{m_{\min}}$ (no time-decay penalty is applied, which is why rare high-surprise early faults remain permanently protected over $T=10^7$ frames).
+When a writable \texttt{.uscar v2} store is bound, the evicted slot is drained online before overwrite (\S\ref{sec:uscar}).
+
+\subsection{Zero-\texttt{malloc} Partial-Cue Associative Recall}
+\label{sec:recall}
+
+Given a partial observation vector $q \in \mathbb{R}^C$ with binary mask $\mathcal{O} \subseteq \{1,\dots,C\}$, the engine unpacks active slots $m \in \mathcal{A}$ ($K = |\mathcal{A}| \le M$) into \code{recall_scratch}, extracts unitized observed-channel sub-vectors $\hat{k}_m \in \mathbb{R}^{|\mathcal{O}|}$ in $2^E$-factored FP64 alongside the unitized cue $\hat{q}_{\mathcal{O}}$, and supports two exact zero-\code{malloc} readout modes:
+
+\paragraph{Mode 1: Biorthogonal Dual Gram Cholesky.}
+The observed-subspace Gram matrix $G \in \mathbb{R}^{K \times K}$ with entries $G_{ij} = \langle \hat{k}_i, \hat{k}_j \rangle$ and right-hand side $r_i = \langle \hat{k}_i, \hat{q}_{\mathcal{O}} \rangle$ are solved via in-place FP64 Cholesky factorization of $G + \lambda_{\mathrm{bio}} I$ ($\lambda_{\mathrm{bio}} = 10^{-2}$), yielding $\alpha = (G + \lambda_{\mathrm{bio}} I)^{-1} r$.
+In high-dimensional regimes with correlated slots ($K \le |\mathcal{O}|$), the dual weights $\alpha$ cancel cross-slot interference.
+Mode~1 then rescales the reconstructed vector to the cue's observed magnitude, modulates it by the smooth cap gate $h_{\mathrm{gate}} = \min(1, c_{\mathrm{cap}}(\max_i |\langle \hat{k}_i, \hat{q}_{\mathcal{O}} \rangle|, 0.05) / 0.15)$, and blends the optional $W_{\mathrm{fast}} q$ residual (weight $0.08$, compensated by $\min(C/|\mathcal{O}|, 4.0)$ and smooth zero-preserving saturation) onto unobserved channels before copying $q_{\mathcal{O}}$ verbatim, running in $O(K^3 + K^2 |\mathcal{O}| + KC + C^2)$ total time.
+
+\paragraph{Mode 2: Sparse \texttt{Tsallis-1.5} (\texttt{Entmax-1.5}) Spherical Cap.}
+When $K > |\mathcal{O}|$ (overcomplete low-channel sensors where $G$ on $\mathcal{O}$ has rank at most $|\mathcal{O}| < K$), Cholesky distributes signed weights across redundant slots.
+Mode~2 instead retains active slots exceeding the cap threshold $|\langle \hat{k}_i, \hat{q}_{\mathcal{O}} \rangle| > 0.05$, evaluates the $C^1$ cubic cap resonance $c_i = u_i^2(3 - 2u_i)$ where $u_i = \operatorname{clip}((|\langle \hat{k}_i, \hat{q}_{\mathcal{O}} \rangle| - 0.05) / 0.95, 0, 1)$, forms scores $s_i = 4.0\,c_i$, and computes exact $\alpha=1.5$ Tsallis sparse weights~\cite{peters2019sparse,blondel2020learning} via 32 fixed bisection iterations ($O(K)$):
+\begin{equation}
+  p_i = \bigl[\tfrac{1}{2}(s_i - \tau^*)\bigr]_+^2, \qquad \sum_{i} p_i = 1.
+\end{equation}
+Each surviving slot is sign-aligned by $\operatorname{sgn}(\langle \hat{k}_i, \hat{q}_{\mathcal{O}} \rangle) \in \{-1, +1\}$, rescaled individually to the cue's observed magnitude in $2^E$ exponents ($\|q_{\mathcal{O}}\|_2 / \|x_{m,\mathcal{O}}\|_2$), and accumulated with normalized convex weights $\tilde{w}_i = p_i c_i / \sum_j p_j c_j$ (without $W_{\mathrm{fast}}$ blending in Mode~2), yielding $O(KC)$ total recall time.
+In both modes, if the maximum observed-subspace alignment fails the cone gate ($\max_i |\langle \hat{k}_i, \hat{q}_{\mathcal{O}} \rangle| \le 0.05$ in RAM, or $\le 0.15$ when falling back to \texttt{.uscar v2}), unobserved channels abstain cleanly to exact \code{0.0f} (vacuum \code{0x00}).
+
+\subsection{Tier-2 \texttt{.uscar v2} \texttt{mmap} Spillover, Layout Verification, and Surgical Erasure}
+\label{sec:uscar}
+
+When a RAM slot is evicted and a writable \code{ScarMmapView} is bound, \code{scar_phys_scache_ingest_f64} drains the evicted pattern into a \texttt{.uscar v2} binary container via \code{uscar_v2_mint_rrr_cartridge}.
+The file uses a two-level bucket/cartridge hierarchy with 64-byte header and directory records: a 64-byte header (\code{UScarHeaderV2}, magic \texttt{"USCARv2\textbackslash 0"}, \code{payload_crc32}, \code{hdr_crc32}), a bucket directory (\code{num_buckets} $\times$ 64\,B, each bucket holding up to $L_{\max}$ cartridges), a cartridge metadata table (\code{max_carts} $\times$ 64\,B), and fixed-stride cartridge payloads storing low-rank factors $(A, B)$ plus cached bucket dual poles.
+
+\paragraph{Primal Cholesky vs.\ Dual Woodbury Online RRR Minting.}
+Given $n$ observations $Q \in \mathbb{R}^{n \times d_w}$ and targets $Y \in \mathbb{R}^{n \times d_b}$, the minter solves ridge regression $W = (Q^\top Q + \lambda I)^{-1} Q^\top Y$ via primal Cholesky iff $n \ge d_w$ and via the dual Woodbury identity $W = Q^\top (Q Q^\top + \lambda I_n)^{-1} Y$ when $n < d_w$, followed by One-Sided Jacobi SVD truncation to rank $r_{\mathrm{eff}} \le r_{\max}$.
+Routing assigns each cartridge to a Gosset $E_8$ Conway--Sloane~\cite{conway1982fast} lattice-quantized centroid bucket and refreshes that bucket's cached dual poles at mint time so query paths avoid bucket Cholesky solves.
+
+\paragraph{Surgical \texttt{0x00} Erasure with Incremental $\mathrm{GF}(2)$ \texttt{CRC32}.}
+To remove a specific cartridge by its 64-bit hash without rewriting or re-checksumming the entire file, \code{uscar_v2_wipe_gdpr_0x00} zeroes the cartridge payload, marks \code{USCAR_FLAG_WIPED_0X00} in metadata, recomputes only its bucket's cached dual poles, and updates \code{payload_crc32} algebraically in $\mathrm{GF}(2)$ via CRC32 XOR-delta linearity shifted by byte distance to EOF, before sealing \code{hdr_crc32}.
+
+\paragraph{Disjoint-Span Verification, Query Complexity, and Allocation Disclosure.}
+For untrusted-buffer safety (referred to as \emph{Law-1} verification in the implementation), \code{uscar_v2_verify_layout_disjoint} checks that all section spans, bucket directories, and cartridge payloads are in-bounds, 4-byte/8-byte aligned, and pairwise disjoint; float finiteness is verified separately by \code{uscar_v2_verify_full_bytes} and \code{uscar_v2_query_o1_cpu}.
+For complete engineering candor (\S\ref{sec:limits}):
+(i)~while \code{ScarPhysicalSCacheO1} RAM ingest/recall and \code{scar_phys_scache_recall_partial_uscar_f32} execute with literally zero \code{malloc} calls, the standalone \code{uscar_v2_*} routines (\code{mint}, \code{wipe}, \code{query_o1_cpu}) allocate short-lived host working buffers via \code{malloc}/\code{calloc} for disjoint-span verification and RRR SVD, freeing them prior to return (net $\Delta\text{heap} = 0$);
+(ii)~in \code{uscar_v2_query_o1_cpu}, both the per-call metadata span scan ($O(N_{\mathrm{cart}})$) and the bucket-directory centroid scan over all \code{num_buckets} ($O(N_{\mathrm{buckets}} d_w)$) scale linearly with store size (with zero query-time Cholesky because dual poles are cached); and
+(iii)~\code{scar_phys_scache_recall_partial_uscar_f32} performs a zero-\code{malloc} 2-pass linear scan over \code{num_cartridges}, verifying per-slot \code{slot_crc32} and finiteness on every active cartridge.
+
+\subsection{Concurrency, Crash Recovery, and Companion \texttt{ScarBusStateO1}}
+\label{sec:concurrency}
+
+\paragraph{Concurrency and Thread Safety.}
+Because each \code{ScarPhysicalSCacheO1} instance embeds a single mutable \code{recall_scratch} buffer inside its arena, an instance is strictly \textbf{single-writer and non-reentrant}: concurrent readers or writers on the same handle require external synchronization, whereas independent streams scale lock-free by sharding one arena per thread/core.
+Similarly, \texttt{.uscar v2} \code{mmap} mutators (\code{mint}, \code{wipe}) update mapped pages in-place without internal POSIX file locks (\code{flock}/\code{fcntl}); multi-process access requires external reader-writer locking.
+
+\paragraph{Persistence and Crash Recovery.}
+Tier-1 \code{ScarPhysicalSCacheO1} is volatile RAM state.
+Tier-2 \texttt{.uscar v2} mutates \code{mmap} pages in-place without an internal write-ahead log (WAL) or copy-on-write shadow header: a power loss mid-\code{mint} or mid-\code{wipe} leaves a torn write whose mismatched \code{hdr_crc32}/\code{payload_crc32} is rejected \textbf{fail-closed} by \code{uscar_v2_verify_full_bytes} on restart (preventing silent corruption).
+Applications requiring atomic rollback must pair \texttt{.uscar v2} with an external WAL or atomic snapshot \code{rename(2)}.
+
+\paragraph{Companion Byte-Stream Bus State (\texttt{ScarBusStateO1}).}
+Our C11 library also exposes a companion multi-layer recurrent byte-stream state (\code{ScarBusStateO1}) sharing the same single-allocation $O(1)$ arena invariant for continuous UTF-8 byte streams.
+We include it solely in \S\ref{sec:eval_horizon} to verify that $\Delta\text{bytes}=0$ holds across multi-window byte horizons (66,496\,B fixed arena; 86.0--90.5\,ms per 512-byte multi-layer forward window).
+
+% ============================================================================
+\section{Experimental Methodology and Public Corpus}
+\label{sec:method}
+
+\paragraph{Host Platform and Compilation.}
+All experiments run on an Apple M2 (8-core \code{arm64}, 16\,GiB RAM, Darwin~27.0.0, macOS APFS internal NVMe).
+Native C11 benchmarks compile with Apple \texttt{clang 21.0.0} using \texttt{-std=c11 -O3 -ffp-contract=off -Wall -Wextra -Werror}, linked directly against \path{native/build/libscar_codec.dylib}.
+No Python or third-party numerical libraries exist inside \path{native/}; Python~3 with \code{numpy}, \code{scipy}, and \code{scikit-learn}~\cite{pedregosa2011scikit} is used strictly inside the reproducibility driver to run competitor baselines and generate vector figures.
+
+\paragraph{SHA-256-Verified Public Streaming Corpus.}
+We assemble \textbf{22 public files totaling 63.83\,MiB} across 7 physical and operational domains, each with an upstream HTTPS URL and pinned SHA-256 digest in \path{download_streaming_datasets.py} (Table~\ref{tab:corpus}):
+\begin{itemize}
+  \item \textbf{SMD (Server Machine Dataset)~\cite{su2019omnianomaly}:} 9 files covering 38-channel real production server telemetry (\code{machine-1-1}, \code{2-1}, \code{3-2}) with train splits (23.7k--28.5k frames) and point-labeled test splits (23.7k--28.5k frames, 4.7--9.5\% anomalies).
+  \item \textbf{SKAB (Skoltech Anomaly Benchmark)~\cite{katser2020skab}:} 3 files of 8-channel industrial water-circulation testbed telemetry (\code{valve1/0}, \code{valve2/0}, \code{other/1}, 745--1,147 frames, 25--35\% full-stream valve-drift anomalies, up to 44\% of the post-prefix AD evaluation suffix).
+  \item \textbf{NAB (Numenta Anomaly Benchmark)~\cite{lavin2015nab}:} 4 files covering AWS CloudWatch CPU (\code{ec2_24ae8d}, \code{ec2_825cc2}, 4,025 frames), industrial temperature failure (\code{machine_temp}, 22,688 frames), and official \code{combined_windows.json} labels, causally delay-embedded to $C=8$ lags.
+  \item \textbf{NASA Space Shuttle~\cite{duac2019shuttle}:} 1 archive (\code{shuttle.tst}, 8 physical spacecraft bus sensors, 14,500 frames), evaluated on both all non-nominal faults (5.98\% prevalence) and strictly ultra-rare fault classes \{2, 3, 6, 7\} (58 frames, 0.40\% prevalence).
+  \item \textbf{MIT-BIH Arrhythmia Record 119~\cite{moody2001mitbih}:} 3 WFDB files yielding 1,987 annotated heartbeats (444 cardiologist-verified premature ventricular contractions (PVCs), 22.3\%) represented as 16-channel dual-lead (\code{MLII}+\code{V1}) beat morphology vectors.
+  \item \textbf{PhysioNet Cortical EEG~\cite{goldberger2000physionet,schalk2004bci2000}:} 1 EDF file (\code{S001R04}, 64 channels, 19,920 non-zero frames after trimming 80 trailing all-zero EDF record-padding frames) and \textbf{EarthScope 2024 $M_w$ 7.5 Noto Seismogram}~\cite{earthscope2024noto} (1 GeoCSV file, IU.MAJO 40\,Hz triaxial \code{BHZ/BH1/BH2}, 72,000 samples/axis packed into 18,000 12-channel 4-lag frames). Because these two archives lack external binary fault labels, recall cohorts are selected by an \emph{external, non-circular} criterion: the top-2\% frames by $L_2$ deviation from the stream mean (independent of \code{SCache}).
+\end{itemize}
+
+\begin{table}[t]
+\centering
+\caption{Summary of the 14 real public streaming benchmarks (22 SHA-256-verified files, 63.83\,MiB total corpus).}
+\label{tab:corpus}
+\scriptsize\setlength{\tabcolsep}{3.5pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{llrrrr}
+\toprule
+\textbf{Stream ID} & \textbf{Domain} & $C$ & \textbf{Train} & \textbf{Test} & \textbf{Pos.\ (\%)} \\
+\midrule
+\texttt{smd\_m1\_1} & Server Telemetry & 38 & 28,479 & 28,479 & 9.46\% \\
+\texttt{smd\_m2\_1} & Server Telemetry & 38 & 23,693 & 23,694 & 4.94\% \\
+\texttt{smd\_m3\_2} & Server Telemetry & 38 & 23,702 & 23,703 & 4.68\% \\
+\texttt{skab\_valve1\_0} & Industrial IoT & 8 & 0 & 1,147 & 34.96\% \\
+\texttt{skab\_valve2\_0} & Industrial IoT & 8 & 0 & 1,125 & 35.02\% \\
+\texttt{skab\_other\_1} & Industrial IoT & 8 & 0 & 745 & 25.23\% \\
+\texttt{nab\_ec2\_24ae8d} & AWS CloudWatch & 8 & 0 & 4,025 & 9.99\% \\
+\texttt{nab\_ec2\_825cc2} & AWS CloudWatch & 8 & 0 & 4,025 & 8.52\% \\
+\texttt{nab\_machine\_temp} & Industrial Temp. & 8 & 0 & 22,688 & 10.00\% \\
+\texttt{nasa\_shuttle} & Spacecraft Bus & 8 & 0 & 14,500 & 5.98\% \\
+\texttt{nasa\_shuttle\_rare} & Spacecraft Rare & 8 & 0 & 14,500 & 0.40\% \\
+\texttt{mitbih\_119} & Holter ECG & 16 & 0 & 1,987 & 22.35\% \\
+\texttt{physionet\_eeg} & Cortical EEG & 64 & 0 & 19,920 & 2.00\%$^\dagger$ \\
+\texttt{earthscope\_noto} & Broadband Seismic & 12 & 0 & 18,000 & 2.00\%$^\dagger$ \\
+\bottomrule
+\end{tabular}}
+\par\vspace{2pt}\raggedright\footnotesize $^\dagger$Non-circular external top-2\% $L_2$-deviation cohort (no binary ground-truth labels).
+\end{table}
+
+\paragraph{Protocols, Metric Definitions, and Fair Baselines.}
+To avoid per-dataset tuning, \code{ScarPhysicalSCacheO1} runs at one uniform operating threshold $\theta = 2.0$ across all 14 streams ($M=48$ for $C \ge 32$, $M=32$ for $C < 32$; warmup $W=256$ on SMD where a nominal training split exists and $W=24$ otherwise).
+Sensitivity against the library default $\theta = 3.5$ is quantified directly in \S\ref{sec:ablation}.
+
+\emph{Strictly causal anomaly detection protocol:}
+On SMD, all four detectors consume the \emph{full} training split \code{X_tr} (no truncation) and are scored on all of \code{X_te}.
+On the 9 single-file streams without a separate training split, Isolation Forest is fit strictly on the causal prefix \code{X_te[:cut]} where $\text{cut} = \min(256, \lfloor T/5 \rfloor)$, and \textbf{all four detectors} are evaluated identically on the disjoint post-prefix suffix \code{X_te[cut:]}---eliminating future lookahead and train/test overlap.
+We report ROC-AUC (AUROC) and PR-AUC computed as \code{scikit-learn}'s step-function average precision $\mathrm{AP} = \sum_n (R_n - R_{n-1}) P_n$ (\code{average_precision_score}).
+
+\emph{Retrospective partial-cue associative recall protocol:}
+To measure associative memory retrieval after a complete streaming pass, all methods ingest the entire stream once in a single pass (\code{X_tr} followed by \code{X_te} on SMD); afterward, we query up to 400 evenly strided positive frames with the first $\lfloor C/2 \rfloor$ channels observed ($\mathcal{O}$) and the remaining $\lceil C/2 \rceil$ channels masked ($\bar{\mathcal{O}}$).
+We report \emph{unobserved-half cosine similarity}:
+\begin{equation}
+  \cos_{\bar{\mathcal{O}}}(x, \hat{x}) = \frac{\langle x_{\bar{\mathcal{O}}}, \hat{x}_{\bar{\mathcal{O}}} \rangle}{\|x_{\bar{\mathcal{O}}}\|_2 \|\hat{x}_{\bar{\mathcal{O}}}\|_2},
+\end{equation}
+defined as $0.0$ when $\|\hat{x}_{\bar{\mathcal{O}}}\|_2 = 0$ (vacuum abstention), preventing verbatim copying of observed channels from inflating accuracy.
+
+\emph{Competitors:}
+(1)~\textbf{Frequent Directions}~\cite{liberty2013frequent} ($\ell = 12$ for $C \ge 32$, $\ell = 4$ for $C < 32$, shrinking by $\sigma_{\ell+1}^2$ to preserve full rank $\ell$, identical \code{hypot}-Welford warmup $W$, clipped causal orthogonal residual for AD, peak-floored ridge subspace projection for recall);
+(2)~\textbf{Causal EWMA Z-Score} ($\alpha = 0.01$, identical \code{hypot}-Welford warmup $W$);
+(3)~\textbf{Surprise-Gated NN-Proto} (identical surprise gate $>\theta$ on both \code{X_tr} and \code{X_te} and matched $M$-slot budget, FIFO overwrite + cosine NN lookup);
+(4)~\textbf{Vitter Reservoir Sampling}~\cite{vitter1985random} (single pass over full \code{X_tr}+\code{X_te}, matched $M$-slot budget, median and IQR over 25 deterministic trials);
+(5)~\textbf{Causal Isolation Forest}~\cite{liu2008isolation,pedregosa2011scikit} (100 trees, model footprint measured via \code{len(pickle.dumps(clf))}, a conservative lower bound excluding live Python interpreter heap overhead); and
+(6)~\textbf{Fixed FIFO Ring} (final $M$ frames).
+Microbenchmarks in \S\ref{sec:eval_uscar} use 5 warmups plus 25 timed repeats reporting median, IQR, and p99.
+
+% ============================================================================
+\section{Experimental Evaluation}
+\label{sec:eval}
+
+\subsection{Unbounded Horizon (\texorpdfstring{$T = 10^4 \to 10^7$}{T = 10k to 10M}), RSS Invariance, and Tier-2 Spillover}
+\label{sec:eval_horizon}
+
+Table~\ref{tab:horizon} and Figure~\ref{fig:horizon} evaluate \code{ScarPhysicalSCacheO1} ($C=64, M=48$) over deterministic harmonic streams (zero Gaussian primitives) spanning $T = 10^4$ to $T = 10^7$ frames (2,441.41\,MiB = 2.38\,GiB / 2.56\,GB raw float32 input), with four strictly orthogonal Walsh--Hadamard early faults (verified $|\cos| < 10^{-6}$ pairwise across all 64 channels and the 32 observed channels) injected at $t \in \{100, 500, 2000, 5000\}$.
+To isolate C11 ingest cost from trigonometric generation, background frames cycle over a precomputed 1,024-frame (256\,KiB) L2-resident buffer; because $99.99996\%$ of frames lie inside the calm envelope, this benchmark characterizes L2-hot calm-path sustained throughput (anomaly-write throughput is isolated in \S\ref{sec:envelope}):
+\begin{itemize}
+  \item \textbf{Strictly $O(1)$ RAM and Zero Steady-State RSS Growth:} Total arena size stays fixed at 73,856\,B (24.8\,KiB persistent + 47.3\,KiB scratch and alignment padding; $\Delta\text{arena} = 0$\,B). Process resident memory (\code{mach_task_basic_info}) rises by 32,768\,B on initial page touch at $T=10^4$ and registers $\Delta\text{RSS} = 0$\,B across $T = 10^5, 10^6,$ and $10^7$.
+  \item \textbf{Sub-Microsecond Calm-Path Latency:} Single-thread C11 ingest sustains 1.65\,M frames/s (402.6\,MiB/s) at $T=10^7$, with 0.625\,$\mu$s p50, 0.833\,$\mu$s p99, and 0.917\,$\mu$s p99.9; 48-slot biorthogonal recall takes 44.8\,$\mu$s p50 (60.5\,$\mu$s p99).
+  \item \textbf{Long-Horizon Fault Retention:} After $10^7$ frames, \code{SCache} retains all 4/4 early faults at 0.99903 unobserved-half cosine (0.99814 full), whereas a matched 48-slot FIFO ring retains 0/4 and yields $-0.0428$ unobserved cosine.
+\end{itemize}
+
+\begin{table*}[t]
+\centering
+\caption{Continuous horizon scaling ($C=64, M=48$, L2-hot calm input cycle): constant arena/RSS, single-thread C11 throughput, tail latency, and early-fault retention vs.\ matched 48-slot FIFO.}
+\label{tab:horizon}
+\scriptsize\setlength{\tabcolsep}{3pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{rrrrrrrrrrrr}
+\toprule
+\textbf{Horizon $T$} & \textbf{Raw Stream} & \textbf{Phys.\ / Arena} & $\Delta$\textbf{Arena} & $\Delta$\textbf{RSS} & \textbf{Throughput} & \textbf{Ing.\ p50} & \textbf{Ing.\ p99} & \textbf{Ing.\ p99.9} & \textbf{Rec.\ p50} & \textbf{SCache (Unobs Cos)} & \textbf{FIFO (Unobs Cos)} \\
+\midrule
+$10^4$ & 2.44\,MiB & 24.8 / 72.1\,KiB & 0\,B & 32,768\,B & 141.2\,MiB/s & 1.042\,$\mu$s & 19.875\,$\mu$s & 21.125\,$\mu$s & 46.13\,$\mu$s & 4/4 (0.99903) & 0/4 ($-0.1541$) \\
+$10^5$ & 24.41\,MiB & 24.8 / 72.1\,KiB & 0\,B & 0\,B & 376.6\,MiB/s & 0.584\,$\mu$s & 0.833\,$\mu$s & 9.625\,$\mu$s & 46.00\,$\mu$s & 4/4 (0.99903) & 0/4 ($-0.0245$) \\
+$10^6$ & 244.14\,MiB & 24.8 / 72.1\,KiB & 0\,B & 0\,B & 402.3\,MiB/s & 0.625\,$\mu$s & 0.833\,$\mu$s & 0.959\,$\mu$s & 44.79\,$\mu$s & 4/4 (0.99903) & 0/4 ($-0.0256$) \\
+$10^7$ & 2,441.41\,MiB & 24.8 / 72.1\,KiB & 0\,B & 0\,B & 402.6\,MiB/s & 0.625\,$\mu$s & 0.833\,$\mu$s & 0.917\,$\mu$s & 44.83\,$\mu$s & 4/4 (0.99903) & 0/4 ($-0.0428$) \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig1_architecture_o1_horizon.pdf}
+  \caption{Constant-RAM horizon scaling ($T=10^4 \to 10^7$ frames, 2.38\,GiB / 2.56\,GB raw stream): (a) strictly flat arena footprint vs.\ linear streaming buffers; (b) single-thread C11 ingest latency percentiles and L2-hot calm-path throughput; (c) 50\%-masked unobserved-channel recall on 4 orthogonal early faults ($t \le 5000$) and on 18 verified-evicted orthogonal faults recovered via Tier-2 \texttt{.uscar v2} spillover.}
+  \label{fig:horizon}
+\end{figure*}
+
+\paragraph{End-to-End Tier-1 RAM $\to$ Tier-2 \texttt{.uscar v2} Spillover.}
+To validate spillover when distinct anomalies exceed RAM capacity, we configure a compact Tier-1 arena ($C=64, M=12$, total arena 30,656\,B = 29.9\,KiB, default $\tau_{\mathrm{merge}} = 0.94$, warmup $W=256$) bound to a 1.45\,MiB (1,515,584\,B) \texttt{.uscar v2} store (32 buckets, $L_{\max}=16$) and stream $T=10^5$ frames containing 30 strictly orthogonal Walsh--Hadamard fault signatures (rows $1\dots 30$, verified pairwise $|\cos| < 10^{-6}$ on both all 64 channels and the 32 observed cue channels) injected at phase-aligned 2,048-frame intervals with geometrically ascending amplitude ($12 \cdot 1.10^k$).
+Capacity pressure triggers exactly $30 - 12 = 18$ online RRR drains into \texttt{.uscar v2}, which passes full verification (\code{uscar_v2_verify_full_bytes}\texttt{ == 0}), and programmatic slot-timestamp checks confirm all 18 earliest faults are absent from Tier-1 RAM.
+On these 18 verified-evicted faults, 50\%-masked unobserved-channel recall rises from \textbf{0.0000} (RAM-only vacuum abstention; full cosine 0.7071 from copied observed channels) to \textbf{1.0000} (RAM + \texttt{.uscar v2}, full 1.0000), as shown in Figure~\ref{fig:horizon}(c).
+
+\paragraph{Companion Byte-Stream Bus State (\texttt{ScarBusStateO1}).}
+Streaming horizons $H \in \{1024, 4096, 16384, 65536\}$ bytes through \code{ScarBusStateO1} ($d=128$, 512-byte windows) confirms \code{total_allocated_bytes} remains fixed at 66,496\,B (64.9\,KiB, $\Delta = 0$\,B) with steady per-window runtime (85.98--90.54\,ms across 2 to 128 windows).
+
+\subsection{Public Real-World Streams: Causal Anomaly Detection and Retrospective Partial-Cue Recall}
+\label{sec:eval_public}
+
+\begin{table*}[t]
+\centering
+\caption{Strictly causal online anomaly detection across 12 ground-truth public streams (disjoint prefix split on single-file streams; full \texttt{X\_tr} on SMD). Reports AUROC, step-function AP (PR-AUC), exact footprint, and median per-frame latency. Bold denotes highest AUROC per row.}
+\label{tab:ad}
+\scriptsize\setlength{\tabcolsep}{3pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lrrrrrrrrrrrr}
+\toprule
+& \multicolumn{3}{c}{\textbf{SCache C11 (Ours)}} & \multicolumn{3}{c}{\textbf{Causal EWMA (Py)}} & \multicolumn{3}{c}{\textbf{Freq.\ Dir.\ (Py)}} & \multicolumn{3}{c}{\textbf{Isolation Forest (skl)}} \\
+\cmidrule(lr){2-4}\cmidrule(lr){5-7}\cmidrule(lr){8-10}\cmidrule(lr){11-13}
+\textbf{Stream} & \textbf{AUROC} & \textbf{AP} & \textbf{KiB / $\mu$s} & \textbf{AUROC} & \textbf{AP} & \textbf{KiB / $\mu$s} & \textbf{AUROC} & \textbf{AP} & \textbf{KiB / $\mu$s} & \textbf{AUROC} & \textbf{AP} & \textbf{MiB / $\mu$s} \\
+\midrule
+\texttt{smd\_m1\_1} & 0.7732 & 0.3244 & 48.1 / 0.33 & 0.5818 & 0.1405 & 0.6 / 8.7 & 0.4523 & 0.0957 & 11.3 / 14.4 & \textbf{0.8226} & 0.3659 & 1.43 / 2132 \\
+\texttt{smd\_m2\_1} & \textbf{0.6785} & 0.0959 & 48.1 / 0.33 & 0.5439 & 0.0640 & 0.6 / 9.4 & 0.5126 & 0.0689 & 11.3 / 14.5 & 0.6650 & 0.1557 & 1.23 / 2162 \\
+\texttt{smd\_m3\_2} & \textbf{0.7116} & 0.0986 & 48.1 / 4.83 & 0.4806 & 0.0493 & 0.6 / 8.7 & 0.5366 & 0.0551 & 11.3 / 14.4 & 0.5919 & 0.0633 & 1.00 / 2138 \\
+\texttt{skab\_valve1\_0} & \textbf{0.7156} & 0.5194 & 14.1 / 0.29 & 0.5638 & 0.5072 & 0.1 / 8.6 & 0.5532 & 0.4773 & 0.9 / 14.8 & 0.5261 & 0.4793 & 1.60 / 2174 \\
+\texttt{skab\_valve2\_0} & 0.7438 & 0.7081 & 14.1 / 0.08 & 0.6405 & 0.5771 & 0.1 / 8.6 & 0.4846 & 0.4491 & 0.9 / 15.0 & \textbf{0.7530} & 0.6893 & 1.65 / 2143 \\
+\texttt{skab\_other\_1} & 0.3825 & 0.2770 & 14.1 / 0.08 & 0.4427 & 0.2882 & 0.1 / 8.6 & 0.4616 & 0.2894 & 0.9 / 14.8 & \textbf{0.7416} & 0.5597 & 1.41 / 2129 \\
+\texttt{nab\_ec2\_24ae8d} & 0.4390 & 0.1174 & 14.1 / 0.08 & 0.3578 & 0.1052 & 0.1 / 8.5 & 0.4363 & 0.1133 & 0.9 / 14.8 & \textbf{0.5060} & 0.1241 & 0.63 / 2145 \\
+\texttt{nab\_ec2\_825cc2} & \textbf{0.7126} & 0.4245 & 14.1 / 0.08 & 0.5463 & 0.2724 & 0.1 / 8.5 & 0.4252 & 0.1862 & 0.9 / 14.8 & 0.5337 & 0.3010 & 1.45 / 2147 \\
+\texttt{nab\_machine\_temp} & \textbf{0.8795} & 0.5870 & 14.1 / 0.29 & 0.5166 & 0.1189 & 0.1 / 8.5 & 0.1823 & 0.0607 & 0.9 / 14.8 & 0.6136 & 0.1538 & 1.63 / 2146 \\
+\texttt{nasa\_shuttle} & 0.9740 & 0.5927 & 14.1 / 0.08 & 0.9754 & 0.6661 & 0.1 / 8.6 & 0.7543 & 0.2947 & 0.9 / 15.0 & \textbf{0.9822} & 0.7872 & 1.33 / 2168 \\
+\texttt{nasa\_shuttle\_rare} & \textbf{0.9955} & 0.3414 & 14.1 / 0.08 & 0.8573 & 0.1550 & 0.1 / 8.6 & 0.9212 & 0.2682 & 0.9 / 14.8 & 0.9276 & 0.0409 & 1.33 / 2147 \\
+\texttt{mitbih\_119} & \textbf{0.9838} & 0.8944 & 17.8 / 0.21 & 0.9468 & 0.7303 & 0.3 / 8.6 & 0.8460 & 0.6334 & 1.8 / 14.9 & 0.8342 & 0.4560 & 1.37 / 2145 \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+Table~\ref{tab:ad} and Figure~\ref{fig:public}(a) report strictly causal online anomaly detection across all 12 ground-truth labeled streams.
+At a single fixed threshold $\theta = 2.0$, \code{SCache} achieves the highest AUROC on \textbf{7 of 12 streams} (beating Causal EWMA on 10/12 and Frequent Directions on 11/12) while consuming 14.1--48.1\,KiB total arena memory (21.4$\times$--120.0$\times$ smaller than Isolation Forest's serialized pickle bytes):
+\begin{itemize}
+  \item On \textbf{SMD \texttt{m2\_1}} and \textbf{\texttt{m3\_2}}, \code{SCache} leads all baselines (0.6785 and 0.7116 vs.\ 0.6650 and 0.5919 for full-train Isolation Forest).
+  \item On \textbf{NAB \texttt{machine\_temp}} and \textbf{\texttt{ec2\_825cc2}}, \code{SCache} reaches 0.8795 and 0.7126 AUROC vs.\ 0.6136 and 0.5337 for Isolation Forest, and achieves 0.5870 vs.\ 0.1538 AP on \code{machine_temp}.
+  \item On \textbf{NASA Shuttle ultra-rare faults} (0.40\% prevalence), \code{SCache} attains 0.9955 AUROC and 0.3414 AP (8.3$\times$ Isolation Forest's 0.0409 AP); on \textbf{MIT-BIH 119} PVCs, it achieves 0.9838 AUROC and 0.8944 AP vs.\ 0.9468 Causal EWMA and 0.8342 Isolation Forest.
+  \item \textbf{Candid rival wins:} When trained on the full 28,479-frame \code{smd_m1_1} prefix, 1.43\,MiB Isolation Forest leads \code{SCache} (0.8226 vs.\ 0.7732). On \textbf{SKAB \texttt{valve2\_0}} (0.7530 vs.\ 0.7438) and \textbf{\texttt{other\_1}} (0.7416 vs.\ 0.3825), Isolation Forest handles prolonged slow valve ramps better because gradual drift below $\theta=2.0$ shifts \code{SCache}'s nominal anchor. On \textbf{NAB \texttt{ec2\_24ae8d}}, all methods sit near random (0.36--0.51), and on full \textbf{NASA Shuttle} (dominated by 5.6\% Class~5), Isolation Forest edges ahead (0.9822 vs.\ 0.9740).
+\end{itemize}
+
+\begin{table*}[t]
+\centering
+\caption{Retrospective (post-stream) 50\%-masked unobserved-channel associative recall cosine across 14 public streams (external positive cohorts). Bold denotes highest unobserved cosine per row.}
+\label{tab:recall}
+\scriptsize\setlength{\tabcolsep}{3pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lrrrrrrrrr}
+\toprule
+\textbf{Stream} & $C / M$ & \textbf{SCache Biorth} & \textbf{SCache Tsallis} & \textbf{Freq.\ Dir.} & \textbf{NN-Proto} & \textbf{Reservoir (Med$\pm$IQR)} & \textbf{FIFO} & \textbf{SCache Arena} & \textbf{Rec.\ p50 (Bio/Tsa)} \\
+\midrule
+\texttt{smd\_m1\_1} & 38 / 48 & 0.9212 & 0.9806 & 0.2937 & 0.9589 & \textbf{0.9836} $\pm$ 0.0076 & 0.8913 & 49,216\,B & 13.8 / 7.2\,$\mu$s \\
+\texttt{smd\_m2\_1} & 38 / 48 & \textbf{0.9447} & 0.9376 & 0.8218 & 0.9133 & 0.9379 $\pm$ 0.0061 & 0.9149 & 49,216\,B & 36.6 / 12.0\,$\mu$s \\
+\texttt{smd\_m3\_2} & 38 / 48 & 0.8916 & 0.9216 & 0.8919 & \textbf{0.9441} & 0.9362 $\pm$ 0.0197 & \textbf{0.9441} & 49,216\,B & 37.6 / 12.2\,$\mu$s \\
+\texttt{skab\_valve1\_0} & 8 / 32 & \textbf{0.9998} & \textbf{0.9998} & 0.9990 & 0.9996 & 0.9997 $\pm$ 0.0000 & 0.9997 & 14,400\,B & 0.17 / 0.42\,$\mu$s \\
+\texttt{skab\_valve2\_0} & 8 / 32 & \textbf{0.9998} & \textbf{0.9998} & \textbf{0.9998} & 0.9997 & \textbf{0.9998} $\pm$ 0.0000 & \textbf{0.9998} & 14,400\,B & 0.17 / 0.42\,$\mu$s \\
+\texttt{skab\_other\_1} & 8 / 32 & 0.9997 & 0.9997 & 0.9997 & \textbf{0.9998} & 0.9996 $\pm$ 0.0001 & 0.9997 & 14,400\,B & 0.17 / 0.42\,$\mu$s \\
+\texttt{nab\_ec2\_24ae8d} & 8 / 32 & 0.9598 & \textbf{0.9607} & 0.9412 & 0.6917 & 0.9268 $\pm$ 0.0110 & 0.9387 & 14,400\,B & 3.96 / 2.63\,$\mu$s \\
+\texttt{nab\_ec2\_825cc2} & 8 / 32 & 0.9603 & 0.9656 & 0.9856 & \textbf{0.9971} & 0.9969 $\pm$ 0.0002 & 0.9969 & 14,400\,B & 0.63 / 0.96\,$\mu$s \\
+\texttt{nab\_machine\_temp} & 8 / 32 & 0.9755 & 0.9372 & 0.9981 & 0.9995 & \textbf{0.9996} $\pm$ 0.0000 & \textbf{0.9996} & 14,400\,B & 0.63 / 0.96\,$\mu$s \\
+\texttt{nasa\_shuttle} & 8 / 32 & 0.6043 & 0.8883 & 0.7276 & \textbf{0.9593} & 0.8454 $\pm$ 0.0624 & 0.9357 & 14,400\,B & 7.50 / 3.29\,$\mu$s \\
+\texttt{nasa\_shuttle\_rare} & 8 / 32 & 0.4241 & 0.8799 & 0.1874 & 0.8478 & \textbf{0.9073} $\pm$ 0.0208 & 0.8959 & 14,400\,B & 7.60 / 3.38\,$\mu$s \\
+\texttt{mitbih\_119} & 16 / 32 & 0.9683 & 0.9809 & 0.9840 & 0.9865 & \textbf{0.9871} $\pm$ 0.0067 & 0.9828 & 18,240\,B & 4.67 / 2.92\,$\mu$s \\
+\texttt{physionet\_eeg} & 64 / 48 & \textbf{0.9598} & 0.9507 & 0.7810 & 0.9098 & 0.8411 $\pm$ 0.0654 & 0.6780 & 73,856\,B & 50.3 / 17.0\,$\mu$s \\
+\texttt{earthscope\_noto} & 12 / 32 & \textbf{0.9954} & 0.9925 & 0.9936 & 0.4986 & 0.9308 $\pm$ 0.0083 & 0.4986 & 16,384\,B & 9.33 / 3.83\,$\mu$s \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig2_public_streams_evaluation.pdf}
+  \caption{Multi-domain evaluation across 22 SHA-256-verified public files: (a) strictly causal anomaly detection AUROC across 12 ground-truth streams (disjoint prefix split on single-file streams); (b) retrospective 50\%-masked unobserved-channel associative recall across 14 streams.}
+  \label{fig:public}
+\end{figure*}
+
+Table~\ref{tab:recall} and Figure~\ref{fig:public}(b) reveal a crisp regime separation in retrospective partial-cue recall:
+\begin{itemize}
+  \item \textbf{High-dimensional and localized burst streams:} \texttt{SCache Biorthogonal} ranks first on 64-channel \textbf{PhysioNet EEG} (0.9598 vs.\ 0.9098 NN-Proto, 0.8411 Reservoir, 0.7810 FD, 0.6780 FIFO after trimming trailing EDF zero-padding), 40\,Hz \textbf{EarthScope Noto} (0.9954 vs.\ 0.9936 FD, 0.9308 Reservoir, 0.4986 FIFO/NN-Proto), and \textbf{SMD \texttt{m2\_1}} (0.9447 vs.\ 0.9379 Reservoir, 0.8218 FD), while \texttt{SCache Tsallis-1.5} leads \textbf{NAB \texttt{ec2\_24ae8d}} (0.9607).
+  \item \textbf{Overcomplete low-channel regime ($K > |\mathcal{O}|$):} On \textbf{NASA Shuttle} ($C=8, |\mathcal{O}|=4, K=32$), the observed-subspace Gram matrix has rank $\le 4$, degrading Biorthogonal Cholesky to 0.6043 (0.4241 on rare faults). Switching to \textbf{\texttt{Tsallis-1.5} Sparse} resolves this rank deficiency completely, lifting unobserved cosine to \textbf{0.8883} (0.8799 on rare faults, 4.7$\times$ FD's 0.1874) while running 2.3$\times$ faster.
+  \item \textbf{High-prevalence or shuffled streams:} When anomalies recur throughout a stream (MIT-BIH 22.3\% PVCs, SKAB 25--35\%) or are i.i.d.-shuffled in the public archive (NASA Shuttle), Vitter Reservoir and FIFO rings remain highly competitive (0.85--1.00), confirming that surprise-gated retention delivers its largest margin on temporally localized or ultra-low-prevalence faults (such as \S\ref{sec:eval_horizon} at $T=10^7$, EEG, and Noto).
+\end{itemize}
+
+\subsection{\texttt{.uscar v2} \texttt{mmap} Scaling, Erasure Durability, and 400-Decade Equivariance}
+\label{sec:eval_uscar}
+
+Table~\ref{tab:uscar} and Figure~\ref{fig:uscar}(a--b) benchmark \texttt{.uscar v2} ($d_w = d_b = 64$, $L_{\max}=16$, uniform $r_{\mathrm{eff}}=4$ across all stored cartridges, mint tests, and wipe tests) from $N_{\mathrm{cart}} = 16$ (0.72\,MiB) to $N_{\mathrm{cart}} = 4096$ (46.25\,MiB).
+Three systems findings stand out:
+\begin{enumerate}
+  \item \textbf{True Primal Cholesky ($n=64$) vs.\ Dual Woodbury ($n=4$) at Matched $r_{\mathrm{eff}}=4$:} Both paths execute in nearly identical time (2.97--4.44\,ms primal vs.\ 2.99--4.50\,ms dual), confirming that One-Sided Jacobi SVD on the $64 \times 64$ ridge solution and bucket dual-pole refresh dominate cartridge minting rather than the $n \times n$ vs.\ $d_w \times d_w$ Cholesky solve.
+  \item \textbf{Linear Scaling from Disjoint-Span Verification and Bucket/Cartridge Scans:} \code{uscar_v2_query_o1_cpu} runs in 8.8\,$\mu$s at $N_{\mathrm{cart}}=16$ and scales linearly to 853.8\,$\mu$s at $N_{\mathrm{cart}}=4096$ (combined cost of per-call \code{uscar_v2_verify_layout_disjoint} and bucket-directory centroid scan over all \code{num_buckets}). Similarly, \code{scar_phys_scache_recall_partial_uscar_f32} scales linearly from 18.3\,$\mu$s to 4,321.4\,$\mu$s due to its zero-\code{malloc} 2-pass per-cartridge \code{CRC32} scan over $r_{\mathrm{eff}}=4$ payloads (\S\ref{sec:uscar}).
+  \item \textbf{RAM Visibility vs.\ Durable Storage Erasure:} Surgical \code{0x00} wipe with incremental $\mathrm{GF}(2)$ \code{CRC32} achieves sub-millisecond \emph{median} latency across all tested sizes (102.0--953.1\,$\mu$s; p99 reaches 1,121.7\,$\mu$s = 1.122\,ms at $N=4096$ due to linear metadata verification), immediately returning exact \code{0.0f} post-wipe resonance and passing \code{uscar_v2_verify_full_bytes}. Adding POSIX \code{msync(MS_SYNC)} + \code{fsync} adds 92--279\,$\mu$s, whereas enforcing a full macOS NVMe power-loss barrier via \code{fcntl(F_FULLFSYNC)} requires 2.72--4.12\,ms, dominated by SSD flush latency.
+\end{enumerate}
+In our adversarial tampering check (\path{exp3_law1_tamper.tsv}), \code{uscar_v2_verify_full_bytes} rejected \textbf{6/6} forged containers fail-closed: header bitflip, payload bitflip, 50\% truncation, bad magic, overlapping \code{dir_offset}\texttt{ == }\code{meta_offset} with recomputed valid CRCs, and \code{NaN} header injection with valid CRCs.
+
+\begin{table*}[t]
+\centering
+\caption{\texttt{.uscar v2} \texttt{mmap} latency scaling (median $\pm$ IQR in $\mu$s, 5 warmups + 25 repeats; $d_w=d_b=64, L_{\max}=16$, uniform $r_{\mathrm{eff}}=4$).}
+\label{tab:uscar}
+\scriptsize\setlength{\tabcolsep}{3pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{rrrrrrrrr}
+\toprule
+$N_{\mathrm{cart}}$ & \textbf{Buckets} & \textbf{File Size} & \textbf{Mint Dual ($n=4$)} & \textbf{Mint Primal ($n=64$)} & \textbf{Query \texttt{o1\_cpu}} & \textbf{SCache+\texttt{uscar}} & \textbf{Wipe RAM \texttt{0x00} (p99)} & \textbf{Wipe \texttt{fsync} / \texttt{FULL}} \\
+\midrule
+16 & 16 & 0.72\,MiB & 3050 $\pm$ 30 & 2966 $\pm$ 96 & 8.8 $\pm$ 0.04 & 18.3 $\pm$ 1.29 & 102.0 $\pm$ 1.9 (154) & 199.2 / 2737 \\
+64 & 16 & 0.72\,MiB & 2989 $\pm$ 81 & 3005 $\pm$ 49 & 13.8 $\pm$ 0.08 & 67.2 $\pm$ 0.08 & 104.3 $\pm$ 10.8 (157) & 196.5 / 2721 \\
+256 & 64 & 2.89\,MiB & 3188 $\pm$ 52 & 3133 $\pm$ 147 & 42.2 $\pm$ 3.50 & 281.7 $\pm$ 3.21 & 159.0 $\pm$ 11.0 (191) & 274.8 / 2736 \\
+1024 & 256 & 11.56\,MiB & 3228 $\pm$ 113 & 3227 $\pm$ 99 & 213.5 $\pm$ 3.33 & 1061 $\pm$ 9.67 & 324.5 $\pm$ 12.3 (383) & 469.3 / 3454 \\
+4096 & 1024 & 46.25\,MiB & 4496 $\pm$ 160 & 4435 $\pm$ 90 & 853.8 $\pm$ 8.17 & 4321 $\pm$ 134 & 953.1 $\pm$ 72.0 (1122) & 1232 / 4119 \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig3_uscar_mmap_scaling_erasure.pdf}
+  \caption{\texttt{.uscar v2} \texttt{mmap} operations and numerical resilience: (a) median latency scaling with IQR bars across $N_{\mathrm{cart}} = 16 \to 4096$ (true Primal $n=64$ vs.\ Dual $n=4$, uniform $r_{\mathrm{eff}}=4$); (b) surgical \texttt{0x00} erasure latency in RAM vs.\ POSIX \texttt{fsync} vs.\ macOS \texttt{F\_FULLFSYNC}; (c) exact 400-decade $2^E$ scale equivariance across $\alpha \in [10^{-300}, 10^{100}]$.}
+  \label{fig:uscar}
+\end{figure*}
+
+\paragraph{400-Decade $2^E$ Equivariance and Adversarial Numerical Resilience.}
+Table~\ref{tab:adversarial} and Figure~\ref{fig:uscar}(c) evaluate the numerical stress suite at the library default threshold $\theta = 3.5$.
+Across 400 orders of magnitude ($\alpha \in \{10^{-300}, 10^{-100}, 10^{-19}, 10^{-6}, 1, 10^6, 10^{30}, 10^{100}\}$), \code{scar_phys_scache_ingest_f64} with a synthetic $15\alpha$ anomaly maintains an exact surprise ratio $S(\alpha x)/S(x) = \mathbf{1.000000}$ ($S = 110.481544$) at every scale, while the stored anomaly slot exponent \code{slot_exp2} tracks $E \in [-992, +337]$ ($E = +4$ at $\alpha = 1.0$, matching $2^4 = 16 > 15$) and float32-representable scales reconstruct at 0.99898 cosine.
+On a unit-variance ($\sigma = 1.0$), zero-low-frequency-autocorrelation deterministic bipolar calm stream ($\pm 1.0$) subjected to a 25-frame $200\sigma$ burst followed by 25 calm recovery frames, symmetric slow decay ($d_{\mathrm{fast}} = 0.99$) leaves mean \code{ema_std} inflated at $1.832$ (depressing $S_{\mathrm{ema}}$ to $\approx 3.0 < 3.5$, leaving only the nominal anchor $S_{\mathrm{nom}} = 5.55$), whereas bidirectional relaxation ($d_{\mathrm{fast}} = 0.80$) contracts mean \code{ema_std} 2.56$\times$ faster to $0.716$, lifting follow-on $5.5\sigma$ surprise to $7.770$.
+After 120 frames stuck at a $+25$ DC plateau, returning to nominal calm yields max surprise $1.30 < 3.5$ (0 false alarms).
+Injecting \code{NaN}, $\pm\infty$, $\pm\text{FLT\_MAX}$, subnormals ($10^{-42}$), and $-0.0$ produces 0 non-finite outputs while preserving prior fault recall at 0.99910 cosine.
+
+\begin{table}[t]
+\centering
+\caption{Numerical equivariance and adversarial stress tests at default $\theta = 3.5$ (\texttt{exp2\_scale\_adversarial.tsv}; \textbf{Exp $E$} is the injected $15\alpha$ anomaly slot exponent).}
+\label{tab:adversarial}
+\scriptsize\setlength{\tabcolsep}{3.5pt}
+\resizebox{\columnwidth}{!}{%
+\begin{tabular}{llrrrc}
+\toprule
+\textbf{Stress Test} & \textbf{Condition} & \textbf{Surprise} & \textbf{Ratio / Metric} & \textbf{Exp $E$} & \textbf{Pass} \\
+\midrule
+$2^E$ Equiv. & $\alpha = 10^{-300}$ & 110.4815 & 1.000000 & $-992$ & Yes \\
+$2^E$ Equiv. & $\alpha = 10^{-19}$ (strain scale) & 110.4815 & 1.000000 & $-59$ & Yes \\
+$2^E$ Equiv. & $\alpha = 10^{0}$ (ref.) & 110.4815 & 1.000000 & $+4$ & Yes \\
+$2^E$ Equiv. & $\alpha = 10^{+30}$ & 110.4815 & 1.000000 & $+104$ & Yes \\
+$2^E$ Equiv. & $\alpha = 10^{+100}$ & 110.4815 & 1.000000 & $+337$ & Yes \\
+\midrule
+Post-Burst & Bidir.\ ($d_{\mathrm{fast}}=0.80$) & 7.7701 & $\overline{\sigma}_{\mathrm{ema}} = 0.716$ & --- & Yes \\
+Post-Burst & Sym.\ ($d=0.99$ abl.) & 5.5476 & $\overline{\sigma}_{\mathrm{ema}} = 1.832$ & --- & --- \\
+Anti-DC & 120f $+25$ $\to$ calm & 1.3007 & 0 false alarms & --- & Yes \\
+IEEE-754 & \texttt{NaN/Inf/FLT\_MAX} & 0 non-fin. & cos = 0.99910 & --- & Yes \\
+\bottomrule
+\end{tabular}}
+\end{table}
+
+% ============================================================================
+\section{Component Ablations and Scaling Envelope}
+\label{sec:ablation}
+
+\subsection{Native C11 Component Ablations}
+
+Table~\ref{tab:ablation} and Figure~\ref{fig:ablation}(a) ablate all eight variants directly in C11 across four diverse public streams (\code{smd_m1_1}, \code{skab_valve1_0}, \code{nasa_shuttle}, and \code{physionet_eeg}):
+\begin{itemize}
+  \item \textbf{Grassmannian Slot Fusion (\texttt{No\_Grassmann}, $\tau_{\mathrm{merge}} = 1.0$):} Disabling fusion causes \code{nasa_shuttle} unobserved recall to collapse from 0.6043 to \textbf{0.0098} because repeated burst frames flood all 32 slots. On \code{smd_m1_1}, active slots expand from 27 to 48, slowing recall 2.7$\times$ (13.8 $\to$ 36.6\,$\mu$s) and dropping cosine from 0.9212 to 0.8875; on \code{skab_valve1_0}, active slots jump from 1 to 32 (45$\times$ slower recall).
+  \item \textbf{Biorthogonal vs.\ \texttt{Tsallis-1.5} Sparse:} Switching to \code{Tsallis-1.5} cuts recall latency 1.9--3.0$\times$ across all multi-slot workloads (50.3 $\to$ 16.9\,$\mu$s on 64-ch EEG; 13.8 $\to$ 7.25\,$\mu$s on SMD) and raises \code{nasa_shuttle} unobserved cosine by +0.284 (0.6043 $\to$ 0.8883) and \code{smd_m1_1} by +0.059 (0.9212 $\to$ 0.9806), whereas Biorthogonal retains an advantage on 64-channel correlated EEG (0.9598 vs.\ 0.9507).
+  \item \textbf{Threshold Sensitivity ($\theta = 2.0$ vs.\ Default $3.5$):} Because RMS surprise averages across all $C$ channels, localized faults on multi-channel streams (\code{skab_valve1_0}, \code{physionet_eeg}) never cross $\theta = 3.5$ ($0$ active slots, 0.0000 unobserved recall), whereas $\theta = 2.0$ populates slots cleanly across all 14 streams.
+  \item \textbf{$W_{\mathrm{fast}}$ Residual, Fast Relax, and Slot Capacity $M$:} Removing $W_{\mathrm{fast}}$ yields a minor cosine drop ($-0.0002$ on SMD, $-0.0029$ on EEG, $-0.0050$ on Shuttle). Disabling fast relaxation slightly improves EEG recall (0.9598 $\to$ 0.9648) while slowing post-burst variance contraction (Table~\ref{tab:adversarial}). Shrinking $M$ to 16 hurts multi-class \code{nasa_shuttle} sharply (0.6043 $\to$ 0.1559) while slightly helping compact \code{physionet_eeg} (0.9651 at 9.7\,$\mu$s, 33.6\,KiB).
+\end{itemize}
+
+\begin{table*}[t]
+\centering
+\caption{Native C11 component and threshold ablations across 4 public streams (unobserved-half cosine / active slots / recall p50 $\mu$s). Bold denotes highest unobserved cosine per column.}
+\label{tab:ablation}
+\scriptsize\setlength{\tabcolsep}{3.5pt}
+\resizebox{\textwidth}{!}{%
+\begin{tabular}{lcccc}
+\toprule
+\textbf{C11 Variant} & \textbf{SMD \texttt{m1\_1} ($C=38$)} & \textbf{SKAB \texttt{v1\_0} ($C=8$)} & \textbf{NASA Shuttle ($C=8$)} & \textbf{PhysioNet EEG ($C=64$)} \\
+\midrule
+\texttt{Full\_Biorthogonal} ($\theta=2.0$) & 0.9212 / 27 / 13.8\,$\mu$s & 0.9998 / 1 / 0.17\,$\mu$s & 0.6043 / 32 / 7.25\,$\mu$s & 0.9598 / 48 / 50.3\,$\mu$s \\
+\texttt{Tsallis15\_Sparse} & \textbf{0.9806} / 27 / 7.25\,$\mu$s & 0.9998 / 1 / 0.38\,$\mu$s & \textbf{0.8883} / 32 / 3.25\,$\mu$s & 0.9507 / 48 / 16.9\,$\mu$s \\
+\texttt{No\_W\_Fast} ($\eta=0$) & 0.9210 / 27 / 13.4\,$\mu$s & 0.9998 / 1 / 0.13\,$\mu$s & 0.5993 / 32 / 7.46\,$\mu$s & 0.9569 / 48 / 49.5\,$\mu$s \\
+\texttt{No\_Grassmann\_Merge} ($\tau=1.0$) & 0.8875 / 48 / 36.6\,$\mu$s & \textbf{0.9999} / 32 / 7.42\,$\mu$s & 0.0098 / 32 / 7.42\,$\mu$s & 0.9569 / 48 / 50.3\,$\mu$s \\
+\texttt{No\_Fast\_Relax} ($d_{\mathrm{fast}}=0.99$) & 0.9212 / 27 / 14.1\,$\mu$s & 0.9998 / 1 / 0.17\,$\mu$s & 0.6043 / 32 / 7.29\,$\mu$s & 0.9648 / 48 / 50.3\,$\mu$s \\
+\texttt{Compact\_M16} ($M=16$) & 0.9359 / 16 / 6.33\,$\mu$s & 0.9998 / 1 / 0.13\,$\mu$s & 0.1559 / 16 / 2.17\,$\mu$s & \textbf{0.9651} / 16 / 9.71\,$\mu$s \\
+\texttt{Expanded\_M96} ($M=96$) & 0.9212 / 27 / 14.4\,$\mu$s & 0.9998 / 1 / 0.17\,$\mu$s & 0.6043 / 32 / 7.50\,$\mu$s & 0.9608 / 61 / 77.9\,$\mu$s \\
+\texttt{Default\_Thr3.5} ($\theta=3.5$) & 0.9025 / 22 / 10.1\,$\mu$s & 0.0000 / 0 / 0.04\,$\mu$s & 0.5548 / 25 / 4.58\,$\mu$s & 0.0000 / 0 / 0.13\,$\mu$s \\
+\bottomrule
+\end{tabular}}
+\end{table*}
+
+\subsection{\texorpdfstring{$(C, M)$}{(C, M)} Memory and Latency Operating Envelope}
+\label{sec:envelope}
+
+Figure~\ref{fig:ablation}(b) plots our 30-configuration $(C, M)$ sweep (\path{exp6_arena_scaling_grid.tsv}) across $C \in \{8, 16, 32, 64, 128, 256\}$ and $M \in \{16, 32, 48, 64, 128\}$ with Grassmannian fusion disabled ($\tau_{\mathrm{merge}} = 1.0$) and programmatically verified \code{active_slots}\texttt{ == M} across all 30 configurations:
+\begin{itemize}
+  \item \textbf{Memory Footprint:} Ranges from 5.6\,KiB ($C=8, M=16$) and 72.1\,KiB ($C=64, M=48$) up to 730.5\,KiB ($C=256, M=128$, where $C^2$ \code{w_fast} and $M^2$ Gram scratch dominate).
+  \item \textbf{Calm ($O(C)$) vs.\ Anomaly-Write ($O(C^2 + MC)$) Ingest:} Calm-path median ingest is independent of $M$ and strictly linear in $C$: 0.08\,$\mu$s ($C=8$), 0.29\,$\mu$s ($C=32$), 0.58--0.63\,$\mu$s ($C=64$), and 2.33--2.54\,$\mu$s ($C=256$). Continuous anomaly-write ingest (updating $W_{\mathrm{fast}}$ and scanning all $M$ slots) scales from 0.33\,$\mu$s at $(8, 16)$ and 9.42\,$\mu$s at $(64, 48)$ to 139.10\,$\mu$s at $(256, 128)$.
+  \item \textbf{Recall Crossover ($O(M^3 + M^2C + C^2)$ vs.\ $O(MC)$):} At $(C=64, M=128)$, Biorthogonal Cholesky takes 392.8\,$\mu$s vs.\ 28.6\,$\mu$s for \code{Tsallis-1.5} (13.7$\times$ faster); at $(C=256, M=128)$, Cholesky reaches 1,606.2\,$\mu$s vs.\ \textbf{108.5\,$\mu$s} for \code{Tsallis-1.5} (\textbf{14.8$\times$ faster}).
+\end{itemize}
+
+\begin{figure*}[t]
+  \centering
+  \includegraphics[width=\textwidth]{figures/fig4_ablations_scaling_tradeoffs.pdf}
+  \caption{(a) Native C11 component and threshold ablations across 4 public streams (all 8 Table~\ref{tab:ablation} variants); (b) recall latency scaling across active slot capacity $M \in [16, 128]$ (verified \texttt{active\_slots == M}) at $C=64$ and $C=256$, demonstrating the $O(M^3+M^2C)$ vs.\ $O(MC)$ crossover.}
+  \label{fig:ablation}
+\end{figure*}
+
+% ============================================================================
+\section{Scope and Limitations}
+\label{sec:limits}
+
+A rigorous systems assessment must state clearly where competing methods remain preferable and where current architectural bottlenecks lie:
+\begin{enumerate}
+  \item \textbf{Gradual Multi-Hundred-Sample Drift (SKAB) and Large Clean Training Prefixes:} When an anomaly unfolds as a slow, sustained ramp occupying 25--35\% of a short stream (up to 44\% of the post-prefix AD evaluation suffix) below $\theta=2.0$, \code{SCache}'s nominal anchor adapts into the ramp (e.g., Isolation Forest 0.7416 vs.\ \code{SCache} 0.3825 on \code{skab_other_1}). Likewise, when a large clean training split is available (\code{smd_m1_1}, 28.5k frames), 1.43\,MiB Isolation Forest outperforms 48.1\,KiB \code{SCache} (0.8226 vs.\ 0.7732).
+  \item \textbf{High-Prevalence or i.i.d.-Shuffled Streams:} When fault classes are abundant or uniformly distributed (MIT-BIH 22.3\% PVCs, shuffled NASA Shuttle), Vitter Reservoir Sampling and Frequent Directions match or exceed \code{SCache}'s retrospective recall at smaller total byte footprints (since \code{SCache}'s arena includes FP64 Cholesky scratch and $W_{\mathrm{fast}}$).
+  \item \textbf{High-$C$ and High-$M$ Scaling:} Because \code{w_fast} occupies $4C^2$ bytes and Biorthogonal recall solves a $K \times K$ Cholesky system in $O(K^3 + K^2C + C^2)$, Tier-1 RAM is best suited for $C \le 256$ and $M \le 64$ (using \code{Tsallis-1.5} whenever $M > 48$ or $K > |\mathcal{O}|$, and offloading larger histories to Tier-2 \texttt{.uscar v2}).
+  \item \textbf{Linear Container Scaling and Temporary Allocations in \texttt{uscar\_v2\_*}:} While \code{ScarPhysicalSCacheO1} RAM operations and \code{scar_phys_scache_recall_partial_uscar_f32} execute with zero \code{malloc}, the standalone \code{uscar_v2_*} functions allocate short-lived host buffers (net $\Delta\text{heap}=0$). Moreover, per-call disjoint-span verification plus bucket-directory centroid scanning cause \code{uscar_v2_query_o1_cpu} to scale linearly with $N_{\mathrm{cart}}$ (8.8 $\to$ 853.8\,$\mu$s), and \code{scar_phys_scache_recall_partial_uscar_f32} performs a 2-pass linear cartridge \code{CRC32} scan (18.3 $\to$ 4,321\,$\mu$s at $r_{\mathrm{eff}}=4$). Caching a pre-verified read-only \code{mmap} handle and routing directly by Gosset $E_8$ bucket index are straightforward optimizations to recover sub-linear query latency at large $N_{\mathrm{cart}}$.
+  \item \textbf{Concurrency, Crash Recovery, and Storage Durability:} Each \code{ScarPhysicalSCacheO1} handle is single-writer/non-reentrant, and \texttt{.uscar v2} performs in-place \code{mmap} updates without an internal WAL (torn writes fail closed via \code{CRC32}). Sub-millisecond erasure holds for RAM-mapped \emph{median} latency up to $N=4096$ (0.953\,ms median, 1.122\,ms p99); power-loss-safe NVMe durability requires \code{F_FULLFSYNC} (2.72--4.12\,ms on APFS). Furthermore, \code{CRC32} detects accidental corruption and structural tampering, not cryptographic adversaries; authenticated encryption, key-shredding, and membership-inference unlearning belong to a dedicated security study.
+  \item \textbf{Implementation-Language Caveat:} Latency figures in Table~\ref{tab:ad} compare compiled C11 against Python/\code{numpy}/\code{scikit-learn} baselines and therefore reflect both algorithmic and runtime differences; accuracy (AUROC, AP, cosine) and exact byte footprints are implementation-independent.
+\end{enumerate}
+
+% ============================================================================
+\section{Conclusion}
+\label{sec:conclusion}
+
+We presented and empirically audited a self-contained C11 constant-RAM streaming memory architecture uniting \code{ScarPhysicalSCacheO1} with \texttt{.uscar v2} memory-mapped cartridge spillover.
+By combining $2^E$-equivariant \code{hypot}-Welford statistics, anti-DC-inversion nominal anchoring, Grassmannian slot fusion, and dual Biorthogonal/\code{Tsallis-1.5} recall inside a single 64-byte-aligned arena, the engine processes 2.38\,GiB (2.56\,GB, $T=10^7$ frames) at 402.6\,MiB/s single-thread L2-hot calm throughput with $\Delta\text{arena} = 0$\,B, steady-state $\Delta\text{RSS} = 0$\,B, and 0.99903 early-fault recall, while recovering 18 verified-evicted orthogonal faults from a 29.9\,KiB Tier-1 arena via Tier-2 \texttt{.uscar v2} spillover at 1.0000 cosine (vs.\ 0.0000 RAM-only).
+Across 14 public streams (22 files, 63.83\,MiB) from 7 domains, it leads strictly causal anomaly detection on 7/12 labeled benchmarks in 14.1--48.1\,KiB of RAM and leads retrospective partial-cue recall on 64-channel EEG, 2024 Noto seismic telemetry, and NAB \code{ec2_24ae8d}, while candidly delineating its drift, overcomplete-Gram, concurrency, durability, and container-scan trade-offs.
+
+% ============================================================================
+\appendix
+\section{Artifact Evaluation and Single-Command Reproducibility}
+\label{app:repro}
+
+All numbers, tables, ablations, and vector figures in this manuscript are generated from a single-command, path-independent suite located in \path{paper_latex/paper0_1_o1_streaming_engine/reproducibility/}:
+\begin{verbatim}
+make reproduce
+\end{verbatim}
+The target runs four strictly serialized stages (safe under \texttt{make -j}):
+(1)~\path{download_streaming_datasets.py} fetches (via official upstream HTTPS URLs) and checks pinned SHA-256 digests across all 22 public files (63.83\,MiB; read-only offline verification via \code{--verify-only});
+(2)~\path{bench_paper01_native.c} compiles under \texttt{-std=c11 -O3 -ffp-contract=off -Wall -Wextra -Werror}, links directly against \code{libscar_codec} (built automatically via \path{native/Makefile}), and writes \path{out/exp1_horizon_rss.tsv}, \path{exp1b_uscar_spillover.tsv}, \path{exp2_scale_adversarial.tsv}, \path{exp3_uscar_scaling_wipe.tsv}, \path{exp3_law1_tamper.tsv}, \path{exp4_public_streams_native.tsv}, \path{exp5_c11_ablation.tsv}, \path{exp6_arena_scaling_grid.tsv}, and \path{exp7_bus_o1_horizon.tsv};
+(3)~\path{bench_paper01_competitors.py} runs Frequent Directions, Causal EWMA, Surprise-Gated NN-Proto, 25-trial Vitter Reservoir, strictly causal Isolation Forest, and FIFO Ring on the identical frames and masks, emitting \path{out/competitors_anomaly_detection.tsv} and \path{out/competitors_partial_recall.tsv}; and
+(4)~\path{generate_paper01_figures.py} renders Figures~\ref{fig:horizon}--\ref{fig:ablation} strictly from the TSV files.
+
+\bibliographystyle{plainnat}
+\bibliography{references}
+
+\end{document}

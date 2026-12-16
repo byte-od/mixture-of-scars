@@ -79,6 +79,7 @@ models/**/*.safetensors.part
 models/qwen25_72b_mos_v2/*
 !models/qwen25_72b_mos_v2/mos_manifest.json
 data/public_physical_benchmarks/*
+data/public_streaming_benchmarks/*
 !data/public_physical_benchmarks/manifest_sha256.json
 !data/public_physical_benchmarks/manifest_expanded_v2_sha256.json
 !data/public_physical_benchmarks/manifest_modern_v3_sha256.json
