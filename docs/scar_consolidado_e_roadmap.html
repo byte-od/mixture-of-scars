@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>Mixture of Scars &amp; ScarCodec v7.0.1 — Consolidado, Benchmarks e Roadmap</title>
+  <title>ScarCodec &amp; Mixture of Scars v7.1.0 — Paper 1, Benchmarks (25 Arquivos) &amp; Roadmap</title>
   <style>
     /* Fallback tokens privados (--sc-*): nunca sobrescrevem tokens do host Antigravity.
        No Antigravity, var(--token, var(--sc-*)) herda automaticamente o tema ao vivo (claro/escuro);
@@ -53,6 +53,34 @@
       }
     }
 
+    /* Tema escuro canônico do portfólio byte-od.github.io (?theme=dark ou ?embed=1) */
+    html.portfolio-dark {
+      --sc-bg: #07080a;
+      --sc-fg: #f4f4f5;
+      --sc-card: #0e1015;
+      --sc-content: #141720;
+      --sc-border: #27272a;
+      --sc-card-border: #1e2028;
+      --sc-muted: #a1a1aa;
+      --sc-placeholder: #71717a;
+      --sc-primary: #adff2f;
+      --sc-primary-fg: #07080a;
+      --sc-accent: #181c26;
+      --sc-success: #4ade80;
+      --sc-warning: #fbbf24;
+      --sc-error: #f87171;
+      --sc-chart-2: #38bdf8;
+      --sc-chart-3: #c4b5fd;
+      --sc-chart-5: #e879f9;
+      --sc-shadow: 0 2px 10px rgba(0, 0, 0, 0.45);
+      color-scheme: dark;
+    }
+
+    html.embed-mode .standalone-only { display: none !important; }
+    html.embed-mode #pageShell { padding-top: 0.5rem; padding-bottom: 0.75rem; max-width: 100%; }
+    a { color: inherit; }
+    .paper-fig-img { width: 100%; height: auto; display: block; border-radius: 0.5rem; border: 1px solid var(--border, var(--sc-border)); background: #ffffff; }
+
     *, *::before, *::after { box-sizing: border-box; }
 
     html, body {
@@ -89,7 +117,6 @@
     }
 
     /* Layout & Display */
-    .hidden { display: none; }
     .inline-block { display: inline-block; }
     .flex { display: flex; }
     .flex-col { flex-direction: column; }
@@ -101,6 +128,7 @@
     .items-start { align-items: flex-start; }
     .justify-between { justify-content: space-between; }
     .grid { display: grid; }
+    .hidden { display: none; }
     .grid-cols-1 { grid-template-columns: repeat(1, minmax(0, 1fr)); }
     .grid-cols-2 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
     .relative { position: relative; }
@@ -338,75 +366,104 @@
   </style>
 </head>
 <body class="bg-[var(--background)] text-[var(--foreground)] antialiased m-0 p-0">
-  <div class="max-w-7xl mx-auto px-3 sm:px-6 py-5 space-y-5">
+  <div id="pageShell" class="max-w-7xl mx-auto px-3 sm:px-6 py-5 space-y-5">
+
+    <!-- Standalone Portfolio Topbar (oculto em ?embed=1) -->
+    <div class="standalone-only flex flex-wrap items-center justify-between gap-2 text-xs font-mono border-b border-[var(--border)] pb-3">
+      <div class="flex flex-wrap items-center gap-2">
+        <a href="/" class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] hover:opacity-90 font-semibold">
+          &larr; Voltar ao Portf&oacute;lio (byte-od.github.io)
+        </a>
+        <a href="https://doi.org/10.5281/zenodo.25297999" target="_blank" rel="noopener noreferrer"
+          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-[var(--chart-2)] font-semibold hover:opacity-90">
+          Paper 1 Zenodo &middot; DOI 10.5281/zenodo.25297999
+        </a>
+        <a href="https://github.com/byte-od/mixture-of-scars" target="_blank" rel="noopener noreferrer"
+          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--content)] hover:opacity-90">
+          GitHub (MIT &middot; eb455b7)
+        </a>
+        <a href="https://orcid.org/0009-0002-0030-5296" target="_blank" rel="noopener noreferrer"
+          class="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--content)] text-[var(--muted-foreground)] hover:opacity-90">
+          ORCID 0009-0002-0030-5296
+        </a>
+      </div>
+      <button id="toggleThemeBtn" type="button"
+        class="px-2.5 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--card)] cursor-pointer hover:opacity-90">
+        Tema: <span id="themeLabel" class="font-semibold text-[var(--primary)]">Escuro</span>
+      </button>
+    </div>
 
     <!-- Header -->
     <header class="bg-[var(--card)] border border-[var(--border)] rounded-xl p-4 sm:p-6 space-y-4">
       <div class="flex flex-col md:flex-row md:items-center md:justify-between gap-3">
         <div class="space-y-1 min-w-0">
           <div class="flex flex-wrap items-center gap-2">
-            <span class="text-xs font-semibold px-2.5 py-0.5 rounded-full badge-done">v7.0.1 Certificado · 0 Dependências Externas</span>
-            <span id="headerSubBadge" class="text-xs text-[var(--muted-foreground)]">Treino 100% CUDA 80GB · Inferência Apple Metal &amp; GPU CUDA · Sem paridade FMA obrigatória CPU/Metal/CUDA</span>
+            <span class="text-xs font-semibold px-2.5 py-0.5 rounded-full badge-done">v7.1.0 Publicado &middot; Paper 1 DOI 10.5281/zenodo.25297999 &middot; 0 Depend&ecirc;ncias Externas</span>
+            <span id="headerSubBadge" class="text-xs text-[var(--muted-foreground)]">C11/SIMD + Apple Metal Zero-Copy + NVIDIA CUDA &middot; Commit eb455b7 &middot; 3/3 CLEAN_ZERO_BUGS</span>
           </div>
           <h1 class="text-xl sm:text-2xl font-bold tracking-tight text-[var(--foreground)]">
-            Mapa Consolidado, Benchmarks Reais &amp; Roadmap de Expansão
+            ScarCodec &amp; Mixture of Scars &mdash; Consolidado, 25 Benchmarks Reais &amp; Roadmap
           </h1>
           <p class="text-sm text-[var(--muted-foreground)] max-w-3xl">
-            Guia interativo auditado para leitura rápida — inclusive por quem não é da área. Clique ou pressione Enter em qualquer item para ver
+            Guia interativo auditado para leitura r&aacute;pida &mdash; inclusive por quem n&atilde;o &eacute; da &aacute;rea. Clique ou pressione Enter em qualquer item para ver
             <strong>o que a tecnologia faz</strong>, <strong>quem venceu o teste contra o Top-1 do mercado</strong> e <strong>os limites honestos</strong>.
           </p>
         </div>
         <div class="flex items-center gap-2 shrink-0">
           <button id="toggleExplainBtn" type="button" aria-pressed="false"
             class="text-xs font-medium px-3 py-2 rounded-lg border border-[var(--border)] bg-[var(--content)] text-[var(--foreground)] hover:opacity-90 cursor-pointer transition">
-            Modo: <span id="modeLabel" class="font-semibold text-[var(--primary)]">Completo (Leigo + Técnico)</span>
+            Modo: <span id="modeLabel" class="font-semibold text-[var(--primary)]">Completo (Leigo + T&eacute;cnico)</span>
           </button>
         </div>
       </div>
 
       <div id="simpleModeBanner" class="hidden rounded-lg border border-[var(--border)] soft-box px-3 py-2 text-xs text-[var(--foreground)] flex flex-wrap items-center justify-between gap-2">
-        <span><strong class="text-[var(--primary)]">Modo Leigo ativo:</strong> fórmulas, siglas técnicas e tabelas brutas estão ocultas (inclusive na busca) para facilitar a leitura.</span>
-        <button id="exitSimpleBtn" type="button" class="text-xs font-semibold text-[var(--primary)] cursor-pointer hover:opacity-90">Voltar ao modo técnico</button>
+        <span><strong class="text-[var(--primary)]">Modo Leigo ativo:</strong> f&oacute;rmulas, siglas t&eacute;cnicas e tabelas brutas est&atilde;o ocultas (inclusive na busca) para facilitar a leitura.</span>
+        <button id="exitSimpleBtn" type="button" class="text-xs font-semibold text-[var(--primary)] cursor-pointer hover:opacity-90">Voltar ao modo t&eacute;cnico</button>
       </div>
 
       <!-- KPI Strip -->
       <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 pt-1">
         <div class="rounded-lg border border-[var(--card-border)] bg-[var(--content)] p-3">
-          <div class="text-xs text-[var(--muted-foreground)]">Soluções Consolidadas</div>
-          <div class="text-xl font-bold tabular-nums mt-0.5">8 Físicas + v3 + IA</div>
-          <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Legacy v2 + Modern v3 em 12,93 s · 1.146 DRY (0 E3)</div>
+          <div class="text-xs text-[var(--muted-foreground)]">Paper 1 &amp; Stack Nativa</div>
+          <div class="text-xl font-bold tabular-nums mt-0.5">v7.1.0 &middot; 5 Papers</div>
+          <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Paper 1 no Zenodo (v4.0.0) &middot; 8 F&iacute;sicas + v3 + IA</div>
         </div>
         <div class="rounded-lg border border-[var(--card-border)] bg-[var(--content)] p-3">
-          <div class="text-xs text-[var(--muted-foreground)]">Dados Científicos Reais</div>
+          <div class="text-xs text-[var(--muted-foreground)]">Dados Cient&iacute;ficos Reais</div>
           <div class="text-xl font-bold tabular-nums mt-0.5">25 / 25 arquivos</div>
-          <div class="text-xs text-[var(--muted-foreground)] mt-0.5">16 v2 + 9 Modern v3: JWST, eROSITA, O4a, Noto (82,9 MB)</div>
+          <div class="text-xs text-[var(--muted-foreground)] mt-0.5">16 v2 + 9 Modern v3: JWST, eROSITA, O4a, Noto (82,85 MB)</div>
         </div>
         <div class="rounded-lg border border-[var(--card-border)] bg-[var(--content)] p-3">
-          <div class="text-xs text-[var(--muted-foreground)]">Testes de Estresse</div>
-          <div class="text-xl font-bold tabular-nums mt-0.5">195k+ / 0 falhas</div>
-          <div id="kpiStressSub" class="text-xs text-[var(--muted-foreground)] mt-0.5">20/20 gates · MEF-1..16 · ASan+UBSan · 5/5 CLEAN</div>
+          <div class="text-xs text-[var(--muted-foreground)]">Gates Adversariais (HEAD)</div>
+          <div class="text-xl font-bold tabular-nums mt-0.5">47.214 / 0 falhas</div>
+          <div id="kpiStressSub" class="text-xs text-[var(--muted-foreground)] mt-0.5">20/20 gates &middot; 1.018 checks &middot; ASan+UBSan &middot; 3/3 CLEAN</div>
         </div>
         <div class="rounded-lg border border-[var(--card-border)] bg-[var(--content)] p-3">
           <div class="text-xs text-[var(--muted-foreground)]">Placar nos Benchmarks</div>
-          <div class="text-lg font-bold tabular-nums mt-0.5 leading-snug" id="scoreSummary">1 Isolada (Sint.) · 13 Pareto · 3 Mercado</div>
-          <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Calculado ao vivo · Real vs. Sintético</div>
+          <div class="text-lg font-bold tabular-nums mt-0.5 leading-snug" id="scoreSummary">1 Isolada (Sint.) &middot; 13 Pareto &middot; 3 Mercado</div>
+          <div class="text-xs text-[var(--muted-foreground)] mt-0.5">Calculado ao vivo &middot; Real vs. Sint&eacute;tico</div>
         </div>
       </div>
     </header>
 
     <!-- Primary Tabs -->
-    <nav class="flex items-center gap-2 overflow-x-auto whitespace-nowrap pb-1" role="tablist" aria-label="Seções do consolidado">
+    <nav class="flex items-center gap-2 overflow-x-auto whitespace-nowrap pb-1" role="tablist" aria-label="Se&ccedil;&otilde;es do consolidado">
       <button id="tab-consolidado" type="button" role="tab" aria-selected="true" aria-controls="panel-consolidado" data-tab="consolidado"
         class="tab-btn tab-active text-xs sm:text-sm font-semibold px-4 py-2 rounded-lg border border-[var(--border)] cursor-pointer transition">
         1. Tabela Consolidada &amp; Benchmarks (<span id="benchTabCount">15</span>)
       </button>
       <button id="tab-guia" type="button" role="tab" aria-selected="false" aria-controls="panel-guia" data-tab="guia"
         class="tab-btn text-xs sm:text-sm font-semibold px-4 py-2 rounded-lg border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] cursor-pointer transition">
-        2. Resumo Rápido para Leigos
+        2. Resumo R&aacute;pido para Leigos
       </button>
       <button id="tab-roadmap" type="button" role="tab" aria-selected="false" aria-controls="panel-roadmap" data-tab="roadmap"
         class="tab-btn text-xs sm:text-sm font-semibold px-4 py-2 rounded-lg border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] cursor-pointer transition">
-        3. Roadmap Completo &amp; Negativos (<span id="roadmapTabCount">70</span>)
+        3. Roadmap Completo &amp; Negativos (<span id="roadmapTabCount">71</span>)
+      </button>
+      <button id="tab-papers" type="button" role="tab" aria-selected="false" aria-controls="panel-papers" data-tab="papers"
+        class="tab-btn text-xs sm:text-sm font-semibold px-4 py-2 rounded-lg border border-[var(--border)] bg-[var(--card)] text-[var(--foreground)] cursor-pointer transition">
+        4. S&eacute;rie de 5 Papers &amp; Figuras
       </button>
     </nav>
 
@@ -465,7 +522,7 @@
       <div id="benchCards" class="md:hidden space-y-3"></div>
 
       <p id="benchFooterNote" class="text-xs text-[var(--muted-foreground)] px-1">
-        Fontes reconciliadas (10–16/dez/2026, commit <code>1582b68</code>): Legacy v2 (16 arquivos, <code>REFERENCE_scar_physics_native_audit_median3.txt</code>, <code>native_v701_results.tsv</code>, <code>sota_competitors_results.tsv</code>, <code>SESS2_native_{1T,8T}_median3.tsv</code>, <code>REFERENCE_zfp_gcd_median3.tsv</code>, Metal M2, CUDA L4/A100/H100) + <strong>Modern Era v3 (9 arquivos 2021–2026)</strong>: <code>scar_physics_audit_v2_v3_final.txt</code> (12,93 s, 25/25 SHA-256), <code>v3_sota/native_v3_results.tsv</code> e <code>v3_sota/sota_v3_competitors.tsv</code> (ZFP 1.0.1, SZ3 3.4.0, SPERR 0.8.5, C-Blosc2 3.6.1). <strong>Fronteira nativa:</strong> 100% da nossa stack (<code>native/</code>) roda sem Python; scripts em <code>scratch/</code> servem apenas como drivers de competidores externos. Clique em qualquer item para expandir.
+        Fontes reconciliadas (16/dez/2026, commit <code>eb455b7</code>, Paper 1 Zenodo <code>10.5281/zenodo.25297999</code>): su&iacute;te autocontida em <code>paper_latex/paper1_scientific_scarcodec/reproducibility/</code> (<code>make reproduce</code>, 25/25 SHA-256 = 82,85 MB: 16 Classic v2 + 9 Modern Era v3, 20/20 gates / 47.214 asser&ccedil;&otilde;es em runtime, mediana+IQR multi-run CPU M2 1T/8T + Apple Metal Zero-Copy + NVIDIA CUDA H100/L4 L2-hot kernel-only) contra <code>ZFP 1.0.1</code> (<code>fixed-rate</code>, <code>fixed-accuracy</code>, <code>reversible</code>), <code>SZ3 3.4.0</code>, <code>SPERR 0.8.5</code> e <code>C-Blosc2 3.6.1</code>. <strong>Fronteira nativa:</strong> 100% da nossa stack (<code>native/</code>) roda sem Python; drivers de competidores ficam isolados exclusivamente em <code>reproducibility/</code>. Clique em qualquer item para expandir.
       </p>
       <p id="benchFooterNoteSimple" class="hidden text-xs text-[var(--muted-foreground)] px-1">
         Todos os testes acima foram medidos em hardware real (Mac e placa de vídeo NVIDIA), comparando nossa tecnologia diretamente com os líderes de mercado. Clique em qualquer linha para ler a explicação sem jargão; clique em <strong>Modo</strong> no topo para ver os números e arquivos brutos.
@@ -591,8 +648,8 @@
         </div>
         <div class="rounded-xl border border-[var(--border)] bg-[var(--card)] p-3.5">
           <div class="text-xs text-[var(--muted-foreground)]">Base Pronta Hoje</div>
-          <div class="text-xl font-bold tabular-nums mt-0.5 text-[var(--success)]">v7.0.1 Nativo</div>
-          <div class="text-xs text-[var(--muted-foreground)] mt-0.5">C11 · Metal · CUDA · 0 dependências</div>
+          <div class="text-xl font-bold tabular-nums mt-0.5 text-[var(--success)]">v7.1.0 Publicado</div>
+          <div class="text-xs text-[var(--muted-foreground)] mt-0.5">C11 &middot; Metal &middot; CUDA &middot; Paper 1 Zenodo</div>
         </div>
       </div>
 
@@ -669,8 +726,129 @@
       <div id="roadmapCards" class="md:hidden space-y-3"></div>
 
       <p id="roadmapFooterNote" class="text-xs text-[var(--muted-foreground)] px-1">
-        Dica: clique em qualquer linha do Roadmap (inclusive nas positivas) para ver a explicação simples, a matemática usada e a <strong>limitação / risco real</strong> de cada frente.
+        Dica: clique em qualquer linha do Roadmap (inclusive nas positivas) para ver a explica&ccedil;&atilde;o simples, a matem&aacute;tica usada e a <strong>limita&ccedil;&atilde;o / risco real</strong> de cada frente.
       </p>
+    </section>
+
+    <!-- TAB 4: SÉRIE DE 5 PAPERS & FIGURAS DO PAPER 1 -->
+    <section id="panel-papers" role="tabpanel" aria-labelledby="tab-papers" class="hidden space-y-5">
+      <!-- Destaque Paper 1 Publicado -->
+      <div class="rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 sm:p-6 space-y-3">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div class="flex flex-wrap items-center gap-2">
+            <span class="text-xs font-semibold px-2.5 py-0.5 rounded-full badge-done">PUBLICADO &middot; 16/dez/2026 &middot; v4.0.0 &middot; 3/3 CLEAN_ZERO_BUGS</span>
+            <span class="text-xs font-mono text-[var(--muted-foreground)]">DOI: 10.5281/zenodo.25297999 &middot; Commit eb455b7</span>
+          </div>
+          <div class="flex flex-wrap gap-2 text-xs font-mono">
+            <a href="https://doi.org/10.5281/zenodo.25297999" target="_blank" rel="noopener noreferrer"
+              class="px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--primary)] text-[var(--primary-foreground)] font-semibold hover:opacity-90">
+              Ler Preprint no Zenodo &rarr;
+            </a>
+            <a href="https://github.com/byte-od/mixture-of-scars/tree/main/paper_latex/paper1_scientific_scarcodec/reproducibility" target="_blank" rel="noopener noreferrer"
+              class="px-3 py-1.5 rounded-lg border border-[var(--border)] bg-[var(--content)] hover:opacity-90">
+              Su&iacute;te Reprodut&iacute;vel (GitHub)
+            </a>
+          </div>
+        </div>
+        <h2 class="text-lg sm:text-xl font-bold text-[var(--foreground)]">
+          Paper 1: Self-Contained Scientific Array Compression with O(1) Row-Strip Access, Built-In Bitmask Isolation, and Oblique Pre-Conditioning Across 25 Public Physical Archives (1992&ndash;2026)
+        </h2>
+        <p class="text-sm text-[var(--muted-foreground)]">
+          Auditado em 3 rodadas independentes (Reprodutibilidade SC/TOMS, Parecerista Cient&iacute;fico Hostil e Editor S&ecirc;nior) sobre 25 arquivos p&uacute;blicos SHA-256 (82,85 MB): NASA JWST MIRI 2D/3D, SRG/eROSITA DR1, NOAA OISST v2/v2.1, EarthScope 2024 Noto, IRIS Tohoku, LIGO O1/GWTC-3/O4a, Spitzer, Bolocam, ROSAT, FCRAO, PhysioNet EEG, MIT-BIH 119 e NASA Shuttle.
+        </p>
+      </div>
+
+      <!-- Roadmap Oficial dos 5 Papers -->
+      <div class="rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 sm:p-6 space-y-4">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h2 class="text-base sm:text-lg font-bold text-[var(--foreground)]">S&eacute;rie Oficial de 5 Publica&ccedil;&otilde;es Independentes (paper_latex/PAPER_ROADMAP.md)</h2>
+            <p class="text-xs text-[var(--muted-foreground)] mt-0.5">Cada paper tem escopo isolado (zero sobreposi&ccedil;&atilde;o), su&iacute;te pr&oacute;pria de reprodu&ccedil;&atilde;o e gate obrigat&oacute;rio 3/3 CLEAN_ZERO_BUGS.</p>
+          </div>
+          <a href="https://github.com/byte-od/mixture-of-scars/blob/main/paper_latex/PAPER_ROADMAP.md" target="_blank" rel="noopener noreferrer"
+            class="text-xs font-mono text-[var(--chart-2)] hover:opacity-80">Ver PAPER_ROADMAP.md no GitHub &rarr;</a>
+        </div>
+
+        <div class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+          <div class="rounded-lg border border-[var(--border)] bg-[var(--content)] p-4 space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-mono font-bold text-[var(--chart-2)]">PAPER 0</span>
+              <span class="text-xs font-semibold px-2 py-0.5 rounded-full badge-next">Pr&oacute;ximo &middot; Teoria</span>
+            </div>
+            <h3 class="text-sm font-bold">Fundamentos Matem&aacute;ticos &amp; Operadores Unificados</h3>
+            <p class="text-xs text-[var(--muted-foreground)]">Teoremas, cotas e estabilidade num&eacute;rica: splitting 2^E Sterbenz&ndash;Dekker, Gosset E8 + Zona Morta H8 / E8-MultiShell, cicatrizes tern&aacute;rias C1, Cayley&ndash;Woodbury revers&iacute;vel, Behrens&ndash;Scharf + Branch C, Tsallis-1.5 Fenchel&ndash;Young e harm&ocirc;nicos Zero-Gaussianos.</p>
+            <div class="text-xs font-mono text-[var(--muted-foreground)]">Alvos: math.NA / cs.IT &middot; SIAM SISC / IEEE TIT</div>
+          </div>
+
+          <div class="rounded-lg border border-[var(--border)] bg-[var(--content)] p-4 space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-mono font-bold text-[var(--chart-2)]">PAPER 0.1</span>
+              <span class="text-xs font-semibold px-2 py-0.5 rounded-full badge-next">Pr&oacute;ximo &middot; Sistemas</span>
+            </div>
+            <h3 class="text-sm font-bold">Motor Nativo de Dados Cont&iacute;nuos/Massivos com RAM Constante O(1)</h3>
+            <p class="text-xs text-[var(--muted-foreground)]">ScarPhysicalSCacheO1 (&Delta;bytes = 0, zero malloc), Roda Dupla Biortogonal + Tsallis-1.5, drenagem online RRR para cartuchos .uscar v2 mmap zero-copy, Chunkwise WY e apagamento 0x00 em 49 &micro;s em horizontes T &ge; 10^7.</p>
+            <div class="text-xs font-mono text-[var(--muted-foreground)]">Alvos: cs.DB / cs.OS &middot; VLDB / SIGMOD / USENIX ATC</div>
+          </div>
+
+          <div class="rounded-lg border-2 border-[var(--success)] bg-[var(--content)] p-4 space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-mono font-bold text-[var(--success)]">PAPER 1</span>
+              <span class="text-xs font-semibold px-2 py-0.5 rounded-full badge-done">PUBLICADO &middot; Zenodo</span>
+            </div>
+            <h3 class="text-sm font-bold">Codec Cient&iacute;fico / F&iacute;sica (ScarCodec)</h3>
+            <p class="text-xs text-[var(--muted-foreground)]">SC2DSCAR v2/v3, SCARNDv1 3D, SZR6 v2 (Zarr v3 14 dtypes), ScarBlockViewV6 O(1) mmap, ZERO_MASK/POPCNT_NANMASK e Behrens&ndash;Scharf LIGO em 25 arquivos p&uacute;blicos reais (1992&ndash;2026).</p>
+            <div class="text-xs font-mono">
+              <a href="https://doi.org/10.5281/zenodo.25297999" target="_blank" rel="noopener noreferrer" class="text-[var(--chart-2)] font-semibold">DOI 10.5281/zenodo.25297999 &rarr;</a>
+            </div>
+          </div>
+
+          <div class="rounded-lg border border-[var(--border)] bg-[var(--content)] p-4 space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-mono font-bold text-[var(--chart-3)]">PAPER 2</span>
+              <span class="text-xs font-semibold px-2 py-0.5 rounded-full badge-later">Escala GPU 80GB</span>
+            </div>
+            <h3 class="text-sm font-bold">Arquitetura de IA Soberana P&oacute;s-Backprop (MoS + SCache)</h3>
+            <p class="text-xs text-[var(--muted-foreground)]">UTF-8 ByteShock + F2 CSR, UVV(8,16), Riemannian Muon, ATLS (Lean &rarr; Titan), GoldenSlice, Frontier Scouts, PointScarFlow 3D + sub-trilha pr&aacute;tica PoC Qwen3-32B em E8-MultiShell (Apple Silicon 16 GB).</p>
+            <div class="text-xs font-mono text-[var(--muted-foreground)]">Alvos: cs.LG / cs.AI &middot; ICML / NeurIPS / MLSys</div>
+          </div>
+
+          <div class="rounded-lg border border-[var(--border)] bg-[var(--content)] p-4 space-y-2">
+            <div class="flex items-center justify-between gap-2">
+              <span class="text-xs font-mono font-bold text-[var(--chart-5)]">PAPER 3</span>
+              <span class="text-xs font-semibold px-2 py-0.5 rounded-full badge-later">Fuzzing &amp; IDS</span>
+            </div>
+            <h3 class="text-sm font-bold">Ciberseguran&ccedil;a Fail-Closed, Unlearning &lt; 1 ms &amp; Defesa O(1)</h3>
+            <p class="text-xs text-[var(--muted-foreground)]">Unlearning verific&aacute;vel (.uscar v2 0x00 + crypto-shredding AEAD/MIA), detec&ccedil;&atilde;o de intrus&atilde;o em RAM constante (SCache + Branch C anti-jamming + absten&ccedil;&atilde;o 0x00) e parsers/containers mmap Zero-Dep auditados sob fuzzing.</p>
+            <div class="text-xs font-mono text-[var(--muted-foreground)]">Alvos: cs.CR &middot; IEEE S&amp;P / USENIX Security / CCS</div>
+          </div>
+        </div>
+      </div>
+
+      <!-- Figuras Reais do Paper 1 -->
+      <div class="rounded-xl border border-[var(--border)] bg-[var(--card)] p-4 sm:p-6 space-y-4">
+        <div>
+          <h2 class="text-base sm:text-lg font-bold text-[var(--foreground)]">Figuras Vetoriais Reais do Paper 1 (Geradas Diretamente dos TSVs de <code>eb455b7</code>)</h2>
+          <p class="text-xs text-[var(--muted-foreground)] mt-0.5">Clique em qualquer imagem para abrir em resolu&ccedil;&atilde;o completa.</p>
+        </div>
+        <div class="grid grid-cols-1 lg:grid-cols-2 gap-4">
+          <a href="./figures/fig2_real_observatory_maps.png" target="_blank" rel="noopener noreferrer" class="rounded-lg border border-[var(--card-border)] bg-[var(--content)] p-3 space-y-2 hover:opacity-95 block">
+            <img src="./figures/fig2_real_observatory_maps.png" alt="Figura 2: Mapas reais JWST MIRI, SRG/eROSITA DR1 e NOAA OISST v2.1" class="paper-fig-img" loading="lazy" />
+            <div class="text-xs font-semibold">Fig. 2 &mdash; Mapas Reais: JWST MIRI (54,6&times; menos erro PSF), eROSITA (82,1&times;) e NOAA OISST v2.1 (0,000 &deg;C vs. 40,0 &deg;C bleed)</div>
+          </a>
+          <a href="./figures/fig1_architecture_pareto.png" target="_blank" rel="noopener noreferrer" class="rounded-lg border border-[var(--card-border)] bg-[var(--content)] p-3 space-y-2 hover:opacity-95 block">
+            <img src="./figures/fig1_architecture_pareto.png" alt="Figura 1: Arquitetura nativa zero-dependência e ganhos sobre ZFP fixed-rate" class="paper-fig-img" loading="lazy" />
+            <div class="text-xs font-semibold">Fig. 1 &mdash; Arquitetura Nativa C11/Metal/CUDA e Fatores de Redu&ccedil;&atilde;o de Erro sobre ZFP 1.0.1 fixed-rate (8/8 Modern v3)</div>
+          </a>
+          <a href="./figures/fig3_waveforms_stalta_ligo.png" target="_blank" rel="noopener noreferrer" class="rounded-lg border border-[var(--card-border)] bg-[var(--content)] p-3 space-y-2 hover:opacity-95 block">
+            <img src="./figures/fig3_waveforms_stalta_ligo.png" alt="Figura 3: Sismologia EarthScope Noto 2024 STA/LTA e Ondas Gravitacionais LIGO" class="paper-fig-img" loading="lazy" />
+            <div class="text-xs font-semibold">Fig. 3 &mdash; Sismologia EarthScope Noto 2024 (STA/LTA cos=0,99809) &amp; LIGO O4a/GWTC-3 p&oacute;s-Behrens&ndash;Scharf</div>
+          </a>
+          <a href="./figures/fig4_systems_gpu_scache_tradeoffs.png" target="_blank" rel="noopener noreferrer" class="rounded-lg border border-[var(--card-border)] bg-[var(--content)] p-3 space-y-2 hover:opacity-95 block">
+            <img src="./figures/fig4_systems_gpu_scache_tradeoffs.png" alt="Figura 4: Escala GPU Metal/CUDA, Seek O(1), SCache e Strict L_inf" class="paper-fig-img" loading="lazy" />
+            <div class="text-xs font-semibold">Fig. 4 &mdash; Escala GPU (H100 141,9 GB/s / Metal 521 MB/s), Seek O(1) vs. ZFP/SZ3/SPERR, SCache e Trade-off Strict-L&infin;</div>
+          </a>
+        </div>
+      </div>
     </section>
 
   </div>
@@ -1097,10 +1275,26 @@
         title: "P5 (Encode GPU 2D/3D Metal+CUDA) · Modern Era v3 (JWST, eROSITA, Noto, O4a) · FITS 4.0 MEF · L4 14,17 s/step",
         plain: "Levamos o encode completo 2D/3D para Metal (519 MB/s) e CUDA Zero-Sync (P5), modularizamos o catálogo DRY em 9 shards (1.146 símbolos, 0 E3), adicionamos 9 arquivos científicos modernos (2021–2026) com parser FITS 4.0 MEF puro C11 e vencemos o ZFP 8/8 na Era Moderna v3 + L4 a 14,17 s/step.",
         sectors: "C11 SIMD · Apple Metal Zero-Copy · NVIDIA CUDA (L4/T4/A100/H100)",
-        proof: "Commit 1582b68, 5/5 CLEAN_ZERO_BUGS, 25/25 SHA-256 (82,9 MB), 195k+ asserções (20/20 gates + MEF-1..16 + APFS), ZFP batido 8/8 em v3 VQ4, L4 M5.13 14,17 s/step + nsys",
+        proof: "Commit eb455b7, 3/3 CLEAN_ZERO_BUGS, 25/25 SHA-256 (82,85 MB), 47.214 asserções em runtime (20/20 gates + 1.018 static checks + MEF-1..16), ZFP batido 8/8 em v3 VQ4, L4 M5.13 14,17 s/step + nsys",
         whyFit: "Valida a arquitetura nos instrumentos científicos mais modernos disponíveis (JWST 2026, eROSITA DR1 2024, Noto 2024, LIGO O4a) preservando 100% do baseline Legacy v2 e provando 2,33× de ganho no Gigante 171 MiB mesmo em L4.",
         mathUsed: "FITS 4.0 MEF fail-closed, POPCNT_NANMASK 1,59M NaNs, unscaling 0-ULP uint64 Metal, Gram 3D anti-FTZ, STA/LTA escalado por fs (80/800), Behrens–Scharf NS-BH 160–350 Hz.",
         caveat: "Treino multi-shard P1 do Gigante 171 MiB em execução ao vivo em GPU Colab (época 2); estágio entrópico opcional para L∞/0-ULP permanece no horizonte H1."
+      },
+
+      {
+        id: "rm_done_paper1_zenodo",
+        horizon: "done",
+        category: "science_ai",
+        categoryLabel: "Publicação Científica · Paper 1 (Zenodo)",
+        badge: "Publicado · 16/dez (v4.0.0)",
+        badgeClass: "badge-done",
+        title: "Paper 1 Publicado no Zenodo (DOI 10.5281/zenodo.25297999) + Suíte Reprodutível + Roadmap de 5 Papers",
+        plain: "Publicamos o Paper 1 focado 100% no codec científico e física (15 páginas, 53 referências 1:1, 4 figuras vetoriais + 4 suplementares) com suíte autocontida que reproduz todos os números em macOS e Linux, auditado em 3 rodadas independentes (3/3 CLEAN_ZERO_BUGS).",
+        sectors: "Zenodo · arXiv (cs.DC / astro-ph.IM) · ACM TOMS / SC / IEEE TPDS",
+        proof: "DOI 10.5281/zenodo.25297999, commit eb455b7, 3/3 CLEAN_ZERO_BUGS (Reprodutibilidade + Hostil + Editor), 25/25 SHA-256",
+        whyFit: "Estabelece prioridade pública com DOI permanente e transparência total (seção Scope & Limitations), abrindo a série de 5 papers independentes (0, 0.1, 1, 2, 3).",
+        mathUsed: "SC2DSCAR v2/v3, SCARNDv1, SZR6 v2, ScarBlockViewV6 O(1), ZERO_MASK/POPCNT_NANMASK, Behrens–Scharf + Branch C, SCache O(1).",
+        caveat: "Próximos passos de impacto: submissão arXiv + peer-review formal (JOSS / Astronomy & Computing / ACM TOMS) e conectores LibPressio / HDF5 / Zarr v3."
       },
 
       // ==================== H1 ATIVO — MELHORIAS TITAN & POC QWEN3-32B E8 ====================
@@ -1588,12 +1782,12 @@
         categoryLabel: "IA, Ciência & Indústria",
         badge: "H1 · 0–6m",
         badgeClass: "badge-next",
-        title: "Publicação Científica Peer-Reviewed & Padrão Aberto (ScarCodec / SCache / Behrens)",
-        plain: "Submeter nossos resultados revisados (fronteira de Pareto sobre ZFP, LIGO H1/L1, 18 décadas e imunidade a NaN) para revisão internacional com reprodução garantida em 1 comando.",
-        sectors: "IEEE TPDS, Astronomy & Computing, Nature Methods / JOSS, Comunidade Científica",
-        proof: "Preprint v7.0.1 + pacote de reprodução auditado (Makefile.physics) aceito por pares",
-        whyFit: "Os dados reais (16/16 SHA-256), os testes contra ZFP/SZ3/SPERR/Blosc2 e a transparência total das limitações já estão prontos.",
-        mathUsed: "Todas as 8 soluções do Physics Lab certificadas em v7.0.1.",
+        title: "Revisão por Pares Formal (arXiv / JOSS / ACM TOMS) & Série de 5 Papers (0, 0.1, 2, 3)",
+        plain: "Paper 1 já publicado no Zenodo (DOI 10.5281/zenodo.25297999). Próxima etapa: submeter o Paper 1 para revisão por pares formal e avançar na série separada: Paper 0 (Matemática), Paper 0.1 (Motor Streaming RAM O(1)), Paper 2 (IA MoS) e Paper 3 (Cibersegurança).",
+        sectors: "arXiv, JOSS, ACM TOMS, Astronomy & Computing, IEEE TPDS, VLDB, IEEE S&P",
+        proof: "Paper 1 publicado (10.5281/zenodo.25297999) + gate obrigatório 3/3 CLEAN_ZERO_BUGS por paper",
+        whyFit: "Com o Paper 1 já auditado e reproduzível em 1 comando (make reproduce), a série modular separa teoria, streaming, física, IA e segurança sem sobrecarga de escopo.",
+        mathUsed: "Todas as 8 soluções do Physics Lab certificadas em v7.1.0 + Roadmap de 5 Papers em paper_latex/PAPER_ROADMAP.md.",
         caveat: "Limitação: revisores exigirão também testes em servidores Linux x86/CUDA (já validados em L4 e A100, inclusive pareado contra cuZFP/nvCOMP) e comparação com passa-banda padrão do LIGO."
       },
       {
@@ -2921,10 +3115,12 @@
         b.classList.toggle("bg-[var(--card)]", !active);
         b.classList.toggle("text-[var(--foreground)]", !active);
       });
-      ["consolidado", "guia", "roadmap"].forEach(p => {
-        document.getElementById(`panel-${p}`).classList.toggle("hidden", p !== target);
+      ["consolidado", "guia", "roadmap", "papers"].forEach(p => {
+        const el = document.getElementById(`panel-${p}`);
+        if (el) el.classList.toggle("hidden", p !== target);
       });
       if (moveFocus) btn.focus();
+      notifyParentHeight();
     }
     tabBtns.forEach((btn, idx) => {
       btn.setAttribute("tabindex", idx === 0 ? "0" : "-1");
@@ -2970,14 +3166,84 @@
       });
     });
 
+    // Embed mode (?embed=1&theme=dark&tab=...) + Theme toggle + Auto-height postMessage
+    const urlParams = new URLSearchParams(window.location.search);
+    const isEmbed = urlParams.get("embed") === "1";
+    const requestedTheme = urlParams.get("theme");
+    const requestedTab = urlParams.get("tab");
+
+    function applyPortfolioTheme(dark) {
+      document.documentElement.classList.toggle("portfolio-dark", Boolean(dark));
+      const lbl = document.getElementById("themeLabel");
+      if (lbl) lbl.textContent = dark ? "Escuro" : "Claro";
+    }
+
+    if (isEmbed) {
+      document.documentElement.classList.add("embed-mode");
+      applyPortfolioTheme(requestedTheme !== "light");
+    } else {
+      // Standalone padrão no portfólio: escuro (alinhado ao byte-od.github.io) a menos que ?theme=light
+      applyPortfolioTheme(requestedTheme !== "light");
+    }
+
+    const toggleThemeBtn = document.getElementById("toggleThemeBtn");
+    if (toggleThemeBtn) {
+      toggleThemeBtn.addEventListener("click", () => {
+        applyPortfolioTheme(!document.documentElement.classList.contains("portfolio-dark"));
+      });
+    }
+
+    function notifyParentHeight() {
+      if (!isEmbed || window.parent === window) return;
+      requestAnimationFrame(() => {
+        const shell = document.getElementById("pageShell");
+        const h = shell
+          ? Math.ceil(shell.getBoundingClientRect().height + 24)
+          : Math.max(document.documentElement.scrollHeight, document.body.scrollHeight);
+        try {
+          window.parent.postMessage({ type: "scar-panel-height", height: h }, window.location.origin);
+        } catch (_) {
+          // Cross-origin fallback (ex.: preview local)
+          window.parent.postMessage({ type: "scar-panel-height", height: h }, "*");
+        }
+      });
+    }
+
+    if (isEmbed && typeof ResizeObserver !== "undefined") {
+      const shell = document.getElementById("pageShell") || document.body;
+      const ro = new ResizeObserver(() => notifyParentHeight());
+      ro.observe(shell);
+    }
+    if (isEmbed) {
+      document.querySelectorAll(".paper-fig-img").forEach(img => {
+        img.addEventListener("load", () => notifyParentHeight());
+      });
+    }
+
+    window.addEventListener("message", (event) => {
+      if (!event.data || typeof event.data !== "object") return;
+      if (event.data.type === "scar-panel-set-tab" && typeof event.data.tab === "string") {
+        const btn = tabBtns.find(b => b.getAttribute("data-tab") === event.data.tab);
+        if (btn) activateTab(btn, false);
+      } else if (event.data.type === "scar-panel-set-mode" && typeof event.data.simple === "boolean") {
+        setSimpleMode(event.data.simple);
+        notifyParentHeight();
+      }
+    });
+
     // Initial render
     expandedIds.add("sol1");
-    expandedRoadmapIds.add("rm_hw_isa");
+    expandedRoadmapIds.add("rm_done_paper1_zenodo");
     syncChromeForMode();
     updateBenchPillsAndHeader();
     updateRoadmapPillsAndKpis();
     renderBenchTable();
     renderRoadmapTable();
+    if (requestedTab) {
+      const targetBtn = tabBtns.find(b => b.getAttribute("data-tab") === requestedTab);
+      if (targetBtn) activateTab(targetBtn, false);
+    }
+    notifyParentHeight();
   </script>
 </body>
 </html>
