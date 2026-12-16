@@ -3,7 +3,7 @@
 This directory reproduces **every number, table, ablation, and vector figure** in:
 
 > **Constant-RAM $O(1)$ Continuous Streaming Memory with Biorthogonal Associative Recall and Memory-Mapped Cartridge Spillover**
-> Julio Cesar Reis Filho (ORCID `0009-0002-0030-5296`), Independent Researcher / Byte-OD
+> Julio Cesar Reis Filho (ORCID `0009-0002-0030-5296`), Independent Researcher / Byte-OD — DOI: `10.5281/zenodo.25308166`
 
 ## 1. Prerequisites
 
