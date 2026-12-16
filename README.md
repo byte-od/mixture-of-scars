@@ -4,7 +4,6 @@
 
 [![Sovereign Native CI](https://github.com/byte-od/mixture-of-scars/actions/workflows/native_ci.yml/badge.svg)](https://github.com/byte-od/mixture-of-scars/actions/workflows/native_ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
-[![DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.24172784.svg)](https://doi.org/10.5281/zenodo.24172784)
 
 ---
 
@@ -59,25 +58,25 @@ make -C native -j8 cuda
 
 ---
 
-## 3. Verified Sovereign Physics Lab Benchmarks (8 Solutions · 10 Public Archives · 16 SHA-256 Files)
+## 3. Verified Sovereign Physics Lab Benchmarks (8 Solutions · 25 Public SHA-256 Archives · 82.85 MB)
 
-Run locally (requires raw public archives in `data/public_physical_benchmarks/` matching `manifest_expanded_v2_sha256.json`):
+Run locally (requires raw public archives in `data/public_physical_benchmarks/` matching `manifest_expanded_v2_sha256.json` and `manifest_modern_v3_sha256.json`; use `paper_latex/paper1_scientific_scarcodec/reproducibility/download_archives.py` to fetch and verify all 25 archives):
 ```bash
 make -C native -f Makefile.physics clean gates
 ```
 
-Measured on Apple M2 (`-O3`, `6.62s`, **`70,959` adversarial assertions, `0` failures**, `16/16` SHA-256 files active, `0` external shared libraries via `otool -L` `8/8`, no CPU/Metal/CUDA cross-backend parity required):
+Measured on Apple M2 (`-O3 -ffp-contract=off`, **`20/20` adversarial gates, `47,214` runtime assertions across `1,018` static checks, `0` failures**, `25/25` SHA-256 files active across `16` Classic v2 + `9` Modern Era v3 archives, `0` external shared libraries via `otool -L` `8/8`, no CPU/Metal/CUDA cross-backend FMA parity required):
 
 | Physics Lab Solution | Benchmark / Domain | Sovereign Native Result |
 | :--- | :--- | :--- |
 | **1. `.scar v6` 1D & `SC2DSCAR v3` Bilateral Ruiz** | `Tohoku` 1D · `[32×77]` `1e-12` vs `1e+6` · `Spitzer` | 1D `VQ4 9.12x` / `E8 12.76x` · `v3` `[32×77]` 18-decade `3.67x` (`row0 1e-12 rel_rmse=0.01530`, `0` trans-row bleed) · `Spitzer 6.77x` (`0-malloc` arena) |
-| **2. `SC2DSCAR v2` 2D Biorthogonal + `ADAPTIVE_D4` + `POPCNT_NANMASK`** | `Spitzer`, `Bolocam`, `ROSAT`, `Tohoku`, `MIT-BIH` | `Spitzer`: `VQ4 10.78x` (`RMSE=8.3235`), `ADAPTIVE_D4 10.56x` (`RMSE=8.2727`), `E8 17.49x`, $L_\infty \le 12$: `5.41x` · `Bolocam`: `10.42x`/`16.14x` (`zero_bleed=0.0`) & raw FITS `20,399/20,399` (`100%`) `NaN`s (`VQ4 10.36x`, `E8 0-sp 16.76x`) · `ROSAT`: `8.36x`/`11.78x` (`bleed=0.0`) · `Tohoku`: `10.52x`/`16.59x` (`RAW_BYPASS` $L_\infty$) · `MIT-BIH`: `11.64x` (`SNR=20.65 dB`), IEC $\pm 50\,\mu\text{V}$ `1.30x` |
-| **3. `ScarBlockViewV6` Zero-Copy `mmap` Gather $\mathcal{O}(1)$** | `NASA Spitzer` (`CPU C11` & `Apple Metal bytesNoCopy`) | CPU C11: `E8 0.300 µs/blk`, `VQ4 0.318 µs/blk` · **Apple Metal Zero-Copy (`4096` blk batch):** `E8 0.255 µs/blk` (`1,002.1 MB/s`), `VQ4 0.373 µs/blk` (`686.2 MB/s`) |
-| **4. `SCARNDv1` 3D/N-D Spectral-Tucker & $\mathcal{O}(k_{\text{spec}})$ Strip** | `FCRAO 3D` `[53×105×105]` · `NOAA OISST 3D` `[12×180×360]` | `FCRAO`: `19.17x` (`RMSE=0.13462 K`, strip `8.14 µs`) · `NOAA`: `19.64x` (`Ocean RMSE=0.3410 °C`, `Land/Antarctica bleed=0.000000 °C`, strip `1.79 µs`) |
-| **5. `SZR6 v2` 14-Dtype Strided `Zarr v3`** | `F64` `LIGO H1` ($10^{-19}$) · `C64` FFT · `I64` BE · Strided | `F64 LIGO`: `20.74x` (`rel_rmse=0.05289`) · `C64 FFT`: `9.51x` (`rel_rmse=0.03057`) · `I64 BE`: `EXACT` · `ScarStrideView` in-place: `EXACT` |
-| **6. `ScarPhysicalSCacheO1` ($\Delta\text{bytes}=0$) + `.uscar v2` `RRR` + GDPR `0x00`** | `PhysioNet EEG` (`R01/R02/R04`) · `NASA Shuttle` · `MIT-BIH 444 PVCs` | `EEG`: `BIORTH=0.9885` > `FD=0.9776` · `Shuttle`: `BIORTH=+0.5554` vs `FD=-0.3303` · `MIT-BIH 444 PVCs`: `Tsallis-1.5=0.9766` (`7.82 µs/query`) · `.uscar v2` `RRR`: `evicted_recall_cos=1.0000`, `0x00_ooc=EXACT`, **GDPR `0x00` wipe `65.0 µs` (`CRC_OK`)** |
-| **7. `ScarObliqueProjector` (Branches `A/B/C/AUTO`) & Metal GPU** | `LIGO GW150914 H1+L1` ($10^{-19}$) · `-60 dB` RFI · `100×` Blind Coexistence | `LIGO H1`: `merger_cos=0.78508` (`10.40x`) · `LIGO L1`: `merger_cos=0.72673` (`10.40x`) · `-60 dB` RFI: `Behrens P_biorth 100.0%` (`cos=0.99999`) vs `Orth 27.7%` · `Branch C Blind OSP`: `jammer_amp_ratio=1.0000x`, `nojam_thermal_gain=1.00x` · **Metal Zero-Copy `[64×4096]`:** `0.47–0.78 ms` (`1,353–2,238 MB/s`) |
-| **8. Zero-Dep Physics Lab DSP & Controlled Testbeds** | `IRIS Tohoku` `STA/LTA` · `2D Burgers` Shock · `50k` Black-Box | `STA/LTA` after `VQ4`: `profile_cos=0.99687` · `2D Burgers [256×256]`: `VQ4 9.39x` / `E8 14.84x` · `50,000`-frame black-box: `SCache 4/4` (`early_fault_cos=1.0000`, `delta=0`) vs `Ring-512 0/4` |
+| **2. `SC2DSCAR v2` 2D Biorthogonal + `ADAPTIVE_D4` + `POPCNT_NANMASK`** | `JWST 2D`, `eROSITA DR1`, `Spitzer`, `Bolocam`, `ROSAT`, `Noto/Tohoku`, `MIT-BIH` | `JWST 2D`: `VQ4 8.50x` (`RMSE=0.474`, `Top-32=1.21`, `1,469/1,469` raw `NaN`s) · `eROSITA DR1`: `VQ4 9.89x` (`RMSE=0.00738`, `Top-32=0.283`, `1.59M/1.59M` raw `NaN`s `8.77x`), `E8 14.34x` · `Spitzer`: `VQ4 10.78x` (`RMSE=8.134`), `ADAPTIVE_D4 10.56x` (`RMSE=8.104`), `E8 17.49x`, $L_\infty \le 12$: `5.41x` · `Bolocam`: `10.42x`/`16.14x` (`20,399/20,399` raw `NaN`s `10.36x`/`16.76x`) · `ROSAT`: `8.36x`/`11.78x` (`Top-32=237.2`, `bleed=0.0`) · `MIT-BIH`: `11.64x`, IEC $\pm 50\,\mu\text{V}$ `1.30x` |
+| **3. `ScarBlockViewV6` Zero-Copy `mmap` Gather $\mathcal{O}(1)$** | `NASA Spitzer` & `SRG/eROSITA` (`CPU C11` & `Apple Metal bytesNoCopy`) | CPU C11 1T (median 9 repeats): `Spitzer E8 0.378 µs/blk`, `VQ4 0.430 µs/blk`; `eROSITA E8 0.334 µs/blk` · **Apple Metal Zero-Copy (`4096` blk batch):** `Spitzer E8 0.135 µs/blk`, `VQ4 0.305 µs/blk`; `eROSITA E8 0.232 µs/blk` |
+| **4. `SCARNDv1` 3D/N-D Spectral-Tucker & $\mathcal{O}(k_{\text{spec}})$ Strip** | `JWST MRS 3D` · `NOAA OISST v2/v2.1 3D` · `FCRAO 3D` | `JWST MRS [544×35×33]`: `42.59x` (`valid-FOV RMSE=22.87`, strip `8.68 µs`) · `NOAA v2.1 [12×360×720]`: `20.96x` (`Ocean RMSE=0.348 °C`, `Land bleed=0.000000 °C`, strip `1.89 µs`) · `NOAA v2`: `19.64x` (`0.338 °C`, `bleed=0.000 °C`) · `FCRAO`: `19.17x` (`RMSE=0.1346 K`) |
+| **5. `SZR6 v2` 14-Dtype Strided `Zarr v3`** | `F64` `LIGO O4a GW230529` & `GW150914` · `C64` FFT · `I64` BE · Strided | `F64 LIGO O4a`: `20.74x` (`rel_rmse=0.03088`, `6.23x` better than `ZFP fixed-rate`) · `C64 FFT`: `9.51x` (`rel_rmse=0.03057`) · `I64 BE`: `EXACT` · `ScarStrideView` in-place: `EXACT` |
+| **6. `ScarPhysicalSCacheO1` ($\Delta\text{bytes}=0$) + `.uscar v2` `RRR` + GDPR `0x00`** | `PhysioNet EEG` (`S001R04`) · `NASA Shuttle` · `MIT-BIH 444 PVCs` | `EEG` uniform stride (`N=336`): `SCache=0.7998` > `FD=0.7895` > `NN-Proto=0.6838` (high-surp `N=33`: `0.9885` vs `FD=0.9777`) · `Shuttle`: `SCache=+0.5554` vs `FD=-0.3303` (`NN-Proto=+0.6202`) · `MIT-BIH 444 PVCs`: `FD=0.9952`, `NN-Proto=0.9938`, `Tsallis-1.5=0.9766` · `.uscar v2` `RRR`: `evicted_recall_cos=1.0000`, `0x00_ooc=EXACT`, **RAM `0x00` wipe median `49.0 µs` (`CRC_OK`)** |
+| **7. `ScarObliqueProjector` (Branches `A/B/C/AUTO`) & Metal/CUDA GPU** | `LIGO O4a/GWTC-3/O1` ($10^{-19}$) · `-60 dB` RFI · `100×` Blind Coexistence | `GW230529/GW200129 H1/L1`: `cos=0.703 / 0.780 / 0.854` (`9.99x`, `92.1–94.7%` of BS ceiling) · `GW150914 H1/L1`: `0.781 / 0.729` (`10.40x`) · `-60 dB` RFI: `Behrens 100.0%` (`cos=0.99999`) vs `Orth 27.7%` · `Branch C Blind OSP`: `jammer_amp_ratio=1.0000x`, `thermal_gain=1.00x` · **Metal ZC `[1024×4096]`:** `5.25–7.18 GB/s` dec / `521 MB/s` enc · **CUDA H100/L4 (kernel-only L2-hot):** `141.9 GB/s` 2D dec / `44.3 GB/s` 3D proj |
+| **8. Zero-Dep Physics Lab DSP & Controlled Testbeds** | `EarthScope Noto 2024` & `Tohoku` `STA/LTA` · `2D Burgers` · `50k` Stream | `Noto 2024 40 Hz BHZ` `STA/LTA` (`8.57x`): `profile_cos=0.99809` (`delta=-19` smp vs `SPERR +5`, `ZFP -967`) · `2D Burgers [256×256]`: `VQ4 9.39x` / `E8 14.84x` · `50,000`-frame horizon: `SCache 4/4` (`early_fault_cos=1.0000`, `delta=0`) vs `Ring-512 0/4` |
 
 ### Sovereign CUDA 80GB Post-Backprop Training & Crystal Convergence
 
@@ -97,7 +96,7 @@ Byte-level UTF-8 training (`ByteShockFrontEnd` + `F2` `CSR` compaction `T -> T_p
 
 - [`native/`](native/) — **Active 100% sovereign codebase** (C11 SIMD, Apple Metal Zero-Copy, NVIDIA CUDA 80GB, CLIs, tests, `Makefile`, `CMakeLists.txt`, `Makefile.physics`, [`ROADMAP.md`](native/ROADMAP.md)).
 - [`AGENTS.md`](AGENTS.md) & [`.agents/skills/scar-native-engineering/`](.agents/skills/scar-native-engineering/) — Architectural integrity charter, mechanical anti-regression playbook, automated verification gates, and CUDA stub headers.
-- [`data/public_physical_benchmarks/`](data/public_physical_benchmarks/) — SHA-256 verification manifests (`manifest_sha256.json`, `manifest_expanded_v2_sha256.json`).
+- [`data/public_physical_benchmarks/`](data/public_physical_benchmarks/) — SHA-256 verification manifests (`manifest_sha256.json`, `manifest_expanded_v2_sha256.json`, `manifest_modern_v3_sha256.json` covering all 25 public archives, 82.85 MB).
 - [`artifacts/scar_lean_colab/`](artifacts/scar_lean_colab/) & [`artifacts/scar_titan_colab/`](artifacts/scar_titan_colab/) — Sovereign `.sfield.scar v9` / `.uscar v2` / `.stel` crystal checkpoints and training logs.
 - [`docs/PLANO_MIGRACAO_NATIVA_TITAN.md`](docs/PLANO_MIGRACAO_NATIVA_TITAN.md) & [`docs/UNIFIED_SCAR_OPERATORS_AND_8_SOLUTIONS.md`](docs/UNIFIED_SCAR_OPERATORS_AND_8_SOLUTIONS.md) — Sovereign migration and unified scar operator architectural specifications.
 - [`paper_latex/`](paper_latex/) — Research manuscript LaTeX sources.
@@ -107,4 +106,4 @@ Byte-level UTF-8 training (`ByteShockFrontEnd` + `F2` `CSR` compaction `T -> T_p
 
 ## 5. License & Citation
 
-Released under the [MIT License](LICENSE). See [CITATION.cff](CITATION.cff) for BibTeX / Zenodo citation details.
+Released under the [MIT License](LICENSE). See [CITATION.cff](CITATION.cff) for BibTeX citation details.

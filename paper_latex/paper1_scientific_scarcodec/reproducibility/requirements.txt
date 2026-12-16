@@ -1,0 +1,6 @@
+# External competitor benchmark and figure-generation dependencies
+# (Strictly isolated outside native/; the native C11/Metal/CUDA library has zero third-party dependencies.)
+numpy==2.5.5
+zfpy==1.0.1.post0
+imagecodecs==2026.11.11
+matplotlib==3.11.2

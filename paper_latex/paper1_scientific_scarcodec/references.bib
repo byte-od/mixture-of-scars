@@ -1,4 +1,4 @@
-% === Market Compression Baselines & Standards ===
+% === Market Compression Baselines, Harnesses & Standards ===
 @article{lindstrom2014zfp,
   author  = {Lindstrom, Peter},
   title   = {Fixed-Rate Compressed Floating-Point Arrays},
@@ -10,6 +10,33 @@
   doi     = {10.1109/TVCG.2014.2346458}
 }
 
+@article{diffenderfer2019zfp,
+  author  = {Diffenderfer, James and Fox, Alyson L. and Hittinger, Jeffrey A. and Sanders, Geoffrey and Lindstrom, Peter G.},
+  title   = {Error Analysis of {ZFP} Compression for Floating-Point Data},
+  journal = {SIAM Journal on Scientific Computing},
+  volume  = {41},
+  number  = {3},
+  pages   = {A1867--A1898},
+  year    = {2019},
+  doi     = {10.1137/18M1168832}
+}
+
+@misc{zfp_software,
+  author       = {Lindstrom, Peter and {LLNL ZFP Development Team}},
+  title        = {{zfp}: Compressed Floating-Point and Integer Arrays (Version 1.0.1, including {cuZFP})},
+  howpublished = {\url{https://github.com/LLNL/zfp}},
+  year         = {2024}
+}
+
+@inproceedings{di2016sz,
+  author    = {Di, Sheng and Cappello, Franck},
+  title     = {Fast Error-Bounded Lossy {HPC} Data Compression with {SZ}},
+  booktitle = {Proc.\ IEEE International Parallel and Distributed Processing Symposium (IPDPS)},
+  pages     = {730--739},
+  year      = {2016},
+  doi       = {10.1109/IPDPS.2016.11}
+}
+
 @inproceedings{zhao2021sz3,
   author    = {Zhao, Kai and Di, Sheng and Dmitriev, Maxim and Tonellot, Thierry-Laurent D. and Chen, Zizhong and Cappello, Franck},
   title     = {Optimizing Error-Bounded Lossy Compression for Scientific Data by Dynamic Spline Interpolation},
@@ -17,6 +44,26 @@
   pages     = {1643--1654},
   year      = {2021},
   doi       = {10.1109/ICDE51399.2021.00145}
+}
+
+@article{liang2023sz3,
+  author  = {Liang, Xin and Zhao, Kai and Di, Sheng and Li, Sihuan and Underwood, Robert and Gok, Ali M. and Tian, Jiannan and Deng, Junjing and Calhoun, Jon C. and Tao, Dingwen and Chen, Zizhong and Cappello, Franck},
+  title   = {{SZ3}: A Modular Framework for Composing Prediction-Based Error-Bounded Lossy Compressors},
+  journal = {IEEE Transactions on Big Data},
+  volume  = {9},
+  number  = {2},
+  pages   = {485--498},
+  year    = {2023},
+  doi     = {10.1109/TBDATA.2022.3201176}
+}
+
+@inproceedings{tian2020cusz,
+  author    = {Tian, Jiannan and Di, Sheng and Zhao, Kai and Rivera, Cody and Fulp, Megan Hickman and Underwood, Robert and Jin, Sian and Liang, Xin and Calhoun, Jon and Tao, Dingwen and Cappello, Franck},
+  title     = {{cuSZ}: An Efficient {GPU}-Based Error-Bounded Lossy Compression Framework for Scientific Data},
+  booktitle = {Proc.\ ACM International Conference on Parallel Architectures and Compilation Techniques (PACT)},
+  pages     = {3--15},
+  year      = {2020},
+  doi       = {10.1145/3410463.3414624}
 }
 
 @inproceedings{li2023sperr,
@@ -28,11 +75,93 @@
   doi       = {10.1109/IPDPS54959.2023.00104}
 }
 
+@article{ainsworth2019mgard,
+  author  = {Ainsworth, Mark and Tugluk, Ozan and Whitney, Ben and Klasky, Scott},
+  title   = {Multilevel Techniques for Compression and Reduction of Scientific Data---The Multivariate Case},
+  journal = {SIAM Journal on Scientific Computing},
+  volume  = {41},
+  number  = {2},
+  pages   = {A1278--A1303},
+  year    = {2019},
+  doi     = {10.1137/18M1166651}
+}
+
+@article{gong2023mgard,
+  author  = {Gong, Qian and Chen, Jieyang and Whitney, Ben and Liang, Xin and Reshniak, Viktor and Banerjee, Tania and Jaumann, James and Rangarajan, Anand and Wan, Lipeng and Vidal, Nicolas and Liu, Qing and Gainaru, Ana and Podhorszki, Norbert and Archibald, Richard and Ranka, Sanjay and Klasky, Scott},
+  title   = {{MGARD}: A Multigrid Framework for High-Performance, Error-Controlled Data Compression and Refactoring},
+  journal = {SoftwareX},
+  volume  = {24},
+  pages   = {101560},
+  year    = {2023},
+  doi     = {10.1016/j.softx.2023.101560}
+}
+
+@article{ballester2020tthresh,
+  author  = {Ballester-Ripoll, Rafael and Lindstrom, Peter and Pajarola, Renato},
+  title   = {{TTHRESH}: Tensor Compression for Multidimensional Visual Data},
+  journal = {IEEE Transactions on Visualization and Computer Graphics},
+  volume  = {26},
+  number  = {9},
+  pages   = {2891--2903},
+  year    = {2020},
+  doi     = {10.1109/TVCG.2019.2904063}
+}
+
+@article{lindstrom2006fpzip,
+  author  = {Lindstrom, Peter and Isenburg, Martin},
+  title   = {Fast and Efficient Compression of Floating-Point Data},
+  journal = {IEEE Transactions on Visualization and Computer Graphics},
+  volume  = {12},
+  number  = {5},
+  pages   = {1245--1250},
+  year    = {2006},
+  doi     = {10.1109/TVCG.2006.143}
+}
+
+@article{pence2009fpack,
+  author  = {Pence, W. D. and Seaman, R. and White, R. L.},
+  title   = {Lossless Astronomical Image Compression and the Effects of Noise},
+  journal = {Publications of the Astronomical Society of the Pacific},
+  volume  = {121},
+  number  = {878},
+  pages   = {414--427},
+  year    = {2009},
+  doi     = {10.1086/599023}
+}
+
+@article{masui2015bitshuffle,
+  author  = {Masui, Kiyoshi and Amiri, Mandana and Connor, Liam and Deng, Meiling and Fandino, Mateus and H{\"o}fer, Carolin and Halpern, Mark and Hanna, David and Hincks, Adam D. and Hinshaw, Gary and Parra, Juan Mena and Newburgh, Laura B. and Shaw, J. Richard and Vanderlinde, Keith},
+  title   = {A Compression Scheme for Radio Data in High Performance Computing},
+  journal = {Astronomy and Computing},
+  volume  = {12},
+  pages   = {181--190},
+  year    = {2015},
+  doi     = {10.1016/j.ascom.2015.07.002}
+}
+
 @misc{blosc2,
   author       = {Alted, Francesc and {Blosc Development Team}},
   title        = {{C-Blosc2}: A Fast, Compressed, Persistent Binary Data Store Library for {C}},
   howpublished = {\url{https://www.blosc.org/c-blosc2/}},
   year         = {2024}
+}
+
+@inproceedings{underwood2021libpressio,
+  author    = {Underwood, Robert and Malvoso, Victoriana and Calhoun, Jon C. and Di, Sheng and Cappello, Franck},
+  title     = {Productive and Performant Generic Lossy Data Compression with {LibPressio}},
+  booktitle = {Proc.\ IEEE/ACM 7th International Workshop on Data Analysis and Reduction for Big Scientific Data (DRBSD-7)},
+  pages     = {1--10},
+  year      = {2021},
+  doi       = {10.1109/DRBSD754563.2021.00005}
+}
+
+@inproceedings{zhao2020sdrbench,
+  author    = {Zhao, Kai and Di, Sheng and Liang, Xin and Li, Sihuan and Tao, Dingwen and Bessac, Julie and Chen, Zizhong and Cappello, Franck},
+  title     = {{SDRBench}: Scientific Data Reduction Benchmark for Lossy Compressors},
+  booktitle = {Proc.\ IEEE International Conference on Big Data (BigData)},
+  pages     = {2716--2724},
+  year      = {2020},
+  doi       = {10.1109/BigData50022.2020.9378449}
 }
 
 @article{pence2010fits,
@@ -60,6 +189,17 @@
 }
 
 % === Mathematical & Signal Processing Foundations ===
+@article{conway1982fast,
+  author  = {Conway, John H. and Sloane, Neil J. A.},
+  title   = {Fast Quantizing and Decoding Algorithms for Lattice Quantizers and Codes},
+  journal = {IEEE Transactions on Information Theory},
+  volume  = {28},
+  number  = {2},
+  pages   = {227--232},
+  year    = {1982},
+  doi     = {10.1109/TIT.1982.1056484}
+}
+
 @book{conway1999sphere,
   author    = {Conway, John H. and Sloane, Neil J. A.},
   title     = {Sphere Packings, Lattices and Groups},
@@ -121,6 +261,15 @@
   doi     = {10.1070/SM1967v001n04ABEH001994}
 }
 
+@inproceedings{liberty2013fd,
+  author    = {Liberty, Edo},
+  title     = {Simple and Deterministic Matrix Sketching},
+  booktitle = {Proc.\ 19th ACM SIGKDD International Conference on Knowledge Discovery and Data Mining},
+  pages     = {581--588},
+  year      = {2013},
+  doi       = {10.1145/2487575.2487623}
+}
+
 @article{ghashami2016fd,
   author  = {Ghashami, Mina and Liberty, Edo and Phillips, Jeff M. and Woodruff, David P.},
   title   = {Frequent Directions: Simple and Deterministic Matrix Sketching},
@@ -132,6 +281,26 @@
   doi     = {10.1137/15M1009718}
 }
 
+@inproceedings{peters2019entmax,
+  author    = {Peters, Ben and Niculae, Vlad and Martins, Andr{\'e} F. T.},
+  title     = {Sparse Sequence-to-Sequence Models},
+  booktitle = {Proc.\ 57th Annual Meeting of the Association for Computational Linguistics (ACL)},
+  pages     = {1504--1519},
+  year      = {2019},
+  doi       = {10.18653/v1/P19-1146}
+}
+
+@article{leshem2000rfi,
+  author  = {Leshem, Amir and van der Veen, Alle-Jan and Boonstra, Albert-Jan},
+  title   = {Multichannel Interference Mitigation Techniques in Radio Astronomy},
+  journal = {The Astrophysical Journal Supplement Series},
+  volume  = {131},
+  number  = {1},
+  pages   = {355--373},
+  year    = {2000},
+  doi     = {10.1086/317357}
+}
+
 @article{nita2010sk,
   author  = {Nita, Gelu M. and Gary, Dale E.},
   title   = {The Generalized Spectral Kurtosis Estimator},
@@ -141,6 +310,17 @@
   pages   = {L60--L64},
   year    = {2010},
   doi     = {10.1111/j.1745-3933.2010.00882.x}
+}
+
+@article{abbott2020ligo_noise,
+  author  = {Abbott, B. P. and others},
+  title   = {A Guide to {LIGO}--{Virgo} Detector Noise and Extraction of Transient Gravitational-Wave Signals},
+  journal = {Classical and Quantum Gravity},
+  volume  = {37},
+  number  = {5},
+  pages   = {055002},
+  year    = {2020},
+  doi     = {10.1088/1361-6382/ab685e}
 }
 
 @article{allen1978stalta,
@@ -248,7 +428,14 @@
   doi     = {10.3847/1538-4365/acdc9f}
 }
 
-% === Legacy v2 (2004-2016) Official Public Archives ===
+% === Classic / Legacy v2 (1992-2016) Official Public Archives ===
+@book{michie1994statlog,
+  editor    = {Michie, Donald and Spiegelhalter, David J. and Taylor, Charles C.},
+  title     = {Machine Learning, Neural and Statistical Classification ({Statlog} {NASA} Space Shuttle Dataset, {UCI} Repository {ID} 148, contributed by J.~Catlett, 1992)},
+  publisher = {Ellis Horwood},
+  year      = {1994}
+}
+
 @article{fazio2004spitzer,
   author  = {Fazio, G. G. and others},
   title   = {The Infrared Array Camera ({IRAC}) for the {Spitzer} Space Telescope},

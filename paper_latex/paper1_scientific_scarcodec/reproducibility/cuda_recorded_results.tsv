@@ -1,0 +1,10 @@
+# Recorded live cloud NVIDIA CUDA device-resident kernel-only measurements (cudaEvent, excluding PCIe H2D/D2H).
+# Synthetic grids fit inside GPU L2 cache (16.8 MB < 50 MB H100 L2; 8.4 MB F32 / 16.8 MB F64 < 48 MB L4 L2).
+benchmark	gpu	unit	value	note
+dec_2d_e8_cuda	H100-80GB	GB/s	141.90	1024x4096_f32_L2hot_kernel_only
+dec_2d_d4_cuda	H100-80GB	GB/s	140.03	1024x4096_f32_L2hot_kernel_only
+proj_oblique_64x65536_cuda	H100-80GB	GB/s	118.80	64x65536_f32_rank8_L2hot_kernel_only
+dec_3d_k4_d4_cuda	L4-24GB	GB/s	37.08	32x128x512_k4_f32_L2hot_kernel_only
+dec_3d_k4_e8_cuda	L4-24GB	GB/s	36.56	32x128x512_k4_f32_L2hot_kernel_only
+proj_3d_k4_cuda	L4-24GB	GB/s	44.28	32x128x512_k4_f32_L2hot_kernel_only
+dec_szr6_3d_f64_e8_cuda	L4-24GB	GB/s	43.97	32x128x512_f64_L2hot_kernel_only

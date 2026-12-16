@@ -1,18 +1,16 @@
 cff-version: 1.2.0
 message: "If you use Mixture of Scars (MoS), Scar-Cache (SCache O(1)), ScarField, or Scientific ScarCodec in your research or engineering systems, please cite this work."
 type: software
-title: "Sovereign Native Mixture of Scars (MoS), Scar-Cache (SCache O(1)), and Scientific ScarCodec v7.0: Zero-Dependency C11/SIMD, Apple Metal Zero-Copy, and NVIDIA CUDA 80GB Post-Backprop Hyperspherical Architecture"
+title: "Sovereign Native Mixture of Scars (MoS), Scar-Cache (SCache O(1)), and Scientific ScarCodec v7.1: Zero-Dependency C11/SIMD, Apple Metal Zero-Copy, and NVIDIA CUDA 80GB Post-Backprop Hyperspherical Architecture"
 authors:
   - family-names: "Reis Filho"
     given-names: "Julio Cesar"
     affiliation: "Byte-OD Research"
-doi: "10.5281/zenodo.24172784"
 url: "https://github.com/byte-od/mixture-of-scars"
 repository-code: "https://github.com/byte-od/mixture-of-scars"
-repository-artifact: "https://github.com/byte-od/mixture-of-scars/releases/tag/v1.2.0-qwen72b-mos"
-abstract: "100% sovereign native open-source software stack in C11/SIMD (Arm NEON / x86_64 AVX2+FMA), Apple Metal Zero-Copy (MTLBuffer bytesNoCopy), and NVIDIA CUDA 80GB (C++20/PTX/2-Slice FP16 Dekker-WMMA) implementing: (1) Mixture of Scars (MoS) over Gosset E8 (1.000 bpw Conway-Sloane O(8) + 0x00 vacuum + H_8 shell) and C^1 rational 2-bit ternary scars with post-backprop reversible symplectic Cayley-Woodbury integration, UVV(8,16) Vernier Voronoi plasticity, ATLS rank-deflated healing, and modular .uscar v2 cartridges with < 1 ms GDPR 0x00 erasure; (2) strictly O(1) associative Scar-Cache (SCache, delta_bytes = 0 as T -> infinity) with Chunkwise WY SRAM scan, Biorthogonal Dual Wheel, GoldenSlice, Behrens-Scharf oblique projection, and Tsallis-1.5 Fenchel-Young canonical evaluation; and (3) zero-dependency Scientific ScarCodec (SC2DSCAR v2/v3, SCARNDv1, SZR6 v1/v2 14-dtype strided, FTZ-immune Apple Metal gather/oblique projection) and Physics Lab validated across 16 SHA-256-verified public scientific archives (70,959 adversarial assertions, 0 external libraries)."
-version: "7.0.1"
-date-released: "2026-12-09"
+abstract: "Self-contained zero-third-party-dependency native open-source software stack in C11/SIMD (Arm NEON / x86_64 AVX2+FMA), Apple Metal Zero-Copy (MTLBuffer bytesNoCopy), and NVIDIA CUDA 80GB (C++20/PTX/2-Slice FP16 Dekker-WMMA) implementing: (1) Mixture of Scars (MoS) over Gosset E8 and C^1 rational 2-bit ternary scars with post-backprop reversible symplectic Cayley-Woodbury integration, UVV(8,16) Vernier Voronoi plasticity, ATLS rank-deflated healing, and modular .uscar v2 cartridges; (2) strictly O(1) associative Scar-Cache (SCache, delta_bytes = 0 as T -> infinity) with Chunkwise WY SRAM scan, Biorthogonal Dual Wheel, GoldenSlice, Behrens-Scharf oblique projection, and Tsallis-1.5 Fenchel-Young canonical evaluation; and (3) Scientific ScarCodec (SC2DSCAR v2/v3, SCARNDv1, SZR6 v1/v2 14-dtype strided, FTZ-immune Apple Metal encode/decode/gather/oblique projection) and Physics Lab validated across 25 SHA-256-verified public physical archives (82.85 MB, 1992-2026; 20 adversarial gates / 47,214 runtime assertions, 0 external libraries)."
+version: "7.1.0"
+date-released: "2026-12-16"
 license: "MIT"
 keywords:
   - "Mixture of Scars"
@@ -28,12 +26,3 @@ keywords:
   - "C11 SIMD"
   - "Apple Metal Zero-Copy"
   - "NVIDIA CUDA"
-references:
-  - type: article
-    title: "Biorthogonal Lattice-Shock Decoupling, 0.376 us O(1) C99/SIMD Reads, and Constant-Memory Dual Telemetry with Zero-PyTorch ScarCodec v6.3 Across Ten Public Scientific Archives"
-    authors:
-      - family-names: "Reis Filho"
-        given-names: "Julio Cesar"
-    year: 2026
-    doi: "10.5281/zenodo.24172784"
-    url: "https://github.com/byte-od/mixture-of-scars/tree/main/native"
