@@ -7106,6 +7106,196 @@ static int test_t20_p5_gpu_full_encode(void) {
     }
 #endif
 
+    /* T20(e): Post-spike monotonic block re-quantization (Phase 2), row zero-scar guard (Phase 1),
+     * cols==1 scratch sizing (numel > 32), and IEEE-754 adversarial extremes (P6, zero ABI change) */
+    {
+        /* (e1) Phase 2: high-contrast spikes + exact +0.0f / -0.0f / +qNaN bit preservation (RAW_BYPASS == 0) */
+        const uint32_t R = 16u, C = 128u;
+        const size_t n = (size_t)R * (size_t)C;
+        float* src = (float*)calloc(n, sizeof(float));
+        float* rec = (float*)calloc(n, sizeof(float));
+        CHECK(src != NULL && rec != NULL, "T20(e1) alloc");
+        for (uint32_t r = 0u; r < R; ++r) {
+            for (uint32_t c = 0u; c < C; ++c) {
+                if (c < 4u) {
+                    src[(size_t)r * C + c] = 0.0f;
+                } else if (c == 4u) {
+                    src[(size_t)r * C + c] = -0.0f;
+                } else if (c == 5u) {
+                    src[(size_t)r * C + c] = scar_bits_to_f32(SCAR_IEEE_F32_QNAN_BITS);
+                } else {
+                    src[(size_t)r * C + c] = 50.0f + 2.0f * sinf(0.15f * (float)c + 0.3f * (float)r);
+                }
+            }
+        }
+        /* 5 asymmetric spikes in one 1x64 block guarantee large initial error -> exact CSR spikes -> Phase 2 refiner */
+        src[2u * C + 20u] = 25000.0f;
+        src[2u * C + 21u] = -19000.0f;
+        src[2u * C + 22u] = 14000.0f;
+        src[2u * C + 23u] = -8500.0f;
+        src[2u * C + 24u] = 31000.0f;
+
+        ScarSci2DConfig cfg;
+        scar_sci2d_default_config(&cfg, SCAR_SCI2D_CODEC_D4_VQ4);
+        cfg.max_scar_rank = 0u; /* Forces Phase 2 directly on the 5-spike block */
+        cfg.max_point_spikes = 16u;
+        size_t cap = scar_sci2d_max_encoded_bytes(R, C, &cfg);
+        uint8_t* blob = (uint8_t*)malloc(cap);
+        ScarScratchArena arena;
+        CHECK(blob != NULL && scar_scratch_arena_init(&arena, scar_sci2d_scratch_bytes(R, C, cfg.max_scar_rank)) == 0,
+              "T20(e1) arena init");
+        size_t blen = scar_sci2d_encode_to_buf(src, R, C, &cfg, &arena, blob, cap);
+        ScarBlockViewV6 bv;
+        CHECK(blen > 0u && blen < n * sizeof(float) &&
+              scar_block_view_v6_bind(blob, blen, 1, &bv) == 0 &&
+              (bv.subflags2d & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) == 0u,
+              "T20(e1) compressed SC2DSCAR v2 (RAW_BYPASS == 0)");
+        CHECK(scar_sci2d_decode_from_buf(blob, blen, NULL, rec, n, NULL, NULL) == n, "T20(e1) decode ok");
+        CHECK(rec[2u * C + 20u] == 25000.0f && rec[2u * C + 21u] == -19000.0f &&
+              rec[2u * C + 22u] == 14000.0f && rec[2u * C + 23u] == -8500.0f &&
+              rec[2u * C + 24u] == 31000.0f,
+              "T20(e1) all 5 exact point spikes preserved");
+        double bg_se = 0.0;
+        size_t bg_n = 0u;
+        for (uint32_t r = 0u; r < R; ++r) {
+            for (uint32_t c = 0u; c < C; ++c) {
+                size_t idx = (size_t)r * C + c;
+                if (c < 4u) {
+                    CHECK(scar_f32_to_bits(rec[idx]) == 0x00000000u, "T20(e1) exact +0.0f zero bleed");
+                } else if (c == 4u) {
+                    CHECK(scar_f32_to_bits(rec[idx]) == SCAR_IEEE_F32_NEG_ZERO_BITS, "T20(e1) -0.0f preserved");
+                } else if (c == 5u) {
+                    CHECK(scar_f32_to_bits(rec[idx]) == SCAR_IEEE_F32_QNAN_BITS, "T20(e1) canonical +qNaN preserved");
+                } else if (fabsf(src[idx]) < 1000.0f) {
+                    double d = (double)src[idx] - (double)rec[idx];
+                    bg_se += d * d;
+                    ++bg_n;
+                }
+            }
+        }
+        double bg_rmse = sqrt(bg_se / (double)(bg_n > 0u ? bg_n : 1u));
+        CHECK(bg_rmse < 12.0, "T20(e1) Phase 2 post-spike D4 VQ4 quiet background RMSE < 12.0");
+        scar_scratch_arena_free(&arena);
+        free(blob); free(rec); free(src);
+
+        /* (e2) Phase 1 + Phase 2 with active ternary scar (eff_rank > 0) + D4 VQ4 codec */
+        {
+            const uint32_t R2 = 32u, C2 = 128u;
+            const size_t n2 = (size_t)R2 * (size_t)C2;
+            float* s2 = (float*)calloc(n2, sizeof(float));
+            float* r2 = (float*)calloc(n2, sizeof(float));
+            CHECK(s2 != NULL && r2 != NULL, "T20(e2) alloc");
+            for (uint32_t r = 0u; r < R2; ++r) {
+                for (uint32_t c = 0u; c < C2; ++c) {
+                    if (r == 5u) {
+                        /* Outlier row: tiny background + 4 asymmetric spikes on cols 10..13 */
+                        if (c == 10u) s2[(size_t)r * C2 + c] = 50000.0f;
+                        else if (c == 11u) s2[(size_t)r * C2 + c] = -35000.0f;
+                        else if (c == 12u) s2[(size_t)r * C2 + c] = 28000.0f;
+                        else if (c == 13u) s2[(size_t)r * C2 + c] = -21000.0f;
+                        else s2[(size_t)r * C2 + c] = 2.0f;
+                    } else {
+                        /* Strong global rank-1 pattern across 31 normal rows */
+                        s2[(size_t)r * C2 + c] = (c < 64u) ? (100.0f + 1.5f * cosf(0.1f * (float)c))
+                                                           : (-100.0f + 1.5f * sinf(0.1f * (float)c));
+                    }
+                }
+            }
+            ScarSci2DConfig cfg2;
+            scar_sci2d_default_config(&cfg2, SCAR_SCI2D_CODEC_D4_VQ4);
+            cfg2.max_scar_rank = 4u;
+            cfg2.max_point_spikes = 32u;
+            size_t cap2 = scar_sci2d_max_encoded_bytes(R2, C2, &cfg2);
+            uint8_t* blob2 = (uint8_t*)malloc(cap2);
+            ScarScratchArena arena2;
+            CHECK(blob2 != NULL && scar_scratch_arena_init(&arena2, scar_sci2d_scratch_bytes(R2, C2, cfg2.max_scar_rank)) == 0,
+                  "T20(e2) arena init");
+            size_t blen2 = scar_sci2d_encode_to_buf(s2, R2, C2, &cfg2, &arena2, blob2, cap2);
+            ScarBlockViewV6 bv2;
+            CHECK(blen2 > 0u && blen2 < n2 * sizeof(float) &&
+                  scar_block_view_v6_bind(blob2, blen2, 1, &bv2) == 0 &&
+                  (bv2.subflags2d & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) == 0u &&
+                  bv2.hdr2d.scar_rank > 0u,
+                  "T20(e2) D4 VQ4 compressed with active scar (RAW_BYPASS == 0)");
+            CHECK(scar_sci2d_decode_from_buf(blob2, blen2, NULL, r2, n2, NULL, NULL) == n2, "T20(e2) decode ok");
+            CHECK(r2[5u * C2 + 10u] == 50000.0f && r2[5u * C2 + 11u] == -35000.0f &&
+                  r2[5u * C2 + 12u] == 28000.0f && r2[5u * C2 + 13u] == -21000.0f,
+                  "T20(e2) outlier row all 4 spikes exact");
+            double r5_se = 0.0;
+            for (uint32_t c = 0u; c < C2; ++c) {
+                if (c >= 10u && c <= 13u) continue;
+                double d = (double)s2[5u * C2 + c] - (double)r2[5u * C2 + c];
+                r5_se += d * d;
+            }
+            CHECK(sqrt(r5_se / (double)(C2 - 4u)) < 2.0, "T20(e2) outlier row quiet background protected (RMSE < 2.0)");
+            scar_scratch_arena_free(&arena2);
+            free(blob2); free(r2); free(s2);
+        }
+
+        /* (e3) cols == 1 with numel = 64 > 32 (genuinely enters arena + row_sp_offs + refiner!) */
+        {
+            const uint32_t R1 = 64u, C1 = 1u;
+            float col1[64], col1_rec[64];
+            for (uint32_t r = 0u; r < R1; ++r) col1[r] = (r == 7u) ? 5000.0f : (10.0f + (float)r * 0.25f);
+            ScarSci2DConfig cfg1;
+            scar_sci2d_default_config(&cfg1, SCAR_SCI2D_CODEC_D4_VQ4);
+            cfg1.max_scar_rank = 0u;
+            cfg1.max_point_spikes = 4u;
+            size_t cap1 = scar_sci2d_max_encoded_bytes(R1, C1, &cfg1);
+            uint8_t* blob1 = (uint8_t*)malloc(cap1);
+            ScarScratchArena arena1;
+            CHECK(blob1 != NULL && scar_scratch_arena_init(&arena1, scar_sci2d_scratch_bytes(R1, C1, cfg1.max_scar_rank)) == 0,
+                  "T20(e3) cols==1 arena init");
+            size_t blen1 = scar_sci2d_encode_to_buf(col1, R1, C1, &cfg1, &arena1, blob1, cap1);
+            CHECK(blen1 > 0u && arena1.used == 0u &&
+                  scar_sci2d_decode_from_buf(blob1, blen1, NULL, col1_rec, R1, NULL, NULL) == R1 &&
+                  col1_rec[7] == 5000.0f,
+                  "T20(e3) cols==1 (numel=64>32) exact scratch sizing, arena reset & spike ok");
+            scar_scratch_arena_free(&arena1);
+            free(blob1);
+        }
+
+        /* (e4) Hostile IEEE-754 extremes on partial-tail 16x77 + max_point_spikes == 0 (cands == NULL) */
+        {
+            const uint32_t R3 = 16u, C3 = 77u;
+            const size_t n3 = (size_t)R3 * (size_t)C3;
+            float* s3 = (float*)calloc(n3, sizeof(float));
+            float* r3 = (float*)calloc(n3, sizeof(float));
+            CHECK(s3 != NULL && r3 != NULL, "T20(e4) alloc");
+            for (uint32_t r = 0u; r < R3; ++r) {
+                for (uint32_t c = 0u; c < C3; ++c) {
+                    s3[(size_t)r * C3 + c] = 10.0f + 0.5f * (float)((r + c) & 7u);
+                }
+            }
+            s3[0] = FLT_MAX; s3[1] = -FLT_MAX; s3[2] = 1e20f; s3[3] = -1e-20f;
+            s3[4] = 1e-42f; s3[5] = -0.0f;
+            s3[6] = scar_bits_to_f32(0xFFC01234u); /* -qNaN custom payload */
+            s3[7] = scar_bits_to_f32(0x7F800001u); /* sNaN */
+            s3[8] = (float)INFINITY; s3[9] = -(float)INFINITY;
+            for (uint32_t c = 0u; c < 64u; ++c) s3[3u * C3 + c] = (c & 1u) ? 1e15f : -1e15f; /* all-64 spiked blk */
+            for (int sp_mode = 0; sp_mode < 2; ++sp_mode) {
+                ScarSci2DConfig cfg3;
+                scar_sci2d_default_config(&cfg3, SCAR_SCI2D_CODEC_D4_VQ4);
+                cfg3.max_scar_rank = 4u;
+                cfg3.max_point_spikes = (sp_mode == 0) ? 0u : 80u; /* tests cands == NULL and all-64 spiked */
+                size_t cap3 = scar_sci2d_max_encoded_bytes(R3, C3, &cfg3);
+                uint8_t* blob3 = (uint8_t*)malloc(cap3);
+                CHECK(blob3 != NULL, "T20(e4) blob alloc");
+                size_t blen3 = scar_sci2d_encode_to_buf(s3, R3, C3, &cfg3, NULL, blob3, cap3);
+                CHECK(blen3 > 0u && scar_sci2d_decode_from_buf(blob3, blen3, NULL, r3, n3, NULL, NULL) == n3,
+                      "T20(e4) hostile IEEE-754 partial-tail encode/decode ok");
+                CHECK(scar_f32_to_bits(r3[5]) == SCAR_IEEE_F32_NEG_ZERO_BITS, "T20(e4) -0.0f preserved");
+                if (sp_mode == 1) {
+                    CHECK(scar_ld_u32(&r3[6]) == 0xFFC01234u && scar_ld_u32(&r3[7]) == 0x7F800001u &&
+                          isinf(r3[8]) && r3[8] > 0.0f && isinf(r3[9]) && r3[9] < 0.0f,
+                          "T20(e4) custom -qNaN, sNaN & +-Inf preserved verbatim");
+                }
+                free(blob3);
+            }
+            free(r3); free(s3);
+        }
+    }
+
     printf("[PASS] T20: P5 Full End-to-End GPU Scientific Encode (SC2DSCAR v2 + SCARNDv1 3D, Metal Zero-Copy & C99)\n");
     return 0;
 }

@@ -1,6 +1,6 @@
 # Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`78` Estado 1 + `18` Estado 2 = `96` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`78` Estado 1 + `21` Estado 2 = `99` símbolos (`0` Estado 3)**
 
 ## Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
@@ -101,6 +101,9 @@
 | `scar_sci2d_eval_scar_mat_worker` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (worker paralelo `O(eff_rank * numel)` de avaliação `s_cur` no refit `gamma_ranks`, `1×` local em `scar_scientific_2d.c`) |
 | `scar_sci2d_gamma_refit_row_worker` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (worker paralelo de soma de linha do refit `gamma_ranks` `1T == MT` bit-exato, `1×` local em `scar_scientific_2d.c`) |
 | `scar_sci2d_gamma_update_scur_worker` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (worker paralelo de atualização incremental `s_cur += delta_g * b * a`, `1×` local em `scar_scientific_2d.c`) |
+| `scar_sci2d_next_blk_sp_mask` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (helper local `static inline` de máscara 64-bit de spikes por bloco-64, `4×` local em `scar_scientific_2d.c`) |
+| `scar_sci2d_prep_masked_blk64` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (helper local `static inline` de preenchimento de bloco-64 mascarado por spikes com média finita, `3×` local em `scar_scientific_2d.c`) |
+| `scar_sci2d_post_spike_refine_row_worker` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (worker paralelo pós-spike monotônico `L2+L_inf` em `FP64`: guarda `zero-scar` por linha + re-quantização mascarada de blocos `1×64` em `SC2DSCAR v2`, `1×` local em `scar_scientific_2d.c`) |
 | `scar_nd_synth_slice_worker` | `native/src/c99/scar_scientific_nd_zarr.c` | `native/include/scar_codec_internal.h` (worker paralelo de síntese espectral 3D `SCARNDv1`, `2×` local em encode/decode) |
 | `SCAR_ZND_FLAG_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (máscara `0x007Fu` de validação `SZR6 v2`; `1×` em `scar_scientific_nd_zarr.c`) |
 | `scar_core_zarr_dtype_elem_bytes` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (largura `{1,2,4,8,16}` dos 14 dtypes `SZR6 v2`; `1×` produção via `scar_zarr_dtype_elem_bytes`) |
