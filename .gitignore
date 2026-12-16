@@ -81,6 +81,7 @@ models/qwen25_72b_mos_v2/*
 data/public_physical_benchmarks/*
 !data/public_physical_benchmarks/manifest_sha256.json
 !data/public_physical_benchmarks/manifest_expanded_v2_sha256.json
+!data/public_physical_benchmarks/manifest_modern_v3_sha256.json
 !artifacts/pointscar_v1/pointscar_v1_shard.bin
 !artifacts/scarnative_v6/*.bin
 !artifacts/scarnative_v6/*.scarstore

@@ -1,6 +1,6 @@
 # Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`104` Estado 1 + `12` Estado 2 = `116` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`106` Estado 1 + `24` Estado 2 = `130` símbolos (`0` Estado 3)**
 
 ## Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
@@ -51,7 +51,9 @@
 | `scar_write_all_fd` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Escrita completa `EINTR`-safe sobre descritor POSIX |
 | `scar_open_regular_fd` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Abertura segura de arquivo regular (`S_ISREG` + rejeição de FIFO/dir) |
 | `scar_fopen_regular_ro` | `native/include/scar_codec_internal.h` | C11 / C++20 | Abertura segura `FILE*` somente-leitura (`S_ISREG` + rejeição de FIFO/dir) |
+| `scar_file_is_absent_enoent` | `native/include/scar_codec_internal.h` | C11 / C++20 | Predicado Lei 10 `lstat(path) != 0 && errno == ENOENT` (jamais engole `EACCES`/`ELOOP`/FIFO/symlink) |
 | `scar_paths_may_alias` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Anti-aliasing POSIX 128-saltos + `lstat` fail-closed |
+| `scar_path_in_dir_may_alias` | `native/include/scar_codec_internal.h` | C11 / C++20 | Anti-aliasing fail-closed impedindo escrita sobre diretório ou qualquer arquivo dentro de `dir_path` |
 | `scar_open_unique_tmp_fd` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Abertura exclusiva `O_CREAT \| O_EXCL` (zero `O_TRUNC`) |
 | `scar_write_buffer_atomic` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Escrita atômica `O_EXCL + fsync + rename` de buffer |
 | `scar_copy_file_atomic` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Cópia atômica `O_EXCL + fsync + rename` (snapshot `.best.uscar`) |
@@ -119,11 +121,23 @@
 | `scar_arena_init_ext` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (API pública de arena sobre buffer externo 64B via `scar_align64_uptr`) |
 | `parse_trimmed_f64_str` | `native/src/physics/scar_physics_io.c` | `native/include/scar_cli_args.h` (parser `strtod` com trim local em `scar_physics_io.c`, `2×` local) |
 | `parse_trimmed_i64_str` | `native/src/physics/scar_physics_io.c` | `native/include/scar_cli_args.h` (parser `strtoll` com trim local em `scar_physics_io.c`, `2×` local) |
+| `fits_parse_hdu` | `native/src/physics/scar_physics_io.c` | `native/include/scar_physics_lab.h` (parser de HDU FITS 4.0 Primary + MEF local a `scar_physics_io.c`) |
 | `scar_canonical_eval_print_summary` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (`1×` em `scar_train_main.cu`; promover para Estado 1 no 2º chamador) |
 | `scar_cli_parse_f64_nonneg` | `native/include/scar_cli_args.h` | Já em `scar_cli_args.h` (`1×` em `scar_cli.c`; promover para Estado 1 no 2º chamador) |
 | `SCAR_BENCH_MAX_ELEMS` | `native/tools/scar_physics_bench.c` | `native/include/scar_cli_args.h` (teto `67108864u` de elementos em `codec-bench`/`gather-bench`, `2×` local em `scar_physics_bench.c`) |
-| `bench_ligo_detector` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (se surgir 2ª ferramenta de benchmark físico) |
+| `bench_ligo_detector` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (se surgir 2ª ferramenta de benchmark físico; parametrizado por janela de merger para GW150914/GW230529/GW200129) |
 | `bench_rfi_core` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (se surgir 2ª ferramenta de benchmark físico) |
+| `bench_raw_nan_fits_audit` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (se surgir 2ª ferramenta de benchmark FITS `POPCNT_NANMASK`) |
+| `bench_raw_nan_fits_2pass` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (auditoria 2-passos VQ4+E8 `POPCNT_NANMASK` em `scar_physics_bench.c`) |
+| `bench_load_fits_2d_checked` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (carga + validação 2D FITS unificada em `scar_physics_bench.c`) |
+| `bench_audit_2d_fits` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (auditoria `SC2DSCAR v2` sobre FITS 2D em `scar_physics_bench.c`) |
+| `bench_audit_geocsv_3axis` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (auditoria `SC2DSCAR v2` sobre GeoCSV 3-eixos em `scar_physics_bench.c`) |
+| `bench_nd_3d_encode_decode_strip` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (núcleo `SCARNDv1` 3D + warmup + strip `O(k_spec)` em `scar_physics_bench.c`) |
+| `bench_metal_gather_fits` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (se surgir 2ª ferramenta de benchmark Metal Gather FITS) |
+| `bench_nd_cube_fits` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (se surgir 2ª ferramenta de benchmark `SCARNDv1` 3D FITS) |
+| `bench_noaa_oisst_3d` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (se surgir 2ª ferramenta de benchmark NetCDF-3 OISST) |
+| `bench_seismic_stalta` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (se surgir 2ª ferramenta de benchmark sísmico STA/LTA) |
+| `bench_szr6_f64_ligo_file` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (se surgir 2ª ferramenta de benchmark `SZR6 v2` FP64) |
 | `parse_nd_shape` | `native/src/cli/scar_cli.c` | `native/include/scar_cli_args.h` (se outro CLI aceitar `--nd D0,D1,D2,...`) |
 | `lean_run_autoregressive_infer` | `native/src/cli/scar_lean_main.c` | `native/include/scar_cli_args.h` (se outro CLI executar inferência autorregressiva multi-backend) |
 | `run_val_shard_eval` | `native/src/cuda/scar_train_main.cu` | `native/src/cuda/scar_cuda_common.cuh` (se outro binário CUDA rodar avaliação held-out `--val-shard`) |

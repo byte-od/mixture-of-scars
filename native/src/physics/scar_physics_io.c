@@ -1,9 +1,9 @@
 /*
  * native/src/physics/scar_physics_io.c
  *
- * Pure C11 Zero-Dependency Scientific Format Parsers covering all 16 SHA-256
- * public physical archives (10 datasets / 8 domains) — Hardened Fail-Closed:
- *   1. FITS (Primary HDU, BITPIX -32/-64/8/16/32, BSCALE/BZERO/BLANK, Fortran 'D' exp, 2D & 3D)
+ * Pure C11 Zero-Dependency Scientific Format Parsers covering all 16 Legacy v2
+ * + 9 Modern Era v3 (2021-2026) SHA-256 public physical archives — Hardened Fail-Closed:
+ *   1. FITS (Primary HDU + Multi-Extension FITS MEF IMAGE/SCI, BITPIX -32/-64/8/16/32, BSCALE/BZERO/BLANK, Fortran 'D' exp, 1D-4D)
  *   2. NetCDF-3 Classic (CDF\x01 / CDF\x02 XDR, overflow-proof 64-bit offsets & multi-var recsize)
  *   3. EDF / EDF+C (PhysioNet 64-ch EEG, skips "EDF Annotations", n_records==-1 & heterogeneous spr safe)
  *   4. WFDB Format 212 + .hea + .atr (MIT-BIH 119 Holter, 64-bit t_cur, -2048 sentinel, strict .atr bounds)
@@ -96,19 +96,40 @@ static int parse_trimmed_i64_str(char* s, int64_t* out_val) {
     return 0;
 }
 
+static int fits_card_ascii_clean(const char card[80]) {
+    for (size_t i = 0u; i < 80u; ++i) {
+        unsigned char ch = (unsigned char)card[i];
+        if (ch < 0x20u || ch > 0x7Eu) return 0; /* Reject embedded NUL and non-ASCII control chars */
+    }
+    return 1;
+}
+
+static int fits_card_is_end(const char card[80]) {
+    if (memcmp(card, "END", 3u) != 0) return 0;
+    for (size_t i = 3u; i < 80u; ++i) {
+        if (card[i] != ' ') return 0; /* FITS 4.0 §4.4.1: END card bytes 4..80 must be spaces */
+    }
+    return 1;
+}
+
 static int fits_card_parse_f64(const char card[80], double* out_val) {
+    if (!fits_card_ascii_clean(card)) return -1;
     char buf[72];
     memcpy(buf, card + 9, 71u);
     buf[71] = '\0';
     char* slash = strchr(buf, '/');
     if (slash) *slash = '\0';
     for (size_t i = 0u; buf[i] != '\0'; ++i) {
+        if ((buf[i] == 'x' || buf[i] == 'X') || (buf[i] == 'p' || buf[i] == 'P')) {
+            return -1; /* Reject C99 hex floats (forbidden by FITS 4.0) */
+        }
         if (buf[i] == 'D' || buf[i] == 'd') buf[i] = 'E';
     }
     return parse_trimmed_f64_str(buf, out_val);
 }
 
 static int fits_card_parse_i64(const char card[80], int64_t* out_val) {
+    if (!fits_card_ascii_clean(card)) return -1;
     char buf[72];
     memcpy(buf, card + 9, 71u);
     buf[71] = '\0';
@@ -117,8 +138,8 @@ static int fits_card_parse_i64(const char card[80], int64_t* out_val) {
     return parse_trimmed_i64_str(buf, out_val);
 }
 
-static int fits_card_is_simple_true(const char card[80]) {
-    if (memcmp(card, "SIMPLE  =", 9u) != 0) return 0;
+static int fits_card_parse_bool(const char card[80], int* out_val) {
+    if (!fits_card_ascii_clean(card) || out_val == NULL) return -1;
     char buf[72];
     memcpy(buf, card + 9, 71u);
     buf[71] = '\0';
@@ -126,10 +147,248 @@ static int fits_card_is_simple_true(const char card[80]) {
     if (slash) *slash = '\0';
     const char* p = buf;
     while (*p == ' ' || *p == '\t') ++p;
-    if (*p != 'T') return 0;
+    if (*p != 'T' && *p != 'F') return -1;
+    int val = (*p == 'T') ? 1 : 0;
     ++p;
     while (*p == ' ' || *p == '\t') ++p;
-    return (*p == '\0') ? 1 : 0;
+    if (*p != '\0') return -1;
+    *out_val = val;
+    return 0;
+}
+
+static int fits_card_is_simple_true(const char card[80]) {
+    if (memcmp(card, "SIMPLE  =", 9u) != 0) return 0;
+    int val = 0;
+    return (fits_card_parse_bool(card, &val) == 0 && val == 1) ? 1 : 0;
+}
+
+static int fits_card_parse_str(const char card[80], char* out, size_t cap) {
+    if (out == NULL || cap < 2u || !fits_card_ascii_clean(card)) return -1;
+    size_t i = 9u;
+    while (i < 80u && card[i] == ' ') ++i;
+    if (i >= 80u || card[i] != '\'') return -1;
+    ++i;
+    char tmp[72];
+    size_t o = 0u;
+    int closed = 0;
+    while (i < 80u) {
+        if (card[i] == '\'') {
+            if (i + 1u < 80u && card[i + 1u] == '\'') {
+                if (o + 1u >= sizeof(tmp)) return -1;
+                tmp[o++] = '\'';
+                i += 2u;
+                continue;
+            }
+            ++i;
+            closed = 1;
+            break;
+        }
+        if (o + 1u >= sizeof(tmp)) return -1;
+        tmp[o++] = card[i++];
+    }
+    if (!closed) return -1;
+    /* FITS 4.0 §4.1.2.3: only spaces or '/ comment' may follow closing quote */
+    while (i < 80u && card[i] == ' ') ++i;
+    if (i < 80u && card[i] != '/') return -1;
+    /* FITS 4.0 §4.2.1: strip insignificant trailing spaces BEFORE checking caller cap */
+    while (o > 0u && tmp[o - 1u] == ' ') --o;
+    if (o >= cap) return -1;
+    memcpy(out, tmp, o);
+    out[o] = '\0';
+    return 0;
+}
+
+static int fits_bitpix_bytes(int64_t bitpix, int allow_i64, size_t* out_bytes) {
+    switch (bitpix) {
+        case 8:   *out_bytes = 1u; return 0;
+        case 16:  *out_bytes = 2u; return 0;
+        case 32:  *out_bytes = 4u; return 0;
+        case 64:  if (!allow_i64) return -1; *out_bytes = 8u; return 0;
+        case -32: *out_bytes = 4u; return 0;
+        case -64: *out_bytes = 8u; return 0;
+        default:  return -1;
+    }
+}
+
+typedef struct {
+    char    xtension[32];
+    char    extname[72];
+    int64_t bitpix;
+    int64_t naxis;
+    int64_t axes[4];
+    int64_t pcount;
+    int64_t gcount;
+    double  bscale;
+    double  bzero;
+    int     has_bscale;
+    int     has_bzero;
+    int     has_blank;
+    int64_t blank_val;
+    int     has_extend;
+    int     extend_val;
+    size_t  data_off;
+    size_t  data_bytes;
+    size_t  next_hdu_off;
+} FitsHduMeta;
+
+static int fits_parse_hdu(
+    const uint8_t* b,
+    size_t file_len,
+    size_t hdu_off,
+    int is_primary,
+    FitsHduMeta* out
+) {
+    memset(out, 0, sizeof(*out));
+    out->bscale = 1.0;
+    out->bzero = 0.0;
+    out->pcount = 0;
+    out->gcount = 1;
+
+    if (!scar_range_in_bounds_u64((uint64_t)hdu_off, 2880ULL, (uint64_t)file_len) ||
+        (hdu_off % 2880u) != 0u) {
+        return -1;
+    }
+
+    const char* first_card = (const char*)(b + hdu_off);
+    if (is_primary) {
+        if (!fits_card_is_simple_true(first_card)) return -1;
+    } else {
+        if (!fits_card_match_key(first_card, "XTENSION") ||
+            fits_card_parse_str(first_card, out->xtension, sizeof(out->xtension)) != 0 ||
+            out->xtension[0] == '\0') {
+            return -1;
+        }
+    }
+
+    int has_bitpix = 0, has_naxis = 0, has_pcount = 0, has_gcount = 0;
+    int has_extname = 0, has_groups = 0, groups_val = 0, found_end = 0;
+    int has_axis[4] = {0, 0, 0, 0};
+    size_t hdr_end = 0u;
+    size_t blk_cnt = 0u;
+    for (size_t blk = hdu_off; blk <= file_len - 2880u && !found_end && blk_cnt < 1024u; blk += 2880u, ++blk_cnt) {
+        for (size_t c = 0u; c < 36u; ++c) {
+            const char* card = (const char*)(b + blk + c * 80u);
+            if (!fits_card_ascii_clean(card)) return -1;
+            if (memcmp(card, "END", 3u) == 0 && (card[3] == ' ' || card[3] == '=' || card[3] == '/')) {
+                if (!fits_card_is_end(card)) return -1;
+                found_end = 1;
+                hdr_end = blk + 2880u;
+                break;
+            }
+            if (!(blk == hdu_off && c == 0u) &&
+                (fits_card_match_key(card, "SIMPLE") || fits_card_match_key(card, "XTENSION"))) {
+                return -1; /* FITS 4.0 §4.4.1: SIMPLE/XTENSION valid only as first card of HDU */
+            }
+            if (fits_card_match_key(card, "BITPIX")) {
+                if (has_bitpix || fits_card_parse_i64(card, &out->bitpix) != 0) return -1;
+                has_bitpix = 1;
+            } else if (fits_card_match_key(card, "NAXIS")) {
+                if (has_naxis || fits_card_parse_i64(card, &out->naxis) != 0) return -1;
+                has_naxis = 1;
+            } else if (fits_card_match_key(card, "NAXIS1")) {
+                if (has_axis[0] || fits_card_parse_i64(card, &out->axes[0]) != 0) return -1;
+                has_axis[0] = 1;
+            } else if (fits_card_match_key(card, "NAXIS2")) {
+                if (has_axis[1] || fits_card_parse_i64(card, &out->axes[1]) != 0) return -1;
+                has_axis[1] = 1;
+            } else if (fits_card_match_key(card, "NAXIS3")) {
+                if (has_axis[2] || fits_card_parse_i64(card, &out->axes[2]) != 0) return -1;
+                has_axis[2] = 1;
+            } else if (fits_card_match_key(card, "NAXIS4")) {
+                if (has_axis[3] || fits_card_parse_i64(card, &out->axes[3]) != 0) return -1;
+                has_axis[3] = 1;
+            } else if (memcmp(card, "NAXIS", 5u) == 0 && card[5] >= '0' && card[5] <= '9' &&
+                       (card[6] == ' ' || (card[6] >= '0' && card[6] <= '9')) &&
+                       (card[7] == ' ' || (card[6] != ' ' && card[7] >= '0' && card[7] <= '9')) &&
+                       card[8] == '=') {
+                return -1; /* NAXIS0 / NAXIS > 4 unsupported fail-closed */
+            } else if (fits_card_match_key(card, "PCOUNT")) {
+                if (has_pcount || fits_card_parse_i64(card, &out->pcount) != 0) return -1;
+                has_pcount = 1;
+            } else if (fits_card_match_key(card, "GCOUNT")) {
+                if (has_gcount || fits_card_parse_i64(card, &out->gcount) != 0) return -1;
+                has_gcount = 1;
+            } else if (fits_card_match_key(card, "BSCALE")) {
+                if (out->has_bscale || fits_card_parse_f64(card, &out->bscale) != 0) return -1;
+                out->has_bscale = 1;
+            } else if (fits_card_match_key(card, "BZERO")) {
+                if (out->has_bzero || fits_card_parse_f64(card, &out->bzero) != 0) return -1;
+                out->has_bzero = 1;
+            } else if (fits_card_match_key(card, "BLANK")) {
+                if (out->has_blank || fits_card_parse_i64(card, &out->blank_val) != 0) return -1;
+                out->has_blank = 1;
+            } else if (fits_card_match_key(card, "EXTNAME")) {
+                if (has_extname || fits_card_parse_str(card, out->extname, sizeof(out->extname)) != 0) return -1;
+                has_extname = 1;
+            } else if (fits_card_match_key(card, "EXTEND")) {
+                if (out->has_extend || fits_card_parse_bool(card, &out->extend_val) != 0) return -1;
+                out->has_extend = 1;
+            } else if (fits_card_match_key(card, "GROUPS")) {
+                if (has_groups || fits_card_parse_bool(card, &groups_val) != 0) return -1;
+                has_groups = 1;
+            }
+        }
+    }
+    if (!found_end || !has_bitpix || !has_naxis) return -1;
+    if (out->naxis < 0 || out->naxis > 4) return -1;
+    if (has_groups && groups_val != 0) return -1; /* Reject FITS §6 Random Groups */
+    if (!is_primary && (!has_pcount || !has_gcount)) return -1; /* FITS 4.0 §4.4.1.2 */
+    if (out->pcount < 0 || out->gcount < 1) return -1;
+    if (is_primary && out->naxis == 0 && (out->pcount != 0 || out->gcount != 1)) return -1;
+    if (!is_primary && strcmp(out->xtension, "IMAGE") == 0 && (out->pcount != 0 || out->gcount != 1)) {
+        return -1; /* FITS 4.0 §7.1: IMAGE extension mandates PCOUNT=0, GCOUNT=1 */
+    }
+    if (out->has_blank && out->bitpix < 0) return -1; /* FITS 4.0 §5.4.2.5: BLANK invalid for float BITPIX */
+
+    size_t elem_bytes = 0u;
+    if (fits_bitpix_bytes(out->bitpix, 1, &elem_bytes) != 0) return -1;
+
+    /* FITS Standard 4.0 §4.4.1 Eq. (2): Nbytes = (|BITPIX|/8) * GCOUNT * (PCOUNT + prod(NAXIS_i)) */
+    for (int i = (int)out->naxis; i < 4; ++i) {
+        if (has_axis[i]) return -1; /* Reject contradictory NAXISk beyond declared NAXIS */
+    }
+    uint64_t axis_prod = (out->naxis == 0) ? 0ULL : 1ULL;
+    for (int i = 0; i < (int)out->naxis; ++i) {
+        if (!has_axis[i] || out->axes[i] < 0) return -1;
+        uint64_t dim = (uint64_t)out->axes[i];
+        if (dim == 0ULL) {
+            axis_prod = 0ULL;
+        } else if (axis_prod > UINT64_MAX / dim) {
+            return -1;
+        } else {
+            axis_prod *= dim;
+        }
+    }
+    uint64_t total_atoms = axis_prod;
+    if (scar_checked_add_u64(&total_atoms, (uint64_t)out->pcount) != 0) return -1;
+    if ((uint64_t)out->gcount > 0ULL && total_atoms > UINT64_MAX / (uint64_t)out->gcount) return -1;
+    total_atoms *= (uint64_t)out->gcount;
+    if (total_atoms > UINT64_MAX / (uint64_t)elem_bytes) return -1;
+    uint64_t data_bytes_u64 = total_atoms * (uint64_t)elem_bytes;
+#if SIZE_MAX < UINT64_MAX
+    if (data_bytes_u64 > (uint64_t)SIZE_MAX) return -1;
+#endif
+    if (!scar_range_in_bounds_u64((uint64_t)hdr_end, data_bytes_u64, (uint64_t)file_len)) return -1;
+
+    size_t rem_file = file_len - hdr_end;
+    size_t data_bytes = (size_t)data_bytes_u64;
+    size_t pad_rem = data_bytes % 2880u;
+    size_t pad = (pad_rem == 0u) ? 0u : (2880u - pad_rem);
+    if (pad > rem_file - data_bytes) return -1; /* FITS 4.0 §4.4.1: reject truncated final 2880B block */
+    out->data_off = hdr_end;
+    out->data_bytes = data_bytes;
+    out->next_hdu_off = hdr_end + data_bytes + pad;
+    return 0;
+}
+
+static int fits_hdu_is_decodable_image(const FitsHduMeta* h) {
+    if (h->naxis < 1 || h->naxis > 4 || h->pcount != 0 || h->gcount != 1) return 0;
+    size_t eb = 0u;
+    if (fits_bitpix_bytes(h->bitpix, 0, &eb) != 0) return 0;
+    for (int i = 0; i < (int)h->naxis; ++i) {
+        if (h->axes[i] <= 0) return 0;
+    }
+    return 1;
 }
 
 int scar_io_load_fits_f32(const char* path, int nan_to_zero, ScarPhysicsTensorF32* out_tensor) {
@@ -142,74 +401,61 @@ int scar_io_load_fits_f32(const char* path, int nan_to_zero, ScarPhysicsTensorF3
     size_t n = mv.byte_len;
     int rc = -1;
 
-    if (n < 2880u || !fits_card_is_simple_true((const char*)b)) goto done;
+    if (n < 2880u || (n % 2880u) != 0u) goto done;
 
-    int64_t bitpix = 0;
-    int64_t naxis = 0;
-    int64_t axes[4] = {0, 0, 0, 0};
-    double bscale = 1.0;
-    double bzero = 0.0;
-    int has_blank = 0;
-    int64_t blank_val = 0;
-    size_t hdr_end = 0u;
-    int found_end = 0;
+    FitsHduMeta primary;
+    memset(&primary, 0, sizeof(primary));
+    if (fits_parse_hdu(b, n, 0u, 1, &primary) != 0) goto done;
+    if (primary.has_extend && !primary.extend_val && primary.next_hdu_off < n) goto done;
 
-    for (size_t blk = 0u; blk <= n - 2880u && !found_end; blk += 2880u) {
-        for (size_t c = 0u; c < 36u; ++c) {
-            const char* card = (const char*)(b + blk + c * 80u);
-            if (memcmp(card, "END     ", 8u) == 0) {
-                found_end = 1;
-                hdr_end = blk + 2880u;
-                break;
-            }
-            if (fits_card_match_key(card, "BITPIX")) {
-                if (fits_card_parse_i64(card, &bitpix) != 0) goto done;
-            } else if (fits_card_match_key(card, "NAXIS")) {
-                if (fits_card_parse_i64(card, &naxis) != 0) goto done;
-            } else if (fits_card_match_key(card, "NAXIS1")) {
-                if (fits_card_parse_i64(card, &axes[0]) != 0) goto done;
-            } else if (fits_card_match_key(card, "NAXIS2")) {
-                if (fits_card_parse_i64(card, &axes[1]) != 0) goto done;
-            } else if (fits_card_match_key(card, "NAXIS3")) {
-                if (fits_card_parse_i64(card, &axes[2]) != 0) goto done;
-            } else if (fits_card_match_key(card, "NAXIS4")) {
-                if (fits_card_parse_i64(card, &axes[3]) != 0) goto done;
-            } else if (fits_card_match_key(card, "BSCALE")) {
-                if (fits_card_parse_f64(card, &bscale) != 0) goto done;
-            } else if (fits_card_match_key(card, "BZERO")) {
-                if (fits_card_parse_f64(card, &bzero) != 0) goto done;
-            } else if (fits_card_match_key(card, "BLANK")) {
-                if (fits_card_parse_i64(card, &blank_val) != 0) goto done;
-                has_blank = 1;
+    FitsHduMeta sel;
+    memset(&sel, 0, sizeof(sel));
+    int has_sel = 0;
+    int has_sci = 0;
+    if (primary.naxis >= 1) {
+        sel = primary;
+        has_sel = 1;
+    }
+
+    /* Validate all extension HDUs cleanly to EOF (catches trailing corruption & hdu_idx > 64 truncation) */
+    size_t off = primary.next_hdu_off;
+    for (int hdu_idx = 0; hdu_idx < 64 && off < n; ++hdu_idx) {
+        FitsHduMeta ext;
+        if (fits_parse_hdu(b, n, off, 0, &ext) != 0) goto done;
+        if (primary.naxis == 0 && strcmp(ext.xtension, "IMAGE") == 0 && fits_hdu_is_decodable_image(&ext)) {
+            if (!has_sci && strcmp(ext.extname, "SCI") == 0) {
+                sel = ext;
+                has_sel = 1;
+                has_sci = 1;
+            } else if (!has_sel) {
+                sel = ext;
+                has_sel = 1;
             }
         }
+        if (ext.next_hdu_off <= off) goto done;
+        off = ext.next_hdu_off;
     }
-    if (!found_end || naxis < 1 || naxis > 4) goto done;
-    if (!scar_isfinite_f64(bscale) || bscale == 0.0 || !scar_isfinite_f64(bzero)) goto done;
+    if (off != n) goto done; /* Fail closed if >64 HDUs or trailing unparsed bytes */
+    if (!has_sel || !fits_hdu_is_decodable_image(&sel)) goto done;
+    if (!scar_isfinite_f64(sel.bscale) || sel.bscale == 0.0 || !scar_isfinite_f64(sel.bzero)) goto done;
 
-    /* Validate bitpix via switch (eliminates abs(INT_MIN) UB: C5/S3-BUG-07!) */
+    /* Validate image bitpix via switch (eliminates abs(INT_MIN) UB: C5/S3-BUG-07!) */
     size_t elem_bytes = 0u;
-    switch (bitpix) {
-        case 8:   elem_bytes = 1u; break;
-        case 16:  elem_bytes = 2u; break;
-        case 32:  elem_bytes = 4u; break;
-        case -32: elem_bytes = 4u; break;
-        case -64: elem_bytes = 8u; break;
-        default:  goto done;
-    }
+    if (fits_bitpix_bytes(sel.bitpix, 0, &elem_bytes) != 0) goto done;
 
     /* FITS stores NAXIS1 fastest -> C-order shape is reversed: [NAXIS_k, ..., NAXIS1] */
+    uint64_t shape_tmp[4] = {0ULL, 0ULL, 0ULL, 0ULL};
     uint64_t numel = 1ULL;
-    for (int i = 0; i < (int)naxis; ++i) {
-        int64_t dim_i = axes[(int)naxis - 1 - i];
+    for (int i = 0; i < (int)sel.naxis; ++i) {
+        int64_t dim_i = sel.axes[(int)sel.naxis - 1 - i];
         if (dim_i <= 0 || dim_i > (int64_t)UINT32_MAX) goto done;
         uint64_t dim_len = (uint64_t)dim_i;
         if (numel > (uint64_t)UINT32_MAX / dim_len) goto done;
-        out_tensor->shape[i] = dim_len;
+        shape_tmp[i] = dim_len;
         numel *= dim_len;
     }
     if (numel > (uint64_t)(SIZE_MAX / 8u) ||
-        numel > (uint64_t)(n - hdr_end) / (uint64_t)elem_bytes ||
+        numel > (uint64_t)(n - sel.data_off) / (uint64_t)elem_bytes ||
         numel > (uint64_t)(SIZE_MAX / sizeof(float))) {
         goto done;
     }
@@ -217,8 +463,20 @@ int scar_io_load_fits_f32(const char* path, int nan_to_zero, ScarPhysicsTensorF3
     float* arr = (float*)malloc((size_t)numel * sizeof(float));
     if (!arr) goto done;
 
-    const uint8_t* p = b + hdr_end;
+    const uint8_t* p = b + sel.data_off;
+    int64_t bitpix = sel.bitpix;
+    double bscale = sel.bscale;
+    double bzero = sel.bzero;
+    int identity_scale = (bscale == 1.0 && bzero == 0.0) ? 1 : 0;
+    int has_blank = sel.has_blank;
+    int64_t blank_val = sel.blank_val;
     for (size_t i = 0u; i < (size_t)numel; ++i) {
+        if (bitpix == -32 && identity_scale) {
+            /* Preserve exact IEEE-754 float32 bits including -0.0f when unscaled */
+            float rf = rd_be_f32(p + i * 4u);
+            arr[i] = scar_isfinite_f32(rf) ? rf : (nan_to_zero ? 0.0f : (float)NAN);
+            continue;
+        }
         double v = 0.0;
         int is_null = 0;
         if (bitpix == -32) {
@@ -251,12 +509,14 @@ int scar_io_load_fits_f32(const char* path, int nan_to_zero, ScarPhysicsTensorF3
         }
     }
 
+    for (int i = 0; i < (int)sel.naxis; ++i) out_tensor->shape[i] = shape_tmp[i];
     out_tensor->data = arr;
-    out_tensor->ndim = (uint32_t)naxis;
+    out_tensor->ndim = (uint32_t)sel.naxis;
     out_tensor->numel = (size_t)numel;
     rc = 0;
 
 done:
+    if (rc != 0) memset(out_tensor, 0, sizeof(*out_tensor));
     scar_mmap_close(&mv);
     return rc;
 }

@@ -85,7 +85,7 @@ typedef struct {
 
 void scar_physics_tensor_free(ScarPhysicsTensorF32* t);
 
-/* FITS (Primary HDU, BITPIX -32/-64/8/16/32, BSCALE/BZERO, 2D & 3D) */
+/* FITS (Primary HDU + MEF IMAGE/SCI extensions, BITPIX -32/-64/8/16/32, BSCALE/BZERO/BLANK, 1D-4D) */
 int scar_io_load_fits_f32(const char* path, int nan_to_zero, ScarPhysicsTensorF32* out_tensor);
 
 /* NetCDF-3 Classic (CDF\x01 / CDF\x02 XDR, fixed & unlimited record vars) */

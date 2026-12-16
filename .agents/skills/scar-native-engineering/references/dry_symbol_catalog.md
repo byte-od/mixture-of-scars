@@ -11,7 +11,7 @@
 
 ---
 
-## 1. Índice Rápido por Categoria (`9` Shards · `878` E1 + `254` E2 = `1132` Símbolos · `0` E3)
+## 1. Índice Rápido por Categoria (`9` Shards · `880` E1 + `266` E2 = `1146` Símbolos · `0` E3)
 
 | Cat | Shard | E1 | E2 | E3 | Total | Escopo & Palavras-Chave |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -23,8 +23,8 @@
 | `E2` | [`dry_catalog/cat_e2_gpu_abi_cuda_engines.md`](./dry_catalog/cat_e2_gpu_abi_cuda_engines.md) | `26` | `58` | `0` | `84` | `scar_gpu_abi_structs.inc`, `scar_scientific_cuda.cu`, `e8_substrate.cu`, `scache_uscar_rrr.cu`, `cayley_mos_grouped.cu` |
 | `E3` | [`dry_catalog/cat_e3_metal_msl.md`](./dry_catalog/cat_e3_metal_msl.md) | `50` | `29` | `0` | `79` | `scar_infer_shaders.metal`, `scar_scientific_metal.mm`, `scar_metal_infer.mm`, `scar_metal_loader.h`, `MslDdExp`, `half4` E8 |
 | `F` | [`dry_catalog/cat_f_containers_law1.md`](./dry_catalog/cat_f_containers_law1.md) | `78` | `18` | `0` | `96` | Containers `mmap`, `CRC32`, Lei 1 disjunção, `.scar v6`, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard`, `SZR6` |
-| `G` | [`dry_catalog/cat_g_io_cli_autogrow_tests.md`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) | `104` | `12` | `0` | `116` | I/O atômico `O_EXCL`, `scar_paths_may_alias`, alinhamento `64B`, overflow-safe, `scar_cli_args.h`, `Auto-Grow`, `scar_test_common.h` |
-| **Total** | **`9` shards em `./dry_catalog/`** | **`878`** | **`254`** | **`0`** | **`1132`** | Todos `< 44 KiB` (leitura em 1 passo) |
+| `G` | [`dry_catalog/cat_g_io_cli_autogrow_tests.md`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) | `106` | `24` | `0` | `130` | I/O atômico `O_EXCL`, `scar_paths_may_alias`, alinhamento `64B`, overflow-safe, `scar_cli_args.h`, `Auto-Grow`, `scar_test_common.h` |
+| **Total** | **`9` shards em `./dry_catalog/`** | **`880`** | **`266`** | **`0`** | **`1146`** | Todos `< 44 KiB` (leitura em 1 passo) |
 
 ---
 
@@ -36,7 +36,7 @@ Ao editar qualquer arquivo em `native/`, abra diretamente o(s) shard(s) listado(
 | :--- | :--- | :---: |
 | `native/include/scar_api.h` | [`A`](./dry_catalog/cat_a_math_ieee754.md) (`0/1`), [`D`](./dry_catalog/cat_d_e8_d4_ternary_cayley_mos.md) (`1/0`), [`F`](./dry_catalog/cat_f_containers_law1.md) (`8/0`), [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`3/0`) | `13` |
 | `native/include/scar_cli_args.h` | [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`16/1`) | `17` |
-| `native/include/scar_codec_internal.h` | [`A`](./dry_catalog/cat_a_math_ieee754.md) (`2/0`), [`B`](./dry_catalog/cat_b_frontend_tsallis.md) (`4/0`), [`C`](./dry_catalog/cat_c_scache_projectors.md) (`1/0`), [`D`](./dry_catalog/cat_d_e8_d4_ternary_cayley_mos.md) (`16/1`), [`F`](./dry_catalog/cat_f_containers_law1.md) (`12/0`), [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`41/1`) | `78` |
+| `native/include/scar_codec_internal.h` | [`A`](./dry_catalog/cat_a_math_ieee754.md) (`2/0`), [`B`](./dry_catalog/cat_b_frontend_tsallis.md) (`4/0`), [`C`](./dry_catalog/cat_c_scache_projectors.md) (`1/0`), [`D`](./dry_catalog/cat_d_e8_d4_ternary_cayley_mos.md) (`16/1`), [`F`](./dry_catalog/cat_f_containers_law1.md) (`12/0`), [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`43/1`) | `80` |
 | `native/include/scar_containers.h` | [`F`](./dry_catalog/cat_f_containers_law1.md) (`10/0`), [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`6/1`) | `17` |
 | `native/include/scar_gpu_abi_structs.inc` | [`E2`](./dry_catalog/cat_e2_gpu_abi_cuda_engines.md) (`25/0`) | `25` |
 | `native/include/scar_math_2e.h` | [`A`](./dry_catalog/cat_a_math_ieee754.md) (`40/4`), [`B`](./dry_catalog/cat_b_frontend_tsallis.md) (`16/0`), [`C`](./dry_catalog/cat_c_scache_projectors.md) (`12/1`), [`D`](./dry_catalog/cat_d_e8_d4_ternary_cayley_mos.md) (`17/2`), [`F`](./dry_catalog/cat_f_containers_law1.md) (`5/0`) | `97` |
@@ -65,9 +65,9 @@ Ao editar qualquer arquivo em `native/`, abra diretamente o(s) shard(s) listado(
 | `native/src/metal/scar_metal_infer.mm` | [`E3`](./dry_catalog/cat_e3_metal_msl.md) (`0/6`) | `6` |
 | `native/src/metal/scar_metal_loader.h` | [`E3`](./dry_catalog/cat_e3_metal_msl.md) (`2/0`) | `2` |
 | `native/src/metal/scar_scientific_metal.mm` | [`E3`](./dry_catalog/cat_e3_metal_msl.md) (`0/19`) | `19` |
-| `native/src/physics/scar_physics_io.c` | [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`0/2`) | `2` |
+| `native/src/physics/scar_physics_io.c` | [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`0/3`) | `3` |
 | `native/tests/scar_test_common.h` | [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`25/0`) | `25` |
-| `native/tools/scar_physics_bench.c` | [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`0/3`) | `3` |
+| `native/tools/scar_physics_bench.c` | [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`0/14`) | `14` |
 
 ---
 

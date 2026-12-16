@@ -2,8 +2,8 @@
 /*
  * native/tools/scar_physics_bench.c
  *
- * Sovereign Native C11/SIMD/Metal Physics Lab CLI & 10-Archive SHA-256 Benchmark Runner
- * (MIG-07, resolves Quebra 9 with 100% live-measured deterministic telemetry).
+ * Sovereign Native C11/SIMD/Metal Physics Lab CLI & SHA-256 Benchmark Runner
+ * (Legacy/Outdated v2 Baseline 16 files + Modern Era v3 9 files, live-measured telemetry).
  *
  * Subcommands:
  *   verify-sha256 --data-dir <dir>
@@ -56,6 +56,7 @@ static int fmt_path(char* dst, size_t dst_cap, const char* dir, const char* file
 static double calc_rmse_f32(const float* a, const float* b, size_t n) {
     double acc = 0.0;
     for (size_t i = 0u; i < n; ++i) {
+        if (!scar_isfinite_f32(a[i]) || !scar_isfinite_f32(b[i])) return (double)NAN;
         double d = (double)a[i] - (double)b[i];
         acc += d * d;
     }
@@ -65,6 +66,7 @@ static double calc_rmse_f32(const float* a, const float* b, size_t n) {
 static double calc_snr_db_f32(const float* truth, const float* est, size_t n) {
     double num = 0.0, den = 0.0;
     for (size_t i = 0u; i < n; ++i) {
+        if (!scar_isfinite_f32(truth[i]) || !scar_isfinite_f32(est[i])) return (double)NAN;
         double t = (double)truth[i];
         double d = t - (double)est[i];
         num += t * t;
@@ -76,8 +78,9 @@ static double calc_snr_db_f32(const float* truth, const float* est, size_t n) {
 static double calc_max_abs_err_f32(const float* a, const float* b, size_t n) {
     double mx = 0.0;
     for (size_t i = 0u; i < n; ++i) {
+        if (!scar_isfinite_f32(a[i]) || !scar_isfinite_f32(b[i])) return (double)NAN;
         double d = fabs((double)a[i] - (double)b[i]);
-        if (d > mx) mx = d;
+        if (!(d <= mx)) mx = d;
     }
     return mx;
 }
@@ -91,6 +94,7 @@ static double calc_top32_peak_err_f32(const float* gt, const float* rec, size_t 
     PeakItem top[32];
     size_t k = 0u;
     for (size_t i = 0u; i < n; ++i) {
+        if (!scar_isfinite_f32(gt[i]) || !scar_isfinite_f32(rec[i])) return (double)NAN;
         float av = fabsf(gt[i]);
         if (k < 32u) {
             top[k].abs_val = av;
@@ -110,7 +114,7 @@ static double calc_top32_peak_err_f32(const float* gt, const float* rec, size_t 
     double max_e = 0.0;
     for (size_t j = 0u; j < k; ++j) {
         double e = fabs((double)gt[top[j].idx] - (double)rec[top[j].idx]);
-        if (e > max_e) max_e = e;
+        if (!(e <= max_e)) max_e = e;
     }
     return max_e;
 }
@@ -404,12 +408,17 @@ static int audit_2d_field(
 
         double max_z_bleed = 0.0;
         for (size_t i = 0u; i < numel; ++i) {
+            if (!scar_isfinite_f32(rec[i])) {
+                free(blob);
+                free(rec);
+                return -1;
+            }
             if (data[i] == 0.0f) {
                 double e = fabs((double)rec[i]);
-                if (e > max_z_bleed) max_z_bleed = e;
+                if (!(e <= max_z_bleed)) max_z_bleed = e;
             }
         }
-        if (max_z_bleed > out->zero_pixel_max_bleed) out->zero_pixel_max_bleed = max_z_bleed;
+        if (!(max_z_bleed <= out->zero_pixel_max_bleed)) out->zero_pixel_max_bleed = max_z_bleed;
 
         if (m == 0) {
             out->vq4_bytes = blen;
@@ -418,6 +427,12 @@ static int audit_2d_field(
             out->vq4_snr_db = calc_snr_db_f32(data, rec, numel);
             out->vq4_top32_peak = calc_top32_peak_err_f32(data, rec, numel);
             out->vq4_mmap_o1_us = o1_us;
+            if (!scar_isfinite_f64(out->vq4_rmse) || !scar_isfinite_f64(out->vq4_snr_db) ||
+                !scar_isfinite_f64(out->vq4_top32_peak)) {
+                free(blob);
+                free(rec);
+                return -1;
+            }
         } else {
             out->e8_bytes = blen;
             out->e8_comp_x = (double)out->raw_bytes / (double)blen;
@@ -425,6 +440,12 @@ static int audit_2d_field(
             out->e8_snr_db = calc_snr_db_f32(data, rec, numel);
             out->e8_top32_peak = calc_top32_peak_err_f32(data, rec, numel);
             out->e8_mmap_o1_us = o1_us;
+            if (!scar_isfinite_f64(out->e8_rmse) || !scar_isfinite_f64(out->e8_snr_db) ||
+                !scar_isfinite_f64(out->e8_top32_peak)) {
+                free(blob);
+                free(rec);
+                return -1;
+            }
         }
         free(blob);
     }
@@ -455,7 +476,8 @@ static int audit_2d_field(
         out->linf_bytes = blen;
         out->linf_comp_x = (double)out->raw_bytes / (double)blen;
         free(blob);
-        if (!out->has_linf || out->linf_max_err > abs_tol * (1.0 + 1e-4) + 1e-6) {
+        if (!out->has_linf || !scar_isfinite_f64(out->linf_max_err) ||
+            !(out->linf_max_err <= abs_tol * (1.0 + 1e-4) + 1e-6)) {
             free(rec);
             return -1;
         }
@@ -473,6 +495,75 @@ static int audit_2d_field(
  *      MIT-BIH 444 PVCs + .uscar v2 RRR + GDPR 0x00, LIGO L1 + Branch C Blind OSP,
  *      Tohoku STA/LTA + Burgers 2D Shock + 50k Black-Box Telemetry)
  * ============================================================================ */
+
+/* Shared DRY helper: Load & validate a 2D FITS tensor (bounds + non-empty + 32-bit dims) */
+static int bench_load_fits_2d_checked(
+    const char* data_dir,
+    const char* filename,
+    int nan_to_zero,
+    ScarPhysicsTensorF32* out_t
+) {
+    if (data_dir == NULL || filename == NULL || out_t == NULL) return -1;
+    memset(out_t, 0, sizeof(*out_t));
+    char pbuf[1024];
+    if (fmt_path(pbuf, sizeof(pbuf), data_dir, filename) != 0 ||
+        scar_io_load_fits_f32(pbuf, nan_to_zero, out_t) != 0 ||
+        out_t->ndim != 2u || out_t->numel == 0u ||
+        out_t->shape[0] == 0u || out_t->shape[1] == 0u ||
+        out_t->shape[0] > UINT32_MAX || out_t->shape[1] > UINT32_MAX ||
+        out_t->numel > SIZE_MAX / sizeof(float)) {
+        scar_physics_tensor_free(out_t);
+        return -1;
+    }
+    return 0;
+}
+
+/* Shared DRY helper: Load 2D FITS + run full SC2DSCAR v2 audit (VQ4, E8, O(1) mmap, optional L_inf) */
+static int bench_audit_2d_fits(
+    const char* data_dir,
+    const char* filename,
+    const char* tag,
+    uint32_t vq4_rank,
+    uint32_t vq4_spikes,
+    uint32_t e8_rank,
+    uint32_t e8_spikes,
+    double abs_tol,
+    uint64_t out_shape[2],
+    Field2DAuditRes* out_res
+) {
+    if (out_shape == NULL || out_res == NULL) return -1;
+    ScarPhysicsTensorF32 t = {0};
+    if (bench_load_fits_2d_checked(data_dir, filename, 1, &t) != 0) return -1;
+    out_shape[0] = t.shape[0];
+    out_shape[1] = t.shape[1];
+    int rc = audit_2d_field(tag, t.data, (uint32_t)t.shape[0], (uint32_t)t.shape[1],
+                            vq4_rank, vq4_spikes, e8_rank, e8_spikes, abs_tol, out_res);
+    scar_physics_tensor_free(&t);
+    return rc;
+}
+
+/* Shared DRY helper: Load 3-axis GeoCSV [336 x 640] + run SC2DSCAR v2 audit */
+static int bench_audit_geocsv_3axis(
+    const char* data_dir,
+    const char* filename,
+    const char* tag,
+    uint32_t baseline_samples,
+    double abs_tol,
+    Field2DAuditRes* out_res
+) {
+    if (data_dir == NULL || filename == NULL || tag == NULL || out_res == NULL) return -1;
+    char pbuf[1024];
+    ScarPhysicsTensorF32 seis = {0};
+    if (fmt_path(pbuf, sizeof(pbuf), data_dir, filename) != 0 ||
+        scar_io_load_geocsv_3axis_f32(pbuf, 71680u, baseline_samples, &seis) != 0 ||
+        seis.numel < 336u * 640u) {
+        scar_physics_tensor_free(&seis);
+        return -1;
+    }
+    int rc = audit_2d_field(tag, seis.data, 336u, 640u, 16u, 512u, 12u, 256u, abs_tol, out_res);
+    scar_physics_tensor_free(&seis);
+    return rc;
+}
 
 typedef struct {
     double v6_1d_vq4_x;
@@ -554,6 +645,10 @@ static int bench_sol1_core_v6_v3(const char* data_dir, Sol1CoreRes* out) {
         }
         double se0 = 0.0, gt0 = 0.0;
         for (uint32_t c = 0u; c < C; ++c) {
+            if (!scar_isfinite_f32(rec[c])) {
+                free(het); free(rec); free(blob); scar_arena_destroy(&arena);
+                return -1;
+            }
             double d = (double)het[c] - (double)rec[c];
             se0 += d * d;
             gt0 += (double)het[c] * (double)het[c];
@@ -564,17 +659,15 @@ static int bench_sol1_core_v6_v3(const char* data_dir, Sol1CoreRes* out) {
         free(rec);
         free(blob);
         scar_arena_destroy(&arena);
+        if (!scar_isfinite_f64(out->v3_het_x) || !scar_isfinite_f64(out->v3_het_row0_rel_rmse)) {
+            return -1;
+        }
     }
 
     /* 1c. SC2DSCAR v3 Core Bilateral Ruiz on real NASA Spitzer [513x1025] */
     {
         ScarPhysicsTensorF32 sp = {0};
-        if (fmt_path(pbuf, sizeof(pbuf), data_dir, "spitzer_irac.fits") != 0 ||
-            scar_io_load_fits_f32(pbuf, 1, &sp) != 0 || sp.ndim != 2u || sp.numel == 0u ||
-            sp.shape[0] == 0u || sp.shape[1] == 0u ||
-            sp.shape[0] > UINT32_MAX || sp.shape[1] > UINT32_MAX ||
-            sp.numel > SIZE_MAX / sizeof(float)) {
-            scar_physics_tensor_free(&sp);
+        if (bench_load_fits_2d_checked(data_dir, "spitzer_irac.fits", 1, &sp) != 0) {
             return -1;
         }
         uint32_t R = (uint32_t)sp.shape[0], C = (uint32_t)sp.shape[1];
@@ -600,6 +693,9 @@ static int bench_sol1_core_v6_v3(const char* data_dir, Sol1CoreRes* out) {
         free(blob);
         scar_arena_destroy(&arena);
         scar_physics_tensor_free(&sp);
+        if (!scar_isfinite_f64(out->v3_spitzer_x) || !scar_isfinite_f64(out->v3_spitzer_rmse)) {
+            return -1;
+        }
     }
     return 0;
 }
@@ -617,19 +713,103 @@ typedef struct {
     size_t spitzer_nan_kept_e8;
 } Sol2ExtRes;
 
+/* Shared DRY helper: Raw-NaN POPCNT_NANMASK FITS audit (Bolocam, Spitzer, JWST MIRI 2D, eROSITA DR1) */
+static int bench_raw_nan_fits_audit(
+    const char* data_dir,
+    const char* filename,
+    uint32_t codec_mode,
+    uint32_t max_scar_rank,
+    uint32_t max_point_spikes,
+    size_t* out_nan_total,
+    size_t* out_nan_kept,
+    double* out_comp_x,
+    double* out_fin_rmse
+) {
+    if (data_dir == NULL || filename == NULL || out_nan_total == NULL || out_nan_kept == NULL) return -1;
+    *out_nan_total = 0u;
+    *out_nan_kept  = 0u;
+    if (out_comp_x)   *out_comp_x   = 0.0;
+    if (out_fin_rmse) *out_fin_rmse = 0.0;
+
+    ScarPhysicsTensorF32 t = {0};
+    if (bench_load_fits_2d_checked(data_dir, filename, 0, &t) != 0) {
+        return -1;
+    }
+    uint32_t R = (uint32_t)t.shape[0], C = (uint32_t)t.shape[1];
+    ScarSci2DConfig cfg;
+    scar_sci2d_default_config(&cfg, codec_mode);
+    cfg.max_scar_rank = max_scar_rank;
+    cfg.max_point_spikes = max_point_spikes;
+    cfg.biorthogonal = 1;
+    size_t cap = scar_sci2d_max_encoded_bytes(R, C, &cfg);
+    uint8_t* blob = (cap > 0u) ? (uint8_t*)scar_aligned_alloc64(cap) : NULL;
+    float* rec = (float*)malloc(t.numel * sizeof(float));
+    if (!blob || !rec) {
+        free(blob); free(rec); scar_physics_tensor_free(&t);
+        return -1;
+    }
+    size_t blen = scar_sci2d_encode_to_buf(t.data, R, C, &cfg, NULL, blob, cap);
+    if (blen == 0u || scar_sci2d_decode_from_buf(blob, blen, NULL, rec, t.numel, NULL, NULL) != t.numel) {
+        free(blob); free(rec); scar_physics_tensor_free(&t);
+        return -1;
+    }
+    size_t nan_tot = 0u, kept = 0u, fin_n = 0u;
+    double se = 0.0;
+    for (size_t i = 0u; i < t.numel; ++i) {
+        if (scar_isnan_f32(t.data[i])) {
+            nan_tot++;
+            if (scar_isnan_f32(rec[i])) kept++;
+        } else {
+            if (!scar_isfinite_f32(rec[i])) {
+                free(blob); free(rec); scar_physics_tensor_free(&t);
+                return -1;
+            }
+            double d = (double)t.data[i] - (double)rec[i];
+            se += d * d;
+            fin_n++;
+        }
+    }
+    *out_nan_total = nan_tot;
+    *out_nan_kept  = kept;
+    double cx = (double)(t.numel * sizeof(float)) / (double)blen;
+    double fr = sqrt(se / (double)(fin_n > 0u ? fin_n : 1u));
+    if (out_comp_x)   *out_comp_x   = cx;
+    if (out_fin_rmse) *out_fin_rmse = fr;
+    free(blob);
+    free(rec);
+    scar_physics_tensor_free(&t);
+    return (nan_tot > 0u && kept == nan_tot && scar_isfinite_f64(cx) && scar_isfinite_f64(fr)) ? 0 : -1;
+}
+
+/* Shared DRY helper: 2-pass VQ4 + E8 0-spike POPCNT_NANMASK audit (Bolocam + JWST 2D) */
+static int bench_raw_nan_fits_2pass(
+    const char* data_dir,
+    const char* filename,
+    size_t* out_nan_total,
+    size_t* out_vq4_kept,
+    double* out_vq4_x,
+    double* out_vq4_fin_rmse,
+    size_t* out_e8_0sp_kept,
+    double* out_e8_0sp_x
+) {
+    size_t nt2 = 0u;
+    if (bench_raw_nan_fits_audit(data_dir, filename, SCAR_SCI2D_CODEC_D4_VQ4, 16u, 512u,
+                                 out_nan_total, out_vq4_kept, out_vq4_x, out_vq4_fin_rmse) != 0 ||
+        bench_raw_nan_fits_audit(data_dir, filename, SCAR_SCI2D_CODEC_GOSSET_E8, 8u, 0u,
+                                 &nt2, out_e8_0sp_kept, out_e8_0sp_x, NULL) != 0 ||
+        nt2 != *out_nan_total) {
+        return -1;
+    }
+    return 0;
+}
+
 static int bench_sol2_adaptive_and_raw_nan(const char* data_dir, Sol2ExtRes* out) {
     memset(out, 0, sizeof(*out));
-    char pbuf[1024];
 
     /* 2a. ADAPTIVE_D4 (weighted K-Means codebook) on NASA Spitzer */
     {
         ScarPhysicsTensorF32 sp = {0};
-        if (fmt_path(pbuf, sizeof(pbuf), data_dir, "spitzer_irac.fits") != 0 ||
-            scar_io_load_fits_f32(pbuf, 1, &sp) != 0 || sp.ndim != 2u || sp.numel == 0u ||
-            sp.shape[0] == 0u || sp.shape[1] == 0u ||
-            sp.shape[0] > UINT32_MAX || sp.shape[1] > UINT32_MAX ||
-            sp.numel > SIZE_MAX / sizeof(float)) {
-            scar_physics_tensor_free(&sp);
+        if (bench_load_fits_2d_checked(data_dir, "spitzer_irac.fits", 1, &sp) != 0) {
             return -1;
         }
         uint32_t R = (uint32_t)sp.shape[0], C = (uint32_t)sp.shape[1];
@@ -656,118 +836,21 @@ static int bench_sol2_adaptive_and_raw_nan(const char* data_dir, Sol2ExtRes* out
         free(rec);
         free(blob);
         scar_physics_tensor_free(&sp);
+        if (!scar_isfinite_f64(out->spitzer_adap_d4_rmse)) return -1;
     }
 
     /* 2b. Raw-NaN POPCNT_NANMASK (nan_to_zero = 0) on CSO Bolocam (20,399 real NaNs) */
-    {
-        ScarPhysicsTensorF32 bol = {0};
-        if (fmt_path(pbuf, sizeof(pbuf), data_dir, "gc_bolocam_gps.fits") != 0 ||
-            scar_io_load_fits_f32(pbuf, 0, &bol) != 0 || bol.ndim != 2u || bol.numel == 0u ||
-            bol.shape[0] == 0u || bol.shape[1] == 0u ||
-            bol.shape[0] > UINT32_MAX || bol.shape[1] > UINT32_MAX ||
-            bol.numel > SIZE_MAX / sizeof(float)) {
-            scar_physics_tensor_free(&bol);
-            return -1;
-        }
-        uint32_t R = (uint32_t)bol.shape[0], C = (uint32_t)bol.shape[1];
-        float* rec = (float*)malloc(bol.numel * sizeof(float));
-        if (!rec) { scar_physics_tensor_free(&bol); return -1; }
-        for (size_t i = 0u; i < bol.numel; ++i) {
-            if (scar_isnan_f32(bol.data[i])) out->bolocam_nan_total++;
-        }
-        for (int pass = 0; pass < 2; ++pass) {
-            ScarSci2DConfig cfg;
-            scar_sci2d_default_config(&cfg, (pass == 0) ? SCAR_SCI2D_CODEC_D4_VQ4 : SCAR_SCI2D_CODEC_GOSSET_E8);
-            cfg.max_scar_rank = (pass == 0) ? 16u : 8u;
-            cfg.max_point_spikes = (pass == 0) ? 512u : 0u;
-            cfg.biorthogonal = 1;
-            size_t cap = scar_sci2d_max_encoded_bytes(R, C, &cfg);
-            uint8_t* blob = (cap > 0u) ? (uint8_t*)scar_aligned_alloc64(cap) : NULL;
-            if (!blob) {
-                free(rec); scar_physics_tensor_free(&bol);
-                return -1;
-            }
-            size_t blen = scar_sci2d_encode_to_buf(bol.data, R, C, &cfg, NULL, blob, cap);
-            if (blen == 0u || scar_sci2d_decode_from_buf(blob, blen, NULL, rec, bol.numel, NULL, NULL) != bol.numel) {
-                free(blob); free(rec); scar_physics_tensor_free(&bol);
-                return -1;
-            }
-            size_t kept = 0u, fin_n = 0u;
-            double se = 0.0;
-            for (size_t i = 0u; i < bol.numel; ++i) {
-                if (scar_isnan_f32(bol.data[i])) {
-                    if (scar_isnan_f32(rec[i])) kept++;
-                } else {
-                    if (!scar_isfinite_f32(rec[i])) { free(blob); free(rec); scar_physics_tensor_free(&bol); return -1; }
-                    double d = (double)bol.data[i] - (double)rec[i];
-                    se += d * d;
-                    fin_n++;
-                }
-            }
-            if (pass == 0) {
-                out->bolocam_nan_kept_vq4 = kept;
-                out->bolocam_nan_vq4_x = (double)(bol.numel * sizeof(float)) / (double)blen;
-                out->bolocam_nan_vq4_fin_rmse = sqrt(se / (double)(fin_n > 0u ? fin_n : 1u));
-            } else {
-                out->bolocam_nan_kept_e8_0sp = kept;
-                out->bolocam_nan_e8_0sp_x = (double)(bol.numel * sizeof(float)) / (double)blen;
-            }
-            free(blob);
-        }
-        free(rec);
-        scar_physics_tensor_free(&bol);
-        if (out->bolocam_nan_total == 0u ||
-            out->bolocam_nan_kept_vq4 != out->bolocam_nan_total ||
-            out->bolocam_nan_kept_e8_0sp != out->bolocam_nan_total) {
-            return -1;
-        }
+    if (bench_raw_nan_fits_2pass(data_dir, "gc_bolocam_gps.fits",
+                                 &out->bolocam_nan_total, &out->bolocam_nan_kept_vq4,
+                                 &out->bolocam_nan_vq4_x, &out->bolocam_nan_vq4_fin_rmse,
+                                 &out->bolocam_nan_kept_e8_0sp, &out->bolocam_nan_e8_0sp_x) != 0) {
+        return -1;
     }
 
     /* 2c. Raw-NaN POPCNT_NANMASK (nan_to_zero = 0) on NASA Spitzer (3 real NaNs) */
-    {
-        ScarPhysicsTensorF32 sp = {0};
-        if (fmt_path(pbuf, sizeof(pbuf), data_dir, "spitzer_irac.fits") != 0 ||
-            scar_io_load_fits_f32(pbuf, 0, &sp) != 0 || sp.ndim != 2u || sp.numel == 0u ||
-            sp.shape[0] == 0u || sp.shape[1] == 0u ||
-            sp.shape[0] > UINT32_MAX || sp.shape[1] > UINT32_MAX ||
-            sp.numel > SIZE_MAX / sizeof(float)) {
-            scar_physics_tensor_free(&sp);
-            return -1;
-        }
-        uint32_t R = (uint32_t)sp.shape[0], C = (uint32_t)sp.shape[1];
-        for (size_t i = 0u; i < sp.numel; ++i) {
-            if (scar_isnan_f32(sp.data[i])) out->spitzer_nan_total++;
-        }
-        ScarSci2DConfig cfg;
-        scar_sci2d_default_config(&cfg, SCAR_SCI2D_CODEC_GOSSET_E8);
-        cfg.max_scar_rank = 8u;
-        cfg.max_point_spikes = 0u;
-        size_t cap = scar_sci2d_max_encoded_bytes(R, C, &cfg);
-        uint8_t* blob = (cap > 0u) ? (uint8_t*)scar_aligned_alloc64(cap) : NULL;
-        float* rec = (float*)malloc(sp.numel * sizeof(float));
-        if (!rec || !blob) {
-            free(blob); free(rec); scar_physics_tensor_free(&sp);
-            return -1;
-        }
-        size_t blen = scar_sci2d_encode_to_buf(sp.data, R, C, &cfg, NULL, blob, cap);
-        if (blen == 0u || scar_sci2d_decode_from_buf(blob, blen, NULL, rec, sp.numel, NULL, NULL) != sp.numel) {
-            free(blob); free(rec); scar_physics_tensor_free(&sp);
-            return -1;
-        }
-        for (size_t i = 0u; i < sp.numel; ++i) {
-            if (scar_isnan_f32(sp.data[i])) {
-                if (scar_isnan_f32(rec[i])) out->spitzer_nan_kept_e8++;
-            } else if (!scar_isfinite_f32(rec[i])) {
-                free(blob); free(rec); scar_physics_tensor_free(&sp);
-                return -1;
-            }
-        }
-        free(blob);
-        free(rec);
-        scar_physics_tensor_free(&sp);
-        if (out->spitzer_nan_total == 0u || out->spitzer_nan_kept_e8 != out->spitzer_nan_total) {
-            return -1;
-        }
+    if (bench_raw_nan_fits_audit(data_dir, "spitzer_irac.fits", SCAR_SCI2D_CODEC_GOSSET_E8, 8u, 0u,
+                                 &out->spitzer_nan_total, &out->spitzer_nan_kept_e8, NULL, NULL) != 0) {
+        return -1;
     }
     return 0;
 }
@@ -780,18 +863,14 @@ typedef struct {
     double metal_vq4_mbs;
 } Sol3MetalRes;
 
-static int bench_sol3_metal_gather(const char* data_dir, Sol3MetalRes* out) {
+/* Shared DRY helper: Apple Metal Zero-Copy Gather O(1) on any real 2D FITS field */
+static int bench_metal_gather_fits(const char* data_dir, const char* filename, const char* tag, Sol3MetalRes* out) {
+    if (data_dir == NULL || filename == NULL || tag == NULL || out == NULL) return -1;
     memset(out, 0, sizeof(*out));
-#ifdef SCAR_HAS_METAL
+#if defined(SCAR_HAS_METAL) && SCAR_HAS_METAL
     if (!scar_metal_is_available()) return 0;
-    char pbuf[1024];
     ScarPhysicsTensorF32 sp = {0};
-    if (fmt_path(pbuf, sizeof(pbuf), data_dir, "spitzer_irac.fits") != 0 ||
-        scar_io_load_fits_f32(pbuf, 1, &sp) != 0 || sp.ndim != 2u || sp.numel == 0u ||
-        sp.shape[0] == 0u || sp.shape[1] == 0u ||
-        sp.shape[0] > UINT32_MAX || sp.shape[1] > UINT32_MAX ||
-        sp.numel > SIZE_MAX / sizeof(float)) {
-        scar_physics_tensor_free(&sp);
+    if (bench_load_fits_2d_checked(data_dir, filename, 1, &sp) != 0) {
         return -1;
     }
     uint32_t R = (uint32_t)sp.shape[0], C = (uint32_t)sp.shape[1];
@@ -809,7 +888,7 @@ static int bench_sol3_metal_gather(const char* data_dir, Sol3MetalRes* out) {
         cfg.max_scar_rank = (m == 0) ? 8u : 16u;
         cfg.max_point_spikes = (m == 0) ? 256u : 512u;
         char tmp_p[512];
-        if (scar_fmt_tmp_path(tmp_p, sizeof(tmp_p), "scar_phys_mtl_gather_%d_%lu.scar", m, (unsigned long)getpid()) != 0 ||
+        if (scar_fmt_tmp_path(tmp_p, sizeof(tmp_p), "scar_phys_mtl_%s_%d_%lu.scar", tag, m, (unsigned long)getpid()) != 0 ||
             scar_sci2d_write_file(tmp_p, sp.data, R, C, &cfg) != 0) {
             free(q_rows); free(q_cblks); free(q_out); scar_physics_tensor_free(&sp);
             return -1;
@@ -868,9 +947,343 @@ static int bench_sol3_metal_gather(const char* data_dir, Sol3MetalRes* out) {
     free(q_out);
     scar_physics_tensor_free(&sp);
 #else
-    (void)data_dir;
+    (void)data_dir; (void)filename; (void)tag;
 #endif
     return 0;
+}
+
+/* Shared DRY helper: SZR6 v2 native FP64 compression on any 32s 4kHz LIGO strain archive */
+static int bench_szr6_f64_ligo_file(
+    const char* data_dir,
+    const char* filename,
+    double* out_comp_x,
+    double* out_rel_rmse
+) {
+    if (data_dir == NULL || filename == NULL || out_comp_x == NULL || out_rel_rmse == NULL) return -1;
+    *out_comp_x = 0.0;
+    *out_rel_rmse = 0.0;
+    char pbuf[1024];
+    double* f64_buf = NULL;
+    size_t f64_n = 0u;
+    if (fmt_path(pbuf, sizeof(pbuf), data_dir, filename) != 0 ||
+        scar_io_load_ligo_gz_f64(pbuf, &f64_buf, &f64_n) != 0 || f64_n < 131072u) {
+        free(f64_buf);
+        return -1;
+    }
+    const uint64_t sh[2] = {256ULL, 512ULL};
+    const size_t n = 256u * 512u;
+    double* rec_f64 = (double*)calloc(n, sizeof(double));
+    ScarSci2DConfig zcfg;
+    scar_sci2d_default_config(&zcfg, SCAR_SCI2D_CODEC_D4_VQ4);
+    zcfg.max_scar_rank = 16u;
+    zcfg.max_point_spikes = 256u;
+    ScarStrideView vs, vd;
+    scar_stride_view_init_contiguous(&vs, f64_buf, sh, 2u, SCAR_ZARR_DTYPE_F64, 0);
+    scar_stride_view_init_contiguous(&vd, rec_f64, sh, 2u, SCAR_ZARR_DTYPE_F64, 0);
+    size_t cap = scar_zarr3_nd_max_encoded_bytes(&vs, &zcfg);
+    uint8_t* zb = (cap > 0u) ? (uint8_t*)malloc(cap) : NULL;
+    if (!rec_f64 || !zb) { free(rec_f64); free(zb); free(f64_buf); return -1; }
+    size_t zl = scar_zarr3_nd_encode_strided(&vs, &zcfg, 0, NULL, zb, cap);
+    if (zl == 0u || scar_zarr3_nd_decode_strided(zb, zl, NULL, &vd) != 0) {
+        free(rec_f64); free(zb); free(f64_buf);
+        return -1;
+    }
+    double se = 0.0, gt = 0.0;
+    for (size_t i = 0u; i < n; ++i) {
+        if (!scar_isfinite_f64(f64_buf[i]) || !scar_isfinite_f64(rec_f64[i])) {
+            free(rec_f64); free(zb); free(f64_buf);
+            return -1;
+        }
+        double d = f64_buf[i] - rec_f64[i];
+        se += d * d;
+        gt += f64_buf[i] * f64_buf[i];
+    }
+    *out_comp_x = (double)(n * sizeof(double)) / (double)zl;
+    *out_rel_rmse = sqrt(se / fmax(gt, 1e-100));
+    free(rec_f64);
+    free(zb);
+    free(f64_buf);
+    return (scar_isfinite_f64(*out_comp_x) && scar_isfinite_f64(*out_rel_rmse)) ? 0 : -1;
+}
+
+/* Shared DRY helper: SCARNDv1 3D encode + bind + decode + 16-warmup/500-iter O(k_spec) strip (64B-aligned) */
+static int bench_nd_3d_encode_decode_strip(
+    const float* data,
+    const uint64_t shape[3],
+    size_t numel,
+    uint32_t k_spec,
+    uint32_t max_3d_spikes,
+    size_t strip_step_mult,
+    float* out_rec,
+    double* out_comp_x,
+    double* out_strip_us
+) {
+    ScarNDConfig cfg;
+    scar_nd_default_config(&cfg, k_spec, SCAR_SCI2D_CODEC_D4_VQ4);
+    cfg.max_3d_spikes = max_3d_spikes;
+    size_t cap = scar_nd_max_encoded_bytes(shape, 3u, &cfg);
+    uint8_t* blob = (cap > 0u) ? (uint8_t*)scar_aligned_alloc64(cap) : NULL;
+    if (!blob) return -1;
+
+    size_t blen = scar_nd_encode_to_buf(data, shape, 3u, &cfg, NULL, blob, cap);
+    ScarNDMmapView mv;
+    if (blen == 0u ||
+        scar_nd_bind_view(blob, blen, 1, &mv) != 0 ||
+        mv.d0 == 0u || mv.d1 == 0u || mv.d2_flat == 0u ||
+        scar_nd_decode_from_buf(blob, blen, NULL, out_rec, numel, NULL, NULL) != numel) {
+        free(blob);
+        return -1;
+    }
+    float* strip = (float*)malloc((size_t)mv.d0 * sizeof(float));
+    if (!strip) {
+        free(blob);
+        return -1;
+    }
+    for (int w = 0; w < 16; ++w) {
+        if (scar_nd_decode_voxel_strip_o1(&mv, mv.d1 / 2u, mv.d2_flat / 2u, strip) != 0) {
+            free(strip); free(blob);
+            return -1;
+        }
+    }
+    const int iters = 500;
+    double t0 = scar_monotonic_seconds();
+    for (int it = 0; it < iters; ++it) {
+        if (scar_nd_decode_voxel_strip_o1(&mv, (uint32_t)((size_t)it % mv.d1),
+                                          (uint32_t)(((size_t)it * strip_step_mult) % mv.d2_flat), strip) != 0) {
+            free(strip); free(blob);
+            return -1;
+        }
+    }
+    *out_strip_us = ((scar_monotonic_seconds() - t0) / (double)iters) * 1e6;
+    *out_comp_x = (double)(numel * sizeof(float)) / (double)blen;
+    free(strip);
+    free(blob);
+    return (scar_isfinite_f64(*out_comp_x) && scar_isfinite_f64(*out_strip_us)) ? 0 : -1;
+}
+
+/* Shared DRY helper: SCARNDv1 3D Spectral-Tucker + O(k_spec) strip read on any 3D FITS cube (reports valid-FOV RMSE too) */
+static int bench_nd_cube_fits(
+    const char* data_dir,
+    const char* filename,
+    uint32_t k_spec,
+    uint32_t max_3d_spikes,
+    uint64_t out_shape[3],
+    double* out_comp_x,
+    double* out_rmse,
+    double* out_fin_rmse_opt,
+    double* out_top32_peak,
+    double* out_strip_us
+) {
+    if (data_dir == NULL || filename == NULL || out_shape == NULL ||
+        out_comp_x == NULL || out_rmse == NULL || out_top32_peak == NULL || out_strip_us == NULL) {
+        return -1;
+    }
+    char pbuf[1024];
+    ScarPhysicsTensorF32 cube_raw = {0};
+    if (fmt_path(pbuf, sizeof(pbuf), data_dir, filename) != 0 ||
+        scar_io_load_fits_f32(pbuf, 0, &cube_raw) != 0 ||
+        cube_raw.ndim != 3u || cube_raw.numel == 0u) {
+        scar_physics_tensor_free(&cube_raw);
+        return -1;
+    }
+    out_shape[0] = cube_raw.shape[0];
+    out_shape[1] = cube_raw.shape[1];
+    out_shape[2] = cube_raw.shape[2];
+
+    float* clean_in = (float*)malloc(cube_raw.numel * sizeof(float));
+    float* rec = (float*)malloc(cube_raw.numel * sizeof(float));
+    if (!clean_in || !rec) {
+        free(clean_in); free(rec); scar_physics_tensor_free(&cube_raw);
+        return -1;
+    }
+    for (size_t i = 0u; i < cube_raw.numel; ++i) {
+        clean_in[i] = scar_isfinite_f32(cube_raw.data[i]) ? cube_raw.data[i] : 0.0f;
+    }
+
+    int rc = bench_nd_3d_encode_decode_strip(clean_in, cube_raw.shape, cube_raw.numel,
+                                             k_spec, max_3d_spikes, 7u, rec, out_comp_x, out_strip_us);
+    if (rc == 0) {
+        *out_rmse = calc_rmse_f32(clean_in, rec, cube_raw.numel);
+        *out_top32_peak = calc_top32_peak_err_f32(clean_in, rec, cube_raw.numel);
+        double fin_se = 0.0;
+        size_t fin_n = 0u;
+        for (size_t i = 0u; i < cube_raw.numel; ++i) {
+            if (!scar_isfinite_f32(rec[i])) { rc = -1; break; }
+            if (scar_isfinite_f32(cube_raw.data[i])) {
+                double d = (double)cube_raw.data[i] - (double)rec[i];
+                fin_se += d * d;
+                ++fin_n;
+            }
+        }
+        double fin_r = sqrt(fin_se / (double)(fin_n > 0u ? fin_n : 1u));
+        if (out_fin_rmse_opt) *out_fin_rmse_opt = fin_r;
+        if (rc == 0 && (!scar_isfinite_f64(*out_rmse) || !scar_isfinite_f64(*out_top32_peak) || !scar_isfinite_f64(fin_r))) {
+            rc = -1;
+        }
+    }
+    free(clean_in);
+    free(rec);
+    scar_physics_tensor_free(&cube_raw);
+    return rc;
+}
+
+/* Shared DRY helper: SCARNDv1 3D NOAA OISST + Land-Sea Mask zero land-bleed + O(k_spec) strip */
+static int bench_noaa_oisst_3d(
+    const char* data_dir,
+    const char* sst_file,
+    const char* mask_file,
+    const char* mask_var,
+    uint32_t k_spec,
+    uint32_t max_3d_spikes,
+    uint64_t out_shape[3],
+    double* out_comp_x,
+    double* out_ocean_rmse,
+    double* out_land_bleed,
+    double* out_strip_us
+) {
+    if (data_dir == NULL || sst_file == NULL || mask_file == NULL || mask_var == NULL ||
+        out_shape == NULL || out_comp_x == NULL || out_ocean_rmse == NULL ||
+        out_land_bleed == NULL || out_strip_us == NULL) {
+        return -1;
+    }
+    char pbuf[1024];
+    ScarPhysicsTensorF32 sst = {0}, msk = {0};
+    if (fmt_path(pbuf, sizeof(pbuf), data_dir, sst_file) != 0 ||
+        scar_io_load_netcdf3_var_f32(pbuf, "sst", 1, &sst) != 0 ||
+        sst.ndim != 3u || sst.shape[0] == 0u || sst.shape[1] == 0u || sst.shape[2] == 0u) {
+        scar_physics_tensor_free(&sst);
+        return -1;
+    }
+    if (fmt_path(pbuf, sizeof(pbuf), data_dir, mask_file) != 0 ||
+        scar_io_load_netcdf3_var_f32(pbuf, mask_var, 1, &msk) != 0) {
+        scar_physics_tensor_free(&sst);
+        scar_physics_tensor_free(&msk);
+        return -1;
+    }
+    /* Verify exact spatial mask alignment (supports 2D [lat, lon] or 3D [1, lat, lon] mask) */
+    int msk_dims_ok = ((msk.ndim == 2u && msk.shape[0] == sst.shape[1] && msk.shape[1] == sst.shape[2]) ||
+                       (msk.ndim == 3u && msk.shape[1] == sst.shape[1] && msk.shape[2] == sst.shape[2]));
+    size_t m_sp = 0u, tot_expect = 0u;
+    if (!msk_dims_ok ||
+#if SIZE_MAX < UINT64_MAX
+        sst.shape[0] > (uint64_t)SIZE_MAX || sst.shape[1] > (uint64_t)SIZE_MAX || sst.shape[2] > (uint64_t)SIZE_MAX ||
+#endif
+        scar_checked_mul_sz((size_t)sst.shape[1], (size_t)sst.shape[2], &m_sp) != 0 ||
+        scar_checked_mul_sz((size_t)sst.shape[0], m_sp, &tot_expect) != 0 ||
+        msk.numel < m_sp || sst.numel < tot_expect) {
+        scar_physics_tensor_free(&sst);
+        scar_physics_tensor_free(&msk);
+        return -1;
+    }
+    out_shape[0] = sst.shape[0];
+    out_shape[1] = sst.shape[1];
+    out_shape[2] = sst.shape[2];
+
+    for (size_t t = 0u; t < (size_t)sst.shape[0]; ++t) {
+        for (size_t m = 0u; m < m_sp; ++m) {
+            if (!(msk.data[m] > 0.5f)) sst.data[t * m_sp + m] = 0.0f;
+        }
+    }
+    float* rec = (float*)malloc(sst.numel * sizeof(float));
+    if (!rec) {
+        scar_physics_tensor_free(&sst); scar_physics_tensor_free(&msk);
+        return -1;
+    }
+    int rc = bench_nd_3d_encode_decode_strip(sst.data, sst.shape, sst.numel,
+                                             k_spec, max_3d_spikes, 13u, rec, out_comp_x, out_strip_us);
+    if (rc == 0) {
+        double ocean_se = 0.0, land_bleed = 0.0;
+        size_t ocean_n = 0u;
+        for (size_t t = 0u; t < (size_t)sst.shape[0] && rc == 0; ++t) {
+            for (size_t m = 0u; m < m_sp; ++m) {
+                float rv = rec[t * m_sp + m];
+                if (!scar_isfinite_f32(rv)) { rc = -1; break; }
+                if (msk.data[m] > 0.5f) {
+                    double d = (double)sst.data[t * m_sp + m] - (double)rv;
+                    ocean_se += d * d;
+                    ++ocean_n;
+                } else {
+                    double lb = fabs((double)rv);
+                    if (!(lb <= land_bleed)) land_bleed = lb;
+                }
+            }
+        }
+        *out_ocean_rmse = sqrt(ocean_se / (double)(ocean_n > 0u ? ocean_n : 1u));
+        *out_land_bleed = land_bleed;
+        if (rc == 0 && (!scar_isfinite_f64(*out_ocean_rmse) || !scar_isfinite_f64(*out_land_bleed))) {
+            rc = -1;
+        }
+    }
+    free(rec);
+    scar_physics_tensor_free(&sst);
+    scar_physics_tensor_free(&msk);
+    return rc;
+}
+
+/* Shared DRY helper: Seismic P-Wave STA/LTA preservation after SC2DSCAR v2 VQ4 compression (fs-matched windows) */
+static int bench_seismic_stalta(
+    const char* data_dir,
+    const char* filename,
+    uint32_t baseline_samples,
+    uint32_t sta_len,
+    uint32_t lta_len,
+    int* out_trigger_delta,
+    double* out_profile_cos
+) {
+    if (data_dir == NULL || filename == NULL || out_trigger_delta == NULL || out_profile_cos == NULL ||
+        sta_len == 0u || lta_len < sta_len || lta_len >= 71680u) {
+        return -1;
+    }
+    char pbuf[1024];
+    ScarPhysicsTensorF32 seis = {0};
+    if (fmt_path(pbuf, sizeof(pbuf), data_dir, filename) != 0 ||
+        scar_io_load_geocsv_3axis_f32(pbuf, 71680u, baseline_samples, &seis) != 0 ||
+        seis.numel < 336u * 640u) {
+        scar_physics_tensor_free(&seis);
+        return -1;
+    }
+    const size_t n_bhz = 71680u;
+    ScarSci2DConfig cfg;
+    scar_sci2d_default_config(&cfg, SCAR_SCI2D_CODEC_D4_VQ4);
+    cfg.max_scar_rank = 16u;
+    cfg.max_point_spikes = 512u;
+    size_t cap = scar_sci2d_max_encoded_bytes(112u, 640u, &cfg);
+    uint8_t* blob = (cap > 0u) ? (uint8_t*)scar_aligned_alloc64(cap) : NULL;
+    float* rec = (float*)malloc(n_bhz * sizeof(float));
+    float* r_gt = (float*)malloc(n_bhz * sizeof(float));
+    float* r_rc = (float*)malloc(n_bhz * sizeof(float));
+    if (!rec || !r_gt || !r_rc || !blob) {
+        free(blob); free(rec); free(r_gt); free(r_rc); scar_physics_tensor_free(&seis);
+        return -1;
+    }
+    size_t blen = scar_sci2d_encode_to_buf(seis.data, 112u, 640u, &cfg, NULL, blob, cap);
+    if (blen == 0u ||
+        scar_sci2d_decode_from_buf(blob, blen, NULL, rec, n_bhz, NULL, NULL) != n_bhz ||
+        scar_dsp_stalta_f32(seis.data, n_bhz, sta_len, lta_len, r_gt) != 0 ||
+        scar_dsp_stalta_f32(rec, n_bhz, sta_len, lta_len, r_rc) != 0) {
+        free(blob); free(rec); free(r_gt); free(r_rc); scar_physics_tensor_free(&seis);
+        return -1;
+    }
+    size_t pk_gt = 0u, pk_rc = 0u;
+    for (size_t i = 0u; i < n_bhz; ++i) {
+        if (!scar_isfinite_f32(r_gt[i]) || !scar_isfinite_f32(r_rc[i])) {
+            free(blob); free(rec); free(r_gt); free(r_rc); scar_physics_tensor_free(&seis);
+            return -1;
+        }
+        if (i >= (size_t)lta_len) {
+            if (pk_gt == 0u && r_gt[i] > 6.0f) pk_gt = i;
+            if (pk_rc == 0u && r_rc[i] > 6.0f) pk_rc = i;
+        }
+    }
+    if (pk_gt == 0u || pk_rc == 0u) {
+        free(blob); free(rec); free(r_gt); free(r_rc); scar_physics_tensor_free(&seis);
+        return -1;
+    }
+    *out_trigger_delta = (int)((int64_t)pk_rc - (int64_t)pk_gt);
+    *out_profile_cos = scar_cosine_similarity_f32_f64(r_gt, r_rc, n_bhz);
+    free(blob); free(rec); free(r_gt); free(r_rc);
+    scar_physics_tensor_free(&seis);
+    return scar_isfinite_f64(*out_profile_cos) ? 0 : -1;
 }
 
 typedef struct {
@@ -885,44 +1298,19 @@ typedef struct {
 static int bench_sol5_szr6_multidtype(const char* data_dir, Sol5Szr6Res* out) {
     memset(out, 0, sizeof(*out));
     char pbuf[1024];
+
+    /* 5a. SZR6 v2 F64 on real LIGO GW150914 H1 native double (~10^-19 strain, [256x512]) */
+    if (bench_szr6_f64_ligo_file(data_dir, "ligo_gw150914_h1_4khz_32s.txt.gz",
+                                 &out->f64_ligo_x, &out->f64_ligo_rel_rmse) != 0) {
+        return -1;
+    }
+
     double* h1_f64 = NULL;
     size_t h1_n = 0u;
     if (fmt_path(pbuf, sizeof(pbuf), data_dir, "ligo_gw150914_h1_4khz_32s.txt.gz") != 0 ||
         scar_io_load_ligo_gz_f64(pbuf, &h1_f64, &h1_n) != 0 || h1_n < 131072u) {
         free(h1_f64);
         return -1;
-    }
-
-    /* 5a. SZR6 v2 F64 on real LIGO GW150914 H1 native double (~10^-19 strain, [256x512]) */
-    {
-        const uint64_t sh[2] = {256ULL, 512ULL};
-        const size_t n = 256u * 512u;
-        double* rec_f64 = (double*)calloc(n, sizeof(double));
-        ScarSci2DConfig zcfg;
-        scar_sci2d_default_config(&zcfg, SCAR_SCI2D_CODEC_D4_VQ4);
-        zcfg.max_scar_rank = 16u;
-        zcfg.max_point_spikes = 256u;
-        ScarStrideView vs, vd;
-        scar_stride_view_init_contiguous(&vs, h1_f64, sh, 2u, SCAR_ZARR_DTYPE_F64, 0);
-        scar_stride_view_init_contiguous(&vd, rec_f64, sh, 2u, SCAR_ZARR_DTYPE_F64, 0);
-        size_t cap = scar_zarr3_nd_max_encoded_bytes(&vs, &zcfg);
-        uint8_t* zb = (cap > 0u) ? (uint8_t*)malloc(cap) : NULL;
-        if (!rec_f64 || !zb) { free(rec_f64); free(zb); free(h1_f64); return -1; }
-        size_t zl = scar_zarr3_nd_encode_strided(&vs, &zcfg, 0, NULL, zb, cap);
-        if (zl == 0u || scar_zarr3_nd_decode_strided(zb, zl, NULL, &vd) != 0) {
-            free(rec_f64); free(zb); free(h1_f64);
-            return -1;
-        }
-        double se = 0.0, gt = 0.0;
-        for (size_t i = 0u; i < n; ++i) {
-            double d = h1_f64[i] - rec_f64[i];
-            se += d * d;
-            gt += h1_f64[i] * h1_f64[i];
-        }
-        out->f64_ligo_x = (double)(n * sizeof(double)) / (double)zl;
-        out->f64_ligo_rel_rmse = sqrt(se / fmax(gt, 1e-100));
-        free(rec_f64);
-        free(zb);
     }
 
     /* 5b. SZR6 v2 C64 complex FFT spectrum [256x256] built from real LIGO H1 frames */
@@ -965,6 +1353,10 @@ static int bench_sol5_szr6_multidtype(const char* data_dir, Sol5Szr6Res* out) {
         }
         double se = 0.0, gt = 0.0;
         for (size_t i = 0u; i < 2u * n; ++i) {
+            if (!scar_isfinite_f32(c64_rec[i])) {
+                free(c64_src); free(c64_rec); free(zb); free(h1_f64);
+                return -1;
+            }
             double d = (double)c64_src[i] - (double)c64_rec[i];
             se += d * d;
             gt += (double)c64_src[i] * (double)c64_src[i];
@@ -974,6 +1366,10 @@ static int bench_sol5_szr6_multidtype(const char* data_dir, Sol5Szr6Res* out) {
         free(c64_src);
         free(c64_rec);
         free(zb);
+        if (!scar_isfinite_f64(out->c64_fft_x) || !scar_isfinite_f64(out->c64_fft_rel_rmse)) {
+            free(h1_f64);
+            return -1;
+        }
     }
 
     /* 5c. SZR6 v2 I64 Big-Endian lossless + non-contiguous ScarStrideView in-place decode */
@@ -1278,14 +1674,24 @@ typedef struct {
     double metal_proj_mbs;
 } Sol7ExtRes;
 
-/* Shared LIGO detector (H1/L1) Behrens-Scharf + VQ4 merger validation (with explicit merger-window bounds guard) */
+/* Shared LIGO detector (H1/L1) Behrens-Scharf + VQ4 merger validation (explicit event window, chirp band & cal segment) */
 static int bench_ligo_detector(
     const char* data_dir,
     const char* filename,
+    double win_start_s,
+    double win_end_s,
+    double f_sig_lo_hz,
+    double f_sig_hi_hz,
+    double cal_start_s,
     double* out_merger_cos,
     double* out_comp_x
 ) {
-    if (data_dir == NULL || filename == NULL || out_merger_cos == NULL || out_comp_x == NULL) return -1;
+    if (data_dir == NULL || filename == NULL || out_merger_cos == NULL || out_comp_x == NULL ||
+        !(win_start_s >= 0.0 && win_end_s > win_start_s && win_end_s <= 32.0) ||
+        !(f_sig_lo_hz > 0.0 && f_sig_hi_hz > f_sig_lo_hz && f_sig_hi_hz <= 2048.0) ||
+        !(cal_start_s >= 0.0 && cal_start_s <= 24.0)) {
+        return -1;
+    }
     *out_merger_cos = 0.0;
     *out_comp_x     = 0.0;
     char pbuf[1024];
@@ -1296,8 +1702,14 @@ static int bench_ligo_detector(
         free(det_f64);
         return -1;
     }
+    size_t cal_sample_off = (size_t)(cal_start_s * 4096.0);
+    size_t cal_col_off = cal_sample_off / 256u;
+    if (cal_sample_off + 8u * 4096u > det_n || cal_col_off + 128u > 512u) {
+        free(det_f64);
+        return -1;
+    }
     double freqs[2049], psd[2049];
-    if (scar_dsp_welch_psd_f64(det_f64, 8u * 4096u, 4096.0, 4096u, freqs, psd) != 0) {
+    if (scar_dsp_welch_psd_f64(det_f64 + cal_sample_off, 8u * 4096u, 4096.0, 4096u, freqs, psd) != 0) {
         free(det_f64);
         return -1;
     }
@@ -1314,7 +1726,7 @@ static int bench_ligo_detector(
     cfg.max_scar_rank = 16u;
     cfg.max_point_spikes = 256u;
     size_t cap = scar_sci2d_max_encoded_bytes(256u, 512u, &cfg);
-    uint8_t* blob = (cap > 0u) ? (uint8_t*)malloc(cap) : NULL;
+    uint8_t* blob = (cap > 0u) ? (uint8_t*)scar_aligned_alloc64(cap) : NULL;
     ScarObliqueProjector proj;
     memset(&proj, 0, sizeof(proj));
     int rc = -1;
@@ -1329,11 +1741,11 @@ static int bench_ligo_detector(
         for (uint32_t d = 0u; d < 256u; ++d) {
             double tg = (double)d / 4096.0;
             for (uint32_t k = 0u; k < 8u; ++k) {
-                double fhz = 110.0 + (115.0 * (double)k) / 7.0;
+                double fhz = f_sig_lo_hz + ((f_sig_hi_hz - f_sig_lo_hz) * (double)k) / 7.0;
                 u_sig[(size_t)d * 16u + (2u * k + 0u)] = (float)cos(2.0 * 3.14159265358979323846 * fhz * tg);
                 u_sig[(size_t)d * 16u + (2u * k + 1u)] = (float)sin(2.0 * 3.14159265358979323846 * fhz * tg);
             }
-            memcpy(cal_det + (size_t)d * 128u, det_2d + (size_t)d * 512u, 128u * sizeof(float));
+            memcpy(cal_det + (size_t)d * 128u, det_2d + (size_t)d * 512u + cal_col_off, 128u * sizeof(float));
         }
         if (scar_oblique_projector_fit_2e_f32(cal_det, 256u, 128u, u_sig, 16u, 32u,
                                               SCAR_PROJ_MODE_OBLIQUE_SIGNAL_FREE, 1e-6f, 0.25f, &proj) == 0 &&
@@ -1346,13 +1758,26 @@ static int bench_ligo_detector(
                         rec1d[(size_t)t * 256u + d] = (double)rec2d[(size_t)d * 512u + t];
                     }
                 }
-                size_t i0 = (size_t)(15.25 * 4096.0);
-                size_t i1 = (size_t)(15.46 * 4096.0);
+                size_t i0 = (size_t)(win_start_s * 4096.0);
+                size_t i1 = (size_t)(win_end_s * 4096.0);
                 if (i1 <= det_n && i1 > i0 &&
                     scar_dsp_ligo_whiten_bandpass_f64(rec1d, det_n, psd, 4096u, 4096.0, 35.0, 350.0, w_rec) == 0) {
-                    *out_merger_cos = scar_cosine_similarity_f32_f64(w_gt + i0, w_rec + i0, i1 - i0);
-                    *out_comp_x     = (double)(256u * 512u * 4u) / (double)blen;
-                    rc = 0;
+                    int win_fin = 1;
+                    for (size_t wi = i0; wi < i1; ++wi) {
+                        if (!scar_isfinite_f32(w_gt[wi]) || !scar_isfinite_f32(w_rec[wi])) {
+                            win_fin = 0;
+                            break;
+                        }
+                    }
+                    if (win_fin) {
+                        double mcos = scar_cosine_similarity_f32_f64(w_gt + i0, w_rec + i0, i1 - i0);
+                        double mcx  = (double)(256u * 512u * 4u) / (double)blen;
+                        if (scar_isfinite_f64(mcos) && scar_isfinite_f64(mcx)) {
+                            *out_merger_cos = mcos;
+                            *out_comp_x     = mcx;
+                            rc = 0;
+                        }
+                    }
                 }
             }
         }
@@ -1434,6 +1859,7 @@ static int bench_sol7_ligo_l1_and_blind_osp(const char* data_dir, Sol7ExtRes* ou
 
     /* 7a-L1. LIGO Livingston L1 (10^-19 strain) Behrens-Scharf + VQ4 dual-detector validation */
     if (bench_ligo_detector(data_dir, "ligo_gw150914_l1_4khz_32s.txt.gz",
+                            15.25, 15.46, 110.0, 225.0, 0.0,
                             &out->ligo_l1_merger_cos, &out->ligo_l1_comp_x) != 0) {
         return -1;
     }
@@ -1568,54 +1994,11 @@ typedef struct {
 
 static int bench_sol8_dsp_and_controlled_labs(const char* data_dir, Sol8LabRes* out) {
     memset(out, 0, sizeof(*out));
-    char pbuf[1024];
 
-    /* 8a. Seismic P-Wave STA/LTA Trigger Preservation on IRIS Tohoku Mw 9.1 (BHZ 71,680 samples) */
-    {
-        ScarPhysicsTensorF32 seis = {0};
-        if (fmt_path(pbuf, sizeof(pbuf), data_dir, "iris_anmo_tohoku_2011_bh3.geocsv") != 0 ||
-            scar_io_load_geocsv_3axis_f32(pbuf, 71680u, 10000u, &seis) != 0 ||
-            seis.numel < 336u * 640u) {
-            scar_physics_tensor_free(&seis);
-            return -1;
-        }
-        const size_t n_bhz = 71680u;
-        ScarSci2DConfig cfg;
-        scar_sci2d_default_config(&cfg, SCAR_SCI2D_CODEC_D4_VQ4);
-        cfg.max_scar_rank = 16u;
-        cfg.max_point_spikes = 512u;
-        size_t cap = scar_sci2d_max_encoded_bytes(112u, 640u, &cfg);
-        uint8_t* blob = (cap > 0u) ? (uint8_t*)scar_aligned_alloc64(cap) : NULL;
-        float* rec = (float*)malloc(n_bhz * sizeof(float));
-        float* r_gt = (float*)malloc(n_bhz * sizeof(float));
-        float* r_rc = (float*)malloc(n_bhz * sizeof(float));
-        if (!rec || !r_gt || !r_rc || !blob) {
-            free(blob); free(rec); free(r_gt); free(r_rc); scar_physics_tensor_free(&seis);
-            return -1;
-        }
-        size_t blen = scar_sci2d_encode_to_buf(seis.data, 112u, 640u, &cfg, NULL, blob, cap);
-        if (blen == 0u ||
-            scar_sci2d_decode_from_buf(blob, blen, NULL, rec, n_bhz, NULL, NULL) != n_bhz ||
-            scar_dsp_stalta_f32(seis.data, n_bhz, 40u, 400u, r_gt) != 0 ||
-            scar_dsp_stalta_f32(rec, n_bhz, 40u, 400u, r_rc) != 0) {
-            free(blob); free(rec); free(r_gt); free(r_rc); scar_physics_tensor_free(&seis);
-            return -1;
-        }
-        size_t pk_gt = 0u, pk_rc = 0u;
-        for (size_t i = 400u; i < n_bhz; ++i) {
-            if (pk_gt == 0u && r_gt[i] > 6.0f) pk_gt = i;
-            if (pk_rc == 0u && r_rc[i] > 6.0f) pk_rc = i;
-            if (pk_gt != 0u && pk_rc != 0u) break;
-        }
-        if (pk_gt == 0u || pk_rc == 0u) {
-            free(blob); free(rec); free(r_gt); free(r_rc);
-            scar_physics_tensor_free(&seis);
-            return -1;
-        }
-        out->tohoku_stalta_peak_delta = (int)((int64_t)pk_rc - (int64_t)pk_gt);
-        out->tohoku_stalta_cos = scar_cosine_similarity_f32_f64(r_gt, r_rc, n_bhz);
-        free(blob); free(rec); free(r_gt); free(r_rc);
-        scar_physics_tensor_free(&seis);
+    /* 8a. Seismic P-Wave STA/LTA Trigger Preservation on IRIS Tohoku Mw 9.1 (20 Hz: 2s/20s = 40/400 samples) */
+    if (bench_seismic_stalta(data_dir, "iris_anmo_tohoku_2011_bh3.geocsv", 10000u, 40u, 400u,
+                             &out->tohoku_stalta_peak_delta, &out->tohoku_stalta_cos) != 0) {
+        return -1;
     }
 
     /* 8b. 2D Burgers Supersonic Shockwave PDE [256x256] (Zero-Gaussian) */
@@ -1648,9 +2031,19 @@ static int bench_sol8_dsp_and_controlled_labs(const char* data_dir, Sol8LabRes* 
                 out->burgers_vq4_x = (double)(numel * sizeof(float)) / (double)blen;
                 out->burgers_vq4_rmse = calc_rmse_f32(field, rec, numel);
                 out->burgers_vq4_top32 = calc_top32_peak_err_f32(field, rec, numel);
+                if (!scar_isfinite_f64(out->burgers_vq4_x) ||
+                    !scar_isfinite_f64(out->burgers_vq4_rmse) ||
+                    !scar_isfinite_f64(out->burgers_vq4_top32)) {
+                    free(blob); free(field); free(rec);
+                    return -1;
+                }
             } else {
                 out->burgers_e8_x = (double)(numel * sizeof(float)) / (double)blen;
                 out->burgers_e8_rmse = calc_rmse_f32(field, rec, numel);
+                if (!scar_isfinite_f64(out->burgers_e8_x) || !scar_isfinite_f64(out->burgers_e8_rmse)) {
+                    free(blob); free(field); free(rec);
+                    return -1;
+                }
             }
             free(blob);
         }
@@ -1716,7 +2109,138 @@ static int bench_sol8_dsp_and_controlled_labs(const char* data_dir, Sol8LabRes* 
 }
 
 /* ============================================================================
- * 4. Complete 10-Archive, 8-Solution Native Benchmark Execution (bench-all)
+ * 3c. Modern Era v3 (Current-Generation Flagship Archives, 2021-2026 — 9 Files)
+ *     Runs alongside Legacy/Outdated v2 Baseline (16 files kept intact).
+ * ============================================================================ */
+
+typedef struct {
+    int                   present;
+    ScarManifestAuditResult man_v3;
+    /* 1. JWST MIRI F1000W 2D [295x294] (MEF SCI, DATE-OBS 2026-04-29) */
+    uint64_t              jwst2d_shape[2];
+    Field2DAuditRes       jwst2d;
+    size_t                jwst2d_nan_total;
+    size_t                jwst2d_nan_kept_vq4;
+    double                jwst2d_nan_vq4_x;
+    double                jwst2d_nan_vq4_fin_rmse;
+    size_t                jwst2d_nan_kept_e8_0sp;
+    double                jwst2d_nan_e8_0sp_x;
+    /* 2. JWST MIRI MRS Ch4-SHORT 3D IFU Spectral Cube [544x35x33] (MEF SCI, commissioning 2022-04-13) */
+    uint64_t              jwst3d_shape[3];
+    double                jwst3d_comp_x;
+    double                jwst3d_rmse;
+    double                jwst3d_fin_rmse;
+    double                jwst3d_top32_peak;
+    double                jwst3d_strip_us;
+    /* 3. SRG/eROSITA eRASS1 DR1 O VII 0.534-0.616 keV Western Half-Sky [2100x2100] */
+    uint64_t              erosita_shape[2];
+    Field2DAuditRes       erosita;
+    size_t                erosita_nan_total;
+    size_t                erosita_nan_kept_e8_0sp;
+    double                erosita_nan_e8_0sp_x;
+    double                erosita_nan_e8_0sp_fin_rmse;
+    Sol3MetalRes          erosita_metal;
+    /* 4. NOAA OISST v2.1 1991-2020 Monthly Climatology [12x360x720] + lsmask */
+    uint64_t              noaa21_shape[3];
+    double                noaa21_comp_x;
+    double                noaa21_ocean_rmse;
+    double                noaa21_land_bleed;
+    double                noaa21_strip_us;
+    /* 5. EarthScope NGF 2024 Mw 7.5 Noto Peninsula (IU.MAJO BHZ/BH1/BH2, 40 Hz) */
+    Field2DAuditRes       noto;
+    int                   noto_stalta_trigger_delta;
+    double                noto_stalta_cos;
+    /* 6. LIGO GWOSC O4a GW230529_181500 (L1) + GWTC-3 GW200129_065458 (H1+L1) */
+    double                gw230529_l1_cos;
+    double                gw230529_l1_comp_x;
+    double                gw230529_szr6_f64_x;
+    double                gw230529_szr6_f64_rel_rmse;
+    double                gw200129_h1_cos;
+    double                gw200129_h1_comp_x;
+    double                gw200129_l1_cos;
+    double                gw200129_l1_comp_x;
+} ModernV3AuditRes;
+
+static int bench_modern_v3_suite(const char* data_dir, ModernV3AuditRes* out) {
+    memset(out, 0, sizeof(*out));
+    char pbuf[1024];
+    if (fmt_path(pbuf, sizeof(pbuf), data_dir, "manifest_modern_v3_sha256.json") != 0) return -1;
+    /* Law 10 fail-closed: treat v3 manifest as absent ONLY on genuine lstat ENOENT */
+    if (scar_file_is_absent_enoent(pbuf)) {
+        return 0;
+    }
+    if (scar_physics_verify_manifest_sha256(data_dir, pbuf, &out->man_v3) != 0) {
+        fprintf(stderr, "[FAIL] Modern Era v3 SHA-256 manifest verification failed (%u/%u matched)\n",
+                out->man_v3.files_verified, out->man_v3.files_expected);
+        return -1;
+    }
+    out->present = 1;
+
+    /* V3-1. NASA/ESA/CSA JWST MIRI F1000W 2D [295x294] (MEF SCI, 2026-04-29) */
+    if (bench_audit_2d_fits(data_dir, "jwst_miri_f1000w_i2d.fits", "jwst2d",
+                            16u, 512u, 8u, 256u, 5.0, out->jwst2d_shape, &out->jwst2d) != 0 ||
+        bench_raw_nan_fits_2pass(data_dir, "jwst_miri_f1000w_i2d.fits",
+                                 &out->jwst2d_nan_total, &out->jwst2d_nan_kept_vq4,
+                                 &out->jwst2d_nan_vq4_x, &out->jwst2d_nan_vq4_fin_rmse,
+                                 &out->jwst2d_nan_kept_e8_0sp, &out->jwst2d_nan_e8_0sp_x) != 0) {
+        return -1;
+    }
+
+    /* V3-2. NASA/ESA/CSA JWST MIRI MRS Ch4-SHORT 3D IFU Spectral Cube [544x35x33] (MEF SCI) */
+    if (bench_nd_cube_fits(data_dir, "jwst_miri_mrs_ch4_s3d.fits", 18u, 2048u,
+                           out->jwst3d_shape, &out->jwst3d_comp_x, &out->jwst3d_rmse,
+                           &out->jwst3d_fin_rmse, &out->jwst3d_top32_peak, &out->jwst3d_strip_us) != 0) {
+        return -1;
+    }
+
+    /* V3-3. MPE SRG/eROSITA eRASS1 DR1 O VII 0.534-0.616 keV Western Half-Sky X-Ray [2100x2100] */
+    if (bench_audit_2d_fits(data_dir, "erosita_dr1_ovii_tm8_ratesmap.fits", "erosita",
+                            16u, 512u, 12u, 256u, 0.0, out->erosita_shape, &out->erosita) != 0 ||
+        bench_raw_nan_fits_audit(data_dir, "erosita_dr1_ovii_tm8_ratesmap.fits", SCAR_SCI2D_CODEC_GOSSET_E8, 8u, 0u,
+                                 &out->erosita_nan_total, &out->erosita_nan_kept_e8_0sp,
+                                 &out->erosita_nan_e8_0sp_x, &out->erosita_nan_e8_0sp_fin_rmse) != 0 ||
+        bench_metal_gather_fits(data_dir, "erosita_dr1_ovii_tm8_ratesmap.fits", "erosita", &out->erosita_metal) != 0) {
+        return -1;
+    }
+
+    /* V3-4. NOAA/NCEI OISST v2.1 1991-2020 Monthly Climatology [12x360x720] + matched lsmask */
+    if (bench_noaa_oisst_3d(data_dir, "noaa_oisst_v21_ltm_1991_2020.nc",
+                            "noaa_oisst_v21_lsmask.nc", "lsmask",
+                            6u, 512u,
+                            out->noaa21_shape, &out->noaa21_comp_x,
+                            &out->noaa21_ocean_rmse, &out->noaa21_land_bleed,
+                            &out->noaa21_strip_us) != 0) {
+        return -1;
+    }
+
+    /* V3-5. EarthScope NGF 2024-01-01 Mw 7.5 Noto Peninsula Seismogram (IU.MAJO, 40 Hz: 2s/20s = 80/800 samples) */
+    if (bench_audit_geocsv_3axis(data_dir, "earthscope_majo_noto_2024_bh3.geocsv", "noto2024",
+                                 2000u, 100000.0, &out->noto) != 0 ||
+        bench_seismic_stalta(data_dir, "earthscope_majo_noto_2024_bh3.geocsv", 2000u, 80u, 800u,
+                             &out->noto_stalta_trigger_delta, &out->noto_stalta_cos) != 0) {
+        return -1;
+    }
+
+    /* V3-6. LIGO GWOSC O4a GW230529_181500 (NS-BH: 160-350 Hz chirp, post-merger [20..28s] cal) + GWTC-3 GW200129 (BBH) */
+    if (bench_ligo_detector(data_dir, "ligo_gw230529_o4a_l1_4khz_32s.txt.gz",
+                            15.45, 15.75, 160.0, 350.0, 20.0,
+                            &out->gw230529_l1_cos, &out->gw230529_l1_comp_x) != 0 ||
+        bench_szr6_f64_ligo_file(data_dir, "ligo_gw230529_o4a_l1_4khz_32s.txt.gz",
+                                 &out->gw230529_szr6_f64_x, &out->gw230529_szr6_f64_rel_rmse) != 0 ||
+        bench_ligo_detector(data_dir, "ligo_gw200129_gwtc3_h1_4khz_32s.txt.gz",
+                            15.20, 15.45, 110.0, 225.0, 0.0,
+                            &out->gw200129_h1_cos, &out->gw200129_h1_comp_x) != 0 ||
+        bench_ligo_detector(data_dir, "ligo_gw200129_gwtc3_l1_4khz_32s.txt.gz",
+                            15.20, 15.45, 110.0, 225.0, 0.0,
+                            &out->gw200129_l1_cos, &out->gw200129_l1_comp_x) != 0) {
+        return -1;
+    }
+
+    return 0;
+}
+
+/* ============================================================================
+ * 4. Complete Legacy/Outdated v2 (16 Files) + Modern Era v3 (9 Files) Benchmark
  * ============================================================================ */
 
 static int run_bench_all(const char* data_dir, const char* out_txt_path, const char* out_stel_path) {
@@ -1724,10 +2248,12 @@ static int run_bench_all(const char* data_dir, const char* out_txt_path, const c
     char pbuf[1024];
 
     printf("================================================================================\n");
-    printf("SOVEREIGN NATIVE C11/SIMD/METAL PHYSICS LAB BENCHMARK (8 Solutions · 16 Files)\n");
+    printf("SOVEREIGN NATIVE C11/SIMD/METAL PHYSICS LAB BENCHMARK\n");
+    printf("  Section A: LEGACY / OUTDATED BASELINE (v2 — 16 files, preserved for continuity)\n");
+    printf("  Section B: MODERN ERA (v3 — Current-Generation Flagship Archives, 2021-2026, 9 files)\n");
     printf("================================================================================\n");
 
-    /* [0/8] SHA-256 Verification of All 16 Public Scientific Files */
+    /* [0/9] SHA-256 Verification of Legacy/Outdated v2 Baseline (16 Public Scientific Files) */
     if (fmt_path(pbuf, sizeof(pbuf), data_dir, "manifest_expanded_v2_sha256.json") != 0) {
         fprintf(stderr, "[FAIL] manifest path overflow\n");
         return 1;
@@ -1738,11 +2264,11 @@ static int run_bench_all(const char* data_dir, const char* out_txt_path, const c
                 man.files_verified, man.files_expected);
         return 1;
     }
-    printf("[0/8] Verified %u/%u public scientific files (%.2f MB, 100%% SHA-256 OK)\n",
+    printf("[0/9] Legacy/Outdated v2 Baseline: Verified %u/%u public files (%.2f MB, 100%% SHA-256 OK)\n",
            man.files_verified, man.files_expected, (double)man.total_verified_bytes / 1e6);
 
-    /* [1/8] Solution 1: .scar v6 1D & SC2DSCAR v3 Core Bilateral Ruiz (0-malloc arena) */
-    printf("\n[1/8] Solution 1 — .scar v6 1D & SC2DSCAR v3 Core Bilateral Ruiz...\n");
+    /* [1/9] Solution 1: .scar v6 1D & SC2DSCAR v3 Core Bilateral Ruiz (0-malloc arena) */
+    printf("\n[1/9] Solution 1 — .scar v6 1D & SC2DSCAR v3 Core Bilateral Ruiz (Legacy/Outdated v2)...\n");
     Sol1CoreRes s1_res;
     if (bench_sol1_core_v6_v3(data_dir, &s1_res) != 0) {
         fprintf(stderr, "[FAIL] Solution 1 (.scar v6 1D / SC2DSCAR v3)\n");
@@ -1755,108 +2281,67 @@ static int run_bench_all(const char* data_dir, const char* out_txt_path, const c
     printf("  1c. SC2DSCAR v3 Bilateral Ruiz (NASA Spitzer [513x1025]): %.2fx (RMSE=%.4f)\n",
            s1_res.v3_spitzer_x, s1_res.v3_spitzer_rmse);
 
-    /* [2/8] Solution 2 & [3/8] Solution 3: SC2DSCAR v2 2D Fields + ADAPTIVE_D4 + POPCNT_NANMASK + Gather O(1) */
-    printf("\n[2/8] Solution 2 — SC2DSCAR v2 2D Biorthogonal Fields (VQ4, ADAPTIVE_D4, E8, L_inf, POPCNT_NANMASK)...\n");
+    /* [2/9] Solution 2 & [3/9] Solution 3: SC2DSCAR v2 2D Fields + ADAPTIVE_D4 + POPCNT_NANMASK + Gather O(1) */
+    printf("\n[2/9] Solution 2 — SC2DSCAR v2 2D Biorthogonal Fields (Legacy/Outdated v2)...\n");
 
     /* 1. NASA Spitzer IRAC */
     Field2DAuditRes r_spitzer;
     {
-        ScarPhysicsTensorF32 spitzer = {0};
-        if (fmt_path(pbuf, sizeof(pbuf), data_dir, "spitzer_irac.fits") != 0 ||
-            scar_io_load_fits_f32(pbuf, 1, &spitzer) != 0 ||
-            spitzer.ndim != 2u || spitzer.shape[0] == 0u || spitzer.shape[1] == 0u ||
-            spitzer.shape[0] > UINT32_MAX || spitzer.shape[1] > UINT32_MAX) {
-            fprintf(stderr, "[FAIL] Spitzer load\n");
-            scar_physics_tensor_free(&spitzer);
-            return 1;
-        }
-        if (audit_2d_field("spitzer", spitzer.data, (uint32_t)spitzer.shape[0], (uint32_t)spitzer.shape[1],
-                           16u, 512u, 8u, 256u, 12.0, &r_spitzer) != 0) {
+        uint64_t sh[2] = {0ULL, 0ULL};
+        if (bench_audit_2d_fits(data_dir, "spitzer_irac.fits", "spitzer",
+                                16u, 512u, 8u, 256u, 12.0, sh, &r_spitzer) != 0) {
             fprintf(stderr, "[FAIL] Spitzer audit\n");
-            scar_physics_tensor_free(&spitzer);
             return 1;
         }
         printf("  1. NASA Spitzer [%llu x %llu]: VQ4 %.2fx (RMSE=%.4f, %.3f us O(1)) | E8 %.2fx (RMSE=%.4f, %.3f us O(1)) | L_inf max=%.4f <= 12.0 (%.2fx%s)\n",
-               (unsigned long long)spitzer.shape[0], (unsigned long long)spitzer.shape[1],
+               (unsigned long long)sh[0], (unsigned long long)sh[1],
                r_spitzer.vq4_comp_x, r_spitzer.vq4_rmse, r_spitzer.vq4_mmap_o1_us,
                r_spitzer.e8_comp_x, r_spitzer.e8_rmse, r_spitzer.e8_mmap_o1_us,
                r_spitzer.linf_max_err, r_spitzer.linf_comp_x,
                r_spitzer.linf_raw_bypass ? ", RAW_BYPASS" : "");
-        scar_physics_tensor_free(&spitzer);
     }
 
     /* 2. CSO Bolocam Sgr A* */
     Field2DAuditRes r_bolocam;
     {
-        ScarPhysicsTensorF32 bolocam = {0};
-        if (fmt_path(pbuf, sizeof(pbuf), data_dir, "gc_bolocam_gps.fits") != 0 ||
-            scar_io_load_fits_f32(pbuf, 1, &bolocam) != 0 ||
-            bolocam.ndim != 2u || bolocam.shape[0] == 0u || bolocam.shape[1] == 0u ||
-            bolocam.shape[0] > UINT32_MAX || bolocam.shape[1] > UINT32_MAX) {
-            fprintf(stderr, "[FAIL] Bolocam load\n");
-            scar_physics_tensor_free(&bolocam);
-            return 1;
-        }
-        if (audit_2d_field("bolocam", bolocam.data, (uint32_t)bolocam.shape[0], (uint32_t)bolocam.shape[1],
-                           16u, 512u, 8u, 256u, 0.0, &r_bolocam) != 0) {
+        uint64_t sh[2] = {0ULL, 0ULL};
+        if (bench_audit_2d_fits(data_dir, "gc_bolocam_gps.fits", "bolocam",
+                                16u, 512u, 8u, 256u, 0.0, sh, &r_bolocam) != 0) {
             fprintf(stderr, "[FAIL] Bolocam audit\n");
-            scar_physics_tensor_free(&bolocam);
             return 1;
         }
         printf("  2. CSO Bolocam [%llu x %llu]: VQ4 %.2fx (RMSE=%.5f, peak=%.5f) | E8 %.2fx (RMSE=%.5f, zero_bleed=%.6f)\n",
-               (unsigned long long)bolocam.shape[0], (unsigned long long)bolocam.shape[1],
+               (unsigned long long)sh[0], (unsigned long long)sh[1],
                r_bolocam.vq4_comp_x, r_bolocam.vq4_rmse, r_bolocam.vq4_top32_peak,
                r_bolocam.e8_comp_x, r_bolocam.e8_rmse, r_bolocam.zero_pixel_max_bleed);
-        scar_physics_tensor_free(&bolocam);
     }
 
     /* 3. ROSAT All-Sky X-Ray */
     Field2DAuditRes r_rosat;
     {
-        ScarPhysicsTensorF32 rosat = {0};
-        if (fmt_path(pbuf, sizeof(pbuf), data_dir, "rosat_allsky_xray.fits") != 0 ||
-            scar_io_load_fits_f32(pbuf, 1, &rosat) != 0 ||
-            rosat.ndim != 2u || rosat.shape[0] == 0u || rosat.shape[1] == 0u ||
-            rosat.shape[0] > UINT32_MAX || rosat.shape[1] > UINT32_MAX) {
-            fprintf(stderr, "[FAIL] ROSAT load\n");
-            scar_physics_tensor_free(&rosat);
-            return 1;
-        }
-        if (audit_2d_field("rosat", rosat.data, (uint32_t)rosat.shape[0], (uint32_t)rosat.shape[1],
-                           16u, 256u, 12u, 256u, 0.0, &r_rosat) != 0) {
+        uint64_t sh[2] = {0ULL, 0ULL};
+        if (bench_audit_2d_fits(data_dir, "rosat_allsky_xray.fits", "rosat",
+                                16u, 256u, 12u, 256u, 0.0, sh, &r_rosat) != 0) {
             fprintf(stderr, "[FAIL] ROSAT audit\n");
-            scar_physics_tensor_free(&rosat);
             return 1;
         }
         printf("  3. ROSAT X-Ray [%llu x %llu]: VQ4 %.2fx (RMSE=%.4f, peak=%.4f) | E8 %.2fx (RMSE=%.4f, peak=%.4f, zero_bleed=%.6f)\n",
-               (unsigned long long)rosat.shape[0], (unsigned long long)rosat.shape[1],
+               (unsigned long long)sh[0], (unsigned long long)sh[1],
                r_rosat.vq4_comp_x, r_rosat.vq4_rmse, r_rosat.vq4_top32_peak,
                r_rosat.e8_comp_x, r_rosat.e8_rmse, r_rosat.e8_top32_peak, r_rosat.zero_pixel_max_bleed);
-        scar_physics_tensor_free(&rosat);
     }
 
     /* 4. IRIS Tohoku 3-Axis Seismogram [336 x 640] (3 * 71680 = 215040) */
     Field2DAuditRes r_tohoku;
-    {
-        ScarPhysicsTensorF32 seis = {0};
-        if (fmt_path(pbuf, sizeof(pbuf), data_dir, "iris_anmo_tohoku_2011_bh3.geocsv") != 0 ||
-            scar_io_load_geocsv_3axis_f32(pbuf, 71680u, 10000u, &seis) != 0 ||
-            seis.numel < 336u * 640u) {
-            fprintf(stderr, "[FAIL] Tohoku load\n");
-            scar_physics_tensor_free(&seis);
-            return 1;
-        }
-        if (audit_2d_field("tohoku", seis.data, 336u, 640u, 16u, 512u, 12u, 256u, 5000.0, &r_tohoku) != 0) {
-            fprintf(stderr, "[FAIL] Tohoku audit\n");
-            scar_physics_tensor_free(&seis);
-            return 1;
-        }
-        printf("  6. IRIS Tohoku Mw 9.1 [336 x 640]: VQ4 %.2fx (RMSE=%.1f) | E8 %.2fx (RMSE=%.1f) | L_inf max=%.2f <= 5000 (%.2fx%s)\n",
-               r_tohoku.vq4_comp_x, r_tohoku.vq4_rmse, r_tohoku.e8_comp_x, r_tohoku.e8_rmse,
-               r_tohoku.linf_max_err, r_tohoku.linf_comp_x,
-               r_tohoku.linf_raw_bypass ? ", RAW_BYPASS" : "");
-        scar_physics_tensor_free(&seis);
+    if (bench_audit_geocsv_3axis(data_dir, "iris_anmo_tohoku_2011_bh3.geocsv", "tohoku",
+                                 10000u, 5000.0, &r_tohoku) != 0) {
+        fprintf(stderr, "[FAIL] Tohoku audit\n");
+        return 1;
     }
+    printf("  6. IRIS Tohoku Mw 9.1 [336 x 640]: VQ4 %.2fx (RMSE=%.1f) | E8 %.2fx (RMSE=%.1f) | L_inf max=%.2f <= 5000 (%.2fx%s)\n",
+           r_tohoku.vq4_comp_x, r_tohoku.vq4_rmse, r_tohoku.e8_comp_x, r_tohoku.e8_rmse,
+           r_tohoku.linf_max_err, r_tohoku.linf_comp_x,
+           r_tohoku.linf_raw_bypass ? ", RAW_BYPASS" : "");
 
     /* 5. MIT-BIH 119 Holter ECG [2030 x 640] (rows 0..1014 pure MLII, rows 1015..2029 pure V1) */
     Field2DAuditRes r_ecg;
@@ -1910,188 +2395,54 @@ static int run_bench_all(const char* data_dir, const char* out_txt_path, const c
            s2_ext.bolocam_nan_vq4_x, s2_ext.bolocam_nan_vq4_fin_rmse,
            s2_ext.bolocam_nan_e8_0sp_x, s2_ext.spitzer_nan_kept_e8, s2_ext.spitzer_nan_total);
 
-    /* [3/8] Solution 3: ScarBlockViewV6 Zero-Copy mmap Gather O(1) (CPU C11 + Optional Apple Metal Zero-Copy) */
-    printf("\n[3/8] Solution 3 — ScarBlockViewV6 Zero-Copy mmap Gather O(1) (CPU C11 & Apple Metal Zero-Copy)...\n");
+    /* [3/9] Solution 3: ScarBlockViewV6 Zero-Copy mmap Gather O(1) (CPU C11 + Optional Apple Metal Zero-Copy) */
+    printf("\n[3/9] Solution 3 — ScarBlockViewV6 Zero-Copy mmap Gather O(1) (Legacy v2 Spitzer)...\n");
     Sol3MetalRes s3_mtl;
-    if (bench_sol3_metal_gather(data_dir, &s3_mtl) != 0) {
+    if (bench_metal_gather_fits(data_dir, "spitzer_irac.fits", "spitzer", &s3_mtl) != 0) {
         fprintf(stderr, "[FAIL] Solution 3 (Metal Zero-Copy gather)\n");
         return 1;
     }
     if (s3_mtl.metal_available) {
-        printf("  3a. Spitzer O(1) mmap Gather: CPU C11 E8=%.3f us/blk, VQ4=%.3f us/blk | Apple Metal Zero-Copy (4096 blk batch): E8=%.3f us/blk (%.1f MB/s), VQ4=%.3f us/blk (%.1f MB/s)\n",
+        printf("  3a. Spitzer [Legacy/Outdated v2] O(1) mmap Gather: CPU C11 E8=%.3f us/blk, VQ4=%.3f us/blk | Apple Metal Zero-Copy (4096 blk batch): E8=%.3f us/blk (%.1f MB/s), VQ4=%.3f us/blk (%.1f MB/s)\n",
                r_spitzer.e8_mmap_o1_us, r_spitzer.vq4_mmap_o1_us,
                s3_mtl.metal_e8_us_per_blk, s3_mtl.metal_e8_mbs,
                s3_mtl.metal_vq4_us_per_blk, s3_mtl.metal_vq4_mbs);
     } else {
-        printf("  3a. Spitzer O(1) mmap Gather: CPU C11 E8=%.3f us/blk, VQ4=%.3f us/blk (Metal GPU unavailable on host)\n",
+        printf("  3a. Spitzer [Legacy/Outdated v2] O(1) mmap Gather: CPU C11 E8=%.3f us/blk, VQ4=%.3f us/blk (Metal GPU unavailable on host)\n",
                r_spitzer.e8_mmap_o1_us, r_spitzer.vq4_mmap_o1_us);
     }
 
-    /* [4/8] Solution 4: SCARNDv1 3D/N-D Spectral-Tucker & O(k_spec) Voxel Strip Read */
-    printf("\n[4/8] Solution 4 — SCARNDv1 3D/N-D Spectral-Tucker & O(k_spec) Voxel Strip Read...\n");
+    /* [4/9] Solution 4: SCARNDv1 3D/N-D Spectral-Tucker & O(k_spec) Voxel Strip Read (Legacy v2) */
+    printf("\n[4/9] Solution 4 — SCARNDv1 3D/N-D Spectral-Tucker & O(k_spec) Voxel Strip Read (Legacy/Outdated v2)...\n");
     double fc_rmse = 0.0, fc_peak = 0.0, fc_comp = 0.0, fc_strip_us = 0.0;
     {
-        ScarPhysicsTensorF32 fcrao = {0};
-        if (fmt_path(pbuf, sizeof(pbuf), data_dir, "l1448_13co.fits") != 0 ||
-            scar_io_load_fits_f32(pbuf, 1, &fcrao) != 0 ||
-            fcrao.ndim != 3u || fcrao.numel == 0u) {
-            fprintf(stderr, "[FAIL] FCRAO load\n");
-            scar_physics_tensor_free(&fcrao);
+        uint64_t fc_sh[3] = {0ULL, 0ULL, 0ULL};
+        if (bench_nd_cube_fits(data_dir, "l1448_13co.fits", 18u, 2048u,
+                               fc_sh, &fc_comp, &fc_rmse, NULL, &fc_peak, &fc_strip_us) != 0) {
+            fprintf(stderr, "[FAIL] FCRAO SCARNDv1 audit\n");
             return 1;
         }
-        ScarNDConfig fc_cfg;
-        scar_nd_default_config(&fc_cfg, 18u, SCAR_SCI2D_CODEC_D4_VQ4);
-        fc_cfg.max_3d_spikes = 2048u;
-        size_t fc_cap = scar_nd_max_encoded_bytes(fcrao.shape, fcrao.ndim, &fc_cfg);
-        uint8_t* fc_blob = (fc_cap > 0u) ? (uint8_t*)malloc(fc_cap) : NULL;
-        float* fc_rec = (float*)malloc(fcrao.numel * sizeof(float));
-        if (!fc_blob || !fc_rec) {
-            fprintf(stderr, "[FAIL] FCRAO alloc\n");
-            free(fc_blob); free(fc_rec); scar_physics_tensor_free(&fcrao);
-            return 1;
-        }
-        size_t fc_len = scar_nd_encode_to_buf(fcrao.data, fcrao.shape, fcrao.ndim, &fc_cfg, NULL, fc_blob, fc_cap);
-        ScarNDMmapView fc_mv;
-        if (fc_len == 0u ||
-            scar_nd_bind_view(fc_blob, fc_len, 1, &fc_mv) != 0 ||
-            fc_mv.d0 == 0u || fc_mv.d1 == 0u || fc_mv.d2_flat == 0u ||
-            scar_nd_decode_from_buf(fc_blob, fc_len, NULL, fc_rec, fcrao.numel, NULL, NULL) != fcrao.numel) {
-            fprintf(stderr, "[FAIL] FCRAO SCARNDv1 encode/decode\n");
-            free(fc_blob); free(fc_rec); scar_physics_tensor_free(&fcrao);
-            return 1;
-        }
-        float* fc_strip = (float*)malloc((size_t)fc_mv.d0 * sizeof(float));
-        if (!fc_strip) {
-            fprintf(stderr, "[FAIL] FCRAO strip alloc\n");
-            free(fc_blob); free(fc_rec); scar_physics_tensor_free(&fcrao);
-            return 1;
-        }
-        for (int w = 0; w < 16; ++w) {
-            if (scar_nd_decode_voxel_strip_o1(&fc_mv, fc_mv.d1 / 2u, fc_mv.d2_flat / 2u, fc_strip) != 0) {
-                fprintf(stderr, "[FAIL] FCRAO voxel strip warmup\n");
-                free(fc_strip); free(fc_blob); free(fc_rec); scar_physics_tensor_free(&fcrao);
-                return 1;
-            }
-        }
-        const int fc_iters = 500;
-        double tf0 = scar_monotonic_seconds();
-        for (int it = 0; it < fc_iters; ++it) {
-            if (scar_nd_decode_voxel_strip_o1(&fc_mv, (uint32_t)((size_t)it % fc_mv.d1), (uint32_t)(((size_t)it * 7u) % fc_mv.d2_flat), fc_strip) != 0) {
-                fprintf(stderr, "[FAIL] FCRAO voxel strip read\n");
-                free(fc_strip); free(fc_blob); free(fc_rec); scar_physics_tensor_free(&fcrao);
-                return 1;
-            }
-        }
-        fc_strip_us = ((scar_monotonic_seconds() - tf0) / (double)fc_iters) * 1e6;
-        free(fc_strip);
-        fc_rmse = calc_rmse_f32(fcrao.data, fc_rec, fcrao.numel);
-        fc_peak = calc_top32_peak_err_f32(fcrao.data, fc_rec, fcrao.numel);
-        fc_comp = (double)(fcrao.numel * 4u) / (double)fc_len;
-        printf("  4. FCRAO 3D Cube [%llu x %llu x %llu]: SCARNDv1 %.2fx (RMSE=%.5f K, top32_peak=%.4f K, O(k_spec) strip=%.3f us)\n",
-               (unsigned long long)fcrao.shape[0], (unsigned long long)fcrao.shape[1], (unsigned long long)fcrao.shape[2],
+        printf("  4. FCRAO 3D Cube [Legacy/Outdated v2] [%llu x %llu x %llu]: SCARNDv1 %.2fx (RMSE=%.5f K, top32_peak=%.4f K, O(k_spec) strip=%.3f us)\n",
+               (unsigned long long)fc_sh[0], (unsigned long long)fc_sh[1], (unsigned long long)fc_sh[2],
                fc_comp, fc_rmse, fc_peak, fc_strip_us);
-        free(fc_blob); free(fc_rec); scar_physics_tensor_free(&fcrao);
     }
 
-    /* 5. NOAA OISST v2 3D Ocean SST [12, 180, 360] + Landmask (NetCDF-3 Classic) + O(k_spec) voxel strip */
+    /* 5. NOAA OISST v2 3D Ocean SST [12, 180, 360] + Landmask (Legacy/Outdated v2) */
     double noaa_ocean_rmse = 0.0, noaa_comp = 0.0, land_bleed = 0.0, noaa_strip_us = 0.0;
     {
-        ScarPhysicsTensorF32 noaa_sst, noaa_msk;
-        memset(&noaa_sst, 0, sizeof(noaa_sst));
-        memset(&noaa_msk, 0, sizeof(noaa_msk));
-        if (fmt_path(pbuf, sizeof(pbuf), data_dir, "noaa_oisst_v2_ltm.nc") != 0 ||
-            scar_io_load_netcdf3_var_f32(pbuf, "sst", 1, &noaa_sst) != 0 ||
-            noaa_sst.ndim != 3u || noaa_sst.shape[0] == 0u || noaa_sst.shape[1] == 0u || noaa_sst.shape[2] == 0u) {
-            fprintf(stderr, "[FAIL] NOAA SST load\n");
-            scar_physics_tensor_free(&noaa_sst);
+        uint64_t noaa_sh[3] = {0ULL, 0ULL, 0ULL};
+        if (bench_noaa_oisst_3d(data_dir, "noaa_oisst_v2_ltm.nc", "noaa_oisst_v2_lsmask.nc", "mask",
+                                6u, 256u, noaa_sh, &noaa_comp, &noaa_ocean_rmse, &land_bleed, &noaa_strip_us) != 0) {
+            fprintf(stderr, "[FAIL] NOAA OISST v2 SCARNDv1 audit\n");
             return 1;
         }
-        if (fmt_path(pbuf, sizeof(pbuf), data_dir, "noaa_oisst_v2_lsmask.nc") != 0 ||
-            scar_io_load_netcdf3_var_f32(pbuf, "mask", 1, &noaa_msk) != 0) {
-            fprintf(stderr, "[FAIL] NOAA lsmask load\n");
-            scar_physics_tensor_free(&noaa_sst);
-            scar_physics_tensor_free(&noaa_msk);
-            return 1;
-        }
-        size_t m_sp = (size_t)noaa_sst.shape[1] * (size_t)noaa_sst.shape[2];
-        if (noaa_msk.numel < m_sp || noaa_sst.numel < (size_t)noaa_sst.shape[0] * m_sp) {
-            fprintf(stderr, "[FAIL] NOAA shape mismatch\n");
-            scar_physics_tensor_free(&noaa_sst);
-            scar_physics_tensor_free(&noaa_msk);
-            return 1;
-        }
-        for (size_t t = 0u; t < (size_t)noaa_sst.shape[0]; ++t) {
-            for (size_t m = 0u; m < m_sp; ++m) {
-                if (!(noaa_msk.data[m] > 0.5f)) noaa_sst.data[t * m_sp + m] = 0.0f;
-            }
-        }
-        ScarNDConfig noaa_cfg;
-        scar_nd_default_config(&noaa_cfg, 6u, SCAR_SCI2D_CODEC_D4_VQ4);
-        noaa_cfg.max_3d_spikes = 256u;
-        size_t noaa_cap = scar_nd_max_encoded_bytes(noaa_sst.shape, noaa_sst.ndim, &noaa_cfg);
-        uint8_t* noaa_blob = (noaa_cap > 0u) ? (uint8_t*)malloc(noaa_cap) : NULL;
-        float* noaa_rec = (float*)malloc(noaa_sst.numel * sizeof(float));
-        if (!noaa_blob || !noaa_rec) {
-            fprintf(stderr, "[FAIL] NOAA alloc\n");
-            free(noaa_blob); free(noaa_rec);
-            scar_physics_tensor_free(&noaa_sst); scar_physics_tensor_free(&noaa_msk);
-            return 1;
-        }
-        size_t noaa_len = scar_nd_encode_to_buf(noaa_sst.data, noaa_sst.shape, noaa_sst.ndim, &noaa_cfg, NULL, noaa_blob, noaa_cap);
-        ScarNDMmapView noaa_mv;
-        if (noaa_len == 0u ||
-            scar_nd_bind_view(noaa_blob, noaa_len, 1, &noaa_mv) != 0 ||
-            noaa_mv.d0 == 0u || noaa_mv.d1 == 0u || noaa_mv.d2_flat == 0u ||
-            scar_nd_decode_from_buf(noaa_blob, noaa_len, NULL, noaa_rec, noaa_sst.numel, NULL, NULL) != noaa_sst.numel) {
-            fprintf(stderr, "[FAIL] NOAA SCARNDv1 encode/decode\n");
-            free(noaa_blob); free(noaa_rec);
-            scar_physics_tensor_free(&noaa_sst); scar_physics_tensor_free(&noaa_msk);
-            return 1;
-        }
-        float* noaa_strip = (float*)malloc((size_t)noaa_mv.d0 * sizeof(float));
-        if (!noaa_strip) {
-            fprintf(stderr, "[FAIL] NOAA strip alloc\n");
-            free(noaa_blob); free(noaa_rec);
-            scar_physics_tensor_free(&noaa_sst); scar_physics_tensor_free(&noaa_msk);
-            return 1;
-        }
-        const int noaa_iters = 500;
-        double tn0 = scar_monotonic_seconds();
-        for (int it = 0; it < noaa_iters; ++it) {
-            if (scar_nd_decode_voxel_strip_o1(&noaa_mv, (uint32_t)((size_t)it % noaa_mv.d1), (uint32_t)(((size_t)it * 13u) % noaa_mv.d2_flat), noaa_strip) != 0) {
-                fprintf(stderr, "[FAIL] NOAA voxel strip read\n");
-                free(noaa_strip); free(noaa_blob); free(noaa_rec);
-                scar_physics_tensor_free(&noaa_sst); scar_physics_tensor_free(&noaa_msk);
-                return 1;
-            }
-        }
-        noaa_strip_us = ((scar_monotonic_seconds() - tn0) / (double)noaa_iters) * 1e6;
-        free(noaa_strip);
-        double ocean_se = 0.0;
-        size_t ocean_n = 0u;
-        for (size_t t = 0u; t < (size_t)noaa_sst.shape[0]; ++t) {
-            for (size_t m = 0u; m < m_sp; ++m) {
-                if (noaa_msk.data[m] > 0.5f) {
-                    double d = (double)noaa_sst.data[t * m_sp + m] - (double)noaa_rec[t * m_sp + m];
-                    ocean_se += d * d;
-                    ++ocean_n;
-                } else {
-                    double lb = fabs((double)noaa_rec[t * m_sp + m]);
-                    if (lb > land_bleed) land_bleed = lb;
-                }
-            }
-        }
-        noaa_ocean_rmse = sqrt(ocean_se / (double)(ocean_n > 0u ? ocean_n : 1u));
-        noaa_comp = (double)(noaa_sst.numel * 4u) / (double)noaa_len;
-        printf("  5. NOAA OISST 3D [%llu x %llu x %llu]: SCARNDv1 %.2fx (Ocean RMSE=%.4f C, Land/Antarctica bleed=%.6f C, strip=%.3f us)\n",
-               (unsigned long long)noaa_sst.shape[0], (unsigned long long)noaa_sst.shape[1], (unsigned long long)noaa_sst.shape[2],
+        printf("  5. NOAA OISST v2 3D [Legacy/Outdated v2] [%llu x %llu x %llu]: SCARNDv1 %.2fx (Ocean RMSE=%.4f C, Land/Antarctica bleed=%.6f C, strip=%.3f us)\n",
+               (unsigned long long)noaa_sh[0], (unsigned long long)noaa_sh[1], (unsigned long long)noaa_sh[2],
                noaa_comp, noaa_ocean_rmse, land_bleed, noaa_strip_us);
-        free(noaa_blob); free(noaa_rec);
-        scar_physics_tensor_free(&noaa_sst); scar_physics_tensor_free(&noaa_msk);
     }
 
-    /* [5/8] Solution 5: SZR6 v2 14-Dtype Strided Zarr v3 (F64 LIGO, C64 FFT, I64 BE, Strided In-Place) */
-    printf("\n[5/8] Solution 5 — SZR6 v2 14-Dtype Strided Zarr v3 (F64, C64, I64 BE & ScarStrideView In-Place)...\n");
+    /* [5/9] Solution 5: SZR6 v2 14-Dtype Strided Zarr v3 (F64 LIGO, C64 FFT, I64 BE, Strided In-Place) */
+    printf("\n[5/9] Solution 5 — SZR6 v2 14-Dtype Strided Zarr v3 (Legacy/Outdated v2)...\n");
     Sol5Szr6Res s5_res;
     if (bench_sol5_szr6_multidtype(data_dir, &s5_res) != 0) {
         fprintf(stderr, "[FAIL] Solution 5 (SZR6 v2 multi-dtype)\n");
@@ -2103,8 +2454,8 @@ static int run_bench_all(const char* data_dir, const char* out_txt_path, const c
            s5_res.i64_be_lossless_ok ? "EXACT" : "FAIL",
            s5_res.strided_inplace_ok ? "EXACT" : "FAIL");
 
-    /* [6/8] Solution 6: Streaming O(1) Physical SCache + .uscar v2 Online RRR + GDPR 0x00 Wipe */
-    printf("\n[6/8] Solution 6 — O(1) Physical SCache (delta_bytes == 0), MIT-BIH 444 PVCs, .uscar v2 RRR & GDPR 0x00...\n");
+    /* [6/9] Solution 6: Streaming O(1) Physical SCache + .uscar v2 Online RRR + GDPR 0x00 Wipe */
+    printf("\n[6/9] Solution 6 — O(1) Physical SCache (delta_bytes == 0), MIT-BIH 444 PVCs, .uscar v2 RRR & GDPR 0x00...\n");
 
     /* Verify resting baselines S001R01 (eyes-open) & S001R02 (eyes-closed) so 16/16 SHA-256 files are actively audited */
     size_t eeg_rest_frames = 0u;
@@ -2329,11 +2680,12 @@ static int run_bench_all(const char* data_dir, const char* out_txt_path, const c
            s6_ext.uscar_gdpr_wipe_us,
            s6_ext.uscar_gdpr_wiped_ok ? "CRC_OK" : "FAIL");
 
-    /* [7/8] Solution 7: Bifurcated Subspace Projector (Branches A, B, C/AUTO) & Dual LIGO H1+L1 */
-    printf("\n[7/8] Solution 7 — Bifurcated Subspace Projector (GoldenSlice A, Behrens-Scharf B, Blind OSP C/AUTO)...\n");
+    /* [7/9] Solution 7: Bifurcated Subspace Projector (Branches A, B, C/AUTO) & Dual LIGO H1+L1 */
+    printf("\n[7/9] Solution 7 — Bifurcated Subspace Projector (Legacy/Outdated v2 LIGO GW150914 + Oblique RFI)...\n");
 
     double ligo_merger_cos = 0.0, ligo_comp_x = 0.0;
     if (bench_ligo_detector(data_dir, "ligo_gw150914_h1_4khz_32s.txt.gz",
+                            15.25, 15.46, 110.0, 225.0, 0.0,
                             &ligo_merger_cos, &ligo_comp_x) != 0) {
         fprintf(stderr, "[FAIL] LIGO H1 detector benchmark\n");
         return 1;
@@ -2365,8 +2717,8 @@ static int run_bench_all(const char* data_dir, const char* out_txt_path, const c
         printf(" | Metal Zero-Copy [64x4096]: %.3f ms (%.1f MB/s)\n", s7_ext.metal_proj_ms, s7_ext.metal_proj_mbs);
     }
 
-    /* [8/8] Solution 8: Zero-Dep Physics Lab DSP & Controlled Labs (STA/LTA, Burgers 2D, 50k Black-Box) */
-    printf("\n[8/8] Solution 8 — Zero-Dep Physics Lab DSP & Controlled Labs (STA/LTA, Burgers 2D, 50k Telemetry)...\n");
+    /* [8/9] Solution 8: Zero-Dep Physics Lab DSP & Controlled Labs (STA/LTA, Burgers 2D, 50k Black-Box) */
+    printf("\n[8/9] Solution 8 — Zero-Dep Physics Lab DSP & Controlled Labs (Legacy/Outdated v2 Tohoku + Labs)...\n");
     Sol8LabRes s8_res;
     if (bench_sol8_dsp_and_controlled_labs(data_dir, &s8_res) != 0) {
         fprintf(stderr, "[FAIL] Solution 8 (DSP / Burgers 2D / 50k Telemetry)\n");
@@ -2384,9 +2736,70 @@ static int run_bench_all(const char* data_dir, const char* out_txt_path, const c
            s8_res.bb50k_scache_early_cos,
            s8_res.bb50k_ring512_early_retained);
 
+    /* [9/9] Section B: MODERN ERA (v3 — 2021-2026 Public Archives, 9 Files) */
+    ModernV3AuditRes v3;
+    if (bench_modern_v3_suite(data_dir, &v3) != 0) {
+        fprintf(stderr, "[FAIL] Section B: Modern Era v3 (2021-2026) benchmark failed\n");
+        return 1;
+    }
+    if (v3.present) {
+        printf("\n================================================================================\n");
+        printf("[9/9] MODERN ERA v3 (Current-Generation Flagship Archives, 2021-2026 — Verified %u/%u files, %.2f MB, 100%% SHA-256 OK)\n",
+               v3.man_v3.files_verified, v3.man_v3.files_expected, (double)v3.man_v3.total_verified_bytes / 1e6);
+        printf("================================================================================\n");
+        printf("  V3-1. NASA JWST MIRI F1000W 2D (MEF SCI, DATE-OBS 2026-04-29) [%llu x %llu]:\n"
+               "        VQ4 %.2fx (RMSE=%.4f MJy/sr, %.3f us O(1)) | E8 %.2fx (RMSE=%.4f, %.3f us O(1)) | L_inf max=%.4f <= 5.0 (%.2fx%s)\n"
+               "        POPCNT_NANMASK Raw MEF: %zu/%zu NaNs (VQ4 %.2fx fin_rmse=%.4f | E8 0-sp %.2fx)\n",
+               (unsigned long long)v3.jwst2d_shape[0], (unsigned long long)v3.jwst2d_shape[1],
+               v3.jwst2d.vq4_comp_x, v3.jwst2d.vq4_rmse, v3.jwst2d.vq4_mmap_o1_us,
+               v3.jwst2d.e8_comp_x, v3.jwst2d.e8_rmse, v3.jwst2d.e8_mmap_o1_us,
+               v3.jwst2d.linf_max_err, v3.jwst2d.linf_comp_x,
+               v3.jwst2d.linf_raw_bypass ? ", RAW_BYPASS" : "",
+               v3.jwst2d_nan_kept_vq4, v3.jwst2d_nan_total,
+               v3.jwst2d_nan_vq4_x, v3.jwst2d_nan_vq4_fin_rmse, v3.jwst2d_nan_e8_0sp_x);
+        printf("  V3-2. NASA JWST MIRI MRS 3D IFU Cube (MEF SCI, commissioning 2022-04-13) [%llu x %llu x %llu]:\n"
+               "        SCARNDv1 %.2fx (all_rmse=%.4f, valid_FOV_rmse=%.4f MJy/sr, top32_peak=%.4f, O(k_spec) 544-ch strip=%.3f us)\n",
+               (unsigned long long)v3.jwst3d_shape[0], (unsigned long long)v3.jwst3d_shape[1],
+               (unsigned long long)v3.jwst3d_shape[2],
+               v3.jwst3d_comp_x, v3.jwst3d_rmse, v3.jwst3d_fin_rmse, v3.jwst3d_top32_peak, v3.jwst3d_strip_us);
+        printf("  V3-3. MPE SRG/eROSITA eRASS1 DR1 O VII Western Half-Sky (2024) [%llu x %llu] (38.3x ROSAT grid, 24.4x valid sky px):\n"
+               "        VQ4 %.2fx (RMSE=%.5f cts/s/deg^2, peak=%.4f) | E8 %.2fx (RMSE=%.5f cts/s/deg^2, zero_bleed=%.6f)\n"
+               "        POPCNT_NANMASK Raw FITS: %zu/%zu NaNs (E8 0-sp %.2fx, valid_sky_rmse=%.5f cts/s/deg^2)%s",
+               (unsigned long long)v3.erosita_shape[0], (unsigned long long)v3.erosita_shape[1],
+               v3.erosita.vq4_comp_x, v3.erosita.vq4_rmse, v3.erosita.vq4_top32_peak,
+               v3.erosita.e8_comp_x, v3.erosita.e8_rmse, v3.erosita.zero_pixel_max_bleed,
+               v3.erosita_nan_kept_e8_0sp, v3.erosita_nan_total,
+               v3.erosita_nan_e8_0sp_x, v3.erosita_nan_e8_0sp_fin_rmse,
+               v3.erosita_metal.metal_available ? "" : "\n");
+        if (v3.erosita_metal.metal_available) {
+            printf(" | Metal-ZC Gather: E8=%.3f us/blk (%.1f MB/s), VQ4=%.3f us/blk (%.1f MB/s)\n",
+                   v3.erosita_metal.metal_e8_us_per_blk, v3.erosita_metal.metal_e8_mbs,
+                   v3.erosita_metal.metal_vq4_us_per_blk, v3.erosita_metal.metal_vq4_mbs);
+        }
+        printf("  V3-4. NOAA OISST v2.1 1991-2020 3D [%llu x %llu x %llu] (0.5-deg stride-2, 4x v2 grid points):\n"
+               "        SCARNDv1 %.2fx (Ocean RMSE=%.4f C, Land/Antarctica bleed=%.6f C, O(k_spec) strip=%.3f us)\n",
+               (unsigned long long)v3.noaa21_shape[0], (unsigned long long)v3.noaa21_shape[1],
+               (unsigned long long)v3.noaa21_shape[2],
+               v3.noaa21_comp_x, v3.noaa21_ocean_rmse, v3.noaa21_land_bleed, v3.noaa21_strip_us);
+        printf("  V3-5. EarthScope NGF 2024 Mw 7.5 Noto (IU.MAJO [336 x 640], 40 Hz):\n"
+               "        VQ4 %.2fx (RMSE=%.1f) | E8 %.2fx (RMSE=%.1f) | L_inf max=%.2f <= 100000 (%.2fx%s)\n"
+               "        P-Wave STA/LTA (2s/20s = 80/800) after VQ4: trigger_delta=%d samples | profile_cos=%.5f\n",
+               v3.noto.vq4_comp_x, v3.noto.vq4_rmse, v3.noto.e8_comp_x, v3.noto.e8_rmse,
+               v3.noto.linf_max_err, v3.noto.linf_comp_x,
+               v3.noto.linf_raw_bypass ? ", RAW_BYPASS" : "",
+               v3.noto_stalta_trigger_delta, v3.noto_stalta_cos);
+        printf("  V3-6. LIGO GWOSC O4a & GWTC-3 (Behrens-Scharf + VQ4 + SZR6 F64):\n"
+               "        O4a GW230529_181500 L1 (NS-BH, 160-350 Hz, [20..28s] cal): merger_cos=%.5f (comp=%.2fx) | SZR6 F64 %.2fx (rel_rmse=%.5f)\n"
+               "        GWTC-3 GW200129_065458 H1 (BBH): merger_cos=%.5f (comp=%.2fx) | L1: merger_cos=%.5f (comp=%.2fx)\n",
+               v3.gw230529_l1_cos, v3.gw230529_l1_comp_x,
+               v3.gw230529_szr6_f64_x, v3.gw230529_szr6_f64_rel_rmse,
+               v3.gw200129_h1_cos, v3.gw200129_h1_comp_x,
+               v3.gw200129_l1_cos, v3.gw200129_l1_comp_x);
+    }
+
     double elapsed = scar_monotonic_seconds() - t_start;
     if (out_txt_path != NULL) {
-        if (scar_paths_may_alias(out_txt_path, data_dir) ||
+        if (scar_path_in_dir_may_alias(out_txt_path, data_dir) ||
             (out_stel_path != NULL && scar_paths_may_alias(out_txt_path, out_stel_path))) {
             fprintf(stderr, "[FAIL] Refusing aliased output audit text path: %s\n", out_txt_path);
             return 1;
@@ -2577,17 +2990,101 @@ static int run_bench_all(const char* data_dir, const char* out_txt_path, const c
             s8_res.bb50k_delta_bytes, (unsigned long long)s8_res.bb50k_faults_total,
             (unsigned long long)s8_res.bb50k_scache_captured,
             clean_f64(s8_res.bb50k_scache_early_cos), s8_res.bb50k_ring512_early_retained);
-        if (wn < 0 || scar_atomic_file_commit(&af_txt) != 0) {
+        int wn2 = 0;
+        if (wn >= 0 && v3.present) {
+            wn2 = fprintf(
+                ft,
+                "v3.provenance.files_verified=%u\n"
+                "v3.provenance.files_expected=%u\n"
+                "v3.provenance.total_verified_bytes=%llu\n"
+                "v3.provenance.all_matched=%d\n"
+                "v3.jwst2d.vq4_x=%.2f\n"
+                "v3.jwst2d.vq4_rmse=%.5f\n"
+                "v3.jwst2d.e8_x=%.2f\n"
+                "v3.jwst2d.e8_rmse=%.5f\n"
+                "v3.jwst2d.linf_max=%.5f\n"
+                "v3.jwst2d.linf_x=%.2f\n"
+                "v3.jwst2d.linf_raw_bypass=%d\n"
+                "v3.jwst2d.nan_total=%zu\n"
+                "v3.jwst2d.nan_vq4_kept=%zu\n"
+                "v3.jwst2d.nan_e8_0sp_kept=%zu\n"
+                "v3.jwst3d.comp_x=%.2f\n"
+                "v3.jwst3d.rmse=%.5f\n"
+                "v3.jwst3d.fin_rmse=%.5f\n"
+                "v3.jwst3d.top32_peak=%.4f\n"
+                "v3.jwst3d.strip_o1_us=%.3f\n"
+                "v3.erosita.vq4_x=%.2f\n"
+                "v3.erosita.vq4_rmse=%.5f\n"
+                "v3.erosita.e8_x=%.2f\n"
+                "v3.erosita.e8_rmse=%.5f\n"
+                "v3.erosita.zero_bleed=%.6f\n"
+                "v3.erosita.nan_total=%zu\n"
+                "v3.erosita.nan_e8_0sp_kept=%zu\n"
+                "v3.erosita.nan_e8_0sp_x=%.2f\n"
+                "v3.erosita.nan_e8_0sp_fin_rmse=%.5f\n"
+                "v3.erosita.metal_available=%d\n"
+                "v3.erosita.metal_e8_us_per_blk=%.3f\n"
+                "v3.erosita.metal_e8_mbs=%.1f\n"
+                "v3.noaa_oisst_v21.comp_x=%.2f\n"
+                "v3.noaa_oisst_v21.ocean_rmse_c=%.4f\n"
+                "v3.noaa_oisst_v21.land_bleed_c=%.6f\n"
+                "v3.noaa_oisst_v21.strip_o1_us=%.3f\n"
+                "v3.earthscope_noto.vq4_x=%.2f\n"
+                "v3.earthscope_noto.vq4_rmse=%.2f\n"
+                "v3.earthscope_noto.e8_x=%.2f\n"
+                "v3.earthscope_noto.e8_rmse=%.2f\n"
+                "v3.earthscope_noto.linf_max=%.2f\n"
+                "v3.earthscope_noto.linf_x=%.2f\n"
+                "v3.earthscope_noto.linf_raw_bypass=%d\n"
+                "v3.earthscope_noto.stalta_trigger_delta=%d\n"
+                "v3.earthscope_noto.stalta_profile_cos=%.5f\n"
+                "v3.ligo_gw230529_o4a_l1.merger_cos=%.5f\n"
+                "v3.ligo_gw230529_o4a_l1.comp_x=%.2f\n"
+                "v3.ligo_gw230529_o4a_l1.szr6_f64_x=%.2f\n"
+                "v3.ligo_gw230529_o4a_l1.szr6_f64_rel_rmse=%.5f\n"
+                "v3.ligo_gw200129_h1.merger_cos=%.5f\n"
+                "v3.ligo_gw200129_h1.comp_x=%.2f\n"
+                "v3.ligo_gw200129_l1.merger_cos=%.5f\n"
+                "v3.ligo_gw200129_l1.comp_x=%.2f\n",
+                v3.man_v3.files_verified, v3.man_v3.files_expected,
+                (unsigned long long)v3.man_v3.total_verified_bytes, v3.man_v3.all_matched ? 1 : 0,
+                clean_f64(v3.jwst2d.vq4_comp_x), clean_f64(v3.jwst2d.vq4_rmse),
+                clean_f64(v3.jwst2d.e8_comp_x), clean_f64(v3.jwst2d.e8_rmse),
+                clean_f64(v3.jwst2d.linf_max_err), clean_f64(v3.jwst2d.linf_comp_x),
+                v3.jwst2d.linf_raw_bypass ? 1 : 0,
+                v3.jwst2d_nan_total, v3.jwst2d_nan_kept_vq4, v3.jwst2d_nan_kept_e8_0sp,
+                clean_f64(v3.jwst3d_comp_x), clean_f64(v3.jwst3d_rmse), clean_f64(v3.jwst3d_fin_rmse),
+                clean_f64(v3.jwst3d_top32_peak), clean_f64(v3.jwst3d_strip_us),
+                clean_f64(v3.erosita.vq4_comp_x), clean_f64(v3.erosita.vq4_rmse),
+                clean_f64(v3.erosita.e8_comp_x), clean_f64(v3.erosita.e8_rmse),
+                clean_f64(v3.erosita.zero_pixel_max_bleed),
+                v3.erosita_nan_total, v3.erosita_nan_kept_e8_0sp,
+                clean_f64(v3.erosita_nan_e8_0sp_x), clean_f64(v3.erosita_nan_e8_0sp_fin_rmse),
+                v3.erosita_metal.metal_available,
+                clean_f64(v3.erosita_metal.metal_e8_us_per_blk), clean_f64(v3.erosita_metal.metal_e8_mbs),
+                clean_f64(v3.noaa21_comp_x), clean_f64(v3.noaa21_ocean_rmse),
+                clean_f64(v3.noaa21_land_bleed), clean_f64(v3.noaa21_strip_us),
+                clean_f64(v3.noto.vq4_comp_x), clean_f64(v3.noto.vq4_rmse),
+                clean_f64(v3.noto.e8_comp_x), clean_f64(v3.noto.e8_rmse),
+                clean_f64(v3.noto.linf_max_err), clean_f64(v3.noto.linf_comp_x),
+                v3.noto.linf_raw_bypass ? 1 : 0,
+                v3.noto_stalta_trigger_delta, clean_f64(v3.noto_stalta_cos),
+                clean_f64(v3.gw230529_l1_cos), clean_f64(v3.gw230529_l1_comp_x),
+                clean_f64(v3.gw230529_szr6_f64_x), clean_f64(v3.gw230529_szr6_f64_rel_rmse),
+                clean_f64(v3.gw200129_h1_cos), clean_f64(v3.gw200129_h1_comp_x),
+                clean_f64(v3.gw200129_l1_cos), clean_f64(v3.gw200129_l1_comp_x));
+        }
+        if (wn < 0 || wn2 < 0 || scar_atomic_file_commit(&af_txt) != 0) {
             scar_atomic_file_abort(&af_txt);
             fprintf(stderr, "[FAIL] Failed atomically writing output audit text: %s\n", out_txt_path);
             return 1;
         }
-        printf("\n[DONE] Saved deterministic 8-solution native Physics Lab audit -> %s (%.2fs)\n", out_txt_path, elapsed);
+        printf("\n[DONE] Saved deterministic native Physics Lab audit (Legacy v2 + Modern v3) -> %s (%.2fs)\n", out_txt_path, elapsed);
     } else {
-        printf("\n[DONE] Native 8-solution Physics Lab audit completed in %.2fs\n", elapsed);
+        printf("\n[DONE] Native Physics Lab audit (Legacy v2 + Modern v3) completed in %.2fs\n", elapsed);
     }
     if (out_stel_path != NULL) {
-        if (scar_paths_may_alias(out_stel_path, data_dir) ||
+        if (scar_path_in_dir_may_alias(out_stel_path, data_dir) ||
             (out_txt_path != NULL && scar_paths_may_alias(out_stel_path, out_txt_path))) {
             fprintf(stderr, "[FAIL] Refusing aliased output SCARTEL1 path: %s\n", out_stel_path);
             return 1;
@@ -3348,10 +3845,25 @@ int main(int argc, char** argv) {
         }
         ScarManifestAuditResult res;
         int rc = scar_physics_verify_manifest_sha256(data_dir, mpath, &res);
-        printf("SHA-256 Manifest: %u/%u verified (%llu bytes) -> %s\n",
+        printf("SHA-256 Manifest [Legacy/Outdated v2]: %u/%u verified (%llu bytes) -> %s\n",
                res.files_verified, res.files_expected, (unsigned long long)res.total_verified_bytes,
                (rc == 0) ? "PASS" : "FAIL");
-        return (rc == 0) ? 0 : 1;
+        if (rc != 0) return 1;
+
+        char mpath_v3[1024];
+        if (fmt_path(mpath_v3, sizeof(mpath_v3), data_dir, "manifest_modern_v3_sha256.json") != 0) {
+            fprintf(stderr, "[FAIL] Modern v3 manifest path overflow\n");
+            return 1;
+        }
+        if (!scar_file_is_absent_enoent(mpath_v3)) {
+            ScarManifestAuditResult res_v3;
+            int rc_v3 = scar_physics_verify_manifest_sha256(data_dir, mpath_v3, &res_v3);
+            printf("SHA-256 Manifest [Modern Era v3 2021-2026]: %u/%u verified (%llu bytes) -> %s\n",
+                   res_v3.files_verified, res_v3.files_expected, (unsigned long long)res_v3.total_verified_bytes,
+                   (rc_v3 == 0) ? "PASS" : "FAIL");
+            if (rc_v3 != 0) return 1;
+        }
+        return 0;
     }
 
     if (is_bench) {

@@ -804,18 +804,17 @@ static const char* scar_find_phys_data_dir(void) {
 /* T12: Zero-Dep Physics Lab I/O Verification Against All 16 Real Public Files */
 static int test_t12_physics_lab_16files(void) {
     const char* ddir = scar_find_phys_data_dir();
+    const char* req = getenv("SCAR_REQUIRE_PHYSICS_CORPUS");
+    int require_corpus = (req != NULL && req[0] == '1') ? 1 : 0;
     char probe_path[512];
     snprintf(probe_path, sizeof(probe_path), "%s/spitzer_irac.fits", ddir);
-    FILE* probe_fp = fopen(probe_path, "rb");
-    if (probe_fp == NULL) {
-        const char* req = getenv("SCAR_REQUIRE_PHYSICS_CORPUS");
-        if (req != NULL && req[0] == '1') {
+    if (scar_file_is_absent_enoent(probe_path)) {
+        if (require_corpus) {
             CHECK(0, "T12 required public_physical_benchmarks corpus missing on disk");
         }
         printf("[SKIP] T12: public_physical_benchmarks binary archives not present in clean checkout (set SCAR_REQUIRE_PHYSICS_CORPUS=1 to require)\n");
         return 0;
     }
-    fclose(probe_fp);
 
     char mpath[512];
     snprintf(mpath, sizeof(mpath), "%s/manifest_expanded_v2_sha256.json", ddir);
@@ -859,7 +858,85 @@ static int test_t12_physics_lab_16files(void) {
     CHECK(scar_io_load_shuttle_zip(p, &sh) == 0 && sh.num_rows == 14500u, "T12 NASA Shuttle .zip DEFLATE+CRC32 load");
     scar_shuttle_dataset_free(&sh);
 
-    printf("[PASS] T12: Zero-Dep Physics Lab verified 16/16 SHA-256 & all 6 scientific format parsers\n");
+    /* Modern Era v3 (2021-2026) manifest & format verification (JWST MEF 2D/3D, eROSITA DR1, OISST v2.1, Noto 2024, O4a/GWTC-3) */
+    char mpath_v3[512];
+    snprintf(mpath_v3, sizeof(mpath_v3), "%s/manifest_modern_v3_sha256.json", ddir);
+    int v3_checked = 0;
+    if (!scar_file_is_absent_enoent(mpath_v3) || require_corpus) {
+        ScarManifestAuditResult man_v3;
+        CHECK(scar_physics_verify_manifest_sha256(ddir, mpath_v3, &man_v3) == 0, "T12 Modern v3 9/9 SHA-256 manifest match");
+        CHECK(man_v3.files_verified == 9u && man_v3.files_expected == 9u, "T12 exact 9 verified Modern v3 files");
+        v3_checked = 1;
+
+        snprintf(p, sizeof(p), "%s/jwst_miri_f1000w_i2d.fits", ddir);
+        CHECK(scar_io_load_fits_f32(p, 0, &t) == 0 && t.ndim == 2u && t.shape[0] == 295ULL && t.shape[1] == 294ULL,
+              "T12 Modern v3 JWST MIRI 2D MEF SCI load");
+        size_t j_nans = 0u;
+        float j_max = -1e30f;
+        for (size_t i = 0u; i < t.numel; ++i) {
+            if (scar_isnan_f32(t.data[i])) ++j_nans;
+            else if (scar_isfinite_f32(t.data[i]) && t.data[i] > j_max) j_max = t.data[i];
+        }
+        CHECK(j_nans == 1469u && scar_isfinite_f32(j_max) && j_max > 1000.0f && j_max < 2000.0f,
+              "T12 JWST 2D physical NaN border & star PSF peak");
+        scar_physics_tensor_free(&t);
+
+        snprintf(p, sizeof(p), "%s/jwst_miri_mrs_ch4_s3d.fits", ddir);
+        CHECK(scar_io_load_fits_f32(p, 0, &t) == 0 && t.ndim == 3u && t.shape[0] == 544ULL && t.shape[1] == 35ULL && t.shape[2] == 33ULL,
+              "T12 Modern v3 JWST MIRI MRS 3D MEF SCI load");
+        size_t j3_fin = 0u;
+        for (size_t i = 0u; i < t.numel; ++i) if (scar_isfinite_f32(t.data[i])) ++j3_fin;
+        CHECK(j3_fin > 250000u && j3_fin < t.numel, "T12 JWST 3D IFU valid FOV & NaN border");
+        scar_physics_tensor_free(&t);
+
+        snprintf(p, sizeof(p), "%s/erosita_dr1_ovii_tm8_ratesmap.fits", ddir);
+        CHECK(scar_io_load_fits_f32(p, 0, &t) == 0 && t.ndim == 2u && t.shape[0] == 2100ULL && t.shape[1] == 2100ULL,
+              "T12 Modern v3 eROSITA eRASS1 DR1 2D load");
+        size_t e_nans = 0u;
+        float e_max = 0.0f;
+        for (size_t i = 0u; i < t.numel; ++i) {
+            if (scar_isnan_f32(t.data[i])) ++e_nans;
+            else if (scar_isfinite_f32(t.data[i]) && t.data[i] > e_max) e_max = t.data[i];
+        }
+        CHECK(e_nans == 1594756u && scar_isfinite_f32(e_max) && e_max > 50.0f && e_max < 200.0f,
+              "T12 eROSITA Eastern-hemisphere NaNs & X-ray peak");
+        scar_physics_tensor_free(&t);
+
+        snprintf(p, sizeof(p), "%s/noaa_oisst_v21_ltm_1991_2020.nc", ddir);
+        CHECK(scar_io_load_netcdf3_var_f32(p, "sst", 0, &t) == 0 && t.ndim == 3u &&
+              t.shape[0] == 12ULL && t.shape[1] == 360ULL && t.shape[2] == 720ULL,
+              "T12 Modern v3 NOAA OISST v2.1 NetCDF-3 load");
+        float s_min = 1e30f, s_max = -1e30f;
+        for (size_t i = 0u; i < t.numel; ++i) {
+            if (scar_isfinite_f32(t.data[i])) {
+                if (t.data[i] < s_min) s_min = t.data[i];
+                if (t.data[i] > s_max) s_max = t.data[i];
+            }
+        }
+        CHECK(s_min >= -2.5f && s_min <= 0.0f && s_max >= 30.0f && s_max <= 40.0f, "T12 NOAA OISST v2.1 physical degC range");
+        scar_physics_tensor_free(&t);
+
+        snprintf(p, sizeof(p), "%s/earthscope_majo_noto_2024_bh3.geocsv", ddir);
+        CHECK(scar_io_load_geocsv_3axis_f32(p, 71680u, 2000u, &t) == 0 && t.ndim == 2u &&
+              t.shape[0] == 3ULL && t.shape[1] == 71680ULL,
+              "T12 Modern v3 EarthScope Noto 2024 GeoCSV load");
+        float n_max = 0.0f;
+        for (size_t i = 0u; i < t.numel; ++i) n_max = scar_test_fmax_nan_prop_f32(n_max, fabsf(t.data[i]));
+        CHECK(scar_isfinite_f32(n_max) && n_max > 1e7f, "T12 EarthScope Noto 2024 near-field Mw 7.5 amplitude");
+        scar_physics_tensor_free(&t);
+
+        double* gw = NULL; size_t gwn = 0u;
+        snprintf(p, sizeof(p), "%s/ligo_gw230529_o4a_l1_4khz_32s.txt.gz", ddir);
+        CHECK(scar_io_load_ligo_gz_f64(p, &gw, &gwn) == 0 && gwn == 131072u && fabs(gw[0]) < 1e-15 && fabs(gw[0]) > 1e-24,
+              "T12 Modern v3 LIGO O4a GW230529 L1 .txt.gz load");
+        free(gw);
+    }
+
+    if (v3_checked) {
+        printf("[PASS] T12: Zero-Dep Physics Lab verified 16/16 Legacy v2 + 9/9 Modern v3 SHA-256 & all scientific format parsers\n");
+    } else {
+        printf("[PASS] T12: Zero-Dep Physics Lab verified 16/16 Legacy v2 SHA-256 & all scientific format parsers (Modern v3 absent)\n");
+    }
     return 0;
 }
 
@@ -1864,7 +1941,197 @@ static int test_t15_stage3_adversarial_regressions(void) {
               fabsf(t.data[2] - (-9.0f)) < 1e-5f && fabsf(t.data[3] - 1.0f) < 1e-5f,
               "T15-3 M9 Fortran D BSCALE=2.0D+00 and BLANK=-32768->NaN exact");
         scar_physics_tensor_free(&t);
+
+        /* MEF-1: Valid Multi-Extension FITS (Primary NAXIS=0 -> BINTABLE with PCOUNT=16 skipped -> IMAGE EXTNAME='SCI') */
+        {
+            uint8_t* mef = (uint8_t*)malloc(5u * 2880u);
+            CHECK(mef != NULL, "T15-3 MEF alloc");
+            memset(mef, ' ', 5u * 2880u);
+            /* Block 0: Primary HDU (NAXIS=0, EXTEND=T) */
+            memcpy(mef + 0u * 2880u +   0u, "SIMPLE  =                    T", 30u);
+            memcpy(mef + 0u * 2880u +  80u, "BITPIX  =                    8", 30u);
+            memcpy(mef + 0u * 2880u + 160u, "NAXIS   =                    0", 30u);
+            memcpy(mef + 0u * 2880u + 240u, "EXTEND  =                    T", 30u);
+            memcpy(mef + 0u * 2880u + 320u, "END     ", 8u);
+            /* Block 1: BINTABLE header (NAXIS1=16, NAXIS2=4, PCOUNT=16, GCOUNT=1 -> 80 bytes -> 1 data block at Block 2) */
+            memcpy(mef + 1u * 2880u +   0u, "XTENSION= 'BINTABLE'          ", 30u);
+            memcpy(mef + 1u * 2880u +  80u, "BITPIX  =                    8", 30u);
+            memcpy(mef + 1u * 2880u + 160u, "NAXIS   =                    2", 30u);
+            memcpy(mef + 1u * 2880u + 240u, "NAXIS1  =                   16", 30u);
+            memcpy(mef + 1u * 2880u + 320u, "NAXIS2  =                    4", 30u);
+            memcpy(mef + 1u * 2880u + 400u, "PCOUNT  =                   16", 30u);
+            memcpy(mef + 1u * 2880u + 480u, "GCOUNT  =                    1", 30u);
+            memcpy(mef + 1u * 2880u + 560u, "END     ", 8u);
+            memset(mef + 2u * 2880u, 0xAA, 2880u); /* BINTABLE payload */
+            /* Block 3: IMAGE SCI extension (2x2 BITPIX=16, BSCALE=0.5, BZERO=2.0) */
+            memcpy(mef + 3u * 2880u +   0u, "XTENSION= 'IMAGE   '          ", 30u);
+            memcpy(mef + 3u * 2880u +  80u, "BITPIX  =                   16", 30u);
+            memcpy(mef + 3u * 2880u + 160u, "NAXIS   =                    2", 30u);
+            memcpy(mef + 3u * 2880u + 240u, "NAXIS1  =                    2", 30u);
+            memcpy(mef + 3u * 2880u + 320u, "NAXIS2  =                    2", 30u);
+            memcpy(mef + 3u * 2880u + 400u, "PCOUNT  =                    0", 30u);
+            memcpy(mef + 3u * 2880u + 480u, "GCOUNT  =                    1", 30u);
+            memcpy(mef + 3u * 2880u + 560u, "EXTNAME = 'SCI     '          ", 30u);
+            memcpy(mef + 3u * 2880u + 640u, "BSCALE  =                  0.5", 30u);
+            memcpy(mef + 3u * 2880u + 720u, "BZERO   =                  2.0", 30u);
+            memcpy(mef + 3u * 2880u + 800u, "END     ", 8u);
+            memset(mef + 4u * 2880u, 0, 2880u);
+            put_be16(mef + 4u * 2880u + 0u, (uint16_t)4);   /* 4*0.5+2 = 4.0 */
+            put_be16(mef + 4u * 2880u + 2u, (uint16_t)10);  /* 10*0.5+2 = 7.0 */
+            put_be16(mef + 4u * 2880u + 4u, (uint16_t)-2);  /* -2*0.5+2 = 1.0 */
+            put_be16(mef + 4u * 2880u + 6u, (uint16_t)0);   /* 0*0.5+2 = 2.0 */
+            CHECK(write_tmp_bytes(path, mef, 5u * 2880u) == 0, "T15-3 MEF-1 write valid MEF");
+            CHECK(scar_io_load_fits_f32(path, 1, &t) == 0 && t.ndim == 2u && t.numel == 4u &&
+                  scar_test_err_within_f64(fabs((double)t.data[0] - 4.0), 1e-5) &&
+                  scar_test_err_within_f64(fabs((double)t.data[1] - 7.0), 1e-5) &&
+                  scar_test_err_within_f64(fabs((double)t.data[2] - 1.0), 1e-5) &&
+                  scar_test_err_within_f64(fabs((double)t.data[3] - 2.0), 1e-5),
+                  "T15-3 MEF-1 skips BINTABLE(PCOUNT=16) and loads IMAGE/SCI exact");
+            scar_physics_tensor_free(&t);
+
+            /* MEF-2: Primary NAXIS=0 with only BINTABLE (no IMAGE) rejected fail-closed */
+            CHECK(write_tmp_bytes(path, mef, 3u * 2880u) == 0, "T15-3 MEF-2 write no-image MEF");
+            CHECK(scar_io_load_fits_f32(path, 1, &t) != 0, "T15-3 MEF-2 no IMAGE extension rejected");
+
+            /* MEF-3: Forged PCOUNT overflow in BINTABLE rejected fail-closed */
+            memcpy(mef + 1u * 2880u + 400u, "PCOUNT  =  9223372036854775807", 30u);
+            CHECK(write_tmp_bytes(path, mef, 5u * 2880u) == 0, "T15-3 MEF-3 write PCOUNT overflow MEF");
+            CHECK(scar_io_load_fits_f32(path, 1, &t) != 0, "T15-3 MEF-3 PCOUNT overflow rejected");
+
+            /* MEF-4: Forged IMAGE extension with PCOUNT != 0 rejected fail-closed */
+            memcpy(mef + 1u * 2880u + 400u, "PCOUNT  =                   16", 30u);
+            memcpy(mef + 3u * 2880u + 400u, "PCOUNT  =                    4", 30u);
+            CHECK(write_tmp_bytes(path, mef, 5u * 2880u) == 0, "T15-3 MEF-4 write IMAGE PCOUNT!=0 MEF");
+            CHECK(scar_io_load_fits_f32(path, 1, &t) != 0, "T15-3 MEF-4 IMAGE PCOUNT!=0 rejected");
+
+            /* MEF-5: Forged Primary NAXIS=0 with BITPIX=INT_MIN isolated (Block 3 PCOUNT restored to 0) */
+            memcpy(mef + 3u * 2880u + 400u, "PCOUNT  =                    0", 30u);
+            memcpy(mef + 0u * 2880u +  80u, "BITPIX  =          -2147483648", 30u);
+            CHECK(write_tmp_bytes(path, mef, 5u * 2880u) == 0, "T15-3 MEF-5 write Primary BITPIX=INT_MIN MEF");
+            CHECK(scar_io_load_fits_f32(path, 1, &t) != 0, "T15-3 MEF-5 Primary NAXIS=0 BITPIX=INT_MIN rejected");
+            memcpy(mef + 0u * 2880u +  80u, "BITPIX  =                    8", 30u);
+
+            /* MEF-6: Truncated final 2880B block rejected fail-closed (FITS 4.0 §4.4.1) */
+            CHECK(write_tmp_bytes(path, mef, 5u * 2880u - 8u) == 0, "T15-3 MEF-6 write truncated MEF");
+            CHECK(scar_io_load_fits_f32(path, 1, &t) != 0, "T15-3 MEF-6 truncated final block rejected");
+
+            /* MEF-7: Space-padded 40-char XTENSION string accepted per FITS 4.0 §4.2.1 */
+            memcpy(mef + 3u * 2880u + 0u, "XTENSION= 'IMAGE                                   '          ", 62u);
+            CHECK(write_tmp_bytes(path, mef, 5u * 2880u) == 0, "T15-3 MEF-7 write space-padded XTENSION");
+            CHECK(scar_io_load_fits_f32(path, 1, &t) == 0 && t.numel == 4u, "T15-3 MEF-7 space-padded XTENSION accepted");
+            scar_physics_tensor_free(&t);
+            memcpy(mef + 3u * 2880u + 0u, "XTENSION= 'IMAGE   '                                          ", 62u);
+
+            /* MEF-8: Embedded NUL inside XTENSION rejected fail-closed */
+            mef[3u * 2880u + 16u] = '\0';
+            CHECK(write_tmp_bytes(path, mef, 5u * 2880u) == 0, "T15-3 MEF-8 write embedded-NUL XTENSION");
+            CHECK(scar_io_load_fits_f32(path, 1, &t) != 0, "T15-3 MEF-8 embedded NUL in XTENSION rejected");
+            mef[3u * 2880u + 16u] = ' ';
+
+            /* MEF-9: Malformed END card ('END     = 1') rejected fail-closed */
+            memcpy(mef + 3u * 2880u + 800u, "END     = 1", 11u);
+            CHECK(write_tmp_bytes(path, mef, 5u * 2880u) == 0, "T15-3 MEF-9 write bad END card");
+            CHECK(scar_io_load_fits_f32(path, 1, &t) != 0, "T15-3 MEF-9 malformed END card rejected");
+            memcpy(mef + 3u * 2880u + 800u, "END        ", 11u);
+
+            /* MEF-10: Duplicate NAXIS keyword rejected fail-closed */
+            memcpy(mef + 3u * 2880u + 800u, "NAXIS   =                    2", 30u);
+            memcpy(mef + 3u * 2880u + 880u, "END     ", 8u);
+            CHECK(write_tmp_bytes(path, mef, 5u * 2880u) == 0, "T15-3 MEF-10 write duplicate NAXIS");
+            CHECK(scar_io_load_fits_f32(path, 1, &t) != 0, "T15-3 MEF-10 duplicate NAXIS rejected");
+            memset(mef + 3u * 2880u + 800u, ' ', 160u);
+            memcpy(mef + 3u * 2880u + 800u, "END     ", 8u);
+
+            /* MEF-11: Missing NAXIS2 when NAXIS=2 rejected fail-closed */
+            memset(mef + 3u * 2880u + 320u, ' ', 80u);
+            CHECK(write_tmp_bytes(path, mef, 5u * 2880u) == 0, "T15-3 MEF-11 write missing NAXIS2");
+            CHECK(scar_io_load_fits_f32(path, 1, &t) != 0, "T15-3 MEF-11 missing NAXIS2 rejected");
+            memcpy(mef + 3u * 2880u + 320u, "NAXIS2  =                    2", 30u);
+
+            /* MEF-12: EXTEND = F with trailing extensions rejected fail-closed */
+            memcpy(mef + 0u * 2880u + 240u, "EXTEND  =                    F", 30u);
+            CHECK(write_tmp_bytes(path, mef, 5u * 2880u) == 0, "T15-3 MEF-12 write EXTEND=F");
+            CHECK(scar_io_load_fits_f32(path, 1, &t) != 0, "T15-3 MEF-12 EXTEND=F with extensions rejected");
+            memcpy(mef + 0u * 2880u + 240u, "EXTEND  =                    T", 30u);
+
+            /* MEF-13: GROUPS = T rejected fail-closed */
+            memcpy(mef + 0u * 2880u + 320u, "GROUPS  =                    T", 30u);
+            memcpy(mef + 0u * 2880u + 400u, "END     ", 8u);
+            CHECK(write_tmp_bytes(path, mef, 5u * 2880u) == 0, "T15-3 MEF-13 write GROUPS=T");
+            CHECK(scar_io_load_fits_f32(path, 1, &t) != 0, "T15-3 MEF-13 GROUPS=T rejected");
+            memset(mef + 0u * 2880u + 320u, ' ', 160u);
+            memcpy(mef + 0u * 2880u + 320u, "END     ", 8u);
+
+            /* MEF-14: duplicate SIMPLE in Primary HDU rejected */
+            memcpy(mef + 0u * 2880u + 320u, "SIMPLE  =                    F", 30u);
+            memcpy(mef + 0u * 2880u + 400u, "END     ", 8u);
+            CHECK(write_tmp_bytes(path, mef, 5u * 2880u) == 0, "T15-3 MEF-14 write dup SIMPLE");
+            CHECK(scar_io_load_fits_f32(path, 1, &t) != 0, "T15-3 MEF-14 duplicate SIMPLE rejected");
+            memset(mef + 0u * 2880u + 320u, ' ', 160u);
+            memcpy(mef + 0u * 2880u + 320u, "END     ", 8u);
+
+            /* MEF-15: embedded NUL in header card rejected */
+            memcpy(mef + 0u * 2880u + 320u, "COMMENT ", 8u);
+            mef[0u * 2880u + 330u] = '\0';
+            memcpy(mef + 0u * 2880u + 400u, "END     ", 8u);
+            CHECK(write_tmp_bytes(path, mef, 5u * 2880u) == 0, "T15-3 MEF-15 write NUL card");
+            CHECK(scar_io_load_fits_f32(path, 1, &t) != 0, "T15-3 MEF-15 embedded NUL card rejected");
+            memset(mef + 0u * 2880u + 320u, ' ', 160u);
+            memcpy(mef + 0u * 2880u + 320u, "END     ", 8u);
+
+            /* MEF-16: contradictory NAXIS3 beyond NAXIS=2 rejected */
+            memcpy(mef + 3u * 2880u + 800u, "NAXIS3  =                    2", 30u);
+            memcpy(mef + 3u * 2880u + 880u, "END     ", 8u);
+            CHECK(write_tmp_bytes(path, mef, 5u * 2880u) == 0, "T15-3 MEF-16 write extra NAXIS3");
+            CHECK(scar_io_load_fits_f32(path, 1, &t) != 0, "T15-3 MEF-16 extra NAXIS3 beyond NAXIS=2 rejected");
+
+            /* Law 10 I/O helpers: scar_file_is_absent_enoent & scar_path_in_dir_may_alias */
+            CHECK(scar_file_is_absent_enoent(path) == 0, "T15-3 existing file not ENOENT");
+            CHECK(scar_file_is_absent_enoent("/tmp") == 0, "T15-3 directory not ENOENT");
+            char alias_dir[512], alias_sub[576], alias_tgt[576], alias_lnk[512], alias_disj[512];
+            CHECK(scar_fmt_tmp_path(alias_dir, sizeof(alias_dir), "scar_t15_dir_%lu", (unsigned long)getpid()) == 0,
+                  "T15-3 fmt alias_dir");
+            CHECK(scar_fmt_tmp_path(alias_lnk, sizeof(alias_lnk), "scar_t15_lnk_%lu", (unsigned long)getpid()) == 0,
+                  "T15-3 fmt alias_lnk");
+            CHECK(scar_fmt_tmp_path(alias_disj, sizeof(alias_disj), "scar_t15_dir_%lu_other/out.txt", (unsigned long)getpid()) == 0,
+                  "T15-3 fmt alias_disj");
+            (void)rmdir(alias_dir);
+            (void)unlink(alias_lnk);
+            CHECK(mkdir(alias_dir, 0700) == 0, "T15-3 mkdir alias_dir");
+            snprintf(alias_sub, sizeof(alias_sub), "%s/nonexistent_sub/audit.txt", alias_dir);
+            snprintf(alias_tgt, sizeof(alias_tgt), "%s/target.txt", alias_dir);
+            CHECK(symlink(alias_tgt, alias_lnk) == 0, "T15-3 symlink into alias_dir");
+            CHECK(scar_path_in_dir_may_alias(alias_tgt, alias_dir) == 1, "T15-3 direct child inside dir aliased");
+            CHECK(scar_path_in_dir_may_alias(alias_sub, alias_dir) == 1, "T15-3 non-existent subdir inside dir aliased");
+            CHECK(scar_path_in_dir_may_alias(alias_lnk, alias_dir) == 1, "T15-3 external symlink into dir aliased");
+            CHECK(scar_path_in_dir_may_alias(alias_disj, alias_dir) == 0, "T15-3 sibling prefix dir NOT aliased");
+            {
+                /* Existing file with altered directory casing on case-insensitive FS (e.g., macOS APFS) */
+                const uint8_t one_byte = 0x5Au;
+                CHECK(write_tmp_bytes(alias_tgt, &one_byte, 1u) == 0, "T15-3 write alias_tgt");
+                char alias_upper[576];
+                size_t tl = strlen(alias_tgt);
+                if (tl < sizeof(alias_upper)) {
+                    for (size_t ci = 0u; ci <= tl; ++ci) {
+                        char ch = alias_tgt[ci];
+                        if (ch >= 'a' && ch <= 'z') ch = (char)(ch - ('a' - 'A'));
+                        alias_upper[ci] = ch;
+                    }
+                    struct stat st_up;
+                    if (stat(alias_upper, &st_up) == 0) {
+                        CHECK(scar_path_in_dir_may_alias(alias_upper, alias_dir) == 1,
+                              "T15-3 existing file with altered dir casing aliased on case-insensitive FS");
+                    }
+                }
+                (void)unlink(alias_tgt);
+            }
+            (void)unlink(alias_lnk);
+            (void)rmdir(alias_dir);
+
+            free(mef);
+        }
         remove(path);
+        CHECK(scar_file_is_absent_enoent(path) == 1, "T15-3 removed file is ENOENT");
     }
 
     /* 4. NetCDF-3 (C2, H5, M3, S3-BUG-02) */

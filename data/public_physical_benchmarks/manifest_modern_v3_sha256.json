@@ -1,0 +1,110 @@
+[
+  {
+    "id": "nasa_jwst_miri_f1000w_i2d",
+    "filename": "jwst_miri_f1000w_i2d.fits",
+    "url": "https://mast.stsci.edu/api/v0.1/Download/file?uri=mast:JWST/product/jw07671-o063_t001_miri_f1000w-sub256_i2d.fits",
+    "domain": "Space Mid-Infrared Astrophysics (NASA/ESA/CSA JWST MIRI F1000W 10 um Level-3 Calibrated 2D Image, BD+60 1753, DATE-OBS 2026-04-29)",
+    "era": "modern_v3_2021_2026",
+    "supersedes": "spitzer_irac.fits",
+    "citation": "Wright et al. (2023), PASP 135, 048003 (JWST MIRI); STScI MAST JWST Program 7671 (V07671063001P0000000006101).",
+    "license": "CC-BY-4.0 / NASA-ESA-CSA MAST Public Domain Archival Data",
+    "bytes": 2638080,
+    "sha256": "587059baa2f79f8a87fc59d584304c88233327cb32615618358aae6722e1da32"
+  },
+  {
+    "id": "nasa_jwst_miri_mrs_ch4_s3d",
+    "filename": "jwst_miri_mrs_ch4_s3d.fits",
+    "url": "https://mast.stsci.edu/api/v0.1/Download/file?uri=mast:JWST/product/jw01171-o002_t001_miri_ch4-short_s3d.fits",
+    "domain": "Space 3D Integral Field Spectroscopy (NASA/ESA/CSA JWST MIRI MRS Ch4-SHORT Level-3 3D Spectral Cube [544 x 35 x 33], MJy/sr, DATE-OBS 2022-04-13 commissioning, CAL_VER 1.11.4)",
+    "era": "modern_v3_2021_2026",
+    "supersedes": "l1448_13co.fits",
+    "citation": "Argyriou et al. (2023), A&A 675, A111 (JWST MIRI MRS); STScI MAST JWST Program 1171 (V01171002001P0000000002101).",
+    "license": "CC-BY-4.0 / NASA-ESA-CSA MAST Public Domain Archival Data",
+    "bytes": 10235520,
+    "sha256": "c1f7f2b31424eccac863ce5802ed991307253aa45fc08935136a745168ebb4c8"
+  },
+  {
+    "id": "mpe_erosita_dr1_ovii_tm8",
+    "filename": "erosita_dr1_ovii_tm8_ratesmap.fits",
+    "url": "https://erosita.mpe.mpg.de/dr1/AllSkySurveyData_dr1/HalfSkyMaps_dr1/maps_zheng/rat_0.534_0.616_keV_tm8.fits",
+    "domain": "High-Energy X-Ray Astrophysics (SRG/eROSITA eRASS1 DR1 2024 O VII 0.534-0.616 keV Western Galactic Hemisphere Half-Sky Rates Map [2100 x 2100], TM8 = TM1+2+3+4+6, counts/s/deg^2)",
+    "era": "modern_v3_2021_2026",
+    "supersedes": "rosat_allsky_xray.fits",
+    "citation": "Merloni et al. (2024), A&A 682, A34 (eRASS1 DR1); Zheng et al. (2024), A&A 681, A77 (MPE eROSITA Half-Sky Maps).",
+    "license": "CC-BY-4.0 / MPE eROSITA-DE DR1 Public Release",
+    "bytes": 17642880,
+    "sha256": "3b63fafc6812d3e709adb852016c94823c3fc967a2ee9e9af77c85804fc5d3ff"
+  },
+  {
+    "id": "noaa_oisst_v21_ltm_1991_2020",
+    "filename": "noaa_oisst_v21_ltm_1991_2020.nc",
+    "url": "https://psl.noaa.gov/thredds/ncss/grid/Datasets/noaa.oisst.v2.highres/sst.mon.ltm.1991-2020.nc?var=sst&time_start=0001-01-01T00:00:00Z&time_end=0001-12-01T00:00:00Z&horizStride=2&accept=netcdf",
+    "domain": "Climate & Physical Oceanography (NOAA/NCEI OISST v2.1 AVHRR+VIIRS 1991-2020 Monthly Climatology [12, 360, 720], 0.5-deg stride-2, 4x v2 grid points)",
+    "era": "modern_v3_2021_2026",
+    "supersedes": "noaa_oisst_v2_ltm.nc",
+    "citation": "Huang et al. (2021), J. Climate 34(8), 2923-2939, DOI: 10.1175/JCLI-D-20-0166.1 (NOAA/NCEI OISST v2.1 via NOAA PSL THREDDS NCSS NetCDF-3).",
+    "license": "U.S. Government Public Domain (NOAA/NCEI & NOAA PSL)",
+    "bytes": 12449396,
+    "sha256": "3984fccfb774414634f939435e45fded0c303c9238fb82c678cd77017fe54bfc"
+  },
+  {
+    "id": "noaa_oisst_v21_lsmask",
+    "filename": "noaa_oisst_v21_lsmask.nc",
+    "url": "https://psl.noaa.gov/thredds/ncss/grid/Datasets/noaa.oisst.v2.highres/lsmask.oisst.nc?var=lsmask&horizStride=2&accept=netcdf",
+    "domain": "Global Continental Land-Sea Mask (NOAA OISST v2.1 Matched [1, 360, 720] Grid)",
+    "era": "modern_v3_2021_2026",
+    "supersedes": "noaa_oisst_v2_lsmask.nc",
+    "citation": "Huang et al. (2021), J. Climate 34(8), 2923-2939 (NOAA/NCEI OISST v2.1 via NOAA PSL THREDDS NCSS NetCDF-3).",
+    "license": "U.S. Government Public Domain (NOAA/NCEI & NOAA PSL)",
+    "bytes": 1043428,
+    "sha256": "f661148c59d7fb8f34b44794882d179ce89bec345d30509b2612c3e5822ef094"
+  },
+  {
+    "id": "earthscope_majo_noto_2024_bh3",
+    "filename": "earthscope_majo_noto_2024_bh3.geocsv",
+    "url": "https://service.earthscope.org/fdsnws/dataselect/1/query?net=IU&sta=MAJO&loc=00&cha=BHZ,BH1,BH2&start=2024-01-01T07:05:00&end=2024-01-01T07:38:00&format=geocsv",
+    "domain": "Global Broadband Seismology (EarthScope NGF / USGS IU.MAJO 2024-01-01 Mw 7.5 Noto Peninsula 3-Axis BHZ/BH1/BH2, 40 Hz)",
+    "era": "modern_v3_2021_2026",
+    "supersedes": "iris_anmo_tohoku_2011_bh3.geocsv",
+    "citation": "Albuquerque Seismological Laboratory / USGS (1988), Global Seismograph Network (GSN - IU), DOI: 10.7914/SN/IU; EarthScope NGF FDSNWS.",
+    "license": "CC-BY-4.0 / EarthScope Consortium & USGS Public Domain",
+    "bytes": 8637830,
+    "sha256": "a2ac45ff74246bb9d5ba0bd26f8c2094cc05e424f037e86857598f6da53332bc"
+  },
+  {
+    "id": "ligo_gw230529_o4a_l1_strain",
+    "filename": "ligo_gw230529_o4a_l1_4khz_32s.txt.gz",
+    "url": "https://gwosc.org/eventapi/json/O4_Discovery_Papers/GW230529_181500/v1/L-L1_GWOSC_4KHZ_R1-1369419303-32.txt.gz",
+    "domain": "Gravitational-Wave Interferometry (LIGO Livingston L1 O4a Discovery Paper GW230529_181500 NS-Mass-Gap BH Merger, 4096 Hz, 2024 Release)",
+    "era": "modern_v3_2021_2026",
+    "supersedes": "ligo_gw150914_l1_4khz_32s.txt.gz",
+    "citation": "Abac et al. (LIGO-Virgo-KAGRA Collaboration, 2024), ApJL 970, L34, DOI: 10.3847/2041-8213/ad5beb; GWOSC O4 Discovery Papers.",
+    "license": "CC-BY-4.0 / GWOSC Open Science Data",
+    "bytes": 1274226,
+    "sha256": "2898bd7984f589c314b326211534f07105cdfca0c10d88363b27b21f4c0b90a3"
+  },
+  {
+    "id": "ligo_gw200129_gwtc3_h1_strain",
+    "filename": "ligo_gw200129_gwtc3_h1_4khz_32s.txt.gz",
+    "url": "https://gwosc.org/eventapi/json/GWTC-3-confident/GW200129_065458/v1/H-H1_GWOSC_4KHZ_R1-1264316101-32.txt.gz",
+    "domain": "Gravitational-Wave Interferometry (LIGO Hanford H1 GWTC-3 O3b High-SNR Precessing BBH GW200129_065458, 4096 Hz)",
+    "era": "modern_v3_2021_2026",
+    "supersedes": "ligo_gw150914_h1_4khz_32s.txt.gz",
+    "citation": "Abbott et al. (LIGO-Virgo-KAGRA Collaboration, 2023), Phys. Rev. X 13, 041039 (GWTC-3); GWOSC.",
+    "license": "CC-BY-4.0 / GWOSC Open Science Data",
+    "bytes": 1358982,
+    "sha256": "080d25715072161a090d4601aa4756e692ac474829d92cf532e80dc4ee699d1b"
+  },
+  {
+    "id": "ligo_gw200129_gwtc3_l1_strain",
+    "filename": "ligo_gw200129_gwtc3_l1_4khz_32s.txt.gz",
+    "url": "https://gwosc.org/eventapi/json/GWTC-3-confident/GW200129_065458/v1/L-L1_GWOSC_4KHZ_R1-1264316101-32.txt.gz",
+    "domain": "Gravitational-Wave Interferometry (LIGO Livingston L1 GWTC-3 O3b High-SNR Precessing BBH GW200129_065458, 4096 Hz)",
+    "era": "modern_v3_2021_2026",
+    "supersedes": "ligo_gw150914_l1_4khz_32s.txt.gz",
+    "citation": "Abbott et al. (LIGO-Virgo-KAGRA Collaboration, 2023), Phys. Rev. X 13, 041039 (GWTC-3); GWOSC.",
+    "license": "CC-BY-4.0 / GWOSC Open Science Data",
+    "bytes": 1340422,
+    "sha256": "634513cbb31d7dc0a4d91ae5e84631ca5e100505cab73e7c84937aa41b4d812b"
+  }
+]

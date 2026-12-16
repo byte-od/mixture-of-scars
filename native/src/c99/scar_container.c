@@ -182,6 +182,15 @@ FILE* scar_fopen_regular_ro(const char* path) {
     return f;
 }
 
+int scar_file_is_absent_enoent(const char* path) {
+    if (path == NULL || path[0] == '\0') {
+        return 0; /* Fail-closed: never treat NULL/empty as cleanly absent */
+    }
+    struct stat st;
+    errno = 0;
+    return (lstat(path, &st) != 0 && errno == ENOENT) ? 1 : 0;
+}
+
 int scar_mmap_open(const char* path, int writable, ScarMmapView* out_view) {
     if (out_view != NULL) {
         memset(out_view, 0, sizeof(*out_view));
@@ -272,6 +281,18 @@ static int scar_ascii_strcasecmp(const char* s1, const char* s2) {
         if (c1 != c2) return (int)c1 - (int)c2;
     }
     return (int)(unsigned char)*s1 - (int)(unsigned char)*s2;
+}
+
+static int scar_ascii_strncasecmp(const char* s1, const char* s2, size_t n) {
+    for (size_t i = 0u; i < n; ++i) {
+        unsigned char c1 = (unsigned char)s1[i];
+        unsigned char c2 = (unsigned char)s2[i];
+        if (c1 >= 'A' && c1 <= 'Z') c1 = (unsigned char)(c1 + ('a' - 'A'));
+        if (c2 >= 'A' && c2 <= 'Z') c2 = (unsigned char)(c2 + ('a' - 'A'));
+        if (c1 != c2) return (int)c1 - (int)c2;
+        if (c1 == '\0') return 0;
+    }
+    return 0;
 }
 
 static int scar_canonicalize_path_ex(const char* path, ScarCanonPathInfo* out_info) {
@@ -437,6 +458,7 @@ static int scar_canonicalize_path_ex(const char* path, ScarCanonPathInfo* out_in
         out_info->has_ancestor_id = 1;
         out_info->ancestor_dev = ast.st_dev;
         out_info->ancestor_ino = ast.st_ino;
+        out_info->case_insensitive = scar_fs_ancestor_case_insensitive(res);
     } else {
         size_t split = res_len;
         for (size_t d = 0u; d < missing_depth; ++d) {
@@ -503,6 +525,38 @@ int scar_paths_may_alias(const char* a, const char* b) {
         }
         if ((ia.case_insensitive || ib.case_insensitive) &&
             scar_ascii_strcasecmp(sa_suf, sb_suf) == 0) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+int scar_path_in_dir_may_alias(const char* out_path, const char* dir_path) {
+    if (out_path == NULL || out_path[0] == '\0' || dir_path == NULL || dir_path[0] == '\0') {
+        return 1; /* Fail-closed */
+    }
+    if (scar_paths_may_alias(out_path, dir_path)) {
+        return 1;
+    }
+    ScarCanonPathInfo io, id;
+    /* Fail closed (1) if either path cannot be canonicalized (symlink loop, ENOTDIR, PATH_MAX) */
+    if (scar_canonicalize_path_ex(out_path, &io) != 0 ||
+        scar_canonicalize_path_ex(dir_path, &id) != 0) {
+        return 1;
+    }
+    size_t dlen = strlen(id.canon);
+    size_t olen = strlen(io.canon);
+    if (dlen == 0u) {
+        return 1;
+    }
+    if (dlen == 1u && id.canon[0] == '/') {
+        return 1; /* Root directory contains every canonical path */
+    }
+    int ci = (id.case_insensitive || io.case_insensitive) ? 1 : 0;
+    if (olen >= dlen) {
+        int eq = ci ? (scar_ascii_strncasecmp(io.canon, id.canon, dlen) == 0)
+                    : (strncmp(io.canon, id.canon, dlen) == 0);
+        if (eq && (io.canon[dlen] == '\0' || io.canon[dlen] == '/')) {
             return 1;
         }
     }
