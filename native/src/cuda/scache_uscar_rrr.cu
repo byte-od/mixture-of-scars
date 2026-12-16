@@ -711,15 +711,23 @@ SCAR_DEV void scar_dev_wy_solve_u_warp(
         for (int j = 0; j <= c; ++j) {
             u_acc += (double)s_Lkq[c][j] * (double)s_rhs_warp[warp][j];
         }
-        float u_f = scar_dev_clamp_f64_to_f32(u_acc);
-        s_u_warp[warp][c] = u_f;
-        if (s_u_chunk != nullptr && s < 64u) {
-            s_u_chunk[c][s] = u_f;
-        } else if (g_u_ext != nullptr && s >= 64u) {
-            g_u_ext[(size_t)c * (size_t)d_sub + (size_t)s] = u_f;
-        }
+        s_u_warp[warp][c] = scar_dev_clamp_f64_to_f32(u_acc);
     }
     __syncwarp(SCAR_FULL_WARP_MASK);
+    /* Keep .shared (s_u_chunk) and .global (g_u_ext) writes in disjoint loops so LLVM SimplifyCFG
+     * cannot sink them into a single mixed-address-space phi/store (Law-6). */
+    if (s_u_chunk != nullptr && s < 64u) {
+        for (int c = lane; c < C; c += 32) {
+            s_u_chunk[c][s] = s_u_warp[warp][c];
+        }
+        __syncwarp(SCAR_FULL_WARP_MASK);
+    }
+    if (g_u_ext != nullptr && s >= 64u) {
+        for (int c = lane; c < C; c += 32) {
+            g_u_ext[(size_t)c * (size_t)d_sub + (size_t)s] = s_u_warp[warp][c];
+        }
+        __syncwarp(SCAR_FULL_WARP_MASK);
+    }
 }
 
 /* Single-source warp-parallel causal WY readout: y_c = g_inc * <w_0, q_c> + sum_{j<=c} kq[j][c] * u_j */
