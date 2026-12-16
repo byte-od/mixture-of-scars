@@ -255,3 +255,23 @@
   1. **Profiling por estágio / kernel no Gigante `171,23 MiB` (`d=1536, d_key=768, M=8, B=12, T=512`):** medir a distribuição exata dos `29.58 s/step` (`Chunkwise WY` em `d_key=768 > 64`, fluxo `Cayley–Woodbury` `fwd`+`bwd`, `scar_e8_octad_commit`, `ATLS`/`V1`, readout `Tsallis-1.5`) e atacar cirurgicamente os maiores consumidores reais.
   2. **Diagnóstico e fechamento `108/108` de `Gate 11.7` (`MoS_WMMA fd=2.37e-03` vs `< 2.0e-3`):** sondar as 6 derivadas em `eps={1e-3, 3e-3, 5e-3}` na H100/A100 para isolar ruído de diferenças finitas FP32 vs divergência analítica e certificar `108/108 PASS`.
   3. **Split-K para `scar_cuda_gram_sym_f32_async` *tall-skinny* (`rows << cols`, ex. `[64x65536]`):** elevar ocupação de `3` CTAs para `100%` dos SMs em matrizes científicas estreitas mantendo erro `< 5e-5`.
+
+---
+
+## 21. Horizonte H1 Ativo (Auditado `3/3 VERDICT: CLEAN_ZERO_BUGS`): PoC Pública `Qwen3-32B` em `Gosset E8-MultiShell` & Melhorias de Escala Titan (`Apple Metal Zero-Copy` + `SC2DSCAR v2`)
+
+> **Documentos Canônicos Auditados (`3/3 CLEAN_ZERO_BUGS` — Pair Reviewer, Desafiante Especialista & Sovereign Auditor):**
+> - Plano Técnico v3 completo: [docs/POC_QWEN3_32B_GOSSET_E8_PLAN.md](../docs/POC_QWEN3_32B_GOSSET_E8_PLAN.md)
+> - Painel Consolidado & Roadmap Interativo (`70` itens): [docs/scar_consolidado_e_roadmap.html](../docs/scar_consolidado_e_roadmap.html)
+
+- **5 Frentes H1 Planejadas sob Precedência DRY-First (`AGENTS.md §§1–6`, Leis 1–10):**
+  1. **PoC Pública `Qwen3-32B` em `Gosset E8-MultiShell` + Cicatriz `INT4 Block-64` no MacBook Pro M2 Pro 16 GB (`rm_h1_poc_qwen3_e8`):**
+     - Comprimir o checkpoint aberto Apache 2.0 `Qwen/Qwen3-32B` (`32,762B` params, `65,52 GB` `BF16`, dimensões múltiplas exatas de `1024`) para **`7,40 GB` (`6,89 GiB`, Variante A+)** / **`6,52 GB` (`6,08 GiB`, Variante A-Compacta)** e executar 100% offline sem Python a **`~18–21 tok/s`** (`9,61 GB` / `8,95 GiB` RAM total a `32k` ctx, `7,05 GiB` livres, zero swap) com calibração CUDA pura Zero-STE (`Block-8 LDLQ` + `UVV` discreto), manifesto Lei 1 `SCARQW31` (`scar_spans64_verify_disjoint` + `O_EXCL` Lei 10), KV assimétrico `K4/V2 D4` + sinks `FP16`, cartucho `.uscar v2` + wipe GDPR `0x00` `< 100 µs` e benchmark pareado contra `llama.cpp`. *(Transparência `§1`: demonstra os operadores soberanos sobre checkpoint aberto externo, sem misturar com o motor `MoS + SCache` treinado do zero.)*
+  2. **`Gosset E8-MultiShell` (`+2-bit` Radial Diádico 0-ULP por Octade) & `FWHT-1024` em SRAM (`rm_h1_e8_multishell`):**
+     - Supera o Teorema 1 (Zona Morta $H_8$: `93,75%` dos cones $E_8$ nunca atingem a casca $H_8$) usando 4 níveis diádicos 0-ULP não-nulos `{0.50, 0.8125, 1.125, 1.625}` + vácuo `c_lut_e8[0x00]` (**5 cascas efetivas**, `>0,994` ef. radial, `3,25×` span, `5,09 -> 5,75 dB` SQNR) e `FWHT-1024` nos mesmos `4 KiB` de SRAM (`s_xrot4[256]`), via subflags `SC2DSCAR v2` (`0x0200u..0x2000u`, `KNOWN_MASK = 0x3FFFu`) + `SCAR_SCI2D_CODEC_INT4_BLK64 = 2u` + `COL_SPIKE_FP16`.
+  3. **Otimização Metal GEMM `E8+Cicatriz`: Pré-Estágio `1-TG`, FMA `half4`, `encode_metal_oblique_proj_into` Zero-Sync & Remoção do Teto `256-TG` (`rm_h1_metal_gemm_prestage`):**
+     - Elimina releituras redundantes `20×–256×` de `TA`, ativa `s_yacc` em vocabulários `> 65k` (`rows_per_tile=594` no `lm_head`), funde `QKV` e `GateUp+SwiGLU` (`449 -> 257` GEMMs/tok) e extrai `encode_metal_oblique_proj_into(enc, ...)` em `scar_metal_loader.h` para manter estritamente `1 MTLCommandBuffer`/tok Zero-Sync (`0` `[cmd waitUntilCompleted]` intermediários).
+  4. **Fatiamento Multi-Janela `mmap` (`<= 2 GiB`) em `ZeroCopyMappedFile` & Promoção DRY Metal (`rm_h1_metal_mmap_windows`):**
+     - Promove `ZeroCopyMappedFile` (fatiado em janelas `<= min(maxBufferLength/2, 2 GiB)` alinhadas a `16 KiB`, `__strong id<MTLBuffer>*` + `@autoreleasepool`) e os helpers Metal do Estado 2 → Estado 1 em `scar_metal_loader.h`, registrando-os em `dry_catalog/cat_e3_metal_msl.md` (`sync_dry_catalog_index.sh`, `0 E3`).
+  5. **Blindagem Fail-Closed de `d_world > 4096` & Projeção Harmônica em `k_uscar_v2_query_o1` (`rm_h1_uscar_dw_guard`):**
+     - Substitui o retorno silencioso `if (Dw > 4096u) return;` por validação host fail-closed + projeção determinística Zero-Gaussiana `scar_build_harmonic_unit_frame_f32` (`5120 -> 512/1024`, `5×–10×` menos RAM em cartuchos `.uscar v2`).
