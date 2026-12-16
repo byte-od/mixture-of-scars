@@ -1,0 +1,6 @@
+bench_paper0_math
+out/
+*.o
+*.dSYM/
+__pycache__/
+.DS_Store
