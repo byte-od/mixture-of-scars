@@ -247,6 +247,42 @@ SCAR_HD double scar_bilateral_rel_elem_ref_f64(
     return (abs_orig > base_ref) ? abs_orig : base_ref;
 }
 
+/* Single-source scalar FP64 bilateral Ruiz 2^E + FP16 equilibration with optional [0.25, 4.0] deadband (C99 & CUDA) */
+SCAR_HD void scar_sci2d_ruiz_equilibrate_elem_f64(
+    double a,
+    int use_deadband,
+    uint16_t* out_m_f16,
+    int16_t* out_exp2,
+    float* out_m_q
+) {
+    if (a > 0.0 && scar_isfinite_f64(a) &&
+        (!use_deadband || a < SCAR_SCI2D_RUIZ_ID_LO_F64 || a > SCAR_SCI2D_RUIZ_ID_HI_F64)) {
+        uint16_t mf = SCAR_FP16_ONE_BITS;
+        int16_t  ef = 0;
+        float    mq = 1.0f;
+        scar_equilibrate_amax_2e_f64_f16(a, &mf, &ef, &mq);
+        *out_m_f16 = mf;
+        *out_exp2  = ef;
+        *out_m_q   = mq;
+    } else {
+        *out_m_f16 = SCAR_FP16_ONE_BITS;
+        *out_exp2  = 0;
+        *out_m_q   = 1.0f;
+    }
+}
+
+/* Single-source bilateral Ruiz column-first spread decision (> 1e35 col spread & col > row; C99 & CUDA) */
+SCAR_HD int scar_sci2d_ruiz_choose_col_first_f64(
+    double row_max_a,
+    double row_min_nz,
+    double col_max_a,
+    double col_min_nz
+) {
+    double row_spread = (row_max_a > 0.0 && row_min_nz < DBL_MAX) ? (row_max_a / row_min_nz) : 1.0;
+    double col_spread = (col_max_a > 0.0 && col_min_nz < DBL_MAX) ? (col_max_a / col_min_nz) : 1.0;
+    return (col_spread > SCAR_SCI2D_RUIZ_COL_SPREAD_THRESH_F64 && col_spread > row_spread) ? 1 : 0;
+}
+
 /* Fail-closed tolerance validator shared across SC2DSCAR v2, SCARNDv1 & SZR6 v2 (R2-ADV-02):
  * Rejects NaN, +/-Inf, or negative values in max_rel_err / abs_tolerance via pure IEEE-754
  * bit inspection (no <math.h> isfinite dependency in CUDA/device headers). */

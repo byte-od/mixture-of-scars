@@ -32,17 +32,21 @@
 #include <string.h>
 #include <unistd.h>
 
-using MetalSci2DGatherParams = ScarGpuSci2DGatherParams;
-using MetalSci2DQuantParams  = ScarGpuSci2DQuantParams;
-using MetalObliqueProjParams = ScarGpuObliqueProjParams;
-using MetalNdSynthParams     = ScarGpuNdSynthParams;
-using MetalNdProjParams      = ScarGpuNdProjParams;
-using MetalSzr6UnpackParams  = ScarGpuSzr6UnpackParams;
+using MetalSci2DGatherParams  = ScarGpuSci2DGatherParams;
+using MetalSci2DQuantParams   = ScarGpuSci2DQuantParams;
+using MetalObliqueProjParams  = ScarGpuObliqueProjParams;
+using MetalNdSynthParams      = ScarGpuNdSynthParams;
+using MetalNdProjParams       = ScarGpuNdProjParams;
+using MetalSzr6UnpackParams   = ScarGpuSzr6UnpackParams;
+using MetalSci2DEncPrepParams = ScarGpuSci2DEncPrepParams;
+using MetalSci2DEncRecParams  = ScarGpuSci2DEncRecParams;
+using MetalNdGramParams       = ScarGpuNdGramParams;
 
 static const char* const kSciMetalKernelNames[] = {
     "scar_metal_sci2d_gather_kernel",
     "scar_metal_sci2d_decode_kernel",
     "scar_metal_sci2d_quantize_blocks_kernel",
+    "scar_metal_sci2d_quantize_blocks_e8_kernel",
     "scar_metal_oblique_proj_apply_kernel",
     "scar_metal_oblique_proj_apply_tiled32_r16_kernel",
     "scar_metal_oblique_proj_apply_tiled32_kernel",
@@ -50,9 +54,17 @@ static const char* const kSciMetalKernelNames[] = {
     "scar_metal_nd_apply_spikes3d_kernel",
     "scar_metal_nd_project_3d_kernel",
     "scar_metal_szr6_v2_unpack_kernel",
-    "scar_metal_szr6_v2_apply_patches_kernel"
+    "scar_metal_szr6_v2_apply_patches_kernel",
+    "scar_metal_sci2d_enc_classify_infill_amax_kernel",
+    "scar_metal_sci2d_enc_ruiz_pass1_kernel",
+    "scar_metal_sci2d_enc_ruiz_pass2_amax_kernel",
+    "scar_metal_sci2d_enc_ruiz_pass2_finalize_kernel",
+    "scar_metal_sci2d_enc_ruiz_apply_pad64_kernel",
+    "scar_metal_sci2d_enc_rec_bits_kernel",
+    "scar_metal_nd_gram_kernel"
 };
 static constexpr size_t kSciMetalKernelCount = sizeof(kSciMetalKernelNames) / sizeof(kSciMetalKernelNames[0]);
+static constexpr size_t kMetalSciGridStrideCap = 512u;
 
 /* Single-source Metal AOT/JIT loader shared via scar_metal_loader.h (PAIR-03) */
 static id<MTLLibrary> scar_metal_load_shared_library(id<MTLDevice> device) {
@@ -74,6 +86,7 @@ struct MetalSciContext {
     id<MTLComputePipelineState> pso_gather;
     id<MTLComputePipelineState> pso_decode;
     id<MTLComputePipelineState> pso_quant;
+    id<MTLComputePipelineState> pso_quant_e8;
     id<MTLComputePipelineState> pso_oblique_proj;
     id<MTLComputePipelineState> pso_oblique_proj_tiled32_r16;
     id<MTLComputePipelineState> pso_oblique_proj_tiled32;
@@ -82,6 +95,13 @@ struct MetalSciContext {
     id<MTLComputePipelineState> pso_nd_proj_3d;
     id<MTLComputePipelineState> pso_szr6_unpack;
     id<MTLComputePipelineState> pso_szr6_patches;
+    id<MTLComputePipelineState> pso_enc_classify;
+    id<MTLComputePipelineState> pso_enc_ruiz_p1;
+    id<MTLComputePipelineState> pso_enc_ruiz_p2;
+    id<MTLComputePipelineState> pso_enc_ruiz_p2_fin;
+    id<MTLComputePipelineState> pso_enc_ruiz_apply;
+    id<MTLComputePipelineState> pso_enc_rec_bits;
+    id<MTLComputePipelineState> pso_nd_gram;
     id<MTLBuffer>               buf_e8_lut;
     id<MTLBuffer>               buf_d4_lut;
     id<MTLBuffer>               buf_signs64;
@@ -90,8 +110,16 @@ struct MetalSciContext {
 };
 
 static MetalSciContext g_metal_sci = {
-    nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, 0
+    nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, 0
 };
+
+static inline NSUInteger metal_sci_grid1d_cap(size_t n) {
+    return (n < kMetalSciGridStrideCap) ? (NSUInteger)n : (NSUInteger)kMetalSciGridStrideCap;
+}
+
+static inline id<MTLComputePipelineState> metal_sci_quant_pso(uint32_t codec_mode) {
+    return (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? g_metal_sci.pso_quant_e8 : g_metal_sci.pso_quant;
+}
 
 static int ensure_metal_sci_context(void) {
     static dispatch_once_t once_tok;
@@ -125,14 +153,22 @@ static int ensure_metal_sci_context(void) {
             g_metal_sci.pso_gather                   = psos[0];
             g_metal_sci.pso_decode                   = psos[1];
             g_metal_sci.pso_quant                    = psos[2];
-            g_metal_sci.pso_oblique_proj             = psos[3];
-            g_metal_sci.pso_oblique_proj_tiled32_r16 = psos[4];
-            g_metal_sci.pso_oblique_proj_tiled32     = psos[5];
-            g_metal_sci.pso_nd_synth_3d              = psos[6];
-            g_metal_sci.pso_nd_spikes_3d             = psos[7];
-            g_metal_sci.pso_nd_proj_3d               = psos[8];
-            g_metal_sci.pso_szr6_unpack              = psos[9];
-            g_metal_sci.pso_szr6_patches             = psos[10];
+            g_metal_sci.pso_quant_e8                 = psos[3];
+            g_metal_sci.pso_oblique_proj             = psos[4];
+            g_metal_sci.pso_oblique_proj_tiled32_r16 = psos[5];
+            g_metal_sci.pso_oblique_proj_tiled32     = psos[6];
+            g_metal_sci.pso_nd_synth_3d              = psos[7];
+            g_metal_sci.pso_nd_spikes_3d             = psos[8];
+            g_metal_sci.pso_nd_proj_3d               = psos[9];
+            g_metal_sci.pso_szr6_unpack              = psos[10];
+            g_metal_sci.pso_szr6_patches             = psos[11];
+            g_metal_sci.pso_enc_classify             = psos[12];
+            g_metal_sci.pso_enc_ruiz_p1              = psos[13];
+            g_metal_sci.pso_enc_ruiz_p2              = psos[14];
+            g_metal_sci.pso_enc_ruiz_p2_fin          = psos[15];
+            g_metal_sci.pso_enc_ruiz_apply           = psos[16];
+            g_metal_sci.pso_enc_rec_bits             = psos[17];
+            g_metal_sci.pso_nd_gram                  = psos[18];
             g_metal_sci.buf_e8_lut                   = b_e8;
             g_metal_sci.buf_d4_lut                   = b_d4;
             g_metal_sci.buf_signs64                  = b_sg;
@@ -462,8 +498,8 @@ extern "C" int scar_metal_sci2d_quantize_blocks_zerocopy(
         id<MTLBuffer> bufs[7] = {
             in_buf, g_metal_sci.buf_e8_lut, d4_buf, sg_buf, codes_buf, scales_buf, rec_buf
         };
-        if (dispatch_metal_sci_1d(
-                g_metal_sci.pso_quant, bufs, 7u, &params, sizeof(params), (NSUInteger)num_blocks, 64u) != 0) {
+        if (dispatch_metal_sci_1d(metal_sci_quant_pso(codec_mode), bufs, 7u, &params, sizeof(params),
+                                  metal_sci_grid1d_cap(num_blocks), 64u) != 0) {
             return -1;
         }
         if (!codes_zc)  memcpy(out_codes, [codes_buf contents], codes_bytes);
@@ -817,4 +853,329 @@ extern "C" int scar_metal_zarr3_nd_decode_contig_zerocopy(
         if (commit_metal_sci_cmd(cmd, enc, dst_buf, out_buf, out_bytes, out_zc) != 0) return -1;
     }
     return 0;
+}
+
+/* ============================================================================
+ * Round P5: Full End-to-End Apple Metal Zero-Copy SC2DSCAR v2 & SCARNDv1 Encode
+ *           (100% Single-Command-Buffer Zero-Sync r=0 + r>0 & 3D)
+ * ============================================================================ */
+
+static int metal_sci2d_encode_r0_fast(
+    void* user_ctx,
+    const float* src,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t bpr,
+    uint32_t codec_mode,
+    int biorthogonal,
+    int preserve_exact_zeros,
+    int need_rec_bits,
+    uint8_t* out_block_is_g0,
+    uint64_t* out_block_zmask,
+    uint64_t* out_block_nzero,
+    uint64_t* out_block_nan,
+    uint16_t* out_row_m_f16,
+    int16_t* out_row_exp2,
+    float* out_row_m_q,
+    double* out_row_amax_raw,
+    uint16_t* out_col_m_f16,
+    int16_t* out_col_exp2,
+    float* out_col_m_q,
+    double* out_col_amax_raw,
+    uint8_t* out_codes,
+    float* out_scales,
+    uint8_t* out_rec_bits_bytes_opt,
+    uint32_t* out_partial_z_blocks,
+    uint32_t* out_neg_zero_blocks,
+    uint32_t* out_nan_blocks
+) {
+    (void)user_ctx;
+    if (ensure_metal_sci_context() != 0) return -1;
+
+    const size_t numel       = (size_t)rows * (size_t)cols;
+    const size_t num_blocks  = (size_t)rows * (size_t)bpr;
+    if (num_blocks == 0u || num_blocks > SIZE_MAX / (64u * sizeof(float))) return -1;
+    const size_t src_bytes   = numel * sizeof(float);
+    const size_t blk64_bytes = num_blocks * 64u * sizeof(float);
+    const size_t code_stride = (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 8u : 16u;
+    const size_t codes_bytes = num_blocks * code_stride;
+    const size_t scale_bytes = num_blocks * sizeof(float);
+    const size_t mask_bytes  = num_blocks * sizeof(uint64_t);
+    const size_t a2_len      = (size_t)((rows > cols) ? rows : cols);
+
+    @autoreleasepool {
+        size_t max_buf_len = (size_t)[g_metal_sci.dev maxBufferLength];
+        if (src_bytes > max_buf_len || blk64_bytes > max_buf_len ||
+            codes_bytes > max_buf_len || scale_bytes > max_buf_len || mask_bytes > max_buf_len) {
+            return -1;
+        }
+        size_t page_sz = (size_t)getpagesize();
+        id<MTLBuffer> src_buf    = bind_or_stage_mtl_buffer(g_metal_sci.dev, src, src_bytes, page_sz, max_buf_len, true, true, NULL);
+        id<MTLBuffer> xwork_buf  = [g_metal_sci.dev newBufferWithLength:src_bytes options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> blk64_buf  = [g_metal_sci.dev newBufferWithLength:blk64_bytes options:MTLResourceStorageModePrivate];
+        id<MTLBuffer> g0_buf     = [g_metal_sci.dev newBufferWithLength:num_blocks options:MTLResourceStorageModeShared];
+        id<MTLBuffer> zm_buf     = [g_metal_sci.dev newBufferWithLength:mask_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> nzm_buf    = [g_metal_sci.dev newBufferWithLength:mask_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> nm_buf     = [g_metal_sci.dev newBufferWithLength:mask_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> ramax_buf  = [g_metal_sci.dev newBufferWithLength:(size_t)rows * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> camax_buf  = [g_metal_sci.dev newBufferWithLength:(size_t)cols * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> meta_buf   = [g_metal_sci.dev newBufferWithLength:4u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> rm_f16_buf = [g_metal_sci.dev newBufferWithLength:(size_t)rows * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> re_buf     = [g_metal_sci.dev newBufferWithLength:(size_t)rows * sizeof(int16_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> rmq_buf    = [g_metal_sci.dev newBufferWithLength:(size_t)rows * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> cm_f16_buf = [g_metal_sci.dev newBufferWithLength:(size_t)cols * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> ce_buf     = [g_metal_sci.dev newBufferWithLength:(size_t)cols * sizeof(int16_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> cmq_buf    = [g_metal_sci.dev newBufferWithLength:(size_t)cols * sizeof(float) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> a2_enc_buf = [g_metal_sci.dev newBufferWithLength:a2_len * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> codes_buf  = [g_metal_sci.dev newBufferWithLength:codes_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> scales_buf = [g_metal_sci.dev newBufferWithLength:scale_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> rec_u_buf  = need_rec_bits
+            ? [g_metal_sci.dev newBufferWithLength:src_bytes options:MTLResourceStorageModeShared]
+            : g_metal_sci.buf_dummy64;
+        if (!src_buf || !xwork_buf || !blk64_buf || !g0_buf || !zm_buf || !nzm_buf || !nm_buf ||
+            !ramax_buf || !camax_buf || !meta_buf || !rm_f16_buf || !re_buf || !rmq_buf ||
+            !cm_f16_buf || !ce_buf || !cmq_buf || !a2_enc_buf || !codes_buf || !scales_buf || !rec_u_buf) {
+            return -1;
+        }
+        memset([ramax_buf contents],  0, (size_t)rows * sizeof(uint32_t));
+        memset([camax_buf contents],  0, (size_t)cols * sizeof(uint32_t));
+        memset([meta_buf contents],   0, 4u * sizeof(uint32_t));
+        memset([a2_enc_buf contents], 0, a2_len * sizeof(uint32_t));
+
+        MetalSci2DEncPrepParams pp;
+        scar_sci2d_build_enc_prep_params(rows, cols, bpr, preserve_exact_zeros, (uint32_t)num_blocks, 0u, &pp);
+        const NSUInteger blk_grid  = metal_sci_grid1d_cap(num_blocks);
+        const NSUInteger elem_grid = metal_sci_grid1d_cap((size_t)scar_core_ceil_div_256_u64((uint64_t)numel));
+
+        /* 100% Zero-Sync Single Command Buffer: Classify -> Ruiz P1 -> Ruiz P2 -> Ruiz P2 Fin -> Apply -> Quant -> RecBits */
+        id<MTLCommandBuffer> cmd = [g_metal_sci.queue commandBuffer];
+        if (!cmd) return -1;
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        if (!enc) return -1;
+
+        id<MTLBuffer> cbufs[9] = {
+            src_buf, xwork_buf, g0_buf, zm_buf, nzm_buf, nm_buf, ramax_buf, camax_buf, meta_buf
+        };
+        encode_metal_sci_stage(enc, g_metal_sci.pso_enc_classify, cbufs, NULL, 9u, &pp, sizeof(pp), MTLSizeMake(blk_grid, 1, 1), 64u);
+
+        id<MTLBuffer> p1bufs[9] = {
+            ramax_buf, camax_buf, meta_buf, rm_f16_buf, re_buf, rmq_buf, cm_f16_buf, ce_buf, cmq_buf
+        };
+        encode_metal_sci_stage(enc, g_metal_sci.pso_enc_ruiz_p1, p1bufs, NULL, 9u, &pp, sizeof(pp), MTLSizeMake(1, 1, 1), SCAR_GPU_1D_BLOCK_256);
+
+        id<MTLBuffer> p2bufs[9] = {
+            xwork_buf, rmq_buf, re_buf, ramax_buf, cmq_buf, ce_buf, camax_buf, meta_buf, a2_enc_buf
+        };
+        encode_metal_sci_stage(enc, g_metal_sci.pso_enc_ruiz_p2, p2bufs, NULL, 9u, &pp, sizeof(pp), MTLSizeMake(elem_grid, 1, 1), SCAR_GPU_1D_BLOCK_256);
+
+        id<MTLBuffer> f2bufs[8] = {
+            a2_enc_buf, meta_buf, rm_f16_buf, re_buf, rmq_buf, cm_f16_buf, ce_buf, cmq_buf
+        };
+        encode_metal_sci_stage(enc, g_metal_sci.pso_enc_ruiz_p2_fin, f2bufs, NULL, 8u, &pp, sizeof(pp), MTLSizeMake(1, 1, 1), SCAR_GPU_1D_BLOCK_256);
+
+        id<MTLBuffer> abufs[9] = {
+            xwork_buf, g0_buf, rmq_buf, re_buf, ramax_buf, cmq_buf, ce_buf, camax_buf, blk64_buf
+        };
+        encode_metal_sci_stage(enc, g_metal_sci.pso_enc_ruiz_apply, abufs, NULL, 9u, &pp, sizeof(pp), MTLSizeMake(blk_grid, 1, 1), 64u);
+
+        MetalSci2DQuantParams qp;
+        scar_sci2d_build_quant_params((uint32_t)num_blocks, codec_mode, biorthogonal, 1, 0, 1, 1, &qp);
+        id<MTLBuffer> qbufs[7] = {
+            blk64_buf, g_metal_sci.buf_e8_lut, g_metal_sci.buf_d4_lut, g_metal_sci.buf_signs64,
+            codes_buf, scales_buf, g_metal_sci.buf_dummy64
+        };
+        encode_metal_sci_stage(enc, metal_sci_quant_pso(codec_mode), qbufs, NULL, 7u, &qp, sizeof(qp), MTLSizeMake(blk_grid, 1, 1), 64u);
+
+        if (need_rec_bits) {
+            MetalSci2DEncRecParams rp;
+            scar_sci2d_build_enc_rec_params(rows, cols, bpr, 0u, (uint32_t)num_blocks, codec_mode, &rp);
+            id<MTLBuffer> rbufs[14] = {
+                codes_buf, scales_buf, g_metal_sci.buf_e8_lut, g_metal_sci.buf_d4_lut, g_metal_sci.buf_signs64,
+                g0_buf, zm_buf, nzm_buf, nm_buf,
+                rm_f16_buf, re_buf, cm_f16_buf, ce_buf, rec_u_buf
+            };
+            encode_metal_sci_stage(enc, g_metal_sci.pso_enc_rec_bits, rbufs, NULL, 14u, &rp, sizeof(rp), MTLSizeMake(blk_grid, 1, 1), 64u);
+        }
+
+        if (commit_metal_sci_cmd(cmd, enc, NULL, nil, 0u, true) != 0) return -1;
+
+        const uint32_t* h_meta  = (const uint32_t*)[meta_buf contents];
+        const uint32_t* h_ramax = (const uint32_t*)[ramax_buf contents];
+        const uint32_t* h_camax = (const uint32_t*)[camax_buf contents];
+        *out_partial_z_blocks = h_meta[0];
+        *out_neg_zero_blocks  = h_meta[1];
+        *out_nan_blocks       = h_meta[2];
+        for (uint32_t r = 0u; r < rows; ++r) out_row_amax_raw[r] = scar_f32_abs_bits_to_f64(h_ramax[r] & 0x7FFFFFFFu);
+        for (uint32_t c = 0u; c < cols; ++c) out_col_amax_raw[c] = scar_f32_abs_bits_to_f64(h_camax[c] & 0x7FFFFFFFu);
+
+        memcpy(out_block_is_g0, [g0_buf contents],     num_blocks);
+        memcpy(out_block_zmask, [zm_buf contents],     mask_bytes);
+        memcpy(out_block_nzero, [nzm_buf contents],    mask_bytes);
+        memcpy(out_block_nan,   [nm_buf contents],     mask_bytes);
+        memcpy(out_row_m_f16,   [rm_f16_buf contents], (size_t)rows * sizeof(uint16_t));
+        memcpy(out_row_exp2,    [re_buf contents],     (size_t)rows * sizeof(int16_t));
+        memcpy(out_row_m_q,     [rmq_buf contents],    (size_t)rows * sizeof(float));
+        memcpy(out_col_m_f16,   [cm_f16_buf contents], (size_t)cols * sizeof(uint16_t));
+        memcpy(out_col_exp2,    [ce_buf contents],     (size_t)cols * sizeof(int16_t));
+        memcpy(out_col_m_q,     [cmq_buf contents],    (size_t)cols * sizeof(float));
+        memcpy(out_codes,       [codes_buf contents],  codes_bytes);
+        memcpy(out_scales,      [scales_buf contents], scale_bytes);
+        if (need_rec_bits && out_rec_bits_bytes_opt != NULL) {
+            memcpy(out_rec_bits_bytes_opt, [rec_u_buf contents], src_bytes);
+        }
+    }
+    return 0;
+}
+
+static int metal_sci2d_quantize_padded_2d(
+    void* user_ctx,
+    const float* x_res_eq,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t bpr,
+    uint32_t codec_mode,
+    int biorthogonal,
+    const float (*d4_lut_opt)[4],
+    const uint8_t* block_is_g0,
+    uint8_t* out_codes,
+    float* out_scales,
+    float* out_rec_res_eq
+) {
+    (void)user_ctx;
+    const size_t num_blocks = (size_t)rows * (size_t)bpr;
+    if (num_blocks == 0u || num_blocks > SIZE_MAX / (64u * sizeof(float))) return -1;
+    const size_t blk64_numel = num_blocks * 64u;
+
+    float* pad_in  = (float*)malloc(blk64_numel * sizeof(float));
+    float* pad_rec = (float*)malloc(blk64_numel * sizeof(float));
+    if (!pad_in || !pad_rec) {
+        free(pad_in);
+        free(pad_rec);
+        return -1;
+    }
+    scar_sci2d_pack_padded64_from_2d(x_res_eq, block_is_g0, rows, cols, bpr, pad_in);
+    int rc = scar_metal_sci2d_quantize_blocks_zerocopy(
+        pad_in, num_blocks, codec_mode, biorthogonal, 1, 0,
+        d4_lut_opt, scar_sci_get_default_signs64(), out_codes, out_scales, pad_rec
+    );
+    if (rc == 0) {
+        scar_sci2d_unpack_padded64_to_2d(
+            pad_rec, block_is_g0, rows, cols, bpr, codec_mode, out_codes, out_scales, out_rec_res_eq
+        );
+    }
+    free(pad_in);
+    free(pad_rec);
+    return rc;
+}
+
+extern "C" size_t scar_metal_sci2d_encode_zerocopy(
+    const float* src,
+    uint32_t rows,
+    uint32_t cols,
+    const ScarSci2DConfig* cfg,
+    uint8_t* dst,
+    size_t dst_cap
+) {
+    if (ensure_metal_sci_context() != 0) return 0u;
+    ScarSci2DEncBackendOps ops;
+    ops.user_ctx           = NULL;
+    ops.encode_r0_fast     = metal_sci2d_encode_r0_fast;
+    ops.quantize_padded_2d = metal_sci2d_quantize_padded_2d;
+    return scar_sci2d_encode_with_backend(src, rows, cols, cfg, NULL, dst, dst_cap, &ops);
+}
+
+static int metal_nd_gram_3d_hook(
+    void* user_ctx,
+    const float* work_3d,
+    const uint64_t* zfiber_opt,
+    uint32_t d0,
+    uint32_t m_spatial,
+    uint32_t step_m,
+    float gs1,
+    float gs2,
+    double* out_gram_d0xd0
+) {
+    (void)user_ctx;
+    if (ensure_metal_sci_context() != 0) return -1;
+    if (d0 == 0u || m_spatial == 0u || work_3d == NULL || out_gram_d0xd0 == NULL) return -1;
+
+    size_t work_bytes = (size_t)d0 * (size_t)m_spatial * sizeof(float);
+    size_t gram_bytes = (size_t)d0 * (size_t)d0 * 4u * sizeof(float);
+    size_t zf_bytes   = (((size_t)m_spatial + 63u) >> 6) * sizeof(uint64_t);
+
+    @autoreleasepool {
+        size_t max_buf_len = (size_t)[g_metal_sci.dev maxBufferLength];
+        if (work_bytes > max_buf_len || gram_bytes > max_buf_len || (zfiber_opt != NULL && zf_bytes > max_buf_len)) {
+            return -1;
+        }
+        size_t page_sz = (size_t)getpagesize();
+        id<MTLBuffer> w_buf  = bind_or_stage_mtl_buffer(g_metal_sci.dev, work_3d, work_bytes, page_sz, max_buf_len, true, true, NULL);
+        id<MTLBuffer> zf_buf = (zfiber_opt != NULL)
+            ? bind_or_stage_mtl_buffer(g_metal_sci.dev, zfiber_opt, zf_bytes, page_sz, max_buf_len, true, true, NULL)
+            : g_metal_sci.buf_dummy64;
+        id<MTLBuffer> g_buf  = [g_metal_sci.dev newBufferWithLength:gram_bytes options:MTLResourceStorageModeShared];
+        if (!w_buf || !zf_buf || !g_buf) return -1;
+
+        MetalNdGramParams gp;
+        scar_nd_build_gram_params(d0, m_spatial, step_m, (zfiber_opt != NULL) ? 1 : 0, gs1, gs2, &gp);
+
+        id<MTLBuffer> bufs[3] = { w_buf, zf_buf, g_buf };
+        if (dispatch_metal_sci_grid(
+                g_metal_sci.pso_nd_gram, bufs, 3u, &gp, sizeof(gp),
+                MTLSizeMake((NSUInteger)d0, (NSUInteger)d0, 1), SCAR_GPU_1D_BLOCK_256) != 0) {
+            return -1;
+        }
+        const float* gd = (const float*)[g_buf contents];
+        for (size_t idx = 0u; idx < (size_t)d0 * (size_t)d0; ++idx) {
+            float vx = gd[idx * 4u + 0u];
+            float vy = gd[idx * 4u + 1u];
+            int32_t e = 0;
+            memcpy(&e, &gd[idx * 4u + 2u], sizeof(int32_t));
+            out_gram_d0xd0[idx] = ldexp((double)vx + (double)vy, (int)e);
+        }
+    }
+    return 0;
+}
+
+static int metal_nd_project_3d_hook(
+    void* user_ctx, const float* work_3d, const float* u_spec,
+    uint32_t d0, uint32_t m_spatial, uint32_t k_spec, float* out_emap
+) {
+    (void)user_ctx;
+    return scar_metal_nd_project_3d_zerocopy(work_3d, u_spec, d0, m_spatial, k_spec, out_emap);
+}
+
+static size_t metal_nd_encode_2d_hook(
+    void* user_ctx, const float* emap, uint32_t rows, uint32_t cols,
+    const void* cfg_sci2d, uint8_t* dst, size_t dst_cap
+) {
+    (void)user_ctx;
+    return scar_metal_sci2d_encode_zerocopy(emap, rows, cols, (const ScarSci2DConfig*)cfg_sci2d, dst, dst_cap);
+}
+
+static int metal_nd_decode_2d_hook(
+    void* user_ctx, const uint8_t* sc2d_blob, size_t sc2d_len, float* out_emap_rec, size_t emap_numel
+) {
+    (void)user_ctx;
+    ScarBlockViewV6 bv;
+    if (scar_block_view_v6_bind(sc2d_blob, sc2d_len, 0, &bv) != 0) return -1;
+    return scar_metal_sci2d_decode_zerocopy(&bv, out_emap_rec, emap_numel);
+}
+
+extern "C" size_t scar_metal_nd_encode_zerocopy(
+    const float* src,
+    const uint64_t* shape,
+    uint32_t ndim,
+    const ScarNDConfig* cfg,
+    uint8_t* dst,
+    size_t dst_cap
+) {
+    if (ensure_metal_sci_context() != 0) return 0u;
+    ScarNdEncBackendOps ops;
+    ops.user_ctx   = NULL;
+    ops.gram_3d    = metal_nd_gram_3d_hook;
+    ops.project_3d = metal_nd_project_3d_hook;
+    ops.encode_2d  = metal_nd_encode_2d_hook;
+    ops.decode_2d  = metal_nd_decode_2d_hook;
+    return scar_nd_encode_with_backend(src, shape, ndim, cfg, NULL, dst, dst_cap, &ops);
 }

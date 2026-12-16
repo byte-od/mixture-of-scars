@@ -1246,3 +1246,12 @@ SCAR_M2E_FN SCAR_M2E_U64 scar_core_f32_exp2_to_u64_modular_pred(float v, int exp
             return (SCAR_M2E_U64)0ULL;
     }
 }
+
+/* Single-source IEEE-754 total-order uint32 bijection for FTZ-immune GPU bitonic median infill (C99, CUDA & MSL) */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_f32_bits_to_total_order(SCAR_M2E_U32 b) {
+    return ((b & (SCAR_M2E_U32)0x80000000u) != (SCAR_M2E_U32)0u) ? (~b) : (b ^ (SCAR_M2E_U32)0x80000000u);
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_total_order_to_f32_bits(SCAR_M2E_U32 k) {
+    return ((k & (SCAR_M2E_U32)0x80000000u) != (SCAR_M2E_U32)0u) ? (k ^ (SCAR_M2E_U32)0x80000000u) : (~k);
+}

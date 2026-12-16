@@ -221,7 +221,9 @@ static void scar_nd_gram_upper_row_worker(size_t i_sz, size_t total, void* user_
         for (uint64_t m64 = 0ULL; m64 < (uint64_t)ms; m64 += ctx->step_m) {
             uint32_t m = (uint32_t)m64;
             if (ctx->zero_fiber_cnt > 0u && (((ctx->zfiber[m >> 6] >> (m & 63u)) & 1ULL) != 0ULL)) continue;
-            acc += (double)((ri[m] * ctx->gs1) * ctx->gs2) * (double)((rj[m] * ctx->gs1) * ctx->gs2);
+            double ai = ((double)ri[m] * (double)ctx->gs1) * (double)ctx->gs2;
+            double aj = ((double)rj[m] * (double)ctx->gs1) * (double)ctx->gs2;
+            acc += ai * aj;
         }
         gi[j] = acc;
     }
@@ -305,20 +307,26 @@ static void scar_nd_synth_slice_worker(size_t t_sz, size_t total, void* user_ctx
     }
 }
 
-size_t scar_nd_encode_to_buf(
+size_t scar_nd_encode_with_backend(
     const float* src,
     const uint64_t* shape,
     uint32_t ndim,
-    const ScarNDConfig* cfg_in,
+    const void* cfg_in_nd,
     ScarScratchArena* arena_opt,
     uint8_t* dst,
-    size_t dst_cap
+    size_t dst_cap,
+    const ScarNdEncBackendOps* gpu_ops_opt
 ) {
+    const ScarNDConfig* cfg_in = (const ScarNDConfig*)cfg_in_nd;
     uint32_t d0 = 0u, d1 = 0u, d2_flat = 0u, m_spatial = 0u, total_u32 = 0u;
-    if (src == NULL || dst == NULL || scar_nd_validate_shape(shape, ndim, &d0, &d1, &d2_flat, &m_spatial, &total_u32) != 0) {
+    if (src == NULL || dst == NULL || dst_cap == 0u ||
+        scar_nd_validate_shape(shape, ndim, &d0, &d1, &d2_flat, &m_spatial, &total_u32) != 0) {
         return 0u;
     }
     size_t total_numel = (size_t)total_u32;
+    if (scar_byte_ranges_overlap(src, total_numel * sizeof(float), dst, dst_cap)) {
+        return 0u;
+    }
 
     ScarNDConfig cfg;
     if (cfg_in != NULL) cfg = *cfg_in;
@@ -487,20 +495,29 @@ size_t scar_nd_encode_to_buf(
 
     if (!gzero) {
         uint64_t step_m = (m_spatial > 16384u) ? ((uint64_t)m_spatial / 16384ULL) : 1ULL;
-        ScarNdGramCtx gctx;
-        gctx.work_3d        = work_3d;
-        gctx.zfiber         = zfiber;
-        gctx.gram           = gram;
-        gctx.d0             = d0;
-        gctx.m_spatial      = m_spatial;
-        gctx.step_m         = step_m;
-        gctx.zero_fiber_cnt = zero_fiber_cnt;
-        gctx.gs1            = gs1;
-        gctx.gs2            = gs2;
-        scar_parallel_chunks_run((size_t)d0, (d0 >= 8u && m_spatial >= 256u) ? 8u : SIZE_MAX, scar_nd_gram_upper_row_worker, &gctx);
-        for (uint32_t i = 0u; i < d0; ++i) {
-            for (uint32_t j = i + 1u; j < d0; ++j) {
-                gram[(size_t)j * (size_t)d0 + i] = gram[(size_t)i * (size_t)d0 + j];
+        if (gpu_ops_opt != NULL && gpu_ops_opt->gram_3d != NULL) {
+            if (gpu_ops_opt->gram_3d(
+                    gpu_ops_opt->user_ctx, work_3d,
+                    (zero_fiber_cnt > 0u) ? zfiber : NULL,
+                    d0, m_spatial, (uint32_t)step_m, gs1, gs2, gram) != 0) {
+                goto cleanup;
+            }
+        } else {
+            ScarNdGramCtx gctx;
+            gctx.work_3d        = work_3d;
+            gctx.zfiber         = zfiber;
+            gctx.gram           = gram;
+            gctx.d0             = d0;
+            gctx.m_spatial      = m_spatial;
+            gctx.step_m         = step_m;
+            gctx.zero_fiber_cnt = zero_fiber_cnt;
+            gctx.gs1            = gs1;
+            gctx.gs2            = gs2;
+            scar_parallel_chunks_run((size_t)d0, (d0 >= 8u && m_spatial >= 256u) ? 8u : SIZE_MAX, scar_nd_gram_upper_row_worker, &gctx);
+            for (uint32_t i = 0u; i < d0; ++i) {
+                for (uint32_t j = i + 1u; j < d0; ++j) {
+                    gram[(size_t)j * (size_t)d0 + i] = gram[(size_t)i * (size_t)d0 + j];
+                }
             }
         }
         scar_sym_jacobi_eig_f64(d0, gram, s_svd, u_svd);
@@ -515,27 +532,41 @@ size_t scar_nd_encode_to_buf(
         for (uint32_t k = 0u; k < k_spec; ++k) u_spec[(size_t)k * (size_t)k_spec + k] = 1.0f;
     }
 
-    size_t proj_m_tiles = ((size_t)m_spatial + 1023u) >> 10;
-    size_t proj_chunks  = (size_t)k_spec * proj_m_tiles;
-    ScarNdProjCtx pctx;
-    pctx.work_3d   = work_3d;
-    pctx.u_spec    = u_spec;
-    pctx.emap      = emap;
-    pctx.d0        = d0;
-    pctx.k_spec    = k_spec;
-    pctx.m_spatial = m_spatial;
-    pctx.m_tiles   = proj_m_tiles;
-    scar_parallel_chunks_run(proj_chunks, (total_numel >= 16384u && proj_chunks >= 4u) ? 4u : SIZE_MAX, scar_nd_proj_tile_worker, &pctx);
+    if (gpu_ops_opt != NULL && gpu_ops_opt->project_3d != NULL) {
+        if (gpu_ops_opt->project_3d(
+                gpu_ops_opt->user_ctx, work_3d, u_spec, d0, m_spatial, k_spec, emap) != 0) {
+            goto cleanup;
+        }
+    } else {
+        size_t proj_m_tiles = ((size_t)m_spatial + 1023u) >> 10;
+        size_t proj_chunks  = (size_t)k_spec * proj_m_tiles;
+        ScarNdProjCtx pctx;
+        pctx.work_3d   = work_3d;
+        pctx.u_spec    = u_spec;
+        pctx.emap      = emap;
+        pctx.d0        = d0;
+        pctx.k_spec    = k_spec;
+        pctx.m_spatial = m_spatial;
+        pctx.m_tiles   = proj_m_tiles;
+        scar_parallel_chunks_run(proj_chunks, (total_numel >= 16384u && proj_chunks >= 4u) ? 4u : SIZE_MAX, scar_nd_proj_tile_worker, &pctx);
+    }
 
-    size_t sc2d_len = scar_sci2d_encode_to_buf(emap, (uint32_t)emap_rows, d2_flat, &sp_cfg, arena, sc2d_blob, sc2d_cap);
+    size_t sc2d_len = (gpu_ops_opt != NULL && gpu_ops_opt->encode_2d != NULL)
+        ? gpu_ops_opt->encode_2d(gpu_ops_opt->user_ctx, emap, (uint32_t)emap_rows, d2_flat, &sp_cfg, sc2d_blob, sc2d_cap)
+        : scar_sci2d_encode_to_buf(emap, (uint32_t)emap_rows, d2_flat, &sp_cfg, arena, sc2d_blob, sc2d_cap);
     if (sc2d_len == 0u) goto cleanup;
-
-    size_t dec_emap = scar_sci2d_decode_from_buf(sc2d_blob, sc2d_len, arena, emap_rec, emap_numel, NULL, NULL);
-    if (dec_emap != emap_numel) goto cleanup;
 
     ScarNdSpikeCand* sp_cands = NULL;
     uint32_t num_3d_sp = 0u;
     if (max_3d_sp > 0u) {
+        if (gpu_ops_opt != NULL && gpu_ops_opt->decode_2d != NULL) {
+            if (gpu_ops_opt->decode_2d(gpu_ops_opt->user_ctx, sc2d_blob, sc2d_len, emap_rec, emap_numel) != 0) {
+                goto cleanup;
+            }
+        } else {
+            size_t dec_emap = scar_sci2d_decode_from_buf(sc2d_blob, sc2d_len, arena, emap_rec, emap_numel, NULL, NULL);
+            if (dec_emap != emap_numel) goto cleanup;
+        }
         sp_cands = (ScarNdSpikeCand*)scar_arena_alloc64(arena, (size_t)max_3d_sp * sizeof(ScarNdSpikeCand));
         if (!sp_cands) goto cleanup;
         /* Parallel 3D spectral synthesis into dead work_3d slab (0 extra arena bytes, 0-ULP bit-exact!) */
@@ -682,6 +713,18 @@ cleanup:
     if (owns_local) scar_arena_destroy(&local_arena);
     else if (arena != NULL) scar_arena_reset(arena, saved_mark);
     return encoded_len;
+}
+
+size_t scar_nd_encode_to_buf(
+    const float* src,
+    const uint64_t* shape,
+    uint32_t ndim,
+    const ScarNDConfig* cfg_in,
+    ScarScratchArena* arena_opt,
+    uint8_t* dst,
+    size_t dst_cap
+) {
+    return scar_nd_encode_with_backend(src, shape, ndim, cfg_in, arena_opt, dst, dst_cap, NULL);
 }
 
 int scar_nd_bind_view(

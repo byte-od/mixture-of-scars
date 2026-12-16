@@ -344,6 +344,109 @@ static inline void scar_sci2d_build_quant_params(
     out_p->pad0         = 0u;
 }
 
+/* Single-source builders for P5 GPU scientific encode ABI structs (shared by Metal & CUDA) */
+static inline void scar_sci2d_build_enc_prep_params(
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t bpr,
+    int preserve_exact_zeros,
+    uint32_t num_blocks,
+    uint32_t col_first,
+    ScarGpuSci2DEncPrepParams* out_p
+) {
+    if (out_p == NULL) return;
+    memset(out_p, 0, sizeof(*out_p));
+    out_p->rows                 = rows;
+    out_p->cols                 = cols;
+    out_p->blocks_per_row       = bpr;
+    out_p->preserve_exact_zeros = (preserve_exact_zeros != 0) ? 1u : 0u;
+    out_p->num_blocks           = num_blocks;
+    out_p->col_first            = col_first;
+}
+
+static inline void scar_sci2d_build_enc_rec_params(
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t bpr,
+    uint32_t eff_rank,
+    uint32_t num_blocks,
+    uint32_t codec_mode,
+    ScarGpuSci2DEncRecParams* out_p
+) {
+    if (out_p == NULL) return;
+    memset(out_p, 0, sizeof(*out_p));
+    out_p->rows           = rows;
+    out_p->cols           = cols;
+    out_p->blocks_per_row = bpr;
+    out_p->eff_rank       = eff_rank;
+    out_p->num_blocks     = num_blocks;
+    out_p->codec_mode     = codec_mode;
+}
+
+static inline void scar_nd_build_gram_params(
+    uint32_t d0,
+    uint32_t m_spatial,
+    uint32_t step_m,
+    int has_zfiber,
+    float gs1,
+    float gs2,
+    ScarGpuNdGramParams* out_p
+) {
+    if (out_p == NULL) return;
+    memset(out_p, 0, sizeof(*out_p));
+    out_p->d0         = d0;
+    out_p->m_spatial  = m_spatial;
+    out_p->step_m     = step_m;
+    out_p->has_zfiber = (has_zfiber != 0) ? 1u : 0u;
+    out_p->gs1_bits   = scar_f32_to_bits(gs1);
+    out_p->gs2_bits   = scar_f32_to_bits(gs2);
+}
+
+/* Single-source fail-closed SC2DSCAR v2 encode validator (shared by CPU, Metal & CUDA) */
+static inline int scar_sci2d_validate_encode_args(
+    const float* src,
+    uint32_t rows,
+    uint32_t cols,
+    const ScarSci2DConfig* cfg_in,
+    const void* dst,
+    size_t dst_cap,
+    ScarSci2DConfig* out_cfg,
+    uint32_t* out_padded_cols,
+    uint32_t* out_bpr,
+    uint32_t* out_num_blocks
+) {
+    if (src == NULL || rows == 0u || cols == 0u || cols > UINT32_MAX - 63u) return -1;
+    uint64_t numel64 = (uint64_t)rows * (uint64_t)cols;
+    uint64_t padded64 = SCAR_ALIGN64_U64(cols);
+    uint64_t num_blocks64 = (uint64_t)rows * (padded64 >> 6);
+    if (numel64 == 0ULL || numel64 > 0x7FFFFFFFULL ||
+        numel64 > (uint64_t)(SIZE_MAX - 192u) / (uint64_t)sizeof(float) ||
+        num_blocks64 == 0ULL || num_blocks64 > (uint64_t)UINT32_MAX ||
+        num_blocks64 > (uint64_t)(SIZE_MAX / (64u * sizeof(float)))) {
+        return -1;
+    }
+    if (dst != NULL) {
+        if (dst_cap == 0u) return -1;
+        /* Reject host aliasing between src and dst via canonical scar_byte_ranges_overlap */
+        if (scar_byte_ranges_overlap(src, (size_t)numel64 * sizeof(float), dst, dst_cap)) return -1;
+    }
+    ScarSci2DConfig cfg;
+    if (cfg_in != NULL) cfg = *cfg_in;
+    else scar_sci2d_default_config(&cfg, SCAR_SCI2D_CODEC_D4_VQ4);
+    if (cfg.codec_mode != SCAR_SCI2D_CODEC_D4_VQ4 && cfg.codec_mode != SCAR_SCI2D_CODEC_GOSSET_E8) {
+        return -1;
+    }
+    if (scar_sci2d_config_validate_tolerances(cfg.max_rel_err, cfg.abs_tolerance) != 0) {
+        return -1;
+    }
+    if (cfg.max_scar_rank > 64u) cfg.max_scar_rank = 64u;
+    if (out_cfg != NULL)         *out_cfg         = cfg;
+    if (out_padded_cols != NULL) *out_padded_cols = (uint32_t)padded64;
+    if (out_bpr != NULL)         *out_bpr         = (uint32_t)(padded64 >> 6);
+    if (out_num_blocks != NULL)  *out_num_blocks  = (uint32_t)num_blocks64;
+    return 0;
+}
+
 /* Single-source fail-closed SC2DSCAR v2 full-matrix GPU decode validator (shared by Metal & CUDA) */
 static inline int scar_sci2d_validate_decode_args(
     const ScarBlockViewV6* view,
@@ -422,6 +525,16 @@ int scar_metal_sci2d_quantize_blocks_zerocopy(
     float* out_rec_opt              /* Optional [num_blocks * 64] CHG-05 post-butterfly rec */
 );
 
+/* Round P5: Full End-to-End Apple Metal Zero-Copy SC2DSCAR v2 Encode (returns encoded bytes or 0 on error) */
+size_t scar_metal_sci2d_encode_zerocopy(
+    const float* src,
+    uint32_t rows,
+    uint32_t cols,
+    const ScarSci2DConfig* cfg,
+    uint8_t* dst,
+    size_t dst_cap
+);
+
 int scar_metal_oblique_proj_apply_zerocopy(
     const float* u_j,               /* [dim, eff_rank] row-major */
     const float* u_tilde_j,         /* [dim, eff_rank] row-major */
@@ -462,6 +575,48 @@ int scar_cuda_sci2d_quantize_blocks_async(
     uint8_t* d_out_codes,           /* Device [num_blocks * (E8?8:16)] */
     float* d_out_scales,            /* Device [num_blocks] */
     float* d_out_rec_opt,           /* Optional device [num_blocks * 64] */
+    void* cuda_stream_opaque
+);
+
+/* Round P5: 100% Zero-Sync Device-to-Device SC2DSCAR v2 Core Encode (Classify+Infill -> FP64 Ruiz -> Pad64 -> Block-64 Quantize) */
+typedef struct {
+    uint8_t*  d_block_is_g0;        /* Device [num_blocks] */
+    uint64_t* d_block_zmask;        /* Device [num_blocks] */
+    uint64_t* d_block_nzero;        /* Device [num_blocks] */
+    uint64_t* d_block_nan;          /* Device [num_blocks] */
+    uint16_t* d_row_m_f16;          /* Device [rows] */
+    int16_t*  d_row_exp2;           /* Device [rows] */
+    uint16_t* d_col_m_f16;          /* Device [cols] */
+    int16_t*  d_col_exp2;           /* Device [cols] */
+    uint8_t*  d_codes;              /* Device [num_blocks * (E8 ? 8 : 16)] */
+    float*    d_scales;             /* Device [num_blocks] */
+    uint32_t* d_rec_bits_opt;       /* Optional device [rows * cols] IEEE-754 reconstructed bits */
+    uint32_t* d_meta_counts;        /* Device [4]: {partial_z_blocks, neg_zero_blocks, nan_blocks, col_first} */
+    uint32_t* d_row_amax_u32_opt;   /* Optional device [rows] raw IEEE-754 abs-max bits */
+    uint32_t* d_col_amax_u32_opt;   /* Optional device [cols] raw IEEE-754 abs-max bits */
+} ScarCudaSci2DEncCoreOut;
+
+int scar_cuda_sci2d_encode_core_async(
+    const float* d_src,             /* Device [rows * cols] row-major */
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t codec_mode,            /* SCAR_SCI2D_CODEC_D4_VQ4 or SCAR_SCI2D_CODEC_GOSSET_E8 */
+    int biorthogonal,
+    int preserve_exact_zeros,       /* -1/1 = Option B coastal, 0 = off */
+    const float* d_d4_lut_opt,      /* Optional device [256*4] (NULL -> canonical SC2DSCAR D4 LUT) */
+    const float* d_signs64_opt,     /* Optional device [64] (NULL -> canonical SC2DSCAR signs64) */
+    const ScarCudaSci2DEncCoreOut* out_dev,
+    void* cuda_stream_opaque
+);
+
+/* Round P5: Full End-to-End NVIDIA CUDA SC2DSCAR v2 Encode into host CRC32-sealed buffer (returns bytes or 0) */
+size_t scar_cuda_sci2d_encode_to_buf(
+    const float* src,
+    uint32_t rows,
+    uint32_t cols,
+    const ScarSci2DConfig* cfg,
+    uint8_t* dst,
+    size_t dst_cap,
     void* cuda_stream_opaque
 );
 
@@ -748,6 +903,16 @@ int scar_metal_nd_project_3d_zerocopy(
     float* out_emap                 /* [k_spec, m_spatial] row-major */
 );
 
+/* Round P5: Full End-to-End Apple Metal Zero-Copy SCARNDv1 3D/N-D Encode (returns encoded bytes or 0) */
+size_t scar_metal_nd_encode_zerocopy(
+    const float* src,
+    const uint64_t* shape,
+    uint32_t ndim,
+    const ScarNDConfig* cfg,
+    uint8_t* dst,
+    size_t dst_cap
+);
+
 int scar_cuda_nd_decode_async(
     const ScarNDMmapView* view,
     const uint8_t* d_blob_base,     /* Device-resident 8B-aligned SCARNDv1 bytes */
@@ -763,6 +928,17 @@ int scar_cuda_nd_project_3d_async(
     uint32_t m_spatial,
     uint32_t k_spec,
     float* d_out_emap,              /* Device [k_spec, m_spatial] row-major */
+    void* cuda_stream_opaque
+);
+
+/* Round P5: Full End-to-End NVIDIA CUDA SCARNDv1 3D/N-D Encode into host CRC32-sealed buffer (returns bytes or 0) */
+size_t scar_cuda_nd_encode_to_buf(
+    const float* src,
+    const uint64_t* shape,
+    uint32_t ndim,
+    const ScarNDConfig* cfg,
+    uint8_t* dst,
+    size_t dst_cap,
     void* cuda_stream_opaque
 );
 

@@ -328,6 +328,43 @@ typedef struct ScarGpuSzr6UnpackParams {
 } ScarGpuSzr6UnpackParams;
 SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuSzr6UnpackParams) == 32, "ScarGpuSzr6UnpackParams must be 32 bytes");
 
+/* Round P5: Single-source SC2DSCAR v2 & SCARNDv1 GPU encode ABI structs (C11, C++20, CUDA & Metal MSL) */
+typedef struct ScarGpuSci2DEncPrepParams {
+    SCAR_ABI_U32 rows;
+    SCAR_ABI_U32 cols;
+    SCAR_ABI_U32 blocks_per_row;
+    SCAR_ABI_U32 preserve_exact_zeros; /* 0 = off, 1 = on/auto (Option B coastal) */
+    SCAR_ABI_U32 num_blocks;
+    SCAR_ABI_U32 col_first;            /* 0 = row-first Ruiz, 1 = col-first (>35-decade col spread) */
+    SCAR_ABI_U32 pad0;
+    SCAR_ABI_U32 pad1;
+} ScarGpuSci2DEncPrepParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuSci2DEncPrepParams) == 32, "ScarGpuSci2DEncPrepParams must be 32 bytes");
+
+typedef struct ScarGpuSci2DEncRecParams {
+    SCAR_ABI_U32 rows;
+    SCAR_ABI_U32 cols;
+    SCAR_ABI_U32 blocks_per_row;
+    SCAR_ABI_U32 eff_rank;
+    SCAR_ABI_U32 num_blocks;
+    SCAR_ABI_U32 codec_mode; /* 0 = D4_VQ4, 1 = GOSSET_E8 */
+    SCAR_ABI_U32 pad1;
+    SCAR_ABI_U32 pad2;
+} ScarGpuSci2DEncRecParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuSci2DEncRecParams) == 32, "ScarGpuSci2DEncRecParams must be 32 bytes");
+
+typedef struct ScarGpuNdGramParams {
+    SCAR_ABI_U32 d0;
+    SCAR_ABI_U32 m_spatial;
+    SCAR_ABI_U32 step_m;
+    SCAR_ABI_U32 has_zfiber;
+    SCAR_ABI_U32 gs1_bits;
+    SCAR_ABI_U32 gs2_bits;
+    SCAR_ABI_U32 pad0;
+    SCAR_ABI_U32 pad1;
+} ScarGpuNdGramParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuNdGramParams) == 32, "ScarGpuNdGramParams must be 32 bytes");
+
 #undef SCAR_ABI_STATIC_ASSERT
 #undef SCAR_ABI_U64
 #undef SCAR_ABI_U32

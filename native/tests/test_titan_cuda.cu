@@ -10449,6 +10449,249 @@ static void run_gate11_m7_cuda_regression(void) {
                                 p4_nd_ok ? 1 : 0, p4_nd_max_rel, p4_proj_ok ? 1 : 0, p4_proj_max_rel,
                                 p4_szr6_ok ? 1 : 0, p4_dtypes_exact);
                 }
+
+                /* Gate 11.13: P5 Full End-to-End CUDA GPU Scientific Encode (SC2DSCAR v2 Zero-Sync Core + Full + SCARNDv1 3D) */
+                {
+                    cudaStream_t st_p5 = nullptr;
+                    cudaStreamCreate(&st_p5);
+                    bool p5_2d_ok = true, p5_tol_ok = true, p5_3d_ok = true;
+
+                    const uint32_t R = 40u, C = 135u;
+                    const size_t n = (size_t)R * C;
+                    std::vector<float> src(n), rec(n);
+                    scar_test_fill_p5_sci2d_adversarial_field(src.data(), R, C);
+
+                    for (int cm = 0; cm < 2; ++cm) {
+                        uint32_t mode = (cm == 0) ? SCAR_SCI2D_CODEC_D4_VQ4 : SCAR_SCI2D_CODEC_GOSSET_E8;
+                        for (int rk_i = 0; rk_i < 2; ++rk_i) {
+                            ScarSci2DConfig cfg;
+                            scar_sci2d_default_config(&cfg, mode);
+                            cfg.max_scar_rank = (rk_i == 0) ? 0u : 8u;
+                            cfg.max_point_spikes = 64u;
+                            cfg.preserve_exact_zeros = 1;
+                            size_t cap = scar_sci2d_max_encoded_bytes(R, C, &cfg);
+                            std::vector<uint8_t> blob(cap, 0u);
+                            size_t len = scar_cuda_sci2d_encode_to_buf(src.data(), R, C, &cfg, blob.data(), cap, st_p5);
+                            ScarBlockViewV6 bv;
+                            if (len == 0u || scar_block_view_v6_bind(blob.data(), len, 1, &bv) != 0 ||
+                                scar_sci2d_decode_from_buf(blob.data(), len, nullptr, rec.data(), n, nullptr, nullptr) != n) {
+                                p5_2d_ok = false;
+                                continue;
+                            }
+                            if (scar_ld_u32(&rec[0]) != 0x00000000u ||
+                                scar_ld_u32(&rec[1]) != SCAR_IEEE_F32_NEG_ZERO_BITS ||
+                                scar_ld_u32(&rec[2]) != SCAR_IEEE_F32_QNAN_BITS ||
+                                scar_ld_u32(&rec[3]) != 0x7F800001u ||
+                                scar_ld_u32(&rec[4]) != 0x7F800000u ||
+                                scar_ld_u32(&rec[5]) != 0xFF800000u) {
+                                p5_2d_ok = false;
+                            }
+                            std::vector<uint8_t> blob_cpu(cap, 0u);
+                            std::vector<float>   rec_cpu(n, 0.0f);
+                            size_t len_cpu = scar_sci2d_encode_to_buf(src.data(), R, C, &cfg, nullptr, blob_cpu.data(), cap);
+                            if (len_cpu == 0u ||
+                                scar_sci2d_decode_from_buf(blob_cpu.data(), len_cpu, nullptr, rec_cpu.data(), n, nullptr, nullptr) != n) {
+                                p5_2d_ok = false;
+                            }
+                            double err2 = 0.0, err2_cpu = 0.0, ref2 = 0.0;
+                            for (uint32_t c = 0u; c < C; ++c) {
+                                uint32_t exp_g0 = ((c & 7u) == 0u) ? SCAR_IEEE_F32_NEG_ZERO_BITS : 0x00000000u;
+                                if (scar_ld_u32(&rec[(size_t)C + c]) != exp_g0) p5_2d_ok = false;
+                                double a  = (double)src[(size_t)2u * C + c];
+                                double b  = (double)rec[(size_t)2u * C + c];
+                                double bc = (double)rec_cpu[(size_t)2u * C + c];
+                                if (!isfinite(b)) p5_2d_ok = false;
+                                err2     += (a - b) * (a - b);
+                                err2_cpu += (a - bc) * (a - bc);
+                                ref2     += a * a;
+                            }
+                            double rel2     = sqrt(err2 / fmax(ref2, 1e-300));
+                            double rel2_cpu = sqrt(err2_cpu / fmax(ref2, 1e-300));
+                            if (!(rel2 < 0.85 && fabs(rel2 - rel2_cpu) < 1e-3)) p5_2d_ok = false;
+                        }
+                    }
+
+                    /* Strict L_inf + exact_lossless 0-ULP + fail-closed guards */
+                    {
+                        ScarSci2DConfig ct;
+                        scar_sci2d_default_config(&ct, SCAR_SCI2D_CODEC_GOSSET_E8);
+                        ct.max_scar_rank = 0u;
+                        ct.abs_tolerance = 0.05;
+                        std::vector<uint8_t> blob(scar_sci2d_max_encoded_bytes(R, C, &ct), 0u);
+                        size_t len = scar_cuda_sci2d_encode_to_buf(src.data(), R, C, &ct, blob.data(), blob.size(), st_p5);
+                        if (len == 0u || scar_sci2d_decode_from_buf(blob.data(), len, nullptr, rec.data(), n, nullptr, nullptr) != n) {
+                            p5_tol_ok = false;
+                        } else {
+                            for (size_t i = 0u; i < n; ++i) {
+                                uint32_t sb = scar_ld_u32(&src[i]), rb = scar_ld_u32(&rec[i]);
+                                if ((sb & 0x7F800000u) == 0x7F800000u || sb == SCAR_IEEE_F32_NEG_ZERO_BITS) {
+                                    if (sb != rb) p5_tol_ok = false;
+                                } else if (fabs((double)src[i] - (double)rec[i]) > 0.05 + 1e-12) {
+                                    p5_tol_ok = false;
+                                }
+                            }
+                        }
+                        ct.abs_tolerance = 0.0;
+                        ct.exact_lossless = 1;
+                        len = scar_cuda_sci2d_encode_to_buf(src.data(), R, C, &ct, blob.data(), blob.size(), st_p5);
+                        if (len == 0u || scar_sci2d_decode_from_buf(blob.data(), len, nullptr, rec.data(), n, nullptr, nullptr) != n ||
+                            memcmp(src.data(), rec.data(), n * sizeof(float)) != 0) {
+                            p5_tol_ok = false;
+                        }
+                        /* Compressible exact_lossless 0-ULP (RAW_BYPASS == 0 asserted, Challenger Exploit A & B) */
+                        {
+                            const uint32_t Rc = 32u, Cc = 128u;
+                            const size_t nc = (size_t)Rc * Cc;
+                            std::vector<float> csrc(nc), crec(nc);
+                            scar_test_fill_p5_compressible_lossless_field(csrc.data(), Rc, Cc);
+                            ScarSci2DConfig cll;
+                            scar_sci2d_default_config(&cll, SCAR_SCI2D_CODEC_GOSSET_E8);
+                            cll.max_scar_rank = 0u;
+                            cll.preserve_exact_zeros = 0;
+                            cll.exact_lossless = 1;
+                            std::vector<uint8_t> b_cll(scar_sci2d_max_encoded_bytes(Rc, Cc, &cll), 0u);
+                            size_t l_cll = scar_cuda_sci2d_encode_to_buf(csrc.data(), Rc, Cc, &cll, b_cll.data(), b_cll.size(), st_p5);
+                            ScarBlockViewV6 bvc;
+                            if (l_cll == 0u || scar_block_view_v6_bind(b_cll.data(), l_cll, 1, &bvc) != 0 ||
+                                (bvc.subflags2d & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) != 0u ||
+                                scar_sci2d_decode_from_buf(b_cll.data(), l_cll, nullptr, crec.data(), nc, nullptr, nullptr) != nc ||
+                                memcmp(csrc.data(), crec.data(), nc * sizeof(float)) != 0) {
+                                p5_tol_ok = false;
+                            }
+                        }
+                        /* Fail-closed host-pointer & overlap checks on public scar_cuda_sci2d_encode_core_async */
+                        {
+                            uint8_t h_g0[64] = {0};
+                            float* d_tmp = nullptr;
+                            cudaMalloc(&d_tmp, 4096u);
+                            ScarCudaSci2DEncCoreOut bad_od;
+                            memset(&bad_od, 0, sizeof(bad_od));
+                            bad_od.d_block_is_g0 = h_g0; /* host ptr must be rejected */
+                            bad_od.d_block_zmask = reinterpret_cast<uint64_t*>(d_tmp);
+                            bad_od.d_block_nzero = reinterpret_cast<uint64_t*>(d_tmp);
+                            bad_od.d_block_nan   = reinterpret_cast<uint64_t*>(d_tmp);
+                            bad_od.d_row_m_f16   = reinterpret_cast<uint16_t*>(d_tmp);
+                            bad_od.d_row_exp2    = reinterpret_cast<int16_t*>(d_tmp);
+                            bad_od.d_col_m_f16   = reinterpret_cast<uint16_t*>(d_tmp);
+                            bad_od.d_col_exp2    = reinterpret_cast<int16_t*>(d_tmp);
+                            bad_od.d_codes       = reinterpret_cast<uint8_t*>(d_tmp);
+                            bad_od.d_scales      = d_tmp;
+                            bad_od.d_meta_counts = reinterpret_cast<uint32_t*>(d_tmp);
+                            if (scar_cuda_sci2d_encode_core_async(d_tmp, 4u, 64u, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 1, nullptr, nullptr, &bad_od, st_p5) == 0) {
+                                p5_tol_ok = false;
+                            }
+                            bad_od.d_block_is_g0 = reinterpret_cast<uint8_t*>(d_tmp); /* device ptr, but overlapping d_src & outputs */
+                            if (scar_cuda_sci2d_encode_core_async(d_tmp, 4u, 64u, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 1, nullptr, nullptr, &bad_od, st_p5) == 0) {
+                                p5_tol_ok = false;
+                            }
+                            cudaFree(d_tmp);
+                        }
+                        if (scar_cuda_sci2d_encode_to_buf(src.data(), R, C, &ct, reinterpret_cast<uint8_t*>(src.data()), n * sizeof(float), st_p5) != 0u ||
+                            scar_cuda_sci2d_encode_to_buf(src.data(), R, C, &ct, blob.data(), 64u, st_p5) != 0u) {
+                            p5_tol_ok = false;
+                        }
+                    }
+
+                    /* Full 3D SCARNDv1 CUDA Encode (zero-fiber 0.0 bleed + 0-ULP lossless) */
+                    {
+                        const uint64_t sh[3] = {12ULL, 32ULL, 70ULL};
+                        const size_t n3 = 12u * 32u * 70u;
+                        std::vector<float> vol(n3), rec3(n3);
+                        uint32_t sp_idx[4], sp_bits[4];
+                        scar_test_fill_p4_nd_cube_and_spikes(vol.data(), 12u, 32u, 70u, sp_idx, sp_bits);
+
+                        ScarNDConfig ncfg;
+                        scar_nd_default_config(&ncfg, 6u, SCAR_SCI2D_CODEC_GOSSET_E8);
+                        ncfg.spatial_cfg.max_scar_rank = 0u;
+                        ncfg.max_3d_spikes = 64u;
+                        ncfg.spatial_cfg.abs_tolerance = 1.5;
+                        std::vector<uint8_t> nblob(scar_nd_max_encoded_bytes(sh, 3u, &ncfg), 0u);
+                        size_t nlen = scar_cuda_nd_encode_to_buf(vol.data(), sh, 3u, &ncfg, nblob.data(), nblob.size(), st_p5);
+                        ScarNDMmapView nv;
+                        if (nlen == 0u || scar_nd_bind_view(nblob.data(), nlen, 1, &nv) != 0 ||
+                            (nv.hdr.flags & SCAR_ND_FLAG_RAW_BYPASS) != 0u ||
+                            (nv.hdr.flags & SCAR_ND_FLAG_ZERO_FIBER) == 0u ||
+                            (nv.hdr.flags & SCAR_ND_FLAG_HAS_SPIKES3D) == 0u) {
+                            p5_3d_ok = false;
+                        } else {
+                            uint8_t* d_nb = nullptr;
+                            float*   d_r3 = nullptr;
+                            cudaMalloc(&d_nb, nlen);
+                            cudaMalloc(&d_r3, n3 * sizeof(float));
+                            cudaMemcpyAsync(d_nb, nblob.data(), nlen, cudaMemcpyHostToDevice, st_p5);
+                            int rc_d3 = scar_cuda_nd_decode_async(&nv, d_nb, d_r3, n3, st_p5);
+                            cudaMemcpyAsync(rec3.data(), d_r3, n3 * sizeof(float), cudaMemcpyDeviceToHost, st_p5);
+                            cudaStreamSynchronize(st_p5);
+                            cudaFree(d_nb);
+                            cudaFree(d_r3);
+                            if (rc_d3 != 0) p5_3d_ok = false;
+                            for (uint32_t t = 0u; t < 12u; ++t) {
+                                for (uint32_t y = 0u; y < 6u; ++y) {
+                                    for (uint32_t x = 0u; x < 70u; ++x) {
+                                        if (scar_ld_u32(&rec3[(size_t)t * 32u * 70u + (size_t)y * 70u + x]) != 0x00000000u) p5_3d_ok = false;
+                                    }
+                                }
+                            }
+                            if (scar_ld_u32(&rec3[sp_idx[0]]) != sp_bits[0] ||
+                                scar_ld_u32(&rec3[sp_idx[1]]) != sp_bits[1]) {
+                                p5_3d_ok = false;
+                            }
+                            for (size_t i = 0u; i < n3; ++i) {
+                                uint32_t vb = scar_ld_u32(&vol[i]), rb = scar_ld_u32(&rec3[i]);
+                                if ((vb & 0x7F800000u) == 0x7F800000u || vb == SCAR_IEEE_F32_NEG_ZERO_BITS) {
+                                    if (vb != rb) p5_3d_ok = false;
+                                } else if (fabs((double)vol[i] - (double)rec3[i]) > 1.5 + 1e-6) {
+                                    p5_3d_ok = false;
+                                }
+                            }
+                        }
+                        ncfg.spatial_cfg.exact_lossless = 1;
+                        std::vector<uint8_t> nblob_ll(scar_nd_max_encoded_bytes(sh, 3u, &ncfg), 0u);
+                        size_t nlen_ll = scar_cuda_nd_encode_to_buf(vol.data(), sh, 3u, &ncfg, nblob_ll.data(), nblob_ll.size(), st_p5);
+                        if (nlen_ll == 0u || scar_nd_decode_from_buf(nblob_ll.data(), nlen_ll, nullptr, rec3.data(), n3, nullptr, nullptr) != n3 ||
+                            memcmp(vol.data(), rec3.data(), n3 * sizeof(float)) != 0 ||
+                            scar_cuda_nd_encode_to_buf(vol.data(), sh, 3u, &ncfg, reinterpret_cast<uint8_t*>(vol.data()), n3 * sizeof(float), st_p5) != 0u) {
+                            p5_3d_ok = false;
+                        }
+                        /* P5-R2 Challenger #1: All-subnormal 1e-42f 3D volume Gram non-degeneracy */
+                        {
+                            const uint64_t sh_sub[3] = {8ULL, 16ULL, 64ULL};
+                            const size_t n_sub = 8u * 16u * 64u;
+                            std::vector<float> vsub(n_sub, 0.0f), rsub(n_sub, 0.0f);
+                            scar_test_fill_p5_subnormal_3d_cube(vsub.data(), 8u, 16u, 64u);
+                            ScarNDConfig scfg;
+                            scar_nd_default_config(&scfg, 4u, SCAR_SCI2D_CODEC_GOSSET_E8);
+                            scfg.spatial_cfg.max_scar_rank = 0u;
+                            scfg.max_3d_spikes = 0u;
+                            std::vector<uint8_t> sblob(scar_nd_max_encoded_bytes(sh_sub, 3u, &scfg), 0u);
+                            size_t slen = scar_cuda_nd_encode_to_buf(vsub.data(), sh_sub, 3u, &scfg, sblob.data(), sblob.size(), st_p5);
+                            std::vector<uint8_t> sblob_cpu(sblob.size(), 0u);
+                            std::vector<float>   rsub_cpu(n_sub, 0.0f);
+                            size_t slen_cpu = scar_nd_encode_to_buf(vsub.data(), sh_sub, 3u, &scfg, nullptr, sblob_cpu.data(), sblob_cpu.size());
+                            if (slen == 0u || slen_cpu == 0u ||
+                                scar_nd_decode_from_buf(sblob.data(), slen, nullptr, rsub.data(), n_sub, nullptr, nullptr) != n_sub ||
+                                scar_nd_decode_from_buf(sblob_cpu.data(), slen_cpu, nullptr, rsub_cpu.data(), n_sub, nullptr, nullptr) != n_sub) {
+                                p5_3d_ok = false;
+                            } else {
+                                double se2 = 0.0, se2_cpu = 0.0, sr2 = 0.0;
+                                for (size_t i = 0u; i < n_sub; ++i) {
+                                    double a = (double)vsub[i], b = (double)rsub[i], bc = (double)rsub_cpu[i];
+                                    se2     += (a - b) * (a - b);
+                                    se2_cpu += (a - bc) * (a - bc);
+                                    sr2     += a * a;
+                                }
+                                double srel     = sqrt(se2 / fmax(sr2, 1e-300));
+                                double srel_cpu = sqrt(se2_cpu / fmax(sr2, 1e-300));
+                                if (!(sr2 > 0.0 && srel < 0.60 && fabs(srel - srel_cpu) < 1e-2)) p5_3d_ok = false;
+                            }
+                        }
+                    }
+
+                    cudaStreamDestroy(st_p5);
+                    SCAR_VERIFY(p5_2d_ok && p5_tol_ok && p5_3d_ok,
+                                "11.13 P5 CUDA Full GPU Scientific Encode: sc2d(ok=%d) tol_0ulp(ok=%d) nd3d(ok=%d)",
+                                p5_2d_ok ? 1 : 0, p5_tol_ok ? 1 : 0, p5_3d_ok ? 1 : 0);
+                }
             }
         }
     }

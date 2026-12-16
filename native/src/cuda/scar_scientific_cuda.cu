@@ -20,11 +20,14 @@
 
 #include <mutex>
 
-using CudaSci2DParams      = ScarGpuSci2DGatherParams;
-using CudaSci2DQuantParams = ScarGpuSci2DQuantParams;
-using CudaNdSynthParams    = ScarGpuNdSynthParams;
-using CudaNdProjParams     = ScarGpuNdProjParams;
-using CudaSzr6UnpackParams = ScarGpuSzr6UnpackParams;
+using CudaSci2DParams        = ScarGpuSci2DGatherParams;
+using CudaSci2DQuantParams   = ScarGpuSci2DQuantParams;
+using CudaNdSynthParams      = ScarGpuNdSynthParams;
+using CudaNdProjParams       = ScarGpuNdProjParams;
+using CudaSzr6UnpackParams   = ScarGpuSzr6UnpackParams;
+using CudaSci2DEncPrepParams = ScarGpuSci2DEncPrepParams;
+using CudaSci2DEncRecParams  = ScarGpuSci2DEncRecParams;
+using CudaNdGramParams       = ScarGpuNdGramParams;
 
 union ScarCudaBlk64Smem {
     float    f[64];
@@ -1868,4 +1871,1085 @@ extern "C" int scar_cuda_zarr3_nd_decode_contig_async(
         if (rc == 0 && ferr != cudaSuccess) rc = -static_cast<int>(ferr);
     }
     return rc;
+}
+
+/* ============================================================================
+ * Round P5: Full End-to-End NVIDIA CUDA Zero-Sync SC2DSCAR v2 & SCARNDv1 Encode
+ *   - 100% Zero-Sync device-to-device core (scar_cuda_sci2d_encode_core_async)
+ *   - Fused Classify + IEEE-754 Total-Order Bitonic Median Infill + Row/Col Amax
+ *   - 100% FP64 Adaptive-Axis Bilateral Ruiz 2^E + FP16 ([-300, +130]) on GPU
+ *   - Direct Pad64 into Block-64 E8/D4 Quantizer + Optional RecBits + 3D Gram
+ *   - Strict Law 6 compliance (zero .shared/generic mixing, 0 spills sm_80)
+ * ============================================================================ */
+
+__device__ static __forceinline__ void scar_cuda_atomic_max_pos_f64(unsigned long long* addr, double val) {
+    if (!(val > 0.0) || !scar_isfinite_f64(val)) return;
+    unsigned long long val_u = static_cast<unsigned long long>(__double_as_longlong(val));
+    unsigned long long cur = *addr;
+    while (val_u > cur) {
+        unsigned long long prev = atomicCAS(addr, cur, val_u);
+        if (prev == cur) break;
+        cur = prev;
+    }
+}
+
+__global__ void scar_cuda_sci2d_enc_classify_infill_amax_kernel(
+    const uint32_t*         src_u32,
+    uint32_t*               x_work_u32,
+    uint8_t*                block_is_g0,
+    uint64_t*               block_zmask,
+    uint64_t*               block_nzero,
+    uint64_t*               block_nan,
+    uint32_t*               row_amax_u32,
+    uint32_t*               col_amax_u32,
+    uint32_t*               meta_counts, /* [4]: {partial_z, neg_zero, nan, col_first} */
+    CudaSci2DEncPrepParams  P
+) {
+    int tid = static_cast<int>(threadIdx.x);
+    if (tid >= 64) return;
+    int warp  = tid >> 5;
+    int wlane = tid & 31;
+
+    __shared__ uint64_t s_zm[2];
+    __shared__ uint64_t s_nzm[2];
+    __shared__ uint64_t s_nm[2];
+    __shared__ uint32_t s_nz[2];
+    __shared__ uint32_t s_sort[64];
+    __shared__ uint32_t s_rmax[2];
+
+    #pragma unroll 1
+    for (uint64_t blk64 = static_cast<uint64_t>(blockIdx.x);
+         blk64 < static_cast<uint64_t>(P.num_blocks);
+         blk64 += static_cast<uint64_t>(gridDim.x)) {
+        uint32_t blk   = static_cast<uint32_t>(blk64);
+        uint32_t r     = blk / P.blocks_per_row;
+        uint32_t cb    = blk - r * P.blocks_per_row;
+        uint32_t c0    = cb << 6;
+        uint32_t valid = (c0 + 64u <= P.cols) ? 64u : (P.cols - c0);
+        uint64_t idx   = static_cast<uint64_t>(r) * static_cast<uint64_t>(P.cols) + static_cast<uint64_t>(c0 + static_cast<uint32_t>(tid));
+
+        bool in_v      = (static_cast<uint32_t>(tid) < valid);
+        uint32_t raw_b = in_v ? src_u32[idx] : 0u;
+        uint32_t abs_b = raw_b & 0x7FFFFFFFu;
+        bool is_pz     = in_v && (raw_b == 0x00000000u);
+        bool is_nz0    = in_v && (raw_b == SCAR_IEEE_F32_NEG_ZERO_BITS);
+        bool is_zm     = is_pz || is_nz0;
+        bool is_nm     = in_v && (abs_b > 0x7F800000u);
+        bool is_inf    = in_v && (abs_b == 0x7F800000u);
+        bool is_fin_nz = in_v && !is_zm && !is_nm && !is_inf;
+
+        uint32_t m_zm  = __ballot_sync(SCAR_FULL_WARP_MASK, is_zm ? 1 : 0);
+        uint32_t m_nzm = __ballot_sync(SCAR_FULL_WARP_MASK, is_nz0 ? 1 : 0);
+        uint32_t m_nm  = __ballot_sync(SCAR_FULL_WARP_MASK, is_nm ? 1 : 0);
+        uint32_t m_fin = __ballot_sync(SCAR_FULL_WARP_MASK, is_fin_nz ? 1 : 0);
+        if (wlane == 0) {
+            s_zm[warp]  = (warp == 0) ? static_cast<uint64_t>(m_zm)  : (static_cast<uint64_t>(m_zm)  << 32);
+            s_nzm[warp] = (warp == 0) ? static_cast<uint64_t>(m_nzm) : (static_cast<uint64_t>(m_nzm) << 32);
+            s_nm[warp]  = (warp == 0) ? static_cast<uint64_t>(m_nm)  : (static_cast<uint64_t>(m_nm)  << 32);
+            s_nz[warp]  = static_cast<uint32_t>(__popc(m_fin));
+        }
+        __syncthreads();
+
+        uint64_t zm     = s_zm[0]  | s_zm[1];
+        uint64_t nzm    = s_nzm[0] | s_nzm[1];
+        uint64_t nm     = s_nm[0]  | s_nm[1];
+        uint32_t nz_cnt = s_nz[0]  + s_nz[1];
+
+        uint8_t  is_g0       = (nz_cnt == 0u) ? 1u : 0u;
+        uint64_t eff_zm      = (is_g0 == 0u && P.preserve_exact_zeros != 0u) ? zm : 0ULL;
+        uint64_t eff_nzm     = (is_g0 != 0u || eff_zm != 0ULL) ? nzm : 0ULL;
+        uint64_t infill_mask = (is_g0 == 0u) ? (eff_zm | nm) : 0ULL;
+
+        uint32_t w_bits = is_fin_nz ? raw_b : 0u;
+        if (infill_mask != 0ULL) {
+            s_sort[tid] = is_fin_nz ? scar_core_f32_bits_to_total_order(raw_b) : 0xFFFFFFFFu;
+            __syncthreads();
+            #pragma unroll 1
+            for (uint32_t k_sz = 2u; k_sz <= 64u; k_sz <<= 1) {
+                #pragma unroll 1
+                for (uint32_t j_st = k_sz >> 1; j_st > 0u; j_st >>= 1) {
+                    uint32_t ixj = static_cast<uint32_t>(tid) ^ j_st;
+                    if (ixj > static_cast<uint32_t>(tid)) {
+                        uint32_t a = s_sort[tid];
+                        uint32_t b = s_sort[ixj];
+                        bool asc = ((static_cast<uint32_t>(tid) & k_sz) == 0u);
+                        if ((asc && a > b) || (!asc && a < b)) {
+                            s_sort[tid] = b;
+                            s_sort[ixj] = a;
+                        }
+                    }
+                    __syncthreads();
+                }
+            }
+            uint32_t fill_b = 0u;
+            if ((nz_cnt & 1u) != 0u) {
+                fill_b = scar_core_total_order_to_f32_bits(s_sort[nz_cnt >> 1]);
+            } else {
+                double lo = static_cast<double>(scar_bits_to_f32(scar_core_total_order_to_f32_bits(s_sort[(nz_cnt >> 1) - 1u])));
+                double hi = static_cast<double>(scar_bits_to_f32(scar_core_total_order_to_f32_bits(s_sort[nz_cnt >> 1])));
+                float mid_f = scar_dev_clamp_f64_to_f32(0.5 * lo + 0.5 * hi);
+                fill_b = scar_f32_to_bits(mid_f);
+            }
+            if (in_v && (((infill_mask >> static_cast<uint32_t>(tid)) & 1ULL) != 0ULL)) {
+                w_bits = fill_b;
+            }
+        }
+
+        if (in_v) x_work_u32[idx] = w_bits;
+
+        uint32_t w_abs = in_v ? (w_bits & 0x7FFFFFFFu) : 0u;
+        uint32_t wm = w_abs;
+        for (int off = 16; off > 0; off >>= 1) {
+            uint32_t o = __shfl_down_sync(SCAR_FULL_WARP_MASK, wm, off);
+            if (o > wm) wm = o;
+        }
+        if (wlane == 0) s_rmax[warp] = wm;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t row_blk_max = (s_rmax[0] > s_rmax[1]) ? s_rmax[0] : s_rmax[1];
+            block_is_g0[blk] = is_g0;
+            block_zmask[blk] = eff_zm;
+            block_nzero[blk] = eff_nzm;
+            block_nan[blk]   = nm;
+            if (eff_zm != 0ULL)  atomicAdd(&meta_counts[0], 1u);
+            if (eff_nzm != 0ULL) atomicAdd(&meta_counts[1], 1u);
+            if (nm != 0ULL)      atomicAdd(&meta_counts[2], 1u);
+            if (row_blk_max != 0u && row_blk_max > row_amax_u32[r]) {
+                atomicMax(&row_amax_u32[r], row_blk_max);
+            }
+        }
+        if (w_abs != 0u) {
+            uint32_t c = c0 + static_cast<uint32_t>(tid);
+            if (w_abs > col_amax_u32[c]) {
+                atomicMax(&col_amax_u32[c], w_abs);
+            }
+        }
+        __syncthreads();
+    }
+}
+
+/* 100% Zero-Sync FP64 Ruiz Pass 1 (1 CTA of 256T): chooses row-first vs col-first & computes Pass-1 axis */
+__global__ void scar_cuda_sci2d_enc_ruiz_pass1_kernel(
+    const uint32_t*         row_amax_u32,
+    const uint32_t*         col_amax_u32,
+    uint16_t*               row_m_f16,
+    int16_t*                row_exp2,
+    float*                  row_m_q,
+    uint16_t*               col_m_f16,
+    int16_t*                col_exp2,
+    float*                  col_m_q,
+    uint32_t*               meta_counts,
+    CudaSci2DEncPrepParams  P
+) {
+    int tid   = static_cast<int>(threadIdx.x);
+    int warp  = tid >> 5;
+    int wlane = tid & 31;
+
+    double r_max = 0.0, r_min = DBL_MAX;
+    for (uint32_t r = static_cast<uint32_t>(tid); r < P.rows; r += SCAR_GPU_1D_BLOCK_256) {
+        double a = scar_f32_abs_bits_to_f64(row_amax_u32[r]);
+        if (a > r_max) r_max = a;
+        if (a > 0.0 && a < r_min) r_min = a;
+    }
+    double c_max = 0.0, c_min = DBL_MAX;
+    for (uint32_t c = static_cast<uint32_t>(tid); c < P.cols; c += SCAR_GPU_1D_BLOCK_256) {
+        double a = scar_f32_abs_bits_to_f64(col_amax_u32[c]);
+        if (a > c_max) c_max = a;
+        if (a > 0.0 && a < c_min) c_min = a;
+    }
+
+    __shared__ double s_rmx[8];
+    __shared__ double s_rmn[8];
+    __shared__ double s_cmx[8];
+    __shared__ double s_cmn[8];
+    __shared__ uint32_t s_col_first;
+
+    r_max = scar_warp_reduce_max_f64(r_max);
+    r_min = -scar_warp_reduce_max_f64(-r_min);
+    c_max = scar_warp_reduce_max_f64(c_max);
+    c_min = -scar_warp_reduce_max_f64(-c_min);
+    if (wlane == 0) {
+        s_rmx[warp] = r_max;
+        s_rmn[warp] = r_min;
+        s_cmx[warp] = c_max;
+        s_cmn[warp] = c_min;
+    }
+    __syncthreads();
+
+    if (tid == 0) {
+        double g_rmx = 0.0, g_rmn = DBL_MAX, g_cmx = 0.0, g_cmn = DBL_MAX;
+        for (int w = 0; w < 8; ++w) {
+            if (s_rmx[w] > g_rmx) g_rmx = s_rmx[w];
+            if (s_rmn[w] < g_rmn) g_rmn = s_rmn[w];
+            if (s_cmx[w] > g_cmx) g_cmx = s_cmx[w];
+            if (s_cmn[w] < g_cmn) g_cmn = s_cmn[w];
+        }
+        uint32_t cf = static_cast<uint32_t>(scar_sci2d_ruiz_choose_col_first_f64(g_rmx, g_rmn, g_cmx, g_cmn));
+        s_col_first = cf;
+        meta_counts[3] = cf;
+    }
+    __syncthreads();
+
+    if (s_col_first != 0u) {
+        for (uint32_t c = static_cast<uint32_t>(tid); c < P.cols; c += SCAR_GPU_1D_BLOCK_256) {
+            scar_sci2d_ruiz_equilibrate_elem_f64(
+                scar_f32_abs_bits_to_f64(col_amax_u32[c]), 0,
+                &col_m_f16[c], &col_exp2[c], &col_m_q[c]
+            );
+        }
+    } else {
+        for (uint32_t r = static_cast<uint32_t>(tid); r < P.rows; r += SCAR_GPU_1D_BLOCK_256) {
+            scar_sci2d_ruiz_equilibrate_elem_f64(
+                scar_f32_abs_bits_to_f64(row_amax_u32[r]), 0,
+                &row_m_f16[r], &row_exp2[r], &row_m_q[r]
+            );
+        }
+    }
+}
+
+__global__ void scar_cuda_sci2d_enc_ruiz_pass2_amax_kernel(
+    const uint32_t*         x_work_u32,
+    const float*            row_m_q,
+    const int16_t*          row_exp2,
+    const uint32_t*         row_amax_u32,
+    const float*            col_m_q,
+    const int16_t*          col_exp2,
+    const uint32_t*         col_amax_u32,
+    const uint32_t*         meta_counts,
+    unsigned long long*     axis2_amax_u64,
+    CudaSci2DEncPrepParams  P
+) {
+    uint32_t col_first = meta_counts[3];
+    uint64_t numel = static_cast<uint64_t>(P.rows) * static_cast<uint64_t>(P.cols);
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * static_cast<uint64_t>(blockDim.x);
+
+    for (uint64_t idx = static_cast<uint64_t>(blockIdx.x) * static_cast<uint64_t>(blockDim.x) + threadIdx.x;
+         idx < numel;
+         idx += stride) {
+        double w_abs = scar_f32_abs_bits_to_f64(x_work_u32[idx] & 0x7FFFFFFFu);
+        if (!(w_abs > 0.0)) continue;
+        uint32_t r = static_cast<uint32_t>(idx / static_cast<uint64_t>(P.cols));
+        uint32_t c = static_cast<uint32_t>(idx - static_cast<uint64_t>(r) * static_cast<uint64_t>(P.cols));
+        if (col_first != 0u) {
+            if (col_amax_u32[c] == 0u) continue;
+            double a_eq = scar_scale_pow2_f64(w_abs, -static_cast<int>(col_exp2[c])) / static_cast<double>(col_m_q[c]);
+            scar_cuda_atomic_max_pos_f64(&axis2_amax_u64[r], a_eq);
+        } else {
+            if (row_amax_u32[r] == 0u) continue;
+            double a_eq = scar_scale_pow2_f64(w_abs, -static_cast<int>(row_exp2[r])) / static_cast<double>(row_m_q[r]);
+            scar_cuda_atomic_max_pos_f64(&axis2_amax_u64[c], a_eq);
+        }
+    }
+}
+
+__global__ void scar_cuda_sci2d_enc_ruiz_pass2_finalize_kernel(
+    const unsigned long long* axis2_amax_u64,
+    const uint32_t*           meta_counts,
+    uint16_t*                 row_m_f16,
+    int16_t*                  row_exp2,
+    float*                    row_m_q,
+    uint16_t*                 col_m_f16,
+    int16_t*                  col_exp2,
+    float*                    col_m_q,
+    CudaSci2DEncPrepParams    P
+) {
+    uint32_t col_first = meta_counts[3];
+    uint32_t n = (col_first != 0u) ? P.rows : P.cols;
+    uint64_t stride = static_cast<uint64_t>(gridDim.x) * static_cast<uint64_t>(blockDim.x);
+
+    for (uint64_t i64 = static_cast<uint64_t>(blockIdx.x) * static_cast<uint64_t>(blockDim.x) + threadIdx.x;
+         i64 < static_cast<uint64_t>(n);
+         i64 += stride) {
+        uint32_t i = static_cast<uint32_t>(i64);
+        double a = __longlong_as_double(static_cast<long long>(axis2_amax_u64[i]));
+        if (col_first != 0u) {
+            scar_sci2d_ruiz_equilibrate_elem_f64(a, 1, &row_m_f16[i], &row_exp2[i], &row_m_q[i]);
+        } else {
+            scar_sci2d_ruiz_equilibrate_elem_f64(a, 0, &col_m_f16[i], &col_exp2[i], &col_m_q[i]);
+        }
+    }
+}
+
+__global__ void scar_cuda_sci2d_enc_ruiz_apply_pad64_kernel(
+    const uint32_t*         x_work_u32,
+    const uint8_t*          block_is_g0,
+    const float*            row_m_q,
+    const int16_t*          row_exp2,
+    const uint32_t*         row_amax_u32,
+    const float*            col_m_q,
+    const int16_t*          col_exp2,
+    const uint32_t*         col_amax_u32,
+    float*                  out_blk64,
+    CudaSci2DEncPrepParams  P
+) {
+    int tid = static_cast<int>(threadIdx.x);
+    if (tid >= 64) return;
+
+    for (uint64_t blk64 = static_cast<uint64_t>(blockIdx.x);
+         blk64 < static_cast<uint64_t>(P.num_blocks);
+         blk64 += static_cast<uint64_t>(gridDim.x)) {
+        uint32_t blk   = static_cast<uint32_t>(blk64);
+        uint32_t r     = blk / P.blocks_per_row;
+        uint32_t cb    = blk - r * P.blocks_per_row;
+        uint32_t c0    = cb << 6;
+        uint32_t valid = (c0 + 64u <= P.cols) ? 64u : (P.cols - c0);
+        float out_v = 0.0f;
+        if (block_is_g0[blk] == 0u && static_cast<uint32_t>(tid) < valid && row_amax_u32[r] != 0u) {
+            uint32_t c = c0 + static_cast<uint32_t>(tid);
+            if (col_amax_u32[c] != 0u) {
+                uint32_t w_u = x_work_u32[static_cast<uint64_t>(r) * static_cast<uint64_t>(P.cols) + static_cast<uint64_t>(c)];
+                if ((w_u & 0x7FFFFFFFu) != 0u) {
+                    int tot_e = static_cast<int>(row_exp2[r]) + static_cast<int>(col_exp2[c]);
+                    double eq_d = scar_scale_pow2_f64(static_cast<double>(scar_bits_to_f32(w_u)), -tot_e) /
+                                  (static_cast<double>(row_m_q[r]) * static_cast<double>(col_m_q[c]));
+                    out_v = scar_dev_clamp_f64_to_f32(eq_d);
+                }
+            }
+        }
+        out_blk64[blk64 * 64ULL + static_cast<uint64_t>(tid)] = out_v;
+    }
+}
+
+/* Step 5 Reconstruct Exact IEEE-754 rec_bits Directly from (codes, scales, LUT, signs64, deq) in FP64 —
+ * 100% immune to FP32 subnormal truncation & 0-ULP bit-identical to CPU/CUDA/Metal decoders! */
+__global__ void scar_cuda_sci2d_enc_rec_bits_kernel(
+    const uint8_t*          codes_u8,
+    const float*            scales_f32,
+    const float*            e8_lut,
+    const float*            d4_lut,
+    const float*            signs64,
+    const uint8_t*          block_is_g0,
+    const uint64_t*         block_zmask,
+    const uint64_t*         block_nzero,
+    const uint64_t*         block_nan,
+    const float*            row_m_q,
+    const int16_t*          row_exp2,
+    const float*            col_m_q,
+    const int16_t*          col_exp2,
+    uint32_t*               out_rec_u32,
+    CudaSci2DEncRecParams   P
+) {
+    int tid = static_cast<int>(threadIdx.x);
+    if (tid >= 64) return;
+    __shared__ float s_buf[64];
+    const float sg = signs64[tid];
+
+#pragma unroll 1
+    for (uint64_t blk64 = static_cast<uint64_t>(blockIdx.x);
+         blk64 < static_cast<uint64_t>(P.num_blocks);
+         blk64 += static_cast<uint64_t>(gridDim.x)) {
+        uint32_t blk   = static_cast<uint32_t>(blk64);
+        uint32_t r     = blk / P.blocks_per_row;
+        uint32_t cb    = blk - r * P.blocks_per_row;
+        uint32_t c0    = cb << 6;
+        uint32_t valid = (c0 + 64u <= P.cols) ? 64u : (P.cols - c0);
+
+        float bscale = scales_f32[blk];
+        bool  bs_pos = (scar_isfinite_f32(bscale) && bscale > 0.0f);
+        bool  is_g0  = (block_is_g0[blk] != 0u) || !bs_pos;
+
+        double lat_d = 0.0;
+        if (!is_g0) {
+            float cw = 0.0f;
+            if (P.codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) {
+                uint8_t code = codes_u8[blk64 * 8ULL + static_cast<uint64_t>(tid >> 3)];
+                cw = e8_lut[static_cast<uint32_t>(code) * 8u + static_cast<uint32_t>(tid & 7)];
+            } else {
+                uint8_t code = codes_u8[blk64 * 16ULL + static_cast<uint64_t>(tid >> 2)];
+                cw = scar_dev_sanitize(d4_lut[static_cast<uint32_t>(code) * 4u + static_cast<uint32_t>(tid & 3)]);
+            }
+            float v = scar_dev_fwht64_2stage_smem(cw, sg, tid, s_buf, 1);
+            lat_d = scar_apply_bscale_f64(v, bscale);
+        }
+        if (static_cast<uint32_t>(tid) < valid) {
+            uint32_t c   = c0 + static_cast<uint32_t>(tid);
+            uint64_t zm  = block_zmask[blk];
+            uint64_t nzm = block_nzero[blk];
+            uint64_t nm  = block_nan[blk];
+            uint32_t rb  = 0u;
+            if (((nm >> static_cast<uint32_t>(tid)) & 1ULL) != 0ULL) {
+                rb = SCAR_IEEE_F32_QNAN_BITS;
+            } else if (is_g0 || (((zm >> static_cast<uint32_t>(tid)) & 1ULL) != 0ULL)) {
+                rb = (((nzm >> static_cast<uint32_t>(tid)) & 1ULL) != 0ULL) ? SCAR_IEEE_F32_NEG_ZERO_BITS : 0x00000000u;
+            } else {
+                float rv = scar_unscale_bilateral_2e_f64(
+                    lat_d, row_m_q[r], row_exp2[r], col_m_q[c], col_exp2[c]
+                );
+                rb = scar_f32_to_bits(rv);
+            }
+            out_rec_u32[static_cast<uint64_t>(r) * static_cast<uint64_t>(P.cols) + static_cast<uint64_t>(c)] = rb;
+        }
+        __syncthreads();
+    }
+}
+
+__global__ void scar_cuda_nd_gram_kernel(
+    const float*       work_3d,
+    const uint64_t*    zfiber,
+    double*            out_gram,
+    CudaNdGramParams   P
+) {
+    uint32_t i = static_cast<uint32_t>(blockIdx.y);
+    uint32_t j = static_cast<uint32_t>(blockIdx.x);
+    int tid    = static_cast<int>(threadIdx.x);
+    if (i >= P.d0 || j >= P.d0 || j < i || tid >= static_cast<int>(SCAR_GPU_1D_BLOCK_256)) return;
+
+    double gs1 = static_cast<double>(scar_bits_to_f32(P.gs1_bits));
+    double gs2 = static_cast<double>(scar_bits_to_f32(P.gs2_bits));
+    uint64_t ms  = static_cast<uint64_t>(P.m_spatial);
+    uint64_t stp = (P.step_m > 0u) ? static_cast<uint64_t>(P.step_m) : 1ULL;
+    uint64_t n_samples = (ms + stp - 1ULL) / stp;
+
+    double acc = 0.0;
+    for (uint64_t s = static_cast<uint64_t>(tid); s < n_samples; s += static_cast<uint64_t>(SCAR_GPU_1D_BLOCK_256)) {
+        uint64_t m = s * stp;
+        if (P.has_zfiber != 0u && (((zfiber[m >> 6] >> (m & 63ULL)) & 1ULL) != 0ULL)) continue;
+        /* Promote to FP64 BEFORE scaling to prevent >38-decade FP32 underflow */
+        double ai = (static_cast<double>(work_3d[static_cast<uint64_t>(i) * ms + m]) * gs1) * gs2;
+        double aj = (static_cast<double>(work_3d[static_cast<uint64_t>(j) * ms + m]) * gs1) * gs2;
+        acc += ai * aj;
+    }
+
+    double sum = scar_dev_coop256_reduce_sum_f64(acc, tid >> 5, tid & 31);
+    if (tid == 0) {
+        out_gram[static_cast<size_t>(i) * static_cast<size_t>(P.d0) + static_cast<size_t>(j)] = sum;
+        if (i != j) {
+            out_gram[static_cast<size_t>(j) * static_cast<size_t>(P.d0) + static_cast<size_t>(i)] = sum;
+        }
+    }
+}
+
+extern "C" int scar_cuda_sci2d_encode_core_async(
+    const float* d_src,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t codec_mode,
+    int biorthogonal,
+    int preserve_exact_zeros,
+    const float* d_d4_lut_opt,
+    const float* d_signs64_opt,
+    const ScarCudaSci2DEncCoreOut* out_dev,
+    void* cuda_stream_opaque
+) {
+    if (d_src == NULL || out_dev == NULL ||
+        out_dev->d_block_is_g0 == NULL || out_dev->d_block_zmask == NULL ||
+        out_dev->d_block_nzero == NULL || out_dev->d_block_nan == NULL ||
+        out_dev->d_row_m_f16 == NULL || out_dev->d_row_exp2 == NULL ||
+        out_dev->d_col_m_f16 == NULL || out_dev->d_col_exp2 == NULL ||
+        out_dev->d_codes == NULL || out_dev->d_scales == NULL ||
+        out_dev->d_meta_counts == NULL) {
+        return -1;
+    }
+    ScarSci2DConfig tmp_cfg;
+    scar_sci2d_default_config(&tmp_cfg, codec_mode);
+    tmp_cfg.codec_mode = codec_mode;
+    uint32_t padded_cols = 0u, bpr = 0u, num_blocks = 0u;
+    if (scar_sci2d_validate_encode_args(
+            d_src, rows, cols, &tmp_cfg, NULL, 0u, &tmp_cfg, &padded_cols, &bpr, &num_blocks) != 0) {
+        return -1;
+    }
+    if (!scar_cuda_ptr_is_device_aligned(d_src, 4u) ||
+        !scar_cuda_ptr_is_device_aligned(out_dev->d_block_is_g0, 1u) ||
+        !scar_cuda_ptr_is_device_aligned(out_dev->d_block_zmask, 8u) ||
+        !scar_cuda_ptr_is_device_aligned(out_dev->d_block_nzero, 8u) ||
+        !scar_cuda_ptr_is_device_aligned(out_dev->d_block_nan, 8u) ||
+        !scar_cuda_ptr_is_device_aligned(out_dev->d_row_m_f16, 2u) ||
+        !scar_cuda_ptr_is_device_aligned(out_dev->d_row_exp2, 2u) ||
+        !scar_cuda_ptr_is_device_aligned(out_dev->d_col_m_f16, 2u) ||
+        !scar_cuda_ptr_is_device_aligned(out_dev->d_col_exp2, 2u) ||
+        !scar_cuda_ptr_is_device_aligned(out_dev->d_codes, 1u) ||
+        !scar_cuda_ptr_is_device_aligned(out_dev->d_scales, 4u) ||
+        !scar_cuda_ptr_is_device_aligned(out_dev->d_meta_counts, 4u) ||
+        (d_d4_lut_opt != NULL && !scar_cuda_ptr_is_device_aligned(d_d4_lut_opt, 4u)) ||
+        (d_signs64_opt != NULL && !scar_cuda_ptr_is_device_aligned(d_signs64_opt, 4u)) ||
+        (out_dev->d_rec_bits_opt != NULL && !scar_cuda_ptr_is_device_aligned(out_dev->d_rec_bits_opt, 4u)) ||
+        (out_dev->d_row_amax_u32_opt != NULL && !scar_cuda_ptr_is_device_aligned(out_dev->d_row_amax_u32_opt, 4u)) ||
+        (out_dev->d_col_amax_u32_opt != NULL && !scar_cuda_ptr_is_device_aligned(out_dev->d_col_amax_u32_opt, 4u))) {
+        return -1;
+    }
+
+    const size_t numel       = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    const size_t src_bytes   = numel * sizeof(float);
+    const size_t nb_sz       = static_cast<size_t>(num_blocks);
+    const size_t code_stride = (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 8u : 16u;
+    const size_t blk64_bytes = nb_sz * 64u * sizeof(float);
+    const size_t a2_cap      = static_cast<size_t>((rows > cols) ? rows : cols);
+
+    /* Fail-closed pairwise non-overlap across d_src and every output buffer in out_dev */
+    {
+        const void* ptrs[15] = {
+            d_src,
+            out_dev->d_block_is_g0,
+            out_dev->d_block_zmask,
+            out_dev->d_block_nzero,
+            out_dev->d_block_nan,
+            out_dev->d_row_m_f16,
+            out_dev->d_row_exp2,
+            out_dev->d_col_m_f16,
+            out_dev->d_col_exp2,
+            out_dev->d_codes,
+            out_dev->d_scales,
+            out_dev->d_meta_counts,
+            out_dev->d_rec_bits_opt,
+            out_dev->d_row_amax_u32_opt,
+            out_dev->d_col_amax_u32_opt
+        };
+        const size_t lens[15] = {
+            src_bytes,
+            nb_sz,
+            nb_sz * sizeof(uint64_t),
+            nb_sz * sizeof(uint64_t),
+            nb_sz * sizeof(uint64_t),
+            static_cast<size_t>(rows) * sizeof(uint16_t),
+            static_cast<size_t>(rows) * sizeof(int16_t),
+            static_cast<size_t>(cols) * sizeof(uint16_t),
+            static_cast<size_t>(cols) * sizeof(int16_t),
+            nb_sz * code_stride,
+            nb_sz * sizeof(float),
+            4u * sizeof(uint32_t),
+            (out_dev->d_rec_bits_opt != NULL) ? src_bytes : 0u,
+            (out_dev->d_row_amax_u32_opt != NULL) ? (static_cast<size_t>(rows) * sizeof(uint32_t)) : 0u,
+            (out_dev->d_col_amax_u32_opt != NULL) ? (static_cast<size_t>(cols) * sizeof(uint32_t)) : 0u
+        };
+        for (int i = 0; i < 15; ++i) {
+            if (ptrs[i] == NULL || lens[i] == 0u) continue;
+            for (int j = i + 1; j < 15; ++j) {
+                if (ptrs[j] == NULL || lens[j] == 0u) continue;
+                if (scar_byte_ranges_overlap(ptrs[i], lens[i], ptrs[j], lens[j])) return -1;
+            }
+        }
+        for (int j = 1; j < 15; ++j) {
+            if (ptrs[j] == NULL || lens[j] == 0u) continue;
+            if (d_d4_lut_opt != NULL &&
+                scar_byte_ranges_overlap(d_d4_lut_opt, 256u * 4u * sizeof(float), ptrs[j], lens[j])) {
+                return -1;
+            }
+            if (d_signs64_opt != NULL &&
+                scar_byte_ranges_overlap(d_signs64_opt, 64u * sizeof(float), ptrs[j], lens[j])) {
+                return -1;
+            }
+        }
+    }
+
+    cudaStream_t stream = static_cast<cudaStream_t>(cuda_stream_opaque);
+    uint32_t*           d_xwork      = nullptr;
+    uint32_t*           d_row_amax_tmp = nullptr;
+    uint32_t*           d_col_amax_tmp = nullptr;
+    uint32_t*           d_row_amax   = out_dev->d_row_amax_u32_opt;
+    uint32_t*           d_col_amax   = out_dev->d_col_amax_u32_opt;
+    float*              d_row_m_q    = nullptr;
+    float*              d_col_m_q    = nullptr;
+    unsigned long long* d_a2_amax    = nullptr;
+    float*              d_blk64_eq   = nullptr;
+
+    int rc = 0;
+    if (scar_cuda_malloc_async(reinterpret_cast<void**>(&d_xwork), src_bytes, stream) != cudaSuccess ||
+        (d_row_amax == NULL &&
+         scar_cuda_malloc_async(reinterpret_cast<void**>(&d_row_amax_tmp), static_cast<size_t>(rows) * sizeof(uint32_t), stream) != cudaSuccess) ||
+        (d_col_amax == NULL &&
+         scar_cuda_malloc_async(reinterpret_cast<void**>(&d_col_amax_tmp), static_cast<size_t>(cols) * sizeof(uint32_t), stream) != cudaSuccess) ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&d_row_m_q), static_cast<size_t>(rows) * sizeof(float), stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&d_col_m_q), static_cast<size_t>(cols) * sizeof(float), stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&d_a2_amax), a2_cap * sizeof(unsigned long long), stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&d_blk64_eq), blk64_bytes, stream) != cudaSuccess) {
+        rc = -1;
+        goto free_temps;
+    }
+    if (d_row_amax == NULL) d_row_amax = d_row_amax_tmp;
+    if (d_col_amax == NULL) d_col_amax = d_col_amax_tmp;
+
+    if (cudaMemsetAsync(d_row_amax, 0, static_cast<size_t>(rows) * sizeof(uint32_t), stream) != cudaSuccess ||
+        cudaMemsetAsync(d_col_amax, 0, static_cast<size_t>(cols) * sizeof(uint32_t), stream) != cudaSuccess ||
+        cudaMemsetAsync(out_dev->d_meta_counts, 0, 4u * sizeof(uint32_t), stream) != cudaSuccess ||
+        cudaMemsetAsync(d_a2_amax, 0, a2_cap * sizeof(unsigned long long), stream) != cudaSuccess) {
+        rc = -1;
+        goto free_temps;
+    }
+
+    {
+        CudaSci2DEncPrepParams pp;
+        scar_sci2d_build_enc_prep_params(rows, cols, bpr, preserve_exact_zeros, num_blocks, 0u, &pp);
+
+        unsigned int blk_grid  = static_cast<unsigned int>(scar_cuda_grid1d_cap(nb_sz));
+        unsigned int elem_grid = static_cast<unsigned int>(scar_cuda_grid1d_cap(static_cast<size_t>(scar_core_ceil_div_256_u64(numel))));
+        unsigned int a2_grid   = static_cast<unsigned int>(scar_cuda_grid1d_cap(static_cast<size_t>(scar_core_ceil_div_256_u64(a2_cap))));
+
+        scar_cuda_sci2d_enc_classify_infill_amax_kernel<<<blk_grid, 64u, 0u, stream>>>(
+            reinterpret_cast<const uint32_t*>(d_src), d_xwork,
+            out_dev->d_block_is_g0, out_dev->d_block_zmask, out_dev->d_block_nzero, out_dev->d_block_nan,
+            d_row_amax, d_col_amax, out_dev->d_meta_counts, pp
+        );
+        scar_cuda_sci2d_enc_ruiz_pass1_kernel<<<1u, SCAR_GPU_1D_BLOCK_256, 0u, stream>>>(
+            d_row_amax, d_col_amax,
+            out_dev->d_row_m_f16, out_dev->d_row_exp2, d_row_m_q,
+            out_dev->d_col_m_f16, out_dev->d_col_exp2, d_col_m_q,
+            out_dev->d_meta_counts, pp
+        );
+        scar_cuda_sci2d_enc_ruiz_pass2_amax_kernel<<<elem_grid, SCAR_GPU_1D_BLOCK_256, 0u, stream>>>(
+            d_xwork, d_row_m_q, out_dev->d_row_exp2, d_row_amax,
+            d_col_m_q, out_dev->d_col_exp2, d_col_amax,
+            out_dev->d_meta_counts, d_a2_amax, pp
+        );
+        scar_cuda_sci2d_enc_ruiz_pass2_finalize_kernel<<<a2_grid, SCAR_GPU_1D_BLOCK_256, 0u, stream>>>(
+            d_a2_amax, out_dev->d_meta_counts,
+            out_dev->d_row_m_f16, out_dev->d_row_exp2, d_row_m_q,
+            out_dev->d_col_m_f16, out_dev->d_col_exp2, d_col_m_q, pp
+        );
+        scar_cuda_sci2d_enc_ruiz_apply_pad64_kernel<<<blk_grid, 64u, 0u, stream>>>(
+            d_xwork, out_dev->d_block_is_g0,
+            d_row_m_q, out_dev->d_row_exp2, d_row_amax,
+            d_col_m_q, out_dev->d_col_exp2, d_col_amax,
+            d_blk64_eq, pp
+        );
+        if (cudaGetLastError() != cudaSuccess) {
+            rc = -1;
+            goto free_temps;
+        }
+
+        CudaSciDevLuts* luts = nullptr;
+        if (ensure_cuda_dev_luts(stream, &luts) != 0 || luts == nullptr) {
+            rc = -1;
+            goto free_temps;
+        }
+        const float* use_signs = (d_signs64_opt != NULL) ? d_signs64_opt : luts->d_signs64;
+        const float* use_d4    = (d_d4_lut_opt  != NULL) ? d_d4_lut_opt  : luts->d_d4_lut;
+
+        rc = scar_cuda_sci2d_quantize_blocks_async(
+            d_blk64_eq, nb_sz, codec_mode, biorthogonal,
+            1, 1, d_d4_lut_opt, use_signs,
+            out_dev->d_codes, out_dev->d_scales, NULL, cuda_stream_opaque
+        );
+        if (rc == 0 && out_dev->d_rec_bits_opt != NULL) {
+            CudaSci2DEncRecParams rp;
+            scar_sci2d_build_enc_rec_params(rows, cols, bpr, 0u, num_blocks, codec_mode, &rp);
+            scar_cuda_sci2d_enc_rec_bits_kernel<<<blk_grid, 64u, 0u, stream>>>(
+                out_dev->d_codes, out_dev->d_scales, luts->d_e8_lut, use_d4, use_signs,
+                out_dev->d_block_is_g0, out_dev->d_block_zmask,
+                out_dev->d_block_nzero, out_dev->d_block_nan,
+                d_row_m_q, out_dev->d_row_exp2, d_col_m_q, out_dev->d_col_exp2,
+                out_dev->d_rec_bits_opt, rp
+            );
+            if (cudaGetLastError() != cudaSuccess) rc = -1;
+        }
+    }
+
+free_temps:
+    if (d_blk64_eq     != nullptr) (void)scar_cuda_free_async(d_blk64_eq, stream);
+    if (d_a2_amax      != nullptr) (void)scar_cuda_free_async(d_a2_amax, stream);
+    if (d_col_m_q      != nullptr) (void)scar_cuda_free_async(d_col_m_q, stream);
+    if (d_row_m_q      != nullptr) (void)scar_cuda_free_async(d_row_m_q, stream);
+    if (d_col_amax_tmp != nullptr) (void)scar_cuda_free_async(d_col_amax_tmp, stream);
+    if (d_row_amax_tmp != nullptr) (void)scar_cuda_free_async(d_row_amax_tmp, stream);
+    if (d_xwork        != nullptr) (void)scar_cuda_free_async(d_xwork, stream);
+    return rc;
+}
+
+static int cuda_sci2d_encode_r0_fast_hook(
+    void* user_ctx,
+    const float* src,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t bpr,
+    uint32_t codec_mode,
+    int biorthogonal,
+    int preserve_exact_zeros,
+    int need_rec_bits,
+    uint8_t* out_block_is_g0,
+    uint64_t* out_block_zmask,
+    uint64_t* out_block_nzero,
+    uint64_t* out_block_nan,
+    uint16_t* out_row_m_f16,
+    int16_t* out_row_exp2,
+    float* out_row_m_q,
+    double* out_row_amax_raw,
+    uint16_t* out_col_m_f16,
+    int16_t* out_col_exp2,
+    float* out_col_m_q,
+    double* out_col_amax_raw,
+    uint8_t* out_codes,
+    float* out_scales,
+    uint8_t* out_rec_bits_bytes_opt,
+    uint32_t* out_partial_z_blocks,
+    uint32_t* out_neg_zero_blocks,
+    uint32_t* out_nan_blocks
+) {
+    cudaStream_t stream = static_cast<cudaStream_t>(user_ctx);
+    const size_t numel       = static_cast<size_t>(rows) * static_cast<size_t>(cols);
+    const size_t num_blocks  = static_cast<size_t>(rows) * static_cast<size_t>(bpr);
+    const size_t src_bytes   = numel * sizeof(float);
+    const size_t code_stride = (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 8u : 16u;
+    const size_t codes_bytes = num_blocks * code_stride;
+    const size_t scale_bytes = num_blocks * sizeof(float);
+    const size_t mask_bytes  = num_blocks * sizeof(uint64_t);
+
+    float* d_src = nullptr;
+    uint32_t* h_ramax_u = static_cast<uint32_t*>(malloc(static_cast<size_t>(rows) * sizeof(uint32_t)));
+    uint32_t* h_camax_u = static_cast<uint32_t*>(malloc(static_cast<size_t>(cols) * sizeof(uint32_t)));
+    ScarCudaSci2DEncCoreOut od;
+    memset(&od, 0, sizeof(od));
+    uint32_t h_meta[4] = {0u, 0u, 0u, 0u};
+    bool stream_dirty = false;
+    int rc = 0;
+
+    if (!h_ramax_u || !h_camax_u ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&d_src), src_bytes, stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&od.d_block_is_g0), num_blocks, stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&od.d_block_zmask), mask_bytes, stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&od.d_block_nzero), mask_bytes, stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&od.d_block_nan), mask_bytes, stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&od.d_row_m_f16), static_cast<size_t>(rows) * sizeof(uint16_t), stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&od.d_row_exp2), static_cast<size_t>(rows) * sizeof(int16_t), stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&od.d_col_m_f16), static_cast<size_t>(cols) * sizeof(uint16_t), stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&od.d_col_exp2), static_cast<size_t>(cols) * sizeof(int16_t), stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&od.d_codes), codes_bytes, stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&od.d_scales), scale_bytes, stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&od.d_meta_counts), 4u * sizeof(uint32_t), stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&od.d_row_amax_u32_opt), static_cast<size_t>(rows) * sizeof(uint32_t), stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&od.d_col_amax_u32_opt), static_cast<size_t>(cols) * sizeof(uint32_t), stream) != cudaSuccess ||
+        (need_rec_bits &&
+         scar_cuda_malloc_async(reinterpret_cast<void**>(&od.d_rec_bits_opt), src_bytes, stream) != cudaSuccess)) {
+        rc = -1;
+        goto cleanup;
+    }
+
+    if (cudaMemcpyAsync(d_src, src, src_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        rc = -1;
+        goto cleanup;
+    }
+    stream_dirty = true;
+    rc = scar_cuda_sci2d_encode_core_async(
+        d_src, rows, cols, codec_mode, biorthogonal, preserve_exact_zeros, NULL, NULL, &od, user_ctx
+    );
+    if (rc != 0) goto cleanup;
+
+    if (cudaMemcpyAsync(out_block_is_g0, od.d_block_is_g0, num_blocks, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaMemcpyAsync(out_block_zmask, od.d_block_zmask, mask_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaMemcpyAsync(out_block_nzero, od.d_block_nzero, mask_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaMemcpyAsync(out_block_nan,   od.d_block_nan,   mask_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaMemcpyAsync(out_row_m_f16,   od.d_row_m_f16, static_cast<size_t>(rows) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaMemcpyAsync(out_row_exp2,    od.d_row_exp2,  static_cast<size_t>(rows) * sizeof(int16_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaMemcpyAsync(out_col_m_f16,   od.d_col_m_f16, static_cast<size_t>(cols) * sizeof(uint16_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaMemcpyAsync(out_col_exp2,    od.d_col_exp2,  static_cast<size_t>(cols) * sizeof(int16_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaMemcpyAsync(out_codes,       od.d_codes,     codes_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaMemcpyAsync(out_scales,      od.d_scales,    scale_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaMemcpyAsync(h_meta,          od.d_meta_counts, 4u * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaMemcpyAsync(h_ramax_u,       od.d_row_amax_u32_opt, static_cast<size_t>(rows) * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaMemcpyAsync(h_camax_u,       od.d_col_amax_u32_opt, static_cast<size_t>(cols) * sizeof(uint32_t), cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        (need_rec_bits && out_rec_bits_bytes_opt != NULL &&
+         cudaMemcpyAsync(out_rec_bits_bytes_opt, od.d_rec_bits_opt, src_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess) ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+        rc = -1;
+        goto cleanup;
+    }
+    stream_dirty = false;
+
+    *out_partial_z_blocks = h_meta[0];
+    *out_neg_zero_blocks  = h_meta[1];
+    *out_nan_blocks       = h_meta[2];
+    for (uint32_t r = 0u; r < rows; ++r) {
+        out_row_m_q[r] = scar_f16_bits_to_f32(out_row_m_f16[r]);
+        out_row_amax_raw[r] = scar_f32_abs_bits_to_f64(h_ramax_u[r] & 0x7FFFFFFFu);
+    }
+    for (uint32_t c = 0u; c < cols; ++c) {
+        out_col_m_q[c] = scar_f16_bits_to_f32(out_col_m_f16[c]);
+        out_col_amax_raw[c] = scar_f32_abs_bits_to_f64(h_camax_u[c] & 0x7FFFFFFFu);
+    }
+
+cleanup:
+    if (rc != 0 && stream_dirty) (void)cudaStreamSynchronize(stream);
+    if (od.d_rec_bits_opt     != nullptr) (void)scar_cuda_free_async(od.d_rec_bits_opt, stream);
+    if (od.d_col_amax_u32_opt != nullptr) (void)scar_cuda_free_async(od.d_col_amax_u32_opt, stream);
+    if (od.d_row_amax_u32_opt != nullptr) (void)scar_cuda_free_async(od.d_row_amax_u32_opt, stream);
+    if (od.d_meta_counts      != nullptr) (void)scar_cuda_free_async(od.d_meta_counts, stream);
+    if (od.d_scales           != nullptr) (void)scar_cuda_free_async(od.d_scales, stream);
+    if (od.d_codes            != nullptr) (void)scar_cuda_free_async(od.d_codes, stream);
+    if (od.d_col_exp2         != nullptr) (void)scar_cuda_free_async(od.d_col_exp2, stream);
+    if (od.d_col_m_f16        != nullptr) (void)scar_cuda_free_async(od.d_col_m_f16, stream);
+    if (od.d_row_exp2         != nullptr) (void)scar_cuda_free_async(od.d_row_exp2, stream);
+    if (od.d_row_m_f16        != nullptr) (void)scar_cuda_free_async(od.d_row_m_f16, stream);
+    if (od.d_block_nan        != nullptr) (void)scar_cuda_free_async(od.d_block_nan, stream);
+    if (od.d_block_nzero      != nullptr) (void)scar_cuda_free_async(od.d_block_nzero, stream);
+    if (od.d_block_zmask      != nullptr) (void)scar_cuda_free_async(od.d_block_zmask, stream);
+    if (od.d_block_is_g0      != nullptr) (void)scar_cuda_free_async(od.d_block_is_g0, stream);
+    if (d_src                 != nullptr) (void)scar_cuda_free_async(d_src, stream);
+    free(h_camax_u);
+    free(h_ramax_u);
+    return rc;
+}
+
+static int cuda_sci2d_quantize_padded_2d_hook(
+    void* user_ctx,
+    const float* x_res_eq,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t bpr,
+    uint32_t codec_mode,
+    int biorthogonal,
+    const float (*d4_lut_opt)[4],
+    const uint8_t* block_is_g0,
+    uint8_t* out_codes,
+    float* out_scales,
+    float* out_rec_res_eq
+) {
+    cudaStream_t stream = static_cast<cudaStream_t>(user_ctx);
+    const size_t num_blocks  = static_cast<size_t>(rows) * static_cast<size_t>(bpr);
+    if (num_blocks == 0u || num_blocks > SIZE_MAX / (64u * sizeof(float))) return -1;
+    const size_t blk64_numel = num_blocks * 64u;
+    const size_t blk64_bytes = blk64_numel * sizeof(float);
+    const size_t code_stride = (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 8u : 16u;
+    const size_t codes_bytes = num_blocks * code_stride;
+    const size_t scale_bytes = num_blocks * sizeof(float);
+
+    float* h_pad_in  = static_cast<float*>(malloc(blk64_bytes));
+    float* h_pad_rec = static_cast<float*>(malloc(blk64_bytes));
+    float* d_in      = nullptr;
+    float* d_rec     = nullptr;
+    float* d_d4      = nullptr;
+    uint8_t* d_codes = nullptr;
+    float* d_scales  = nullptr;
+    bool stream_dirty = false;
+    int rc = 0;
+
+    if (!h_pad_in || !h_pad_rec) { rc = -1; goto cleanup; }
+    scar_sci2d_pack_padded64_from_2d(x_res_eq, block_is_g0, rows, cols, bpr, h_pad_in);
+
+    if (scar_cuda_malloc_async(reinterpret_cast<void**>(&d_in), blk64_bytes, stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&d_rec), blk64_bytes, stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&d_codes), codes_bytes, stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&d_scales), scale_bytes, stream) != cudaSuccess ||
+        (d4_lut_opt != NULL &&
+         scar_cuda_malloc_async(reinterpret_cast<void**>(&d_d4), 256u * 4u * sizeof(float), stream) != cudaSuccess)) {
+        rc = -1;
+        goto cleanup;
+    }
+    if (cudaMemcpyAsync(d_in, h_pad_in, blk64_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        rc = -1;
+        goto cleanup;
+    }
+    stream_dirty = true;
+    if (d4_lut_opt != NULL &&
+        cudaMemcpyAsync(d_d4, d4_lut_opt, 256u * 4u * sizeof(float), cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        rc = -1;
+        goto cleanup;
+    }
+    {
+        CudaSciDevLuts* luts = nullptr;
+        if (ensure_cuda_dev_luts(stream, &luts) != 0 || luts == nullptr) {
+            rc = -1;
+            goto cleanup;
+        }
+        rc = scar_cuda_sci2d_quantize_blocks_async(
+            d_in, num_blocks, codec_mode, biorthogonal, 1, 0, d_d4, luts->d_signs64,
+            d_codes, d_scales, d_rec, user_ctx
+        );
+    }
+    if (rc != 0) goto cleanup;
+
+    if (cudaMemcpyAsync(out_codes,  d_codes,  codes_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaMemcpyAsync(out_scales, d_scales, scale_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaMemcpyAsync(h_pad_rec,  d_rec,    blk64_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+        cudaStreamSynchronize(stream) != cudaSuccess) {
+        rc = -1;
+        goto cleanup;
+    }
+    stream_dirty = false;
+
+    scar_sci2d_unpack_padded64_to_2d(
+        h_pad_rec, block_is_g0, rows, cols, bpr, codec_mode, out_codes, out_scales, out_rec_res_eq
+    );
+
+cleanup:
+    if (rc != 0 && stream_dirty) (void)cudaStreamSynchronize(stream);
+    if (d_d4     != nullptr) (void)scar_cuda_free_async(d_d4, stream);
+    if (d_scales != nullptr) (void)scar_cuda_free_async(d_scales, stream);
+    if (d_codes  != nullptr) (void)scar_cuda_free_async(d_codes, stream);
+    if (d_rec    != nullptr) (void)scar_cuda_free_async(d_rec, stream);
+    if (d_in     != nullptr) (void)scar_cuda_free_async(d_in, stream);
+    free(h_pad_rec);
+    free(h_pad_in);
+    return rc;
+}
+
+extern "C" size_t scar_cuda_sci2d_encode_to_buf(
+    const float* src,
+    uint32_t rows,
+    uint32_t cols,
+    const ScarSci2DConfig* cfg,
+    uint8_t* dst,
+    size_t dst_cap,
+    void* cuda_stream_opaque
+) {
+    ScarSci2DEncBackendOps ops;
+    ops.user_ctx           = cuda_stream_opaque;
+    ops.encode_r0_fast     = cuda_sci2d_encode_r0_fast_hook;
+    ops.quantize_padded_2d = cuda_sci2d_quantize_padded_2d_hook;
+    return scar_sci2d_encode_with_backend(src, rows, cols, cfg, NULL, dst, dst_cap, &ops);
+}
+
+static int cuda_nd_gram_3d_hook(
+    void* user_ctx,
+    const float* work_3d,
+    const uint64_t* zfiber_opt,
+    uint32_t d0,
+    uint32_t m_spatial,
+    uint32_t step_m,
+    float gs1,
+    float gs2,
+    double* out_gram_d0xd0
+) {
+    cudaStream_t stream = static_cast<cudaStream_t>(user_ctx);
+    size_t work_bytes = static_cast<size_t>(d0) * static_cast<size_t>(m_spatial) * sizeof(float);
+    size_t gram_bytes = static_cast<size_t>(d0) * static_cast<size_t>(d0) * sizeof(double);
+    size_t zf_bytes   = (((static_cast<size_t>(m_spatial) + 63u) >> 6)) * sizeof(uint64_t);
+
+    float*    d_work = nullptr;
+    uint64_t* d_zf   = nullptr;
+    double*   d_gram = nullptr;
+    bool stream_dirty = false;
+    int rc = 0;
+
+    if (scar_cuda_malloc_async(reinterpret_cast<void**>(&d_work), work_bytes, stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&d_gram), gram_bytes, stream) != cudaSuccess ||
+        (zfiber_opt != NULL &&
+         scar_cuda_malloc_async(reinterpret_cast<void**>(&d_zf), zf_bytes, stream) != cudaSuccess)) {
+        rc = -1;
+        goto cleanup;
+    }
+    if (cudaMemcpyAsync(d_work, work_3d, work_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        rc = -1;
+        goto cleanup;
+    }
+    stream_dirty = true;
+    if (zfiber_opt != NULL &&
+        cudaMemcpyAsync(d_zf, zfiber_opt, zf_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        rc = -1;
+        goto cleanup;
+    }
+    {
+        CudaNdGramParams gp;
+        scar_nd_build_gram_params(d0, m_spatial, step_m, (zfiber_opt != NULL) ? 1 : 0, gs1, gs2, &gp);
+        dim3 grid(d0, d0, 1u);
+        scar_cuda_nd_gram_kernel<<<grid, SCAR_GPU_1D_BLOCK_256, 0u, stream>>>(d_work, d_zf, d_gram, gp);
+        if (cudaGetLastError() != cudaSuccess ||
+            cudaMemcpyAsync(out_gram_d0xd0, d_gram, gram_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            rc = -1;
+        } else {
+            stream_dirty = false;
+        }
+    }
+
+cleanup:
+    if (rc != 0 && stream_dirty) (void)cudaStreamSynchronize(stream);
+    if (d_zf   != nullptr) (void)scar_cuda_free_async(d_zf, stream);
+    if (d_gram != nullptr) (void)scar_cuda_free_async(d_gram, stream);
+    if (d_work != nullptr) (void)scar_cuda_free_async(d_work, stream);
+    return rc;
+}
+
+static int cuda_nd_project_3d_hook(
+    void* user_ctx, const float* work_3d, const float* u_spec,
+    uint32_t d0, uint32_t m_spatial, uint32_t k_spec, float* out_emap
+) {
+    cudaStream_t stream = static_cast<cudaStream_t>(user_ctx);
+    size_t work_bytes = 0u, uspec_bytes = 0u, emap_bytes = 0u;
+    if (scar_nd_validate_project_args(
+            work_3d, u_spec, out_emap, d0, m_spatial, k_spec, &work_bytes, &uspec_bytes, &emap_bytes) != 0) {
+        return -1;
+    }
+    float *d_w = nullptr, *d_u = nullptr, *d_e = nullptr;
+    bool stream_dirty = false;
+    int rc = 0;
+    if (scar_cuda_malloc_async(reinterpret_cast<void**>(&d_w), work_bytes, stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&d_u), uspec_bytes, stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&d_e), emap_bytes, stream) != cudaSuccess) {
+        rc = -1;
+        goto cleanup;
+    }
+    if (cudaMemcpyAsync(d_w, work_3d, work_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        rc = -1;
+        goto cleanup;
+    }
+    stream_dirty = true;
+    if (cudaMemcpyAsync(d_u, u_spec, uspec_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        rc = -1;
+        goto cleanup;
+    }
+    rc = scar_cuda_nd_project_3d_async(d_w, d_u, d0, m_spatial, k_spec, d_e, user_ctx);
+    if (rc == 0) {
+        if (cudaMemcpyAsync(out_emap, d_e, emap_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            rc = -1;
+        } else {
+            stream_dirty = false;
+        }
+    }
+cleanup:
+    if (rc != 0 && stream_dirty) (void)cudaStreamSynchronize(stream);
+    if (d_e != nullptr) (void)scar_cuda_free_async(d_e, stream);
+    if (d_u != nullptr) (void)scar_cuda_free_async(d_u, stream);
+    if (d_w != nullptr) (void)scar_cuda_free_async(d_w, stream);
+    return rc;
+}
+
+static size_t cuda_nd_encode_2d_hook(
+    void* user_ctx, const float* emap, uint32_t rows, uint32_t cols,
+    const void* cfg_sci2d, uint8_t* dst, size_t dst_cap
+) {
+    return scar_cuda_sci2d_encode_to_buf(emap, rows, cols, static_cast<const ScarSci2DConfig*>(cfg_sci2d), dst, dst_cap, user_ctx);
+}
+
+static int cuda_nd_decode_2d_hook(
+    void* user_ctx, const uint8_t* sc2d_blob, size_t sc2d_len, float* out_emap_rec, size_t emap_numel
+) {
+    cudaStream_t stream = static_cast<cudaStream_t>(user_ctx);
+    ScarBlockViewV6 bv;
+    if (scar_block_view_v6_bind(sc2d_blob, sc2d_len, 0, &bv) != 0) return -1;
+    uint8_t* d_blob = nullptr;
+    float*   d_out  = nullptr;
+    size_t out_bytes = emap_numel * sizeof(float);
+    bool stream_dirty = false;
+    int rc = 0;
+    if (scar_cuda_malloc_async(reinterpret_cast<void**>(&d_blob), sc2d_len, stream) != cudaSuccess ||
+        scar_cuda_malloc_async(reinterpret_cast<void**>(&d_out), out_bytes, stream) != cudaSuccess) {
+        rc = -1;
+        goto cleanup;
+    }
+    if (cudaMemcpyAsync(d_blob, sc2d_blob, sc2d_len, cudaMemcpyHostToDevice, stream) != cudaSuccess) {
+        rc = -1;
+        goto cleanup;
+    }
+    stream_dirty = true;
+    rc = scar_cuda_sci2d_decode_async(&bv, d_blob, d_out, emap_numel, user_ctx);
+    if (rc == 0) {
+        if (cudaMemcpyAsync(out_emap_rec, d_out, out_bytes, cudaMemcpyDeviceToHost, stream) != cudaSuccess ||
+            cudaStreamSynchronize(stream) != cudaSuccess) {
+            rc = -1;
+        } else {
+            stream_dirty = false;
+        }
+    }
+cleanup:
+    if (rc != 0 && stream_dirty) (void)cudaStreamSynchronize(stream);
+    if (d_out  != nullptr) (void)scar_cuda_free_async(d_out, stream);
+    if (d_blob != nullptr) (void)scar_cuda_free_async(d_blob, stream);
+    return rc;
+}
+
+extern "C" size_t scar_cuda_nd_encode_to_buf(
+    const float* src,
+    const uint64_t* shape,
+    uint32_t ndim,
+    const ScarNDConfig* cfg,
+    uint8_t* dst,
+    size_t dst_cap,
+    void* cuda_stream_opaque
+) {
+    ScarNdEncBackendOps ops;
+    ops.user_ctx   = cuda_stream_opaque;
+    ops.gram_3d    = cuda_nd_gram_3d_hook;
+    ops.project_3d = cuda_nd_project_3d_hook;
+    ops.encode_2d  = cuda_nd_encode_2d_hook;
+    ops.decode_2d  = cuda_nd_decode_2d_hook;
+    return scar_nd_encode_with_backend(src, shape, ndim, cfg, NULL, dst, dst_cap, &ops);
 }

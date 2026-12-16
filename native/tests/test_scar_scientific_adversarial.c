@@ -6287,6 +6287,340 @@ static int test_t19_p4_gpu_3d_and_szr6_v2(void) {
     return 0;
 }
 
+static int test_t20_p5_gpu_full_encode(void) {
+    /* T20(a): C99 single-source backend validation + overlap rejection + skip-rec parity */
+    {
+        const uint32_t R = 40u, C = 135u;
+        const size_t n = (size_t)R * C;
+        float* src = (float*)malloc(n * sizeof(float));
+        float* rec = (float*)malloc(n * sizeof(float));
+        CHECK(src != NULL && rec != NULL, "T20(a) alloc");
+        scar_test_fill_p5_sci2d_adversarial_field(src, R, C);
+
+        ScarSci2DConfig cfg;
+        scar_sci2d_default_config(&cfg, SCAR_SCI2D_CODEC_GOSSET_E8);
+        cfg.max_scar_rank = 0u;
+        cfg.max_point_spikes = 0u;
+        size_t cap = scar_sci2d_max_encoded_bytes(R, C, &cfg);
+        uint8_t* blob = (uint8_t*)malloc(cap);
+        CHECK(blob != NULL, "T20(a) blob alloc");
+        /* Overlap rejection */
+        CHECK(scar_sci2d_encode_to_buf(src, R, C, &cfg, NULL, (uint8_t*)src, n * sizeof(float)) == 0u,
+              "T20(a) CPU encode rejects aliasing src/dst");
+        size_t len = scar_sci2d_encode_to_buf(src, R, C, &cfg, NULL, blob, cap);
+        CHECK(len > 0u, "T20(a) CPU r=0 spikes=0 encode ok");
+        CHECK(scar_sci2d_decode_from_buf(blob, len, NULL, rec, n, NULL, NULL) == n, "T20(a) CPU decode ok");
+        CHECK(scar_ld_u32(&rec[0]) == 0x00000000u && scar_ld_u32(&rec[1]) == SCAR_IEEE_F32_NEG_ZERO_BITS &&
+              scar_ld_u32(&rec[2]) == SCAR_IEEE_F32_QNAN_BITS,
+              "T20(a) CPU r=0 preserves coastal 0, -0.0f and +qNaN");
+        free(blob); free(rec); free(src);
+    }
+
+#if defined(SCAR_HAS_METAL) && SCAR_HAS_METAL
+    if (scar_metal_is_available()) {
+        /* T20(b): Apple Metal Zero-Copy Full SC2DSCAR v2 Encode (D4 & E8, r=0 fast GPU & r=8 biorth, cols%64!=0) */
+        const uint32_t R = 40u, C = 135u;
+        const size_t n = (size_t)R * C;
+        float* src = (float*)malloc(n * sizeof(float));
+        float* rec = (float*)malloc(n * sizeof(float));
+        CHECK(src != NULL && rec != NULL, "T20(b) alloc");
+        scar_test_fill_p5_sci2d_adversarial_field(src, R, C);
+
+        for (int cm = 0; cm < 2; ++cm) {
+            uint32_t mode = (cm == 0) ? SCAR_SCI2D_CODEC_D4_VQ4 : SCAR_SCI2D_CODEC_GOSSET_E8;
+            for (int rk_i = 0; rk_i < 2; ++rk_i) {
+                ScarSci2DConfig cfg;
+                scar_sci2d_default_config(&cfg, mode);
+                cfg.max_scar_rank = (rk_i == 0) ? 0u : 8u;
+                cfg.max_point_spikes = 64u;
+                cfg.preserve_exact_zeros = 1;
+                size_t cap = scar_sci2d_max_encoded_bytes(R, C, &cfg);
+                uint8_t* blob = (uint8_t*)malloc(cap);
+                CHECK(blob != NULL, "T20(b) blob alloc");
+                size_t len = scar_metal_sci2d_encode_zerocopy(src, R, C, &cfg, blob, cap);
+                CHECK(len > 0u, "T20(b) Metal SC2DSCAR v2 encode ok");
+
+                ScarBlockViewV6 bv;
+                CHECK(scar_block_view_v6_bind(blob, len, 1, &bv) == 0, "T20(b) Metal blob CRC32 & Law-1 bind ok");
+                CHECK(scar_sci2d_decode_from_buf(blob, len, NULL, rec, n, NULL, NULL) == n,
+                      "T20(b) CPU decode of Metal-encoded blob ok");
+
+                /* Verify coastal zero, -0.0f, +qNaN, sNaN (0x7F800001), +-Inf, Gate G0 row 1, and 1e-12 row 2! */
+                CHECK(scar_ld_u32(&rec[0]) == 0x00000000u, "T20(b) coastal +0.0f zero bleed");
+                CHECK(scar_ld_u32(&rec[1]) == SCAR_IEEE_F32_NEG_ZERO_BITS, "T20(b) -0.0f bit-exact");
+                CHECK(scar_ld_u32(&rec[2]) == SCAR_IEEE_F32_QNAN_BITS, "T20(b) +qNaN preserved");
+                CHECK(scar_ld_u32(&rec[3]) == 0x7F800001u, "T20(b) sNaN bit-exact via CSR spike");
+                CHECK(scar_ld_u32(&rec[4]) == 0x7F800000u && scar_ld_u32(&rec[5]) == 0xFF800000u,
+                      "T20(b) +-Inf preserved via CSR spikes");
+                for (uint32_t c = 0u; c < C; ++c) {
+                    uint32_t exp_g0 = ((c & 7u) == 0u) ? SCAR_IEEE_F32_NEG_ZERO_BITS : 0x00000000u;
+                    CHECK(scar_ld_u32(&rec[(size_t)C + c]) == exp_g0, "T20(b) Gate G0 row 1 exact");
+                }
+                /* Row 2 (1e-12f) vs Row 3 (1e+6f): 18-decade Ruiz must match CPU reference fidelity! */
+                uint8_t* blob_cpu = (uint8_t*)malloc(cap);
+                float*   rec_cpu  = (float*)malloc(n * sizeof(float));
+                CHECK(blob_cpu != NULL && rec_cpu != NULL, "T20(b) cpu ref alloc");
+                size_t len_cpu = scar_sci2d_encode_to_buf(src, R, C, &cfg, NULL, blob_cpu, cap);
+                CHECK(len_cpu > 0u && scar_sci2d_decode_from_buf(blob_cpu, len_cpu, NULL, rec_cpu, n, NULL, NULL) == n,
+                      "T20(b) CPU ref encode/decode ok");
+                double err2 = 0.0, err2_cpu = 0.0, ref2 = 0.0;
+                for (uint32_t c = 0u; c < C; ++c) {
+                    double a = (double)src[(size_t)2u * C + c];
+                    double b = (double)rec[(size_t)2u * C + c];
+                    double bc = (double)rec_cpu[(size_t)2u * C + c];
+                    CHECK(isfinite(b), "T20(b) 1e-12 row finite");
+                    err2 += (a - b) * (a - b);
+                    err2_cpu += (a - bc) * (a - bc);
+                    ref2 += a * a;
+                }
+                double rel2 = sqrt(err2 / fmax(ref2, 1e-300));
+                double rel2_cpu = sqrt(err2_cpu / fmax(ref2, 1e-300));
+                if (!(rel2 < 0.85 && fabs(rel2 - rel2_cpu) < 1e-3)) {
+                    fprintf(stderr, "  [DIAG T20(b)] mode=%u rank=%u rel2_gpu=%.6f rel2_cpu=%.6f\n",
+                            mode, cfg.max_scar_rank, rel2, rel2_cpu);
+                }
+                CHECK(rel2 < 0.85 && fabs(rel2 - rel2_cpu) < 1e-3,
+                      "T20(b) 18-decade Ruiz Metal matches CPU reference on 1e-12 row");
+                free(rec_cpu);
+                free(blob_cpu);
+                free(blob);
+            }
+        }
+
+        /* T20(c): Strict L_inf abs_tolerance, exact_lossless 0-ULP, RAW_BYPASS (<=32), and fail-closed guards */
+        {
+            ScarSci2DConfig c_tol;
+            scar_sci2d_default_config(&c_tol, SCAR_SCI2D_CODEC_GOSSET_E8);
+            c_tol.max_scar_rank = 0u;
+            c_tol.abs_tolerance = 0.05;
+            size_t cap = scar_sci2d_max_encoded_bytes(R, C, &c_tol);
+            uint8_t* blob = (uint8_t*)malloc(cap);
+            CHECK(blob != NULL, "T20(c) tol alloc");
+            size_t len = scar_metal_sci2d_encode_zerocopy(src, R, C, &c_tol, blob, cap);
+            CHECK(len > 0u && scar_sci2d_decode_from_buf(blob, len, NULL, rec, n, NULL, NULL) == n,
+                  "T20(c) Metal L_inf abs_tolerance encode/decode ok");
+            for (size_t i = 0u; i < n; ++i) {
+                uint32_t sb = scar_ld_u32(&src[i]), rb = scar_ld_u32(&rec[i]);
+                if ((sb & 0x7F800000u) == 0x7F800000u || sb == SCAR_IEEE_F32_NEG_ZERO_BITS) {
+                    CHECK(sb == rb, "T20(c) L_inf special IEEE-754 bit-exact");
+                } else {
+                    CHECK(fabs((double)src[i] - (double)rec[i]) <= 0.05 + 1e-12, "T20(c) L_inf 0 violations");
+                }
+            }
+            /* Exact lossless 0-ULP on compressible matrix (RAW_BYPASS == 0 explicitly asserted! Challenger Exploit A & B) */
+            {
+                const uint32_t Rc = 32u, Cc = 128u;
+                const size_t nc = (size_t)Rc * Cc;
+                float* csrc = (float*)malloc(nc * sizeof(float));
+                float* crec = (float*)malloc(nc * sizeof(float));
+                float* mrec = (float*)malloc(nc * sizeof(float));
+                CHECK(csrc != NULL && crec != NULL && mrec != NULL, "T20(c) comp lossless alloc");
+                scar_test_fill_p5_compressible_lossless_field(csrc, Rc, Cc);
+                ScarSci2DConfig cll;
+                scar_sci2d_default_config(&cll, SCAR_SCI2D_CODEC_GOSSET_E8);
+                cll.max_scar_rank = 0u;
+                cll.preserve_exact_zeros = 0;
+                cll.exact_lossless = 1;
+                size_t cap_cll = scar_sci2d_max_encoded_bytes(Rc, Cc, &cll);
+                uint8_t* b_cll = (uint8_t*)malloc(cap_cll);
+                CHECK(b_cll != NULL, "T20(c) b_cll alloc");
+                size_t l_cll = scar_metal_sci2d_encode_zerocopy(csrc, Rc, Cc, &cll, b_cll, cap_cll);
+                ScarBlockViewV6 bvc;
+                CHECK(l_cll > 0u && scar_block_view_v6_bind(b_cll, l_cll, 1, &bvc) == 0 &&
+                      (bvc.subflags2d & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) == 0u,
+                      "T20(c) Metal compressible exact_lossless stays compressed (RAW_BYPASS == 0)");
+                CHECK(scar_sci2d_decode_from_buf(b_cll, l_cll, NULL, crec, nc, NULL, NULL) == nc &&
+                      memcmp(csrc, crec, nc * sizeof(float)) == 0,
+                      "T20(c) Metal->CPU compressible exact_lossless 0-ULP bit-identical (Exploit A & B)");
+                CHECK(scar_metal_sci2d_decode_zerocopy(&bvc, mrec, nc) == 0 &&
+                      memcmp(csrc, mrec, nc * sizeof(float)) == 0,
+                      "T20(c) Metal->Metal compressible exact_lossless 0-ULP bit-identical");
+                /* Challenger R2 #1: Metal-reconstructed compressible field re-encoded lossless on Metal -> CPU decode 0-ULP! */
+                cll.exact_lossless = 0;
+                cll.max_point_spikes = 0u;
+                size_t l_lossy = scar_metal_sci2d_encode_zerocopy(csrc, Rc, Cc, &cll, b_cll, cap_cll);
+                CHECK(l_lossy > 0u && scar_block_view_v6_bind(b_cll, l_lossy, 1, &bvc) == 0 &&
+                      scar_metal_sci2d_decode_zerocopy(&bvc, mrec, nc) == 0,
+                      "T20(c) R2 lossy Metal seed decode ok");
+                cll.exact_lossless = 1;
+                size_t l_re = scar_metal_sci2d_encode_zerocopy(mrec, Rc, Cc, &cll, b_cll, cap_cll);
+                CHECK(l_re > 0u && scar_block_view_v6_bind(b_cll, l_re, 1, &bvc) == 0 &&
+                      (bvc.subflags2d & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) == 0u &&
+                      scar_sci2d_decode_from_buf(b_cll, l_re, NULL, crec, nc, NULL, NULL) == nc &&
+                      memcmp(mrec, crec, nc * sizeof(float)) == 0,
+                      "T20(c) R2 Metal-reconstructed -> Metal lossless -> CPU decode 0-ULP (zero m_v*m_bs pre-rounding)");
+                free(b_cll); free(mrec); free(crec); free(csrc);
+            }
+            /* Exact lossless 0-ULP on dense adversarial matrix */
+            c_tol.abs_tolerance = 0.0;
+            c_tol.exact_lossless = 1;
+            len = scar_metal_sci2d_encode_zerocopy(src, R, C, &c_tol, blob, cap);
+            CHECK(len > 0u && scar_sci2d_decode_from_buf(blob, len, NULL, rec, n, NULL, NULL) == n,
+                  "T20(c) Metal exact_lossless encode/decode ok");
+            CHECK(memcmp(src, rec, n * sizeof(float)) == 0, "T20(c) Metal exact_lossless 0-ULP bit-identical");
+
+            /* Small numel <= 32 RAW_BYPASS + Fail-closed checks */
+            len = scar_metal_sci2d_encode_zerocopy(src, 4u, 8u, &c_tol, blob, cap);
+            CHECK(len > 0u && scar_sci2d_decode_from_buf(blob, len, NULL, rec, 32u, NULL, NULL) == 32u &&
+                  memcmp(src, rec, 32u * sizeof(float)) == 0,
+                  "T20(c) Metal numel<=32 RAW_BYPASS 0-ULP exact");
+            CHECK(scar_metal_sci2d_encode_zerocopy(src, R, C, &c_tol, (uint8_t*)src, n * sizeof(float)) == 0u,
+                  "T20(c) Metal rejects aliasing src/dst");
+            CHECK(scar_metal_sci2d_encode_zerocopy(src, R, C, &c_tol, blob, 64u) == 0u,
+                  "T20(c) Metal rejects undersized dst_cap");
+            c_tol.codec_mode = 99u;
+            CHECK(scar_metal_sci2d_encode_zerocopy(src, R, C, &c_tol, blob, cap) == 0u,
+                  "T20(c) Metal rejects invalid codec_mode");
+            free(blob);
+        }
+        free(rec);
+        free(src);
+
+        /* T20(d): Apple Metal Zero-Copy Full SCARNDv1 3D Encode (coastal 0.0 bleed + 0-ULP lossless + fail-closed) */
+        {
+            const uint64_t sh[3] = {12ULL, 32ULL, 70ULL};
+            const size_t n3 = 12u * 32u * 70u;
+            float* vol  = (float*)malloc(n3 * sizeof(float));
+            float* rec3 = (float*)malloc(n3 * sizeof(float));
+            CHECK(vol != NULL && rec3 != NULL, "T20(d) 3D alloc");
+            uint32_t sp_idx[4], sp_bits[4];
+            scar_test_fill_p4_nd_cube_and_spikes(vol, 12u, 32u, 70u, sp_idx, sp_bits);
+
+            ScarNDConfig ncfg;
+            scar_nd_default_config(&ncfg, 6u, SCAR_SCI2D_CODEC_GOSSET_E8);
+            ncfg.spatial_cfg.max_scar_rank = 0u;
+            ncfg.max_3d_spikes = 64u;
+            ncfg.spatial_cfg.abs_tolerance = 1.5;
+            size_t ncap = scar_nd_max_encoded_bytes(sh, 3u, &ncfg);
+            uint8_t* nblob = (uint8_t*)malloc(ncap);
+            CHECK(nblob != NULL, "T20(d) nblob alloc");
+
+            size_t nlen = scar_metal_nd_encode_zerocopy(vol, sh, 3u, &ncfg, nblob, ncap);
+            CHECK(nlen > 0u, "T20(d) Metal SCARNDv1 3D encode ok");
+            ScarNDMmapView nv;
+            CHECK(scar_nd_bind_view(nblob, nlen, 1, &nv) == 0, "T20(d) Metal 3D blob CRC32 & Law-1 ok");
+            CHECK((nv.hdr.flags & SCAR_ND_FLAG_RAW_BYPASS) == 0u &&
+                  (nv.hdr.flags & SCAR_ND_FLAG_ZERO_FIBER) != 0u &&
+                  (nv.hdr.flags & SCAR_ND_FLAG_HAS_SPIKES3D) != 0u,
+                  "T20(d) Metal 3D compressed with zero_fiber & spikes3d active");
+            CHECK(scar_metal_nd_decode_zerocopy(&nv, rec3, n3) == 0, "T20(d) Metal 3D decode of Metal-encoded blob ok");
+            /* Verify zero-fiber 0.000000 bleed (rows y=0..5 across all slices are exact +0.0f coastal zero-fibers) */
+            for (uint32_t t = 0u; t < 12u; ++t) {
+                for (uint32_t y = 0u; y < 6u; ++y) {
+                    for (uint32_t x = 0u; x < 70u; ++x) {
+                        CHECK(scar_ld_u32(&rec3[(size_t)t * 32u * 70u + (size_t)y * 70u + x]) == 0x00000000u,
+                              "T20(d) Metal 3D encode zero-fiber 0.0 bleed");
+                    }
+                }
+            }
+            CHECK(scar_ld_u32(&rec3[sp_idx[0]]) == sp_bits[0] &&
+                  scar_ld_u32(&rec3[sp_idx[1]]) == sp_bits[1],
+                  "T20(d) Metal 3D encode preserves sNaN & -0.0f bit-exact");
+            for (size_t i = 0u; i < n3; ++i) {
+                uint32_t vb = scar_ld_u32(&vol[i]), rb = scar_ld_u32(&rec3[i]);
+                if ((vb & 0x7F800000u) == 0x7F800000u || vb == SCAR_IEEE_F32_NEG_ZERO_BITS) {
+                    CHECK(vb == rb, "T20(d) Metal 3D special voxel bit-exact");
+                } else {
+                    CHECK(fabs((double)vol[i] - (double)rec3[i]) <= 1.5 + 1e-6,
+                          "T20(d) Metal 3D bounded L_inf <= 1.5 across all voxels (incl. outliers)");
+                }
+            }
+            /* Lossless 0-ULP 3D + overlap rejection */
+            ncfg.spatial_cfg.exact_lossless = 1;
+            size_t ncap_ll = scar_nd_max_encoded_bytes(sh, 3u, &ncfg);
+            uint8_t* nblob_ll = (uint8_t*)malloc(ncap_ll);
+            CHECK(nblob_ll != NULL, "T20(d) ll alloc");
+            size_t nlen_ll = scar_metal_nd_encode_zerocopy(vol, sh, 3u, &ncfg, nblob_ll, ncap_ll);
+            CHECK(nlen_ll > 0u && scar_nd_decode_from_buf(nblob_ll, nlen_ll, NULL, rec3, n3, NULL, NULL) == n3 &&
+                  memcmp(vol, rec3, n3 * sizeof(float)) == 0,
+                  "T20(d) Metal 3D exact_lossless 0-ULP bit-identical");
+            CHECK(scar_metal_nd_encode_zerocopy(vol, sh, 3u, &ncfg, (uint8_t*)vol, n3 * sizeof(float)) == 0u,
+                  "T20(d) Metal 3D rejects aliasing src/dst");
+            /* P5-R2 Challenger #1: All-subnormal 1e-42f 3D volume must NOT collapse Gram to 0 on Metal FTZ! */
+            {
+                const uint64_t sh_sub[3] = {8ULL, 16ULL, 64ULL};
+                const size_t n_sub = 8u * 16u * 64u;
+                float* vsub = (float*)calloc(n_sub, sizeof(float));
+                float* rsub = (float*)calloc(n_sub, sizeof(float));
+                CHECK(vsub != NULL && rsub != NULL, "T20(d) subnormal 3D alloc");
+                scar_test_fill_p5_subnormal_3d_cube(vsub, 8u, 16u, 64u);
+                ScarNDConfig scfg;
+                scar_nd_default_config(&scfg, 4u, SCAR_SCI2D_CODEC_GOSSET_E8);
+                scfg.spatial_cfg.max_scar_rank = 0u;
+                scfg.max_3d_spikes = 0u;
+                size_t scap = scar_nd_max_encoded_bytes(sh_sub, 3u, &scfg);
+                uint8_t* sblob = (uint8_t*)malloc(scap);
+                CHECK(sblob != NULL, "T20(d) sblob alloc");
+                size_t slen = scar_metal_nd_encode_zerocopy(vsub, sh_sub, 3u, &scfg, sblob, scap);
+                ScarNDMmapView snv;
+                CHECK(slen > 0u && scar_nd_bind_view(sblob, slen, 1, &snv) == 0 &&
+                      scar_metal_nd_decode_zerocopy(&snv, rsub, n_sub) == 0,
+                      "T20(d) Metal subnormal 1e-42f 3D encode/decode ok");
+                uint8_t* sblob_cpu = (uint8_t*)malloc(scap);
+                float*   rsub_cpu  = (float*)calloc(n_sub, sizeof(float));
+                CHECK(sblob_cpu != NULL && rsub_cpu != NULL, "T20(d) subnormal cpu alloc");
+                size_t slen_cpu = scar_nd_encode_to_buf(vsub, sh_sub, 3u, &scfg, NULL, sblob_cpu, scap);
+                CHECK(slen_cpu > 0u && scar_nd_decode_from_buf(sblob_cpu, slen_cpu, NULL, rsub_cpu, n_sub, NULL, NULL) == n_sub,
+                      "T20(d) CPU subnormal 3D ref ok");
+                double sub_e2 = 0.0, sub_e2_cpu = 0.0, sub_r2 = 0.0;
+                for (size_t i = 0u; i < n_sub; ++i) {
+                    double a = (double)vsub[i], b = (double)rsub[i], bc = (double)rsub_cpu[i];
+                    sub_e2     += (a - b) * (a - b);
+                    sub_e2_cpu += (a - bc) * (a - bc);
+                    sub_r2     += a * a;
+                }
+                double sub_rel     = sqrt(sub_e2 / fmax(sub_r2, 1e-300));
+                double sub_rel_cpu = sqrt(sub_e2_cpu / fmax(sub_r2, 1e-300));
+                if (!(sub_r2 > 0.0 && sub_rel < 0.60 && fabs(sub_rel - sub_rel_cpu) < 1e-2)) {
+                    fprintf(stderr, "  [DIAG T20(d) subnormal] sub_rel_gpu=%.6f sub_rel_cpu=%.6f\n",
+                            sub_rel, sub_rel_cpu);
+                }
+                CHECK(sub_r2 > 0.0 && sub_rel < 0.60 && fabs(sub_rel - sub_rel_cpu) < 1e-2,
+                      "T20(d) Metal subnormal 1e-42f 3D Gram matches CPU (zero FTZ wipeout)");
+                free(rsub_cpu); free(sblob_cpu);
+                free(sblob); free(rsub); free(vsub);
+            }
+            /* Compressible 3D lossless 0-ULP (RAW_BYPASS == 0 asserted!) */
+            {
+                const uint64_t sh_cl[3] = {8ULL, 32ULL, 64ULL};
+                const size_t n_cl = 8u * 32u * 64u;
+                float* vcl = (float*)calloc(n_cl, sizeof(float));
+                float* rcl = (float*)calloc(n_cl, sizeof(float));
+                CHECK(vcl != NULL && rcl != NULL, "T20(d) comp 3D ll alloc");
+                for (uint32_t t = 0u; t < 8u; ++t) {
+                    for (uint32_t x = 0u; x < 64u; ++x) {
+                        vcl[(size_t)t * 32u * 64u + x] = 2.0f + sinf(0.3f * (float)t + 0.1f * (float)x);
+                    }
+                }
+                ScarNDConfig clcfg;
+                scar_nd_default_config(&clcfg, 4u, SCAR_SCI2D_CODEC_GOSSET_E8);
+                clcfg.spatial_cfg.max_scar_rank = 0u;
+                clcfg.spatial_cfg.exact_lossless = 1;
+                size_t clcap = scar_nd_max_encoded_bytes(sh_cl, 3u, &clcfg);
+                uint8_t* clblob = (uint8_t*)malloc(clcap);
+                CHECK(clblob != NULL, "T20(d) clblob alloc");
+                size_t cllen = scar_metal_nd_encode_zerocopy(vcl, sh_cl, 3u, &clcfg, clblob, clcap);
+                ScarNDMmapView clv;
+                CHECK(cllen > 0u && scar_nd_bind_view(clblob, cllen, 1, &clv) == 0 &&
+                      (clv.hdr.flags & SCAR_ND_FLAG_RAW_BYPASS) == 0u,
+                      "T20(d) Metal 3D compressible exact_lossless stays compressed (RAW_BYPASS == 0)");
+                CHECK(scar_nd_decode_from_buf(clblob, cllen, NULL, rcl, n_cl, NULL, NULL) == n_cl &&
+                      memcmp(vcl, rcl, n_cl * sizeof(float)) == 0,
+                      "T20(d) Metal->CPU 3D compressible exact_lossless 0-ULP bit-identical");
+                free(clblob); free(rcl); free(vcl);
+            }
+            free(nblob_ll);
+            free(nblob);
+            free(rec3);
+            free(vol);
+        }
+    }
+#endif
+
+    printf("[PASS] T20: P5 Full End-to-End GPU Scientific Encode (SC2DSCAR v2 + SCARNDv1 3D, Metal Zero-Copy & C99)\n");
+    return 0;
+}
+
 int main(void) {
 #if defined(SCAR_HAS_METAL) && SCAR_HAS_METAL
     if (!scar_metal_is_available()) {
@@ -6318,6 +6652,7 @@ int main(void) {
     if (test_t17_m72_hardening() != 0) return 1;
     if (test_t18_m56_acceleration() != 0) return 1;
     if (test_t19_p4_gpu_3d_and_szr6_v2() != 0) return 1;
-    printf("=== ALL 19 ADVERSARIAL GATES PASSED (%d assertions, 0 failures) ===\n", g_checks_passed);
+    if (test_t20_p5_gpu_full_encode() != 0) return 1;
+    printf("=== ALL 20 ADVERSARIAL GATES PASSED (%d assertions, 0 failures) ===\n", g_checks_passed);
     return 0;
 }

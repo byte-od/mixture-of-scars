@@ -316,6 +316,83 @@ static inline void scar_test_fill_p4_szr6_dtype_buf(
     }
 }
 
+/* Single-source P5 adversarial SC2DSCAR v2 test matrix (shared by Metal T20 & CUDA Gate 11.13):
+ * plants coastal zeros, -0.0f, +qNaN, sNaN (0x7F800001), +-Inf, 0x00000003u subnormal (~4.2e-45f),
+ * pure Gate G0 row, 18-decade 1e-12 vs 1e+6 rows, and deterministic Zero-Gaussian harmonic field. */
+static inline void scar_test_fill_p5_sci2d_adversarial_field(
+    float* dst,
+    uint32_t rows,
+    uint32_t cols
+) {
+    if (dst == NULL || rows == 0u || cols == 0u) return;
+    for (uint32_t r = 0u; r < rows; ++r) {
+        float* row = dst + (size_t)r * (size_t)cols;
+        if (r == 1u) {
+            for (uint32_t c = 0u; c < cols; ++c) {
+                uint32_t b = ((c & 7u) == 0u) ? SCAR_IEEE_F32_NEG_ZERO_BITS : 0x00000000u;
+                scar_st_u32(&row[c], b);
+            }
+            continue;
+        }
+        float scale = 1.0f;
+        if (r == 2u) scale = 1.0e-12f;
+        else if (r == 3u) scale = 1.0e+6f;
+        for (uint32_t c = 0u; c < cols; ++c) {
+            float v = scale * (1.25f * sinf(0.07f * (float)r + 0.11f * (float)c) +
+                               0.65f * cosf(0.19f * (float)c - 0.05f * (float)r));
+            row[c] = v;
+        }
+        if (r == 0u && cols >= 16u) {
+            scar_st_u32(&row[0], 0x00000000u);
+            scar_st_u32(&row[1], SCAR_IEEE_F32_NEG_ZERO_BITS);
+            scar_st_u32(&row[2], SCAR_IEEE_F32_QNAN_BITS);
+            scar_st_u32(&row[3], 0x7F800001u); /* sNaN payload */
+            scar_st_u32(&row[4], 0x7F800000u); /* +Inf */
+            scar_st_u32(&row[5], 0xFF800000u); /* -Inf */
+            scar_st_u32(&row[6], 0x00000003u); /* ~4.2e-45f subnormal */
+            scar_st_u32(&row[7], 0x00000000u);
+        }
+    }
+}
+
+/* Single-source P5-R2 compressible lossless adversarial matrix (shared by Metal T20 & CUDA Gate 11.13):
+ * Exercises Challenger Exploit A (rm_f16 != 1 && cm_f16 != 1 single-rounding 0-ULP vs FP64) AND
+ * Exploit B (2^-17 vs +FLT_MAX -> subnormal bscale ~2^-148 with zero FP32 truncation) while staying
+ * strictly compressed (RAW_BYPASS == 0) via 29 Gate G0 rows. */
+static inline void scar_test_fill_p5_compressible_lossless_field(
+    float* dst,
+    uint32_t rows,
+    uint32_t cols
+) {
+    if (dst == NULL || rows < 4u || cols < 128u) return;
+    memset(dst, 0, (size_t)rows * (size_t)cols * sizeof(float));
+    dst[0] = ldexpf(1.0f, -17);
+    for (uint32_t c = 64u; c < cols; ++c) dst[c] = FLT_MAX;
+    for (uint32_t c = 0u; c < cols; ++c) {
+        dst[(size_t)cols + c] = FLT_MAX;
+        dst[(size_t)2u * cols + c] = 1.37f * sinf(0.13f * (float)c) + 0.71f * cosf(0.29f * (float)c);
+    }
+}
+
+/* Single-source P5-R2 all-subnormal 1e-42f 3D cube (shared by Metal T20 & CUDA Gate 11.13 — Challenger #1) */
+static inline void scar_test_fill_p5_subnormal_3d_cube(
+    float* dst,
+    uint32_t d0,
+    uint32_t d1,
+    uint32_t d2
+) {
+    if (dst == NULL || d0 == 0u || d1 == 0u || d2 == 0u) return;
+    const size_t m_sp = (size_t)d1 * (size_t)d2;
+    for (uint32_t t = 0u; t < d0; ++t) {
+        for (uint32_t y = 0u; y < d1; ++y) {
+            for (uint32_t x = 0u; x < d2; ++x) {
+                dst[(size_t)t * m_sp + (size_t)y * (size_t)d2 + x] =
+                    1.0e-42f * (1.0f + 0.5f * cosf(0.45f * (float)t + 0.11f * (float)x));
+            }
+        }
+    }
+}
+
 #ifdef __cplusplus
 }
 #endif

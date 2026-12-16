@@ -2735,10 +2735,12 @@ static int run_codec_bench(uint32_t rows, uint32_t cols, uint32_t codec_mode, ui
     uint32_t saved_override = scar_parallel_set_max_threads(1u);
     int rc = 1;
     size_t blen = 0u;
-    double enc_1t_s = 0.0, enc_mt_s = 0.0;
+    double enc_1t_s = 0.0, enc_mt_s = 0.0, enc_mtl_s = 0.0;
+    double enc0_1t_s = 0.0, enc0_mt_s = 0.0, enc0_mtl_s = 0.0;
+    size_t blen0 = 0u;
     double dec_1t_s = 0.0, dec_mt_s = 0.0;
     double dec_mtl_s = 0.0;
-    int mtl_dec_ok = 0;
+    int mtl_dec_ok = 0, mtl_enc_ok = 0, mtl_enc0_ok = 0;
 
     /* 1. SC2DSCAR v2 Full-Matrix Encode & Decode: CPU 1T vs CPU MT vs Apple Metal Zero-Copy */
     blen = scar_sci2d_encode_to_buf(field, rows, cols, &cfg, NULL, blob, cap); /* warmup */
@@ -2781,8 +2783,20 @@ static int run_codec_bench(uint32_t rows, uint32_t cols, uint32_t codec_mode, ui
 
 #ifdef SCAR_HAS_METAL
     if (scar_metal_is_available()) {
+        size_t mlen = scar_metal_sci2d_encode_zerocopy(field, rows, cols, &cfg, blob, cap);
+        if (mlen > 0u) {
+            double t0 = scar_monotonic_seconds();
+            for (uint32_t it = 0u; it < iters; ++it) {
+                if (scar_metal_sci2d_encode_zerocopy(field, rows, cols, &cfg, blob, cap) == 0u) goto cleanup;
+            }
+            enc_mtl_s = (scar_monotonic_seconds() - t0) / (double)iters;
+            mtl_enc_ok = 1;
+        }
+        /* Re-encode CPU blob for decode benchmark */
+        blen = scar_sci2d_encode_to_buf(field, rows, cols, &cfg, NULL, blob, cap);
+        if (blen == 0u) goto cleanup;
         ScarBlockViewV6 bv;
-        if (scar_block_view_v6_bind(blob, blen, 1, &bv) == 0 &&
+        if (blen > 0u && scar_block_view_v6_bind(blob, blen, 1, &bv) == 0 &&
             scar_metal_sci2d_decode_zerocopy(&bv, rec, numel) == 0) {
             double t0 = scar_monotonic_seconds();
             for (uint32_t it = 0u; it < iters; ++it) {
@@ -2793,6 +2807,40 @@ static int run_codec_bench(uint32_t rows, uint32_t cols, uint32_t codec_mode, ui
         }
     }
 #endif
+
+    /* 1b. P5 Fast-GPU SC2DSCAR v2 Encode (max_scar_rank=0, max_point_spikes=0): CPU-1T vs CPU-MT vs Metal-ZC */
+    {
+        ScarSci2DConfig cfg0 = cfg;
+        cfg0.max_scar_rank    = 0u;
+        cfg0.max_point_spikes = 0u;
+        scar_parallel_set_max_threads(1u);
+        blen0 = scar_sci2d_encode_to_buf(field, rows, cols, &cfg0, NULL, blob, cap);
+        if (blen0 == 0u) goto cleanup;
+        double t0 = scar_monotonic_seconds();
+        for (uint32_t it = 0u; it < iters; ++it) {
+            if (scar_sci2d_encode_to_buf(field, rows, cols, &cfg0, NULL, blob, cap) == 0u) goto cleanup;
+        }
+        enc0_1t_s = (scar_monotonic_seconds() - t0) / (double)iters;
+
+        scar_parallel_set_max_threads(0u);
+        (void)scar_sci2d_encode_to_buf(field, rows, cols, &cfg0, NULL, blob, cap);
+        t0 = scar_monotonic_seconds();
+        for (uint32_t it = 0u; it < iters; ++it) {
+            if (scar_sci2d_encode_to_buf(field, rows, cols, &cfg0, NULL, blob, cap) == 0u) goto cleanup;
+        }
+        enc0_mt_s = (scar_monotonic_seconds() - t0) / (double)iters;
+#ifdef SCAR_HAS_METAL
+        if (scar_metal_is_available() &&
+            scar_metal_sci2d_encode_zerocopy(field, rows, cols, &cfg0, blob, cap) > 0u) {
+            t0 = scar_monotonic_seconds();
+            for (uint32_t it = 0u; it < iters; ++it) {
+                if (scar_metal_sci2d_encode_zerocopy(field, rows, cols, &cfg0, blob, cap) == 0u) goto cleanup;
+            }
+            enc0_mtl_s = (scar_monotonic_seconds() - t0) / (double)iters;
+            mtl_enc0_ok = 1;
+        }
+#endif
+    }
 
     /* 2. Batch Block-64 Quantize: CPU 1T vs CPU MT vs Apple Metal Zero-Copy */
     {
@@ -2939,13 +2987,32 @@ static int run_codec_bench(uint32_t rows, uint32_t cols, uint32_t codec_mode, ui
         double p_mb   = (double)p_bytes / 1e6;
         const char* cname = (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? "Gosset E8" : "D4 VQ4";
 
-        printf("=== M5.6 Codec & Physics Throughput Benchmark [%ux%u = %.2f MB, %s, threads=%u, iters=%u] ===\n",
+        printf("=== M5.6/P5 Codec & Physics Throughput Benchmark [%ux%u = %.2f MB, %s, threads=%u, iters=%u] ===\n",
                rows, cols, raw_mb, cname, scar_parallel_get_max_threads(), iters);
-        printf("  1. SC2DSCAR v2 Encode (comp=%.2fx): CPU-1T=%.1f MB/s | CPU-MT=%.1f MB/s (%.2fx)\n",
+        printf("  1a. SC2DSCAR v2 Encode r=8 (%.2fx):  CPU-1T=%.1f MB/s | CPU-MT=%.1f MB/s (%.2fx)",
                (double)raw_bytes / (double)blen,
                raw_mb / fmax(enc_1t_s, 1e-9),
                raw_mb / fmax(enc_mt_s, 1e-9),
                enc_1t_s / fmax(enc_mt_s, 1e-9));
+        if (mtl_enc_ok) {
+            printf(" | Metal-ZC=%.1f MB/s (%.2fx vs 1T)\n",
+                   raw_mb / fmax(enc_mtl_s, 1e-9),
+                   enc_1t_s / fmax(enc_mtl_s, 1e-9));
+        } else {
+            printf("\n");
+        }
+        printf("  1b. SC2DSCAR v2 Encode r=0 (%.2fx):  CPU-1T=%.1f MB/s | CPU-MT=%.1f MB/s (%.2fx)",
+               (double)raw_bytes / (double)blen0,
+               raw_mb / fmax(enc0_1t_s, 1e-9),
+               raw_mb / fmax(enc0_mt_s, 1e-9),
+               enc0_1t_s / fmax(enc0_mt_s, 1e-9));
+        if (mtl_enc0_ok) {
+            printf(" | Metal-ZC=%.1f MB/s (%.2fx vs 1T)\n",
+                   raw_mb / fmax(enc0_mtl_s, 1e-9),
+                   enc0_1t_s / fmax(enc0_mtl_s, 1e-9));
+        } else {
+            printf("\n");
+        }
         printf("  2. SC2DSCAR v2 Decode:               CPU-1T=%.1f MB/s | CPU-MT=%.1f MB/s (%.2fx)",
                raw_mb / fmax(dec_1t_s, 1e-9),
                raw_mb / fmax(dec_mt_s, 1e-9),
@@ -3016,11 +3083,57 @@ static int run_codec_bench(uint32_t rows, uint32_t cols, uint32_t codec_mode, ui
 
                 ScarNDConfig ncfg;
                 scar_nd_default_config(&ncfg, nk, codec_mode);
+                ncfg.spatial_cfg.max_scar_rank = 0u;
+                ncfg.max_3d_spikes = 0u;
                 size_t ncap = scar_nd_max_encoded_bytes(sh3, 3u, &ncfg);
                 uint8_t* nblob = (ncap > 0u) ? (uint8_t*)scar_aligned_alloc_page(ncap) : NULL;
                 size_t nlen = (nblob != NULL) ? scar_nd_encode_to_buf(cube3, sh3, 3u, &ncfg, NULL, nblob, ncap) : 0u;
                 ScarNDMmapView nv;
                 if (nlen > 0u && scar_nd_bind_view(nblob, nlen, 1, &nv) == 0) {
+                    scar_parallel_set_max_threads(1u);
+                    t0 = scar_monotonic_seconds();
+                    for (uint32_t it = 0u; it < iters; ++it) {
+                        (void)scar_nd_encode_to_buf(cube3, sh3, 3u, &ncfg, NULL, nblob, ncap);
+                    }
+                    double nd_enc_1t_s = (scar_monotonic_seconds() - t0) / (double)iters;
+
+                    scar_parallel_set_max_threads(0u);
+                    t0 = scar_monotonic_seconds();
+                    for (uint32_t it = 0u; it < iters; ++it) {
+                        (void)scar_nd_encode_to_buf(cube3, sh3, 3u, &ncfg, NULL, nblob, ncap);
+                    }
+                    double nd_enc_mt_s = (scar_monotonic_seconds() - t0) / (double)iters;
+
+                    double nd_enc_mtl_s = 0.0;
+                    int nd_enc_mtl_ok = 0;
+#ifdef SCAR_HAS_METAL
+                    if (scar_metal_is_available() &&
+                        scar_metal_nd_encode_zerocopy(cube3, sh3, 3u, &ncfg, nblob, ncap) > 0u) {
+                        t0 = scar_monotonic_seconds();
+                        for (uint32_t it = 0u; it < iters; ++it) {
+                            (void)scar_metal_nd_encode_zerocopy(cube3, sh3, 3u, &ncfg, nblob, ncap);
+                        }
+                        nd_enc_mtl_s = (scar_monotonic_seconds() - t0) / (double)iters;
+                        nd_enc_mtl_ok = 1;
+                    }
+#endif
+                    nlen = scar_nd_encode_to_buf(cube3, sh3, 3u, &ncfg, NULL, nblob, ncap);
+                    if (nlen == 0u || scar_nd_bind_view(nblob, nlen, 1, &nv) != 0) {
+                        free(nblob); free(rec3); free(cube3);
+                        goto cleanup;
+                    }
+                    double b3_mb_e = (double)b3_f32 / 1e6;
+                    printf("  5a. SCARNDv1 3D Encode (%.2fx):     CPU-1T=%.1f MB/s | CPU-MT=%.1f MB/s (%.2fx)",
+                           (double)b3_f32 / (double)nlen,
+                           b3_mb_e / fmax(nd_enc_1t_s, 1e-9),
+                           b3_mb_e / fmax(nd_enc_mt_s, 1e-9),
+                           nd_enc_1t_s / fmax(nd_enc_mt_s, 1e-9));
+                    if (nd_enc_mtl_ok) {
+                        printf(" | Metal-ZC=%.1f MB/s (%.2fx vs 1T)\n",
+                               b3_mb_e / fmax(nd_enc_mtl_s, 1e-9), nd_enc_1t_s / fmax(nd_enc_mtl_s, 1e-9));
+                    } else {
+                        printf("\n");
+                    }
                     scar_parallel_set_max_threads(1u);
                     (void)scar_nd_decode_from_buf(nblob, nlen, NULL, rec3, n3, NULL, NULL);
                     t0 = scar_monotonic_seconds();

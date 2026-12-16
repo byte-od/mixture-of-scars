@@ -47,8 +47,11 @@ using ScarMslSci2DQuantParams  = ScarGpuSci2DQuantParams;
 using ScarMslNdSynthParams     = ScarGpuNdSynthParams;
 using ScarMslNdProjParams      = ScarGpuNdProjParams;
 using ScarMslNd3DSpike         = ScarGpuNd3DSpike;
-using ScarMslZarrPatchEntryU64 = ScarGpuZarrPatchEntryU64;
-using ScarMslSzr6UnpackParams  = ScarGpuSzr6UnpackParams;
+using ScarMslZarrPatchEntryU64  = ScarGpuZarrPatchEntryU64;
+using ScarMslSzr6UnpackParams   = ScarGpuSzr6UnpackParams;
+using ScarMslSci2DEncPrepParams = ScarGpuSci2DEncPrepParams;
+using ScarMslSci2DEncRecParams  = ScarGpuSci2DEncRecParams;
+using ScarMslNdGramParams       = ScarGpuNdGramParams;
 
 /* ============================================================================
  * 1. IEEE-754 Bit-Exact Sterbenz-Dekker 2^E Primitives (FTZ-Immune!)
@@ -147,7 +150,31 @@ inline void msl_add_scaled_2e_f32(
     out_e = a_e + e_adj;
 }
 
-/* Overflow-safe & FTZ-immune unified-exponent bilateral Ruiz 2^E + FP16 unscaling */
+/* Single-source IEEE-754 RNE rounder from normalized 64-bit mantissa (bit 63 = 1) + binary exponent E */
+inline float msl_round_u64_norm_to_f32(uint sign, ulong prod_norm, int E) {
+    if (E >= -125) {
+        ulong q = scar_core_shr_rne_u64(prod_norm, 40u);
+        if (q >= 0x01000000UL) {
+            q >>= 1u;
+            ++E;
+        }
+        if (E > 128) return as_type<float>(sign | 0x7F7FFFFFu);
+        uint exp_u = uint(E + 126);
+        return as_type<float>(sign | (exp_u << 23) | (uint(q) & 0x007FFFFFu));
+    }
+    if (E >= -148) {
+        uint shift = 40u + uint(-125 - E); /* strictly in [41, 63] */
+        uint q = uint(scar_core_shr_rne_u64(prod_norm, shift));
+        return as_type<float>(sign | q);
+    }
+    if (E == -149) {
+        uint q = (prod_norm > (1UL << 63)) ? 1u : 0u;
+        return as_type<float>(sign | q);
+    }
+    return as_type<float>(sign);
+}
+
+/* Exact 46-bit integer-product single-rounding (0-ULP vs FP64) & FTZ-immune bilateral Ruiz 2^E + FP16 unscaling */
 inline float msl_unscale_bilateral_2e_f32(
     float eq_v,
     ushort rm_f16,
@@ -163,32 +190,58 @@ inline float msl_unscale_bilateral_2e_f32(
     float m_rm = msl_frexp_ieee_bits(as_type<uint>(rmq), e_rm);
     float m_cm = msl_frexp_ieee_bits(as_type<uint>(cmq), e_cm);
     if (m_rm == 0.0f || m_cm == 0.0f) return 0.0f;
-    float m_prod = (m_eq * m_rm) * m_cm;
-    int e_mp = 0;
-    float m_norm = msl_frexp_ieee_bits(as_type<uint>(m_prod), e_mp);
-    if (m_norm == 0.0f) return 0.0f;
-    uint mb = as_type<uint>(m_norm);
-    uint sign = mb & 0x80000000u;
-    uint frac24 = 0x00800000u | (mb & 0x007FFFFFu);
-    int E = e_eq + e_rm + e_cm + e_mp + re + ce;
-    if (E > 128) {
-        return as_type<float>(sign | 0x7F7FFFFFu);
-    }
-    if (E >= -125) {
-        uint exp_u = uint(E + 126);
-        return as_type<float>(sign | (exp_u << 23) | (frac24 & 0x007FFFFFu));
-    }
-    if (E >= -149) {
-        uint shift = uint(-125 - E); /* in [1, 24] */
-        uint q = frac24 >> shift;
-        uint rem = frac24 & ((1u << shift) - 1u);
-        uint half_bit = 1u << (shift - 1u);
-        if (rem > half_bit || (rem == half_bit && (q & 1u) != 0u)) {
-            ++q;
-        }
-        return as_type<float>(sign | q);
-    }
-    return as_type<float>(sign);
+    uint beq = as_type<uint>(m_eq);
+    uint brm = as_type<uint>(m_rm);
+    uint bcm = as_type<uint>(m_cm);
+    uint sign = (beq ^ brm ^ bcm) & 0x80000000u;
+    /* Exact 24b * 11b * 11b = 46b product in uint64 (zero intermediate rounding, 0-ULP == FP64!) */
+    ulong u_eq = ulong(0x00800000u | (beq & 0x007FFFFFu));
+    ulong u_rm = ulong(0x00800000u | (brm & 0x007FFFFFu)) >> 13u;
+    ulong u_cm = ulong(0x00800000u | (bcm & 0x007FFFFFu)) >> 13u;
+    ulong prod = u_eq * u_rm * u_cm;
+    uint lz = uint(clz(prod));
+    ulong prod_norm = prod << lz; /* leading 1 at bit 63 */
+    int E = e_eq + e_rm + e_cm + re + ce + (18 - int(lz));
+    return msl_round_u64_norm_to_f32(sign, prod_norm, E);
+}
+
+/* Exact 0-ULP FP64-equivalent bilateral unscaling of (double)v * (double)bscale * (double)rmq * (double)cmq * 2^(re+ce):
+ * 24b*24b*11b = 59b exact -> 53b RNE -> *11b = 64b exact -> 53b RNE -> FP32 RNE (zero pre-rounding vs CPU/CUDA FP64!) */
+inline float msl_unscale_bilateral_prod_2e_f32(
+    float v,
+    uint bs_raw,
+    ushort rm_f16,
+    int re,
+    ushort cm_f16,
+    int ce
+) {
+    int e_v = 0, e_bs = 0, e_rm = 0, e_cm = 0;
+    float m_v  = msl_frexp_ieee_bits(as_type<uint>(v), e_v);
+    float m_bs = msl_frexp_ieee_bits(bs_raw, e_bs);
+    if (m_v == 0.0f || m_bs == 0.0f) return 0.0f;
+    float rmq  = msl_sanitize_f32(msl_f16_to_f32(rm_f16));
+    float cmq  = msl_sanitize_f32(msl_f16_to_f32(cm_f16));
+    float m_rm = msl_frexp_ieee_bits(as_type<uint>(rmq), e_rm);
+    float m_cm = msl_frexp_ieee_bits(as_type<uint>(cmq), e_cm);
+    if (m_rm == 0.0f || m_cm == 0.0f) return 0.0f;
+    uint bv = as_type<uint>(m_v), bbs = as_type<uint>(m_bs);
+    uint brm = as_type<uint>(m_rm), bcm = as_type<uint>(m_cm);
+    uint sign = (bv ^ bbs ^ brm ^ bcm) & 0x80000000u;
+    ulong u_v  = ulong(0x00800000u | (bv  & 0x007FFFFFu));
+    ulong u_bs = ulong(0x00800000u | (bbs & 0x007FFFFFu));
+    ulong u_rm = ulong(0x00800000u | (brm & 0x007FFFFFu)) >> 13u;
+    ulong u_cm = ulong(0x00800000u | (bcm & 0x007FFFFFu)) >> 13u;
+    ulong p1 = u_v * u_bs * u_rm; /* 24b * 24b * 11b <= 59b exact in ulong */
+    uint lz1 = uint(clz(p1));
+    ulong p1_53 = scar_core_shr_rne_u64(p1 << lz1, 11u);
+    int e1 = e_v + e_bs + e_rm + (5 - int(lz1));
+    if (p1_53 >= (1UL << 53)) { p1_53 >>= 1u; ++e1; }
+    ulong p2 = p1_53 * u_cm;      /* 53b * 11b <= 64b exact in ulong */
+    uint lz2 = uint(clz(p2));
+    ulong p2_53 = scar_core_shr_rne_u64(p2 << lz2, 11u);
+    int E = e1 + e_cm + re + ce - int(lz2);
+    if (p2_53 >= (1UL << 53)) { p2_53 >>= 1u; ++E; }
+    return msl_round_u64_norm_to_f32(sign, p2_53 << 11u, E);
 }
 
 /* Exact FTZ-immune 2^E scale extractor from non-negative IEEE-754 bit-max (immune down to 2^-149) */
@@ -4698,19 +4751,22 @@ inline void msl_sci2d_decode_one_block64(
         s_buf[tid] = cw;
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
+        float v_lat = 0.0f;
         float lat_m = 0.0f;
         int lat_e = 0;
         if (bs_is_pos) {
             msl_fwht64_tg(s_buf, tid);
-            float v = s_buf[tid] * signs64[tid];
-            int e_v = 0, e_bs = 0;
-            float m_v = msl_frexp_ieee_bits(as_type<uint>(v), e_v);
-            float m_bs = msl_frexp_ieee_bits(bs_raw, e_bs);
-            if (m_v != 0.0f && m_bs != 0.0f) {
-                float p_lat = m_v * m_bs;
-                int e_p = 0;
-                lat_m = msl_frexp_ieee_bits(as_type<uint>(p_lat), e_p);
-                lat_e = e_v + e_bs + e_p;
+            v_lat = s_buf[tid] * signs64[tid];
+            if (P.scar_rank > 0u) {
+                int e_v = 0, e_bs = 0;
+                float m_v = msl_frexp_ieee_bits(as_type<uint>(v_lat), e_v);
+                float m_bs = msl_frexp_ieee_bits(bs_raw, e_bs);
+                if (m_v != 0.0f && m_bs != 0.0f) {
+                    float p_lat = m_v * m_bs;
+                    int e_p = 0;
+                    lat_m = msl_frexp_ieee_bits(as_type<uint>(p_lat), e_p);
+                    lat_e = e_v + e_bs + e_p;
+                }
             }
         }
 
@@ -4721,14 +4777,24 @@ inline void msl_sci2d_decode_one_block64(
             } else if (((zm >> tid) & 1UL) != 0UL) {
                 out_bits = (((nzm >> tid) & 1UL) != 0UL) ? SCAR_IEEE_F32_NEG_ZERO_BITS : 0u;
             } else {
-                float sc_m = 0.0f;
-                int sc_e = 0;
-                if (P.scar_rank > 0u) {
+                device const uchar* p_deq = blob + P.deq_offset;
+                device const ushort* row_m = (device const ushort*)p_deq;
+                device const short*  row_e = (device const short*)(p_deq + ulong(P.rows) * 2UL);
+                device const ushort* col_m = (device const ushort*)(p_deq + ulong(P.rows) * 4UL);
+                device const short*  col_e = (device const short*)(p_deq + ulong(P.rows) * 4UL + ulong(P.cols) * 2UL);
+                uint c = c0 + tid;
+                if (P.scar_rank == 0u) {
+                    float out_v = bs_is_pos
+                        ? msl_unscale_bilateral_prod_2e_f32(v_lat, bs_raw, row_m[r], int(row_e[r]), col_m[c], int(col_e[c]))
+                        : 0.0f;
+                    out_bits = as_type<uint>(out_v);
+                } else {
+                    float sc_m = 0.0f;
+                    int sc_e = 0;
                     device const uint* gammas_u = (device const uint*)(blob + P.gamma_offset);
                     uint ta_rb = scar_core_ternary_row_bytes(P.cols);
                     uint tb_rb = scar_core_ternary_row_bytes(P.scar_rank);
                     device const uchar* tb_row = blob + P.tb_offset + ulong(r) * ulong(tb_rb);
-                    uint c = c0 + tid;
                     for (uint k = 0u; k < P.scar_rank; ++k) {
                         float bv = msl_unpack_ternary_elem(tb_row, ulong(k));
                         if (bv == 0.0f) continue;
@@ -4741,18 +4807,12 @@ inline void msl_sci2d_decode_one_block64(
                             msl_add_scaled_2e_f32(sc_m, sc_e, (bv * av) * m_g, e_g, sc_m, sc_e);
                         }
                     }
+                    float eq_m = 0.0f;
+                    int eq_e = 0;
+                    msl_add_scaled_2e_f32(sc_m, sc_e, lat_m, lat_e, eq_m, eq_e);
+                    float out_v = msl_unscale_bilateral_2e_f32(eq_m, row_m[r], int(row_e[r]) + eq_e, col_m[c], int(col_e[c]));
+                    out_bits = as_type<uint>(out_v);
                 }
-                device const uchar* p_deq = blob + P.deq_offset;
-                device const ushort* row_m = (device const ushort*)p_deq;
-                device const short*  row_e = (device const short*)(p_deq + ulong(P.rows) * 2UL);
-                device const ushort* col_m = (device const ushort*)(p_deq + ulong(P.rows) * 4UL);
-                device const short*  col_e = (device const short*)(p_deq + ulong(P.rows) * 4UL + ulong(P.cols) * 2UL);
-                uint c = c0 + tid;
-                float eq_m = 0.0f;
-                int eq_e = 0;
-                msl_add_scaled_2e_f32(sc_m, sc_e, lat_m, lat_e, eq_m, eq_e);
-                float out_v = msl_unscale_bilateral_2e_f32(eq_m, row_m[r], int(row_e[r]) + eq_e, col_m[c], int(col_e[c]));
-                out_bits = as_type<uint>(out_v);
             }
         }
         s_u32[tid] = out_bits;
@@ -4833,28 +4893,39 @@ kernel void scar_metal_sci2d_decode_kernel(
     }
 }
 
+/* Template-specialized LUT SRAM for persistent grid-stride Block-64 quantizer (0 dead SRAM in E8, 1x D4 load/TG) */
+template <bool UseE8> struct MslQuantLutSmem;
+template <> struct MslQuantLutSmem<true> {
+    half  e8_h[256][8]; /* 4 KiB 0-ULP exact Gosset E8 LUT */
+    float d4[1][4];
+    float d4_hn2[1];
+};
+template <> struct MslQuantLutSmem<false> {
+    half  e8_h[1][8];
+    float d4[256][4];   /* 4 KiB D4 VQ4 LUT staged ONCE per persistent TG */
+    float d4_hn2[256];  /* 1 KiB */
+};
+
 /* Single-pass E8 O(8) Conway-Sloane / Cooperative 64-thread D4 VQ4 candidate evaluator (48-bit DD) */
+template <bool UseE8>
 inline float2 msl_sci2d_quant_eval_cand64(
-    threadgroup const float* s_z,
-    device const float*      e8_lut,
-    threadgroup const float  s_d4[256][4],
-    threadgroup const float* s_d4_hn2,
-    uint                     d4_max_u,
-    uint                     d4_min_nz_u,
-    uint                     codec_mode,
-    float                    sc_try,
-    int                      sc_try_exp,
-    uint                     tid,
-    threadgroup uchar*       s_cand_c,
-    threadgroup float*       s_cand_u,
-    threadgroup float*       s_red,
-    threadgroup uint*        s_ured,
-    thread float&            out_sc_eq,
-    thread int&              out_sc_exp
+    threadgroup const float*                 s_z,
+    threadgroup const MslQuantLutSmem<UseE8>& s_lut,
+    uint                                     d4_max_u,
+    uint                                     d4_min_nz_u,
+    float                                    sc_try,
+    int                                      sc_try_exp,
+    uint                                     tid,
+    threadgroup uchar*                       s_cand_c,
+    threadgroup float*                       s_cand_u,
+    threadgroup float*                       s_red,
+    threadgroup uint*                        s_ured,
+    thread float&                            out_sc_eq,
+    thread int&                              out_sc_exp
 ) {
     float inv_sc = scar_core_quant_safe_inv_scale_f32(sc_try);
 
-    if (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) {
+    if (UseE8) {
         if (tid < 8u) {
             float v8[8];
             uint base8 = tid << 3;
@@ -4865,7 +4936,7 @@ inline float2 msl_sci2d_quant_eval_cand64(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint code = uint(s_cand_c[tid >> 3]);
-        s_cand_u[tid] = e8_lut[code * 8u + (tid & 7u)];
+        s_cand_u[tid] = float(s_lut.e8_h[code][tid & 7u]);
         threadgroup_barrier(mem_flags::mem_threadgroup);
     } else {
         /* 16 tetrads x 4 threads/tetrad x 64 LUT entries/thread + 2-step simd_shuffle_xor quad reduce */
@@ -4895,9 +4966,9 @@ inline float2 msl_sci2d_quant_eval_cand64(
                 float best_s = 0.0f;
                 for (uint c = c_start; c < c_end; ++c) {
                     if (c == 0u) continue;
-                    float sc = ((v0 * s_d4[c][0] + v2 * s_d4[c][2])
-                              + (v1 * s_d4[c][1] + v3 * s_d4[c][3]))
-                              - s_d4_hn2[c];
+                    float sc = ((v0 * s_lut.d4[c][0] + v2 * s_lut.d4[c][2])
+                              + (v1 * s_lut.d4[c][1] + v3 * s_lut.d4[c][3]))
+                              - s_lut.d4_hn2[c];
                     if (sc > best_s) {
                         best_s = sc;
                         best_c = c;
@@ -4919,7 +4990,7 @@ inline float2 msl_sci2d_quant_eval_cand64(
                 float sv3 = msl_ldexp_2e_ftz_safe(v3, -e_v_raw);
                 for (uint c = c_start; c < c_end; ++c) {
                     if (c == 0u) continue;
-                    float u0 = s_d4[c][0], u1 = s_d4[c][1], u2 = s_d4[c][2], u3 = s_d4[c][3];
+                    float u0 = s_lut.d4[c][0], u1 = s_lut.d4[c][1], u2 = s_lut.d4[c][2], u3 = s_lut.d4[c][3];
                     uint umax_u = max(
                         max(as_type<uint>(u0) & 0x7FFFFFFFu, as_type<uint>(u1) & 0x7FFFFFFFu),
                         max(as_type<uint>(u2) & 0x7FFFFFFFu, as_type<uint>(u3) & 0x7FFFFFFFu)
@@ -4928,7 +4999,6 @@ inline float2 msl_sci2d_quant_eval_cand64(
                     int e_u_c = 0;
                     (void)msl_frexp_ieee_bits(umax_u, e_u_c);
                     int de = e_u_c - e_v_eff;
-                    /* Exact Cauchy-Schwarz skip: de >= 3 -> ||u||_inf >= 4*||v||_inf -> score < 0. */
                     if (de >= 3) continue;
                     float su0 = msl_ldexp_2e_ftz_safe(u0, -e_u_c);
                     float su1 = msl_ldexp_2e_ftz_safe(u1, -e_u_c);
@@ -4939,7 +5009,6 @@ inline float2 msl_sci2d_quant_eval_cand64(
                     float n2_su = (su0 * su0 + su2 * su2) + (su1 * su1 + su3 * su3);
                     float inner = 0.0f;
                     int inner_exp_off = de;
-                    /* Threshold -96 guarantees 1 ULP(term) >= 2^-122 > 2^-126 (zero subnormal FTZ cancellation!). */
                     if (de >= -96) {
                         inner = dot_su - 0.5f * msl_pow2_exact_f32(de) * n2_su;
                     } else {
@@ -4979,7 +5048,7 @@ inline float2 msl_sci2d_quant_eval_cand64(
         if (lane == 0u) s_cand_c[tet] = uchar(best_c);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         uint code = uint(s_cand_c[tet]);
-        s_cand_u[tid] = s_d4[code][lane];
+        s_cand_u[tid] = s_lut.d4[code][lane];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 
@@ -4987,10 +5056,7 @@ inline float2 msl_sci2d_quant_eval_cand64(
     float ui = s_cand_u[tid];
     float ui_s = ui;
     int e_u = 0;
-    if (codec_mode != SCAR_SCI2D_CODEC_GOSSET_E8) {
-        /* Unconditional 64-lane bit-max check on SELECTED D4 codewords: catches mixed-scale custom LUTs
-         * (e.g. d4_max=1.0f with selected -1e-20f) while keeping e_u == 0 on normal [1e-12f, 256.0f] blocks
-         * so Pass-2 stays on the full-speed d4_fast path! */
+    if (!UseE8) {
         const uint kHiBits = as_type<uint>(SCAR_QUANT_D4_AMAX_F64_THRESH_F32);
         const uint kLoBits = as_type<uint>(SCAR_QUANT_D4_AMIN_F64_THRESH_F32);
         uint u_amax_u = msl_tg_reduce_max_uint(as_type<uint>(ui) & 0x7FFFFFFFu, s_ured, tid, 64u);
@@ -5021,7 +5087,7 @@ inline float2 msl_sci2d_quant_eval_cand64(
 }
 
 inline void msl_sci2d_quant_write_zero_blk(
-    uint tg_id,
+    uint blk_id,
     uint tid,
     uint code_bytes,
     uint scale_bits,
@@ -5030,66 +5096,56 @@ inline void msl_sci2d_quant_write_zero_blk(
     device float* out_rec,
     uint has_out_rec
 ) {
-    if (tid == 0u) ((device uint*)out_scales)[tg_id] = scale_bits;
-    if (tid < code_bytes) out_codes[ulong(tg_id) * ulong(code_bytes) + tid] = 0u;
-    if (has_out_rec != 0u) ((device uint*)out_rec)[ulong(tg_id) * 64UL + tid] = 0u;
+    if (tid == 0u) ((device uint*)out_scales)[blk_id] = scale_bits;
+    if (tid < code_bytes) out_codes[ulong(blk_id) * ulong(code_bytes) + tid] = 0u;
+    if (has_out_rec != 0u) ((device uint*)out_rec)[ulong(blk_id) * 64UL + tid] = 0u;
 }
 
-/* Batch Block-64 GPU Quantizer (64 threads/TG, E8 O(8) Conway-Sloane + Cooperative D4 VQ4 + 2^E + Dual-LS) */
-kernel void scar_metal_sci2d_quantize_blocks_kernel(
-    device const float*            blocks64_in [[buffer(0)]],
-    device const float*            e8_lut      [[buffer(1)]],
-    device const float*            d4_lut      [[buffer(2)]],
-    device const float*            signs64     [[buffer(3)]],
-    device uchar*                  out_codes   [[buffer(4)]],
-    device float*                  out_scales  [[buffer(5)]],
-    device float*                  out_rec     [[buffer(6)]],
-    constant ScarMslSci2DQuantParams& P        [[buffer(7)]],
-    uint tg_id [[threadgroup_position_in_grid]],
-    uint tid   [[thread_index_in_threadgroup]]
+template <bool UseE8> struct MslQuantSmem {
+    float                  s_z[64];
+    float                  s_work[64];
+    float                  s_best_u[64];
+    float                  s_cand_u[64];
+    float                  s_red[64];
+    uint                   s_ured[4];
+    uchar                  s_best_c[16];
+    uchar                  s_cand_c[16];
+    MslQuantLutSmem<UseE8> s_lut;
+};
+
+/* Single-source persistent grid-stride Block-64 GPU Quantizer (stage LUT ONCE per TG!) */
+template <bool UseE8>
+inline void msl_sci2d_quantize_blocks_impl(
+    device const float*               blocks64_in,
+    device const float*               e8_lut,
+    device const float*               d4_lut,
+    device const float*               signs64,
+    device uchar*                     out_codes,
+    device float*                     out_scales,
+    device float*                     out_rec,
+    constant ScarMslSci2DQuantParams& P,
+    threadgroup MslQuantSmem<UseE8>&  sm,
+    uint tg_pos,
+    uint num_tgs,
+    uint tid
 ) {
-    if (tg_id >= P.num_blocks || tid >= 64u) return;
+    if (tid >= 64u) return;
 
-    threadgroup float s_z[64];
-    threadgroup float s_work[64];
-    threadgroup float s_best_u[64];
-    threadgroup float s_cand_u[64];
-    threadgroup float s_red[64];
-    threadgroup uint  s_ured[4];
-    threadgroup uchar s_best_c[16];
-    threadgroup uchar s_cand_c[16];
-    threadgroup float s_d4[256][4];
-    threadgroup float s_d4_hn2[256];
+    const uint code_bytes = UseE8 ? 8u : 16u;
+    const float sg = (P.has_signs64 != 0u) ? msl_sanitize_f32(signs64[tid]) : 1.0f;
 
-    const uint use_e8 = (P.codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 1u : 0u;
-    const uint code_bytes = use_e8 ? 8u : 16u;
-
-    /* Unconditional exact power-of-two 2^E normalization into [1, 2) eliminates FP32 squaring overflow/underflow
-     * across [2^-149 .. FLT_MAX] with 0-ULP mantissa fidelity (100% FTZ-immune)! */
-    float xi = msl_sanitize_f32(blocks64_in[ulong(tg_id) * 64UL + tid]);
-    uint max_in_u = msl_tg_reduce_max_uint(as_type<uint>(xi) & 0x7FFFFFFFu, s_ured, tid, 64u);
-    float bs1 = 1.0f, bs2 = 1.0f, binv1 = 1.0f, binv2 = 1.0f;
-    int be_exp = 0, bis_z = 0;
-    msl_pow2_scales_from_amax_bits_2e(max_in_u, bs1, bs2, binv1, binv2, be_exp, bis_z);
-    if (bis_z != 0) {
-        uint z_bits = (P.emit_g0_mask != 0u) ? as_type<uint>(SCAR_SCI2D_G0_SCALE_SENTINEL) : 0u;
-        msl_sci2d_quant_write_zero_blk(tg_id, tid, code_bytes, z_bits, out_codes, out_scales, out_rec, P.has_out_rec);
-        return;
-    }
-    xi = msl_scale_2e_ftz_safe(xi, bs1, bs2, -be_exp);
-
-    float sg = (P.has_signs64 != 0u) ? msl_sanitize_f32(signs64[tid]) : 1.0f;
-    s_work[tid] = xi * sg;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    msl_fwht64_tg(s_work, tid);
-    float zi = msl_sanitize_f32(s_work[tid]);
-    s_z[tid] = zi;
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-
-    /* Cooperatively stage D4 LUT (4 entries/thread) tracking exact raw IEEE-754 bit bounds (FTZ-immune). */
+    /* Stage LUT ONCE per persistent threadgroup (eliminates 99%+ redundant global LUT traffic!) */
     uint d4_max_u = 0u;
     uint d4_min_nz_u = 0x7FFFFFFFu;
-    if (use_e8 == 0u) {
+    if (UseE8) {
+        for (uint k = 0u; k < 4u; ++k) {
+            uint c = tid + (k << 6);
+            for (uint d = 0u; d < 8u; ++d) {
+                sm.s_lut.e8_h[c][d] = half(e8_lut[c * 8u + d]);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    } else {
         uint loc_max_u = 0u;
         uint loc_min_nz_u = 0x7FFFFFFFu;
         const uint kHiBits = as_type<uint>(SCAR_QUANT_D4_AMAX_F64_THRESH_F32);
@@ -5097,14 +5153,14 @@ kernel void scar_metal_sci2d_quantize_blocks_kernel(
         for (uint k = 0u; k < 4u; ++k) {
             uint c = tid + (k << 6);
             if (c == 0u) {
-                s_d4[0][0] = 0.0f; s_d4[0][1] = 0.0f; s_d4[0][2] = 0.0f; s_d4[0][3] = 0.0f;
-                s_d4_hn2[0] = 0.0f;
+                sm.s_lut.d4[0][0] = 0.0f; sm.s_lut.d4[0][1] = 0.0f; sm.s_lut.d4[0][2] = 0.0f; sm.s_lut.d4[0][3] = 0.0f;
+                sm.s_lut.d4_hn2[0] = 0.0f;
             } else {
                 float u0 = msl_sanitize_f32(d4_lut[c * 4u + 0u]);
                 float u1 = msl_sanitize_f32(d4_lut[c * 4u + 1u]);
                 float u2 = msl_sanitize_f32(d4_lut[c * 4u + 2u]);
                 float u3 = msl_sanitize_f32(d4_lut[c * 4u + 3u]);
-                s_d4[c][0] = u0; s_d4[c][1] = u1; s_d4[c][2] = u2; s_d4[c][3] = u3;
+                sm.s_lut.d4[c][0] = u0; sm.s_lut.d4[c][1] = u1; sm.s_lut.d4[c][2] = u2; sm.s_lut.d4[c][3] = u3;
                 uint b0 = as_type<uint>(u0) & 0x7FFFFFFFu;
                 uint b1 = as_type<uint>(u1) & 0x7FFFFFFFu;
                 uint b2 = as_type<uint>(u2) & 0x7FFFFFFFu;
@@ -5115,98 +5171,155 @@ kernel void scar_metal_sci2d_quantize_blocks_kernel(
                 if (b1 != 0u && b1 < loc_min_nz_u) loc_min_nz_u = b1;
                 if (b2 != 0u && b2 < loc_min_nz_u) loc_min_nz_u = b2;
                 if (b3 != 0u && b3 < loc_min_nz_u) loc_min_nz_u = b3;
-                s_d4_hn2[c] = (am_u <= kHiBits && am_u >= kLoBits)
-                                  ? (0.5f * ((u0 * u0 + u2 * u2) + (u1 * u1 + u3 * u3)))
-                                  : 0.0f;
+                sm.s_lut.d4_hn2[c] = (am_u <= kHiBits && am_u >= kLoBits)
+                                         ? (0.5f * ((u0 * u0 + u2 * u2) + (u1 * u1 + u3 * u3)))
+                                         : 0.0f;
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
-        d4_max_u    = msl_tg_reduce_max_uint(loc_max_u, s_ured, tid, 64u);
-        d4_min_nz_u = msl_tg_reduce_min_uint(loc_min_nz_u, s_ured, tid, 64u);
+        d4_max_u    = msl_tg_reduce_max_uint(loc_max_u, sm.s_ured, tid, 64u);
+        d4_min_nz_u = msl_tg_reduce_min_uint(loc_min_nz_u, sm.s_ured, tid, 64u);
     }
 
-    float2 sum_sq_dd = msl_tg_reduce_sum_dd(msl_two_prod(zi, zi), s_red, tid, 64u);
-    float sum_sq = max(0.0f, sum_sq_dd.x + sum_sq_dd.y);
-    float rms = sqrt(sum_sq * (1.0f / 64.0f));
-    float max_z = msl_tg_reduce_max(msl_abs_f32(zi), s_red, tid, 64u);
-
-    /* Single-call-site unified tournament loop (eliminates 4x inline register bloat for peak GPU occupancy):
-     * biorthogonal != 0 -> stages 0..2 evaluate cands[0..2], stage 3 runs Pass-2 (best_sc, best_sc_exp);
-     * biorthogonal == 0 -> stage 0 evaluates sc_init (1 pass). */
-    float cands[3] = { 1.0f, 0.0f, 0.0f };
-    uint n_stages = 1u;
-    if (P.biorthogonal != 0u) {
-        scar_core_quant_build_cands3(int(use_e8), rms, max_z, cands);
-        n_stages = 4u;
-    } else {
-        cands[0] = scar_core_quant_init_scale_f32(int(use_e8), int(P.init_by_rms != 0u), rms, max_z);
-    }
-    float  best_sc     = 0.0f;
-    int    best_sc_exp = 0;
-    float2 best_err    = float2(FLT_MAX, FLT_MAX);
-    for (uint st = 0u; st < n_stages; ++st) {
-        float try_sc  = (st < 3u) ? cands[st] : best_sc;
-        int   try_exp = (st < 3u) ? 0         : best_sc_exp;
-        if (st > 0u && (!(try_sc > SCAR_QUANT_SCALE_MIN_F32) || !scar_core_isfinite_f32(try_sc))) {
+    for (uint blk = tg_pos; blk < P.num_blocks; blk += num_tgs) {
+        float xi = msl_sanitize_f32(blocks64_in[ulong(blk) * 64UL + tid]);
+        uint max_in_u = msl_tg_reduce_max_uint(as_type<uint>(xi) & 0x7FFFFFFFu, sm.s_ured, tid, 64u);
+        float bs1 = 1.0f, bs2 = 1.0f, binv1 = 1.0f, binv2 = 1.0f;
+        int be_exp = 0, bis_z = 0;
+        msl_pow2_scales_from_amax_bits_2e(max_in_u, bs1, bs2, binv1, binv2, be_exp, bis_z);
+        if (bis_z != 0) {
+            uint z_bits = (P.emit_g0_mask != 0u) ? as_type<uint>(SCAR_SCI2D_G0_SCALE_SENTINEL) : 0u;
+            msl_sci2d_quant_write_zero_blk(blk, tid, code_bytes, z_bits, out_codes, out_scales, out_rec, P.has_out_rec);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
             continue;
         }
-        float sc_t = 0.0f;
-        int sc_exp_t = 0;
-        float2 err_t = msl_sci2d_quant_eval_cand64(
-            s_z, e8_lut, s_d4, s_d4_hn2, d4_max_u, d4_min_nz_u, P.codec_mode, try_sc, try_exp,
-            tid, s_cand_c, s_cand_u, s_red, s_ured, sc_t, sc_exp_t
-        );
-        if (st == 0u || msl_dd_lt(err_t, best_err)) {
-            best_err = err_t;
-            best_sc = sc_t;
-            best_sc_exp = sc_exp_t;
-            s_best_u[tid] = s_cand_u[tid];
-            if (tid < code_bytes) s_best_c[tid] = s_cand_c[tid];
+        xi = msl_scale_2e_ftz_safe(xi, bs1, bs2, -be_exp);
+
+        sm.s_work[tid] = xi * sg;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        msl_fwht64_tg(sm.s_work, tid);
+        float zi = msl_sanitize_f32(sm.s_work[tid]);
+        sm.s_z[tid] = zi;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        float2 sum_sq_dd = msl_tg_reduce_sum_dd(msl_two_prod(zi, zi), sm.s_red, tid, 64u);
+        float sum_sq = max(0.0f, sum_sq_dd.x + sum_sq_dd.y);
+        float rms = sqrt(sum_sq * (1.0f / 64.0f));
+        float max_z = msl_tg_reduce_max(msl_abs_f32(zi), sm.s_red, tid, 64u);
+
+        float cands[3] = { 1.0f, 0.0f, 0.0f };
+        uint n_stages = 1u;
+        if (P.biorthogonal != 0u) {
+            scar_core_quant_build_cands3(UseE8 ? 1 : 0, rms, max_z, cands);
+            n_stages = 4u;
+        } else {
+            cands[0] = scar_core_quant_init_scale_f32(UseE8 ? 1 : 0, int(P.init_by_rms != 0u), rms, max_z);
+        }
+        float  best_sc     = 0.0f;
+        int    best_sc_exp = 0;
+        float2 best_err    = float2(FLT_MAX, FLT_MAX);
+        for (uint st = 0u; st < n_stages; ++st) {
+            float try_sc  = (st < 3u) ? cands[st] : best_sc;
+            int   try_exp = (st < 3u) ? 0         : best_sc_exp;
+            if (st > 0u && (!(try_sc > SCAR_QUANT_SCALE_MIN_F32) || !scar_core_isfinite_f32(try_sc))) {
+                continue;
+            }
+            float sc_t = 0.0f;
+            int sc_exp_t = 0;
+            float2 err_t = msl_sci2d_quant_eval_cand64<UseE8>(
+                sm.s_z, sm.s_lut, d4_max_u, d4_min_nz_u, try_sc, try_exp,
+                tid, sm.s_cand_c, sm.s_cand_u, sm.s_red, sm.s_ured, sc_t, sc_exp_t
+            );
+            if (st == 0u || msl_dd_lt(err_t, best_err)) {
+                best_err = err_t;
+                best_sc = sc_t;
+                best_sc_exp = sc_exp_t;
+                sm.s_best_u[tid] = sm.s_cand_u[tid];
+                if (tid < code_bytes) sm.s_best_c[tid] = sm.s_cand_c[tid];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        int tot_e = be_exp + best_sc_exp;
+        float sc_opt = (best_sc > 0.0f && scar_core_isfinite_f32(best_sc))
+                           ? msl_ldexp_2e_ftz_safe(best_sc, tot_e)
+                           : 0.0f;
+        uint sc_u = as_type<uint>(sc_opt);
+        bool sc_pos = ((sc_u & 0x80000000u) == 0u) && ((sc_u & 0x7FFFFFFFu) != 0u) && ((sc_u & 0x7F800000u) != 0x7F800000u);
+        if (!sc_pos) {
+            msl_sci2d_quant_write_zero_blk(blk, tid, code_bytes, 0u, out_codes, out_scales, out_rec, P.has_out_rec);
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            continue;
+        }
+
+        if (tid == 0u) ((device uint*)out_scales)[blk] = sc_u;
+        if (tid < code_bytes) out_codes[ulong(blk) * ulong(code_bytes) + tid] = sm.s_best_c[tid];
+
+        if (P.has_out_rec != 0u) {
+            float u_best = sm.s_best_u[tid];
+            uint u_rec_amax_u = msl_tg_reduce_max_uint(as_type<uint>(u_best) & 0x7FFFFFFFu, sm.s_ured, tid, 64u);
+            if (u_rec_amax_u == 0u) {
+                ((device uint*)out_rec)[ulong(blk) * 64UL + tid] = 0u;
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+                continue;
+            }
+            float urs1 = 1.0f, urs2 = 1.0f, uris1 = 1.0f, uris2 = 1.0f;
+            int e_u_rec = 0, ur_iz = 0;
+            msl_pow2_scales_from_amax_bits_2e(u_rec_amax_u, urs1, urs2, uris1, uris2, e_u_rec, ur_iz);
+            sm.s_work[tid] = (ur_iz == 0) ? msl_scale_2e_ftz_safe(u_best, urs1, urs2, -e_u_rec) : 0.0f;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            msl_fwht64_tg(sm.s_work, tid);
+            float s_lat = (P.has_signs64 != 0u) ? msl_sanitize_f32(sm.s_work[tid] * sg) : sm.s_work[tid];
+            uint s_lat_u = as_type<uint>(s_lat);
+            float rv = 0.0f;
+            if ((s_lat_u & 0x7FFFFFFFu) != 0u) {
+                int e_lat = 0, e_sc = 0;
+                float m_lat = msl_frexp_ieee_bits(s_lat_u, e_lat);
+                float m_sc  = msl_frexp_ieee_bits(sc_u, e_sc);
+                rv = msl_ldexp_2e_ftz_safe(m_lat * m_sc, e_lat + e_sc + e_u_rec);
+            }
+            ((device uint*)out_rec)[ulong(blk) * 64UL + tid] = as_type<uint>(rv);
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
+}
 
-    /* Classify sc_opt via raw IEEE-754 bits so Apple Silicon GPU FTZ never erases subnormal scales (1e-42f) */
-    int tot_e = be_exp + best_sc_exp;
-    float sc_opt = (best_sc > 0.0f && scar_core_isfinite_f32(best_sc))
-                       ? msl_ldexp_2e_ftz_safe(best_sc, tot_e)
-                       : 0.0f;
-    uint sc_u = as_type<uint>(sc_opt);
-    bool sc_pos = ((sc_u & 0x80000000u) == 0u) && ((sc_u & 0x7FFFFFFFu) != 0u) && ((sc_u & 0x7F800000u) != 0x7F800000u);
-    if (!sc_pos) {
-        msl_sci2d_quant_write_zero_blk(tg_id, tid, code_bytes, 0u, out_codes, out_scales, out_rec, P.has_out_rec);
-        return;
-    }
+kernel void scar_metal_sci2d_quantize_blocks_kernel(
+    device const float*               blocks64_in [[buffer(0)]],
+    device const float*               e8_lut      [[buffer(1)]],
+    device const float*               d4_lut      [[buffer(2)]],
+    device const float*               signs64     [[buffer(3)]],
+    device uchar*                     out_codes   [[buffer(4)]],
+    device float*                     out_scales  [[buffer(5)]],
+    device float*                     out_rec     [[buffer(6)]],
+    constant ScarMslSci2DQuantParams& P           [[buffer(7)]],
+    uint tg_pos  [[threadgroup_position_in_grid]],
+    uint num_tgs [[threadgroups_per_grid]],
+    uint tid     [[thread_index_in_threadgroup]]
+) {
+    threadgroup MslQuantSmem<false> sm;
+    msl_sci2d_quantize_blocks_impl<false>(
+        blocks64_in, e8_lut, d4_lut, signs64, out_codes, out_scales, out_rec, P, sm, tg_pos, num_tgs, tid
+    );
+}
 
-    if (tid == 0u) ((device uint*)out_scales)[tg_id] = sc_u;
-    if (tid < code_bytes) out_codes[ulong(tg_id) * ulong(code_bytes) + tid] = s_best_c[tid];
-
-    if (P.has_out_rec != 0u) {
-        /* 100% FTZ-immune & overflow-free reconstruction: normalize s_best_u by 2^-e_u_rec BEFORE FWHT-64,
-         * then multiply normalized mantissas m_lat * m_sc in [0.25, 1.0) and unscale by e_lat + e_sc + e_u_rec! */
-        float u_best = s_best_u[tid];
-        uint u_rec_amax_u = msl_tg_reduce_max_uint(as_type<uint>(u_best) & 0x7FFFFFFFu, s_ured, tid, 64u);
-        if (u_rec_amax_u == 0u) {
-            ((device uint*)out_rec)[ulong(tg_id) * 64UL + tid] = 0u;
-            return;
-        }
-        float urs1 = 1.0f, urs2 = 1.0f, uris1 = 1.0f, uris2 = 1.0f;
-        int e_u_rec = 0, ur_iz = 0;
-        msl_pow2_scales_from_amax_bits_2e(u_rec_amax_u, urs1, urs2, uris1, uris2, e_u_rec, ur_iz);
-        s_work[tid] = (ur_iz == 0) ? msl_scale_2e_ftz_safe(u_best, urs1, urs2, -e_u_rec) : 0.0f;
-        threadgroup_barrier(mem_flags::mem_threadgroup);
-        msl_fwht64_tg(s_work, tid);
-        float s_lat = (P.has_signs64 != 0u) ? msl_sanitize_f32(s_work[tid] * sg) : s_work[tid];
-        uint s_lat_u = as_type<uint>(s_lat);
-        float rv = 0.0f;
-        if ((s_lat_u & 0x7FFFFFFFu) != 0u) {
-            int e_lat = 0, e_sc = 0;
-            float m_lat = msl_frexp_ieee_bits(s_lat_u, e_lat);
-            float m_sc  = msl_frexp_ieee_bits(sc_u, e_sc);
-            rv = msl_ldexp_2e_ftz_safe(m_lat * m_sc, e_lat + e_sc + e_u_rec);
-        }
-        ((device uint*)out_rec)[ulong(tg_id) * 64UL + tid] = as_type<uint>(rv);
-    }
+kernel void scar_metal_sci2d_quantize_blocks_e8_kernel(
+    device const float*               blocks64_in [[buffer(0)]],
+    device const float*               e8_lut      [[buffer(1)]],
+    device const float*               d4_lut      [[buffer(2)]],
+    device const float*               signs64     [[buffer(3)]],
+    device uchar*                     out_codes   [[buffer(4)]],
+    device float*                     out_scales  [[buffer(5)]],
+    device float*                     out_rec     [[buffer(6)]],
+    constant ScarMslSci2DQuantParams& P           [[buffer(7)]],
+    uint tg_pos  [[threadgroup_position_in_grid]],
+    uint num_tgs [[threadgroups_per_grid]],
+    uint tid     [[thread_index_in_threadgroup]]
+) {
+    threadgroup MslQuantSmem<true> sm;
+    msl_sci2d_quantize_blocks_impl<true>(
+        blocks64_in, e8_lut, d4_lut, signs64, out_codes, out_scales, out_rec, P, sm, tg_pos, num_tgs, tid
+    );
 }
 
 /* Normalized double-float + 32-bit exponent: (v.x + v.y) * 2^e, where v == (0,0) & e == 0
@@ -6105,5 +6218,524 @@ kernel void scar_metal_szr6_v2_apply_patches_kernel(
     } else if ((P.zflags & SCAR_ZND_FLAG_F64_PATCH) != 0u) {
         if (ulong(ei) >= f_lim) return;
         msl_szr6_store_scalar(dst_u8, ulong(ei), align_b, payload, be);
+    }
+}
+
+/* ============================================================================
+ * 16. Round P5: Full End-to-End GPU Scientific Encode (SC2DSCAR v2 & SCARNDv1)
+ *     FTZ-Immune IEEE-754 Total-Order Bitonic Median Infill, 600-Decade Ruiz
+ *     Bilateral 2^E + FP16 Equilibration, Pad64, RecBits & 3D Spectral Gram
+ * ============================================================================ */
+
+inline uint msl_median_pair_f32_bits(uint lo_u, uint hi_u) {
+    int ea = 0, eb = 0;
+    float ma = msl_frexp_ieee_bits(lo_u, ea);
+    float mb = msl_frexp_ieee_bits(hi_u, eb);
+    MslDdExp a; a.v = float2(ma, 0.0f); a.e = ((lo_u & 0x7FFFFFFFu) != 0u) ? (ea - 1) : 0;
+    MslDdExp b; b.v = float2(mb, 0.0f); b.e = ((hi_u & 0x7FFFFFFFu) != 0u) ? (eb - 1) : 0;
+    return msl_dd_exp_to_f32_bits(msl_dd_exp_add(a, b));
+}
+
+/* Fused Step 1: Classify G0 / zmask / nzero / nanmask + Local Bitonic Median Infill + Row/Col Amax (64T/TG) */
+kernel void scar_metal_sci2d_enc_classify_infill_amax_kernel(
+    device const uint*                 src_u32       [[buffer(0)]],
+    device uint*                       x_work_u32    [[buffer(1)]],
+    device uchar*                      block_is_g0   [[buffer(2)]],
+    device ulong*                      block_zmask   [[buffer(3)]],
+    device ulong*                      block_nzero   [[buffer(4)]],
+    device ulong*                      block_nan     [[buffer(5)]],
+    device atomic_uint*                row_amax_u32  [[buffer(6)]],
+    device atomic_uint*                col_amax_u32  [[buffer(7)]],
+    device atomic_uint*                meta_counts   [[buffer(8)]], /* [3]: {partial_z, neg_zero, nan} */
+    constant ScarMslSci2DEncPrepParams& P            [[buffer(9)]],
+    uint tg_pos  [[threadgroup_position_in_grid]],
+    uint num_tgs [[threadgroups_per_grid]],
+    uint tid     [[thread_index_in_threadgroup]]
+) {
+    if (tid >= 64u) return;
+    threadgroup ulong s_zm[2];
+    threadgroup ulong s_nzm[2];
+    threadgroup ulong s_nm[2];
+    threadgroup uint  s_nz[2];
+    threadgroup uint  s_sort[64];
+    threadgroup uint  s_ured[4];
+
+    const uint simd_id = tid >> 5;
+    const uint lane    = tid & 31u;
+
+    for (uint blk = tg_pos; blk < P.num_blocks; blk += num_tgs) {
+        uint r     = blk / P.blocks_per_row;
+        uint cb    = blk - r * P.blocks_per_row;
+        uint c0    = cb << 6;
+        uint valid = (c0 + 64u <= P.cols) ? 64u : (P.cols - c0);
+        ulong idx  = ulong(r) * ulong(P.cols) + ulong(c0 + tid);
+
+        uint raw_b = (tid < valid) ? src_u32[idx] : 0u;
+        uint abs_b = raw_b & 0x7FFFFFFFu;
+        bool in_v  = (tid < valid);
+        bool is_pz = in_v && (raw_b == 0x00000000u);
+        bool is_nz0= in_v && (raw_b == SCAR_IEEE_F32_NEG_ZERO_BITS);
+        bool is_zm = is_pz || is_nz0;
+        bool is_nm = in_v && (abs_b > 0x7F800000u);
+        bool is_inf= in_v && (abs_b == 0x7F800000u);
+        bool is_fin_nz = in_v && !is_zm && !is_nm && !is_inf;
+
+        uint lo_zm  = simd_or((simd_id == 0u && is_zm)  ? (1u << lane) : 0u);
+        uint hi_zm  = simd_or((simd_id == 1u && is_zm)  ? (1u << lane) : 0u);
+        uint lo_nzm = simd_or((simd_id == 0u && is_nz0) ? (1u << lane) : 0u);
+        uint hi_nzm = simd_or((simd_id == 1u && is_nz0) ? (1u << lane) : 0u);
+        uint lo_nm  = simd_or((simd_id == 0u && is_nm)  ? (1u << lane) : 0u);
+        uint hi_nm  = simd_or((simd_id == 1u && is_nm)  ? (1u << lane) : 0u);
+        uint nzc_s  = simd_sum(is_fin_nz ? 1u : 0u);
+
+        if (lane == 0u) {
+            s_zm[simd_id]  = (simd_id == 0u) ? ulong(lo_zm)  : (ulong(hi_zm)  << 32);
+            s_nzm[simd_id] = (simd_id == 0u) ? ulong(lo_nzm) : (ulong(hi_nzm) << 32);
+            s_nm[simd_id]  = (simd_id == 0u) ? ulong(lo_nm)  : (ulong(hi_nm)  << 32);
+            s_nz[simd_id]  = nzc_s;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        ulong zm     = s_zm[0]  | s_zm[1];
+        ulong nzm    = s_nzm[0] | s_nzm[1];
+        ulong nm     = s_nm[0]  | s_nm[1];
+        uint  nz_cnt = s_nz[0]  + s_nz[1];
+
+        uchar is_g0 = (nz_cnt == 0u) ? uchar(1u) : uchar(0u);
+        ulong eff_zm  = (is_g0 == 0u && P.preserve_exact_zeros != 0u) ? zm : 0UL;
+        ulong eff_nzm = (is_g0 != 0u || eff_zm != 0UL) ? nzm : 0UL;
+        ulong infill_mask = (is_g0 == 0u) ? (eff_zm | nm) : 0UL;
+
+        uint w_bits = is_fin_nz ? raw_b : 0u;
+        if (infill_mask != 0UL) {
+            /* 6-stage bitonic sort over exact IEEE-754 total-order uint keys (FTZ-immune!) */
+            s_sort[tid] = is_fin_nz ? scar_core_f32_bits_to_total_order(raw_b) : 0xFFFFFFFFu;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint k_sz = 2u; k_sz <= 64u; k_sz <<= 1) {
+                for (uint j_st = k_sz >> 1; j_st > 0u; j_st >>= 1) {
+                    uint ixj = tid ^ j_st;
+                    if (ixj > tid) {
+                        uint a = s_sort[tid];
+                        uint b = s_sort[ixj];
+                        bool asc = ((tid & k_sz) == 0u);
+                        if ((asc && a > b) || (!asc && a < b)) {
+                            s_sort[tid] = b;
+                            s_sort[ixj] = a;
+                        }
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+            }
+            uint fill_b = 0u;
+            if ((nz_cnt & 1u) != 0u) {
+                fill_b = scar_core_total_order_to_f32_bits(s_sort[nz_cnt >> 1]);
+            } else {
+                uint lo_b = scar_core_total_order_to_f32_bits(s_sort[(nz_cnt >> 1) - 1u]);
+                uint hi_b = scar_core_total_order_to_f32_bits(s_sort[nz_cnt >> 1]);
+                fill_b = msl_median_pair_f32_bits(lo_b, hi_b);
+            }
+            if (in_v && (((infill_mask >> tid) & 1UL) != 0UL)) {
+                w_bits = fill_b;
+            }
+        }
+
+        if (in_v) {
+            x_work_u32[idx] = w_bits;
+        }
+        uint w_abs = in_v ? (w_bits & 0x7FFFFFFFu) : 0u;
+        uint row_blk_max = msl_tg_reduce_max_uint(w_abs, s_ured, tid, 64u);
+        if (tid == 0u) {
+            block_is_g0[blk] = is_g0;
+            block_zmask[blk] = eff_zm;
+            block_nzero[blk] = eff_nzm;
+            block_nan[blk]   = nm;
+            if (eff_zm != 0UL)  atomic_fetch_add_explicit(&meta_counts[0], 1u, memory_order_relaxed);
+            if (eff_nzm != 0UL) atomic_fetch_add_explicit(&meta_counts[1], 1u, memory_order_relaxed);
+            if (nm != 0UL)      atomic_fetch_add_explicit(&meta_counts[2], 1u, memory_order_relaxed);
+            if (row_blk_max != 0u) {
+                uint cur_r = atomic_load_explicit(&row_amax_u32[r], memory_order_relaxed);
+                if (row_blk_max > cur_r) {
+                    atomic_fetch_max_explicit(&row_amax_u32[r], row_blk_max, memory_order_relaxed);
+                }
+            }
+        }
+        if (w_abs != 0u) {
+            uint c = c0 + tid;
+            uint cur_c = atomic_load_explicit(&col_amax_u32[c], memory_order_relaxed);
+            if (w_abs > cur_c) {
+                atomic_fetch_max_explicit(&col_amax_u32[c], w_abs, memory_order_relaxed);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+#define SCAR_MSL_RUIZ_KEY_EXP_BIAS   1024
+#define SCAR_MSL_RUIZ_KEY_EXP_MAX    2047
+#define SCAR_MSL_RUIZ_KEY_MANT_BITS  21u
+#define SCAR_MSL_RUIZ_KEY_MANT_MASK  0x1FFFFFu
+#define SCAR_MSL_RUIZ_KEY_F32_SHIFT  2u
+
+/* FTZ-immune Ruiz 2^E + FP16 equilibration from normalized (m_in in [0.5, 1.0), e_in) with optional [0.25, 4.0] deadband */
+inline void msl_ruiz_equilibrate_from_exp_mant(
+    float m_in,
+    int e_in,
+    bool use_deadband,
+    thread ushort& out_m_f16,
+    thread short& out_exp2,
+    thread float& out_m_q
+) {
+    if (!(m_in > 0.0f) || !scar_core_isfinite_f32(m_in)) {
+        out_m_f16 = SCAR_FP16_ONE_BITS;
+        out_exp2  = short(0);
+        out_m_q   = 1.0f;
+        return;
+    }
+    /* Exact [0.25, 4.0] identity deadband: 0.25 = 0.5 * 2^-1, 4.0 = 0.5 * 2^+3 */
+    if (use_deadband && ((e_in >= -1 && e_in <= 2) || (e_in == 3 && m_in == 0.5f))) {
+        out_m_f16 = SCAR_FP16_ONE_BITS;
+        out_exp2  = short(0);
+        out_m_q   = 1.0f;
+        return;
+    }
+    float m = m_in * 2.0f; /* [1.0, 2.0) */
+    int   e = e_in - 1;
+    if (e < -300) { e = -300; m = 1.0f; }
+    if (e >  130) { e =  130; m = 2.0f - (1.0f / 1024.0f); }
+    ushort mf = scar_core_f32_to_f16_bits(m);
+    if (mf >= SCAR_FP16_TWO_BITS) {
+        if (e < 130) { ++e; mf = SCAR_FP16_ONE_BITS; }
+        else { mf = SCAR_FP16_MAX_LT2_BITS; }
+    }
+    if (mf < SCAR_FP16_ONE_BITS) mf = SCAR_FP16_ONE_BITS;
+    out_m_f16 = mf;
+    out_exp2  = short(e);
+    out_m_q   = msl_f16_to_f32(mf);
+}
+
+/* Step 2 Pass-1 Ruiz on GPU (1 TG x 256T): Zero-Sync col_first spread decision -> meta_counts[3] + Pass-1 axis */
+kernel void scar_metal_sci2d_enc_ruiz_pass1_kernel(
+    device const uint*                 row_amax_u32 [[buffer(0)]],
+    device const uint*                 col_amax_u32 [[buffer(1)]],
+    device uint*                       meta_counts  [[buffer(2)]],
+    device ushort*                     row_m_f16    [[buffer(3)]],
+    device short*                      row_exp2     [[buffer(4)]],
+    device float*                      row_m_q      [[buffer(5)]],
+    device ushort*                     col_m_f16    [[buffer(6)]],
+    device short*                      col_exp2     [[buffer(7)]],
+    device float*                      col_m_q      [[buffer(8)]],
+    constant ScarMslSci2DEncPrepParams& P           [[buffer(9)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (tid >= SCAR_GPU_1D_BLOCK_256) return;
+    threadgroup uint s_ured[8];
+    threadgroup uint s_cf;
+
+    uint r_max_loc = 0u, r_min_loc = 0x7FFFFFFFu;
+    for (uint r = tid; r < P.rows; r += SCAR_GPU_1D_BLOCK_256) {
+        uint v = row_amax_u32[r] & 0x7FFFFFFFu;
+        if (v > 0u && v < 0x7F800000u) {
+            if (v > r_max_loc) r_max_loc = v;
+            if (v < r_min_loc) r_min_loc = v;
+        }
+    }
+    uint c_max_loc = 0u, c_min_loc = 0x7FFFFFFFu;
+    for (uint c = tid; c < P.cols; c += SCAR_GPU_1D_BLOCK_256) {
+        uint v = col_amax_u32[c] & 0x7FFFFFFFu;
+        if (v > 0u && v < 0x7F800000u) {
+            if (v > c_max_loc) c_max_loc = v;
+            if (v < c_min_loc) c_min_loc = v;
+        }
+    }
+    uint r_max_u = msl_tg_reduce_max_uint(r_max_loc, s_ured, tid, SCAR_GPU_1D_BLOCK_256);
+    uint r_min_u = msl_tg_reduce_min_uint(r_min_loc, s_ured, tid, SCAR_GPU_1D_BLOCK_256);
+    uint c_max_u = msl_tg_reduce_max_uint(c_max_loc, s_ured, tid, SCAR_GPU_1D_BLOCK_256);
+    uint c_min_u = msl_tg_reduce_min_uint(c_min_loc, s_ured, tid, SCAR_GPU_1D_BLOCK_256);
+
+    if (tid == 0u) {
+        float rm_sp = 0.5f, cm_sp = 0.5f;
+        int   re_sp = 1,    ce_sp = 1;
+        if (r_max_u > 0u && r_min_u < 0x7F800000u) {
+            int ema = 0, emi = 0, er = 0;
+            float mma = msl_frexp_ieee_bits(r_max_u, ema);
+            float mmi = msl_frexp_ieee_bits(r_min_u, emi);
+            rm_sp = msl_frexp_ieee_bits(as_type<uint>(mma / mmi), er);
+            re_sp = ema - emi + er;
+        }
+        if (c_max_u > 0u && c_min_u < 0x7F800000u) {
+            int ema = 0, emi = 0, er = 0;
+            float mma = msl_frexp_ieee_bits(c_max_u, ema);
+            float mmi = msl_frexp_ieee_bits(c_min_u, emi);
+            cm_sp = msl_frexp_ieee_bits(as_type<uint>(mma / mmi), er);
+            ce_sp = ema - emi + er;
+        }
+        int th_e = 0;
+        float th_m = msl_frexp_ieee_bits(as_type<uint>(SCAR_BSCALE_SPLIT_THRESH_F32), th_e);
+        bool col_gt_thr = (ce_sp > th_e) || (ce_sp == th_e && cm_sp > th_m);
+        bool col_gt_row = (ce_sp > re_sp) || (ce_sp == re_sp && cm_sp > rm_sp);
+        uint cf = (col_gt_thr && col_gt_row) ? 1u : 0u;
+        meta_counts[3] = cf;
+        s_cf = cf;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (s_cf != 0u) {
+        for (uint c = tid; c < P.cols; c += SCAR_GPU_1D_BLOCK_256) {
+            int ec = 0;
+            float mc = msl_frexp_ieee_bits(col_amax_u32[c] & 0x7FFFFFFFu, ec);
+            ushort mf; short ef; float mq;
+            msl_ruiz_equilibrate_from_exp_mant(mc, ec, false, mf, ef, mq);
+            col_m_f16[c] = mf; col_exp2[c] = ef; col_m_q[c] = mq;
+        }
+    } else {
+        for (uint r = tid; r < P.rows; r += SCAR_GPU_1D_BLOCK_256) {
+            int er = 0;
+            float mr = msl_frexp_ieee_bits(row_amax_u32[r] & 0x7FFFFFFFu, er);
+            ushort mf; short ef; float mq;
+            msl_ruiz_equilibrate_from_exp_mant(mr, er, false, mf, ef, mq);
+            row_m_f16[r] = mf; row_exp2[r] = ef; row_m_q[r] = mq;
+        }
+    }
+}
+
+/* Step 2 Pass-2 Ruiz Scaled Axis Amax (600-decade FTZ-immune monotonic 32-bit key, Zero-Sync GPU col_first) */
+kernel void scar_metal_sci2d_enc_ruiz_pass2_amax_kernel(
+    device const uint*                 x_work_u32   [[buffer(0)]],
+    device const float*                row_m_q      [[buffer(1)]],
+    device const short*                row_exp2     [[buffer(2)]],
+    device const uint*                 row_amax_u32 [[buffer(3)]],
+    device const float*                col_m_q      [[buffer(4)]],
+    device const short*                col_exp2     [[buffer(5)]],
+    device const uint*                 col_amax_u32 [[buffer(6)]],
+    device const uint*                 meta_counts  [[buffer(7)]],
+    device atomic_uint*                axis2_amax_enc [[buffer(8)]],
+    constant ScarMslSci2DEncPrepParams& P           [[buffer(9)]],
+    uint gid     [[thread_position_in_grid]],
+    uint gstride [[threads_per_grid]]
+) {
+    uint col_first = meta_counts[3];
+    ulong numel = ulong(P.rows) * ulong(P.cols);
+    for (ulong idx = ulong(gid); idx < numel; idx += ulong(gstride)) {
+        uint w_u = x_work_u32[idx];
+        uint abs_u = w_u & 0x7FFFFFFFu;
+        if (abs_u == 0u || abs_u >= 0x7F800000u) continue;
+
+        uint r = uint(idx / ulong(P.cols));
+        uint c = uint(idx - ulong(r) * ulong(P.cols));
+        uint a1 = (col_first != 0u) ? c : r;
+        uint a2 = (col_first != 0u) ? r : c;
+        uint a1_amax = (col_first != 0u) ? col_amax_u32[a1] : row_amax_u32[a1];
+        if (a1_amax == 0u) continue;
+
+        float a1_mq = (col_first != 0u) ? col_m_q[a1] : row_m_q[a1];
+        int   a1_e2 = int((col_first != 0u) ? col_exp2[a1] : row_exp2[a1]);
+        int ew = 0, er = 0;
+        float mw = msl_frexp_ieee_bits(abs_u, ew);
+        float rat = mw / a1_mq;
+        float mr = msl_frexp_ieee_bits(as_type<uint>(rat), er);
+        int e_tot = ew - a1_e2 + er;
+        int e_bias = clamp(e_tot + SCAR_MSL_RUIZ_KEY_EXP_BIAS, 1, SCAR_MSL_RUIZ_KEY_EXP_MAX);
+        uint m21 = (as_type<uint>(mr) & 0x007FFFFFu) >> SCAR_MSL_RUIZ_KEY_F32_SHIFT;
+        uint enc = (uint(e_bias) << SCAR_MSL_RUIZ_KEY_MANT_BITS) | m21;
+
+        uint cur = atomic_load_explicit(&axis2_amax_enc[a2], memory_order_relaxed);
+        if (enc > cur) {
+            atomic_fetch_max_explicit(&axis2_amax_enc[a2], enc, memory_order_relaxed);
+        }
+    }
+}
+
+/* Step 2 Pass-2 Finalize on GPU (1 TG x 256T): Zero-Sync decode 32-bit key + deadband [0.25, 4.0] */
+kernel void scar_metal_sci2d_enc_ruiz_pass2_finalize_kernel(
+    device const uint*                 axis2_amax_enc [[buffer(0)]],
+    device const uint*                 meta_counts    [[buffer(1)]],
+    device ushort*                     row_m_f16      [[buffer(2)]],
+    device short*                      row_exp2       [[buffer(3)]],
+    device float*                      row_m_q        [[buffer(4)]],
+    device ushort*                     col_m_f16      [[buffer(5)]],
+    device short*                      col_exp2       [[buffer(6)]],
+    device float*                      col_m_q        [[buffer(7)]],
+    constant ScarMslSci2DEncPrepParams& P             [[buffer(8)]],
+    uint tid [[thread_index_in_threadgroup]]
+) {
+    if (tid >= SCAR_GPU_1D_BLOCK_256) return;
+    uint col_first = meta_counts[3];
+    uint n_a2 = (col_first != 0u) ? P.rows : P.cols;
+    for (uint a2 = tid; a2 < n_a2; a2 += SCAR_GPU_1D_BLOCK_256) {
+        uint enc = axis2_amax_enc[a2];
+        float ma = 0.0f;
+        int   ea = 0;
+        if (enc != 0u) {
+            ea = int(enc >> SCAR_MSL_RUIZ_KEY_MANT_BITS) - SCAR_MSL_RUIZ_KEY_EXP_BIAS;
+            uint m23 = (enc & SCAR_MSL_RUIZ_KEY_MANT_MASK) << SCAR_MSL_RUIZ_KEY_F32_SHIFT;
+            ma = as_type<float>(0x3F000000u | m23);
+        }
+        ushort mf; short ef; float mq;
+        msl_ruiz_equilibrate_from_exp_mant(ma, ea, col_first != 0u, mf, ef, mq);
+        if (col_first != 0u) {
+            row_m_f16[a2] = mf; row_exp2[a2] = ef; row_m_q[a2] = mq;
+        } else {
+            col_m_f16[a2] = mf; col_exp2[a2] = ef; col_m_q[a2] = mq;
+        }
+    }
+}
+
+/* Step 2 Apply Bilateral Ruiz 2^E + FP16 Directly into Padded [num_blocks * 64] Buffer (0 host repacking!) */
+kernel void scar_metal_sci2d_enc_ruiz_apply_pad64_kernel(
+    device const uint*                 x_work_u32   [[buffer(0)]],
+    device const uchar*                block_is_g0  [[buffer(1)]],
+    device const float*                row_m_q      [[buffer(2)]],
+    device const short*                row_exp2     [[buffer(3)]],
+    device const uint*                 row_amax_u32 [[buffer(4)]],
+    device const float*                col_m_q      [[buffer(5)]],
+    device const short*                col_exp2     [[buffer(6)]],
+    device const uint*                 col_amax_u32 [[buffer(7)]],
+    device uint*                       out_blk64_u  [[buffer(8)]],
+    constant ScarMslSci2DEncPrepParams& P           [[buffer(9)]],
+    uint tg_pos  [[threadgroup_position_in_grid]],
+    uint num_tgs [[threadgroups_per_grid]],
+    uint tid     [[thread_index_in_threadgroup]]
+) {
+    if (tid >= 64u) return;
+    for (uint blk = tg_pos; blk < P.num_blocks; blk += num_tgs) {
+        uint r     = blk / P.blocks_per_row;
+        uint cb    = blk - r * P.blocks_per_row;
+        uint c0    = cb << 6;
+        uint valid = (c0 + 64u <= P.cols) ? 64u : (P.cols - c0);
+        uint out_b = 0u;
+        if (block_is_g0[blk] == 0u && tid < valid && row_amax_u32[r] != 0u) {
+            uint c = c0 + tid;
+            if (col_amax_u32[c] != 0u) {
+                uint w_u = x_work_u32[ulong(r) * ulong(P.cols) + ulong(c)];
+                if ((w_u & 0x7FFFFFFFu) != 0u) {
+                    int ew = 0;
+                    float mw = msl_frexp_ieee_bits(w_u, ew);
+                    float q  = mw / (row_m_q[r] * col_m_q[c]);
+                    int tot_e = int(row_exp2[r]) + int(col_exp2[c]);
+                    float eq_v = msl_ldexp_2e_ftz_safe(q, ew - tot_e);
+                    out_b = as_type<uint>(eq_v);
+                }
+            }
+        }
+        out_blk64_u[ulong(blk) * 64UL + tid] = out_b;
+    }
+}
+
+/* Step 5 Reconstruct Exact IEEE-754 rec_bits Directly from (codes, scales, LUT, signs64, deq) —
+ * 100% immune to FP32 subnormal truncation & 0-ULP bit-identical to CPU/CUDA/Metal decoders! */
+kernel void scar_metal_sci2d_enc_rec_bits_kernel(
+    device const uchar*               codes_u8    [[buffer(0)]],
+    device const uint*                scales_u32  [[buffer(1)]],
+    device const float*               e8_lut      [[buffer(2)]],
+    device const float*               d4_lut      [[buffer(3)]],
+    device const float*               signs64     [[buffer(4)]],
+    device const uchar*               block_is_g0 [[buffer(5)]],
+    device const ulong*               block_zmask [[buffer(6)]],
+    device const ulong*               block_nzero [[buffer(7)]],
+    device const ulong*               block_nan   [[buffer(8)]],
+    device const ushort*              row_m_f16   [[buffer(9)]],
+    device const short*               row_exp2    [[buffer(10)]],
+    device const ushort*              col_m_f16   [[buffer(11)]],
+    device const short*               col_exp2    [[buffer(12)]],
+    device uint*                      out_rec_u32 [[buffer(13)]],
+    constant ScarMslSci2DEncRecParams& P          [[buffer(14)]],
+    uint tg_pos  [[threadgroup_position_in_grid]],
+    uint num_tgs [[threadgroups_per_grid]],
+    uint tid     [[thread_index_in_threadgroup]]
+) {
+    if (tid >= 64u) return;
+    threadgroup float s_buf[64];
+    const float sg = signs64[tid];
+
+    for (uint blk = tg_pos; blk < P.num_blocks; blk += num_tgs) {
+        uint r     = blk / P.blocks_per_row;
+        uint cb    = blk - r * P.blocks_per_row;
+        uint c0    = cb << 6;
+        uint valid = (c0 + 64u <= P.cols) ? 64u : (P.cols - c0);
+
+        uint bs_raw = scales_u32[blk];
+        uint bs_exp = (bs_raw >> 23) & 0xFFu;
+        uint bs_mag = bs_raw & 0x7FFFFFFFu;
+        bool bs_pos = (bs_exp < 0xFFu) && ((bs_raw & 0x80000000u) == 0u) && (bs_mag != 0u);
+        bool is_g0  = (block_is_g0[blk] != 0u) || !bs_pos;
+
+        float v_lat = 0.0f;
+        if (!is_g0) {
+            float cw = 0.0f;
+            if (P.codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) {
+                uchar code = codes_u8[ulong(blk) * 8UL + (tid >> 3)];
+                cw = e8_lut[uint(code) * 8u + (tid & 7u)];
+            } else {
+                uchar code = codes_u8[ulong(blk) * 16UL + (tid >> 2)];
+                cw = msl_sanitize_f32(d4_lut[uint(code) * 4u + (tid & 3u)]);
+            }
+            s_buf[tid] = cw;
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            msl_fwht64_tg(s_buf, tid);
+            v_lat = s_buf[tid] * sg;
+        }
+        if (tid < valid) {
+            uint c = c0 + tid;
+            ulong zm  = block_zmask[blk];
+            ulong nzm = block_nzero[blk];
+            ulong nm  = block_nan[blk];
+            uint rb = 0u;
+            if (((nm >> tid) & 1UL) != 0UL) {
+                rb = SCAR_IEEE_F32_QNAN_BITS;
+            } else if (is_g0 || (((zm >> tid) & 1UL) != 0UL)) {
+                rb = (((nzm >> tid) & 1UL) != 0UL) ? SCAR_IEEE_F32_NEG_ZERO_BITS : 0x00000000u;
+            } else {
+                float rv = msl_unscale_bilateral_prod_2e_f32(v_lat, bs_raw, row_m_f16[r], int(row_exp2[r]), col_m_f16[c], int(col_exp2[c]));
+                rb = as_type<uint>(rv);
+            }
+            out_rec_u32[ulong(r) * ulong(P.cols) + ulong(c)] = rb;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+/* Round P5: 3D Spectral Gram G[i, j] = (gs1*gs2)^2 * sum_m W[i,m]*W[j,m] via 100% FTZ-immune MslDdExp */
+kernel void scar_metal_nd_gram_kernel(
+    device const float*          work_3d      [[buffer(0)]],
+    device const ulong*          zfiber       [[buffer(1)]],
+    device float4*               out_gram_dde [[buffer(2)]], /* [d0 * d0]: (v.x, v.y, as_type<float>(e), 0) */
+    constant ScarMslNdGramParams& P           [[buffer(3)]],
+    uint2 tg_pos [[threadgroup_position_in_grid]],
+    uint  tid    [[thread_index_in_threadgroup]]
+) {
+    uint i = tg_pos.y;
+    uint j = tg_pos.x;
+    if (i >= P.d0 || j >= P.d0 || j < i || tid >= SCAR_GPU_1D_BLOCK_256) return;
+
+    float gs1 = as_type<float>(P.gs1_bits);
+    float gs2 = as_type<float>(P.gs2_bits);
+    ulong ms  = ulong(P.m_spatial);
+    ulong stp = ulong(max(P.step_m, 1u));
+    ulong n_samples = (ms + stp - 1UL) / stp;
+
+    MslDdExp acc;
+    acc.v = float2(0.0f, 0.0f);
+    acc.e = 0;
+    for (ulong s = ulong(tid); s < n_samples; s += ulong(SCAR_GPU_1D_BLOCK_256)) {
+        ulong m = s * stp;
+        if (P.has_zfiber != 0u && (((zfiber[m >> 6] >> (m & 63UL)) & 1UL) != 0UL)) continue;
+        /* Pass raw FP32 directly into FTZ-immune msl_dd_exp_mul_f32 (zero subnormal wipeout!) */
+        acc = msl_dd_exp_add(acc, msl_dd_exp_mul_f32(work_3d[ulong(i) * ms + m], work_3d[ulong(j) * ms + m]));
+    }
+
+    threadgroup float s_hi[8];
+    threadgroup float s_lo[8];
+    threadgroup int   s_exp[8];
+    MslDdExp tot = msl_tg_reduce_sum_dd_exp(acc, s_hi, s_lo, s_exp, tid, SCAR_GPU_1D_BLOCK_256);
+    if (tid == 0u) {
+        tot = msl_dd_exp_mul_dd(tot, gs1);
+        tot = msl_dd_exp_mul_dd(tot, gs2);
+        tot = msl_dd_exp_mul_dd(tot, gs1);
+        tot = msl_dd_exp_mul_dd(tot, gs2);
+        float4 res = float4(tot.v.x, tot.v.y, as_type<float>(tot.e), 0.0f);
+        out_gram_dde[ulong(i) * ulong(P.d0) + ulong(j)] = res;
+        if (i != j) {
+            out_gram_dde[ulong(j) * ulong(P.d0) + ulong(i)] = res;
+        }
     }
 }

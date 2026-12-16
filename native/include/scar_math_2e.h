@@ -55,6 +55,12 @@ SCAR_HD float scar_bits_to_f32(uint32_t u) {
 #endif
 }
 
+/* Convert unsigned FP32 magnitude bits (< 0x7F800000) to finite non-negative FP64 (shared by Metal & CUDA Ruiz) */
+SCAR_HD double scar_f32_abs_bits_to_f64(uint32_t abs_u) {
+    if (abs_u == 0u || abs_u >= 0x7F800000u) return 0.0;
+    return (double)scar_bits_to_f32(abs_u);
+}
+
 #define SCAR_M2E_FN          SCAR_HD
 #define SCAR_M2E_U32         uint32_t
 #define SCAR_M2E_U64         uint64_t
@@ -118,6 +124,9 @@ SCAR_HD float scar_bits_to_f32(uint32_t u) {
 #define SCAR_BIORTH_CHOL_DIAG_MIN_F64         1e-6
 #define SCAR_CAYLEY_SCHUR_PIV_A_F64           1e-8
 #define SCAR_CAYLEY_SCHUR_PIV_S_F64           1e-12
+#define SCAR_SCI2D_RUIZ_COL_SPREAD_THRESH_F64 1.0e35
+#define SCAR_SCI2D_RUIZ_ID_LO_F64             0.25
+#define SCAR_SCI2D_RUIZ_ID_HI_F64             4.0
 #define SCAR_CAYLEY_GJ_PIV_F64                1e-15
 #define SCAR_BLOCK_CAYLEY_DET_EPS_F64         1e-15
 #define SCAR_TERNARY_THRESH_RMS_COEFF         0.68f

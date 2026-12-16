@@ -31,6 +31,14 @@ static inline int scar_align64_uptr(uintptr_t addr, uintptr_t* out_aligned) {
     return 0;
 }
 
+/* Overflow-free byte-range overlap check for pointer aliasing guards (C99/C++20/CUDA). */
+static inline int scar_byte_ranges_overlap(const void* a, size_t an, const void* b, size_t bn) {
+    if (a == NULL || b == NULL || an == 0u || bn == 0u) return 0;
+    uintptr_t a0 = (uintptr_t)a;
+    uintptr_t b0 = (uintptr_t)b;
+    return (a0 < b0) ? ((b0 - a0) < an) : ((a0 - b0) < bn);
+}
+
 /* ============================================================================
  * 1. Hardware/Table CRC32 & Mmap Handle
  * ============================================================================ */

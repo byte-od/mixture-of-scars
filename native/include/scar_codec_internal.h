@@ -168,14 +168,6 @@ static inline uint32_t scar_ld_le32(const uint8_t* p) {
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
-/* Overflow-free byte-range overlap check for pointer aliasing guards (C99/C++20). */
-static inline int scar_byte_ranges_overlap(const void* a, size_t an, const void* b, size_t bn) {
-    if (a == NULL || b == NULL || an == 0u || bn == 0u) return 0;
-    uintptr_t a0 = (uintptr_t)a;
-    uintptr_t b0 = (uintptr_t)b;
-    return (a0 < b0) ? ((b0 - a0) < an) : ((a0 - b0) < bn);
-}
-
 /* Single-source causal lookback byte helper across current window + recent_bytes[<=64]:
  * cur_pos >= 0 reads seq[cur_pos]; cur_pos < 0 reads recent_bytes[recent_len + cur_pos], or -1 if OOB. */
 static inline int scar_causal_byte_at(
@@ -516,6 +508,188 @@ int scar_cpu_engine_bind_v9_image(
 void scar_cpu_engine_sync_e8_scales(ScarCpuEngine* eng);
 const ScarMmapView* scar_cpu_engine_get_uscar_mmap(const ScarCpuEngine* eng);
 const float* scar_cpu_engine_get_signs_in(const ScarCpuEngine* eng);
+
+/* ============================================================================
+ * 5. Round P5: Single-Source SC2DSCAR v2 & SCARNDv1 Encode Backend Hooks
+ *    (Zero duplication of Ruiz, spike selection, container packing & dual CRC32
+ *     across C11 CPU, Apple Metal Zero-Copy and NVIDIA CUDA Zero-Sync)
+ * ============================================================================ */
+
+typedef struct {
+    void* user_ctx;
+    /* Optional pure-GPU fast-path for max_scar_rank == 0 && !use_adaptive_d4_lut:
+     * Executes Classify+Infill -> Ruiz -> Pad64 -> Block-64 Quantize -> Optional RecBits on GPU.
+     * Returns 0 on success (filling all output pointers & counts), non-zero to fall back/abort. */
+    int (*encode_r0_fast)(
+        void* user_ctx,
+        const float* src,
+        uint32_t rows,
+        uint32_t cols,
+        uint32_t bpr,
+        uint32_t codec_mode,
+        int biorthogonal,
+        int preserve_exact_zeros,
+        int need_rec_bits,
+        uint8_t* out_block_is_g0,
+        uint64_t* out_block_zmask,
+        uint64_t* out_block_nzero,
+        uint64_t* out_block_nan,
+        uint16_t* out_row_m_f16,
+        int16_t* out_row_exp2,
+        float* out_row_m_q,
+        double* out_row_amax_raw,
+        uint16_t* out_col_m_f16,
+        int16_t* out_col_exp2,
+        float* out_col_m_q,
+        double* out_col_amax_raw,
+        uint8_t* out_codes,
+        float* out_scales,
+        uint8_t* out_rec_bits_bytes_opt,
+        uint32_t* out_partial_z_blocks,
+        uint32_t* out_neg_zero_blocks,
+        uint32_t* out_nan_blocks
+    );
+    /* Optional GPU batch Block-64 quantizer for max_scar_rank > 0 (Pass 1 & Pass 2):
+     * Handles cols % 64 != 0 padding, G0 sentinel (-1.0f), custom adaptive D4 LUT & post-butterfly rec. */
+    int (*quantize_padded_2d)(
+        void* user_ctx,
+        const float* x_res_eq,
+        uint32_t rows,
+        uint32_t cols,
+        uint32_t bpr,
+        uint32_t codec_mode,
+        int biorthogonal,
+        const float (*d4_lut_opt)[4],
+        const uint8_t* block_is_g0,
+        uint8_t* out_codes,
+        float* out_scales,
+        float* out_rec_res_eq
+    );
+} ScarSci2DEncBackendOps;
+
+size_t scar_sci2d_encode_with_backend(
+    const float* src,
+    uint32_t rows,
+    uint32_t cols,
+    const void* cfg_in_sci2d,       /* const ScarSci2DConfig* */
+    ScarScratchArena* arena_opt,
+    uint8_t* dst,
+    size_t dst_cap,
+    const ScarSci2DEncBackendOps* gpu_ops_opt
+);
+
+/* Single-source 2D <-> padded [num_blocks * 64] packing helpers (DRY shared by Metal & CUDA r>0 GPU encode) */
+static inline void scar_sci2d_pack_padded64_from_2d(
+    const float* x_res_eq,
+    const uint8_t* block_is_g0,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t bpr,
+    float* out_pad_in
+) {
+    const uint32_t padded_cols = bpr << 6;
+    for (uint32_t r = 0u; r < rows; ++r) {
+        const float* srow = x_res_eq + (size_t)r * (size_t)cols;
+        float* prow = out_pad_in + (size_t)r * (size_t)padded_cols;
+        for (uint32_t cb = 0u; cb < bpr; ++cb) {
+            uint32_t blk   = r * bpr + cb;
+            uint32_t c0    = cb << 6;
+            uint32_t valid = (c0 + 64u <= cols) ? 64u : (cols - c0);
+            if (block_is_g0[blk] != 0u) {
+                memset(prow + c0, 0, 64u * sizeof(float));
+            } else {
+                memcpy(prow + c0, srow + c0, (size_t)valid * sizeof(float));
+                if (valid < 64u) memset(prow + c0 + valid, 0, (size_t)(64u - valid) * sizeof(float));
+            }
+        }
+    }
+}
+
+static inline void scar_sci2d_unpack_padded64_to_2d(
+    const float* pad_rec,
+    const uint8_t* block_is_g0,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t bpr,
+    uint32_t codec_mode,
+    uint8_t* io_codes,
+    float* io_scales,
+    float* out_rec_res_eq
+) {
+    const uint32_t padded_cols = bpr << 6;
+    const size_t   code_stride = (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 8u : 16u;
+    for (uint32_t r = 0u; r < rows; ++r) {
+        float* drow = out_rec_res_eq + (size_t)r * (size_t)cols;
+        const float* prow = pad_rec + (size_t)r * (size_t)padded_cols;
+        for (uint32_t cb = 0u; cb < bpr; ++cb) {
+            uint32_t blk   = r * bpr + cb;
+            uint32_t c0    = cb << 6;
+            uint32_t valid = (c0 + 64u <= cols) ? 64u : (cols - c0);
+            if (block_is_g0[blk] != 0u) {
+                io_scales[blk] = SCAR_SCI2D_G0_SCALE_SENTINEL;
+                memset(io_codes + (size_t)blk * code_stride, 0, code_stride);
+                memset(drow + c0, 0, (size_t)valid * sizeof(float));
+            } else {
+                memcpy(drow + c0, prow + c0, (size_t)valid * sizeof(float));
+            }
+        }
+    }
+}
+
+typedef struct {
+    void* user_ctx;
+    /* Optional GPU 3D spectral Gram G[d0, d0] = W @ W^T (masked by zfiber, scaled by gs1*gs2) */
+    int (*gram_3d)(
+        void* user_ctx,
+        const float* work_3d,
+        const uint64_t* zfiber_opt,
+        uint32_t d0,
+        uint32_t m_spatial,
+        uint32_t step_m,
+        float gs1,
+        float gs2,
+        double* out_gram_d0xd0
+    );
+    /* Optional GPU 3D Tucker projection: emap[k_spec, m_spatial] = U_spec^T @ work_3d */
+    int (*project_3d)(
+        void* user_ctx,
+        const float* work_3d,
+        const float* u_spec,
+        uint32_t d0,
+        uint32_t m_spatial,
+        uint32_t k_spec,
+        float* out_emap
+    );
+    /* Optional GPU SC2DSCAR v2 encode of eigenmaps [k_spec*d1, d2_flat] */
+    size_t (*encode_2d)(
+        void* user_ctx,
+        const float* emap,
+        uint32_t rows,
+        uint32_t cols,
+        const void* cfg_sci2d,
+        uint8_t* dst,
+        size_t dst_cap
+    );
+    /* Optional GPU SC2DSCAR v2 decode of eigenmaps (only called when 3D spikes/tolerances active) */
+    int (*decode_2d)(
+        void* user_ctx,
+        const uint8_t* sc2d_blob,
+        size_t sc2d_len,
+        float* out_emap_rec,
+        size_t emap_numel
+    );
+} ScarNdEncBackendOps;
+
+size_t scar_nd_encode_with_backend(
+    const float* src,
+    const uint64_t* shape,
+    uint32_t ndim,
+    const void* cfg_in_nd,          /* const ScarNDConfig* */
+    ScarScratchArena* arena_opt,
+    uint8_t* dst,
+    size_t dst_cap,
+    const ScarNdEncBackendOps* gpu_ops_opt
+);
 
 #ifdef __cplusplus
 }
