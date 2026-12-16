@@ -4,6 +4,7 @@
 
 [![Sovereign Native CI](https://github.com/byte-od/mixture-of-scars/actions/workflows/native_ci.yml/badge.svg)](https://github.com/byte-od/mixture-of-scars/actions/workflows/native_ci.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![Paper 1 DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25297999.svg)](https://doi.org/10.5281/zenodo.25297999)
 
 ---
 
@@ -106,4 +107,4 @@ Byte-level UTF-8 training (`ByteShockFrontEnd` + `F2` `CSR` compaction `T -> T_p
 
 ## 5. License & Citation
 
-Released under the [MIT License](LICENSE). See [CITATION.cff](CITATION.cff) for BibTeX citation details.
+Released under the [MIT License](LICENSE). See [CITATION.cff](CITATION.cff) for BibTeX and Paper 1 Zenodo DOI (`10.5281/zenodo.25297999`) citation details.
