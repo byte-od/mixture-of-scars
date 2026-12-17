@@ -514,12 +514,14 @@ SCAR_HD float scar_rademacher_sign(uint64_t seed, int idx) {
     return scar_core_rademacher_sign(seed, (uint32_t)idx);
 }
 
-/* Deterministic 8D Kronecker Quasi-Monte-Carlo irrational dither in (-0.5, +0.5)
+/* Deterministic 8D Kronecker Quasi-Monte-Carlo irrational dither in (-0.5, +0.5).
+ * Uses 8 quadratic irrationals from distinct square-free primes {5, 2, 3, 7, 11, 13, 17, 19}
+ * (Q-linearly independent by Besicovitch's theorem -> full 8D equidistribution, 0/256 empty 2D bins).
  * Folds wide 64-bit step/seed into 32 bits so |n| < 2^40 preserves >= 13 fractional bits in IEEE-754 double. */
 SCAR_HD float scar_noble8_kronecker_dither(uint64_t step, int row, int col) {
     const double alphas[8] = {
         0.6180339887498948482, 0.4142135623730950488,
-        0.7320508075688772935, 0.2360679774997896964,
+        0.7320508075688772935, 0.6457513110645905905,
         0.3166247903553998491, 0.6055512754639892931,
         0.1231056256176605498, 0.3588989435406735522
     };

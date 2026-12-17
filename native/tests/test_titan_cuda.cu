@@ -10762,9 +10762,141 @@ static void run_gate11_m7_cuda_regression(void) {
     }
 }
 
+__global__ static void test_cuda_p0_e8_ms_kernel(
+    const float* __restrict__ in_blocks64,
+    const float* __restrict__ e8_lut256,
+    uint8_t*     __restrict__ out_codes8,
+    uint16_t*    __restrict__ out_shells16,
+    float*       __restrict__ out_rec64,
+    uint32_t                  num_blocks
+) {
+    uint32_t blk = blockIdx.x;
+    uint32_t tid = threadIdx.x;
+    if (blk >= num_blocks) return;
+
+    __shared__ float    s_x[64];
+    __shared__ uint8_t  s_c[8];
+    __shared__ uint8_t  s_sh[8];
+    __shared__ uint32_t s_pk;
+
+    size_t base64 = (size_t)blk * 64u;
+    if (tid < 64u) {
+        s_x[tid] = scar_core_sanitize_f32(in_blocks64[base64 + tid]);
+    }
+    __syncthreads();
+
+    if (tid < 8u) {
+        float v8[8];
+        uint32_t o = tid << 3;
+        for (uint32_t k = 0u; k < 8u; ++k) v8[k] = s_x[o + k];
+        uint8_t sh2 = 0u;
+        uint8_t cd = scar_core_conway_sloane_encode_vec8_ms(v8, &sh2);
+        s_c[tid] = cd;
+        s_sh[tid] = sh2;
+        out_codes8[(size_t)blk * 8u + tid] = cd;
+    }
+    __syncthreads();
+
+    if (tid == 0u) {
+        uint8_t sh_local[8];
+        for (uint32_t g = 0u; g < 8u; ++g) sh_local[g] = s_sh[g];
+        uint32_t pk = scar_core_e8_ms_pack_blk64(sh_local);
+        s_pk = pk;
+        out_shells16[blk] = (uint16_t)pk;
+    }
+    __syncthreads();
+
+    if (tid < 64u) {
+        uint32_t oct  = tid >> 3;
+        uint32_t lane = tid & 7u;
+        uint32_t code = (uint32_t)s_c[oct];
+        uint32_t sh2  = scar_core_e8_ms_unpack_octad(s_pk, oct);
+        out_rec64[base64 + tid] = (code != 0u && code <= 240u)
+            ? (scar_core_e8_ms_shell_mul_f32(sh2) * e8_lut256[code * 8u + lane])
+            : 0.0f;
+    }
+}
+
+static void run_gate11_14_paper0_upgrades(void) {
+    /* (a) Noble-8 Besicovitch 2D equidistribution on (col 0, col 3) — 0/256 empty bins at N=4096 */
+    int grid[16][16];
+    memset(grid, 0, sizeof(grid));
+    for (int n = 0; n < 4096; ++n) {
+        double x0 = (double)scar_noble8_kronecker_dither((uint64_t)n, 0, 0) + 0.5;
+        double y3 = (double)scar_noble8_kronecker_dither((uint64_t)n, 0, 3) + 0.5;
+        int ix = (int)(x0 * 16.0); if (ix < 0) ix = 0; if (ix > 15) ix = 15;
+        int iy = (int)(y3 * 16.0); if (iy < 0) iy = 0; if (iy > 15) iy = 15;
+        grid[ix][iy]++;
+    }
+    int empty_03 = 0;
+    for (int i = 0; i < 16; ++i)
+        for (int j = 0; j < 16; ++j)
+            if (grid[i][j] == 0) ++empty_03;
+
+    /* (b) CUDA E8-MultiShell 0-ULP kernel: 240/240 root cones + +-FLT_MAX/NaN/subnormal safety */
+    const uint32_t nblk = 31u;
+    float lut_e8[256][8];
+    scar_build_canonical_e8_lut256(lut_e8);
+    std::vector<float> h_in((size_t)nblk * 64u, 0.0f);
+    for (uint32_t r = 1u; r <= 240u; ++r) {
+        for (uint32_t k = 0u; k < 8u; ++k) h_in[(size_t)(r - 1u) * 8u + k] = SCAR_E8_MS_SHELL3_F32 * lut_e8[r][k];
+    }
+    size_t b30 = 30u * 64u;
+    h_in[b30 + 8u]  = (float)NAN;
+    h_in[b30 + 16u] = 1.4e-45f;
+    h_in[b30 + 24u] = FLT_MAX; h_in[b30 + 25u] = -FLT_MAX;
+
+    float *d_in = nullptr, *d_lut = nullptr, *d_rec = nullptr;
+    uint8_t *d_cd = nullptr;
+    uint16_t *d_sh = nullptr;
+    bool cuda_ok = true;
+    if (cudaMalloc(&d_in,  h_in.size() * sizeof(float)) != cudaSuccess) cuda_ok = false;
+    if (cuda_ok && cudaMalloc(&d_lut, sizeof(lut_e8)) != cudaSuccess) cuda_ok = false;
+    if (cuda_ok && cudaMalloc(&d_cd,  (size_t)nblk * 8u) != cudaSuccess) cuda_ok = false;
+    if (cuda_ok && cudaMalloc(&d_sh,  (size_t)nblk * sizeof(uint16_t)) != cudaSuccess) cuda_ok = false;
+    if (cuda_ok && cudaMalloc(&d_rec, h_in.size() * sizeof(float)) != cudaSuccess) cuda_ok = false;
+    if (cuda_ok && cudaMemcpy(d_in,  h_in.data(), h_in.size() * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) cuda_ok = false;
+    if (cuda_ok && cudaMemcpy(d_lut, lut_e8, sizeof(lut_e8), cudaMemcpyHostToDevice) != cudaSuccess) cuda_ok = false;
+
+    std::vector<uint8_t> h_cd((size_t)nblk * 8u, 0u);
+    std::vector<uint16_t> h_sh(nblk, 0u);
+    std::vector<float> h_rec(h_in.size(), 0.0f);
+    if (cuda_ok) {
+        test_cuda_p0_e8_ms_kernel<<<nblk, 64>>>(d_in, d_lut, d_cd, d_sh, d_rec, nblk);
+        if (cudaGetLastError() != cudaSuccess) cuda_ok = false;
+        if (cuda_ok && cudaDeviceSynchronize() != cudaSuccess) cuda_ok = false;
+        if (cuda_ok && cudaMemcpy(h_cd.data(),  d_cd,  h_cd.size(), cudaMemcpyDeviceToHost) != cudaSuccess) cuda_ok = false;
+        if (cuda_ok && cudaMemcpy(h_sh.data(),  d_sh,  h_sh.size() * sizeof(uint16_t), cudaMemcpyDeviceToHost) != cudaSuccess) cuda_ok = false;
+        if (cuda_ok && cudaMemcpy(h_rec.data(), d_rec, h_rec.size() * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) cuda_ok = false;
+    }
+    if (d_in)  cudaFree(d_in);
+    if (d_lut) cudaFree(d_lut);
+    if (d_cd)  cudaFree(d_cd);
+    if (d_sh)  cudaFree(d_sh);
+    if (d_rec) cudaFree(d_rec);
+
+    int outer_240 = 0, mismatches = 0;
+    if (cuda_ok) {
+        for (uint32_t oct = 0u; oct < nblk * 8u; ++oct) {
+            uint8_t sh_ref = 0u;
+            uint8_t cd_ref = scar_core_conway_sloane_encode_vec8_ms(&h_in[(size_t)oct * 8u], &sh_ref);
+            uint32_t sh_gpu = scar_core_e8_ms_unpack_octad((uint32_t)h_sh[oct >> 3], oct & 7u);
+            if (h_cd[oct] != cd_ref || sh_gpu != (uint32_t)sh_ref) ++mismatches;
+            if (oct < 240u && h_cd[oct] == (uint8_t)(oct + 1u) && sh_gpu == 3u) ++outer_240;
+            float mu = (cd_ref != 0u) ? scar_core_e8_ms_shell_mul_f32(sh_ref) : 0.0f;
+            for (uint32_t k = 0u; k < 8u; ++k) {
+                if (h_rec[(size_t)oct * 8u + k] != mu * lut_e8[cd_ref][k]) ++mismatches;
+            }
+        }
+    }
+    SCAR_VERIFY(cuda_ok && empty_03 == 0 && outer_240 == 240 && mismatches == 0,
+                "11.14 Paper 0 Upgrades (cuda_ok=%d, Noble-8 empty_03=%d, CUDA E8-MS outer=%d/240, mis=%d)",
+                cuda_ok ? 1 : 0, empty_03, outer_240, mismatches);
+}
+
 int main(void) {
     printf("========================================================================\n");
-    printf("  Sovereign Titan CUDA C++20 Verification Suite (Phases 2-5, Gates 1-11.13)\n");
+    printf("  Sovereign Titan CUDA C++20 Verification Suite (Phases 2-5, Gates 1-11.14)\n");
     printf("========================================================================\n");
 
     int dev_count = 0;
@@ -10788,6 +10920,7 @@ int main(void) {
     run_gate9_linked_auto_growth_cuda_80gb();
     run_gate10_m4_regression_gates();
     run_gate11_m7_cuda_regression();
+    run_gate11_14_paper0_upgrades();
 
     printf("\n========================================================================\n");
     printf("  Summary: %d PASSED, %d FAILED\n", g_checks_passed, g_checks_failed);

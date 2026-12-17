@@ -227,6 +227,7 @@ const float*  scar_sci_get_default_signs64(void);
 float scar_simd_dot_f32(const float* a, const float* b, int n);
 void scar_simd_axpy_f32(float alpha, const float* x, float* y, int n);
 uint8_t scar_conway_sloane_encode_vec8_fast(const float x_raw[8]);
+uint8_t scar_conway_sloane_encode_vec8_ms_fast(const float x_raw[8], uint8_t* out_shell2);
 typedef struct {
     SCAR_ALIGN32 float lx[256];
     SCAR_ALIGN32 float ly[256];
@@ -285,6 +286,28 @@ void scar_quantize_block64_custom_f32(
     uint8_t* out_codes,
     float* out_scale,
     float out_rec[64]
+);
+/* Paper 0 Theorem 2(3): Gosset E8-MultiShell 0-ULP Block-64 quantizer & bounded SIMD gather
+ * (1.25 bpp = 8B E8 root codes in [0..240] + 2B packed 2-bit dyadic radial shells {0.50, 0.8125, 1.125, 1.625}). */
+void scar_quantize_block64_e8_ms_f32(
+    const float x_in[64],
+    int biorthogonal,
+    int post_scale_rec,
+    const float* signs64_opt,
+    uint8_t out_codes8[8],
+    uint16_t* out_shells16,
+    float* out_scale,
+    float out_rec[64]
+);
+void scar_e8_ms_blocks_gather_bounded_f32(
+    const uint8_t* codes_u8,
+    const uint16_t* shells16_u16,
+    const float* block_scales,
+    const uint64_t* zero_masks,
+    size_t num_blocks,
+    const int64_t* block_indices,
+    size_t num_indices,
+    float* out_blocks64
 );
 void scar_unpack_ternary_row_f32(
     const uint8_t* packed,

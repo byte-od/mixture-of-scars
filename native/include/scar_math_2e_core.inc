@@ -56,6 +56,17 @@
 #define SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK     0x0100u
 #define SCAR_SCI2D_SUBFLAG_KNOWN_MASK         0x01FFu
 #endif
+/* Single-source Gosset E8-MultiShell 0-ULP dyadic radial multipliers (Paper 0 Theorem 2:
+ * {1/2, 13/16, 9/8, 13/8} + 0x00 vacuum = 5 concentric shells covering 240/240 E8 root cones;
+ * bit-exact in binary16 & binary32; 2 bits/octad = 16 bits/Block-64 = +0.25 bpp). */
+#ifndef SCAR_E8_MS_NUM_SHELLS
+#define SCAR_CS_PRESCALE_AMAX_F32             1.0e6f
+#define SCAR_E8_MS_NUM_SHELLS                 4u
+#define SCAR_E8_MS_SHELL0_F32                 0.50f
+#define SCAR_E8_MS_SHELL1_F32                 0.8125f
+#define SCAR_E8_MS_SHELL2_F32                 1.125f
+#define SCAR_E8_MS_SHELL3_F32                 1.625f
+#endif
 /* Single-source SCARNDv1 & SZR6 v2 constants shared by C11, C++20, CUDA & Metal MSL */
 #ifndef SCAR_ND_MAX_DIMS
 #define SCAR_ND_MAX_DIMS                      32u
@@ -777,51 +788,37 @@ SCAR_M2E_FN void scar_core_p3d_harmonic_embed64(
     scar_core_encode_tau4(tau_val, emb64 + (SCAR_M2E_U32)(SCAR_P3D_HARMONIC_BANDS * 4u));
 }
 
-/* Single-source O(8) Conway-Sloane Gosset E8 encoder (1.000 bpw + 0x00 Vacuum + H_8 Shell)
- * shared across C99, C++20, NVIDIA CUDA (FP64 SCAR_M2E_CS_REAL), and Apple Metal MSL (FP32 + 2^E).
- * Immune to +-FLT_MAX, NaN, +/-Inf, and subnormals via exact power-of-two scaling above 1e6f. */
-SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8(SCAR_M2E_THR_PTR(const float) x_raw) {
-    float xs[8];
-    float amax = 0.0f;
-    for (int k = 0; k < 8; ++k) {
-        float v = scar_core_sanitize_f32(x_raw[k]);
-        xs[k] = v;
-        float av = scar_core_abs_f32(v);
-        if (av > amax) amax = av;
-    }
-    SCAR_M2E_CS_REAL c4 = (SCAR_M2E_CS_REAL)4.0;
-    SCAR_M2E_CS_REAL c9 = (SCAR_M2E_CS_REAL)9.0;
-    if (amax > 1.0e6f) {
-        float s1 = 1.0f, s2 = 1.0f, inv1 = 1.0f, inv2 = 1.0f;
-        int e_sc = 0, is_z = 0;
-        scar_core_pow2_scales_from_amax_2e(amax, &s1, &s2, &inv1, &inv2, &e_sc, &is_z);
-        (void)inv1;
-        (void)inv2;
-        (void)e_sc;
-        if (is_z) return (SCAR_M2E_U8)0u;
-        for (int k = 0; k < 8; ++k) {
-            xs[k] = (xs[k] * s1) * s2;
-        }
-        /* Two-step multiply avoids Metal FP32 FTZ flushing s1*s2 = 2^-127 at amax == FLT_MAX */
-        c4 = ((SCAR_M2E_CS_REAL)4.0 * (SCAR_M2E_CS_REAL)s1) * (SCAR_M2E_CS_REAL)s2;
-        c9 = ((SCAR_M2E_CS_REAL)9.0 * (SCAR_M2E_CS_REAL)s1) * (SCAR_M2E_CS_REAL)s2;
-    }
+/* Single-source Gosset E8-MultiShell 0-ULP dyadic multiplier & 2-bit Block-64 pack/unpack helpers */
+SCAR_M2E_FN float scar_core_e8_ms_shell_mul_f32(SCAR_M2E_U32 shell_idx) {
+    SCAR_M2E_U32 s = shell_idx & (SCAR_M2E_U32)3u;
+    if (s == (SCAR_M2E_U32)0u) return SCAR_E8_MS_SHELL0_F32;
+    if (s == (SCAR_M2E_U32)1u) return SCAR_E8_MS_SHELL1_F32;
+    if (s == (SCAR_M2E_U32)2u) return SCAR_E8_MS_SHELL2_F32;
+    return SCAR_E8_MS_SHELL3_F32;
+}
 
-    SCAR_M2E_CS_REAL x[8];
-    SCAR_M2E_CS_REAL ax[8];
-    SCAR_M2E_CS_REAL sum_abs = (SCAR_M2E_CS_REAL)0.0;
-    for (int k = 0; k < 8; ++k) {
-        SCAR_M2E_CS_REAL v = (SCAR_M2E_CS_REAL)xs[k];
-        x[k] = v;
-        ax[k] = SCAR_M2E_CS_ABS(v);
-        sum_abs += ax[k];
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_e8_ms_pack_blk64(SCAR_M2E_THR_PTR(const SCAR_M2E_U8) shells8) {
+    SCAR_M2E_U32 packed = (SCAR_M2E_U32)0u;
+    for (SCAR_M2E_U32 g = (SCAR_M2E_U32)0u; g < (SCAR_M2E_U32)8u; ++g) {
+        packed |= ((SCAR_M2E_U32)(shells8[g] & (SCAR_M2E_U8)3u)) << (g << (SCAR_M2E_U32)1u);
     }
+    return packed;
+}
 
-    SCAR_M2E_CS_REAL best_score   = (SCAR_M2E_CS_REAL)0.0;
-    SCAR_M2E_CS_REAL best_half_n2 = (SCAR_M2E_CS_REAL)0.0;
-    SCAR_M2E_U8      best_code    = (SCAR_M2E_U8)0u;
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_e8_ms_unpack_octad(SCAR_M2E_U32 packed16, SCAR_M2E_U32 oct) {
+    return (packed16 >> ((oct & (SCAR_M2E_U32)7u) << (SCAR_M2E_U32)1u)) & (SCAR_M2E_U32)3u;
+}
 
-    /* 1. D8 roots (1..112): two +-2.0, ||u||^2 = 8 -> half_norm2 = 4.0 */
+/* Single-source O(8) directional Conway-Sloane maximizer over the 240 minimal E8 roots
+ * (112 D8 roots + 128 even-parity spinors, all ||u||^2 = 8 -> half_norm2 = 4.0).
+ * Shared 100% DRY by both 1-shell E8+H_8 and 5-shell E8-MultiShell encoders. */
+SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_best240_vec8(
+    SCAR_M2E_THR_PTR(const SCAR_M2E_CS_REAL) x,
+    SCAR_M2E_THR_PTR(const SCAR_M2E_CS_REAL) ax,
+    SCAR_M2E_CS_REAL sum_abs,
+    SCAR_M2E_THR_PTR(SCAR_M2E_CS_REAL) out_best_dot
+) {
+    /* 1. D8 roots (1..112): two +-2.0, ||u||^2 = 8 */
     int i1 = 0, i2 = 1;
     if (ax[1] > ax[0]) {
         i1 = 1;
@@ -835,18 +832,14 @@ SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8(SCAR_M2E_THR_PTR(con
             i2 = k;
         }
     }
-    SCAR_M2E_CS_REAL s_d8 = (SCAR_M2E_CS_REAL)2.0 * (ax[i1] + ax[i2]) - c4;
-    if (s_d8 > best_score) {
-        int ia = (i1 < i2) ? i1 : i2;
-        int ib = (i1 < i2) ? i2 : i1;
-        int pair_idx = (ia * (15 - ia)) / 2 + (ib - ia - 1);
-        int s_bits = ((x[ia] < (SCAR_M2E_CS_REAL)0.0) ? 2 : 0) | ((x[ib] < (SCAR_M2E_CS_REAL)0.0) ? 1 : 0);
-        best_score   = s_d8;
-        best_half_n2 = c4;
-        best_code    = (SCAR_M2E_U8)(1 + 4 * pair_idx + s_bits);
-    }
+    SCAR_M2E_CS_REAL dot_d8 = (SCAR_M2E_CS_REAL)2.0 * (ax[i1] + ax[i2]);
+    int ia = (i1 < i2) ? i1 : i2;
+    int ib = (i1 < i2) ? i2 : i1;
+    int pair_idx = (ia * (15 - ia)) / 2 + (ib - ia - 1);
+    int s_bits = ((x[ia] < (SCAR_M2E_CS_REAL)0.0) ? 2 : 0) | ((x[ib] < (SCAR_M2E_CS_REAL)0.0) ? 1 : 0);
+    SCAR_M2E_U8 code_d8 = (SCAR_M2E_U8)(1 + 4 * pair_idx + s_bits);
 
-    /* 2. Even-parity spinors (113..240): (+-1)^8, code = 113 + (even_mask >> 1), half_norm2 = 4.0 */
+    /* 2. Even-parity spinors (113..240): (+-1)^8, code = 113 + (even_mask >> 1) */
     int mask = 0;
     int pop = 0;
     int min_idx = 0;
@@ -861,12 +854,92 @@ SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8(SCAR_M2E_THR_PTR(con
             min_idx = b;
         }
     }
-    SCAR_M2E_CS_REAL s_sp = sum_abs - (pop ? ((SCAR_M2E_CS_REAL)2.0 * min_abs) : (SCAR_M2E_CS_REAL)0.0) - c4;
-    if (s_sp > best_score) {
+    SCAR_M2E_CS_REAL dot_sp = sum_abs - (pop ? ((SCAR_M2E_CS_REAL)2.0 * min_abs) : (SCAR_M2E_CS_REAL)0.0);
+    if (dot_sp > dot_d8) {
         int even_mask = pop ? (mask ^ (1 << min_idx)) : mask;
-        best_score   = s_sp;
+        *out_best_dot = dot_sp;
+        return (SCAR_M2E_U8)(113 + (even_mask >> 1));
+    }
+    *out_best_dot = dot_d8;
+    return code_d8;
+}
+
+/* Single-source sanitize + FTZ-immune 2^E prescaling preamble for Conway-Sloane E8 encoders.
+ * Returns 0 on exact vacuum/zero (caller returns 0x00), 1 on nonzero with x[8], ax[8], sum_abs, c4, c9 populated. */
+SCAR_M2E_FN int scar_core_conway_sloane_prepare_vec8(
+    SCAR_M2E_THR_PTR(const float) x_raw,
+    SCAR_M2E_THR_PTR(SCAR_M2E_CS_REAL) x,
+    SCAR_M2E_THR_PTR(SCAR_M2E_CS_REAL) ax,
+    SCAR_M2E_THR_PTR(SCAR_M2E_CS_REAL) out_sum_abs,
+    SCAR_M2E_THR_PTR(SCAR_M2E_CS_REAL) out_c4,
+    SCAR_M2E_THR_PTR(SCAR_M2E_CS_REAL) out_c9
+) {
+    float xs[8];
+    float amax = 0.0f;
+    for (int k = 0; k < 8; ++k) {
+        float v = scar_core_sanitize_f32(x_raw[k]);
+        xs[k] = v;
+        float av = scar_core_abs_f32(v);
+        if (av > amax) amax = av;
+    }
+    if (amax == 0.0f) return 0;
+
+    SCAR_M2E_CS_REAL c4 = (SCAR_M2E_CS_REAL)4.0;
+    SCAR_M2E_CS_REAL c9 = (SCAR_M2E_CS_REAL)9.0;
+    if (amax > SCAR_CS_PRESCALE_AMAX_F32) {
+        float s1 = 1.0f, s2 = 1.0f, inv1 = 1.0f, inv2 = 1.0f;
+        int e_sc = 0, is_z = 0;
+        scar_core_pow2_scales_from_amax_2e(amax, &s1, &s2, &inv1, &inv2, &e_sc, &is_z);
+        (void)inv1;
+        (void)inv2;
+        (void)e_sc;
+        if (is_z) return 0;
+        for (int k = 0; k < 8; ++k) {
+            xs[k] = (xs[k] * s1) * s2;
+        }
+        /* Two-step multiply avoids Metal FP32 FTZ flushing s1*s2 = 2^-127 at amax == FLT_MAX */
+        c4 = ((SCAR_M2E_CS_REAL)4.0 * (SCAR_M2E_CS_REAL)s1) * (SCAR_M2E_CS_REAL)s2;
+        c9 = ((SCAR_M2E_CS_REAL)9.0 * (SCAR_M2E_CS_REAL)s1) * (SCAR_M2E_CS_REAL)s2;
+    }
+
+    SCAR_M2E_CS_REAL sum_abs = (SCAR_M2E_CS_REAL)0.0;
+    for (int k = 0; k < 8; ++k) {
+        SCAR_M2E_CS_REAL v = (SCAR_M2E_CS_REAL)xs[k];
+        x[k] = v;
+        ax[k] = SCAR_M2E_CS_ABS(v);
+        sum_abs += ax[k];
+    }
+    *out_sum_abs = sum_abs;
+    *out_c4 = c4;
+    *out_c9 = c9;
+    return 1;
+}
+
+/* Single-source O(8) Conway-Sloane Gosset E8 encoder (1.000 bpp + 0x00 Vacuum + H_8 Shell)
+ * shared across C99, C++20, NVIDIA CUDA (FP64 SCAR_M2E_CS_REAL), and Apple Metal MSL (FP32 + 2^E).
+ * Immune to +-FLT_MAX, NaN, +/-Inf, and subnormals via exact power-of-two scaling above 1e6f. */
+SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8(SCAR_M2E_THR_PTR(const float) x_raw) {
+    SCAR_M2E_CS_REAL x[8];
+    SCAR_M2E_CS_REAL ax[8];
+    SCAR_M2E_CS_REAL sum_abs = (SCAR_M2E_CS_REAL)0.0;
+    SCAR_M2E_CS_REAL c4 = (SCAR_M2E_CS_REAL)4.0;
+    SCAR_M2E_CS_REAL c9 = (SCAR_M2E_CS_REAL)9.0;
+    if (!scar_core_conway_sloane_prepare_vec8(x_raw, x, ax, &sum_abs, &c4, &c9)) {
+        return (SCAR_M2E_U8)0u;
+    }
+
+    SCAR_M2E_CS_REAL best_score   = (SCAR_M2E_CS_REAL)0.0;
+    SCAR_M2E_CS_REAL best_half_n2 = (SCAR_M2E_CS_REAL)0.0;
+    SCAR_M2E_U8      best_code    = (SCAR_M2E_U8)0u;
+
+    /* 1 & 2. Minimal 240 E8 roots (D8 + even-parity spinors, ||u||^2 = 8 -> half_norm2 = 4.0) */
+    SCAR_M2E_CS_REAL dot240 = (SCAR_M2E_CS_REAL)0.0;
+    SCAR_M2E_U8 code240 = scar_core_conway_sloane_best240_vec8(x, ax, sum_abs, &dot240);
+    SCAR_M2E_CS_REAL s_240 = dot240 - c4;
+    if (s_240 > best_score) {
+        best_score   = s_240;
         best_half_n2 = c4;
-        best_code    = (SCAR_M2E_U8)(113 + (even_mask >> 1));
+        best_code    = code240;
     }
 
     /* 3. H_8 outer shell (241..255): +-1.5 Sylvester Hadamard rows, ||u||^2 = 18 -> half_norm2 = 9.0 */
@@ -895,6 +968,45 @@ SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8(SCAR_M2E_THR_PTR(con
             }
         }
     }
+    return best_code;
+}
+
+/* Single-source O(8) Gosset E8-MultiShell 0-ULP encoder (Paper 0 Theorem 2(3)):
+ * Covers 240/240 (100%) minimal E8 root cones across 5 concentric shells (vacuum 0x00 + 4 dyadic
+ * multipliers {0.50, 0.8125, 1.125, 1.625}), eliminating the 93.75% H_8 outer-shell dead-zone.
+ * Returns root code in [0..240] and writes 2-bit radial shell index [0..3] to *out_shell2 (0 on vacuum). */
+SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_ms(
+    SCAR_M2E_THR_PTR(const float) x_raw,
+    SCAR_M2E_THR_PTR(SCAR_M2E_U8) out_shell2
+) {
+    SCAR_M2E_CS_REAL x[8];
+    SCAR_M2E_CS_REAL ax[8];
+    SCAR_M2E_CS_REAL sum_abs = (SCAR_M2E_CS_REAL)0.0;
+    SCAR_M2E_CS_REAL c4 = (SCAR_M2E_CS_REAL)4.0;
+    SCAR_M2E_CS_REAL c9 = (SCAR_M2E_CS_REAL)9.0;
+    if (!scar_core_conway_sloane_prepare_vec8(x_raw, x, ax, &sum_abs, &c4, &c9)) {
+        *out_shell2 = (SCAR_M2E_U8)0u;
+        return (SCAR_M2E_U8)0u;
+    }
+    (void)c9;
+
+    SCAR_M2E_CS_REAL dot240 = (SCAR_M2E_CS_REAL)0.0;
+    SCAR_M2E_U8 code240 = scar_core_conway_sloane_best240_vec8(x, ax, sum_abs, &dot240);
+
+    SCAR_M2E_CS_REAL best_score = (SCAR_M2E_CS_REAL)0.0;
+    SCAR_M2E_U8      best_code  = (SCAR_M2E_U8)0u;
+    SCAR_M2E_U8      best_sh    = (SCAR_M2E_U8)0u;
+
+    for (SCAR_M2E_U32 sh = (SCAR_M2E_U32)0u; sh < (SCAR_M2E_U32)SCAR_E8_MS_NUM_SHELLS; ++sh) {
+        SCAR_M2E_CS_REAL mu = (SCAR_M2E_CS_REAL)scar_core_e8_ms_shell_mul_f32(sh);
+        SCAR_M2E_CS_REAL sc = mu * dot240 - c4 * (mu * mu);
+        if (sc > best_score) {
+            best_score = sc;
+            best_code  = code240;
+            best_sh    = (SCAR_M2E_U8)sh;
+        }
+    }
+    *out_shell2 = best_sh;
     return best_code;
 }
 

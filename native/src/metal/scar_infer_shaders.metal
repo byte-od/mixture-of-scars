@@ -6739,3 +6739,65 @@ kernel void scar_metal_nd_gram_kernel(
         }
     }
 }
+
+/* Paper 0 Theorem 2(3): Gosset E8-MultiShell 0-ULP Block-64 encode + decode kernel (1.25 bpp).
+ * Each 64-thread threadgroup processes one 64-element block (8 octades):
+ *   - encodes each octade via scar_core_conway_sloane_encode_vec8_ms (codes in [0..240], 2-bit shell in [0..3])
+ *   - packs the 8x2-bit shells into uint16_t via scar_core_e8_ms_pack_blk64
+ *   - unpacks & reconstructs mu_g * LUT_E8[code_g] (0-ULP dyadic multipliers) into out_rec64. */
+kernel void scar_metal_e8_ms_encode_decode_block64_kernel(
+    device const float*  in_blocks64  [[buffer(0)]],
+    device const float*  e8_lut256    [[buffer(1)]],
+    device uchar*        out_codes8   [[buffer(2)]],
+    device ushort*       out_shells16 [[buffer(3)]],
+    device float*        out_rec64    [[buffer(4)]],
+    constant uint&       num_blocks   [[buffer(5)]],
+    uint                 tg_idx       [[threadgroup_position_in_grid]],
+    uint                 tid          [[thread_index_in_threadgroup]]
+) {
+    if (tg_idx >= num_blocks) return;
+
+    threadgroup float s_x[64];
+    threadgroup uchar s_c[8];
+    threadgroup uchar s_sh[8];
+    threadgroup uint  s_packed;
+
+    ulong base64 = ulong(tg_idx) * 64UL;
+    if (tid < 64u) {
+        s_x[tid] = msl_sanitize_f32(in_blocks64[base64 + ulong(tid)]);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 8u) {
+        float v8[8];
+        uint o = tid << 3;
+        for (uint k = 0u; k < 8u; ++k) {
+            v8[k] = s_x[o + k];
+        }
+        uchar sh2 = 0u;
+        uchar code = scar_core_conway_sloane_encode_vec8_ms(v8, &sh2);
+        s_c[tid] = code;
+        s_sh[tid] = sh2;
+        out_codes8[ulong(tg_idx) * 8UL + ulong(tid)] = code;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid == 0u) {
+        uchar sh_local[8];
+        for (uint g = 0u; g < 8u; ++g) sh_local[g] = s_sh[g];
+        uint pk = scar_core_e8_ms_pack_blk64(sh_local);
+        s_packed = pk;
+        out_shells16[tg_idx] = ushort(pk);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < 64u) {
+        uint oct  = tid >> 3;
+        uint lane = tid & 7u;
+        uint code = uint(s_c[oct]);
+        uint sh2  = scar_core_e8_ms_unpack_octad(s_packed, oct);
+        out_rec64[base64 + ulong(tid)] = (code != 0u && code <= 240u)
+            ? (scar_core_e8_ms_shell_mul_f32(sh2) * e8_lut256[code * 8u + lane])
+            : 0.0f;
+    }
+}

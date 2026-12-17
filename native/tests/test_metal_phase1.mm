@@ -24,6 +24,7 @@
 
 #include "scar_test_common.h"
 #include "scar_model_layout.h"
+#include "../src/metal/scar_metal_loader.h"
 
 static void make_unique_tmp_path(char* buf, size_t cap, const char* tag, const char* ext) {
     static uint32_t s_seq = 0u;
@@ -3977,6 +3978,109 @@ int main(void) {
                 scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
                 unlink(sfield_path); unlink(uscar_path);
                 return 56;
+            }
+        }
+
+        /* Gate 21: Paper 0 Theorem 2(3) — Apple Metal GPU execution of E8-MultiShell 0-ULP kernel
+         * across all 240 minimal root cones + IEEE-754 extremes (+-FLT_MAX, NaN, +-Inf, subnormals) */
+        {
+            int gate21_rc = 0;
+            @autoreleasepool {
+                id<MTLLibrary> lib_ms = scar_metal_load_library_common(
+                    dev, (const void*)&scar_metal_engine_load_zero_copy, "Gate21",
+                    @[@"scar_metal_e8_ms_encode_decode_block64_kernel"]);
+                id<MTLComputePipelineState> pso_ms = (lib_ms != nil)
+                    ? scar_metal_make_pso_common(dev, lib_ms, "scar_metal_e8_ms_encode_decode_block64_kernel", "Gate21")
+                    : nil;
+                id<MTLCommandQueue> q_ms = [dev newCommandQueue];
+                if (pso_ms == nil || q_ms == nil) {
+                    fprintf(stderr, "FAIL: Gate 21 could not load scar_metal_e8_ms_encode_decode_block64_kernel!\n");
+                    gate21_rc = 57;
+                } else {
+                    /* 31 blocks = 248 octades: 240 minimal E8 root rays (at SHELL3) + 8 adversarial extreme octades */
+                    const uint32_t nblk_ms = 31u;
+                    float lut_ms[256][8];
+                    scar_build_canonical_e8_lut256(lut_ms);
+                    std::vector<float> h_in((size_t)nblk_ms * 64u, 0.0f);
+                    for (uint32_t r = 1u; r <= 240u; ++r) {
+                        for (uint32_t k = 0u; k < 8u; ++k) {
+                            h_in[(size_t)(r - 1u) * 8u + k] = SCAR_E8_MS_SHELL3_F32 * lut_ms[r][k];
+                        }
+                    }
+                    /* Block 30 (octades 240..247): vacuum, NaN, subnormal, +-FLT_MAX, +-Inf, shells 0..2 */
+                    size_t b30 = 30u * 64u;
+                    h_in[b30 + 8u + 0u]  = (float)NAN;
+                    h_in[b30 + 16u + 0u] = 1.4e-45f;
+                    h_in[b30 + 24u + 0u] = FLT_MAX; h_in[b30 + 24u + 1u] = -FLT_MAX;
+                    h_in[b30 + 32u + 0u] = INFINITY; h_in[b30 + 32u + 1u] = -INFINITY;
+                    for (uint32_t k = 0u; k < 8u; ++k) {
+                        h_in[b30 + 40u + k] = SCAR_E8_MS_SHELL0_F32 * lut_ms[120][k];
+                        h_in[b30 + 48u + k] = SCAR_E8_MS_SHELL1_F32 * lut_ms[17][k];
+                        h_in[b30 + 56u + k] = SCAR_E8_MS_SHELL2_F32 * lut_ms[200][k];
+                    }
+
+                    id<MTLBuffer> buf_in  = [dev newBufferWithBytes:h_in.data() length:h_in.size() * sizeof(float) options:MTLResourceStorageModeShared];
+                    id<MTLBuffer> buf_lut = [dev newBufferWithBytes:lut_ms length:sizeof(lut_ms) options:MTLResourceStorageModeShared];
+                    id<MTLBuffer> buf_cd  = [dev newBufferWithLength:(size_t)nblk_ms * 8u options:MTLResourceStorageModeShared];
+                    id<MTLBuffer> buf_sh  = [dev newBufferWithLength:(size_t)nblk_ms * sizeof(uint16_t) options:MTLResourceStorageModeShared];
+                    id<MTLBuffer> buf_rec = [dev newBufferWithLength:(size_t)nblk_ms * 64u * sizeof(float) options:MTLResourceStorageModeShared];
+                    id<MTLCommandBuffer> cmd_ms = [q_ms commandBuffer];
+                    id<MTLComputeCommandEncoder> enc_ms = (cmd_ms != nil) ? [cmd_ms computeCommandEncoder] : nil;
+
+                    if (buf_in == nil || buf_lut == nil || buf_cd == nil || buf_sh == nil || buf_rec == nil ||
+                        cmd_ms == nil || enc_ms == nil) {
+                        fprintf(stderr, "FAIL: Gate 21 Metal buffer or encoder allocation failed!\n");
+                        if (enc_ms != nil) [enc_ms endEncoding];
+                        gate21_rc = 57;
+                    } else {
+                        [enc_ms setComputePipelineState:pso_ms];
+                        [enc_ms setBuffer:buf_in  offset:0 atIndex:0];
+                        [enc_ms setBuffer:buf_lut offset:0 atIndex:1];
+                        [enc_ms setBuffer:buf_cd  offset:0 atIndex:2];
+                        [enc_ms setBuffer:buf_sh  offset:0 atIndex:3];
+                        [enc_ms setBuffer:buf_rec offset:0 atIndex:4];
+                        [enc_ms setBytes:&nblk_ms length:sizeof(nblk_ms) atIndex:5];
+                        [enc_ms dispatchThreadgroups:MTLSizeMake(nblk_ms, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        [enc_ms endEncoding];
+                        [cmd_ms commit];
+                        [cmd_ms waitUntilCompleted];
+                        if ([cmd_ms status] != MTLCommandBufferStatusCompleted) {
+                            fprintf(stderr, "FAIL: Gate 21 Metal command buffer did not complete (status=%ld)!\n",
+                                    (long)[cmd_ms status]);
+                            gate21_rc = 58;
+                        } else {
+                            const uint8_t*  g_cd  = (const uint8_t*)[buf_cd contents];
+                            const uint16_t* g_sh  = (const uint16_t*)[buf_sh contents];
+                            const float*    g_rec = (const float*)[buf_rec contents];
+                            int ms_mismatches = 0;
+                            int ms_outer_240  = 0;
+                            for (uint32_t oct = 0u; oct < nblk_ms * 8u; ++oct) {
+                                uint8_t c_sh = 0u;
+                                uint8_t c_cd = scar_conway_sloane_encode_vec8_ms_fast(&h_in[(size_t)oct * 8u], &c_sh);
+                                uint8_t m_cd = g_cd[oct];
+                                uint32_t m_sh = scar_core_e8_ms_unpack_octad((uint32_t)g_sh[oct >> 3], oct & 7u);
+                                if (c_cd != m_cd || (uint32_t)c_sh != m_sh) ++ms_mismatches;
+                                if (oct < 240u && m_cd == (uint8_t)(oct + 1u) && m_sh == 3u) ++ms_outer_240;
+                                float mu = (m_cd != 0u) ? scar_core_e8_ms_shell_mul_f32(m_sh) : 0.0f;
+                                for (uint32_t k = 0u; k < 8u; ++k) {
+                                    float exp_v = mu * lut_ms[m_cd][k];
+                                    if (g_rec[(size_t)oct * 8u + k] != exp_v) ++ms_mismatches;
+                                }
+                            }
+                            printf("[Gate 21] Paper 0 Metal E8-MultiShell 0-ULP GPU Kernel: outer_240=%d/240, mismatches=%d\n",
+                                   ms_outer_240, ms_mismatches);
+                            if (ms_outer_240 != 240 || ms_mismatches != 0) {
+                                fprintf(stderr, "FAIL: Gate 21 Metal E8-MultiShell GPU verification failed!\n");
+                                gate21_rc = 58;
+                            }
+                        }
+                    }
+                }
+            }
+            if (gate21_rc != 0) {
+                scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
+                unlink(sfield_path); unlink(uscar_path);
+                return gate21_rc;
             }
         }
 

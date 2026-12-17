@@ -8825,6 +8825,273 @@ static int test_gate19_dry_waves1to4_p0_regressions(void) {
     return 0;
 }
 
+static int test_gate20_paper0_noble8_and_e8_multishell(void) {
+    /* 1. Paper 0 Theorem 8 upgrade: Noble-8 QMC 8D Besicovitch independence (alpha_3 = sqrt(7)-2).
+     *    Verify (col 0, col 3) achieves 0/256 empty 16x16 bins at N=4096 (vs 224/256 before fix),
+     *    ALL 28 distinct 2D column pairs (0 <= i < j < 8) achieve 0/256 empty bins at N=16384,
+     *    and every coordinate remains strictly inside (-0.5f, +0.5f). */
+    {
+        const int N = 16384;
+        int empty_03_4k = 0;
+        int max_empty_any_pair_16k = 0;
+        for (int c0 = 0; c0 < 8; ++c0) {
+            for (int c1 = c0 + 1; c1 < 8; ++c1) {
+                int grid[16][16];
+                memset(grid, 0, sizeof(grid));
+                for (int n = 0; n < N; ++n) {
+                    float d0 = scar_noble8_kronecker_dither((uint64_t)n, 0, c0);
+                    float d1 = scar_noble8_kronecker_dither((uint64_t)n, 0, c1);
+                    CHECK_TRUE(d0 > -0.5f && d0 < 0.5f && d1 > -0.5f && d1 < 0.5f,
+                               "Gate 20a Noble-8 dither out of strict (-0.5, +0.5) range");
+                    int ix = (int)(((double)d0 + 0.5) * 16.0);
+                    int iy = (int)(((double)d1 + 0.5) * 16.0);
+                    if (ix < 0) ix = 0;
+                    if (ix > 15) ix = 15;
+                    if (iy < 0) iy = 0;
+                    if (iy > 15) iy = 15;
+                    grid[ix][iy]++;
+                    if (c0 == 0 && c1 == 3 && n == 4095) {
+                        for (int i = 0; i < 16; ++i)
+                            for (int j = 0; j < 16; ++j)
+                                if (grid[i][j] == 0) ++empty_03_4k;
+                    }
+                }
+                int empty = 0;
+                for (int i = 0; i < 16; ++i) {
+                    for (int j = 0; j < 16; ++j) {
+                        if (grid[i][j] == 0) ++empty;
+                    }
+                }
+                if (empty > max_empty_any_pair_16k) max_empty_any_pair_16k = empty;
+            }
+        }
+        CHECK_TRUE(empty_03_4k == 0 && max_empty_any_pair_16k == 0,
+                   "Gate 20a Noble-8 Besicovitch 28-pair 2D equidistribution had empty 16x16 bins!");
+    }
+
+    /* 2. Paper 0 Theorem 2(3) upgrade: Gosset E8-MultiShell 0-ULP (1.25 bpp) */
+    {
+        float lut[256][8];
+        scar_build_canonical_e8_lut256(lut);
+
+        /* 2a. Exact 0-ULP FP16/FP32 dyadic multipliers & pack/unpack round-trip */
+        const float exp_muls[SCAR_E8_MS_NUM_SHELLS] = {
+            SCAR_E8_MS_SHELL0_F32, SCAR_E8_MS_SHELL1_F32,
+            SCAR_E8_MS_SHELL2_F32, SCAR_E8_MS_SHELL3_F32
+        };
+        for (uint32_t s = 0u; s < SCAR_E8_MS_NUM_SHELLS; ++s) {
+            float m = scar_core_e8_ms_shell_mul_f32(s);
+            uint16_t h16 = scar_f32_to_f16_bits(m);
+            float back = scar_f16_bits_to_f32(h16);
+            CHECK_TRUE(m == exp_muls[s] && back == m,
+                       "Gate 20b E8-MultiShell multiplier is not 0-ULP exact in FP16/FP32!");
+        }
+        uint8_t sh_in[8] = {0u, 1u, 2u, 3u, 3u, 2u, 1u, 0u};
+        uint32_t pk = scar_core_e8_ms_pack_blk64(sh_in);
+        for (uint32_t g = 0u; g < 8u; ++g) {
+            CHECK_TRUE(scar_core_e8_ms_unpack_octad(pk, g) == (uint32_t)sh_in[g],
+                       "Gate 20b E8-MultiShell 2-bit pack/unpack mismatch!");
+        }
+
+        /* 2b. 240/240 (100%) minimal E8 root cones reach outer shell sh==3 (0 dead rays!) */
+        int reached_outer = 0;
+        for (int r = 1; r <= 240; ++r) {
+            float x[8];
+            for (int k = 0; k < 8; ++k) x[k] = SCAR_E8_MS_SHELL3_F32 * lut[r][k];
+            uint8_t sh2 = 0u;
+            uint8_t c = scar_conway_sloane_encode_vec8_ms_fast(x, &sh2);
+            CHECK_TRUE(c >= 1u && c <= 240u, "Gate 20b E8-MultiShell emitted invalid/H8 root code!");
+            if (c == (uint8_t)r && sh2 == 3u) ++reached_outer;
+        }
+        CHECK_TRUE(reached_outer == 240,
+                   "Gate 20b E8-MultiShell failed to cover 240/240 minimal root cones on outer shell!");
+
+        /* 2c. Exact brute-force 961-codeword optimality across 2,000 vectors spanning 57 decades */
+        const double sc_list[5] = {1e-20, 0.35, 1.4, 1e12, 1e37};
+        uint64_t rng = 0xE80055AA12345678ULL;
+        for (int si = 0; si < 5; ++si) {
+            for (int t = 0; t < 400; ++t) {
+                float x[8];
+                double xd[8];
+                for (int k = 0; k < 8; ++k) {
+                    rng += 0x9E3779B97F4A7C15ULL;
+                    double u = ((double)(scar_splitmix64(rng) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+                    x[k] = (float)((2.0 * u - 1.0) * 2.5 * sc_list[si]);
+                    xd[k] = (double)x[k];
+                }
+                uint8_t sh_fast = 0u;
+                uint8_t c_fast = scar_conway_sloane_encode_vec8_ms_fast(x, &sh_fast);
+                CHECK_TRUE(c_fast <= 240u && sh_fast <= 3u, "Gate 20c out-of-range E8-MS code/shell");
+
+                double best_ref_sc = 0.0;
+                for (int r = 1; r <= 240; ++r) {
+                    double dot = 0.0;
+                    for (int k = 0; k < 8; ++k) dot += xd[k] * (double)lut[r][k];
+                    for (uint32_t s = 0u; s < SCAR_E8_MS_NUM_SHELLS; ++s) {
+                        double mu = (double)exp_muls[s];
+                        double sc = mu * dot - 4.0 * mu * mu;
+                        if (sc > best_ref_sc) best_ref_sc = sc;
+                    }
+                }
+                double fast_sc = 0.0;
+                if (c_fast != 0u) {
+                    double mu = (double)scar_core_e8_ms_shell_mul_f32(sh_fast);
+                    double dot = 0.0;
+                    for (int k = 0; k < 8; ++k) dot += xd[k] * (double)lut[c_fast][k];
+                    fast_sc = mu * dot - 4.0 * mu * mu;
+                }
+                CHECK_TRUE((best_ref_sc - fast_sc) <= 1e-6 * fmax(1.0, fabs(best_ref_sc)),
+                           "Gate 20c E8-MultiShell suboptimal vs brute-force 961-codeword optimum!");
+            }
+        }
+
+        /* 2d. IEEE-754 adversarial extremes & NULL safety */
+        {
+            uint8_t sh = 3u;
+            CHECK_TRUE(scar_conway_sloane_encode_vec8_ms_fast(NULL, &sh) == 0u && sh == 0u,
+                       "Gate 20d NULL input guard failed");
+            float x_nan[8]  = {(float)NAN, (float)NAN, 0.0f, -0.0f, (float)NAN, 0.0f, 0.0f, 0.0f};
+            float x_sub[8]  = {1.4e-45f, -1.4e-45f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            float x_fmax[8] = {FLT_MAX, -FLT_MAX, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            float x_inf[8]  = {INFINITY, -INFINITY, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            uint8_t cn = scar_conway_sloane_encode_vec8_ms_fast(x_nan, &sh);
+            CHECK_TRUE(cn == 0u && sh == 0u, "Gate 20d NaN/zero must map to vacuum (0,0)");
+            uint8_t cs = scar_conway_sloane_encode_vec8_ms_fast(x_sub, &sh);
+            CHECK_TRUE(cs == 0u && sh == 0u, "Gate 20d tiny subnormal must map to vacuum (0,0)");
+            uint8_t cf = scar_conway_sloane_encode_vec8_ms_fast(x_fmax, &sh);
+            CHECK_TRUE(cf == 2u && sh == 3u, "Gate 20d +-FLT_MAX must map cleanly to D8 root + outer shell 3");
+            uint8_t ci = scar_conway_sloane_encode_vec8_ms_fast(x_inf, &sh);
+            CHECK_TRUE(ci == 2u && sh == 3u, "Gate 20d +-Inf must sanitize cleanly to D8 root + outer shell 3");
+            /* Prescale threshold boundary SCAR_CS_PRESCALE_AMAX_F32 +- 1 */
+            float x_th_lo[8] = {SCAR_CS_PRESCALE_AMAX_F32 - 1.0f, -(SCAR_CS_PRESCALE_AMAX_F32 - 1.0f), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            float x_th_hi[8] = {SCAR_CS_PRESCALE_AMAX_F32 + 1.0f, -(SCAR_CS_PRESCALE_AMAX_F32 + 1.0f), 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+            uint8_t sh_lo = 0u, sh_hi = 0u;
+            CHECK_TRUE(scar_conway_sloane_encode_vec8_ms_fast(x_th_lo, &sh_lo) == 2u && sh_lo == 3u &&
+                       scar_conway_sloane_encode_vec8_ms_fast(x_th_hi, &sh_hi) == 2u && sh_hi == 3u,
+                       "Gate 20d SCAR_CS_PRESCALE_AMAX_F32 boundary mismatch");
+        }
+
+        /* 2e. Block-64 quantizer + bounded SIMD gather bit-exactness & SQNR lift over 1-shell E8+H_8 */
+        {
+            const int NBLK = 256;
+            uint8_t  codes_ms[256 * 8];
+            uint16_t shells_ms[256];
+            float    scales_ms[256];
+            uint64_t zmasks[256];
+            float    rec_ms_all[256 * 64];
+            double   sig_e = 0.0, err_1s = 0.0, err_ms = 0.0;
+            double   sig_sp = 0.0, err_1s_sp = 0.0, err_ms_sp = 0.0;
+            uint64_t brng = 0xCAFEBABE12340001ULL;
+            for (int b = 0; b < NBLK; ++b) {
+                float x64[64];
+                for (int i = 0; i < 64; ++i) {
+                    brng += 0x9E3779B97F4A7C15ULL;
+                    double u = ((double)(scar_splitmix64(brng) >> 11) + 0.5) * (1.0 / 9007199254740992.0);
+                    double sgn = (scar_splitmix64(brng ^ 0x55AAULL) & 1ULL) ? 1.0 : -1.0;
+                    double mult = (i < 8) ? 3.0 : 1.0; /* Intra-block 3x burst + heavy tail */
+                    x64[i] = (float)(sgn * (-log(u)) * mult);
+                }
+                if (b == NBLK - 2) {
+                    for (int i = 0; i < 64; ++i) x64[i] = (i & 1) ? (0.5f * FLT_MAX) : (-0.5f * FLT_MAX);
+                } else if (b == NBLK - 1) {
+                    for (int i = 0; i < 64; ++i) x64[i] = (i & 1) ? 1.0e-42f : -1.0e-42f;
+                }
+                uint8_t c1[8];
+                float sc1 = 0.0f, rec1[64];
+                scar_quantize_block64_custom_soa_f32(x64, 1, 1, 1, 0, NULL, NULL, c1, &sc1, rec1);
+                scar_quantize_block64_e8_ms_f32(x64, 1, 0, NULL,
+                                                codes_ms + b * 8, &shells_ms[b], &scales_ms[b],
+                                                rec_ms_all + b * 64);
+                zmasks[b] = (b == 3) ? 0x00000000000000FFULL : 0ULL;
+                if (b < NBLK - 2) {
+                    for (int i = 0; i < 64; ++i) {
+                        double dx1 = (double)x64[i] - (double)rec1[i];
+                        double dxm = (double)x64[i] - (double)rec_ms_all[b * 64 + i];
+                        sig_e  += (double)x64[i] * (double)x64[i];
+                        err_1s += dx1 * dx1;
+                        err_ms += dxm * dxm;
+                    }
+                    /* Also evaluate structured spectral-burst block (pre-rotated so FWHT concentrates in octade 0) */
+                    float xsp[64], rec1_sp[64], recm_sp[64];
+                    uint8_t cm_sp[8];
+                    uint16_t sh_sp = 0u;
+                    float scm_sp = 0.0f;
+                    memcpy(xsp, x64, sizeof(xsp));
+                    scar_fwht64_inplace(xsp);
+                    for (int i = 0; i < 64; ++i) xsp[i] *= 0.125f;
+                    scar_quantize_block64_custom_soa_f32(xsp, 1, 1, 1, 0, NULL, NULL, c1, &sc1, rec1_sp);
+                    scar_quantize_block64_e8_ms_f32(xsp, 1, 0, NULL, cm_sp, &sh_sp, &scm_sp, recm_sp);
+                    for (int i = 0; i < 64; ++i) {
+                        double dx1 = (double)xsp[i] - (double)rec1_sp[i];
+                        double dxm = (double)xsp[i] - (double)recm_sp[i];
+                        sig_sp    += (double)xsp[i] * (double)xsp[i];
+                        err_1s_sp += dx1 * dx1;
+                        err_ms_sp += dxm * dxm;
+                    }
+                } else {
+                    for (int i = 0; i < 64; ++i) {
+                        CHECK_TRUE(scar_isfinite_f32(rec_ms_all[b * 64 + i]),
+                                   "Gate 20e extreme block E8-MS produced non-finite output!");
+                    }
+                }
+            }
+            double sqnr_1s = 10.0 * log10(sig_e / fmax(err_1s, 1e-30));
+            double sqnr_ms = 10.0 * log10(sig_e / fmax(err_ms, 1e-30));
+            double sqnr_1s_sp = 10.0 * log10(sig_sp / fmax(err_1s_sp, 1e-30));
+            double sqnr_ms_sp = 10.0 * log10(sig_sp / fmax(err_ms_sp, 1e-30));
+            CHECK_TRUE(sqnr_ms > sqnr_1s + 0.25 && sqnr_ms_sp > sqnr_1s_sp + 1.25,
+                       "Gate 20e E8-MultiShell failed to beat 1-shell E8+H_8 SQNR on flattened (+0.25dB) & spectral (+1.25dB)!");
+
+            /* Bounded SIMD gather BIT-EXACT parity (normal + subnormal 1e-42f) + zero-mask + OOB + forged H_8 */
+            int64_t q_idx[5] = {0, 3, NBLK - 2, NBLK - 1, -1};
+            float g_out[5 * 64];
+            scar_e8_ms_blocks_gather_bounded_f32(codes_ms, shells_ms, scales_ms, zmasks,
+                                                 (size_t)NBLK, q_idx, 5u, g_out);
+            CHECK_TRUE(memcmp(&g_out[0 * 64], &rec_ms_all[0 * 64], 64u * sizeof(float)) == 0,
+                       "Gate 20e gather not bit-exact with quantizer on normal block 0!");
+            CHECK_TRUE(memcmp(&g_out[2 * 64], &rec_ms_all[(NBLK - 2) * 64], 64u * sizeof(float)) == 0,
+                       "Gate 20e gather not bit-exact with quantizer on 0.5*FLT_MAX block!");
+            CHECK_TRUE(memcmp(&g_out[3 * 64], &rec_ms_all[(NBLK - 1) * 64], 64u * sizeof(float)) == 0,
+                       "Gate 20e gather not bit-exact with quantizer on 1e-42f subnormal block!");
+            for (int i = 0; i < 64; ++i) {
+                if (i < 8) {
+                    CHECK_TRUE(g_out[1 * 64 + i] == 0.0f, "Gate 20e zero_mask failed on block 3");
+                }
+                CHECK_TRUE(g_out[4 * 64 + i] == 0.0f, "Gate 20e OOB index failed to zero-fill");
+            }
+            /* Direct adversarial subnormal-erasure check (sc=2^-149, mu=0.50f, D8 root u[d]=2.0 -> (2*0.5)*2^-149 != 0)
+             * and forged H_8 code (>240) fail-closed vacuum mapping */
+            {
+                uint8_t  adv_c[16];
+                memset(adv_c, 0, sizeof(adv_c));
+                adv_c[0] = 1u;   /* block 0 octade 0: D8 root (+2,+2,0..0) */
+                adv_c[8] = 241u; /* block 1 octade 0: forged H_8 code -> must map to vacuum 0.0f */
+                uint16_t adv_sh[2] = {0u, 0xFFFFu}; /* shell 0 (mu=0.50f) on block 0 */
+                float    adv_sc[2] = {scar_bits_to_f32(0x00000001u), 1.0f};
+                int64_t  adv_q[2]  = {0, 1};
+                float    adv_out[2 * 64];
+                scar_e8_ms_blocks_gather_bounded_f32(adv_c, adv_sh, adv_sc, NULL, 2u, adv_q, 2u, adv_out);
+                /* After (2*0.5)*2^-149 = 2^-149 on two lanes + FWHT-64 (*1/8 -> rounds/preserves nonzero) verify exact
+                 * bit match against manual (u*mu)*sc followed by scar_fwht64_inplace(v)*0.125f */
+                float exp_sub[64];
+                memset(exp_sub, 0, sizeof(exp_sub));
+                for (int d = 0; d < 8; ++d) exp_sub[d] = (lut[1][d] * SCAR_E8_MS_SHELL0_F32) * adv_sc[0];
+                scar_fwht64_inplace(exp_sub);
+                for (int i = 0; i < 64; ++i) exp_sub[i] *= SCAR_FWHT64_NORM_SCALE;
+                CHECK_TRUE(memcmp(&adv_out[0], exp_sub, sizeof(exp_sub)) == 0,
+                           "Gate 20e gather diverged from (u*mu)*sc at min subnormal 2^-149!");
+                for (int i = 0; i < 64; ++i) {
+                    CHECK_TRUE(adv_out[64 + i] == 0.0f,
+                               "Gate 20e forged H_8 code (>240) was not mapped fail-closed to vacuum!");
+                }
+            }
+            printf("[PASS] Gate 20: Paper 0 Upgrades (Noble-8 Besicovitch 28/28 2D pairs 0/256 empty + E8-MultiShell 0-ULP 240/240 cones, SQNR flat %.2f/%.2f dB, spec %.2f/%.2f dB, gather & extremes)\n",
+                   sqnr_ms, sqnr_1s, sqnr_ms_sp, sqnr_1s_sp);
+        }
+    }
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -8846,6 +9113,7 @@ int main(void) {
     if (test_gate17_v7_tri_role_audit_regressions() != 0) return 1;
     if (test_gate18_v701_r2_tri_role_regressions() != 0) return 1;
     if (test_gate19_dry_waves1to4_p0_regressions() != 0) return 1;
-    printf("=== ALL 19 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate20_paper0_noble8_and_e8_multishell() != 0) return 1;
+    printf("=== ALL 20 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

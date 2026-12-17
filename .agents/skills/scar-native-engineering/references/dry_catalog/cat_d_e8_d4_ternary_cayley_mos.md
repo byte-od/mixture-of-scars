@@ -1,6 +1,6 @@
 # Categoria D — `Gosset E8`, `D4 VQ4`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D`** · **`195` Estado 1 + `40` Estado 2 = `235` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D`** · **`210` Estado 1 + `41` Estado 2 = `251` símbolos (`0` Estado 3)**
 
 ## Categoria D — `Gosset E8`, `D4 VQ4`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
@@ -36,6 +36,18 @@
 | `SCAR_SCI2D_SUBFLAG_ROW_SPIKE_CSR` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x0020u` de patches CSR por linha em `SC2DSCAR v2` |
 | `SCAR_SCI2D_SUBFLAG_ADAPTIVE_D4` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x0040u` de codec adaptativo `D4 VQ4` em `SC2DSCAR v2` |
 | `SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x0100u` de máscara POPCNT lossless de `NaN`/`sNaN` em `SC2DSCAR v2` |
+| `SCAR_CS_PRESCALE_AMAX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limiar `1.0e6f` de pré-escala `2^E` nos codificadores Conway–Sloane `E8` e `E8-MultiShell` |
+| `SCAR_E8_MS_NUM_SHELLS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Número canônico `4u` de cascas radiais não-nulas diádicas 0-ULP de `Gosset E8-MultiShell` |
+| `SCAR_E8_MS_SHELL0_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Casca radial 0-ULP `0.50f` (`1/2`) de `Gosset E8-MultiShell` |
+| `SCAR_E8_MS_SHELL1_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Casca radial 0-ULP `0.8125f` (`13/16`) de `Gosset E8-MultiShell` |
+| `SCAR_E8_MS_SHELL2_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Casca radial 0-ULP `1.125f` (`9/8`) de `Gosset E8-MultiShell` |
+| `SCAR_E8_MS_SHELL3_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Casca radial 0-ULP `1.625f` (`13/8`) de `Gosset E8-MultiShell` |
+| `scar_core_e8_ms_shell_mul_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Lookup 0-ULP do multiplicador radial diádico 2-bit de `Gosset E8-MultiShell` (`C99/CUDA/MSL`) |
+| `scar_core_e8_ms_pack_blk64` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Empacotador 8×2-bit (`uint16_t`) das cascas `E8-MultiShell` por Block-64 (`C99/CUDA/MSL`) |
+| `scar_core_e8_ms_unpack_octad` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Desempacotador 2-bit por octade `[0..7]` das cascas `E8-MultiShell` (`C99/CUDA/MSL`) |
+| `scar_core_conway_sloane_prepare_vec8` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Preâmbulo único sanitize + pré-escala `2^E` FTZ-immune dos codificadores `E8` e `E8-MultiShell` |
+| `scar_core_conway_sloane_best240_vec8` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Maximizador direcional $\mathcal{O}(8)$ sobre as 240 raízes mínimas `E8` compartilhado por 1-casca e `E8-MultiShell` |
+| `scar_core_conway_sloane_encode_vec8_ms` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Codificador $\mathcal{O}(8)$ `Gosset E8-MultiShell` 0-ULP (240/240 cones, 5 cascas, `C99/CUDA/MSL`) |
 | `SCAR_QUANT_SCALE_MIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `1e-35f` de escala válida no quantizador Block-64 (`C99/CUDA/MSL`) |
 | `SCAR_QUANT_PRESCALE_LO_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limiar inferior `1e-28f` de pré-escala `2^E` no quantizador Block-64 |
 | `SCAR_QUANT_PRESCALE_HI_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limiar superior `1e28f` de pré-escala `2^E` no quantizador Block-64 |
@@ -147,6 +159,9 @@
 | `scar_encode_d4_vec4_soa` | `native/include/scar_codec_internal.h` | C11 / C++20 | Busca `D4 VQ4` SIMD 8-wide NEON/AVX2 com tie-break exato e guarda FP64 |
 | `scar_quantize_block64_custom_soa_f32` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Quantizador Block-64 rápido sobre `ScarD4LutSoA` pré-empacotada |
 | `scar_conway_sloane_encode_vec8_fast` | `native/include/scar_codec_internal.h` | C11 / C++20 | Decodificador rápido Conway–Sloane para `Gosset E8` |
+| `scar_conway_sloane_encode_vec8_ms_fast` | `native/include/scar_codec_internal.h` | C11 / C++20 | Decodificador rápido `Gosset E8-MultiShell` 0-ULP (240/240 cones + 2-bit radial) |
+| `scar_quantize_block64_e8_ms_f32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Quantizador Block-64 `Gosset E8-MultiShell` 0-ULP (`1.25 bpp`) com torneio variacional e refit dual-LS |
+| `scar_e8_ms_blocks_gather_bounded_f32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Gather SIMD limitado Block-64 `Gosset E8-MultiShell` com `zero_masks` e guarda `±FLT_MAX` |
 | `scar_get_canonical_signs64` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Tabela única read-only de 64 sinais Rademacher-0 para `FWHT-64` |
 | `scar_sci_get_default_d4_lut` | `native/include/scar_codec_internal.h` | C11 / ObjC++ / CUDA | Acessor canônico da LUT `D4 VQ4` 256×4 para codecs científicos GPU/CPU |
 | `scar_sci_get_default_d4_soa` | `native/include/scar_codec_internal.h` | C11 / ObjC++ / CUDA | Acessor canônico da LUT `D4 VQ4` transposta `ScarD4LutSoA` 32B-alinhada |
@@ -242,7 +257,8 @@
 | `scar_extract_2d_deflated_scratch_add_bytes` | `native/src/c99/scar_operator_core.c` | `native/include/scar_operator_core.h` (orçamento adicional de arena para deflação 2D, `2×` local em `scar_operator_core.c`) |
 | `scar_layer_rademacher_sign` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (oráculo exclusivo de teste `test_titan_cuda.cu`, `0` chamadores de produção) |
 | `scar_blocks_gather_bounded_common_f32` | `native/src/c99/scar_codec_simd.c` | `native/include/scar_codec_internal.h` (se outro gather SIMD E8/D4 surgir) |
-| `scar_quant_eval_cand_64` | `native/src/c99/scar_codec_simd.c` | `native/include/scar_codec_internal.h` (avaliador de candidato Block-64 `E8`/`D4` sobre `ScarD4LutSoA`, `4×` local em `scar_codec_simd.c`) |
+| `scar_quant_eval_cand_64` | `native/src/c99/scar_codec_simd.c` | `native/include/scar_codec_internal.h` (avaliador de candidato Block-64 `E8`/`E8-MS`/`D4` sobre `ScarD4LutSoA`, `4×` local em `scar_codec_simd.c`) |
+| `scar_quantize_block64_custom_soa_impl` | `native/src/c99/scar_codec_simd.c` | `native/include/scar_codec_internal.h` (núcleo único Block-64 compartilhado por `scar_quantize_block64_custom_soa_f32` e `scar_quantize_block64_e8_ms_f32`, `2×` local em `scar_codec_simd.c`) |
 | `scar_lean_project_v1_nullspace_block64` | `native/src/c99/scar_lean_cpu.c` | `native/include/scar_operator_core.h` (se outro treinador C99 projetar gradientes no subespaço nulo `V1` Block-64) |
 | `scar_lean_update_c1_ternary_elem_i8` | `native/src/c99/scar_lean_cpu.c` | `native/include/scar_operator_core.h` (se outro treinador C99 atualizar cicatrizes ternárias $C^1$ com momento INT8) |
 | `scar_lean_quant_sym_i8_row` | `native/src/c99/scar_lean_cpu.c` | `native/include/scar_operator_core.h` (quantizador simétrico INT8 `[-127, +127]` de momento em `scar_lean_cpu.c`, `4×` local) |
