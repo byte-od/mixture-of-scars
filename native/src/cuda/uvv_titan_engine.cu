@@ -8095,19 +8095,20 @@ __global__ void scar_sinkhorn_materialize_plan_kernel(
     }
 }
 
-/* Deterministic Zero-Sync GPU greedy maximum-weight bijective permutation extractor on [E, E] (E <= 64).
+/* Deterministic Zero-Sync GPU greedy maximum-weight bijective permutation extractor on [E, E] (E <= SCAR_MAX_MOS_EXPERTS).
+ * Uses caller-supplied arena scratch d_used_r[E], d_used_c[E] (0 B static SMEM, safe under ptxas 48 KiB limit).
  * Outputs d_perm[dst_e] = src_e guaranteed to be a bijection in S_E even on degenerate/NaN plans. */
 __global__ void scar_sinkhorn_extract_bijective_perm_kernel(
     const float* __restrict__ d_plan,
     uint32_t* __restrict__ d_perm,
+    uint8_t* __restrict__ d_used_r,
+    uint8_t* __restrict__ d_used_c,
     uint32_t E
 ) {
     if (threadIdx.x != 0u || blockIdx.x != 0u || E == 0u || E > SCAR_MAX_MOS_EXPERTS) return;
-    __shared__ uint8_t used_r[SCAR_MAX_MOS_EXPERTS];
-    __shared__ uint8_t used_c[SCAR_MAX_MOS_EXPERTS];
     for (uint32_t i = 0u; i < E; ++i) {
-        used_r[i] = 0u;
-        used_c[i] = 0u;
+        d_used_r[i] = 0u;
+        d_used_c[i] = 0u;
         d_perm[i] = i;
     }
     for (uint32_t step = 0u; step < E; ++step) {
@@ -8115,9 +8116,9 @@ __global__ void scar_sinkhorn_extract_bijective_perm_kernel(
         uint32_t best_c = E;
         float best_w = -FLT_MAX;
         for (uint32_t r = 0u; r < E; ++r) {
-            if (used_r[r]) continue;
+            if (d_used_r[r]) continue;
             for (uint32_t c = 0u; c < E; ++c) {
-                if (used_c[c]) continue;
+                if (d_used_c[c]) continue;
                 float w = scar_dev_sanitize(d_plan[(size_t)r * E + c]);
                 if (best_r == E || w > best_w) {
                     best_w = w;
@@ -8127,8 +8128,8 @@ __global__ void scar_sinkhorn_extract_bijective_perm_kernel(
             }
         }
         if (best_r < E && best_c < E) {
-            used_r[best_r] = 1u;
-            used_c[best_c] = 1u;
+            d_used_r[best_r] = 1u;
+            d_used_c[best_c] = 1u;
             d_perm[best_r] = best_c;
         }
     }
@@ -8201,24 +8202,28 @@ static int scar_sinkhorn_rebasin_family(
     if (ea_bytes > stage_bytes) stage_bytes = ea_bytes;
     if (kg_bytes > stage_bytes) stage_bytes = kg_bytes;
 
-    size_t o_sim   = ab.push_bytes(ee_bytes);
-    size_t o_plan  = ab.push_bytes(ee_bytes);
-    size_t o_u     = ab.push_bytes(ab.mul_sz((size_t)E, sizeof(double)));
-    size_t o_v     = ab.push_bytes(ab.mul_sz((size_t)E, sizeof(double)));
-    size_t o_perm  = ab.push_bytes(ab.mul_sz((size_t)E, sizeof(uint32_t)));
-    size_t o_stage = ab.push_bytes(stage_bytes);
+    size_t o_sim    = ab.push_bytes(ee_bytes);
+    size_t o_plan   = ab.push_bytes(ee_bytes);
+    size_t o_u      = ab.push_bytes(ab.mul_sz((size_t)E, sizeof(double)));
+    size_t o_v      = ab.push_bytes(ab.mul_sz((size_t)E, sizeof(double)));
+    size_t o_perm   = ab.push_bytes(ab.mul_sz((size_t)E, sizeof(uint32_t)));
+    size_t o_used_r = ab.push_bytes((size_t)E);
+    size_t o_used_c = ab.push_bytes((size_t)E);
+    size_t o_stage  = ab.push_bytes(stage_bytes);
     if (ab.ovf) return -1;
 
     int rc = scar_ensure_seq_arena(eng, ab.off);
     if (rc != 0) return rc;
     uint8_t* p = (uint8_t*)eng->d_seq_arena;
 
-    float*    d_sim   = (float*)(void*)(p + o_sim);
-    float*    d_plan  = (float*)(void*)(p + o_plan);
-    double*   d_u     = (double*)(void*)(p + o_u);
-    double*   d_v     = (double*)(void*)(p + o_v);
-    uint32_t* d_perm  = (uint32_t*)(void*)(p + o_perm);
-    uint8_t*  d_stage = p + o_stage;
+    float*    d_sim    = (float*)(void*)(p + o_sim);
+    float*    d_plan   = (float*)(void*)(p + o_plan);
+    double*   d_u      = (double*)(void*)(p + o_u);
+    double*   d_v      = (double*)(void*)(p + o_v);
+    uint32_t* d_perm   = (uint32_t*)(void*)(p + o_perm);
+    uint8_t*  d_used_r = p + o_used_r;
+    uint8_t*  d_used_c = p + o_used_c;
+    uint8_t*  d_stage  = p + o_stage;
 
     double inv_tau = 1.0 / (double)fmaxf(tau_sinkhorn, 1e-4f);
     dim3 blk_aff(16u, 16u, 1u);
@@ -8239,7 +8244,7 @@ static int scar_sinkhorn_rebasin_family(
             scar_sinkhorn_update_dual_kernel<true><<<E, 128u, 0, eng->stream>>>(d_sim, d_u, d_v, E, inv_tau);
         }
         scar_sinkhorn_materialize_plan_kernel<<<E, 128u, 0, eng->stream>>>(d_sim, d_u, d_v, d_plan, E, inv_tau);
-        scar_sinkhorn_extract_bijective_perm_kernel<<<1u, 1u, 0, eng->stream>>>(d_plan, d_perm, E);
+        scar_sinkhorn_extract_bijective_perm_kernel<<<1u, 1u, 0, eng->stream>>>(d_plan, d_perm, d_used_r, d_used_c, E);
 
         /* Jointly permute all 6 coupled expert buffers in bm (0.0-ULP functional isometry) */
         if (bm->poles.d_poles) {
