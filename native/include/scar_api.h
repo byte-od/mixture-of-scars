@@ -47,9 +47,9 @@ typedef struct {
     uint32_t biorth_slots;          /* Dual-wheel shock bank slots */
     uint32_t biorth_buckets;        /* Spherical hash buckets */
     uint32_t f2_max_patch_bytes;    /* Dynamic concept pulse max bytes (e.g., 8..16) */
-    float    f2_coalesce_theta;     /* Surprise threshold for pulse break (0.32f) */
-    float    s1_g0_theta;           /* Gate G0 full bypass threshold (0.18f) */
-    float    s2_surprise_theta;     /* S1 -> S2 escalation threshold (0.45f) */
+    float    f2_coalesce_theta;     /* Surprise threshold for pulse break (0.25f) */
+    float    s1_g0_theta;           /* Gate G0 full bypass threshold (0.35f) */
+    float    s2_surprise_theta;     /* S1 -> S2 escalation threshold (0.60f) */
     float    vacuum_kappa;          /* 0x00 out-of-cone abstention threshold */
     float    rrr_rho_thresh;        /* Online RRR W_fast spectral load trigger (0.65f) */
     uint32_t vernier_bits;          /* 0 = L8 Pure Crystal Zero-Anneal-Shock, 4 or 8 = CUDA Titan UVV */
@@ -606,6 +606,9 @@ void scar_titan_cuda_free_pinned(void* ptr);
 void scar_titan_cuda_free(ScarTitanCudaEngine* eng);
 
 int  scar_titan_cuda_bus_state_init(const ScarTitanCudaEngine* eng, uint32_t batch_size, ScarBusStateO1* out_st);
+int  scar_titan_cuda_bus_state_reset_lanes_async(ScarTitanCudaEngine* eng, ScarBusStateO1* state, const uint8_t* lane_reset_mask, uint32_t B);
+int  scar_titan_cuda_wake_high_kappa_mos(ScarTitanCudaEngine* eng);
+size_t scar_titan_cuda_seq_arena_bytes(const ScarTitanCudaEngine* eng);
 void scar_titan_cuda_bus_state_free(ScarBusStateO1* st);
 
 /* Zero-Sync, Zero-Autograd (@no_grad), Unpruned Titan CUDA Training Step */
@@ -679,6 +682,15 @@ int scar_shard_sample_frontier_batch(
     uint8_t* out_batch,
     uint8_t* out_ooc_mask,
     float* out_salience_opt /* [B] optional per-row Tsallis-1.5 salience (or NULL) */
+);
+int scar_shard_sample_contiguous_batch(
+    const ScarMmapView* shard_mmap,
+    uint64_t* lane_cursors,     /* [B] in/out per-lane byte cursor across corpus (initialized by caller or 0) */
+    uint32_t B,
+    uint32_t T,
+    uint8_t* out_batch,         /* [B, T] */
+    uint8_t* out_ooc_mask,      /* [B, T] or NULL */
+    uint8_t* out_lane_reset     /* [B] or NULL: set to 1 iff lane wrapped/crossed a story boundary */
 );
 void scar_ppmi15_bipartite_frames_c99(const uint8_t* utf8_data, size_t len, uint32_t d_form, uint32_t d_world, float* out_form_poles, float* out_world_poles);
 uint32_t scar_forensic_longest_common_substring_c99(const uint8_t* generated, size_t gen_len, const uint8_t* corpus, size_t corpus_len);

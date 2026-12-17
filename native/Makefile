@@ -10,10 +10,11 @@ BUILD   := build
 INCLUDES := -Iinclude
 CFLAGS_BASE := -std=c11 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Werror $(INCLUDES)
 CXXFLAGS_BASE := -std=c++20 -O3 -fPIC -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Werror $(INCLUDES)
-CUDA_SM120_FLAGS := $(shell $(NVCC) --list-gpu-arch 2>/dev/null | grep -q compute_120 && echo "-gencode arch=compute_120,code=sm_120 -gencode arch=compute_120,code=compute_120")
-CUDA_HOST_CC120  := $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | grep -q '^12\.' && echo 120)
-CUDA_ARCH_FLAGS  ?= -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_90,code=compute_90 $(CUDA_SM120_FLAGS)
-PTXAS_SM120_FLAGS := $(if $(or $(findstring 120,$(CUDA_ARCH_FLAGS)),$(and $(findstring native,$(CUDA_ARCH_FLAGS)),$(CUDA_HOST_CC120)),$(and $(findstring all,$(CUDA_ARCH_FLAGS)),$(CUDA_SM120_FLAGS))),-Xptxas -O0,)
+CUDA_NVCC_HAS_120 := $(shell $(NVCC) --list-gpu-arch 2>/dev/null | grep -q compute_120 && echo 120)
+CUDA_HOST_CC120   := $(shell nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | grep -q '^12\.' && echo 120)
+CUDA_SM120_FLAGS  := $(if $(and $(CUDA_HOST_CC120),$(CUDA_NVCC_HAS_120)),-gencode arch=compute_120,code=sm_120 -gencode arch=compute_120,code=compute_120,)
+CUDA_ARCH_FLAGS   ?= -gencode arch=compute_75,code=sm_75 -gencode arch=compute_80,code=sm_80 -gencode arch=compute_86,code=sm_86 -gencode arch=compute_89,code=sm_89 -gencode arch=compute_90,code=sm_90 -gencode arch=compute_90,code=compute_90 $(CUDA_SM120_FLAGS)
+PTXAS_SM120_FLAGS := $(if $(or $(findstring 120,$(CUDA_ARCH_FLAGS)),$(and $(findstring native,$(CUDA_ARCH_FLAGS)),$(CUDA_HOST_CC120)),$(and $(findstring all,$(CUDA_ARCH_FLAGS)),$(CUDA_NVCC_HAS_120))),-Xptxas -O0,)
 NVCCFLAGS := -std=c++20 -O3 --expt-relaxed-constexpr $(CUDA_ARCH_FLAGS) $(PTXAS_SM120_FLAGS) $(INCLUDES)
 
 ifeq ($(UNAME_M),x86_64)

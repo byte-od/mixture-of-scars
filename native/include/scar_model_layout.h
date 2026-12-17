@@ -104,10 +104,8 @@ SCAR_HD uint32_t scar_default_ckpt_every(uint32_t total_steps) {
 #define SCAR_MOS_SEED_T0_KAPPA           0.12f
 #define SCAR_MOS_SEED_T0_GAMMA           0.25f
 #define SCAR_MOS_EXPAND_DORMANT_KAPPA    1.01f
-#define SCAR_MOS_EXPAND_ACTIVE_KAPPA     0.15f
 #define SCAR_MOS_EXPAND_FALLBACK_GAMMA   0.15f
 #define SCAR_MOS_WAKE_GAMMA_THRESH       1e-3f
-#define SCAR_MOS_WAKE_TARGET_KAPPA       0.15f
 #define SCAR_MOS_KG_KAPPA_UPD_LO         (-0.10f)
 #define SCAR_MOS_KG_KAPPA_UPD_HI         0.85f
 #define SCAR_MOS_KG_GAMMA_UPD_LO         0.02f
@@ -115,6 +113,13 @@ SCAR_HD uint32_t scar_default_ckpt_every(uint32_t total_steps) {
 #define SCAR_MOS_KG_GRAD_CLAMP           2.0f
 #define SCAR_MOS_KG_KAPPA_LR_MULT        0.15f
 #define SCAR_MOS_KG_GAMMA_LR_MULT        0.25f
+
+/* Dimension-scaled MoS cone horizon kappa (avoids 4.7-sigma dead-zone at d_cond >= 512) */
+SCAR_HD float scar_mos_scaled_kappa_f32(uint32_t d_cond) {
+    uint32_t d_eff = (d_cond > 0u) ? d_cond : 1u;
+    float s = 0.50f / sqrtf((float)d_eff);
+    return (s < SCAR_MOS_SEED_T0_KAPPA) ? s : SCAR_MOS_SEED_T0_KAPPA;
+}
 
 /* Single-source HEAD_SCALARS[0..15] seed, update bounds & execution threshold validation */
 SCAR_HD void scar_head_scalar_default_v9(int is_lean, float out_hs[SCAR_HS_COUNT]) {
@@ -126,17 +131,17 @@ SCAR_HD void scar_head_scalar_default_v9(int is_lean, float out_hs[SCAR_HS_COUNT
 SCAR_HD void scar_head_scalar_update_bounds(uint32_t idx, float* out_lo, float* out_hi, float* out_lr_mult) {
     float lo = 0.0f, hi = 2.0f, lm = 0.25f;
     if (idx <= SCAR_HS_MIX_BUS) {
-        lo = 0.05f; hi = 2.50f; lm = 0.25f;
+        lo = 0.05f; hi = 2.50f; lm = 0.50f;
     } else if (idx == SCAR_HS_HEAD_TEMP || idx == SCAR_HS_REFLEX_TEMP) {
-        lo = 0.25f; hi = 12.0f; lm = 0.25f;
+        lo = 0.25f; hi = 32.0f; lm = 1.00f;
     } else if (idx == SCAR_HS_CAP_GAIN) {
-        lo = 0.00f; hi = SCAR_CAP_GAIN_MAX_F32; lm = 0.25f;
+        lo = 0.00f; hi = SCAR_CAP_GAIN_MAX_F32; lm = 0.50f;
     } else if (idx >= SCAR_HS_NGRAM_BASE && idx < SCAR_HS_TIER_WY) {
         lo = 0.01f; hi = 2.00f; lm = 0.25f;
     } else if (idx == SCAR_HS_TIER_WY) {
-        lo = 0.05f; hi = 1.50f; lm = 0.25f;
+        lo = 0.05f; hi = 1.50f; lm = 0.50f;
     } else {
-        lo = 0.00f; hi = 1.50f; lm = 0.25f;
+        lo = 0.00f; hi = 1.50f; lm = 0.50f;
     }
     if (out_lo) *out_lo = lo;
     if (out_hi) *out_hi = hi;

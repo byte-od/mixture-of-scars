@@ -210,9 +210,9 @@
 #define SCAR_KEY_1HOP_CUR_W_F32               0.72f
 #define SCAR_KEY_1HOP_PREV_W_F32              0.28f
 #define SCAR_KEY_1HOP_ROLL_SHIFT              7u
-#define SCAR_RING_KAPPA_F32                   0.20f
+#define SCAR_RING_KAPPA_F32                   0.035f
 #define SCAR_RING_WSUM_EPS_F32                1e-6f
-#define SCAR_BIORTH_KAPPA_F32                 0.15f
+#define SCAR_BIORTH_KAPPA_F32                 0.025f
 #define SCAR_BIORTH_HGATE_GAIN_F32            2.0f
 #define SCAR_BIORTH_DUAL_CLAMP_MAX_F32        1.5f
 #define SCAR_BIORTH_HASH_BITS                 8u
@@ -254,9 +254,10 @@
 #define SCAR_GHOST_VIRT_SURPRISE_F32          0.50f
 #define SCAR_GHOST_FLOW_RANK_CAP              8u
 #define SCAR_GHOST_PENALTY_MAX_F32            1.0e6f
-#define SCAR_GHOST_LOOP_KAPPA_F32             0.35f
-#define SCAR_GHOST_TOK_REP_KAPPA_F32          0.50f
-#define SCAR_GHOST_TOK_REP_WIN                8u
+#define SCAR_GHOST_LOOP_KAPPA_F32             0.78f
+#define SCAR_GHOST_NGRAM_LONG_LEN             6u
+#define SCAR_GHOST_NGRAM_SHORT_LEN            4u
+#define SCAR_GHOST_NGRAM_SHORT_WIN            16u
 #define SCAR_GHOST_TRANS_LOGIT_W_F32          0.05f
 #define SCAR_GHOST_VAL_POLE_W_F32             0.25f
 #define SCAR_GHOST_HPREV_N2_MIN_F32           1e-8f
@@ -570,12 +571,33 @@ SCAR_M2E_FN float scar_core_adaptive_cap_temp_f32(float head_temp, float cap_gai
     return scar_core_sanitize_f32(ht / (1.0f + cg / (1.0f + SCAR_CAP_MARGIN_SLOPE_F32 * mm)));
 }
 
-/* Single-source SCache Chunkwise WY gamma_i [0.5, 2.0], write beta, bus channel, Biorth & ProperTime */
+/* Single-source SCache Chunkwise WY multi-timescale gamma_i(g) [0.5, 2.0], write beta, bus channel,
+ * dimension-scaled Ring/Biorth cones, dimension-invariant RRR energy denominator & ProperTime */
+SCAR_M2E_FN float scar_core_wy_decay_slope_g_f32(SCAR_M2E_U32 g, SCAR_M2E_U32 G) {
+    if (G <= (SCAR_M2E_U32)1u || g == (SCAR_M2E_U32)0u) return SCAR_WY_DECAY_SLOPE_F32;
+    SCAR_M2E_U32 sh = (g < (SCAR_M2E_U32)4u) ? g : (SCAR_M2E_U32)4u;
+    float scale = 1.0f / (float)((SCAR_M2E_U32)1u << (sh * (SCAR_M2E_U32)2u));
+    return SCAR_WY_DECAY_SLOPE_F32 * scale;
+}
+
+SCAR_M2E_FN float scar_core_wy_gamma_g_f32(float beta, SCAR_M2E_U32 g, SCAR_M2E_U32 G) {
+    float slope = scar_core_wy_decay_slope_g_f32(g, G);
+    float gm = 1.0f - slope * scar_core_sanitize_f32(beta);
+    if (gm < SCAR_WY_GAMMA_MIN_F32) return SCAR_WY_GAMMA_MIN_F32;
+    if (gm > SCAR_WY_GAMMA_MAX_F32) return SCAR_WY_GAMMA_MAX_F32;
+    return gm;
+}
+
 SCAR_M2E_FN float scar_core_wy_gamma_f32(float beta) {
-    float g = 1.0f - SCAR_WY_DECAY_SLOPE_F32 * scar_core_sanitize_f32(beta);
-    if (g < SCAR_WY_GAMMA_MIN_F32) return SCAR_WY_GAMMA_MIN_F32;
-    if (g > SCAR_WY_GAMMA_MAX_F32) return SCAR_WY_GAMMA_MAX_F32;
-    return g;
+    return scar_core_wy_gamma_g_f32(beta, (SCAR_M2E_U32)0u, (SCAR_M2E_U32)1u);
+}
+
+SCAR_M2E_FN float scar_core_rrr_energy_denom_f32(SCAR_M2E_U32 G, SCAR_M2E_U32 d_sub, SCAR_M2E_U32 dk) {
+    SCAR_M2E_U32 min_d = (d_sub < dk) ? d_sub : dk;
+    if (min_d == (SCAR_M2E_U32)0u) min_d = (SCAR_M2E_U32)1u;
+    if (min_d > (SCAR_M2E_U32)4u) min_d = (SCAR_M2E_U32)4u;
+    SCAR_M2E_U32 g_eff = (G > (SCAR_M2E_U32)0u) ? G : (SCAR_M2E_U32)1u;
+    return (float)g_eff * (float)min_d;
 }
 
 SCAR_M2E_FN float scar_core_wy_beta_f32(float surp, float b_raw) {
@@ -636,6 +658,62 @@ SCAR_M2E_FN float scar_core_ghost_trans_conf_f32(float prev_p, float prev_l, flo
     float td = scar_core_ghost_temp_denom_f32(head_temp);
     return scar_core_sanitize_f32(scar_core_sanitize_f32(prev_p) +
            SCAR_GHOST_TRANS_LOGIT_W_F32 * (scar_core_sanitize_f32(prev_l) / td));
+}
+
+/* Phrase-level & 3-char-run anti-loop score in {0.0f, 0.5f, 1.0f} (single source across C11, Metal MSL & CUDA):
+ *   - Allows valid English double letters ("ll", "ee"), spaces, and repeated vowels inside words,
+ *   - Strongly penalizes 3+ identical-byte runs ("aaa") and repeated 6-byte phrases in the last 64 bytes
+ *     ("the bird and the bird") or 4-byte immediate cycles in the last 16 bytes ("to to "). */
+SCAR_M2E_FN float scar_core_ghost_ngram_repeat_score_f32(
+#ifdef __METAL_VERSION__
+    device const uchar* ctx,
+#else
+    const SCAR_M2E_U8* ctx,
+#endif
+    SCAR_M2E_U32 clen,
+    SCAR_M2E_U8 cand_b
+) {
+#ifndef __METAL_VERSION__
+    if (!ctx) return 0.0f;
+#endif
+    if (clen < (SCAR_M2E_U32)2u) return 0.0f;
+    SCAR_M2E_U32 len = clen;
+    if (len > (SCAR_M2E_U32)SCAR_RECENT_BYTES_CAP) {
+        ctx = ctx + (len - (SCAR_M2E_U32)SCAR_RECENT_BYTES_CAP);
+        len = (SCAR_M2E_U32)SCAR_RECENT_BYTES_CAP;
+    }
+    if (ctx[len - (SCAR_M2E_U32)1u] == cand_b && ctx[len - (SCAR_M2E_U32)2u] == cand_b) {
+        return 1.0f;
+    }
+    if (len >= (SCAR_M2E_U32)SCAR_GHOST_NGRAM_LONG_LEN) {
+        SCAR_M2E_U32 suf_len = (SCAR_M2E_U32)(SCAR_GHOST_NGRAM_LONG_LEN - 1u);
+        for (SCAR_M2E_U32 start = (SCAR_M2E_U32)0u; start + suf_len < len; ++start) {
+            if (ctx[start + suf_len] != cand_b) continue;
+            int match = 1;
+            for (SCAR_M2E_U32 k = (SCAR_M2E_U32)0u; k < suf_len; ++k) {
+                if (ctx[start + k] != ctx[len - suf_len + k]) {
+                    match = 0;
+                    break;
+                }
+            }
+            if (match) return 1.0f;
+        }
+    }
+    if (len >= (SCAR_M2E_U32)SCAR_GHOST_NGRAM_SHORT_LEN) {
+        SCAR_M2E_U32 suf4 = (SCAR_M2E_U32)(SCAR_GHOST_NGRAM_SHORT_LEN - 1u);
+        SCAR_M2E_U32 lo = (len > (SCAR_M2E_U32)SCAR_GHOST_NGRAM_SHORT_WIN)
+            ? (len - (SCAR_M2E_U32)SCAR_GHOST_NGRAM_SHORT_WIN)
+            : (SCAR_M2E_U32)0u;
+        for (SCAR_M2E_U32 start = lo; start + suf4 < len; ++start) {
+            if (ctx[start + suf4] != cand_b) continue;
+            if (ctx[start] == ctx[len - (SCAR_M2E_U32)3u] &&
+                ctx[start + (SCAR_M2E_U32)1u] == ctx[len - (SCAR_M2E_U32)2u] &&
+                ctx[start + (SCAR_M2E_U32)2u] == ctx[len - (SCAR_M2E_U32)1u]) {
+                return 0.5f;
+            }
+        }
+    }
+    return 0.0f;
 }
 
 SCAR_M2E_FN void scar_core_encode_tau4(float tau_val, SCAR_M2E_THR_PTR(float) out4) {

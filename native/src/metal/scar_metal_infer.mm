@@ -753,22 +753,33 @@ static void encode_e8_ternary_gemm(
 }
 
 static bool refresh_live_uscar_header(ScarMetalEngine* eng) {
-    if (!eng || !eng->has_uscar || eng->uscar_zc.mmap_ptr == nullptr) {
+    if (!eng || !eng->has_uscar || eng->uscar_zc.mmap_ptr == nullptr ||
+        eng->uscar_zc.file_len < sizeof(UScarHeaderV2)) {
         return false;
     }
-    bool size_ok = true;
     if (eng->uscar_zc.fd >= 0) {
         struct stat ust;
         if (::fstat(eng->uscar_zc.fd, &ust) != 0 ||
             ust.st_size < 0 ||
             (size_t)ust.st_size < eng->uscar_zc.file_len) {
-            size_ok = false;
+            return false;
         }
     }
     const uint8_t* ubase = static_cast<const uint8_t*>(eng->uscar_zc.mmap_ptr);
     UScarHeaderV2 live_hdr;
-    if (size_ok &&
-        verify_uscar_v2_header_and_bounds(ubase, eng->uscar_zc.file_len, &live_hdr) &&
+    /* Law-1 safe O(1) empty-store check (< 0.5 us): when the CRC32-verified 64B header reports
+     * num_cartridges == 0u, neither CPU nor Metal binds or reads any payload byte. Whenever
+     * num_cartridges > 0u, ALWAYS run full uscar_v2_verify_full_bytes against live MAP_SHARED! */
+    if (uscar_v2_verify_header_crc_bytes(ubase, eng->uscar_zc.file_len, &live_hdr) != 0 ||
+        live_hdr.d_world != eng->cfg.d_world ||
+        live_hdr.d_bus != eng->cfg.d_bus) {
+        return false;
+    }
+    if (live_hdr.num_cartridges == 0u) {
+        eng->uscar_hdr = live_hdr;
+        return true;
+    }
+    if (verify_uscar_v2_header_and_bounds(ubase, eng->uscar_zc.file_len, &live_hdr) &&
         live_hdr.d_world == eng->cfg.d_world &&
         live_hdr.d_bus == eng->cfg.d_bus) {
         eng->uscar_hdr = live_hdr;
@@ -1357,11 +1368,12 @@ static void encode_sequence_window(
     uint32_t raw_bb = state->biorth_buckets;
     bp.biorth_slots             = state->biorth_slots;
     bp.biorth_buckets           = (raw_bb > 0u && state->biorth_slots >= raw_bb) ? raw_bb : 1u;
-    bp.has_uscar                = live_uscar_valid ? 1u : 0u;
-    bp.uscar_num_buckets        = live_uscar_valid ? eng->uscar_hdr.num_buckets : 0u;
-    bp.uscar_max_leaf_cap       = live_uscar_valid ? eng->uscar_hdr.max_leaf_cap : 0u;
-    bp.uscar_num_cartridges     = live_uscar_valid ? eng->uscar_hdr.num_cartridges : 0u;
-    bp.uscar_top_m              = live_uscar_valid ? eng->uscar_hdr.top_m_buckets : 0u;
+    const bool uscar_active     = live_uscar_valid && (eng->uscar_hdr.num_cartridges > 0u);
+    bp.has_uscar                = uscar_active ? 1u : 0u;
+    bp.uscar_num_buckets        = uscar_active ? eng->uscar_hdr.num_buckets : 0u;
+    bp.uscar_max_leaf_cap       = uscar_active ? eng->uscar_hdr.max_leaf_cap : 0u;
+    bp.uscar_num_cartridges     = uscar_active ? eng->uscar_hdr.num_cartridges : 0u;
+    bp.uscar_top_m              = uscar_active ? eng->uscar_hdr.top_m_buckets : 0u;
     bp.s1_g0_theta              = c.s1_g0_theta;
     bp.s2_surprise_theta        = c.s2_surprise_theta;
     bp.lean_mode                = c.lean_mode ? 1u : 0u;
@@ -1434,7 +1446,7 @@ static void encode_sequence_window(
     [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_offsets atIndex:8];
     bind_sfield_or_zero(enc, eng, SCAR_LID_HEAD_SCALARS, 9);
     [enc setBuffer:eng->lut_e8_buf offset:0 atIndex:10];
-    if (live_uscar_valid && eng->uscar_zc.mtl_buf != nil) {
+    if (uscar_active && eng->uscar_zc.mtl_buf != nil) {
         [enc setBuffer:eng->uscar_zc.mtl_buf offset:0 atIndex:11];
     } else {
         [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:11];

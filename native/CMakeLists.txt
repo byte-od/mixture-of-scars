@@ -168,7 +168,12 @@ if(SCAR_ENABLE_CUDA)
         OUTPUT_VARIABLE _SCAR_NVCC_ARCHS
         ERROR_QUIET
     )
-    if(_SCAR_DEFAULT_CUDA_ARCH AND "${_SCAR_NVCC_ARCHS}" MATCHES "compute_120")
+    execute_process(
+        COMMAND nvidia-smi --query-gpu=compute_cap --format=csv,noheader
+        OUTPUT_VARIABLE _SCAR_HOST_GPU_CC
+        ERROR_QUIET
+    )
+    if(_SCAR_DEFAULT_CUDA_ARCH AND "${_SCAR_NVCC_ARCHS}" MATCHES "compute_120" AND "${_SCAR_HOST_GPU_CC}" MATCHES "(^|\n)12\\.")
         list(APPEND CMAKE_CUDA_ARCHITECTURES 120)
     endif()
     set(_SCAR_ARCH_PROBE "${CMAKE_CUDA_ARCHITECTURES}")

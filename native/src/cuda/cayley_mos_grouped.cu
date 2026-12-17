@@ -456,10 +456,12 @@ __global__ void scar_cayley_adjoint_halfstep_kernel(
     int rb,
     int K,
     int rm,
-    float dt
+    float dt,
+    const uint32_t* __restrict__ d_N_active
 ) {
     int n = (int)blockIdx.x;
-    if (n >= N || D <= 0 || D > INT32_MAX - 128 || r_tot > INT32_MAX - SCAR_CAYLEY_R_TILE_MAX) return;
+    if (n >= N || (d_N_active != nullptr && (uint32_t)n >= d_N_active[0]) ||
+        D <= 0 || D > INT32_MAX - 128 || r_tot > INT32_MAX - SCAR_CAYLEY_R_TILE_MAX) return;
 
     int tid = (int)threadIdx.x; /* 128 threads */
 
@@ -540,14 +542,15 @@ int cuda_cayley_adjoint_halfstep(
     const float* d_topk_gates,
     int rb,
     int K,
-    int rm
+    int rm,
+    const uint32_t* d_N_active
 ) {
     if (N <= 0 || D <= 0) return 0;
     if (D > INT32_MAX - 128 || r_tot > INT32_MAX - SCAR_CAYLEY_R_TILE_MAX) return -2;
     scar_cayley_adjoint_halfstep_kernel<<<N, 128, 0, stream>>>(
         d_y_cur, d_u, d_v, d_topk_gates, d_grad_y,
         d_x_prev_out, d_grad_x_out, d_grad_u_out, d_grad_v_out,
-        N, D, r_tot, rb, K, rm, dt
+        N, D, r_tot, rb, K, rm, dt, d_N_active
     );
     SCAR_CUDA_CHECK(cudaGetLastError());
     return 0;
@@ -603,47 +606,114 @@ __global__ void scar_mos_score_topk_hist_kernel(
     float best_g[SCAR_MOS_MAX_TOPK]   = {0.0f, 0.0f, 0.0f, 0.0f};
     int   best_e[SCAR_MOS_MAX_TOPK]   = {0, 0, 0, 0};
 
-    /* 128-expert outer / 512-channel inner SMEM tiling: zero d_cond ceiling */
-    #pragma unroll 1
-    for (int e0 = 0; e0 < E; e0 += 128) {
-        int e = e0 + tid;
-        const float* p_row = (e < E) ? (d_mos_poles + (size_t)e * (size_t)d_cond) : nullptr;
-        double dot = 0.0;
-        double p_sq = 0.0;
+    /* Coalesced 4-warp fast path when E <= 32 (all 128 threads active, 100% coalesced d_mos_poles reads;
+     * uses FP32 in normal range with warp-uniform __all_sync guard and exact FP64 extreme fallback!) */
+    if (E <= 32) {
+        __shared__ float s_e_eff[32];
+        if (tid < 32) s_e_eff[tid] = -1.0f;
+        __syncthreads();
+        const double amax_hi_d = (double)SCAR_SAT_FP32_AMAX_FALLBACK_F32;
+        const double amax_lo_d = 1.0 / amax_hi_d;
+        const float  amax_lo_f = 1.0f / SCAR_SAT_FP32_AMAX_FALLBACK_F32;
+        bool hc_normal = (inv_hc <= amax_hi_d && inv_hc >= amax_lo_d);
+        float inv_hc_f = hc_normal ? (float)inv_hc : 0.0f;
         #pragma unroll 1
-        for (int c0 = 0; c0 < d_cond; c0 += 512) {
-            int c_lim = (c0 + 512 <= d_cond) ? 512 : (d_cond - c0);
-            for (int k = tid; k < c_lim; k += 128) {
-                s_hc[k] = (float)((double)scar_dev_sanitize(hc_raw[c0 + k]) * inv_hc);
-            }
-            __syncthreads();
-            if (p_row) {
-                const float* p_chunk = p_row + c0;
-                for (int k = 0; k < c_lim; ++k) {
-                    double pv = (double)scar_dev_sanitize(p_chunk[k]);
-                    dot += (double)s_hc[k] * pv;
-                    p_sq += pv * pv;
+        for (int e = warp; e < E; e += 4) {
+            const float* p_row = d_mos_poles + (size_t)e * (size_t)d_cond;
+            double dot_t = 0.0;
+            double psq_t = 0.0;
+            bool fp32_ok = false;
+            if (hc_normal) {
+                float dot_f = 0.0f;
+                float psq_f = 0.0f;
+                float pamax = 0.0f;
+                for (int c = lane; c < d_cond; c += 32) {
+                    float hv = scar_dev_sanitize(hc_raw[c]) * inv_hc_f;
+                    float pv = scar_dev_sanitize(p_row[c]);
+                    pamax = fmaxf(pamax, fabsf(pv));
+                    dot_f += hv * pv;
+                    psq_f += pv * pv;
+                }
+                float pmax_w = scar_warp_reduce_max(pamax);
+                int all_fin = __all_sync(
+                    SCAR_FULL_WARP_MASK,
+                    (scar_isfinite_f32(dot_f) && scar_isfinite_f32(psq_f)) ? 1 : 0
+                );
+                if (all_fin && pmax_w <= SCAR_SAT_FP32_AMAX_FALLBACK_F32 && pmax_w >= amax_lo_f) {
+                    dot_t = scar_warp_reduce_sum_f64((double)dot_f);
+                    psq_t = scar_warp_reduce_sum_f64((double)psq_f);
+                    fp32_ok = true;
                 }
             }
-            __syncthreads();
+            if (!fp32_ok) {
+                double dot_d = 0.0, psq_d = 0.0;
+                for (int c = lane; c < d_cond; c += 32) {
+                    double hv = (double)scar_dev_sanitize(hc_raw[c]) * inv_hc;
+                    double pv = (double)scar_dev_sanitize(p_row[c]);
+                    dot_d += hv * pv;
+                    psq_d += pv * pv;
+                }
+                dot_t = scar_warp_reduce_sum_f64(dot_d);
+                psq_t = scar_warp_reduce_sum_f64(psq_d);
+            }
+            if (lane == 0) {
+                float cos_sim = scar_dev_safe_cos_from_dots_f64(dot_t, psq_t);
+                float eff = scar_core_mos_effective_gate(cos_sim, d_mos_kg[e], d_mos_kg[(size_t)E + (size_t)e]);
+                if (eff > 0.0f) s_e_eff[e] = eff;
+            }
         }
-        if (e >= E) continue;
-        float cos_sim = scar_dev_safe_cos_from_dots_f64(dot, p_sq);
-        float eff = scar_core_mos_effective_gate(cos_sim, d_mos_kg[e], d_mos_kg[(size_t)E + (size_t)e]);
-        if (eff <= 0.0f) continue;
-
-        /* Insert into sorted thread top-4 */
-        for (int slot = 0; slot < k_eff; ++slot) {
-            if (eff > best_eff[slot] || (eff == best_eff[slot] && e < best_e[slot])) {
-                for (int s2 = k_eff - 1; s2 > slot; --s2) {
-                    best_eff[s2] = best_eff[s2 - 1];
-                    best_g[s2]   = best_g[s2 - 1];
-                    best_e[s2]   = best_e[s2 - 1];
+        __syncthreads();
+        if (tid < E) {
+            float eff = s_e_eff[tid];
+            if (eff > 0.0f) {
+                best_eff[0] = eff;
+                best_g[0]   = eff;
+                best_e[0]   = tid;
+            }
+        }
+    } else {
+        /* 128-expert outer / 512-channel inner SMEM tiling: zero d_cond ceiling for large E > 32 */
+        #pragma unroll 1
+        for (int e0 = 0; e0 < E; e0 += 128) {
+            int e = e0 + tid;
+            const float* p_row = (e < E) ? (d_mos_poles + (size_t)e * (size_t)d_cond) : nullptr;
+            double dot = 0.0;
+            double p_sq = 0.0;
+            #pragma unroll 1
+            for (int c0 = 0; c0 < d_cond; c0 += 512) {
+                int c_lim = (c0 + 512 <= d_cond) ? 512 : (d_cond - c0);
+                for (int k = tid; k < c_lim; k += 128) {
+                    s_hc[k] = (float)((double)scar_dev_sanitize(hc_raw[c0 + k]) * inv_hc);
                 }
-                best_eff[slot] = eff;
-                best_g[slot]   = eff; /* stores full gate = gam * cap_resonance matching scar_engine_cpu.c:704! */
-                best_e[slot]   = e;
-                break;
+                __syncthreads();
+                if (p_row) {
+                    const float* p_chunk = p_row + c0;
+                    for (int k = 0; k < c_lim; ++k) {
+                        double pv = (double)scar_dev_sanitize(p_chunk[k]);
+                        dot += (double)s_hc[k] * pv;
+                        p_sq += pv * pv;
+                    }
+                }
+                __syncthreads();
+            }
+            if (e >= E) continue;
+            float cos_sim = scar_dev_safe_cos_from_dots_f64(dot, p_sq);
+            float eff = scar_core_mos_effective_gate(cos_sim, d_mos_kg[e], d_mos_kg[(size_t)E + (size_t)e]);
+            if (eff <= 0.0f) continue;
+
+            /* Insert into sorted thread top-4 */
+            for (int slot = 0; slot < k_eff; ++slot) {
+                if (eff > best_eff[slot] || (eff == best_eff[slot] && e < best_e[slot])) {
+                    for (int s2 = k_eff - 1; s2 > slot; --s2) {
+                        best_eff[s2] = best_eff[s2 - 1];
+                        best_g[s2]   = best_g[s2 - 1];
+                        best_e[s2]   = best_e[s2 - 1];
+                    }
+                    best_eff[slot] = eff;
+                    best_g[slot]   = eff; /* stores full gate = gam * cap_resonance matching scar_engine_cpu.c:704! */
+                    best_e[slot]   = e;
+                    break;
+                }
             }
         }
     }

@@ -455,6 +455,65 @@ int scar_shard_sample_frontier_batch(
     return 0;
 }
 
+int scar_shard_sample_contiguous_batch(
+    const ScarMmapView* shard_mmap,
+    uint64_t* lane_cursors,
+    uint32_t B,
+    uint32_t T,
+    uint8_t* out_batch,
+    uint8_t* out_ooc_mask,
+    uint8_t* out_lane_reset
+) {
+    if (shard_mmap == NULL || shard_mmap->base_ptr == NULL || shard_mmap->byte_len < 64u ||
+        lane_cursors == NULL || B == 0u || T == 0u || out_batch == NULL ||
+        (size_t)B > SIZE_MAX / (size_t)T) {
+        return -1;
+    }
+    const uint8_t* base = (const uint8_t*)shard_mmap->base_ptr;
+    ScarShardHeaderV1 hdr;
+    if (scar_shard_validate_layout_and_header(base, shard_mmap->byte_len, &hdr) != 0) {
+        return -1;
+    }
+    const uint8_t* corpus = base + hdr.bytes_off;
+    uint64_t tot = hdr.total_bytes;
+    if (tot == 0ULL) return -1;
+
+    for (uint32_t b = 0u; b < B; ++b) {
+        uint8_t* dst = out_batch + (size_t)b * (size_t)T;
+        uint8_t* msk = (out_ooc_mask != NULL) ? (out_ooc_mask + (size_t)b * (size_t)T) : NULL;
+        uint64_t pos = lane_cursors[b];
+        uint8_t did_reset = 0u;
+
+        /* First-call sentinel UINT64_MAX spreads B independent contiguous streams evenly across corpus */
+        if (pos == UINT64_MAX) {
+            pos = ((tot / (uint64_t)B) * (uint64_t)b) % tot;
+            did_reset = 1u;
+        } else if (pos >= tot) {
+            pos = pos % tot;
+            did_reset = 1u;
+        }
+
+        uint64_t cur = pos;
+        for (uint32_t t = 0u; t < T; ++t) {
+            if (cur >= tot) {
+                cur = 0ULL;
+                did_reset = 1u;
+            }
+            uint8_t c = corpus[cur++];
+            dst[t] = c;
+            if (msk != NULL) {
+                msk[t] = (c == 0x00u) ? 1u : 0u;
+            }
+        }
+        /* Preserve cur == tot when exact-aligned so the next call enters (pos >= tot) and flags did_reset = 1! */
+        lane_cursors[b] = cur;
+        if (out_lane_reset != NULL) {
+            out_lane_reset[b] = did_reset;
+        }
+    }
+    return 0;
+}
+
 /* ============================================================================
  * 2. Tsallis-1.5 Algebraic PPMI Bipartite Frames (Zero log(), S_form perp S_world)
  * ============================================================================ */

@@ -745,7 +745,7 @@ static void scar_chunkwise_wy_subspace_step(
     for (int c = 0; c < C; ++c) {
         float b_val = beta_chunk[(size_t)c * G + g];
         bet[c] = b_val;
-        float gm = scar_core_wy_gamma_f32(b_val);
+        float gm = scar_core_wy_gamma_g_f32(b_val, g, G);
         cum_prod[c + 1] = cum_prod[c] * (double)gm;
     }
 
@@ -1031,6 +1031,8 @@ static int scar_cpu_forward_window(
     }
 
     for (uint32_t b = 0; b < B; ++b) {
+        uint32_t span_cnt = 0u;
+        uint32_t cur_p = 0u;
         for (uint32_t t = 0; t < T; ++t) {
             size_t bt = (size_t)b * T + t;
             uint32_t p = byte_to_pulse[bt];
@@ -1040,17 +1042,24 @@ static int scar_cpu_forward_window(
             const float* rw = hw_raw + bt * dw;
 
             if (is_break_bt[bt]) {
+                if (span_cnt > 1u) {
+                    pulse_surprise[cur_p] /= (float)span_cnt;
+                }
                 memcpy(pf, rf, df * sizeof(float));
                 memcpy(pw, rw, dw * sizeof(float));
                 pulse_surprise[p] = surprise_bt[bt];
                 pulse_ctrl[p] = byte_ids[bt];
+                cur_p = p;
+                span_cnt = 1u;
             } else {
                 for (uint32_t d = 0; d < df; ++d) pf[d] = SCAR_F2_POOL_DECAY_F32 * pf[d] + rf[d];
                 for (uint32_t d = 0; d < dw; ++d) pw[d] = SCAR_F2_POOL_DECAY_F32 * pw[d] + rw[d];
-                if (surprise_bt[bt] > pulse_surprise[p]) {
-                    pulse_surprise[p] = surprise_bt[bt];
-                }
+                pulse_surprise[p] += surprise_bt[bt];
+                span_cnt++;
             }
+        }
+        if (span_cnt > 1u) {
+            pulse_surprise[cur_p] /= (float)span_cnt;
         }
     }
     for (uint32_t p = 0; p < T_pulsos; ++p) {
@@ -2179,7 +2188,7 @@ static void scar_ghost_eval_virtual_step(
 
     for (uint32_t g = 0; g < G; ++g) {
         float bet = scar_core_wy_beta_f32(surp, b_raw[g]);
-        float gm  = scar_core_wy_gamma_f32(bet);
+        float gm  = scar_core_wy_gamma_g_f32(bet, g, G);
         out_new_gm[g] = gm;
 
         float decay_j[SCAR_GHOST_MAX_VIRT_DELTAS];
@@ -2550,18 +2559,11 @@ int scar_cpu_speculative_ghost_jump(
                 float best_next = -FLT_MAX;
                 for (uint32_t v = (V > 1u ? 1u : 0u); v < V; ++v) {
                     float sc_v = step_log[v];
-                    if (pen_w > 0.0f && br_rlen > 0u) {
-                        const float* wp_v = eng->byte_world_poles + (size_t)v * dw;
-                        float rep_c = -1.0f;
-                        uint32_t win = (br_rlen < SCAR_GHOST_TOK_REP_WIN) ? br_rlen : SCAR_GHOST_TOK_REP_WIN;
-                        for (uint32_t lb = 0u; lb < win; ++lb) {
-                            uint8_t prev_b = br_recent[br_rlen - 1u - lb] % V;
-                            float c_bv = scar_simd_dot_f32(wp_v, eng->byte_world_poles + (size_t)prev_b * dw, (int)dw);
-                            if (c_bv > rep_c) rep_c = c_bv;
-                        }
-                        float cap_r = scar_c1_cap_resonance(rep_c, SCAR_GHOST_TOK_REP_KAPPA_F32);
-                        if (cap_r > 0.0f) {
-                            sc_v = scar_sanitize_f32(sc_v - pen_w * (eff_temp_pen * cap_r));
+                    if (pen_w > 0.0f && br_rlen >= 2u) {
+                        uint8_t cand_b = scar_vocab_token_to_nonvac_byte(v);
+                        float rep_sc = scar_core_ghost_ngram_repeat_score_f32(br_recent, br_rlen, cand_b);
+                        if (rep_sc > 0.0f) {
+                            sc_v = scar_sanitize_f32(sc_v - pen_w * (eff_temp_pen * rep_sc));
                         }
                     }
                     if (sc_v > best_next) {

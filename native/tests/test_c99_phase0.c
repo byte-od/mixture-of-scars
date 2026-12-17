@@ -9092,6 +9092,111 @@ static int test_gate20_paper0_noble8_and_e8_multishell(void) {
     return 0;
 }
 
+static int test_gate21_titan_waves1to3_contracts(void) {
+    /* 21a. Multi-timescale WY retention: deeper subspaces retain exponentially longer than g=0 */
+    {
+        float g0 = scar_core_wy_gamma_g_f32(1.0f, 0u, 4u);
+        float g1 = scar_core_wy_gamma_g_f32(1.0f, 1u, 4u);
+        float g2 = scar_core_wy_gamma_g_f32(1.0f, 2u, 4u);
+        float g3 = scar_core_wy_gamma_g_f32(1.0f, 3u, 4u);
+        CHECK_TRUE(g0 == scar_core_wy_gamma_f32(1.0f), "Gate 21a g=0 must match scar_core_wy_gamma_f32");
+        CHECK_TRUE(g0 < g1 && g1 < g2 && g2 < g3 && g3 < 1.0f,
+                   "Gate 21a multi-timescale WY gamma must strictly increase across g=0..3");
+    }
+
+    /* 21b. Dimension-scaled MoS kappa avoids 4.7-sigma dead-zone at d=1536 while capping <= 0.12 at tiny d */
+    {
+        float k16   = scar_mos_scaled_kappa_f32(16u);
+        float k64   = scar_mos_scaled_kappa_f32(64u);
+        float k1536 = scar_mos_scaled_kappa_f32(1536u);
+        CHECK_TRUE(k16 <= SCAR_MOS_SEED_T0_KAPPA + 1e-6f, "Gate 21b tiny-d MoS kappa exceeded seed cap");
+        CHECK_TRUE(k64 > k1536 && k1536 > 0.005f && k1536 < 0.02f,
+                   "Gate 21b d=1536 MoS kappa out of healthy ~0.5-sigma range");
+    }
+
+    /* 21c. Dimension-invariant RRR energy denominator (same threshold scaling at d_bus=64 and d_bus=1536!) */
+    {
+        float d64   = scar_core_rrr_energy_denom_f32(4u, 16u, 32u);
+        float d1536 = scar_core_rrr_energy_denom_f32(4u, 384u, 768u);
+        CHECK_TRUE(d64 == 16.0f && d1536 == 16.0f, "Gate 21c RRR energy denom must be dimension-invariant");
+    }
+
+    /* 21d. Phrase/n-gram + 3-char-run GhostJump anti-loop preserves English double letters & spaces */
+    {
+        const uint8_t* dbl_ll = (const uint8_t*)"ball";
+        const uint8_t* sp_ctx = (const uint8_t*)"the dog ";
+        const uint8_t* aaa    = (const uint8_t*)"aaa";
+        const uint8_t* phr6   = (const uint8_t*)"the bird and the bir";
+        const uint8_t* cyc4   = (const uint8_t*)"the the";
+        CHECK_TRUE(scar_core_ghost_ngram_repeat_score_f32(dbl_ll, 3u, (uint8_t)'l') == 0.0f,
+                   "Gate 21d valid double letter 'll' must NOT be penalized");
+        CHECK_TRUE(scar_core_ghost_ngram_repeat_score_f32(sp_ctx, 7u, (uint8_t)' ') == 0.0f,
+                   "Gate 21d normal space within 8 bytes must NOT be penalized");
+        CHECK_TRUE(scar_core_ghost_ngram_repeat_score_f32(aaa, 3u, (uint8_t)'a') == 1.0f,
+                   "Gate 21d 3-char run 'aaa' + 'a' must return 1.0f");
+        CHECK_TRUE(scar_core_ghost_ngram_repeat_score_f32(phr6, 20u, (uint8_t)'d') == 1.0f,
+                   "Gate 21d 6-byte phrase cycle 'the bird' must return 1.0f");
+        CHECK_TRUE(scar_core_ghost_ngram_repeat_score_f32(cyc4, 7u, (uint8_t)' ') == 0.5f,
+                   "Gate 21d 4-byte immediate cycle 'the the ' must return 0.5f");
+        CHECK_TRUE(scar_core_ghost_ngram_repeat_score_f32(NULL, 10u, (uint8_t)'a') == 0.0f,
+                   "Gate 21d NULL ctx must fail-safe to 0.0f");
+        uint8_t long_ctx[80];
+        memset(long_ctx, 'x', sizeof(long_ctx));
+        memcpy(long_ctx + 60u, "the bird and the bir", 20u);
+        CHECK_TRUE(scar_core_ghost_ngram_repeat_score_f32(long_ctx, 80u, (uint8_t)'d') == 1.0f,
+                   "Gate 21d clen > 64 must examine trailing 64-byte suffix");
+    }
+
+    /* 21e. Contiguous multi-lane .scarshard streaming advances seamlessly and flags wrap resets */
+    {
+        char sh_path[512];
+        int pid = (int)getpid();
+        (void)scar_fmt_tmp_path(sh_path, sizeof(sh_path), "scar_gate21_contig_%d.scarshard", pid);
+        uint8_t corpus[256];
+        for (uint32_t i = 0u; i < 256u; ++i) corpus[i] = (uint8_t)('A' + (i % 26u));
+        CHECK_TRUE(scar_shard_pack_utf8(sh_path, corpus, sizeof(corpus), 64u) == 0, "Gate 21e pack failed");
+        ScarMmapView mv;
+        CHECK_TRUE(scar_mmap_open(sh_path, 0, &mv) == 0, "Gate 21e mmap failed");
+        uint64_t curs[2] = {UINT64_MAX, UINT64_MAX};
+        uint8_t b0[2 * 32], b1[2 * 32], ooc[2 * 32], rst0[2] = {0, 0}, rst1[2] = {0, 0};
+        CHECK_TRUE(scar_shard_sample_contiguous_batch(&mv, curs, 2u, 32u, b0, ooc, rst0) == 0, "Gate 21e step0 failed");
+        CHECK_TRUE(rst0[0] == 1u && rst0[1] == 1u, "Gate 21e init sentinel must flag initial reset");
+        CHECK_TRUE(scar_shard_sample_contiguous_batch(&mv, curs, 2u, 32u, b1, ooc, rst1) == 0, "Gate 21e step1 failed");
+        CHECK_TRUE(rst1[0] == 0u && rst1[1] == 0u, "Gate 21e contiguous step1 must NOT reset mid-stream");
+        CHECK_TRUE(memcmp(b0, corpus, 32u) == 0 && memcmp(b1, corpus + 32u, 32u) == 0,
+                   "Gate 21e lane 0 bytes were not contiguous");
+        CHECK_TRUE(memcmp(b0 + 32u, corpus + 128u, 32u) == 0 && memcmp(b1 + 32u, corpus + 160u, 32u) == 0,
+                   "Gate 21e lane 1 bytes were not contiguous");
+        /* Advance lane 0 past corpus end to trigger mid-window wrap reset */
+        curs[0] = 240ULL;
+        CHECK_TRUE(scar_shard_sample_contiguous_batch(&mv, curs, 2u, 32u, b1, ooc, rst1) == 0, "Gate 21e wrap failed");
+        CHECK_TRUE(rst1[0] == 1u && rst1[1] == 0u, "Gate 21e lane 0 wrap must reset ONLY lane 0");
+        /* Exact-aligned wrap boundary (224 + 32 == 256): step A completes cleanly (rst==0), next step B wraps (rst==1) */
+        curs[0] = 224ULL;
+        CHECK_TRUE(scar_shard_sample_contiguous_batch(&mv, curs, 2u, 32u, b1, ooc, rst1) == 0, "Gate 21e exact-end stepA failed");
+        CHECK_TRUE(rst1[0] == 0u && curs[0] == 256ULL, "Gate 21e exact-end stepA must not reset yet and must keep curs==256");
+        CHECK_TRUE(scar_shard_sample_contiguous_batch(&mv, curs, 2u, 32u, b1, ooc, rst1) == 0, "Gate 21e exact-end stepB failed");
+        CHECK_TRUE(rst1[0] == 1u && curs[0] == 32ULL && memcmp(b1, corpus, 32u) == 0,
+                   "Gate 21e exact-end stepB must wrap to 0 and flag lane 0 reset");
+        scar_mmap_close(&mv);
+        unlink(sh_path);
+    }
+
+    /* 21f. Default Titan execution thresholds are strictly ordered (f2 < g0 < s2) */
+    {
+        ScarEngineConfig dc;
+        scar_default_config(&dc, 128u);
+        CHECK_TRUE(dc.f2_coalesce_theta < dc.s1_g0_theta && dc.s1_g0_theta < dc.s2_surprise_theta,
+                   "Gate 21f default F2/G0/S2 thresholds must be strictly ordered so G0 is reachable");
+        float lo = 0.0f, hi = 0.0f, lrm = 0.0f;
+        scar_head_scalar_update_bounds(SCAR_HS_HEAD_TEMP, &lo, &hi, &lrm);
+        CHECK_TRUE(hi >= 32.0f && lrm >= 1.0f, "Gate 21f HEAD_TEMP bound/lr_mult upgrade check failed");
+    }
+
+    printf("[PASS] Gate 21: Titan Waves 1-3 Contracts (multi-timescale WY, dim-scaled MoS/RRR, n-gram GhostJump, contiguous shard, F2<G0<S2)\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -9114,6 +9219,7 @@ int main(void) {
     if (test_gate18_v701_r2_tri_role_regressions() != 0) return 1;
     if (test_gate19_dry_waves1to4_p0_regressions() != 0) return 1;
     if (test_gate20_paper0_noble8_and_e8_multishell() != 0) return 1;
-    printf("=== ALL 20 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate21_titan_waves1to3_contracts() != 0) return 1;
+    printf("=== ALL 21 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

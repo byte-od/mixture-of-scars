@@ -1,6 +1,6 @@
 # Categoria D — `Gosset E8`, `D4 VQ4`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D`** · **`210` Estado 1 + `41` Estado 2 = `251` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D`** · **`209` Estado 1 + `41` Estado 2 = `250` símbolos (`0` Estado 3)**
 
 ## Categoria D — `Gosset E8`, `D4 VQ4`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
@@ -114,7 +114,7 @@
 | `SCAR_MOS_SEED_T0_KAPPA` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Horizonte `0.12f` de semente `T=0` de especialistas `MoS` |
 | `SCAR_MOS_SEED_T0_GAMMA` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Ganho `0.25f` de semente `T=0` de especialistas `MoS` |
 | `SCAR_MOS_EXPAND_DORMANT_KAPPA` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Horizonte `1.01f` dormente Zero-Shock na expansão isométrica `MoS` |
-| `SCAR_MOS_EXPAND_ACTIVE_KAPPA` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Horizonte `0.15f` ativo em novos macro-ciclos na expansão isométrica `MoS` |
+| `scar_mos_scaled_kappa_f32` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Horizonte `kappa` escalado por $0.50 / \sqrt{d_{\text{cond}}}$ evitando zona morta `4.7σ` no `MoS` |
 | `SCAR_MOS_KG_KAPPA_UPD_LO` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Piso `-0.10f` de atualização de `kappa` no `MoS` |
 | `SCAR_MOS_KG_KAPPA_UPD_HI` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Teto `0.85f` de atualização de `kappa` no `MoS` |
 | `SCAR_MOS_KG_GAMMA_UPD_LO` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Piso `0.02f` de atualização de `gamma` no `MoS` |
@@ -124,7 +124,6 @@
 | `SCAR_MOS_KG_GAMMA_LR_MULT` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Multiplicador `0.25f` de LR para `gamma` do `MoS` |
 | `SCAR_MOS_EXPAND_FALLBACK_GAMMA` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Ganho fallback de expansão isométrica de especialistas `MoS` |
 | `SCAR_MOS_WAKE_GAMMA_THRESH` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Limiar de despertar de especialista dormente `MoS` |
-| `SCAR_MOS_WAKE_TARGET_KAPPA` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Horizonte `kappa` alvo ao despertar especialista `MoS` |
 | `SCAR_TAU_ZERO_DEADZONE` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Zona morta de `tau_base` próximo a zero |
 | `SCAR_GAMMA_UPDATE_ABS_MAX` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Teto absoluto de passo de atualização de `gamma_scar` |
 | `SCAR_TAU_SHELL_ABS_MAX` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Teto absoluto de casca `tau_base` |
@@ -203,8 +202,8 @@
 | `SCAR_MUON_DEFAULT_MOMENTUM` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Momento padrão `0.90f` do otimizador `Riemannian Muon` |
 | `SCAR_MUON_NS_DEFAULT_STEPS` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Passos padrão `5` de ortogonalização Newton–Schulz do `Muon` |
 | `SCAR_UVV_GRAD_PRESCALE_AMAX_F32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Limiar `1.0e8f` de pré-escalonamento `2^E` de gradientes extremos (`Muon` + `UVV reconstruct`) |
-| `SCAR_VORONOI_DELTA_4BIT` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Passo diádico `0.0625f` (`2^-4`) de Vernier 4-bit `UVV` |
-| `SCAR_VORONOI_DELTA_8BIT` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Passo diádico `2^-8` (`16:1`) de Vernier 8-bit `UVV` |
+| `SCAR_VORONOI_DELTA_4BIT` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Passo diádico `0.1875f` (`3/16`) de Vernier 4-bit `UVV` (atravessa todas as paredes Voronoi `E8`) |
+| `SCAR_VORONOI_DELTA_8BIT` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Passo diádico `0.01171875f` (`3/256`, aninhamento exato `16:1`) de Vernier 8-bit `UVV` |
 | `SCAR_DEKKER_FP16_INV_SCALE` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Fator inverso `1/2048` (`2^-11`) do split 2-slice `Dekker-WMMA` FP16 |
 | `SCAR_E8_SUBUNIT_NORM_SQ_THRESH` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Limiar `0.25` da guarda anti-explosão `was_subunit` no cristal `E8` |
 | `SCAR_MAX_STREAM_WORKSPACE_BYTES` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Teto `< 4.5 MiB` do workspace de tiles streaming `E8` |

@@ -595,7 +595,7 @@ SCAR_DEV void scar_dev_wy_build_and_invert_L_tile(
         for (int c = 0; c < C; ++c) {
             float bv = scar_dev_sanitize(d_beta[(size_t)(pc + c) * (size_t)G + (size_t)g]);
             s_bet[c] = bv;
-            float gm = enable_gamma_decay ? scar_core_wy_gamma_f32(bv) : 1.0f;
+            float gm = enable_gamma_decay ? scar_core_wy_gamma_g_f32(bv, g, G) : 1.0f;
             s_cprod[c + 1] = s_cprod[c] * (double)gm;
         }
     }
@@ -755,16 +755,19 @@ SCAR_DEV void scar_dev_wy_readout_row_warp(
 /* Single-source WY retention gamma & derivative helper (shared by reg64, chunkwise bwd, and general bwd paths) */
 SCAR_DEV float scar_dev_wy_gamma_and_deriv_f32(
     float bet_c,
+    uint32_t g,
+    uint32_t G,
     int enable_gamma_decay,
     float* out_gam_c,
     float* out_inv_gam
 ) {
-    float raw_gm_c = 1.0f - SCAR_WY_DECAY_SLOPE_F32 * bet_c;
-    float gam_c = enable_gamma_decay ? scar_core_wy_gamma_f32(bet_c) : 1.0f;
+    float slope_g = scar_core_wy_decay_slope_g_f32(g, G);
+    float raw_gm_c = 1.0f - slope_g * bet_c;
+    float gam_c = enable_gamma_decay ? scar_core_wy_gamma_g_f32(bet_c, g, G) : 1.0f;
     *out_gam_c   = gam_c;
     *out_inv_gam = 1.0f / gam_c;
     return (enable_gamma_decay && raw_gm_c > SCAR_WY_GAMMA_MIN_F32 && raw_gm_c < SCAR_WY_GAMMA_MAX_F32)
-        ? -SCAR_WY_DECAY_SLOPE_F32 : 0.0f;
+        ? -slope_g : 0.0f;
 }
 
 /* Single-source register-resident WY chunk row forward/advance for d_key <= 64 (eliminates 64x global w_row reads).
@@ -1791,7 +1794,7 @@ SCAR_DEV void scar_dev_wy_chunk_bwd_exact_tiled16(
         for (int u = C - 1; u >= 0; --u) {
             suf += s_dlog_gam[u + 1];
             float gam_u = 1.0f, inv_gam_u = 1.0f;
-            float dgam_dbet_u = scar_dev_wy_gamma_and_deriv_f32(s_bet[u], enable_gamma_decay, &gam_u, &inv_gam_u);
+            float dgam_dbet_u = scar_dev_wy_gamma_and_deriv_f32(s_bet[u], g, G, enable_gamma_decay, &gam_u, &inv_gam_u);
             double dg_u = suf * (double)inv_gam_u;
             double db_tot = s_dbet_dir[u] + (double)dgam_dbet_u * dg_u;
             if (atomic_dbeta) {
@@ -2096,7 +2099,7 @@ __global__ void __launch_bounds__(128, 2) scar_wy_bwd_scan_kernel(
 
                     float bet_c = s_bet[c];
                     float gam_c = 1.0f, inv_gam = 1.0f;
-                    float dgam_dbet = scar_dev_wy_gamma_and_deriv_f32(bet_c, enable_gamma_decay, &gam_c, &inv_gam);
+                    float dgam_dbet = scar_dev_wy_gamma_and_deriv_f32(bet_c, g, G, enable_gamma_decay, &gam_c, &inv_gam);
 
                     double q0 = (d0 < d_key) ? (double)scar_dev_sanitize(qc[d0]) : 0.0;
                     double q1 = (d1 < d_key) ? (double)scar_dev_sanitize(qc[d1]) : 0.0;
@@ -2201,7 +2204,7 @@ __global__ void __launch_bounds__(128, 2) scar_wy_bwd_scan_kernel(
 
                     float bet_c = s_bet[c];
                     float gam_c = 1.0f, inv_gam = 1.0f;
-                    float dgam_dbet = scar_dev_wy_gamma_and_deriv_f32(bet_c, enable_gamma_decay, &gam_c, &inv_gam);
+                    float dgam_dbet = scar_dev_wy_gamma_and_deriv_f32(bet_c, g, G, enable_gamma_decay, &gam_c, &inv_gam);
                     uint32_t n_s0_tiles     = (d_sub > 0u) ? ((d_sub + 511u) / 512u) : 1u;
                     double wy_atomic_cap_dk = wy_atomic_cap_g / (double)n_s0_tiles;
 
@@ -4174,8 +4177,7 @@ __global__ void scar_online_rrr_check_load_and_prep_obs_kernel(
     }
     double fro2_tot = scar_dev_coop128_reduce_sum_f64(fro2, warp, lane);
     if (tid == 0) {
-        uint32_t min_d = (d_sub < dk) ? d_sub : dk;
-        double denom = (double)(G * ((min_d > 0u) ? min_d : 1u));
+        double denom = (double)scar_core_rrr_energy_denom_f32(G, d_sub, dk);
         double rho_e = fro2_tot / denom;
         s_trig = (rrr_rho_thresh > 0.0f && rho_e > (double)rrr_rho_thresh) ? 1 : 0;
         if (!s_trig) {

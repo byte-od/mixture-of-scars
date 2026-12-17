@@ -4977,7 +4977,7 @@ static void run_gate10_m4_regression_gates(void) {
                             float* wg = ref_wm.data() + ((size_t)b * G_m5 + g) * d_sub_m5 * d_key_m5;
                             for (int32_t p = h_off_m5[b]; p < h_off_m5[b + 1]; ++p) {
                                 float bet = h_bm[(size_t)p * G_m5 + g];
-                                float gm  = scar_core_wy_gamma_f32(bet);
+                                float gm  = scar_core_wy_gamma_g_f32(bet, g, G_m5);
                                 const float* kp = h_km.data() + (size_t)p * d_key_m5;
                                 const float* qp = h_qm.data() + (size_t)p * d_key_m5;
                                 for (uint32_t s = 0u; s < d_sub_m5; ++s) {
@@ -9384,7 +9384,7 @@ static void run_gate11_m7_cuda_regression(void) {
                             for (size_t i = 0; i < W.size(); ++i) W[i] = (double)h_w0[w_off + i];
                             for (int32_t p = h_poff[b]; p < h_poff[b + 1u]; ++p) {
                                 double bet = (double)h_bw[(size_t)p * G_w + g];
-                                double gam = gam_mode ? (double)scar_core_wy_gamma_f32((float)bet) : 1.0;
+                                double gam = gam_mode ? (double)scar_core_wy_gamma_g_f32((float)bet, g, G_w) : 1.0;
                                 for (uint32_t s = 0u; s < ds_w; ++s) {
                                     uint32_t ch = scar_wy_bus_channel(db_w, G_w, ds_w, g, s);
                                     double pk = 0.0;
@@ -9833,7 +9833,7 @@ static void run_gate11_m7_cuda_regression(void) {
                             for (uint32_t t = 0u; t < L_a; ++t) {
                                 size_t p_abs = (size_t)b_chk * L_a + t;
                                 float bt = hb[p_abs * G_a + g_chk];
-                                double gm = (double)scar_core_wy_gamma_f32(bt);
+                                double gm = (double)scar_core_wy_gamma_g_f32(bt, g_chk, G_a);
                                 double wk = 0.0;
                                 for (uint32_t d = 0u; d < dk_a; ++d) {
                                     w_row[d] *= gm;
@@ -10301,7 +10301,7 @@ static void run_gate11_m7_cuda_regression(void) {
                             for (uint32_t t = 0u; t < L_c; ++t) {
                                 size_t pa = (size_t)bc * L_c + t;
                                 float bt = hb[pa * G_c + gc];
-                                double gm = (double)scar_core_wy_gamma_f32(bt);
+                                double gm = (double)scar_core_wy_gamma_g_f32(bt, gc, G_c);
                                 double wk = 0.0;
                                 for (uint32_t d = 0u; d < dk_c; ++d) { w_row[d] *= gm; wk += w_row[d] * (double)hk[pa * dk_c + d]; }
                                 double u = (double)bt * ((double)hv[pa * db_c + chc] - wk);
@@ -10894,9 +10894,95 @@ static void run_gate11_14_paper0_upgrades(void) {
                 cuda_ok ? 1 : 0, empty_03, outer_240, mismatches);
 }
 
+static void run_gate11_15_titan_waves1to3_cuda(void) {
+    /* 1. Verify UVV Voronoi box [-128,+112]*SCAR_VORONOI_DELTA_8BIT reaches > 4.0 inner product on D8<->D8 & Spinor<->Spinor */
+    float d4 = 0.0f, d8 = 0.0f;
+    int lo8 = 0, hi8 = 0;
+    scar_uvv_vernier_bounds(4u, 1, &d4, nullptr, nullptr);
+    scar_uvv_vernier_bounds(8u, 1, &d8, &lo8, &hi8);
+    float box_lo = (float)(-lo8) * d8; /* 1.500f */
+    float box_hi = (float)hi8 * d8;    /* 1.3125f */
+    float max_d8_ip = 2.0f * (box_lo + box_hi);
+    float max_sp_ip = 2.0f * (box_lo + box_lo);
+    bool vor_ok = (d4 == 0.1875f) && (d8 * 16.0f == d4) && (max_d8_ip > 4.0f) && (max_sp_ip > 4.0f);
+
+    /* 2. Verify Zero-Sync selective per-lane bus state reset leaves non-reset lane intact,
+     *    and non-vacuous wake_high_kappa_mos lowers poisoned kappa=0.12f at d_cond >= 256u */
+    ScarEngineConfig cfg;
+    scar_default_config(&cfg, 256u);
+    cfg.num_cycles = 1u;
+    cfg.base_rank  = 4u;
+    cfg.scar_rank  = 4u;
+    cfg.num_mos_experts = 4u;
+    cfg.mos_rank = 4u;
+    cfg.enable_point_3d = 0u;
+    ScarTitanCudaEngine* eng = nullptr;
+    ScarBusStateO1 st = {};
+    bool lane_ok = false, wake_ok = false;
+    float woke_kap = -1.0f, exp_kap = scar_mos_scaled_kappa_f32(cfg.d_world);
+    if (scar_titan_cuda_init_from_t0(&cfg, nullptr, 0u, nullptr, &eng) == 0 && eng != nullptr &&
+        scar_titan_cuda_bus_state_init(eng, 2u, &st) == 0) {
+        std::vector<uint8_t> seq(2u * 32u);
+        for (size_t i = 0; i < seq.size(); ++i) seq[i] = (uint8_t)('a' + (i % 20u));
+        std::vector<float> logits(2u * 32u * 256u);
+        if (scar_titan_cuda_forward_sequence(eng, &st, seq.data(), 2u, 32u, logits.data(), nullptr, nullptr, nullptr) == 0) {
+            uint8_t rmask[2] = {1u, 0u};
+            if (scar_titan_cuda_bus_state_reset_lanes_async(eng, &st, rmask, 2u) == 0 &&
+                cudaDeviceSynchronize() == cudaSuccess) {
+                uint32_t rlen_h[2] = {99u, 99u};
+                if (cudaMemcpy(rlen_h, st.recent_len, 2u * sizeof(uint32_t), cudaMemcpyDeviceToHost) == cudaSuccess) {
+                    lane_ok = (rlen_h[0] == 0u && rlen_h[1] > 0u);
+                }
+            }
+        }
+        /* Non-vacuous wake_high_kappa_mos proof: export -> poison kappa[0]=0.12f -> reload plastic -> wake -> re-export */
+        char p_wake_in[512], p_wake_out[512];
+        int pid_w = (int)getpid();
+        (void)scar_fmt_tmp_path(p_wake_in,  sizeof(p_wake_in),  "scar_g11_15_wake_in_%d.sfield.scar",  pid_w);
+        (void)scar_fmt_tmp_path(p_wake_out, sizeof(p_wake_out), "scar_g11_15_wake_out_%d.sfield.scar", pid_w);
+        if (scar_titan_cuda_anneal_and_export_v9(eng, p_wake_in) == 0) {
+            ScarMmapView mw = {};
+            if (scar_mmap_open(p_wake_in, 1, &mw) == 0) {
+                const uint8_t* kg_cptr = nullptr;
+                const ScarTensorDescV9* dkg = find_v9_desc(&mw, (uint16_t)SCAR_LID_FLOW_F_MOS_KG(0), &kg_cptr);
+                if (dkg && kg_cptr) {
+                    float* kg_mut = (float*)(void*)((uint8_t*)mw.base_ptr + dkg->byte_offset);
+                    kg_mut[0] = 0.12f;
+                    scar_test_reseal_v9_crcs((uint8_t*)mw.base_ptr, mw.byte_len);
+                }
+                scar_mmap_close(&mw);
+            }
+            ScarTitanCudaEngine* eng_w = nullptr;
+            if (scar_titan_cuda_load_plastic_v9(p_wake_in, nullptr, 4u, 0u, &eng_w) == 0 && eng_w != nullptr) {
+                if (scar_titan_cuda_wake_high_kappa_mos(eng_w) == 0 &&
+                    scar_titan_cuda_anneal_and_export_v9(eng_w, p_wake_out) == 0) {
+                    ScarMmapView mwo = {};
+                    if (scar_mmap_open(p_wake_out, 0, &mwo) == 0) {
+                        const uint8_t* kg_optr = nullptr;
+                        const ScarTensorDescV9* dkgo = find_v9_desc(&mwo, (uint16_t)SCAR_LID_FLOW_F_MOS_KG(0), &kg_optr);
+                        if (dkgo && kg_optr) {
+                            memcpy(&woke_kap, kg_optr, sizeof(float));
+                            wake_ok = (fabsf(woke_kap - exp_kap) < 1e-6f);
+                        }
+                        scar_mmap_close(&mwo);
+                    }
+                }
+                scar_titan_cuda_free(eng_w);
+            }
+        }
+        unlink(p_wake_in);
+        unlink(p_wake_out);
+        scar_titan_cuda_bus_state_free(&st);
+        scar_titan_cuda_free(eng);
+    }
+    SCAR_VERIFY(vor_ok && lane_ok && wake_ok,
+                "11.15 Titan Waves 1-3 CUDA (vor_ok=%d max_d8=%.3f max_sp=%.3f, lane_reset=%d, wake_mos=%d kap=%.5f exp=%.5f)",
+                vor_ok ? 1 : 0, max_d8_ip, max_sp_ip, lane_ok ? 1 : 0, wake_ok ? 1 : 0, woke_kap, exp_kap);
+}
+
 int main(void) {
     printf("========================================================================\n");
-    printf("  Sovereign Titan CUDA C++20 Verification Suite (Phases 2-5, Gates 1-11.14)\n");
+    printf("  Sovereign Titan CUDA C++20 Verification Suite (Phases 2-5, Gates 1-11.15)\n");
     printf("========================================================================\n");
 
     int dev_count = 0;
@@ -10921,6 +11007,7 @@ int main(void) {
     run_gate10_m4_regression_gates();
     run_gate11_m7_cuda_regression();
     run_gate11_14_paper0_upgrades();
+    run_gate11_15_titan_waves1to3_cuda();
 
     printf("\n========================================================================\n");
     printf("  Summary: %d PASSED, %d FAILED\n", g_checks_passed, g_checks_failed);

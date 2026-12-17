@@ -939,13 +939,14 @@ __global__ void scar_f2_compact_pulses_kernel(
         int32_t s_idx = d_pulse_start[p];
         int32_t e_idx = d_pulse_end[p];
 
-        /* 1. Peak surprise across pulse span + pulse start control byte (matches scar_engine_cpu.c:1010-1017!) */
+        /* 1. Mean surprise across pulse span + pulse start control byte (matches scar_engine_cpu.c & Metal MSL!) */
         if (tid == 0) {
-            float p_surp = d_surprise_bytes[s_idx];
-            for (int32_t j = s_idx + 1; j <= e_idx; ++j) {
-                if (d_surprise_bytes[j] > p_surp) p_surp = d_surprise_bytes[j];
+            float sum_s = 0.0f;
+            int32_t span_len = (e_idx >= s_idx) ? (e_idx - s_idx + 1) : 1;
+            for (int32_t j = s_idx; j <= e_idx; ++j) {
+                sum_s += d_surprise_bytes[j];
             }
-            d_pulse_surprise_out[p] = p_surp;
+            d_pulse_surprise_out[p] = sum_s / (float)span_len;
             if (d_pulse_ctrl_out) {
                 d_pulse_ctrl_out[p] = d_batch_bytes[s_idx];
             }

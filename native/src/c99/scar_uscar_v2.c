@@ -44,8 +44,8 @@ static inline int uscar_check_range(uint64_t off, size_t len, size_t file_len) {
     return (off >= 64ULL && scar_range_in_bounds_u64(off, (uint64_t)len, (uint64_t)file_len)) ? 1 : 0;
 }
 
-/* Verify USCARv2 header magic, version, structural bounds, and hdr_crc32 */
-static int uscar_v2_verify_header_crc(const uint8_t* base, size_t byte_len, UScarHeaderV2* out_hdr) {
+/* Verify USCARv2 header magic, version, structural bounds, and hdr_crc32 (single-source) */
+int uscar_v2_verify_header_crc_bytes(const uint8_t* base, size_t byte_len, UScarHeaderV2* out_hdr) {
     if (base == NULL || byte_len < sizeof(UScarHeaderV2)) {
         return -1;
     }
@@ -76,6 +76,10 @@ static int uscar_v2_verify_header_crc(const uint8_t* base, size_t byte_len, USca
         *out_hdr = hdr;
     }
     return 0;
+}
+
+static int uscar_v2_verify_header_crc(const uint8_t* base, size_t byte_len, UScarHeaderV2* out_hdr) {
+    return uscar_v2_verify_header_crc_bytes(base, byte_len, out_hdr);
 }
 
 uint32_t uscar_v2_compute_slot_crc(

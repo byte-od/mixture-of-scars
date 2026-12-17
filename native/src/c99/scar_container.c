@@ -2780,9 +2780,9 @@ void scar_default_config(ScarEngineConfig* cfg, uint32_t d_model) {
     cfg->biorth_slots = 16u;
     cfg->biorth_buckets = 4u;
     cfg->f2_max_patch_bytes = 8u;
-    cfg->f2_coalesce_theta = 0.32f;
-    cfg->s1_g0_theta = 0.18f;
-    cfg->s2_surprise_theta = 0.45f;
+    cfg->f2_coalesce_theta = 0.25f;
+    cfg->s1_g0_theta = 0.35f;
+    cfg->s2_surprise_theta = 0.60f;
     cfg->vacuum_kappa = 0.15f;
     cfg->rrr_rho_thresh = 0.65f;
     cfg->vernier_bits = 4u;
@@ -3489,8 +3489,9 @@ int scar_build_crystal_model_v9_to_alloc(
             ScarTensorDescV9* dbb = FIND_DESC(SCAR_LID_FLOW_F_MOS_B(m));
             scar_build_harmonic_unit_frame_f32((float*)(void*)(img + dp->byte_offset), (int)E, (int)dw, 3001ULL + m * 97ULL);
             float* kg = (float*)(void*)(img + dkg->byte_offset);
+            float kap_f0 = scar_mos_scaled_kappa_f32(dw);
             for (uint32_t e = 0; e < E; ++e) {
-                kg[e] = SCAR_MOS_SEED_T0_KAPPA;      /* row 0: horizon kappa */
+                kg[e] = kap_f0;                      /* row 0: dimension-scaled horizon kappa */
                 kg[E + e] = SCAR_MOS_SEED_T0_GAMMA;  /* row 1: specialist gain gamma */
             }
             uint32_t max_cols_f = (df > dw + db) ? df : (dw + db);
@@ -3532,8 +3533,9 @@ int scar_build_crystal_model_v9_to_alloc(
             ScarTensorDescV9* dbb = FIND_DESC(SCAR_LID_FLOW_W_MOS_B(m));
             scar_build_harmonic_unit_frame_f32((float*)(void*)(img + dp->byte_offset), (int)E, (int)df, 5003ULL + m * 83ULL);
             float* kg = (float*)(void*)(img + dkg->byte_offset);
+            float kap_w0 = scar_mos_scaled_kappa_f32(df);
             for (uint32_t e = 0; e < E; ++e) {
-                kg[e] = SCAR_MOS_SEED_T0_KAPPA;
+                kg[e] = kap_w0;
                 kg[E + e] = SCAR_MOS_SEED_T0_GAMMA;
             }
             uint32_t max_cols_w = (dw > df + db) ? dw : (df + db);
@@ -4661,7 +4663,7 @@ static int scar_expand_or_promote_v9_internal(
                         : ((cnt_gam_f > 0u && sum_abs_gam_f > 0.0) ? (float)(sum_abs_gam_f / (double)cnt_gam_f) : SCAR_MOS_EXPAND_FALLBACK_GAMMA);
                     if (!scar_isfinite_f32(init_gam) || init_gam <= 0.0f) init_gam = SCAR_MOS_EXPAND_FALLBACK_GAMMA;
                     /* Day-0 Zero-Shock: kappa = SCAR_MOS_EXPAND_DORMANT_KAPPA guarantees gate == 0.0f on existing macro-cycles m < M0 (even E0 == 0 -> E1 > 0),
-                     * while storing full active_mean gamma on disk; Step 1 of training wakes kappa -> SCAR_MOS_WAKE_TARGET_KAPPA! */
+                     * while storing full active_mean gamma on disk; Step 1 of training wakes kappa -> scar_mos_scaled_kappa_f32(d_cond)! */
                     float init_kap = SCAR_MOS_EXPAND_DORMANT_KAPPA;
                     if (scar_seed_collinear_mos_experts(
                             dp_f, dkg, du, da, db_p, e_copied, E1, rm,
@@ -4860,7 +4862,7 @@ static int scar_expand_or_promote_v9_internal(
                         d_base + DST_DESC(SCAR_LID_FLOW_F_MOS_A(m))->byte_offset,
                         d_base + DST_DESC(SCAR_LID_FLOW_F_MOS_B(m))->byte_offset,
                         0u, E1, rm, cfg_work.d_world, cfg_work.d_world + db1, df1,
-                        SCAR_MOS_EXPAND_ACTIVE_KAPPA, init_gam_f, 9001ULL + m * 37ULL) != 0 ||
+                        scar_mos_scaled_kappa_f32(cfg_work.d_world), init_gam_f, 9001ULL + m * 37ULL) != 0 ||
                     scar_seed_collinear_mos_experts(
                         (float*)(void*)(d_base + DST_DESC(SCAR_LID_FLOW_W_MOS_P(m))->byte_offset),
                         (float*)(void*)(d_base + DST_DESC(SCAR_LID_FLOW_W_MOS_KG(m))->byte_offset),
@@ -4868,7 +4870,7 @@ static int scar_expand_or_promote_v9_internal(
                         d_base + DST_DESC(SCAR_LID_FLOW_W_MOS_A(m))->byte_offset,
                         d_base + DST_DESC(SCAR_LID_FLOW_W_MOS_B(m))->byte_offset,
                         0u, E1, rm, df1, df1 + db1, cfg_work.d_world,
-                        SCAR_MOS_EXPAND_ACTIVE_KAPPA, init_gam_w, 9103ULL + m * 41ULL) != 0) {
+                        scar_mos_scaled_kappa_f32(df1), init_gam_w, 9103ULL + m * 41ULL) != 0) {
                     seed_err = 1;
                 }
             }

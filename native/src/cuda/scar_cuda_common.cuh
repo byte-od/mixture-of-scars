@@ -122,9 +122,10 @@ static inline cudaError_t scar_cuda_free_async(void* ptr, cudaStream_t stream) {
 #define SCAR_FULL_WARP_MASK 0xffffffffu
 
 /* Canonical UVV Sub-Voronoi Vernier Radii & Nested 16:1 Dyadic Step Sizes (0.0-ULP 4->8 Upshift!)
- * Exact IEEE-754 binary powers of two: delta_4bit = 2^{-4} = 0.0625f spans [-0.50, +0.4375]
- * inside the Gosset E8 Voronoi cell with 39% lower quantization MSE than 0.08f and 0-ULP 4<->8 nesting! */
-#define SCAR_VORONOI_DELTA_4BIT         0.0625f
+ * Exact IEEE-754 dyadic binary floats: delta_4bit = 3 * 2^{-4} = 0.1875f spans [-1.500, +1.3125]^8
+ * (8-bit delta = 3 * 2^{-8} = 0.01171875f), wide enough to cross EVERY Gosset E8 Voronoi wall
+ * (<delta, v - u> > 4.0 for D8<->D8, Spinor<->Spinor, D8<->Spinor, Vacuum) while preserving 0-ULP 4<->8 nesting! */
+#define SCAR_VORONOI_DELTA_4BIT         0.1875f
 #define SCAR_VORONOI_DELTA_8BIT         (SCAR_VORONOI_DELTA_4BIT / 16.0f)
 
 /* Dekker 2-slice FP16 split, E8 radial/subunit & Riemannian Muon compile-time constants */
@@ -167,6 +168,7 @@ static inline cudaError_t scar_cuda_free_async(void* ptr, cudaStream_t stream) {
 #define SCAR_MUON_NS_C                  2.0315f
 #define SCAR_MUON_NS_DEFAULT_STEPS      5
 #define SCAR_MUON_DEFAULT_MOMENTUM      0.90f
+#define SCAR_MUON_TRUST_REGION_REF_F32  0.05f
 #define SCAR_UVV_GRAD_PRESCALE_AMAX_F32 1.0e8f
 
 SCAR_HD void scar_uvv_vernier_bounds(
@@ -4546,7 +4548,8 @@ int cuda_cayley_adjoint_halfstep(
     const float* d_topk_gates = nullptr,
     int rb = 0,
     int K = 0,
-    int rm = 0
+    int rm = 0,
+    const uint32_t* d_N_active = nullptr
 );
 
 int cuda_mos_grouped_2bit_fwd(
@@ -4902,6 +4905,4 @@ int cuda_biorthogonal_conflict_free_tangent_merge(
 );
 
 /* Internal diagnostic for verifying O(1) macro-cycle transient sequence workspace in tests */
-size_t scar_titan_cuda_seq_arena_bytes(const ScarTitanCudaEngine* eng);
-
 #endif /* SCAR_CUDA_COMMON_CUH */

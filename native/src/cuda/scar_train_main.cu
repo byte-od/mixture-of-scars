@@ -131,6 +131,11 @@ static void scar_print_usage(const char* prog) {
     printf("  --s2-theta <float>        Override Gate S2 full-depth surprise threshold in [0.0, 2.0]\n");
     printf("  --log-every <uint>        Explicit telemetry flush interval (default: 10)\n");
     printf("  --gear-switch-step <int>  Step to shift UVV(4,0) -> UVV(8,16) + V1 (default: 25, -1 in --lean)\n");
+    printf("  --atls-every <uint>       Periodic ATLS + projector calibration interval in steps (0 = off, default: 64)\n");
+    printf("  --export-best-every <u>   Minimum step cadence between best-crystal exports (default: 1)\n");
+    printf("  --contiguous-stream       Stream contiguous per-lane slices from .scarshard (default: ON)\n");
+    printf("  --random-frontier         Use legacy random frontier batch sampling instead of contiguous streaming\n");
+    printf("  --wake-mos                Lower stale high-kappa MoS gates to dimension-scaled kappa on --resume\n");
     printf("  --rebasin-every <uint>    Periodic Sinkhorn-Knopp MoS re-basin interval in steps (0 = off, default: 0)\n");
     printf("  --resume <path>           Resume plastic training from an existing .sfield.scar v9 crystal\n");
     printf("  --shard <path>            Input .scarshard path (default: auto-synthesized UTF-8 shard)\n");
@@ -202,6 +207,13 @@ int main(int argc, char** argv) {
     uint32_t log_every       = 10u;
     int      has_gear_ovr    = 0;
     int      gear_step       = 25;
+    int      has_atls_ovr    = 0;
+    uint32_t atls_every      = 64u;
+    int      has_exp_best_ovr = 0;
+    uint32_t export_best_every = 1u;
+    int      has_stream_ovr  = 0;
+    int      contiguous_stream = 1;
+    int      wake_mos        = 0;
     uint32_t rebasin_every   = 0u;
     const char* resume_arg   = nullptr;
     const char* shard_arg    = nullptr;
@@ -348,6 +360,20 @@ int main(int argc, char** argv) {
         } else if (strcmp(argv[i], "--gear-switch-step") == 0 && i + 1 < argc) {
             if (!parse_i32_bounded("--gear-switch-step", argv[++i], -1, INT_MAX, &gear_step)) return 1;
             has_gear_ovr = 1;
+        } else if (strcmp(argv[i], "--atls-every") == 0 && i + 1 < argc) {
+            if (!parse_u32_bounded("--atls-every", argv[++i], 0u, (uint32_t)INT32_MAX, &atls_every)) return 1;
+            has_atls_ovr = 1;
+        } else if (strcmp(argv[i], "--export-best-every") == 0 && i + 1 < argc) {
+            if (!parse_u32_bounded("--export-best-every", argv[++i], 1u, (uint32_t)INT32_MAX, &export_best_every)) return 1;
+            has_exp_best_ovr = 1;
+        } else if (strcmp(argv[i], "--contiguous-stream") == 0) {
+            contiguous_stream = 1;
+            has_stream_ovr = 1;
+        } else if (strcmp(argv[i], "--random-frontier") == 0) {
+            contiguous_stream = 0;
+            has_stream_ovr = 1;
+        } else if (strcmp(argv[i], "--wake-mos") == 0) {
+            wake_mos = 1;
         } else if (strcmp(argv[i], "--rebasin-every") == 0 && i + 1 < argc) {
             if (!parse_u32_bounded("--rebasin-every", argv[++i], 0u, (uint32_t)INT32_MAX, &rebasin_every)) return 1;
         } else if (strcmp(argv[i], "--resume") == 0) {
@@ -381,8 +407,9 @@ int main(int argc, char** argv) {
         return 1;
     }
     if ((auto_grow || has_grow_ovr) &&
-        (warmup_steps > 0u || has_f2_th_ovr || has_f2_mp_ovr || has_s1_th_ovr || has_s2_th_ovr)) {
-        fprintf(stderr, "[scar_train] '--warmup-steps' and '--f2-*'/'--s1-g0-theta'/'--s2-theta' are supported in direct/resume training (not '--auto-grow').\n");
+        (warmup_steps > 0u || has_f2_th_ovr || has_f2_mp_ovr || has_s1_th_ovr || has_s2_th_ovr ||
+         has_atls_ovr || has_exp_best_ovr || has_stream_ovr || wake_mos)) {
+        fprintf(stderr, "[scar_train] '--warmup-steps', '--f2-*'/'--s1-g0-theta'/'--s2-theta', '--atls-every', '--export-best-every', '--contiguous-stream'/'--random-frontier', and '--wake-mos' are supported in direct/resume training (not '--auto-grow').\n");
         return 1;
     }
     if (auto_grow) {
@@ -814,6 +841,12 @@ int main(int argc, char** argv) {
             return cleanup_and_fail();
         }
         cfg = loaded_cfg;
+        if (wake_mos) {
+            if (scar_titan_cuda_wake_high_kappa_mos(eng) != 0) {
+                fprintf(stderr, "[scar_train] scar_titan_cuda_wake_high_kappa_mos failed.\n");
+                return cleanup_and_fail();
+            }
+        }
     }
     if (has_f2_th_ovr || has_f2_mp_ovr || has_s1_th_ovr || has_s2_th_ovr) {
         ScarEngineConfig cur_cfg;
@@ -863,9 +896,26 @@ int main(int argc, char** argv) {
         }
     }
 
+    /* Per-lane contiguous streaming cursors (avoids cross-story SCache state poisoning!) */
+    uint64_t* lane_cursors = (uint64_t*)malloc((size_t)batch_size * sizeof(uint64_t));
+    uint8_t*  lane_reset[2] = {
+        (uint8_t*)calloc((size_t)batch_size, sizeof(uint8_t)),
+        (uint8_t*)calloc((size_t)batch_size, sizeof(uint8_t))
+    };
+    if (!lane_cursors || !lane_reset[0] || !lane_reset[1]) {
+        free(lane_cursors); free(lane_reset[0]); free(lane_reset[1]);
+        fprintf(stderr, "[scar_train] OOM allocating contiguous lane cursors.\n");
+        return cleanup_and_fail();
+    }
+    for (uint32_t b = 0u; b < batch_size; ++b) lane_cursors[b] = UINT64_MAX;
+
     /* Prefetch batch 0 before entering the Zero-Sync GPU loop */
-    if (scar_shard_sample_frontier_batch(&shard_mmap, 1ULL, batch_size, seq_len, frontier_scouts, h_batch[0], h_ooc[0], nullptr) != 0) {
-        fprintf(stderr, "[scar_train] Initial scar_shard_sample_frontier_batch failed.\n");
+    int pref0_rc = contiguous_stream
+        ? scar_shard_sample_contiguous_batch(&shard_mmap, lane_cursors, batch_size, seq_len, h_batch[0], h_ooc[0], lane_reset[0])
+        : scar_shard_sample_frontier_batch(&shard_mmap, 1ULL, batch_size, seq_len, frontier_scouts, h_batch[0], h_ooc[0], nullptr);
+    if (pref0_rc != 0) {
+        free(lane_cursors); free(lane_reset[0]); free(lane_reset[1]);
+        fprintf(stderr, "[scar_train] Initial shard batch sampling failed.\n");
         return cleanup_and_fail();
     }
 
@@ -883,7 +933,9 @@ int main(int argc, char** argv) {
     float loss_final = 0.0f;
     float best_loss  = FLT_MAX;
     uint64_t best_step = 0ULL;
+    uint64_t last_best_export_step = 0ULL;
     int   has_best   = 0;
+    int   best_exported = 0;
     int train_rc = 0;
 
     for (uint32_t step = 0u; step < steps; ++step) {
@@ -900,7 +952,7 @@ int main(int argc, char** argv) {
         int cur = (int)(step & 1u);
         int nxt = cur ^ 1;
         uint64_t step1 = (uint64_t)step + 1ULL;
-        int do_heal = ((step1 % 16ULL) == 0ULL) ? 1 : 0;
+        int do_heal = (atls_every > 0u && (step1 % (uint64_t)atls_every) == 0ULL) ? 1 : 0;
 
         /* Ensure prior step's async H2D DMA from h_batch[nxt]/h_ooc[nxt] completed BEFORE we overwrite nxt below!
          * Note: waits ONLY on step-1's H2D copy event, preserving 100% overlap with step's H2D + compute kernels! */
@@ -910,6 +962,17 @@ int main(int argc, char** argv) {
                 fprintf(stderr, "[scar_train] scar_titan_cuda_wait_h2d_copy failed at step %u (rc=%d).\n", step, wrc);
                 train_rc = 1;
                 break;
+            }
+            if (contiguous_stream) {
+                int any_rst = 0;
+                for (uint32_t b = 0u; b < batch_size; ++b) {
+                    if (lane_reset[cur][b]) { any_rst = 1; break; }
+                }
+                if (any_rst && scar_titan_cuda_bus_state_reset_lanes_async(eng, &bus_state, lane_reset[cur], batch_size) != 0) {
+                    fprintf(stderr, "[scar_train] scar_titan_cuda_bus_state_reset_lanes_async failed at step %u.\n", step);
+                    train_rc = 1;
+                    break;
+                }
             }
         }
 
@@ -927,8 +990,11 @@ int main(int argc, char** argv) {
 
         /* Overlap CPU mmap batch prefetch for step + 1 while GPU executes step (h_batch[nxt] DMA is 100% retired)! */
         if (step < steps - 1u) {
-            if (scar_shard_sample_frontier_batch(&shard_mmap, step1 + 1ULL, batch_size, seq_len, frontier_scouts, h_batch[nxt], h_ooc[nxt], nullptr) != 0) {
-                fprintf(stderr, "[scar_train] scar_shard_sample_frontier_batch failed at step %llu.\n", (unsigned long long)step1);
+            int p_rc = contiguous_stream
+                ? scar_shard_sample_contiguous_batch(&shard_mmap, lane_cursors, batch_size, seq_len, h_batch[nxt], h_ooc[nxt], lane_reset[nxt])
+                : scar_shard_sample_frontier_batch(&shard_mmap, step1 + 1ULL, batch_size, seq_len, frontier_scouts, h_batch[nxt], h_ooc[nxt], nullptr);
+            if (p_rc != 0) {
+                fprintf(stderr, "[scar_train] Shard batch sampling failed at step %llu.\n", (unsigned long long)step1);
                 train_rc = 1;
                 break;
             }
@@ -944,10 +1010,9 @@ int main(int argc, char** argv) {
             }
             if (step == 0u) loss_step0 = m.loss_total;
             loss_final = m.loss_total;
-            if (scar_cli_should_update_best_cap(m.loss_tsallis_cap, has_best, best_loss)) {
-                best_loss = m.loss_tsallis_cap;
-                best_step = step1;
-                has_best  = 1;
+            const bool can_export_best = (export_best_every <= 1u || !has_best || step == steps - 1u ||
+                                          (step1 - last_best_export_step) >= (uint64_t)export_best_every);
+            if (can_export_best && scar_cli_should_update_best_cap(m.loss_tsallis_cap, has_best, best_loss)) {
                 if (scar_titan_cuda_anneal_and_export_v9(eng, best_path) != 0) {
                     fprintf(stderr, "[scar_train] Failed to export best crystal to %s at step %llu.\n",
                             best_path, (unsigned long long)step1);
@@ -961,15 +1026,21 @@ int main(int argc, char** argv) {
                         break;
                     }
                 }
+                best_loss             = m.loss_tsallis_cap;
+                best_step             = step1;
+                last_best_export_step = step1;
+                has_best              = 1;
+                best_exported         = 1;
             }
             ptrdiff_t delta_b = (ptrdiff_t)m.scache_state_bytes - (ptrdiff_t)init_scache_bytes;
-            printf("[step %4llu/%u] loss=%.4f (cap=%.4f best=%.4f ref=%.4f p1=%.4f 3d=%.4f) | pulses=%u/%u (S2=%u G0=%u) | E8_flips=%u RRR=%u | SCache_dB=%td VRAM=%.2f MiB\n",
+            printf("[step %4llu/%u] loss=%.4f (cap=%.4f best=%.4f ref=%.4f p1=%.4f 3d=%.4f) | pulses=%u/%u (S2=%u G0=%u) | E8_flips=%u RRR=%u | SCache_dB=%td VRAM=%.1f+%.1f MiB\n",
                    (unsigned long long)step1, steps,
                    m.loss_total, m.loss_tsallis_cap, has_best ? best_loss : m.loss_tsallis_cap,
                    m.loss_reflex, m.loss_p1_contrastive, m.loss_point_flow_3d,
                    m.compacted_pulses, m.total_bytes_in, m.s2_active_pulses, m.g0_bypassed_pulses,
                    m.e8_cell_transitions, m.rrr_online_drains, delta_b,
-                   (double)m.vram_allocated_bytes / (1024.0 * 1024.0));
+                   (double)m.vram_allocated_bytes / (1024.0 * 1024.0),
+                   (double)scar_titan_cuda_seq_arena_bytes(eng) / (1024.0 * 1024.0));
             if (has_stel) {
                 ScarStelTrainFrame sf;
                 memset(&sf, 0, sizeof(sf));
@@ -1020,7 +1091,7 @@ int main(int argc, char** argv) {
             fprintf(stderr, "[scar_train] Failed to anneal and export crystal to %s\n", out_path);
             train_rc = 1;
         } else {
-            if (!has_best) {
+            if (!best_exported) {
                 if (scar_copy_file_atomic(out_path, best_path) != 0) {
                     fprintf(stderr, "[scar_train] Failed to write fallback best crystal to %s\n", best_path);
                     train_rc = 1;
@@ -1043,6 +1114,9 @@ int main(int argc, char** argv) {
     }
 
     /* Release training engine, bus_state & writable .uscar mapping BEFORE loading crystal for canonical eval */
+    free(lane_cursors);
+    free(lane_reset[0]);
+    free(lane_reset[1]);
     for (int k = 0; k < 2; ++k) {
         cudaFreeHost(h_batch[k]);
         cudaFreeHost(h_ooc[k]);

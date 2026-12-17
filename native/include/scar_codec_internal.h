@@ -518,6 +518,12 @@ int uscar_v2_build_bucket_centroids_e8(
     uint8_t* out_ce8
 );
 
+int uscar_v2_verify_header_crc_bytes(
+    const uint8_t* base,
+    size_t byte_len,
+    UScarHeaderV2* out_hdr
+);
+
 /* ============================================================================
  * 4. Reference CPU Engine Image Binding & Helpers (used by scar_lean_cpu.c)
  * ============================================================================ */

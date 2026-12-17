@@ -1,6 +1,6 @@
 # Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`91` Estado 1 + `28` Estado 2 = `119` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`96` Estado 1 + `28` Estado 2 = `124` símbolos (`0` Estado 3)**
 
 ## Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
@@ -14,7 +14,7 @@
 | `SCAR_KEY_1HOP_CUR_W_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Peso `0.72f` da chave atual no binding 1-hop causal |
 | `SCAR_KEY_1HOP_PREV_W_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Peso `0.28f` da chave anterior rotacionada no binding 1-hop |
 | `SCAR_KEY_1HOP_ROLL_SHIFT` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Deslocamento `7u` da chave anterior no binding 1-hop |
-| `SCAR_RING_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Horizonte `0.20f` do anel deslizante de calota esférica |
+| `SCAR_RING_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Horizonte `0.035f` do anel deslizante de calota esférica |
 | `SCAR_RING_WSUM_EPS_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `1e-6f` de soma de pesos do `SlidingRing` |
 | `SCAR_BIORTH_HASH_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bits `8u` de hash por bucket da roda dupla biortogonal |
 | `SCAR_BIORTH_HASH_STRIDE` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Passo `8u` de projeção hash da roda dupla biortogonal |
@@ -25,7 +25,7 @@
 | `SCAR_BIORTH_ACTIVE_EXP_FLOOR` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `-100000000` de expoente de slot biortogonal ativo |
 | `SCAR_BIORTH_UNIT_EXP_BAND` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Banda `2` de expoente unitário para fast-path biortogonal |
 | `SCAR_BIORTH_EXP_CLAMP` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Clamp `150` de diferença de expoente biortogonal |
-| `SCAR_BIORTH_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Horizonte `0.15f` do portão da roda dupla biortogonal |
+| `SCAR_BIORTH_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Horizonte `0.025f` do portão da roda dupla biortogonal |
 | `SCAR_BIORTH_HGATE_GAIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Ganho `2.0f` do portão da roda dupla biortogonal |
 | `SCAR_BIORTH_DUAL_CLAMP_MAX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `1.5f` de coeficiente dual biortogonal |
 | `SCAR_CTRL_PROMPT_START_U8` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Byte de controle `0x02u` de início de prompt (`Tri-Compass`) |
@@ -47,11 +47,16 @@
 | `SCAR_GHOST_PENALTY_MAX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `1.0e6f` da penalidade anti-loop do `Ghost-Jump` |
 | `SCAR_GHOST_HPREV_N2_MIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `1e-8f` de norma quadrática de `h_prev` no anti-loop |
 | `SCAR_GHOST_VIRT_SURPRISE_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Surpresa virtual `0.50f` do lookahead `Ghost-Jump` |
-| `SCAR_GHOST_LOOP_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Horizonte `0.35f` anti-loop cosseno de estado no `Ghost-Jump` |
-| `SCAR_GHOST_TOK_REP_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Horizonte `0.50f` anti-repetição semântica de byte no `Ghost-Jump` |
-| `SCAR_GHOST_TOK_REP_WIN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Janela `8u` de histórico recente anti-loop no `Ghost-Jump` |
+| `SCAR_GHOST_LOOP_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Horizonte `0.78f` anti-loop cosseno de estado no `Ghost-Jump` |
+| `SCAR_GHOST_NGRAM_LONG_LEN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Comprimento `6u` de ciclo de frase anti-loop no `Ghost-Jump` |
+| `SCAR_GHOST_NGRAM_SHORT_LEN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Comprimento `4u` de ciclo curto anti-loop no `Ghost-Jump` |
+| `SCAR_GHOST_NGRAM_SHORT_WIN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Janela `16u` para ciclo curto de 4 bytes no `Ghost-Jump` |
 | `SCAR_GHOST_VAL_POLE_W_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Peso `0.25f` de alinhamento com `VALUE_POLE` no `Ghost-Jump` |
-| `scar_core_wy_gamma_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Retenção $\text{clamp}(1.0 - 0.02\,\beta,\, 0.5,\, 2.0)$ do `Chunkwise WY` |
+| `scar_core_wy_decay_slope_g_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Inclinação geométrica multi-escala `0.02 * 4^(-min(g,4))` por subespaço `WY` |
+| `scar_core_wy_gamma_g_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Retenção multi-escala $\text{clamp}(1.0 - s_g\,\beta,\, 0.5,\, 2.0)$ do `Chunkwise WY` |
+| `scar_core_wy_gamma_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Retenção `g=0, G=1` do `Chunkwise WY` (wrapper sobre `scar_core_wy_gamma_g_f32`) |
+| `scar_core_rrr_energy_denom_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Denominador invariante em dimensão `G * min(min(d_sub, dk), 4)` de energia `RRR` |
+| `scar_core_ghost_ngram_repeat_score_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Penalidade anti-loop por frase/n-grama (`6B`/`4B`) e run `3+` bytes idênticos no `Ghost-Jump` |
 | `scar_core_wy_beta_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Taxa de escrita $\beta$ modulada por surpresa |
 | `scar_core_wy_bus_channel` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Mapeamento canônico `(g, s) -> canal` no barramento `d_bus` |
 | `scar_core_biorth_hgate_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Portão de horizonte da roda dupla biortogonal |

@@ -1,6 +1,6 @@
 # Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`78` Estado 1 + `21` Estado 2 = `99` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`79` Estado 1 + `21` Estado 2 = `100` símbolos (`0` Estado 3)**
 
 ## Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
@@ -80,6 +80,7 @@
 | `scar_stel_read_latest` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Leitor fail-closed do frame mais recente de `.stel` |
 | `scar_stel_verify_bytes` | `native/include/scar_codec_internal.h` | C11 / C++20 | Verificador fail-closed Lei 1 de cabeçalho e payload `.stel` (`scar_cli.c` + `scar_physics_bench.c`) |
 | `uscar_v2_verify_full_bytes` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Verificador completo Lei 1 de cartuchos `.uscar v2` |
+| `uscar_v2_verify_header_crc_bytes` | `native/include/scar_codec_internal.h` | C11 / C++20 / ObjC++ | Verificador único de cabeçalho 64B + `hdr_crc32` `.uscar v2` (`scar_uscar_v2.c` + `scar_metal_infer.mm`) |
 | `uscar_v2_refresh_bucket_duals` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Atualização de polos duais `2^E` por bucket em `.uscar v2` |
 | `uscar_v2_build_bucket_centroids_e8` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Construtor de centroides `Gosset E8` dos buckets `.uscar v2` |
 | `uscar_v2_compute_slot_crc` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Computador único de `slot_crc32` (`pole` + `A` + `B`) em `.uscar v2` |

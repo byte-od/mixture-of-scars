@@ -1767,7 +1767,7 @@ static void scar_lean_wake_collinear_mos_bank(ScarLeanMosState* mb) {
         if (memcmp(mb->u_2bit + (size_t)e * exp_bytes,
                    mb->b_2bit + (size_t)e * exp_bytes,
                    exp_bytes) == 0) {
-            if (need_kap_wake) mb->kg_f32[e] = SCAR_MOS_WAKE_TARGET_KAPPA;
+            if (need_kap_wake) mb->kg_f32[e] = scar_mos_scaled_kappa_f32(mb->d_cond);
             if (need_gam_wake) mb->kg_f32[E + e] = wake_gam;
         }
     }
@@ -1794,7 +1794,7 @@ static void scar_lean_wy_advance_chunk_f32(
         const float* kc = k_all + (size_t)p * dk;
         const float* vc = v_all + (size_t)p * db;
         float bet_c = bet_all[(size_t)p * G + g];
-        float gam_c = scar_core_wy_gamma_f32(bet_c);
+        float gam_c = scar_core_wy_gamma_g_f32(bet_c, g, G);
         const float* qc = (q_all_opt != NULL) ? (q_all_opt + (size_t)p * dk) : NULL;
         float* yc = (wy_out_opt != NULL) ? (wy_out_opt + (size_t)p * db) : NULL;
 
@@ -1999,6 +1999,8 @@ int scar_lean_cpu_train_step_no_grad(
     }
 
     for (uint32_t b = 0u; b < B; ++b) {
+        uint32_t span_cnt = 0u;
+        uint32_t cur_p = 0u;
         for (uint32_t t = 0u; t < T; ++t) {
             size_t bt = (size_t)b * T + t;
             uint32_t p = byte_to_pulse[bt];
@@ -2007,15 +2009,20 @@ int scar_lean_cpu_train_step_no_grad(
             const float* rf = hf_raw + bt * df;
             const float* rw = hw_raw + bt * dw;
             if (is_break_bt[bt]) {
+                if (span_cnt > 1u) pulse_surprise[cur_p] /= (float)span_cnt;
                 memcpy(pfu, rf, df * sizeof(float));
                 memcpy(pwu, rw, dw * sizeof(float));
                 pulse_surprise[p] = surprise_bt[bt];
+                cur_p = p;
+                span_cnt = 1u;
             } else {
                 for (uint32_t d = 0u; d < df; ++d) pfu[d] = SCAR_F2_POOL_DECAY_F32 * pfu[d] + rf[d];
                 for (uint32_t d = 0u; d < dw; ++d) pwu[d] = SCAR_F2_POOL_DECAY_F32 * pwu[d] + rw[d];
-                if (surprise_bt[bt] > pulse_surprise[p]) pulse_surprise[p] = surprise_bt[bt];
+                pulse_surprise[p] += surprise_bt[bt];
+                span_cnt++;
             }
         }
+        if (span_cnt > 1u) pulse_surprise[cur_p] /= (float)span_cnt;
     }
     for (uint32_t p = 0u; p < T_pulsos; ++p) {
         scar_unit_row_2e_f32(pf_unnorm + (size_t)p * df, hf_p + (size_t)p * df, (int)df, SCAR_UNIT_NORM_EPS_F32);
@@ -2872,7 +2879,7 @@ int scar_lean_cpu_train_step_no_grad(
                     const float* kc = k_all + (size_t)p * dk;
                     const float* vc = v_all + (size_t)p * db;
                     float bet_c = bet_all[(size_t)p * G + g];
-                    float gam_c = scar_core_wy_gamma_f32(bet_c);
+                    float gam_c = scar_core_wy_gamma_g_f32(bet_c, g, G);
                     const float* w_cur = w_hist_chunk + (size_t)c * d_sub * dk;
                     float* w_nxt       = w_hist_chunk + (size_t)(c + 1u) * d_sub * dk;
 
@@ -2901,9 +2908,10 @@ int scar_lean_cpu_train_step_no_grad(
                     float* dvc = dv_all + (size_t)p * db;
 
                     float bet_c = bet_all[(size_t)p * G + g];
-                    float gam_c = scar_core_wy_gamma_f32(bet_c);
-                    float raw_gm_c = 1.0f - SCAR_WY_DECAY_SLOPE_F32 * bet_c;
-                    float dgam_dbet = (raw_gm_c > SCAR_WY_GAMMA_MIN_F32 && raw_gm_c < SCAR_WY_GAMMA_MAX_F32) ? -SCAR_WY_DECAY_SLOPE_F32 : 0.0f;
+                    float slope_g = scar_core_wy_decay_slope_g_f32(g, G);
+                    float gam_c = scar_core_wy_gamma_g_f32(bet_c, g, G);
+                    float raw_gm_c = 1.0f - slope_g * bet_c;
+                    float dgam_dbet = (raw_gm_c > SCAR_WY_GAMMA_MIN_F32 && raw_gm_c < SCAR_WY_GAMMA_MAX_F32) ? -slope_g : 0.0f;
 
                     const float* w_cur = w_hist_chunk + (size_t)c * d_sub * dk;
                     const float* w_nxt = w_hist_chunk + (size_t)(c + 1) * d_sub * dk;
