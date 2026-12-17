@@ -1,6 +1,6 @@
 # Categoria D — `Gosset E8`, `D4 VQ4`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D`** · **`209` Estado 1 + `41` Estado 2 = `250` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D`** · **`210` Estado 1 + `41` Estado 2 = `251` símbolos (`0` Estado 3)**
 
 ## Categoria D — `Gosset E8`, `D4 VQ4`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
@@ -57,6 +57,7 @@
 | `SCAR_QUANT_D4_RMS_GAIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Ganho RMS `1.10f` para candidatos/escala `D4 VQ4` (`3×`: `scar_core_quant_{build_cands3,init_scale_f32}` + `scar_scientific_2d.c`) |
 | `SCAR_QUANT_D4_MAXZ_DIV_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Divisor `3.67695526f` de pico máximo para `D4 VQ4` (`2×` em `scar_core_quant_{build_cands3,init_scale_f32}`) |
 | `scar_core_conway_sloane_encode_vec8` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Decodificador $O(8)$ Conway–Sloane `Gosset E8` fonte única (`C99/CUDA/MSL`) |
+| `scar_core_conway_sloane_encode_vec8_fast_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Codificador rápido FP32 $O(8)$ Conway–Sloane `Gosset E8` com fallback automático exato FP64 em extremos/empates (`C99/CUDA/MSL`) |
 | `scar_core_quant_safe_inv_scale_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Inversa segura de escala candidata `> 1e-35f` no quantizador Block-64 (`C99/CUDA/MSL`) |
 | `scar_core_quant_build_cands3` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Gerador único dos 3 candidatos variacionais `E8`/`D4` do quantizador Block-64 (`C99/CUDA/MSL`) |
 | `scar_core_quant_init_scale_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Seletor único de escala inicial `E8`/`D4` do quantizador Block-64 (`C99/CUDA/MSL`) |

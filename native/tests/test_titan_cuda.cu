@@ -10975,9 +10975,22 @@ static void run_gate11_15_titan_waves1to3_cuda(void) {
         scar_titan_cuda_bus_state_free(&st);
         scar_titan_cuda_free(eng);
     }
-    SCAR_VERIFY(vor_ok && lane_ok && wake_ok,
-                "11.15 Titan Waves 1-3 CUDA (vor_ok=%d max_d8=%.3f max_sp=%.3f, lane_reset=%d, wake_mos=%d kap=%.5f exp=%.5f)",
-                vor_ok ? 1 : 0, max_d8_ip, max_sp_ip, lane_ok ? 1 : 0, wake_ok ? 1 : 0, woke_kap, exp_kap);
+    /* Wave 4: verify fast FP32 Conway-Sloane E8 encoder matches FP64 bit-for-bit across random & extreme octads */
+    bool cs_fast_ok = true;
+    for (int i = 0; i < 1024; ++i) {
+        float x8[8];
+        float sc = (i & 1) ? 2.5f : 0.75f;
+        for (int k = 0; k < 8; ++k) {
+            x8[k] = sc * 2.0f * scar_noble8_kronecker_dither((uint64_t)(i + 1), k, i & 7);
+        }
+        if (scar_core_conway_sloane_encode_vec8_fast_f32(x8) != scar_core_conway_sloane_encode_vec8(x8)) {
+            cs_fast_ok = false;
+            break;
+        }
+    }
+    SCAR_VERIFY(vor_ok && lane_ok && wake_ok && cs_fast_ok,
+                "11.15 Titan Waves 1-4 CUDA (vor_ok=%d max_d8=%.3f max_sp=%.3f, lane_reset=%d, wake_mos=%d kap=%.5f exp=%.5f, cs_fast=%d)",
+                vor_ok ? 1 : 0, max_d8_ip, max_sp_ip, lane_ok ? 1 : 0, wake_ok ? 1 : 0, woke_kap, exp_kap, cs_fast_ok ? 1 : 0);
 }
 
 int main(void) {

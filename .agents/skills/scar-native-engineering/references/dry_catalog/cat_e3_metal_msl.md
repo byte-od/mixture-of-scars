@@ -1,6 +1,6 @@
 # Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`50` Estado 1 + `29` Estado 2 = `79` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`50` Estado 1 + `31` Estado 2 = `81` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
@@ -62,6 +62,8 @@
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
 | `msl_tsallis15_prob_at_generic` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`1×` em `msl_reflex_score_and_surprise_generic`) |
+| `msl_safe_state_dot_dev` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (produto interno cooperativo 1-pass `2^E`-seguro em device, `1×` em `msl_uscar_v2_query_row_o1`) |
+| `capture_uscar_verified_state` | `native/src/metal/scar_metal_infer.mm` | Já em `scar_metal_infer.mm` (helper local `2×` que captura `UScarHeaderV2` + `fstat` `ino/size/mtime/ctime` após verificação Law-1) |
 | `msl_sci2d_quant_eval_cand64` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`1×` em `msl_sci2d_quantize_blocks_impl`; promover no 2º consumidor MSL) |
 | `SCAR_MSL_RUIZ_KEY_EXP_MAX` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`2047`, `1×` em `scar_metal_sci2d_enc_ruiz_pass2_amax_kernel`) |
 | `SCAR_MSL_RUIZ_KEY_MANT_MASK` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`0x1FFFFFu`, `1×` em `scar_metal_sci2d_enc_ruiz_pass2_finalize_kernel`) |

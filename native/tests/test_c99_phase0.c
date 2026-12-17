@@ -9193,7 +9193,39 @@ static int test_gate21_titan_waves1to3_contracts(void) {
         CHECK_TRUE(hi >= 32.0f && lrm >= 1.0f, "Gate 21f HEAD_TEMP bound/lr_mult upgrade check failed");
     }
 
-    printf("[PASS] Gate 21: Titan Waves 1-3 Contracts (multi-timescale WY, dim-scaled MoS/RRR, n-gram GhostJump, contiguous shard, F2<G0<S2)\n");
+    /* 21g. Wave 4 fast FP32 Conway-Sloane E8 encoder: 0 mismatches vs FP64 across 20k vectors + adversarial extremes & ties */
+    {
+        uint32_t mis = 0u;
+        float v[8];
+        for (uint32_t i = 0u; i < 20000u; ++i) {
+            float sc = (i % 5u == 0u) ? 0.4f : ((i % 5u == 1u) ? 1.5f : ((i % 5u == 2u) ? 3.5f : ((i % 5u == 3u) ? 0.9f : 12.0f)));
+            for (int k = 0; k < 8; ++k) {
+                v[k] = sc * 2.0f * scar_noble8_kronecker_dither((uint64_t)(i + 1u), k, (int)(i & 7u));
+            }
+            if (scar_core_conway_sloane_encode_vec8_fast_f32(v) != scar_core_conway_sloane_encode_vec8(v)) {
+                mis++;
+            }
+        }
+        const float adv_cases[][8] = {
+            {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+            {-0.0f, 1e-42f, -1e-42f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f},
+            {FLT_MAX, -FLT_MAX, 1e20f, -1e20f, 0.0f, 0.0f, 0.0f, 0.0f},
+            {NAN, INFINITY, -INFINITY, 2.0f, 2.0f, 0.0f, 0.0f, 0.0f},
+            {1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f, 1.0f}, /* exact D8/Spinor/H8 boundary */
+            {2.0f, 2.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}, /* exact D8 tie */
+            {1.5f, 1.5f, 1.5f, 1.5f, 1.5f, 1.5f, 1.5f, 1.5f}, /* H8 shell */
+            {1e-13f, -1e-13f, 1e-13f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f}
+        };
+        for (size_t c = 0u; c < sizeof(adv_cases) / sizeof(adv_cases[0]); ++c) {
+            if (scar_core_conway_sloane_encode_vec8_fast_f32(adv_cases[c]) !=
+                scar_core_conway_sloane_encode_vec8(adv_cases[c])) {
+                mis++;
+            }
+        }
+        CHECK_TRUE(mis == 0u, "Gate 21g fast FP32 Conway-Sloane E8 mismatch vs FP64");
+    }
+
+    printf("[PASS] Gate 21: Titan Waves 1-4 Contracts (multi-timescale WY, dim-scaled MoS/RRR, n-gram GhostJump, contiguous shard, F2<G0<S2, E8-fast32=0-mis)\n");
     return 0;
 }
 

@@ -1,6 +1,6 @@
 # Categoria E1 — Reduções Cooperativas, Primitivas & Helpers `CUDA` (`scar_cuda_common.cuh`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E1`** · **`126` Estado 1 + `42` Estado 2 = `168` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E1`** · **`128` Estado 1 + `42` Estado 2 = `170` símbolos (`0` Estado 3)**
 
 ## Categoria E1 — Reduções Cooperativas, Primitivas & Helpers `CUDA` (`scar_cuda_common.cuh`)
 
@@ -8,6 +8,8 @@
 | Símbolo Canônico | Fonte Única | Alvos | Contrato / Papel |
 | :--- | :--- | :--- | :--- |
 | `SCAR_CUDA_CHECK` | `native/src/cuda/scar_cuda_common.cuh` | CUDA Host | Checagem fail-closed de `cudaError_t` com diagnóstico |
+| `SCAR_CUDA_FP32_FAST_AMAX_F32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Teto `1.0e6f` do caminho rápido FP32 com fallback exato FP64 em extremos (`e8_substrate.cu`, `cayley_mos_grouped.cu`) |
+| `SCAR_CUDA_FP32_FAST_AMIN_F32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Piso `1.0e-6f` anti-subnormal do caminho rápido FP32 com fallback exato FP64 (`cayley_mos_grouped.cu`) |
 | `SCAR_CUDA_ATOMIC_GRAD_CAP_FRAC_MED_F64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Fração `0.05` de guarda anti-overflow de `atomicAdd` (`3×` em 2 `.cu`) |
 | `SCAR_CUDA_ATOMIC_GRAD_CAP_FRAC_HI_F64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Fração `0.25` de guarda anti-overflow de `atomicAdd` (`4×` em 3 `.cu`) |
 | `scar_dev_atomic_grad_cap_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Teto fail-closed `frac * FLT_MAX / denom` para gradientes atômicos (`20×` em 5 `.cu`) |

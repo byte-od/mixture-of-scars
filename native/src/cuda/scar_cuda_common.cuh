@@ -29,6 +29,15 @@
 #include "scar_model_layout.h"
 #include "scar_operator_core.h"
 
+/* Single-source CUDA FP32 fast-path safe magnitude envelope (Wave 4, compile-time only):
+ * Within [1e-6f, 1e6f], 64..65536-term inner products stay <= 6.5e16 << FLT_MAX (3.4e38)
+ * and inverse norms stay >= 1e-9 >> FLT_MIN (zero FP32 overflow, zero subnormal precision loss,
+ * zero coop reduction saturation); extremes outside this envelope route cleanly to exact FP64. */
+#ifndef SCAR_CUDA_FP32_FAST_AMAX_F32
+#define SCAR_CUDA_FP32_FAST_AMAX_F32 1.0e6f
+#define SCAR_CUDA_FP32_FAST_AMIN_F32 1.0e-6f
+#endif
+
 /* Thread-safe relaxed-cached boolean environment flag probe (zero repeated getenv in hot paths) */
 static inline int scar_cuda_env_flag_cached(const char* name, int* cache_slot) {
     int v = __atomic_load_n(cache_slot, __ATOMIC_RELAXED);
@@ -3135,13 +3144,15 @@ SCAR_DEV void scar_dev_dekker_pack_l32x32_from_reg8(
         sm.zero_l[r] = (uint8_t)is_z;
     }
     #pragma unroll
-    for (int j = 0; j < 8; ++j) {
-        float vs = is_z ? 0.0f : (is_fast ? sv[j] : ((sv[j] * s1) * s2));
-        uint16_t h_u = 0u, l_u = 0u;
-        scar_dev_dekker_split_f32_to_u16(vs, &h_u, &l_u);
-        int col = j * 4 + sub;
-        sm.l_hi[r][col] = h_u;
-        sm.l_lo[r][col] = l_u;
+    for (int j = 0; j < 4; ++j) {
+        uint32_t hi2 = 0u, lo2 = 0u;
+        scar_dev_dekker_pack_pair_u32(sv[2 * j + 0], sv[2 * j + 1], is_z, is_fast, s1, s2, &hi2, &lo2);
+        int c0 = (2 * j + 0) * 4 + sub;
+        int c1 = (2 * j + 1) * 4 + sub;
+        sm.l_hi[r][c0] = (uint16_t)(hi2 & 0xFFFFu);
+        sm.l_lo[r][c0] = (uint16_t)(lo2 & 0xFFFFu);
+        sm.l_hi[r][c1] = (uint16_t)(hi2 >> 16);
+        sm.l_lo[r][c1] = (uint16_t)(lo2 >> 16);
     }
     __syncthreads();
 }
@@ -3173,12 +3184,13 @@ SCAR_DEV void scar_dev_dekker_pack_r32x64_from_reg16(
         sm.zero_r[c] = (uint8_t)is_z;
     }
     #pragma unroll
-    for (int j = 0; j < 16; ++j) {
-        float vs = is_z ? 0.0f : (is_fast ? sv[j] : ((sv[j] * s1) * s2));
-        uint16_t h_u = 0u, l_u = 0u;
-        scar_dev_dekker_split_f32_to_u16(vs, &h_u, &l_u);
-        sm.r_hi[k0 + j][c] = h_u;
-        sm.r_lo[k0 + j][c] = l_u;
+    for (int j = 0; j < 8; ++j) {
+        uint32_t hi2 = 0u, lo2 = 0u;
+        scar_dev_dekker_pack_pair_u32(sv[2 * j + 0], sv[2 * j + 1], is_z, is_fast, s1, s2, &hi2, &lo2);
+        sm.r_hi[k0 + 2 * j + 0][c] = (uint16_t)(hi2 & 0xFFFFu);
+        sm.r_lo[k0 + 2 * j + 0][c] = (uint16_t)(lo2 & 0xFFFFu);
+        sm.r_hi[k0 + 2 * j + 1][c] = (uint16_t)(hi2 >> 16);
+        sm.r_lo[k0 + 2 * j + 1][c] = (uint16_t)(lo2 >> 16);
     }
     __syncthreads();
 }

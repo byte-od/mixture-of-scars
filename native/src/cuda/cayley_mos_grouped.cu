@@ -109,13 +109,21 @@ SCAR_DEV void scar_dev_cayley_tile16_step(
 
     const int rr  = r * r;
     const int r64 = r * 64;
+    __shared__ int s_tile_fp32_ok;
     #pragma unroll 1
     for (int d0 = 0; d0 < D; d0 += 64) {
         int cnt = (D - d0 >= 64) ? 64 : (D - d0);
+        if (tid == 0) s_tile_fp32_ok = 1;
+        __syncthreads();
+        int loc_ext = 0;
         if (tid < cnt) {
-            sm.gram.x_c[tid] = cur_x[d0 + tid];
+            float xv = cur_x[d0 + tid];
+            sm.gram.x_c[tid] = xv;
+            if (!scar_isfinite_f32(xv) || fabsf(xv) > SCAR_CUDA_FP32_FAST_AMAX_F32) loc_ext = 1;
             if constexpr (IsBwd != 0) {
-                sm.gram.g_c[tid] = cur_gx[d0 + tid];
+                float gv = cur_gx[d0 + tid];
+                sm.gram.g_c[tid] = gv;
+                if (!scar_isfinite_f32(gv) || fabsf(gv) > SCAR_CUDA_FP32_FAST_AMAX_F32) loc_ext = 1;
             }
         }
         for (int idx = tid; idx < r64; idx += 128) {
@@ -123,60 +131,116 @@ SCAR_DEV void scar_dev_cayley_tile16_step(
             int ci = idx & 63;
             if (ci < cnt) {
                 size_t off = (size_t)ri * (size_t)D + (size_t)(d0 + ci);
-                sm.gram.u_c[ri][ci] = scar_dev_clamp_finite(u_tile[off], -SCAR_CAYLEY_UV_CLAMP_ABS, SCAR_CAYLEY_UV_CLAMP_ABS);
-                sm.gram.v_c[ri][ci] = scar_dev_clamp_finite(v_tile[off], -SCAR_CAYLEY_UV_CLAMP_ABS, SCAR_CAYLEY_UV_CLAMP_ABS);
+                float uv = scar_dev_clamp_finite(u_tile[off], -SCAR_CAYLEY_UV_CLAMP_ABS, SCAR_CAYLEY_UV_CLAMP_ABS);
+                float vv = scar_dev_clamp_finite(v_tile[off], -SCAR_CAYLEY_UV_CLAMP_ABS, SCAR_CAYLEY_UV_CLAMP_ABS);
+                sm.gram.u_c[ri][ci] = uv;
+                sm.gram.v_c[ri][ci] = vv;
+                if (fabsf(uv) > SCAR_CUDA_FP32_FAST_AMAX_F32 || fabsf(vv) > SCAR_CUDA_FP32_FAST_AMAX_F32) loc_ext = 1;
             } else {
                 sm.gram.u_c[ri][ci] = 0.0f;
                 sm.gram.v_c[ri][ci] = 0.0f;
             }
         }
+        if (loc_ext != 0) atomicExch(&s_tile_fp32_ok, 0);
         __syncthreads();
 
-        if (tid < r) {
-            double vx = 0.0, ux = 0.0;
-            double vg = 0.0, ug = 0.0;
-            for (int c = 0; c < cnt; ++c) {
-                double xd = (double)sm.gram.x_c[c];
-                double ud = (double)sm.gram.u_c[tid][c];
-                double vd = (double)sm.gram.v_c[tid][c];
-                vx += vd * xd;
-                ux += ud * xd;
+        /* Wave 4: Equilibrated FP32 Gram fast path (64x faster ALU on 1:64 FP64 GPUs like L4/T4!)
+         * with automatic exact FP64 fallback whenever any tile element exceeds 1e6 or is non-finite. */
+        if (s_tile_fp32_ok != 0) {
+            if (tid < r) {
+                float vx = 0.0f, ux = 0.0f;
+                float vg = 0.0f, ug = 0.0f;
+                for (int c = 0; c < cnt; ++c) {
+                    float xf = sm.gram.x_c[c];
+                    float uf = sm.gram.u_c[tid][c];
+                    float vf = sm.gram.v_c[tid][c];
+                    vx += vf * xf;
+                    ux += uf * xf;
+                    if constexpr (IsBwd != 0) {
+                        float gf = sm.gram.g_c[c];
+                        vg += vf * gf;
+                        ug += uf * gf;
+                    }
+                }
+                s_b1[tid][0] += (double)vx;
+                s_b2[tid][0] += (double)ux;
                 if constexpr (IsBwd != 0) {
-                    double gd = (double)sm.gram.g_c[c];
-                    vg += vd * gd;
-                    ug += ud * gd;
+                    s_b1[tid][1] += (double)vg;
+                    s_b2[tid][1] += (double)ug;
                 }
             }
-            s_b1[tid][0] += vx;
-            s_b2[tid][0] += ux;
-            if constexpr (IsBwd != 0) {
-                s_b1[tid][1] += vg;
-                s_b2[tid][1] += ug;
+            for (int idx = tid; idx < rr; idx += 128) {
+                int i = idx / r;
+                int j = idx - i * r;
+                float f_vu = 0.0f;
+                if (j <= i) {
+                    float f_vv = 0.0f, f_uu = 0.0f;
+                    for (int c = 0; c < cnt; ++c) {
+                        float vi_c = sm.gram.v_c[i][c];
+                        float ui_c = sm.gram.u_c[i][c];
+                        float vj_c = sm.gram.v_c[j][c];
+                        float uj_c = sm.gram.u_c[j][c];
+                        f_vu += vi_c * uj_c;
+                        f_vv += vi_c * vj_c;
+                        f_uu += ui_c * uj_c;
+                    }
+                    s_vtu[i][j] += (double)f_vu;
+                    s_vtv[i][j] += (double)f_vv;
+                    s_utu[i][j] += (double)f_uu;
+                } else {
+                    for (int c = 0; c < cnt; ++c) {
+                        f_vu += sm.gram.v_c[i][c] * sm.gram.u_c[j][c];
+                    }
+                    s_vtu[i][j] += (double)f_vu;
+                }
             }
-        }
-        for (int idx = tid; idx < rr; idx += 128) {
-            int i = idx / r;
-            int j = idx - i * r;
-            double d_vu = 0.0;
-            if (j <= i) {
-                double d_vv = 0.0, d_uu = 0.0;
+        } else {
+            if (tid < r) {
+                double vx = 0.0, ux = 0.0;
+                double vg = 0.0, ug = 0.0;
                 for (int c = 0; c < cnt; ++c) {
-                    double vi_c = (double)sm.gram.v_c[i][c];
-                    double ui_c = (double)sm.gram.u_c[i][c];
-                    double vj_c = (double)sm.gram.v_c[j][c];
-                    double uj_c = (double)sm.gram.u_c[j][c];
-                    d_vu += vi_c * uj_c;
-                    d_vv += vi_c * vj_c;
-                    d_uu += ui_c * uj_c;
+                    double xd = (double)sm.gram.x_c[c];
+                    double ud = (double)sm.gram.u_c[tid][c];
+                    double vd = (double)sm.gram.v_c[tid][c];
+                    vx += vd * xd;
+                    ux += ud * xd;
+                    if constexpr (IsBwd != 0) {
+                        double gd = (double)sm.gram.g_c[c];
+                        vg += vd * gd;
+                        ug += ud * gd;
+                    }
                 }
-                s_vtu[i][j] += d_vu;
-                s_vtv[i][j] += d_vv;
-                s_utu[i][j] += d_uu;
-            } else {
-                for (int c = 0; c < cnt; ++c) {
-                    d_vu += (double)sm.gram.v_c[i][c] * (double)sm.gram.u_c[j][c];
+                s_b1[tid][0] += vx;
+                s_b2[tid][0] += ux;
+                if constexpr (IsBwd != 0) {
+                    s_b1[tid][1] += vg;
+                    s_b2[tid][1] += ug;
                 }
-                s_vtu[i][j] += d_vu;
+            }
+            for (int idx = tid; idx < rr; idx += 128) {
+                int i = idx / r;
+                int j = idx - i * r;
+                double d_vu = 0.0;
+                if (j <= i) {
+                    double d_vv = 0.0, d_uu = 0.0;
+                    for (int c = 0; c < cnt; ++c) {
+                        double vi_c = (double)sm.gram.v_c[i][c];
+                        double ui_c = (double)sm.gram.u_c[i][c];
+                        double vj_c = (double)sm.gram.v_c[j][c];
+                        double uj_c = (double)sm.gram.u_c[j][c];
+                        d_vu += vi_c * uj_c;
+                        d_vv += vi_c * vj_c;
+                        d_uu += ui_c * uj_c;
+                    }
+                    s_vtu[i][j] += d_vu;
+                    s_vtv[i][j] += d_vv;
+                    s_utu[i][j] += d_uu;
+                } else {
+                    for (int c = 0; c < cnt; ++c) {
+                        d_vu += (double)sm.gram.v_c[i][c] * (double)sm.gram.u_c[j][c];
+                    }
+                    s_vtu[i][j] += d_vu;
+                }
             }
         }
         __syncthreads();
@@ -1570,17 +1634,47 @@ __global__ void scar_mos_grouped_2bit_accum_bwd_parallel_kernel(
                     size_t mk_base = (size_t)m * ((size_t)K * (size_t)r_m) + (size_t)s_kslot[t] * (size_t)r_m + (size_t)r0;
                     for (int rr = 0; rr < r_chunk; ++rr) {
                         size_t base_off = (mk_base + (size_t)rr) * (size_t)d_target + (size_t)d0;
-                        double p_gu = 0.0, p_gv = 0.0;
+                        float p_gu_f = 0.0f, p_gv_f = 0.0f;
+                        float g_amax = 0.0f;
                         if (d0 + lane < d_target) {
-                            p_gu += (double)scar_dev_sanitize(d_gu_mos[base_off + (size_t)lane]) * (double)u_sm.ub.u_unit[rr][lane];
-                            p_gv += (double)scar_dev_sanitize(d_gv_mos[base_off + (size_t)lane]) * (double)u_sm.ub.b_unit[rr][lane];
+                            float gu0 = scar_dev_sanitize(d_gu_mos[base_off + (size_t)lane]);
+                            float gv0 = scar_dev_sanitize(d_gv_mos[base_off + (size_t)lane]);
+                            g_amax = fmaxf(g_amax, fmaxf(fabsf(gu0), fabsf(gv0)));
+                            p_gu_f += gu0 * u_sm.ub.u_unit[rr][lane];
+                            p_gv_f += gv0 * u_sm.ub.b_unit[rr][lane];
                         }
                         if (d0 + 32 + lane < d_target) {
-                            p_gu += (double)scar_dev_sanitize(d_gu_mos[base_off + (size_t)(32 + lane)]) * (double)u_sm.ub.u_unit[rr][32 + lane];
-                            p_gv += (double)scar_dev_sanitize(d_gv_mos[base_off + (size_t)(32 + lane)]) * (double)u_sm.ub.b_unit[rr][32 + lane];
+                            float gu1 = scar_dev_sanitize(d_gu_mos[base_off + (size_t)(32 + lane)]);
+                            float gv1 = scar_dev_sanitize(d_gv_mos[base_off + (size_t)(32 + lane)]);
+                            g_amax = fmaxf(g_amax, fmaxf(fabsf(gu1), fabsf(gv1)));
+                            p_gu_f += gu1 * u_sm.ub.u_unit[rr][32 + lane];
+                            p_gv_f += gv1 * u_sm.ub.b_unit[rr][32 + lane];
                         }
-                        p_gu = scar_warp_reduce_sum_f64(p_gu);
-                        p_gv = scar_warp_reduce_sum_f64(p_gv);
+                        bool w_fp32_ok = (__all_sync(SCAR_FULL_WARP_MASK,
+                            (g_amax <= SCAR_CUDA_FP32_FAST_AMAX_F32) && scar_isfinite_f32(p_gu_f) && scar_isfinite_f32(p_gv_f)) != 0);
+                        double p_gu = 0.0, p_gv = 0.0;
+                        if (w_fp32_ok) {
+                            float rg_u = scar_warp_reduce_sum(p_gu_f);
+                            float rg_v = scar_warp_reduce_sum(p_gv_f);
+                            if (scar_isfinite_f32(rg_u) && scar_isfinite_f32(rg_v)) {
+                                p_gu = (double)rg_u;
+                                p_gv = (double)rg_v;
+                            } else {
+                                w_fp32_ok = false;
+                            }
+                        }
+                        if (!w_fp32_ok) {
+                            if (d0 + lane < d_target) {
+                                p_gu += (double)scar_dev_sanitize(d_gu_mos[base_off + (size_t)lane]) * (double)u_sm.ub.u_unit[rr][lane];
+                                p_gv += (double)scar_dev_sanitize(d_gv_mos[base_off + (size_t)lane]) * (double)u_sm.ub.b_unit[rr][lane];
+                            }
+                            if (d0 + 32 + lane < d_target) {
+                                p_gu += (double)scar_dev_sanitize(d_gu_mos[base_off + (size_t)(32 + lane)]) * (double)u_sm.ub.u_unit[rr][32 + lane];
+                                p_gv += (double)scar_dev_sanitize(d_gv_mos[base_off + (size_t)(32 + lane)]) * (double)u_sm.ub.b_unit[rr][32 + lane];
+                            }
+                            p_gu = scar_warp_reduce_sum_f64(p_gu);
+                            p_gv = scar_warp_reduce_sum_f64(p_gv);
+                        }
                         if (lane == 0) {
                             s_fgu[t][rr] = scar_dev_clamp_f64_to_f32((double)s_fgu[t][rr] + p_gu);
                             s_fgv[t][rr] = scar_dev_clamp_f64_to_f32((double)s_fgv[t][rr] + p_gv);
@@ -1606,15 +1700,39 @@ __global__ void scar_mos_grouped_2bit_accum_bwd_parallel_kernel(
                     for (int rr = 0; rr < r_chunk; ++rr) {
                         double acc_g = 0.0;
                         if (!is_b_half) {
-                            double u_unit = (double)u_sm.ub.u_unit[rr][ld];
-                            double inv_un_d = s_inv_un[rr];
-                            for (int t = 0; t < cnt_chunk; ++t) {
-                                int m = s_m[t];
-                                if (m < 0) continue;
-                                size_t r_out_idx = (size_t)s_kslot[t] * (size_t)r_m + (size_t)(r0 + rr);
-                                size_t off = ((size_t)m * ((size_t)K * (size_t)r_m) + r_out_idx) * (size_t)d_target + (size_t)d;
-                                double gu_s = (double)scar_dev_sanitize(d_gu_mos[off]);
-                                acc_g += ((double)s_rt_g[t] * inv_un_d) * (gu_s - (double)s_fgu[t][rr] * u_unit);
+                            float u_unit_f = u_sm.ub.u_unit[rr][ld];
+                            float inv_un_f = (float)s_inv_un[rr];
+                            float acc_f = 0.0f;
+                            bool fp32_ok = scar_isfinite_f32(inv_un_f) && (fabsf(inv_un_f) <= SCAR_CUDA_FP32_FAST_AMAX_F32) &&
+                                           (inv_un_f == 0.0f || fabsf(inv_un_f) >= SCAR_CUDA_FP32_FAST_AMIN_F32);
+                            if (fp32_ok) {
+                                for (int t = 0; t < cnt_chunk; ++t) {
+                                    int m = s_m[t];
+                                    if (m < 0) continue;
+                                    float rtg = s_rt_g[t];
+                                    size_t r_out_idx = (size_t)s_kslot[t] * (size_t)r_m + (size_t)(r0 + rr);
+                                    size_t off = ((size_t)m * ((size_t)K * (size_t)r_m) + r_out_idx) * (size_t)d_target + (size_t)d;
+                                    float gu_s = scar_dev_sanitize(d_gu_mos[off]);
+                                    if (fabsf(rtg) > SCAR_CUDA_FP32_FAST_AMAX_F32 || (rtg != 0.0f && fabsf(rtg) < SCAR_CUDA_FP32_FAST_AMIN_F32) ||
+                                        fabsf(gu_s) > SCAR_CUDA_FP32_FAST_AMAX_F32 || fabsf(s_fgu[t][rr]) > SCAR_CUDA_FP32_FAST_AMAX_F32) {
+                                        fp32_ok = false; break;
+                                    }
+                                    acc_f += (rtg * inv_un_f) * (gu_s - s_fgu[t][rr] * u_unit_f);
+                                }
+                            }
+                            if (fp32_ok && scar_isfinite_f32(acc_f)) {
+                                acc_g = (double)acc_f;
+                            } else {
+                                double u_unit = (double)u_unit_f;
+                                double inv_un_d = s_inv_un[rr];
+                                for (int t = 0; t < cnt_chunk; ++t) {
+                                    int m = s_m[t];
+                                    if (m < 0) continue;
+                                    size_t r_out_idx = (size_t)s_kslot[t] * (size_t)r_m + (size_t)(r0 + rr);
+                                    size_t off = ((size_t)m * ((size_t)K * (size_t)r_m) + r_out_idx) * (size_t)d_target + (size_t)d;
+                                    double gu_s = (double)scar_dev_sanitize(d_gu_mos[off]);
+                                    acc_g += ((double)s_rt_g[t] * inv_un_d) * (gu_s - (double)s_fgu[t][rr] * u_unit);
+                                }
                             }
                             double vu_d = fmin(fmax(acc_g, -atomic_cap_chunk), atomic_cap_chunk);
                             float vu = scar_dev_clamp_f64_to_f32(vu_d);
@@ -1623,15 +1741,41 @@ __global__ void scar_mos_grouped_2bit_accum_bwd_parallel_kernel(
                                 atomicAdd(&g_u_r[d], vu);
                             }
                         } else {
-                            double b_unit = (double)u_sm.ub.b_unit[rr][ld];
-                            double inv_bn_d = s_inv_bn[rr];
-                            for (int t = 0; t < cnt_chunk; ++t) {
-                                int m = s_m[t];
-                                if (m < 0) continue;
-                                size_t r_out_idx = (size_t)s_kslot[t] * (size_t)r_m + (size_t)(r0 + rr);
-                                size_t off = ((size_t)m * ((size_t)K * (size_t)r_m) + r_out_idx) * (size_t)d_target + (size_t)d;
-                                double gv_s = (double)scar_dev_sanitize(d_gv_mos[off]);
-                                acc_g += ((double)s_rt_g[t] * (double)s_sj[t][rr] * inv_bn_d) * (gv_s - (double)s_fgv[t][rr] * b_unit);
+                            float b_unit_f = u_sm.ub.b_unit[rr][ld];
+                            float inv_bn_f = (float)s_inv_bn[rr];
+                            float acc_f = 0.0f;
+                            bool fp32_ok = scar_isfinite_f32(inv_bn_f) && (fabsf(inv_bn_f) <= SCAR_CUDA_FP32_FAST_AMAX_F32) &&
+                                           (inv_bn_f == 0.0f || fabsf(inv_bn_f) >= SCAR_CUDA_FP32_FAST_AMIN_F32);
+                            if (fp32_ok) {
+                                for (int t = 0; t < cnt_chunk; ++t) {
+                                    int m = s_m[t];
+                                    if (m < 0) continue;
+                                    float rtg = s_rt_g[t];
+                                    float sjv = s_sj[t][rr];
+                                    size_t r_out_idx = (size_t)s_kslot[t] * (size_t)r_m + (size_t)(r0 + rr);
+                                    size_t off = ((size_t)m * ((size_t)K * (size_t)r_m) + r_out_idx) * (size_t)d_target + (size_t)d;
+                                    float gv_s = scar_dev_sanitize(d_gv_mos[off]);
+                                    if (fabsf(rtg) > SCAR_CUDA_FP32_FAST_AMAX_F32 || (rtg != 0.0f && fabsf(rtg) < SCAR_CUDA_FP32_FAST_AMIN_F32) ||
+                                        fabsf(sjv) > SCAR_CUDA_FP32_FAST_AMAX_F32 || (sjv != 0.0f && fabsf(sjv) < SCAR_CUDA_FP32_FAST_AMIN_F32) ||
+                                        fabsf(gv_s) > SCAR_CUDA_FP32_FAST_AMAX_F32 || fabsf(s_fgv[t][rr]) > SCAR_CUDA_FP32_FAST_AMAX_F32) {
+                                        fp32_ok = false; break;
+                                    }
+                                    acc_f += (rtg * sjv * inv_bn_f) * (gv_s - s_fgv[t][rr] * b_unit_f);
+                                }
+                            }
+                            if (fp32_ok && scar_isfinite_f32(acc_f)) {
+                                acc_g = (double)acc_f;
+                            } else {
+                                double b_unit = (double)b_unit_f;
+                                double inv_bn_d = s_inv_bn[rr];
+                                for (int t = 0; t < cnt_chunk; ++t) {
+                                    int m = s_m[t];
+                                    if (m < 0) continue;
+                                    size_t r_out_idx = (size_t)s_kslot[t] * (size_t)r_m + (size_t)(r0 + rr);
+                                    size_t off = ((size_t)m * ((size_t)K * (size_t)r_m) + r_out_idx) * (size_t)d_target + (size_t)d;
+                                    double gv_s = (double)scar_dev_sanitize(d_gv_mos[off]);
+                                    acc_g += ((double)s_rt_g[t] * (double)s_sj[t][rr] * inv_bn_d) * (gv_s - (double)s_fgv[t][rr] * b_unit);
+                                }
                             }
                             double vb_d = fmin(fmax(acc_g, -atomic_cap_chunk), atomic_cap_chunk);
                             float vb = scar_dev_clamp_f64_to_f32(vb_d);
@@ -2148,39 +2292,87 @@ __global__ void scar_fwht64_block_cayley_kernel(
         /* 1. Rotate h_in into FWHT-64 domain */
         float x_rot = scar_dev_fwht64_2stage_smem(d_h_in[idx], sgn, tid, smem64, 0);
 
-        /* 2. Unit-normalize generator block into u64 on S^63 (FP64 / 2^E safe across 1e-42 .. FLT_MAX!) */
-        double gv = (double)scar_dev_sanitize(d_g_gen[idx]);
-        double tot_g2 = scar_dev_coop64_reduce_sum_f64(gv * gv, warp, lane);
-        double inv_n = scar_unit_inv_norm_f64(tot_g2);
-        if (inv_n == 0.0 || dt_mix == 0.0f || !scar_isfinite_f32(dt_mix)) {
+        /* 2. Unit-normalize generator block into u64 on S^63 (Wave 4: FP32 fast path + exact FP64 fallback on extremes!) */
+        float gv_f = scar_dev_sanitize(d_g_gen[idx]);
+        float g_amax = scar_dev_coop64_reduce_amax_f32(fabsf(gv_f), warp, lane);
+        float x_amax = scar_dev_coop64_reduce_amax_f32(fabsf(x_rot), warp, lane);
+        if (g_amax == 0.0f || dt_mix == 0.0f || !scar_isfinite_f32(dt_mix)) {
             d_h_out[idx] = scar_dev_fwht64_2stage_smem(x_rot, sgn, tid, smem64, 1);
             continue;
         }
-        double ui = gv * inv_n;
-        s_u[tid] = ui;
-        __syncthreads();
+        bool fp32_ok = (g_amax >= SCAR_CUDA_FP32_FAST_AMIN_F32 && g_amax <= SCAR_CUDA_FP32_FAST_AMAX_F32 &&
+                        x_amax <= SCAR_CUDA_FP32_FAST_AMAX_F32 && fabsf(dt_mix) <= 1.0e3f);
+        float y_rot = 0.0f;
+        if (fp32_ok) {
+            float tot_g2_f = scar_dev_coop64_reduce_sum_f32(gv_f * gv_f, warp, lane);
+            if (tot_g2_f > 1.0e-12f && tot_g2_f < 1.0e18f) {
+                float inv_nf = rsqrtf(tot_g2_f);
+                float ui_f = gv_f * inv_nf;
+                smem64[tid] = ui_f;
+                __syncthreads();
+                float vi_f = smem64[(tid + 63) & 63];
+                __syncthreads();
+                float c_dot_f = scar_dev_coop64_reduce_sum_f32(ui_f * vi_f, warp, lane);
+                float vx_f    = scar_dev_coop64_reduce_sum_f32(vi_f * x_rot, warp, lane);
+                float ux_f    = scar_dev_coop64_reduce_sum_f32(ui_f * x_rot, warp, lane);
+                float alpha_f = 0.5f * dt_mix;
+                float m00 = 1.0f + alpha_f * c_dot_f;
+                float m01 = -alpha_f;
+                float m10 =  alpha_f;
+                float m11 = 1.0f - alpha_f * c_dot_f;
+                float det = m00 * m11 - m01 * m10;
+                if (det > 1.0e-6f && scar_isfinite_f32(det)) {
+                    float inv_det = 1.0f / det;
+                    float z1 = ( m11 * vx_f - m01 * ux_f) * inv_det;
+                    float z2 = (-m10 * vx_f + m00 * ux_f) * inv_det;
+                    float yr = x_rot - dt_mix * (ui_f * z1 - vi_f * z2);
+                    /* Law 3: CTA-uniform finiteness check via canonical coop64 reduction (0 barrier divergence!) */
+                    float bad_any = scar_dev_coop64_reduce_amax_f32(scar_isfinite_f32(yr) ? 0.0f : 1.0f, warp, lane);
+                    if (bad_any == 0.0f) {
+                        y_rot = yr;
+                    } else {
+                        fp32_ok = false;
+                    }
+                } else {
+                    fp32_ok = false;
+                }
+            } else {
+                fp32_ok = false;
+            }
+        }
+        if (!fp32_ok) {
+            double gv = (double)gv_f;
+            double tot_g2 = scar_dev_coop64_reduce_sum_f64(gv * gv, warp, lane);
+            double inv_n = scar_unit_inv_norm_f64(tot_g2);
+            if (inv_n == 0.0) {
+                d_h_out[idx] = scar_dev_fwht64_2stage_smem(x_rot, sgn, tid, smem64, 1);
+                continue;
+            }
+            double ui = gv * inv_n;
+            s_u[tid] = ui;
+            __syncthreads();
+            double vi = s_u[(tid + 63) & 63];
 
-        double vi = s_u[(tid + 63) & 63];
+            /* 3. Exact 2x2 Rank-1 Skew Cayley step: Omega = u v^T - v u^T (||u||^2 == ||v||^2 == 1.0) */
+            double a_norm = 1.0;
+            double c_dot = scar_dev_coop64_reduce_sum_f64(ui * vi, warp, lane);
+            double vx = scar_dev_coop64_reduce_sum_f64(vi * (double)x_rot, warp, lane);
+            double ux = scar_dev_coop64_reduce_sum_f64(ui * (double)x_rot, warp, lane);
 
-        /* 3. Exact 2x2 Rank-1 Skew Cayley step: Omega = u v^T - v u^T (||u||^2 == ||v||^2 == 1.0) */
-        double a_norm = 1.0;
-        double c_dot = scar_dev_coop64_reduce_sum_f64(ui * vi, warp, lane);
-        double vx = scar_dev_coop64_reduce_sum_f64(vi * (double)x_rot, warp, lane);
-        double ux = scar_dev_coop64_reduce_sum_f64(ui * (double)x_rot, warp, lane);
+            double alpha = 0.5 * (double)dt_mix;
+            double m00 = 1.0 + alpha * c_dot;
+            double m01 = -alpha * a_norm;
+            double m10 =  alpha * a_norm;
+            double m11 = 1.0 - alpha * c_dot;
+            double det = m00 * m11 - m01 * m10;
+            if (det < SCAR_BLOCK_CAYLEY_DET_EPS_F64) det = 1.0;
+            double inv_det = 1.0 / det;
 
-        double alpha = 0.5 * (double)dt_mix;
-        double m00 = 1.0 + alpha * c_dot;
-        double m01 = -alpha * a_norm;
-        double m10 =  alpha * a_norm;
-        double m11 = 1.0 - alpha * c_dot;
-        double det = m00 * m11 - m01 * m10;
-        if (det < SCAR_BLOCK_CAYLEY_DET_EPS_F64) det = 1.0;
-        double inv_det = 1.0 / det;
+            double z1 = ( m11 * vx - m01 * ux) * inv_det;
+            double z2 = (-m10 * vx + m00 * ux) * inv_det;
 
-        double z1 = ( m11 * vx - m01 * ux) * inv_det;
-        double z2 = (-m10 * vx + m00 * ux) * inv_det;
-
-        float y_rot = scar_dev_clamp_f64_to_f32((double)x_rot - (double)dt_mix * (ui * z1 - vi * z2));
+            y_rot = scar_dev_clamp_f64_to_f32((double)x_rot - (double)dt_mix * (ui * z1 - vi * z2));
+        }
 
         /* 4. Inverse FWHT-64 back to standard domain */
         d_h_out[idx] = scar_dev_fwht64_2stage_smem(y_rot, sgn, tid, smem64, 1);
@@ -2230,67 +2422,148 @@ __global__ void scar_fwht64_block_cayley_bwd_kernel(
         float sgn = d_signs_tgt ? d_signs_tgt[(b64 << 6) + (size_t)tid] : 1.0f;
 
         /* 1. Invert/pull back trailing H_1(y_rot) via H_1^{-1} = H_1^T = H_0 */
-        double y_rot  = (double)scar_dev_fwht64_2stage_smem(d_h_cur[idx], sgn, tid, smem64, 0);
-        double gy_rot = (double)scar_dev_fwht64_2stage_smem(d_grad_h_cur[idx], sgn, tid, smem64, 0);
-
-        double gv = (double)scar_dev_sanitize(d_g_gen[idx]);
-        double tot_g2 = scar_dev_coop64_reduce_sum_f64(gv * gv, warp, lane);
-        double inv_n = scar_unit_inv_norm_f64(tot_g2);
-        if (inv_n == 0.0 || dt_mix == 0.0f || !scar_isfinite_f32(dt_mix)) {
-            d_h_prev_out[idx]      = scar_dev_fwht64_2stage_smem(scar_dev_clamp_f64_to_f32(y_rot), sgn, tid, smem64, 1);
-            d_grad_h_prev_out[idx] = scar_dev_fwht64_2stage_smem(scar_dev_clamp_f64_to_f32(gy_rot), sgn, tid, smem64, 1);
+        float y_rot_f  = scar_dev_fwht64_2stage_smem(d_h_cur[idx], sgn, tid, smem64, 0);
+        float gy_rot_f = scar_dev_fwht64_2stage_smem(d_grad_h_cur[idx], sgn, tid, smem64, 0);
+        float gv_f     = scar_dev_sanitize(d_g_gen[idx]);
+        float g_amax   = scar_dev_coop64_reduce_amax_f32(fabsf(gv_f), warp, lane);
+        float yg_amax  = scar_dev_coop64_reduce_amax_f32(fmaxf(fabsf(y_rot_f), fabsf(gy_rot_f)), warp, lane);
+        if (g_amax == 0.0f || dt_mix == 0.0f || !scar_isfinite_f32(dt_mix)) {
+            d_h_prev_out[idx]      = scar_dev_fwht64_2stage_smem(y_rot_f, sgn, tid, smem64, 1);
+            d_grad_h_prev_out[idx] = scar_dev_fwht64_2stage_smem(gy_rot_f, sgn, tid, smem64, 1);
             d_grad_gen_out[idx]    = 0.0f;
             continue;
         }
-        double ui = gv * inv_n;
-        s_u[tid] = ui;
-        __syncthreads();
-        double vi = s_u[(tid + 63) & 63];
+        bool fp32_ok = (g_amax >= SCAR_CUDA_FP32_FAST_AMIN_F32 && g_amax <= SCAR_CUDA_FP32_FAST_AMAX_F32 &&
+                        yg_amax <= SCAR_CUDA_FP32_FAST_AMAX_F32 && fabsf(dt_mix) <= 1.0e3f);
+        float x_rot_out_f = 0.0f, gx_rot_out_f = 0.0f, g_gen_out_f = 0.0f;
+        if (fp32_ok) {
+            float tot_g2_f = scar_dev_coop64_reduce_sum_f32(gv_f * gv_f, warp, lane);
+            if (tot_g2_f > 1.0e-12f && tot_g2_f < 1.0e18f) {
+                float inv_nf = rsqrtf(tot_g2_f);
+                float ui_f   = gv_f * inv_nf;
+                smem64[tid] = ui_f;
+                __syncthreads();
+                float vi_f = smem64[(tid + 63) & 63];
+                __syncthreads();
 
-        double c_dot = scar_dev_coop64_reduce_sum_f64(ui * vi, warp, lane);
-        double vy    = scar_dev_coop64_reduce_sum_f64(vi * y_rot, warp, lane);
-        double uy    = scar_dev_coop64_reduce_sum_f64(ui * y_rot, warp, lane);
-        double vgy   = scar_dev_coop64_reduce_sum_f64(vi * gy_rot, warp, lane);
-        double ugy   = scar_dev_coop64_reduce_sum_f64(ui * gy_rot, warp, lane);
+                float c_dot_f = scar_dev_coop64_reduce_sum_f32(ui_f * vi_f, warp, lane);
+                float vy_f    = scar_dev_coop64_reduce_sum_f32(vi_f * y_rot_f, warp, lane);
+                float uy_f    = scar_dev_coop64_reduce_sum_f32(ui_f * y_rot_f, warp, lane);
+                float vgy_f   = scar_dev_coop64_reduce_sum_f32(vi_f * gy_rot_f, warp, lane);
+                float ugy_f   = scar_dev_coop64_reduce_sum_f32(ui_f * gy_rot_f, warp, lane);
 
-        /* 2. Solve M_rev = I_2 - alpha_fwd * Q^T P simultaneously for w_y and w_gy */
-        double dt_d = (double)scar_dev_sanitize(dt_mix);
-        double alpha_fwd = 0.5 * dt_d;
-        double r00 = 1.0 - alpha_fwd * c_dot;
-        double r01 =  alpha_fwd;
-        double r10 = -alpha_fwd;
-        double r11 = 1.0 + alpha_fwd * c_dot;
-        double det = r00 * r11 - r01 * r10;
-        double inv_det = (det > SCAR_BLOCK_CAYLEY_DET_EPS_F64) ? (1.0 / det) : 1.0;
+                float alpha_f = 0.5f * dt_mix;
+                float r00 = 1.0f - alpha_f * c_dot_f;
+                float r01 =  alpha_f;
+                float r10 = -alpha_f;
+                float r11 = 1.0f + alpha_f * c_dot_f;
+                float det = r00 * r11 - r01 * r10;
+                if (det > 1.0e-6f && scar_isfinite_f32(det)) {
+                    float inv_det = 1.0f / det;
+                    float wy1 = ( r11 * vy_f  - r01 * uy_f ) * inv_det;
+                    float wy2 = (-r10 * vy_f  + r00 * uy_f ) * inv_det;
+                    float wg1 = ( r11 * vgy_f - r01 * ugy_f) * inv_det;
+                    float wg2 = (-r10 * vgy_f + r00 * ugy_f) * inv_det;
 
-        double wy1 = ( r11 * vy  - r01 * uy ) * inv_det;
-        double wy2 = (-r10 * vy  + r00 * uy ) * inv_det;
-        double wg1 = ( r11 * vgy - r01 * ugy) * inv_det;
-        double wg2 = (-r10 * vgy + r00 * ugy) * inv_det;
+                    float p_wy = ui_f * wy1 - vi_f * wy2;
+                    float p_wg = ui_f * wg1 - vi_f * wg2;
+                    float md   = y_rot_f  + alpha_f * p_wy;
+                    float lamd = gy_rot_f + alpha_f * p_wg;
 
-        double p_wy = ui * wy1 - vi * wy2;
-        double p_wg = ui * wg1 - vi * wg2;
-        double md   = y_rot  + alpha_fwd * p_wy;
-        double lamd = gy_rot + alpha_fwd * p_wg;
+                    float xr  = y_rot_f  + dt_mix * p_wy;
+                    float gxr = gy_rot_f + dt_mix * p_wg;
 
-        double x_rot  = y_rot  + dt_d * p_wy;
-        double gx_rot = gy_rot + dt_d * p_wg;
+                    float gu_i = -dt_mix * (wy1 * lamd - wg1 * md);
+                    float gv_i =  dt_mix * (wy2 * lamd - wg2 * md);
+                    smem64[tid] = gv_i;
+                    __syncthreads();
+                    float gu_tot = gu_i + smem64[(tid + 1) & 63];
+                    __syncthreads();
 
-        /* 3. Exact generator adjoint wrt u, v, cyclic shift v[(k+1)&63] == u[k], and unit-64 Jacobian */
-        double gu_i = -dt_d * (wy1 * lamd - wg1 * md);
-        double gv_i =  dt_d * (wy2 * lamd - wg2 * md);
-        s_gv[tid] = gv_i;
-        __syncthreads();
-        double gu_tot = gu_i + s_gv[(tid + 1) & 63];
+                    float dot_gu = scar_dev_coop64_reduce_sum_f32(gu_tot * ui_f, warp, lane);
+                    float gg_i   = (gu_tot - dot_gu * ui_f) * inv_nf;
+                    /* Law 3: CTA-uniform finiteness + anti-clamp check via canonical coop64 reduction! */
+                    float lane_bad = (scar_isfinite_f32(xr) && scar_isfinite_f32(gxr) &&
+                                      scar_isfinite_f32(gg_i) && fabsf(dot_gu) < 1.0e30f) ? 0.0f : 1.0f;
+                    float bad_any = scar_dev_coop64_reduce_amax_f32(lane_bad, warp, lane);
+                    if (bad_any == 0.0f) {
+                        x_rot_out_f  = xr;
+                        gx_rot_out_f = gxr;
+                        g_gen_out_f  = gg_i;
+                    } else {
+                        fp32_ok = false;
+                    }
+                } else {
+                    fp32_ok = false;
+                }
+            } else {
+                fp32_ok = false;
+            }
+        }
+        if (!fp32_ok) {
+            double y_rot  = (double)y_rot_f;
+            double gy_rot = (double)gy_rot_f;
+            double gv     = (double)gv_f;
+            double tot_g2 = scar_dev_coop64_reduce_sum_f64(gv * gv, warp, lane);
+            double inv_n  = scar_unit_inv_norm_f64(tot_g2);
+            if (inv_n == 0.0) {
+                d_h_prev_out[idx]      = scar_dev_fwht64_2stage_smem(y_rot_f, sgn, tid, smem64, 1);
+                d_grad_h_prev_out[idx] = scar_dev_fwht64_2stage_smem(gy_rot_f, sgn, tid, smem64, 1);
+                d_grad_gen_out[idx]    = 0.0f;
+                continue;
+            }
+            double ui = gv * inv_n;
+            s_u[tid] = ui;
+            __syncthreads();
+            double vi = s_u[(tid + 63) & 63];
 
-        double dot_gu = scar_dev_coop64_reduce_sum_f64(gu_tot * ui, warp, lane);
+            double c_dot = scar_dev_coop64_reduce_sum_f64(ui * vi, warp, lane);
+            double vy    = scar_dev_coop64_reduce_sum_f64(vi * y_rot, warp, lane);
+            double uy    = scar_dev_coop64_reduce_sum_f64(ui * y_rot, warp, lane);
+            double vgy   = scar_dev_coop64_reduce_sum_f64(vi * gy_rot, warp, lane);
+            double ugy   = scar_dev_coop64_reduce_sum_f64(ui * gy_rot, warp, lane);
 
-        double g_gen_i = (gu_tot - dot_gu * ui) * inv_n;
-        d_grad_gen_out[idx] = scar_dev_clamp_f64_to_f32(g_gen_i);
+            double dt_d = (double)scar_dev_sanitize(dt_mix);
+            double alpha_fwd = 0.5 * dt_d;
+            double r00 = 1.0 - alpha_fwd * c_dot;
+            double r01 =  alpha_fwd;
+            double r10 = -alpha_fwd;
+            double r11 = 1.0 + alpha_fwd * c_dot;
+            double det = r00 * r11 - r01 * r10;
+            double inv_det = (det > SCAR_BLOCK_CAYLEY_DET_EPS_F64) ? (1.0 / det) : 1.0;
+
+            double wy1 = ( r11 * vy  - r01 * uy ) * inv_det;
+            double wy2 = (-r10 * vy  + r00 * uy ) * inv_det;
+            double wg1 = ( r11 * vgy - r01 * ugy) * inv_det;
+            double wg2 = (-r10 * vgy + r00 * ugy) * inv_det;
+
+            double p_wy = ui * wy1 - vi * wy2;
+            double p_wg = ui * wg1 - vi * wg2;
+            double md   = y_rot  + alpha_fwd * p_wy;
+            double lamd = gy_rot + alpha_fwd * p_wg;
+
+            double x_rot  = y_rot  + dt_d * p_wy;
+            double gx_rot = gy_rot + dt_d * p_wg;
+
+            double gu_i = -dt_d * (wy1 * lamd - wg1 * md);
+            double gv_i =  dt_d * (wy2 * lamd - wg2 * md);
+            s_gv[tid] = gv_i;
+            __syncthreads();
+            double gu_tot = gu_i + s_gv[(tid + 1) & 63];
+
+            double dot_gu = scar_dev_coop64_reduce_sum_f64(gu_tot * ui, warp, lane);
+
+            double g_gen_i = (gu_tot - dot_gu * ui) * inv_n;
+            g_gen_out_f  = scar_dev_clamp_f64_to_f32(g_gen_i);
+            x_rot_out_f  = scar_dev_clamp_f64_to_f32(x_rot);
+            gx_rot_out_f = scar_dev_clamp_f64_to_f32(gx_rot);
+        }
+
+        d_grad_gen_out[idx] = g_gen_out_f;
 
         /* 4. Invert/pull back leading H_0(h_prev) via H_0^{-1} = H_0^T = H_1 */
-        d_h_prev_out[idx]      = scar_dev_fwht64_2stage_smem(scar_dev_clamp_f64_to_f32(x_rot), sgn, tid, smem64, 1);
-        d_grad_h_prev_out[idx] = scar_dev_fwht64_2stage_smem(scar_dev_clamp_f64_to_f32(gx_rot), sgn, tid, smem64, 1);
+        d_h_prev_out[idx]      = scar_dev_fwht64_2stage_smem(x_rot_out_f, sgn, tid, smem64, 1);
+        d_grad_h_prev_out[idx] = scar_dev_fwht64_2stage_smem(gx_rot_out_f, sgn, tid, smem64, 1);
     }
 }
 

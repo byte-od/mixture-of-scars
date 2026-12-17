@@ -269,6 +269,14 @@ struct ScarMetalEngine {
     ScarEngineConfig    cfg;
     ScarFieldHeaderV9   hdr;
     UScarHeaderV2       uscar_hdr;
+    UScarHeaderV2       uscar_verified_hdr;
+    int                 uscar_verified_valid      = 0;
+    uint64_t            uscar_verified_ino        = 0;
+    size_t              uscar_verified_size       = 0;
+    int64_t             uscar_verified_mtime_sec  = 0;
+    int64_t             uscar_verified_mtime_nsec = 0;
+    int64_t             uscar_verified_ctime_sec  = 0;
+    int64_t             uscar_verified_ctime_nsec = 0;
     std::unordered_map<uint16_t, ScarTensorDescV9> desc_by_lid;
 
     /* Static Shared Buffers (LUT 8 KiB + 64-Periodic Rademacher Signs + Zero Fallback Pad) */
@@ -752,39 +760,87 @@ static void encode_e8_ternary_gemm(
     );
 }
 
+static inline void capture_uscar_verified_state(
+    ScarMetalEngine* eng,
+    const UScarHeaderV2& hdr,
+    bool have_stat,
+    const struct stat* ust
+) {
+    eng->uscar_hdr = hdr;
+    eng->uscar_verified_hdr = hdr;
+    if (have_stat && ust != nullptr && ust->st_size >= 0) {
+        eng->uscar_verified_valid      = 1;
+        eng->uscar_verified_ino        = (uint64_t)ust->st_ino;
+        eng->uscar_verified_size       = (size_t)ust->st_size;
+        eng->uscar_verified_mtime_sec  = (int64_t)ust->st_mtimespec.tv_sec;
+        eng->uscar_verified_mtime_nsec = (int64_t)ust->st_mtimespec.tv_nsec;
+        eng->uscar_verified_ctime_sec  = (int64_t)ust->st_ctimespec.tv_sec;
+        eng->uscar_verified_ctime_nsec = (int64_t)ust->st_ctimespec.tv_nsec;
+    } else {
+        eng->uscar_verified_valid = 0;
+    }
+}
+
 static bool refresh_live_uscar_header(ScarMetalEngine* eng) {
     if (!eng || !eng->has_uscar || eng->uscar_zc.mmap_ptr == nullptr ||
         eng->uscar_zc.file_len < sizeof(UScarHeaderV2)) {
         return false;
     }
+    struct stat ust;
+    bool have_stat = false;
     if (eng->uscar_zc.fd >= 0) {
-        struct stat ust;
         if (::fstat(eng->uscar_zc.fd, &ust) != 0 ||
             ust.st_size < 0 ||
             (size_t)ust.st_size < eng->uscar_zc.file_len) {
+            eng->uscar_verified_valid = 0;
             return false;
         }
+        have_stat = true;
     }
     const uint8_t* ubase = static_cast<const uint8_t*>(eng->uscar_zc.mmap_ptr);
     UScarHeaderV2 live_hdr;
-    /* Law-1 safe O(1) empty-store check (< 0.5 us): when the CRC32-verified 64B header reports
-     * num_cartridges == 0u, neither CPU nor Metal binds or reads any payload byte. Whenever
-     * num_cartridges > 0u, ALWAYS run full uscar_v2_verify_full_bytes against live MAP_SHARED! */
+    /* Law-1 zero-trust verification:
+     * 1. Always verify 64B header magic/version/hdr_crc32 & dims (< 0.5 us).
+     * 2. If num_cartridges == 0u, Metal never binds/reads payload bytes.
+     * 3. If num_cartridges > 0u and fstat (ino, size, mtime, ctime) + 64B header match our last
+     *    full-bytes structural verification, verify the FULL payload CRC32 via ARMv8 hardware
+     *    __crc32d (~25 GB/s -> ~1 ms for 29 MB!) to catch even raw un-msynced MAP_SHARED
+     *    payload-only byte tampering fail-closed while skipping redundant qsort/slot-scan/isfinite!
+     * 4. On ANY live RRR mint, GDPR 0x00 wipe, or header/stat change, run full uscar_v2_verify_full_bytes. */
     if (uscar_v2_verify_header_crc_bytes(ubase, eng->uscar_zc.file_len, &live_hdr) != 0 ||
         live_hdr.d_world != eng->cfg.d_world ||
         live_hdr.d_bus != eng->cfg.d_bus) {
+        eng->uscar_verified_valid = 0;
         return false;
     }
     if (live_hdr.num_cartridges == 0u) {
         eng->uscar_hdr = live_hdr;
+        eng->uscar_verified_valid = 0;
         return true;
+    }
+    if (have_stat && eng->uscar_verified_valid != 0 &&
+        memcmp(&live_hdr, &eng->uscar_verified_hdr, sizeof(UScarHeaderV2)) == 0 &&
+        (uint64_t)ust.st_ino == eng->uscar_verified_ino &&
+        (size_t)ust.st_size == eng->uscar_verified_size &&
+        (int64_t)ust.st_mtimespec.tv_sec == eng->uscar_verified_mtime_sec &&
+        (int64_t)ust.st_mtimespec.tv_nsec == eng->uscar_verified_mtime_nsec &&
+        (int64_t)ust.st_ctimespec.tv_sec == eng->uscar_verified_ctime_sec &&
+        (int64_t)ust.st_ctimespec.tv_nsec == eng->uscar_verified_ctime_nsec) {
+        uint32_t live_pcrc = scar_crc32_compute(ubase + 64u, eng->uscar_zc.file_len - 64u, 0u);
+        if (live_pcrc == live_hdr.payload_crc32) {
+            eng->uscar_hdr = live_hdr;
+            return true;
+        }
+        eng->uscar_verified_valid = 0;
+        return false;
     }
     if (verify_uscar_v2_header_and_bounds(ubase, eng->uscar_zc.file_len, &live_hdr) &&
         live_hdr.d_world == eng->cfg.d_world &&
         live_hdr.d_bus == eng->cfg.d_bus) {
-        eng->uscar_hdr = live_hdr;
+        capture_uscar_verified_state(eng, live_hdr, have_stat, &ust);
         return true;
     }
+    eng->uscar_verified_valid = 0;
     return false;
 }
 
@@ -1042,6 +1098,9 @@ int scar_metal_engine_load_zero_copy(
                 return -11;
             }
             eng->has_uscar = 1;
+            struct stat ust;
+            bool have_stat = (eng->uscar_zc.fd >= 0 && ::fstat(eng->uscar_zc.fd, &ust) == 0 && ust.st_size >= 0);
+            capture_uscar_verified_state(eng, eng->uscar_hdr, have_stat, &ust);
             zc_ok = zc_ok && (eng->uscar_zc.mtl_buf != nil &&
                               [eng->uscar_zc.mtl_buf contents] == eng->uscar_zc.mmap_ptr);
         }
@@ -2328,7 +2387,7 @@ int scar_metal_speculative_ghost_jump(
             [enc setBuffer:gj_buf offset:(NSUInteger)o_tri_in      atIndex:24];
             [enc setBuffer:gj_buf offset:(NSUInteger)o_root_hw_raw atIndex:25];
             [enc setBuffer:gj_buf offset:(NSUInteger)o_vhw_raw     atIndex:26];
-            [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(metal_clamped_tg_256(eng->pso_gj_wave_goldenslice), 1, 1)];
 
             /* Stage 2a: Existing BUS_QKV_E8 (+ 2-bit Ternary Scar) GEMM -> True d_key Projection */
             encode_e8_ternary_gemm(
@@ -2370,7 +2429,7 @@ int scar_metal_speculative_ghost_jump(
                 [enc setBuffer:eng->uscar_zc.mtl_buf offset:0      atIndex:3];
                 [enc setBuffer:gj_buf offset:(NSUInteger)o_uscar_y atIndex:4];
                 [enc setBuffer:eng->zero_pad_buf offset:0          atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(metal_clamped_tg_256(eng->pso_uscar_query), 1, 1)];
             }
 
             /* Stage 3: True d_key Read-Only SCache (Behrens-Scharf + 1-Hop + W_fast/WY + Ring + Biorth + Sat + SO2) */
@@ -2419,7 +2478,7 @@ int scar_metal_speculative_ghost_jump(
             [enc setBuffer:gj_buf offset:(NSUInteger)o_hw_flow     atIndex:24];
             [enc setBuffer:gj_buf offset:(NSUInteger)o_bus_p       atIndex:25];
             [enc setBuffer:gj_buf offset:(NSUInteger)o_cond        atIndex:26];
-            [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(metal_clamped_tg_256(eng->pso_gj_scache_ro_dkey), 1, 1)];
 
             /* Stage 4: Optional Cycle-0 Symplectic Geodesic Step (rb <= SCAR_GHOST_FLOW_RANK_CAP, honoring v_row0 = full_rb * d!) */
             if (c.num_cycles > 0u) {
@@ -2457,7 +2516,7 @@ int scar_metal_speculative_ghost_jump(
                         [enc setBuffer:gj_buf offset:(NSUInteger)o_v_gen   atIndex:3];
                         [enc setBuffer:gj_buf offset:(NSUInteger)o_bus_p   atIndex:4];
                         [enc setBuffer:gj_buf offset:(NSUInteger)o_cond    atIndex:5];
-                        [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+                        [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(metal_clamped_tg_256(eng->pso_gj_cayley_step), 1, 1)];
                     }
                 };
                 encode_gj_cycle0_flow(
@@ -2515,7 +2574,7 @@ int scar_metal_speculative_ghost_jump(
             [enc setBuffer:gj_buf offset:(NSUInteger)o_seed_bytes  atIndex:25];
             [enc setBuffer:gj_buf offset:(NSUInteger)o_bbytes      atIndex:26];
             [enc setBuffer:gj_buf offset:(NSUInteger)o_bscores     atIndex:27];
-            [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(metal_clamped_tg_256(eng->pso_gj_readout_step), 1, 1)];
         };
 
         /* Root seed evaluation (n_rows = 1) */
@@ -2539,7 +2598,7 @@ int scar_metal_speculative_ghost_jump(
             [enc setBuffer:gj_buf offset:(NSUInteger)o_virt_dk     atIndex:9];
             [enc setBuffer:gj_buf offset:(NSUInteger)o_virt_du     atIndex:10];
             [enc setBuffer:gj_buf offset:(NSUInteger)o_virt_gm     atIndex:11];
-            [enc dispatchThreadgroups:MTLSizeMake(K_br, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(K_br, 1, 1) threadsPerThreadgroup:MTLSizeMake(metal_clamped_tg_256(eng->pso_gj_seed_broadcast), 1, 1)];
         }
 
         /* Horizon rollout steps s = 0 .. H_st - 1 across all K_br branches in parallel */

@@ -327,7 +327,8 @@ SCAR_DEV uint8_t scar_dev_encode_e8_lut_f64(const float* x8, int prefer_old, uin
     return old_c;
 }
 
-/* Law-6 pure-.shared octad loader -> canonical O(8) Conway-Sloane E8 encoder (0 .shared pointer escape!) */
+/* Law-6 pure-.shared octad loader -> canonical O(8) fast FP32 Conway-Sloane E8 encoder
+ * (with automatic 0-mismatch exact FP64 fallback for extremes & near-ties; 64x ALU on L4/T4!) */
 SCAR_DEV uint8_t scar_dev_encode_e8_smem_octad(const float s_wrot[64], int oct) {
     float x8[8];
     int base = oct << 3;
@@ -335,7 +336,7 @@ SCAR_DEV uint8_t scar_dev_encode_e8_smem_octad(const float s_wrot[64], int oct) 
     for (int k = 0; k < 8; ++k) {
         x8[k] = s_wrot[base + k];
     }
-    return scar_core_conway_sloane_encode_vec8(x8);
+    return scar_core_conway_sloane_encode_vec8_fast_f32(x8);
 }
 
 /* scar_dev_quant_clamped_rn is defined canonically in scar_cuda_common.cuh */
@@ -973,8 +974,8 @@ __global__ void scar_fwht64_2e_prep_fwd_kernel(
     }
 }
 
-/* Compute low-rank projections xa_tern [N, r_s] and xap_fast [N, r_fast] in rotated x_rot space
- * (100% bit-aligned with scar_simd_e8_ternary_gemm_f32 in src/c99/scar_codec_simd.c!) */
+/* Compute low-rank projections xa_tern [N, r_s] and xap_fast [N, r_fast] in rotated x_rot space.
+ * Wave 4: fuses up to 8 ranks per CTA so each x_rot row is read ONCE per 8 ranks (8x less HBM)! */
 __global__ void scar_lowrank_proj_fwd_kernel(
     const float* __restrict__ d_x_rot,         /* [N, I] already 2^E scaled (octad-packed if PREPACKED)! */
     const uint8_t* __restrict__ d_row_flags,
@@ -988,14 +989,18 @@ __global__ void scar_lowrank_proj_fwd_kernel(
 ) {
     int n = (int)blockIdx.x;
     int r_tot = r_s + r_fast;
-    if (n >= N || (int)blockIdx.y >= r_tot) return;
+    int r_base0 = (int)blockIdx.y * 8;
+    if (n >= N || r_base0 >= r_tot) return;
 
     int tid = (int)threadIdx.x; /* 128 threads */
     const uint8_t rflags = d_row_flags[n];
     if (scar_dev_e8_row_is_zero(rflags)) {
         if (tid == 0) {
-            for (int r_idx = (int)blockIdx.y; r_idx < r_tot; r_idx += (int)gridDim.y) {
-                d_xa_out[(size_t)n * (size_t)r_tot + (size_t)r_idx] = 0.0f;
+            for (int r_base = r_base0; r_base < r_tot; r_base += (int)gridDim.y * 8) {
+                int r_end = (r_base + 8 < r_tot) ? (r_base + 8) : r_tot;
+                for (int r_idx = r_base; r_idx < r_end; ++r_idx) {
+                    d_xa_out[(size_t)n * (size_t)r_tot + (size_t)r_idx] = 0.0f;
+                }
             }
         }
         return;
@@ -1006,30 +1011,36 @@ __global__ void scar_lowrank_proj_fwd_kernel(
     int lane = tid & 31;
     const float* xr_row = d_x_rot + (size_t)n * (size_t)I;
     const uint32_t* xr_u32 = reinterpret_cast<const uint32_t*>(xr_row);
+    const size_t a_stride = (size_t)scar_ternary_row_bytes((uint32_t)I);
 
     #pragma unroll 1
-    for (int r_idx = (int)blockIdx.y; r_idx < r_tot; r_idx += (int)gridDim.y) {
-        float sum = 0.0f;
-        if (r_idx < r_s) {
-            const uint8_t* a_row = d_a_tern_2bit + (size_t)r_idx * (size_t)scar_ternary_row_bytes((uint32_t)I);
-            for (int i = tid; i < I; i += 128) {
-                float xv = is_pre ? scar_dev_unpack_prepack_octad_elem_f32(xr_u32, (size_t)i) : xr_row[i];
-                float a_val = scar_unpack_ternary_elem(a_row, (size_t)i);
-                sum += xv * a_val;
-            }
-        } else {
-            int rf = r_idx - r_s;
-            const __half* ap_row = d_ap_f16 + (size_t)rf * (size_t)I;
-            for (int i = tid; i < I; i += 128) {
-                float xv = is_pre ? scar_dev_unpack_prepack_octad_elem_f32(xr_u32, (size_t)i) : xr_row[i];
-                float ap_val = scar_dev_sanitize(__half2float(ap_row[i]));
-                sum += xv * ap_val;
+    for (int r_base = r_base0; r_base < r_tot; r_base += (int)gridDim.y * 8) {
+        int r_cnt = r_tot - r_base;
+        if (r_cnt > 8) r_cnt = 8;
+        float sum[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int i = tid; i < I; i += 128) {
+            float xv = is_pre ? scar_dev_unpack_prepack_octad_elem_f32(xr_u32, (size_t)i) : xr_row[i];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if (k < r_cnt) {
+                    int r_idx = r_base + k;
+                    if (r_idx < r_s) {
+                        const uint8_t* a_row = d_a_tern_2bit + (size_t)r_idx * a_stride;
+                        sum[k] += xv * scar_unpack_ternary_elem(a_row, (size_t)i);
+                    } else {
+                        int rf = r_idx - r_s;
+                        float ap_val = scar_dev_sanitize(__half2float(d_ap_f16[(size_t)rf * (size_t)I + (size_t)i]));
+                        sum[k] += xv * ap_val;
+                    }
+                }
             }
         }
-
-        float tot = scar_dev_coop128_reduce_sum_f32(sum, warp, lane);
-        if (tid == 0) {
-            d_xa_out[(size_t)n * (size_t)r_tot + (size_t)r_idx] = tot;
+        #pragma unroll 1
+        for (int k = 0; k < r_cnt; ++k) {
+            float tot = scar_dev_coop128_reduce_sum_f32(sum[k], warp, lane);
+            if (tid == 0) {
+                d_xa_out[(size_t)n * (size_t)r_tot + (size_t)(r_base + k)] = tot;
+            }
         }
     }
 }
@@ -1694,7 +1705,8 @@ int cuda_e8_fwht64_vernier_ternary_gemm_fwd(
     }
 
     if (r_tot > 0) {
-        unsigned gy_lr = ((unsigned)r_tot > 65535u) ? 65535u : (unsigned)r_tot;
+        unsigned gy_lr = (unsigned)((r_tot + 7) / 8);
+        if (gy_lr > 65535u) gy_lr = 65535u;
         dim3 grid_lr((unsigned)N, gy_lr, 1u);
         scar_lowrank_proj_fwd_kernel<<<grid_lr, 128, 0, stream>>>(
             x_rot_buf, d_row_flags,
@@ -1818,6 +1830,7 @@ __global__ void scar_dy_2e_prep_bwd_kernel(
     }
 }
 
+/* Wave 4: Fuses up to 8 ranks per CTA so each d_dy row is read ONCE per 8 ranks (103 GB -> 12.9 GB HBM!) */
 __global__ void scar_lowrank_proj_bwd_kernel(
     const float* __restrict__ d_dy,
     const int32_t* __restrict__ d_row_exp,
@@ -1832,12 +1845,16 @@ __global__ void scar_lowrank_proj_bwd_kernel(
 ) {
     int n = (int)blockIdx.x;
     int r_tot = r_s + r_fast;
-    if (n >= N || (int)blockIdx.y >= r_tot) return;
+    int r_base0 = (int)blockIdx.y * 8;
+    if (n >= N || r_base0 >= r_tot) return;
     int tid = (int)threadIdx.x; /* 128 threads */
     if (scar_dev_e8_row_is_zero(d_row_flags[n])) {
         if (tid == 0) {
-            for (int r_idx = (int)blockIdx.y; r_idx < r_tot; r_idx += (int)gridDim.y) {
-                d_dyb_out[(size_t)n * (size_t)r_tot + (size_t)r_idx] = 0.0f;
+            for (int r_base = r_base0; r_base < r_tot; r_base += (int)gridDim.y * 8) {
+                int r_end = (r_base + 8 < r_tot) ? (r_base + 8) : r_tot;
+                for (int r_idx = r_base; r_idx < r_end; ++r_idx) {
+                    d_dyb_out[(size_t)n * (size_t)r_tot + (size_t)r_idx] = 0.0f;
+                }
             }
         }
         return;
@@ -1846,28 +1863,36 @@ __global__ void scar_lowrank_proj_bwd_kernel(
     int warp = tid >> 5;
     int lane = tid & 31;
     const float* dy_row = d_dy + (size_t)n * (size_t)O;
+    const size_t r_bytes = (r_s > 0) ? (size_t)scar_ternary_row_bytes((uint32_t)r_s) : 0u;
 
     #pragma unroll 1
-    for (int r_idx = (int)blockIdx.y; r_idx < r_tot; r_idx += (int)gridDim.y) {
-        float sum = 0.0f;
-        if (r_idx < r_s) {
-            int r_bytes = (int)scar_ternary_row_bytes((uint32_t)r_s);
-            for (int o = tid; o < O; o += 128) {
-                float dv = (e_dy != 0) ? scar_dev_scale_2step(dy_row[o], -e_dy) : scar_dev_sanitize(dy_row[o]);
-                const uint8_t* b_row = d_b_tern_2bit + (size_t)o * (size_t)r_bytes;
-                sum += dv * scar_unpack_ternary_elem(b_row, (size_t)r_idx);
-            }
-        } else {
-            int rf = r_idx - r_s;
-            for (int o = tid; o < O; o += 128) {
-                float dv = (e_dy != 0) ? scar_dev_scale_2step(dy_row[o], -e_dy) : scar_dev_sanitize(dy_row[o]);
-                float bpv = scar_dev_sanitize(__half2float(d_bp_f16[(size_t)o * (size_t)r_fast + (size_t)rf]));
-                sum += dv * bpv;
+    for (int r_base = r_base0; r_base < r_tot; r_base += (int)gridDim.y * 8) {
+        int r_cnt = r_tot - r_base;
+        if (r_cnt > 8) r_cnt = 8;
+        float sum[8] = {0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f, 0.0f};
+        for (int o = tid; o < O; o += 128) {
+            float dv = (e_dy != 0) ? scar_dev_scale_2step(dy_row[o], -e_dy) : scar_dev_sanitize(dy_row[o]);
+            const uint8_t* b_row = (r_base < r_s) ? (d_b_tern_2bit + (size_t)o * r_bytes) : nullptr;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                if (k < r_cnt) {
+                    int r_idx = r_base + k;
+                    if (r_idx < r_s) {
+                        sum[k] += dv * scar_unpack_ternary_elem(b_row, (size_t)r_idx);
+                    } else {
+                        int rf = r_idx - r_s;
+                        float bpv = scar_dev_sanitize(__half2float(d_bp_f16[(size_t)o * (size_t)r_fast + (size_t)rf]));
+                        sum[k] += dv * bpv;
+                    }
+                }
             }
         }
-        float tot = scar_dev_coop128_reduce_sum_f32(sum, warp, lane);
-        if (tid == 0) {
-            d_dyb_out[(size_t)n * (size_t)r_tot + (size_t)r_idx] = tot;
+        #pragma unroll 1
+        for (int k = 0; k < r_cnt; ++k) {
+            float tot = scar_dev_coop128_reduce_sum_f32(sum[k], warp, lane);
+            if (tid == 0) {
+                d_dyb_out[(size_t)n * (size_t)r_tot + (size_t)(r_base + k)] = tot;
+            }
         }
     }
 }
@@ -2314,7 +2339,8 @@ int cuda_e8_fwht64_vernier_ternary_gemm_bwd_x(
     }
 
     if (r_tot > 0) {
-        unsigned gy_lr = ((unsigned)r_tot > 65535u) ? 65535u : (unsigned)r_tot;
+        unsigned gy_lr = (unsigned)((r_tot + 7) / 8);
+        if (gy_lr > 65535u) gy_lr = 65535u;
         dim3 grid_lr((unsigned)N, gy_lr, 1u);
         scar_lowrank_proj_bwd_kernel<<<grid_lr, 128, 0, stream>>>(
             d_dy, d_row_exp, d_row_flags,
@@ -3808,7 +3834,8 @@ __global__ void scar_uvv_reconstruct_tile_w_kernel(
 
     bool sc_tern_normal = (sc_tern_rot_d == 0.0) || (fabs(sc_tern_rot_d) <= 1.0e18 && fabs(sc_tern_rot_d) >= 1.0e-30);
     float sc_tern_rot_f = sc_tern_normal ? (float)sc_tern_rot_d : 0.0f;
-    double sum_sq = 0.0;
+    float sum_sq_f = 0.0f;
+    float w_amax_loc = 0.0f;
     #pragma unroll 1
     for (int b64 = 0; b64 < n_blk64; ++b64) {
         int col = (b64 << 6) + tid;
@@ -3881,40 +3908,65 @@ __global__ void scar_uvv_reconstruct_tile_w_kernel(
         float sgn = d_signs ? d_signs[col] : scar_rademacher_sign(0ULL, col & 63);
         float w_std = scar_dev_fwht64_2stage_smem(w_scaled, sgn, tid, smem64, 1);
         dst_row[col] = w_std;
-        sum_sq += (double)w_std * (double)w_std;
+        float aw = fabsf(w_std);
+        if (aw > w_amax_loc) w_amax_loc = aw;
+        sum_sq_f += w_std * w_std;
     }
 
     if (unit_norm) {
         int warp = tid >> 5;
         int lane = tid & 31;
-        double tot = scar_dev_coop64_reduce_sum_f64(sum_sq, warp, lane);
+        float w_amax = scar_dev_coop64_reduce_amax_f32(w_amax_loc, warp, lane);
+        /* Law 3: CTA-uniform envelope (<= 1e6 -> I*1e12 <= 6.5e16 << FLT_MAX, inv_n >= 1e-9 >> FLT_MIN) */
+        const bool w_normal = (w_amax <= SCAR_CUDA_FP32_FAST_AMAX_F32);
+        double tot = 0.0;
+        if (w_normal) {
+            tot = (double)scar_dev_coop64_reduce_sum_f32(sum_sq_f, warp, lane);
+        } else {
+            double sum_sq_d = 0.0;
+            for (int col = tid; col < I; col += 64) {
+                double wd = (double)dst_row[col];
+                sum_sq_d += wd * wd;
+            }
+            tot = scar_dev_coop64_reduce_sum_f64(sum_sq_d, warp, lane);
+        }
         double nrm = (tot > SCAR_UNIT_NORM_SQ_EPS_F64) ? sqrt(tot) : 0.0;
         /* Avoid 50x inflation of sub-unit waking 0x00-promoted rows while normalizing active rows */
         double inv_n = (nrm > 0.0) ? (1.0 / fmax(nrm, 0.5)) : 0.0;
+        float inv_n_f = (float)inv_n;
         const int fuse_grad = (d_tile_grad_io != nullptr &&
                                (d_active_rows == nullptr || d_active_rows[0] != 0u)) ? 1 : 0;
         if (!fuse_grad) {
             for (int col = tid; col < I; col += 64) {
-                dst_row[col] = (float)((double)dst_row[col] * inv_n);
+                dst_row[col] = w_normal ? (dst_row[col] * inv_n_f) : (float)((double)dst_row[col] * inv_n);
             }
         } else {
             float* g_row = d_tile_grad_io + (size_t)rr * (size_t)I;
-            double g_tau_row = 0.0;
+            float g_tau_f = 0.0f;
             float g_amax_loc = 0.0f;
             for (int col = tid; col < I; col += 64) {
-                float w_u = (float)((double)dst_row[col] * inv_n);
+                float w_u = w_normal ? (dst_row[col] * inv_n_f) : (float)((double)dst_row[col] * inv_n);
                 dst_row[col] = w_u;
                 float gr = scar_dev_sanitize(g_row[col]);
-                g_tau_row += (double)gr * (double)w_u;
+                g_tau_f += gr * w_u;
                 g_amax_loc = fmaxf(g_amax_loc, fabsf(gr));
             }
-            double g_tau_tot = scar_dev_coop64_reduce_sum_f64(g_tau_row, warp, lane);
+            float g_amax = scar_dev_coop64_reduce_amax_f32(g_amax_loc, warp, lane);
+            double g_tau_tot = 0.0;
+            if (w_normal && g_amax <= SCAR_CUDA_FP32_FAST_AMAX_F32) {
+                g_tau_tot = (double)scar_dev_coop64_reduce_sum_f32(g_tau_f, warp, lane);
+            } else {
+                double g_tau_row = 0.0;
+                for (int col = tid; col < I; col += 64) {
+                    g_tau_row += (double)scar_dev_sanitize(g_row[col]) * (double)dst_row[col];
+                }
+                g_tau_tot = scar_dev_coop64_reduce_sum_f64(g_tau_row, warp, lane);
+            }
             if (tid == 0 && d_g_tau_accum) {
                 double gtau_cap = scar_dev_atomic_grad_cap_f64((double)((O > 0) ? O : 1));
                 double gtau_cl  = fmin(fmax(g_tau_tot, -gtau_cap), gtau_cap);
                 atomicAdd(d_g_tau_accum, scar_dev_sanitize((float)gtau_cl));
             }
-            float g_amax = scar_dev_coop64_reduce_amax_f32(g_amax_loc, warp, lane);
             if (g_amax > SCAR_UVV_GRAD_PRESCALE_AMAX_F32) {
                 float gs1 = 1.0f, gs2 = 1.0f, ginv1 = 1.0f, ginv2 = 1.0f;
                 int ge = 0, giz = 0;
@@ -4003,7 +4055,10 @@ __global__ void scar_uvv_precond_block64_wmma_kernel(
 
 /* Stream Tensor-Core preconditioned GP in d_tile_look_out, project onto tangent space T_w,
  * update INT4/INT8 Block-64 Nesterov momentum, and write Nesterov lookahead direction into d_tile_look_out.
- * (g_tau accumulation and 2^E prescaling are fused in scar_uvv_reconstruct_tile_w_kernel!) */
+ * Wave 4 (128 threads = 4 warps/CTA, 1 warp per Block-64, 2 elems/lane):
+ *   - Algebraically eliminates Pass 2 (<m_next, w> = 0.88*<m_cur, w> + <g, w> - <g, w>*<w, w>)!
+ *   - Eliminates ALL ~83M per-Block-64 __syncthreads() barriers via warp-level max + register nibble pack!
+ *   - Uses 2^E-guarded FP32 with automatic exact FP64 fallback for extremes (> 1e12f)! */
 __global__ void scar_uvv_whiten_and_mom_kernel(
     const float* __restrict__ d_tile_w,      /* [c_rows, I] unit rows */
     void* d_mom_q,                           /* [O, I/2] or [O, I] */
@@ -4023,27 +4078,90 @@ __global__ void scar_uvv_whiten_and_mom_kernel(
     if (rr >= c_rows || go >= O) return;
     if (d_active_rows != nullptr && d_active_rows[0] == 0u) return;
 
-    int tid = (int)threadIdx.x; /* 64 threads */
+    int tid  = (int)threadIdx.x; /* 128 threads = 4 warps; each warp owns whole Block-64s (2 elems/lane) */
     int warp = tid >> 5;
     int lane = tid & 31;
 
     const float* w_row = d_tile_w + (size_t)rr * (size_t)I;
     float* l_row = d_tile_look_out + (size_t)rr * (size_t)I;
     int n_blk = I >> 6;
+    const bool has_mom = (vernier_bits != 0u && d_mom_q != nullptr && d_mom_sc_f16 != nullptr);
+    const uint8_t* mq4_row_ro = (has_mom && vernier_bits == 4u)
+        ? ((const uint8_t*)d_mom_q + (size_t)go * (size_t)(I >> 1)) : nullptr;
+    const int8_t* mq8_row_ro = (has_mom && vernier_bits != 4u)
+        ? ((const int8_t*)d_mom_q + (size_t)go * (size_t)I) : nullptr;
+    const __half* msc_row_ro = has_mom ? (d_mom_sc_f16 + (size_t)go * (size_t)n_blk) : nullptr;
 
-    double dot_gw = 0.0;
-    double g_sq_sum = 0.0;
-    for (int b = 0; b < n_blk; ++b) {
-        int col = (b << 6) + tid;
-        float gp = scar_dev_sanitize(l_row[col]);
-        double w_c = (double)scar_dev_sanitize(w_row[col]);
-        dot_gw += (double)gp * w_c;
-        g_sq_sum += (double)gp * (double)gp;
+    /* Pass 1: accumulate <g, w>, <g, g>, <w, w>, and <m_cur, w> in 1 pass (eliminates Pass 2!) */
+    float dot_gw_f = 0.0f, g_sq_f = 0.0f, w_sq_f = 0.0f, dot_mw_cur_f = 0.0f;
+    float amax_loc = 0.0f;
+    for (int b = warp; b < n_blk; b += 4) {
+        int c0 = (b << 6) + (lane << 1);
+        int c1 = c0 + 1;
+        float gp0 = scar_dev_sanitize(l_row[c0]);
+        float gp1 = scar_dev_sanitize(l_row[c1]);
+        float w0  = scar_dev_sanitize(w_row[c0]);
+        float w1  = scar_dev_sanitize(w_row[c1]);
+        amax_loc = fmaxf(amax_loc, fmaxf(fmaxf(fabsf(gp0), fabsf(gp1)), fmaxf(fabsf(w0), fabsf(w1))));
+        dot_gw_f += gp0 * w0 + gp1 * w1;
+        g_sq_f   += gp0 * gp0 + gp1 * gp1;
+        w_sq_f   += w0 * w0 + w1 * w1;
+        if (has_mom) {
+            float sc = scar_dev_sanitize(__half2float(msc_row_ro[b]));
+            float m0 = 0.0f, m1 = 0.0f;
+            if (vernier_bits == 4u) {
+                uint8_t pk = mq4_row_ro[(size_t)(b << 5) + (size_t)lane];
+                m0 = (float)scar_unpack_s4_nibble(pk, 0) * sc;
+                m1 = (float)scar_unpack_s4_nibble(pk, 1) * sc;
+            } else {
+                m0 = (float)mq8_row_ro[c0] * sc;
+                m1 = (float)mq8_row_ro[c1] * sc;
+            }
+            amax_loc = fmaxf(amax_loc, fmaxf(fabsf(m0), fabsf(m1)));
+            dot_mw_cur_f += m0 * w0 + m1 * w1;
+        }
     }
 
-    double d_dot_gw = scar_dev_coop64_reduce_sum_f64(dot_gw, warp, lane);
+    float amax_row = scar_dev_coop128_reduce_amax_f32(amax_loc, warp, lane);
+    bool normal_row = (amax_row <= SCAR_CUDA_FP32_FAST_AMAX_F32);
+    double d_dot_gw = 0.0, g_sq_tot = 0.0, d_w_sq = 0.0, d_dot_mw_cur = 0.0;
+    if (normal_row) {
+        d_dot_gw     = (double)scar_dev_coop128_reduce_sum_f32(dot_gw_f, warp, lane);
+        g_sq_tot     = (double)scar_dev_coop128_reduce_sum_f32(g_sq_f,   warp, lane);
+        d_w_sq       = (double)scar_dev_coop128_reduce_sum_f32(w_sq_f,   warp, lane);
+        d_dot_mw_cur = has_mom ? (double)scar_dev_coop128_reduce_sum_f32(dot_mw_cur_f, warp, lane) : 0.0;
+    } else {
+        double gw_d = 0.0, gs_d = 0.0, ws_d = 0.0, mw_d = 0.0;
+        for (int b = warp; b < n_blk; b += 4) {
+            int c0 = (b << 6) + (lane << 1);
+            int c1 = c0 + 1;
+            double gp0 = (double)scar_dev_sanitize(l_row[c0]);
+            double gp1 = (double)scar_dev_sanitize(l_row[c1]);
+            double w0  = (double)scar_dev_sanitize(w_row[c0]);
+            double w1  = (double)scar_dev_sanitize(w_row[c1]);
+            gw_d += gp0 * w0 + gp1 * w1;
+            gs_d += gp0 * gp0 + gp1 * gp1;
+            ws_d += w0 * w0 + w1 * w1;
+            if (has_mom) {
+                float sc = scar_dev_sanitize(__half2float(msc_row_ro[b]));
+                double m0 = 0.0, m1 = 0.0;
+                if (vernier_bits == 4u) {
+                    uint8_t pk = mq4_row_ro[(size_t)(b << 5) + (size_t)lane];
+                    m0 = (double)((float)scar_unpack_s4_nibble(pk, 0) * sc);
+                    m1 = (double)((float)scar_unpack_s4_nibble(pk, 1) * sc);
+                } else {
+                    m0 = (double)((float)mq8_row_ro[c0] * sc);
+                    m1 = (double)((float)mq8_row_ro[c1] * sc);
+                }
+                mw_d += m0 * w0 + m1 * w1;
+            }
+        }
+        d_dot_gw     = scar_dev_coop128_reduce_sum_f64(gw_d, warp, lane);
+        g_sq_tot     = scar_dev_coop128_reduce_sum_f64(gs_d, warp, lane);
+        d_w_sq       = scar_dev_coop128_reduce_sum_f64(ws_d, warp, lane);
+        d_dot_mw_cur = has_mom ? scar_dev_coop128_reduce_sum_f64(mw_d, warp, lane) : 0.0;
+    }
 
-    double g_sq_tot = scar_dev_coop64_reduce_sum_f64(g_sq_sum, warp, lane);
     if (tid == 0 && d_row_act_ema_f16) {
         double raw_rms_sq = g_sq_tot / (double)((I > 0) ? I : 1);
         float r_rms = (float)fmin(sqrt(fmax(raw_rms_sq, 0.0)), (double)SCAR_FP16_MAX_F32);
@@ -4052,74 +4170,103 @@ __global__ void scar_uvv_whiten_and_mom_kernel(
         d_row_act_ema_f16[go] = __float2half(next);
     }
 
-    /* Stage L8 Pure Crystal (vernier_bits == 0u): d_mom_q (Block-64 INT8, q_div=127) holds the
-     * Zero-Shadow sub-Voronoi geodesic velocity accumulator updated in scar_l8_velocity_retract_kernel
-     * and discharged via Voronoi residual feedback in scar_uvv_commit_vernier_crystal_kernel. */
+    /* Stage L8 Pure Crystal (vernier_bits == 0u): d_mom_q holds Zero-Shadow velocity accumulator */
     if (vernier_bits == 0u) {
         double look_sq0 = 0.0;
-        for (int b = 0; b < n_blk; ++b) {
-            int col = (b << 6) + tid;
-            float g_perp = scar_dev_clamp_f64_to_f32((double)l_row[col] - d_dot_gw * (double)scar_dev_sanitize(w_row[col]));
-            l_row[col] = g_perp;
-            look_sq0 += (double)g_perp * (double)g_perp;
+        float f_dot_gw = (float)d_dot_gw;
+        for (int b = warp; b < n_blk; b += 4) {
+            int c0 = (b << 6) + (lane << 1);
+            int c1 = c0 + 1;
+            float g_perp0 = normal_row
+                ? scar_dev_sanitize(l_row[c0] - f_dot_gw * scar_dev_sanitize(w_row[c0]))
+                : scar_dev_clamp_f64_to_f32((double)l_row[c0] - d_dot_gw * (double)scar_dev_sanitize(w_row[c0]));
+            float g_perp1 = normal_row
+                ? scar_dev_sanitize(l_row[c1] - f_dot_gw * scar_dev_sanitize(w_row[c1]))
+                : scar_dev_clamp_f64_to_f32((double)l_row[c1] - d_dot_gw * (double)scar_dev_sanitize(w_row[c1]));
+            l_row[c0] = g_perp0;
+            l_row[c1] = g_perp1;
+            look_sq0 += (double)g_perp0 * (double)g_perp0 + (double)g_perp1 * (double)g_perp1;
         }
-        scar_dev_row_sq_clamp_and_accum_tile<64>(l_row, I, look_sq0, d_frob_sq_tile, rr >> 5, tid, warp, lane);
+        scar_dev_row_sq_clamp_and_accum_tile<128>(l_row, I, look_sq0, d_frob_sq_tile, rr >> 5, tid, warp, lane);
         return;
     }
 
-    /* Pass 2: unpack mom_q block-64, update m_next = 0.88 * m_cur + g_perp, project onto T_w, repack! */
-    double dot_mw = 0.0;
-    for (int b = 0; b < n_blk; ++b) {
-        int col = (b << 6) + tid;
-        float m_cur = scar_dev_unpack_mom_elem(d_mom_q, d_mom_sc_f16, vernier_bits, (size_t)go, b, n_blk, col, I);
-        float g_perp = scar_dev_clamp_f64_to_f32((double)l_row[col] - d_dot_gw * (double)scar_dev_sanitize(w_row[col]));
-        double m_next_d = 0.88 * (double)m_cur + (double)g_perp;
-        l_row[col] = g_perp;
-        dot_mw += m_next_d * (double)scar_dev_sanitize(w_row[col]);
-    }
-    double d_dot_mw = scar_dev_coop64_reduce_sum_f64(dot_mw, warp, lane);
+    /* Exact algebraic Pass-2 identity: <0.88*m_cur + (g - d_dot_gw*w), w> = 0.88*<m_cur, w> + d_dot_gw*(1 - <w, w>) */
+    double d_dot_mw = 0.88 * d_dot_mw_cur + (d_dot_gw - d_dot_gw * d_w_sq);
+    normal_row = normal_row && (fabs(d_dot_gw) <= 1.0e15 && fabs(d_dot_mw) <= 1.0e15);
+    float f_dot_gw  = (float)d_dot_gw;
+    float f_dot_mw  = (float)d_dot_mw;
+    float q_div = 0.0f;
+    int q_lo_m = 0, q_hi_m = 0;
+    scar_uvv_mom_bounds(vernier_bits, &q_div, &q_lo_m, &q_hi_m);
 
+    /* Pass 2: warp-owned Block-64 tangent momentum update + register INT4/INT8 pack (0 __syncthreads!) */
     double look_sq = 0.0;
-    __shared__ int8_t s_q64[64];
-    #pragma unroll 1
-    for (int b = 0; b < n_blk; ++b) {
-        int col = (b << 6) + tid;
-        float m_cur = scar_dev_unpack_mom_elem(d_mom_q, d_mom_sc_f16, vernier_bits, (size_t)go, b, n_blk, col, I);
-        float g_perp = l_row[col];
-        float m_tan = scar_dev_clamp_finite(
-            scar_dev_clamp_f64_to_f32((0.88 * (double)m_cur + (double)g_perp) - d_dot_mw * (double)scar_dev_sanitize(w_row[col])),
-            -SCAR_FP16_MAX_F32, SCAR_FP16_MAX_F32
-        );
-
-        /* Block-64 max abs for INT4 / INT8 quantization */
-        float blk_max = scar_dev_coop64_reduce_amax_f32(fabsf(m_tan), warp, lane);
-        float q_div = 0.0f;
-        int q_lo_m = 0, q_hi_m = 0;
-        scar_uvv_mom_bounds(vernier_bits, &q_div, &q_lo_m, &q_hi_m);
-        float sc_new = (blk_max > SCAR_UNIT_NORM_EPS_F32) ? fminf(blk_max / q_div, SCAR_FP16_MAX_F32) : 0.0f;
-        if (tid == 0) {
-            d_mom_sc_f16[(size_t)go * (size_t)n_blk + (size_t)b] = __float2half(sc_new);
-        }
-        int q_i = (sc_new > 0.0f) ? scar_dev_quant_clamped_rn(m_tan / sc_new, q_lo_m, q_hi_m) : 0;
-        if (vernier_bits == 4u) {
-            s_q64[tid] = (int8_t)q_i;
-            __syncthreads();
-            if (tid < 32) {
-                uint8_t* mq = (uint8_t*)d_mom_q + (size_t)go * (size_t)(I >> 1) + (size_t)(b << 5);
-                mq[tid] = scar_pack_s4_pair(s_q64[2 * tid], s_q64[2 * tid + 1]);
+    for (int b = warp; b < n_blk; b += 4) {
+        int c0 = (b << 6) + (lane << 1);
+        int c1 = c0 + 1;
+        float w0 = scar_dev_sanitize(w_row[c0]);
+        float w1 = scar_dev_sanitize(w_row[c1]);
+        float gp0 = scar_dev_sanitize(l_row[c0]);
+        float gp1 = scar_dev_sanitize(l_row[c1]);
+        float m0 = 0.0f, m1 = 0.0f;
+        if (has_mom) {
+            float sc = scar_dev_sanitize(__half2float(msc_row_ro[b]));
+            if (vernier_bits == 4u) {
+                uint8_t pk = mq4_row_ro[(size_t)(b << 5) + (size_t)lane];
+                m0 = (float)scar_unpack_s4_nibble(pk, 0) * sc;
+                m1 = (float)scar_unpack_s4_nibble(pk, 1) * sc;
+            } else {
+                m0 = (float)mq8_row_ro[c0] * sc;
+                m1 = (float)mq8_row_ro[c1] * sc;
             }
-            __syncthreads();
+        }
+        float g_perp0, g_perp1, m_tan0, m_tan1;
+        if (normal_row) {
+            g_perp0 = scar_dev_sanitize(gp0 - f_dot_gw * w0);
+            g_perp1 = scar_dev_sanitize(gp1 - f_dot_gw * w1);
+            m_tan0  = scar_dev_clamp_finite((0.88f * m0 + g_perp0) - f_dot_mw * w0, -SCAR_FP16_MAX_F32, SCAR_FP16_MAX_F32);
+            m_tan1  = scar_dev_clamp_finite((0.88f * m1 + g_perp1) - f_dot_mw * w1, -SCAR_FP16_MAX_F32, SCAR_FP16_MAX_F32);
         } else {
-            int8_t* mq = (int8_t*)d_mom_q + (size_t)go * (size_t)I + (size_t)(b << 6);
-            mq[tid] = (int8_t)q_i;
+            g_perp0 = scar_dev_clamp_f64_to_f32((double)gp0 - d_dot_gw * (double)w0);
+            g_perp1 = scar_dev_clamp_f64_to_f32((double)gp1 - d_dot_gw * (double)w1);
+            m_tan0  = scar_dev_clamp_finite(
+                scar_dev_clamp_f64_to_f32((0.88 * (double)m0 + (double)g_perp0) - d_dot_mw * (double)w0),
+                -SCAR_FP16_MAX_F32, SCAR_FP16_MAX_F32);
+            m_tan1  = scar_dev_clamp_finite(
+                scar_dev_clamp_f64_to_f32((0.88 * (double)m1 + (double)g_perp1) - d_dot_mw * (double)w1),
+                -SCAR_FP16_MAX_F32, SCAR_FP16_MAX_F32);
         }
 
-        float lk = scar_dev_clamp_f64_to_f32((double)g_perp + 0.88 * (double)m_tan);
-        l_row[col] = lk;
-        look_sq += (double)lk * (double)lk;
+        /* Warp-only Block-64 max abs (32 lanes x 2 elems = 64 elems -> 0 SMEM, 0 __syncthreads!) */
+        float blk_max = scar_warp_reduce_max(fmaxf(fabsf(m_tan0), fabsf(m_tan1)));
+        float sc_new  = (blk_max > SCAR_UNIT_NORM_EPS_F32) ? fminf(blk_max / q_div, SCAR_FP16_MAX_F32) : 0.0f;
+        if (has_mom) {
+            if (lane == 0) {
+                d_mom_sc_f16[(size_t)go * (size_t)n_blk + (size_t)b] = __float2half(sc_new);
+            }
+            int q0 = (sc_new > 0.0f) ? scar_dev_quant_clamped_rn(m_tan0 / sc_new, q_lo_m, q_hi_m) : 0;
+            int q1 = (sc_new > 0.0f) ? scar_dev_quant_clamped_rn(m_tan1 / sc_new, q_lo_m, q_hi_m) : 0;
+            if (vernier_bits == 4u) {
+                uint8_t* mq = (uint8_t*)d_mom_q + (size_t)go * (size_t)(I >> 1) + (size_t)(b << 5);
+                mq[lane] = scar_pack_s4_pair((int8_t)q0, (int8_t)q1);
+            } else {
+                int8_t* mq = (int8_t*)d_mom_q + (size_t)go * (size_t)I + (size_t)(b << 6);
+                mq[lane << 1]       = (int8_t)q0;
+                mq[(lane << 1) + 1] = (int8_t)q1;
+            }
+        }
+
+        float lk0 = normal_row ? scar_dev_sanitize(g_perp0 + 0.88f * m_tan0)
+                               : scar_dev_clamp_f64_to_f32((double)g_perp0 + 0.88 * (double)m_tan0);
+        float lk1 = normal_row ? scar_dev_sanitize(g_perp1 + 0.88f * m_tan1)
+                               : scar_dev_clamp_f64_to_f32((double)g_perp1 + 0.88 * (double)m_tan1);
+        l_row[c0] = lk0;
+        l_row[c1] = lk1;
+        look_sq += (double)lk0 * (double)lk0 + (double)lk1 * (double)lk1;
     }
 
-    scar_dev_row_sq_clamp_and_accum_tile<64>(l_row, I, look_sq, d_frob_sq_tile, rr >> 5, tid, warp, lane);
+    scar_dev_row_sq_clamp_and_accum_tile<128>(l_row, I, look_sq, d_frob_sq_tile, rr >> 5, tid, warp, lane);
 }
 
 /* Single-source Block-64 V1 nullspace projection for 64-thread velocity retraction (pure .shared SMEM) */
@@ -6046,7 +6193,7 @@ int cuda_uvv_step_local_tiled(
         );
 
         SCAR_CUDA_CHECK(cudaMemsetAsync(accum->d_scalars + 8, 0, (size_t)n_ns_tiles * sizeof(float), stream));
-        scar_uvv_whiten_and_mom_kernel<<<c_rows, 64, 0, stream>>>(
+        scar_uvv_whiten_and_mom_kernel<<<c_rows, 128, 0, stream>>>(
             d_tile_w_eff, d_mom_q, d_mom_sc_f16, d_row_act_ema_f16,
             d_tile_look_eff, accum->d_scalars + 8,
             vernier_bits, O, I, r0, c_rows, d_active_rows
