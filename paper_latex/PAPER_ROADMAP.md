@@ -8,7 +8,7 @@
 
 | ID | Diretório Alvo | Título / Escopo Central | Alvos (Venues / arXiv) | Status Atual |
 | :--- | :--- | :--- | :--- | :--- |
-| **Paper 0** | [`paper0_unified_mathematics/`](paper0_unified_mathematics/) | **Fundamentos Matemáticos & Operadores Unificados** (`2^E` Sterbenz–Dekker, `Gosset E8` + Zona Morta $\mathcal{H}_8$ / `E8-MultiShell`, Surrogate Ternário $C^5$, `Cayley–Woodbury`, `Behrens–Scharf` + `Branch C`, `Tsallis-1.5` Fenchel–Young, $\mathbb{F}_2$ CRC32 + Spans, Harmônicos Zero-Gaussianos + Auditoria Noble-8) | `math.NA` / `cs.IT` / `SIAM J. Sci. Comput.` / `IEEE TIT` | **CONCLUÍDO (`3/3 CLEAN_ZERO_BUGS`, commit `9c35b04`, `.zip` Overleaf pronto — aguarda publicação Zenodo)** |
+| **Paper 0** | [`paper0_unified_mathematics/`](paper0_unified_mathematics/) | **Fundamentos Matemáticos & Operadores Unificados** (`2^E` Sterbenz–Dekker, `Gosset E8` + Zona Morta $\mathcal{H}_8$ / `E8-MultiShell`, Surrogate Ternário $C^5$, `Cayley–Woodbury`, `Behrens–Scharf` + `Branch C`, `Tsallis-1.5` Fenchel–Young, $\mathbb{F}_2$ CRC32 + Spans, Harmônicos Zero-Gaussianos + Auditoria Noble-8) | `math.NA` / `cs.IT` / `SIAM J. Sci. Comput.` / `IEEE TIT` | **PUBLICADO NO ZENODO (`10.5281/zenodo.25334547`, `3/3 CLEAN_ZERO_BUGS`, commit `9c35b04`)** |
 | **Paper 0.1** | [`paper0_1_o1_streaming_engine/`](paper0_1_o1_streaming_engine/) | **Motor Nativo de Dados Contínuos/Massivos Ultra Leve com RAM Constante ($\mathcal{O}(1)$)** (`ScarPhysicalSCacheO1` $\Delta\text{bytes}=0$, Roda Dupla Biortogonal + `Tsallis-1.5`, drenagem `RRR` para `.uscar v2` `mmap`, apagamento `0x00` sub-ms, 14 streams / 22 arquivos SHA-256) | `cs.DB` / `cs.OS` / `VLDB` / `SIGMOD` / `SOSP` / `USENIX ATC` | **PUBLICADO NO ZENODO (`10.5281/zenodo.25308166`, `3/3 CLEAN_ZERO_BUGS`, commit `0a12018`)** |
 | **Paper 1** | [`paper1_scientific_scarcodec/`](paper1_scientific_scarcodec/) | **Codec Científico / Física (`ScarCodec`)** (`SC2DSCAR v2/v3`, `SCARNDv1`, `SZR6 v2`, `ScarBlockViewV6` $\mathcal{O}(1)$, `ZERO_MASK`/`POPCNT_NANMASK`, `Behrens–Scharf` LIGO, 25 arquivos públicos 1992–2026) | `cs.DC` / `astro-ph.IM` / `ACM TOMS` / `SC` / `IEEE TPDS` | **PUBLICADO NO ZENODO (`10.5281/zenodo.25297999`, `3/3 CLEAN_ZERO_BUGS`, commit `eb455b7`)** |
 | **Paper 2** | `paper2_sovereign_ai_mos/` *(planejado)* | **Arquitetura de IA Soberana Pós-Backprop (`MoS` + `SCache O(1)`)** (UTF-8 `ByteShock` + `F2 CSR`, `UVV(8,16)`, `Riemannian Muon`, `ATLS` auto-crescimento `Lean -> Titan`, `Tri-Compass` + `GoldenSlice`, `Frontier Scouts`, `PointScarFlow 3D`; + sub-trilha/apêndice PoC `Qwen3-32B` em `E8-MultiShell`) | `cs.LG` / `cs.AI` / `ICML` / `NeurIPS` / `ICLR` / `MLSys` | **Kernels C11/Metal/CUDA prontos; aguarda campanhas longas A100/H100 80GB e baselines LLM/SSM** |
@@ -21,7 +21,7 @@
 ```mermaid
 flowchart TD
     P1["Paper 1: Codec Científico / Física\n(PUBLICADO — 10.5281/zenodo.25297999)"]
-    P0["Paper 0: Matemática Unificada\n(PRONTO 3/3 — Overleaf / Zenodo)"]
+    P0["Paper 0: Matemática Unificada\n(PUBLICADO — 10.5281/zenodo.25334547)"]
     P01["Paper 0.1: Motor Streaming RAM O(1)\n(PUBLICADO — 10.5281/zenodo.25308166)"]
     P2["Paper 2: Arquitetura de IA Soberana\n(PRÓXIMO — MoS + Titan 80GB / Qwen3 PoC)"]
     P3["Paper 3: Cibersegurança Fail-Closed\n(PRÓXIMO — Unlearning <1ms + IDS O(1) + Fuzzing)"]
@@ -39,13 +39,13 @@ flowchart TD
 ### Status Atual & Ordem Estratégica dos Próximos Passos
 1. **[CONCLUÍDO — PUBLICADO] Paper 1 (`Codec Física`):** `DOI 10.5281/zenodo.25297999` (commit `eb455b7`, `3/3 CLEAN_ZERO_BUGS`, 25 arquivos públicos de observatórios 1992–2026).
 2. **[CONCLUÍDO — PUBLICADO] Paper 0.1 (`Motor Streaming O(1)`):** `DOI 10.5281/zenodo.25308166` (commit `0a12018`, `3/3 CLEAN_ZERO_BUGS`, 14 streams / 22 arquivos SHA-256, $T = 10^7$ frames com $\Delta\text{RSS} = 0$).
-3. **[PRONTO PARA ZENODO] Paper 0 (`Matemática Unificada`):** `3/3 CLEAN_ZERO_BUGS` (commit `9c35b04`, 8 teoremas + provas fechadas + 3 descobertas originais + 4 figuras vetoriais + suíte C11 `make reproduce`). Falta apenas compilar no Overleaf, subir no Zenodo, embutir o DOI e atualizar o portfólio.
+3. **[CONCLUÍDO — PUBLICADO] Paper 0 (`Matemática Unificada`):** `DOI 10.5281/zenodo.25334547` (`3/3 CLEAN_ZERO_BUGS`, commit `9c35b04`, 8 teoremas + provas fechadas + 3 descobertas originais + 4 figuras vetoriais + suíte C11 `make reproduce`; upgrades `sqrt(7)-2` e `E8-MultiShell` já integrados em `native/` no commit `f5e5f0f`).
 4. **[PRÓXIMA ESCOLHA ESTRATÉGICA — Paper 3 vs. Paper 2]:**
    - **Trilha Rápida 100% Local (sem fila de GPU 80GB) — Paper 3 (`Cibersegurança Fail-Closed`):** Pode ser executado imediatamente em CPU/macOS/Linux: adicionar crypto-shredding AEAD opcional em `.uscar v2`, rodar benchmark público de IDS (`UNSW-NB15` / `CIC-IDS2017`) + ataques MIA de unlearning + campanha `libFuzzer` nos containers `mmap`.
    - **Trilha de Maior Visibilidade em IA — Paper 2 (`Arquitetura de IA Soberana MoS + SCache`):** Divide-se em duas frentes complementares:
      - **Paper 2a (Treino Pós-Backprop do Zero):** requer campanha longa em **A100/H100 80GB** (`enwik8`/`TinyStories`/`FineWeb-Edu`, `Scar Lean -> Titan`, ablação dos 14 componentes + baselines Transformer/Mamba-2/RWKV).
      - **Paper 2b / PoC Local Imediata (`Qwen3-32B` em `E8-MultiShell` no Mac M2 Pro 16 GB):** roda 100% no seu Mac atual (usando a descoberta `E8-MultiShell` do Paper 0!) e gera impacto imediato em inferência local extrema.
-   - **Melhorias Cirúrgicas em `native/` oriundas do Paper 0 (opcional antes do Paper 2/3):** aplicar o fix de 1 linha `sqrt(7)-2` no `scar_noble8_kronecker_dither` e implementar `E8-MultiShell` 0-ULP (`1.25 bpp`) em `native/`.
+   - **[CONCLUÍDO — commit `f5e5f0f`] Melhorias Cirúrgicas em `native/` oriundas do Paper 0:** fix `sqrt(7)-2` em `scar_noble8_kronecker_dither` e `E8-MultiShell` 0-ULP (`1.25 bpp`) já implementados em C11/SIMD, Metal e CUDA.
 
 ---
 

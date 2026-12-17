@@ -3,7 +3,7 @@
 Thank you for contributing to the **Sovereign Native Mixture of Scars (MoS), Scar-Cache (SCache O(1)), and Scientific ScarCodec** ecosystem in [`native/`](native/).
 
 ## Governance & Support
-Maintained by **Julio Cesar Reis Filho** (*Byte-OD Research*).
+Maintained by **Julio Cesar Reis Filho** (*Byte-OD, Independent Researcher*).
 - **Issues & Bug Reports:** Submit via [GitHub Issues](https://github.com/byte-od/mixture-of-scars/issues) with OS, architecture (`arm64`/`x86_64`), compiler (`clang`/`nvcc`), and a minimal C11/CUDA repro or SHA-256 input checksum.
 - **Pull Requests:** Welcome for C11/SIMD kernels, Apple Metal shaders, NVIDIA CUDA 80GB kernels, scientific format parsers, container hardening, and documentation. Historical Python prototypes in `legacy/` are frozen and do not accept new features.
 
@@ -33,4 +33,4 @@ make -C native -f Makefile.physics clean gates
 6. **AI Assistance Disclosure:** In accordance with JOSS policy, contributors using AI tools should disclose the tool and confirm thorough human/automated verification in their Pull Request description.
 
 ## License
-All contributions are licensed under the [MIT License](LICENSE).
+All contributions are submitted and licensed under the [Apache License, Version 2.0](LICENSE) (Section 5 — Submission of Contributions). See [NOTICE](NOTICE) for attribution details.

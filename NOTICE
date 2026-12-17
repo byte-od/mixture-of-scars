@@ -1,0 +1,15 @@
+Mixture of Scars (MoS), Scar-Cache (SCache O(1)), and Scientific ScarCodec
+Copyright 2026 Julio Cesar da Costa Reis Filho (Byte-OD)
+
+This product includes software developed by Julio Cesar da Costa Reis Filho
+(Byte-OD, ORCID: https://orcid.org/0009-0002-0030-5296).
+Canonical repository: https://github.com/byte-od/mixture-of-scars
+
+Associated peer-verifiable open-science publications (CC BY 4.0 on Zenodo):
+- Paper 0 (Unified Mathematical Operators): https://doi.org/10.5281/zenodo.25334547
+- Paper 0.1 (Constant-RAM O(1) Streaming Memory): https://doi.org/10.5281/zenodo.25308166
+- Paper 1 (Scientific Array Compression / ScarCodec): https://doi.org/10.5281/zenodo.25297999
+
+Public benchmark datasets referenced in data/public_physical_benchmarks/ and
+paper_latex/ remain governed by their respective upstream public licenses
+(see manifest_*_sha256.json files).

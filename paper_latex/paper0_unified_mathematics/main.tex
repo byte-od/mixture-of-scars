@@ -23,7 +23,7 @@
 \makeatletter
 \g@addto@macro{\UrlBreaks}{\do\/\do\_\do\-\do\.}
 \makeatother
-\DeclareRobustCommand{\code}[1]{\nolinkurl{#1}}
+\DeclareRobustCommand{\code}[1]{\textup{\nolinkurl{#1}}}
 
 \newtheorem{theorem}{Theorem}
 \newtheorem{proposition}[theorem]{Proposition}
@@ -35,7 +35,7 @@
 \author{
   \textbf{Julio Cesar Reis Filho}\\
   Byte-OD (Independent Researcher) \quad|\quad ORCID: \href{https://orcid.org/0009-0002-0030-5296}{\texttt{0009-0002-0030-5296}}\\
-  Code: \href{https://github.com/byte-od/mixture-of-scars}{\texttt{github.com/byte-od/mixture-of-scars}}\\
+  Code: \href{https://github.com/byte-od/mixture-of-scars}{\texttt{github.com/byte-od/mixture-of-scars}} \quad|\quad DOI: \href{https://doi.org/10.5281/zenodo.25334547}{\texttt{10.5281/zenodo.25334547}}\\
   Suite: \texttt{paper\_latex/paper0\_unified\_mathematics/reproducibility/}
 }
 \date{December 2026}
@@ -121,8 +121,8 @@ e_1 = \operatorname{trunc}(-e / 2), \qquad e_2 = -e - e_1,
 and normal binary32 powers of two $s_1 = 2^{e_1}$, $s_2 = 2^{e_2}$, $s_1^{-1} = 2^{-e_1}$, $s_2^{-1} = 2^{-e_2}$. Then:
 \begin{enumerate}
   \item \textbf{Normal Multipliers and 0-ULP Scaling:} Every split exponent satisfies $|e_1| \le 74$ and $|e_2| \le 75$, strictly inside the normal binary32 exponent range $[-126, 127]$, so all four multipliers $s_1, s_2, s_1^{-1}, s_2^{-1}$ are normal FTZ-immune binary32 numbers (never subnormal $2^{-127}$). Under IEEE-754 gradual underflow (without DAZ/output-FTZ), for every element $x_i$ with $|x_i| \le a$, the sequential product $\tilde{x}_i = (x_i \cdot s_1) \cdot s_2$ never overflows, places $\tilde{a} = (a \cdot s_1) \cdot s_2 \in [1, 2)$ with \textbf{0\,ULP} mantissa error, and restores $a$ bit-identically via $(\tilde{a} \cdot s_1^{-1}) \cdot s_2^{-1} = a$.
-  \item \textbf{Bit-Exact \texttt{uint64} $\operatorname{ldexp}$ Emulation:} Let $v \in \mathcal{F}_{32}$ and $\Delta e \in [-4096, 4096]$. With \texttt{clamp\_finite\_overflow=0}, shifting the extracted unbiased exponent $e_{64} = e(v) + \Delta e + 1023$ in pure 64-bit integer arithmetic (\code{scar_core_f32_ldexp_to_f64_bits}) with exact RNE right-shift \code{scar_core_shr_rne_u64} for $e_{64} \le 0$ reproduces the exact IEEE-754 binary64 bit pattern of $\operatorname{ldexp}(\mathrm{double}(v), \Delta e)$ across all normal, subnormal (down to $2^{-1074}$), $\pm 0.0$, and $\pm\infty$ inputs (and preserves the sign, quiet bit, and shifted 23-bit payload on quiet \texttt{NaN}) with \textbf{0\,ULP} error and zero binary64 hardware dependency.
-  \item \textbf{Monotonic Bilateral Ruiz Equilibration:} On finite positive inputs $a \in \mathcal{F}_{64} \cap (0, +\infty)$, encoding row/column maxima via \code{scar_equilibrate_amax_2e_f64_f16} into $(m_r, e_r), (m_c, e_c) \in [1, 2-2^{-10}]_{\mathcal{F}_{16}} \times [-300, 130]$ with RNE carry normalization ($2.0_{\mathcal{F}_{16}} \mapsto (1.0_{\mathcal{F}_{16}}, e+1)$ for $e < 130$; ceiling \texttt{0x3FFF} $= 2 - 2^{-10}$ at $e = 130$; sentinel $(1.0, 0)$ for $a \in \{0, +\infty\}$) defines a monotone map $a \mapsto m \cdot 2^e$, eliminates binary32 Pass-2 subnormal underflow, and reconstructs via two-step binary64 scaling $v = (m_{\mathrm{prod}} \cdot 2^{t_1}) \cdot 2^{t_2}$ ($t_1 = \operatorname{trunc}((e_r+e_c)/2)$, $t_2 = e_r+e_c-t_1$) across $e_r + e_c \in [-1074, 1023]$ while preserving the IEEE-754 sign bit of $-0.0$.
+  \item \textbf{Bit-Exact \textnormal{\texttt{uint64}} $\operatorname{ldexp}$ Emulation:} Let $v \in \mathcal{F}_{32}$ and $\Delta e \in [-4096, 4096]$. With \textup{\texttt{clamp\_finite\_overflow=0}}, shifting the extracted unbiased exponent $e_{64} = e(v) + \Delta e + 1023$ in pure 64-bit integer arithmetic (\code{scar_core_f32_ldexp_to_f64_bits}) with exact RNE right-shift \code{scar_core_shr_rne_u64} for $e_{64} \le 0$ reproduces the exact IEEE-754 binary64 bit pattern of $\operatorname{ldexp}(\mathrm{double}(v), \Delta e)$ across all normal, subnormal (down to $2^{-1074}$), $\pm 0.0$, and $\pm\infty$ inputs (and preserves the sign, quiet bit, and shifted 23-bit payload on quiet \textup{\texttt{NaN}}) with \textbf{0\,ULP} error and zero binary64 hardware dependency.
+  \item \textbf{Monotonic Bilateral Ruiz Equilibration:} On finite positive inputs $a \in \mathcal{F}_{64} \cap (0, +\infty)$, encoding row/column maxima via \code{scar_equilibrate_amax_2e_f64_f16} into $(m_r, e_r), (m_c, e_c) \in [1, 2-2^{-10}]_{\mathcal{F}_{16}} \times [-300, 130]$ with RNE carry normalization ($2.0_{\mathcal{F}_{16}} \mapsto (1.0_{\mathcal{F}_{16}}, e+1)$ for $e < 130$; ceiling \textup{\texttt{0x3FFF}} $= 2 - 2^{-10}$ at $e = 130$; sentinel $(1.0, 0)$ for $a \in \{0, +\infty\}$) defines a monotone map $a \mapsto m \cdot 2^e$, eliminates binary32 Pass-2 subnormal underflow, and reconstructs via two-step binary64 scaling $v = (m_{\mathrm{prod}} \cdot 2^{t_1}) \cdot 2^{t_2}$ ($t_1 = \operatorname{trunc}((e_r+e_c)/2)$, $t_2 = e_r+e_c-t_1$) across $e_r + e_c \in [-1074, 1023]$ while preserving the IEEE-754 sign bit of $-0.0$.
   \item \textbf{Exact $2^E$ Unit-Sphere Pullback:} For nonzero $x, g \in \mathcal{F}_{32}^d$ with exponents $e_x, e_g$ and $\epsilon \le 1$, computing $\tilde{x} = (x \cdot s_{x,1})s_{x,2}$ and $\tilde{g} = (g \cdot s_{g,1})s_{g,2}$ in $(-2, 2)^d$ (with $\|\tilde{x}\|_\infty, \|\tilde{g}\|_\infty \in [1, 2)$) yields the exact Riemannian tangent pullback (\code{scar_unit_row_2e_f32}, \code{scar_unit_row_bwd_2e_f32})
   \begin{equation}
   \label{eq:unit_bwd}
@@ -141,7 +141,7 @@ and normal binary32 powers of two $s_1 = 2^{e_1}$, $s_2 = 2^{e_2}$, $s_1^{-1} = 
 
 \begin{table}[t]
 \centering
-\caption{Verification of Theorem~\ref{thm:2e} (\texttt{exp1\_2e\_bit\_exact.tsv}).}
+\caption{Verification of Theorem~\ref{thm:2e} (\texttt{exp1\_\allowbreak 2e\_\allowbreak bit\_\allowbreak exact.tsv}).}
 \label{tab:exp1}
 \footnotesize
 \setlength{\tabcolsep}{3.5pt}
@@ -174,7 +174,7 @@ To pack one 8D block into a single byte (1.000 bits per element, bpp), \code{sca
   \item Indices \texttt{241..255} ($\mathcal{H}_8$): 15 outer-shell vectors $\{1.5\,h_0\} \cup \{\pm 1.5\,h_r\}_{r=1}^7$ from rows $h_r$ of $H_8$ ($\|h\|_2^2 = 18$, $\mathrm{RMS} = 1.500$).
 \end{itemize}
 
-\begin{theorem}[$\mathcal{O}(8)$ Exactness, $\mathcal{H}_8$ Outer-Shell Dead-Zone, and Dyadic 0-ULP Multi-Shell Coverage]
+\begin{theorem}[$\mathcal{O}(8)$ Exactness, $\mathcal{H}_8$ Outer-Shell \mbox{Dead-Zone}, and Dyadic 0-ULP Multi-Shell Coverage]
 \label{thm:e8}
 Let $x \in \mathbb{R}^8$ and define the Euclidean nearest-neighbor score $s(u) = \langle x, u \rangle - \frac{1}{2}\|u\|_2^2$ so that $\arg\min_{u \in \mathcal{C}_{E_8}} \|x - u\|_2^2 = \arg\max_{u \in \mathcal{C}_{E_8}} s(u)$.
 \begin{enumerate}
@@ -195,7 +195,7 @@ Let $x \in \mathbb{R}^8$ and define the Euclidean nearest-neighbor score $s(u) =
     \end{equation}
     Hence 93.75\% of the 240 $E_8$ Voronoi root rays can \emph{never} be assigned to any outer-shell codeword in $\mathcal{H}_8$ at any amplitude.
   \end{itemize}
-  \item \textbf{Dyadic 0-ULP Multi-Shell Resolution:} Replacing static $\mathcal{H}_8$ with a proposed per-octade 2-bit dyadic radial multiplier $\mu \in \mathcal{M} = \{\frac{1}{2}, \frac{13}{16}, \frac{9}{8}, \frac{13}{8}\} = \{0.50, 0.8125, 1.125, 1.625\}$ paired with the existing vacuum $\mu = 0$ (\texttt{0x00}) gives 5 concentric shells (exact 0-ULP in $\mathcal{F}_{16}$ and $\mathcal{F}_{32}$, radial span $3.25\times$) covering \textbf{240/240 (100\%)} root cones with $\mathcal{O}(8)$ decoding via $\max_{\mu \in \{0\} \cup \mathcal{M}} (\mu \langle x, u^*\rangle - 4\mu^2)$, where $u^* = \arg\max_{u \in \mathcal{R}_{D_8} \cup \mathcal{S}_{E_8}} \langle x, u \rangle$ is independent of $\mu > 0$.
+  \item \textbf{Dyadic 0-ULP Multi-Shell Resolution:} Replacing static $\mathcal{H}_8$ with a proposed per-octade 2-bit dyadic radial multiplier $\mu \in \mathcal{M} = \{\frac{1}{2}, \frac{13}{16}, \frac{9}{8}, \frac{13}{8}\} = \{0.50, 0.8125, 1.125, 1.625\}$ paired with the existing vacuum $\mu = 0$ (\textup{\texttt{0x00}}) gives 5 concentric shells (exact 0-ULP in $\mathcal{F}_{16}$ and $\mathcal{F}_{32}$, radial span $3.25\times$) covering \textbf{240/240 (100\%)} root cones with $\mathcal{O}(8)$ decoding via $\max_{\mu \in \{0\} \cup \mathcal{M}} (\mu \langle x, u^*\rangle - 4\mu^2)$, where $u^* = \arg\max_{u \in \mathcal{R}_{D_8} \cup \mathcal{S}_{E_8}} \langle x, u \rangle$ is independent of $\mu > 0$.
 \end{enumerate}
 \end{theorem}
 
@@ -286,7 +286,7 @@ Table~\ref{tab:exp3} and Figure~\ref{fig:e8_c1}(c) verify exact 6-digit agreemen
 
 \begin{table}[t]
 \centering
-\caption{Verification of Theorem~\ref{thm:c1} (\texttt{exp3\_c1\_ternary\_smoothness.tsv}).}
+\caption{Verification of Theorem~\ref{thm:c1} (\texttt{exp3\_\allowbreak c1\_\allowbreak ternary\_\allowbreak smoothness.tsv}).}
 \label{tab:exp3}
 \footnotesize
 \setlength{\tabcolsep}{3.5pt}
@@ -357,7 +357,7 @@ In \code{scar_cayley_woodbury_schur_strang_step_f32}, the 1-pass tile product $\
 
 \begin{table}[t]
 \centering
-\caption{Verification of Theorem~\ref{thm:cayley} (\texttt{exp4\_cayley\_woodbury\_symplectic.tsv}); latencies are medians over 25 Woodbury / 7 dense timed repetitions.}
+\caption{Verification of Theorem~\ref{thm:cayley} (\texttt{exp4\_\allowbreak cayley\_\allowbreak woodbury\_\allowbreak symplectic.tsv}); latencies are medians over 25 Woodbury / 7 dense timed repetitions.}
 \label{tab:exp4}
 \footnotesize
 \setlength{\tabcolsep}{3pt}
@@ -429,7 +429,7 @@ Figure~\ref{fig:cayley_bs}(c) and Table~\ref{tab:exp5} verify~\eqref{eq:bs_block
 
 \begin{table}[t]
 \centering
-\caption{Verification of Theorem~\ref{thm:behrens} (\texttt{exp5\_behrens\_scharf\_branchc.tsv}). Branch~B rows report worst-case $\|P_{\mathrm{BS},\lambda}\|_2^2$ against $1/\sin^2\theta$ (or the mode-wise ridge bound for mixed angles); Branch~C reports isotropic noise ratio $0.9359$ alongside exact $\|P_{\mathrm{C}}\|_2^2 = 1.0000$.}
+\caption{Verification of Theorem~\ref{thm:behrens} (\texttt{exp5\_\allowbreak behrens\_\allowbreak scharf\_\allowbreak branchc.tsv}). Branch~B rows report worst-case $\|P_{\mathrm{BS},\lambda}\|_2^2$ against $1/\sin^2\theta$ (or the mode-wise ridge bound for mixed angles); Branch~C reports isotropic noise ratio $0.9359$ alongside exact $\|P_{\mathrm{C}}\|_2^2 = 1.0000$.}
 \label{tab:exp5}
 \footnotesize
 \setlength{\tabcolsep}{3pt}
@@ -490,7 +490,7 @@ Since $\Omega_{1.5}(e_y) = 0$ and $\lambda^* - z_y = (z_{\max} + \tau^*) - (z_{\
 
 \begin{table}[t]
 \centering
-\caption{Verification of Theorem~\ref{thm:tsallis} (\texttt{exp6\_tsallis15\_fenchel\_young.tsv}); values rounded to 8 decimal places (full 12-digit exactness in TSV).}
+\caption{Verification of Theorem~\ref{thm:tsallis} (\texttt{exp6\_\allowbreak tsallis15\_\allowbreak fenchel\_\allowbreak young.tsv}); values rounded to 8 decimal places (full 12-digit exactness in TSV).}
 \label{tab:exp6}
 \footnotesize
 \setlength{\tabcolsep}{3.5pt}
@@ -521,8 +521,9 @@ Memory-mapped binary containers require two structural guarantees: (i)~updating 
 
 \begin{theorem}[Bit-Exact $\mathbb{F}_2$ CRC32 Zero-Shift and Worst-Case $\mathcal{O}(N\log N)$ Disjointness]
 \label{thm:gf2}
+For memory-mapped containers verified by IEEE~802.3 CRC32 and 64-bit byte-span tables:
 \begin{enumerate}
-  \item \textbf{$\mathbb{F}_2$-Linear Incremental CRC32:} Let $G(x) \in \mathbb{F}_2[x]$ be the degree-32 IEEE~802.3 CRC polynomial (reflected \texttt{0xEDB88320}), let $H(m) = \mathrm{CRC32}(m) \oplus \mathrm{CRC32}(0^{|m|})$ denote the homogeneous (zero-seed, uninverted) remainder modulo $G(x)$, and let $M_8 \in \mathbb{F}_2^{32 \times 32}$ be the linear operator advancing a 32-bit CRC state across one zero byte ($M_8 = M_1^8$). If message $m' \in \{0,1\}^{8N}$ differs from $m$ exclusively on byte range $[o, o+L)$ with $T = N - o - L \ge 0$ trailing bytes, then
+  \item \textbf{$\mathbb{F}_2$-Linear Incremental CRC32:} Let $G(x) \in \mathbb{F}_2[x]$ be the degree-32 IEEE~802.3 CRC polynomial (reflected \textup{\texttt{0xEDB88320}}), let $H(m) = \mathrm{CRC32}(m) \oplus \mathrm{CRC32}(0^{|m|})$ denote the homogeneous (zero-seed, uninverted) remainder modulo $G(x)$, and let $M_8 \in \mathbb{F}_2^{32 \times 32}$ be the linear operator advancing a 32-bit CRC state across one zero byte ($M_8 = M_1^8$). If message $m' \in \{0,1\}^{8N}$ differs from $m$ exclusively on byte range $[o, o+L)$ with $T = N - o - L \ge 0$ trailing bytes, then
   \begin{multline}
   \label{eq:gf2_crc}
   \mathrm{CRC32}(m') = \mathrm{CRC32}(m) \\
@@ -561,6 +562,7 @@ To eliminate non-reproducible Gaussian RNG dependencies across CPU, Metal, and C
 
 \begin{theorem}[FWHT Incoherence, MGS2 Orthonormality, Welch Comparison, and Noble-8 QMC Structure]
 \label{thm:frames}
+For the three deterministic zero-Gaussian harmonic primitives implemented in \code{native/}:
 \begin{enumerate}
   \item \textbf{Optimal Spike Flattening of $R_{64}$:} The signed Walsh--Hadamard operator $R_{64} = \frac{1}{8} H_{64} \operatorname{diag}(\sigma_{64})$ ($\sigma_{64} \in \{\pm 1\}^{64}$) satisfies $R_{64}^\top R_{64} = I_{64}$ and maps every 1-sparse unit spike $e_j$ to a flat vector $\|R_{64} e_j\|_\infty = 1/8$ (exact $8\times$ peak reduction, achieving the theoretical minimum $\ell_\infty$ coherence $1/\sqrt{d}$).
   \item \textbf{Intra-Block Orthonormality and Overcomplete Welch Bound:} For $R \le \min(C, 256)$, two-pass MGS2 on numerically full-rank Fresnel chirps with $2^E$ unit normalization produces an orthonormal frame $Q \in \mathbb{R}^{R \times C}$ ($Q Q^\top = I_R$ up to $\mathcal{O}(\epsilon_{\mathrm{mach}})$) in $\mathcal{O}(R^2 C)$ time, and overcomplete frames ($R > C$) assemble in $\mathcal{O}(R \cdot \min(R, C, 256) \cdot C)$ time. For any overcomplete unit-norm frame, maximum pairwise coherence $\mu_{\max}(Q) = \max_{i \neq j} |\langle q_i, q_j \rangle|$ satisfies the Welch lower bound~\cite{welch1974lower}:
@@ -601,7 +603,7 @@ Figure~\ref{fig:frames_qmc} and Table~\ref{tab:exp8} confirm every prediction: $
 
 \begin{table}[t]
 \centering
-\caption{Verification of Theorem~\ref{thm:frames} (\texttt{exp8\_zero\_gaussian\_frames.tsv}).}
+\caption{Verification of Theorem~\ref{thm:frames} (\texttt{exp8\_\allowbreak zero\_\allowbreak gaussian\_\allowbreak frames.tsv}).}
 \label{tab:exp8}
 \footnotesize
 \setlength{\tabcolsep}{3pt}

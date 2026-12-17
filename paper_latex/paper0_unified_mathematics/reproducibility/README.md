@@ -3,7 +3,7 @@
 This directory reproduces **every numerical verification table, bound check, and vector figure** in:
 
 > **Unified Numerical Operators for Finite-Precision Geometry: Exact $2^E$ Equilibration, Gosset $E_8$ Multi-Shell Quantization, Symplectic Cayley–Woodbury Flows, Oblique Projectors, and Sparse Tsallis-1.5 Simplices**
-> Julio Cesar Reis Filho (ORCID `0009-0002-0030-5296`), Independent Researcher / Byte-OD
+> Julio Cesar Reis Filho (ORCID `0009-0002-0030-5296`), Independent Researcher / Byte-OD — DOI: `10.5281/zenodo.25334547`
 
 ## 1. Prerequisites
 

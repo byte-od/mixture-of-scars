@@ -3,11 +3,16 @@
 **Self-Contained Native C11/SIMD, Apple Metal Zero-Copy & NVIDIA CUDA 80GB (C++20/PTX/WMMA) Stack** — Zero third-party dependencies, zero Python/PyTorch/NumPy in `native/`, zero autograd tape, strictly $O(1)$ associative streaming state ($\Delta\text{bytes} = 0$ as $T \to \infty$), and zero Gaussian initialization.
 
 [![Native CI](https://github.com/byte-od/mixture-of-scars/actions/workflows/native_ci.yml/badge.svg)](https://github.com/byte-od/mixture-of-scars/actions/workflows/native_ci.yml)
+[![Paper 0 DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25334547.svg)](https://doi.org/10.5281/zenodo.25334547)
+[![Paper 0.1 DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25308166.svg)](https://doi.org/10.5281/zenodo.25308166)
 [![Paper 1 DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25297999.svg)](https://doi.org/10.5281/zenodo.25297999)
 [![Interactive Benchmarks](https://img.shields.io/badge/Live_Lab-byte--od.github.io-0A66C2)](https://byte-od.github.io)
-[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+[![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-> **Published Preprint (Paper 1):** *Self-Contained Scientific Array Compression with O(1) Row-Strip Access, Built-In Bitmask Isolation, and Oblique Pre-Conditioning Across 25 Public Physical Archives (1992–2026)* — Julio Cesar Reis Filho (ORCID [`0009-0002-0030-5296`](https://orcid.org/0009-0002-0030-5296)), Zenodo DOI [`10.5281/zenodo.25297999`](https://doi.org/10.5281/zenodo.25297999). Single-command reproducibility suite in [`paper_latex/paper1_scientific_scarcodec/reproducibility/`](paper_latex/paper1_scientific_scarcodec/reproducibility/).
+> **Published Zenodo Preprints (Julio Cesar Reis Filho · Byte-OD · ORCID [`0009-0002-0030-5296`](https://orcid.org/0009-0002-0030-5296)):**
+> - **Paper 0 (Mathematics):** *Unified Numerical Operators for Finite-Precision Geometry* — DOI [`10.5281/zenodo.25334547`](https://doi.org/10.5281/zenodo.25334547) ([reproducibility](paper_latex/paper0_unified_mathematics/reproducibility/))
+> - **Paper 0.1 (Streaming O(1)):** *Constant-RAM O(1) Continuous Streaming Memory with Biorthogonal Associative Recall and Memory-Mapped Cartridge Spillover* — DOI [`10.5281/zenodo.25308166`](https://doi.org/10.5281/zenodo.25308166) ([reproducibility](paper_latex/paper0_1_o1_streaming_engine/reproducibility/))
+> - **Paper 1 (Scientific Codec):** *Self-Contained Scientific Array Compression with O(1) Row-Strip Access, Built-In Bitmask Isolation, and Oblique Pre-Conditioning Across 25 Public Physical Archives (1992–2026)* — DOI [`10.5281/zenodo.25297999`](https://doi.org/10.5281/zenodo.25297999) ([reproducibility](paper_latex/paper1_scientific_scarcodec/reproducibility/))
 
 ---
 
@@ -78,7 +83,7 @@ Measured on Apple M2 (`-O3 -ffp-contract=off`, **`20/20` adversarial gates, `47,
 | **3. `ScarBlockViewV6` Zero-Copy `mmap` Gather $O(1)$** | `NASA Spitzer` & `SRG/eROSITA` (`CPU C11` & `Apple Metal bytesNoCopy`) | CPU C11 1T (median 9 repeats): `Spitzer E8 0.378 µs/blk`, `VQ4 0.430 µs/blk`; `eROSITA E8 0.334 µs/blk` · **Apple Metal Zero-Copy (`4096` blk batch):** `Spitzer E8 0.135 µs/blk`, `VQ4 0.305 µs/blk`; `eROSITA E8 0.232 µs/blk` |
 | **4. `SCARNDv1` 3D/N-D Spectral-Tucker & $O(k_{\text{spec}})$ Strip** | `JWST MRS 3D` · `NOAA OISST v2/v2.1 3D` · `FCRAO 3D` | `JWST MRS [544×35×33]`: `42.59x` (`valid-FOV RMSE=22.87`, strip `8.68 µs`) · `NOAA v2.1 [12×360×720]`: `20.96x` (`Ocean RMSE=0.348 °C`, `Land bleed=0.000000 °C`, strip `1.89 µs`) · `NOAA v2`: `19.64x` (`0.338 °C`, `bleed=0.000 °C`) · `FCRAO`: `19.17x` (`RMSE=0.1346 K`) |
 | **5. `SZR6 v2` 14-Dtype Strided `Zarr v3`** | `F64` `LIGO O4a GW230529` & `GW150914` · `C64` FFT · `I64` BE · Strided | `F64 LIGO O4a`: `20.74x` (`rel_rmse=0.03088`, `6.23x` lower RMSE than `ZFP fixed-rate`) · `C64 FFT`: `9.51x` (`rel_rmse=0.03057`) · `I64 BE`: `EXACT` · `ScarStrideView` in-place: `EXACT` |
-| **6. `ScarPhysicalSCacheO1` ($\Delta\text{bytes}=0$) + `.uscar v2` `RRR`** | $T = 10^7$ Horizon · `SMD`, `SKAB`, `NAB`, `Shuttle`, `EEG`, `MIT-BIH`, `Noto` | Fixed `73.9 KiB` arena over `2.44 GiB` stream (`400.5 MiB/s`, `0.625 µs` p50, `ΔRSS = 0 B`, `4/4` early faults at `0.9992` cos); `34.4 KiB` Tier-1 + `.uscar v2` spillover lifts evicted recall `0.1430 -> 0.9998`; `< 1 ms` RAM `0x00` wipe up to `4,096` cartridges (`46.25 MiB`) |
+| **6. `ScarPhysicalSCacheO1` ($\Delta\text{bytes}=0$) + `.uscar v2` `RRR`** | $T = 10^7$ Horizon · `SMD`, `SKAB`, `NAB`, `Shuttle`, `EEG`, `MIT-BIH`, `Noto` | Fixed `72.1 KiB` (`73,856 B`) arena over `2.38 GiB` (`T = 10^7`) stream (`402.6 MiB/s`, `0.625 µs` p50, `ΔRSS = 0 B`, `4/4` early faults at `0.99903` cos); `29.9 KiB` Tier-1 + `.uscar v2` spillover lifts `18/18` evicted recall `0.0000 -> 1.0000`; `7/12` highest causal AD AUROC; sub-ms RAM `0x00` wipe (`0.102–0.953 ms` median) |
 | **7. `ScarObliqueProjector` & Metal/CUDA GPU** | `LIGO O4a/GWTC-3/O1` ($10^{-19}$) · `-60 dB` RFI · `100×` Blind Coexistence | `GW230529/GW200129 H1/L1`: `cos=0.703 / 0.780 / 0.854` (`9.99x`) · `-60 dB` RFI: `Behrens 100.0%` (`cos=0.99999`) vs `Orth 27.7%` · **Metal ZC `[1024×4096]`:** `5.25–7.18 GB/s` dec / `521 MB/s` enc · **CUDA H100/L4 (kernel-only L2-hot):** `141.9 GB/s` 2D dec / `44.3 GB/s` 3D proj |
 | **8. Physics Lab DSP & Controlled Testbeds** | `EarthScope Noto 2024` `STA/LTA` · `2D Burgers` · `50k` Stream | `Noto 2024 40 Hz BHZ` `STA/LTA` (`8.57x`): `profile_cos=0.99809` (`delta=-19` smp vs `SPERR +5`, `ZFP -967`) · `2D Burgers [256×256]`: `VQ4 9.39x` / `E8 14.84x` |
 
@@ -97,9 +102,10 @@ Byte-level UTF-8 training (`ByteShockFrontEnd` + `F2` `CSR` compaction `T -> T_p
 ## 4. Research Roadmap & Publications (`paper_latex/`)
 
 See [`paper_latex/PAPER_ROADMAP.md`](paper_latex/PAPER_ROADMAP.md) for full scope separation across the publication series:
+- **Paper 0 (Published — Zenodo [`10.5281/zenodo.25334547`](https://doi.org/10.5281/zenodo.25334547)):** Unified Numerical Operators for Finite-Precision Geometry (8 formal theorems, closed-form proofs, `H8` Dead-Zone + `E8-MultiShell`, Noble-8 `sqrt(7)-2`, single-command C11 suite).
+- **Paper 0.1 (Published — Zenodo [`10.5281/zenodo.25308166`](https://doi.org/10.5281/zenodo.25308166)):** Constant-RAM $O(1)$ Continuous Streaming Memory (`ScarPhysicalSCacheO1` + `.uscar v2` `mmap` spillover) across 14 public streaming archives (`SMD`, `SKAB`, `NAB`, `Shuttle`, `MIT-BIH`, `EEG`, `Noto`) and $T=10^7$ horizons.
 - **Paper 1 (Published — Zenodo [`10.5281/zenodo.25297999`](https://doi.org/10.5281/zenodo.25297999)):** Scientific Array Compression (`SC2DSCAR`, `SCARNDv1`, `SZR6 v2`, `Behrens–Scharf` oblique pre-conditioning) across 25 public observatory archives (1992–2026).
-- **Paper 0.1 (In Review):** Constant-RAM $O(1)$ Continuous Streaming Memory (`ScarPhysicalSCacheO1` + `.uscar v2` `mmap` spillover) across 14 public streaming archives (`SMD`, `SKAB`, `NAB`, `Shuttle`, `MIT-BIH`, `EEG`, `Noto`) and $T=10^7$ horizons.
-- **Paper 0 / Paper 2 / Paper 3 (Planned):** Formal mathematical foundations; post-backprop `MoS + SCache` AI training/inference; security, AEAD crypto-shredding & intrusion detection.
+- **Paper 2 / Paper 3 (Planned):** Post-backprop `MoS + SCache` AI training/inference; fail-closed cybersecurity, AEAD crypto-shredding & intrusion detection.
 
 ---
 
@@ -117,4 +123,4 @@ See [`paper_latex/PAPER_ROADMAP.md`](paper_latex/PAPER_ROADMAP.md) for full scop
 
 ## 6. License & Citation
 
-Released under the [MIT License](LICENSE). See [CITATION.cff](CITATION.cff) for BibTeX and Zenodo DOI (`10.5281/zenodo.25297999`) citation details.
+Released under the [Apache License, Version 2.0](LICENSE) (see [NOTICE](NOTICE) for copyright and attribution). See [CITATION.cff](CITATION.cff) for BibTeX and Zenodo DOIs (`10.5281/zenodo.25334547`, `10.5281/zenodo.25308166`, `10.5281/zenodo.25297999`).
