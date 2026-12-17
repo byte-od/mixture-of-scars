@@ -9225,7 +9225,114 @@ static int test_gate21_titan_waves1to3_contracts(void) {
         CHECK_TRUE(mis == 0u, "Gate 21g fast FP32 Conway-Sloane E8 mismatch vs FP64");
     }
 
-    printf("[PASS] Gate 21: Titan Waves 1-4 Contracts (multi-timescale WY, dim-scaled MoS/RRR, n-gram GhostJump, contiguous shard, F2<G0<S2, E8-fast32=0-mis)\n");
+    /* 21h. Wave 5 Mathematical Hardening Contracts:
+     *   - DAZ-immune integer CLZ 2^E scaling & equilibration across subnormals [2^-149 .. 2^-127]
+     *   - Noble-8 128-bit Split-Modular: 0/640 XOR collisions, 0/8 (17, -131*8) collisions, bounded at UINT64_MAX
+     *   - Chunkwise WY contractive gauge (surp > 1 clamped, beta < 0 -> gamma == 1.0f)
+     *   - m_8 coupled dT_eff/dm_8 (incl. raw_cg > 4) + symmetric Clarke tie subgradient (sum == 0, central FD match)
+     *   - Scale-invariant Block-64 V1 nullspace projector across 5.6e-41f .. FLT_MAX (0.25% uniform leakage)
+     *   - Cayley-Woodbury S_t > 1e4 stiffness bypass (||Omega|| = 1e16 -> ||y|| == 1.0, exact reversal)
+     *   - Hardened C^5 ternary psi_prime (strictly > 0 at z = 0, monotonic, zero sign inversions) */
+    {
+        /* 1. DAZ-safe CLZ & subnormal 2^E scaling */
+        CHECK_TRUE(scar_core_clz32(0u) == 32u && scar_core_clz32(1u) == 31u &&
+                   scar_core_clz32(0x00400000u) == 9u && scar_core_clz32(0x80000000u) == 0u,
+                   "Gate 21h scar_core_clz32 failed");
+        float s1, s2, is1, is2;
+        int e_sub = 0, is_z = 1;
+        scar_pow2_scales_from_amax_2e(scar_bits_to_f32(0x00400000u), &s1, &s2, &is1, &is2, &e_sub, &is_z);
+        CHECK_TRUE(is_z == 0 && e_sub == -127, "Gate 21h 2^-127 exp check failed");
+        scar_pow2_scales_from_amax_2e(scar_bits_to_f32(0x00000001u), &s1, &s2, &is1, &is2, &e_sub, &is_z);
+        CHECK_TRUE(is_z == 0 && e_sub == -149, "Gate 21h 2^-149 exp check failed");
+        uint16_t mf_sub = 0u; int16_t ex_sub = 0; float mq_sub = 0.0f;
+        scar_equilibrate_amax_2e_f16(scar_bits_to_f32(0x00600000u), &mf_sub, &ex_sub, &s1, &s2, &mq_sub);
+        CHECK_TRUE(ex_sub == -127 && fabsf(mq_sub - 1.5f) < 1e-6f, "Gate 21h subnormal equilibrate mantissa failed");
+
+        /* 2. Noble-8 128-bit Split-Modular: 0 XOR collisions, 0 (17, -131*8) lattice collisions, UINT64_MAX safe */
+        uint32_t xor_hits = 0u;
+        for (uint64_t a = 1ULL; a <= 80ULL; ++a) {
+            uint64_t step_a = (a << 32) | a;
+            uint64_t step_b = ((a + 1ULL) << 32) | (a + 1ULL); /* both have step^(step>>32) == 0! */
+            for (int c = 0; c < 8; ++c) {
+                if (scar_noble8_kronecker_dither(step_a, 0, c) == scar_noble8_kronecker_dither(step_b, 0, c)) {
+                    ++xor_hits;
+                }
+            }
+        }
+        uint32_t lat_hits = 0u;
+        for (int c = 0; c < 8; ++c) {
+            if (scar_noble8_kronecker_dither(1ULL, 0, c) == scar_noble8_kronecker_dither(1ULL, 17, -131 * 8 + c)) {
+                ++lat_hits;
+            }
+        }
+        float d_max_u64 = scar_noble8_kronecker_dither(UINT64_MAX, 0, 0);
+        CHECK_TRUE(xor_hits == 0u && lat_hits == 0u && d_max_u64 > -0.4999f && d_max_u64 < 0.4999f,
+                   "Gate 21h Noble-8 128-bit collision/bound failed");
+
+        /* 3. Chunkwise WY contractive gauge */
+        CHECK_TRUE(scar_core_wy_gamma_g_f32(-10.0f, 0u, 1u) == 1.0f &&
+                   scar_core_wy_beta_f32(100.0f, 100.0f) <= 1.0f + 1e-6f &&
+                   scar_core_wy_beta_f32(-5.0f, 10.0f) == 0.0f,
+                   "Gate 21h WY contractive gauge failed");
+
+        /* 4. m_8 coupled dT_eff/dm_8 (including raw_cg > 4) + Clarke tie sum == 0 + central FD */
+        double dt_dm8_sat = scar_adaptive_cap_temp_dteff_dm8_f64(12.0f, 9.0f, 0.25f);
+        double eps_m = 1e-5;
+        double t_p = scar_adaptive_cap_temp_f64(12.0f, 9.0f, (float)(0.25 + eps_m), NULL, NULL);
+        double t_m = scar_adaptive_cap_temp_f64(12.0f, 9.0f, (float)(0.25 - eps_m), NULL, NULL);
+        double fd_m = (t_p - t_m) / (2.0 * eps_m);
+        CHECK_TRUE(fabs(dt_dm8_sat - fd_m) / fmax(1e-6, fabs(fd_m)) < 1e-3, "Gate 21h dT_eff/dm_8 FD failed");
+        /* Arbitrary ties: 2 tied at c1=1.0, 4 tied at ck=0.5 inside k=8 -> sum(dm8/dc_v) must be exact 0.0 */
+        const double tie_c[10] = {1.0, 1.0, 0.8, 0.7, 0.6, 0.5, 0.5, 0.5, 0.5, 0.1};
+        double sum_dm = 0.0;
+        for (int i = 0; i < 10; ++i) {
+            sum_dm += scar_top8_clarke_m8_elem_f64(tie_c[i], 1.0, 0.5, 8u, 2u, 5u, 4u);
+        }
+        CHECK_TRUE(fabs(sum_dm) < 1e-12, "Gate 21h Clarke m_8 tie subgradient sum != 0");
+
+        /* 5. Scale-invariant V1 nullspace projector across subnormal 5.6e-41f .. FLT_MAX */
+        float cov_v1[4096], null_v1[4096];
+        memset(cov_v1, 0, sizeof(cov_v1));
+        cov_v1[0] = 5.6e-41f;
+        scar_block64_nullspace_projector_from_cov_f32(cov_v1, 1u, null_v1);
+        CHECK_TRUE(null_v1[0] < 0.01f && null_v1[65] > 0.999f, "Gate 21h V1 subnormal scale-invariance failed");
+        memset(cov_v1, 0, sizeof(cov_v1));
+        for (int i = 0; i < 64; ++i) cov_v1[i * 64 + i] = FLT_MAX;
+        scar_block64_nullspace_projector_from_cov_f32(cov_v1, 1u, null_v1);
+        CHECK_TRUE(fabsf(null_v1[0] - (1.0f / 101.0f)) < 1e-4f, "Gate 21h V1 FLT_MAX scale-invariance failed");
+        /* Non-PSD adversarial covariance must fall back to bounded diagonal Tikhonov in (0, 1] */
+        memset(cov_v1, 0, sizeof(cov_v1));
+        cov_v1[0] = 1e-5f; cov_v1[65] = 1e-5f; cov_v1[1] = 1.0f; cov_v1[64] = 1.0f;
+        scar_block64_nullspace_projector_from_cov_f32(cov_v1, 1u, null_v1);
+        CHECK_TRUE(scar_isfinite_f32(null_v1[0]) && null_v1[0] > 0.0f && null_v1[0] <= 1.0f &&
+                   null_v1[1] == 0.0f && null_v1[2 * 64 + 2] == 1.0f,
+                   "Gate 21h V1 non-PSD diagonal Tikhonov fallback failed");
+
+        /* 6. Cayley S_t > 1e4 extreme stiffness bypass (||Omega|| = 1e16 -> ||y|| == 1.0, exact reversal) */
+        float x_stiff[64], y_stiff[64], rev_stiff[64], U_stiff[64], V_stiff[64];
+        memset(x_stiff, 0, sizeof(x_stiff));
+        memset(U_stiff, 0, sizeof(U_stiff));
+        memset(V_stiff, 0, sizeof(V_stiff));
+        x_stiff[0] = 1.0f;
+        U_stiff[0] = 1.0e8f;
+        V_stiff[1] = 1.0e8f;
+        scar_cayley_woodbury_schur_strang_step_f32(x_stiff, U_stiff, V_stiff, 64, 1, 0.5f, 0, y_stiff);
+        double ny2 = 0.0;
+        for (int i = 0; i < 64; ++i) ny2 += (double)y_stiff[i] * (double)y_stiff[i];
+        scar_cayley_woodbury_schur_strang_step_f32(y_stiff, U_stiff, V_stiff, 64, 1, -0.5f, 1, rev_stiff);
+        CHECK_TRUE(fabs(sqrt(ny2) - 1.0) < 1e-5 && fabsf(rev_stiff[0] - 1.0f) < 1e-5f,
+                   "Gate 21h Cayley S_t > 1e4 bypass failed");
+
+        /* 7. Hardened C^5 ternary psi_prime + canonical vacuum helper */
+        float ph0 = scar_rational_c1_ternary_psi_prime_hardened(0.0f, 0.35f, SCAR_C1_PSI_PRIME_FLOOR);
+        float ph_tail = scar_rational_c1_ternary_psi_prime_hardened(2.0f, 0.35f, SCAR_C1_PSI_PRIME_FLOOR);
+        CHECK_TRUE(ph0 > 0.06f && ph_tail >= SCAR_C1_PSI_PRIME_FLOOR &&
+                   scar_core_vacuum_should_abstain_f32(0.10f, 0.15f) == 1 &&
+                   scar_core_vacuum_should_abstain_f32(0.20f, 0.15f) == 0,
+                   "Gate 21h psi_prime_hardened / vacuum helper failed");
+    }
+
+    printf("[PASS] Gate 21: Titan Waves 1-5 Contracts (multi-timescale WY, dim-scaled MoS/RRR, n-gram GhostJump, contiguous shard, F2<G0<S2, E8-fast32=0-mis, Wave5 DAZ/Noble128/WY/m8/V1/Cayley)\n");
     return 0;
 }
 

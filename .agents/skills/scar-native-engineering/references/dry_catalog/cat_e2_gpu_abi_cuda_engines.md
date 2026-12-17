@@ -1,6 +1,6 @@
 # Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`26` Estado 1 + `58` Estado 2 = `84` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`26` Estado 1 + `59` Estado 2 = `85` símbolos (`0` Estado 3)**
 
 ## Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
@@ -95,6 +95,7 @@
 | `cuda_nd_project_3d_hook` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (hook CUDA de projeção Tucker 3D `SCARNDv1`, `1×` local) |
 | `cuda_nd_encode_2d_hook` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (hook CUDA de encode 2D de eigenmaps 3D `SCARNDv1`, `1×` local) |
 | `cuda_nd_decode_2d_hook` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (hook CUDA de decode 2D de eigenmaps 3D `SCARNDv1`, `1×` local) |
+| `scar_dev_block64_cholesky_inv_smem256` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (núcleo Block-64 Cholesky inverso `.shared` puro Lei 6, `2×` local em `e8_substrate.cu`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

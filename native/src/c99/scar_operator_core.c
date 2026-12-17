@@ -3917,3 +3917,91 @@ void scar_frontend_wave_rep_morpheme_step_f32(
     }
     scar_unit_row_2e_f32(out_hw, out_hw, (int)d_world, SCAR_UNIT_NORM_EPS_F32);
 }
+
+void scar_block64_nullspace_projector_from_cov_f32(
+    const float* cov_blocks,
+    uint32_t num_blocks,
+    float* out_null_mats
+) {
+    if (cov_blocks == NULL || out_null_mats == NULL || num_blocks == 0u) return;
+    double a_mat[64u * 64u];
+    double rhs[64u];
+    double sol[64u];
+
+    for (uint32_t b = 0u; b < num_blocks; ++b) {
+        const float* cb = cov_blocks + (size_t)b * 4096u;
+        float* pb = out_null_mats + (size_t)b * 4096u;
+
+        float amax = 0.0f;
+        for (uint32_t i = 0u; i < 4096u; ++i) {
+            float v = scar_core_abs_f32(scar_sanitize_f32(cb[i]));
+            if (v > amax) amax = v;
+        }
+        float s1 = 1.0f, s2 = 1.0f, inv_s1 = 1.0f, inv_s2 = 1.0f;
+        int e_exp = 0, is_zero = 1;
+        scar_pow2_scales_from_amax_2e(amax, &s1, &s2, &inv_s1, &inv_s2, &e_exp, &is_zero);
+        (void)inv_s1;
+        (void)inv_s2;
+        (void)e_exp;
+
+        double tr_raw = 0.0;
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            double di = (double)scar_sanitize_f32(cb[i * 64u + i]);
+            if (di > 0.0) tr_raw += di;
+        }
+        if (is_zero || !(tr_raw > SCAR_V1_NULLSPACE_TRACE_EPS_F64)) {
+            memset(pb, 0, sizeof(float) * 4096u);
+            for (uint32_t i = 0u; i < 64u; ++i) pb[i * 64u + i] = 1.0f;
+            continue;
+        }
+
+        double tr_sc = 0.0;
+        double amax_sc = 0.0;
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            for (uint32_t j = 0u; j <= i; ++j) {
+                double cij = (double)scar_sanitize_f32(cb[i * 64u + j]) * (double)s1 * (double)s2;
+                double cji = (double)scar_sanitize_f32(cb[j * 64u + i]) * (double)s1 * (double)s2;
+                double sym = 0.5 * (cij + cji);
+                if (i == j) {
+                    if (sym < 0.0) sym = 0.0;
+                    tr_sc += sym;
+                }
+                double asym = fabs(sym);
+                if (asym > amax_sc) amax_sc = asym;
+                a_mat[i * 64u + j] = sym;
+                a_mat[j * 64u + i] = sym;
+            }
+        }
+
+        double lambda_sc = SCAR_V1_NULLSPACE_RIDGE_ALPHA_F64 * (tr_sc / 64.0);
+        if (!(lambda_sc > 0.0)) lambda_sc = 1e-6 * ((amax_sc > 0.0) ? amax_sc : 1.0);
+        for (uint32_t i = 0u; i < 64u; ++i) {
+            a_mat[i * 64u + i] += lambda_sc;
+        }
+
+        const double diag_floor = fmax(DBL_MIN, 1e-12 * (amax_sc + lambda_sc));
+        if (scar_spd_cholesky_factor_f64(a_mat, 64u, diag_floor, 0) != 0) {
+            /* Fallback: diagonal Tikhonov on prescaled positive diagonal */
+            memset(pb, 0, sizeof(float) * 4096u);
+            for (uint32_t i = 0u; i < 64u; ++i) {
+                double di = (double)scar_sanitize_f32(cb[i * 64u + i]) * (double)s1 * (double)s2;
+                if (di < 0.0) di = 0.0;
+                pb[i * 64u + i] = (float)(lambda_sc / (di + lambda_sc));
+            }
+            continue;
+        }
+
+        for (uint32_t col = 0u; col < 64u; ++col) {
+            memset(rhs, 0, sizeof(rhs));
+            rhs[col] = lambda_sc;
+            if (scar_spd_cholesky_solve_from_L_f64(a_mat, rhs, sol, 64u) != 0) {
+                memset(pb, 0, sizeof(float) * 4096u);
+                for (uint32_t i = 0u; i < 64u; ++i) pb[i * 64u + i] = 1.0f;
+                break;
+            }
+            for (uint32_t row = 0u; row < 64u; ++row) {
+                pb[row * 64u + col] = scar_clamp_f64_to_f32(sol[row]);
+            }
+        }
+    }
+}

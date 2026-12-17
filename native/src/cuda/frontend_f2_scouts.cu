@@ -28,6 +28,7 @@ __global__ void scar_tsallis15_cap_fwd_bwd_kernel(
     uint8_t* __restrict__ d_actions_out,    /* [N] or NULL */
     float* __restrict__ d_grad_scores_out,  /* [N, V] or NULL */
     float* __restrict__ d_loss_accum,       /* [4] {loss_fy_sum, loss_vac_sum, in_cone_cnt, ooc_cnt} or NULL */
+    const float* __restrict__ d_max_world_sup, /* [N] or NULL */
     int N,
     int V
 ) {
@@ -69,7 +70,6 @@ __global__ void scar_tsallis15_cap_fwd_bwd_kernel(
         if (is_ooc) tgt = 0; /* 0x00 physical vacuum abstention target! */
 
         /* Write sparse probabilities and/or exact analytical gradient (p_i - 1_{i == tgt}) */
-        float max_p = 0.0f;
         for (int i = tid; i < V; i += 256) {
             double zi = (double)scar_dev_sanitize(z_row[i]) - zmax;
             float p_i;
@@ -79,7 +79,6 @@ __global__ void scar_tsallis15_cap_fwd_bwd_kernel(
                 double u = 0.5 * (zi - tau_star);
                 p_i = (u > 0.0) ? (float)((u * u) / p_sum_tot) : 0.0f;
             }
-            if (i == best_idx) max_p = p_i;
             if (d_probs_out) {
                 d_probs_out[n * (size_t)V + (size_t)i] = p_i;
             }
@@ -94,10 +93,10 @@ __global__ void scar_tsallis15_cap_fwd_bwd_kernel(
             }
         }
 
-        /* Emit collision-safe non-zero uint8_t action (avoiding best_idx >= 256 wrap to 0x00!) */
+        /* Emit collision-safe non-zero uint8_t action using canonical single-source vacuum rule */
         if (d_actions_out && (tid == (best_idx & 255))) {
-            /* Abstain to 0x00 when channel 0 wins OR peak score falls below vacuum_kappa */
-            bool abstain = (best_idx == 0) || (vacuum_kappa > 0.0f && (float)zmax < vacuum_kappa && max_p < 0.15f);
+            float sup_ref = (d_max_world_sup != nullptr) ? d_max_world_sup[n] : (float)zmax;
+            bool abstain = (best_idx == 0) || (scar_core_vacuum_should_abstain_f32(sup_ref, vacuum_kappa) != 0);
             d_actions_out[n] = abstain ? 0u : scar_vocab_token_to_nonvac_byte((uint32_t)best_idx);
         }
 
@@ -128,13 +127,14 @@ int cuda_tsallis15_cap_fwd_bwd(
     float* d_loss_accum,
     int N,
     int V,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const float* d_max_world_sup
 ) {
     if (N <= 0 || V <= 0) return 0;
     uint32_t gx = ((size_t)N > 2147483647ULL) ? 2147483647u : (uint32_t)N;
     scar_tsallis15_cap_fwd_bwd_kernel<<<gx, 256, 0, stream>>>(
         d_scores, d_targets, d_ooc_mask, vacuum_kappa,
-        d_probs_out, d_actions_out, d_grad_scores_out, d_loss_accum, N, V
+        d_probs_out, d_actions_out, d_grad_scores_out, d_loss_accum, d_max_world_sup, N, V
     );
     SCAR_CUDA_CHECK(cudaGetLastError());
     return 0;

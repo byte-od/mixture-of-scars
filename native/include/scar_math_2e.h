@@ -115,6 +115,7 @@ SCAR_HD double scar_f32_abs_bits_to_f64(uint32_t abs_u) {
 #define SCAR_GOLDEN_CALIB_PHASE_F32           0.19634954f
 #define SCAR_PROJ_CALIB_BETA_SCALE_F32        0.15f
 #define SCAR_V1_NULLSPACE_TRACE_EPS_F64       1e-300
+#define SCAR_V1_NULLSPACE_RIDGE_ALPHA_F64     1.0e-2
 #define SCAR_TSALLIS15_LO_F64                 (-2.0)
 #define SCAR_TSALLIS15_PSUM_EPS_F64           1e-24
 #define SCAR_TSALLIS15_TIE_TOL_F64            1e-7
@@ -124,6 +125,7 @@ SCAR_HD double scar_f32_abs_bits_to_f64(uint32_t abs_u) {
 #define SCAR_BIORTH_CHOL_DIAG_MIN_F64         1e-6
 #define SCAR_CAYLEY_SCHUR_PIV_A_F64           1e-8
 #define SCAR_CAYLEY_SCHUR_PIV_S_F64           1e-12
+#define SCAR_CAYLEY_SCHUR_MAX_SCALE_F64       1.0e4
 #define SCAR_SCI2D_RUIZ_COL_SPREAD_THRESH_F64 1.0e35
 #define SCAR_SCI2D_RUIZ_ID_LO_F64             0.25
 #define SCAR_SCI2D_RUIZ_ID_HI_F64             4.0
@@ -132,6 +134,8 @@ SCAR_HD double scar_f32_abs_bits_to_f64(uint32_t abs_u) {
 #define SCAR_TERNARY_THRESH_RMS_COEFF         0.68f
 #define SCAR_TERNARY_GAP_MIN_RMS_COEFF        0.15f
 #define SCAR_C1_PSI_PRIME_FLOOR               0.05f
+#define SCAR_C1_PSI_HARD_LAMBDA_F64           0.05
+#define SCAR_C1_PSI_HARD_TAU1_F64             0.70
 #define SCAR_C1_TAU_E8_SCAR                   0.50f
 #define SCAR_C1_TAU_MOS_SCAR                  0.35f
 #define SCAR_QMC_DITHER_LO                    1e-4f
@@ -514,21 +518,60 @@ SCAR_HD float scar_rademacher_sign(uint64_t seed, int idx) {
     return scar_core_rademacher_sign(seed, (uint32_t)idx);
 }
 
+/* Portable exact upper 64 bits of 64x64 -> 128 unsigned product (zero __uint128_t, C99/C++20/CUDA) */
+SCAR_HD uint64_t scar_mulhi_u64(uint64_t a, uint64_t b) {
+    uint64_t a_lo = (uint32_t)a;
+    uint64_t a_hi = a >> 32;
+    uint64_t b_lo = (uint32_t)b;
+    uint64_t b_hi = b >> 32;
+    uint64_t p00  = a_lo * b_lo;
+    uint64_t p01  = a_lo * b_hi;
+    uint64_t p10  = a_hi * b_lo;
+    uint64_t p11  = a_hi * b_hi;
+    uint64_t mid  = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
+    return p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+}
+
 /* Deterministic 8D Kronecker Quasi-Monte-Carlo irrational dither in (-0.5, +0.5).
- * Uses 8 quadratic irrationals from distinct square-free primes {5, 2, 3, 7, 11, 13, 17, 19}
- * (Q-linearly independent by Besicovitch's theorem -> full 8D equidistribution, 0/256 empty 2D bins).
- * Folds wide 64-bit step/seed into 32 bits so |n| < 2^40 preserves >= 13 fractional bits in IEEE-754 double. */
+ * Uses 128-bit Split-Modular Kronecker arithmetic over 24 Q-linearly independent quadratic irrationals
+ * (fractional parts of sqrt(p) for 24 distinct primes across step, row, and col>>3 with odd C_lo).
+ * Eliminates 32-bit XOR fold collisions, (17, -131*8) lattice collisions, and FP64 n >= 2^50 cliffs
+ * while preserving full 28/28 Besicovitch 2D equidistribution up to n = 2^64 - 1. */
 SCAR_HD float scar_noble8_kronecker_dither(uint64_t step, int row, int col) {
-    const double alphas[8] = {
-        0.6180339887498948482, 0.4142135623730950488,
-        0.7320508075688772935, 0.6457513110645905905,
-        0.3166247903553998491, 0.6055512754639892931,
-        0.1231056256176605498, 0.3588989435406735522
+    /* Fractional 128-bit expansions of sqrt(p) - floor(sqrt(p)) for primes {2..19}, {23..53}, {59..89} */
+    const uint64_t s_hi[8] = {
+        0x6A09E667F3BCC908ULL, 0xBB67AE8584CAA73BULL, 0x3C6EF372FE94F82BULL, 0xA54FF53A5F1D36F1ULL,
+        0x510E527FADE682D1ULL, 0x9B05688C2B3E6C1FULL, 0x1F83D9ABFB41BD6BULL, 0x5BE0CD19137E2179ULL
     };
-    uint64_t s32 = ((step ^ (step >> 32)) & 0xFFFFFFFFULL) + 1ULL;
-    double n = (double)s32 + (double)((int64_t)row * 131LL + (int64_t)(col >> 3) * 17LL);
-    double v = n * alphas[col & 7];
-    double frac = v - floor(v);
+    const uint64_t s_lo[8] = {
+        0xB2FB1366EA957D3FULL, 0x25742D7078B83B89ULL, 0xE73980C0B9DB9069ULL, 0xCEA7E61FC37A20D5ULL,
+        0xDE49E330E42B4CBBULL, 0xDBD99E6FF3C90BDDULL, 0x23C4654C2A217583ULL, 0x867F5E3B72221265ULL
+    };
+    const uint64_t r_hi[8] = {
+        0xCBBB9D5DC1059ED8ULL, 0x629A292A367CD507ULL, 0x9159015A3070DD17ULL, 0x152FECD8F70E5939ULL,
+        0x67332667FFC00B31ULL, 0x8EB44A8768581511ULL, 0xDB0C2E0D64F98FA7ULL, 0x47B5481DBEFA4FA4ULL
+    };
+    const uint64_t r_lo[8] = {
+        0xE7730EAFF25E24A3ULL, 0x98E67012D90CBB6DULL, 0x787E4C89702262E9ULL, 0x9FCA38787E7DB8A7ULL,
+        0x1A031DC4770D1AD7ULL, 0x68F4BE59840A4B05ULL, 0x1FE946C25E1600C5ULL, 0x5435B943AFB1B4C7ULL
+    };
+    const uint64_t o_hi[8] = {
+        0xAE5F9156E7B6D99BULL, 0xCF6C85D39D1A1E15ULL, 0x2F73477D6A4563CAULL, 0x6D1826CAFD82E1EDULL,
+        0x8B43D4570A51B936ULL, 0xE360B596DC380C3FULL, 0x1C456002CE13E9F8ULL, 0x6F19633143A0AF0EULL
+    };
+    const uint64_t o_lo[8] = {
+        0x4540857882D1764FULL, 0x132D6AC529C7DD75ULL, 0x0B70B47609320469ULL, 0x96897AAA79ACF931ULL,
+        0x8779E0C20B406E21ULL, 0x0EC19AFD93FC9A49ULL, 0xD041F1A25CAAD87FULL, 0x8D893349ED194B83ULL
+    };
+    uint32_t k   = ((uint32_t)col) & 7u;
+    uint64_t n_s = step + 1ULL;
+    uint64_t n_r = (uint64_t)(int64_t)row;
+    uint64_t n_o = (uint64_t)(int64_t)(col >> 3);
+    uint64_t f_s = n_s * s_hi[k] + scar_mulhi_u64(n_s, s_lo[k]);
+    uint64_t f_r = n_r * r_hi[k] + scar_mulhi_u64(n_r, r_lo[k]);
+    uint64_t f_o = n_o * o_hi[k] + scar_mulhi_u64(n_o, o_lo[k]);
+    uint64_t frac64 = f_s + f_r + f_o + (s_hi[k] >> 1);
+    double frac = ((double)(frac64 >> 11) + 0.5) * (1.0 / 9007199254740992.0);
     float d = (float)(frac - 0.5);
     return fminf(fmaxf(d, -0.49999994f), 0.49999994f);
 }
@@ -628,6 +671,48 @@ SCAR_HD double scar_adaptive_cap_temp_f64(
             : 0.0;
     }
     return t_eff;
+}
+
+/* Exact analytical d(T_eff)/d(m_8) = (6 * h_temp * adapt * inv_1pa^2) / (1 + 6 * m_8)
+ * (independent of d(T_eff)/d(cap_gain), so it remains exact even when raw_cg > 4.0f). */
+SCAR_HD double scar_adaptive_cap_temp_dteff_dm8_f64(
+    float h_temp,
+    float cap_gain_raw,
+    float margin_8
+) {
+    float ht = scar_sanitize_f32(h_temp);
+    float raw_cg = scar_sanitize_f32(cap_gain_raw);
+    float cg = fminf(fmaxf(raw_cg, 0.0f), SCAR_CAP_GAIN_MAX_F32);
+    float m8 = scar_sanitize_f32(margin_8);
+    if (!(cg > 0.0f) || !(m8 > 0.0f)) return 0.0;
+    double denom_m = 1.0 + (double)SCAR_CAP_MARGIN_SLOPE_F32 * (double)m8;
+    double adapt = (double)cg / denom_m;
+    double inv_1pa = 1.0 / (1.0 + adapt);
+    return ((double)SCAR_CAP_MARGIN_SLOPE_F32 * (double)ht * adapt * inv_1pa * inv_1pa) / denom_m;
+}
+
+/* Symmetric Clarke subgradient element d(m_8)/d(c_v) guaranteeing sum_v d(m_8)/d(c_v) == 0.0
+ * even under arbitrary top-1 or k-th boundary ties. */
+SCAR_HD double scar_top8_clarke_m8_elem_f64(
+    double cv,
+    double c1,
+    double ck,
+    uint32_t k_cap,
+    uint32_t n1,
+    uint32_t n_gt,
+    uint32_t n_eq
+) {
+    if (k_cap <= 1u || !(c1 > ck) || n1 == 0u || n_eq == 0u || n_gt >= k_cap) return 0.0;
+    double dm = 0.0;
+    if (cv == c1) {
+        dm += 1.0 / (double)n1;
+    }
+    if (cv > ck) {
+        dm -= 1.0 / (double)k_cap;
+    } else if (cv == ck) {
+        dm -= (double)(k_cap - n_gt) / ((double)k_cap * (double)n_eq);
+    }
+    return dm;
 }
 
 typedef struct ScarSpan64 {
@@ -785,6 +870,23 @@ SCAR_HD float scar_rational_c1_ternary_psi_prime(float z, float tau) {
     double denom = tau2 + z3;
     double val   = (3.0 * tau2 * z2) / (denom * denom);
     return scar_clamp_f64_to_f32(val);
+}
+
+/* Hardened strictly-positive C^5 ternary derivative for discrete 2-bit update paths (d_latent_row == NULL):
+ *   psi'_hard(z) = lambda * tau1^2 / (tau1^2 + z^2)^(3/2) + (1 - lambda) * psi'_tau(z)
+ * Eliminates the z = 0 zero-gradient trap (+0.0714 > 0) and sparse tail collapse with zero sign inversions,
+ * while leaving exact scar_rational_c1_ternary_psi / _prime untouched for continuous latent FD paths. */
+SCAR_HD float scar_rational_c1_ternary_psi_prime_hardened(float z, float tau, float floor_val) {
+    float fl = (scar_isfinite_f32(floor_val) && floor_val > 0.0f) ? floor_val : 0.0f;
+    if (!scar_isfinite_f32(z) || !scar_isfinite_f32(tau)) return fl;
+    double az = fabs((double)z);
+    double tau1_2 = SCAR_C1_PSI_HARD_TAU1_F64 * SCAR_C1_PSI_HARD_TAU1_F64;
+    double s_rad = tau1_2 + az * az;
+    double d_alg = (s_rad > 0.0) ? (tau1_2 / (s_rad * sqrt(s_rad))) : 0.0;
+    double d_c5  = (double)scar_rational_c1_ternary_psi_prime(z, tau);
+    double val   = SCAR_C1_PSI_HARD_LAMBDA_F64 * d_alg + (1.0 - SCAR_C1_PSI_HARD_LAMBDA_F64) * d_c5;
+    float out    = scar_clamp_f64_to_f32(val);
+    return (out < fl) ? fl : out;
 }
 
 /* ============================================================================

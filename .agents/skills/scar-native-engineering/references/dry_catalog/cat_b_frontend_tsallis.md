@@ -1,6 +1,6 @@
 # Categoria B — Frontend (`ByteShockFrontEnd`), Ondas, `F2 CSR`, `HEAD_SCALARS` & `Tsallis-1.5`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `B`** · **`76` Estado 1 + `10` Estado 2 = `86` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `B`** · **`79` Estado 1 + `10` Estado 2 = `89` símbolos (`0` Estado 3)**
 
 ## Categoria B — Frontend (`ByteShockFrontEnd`), Ondas, `F2 CSR`, `HEAD_SCALARS` & `Tsallis-1.5`
 
@@ -83,6 +83,9 @@
 | `scar_dev_extract_causal_window` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Extrator único da janela causal `ByteShockFrontEnd` (`2` `.cu`) |
 | `scar_dev_eval_byte_wave_col` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Avaliador de coluna da onda 7-tap + `rep1..3` em FP64 (`2` `.cu`) |
 | `scar_dev_eval_morpheme_span_col` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Avaliador de coluna do acumulador de morfema delimitado (`2` `.cu`) |
+| `scar_core_vacuum_should_abstain_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Regra canônica única de abstenção epistêmica em vácuo `0x00` (`max_world_support < vacuum_kappa`) |
+| `scar_adaptive_cap_temp_dteff_dm8_f64` | `native/include/scar_math_2e.h` | C11 / CUDA | Derivada analítica exata `d(T_eff)/d(m_8)` acoplada (incluindo regime saturado `raw_cg > 4`) |
+| `scar_top8_clarke_m8_elem_f64` | `native/include/scar_math_2e.h` | C11 / CUDA | Elemento do subgradiente simétrico de Clarke `d(m_8)/d(c_v)` somando `0.0` sob empates arbitrários |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

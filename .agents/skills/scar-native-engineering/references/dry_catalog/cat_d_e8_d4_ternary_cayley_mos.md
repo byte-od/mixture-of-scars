@@ -1,6 +1,6 @@
 # Categoria D — `Gosset E8`, `D4 VQ4`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D`** · **`210` Estado 1 + `41` Estado 2 = `251` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D`** · **`212` Estado 1 + `44` Estado 2 = `256` símbolos (`0` Estado 3)**
 
 ## Categoria D — `Gosset E8`, `D4 VQ4`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
@@ -217,6 +217,8 @@
 | `scar_uvv_mom_bounds` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Limites simétricos de momento INT4/INT8 `UVV` (`[-8, +7]` / `[-127, +127]`; `4×` em `e8_substrate.cu`) |
 | `scar_dev_ternary_inv_sigma_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Denominador inverso RMS `1/max(0.68*dim^-0.5, 1e-8)` para ternário $C^1$ (`5×` em `.cuh`/`.cu`) |
 | `scar_dev_uvv_joint_e8_vernier4_min_mse` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Codificador conjunto `Gosset E8 + Vernier-4` de MSE mínimo (`3×` em `e8_substrate.cu`) |
+| `SCAR_CAYLEY_SCHUR_MAX_SCALE_F64` | `native/include/scar_math_2e.h` | C11 / CUDA | Limiar de rigidez `1e4` para bypass direto `2r x 2r` no solver `Cayley–Woodbury` FP64 |
+| `scar_rational_c1_ternary_psi_prime_hardened` | `native/include/scar_math_2e.h` | C11 / CUDA | Derivada ternária $C^5$ endurecida estritamente positiva (`z=0 -> +0.0714`) para caminhos discretos 2-bit |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -262,6 +264,9 @@
 | `scar_lean_project_v1_nullspace_block64` | `native/src/c99/scar_lean_cpu.c` | `native/include/scar_operator_core.h` (se outro treinador C99 projetar gradientes no subespaço nulo `V1` Block-64) |
 | `scar_lean_update_c1_ternary_elem_i8` | `native/src/c99/scar_lean_cpu.c` | `native/include/scar_operator_core.h` (se outro treinador C99 atualizar cicatrizes ternárias $C^1$ com momento INT8) |
 | `scar_lean_quant_sym_i8_row` | `native/src/c99/scar_lean_cpu.c` | `native/include/scar_operator_core.h` (quantizador simétrico INT8 `[-127, +127]` de momento em `scar_lean_cpu.c`, `4×` local) |
+| `SCAR_CAYLEY_SCHUR_MAX_SCALE_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (limiar rigidez `1e2f` FP32; `1×` em `scar_infer_shaders.metal`) |
+| `SCAR_C1_PSI_HARD_LAMBDA_F64` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`0.05`; `1×` em `scar_rational_c1_ternary_psi_prime_hardened`) |
+| `SCAR_C1_PSI_HARD_TAU1_F64` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`0.70`; `1×` em `scar_rational_c1_ternary_psi_prime_hardened`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

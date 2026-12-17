@@ -1,6 +1,6 @@
 # Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`96` Estado 1 + `28` Estado 2 = `124` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`98` Estado 1 + `28` Estado 2 = `126` símbolos (`0` Estado 3)**
 
 ## Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
@@ -103,6 +103,8 @@
 | `scar_dev_mat8_sub_elem_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Subtração elemento-a-elemento de projeção rank-8 `base - sum_k coeff8[k] * mat8[k, d]` (`8×` em `.cuh`/`.cu`) |
 | `scar_dev_coop128_reduce_sum8_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Redução cooperativa simultânea `8`-canais FP64 em `.shared` puro (`2` barreiras vs `16`; `mat8_dot128` + `Behrens–Scharf` bwd + `Tri-Compass` bwd, `5×` em `.cuh`/`.cu`) |
 | `scar_dev_find_batch_for_pulse` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Busca binária upper-bound `p -> b` em `d_pulse_offsets` imune a batches vazios/offsets negativos e fail-closed `B` (`5×` em `scache_uscar_rrr.cu`) |
+| `SCAR_V1_NULLSPACE_RIDGE_ALPHA_F64` | `native/include/scar_math_2e.h` | C11 / CUDA | Coeficiente escala-invariante `1e-2` do projetor nulo Kalman `V1` (`lambda_eff = alpha * tr(C) / 64`) |
+| `scar_block64_nullspace_projector_from_cov_f32` | `native/include/scar_operator_core.h` | C11 (`libscar_codec`, `scar_lean_cpu.c`) | Projetor nulo Kalman Block-64 escala-invariante `2^E`-prescaled Cholesky (`5.6e-41f .. FLT_MAX`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

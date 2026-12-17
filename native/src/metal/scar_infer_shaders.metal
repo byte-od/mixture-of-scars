@@ -2398,7 +2398,7 @@ inline uint msl_uscar_v2_query_row_o1(
     uint uscar_num_cartridges,
     uint uscar_top_m,
     OutBusPtr           out_bus,
-    threadgroup float*  s_rot,    /* [>= Dw] */
+    threadgroup float*  s_rot,    /* [>= min(Dw, 4096)] (64*active_simd_groups <= 1024 when Dw > 4096) */
     threadgroup float*  s_alpha,  /* [256] */
     threadgroup uint*   s_ctrl_u, /* [4] */
     threadgroup float*  s_ctrl_f, /* [4] */
@@ -2425,43 +2425,100 @@ inline uint msl_uscar_v2_query_row_o1(
     device const ScarMslUScarMeta* metas      = (device const ScarMslUScarMeta*)(uscar_mmap_base + meta_off);
 
     uint num_simd_groups = msl_num_simdgroups(tg_size);
+    uint active_simd_groups = (num_simd_groups < 16u) ? num_simd_groups : 16u;
     uint simd_lane = tid & 31u;
     uint simd_id   = tid >> 5u;
-    for (uint blk = simd_id; blk < (Dw / 64u); blk += num_simd_groups) {
-        uint base_c = blk * 64u;
-        uint c0 = base_c + 2u * simd_lane;
-        uint c1 = c0 + 1u;
-        float rv0 = msl_sanitize_f32(hwp[c0]) * msl_rademacher0(c0 & 63u);
-        float rv1 = msl_sanitize_f32(hwp[c1]) * msl_rademacher0(c1 & 63u);
-        msl_fwht64_simd32_norm(rv0, rv1, simd_lane);
-        s_rot[c0] = rv0;
-        s_rot[c1] = rv1;
+    if (Dw <= 4096u) {
+        if ((Dw & 63u) == 0u) {
+            for (uint blk = simd_id; blk < (Dw / 64u); blk += num_simd_groups) {
+                uint base_c = blk * 64u;
+                uint c0 = base_c + 2u * simd_lane;
+                uint c1 = c0 + 1u;
+                float rv0 = msl_sanitize_f32(hwp[c0]) * msl_rademacher0(c0 & 63u);
+                float rv1 = msl_sanitize_f32(hwp[c1]) * msl_rademacher0(c1 & 63u);
+                msl_fwht64_simd32_norm(rv0, rv1, simd_lane);
+                s_rot[c0] = rv0;
+                s_rot[c1] = rv1;
+            }
+        } else {
+            /* Match CPU scar_uscar_v2.c:393-396 verbatim copy when Dw % 64 != 0 (no garbage tail reads) */
+            for (uint c = tid; c < Dw; c += tg_size) {
+                s_rot[c] = msl_sanitize_f32(hwp[c]);
+            }
+        }
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     uint top_m = clamp(uscar_top_m == 0u ? 1u : uscar_top_m, 1u, min(SCAR_USCAR_TOP_M_MAX, uscar_num_buckets));
     {
-        /* Wave 4: Cooperative SIMD-group Level-1 E8 centroid routing (all SIMD groups active, 0 serial tid==0 stall!) */
+        /* Wave 4+5: Cooperative SIMD-group Level-1 E8 centroid routing supporting arbitrary Dw > 4096 & Dw % 64 != 0 */
         uint e8_grps = Dw / 8u;
         uint my_tb0 = 0xFFFFFFFFu, my_tb1 = 0xFFFFFFFFu;
         float my_ts0 = -3.4e38f, my_ts1 = -3.4e38f;
-        for (uint ub = simd_id; ub < uscar_num_buckets; ub += num_simd_groups) {
-            device const uchar* cent_e8 = uscar_mmap_base + bdirs[ub].centroid_e8_off;
-            float lane_dot = 0.0f;
-            for (uint g = simd_lane; g < e8_grps; g += 32u) {
-                uchar cd = cent_e8[g];
-                if (cd == 0u) continue;
-                device const float* cell = lut_e8_global + uint(cd) * 8u;
-                uint base_r = g * 8u;
-                lane_dot += s_rot[base_r + 0u] * cell[0] + s_rot[base_r + 1u] * cell[1]
-                          + s_rot[base_r + 2u] * cell[2] + s_rot[base_r + 3u] * cell[3]
-                          + s_rot[base_r + 4u] * cell[4] + s_rot[base_r + 5u] * cell[5]
-                          + s_rot[base_r + 6u] * cell[6] + s_rot[base_r + 7u] * cell[7];
-            }
-            float dot_c = simd_sum(lane_dot);
-            if (simd_lane == 0u) {
-                if (dot_c > my_ts0) { my_ts1 = my_ts0; my_tb1 = my_tb0; my_ts0 = dot_c; my_tb0 = ub; }
-                else if (dot_c > my_ts1) { my_ts1 = dot_c; my_tb1 = ub; }
+        if (simd_id < active_simd_groups) {
+            for (uint ub = simd_id; ub < uscar_num_buckets; ub += active_simd_groups) {
+                device const uchar* cent_e8 = uscar_mmap_base + bdirs[ub].centroid_e8_off;
+                float lane_dot = 0.0f;
+                if (Dw <= 4096u) {
+                    for (uint g = simd_lane; g < e8_grps; g += 32u) {
+                        uchar cd = cent_e8[g];
+                        if (cd == 0u) continue;
+                        device const float* cell = lut_e8_global + uint(cd) * 8u;
+                        uint base_r = g * 8u;
+                        lane_dot += s_rot[base_r + 0u] * cell[0] + s_rot[base_r + 1u] * cell[1]
+                                  + s_rot[base_r + 2u] * cell[2] + s_rot[base_r + 3u] * cell[3]
+                                  + s_rot[base_r + 4u] * cell[4] + s_rot[base_r + 5u] * cell[5]
+                                  + s_rot[base_r + 6u] * cell[6] + s_rot[base_r + 7u] * cell[7];
+                    }
+                } else if ((Dw & 63u) == 0u) {
+                    /* Stream 64-float FWHT tiles into private per-SIMD slice s_rot[simd_id*64 .. +63] */
+                    threadgroup float* my_tile = s_rot + simd_id * 64u;
+                    uint n_blk64 = Dw / 64u;
+                    for (uint blk = 0u; blk < n_blk64; ++blk) {
+                        uint base_c = blk * 64u;
+                        uint c0 = base_c + 2u * simd_lane;
+                        uint c1 = c0 + 1u;
+                        float rv0 = msl_sanitize_f32(hwp[c0]) * msl_rademacher0(c0 & 63u);
+                        float rv1 = msl_sanitize_f32(hwp[c1]) * msl_rademacher0(c1 & 63u);
+                        msl_fwht64_simd32_norm(rv0, rv1, simd_lane);
+                        my_tile[2u * simd_lane]      = rv0;
+                        my_tile[2u * simd_lane + 1u] = rv1;
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                        if (simd_lane < 8u) {
+                            uint g = blk * 8u + simd_lane;
+                            uchar cd = cent_e8[g];
+                            if (cd != 0u) {
+                                device const float* cell = lut_e8_global + uint(cd) * 8u;
+                                uint base_t = simd_lane * 8u;
+                                lane_dot += my_tile[base_t + 0u] * cell[0] + my_tile[base_t + 1u] * cell[1]
+                                          + my_tile[base_t + 2u] * cell[2] + my_tile[base_t + 3u] * cell[3]
+                                          + my_tile[base_t + 4u] * cell[4] + my_tile[base_t + 5u] * cell[5]
+                                          + my_tile[base_t + 6u] * cell[6] + my_tile[base_t + 7u] * cell[7];
+                            }
+                        }
+                        simdgroup_barrier(mem_flags::mem_threadgroup);
+                    }
+                } else {
+                    for (uint g = simd_lane; g < e8_grps; g += 32u) {
+                        uchar cd = cent_e8[g];
+                        if (cd == 0u) continue;
+                        device const float* cell = lut_e8_global + uint(cd) * 8u;
+                        uint base_r = g * 8u;
+                        lane_dot += msl_sanitize_f32(hwp[base_r + 0u]) * cell[0]
+                                  + msl_sanitize_f32(hwp[base_r + 1u]) * cell[1]
+                                  + msl_sanitize_f32(hwp[base_r + 2u]) * cell[2]
+                                  + msl_sanitize_f32(hwp[base_r + 3u]) * cell[3]
+                                  + msl_sanitize_f32(hwp[base_r + 4u]) * cell[4]
+                                  + msl_sanitize_f32(hwp[base_r + 5u]) * cell[5]
+                                  + msl_sanitize_f32(hwp[base_r + 6u]) * cell[6]
+                                  + msl_sanitize_f32(hwp[base_r + 7u]) * cell[7];
+                    }
+                }
+                float dot_c = simd_sum(lane_dot);
+                if (simd_lane == 0u) {
+                    if (dot_c > my_ts0) { my_ts1 = my_ts0; my_tb1 = my_tb0; my_ts0 = dot_c; my_tb0 = ub; }
+                    else if (dot_c > my_ts1) { my_ts1 = dot_c; my_tb1 = ub; }
+                }
             }
         }
         if (simd_lane == 0u && simd_id < 16u) {
@@ -2968,7 +3025,7 @@ kernel void k_scache_bus_o1_scan(
     }
 }
 
-/* Kernel 4d: Standalone Batched Zero-Copy .uscar v2 O(1) Query Kernel (Dw <= 4096, optional hit counter) */
+/* Kernel 4d: Standalone Batched Zero-Copy .uscar v2 O(1) Query Kernel (arbitrary Dw, optional hit counter) */
 kernel void k_uscar_v2_query_o1(
     constant ScarMslUscarQueryParams& up       [[buffer(0)]],
     device const float* h_world                [[buffer(1)]], /* [n_rows, d_world] */
@@ -2995,8 +3052,6 @@ kernel void k_uscar_v2_query_o1(
     device float*       out = out_bus_delta + ulong(row) * ulong(Db);
     for (uint d = tid; d < Db; d += tg_size) out[d] = 0.0f;
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-
-    if (Dw > 4096u) return;
 
     uint hit = msl_uscar_v2_query_row_o1(
         hwp, uscar_mmap_base, lut_e8_global, Dw, Db,
@@ -3079,70 +3134,83 @@ inline void msl_schur_solve_tile16(
     threadgroup float* rhs2 = S + kTile * kTile;
     threadgroup float* z2   = rhs2 + kTile;
     uint nrhs = r + 1u;
+    float gram_amax = 0.0f;
     for (uint i = 0u; i < r; ++i) {
         for (uint j = 0u; j < r; ++j) {
-            A[i * kTile + j]   = ((i == j) ? 1.0f : 0.0f) + alpha * s_vtu[i * kTile + j];
-            aug[i * kAugS + j] = -alpha * s_vtv[i * kTile + j];
-        }
-        aug[i * kAugS + r] = s_b1[i];
-    }
-    float min_piv_a = 1.0e30f;
-    for (uint col = 0u; col < r; ++col) {
-        uint piv = col;
-        float max_v = msl_abs_f32(A[col * kTile + col]);
-        for (uint row = col + 1u; row < r; ++row) {
-            float av = msl_abs_f32(A[row * kTile + col]);
-            if (av > max_v) { max_v = av; piv = row; }
-        }
-        if (max_v < min_piv_a) min_piv_a = max_v;
-        if (max_v < SCAR_CAYLEY_SCHUR_PIV_F32) break;
-        if (piv != col) {
-            for (uint c = col; c < r; ++c) {
-                float t = A[col * kTile + c];
-                A[col * kTile + c] = A[piv * kTile + c];
-                A[piv * kTile + c] = t;
-            }
-            for (uint c = 0u; c < nrhs; ++c) {
-                float t = aug[col * kAugS + c];
-                aug[col * kAugS + c] = aug[piv * kAugS + c];
-                aug[piv * kAugS + c] = t;
-            }
-        }
-        float inv_p = 1.0f / A[col * kTile + col];
-        A[col * kTile + col] = 1.0f;
-        for (uint c = col + 1u; c < r; ++c) A[col * kTile + c] *= inv_p;
-        for (uint c = 0u; c < nrhs; ++c) aug[col * kAugS + c] *= inv_p;
-        for (uint row = 0u; row < r; ++row) {
-            if (row == col) continue;
-            float f = A[row * kTile + col];
-            if (f == 0.0f) continue;
-            A[row * kTile + col] = 0.0f;
-            for (uint c = col + 1u; c < r; ++c) A[row * kTile + c] -= f * A[col * kTile + c];
-            for (uint c = 0u; c < nrhs; ++c) aug[row * kAugS + c] -= f * aug[col * kAugS + c];
+            float a1 = msl_abs_f32(s_vtu[i * kTile + j]);
+            float a2 = msl_abs_f32(s_vtv[i * kTile + j]);
+            float a3 = msl_abs_f32(s_utu[i * kTile + j]);
+            if (a1 > gram_amax) gram_amax = a1;
+            if (a2 > gram_amax) gram_amax = a2;
+            if (a3 > gram_amax) gram_amax = a3;
         }
     }
-
-    if (min_piv_a >= SCAR_CAYLEY_SCHUR_PIV_F32) {
+    if (msl_abs_f32(alpha) * gram_amax <= SCAR_CAYLEY_SCHUR_MAX_SCALE_F32) {
         for (uint i = 0u; i < r; ++i) {
-            float c2_w1 = 0.0f;
-            for (uint k = 0u; k < r; ++k) c2_w1 += (alpha * s_utu[i * kTile + k]) * aug[k * kAugS + r];
-            rhs2[i] = s_b2[i] - c2_w1;
             for (uint j = 0u; j < r; ++j) {
-                float d2_ij = ((i == j) ? 1.0f : 0.0f) - alpha * s_vtu[j * kTile + i];
-                float c2_wb = 0.0f;
-                for (uint k = 0u; k < r; ++k) c2_wb += (alpha * s_utu[i * kTile + k]) * aug[k * kAugS + j];
-                S[i * kTile + j] = d2_ij - c2_wb;
+                A[i * kTile + j]   = ((i == j) ? 1.0f : 0.0f) + alpha * s_vtu[i * kTile + j];
+                aug[i * kAugS + j] = -alpha * s_vtv[i * kTile + j];
+            }
+            aug[i * kAugS + r] = s_b1[i];
+        }
+        float min_piv_a = 1.0e30f;
+        for (uint col = 0u; col < r; ++col) {
+            uint piv = col;
+            float max_v = msl_abs_f32(A[col * kTile + col]);
+            for (uint row = col + 1u; row < r; ++row) {
+                float av = msl_abs_f32(A[row * kTile + col]);
+                if (av > max_v) { max_v = av; piv = row; }
+            }
+            if (max_v < min_piv_a) min_piv_a = max_v;
+            if (max_v < SCAR_CAYLEY_SCHUR_PIV_F32) break;
+            if (piv != col) {
+                for (uint c = col; c < r; ++c) {
+                    float t = A[col * kTile + c];
+                    A[col * kTile + c] = A[piv * kTile + c];
+                    A[piv * kTile + c] = t;
+                }
+                for (uint c = 0u; c < nrhs; ++c) {
+                    float t = aug[col * kAugS + c];
+                    aug[col * kAugS + c] = aug[piv * kAugS + c];
+                    aug[piv * kAugS + c] = t;
+                }
+            }
+            float inv_p = 1.0f / A[col * kTile + col];
+            A[col * kTile + col] = 1.0f;
+            for (uint c = col + 1u; c < r; ++c) A[col * kTile + c] *= inv_p;
+            for (uint c = 0u; c < nrhs; ++c) aug[col * kAugS + c] *= inv_p;
+            for (uint row = 0u; row < r; ++row) {
+                if (row == col) continue;
+                float f = A[row * kTile + col];
+                if (f == 0.0f) continue;
+                A[row * kTile + col] = 0.0f;
+                for (uint c = col + 1u; c < r; ++c) A[row * kTile + c] -= f * A[col * kTile + c];
+                for (uint c = 0u; c < nrhs; ++c) aug[row * kAugS + c] -= f * aug[col * kAugS + c];
             }
         }
-        float min_piv_s = msl_solve_rxr_16(S, rhs2, r, z2);
-        if (min_piv_s >= SCAR_CAYLEY_SCHUR_PIV_F32) {
+
+        if (min_piv_a >= SCAR_CAYLEY_SCHUR_PIV_F32) {
             for (uint i = 0u; i < r; ++i) {
-                float wb_z2 = 0.0f;
-                for (uint j = 0u; j < r; ++j) wb_z2 += aug[i * kAugS + j] * z2[j];
-                s_z1[i] = aug[i * kAugS + r] - wb_z2;
-                s_z2[i] = z2[i];
+                float c2_w1 = 0.0f;
+                for (uint k = 0u; k < r; ++k) c2_w1 += (alpha * s_utu[i * kTile + k]) * aug[k * kAugS + r];
+                rhs2[i] = s_b2[i] - c2_w1;
+                for (uint j = 0u; j < r; ++j) {
+                    float d2_ij = ((i == j) ? 1.0f : 0.0f) - alpha * s_vtu[j * kTile + i];
+                    float c2_wb = 0.0f;
+                    for (uint k = 0u; k < r; ++k) c2_wb += (alpha * s_utu[i * kTile + k]) * aug[k * kAugS + j];
+                    S[i * kTile + j] = d2_ij - c2_wb;
+                }
             }
-            return;
+            float min_piv_s = msl_solve_rxr_16(S, rhs2, r, z2);
+            if (min_piv_s >= SCAR_CAYLEY_SCHUR_PIV_F32) {
+                for (uint i = 0u; i < r; ++i) {
+                    float wb_z2 = 0.0f;
+                    for (uint j = 0u; j < r; ++j) wb_z2 += aug[i * kAugS + j] * z2[j];
+                    s_z1[i] = aug[i * kAugS + r] - wb_z2;
+                    s_z2[i] = z2[i];
+                }
+                return;
+            }
         }
     }
 
@@ -3779,7 +3847,7 @@ kernel void k_head_tsallis15_readout(
 
     msl_tsallis15_dev(row_logits, row_probs, s_red, zmax, V, tid, tg_size);
 
-    if (max_world_support < hp.vacuum_kappa) {
+    if (scar_core_vacuum_should_abstain_f32(max_world_support, hp.vacuum_kappa)) {
         if (tid == 0u) out_actions[tg_id] = 0u;
     } else {
         float best_p_loc = -1.0f;

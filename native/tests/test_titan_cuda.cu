@@ -4262,8 +4262,9 @@ static void run_gate10_m4_regression_gates(void) {
                         if (!scar_isfinite_f32(h_inv_fmax[i]) || !scar_isfinite_f32(h_null_fmax[i])) ch_nl_ok = false;
                     }
 
+                    /* Under Wave 5 scale-invariant V1 ridge (alpha = 1e-2): FLT_MAX * I_64 -> (1 / 101) * I_64 */
                     SCAR_VERIFY(rc_v1 == 0 && rc_e8 == 0 && h_e8_cd[0] == 1u && h_e8_cd[1] == 241u &&
-                                ch_nl_ok && fabsf(h_inv_fmax[0] - 1.0f) < 1e-3f && fabsf(h_null_fmax[0] - 0.984375f) < 1e-5f,
+                                ch_nl_ok && fabsf(h_inv_fmax[0] - 1.0f) < 1e-3f && fabsf(h_null_fmax[0] - (1.0f / 101.0f)) < 1e-4f,
                                 "10.9j R9-CUDA-01..04 v1=%d e8=(%u,%u) inv0=%.6f null0=%.6f",
                                 rc_v1, (unsigned)h_e8_cd[0], (unsigned)h_e8_cd[1], h_inv_fmax[0], h_null_fmax[0]);
                 }
@@ -9456,13 +9457,27 @@ static void run_gate11_m7_cuda_regression(void) {
                         double rel = probe_gpu_central_fd_rel(dev_a, host_a, ana, idx, eps_w, eval_wy_loss);
                         wy_fd_max_rel = scar_test_fmax_nan_prop_f64(wy_fd_max_rel, rel);
                     };
-                    /* Probe across chunk 0 (p=13, beta=0!), chunk 1 (p=77), ragged tail (p=133), and batch 1 (p=150) */
+                    /* Probe across chunk 0 (p=13, beta=0 kink at SCAR_WY_GAMMA_MAX_F32=1.0f -> 1-sided +eps FD!),
+                     * chunk 1 (p=77), ragged tail (p=133), and batch 1 (p=150) */
                     chk_wy(d_qw, h_qw, h_dq, (size_t)13u  * dk_w + 17u);
                     chk_wy(d_qw, h_qw, h_dq, (size_t)133u * dk_w + 141u);
                     chk_wy(d_kw, h_kw, h_dk, (size_t)13u  * dk_w + 33u);
                     chk_wy(d_kw, h_kw, h_dk, (size_t)77u  * dk_w + 185u);
                     chk_wy(d_vw, h_vw, h_dv, (size_t)77u  * db_w + 111u);
-                    chk_wy(d_bw, h_bw, h_db, (size_t)13u  * G_w  + 1u);
+                    {
+                        const size_t idx_b0 = (size_t)13u * G_w + 1u;
+                        float orig_b0 = h_bw[idx_b0];
+                        double l0 = eval_wy_loss();
+                        h_bw[idx_b0] = orig_b0 + eps_w;
+                        cudaMemcpy(d_bw + idx_b0, &h_bw[idx_b0], sizeof(float), cudaMemcpyHostToDevice);
+                        double lp = eval_wy_loss();
+                        h_bw[idx_b0] = orig_b0;
+                        cudaMemcpy(d_bw + idx_b0, &orig_b0, sizeof(float), cudaMemcpyHostToDevice);
+                        double fd_r = (lp - l0) / (double)eps_w;
+                        double ana_r = (double)h_db[idx_b0];
+                        double rel_r = fabs(fd_r - ana_r) / fmax(1e-5, fmax(fabs(fd_r), fabs(ana_r)));
+                        wy_fd_max_rel = scar_test_fmax_nan_prop_f64(wy_fd_max_rel, rel_r);
+                    }
                     chk_wy(d_bw, h_bw, h_db, (size_t)77u  * G_w  + 0u);
                     chk_wy(d_bw, h_bw, h_db, (size_t)150u * G_w  + 1u);
                     if (!scar_test_err_within_f64(wy_fd_max_rel, 2e-3)) wy_m57_ok = false;

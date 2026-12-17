@@ -4,15 +4,21 @@
 
 ---
 
-## 1. Visão Geral da Série (5 Papers Independentes)
+## 1. Visão Geral da Série (9 Trilhas Independentes — 3 Publicadas + 6 em Evolução)
+
+> **Atualização Pós-Exploração Matemática (13 Especialistas, `25/25` Micro-Experimentos C11):** A série foi amadurecida de 5 para **9 trilhas editoriais sem sobreposição**, separando rigorosamente **Paper 2a** (IA soberana pós-backprop do zero) de **Paper 2b** (estudo de operadores sobre checkpoint externo `Qwen3-32B`), registrando a extensão científica **Paper 1b** e inaugurando **3 novas fronteiras independentes** (**Papers 4, 5 e 6**).
 
 | ID | Diretório Alvo | Título / Escopo Central | Alvos (Venues / arXiv) | Status Atual |
 | :--- | :--- | :--- | :--- | :--- |
-| **Paper 0** | [`paper0_unified_mathematics/`](paper0_unified_mathematics/) | **Fundamentos Matemáticos & Operadores Unificados** (`2^E` Sterbenz–Dekker, `Gosset E8` + Zona Morta $\mathcal{H}_8$ / `E8-MultiShell`, Surrogate Ternário $C^5$, `Cayley–Woodbury`, `Behrens–Scharf` + `Branch C`, `Tsallis-1.5` Fenchel–Young, $\mathbb{F}_2$ CRC32 + Spans, Harmônicos Zero-Gaussianos + Auditoria Noble-8) | `math.NA` / `cs.IT` / `SIAM J. Sci. Comput.` / `IEEE TIT` | **PUBLICADO NO ZENODO (`10.5281/zenodo.25334547`, `3/3 CLEAN_ZERO_BUGS`, commit `9c35b04`)** |
-| **Paper 0.1** | [`paper0_1_o1_streaming_engine/`](paper0_1_o1_streaming_engine/) | **Motor Nativo de Dados Contínuos/Massivos Ultra Leve com RAM Constante ($\mathcal{O}(1)$)** (`ScarPhysicalSCacheO1` $\Delta\text{bytes}=0$, Roda Dupla Biortogonal + `Tsallis-1.5`, drenagem `RRR` para `.uscar v2` `mmap`, apagamento `0x00` sub-ms, 14 streams / 22 arquivos SHA-256) | `cs.DB` / `cs.OS` / `VLDB` / `SIGMOD` / `SOSP` / `USENIX ATC` | **PUBLICADO NO ZENODO (`10.5281/zenodo.25308166`, `3/3 CLEAN_ZERO_BUGS`, commit `0a12018`)** |
-| **Paper 1** | [`paper1_scientific_scarcodec/`](paper1_scientific_scarcodec/) | **Codec Científico / Física (`ScarCodec`)** (`SC2DSCAR v2/v3`, `SCARNDv1`, `SZR6 v2`, `ScarBlockViewV6` $\mathcal{O}(1)$, `ZERO_MASK`/`POPCNT_NANMASK`, `Behrens–Scharf` LIGO, 25 arquivos públicos 1992–2026) | `cs.DC` / `astro-ph.IM` / `ACM TOMS` / `SC` / `IEEE TPDS` | **PUBLICADO NO ZENODO (`10.5281/zenodo.25297999`, `3/3 CLEAN_ZERO_BUGS`, commit `eb455b7`)** |
-| **Paper 2** | `paper2_sovereign_ai_mos/` *(planejado)* | **Arquitetura de IA Soberana Pós-Backprop (`MoS` + `SCache O(1)`)** (UTF-8 `ByteShock` + `F2 CSR`, `UVV(8,16)`, `Riemannian Muon`, `ATLS` auto-crescimento `Lean -> Titan`, `Tri-Compass` + `GoldenSlice`, `Frontier Scouts`, `PointScarFlow 3D`; + sub-trilha/apêndice PoC `Qwen3-32B` em `E8-MultiShell`) | `cs.LG` / `cs.AI` / `ICML` / `NeurIPS` / `ICLR` / `MLSys` | **Kernels C11/Metal/CUDA prontos; aguarda campanhas longas A100/H100 80GB e baselines LLM/SSM** |
-| **Paper 3** | `paper3_native_cybersecurity/` *(planejado)* | **Cibersegurança Nativa Fail-Closed, Unlearning Verificável `< 1 ms` & Defesa em Streaming $\mathcal{O}(1)$** (`.uscar v2` GDPR `0x00` + crypto-shredding, detecção de intrusão/anomalias em RAM constante com `SCache` + `Branch C` anti-jamming/poisoning, abstenção epistêmica `0x00`, parsers/containers `mmap` Zero-Dep blindados) | `cs.CR` / `IEEE S&P` / `USENIX Security` / `CCS` / `NDSS` | **Primitivas nucleares prontas; requer benchmarks públicos de IDS/unlearning e campanha de fuzzing** |
+| **Paper 0** (+ `v2`) | [`paper0_unified_mathematics/`](paper0_unified_mathematics/) | **Fundamentos Matemáticos & Operadores Unificados** (`2^E` Sterbenz–Dekker + CLZ DAZ-imune, `Gosset E8` $\mathbb{Z}_2$ $\mathcal{H}_8^*$ / `E8-MultiShell` com gate de curtose, Surrogate Ternário $C^5\setminus C^6$ & $\psi^{\mathrm{hard}}$, `Cayley–Woodbury` Strang/bypass $2r$, `Behrens–Scharf` igualdade espectral exata, `Tsallis-1.5` Newton ativo + dualidade Bregman–Helmholtz, $\mathbb{F}_2$ CRC32 4 KiB, `Noble-8` 128-bit Split-Modular & $\mathbb{Z}_4$-Kerdock MUBs) | `math.NA` / `cs.IT` / `SIAM J. Sci. Comput.` / `IEEE TIT` | **PUBLICADO NO ZENODO (`10.5281/zenodo.25334547`, `3/3 CLEAN_ZERO_BUGS`, commit `9c35b04`); Addendum `v2` mapeado** |
+| **Paper 0.1** (+ `v2`) | [`paper0_1_o1_streaming_engine/`](paper0_1_o1_streaming_engine/) | **Motor Nativo de Dados Contínuos/Massivos Ultra Leve com RAM Constante ($\mathcal{O}(1)$)** (`ScarPhysicalSCacheO1` $\Delta\text{bytes}=0$, `Thm P0.1-1..3`: retenção Grassmanniana, híbrido `FD+SCache` com promoção coerente `B_cand`, Tikhonov por slot $\lambda_i^*$, downdate Schur $\mathcal{O}(M^2)$, árvore $\sqrt{B}$ $E_8$ em `.uscar v2`, fix Metal `Dw > 4096`, `NAB`/`SMD`/`MIT-BIH` $10^7\text{--}10^8$) | `cs.DB` / `cs.OS` / `VLDB` / `SIGMOD` / `SOSP` / `USENIX ATC` | **PUBLICADO NO ZENODO (`10.5281/zenodo.25308166`, `3/3 CLEAN_ZERO_BUGS`, commit `0a12018`); Extensão Journal `v2` mapeada** |
+| **Paper 1** / **1b** | [`paper1_scientific_scarcodec/`](paper1_scientific_scarcodec/) | **Codec Científico / Física (`ScarCodec`)** (`SC2DSCAR v2/v3`, `SCARNDv1`, `SZR6 v2`, `ScarBlockViewV6` $\mathcal{O}(1)$, `ZERO_MASK`/`POPCNT_NANMASK`, `Behrens–Scharf` LIGO, 25 arquivos públicos 1992–2026) · **Extensão 1b:** `Branch C` 2-estágios (Spatial-Sign + MP $q_{25}$ + TW), `SCARNDv1` SVD Multi-Probe `FWHT` coprimo + `POPCNT_NANMASK` 3D + `W-SVD`, `Masked Block-8 LDLQ + E8-MS` (`+3.71 dB` em FOV 50%) e `D4 VQ4` simétrico | `cs.DC` / `astro-ph.IM` / `ACM TOMS` / `SC` / `IEEE TPDS` | **PUBLICADO NO ZENODO (`10.5281/zenodo.25297999`, `3/3 CLEAN_ZERO_BUGS`, commit `eb455b7`); Paper 1b planejado** |
+| **Paper 2a** | `paper2a_sovereign_ai_mos/` *(planejado)* | **Arquitetura de IA Soberana Pós-Backprop (`MoS` + `SCache O(1)`)** (UTF-8 `ByteShock` + `F2 CSR`, `UVV(8,16)`, `Riemannian Muon`, `Chunkwise WY` gauge contrativo + replay, `MoS` Dual-Cone `FWHT` + `Sinkhorn-Perm`, adjunto Clarke `m_8`, ponte `L_FY -> bpb_eps` sem Softmax, `V1` escala-invariante, `PPMI-1.5` alternado, `PointScarFlow 3D` Polar $\mathbb{R}_+\times S^2$, `ATLS` `Lean -> Titan`) | `cs.LG` / `cs.AI` / `ICML` / `NeurIPS` / `ICLR` | **Waves 1–4 validadas em L4/T4/Metal; Wave 5 ("Mapa de Ouro Titan") em andamento + campanha longa G4 96 GiB** |
+| **Paper 2b** | `paper2b_qwen3_e8_operators/` *(planejado)* | **Estudo Extremo de Operadores em Checkpoint Externo (`Qwen3-32B`)** (`Cauchy–Schwarz 2^E`, `FWHT-1024`, `Block-8` $8\times 8$ $\mathbf{L}\mathbf{D}\mathbf{L}^\top$, `E8-MultiShell`, `INT4-B64 + COL_SPIKE_FP16` cortando vazamento `34.4% -> 1.8%`, Zero-STE Pass 2, `P_⊥CJK` e inferência Zero-Copy no Mac M2 Pro 16 GB vs `llama.cpp`) | `cs.LG` / `cs.AR` / `MLSys` / `ICLR` | **Plano técnico v3 auditado (`3/3 CLEAN_ZERO_BUGS`); estritamente separado do Paper 2a** |
+| **Paper 3** | `paper3_native_cybersecurity/` *(planejado)* | **Cibersegurança Nativa Fail-Closed, Unlearning Exato & Defesa em Streaming $\mathcal{O}(1)$** (`W_fast` de Precisão Woodbury comutativa `0.00%` dano colateral + isolamento por sujeito, envelope `CRC32` + ChaCha20-Poly1305 AEAD + KEK off-FTL ratcheted + `F_FULLFSYNC`, guarda anti-Boiling-Frog `DualPH` `0.0%` FP, `Branch C` em IDS `UNSW-NB15`/`CIC-IDS2017` + `libFuzzer` `100M+`) | `cs.CR` / `IEEE S&P` / `USENIX Security` / `CCS` / `NDSS` | **Ataques e defesas provados em micro-experimentos C11; pronto para implementação local e benchmarks IDS/fuzzing** |
+| **Paper 4** *(novo)* | `paper4_symplectic_crystal_integrators/` *(novo)* | **Integradores Simpléticos e Cristalográficos em Precisão Finita** (`Cayley–Woodbury` Strang adaptativo + bypass $2r$ + `2-Slice FP16 Dekker` preservando $\widehat{\Omega}^\top=-\widehat{\Omega}$ exata + `E8 ⊕ E8` / `BW16` + `Noble-8` 128-bit em N-corpos, órbitas e PDEs; erro `2.378e-6` vs `22.98%` do RK4 em 10k passos — **`96.600×` melhor**) | `math.NA` / `SIAM J. Sci. Comput.` / `J. Comput. Phys.` / `ACM TOMS` | **Fronteira A aberta e validada em C11 (`vis_calc Exp 3`)** |
+| **Paper 5** *(novo)* | `paper5_federated_scache_unlearning/` *(novo)* | **`SCache` Federado Zero-Copy & Unlearning Multi-Tenant Verificável** (Fusão federada comutativa exata $A_{\mathrm{global}}^{-1}=(\lambda I+\sum_k B_k)^{-1}$ sem troca de dados crus ou gradientes + subtração distribuída de Woodbury + árvore de chaves ponturáveis GGM + AEAD `.uscar v2` + `DualPH` distribuído) | `cs.CR` / `cs.DC` / `ACM CCS` / `PODC` / `NSDI` / `EuroSys` | **Fronteira C aberta sobre a comutatividade exata de `Paper 0.1 + Paper 3`** |
+| **Paper 6** *(novo)* | `paper6_unified_memory_codesign/` *(novo)* | **Co-Design Hardware-Nativo em Memória Unificada & `SZR6 v3` 4D** (Apple Silicon `MTLBuffer bytesNoCopy` multi-janela $\le 4$ + `MTLIndirectCommandBuffer` para `F2 CSR`/`G0/S1/S2` + streaming SRAM por SIMD-group de `.uscar v2` para `Dw > 4096` + CUDA `Dekker-WMMA` Zero-Sync + extensões `SZR6 v3` para cubos 4D de PDEs + leis de Joule/token e banda) | `cs.AR` / `ISCA` / `ASPLOS` / `MICRO` / `MLSys` | **Fronteira B aberta sobre `Paper 2a/2b` e `native/src/{metal,cuda}`** |
 
 ---
 
@@ -20,32 +26,41 @@
 
 ```mermaid
 flowchart TD
-    P1["Paper 1: Codec Científico / Física\n(PUBLICADO — 10.5281/zenodo.25297999)"]
-    P0["Paper 0: Matemática Unificada\n(PUBLICADO — 10.5281/zenodo.25334547)"]
-    P01["Paper 0.1: Motor Streaming RAM O(1)\n(PUBLICADO — 10.5281/zenodo.25308166)"]
-    P2["Paper 2: Arquitetura de IA Soberana\n(PRÓXIMO — MoS + Titan 80GB / Qwen3 PoC)"]
-    P3["Paper 3: Cibersegurança Fail-Closed\n(PRÓXIMO — Unlearning <1ms + IDS O(1) + Fuzzing)"]
+    P0["Paper 0 (+v2): Matemática Unificada\n(PUBLICADO — 10.5281/zenodo.25334547)"]
+    P01["Paper 0.1 (+v2): Motor Streaming RAM O(1)\n(PUBLICADO — 10.5281/zenodo.25308166)"]
+    P1["Paper 1 / 1b: Codec Científico / Física\n(PUBLICADO — 10.5281/zenodo.25297999)"]
+    P2a["Paper 2a: IA Soberana Pós-Backprop\n(EM CURSO — MoS + Titan Wave 5 / G4)"]
+    P2b["Paper 2b: Operadores em Qwen3-32B\n(PLANEJADO — E8-MS + INT4-B64 Metal)"]
+    P3["Paper 3: Cibersegurança Fail-Closed\n(PRÓXIMO — Woodbury + AEAD + DualPH)"]
+    P4["Paper 4: Integradores Simpléticos\n(NOVA FRONTEIRA A — Cayley + Dekker)"]
+    P5["Paper 5: SCache Federado & Unlearning\n(NOVA FRONTEIRA C — Comutativo)"]
+    P6["Paper 6: Hardware Unified-Memory & 4D\n(NOVA FRONTEIRA B — Metal/CUDA/SZR6 v3)"]
 
-    P0 -->|"fundamenta provas e cotas"| P01
-    P0 -->|"fundamenta v2 / follow-up"| P1
-    P0 -->|"fundamenta geometria e adjunto"| P2
-    P0 -->|"fundamenta Branch C e 0x00"| P3
-    P01 -->|"fornece engine de memória O(1)"| P2
-    P01 -->|"fornece engine de fluxo e .uscar v2"| P3
-    P1 -->|"comprova operadores em 25 arquivos reais"| P0
-    P1 -->|"comprova parsers fail-closed e 0-dep"| P3
+    P0 -->|"provas e operadores"| P01
+    P0 -->|"v2 e Branch C / E8-MS"| P1
+    P0 -->|"geometria, WY e adjunto"| P2a
+    P0 -->|"Cauchy-Schwarz 2^E e Block-8"| P2b
+    P0 -->|"Branch C, 0x00 e CRC32"| P3
+    P0 -->|"Cayley + Dekker + Noble-8"| P4
+    P01 -->|"engine SCache O(1)"| P2a
+    P01 -->|"engine .uscar v2"| P3
+    P01 -->|"memória O(1) distribuída"| P5
+    P3 -->|"Woodbury + AEAD + DualPH"| P5
+    P2a -->|"despacho indireto e WMMA"| P6
+    P2b -->|"multi-janela bytesNoCopy"| P6
+    P1 -->|"SZR6 v2 -> v3 4D"| P6
 ```
 
 ### Status Atual & Ordem Estratégica dos Próximos Passos
-1. **[CONCLUÍDO — PUBLICADO] Paper 1 (`Codec Física`):** `DOI 10.5281/zenodo.25297999` (commit `eb455b7`, `3/3 CLEAN_ZERO_BUGS`, 25 arquivos públicos de observatórios 1992–2026).
+1. **[CONCLUÍDO — PUBLICADO] Paper 1 (`Codec Física`):** `DOI 10.5281/zenodo.25297999` (commit `eb455b7`, `3/3 CLEAN_ZERO_BUGS`, 25 arquivos públicos 1992–2026).
 2. **[CONCLUÍDO — PUBLICADO] Paper 0.1 (`Motor Streaming O(1)`):** `DOI 10.5281/zenodo.25308166` (commit `0a12018`, `3/3 CLEAN_ZERO_BUGS`, 14 streams / 22 arquivos SHA-256, $T = 10^7$ frames com $\Delta\text{RSS} = 0$).
-3. **[CONCLUÍDO — PUBLICADO] Paper 0 (`Matemática Unificada`):** `DOI 10.5281/zenodo.25334547` (`3/3 CLEAN_ZERO_BUGS`, commit `9c35b04`, 8 teoremas + provas fechadas + 3 descobertas originais + 4 figuras vetoriais + suíte C11 `make reproduce`; upgrades `sqrt(7)-2` e `E8-MultiShell` já integrados em `native/` no commit `f5e5f0f`).
-4. **[PRÓXIMA ESCOLHA ESTRATÉGICA — Paper 3 vs. Paper 2]:**
-   - **Trilha Rápida 100% Local (sem fila de GPU 80GB) — Paper 3 (`Cibersegurança Fail-Closed`):** Pode ser executado imediatamente em CPU/macOS/Linux: adicionar crypto-shredding AEAD opcional em `.uscar v2`, rodar benchmark público de IDS (`UNSW-NB15` / `CIC-IDS2017`) + ataques MIA de unlearning + campanha `libFuzzer` nos containers `mmap`.
-   - **Trilha de Maior Visibilidade em IA — Paper 2 (`Arquitetura de IA Soberana MoS + SCache`):** Divide-se em duas frentes complementares:
-     - **Paper 2a (Treino Pós-Backprop do Zero):** requer campanha longa em **A100/H100 80GB** (`enwik8`/`TinyStories`/`FineWeb-Edu`, `Scar Lean -> Titan`, ablação dos 14 componentes + baselines Transformer/Mamba-2/RWKV).
-     - **Paper 2b / PoC Local Imediata (`Qwen3-32B` em `E8-MultiShell` no Mac M2 Pro 16 GB):** roda 100% no seu Mac atual (usando a descoberta `E8-MultiShell` do Paper 0!) e gera impacto imediato em inferência local extrema.
-   - **[CONCLUÍDO — commit `f5e5f0f`] Melhorias Cirúrgicas em `native/` oriundas do Paper 0:** fix `sqrt(7)-2` em `scar_noble8_kronecker_dither` e `E8-MultiShell` 0-ULP (`1.25 bpp`) já implementados em C11/SIMD, Metal e CUDA.
+3. **[CONCLUÍDO — PUBLICADO] Paper 0 (`Matemática Unificada`):** `DOI 10.5281/zenodo.25334547` (`3/3 CLEAN_ZERO_BUGS`, commit `9c35b04`, Teoremas 1–8 confirmados inclusive `Thm 3` $C^5\setminus C^6$; Addendum `v2` planejado com DAZ-CLZ, `Noble-8` 128-bit, $\psi^{\mathrm{hard}}$, `Behrens–Scharf` exato `25.657441`, `Tsallis-1.5` ativo e dualidade Bregman–Helmholtz).
+4. **[CONCLUÍDA — Wave 5 ("Mapa de Ouro Titan")] + Campanha Longa G4 96 GiB (`Paper 2a`):**
+   - Aplicadas e certificadas em `native/` (`sm_80`/`sm_89`/`sm_120` + Apple Metal + C99) as correções matemáticas de alto impacto do Titan (`DAZ-CLZ`, `Noble-8` 128-bit, `Chunkwise WY` gauge contrativo + replay `WyBwdMode == 1`, adjunto `m_8` de Clarke + Euler, bypass `Cayley` `S_t > 10^4`/`10^2`, `Sinkhorn-Perm` `0.0-ULP` bijetivo, `psi_prime` endurecido no caminho discreto 2-bit, `V1` puramente escala-invariante, `PPMI-1.5` alternado 16-iter, unificação `0x00` e fix Metal `Dw > 4096` + `Dw % 64`).
+5. **[PRÓXIMAS TRILHAS PARALELAS] Paper 3 (`Cibersegurança` 100% local), Paper 2b (`Qwen3-32B` Mac M2 Pro) e Novas Fronteiras `Papers 4, 5, 6`:**
+   - **Paper 3:** implementar `W_fast` Woodbury (`0.00%` colateral), ChaCha20-Poly1305 AEAD + KEK off-FTL + `F_FULLFSYNC` e guarda `DualPH`, rodando `UNSW-NB15`/`CIC-IDS2017` e `libFuzzer` `100M+`.
+   - **Paper 2b:** executar PoC `Qwen3-32B` (`E8-MultiShell` + `INT4-B64` + `COL_SPIKE_FP16`) no Mac M2 Pro 16 GB pareado contra `llama.cpp`.
+   - **Papers 4, 5 e 6:** executar benchmarks dedicados de integração simplética (`N`-corpos/orbital/PDE), agregação federada comutativa e co-design hardware Apple Silicon/CUDA + `SZR6 v3` 4D.
 
 ---
 
@@ -123,12 +138,20 @@ flowchart TD
 
 ## 4. Regras de Não-Sobreposição (Anti-Autoplágio) & Gate Obrigatório
 
-1. **Regra de Fronteira Limpa:** Cada resultado experimental principal aparece como contribuição primária em **um único paper**; os demais papers apenas citam o resultado publicado para contexto.
-   - *Teoremas, cotas e estabilidade $2^E$/$E_8$/Cayley/Behrens–Scharf/Tsallis* $\to$ **Paper 0**.
-   - *Engine de streaming contínuo $\Delta\text{bytes}=0$, latência p99, escala $10^7+$ e `.uscar v2` `mmap`* $\to$ **Paper 0.1**.
-   - *Compressão científica 2D/3D/Zarr e 25 arquivos de observatórios/física* $\to$ **Paper 1**.
-   - *Arquitetura neural pós-backprop `MoS + SCache`, treino `CUDA 80GB`, linguagem/3D e `Qwen3-32B` PoC* $\to$ **Paper 2**.
-   - *Threat model, crypto-shredding + MIA unlearning, IDS em RAM constante, fuzzing e supply-chain fail-closed* $\to$ **Paper 3**.
+1. **Matriz Estrita de Fronteiras Editoriais (9 Trilhas — Zero Autoplágio):** Cada resultado experimental ou teorema principal aparece como contribuição primária em **um único paper**; os demais papers apenas citam o resultado publicado para contexto:
+
+| Contribuição / Teorema / Benchmark Primário | Único Paper Primário | Regra de Citação Cruzada |
+| :--- | :--- | :--- |
+| $2^E$ + CLZ DAZ, $\mathbb{Z}_2$ $E_8+\mathcal{H}_8^*$ / `E8-MultiShell` curtose-gated, $C^5$ $\psi_\tau$ & $\psi^{\mathrm{hard}}$, `Cayley` Strang/bypass $2r$, `Behrens–Scharf` igualdade exata (`25.657441`), `Tsallis-1.5` Newton ativo + Bregman `0.3905`, $\mathbb{F}_2$ CRC32 4 KiB, `Noble-8` 128-bit & $\mathbb{Z}_4$-Kerdock MUBs | **Paper 0** (+ Addendum `v2`) | Base matemática citada por `0.1, 1b, 2a, 2b, 3, 4, 5, 6` |
+| $\Delta\text{bytes}=0$ `ScarPhysicalSCacheO1`, `Thm P0.1-1..3` (retenção Grassmanniana, híbrido `FD+SCache` com promoção coerente `B_cand`, Tikhonov por slot $\lambda_i^*$, Schur $\mathcal{O}(M^2)$, árvore $\sqrt{B}$ $E_8$, fix Metal `Dw > 4096`), `NAB`/`SMD`/`MIT-BIH` $10^7\text{--}10^8$ | **Paper 0.1** (+ Journal `v2`) | Motor de streaming citado por `2a, 3, 5, 6` |
+| `SC2DSCAR v2/v3`, `SCARNDv1`, `SZR6 v2`, 25 arquivos públicos (`Paper 1`), + `POPCNT_NANMASK` 3D, `W-SVD` + SVD multi-probe `FWHT` coprimo, `Masked Block-8 LDLQ + E8-MS`, `Branch C` 2-estágios, `D4` unificado (`Paper 1b`) | **Paper 1 / Paper 1b** | Codec científico & alerta FTL `§5.5` citados por `0, 2b, 3, 6` |
+| IA 100% Pós-Backprop (`MoS` Dual-Cone `FWHT` + `Sinkhorn-Perm`, `Chunkwise WY` gauge contrativo + replay, `m_8` Clarke adjunto, `PointScarFlow 3D` Polar + 4-passos, `V1` escala-invariante, `PPMI-1.5` alternado, `L_FY -> bpb_eps`), treino `CUDA 80GB` `enwik8`/`FineWeb-Edu`/`PG-19` vs Llama/Mamba-2/RWKV | **Paper 2a** | Arquitetura soberana citada por `3, 5, 6` |
+| Estudo externo `Qwen3-32B` (`Cauchy–Schwarz 2^E`, `FWHT-1024`, `Block-8` $8\times 8$ $\mathbf{L}\mathbf{D}\mathbf{L}^\top$, `INT4-B64 + COL_SPIKE_FP16`, Zero-STE Pass 2, `P_⊥CJK` + M2 Pro vs `llama.cpp`) | **Paper 2b** | Estudo isolado de quantização em checkpoint externo |
+| Modelo $\mathcal{T}_{\mathrm{P3}}$, `W_fast` Woodbury $(\epsilon=0,\delta=0)$ + isolamento de sujeito, ChaCha20-Poly1305 + KEK off-FTL + `F_FULLFSYNC`, guarda `DualPH` + benchmarking adversarial de `Branch C` em IDS/envenenamento, álgebra `Lei 1` + DoS, `UNSW-NB15`/`CIC-IDS2017` + `libFuzzer` `100M+` | **Paper 3** | Base de segurança e unlearning citada por `5` |
+| Integradores simpléticos/Lie-group `Cayley + 2-Slice Dekker + BW16 + Noble-8` em `N`-corpos/orbital/PDE | **Paper 4** | Trilha independente de computação científica |
+| Agregação federada comutativa de precisão `SCache` + unlearning multi-tenant distribuído & GGM key trees | **Paper 5** | Sistemas distribuídos/segurança sobre `0.1 + 3` |
+| Co-design Metal `bytesNoCopy`/ICB + CUDA WMMA + `SZR6 v3` 4D PDE & leis de Joule/banda | **Paper 6** | Arquitetura de sistemas e hardware sobre `2a/2b` |
+
 2. **Suíte Reprodutível Própria por Paper:** Cada pasta `paperX_*/reproducibility/` segue exatamente o padrão inaugurado no Paper 1 (`Makefile`, `download_*.py` SHA-256, `bench_*_native.c`, `bench_*_competitors.py`, `generate_*_figures.py`, `requirements.txt`, `.gitignore`, zero Python dentro de `native/`).
 3. **Gate Inviolável Pré-Submissão:** Nenhum paper da série avança para publicação sem **`3/3 VERDICT: CLEAN_ZERO_BUGS`** dos 3 pareceristas independentes (`Top-Venue Reproducibility Referee`, `Hostile Scientific Referee` e `Senior Editor`), conforme [scientific_publishing_gate.md](../.agents/skills/scar-native-engineering/references/scientific_publishing_gate.md).
 
@@ -136,4 +159,4 @@ flowchart TD
 
 ## 5. Nota sobre Arquivos Legados em `paper_latex/`
 
-Os rascunhos históricos na raiz `paper_latex/main.tex` e `paper_latex/public_data_paper/` (novembro/2026) são versões anteriores à separação da série e à consolidação soberana atual; permanecem preservados apenas para referência histórica e **não** devem ser submetidos diretamente. A trilha oficial de publicação segue os 5 papers estruturados neste roadmap, começando pelo [`paper1_scientific_scarcodec/`](paper1_scientific_scarcodec/).
+Os rascunhos históricos na raiz `paper_latex/main.tex` e `paper_latex/public_data_paper/` (novembro/2026) são versões anteriores à separação da série e à consolidação soberana atual; permanecem preservados apenas para referência histórica e **não** devem ser submetidos diretamente. A trilha oficial de publicação segue as **9 trilhas independentes** estruturadas neste roadmap (`0, 0.1, 1/1b, 2a, 2b, 3, 4, 5, 6`).

@@ -1,6 +1,6 @@
 # Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`132` Estado 1 + `18` Estado 2 = `150` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`133` Estado 1 + `19` Estado 2 = `152` símbolos (`0` Estado 3)**
 
 ## Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
@@ -139,6 +139,7 @@
 | `msl_unscale_bilateral_prod_2e_f32` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Unscale bilateral 0-ULP FP64-equivalente `((double)v*bscale*rmq)*cmq*2^(re+ce)` em `uint64` puro (`2×` em MSL: `decode` + `enc_rec_bits`) |
 | `msl_f16_to_f32` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Decodificador IEEE-754 binary16 -> binary32 em MSL |
 | `msl_popcnt_lookup` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Consulta O(1) de máscara POPCNT 64-bit delegando a `scar_core_popcnt_dir_slot_u64` |
+| `scar_core_clz32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Contagem pura inteira de zeros à esquerda UB-free (imunidade DAZ em subnormais FP32 `2^E`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -161,6 +162,7 @@
 | `scar_sc2_gram_sym_f64` | `native/src/c99/scar_scientific_scache_proj.c` | `native/include/scar_operator_core.h` (se outro módulo C99 calcular Gram simétrico `C @ C^T`) |
 | `scar_dev_spd_cholesky_factor_f64` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (fatoração Cholesky SPD FP64 in-place com piso diagonal, local em `scache_uscar_rrr.cu`) |
 | `scar_dev_spd_cholesky_factor_auto_f64` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (Cholesky SPD FP64 com cálculo automático de piso diagonal, `3×` local em `scache_uscar_rrr.cu`) |
+| `scar_mulhi_u64` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (produto alto exato `64×64->128` sem `__uint128_t`; `1×` em `scar_noble8_kronecker_dither`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

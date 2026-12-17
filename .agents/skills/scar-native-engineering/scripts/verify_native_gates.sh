@@ -42,13 +42,15 @@ if [[ "${#CU_FILES[@]}" -lt 8 ]]; then
   echo "[FAIL] Gate 2 expected >= 8 CUDA .cu translation units (found ${#CU_FILES[@]})!" >&2
   exit 1
 fi
-echo "=== [Gate 2/5] CUDA sm_80 Syntax, Type & LLVM IR Law-6 Verification (All ${#CU_FILES[@]} .cu TUs) ==="
+CUDA_ARCHS=( sm_80 sm_89 sm_120 )
+echo "=== [Gate 2/5] CUDA (${CUDA_ARCHS[*]}) Syntax, Type & LLVM IR Law-6 Verification (All ${#CU_FILES[@]} .cu TUs) ==="
 verify_cuda_law6_ir() {
   local cu_file="$1"
-  clang++ -std=c++20 -x cuda --cuda-gpu-arch=sm_80 --cuda-device-only -O2 -S -emit-llvm \
+  local gpu_arch="${2:-sm_80}"
+  clang++ -std=c++20 -x cuda --cuda-gpu-arch="${gpu_arch}" --cuda-device-only -O2 -S -emit-llvm \
     -nocudainc -nocudalib -D__CUDACC__ \
     -I"${CUDA_STUB}" -Iinclude -Isrc/cuda -Wall -Wextra -Wno-unused-parameter -Wno-pass-failed -Werror \
-    "$cu_file" -o - | awk -v tu="$cu_file" '
+    "$cu_file" -o - | awk -v tu="${cu_file}[${gpu_arch}]" '
     function trim(s) { gsub(/^[ \t]+|[ \t]+$/, "", s); return s }
     function strip_ir_comment(s,    n, i, in_q, ch) {
       if (index(s, ";") == 0) return s
@@ -1012,12 +1014,14 @@ if command -v nvcc >/dev/null 2>&1; then
     exit 1
   fi
 fi
-for cu in "${CU_FILES[@]}"; do
-  verify_cuda_law6_ir "$cu"
-  clang++ -std=c++20 -x cuda --cuda-gpu-arch=sm_80 --cuda-host-only -nocudainc -nocudalib -D__CUDACC__ \
-    -I"${CUDA_STUB}" -Iinclude -Isrc/cuda -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only "$cu"
+for gpu_arch in "${CUDA_ARCHS[@]}"; do
+  for cu in "${CU_FILES[@]}"; do
+    verify_cuda_law6_ir "$cu" "$gpu_arch"
+    clang++ -std=c++20 -x cuda --cuda-gpu-arch="${gpu_arch}" --cuda-host-only -nocudainc -nocudalib -D__CUDACC__ \
+      -I"${CUDA_STUB}" -Iinclude -Isrc/cuda -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only "$cu"
+  done
+  echo "[OK] CUDA ${gpu_arch} verified (${#CU_FILES[@]}/${#CU_FILES[@]} TUs clean, 0 mixed .shared/non-.shared LLVM IR phi/select/calls)."
 done
-echo "[OK] CUDA sm_80 verified (${#CU_FILES[@]}/${#CU_FILES[@]} TUs clean, 0 mixed .shared/non-.shared LLVM IR phi/select/calls)."
 
 echo "=== [Gate 3/5] Static Sovereignty Audit (Zero-Autograd / Zero-Gaussian / Zero-Legacy) ==="
 if grep -rnE '(\.backward\(|torch::|torch\.|autograd::|Python\.h|Py_Initialize|\bnumpy\b|curand_normal|normal_distribution|\brandn\s*\(|\berfc?[fl]?\s*\(|\bexp[fl]?\s*\(\s*-)' include/ src/ tools/ tests/; then

@@ -1059,7 +1059,7 @@ static float scar_lean_update_c1_ternary_elem_i8(
     int8_t t_old = (int8_t)lrintf(scar_unpack_ternary_elem(pk_row, elem_idx));
     float m_prev = scar_sanitize_f32((float)mom_q * scar_sanitize_f32(old_sc));
     float z_eff  = (t_old != 0) ? ((float)t_old + 0.5f * m_prev) : (0.45f + fabsf(m_prev));
-    float psi_p  = scar_rational_c1_ternary_psi_prime(z_eff, 0.65f);
+    float psi_p  = scar_rational_c1_ternary_psi_prime_hardened(z_eff, 0.65f, SCAR_C1_PSI_PRIME_FLOOR);
     float mv     = fmaxf(-2.0f, fminf(2.0f, 0.88f * m_prev - step_grad * psi_p));
     float qmc    = 0.22f * scar_noble8_kronecker_dither(seed, row_id, col_id);
     int8_t t_new = scar_quantize_ternary_elem((float)t_old + mv + qmc, 0.55f);
@@ -1139,22 +1139,7 @@ static void scar_lean_l8_update_e8_op(
     if (op->cum_cov_blocks != NULL) {
         v1_null = (float*)malloc((size_t)n_blk64 * 4096ULL * sizeof(float));
         if (v1_null != NULL) {
-            for (int b64 = 0; b64 < n_blk64; ++b64) {
-                const float* src = op->cum_cov_blocks + (size_t)b64 * 4096ULL;
-                float* dst       = v1_null + (size_t)b64 * 4096ULL;
-                double tr_sum = 0.0;
-                for (int d = 0; d < 64; ++d) tr_sum += fmax(0.0, (double)scar_sanitize_f32(src[d * 64 + d]));
-                double inv_tr = (tr_sum > SCAR_V1_NULLSPACE_TRACE_EPS_F64) ? (1.0 / tr_sum) : 0.0;
-                for (int r = 0; r < 64; ++r) {
-                    for (int c = 0; c < 64; ++c) {
-                        double sym = 0.5 * ((double)scar_sanitize_f32(src[r * 64 + c]) +
-                                            (double)scar_sanitize_f32(src[c * 64 + r]));
-                        double eye = (r == c) ? 1.0 : 0.0;
-                        double val = fmin(fmax(eye - sym * inv_tr, -1.0), 1.0);
-                        dst[r * 64 + c] = (float)val;
-                    }
-                }
-            }
+            scar_block64_nullspace_projector_from_cov_f32(op->cum_cov_blocks, (uint32_t)n_blk64, v1_null);
         }
     }
 
@@ -2405,7 +2390,6 @@ int scar_lean_cpu_train_step_no_grad(
             double inv_1pa_d = 1.0, dteff_dcg_d = 0.0;
             float m8_bt = scar_top8_cap_margin_f32(l_row, V);
             double t_eff_d = scar_adaptive_cap_temp_f64(head_temp, hs_clean[SCAR_HS_CAP_GAIN], m8_bt, &inv_1pa_d, &dteff_dcg_d);
-            float t_eff = scar_clamp_f64_to_f32(t_eff_d);
             for (uint32_t v = 0u; v < V; ++v) {
                 l_row[v] = scar_clamp_f64_to_f32(t_eff_d * (double)l_row[v]);
                 if (!scar_isfinite_f32(l_row[v])) met.nan_inf_count += 1u;
@@ -2423,20 +2407,72 @@ int scar_lean_cpu_train_step_no_grad(
             float* g_phw = ghw_p + (size_t)p * dw;
             float* g_pbs = gbus_p + (size_t)p * db;
 
+            /* Full coupled m_8 adjoint with symmetric Clarke subgradient on ties */
+            double dteff_dm8_d = scar_adaptive_cap_temp_dteff_dm8_f64(head_temp, hs_clean[SCAR_HS_CAP_GAIN], m8_bt);
+            double s_comb_d = 0.0;
             for (uint32_t v = 0u; v < V; ++v) {
                 float gl = (p_row[v] - ((v == tgt) ? 1.0f : 0.0f)) * inv_pred;
-                if (gl == 0.0f) continue;
+                if (gl != 0.0f) {
+                    float comb_v = scar_sanitize_f32(scar_sanitize_f32(mix_w0 * cf_vec[v]) +
+                                                     scar_sanitize_f32(mix_w1 * cw_vec[v]) +
+                                                     scar_sanitize_f32(mix_w2 * cb_vec[v]));
+                    s_comb_d += (double)gl * (double)comb_v;
+                }
+            }
+            double alpha_m8_d = s_comb_d * dteff_dm8_d;
+            uint32_t k_cap = (V < SCAR_CAP_MARGIN_TOP_K) ? V : SCAR_CAP_MARGIN_TOP_K;
+            double c1_d = 0.0, ck_d = 0.0;
+            uint32_t n1_tie = 0u, n_gt = 0u, n_eq = 0u;
+            if (alpha_m8_d != 0.0 && k_cap > 1u && m8_bt > 0.0f) {
+                float top8[SCAR_CAP_MARGIN_TOP_K];
+                for (uint32_t j = 0u; j < k_cap; ++j) top8[j] = -FLT_MAX;
+                for (uint32_t v = 0u; v < V; ++v) {
+                    float comb_v = scar_sanitize_f32(scar_sanitize_f32(mix_w0 * cf_vec[v]) +
+                                                     scar_sanitize_f32(mix_w1 * cw_vec[v]) +
+                                                     scar_sanitize_f32(mix_w2 * cb_vec[v]));
+                    if (comb_v > top8[k_cap - 1u]) {
+                        uint32_t pos = k_cap - 1u;
+                        while (pos > 0u && comb_v > top8[pos - 1u]) {
+                            top8[pos] = top8[pos - 1u];
+                            --pos;
+                        }
+                        top8[pos] = comb_v;
+                    }
+                }
+                c1_d = (double)top8[0];
+                ck_d = (double)top8[k_cap - 1u];
+                for (uint32_t v = 0u; v < V; ++v) {
+                    double comb_v = (double)scar_sanitize_f32(scar_sanitize_f32(mix_w0 * cf_vec[v]) +
+                                                              scar_sanitize_f32(mix_w1 * cw_vec[v]) +
+                                                              scar_sanitize_f32(mix_w2 * cb_vec[v]));
+                    if (comb_v == c1_d) ++n1_tie;
+                    if (comb_v > ck_d) ++n_gt;
+                    else if (comb_v == ck_d) ++n_eq;
+                }
+            }
 
-                float comb_v = mix_w0 * cf_vec[v] + mix_w1 * cw_vec[v] + mix_w2 * cb_vec[v];
-                tr->grad_hscalars[SCAR_HS_MIX_FORM]  += gl * t_eff * cf_vec[v];
-                tr->grad_hscalars[SCAR_HS_MIX_WORLD] += gl * t_eff * cw_vec[v];
-                tr->grad_hscalars[SCAR_HS_MIX_BUS]   += gl * t_eff * cb_vec[v];
-                tr->grad_hscalars[SCAR_HS_HEAD_TEMP] += gl * (float)inv_1pa_d * comb_v;
-                tr->grad_hscalars[SCAR_HS_CAP_GAIN]  += gl * (float)dteff_dcg_d * comb_v;
+            for (uint32_t v = 0u; v < V; ++v) {
+                float gl = (p_row[v] - ((v == tgt) ? 1.0f : 0.0f)) * inv_pred;
+                float comb_v = scar_sanitize_f32(scar_sanitize_f32(mix_w0 * cf_vec[v]) +
+                                                 scar_sanitize_f32(mix_w1 * cw_vec[v]) +
+                                                 scar_sanitize_f32(mix_w2 * cb_vec[v]));
+                double dm8_v = (alpha_m8_d != 0.0)
+                    ? scar_top8_clarke_m8_elem_f64((double)comb_v, c1_d, ck_d, k_cap, n1_tie, n_gt, n_eq)
+                    : 0.0;
+                float gc_v = scar_clamp_f64_to_f32((double)gl * t_eff_d + alpha_m8_d * dm8_v);
+                if (gl == 0.0f && gc_v == 0.0f) continue;
 
-                float gvf = gl * t_eff * mix_w0;
-                float gvw = gl * t_eff * mix_w1;
-                float gvb = gl * t_eff * mix_w2;
+                tr->grad_hscalars[SCAR_HS_MIX_FORM]  += gc_v * cf_vec[v];
+                tr->grad_hscalars[SCAR_HS_MIX_WORLD] += gc_v * cw_vec[v];
+                tr->grad_hscalars[SCAR_HS_MIX_BUS]   += gc_v * cb_vec[v];
+                if (gl != 0.0f) {
+                    tr->grad_hscalars[SCAR_HS_HEAD_TEMP] += gl * (float)inv_1pa_d * comb_v;
+                    tr->grad_hscalars[SCAR_HS_CAP_GAIN]  += gl * (float)dteff_dcg_d * comb_v;
+                }
+
+                float gvf = gc_v * mix_w0;
+                float gvw = gc_v * mix_w1;
+                float gvb = gc_v * mix_w2;
 
                 scar_simd_axpy_f32(gvf, tr->out_form_anchors.poles  + (size_t)v * df, ghf_b_tmp, (int)df);
                 scar_simd_axpy_f32(gvf, hf_byte_tmp, tr->out_form_anchors.grad  + (size_t)v * df, (int)df);
@@ -2911,7 +2947,7 @@ int scar_lean_cpu_train_step_no_grad(
                     float slope_g = scar_core_wy_decay_slope_g_f32(g, G);
                     float gam_c = scar_core_wy_gamma_g_f32(bet_c, g, G);
                     float raw_gm_c = 1.0f - slope_g * bet_c;
-                    float dgam_dbet = (raw_gm_c > SCAR_WY_GAMMA_MIN_F32 && raw_gm_c < SCAR_WY_GAMMA_MAX_F32) ? -slope_g : 0.0f;
+                    float dgam_dbet = (raw_gm_c > SCAR_WY_GAMMA_MIN_F32 && raw_gm_c <= SCAR_WY_GAMMA_MAX_F32) ? -slope_g : 0.0f;
 
                     const float* w_cur = w_hist_chunk + (size_t)c * d_sub * dk;
                     const float* w_nxt = w_hist_chunk + (size_t)(c + 1) * d_sub * dk;
@@ -2998,7 +3034,7 @@ int scar_lean_cpu_train_step_no_grad(
             scar_zero_preserving_sat_bwd_f32(v_raw, 0.0, vp, dvp, gy + 2u * dk, db);
 
             const float* b_raw = yrow + 2u * dk + db;
-            double surp_d = (double)scar_sanitize_f32(pulse_surprise[p]);
+            double surp_d = (double)scar_core_clamp_unit_f32(pulse_surprise[p]);
             for (uint32_t g = 0u; g < G; ++g) {
                 double br_d = (double)scar_sanitize_f32(b_raw[g]);
                 double d1   = 1.0 + br_d * br_d;

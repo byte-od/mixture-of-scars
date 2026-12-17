@@ -766,7 +766,7 @@ SCAR_DEV float scar_dev_wy_gamma_and_deriv_f32(
     float gam_c = enable_gamma_decay ? scar_core_wy_gamma_g_f32(bet_c, g, G) : 1.0f;
     *out_gam_c   = gam_c;
     *out_inv_gam = 1.0f / gam_c;
-    return (enable_gamma_decay && raw_gm_c > SCAR_WY_GAMMA_MIN_F32 && raw_gm_c < SCAR_WY_GAMMA_MAX_F32)
+    return (enable_gamma_decay && raw_gm_c > SCAR_WY_GAMMA_MIN_F32 && raw_gm_c <= SCAR_WY_GAMMA_MAX_F32)
         ? -slope_g : 0.0f;
 }
 
@@ -2445,8 +2445,10 @@ int cuda_wy_bwd_scan(
     size_t need_bytes = bg_slots * (size_t)slots_per_bg * (size_t)d_sub * (size_t)d_key * sizeof(float);
 
     uint32_t C_max_u = scar_wy_clamp_chunk_size(wy_chunk_size);
-    int wy_mode = (d_sub <= 64u && d_key <= 64u) ? 0
-                : ((d_key >= C_max_u && slots_per_bg >= 8u) ? 1 : 2);
+    /* Route all configs via WyBwdMode == 1 (exact chunkwise algebraic adjoint from W^(0), zero gamma^{-C} state unwind!) */
+    uint32_t C_eff_u = (d_key < C_max_u) ? d_key : C_max_u;
+    if (C_eff_u == 0u) C_eff_u = 1u;
+    int wy_mode = (d_key >= C_eff_u && slots_per_bg >= 8u) ? 1 : 2;
     uint32_t gz = 1u;
     if (wy_mode == 1 && d_sub > SCAR_WY_BWD_S_TILE_ROWS) {
         uint32_t s_tiles = ((d_sub - 1u) >> SCAR_WY_BWD_S_TILE_SHIFT) + 1u;
@@ -2477,26 +2479,19 @@ int cuda_wy_bwd_scan(
     }
 
     dim3 grid(B, G, gz);
-    if (wy_mode == 0) {
-        scar_wy_bwd_scan_kernel<0><<<grid, 128, 0, stream>>>(
-            d_q, d_k, d_v, d_beta, d_w_init, d_grad_wy_out, d_pulse_offsets,
-            d_dq_out, d_dk_out, d_dv_out, d_dbeta_out,
-            arena_use, slots_per_bg,
-            B, L_dense, G, d_sub, d_key, wy_chunk_size, enable_gamma_decay, max_P_opt
-        );
-    } else if (wy_mode == 1) {
+    if (wy_mode == 1) {
         scar_wy_bwd_scan_kernel<1><<<grid, 128, 0, stream>>>(
             d_q, d_k, d_v, d_beta, d_w_init, d_grad_wy_out, d_pulse_offsets,
             d_dq_out, d_dk_out, d_dv_out, d_dbeta_out,
             arena_use, slots_per_bg,
-            B, L_dense, G, d_sub, d_key, wy_chunk_size, enable_gamma_decay, max_P_opt
+            B, L_dense, G, d_sub, d_key, C_eff_u, enable_gamma_decay, max_P_opt
         );
     } else {
         scar_wy_bwd_scan_kernel<2><<<grid, 128, 0, stream>>>(
             d_q, d_k, d_v, d_beta, d_w_init, d_grad_wy_out, d_pulse_offsets,
             d_dq_out, d_dk_out, d_dv_out, d_dbeta_out,
             arena_use, slots_per_bg,
-            B, L_dense, G, d_sub, d_key, wy_chunk_size, enable_gamma_decay, max_P_opt
+            B, L_dense, G, d_sub, d_key, C_eff_u, enable_gamma_decay, max_P_opt
         );
     }
     cudaError_t err = cudaGetLastError();
@@ -5584,7 +5579,7 @@ __global__ void scar_bus_prep_qkv_bwd_parallel_kernel(
             dy_row[2u * dk + d] = scar_dev_unit_proj_grad_f32(dvp[d], vp[d], d_dv, d_vsat);
         }
 
-        double surp_d = (double)scar_dev_sanitize(d_pulse_surprise[p]);
+        double surp_d = (double)scar_core_clamp_unit_f32(d_pulse_surprise[p]);
         const float* b_raw = yrow + 2u * dk + db;
         const float* dbp   = d_dbeta + (size_t)p * G;
         for (uint32_t g = (uint32_t)tid; g < G; g += 128u) {

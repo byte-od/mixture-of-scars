@@ -1630,7 +1630,7 @@ static int scar_cpu_forward_window(
                 }
 
                 if (out_actions) {
-                    if (max_world_support < eng->cfg.vacuum_kappa) {
+                    if (scar_core_vacuum_should_abstain_f32(max_world_support, eng->cfg.vacuum_kappa)) {
                         out_actions[bt] = 0u; /* Epistemic 0x00 Vacuum Abstention! */
                     } else {
                         uint32_t best_v = 0u;

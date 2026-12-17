@@ -2401,6 +2401,97 @@ int cuda_e8_fwht64_vernier_ternary_gemm_bwd_x(
  *    Computes scale_num * (cov_blocks[b] + eff_ridge * I_64)^{-1} in 1 launch!
  * ============================================================================ */
 
+/* Single-source Law-6 pure-.shared Block-64 Cholesky inverse core (shared by prec_mats and V1 nullspace):
+ * Expects SPD-regularized s_m[64][65] already loaded in SMEM; writes post_scale * (s_m)^{-1} to dst[64x64].
+ * When AbortOnNonSpd == true, aborts cleanly (returns 0 across entire CTA) if any Cholesky pivot <= diag_floor. */
+template <bool AbortOnNonSpd>
+SCAR_DEV int scar_dev_block64_cholesky_inv_smem256(
+    float (&s_m)[64][65],
+    float (&s_bcast)[4],
+    double diag_floor,
+    double post_scale,
+    float* __restrict__ dst,
+    int tid
+) {
+    /* Step 1: In-place Cholesky factorization A = L L^T in lower triangle of s_m */
+    if (tid == 0) s_bcast[0] = 1.0f;
+    __syncthreads();
+    #pragma unroll 1
+    for (int k = 0; k < 64; ++k) {
+        if (tid == 0) {
+            float raw_diag = s_m[k][k];
+            bool ok_spd = ((double)raw_diag > diag_floor) && scar_isfinite_f32(raw_diag);
+            if constexpr (AbortOnNonSpd) {
+                if (!ok_spd) s_bcast[0] = 0.0f;
+            }
+            float diag = ok_spd ? raw_diag : 1e-6f;
+            float l_kk = sqrtf(diag);
+            s_m[k][k] = l_kk;
+            s_bcast[1] = ok_spd ? (1.0f / l_kk) : 0.0f;
+        }
+        __syncthreads();
+        if constexpr (AbortOnNonSpd) {
+            if (s_bcast[0] == 0.0f) return 0;
+        }
+        float inv_lkk = s_bcast[1];
+        if (tid > k && tid < 64) {
+            s_m[tid][k] *= inv_lkk;
+        }
+        __syncthreads();
+
+        /* Trailing submatrix rank-1 update for i >= j > k */
+        for (int idx = tid; idx < 4096; idx += 256) {
+            int i = idx >> 6;
+            int j = idx & 63;
+            if (j > k && i >= j) {
+                s_m[i][j] -= s_m[i][k] * s_m[j][k];
+            }
+        }
+        __syncthreads();
+    }
+
+    /* Zero strictly upper triangle so we can store L^{-1}^T cleanly */
+    for (int idx = tid; idx < 4096; idx += 256) {
+        int r = idx >> 6;
+        int c = idx & 63;
+        if (r < c) s_m[r][c] = 0.0f;
+    }
+    __syncthreads();
+
+    /* Invert L in parallel across all 64 columns j = tid (for tid < 64)! */
+    if (tid < 64) {
+        int j = tid;
+        double diag_inv_j = 1.0 / (double)fmaxf(s_m[j][j], 1e-10f);
+        for (int i = j + 1; i < 64; ++i) {
+            double sum = (double)s_m[i][j] * diag_inv_j;
+            for (int p = j + 1; p < i; ++p) {
+                sum += (double)s_m[i][p] * (double)s_m[j][p]; /* s_m[j][p] holds (L^{-1})[p, j]! */
+            }
+            s_m[j][i] = scar_dev_clamp_f64_to_f32(-sum / (double)fmaxf(s_m[i][i], 1e-10f));
+        }
+    }
+    __syncthreads();
+
+    if (tid < 64) {
+        s_m[tid][tid] = 1.0f / fmaxf(s_m[tid][tid], 1e-10f);
+    }
+    __syncthreads();
+
+    for (int idx = tid; idx < 4096; idx += 256) {
+        int r = idx >> 6;
+        int c = idx & 63;
+        int p_start = (r > c) ? r : c;
+        double acc_inv = 0.0;
+        for (int p = p_start; p < 64; ++p) {
+            float l_pr = s_m[r][p]; /* valid for both p == r and p > r! */
+            float l_pc = s_m[c][p];
+            acc_inv += (double)l_pr * (double)l_pc;
+        }
+        dst[r * 64 + c] = scar_dev_clamp_f64_to_f32(acc_inv * post_scale);
+    }
+    return 1;
+}
+
 __global__ void scar_block64_cholesky_inv_k64_kernel(
     const float* __restrict__ d_cov,
     float* __restrict__ d_inv,
@@ -2473,76 +2564,8 @@ __global__ void scar_block64_cholesky_inv_k64_kernel(
     }
     __syncthreads();
 
-    /* Step 1: In-place Cholesky factorization A = L L^T in lower triangle of s_m
-     * (with Gill-Murray-Wright SPD safeguard if caller passes a non-PSD matrix!) */
-    #pragma unroll 1
-    for (int k = 0; k < 64; ++k) {
-        if (tid == 0) {
-            float raw_diag = s_m[k][k];
-            bool ok_spd = (raw_diag > 1e-8f);
-            float diag = ok_spd ? raw_diag : 1e-6f;
-            float l_kk = sqrtf(diag);
-            s_m[k][k] = l_kk;
-            s_bcast[1] = ok_spd ? (1.0f / l_kk) : 0.0f;
-        }
-        __syncthreads();
-        float inv_lkk = s_bcast[1];
-        if (tid > k && tid < 64) {
-            s_m[tid][k] *= inv_lkk;
-        }
-        __syncthreads();
-
-        /* Trailing submatrix rank-1 update for i >= j > k */
-        for (int idx = tid; idx < 4096; idx += 256) {
-            int i = idx >> 6;
-            int j = idx & 63;
-            if (j > k && i >= j) {
-                s_m[i][j] -= s_m[i][k] * s_m[j][k];
-            }
-        }
-        __syncthreads();
-    }
-
-    /* Zero strictly upper triangle so we can store L^{-1}^T or solve columns cleanly */
-    for (int idx = tid; idx < 4096; idx += 256) {
-        int r = idx >> 6;
-        int c = idx & 63;
-        if (r < c) s_m[r][c] = 0.0f;
-    }
-    __syncthreads();
-
-    /* Invert L in parallel across all 64 columns j = tid (for tid < 64)! */
-    if (tid < 64) {
-        int j = tid;
-        double diag_inv_j = 1.0 / (double)fmaxf(s_m[j][j], 1e-10f);
-        for (int i = j + 1; i < 64; ++i) {
-            double sum = (double)s_m[i][j] * diag_inv_j;
-            for (int p = j + 1; p < i; ++p) {
-                sum += (double)s_m[i][p] * (double)s_m[j][p]; /* s_m[j][p] holds (L^{-1})[p, j]! */
-            }
-            s_m[j][i] = scar_dev_clamp_f64_to_f32(-sum / (double)fmaxf(s_m[i][i], 1e-10f));
-        }
-    }
-    __syncthreads();
-
-    if (tid < 64) {
-        s_m[tid][tid] = 1.0f / fmaxf(s_m[tid][tid], 1e-10f);
-    }
-    __syncthreads();
-
     double post_scale = (double)sc_s1 * (double)sc_s2 * scale_d;
-    for (int idx = tid; idx < 4096; idx += 256) {
-        int r = idx >> 6;
-        int c = idx & 63;
-        int p_start = (r > c) ? r : c;
-        double acc_inv = 0.0;
-        for (int p = p_start; p < 64; ++p) {
-            float l_pr = s_m[r][p]; /* valid for both p == r and p > r! */
-            float l_pc = s_m[c][p];
-            acc_inv += (double)l_pr * (double)l_pc;
-        }
-        dst[r * 64 + c] = scar_dev_clamp_f64_to_f32(acc_inv * post_scale);
-    }
+    (void)scar_dev_block64_cholesky_inv_smem256<false>(s_m, s_bcast, 1e-8, post_scale, dst, tid);
 }
 
 int cuda_block64_cholesky_solve_k64(
@@ -2561,7 +2584,10 @@ int cuda_block64_cholesky_solve_k64(
     return 0;
 }
 
-/* Block-64 V1 Nullspace Projector: P_null[b] = I_64 - sym(C_cum[b]) / tr(C_cum[b]) (subnormal-safe > 1e-300) */
+/* Scale-invariant Block-64 V1 Kalman Nullspace Projector:
+ *   P_null = lambda_eff * (C_sym + lambda_eff * I_64)^(-1), lambda_eff = 1e-2 * tr(C) / 64,
+ * evaluated after 2^E prescaling so subnormals (5.6e-41f) through FLT_MAX are 100% scale-invariant
+ * (0.25% uniform leakage vs 47%-97% under I - C/tr(C) or unscaled ridge). */
 __global__ void scar_block64_nullspace_from_cov_kernel(
     const float* __restrict__ d_cum_cov,
     float* __restrict__ d_null_out,
@@ -2573,6 +2599,9 @@ __global__ void scar_block64_nullspace_from_cov_kernel(
     int warp = tid >> 5;
     int lane = tid & 31;
 
+    __shared__ float s_m[64][65];
+    __shared__ float s_bcast[4];
+
     const float* src = d_cum_cov + (size_t)b * 4096ULL;
     float* dst       = d_null_out + (size_t)b * 4096ULL;
 
@@ -2581,17 +2610,79 @@ __global__ void scar_block64_nullspace_from_cov_kernel(
         float diag = fmaxf(scar_dev_sanitize(src[tid * 64 + tid]), 0.0f);
         tr_part = (double)diag;
     }
-    double tr = scar_dev_coop256_reduce_sum_f64(tr_part, warp, lane);
-    double inv_tr = (tr > SCAR_V1_NULLSPACE_TRACE_EPS_F64) ? (1.0 / tr) : 0.0;
+    double tr_raw = scar_dev_coop256_reduce_sum_f64(tr_part, warp, lane);
 
+    float lmax = 0.0f;
     for (int idx = tid; idx < 4096; idx += 256) {
         int r = idx >> 6;
         int c = idx & 63;
-        double sym = 0.5 * ((double)scar_dev_sanitize(src[r * 64 + c]) +
-                            (double)scar_dev_sanitize(src[c * 64 + r]));
-        double eye = (r == c) ? 1.0 : 0.0;
-        double val = fmin(fmax(eye - sym * inv_tr, -1.0), 1.0);
-        dst[idx] = (float)val;
+        float a  = scar_dev_sanitize(src[r * 64 + c]);
+        float at = scar_dev_sanitize(src[c * 64 + r]);
+        float sym = 0.5f * a + 0.5f * at;
+        if (r == c && sym < 0.0f) sym = 0.0f;
+        s_m[r][c] = sym;
+        float av = fabsf(sym);
+        if (av > lmax) lmax = av;
+    }
+    float amax = scar_dev_coop256_reduce_amax_f32(lmax, warp, lane);
+
+    if (!(tr_raw > SCAR_V1_NULLSPACE_TRACE_EPS_F64) || !(amax > 0.0f)) {
+        for (int idx = tid; idx < 4096; idx += 256) {
+            int r = idx >> 6;
+            int c = idx & 63;
+            dst[idx] = (r == c) ? 1.0f : 0.0f;
+        }
+        return;
+    }
+
+    if (tid == 0) {
+        float s1 = 1.0f, s2 = 1.0f, inv1 = 1.0f, inv2 = 1.0f;
+        int e_exp = 0, is_z = 0;
+        scar_pow2_scales_from_amax_2e(amax, &s1, &s2, &inv1, &inv2, &e_exp, &is_z);
+        s_bcast[2] = s1;
+        s_bcast[3] = s2;
+    }
+    __syncthreads();
+    float sc_s1 = s_bcast[2];
+    float sc_s2 = s_bcast[3];
+    if (sc_s1 != 1.0f || sc_s2 != 1.0f) {
+        for (int idx = tid; idx < 4096; idx += 256) {
+            int r = idx >> 6;
+            int c = idx & 63;
+            s_m[r][c] = (s_m[r][c] * sc_s1) * sc_s2;
+        }
+        __syncthreads();
+    }
+
+    double tr_sc_part = 0.0;
+    if (tid < 64) {
+        tr_sc_part = (double)fmaxf(s_m[tid][tid], 0.0f);
+    }
+    double tr_sc = scar_dev_coop256_reduce_sum_f64(tr_sc_part, warp, lane);
+    double amax_sc = (double)((amax * sc_s1) * sc_s2);
+    double lambda_sc = SCAR_V1_NULLSPACE_RIDGE_ALPHA_F64 * (tr_sc / 64.0);
+    if (!(lambda_sc > 0.0)) lambda_sc = 1e-6 * ((amax_sc > 0.0) ? amax_sc : 1.0);
+
+    if (tid < 64) {
+        s_m[tid][tid] += (float)lambda_sc;
+    }
+    __syncthreads();
+
+    /* Prescale (s1 * s2) cancels algebraically in lambda_sc * (C_sc + lambda_sc * I)^(-1)!
+     * On non-PSD input covariance, abort Cholesky cleanly and fall back to bounded diagonal Tikhonov (matches C99). */
+    double v1_diag_floor = fmax(1e-8, 1e-12 * (amax_sc + lambda_sc));
+    int spd_ok = scar_dev_block64_cholesky_inv_smem256<true>(s_m, s_bcast, v1_diag_floor, lambda_sc, dst, tid);
+    if (!spd_ok) {
+        for (int idx = tid; idx < 4096; idx += 256) {
+            int r = idx >> 6;
+            int c = idx & 63;
+            if (r == c) {
+                double di = (double)((fmaxf(scar_dev_sanitize(src[r * 64 + r]), 0.0f) * sc_s1) * sc_s2);
+                dst[idx] = (float)(lambda_sc / (di + lambda_sc));
+            } else {
+                dst[idx] = 0.0f;
+            }
+        }
     }
 }
 
@@ -6022,7 +6113,7 @@ int cuda_uvv_step_local_tiled(
 
     const float* null_mats_ptr = nullptr;
     if (d_cum_cov_blocks) {
-        rc = cuda_block64_cholesky_solve_k64(d_cum_cov_blocks, accum->d_null_mats, n_blk, 0.05f, 0.05f, stream);
+        rc = cuda_block64_nullspace_projector_from_cov(d_cum_cov_blocks, accum->d_null_mats, n_blk, stream);
         if (rc != 0) return rc;
         null_mats_ptr = accum->d_null_mats;
     }

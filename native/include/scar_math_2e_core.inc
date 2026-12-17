@@ -204,7 +204,7 @@
 /* SCache Chunkwise WY, 1-Hop Key, SlidingRing, BiorthogonalDualWheel, Projectors, ProperTime & Ghost-Jump */
 #define SCAR_WY_DECAY_SLOPE_F32               0.02f
 #define SCAR_WY_GAMMA_MIN_F32                 0.5f
-#define SCAR_WY_GAMMA_MAX_F32                 2.0f
+#define SCAR_WY_GAMMA_MAX_F32                 1.0f
 #define SCAR_WY_BETA_BASE_F32                 0.15f
 #define SCAR_WY_BETA_SPAN_F32                 0.85f
 #define SCAR_KEY_1HOP_CUR_W_F32               0.72f
@@ -275,6 +275,7 @@
 #define SCAR_CAYLEY_FLOW_DT                   0.35f
 #define SCAR_CAYLEY_CYCLE_TAU_STRIDE          0.25f
 #define SCAR_CAYLEY_SCHUR_PIV_F32             1e-7f
+#define SCAR_CAYLEY_SCHUR_MAX_SCALE_F32       1.0e2f
 #define SCAR_CAYLEY_GJ_PIV_F32                1e-12f
 #define SCAR_CAYLEY_UV_CLAMP_ABS              1.0e8f
 #define SCAR_BLOCK_CAYLEY_DT_MIX              0.20f
@@ -332,6 +333,17 @@ SCAR_M2E_FN float scar_core_pow2_exact_f32(int e) {
     return SCAR_M2E_BITS_F32(bits);
 }
 
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_clz32(SCAR_M2E_U32 x) {
+    if (x == (SCAR_M2E_U32)0u) return (SCAR_M2E_U32)32u;
+    SCAR_M2E_U32 n = (SCAR_M2E_U32)0u;
+    if ((x & (SCAR_M2E_U32)0xFFFF0000u) == (SCAR_M2E_U32)0u) { n += (SCAR_M2E_U32)16u; x <<= 16; }
+    if ((x & (SCAR_M2E_U32)0xFF000000u) == (SCAR_M2E_U32)0u) { n += (SCAR_M2E_U32)8u;  x <<= 8;  }
+    if ((x & (SCAR_M2E_U32)0xF0000000u) == (SCAR_M2E_U32)0u) { n += (SCAR_M2E_U32)4u;  x <<= 4;  }
+    if ((x & (SCAR_M2E_U32)0xC0000000u) == (SCAR_M2E_U32)0u) { n += (SCAR_M2E_U32)2u;  x <<= 2;  }
+    if ((x & (SCAR_M2E_U32)0x80000000u) == (SCAR_M2E_U32)0u) { n += (SCAR_M2E_U32)1u; }
+    return n;
+}
+
 SCAR_M2E_FN void scar_core_pow2_scales_from_amax_2e(
     float amax,
     SCAR_M2E_THR_PTR(float) out_s1,
@@ -357,11 +369,8 @@ SCAR_M2E_FN void scar_core_pow2_scales_from_amax_2e(
     int raw_exp = (int)((bits >> 23) & (SCAR_M2E_U32)0xFFu);
     int e_unbiased;
     if (raw_exp == 0) {
-        /* Subnormal: normalize via exact * 2^24 (0x4B800000) */
-        float norm_sub = SCAR_M2E_BITS_F32(bits) * SCAR_M2E_BITS_F32((SCAR_M2E_U32)0x4B800000u);
-        SCAR_M2E_U32 nb = SCAR_M2E_F32_BITS(norm_sub) & (SCAR_M2E_U32)0x7FFFFFFFu;
-        int n_exp = (int)((nb >> 23) & (SCAR_M2E_U32)0xFFu);
-        e_unbiased = (n_exp == 0) ? -149 : (n_exp - 127 - 24);
+        /* Pure integer CLZ extraction: 100% immune to GPU DAZ/FTZ on FP32 subnormals [2^-149 .. 2^-127] */
+        e_unbiased = -118 - (int)scar_core_clz32(bits);
     } else {
         e_unbiased = raw_exp - 127;
     }
@@ -561,6 +570,10 @@ SCAR_M2E_FN float scar_core_world_support_f32(float cw, float cb) {
     return SCAR_VAC_WORLD_W_F32 * scar_core_sanitize_f32(cw) + SCAR_VAC_BUS_W_F32 * scar_core_sanitize_f32(cb);
 }
 
+SCAR_M2E_FN int scar_core_vacuum_should_abstain_f32(float max_world_support, float vacuum_kappa) {
+    return (scar_core_sanitize_f32(max_world_support) < scar_core_sanitize_f32(vacuum_kappa)) ? 1 : 0;
+}
+
 SCAR_M2E_FN float scar_core_adaptive_cap_temp_f32(float head_temp, float cap_gain_raw, float m8) {
     float ht = scar_core_sanitize_f32(head_temp);
     float cg = scar_core_sanitize_f32(cap_gain_raw);
@@ -601,7 +614,7 @@ SCAR_M2E_FN float scar_core_rrr_energy_denom_f32(SCAR_M2E_U32 G, SCAR_M2E_U32 d_
 }
 
 SCAR_M2E_FN float scar_core_wy_beta_f32(float surp, float b_raw) {
-    return scar_core_sanitize_f32(surp) *
+    return scar_core_clamp_unit_f32(surp) *
            (SCAR_WY_BETA_BASE_F32 + SCAR_WY_BETA_SPAN_F32 * scar_core_algebraic_sigmoid_f32(b_raw));
 }
 

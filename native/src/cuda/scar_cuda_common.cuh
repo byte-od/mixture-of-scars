@@ -3332,15 +3332,24 @@ SCAR_DEV void scar_dev_apply_rational_c1_ternary_row_common(
         float wv = d_latent_row ? scar_dev_sanitize(d_latent_row[c]) : scar_unpack_ternary_elem(d_packed_src, (size_t)c);
         w_sq += (double)wv * (double)wv;
     }
-    double inv_wn_d = scar_unit_inv_norm_f64(coop_sum(w_sq));
+    double w_sq_tot = coop_sum(w_sq);
+    double inv_wn_d = scar_unit_inv_norm_f64(w_sq_tot);
     double inv_wn_eff_d = (inv_wn_d > 0.0) ? inv_wn_d : 1.0;
+    /* Discrete 2-bit path scales z by active nnz (instead of full cols) so sparse rows do not collapse into tail floor */
+    float inv_sigma_disc = (!d_latent_row && w_sq_tot > 0.0)
+        ? (float)(sqrt(w_sq_tot) / (double)SCAR_TERNARY_THRESH_RMS_COEFF)
+        : inv_sigma;
+    auto eval_psi_p = [&](float wc) -> float {
+        return d_latent_row
+            ? scar_rational_c1_ternary_psi_prime(wc * inv_sigma, c1_tau)
+            : scar_rational_c1_ternary_psi_prime_hardened(wc * inv_sigma_disc, c1_tau, SCAR_C1_PSI_PRIME_FLOOR);
+    };
 
     double dot_gw = 0.0;
     for (int c = tid; c < cols; c += Threads) {
         float w_raw = d_latent_row ? scar_dev_sanitize(d_latent_row[c]) : scar_unpack_ternary_elem(d_packed_src, (size_t)c);
         float wc = (inv_wn_d > 0.0) ? (float)((double)w_raw * inv_wn_d) : ((c == 0) ? 1.0f : 0.0f);
-        float psi_p = scar_rational_c1_ternary_psi_prime(wc * inv_sigma, c1_tau);
-        if (!d_latent_row && psi_p < SCAR_C1_PSI_PRIME_FLOOR) psi_p = SCAR_C1_PSI_PRIME_FLOOR;
+        float psi_p = eval_psi_p(wc);
         double gr_d = (double)scar_dev_sanitize(d_grad_q[c]) * (double)psi_p * (double)inv_sigma;
         dot_gw += gr_d * (double)wc;
     }
@@ -3350,8 +3359,7 @@ SCAR_DEV void scar_dev_apply_rational_c1_ternary_row_common(
     for (int c = tid; c < cols; c += Threads) {
         float w_raw = d_latent_row ? scar_dev_sanitize(d_latent_row[c]) : scar_unpack_ternary_elem(d_packed_src, (size_t)c);
         float wc = (inv_wn_d > 0.0) ? (float)((double)w_raw * inv_wn_d) : ((c == 0) ? 1.0f : 0.0f);
-        float psi_p = scar_rational_c1_ternary_psi_prime(wc * inv_sigma, c1_tau);
-        if (!d_latent_row && psi_p < SCAR_C1_PSI_PRIME_FLOOR) psi_p = SCAR_C1_PSI_PRIME_FLOOR;
+        float psi_p = eval_psi_p(wc);
         double gr_d = (double)scar_dev_sanitize(d_grad_q[c]) * (double)psi_p * (double)inv_sigma;
         double gt_d = (gr_d - f_dot_gw_d * (double)wc) * inv_wn_eff_d;
         if (d_gtan_out) {
@@ -3386,8 +3394,7 @@ SCAR_DEV void scar_dev_apply_rational_c1_ternary_row_common(
     for (int c = tid; c < cols; c += Threads) {
         float w_raw = d_latent_row ? scar_dev_sanitize(d_latent_row[c]) : scar_unpack_ternary_elem(d_packed_src, (size_t)c);
         float wc = (inv_wn_d > 0.0) ? (float)((double)w_raw * inv_wn_d) : ((c == 0) ? 1.0f : 0.0f);
-        float psi_p = scar_rational_c1_ternary_psi_prime(wc * inv_sigma, c1_tau);
-        if (!d_latent_row && psi_p < SCAR_C1_PSI_PRIME_FLOOR) psi_p = SCAR_C1_PSI_PRIME_FLOOR;
+        float psi_p = eval_psi_p(wc);
         double gr_d = (double)scar_dev_sanitize(d_grad_q[c]) * (double)psi_p * (double)inv_sigma;
         double gt_d = (gr_d - f_dot_gw_d * (double)wc) * inv_wn_eff_d;
         float wn = scar_dev_clamp_f64_to_f32((double)c_th * (double)wc - s_th_d * gt_d);
@@ -3414,8 +3421,7 @@ SCAR_DEV void scar_dev_apply_rational_c1_ternary_row_common(
             } else {
                 float t_raw = scar_unpack_ternary_elem(d_packed_src, (size_t)c);
                 float wc = (inv_wn_d > 0.0) ? (float)((double)t_raw * inv_wn_d) : ((c == 0) ? 1.0f : 0.0f);
-                float psi_p = scar_rational_c1_ternary_psi_prime(wc * inv_sigma, c1_tau);
-                if (psi_p < SCAR_C1_PSI_PRIME_FLOOR) psi_p = SCAR_C1_PSI_PRIME_FLOOR;
+                float psi_p = eval_psi_p(wc);
                 double gr_d = (double)scar_dev_sanitize(d_grad_q[c]) * (double)psi_p * (double)inv_sigma;
                 double gt_d = (gr_d - f_dot_gw_d * (double)wc) * inv_wn_eff_d;
                 float wn = scar_dev_clamp_f64_to_f32((double)c_th * (double)wc - s_th_d * gt_d);
@@ -4421,7 +4427,8 @@ int cuda_tsallis15_cap_fwd_bwd(
     float* d_loss_accum,            /* [4] device {loss_fy_sum, loss_vac_sum, in_cone_cnt, ooc_cnt} or NULL */
     int N,
     int V,
-    cudaStream_t stream = 0
+    cudaStream_t stream = 0,
+    const float* d_max_world_sup = nullptr /* [N] or NULL (canonical 0.70*cw+0.30*cb support) */
 );
 
 int cuda_frontend_f2_csr_fwd(

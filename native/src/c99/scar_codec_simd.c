@@ -2065,56 +2065,67 @@ static void scar_cayley_schur_tile16_f32(
         }
     }
 
-    /* Solve #1 (r x r): A * [W_B | w1] = [B2 | b1] where A = I_r + alpha * V^T U, B2 = -alpha * V^T V */
-    double A_mat[SCAR_CAYLEY_R_TILE_MAX * SCAR_CAYLEY_R_TILE_MAX];
-    double aug_rhs1[SCAR_CAYLEY_R_TILE_MAX * (SCAR_CAYLEY_R_TILE_MAX + 1)];
-    const int nrhs1 = r + 1;
-    for (int i = 0; i < r; ++i) {
-        for (int j = 0; j < r; ++j) {
-            A_mat[i * r + j] = ((i == j) ? 1.0 : 0.0) + alpha * vtu[i * r + j];
-            aug_rhs1[i * nrhs1 + j] = -alpha * vtv[i * r + j];
-        }
-        aug_rhs1[i * nrhs1 + r] = b1[i];
+    /* Stiffness bypass: when |alpha| * gram_amax > SCAR_CAYLEY_SCHUR_MAX_SCALE_F64, skip Schur complement
+     * to avoid O(S_t^2) cancellation and solve the unconditionally nonsingular 2r x 2r system directly. */
+    double gram_amax = 0.0;
+    for (int i = 0; i < r * r; ++i) {
+        double a1 = fabs(vtu[i]), a2 = fabs(vtv[i]), a3 = fabs(utu[i]);
+        if (a1 > gram_amax) gram_amax = a1;
+        if (a2 > gram_amax) gram_amax = a2;
+        if (a3 > gram_amax) gram_amax = a3;
     }
 
     double z1[SCAR_CAYLEY_R_TILE_MAX];
     double z2[SCAR_CAYLEY_R_TILE_MAX];
-    double min_piv_a = scar_gauss_jordan_f64(r, nrhs1, A_mat, aug_rhs1);
-
-    if (min_piv_a > SCAR_CAYLEY_SCHUR_PIV_A_F64) {
-        /* Solve #2 (r x r): Schur complement S * z2 = b2 - C2 * w1, S = D2 - C2 * W_B
-         * where C2 = +alpha * U^T U and D2 = I_r - alpha * U^T V = I_r - alpha * (V^T U)^T */
-        double S_mat[SCAR_CAYLEY_R_TILE_MAX * SCAR_CAYLEY_R_TILE_MAX];
-        double rhs2[SCAR_CAYLEY_R_TILE_MAX];
+    if (fabs(alpha) * gram_amax <= SCAR_CAYLEY_SCHUR_MAX_SCALE_F64) {
+        /* Solve #1 (r x r): A * [W_B | w1] = [B2 | b1] where A = I_r + alpha * V^T U, B2 = -alpha * V^T V */
+        double A_mat[SCAR_CAYLEY_R_TILE_MAX * SCAR_CAYLEY_R_TILE_MAX];
+        double aug_rhs1[SCAR_CAYLEY_R_TILE_MAX * (SCAR_CAYLEY_R_TILE_MAX + 1)];
+        const int nrhs1 = r + 1;
         for (int i = 0; i < r; ++i) {
-            double c2_w1 = 0.0;
-            for (int k = 0; k < r; ++k) {
-                c2_w1 += (alpha * utu[i * r + k]) * aug_rhs1[k * nrhs1 + r];
-            }
-            rhs2[i] = b2[i] - c2_w1;
-
             for (int j = 0; j < r; ++j) {
-                double d2_ij = ((i == j) ? 1.0 : 0.0) - alpha * vtu[j * r + i];
-                double c2_wb = 0.0;
-                for (int k = 0; k < r; ++k) {
-                    c2_wb += (alpha * utu[i * r + k]) * aug_rhs1[k * nrhs1 + j];
-                }
-                S_mat[i * r + j] = d2_ij - c2_wb;
+                A_mat[i * r + j] = ((i == j) ? 1.0 : 0.0) + alpha * vtu[i * r + j];
+                aug_rhs1[i * nrhs1 + j] = -alpha * vtv[i * r + j];
             }
+            aug_rhs1[i * nrhs1 + r] = b1[i];
         }
-        double min_piv_s = scar_gauss_jordan_f64(r, 1, S_mat, rhs2);
-        if (min_piv_s > SCAR_CAYLEY_SCHUR_PIV_S_F64) {
+
+        double min_piv_a = scar_gauss_jordan_f64(r, nrhs1, A_mat, aug_rhs1);
+        if (min_piv_a > SCAR_CAYLEY_SCHUR_PIV_A_F64) {
+            /* Solve #2 (r x r): Schur complement S * z2 = b2 - C2 * w1, S = D2 - C2 * W_B
+             * where C2 = +alpha * U^T U and D2 = I_r - alpha * U^T V = I_r - alpha * (V^T U)^T */
+            double S_mat[SCAR_CAYLEY_R_TILE_MAX * SCAR_CAYLEY_R_TILE_MAX];
+            double rhs2[SCAR_CAYLEY_R_TILE_MAX];
             for (int i = 0; i < r; ++i) {
-                z2[i] = rhs2[i];
-            }
-            for (int i = 0; i < r; ++i) {
-                double wb_z2 = 0.0;
-                for (int j = 0; j < r; ++j) {
-                    wb_z2 += aug_rhs1[i * nrhs1 + j] * z2[j];
+                double c2_w1 = 0.0;
+                for (int k = 0; k < r; ++k) {
+                    c2_w1 += (alpha * utu[i * r + k]) * aug_rhs1[k * nrhs1 + r];
                 }
-                z1[i] = aug_rhs1[i * nrhs1 + r] - wb_z2;
+                rhs2[i] = b2[i] - c2_w1;
+
+                for (int j = 0; j < r; ++j) {
+                    double d2_ij = ((i == j) ? 1.0 : 0.0) - alpha * vtu[j * r + i];
+                    double c2_wb = 0.0;
+                    for (int k = 0; k < r; ++k) {
+                        c2_wb += (alpha * utu[i * r + k]) * aug_rhs1[k * nrhs1 + j];
+                    }
+                    S_mat[i * r + j] = d2_ij - c2_wb;
+                }
             }
-            goto apply_update;
+            double min_piv_s = scar_gauss_jordan_f64(r, 1, S_mat, rhs2);
+            if (min_piv_s > SCAR_CAYLEY_SCHUR_PIV_S_F64) {
+                for (int i = 0; i < r; ++i) {
+                    z2[i] = rhs2[i];
+                }
+                for (int i = 0; i < r; ++i) {
+                    double wb_z2 = 0.0;
+                    for (int j = 0; j < r; ++j) {
+                        wb_z2 += aug_rhs1[i * nrhs1 + j] * z2[j];
+                    }
+                    z1[i] = aug_rhs1[i * nrhs1 + r] - wb_z2;
+                }
+                goto apply_update;
+            }
         }
     }
 

@@ -1273,32 +1273,6 @@ static int scar_launch_simplex_head_logits_fwd(
     return 0;
 }
 
-__global__ void scar_apply_world_gated_vacuum_action_kernel(
-    const float* __restrict__ d_probs,
-    const float* __restrict__ d_max_world_sup,
-    uint8_t* __restrict__ d_actions_out,
-    float vacuum_kappa,
-    uint32_t BT,
-    uint32_t V
-) {
-    uint32_t bt = blockIdx.x * blockDim.x + threadIdx.x;
-    if (bt >= BT) return;
-    if (d_max_world_sup[bt] < vacuum_kappa) {
-        d_actions_out[bt] = 0u;
-        return;
-    }
-    const float* pr = d_probs + (size_t)bt * V;
-    uint32_t best_v = 0u;
-    float best_p = pr[0];
-    for (uint32_t v = 1u; v < V; ++v) {
-        if (pr[v] > best_p) {
-            best_p = pr[v];
-            best_v = v;
-        }
-    }
-    d_actions_out[bt] = scar_vocab_token_to_nonvac_byte(best_v);
-}
-
 /* Build causal next-byte targets [B * T] (-1 on final column t == T - 1) */
 __global__ void scar_build_causal_targets_kernel(
     const uint8_t* __restrict__ d_batch_bytes,
@@ -1322,13 +1296,15 @@ __global__ void scar_build_causal_targets_kernel(
     }
 }
 
-/* Step B1: Build M_teff [BT, V] = I[0 <= tgt < V] * (gl / max(BT, 1)) * T_eff(bt) */
+/* Step B1: Build M_teff [BT, V] = I[0 <= tgt < V] * ((gl / max(BT, 1)) * T_eff(bt) + (S_comb * dT_eff/dm_8) * dm_8/dc_v)
+ * with exact symmetric Clarke tie-subgradient. Supports in-place aliasing d_logits_in == d_mteff_out safely. */
 __global__ void scar_simplex_head_prep_mteff_kernel(
     const float* __restrict__ d_grad_logits,  /* [BT, V] */
     const int32_t* __restrict__ d_targets,    /* [BT] */
     const float* __restrict__ d_head_scalars, /* [16] */
     const float* __restrict__ d_margin8,      /* [BT] or NULL */
-    float* __restrict__ d_mteff_out,          /* [BT, V] */
+    const float* d_logits_in,                 /* [BT, V] or NULL (may alias d_mteff_out!) */
+    float* d_mteff_out,                       /* [BT, V] (may alias d_logits_in!) */
     uint32_t BT,
     uint32_t V
 ) {
@@ -1336,6 +1312,8 @@ __global__ void scar_simplex_head_prep_mteff_kernel(
     if (bt >= BT || V == 0u) return;
 
     int tid = (int)threadIdx.x; /* 256 threads */
+    int warp = tid >> 5;
+    int lane = tid & 31;
     float* dst = d_mteff_out + (size_t)bt * (size_t)V;
     int32_t tgt = d_targets[bt];
     if (tgt < 0 || (uint32_t)tgt >= V) {
@@ -1352,11 +1330,78 @@ __global__ void scar_simplex_head_prep_mteff_kernel(
     float cap_g  = scar_dev_sanitize(d_head_scalars[SCAR_HS_CAP_GAIN]);
     float m8     = d_margin8 ? scar_dev_sanitize(d_margin8[bt]) : 0.0f;
     double t_eff_d = scar_adaptive_cap_temp_f64(h_temp, cap_g, m8, nullptr, nullptr);
+    double dteff_dm8_d = scar_adaptive_cap_temp_dteff_dm8_f64(h_temp, cap_g, m8);
     double scale_d = inv_norm * t_eff_d;
 
     const float* gl = d_grad_logits + (size_t)bt * (size_t)V;
+    bool do_m8 = (d_logits_in != nullptr && fabs(t_eff_d) > 1e-12 && dteff_dm8_d != 0.0 && V > 1u && m8 > 0.0f);
+    if (!do_m8) {
+        for (uint32_t v = (uint32_t)tid; v < V; v += 256u) {
+            double gv = (double)scar_dev_sanitize(gl[v]) * scale_d;
+            dst[v] = scar_dev_clamp_f64_to_f32(fmin(fmax(gv, -head_atomic_cap), head_atomic_cap));
+        }
+        return;
+    }
+
+    const float* z_row = d_logits_in + (size_t)bt * (size_t)V;
+    double inv_teff_d = 1.0 / t_eff_d;
+
+    float my_top[SCAR_CAP_MARGIN_TOP_K];
+    #pragma unroll
+    for (int j = 0; j < (int)SCAR_CAP_MARGIN_TOP_K; ++j) my_top[j] = -FLT_MAX;
+    int my_cnt = 0;
+    double s_comb_part = 0.0;
+
     for (uint32_t v = (uint32_t)tid; v < V; v += 256u) {
-        double gv = (double)scar_dev_sanitize(gl[v]) * scale_d;
+        float cv = scar_dev_clamp_f64_to_f32((double)scar_dev_sanitize(z_row[v]) * inv_teff_d);
+        s_comb_part += ((double)scar_dev_sanitize(gl[v]) * inv_norm) * (double)cv;
+        if (cv > my_top[SCAR_CAP_MARGIN_TOP_K - 1u]) {
+            int pos = (int)(SCAR_CAP_MARGIN_TOP_K - 1u);
+            while (pos > 0 && cv > my_top[pos - 1]) {
+                my_top[pos] = my_top[pos - 1];
+                --pos;
+            }
+            my_top[pos] = cv;
+        }
+        if (my_cnt < (int)SCAR_CAP_MARGIN_TOP_K) ++my_cnt;
+    }
+    double s_comb_tot = scar_dev_coop256_reduce_sum_f64(s_comb_part, warp, lane);
+    double alpha_m8_d = s_comb_tot * dteff_dm8_d;
+
+    uint32_t k_cap = (V < SCAR_CAP_MARGIN_TOP_K) ? V : SCAR_CAP_MARGIN_TOP_K;
+    double c1_d = 0.0, ck_d = 0.0;
+    uint32_t n1_tie = 0u, n_gt = 0u, n_eq = 0u;
+    if (alpha_m8_d != 0.0) {
+        int cur_ptr = 0;
+        #pragma unroll 1
+        for (uint32_t k = 0u; k < k_cap; ++k) {
+            float cand = (cur_ptr < my_cnt) ? my_top[cur_ptr] : -FLT_MAX;
+            float gc = -FLT_MAX;
+            int   go = 0;
+            scar_dev_coop256_argmax_tiebreak_f32(cand, tid, tid, warp, lane, &gc, &go);
+            if (k == 0u) c1_d = (double)gc;
+            if (k == k_cap - 1u) ck_d = (double)gc;
+            if (tid == go) ++cur_ptr;
+        }
+        double n1_p = 0.0, ngt_p = 0.0, neq_p = 0.0;
+        for (uint32_t v = (uint32_t)tid; v < V; v += 256u) {
+            double cv = (double)scar_dev_clamp_f64_to_f32((double)scar_dev_sanitize(z_row[v]) * inv_teff_d);
+            if (cv == c1_d) n1_p += 1.0;
+            if (cv > ck_d) ngt_p += 1.0;
+            else if (cv == ck_d) neq_p += 1.0;
+        }
+        n1_tie = (uint32_t)(scar_dev_coop256_reduce_sum_f64(n1_p, warp, lane) + 0.5);
+        n_gt   = (uint32_t)(scar_dev_coop256_reduce_sum_f64(ngt_p, warp, lane) + 0.5);
+        n_eq   = (uint32_t)(scar_dev_coop256_reduce_sum_f64(neq_p, warp, lane) + 0.5);
+    }
+    __syncthreads();
+
+    for (uint32_t v = (uint32_t)tid; v < V; v += 256u) {
+        double cv = (double)scar_dev_clamp_f64_to_f32((double)scar_dev_sanitize(z_row[v]) * inv_teff_d);
+        double dm8_v = (alpha_m8_d != 0.0)
+            ? scar_top8_clarke_m8_elem_f64(cv, c1_d, ck_d, k_cap, n1_tie, n_gt, n_eq)
+            : 0.0;
+        double gv = (double)scar_dev_sanitize(gl[v]) * scale_d + alpha_m8_d * dm8_v;
         dst[v] = scar_dev_clamp_f64_to_f32(fmin(fmax(gv, -head_atomic_cap), head_atomic_cap));
     }
 }
@@ -1537,7 +1582,8 @@ __global__ void scar_simplex_head_act_pullback_kernel(
     uint32_t V,
     uint32_t df,
     uint32_t dw,
-    uint32_t db
+    uint32_t db,
+    int m8_coupled_active
 ) {
     uint32_t bt = blockIdx.x;
     if (bt >= BT) return;
@@ -1560,6 +1606,12 @@ __global__ void scar_simplex_head_act_pullback_kernel(
     float m8     = d_margin8 ? scar_dev_sanitize(d_margin8[bt]) : 0.0f;
     double inv_1pa = 1.0, dteff_dcg = 0.0;
     double t_eff_d = scar_adaptive_cap_temp_f64(h_temp, cap_g, m8, &inv_1pa, &dteff_dcg);
+    double dteff_dm8 = scar_adaptive_cap_temp_dteff_dm8_f64(h_temp, cap_g, m8);
+    /* Euler's homogeneous theorem: sum_v c_v * dm8/dc_v = m_8 -> sum_v M_eff[v]*c_v = S_comb*(T_eff + m_8*dT_eff/dm_8)
+     * when Step B1 included the coupled m_8 term (m8_coupled_active != 0); otherwise plain T_eff. */
+    double euler_denom = (m8_coupled_active != 0)
+        ? (t_eff_d + (double)fmaxf(m8, 0.0f) * dteff_dm8)
+        : t_eff_d;
 
     int32_t p = d_byte_to_pulse[bt];
     const float* hfb = d_hf_byte  + (size_t)bt * (size_t)df;
@@ -1610,11 +1662,11 @@ __global__ void scar_simplex_head_act_pullback_kernel(
     }
 
     if (d_grad_hscalars != nullptr) {
-        if (fabs(t_eff_d) > 1e-12) {
+        if (fabs(t_eff_d) > 1e-12 && fabs(euler_denom) > 1e-12) {
             double gw_b_tot = scar_dev_coop128_reduce_sum_f64(dot_gw_b, warp, lane);
             if (tid == 0) {
                 double s_teff = f_dgh + gw_b_tot;
-                double s_comb = s_teff / t_eff_d;
+                double s_comb = s_teff / euler_denom;
                 double g_htmp = inv_1pa * s_comb;
                 double g_cg   = dteff_dcg * s_comb;
                 atomicAdd(&d_grad_hscalars[SCAR_HS_HEAD_TEMP], scar_dev_clamp_f64_to_f32(fmin(fmax(g_htmp, -head_atomic_cap), head_atomic_cap)));
@@ -1873,7 +1925,7 @@ static int scar_launch_simplex_head_and_p1_bwd(
     };
 
     scar_simplex_head_prep_mteff_kernel<<<BT, 256u, 0, stream>>>(
-        d_grad_logits, d_targets, d_head_scalars, d_margin8, mteff_buf, BT, V
+        d_grad_logits, d_targets, d_head_scalars, d_margin8, d_mteff_ws, mteff_buf, BT, V
     );
     cudaError_t err = cudaGetLastError();
     if (err != cudaSuccess) return cleanup_bwd(err);
@@ -1933,12 +1985,13 @@ static int scar_launch_simplex_head_and_p1_bwd(
         if (err != cudaSuccess) return cleanup_bwd(err);
     }
 
+    int m8_coupled_active = (d_mteff_ws != nullptr && V > 1u) ? 1 : 0;
     scar_simplex_head_act_pullback_kernel<<<BT, 128u, 0, stream>>>(
         d_grad_logits, d_targets, d_hf_byte, d_pulse_hf, d_hf_raw, d_pulse_hw, d_pulse_bus, d_byte_to_pulse,
         d_out_form, d_out_world, d_out_bus, d_head_scalars, d_margin8,
         ghfb_buf, ghw_buf, gbus_buf,
         d_grad_pulse_hf, d_grad_hf_raw, d_grad_pulse_hw, d_grad_pulse_bus, d_grad_hscalars,
-        BT, V, df, dw, db
+        BT, V, df, dw, db, m8_coupled_active
     );
     err = cudaGetLastError();
     if (err != cudaSuccess) return cleanup_bwd(err);
@@ -5097,12 +5150,9 @@ static int scar_titan_cuda_forward_chunk(
         if (rc != 0) return rc;
         rc = cuda_tsallis15_cap_fwd_bwd(
             d_logits, nullptr, nullptr, eng->cfg.vacuum_kappa,
-            d_probs, nullptr, nullptr, nullptr, (int)max_P, (int)V, eng->stream
+            d_probs, d_acts, nullptr, nullptr, (int)max_P, (int)V, eng->stream, d_wsup
         );
         if (rc != 0) return rc;
-        scar_apply_world_gated_vacuum_action_kernel<<<(max_P + 255u) / 256u, 256, 0, eng->stream>>>(
-            d_probs, d_wsup, d_acts, eng->cfg.vacuum_kappa, max_P, V
-        );
 
         /* Zero-Clobber D2D staging into caller batch buffer (ZERO cudaStreamSynchronize here!) */
         if (T == dst_T_stride && dst_t_offset == 0u) {
@@ -8045,50 +8095,84 @@ __global__ void scar_sinkhorn_materialize_plan_kernel(
     }
 }
 
-__global__ void scar_sinkhorn_barycenter_tangent_kernel(
-    const float* __restrict__ d_plan,       /* [E, E] */
-    const float* __restrict__ d_poles_ref,  /* [E, D] */
-    const float* __restrict__ d_poles_src,  /* [E, D] */
-    float* __restrict__ d_delta_out,        /* [E, D] */
-    uint32_t E,
-    uint32_t D,
-    int transpose_plan,
-    float step_scale
+/* Deterministic Zero-Sync GPU greedy maximum-weight bijective permutation extractor on [E, E] (E <= 64).
+ * Outputs d_perm[dst_e] = src_e guaranteed to be a bijection in S_E even on degenerate/NaN plans. */
+__global__ void scar_sinkhorn_extract_bijective_perm_kernel(
+    const float* __restrict__ d_plan,
+    uint32_t* __restrict__ d_perm,
+    uint32_t E
 ) {
-    uint32_t i = blockIdx.x;
-    if (i >= E) return;
-    int tid = (int)threadIdx.x; /* 128 threads */
-    int warp = tid >> 5;
-    int lane = tid & 31;
-
-    const float* pref = d_poles_ref + (size_t)i * D;
-    float* dout = d_delta_out + (size_t)i * D;
-
-    double bn2 = 0.0;
-    for (uint32_t d = (uint32_t)tid; d < D; d += 128u) {
-        double acc = 0.0;
-        for (uint32_t j = 0u; j < E; ++j) {
-            float tij = transpose_plan ? d_plan[(size_t)j * E + i] : d_plan[(size_t)i * E + j];
-            acc += (double)tij * (double)d_poles_src[(size_t)j * D + d];
+    if (threadIdx.x != 0u || blockIdx.x != 0u || E == 0u || E > SCAR_MAX_MOS_EXPERTS) return;
+    __shared__ uint8_t used_r[SCAR_MAX_MOS_EXPERTS];
+    __shared__ uint8_t used_c[SCAR_MAX_MOS_EXPERTS];
+    for (uint32_t i = 0u; i < E; ++i) {
+        used_r[i] = 0u;
+        used_c[i] = 0u;
+        d_perm[i] = i;
+    }
+    for (uint32_t step = 0u; step < E; ++step) {
+        uint32_t best_r = E;
+        uint32_t best_c = E;
+        float best_w = -FLT_MAX;
+        for (uint32_t r = 0u; r < E; ++r) {
+            if (used_r[r]) continue;
+            for (uint32_t c = 0u; c < E; ++c) {
+                if (used_c[c]) continue;
+                float w = scar_dev_sanitize(d_plan[(size_t)r * E + c]);
+                if (best_r == E || w > best_w) {
+                    best_w = w;
+                    best_r = r;
+                    best_c = c;
+                }
+            }
         }
-        dout[d] = (float)acc;
-        bn2 += acc * acc;
-    }
-    double inv_b = scar_unit_inv_norm_f64(scar_dev_coop128_reduce_sum_f64(bn2, warp, lane));
-
-    double dot_pr = 0.0;
-    for (uint32_t d = (uint32_t)tid; d < D; d += 128u) {
-        float pbar = (float)((double)dout[d] * inv_b);
-        dout[d] = pbar;
-        dot_pr += (double)pbar * (double)pref[d];
-    }
-    float f_dpr = (float)scar_dev_coop128_reduce_sum_f64(dot_pr, warp, lane);
-
-    for (uint32_t d = (uint32_t)tid; d < D; d += 128u) {
-        dout[d] = step_scale * (dout[d] - f_dpr * pref[d]);
+        if (best_r < E && best_c < E) {
+            used_r[best_r] = 1u;
+            used_c[best_c] = 1u;
+            d_perm[best_r] = best_c;
+        }
     }
 }
 
+__global__ void scar_mos_gather_permuted_f32_kernel(
+    const float* __restrict__ d_src,
+    float* __restrict__ d_dst,
+    const uint32_t* __restrict__ d_perm,
+    uint32_t E,
+    uint32_t cols
+) {
+    uint32_t e = blockIdx.x;
+    if (e >= E || cols == 0u) return;
+    uint32_t src_e = d_perm[e];
+    if (src_e >= E) src_e = e;
+    const float* srow = d_src + (size_t)src_e * cols;
+    float* drow       = d_dst + (size_t)e * cols;
+    for (uint32_t c = threadIdx.x; c < cols; c += blockDim.x) {
+        drow[c] = srow[c];
+    }
+}
+
+__global__ void scar_mos_gather_permuted_u8_kernel(
+    const uint8_t* __restrict__ d_src,
+    uint8_t* __restrict__ d_dst,
+    const uint32_t* __restrict__ d_perm,
+    uint32_t E,
+    size_t row_bytes
+) {
+    uint32_t e = blockIdx.x;
+    if (e >= E || row_bytes == 0u) return;
+    uint32_t src_e = d_perm[e];
+    if (src_e >= E) src_e = e;
+    const uint8_t* srow = d_src + (size_t)src_e * row_bytes;
+    uint8_t* drow       = d_dst + (size_t)e * row_bytes;
+    for (size_t c = (size_t)threadIdx.x; c < row_bytes; c += (size_t)blockDim.x) {
+        drow[c] = srow[c];
+    }
+}
+
+/* Exact 0.0-ULP functional-isometry Sinkhorn-Perm Re-Basin:
+ * Freezes Cycle 0 as canonical reference basis, extracts a bijective permutation pi_m in S_E per cycle m >= 1,
+ * and jointly permutes all 6 coupled expert buffers (poles, mom, kg[0..1], u_2bit, a_2bit, b_2bit). */
 static int scar_sinkhorn_rebasin_family(
     ScarTitanCudaEngine* eng,
     int is_world_bank,
@@ -8096,46 +8180,57 @@ static int scar_sinkhorn_rebasin_family(
     float tau_sinkhorn
 ) {
     uint32_t M = eng->cfg.num_cycles;
-    if (M == 0u) return 0;
+    if (M <= 1u) return 0; /* No-op for single-cycle engines (prevents self-collapse of expert diversity) */
     ScarCudaMosBank* b0 = is_world_bank ? &eng->cycles[0].mos_w : &eng->cycles[0].mos_f;
     uint32_t E = b0->num_experts;
     uint32_t D = b0->d_cond;
-    if (E == 0u || D == 0u) return 0;
+    if (E <= 1u || E > SCAR_MAX_MOS_EXPERTS || D == 0u || b0->poles.d_poles == nullptr) return 0;
 
-    uint32_t n_workers = (M > 1u) ? (M - 1u) : 1u;
+    size_t u_row_bytes = (size_t)b0->mos_rank * (size_t)scar_ternary_row_bytes(b0->d_target);
+    size_t a_row_bytes = (size_t)b0->mos_rank * (size_t)scar_ternary_row_bytes(b0->d_in);
+    size_t b_row_bytes = u_row_bytes;
+
     ScarCudaArenaBuilder ab;
     size_t ee_bytes = ab.mul_sz(ab.mul_sz((size_t)E, (size_t)E), sizeof(float));
     size_t ed_bytes = ab.mul_sz(ab.mul_sz((size_t)E, (size_t)D), sizeof(float));
-    size_t o_sim    = ab.push_bytes(ee_bytes);
-    size_t o_plans  = ab.push_bytes(ab.mul_sz((size_t)n_workers, ee_bytes));
-    size_t o_u      = ab.push_bytes(ab.mul_sz((size_t)E, sizeof(double)));
-    size_t o_v      = ab.push_bytes(ab.mul_sz((size_t)E, sizeof(double)));
-    size_t o_deltas = ab.push_bytes(ab.mul_sz((size_t)n_workers, ed_bytes));
-    size_t o_merged = ab.push_bytes(ed_bytes);
+    size_t eu_bytes = ab.mul_sz((size_t)E, u_row_bytes);
+    size_t ea_bytes = ab.mul_sz((size_t)E, a_row_bytes);
+    size_t kg_bytes = ab.mul_sz((size_t)E, sizeof(float));
+    size_t stage_bytes = ed_bytes;
+    if (eu_bytes > stage_bytes) stage_bytes = eu_bytes;
+    if (ea_bytes > stage_bytes) stage_bytes = ea_bytes;
+    if (kg_bytes > stage_bytes) stage_bytes = kg_bytes;
+
+    size_t o_sim   = ab.push_bytes(ee_bytes);
+    size_t o_plan  = ab.push_bytes(ee_bytes);
+    size_t o_u     = ab.push_bytes(ab.mul_sz((size_t)E, sizeof(double)));
+    size_t o_v     = ab.push_bytes(ab.mul_sz((size_t)E, sizeof(double)));
+    size_t o_perm  = ab.push_bytes(ab.mul_sz((size_t)E, sizeof(uint32_t)));
+    size_t o_stage = ab.push_bytes(stage_bytes);
     if (ab.ovf) return -1;
 
     int rc = scar_ensure_seq_arena(eng, ab.off);
     if (rc != 0) return rc;
     uint8_t* p = (uint8_t*)eng->d_seq_arena;
 
-    float*  d_sim    = (float*)(void*)(p + o_sim);
-    float*  d_plans  = (float*)(void*)(p + o_plans);
-    double* d_u      = (double*)(void*)(p + o_u);
-    double* d_v      = (double*)(void*)(p + o_v);
-    float*  d_deltas = (float*)(void*)(p + o_deltas);
-    float*  d_merged = (float*)(void*)(p + o_merged);
+    float*    d_sim   = (float*)(void*)(p + o_sim);
+    float*    d_plan  = (float*)(void*)(p + o_plan);
+    double*   d_u     = (double*)(void*)(p + o_u);
+    double*   d_v     = (double*)(void*)(p + o_v);
+    uint32_t* d_perm  = (uint32_t*)(void*)(p + o_perm);
+    uint8_t*  d_stage = p + o_stage;
 
     double inv_tau = 1.0 / (double)fmaxf(tau_sinkhorn, 1e-4f);
     dim3 blk_aff(16u, 16u, 1u);
     dim3 grd_aff((E + 15u) / 16u, (E + 15u) / 16u, 1u);
 
-    for (uint32_t w = 0u; w < n_workers; ++w) {
-        uint32_t src_m = (M > 1u) ? (w + 1u) : 0u;
+    for (uint32_t src_m = 1u; src_m < M; ++src_m) {
         ScarCudaMosBank* bm = is_world_bank ? &eng->cycles[src_m].mos_w : &eng->cycles[src_m].mos_f;
-        float* plan_w = d_plans + (size_t)w * E * E;
+        if (bm->poles.d_poles == nullptr || bm->num_experts != E || bm->d_cond != D ||
+            bm->mos_rank != b0->mos_rank || bm->d_target != b0->d_target || bm->d_in != b0->d_in) continue;
 
         scar_sinkhorn_affinity_matrix_kernel<<<grd_aff, blk_aff, 0, eng->stream>>>(
-            b0->poles.d_poles, bm->poles.d_poles, d_sim, E, D, (M == 1u) ? 1 : 0
+            b0->poles.d_poles, bm->poles.d_poles, d_sim, E, D, 0
         );
         SCAR_CUDA_CHECK(cudaMemsetAsync(d_u, 0, (size_t)E * sizeof(double), eng->stream));
         SCAR_CUDA_CHECK(cudaMemsetAsync(d_v, 0, (size_t)E * sizeof(double), eng->stream));
@@ -8143,45 +8238,49 @@ static int scar_sinkhorn_rebasin_family(
             scar_sinkhorn_update_dual_kernel<false><<<E, 128u, 0, eng->stream>>>(d_sim, d_v, d_u, E, inv_tau);
             scar_sinkhorn_update_dual_kernel<true><<<E, 128u, 0, eng->stream>>>(d_sim, d_u, d_v, E, inv_tau);
         }
-        scar_sinkhorn_materialize_plan_kernel<<<E, 128u, 0, eng->stream>>>(d_sim, d_u, d_v, plan_w, E, inv_tau);
-    }
+        scar_sinkhorn_materialize_plan_kernel<<<E, 128u, 0, eng->stream>>>(d_sim, d_u, d_v, d_plan, E, inv_tau);
+        scar_sinkhorn_extract_bijective_perm_kernel<<<1u, 1u, 0, eng->stream>>>(d_plan, d_perm, E);
 
-    /* Merge worker barycenter tangent vectors onto Cycle-0 reference poles in conflict-free <= 32-worker batches! */
-    for (uint32_t w0 = 0u; w0 < n_workers; w0 += 32u) {
-        uint32_t w_cnt = (n_workers - w0 > 32u) ? 32u : (n_workers - w0);
-        for (uint32_t j = 0u; j < w_cnt; ++j) {
-            uint32_t w = w0 + j;
-            uint32_t src_m = (M > 1u) ? (w + 1u) : 0u;
-            ScarCudaMosBank* bm = is_world_bank ? &eng->cycles[src_m].mos_w : &eng->cycles[src_m].mos_f;
-            const float* plan_w = d_plans + (size_t)w * E * E;
-            float* del_w = d_deltas + (size_t)w * E * D;
-            scar_sinkhorn_barycenter_tangent_kernel<<<E, 128u, 0, eng->stream>>>(
-                plan_w, b0->poles.d_poles, bm->poles.d_poles, del_w, E, D, 0, 0.25f
+        /* Jointly permute all 6 coupled expert buffers in bm (0.0-ULP functional isometry) */
+        if (bm->poles.d_poles) {
+            scar_mos_gather_permuted_f32_kernel<<<E, 128u, 0, eng->stream>>>(
+                bm->poles.d_poles, (float*)(void*)d_stage, d_perm, E, D
             );
+            SCAR_CUDA_CHECK(cudaMemcpyAsync(bm->poles.d_poles, d_stage, ed_bytes, cudaMemcpyDeviceToDevice, eng->stream));
         }
-        rc = cuda_biorthogonal_conflict_free_tangent_merge(
-            b0->poles.d_poles, d_deltas + (size_t)w0 * E * D, d_merged,
-            (int)w_cnt, (int)E, (int)D, 1e-3f, eng->stream
-        );
-        if (rc != 0) return rc;
-        SCAR_CUDA_CHECK(cudaMemcpyAsync(b0->poles.d_poles, d_merged, (size_t)E * D * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream));
-    }
-
-    /* Pull consolidated reference poles back to cycles 1 .. M-1 via T_m^T preserving expert index alignment! */
-    if (M > 1u) {
-        for (uint32_t w = 0u; w < n_workers; ++w) {
-            uint32_t src_m = w + 1u;
-            ScarCudaMosBank* bm = is_world_bank ? &eng->cycles[src_m].mos_w : &eng->cycles[src_m].mos_f;
-            const float* plan_w = d_plans + (size_t)w * E * E;
-            float* del_w = d_deltas + (size_t)w * E * D;
-            scar_sinkhorn_barycenter_tangent_kernel<<<E, 128u, 0, eng->stream>>>(
-                plan_w, bm->poles.d_poles, b0->poles.d_poles, del_w, E, D, 1, 0.15f
+        if (bm->poles.d_vel) {
+            scar_mos_gather_permuted_f32_kernel<<<E, 128u, 0, eng->stream>>>(
+                bm->poles.d_vel, (float*)(void*)d_stage, d_perm, E, D
             );
-            rc = cuda_biorthogonal_conflict_free_tangent_merge(
-                bm->poles.d_poles, del_w, d_merged, 1, (int)E, (int)D, 1e-3f, eng->stream
+            SCAR_CUDA_CHECK(cudaMemcpyAsync(bm->poles.d_vel, d_stage, ed_bytes, cudaMemcpyDeviceToDevice, eng->stream));
+        }
+        if (bm->d_kg) {
+            scar_mos_gather_permuted_f32_kernel<<<E, 32u, 0, eng->stream>>>(
+                bm->d_kg, (float*)(void*)d_stage, d_perm, E, 1u
             );
-            if (rc != 0) return rc;
-            SCAR_CUDA_CHECK(cudaMemcpyAsync(bm->poles.d_poles, d_merged, (size_t)E * D * sizeof(float), cudaMemcpyDeviceToDevice, eng->stream));
+            SCAR_CUDA_CHECK(cudaMemcpyAsync(bm->d_kg, d_stage, kg_bytes, cudaMemcpyDeviceToDevice, eng->stream));
+            scar_mos_gather_permuted_f32_kernel<<<E, 32u, 0, eng->stream>>>(
+                bm->d_kg + E, (float*)(void*)d_stage, d_perm, E, 1u
+            );
+            SCAR_CUDA_CHECK(cudaMemcpyAsync(bm->d_kg + E, d_stage, kg_bytes, cudaMemcpyDeviceToDevice, eng->stream));
+        }
+        if (bm->d_u_2bit && u_row_bytes > 0u) {
+            scar_mos_gather_permuted_u8_kernel<<<E, 128u, 0, eng->stream>>>(
+                bm->d_u_2bit, d_stage, d_perm, E, u_row_bytes
+            );
+            SCAR_CUDA_CHECK(cudaMemcpyAsync(bm->d_u_2bit, d_stage, eu_bytes, cudaMemcpyDeviceToDevice, eng->stream));
+        }
+        if (bm->d_a_2bit && a_row_bytes > 0u) {
+            scar_mos_gather_permuted_u8_kernel<<<E, 128u, 0, eng->stream>>>(
+                bm->d_a_2bit, d_stage, d_perm, E, a_row_bytes
+            );
+            SCAR_CUDA_CHECK(cudaMemcpyAsync(bm->d_a_2bit, d_stage, ea_bytes, cudaMemcpyDeviceToDevice, eng->stream));
+        }
+        if (bm->d_b_2bit && b_row_bytes > 0u) {
+            scar_mos_gather_permuted_u8_kernel<<<E, 128u, 0, eng->stream>>>(
+                bm->d_b_2bit, d_stage, d_perm, E, b_row_bytes
+            );
+            SCAR_CUDA_CHECK(cudaMemcpyAsync(bm->d_b_2bit, d_stage, eu_bytes, cudaMemcpyDeviceToDevice, eng->stream));
         }
     }
     SCAR_CUDA_CHECK(cudaGetLastError());

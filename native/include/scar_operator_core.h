@@ -97,7 +97,13 @@ SCAR_HD void scar_equilibrate_amax_2e_f16(
         return;
     }
 
-    float m = (scar_core_abs_f32(scar_sanitize_f32(amax)) * s1) * s2;
+    uint32_t abits = scar_f32_to_bits(scar_core_abs_f32(scar_sanitize_f32(amax))) & 0x7FFFFFFFu;
+    if (abits == 0x7F800000u) abits = 0x7F7FFFFFu;
+    uint32_t araw_exp = (abits >> 23) & 0xFFu;
+    uint32_t norm_m = (araw_exp == 0u)
+        ? ((abits << (scar_core_clz32(abits) - 8u)) & 0x007FFFFFu)
+        : (abits & 0x007FFFFFu);
+    float m = scar_bits_to_f32(0x3F800000u | norm_m);
     if (!(m > 0.0f)) m = 1.0f;
     uint16_t m_f16 = scar_f32_to_f16_bits(m);
     if (m_f16 == SCAR_FP16_TWO_BITS && e_exp < 127) {
@@ -887,6 +893,15 @@ static inline void scar_point3d_ot_e8_step_f32(
     pt[1] = scar_sanitize_f32(pty + dt * scar_sanitize_f32(SCAR_P3D_VEL_OT_W * vy_ot + SCAR_P3D_VEL_E8_W * scar_sanitize_f32(vy_e8)));
     pt[2] = scar_sanitize_f32(ptz + dt * scar_sanitize_f32(SCAR_P3D_VEL_OT_W * vz_ot + SCAR_P3D_VEL_E8_W * scar_sanitize_f32(vz_e8)));
 }
+
+/* Single-source scale-invariant Block-64 Kalman nullspace projector:
+ *   P_null = lambda_eff * (C_sym + lambda_eff * I_64)^(-1), lambda_eff = 1e-2 * tr(C) / 64,
+ * evaluated after 2^E prescaling so subnormals (5.6e-41f) through FLT_MAX are 100% scale-invariant. */
+void scar_block64_nullspace_projector_from_cov_f32(
+    const float* cov_blocks,
+    uint32_t num_blocks,
+    float* out_null_mats
+);
 
 #ifdef __cplusplus
 }
