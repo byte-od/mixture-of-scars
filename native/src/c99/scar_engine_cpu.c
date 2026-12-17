@@ -2555,13 +2555,14 @@ int scar_cpu_speculative_ghost_jump(
             branch_seq[br * H + s] = cur_tok;
 
             if (s + 1u < H) {
+                const uint32_t eff_rlen = (br_rlen <= SCAR_RECENT_BYTES_CAP) ? br_rlen : SCAR_RECENT_BYTES_CAP;
                 uint32_t next_v = (V > 1u) ? 1u : 0u;
                 float best_next = -FLT_MAX;
                 for (uint32_t v = (V > 1u ? 1u : 0u); v < V; ++v) {
                     float sc_v = step_log[v];
-                    if (pen_w > 0.0f && br_rlen >= 2u) {
+                    if (pen_w > 0.0f && eff_rlen >= 2u) {
                         uint8_t cand_b = scar_vocab_token_to_nonvac_byte(v);
-                        float rep_sc = scar_core_ghost_ngram_repeat_score_f32(br_recent, br_rlen, cand_b);
+                        float rep_sc = scar_core_ghost_ngram_repeat_score_f32(br_recent, eff_rlen, cand_b);
                         if (rep_sc > 0.0f) {
                             sc_v = scar_sanitize_f32(sc_v - pen_w * (eff_temp_pen * rep_sc));
                         }
