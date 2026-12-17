@@ -3600,15 +3600,10 @@ static int scar_titan_cuda_load_internal(
         }
         eng->has_uscar = 1;
         eng->model_vram_bytes += eng->uscar_mirror.vram_bytes;
-    } else if (plastic_mode) {
-        /* Online in-VRAM USCARv2 cartridge bank ready for episodic RRR drains! */
-        if (scar_cuda_uscar_mirror_init(&eng->uscar_mirror, dw, db, 16u, 16u, 8u, nullptr) != 0) {
-            scar_titan_cuda_free(eng);
-            return -1;
-        }
-        eng->has_uscar = 1;
-        eng->model_vram_bytes += eng->uscar_mirror.vram_bytes;
     }
+    /* When uscar_path == nullptr, do NOT allocate an unexportable VRAM-only USCARv2 mirror:
+     * online RRR cartridges minted into an unbacked mirror cannot be persisted on anneal_and_export_v9,
+     * which would waste VRAM and break 0.0-ULP export parity when RRR triggers during training. */
 
     if (cudaMalloc((void**)&eng->d_metrics, sizeof(ScarDeviceMetricsRaw)) != cudaSuccess ||
         cudaMemset(eng->d_metrics, 0, sizeof(ScarDeviceMetricsRaw)) != cudaSuccess ||
