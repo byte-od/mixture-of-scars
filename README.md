@@ -3,6 +3,7 @@
 **Self-Contained Native C11/SIMD, Apple Metal Zero-Copy & NVIDIA CUDA 80GB (C++20/PTX/WMMA) Stack** — Zero third-party dependencies, zero Python/PyTorch/NumPy in `native/`, zero autograd tape, strictly $O(1)$ associative streaming state ($\Delta\text{bytes} = 0$ as $T \to \infty$), and zero Gaussian initialization.
 
 [![Native CI](https://github.com/byte-od/mixture-of-scars/actions/workflows/native_ci.yml/badge.svg)](https://github.com/byte-od/mixture-of-scars/actions/workflows/native_ci.yml)
+[![Release v7.2.1](https://img.shields.io/badge/Release-v7.2.1-brightgreen)](https://github.com/byte-od/mixture-of-scars/releases/tag/v7.2.1)
 [![Software DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25393860.svg)](https://doi.org/10.5281/zenodo.25393860)
 [![Paper 0 DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25334547.svg)](https://doi.org/10.5281/zenodo.25334547)
 [![Paper 0.1 DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25308166.svg)](https://doi.org/10.5281/zenodo.25308166)
@@ -49,7 +50,7 @@ All active scientific codecs, streaming memory engines, GPU training kernels, bi
 make -C native all
 
 # Run the complete 5-Gate Verification Suite
-# (Headers C11/C++20, 8x CUDA sm_80 LLVM IR Law-6, Static Audit + DRY Catalog, ASan+UBSan+Alignment, -O3 + Metal)
+# (Headers C11/C++20, 8x CUDA sm_80/sm_89/sm_120 LLVM IR Law-6, Static Audit + DRY Catalog, ASan+UBSan+Alignment, -O3 + Metal)
 zsh .agents/skills/scar-native-engineering/scripts/verify_native_gates.sh --full
 ```
 
@@ -110,7 +111,7 @@ See [`paper_latex/PAPER_ROADMAP.md`](paper_latex/PAPER_ROADMAP.md) for full scop
 - **Paper 0 (Published — Zenodo [`10.5281/zenodo.25334547`](https://doi.org/10.5281/zenodo.25334547)):** Unified Numerical Operators for Finite-Precision Geometry (8 formal theorems, closed-form proofs, `H8` Dead-Zone + `E8-MultiShell`, Noble-8 `sqrt(7)-2`, single-command C11 suite).
 - **Paper 0.1 (Published — Zenodo [`10.5281/zenodo.25308166`](https://doi.org/10.5281/zenodo.25308166)):** Constant-RAM $O(1)$ Continuous Streaming Memory (`ScarPhysicalSCacheO1` + `.uscar v2` `mmap` spillover) across 14 public streaming archives (`SMD`, `SKAB`, `NAB`, `Shuttle`, `MIT-BIH`, `EEG`, `Noto`) and $T=10^7$ horizons.
 - **Paper 1 (Published — Zenodo [`10.5281/zenodo.25297999`](https://doi.org/10.5281/zenodo.25297999)):** Scientific Array Compression (`SC2DSCAR`, `SCARNDv1`, `SZR6 v2`, `Behrens–Scharf` oblique pre-conditioning) across 25 public observatory archives (1992–2026).
-- **Paper 2 / Paper 3 (Planned):** Post-backprop `MoS + SCache` AI training/inference; fail-closed cybersecurity, AEAD crypto-shredding & intrusion detection.
+- **Papers 2a/2b, 3 & 4–7 (Frontiers A–D — In Progress / Planned):** Sovereign post-backprop `MoS + SCache` AI (`Paper 2a`), external `Qwen3-32B` operators (`Paper 2b`), fail-closed cybersecurity & `< 1 ms` AEAD/Woodbury unlearning (`Paper 3`), and Frontiers A–D (`Papers 4–7`: symplectic integrators, federated `SCache`, unified-memory hardware co-design, and general $\alpha \in (1,2]$ Bregman–Tsallis thermodynamics).
 
 ---
 
