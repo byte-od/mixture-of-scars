@@ -9,7 +9,7 @@
  *
  * Links exclusively against native/build/libscar_codec.{dylib,so} + libm.
  * Zero third-party dependencies, zero Gaussian primitives, deterministic seeds.
- * Emits 9 TSV tables in <out_dir>/ directly verifying Theorems 1--8.
+ * Emits 12 TSV tables in <out_dir>/ directly verifying Theorems 1--8.
  */
 
 #include <float.h>
@@ -249,6 +249,57 @@ static void run_exp1_2e_bit_exact(const char* out_dir) {
     SCAR_REQUIRE(max_u_err < 1e-6 && naive_fails >= 3);
     fprintf(f, "unit_row_2e_73dec_pullback\t%d\t0\t%.6e\tmax_tan=%.3e;naive_fp32_fails=%d/%d\t1\n",
             n_sc, max_u_err, max_tan_dot, naive_fails, n_sc);
+
+    /* 1e. DAZ-CLZ subnormal extraction immunity & binary16 RNE overshoot bound */
+    {
+        uint64_t daz_checked = 0, daz_clz_fails = 0, daz_legacy_fails = 0;
+        double worst_legacy_ratio = 1.0;
+        for (int b = 0; b < 23; ++b) {
+            const uint32_t samples[2] = { (1u << b), ((1u << (b + 1)) - 1u) };
+            for (int si = 0; si < 2; ++si) {
+                uint32_t sub = samples[si];
+                int true_e = b - 149;
+                float x = scar_bits_to_f32(sub);
+                /* Live integer-CLZ scale extraction (DAZ-immune) */
+                float s1, s2, inv1, inv2;
+                int e_out = 0, is_z = 0;
+                scar_pow2_scales_from_amax_2e(x, &s1, &s2, &inv1, &inv2, &e_out, &is_z);
+                if (is_z != 0 || e_out != true_e || (int)(-118 - (int)scar_core_clz32(sub)) != true_e) {
+                    ++daz_clz_fails;
+                }
+                /* Live integer-CLZ mantissa extraction in scar_equilibrate_amax_2e_f16 */
+                uint16_t mf16 = 0;
+                int16_t eq_e = 0;
+                float mq = 0.0f;
+                scar_equilibrate_amax_2e_f16(x, &mf16, &eq_e, NULL, NULL, &mq);
+                if ((int)eq_e != true_e && !(mf16 == SCAR_FP16_ONE_BITS && (int)eq_e == true_e + 1)) {
+                    ++daz_clz_fails;
+                }
+                /* Simulated hardware DAZ on legacy FP32 multiplication (bits_to_f32(sub) * 2^24 -> 0.0f) */
+                int legacy_e = -149; /* DAZ flushes subnormal input to 0 -> n_exp == 0 -> -149 */
+                if (legacy_e != true_e) {
+                    ++daz_legacy_fails;
+                    double r = ldexp(1.0, true_e - legacy_e);
+                    if (r > worst_legacy_ratio) worst_legacy_ratio = r;
+                }
+                ++daz_checked;
+            }
+        }
+        /* Exact binary16 RNE overshoot bound in scar_equilibrate_amax_2e_f16:
+         * 1 + 2^-11 = 1.00048828125f rounds to 1.0f under RNE; at e=127 ceiling FLT_MAX / ((2-2^-10)*2^127) */
+        uint16_t mf16_rne = 0, mf16_top = 0;
+        int16_t e_rne = 0, e_top = 0;
+        float mq_rne = 0.0f, mq_top = 0.0f;
+        float x_rne = 1.00048828125f; /* exact 1 + 2^-11 */
+        scar_equilibrate_amax_2e_f16(x_rne, &mf16_rne, &e_rne, NULL, NULL, &mq_rne);
+        scar_equilibrate_amax_2e_f16(FLT_MAX, &mf16_top, &e_top, NULL, NULL, &mq_top);
+        double ov_rne = (double)x_rne / ldexp((double)mq_rne, (int)e_rne);
+        double ov_top = (double)FLT_MAX / ldexp((double)mq_top, (int)e_top);
+        SCAR_REQUIRE(daz_clz_fails == 0 && daz_legacy_fails == 44 && fabs(worst_legacy_ratio - 4194304.0) < 1e-6);
+        SCAR_REQUIRE(fabs(ov_rne - (1.0 + ldexp(1.0, -11))) < 1e-12 && ov_top < 2048.0 / 2047.0);
+        fprintf(f, "daz_clz_and_rne_bound\t%llu\t%llu\t0.000000e+00\tlegacy_daz_err=%.0fx;rne_ov=%.11f;top_ov=%.10f\t1\n",
+                (unsigned long long)daz_checked, (unsigned long long)daz_clz_fails, worst_legacy_ratio, ov_rne, ov_top);
+    }
     fclose(f);
 }
 
@@ -260,9 +311,9 @@ static void run_exp2_e8_deadzone_multishell(const char* out_dir) {
     float lut[256][8];
     scar_build_canonical_e8_lut256(lut);
 
-    /* 2a. Verify O(8) Conway-Sloane matches brute-force Euclidean optimum across 200,000 vectors */
+    /* 2a. Verify O(8) Conway-Sloane (exact FP64 & fast FP32) matches brute-force Euclidean optimum across 200,000 vectors */
     uint64_t rng = 0x2222333344445555ULL;
-    uint64_t cs_checked = 0, cs_subopt = 0;
+    uint64_t cs_checked = 0, cs_subopt = 0, cs_fast_subopt = 0;
     const double test_amps[5] = {1e-20, 0.5, 2.0, 1e7, 1e37};
     for (int t = 0; t < 200000; ++t) {
         float x[8];
@@ -271,23 +322,28 @@ static void run_exp2_e8_deadzone_multishell(const char* out_dir) {
             x[k] = (float)((2.0 * next_u01(&rng) - 1.0) * amp);
         }
         uint8_t c_cs = scar_core_conway_sloane_encode_vec8(x);
+        uint8_t c_fs = scar_core_conway_sloane_encode_vec8_fast_f32(x);
         uint8_t c_bf = scar_encode_e8_vec8(x, (const float (*)[8])lut);
         /* Compare exact score = <x, u> - 0.5 ||u||^2 in FP64 */
-        double s_cs = 0.0, s_bf = 0.0, n_cs = 0.0, n_bf = 0.0;
+        double s_cs = 0.0, s_fs = 0.0, s_bf = 0.0, n_cs = 0.0, n_fs = 0.0, n_bf = 0.0;
         for (int k = 0; k < 8; ++k) {
             double xd = (double)x[k];
             double u1 = (double)lut[c_cs][k];
+            double uf = (double)lut[c_fs][k];
             double u2 = (double)lut[c_bf][k];
             s_cs += xd * u1; n_cs += u1 * u1;
+            s_fs += xd * uf; n_fs += uf * uf;
             s_bf += xd * u2; n_bf += u2 * u2;
         }
         double obj_cs = s_cs - 0.5 * n_cs;
+        double obj_fs = s_fs - 0.5 * n_fs;
         double obj_bf = s_bf - 0.5 * n_bf;
         double tol = 1e-5 * (fabs(obj_bf) + 1.0);
         if (obj_cs + tol < obj_bf) ++cs_subopt;
+        if (obj_fs + tol < obj_bf) ++cs_fast_subopt;
         ++cs_checked;
     }
-    SCAR_REQUIRE(cs_subopt == 0);
+    SCAR_REQUIRE(cs_subopt == 0 && cs_fast_subopt == 0);
 
     /* 2b. Verify H_8 Dead-Zone Theorem across all 240 E8 minimal root rays */
     int dead_rays = 0, alive_rays = 0;
@@ -334,18 +390,18 @@ static void run_exp2_e8_deadzone_multishell(const char* out_dir) {
      *   (i)   fwht_isotropic: FWHT-64 applied to uniform [-sqrt(3), sqrt(3)] (unit variance, near-isotropic)
      *   (ii)  laplace_heavy:  signed -log(u)/sqrt(2) (unit variance, heavy-tailed)
      *   (iii) burst_mix_3x:   intra-block 3x burst on octade 0 of 8 (12.5% of octades), 1x on octades 1..7 */
-    static const double ms_shells[4] = {0.50, 0.8125, 1.125, 1.625};
-    /* Verify 0-ULP exactness of dyadic shells in FP16 and FP32 */
-    for (int s = 0; s < 4; ++s) {
-        uint16_t h16 = scar_f32_to_f16_bits((float)ms_shells[s]);
+    /* Verify 0-ULP exactness of shipped dyadic shells {0.50, 0.8125, 1.125, 1.625} in FP16 and FP32 */
+    for (uint8_t s = 0; s < 4; ++s) {
+        float mu_s = scar_core_e8_ms_shell_mul_f32(s);
+        uint16_t h16 = scar_f32_to_f16_bits(mu_s);
         float back = scar_f16_bits_to_f32(h16);
-        SCAR_REQUIRE((double)back == ms_shells[s]);
+        SCAR_REQUIRE(back == mu_s);
     }
 
     FILE* f = open_tsv(out_dir, "exp2_e8_deadzone_multishell.tsv");
     fprintf(f, "section\tdistribution\tcodec\tbpp\tsqnr_db\tradial_eff\th8_hit_pct\textra_metric\n");
-    fprintf(f, "cs_exactness\tall_5_scales\tConwaySloane_O8\t1.00\t0.0000\t1.000000\t0.0000\tchecked=%llu;subopt=%llu\n",
-            (unsigned long long)cs_checked, (unsigned long long)cs_subopt);
+    fprintf(f, "cs_exactness\tall_5_scales\tConwaySloane_O8\t1.00\t0.0000\t1.000000\t0.0000\tchecked=%llu;subopt=%llu;fast_subopt=%llu\n",
+            (unsigned long long)cs_checked, (unsigned long long)cs_subopt, (unsigned long long)cs_fast_subopt);
     fprintf(f, "h8_deadzone\tall_240_roots\tE8_plus_H8\t1.00\t0.0000\t0.062500\t6.2500\tdead=%d/240(93.75%%);rho_c=%.6f(theory=%.6f;max_err=%.2e)\n",
             dead_rays, mean_rho_c, rho_crit_theory, max_rho_err);
 
@@ -431,53 +487,13 @@ static void run_exp2_e8_deadzone_multishell(const char* out_dir) {
                 double dr_1s = x_rms - sqrt(u1_n2 / 8.0);
                 r_eff_1s_num += 8.0 * dr_1s * dr_1s * blk_rms * blk_rms;
 
-                /* (3) E8-MultiShell: 240 E8 roots x 4 dyadic 0-ULP shells {0.50, 0.8125, 1.125, 1.625} + 0x00 vacuum
-                 * Exact directional root is invariant under positive radial scaling:
-                 * maximize <x, u> over 240 roots via O(8) D8+Spinor, then pick exact optimal shell mu in {0.50,0.8125,1.125,1.625} or 0x00! */
-                double best_dot_240 = 0.0;
-                int best_r240 = 0;
-                /* Use D8 + Spinor exact max dot (O(8)!) */
-                int i1 = 0, i2 = 1;
-                double ax[8], sum_abs = 0.0;
-                for (int k = 0; k < 8; ++k) { ax[k] = fabs((double)x[k]); sum_abs += ax[k]; }
-                if (ax[1] > ax[0]) { i1 = 1; i2 = 0; }
-                for (int k = 2; k < 8; ++k) {
-                    if (ax[k] > ax[i1]) { i2 = i1; i1 = k; }
-                    else if (ax[k] > ax[i2]) { i2 = k; }
-                }
-                double dot_d8 = 2.0 * (ax[i1] + ax[i2]);
-                int ia = (i1 < i2) ? i1 : i2, ib = (i1 < i2) ? i2 : i1;
-                int pair_idx = (ia * (15 - ia)) / 2 + (ib - ia - 1);
-                int s_bits = ((x[ia] < 0.0f) ? 2 : 0) | ((x[ib] < 0.0f) ? 1 : 0);
-                best_dot_240 = dot_d8;
-                best_r240 = 1 + 4 * pair_idx + s_bits;
-
-                int mask = 0, pop = 0, min_idx = 0;
-                double min_abs = ax[0];
-                for (int k = 0; k < 8; ++k) {
-                    if (x[k] < 0.0f) { mask |= (1 << k); pop ^= 1; }
-                    if (ax[k] < min_abs) { min_abs = ax[k]; min_idx = k; }
-                }
-                double dot_sp = sum_abs - (pop ? 2.0 * min_abs : 0.0);
-                if (dot_sp > best_dot_240) {
-                    best_dot_240 = dot_sp;
-                    int even_mask = pop ? (mask ^ (1 << min_idx)) : mask;
-                    best_r240 = 113 + (even_mask >> 1);
-                }
-
-                double best_ms_score = 0.0; /* vacuum 0x00 */
-                double best_mu = 0.0;
-                for (int sh = 0; sh < 4; ++sh) {
-                    double mu = ms_shells[sh];
-                    double sc = mu * best_dot_240 - 4.0 * mu * mu;
-                    if (sc > best_ms_score) {
-                        best_ms_score = sc;
-                        best_mu = mu;
-                    }
-                }
+                /* (3) Shipped E8-MultiShell: invoke native scar_core_conway_sloane_encode_vec8_ms directly! */
+                uint8_t sh_ms = 0u;
+                uint8_t c_ms = scar_core_conway_sloane_encode_vec8_ms(x, &sh_ms);
+                double best_mu = (c_ms == 0u) ? 0.0 : (double)scar_core_e8_ms_shell_mul_f32(sh_ms);
                 double e_ms = 0.0;
                 for (int k = 0; k < 8; ++k) {
-                    double d = (double)blk[oct * 8 + k] - blk_rms * best_mu * (double)lut[best_r240][k];
+                    double d = (double)blk[oct * 8 + k] - blk_rms * best_mu * (double)lut[c_ms][k];
                     e_ms += d * d;
                 }
                 err_e8_ms += e_ms;
@@ -515,6 +531,77 @@ static void run_exp2_e8_deadzone_multishell(const char* out_dir) {
                 dist_names[di], sqnr_ms, reff_ms, sqnr_ms - sqnr_h8);
         fprintf(f, "sqnr\t%s\tD4_VQ4_5shell\t2.00\t%.4f\t1.000000\t0.0000\tdelta_vs_H8=%+.4fdB\n",
                 dist_names[di], sqnr_d4, sqnr_d4 - sqnr_h8);
+    }
+
+    /* 2d. Z_2 antipodal asymmetry (-h_0), 1-sparse 3.0103 dB universal ceiling, and Lloyd-Max spinor collapse check */
+    {
+        /* (i) Antipodal asymmetry on +-c * 1_8: Delta ||x - Q(x)||_2^2 = 8c - 10 (per-coord c - 1.25) for c > 1.25 */
+        const double cs[2] = {1.5, 5.0};
+        for (int ci = 0; ci < 2; ++ci) {
+            double c = cs[ci];
+            float xp[8], xm[8];
+            for (int k = 0; k < 8; ++k) { xp[k] = (float)c; xm[k] = (float)(-c); }
+            uint8_t cp = scar_core_conway_sloane_encode_vec8(xp);
+            uint8_t cm = scar_core_conway_sloane_encode_vec8(xm);
+            uint8_t shp = 0, shm = 0;
+            uint8_t msp = scar_core_conway_sloane_encode_vec8_ms(xp, &shp);
+            uint8_t msm = scar_core_conway_sloane_encode_vec8_ms(xm, &shm);
+            double ep = 0.0, em = 0.0, emp = 0.0, emm = 0.0;
+            double mup = scar_core_e8_ms_shell_mul_f32(shp), mum = scar_core_e8_ms_shell_mul_f32(shm);
+            for (int k = 0; k < 8; ++k) {
+                double dp = c - (double)lut[cp][k], dm = -c - (double)lut[cm][k];
+                double dmp = c - mup * (double)lut[msp][k], dmm = -c - mum * (double)lut[msm][k];
+                ep += dp * dp; em += dm * dm; emp += dmp * dmp; emm += dmm * dmm;
+            }
+            double delta_vec = em - ep;
+            double delta_theory = 8.0 * c - 10.0;
+            SCAR_REQUIRE(cp == 241u && cm != 241u && fabs(delta_vec - delta_theory) < 1e-6 && fabs(emp - emm) < 1e-12);
+            fprintf(f, "z2_asymmetry\tc=%.1f\tE8_plus_H8_vs_MS\t1.00\t0.0000\t0.000000\t0.0000\tdelta_vec_sq=%.4f(theory=%.4f);delta_coord=%.4f;ms_diff=%.2e\n",
+                    c, delta_vec, delta_theory, delta_vec / 8.0, fabs(emp - emm));
+        }
+
+        /* (ii) Universal 1-sparse ceiling: x = (a, 0^7) => min_{mu>=0, u in Phi_8} ||x - mu*u||^2 / ||x||^2 = 1/2 (3.0103 dB) */
+        double max_1sp_sqnr = 0.0;
+        const double amps1[3] = {0.5, 1.0, 4.0};
+        for (int ai = 0; ai < 3; ++ai) {
+            float x[8] = {(float)amps1[ai], 0, 0, 0, 0, 0, 0, 0};
+            double best_dot = 0.0;
+            for (int r = 1; r <= 240; ++r) {
+                double d = (double)x[0] * (double)lut[r][0];
+                if (d > best_dot) best_dot = d;
+            }
+            double y_val = best_dot / 8.0; /* exact optimal continuous mu* */
+            double x2 = amps1[ai] * amps1[ai];
+            double min_err2 = x2 - 8.0 * y_val * y_val;
+            double sqnr = 10.0 * log10(x2 / min_err2);
+            if (sqnr > max_1sp_sqnr) max_1sp_sqnr = sqnr;
+        }
+        double ceil_db = 10.0 * log10(2.0);
+        SCAR_REQUIRE(fabs(max_1sp_sqnr - ceil_db) < 1e-9);
+        fprintf(f, "one_sparse_ceiling\t1_sparse_continuous_mu\tE8_Phi8_AnyMu\t1.25\t%.6f\t0.500000\t0.0000\ttheory_10log10_2=%.6f\n",
+                max_1sp_sqnr, ceil_db);
+
+        /* (iii) Refutation of unconditional Lloyd-Max {0.5625,0.8125,1.0625,1.4375} on low-amp spinors 0.265*(+-1)^8 */
+        const double lm_sh[4] = {0.5625, 0.8125, 1.0625, 1.4375};
+        int lm_vac = 0, can_vac = 0;
+        for (int s = 113; s <= 240; ++s) {
+            float xs[8];
+            for (int k = 0; k < 8; ++k) xs[k] = 0.265f * lut[s][k];
+            uint8_t shc = 0;
+            uint8_t cc = scar_core_conway_sloane_encode_vec8_ms(xs, &shc);
+            if (cc == 0u) ++can_vac;
+            /* Optimal Y(xs) = 0.265; compare vacuum (0) vs min LM shell 0.5625 (threshold 0.5625/2 = 0.28125 > 0.265) */
+            double best_lm = 0.0;
+            int lm_code = 0;
+            for (int j = 0; j < 4; ++j) {
+                double sc = lm_sh[j] * (8.0 * 0.265) - 4.0 * lm_sh[j] * lm_sh[j];
+                if (sc > best_lm) { best_lm = sc; lm_code = j + 1; }
+            }
+            if (lm_code == 0) ++lm_vac;
+        }
+        SCAR_REQUIRE(lm_vac == 128 && can_vac == 0);
+        fprintf(f, "lloyd_max_refutation\tspinor_0.265\tLM_vs_Canonical\t1.25\t0.0000\t0.000000\t0.0000\tlm_vac=%d/128;canon_vac=%d/128\n",
+                lm_vac, can_vac);
     }
     fclose(f);
 }
@@ -579,16 +666,73 @@ static void run_exp3_c1_ternary_smoothness(const char* out_dir) {
         fprintf(f, "%.2f\t%.6f\t%.6f\t%.6f\t%.3e\t%d\t%d\t1\n",
                 tau, z_star, L_theory, L_meas, max_fd_err, nonfin_f64, nonfin_naive_f32);
     }
-    /* Explicit cross-extreme (z, tau) corner checks for Theorem 3(3) */
+    /* Explicit cross-extreme (z, tau) corner checks for Theorem 3(3) & 3b hardened/jump/negation checks */
     {
         const float corner_vals[4] = {scar_bits_to_f32(1u), 1e-38f, 1e20f, FLT_MAX};
+        int hard_nonfin = 0;
         for (int iz = 0; iz < 4; ++iz) {
             for (int it = 0; it < 4; ++it) {
                 float p1 = scar_rational_c1_ternary_psi(corner_vals[iz], corner_vals[it]);
                 float p2 = scar_rational_c1_ternary_psi_prime(corner_vals[iz], corner_vals[it]);
+                float ph0 = scar_rational_c1_ternary_psi_prime_hardened(corner_vals[iz], corner_vals[it], 0.0f);
+                float phf = scar_rational_c1_ternary_psi_prime_hardened(corner_vals[iz], corner_vals[it], SCAR_C1_PSI_PRIME_FLOOR);
                 SCAR_REQUIRE(scar_isfinite_f32(p1) && scar_isfinite_f32(p2) && p2 >= 0.0f);
+                if (!scar_isfinite_f32(ph0) || !(ph0 >= 0.0f) || !scar_isfinite_f32(phf) || !(phf >= SCAR_C1_PSI_PRIME_FLOOR)) {
+                    ++hard_nonfin;
+                }
             }
         }
+        SCAR_REQUIRE(hard_nonfin == 0);
+
+        FILE* fh = open_tsv(out_dir, "exp3b_c1_hardened_and_jump.tsv");
+        fprintf(fh, "check\tparam\tmeasured\ttheory_or_ref\tabs_err\tpass\n");
+
+        /* (i) Exact C^5 \setminus C^6 6th-derivative jump via FP64 Taylor quotient at tau = 0.50 */
+        double tau0 = 0.50;
+        double delta = 1e-3;
+        double psi_pos = (delta * delta * delta) / (tau0 * tau0 + delta * delta * delta);
+        double psi_neg = (-delta * delta * delta) / (tau0 * tau0 + delta * delta * delta);
+        double q6_pos = 720.0 * (psi_pos - (delta * delta * delta) / (tau0 * tau0)) / pow(delta, 6.0);
+        double q6_neg = 720.0 * (psi_neg - (-delta * delta * delta) / (tau0 * tau0)) / pow(delta, 6.0);
+        double j6_th = 720.0 / pow(tau0, 4.0); /* 11520.0 */
+        SCAR_REQUIRE(fabs(q6_pos + j6_th) < 1e-3 * j6_th && fabs(q6_neg - j6_th) < 1e-3 * j6_th);
+        fprintf(fh, "c5_not_c6_jump_pos\ttau=0.50\t%.6f\t%.6f\t%.3e\t1\n", q6_pos, -j6_th, fabs(q6_pos + j6_th));
+        fprintf(fh, "c5_not_c6_jump_neg\ttau=0.50\t%.6f\t%.6f\t%.3e\t1\n", q6_neg, j6_th, fabs(q6_neg - j6_th));
+
+        /* (ii) Shipped scar_rational_c1_ternary_psi_prime_hardened (unfloored smooth hybrid + FD match + tail ratio) */
+        double h0_meas = (double)scar_rational_c1_ternary_psi_prime_hardened(0.0f, 0.35f, 0.0f);
+        double h0_th = SCAR_C1_PSI_HARD_LAMBDA_F64 / SCAR_C1_PSI_HARD_TAU1_F64; /* 0.05 / 0.70 = 1/14 */
+        double max_h_fd_err = 0.0;
+        double lam_h = SCAR_C1_PSI_HARD_LAMBDA_F64, t1_h = SCAR_C1_PSI_HARD_TAU1_F64;
+        for (int k = -1000; k <= 1000; ++k) {
+            double z = 0.005 * (double)k;
+            double hp = (double)scar_rational_c1_ternary_psi_prime_hardened((float)z, 0.35f, 0.0f);
+            SCAR_REQUIRE(hp > 0.0);
+            double hh = 1e-5;
+            double zp = z + hh, zm = z - hh;
+            double fp = lam_h * (zp / sqrt(t1_h * t1_h + zp * zp)) + (1.0 - lam_h) * ((zp * fabs(zp) * fabs(zp)) / (0.35 * 0.35 + fabs(zp) * fabs(zp) * fabs(zp)));
+            double fm = lam_h * (zm / sqrt(t1_h * t1_h + zm * zm)) + (1.0 - lam_h) * ((zm * fabs(zm) * fabs(zm)) / (0.35 * 0.35 + fabs(zm) * fabs(zm) * fabs(zm)));
+            double e = fabs(hp - (fp - fm) / (2.0 * hh));
+            if (e > max_h_fd_err) max_h_fd_err = e;
+        }
+        double plain_208 = (double)scar_rational_c1_ternary_psi_prime(2.08f, 0.35f);
+        double hard_208  = (double)scar_rational_c1_ternary_psi_prime_hardened(2.08f, 0.35f, 0.0f);
+        double plain_100 = (double)scar_rational_c1_ternary_psi_prime(100.0f, 0.35f);
+        double hard_100  = (double)scar_rational_c1_ternary_psi_prime_hardened(100.0f, 0.35f, 0.0f);
+        SCAR_REQUIRE(fabs(h0_meas - h0_th) < 1e-6 && max_h_fd_err < 1e-5 && hard_208 > plain_208 && hard_100 > 5.0 * plain_100);
+        fprintf(fh, "hardened_origin\ttau=0.35\t%.8f\t%.8f\t%.3e\t1\n", h0_meas, h0_th, fabs(h0_meas - h0_th));
+        fprintf(fh, "hardened_fd_max\ttau=0.35\t%.3e\t0.000000\t%.3e\t1\n", max_h_fd_err, max_h_fd_err);
+        fprintf(fh, "hardened_tail_z2.08\ttau=0.35\t%.6f\t%.6f\t%.3f\t1\n", hard_208, plain_208, hard_208 / plain_208);
+        fprintf(fh, "hardened_tail_z100\ttau=0.35\t%.6e\t%.6e\t%.3f\t1\n", hard_100, plain_100, hard_100 / plain_100);
+
+        /* (iii) Naive numerator-only perturbation (eps*tau^2*z + z|z|^2)/(tau^2+|z|^3) turns negative for |z| > z_0 */
+        double eps_n = 0.05, tau_n = 0.50, z_test = 35.0;
+        double num_n = tau_n * tau_n * (eps_n * tau_n * tau_n + 3.0 * z_test * z_test - 2.0 * eps_n * z_test * z_test * z_test);
+        double den_n = tau_n * tau_n + z_test * z_test * z_test;
+        double d_naive = num_n / (den_n * den_n);
+        SCAR_REQUIRE(d_naive < 0.0);
+        fprintf(fh, "naive_linear_neg_deriv\teps=0.05,z=35\t%.6e\t0.000000\t%.6e\t1\n", d_naive, fabs(d_naive));
+        fclose(fh);
     }
     fclose(f);
 }
@@ -751,6 +895,91 @@ static void run_exp4_cayley_woodbury_symplectic(const char* out_dir) {
 
         free(x0); free(xf); free(xr); free(U); free(V);
     }
+
+    /* 4b. Extreme stiffness bypass (||Omega|| = 1e16 -> SCAR_CAYLEY_SCHUR_MAX_SCALE_F64 = 1e4 -> direct 2r x 2r) */
+    {
+        const int D = 64, r = 4;
+        float x0[64], xf[64], xr[64], U[4 * 64], V[4 * 64];
+        memset(U, 0, sizeof(U));
+        memset(V, 0, sizeof(V));
+        for (int d = 0; d < D; ++d) x0[d] = (float)(2.0 * next_u01(&rng) - 1.0);
+        scar_unit_row_2e_f32(x0, x0, D, 1e-12f);
+        /* Orthogonal stiff generators ||U|| = ||V|| = 1e8 => ||Omega|| = 1e16, A = I (well-conditioned!) yet S ~ 1e32 */
+        U[0 * D + 0] = 1e8f; V[0 * D + 1] = 1e8f;
+        U[1 * D + 2] = 1e8f; V[1 * D + 3] = 1e8f;
+        scar_cayley_woodbury_schur_strang_step_f32(x0, U, V, D, r, 0.5f, 0, xf);
+        scar_cayley_woodbury_schur_strang_step_f32(xf, U, V, D, r, -0.5f, 1, xr);
+        double n0 = 0.0, nf = 0.0, re2 = 0.0;
+        for (int d = 0; d < D; ++d) {
+            n0 += (double)x0[d] * x0[d];
+            nf += (double)xf[d] * xf[d];
+            double dd = (double)xr[d] - (double)x0[d];
+            re2 += dd * dd;
+        }
+        double nd = fabs(sqrt(nf) - sqrt(n0));
+        double re = sqrt(re2);
+        SCAR_REQUIRE(nd < 1e-6 && re < 1e-6);
+        fprintf(f, "adversarial_stiff_1e16\t%d\t%d\t1\t0.50\t%.3e\t%.3e\t0.00\t0.00\t0.0\t1\n", D, r, nd, re);
+    }
+
+    /* 4c. Lie-Trotter (1-pass shipped) vs 2-call symmetric Strang S_2(dt) on non-commuting K=2 tiles (D=64, r=32) */
+    {
+        FILE* fs = open_tsv(out_dir, "exp4b_cayley_splitting.tsv");
+        fprintf(fs, "dt\tlt_err\tstrang_err\tratio_lt_over_strang\n");
+        const int D = 64, r = 32;
+        float x0[64], U[32 * 64], V[32 * 64];
+        for (int d = 0; d < D; ++d) x0[d] = (float)(2.0 * next_u01(&rng) - 1.0);
+        scar_unit_row_2e_f32(x0, x0, D, 1e-12f);
+        scar_build_harmonic_unit_frame_f32(U, r, D, 0xCA011234ULL);
+        scar_build_harmonic_unit_frame_f32(V, r, D, 0xCA025678ULL);
+        /* Build exact generator Omega = U^T V - V^T U (row-major [D, D]) in FP64 */
+        double Om[64][64];
+        for (int i = 0; i < D; ++i) {
+            for (int j = 0; j < D; ++j) {
+                double s = 0.0;
+                for (int k = 0; k < r; ++k) {
+                    s += (double)U[k * D + i] * (double)V[k * D + j] - (double)V[k * D + i] * (double)U[k * D + j];
+                }
+                Om[i][j] = s;
+            }
+        }
+        const double dts[5] = {0.05, 0.10, 0.20, 0.40, 0.80};
+        double prev_lt = 0.0, prev_st = 0.0;
+        for (int di = 0; di < 5; ++di) {
+            double dt = dts[di];
+            /* Reference exact exp(-dt * Om) x0 via 30-term Taylor series (matches R(dt) = (I - a*Om)(I + a*Om)^{-1}) */
+            double yref[64], term[64], nxt[64];
+            for (int i = 0; i < D; ++i) { yref[i] = (double)x0[i]; term[i] = (double)x0[i]; }
+            for (int m = 1; m <= 30; ++m) {
+                for (int i = 0; i < D; ++i) {
+                    double acc = 0.0;
+                    for (int j = 0; j < D; ++j) acc += Om[i][j] * term[j];
+                    nxt[i] = -acc * (dt / (double)m);
+                }
+                for (int i = 0; i < D; ++i) { term[i] = nxt[i]; yref[i] += nxt[i]; }
+            }
+            /* Shipped 1-pass Lie-Trotter: R_1(dt) R_0(dt) x0 */
+            float y_lt[64], y_st[64], tmp[64];
+            scar_cayley_woodbury_schur_strang_step_f32(x0, U, V, D, r, (float)dt, 0, y_lt);
+            /* Exact symmetric Strang S_2(dt) via 2 shipped calls: R_0(dt/2) R_1(dt/2) R_1(dt/2) R_0(dt/2) x0 */
+            scar_cayley_woodbury_schur_strang_step_f32(x0, U, V, D, r, (float)(0.5 * dt), 0, tmp);
+            scar_cayley_woodbury_schur_strang_step_f32(tmp, U, V, D, r, (float)(0.5 * dt), 1, y_st);
+            double e_lt2 = 0.0, e_st2 = 0.0;
+            for (int i = 0; i < D; ++i) {
+                double d1 = (double)y_lt[i] - yref[i];
+                double d2 = (double)y_st[i] - yref[i];
+                e_lt2 += d1 * d1; e_st2 += d2 * d2;
+            }
+            double e_lt = sqrt(e_lt2), e_st = sqrt(e_st2);
+            if (di == 1) {
+                /* Verify O(dt^2) vs O(dt^3) local scaling between dt=0.05 and dt=0.10 */
+                SCAR_REQUIRE(e_lt / prev_lt > 3.5 && e_st / prev_st > 7.0 && e_lt > 5.0 * e_st);
+            }
+            prev_lt = e_lt; prev_st = e_st;
+            fprintf(fs, "%.2f\t%.6e\t%.6e\t%.2f\n", dt, e_lt, e_st, e_lt / fmax(e_st, 1e-15));
+        }
+        fclose(fs);
+    }
     fclose(f);
 }
 
@@ -760,7 +989,7 @@ static void run_exp4_cayley_woodbury_symplectic(const char* out_dir) {
  * ============================================================================ */
 static void run_exp5_behrens_scharf_branchc(const char* out_dir) {
     FILE* f = open_tsv(out_dir, "exp5_behrens_scharf_branchc.tsv");
-    fprintf(f, "branch\tangle_deg_or_sjr\tlambda\ttarget_err\tjammer_leak\tthermal_gain_emp\tthermal_bound_theory\tbranch_selected\tpass\n");
+    fprintf(f, "branch\tangle_deg_or_sjr\tlambda\ttarget_err\tjammer_leak\tthermal_gain_emp\texact_norm_sq_theory\tthermal_bound_theory\tbranch_selected\tpass\n");
 
     const uint32_t D = 64u, rS = 4u, rJ = 4u, T_cal = 256u, T_noise = 2000u;
     float* frame = (float*)calloc((size_t)(rS + rJ) * D, sizeof(float));
@@ -859,8 +1088,8 @@ static void run_exp5_behrens_scharf_branchc(const char* out_dir) {
             SCAR_REQUIRE(op_norm_sq <= bound_sq + 1e-9);
             SCAR_REQUIRE(fabs(worst_gain_emp - op_norm_sq) <= 1e-3 * op_norm_sq + 1e-4);
 
-            fprintf(f, "BranchB_BS\t%.1fdeg\t%.4f\t%.3e\t%.6f\t%.6f\t%.6f\t%d\t1\n",
-                    deg, (double)lam, target_err, jammer_leak, worst_gain_emp, bound_sq, proj.selected_branch);
+            fprintf(f, "BranchB_BS\t%.1fdeg\t%.4f\t%.3e\t%.6f\t%.6f\t%.6f\t%.6f\t%d\t1\n",
+                    deg, (double)lam, target_err, jammer_leak, worst_gain_emp, op_norm_sq, bound_sq, proj.selected_branch);
 
             free(w_vec); free(US_out); free(UJ_out);
             scar_oblique_projector_free(&proj);
@@ -908,7 +1137,7 @@ static void run_exp5_behrens_scharf_branchc(const char* out_dir) {
         }
         double target_err = sqrt(t_err2 / (double)rS);
 
-        double max_emp_gain = 0.0, max_mode_bound_sq = 0.0, mode1_bound_sq = 0.0;
+        double max_emp_gain = 0.0, max_exact_sq = 0.0, max_mode_bound_sq = 0.0, mode1_bound_sq = 0.0;
         double min_sin = sin(mix_deg[0] * (3.14159265358979323846 / 180.0));
         double amgm_bound = 1.0 + (1.0 - min_sin) / (2.0 * sqrt(lam));
         double amgm_bound_sq = amgm_bound * amgm_bound;
@@ -919,6 +1148,7 @@ static void run_exp5_behrens_scharf_branchc(const char* out_dir) {
             double d2 = lam / (st * st + lam);
             double tr = 1.0 + b * b + d2 * d2;
             double op_sq = 0.5 * (tr + sqrt(fmax(0.0, tr * tr - 4.0 * d2 * d2)));
+            if (op_sq > max_exact_sq) max_exact_sq = op_sq;
             double v0 = b, v1 = op_sq - 1.0;
             double vn = sqrt(v0 * v0 + v1 * v1);
             if (vn < 1e-12) { v0 = 1.0; v1 = 0.0; } else { v0 /= vn; v1 /= vn; }
@@ -936,13 +1166,14 @@ static void run_exp5_behrens_scharf_branchc(const char* out_dir) {
             if (fm * fm > max_mode_bound_sq) max_mode_bound_sq = fm * fm;
             free(w_vec);
         }
-        /* Mode 2 (6 deg) genuinely exceeds mode 1's convex bound, while respecting mode-wise max and AM-GM! */
+        /* Mode 2 (6 deg) genuinely exceeds mode 1's convex bound, while respecting exact spectral equality, mode-wise max and AM-GM! */
         SCAR_REQUIRE(target_err < 1e-4);
+        SCAR_REQUIRE(fabs(max_emp_gain - max_exact_sq) < 1e-3 * max_exact_sq);
         SCAR_REQUIRE(max_emp_gain > mode1_bound_sq);
         SCAR_REQUIRE(max_emp_gain <= max_mode_bound_sq + 1e-2);
         SCAR_REQUIRE(max_emp_gain <= amgm_bound_sq + 1e-2);
-        fprintf(f, "BranchB_Mixed\t1,6,15,30deg\t%.4f\t%.3e\t0.000000\t%.6f\t%.6f\t%d\t1\n",
-                lam, target_err, max_emp_gain, max_mode_bound_sq, proj.selected_branch);
+        fprintf(f, "BranchB_Mixed\t1,6,15,30deg\t%.4f\t%.3e\t0.000000\t%.6f\t%.6f\t%.6f\t%d\t1\n",
+                lam, target_err, max_emp_gain, max_exact_sq, max_mode_bound_sq, proj.selected_branch);
         free(US_out); free(C_cal); free(UJ_mix);
         scar_oblique_projector_free(&proj);
     }
@@ -1002,11 +1233,35 @@ static void run_exp5_behrens_scharf_branchc(const char* out_dir) {
         double therm_ratio = n_out / n_in; /* Orthogonal projector reduces ambient noise to (D - rJ)/D = 60/64 <= 1.00 */
         SCAR_REQUIRE(target_err < 1e-5 && jam_leak < 2e-2 && therm_ratio <= 1.0001 && proj.max_thermal_gain == 1.0f);
 
-        fprintf(f, "BranchC_Blind\tSJR=%.2g\t0.0001\t%.3e\t%.6f\t%.6f\t1.000000\t%d\t1\n",
+        fprintf(f, "BranchC_Blind\tSJR=%.2g\t0.0001\t%.3e\t%.6f\t%.6f\t1.000000\t1.000000\t%d\t1\n",
                 sjrs[si], target_err, jam_leak, therm_ratio, proj.selected_branch);
 
         free(n_buf); free(Q_out); free(US_out); free(C_cal);
         scar_oblique_projector_free(&proj);
+    }
+
+    /* 5c. Verify closed-form ambient 2D CS-plane MMSE ridge lambda_m* = cos^2(theta)/(1+JNR)
+     * vs target-projected MSE ridge lambda_{m,tgt}* = 1/JNR across (theta, JNR) grid */
+    {
+        const double th_deg[3] = {5.0, 15.0, 45.0};
+        const double jnrs[3]   = {1.0, 10.0, 100.0};
+        for (int ti = 0; ti < 3; ++ti) {
+            double rad = th_deg[ti] * (3.14159265358979323846 / 180.0);
+            double c2 = cos(rad) * cos(rad), s2 = sin(rad) * sin(rad);
+            for (int ji = 0; ji < 3; ++ji) {
+                double jnr = jnrs[ji];
+                double lam_amb = c2 / (1.0 + jnr);
+                double lam_tgt = 1.0 / jnr;
+                double j_amb_opt = 1.0 + (c2 * s2 + (1.0 + jnr) * lam_amb * lam_amb) / ((s2 + lam_amb) * (s2 + lam_amb));
+                double j_tgt_opt = 1.0 + c2 * (s2 + jnr * lam_tgt * lam_tgt) / ((s2 + lam_tgt) * (s2 + lam_tgt));
+                for (int k = 0; k <= 200; ++k) {
+                    double ltest = ldexp(1.0, -12) * pow(2.0, 16.0 * (double)k / 200.0);
+                    double j_a = 1.0 + (c2 * s2 + (1.0 + jnr) * ltest * ltest) / ((s2 + ltest) * (s2 + ltest));
+                    double j_t = 1.0 + c2 * (s2 + jnr * ltest * ltest) / ((s2 + ltest) * (s2 + ltest));
+                    SCAR_REQUIRE(j_amb_opt <= j_a + 1e-12 && j_tgt_opt <= j_t + 1e-12);
+                }
+            }
+        }
     }
 
     free(noise_orig); free(Q); free(US); free(frame);
@@ -1029,14 +1284,24 @@ static void run_exp6_tsallis15_fenchel_young(const char* out_dir) {
         float* p = (float*)calloc(V, sizeof(float));
         uint32_t sup = 0;
         double loss = scar_tsallis15_fenchel_young_loss_f64(z, V, 0u, p, &sup);
+        float* p_f32 = (float*)calloc(V, sizeof(float));
+        float lam_f32 = 0.0f;
+        int sup_f32 = scar_tsallis15_probs_f32(z, p_f32, &lam_f32, (int)V);
         double theory = (4.0 / 3.0) * (1.0 - 1.0 / sqrt((double)V));
-        double sum_p = 0.0;
-        for (uint32_t i = 0; i < V; ++i) sum_p += (double)p[i];
+        double sum_p = 0.0, sum_p_f32 = 0.0, max_p_diff = 0.0;
+        for (uint32_t i = 0; i < V; ++i) {
+            sum_p += (double)p[i];
+            sum_p_f32 += (double)p_f32[i];
+            double dp = fabs((double)p_f32[i] - (double)p[i]);
+            if (dp > max_p_diff) max_p_diff = dp;
+        }
         double err = fabs(loss - theory);
         SCAR_REQUIRE(err < 1e-12 && fabs(sum_p - 1.0) < 1e-5 && sup == V);
+        SCAR_REQUIRE(sup_f32 == (int)V && fabs(sum_p_f32 - 1.0) < 1e-5 &&
+                     max_p_diff < 1e-5 && fabs((double)lam_f32 - (-2.0 / sqrt((double)V))) < 1e-5);
         fprintf(f, "uniform_zero\t%u\t%.12f\t%.12f\t%.3e\t%.8f\t%u\t0.000e+00\t1\n",
                 V, loss, theory, err, sum_p, sup);
-        free(z); free(p);
+        free(z); free(p); free(p_f32);
     }
 
     /* 6b. Exact one-hot margin identity: z_y - max_{j != y} z_j = 2.0 -> L_FY = 0.0 exact */
@@ -1082,6 +1347,21 @@ static void run_exp6_tsallis15_fenchel_young(const char* out_dir) {
         }
         double sum_p = 0.0;
         for (uint32_t i = 0; i < V; ++i) sum_p += (double)p[i];
+        /* Direct verification of shipped scar_tsallis15_probs_f32 (shift invariance + parity with f64 loss path) */
+        float pf0[256], pfsh[256], lam0 = 0.0f, lamsh = 0.0f;
+        int sf0 = scar_tsallis15_probs_f32(z, pf0, &lam0, (int)V);
+        int sfsh = scar_tsallis15_probs_f32(z_sh, pfsh, &lamsh, (int)V);
+        double sum_pf0 = 0.0, max_pf_vs_f64 = 0.0, max_pf_shift = 0.0;
+        for (uint32_t i = 0; i < V; ++i) {
+            sum_pf0 += (double)pf0[i];
+            double d1 = fabs((double)pf0[i] - (double)p[i]);
+            double d2 = fabs((double)pf0[i] - (double)pfsh[i]);
+            if (d1 > max_pf_vs_f64) max_pf_vs_f64 = d1;
+            if (d2 > max_pf_shift) max_pf_shift = d2;
+        }
+        SCAR_REQUIRE(sf0 == (int)sup && sfsh == (int)sup && fabs(sum_pf0 - 1.0) < 1e-5 &&
+                     max_pf_vs_f64 < 1e-5 && max_pf_shift < 1e-5 &&
+                     fabs(((double)lamsh - 65536.0) - (double)lam0) < 1e-2);
         SCAR_REQUIRE(l0 >= 0.0 && fabs(l0 - lsh) < 1e-5 && max_grad_err < 1e-4 && sup < V);
         fprintf(f, "sparse_grad_and_shift\t%u\t%.12f\t%.12f\t%.3e\t%.8f\t%u\t%.3e\t1\n",
                 V, l0, lsh, fabs(l0 - lsh), sum_p, sup, max_grad_err);
@@ -1089,16 +1369,19 @@ static void run_exp6_tsallis15_fenchel_young(const char* out_dir) {
         /* Extreme tied +FLT_MAX across all 256 logits (triggers exact tie fallback without NaN/Inf!) */
         for (uint32_t i = 0; i < V; ++i) z[i] = FLT_MAX;
         double l_ext = scar_tsallis15_fenchel_young_loss_f64(z, V, 0u, p, &sup);
-        double sp_ext = 0.0;
-        for (uint32_t i = 0; i < V; ++i) sp_ext += (double)p[i];
+        float lam_ext = 0.0f;
+        int sf_ext = scar_tsallis15_probs_f32(z, pf0, &lam_ext, (int)V);
+        double sp_ext = 0.0, spf_ext = 0.0;
+        for (uint32_t i = 0; i < V; ++i) { sp_ext += (double)p[i]; spf_ext += (double)pf0[i]; }
         SCAR_REQUIRE(fabs(l_ext - 1.25) < 1e-12 && fabs(sp_ext - 1.0) < 1e-6 && sup == V);
+        SCAR_REQUIRE(sf_ext == (int)V && fabs(spf_ext - 1.0) < 1e-5 && isfinite(lam_ext));
         fprintf(f, "tied_FLT_MAX_all256\t%u\t%.12f\t1.250000000000\t%.3e\t%.8f\t%u\t0.000e+00\t1\n",
                 V, l_ext, fabs(l_ext - 1.25), sp_ext, sup);
     }
 
-    /* 6d. Bisection convergence curve across iterations k = 4, 8, 12, 16, 20, 28, 36, 52 */
+    /* 6d. Bisection vs Active-Set Quadratic Newton convergence curve + Bregman slack & Top-1 calibration check */
     FILE* fb = open_tsv(out_dir, "exp6b_tsallis15_bisection.tsv");
-    fprintf(fb, "iters_k\ttau_err_measured\ttau_bound_theory\tsum_p_raw_err\tloss_norm_err\n");
+    fprintf(fb, "iters_k\ttau_err_measured\ttau_bound_theory\tsum_p_raw_err\tloss_norm_err\tnewton_tau_err\n");
     {
         uint64_t rng = 0x61616161ULL;
         const uint32_t V = 256u;
@@ -1125,6 +1408,45 @@ static void run_exp6_tsallis15_fenchel_young(const char* out_dir) {
         }
         double loss_ref = scar_tsallis15_fy_from_tau_f64(tau_star, u2r, u3r, z[0] - zmax);
 
+        /* Reference safeguarded active-set quadratic Newton solver: tau = mean_S - sqrt(4/k - Var_S) */
+        double newt_err[64];
+        {
+            double l_n = -2.0, h_n = -2.0 / sqrt((double)V);
+            double t_n = 0.5 * (l_n + h_n);
+            for (int it = 0; it < 64; ++it) {
+                double sum_z = 0.0, sum_z2 = 0.0, f_val = 0.0;
+                uint32_t cnt = 0u;
+                for (uint32_t i = 0; i < V; ++i) {
+                    double zp = z[i] - zmax;
+                    if (zp > t_n) {
+                        double d = 0.5 * (zp - t_n);
+                        f_val += d * d;
+                        sum_z += zp;
+                        sum_z2 += zp * zp;
+                        ++cnt;
+                    }
+                }
+                if (f_val > 1.0) l_n = t_n; else h_n = t_n;
+                double t_cand = 0.5 * (l_n + h_n);
+                if (cnt > 0u) {
+                    double mean_s = sum_z / (double)cnt;
+                    double var_s = fmax(0.0, sum_z2 / (double)cnt - mean_s * mean_s);
+                    double rad = 4.0 / (double)cnt - var_s;
+                    double tq = t_cand;
+                    if (rad >= 0.0) {
+                        tq = mean_s - sqrt(rad);
+                    } else {
+                        double f_prime = -0.5 * (sum_z - (double)cnt * t_n);
+                        if (f_prime < -1e-15) tq = t_n - (f_val - 1.0) / f_prime;
+                    }
+                    if (tq >= l_n && tq <= h_n) t_cand = tq;
+                }
+                t_n = t_cand;
+                newt_err[it] = fabs(t_n - tau_star);
+            }
+            SCAR_REQUIRE(newt_err[5] <= 1e-14);
+        }
+
         const int ks[8] = {4, 8, 12, 16, 20, 28, 36, 52};
         for (int ki = 0; ki < 8; ++ki) {
             int K = ks[ki];
@@ -1147,8 +1469,51 @@ static void run_exp6_tsallis15_fenchel_young(const char* out_dir) {
             double bound = (1.0 - 1.0 / sqrt((double)V)) * ldexp(1.0, 1 - K);
             double terr = fabs(tau_k - tau_star);
             SCAR_REQUIRE(terr <= bound + 1e-15);
-            fprintf(fb, "%d\t%.3e\t%.3e\t%.3e\t%.3e\n", K, terr, bound, fabs(u2 - 1.0), fabs(loss_k - loss_ref));
+            fprintf(fb, "%d\t%.3e\t%.3e\t%.3e\t%.3e\t%.3e\n", K, terr, bound, fabs(u2 - 1.0), fabs(loss_k - loss_ref), newt_err[K - 1]);
         }
+    }
+
+    /* 6e. Exact Bregman-Tsallis-1.5 identity with KKT dual slack + Sharp Top-1 misclassification bound */
+    {
+        /* Off-support boundary slack test: V=2, z=(0, -10), y=1 => p=(1,0), tau*=-2, D_Omega=2, slack=8, L_FY=10 */
+        float z_off[2] = {0.0f, -10.0f};
+        float p_off[2] = {0.0f, 0.0f};
+        uint32_t sup_off = 0u;
+        double l_off = scar_tsallis15_fenchel_young_loss_f64(z_off, 2u, 1u, p_off, &sup_off);
+        double d_breg_off = (4.0 / 3.0) + (2.0 / 3.0) * (pow((double)p_off[0], 1.5) + pow((double)p_off[1], 1.5)) - 2.0 * sqrt((double)p_off[1]);
+        double slack_off = fmax(0.0, -2.0 - (-10.0)); /* [tau* - z'_y]_+ = 8.0 */
+        SCAR_REQUIRE(fabs(l_off - (d_breg_off + slack_off)) < 1e-12 && fabs(d_breg_off - 2.0) < 1e-12 && fabs(slack_off - 8.0) < 1e-12);
+        fprintf(f, "bregman_off_support_slack\t2\t%.12f\t%.12f\t%.3e\t1.00000000\t%u\t0.000e+00\t1\n",
+                l_off, d_breg_off + slack_off, fabs(l_off - (d_breg_off + slack_off)), sup_off);
+
+        /* Multiplicity bracket & Sharp Top-1 bound L_FY(z, y) >= (4/3)*(1 - 1/sqrt(2)) across 10,000 misclassified samples */
+        const double cal_const = (4.0 / 3.0) * (1.0 - 1.0 / sqrt(2.0)); /* 0.3905242917512699 */
+        uint64_t rng = 0x62626262ULL;
+        double min_mis_loss = 1e300;
+        for (int trial = 0; trial < 10000; ++trial) {
+            uint32_t V = (trial < 3000) ? 2u : ((trial < 7000) ? 16u : 256u);
+            float zt[256];
+            double zmax = -1e300;
+            uint32_t best_j = 0u;
+            for (uint32_t i = 0; i < V; ++i) {
+                zt[i] = (float)(3.0 * (2.0 * next_u01(&rng) - 1.0));
+                if ((double)zt[i] > zmax) { zmax = (double)zt[i]; best_j = i; }
+            }
+            /* Force a misclassification target y != best_j (so max_{j!=y} z_j >= z_y) */
+            uint32_t y = (best_j + 1u) % V;
+            if (trial == 0) {
+                /* Exact tightness witness: binary tie z=(0, 0, -2, ..., -2) */
+                V = 256u;
+                for (uint32_t i = 0; i < V; ++i) zt[i] = -2.0f;
+                zt[0] = 0.0f; zt[1] = 0.0f; y = 1u;
+            }
+            double lt = scar_tsallis15_fenchel_young_loss_f64(zt, V, y, NULL, NULL);
+            if (lt < min_mis_loss) min_mis_loss = lt;
+            SCAR_REQUIRE(lt + 1e-12 >= cal_const);
+        }
+        SCAR_REQUIRE(fabs(min_mis_loss - cal_const) < 1e-12);
+        fprintf(f, "top1_sharp_cal_bound\t256\t%.12f\t%.12f\t%.3e\t1.00000000\t2\t0.000e+00\t1\n",
+                min_mis_loss, cal_const, fabs(min_mis_loss - cal_const));
     }
     fclose(fb);
     fclose(f);
@@ -1281,6 +1646,80 @@ static void run_exp7_gf2_crc32_and_spans(const char* out_dir) {
                 N, med_ok, t_adv);
         free(sp);
     }
+
+    /* 7c. Algebraic F_2 CRC32 malleability corollary:
+     * L = 4 bytes (32 bits) => H is bijective (rank = 32, ker = {0});
+     * L = 5 bytes (40 bits) => dim ker(H) = 8 => 255 nonzero colliding masks with 0-bit CRC diff! */
+    {
+        uint32_t cols[32];
+        uint8_t z4[4] = {0, 0, 0, 0};
+        for (int b = 0; b < 32; ++b) {
+            uint8_t e[4] = {0, 0, 0, 0};
+            e[b >> 3] = (uint8_t)(1u << (b & 7));
+            cols[b] = scar_crc32_delta_region(z4, e, 4u, 0u);
+        }
+        /* Invert 32x32 GF(2) matrix A (rows = output bits, cols = input bits of the 4 compensating bytes) */
+        uint32_t mat[32], inv[32];
+        for (int r = 0; r < 32; ++r) {
+            uint32_t row = 0u;
+            for (int c = 0; c < 32; ++c) {
+                if ((cols[c] >> r) & 1u) row |= (1u << c);
+            }
+            mat[r] = row;
+            inv[r] = (1u << r);
+        }
+        int rank = 0;
+        for (int col = 0; col < 32; ++col) {
+            int piv = -1;
+            for (int r = col; r < 32; ++r) {
+                if ((mat[r] >> col) & 1u) { piv = r; break; }
+            }
+            SCAR_REQUIRE(piv >= 0); /* Proves L=4 bytes has rank 32 -> ker(H) = {0} */
+            if (piv != col) {
+                uint32_t tm = mat[col]; mat[col] = mat[piv]; mat[piv] = tm;
+                uint32_t ti = inv[col]; inv[col] = inv[piv]; inv[piv] = ti;
+            }
+            for (int r = 0; r < 32; ++r) {
+                if (r != col && ((mat[r] >> col) & 1u)) {
+                    mat[r] ^= mat[col];
+                    inv[r] ^= inv[col];
+                }
+            }
+            ++rank;
+        }
+        SCAR_REQUIRE(rank == 32);
+
+        /* Construct all 255 nonzero colliding 5-byte masks on a 64-byte payload */
+        uint8_t payload[64];
+        for (int i = 0; i < 64; ++i) payload[i] = (uint8_t)((i * 37 + 11) & 0xFF);
+        uint32_t base_crc = scar_crc32_compute(payload, 64u, 0xFFFFFFFFu);
+        int forged_ok = 0;
+        for (int b0 = 1; b0 <= 255; ++b0) {
+            uint8_t d5[5] = {(uint8_t)b0, 0, 0, 0, 0};
+            uint8_t z5[5] = {0, 0, 0, 0, 0};
+            uint32_t rhs = scar_crc32_delta_region(z5, d5, 5u, 0u);
+            /* Solve A * x = rhs in GF(2) -> x = inv * rhs */
+            uint32_t sol = 0u;
+            for (int r = 0; r < 32; ++r) {
+                uint32_t bits = inv[r] & rhs;
+                /* Parity of bits */
+                bits ^= bits >> 16; bits ^= bits >> 8; bits ^= bits >> 4;
+                bits ^= bits >> 2; bits ^= bits >> 1;
+                if (bits & 1u) sol |= (1u << r);
+            }
+            d5[1] = (uint8_t)(sol & 0xFFu);
+            d5[2] = (uint8_t)((sol >> 8) & 0xFFu);
+            d5[3] = (uint8_t)((sol >> 16) & 0xFFu);
+            d5[4] = (uint8_t)((sol >> 24) & 0xFFu);
+            uint8_t forged[64];
+            memcpy(forged, payload, 64u);
+            for (int k = 0; k < 5; ++k) forged[16 + k] ^= d5[k];
+            uint32_t forged_crc = scar_crc32_compute(forged, 64u, 0xFFFFFFFFu);
+            if (forged_crc == base_crc && memcmp(forged, payload, 64u) != 0) ++forged_ok;
+        }
+        SCAR_REQUIRE(forged_ok == 255);
+        fprintf(f, "crc32_f2_malleability\t5\t0\t0.000\t0.000\trank4B=%d;forged5B=%d/255\t1\n", rank, forged_ok);
+    }
     fclose(f);
 }
 
@@ -1411,35 +1850,120 @@ static void run_exp8_zero_gaussian_frames(const char* out_dir) {
         free(u_qmc); free(u_mc);
     }
 
-    /* 8d. 2D discrepancy audit calling live scar_noble8_kronecker_dither vs proposed sqrt(7)-2 fix */
+    /* 8d. Legacy v1 FP64 Noble-8 vs Shipped 128-bit Split-Modular Noble-8 audit:
+     *     (i) 2D (0,3) collapse (224/256 empty) vs 0/256 across ALL 28/28 column pairs;
+     *     (ii) 640/640 XOR collisions vs 0/640;
+     *     (iii) 8/8 (17, -131*8) lattice collisions vs 0/8;
+     *     (iv) large-n (2^55, 2^63) FP64 precision collapse vs 128-bit exactness. */
     {
-        const int N = 4096;
-        int grid_curr[16][16], grid_fix[16][16];
-        memset(grid_curr, 0, sizeof(grid_curr));
-        memset(grid_fix, 0, sizeof(grid_fix));
-        const double a3_fix = sqrt(7.0) - 2.0; /* Q-independent replacement for alpha_3 */
-        for (int n = 0; n < N; ++n) {
-            /* Call live C11 scar_noble8_kronecker_dither on columns 0 and 3 (step = n -> s32 = n + 1) */
-            double x0 = (double)scar_noble8_kronecker_dither((uint64_t)n, 0, 0) + 0.5;
-            double y_curr = (double)scar_noble8_kronecker_dither((uint64_t)n, 0, 3) + 0.5;
-            double v_fix = (double)(n + 1) * a3_fix;
-            double y_fix = v_fix - floor(v_fix);
-            int ix = (int)(x0 * 16.0); if (ix < 0) ix = 0; if (ix > 15) ix = 15;
-            int iy1 = (int)(y_curr * 16.0); if (iy1 < 0) iy1 = 0; if (iy1 > 15) iy1 = 15;
-            int iy2 = (int)(y_fix  * 16.0); if (iy2 < 0) iy2 = 0; if (iy2 > 15) iy2 = 15;
-            grid_curr[ix][iy1]++;
-            grid_fix[ix][iy2]++;
-        }
-        int empty_curr = 0, empty_fix = 0;
-        for (int i = 0; i < 16; ++i) {
-            for (int j = 0; j < 16; ++j) {
-                if (grid_curr[i][j] == 0) ++empty_curr;
-                if (grid_fix[i][j]  == 0) ++empty_fix;
+        const double v1_alphas[8] = {
+            0.6180339887498948482, 0.4142135623730950488,
+            0.7320508075688772935, 0.2360679774997896964, /* legacy sqrt(5)-2 = 2*alpha_0 - 1 */
+            0.3166247903553998491, 0.6055512754639892931,
+            0.1231056256176605498, 0.3588989435406735522
+        };
+        const int N_4K = 4096, N_16K = 16384;
+        int grid_legacy[16][16], grid_live_03[16][16];
+        memset(grid_legacy, 0, sizeof(grid_legacy));
+        memset(grid_live_03, 0, sizeof(grid_live_03));
+
+        FILE* fp = open_tsv(out_dir, "exp8b_noble8_2d_points.tsv");
+        fprintf(fp, "n\tx0_legacy\ty3_legacy\tx0_live128\ty3_live128\n");
+
+        double* live_cols = (double*)malloc((size_t)8 * (size_t)N_16K * sizeof(double));
+        SCAR_REQUIRE(live_cols);
+        for (int c = 0; c < 8; ++c) {
+            for (int n = 0; n < N_16K; ++n) {
+                live_cols[(size_t)c * (size_t)N_16K + (size_t)n] = (double)scar_noble8_kronecker_dither((uint64_t)n, 0, c) + 0.5;
             }
         }
-        SCAR_REQUIRE(empty_curr > 200 && empty_fix == 0);
-        fprintf(f, "noble8_2d_audit\t16x16_N=4096\t%d.0\t%d.0\t0.0\tempty_bins_a0_a3=%d/256;with_sqrt7=%d/256\t1\n",
-                empty_curr, empty_fix, empty_curr, empty_fix);
+        for (int n = 0; n < N_4K; ++n) {
+            double s32 = (double)(n + 1);
+            double x0_leg = s32 * v1_alphas[0] - floor(s32 * v1_alphas[0]);
+            double y3_leg = s32 * v1_alphas[3] - floor(s32 * v1_alphas[3]);
+            double x0_cur = live_cols[(size_t)0 * (size_t)N_16K + (size_t)n];
+            double y3_cur = live_cols[(size_t)3 * (size_t)N_16K + (size_t)n];
+            fprintf(fp, "%d\t%.8f\t%.8f\t%.8f\t%.8f\n", n, x0_leg, y3_leg, x0_cur, y3_cur);
+            int ix1 = (int)(x0_leg * 16.0); if (ix1 < 0) ix1 = 0; if (ix1 > 15) ix1 = 15;
+            int iy1 = (int)(y3_leg * 16.0); if (iy1 < 0) iy1 = 0; if (iy1 > 15) iy1 = 15;
+            int ix2 = (int)(x0_cur * 16.0); if (ix2 < 0) ix2 = 0; if (ix2 > 15) ix2 = 15;
+            int iy2 = (int)(y3_cur * 16.0); if (iy2 < 0) iy2 = 0; if (iy2 > 15) iy2 = 15;
+            grid_legacy[ix1][iy1]++;
+            grid_live_03[ix2][iy2]++;
+        }
+        fclose(fp);
+
+        int empty_legacy = 0, empty_live_03 = 0, max_empty_all28 = 0;
+        for (int i = 0; i < 16; ++i) {
+            for (int j = 0; j < 16; ++j) {
+                if (grid_legacy[i][j] == 0) ++empty_legacy;
+                if (grid_live_03[i][j] == 0) ++empty_live_03;
+            }
+        }
+        /* Check ALL 28/28 column pairs at N = 16,384 (proving full 8D Q-linear independence) */
+        for (int a = 0; a < 8; ++a) {
+            for (int b = a + 1; b < 8; ++b) {
+                int g28[16][16];
+                memset(g28, 0, sizeof(g28));
+                for (int n = 0; n < N_16K; ++n) {
+                    int ia = (int)(live_cols[(size_t)a * (size_t)N_16K + (size_t)n] * 16.0);
+                    int ib = (int)(live_cols[(size_t)b * (size_t)N_16K + (size_t)n] * 16.0);
+                    if (ia < 0) ia = 0; if (ia > 15) ia = 15;
+                    if (ib < 0) ib = 0; if (ib > 15) ib = 15;
+                    g28[ia][ib]++;
+                }
+                int em = 0;
+                for (int i = 0; i < 16; ++i)
+                    for (int j = 0; j < 16; ++j)
+                        if (g28[i][j] == 0) ++em;
+                if (em > max_empty_all28) max_empty_all28 = em;
+            }
+        }
+        free(live_cols);
+
+        /* XOR fold collision check (640 probes: step = k vs (k << 32) | 0 across 8 cols x 80 steps) */
+        int xor_leg = 0, xor_live = 0;
+        for (uint64_t k = 1ULL; k <= 80ULL; ++k) {
+            uint64_t st1 = k, st2 = (k << 32);
+            for (int c = 0; c < 8; ++c) {
+                uint64_t s1 = ((st1 ^ (st1 >> 32)) & 0xFFFFFFFFULL) + 1ULL;
+                uint64_t s2 = ((st2 ^ (st2 >> 32)) & 0xFFFFFFFFULL) + 1ULL;
+                if (s1 == s2) ++xor_leg;
+                float d1 = scar_noble8_kronecker_dither(st1, 0, c);
+                float d2 = scar_noble8_kronecker_dither(st2, 0, c);
+                if (d1 == d2) ++xor_live;
+            }
+        }
+
+        /* Lattice (17, -131*8) collision check across 8 lanes */
+        int lat_leg = 0, lat_live = 0;
+        for (int c = 0; c < 8; ++c) {
+            int64_t n_a = 17LL * 131LL + (int64_t)(c >> 3) * 17LL;
+            int64_t n_b = 0LL * 131LL + (int64_t)((c + 131 * 8) >> 3) * 17LL;
+            if (n_a == n_b) ++lat_leg;
+            if (scar_noble8_kronecker_dither(42ULL, 17, c) == scar_noble8_kronecker_dither(42ULL, 0, c + 131 * 8)) ++lat_live;
+        }
+
+        /* Large-n (2^55) FP64 precision cliff vs live 128-bit Split-Modular non-degeneracy */
+        int uniq_leg_55 = 0, uniq_live_55 = 0;
+        double leg_prev = -99.0;
+        float live_prev = -99.0f;
+        for (uint64_t j = 0; j < 16; ++j) {
+            uint64_t n_big = (1ULL << 55) + j;
+            double v_leg = (double)n_big * v1_alphas[0];
+            double f_leg = v_leg - floor(v_leg); /* collapses to constant 0.0 because double spacing > 1 */
+            if (j == 0 || f_leg != leg_prev) ++uniq_leg_55;
+            leg_prev = f_leg;
+            float f_live = scar_noble8_kronecker_dither(n_big, 0, 0);
+            if (j == 0 || f_live != live_prev) ++uniq_live_55;
+            live_prev = f_live;
+        }
+
+        SCAR_REQUIRE(empty_legacy == 224 && empty_live_03 == 0 && max_empty_all28 == 0);
+        SCAR_REQUIRE(xor_leg == 640 && xor_live == 0 && lat_leg == 8 && lat_live == 0);
+        SCAR_REQUIRE(uniq_leg_55 == 1 && uniq_live_55 == 16);
+        fprintf(f, "noble8_2d_audit\t16x16_N=4096\t%d.0\t%d.0\t0.0\tlegacy_a0_a3=%d/256;live128_max28=%d/256;xor=%d/640->%d/640;lat=%d/8->%d/8;n2p55_uniq=%d->%d\t1\n",
+                empty_legacy, max_empty_all28, empty_legacy, max_empty_all28, xor_leg, xor_live, lat_leg, lat_live, uniq_leg_55, uniq_live_55);
     }
     fclose(f);
 }

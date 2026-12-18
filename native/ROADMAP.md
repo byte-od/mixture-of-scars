@@ -262,7 +262,7 @@
 
 > **Documentos Canônicos Auditados (`3/3 CLEAN_ZERO_BUGS` — Pair Reviewer, Desafiante Especialista & Sovereign Auditor):**
 > - Plano Técnico v3 completo: [docs/POC_QWEN3_32B_GOSSET_E8_PLAN.md](../docs/POC_QWEN3_32B_GOSSET_E8_PLAN.md)
-> - Painel Consolidado & Roadmap Interativo (`70` itens): [docs/scar_consolidado_e_roadmap.html](../docs/scar_consolidado_e_roadmap.html)
+> - Painel Consolidado & Roadmap Interativo (`71` itens): [docs/scar_consolidado_e_roadmap.html](../docs/scar_consolidado_e_roadmap.html)
 
 - **5 Frentes H1 Planejadas sob Precedência DRY-First (`AGENTS.md §§1–6`, Leis 1–10):**
   1. **PoC Pública `Qwen3-32B` em `Gosset E8-MultiShell` + Cicatriz `INT4 Block-64` no MacBook Pro M2 Pro 16 GB (`rm_h1_poc_qwen3_e8`):**
@@ -308,15 +308,20 @@
 
 ---
 
-## 24. Onda 5 ("Mapa de Ouro Titan" — Em Execução) & Onda 6 (Segurança/Codec Fail-Closed): Consolidação da Exploração Matemática (`13` Especialistas, `25/25` Micro-Experimentos C11)
+## 24. Onda 5 ("Mapa de Ouro Titan" — **CONCLUÍDA**, `c5e4c99`/`d516e12`) & Onda 6 (Segurança/Codec Fail-Closed) + 4 Fronteiras Teóricas (`A–D`): Consolidação da Exploração Matemática (`13` Especialistas, `25/25` Micro-Experimentos C11)
 
-- **Onda 5 — Endurecimento Matemático & Ganho de Qualidade do Titan (`Paper 0 v2` + `Paper 2a`, revisão em pares pré- e tri-papel pós-implementação):**
-  1. **Imunidade Hardware DAZ em `scar_core_pow2_scales_from_amax_2e` & `scar_equilibrate_amax_2e_f16`:** extração inteira pura com `scar_core_clz32` portável (`C11`/`CUDA`/`Metal`), eliminando erro de `4.194.304×` sob DAZ em `2^-127`.
-  2. **`Noble-8 QMC` 128-bit Split-Modular (`scar_noble8_kronecker_dither`):** elimina `640/640` colisões XOR, colisões `(17, -131*8)` e precipício `double` em `n >= 2^50` (`0.000e+00` erro de toro até `2^63`).
+- **Onda 5 — Endurecimento Matemático & Ganho de Qualidade do Titan (`Paper 0 v2` + `Paper 2a`, `5/5` + `3/3 CLEAN_ZERO_BUGS`, `sm_80`/`sm_89`/`sm_120` + Metal + C99):**
+  1. **Imunidade Hardware DAZ em `scar_core_pow2_scales_from_amax_2e` & `scar_equilibrate_amax_2e_f16`:** extração inteira pura com `scar_core_clz32` portável (`C11`/`CUDA`/`Metal`), eliminando erro de `4.194.304×` sob DAZ em `2^-127` na extração de escala/mantissa.
+  2. **`Noble-8 QMC` 128-bit Split-Modular (`scar_noble8_kronecker_dither`):** elimina `640/640` colisões XOR, colisões `(17, -131*8)` e precipício `double` em `n >= 2^50` (erro circular $< 2^{-61}$ até `2^64 - 2`, `0/256` bins vazios nos `28/28` pares 2D).
   3. **Gauge Contrativo `Chunkwise WY` + Replay Seguro:** limite `surp` em `[0, 1]` e `SCAR_WY_GAMMA_MAX_F32 = 1.0f` (`||L_m^{-1}||_inf <= 1.980` vs `7.40e36`) + despacho unificado `WyBwdMode == 1` (`C_eff = min(d_key, C_max)`) eliminando amplificação `gamma^{-64}` (`3.37e10`).
   4. **Adjunto Acoplado `m_8` (Subgradiente Simétrico de Clarke + Teorema de Euler):** corrige o *stop-gradient* de `m_8` em `T_eff` (`53.30%` de erro e inversão de sinal em `scar_lean_cpu.c` e `uvv_titan_engine.cu` $\to$ `2.035e-5`, preservando exatidão de `HEAD_TEMP`/`CAP_GAIN` via denominador de Euler `T_eff + m_8 * dT_eff/dm_8`).
-  5. **`Cayley–Woodbury` (Bypass Rigidez `S_t > 10^4` / `10^2` FP32), `Sinkhorn-Perm` `0.0-ULP` & Derivada Ternária $C^5$ Endurecida:** contorna o Schur $2\times 2$ para o solver direto `2r x 2r` sob rigidez extrema (`||Omega|| = 10^16`) nos 3 backends (`C99`/`CUDA`/`Metal`), substitui a média baricêntrica de `scar_sinkhorn_rebasin_family` por permutação bijetiva `0.0-ULP` conjunta nos 6 buffers (`poles`, `d_vel`, `d_kg[0..1]`, `u/a/b_2bit`, no-op em `M <= 1`), e aplica `scar_rational_c1_ternary_psi_prime_hardened` + `inv_sigma_disc` ativo exclusivamente no caminho discreto 2-bit (`scar_mos_scaled_kappa_f32` já entregue nas Ondas 1–3).
+  5. **`Cayley–Woodbury` (Bypass Rigidez `S_t > 10^4` / `10^2` FP32), `Sinkhorn-Perm` `0.0-ULP` (0 B SMEM via `d_seq_arena`, `d516e12`) & Derivada Ternária $C^5$ Endurecida:** contorna o Schur $2\times 2$ para o solver direto `2r x 2r` sob rigidez extrema (`||Omega|| = 10^16`) nos 3 backends (`C99`/`CUDA`/`Metal`), substitui a média baricêntrica de `scar_sinkhorn_rebasin_family` por permutação bijetiva `0.0-ULP` conjunta nos 6 buffers (`poles`, `d_vel`, `d_kg[0..1]`, `u/a/b_2bit`, no-op em `M <= 1`, 0 B SMEM estática), e aplica `scar_rational_c1_ternary_psi_prime_hardened` + `inv_sigma_disc` ativo exclusivamente no caminho discreto 2-bit (`scar_mos_scaled_kappa_f32` já entregue nas Ondas 1–3).
   6. **Fechamento `PPMI-1.5` (Projeção Alternada 16-iter preservando `<f_v, w_v> == 0`), `V1` Puramente Escala-Invariante (`2^E` Cholesky `lambda_sc = 1e-2 * tr_sc / 64` + fallback Tikhonov diagonal em não-PSD), Alinhamento `0x00` (`scar_core_vacuum_should_abstain_f32`) & Fix Metal `Dw > 4096` (`s_rot[4096]` rápido para `Dw <= 4096` + streaming `64`-float por SIMD-group até `1024` floats para `Dw > 4096` + cópia verbatim `Dw % 64 != 0`).**
 - **Onda 6 — Segurança & Codec Científico (`Paper 3` + `Paper 0.1 v2` + `Paper 1b`):**
   1. `W_fast` de Precisão Woodbury comutativa (`0.00%` colateral pós-wipe GDPR) + isolamento por `subject_id` + zero tombstones + ChaCha20-Poly1305 AEAD + KEK off-FTL ratcheted + `F_FULLFSYNC` + guarda `DualPH` (`0.0%` FP, `EVADE = 0`).
   2. `Branch C` 2-estágios (Spatial-Sign + MP $q_{25}$ + TW: `0/100` FPR em Pareto $\alpha=2.5$, `100%` até `23/30` jammers), híbrido `B_base + B_cand` resiliente a concept drift, Tikhonov por slot $\lambda_i^*$, Schur $\mathcal{O}(M^2)$, e `SCARNDv1` Multi-Probe `FWHT` coprimo + `POPCNT_NANMASK` 3D + `Masked Block-8 LDLQ`.
+- **4 Fronteiras Teóricas & Sistêmicas Registradas (`paper_latex/PAPER_ROADMAP.md` — 10 Trilhas):**
+  - **Fronteira A (`Paper 4`):** Integradores Simpléticos e Cristalográficos em Precisão Finita (`Cayley + 2-Slice FP16 Dekker + E8⊕E8/BW16 + Noble-8` 128-bit).
+  - **Fronteira B (`Paper 6`):** Co-Design Hardware-Nativo em Memória Unificada (`Apple Metal bytesNoCopy`/ICB + `CUDA Dekker-WMMA` + `SZR6 v3` 4D PDE).
+  - **Fronteira C (`Paper 5`):** `SCache` Federado Zero-Copy & Unlearning Multi-Tenant Verificável (comutatividade de precisão Woodbury + GGM key trees + AEAD `.uscar v2`).
+  - **Fronteira D (`Paper 7` — 4ª Fronteira Teórica):** Unificação Termodinâmica de Bregman–Tsallis Generalizada ($\alpha \in (1,2]$, dualidade conjugada $(q, q') = (3/2, 1/2)$ com `PPMI-1.5` Hellinger $\le 4$, energia livre de Helmholtz $\mathcal{F}_\alpha$, folga dual Fenchel–Young/Bregman $[\lambda^*-z_y]_+$, calibração Top-1/Top-$k$ e paisagens de potenciais de Landau ímpares $\psi_{\tau,p} \in C^{2p-1}\setminus C^{2p}$). Divisão estrita em 2 níveis: caso concreto $(\alpha=1.5, p=3)$ verificado em `Paper 0 v2` + ponte empírica `L_FY -> bpb_eps`/`PPMI-1.5` em `Paper 2a`; teoria geral $(\alpha, p)$ reservada ao `Paper 7`.

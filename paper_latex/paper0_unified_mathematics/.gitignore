@@ -6,3 +6,4 @@ main.out
 main.pdf
 *.tar.gz
 *.zip
+.DS_Store

@@ -109,7 +109,7 @@ def fig1_e8_deadzone_and_c1(out_dir: pathlib.Path, fig_dir: pathlib.Path):
     ax.legend(loc="upper left", frameon=True, framealpha=0.95, fontsize=6.6, ncol=1)
     ax.grid(True, axis="y", alpha=0.25, ls="--")
 
-    # (c) Rational C^1 ternary surrogate & exact Lipschitz peak (from exp3 TSV)
+    # (c) Rational C^5 ternary surrogate, Lipschitz peak, & shipped hardened derivative (from exp3 TSVs)
     ax = axes[2]
     z = np.linspace(-2.5, 2.5, 500)
     tau_show = [0.35, 0.50, 1.00]
@@ -119,13 +119,22 @@ def fig1_e8_deadzone_and_c1(out_dir: pathlib.Path, fig_dir: pathlib.Path):
         L_meas = float(row["lipschitz_measured"])
         z_pk = float(row["z_peak_theory"])
         psi_p = (3.0 * tau * tau * z * z) / ((tau * tau + np.abs(z) ** 3) ** 2)
-        ax.plot(z, psi_p, color=col, lw=1.8, label=f"$\\tau={tau:.2f}$ ($L={L_meas:.2f}$)")
+        ax.plot(z, psi_p, color=col, lw=1.8, label=f"$\\psi'_{{{tau:.2f}}}$ ($L={L_meas:.2f}$)")
         ax.plot([z_pk], [L_meas], marker="o", ms=4.5, color=col)
-    ax.set_ylim(0, 2.15)
+    # Overlay shipped unfloored hardened hybrid derivative at tau=0.35 (legend origin value from exp3b TSV)
+    rows3b = load_tsv(out_dir / "exp3b_c1_hardened_and_jump.tsv")
+    hard0_row = [r for r in rows3b if r["check"] == "hardened_origin"][0]
+    hard0_val = float(hard0_row["measured"])
+    lam_h, t1_h, t_h = 0.05, 0.70, 0.35
+    d_alg = (t1_h * t1_h) / ((t1_h * t1_h + z * z) ** 1.5)
+    d_c5 = (3.0 * t_h * t_h * z * z) / ((t_h * t_h + np.abs(z) ** 3) ** 2)
+    psi_hard_p = lam_h * d_alg + (1.0 - lam_h) * d_c5
+    ax.plot(z, psi_hard_p, color=PURPLE, lw=1.5, ls="--", label=f"$\\psi'_{{0.35,\\mathrm{{hard}}}}$ ($\\psi'(0)={hard0_val:.3f}$)")
+    ax.set_ylim(0, 2.45)
     ax.set_xlabel("Input $z$")
     ax.set_ylabel("Exact derivative $\\psi_\\tau'(z)$")
-    ax.set_title("(c) Rational $C^1$ Ternary Pullback & Peak")
-    ax.legend(loc="upper right", frameon=True, framealpha=0.95, fontsize=6.8)
+    ax.set_title("(c) Rational $C^5$ & Hardened Pullback")
+    ax.legend(loc="upper right", frameon=True, framealpha=0.95, fontsize=6.4)
     ax.grid(True, alpha=0.25, ls="--")
 
     fig.tight_layout()
@@ -179,24 +188,26 @@ def fig2_cayley_and_behrens(out_dir: pathlib.Path, fig_dir: pathlib.Path):
     ax.legend(loc="lower right", frameon=True)
     ax.grid(True, alpha=0.25, ls="--")
 
-    # (c) Behrens-Scharf exact 1/sin^2(theta) bound vs ridge lambda=0.01 & Branch C
+    # (c) Behrens-Scharf exact 1/sin^2(theta) & exact ||B_m(lambda)||_2^2 equality vs Branch C
     ax = axes[2]
     b0 = [r for r in rows5 if r["branch"] == "BranchB_BS" and abs(float(r["lambda"]) - 0.0) < 1e-9]
     b1 = [r for r in rows5 if r["branch"] == "BranchB_BS" and abs(float(r["lambda"]) - 0.01) < 1e-9]
     angs = [float(r["angle_deg_or_sjr"].replace("deg", "")) for r in b0]
     g0 = [float(r["thermal_gain_emp"]) for r in b0]
     g1 = [float(r["thermal_gain_emp"]) for r in b1]
+    ex1 = [float(r["exact_norm_sq_theory"]) for r in b1]
     th = [float(r["thermal_bound_theory"]) for r in b0]
 
-    ax.plot(angs, th, "-", color="black", lw=1.4, label="Exact bound $1/\\sin^2\\theta$")
-    ax.plot(angs, g0, "o", color=VERM, ms=5.5, label="Branch B ($\\lambda=0$, empirical)")
-    ax.plot(angs, g1, "s-", color=BLUE, lw=1.8, label="Branch B ($\\lambda=10^{-2}$)")
+    ax.plot(angs, th, "-", color="black", lw=1.4, label="Exact $\\lambda=0$: $1/\\sin^2\\theta$")
+    ax.plot(angs, g0, "o", color=VERM, ms=5.0, label="Branch B ($\\lambda=0$, empirical)")
+    ax.plot(angs, ex1, "-", color=BLUE, lw=1.6, label="Exact $\\|B_m(10^{-2})\\|_2^2$")
+    ax.plot(angs, g1, "s", color=CYAN, ms=4.5, markeredgecolor=BLUE, label="Branch B ($\\lambda=10^{-2}$, emp.)")
     ax.axhline(1.0, color=GREEN, lw=1.8, ls="--", label="Branch C blind ($\\leq 1.00\\times$)")
     ax.set_yscale("log")
     ax.set_xlabel("Principal Angle $\\theta_{\\min}$ (degrees)")
     ax.set_ylabel("Worst-Case Noise Power Gain (log)")
-    ax.set_title("(c) Behrens-Scharf & Branch C Bound")
-    ax.legend(loc="upper right", frameon=True, fontsize=7.0)
+    ax.set_title("(c) Behrens-Scharf Exact Norm & Branch C")
+    ax.legend(loc="upper right", frameon=True, fontsize=6.4)
     ax.grid(True, alpha=0.25, ls="--")
 
     fig.tight_layout()
@@ -210,21 +221,23 @@ def fig3_tsallis_and_gf2(out_dir: pathlib.Path, fig_dir: pathlib.Path):
 
     fig, axes = plt.subplots(1, 3, figsize=(11.2, 3.3))
 
-    # (a) Tsallis-1.5 bisection geometric convergence vs theory bound
+    # (a) Tsallis-1.5 bisection geometric convergence vs active-set quadratic Newton reference
     ax = axes[0]
     ks = [int(r["iters_k"]) for r in rows6b]
     terr = [max(float(r["tau_err_measured"]), 1e-16) for r in rows6b]
     tbnd = [float(r["tau_bound_theory"]) for r in rows6b]
     lerr = [max(float(r["loss_norm_err"]), 1e-16) for r in rows6b]
-    ax.plot(ks, tbnd, "--", color="black", lw=1.4, label="Bound $(1-V^{-1/2})2^{1-k}$")
-    ax.plot(ks, terr, "o-", color=BLUE, lw=1.8, label="Measured $|\\tau_k - \\tau^*|$")
-    ax.plot(ks, lerr, "s:", color=GREEN, lw=1.6, label="$|L_{\\mathrm{FY}}^{(k)} - L_{\\mathrm{FY}}^*|$")
+    nerr = [max(float(r["newton_tau_err"]), 1e-16) for r in rows6b]
+    ax.plot(ks, tbnd, "--", color="black", lw=1.3, label="Bound $(1-V^{-1/2})2^{1-k}$")
+    ax.plot(ks, terr, "o-", color=BLUE, lw=1.8, label="Bisection $|\\tau_k - \\tau^*|$")
+    ax.plot(ks, lerr, "s:", color=GREEN, lw=1.5, label="$|L_{\\mathrm{FY}}^{(k)} - L_{\\mathrm{FY}}^*|$")
+    ax.plot(ks, nerr, "^-.", color=PURPLE, lw=1.6, label="Active-set Newton (ref.)")
     ax.set_yscale("log")
     ax.set_xticks(ks)
-    ax.set_xlabel("Bisection Iterations $k$ ($V=256$)")
+    ax.set_xlabel("Iterations $k$ ($V=256$)")
     ax.set_ylabel("Absolute Error (FP64, log)")
-    ax.set_title("(a) Tsallis-1.5 Shift-Invariant Bisection")
-    ax.legend(loc="lower left", frameon=True, fontsize=7.0)
+    ax.set_title("(a) Tsallis-1.5 Bisection vs. Active-Set")
+    ax.legend(loc="upper right", frameon=True, fontsize=6.5)
     ax.grid(True, alpha=0.25, ls="--")
 
     # (b) GF(2) incremental CRC32 O(log N) vs full-file O(N)
@@ -298,28 +311,28 @@ def fig4_zero_gaussian_frames_qmc(out_dir: pathlib.Path, fig_dir: pathlib.Path):
     ax.legend(loc="lower left", frameon=True, fontsize=7.0)
     ax.grid(True, alpha=0.25, ls="--")
 
-    # (b) 2D (alpha_0, alpha_3) linear dependence discovery vs sqrt(7)-2 fix (N=4096 matching TSV)
+    # (b) 100% TSV-driven 2D audit (N=4096): legacy v1 FP64 vs shipped 128-bit Split-Modular Noble-8
     ax = axes[1]
-    n_pts = 4096
-    k = np.arange(1, n_pts + 1, dtype=np.float64)
-    a0 = (math.sqrt(5.0) - 1.0) * 0.5
-    a3_curr = math.sqrt(5.0) - 2.0
-    a3_fix = math.sqrt(7.0) - 2.0
-    x0 = np.mod(k * a0, 1.0)
-    y_curr = np.mod(k * a3_curr, 1.0)
-    y_fix = np.mod(k * a3_fix, 1.0)
+    pts = load_tsv(out_dir / "exp8b_noble8_2d_points.tsv")
+    x0_leg = np.array([float(r["x0_legacy"]) for r in pts], dtype=np.float64)
+    y3_leg = np.array([float(r["y3_legacy"]) for r in pts], dtype=np.float64)
+    x0_128 = np.array([float(r["x0_live128"]) for r in pts], dtype=np.float64)
+    y3_128 = np.array([float(r["y3_live128"]) for r in pts], dtype=np.float64)
     audit_row = [r for r in rows8 if r["section"] == "noble8_2d_audit"][0]
-    e_curr = int(float(audit_row["metric_a"]))
-    e_fix = int(float(audit_row["metric_b"]))
-    ax.scatter(x0, y_fix, s=1.6, color=BLUE, alpha=0.38, rasterized=True, label=f"Fixed $(\\alpha_0, \\sqrt{{7}}-2)$: {e_fix}/256 empty")
-    ax.scatter(x0[:512], y_curr[:512], s=5.5, color=VERM, marker="x", alpha=0.85, label=f"Current $(\\alpha_0, \\alpha_3)$: {e_curr}/256 empty")
+    e_leg = int(float(audit_row["metric_a"]))
+    e_128 = int(float(audit_row["metric_b"]))
+    ax.scatter(x0_128, y3_128, s=1.6, color=BLUE, alpha=0.38, rasterized=True,
+               label=f"Shipped 128-bit (0/256, 28/28 pairs)")
+    ax.scatter(x0_leg[:512], y3_leg[:512], s=5.5, color=VERM, marker="x", alpha=0.85,
+               label=f"Legacy v1 FP64 ({e_leg}/256 empty)")
+    assert e_128 == 0
     ax.set_xlim(0, 1)
     ax.set_ylim(0, 1.24)
     ax.set_yticks([0.0, 0.25, 0.50, 0.75, 1.0])
-    ax.set_xlabel("$\\{n\\alpha_0\\}$ ($\\alpha_0 = (\\sqrt{5}-1)/2$)")
-    ax.set_ylabel("$\\{n\\alpha_3\\}$")
-    ax.set_title("(b) 2D Audit ($N=4096$): $\\alpha_3 = 2\\alpha_0 - 1$")
-    ax.legend(loc="upper center", frameon=True, framealpha=0.95, fontsize=6.6)
+    ax.set_xlabel("Lane 0 fractional coordinate")
+    ax.set_ylabel("Lane 3 fractional coordinate")
+    ax.set_title("(b) 2D Audit ($N=4096$): Legacy vs. 128-bit")
+    ax.legend(loc="upper center", frameon=True, framealpha=0.95, fontsize=6.4)
     ax.grid(True, alpha=0.25, ls="--")
 
     # (c) Overcomplete GF(8) Kerdock frame coherence vs Welch bound
