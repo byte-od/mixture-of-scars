@@ -42,7 +42,12 @@ if [[ "${#CU_FILES[@]}" -lt 8 ]]; then
   echo "[FAIL] Gate 2 expected >= 8 CUDA .cu translation units (found ${#CU_FILES[@]})!" >&2
   exit 1
 fi
-CUDA_ARCHS=( sm_80 sm_89 sm_120 )
+CUDA_ARCHS=( sm_80 sm_89 )
+if printf 'void _scar_probe_sm120(void) {}\n' | clang++ -std=c++20 -x cuda --cuda-gpu-arch=sm_120 --cuda-device-only -nocudainc -nocudalib -fsyntax-only - >/dev/null 2>&1; then
+  CUDA_ARCHS+=( sm_120 )
+else
+  echo "[INFO] Host clang++ does not support sm_120; running mandatory CUDA architectures: ${CUDA_ARCHS[*]}"
+fi
 echo "=== [Gate 2/5] CUDA (${CUDA_ARCHS[*]}) Syntax, Type & LLVM IR Law-6 Verification (All ${#CU_FILES[@]} .cu TUs) ==="
 verify_cuda_law6_ir() {
   local cu_file="$1"

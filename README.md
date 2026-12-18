@@ -3,6 +3,7 @@
 **Self-Contained Native C11/SIMD, Apple Metal Zero-Copy & NVIDIA CUDA 80GB (C++20/PTX/WMMA) Stack** — Zero third-party dependencies, zero Python/PyTorch/NumPy in `native/`, zero autograd tape, strictly $O(1)$ associative streaming state ($\Delta\text{bytes} = 0$ as $T \to \infty$), and zero Gaussian initialization.
 
 [![Native CI](https://github.com/byte-od/mixture-of-scars/actions/workflows/native_ci.yml/badge.svg)](https://github.com/byte-od/mixture-of-scars/actions/workflows/native_ci.yml)
+[![Software DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25393860.svg)](https://doi.org/10.5281/zenodo.25393860)
 [![Paper 0 DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25334547.svg)](https://doi.org/10.5281/zenodo.25334547)
 [![Paper 0.1 DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25308166.svg)](https://doi.org/10.5281/zenodo.25308166)
 [![Paper 1 DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25297999.svg)](https://doi.org/10.5281/zenodo.25297999)
@@ -131,4 +132,4 @@ See [`paper_latex/PAPER_ROADMAP.md`](paper_latex/PAPER_ROADMAP.md) for full scop
 
 - **Commercial Inquiries & Pilots:** Email `reisfilho1116@gmail.com` or open a [Collaboration / Pilot Inquiry](.github/ISSUE_TEMPLATE/commercial_pilot.yml).
 - **Security & Governance:** See [SECURITY.md](SECURITY.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
-- **Citation:** See [CITATION.cff](CITATION.cff) for BibTeX and Zenodo DOIs (`10.5281/zenodo.25334547`, `10.5281/zenodo.25308166`, `10.5281/zenodo.25297999`).
+- **Citation:** See [CITATION.cff](CITATION.cff) for BibTeX, Software Archive DOI (`10.5281/zenodo.25393860`), and Zenodo Paper DOIs (`10.5281/zenodo.25334547`, `10.5281/zenodo.25308166`, `10.5281/zenodo.25297999`).
