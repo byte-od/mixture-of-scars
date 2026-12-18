@@ -166,6 +166,13 @@ static inline uint64_t scar_ld_be64(const uint8_t* p) {
     return ((uint64_t)scar_ld_be32(p) << 32) | (uint64_t)scar_ld_be32(p + 4u);
 }
 
+static inline int64_t scar_ld_be_i64(const uint8_t* p) {
+    uint64_t u = scar_ld_be64(p);
+    int64_t v;
+    memcpy(&v, &u, sizeof(v));
+    return v;
+}
+
 static inline uint16_t scar_ld_le16(const uint8_t* p) {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
 }

@@ -8577,6 +8577,7 @@ static int test_gate19_dry_waves1to4_p0_regressions(void) {
             /* ADV-R4 #5: explicit little/big-endian readers scar_ld_le* / scar_ld_be_i* */
             const uint8_t le_bytes[8] = { 0x34u, 0x12u, 0xF0u, 0xFFu, 0x78u, 0x56u, 0x34u, 0x12u };
             const uint8_t neg_i64[8]  = { 0xE8u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+            const uint8_t be_neg64[8] = { 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xE8u };
             const uint8_t be_neg[4]   = { 0xFFu, 0xFFu, 0xFFu, 0xF0u };
             CHECK_TRUE(scar_ld_le16(le_bytes) == 0x1234u &&
                        scar_ld_le_i16(le_bytes + 2u) == (int16_t)-16 &&
@@ -8585,7 +8586,8 @@ static int test_gate19_dry_waves1to4_p0_regressions(void) {
                        scar_ld_le64(le_bytes) == 0x12345678FFF01234ULL &&
                        scar_ld_le_i64(neg_i64) == (int64_t)-24 &&
                        scar_ld_be_i16(be_neg + 2u) == (int16_t)-16 &&
-                       scar_ld_be_i32(be_neg) == (int32_t)-16,
+                       scar_ld_be_i32(be_neg) == (int32_t)-16 &&
+                       scar_ld_be_i64(be_neg64) == (int64_t)-24,
                        "Gate 19f (ADV-R4 #5): explicit LE/BE byte readers mismatch");
 
             /* ADV-R4 #7: scar_tricompass_build_f32 sanitizes h_prev_io even when h_prev_io == hw */
@@ -9450,9 +9452,26 @@ static int test_gate22_scientific_cli_bench_and_compress(void) {
 
         char cmd[2048];
         int cn = 0;
-        /* bench-file default lossy D4 + edge-block O(1) gather + --out */
+        /* bench-file default lossy D4 + edge-block O(1) gather + --out; verify byte parity with compress default max_scar_rank=16 */
+        char p_out2[512];
+        CHECK_TRUE(scar_fmt_tmp_path(p_out2, sizeof(p_out2), "scar_g22_out2_%lu.scar", (unsigned long)getpid()) == 0,
+                   "Gate 22 fmt p_out2");
+        unlink(p_out2);
         cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --gather-iters 64 --out '%s' >/dev/null 2>&1", cli_bin, p_npy2d, p_out);
         CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && system(cmd) == 0, "Gate 22 bench-file 2D .npy lossy + --out failed");
+        cn = snprintf(cmd, sizeof(cmd), "'%s' compress '%s' '%s' --codec d4 --max-spikes 0 >/dev/null 2>&1", cli_bin, p_npy2d, p_out2);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && system(cmd) == 0, "Gate 22 compress 2D .npy default rank failed");
+        {
+            ScarMmapView mv1, mv2;
+            CHECK_TRUE(scar_mmap_open(p_out, 0, &mv1) == 0 && scar_mmap_open(p_out2, 0, &mv2) == 0,
+                       "Gate 22 mmap bench-file vs compress outputs");
+            CHECK_TRUE(mv1.byte_len > 0u && mv1.byte_len == mv2.byte_len &&
+                       memcmp(mv1.base_ptr, mv2.base_ptr, mv1.byte_len) == 0,
+                       "Gate 22 bench-file default max_scar_rank must match compress bit-for-bit");
+            scar_mmap_close(&mv1);
+            scar_mmap_close(&mv2);
+        }
+        unlink(p_out2);
 
         /* bench-file --codec e8 + --lossless */
         cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --codec e8 --lossless --gather-iters 32 >/dev/null 2>&1", cli_bin, p_npy2d);

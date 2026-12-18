@@ -1703,12 +1703,16 @@ int scar_io_load_npy_f32(const char* path, int nan_to_zero, ScarPhysicsTensorF32
 
     size_t data_off = hdr_off + hdr_len;
     size_t data_bytes = 0u;
-    if (numel64 > (uint64_t)(SIZE_MAX / sizeof(float))) goto done;
+    size_t alloc_bytes = 0u;
+#if SIZE_MAX < UINT64_MAX
+    if (numel64 > (uint64_t)SIZE_MAX) goto done;
+#endif
     size_t numel = (size_t)numel64;
+    if (scar_checked_mul_sz(numel, sizeof(float), &alloc_bytes) != 0) goto done;
     if (scar_checked_mul_sz(numel, elem_bytes, &data_bytes) != 0) goto done;
     if (data_off > n || (n - data_off) != data_bytes) goto done;
 
-    float* arr = (float*)malloc(numel * sizeof(float));
+    float* arr = (float*)malloc(alloc_bytes);
     if (!arr) goto done;
 
     const uint8_t* p = b + data_off;
@@ -1743,17 +1747,9 @@ int scar_io_load_npy_f32(const char* path, int nan_to_zero, ScarPhysicsTensorF32
                 arr[i] = (float)u;
                 break;
             }
-            case NPY_DTYPE_I8: {
-                int64_t v = 0;
-                if (big_endian) {
-                    uint64_t u = scar_ld_be64(ep);
-                    memcpy(&v, &u, sizeof(v));
-                } else {
-                    v = scar_ld_le_i64(ep);
-                }
-                arr[i] = (float)v;
+            case NPY_DTYPE_I8:
+                arr[i] = (float)(big_endian ? scar_ld_be_i64(ep) : scar_ld_le_i64(ep));
                 break;
-            }
             case NPY_DTYPE_U8: {
                 uint64_t u = big_endian ? scar_ld_be64(ep) : scar_ld_le64(ep);
                 arr[i] = (float)u;

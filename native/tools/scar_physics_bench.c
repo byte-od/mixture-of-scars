@@ -54,13 +54,13 @@ static int fmt_path(char* dst, size_t dst_cap, const char* dir, const char* file
 }
 
 static double calc_rmse_f32(const float* a, const float* b, size_t n) {
-    double acc = 0.0;
-    for (size_t i = 0u; i < n; ++i) {
-        if (!scar_isfinite_f32(a[i]) || !scar_isfinite_f32(b[i])) return (double)NAN;
-        double d = (double)a[i] - (double)b[i];
-        acc += d * d;
+    if (n == 0u) return 0.0;
+    ScarSciErrorMetrics m;
+    if (scar_sci_eval_metrics_f32(a, b, n, &m) != 0 ||
+        m.finite_count != n || m.spurious_nan_count > 0u) {
+        return (double)NAN;
     }
-    return sqrt(acc / (double)(n > 0u ? n : 1u));
+    return m.finite_rmse;
 }
 
 static double calc_snr_db_f32(const float* truth, const float* est, size_t n) {
@@ -73,16 +73,6 @@ static double calc_snr_db_f32(const float* truth, const float* est, size_t n) {
         den += d * d;
     }
     return 10.0 * log10(fmax(num, 1e-18) / fmax(den, 1e-24));
-}
-
-static double calc_max_abs_err_f32(const float* a, const float* b, size_t n) {
-    double mx = 0.0;
-    for (size_t i = 0u; i < n; ++i) {
-        if (!scar_isfinite_f32(a[i]) || !scar_isfinite_f32(b[i])) return (double)NAN;
-        double d = fabs((double)a[i] - (double)b[i]);
-        if (!(d <= mx)) mx = d;
-    }
-    return mx;
 }
 
 typedef struct {
@@ -327,14 +317,16 @@ static int audit_2d_field(
     Field2DAuditRes* out
 ) {
     if (tag == NULL || data == NULL || out == NULL || rows == 0u || cols == 0u) return -1;
-    if ((size_t)rows > SIZE_MAX / (size_t)cols) return -1;
-    size_t numel = (size_t)rows * (size_t)cols;
-    if (numel > SIZE_MAX / sizeof(float)) return -1;
+    size_t numel = 0u, raw_bytes = 0u;
+    if (scar_checked_mul_sz((size_t)rows, (size_t)cols, &numel) != 0 ||
+        scar_checked_mul_sz(numel, sizeof(float), &raw_bytes) != 0) {
+        return -1;
+    }
 
     memset(out, 0, sizeof(*out));
-    out->raw_bytes = numel * sizeof(float);
+    out->raw_bytes = raw_bytes;
 
-    float* rec = (float*)malloc(numel * sizeof(float));
+    float* rec = (float*)malloc(raw_bytes);
     if (!rec) return -1;
 
     char tmp_path[512];
@@ -407,7 +399,8 @@ static int audit_2d_field(
         remove(tmp_path);
 
         ScarSciErrorMetrics em;
-        if (scar_sci_eval_metrics_f32(data, rec, numel, &em) != 0 || em.spurious_nan_count > 0u) {
+        if (scar_sci_eval_metrics_f32(data, rec, numel, &em) != 0 ||
+            em.finite_count != numel || em.spurious_nan_count > 0u) {
             free(blob);
             free(rec);
             return -1;
@@ -419,7 +412,7 @@ static int audit_2d_field(
         if (m == 0) {
             out->vq4_bytes = blen;
             out->vq4_comp_x = (double)out->raw_bytes / (double)blen;
-            out->vq4_rmse = calc_rmse_f32(data, rec, numel);
+            out->vq4_rmse = em.finite_rmse;
             out->vq4_snr_db = calc_snr_db_f32(data, rec, numel);
             out->vq4_top32_peak = calc_top32_peak_err_f32(data, rec, numel);
             out->vq4_mmap_o1_us = o1_us;
@@ -432,7 +425,7 @@ static int audit_2d_field(
         } else {
             out->e8_bytes = blen;
             out->e8_comp_x = (double)out->raw_bytes / (double)blen;
-            out->e8_rmse = calc_rmse_f32(data, rec, numel);
+            out->e8_rmse = em.finite_rmse;
             out->e8_snr_db = calc_snr_db_f32(data, rec, numel);
             out->e8_top32_peak = calc_top32_peak_err_f32(data, rec, numel);
             out->e8_mmap_o1_us = o1_us;
@@ -465,10 +458,17 @@ static int audit_2d_field(
             free(rec);
             return -1;
         }
+        ScarSciErrorMetrics lm;
+        if (scar_sci_eval_metrics_f32(data, rec, numel, &lm) != 0 ||
+            lm.finite_count != numel || lm.spurious_nan_count > 0u) {
+            free(blob);
+            free(rec);
+            return -1;
+        }
         out->has_linf = 1;
         out->linf_raw_bypass = ((lbv.subflags2d & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) != 0u) ? 1 : 0;
         out->linf_tol = abs_tol;
-        out->linf_max_err = calc_max_abs_err_f32(data, rec, numel);
+        out->linf_max_err = lm.max_abs_err;
         out->linf_bytes = blen;
         out->linf_comp_x = (double)out->raw_bytes / (double)blen;
         free(blob);
@@ -639,18 +639,14 @@ static int bench_sol1_core_v6_v3(const char* data_dir, Sol1CoreRes* out) {
             free(het); free(rec); free(blob); scar_arena_destroy(&arena);
             return -1;
         }
-        double se0 = 0.0, gt0 = 0.0;
-        for (uint32_t c = 0u; c < C; ++c) {
-            if (!scar_isfinite_f32(rec[c])) {
-                free(het); free(rec); free(blob); scar_arena_destroy(&arena);
-                return -1;
-            }
-            double d = (double)het[c] - (double)rec[c];
-            se0 += d * d;
-            gt0 += (double)het[c] * (double)het[c];
+        ScarSciErrorMetrics hm;
+        if (scar_sci_eval_metrics_f32(het, rec, (size_t)C, &hm) != 0 ||
+            hm.finite_count != (size_t)C || hm.spurious_nan_count > 0u) {
+            free(het); free(rec); free(blob); scar_arena_destroy(&arena);
+            return -1;
         }
         out->v3_het_x = (double)(n * sizeof(float)) / (double)blen;
-        out->v3_het_row0_rel_rmse = sqrt(se0 / fmax(gt0, 1e-60));
+        out->v3_het_row0_rel_rmse = hm.rel_rmse;
         free(het);
         free(rec);
         free(blob);
@@ -1089,13 +1085,14 @@ static int bench_nd_cube_fits(
     int rc = bench_nd_3d_encode_decode_strip(clean_in, cube_raw.shape, cube_raw.numel,
                                              k_spec, max_3d_spikes, 7u, rec, out_comp_x, out_strip_us);
     if (rc == 0) {
-        *out_rmse = calc_rmse_f32(clean_in, rec, cube_raw.numel);
         *out_top32_peak = calc_top32_peak_err_f32(clean_in, rec, cube_raw.numel);
         ScarSciErrorMetrics cm, em;
-        if (scar_sci_eval_metrics_f32(clean_in, rec, cube_raw.numel, &cm) != 0 || cm.spurious_nan_count > 0u ||
+        if (scar_sci_eval_metrics_f32(clean_in, rec, cube_raw.numel, &cm) != 0 ||
+            cm.finite_count != cube_raw.numel || cm.spurious_nan_count > 0u ||
             scar_sci_eval_metrics_f32(cube_raw.data, rec, cube_raw.numel, &em) != 0 || em.spurious_nan_count > 0u) {
             rc = -1;
         } else {
+            *out_rmse = cm.finite_rmse;
             double fin_r = (em.finite_count > 0u) ? em.finite_rmse : 0.0;
             if (out_fin_rmse_opt) *out_fin_rmse_opt = fin_r;
             if (!scar_isfinite_f64(*out_rmse) || !scar_isfinite_f64(*out_top32_peak) || !scar_isfinite_f64(fin_r)) {
@@ -1333,18 +1330,14 @@ static int bench_sol5_szr6_multidtype(const char* data_dir, Sol5Szr6Res* out) {
             free(c64_src); free(c64_rec); free(zb); free(h1_f64);
             return -1;
         }
-        double se = 0.0, gt = 0.0;
-        for (size_t i = 0u; i < 2u * n; ++i) {
-            if (!scar_isfinite_f32(c64_rec[i])) {
-                free(c64_src); free(c64_rec); free(zb); free(h1_f64);
-                return -1;
-            }
-            double d = (double)c64_src[i] - (double)c64_rec[i];
-            se += d * d;
-            gt += (double)c64_src[i] * (double)c64_src[i];
+        ScarSciErrorMetrics cm;
+        if (scar_sci_eval_metrics_f32(c64_src, c64_rec, 2u * n, &cm) != 0 ||
+            cm.finite_count != 2u * n || cm.spurious_nan_count > 0u) {
+            free(c64_src); free(c64_rec); free(zb); free(h1_f64);
+            return -1;
         }
         out->c64_fft_x = (double)(n * 8u) / (double)zl;
-        out->c64_fft_rel_rmse = sqrt(se / fmax(gt, 1e-30));
+        out->c64_fft_rel_rmse = cm.rel_rmse;
         free(c64_src);
         free(c64_rec);
         free(zb);

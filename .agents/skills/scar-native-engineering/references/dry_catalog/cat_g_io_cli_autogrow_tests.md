@@ -1,6 +1,6 @@
 # Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`118` Estado 1 + `24` Estado 2 = `142` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`119` Estado 1 + `24` Estado 2 = `143` símbolos (`0` Estado 3)**
 
 ## Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
@@ -46,6 +46,7 @@
 | `scar_ld_be32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura big-endian `uint32_t` |
 | `scar_ld_be_i32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura big-endian `int32_t` via `memcpy` (FITS/NetCDF/NPY) |
 | `scar_ld_be64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura big-endian `uint64_t` |
+| `scar_ld_be_i64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura big-endian `int64_t` via `memcpy` (NPY) |
 | `scar_ld_le16` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura explicitamente little-endian `uint16_t` (GZIP/ZIP/WFDB/Zarr/NPY) |
 | `scar_ld_le_i16` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura explicitamente little-endian `int16_t` (EDF/Zarr/NPY) |
 | `scar_ld_le32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura explicitamente little-endian `uint32_t` (GZIP/ZIP/Zarr/NPY) |

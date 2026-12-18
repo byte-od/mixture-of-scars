@@ -681,14 +681,19 @@ static int cmd_bench_file(int argc, char** argv) {
         return 1;
     }
     if (!o.has_rows && !o.has_nd &&
-        (o.has_abs_tol || o.has_max_spikes || o.has_scar_rank || o.has_spectral_rank)) {
-        fprintf(stderr, "Error: '--abs-tol', '--max-spikes', '--scar-rank', and '--spectral-rank' require 2D/3D+ input (or --rows/--cols / --nd)\n");
+        (o.has_abs_tol || o.has_max_spikes || o.has_scar_rank)) {
+        fprintf(stderr, "Error: '--abs-tol', '--max-spikes', and '--scar-rank' require 2D/3D+ input (or --rows/--cols / --nd)\n");
         cli_loaded_input_free(&inp);
         return 1;
     }
 
     const uint32_t sci_codec = o.use_e8 ? SCAR_SCI2D_CODEC_GOSSET_E8 : SCAR_SCI2D_CODEC_D4_VQ4;
-    const size_t raw_bytes = inp.numel * sizeof(float);
+    size_t raw_bytes = 0u;
+    if (scar_checked_mul_sz(inp.numel, sizeof(float), &raw_bytes) != 0) {
+        fprintf(stderr, "Error: input element count overflows byte size\n");
+        cli_loaded_input_free(&inp);
+        return 1;
+    }
     uint8_t* enc_buf = NULL;
     size_t enc_len = 0u;
     float* dec_buf = (float*)malloc(raw_bytes);
@@ -720,7 +725,7 @@ static int cmd_bench_file(int argc, char** argv) {
         if (srank == 0u) srank = 1u;
         ScarNDConfig ncfg;
         scar_nd_default_config(&ncfg, srank, sci_codec);
-        ncfg.spatial_cfg.max_scar_rank = o.scar_rank;
+        if (o.has_scar_rank) ncfg.spatial_cfg.max_scar_rank = o.scar_rank;
         ncfg.max_3d_spikes = o.has_max_spikes ? o.max_spikes : 0u;
         ncfg.spatial_cfg.max_point_spikes = o.has_max_spikes ? o.max_spikes : 0u;
         ncfg.spatial_cfg.max_rel_err = o.rel_err;
@@ -795,7 +800,7 @@ static int cmd_bench_file(int argc, char** argv) {
         eff_shape[1] = (uint64_t)o.cols;
         ScarSci2DConfig scfg;
         scar_sci2d_default_config(&scfg, sci_codec);
-        scfg.max_scar_rank = o.scar_rank;
+        if (o.has_scar_rank) scfg.max_scar_rank = o.scar_rank;
         scfg.max_point_spikes = o.has_max_spikes ? o.max_spikes : 0u;
         scfg.max_rel_err = o.rel_err;
         scfg.abs_tolerance = o.abs_tol;
@@ -1219,26 +1224,27 @@ int main(int argc, char** argv) {
         size_t numel = 0u;
         int dec_ok = 0;
 
+        size_t out_bytes = 0u;
         if (len >= 64u && memcmp(p, "SCARv6\0\0", 8u) == 0) {
             numel = scar_v6_decode_f32_from_buf(p, len, NULL, 0u);
-            if (numel > 0u && numel <= SIZE_MAX / sizeof(float)) {
-                data = (float*)malloc(numel * sizeof(float));
+            if (numel > 0u && scar_checked_mul_sz(numel, sizeof(float), &out_bytes) == 0) {
+                data = (float*)malloc(out_bytes);
                 if (data != NULL && scar_v6_decode_f32_from_buf(p, len, data, numel) == numel) {
                     dec_ok = 1;
                 }
             }
         } else if (len >= 64u && memcmp(p, "SCARNDv1", 8u) == 0) {
             numel = scar_nd_decode_from_buf(p, len, NULL, NULL, 0u, NULL, NULL);
-            if (numel > 0u && numel <= SIZE_MAX / sizeof(float)) {
-                data = (float*)malloc(numel * sizeof(float));
+            if (numel > 0u && scar_checked_mul_sz(numel, sizeof(float), &out_bytes) == 0) {
+                data = (float*)malloc(out_bytes);
                 if (data != NULL && scar_nd_decode_from_buf(p, len, NULL, data, numel, NULL, NULL) == numel) {
                     dec_ok = 1;
                 }
             }
         } else if (len > 32u && memcmp(p, "SZR6", 4u) == 0) {
             numel = scar_zarr3_decode_f32(p, len, NULL, 0u);
-            if (numel > 0u && numel <= SIZE_MAX / sizeof(float)) {
-                data = (float*)malloc(numel * sizeof(float));
+            if (numel > 0u && scar_checked_mul_sz(numel, sizeof(float), &out_bytes) == 0) {
+                data = (float*)malloc(out_bytes);
                 if (data != NULL && scar_zarr3_decode_f32(p, len, data, numel) == numel) {
                     dec_ok = 1;
                 }
@@ -1250,7 +1256,7 @@ int main(int argc, char** argv) {
             fprintf(stderr, "Error: failed decoding '%s'\n", argv[2]);
             return 1;
         }
-        int rc = write_bytes_to_file(argv[3], (const uint8_t*)data, numel * sizeof(float));
+        int rc = write_bytes_to_file(argv[3], (const uint8_t*)data, out_bytes);
         free(data);
         if (rc == 0) {
             printf("Decompressed %zu float32 elements -> '%s'\n", numel, argv[3]);

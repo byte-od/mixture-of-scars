@@ -7416,6 +7416,13 @@ static int test_t21_npy_autodetect_and_metrics(void) {
               "T21-3 <i8 decode");
         scar_physics_tensor_free(&t);
         unlink(p);
+
+        const uint8_t paybi8[8] = { 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xE8u }; /* -24 BE */
+        CHECK(scar_test_write_npy_file(p, 1u, 0u, "{'descr':'>i8','fortran_order':False,'shape':(1,)}\n", paybi8, sizeof(paybi8)) == 0 &&
+              scar_io_load_npy_f32(p, 0, &t) == 0 && t.data[0] == -24.0f,
+              "T21-3 >i8 decode");
+        scar_physics_tensor_free(&t);
+        unlink(p);
     }
 
     /* 4. Adversarial malformed NPY rejections */
