@@ -121,6 +121,8 @@ See [`paper_latex/PAPER_ROADMAP.md`](paper_latex/PAPER_ROADMAP.md) for full scop
 
 ---
 
-## 6. License & Citation
+## 6. License, Open-Core Model & Citation
 
-Released under the [Apache License, Version 2.0](LICENSE) (see [NOTICE](NOTICE) for copyright and attribution). See [CITATION.cff](CITATION.cff) for BibTeX and Zenodo DOIs (`10.5281/zenodo.25334547`, `10.5281/zenodo.25308166`, `10.5281/zenodo.25297999`).
+- **Open-Source Core (`Apache-2.0`):** This repository (`native/` core operators, open scientific container formats `.scar v6` / `SC2DSCAR` / `SCARNDv1` / `SZR6` / `.uscar v2`, open scientific plugins for `Zarr v3` / `HDF5` / `LibPressio`, and paper reproducibility suites) is released under the [Apache License, Version 2.0](LICENSE) (see [NOTICE](NOTICE) for copyright and attribution).
+- **Commercial & Enterprise Licensing (Byte-OD):** Industrial/regulated vertical connectors (`IEC 61850`, `OPC-UA`, `SEG-Y`, `DICOM`, distributed cloud HTTP-Range / satellite delta-sync), production behavioral security daemons (`eBPF`/`WAF`/`MCP` runtime enforcement & multi-tenant KMS), embedded RTOS/FPGA ports, large-scale trained models, and SLA/compliance packages are developed separately under commercial licensing by **Byte-OD** (`reisfilho1116@gmail.com`).
+- **Citation:** See [CITATION.cff](CITATION.cff) for BibTeX and Zenodo DOIs (`10.5281/zenodo.25334547`, `10.5281/zenodo.25308166`, `10.5281/zenodo.25297999`).
