@@ -116,10 +116,7 @@ static void sha256_final(ScarSha256Ctx* ctx, uint8_t out[32]) {
     }
     sha256_transform(ctx, ctx->buf);
     for (int i = 0; i < 8; ++i) {
-        out[i * 4 + 0] = (uint8_t)((ctx->state[i] >> 24) & 0xFFu);
-        out[i * 4 + 1] = (uint8_t)((ctx->state[i] >> 16) & 0xFFu);
-        out[i * 4 + 2] = (uint8_t)((ctx->state[i] >> 8)  & 0xFFu);
-        out[i * 4 + 3] = (uint8_t)(ctx->state[i] & 0xFFu);
+        scar_st_be32(out + (size_t)i * 4u, ctx->state[i]);
     }
 }
 

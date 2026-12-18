@@ -1,6 +1,6 @@
 # Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`119` Estado 1 + `24` Estado 2 = `143` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`122` Estado 1 + `24` Estado 2 = `146` símbolos (`0` Estado 3)**
 
 ## Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
@@ -53,6 +53,8 @@
 | `scar_ld_le_i32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura explicitamente little-endian `int32_t` via `memcpy` (Zarr v3/NPY) |
 | `scar_ld_le64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura explicitamente little-endian `uint64_t` (Zarr v3/NPY) |
 | `scar_ld_le_i64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura explicitamente little-endian `int64_t` via `memcpy` (Zarr v3/NPY) |
+| `scar_st_be32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Escrita big-endian `uint32_t` (PNG/SHA-256/NetCDF-3/FITS) |
+| `scar_st_le16` | `native/include/scar_codec_internal.h` | C11 / C++20 | Escrita explicitamente little-endian `uint16_t` (DEFLATE/NPY/ZIP) |
 | `scar_byte_ranges_overlap` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Verificador *overflow-safe* de sobreposição de faixas de memória para guardas de aliasing |
 | `scar_write_all_fd` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Escrita completa `EINTR`-safe sobre descritor POSIX |
 | `scar_open_regular_fd` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Abertura segura de arquivo regular (`S_ISREG` + rejeição de FIFO/dir) |
@@ -126,6 +128,7 @@
 | `scar_io_scientific_format_name` | `native/include/scar_physics_lab.h` | C11 / C++20 | Rótulo canônico legível de `ScarSciFileFormat` |
 | `scar_io_load_scientific_array_f32` | `native/include/scar_physics_lab.h` | C11 / C++20 | Carregador científico unificado com auto-detecção mágica e auto-var `NetCDF-3` |
 | `scar_sci_eval_metrics_f32` | `native/include/scar_physics_lab.h` | C11 / C++20 | Avaliador único FP64 de RMSE/Rel-RMSE/MaxAbs/SNR, `NaN`/`sNaN` e `zero-bleed` |
+| `scar_io_write_comparison_png_f32` | `native/include/scar_physics_lab.h` | C11 / C++20 | Escritor PNG zero-dep RFC 2083/1950/1951 (3 painéis `Original \| Recon \| \|Erro\|`, `asinh`, Lei 7 `sNaN`-safe) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

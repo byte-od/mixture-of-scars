@@ -9453,12 +9453,32 @@ static int test_gate22_scientific_cli_bench_and_compress(void) {
         char cmd[2048];
         int cn = 0;
         /* bench-file default lossy D4 + edge-block O(1) gather + --out; verify byte parity with compress default max_scar_rank=16 */
-        char p_out2[512];
-        CHECK_TRUE(scar_fmt_tmp_path(p_out2, sizeof(p_out2), "scar_g22_out2_%lu.scar", (unsigned long)getpid()) == 0,
-                   "Gate 22 fmt p_out2");
+        char p_out2[512], p_png[512];
+        CHECK_TRUE(scar_fmt_tmp_path(p_out2, sizeof(p_out2), "scar_g22_out2_%lu.scar", (unsigned long)getpid()) == 0 &&
+                   scar_fmt_tmp_path(p_png, sizeof(p_png), "scar_g22_pv_%lu.png", (unsigned long)getpid()) == 0,
+                   "Gate 22 fmt p_out2/p_png");
         unlink(p_out2);
-        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --gather-iters 64 --out '%s' >/dev/null 2>&1", cli_bin, p_npy2d, p_out);
-        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && system(cmd) == 0, "Gate 22 bench-file 2D .npy lossy + --out failed");
+        unlink(p_png);
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --gather-iters 64 --out '%s' --preview-png '%s' >/dev/null 2>&1",
+                      cli_bin, p_npy2d, p_out, p_png);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && system(cmd) == 0, "Gate 22 bench-file 2D .npy lossy + --out + --preview-png failed");
+        {
+            ScarMmapView mv_png;
+            static const uint8_t png_sig[8] = { 0x89u, 'P', 'N', 'G', '\r', '\n', 0x1Au, '\n' };
+            CHECK_TRUE(scar_mmap_open(p_png, 0, &mv_png) == 0 && mv_png.byte_len >= 67u &&
+                       memcmp(mv_png.base_ptr, png_sig, 8u) == 0 &&
+                       scar_ld_be32((const uint8_t*)mv_png.base_ptr + 16u) == 3u * 77u + 8u &&
+                       scar_ld_be32((const uint8_t*)mv_png.base_ptr + 20u) == 16u,
+                       "Gate 22 2D --preview-png invalid signature/dimensions");
+            scar_mmap_close(&mv_png);
+        }
+        unlink(p_png);
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --preview-png '%s' >/dev/null 2>&1", cli_bin, p_npy2d, p_npy2d);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && scar_test_cli_rejected_cleanly(system(cmd)),
+                   "Gate 22 --preview-png == input alias must fail closed");
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --out '%s' --preview-png '%s' >/dev/null 2>&1", cli_bin, p_npy2d, p_out, p_out);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && scar_test_cli_rejected_cleanly(system(cmd)),
+                   "Gate 22 --preview-png == --out alias must fail closed");
         cn = snprintf(cmd, sizeof(cmd), "'%s' compress '%s' '%s' --codec d4 --max-spikes 0 >/dev/null 2>&1", cli_bin, p_npy2d, p_out2);
         CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && system(cmd) == 0, "Gate 22 compress 2D .npy default rank failed");
         {
@@ -9508,12 +9528,57 @@ static int test_gate22_scientific_cli_bench_and_compress(void) {
         free(a3);
         char cmd[2048];
         int cn = 0;
-        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --spectral-rank 3 --gather-iters 32 >/dev/null 2>&1", cli_bin, p_npy3d);
-        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && system(cmd) == 0, "Gate 22 bench-file 3D .npy failed");
+        char p_png3[512];
+        CHECK_TRUE(scar_fmt_tmp_path(p_png3, sizeof(p_png3), "scar_g22_pv3_%lu.png", (unsigned long)getpid()) == 0,
+                   "Gate 22 fmt p_png3");
+        unlink(p_png3);
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --spectral-rank 3 --gather-iters 32 --preview-png '%s' >/dev/null 2>&1",
+                      cli_bin, p_npy3d, p_png3);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && system(cmd) == 0, "Gate 22 bench-file 3D .npy + --preview-png failed");
+        {
+            ScarMmapView mv3;
+            CHECK_TRUE(scar_mmap_open(p_png3, 0, &mv3) == 0 && mv3.byte_len >= 67u &&
+                       scar_ld_be32((const uint8_t*)mv3.base_ptr + 16u) == 3u * 12u + 8u &&
+                       scar_ld_be32((const uint8_t*)mv3.base_ptr + 20u) == 8u,
+                       "Gate 22 3D --preview-png mid-slice dimensions mismatch");
+            scar_mmap_close(&mv3);
+        }
+        unlink(p_png3);
         cn = snprintf(cmd, sizeof(cmd), "'%s' compress '%s' '%s' --max-spikes 0 >/dev/null 2>&1", cli_bin, p_npy3d, p_out);
         CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && system(cmd) == 0, "Gate 22 compress 3D .npy failed");
         cn = snprintf(cmd, sizeof(cmd), "'%s' compress '%s' '%s' --zarr --spectral-rank 3 >/dev/null 2>&1", cli_bin, p_npy3d, p_out);
         CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && scar_test_cli_rejected_cleanly(system(cmd)), "Gate 22 compress --zarr --spectral-rank must fail closed");
+
+        /* 4D cubes (2 x 3 x 16 x 24) & (1 x 1 x 16 x 24): --preview-png must slice trailing 2D spatial axes (16x24, NOT 3x384 or 1x384!) */
+        {
+            const size_t N4 = 2u * 3u * 16u * 24u;
+            float* a4 = (float*)malloc(N4 * sizeof(float));
+            CHECK_TRUE(a4 != NULL, "Gate 22 alloc 4D");
+            for (size_t i = 0u; i < N4; ++i) a4[i] = 2.0f + 0.02f * (float)(i % 41u);
+            CHECK_TRUE(scar_test_write_npy_f32(p_npy3d, "(2, 3, 16, 24)", a4, N4) == 0, "Gate 22 write 4D .npy");
+            cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --spectral-rank 2 --gather-iters 8 --preview-png '%s' >/dev/null 2>&1",
+                          cli_bin, p_npy3d, p_png3);
+            CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && system(cmd) == 0, "Gate 22 bench-file 4D (2,3,16,24) + --preview-png failed");
+            ScarMmapView mv4;
+            CHECK_TRUE(scar_mmap_open(p_png3, 0, &mv4) == 0 && mv4.byte_len >= 67u &&
+                       scar_ld_be32((const uint8_t*)mv4.base_ptr + 16u) == 3u * 24u + 8u &&
+                       scar_ld_be32((const uint8_t*)mv4.base_ptr + 20u) == 16u,
+                       "Gate 22 4D (2,3,16,24) --preview-png trailing 2D spatial slice mismatch");
+            scar_mmap_close(&mv4);
+            unlink(p_png3);
+
+            CHECK_TRUE(scar_test_write_npy_f32(p_npy3d, "(1, 1, 16, 24)", a4, 16u * 24u) == 0, "Gate 22 write 4D singleton .npy");
+            free(a4);
+            cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --gather-iters 8 --preview-png '%s' >/dev/null 2>&1",
+                          cli_bin, p_npy3d, p_png3);
+            CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && system(cmd) == 0, "Gate 22 bench-file 4D (1,1,16,24) + --preview-png failed");
+            CHECK_TRUE(scar_mmap_open(p_png3, 0, &mv4) == 0 && mv4.byte_len >= 67u &&
+                       scar_ld_be32((const uint8_t*)mv4.base_ptr + 16u) == 3u * 24u + 8u &&
+                       scar_ld_be32((const uint8_t*)mv4.base_ptr + 20u) == 16u,
+                       "Gate 22 4D (1,1,16,24) --preview-png trailing 2D spatial slice mismatch");
+            scar_mmap_close(&mv4);
+            unlink(p_png3);
+        }
     }
 
     /* 1D array (128,) bench-file lossy & lossless + reject --abs-tol and --rel-err 0 on 1D */
@@ -9531,6 +9596,8 @@ static int test_gate22_scientific_cli_bench_and_compress(void) {
         CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && scar_test_cli_rejected_cleanly(system(cmd)), "Gate 22 bench-file 1D --rel-err 0 must fail closed");
         cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --abs-tol 1e-2 >/dev/null 2>&1", cli_bin, p_npy1d);
         CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && scar_test_cli_rejected_cleanly(system(cmd)), "Gate 22 bench-file 1D --abs-tol must fail closed");
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --preview-png '%s' >/dev/null 2>&1", cli_bin, p_npy1d, p_out);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && scar_test_cli_rejected_cleanly(system(cmd)), "Gate 22 bench-file 1D --preview-png must fail closed");
     }
 
     /* Truncated FITS (2884B % 4 == 0) & HDF5 must fail closed (NEVER fall back to raw .bin!) */

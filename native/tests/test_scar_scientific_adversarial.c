@@ -1720,12 +1720,9 @@ static int write_tmp_bytes(const char* path, const void* data, size_t len) {
 }
 
 static void put_be16(uint8_t* p, uint16_t v) { p[0] = (uint8_t)(v >> 8); p[1] = (uint8_t)v; }
-static void put_be32(uint8_t* p, uint32_t v) {
-    p[0] = (uint8_t)(v >> 24); p[1] = (uint8_t)(v >> 16); p[2] = (uint8_t)(v >> 8); p[3] = (uint8_t)v;
-}
 static void put_be64(uint8_t* p, uint64_t v) {
-    put_be32(p, (uint32_t)(v >> 32));
-    put_be32(p + 4, (uint32_t)v);
+    scar_st_be32(p, (uint32_t)(v >> 32));
+    scar_st_be32(p + 4, (uint32_t)v);
 }
 
 /* T15: Stage 3 Pair + Challenger Adversarial Regressions (DEFLATE/GZIP/ZIP, Manifest, FITS, NetCDF-3, EDF+C, WFDB, GeoCSV, DSP/Synth) */
@@ -2141,16 +2138,16 @@ static int test_t15_stage3_adversarial_regressions(void) {
         memset(nc, 0, sizeof(nc));
         size_t p = 0u;
         nc[p++] = 'C'; nc[p++] = 'D'; nc[p++] = 'F'; nc[p++] = 2u; /* 64-bit offset */
-        put_be32(nc + p, 0u); p += 4u; /* numrecs = 0 */
-        put_be32(nc + p, 10u); p += 4u; put_be32(nc + p, 1u); p += 4u; /* dim_list: 1 dim */
-        put_be32(nc + p, 1u); p += 4u; nc[p++] = 'x'; p += 3u; put_be32(nc + p, 4u); p += 4u;
-        put_be32(nc + p, 0u); p += 4u; put_be32(nc + p, 0u); p += 4u; /* gatt_list empty */
-        put_be32(nc + p, 11u); p += 4u; put_be32(nc + p, 1u); p += 4u; /* var_list: 1 var */
-        put_be32(nc + p, 1u); p += 4u; nc[p++] = 'v'; p += 3u;
-        put_be32(nc + p, 1u); p += 4u; put_be32(nc + p, 0u); p += 4u; /* 1 dim: dim 0 */
-        put_be32(nc + p, 0u); p += 4u; put_be32(nc + p, 0u); p += 4u; /* vatt_list empty */
-        put_be32(nc + p, 5u); p += 4u; /* NC_FLOAT */
-        put_be32(nc + p, 16u); p += 4u; /* vsize = 16 */
+        scar_st_be32(nc + p, 0u); p += 4u; /* numrecs = 0 */
+        scar_st_be32(nc + p, 10u); p += 4u; scar_st_be32(nc + p, 1u); p += 4u; /* dim_list: 1 dim */
+        scar_st_be32(nc + p, 1u); p += 4u; nc[p++] = 'x'; p += 3u; scar_st_be32(nc + p, 4u); p += 4u;
+        scar_st_be32(nc + p, 0u); p += 4u; scar_st_be32(nc + p, 0u); p += 4u; /* gatt_list empty */
+        scar_st_be32(nc + p, 11u); p += 4u; scar_st_be32(nc + p, 1u); p += 4u; /* var_list: 1 var */
+        scar_st_be32(nc + p, 1u); p += 4u; nc[p++] = 'v'; p += 3u;
+        scar_st_be32(nc + p, 1u); p += 4u; scar_st_be32(nc + p, 0u); p += 4u; /* 1 dim: dim 0 */
+        scar_st_be32(nc + p, 0u); p += 4u; scar_st_be32(nc + p, 0u); p += 4u; /* vatt_list empty */
+        scar_st_be32(nc + p, 5u); p += 4u; /* NC_FLOAT */
+        scar_st_be32(nc + p, 16u); p += 4u; /* vsize = 16 */
         put_be64(nc + p, 0xFFFFFFFFFFFFFFF8ULL); p += 8u; /* wraparound begin! */
         CHECK(write_tmp_bytes(path, nc, p) == 0, "T15-4 write wrap nc");
         CHECK(scar_io_load_netcdf3_var_f32(path, "v", 1, &t) != 0,
@@ -2161,17 +2158,17 @@ static int test_t15_stage3_adversarial_regressions(void) {
         memset(nc_rec, 0, sizeof(nc_rec));
         size_t pr = 0u;
         nc_rec[pr++] = 'C'; nc_rec[pr++] = 'D'; nc_rec[pr++] = 'F'; nc_rec[pr++] = 1u;
-        put_be32(nc_rec + pr, 0xFFFFFFFFu); pr += 4u; /* streaming numrecs sentinel! */
-        put_be32(nc_rec + pr, 10u); pr += 4u; put_be32(nc_rec + pr, 1u); pr += 4u; /* dim_list: 1 unlimited dim */
-        put_be32(nc_rec + pr, 1u); pr += 4u; nc_rec[pr++] = 't'; pr += 3u; put_be32(nc_rec + pr, 0u); pr += 4u;
-        put_be32(nc_rec + pr, 0u); pr += 4u; put_be32(nc_rec + pr, 0u); pr += 4u; /* gatt_list empty */
-        put_be32(nc_rec + pr, 11u); pr += 4u; put_be32(nc_rec + pr, 1u); pr += 4u; /* var_list: 1 record var */
-        put_be32(nc_rec + pr, 1u); pr += 4u; nc_rec[pr++] = 'v'; pr += 3u;
-        put_be32(nc_rec + pr, 1u); pr += 4u; put_be32(nc_rec + pr, 0u); pr += 4u; /* dim 0 = unlimited */
-        put_be32(nc_rec + pr, 0u); pr += 4u; put_be32(nc_rec + pr, 0u); pr += 4u; /* vatt_list empty */
-        put_be32(nc_rec + pr, 5u); pr += 4u; /* NC_FLOAT */
-        put_be32(nc_rec + pr, 4u); pr += 4u; /* vsize = 4 */
-        put_be32(nc_rec + pr, (uint32_t)(pr + 4u)); pr += 4u; /* valid in-bounds begin! */
+        scar_st_be32(nc_rec + pr, 0xFFFFFFFFu); pr += 4u; /* streaming numrecs sentinel! */
+        scar_st_be32(nc_rec + pr, 10u); pr += 4u; scar_st_be32(nc_rec + pr, 1u); pr += 4u; /* dim_list: 1 unlimited dim */
+        scar_st_be32(nc_rec + pr, 1u); pr += 4u; nc_rec[pr++] = 't'; pr += 3u; scar_st_be32(nc_rec + pr, 0u); pr += 4u;
+        scar_st_be32(nc_rec + pr, 0u); pr += 4u; scar_st_be32(nc_rec + pr, 0u); pr += 4u; /* gatt_list empty */
+        scar_st_be32(nc_rec + pr, 11u); pr += 4u; scar_st_be32(nc_rec + pr, 1u); pr += 4u; /* var_list: 1 record var */
+        scar_st_be32(nc_rec + pr, 1u); pr += 4u; nc_rec[pr++] = 'v'; pr += 3u;
+        scar_st_be32(nc_rec + pr, 1u); pr += 4u; scar_st_be32(nc_rec + pr, 0u); pr += 4u; /* dim 0 = unlimited */
+        scar_st_be32(nc_rec + pr, 0u); pr += 4u; scar_st_be32(nc_rec + pr, 0u); pr += 4u; /* vatt_list empty */
+        scar_st_be32(nc_rec + pr, 5u); pr += 4u; /* NC_FLOAT */
+        scar_st_be32(nc_rec + pr, 4u); pr += 4u; /* vsize = 4 */
+        scar_st_be32(nc_rec + pr, (uint32_t)(pr + 4u)); pr += 4u; /* valid in-bounds begin! */
         CHECK(write_tmp_bytes(path, nc_rec, pr + 16u) == 0, "T15-4 write streaming numrecs nc");
         CHECK(scar_io_load_netcdf3_var_f32(path, "v", 1, &t) != 0,
               "T15-4 H5/R6 NetCDF-3 record var numrecs==0xFFFFFFFF rejected");
@@ -2181,22 +2178,22 @@ static int test_t15_stage3_adversarial_regressions(void) {
         memset(nc_z, 0, sizeof(nc_z));
         size_t pz = 0u;
         nc_z[pz++] = 'C'; nc_z[pz++] = 'D'; nc_z[pz++] = 'F'; nc_z[pz++] = 1u;
-        put_be32(nc_z + pz, 0u); pz += 4u;
-        put_be32(nc_z + pz, 10u); pz += 4u; put_be32(nc_z + pz, 1u); pz += 4u;
-        put_be32(nc_z + pz, 1u); pz += 4u; nc_z[pz++] = 'x'; pz += 3u; put_be32(nc_z + pz, 2u); pz += 4u;
-        put_be32(nc_z + pz, 0u); pz += 4u; put_be32(nc_z + pz, 0u); pz += 4u;
-        put_be32(nc_z + pz, 11u); pz += 4u; put_be32(nc_z + pz, 1u); pz += 4u;
-        put_be32(nc_z + pz, 1u); pz += 4u; nc_z[pz++] = 'v'; pz += 3u;
-        put_be32(nc_z + pz, 1u); pz += 4u; put_be32(nc_z + pz, 0u); pz += 4u;
+        scar_st_be32(nc_z + pz, 0u); pz += 4u;
+        scar_st_be32(nc_z + pz, 10u); pz += 4u; scar_st_be32(nc_z + pz, 1u); pz += 4u;
+        scar_st_be32(nc_z + pz, 1u); pz += 4u; nc_z[pz++] = 'x'; pz += 3u; scar_st_be32(nc_z + pz, 2u); pz += 4u;
+        scar_st_be32(nc_z + pz, 0u); pz += 4u; scar_st_be32(nc_z + pz, 0u); pz += 4u;
+        scar_st_be32(nc_z + pz, 11u); pz += 4u; scar_st_be32(nc_z + pz, 1u); pz += 4u;
+        scar_st_be32(nc_z + pz, 1u); pz += 4u; nc_z[pz++] = 'v'; pz += 3u;
+        scar_st_be32(nc_z + pz, 1u); pz += 4u; scar_st_be32(nc_z + pz, 0u); pz += 4u;
         /* 1 var attr: "_FillValue" = 0.0f (NC_FLOAT) */
-        put_be32(nc_z + pz, 12u); pz += 4u; put_be32(nc_z + pz, 1u); pz += 4u;
-        put_be32(nc_z + pz, 10u); pz += 4u; memcpy(nc_z + pz, "_FillValue", 10u); pz += 12u;
-        put_be32(nc_z + pz, 5u); pz += 4u; put_be32(nc_z + pz, 1u); pz += 4u; put_be32(nc_z + pz, 0u); pz += 4u;
-        put_be32(nc_z + pz, 5u); pz += 4u; put_be32(nc_z + pz, 8u); pz += 4u;
-        put_be32(nc_z + pz, (uint32_t)(pz + 4u)); pz += 4u;
+        scar_st_be32(nc_z + pz, 12u); pz += 4u; scar_st_be32(nc_z + pz, 1u); pz += 4u;
+        scar_st_be32(nc_z + pz, 10u); pz += 4u; memcpy(nc_z + pz, "_FillValue", 10u); pz += 12u;
+        scar_st_be32(nc_z + pz, 5u); pz += 4u; scar_st_be32(nc_z + pz, 1u); pz += 4u; scar_st_be32(nc_z + pz, 0u); pz += 4u;
+        scar_st_be32(nc_z + pz, 5u); pz += 4u; scar_st_be32(nc_z + pz, 8u); pz += 4u;
+        scar_st_be32(nc_z + pz, (uint32_t)(pz + 4u)); pz += 4u;
         uint32_t f_tiny_bits = scar_f32_to_bits(1e-7f);
-        put_be32(nc_z + pz, f_tiny_bits); pz += 4u;
-        put_be32(nc_z + pz, 0u); pz += 4u;
+        scar_st_be32(nc_z + pz, f_tiny_bits); pz += 4u;
+        scar_st_be32(nc_z + pz, 0u); pz += 4u;
         CHECK(write_tmp_bytes(path, nc_z, pz) == 0, "T15-4 write _FillValue=0 nc");
         CHECK(scar_io_load_netcdf3_var_f32(path, "v", 0, &t) == 0 && t.numel == 2u,
               "T15-4 S3-DELTA-02 NetCDF-3 _FillValue=0 loads");
@@ -5890,9 +5887,9 @@ static int test_t18_m56_acceleration(void) {
             memset(nc_ovf, 0, sizeof(nc_ovf));
             size_t po = 0u;
             nc_ovf[po++] = 'C'; nc_ovf[po++] = 'D'; nc_ovf[po++] = 'F'; nc_ovf[po++] = 1u;
-            put_be32(nc_ovf + po, 0u); po += 4u;
-            put_be32(nc_ovf + po, 10u); po += 4u; put_be32(nc_ovf + po, 1u); po += 4u;
-            put_be32(nc_ovf + po, 0xFFFFFFFDu); po += 4u; /* dim name len wraps to 0 under 32-bit ~3u! */
+            scar_st_be32(nc_ovf + po, 0u); po += 4u;
+            scar_st_be32(nc_ovf + po, 10u); po += 4u; scar_st_be32(nc_ovf + po, 1u); po += 4u;
+            scar_st_be32(nc_ovf + po, 0xFFFFFFFDu); po += 4u; /* dim name len wraps to 0 under 32-bit ~3u! */
             ScarPhysicsTensorF32 t_bad = {0};
             CHECK(write_tmp_bytes(nc_path, nc_ovf, po + 16u) == 0, "T18(ii) write crafted nc3 dim");
             CHECK(scar_io_load_netcdf3_var_f32(nc_path, "v", 1, &t_bad) != 0,
@@ -5902,12 +5899,12 @@ static int test_t18_m56_acceleration(void) {
             memset(nc_ovf, 0, sizeof(nc_ovf));
             po = 0u;
             nc_ovf[po++] = 'C'; nc_ovf[po++] = 'D'; nc_ovf[po++] = 'F'; nc_ovf[po++] = 1u;
-            put_be32(nc_ovf + po, 0u); po += 4u;
-            put_be32(nc_ovf + po, 0u); po += 4u; put_be32(nc_ovf + po, 0u); po += 4u; /* empty dim_list */
-            put_be32(nc_ovf + po, 12u); po += 4u; put_be32(nc_ovf + po, 1u); po += 4u; /* gatt_list: 1 att */
-            put_be32(nc_ovf + po, 1u); po += 4u; nc_ovf[po++] = 'a'; po += 3u;
-            put_be32(nc_ovf + po, 1u); po += 4u; /* NC_BYTE (elem_sz=1) */
-            put_be32(nc_ovf + po, 0xFFFFFFFDu); po += 4u; /* att raw_bytes wraps under 32-bit ~3u! */
+            scar_st_be32(nc_ovf + po, 0u); po += 4u;
+            scar_st_be32(nc_ovf + po, 0u); po += 4u; scar_st_be32(nc_ovf + po, 0u); po += 4u; /* empty dim_list */
+            scar_st_be32(nc_ovf + po, 12u); po += 4u; scar_st_be32(nc_ovf + po, 1u); po += 4u; /* gatt_list: 1 att */
+            scar_st_be32(nc_ovf + po, 1u); po += 4u; nc_ovf[po++] = 'a'; po += 3u;
+            scar_st_be32(nc_ovf + po, 1u); po += 4u; /* NC_BYTE (elem_sz=1) */
+            scar_st_be32(nc_ovf + po, 0xFFFFFFFDu); po += 4u; /* att raw_bytes wraps under 32-bit ~3u! */
             CHECK(write_tmp_bytes(nc_path, nc_ovf, po + 16u) == 0, "T18(ii) write crafted nc3 att");
             CHECK(scar_io_load_netcdf3_var_f32(nc_path, "v", 1, &t_bad) != 0,
                   "T18(ii) NetCDF-3 att nelems=0xFFFFFFFDu rejected (64-bit align guard)");
@@ -7383,8 +7380,7 @@ static int test_t21_npy_autodetect_and_metrics(void) {
         uint16_t h16[4] = { 0x3E00u, 0x8000u, 0x7C00u, 0x7E00u };
         uint8_t pay2[8];
         for (int i = 0; i < 4; ++i) {
-            pay2[i * 2 + 0] = (uint8_t)(h16[i] & 0xFFu);
-            pay2[i * 2 + 1] = (uint8_t)((h16[i] >> 8) & 0xFFu);
+            scar_st_le16(pay2 + (size_t)i * 2u, h16[i]);
         }
         CHECK(scar_test_write_npy_file(p, 3u, 0u, "{'descr':'<f2','fortran_order':False,'shape':(1, 4),}\n", pay2, sizeof(pay2)) == 0,
               "T21-3 write v3 <f2");
@@ -7529,7 +7525,202 @@ static int test_t21_npy_autodetect_and_metrics(void) {
               "T21-6 sNaN vs qNaN bitwise mismatch detected");
     }
 
-    printf("[PASS] T21: Fail-Closed NPY (v1/v2/v3, 12 dtypes, LE/BE), Magic Format Detector, NetCDF-3 Auto-Var & FP64 Metrics\n");
+    /* 7. Zero-dep C11 comparison PNG writer (RFC 2083/1950/1951, Law-7 sNaN-safe, extremes, fail-closed) */
+    {
+        char png_p[512];
+        CHECK(scar_fmt_tmp_path(png_p, sizeof(png_p), "scar_t21_preview_%lu.png", (unsigned long)getpid()) == 0,
+              "T21-7 fmt png path");
+        unlink(png_p);
+
+        /* Fail-closed argument checks */
+        float dummy = 1.0f;
+        CHECK(scar_io_write_comparison_png_f32(NULL, &dummy, &dummy, 1u, 1u, 0u) != 0 &&
+              scar_io_write_comparison_png_f32("", &dummy, &dummy, 1u, 1u, 0u) != 0 &&
+              scar_io_write_comparison_png_f32(png_p, NULL, &dummy, 1u, 1u, 0u) != 0 &&
+              scar_io_write_comparison_png_f32(png_p, &dummy, NULL, 1u, 1u, 0u) != 0 &&
+              scar_io_write_comparison_png_f32(png_p, &dummy, &dummy, 0u, 4u, 0u) != 0 &&
+              scar_io_write_comparison_png_f32(png_p, &dummy, &dummy, 4u, 0u, 0u) != 0,
+              "T21-7 PNG writer fail-closed invalid args");
+
+        /* Adversarial 8x12 field: sNaN, qNaN, +-Inf, -0.0f, +-FLT_MAX, 1e-42f subnormal, exact zeros */
+        const uint32_t R = 8u, C = 12u;
+        float orig[96], rec[96];
+        for (uint32_t i = 0u; i < R * C; ++i) {
+            orig[i] = (i % 5u == 0u) ? 0.0f : ((float)i * 1.25f - 10.0f);
+            rec[i]  = (i % 5u == 0u) ? 0.0f : (orig[i] + 0.05f);
+        }
+        scar_st_u32(&orig[0], 0x7F800001u); /* sNaN */
+        scar_st_u32(&rec[0],  0x7F800001u);
+        scar_st_u32(&orig[1], 0x7FC00000u); /* qNaN lost in rec */
+        rec[1] = 0.0f;
+        orig[2] = (float)INFINITY;  rec[2] = (float)INFINITY;
+        orig[3] = -(float)INFINITY; rec[3] = 0.0f;
+        orig[4] = -0.0f;            rec[4] = 0.0f;
+        orig[5] = FLT_MAX;          rec[5] = FLT_MAX;
+        orig[6] = -FLT_MAX;         rec[6] = -FLT_MAX * 0.5f;
+        orig[7] = 1e-42f;           rec[7] = 0.0f;
+        scar_st_u32(&rec[8], 0x7FC00000u);  /* spurious NaN on finite orig */
+
+        CHECK(scar_io_write_comparison_png_f32(png_p, orig, rec, R, C, 512u) == 0,
+              "T21-7 write adversarial PNG");
+        ScarMmapView mv;
+        CHECK(scar_mmap_open(png_p, 0, &mv) == 0 && mv.byte_len >= 67u, "T21-7 mmap PNG");
+        const uint8_t* pb = (const uint8_t*)mv.base_ptr;
+        static const uint8_t sig[8] = { 0x89u, 'P', 'N', 'G', '\r', '\n', 0x1Au, '\n' };
+        uint32_t expected_w = 3u * C + 8u; /* 3 panels + two 4px dividers */
+        uint32_t ihdr_len = scar_ld_be32(pb + 8u);
+        uint32_t png_w = scar_ld_be32(pb + 16u);
+        uint32_t png_h = scar_ld_be32(pb + 20u);
+        uint32_t ihdr_crc = scar_ld_be32(pb + 29u);
+        uint32_t idat_len = scar_ld_be32(pb + 33u);
+        CHECK(memcmp(pb, sig, 8u) == 0 && ihdr_len == 13u &&
+              memcmp(pb + 12u, "IHDR", 4u) == 0 &&
+              png_w == expected_w && png_h == R &&
+              pb[24] == 8u && pb[25] == 2u &&
+              ihdr_crc == scar_crc32_compute(pb + 12u, 17u, 0u),
+              "T21-7 PNG signature & IHDR CRC32 valid");
+        CHECK(57u + (size_t)idat_len == mv.byte_len &&
+              idat_len >= 6u &&
+              memcmp(pb + 37u, "IDAT", 4u) == 0 &&
+              pb[41] == 0x78u && pb[42] == 0x01u &&
+              scar_ld_be32(pb + 41u + idat_len) == scar_crc32_compute(pb + 37u, 4u + (size_t)idat_len, 0u) &&
+              scar_ld_be32(pb + 45u + idat_len) == 0u &&
+              memcmp(pb + 49u + idat_len, "IEND", 4u) == 0 &&
+              scar_ld_be32(pb + 53u + idat_len) == scar_crc32_compute(pb + 49u + idat_len, 4u, 0u),
+              "T21-7 PNG IDAT zlib/CRC32 & IEND CRC32 valid");
+        /* Inflate IDAT stored DEFLATE stream, verify Adler-32 trailer & exact RGB semantics */
+        uint8_t* inf = NULL;
+        size_t inf_len = 0u;
+        size_t exp_raw = (size_t)R * (1u + (size_t)expected_w * 3u);
+        CHECK(scar_deflate_inflate_raw(pb + 43u, (size_t)idat_len - 6u, &inf, &inf_len, exp_raw + 64u) == 0 &&
+              inf != NULL && inf_len == exp_raw && inf[0] == 0u,
+              "T21-7 PNG IDAT raw DEFLATE inflate exact raw_len");
+        {
+            uint32_t s1 = 1u, s2 = 0u;
+            for (size_t i = 0u; i < inf_len; ++i) { s1 = (s1 + inf[i]) % 65521u; s2 = (s2 + s1) % 65521u; }
+            uint32_t exp_adler = (s2 << 16) | s1;
+            const uint8_t* r0 = inf + 1u;
+            size_t o_off = 0u, rec_off = (size_t)(C + 4u) * 3u, err_off = (size_t)(2u * C + 8u) * 3u;
+            size_t d1_off = (size_t)C * 3u, d2_off = (size_t)(2u * C + 4u) * 3u;
+            CHECK(scar_ld_be32(pb + 37u + idat_len) == exp_adler &&
+                  /* px 0: preserved sNaN -> cyan orig/recon, dark-cyan err */
+                  r0[o_off + 0] == 0u && r0[o_off + 1] == 196u && r0[o_off + 2] == 224u &&
+                  r0[rec_off + 0] == 0u && r0[rec_off + 1] == 196u && r0[rec_off + 2] == 224u &&
+                  r0[err_off + 0] == 0u && r0[err_off + 1] == 110u && r0[err_off + 2] == 130u &&
+                  /* px 1: lost qNaN -> cyan orig, orange-red recon, bright red err */
+                  r0[rec_off + 3] == 255u && r0[rec_off + 4] == 96u && r0[rec_off + 5] == 32u &&
+                  r0[err_off + 3] == 255u && r0[err_off + 4] == 32u && r0[err_off + 5] == 32u &&
+                  /* px 2: preserved +Inf -> electric blue orig/recon, black err */
+                  r0[o_off + 6] == 48u && r0[o_off + 7] == 128u && r0[o_off + 8] == 255u &&
+                  r0[err_off + 6] == 0u && r0[err_off + 7] == 0u && r0[err_off + 8] == 0u &&
+                  /* px 3: lost -Inf -> bright red err */
+                  r0[err_off + 9] == 255u && r0[err_off + 10] == 32u && r0[err_off + 11] == 32u &&
+                  /* px 4 (-0.0 vs +0.0) & px 5 (FLT_MAX vs FLT_MAX): exact 0.0 error -> pure black */
+                  r0[err_off + 12] == 0u && r0[err_off + 13] == 0u && r0[err_off + 14] == 0u &&
+                  r0[err_off + 15] == 0u && r0[err_off + 16] == 0u && r0[err_off + 17] == 0u &&
+                  /* px 6 (-FLT_MAX vs -FLT_MAX*0.5): non-zero finite error -> non-black */
+                  (r0[err_off + 18] | r0[err_off + 19] | r0[err_off + 20]) != 0u &&
+                  /* px 8 (spurious qNaN): bright red recon & err */
+                  r0[rec_off + 24] == 255u && r0[rec_off + 25] == 32u && r0[rec_off + 26] == 32u &&
+                  r0[err_off + 24] == 255u && r0[err_off + 25] == 32u && r0[err_off + 26] == 32u &&
+                  /* 4px slate dividers */
+                  r0[d1_off + 0] == 48u && r0[d1_off + 1] == 52u && r0[d1_off + 2] == 60u &&
+                  r0[d2_off + 0] == 48u && r0[d2_off + 1] == 52u && r0[d2_off + 2] == 60u,
+                  "T21-7 PNG Adler-32 & exact RGB pixel semantics");
+        }
+        free(inf);
+        scar_mmap_close(&mv);
+        unlink(png_p);
+
+        /* Downsampling & constant-field check (12x8 capped to max_panel_dim=6 -> 6x4 panels) */
+        float cfield[96];
+        for (uint32_t i = 0u; i < 96u; ++i) cfield[i] = 3.5f;
+        CHECK(scar_io_write_comparison_png_f32(png_p, cfield, cfield, 12u, 8u, 6u) == 0 &&
+              scar_mmap_open(png_p, 0, &mv) == 0 && mv.byte_len >= 67u &&
+              scar_ld_be32((const uint8_t*)mv.base_ptr + 16u) == 3u * 4u + 8u &&
+              scar_ld_be32((const uint8_t*)mv.base_ptr + 20u) == 6u,
+              "T21-7 PNG aspect-ratio downsampling & constant field");
+        scar_mmap_close(&mv);
+        unlink(png_p);
+
+        /* Multi-block stored DEFLATE (> 65535B raw_len: 128x128 -> 150,656B = 3 stored blocks) + sparse >99.5% zero fallback */
+        {
+            const uint32_t MR = 128u, MC = 128u;
+            float* mb_o = (float*)calloc((size_t)MR * MC, sizeof(float));
+            float* mb_r = (float*)calloc((size_t)MR * MC, sizeof(float));
+            CHECK(mb_o != NULL && mb_r != NULL, "T21-7 alloc multi-block");
+            /* Sparse (>99.5% zeros): place mid-value and peak in bottom half to test both ceiling stride & sparse fallback */
+            mb_o[MR * MC - 2u] = 2.0f;
+            mb_r[MR * MC - 2u] = 2.0f;
+            mb_o[MR * MC - 1u] = 100.0f;
+            mb_r[MR * MC - 1u] = 95.0f;
+            CHECK(scar_io_write_comparison_png_f32(png_p, mb_o, mb_r, MR, MC, 128u) == 0 &&
+                  scar_mmap_open(png_p, 0, &mv) == 0 && mv.byte_len >= 67u,
+                  "T21-7 multi-block sparse PNG write");
+            const uint8_t* mp = (const uint8_t*)mv.base_ptr;
+            uint32_t midat = scar_ld_be32(mp + 33u);
+            size_t mraw_exp = (size_t)MR * (1u + (size_t)(3u * MC + 8u) * 3u);
+            uint8_t* minf = NULL;
+            size_t minf_len = 0u;
+            CHECK(57u + (size_t)midat == mv.byte_len && midat > 65535u &&
+                  mp[43] == 0x00u && /* first stored block BFINAL=0 */
+                  scar_deflate_inflate_raw(mp + 43u, (size_t)midat - 6u, &minf, &minf_len, mraw_exp + 64u) == 0 &&
+                  minf != NULL && minf_len == mraw_exp,
+                  "T21-7 multi-block stored DEFLATE (>65535B) round-trip inflate");
+            uint32_t s1 = 1u, s2 = 0u;
+            for (size_t i = 0u; i < minf_len; ++i) { s1 = (s1 + minf[i]) % 65521u; s2 = (s2 + s1) % 65521u; }
+            /* Sparse fallback check: pixel (MR-1, MC-2) has value 2.0 in [0, 100], must be mid-gray (not saturated 255!) */
+            const uint8_t* last_row = minf + (size_t)(MR - 1u) * (1u + (size_t)(3u * MC + 8u) * 3u) + 1u;
+            uint8_t g_mid = last_row[(size_t)(MC - 2u) * 3u];
+            CHECK(scar_ld_be32(mp + 37u + midat) == ((s2 << 16) | s1) &&
+                  g_mid > 0u && g_mid < 255u,
+                  "T21-7 multi-block Adler-32 & sparse dynamic-range fallback");
+            free(minf);
+            scar_mmap_close(&mv);
+            unlink(png_p);
+            free(mb_o);
+            free(mb_r);
+        }
+
+        /* Extreme geometries & degenerate fields: 1x1, 1x4096, 4096x1, all-NaN, all-Inf, all-zero, +FLT_MAX vs -FLT_MAX */
+        {
+            float one_o = FLT_MAX, one_r = -FLT_MAX;
+            CHECK(scar_io_write_comparison_png_f32(png_p, &one_o, &one_r, 1u, 1u, 512u) == 0 &&
+                  scar_mmap_open(png_p, 0, &mv) == 0 && mv.byte_len >= 67u &&
+                  scar_ld_be32((const uint8_t*)mv.base_ptr + 16u) == 11u &&
+                  scar_ld_be32((const uint8_t*)mv.base_ptr + 20u) == 1u,
+                  "T21-7 1x1 +FLT_MAX/-FLT_MAX PNG");
+            scar_mmap_close(&mv);
+            unlink(png_p);
+
+            float* strip = (float*)calloc(4096u, sizeof(float));
+            CHECK(strip != NULL, "T21-7 alloc strip");
+            CHECK(scar_io_write_comparison_png_f32(png_p, strip, strip, 1u, 4096u, 512u) == 0 &&
+                  scar_mmap_open(png_p, 0, &mv) == 0 && mv.byte_len >= 67u &&
+                  scar_ld_be32((const uint8_t*)mv.base_ptr + 16u) == 3u * 512u + 8u &&
+                  scar_ld_be32((const uint8_t*)mv.base_ptr + 20u) == 1u,
+                  "T21-7 extreme 1x4096 all-zero PNG");
+            scar_mmap_close(&mv);
+            unlink(png_p);
+
+            for (size_t i = 0u; i < 4096u; ++i) scar_st_u32(&strip[i], 0x7F800001u); /* all sNaN */
+            CHECK(scar_io_write_comparison_png_f32(png_p, strip, strip, 4096u, 1u, 512u) == 0 &&
+                  scar_mmap_open(png_p, 0, &mv) == 0 && mv.byte_len >= 67u &&
+                  scar_ld_be32((const uint8_t*)mv.base_ptr + 16u) == 11u &&
+                  scar_ld_be32((const uint8_t*)mv.base_ptr + 20u) == 512u,
+                  "T21-7 extreme 4096x1 all-sNaN PNG");
+            scar_mmap_close(&mv);
+            unlink(png_p);
+
+            for (size_t i = 0u; i < 16u; ++i) strip[i] = (float)INFINITY;
+            CHECK(scar_io_write_comparison_png_f32(png_p, strip, strip, 4u, 4u, 512u) == 0,
+                  "T21-7 all-Inf PNG");
+            unlink(png_p);
+            free(strip);
+        }
+    }
+
+    printf("[PASS] T21: Fail-Closed NPY (v1/v2/v3, 12 dtypes, LE/BE), Magic Format Detector, NetCDF-3 Auto-Var, FP64 Metrics & Zero-Dep PNG\n");
     return 0;
 }
 

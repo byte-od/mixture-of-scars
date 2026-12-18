@@ -488,8 +488,7 @@ static inline int scar_test_write_npy_file(
     buf[6] = ver_major;
     buf[7] = ver_minor;
     if (ver_major == 1u) {
-        buf[8] = (uint8_t)(dict_len & 0xFFu);
-        buf[9] = (uint8_t)((dict_len >> 8) & 0xFFu);
+        scar_st_le16(buf + 8u, (uint16_t)dict_len);
     } else {
         buf[8]  = (uint8_t)(dict_len & 0xFFu);
         buf[9]  = (uint8_t)((dict_len >> 8) & 0xFFu);

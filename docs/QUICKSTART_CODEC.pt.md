@@ -35,6 +35,9 @@ O `scar-cli` detecta automaticamente **FITS** (Primary HDU + MEF `IMAGE`/`SCI`, 
 # Imagem FITS 2D (ex.: JWST MIRI, eROSITA DR1, Spitzer, Bolocam) — padrão D4 VQ4:
 ./native/build/scar-cli bench-file sua_imagem.fits
 
+# Preview visual PNG opcional sem dependências ([Original | Reconstruído | |Erro|], escala asinh, NaNs em ciano):
+./native/build/scar-cli bench-file sua_imagem.fits --preview-png preview.png
+
 # Maior taxa de compressão com o reticulado Gosset E8 (1.000 bpw):
 ./native/build/scar-cli bench-file sua_imagem.fits --codec e8
 
@@ -142,7 +145,7 @@ cc -std=c11 -O3 exemplo.c $(pkg-config --cflags --libs scar_codec) -Wl,-rpath,"$
 
 ## 5. Suíte Adversarial Offline, Streaming em RAM Constante $O(1)$ (`SCache`) e Benchmark Público
 
-- **Executar a Suíte Adversarial Offline (Zero Downloads — `21` Gates, `47.393` Asserções Determinísticas):**
+- **Executar a Suíte Adversarial Offline (Zero Downloads — `21` Gates, `47.411` Asserções Determinísticas):**
   ```bash
   (cd native && ./build/test_scar_scientific_adversarial)
   ```

@@ -1999,3 +1999,346 @@ int scar_sci_eval_metrics_f32(
     }
     return 0;
 }
+
+/* ============================================================================
+ * 10. Zero-Dependency C11 Scientific Comparison PNG Writer (RFC 2083 / 1950 / 1951)
+ *     [ Original (asinh) | Reconstructed (asinh) | Abs Error |orig - recon| ]
+ * ============================================================================ */
+
+static inline uint8_t png_f64_to_u8(double t) {
+    if (!scar_isfinite_f64(t) || t <= 0.0) return 0u;
+    if (t >= 1.0) return 255u;
+    long v = lrint(t * 255.0);
+    if (v < 0L) return 0u;
+    if (v > 255L) return 255u;
+    return (uint8_t)v;
+}
+
+static inline void png_error_colormap(double te, uint8_t rgb[3]) {
+    if (!scar_isfinite_f64(te) || te <= 0.0) {
+        rgb[0] = 0u; rgb[1] = 0u; rgb[2] = 0u;
+        return;
+    }
+    if (te > 1.0) te = 1.0;
+    /* 5-stop perceptual heat ramp (Inferno-inspired, pure black at exact 0.0 error) */
+    static const double stops[5][3] = {
+        {   8.0,   6.0,  36.0 },
+        {  88.0,  16.0, 110.0 },
+        { 188.0,  55.0,  84.0 },
+        { 249.0, 142.0,   9.0 },
+        { 252.0, 255.0, 164.0 }
+    };
+    double s = te * 4.0;
+    size_t idx = (s >= 4.0) ? 3u : (size_t)s;
+    double frac = s - (double)idx;
+    for (int c = 0; c < 3; ++c) {
+        double val = stops[idx][c] + frac * (stops[idx + 1u][c] - stops[idx][c]);
+        long iv = lrint(val);
+        rgb[c] = (uint8_t)((iv < 0L) ? 0L : ((iv > 255L) ? 255L : iv));
+    }
+}
+
+static uint32_t png_adler32(const uint8_t* data, size_t len) {
+    uint32_t s1 = 1u;
+    uint32_t s2 = 0u;
+    size_t off = 0u;
+    while (off < len) {
+        size_t chunk = len - off;
+        if (chunk > 5552u) chunk = 5552u;
+        for (size_t i = 0u; i < chunk; ++i) {
+            s1 += (uint32_t)data[off + i];
+            s2 += s1;
+        }
+        s1 %= 65521u;
+        s2 %= 65521u;
+        off += chunk;
+    }
+    return (s2 << 16) | s1;
+}
+
+static inline double png_map_asinh01(double v, double lo, double span, double soft, double denom) {
+    if (span <= 0.0 || !scar_isfinite_f64(denom) || denom <= 0.0) {
+        if (v == lo) return (lo == 0.0) ? 0.0 : 0.5;
+        return (v > lo) ? 1.0 : 0.0;
+    }
+    if (v <= lo) return 0.0;
+    double t = asinh((v - lo) / soft) / denom;
+    if (!scar_isfinite_f64(t) || t <= 0.0) return 0.0;
+    return (t >= 1.0) ? 1.0 : t;
+}
+
+int scar_io_write_comparison_png_f32(
+    const char* out_png_path,
+    const float* orig,
+    const float* recon,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t max_panel_dim
+) {
+    if (out_png_path == NULL || out_png_path[0] == '\0' ||
+        orig == NULL || recon == NULL || rows == 0u || cols == 0u) {
+        return -1;
+    }
+
+    size_t in_bytes = 0u;
+    if (scar_checked_mul3_sz((size_t)rows, (size_t)cols, sizeof(float), &in_bytes) != 0) return -1;
+    size_t numel = (size_t)rows * (size_t)cols;
+
+    uint32_t cap_dim = (max_panel_dim == 0u) ? 512u
+                     : ((max_panel_dim > 2048u) ? 2048u : max_panel_dim);
+    uint32_t ph = rows;
+    uint32_t pw = cols;
+    if (rows > cap_dim || cols > cap_dim) {
+        uint32_t max_side = (rows >= cols) ? rows : cols;
+        ph = (uint32_t)(((uint64_t)rows * (uint64_t)cap_dim + (uint64_t)(max_side / 2u)) / (uint64_t)max_side);
+        pw = (uint32_t)(((uint64_t)cols * (uint64_t)cap_dim + (uint64_t)(max_side / 2u)) / (uint64_t)max_side);
+        if (ph == 0u) ph = 1u;
+        if (pw == 0u) pw = 1u;
+        if (ph > cap_dim) ph = cap_dim;
+        if (pw > cap_dim) pw = cap_dim;
+    }
+
+    const uint32_t sep_w = 4u;
+    const uint32_t total_w = 3u * pw + 2u * sep_w;
+    const uint32_t total_h = ph;
+
+    /* 1. Deterministic subsampling for robust p1 / p99.5 asinh scaling (Law-7 sNaN-safe) */
+    const size_t max_samp = 16384u;
+    double* samp_v = (double*)malloc(max_samp * sizeof(double));
+    double* samp_e = (double*)malloc(max_samp * sizeof(double));
+    if (!samp_v || !samp_e) {
+        free(samp_v);
+        free(samp_e);
+        return -1;
+    }
+
+    size_t n_sv = 0u;
+    size_t n_se = 0u;
+    double max_se = 0.0;
+    size_t step = (numel > max_samp) ? ((numel - 1u) / max_samp + 1u) : 1u;
+    for (size_t idx = 0u; idx < numel && n_sv < max_samp; ) {
+        uint32_t ob = scar_ld_u32(&orig[idx]);
+        if ((ob & 0x7FFFFFFFu) < 0x7F800000u) {
+            double ov = (double)scar_bits_to_f32(ob);
+            samp_v[n_sv++] = ov;
+
+            uint32_t rb = scar_ld_u32(&recon[idx]);
+            if ((rb & 0x7FFFFFFFu) < 0x7F800000u && n_se < max_samp) {
+                double err = fabs(ov - (double)scar_bits_to_f32(rb));
+                samp_e[n_se++] = err;
+                if (err > max_se) max_se = err;
+            }
+        }
+        if (numel - idx <= step) break;
+        idx += step;
+    }
+
+    double v_lo = 0.0, v_span = 0.0, v_soft = 1.0, v_denom = 0.0;
+    if (n_sv > 0u) {
+        qsort(samp_v, n_sv, sizeof(double), scar_cmp_f64_asc);
+        size_t i_lo = (size_t)((double)(n_sv - 1u) * 0.01);
+        size_t i_hi = (size_t)((double)(n_sv - 1u) * 0.995);
+        v_lo = samp_v[i_lo];
+        double v_hi = samp_v[i_hi];
+        v_span = v_hi - v_lo;
+        /* Sparse-field fallback (e.g. >99.5% zeros in X-ray photon maps): span full finite [min, max] */
+        if (v_span <= 0.0 || !scar_isfinite_f64(v_span)) {
+            v_lo = samp_v[0];
+            v_hi = samp_v[n_sv - 1u];
+            v_span = v_hi - v_lo;
+        }
+        if (v_span > 0.0 && scar_isfinite_f64(v_span)) {
+            v_soft = fmax(v_span * 0.05, 1e-300);
+            v_denom = asinh(v_span / v_soft);
+        }
+    }
+
+    double e_hi = 0.0, e_soft = 1.0, e_denom = 0.0;
+    if (n_se > 0u) {
+        qsort(samp_e, n_se, sizeof(double), scar_cmp_f64_asc);
+        size_t i_ehi = (size_t)((double)(n_se - 1u) * 0.995);
+        e_hi = fmax(samp_e[i_ehi], max_se * 0.25);
+        if (e_hi > 0.0 && scar_isfinite_f64(e_hi)) {
+            e_soft = fmax(e_hi * 0.05, 1e-300);
+            e_denom = asinh(e_hi / e_soft);
+        }
+    }
+    free(samp_v);
+    free(samp_e);
+
+    /* 2. Allocate raw PNG scanlines (filter byte 0x00 + RGB per pixel) */
+    size_t rgb_row = 0u, scan_stride = 0u, raw_len = 0u;
+    if (scar_checked_mul_sz((size_t)total_w, 3u, &rgb_row) != 0 ||
+        scar_checked_add_sz(rgb_row, 1u, &scan_stride) != 0 ||
+        scar_checked_mul_sz((size_t)total_h, scan_stride, &raw_len) != 0) {
+        return -1;
+    }
+
+    uint8_t* raw_scan = (uint8_t*)malloc(raw_len);
+    if (!raw_scan) return -1;
+
+    for (uint32_t py = 0u; py < ph; ++py) {
+        uint8_t* row_ptr = raw_scan + (size_t)py * scan_stride;
+        row_ptr[0] = 0u; /* PNG filter type 0 (None) */
+        uint8_t* px_base = row_ptr + 1u;
+        uint32_t r = (uint32_t)(((uint64_t)py * (uint64_t)rows) / (uint64_t)ph);
+        if (r >= rows) r = rows - 1u;
+        size_t row_off = (size_t)r * (size_t)cols;
+
+        for (uint32_t px = 0u; px < pw; ++px) {
+            uint32_t c = (uint32_t)(((uint64_t)px * (uint64_t)cols) / (uint64_t)pw);
+            if (c >= cols) c = cols - 1u;
+            size_t idx = row_off + (size_t)c;
+
+            uint32_t ob = scar_ld_u32(&orig[idx]);
+            uint32_t rb = scar_ld_u32(&recon[idx]);
+            uint32_t ob_abs = ob & 0x7FFFFFFFu;
+            uint32_t rb_abs = rb & 0x7FFFFFFFu;
+
+            uint8_t c_orig[3], c_rec[3], c_err[3];
+
+            if (ob_abs > 0x7F800000u) {
+                /* Original NaN -> cyan; preserved NaN -> cyan, lost NaN -> orange-red */
+                c_orig[0] = 0u; c_orig[1] = 196u; c_orig[2] = 224u;
+                if (rb_abs > 0x7F800000u) {
+                    c_rec[0] = 0u; c_rec[1] = 196u; c_rec[2] = 224u;
+                    c_err[0] = 0u; c_err[1] = 110u; c_err[2] = 130u;
+                } else {
+                    c_rec[0] = 255u; c_rec[1] = 96u; c_rec[2] = 32u;
+                    c_err[0] = 255u; c_err[1] = 32u; c_err[2] = 32u;
+                }
+            } else if (ob_abs == 0x7F800000u) {
+                /* Original +-Inf -> electric blue */
+                c_orig[0] = 48u; c_orig[1] = 128u; c_orig[2] = 255u;
+                if (rb == ob) {
+                    c_rec[0] = 48u; c_rec[1] = 128u; c_rec[2] = 255u;
+                    c_err[0] = 0u; c_err[1] = 0u; c_err[2] = 0u;
+                } else {
+                    c_rec[0] = 255u; c_rec[1] = 32u; c_rec[2] = 32u;
+                    c_err[0] = 255u; c_err[1] = 32u; c_err[2] = 32u;
+                }
+            } else {
+                double ov = (double)scar_bits_to_f32(ob);
+                uint8_t g_o = png_f64_to_u8(png_map_asinh01(ov, v_lo, v_span, v_soft, v_denom));
+                c_orig[0] = g_o; c_orig[1] = g_o; c_orig[2] = g_o;
+
+                if (rb_abs >= 0x7F800000u) {
+                    /* Spurious non-finite on finite input -> bright red alert */
+                    c_rec[0] = 255u; c_rec[1] = 32u; c_rec[2] = 32u;
+                    c_err[0] = 255u; c_err[1] = 32u; c_err[2] = 32u;
+                } else {
+                    double rv = (double)scar_bits_to_f32(rb);
+                    uint8_t g_r = png_f64_to_u8(png_map_asinh01(rv, v_lo, v_span, v_soft, v_denom));
+                    c_rec[0] = g_r; c_rec[1] = g_r; c_rec[2] = g_r;
+
+                    double err = fabs(ov - rv);
+                    double te = 0.0;
+                    if (err > 0.0) {
+                        if (e_hi > 0.0 && e_denom > 0.0) {
+                            te = asinh(err / e_soft) / e_denom;
+                            if (!scar_isfinite_f64(te) || te > 1.0) te = 1.0;
+                        } else {
+                            te = 1.0;
+                        }
+                    }
+                    png_error_colormap(te, c_err);
+                }
+            }
+
+            size_t x0 = (size_t)px * 3u;
+            size_t x1 = (size_t)(pw + sep_w + px) * 3u;
+            size_t x2 = (size_t)(2u * pw + 2u * sep_w + px) * 3u;
+            px_base[x0 + 0u] = c_orig[0]; px_base[x0 + 1u] = c_orig[1]; px_base[x0 + 2u] = c_orig[2];
+            px_base[x1 + 0u] = c_rec[0];  px_base[x1 + 1u] = c_rec[1];  px_base[x1 + 2u] = c_rec[2];
+            px_base[x2 + 0u] = c_err[0];  px_base[x2 + 1u] = c_err[1];  px_base[x2 + 2u] = c_err[2];
+        }
+
+        /* Vertical dark-slate dividers between panels */
+        for (uint32_t s = 0u; s < sep_w; ++s) {
+            size_t d1 = (size_t)(pw + s) * 3u;
+            size_t d2 = (size_t)(2u * pw + sep_w + s) * 3u;
+            px_base[d1 + 0u] = 48u; px_base[d1 + 1u] = 52u; px_base[d1 + 2u] = 60u;
+            px_base[d2 + 0u] = 48u; px_base[d2 + 1u] = 52u; px_base[d2 + 2u] = 60u;
+        }
+    }
+
+    /* 3. Wrap raw scanlines in RFC 1950/1951 uncompressed zlib stored blocks + PNG chunks */
+    size_t n_blocks = (raw_len - 1u) / 65535u + 1u;
+    size_t blk_hdrs = 0u, zlib_body = 0u, zlib_len = 0u, png_len = 0u;
+    if (scar_checked_mul_sz(n_blocks, 5u, &blk_hdrs) != 0 ||
+        scar_checked_add_sz(raw_len, blk_hdrs, &zlib_body) != 0 ||
+        scar_checked_add_sz(zlib_body, 6u, &zlib_len) != 0 ||
+        zlib_len > (size_t)0x7FFFFFFFu ||
+        scar_checked_add_sz(zlib_len, 8u + 25u + 12u + 12u, &png_len) != 0) {
+        free(raw_scan);
+        return -1;
+    }
+
+    uint8_t* png_buf = (uint8_t*)malloc(png_len);
+    if (!png_buf) {
+        free(raw_scan);
+        return -1;
+    }
+
+    size_t pos = 0u;
+    /* PNG signature */
+    static const uint8_t png_sig[8] = { 0x89u, 'P', 'N', 'G', '\r', '\n', 0x1Au, '\n' };
+    memcpy(png_buf + pos, png_sig, 8u);
+    pos += 8u;
+
+    /* IHDR chunk (13 bytes payload) */
+    scar_st_be32(png_buf + pos, 13u);
+    pos += 4u;
+    uint8_t* ihdr_type = png_buf + pos;
+    memcpy(png_buf + pos, "IHDR", 4u);
+    pos += 4u;
+    scar_st_be32(png_buf + pos, total_w); pos += 4u;
+    scar_st_be32(png_buf + pos, total_h); pos += 4u;
+    png_buf[pos++] = 8u; /* bit depth */
+    png_buf[pos++] = 2u; /* color type: Truecolor RGB */
+    png_buf[pos++] = 0u; /* compression method: deflate */
+    png_buf[pos++] = 0u; /* filter method: adaptive */
+    png_buf[pos++] = 0u; /* interlace: none */
+    scar_st_be32(png_buf + pos, scar_crc32_compute(ihdr_type, 17u, 0u));
+    pos += 4u;
+
+    /* IDAT chunk (zlib header + stored DEFLATE blocks + Adler-32) */
+    scar_st_be32(png_buf + pos, (uint32_t)zlib_len);
+    pos += 4u;
+    uint8_t* idat_type = png_buf + pos;
+    memcpy(png_buf + pos, "IDAT", 4u);
+    pos += 4u;
+    png_buf[pos++] = 0x78u; /* CMF: CM=8, CINFO=7 */
+    png_buf[pos++] = 0x01u; /* FLG: FCHECK=1 ((0x7801 % 31) == 0) */
+    size_t rem = raw_len;
+    size_t src_off = 0u;
+    while (rem > 0u) {
+        uint16_t blen = (rem > 65535u) ? 65535u : (uint16_t)rem;
+        uint16_t nlen = (uint16_t)(~blen);
+        png_buf[pos++] = (rem <= 65535u) ? 0x01u : 0x00u; /* BFINAL | BTYPE=00 (stored) */
+        scar_st_le16(png_buf + pos, blen); pos += 2u;
+        scar_st_le16(png_buf + pos, nlen); pos += 2u;
+        memcpy(png_buf + pos, raw_scan + src_off, (size_t)blen);
+        pos += (size_t)blen;
+        src_off += (size_t)blen;
+        rem -= (size_t)blen;
+    }
+    scar_st_be32(png_buf + pos, png_adler32(raw_scan, raw_len));
+    pos += 4u;
+    scar_st_be32(png_buf + pos, scar_crc32_compute(idat_type, 4u + zlib_len, 0u));
+    pos += 4u;
+
+    /* IEND chunk */
+    scar_st_be32(png_buf + pos, 0u);
+    pos += 4u;
+    uint8_t* iend_type = png_buf + pos;
+    memcpy(png_buf + pos, "IEND", 4u);
+    pos += 4u;
+    scar_st_be32(png_buf + pos, scar_crc32_compute(iend_type, 4u, 0u));
+    pos += 4u;
+
+    free(raw_scan);
+    int wrc = (pos == png_len) ? scar_write_buffer_atomic(out_png_path, png_buf, png_len) : -1;
+    free(png_buf);
+    return wrc;
+}

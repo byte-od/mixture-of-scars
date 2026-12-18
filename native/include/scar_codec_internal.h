@@ -207,6 +207,18 @@ static inline int64_t scar_ld_le_i64(const uint8_t* p) {
     return v;
 }
 
+static inline void scar_st_be32(uint8_t* p, uint32_t v) {
+    p[0] = (uint8_t)((v >> 24) & 0xFFu);
+    p[1] = (uint8_t)((v >> 16) & 0xFFu);
+    p[2] = (uint8_t)((v >> 8)  & 0xFFu);
+    p[3] = (uint8_t)(v & 0xFFu);
+}
+
+static inline void scar_st_le16(uint8_t* p, uint16_t v) {
+    p[0] = (uint8_t)(v & 0xFFu);
+    p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
 /* Single-source 64-byte container header CRC32 sealing (payload_crc32 + 60B hdr_crc32 + 64B copy).
  * Fail-closed: ignores invalid pointers or total_len < 64u without OOB reads/writes; safe for in-place/overlapping dst & hdr_64b. */
 static inline void scar_seal_header64_crc32(

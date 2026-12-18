@@ -35,8 +35,9 @@ static void print_usage(const char* prog) {
     printf("                 2D scientific files default to SC2DSCAR v2 O(1) gather; bare --rows/--cols on raw .bin uses SC2DSCAR v3.)\n");
     printf("  %s bench-file <in.fits|.nc|.npy|.bin> [--codec d4|e8|--vq4|--e8] [--lossless] [--rel-err <tol>] [--abs-tol <f64>]\n", prog);
     printf("                [--max-spikes <N>] [--scar-rank <0..64>] [--spectral-rank <K>] [--var <nc3_var>] [--raw]\n");
-    printf("                [--rows <R> --cols <C> | --nd <D0,D1,...>] [--gather-iters <N>] [--out <out.scar>]\n");
-    printf("                (End-to-end scientific codec benchmark: ratio, RMSE/Rel-RMSE/MaxErr/SNR, NaN & zero isolation, O(1) gather/strip.)\n");
+    printf("                [--rows <R> --cols <C> | --nd <D0,D1,...>] [--gather-iters <N>] [--out <out.scar>] [--preview-png <out.png>]\n");
+    printf("                (End-to-end scientific codec benchmark: ratio, RMSE/Rel-RMSE/MaxErr/SNR, NaN & zero isolation, O(1) gather/strip,\n");
+    printf("                 and optional 3-panel [Original | Reconstructed | |Error|] zero-dep PNG preview for 2D/3D+ inputs.)\n");
     printf("  %s decompress <in.scar|.scarnd|.szr6> <out_f32.bin>\n", prog);
     printf("  %s gather     <in_sci2d.scar> <out_blk64.bin> --row <R> --col-block <CB>\n", prog);
     printf("  %s build-v9   <out.sfield.scar> [--dim <D>] [--cycles <M>] [--scar-rank <R>]\n", prog);
@@ -615,6 +616,7 @@ static int cmd_bench_file(int argc, char** argv) {
     }
     const char* in_path = argv[2];
     const char* out_path = NULL;
+    const char* preview_png_path = NULL;
     int lossless = 0;
     uint32_t gather_iters = 4096u;
     ScarCliSciOpts o;
@@ -632,6 +634,10 @@ static int cmd_bench_file(int argc, char** argv) {
             lossless = 1;
         } else if (strcmp(argv[i], "--out") == 0) {
             if (scar_cli_parse_path_arg("Error:", "--out", argc, argv, &i, &out_path) != 0) {
+                return 1;
+            }
+        } else if (strcmp(argv[i], "--preview-png") == 0) {
+            if (scar_cli_parse_path_arg("Error:", "--preview-png", argc, argv, &i, &preview_png_path) != 0) {
                 return 1;
             }
         } else if (strcmp(argv[i], "--gather-iters") == 0) {
@@ -659,9 +665,14 @@ static int cmd_bench_file(int argc, char** argv) {
         fprintf(stderr, "Error: '--lossless' cannot be combined with '--rel-err', '--abs-tol', or '--max-spikes'\n");
         return 1;
     }
-    if (out_path != NULL && scar_paths_may_alias(in_path, out_path)) {
-        fprintf(stderr, "Error: input and '--out' paths must not alias ('%s' vs '%s')\n", in_path, out_path);
-        return 1;
+    {
+        const char* out_names[2] = { "--out", "--preview-png" };
+        const char* out_paths[2] = { out_path, preview_png_path };
+        const char* in_names[1]  = { "input" };
+        const char* in_paths[1]  = { in_path };
+        if (scar_cli_check_path_aliasing("Error:", out_names, out_paths, 2u, in_names, in_paths, 1u) != 0) {
+            return 1;
+        }
     }
 
     ScarCliLoadedInput inp;
@@ -681,8 +692,8 @@ static int cmd_bench_file(int argc, char** argv) {
         return 1;
     }
     if (!o.has_rows && !o.has_nd &&
-        (o.has_abs_tol || o.has_max_spikes || o.has_scar_rank)) {
-        fprintf(stderr, "Error: '--abs-tol', '--max-spikes', and '--scar-rank' require 2D/3D+ input (or --rows/--cols / --nd)\n");
+        (o.has_abs_tol || o.has_max_spikes || o.has_scar_rank || preview_png_path != NULL)) {
+        fprintf(stderr, "Error: '--abs-tol', '--max-spikes', '--scar-rank', and '--preview-png' require 2D/3D+ input (or --rows/--cols / --nd)\n");
         cli_loaded_input_free(&inp);
         return 1;
     }
@@ -964,6 +975,61 @@ static int cmd_bench_file(int argc, char** argv) {
             goto cleanup;
         }
         printf("Saved       : %s (%zu B)\n", out_path, enc_len);
+    }
+    if (preview_png_path != NULL) {
+        const float* pv_orig = inp.data;
+        const float* pv_rec = dec_buf;
+        uint32_t pv_rows = 0u, pv_cols = 0u;
+        size_t pv_plane_idx = 0u, pv_total_planes = 1u;
+        if (o.has_nd) {
+            if (eff_ndim < 3u) {
+                fprintf(stderr, "Error: invalid N-D shape for PNG preview\n");
+                goto cleanup;
+            }
+            uint64_t h_dim = eff_shape[eff_ndim - 2u];
+            uint64_t w_dim = eff_shape[eff_ndim - 1u];
+            if (h_dim == 0ULL || h_dim > (uint64_t)UINT32_MAX ||
+                w_dim == 0ULL || w_dim > (uint64_t)UINT32_MAX) {
+                fprintf(stderr, "Error: 3D/N-D spatial dimensions exceed PNG preview limits\n");
+                goto cleanup;
+            }
+            for (uint32_t d = 0u; d + 2u < eff_ndim; ++d) {
+                size_t dim_sz = (size_t)eff_shape[d];
+                size_t prod = 0u;
+                if (eff_shape[d] == 0ULL || (uint64_t)dim_sz != eff_shape[d] ||
+                    scar_checked_mul_sz(pv_total_planes, dim_sz, &pv_total_planes) != 0 ||
+                    scar_checked_mul_sz(pv_plane_idx, dim_sz, &prod) != 0 ||
+                    scar_checked_add_sz(prod, dim_sz / 2u, &pv_plane_idx) != 0) {
+                    fprintf(stderr, "Error: 3D/N-D leading dimensions exceed PNG preview limits\n");
+                    goto cleanup;
+                }
+            }
+            pv_rows = (uint32_t)h_dim;
+            pv_cols = (uint32_t)w_dim;
+            size_t sp_stride = 0u, slice_off = 0u;
+            if (scar_checked_mul_sz((size_t)pv_rows, (size_t)pv_cols, &sp_stride) != 0 ||
+                scar_checked_mul_sz(pv_plane_idx, sp_stride, &slice_off) != 0 ||
+                !scar_range_in_bounds_u64((uint64_t)slice_off, (uint64_t)sp_stride, (uint64_t)inp.numel)) {
+                fprintf(stderr, "Error: 3D/N-D slice offset out of bounds for PNG preview\n");
+                goto cleanup;
+            }
+            pv_orig = inp.data + slice_off;
+            pv_rec = dec_buf + slice_off;
+        } else {
+            pv_rows = o.rows;
+            pv_cols = o.cols;
+        }
+        if (scar_io_write_comparison_png_f32(preview_png_path, pv_orig, pv_rec, pv_rows, pv_cols, 512u) != 0) {
+            fprintf(stderr, "Error: failed writing PNG preview '%s'\n", preview_png_path);
+            goto cleanup;
+        }
+        if (o.has_nd) {
+            printf("Preview PNG : %s (slice %zu/%zu [%ux%u] | [Original | Reconstructed | |Error|], asinh)\n",
+                   preview_png_path, pv_plane_idx, pv_total_planes, pv_rows, pv_cols);
+        } else {
+            printf("Preview PNG : %s ([%ux%u] | [Original | Reconstructed | |Error|], asinh)\n",
+                   preview_png_path, pv_rows, pv_cols);
+        }
     }
     rc = 0;
 

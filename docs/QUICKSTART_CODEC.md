@@ -35,6 +35,9 @@ cmake --install build_scar
 # 2D FITS image (e.g., JWST MIRI, eROSITA DR1, Spitzer, Bolocam) — D4 VQ4 default:
 ./native/build/scar-cli bench-file your_image.fits
 
+# Optional zero-dep 3-panel visual comparison PNG ([Original | Reconstructed | |Error|], asinh scale, NaNs in cyan):
+./native/build/scar-cli bench-file your_image.fits --preview-png preview.png
+
 # Higher compression ratio with Gosset E8 lattice (1.000 bpw):
 ./native/build/scar-cli bench-file your_image.fits --codec e8
 
@@ -142,7 +145,7 @@ cc -std=c11 -O3 example.c $(pkg-config --cflags --libs scar_codec) -Wl,-rpath,"$
 
 ## 5. Offline Adversarial Suite, Constant-RAM $O(1)$ Streaming (`SCache`) & Public Benchmark Suite
 
-- **Run the Offline Adversarial Suite (Zero Downloads — `21` Gates, `47,393` Deterministic Assertions):**
+- **Run the Offline Adversarial Suite (Zero Downloads — `21` Gates, `47,411` Deterministic Assertions):**
   ```bash
   (cd native && ./build/test_scar_scientific_adversarial)
   ```
