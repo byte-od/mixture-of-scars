@@ -37,6 +37,7 @@ jobs:
           test ! -e "${PWD}/native/build_cmake_install/include/scar/scar_codec_internal.h"
           test ! -e "${PWD}/native/build_cmake_install/include/scar/scar_cli_args.h"
           test -f "${PWD}/native/build_cmake_install/lib/pkgconfig/scar_codec.pc"
+          grep -Fxq 'Version: 7.2.1' "${PWD}/native/build_cmake_install/lib/pkgconfig/scar_codec.pc"
           RAW_LIBDIR="$(awk -F= '/^libdir=/{print $2; exit}' "${PWD}/native/build_cmake_install/lib/pkgconfig/scar_codec.pc")"
           PC_LIBDIR="${RAW_LIBDIR//\$\{exec_prefix\}/${PWD}/native/build_cmake_install}"
           printf '#include "scar_scientific_codec.h"\n#include "scar_physics_lab.h"\nint main(void){ScarSci2DConfig c;scar_sci2d_default_config(&c,SCAR_SCI2D_CODEC_D4_VQ4);return (int)scar_io_detect_scientific_format_bytes((const uint8_t*)"\\x93NUMPY",6)!=SCAR_SCI_FMT_NPY;}\n' > native/build_cmake/pc_smoke.c
@@ -88,7 +89,7 @@ jobs:
           test ! -e "${PWD}/native/build_cmake_install/include/scar/scar_codec_internal.h"
           test ! -e "${PWD}/native/build_cmake_install/include/scar/scar_cli_args.h"
           PC_DIR="$(dirname "$(find "${PWD}/native/build_cmake_install" -name scar_codec.pc | head -n 1)")"
-          PKG_CONFIG_PATH="${PC_DIR}" pkg-config --exists --atleast-version=7.2.0 scar_codec
+          PKG_CONFIG_PATH="${PC_DIR}" pkg-config --exists --atleast-version=7.2.1 scar_codec
           PKG_CONFIG_PATH="${PC_DIR}" pkg-config --cflags --libs scar_codec | grep -Fq -- '-lscar_codec'
           PC_INCDIR="$(PKG_CONFIG_PATH="${PC_DIR}" pkg-config --variable=includedir scar_codec)"
           PC_LIBDIR="$(PKG_CONFIG_PATH="${PC_DIR}" pkg-config --variable=libdir scar_codec)"

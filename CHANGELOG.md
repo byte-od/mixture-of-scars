@@ -2,6 +2,20 @@
 
 All notable changes to the sovereign native `Mixture of Scars (MoS)`, `SCache O(1)`, `ScarField`, and `Scientific ScarCodec` stack (`native/`) and its historical research archive (`legacy/`) are documented in this file.
 
+## [7.2.1] — 2026-12-18 (Community Codec Readiness: Fail-Closed `.npy` Loader, `scar-cli bench-file`, CMake `install()`/`pkg-config`, 60-Second Quickstart & DRY-First Hardening — `CLEAN_ZERO_BUGS` × 3)
+
+### Added & Hardened
+- **Zero-Dependency Scientific Input Loader & Single-Command User Benchmarking (`scar-cli bench-file`):**
+  - Added fail-closed `.npy` v1.0/v2.0/v3.0 loader (`scar_io_load_npy_f32` in `native/src/physics/scar_physics_io.c`) covering 12 LE/BE numeric dtypes (`b1/i1/u1/i2/u2/i4/u4/i8/u8/f2/f4/f8`), 1D–4D shapes, and Law-7 `0-ULP` raw bit preservation on `<f4` (`-0.0f`, `sNaN`, `qNaN`, `±Inf`, subnormals), plus magic-byte format auto-detection (`scar_io_detect_scientific_format_bytes`, `scar_io_load_scientific_array_f32`) with fail-closed rejection on HDF5/NetCDF-4/CDF-5 and malformed recognized scientific files.
+  - Added `scar-cli bench-file <file>` and direct `.fits`/`.nc`/`.npy` auto-detection in `scar-cli compress`, measuring compression ratio, CRC32 verification, FP64 RMSE/Rel-RMSE/$L_\infty$/SNR (`scar_sci_eval_metrics_f32`), raw `NaN` & zero-bleed preservation, and $O(1)$ random block gather / 3D voxel strip latency in a single command, with bit-for-bit default `max_scar_rank = 16` parity between `bench-file` and `compress` (Gate 22).
+- **CMake `install()`, `pkg-config` (`scar_codec.pc`) & 60-Second Community Quickstart:**
+  - Added `install()` rules for libraries, CLIs, optional `scar.metallib`, a self-contained 9-file public header closure (`SCAR_PUBLIC_HEADERS`, excluding `scar_codec_internal.h` and `scar_cli_args.h`), and `native/cmake/scar_codec.pc.in` in `native/CMakeLists.txt` (`VERSION 7.2.1`), verified end-to-end on both `macOS` and `Ubuntu` CI (`cmake --install`, `pkg-config`, external `pc_smoke.c` compile/link/run, and `otool -L`/`ldd`).
+  - Added [`docs/QUICKSTART_CODEC.md`](docs/QUICKSTART_CODEC.md) (60-second build, `bench-file`, `compress`/`gather`/`decompress`, and `pkg-config` C11 integration guide).
+- **DRY-First & Adversarial Hardening (`22/22` C99 · `21/21` Adversarial / `47,393` Assertions · `21/21` Metal · `1,290` DRY Symbols, `0` E3):**
+  - Centralized explicit signed LE/BE byte readers (`scar_ld_{be,le}_i{16,32,64}`) in `native/include/scar_codec_internal.h`, unified `ScarCliSciOpts` option parsing/validation in `scar_cli.c`, delegated RMSE/MaxAbs/Rel-RMSE/SNR/zero-bleed evaluation across `scar_physics_bench.c` to `scar_sci_eval_metrics_f32`, eliminated all remaining manual `SIZE_MAX / ...` divisions across `scar_cli.c`, `scar_physics_io.c`, and `scar_physics_bench.c` via `scar_checked_{add,mul,mul3}_sz`, and added Gate T21 + Gate 22 adversarial coverage.
+- **Publication Metadata & Host `sm_120` CI Probe (`83fbfac`):**
+  - Recorded the `v7.2.0` Zenodo software archive DOI (`10.5281/zenodo.25393860`) in `README.md`, `CITATION.cff`, and `NOTICE`; added the JOSS submission manuscript (`paper_latex/joss_scarcodec/paper.md` and `paper.bib`); and added a host `clang++` `sm_120` capability probe in Gate 2/5 of `verify_native_gates.sh`.
+
 ## [7.2.0] — 2026-12-18 (100% Post-Transformer `Noble-8 QMC` Readout, Expanded `SCache`/`.uscar v2` Persistence & Multi-GPU EN+PT Pipeline — `CLEAN_ZERO_BUGS` × 3)
 
 ### Added & Hardened
