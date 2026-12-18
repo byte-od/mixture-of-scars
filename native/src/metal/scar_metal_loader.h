@@ -223,4 +223,16 @@ static inline id<MTLComputePipelineState> scar_metal_make_pso_common(
     return pso;
 }
 
+/* Single-source Metal command buffer commit/wait/status check (shared by scar_metal_infer.mm & scar_scientific_metal.mm). */
+static inline int scar_metal_commit_and_wait_common(
+    id<MTLCommandBuffer> cmd,
+    int err_code
+) {
+    if (cmd == nil) return err_code;
+    [cmd commit];
+    [cmd waitUntilCompleted];
+    if ([cmd status] != MTLCommandBufferStatusCompleted) return err_code;
+    return 0;
+}
+
 #endif /* SCAR_METAL_LOADER_H */

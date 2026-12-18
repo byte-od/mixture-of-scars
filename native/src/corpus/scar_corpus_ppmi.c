@@ -119,18 +119,24 @@ int scar_shard_pack_utf8(
     }
 
     uint64_t offsets_off = 64ULL;
-    if (num_seqs + 1ULL > (UINT64_MAX - offsets_off - 63ULL) / sizeof(uint64_t)) {
+    size_t offsets_bytes = 0u;
+    uint64_t bytes_end_raw = offsets_off;
+    if (num_seqs >= (uint64_t)SIZE_MAX ||
+        scar_checked_mul_sz((size_t)(num_seqs + 1ULL), sizeof(uint64_t), &offsets_bytes) != 0 ||
+        scar_checked_add_u64(&bytes_end_raw, (uint64_t)offsets_bytes) != 0 ||
+        bytes_end_raw > UINT64_MAX - 63ULL) {
         free(offsets);
         return -1;
     }
-    uint64_t offsets_bytes_u64 = (num_seqs + 1ULL) * sizeof(uint64_t);
-    uint64_t bytes_off = SCAR_ALIGN64_U64(offsets_off + offsets_bytes_u64);
-    if ((uint64_t)corpus_len > UINT64_MAX - bytes_off - 63ULL) {
+    uint64_t offsets_bytes_u64 = (uint64_t)offsets_bytes;
+    uint64_t bytes_off = SCAR_ALIGN64_U64(bytes_end_raw);
+    uint64_t total_end_raw = bytes_off;
+    if (scar_checked_add_u64(&total_end_raw, (uint64_t)corpus_len) != 0 ||
+        total_end_raw > UINT64_MAX - 63ULL) {
         free(offsets);
         return -1;
     }
-    uint64_t total_file_bytes_u64 = SCAR_ALIGN64_U64(bytes_off + (uint64_t)corpus_len);
-    size_t offsets_bytes = (size_t)offsets_bytes_u64;
+    uint64_t total_file_bytes_u64 = SCAR_ALIGN64_U64(total_end_raw);
     size_t pad1 = (size_t)(bytes_off - (offsets_off + offsets_bytes_u64));
     size_t pad2 = (size_t)(total_file_bytes_u64 - (bytes_off + (uint64_t)corpus_len));
     static const uint8_t zeros64[64] = {0};
@@ -321,8 +327,9 @@ int scar_shard_sample_batch(
     uint8_t* out_batch,
     uint8_t* out_ooc_mask
 ) {
+    size_t bt_check = 0u;
     if (shard_mmap == NULL || shard_mmap->base_ptr == NULL || shard_mmap->byte_len < 64u ||
-        B == 0u || T == 0u || out_batch == NULL || (size_t)B > SIZE_MAX / (size_t)T) {
+        B == 0u || T == 0u || out_batch == NULL || scar_checked_mul_sz((size_t)B, (size_t)T, &bt_check) != 0) {
         return -1;
     }
     const uint8_t* base = (const uint8_t*)shard_mmap->base_ptr;
@@ -392,9 +399,10 @@ int scar_shard_sample_frontier_batch(
     uint8_t* out_ooc_mask,
     float* out_salience_opt
 ) {
+    size_t bt_check = 0u;
     if (shard_mmap == NULL || shard_mmap->base_ptr == NULL || shard_mmap->byte_len < 64u ||
         B == 0u || T == 0u || num_candidates == 0u || out_batch == NULL ||
-        (size_t)B > SIZE_MAX / (size_t)T) {
+        scar_checked_mul_sz((size_t)B, (size_t)T, &bt_check) != 0) {
         return -1;
     }
     if (num_candidates == 1u) {
@@ -464,9 +472,10 @@ int scar_shard_sample_contiguous_batch(
     uint8_t* out_ooc_mask,
     uint8_t* out_lane_reset
 ) {
+    size_t bt_check = 0u;
     if (shard_mmap == NULL || shard_mmap->base_ptr == NULL || shard_mmap->byte_len < 64u ||
         lane_cursors == NULL || B == 0u || T == 0u || out_batch == NULL ||
-        (size_t)B > SIZE_MAX / (size_t)T) {
+        scar_checked_mul_sz((size_t)B, (size_t)T, &bt_check) != 0) {
         return -1;
     }
     const uint8_t* base = (const uint8_t*)shard_mmap->base_ptr;

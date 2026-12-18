@@ -153,10 +153,7 @@ static inline void scar_test_reseal_v9_hdr_payload_only(uint8_t* base, size_t fi
     if (base == NULL || file_len < sizeof(ScarFieldHeaderV9)) return;
     ScarFieldHeaderV9 hdr;
     memcpy(&hdr, base, sizeof(hdr));
-    hdr.payload_crc32 = scar_crc32_compute(base + sizeof(ScarFieldHeaderV9),
-                                           file_len - sizeof(ScarFieldHeaderV9), 0u);
-    hdr.hdr_crc32 = scar_crc32_compute(&hdr, offsetof(ScarFieldHeaderV9, hdr_crc32), 0u);
-    memcpy(base, &hdr, sizeof(hdr));
+    scar_seal_header64_crc32(base, file_len, &hdr, &hdr.payload_crc32, &hdr.hdr_crc32);
 }
 
 static inline void scar_test_reseal_v9_crcs(uint8_t* base, size_t file_len) {
@@ -187,19 +184,14 @@ static inline void scar_test_reseal_v6_crcs(uint8_t* blob, size_t blob_len) {
     if (blob == NULL || blob_len < sizeof(ScarContainerHeaderV6)) return;
     ScarContainerHeaderV6 hdr;
     memcpy(&hdr, blob, sizeof(hdr));
-    hdr.payload_crc32 = scar_crc32_compute(blob + sizeof(ScarContainerHeaderV6), blob_len - sizeof(ScarContainerHeaderV6), 0u);
-    hdr.hdr_crc32 = scar_crc32_compute(&hdr, offsetof(ScarContainerHeaderV6, hdr_crc32), 0u);
-    memcpy(blob, &hdr, sizeof(hdr));
+    scar_seal_header64_crc32(blob, blob_len, &hdr, &hdr.payload_crc32, &hdr.hdr_crc32);
 }
 
 static inline void scar_test_reseal_uscar_v2_crcs(uint8_t* base, size_t file_len) {
     if (base == NULL || file_len < sizeof(UScarHeaderV2)) return;
     UScarHeaderV2 hdr;
     memcpy(&hdr, base, sizeof(hdr));
-    hdr.payload_crc32 = scar_crc32_compute(base + sizeof(UScarHeaderV2),
-                                           file_len - sizeof(UScarHeaderV2), 0u);
-    hdr.hdr_crc32 = scar_crc32_compute(&hdr, offsetof(UScarHeaderV2, hdr_crc32), 0u);
-    memcpy(base, &hdr, sizeof(hdr));
+    scar_seal_header64_crc32(base, file_len, &hdr, &hdr.payload_crc32, &hdr.hdr_crc32);
 }
 
 static inline int scar_test_v9_has_lid(const ScarTensorDescV9* ds, uint32_t nd, uint16_t lid) {

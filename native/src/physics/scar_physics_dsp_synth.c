@@ -17,10 +17,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
 /* ============================================================================
  * 1. Radix-2 Cooley-Tukey FFT / IFFT (FP64, Drift-Free Twiddle Refresh: L2)
  * ============================================================================ */
@@ -41,7 +37,7 @@ int scar_dsp_fft_radix2_f64(double* re, double* im, size_t n_pow2, int inverse) 
     }
     double sign = inverse ? 1.0 : -1.0;
     for (size_t len = 2u; len <= n_pow2; len <<= 1) {
-        double ang = sign * (2.0 * M_PI / (double)len);
+        double ang = sign * (2.0 * SCAR_PI_F64 / (double)len);
         double wlen_re = cos(ang);
         double wlen_im = sin(ang);
         size_t half = len >> 1;
@@ -106,7 +102,7 @@ int scar_dsp_welch_psd_f64(
 
     double win_pow = 0.0;
     for (size_t i = 0u; i < nperseg; ++i) {
-        double w = 0.5 * (1.0 - cos(2.0 * M_PI * (double)i / (double)nperseg));
+        double w = 0.5 * (1.0 - cos(2.0 * SCAR_PI_F64 * (double)i / (double)nperseg));
         win[i] = w;
         win_pow += w * w;
     }
@@ -176,8 +172,8 @@ int scar_dsp_butter4_bandpass_sos(double f_lo_hz, double f_hi_hz, double fs_hz, 
         return -1;
     }
     double two_fs = 2.0 * fs_hz;
-    double w1 = two_fs * tan(M_PI * f_lo_hz / fs_hz);
-    double w2 = two_fs * tan(M_PI * f_hi_hz / fs_hz);
+    double w1 = two_fs * tan(SCAR_PI_F64 * f_lo_hz / fs_hz);
+    double w2 = two_fs * tan(SCAR_PI_F64 * f_hi_hz / fs_hz);
     double bw = w2 - w1;
     double w0_sq = w1 * w2;
     if (!scar_isfinite_f64(bw) || !(bw > 0.0) || !scar_isfinite_f64(w0_sq) || !(w0_sq > 0.0)) return -1;
@@ -185,7 +181,7 @@ int scar_dsp_butter4_bandpass_sos(double f_lo_hz, double f_hi_hz, double fs_hz, 
     CpxD z_poles[4];
     int pi = 0;
     for (int k = 0; k < 2; ++k) {
-        double theta = M_PI * (2.0 * (double)k + 5.0) / 8.0;
+        double theta = SCAR_PI_F64 * (2.0 * (double)k + 5.0) / 8.0;
         CpxD pk = {cos(theta), sin(theta)};
         CpxD half_bw_p = {0.5 * bw * pk.re, 0.5 * bw * pk.im};
         CpxD disc = cpx_sub(cpx_mul(half_bw_p, half_bw_p), (CpxD){w0_sq, 0.0});
@@ -388,12 +384,12 @@ int scar_dsp_stalta_f32(const float* x, size_t n, uint32_t sta_len, uint32_t lta
  * ============================================================================ */
 
 static float det_golden_wave(size_t idx, uint32_t seed) {
-    const double phi = 1.6180339887498949;
+    const double phi = SCAR_GOLDEN_PHI_F64;
     double f1 = fmod((double)(seed * 7u + 3u) * phi, 1.0);
     double f2 = fmod((double)(seed * 13u + 5u) * phi * phi, 1.0);
     double ix = (double)idx;
-    return (float)(0.55 * cos(2.0 * M_PI * f1 * (ix + 0.5))
-                   + 0.45 * sin(2.0 * M_PI * f2 * (ix * 1.7 + 1.0)));
+    return (float)(0.55 * cos(2.0 * SCAR_PI_F64 * f1 * (ix + 0.5))
+                   + 0.45 * sin(2.0 * SCAR_PI_F64 * f2 * (ix * 1.7 + 1.0)));
 }
 
 int scar_synth_rfi_array_f32(
@@ -420,8 +416,8 @@ int scar_synth_rfi_array_f32(
 
     double n0 = 0.0;
     for (uint32_t r = 0u; r < n_ant; ++r) {
-        q0[r] = cos(2.0 * M_PI * ((double)r + 0.5) * 1.0 / (double)n_ant);
-        q1[r] = cos(2.0 * M_PI * ((double)r + 0.5) * 2.0 / (double)n_ant + 0.6180339887498949);
+        q0[r] = cos(2.0 * SCAR_PI_F64 * ((double)r + 0.5) * 1.0 / (double)n_ant);
+        q1[r] = cos(2.0 * SCAR_PI_F64 * ((double)r + 0.5) * 2.0 / (double)n_ant + SCAR_GOLDEN_PHI_INV_F64);
         n0 += q0[r] * q0[r];
     }
     double inv0 = 1.0 / sqrt(n0);
@@ -445,8 +441,8 @@ int scar_synth_rfi_array_f32(
 
     for (uint32_t t = 0u; t < n_obs; ++t) {
         double u = (n_obs > 1u) ? ((double)t / (double)(n_obs - 1u)) : 0.0;
-        double hann = 0.5 * (1.0 - cos(2.0 * M_PI * u));
-        out_pulsar[t] = (float)(sin(2.0 * M_PI * 42.0 * u) * hann);
+        double hann = 0.5 * (1.0 - cos(2.0 * SCAR_PI_F64 * u));
+        out_pulsar[t] = (float)(sin(2.0 * SCAR_PI_F64 * 42.0 * u) * hann);
     }
 
     for (uint32_t r = 0u; r < n_ant; ++r) {
@@ -479,9 +475,9 @@ int scar_synth_burgers_2d_f32(uint32_t nx, uint32_t ny, uint32_t steps, float* o
 
     /* Deterministic harmonic multi-vortex initial condition (0 Gaussians!) */
     for (uint32_t y = 0u; y < ny; ++y) {
-        double fy = 2.0 * M_PI * (double)y / (double)ny;
+        double fy = 2.0 * SCAR_PI_F64 * (double)y / (double)ny;
         for (uint32_t x = 0u; x < nx; ++x) {
-            double fx = 2.0 * M_PI * (double)x / (double)nx;
+            double fx = 2.0 * SCAR_PI_F64 * (double)x / (double)nx;
             cur[(size_t)y * (size_t)nx + x] =
                 (float)(sin(fx) * cos(fy) + 0.45 * sin(2.0 * fx - fy) + 0.25 * cos(fx + 3.0 * fy));
         }
@@ -530,7 +526,7 @@ int scar_synth_telemetry_50k_f32(uint32_t channels, uint32_t num_steps, float* o
             uint32_t mode = (t / 14000u) & 3u;
             out_is_fault[t] = (uint8_t)(mode + 1u);
             for (uint32_t c = 0u; c < channels; ++c) {
-                row[c] += 6.5f * cosf(2.0f * (float)M_PI * ((float)c + 0.5f) * (float)(mode + 1u) / (float)channels);
+                row[c] += 6.5f * cosf(2.0f * (float)SCAR_PI_F64 * ((float)c + 0.5f) * (float)(mode + 1u) / (float)channels);
             }
         }
     }

@@ -1,6 +1,6 @@
 # Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`79` Estado 1 + `21` Estado 2 = `100` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`83` Estado 1 + `20` Estado 2 = `103` símbolos (`0` Estado 3)**
 
 ## Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
@@ -86,6 +86,10 @@
 | `uscar_v2_compute_slot_crc` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Computador único de `slot_crc32` (`pole` + `A` + `B`) em `.uscar v2` |
 | `uscar_v2_validate_cartridge_slot` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Validador Lei 1 de slot/CRC32 de cartucho `.uscar v2` |
 | `uscar_v2_verify_or_create_for_dim` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Verificador/criador fail-closed de dimensão e permissão RW `.uscar v2` |
+| `scar_seal_header64_crc32` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Selagem única fail-closed de header 64B (`payload_crc32` + `hdr_crc32` 60B + `memmove` 64B; `21×` em produção + `scar_test_common.h`/testes) |
+| `SCAR_SZR6_V1_FLAG_AUTH` | `native/include/scar_codec_internal.h` | C11 / C++20 | Flag `SZR6 v1` de modo autenticado (`5×` em `scar_zarr3_codec.c`/tests) |
+| `SCAR_SZR6_V1_FLAG_RAW` | `native/include/scar_codec_internal.h` | C11 / C++20 | Flag `SZR6 v1` de bypass raw (`5×` em `scar_zarr3_codec.c`/tests) |
+| `scar_core_zarr_dtype_elem_bytes` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura `{1,2,4,8,16}` dos 14 dtypes `SZR6 v2` (`scar_scientific_nd_zarr.c` + `scar_test_common.h`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -107,7 +111,6 @@
 | `scar_sci2d_post_spike_refine_row_worker` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (worker paralelo pós-spike monotônico `L2+L_inf` em `FP64`: guarda `zero-scar` por linha + re-quantização mascarada de blocos `1×64` em `SC2DSCAR v2`, `1×` local em `scar_scientific_2d.c`) |
 | `scar_nd_synth_slice_worker` | `native/src/c99/scar_scientific_nd_zarr.c` | `native/include/scar_codec_internal.h` (worker paralelo de síntese espectral 3D `SCARNDv1`, `2×` local em encode/decode) |
 | `SCAR_ZND_FLAG_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (máscara `0x007Fu` de validação `SZR6 v2`; `1×` em `scar_scientific_nd_zarr.c`) |
-| `scar_core_zarr_dtype_elem_bytes` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (largura `{1,2,4,8,16}` dos 14 dtypes `SZR6 v2`; `1×` produção via `scar_zarr_dtype_elem_bytes`) |
 | `scar_bv6_u8_offset_or` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (helper interno de offset `uint8_t` bounds-checked de `ScarBlockViewV6`, `7×` interno em `scar_scientific_codec.h`) |
 | `scar_bv6_block_scale` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (oráculo exclusivo de teste em `test_scar_scientific_adversarial.c`/`test_titan_cuda.cu`, `0` chamadores de produção) |
 | `scar_bv6_row_exp2` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (oráculo exclusivo de teste em `test_scar_scientific_adversarial.c`/`test_titan_cuda.cu`, `0` chamadores de produção) |

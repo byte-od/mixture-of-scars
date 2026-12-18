@@ -678,16 +678,16 @@ static int scar_sc2_validate_uscar_slot(
 
     const uint64_t ulen64 = (uint64_t)ulen;
     const uint64_t hdr_sz = (uint64_t)sizeof(UScarHeaderV2);
-    if (uh->dir_offset < hdr_sz || uh->dir_offset > ulen64 ||
-        (uint64_t)uh->num_buckets > (ulen64 - uh->dir_offset) / (uint64_t)sizeof(UScarBucketDirEntry) ||
-        uh->meta_offset < hdr_sz || uh->meta_offset > ulen64 ||
-        (uint64_t)uh->num_cartridges > (ulen64 - uh->meta_offset) / (uint64_t)sizeof(UScarCartridgeMeta)) {
+    const uint64_t dir_bytes  = (uint64_t)uh->num_buckets * (uint64_t)sizeof(UScarBucketDirEntry);
+    const uint64_t meta_bytes = (uint64_t)uh->num_cartridges * (uint64_t)sizeof(UScarCartridgeMeta);
+    if (uh->dir_offset < hdr_sz || !scar_range_in_bounds_u64(uh->dir_offset, dir_bytes, ulen64) ||
+        uh->meta_offset < hdr_sz || !scar_range_in_bounds_u64(uh->meta_offset, meta_bytes, ulen64)) {
         return -1;
     }
     ScarSpan64 spans[4];
     spans[0].lo = 0ULL;            spans[0].hi = hdr_sz;
-    spans[1].lo = uh->dir_offset;  spans[1].hi = uh->dir_offset + (uint64_t)uh->num_buckets * (uint64_t)sizeof(UScarBucketDirEntry);
-    spans[2].lo = uh->meta_offset; spans[2].hi = uh->meta_offset + (uint64_t)uh->num_cartridges * (uint64_t)sizeof(UScarCartridgeMeta);
+    spans[1].lo = uh->dir_offset;  spans[1].hi = uh->dir_offset + dir_bytes;
+    spans[2].lo = uh->meta_offset; spans[2].hi = uh->meta_offset + meta_bytes;
     spans[3].lo = (uint64_t)slot_off; spans[3].hi = (uint64_t)slot_off + (uint64_t)slot_len;
     if (!scar_spans64_verify_disjoint(spans, 4u)) {
         return -1;

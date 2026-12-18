@@ -1,6 +1,6 @@
 # Categoria D — `Gosset E8`, `D4 VQ4`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D`** · **`212` Estado 1 + `44` Estado 2 = `256` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D`** · **`218` Estado 1 + `38` Estado 2 = `256` símbolos (`0` Estado 3)**
 
 ## Categoria D — `Gosset E8`, `D4 VQ4`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
@@ -219,6 +219,12 @@
 | `scar_dev_uvv_joint_e8_vernier4_min_mse` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Codificador conjunto `Gosset E8 + Vernier-4` de MSE mínimo (`3×` em `e8_substrate.cu`) |
 | `SCAR_CAYLEY_SCHUR_MAX_SCALE_F64` | `native/include/scar_math_2e.h` | C11 / CUDA | Limiar de rigidez `1e4` para bypass direto `2r x 2r` no solver `Cayley–Woodbury` FP64 |
 | `scar_rational_c1_ternary_psi_prime_hardened` | `native/include/scar_math_2e.h` | C11 / CUDA | Derivada ternária $C^5$ endurecida estritamente positiva (`z=0 -> +0.0714`) para caminhos discretos 2-bit |
+| `ScarCudaSci2DEncCoreOut` | `native/include/scar_scientific_codec.h` | C11 / CUDA | Estrutura de saída device Zero-Sync de `scar_cuda_sci2d_encode_core_async` (`scar_scientific_cuda.cu` + `test_titan_cuda.cu`) |
+| `scar_cuda_sci2d_encode_core_async` | `native/include/scar_scientific_codec.h` | C11 / CUDA | Núcleo device-to-device 100% Zero-Sync `SC2DSCAR v2 r=0` em CUDA (`scar_scientific_cuda.cu` + `test_titan_cuda.cu`) |
+| `SCAR_C1_PSI_HARD_LAMBDA_F64` | `native/include/scar_math_2e.h` | C11 / CUDA | Peso algébrico `0.05` da derivada endurecida $C^5$ (`3×` em `scar_math_2e.h`) |
+| `SCAR_C1_PSI_HARD_TAU1_F64` | `native/include/scar_math_2e.h` | C11 / CUDA | Escala algébrica `0.70` da derivada endurecida $C^5$ (`3×` em `scar_math_2e.h`) |
+| `SCAR_P3D_FREQ_PHI` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Frequência razão áurea FP32 (`1.61803398875f`, `Point3D` + `scar_core_encode_tau4`) |
+| `SCAR_P3D_FREQ_PI` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Frequência $\pi$ FP32 (`3.14159265359f`, `Point3D` + `scar_core_encode_tau4`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -227,8 +233,6 @@
 | `SCAR_QUANT_E8_PEAK_DIV_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`2.25f`, `1×` interno em `scar_core_quant_build_cands3`) |
 | `SCAR_QUANT_E8_RMS_GAIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1.15f`, `1×` interno em `scar_core_quant_build_cands3`) |
 | `SCAR_QUANT_E8_RMS_LO_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.75f`, `1×` interno em `scar_core_quant_build_cands3`) |
-| `ScarCudaSci2DEncCoreOut` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (estrutura de saída device Zero-Sync de `scar_cuda_sci2d_encode_core_async`, `1×` consumidor `scar_scientific_cuda.cu`) |
-| `scar_cuda_sci2d_encode_core_async` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (núcleo device-to-device 100% Zero-Sync `SC2DSCAR v2 r=0` em CUDA, `1×` consumidor `cuda_sci2d_encode_r0_fast_hook`) |
 | `scar_cuda_nd_encode_to_buf` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (API pública CUDA de encode completo 3D `SCARNDv1`; exercitada em `test_titan_cuda.cu`, promover no 2º consumidor) |
 | `scar_cuda_gram_sym_f32_async` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (API pública CUDA de Gram simétrico `Dekker-WMMA`; exercitada atualmente em `test_titan_cuda.cu`, promover no 2º consumidor) |
 | `scar_cuda_zarr3_nd_decode_contig_async` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (API pública CUDA de decode contíguo 14-dtype `SZR6 v2`; exercitada atualmente em `test_titan_cuda.cu`, promover no 2º consumidor) |
@@ -242,19 +246,6 @@
 | `scar_fit_2d_equilibrated_scar_f32` | `native/include/scar_operator_core.h` | Já em `scar_operator_core.h` (wrapper legado 1-eixo `SC2DSCAR v1`, `0` chamadores ativos) |
 | `scar_eval_2d_ternary_scar_row_f32` | `native/include/scar_operator_core.h` | Já em `scar_operator_core.h` (avaliador de linha inteira ternária 2D, `0` chamadores de produção — oráculo exercitado em `test_c99_phase0.c`) |
 | `scar_eval_2d_ternary_scar_row_ranks_f32` | `native/include/scar_operator_core.h` | Já em `scar_operator_core.h` (avaliador de linha inteira ternária 2D per-rank, `0` chamadores de produção — oráculo exercitado em `test_c99_phase0.c`) |
-| `scar_cuda_eval_flow_generators_and_mos` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (se outro motor CUDA orquestrar macro-ciclos) |
-| `scar_cuda_run_flow_halfstep_fwd` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (se outro motor CUDA orquestrar macro-ciclos) |
-| `scar_cuda_run_flow_halfstep_bwd` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (se outro motor CUDA orquestrar macro-ciclos) |
-| `scar_cuda_run_mixer_fwd` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (se outro motor CUDA orquestrar macro-ciclos) |
-| `scar_cuda_run_mixer_bwd` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (se outro motor CUDA orquestrar macro-ciclos) |
-| `scar_sinkhorn_update_dual_kernel` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/cayley_mos_grouped.cu` (se outro pipeline CUDA usar re-basin Sinkhorn) |
-| `scar_atls_compute_ws_layout` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (se outro `.cu` compartilhar workspace `ATLS`) |
-| `scar_dev_e8_lut_score_f64` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (escore Voronoi 8D `dot - 0.5*n2` sobre `c_lut_e8`, `2×` local em `e8_substrate.cu`) |
-| `scar_dev_warp0_accum_flips` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (redução warp-0 e commit atômico de `flips` `E8`, `4×` local em `e8_substrate.cu`) |
-| `scar_dev_unpack_mom_elem` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (desempacotador unificado INT4/INT8 de momento `UVV`, `7×` local em `e8_substrate.cu`) |
-| `scar_dev_encode_e8_smem_octad` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (wrapper Law-6 `.shared`-puro `s_wrot[64]` -> `scar_core_conway_sloane_encode_vec8`, `4×` local em `e8_substrate.cu`) |
-| `scar_dev_project_bp_delta_tile64` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (projeção fast-scar `bp_delta` 64T com redução única pós-loop, `2×` local em `e8_substrate.cu`) |
-| `scar_dev_project_and_consolidate_bp_tile64` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (projeção fast-scar `ap_f16` via `FWHT-64` + consolidação `65%` de `bp_delta`, `2×` local em `e8_substrate.cu`) |
 | `kScarTernaryGridThresh` | `native/src/c99/scar_operator_core.c` | `native/include/scar_operator_core.h` (grade `{ 0.20, 0.35, 0.50, 0.65, 0.80 }` de busca de limiar ternário 2D, `4×` local em `scar_operator_core.c`) |
 | `scar_extract_2d_deflated_scratch_add_bytes` | `native/src/c99/scar_operator_core.c` | `native/include/scar_operator_core.h` (orçamento adicional de arena para deflação 2D, `2×` local em `scar_operator_core.c`) |
 | `scar_layer_rademacher_sign` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (oráculo exclusivo de teste `test_titan_cuda.cu`, `0` chamadores de produção) |
@@ -265,8 +256,17 @@
 | `scar_lean_update_c1_ternary_elem_i8` | `native/src/c99/scar_lean_cpu.c` | `native/include/scar_operator_core.h` (se outro treinador C99 atualizar cicatrizes ternárias $C^1$ com momento INT8) |
 | `scar_lean_quant_sym_i8_row` | `native/src/c99/scar_lean_cpu.c` | `native/include/scar_operator_core.h` (quantizador simétrico INT8 `[-127, +127]` de momento em `scar_lean_cpu.c`, `4×` local) |
 | `SCAR_CAYLEY_SCHUR_MAX_SCALE_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (limiar rigidez `1e2f` FP32; `1×` em `scar_infer_shaders.metal`) |
-| `SCAR_C1_PSI_HARD_LAMBDA_F64` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`0.05`; `1×` em `scar_rational_c1_ternary_psi_prime_hardened`) |
-| `SCAR_C1_PSI_HARD_TAU1_F64` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`0.70`; `1×` em `scar_rational_c1_ternary_psi_prime_hardened`) |
+| `scar_core_ternary_tail_mask` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` delegado por `scar_ternary_tail_mask`) |
+| `scar_core_ternary_byte_has_invalid_11` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` delegado por `scar_ternary_byte_has_invalid_11`) |
+| `SCAR_P3D_HALF_PI_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1.57079632679f`, `1×` em `Point3D`) |
+| `SCAR_P3D_FREQ_SILVER` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`2.41421356f`, `1×` em `Point3D`) |
+| `SCAR_QMC_DITHER_LO` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`1e-4f`, `1×` em `scar_noble8_kronecker_dither`) |
+| `SCAR_QMC_DITHER_HI` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`0.9999f`, `1×` em `scar_noble8_kronecker_dither`) |
+| `SCAR_TAU_UPDATE_LO_CUDA` | `native/include/scar_model_layout.h` | Já em `scar_model_layout.h` (`-4.0f`, `1×` em `e8_substrate.cu`) |
+| `SCAR_TAU_UPDATE_HI_CUDA` | `native/include/scar_model_layout.h` | Já em `scar_model_layout.h` (`4.0f`, `1×` em `e8_substrate.cu`) |
+| `SCAR_INIT_TAU_BUS_QKV` | `native/include/scar_model_layout.h` | Já em `scar_model_layout.h` (`0.85f`, `1×` em `scar_container.c`) |
+| `SCAR_INIT_TAU_FLOW` | `native/include/scar_model_layout.h` | Já em `scar_model_layout.h` (`0.50f`, `1×` em `scar_container.c`) |
+| `scar_threshold_vec_ternary_i8` | `native/src/c99/scar_operator_core.c` | `native/include/scar_operator_core.h` (quantização ternária `{-1,0,+1}` de vetor FP64 por limiar, `4×` local em `scar_operator_core.c`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

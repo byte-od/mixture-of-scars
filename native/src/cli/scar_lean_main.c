@@ -1458,26 +1458,8 @@ static int cmd_bench(int argc, char** argv) {
         free(seq2k);
     }
     if (bench_err) {
-        unlink(path_lean0);
-        unlink(path_lean1);
-        unlink(path_full);
-        free(log_pre);
-        free(log_post);
-        free(batch_buf);
-        scar_cpu_bus_state_free(&st_o1);
-        scar_cpu_bus_state_free(&st_fw_on);
-        scar_cpu_bus_state_free(&st_fw_full);
-        scar_cpu_bus_state_free(&st_pre);
-        scar_cpu_bus_state_free(&st_post);
-        scar_cpu_bus_state_free(&st_off);
-        scar_cpu_bus_state_free(&st_on);
-        scar_cpu_engine_free(eng_off);
-        scar_cpu_engine_free(eng_on);
-        scar_cpu_engine_free(eng_full);
-        scar_lean_cpu_free(tr_off);
-        scar_lean_cpu_free(tr_on);
         fprintf(stderr, "Error: scar_lean bench failed\n");
-        return 1;
+        goto bench_cleanup;
     }
 
     size_t sz_lean = file_size_via_mmap(path_lean0);
@@ -1636,6 +1618,7 @@ static int cmd_bench(int argc, char** argv) {
 #endif
     printf("================================================================================\n");
 
+bench_cleanup:
     unlink(path_lean0);
     unlink(path_lean1);
     unlink(path_full);

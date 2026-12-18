@@ -168,6 +168,25 @@ static inline uint32_t scar_ld_le32(const uint8_t* p) {
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+/* Single-source 64-byte container header CRC32 sealing (payload_crc32 + 60B hdr_crc32 + 64B copy).
+ * Fail-closed: ignores invalid pointers or total_len < 64u without OOB reads/writes; safe for in-place/overlapping dst & hdr_64b. */
+static inline void scar_seal_header64_crc32(
+    uint8_t* dst,
+    size_t total_len,
+    void* hdr_64b,
+    uint32_t* hdr_payload_crc32,
+    uint32_t* hdr_crc32
+) {
+    if (dst == NULL || hdr_64b == NULL || hdr_payload_crc32 == NULL || hdr_crc32 == NULL || total_len < 64u) {
+        return;
+    }
+    *hdr_payload_crc32 = (total_len > 64u) ? scar_crc32_compute(dst + 64u, total_len - 64u, 0u) : 0u;
+    *hdr_crc32 = scar_crc32_compute(hdr_64b, 60u, 0u);
+    if (dst != (uint8_t*)hdr_64b) {
+        memmove(dst, hdr_64b, 64u);
+    }
+}
+
 /* Single-source causal lookback byte helper across current window + recent_bytes[<=64]:
  * cur_pos >= 0 reads seq[cur_pos]; cur_pos < 0 reads recent_bytes[recent_len + cur_pos], or -1 if OOB. */
 static inline int scar_causal_byte_at(

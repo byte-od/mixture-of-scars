@@ -2161,7 +2161,7 @@ __global__ void scar_cuda_sci2d_enc_ruiz_pass2_finalize_kernel(
          i64 < static_cast<uint64_t>(n);
          i64 += stride) {
         uint32_t i = static_cast<uint32_t>(i64);
-        double a = __longlong_as_double(static_cast<long long>(axis2_amax_u64[i]));
+        double a = scar_bits_to_f64(axis2_amax_u64[i]);
         if (col_first != 0u) {
             scar_sci2d_ruiz_equilibrate_elem_f64(a, 1, &row_m_f16[i], &row_exp2[i], &row_m_q[i]);
         } else {

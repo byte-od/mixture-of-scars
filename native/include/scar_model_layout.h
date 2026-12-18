@@ -80,7 +80,9 @@ SCAR_HD uint32_t scar_model_qkv_rows(uint32_t dk, uint32_t db, uint32_t G) {
 }
 
 SCAR_HD uint32_t scar_model_flow_cond_cols(uint32_t d_partner, uint32_t db) {
-    return (d_partner + db + 4u + 63u) & ~63u;
+    uint64_t raw = (uint64_t)d_partner + (uint64_t)db + 4ULL;
+    if (raw > (uint64_t)(UINT32_MAX - 63u)) return (UINT32_MAX & ~63u);
+    return (uint32_t)((raw + 63ULL) & ~63ULL);
 }
 
 /* Single-source Law-10 checkpoint cadence: always >= 10 steps (Zero-Sync friendly) */

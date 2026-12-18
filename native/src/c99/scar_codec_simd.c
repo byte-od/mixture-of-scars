@@ -113,9 +113,9 @@ void scar_ensure_global_luts(void) {
             }
         }
         while (idx < 256) {
-            double ph = 0.618033988749895 * (double)idx;
+            double ph = SCAR_GOLDEN_PHI_INV_F64 * (double)idx;
             for (int d = 0; d < 4; ++d) {
-                g_scar_d4_lut256[idx][d] = (float)cos(6.283185307179586 * (ph * (double)(d + 1)));
+                g_scar_d4_lut256[idx][d] = (float)cos((2.0 * SCAR_PI_F64) * (ph * (double)(d + 1)));
             }
             ++idx;
         }
@@ -1718,7 +1718,7 @@ int scar_scache_biorth_recall_unbounded_f32(
 
     const int pack_exp = ((uint32_t)M <= 0x3FFFFFu) ? 1 : 0;
     int k_act = 0;
-    float max_cos = -2.0f;
+    float max_cos = SCAR_SCACHE_COS_INIT_F32;
     for (int s = 0; s < M; ++s) {
         if (slot_valid != NULL && slot_valid[s] == 0u) {
             continue;
@@ -1886,8 +1886,8 @@ int scar_scache_biorth_recall_unbounded_f32(
  * ============================================================================ */
 
 static void scar_fill_fresnel_chirp_block(float* block, int b_rows, int cols, uint64_t seed) {
-    const double two_pi = 6.28318530717958647692;
-    const double phi    = 0.61803398874989484820;
+    const double two_pi = 2.0 * SCAR_PI_F64;
+    const double phi    = SCAR_GOLDEN_PHI_INV_F64;
     const double rt2_m1 = 0.41421356237309504880;
     const double rt3_m1 = 0.73205080756887729353;
 

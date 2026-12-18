@@ -1790,9 +1790,7 @@ int scar_metal_forward_sequence(
             id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
             encode_sequence_window(enc, eng, state, st_buf, live_uscar_valid, B, T);
             [enc endEncoding];
-            [cmd commit];
-            [cmd waitUntilCompleted];
-            if ([cmd status] == MTLCommandBufferStatusError) {
+            if (scar_metal_commit_and_wait_common(cmd, -5) != 0) {
                 return -5;
             }
 
@@ -1950,9 +1948,7 @@ int scar_metal_forward_sequence(
                     [blit_out endEncoding];
                 }
 
-                [cmd commit];
-                [cmd waitUntilCompleted];
-                if ([cmd status] == MTLCommandBufferStatusError) {
+                if (scar_metal_commit_and_wait_common(cmd, -5) != 0) {
                     return -5;
                 }
 
@@ -2103,9 +2099,7 @@ int scar_metal_point_flow_3d_infer(
             }
         }
 
-        [cmd commit];
-        [cmd waitUntilCompleted];
-        if ([cmd status] == MTLCommandBufferStatusError) {
+        if (scar_metal_commit_and_wait_common(cmd, -5) != 0) {
             return -5;
         }
 
@@ -2607,9 +2601,7 @@ int scar_metal_speculative_ghost_jump(
         }
 
         [enc endEncoding];
-        [cmd commit];
-        [cmd waitUntilCompleted];
-        if ([cmd status] == MTLCommandBufferStatusError) {
+        if (scar_metal_commit_and_wait_common(cmd, -5) != 0) {
             return -5;
         }
 

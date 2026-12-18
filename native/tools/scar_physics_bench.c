@@ -632,7 +632,7 @@ static int bench_sol1_core_v6_v3(const char* data_dir, Sol1CoreRes* out) {
             return -1;
         }
         for (uint32_t c = 0u; c < C; ++c) {
-            double ang = 2.0 * 3.14159265358979323846 * (double)c / (double)C;
+            double ang = 2.0 * SCAR_PI_F64 * (double)c / (double)C;
             het[c] = (float)(1e-12 * (1.0 + 0.5 * cos(ang)));
             for (uint32_t r = 1u; r < R; ++r) {
                 het[(size_t)r * C + c] = (float)(1e6 * (1.0 + 0.3 * sin(ang + 0.2 * (double)r)));
@@ -1742,8 +1742,8 @@ static int bench_ligo_detector(
             double tg = (double)d / 4096.0;
             for (uint32_t k = 0u; k < 8u; ++k) {
                 double fhz = f_sig_lo_hz + ((f_sig_hi_hz - f_sig_lo_hz) * (double)k) / 7.0;
-                u_sig[(size_t)d * 16u + (2u * k + 0u)] = (float)cos(2.0 * 3.14159265358979323846 * fhz * tg);
-                u_sig[(size_t)d * 16u + (2u * k + 1u)] = (float)sin(2.0 * 3.14159265358979323846 * fhz * tg);
+                u_sig[(size_t)d * 16u + (2u * k + 0u)] = (float)cos(2.0 * SCAR_PI_F64 * fhz * tg);
+                u_sig[(size_t)d * 16u + (2u * k + 1u)] = (float)sin(2.0 * SCAR_PI_F64 * fhz * tg);
             }
             memcpy(cal_det + (size_t)d * 128u, det_2d + (size_t)d * 512u + cal_col_off, 128u * sizeof(float));
         }
@@ -1870,12 +1870,12 @@ static int bench_sol7_ligo_l1_and_blind_osp(const char* data_dir, Sol7ExtRes* ou
         float u_s[64], u_j[64], q1[64];
         double ns = 0.0, nq = 0.0, dot = 0.0, nj = 0.0;
         for (uint32_t d = 0u; d < D; ++d) {
-            u_s[d] = (float)cos(2.0 * 3.14159265358979323846 * ((double)d + 0.5) / (double)D);
+            u_s[d] = (float)cos(2.0 * SCAR_PI_F64 * ((double)d + 0.5) / (double)D);
             ns += (double)u_s[d] * (double)u_s[d];
         }
         for (uint32_t d = 0u; d < D; ++d) u_s[d] /= (float)sqrt(ns);
         for (uint32_t d = 0u; d < D; ++d) {
-            q1[d] = (float)sin(2.0 * 3.14159265358979323846 * ((double)d + 0.5) / (double)D);
+            q1[d] = (float)sin(2.0 * SCAR_PI_F64 * ((double)d + 0.5) / (double)D);
             dot += (double)u_s[d] * (double)q1[d];
         }
         for (uint32_t d = 0u; d < D; ++d) { q1[d] -= (float)dot * u_s[d]; nq += (double)q1[d] * (double)q1[d]; }
@@ -1892,8 +1892,8 @@ static int bench_sol7_ligo_l1_and_blind_osp(const char* data_dir, Sol7ExtRes* ou
         uint64_t st = 0xD1B54A32D192ED03ULL;
         for (uint32_t t = 0u; t < T; ++t) {
             double tt = (double)t / 64.0;
-            float s_t = 100.0f * (float)sin(2.0 * 3.14159265358979323846 * 5.0 * tt);
-            float j_t = 1.0f * (float)sin(2.0 * 3.14159265358979323846 * 5.35 * tt);
+            float s_t = 100.0f * (float)sin(2.0 * SCAR_PI_F64 * 5.0 * tt);
+            float j_t = 1.0f * (float)sin(2.0 * SCAR_PI_F64 * 5.35 * tt);
             for (uint32_t d = 0u; d < D; ++d) {
                 cal_coex[(size_t)d * T + t] = u_s[d] * s_t + u_j[d] * j_t;
                 st ^= st >> 12; st ^= st << 25; st ^= st >> 27;

@@ -76,11 +76,14 @@ SCAR_HD double scar_f32_abs_bits_to_f64(uint32_t abs_u) {
 #define SCAR_M2E_FLOORF(x)   floorf(x)
 #define SCAR_M2E_CS_REAL     double
 #define SCAR_M2E_CS_ABS(x)   fabs(x)
+SCAR_HD uint64_t scar_popcnt_u64(uint64_t x) {
 #ifdef __CUDA_ARCH__
-#define SCAR_M2E_POPCNT64(x) ((uint64_t)__popcll((unsigned long long)(x)))
+    return (uint64_t)__popcll((unsigned long long)x);
 #else
-#define SCAR_M2E_POPCNT64(x) ((uint64_t)__builtin_popcountll((unsigned long long)(x)))
+    return (uint64_t)__builtin_popcountll((unsigned long long)x);
 #endif
+}
+#define SCAR_M2E_POPCNT64(x) scar_popcnt_u64((uint64_t)(x))
 #include "scar_math_2e_core.inc"
 #undef SCAR_M2E_POPCNT64
 #undef SCAR_M2E_CS_ABS
@@ -140,6 +143,9 @@ SCAR_HD double scar_f32_abs_bits_to_f64(uint32_t abs_u) {
 #define SCAR_C1_TAU_MOS_SCAR                  0.35f
 #define SCAR_QMC_DITHER_LO                    1e-4f
 #define SCAR_QMC_DITHER_HI                    0.9999f
+#define SCAR_PI_F64                           3.14159265358979323846
+#define SCAR_GOLDEN_PHI_F64                   1.6180339887498949
+#define SCAR_GOLDEN_PHI_INV_F64               0.6180339887498949
 
 SCAR_HD int scar_isfinite_f32(float x) {
     return scar_core_isfinite_f32(x);
@@ -158,11 +164,7 @@ SCAR_HD float scar_pow2_exact_f32(int e) {
     return scar_core_pow2_exact_f32(e);
 }
 
-/* Exact 2^e IEEE-754 binary64 construction for e in [-1022, +1023] (0-ULP, zero libm) */
-SCAR_HD double scar_pow2_exact_f64(int e) {
-    if (e < -1022) e = -1022;
-    if (e > 1023)  e = 1023;
-    uint64_t bits = ((uint64_t)(e + 1023)) << 52;
+SCAR_HD double scar_bits_to_f64(uint64_t bits) {
 #ifdef __CUDA_ARCH__
     return __longlong_as_double((long long)bits);
 #else
@@ -170,6 +172,14 @@ SCAR_HD double scar_pow2_exact_f64(int e) {
     memcpy(&d, &bits, sizeof(double));
     return d;
 #endif
+}
+
+/* Exact 2^e IEEE-754 binary64 construction for e in [-1022, +1023] (0-ULP, zero libm) */
+SCAR_HD double scar_pow2_exact_f64(int e) {
+    if (e < -1022) e = -1022;
+    if (e > 1023)  e = 1023;
+    uint64_t bits = ((uint64_t)(e + 1023)) << 52;
+    return scar_bits_to_f64(bits);
 }
 
 SCAR_HD uint64_t scar_f64_to_bits(double x) {
@@ -195,12 +205,7 @@ SCAR_HD int scar_f64_exponent(double x) {
     if (bits == 0ULL || bits >= 0x7FF0000000000000ULL) return 0;
     int exp_field = (int)((bits >> 52) & 0x7FFULL);
     if (exp_field == 0) {
-        double ax;
-#ifdef __CUDA_ARCH__
-        ax = __longlong_as_double((long long)bits);
-#else
-        memcpy(&ax, &bits, sizeof(double));
-#endif
+        double ax = scar_bits_to_f64(bits);
         double xn = ax * scar_pow2_exact_f64(64);
         uint64_t nb = scar_f64_to_bits(xn) & 0x7FFFFFFFFFFFFFFFULL;
         int ne = (int)((nb >> 52) & 0x7FFULL);

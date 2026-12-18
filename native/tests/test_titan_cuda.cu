@@ -60,7 +60,7 @@ static int g_checks_failed = 0;
 /* Deterministic Zero-Gaussian harmonic value in [-scale, +scale] */
 static float det_harmonic_val(uint64_t seed, size_t idx, float scale) {
     uint64_t h = scar_splitmix64(seed ^ ((uint64_t)(idx + 1u) * 0x9E3779B97F4A7C15ULL));
-    double phase = 6.283185307179586 * ((double)(h & 0xFFFFFFFFULL) / 4294967296.0);
+    double phase = (2.0 * SCAR_PI_F64) * ((double)(h & 0xFFFFFFFFULL) / 4294967296.0);
     double amp   = 0.35 + 0.65 * ((double)((h >> 32) & 0xFFFFFFFFULL) / 4294967296.0);
     return (float)(scale * amp * cos(phase));
 }
@@ -3626,13 +3626,8 @@ static void run_gate10_m4_regression_gates(void) {
                 cudaMemcpy(h_ta_out.data(), d_ta, h_ta_out.size(), cudaMemcpyDeviceToHost);
                 cudaMemcpy(h_tb_out.data(), d_tb, h_tb_out.size(), cudaMemcpyDeviceToHost);
                 cudaMemcpy(h_msc_out.data(), d_msc, h_msc_out.size() * sizeof(__half), cudaMemcpyDeviceToHost);
-                bool uvv18_tern_ok = (scar_test_check_2bit_ternary(h_ta_out.data(), (uint32_t)rs, (uint32_t)I) == 1);
-                for (int o = 0; o < O && uvv18_tern_ok; ++o) {
-                    for (int s = 0; s < rs; ++s) {
-                        uint8_t lane = (uint8_t)((h_tb_out[(size_t)o * tb_st + (s >> 2)] >> ((s & 3) * 2)) & 3u);
-                        if (lane == 3u) { uvv18_tern_ok = false; break; }
-                    }
-                }
+                bool uvv18_tern_ok = (scar_test_check_2bit_ternary(h_ta_out.data(), (uint32_t)rs, (uint32_t)I) == 1) &&
+                                     (scar_test_check_2bit_ternary(h_tb_out.data(), (uint32_t)O, (uint32_t)rs) == 1);
                 bool uvv18_msc_fin = true, uvv18_msc_nz = false;
                 for (size_t i = 0u; i < h_msc_out.size(); ++i) {
                     float mv = __half2float(h_msc_out[i]);
@@ -6775,9 +6770,8 @@ static void run_gate11_m7_cuda_regression(void) {
                 cudaMemcpy(gpu_nm.data(), d_onm, gpu_nm.size() * sizeof(float), cudaMemcpyDeviceToHost);
                 bool bits_ok = (rc_cn == 0 && rc_gn == 0);
                 for (size_t i = 0u; i < 5u * 64u && bits_ok; ++i) {
-                    uint32_t rb = 0u, gb = 0u;
-                    memcpy(&rb, &ref_nm[i], sizeof(uint32_t));
-                    memcpy(&gb, &gpu_nm[i], sizeof(uint32_t));
+                    uint32_t rb = scar_ld_u32((const uint8_t*)&ref_nm[i]);
+                    uint32_t gb = scar_ld_u32((const uint8_t*)&gpu_nm[i]);
                     bool r_fin = ((rb & 0x7F800000u) != 0x7F800000u);
                     if (!r_fin || rb == SCAR_IEEE_F32_NEG_ZERO_BITS || rb == 0x00000000u) {
                         if (rb != gb) bits_ok = false;
@@ -10976,7 +10970,7 @@ static void run_gate11_15_titan_waves1to3_cuda(void) {
                         const uint8_t* kg_optr = nullptr;
                         const ScarTensorDescV9* dkgo = find_v9_desc(&mwo, (uint16_t)SCAR_LID_FLOW_F_MOS_KG(0), &kg_optr);
                         if (dkgo && kg_optr) {
-                            memcpy(&woke_kap, kg_optr, sizeof(float));
+                            woke_kap = scar_ld_f32(kg_optr);
                             wake_ok = (fabsf(woke_kap - exp_kap) < 1e-6f);
                         }
                         scar_mmap_close(&mwo);

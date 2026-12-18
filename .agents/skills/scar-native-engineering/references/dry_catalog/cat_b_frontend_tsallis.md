@@ -1,6 +1,6 @@
 # Categoria B — Frontend (`ByteShockFrontEnd`), Ondas, `F2 CSR`, `HEAD_SCALARS` & `Tsallis-1.5`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `B`** · **`79` Estado 1 + `10` Estado 2 = `89` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `B`** · **`80` Estado 1 + `13` Estado 2 = `93` símbolos (`0` Estado 3)**
 
 ## Categoria B — Frontend (`ByteShockFrontEnd`), Ondas, `F2 CSR`, `HEAD_SCALARS` & `Tsallis-1.5`
 
@@ -86,6 +86,7 @@
 | `scar_core_vacuum_should_abstain_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Regra canônica única de abstenção epistêmica em vácuo `0x00` (`max_world_support < vacuum_kappa`) |
 | `scar_adaptive_cap_temp_dteff_dm8_f64` | `native/include/scar_math_2e.h` | C11 / CUDA | Derivada analítica exata `d(T_eff)/d(m_8)` acoplada (incluindo regime saturado `raw_cg > 4`) |
 | `scar_top8_clarke_m8_elem_f64` | `native/include/scar_math_2e.h` | C11 / CUDA | Elemento do subgradiente simétrico de Clarke `d(m_8)/d(c_v)` somando `0.0` sob empates arbitrários |
+| `scar_validate_exec_thresholds_strict` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Validador estrito fail-closed de limiares de execução (`uvv_titan_engine.cu` + `test_c99_phase0.c`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -97,7 +98,10 @@
 | `scar_core_tsallis15_hi_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_infer_shaders.metal`; promover no 2º uso direto) |
 | `scar_core_adaptive_cap_temp_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_infer_shaders.metal`; promover no 2º uso direto) |
 | `scar_head_scalar_default_v9` | `native/include/scar_model_layout.h` | Já em `scar_model_layout.h` (`1×` em `scar_container.c`; promover no 2º construtor v9) |
-| `scar_validate_exec_thresholds_strict` | `native/include/scar_model_layout.h` | Já em `scar_model_layout.h` (`1×` consumidor de produção em `uvv_titan_engine.cu` + `Gate 19h`; promover no 2º consumidor de produção) |
+| `SCAR_TSALLIS15_LO_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`-2.0f`, `1×` em `msl_tsallis15_bisect_tau_generic`) |
+| `SCAR_SCOUTS_VALUE_SHOCK_W_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_core_scouts_world_salience_f32`) |
+| `SCAR_SCOUTS_WSAL_MAX_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_core_scouts_world_salience_f32`) |
+| `SCAR_SCOUTS_SAL_GAIN_SLOPE_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_core_scouts_salience_gain_f32`) |
 | `scar_score_span_tsallis15_salience` | `native/src/corpus/scar_corpus_ppmi.c` | `native/include/scar_math_2e.h` (se GPU/Metal passar a pontuar saliência de janela) |
 | `scar_shard_draw_one_window` | `native/src/corpus/scar_corpus_ppmi.c` | `native/include/scar_codec_internal.h` (se outro sampler de shard surgir) |
 

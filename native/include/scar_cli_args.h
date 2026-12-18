@@ -322,7 +322,7 @@ static inline float scar_cli_cosine_lr_scale(
     float ms = scar_core_clamp_unit_f32(lr_min_scale);
     uint32_t s = (step >= total_steps) ? (total_steps - 1u) : step;
     double progress = (double)s / (double)(total_steps - 1u);
-    double cos_val = 0.5 * (1.0 + cos(3.14159265358979323846 * progress));
+    double cos_val = 0.5 * (1.0 + cos(SCAR_PI_F64 * progress));
     return (float)((double)ms + (1.0 - (double)ms) * cos_val);
 }
 

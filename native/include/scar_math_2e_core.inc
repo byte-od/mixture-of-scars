@@ -202,6 +202,8 @@
 #define SCAR_REFLEX_TEMP_DEFAULT_F32          8.0f
 
 /* SCache Chunkwise WY, 1-Hop Key, SlidingRing, BiorthogonalDualWheel, Projectors, ProperTime & Ghost-Jump */
+#define SCAR_SCACHE_COS_INIT_F32              (-2.0f) /* Strictly below cosine [-1, 1] for deterministic max-cos init */
+#define SCAR_FLT_MAX_F32                      3.402823466e+38f
 #define SCAR_WY_DECAY_SLOPE_F32               0.02f
 #define SCAR_WY_GAMMA_MIN_F32                 0.5f
 #define SCAR_WY_GAMMA_MAX_F32                 1.0f
@@ -292,9 +294,9 @@
 #define SCAR_P3D_GOLDEN_RATIO_INV             0.61803398875f
 #define SCAR_P3D_TWO_PI_F32                   6.283185307179586f
 #define SCAR_P3D_HALF_PI_F32                  1.57079632679f
-#define SCAR_P3D_FREQ_PHI                     1.61803399f
+#define SCAR_P3D_FREQ_PHI                     1.61803398875f
 #define SCAR_P3D_FREQ_SILVER                  2.41421356f
-#define SCAR_P3D_FREQ_PI                      3.14159265f
+#define SCAR_P3D_FREQ_PI                      3.14159265359f
 #define SCAR_P3D_PT_TRIG_CLAMP                1.0e6f
 #define SCAR_P3D_ANCHOR_CAP_W                 0.5f
 #define SCAR_P3D_OT_ANCHOR_W                  0.65f
@@ -730,8 +732,8 @@ SCAR_M2E_FN float scar_core_ghost_ngram_repeat_score_f32(
 }
 
 SCAR_M2E_FN void scar_core_encode_tau4(float tau_val, SCAR_M2E_THR_PTR(float) out4) {
-    const float pi  = 3.14159265358979323846f;
-    const float phi = 1.61803398874989484820f;
+    const float pi  = SCAR_P3D_FREQ_PI;
+    const float phi = SCAR_P3D_FREQ_PHI;
     float t = scar_core_sanitize_f32(tau_val);
     if (t < -SCAR_P3D_PT_TRIG_CLAMP) t = -SCAR_P3D_PT_TRIG_CLAMP;
     else if (t > SCAR_P3D_PT_TRIG_CLAMP) t = SCAR_P3D_PT_TRIG_CLAMP;

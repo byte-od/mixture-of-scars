@@ -699,7 +699,7 @@ static void scar_readout_ring_and_biorth_f32(
 
     memset(biorth_out, 0, (size_t)db * sizeof(float));
     if (bslots > 0u && b_keys && b_duals && b_vals && b_val) {
-        float max_bcos = -2.0f;
+        float max_bcos = SCAR_SCACHE_COS_INIT_F32;
         for (uint32_t s = 0u; s < bslots; ++s) {
             if (!b_val[s]) continue;
             float cs = scar_safe_state_cos_f32(qp, b_keys + (size_t)s * dk, dk);
@@ -1604,7 +1604,7 @@ static int scar_cpu_forward_window(
 
                 float* l_row = out_logits ? (out_logits + bt * V) : tmp_l;
                 float* p_row = out_probs  ? (out_probs  + bt * V) : tmp_p;
-                float max_world_support = -2.0f;
+                float max_world_support = SCAR_SCACHE_COS_INIT_F32;
 
                 for (uint32_t v = 0; v < V; ++v) {
                     float cf = scar_simd_dot_f32(hf_byte, eng->out_form_anchors + (size_t)v * df, (int)df);

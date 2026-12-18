@@ -50,10 +50,7 @@ static inline float rd_be_f32(const uint8_t* p) {
 }
 
 static inline double rd_be_f64(const uint8_t* p) {
-    uint64_t u = scar_ld_be64(p);
-    double d;
-    memcpy(&d, &u, 8u);
-    return d;
+    return scar_bits_to_f64(scar_ld_be64(p));
 }
 
 /* ============================================================================

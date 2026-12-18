@@ -1858,9 +1858,7 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                 ch.max_seq_len   = 64u;
                 ch.offsets_off   = 64ULL;
                 ch.bytes_off     = 128ULL;
-                ch.payload_crc32 = scar_crc32_compute(craft + 64u, sizeof(craft) - 64u, 0u);
-                ch.hdr_crc32     = scar_crc32_compute(&ch, offsetof(ScarShardHeaderV1, hdr_crc32), 0u);
-                memcpy(craft, &ch, sizeof(ch));
+                scar_seal_header64_crc32(craft, sizeof(craft), &ch, &ch.payload_crc32, &ch.hdr_crc32);
                 ScarMmapView sm_wrap = {craft, sizeof(craft), -1, 0};
                 CHECK_TRUE(scar_shard_verify_mmap(&sm_wrap) != 0 &&
                            scar_shard_sample_batch(&sm_wrap, 1ULL, 1u, 16u, sb_out, sb_ooc) != 0,
@@ -1872,9 +1870,7 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                 ch.bytes_off     = 128ULL;
                 uint64_t offs_valid[2] = {0ULL, 64ULL};
                 memcpy(craft + 68u, offs_valid, sizeof(offs_valid));
-                ch.payload_crc32 = scar_crc32_compute(craft + 64u, sizeof(craft) - 64u, 0u);
-                ch.hdr_crc32     = scar_crc32_compute(&ch, offsetof(ScarShardHeaderV1, hdr_crc32), 0u);
-                memcpy(craft, &ch, sizeof(ch));
+                scar_seal_header64_crc32(craft, sizeof(craft), &ch, &ch.payload_crc32, &ch.hdr_crc32);
                 CHECK_TRUE(scar_shard_verify_mmap(&sm_wrap) != 0 &&
                            scar_shard_sample_batch(&sm_wrap, 1ULL, 1u, 16u, sb_out, sb_ooc) != 0,
                            "V3-05 failed to reject unaligned offsets_off=68");
@@ -1883,9 +1879,7 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                 ch.offsets_off   = 64ULL;
                 uint64_t offs_oob[2] = {1000000ULL, 1000064ULL};
                 memcpy(craft + 64u, offs_oob, sizeof(offs_oob));
-                ch.payload_crc32 = scar_crc32_compute(craft + 64u, sizeof(craft) - 64u, 0u);
-                ch.hdr_crc32     = scar_crc32_compute(&ch, offsetof(ScarShardHeaderV1, hdr_crc32), 0u);
-                memcpy(craft, &ch, sizeof(ch));
+                scar_seal_header64_crc32(craft, sizeof(craft), &ch, &ch.payload_crc32, &ch.hdr_crc32);
                 CHECK_TRUE(scar_shard_verify_mmap(&sm_wrap) != 0 &&
                            scar_shard_sample_batch(&sm_wrap, 1ULL, 1u, 16u, sb_out, sb_ooc) != 0,
                            "V3-05 failed to reject OOB sequence offsets");

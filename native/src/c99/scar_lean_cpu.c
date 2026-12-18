@@ -633,9 +633,7 @@ int scar_lean_cpu_export_v9(const ScarLeanCpuTrainer* tr, const char* out_sfield
             0u
         );
     }
-    hdr.payload_crc32 = scar_crc32_compute(tr->v9_img + 64u, tr->v9_len - 64u, 0u);
-    hdr.hdr_crc32     = scar_crc32_compute(&hdr, offsetof(ScarFieldHeaderV9, hdr_crc32), 0u);
-    memcpy(tr->v9_img, &hdr, sizeof(hdr));
+    scar_seal_header64_crc32(tr->v9_img, tr->v9_len, &hdr, &hdr.payload_crc32, &hdr.hdr_crc32);
 
     return scar_write_buffer_atomic(out_sfield_path, tr->v9_img, tr->v9_len);
 }
@@ -895,22 +893,13 @@ static void scar_lean_mos_bwd_factors(
                 }
             }
 
-            /* Pullback unit_row_2e on u_raw and b_raw */
+            /* Pullback unit_row_2e on u_raw and b_raw (dx_out reuses u_raw/b_raw safely after loop 2!) */
             float* gu_dst = mos->grad_u + row_idx * dtgt;
             float* gb_dst = mos->grad_b + row_idx * dtgt;
-            {
-                double u_n2 = 0.0, b_n2 = 0.0;
-                for (uint32_t d = 0u; d < dtgt; ++d) {
-                    u_n2 += (double)u_raw[d] * (double)u_raw[d];
-                    b_n2 += (double)b_raw[d] * (double)b_raw[d];
-                }
-                float inv_un = (float)scar_safe_inv_sqrt_f64(u_n2, 1e-12, 1);
-                float inv_bn = (float)scar_safe_inv_sqrt_f64(b_n2, 1e-12, 1);
-                for (uint32_t d = 0u; d < dtgt; ++d) {
-                    gu_dst[d] += rt_g * inv_un * (gu_j[d] - dot_gu_u * u_unit[d]);
-                    gb_dst[d] += (rt_g * s_j) * inv_bn * (gv_j[d] - dot_gv_b * b_unit[d]);
-                }
-            }
+            scar_unit_row_bwd_2e_f32(u_raw, u_unit, gu_j, u_raw, (int)dtgt, SCAR_UNIT_NORM_EPS_F32);
+            scar_unit_row_bwd_2e_f32(b_raw, b_unit, gv_j, b_raw, (int)dtgt, SCAR_UNIT_NORM_EPS_F32);
+            scar_simd_axpy_f32(rt_g, u_raw, gu_dst, (int)dtgt);
+            scar_simd_axpy_f32(rt_g * s_j, b_raw, gb_dst, (int)dtgt);
             ++r_cur;
         }
 
@@ -2370,7 +2359,7 @@ int scar_lean_cpu_train_step_no_grad(
             }
             scar_unit_row_2e_f32(hf_comb_tmp, hf_byte_tmp, (int)df, SCAR_UNIT_NORM_EPS_F32);
 
-            float max_sup = -2.0f;
+            float max_sup = SCAR_SCACHE_COS_INIT_F32;
             uint32_t max_sup_v = 0u;
             for (uint32_t v = 0u; v < V; ++v) {
                 float cf = scar_simd_dot_f32(hf_byte_tmp, tr->out_form_anchors.poles + (size_t)v * df, (int)df);
@@ -2488,7 +2477,7 @@ int scar_lean_cpu_train_step_no_grad(
             if (is_ooc) {
                 ++ooc_cnt;
                 if (V > 1u && max_sup_v > 0u && max_sup_v < V) {
-                    float thresh = fminf(fmaxf(0.85f * scar_sanitize_f32(tr->cfg.vacuum_kappa), -2.0f), 2.0f);
+                    float thresh = fminf(fmaxf(0.85f * scar_sanitize_f32(tr->cfg.vacuum_kappa), -SCAR_EXEC_VACUUM_KAPPA_ABS_F32), SCAR_EXEC_VACUUM_KAPPA_ABS_F32);
                     float gap    = fmaxf(0.0f, max_sup - thresh);
                     vac_sum += 0.5 * (double)gap * (double)gap;
                     if (gap > 0.0f) {
@@ -2506,7 +2495,7 @@ int scar_lean_cpu_train_step_no_grad(
             /* Optional P1 Contrastive Pull-Push when explicitly enabled */
             if (!is_ooc && tr->cfg.enable_p1_contrastive != 0u && tgt > 0u) {
                 uint32_t neg_v = 0u;
-                float best_neg = -2.0f;
+                float best_neg = SCAR_SCACHE_COS_INIT_F32;
                 for (uint32_t v = 1u; v < V; ++v) {
                     if (v != tgt && cw_vec[v] > best_neg) {
                         best_neg = cw_vec[v];

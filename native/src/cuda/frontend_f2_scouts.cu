@@ -1767,7 +1767,7 @@ int cuda_frontend_f2_csr_bwd(
     SCAR_CUDA_CHECK(cudaGetLastError());
 
     if (use_smem_reduce) {
-        uint32_t n_bt_chunks = (bt >= 8192ULL) ? 32u : (uint32_t)((bt + 255ULL) / 256ULL);
+        uint32_t n_bt_chunks = (bt >= 8192ULL) ? 32u : (uint32_t)scar_core_ceil_div_256_u64(bt);
         if (n_bt_chunks < 1u) n_bt_chunks = 1u;
         if (n_bt_chunks > 32u) n_bt_chunks = 32u;
 

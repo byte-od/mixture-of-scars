@@ -23,6 +23,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <type_traits>
 
 #include "scar_api.h"
 #include "scar_codec_internal.h"
@@ -3985,8 +3986,97 @@ SCAR_DEV double scar_dev_eval_morpheme_span_col(
 
 /* Single-source warp-per-slot cooperative SCache SlidingRing & BiorthogonalDualWheel weight helpers
  * (Threads in {128, 256}, 0 __syncthreads() inside slot loop, pure .shared SMEM, zero __restrict__;
- *  shared by scache_uscar_rrr.cu & uvv_titan_engine.cu Ghost-Jump). */
-#define SCAR_SCACHE_COS_INIT_F32 (-2.0f) /* Strictly below cosine [-1, 1] for deterministic max-cos init */
+ *  shared by scache_uscar_rrr.cu & uvv_titan_engine.cu Ghost-Jump; SCAR_SCACHE_COS_INIT_F32 in scar_math_2e_core.inc). */
+
+/* Single-source per-thread Top-8 descending insertion-sort & 256T cooperative Top-8 extraction
+ * (shared by scar_simplex_head_m8_scale_kernel fwd & scar_simplex_head_prep_mteff_kernel bwd). */
+SCAR_DEV void scar_dev_top8_insert_f32(
+    float my_top[SCAR_CAP_MARGIN_TOP_K],
+    int* my_cnt,
+    float val
+) {
+    if (val > my_top[SCAR_CAP_MARGIN_TOP_K - 1u]) {
+        int pos = (int)(SCAR_CAP_MARGIN_TOP_K - 1u);
+        while (pos > 0 && val > my_top[pos - 1]) {
+            my_top[pos] = my_top[pos - 1];
+            --pos;
+        }
+        my_top[pos] = val;
+    }
+    if (*my_cnt < (int)SCAR_CAP_MARGIN_TOP_K) ++(*my_cnt);
+}
+
+SCAR_DEV void scar_dev_coop256_extract_top8_f64(
+    const float my_top[SCAR_CAP_MARGIN_TOP_K],
+    int my_cnt,
+    uint32_t k_cap,
+    int tid,
+    int warp,
+    int lane,
+    double* out_top1,
+    double* out_topk,
+    double* out_sum_topk
+) {
+    int safe_cnt = (my_cnt < 0) ? 0 : ((my_cnt > (int)SCAR_CAP_MARGIN_TOP_K) ? (int)SCAR_CAP_MARGIN_TOP_K : my_cnt);
+    int cur_ptr = 0;
+    double top1_d = 0.0;
+    double topk_d = 0.0;
+    double sum_d  = 0.0;
+    #pragma unroll 1
+    for (uint32_t k = 0u; k < k_cap; ++k) {
+        float cand = (cur_ptr < safe_cnt) ? my_top[cur_ptr] : -FLT_MAX;
+        float gc = -FLT_MAX;
+        int   go = 0;
+        scar_dev_coop256_argmax_tiebreak_f32(cand, tid, tid, warp, lane, &gc, &go);
+        if (k == 0u) top1_d = (double)gc;
+        if (k == k_cap - 1u) topk_d = (double)gc;
+        sum_d += (double)gc;
+        if (tid == go) ++cur_ptr;
+    }
+    if (out_top1 != nullptr) *out_top1 = top1_d;
+    if (out_topk != nullptr) *out_topk = topk_d;
+    if (out_sum_topk != nullptr) *out_sum_topk = sum_d;
+}
+
+/* Overflow-safe triangular number n*(n+1)/2 for all n <= 6074000999ULL (tri <= UINT64_MAX). */
+SCAR_DEV uint64_t scar_dev_tri_half_u64(uint64_t n) {
+    return (n & 1ULL) ? (n * ((n + 1ULL) >> 1)) : ((n >> 1) * (n + 1ULL));
+}
+
+/* Single-source triangular pair decoder (overflow-free across full [0, UINT64_MAX] & negative-safe):
+ *   StrictLower=true:  0 <= out_col < out_row  (idx = row*(row-1)/2 + col)
+ *   StrictLower=false: 0 <= out_lo <= out_hi   (idx = hi*(hi+1)/2 + lo)
+ *   Note: for UpperTri (WY), (row, col) = (out_lo, out_hi); for LowerTri (Biorth), (i, j) = (out_hi, out_lo). */
+template <bool StrictLower, typename IdxT, typename OutT>
+SCAR_DEV void scar_dev_decode_tri_pair(IdxT idx, OutT* out_hi, OutT* out_lo) {
+    if (out_hi == nullptr || out_lo == nullptr) return;
+    if constexpr (std::is_signed<IdxT>::value) {
+        if (idx < (IdxT)0) {
+            *out_hi = (OutT)0;
+            *out_lo = (OutT)0;
+            return;
+        }
+    }
+    const uint64_t u = (uint64_t)idx;
+    const uint64_t kMaxTriN = 6074000999ULL; /* largest n with n*(n+1)/2 <= UINT64_MAX (T(n)=18446744070963499500) */
+    if constexpr (StrictLower) {
+        double est = floor(0.5 + sqrt(0.25 + 2.0 * (double)u));
+        uint64_t i = (est < 1.0) ? 1ULL
+                   : ((est > (double)(kMaxTriN + 1ULL)) ? (kMaxTriN + 1ULL) : (uint64_t)est);
+        while (i > 1ULL && scar_dev_tri_half_u64(i - 1ULL) > u) --i;
+        while (i <= kMaxTriN && scar_dev_tri_half_u64(i) <= u) ++i;
+        *out_hi = (OutT)i;
+        *out_lo = (OutT)(u - scar_dev_tri_half_u64(i - 1ULL));
+    } else {
+        double est = floor((-1.0 + sqrt(1.0 + 8.0 * (double)u)) * 0.5);
+        uint64_t j = (est < 0.0) ? 0ULL
+                   : ((est > (double)kMaxTriN) ? kMaxTriN : (uint64_t)est);
+        while (j > 0ULL && scar_dev_tri_half_u64(j) > u) --j;
+        while (j < kMaxTriN && scar_dev_tri_half_u64(j + 1ULL) <= u) ++j;
+        *out_hi = (OutT)j;
+        *out_lo = (OutT)(u - scar_dev_tri_half_u64(j));
+    }
+}
 
 template <int Threads, bool WriteOut>
 SCAR_DEV double scar_dev_scache_ring_weights_warp_f32(

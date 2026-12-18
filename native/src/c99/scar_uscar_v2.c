@@ -66,10 +66,10 @@ int uscar_v2_verify_header_crc_bytes(const uint8_t* base, size_t byte_len, UScar
     if (max_carts > (uint64_t)UINT32_MAX || (uint64_t)hdr.num_cartridges > max_carts) {
         return -1;
     }
-    if (hdr.dir_offset < 64ULL || (hdr.dir_offset & 7ULL) != 0ULL || hdr.dir_offset > (uint64_t)byte_len ||
-        (uint64_t)hdr.num_buckets > ((uint64_t)byte_len - hdr.dir_offset) / sizeof(UScarBucketDirEntry) ||
-        hdr.meta_offset < 64ULL || (hdr.meta_offset & 7ULL) != 0ULL || hdr.meta_offset > (uint64_t)byte_len ||
-        max_carts > ((uint64_t)byte_len - hdr.meta_offset) / sizeof(UScarCartridgeMeta)) {
+    if (hdr.dir_offset < 64ULL || (hdr.dir_offset & 7ULL) != 0ULL ||
+        !scar_range_in_bounds_u64(hdr.dir_offset, (uint64_t)hdr.num_buckets * (uint64_t)sizeof(UScarBucketDirEntry), (uint64_t)byte_len) ||
+        hdr.meta_offset < 64ULL || (hdr.meta_offset & 7ULL) != 0ULL ||
+        !scar_range_in_bounds_u64(hdr.meta_offset, max_carts * (uint64_t)sizeof(UScarCartridgeMeta), (uint64_t)byte_len)) {
         return -1;
     }
     if (out_hdr != NULL) {
@@ -772,9 +772,7 @@ int uscar_v2_create_file(
     hdr.biorth_lambda = SCAR_BIORTH_LAMBDA_DEFAULT_F32;
     hdr.dir_offset = dir_off;
     hdr.meta_offset = meta_off;
-    hdr.payload_crc32 = scar_crc32_compute(img + 64u, total_bytes - 64u, 0u);
-    hdr.hdr_crc32 = scar_crc32_compute(&hdr, offsetof(UScarHeaderV2, hdr_crc32), 0u);
-    memcpy(img, &hdr, sizeof(hdr));
+    scar_seal_header64_crc32(img, total_bytes, &hdr, &hdr.payload_crc32, &hdr.hdr_crc32);
 
     int rc = scar_write_buffer_atomic(path, img, total_bytes);
     free(img);

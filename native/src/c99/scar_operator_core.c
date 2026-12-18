@@ -692,7 +692,7 @@ size_t scar_fit_2d_scratch_bytes(uint32_t rows, uint32_t cols, uint32_t max_scar
 /* Shared internal helpers for 2D deflated ternary scar extraction (zero-Gaussian harmonic seed,
  * FP64 power iteration, and 2-bit TA/TB packing). */
 static int scar_init_harmonic_unit_vec_f64(double* v_vec, uint32_t cols, uint32_t rank_idx) {
-    const double kPiPhi = 3.14159265358979323846 * 1.61803398874989484820;
+    const double kPiPhi = SCAR_PI_F64 * SCAR_GOLDEN_PHI_F64;
     double v_n2 = 0.0;
     for (uint32_t c = 0u; c < cols; ++c) {
         double ang = kPiPhi * (double)(((uint64_t)(rank_idx + 1u) * (uint64_t)(c + 1u)) + 7ULL * (uint64_t)rank_idx + 1ULL);
@@ -704,6 +704,21 @@ static int scar_init_harmonic_unit_vec_f64(double* v_vec, uint32_t cols, uint32_
     if (inv_vn == 0.0) return 0;
     for (uint32_t c = 0u; c < cols; ++c) v_vec[c] *= inv_vn;
     return 1;
+}
+
+static inline size_t scar_threshold_vec_ternary_i8(
+    const double* vec,
+    uint32_t len,
+    double thr,
+    int8_t* out
+) {
+    size_t nnz = 0u;
+    for (uint32_t i = 0u; i < len; ++i) {
+        int8_t q = (vec[i] >= thr) ? 1 : ((vec[i] <= -thr) ? -1 : 0);
+        out[i] = q;
+        if (q != 0) ++nnz;
+    }
+    return nnz;
 }
 
 static int scar_power_iter_2d_dominant_vec_f64(
@@ -983,23 +998,11 @@ int scar_fit_2d_equilibrated_scar_f32_with_arena(
         int found_best = 0;
         for (int ti = 0; ti < 5; ++ti) {
             double thu = kScarTernaryGridThresh[ti] * max_u;
-            size_t nnz_b = 0u;
-            for (uint32_t r = 0u; r < rows; ++r) {
-                int8_t bv = (u_vec[r] >= thu) ? 1 : ((u_vec[r] <= -thu) ? -1 : 0);
-                b_try[r] = bv;
-                if (bv != 0) ++nnz_b;
-            }
-            if (nnz_b == 0u) continue;
+            if (scar_threshold_vec_ternary_i8(u_vec, rows, thu, b_try) == 0u) continue;
 
             for (int tj = 0; tj < 5; ++tj) {
                 double thv = kScarTernaryGridThresh[tj] * max_v;
-                size_t nnz_a = 0u;
-                for (uint32_t c = 0u; c < cols; ++c) {
-                    int8_t av = (v_vec[c] >= thv) ? 1 : ((v_vec[c] <= -thv) ? -1 : 0);
-                    a_try[c] = av;
-                    if (av != 0) ++nnz_a;
-                }
-                if (nnz_a == 0u) continue;
+                if (scar_threshold_vec_ternary_i8(v_vec, cols, thv, a_try) == 0u) continue;
 
                 double d_xd = 0.0;
                 double d_sd = 0.0;
@@ -1444,7 +1447,7 @@ int scar_fit_2d_bilateral_scar_f32_with_arena(
     double row_spread = (row_max_a > 0.0 && row_min_nz < DBL_MAX) ? (row_max_a / row_min_nz) : 1.0;
     double col_spread = (col_max_a > 0.0 && col_min_nz < DBL_MAX) ? (col_max_a / col_min_nz) : 1.0;
 
-    if (row_spread > 1.0e35 && row_spread > col_spread) {
+    if (row_spread > SCAR_SCI2D_RUIZ_COL_SPREAD_THRESH_F64 && row_spread > col_spread) {
         /* ADV-01 Adaptive Axis: Row-first FP64 robust L1 equilibration, then Column-second FP64 */
         for (uint32_t r = 0u; r < rows; ++r) {
             const float* srow = src + (size_t)r * (size_t)cols;
@@ -1462,13 +1465,7 @@ int scar_fit_2d_bilateral_scar_f32_with_arena(
             if (r_ref_d < (double)row_amax_tmp[r] * 0.0625) {
                 r_ref_d = (double)row_amax_tmp[r] * 0.0625;
             }
-            uint16_t rf16 = SCAR_FP16_ONE_BITS;
-            int16_t  rexp = 0;
-            float    rmq  = 1.0f;
-            scar_equilibrate_amax_2e_f64_f16(r_ref_d, &rf16, &rexp, &rmq);
-            out_row_f16[r]  = rf16;
-            out_row_exp2[r] = rexp;
-            row_mq[r]       = rmq;
+            scar_sci2d_ruiz_equilibrate_elem_f64(r_ref_d, 0, &out_row_f16[r], &out_row_exp2[r], &row_mq[r]);
         }
         for (uint32_t c = 0u; c < cols; ++c) {
             double c_amax_eq = 0.0;
@@ -1479,7 +1476,7 @@ int scar_fit_2d_bilateral_scar_f32_with_arena(
                 float v = src[(size_t)r * (size_t)cols + (size_t)c];
                 uint32_t mag = scar_f32_to_bits(v) & 0x7FFFFFFFu;
                 if (mag > 0u && mag < 0x7F800000u) {
-                    double av_eq = ldexp((double)fabsf(v), -(int)out_row_exp2[r]) / (double)row_mq[r];
+                    double av_eq = scar_scale_pow2_f64((double)fabsf(v), -(int)out_row_exp2[r]) / (double)row_mq[r];
                     if (av_eq > c_amax_eq) c_amax_eq = av_eq;
                     c_sum_eq += av_eq;
                     ++c_cnt;
@@ -1489,19 +1486,7 @@ int scar_fit_2d_bilateral_scar_f32_with_arena(
             if (c_ref_d < c_amax_eq * 0.0625) {
                 c_ref_d = c_amax_eq * 0.0625;
             }
-            if (c_amax_eq <= 0.0 || (c_ref_d >= 0.25 && c_ref_d <= 4.0)) {
-                out_col_f16[c]  = SCAR_FP16_ONE_BITS;
-                out_col_exp2[c] = 0;
-                col_mq[c]       = 1.0f;
-            } else {
-                uint16_t mf16 = SCAR_FP16_ONE_BITS;
-                int16_t  cexp = 0;
-                float    mq   = 1.0f;
-                scar_equilibrate_amax_2e_f64_f16(c_ref_d, &mf16, &cexp, &mq);
-                out_col_f16[c]  = mf16;
-                out_col_exp2[c] = cexp;
-                col_mq[c]       = mq;
-            }
+            scar_sci2d_ruiz_equilibrate_elem_f64(c_ref_d, 1, &out_col_f16[c], &out_col_exp2[c], &col_mq[c]);
         }
     } else {
         /* Default Column-first FP64 robust L1 equilibration, then Row-second FP64 (zero 2^-149 bottleneck) */
@@ -1520,13 +1505,7 @@ int scar_fit_2d_bilateral_scar_f32_with_arena(
             if (scale_ref_d < (double)col_amax_tmp[c] * 0.0625) {
                 scale_ref_d = (double)col_amax_tmp[c] * 0.0625;
             }
-            uint16_t mf16 = SCAR_FP16_ONE_BITS;
-            int16_t  cexp = 0;
-            float    mq   = 1.0f;
-            scar_equilibrate_amax_2e_f64_f16(scale_ref_d, &mf16, &cexp, &mq);
-            out_col_f16[c]  = mf16;
-            out_col_exp2[c] = cexp;
-            col_mq[c]       = mq;
+            scar_sci2d_ruiz_equilibrate_elem_f64(scale_ref_d, 0, &out_col_f16[c], &out_col_exp2[c], &col_mq[c]);
         }
 
         /* Pass 2: Bilateral Ruiz row equilibration in FP64 with [0.25, 4.0] exact identity deadband */
@@ -1540,7 +1519,7 @@ int scar_fit_2d_bilateral_scar_f32_with_arena(
                 float v = srow[c];
                 uint32_t mag = scar_f32_to_bits(v) & 0x7FFFFFFFu;
                 if (mag > 0u && mag < 0x7F800000u) {
-                    double av_eq = ldexp((double)fabsf(v), -(int)out_col_exp2[c]) / (double)col_mq[c];
+                    double av_eq = scar_scale_pow2_f64((double)fabsf(v), -(int)out_col_exp2[c]) / (double)col_mq[c];
                     if (av_eq > r_amax_eq) r_amax_eq = av_eq;
                     r_sum_eq += av_eq;
                     ++r_cnt;
@@ -1550,19 +1529,7 @@ int scar_fit_2d_bilateral_scar_f32_with_arena(
             if (r_ref_d < r_amax_eq * 0.0625) {
                 r_ref_d = r_amax_eq * 0.0625;
             }
-            if (r_amax_eq <= 0.0 || (r_ref_d >= 0.25 && r_ref_d <= 4.0)) {
-                out_row_f16[r]  = SCAR_FP16_ONE_BITS; /* +1.0f exact identity */
-                out_row_exp2[r] = 0;
-                row_mq[r]       = 1.0f;
-            } else {
-                uint16_t rf16 = SCAR_FP16_ONE_BITS;
-                int16_t  rexp = 0;
-                float    rmq  = 1.0f;
-                scar_equilibrate_amax_2e_f64_f16(r_ref_d, &rf16, &rexp, &rmq);
-                out_row_f16[r]  = rf16;
-                out_row_exp2[r] = rexp;
-                row_mq[r]       = rmq;
-            }
+            scar_sci2d_ruiz_equilibrate_elem_f64(r_ref_d, 1, &out_row_f16[r], &out_row_exp2[r], &row_mq[r]);
         }
     }
 
@@ -1582,7 +1549,7 @@ int scar_fit_2d_bilateral_scar_f32_with_arena(
                 nz_mask[idx] = 0u;
             } else {
                 int tot_e = rexp + (int)out_col_exp2[c];
-                double eq_d = ldexp((double)v, -tot_e) / (rmq_d * (double)col_mq[c]);
+                double eq_d = scar_scale_pow2_f64((double)v, -tot_e) / (rmq_d * (double)col_mq[c]);
                 if (eq_d > 32.0)  eq_d = 32.0;
                 if (eq_d < -32.0) eq_d = -32.0;
                 float eq_f = (float)eq_d;
@@ -2051,23 +2018,11 @@ int scar_extract_2d_deflated_ternary_ranks_f32(
         int found_best = 0;
         for (int ti = 0; ti < 5; ++ti) {
             double thu = kScarTernaryGridThresh[ti] * max_u;
-            size_t nnz_b = 0u;
-            for (uint32_t r = 0u; r < rows; ++r) {
-                int8_t bv = (u_vec[r] >= thu) ? 1 : ((u_vec[r] <= -thu) ? -1 : 0);
-                b_try[r] = bv;
-                if (bv != 0) ++nnz_b;
-            }
-            if (nnz_b == 0u) continue;
+            if (scar_threshold_vec_ternary_i8(u_vec, rows, thu, b_try) == 0u) continue;
 
             for (int tj = 0; tj < 5; ++tj) {
                 double thv = kScarTernaryGridThresh[tj] * max_v;
-                size_t nnz_a = 0u;
-                for (uint32_t c = 0u; c < cols; ++c) {
-                    int8_t av = (v_vec[c] >= thv) ? 1 : ((v_vec[c] <= -thv) ? -1 : 0);
-                    a_try[c] = av;
-                    if (av != 0) ++nnz_a;
-                }
-                if (nnz_a == 0u) continue;
+                if (scar_threshold_vec_ternary_i8(v_vec, cols, thv, a_try) == 0u) continue;
 
                 double d_rs = 0.0;
                 double d_ss = 0.0;

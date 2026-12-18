@@ -1,6 +1,6 @@
 # Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`98` Estado 1 + `28` Estado 2 = `126` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`98` Estado 1 + `35` Estado 2 = `133` símbolos (`0` Estado 3)**
 
 ## Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
@@ -9,7 +9,7 @@
 | :--- | :--- | :--- | :--- |
 | `SCAR_WY_DECAY_SLOPE_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Inclinação `0.02f` da retenção `Chunkwise WY` |
 | `SCAR_WY_GAMMA_MIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `0.5f` de retenção `Chunkwise WY` |
-| `SCAR_WY_GAMMA_MAX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `2.0f` de retenção `Chunkwise WY` |
+| `SCAR_WY_GAMMA_MAX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto contrativo `1.0f` de retenção `Chunkwise WY` (Wave 5: garante estabilidade espectral $\|\gamma_g\|\le 1$) |
 | `SCAR_WY_BETA_SPAN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Amplitude `0.85f` de escrita `beta` do `Chunkwise WY` |
 | `SCAR_KEY_1HOP_CUR_W_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Peso `0.72f` da chave atual no binding 1-hop causal |
 | `SCAR_KEY_1HOP_PREV_W_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Peso `0.28f` da chave anterior rotacionada no binding 1-hop |
@@ -53,7 +53,7 @@
 | `SCAR_GHOST_NGRAM_SHORT_WIN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Janela `16u` para ciclo curto de 4 bytes no `Ghost-Jump` |
 | `SCAR_GHOST_VAL_POLE_W_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Peso `0.25f` de alinhamento com `VALUE_POLE` no `Ghost-Jump` |
 | `scar_core_wy_decay_slope_g_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Inclinação geométrica multi-escala `0.02 * 4^(-min(g,4))` por subespaço `WY` |
-| `scar_core_wy_gamma_g_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Retenção multi-escala $\text{clamp}(1.0 - s_g\,\beta,\, 0.5,\, 2.0)$ do `Chunkwise WY` |
+| `scar_core_wy_gamma_g_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Retenção multi-escala contrativa $\text{clamp}(1.0 - s_g\,\beta,\, 0.5,\, 1.0)$ do `Chunkwise WY` |
 | `scar_core_wy_gamma_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Retenção `g=0, G=1` do `Chunkwise WY` (wrapper sobre `scar_core_wy_gamma_g_f32`) |
 | `scar_core_rrr_energy_denom_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Denominador invariante em dimensão `G * min(min(d_sub, dk), 4)` de energia `RRR` |
 | `scar_core_ghost_ngram_repeat_score_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Penalidade anti-loop por frase/n-grama (`6B`/`4B`) e run `3+` bytes idênticos no `Ghost-Jump` |
@@ -97,7 +97,7 @@
 | `scar_dev_tricompass_build128_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Construtor 128T `Tri-Compass` em device (`2×` em 2 `.cu`) |
 | `scar_dev_scache_ring_weights_warp_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Pesos warp-per-slot `<Threads, WriteOut>` (`128`/`256`, `0` barreiras/slot) de `SlidingRing` em `.shared` puro (`5×` em `.cuh`/`.cu`) |
 | `scar_dev_scache_biorth_weights_warp_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Pesos warp-per-slot `<Threads, WriteOut, ApplyHgateToOut>` (`128`/`256`, `0` barreiras/slot) de `BiorthogonalDualWheel` em `.shared` puro (`4×` em `.cuh`/`.cu`) |
-| `SCAR_SCACHE_COS_INIT_F32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Sentinela `-2.0f` estritamente abaixo do cosseno `[-1, 1]` para inicialização determinística `max_cos` (`5×` em `.cuh`/`.cu`) |
+| `SCAR_SCACHE_COS_INIT_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Sentinela `-2.0f` estritamente abaixo do cosseno `[-1, 1]` para inicialização determinística `max_cos`/`max_sup` (C99 + CUDA + Metal MSL) |
 | `scar_dev_unit_proj_grad_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Pullback tangente unitário `((g - dot_gu * u) * inv_n)` FP64->FP32 (`10×` em `Behrens–Scharf`/1-hop/`Tri-Compass`/`h_origin` bwd) |
 | `scar_dev_mat8_dot128_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Produto interno cooperativo 128T de 8 linhas em `.shared` puro (`2` barreiras vs `16`; `Behrens–Scharf` fwd + `GoldenSlice` fwd/bwd, `4×` em `.cuh`/`.cu`) |
 | `scar_dev_mat8_sub_elem_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Subtração elemento-a-elemento de projeção rank-8 `base - sum_k coeff8[k] * mat8[k, d]` (`8×` em `.cuh`/`.cu`) |
@@ -124,7 +124,6 @@
 | `scar_dev_wy_wmma_load_vb_row8` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (carregador global `vb[8]` row-major `16x64x16` WY Dekker-WMMA, `7×` local em `scache_uscar_rrr.cu`) |
 | `scar_dev_wy_wmma_load_vb_col8` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (carregador global `vb[8]` col-major `16x64x16` WY Dekker-WMMA, `3×` local em `scache_uscar_rrr.cu`) |
 | `scar_dev_wy_handoff_tri_to_acc8` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (handoff `(r_lo, col16) -> (s_loc, c_sub)` via `s_m16` no Phase 3A WY, `2×` local em `scache_uscar_rrr.cu`) |
-| `scar_dev_wy_decode_tri_pair` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (decodificador triangular `<StrictLower>` de índices `(row, col)`, `2×` local em `scache_uscar_rrr.cu`) |
 | `scar_dev_wy_reduce_m16_cols` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (redução cooperativa de colunas `<Negate>` de `s_m16` em `.shared`, `3×` local em `scache_uscar_rrr.cu`) |
 | `scar_dev_scache_ring_weights128_f32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (wrapper fino `128T` sobre `scar_dev_scache_ring_weights_warp_f32<128>`, `1×` em `uvv_titan_engine.cu` Ghost-Jump) |
 | `scar_dev_scache_biorth_weights128_f32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (wrapper fino `128T` sobre `scar_dev_scache_biorth_weights_warp_f32<128>`, `1×` em `uvv_titan_engine.cu` Ghost-Jump) |
@@ -137,6 +136,14 @@
 | `scar_dev_key_1hop_bwd_stats128` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (estatísticas 128T `inv_b`/`f_dk` do estêncil 1-hop `p`/`p+1`, `2×` local em `scache_uscar_rrr.cu`) |
 | `scar_sc2_uscar_slot_obs_cos` | `native/src/c99/scar_scientific_scache_proj.c` | `native/include/scar_codec_internal.h` (se recall parcial mascarado `.uscar v2` for usado fora do módulo científico) |
 | `scar_lean_wy_advance_chunk_f32` | `native/src/c99/scar_lean_cpu.c` | `native/include/scar_operator_core.h` (avanço de chunk `Chunkwise WY` para checkpointing $\mathcal{O}(1)$ 12-slots, local em `scar_lean_cpu.c`) |
+| `SCAR_WY_BETA_BASE_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.15f`, `1×` em `scar_core_wy_beta_f32`) |
+| `SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1e-12f`, `1×` em `scar_infer_shaders.metal`) |
+| `SCAR_BIORTH_CHOL_DIAG_MIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1e-6f`, `1×` em `scar_infer_shaders.metal`) |
+| `SCAR_BEHRENS_INIT_DAMP_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_container.c`) |
+| `SCAR_PROPER_TIME_BASE_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_core_proper_time_inv_freq_f32`) |
+| `SCAR_USCAR_DEFAULT_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_uscar_v2.c`) |
+| `SCAR_GHOST_TRANS_LOGIT_W_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_core_ghost_trans_conf_f32`) |
+| `SCAR_PROJ_CALIB_BETA_SCALE_F32` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`1×` em `uvv_titan_engine.cu`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

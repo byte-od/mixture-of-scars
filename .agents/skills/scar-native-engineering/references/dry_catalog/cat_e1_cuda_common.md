@@ -1,6 +1,6 @@
 # Categoria E1 — Reduções Cooperativas, Primitivas & Helpers `CUDA` (`scar_cuda_common.cuh`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E1`** · **`128` Estado 1 + `42` Estado 2 = `170` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E1`** · **`135` Estado 1 + `48` Estado 2 = `183` símbolos (`0` Estado 3)**
 
 ## Categoria E1 — Reduções Cooperativas, Primitivas & Helpers `CUDA` (`scar_cuda_common.cuh`)
 
@@ -135,10 +135,18 @@
 | `scar_cuda_env_flag_cached` | `native/src/cuda/scar_cuda_common.cuh` | CUDA Host | Leitura atômica em cache de flags `getenv` (`SCAR_CUDA_*`) |
 | `scar_cuda_ptr_is_device_aligned` | `native/src/cuda/scar_cuda_common.cuh` | CUDA Host | Validador UVA + alinhamento potência-de-2 Zero-Sync fail-closed (`43×`: `42× scar_scientific_cuda.cu` + `1× e8_substrate.cu`) |
 | `scar_cuda_grid1d_cap` | `native/src/cuda/scar_cuda_common.cuh` | CUDA Host | Teto de grid 1D `<= 65535` para grid-stride loops CUDA (`14×`: `13× scar_scientific_cuda.cu` + `1× e8_substrate.cu`) |
+| `scar_dev_coop64_reduce_sum_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Redução cooperativa 64T soma FP32 em `.shared` puro (`13×` em `cayley_mos_grouped.cu` + `e8_substrate.cu`) |
+| `SCAR_NS_SPLITK_MAX_PARTS` | `native/src/cuda/scar_cuda_common.cuh` | CUDA Host/Device | Teto `4` de partições `gridDim.y` Split-K `Newton–Schulz` (`e8_substrate.cu`) |
+| `SCAR_MUON_NS_A` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Coeficiente cúbico `a = 3.4445` de `Newton–Schulz` `Riemannian Muon` (`5×` em `e8_substrate.cu`) |
+| `SCAR_DEKKER_FP16_SPLIT_SCALE` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Escala `2048.0f` do split `2-Slice FP16 Dekker-WMMA` (`3×` em `.cuh`) |
+| `scar_dev_top8_insert_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Insertion-sort descendente por thread dos `Top-8` logits `m_8` (fwd & bwd em `uvv_titan_engine.cu`) |
+| `scar_dev_coop256_extract_top8_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Extrator cooperativo 256T `Top-8` (`top1`, `topk`, `sum_topk`) em `.shared` puro (fwd & bwd em `uvv_titan_engine.cu`) |
+| `scar_dev_decode_tri_pair` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Decodificador triangular genérico `<StrictLower, IdxT, OutT>` (`4×` em `scache_uscar_rrr.cu`: WY + Biorth) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
+| `scar_dev_tri_half_u64` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`n*(n+1)/2` sem overflow `u64` até `6074000999ULL`, interno em `scar_dev_decode_tri_pair`; promover para Estado 1 no 2º consumidor) |
 | `SCAR_CUDA_ATOMIC_GRAD_CAP_FRAC_F64` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` interno em `scar_dev_atomic_grad_cap_f64`; promover para Estado 1 no 2º uso direto) |
 | `SCAR_UVV_SPLITK_MAX_PARTS` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`2×` interno em `scar_uvv_compute_split_k`; promover no 2º uso direto) |
 | `SCAR_UVV_SPLITK_TARGET_CTAS` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`2×` interno em `scar_uvv_compute_split_k`; promover no 2º uso direto) |
@@ -147,7 +155,6 @@
 | `SCAR_NS_SPLITK_MAX_TILES` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`64`, teto de tiles `32`-linhas para Split-K `Newton–Schulz`, `1×` em `scar_cuda_launch_ns_tile32_steps`) |
 | `SCAR_NS_SPLITK_TARGET_CTAS` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`128`, meta de CTAs em `A100/H100` para Split-K `Newton–Schulz`, `1×` em `scar_cuda_launch_ns_tile32_steps`) |
 | `SCAR_NS_SPLITK_MIN_DIM_PER_PART` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`256`, colunas mínimas por partição Split-K `Newton–Schulz`, `1×` em `scar_cuda_launch_ns_tile32_steps`) |
-| `SCAR_NS_SPLITK_MAX_PARTS` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`4`, teto de partições `gridDim.y` Split-K `Newton–Schulz`, `1×` em `scar_cuda_launch_ns_tile32_steps`) |
 | `SCAR_UVV_PREPACK_SLICE_RANGE_MAX` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`2^18 = 262144.0` derivado de `SCAR_DEKKER_FAST_EXP_LO`, `1×` em `scar_uvv_prepack_mat_t_kernel`) |
 | `ScarDekkerWmmaSmem64x64K32FullPrepack` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`40.25 KiB` 2-estágios double-buffered para `scar_uvv_tile_grad_prepack_kernel`, `1×` consumidor) |
 | `SCAR_DEKKER_ANCHOR_ZERO_LO` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`-4`, `1×` interno em `scar_dev_dekker_snap_anchor_exp`; promover no 2º uso direto) |
@@ -176,11 +183,17 @@
 | `scar_dev_coop256_reduce_max_f32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` em `frontend_f2_scouts.cu`; promover para Estado 1 no 2º consumidor) |
 | `scar_dev_coop64_reduce_amax_f64` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (pré-alocado em `.shared` puro para novos kernels 64T) |
 | `scar_dev_coop64_reduce_max_f64` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (pré-alocado em `.shared` puro para novos kernels 64T) |
-| `scar_dev_coop64_reduce_sum_f32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (pré-alocado em `.shared` puro para novos kernels 64T) |
 | `scar_dev_coop256_reduce_sum_f32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (pré-alocado em `.shared` puro para novos kernels 256T) |
 | `scar_dev_coop256_reduce_max_f64` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (pré-alocado em `.shared` puro para novos kernels 256T) |
 | `scar_dev_coop256_reduce_amax_f64` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (pré-alocado em `.shared` puro para novos kernels 256T) |
 | `SCAR_MUON_TRUST_REGION_REF_F32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`0.05f`, escala de referência da região de confiança por norma de gradiente no `Riemannian Muon`, `1×` em `e8_substrate.cu`) |
+| `SCAR_MUON_NS_B` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`-4.7750`, coeficiente `b` de `Newton–Schulz`, `1×` em `e8_substrate.cu`) |
+| `SCAR_MUON_NS_C` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`2.0315`, coeficiente `c` de `Newton–Schulz`, `1×` em `e8_substrate.cu`) |
+| `SCAR_DEKKER_FP16_INV_SCALE_SQ` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1/2048^2`, `1×` em `.cuh`) |
+| `SCAR_E8_RADIAL_BLK8_ACT_EPS` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1e-10`, piso de bloco-8 não-vácuo na guarda radial `E8`, `1×` em `e8_substrate.cu`) |
+| `SCAR_E8_RADIAL_RMS_CEIL` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1.15`, teto RMS da guarda radial `E8`, `1×` em `e8_substrate.cu`) |
+| `scar_dev_atomic_max_f32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`atomicCAS` max FP32 em device, `1×` em `uvv_titan_engine.cu`) |
+| `scar_cuda_verbose_err_enabled` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (flag cacheada de log detalhado de erro CUDA, `1×` em `.cuh`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

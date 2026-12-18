@@ -431,24 +431,6 @@ SCAR_DEV void scar_dev_wy_load_tile16(
     __syncthreads();
 }
 
-/* Single-source triangular pair decoder: StrictLower=true -> 0 <= col < row; false -> 0 <= row <= col */
-template <bool StrictLower>
-SCAR_DEV void scar_dev_wy_decode_tri_pair(int idx, int* out_row, int* out_col) {
-    if constexpr (StrictLower) {
-        int i = (int)floorf(0.5f + sqrtf(0.25f + 2.0f * (float)idx));
-        while (((i * (i - 1)) >> 1) > idx) --i;
-        while (((i * (i + 1)) >> 1) <= idx) ++i;
-        *out_row = i;
-        *out_col = idx - ((i * (i - 1)) >> 1);
-    } else {
-        int j = (int)floorf(-0.5f + sqrtf(0.25f + 2.0f * (float)idx));
-        while (((j * (j + 1)) >> 1) > idx) --j;
-        while ((((j + 1) * (j + 2)) >> 1) <= idx) ++j;
-        *out_row = idx - ((j * (j + 1)) >> 1);
-        *out_col = j;
-    }
-}
-
 /* Single-source cooperative 16-row column-sum reduction from s_m16[16][64] into pure-.shared s_dst */
 template <bool Negate>
 SCAR_DEV void scar_dev_wy_reduce_m16_cols(
@@ -1445,7 +1427,7 @@ SCAR_DEV void scar_dev_wy_chunk_bwd_exact_tiled16(
         /* Accumulate dM[j][c] (stored at s_dmat[j][c + 1]) across all 128 threads (0 atomics!) */
         for (int idx = tid; idx < n_hi; idx += 128) {
             int j = 0, c = 0;
-            scar_dev_wy_decode_tri_pair<false>(idx, &j, &c);
+            scar_dev_decode_tri_pair<false>(idx, &c, &j);
             double dm_add = 0.0;
             for (uint32_t r = 0u; r < s_cnt; ++r) {
                 dm_add += (double)s_m16[r][c] * (double)g_U[(size_t)(ls0 + r) * (size_t)C + (size_t)j];
@@ -1550,7 +1532,7 @@ SCAR_DEV void scar_dev_wy_chunk_bwd_exact_tiled16(
         __syncthreads();
         for (int idx = tid; idx < n_lo; idx += 128) {
             int i = 0, j = 0;
-            scar_dev_wy_decode_tri_pair<true>(idx, &i, &j);
+            scar_dev_decode_tri_pair<true>(idx, &i, &j);
             double dl_sub = 0.0;
             for (uint32_t r = 0u; r < s_cnt; ++r) {
                 dl_sub += (double)s_m16[r][i] * (double)g_U[(size_t)(ls0 + r) * (size_t)C + (size_t)j];
@@ -2979,9 +2961,7 @@ int scar_cuda_uscar_sync_to_mmap(
     }
 
     hdr.num_cartridges = meta_cursor;
-    hdr.payload_crc32 = scar_crc32_compute(base + 64u, dst_mmap->byte_len - 64u, 0u);
-    hdr.hdr_crc32 = scar_crc32_compute(&hdr, offsetof(UScarHeaderV2, hdr_crc32), 0u);
-    memcpy(base, &hdr, sizeof(hdr));
+    scar_seal_header64_crc32(base, dst_mmap->byte_len, &hdr, &hdr.payload_crc32, &hdr.hdr_crc32);
 
     /* File is now fully consistent. Propagate any GDPR tombstone into VRAM (sync boundary, not a hot path):
      * zero A/B of tombstoned slots and re-upload the recomputed bucket poles/duals/gains + per-slot metadata. */
@@ -3595,14 +3575,6 @@ __global__ void scar_bus_tricompass_parallel_kernel(
  *   Equilibrates each active row P_i = 2^{e_i} Q_i (||Q_i||_2 in [1, 2), e_i == 0 on unit rows),
  *   factors dimensionless G = Q Q^T + lam I = L L^T in FP64, and solves D (L L^T) D X = RHS
  *   by unscaling X_i = 2^{-e_i} Y_i — immune to mixed 1e-20f vs 1e+20f keys! */
-SCAR_DEV void scar_dev_tri_pair_decode(uint64_t pair, uint32_t& out_i, uint32_t& out_j) {
-    uint32_t i = (uint32_t)floor((-1.0 + sqrt(1.0 + 8.0 * (double)pair)) * 0.5);
-    while ((((uint64_t)i + 1ULL) * ((uint64_t)i + 2ULL)) >> 1 <= pair) ++i;
-    while (((uint64_t)i * ((uint64_t)i + 1ULL)) >> 1 > pair) --i;
-    out_i = i;
-    out_j = (uint32_t)(pair - (((uint64_t)i * ((uint64_t)i + 1ULL)) >> 1));
-}
-
 SCAR_DEV void scar_dev_biorth_global_scratch_ptrs(
     double* d_bio_chol_scratch,
     uint32_t b,
@@ -3684,7 +3656,7 @@ SCAR_DEV void scar_dev_biorth_factor_gram_2e_block256(
     uint64_t num_pairs = ((uint64_t)m_bkt * ((uint64_t)m_bkt + 1ULL)) >> 1;
     for (uint64_t pair = (uint64_t)warp; pair < num_pairs; pair += 8ULL) {
         uint32_t i = 0u, j = 0u;
-        scar_dev_tri_pair_decode(pair, i, j);
+        scar_dev_decode_tri_pair<false>(pair, &i, &j);
         int32_t ei = row_exp_ptr[i];
         int32_t ej = row_exp_ptr[j];
         double g_ij = 0.0;
@@ -4791,7 +4763,7 @@ SCAR_DEV void scar_dev_biorth_bwd_bucket_step256(
         uint64_t num_pairs = ((uint64_t)m_bkt * ((uint64_t)m_bkt + 1ULL)) >> 1;
         for (uint64_t pair = (uint64_t)warp; pair < num_pairs; pair += 8ULL) {
             uint32_t i = 0u, j = 0u;
-            scar_dev_tri_pair_decode(pair, i, j);
+            scar_dev_decode_tri_pair<false>(pair, &i, &j);
             double s_ij = 0.0;
             if (b_val[s_base + i] && b_val[s_base + j]) {
                 const float* bi_p = b_duals  + (size_t)(s_base + i) * dk;
@@ -6706,7 +6678,7 @@ __global__ void scar_conflict_free_tangent_merge_kernel(
         del_n2 += acc_d * acc_d;
     }
     double del_norm = sqrt(fmax(scar_dev_coop128_reduce_sum_f64(del_n2, warp, lane), 0.0));
-    double theta_eff = fmin(del_norm, 3.14159265358979323846);
+    double theta_eff = fmin(del_norm, SCAR_PI_F64);
     double c_th = cos(theta_eff);
     double s_scale = (del_norm > 1e-30) ? (sin(theta_eff) / del_norm) : 0.0;
 

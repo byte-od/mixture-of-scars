@@ -1,6 +1,6 @@
 # Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`133` Estado 1 + `19` Estado 2 = `152` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`141` Estado 1 + `19` Estado 2 = `160` símbolos (`0` Estado 3)**
 
 ## Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
@@ -140,12 +140,21 @@
 | `msl_f16_to_f32` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Decodificador IEEE-754 binary16 -> binary32 em MSL |
 | `msl_popcnt_lookup` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Consulta O(1) de máscara POPCNT 64-bit delegando a `scar_core_popcnt_dir_slot_u64` |
 | `scar_core_clz32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Contagem pura inteira de zeros à esquerda UB-free (imunidade DAZ em subnormais FP32 `2^E`) |
+| `SCAR_FLT_MAX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limite finito FP32 `3.402823466e+38f` unificado (`14×` em MSL/inc) |
+| `SCAR_PI_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Constante $\pi$ em FP64 (`3.14159265358979323846`, compartilhada por C99/Physics/Tests) |
+| `SCAR_GOLDEN_PHI_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Razão áurea $\varphi$ em FP64 (`1.6180339887498949`, sementes harmônicas Zero-Gaussianas) |
+| `SCAR_GOLDEN_PHI_INV_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Inverso da razão áurea $\varphi^{-1}$ em FP64 (`0.6180339887498949`, chirps Fresnel/D4/Physics) |
+| `scar_bits_to_f64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Bit-cast portátil `uint64_t -> double` (`__longlong_as_double` / `memcpy`, `5×` em 4 arquivos) |
+| `scar_popcnt_u64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Contagem portátil de bits 64-bit (`__popcll` / `__builtin_popcountll`; `scar_math_2e.h` + `scar_scientific_2d.c`) |
+| `SCAR_SCI2D_RUIZ_COL_SPREAD_THRESH_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Limiar `1.0e35` de spread de eixo para escolha adaptativa Ruiz (`scar_operator_core.h` + `scar_operator_core.c`) |
+| `scar_mulhi_u64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Produto alto exato `64×64->128` sem `__uint128_t` (`3×` em `scar_noble8_kronecker_dither`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
 | `SCAR_BSCALE_SPLIT_FACTOR_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1024.0f`, `2×` interno em `scar_core_apply_bscale_split_f32`; promover no 2º consumidor direto) |
-| `SCAR_SCI2D_RUIZ_COL_SPREAD_THRESH_F64` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`1.0e35`, `1×` interno em `scar_sci2d_ruiz_choose_col_first_f64`; promover no 2º consumidor direto) |
+| `scar_core_isnan_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` delegado por `scar_isnan_f32`) |
+| `scar_core_c1_cap_resonance_deriv` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` delegado por `scar_c1_cap_resonance_deriv`) |
 | `SCAR_SCI2D_RUIZ_ID_LO_F64` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`0.25`, `1×` interno em `scar_sci2d_ruiz_equilibrate_elem_f64`; promover no 2º consumidor direto) |
 | `SCAR_SCI2D_RUIZ_ID_HI_F64` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`4.0`, `1×` interno em `scar_sci2d_ruiz_equilibrate_elem_f64`; promover no 2º consumidor direto) |
 | `SCAR_GPU_1D_BLOCK_256_SHIFT` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`8u`, `1×` interno em `scar_core_ceil_div_256_u64`; promover no 2º consumidor direto) |
@@ -162,7 +171,6 @@
 | `scar_sc2_gram_sym_f64` | `native/src/c99/scar_scientific_scache_proj.c` | `native/include/scar_operator_core.h` (se outro módulo C99 calcular Gram simétrico `C @ C^T`) |
 | `scar_dev_spd_cholesky_factor_f64` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (fatoração Cholesky SPD FP64 in-place com piso diagonal, local em `scache_uscar_rrr.cu`) |
 | `scar_dev_spd_cholesky_factor_auto_f64` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (Cholesky SPD FP64 com cálculo automático de piso diagonal, `3×` local em `scache_uscar_rrr.cu`) |
-| `scar_mulhi_u64` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (produto alto exato `64×64->128` sem `__uint128_t`; `1×` em `scar_noble8_kronecker_dither`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

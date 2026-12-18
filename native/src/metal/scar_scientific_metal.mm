@@ -207,9 +207,7 @@ static int commit_metal_sci_cmd(
     bool out_is_zc
 ) {
     [enc endEncoding];
-    [cmd commit];
-    [cmd waitUntilCompleted];
-    if (cmd.status != MTLCommandBufferStatusCompleted) return -1;
+    if (scar_metal_commit_and_wait_common(cmd, -1) != 0) return -1;
     if (out_host_opt != NULL && out_buf_opt != nil && !out_is_zc) {
         memcpy(out_host_opt, [out_buf_opt contents], out_bytes);
     }

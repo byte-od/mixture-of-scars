@@ -42,10 +42,6 @@
 #include <string.h>
 #include <unistd.h>
 
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
-
 static int g_checks_passed = 0;
 
 #define CHECK(cond, msg) do { \
@@ -114,7 +110,7 @@ static int test_t2_nat02_heterogeneous_rows(void) {
     CHECK(mat && rec, "T2 alloc");
 
     for (uint32_t c = 0u; c < C; ++c) {
-        double ang = 2.0 * M_PI * (double)c / (double)C;
+        double ang = 2.0 * SCAR_PI_F64 * (double)c / (double)C;
         mat[0u * C + c] = (float)(1e-12 * (1.0 + 0.5 * cos(ang)));
         for (uint32_t r = 1u; r < R; ++r) {
             mat[(size_t)r * C + c] = (float)(1e6 * (1.0 + 0.3 * sin(ang + 0.2 * (double)r)));
@@ -416,7 +412,7 @@ static int test_t7_quebra7_scarnd_v1(void) {
                 /* Rows 0..7 are pure dry-land Antarctica (0.0f across all 12 months) */
                 if (y < 8u) continue;
                 cube[(size_t)t * 48u * 96u + (size_t)y * 96u + x] =
-                    15.0f + 8.0f * cosf(2.0f * (float)M_PI * (float)t / 12.0f) * sinf(0.08f * (float)y + 0.04f * (float)x);
+                    15.0f + 8.0f * cosf(2.0f * (float)SCAR_PI_F64 * (float)t / 12.0f) * sinf(0.08f * (float)y + 0.04f * (float)x);
             }
         }
     }
@@ -674,14 +670,14 @@ static int test_t10_quebra2_oblique_projector(void) {
     float u_s[32], u_j[32];
     double ns = 0.0, nj = 0.0;
     for (uint32_t d = 0u; d < D; ++d) {
-        u_s[d] = (float)cos(2.0 * M_PI * ((double)d + 0.5) / (double)D);
+        u_s[d] = (float)cos(2.0 * SCAR_PI_F64 * ((double)d + 0.5) / (double)D);
         ns += (double)u_s[d] * (double)u_s[d];
     }
     for (uint32_t d = 0u; d < D; ++d) u_s[d] /= (float)sqrt(ns);
     float q1[32];
     double dot = 0.0, nq = 0.0;
     for (uint32_t d = 0u; d < D; ++d) {
-        q1[d] = (float)sin(2.0 * M_PI * ((double)d + 0.5) / (double)D);
+        q1[d] = (float)sin(2.0 * SCAR_PI_F64 * ((double)d + 0.5) / (double)D);
         dot += (double)u_s[d] * (double)q1[d];
     }
     for (uint32_t d = 0u; d < D; ++d) { q1[d] -= (float)dot * u_s[d]; nq += (double)q1[d] * (double)q1[d]; }
@@ -696,8 +692,8 @@ static int test_t10_quebra2_oblique_projector(void) {
     float* cal_coex = (float*)malloc((size_t)D * T * sizeof(float));
     for (uint32_t t = 0u; t < T; ++t) {
         double tt = (double)t / 64.0;
-        float s_t = 100.0f * (float)sin(2.0 * M_PI * 5.0 * tt);
-        float j_t = 1.0f * (float)sin(2.0 * M_PI * 5.35 * tt);
+        float s_t = 100.0f * (float)sin(2.0 * SCAR_PI_F64 * 5.0 * tt);
+        float j_t = 1.0f * (float)sin(2.0 * SCAR_PI_F64 * 5.35 * tt);
         for (uint32_t d = 0u; d < D; ++d) {
             cal_coex[(size_t)d * T + t] = u_s[d] * s_t + u_j[d] * j_t;
         }
@@ -943,12 +939,10 @@ static int test_t12_physics_lab_16files(void) {
 /* Helper: recompute valid CRC32 headers/payloads for crafted adversarial SCARNDv1 blobs */
 
 static void re_sign_nd_blob(uint8_t* buf, size_t len) {
+    if (buf == NULL || len < sizeof(ScarContainerHeaderNDv1)) return;
     ScarContainerHeaderNDv1 h;
     memcpy(&h, buf, sizeof(h));
-    h.payload_crc32 = scar_crc32_compute(buf + 64u, len - 64u, 0u);
-    memcpy(buf, &h, sizeof(h));
-    h.hdr_crc32 = scar_crc32_compute(buf, 60u, 0u);
-    memcpy(buf, &h, sizeof(h));
+    scar_seal_header64_crc32(buf, len, &h, &h.payload_crc32, &h.hdr_crc32);
 }
 
 /* T13: Stage 1 Pair + Challenger Adversarial Regressions (C1..C12, H1..H10, M1..M4, BUG-01..11) */
@@ -1564,7 +1558,7 @@ static int test_t14_stage2_adversarial_regressions(void) {
         u_j[0] = 0.2f; u_j[1] = sqrtf(1.0f - 0.04f);
         float* cal = (float*)malloc((size_t)D * T * sizeof(float));
         for (uint32_t t = 0u; t < T; ++t) {
-            double phi = 2.0 * M_PI * 5.0 * (double)t / (double)T;
+            double phi = 2.0 * SCAR_PI_F64 * 5.0 * (double)t / (double)T;
             double j_t = sin(phi);
             /* Exact rho = 0.95 correlation between s(t) and j(t)! */
             double s_t = 1.3 * (0.95 * j_t + sqrt(1.0 - 0.95 * 0.95) * cos(phi));
@@ -1674,7 +1668,7 @@ static int test_t14_stage2_adversarial_regressions(void) {
             float us32[32];
             double ns32 = 0.0;
             for (uint32_t d = 0u; d < D32; ++d) {
-                us32[d] = (float)cos(2.0 * M_PI * ((double)d + 0.5) / (double)D32);
+                us32[d] = (float)cos(2.0 * SCAR_PI_F64 * ((double)d + 0.5) / (double)D32);
                 ns32 += (double)us32[d] * (double)us32[d];
             }
             for (uint32_t d = 0u; d < D32; ++d) us32[d] /= (float)sqrt(ns32);
@@ -2413,7 +2407,7 @@ static int test_t15_stage3_adversarial_regressions(void) {
         const size_t N = 512u;
         double x_in[512], y_out[512];
         double f_c = sqrt(800.0 * 1400.0);
-        for (size_t i = 0u; i < N; ++i) x_in[i] = sin(2.0 * M_PI * f_c * (double)i / 4096.0);
+        for (size_t i = 0u; i < N; ++i) x_in[i] = sin(2.0 * SCAR_PI_F64 * f_c * (double)i / 4096.0);
         scar_dsp_sosfilt_f64((const double(*)[6])sos, 4u, x_in, y_out, N);
         double rms_in = 0.0, rms_out = 0.0;
         for (size_t i = 256u; i < N; ++i) { rms_in += x_in[i] * x_in[i]; rms_out += y_out[i] * y_out[i]; }
@@ -2926,7 +2920,7 @@ static int test_t16_m71_scache_uscar_recall_and_abstention(void) {
             float fr[8];
             float amp = ((t % 10000) == 5000) ? 12.0f : 0.25f;
             float ph  = (float)(t & 1023) * 0.015625f;
-            for (int c = 0; c < 8; ++c) fr[c] = amp * cosf(ph + (float)c * 0.61803398875f);
+            for (int c = 0; c < 8; ++c) fr[c] = amp * cosf(ph + (float)c * SCAR_P3D_GOLDEN_RATIO_INV);
             float surp = scar_phys_scache_ingest_f32(&sc200k, fr, t, NULL);
             if (!isfinite(surp)) { finite_ok = 0u; break; }
         }
@@ -3347,7 +3341,7 @@ static int test_t17_m72_hardening(void) {
             for (uint32_t y = 4u; y < 24u; ++y) {
                 for (uint32_t x = 0u; x < 64u; ++x) {
                     cube[(size_t)t * 24u * 64u + (size_t)y * 64u + x] =
-                        5.0f + 2.5f * cosf(2.0f * (float)M_PI * (float)t / 8.0f) * sinf(0.15f * (float)y + 0.08f * (float)x);
+                        5.0f + 2.5f * cosf(2.0f * (float)SCAR_PI_F64 * (float)t / 8.0f) * sinf(0.15f * (float)y + 0.08f * (float)x);
                 }
             }
         }
@@ -3463,7 +3457,7 @@ static int test_t17_m72_hardening(void) {
         for (int k = 0; k < 4; ++k) {
             double n2 = 0.0;
             for (uint32_t d = 0u; d < D; ++d) {
-                double ang = 2.0 * M_PI * (double)(k / 2 + 1) * ((double)d + 0.5) / (double)D;
+                double ang = 2.0 * SCAR_PI_F64 * (double)(k / 2 + 1) * ((double)d + 0.5) / (double)D;
                 q[k][d] = (float)(((k & 1) == 0) ? cos(ang) : sin(ang));
                 n2 += (double)q[k][d] * (double)q[k][d];
             }
@@ -4941,9 +4935,8 @@ static int test_t17_m72_hardening(void) {
 
             size_t canon_ok = 0u, false_nonfin = 0u, zero_bleed = 0u, nzero_bad = 0u;
             for (size_t i = 0u; i < N_NM; ++i) {
-                uint32_t ob = 0u, rb = 0u;
-                memcpy(&ob, &src_nm[i], sizeof(uint32_t));
-                memcpy(&rb, &rec_nm[i], sizeof(uint32_t));
+                uint32_t ob = scar_ld_u32((const uint8_t*)&src_nm[i]);
+                uint32_t rb = scar_ld_u32((const uint8_t*)&rec_nm[i]);
                 if (ob == kCanonQNaN) {
                     if (rb == kCanonQNaN) ++canon_ok;
                 } else if (ob == 0x00000000u) {
@@ -4959,12 +4952,10 @@ static int test_t17_m72_hardening(void) {
 
             int specs_exact = 1;
             for (uint32_t k = 0u; k < 6u; ++k) {
-                uint32_t rb = 0u;
-                memcpy(&rb, &rec_nm[20u * C_NM + 20u + k], sizeof(uint32_t));
+                uint32_t rb = scar_ld_u32((const uint8_t*)&rec_nm[20u * C_NM + 20u + k]);
                 if (rb != kSpecBits[k]) specs_exact = 0;
             }
-            uint32_t rb_g0_snan = 0u;
-            memcpy(&rb_g0_snan, &rec_nm[1u * C_NM + 5u], sizeof(uint32_t));
+            uint32_t rb_g0_snan = scar_ld_u32((const uint8_t*)&rec_nm[1u * C_NM + 5u]);
             if (rb_g0_snan != kSpecBits[2]) specs_exact = 0;
             CHECK(specs_exact == 1,
                   "T17(xiv) all non-canonical sNaN/-qNaN/payload/+Inf/-Inf (incl. Gate G0 -sNaN) preserved bit-identically");
@@ -5055,8 +5046,9 @@ static int test_t17_m72_hardening(void) {
                     uint32_t nb = blk_mix & 63u;
                     uint64_t dword = scar_ld_u64(bv_nm.nan_dir_u64 + (size_t)nw * 8u);
                     uint32_t pref = scar_ld_u32(bv_nm.nan_prefix_u32 + (size_t)nw * 4u);
-                    uint64_t below = (nb == 0u) ? 0ULL : ((1ULL << nb) - 1ULL);
-                    uint32_t slot = pref + (uint32_t)__builtin_popcountll(dword & below);
+                    uint64_t slot = 0ULL;
+                    CHECK(scar_core_popcnt_dir_slot_u64(dword, pref, nb, bv_nm.nan_active_cnt, &slot) == 1,
+                          "T17(xiv) popcnt dir slot lookup valid (mix)");
                     size_t word_off = (size_t)(bv_nm.nan_words_u64 - bv_nm.base_ptr) + (size_t)slot * 8u;
                     uint64_t nm_orig = scar_ld_u64(mal_nm + word_off);
                     uint64_t nm_ov = nm_orig | (1ULL << 10); /* overlaps zmask col 10! */
@@ -5081,8 +5073,9 @@ static int test_t17_m72_hardening(void) {
                     uint32_t nb = blk_tail & 63u;
                     uint64_t dword = scar_ld_u64(bv_nm.nan_dir_u64 + (size_t)nw * 8u);
                     uint32_t pref = scar_ld_u32(bv_nm.nan_prefix_u32 + (size_t)nw * 4u);
-                    uint64_t below = (nb == 0u) ? 0ULL : ((1ULL << nb) - 1ULL);
-                    uint32_t slot = pref + (uint32_t)__builtin_popcountll(dword & below);
+                    uint64_t slot = 0ULL;
+                    CHECK(scar_core_popcnt_dir_slot_u64(dword, pref, nb, bv_nm.nan_active_cnt, &slot) == 1,
+                          "T17(xiv) popcnt dir slot lookup valid (tail)");
                     size_t word_off = (size_t)(bv_nm.nan_words_u64 - bv_nm.base_ptr) + (size_t)slot * 8u;
                     uint64_t nm_pad = scar_ld_u64(mal_nm + word_off);
                     nm_pad |= (1ULL << 5); /* j=5 >= valid=2! */
@@ -5223,8 +5216,7 @@ static int test_t17_m72_hardening(void) {
                   "T17(xiv) +-FLT_MAX + specials Top-K compressed decode ok");
             int fm_specs_ok = 1;
             for (uint32_t k = 0u; k < 6u; ++k) {
-                uint32_t rb = 0u;
-                memcpy(&rb, &rec_nm[20u * C_NM + 40u + k], sizeof(uint32_t));
+                uint32_t rb = scar_ld_u32((const uint8_t*)&rec_nm[20u * C_NM + 40u + k]);
                 if (rb != kSpecBits[k]) fm_specs_ok = 0;
             }
             CHECK(fm_specs_ok == 1,

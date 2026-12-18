@@ -865,10 +865,7 @@ static size_t scar_v6_emit_raw_bypass_common(
     hdr.scales_offset   = 0u;
     hdr.masks_offset    = 0u;
     hdr.spikes_offset   = 0u;
-    hdr.payload_crc32   = scar_crc32_compute(dst + 64u, raw_total - 64u, 0u);
-    hdr.hdr_crc32       = scar_crc32_compute(&hdr, offsetof(ScarContainerHeaderV6, hdr_crc32), 0u);
-
-    memcpy(dst, &hdr, sizeof(hdr));
+    scar_seal_header64_crc32(dst, raw_total, &hdr, &hdr.payload_crc32, &hdr.hdr_crc32);
     return raw_total;
 }
 
@@ -1243,8 +1240,10 @@ static void scar_v6_enc2d_blk_worker(size_t blk, size_t total, void* user_ctx) {
             double axis_cap = (row_cap > 0.0 && col_cap > 0.0)
                 ? ((row_cap < col_cap) ? row_cap : col_cap)
                 : ((col_cap > 0.0) ? col_cap : row_cap);
-            double local_ref = ldexp((double)ctx->row_mq[row] * (double)ctx->col_mq[col],
-                                     (int)ctx->row_exp2[row] + (int)ctx->col_exp2[col]);
+            double local_ref = scar_scale_pow2_f64(
+                (double)ctx->row_mq[row] * (double)ctx->col_mq[col],
+                (int)ctx->row_exp2[row] + (int)ctx->col_exp2[col]
+            );
             double elem_ref = scar_bilateral_rel_elem_ref_f64(
                 abs_orig, local_ref, axis_cap, (double)ctx->max_rel_err
             );
@@ -1543,10 +1542,7 @@ size_t scar_v6_encode_f32_with_arena(
     hdr.scales_offset = (uint32_t)scales_off;
     hdr.masks_offset = (uint32_t)masks_off;
     hdr.spikes_offset = (uint32_t)spikes_off;
-    hdr.payload_crc32 = scar_crc32_compute(dst + 64u, total_bytes - 64u, 0u);
-    hdr.hdr_crc32 = scar_crc32_compute(&hdr, offsetof(ScarContainerHeaderV6, hdr_crc32), 0u);
-
-    memcpy(dst, &hdr, sizeof(hdr));
+    scar_seal_header64_crc32(dst, total_bytes, &hdr, &hdr.payload_crc32, &hdr.hdr_crc32);
     return total_bytes;
 }
 
@@ -1942,10 +1938,7 @@ size_t scar_v6_encode_2d_f32_with_arena(
     hdr.scales_offset   = (uint32_t)scales_off;
     hdr.masks_offset    = (uint32_t)masks_off;
     hdr.spikes_offset   = (uint32_t)spikes_off;
-    hdr.payload_crc32   = scar_crc32_compute(work_dst + 64u, total_bytes - 64u, 0u);
-    hdr.hdr_crc32       = scar_crc32_compute(&hdr, offsetof(ScarContainerHeaderV6, hdr_crc32), 0u);
-
-    memcpy(work_dst, &hdr, sizeof(hdr));
+    scar_seal_header64_crc32(work_dst, total_bytes, &hdr, &hdr.payload_crc32, &hdr.hdr_crc32);
     if (unaligned_dst) {
         memcpy(dst, work_dst, total_bytes);
         free(bounce_raw);
@@ -2661,9 +2654,7 @@ int scar_stel_create_file(
     hdr.write_head = 0u;
     hdr.frame_stride_bytes = stride;
     hdr.frames_offset = frames_off;
-    hdr.payload_crc32 = scar_crc32_compute(img + 64u, total_bytes - 64u, 0u);
-    hdr.hdr_crc32 = scar_crc32_compute(&hdr, offsetof(ScarTelemetryHeaderV1, hdr_crc32), 0u);
-    memcpy(img, &hdr, sizeof(hdr));
+    scar_seal_header64_crc32(img, total_bytes, &hdr, &hdr.payload_crc32, &hdr.hdr_crc32);
 
     int rc = scar_write_buffer_atomic(path, img, total_bytes);
     free(img);
@@ -3627,9 +3618,7 @@ int scar_build_crystal_model_v9_to_alloc(
     hdr.num_mos_experts = (E > 0u && rm > 0u) ? E : 0u;
     hdr.desc_offset = desc_offset;
     hdr.payload_offset = payload_offset;
-    hdr.payload_crc32 = scar_crc32_compute(img + 64u, total_bytes - 64u, 0u);
-    hdr.hdr_crc32 = scar_crc32_compute(&hdr, offsetof(ScarFieldHeaderV9, hdr_crc32), 0u);
-    memcpy(img, &hdr, sizeof(hdr));
+    scar_seal_header64_crc32(img, total_bytes, &hdr, &hdr.payload_crc32, &hdr.hdr_crc32);
 
     free(bld.descs);
 
@@ -4920,9 +4909,7 @@ static int scar_expand_or_promote_v9_internal(
     dhdr.num_mos_experts = (E1 > 0u && rm > 0u) ? E1 : 0u;
     dhdr.desc_offset = desc_off;
     dhdr.payload_offset = pay_off;
-    dhdr.payload_crc32 = scar_crc32_compute(d_base + 64u, total_bytes - 64u, 0u);
-    dhdr.hdr_crc32 = scar_crc32_compute(&dhdr, offsetof(ScarFieldHeaderV9, hdr_crc32), 0u);
-    memcpy(d_base, &dhdr, sizeof(dhdr));
+    scar_seal_header64_crc32(d_base, total_bytes, &dhdr, &dhdr.payload_crc32, &dhdr.hdr_crc32);
 
     free(bld.descs);
     scar_mmap_close(&mv);

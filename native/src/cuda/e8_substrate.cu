@@ -6036,7 +6036,7 @@ static int scar_run_atls_pass_internal(
         if (ce != cudaSuccess) { rc = -((int)ce); goto cleanup; }
         /* Live Zero-Sync ap_f16 orthonormal subspace alignment against post-ATLS Vernier residual (0.0-ULP since bp==0!) */
         if (need_ap_new && d_ap_new != nullptr) {
-            scar_atls_ap_init_damped_kernel<<<(unsigned)((ap_elems + 255ULL) / 256ULL), 256u, 0, stream>>>(
+            scar_atls_ap_init_damped_kernel<<<(unsigned)scar_core_ceil_div_256_u64((uint64_t)ap_elems), SCAR_GPU_1D_BLOCK_256, 0, stream>>>(
                 d_ap_f16, d_ap_new, ap_elems
             );
             for (int r0 = 0; r0 < O; r0 += tile_rows) {
@@ -6407,9 +6407,9 @@ int cuda_uvv_step_local_tiled(
                 d_dy, d_b_tern_2bit, d_dyb_tern_buf, N, O, r_s, r0_s, r_chunk, d_active_rows
             );
             uint64_t tot_gd = (uint64_t)(unsigned)N * (uint64_t)(unsigned)r_chunk;
-            uint32_t gx_gd = (tot_gd > 65536ULL) ? 256u : (uint32_t)((tot_gd + 255ULL) / 256ULL);
+            uint32_t gx_gd = (tot_gd > 65536ULL) ? SCAR_GPU_1D_BLOCK_256 : (uint32_t)scar_core_ceil_div_256_u64(tot_gd);
             if (gx_gd < 1u) gx_gd = 1u;
-            scar_uvv_tern_gamma_dot_kernel<<<gx_gd, 256, 0, stream>>>(
+            scar_uvv_tern_gamma_dot_kernel<<<gx_gd, SCAR_GPU_1D_BLOCK_256, 0, stream>>>(
                 d_xa_tern_buf, d_dyb_tern_buf, accum->d_scalars + 1,
                 N, I, r_s, r_chunk, d_active_rows, dy_already_scaled
             );

@@ -162,10 +162,6 @@ const float* scar_sci_get_default_signs64(void) {
     return g_sci_signs64;
 }
 
-static inline uint64_t scar_popcnt_u64(uint64_t x) {
-    return (uint64_t)__builtin_popcountll(x);
-}
-
 /* Alignment-safe, 64-bit overflow-proof POPCNT prefix lookup (H1 + H2 + CHG-03) */
 static inline uint64_t scar_popcnt_prefix_lookup(
     const uint8_t* dir_u64,
@@ -457,7 +453,7 @@ static void scar_sci2d_eq_row_worker(size_t r_sz, size_t total, void* user_ctx) 
             erow[c] = 0.0f;
         } else {
             int tot_e = re + (int)ctx->col_exp2[c];
-            double eq_d = ldexp((double)wrow[c], -tot_e) / (rmq_d * (double)ctx->col_m_q[c]);
+            double eq_d = scar_scale_pow2_f64((double)wrow[c], -tot_e) / (rmq_d * (double)ctx->col_m_q[c]);
             erow[c] = scar_clamp_f64_to_f32(eq_d);
         }
     }
@@ -882,10 +878,7 @@ static size_t scar_write_raw_bypass_v6_2d(
 
     memcpy(dst + 64u, &h2, sizeof(h2));
     memcpy(dst + 128u, src, raw_bytes);
-    hdr.payload_crc32 = scar_crc32_compute(dst + 64u, total - 64u, 0u);
-    memcpy(dst, &hdr, 60u);
-    hdr.hdr_crc32 = scar_crc32_compute(dst, 60u, 0u);
-    memcpy(dst, &hdr, 64u);
+    scar_seal_header64_crc32(dst, total, &hdr, &hdr.payload_crc32, &hdr.hdr_crc32);
     return total;
 }
 
@@ -1275,7 +1268,7 @@ size_t scar_sci2d_encode_with_backend(
             double ramax_eq = 0.0;
             for (uint32_t c = 0u; c < cols; ++c) {
                 if (!(col_amax_raw[c] > 0.0)) continue;
-                double a_eq = ldexp((double)fabsf(wrow[c]), -(int)col_exp2[c]) / (double)col_m_q[c];
+                double a_eq = scar_scale_pow2_f64((double)fabsf(wrow[c]), -(int)col_exp2[c]) / (double)col_m_q[c];
                 if (a_eq > ramax_eq) ramax_eq = a_eq;
             }
             scar_sci2d_ruiz_equilibrate_axis_f64(&ramax_eq, 1u, 1, &row_m_f16[r], &row_exp2[r], &row_m_q[r]);
@@ -1287,7 +1280,7 @@ size_t scar_sci2d_encode_with_backend(
             double camax_eq = 0.0;
             for (uint32_t r = 0u; r < rows; ++r) {
                 if (!(row_amax_raw[r] > 0.0)) continue;
-                double a_eq = ldexp((double)fabsf(x_work[(size_t)r * (size_t)cols + c]), -(int)row_exp2[r]) / (double)row_m_q[r];
+                double a_eq = scar_scale_pow2_f64((double)fabsf(x_work[(size_t)r * (size_t)cols + c]), -(int)row_exp2[r]) / (double)row_m_q[r];
                 if (a_eq > camax_eq) camax_eq = a_eq;
             }
             scar_sci2d_ruiz_equilibrate_axis_f64(&camax_eq, 1u, 0, &col_m_f16[c], &col_exp2[c], &col_m_q[c]);
@@ -1525,7 +1518,7 @@ size_t scar_sci2d_encode_with_backend(
                     if (orig_bits == SCAR_IEEE_F32_NEG_ZERO_BITS && rec_bits != SCAR_IEEE_F32_NEG_ZERO_BITS) {
                         need_spike = 1;
                     } else {
-                        double local_ref = ldexp((double)row_m_q[r] * (double)col_m_q[c], (int)row_exp2[r] + (int)col_exp2[c]);
+                        double local_ref = scar_scale_pow2_f64((double)row_m_q[r] * (double)col_m_q[c], (int)row_exp2[r] + (int)col_exp2[c]);
                         double abs_orig = fabs((double)orig_v);
                         double axis_cap = (row_amax_raw[r] > 0.0 && col_amax_raw[c] > 0.0)
                             ? fmin(row_amax_raw[r], col_amax_raw[c])
@@ -1761,10 +1754,7 @@ size_t scar_sci2d_encode_with_backend(
     hdr.scales_offset = (uint32_t)scales_off;
     hdr.masks_offset = (nan_blocks > 0u) ? (uint32_t)nanmask_off : (uint32_t)zmask_off;
     hdr.spikes_offset = (uint32_t)spikes_off;
-    hdr.payload_crc32 = scar_crc32_compute(dst + 64u, off - 64u, 0u);
-    memcpy(dst, &hdr, 60u);
-    hdr.hdr_crc32 = scar_crc32_compute(dst, 60u, 0u);
-    memcpy(dst, &hdr, 64u);
+    scar_seal_header64_crc32(dst, off, &hdr, &hdr.payload_crc32, &hdr.hdr_crc32);
     encoded_len = off;
 
 cleanup:
