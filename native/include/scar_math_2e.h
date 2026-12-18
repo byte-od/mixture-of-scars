@@ -523,62 +523,45 @@ SCAR_HD float scar_rademacher_sign(uint64_t seed, int idx) {
     return scar_core_rademacher_sign(seed, (uint32_t)idx);
 }
 
-/* Portable exact upper 64 bits of 64x64 -> 128 unsigned product (zero __uint128_t, C99/C++20/CUDA) */
+/* Portable exact upper 64 bits of 64x64 -> 128 unsigned product (delegates to scar_math_2e_core.inc) */
 SCAR_HD uint64_t scar_mulhi_u64(uint64_t a, uint64_t b) {
-    uint64_t a_lo = (uint32_t)a;
-    uint64_t a_hi = a >> 32;
-    uint64_t b_lo = (uint32_t)b;
-    uint64_t b_hi = b >> 32;
-    uint64_t p00  = a_lo * b_lo;
-    uint64_t p01  = a_lo * b_hi;
-    uint64_t p10  = a_hi * b_lo;
-    uint64_t p11  = a_hi * b_hi;
-    uint64_t mid  = (p00 >> 32) + (uint32_t)p01 + (uint32_t)p10;
-    return p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+    return scar_core_mulhi_u64(a, b);
 }
 
-/* Deterministic 8D Kronecker Quasi-Monte-Carlo irrational dither in (-0.5, +0.5).
- * Uses 128-bit Split-Modular Kronecker arithmetic over 24 Q-linearly independent quadratic irrationals
- * (fractional parts of sqrt(p) for 24 distinct primes across step, row, and col>>3 with odd C_lo).
- * Eliminates 32-bit XOR fold collisions, (17, -131*8) lattice collisions, and FP64 n >= 2^50 cliffs
- * while preserving full 28/28 Besicovitch 2D equidistribution up to n = 2^64 - 1. */
+/* Deterministic 8D Kronecker Quasi-Monte-Carlo irrational dither in (-0.5, +0.5) (53-bit FP64 precision). */
 SCAR_HD float scar_noble8_kronecker_dither(uint64_t step, int row, int col) {
-    /* Fractional 128-bit expansions of sqrt(p) - floor(sqrt(p)) for primes {2..19}, {23..53}, {59..89} */
-    const uint64_t s_hi[8] = {
-        0x6A09E667F3BCC908ULL, 0xBB67AE8584CAA73BULL, 0x3C6EF372FE94F82BULL, 0xA54FF53A5F1D36F1ULL,
-        0x510E527FADE682D1ULL, 0x9B05688C2B3E6C1FULL, 0x1F83D9ABFB41BD6BULL, 0x5BE0CD19137E2179ULL
-    };
-    const uint64_t s_lo[8] = {
-        0xB2FB1366EA957D3FULL, 0x25742D7078B83B89ULL, 0xE73980C0B9DB9069ULL, 0xCEA7E61FC37A20D5ULL,
-        0xDE49E330E42B4CBBULL, 0xDBD99E6FF3C90BDDULL, 0x23C4654C2A217583ULL, 0x867F5E3B72221265ULL
-    };
-    const uint64_t r_hi[8] = {
-        0xCBBB9D5DC1059ED8ULL, 0x629A292A367CD507ULL, 0x9159015A3070DD17ULL, 0x152FECD8F70E5939ULL,
-        0x67332667FFC00B31ULL, 0x8EB44A8768581511ULL, 0xDB0C2E0D64F98FA7ULL, 0x47B5481DBEFA4FA4ULL
-    };
-    const uint64_t r_lo[8] = {
-        0xE7730EAFF25E24A3ULL, 0x98E67012D90CBB6DULL, 0x787E4C89702262E9ULL, 0x9FCA38787E7DB8A7ULL,
-        0x1A031DC4770D1AD7ULL, 0x68F4BE59840A4B05ULL, 0x1FE946C25E1600C5ULL, 0x5435B943AFB1B4C7ULL
-    };
-    const uint64_t o_hi[8] = {
-        0xAE5F9156E7B6D99BULL, 0xCF6C85D39D1A1E15ULL, 0x2F73477D6A4563CAULL, 0x6D1826CAFD82E1EDULL,
-        0x8B43D4570A51B936ULL, 0xE360B596DC380C3FULL, 0x1C456002CE13E9F8ULL, 0x6F19633143A0AF0EULL
-    };
-    const uint64_t o_lo[8] = {
-        0x4540857882D1764FULL, 0x132D6AC529C7DD75ULL, 0x0B70B47609320469ULL, 0x96897AAA79ACF931ULL,
-        0x8779E0C20B406E21ULL, 0x0EC19AFD93FC9A49ULL, 0xD041F1A25CAAD87FULL, 0x8D893349ED194B83ULL
-    };
-    uint32_t k   = ((uint32_t)col) & 7u;
-    uint64_t n_s = step + 1ULL;
-    uint64_t n_r = (uint64_t)(int64_t)row;
-    uint64_t n_o = (uint64_t)(int64_t)(col >> 3);
-    uint64_t f_s = n_s * s_hi[k] + scar_mulhi_u64(n_s, s_lo[k]);
-    uint64_t f_r = n_r * r_hi[k] + scar_mulhi_u64(n_r, r_lo[k]);
-    uint64_t f_o = n_o * o_hi[k] + scar_mulhi_u64(n_o, o_lo[k]);
-    uint64_t frac64 = f_s + f_r + f_o + (s_hi[k] >> 1);
+    uint64_t frac64 = scar_core_noble8_kronecker_frac64(step, row, col);
     double frac = ((double)(frac64 >> 11) + 0.5) * (1.0 / 9007199254740992.0);
     float d = (float)(frac - 0.5);
     return fminf(fmaxf(d, -0.49999994f), 0.49999994f);
+}
+
+/* Post-Transformer deterministic Noble-8 QMC 128-bit CDF inverse selection over sparse Tsallis-1.5 support.
+ * Zero greedy argmax, zero PRNG, zero Gaussian; returns v in [v_lo, V) (or 0u when support is empty). */
+SCAR_HD uint32_t scar_tsallis15_select_qmc_u32(
+    const float* probs,
+    uint32_t v_lo,
+    uint32_t V,
+    float u_qmc
+) {
+    if (probs == NULL || V <= v_lo) return 0u;
+    float u = scar_core_clamp_qmc_u01_f32(u_qmc);
+    double cdf = 0.0;
+    uint32_t last_nz = v_lo;
+    int have_nz = 0;
+    for (uint32_t v = v_lo; v < V; ++v) {
+        float raw_pv = probs[v];
+        float pv = (scar_isfinite_f32(raw_pv) && raw_pv > 0.0f) ? raw_pv : 0.0f;
+        if (pv > 0.0f) {
+            cdf += (double)pv;
+            last_nz = v;
+            have_nz = 1;
+            if (cdf >= (double)u) {
+                return v;
+            }
+        }
+    }
+    return have_nz ? last_nz : v_lo;
 }
 
 /* ============================================================================

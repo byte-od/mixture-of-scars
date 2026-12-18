@@ -1,6 +1,6 @@
 # Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`57` Estado 1 + `31` Estado 2 = `88` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`58` Estado 1 + `34` Estado 2 = `92` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
@@ -64,10 +64,14 @@
 | `msl_simplex_head_mix_logits_generic` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Misturador SIMD-group 3-âncoras `<ComputeWorldSup, HfPtr>` (`k_head_tsallis15_readout` + `k_gj_readout_step`) |
 | `msl_fwht64_tg` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Transformada `FWHT-64` cooperativa em threadgroup (`4×` em MSL) |
 | `msl_unscale_bilateral_2e_f32` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Unscale bilateral 0-ULP FP64-equivalente `uint64` puro (`2×` em MSL) |
+| `msl_tg_cdf_tile_step` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Passo cooperativo de varredura CDF por tile `Tsallis-1.5 + Noble-8 QMC` (`2×` em MSL: readout + `Ghost-Jump`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
+| `msl_tg_tsallis15_select_qmc_u32` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`1×` em `k_head_tsallis15_readout`; promover no 2º consumidor MSL) |
+| `MslGhostPenalizedView` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (view indexável para bisseção unificada `msl_tsallis15_bisect_tau_generic` em `msl_tg_ghost_select_qmc_penalized_u32`) |
+| `msl_tg_ghost_select_qmc_penalized_u32` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`1×` em `k_gj_readout_step`; promover no 2º consumidor MSL) |
 | `msl_tsallis15_prob_at_generic` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`1×` em `msl_reflex_score_and_surprise_generic`) |
 | `msl_safe_state_dot_dev` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (produto interno cooperativo 1-pass `2^E`-seguro em device, `1×` em `msl_uscar_v2_query_row_o1`) |
 | `capture_uscar_verified_state` | `native/src/metal/scar_metal_infer.mm` | Já em `scar_metal_infer.mm` (helper local `2×` que captura `UScarHeaderV2` + `fstat` `ino/size/mtime/ctime` após verificação Law-1) |

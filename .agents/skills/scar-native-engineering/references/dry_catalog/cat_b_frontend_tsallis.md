@@ -1,6 +1,6 @@
 # Categoria B — Frontend (`ByteShockFrontEnd`), Ondas, `F2 CSR`, `HEAD_SCALARS` & `Tsallis-1.5`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `B`** · **`80` Estado 1 + `13` Estado 2 = `93` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `B`** · **`82` Estado 1 + `13` Estado 2 = `95` símbolos (`0` Estado 3)**
 
 ## Categoria B — Frontend (`ByteShockFrontEnd`), Ondas, `F2 CSR`, `HEAD_SCALARS` & `Tsallis-1.5`
 
@@ -87,18 +87,20 @@
 | `scar_adaptive_cap_temp_dteff_dm8_f64` | `native/include/scar_math_2e.h` | C11 / CUDA | Derivada analítica exata `d(T_eff)/d(m_8)` acoplada (incluindo regime saturado `raw_cg > 4`) |
 | `scar_top8_clarke_m8_elem_f64` | `native/include/scar_math_2e.h` | C11 / CUDA | Elemento do subgradiente simétrico de Clarke `d(m_8)/d(c_v)` somando `0.0` sob empates arbitrários |
 | `scar_validate_exec_thresholds_strict` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Validador estrito fail-closed de limiares de execução (`uvv_titan_engine.cu` + `test_c99_phase0.c`) |
+| `scar_core_noble8_qmc_u01_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Quantil determinístico `Noble-8 QMC` 128-bit em `(0, 1)` (zero PRNG/Gaussiana; C99 + CUDA + Metal MSL) |
+| `scar_tsallis15_select_qmc_u32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Seletor pós-Transformer por inversão de CDF `Noble-8 QMC` sobre suporte esparso `Tsallis-1.5` (zero `argmax`; `scar_engine_cpu.c` + `test_c99_phase0.c`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
 | `SCAR_F2_FIR_DECAY_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` interno em `scar_core_f2_boundary_step_f32`; promover no 2º uso direto) |
 | `SCAR_TSALLIS15_BISECT_ITERS_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`28` iterações; `1×` em `msl_tsallis15_bisect_tau_generic`) |
-| `SCAR_TSALLIS15_BISECT_ITERS_F64` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`36` iterações; `1×` em `scar_dev_coop_tsallis15_bisect_f64`) |
+| `SCAR_TSALLIS15_BISECT_ITERS_F64` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`36` iterações; `1×` em `scar_dev_coop_tsallis15_bisect_fn_f64`) |
+| `scar_core_tsallis15_hi_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`-2/sqrt(V)`; `1×` em `msl_tsallis15_bisect_tau_generic`) |
+| `SCAR_TSALLIS15_LO_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`-2.0f`; `1×` em `msl_tsallis15_bisect_tau_generic`) |
 | `SCAR_TSALLIS15_BISECT_ITERS_EVAL` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`52` iterações; `1×` em `scar_tsallis15_fenchel_young_loss_f64`) |
-| `scar_core_tsallis15_hi_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_infer_shaders.metal`; promover no 2º uso direto) |
 | `scar_core_adaptive_cap_temp_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_infer_shaders.metal`; promover no 2º uso direto) |
 | `scar_head_scalar_default_v9` | `native/include/scar_model_layout.h` | Já em `scar_model_layout.h` (`1×` em `scar_container.c`; promover no 2º construtor v9) |
-| `SCAR_TSALLIS15_LO_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`-2.0f`, `1×` em `msl_tsallis15_bisect_tau_generic`) |
 | `SCAR_SCOUTS_VALUE_SHOCK_W_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_core_scouts_world_salience_f32`) |
 | `SCAR_SCOUTS_WSAL_MAX_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_core_scouts_world_salience_f32`) |
 | `SCAR_SCOUTS_SAL_GAIN_SLOPE_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_core_scouts_salience_gain_f32`) |

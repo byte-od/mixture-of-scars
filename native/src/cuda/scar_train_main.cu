@@ -102,6 +102,12 @@ static void scar_print_usage(const char* prog) {
     printf("  --proper-time <0|1>       Optional planar SO(2) proper-time phase (default: 0 per D1 ablation)\n");
     printf("  --enable-3d <0|1> | --3d  Optional PointScarFlow 3D head (0 = omit 3D, 1 = enable 3D)\n");
     printf("  --d-model <uint>          Model dimension (multiple of 64, default: 128; 256 in --auto-grow)\n");
+    printf("  --d-key <uint>            SCache associative key width (multiple of 64, default: model default)\n");
+    printf("  --ring-len <uint>         SCache SlidingRing slot count ([0..32767], default: 16)\n");
+    printf("  --biorth-slots <uint>     SCache BiorthogonalDualWheel slot count ([0..65535], default: 16)\n");
+    printf("  --biorth-buckets <uint>   SCache BiorthogonalDualWheel bucket count ([1..64], slots/buckets<=64, default: 4)\n");
+    printf("  --uscar-buckets <uint>    Initial .uscar v2 bucket count when auto-creating ([1..256], default: 16)\n");
+    printf("  --uscar-leaf-cap <uint>   Initial .uscar v2 cartridges per bucket ([1..64], default: 16)\n");
     printf("  --cycles <uint>           Symplectic macro-cycles M (default: config default)\n");
     printf("  --base-rank <uint>        Unrestricted Cayley generator rank r_b (default: config default)\n");
     printf("  --scar-rank <uint>        2-bit ternary scar rank r_s ([1..65535], default: config default)\n");
@@ -149,6 +155,8 @@ static void scar_print_usage(const char* prog) {
 }
 
 int main(int argc, char** argv) {
+    setvbuf(stdout, nullptr, _IOLBF, 0);
+    setvbuf(stderr, nullptr, _IONBF, 0);
     int      auto_grow       = 0;
     int      use_lean        = 0;
     int      has_pt_ovr      = 0;
@@ -157,6 +165,18 @@ int main(int argc, char** argv) {
     uint32_t enable_3d_ovr   = 0u;
     int      has_d_ovr       = 0;
     uint32_t d_model         = 128u;
+    int      has_dk_ovr      = 0;
+    uint32_t d_key_ovr       = 0u;
+    int      has_rl_ovr      = 0;
+    uint32_t ring_len_ovr    = 0u;
+    int      has_bs_ovr      = 0;
+    uint32_t biorth_slots_ovr = 0u;
+    int      has_bb_ovr      = 0;
+    uint32_t biorth_bkts_ovr = 4u;
+    int      has_ubkt_ovr    = 0;
+    uint32_t uscar_bkts_ovr  = 16u;
+    int      has_ucap_ovr    = 0;
+    uint32_t uscar_cap_ovr   = 16u;
     int      has_cycles_ovr  = 0;
     uint32_t cycles_ovr      = 0u;
     int      has_brank_ovr   = 0;
@@ -264,6 +284,24 @@ int main(int argc, char** argv) {
         } else if (strcmp(argv[i], "--d-model") == 0 && i + 1 < argc) {
             if (scar_cli_parse_u32_mult64("[scar_train]", "--d-model", argv[++i], 0, &d_model) != 0) return 1;
             has_d_ovr = 1;
+        } else if (strcmp(argv[i], "--d-key") == 0 && i + 1 < argc) {
+            if (scar_cli_parse_u32_mult64("[scar_train]", "--d-key", argv[++i], 0, &d_key_ovr) != 0) return 1;
+            has_dk_ovr = 1;
+        } else if (strcmp(argv[i], "--ring-len") == 0 && i + 1 < argc) {
+            if (!parse_u32_bounded("--ring-len", argv[++i], 0u, SCAR_SFIELD_MAX_RING_LEN, &ring_len_ovr)) return 1;
+            has_rl_ovr = 1;
+        } else if (strcmp(argv[i], "--biorth-slots") == 0 && i + 1 < argc) {
+            if (!parse_u32_bounded("--biorth-slots", argv[++i], 0u, SCAR_SFIELD_MAX_BIORTH_SLOTS, &biorth_slots_ovr)) return 1;
+            has_bs_ovr = 1;
+        } else if (strcmp(argv[i], "--biorth-buckets") == 0 && i + 1 < argc) {
+            if (!parse_u32_bounded("--biorth-buckets", argv[++i], 1u, SCAR_BIORTH_MAX_BUCKETS, &biorth_bkts_ovr)) return 1;
+            has_bb_ovr = 1;
+        } else if (strcmp(argv[i], "--uscar-buckets") == 0 && i + 1 < argc) {
+            if (!parse_u32_bounded("--uscar-buckets", argv[++i], 1u, 256u, &uscar_bkts_ovr)) return 1;
+            has_ubkt_ovr = 1;
+        } else if (strcmp(argv[i], "--uscar-leaf-cap") == 0 && i + 1 < argc) {
+            if (!parse_u32_bounded("--uscar-leaf-cap", argv[++i], 1u, 64u, &uscar_cap_ovr)) return 1;
+            has_ucap_ovr = 1;
         } else if (strcmp(argv[i], "--cycles") == 0 && i + 1 < argc) {
             if (!parse_u32_bounded("--cycles", argv[++i], 1u, SCAR_MAX_MACRO_CYCLES, &cycles_ovr)) return 1;
             has_cycles_ovr = 1;
@@ -408,8 +446,13 @@ int main(int argc, char** argv) {
     }
     if ((auto_grow || has_grow_ovr) &&
         (warmup_steps > 0u || has_f2_th_ovr || has_f2_mp_ovr || has_s1_th_ovr || has_s2_th_ovr ||
-         has_atls_ovr || has_exp_best_ovr || has_stream_ovr || wake_mos)) {
-        fprintf(stderr, "[scar_train] '--warmup-steps', '--f2-*'/'--s1-g0-theta'/'--s2-theta', '--atls-every', '--export-best-every', '--contiguous-stream'/'--random-frontier', and '--wake-mos' are supported in direct/resume training (not '--auto-grow').\n");
+         has_atls_ovr || has_exp_best_ovr || has_stream_ovr || wake_mos ||
+         has_dk_ovr || has_rl_ovr || has_bs_ovr || has_bb_ovr || has_ubkt_ovr || has_ucap_ovr)) {
+        fprintf(stderr, "[scar_train] '--warmup-steps', '--f2-*'/'--s1-g0-theta'/'--s2-theta', '--d-key'/'--ring-len'/'--biorth-*'/'--uscar-*', '--atls-every', '--export-best-every', '--contiguous-stream'/'--random-frontier', and '--wake-mos' are supported in direct/resume training (not '--auto-grow').\n");
+        return 1;
+    }
+    if ((has_ubkt_ovr || has_ucap_ovr) && uscar_arg == nullptr) {
+        fprintf(stderr, "[scar_train] '--uscar-buckets' / '--uscar-leaf-cap' require '--uscar <path>'.\n");
         return 1;
     }
     if (auto_grow) {
@@ -726,6 +769,9 @@ int main(int argc, char** argv) {
     ScarBusStateO1 bus_state;
     memset(&bus_state, 0, sizeof(bus_state));
     int has_bus_state = 0;
+    int created_uscar_fresh = 0;
+    uint64_t uscar_fresh_dev = 0ULL;
+    uint64_t uscar_fresh_ino = 0ULL;
     uint8_t* h_batch[2] = {nullptr, nullptr};
     uint8_t* h_ooc[2]   = {nullptr, nullptr};
 
@@ -739,6 +785,13 @@ int main(int argc, char** argv) {
         if (has_stel)      scar_mmap_close(&stel_mmap);
         if (has_val_shard) scar_mmap_close(&val_mv);
         scar_mmap_close(&shard_mmap);
+        if (created_uscar_fresh && uscar_arg != nullptr) {
+            struct stat st_cur;
+            if (lstat(uscar_arg, &st_cur) == 0 && !S_ISLNK(st_cur.st_mode) &&
+                (uint64_t)st_cur.st_dev == uscar_fresh_dev && (uint64_t)st_cur.st_ino == uscar_fresh_ino) {
+                unlink(uscar_arg);
+            }
+        }
         if (auto_shard_path[0]) unlink(auto_shard_path);
         free(synth_corpus);
         return 1;
@@ -772,6 +825,10 @@ int main(int argc, char** argv) {
         scar_mmap_close(&resume_mv);
 
         if ((has_d_ovr && d_model != cfg.d_world) ||
+            (has_dk_ovr && d_key_ovr != cfg.d_key) ||
+            (has_rl_ovr && ring_len_ovr != cfg.ring_len) ||
+            (has_bs_ovr && biorth_slots_ovr != cfg.biorth_slots) ||
+            (has_bb_ovr && biorth_bkts_ovr != cfg.biorth_buckets) ||
             (use_lean && !cfg.lean_mode) ||
             (has_cycles_ovr && cycles_ovr != cfg.num_cycles) ||
             (has_brank_ovr && base_rank_ovr != cfg.base_rank) ||
@@ -781,8 +838,9 @@ int main(int argc, char** argv) {
             (has_mos_tk_ovr && mos_topk_ovr != cfg.mos_top_k) ||
             (has_pt_ovr && proper_time_ovr != cfg.enable_proper_time_phase) ||
             (has_3d_ovr && enable_3d_ovr != cfg.enable_point_3d)) {
-            fprintf(stderr, "[scar_train] Explicit CLI architecture flag conflicts with --resume crystal '%s' (d_world=%u lean=%u cycles=%u rb=%u rs=%u rm=%u E=%u K=%u pt=%u 3d=%u).\n",
-                    resume_arg, cfg.d_world, cfg.lean_mode, cfg.num_cycles, cfg.base_rank, cfg.scar_rank,
+            fprintf(stderr, "[scar_train] Explicit CLI architecture flag conflicts with --resume crystal '%s' (d_world=%u dk=%u ring=%u biorth=%u/%u lean=%u cycles=%u rb=%u rs=%u rm=%u E=%u K=%u pt=%u 3d=%u).\n",
+                    resume_arg, cfg.d_world, cfg.d_key, cfg.ring_len, cfg.biorth_slots, cfg.biorth_buckets,
+                    cfg.lean_mode, cfg.num_cycles, cfg.base_rank, cfg.scar_rank,
                     cfg.mos_rank, cfg.num_mos_experts, cfg.mos_top_k, cfg.enable_proper_time_phase, cfg.enable_point_3d);
             return cleanup_and_fail();
         }
@@ -805,6 +863,29 @@ int main(int argc, char** argv) {
             cfg.vernier_bits   = 4u;
             cfg.fast_scar_rank = 0u;
         }
+        if (has_dk_ovr) {
+            uint32_t max_dk = (cfg.d_world > 2048u) ? cfg.d_world : 2048u;
+            if (d_key_ovr > max_dk) {
+                fprintf(stderr, "[scar_train] Invalid --d-key=%u (must be <= max(d_world, 2048) = %u).\n",
+                        d_key_ovr, max_dk);
+                return cleanup_and_fail();
+            }
+            cfg.d_key = d_key_ovr;
+        }
+        if (has_rl_ovr)                           cfg.ring_len              = ring_len_ovr;
+        if (has_bs_ovr)                           cfg.biorth_slots          = biorth_slots_ovr;
+        if (has_bb_ovr)                           cfg.biorth_buckets        = biorth_bkts_ovr;
+        if (cfg.biorth_slots == 0u && !has_bb_ovr) {
+            cfg.biorth_buckets = 1u;
+        }
+        uint32_t eff_bb = 1u;
+        if (scar_validate_sfield_bus_caps(cfg.ring_len, cfg.biorth_slots, cfg.biorth_buckets, &eff_bb) != 0 ||
+            (cfg.biorth_slots > 0u && (cfg.biorth_slots / eff_bb) > 64u)) {
+            fprintf(stderr, "[scar_train] Invalid --biorth-slots=%u / --biorth-buckets=%u (require slots divisible by buckets and slots/buckets in [1..64], or buckets=1 when slots==0).\n",
+                    cfg.biorth_slots, cfg.biorth_buckets);
+            return cleanup_and_fail();
+        }
+        cfg.biorth_buckets = eff_bb;
         if (has_cycles_ovr && cycles_ovr > 0u) cfg.num_cycles               = cycles_ovr;
         if (has_brank_ovr  && base_rank_ovr > 0u) cfg.base_rank             = base_rank_ovr;
         if (has_srank_ovr)                        cfg.scar_rank             = scar_rank_ovr;
@@ -816,6 +897,44 @@ int main(int argc, char** argv) {
         if (has_3d_ovr)                           cfg.enable_point_3d       = enable_3d_ovr;
     }
 
+    if (uscar_arg != nullptr && (has_ubkt_ovr || has_ucap_ovr)) {
+        /* Atomic exclusive creation via link(tmp, dst): never clobbers an existing file and records
+         * pre-publish (st_dev, st_ino) strictly for files minted by this process (-2 == EEXIST). */
+        int excl_rc = uscar_v2_create_file_excl(
+            uscar_arg, cfg.d_world, cfg.d_bus, uscar_bkts_ovr, uscar_cap_ovr, 8u,
+            &uscar_fresh_dev, &uscar_fresh_ino
+        );
+        if (excl_rc == 0) {
+            created_uscar_fresh = 1;
+        } else if (excl_rc == -2) {
+            /* Existing .uscar: verify geometry fail-closed upfront before allocating GPU engine */
+            ScarMmapView umv;
+            memset(&umv, 0, sizeof(umv));
+            umv.fd = -1;
+            if (scar_mmap_open(uscar_arg, 1, &umv) != 0 ||
+                umv.byte_len < sizeof(UScarHeaderV2) ||
+                uscar_v2_verify_full_bytes((const uint8_t*)umv.base_ptr, umv.byte_len) != 0) {
+                scar_mmap_close(&umv);
+                fprintf(stderr, "[scar_train] Existing --uscar '%s' failed Law-1/RW verification.\n", uscar_arg);
+                return cleanup_and_fail();
+            }
+            UScarHeaderV2 uhdr;
+            memcpy(&uhdr, umv.base_ptr, sizeof(uhdr));
+            scar_mmap_close(&umv);
+            if ((uint32_t)uhdr.d_world != cfg.d_world || (uint32_t)uhdr.d_bus != cfg.d_bus ||
+                (has_ubkt_ovr && uhdr.num_buckets != uscar_bkts_ovr) ||
+                (has_ucap_ovr && uhdr.max_leaf_cap != uscar_cap_ovr)) {
+                fprintf(stderr, "[scar_train] Existing --uscar '%s' has d=(%u,%u) buckets=%u leaf_cap=%u, conflicting with model/CLI.\n",
+                        uscar_arg, (uint32_t)uhdr.d_world, (uint32_t)uhdr.d_bus, uhdr.num_buckets, uhdr.max_leaf_cap);
+                return cleanup_and_fail();
+            }
+        } else {
+            fprintf(stderr, "[scar_train] Failed creating --uscar '%s' (d=%u, buckets=%u, leaf_cap=%u, rc=%d).\n",
+                    uscar_arg, cfg.d_world, uscar_bkts_ovr, uscar_cap_ovr, excl_rc);
+            return cleanup_and_fail();
+        }
+    }
+
     int eng_init_rc = (resume_arg != nullptr)
         ? scar_titan_cuda_load_plastic_v9(resume_arg, uscar_arg, resume_vb, resume_rf, &eng)
         : scar_titan_cuda_init_from_t0(&cfg, seed_ptr, seed_len, uscar_arg, &eng);
@@ -825,11 +944,23 @@ int main(int argc, char** argv) {
                 eng_init_rc);
         return cleanup_and_fail();
     }
+    if (uscar_arg != nullptr && (has_ubkt_ovr || has_ucap_ovr)) {
+        uint32_t loaded_ubkt = 0u, loaded_ucap = 0u;
+        if (scar_titan_cuda_engine_get_uscar_caps(eng, &loaded_ubkt, &loaded_ucap) != 0 ||
+            (has_ubkt_ovr && loaded_ubkt != uscar_bkts_ovr) ||
+            (has_ucap_ovr && loaded_ucap != uscar_cap_ovr)) {
+            fprintf(stderr, "[scar_train] Loaded --uscar '%s' has buckets=%u, leaf_cap=%u, conflicting with explicit CLI flags (buckets=%u, leaf_cap=%u).\n",
+                    uscar_arg, loaded_ubkt, loaded_ucap, uscar_bkts_ovr, uscar_cap_ovr);
+            return cleanup_and_fail();
+        }
+    }
     if (resume_arg != nullptr) {
         ScarEngineConfig loaded_cfg;
         if (scar_titan_cuda_engine_get_config(eng, &loaded_cfg) != 0 ||
             loaded_cfg.d_form != cfg.d_form || loaded_cfg.d_world != cfg.d_world ||
             loaded_cfg.d_bus != cfg.d_bus || loaded_cfg.d_key != cfg.d_key ||
+            loaded_cfg.ring_len != cfg.ring_len || loaded_cfg.biorth_slots != cfg.biorth_slots ||
+            loaded_cfg.biorth_buckets != cfg.biorth_buckets ||
             loaded_cfg.vocab_size != cfg.vocab_size || loaded_cfg.num_cycles != cfg.num_cycles ||
             loaded_cfg.base_rank != cfg.base_rank || loaded_cfg.scar_rank != cfg.scar_rank ||
             loaded_cfg.num_mos_experts != cfg.num_mos_experts || loaded_cfg.mos_rank != cfg.mos_rank ||
@@ -919,10 +1050,14 @@ int main(int argc, char** argv) {
         return cleanup_and_fail();
     }
 
-    printf("[scar_train] Config (%s%s): d=%u M=%u r=%u rs=%u E=%u K=%u vb=%u pt=%u B=%u T=%u steps=%u warmup=%u scouts=%u rebasin=%u | F2=(%.2f,%u) G0/S2=(%.2f,%.2f) | SCache O(1)=%zu B\n",
+    /* All startup, TOCTOU, threshold, bus-state, and prefetch checks passed: commit fresh .uscar */
+    created_uscar_fresh = 0;
+
+    printf("[scar_train] Config (%s%s): d=%u dk=%u ring=%u bio=%u/%u M=%u r=%u rs=%u E=%u K=%u vb=%u pt=%u B=%u T=%u steps=%u warmup=%u scouts=%u rebasin=%u | F2=(%.2f,%u) G0/S2=(%.2f,%.2f) | SCache O(1)=%zu B\n",
            cfg.lean_mode ? "ScarLean L1..L8" : "Titan Full",
            resume_arg ? " RESUME" : "",
-           d_model, cfg.num_cycles, cfg.base_rank, cfg.scar_rank,
+           d_model, cfg.d_key, cfg.ring_len, cfg.biorth_slots, cfg.biorth_buckets,
+           cfg.num_cycles, cfg.base_rank, cfg.scar_rank,
            cfg.num_mos_experts, cfg.mos_top_k, cfg.vernier_bits, cfg.enable_proper_time_phase,
            batch_size, seq_len, steps, warmup_steps, frontier_scouts, rebasin_every,
            cfg.f2_coalesce_theta, cfg.f2_max_patch_bytes, cfg.s1_g0_theta, cfg.s2_surprise_theta,

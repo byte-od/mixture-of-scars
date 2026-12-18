@@ -443,6 +443,13 @@ int scar_paths_may_alias(const char* a, const char* b);
 int scar_path_in_dir_may_alias(const char* out_path, const char* dir_path);
 int scar_open_unique_tmp_fd(const char* dst_path, char* out_tmp_path, size_t tmp_cap);
 int scar_write_buffer_atomic(const char* dst_path, const void* data, size_t byte_len);
+int scar_write_buffer_atomic_excl(
+    const char* dst_path,
+    const void* data,
+    size_t byte_len,
+    uint64_t* out_dev,
+    uint64_t* out_ino
+);
 int scar_copy_file_atomic(const char* src_path, const char* dst_path);
 
 size_t scar_v6_max_encoded_bytes(size_t numel);
@@ -514,6 +521,17 @@ int uscar_v2_validate_cartridge_slot(
  *   require_writable:  1 = open RW (rejects read-only 0444), 0 = open RO
  *   create_if_missing: >0 = create on ENOENT, 0 = allow missing (deferred), <0 = fail on ENOENT
  *   Returns: 0 = OK, -4 = existing valid USCARv2 has mismatched (d_world, d_bus), -1 = error */
+int uscar_v2_create_file_excl(
+    const char* path,
+    uint32_t d_world,
+    uint32_t d_bus,
+    uint32_t num_buckets,
+    uint32_t max_leaf_cap,
+    uint16_t max_rank,
+    uint64_t* out_dev,
+    uint64_t* out_ino
+);
+
 int uscar_v2_verify_or_create_for_dim(
     const char* uscar_path,
     uint32_t d_world,

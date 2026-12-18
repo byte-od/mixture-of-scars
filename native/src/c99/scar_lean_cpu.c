@@ -360,6 +360,7 @@ int scar_lean_cpu_init_from_t0(
     if (tr->cfg.f2_max_patch_bytes == 0u) tr->cfg.f2_max_patch_bytes = 1u;
     tr->cfg.ring_len = 0u;
     tr->cfg.biorth_slots = 0u;
+    tr->cfg.biorth_buckets = 1u;
     tr->cfg.lean_mode = 1u;
     tr->cfg.vernier_bits = 0u;
     tr->cfg.fast_scar_rank = 0u;

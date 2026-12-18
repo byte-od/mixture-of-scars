@@ -346,7 +346,7 @@ int scar_cpu_forward_sequence(
     uint32_t B, uint32_t T,
     float* out_logits,              /* [B, T, V] pre-cap scores */
     float* out_probs,               /* [B, T, V] Tsallis-1.5 sparse probs */
-    uint8_t* out_actions,           /* [B, T] argmax or 0x00 vacuum abstain! */
+    uint8_t* out_actions,           /* [B, T] Tsallis-1.5 + Noble-8 QMC 128-bit or 0x00 vacuum abstain! */
     uint32_t* out_num_pulses        /* Physical F2 compacted T_pulsos count! */
 );
 
@@ -589,6 +589,7 @@ int  scar_titan_cuda_init_from_t0(const ScarEngineConfig* cfg, const uint8_t* se
 int  scar_titan_cuda_load_crystal_mmap(const char* sfield_path, const char* uscar_path, ScarTitanCudaEngine** out_eng);
 int  scar_titan_cuda_load_plastic_v9(const char* sfield_path, const char* uscar_path, uint32_t vernier_bits, uint32_t fast_scar_rank, ScarTitanCudaEngine** out_eng);
 int  scar_titan_cuda_engine_get_config(const ScarTitanCudaEngine* eng, ScarEngineConfig* out_cfg);
+int  scar_titan_cuda_engine_get_uscar_caps(const ScarTitanCudaEngine* eng, uint32_t* out_num_buckets, uint32_t* out_max_leaf_cap);
 int  scar_titan_cuda_set_exec_thresholds(
     ScarTitanCudaEngine* eng,
     float f2_coalesce_theta,

@@ -281,24 +281,116 @@ SCAR_HD uint32_t scar_model_default_d_key(uint32_t d_model) {
  * Bit 31 (SCAR_SFIELD_BUS_CAPS_TAG) marks explicitly packed v9 descriptors so even
  * non-Lean Titan containers with ring_len == 0 or (0, 0) round-trip losslessly,
  * while untagged legacy descriptors retain 100% backward compatibility. */
-#define SCAR_SFIELD_BUS_CAPS_TAG 0x80000000u
+#define SCAR_SFIELD_BUS_CAPS_TAG         0x80000000u
+#define SCAR_SFIELD_MAX_RING_LEN         0x7FFFu
+#define SCAR_SFIELD_MAX_BIORTH_SLOTS     0xFFFFu
+#define SCAR_BIORTH_MAX_BUCKETS          64u
+#define SCAR_SFIELD_DEFAULT_RING_LEN     16u
+#define SCAR_SFIELD_DEFAULT_BIORTH_SLOTS 16u
+#define SCAR_SFIELD_DEFAULT_BIORTH_BUCKETS 4u
 
 SCAR_HD uint32_t scar_pack_sfield_bus_caps(uint32_t ring_len, uint32_t biorth_slots) {
-    uint32_t rl = (ring_len > 0x7FFFu) ? 0x7FFFu : ring_len;
-    uint32_t bs = (biorth_slots > 0xFFFFu) ? 0xFFFFu : biorth_slots;
+    uint32_t rl = (ring_len > SCAR_SFIELD_MAX_RING_LEN) ? SCAR_SFIELD_MAX_RING_LEN : ring_len;
+    uint32_t bs = (biorth_slots > SCAR_SFIELD_MAX_BIORTH_SLOTS) ? SCAR_SFIELD_MAX_BIORTH_SLOTS : biorth_slots;
     return SCAR_SFIELD_BUS_CAPS_TAG | (rl << 16) | bs;
 }
 
 SCAR_HD void scar_unpack_sfield_bus_caps(uint32_t desc_rank, uint32_t hdr_flags, uint32_t* io_ring_len, uint32_t* io_biorth_slots) {
     if ((desc_rank & SCAR_SFIELD_BUS_CAPS_TAG) != 0u || (hdr_flags & SCAR_SFIELD_FLAG_LEAN_CORE) != 0u) {
-        *io_ring_len     = (desc_rank >> 16) & 0x7FFFu;
-        *io_biorth_slots = desc_rank & 0xFFFFu;
+        *io_ring_len     = (desc_rank >> 16) & SCAR_SFIELD_MAX_RING_LEN;
+        *io_biorth_slots = desc_rank & SCAR_SFIELD_MAX_BIORTH_SLOTS;
     } else if ((desc_rank >> 16) > 0u) {
-        *io_ring_len     = (desc_rank >> 16) & 0x7FFFu;
-        *io_biorth_slots = desc_rank & 0xFFFFu;
+        *io_ring_len     = (desc_rank >> 16) & SCAR_SFIELD_MAX_RING_LEN;
+        *io_biorth_slots = desc_rank & SCAR_SFIELD_MAX_BIORTH_SLOTS;
     } else if (desc_rank > 0u) {
         *io_biorth_slots = desc_rank;
     }
+}
+
+/* Single-source fail-closed validator for SCache BiorthogonalDualWheel (biorth_slots, biorth_buckets) geometry. */
+SCAR_HD int scar_validate_biorth_buckets(uint32_t biorth_slots, uint32_t biorth_buckets) {
+    if (biorth_slots == 0u) {
+        return (biorth_buckets <= 1u) ? 0 : -1;
+    }
+    if (biorth_buckets < 1u || biorth_buckets > SCAR_BIORTH_MAX_BUCKETS) return -1;
+    if (biorth_buckets > biorth_slots || (biorth_slots % biorth_buckets) != 0u) return -1;
+    return 0;
+}
+
+/* Single-source fail-closed validator/canonicalizer for .sfield.scar v9 SCache (ring_len, biorth_slots, biorth_buckets). */
+SCAR_HD int scar_validate_sfield_bus_caps(
+    uint32_t ring_len,
+    uint32_t biorth_slots,
+    uint32_t biorth_buckets,
+    uint32_t* out_eff_bb
+) {
+    if (ring_len > SCAR_SFIELD_MAX_RING_LEN || biorth_slots > SCAR_SFIELD_MAX_BIORTH_SLOTS) {
+        return -1;
+    }
+    uint32_t eff_bb = (biorth_buckets > 0u) ? biorth_buckets : 1u;
+    if (scar_validate_biorth_buckets(biorth_slots, eff_bb) != 0) {
+        return -1;
+    }
+    if (out_eff_bb != NULL) *out_eff_bb = eff_bb;
+    return 0;
+}
+
+/* Pack/unpack biorth_buckets ([1..64]) in SCAR_LID_OUT_BUS_ANCHORS descriptor.rank using bit 31 tag.
+ * Legacy untagged descriptors have rank == 0 -> canonicalize default against biorth_slots.
+ * Returns 0 on valid descriptor, -1 on forged/contradictory rank or bucket geometry (fail-closed Law 1). */
+SCAR_HD uint32_t scar_pack_sfield_biorth_buckets(uint32_t biorth_buckets) {
+    uint32_t bb = (biorth_buckets < 1u) ? 1u : ((biorth_buckets > SCAR_BIORTH_MAX_BUCKETS) ? SCAR_BIORTH_MAX_BUCKETS : biorth_buckets);
+    return SCAR_SFIELD_BUS_CAPS_TAG | bb;
+}
+
+SCAR_HD int scar_unpack_sfield_biorth_buckets(
+    uint32_t desc_rank,
+    uint32_t biorth_slots,
+    uint32_t* io_biorth_buckets
+) {
+    if (io_biorth_buckets == NULL) return -1;
+    if (desc_rank == 0u) {
+        uint32_t cur = *io_biorth_buckets;
+        if (biorth_slots == 0u || scar_validate_biorth_buckets(biorth_slots, cur) != 0) {
+            *io_biorth_buckets = 1u;
+        }
+        return 0;
+    }
+    if ((desc_rank & SCAR_SFIELD_BUS_CAPS_TAG) == 0u) return -1;
+    if ((desc_rank & 0x7FFF0000u) != 0u) return -1;
+    uint32_t bb = desc_rank & SCAR_SFIELD_MAX_BIORTH_SLOTS;
+    if (bb < 1u || scar_validate_biorth_buckets(biorth_slots, bb) != 0) return -1;
+    *io_biorth_buckets = bb;
+    return 0;
+}
+
+/* Single-source fail-closed unpacker for .sfield.scar v9 SCache (ring_len, biorth_slots, biorth_buckets). */
+SCAR_HD int scar_unpack_sfield_scache_caps(
+    uint32_t hdr_flags,
+    int has_hs,
+    uint32_t hs_desc_rank,
+    int has_ob,
+    uint32_t ob_desc_rank,
+    uint32_t* out_ring_len,
+    uint32_t* out_biorth_slots,
+    uint32_t* out_biorth_buckets
+) {
+    const int is_lean = ((hdr_flags & SCAR_SFIELD_FLAG_LEAN_CORE) != 0u) ? 1 : 0;
+    uint32_t rl = is_lean ? 0u : SCAR_SFIELD_DEFAULT_RING_LEN;
+    uint32_t bs = is_lean ? 0u : SCAR_SFIELD_DEFAULT_BIORTH_SLOTS;
+    uint32_t bb = is_lean ? 1u : SCAR_SFIELD_DEFAULT_BIORTH_BUCKETS;
+    if (has_hs) {
+        scar_unpack_sfield_bus_caps(hs_desc_rank, hdr_flags, &rl, &bs);
+    }
+    if (has_ob) {
+        if (scar_unpack_sfield_biorth_buckets(ob_desc_rank, bs, &bb) != 0) {
+            return -1;
+        }
+    }
+    if (out_ring_len != NULL)       *out_ring_len       = rl;
+    if (out_biorth_slots != NULL)   *out_biorth_slots   = bs;
+    if (out_biorth_buckets != NULL) *out_biorth_buckets = bb;
+    return 0;
 }
 
 /* ============================================================================

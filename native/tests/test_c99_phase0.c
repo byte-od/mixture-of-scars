@@ -152,7 +152,86 @@ static int test_gate1_math_2e_and_tsallis(void) {
                    "Tsallis-1.5 all-tied FLT_MAX sum==1.0 failed");
     }
 
-    printf("[PASS] Gate 1: Sterbenz-Dekker 2^E extremes, tangent pullback, C^1 ternary, Tsallis-1.5 (V=8192)\n");
+    /* 6. Post-Transformer Tsallis-1.5 + Noble-8 QMC 128-bit sparse-cap selector (zero greedy argmax) */
+    {
+        float p_cap[8] = {0.0f, 0.50f, 0.0f, 0.30f, 0.0f, 0.20f, 0.0f, 0.0f};
+        int hit1 = 0, hit3 = 0, hit5 = 0;
+        for (uint64_t step = 0ULL; step < 32ULL; ++step) {
+            float u = scar_core_noble8_qmc_u01_f32(step, 8, 0);
+            CHECK_TRUE(scar_isfinite_f32(u) && u > 0.0f && u < 1.0f, "Noble-8 QMC u01 out of (0,1)");
+            uint32_t sel = scar_tsallis15_select_qmc_u32(p_cap, 0u, 8u, u);
+            CHECK_TRUE(sel == 1u || sel == 3u || sel == 5u, "QMC selected outside sparse Tsallis-1.5 support");
+            if (sel == 1u) ++hit1;
+            else if (sel == 3u) ++hit3;
+            else if (sel == 5u) ++hit5;
+        }
+        CHECK_TRUE(hit1 > 0 && hit3 > 0 && hit5 > 0, "QMC selector collapsed to greedy argmax!");
+        /* Vacuum token v==0 dominance & fail-closed IEEE-754 edges */
+        float p_vac[4] = {1.0f, 0.0f, 0.0f, 0.0f};
+        CHECK_TRUE(scar_tsallis15_select_qmc_u32(p_vac, 0u, 4u, 0.5f) == 0u, "QMC failed 0x00 vacuum token");
+        CHECK_TRUE(scar_tsallis15_select_qmc_u32(NULL, 0u, 4u, 0.5f) == 0u, "QMC NULL not fail-closed");
+        CHECK_TRUE(scar_core_clamp_qmc_u01_f32((float)NAN) == 0.5f, "QMC NaN clamp must return unbiased 0.5f");
+        CHECK_TRUE(scar_tsallis15_select_qmc_u32(p_cap, 0u, 8u, (float)NAN) == 1u, "QMC NaN u_qmc not fail-closed");
+        float p_inf[4] = {(float)INFINITY, 0.4f, 0.6f, -(float)INFINITY};
+        CHECK_TRUE(scar_tsallis15_select_qmc_u32(p_inf, 0u, 4u, 0.7f) == 2u, "QMC must reject +-Inf probs instead of clamping to FLT_MAX");
+
+        /* 7. .sfield.scar v9 SCache (d_key, ring_len, biorth_slots, biorth_buckets) round-trip + fail-closed validation */
+        {
+            uint32_t bb_val = 4u;
+            CHECK_TRUE(scar_unpack_sfield_biorth_buckets(SCAR_SFIELD_BUS_CAPS_TAG | 0u, 16u, &bb_val) != 0, "bb=0 not rejected");
+            CHECK_TRUE(scar_unpack_sfield_biorth_buckets(SCAR_SFIELD_BUS_CAPS_TAG | 65u, 128u, &bb_val) != 0, "bb=65 not rejected");
+            CHECK_TRUE(scar_unpack_sfield_biorth_buckets(0x80010004u, 16u, &bb_val) != 0, "dirty reserved bits not rejected");
+            CHECK_TRUE(scar_unpack_sfield_biorth_buckets(7u, 16u, &bb_val) != 0, "untagged non-zero rank not rejected");
+            CHECK_TRUE(scar_unpack_sfield_biorth_buckets(SCAR_SFIELD_BUS_CAPS_TAG | 3u, 16u, &bb_val) != 0, "non-dividing bb not rejected");
+            CHECK_TRUE(scar_unpack_sfield_biorth_buckets(SCAR_SFIELD_BUS_CAPS_TAG | 8u, 0u, &bb_val) != 0, "bb>1 with slots=0 not rejected");
+            bb_val = 4u;
+            CHECK_TRUE(scar_unpack_sfield_biorth_buckets(0u, 0u, &bb_val) == 0 && bb_val == 1u, "legacy rank=0 with slots=0 canonicalization failed");
+            bb_val = 4u;
+            CHECK_TRUE(scar_unpack_sfield_biorth_buckets(SCAR_SFIELD_BUS_CAPS_TAG | 8u, 64u, &bb_val) == 0 && bb_val == 8u, "valid tagged bb=8 rejected");
+        }
+        ScarEngineConfig cfg_bb;
+        scar_default_config(&cfg_bb, 128u);
+        cfg_bb.d_key          = 128u;
+        cfg_bb.ring_len       = 64u;
+        cfg_bb.biorth_slots   = 64u;
+        cfg_bb.biorth_buckets = 8u;
+        cfg_bb.num_cycles     = 1u;
+        cfg_bb.num_mos_experts = 0u;
+        cfg_bb.enable_point_3d = 0u;
+        char bb_fname[64];
+        snprintf(bb_fname, sizeof(bb_fname), "scar_p0_bb_rt_%d.sfield.scar", (int)getpid());
+        char bb_path[256];
+        CHECK_TRUE(scar_make_tmp_path(bb_path, sizeof(bb_path), bb_fname) == 0, "v9 biorth_buckets tmp path failed");
+        int bb_built = (scar_build_crystal_model_v9(bb_path, &cfg_bb, NULL, 0u) == 0);
+        ScarCpuEngine* bb_eng = NULL;
+        ScarEngineConfig bb_loaded;
+        memset(&bb_loaded, 0, sizeof(bb_loaded));
+        int bb_ok = bb_built &&
+                    (scar_cpu_engine_load_mmap(bb_path, NULL, &bb_eng) == 0 && bb_eng != NULL) &&
+                    (scar_cpu_engine_get_config(bb_eng, &bb_loaded) == 0) &&
+                    (bb_loaded.d_key == 128u && bb_loaded.ring_len == 64u &&
+                     bb_loaded.biorth_slots == 64u && bb_loaded.biorth_buckets == 8u);
+        if (bb_eng != NULL) scar_cpu_engine_free(bb_eng);
+        unlink(bb_path);
+        CHECK_TRUE(bb_ok, "v9 SCache (d_key/ring_len/biorth_slots/biorth_buckets) round-trip mismatch!");
+        /* Also verify build rejects contradictory biorth_buckets or out-of-range ring_len/biorth_slots */
+        cfg_bb.biorth_buckets = 3u;
+        int neg_bb = (scar_build_crystal_model_v9(bb_path, &cfg_bb, NULL, 0u) != 0);
+        unlink(bb_path);
+        CHECK_TRUE(neg_bb, "v9 build must reject non-dividing biorth_buckets");
+        cfg_bb.biorth_buckets = 4u;
+        cfg_bb.biorth_slots   = 65536u;
+        int neg_bs = (scar_build_crystal_model_v9(bb_path, &cfg_bb, NULL, 0u) != 0);
+        unlink(bb_path);
+        CHECK_TRUE(neg_bs, "v9 build must reject biorth_slots > 65535");
+        cfg_bb.biorth_slots   = 64u;
+        cfg_bb.ring_len       = 32768u;
+        int neg_rl = (scar_build_crystal_model_v9(bb_path, &cfg_bb, NULL, 0u) != 0);
+        unlink(bb_path);
+        CHECK_TRUE(neg_rl, "v9 build must reject ring_len > 32767");
+    }
+
+    printf("[PASS] Gate 1: Sterbenz-Dekker 2^E extremes, tangent pullback, C^1 ternary, Tsallis-1.5 + Noble-8 QMC (V=8192)\n");
     return 0;
 }
 

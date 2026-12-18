@@ -2937,13 +2937,13 @@ int scar_sfield_v9_extract_config_and_core_f32(
 
     ScarSFieldV9CorePtrs ptrs;
     memset(&ptrs, 0, sizeof(ptrs));
-    const ScarTensorDescV9 *d_hs = NULL, *d_vp = NULL, *d_gu = NULL;
+    const ScarTensorDescV9 *d_hs = NULL, *d_vp = NULL, *d_gu = NULL, *d_ob = NULL;
     if (scar_sfield_v9_validate_f32_desc(base, file_len, descs, n_descs, SCAR_LID_BYTE_FORM_POLES,   SCAR_TKIND_POLE_F32, V,   df,      (uint64_t)V * df * 4ULL,        1,       NULL, &ptrs.byte_form_poles) != 0 ||
         scar_sfield_v9_validate_f32_desc(base, file_len, descs, n_descs, SCAR_LID_BYTE_WORLD_POLES,  SCAR_TKIND_POLE_F32, V,   dw,      (uint64_t)V * dw * 4ULL,        1,       NULL, &ptrs.byte_world_poles) != 0 ||
         scar_sfield_v9_validate_f32_desc(base, file_len, descs, n_descs, SCAR_LID_REFLEX_POLES,      SCAR_TKIND_POLE_F32, V,   df,      (uint64_t)V * df * 4ULL,        1,       NULL, &ptrs.reflex_poles) != 0 ||
         scar_sfield_v9_validate_f32_desc(base, file_len, descs, n_descs, SCAR_LID_OUT_FORM_ANCHORS,  SCAR_TKIND_POLE_F32, V,   df,      (uint64_t)V * df * 4ULL,        1,       NULL, &ptrs.out_form_anchors) != 0 ||
         scar_sfield_v9_validate_f32_desc(base, file_len, descs, n_descs, SCAR_LID_OUT_WORLD_ANCHORS, SCAR_TKIND_POLE_F32, V,   dw,      (uint64_t)V * dw * 4ULL,        1,       NULL, &ptrs.out_world_anchors) != 0 ||
-        scar_sfield_v9_validate_f32_desc(base, file_len, descs, n_descs, SCAR_LID_OUT_BUS_ANCHORS,   SCAR_TKIND_POLE_F32, V,   db,      (uint64_t)V * db * 4ULL,        1,       NULL, &ptrs.out_bus_anchors) != 0 ||
+        scar_sfield_v9_validate_f32_desc(base, file_len, descs, n_descs, SCAR_LID_OUT_BUS_ANCHORS,   SCAR_TKIND_POLE_F32, V,   db,      (uint64_t)V * db * 4ULL,        1,       &d_ob, &ptrs.out_bus_anchors) != 0 ||
         scar_sfield_v9_validate_f32_desc(base, file_len, descs, n_descs, SCAR_LID_VALUE_POLE,        SCAR_TKIND_POLE_F32, 1u,  dw,      (uint64_t)dw * 4ULL,            req_aux, &d_vp, &ptrs.value_pole) != 0 ||
         scar_sfield_v9_validate_f32_desc(base, file_len, descs, n_descs, SCAR_LID_GOLDEN_U_LANG,     SCAR_TKIND_BUF_F32,  SCAR_GOLDEN_SLICE_ROWS,  dw,      (uint64_t)SCAR_GOLDEN_SLICE_ROWS * dw * 4ULL,        1,       &d_gu, &ptrs.golden_u_lang) != 0 ||
         scar_sfield_v9_validate_f32_desc(base, file_len, descs, n_descs, SCAR_LID_BEHRENS_SCHARF,    SCAR_TKIND_BUF_F32,  SCAR_BEHRENS_TOTAL_ROWS, dk,      (uint64_t)SCAR_BEHRENS_TOTAL_ROWS * dk * 4ULL,       req_aux, NULL, &ptrs.behrens_scharf) != 0 ||
@@ -2980,45 +2980,69 @@ int scar_sfield_v9_extract_config_and_core_f32(
         cfg.mos_top_k = 0u;
     }
 
-    if (cfg_override == NULL) {
-        if (d_hs != NULL) {
-            if (scar_isfinite_f32(d_hs->tau_base) &&
-                d_hs->tau_base >= -SCAR_EXEC_VACUUM_KAPPA_ABS_F32 && d_hs->tau_base <= SCAR_EXEC_VACUUM_KAPPA_ABS_F32) {
-                cfg.vacuum_kappa = d_hs->tau_base;
-            }
-            if (scar_isfinite_f32(d_hs->gamma_scar) &&
-                d_hs->gamma_scar >= 0.0f && d_hs->gamma_scar <= SCAR_EXEC_F2_THETA_MAX_F32) {
-                cfg.f2_coalesce_theta = d_hs->gamma_scar;
-                if (d_hs->gamma_scar > 0.0f && cfg.f2_max_patch_bytes <= 1u) {
-                    cfg.f2_max_patch_bytes = 8u;
-                } else if (d_hs->gamma_scar == 0.0f) {
-                    cfg.f2_max_patch_bytes = 1u;
+    {
+        uint32_t file_ring   = 0u;
+        uint32_t file_bslots = 0u;
+        uint32_t file_bb     = 1u;
+        if (scar_unpack_sfield_scache_caps(
+                hdr->flags,
+                d_hs != NULL, d_hs != NULL ? d_hs->rank : 0u,
+                d_ob != NULL, d_ob != NULL ? d_ob->rank : 0u,
+                &file_ring, &file_bslots, &file_bb) != 0) {
+            return -9;
+        }
+        if (cfg_override == NULL) {
+            if (d_hs != NULL) {
+                if (scar_isfinite_f32(d_hs->tau_base) &&
+                    d_hs->tau_base >= -SCAR_EXEC_VACUUM_KAPPA_ABS_F32 && d_hs->tau_base <= SCAR_EXEC_VACUUM_KAPPA_ABS_F32) {
+                    cfg.vacuum_kappa = d_hs->tau_base;
                 }
+                if (scar_isfinite_f32(d_hs->gamma_scar) &&
+                    d_hs->gamma_scar >= 0.0f && d_hs->gamma_scar <= SCAR_EXEC_F2_THETA_MAX_F32) {
+                    cfg.f2_coalesce_theta = d_hs->gamma_scar;
+                    if (d_hs->gamma_scar > 0.0f && cfg.f2_max_patch_bytes <= 1u) {
+                        cfg.f2_max_patch_bytes = 8u;
+                    } else if (d_hs->gamma_scar == 0.0f) {
+                        cfg.f2_max_patch_bytes = 1u;
+                    }
+                }
+                cfg.ring_len     = file_ring;
+                cfg.biorth_slots = file_bslots;
             }
-            scar_unpack_sfield_bus_caps(d_hs->rank, hdr->flags, &cfg.ring_len, &cfg.biorth_slots);
-        }
-        if (d_vp != NULL &&
-            scar_isfinite_f32(d_vp->tau_base) && d_vp->tau_base >= 0.0f && d_vp->tau_base <= SCAR_EXEC_GATE_THETA_MAX_F32 &&
-            scar_isfinite_f32(d_vp->gamma_scar) && d_vp->gamma_scar > 0.0f && d_vp->gamma_scar <= SCAR_EXEC_GATE_THETA_MAX_F32) {
-            cfg.s1_g0_theta       = d_vp->tau_base;
-            cfg.s2_surprise_theta = d_vp->gamma_scar;
-        }
-        if (d_gu != NULL) {
-            scar_unpack_golden_exec_caps(
-                d_gu->rank, d_gu->tau_base, d_gu->gamma_scar,
-                &cfg.f2_max_patch_bytes, &cfg.wy_chunk_size,
-                &cfg.s1_g0_theta, &cfg.s2_surprise_theta
-            );
-        }
-        if (cfg.num_mos_experts > 0u) {
-            const ScarTensorDescV9* d_fkg0 = scar_sfield_v9_find_desc(descs, n_descs, (uint16_t)SCAR_LID_FLOW_F_MOS_KG(0));
-            if (d_fkg0 == NULL || d_fkg0->kind != SCAR_TKIND_BUF_F32 ||
-                !scar_isfinite_f32(d_fkg0->gamma_scar) ||
-                d_fkg0->gamma_scar < 0.0f || d_fkg0->gamma_scar > SCAR_MOS_GAMMA_READ_MAX) {
-                return -9;
+            if (d_ob != NULL) {
+                cfg.biorth_buckets = file_bb;
             }
-            cfg.mos_top_k = scar_sfield_v9_parse_mos_top_k(d_fkg0->gamma_scar, cfg.mos_top_k);
+            if (d_vp != NULL &&
+                scar_isfinite_f32(d_vp->tau_base) && d_vp->tau_base >= 0.0f && d_vp->tau_base <= SCAR_EXEC_GATE_THETA_MAX_F32 &&
+                scar_isfinite_f32(d_vp->gamma_scar) && d_vp->gamma_scar > 0.0f && d_vp->gamma_scar <= SCAR_EXEC_GATE_THETA_MAX_F32) {
+                cfg.s1_g0_theta       = d_vp->tau_base;
+                cfg.s2_surprise_theta = d_vp->gamma_scar;
+            }
+            if (d_gu != NULL) {
+                scar_unpack_golden_exec_caps(
+                    d_gu->rank, d_gu->tau_base, d_gu->gamma_scar,
+                    &cfg.f2_max_patch_bytes, &cfg.wy_chunk_size,
+                    &cfg.s1_g0_theta, &cfg.s2_surprise_theta
+                );
+            }
+            if (cfg.num_mos_experts > 0u) {
+                const ScarTensorDescV9* d_fkg0 = scar_sfield_v9_find_desc(descs, n_descs, (uint16_t)SCAR_LID_FLOW_F_MOS_KG(0));
+                if (d_fkg0 == NULL || d_fkg0->kind != SCAR_TKIND_BUF_F32 ||
+                    !scar_isfinite_f32(d_fkg0->gamma_scar) ||
+                    d_fkg0->gamma_scar < 0.0f || d_fkg0->gamma_scar > SCAR_MOS_GAMMA_READ_MAX) {
+                    return -9;
+                }
+                cfg.mos_top_k = scar_sfield_v9_parse_mos_top_k(d_fkg0->gamma_scar, cfg.mos_top_k);
+            }
         }
+    }
+
+    {
+        uint32_t eff_bb = 1u;
+        if (scar_validate_sfield_bus_caps(cfg.ring_len, cfg.biorth_slots, cfg.biorth_buckets, &eff_bb) != 0) {
+            return -8;
+        }
+        cfg.biorth_buckets = eff_bb;
     }
 
     if (scar_validate_and_clamp_exec_thresholds(

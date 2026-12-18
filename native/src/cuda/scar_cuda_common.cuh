@@ -3724,8 +3724,75 @@ SCAR_DEV void scar_dev_coop256_argmax_tiebreak_f32(
     scar_dev_coop_argmax_tiebreak_f32<256>(val, idx, tid, warp, lane, out_val, out_idx);
 }
 
-/* Single-source CUDA templated FP64 Tsallis-1.5 (Entmax-1.5) bisection + tie-uniform fallback in pure .shared.
- * Shared identically by frontend_f2_scouts.cu (256T) and uvv_titan_engine.cu (128T) with zero tie-tolerance drift. */
+/* Single-source CUDA templated FP64 Tsallis-1.5 (Entmax-1.5) cooperative bisection + tie-uniform fallback in pure .shared
+ * over [0, V) with arbitrary ScoreFn(i) -> double zi. Shared by frontend_f2_scouts.cu (256T) and uvv_titan_engine.cu (128T). */
+template <int Threads, typename ScoreFn>
+SCAR_DEV void scar_dev_coop_tsallis15_bisect_fn_f64(
+    uint32_t V,
+    int tid,
+    int warp,
+    int lane,
+    ScoreFn load_zi,
+    double* out_tau_star,
+    double* out_p_sum_tot,
+    double* out_u3_tot,
+    bool* out_use_tie,
+    double* out_inv_tie
+) {
+    static_assert(Threads == 128 || Threads == 256, "Threads must be 128 or 256");
+    auto coop_sum = [&](double v) -> double {
+        if constexpr (Threads == 128) {
+            return scar_dev_coop128_reduce_sum_f64(v, warp, lane);
+        } else {
+            return scar_dev_coop256_reduce_sum_f64(v, warp, lane);
+        }
+    };
+    const uint32_t v_eff = (V > 0u) ? V : 1u;
+    double lo = SCAR_TSALLIS15_LO_F64;
+    double hi = -2.0 / sqrt((double)v_eff);
+    #pragma unroll 1
+    for (int it = 0; it < SCAR_TSALLIS15_BISECT_ITERS_F64; ++it) {
+        double mid = 0.5 * (lo + hi);
+        double part = 0.0;
+        #pragma unroll 1
+        for (uint64_t i = (uint64_t)tid; i < (uint64_t)V; i += (uint64_t)Threads) {
+            double u = 0.5 * (load_zi((uint32_t)i) - mid);
+            if (u > 0.0) part += u * u;
+        }
+        double tot_p = coop_sum(part);
+        if (tot_p > 1.0) lo = mid; else hi = mid;
+    }
+
+    double tau_star = 0.5 * (lo + hi);
+    double p_sum_loc = 0.0;
+    double u3_sum_loc = 0.0;
+    double tie_loc = 0.0;
+    #pragma unroll 1
+    for (uint64_t i = (uint64_t)tid; i < (uint64_t)V; i += (uint64_t)Threads) {
+        double zi = load_zi((uint32_t)i);
+        if (zi >= -SCAR_TSALLIS15_TIE_TOL_F64) tie_loc += 1.0;
+        double u = 0.5 * (zi - tau_star);
+        if (u > 0.0) {
+            double p = u * u;
+            p_sum_loc += p;
+            u3_sum_loc += u * p;
+        }
+    }
+    double p_sum_tot = coop_sum(p_sum_loc);
+    double u3_tot    = coop_sum(u3_sum_loc);
+    bool   use_tie   = !(p_sum_tot > SCAR_TSALLIS15_PSUM_EPS_F64);
+    double inv_tie   = 0.0;
+    if (use_tie) {
+        double n_tie = coop_sum(tie_loc);
+        inv_tie = (n_tie >= 1.0) ? (1.0 / n_tie) : (1.0 / (double)v_eff);
+    }
+    if (out_tau_star  != nullptr) *out_tau_star  = tau_star;
+    if (out_p_sum_tot != nullptr) *out_p_sum_tot = p_sum_tot;
+    if (out_u3_tot    != nullptr) *out_u3_tot    = u3_tot;
+    if (out_use_tie   != nullptr) *out_use_tie   = use_tie;
+    if (out_inv_tie   != nullptr) *out_inv_tie   = inv_tie;
+}
+
 template <int Threads>
 SCAR_DEV void scar_dev_coop_tsallis15_bisect_f64(
     const float* z_row,
@@ -3741,65 +3808,17 @@ SCAR_DEV void scar_dev_coop_tsallis15_bisect_f64(
     bool* out_use_tie,
     double* out_inv_tie
 ) {
-    static_assert(Threads == 128 || Threads == 256, "Threads must be 128 or 256");
-    auto coop_sum = [&](double v) -> double {
-        if constexpr (Threads == 128) {
-            return scar_dev_coop128_reduce_sum_f64(v, warp, lane);
-        } else {
-            return scar_dev_coop256_reduce_sum_f64(v, warp, lane);
-        }
-    };
-    auto load_zi = [&](uint32_t i) -> double {
-        float zv = scar_dev_sanitize(z_row[i]);
-        if (score_scale != 1.0f) {
-            zv = scar_dev_sanitize((float)((double)score_scale * (double)zv));
-        }
-        return (double)zv - zmax;
-    };
-
-    double lo = SCAR_TSALLIS15_LO_F64;
-    double hi = -2.0 / sqrt((double)V);
-    #pragma unroll 1
-    for (int it = 0; it < SCAR_TSALLIS15_BISECT_ITERS_F64; ++it) {
-        double mid = 0.5 * (lo + hi);
-        double part = 0.0;
-        #pragma unroll 1
-        for (uint32_t i = (uint32_t)tid; i < V; i += (uint32_t)Threads) {
-            double u = 0.5 * (load_zi(i) - mid);
-            if (u > 0.0) part += u * u;
-        }
-        double tot_p = coop_sum(part);
-        if (tot_p > 1.0) lo = mid; else hi = mid;
-    }
-
-    double tau_star = 0.5 * (lo + hi);
-    double p_sum_loc = 0.0;
-    double u3_sum_loc = 0.0;
-    double tie_loc = 0.0;
-    #pragma unroll 1
-    for (uint32_t i = (uint32_t)tid; i < V; i += (uint32_t)Threads) {
-        double zi = load_zi(i);
-        if (zi >= -SCAR_TSALLIS15_TIE_TOL_F64) tie_loc += 1.0;
-        double u = 0.5 * (zi - tau_star);
-        if (u > 0.0) {
-            double p = u * u;
-            p_sum_loc += p;
-            u3_sum_loc += u * p;
-        }
-    }
-    double p_sum_tot = coop_sum(p_sum_loc);
-    double u3_tot    = coop_sum(u3_sum_loc);
-    bool   use_tie   = !(p_sum_tot > SCAR_TSALLIS15_PSUM_EPS_F64);
-    double inv_tie   = 0.0;
-    if (use_tie) {
-        double n_tie = coop_sum(tie_loc);
-        inv_tie = (n_tie >= 1.0) ? (1.0 / n_tie) : (1.0 / (double)((V > 0u) ? V : 1u));
-    }
-    if (out_tau_star  != nullptr) *out_tau_star  = tau_star;
-    if (out_p_sum_tot != nullptr) *out_p_sum_tot = p_sum_tot;
-    if (out_u3_tot    != nullptr) *out_u3_tot    = u3_tot;
-    if (out_use_tie   != nullptr) *out_use_tie   = use_tie;
-    if (out_inv_tie   != nullptr) *out_inv_tie   = inv_tie;
+    scar_dev_coop_tsallis15_bisect_fn_f64<Threads>(
+        V, tid, warp, lane,
+        [&](uint32_t i) -> double {
+            float zv = scar_dev_sanitize(z_row[i]);
+            if (score_scale != 1.0f) {
+                zv = scar_dev_sanitize((float)((double)score_scale * (double)zv));
+            }
+            return (double)zv - zmax;
+        },
+        out_tau_star, out_p_sum_tot, out_u3_tot, out_use_tie, out_inv_tie
+    );
 }
 
 /* Single-source CUDA Block-64 planar SO(2) proper-time rotation (FP64-sanitized, full-block guarded). */
@@ -3982,6 +4001,173 @@ SCAR_DEV double scar_dev_eval_morpheme_span_col(
         dec *= SCAR_MORPHEME_DECAY_F32;
     }
     return ms;
+}
+
+/* Post-Transformer cooperative Tsallis-1.5 + Noble-8 QMC 128-bit sparse-cap selector (pure .shared SMEM, Law 6 clean).
+ * Computes exact FP64 inclusive prefix-sum CDF over tiles of Threads in {128, 256} and returns the first v in [v_lo, V)
+ * whose sparse probability CDF >= u_qmc (or last non-zero v / v_lo fallback). Zero greedy argmax. */
+template <int Threads, typename ProbFn>
+SCAR_DEV uint32_t scar_dev_coop_tsallis15_select_qmc_u32(
+    uint32_t v_lo,
+    uint32_t V,
+    float u_qmc,
+    int tid,
+    int warp,
+    int lane,
+    ProbFn prob_fn
+) {
+    static_assert(Threads == 128 || Threads == 256, "Threads must be 128 or 256");
+    constexpr int kWarps = Threads / 32;
+    __shared__ double   s_w[kWarps + 1];
+    __shared__ uint32_t s_u[kWarps];
+
+    if (V <= v_lo) return 0u;
+    const double u_d = (double)scar_core_clamp_qmc_u01_f32(u_qmc);
+
+    double   run_cdf  = 0.0;
+    uint32_t chosen_v = 0xFFFFFFFFu;
+    uint32_t last_nz  = v_lo;
+    uint32_t have_nz  = 0u;
+    const uint32_t span = V - v_lo;
+    const uint32_t n_tiles = ((span - 1u) / (uint32_t)Threads) + 1u;
+
+    #pragma unroll 1
+    for (uint32_t t = 0u; t < n_tiles; ++t) {
+        uint64_t off64 = (uint64_t)t * (uint64_t)Threads + (uint64_t)tid;
+        bool in_rng = (off64 < (uint64_t)span);
+        uint32_t v = in_rng ? (v_lo + (uint32_t)off64) : V;
+        double pv = in_rng ? prob_fn(v) : 0.0;
+        if (!scar_isfinite_f64(pv) || !(pv > 0.0)) pv = 0.0;
+
+        /* 1. Warp-level FP64 inclusive prefix sum */
+        double w_inc = pv;
+        #pragma unroll
+        for (int off = 1; off < 32; off <<= 1) {
+            double up = __shfl_up_sync(SCAR_FULL_WARP_MASK, w_inc, off);
+            if (lane >= off) w_inc += up;
+        }
+        if (lane == 31) s_w[warp] = w_inc;
+        __syncthreads();
+
+        /* 2. Exclusive prefix sum across warps + tile total in tid == 0 */
+        if (tid == 0) {
+            double acc = 0.0;
+            for (int w = 0; w < kWarps; ++w) {
+                double cur = s_w[w];
+                s_w[w] = acc;
+                acc += cur;
+            }
+            s_w[kWarps] = acc;
+        }
+        __syncthreads();
+
+        double my_cdf   = run_cdf + s_w[warp] + w_inc;
+        double tile_tot = s_w[kWarps];
+
+        /* 3. Block min-reduce for first v with CDF >= u_qmc */
+        uint32_t cand = (chosen_v == 0xFFFFFFFFu && in_rng && pv > 0.0 && my_cdf >= u_d) ? v : 0xFFFFFFFFu;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            uint32_t other = __shfl_xor_sync(SCAR_FULL_WARP_MASK, cand, off);
+            if (other < cand) cand = other;
+        }
+        if (lane == 0) s_u[warp] = cand;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t bmin = s_u[0];
+            for (int w = 1; w < kWarps; ++w) {
+                if (s_u[w] < bmin) bmin = s_u[w];
+            }
+            s_u[0] = bmin;
+        }
+        __syncthreads();
+        uint32_t first_hit = s_u[0];
+        if (chosen_v == 0xFFFFFFFFu && first_hit != 0xFFFFFFFFu) {
+            chosen_v = first_hit;
+        }
+        __syncthreads();
+
+        /* 4. Block max-reduce for last non-zero v in tile */
+        uint32_t nz_cand = (in_rng && pv > 0.0) ? (v + 1u) : 0u;
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) {
+            uint32_t other = __shfl_xor_sync(SCAR_FULL_WARP_MASK, nz_cand, off);
+            if (other > nz_cand) nz_cand = other;
+        }
+        if (lane == 0) s_u[warp] = nz_cand;
+        __syncthreads();
+        if (tid == 0) {
+            uint32_t bmax = s_u[0];
+            for (int w = 1; w < kWarps; ++w) {
+                if (s_u[w] > bmax) bmax = s_u[w];
+            }
+            s_u[0] = bmax;
+        }
+        __syncthreads();
+        uint32_t nz_max = s_u[0];
+        if (nz_max > 0u) {
+            last_nz = nz_max - 1u;
+            have_nz = 1u;
+        }
+        run_cdf += tile_tot;
+        __syncthreads();
+    }
+
+    if (chosen_v != 0xFFFFFFFFu) return chosen_v;
+    return (have_nz != 0u) ? last_nz : v_lo;
+}
+
+/* Post-Transformer 128T Ghost-Jump penalized Tsallis-1.5 + Noble-8 QMC next-byte selector (zero argmax, zero l_dst mutation) */
+SCAR_DEV uint32_t scar_dev_coop128_ghost_select_qmc_u32(
+    const float* l_dst,
+    const uint8_t* ctx_row,
+    uint32_t clen,
+    float pen_w,
+    float eff_temp_pen,
+    uint32_t v_lo,
+    uint32_t V,
+    float u_qmc,
+    int tid,
+    int warp,
+    int lane
+) {
+    if (V <= v_lo) return 0u;
+    const uint32_t V_nv = V - v_lo;
+    auto eval_pen_score = [&](uint32_t v) -> float {
+        return scar_core_ghost_penalized_score_f32(l_dst[v], ctx_row, clen, pen_w, eff_temp_pen, v);
+    };
+
+    float my_max = -FLT_MAX;
+    #pragma unroll 1
+    for (uint64_t v64 = (uint64_t)v_lo + (uint64_t)tid; v64 < (uint64_t)V; v64 += 128ull) {
+        float sc = eval_pen_score((uint32_t)v64);
+        if (sc > my_max) my_max = sc;
+    }
+    float gmax_f = -FLT_MAX;
+    scar_dev_coop_argmax_tiebreak_f32<128>(my_max, tid, tid, warp, lane, &gmax_f, nullptr);
+    const double zmax = (double)gmax_f;
+
+    double tau_star = 0.0, p_sum_tot = 0.0, inv_tie = 0.0;
+    bool   use_tie  = false;
+    scar_dev_coop_tsallis15_bisect_fn_f64<128>(
+        V_nv, tid, warp, lane,
+        [&](uint32_t rel_i) -> double {
+            return (double)eval_pen_score(v_lo + rel_i) - zmax;
+        },
+        &tau_star, &p_sum_tot, nullptr, &use_tie, &inv_tie
+    );
+
+    return scar_dev_coop_tsallis15_select_qmc_u32<128>(
+        v_lo, V, u_qmc, tid, warp, lane,
+        [&](uint32_t v) -> double {
+            double zi = (double)eval_pen_score(v) - zmax;
+            if (use_tie) {
+                return (zi >= -SCAR_TSALLIS15_TIE_TOL_F64) ? inv_tie : 0.0;
+            }
+            double u = 0.5 * (zi - tau_star);
+            return (u > 0.0) ? ((u * u) / p_sum_tot) : 0.0;
+        }
+    );
 }
 
 /* Single-source warp-per-slot cooperative SCache SlidingRing & BiorthogonalDualWheel weight helpers
@@ -4512,7 +4698,7 @@ int cuda_tsallis15_cap_fwd_bwd(
     const uint8_t* d_ooc_mask,      /* [N] or NULL (1 = 0x00 out-of-cone target) */
     float vacuum_kappa,
     float* d_probs_out,             /* [N, V] or NULL */
-    uint8_t* d_actions_out,         /* [N] or NULL (argmax or 0x00 abstain) */
+    uint8_t* d_actions_out,         /* [N] or NULL (Tsallis-1.5 + Noble-8 QMC 128-bit or 0x00 abstain) */
     float* d_grad_scores_out,       /* [N, V] or NULL */
     float* d_loss_accum,            /* [4] device {loss_fy_sum, loss_vac_sum, in_cone_cnt, ooc_cnt} or NULL */
     int N,

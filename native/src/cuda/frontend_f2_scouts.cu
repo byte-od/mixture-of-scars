@@ -42,19 +42,14 @@ __global__ void scar_tsallis15_cap_fwd_bwd_kernel(
     for (size_t n = (size_t)blockIdx.x; n < (size_t)N; n += (size_t)gridDim.x) {
         const float* z_row = d_scores + n * (size_t)V;
 
-        /* Pass 1: Multi-tile warp-reduced zmax & argmax across arbitrary V (no +-1e30 clamp -> exact FLT_MAX!) */
+        /* Pass 1: Multi-tile warp-reduced zmax across arbitrary V (no +-1e30 clamp -> exact FLT_MAX!) */
         float local_max = -FLT_MAX;
-        int   local_arg = 0;
-        for (int i = tid; i < V; i += 256) {
+        for (uint64_t i = (uint64_t)tid; i < (uint64_t)V; i += 256ull) {
             float z = scar_dev_sanitize(z_row[i]);
-            if (z > local_max || (z == local_max && i < local_arg)) {
-                local_max = z;
-                local_arg = i;
-            }
+            if (z > local_max) local_max = z;
         }
         float gmax_f = -FLT_MAX;
-        int best_idx = 0;
-        scar_dev_coop256_argmax_tiebreak_f32(local_max, local_arg, tid, warp, lane, &gmax_f, &best_idx);
+        scar_dev_coop256_argmax_tiebreak_f32(local_max, tid, tid, warp, lane, &gmax_f, nullptr);
         double zmax = (double)gmax_f;
 
         /* Pass 2 & 3: FP64 Tsallis-1.5 bisection + normalized Fenchel-Young + tie-uniform fallback */
@@ -70,7 +65,7 @@ __global__ void scar_tsallis15_cap_fwd_bwd_kernel(
         if (is_ooc) tgt = 0; /* 0x00 physical vacuum abstention target! */
 
         /* Write sparse probabilities and/or exact analytical gradient (p_i - 1_{i == tgt}) */
-        for (int i = tid; i < V; i += 256) {
+        for (uint64_t i = (uint64_t)tid; i < (uint64_t)V; i += 256ull) {
             double zi = (double)scar_dev_sanitize(z_row[i]) - zmax;
             float p_i;
             if (use_tie) {
@@ -85,7 +80,7 @@ __global__ void scar_tsallis15_cap_fwd_bwd_kernel(
             if (d_grad_scores_out) {
                 if (tgt >= 0 && tgt < V) {
                     /* Exact Danskin / Fenchel-Young analytical gradient wrt z_i: p_i - delta_{i, tgt} */
-                    float g_i = p_i - ((i == tgt) ? 1.0f : 0.0f);
+                    float g_i = p_i - ((i == (uint64_t)tgt) ? 1.0f : 0.0f);
                     d_grad_scores_out[n * (size_t)V + (size_t)i] = g_i;
                 } else {
                     d_grad_scores_out[n * (size_t)V + (size_t)i] = 0.0f;
@@ -93,11 +88,29 @@ __global__ void scar_tsallis15_cap_fwd_bwd_kernel(
             }
         }
 
-        /* Emit collision-safe non-zero uint8_t action using canonical single-source vacuum rule */
-        if (d_actions_out && (tid == (best_idx & 255))) {
+        /* Emit collision-safe non-zero uint8_t action via post-Transformer Tsallis-1.5 + Noble-8 QMC 128-bit (zero argmax) */
+        if (d_actions_out) {
             float sup_ref = (d_max_world_sup != nullptr) ? d_max_world_sup[n] : (float)zmax;
-            bool abstain = (best_idx == 0) || (scar_core_vacuum_should_abstain_f32(sup_ref, vacuum_kappa) != 0);
-            d_actions_out[n] = abstain ? 0u : scar_vocab_token_to_nonvac_byte((uint32_t)best_idx);
+            bool abstain_sup = (scar_core_vacuum_should_abstain_f32(sup_ref, vacuum_kappa) != 0);
+            if (abstain_sup) {
+                if (tid == 0) d_actions_out[n] = 0u;
+            } else {
+                float u_qmc = scar_core_noble8_qmc_u01_f32((uint64_t)n, V, 0);
+                uint32_t chosen_v = scar_dev_coop_tsallis15_select_qmc_u32<256>(
+                    0u, (uint32_t)V, u_qmc, tid, warp, lane,
+                    [&](uint32_t idx_v) -> double {
+                        double zi = (double)scar_dev_sanitize(z_row[idx_v]) - zmax;
+                        if (use_tie) {
+                            return (zi >= -SCAR_TSALLIS15_TIE_TOL_F64) ? inv_tie : 0.0;
+                        }
+                        double u = 0.5 * (zi - tau_star);
+                        return (u > 0.0) ? ((u * u) / p_sum_tot) : 0.0;
+                    }
+                );
+                if (tid == 0) {
+                    d_actions_out[n] = (chosen_v == 0u) ? 0u : scar_vocab_token_to_nonvac_byte(chosen_v);
+                }
+            }
         }
 
         if (tid == 0 && d_loss_accum && tgt >= 0 && tgt < V) {

@@ -3904,6 +3904,10 @@ extern "C" int scar_titan_cuda_anneal_and_export_v9(
     const uint32_t G  = eng->cfg.num_subspaces;
     const uint32_t rs = eng->cfg.scar_rank;
     const int is_lean = (eng->cfg.lean_mode != 0u) ? 1 : 0;
+    uint32_t exp_bb = 1u;
+    if (scar_validate_sfield_bus_caps(eng->cfg.ring_len, eng->cfg.biorth_slots, eng->cfg.biorth_buckets, &exp_bb) != 0) {
+        return -1;
+    }
 
     struct PendingGpuCopy {
         const void* d_src;
@@ -3971,7 +3975,9 @@ extern "C" int scar_titan_cuda_anneal_and_export_v9(
     push_desc(SCAR_TKIND_POLE_F32, SCAR_LID_REFLEX_POLES,      V, df, 0u, 1.0f, 0.0f, eng->reflex_poles.d_poles,      (size_t)V * df * 4u, "reflex_poles");
     push_desc(SCAR_TKIND_POLE_F32, SCAR_LID_OUT_FORM_ANCHORS,  V, df, 0u, 1.0f, 0.0f, eng->out_form_anchors.d_poles,  (size_t)V * df * 4u, "out_form_anchors");
     push_desc(SCAR_TKIND_POLE_F32, SCAR_LID_OUT_WORLD_ANCHORS, V, dw, 0u, 1.0f, 0.0f, eng->out_world_anchors.d_poles, (size_t)V * dw * 4u, "out_world_anchors");
-    push_desc(SCAR_TKIND_POLE_F32, SCAR_LID_OUT_BUS_ANCHORS,   V, db, 0u, 1.0f, 0.0f, eng->out_bus_anchors.d_poles,   (size_t)V * db * 4u, "out_bus_anchors");
+    push_desc(SCAR_TKIND_POLE_F32, SCAR_LID_OUT_BUS_ANCHORS,   V, db,
+              scar_pack_sfield_biorth_buckets(exp_bb),
+              1.0f, 0.0f, eng->out_bus_anchors.d_poles, (size_t)V * db * 4u, "out_bus_anchors");
 
     if (!is_lean) {
         push_desc(SCAR_TKIND_POLE_F32, SCAR_LID_VALUE_POLE,    1u,  dw, 0u,
@@ -4123,6 +4129,17 @@ extern "C" void scar_titan_cuda_free_pinned(void* ptr) {
 extern "C" int scar_titan_cuda_engine_get_config(const ScarTitanCudaEngine* eng, ScarEngineConfig* out_cfg) {
     if (!eng || !out_cfg) return -1;
     *out_cfg = eng->cfg;
+    return 0;
+}
+
+extern "C" int scar_titan_cuda_engine_get_uscar_caps(
+    const ScarTitanCudaEngine* eng,
+    uint32_t* out_num_buckets,
+    uint32_t* out_max_leaf_cap
+) {
+    if (!eng || !eng->has_uscar) return -1;
+    if (out_num_buckets)  *out_num_buckets  = eng->uscar_mirror.num_buckets;
+    if (out_max_leaf_cap) *out_max_leaf_cap = eng->uscar_mirror.max_leaf_cap;
     return 0;
 }
 
@@ -7210,7 +7227,7 @@ __global__ void scar_gj_readout_step_kernel(
     __shared__ float    s_max_loop_cos;
     __shared__ float    s_val_align;
     __shared__ uint8_t  s_used[256];
-    /* s_bsc/s_bv eliminated: cooperative argmax uses scar_dev_coop_argmax_tiebreak_f32<128> */
+    /* Next-byte selection uses post-Transformer scar_dev_coop128_ghost_select_qmc_u32 (Tsallis-1.5 + Noble-8 QMC) */
 
     const float* hf_raw  = d_hf_raw_all  + (size_t)row * df;
     const float* hw_raw  = d_hw_raw_all  + (size_t)row * dw;
@@ -7422,33 +7439,19 @@ __global__ void scar_gj_readout_step_kernel(
     }
     __syncthreads();
 
-    /* 4. Select next candidate byte for step_idx + 1 (parallel over V across 128 threads) */
+    /* 4. Select next speculative byte via penalized Tsallis-1.5 + Noble-8 QMC 128-bit (zero argmax) */
     if (step_idx + 1u < H_st) {
         uint32_t clen = d_clen_all[row];
         if (clen > SCAR_RECENT_BYTES_CAP) clen = SCAR_RECENT_BYTES_CAP;
         const uint8_t* ctx_row = d_ctx_all + (size_t)row * (size_t)SCAR_RECENT_BYTES_CAP;
 
         uint32_t v_lo = (V > 1u) ? 1u : 0u;
-        float my_best = __uint_as_float(0xFF800000u); /* -Inf < -FLT_MAX */
-        int my_v = (int)v_lo;
-        for (uint32_t v = v_lo + (uint32_t)tid; v < V; v += 128u) {
-            float sc_v = scar_dev_sanitize(l_dst[v]);
-            if (pen_w > 0.0f && clen >= 2u) {
-                uint8_t cand_b = scar_vocab_token_to_nonvac_byte(v);
-                float rep_sc = scar_core_ghost_ngram_repeat_score_f32(ctx_row, clen, cand_b);
-                if (rep_sc > 0.0f) {
-                    sc_v = scar_dev_sanitize(sc_v - pen_w * (eff_temp_pen * rep_sc));
-                }
-            }
-            if (sc_v > my_best || (sc_v == my_best && (int)v < my_v)) {
-                my_best = sc_v;
-                my_v    = (int)v;
-            }
-        }
-        int best_v_i = (int)v_lo;
-        scar_dev_coop_argmax_tiebreak_f32<128>(my_best, my_v, tid, warp, lane, nullptr, &best_v_i);
+        float u_qmc = scar_core_noble8_qmc_u01_f32((uint64_t)step_idx + 1ULL, (int)row, (int)clen);
+        uint32_t next_v = scar_dev_coop128_ghost_select_qmc_u32(
+            l_dst, ctx_row, clen, pen_w, eff_temp_pen, v_lo, V, u_qmc, tid, warp, lane
+        );
         if (tid == 0) {
-            d_cur_byte_all[row] = (uint32_t)scar_vocab_token_to_nonvac_byte((uint32_t)best_v_i);
+            d_cur_byte_all[row] = (uint32_t)scar_vocab_token_to_nonvac_byte(next_v);
         }
     }
 }

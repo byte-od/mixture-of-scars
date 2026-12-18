@@ -1,6 +1,6 @@
 # Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`98` Estado 1 + `35` Estado 2 = `133` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`98` Estado 1 + `36` Estado 2 = `134` símbolos (`0` Estado 3)**
 
 ## Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
@@ -56,7 +56,7 @@
 | `scar_core_wy_gamma_g_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Retenção multi-escala contrativa $\text{clamp}(1.0 - s_g\,\beta,\, 0.5,\, 1.0)$ do `Chunkwise WY` |
 | `scar_core_wy_gamma_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Retenção `g=0, G=1` do `Chunkwise WY` (wrapper sobre `scar_core_wy_gamma_g_f32`) |
 | `scar_core_rrr_energy_denom_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Denominador invariante em dimensão `G * min(min(d_sub, dk), 4)` de energia `RRR` |
-| `scar_core_ghost_ngram_repeat_score_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Penalidade anti-loop por frase/n-grama (`6B`/`4B`) e run `3+` bytes idênticos no `Ghost-Jump` |
+| `scar_core_ghost_penalized_score_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Avaliador único de logit penalizado anti-loop `Ghost-Jump` sanitizado (C99 + CUDA + Metal MSL) |
 | `scar_core_wy_beta_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Taxa de escrita $\beta$ modulada por surpresa |
 | `scar_core_wy_bus_channel` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Mapeamento canônico `(g, s) -> canal` no barramento `d_bus` |
 | `scar_core_biorth_hgate_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Portão de horizonte da roda dupla biortogonal |
@@ -143,6 +143,7 @@
 | `SCAR_PROPER_TIME_BASE_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_core_proper_time_inv_freq_f32`) |
 | `SCAR_USCAR_DEFAULT_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_uscar_v2.c`) |
 | `SCAR_GHOST_TRANS_LOGIT_W_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_core_ghost_trans_conf_f32`) |
+| `scar_core_ghost_ngram_repeat_score_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (penalidade n-grama/run anti-loop `Ghost-Jump`, `1×` em `scar_core_ghost_penalized_score_f32`) |
 | `SCAR_PROJ_CALIB_BETA_SCALE_F32` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`1×` em `uvv_titan_engine.cu`) |
 
 ### Estado 3 — Dívida DRY Aberta

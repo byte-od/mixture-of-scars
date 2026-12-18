@@ -888,7 +888,7 @@ static int scar_cpu_forward_window(
     uint32_t B, uint32_t T,
     float* out_logits,              /* [B, T, V] pre-cap scores */
     float* out_probs,               /* [B, T, V] Tsallis-1.5 sparse probs */
-    uint8_t* out_actions,           /* [B, T] argmax or 0x00 vacuum abstain! */
+    uint8_t* out_actions,           /* [B, T] Tsallis-1.5 + Noble-8 QMC 128-bit or 0x00 vacuum abstain! */
     uint32_t* out_num_pulses        /* Physical F2 compacted T_pulsos count! */
 ) {
     if (byte_ids == NULL || B == 0u || T == 0u ||
@@ -1633,15 +1633,9 @@ static int scar_cpu_forward_window(
                     if (scar_core_vacuum_should_abstain_f32(max_world_support, eng->cfg.vacuum_kappa)) {
                         out_actions[bt] = 0u; /* Epistemic 0x00 Vacuum Abstention! */
                     } else {
-                        uint32_t best_v = 0u;
-                        float best_p = p_row[0];
-                        for (uint32_t v = 1u; v < V; ++v) {
-                            if (p_row[v] > best_p) {
-                                best_p = p_row[v];
-                                best_v = v;
-                            }
-                        }
-                        out_actions[bt] = scar_vocab_token_to_nonvac_byte(best_v);
+                        float u_qmc = scar_core_noble8_qmc_u01_f32((uint64_t)bt, (int)V, 0);
+                        uint32_t chosen_v = scar_tsallis15_select_qmc_u32(p_row, 0u, V, u_qmc);
+                        out_actions[bt] = (chosen_v == 0u) ? 0u : scar_vocab_token_to_nonvac_byte(chosen_v);
                     }
                 }
             }
@@ -1668,7 +1662,7 @@ int scar_cpu_forward_sequence(
     uint32_t B, uint32_t T,
     float* out_logits,              /* [B, T, V] pre-cap scores */
     float* out_probs,               /* [B, T, V] Tsallis-1.5 sparse probs */
-    uint8_t* out_actions,           /* [B, T] argmax or 0x00 vacuum abstain! */
+    uint8_t* out_actions,           /* [B, T] Tsallis-1.5 + Noble-8 QMC 128-bit or 0x00 vacuum abstain! */
     uint32_t* out_num_pulses        /* Physical F2 compacted T_pulsos count! */
 ) {
     if (byte_ids == NULL || B == 0u || T == 0u ||
@@ -1937,7 +1931,7 @@ int scar_ghost_jump_init(
     size_t o_vdk      = off; off += SCAR_ALIGN64((size_t)(horizon_steps + 2u) * d_cap * sizeof(float));
     size_t o_vdu      = off; off += SCAR_ALIGN64((size_t)(horizon_steps + 2u) * d_cap * sizeof(float));
     size_t o_vgm      = off; off += SCAR_ALIGN64((size_t)(horizon_steps + 2u) * d_cap * sizeof(float));
-    /* Work slab: 12*d_cap + 16384 caller (V<=4096 in-arena) + 55*d_cap eval_work <= 72*d_cap + 16384 */
+    /* Work slab: 12*d_cap + 16384 caller (V<=2048 in-arena) + 55*d_cap eval_work <= 72*d_cap + 16384 */
     size_t work_floats = 72ULL * (size_t)d_cap + 16384ULL;
     size_t o_work     = off; off += SCAR_ALIGN64(work_floats * sizeof(float));
 
@@ -2386,8 +2380,8 @@ int scar_cpu_speculative_ghost_jump(
     float* eval_work = vp_slab + 16384u;
 
     float* dyn_vp = NULL;
-    if (V > 4096u) {
-        dyn_vp = (float*)malloc(4ULL * (size_t)V * sizeof(float));
+    if (V > 2048u) {
+        dyn_vp = (float*)malloc(6ULL * (size_t)V * sizeof(float));
         if (dyn_vp == NULL) {
             return -1;
         }
@@ -2397,6 +2391,8 @@ int scar_cpu_speculative_ghost_jump(
     float* root_prb = root_log + V;
     float* step_log = root_prb + V;
     float* step_prb = step_log + V;
+    float* pen_log  = step_prb + V;
+    float* pen_prb  = pen_log  + V;
 
     /* 1. Build virtual causal recent64 + prefix world trajectory without mutating state */
     uint8_t root_recent[SCAR_RECENT_BYTES_CAP];
@@ -2556,22 +2552,16 @@ int scar_cpu_speculative_ghost_jump(
 
             if (s + 1u < H) {
                 const uint32_t eff_rlen = (br_rlen <= SCAR_RECENT_BYTES_CAP) ? br_rlen : SCAR_RECENT_BYTES_CAP;
-                uint32_t next_v = (V > 1u) ? 1u : 0u;
-                float best_next = -FLT_MAX;
-                for (uint32_t v = (V > 1u ? 1u : 0u); v < V; ++v) {
-                    float sc_v = step_log[v];
-                    if (pen_w > 0.0f && eff_rlen >= 2u) {
-                        uint8_t cand_b = scar_vocab_token_to_nonvac_byte(v);
-                        float rep_sc = scar_core_ghost_ngram_repeat_score_f32(br_recent, eff_rlen, cand_b);
-                        if (rep_sc > 0.0f) {
-                            sc_v = scar_sanitize_f32(sc_v - pen_w * (eff_temp_pen * rep_sc));
-                        }
-                    }
-                    if (sc_v > best_next) {
-                        best_next = sc_v;
-                        next_v = v;
-                    }
+                const uint32_t v_lo = (V > 1u) ? 1u : 0u;
+                const uint32_t V_nv = V - v_lo;
+                for (uint32_t v = v_lo; v < V; ++v) {
+                    pen_log[v - v_lo] = scar_core_ghost_penalized_score_f32(
+                        step_log[v], br_recent, eff_rlen, pen_w, eff_temp_pen, v
+                    );
                 }
+                scar_tsallis15_probs_f32(pen_log, pen_prb, NULL, (int)V_nv);
+                float u_qmc = scar_core_noble8_qmc_u01_f32((uint64_t)s + 1ULL, (int)br, (int)eff_rlen);
+                uint32_t next_v = v_lo + scar_tsallis15_select_qmc_u32(pen_prb, 0u, V_nv, u_qmc);
                 cur_tok = scar_vocab_token_to_nonvac_byte(next_v);
             }
         }

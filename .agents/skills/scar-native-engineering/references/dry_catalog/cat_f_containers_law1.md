@@ -1,6 +1,6 @@
 # Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`83` Estado 1 + `20` Estado 2 = `103` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`94` Estado 1 + `23` Estado 2 = `117` símbolos (`0` Estado 3)**
 
 ## Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
@@ -14,8 +14,19 @@
 | `scar_pack_golden_exec_caps` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Empacotador de capacidades `f2_max_patch_bytes`/`wy_chunk_size` em v9 |
 | `scar_unpack_golden_exec_caps` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Desempacotador de capacidades de execução em `GOLDEN_U_LANG` v9 |
 | `SCAR_SFIELD_BUS_CAPS_TAG` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Bit 31 `0x80000000u` marcador de capacidades `ring_len`/`biorth_slots` em `HEAD_SCALARS` v9 |
+| `SCAR_SFIELD_MAX_RING_LEN` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Limite canônico `0x7FFFu` (`32767u`) de `ring_len` em `.sfield.scar v9` e CLI |
+| `SCAR_SFIELD_MAX_BIORTH_SLOTS` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Limite canônico `0xFFFFu` (`65535u`) de `biorth_slots` em `.sfield.scar v9` e CLI |
+| `SCAR_BIORTH_MAX_BUCKETS` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Limite canônico `64u` de `biorth_buckets` em `.sfield.scar v9` e CLI |
+| `SCAR_SFIELD_DEFAULT_RING_LEN` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Padrão canônico `16u` de `ring_len` Titan em `.sfield.scar v9` |
+| `SCAR_SFIELD_DEFAULT_BIORTH_SLOTS` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Padrão canônico `16u` de `biorth_slots` Titan em `.sfield.scar v9` |
+| `SCAR_SFIELD_DEFAULT_BIORTH_BUCKETS` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Padrão canônico `4u` de `biorth_buckets` Titan em `.sfield.scar v9` |
 | `scar_pack_sfield_bus_caps` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Empacotador de capacidades `ring_len`/`biorth_slots` em `HEAD_SCALARS` v9 |
 | `scar_unpack_sfield_bus_caps` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Desempacotador de capacidades `ring_len`/`biorth_slots` em `HEAD_SCALARS` v9 |
+| `scar_validate_biorth_buckets` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Validador único fail-closed de geometria `(biorth_slots, biorth_buckets)` em `scar_model_layout.h` |
+| `scar_validate_sfield_bus_caps` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Validador/canonicalizador único fail-closed de `(ring_len, biorth_slots, biorth_buckets)` v9 (`scar_operator_core.c` + `scar_container.c` + `uvv_titan_engine.cu` + `scar_train_main.cu`) |
+| `scar_pack_sfield_biorth_buckets` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Empacotador de `biorth_buckets` (`SCAR_SFIELD_BUS_CAPS_TAG \| bb`) em `SCAR_LID_OUT_BUS_ANCHORS.rank` v9 (`scar_container.c` + `uvv_titan_engine.cu`) |
+| `scar_unpack_sfield_biorth_buckets` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Desempacotador e validador fail-closed Lei 1 de `biorth_buckets` em `SCAR_LID_OUT_BUS_ANCHORS.rank` v9 (`scar_model_layout.h` + `test_c99_phase0.c`) |
+| `scar_unpack_sfield_scache_caps` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Desempacotador/validador único fail-closed de `(ring_len, biorth_slots, biorth_buckets)` v9 (`scar_operator_core.c` + `scar_container.c` ×2) |
 | `scar_sfield_v9_is_primary_e8_lid` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Predicado de camada `E8` primária obrigatória com `rank >= 1` |
 | `SCAR_V6_2D_V3_ROW_DEQ_IDX` | `native/include/scar_containers.h` | C11 / C++20 | Índice `0u` de metadado `row_deq` no cabeçalho `.scar v6` 2D v3 |
 | `SCAR_V6_2D_V3_GAMMA_OFF_IDX` | `native/include/scar_containers.h` | C11 / C++20 | Índice `1u` de offset `gamma` per-rank no cabeçalho `.scar v6` 2D v3 |
@@ -94,6 +105,9 @@
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
+| `scar_write_buffer_atomic_excl` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (`link(tmp, dst)` exclusivo com `(st_dev, st_ino)` pré-publicação, `1×` em `scar_uscar_v2.c`) |
+| `uscar_v2_create_file_excl` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (criação atômica exclusiva de `.uscar v2` sem clobber `rename()`, `1×` em `scar_train_main.cu`) |
+| `scar_titan_cuda_engine_get_uscar_caps` | `native/include/scar_api.h` | Já na C ABI pública (`scar_api.h` / `uvv_titan_engine.cu`; consulta TOCTOU-free de `num_buckets`/`max_leaf_cap` do `.uscar v2` mapeado, `1×` em `scar_train_main.cu`) |
 | `scar_v6_emit_raw_bypass_common` | `native/src/c99/scar_container.c` | `native/include/scar_codec_internal.h` (se `scar_scientific_2d.c` passar a emitir bypass `.scar v6` v3) |
 | `scar_v6_blk_geom` | `native/src/c99/scar_container.c` | `native/include/scar_codec_internal.h` (geometria de bloco-64 `.scar v6` 2D, `2×` local em `scar_container.c`) |
 | `scar_v6_eval_scar_blk64` | `native/src/c99/scar_container.c` | `native/include/scar_codec_internal.h` (avaliador de bloco-64 ternário `.scar v6` 2D v1/v3, `2×` local em `scar_container.c`) |

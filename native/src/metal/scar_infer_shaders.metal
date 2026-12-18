@@ -965,8 +965,8 @@ inline float msl_tsallis15_bisect_tau_generic(
     for (int it = 0; it < SCAR_TSALLIS15_BISECT_ITERS_F32; ++it) {
         float mid = 0.5f * (lo + hi);
         float psum = 0.0f;
-        for (uint i = tid; i < V; i += tg_size) {
-            float zi = max(msl_sanitize_f32(scores[i]) - zmax, SCAR_TSALLIS15_SHIFT_MIN_F32);
+        for (ulong i = ulong(tid); i < ulong(V); i += ulong(tg_size)) {
+            float zi = max(msl_sanitize_f32(scores[uint(i)]) - zmax, SCAR_TSALLIS15_SHIFT_MIN_F32);
             float d = 0.5f * (zi - mid);
             if (d > 0.0f) psum += d * d;
         }
@@ -1077,6 +1077,175 @@ inline void msl_tsallis15_dev(
 ) {
     (void)msl_tsallis15_probs_generic(d_scores, d_probs, s_red, zmax, V, tid, tg_size);
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+}
+
+/* Single-source parallel tile-CDF step for Tsallis-1.5 + Noble-8 QMC selection (safe for all tg_size <= 1024). */
+inline void msl_tg_cdf_tile_step(
+    float pv_in,
+    uint v,
+    uint V,
+    float u,
+    thread float& run_cdf,
+    thread uint&  chosen_v,
+    thread uint&  last_nz,
+    thread uint&  have_nz,
+    threadgroup float* s_red,
+    threadgroup uint*  s_idx,
+    uint tid,
+    uint tg_size
+) {
+    uint n_sg   = (tg_size + 31u) >> 5u;
+    uint lane   = tid & 31u;
+    uint sg_id  = tid >> 5u;
+    uint sg_end = min(31u, tg_size - 1u - (sg_id << 5u));
+    float pv    = (v < V && scar_core_isfinite_f32(pv_in) && pv_in > 0.0f) ? pv_in : 0.0f;
+
+    float w_inc = simd_prefix_inclusive_sum(pv);
+    if (lane == sg_end) s_red[sg_id] = w_inc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float acc = 0.0f;
+    if (tid == 0u) {
+        for (uint s = 0u; s < n_sg; ++s) {
+            float cur = s_red[s];
+            s_red[s] = acc;
+            acc += cur;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float sg_off = s_red[sg_id];
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (tid == 0u) s_red[0] = acc;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tile_tot = s_red[0];
+
+    float my_cdf = run_cdf + sg_off + w_inc;
+    uint cand = (chosen_v == 0xFFFFFFFFu && v < V && pv > 0.0f && my_cdf >= u) ? v : 0xFFFFFFFFu;
+    uint first_hit = msl_tg_reduce_min_uint(cand, s_idx, tid, tg_size);
+    if (chosen_v == 0xFFFFFFFFu && first_hit != 0xFFFFFFFFu) {
+        chosen_v = first_hit;
+    }
+    uint nz_cand = (v < V && pv > 0.0f) ? (v + 1u) : 0u;
+    uint nz_max  = msl_tg_reduce_max_uint(nz_cand, s_idx, tid, tg_size);
+    if (nz_max > 0u) {
+        last_nz = nz_max - 1u;
+        have_nz = 1u;
+    }
+    run_cdf += tile_tot;
+}
+
+/* Post-Transformer parallel Tsallis-1.5 + Noble-8 QMC 128-bit sparse-cap CDF selector (zero greedy argmax). */
+inline uint msl_tg_tsallis15_select_qmc_u32(
+    device const float* probs,
+    uint v_lo,
+    uint V,
+    float u_qmc,
+    threadgroup float* s_red,
+    threadgroup uint*  s_idx,
+    uint tid,
+    uint tg_size
+) {
+    if (V <= v_lo) return 0u;
+    float u = scar_core_clamp_qmc_u01_f32(u_qmc);
+
+    float run_cdf = 0.0f;
+    uint chosen_v = 0xFFFFFFFFu;
+    uint last_nz  = v_lo;
+    uint have_nz  = 0u;
+    uint span     = V - v_lo;
+    uint n_tiles  = ((span - 1u) / tg_size) + 1u;
+
+    for (uint t = 0u; t < n_tiles; ++t) {
+        ulong off64 = ulong(t) * ulong(tg_size) + ulong(tid);
+        bool in_rng = (off64 < ulong(span));
+        uint v   = in_rng ? (v_lo + uint(off64)) : V;
+        float pv = in_rng ? probs[v] : 0.0f;
+        msl_tg_cdf_tile_step(pv, v, V, u, run_cdf, chosen_v, last_nz, have_nz, s_red, s_idx, tid, tg_size);
+    }
+    if (chosen_v != 0xFFFFFFFFu) return chosen_v;
+    return (have_nz != 0u) ? last_nz : v_lo;
+}
+
+struct MslGhostPenalizedView {
+    device const float* l_row;
+    device const uchar* ctx_row;
+    uint  cl;
+    float pen_w;
+    float eff_temp_pen;
+    uint  v_lo;
+    inline float operator[](uint i) const {
+        uint v = v_lo + i;
+        return scar_core_ghost_penalized_score_f32(l_row[v], ctx_row, cl, pen_w, eff_temp_pen, v);
+    }
+};
+
+/* Post-Transformer Ghost-Jump penalized Tsallis-1.5 + Noble-8 QMC next-byte selector (zero argmax, zero l_row mutation) */
+inline uint msl_tg_ghost_select_qmc_penalized_u32(
+    device const float* l_row,
+    device const uchar* ctx_row,
+    uint cl,
+    float pen_w,
+    float eff_temp_pen,
+    uint v_lo,
+    uint V,
+    float u_qmc,
+    threadgroup float* s_red,
+    threadgroup uint*  s_idx,
+    uint tid,
+    uint tg_size
+) {
+    if (V <= v_lo) return 0u;
+    uint V_nv = V - v_lo;
+    MslGhostPenalizedView view{ l_row, ctx_row, cl, pen_w, eff_temp_pen, v_lo };
+
+    float lmax = -SCAR_FLT_MAX_F32;
+    for (ulong i = ulong(tid); i < ulong(V_nv); i += ulong(tg_size)) {
+        float sc = view[uint(i)];
+        if (sc > lmax) lmax = sc;
+    }
+    float zmax = msl_tg_reduce_max(lmax, s_red, tid, tg_size);
+    float tau  = msl_tsallis15_bisect_tau_generic(view, s_red, zmax, V_nv, tid, tg_size);
+
+    float lsum = 0.0f;
+    float ltie = 0.0f;
+    for (ulong i = ulong(tid); i < ulong(V_nv); i += ulong(tg_size)) {
+        float sc = view[uint(i)];
+        float zi = max(sc - zmax, SCAR_TSALLIS15_SHIFT_MIN_F32);
+        if (sc == zmax) ltie += 1.0f;
+        float d  = 0.5f * (zi - tau);
+        if (d > 0.0f) lsum += d * d;
+    }
+    float p_tot = msl_tg_reduce_sum(lsum, s_red, tid, tg_size);
+    float n_tie = msl_tg_reduce_sum(ltie, s_red, tid, tg_size);
+    bool use_tie = !(p_tot > SCAR_TSALLIS15_PSUM_EPS_F32);
+    float inv_tie = 1.0f / ((n_tie > 0.0f) ? n_tie : float(max(V_nv, 1u)));
+
+    float u = scar_core_clamp_qmc_u01_f32(u_qmc);
+    float run_cdf = 0.0f;
+    uint chosen_v = 0xFFFFFFFFu;
+    uint last_nz  = v_lo;
+    uint have_nz  = 0u;
+    uint n_tiles  = ((V_nv - 1u) / tg_size) + 1u;
+
+    for (uint t = 0u; t < n_tiles; ++t) {
+        ulong off64 = ulong(t) * ulong(tg_size) + ulong(tid);
+        bool in_rng = (off64 < ulong(V_nv));
+        uint v   = in_rng ? (v_lo + uint(off64)) : V;
+        float pv = 0.0f;
+        if (in_rng) {
+            float sc = view[uint(off64)];
+            if (use_tie) {
+                pv = ((n_tie <= 0.0f) || (sc == zmax)) ? inv_tie : 0.0f;
+            } else {
+                float zi = max(sc - zmax, SCAR_TSALLIS15_SHIFT_MIN_F32);
+                float d  = 0.5f * (zi - tau);
+                pv = (d > 0.0f) ? ((d * d) / p_tot) : 0.0f;
+            }
+        }
+        msl_tg_cdf_tile_step(pv, v, V, u, run_cdf, chosen_v, last_nz, have_nz, s_red, s_idx, tid, tg_size);
+    }
+    if (chosen_v != 0xFFFFFFFFu) return chosen_v;
+    return (have_nz != 0u) ? last_nz : v_lo;
 }
 
 /* Epistemic top-min(8,V) spherical-cap adaptive temperature T_eff = head_temp / (1 + clamp(cap_gain,0,4)/(1 + 6*m8))
@@ -3883,21 +4052,10 @@ kernel void k_head_tsallis15_readout(
     if (scar_core_vacuum_should_abstain_f32(max_world_support, hp.vacuum_kappa)) {
         if (tid == 0u) out_actions[tg_id] = 0u;
     } else {
-        float best_p_loc = -1.0f;
-        uint  best_v_loc = 0u;
-        for (uint v = tid; v < V; v += tg_size) {
-            float pv = row_probs[v];
-            if (pv > best_p_loc || (pv == best_p_loc && v < best_v_loc)) {
-                best_p_loc = pv;
-                best_v_loc = v;
-            }
-        }
-        float max_p = msl_tg_reduce_max(best_p_loc, s_red, tid, tg_size);
-        uint cand_v = (best_p_loc == max_p) ? best_v_loc : 0xFFFFFFFFu;
-        uint best_v = msl_tg_reduce_min_uint(cand_v, s_idx, tid, tg_size);
+        float u_qmc = scar_core_noble8_qmc_u01_f32(ulong(tg_id), int(V), 0);
+        uint chosen_v = msl_tg_tsallis15_select_qmc_u32(row_probs, 0u, V, u_qmc, s_red, s_idx, tid, tg_size);
         if (tid == 0u) {
-            if (best_v == 0xFFFFFFFFu) best_v = 0u;
-            out_actions[tg_id] = (best_v == 0u) ? uchar(0u) : msl_vocab_token_to_nonvac_byte(best_v);
+            out_actions[tg_id] = (chosen_v == 0u) ? uchar(0u) : msl_vocab_token_to_nonvac_byte(chosen_v);
         }
     }
 }
@@ -4796,35 +4954,17 @@ kernel void k_gj_readout_step(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    /* Select next speculative non-vacuum byte via parallel argmax with phrase/n-gram + 3-char-run anti-loop */
+    /* Select next speculative non-vacuum byte via penalized Tsallis-1.5 + Noble-8 QMC 128-bit (zero argmax) */
     if (s + 1u < gp.H_st) {
         uint v_lo = (V > 1u) ? 1u : 0u;
         float eff_temp_pen = scar_core_ghost_temp_denom_f32(head_scalars[SCAR_HS_HEAD_TEMP]);
         uint cl = s_clen;
         device const uchar* ctx_row = d_ctx + ulong(row) * ulong(SCAR_RECENT_BYTES_CAP);
-
-        float best_sc_loc = -SCAR_FLT_MAX_F32;
-        uint  best_v_loc  = 0xFFFFFFFFu;
-        for (uint v = v_lo + tid; v < V; v += tg_size) {
-            float sc_v = msl_sanitize_f32(l_row[v]);
-            if (pen_w > 0.0f && cl >= 2u) {
-                uchar cand_b = msl_vocab_token_to_nonvac_byte(v);
-                float rep_sc = scar_core_ghost_ngram_repeat_score_f32(ctx_row, cl, cand_b);
-                if (rep_sc > 0.0f) {
-                    sc_v = msl_sanitize_f32(sc_v - msl_sanitize_f32(pen_w * msl_sanitize_f32(eff_temp_pen * rep_sc)));
-                }
-            }
-            if (best_v_loc == 0xFFFFFFFFu || sc_v > best_sc_loc) {
-                best_sc_loc = sc_v;
-                best_v_loc  = v;
-            }
-        }
-
-        float best_sc_all = msl_tg_reduce_max(best_sc_loc, s_red, tid, tg_size);
-        uint cand_i = (best_v_loc != 0xFFFFFFFFu && best_sc_loc == best_sc_all) ? best_v_loc : 0xFFFFFFFFu;
-        uint tot_min = msl_tg_reduce_min_uint(cand_i, s_idx, tid, tg_size);
+        float u_qmc = scar_core_noble8_qmc_u01_f32(ulong(s) + 1ULL, int(row), int(cl));
+        uint next_v = msl_tg_ghost_select_qmc_penalized_u32(
+            l_row, ctx_row, cl, pen_w, eff_temp_pen, v_lo, V, u_qmc, s_red, s_idx, tid, tg_size
+        );
         if (tid == 0u) {
-            uint next_v = (tot_min < V) ? tot_min : v_lo;
             d_cur_byte[row] = uint(msl_vocab_token_to_nonvac_byte(next_v));
         }
     }

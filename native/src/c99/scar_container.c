@@ -596,7 +596,14 @@ int scar_open_unique_tmp_fd(const char* dst_path, char* out_tmp_path, size_t tmp
     return -1;
 }
 
-int scar_write_buffer_atomic(const char* dst_path, const void* data, size_t byte_len) {
+static int scar_write_buffer_atomic_impl(
+    const char* dst_path,
+    const void* data,
+    size_t byte_len,
+    int exclusive,
+    uint64_t* out_dev,
+    uint64_t* out_ino
+) {
     if (dst_path == NULL || dst_path[0] == '\0') return -1;
     if (data == NULL && byte_len > 0u) return -1;
     size_t dlen = strlen(dst_path);
@@ -611,10 +618,15 @@ int scar_write_buffer_atomic(const char* dst_path, const void* data, size_t byte
         return -1;
     }
     int rc = 0;
+    struct stat st_tmp;
+    memset(&st_tmp, 0, sizeof(st_tmp));
     if (byte_len > 0u && scar_write_all_fd(fd, data, byte_len) != 0) {
         rc = -1;
     }
     if (rc == 0 && fsync(fd) != 0) {
+        rc = -1;
+    }
+    if (rc == 0 && exclusive != 0 && fstat(fd, &st_tmp) != 0) {
         rc = -1;
     }
     if (close(fd) != 0) {
@@ -625,6 +637,18 @@ int scar_write_buffer_atomic(const char* dst_path, const void* data, size_t byte
         free(tmp_path);
         return -1;
     }
+    if (exclusive != 0) {
+        int link_rc = link(tmp_path, dst_path);
+        int saved_errno = errno;
+        unlink(tmp_path);
+        free(tmp_path);
+        if (link_rc != 0) {
+            return (saved_errno == EEXIST) ? -2 : -1;
+        }
+        if (out_dev != NULL) *out_dev = (uint64_t)st_tmp.st_dev;
+        if (out_ino != NULL) *out_ino = (uint64_t)st_tmp.st_ino;
+        return 0;
+    }
     if (rename(tmp_path, dst_path) != 0) {
         unlink(tmp_path);
         free(tmp_path);
@@ -632,6 +656,20 @@ int scar_write_buffer_atomic(const char* dst_path, const void* data, size_t byte
     }
     free(tmp_path);
     return 0;
+}
+
+int scar_write_buffer_atomic(const char* dst_path, const void* data, size_t byte_len) {
+    return scar_write_buffer_atomic_impl(dst_path, data, byte_len, 0, NULL, NULL);
+}
+
+int scar_write_buffer_atomic_excl(
+    const char* dst_path,
+    const void* data,
+    size_t byte_len,
+    uint64_t* out_dev,
+    uint64_t* out_ino
+) {
+    return scar_write_buffer_atomic_impl(dst_path, data, byte_len, 1, out_dev, out_ino);
 }
 
 int scar_copy_file_atomic(const char* src_path, const char* dst_path) {
@@ -2767,9 +2805,9 @@ void scar_default_config(ScarEngineConfig* cfg, uint32_t d_model) {
     cfg->mos_top_k = 2u;
     cfg->mos_rank = 4u;
     cfg->wy_chunk_size = 64u;
-    cfg->ring_len = 16u;
-    cfg->biorth_slots = 16u;
-    cfg->biorth_buckets = 4u;
+    cfg->ring_len = SCAR_SFIELD_DEFAULT_RING_LEN;
+    cfg->biorth_slots = SCAR_SFIELD_DEFAULT_BIORTH_SLOTS;
+    cfg->biorth_buckets = SCAR_SFIELD_DEFAULT_BIORTH_BUCKETS;
     cfg->f2_max_patch_bytes = 8u;
     cfg->f2_coalesce_theta = 0.25f;
     cfg->s1_g0_theta = 0.35f;
@@ -3068,6 +3106,7 @@ typedef struct {
     int      want_vp, want_gu, want_bs, want_p3d, want_tri, want_p3v, want_mix;
     uint32_t golden_caps;
     uint32_t head_bus_caps;
+    uint32_t out_bus_biorth_bkts;
     float    s1_g0_theta;
     float    s2_surprise_theta;
     float    vacuum_kappa;
@@ -3101,7 +3140,7 @@ static void scar_v9_reserve_model_descriptors(ScarDescBuilderV9* bld, const Scar
     scar_v9_reserve_desc(bld, SCAR_TKIND_POLE_F32, SCAR_LID_REFLEX_POLES,      V,  df, 0, 1.0f, 0.0f, (uint64_t)V * df * 4ULL, "reflex_poles");
     scar_v9_reserve_desc(bld, SCAR_TKIND_POLE_F32, SCAR_LID_OUT_FORM_ANCHORS,  V,  df, 0, 1.0f, 0.0f, (uint64_t)V * df * 4ULL, "out_form_anchors");
     scar_v9_reserve_desc(bld, SCAR_TKIND_POLE_F32, SCAR_LID_OUT_WORLD_ANCHORS, V,  dw, 0, 1.0f, 0.0f, (uint64_t)V * dw * 4ULL, "out_world_anchors");
-    scar_v9_reserve_desc(bld, SCAR_TKIND_POLE_F32, SCAR_LID_OUT_BUS_ANCHORS,   V,  db, 0, 1.0f, 0.0f, (uint64_t)V * db * 4ULL, "out_bus_anchors");
+    scar_v9_reserve_desc(bld, SCAR_TKIND_POLE_F32, SCAR_LID_OUT_BUS_ANCHORS,   V,  db, sp->out_bus_biorth_bkts, 1.0f, 0.0f, (uint64_t)V * db * 4ULL, "out_bus_anchors");
     if (sp->want_vp) {
         scar_v9_reserve_desc(bld, SCAR_TKIND_POLE_F32, SCAR_LID_VALUE_POLE,    1,  dw, 0, sp->s1_g0_theta, sp->s2_surprise_theta, (uint64_t)dw * 4ULL, "value_pole");
     }
@@ -3250,6 +3289,10 @@ int scar_build_crystal_model_v9_to_alloc(
     if (topk > SCAR_MOS_MAX_TOPK) topk = SCAR_MOS_MAX_TOPK;
     if (E > 0u && topk > E) topk = E;
 
+    uint32_t eff_bb = 1u;
+    if (scar_validate_sfield_bus_caps(cfg.ring_len, cfg.biorth_slots, cfg.biorth_buckets, &eff_bb) != 0) {
+        return -1;
+    }
     uint32_t d_max_fw = (df > dw) ? df : dw;
     if (V > 65535u || df == 0u || dw == 0u || db == 0u || dk == 0u || G == 0u || (db % G) != 0u ||
         df > SCAR_MAX_DIM_ALIGN64 || dw > SCAR_MAX_DIM_ALIGN64 || db > SCAR_MAX_DIM_ALIGN64 || dk > SCAR_MAX_DIM_ALIGN64 ||
@@ -3288,6 +3331,7 @@ int scar_build_crystal_model_v9_to_alloc(
     sp.want_p3d = has_3d; sp.want_tri = !is_lean; sp.want_p3v = has_3d; sp.want_mix = !is_lean;
     sp.golden_caps = packed_golden_caps;
     sp.head_bus_caps = packed_bus_caps;
+    sp.out_bus_biorth_bkts = scar_pack_sfield_biorth_buckets(eff_bb);
     sp.s1_g0_theta = cfg.s1_g0_theta;
     sp.s2_surprise_theta = cfg.s2_surprise_theta;
     sp.vacuum_kappa = cfg.vacuum_kappa;
@@ -4028,10 +4072,21 @@ int scar_sfield_v9_verify_layout_bytes_ex(const uint8_t* base, size_t byte_len, 
             }
         }
     }
-    /* ADV-03: Enforce primary E8 rank >= 1 and canonical 2-bit ternary codes/zero tail bits across all loaders & tools. */
+    /* ADV-03: Enforce primary E8 rank >= 1, canonical 2-bit ternary codes/zero tail bits, and valid OUT_BUS_ANCHORS.rank. */
+    int has_hs_desc = 0;
+    uint32_t hs_desc_rank = 0u;
+    int has_ob_desc = 0;
+    uint32_t ob_desc_rank = 0u;
     for (uint32_t i = 0u; i < snd; ++i) {
         ScarTensorDescV9 td;
         memcpy(&td, base + (size_t)shdr.desc_offset + (size_t)i * sizeof(ScarTensorDescV9), sizeof(td));
+        if (td.layer_id == SCAR_LID_HEAD_SCALARS) {
+            has_hs_desc = 1;
+            hs_desc_rank = td.rank;
+        } else if (td.layer_id == SCAR_LID_OUT_BUS_ANCHORS) {
+            has_ob_desc = 1;
+            ob_desc_rank = td.rank;
+        }
         if (td.kind == SCAR_TKIND_E8_CODES) {
             if (scar_sfield_v9_is_primary_e8_lid(td.layer_id) && td.rank == 0u) {
                 return -9;
@@ -4042,6 +4097,12 @@ int scar_sfield_v9_verify_layout_bytes_ex(const uint8_t* base, size_t byte_len, 
                 scar_ternary_matrix_validate_2bit(base + (size_t)td.byte_offset, td.rows, td.cols) != 0) {
                 return -9;
             }
+        }
+    }
+    if (has_ob_desc) {
+        if (scar_unpack_sfield_scache_caps(
+                shdr.flags, has_hs_desc, hs_desc_rank, 1, ob_desc_rank, NULL, NULL, NULL) != 0) {
+            return -9;
         }
     }
     return 0;
@@ -4362,6 +4423,20 @@ static int scar_expand_or_promote_v9_internal(
             );
         }
     }
+    uint32_t src_bb = 1u;
+    {
+        const ScarTensorDescV9* s_hs_meta = SRC_DESC(SCAR_LID_HEAD_SCALARS);
+        const ScarTensorDescV9* s_ob_meta = SRC_DESC(SCAR_LID_OUT_BUS_ANCHORS);
+        if (s_ob_meta == NULL ||
+            scar_unpack_sfield_scache_caps(
+                shdr.flags,
+                s_hs_meta != NULL, s_hs_meta != NULL ? s_hs_meta->rank : 0u,
+                1, s_ob_meta->rank,
+                NULL, NULL, &src_bb) != 0) {
+            scar_mmap_close(&mv);
+            return -1;
+        }
+    }
     uint32_t dst_golden_caps = scar_pack_golden_exec_caps(src_f2_pb, src_wy_csz);
 
     size_t max_descs = (size_t)scar_sfield_v9_max_descriptors(M1);
@@ -4415,6 +4490,9 @@ static int scar_expand_or_promote_v9_internal(
     scar_copy_f32_rows_padded((const float*)(const void*)(s_base + SRC_DESC(SCAR_LID_OUT_FORM_ANCHORS)->byte_offset),  V, df0, (float*)(void*)(d_base + DST_DESC(SCAR_LID_OUT_FORM_ANCHORS)->byte_offset),  df1);
     scar_copy_f32_rows_padded((const float*)(const void*)(s_base + SRC_DESC(SCAR_LID_OUT_WORLD_ANCHORS)->byte_offset), V, dw0, (float*)(void*)(d_base + DST_DESC(SCAR_LID_OUT_WORLD_ANCHORS)->byte_offset), cfg_work.d_world);
     scar_copy_f32_rows_padded((const float*)(const void*)(s_base + SRC_DESC(SCAR_LID_OUT_BUS_ANCHORS)->byte_offset),   V, db0, (float*)(void*)(d_base + DST_DESC(SCAR_LID_OUT_BUS_ANCHORS)->byte_offset),   db1);
+    DST_DESC(SCAR_LID_OUT_BUS_ANCHORS)->rank = (promote_to_titan && src_is_lean)
+        ? scar_pack_sfield_biorth_buckets(SCAR_SFIELD_DEFAULT_BIORTH_BUCKETS)
+        : scar_pack_sfield_biorth_buckets(src_bb);
     if (want_vp) {
         if (has_vp) {
             scar_copy_f32_rows_padded((const float*)(const void*)(s_base + SRC_DESC(SCAR_LID_VALUE_POLE)->byte_offset), 1, dw0, (float*)(void*)(d_base + DST_DESC(SCAR_LID_VALUE_POLE)->byte_offset), cfg_work.d_world);
@@ -4444,7 +4522,7 @@ static int scar_expand_or_promote_v9_internal(
     }
     memcpy(d_base + DST_DESC(SCAR_LID_HEAD_SCALARS)->byte_offset, s_base + SRC_DESC(SCAR_LID_HEAD_SCALARS)->byte_offset, (size_t)SCAR_HS_COUNT * sizeof(float));
     DST_DESC(SCAR_LID_HEAD_SCALARS)->rank       = (promote_to_titan && src_is_lean)
-        ? scar_pack_sfield_bus_caps(16u, 16u)
+        ? scar_pack_sfield_bus_caps(SCAR_SFIELD_DEFAULT_RING_LEN, SCAR_SFIELD_DEFAULT_BIORTH_SLOTS)
         : SRC_DESC(SCAR_LID_HEAD_SCALARS)->rank;
     DST_DESC(SCAR_LID_HEAD_SCALARS)->tau_base   = SRC_DESC(SCAR_LID_HEAD_SCALARS)->tau_base;
     DST_DESC(SCAR_LID_HEAD_SCALARS)->gamma_scar = SRC_DESC(SCAR_LID_HEAD_SCALARS)->gamma_scar;

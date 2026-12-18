@@ -672,13 +672,16 @@ int uscar_v2_build_bucket_centroids_e8(
     return 0;
 }
 
-int uscar_v2_create_file(
+static int uscar_v2_create_file_impl(
     const char* path,
     uint32_t d_world,
     uint32_t d_bus,
     uint32_t num_buckets,
     uint32_t max_leaf_cap,
-    uint16_t max_rank
+    uint16_t max_rank,
+    int exclusive,
+    uint64_t* out_dev,
+    uint64_t* out_ino
 ) {
     if (path == NULL || d_world < 8u || (d_world & 7u) != 0u || d_world > 65535u ||
         d_bus == 0u || d_bus > 65535u || num_buckets == 0u ||
@@ -774,9 +777,35 @@ int uscar_v2_create_file(
     hdr.meta_offset = meta_off;
     scar_seal_header64_crc32(img, total_bytes, &hdr, &hdr.payload_crc32, &hdr.hdr_crc32);
 
-    int rc = scar_write_buffer_atomic(path, img, total_bytes);
+    int rc = exclusive
+        ? scar_write_buffer_atomic_excl(path, img, total_bytes, out_dev, out_ino)
+        : scar_write_buffer_atomic(path, img, total_bytes);
     free(img);
     return rc;
+}
+
+int uscar_v2_create_file(
+    const char* path,
+    uint32_t d_world,
+    uint32_t d_bus,
+    uint32_t num_buckets,
+    uint32_t max_leaf_cap,
+    uint16_t max_rank
+) {
+    return uscar_v2_create_file_impl(path, d_world, d_bus, num_buckets, max_leaf_cap, max_rank, 0, NULL, NULL);
+}
+
+int uscar_v2_create_file_excl(
+    const char* path,
+    uint32_t d_world,
+    uint32_t d_bus,
+    uint32_t num_buckets,
+    uint32_t max_leaf_cap,
+    uint16_t max_rank,
+    uint64_t* out_dev,
+    uint64_t* out_ino
+) {
+    return uscar_v2_create_file_impl(path, d_world, d_bus, num_buckets, max_leaf_cap, max_rank, 1, out_dev, out_ino);
 }
 
 typedef struct {

@@ -97,7 +97,8 @@ static void print_usage(const char* prog) {
     printf("           [--lr-e8 0.08] [--lr-pole 0.08] [--cosine-lr] [--lr-min-scale 0.10] [--warmup-steps 0]\n");
     printf("           [--uscar <path>] [--stel <path>] --out <out.sfield.scar>\n");
     printf("  %s infer --model <path.sfield.scar> [--uscar <path>] [--backend auto|cuda|metal|cpu]\n", prog);
-    printf("           [--prompt <utf8>] [--gen-bytes 64] [--3d] [--3d-points 192] [--3d-steps 8] [--3d-out <out.ply>]\n");
+    printf("           [--prompt <utf8>] [--gen-bytes 64] [--ghost-branches 4] [--ghost-horizon 6] [--anti-loop 0.35]\n");
+    printf("           [--3d] [--3d-points 192] [--3d-steps 8] [--3d-out <out.ply>]\n");
     printf("  %s eval  --model <path.sfield.scar> --val-shard <val.scarshard> [--ref-shard <train.scarshard>]\n", prog);
     printf("           [--uscar <path>] [--backend auto|cuda|metal|cpu] [--batch 4] [--seq-len 512] [--windows 4]\n");
     printf("           [--seed 70001] [--ghost-branches 4] [--ghost-horizon 8] [--anti-loop 0.35]\n");
@@ -809,28 +810,29 @@ static int cmd_train(int argc, char** argv) {
 }
 
 /* ============================================================================
- * 2. Subcommand: `scar_lean infer`
+ * 2. Subcommand: `scar_lean infer` (100% Post-Transformer: VirtualGhostJumpDelta
+ *    + Tsallis-1.5 + Noble-8 QMC 128-bit + Genuine 0x00 Epistemic Vacuum Abstention)
  * ============================================================================ */
 
-static uint8_t select_next_utf8_byte(
-    uint8_t raw_act,
-    const float* probs,
-    uint32_t vocab_size,
-    uint32_t* io_vac_count
-) {
-    if (raw_act != 0u) {
-        return raw_act;
+static size_t lean_utf8_valid_seq_len(const uint8_t* buf, size_t len) {
+    if (buf == NULL || len == 0u) return 0u;
+    uint8_t b0 = buf[0];
+    if (b0 >= 0xC2u && b0 <= 0xDFu) {
+        return (len >= 2u && (buf[1] & 0xC0u) == 0x80u) ? 2u : 0u;
     }
-    *io_vac_count += 1u;
-    uint32_t best_v = 0x20u;
-    float best_p = -1.0f;
-    for (uint32_t v = 1u; v < vocab_size; ++v) {
-        if (probs[v] > best_p) {
-            best_p = probs[v];
-            best_v = v;
-        }
+    if (b0 >= 0xE0u && b0 <= 0xEFu) {
+        if (len < 3u || (buf[1] & 0xC0u) != 0x80u || (buf[2] & 0xC0u) != 0x80u) return 0u;
+        if (b0 == 0xE0u && buf[1] < 0xA0u) return 0u;
+        if (b0 == 0xEDu && buf[1] >= 0xA0u) return 0u;
+        return 3u;
     }
-    return (best_p > 0.0f) ? scar_vocab_token_to_nonvac_byte(best_v) : (uint8_t)' ';
+    if (b0 >= 0xF0u && b0 <= 0xF4u) {
+        if (len < 4u || (buf[1] & 0xC0u) != 0x80u || (buf[2] & 0xC0u) != 0x80u || (buf[3] & 0xC0u) != 0x80u) return 0u;
+        if (b0 == 0xF0u && buf[1] < 0x90u) return 0u;
+        if (b0 == 0xF4u && buf[1] >= 0x90u) return 0u;
+        return 4u;
+    }
+    return 0u;
 }
 
 static int render_and_save_optional_3d(
@@ -906,8 +908,12 @@ static int render_and_save_optional_3d(
 typedef struct {
     void* eng;
     ScarBusStateO1* st;
+    int is_gpu;
     int (*fwd_seq)(void* eng, ScarBusStateO1* st, const uint8_t* seq, uint32_t B, uint32_t T,
                    float* logits, float* probs, uint8_t* acts, uint32_t* out_np);
+    int (*ghost_jump)(void* eng, const ScarBusStateO1* st, VirtualGhostJumpDelta* gj,
+                      const uint8_t* prefix_bytes, uint32_t prefix_len, float anti_loop_penalty,
+                      uint8_t* out_best_branch_bytes, float* out_branch_scores);
     int (*point3d)(void* eng, const float* zw, uint32_t n_pts, uint32_t steps, float* out_xyz);
 } ScarLeanInferBackend;
 
@@ -915,6 +921,14 @@ typedef struct {
 static int lean_wrap_cuda_fwd(void* eng, ScarBusStateO1* st, const uint8_t* seq, uint32_t B, uint32_t T,
                               float* logits, float* probs, uint8_t* acts, uint32_t* out_np) {
     return scar_titan_cuda_forward_sequence((ScarTitanCudaEngine*)eng, st, seq, B, T, logits, probs, acts, out_np);
+}
+static int lean_wrap_cuda_ghost(void* eng, const ScarBusStateO1* st, VirtualGhostJumpDelta* gj,
+                                const uint8_t* prefix_bytes, uint32_t prefix_len, float anti_loop_penalty,
+                                uint8_t* out_best_branch_bytes, float* out_branch_scores) {
+    return scar_titan_cuda_speculative_ghost_jump(
+        (ScarTitanCudaEngine*)eng, st, gj, prefix_bytes, prefix_len, anti_loop_penalty,
+        out_best_branch_bytes, out_branch_scores
+    );
 }
 static int lean_wrap_cuda_3d(void* eng, const float* zw, uint32_t n_pts, uint32_t steps, float* out_xyz) {
     return scar_titan_cuda_point_flow_3d_infer((ScarTitanCudaEngine*)eng, zw, n_pts, steps, out_xyz);
@@ -926,6 +940,14 @@ static int lean_wrap_metal_fwd(void* eng, ScarBusStateO1* st, const uint8_t* seq
                                float* logits, float* probs, uint8_t* acts, uint32_t* out_np) {
     return scar_metal_forward_sequence((ScarMetalEngine*)eng, st, seq, B, T, logits, probs, acts, out_np);
 }
+static int lean_wrap_metal_ghost(void* eng, const ScarBusStateO1* st, VirtualGhostJumpDelta* gj,
+                                 const uint8_t* prefix_bytes, uint32_t prefix_len, float anti_loop_penalty,
+                                 uint8_t* out_best_branch_bytes, float* out_branch_scores) {
+    return scar_metal_speculative_ghost_jump(
+        (ScarMetalEngine*)eng, st, gj, prefix_bytes, prefix_len, anti_loop_penalty,
+        out_best_branch_bytes, out_branch_scores
+    );
+}
 static int lean_wrap_metal_3d(void* eng, const float* zw, uint32_t n_pts, uint32_t steps, float* out_xyz) {
     return scar_metal_point_flow_3d_infer((ScarMetalEngine*)eng, zw, n_pts, steps, out_xyz);
 }
@@ -934,6 +956,14 @@ static int lean_wrap_metal_3d(void* eng, const float* zw, uint32_t n_pts, uint32
 static int lean_wrap_cpu_fwd(void* eng, ScarBusStateO1* st, const uint8_t* seq, uint32_t B, uint32_t T,
                              float* logits, float* probs, uint8_t* acts, uint32_t* out_np) {
     return scar_cpu_forward_sequence((ScarCpuEngine*)eng, st, seq, B, T, logits, probs, acts, out_np);
+}
+static int lean_wrap_cpu_ghost(void* eng, const ScarBusStateO1* st, VirtualGhostJumpDelta* gj,
+                               const uint8_t* prefix_bytes, uint32_t prefix_len, float anti_loop_penalty,
+                               uint8_t* out_best_branch_bytes, float* out_branch_scores) {
+    return scar_cpu_speculative_ghost_jump(
+        (const ScarCpuEngine*)eng, st, gj, prefix_bytes, prefix_len, anti_loop_penalty,
+        out_best_branch_bytes, out_branch_scores
+    );
 }
 static int lean_wrap_cpu_3d(void* eng, const float* zw, uint32_t n_pts, uint32_t steps, float* out_xyz) {
     return scar_cpu_point_flow_3d_infer((ScarCpuEngine*)eng, zw, n_pts, steps, out_xyz);
@@ -944,13 +974,17 @@ static int lean_run_autoregressive_infer(
     const uint8_t* prompt,
     uint32_t plen,
     uint32_t gen_bytes,
-    uint32_t model_vocab,
+    uint32_t model_dw,
+    uint32_t ghost_branches,
+    uint32_t ghost_horizon,
+    float anti_loop_penalty,
     float* p_logits,
     float* p_probs,
     uint8_t* p_acts,
     float* l1,
     float* pr1,
     uint8_t* gen_out,
+    uint32_t* gen_emitted_out,
     int want_3d,
     const float* zw_3d,
     uint32_t pts_3d,
@@ -962,23 +996,64 @@ static int lean_run_autoregressive_infer(
     double* dt_3d_ms_out
 ) {
     *scache_b0_out = bk->st->total_allocated_bytes;
+    *gen_emitted_out = 0u;
     uint32_t np = 0u;
     int rc = bk->fwd_seq(bk->eng, bk->st, prompt, 1u, plen, p_logits, p_probs, p_acts, &np);
-    uint8_t cur = 0u;
-    if (rc == 0) {
-        cur = select_next_utf8_byte(
-            p_acts[plen - 1u], p_probs + (size_t)(plen - 1u) * (size_t)model_vocab, model_vocab, vac_cnt_io
-        );
-    }
-    for (uint32_t g = 0u; g < gen_bytes && rc == 0; ++g) {
-        gen_out[g] = cur;
-        if (g + 1u < gen_bytes) {
-            uint8_t a1 = 0u;
-            rc = bk->fwd_seq(bk->eng, bk->st, &cur, 1u, 1u, l1, pr1, &a1, &np);
-            if (rc == 0) {
-                cur = select_next_utf8_byte(a1, pr1, model_vocab, vac_cnt_io);
+
+    VirtualGhostJumpDelta gj;
+    memset(&gj, 0, sizeof(gj));
+    int owns_gj_arena = 0;
+    uint8_t best_branch[16];
+    float   br_scores[16];
+    memset(best_branch, 0, sizeof(best_branch));
+    memset(br_scores,   0, sizeof(br_scores));
+
+    if (rc == 0 && gen_bytes > 0u) {
+        if (bk->is_gpu) {
+            gj.delta_arena    = NULL;
+            gj.byte_footprint = 0u;
+            gj.max_branches   = ghost_branches;
+            gj.horizon_steps  = ghost_horizon;
+            gj.d_world        = model_dw;
+        } else {
+            if (scar_ghost_jump_init(&gj, ghost_branches, ghost_horizon, model_dw) != 0) {
+                rc = -1;
+            } else {
+                owns_gj_arena = 1;
             }
         }
+    }
+
+    uint8_t last_act = (rc == 0 && plen > 0u) ? p_acts[plen - 1u] : 0u;
+    for (uint32_t g = 0u; g < gen_bytes && rc == 0; ++g) {
+        if (last_act == 0u) {
+            /* Genuine epistemic 0x00 vacuum abstention: never mask with greedy argmax or space */
+            *vac_cnt_io += 1u;
+            gen_out[g] = 0u;
+            *gen_emitted_out = g + 1u;
+            break;
+        }
+        /* Pass (NULL, 0u): bk->st->recent_bytes[0] ALREADY holds prompt + all emitted bytes via bk->fwd_seq! */
+        rc = bk->ghost_jump(
+            bk->eng, bk->st, &gj, NULL, 0u, anti_loop_penalty, best_branch, br_scores
+        );
+        if (rc != 0) break;
+        uint8_t cur = best_branch[0];
+        if (cur == 0u) {
+            *vac_cnt_io += 1u;
+            gen_out[g] = 0u;
+            *gen_emitted_out = g + 1u;
+            break;
+        }
+        gen_out[g] = cur;
+        *gen_emitted_out = g + 1u;
+        if (g + 1u < gen_bytes) {
+            rc = bk->fwd_seq(bk->eng, bk->st, &cur, 1u, 1u, l1, pr1, &last_act, &np);
+        }
+    }
+
+    if (owns_gj_arena) {
+        scar_ghost_jump_free(&gj);
     }
     *scache_b1_out = bk->st->total_allocated_bytes;
     if (rc == 0 && want_3d) {
@@ -995,10 +1070,13 @@ static int cmd_infer(int argc, char** argv) {
     const char* backend    = "auto";
     const char* prompt     = "Scar Lean ";
     const char* ply_out    = NULL;
-    uint32_t gen_bytes     = 64u;
-    int      want_3d       = 0;
-    uint32_t pts_3d        = 192u;
-    uint32_t steps_3d      = 8u;
+    uint32_t gen_bytes      = 64u;
+    uint32_t ghost_branches = 4u;
+    uint32_t ghost_horizon  = 6u;
+    float    anti_loop_pen  = 0.35f;
+    int      want_3d        = 0;
+    uint32_t pts_3d         = 192u;
+    uint32_t steps_3d       = 8u;
 
     for (int i = 2; i < argc; ++i) {
         if (scar_cli_is_help_arg(argv[i])) { print_usage(argv[0]); return 0; }
@@ -1007,6 +1085,9 @@ static int cmd_infer(int argc, char** argv) {
         else if (strcmp(argv[i], "--backend") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } backend = argv[++i]; }
         else if (strcmp(argv[i], "--prompt") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } prompt = argv[++i]; }
         else if (strcmp(argv[i], "--gen-bytes") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--gen-bytes", argv[++i], 0u, 16777216u, &gen_bytes) != 0) return 1; }
+        else if (strcmp(argv[i], "--ghost-branches") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--ghost-branches", argv[++i], 1u, 16u, &ghost_branches) != 0) return 1; }
+        else if (strcmp(argv[i], "--ghost-horizon") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--ghost-horizon", argv[++i], 1u, 16u, &ghost_horizon) != 0) return 1; }
+        else if (strcmp(argv[i], "--anti-loop") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (scar_cli_parse_f32_bounded("Error:", "--anti-loop", argv[++i], 0.0f, 4.0f, &anti_loop_pen) != 0) return 1; }
         else if (strcmp(argv[i], "--3d") == 0) want_3d = 1;
         else if (strcmp(argv[i], "--3d-points") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--3d-points", argv[++i], 1u, 16777216u, &pts_3d) != 0) return 1; want_3d = 1; }
         else if (strcmp(argv[i], "--3d-steps") == 0) { if (i + 1 >= argc) { fprintf(stderr, "Error: missing value for '%s'\n", argv[i]); return 1; } if (parse_u32_bounded("--3d-steps", argv[++i], 1u, 4096u, &steps_3d) != 0) return 1; want_3d = 1; }
@@ -1099,7 +1180,7 @@ static int cmd_infer(int argc, char** argv) {
             scar_titan_cuda_bus_state_init(c_eng, 1u, &c_st) == 0) {
             active_backend = "cuda";
             loaded_mode = 2;
-            bk.eng = c_eng; bk.st = &c_st; bk.fwd_seq = lean_wrap_cuda_fwd; bk.point3d = lean_wrap_cuda_3d;
+            bk.eng = c_eng; bk.st = &c_st; bk.is_gpu = 1; bk.fwd_seq = lean_wrap_cuda_fwd; bk.ghost_jump = lean_wrap_cuda_ghost; bk.point3d = lean_wrap_cuda_3d;
         } else if (strcmp(backend, "auto") == 0) {
             if (c_eng) { scar_titan_cuda_free(c_eng); c_eng = NULL; }
             use_mode = 0;
@@ -1118,7 +1199,7 @@ static int cmd_infer(int argc, char** argv) {
             scar_metal_bus_state_init(m_eng, 1u, &m_st) == 0) {
             active_backend = "metal";
             loaded_mode = 1;
-            bk.eng = m_eng; bk.st = &m_st; bk.fwd_seq = lean_wrap_metal_fwd; bk.point3d = lean_wrap_metal_3d;
+            bk.eng = m_eng; bk.st = &m_st; bk.is_gpu = 1; bk.fwd_seq = lean_wrap_metal_fwd; bk.ghost_jump = lean_wrap_metal_ghost; bk.point3d = lean_wrap_metal_3d;
         } else if (strcmp(backend, "auto") == 0) {
             if (m_eng) { scar_metal_engine_free(m_eng); m_eng = NULL; }
             use_mode = 0;
@@ -1140,7 +1221,7 @@ static int cmd_infer(int argc, char** argv) {
         }
         active_backend = "cpu";
         loaded_mode = 0;
-        bk.eng = cpu_eng; bk.st = &cpu_st; bk.fwd_seq = lean_wrap_cpu_fwd; bk.point3d = lean_wrap_cpu_3d;
+        bk.eng = cpu_eng; bk.st = &cpu_st; bk.is_gpu = 0; bk.fwd_seq = lean_wrap_cpu_fwd; bk.ghost_jump = lean_wrap_cpu_ghost; bk.point3d = lean_wrap_cpu_3d;
     }
 
     uint32_t model_dw    = eng_cfg.d_world;
@@ -1203,13 +1284,15 @@ static int cmd_infer(int argc, char** argv) {
     }
 
     uint32_t vac_cnt = 0u;
+    uint32_t gen_emitted = 0u;
     size_t scache_b0 = 0u, scache_b1 = 0u;
     double t0 = scar_monotonic_ms();
     double dt_3d_ms = 0.0;
     if (rc == 0) {
         rc = lean_run_autoregressive_infer(
-            &bk, (const uint8_t*)prompt, plen, gen_bytes, model_vocab,
-            p_logits, p_probs, p_acts, l1, pr1, gen_out,
+            &bk, (const uint8_t*)prompt, plen, gen_bytes, model_dw,
+            ghost_branches, ghost_horizon, anti_loop_pen,
+            p_logits, p_probs, p_acts, l1, pr1, gen_out, &gen_emitted,
             want_3d, zw_3d, pts_3d, steps_3d, xyz_3d,
             &vac_cnt, &scache_b0, &scache_b1, &dt_3d_ms
         );
@@ -1217,12 +1300,28 @@ static int cmd_infer(int argc, char** argv) {
 
     double dt_ms = scar_monotonic_ms() - t0 - dt_3d_ms;
     if (rc == 0) {
-        printf("[scar_lean infer | backend=%s] prompt_len=%u | gen_bytes=%u | vac_0x00=%u | %.2f ms | SCache=%zu B (delta=%zu B)\n",
-               active_backend, plen, gen_bytes, vac_cnt, dt_ms, scache_b1, scache_b1 - scache_b0);
+        printf("[scar_lean infer | backend=%s | GhostJump K=%u H=%u pen=%.2f] prompt_len=%u | gen_bytes=%u/%u | vac_0x00=%u | %.2f ms | SCache=%zu B (delta=%zu B)\n",
+               active_backend, ghost_branches, ghost_horizon, anti_loop_pen,
+               plen, gen_emitted, gen_bytes, vac_cnt, dt_ms, scache_b1, scache_b1 - scache_b0);
         printf("Output: %s", prompt);
-        for (uint32_t g = 0u; g < gen_bytes; ++g) {
+        for (uint32_t g = 0u; g < gen_emitted; ) {
             uint8_t ch = gen_out[g];
-            putchar((ch >= 0x20u && ch <= 0x7Eu) ? (int)ch : '.');
+            if (ch == 0u) {
+                fputs("[0x00]", stdout);
+                ++g;
+            } else if ((ch >= 0x20u && ch <= 0x7Eu) || ch == '\n' || ch == '\t') {
+                putchar((int)ch);
+                ++g;
+            } else {
+                size_t ulen = lean_utf8_valid_seq_len(gen_out + g, (size_t)(gen_emitted - g));
+                if (ulen > 0u) {
+                    fwrite(gen_out + g, 1u, ulen, stdout);
+                    g += (uint32_t)ulen;
+                } else {
+                    putchar('.');
+                    ++g;
+                }
+            }
         }
         putchar('\n');
         if (want_3d && render_and_save_optional_3d(xyz_3d, pts_3d, steps_3d, dt_3d_ms, active_backend, ply_out) != 0) {
@@ -1839,6 +1938,8 @@ static int cmd_eval(int argc, char** argv) {
 }
 
 int main(int argc, char** argv) {
+    setvbuf(stdout, NULL, _IOLBF, 0);
+    setvbuf(stderr, NULL, _IONBF, 0);
     if (argc < 2 || scar_cli_is_help_arg(argv[1])) {
         print_usage(argv[0]);
         return (argc < 2) ? 1 : 0;

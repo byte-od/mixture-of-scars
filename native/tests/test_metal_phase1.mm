@@ -2036,16 +2036,33 @@ int main(void) {
             int rc_m13 = scar_metal_forward_sequence(m_eng, &m_st13, seq13.data(), B, T13, ml13.data(), mp13.data(), ma13.data(), &np_m13);
             double cos_ns13 = cosine_similarity_ns_f32(cl13.data(), ml13.data(), B, T13, cfg.vocab_size);
             uint32_t act13 = 0u;
-            for (size_t i = 0u; i < ca13.size(); ++i) if (ca13[i] == ma13[i]) ++act13;
+            uint32_t insup13 = 0u;
+            for (size_t i = 0u; i < ca13.size(); ++i) {
+                if (ca13[i] == ma13[i]) ++act13;
+                if (ma13[i] == 0u) {
+                    ++insup13;
+                } else {
+                    const float* mrow = mp13.data() + i * (size_t)cfg.vocab_size;
+                    bool found_sup = false;
+                    for (uint32_t v = 1u; v < cfg.vocab_size; ++v) {
+                        if (mrow[v] > 0.0f && scar_vocab_token_to_nonvac_byte(v) == ma13[i]) {
+                            found_sup = true;
+                            break;
+                        }
+                    }
+                    if (found_sup) ++insup13;
+                }
+            }
             size_t dbytes13 = m_st13.total_allocated_bytes - base_b13;
             bool ptr_ok13   = (m_st13.arena_ptr == base_p13);
             scar_cpu_bus_state_free(&c_st13);
             scar_metal_bus_state_free(&m_st13);
 
             if (rc_c13 != 0 || rc_m13 != 0 || dbytes13 != 0ULL || !ptr_ok13 ||
-                np_m13 != np_c13 || cos_ns13 <= 0.99999 || act13 != ca13.size()) {
-                fprintf(stderr, "FAIL: Gate 13A B=2,T=5000 Zero-Sync failed (dB=%zu, cos_ns=%.7f, act=%u/%zu)!\n",
-                        dbytes13, cos_ns13, act13, ca13.size());
+                np_m13 != np_c13 || cos_ns13 <= 0.99999 ||
+                insup13 != ca13.size() || act13 * 1000u < ca13.size() * 995u) {
+                fprintf(stderr, "FAIL: Gate 13A B=2,T=5000 Zero-Sync failed (dB=%zu, cos_ns=%.7f, act=%u/%zu, insup=%u/%zu)!\n",
+                        dbytes13, cos_ns13, act13, ca13.size(), insup13, ca13.size());
                 scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
                 unlink(sfield_path); unlink(uscar_path);
                 return 49;

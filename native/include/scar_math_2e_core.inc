@@ -731,6 +731,32 @@ SCAR_M2E_FN float scar_core_ghost_ngram_repeat_score_f32(
     return 0.0f;
 }
 
+/* Single-source Ghost-Jump n-gram penalized logit score (C11, CUDA & Metal MSL) with full intermediate sanitization */
+SCAR_M2E_FN float scar_core_ghost_penalized_score_f32(
+    float raw_logit,
+#ifdef __METAL_VERSION__
+    device const uchar* ctx,
+#else
+    const SCAR_M2E_U8* ctx,
+#endif
+    SCAR_M2E_U32 clen,
+    float pen_w,
+    float eff_temp_pen,
+    SCAR_M2E_U32 v
+) {
+    float sc_v = scar_core_sanitize_f32(raw_logit);
+    if (pen_w > 0.0f && clen >= (SCAR_M2E_U32)2u) {
+        SCAR_M2E_U8 cand_b = scar_core_vocab_token_to_nonvac_byte(v);
+        float rep_sc = scar_core_ghost_ngram_repeat_score_f32(ctx, clen, cand_b);
+        if (rep_sc > 0.0f) {
+            sc_v = scar_core_sanitize_f32(
+                sc_v - scar_core_sanitize_f32(pen_w * scar_core_sanitize_f32(eff_temp_pen * rep_sc))
+            );
+        }
+    }
+    return sc_v;
+}
+
 SCAR_M2E_FN void scar_core_encode_tau4(float tau_val, SCAR_M2E_THR_PTR(float) out4) {
     const float pi  = SCAR_P3D_FREQ_PI;
     const float phi = SCAR_P3D_FREQ_PHI;
@@ -779,6 +805,90 @@ SCAR_M2E_FN float scar_core_rademacher_sign(SCAR_M2E_U64 seed, SCAR_M2E_U32 idx)
 
 SCAR_M2E_FN float scar_core_rademacher0_sign(SCAR_M2E_U32 col_idx) {
     return scar_core_rademacher_sign((SCAR_M2E_U64)0ULL, col_idx);
+}
+
+/* Portable exact upper 64 bits of 64x64 -> 128 unsigned product (zero __uint128_t, C11/C++20/CUDA/MSL) */
+SCAR_M2E_FN SCAR_M2E_U64 scar_core_mulhi_u64(SCAR_M2E_U64 a, SCAR_M2E_U64 b) {
+    SCAR_M2E_U64 a_lo = (SCAR_M2E_U64)((SCAR_M2E_U32)a);
+    SCAR_M2E_U64 a_hi = a >> 32;
+    SCAR_M2E_U64 b_lo = (SCAR_M2E_U64)((SCAR_M2E_U32)b);
+    SCAR_M2E_U64 b_hi = b >> 32;
+    SCAR_M2E_U64 p00  = a_lo * b_lo;
+    SCAR_M2E_U64 p01  = a_lo * b_hi;
+    SCAR_M2E_U64 p10  = a_hi * b_lo;
+    SCAR_M2E_U64 p11  = a_hi * b_hi;
+    SCAR_M2E_U64 mid  = (p00 >> 32) + (SCAR_M2E_U64)((SCAR_M2E_U32)p01) + (SCAR_M2E_U64)((SCAR_M2E_U32)p10);
+    return p11 + (p01 >> 32) + (p10 >> 32) + (mid >> 32);
+}
+
+/* Single-source 128-bit Split-Modular 8D Kronecker QMC fractional 64-bit word (24 distinct prime sqrt irrationals).
+ * Shared bit-exact across C11, C++20, NVIDIA CUDA, and Apple Metal MSL (zero FP64 hardware dependency, zero PRNG/Gaussian). */
+SCAR_M2E_FN SCAR_M2E_U64 scar_core_noble8_kronecker_frac64(SCAR_M2E_U64 step, int row, int col) {
+    const SCAR_M2E_U64 s_hi[8] = {
+        (SCAR_M2E_U64)0x6A09E667F3BCC908ULL, (SCAR_M2E_U64)0xBB67AE8584CAA73BULL,
+        (SCAR_M2E_U64)0x3C6EF372FE94F82BULL, (SCAR_M2E_U64)0xA54FF53A5F1D36F1ULL,
+        (SCAR_M2E_U64)0x510E527FADE682D1ULL, (SCAR_M2E_U64)0x9B05688C2B3E6C1FULL,
+        (SCAR_M2E_U64)0x1F83D9ABFB41BD6BULL, (SCAR_M2E_U64)0x5BE0CD19137E2179ULL
+    };
+    const SCAR_M2E_U64 s_lo[8] = {
+        (SCAR_M2E_U64)0xB2FB1366EA957D3FULL, (SCAR_M2E_U64)0x25742D7078B83B89ULL,
+        (SCAR_M2E_U64)0xE73980C0B9DB9069ULL, (SCAR_M2E_U64)0xCEA7E61FC37A20D5ULL,
+        (SCAR_M2E_U64)0xDE49E330E42B4CBBULL, (SCAR_M2E_U64)0xDBD99E6FF3C90BDDULL,
+        (SCAR_M2E_U64)0x23C4654C2A217583ULL, (SCAR_M2E_U64)0x867F5E3B72221265ULL
+    };
+    const SCAR_M2E_U64 r_hi[8] = {
+        (SCAR_M2E_U64)0xCBBB9D5DC1059ED8ULL, (SCAR_M2E_U64)0x629A292A367CD507ULL,
+        (SCAR_M2E_U64)0x9159015A3070DD17ULL, (SCAR_M2E_U64)0x152FECD8F70E5939ULL,
+        (SCAR_M2E_U64)0x67332667FFC00B31ULL, (SCAR_M2E_U64)0x8EB44A8768581511ULL,
+        (SCAR_M2E_U64)0xDB0C2E0D64F98FA7ULL, (SCAR_M2E_U64)0x47B5481DBEFA4FA4ULL
+    };
+    const SCAR_M2E_U64 r_lo[8] = {
+        (SCAR_M2E_U64)0xE7730EAFF25E24A3ULL, (SCAR_M2E_U64)0x98E67012D90CBB6DULL,
+        (SCAR_M2E_U64)0x787E4C89702262E9ULL, (SCAR_M2E_U64)0x9FCA38787E7DB8A7ULL,
+        (SCAR_M2E_U64)0x1A031DC4770D1AD7ULL, (SCAR_M2E_U64)0x68F4BE59840A4B05ULL,
+        (SCAR_M2E_U64)0x1FE946C25E1600C5ULL, (SCAR_M2E_U64)0x5435B943AFB1B4C7ULL
+    };
+    const SCAR_M2E_U64 o_hi[8] = {
+        (SCAR_M2E_U64)0xAE5F9156E7B6D99BULL, (SCAR_M2E_U64)0xCF6C85D39D1A1E15ULL,
+        (SCAR_M2E_U64)0x2F73477D6A4563CAULL, (SCAR_M2E_U64)0x6D1826CAFD82E1EDULL,
+        (SCAR_M2E_U64)0x8B43D4570A51B936ULL, (SCAR_M2E_U64)0xE360B596DC380C3FULL,
+        (SCAR_M2E_U64)0x1C456002CE13E9F8ULL, (SCAR_M2E_U64)0x6F19633143A0AF0EULL
+    };
+    const SCAR_M2E_U64 o_lo[8] = {
+        (SCAR_M2E_U64)0x4540857882D1764FULL, (SCAR_M2E_U64)0x132D6AC529C7DD75ULL,
+        (SCAR_M2E_U64)0x0B70B47609320469ULL, (SCAR_M2E_U64)0x96897AAA79ACF931ULL,
+        (SCAR_M2E_U64)0x8779E0C20B406E21ULL, (SCAR_M2E_U64)0x0EC19AFD93FC9A49ULL,
+        (SCAR_M2E_U64)0xD041F1A25CAAD87FULL, (SCAR_M2E_U64)0x8D893349ED194B83ULL
+    };
+    SCAR_M2E_U32 k   = ((SCAR_M2E_U32)col) & (SCAR_M2E_U32)7u;
+    SCAR_M2E_U64 n_s = step + (SCAR_M2E_U64)1ULL;
+    SCAR_M2E_U64 n_r = (row < 0) ? ~((SCAR_M2E_U64)(-(row + 1))) : (SCAR_M2E_U64)row;
+    int col_o        = (col >= 0) ? (col >> 3) : -(((-(col + 1)) >> 3) + 1);
+    SCAR_M2E_U64 n_o = (col_o < 0) ? ~((SCAR_M2E_U64)(-(col_o + 1))) : (SCAR_M2E_U64)col_o;
+    SCAR_M2E_U64 f_s = n_s * s_hi[k] + scar_core_mulhi_u64(n_s, s_lo[k]);
+    SCAR_M2E_U64 f_r = n_r * r_hi[k] + scar_core_mulhi_u64(n_r, r_lo[k]);
+    SCAR_M2E_U64 f_o = n_o * o_hi[k] + scar_core_mulhi_u64(n_o, o_lo[k]);
+    return f_s + f_r + f_o + (s_hi[k] >> 1);
+}
+
+/* Canonical open-unit QMC bounds [2^-24, 1 - 2^-24] & single-source sanitize+clamp (C11/C++20/CUDA/MSL) */
+#define SCAR_QMC_U01_MIN_F32                  5.96046448e-8f
+#define SCAR_QMC_U01_MAX_F32                  0.99999994f
+
+SCAR_M2E_FN float scar_core_clamp_qmc_u01_f32(float u_qmc) {
+    if (scar_core_isnan_f32(u_qmc)) return 0.5f;
+    float u = scar_core_sanitize_f32(u_qmc);
+    if (u <= SCAR_QMC_U01_MIN_F32) return SCAR_QMC_U01_MIN_F32;
+    if (u >= SCAR_QMC_U01_MAX_F32) return SCAR_QMC_U01_MAX_F32;
+    return u;
+}
+
+/* Deterministic 128-bit Noble-8 QMC quantile in (0, 1) (exact 23-bit uniform midpoints across C11/C++20/CUDA/Metal MSL) */
+SCAR_M2E_FN float scar_core_noble8_qmc_u01_f32(SCAR_M2E_U64 step, int row, int col) {
+    SCAR_M2E_U64 frac64 = scar_core_noble8_kronecker_frac64(step, row, col);
+    SCAR_M2E_U32 top23  = (SCAR_M2E_U32)(frac64 >> 41);
+    float u = ((float)top23 + 0.5f) * (1.0f / 8388608.0f);
+    return scar_core_clamp_qmc_u01_f32(u);
 }
 
 /* Safe 2x2 BlockCayley determinant inverse: returns 1.0f fallback on singular/non-finite det (never 1e12f!) */
