@@ -1507,13 +1507,14 @@ int main(int argc, char** argv) {
         }
         uint32_t T = (uint32_t)strlen(prompt);
         if (T == 0u) T = 1u;
-        if ((size_t)T > (SIZE_MAX / (size_t)vocab_size) / sizeof(float)) {
+        size_t vec_bytes = 0u;
+        if (scar_checked_mul3_sz((size_t)T, (size_t)vocab_size, sizeof(float), &vec_bytes) != 0) {
             scar_cpu_bus_state_free(&st);
             scar_cpu_engine_free(eng);
             return 1;
         }
-        float* logits = (float*)malloc((size_t)T * (size_t)vocab_size * sizeof(float));
-        float* probs  = (float*)malloc((size_t)T * (size_t)vocab_size * sizeof(float));
+        float* logits = (float*)malloc(vec_bytes);
+        float* probs  = (float*)malloc(vec_bytes);
         uint8_t* acts = (uint8_t*)malloc((size_t)T);
         if (!logits || !probs || !acts) {
             free(logits); free(probs); free(acts);
@@ -1585,14 +1586,14 @@ int main(int argc, char** argv) {
             scar_cpu_engine_free(eng);
             return 1;
         }
-#if SIZE_MAX <= UINT32_MAX * 16ULL
-        if ((size_t)n_pts > SIZE_MAX / (3u * sizeof(float))) {
+        size_t zw_bytes = 0u, xyz_bytes = 0u;
+        if (scar_checked_mul_sz((size_t)eng_cfg.d_world, sizeof(float), &zw_bytes) != 0 ||
+            scar_checked_mul3_sz((size_t)n_pts, 3u, sizeof(float), &xyz_bytes) != 0) {
             scar_cpu_engine_free(eng);
             return 1;
         }
-#endif
-        float* zw = (float*)malloc((size_t)eng_cfg.d_world * sizeof(float));
-        float* xyz = (float*)malloc((size_t)n_pts * 3u * sizeof(float));
+        float* zw = (float*)malloc(zw_bytes);
+        float* xyz = (float*)malloc(xyz_bytes);
         if (!zw || !xyz) {
             free(zw);
             free(xyz);
@@ -1602,7 +1603,7 @@ int main(int argc, char** argv) {
         scar_build_harmonic_unit_frame_f32(zw, 1, (int)eng_cfg.d_world, 777ULL);
         int rc = scar_cpu_point_flow_3d_infer(eng, zw, n_pts, n_steps, xyz);
         if (rc == 0) {
-            rc = write_bytes_to_file(out_xyz_path, (const uint8_t*)xyz, (size_t)n_pts * 3u * sizeof(float));
+            rc = write_bytes_to_file(out_xyz_path, (const uint8_t*)xyz, xyz_bytes);
             if (rc == 0) {
                 printf("PointScarFlow 3D OK | points=%u steps=%u -> '%s'\n", n_pts, n_steps, out_xyz_path);
             }

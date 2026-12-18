@@ -28,6 +28,8 @@
  *             exactness/tie-breaking/1e38f guard; Metal Zero-Copy full decode, batch quantize & tiled-32 proj)
  *   Gate T19: Round P4 3D SCARNDv1 + SZR6 v2 (14-Dtype LE/BE) Single-Source IEEE-754 & Metal Zero-Copy GPU
  *   Gate T20: Round P5 Full End-to-End GPU Scientific Encode (SC2DSCAR v2 + SCARNDv1 3D, Metal Zero-Copy & C99)
+ *   Gate T21: Zero-Dep Fail-Closed .npy v1/v2/v3 Loader (12 LE/BE dtypes, 1D-4D, Law-7 sNaN 0-ULP),
+ *             Unified Format Auto-Detection & scar_sci_eval_metrics_f32 Bitwise Audit
  */
 
 #include "scar_test_common.h"

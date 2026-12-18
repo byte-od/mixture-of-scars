@@ -63,18 +63,6 @@ static double calc_rmse_f32(const float* a, const float* b, size_t n) {
     return m.finite_rmse;
 }
 
-static double calc_snr_db_f32(const float* truth, const float* est, size_t n) {
-    double num = 0.0, den = 0.0;
-    for (size_t i = 0u; i < n; ++i) {
-        if (!scar_isfinite_f32(truth[i]) || !scar_isfinite_f32(est[i])) return (double)NAN;
-        double t = (double)truth[i];
-        double d = t - (double)est[i];
-        num += t * t;
-        den += d * d;
-    }
-    return 10.0 * log10(fmax(num, 1e-18) / fmax(den, 1e-24));
-}
-
 typedef struct {
     float  abs_val;
     size_t idx;
@@ -413,10 +401,10 @@ static int audit_2d_field(
             out->vq4_bytes = blen;
             out->vq4_comp_x = (double)out->raw_bytes / (double)blen;
             out->vq4_rmse = em.finite_rmse;
-            out->vq4_snr_db = calc_snr_db_f32(data, rec, numel);
+            out->vq4_snr_db = em.snr_db;
             out->vq4_top32_peak = calc_top32_peak_err_f32(data, rec, numel);
             out->vq4_mmap_o1_us = o1_us;
-            if (!scar_isfinite_f64(out->vq4_rmse) || !scar_isfinite_f64(out->vq4_snr_db) ||
+            if (!scar_isfinite_f64(out->vq4_rmse) || scar_isnan_f64(out->vq4_snr_db) ||
                 !scar_isfinite_f64(out->vq4_top32_peak)) {
                 free(blob);
                 free(rec);
@@ -426,10 +414,10 @@ static int audit_2d_field(
             out->e8_bytes = blen;
             out->e8_comp_x = (double)out->raw_bytes / (double)blen;
             out->e8_rmse = em.finite_rmse;
-            out->e8_snr_db = calc_snr_db_f32(data, rec, numel);
+            out->e8_snr_db = em.snr_db;
             out->e8_top32_peak = calc_top32_peak_err_f32(data, rec, numel);
             out->e8_mmap_o1_us = o1_us;
-            if (!scar_isfinite_f64(out->e8_rmse) || !scar_isfinite_f64(out->e8_snr_db) ||
+            if (!scar_isfinite_f64(out->e8_rmse) || scar_isnan_f64(out->e8_snr_db) ||
                 !scar_isfinite_f64(out->e8_top32_peak)) {
                 free(blob);
                 free(rec);
@@ -502,12 +490,13 @@ static int bench_load_fits_2d_checked(
     if (data_dir == NULL || filename == NULL || out_t == NULL) return -1;
     memset(out_t, 0, sizeof(*out_t));
     char pbuf[1024];
+    size_t raw_bytes = 0u;
     if (fmt_path(pbuf, sizeof(pbuf), data_dir, filename) != 0 ||
         scar_io_load_fits_f32(pbuf, nan_to_zero, out_t) != 0 ||
         out_t->ndim != 2u || out_t->numel == 0u ||
         out_t->shape[0] == 0u || out_t->shape[1] == 0u ||
         out_t->shape[0] > UINT32_MAX || out_t->shape[1] > UINT32_MAX ||
-        out_t->numel > SIZE_MAX / sizeof(float)) {
+        scar_checked_mul_sz(out_t->numel, sizeof(float), &raw_bytes) != 0) {
         scar_physics_tensor_free(out_t);
         return -1;
     }

@@ -451,13 +451,18 @@ int scar_io_load_fits_f32(const char* path, int nan_to_zero, ScarPhysicsTensorF3
         shape_tmp[i] = dim_len;
         numel *= dim_len;
     }
-    if (numel > (uint64_t)(SIZE_MAX / 8u) ||
+#if SIZE_MAX < UINT64_MAX
+    if (numel > (uint64_t)SIZE_MAX) goto done;
+#endif
+    size_t numel_sz = (size_t)numel;
+    size_t chk8 = 0u, alloc_bytes = 0u;
+    if (scar_checked_mul_sz(numel_sz, 8u, &chk8) != 0 ||
         numel > (uint64_t)(n - sel.data_off) / (uint64_t)elem_bytes ||
-        numel > (uint64_t)(SIZE_MAX / sizeof(float))) {
+        scar_checked_mul_sz(numel_sz, sizeof(float), &alloc_bytes) != 0) {
         goto done;
     }
 
-    float* arr = (float*)malloc((size_t)numel * sizeof(float));
+    float* arr = (float*)malloc(alloc_bytes);
     if (!arr) goto done;
 
     const uint8_t* p = b + sel.data_off;
@@ -796,9 +801,13 @@ static int nc3_load_internal(
         uint64_t avail = (uint64_t)n - tv->begin - per_rec_bytes;
         if (n_rec_loops - 1ULL > avail / recsize) goto done;
     }
-    if (numel > (uint64_t)(SIZE_MAX / sizeof(float))) goto done;
+#if SIZE_MAX < UINT64_MAX
+    if (numel > (uint64_t)SIZE_MAX) goto done;
+#endif
+    size_t alloc_bytes = 0u;
+    if (scar_checked_mul_sz((size_t)numel, sizeof(float), &alloc_bytes) != 0) goto done;
 
-    float* arr = (float*)malloc((size_t)numel * sizeof(float));
+    float* arr = (float*)malloc(alloc_bytes);
     if (!arr) goto done;
 
     int is_int_tp = (tv->nc_type <= 4u) ? 1 : 0;
@@ -913,10 +922,13 @@ int scar_io_load_edf_f32(const char* path, uint32_t max_channels, ScarPhysicsTen
         int64_t s_i = 0;
         if (edf_parse_i64(b + 256u + 216u * ns + 8u * i, 8u, &s_i) != 0 || s_i <= 0) goto done;
         size_t si_sz = (size_t)s_i;
-        if (si_sz > SIZE_MAX / 2u || rec_stride > SIZE_MAX / 2u - si_sz) goto done;
-        ch_byte_off[i] = rec_stride * 2u;
+        size_t next_stride = 0u, next_bytes = 0u, off_bytes = 0u;
+        if (scar_checked_add_sz(rec_stride, si_sz, &next_stride) != 0 ||
+            scar_checked_mul_sz(next_stride, 2u, &next_bytes) != 0 ||
+            scar_checked_mul_sz(rec_stride, 2u, &off_bytes) != 0) goto done;
+        ch_byte_off[i] = off_bytes;
         samps[i] = si_sz;
-        rec_stride += si_sz;
+        rec_stride = next_stride;
 
         if (!is_annot && use_ch < max_channels) {
             double pmin = 0.0, pmax = 0.0, dmin = 0.0, dmax = 0.0;
@@ -1069,12 +1081,13 @@ int scar_io_load_wfdb212(const char* hea_path, const char* dat_path, const char*
     if (expected_samples > 0u && expected_samples < n_triplets) {
         n_triplets = expected_samples;
     }
-    if (n_triplets > SIZE_MAX / sizeof(float)) {
+    size_t sig_bytes = 0u;
+    if (scar_checked_mul_sz(n_triplets, sizeof(float), &sig_bytes) != 0) {
         scar_mmap_close(&mv_dat);
         return -1;
     }
-    float* mlii = (float*)malloc(n_triplets * sizeof(float));
-    float* v1   = (float*)malloc(n_triplets * sizeof(float));
+    float* mlii = (float*)malloc(sig_bytes);
+    float* v1   = (float*)malloc(sig_bytes);
     if (!mlii || !v1) {
         free(mlii); free(v1);
         scar_mmap_close(&mv_dat);
@@ -1113,13 +1126,15 @@ int scar_io_load_wfdb212(const char* hea_path, const char* dat_path, const char*
             return -1;
         }
         size_t n_u16 = mv_atr.byte_len / 2u;
-        if (n_u16 >= SIZE_MAX / sizeof(ScarWfdbBeat)) {
+        size_t beats_cap = 0u, beats_bytes = 0u;
+        if (scar_checked_add_sz(n_u16, 1u, &beats_cap) != 0 ||
+            scar_checked_mul_sz(beats_cap, sizeof(ScarWfdbBeat), &beats_bytes) != 0) {
             scar_mmap_close(&mv_atr);
             scar_wfdb_record_free(out_rec);
             return -1;
         }
         const uint8_t* ab = (const uint8_t*)mv_atr.base_ptr;
-        ScarWfdbBeat* beats = (ScarWfdbBeat*)malloc((n_u16 + 1u) * sizeof(ScarWfdbBeat));
+        ScarWfdbBeat* beats = (ScarWfdbBeat*)malloc(beats_bytes);
         if (!beats) {
             scar_mmap_close(&mv_atr);
             scar_wfdb_record_free(out_rec);
@@ -1322,9 +1337,13 @@ int scar_io_load_ligo_gz_f64(const char* gz_path, double** out_samples, size_t* 
         }
         if (!scar_isfinite_f64(v)) { free(arr); free(txt); return -1; }
         if (cnt == cap) {
-            if (cap > SIZE_MAX / (2u * sizeof(double))) { free(arr); free(txt); return -1; }
-            cap *= 2u;
-            double* na = (double*)realloc(arr, cap * sizeof(double));
+            size_t new_cap = 0u, new_bytes = 0u;
+            if (scar_checked_mul_sz(cap, 2u, &new_cap) != 0 ||
+                scar_checked_mul_sz(new_cap, sizeof(double), &new_bytes) != 0) {
+                free(arr); free(txt); return -1;
+            }
+            cap = new_cap;
+            double* na = (double*)realloc(arr, new_bytes);
             if (!na) { free(arr); free(txt); return -1; }
             arr = na;
         }
@@ -1381,10 +1400,15 @@ int scar_io_load_shuttle_zip(const char* zip_path, ScarShuttleDataset* out_ds) {
         /* H9: verify label fits int32_t before llround! */
         if (!ok || vals[9] < (double)INT32_MIN || vals[9] > (double)INT32_MAX) continue;
         if (nrows == cap) {
-            if (cap > SIZE_MAX / (18u * sizeof(float))) { free(feat9); free(lbl); free(raw); return -1; }
-            cap *= 2u;
-            float* nf = (float*)realloc(feat9, cap * 9u * sizeof(float));
-            int32_t* nl = (int32_t*)realloc(lbl, cap * sizeof(int32_t));
+            size_t new_cap = 0u, feat_bytes = 0u, lbl_bytes = 0u;
+            if (scar_checked_mul_sz(cap, 2u, &new_cap) != 0 ||
+                scar_checked_mul3_sz(new_cap, 9u, sizeof(float), &feat_bytes) != 0 ||
+                scar_checked_mul_sz(new_cap, sizeof(int32_t), &lbl_bytes) != 0) {
+                free(feat9); free(lbl); free(raw); return -1;
+            }
+            cap = new_cap;
+            float* nf = (float*)realloc(feat9, feat_bytes);
+            int32_t* nl = (int32_t*)realloc(lbl, lbl_bytes);
             if (!nf || !nl) { free(nf ? nf : feat9); free(nl ? nl : lbl); free(raw); return -1; }
             feat9 = nf; lbl = nl;
         }
