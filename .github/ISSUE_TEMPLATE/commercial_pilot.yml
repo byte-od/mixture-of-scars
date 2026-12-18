@@ -1,0 +1,28 @@
+name: Research Collaboration / Enterprise Pilot Inquiry
+description: Request a scientific benchmark collaboration, industrial pilot, or Byte-OD commercial license discussion.
+labels: ["collaboration"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Use this form for public technical pilot scoping (observatories, seismology, medical imaging, industrial streaming, or enterprise deployment). For confidential inquiries, email `reisfilho1116@gmail.com`.
+  - type: dropdown
+    id: domain
+    attributes:
+      label: Application Domain
+      options:
+        - "Scientific / Observatory Archives (FITS / NetCDF / Zarr / HDF5)"
+        - "Continuous O(1) Telemetry / Streaming Anomaly Detection"
+        - "Medical / X-Ray / Security Screening / Non-Destructive Testing"
+        - "Post-Backprop Sovereign AI (MoS + SCache)"
+        - "Enterprise Security / AEAD / Multi-Tenant Unlearning"
+        - "Hardware Port (Embedded / RTOS / FPGA / Custom GPU)"
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Workload & Success Criteria
+      description: Typical data dimensions, dtypes, latency/RAM/compression targets, and target hardware.
+    validations:
+      required: true

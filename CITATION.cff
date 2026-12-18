@@ -1,7 +1,7 @@
 cff-version: 1.2.0
 message: "If you use Mixture of Scars (MoS), Scar-Cache (SCache O(1)), ScarField, or Scientific ScarCodec in your research or engineering systems, please cite this work."
 type: software
-title: "Sovereign Native Mixture of Scars (MoS), Scar-Cache (SCache O(1)), and Scientific ScarCodec v7.1: Zero-Dependency C11/SIMD, Apple Metal Zero-Copy, and NVIDIA CUDA 80GB Post-Backprop Hyperspherical Architecture"
+title: "Sovereign Native Mixture of Scars (MoS), Scar-Cache (SCache O(1)), and Scientific ScarCodec v7.2: Zero-Dependency C11/SIMD, Apple Metal Zero-Copy, and NVIDIA CUDA 80GB Post-Backprop Hyperspherical Architecture"
 authors:
   - family-names: "Reis Filho"
     given-names: "Julio Cesar"
@@ -10,8 +10,8 @@ authors:
 url: "https://github.com/byte-od/mixture-of-scars"
 repository-code: "https://github.com/byte-od/mixture-of-scars"
 abstract: "Self-contained zero-third-party-dependency native open-source software stack in C11/SIMD (Arm NEON / x86_64 AVX2+FMA), Apple Metal Zero-Copy (MTLBuffer bytesNoCopy), and NVIDIA CUDA 80GB (C++20/PTX/2-Slice FP16 Dekker-WMMA) implementing: (1) Mixture of Scars (MoS) over Gosset E8 and C^1 rational 2-bit ternary scars with post-backprop reversible symplectic Cayley-Woodbury integration, UVV(8,16) Vernier Voronoi plasticity, ATLS rank-deflated healing, and modular .uscar v2 cartridges; (2) strictly O(1) associative Scar-Cache (SCache, delta_bytes = 0 as T -> infinity) with Chunkwise WY SRAM scan, Biorthogonal Dual Wheel, GoldenSlice, Behrens-Scharf oblique projection, and Tsallis-1.5 Fenchel-Young canonical evaluation; and (3) Scientific ScarCodec (SC2DSCAR v2/v3, SCARNDv1, SZR6 v1/v2 14-dtype strided, FTZ-immune Apple Metal encode/decode/gather/oblique projection) and Physics Lab validated across 25 SHA-256-verified public physical archives (82.85 MB, 1992-2026; 20 adversarial gates / 47,214 runtime assertions, 0 external libraries)."
-version: "7.1.0"
-date-released: "2026-12-17"
+version: "7.2.0"
+date-released: "2026-12-18"
 license: "Apache-2.0"
 keywords:
   - "Mixture of Scars"

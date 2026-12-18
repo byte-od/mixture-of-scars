@@ -1,0 +1,8 @@
+blank_issues_enabled: true
+contact_links:
+  - name: Security Vulnerability Disclosure
+    url: https://github.com/byte-od/mixture-of-scars/blob/main/SECURITY.md
+    about: Report container parser bugs, memory-safety findings, or security issues privately.
+  - name: Live Benchmarks & Interactive Lab
+    url: https://byte-od.github.io
+    about: Explore published Zenodo papers (0, 0.1, 1) and verified scientific benchmark results.

@@ -1,0 +1,37 @@
+name: Bug Report (Native C11 / Metal / CUDA)
+description: Report a reproducible bug, build error, or numerical/container edge case in native/.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for reporting an issue in `native/`. For security vulnerabilities, please follow `SECURITY.md` instead of opening a public issue.
+  - type: input
+    id: env
+    attributes:
+      label: Environment
+      description: OS, CPU/GPU architecture, compiler version (`clang`/`gcc`/`nvcc`), and git commit SHA.
+      placeholder: "macOS 15 arm64 (M2) / Ubuntu 24.04 x86_64 + H100 sm_90, clang 17, commit 84a1ece"
+    validations:
+      required: true
+  - type: dropdown
+    id: component
+    attributes:
+      label: Component
+      options:
+        - "libscar_codec (C11/SIMD & Containers)"
+        - "Scientific Codec (SC2DSCAR / SCARNDv1 / SZR6 v2 / Oblique)"
+        - "SCache O(1) & .uscar v2"
+        - "Apple Metal Zero-Copy (libscar_metal_infer)"
+        - "NVIDIA CUDA 80GB (libscar_titan_cuda / scar_train)"
+        - "CLI (scar-cli / scar_lean / scar-physics-bench)"
+        - "Build / CI / Documentation"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Minimal Reproduction
+      description: Exact command, input shape/dtype (or SHA-256), and observed vs. expected output.
+    validations:
+      required: true

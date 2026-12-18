@@ -2,6 +2,27 @@
 
 All notable changes to the sovereign native `Mixture of Scars (MoS)`, `SCache O(1)`, `ScarField`, and `Scientific ScarCodec` stack (`native/`) and its historical research archive (`legacy/`) are documented in this file.
 
+## [7.2.0] — 2026-12-18 (100% Post-Transformer `Noble-8 QMC` Readout, Expanded `SCache`/`.uscar v2` Persistence & Multi-GPU EN+PT Pipeline — `CLEAN_ZERO_BUGS` × 3)
+
+### Added & Hardened
+- **100% Post-Transformer Action & Speculative Rollout Selection (Zero Greedy `argmax`):**
+  - Unified 128-bit Split-Modular 8D Kronecker QMC (`scar_core_mulhi_u64`, `scar_core_noble8_kronecker_frac64`, `scar_core_clamp_qmc_u01_f32` with unbiased `NaN -> 0.5f`, `scar_core_noble8_qmc_u01_f32`) and sanitized anti-loop scoring (`scar_core_ghost_penalized_score_f32`) in `native/include/scar_math_2e_core.inc` across C11, Apple Metal MSL, and NVIDIA CUDA (`sm_75..sm_120`).
+  - Eliminated all remaining greedy `argmax` selection paths across C99 (`scar_engine_cpu.c`, `scar_tsallis15_select_qmc_u32`), Apple Metal (`k_head_tsallis15_readout`, `k_gj_readout_step`, `msl_tg_cdf_tile_step`), CUDA (`scar_tsallis15_cap_fwd_bwd_kernel`, `scar_dev_coop_tsallis15_select_qmc_u32`, `scar_dev_coop128_ghost_select_qmc_u32` in pure `.shared` Law-6 SMEM with 64-bit wrap-free induction), and `scar_lean infer` (`VirtualGhostJumpDelta` with genuine `[0x00]` epistemic abstention and RFC-3629 UTF-8 validation).
+- **Expanded `SCache` $\mathcal{O}(1)$ & `.uscar v2` Scaling with Lossless `.sfield.scar v9` Persistence:**
+  - Added bit-31-tagged `biorth_buckets` persistence in `SCAR_LID_OUT_BUS_ANCHORS.rank` with single-source fail-closed Law-1 validators (`scar_validate_biorth_buckets`, `scar_validate_sfield_bus_caps`, `scar_pack_sfield_biorth_buckets`, `scar_unpack_sfield_biorth_buckets`, `scar_unpack_sfield_scache_caps`) enforced uniformly across `scar_container.c` (build, `verify_layout_bytes_ex`, 7-axis expand/promote), `scar_operator_core.c` (incl. `cfg_override`), `scar_lean_cpu.c`, and `uvv_titan_engine.cu`.
+  - Exposed `--d-key`, `--ring-len`, `--biorth-slots`, `--biorth-buckets`, `--uscar-buckets`, and `--uscar-leaf-cap` in `scar_train_main.cu` with POSIX atomic exclusive creation (`scar_write_buffer_atomic_excl` / `uscar_v2_create_file_excl` via `link()`), TOCTOU-free post-load verification (`scar_titan_cuda_engine_get_uscar_caps`), and line-buffered stdout (`setvbuf`).
+- **Multi-GPU Adaptive Long Training Pipeline & Open-Core Governance:**
+  - Added [`native/colab/Scar_Titan_Long_Train_MultiGPU.ipynb`](native/colab/Scar_Titan_Long_Train_MultiGPU.ipynb) (auto-adaptive `H100 / A100-80GB / G4-96GB Blackwell / A100-40GB / L4`, 2 GiB EN+PT 4-pillar interleaved `.scarshard` builder via `scar-cli pack-shard`, Stage-0 Hardware Gate + Blackwell `-O3`/`-O0` probe, Stage-1 25-step Go/No-Go validation gate, Stage-2 Drive-resumable training).
+  - Added `SECURITY.md`, `CODE_OF_CONDUCT.md`, and `.github/ISSUE_TEMPLATE/` forms formalizing the Open-Core (`Apache-2.0`) vs. Byte-OD Enterprise licensing boundary.
+
+## [7.1.0] — 2026-12-17 (Published Zenodo Preprints `Paper 0 / 0.1 / 1`, Wave 5 Mathematical Hardening & Deep DRY Waves 1–5 — `1,277` Canonical Symbols, `0` E3 Debt)
+
+### Added & Hardened
+- **Published Peer-Verifiable Zenodo Series:** Paper 1 (`10.5281/zenodo.25297999`, Scientific ScarCodec across 25 public archives 1992–2026), Paper 0.1 (`10.5281/zenodo.25308166`, Constant-RAM $O(1)$ Streaming Engine across 14 public streams & $T=10^7$), and Paper 0 (`10.5281/zenodo.25334547`, Unified Numerical Operators for Finite-Precision Geometry + `v2` hardening).
+- **Wave 5 Mathematical & Cross-Arch Hardening (`sm_80` / `sm_89` / `sm_120` + Apple Metal):**
+  - DAZ-immune `scar_core_clz32`, `E8-MultiShell` dyadic 0-ULP quantizer (`scar_core_conway_sloane_encode_vec8_ms`, Metal Gate 21 `240/240` cones), 128-bit Split-Modular `Noble-8`, `Chunkwise WY` contractive gauge, coupled Clarke `m_8` subgradient adjoint, Cayley singular bypass, Sinkhorn-Knopp MoS permutation Re-Basin, scale-invariant `V1` nullspace projection, alternating `PPMI-1.5`, and Metal `Dw > 4096` SRAM streaming.
+- **Deep DRY Consolidation (Waves DRY-1..5):** Centralized 1,277 canonical symbols (`0` E3 debt) across 9 modular catalog shards with automated Gate 3/5 verification (`verify_native_gates.sh`).
+
 ## [7.0.1] — 2026-12-09 (Tri-Role Deep Audit R1+R2+R3, `POPCNT_NANMASK` & DRY-First Hardening — `70,959` Scientific Assertions, `0` Failures, `CLEAN_ZERO_BUGS` × 3)
 
 ### Fixed & Hardened

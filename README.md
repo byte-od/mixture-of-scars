@@ -7,6 +7,7 @@
 [![Paper 0.1 DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25308166.svg)](https://doi.org/10.5281/zenodo.25308166)
 [![Paper 1 DOI](https://zenodo.org/badge/DOI/10.5281/zenodo.25297999.svg)](https://doi.org/10.5281/zenodo.25297999)
 [![Interactive Benchmarks](https://img.shields.io/badge/Live_Lab-byte--od.github.io-0A66C2)](https://byte-od.github.io)
+[![Security Policy](https://img.shields.io/badge/Security-Policy-informational)](SECURITY.md)
 [![License: Apache-2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
 > **Published Zenodo Preprints (Julio Cesar Reis Filho · Byte-OD · ORCID [`0009-0002-0030-5296`](https://orcid.org/0009-0002-0030-5296)):**
@@ -32,7 +33,7 @@ All active scientific codecs, streaming memory engines, GPU training kernels, bi
 - **Post-Backprop Reversible Learning (`@no_grad`, Zero Autograd Tape):** Reversible symplectic `Cayley–Woodbury` (`Schur 2×2` + Strang tiling), `Reverse Chunkwise WY Adjoint`, Riemannian tangent pullback $\langle \nabla_w, w \rangle = 0$, `Riemannian Muon`, and discrete `Gosset E8` + `2-bit` ternary scar transitions.
 - **Zero-Sync GPU Hot Paths:** Zero blocking host-device synchronizations inside active forward/training/scan/routing loops (`CUDA 80GB` & `Apple Metal`).
 - **Zero-Gaussian Initialization from $T = 0$:** Deterministic normalized hyperspherical harmonic frames (`FWHT-64`, golden-ratio Fresnel chirps + `MGS2 QR`, `GF(8)` Bent/Kerdock MUB, `Noble-8 QMC` irrational dither, `PPMI-1.5`).
-- **Canonical Native Evaluation:** Exact Fenchel–Young `Tsallis-1.5` loss (zero Softmax/cross-entropy), epistemic vacuum abstention (`0x00`), organ telemetry (`F2`, `Gate G0/S1/S2`, `.uscar v2`), `VirtualGhostJumpDelta` speculative lookahead audited by $O(N)$ Suffix Automaton LCS, and atomic `best` + `final` crystal export.
+- **100% Post-Transformer Readout & Generation (Zero `argmax`, Zero `Softmax`):** Exact Fenchel–Young `Tsallis-1.5` sparse spherical cap, genuine epistemic vacuum abstention (`0x00`), deterministic 128-bit Split-Modular `Noble-8 QMC` sampling (zero PRNG/Gaussian), `VirtualGhostJumpDelta` speculative lookahead with cosine anti-loop audited by $O(N)$ Suffix Automaton LCS, organ telemetry (`F2`, `Gate G0/S1/S2`, `.uscar v2`), and atomic dual `best` + `final` crystal export.
 
 ---
 
@@ -121,8 +122,13 @@ See [`paper_latex/PAPER_ROADMAP.md`](paper_latex/PAPER_ROADMAP.md) for full scop
 
 ---
 
-## 6. License, Open-Core Model & Citation
+## 6. License, Open-Core Model, Security & Citation
 
-- **Open-Source Core (`Apache-2.0`):** This repository (`native/` core operators, open scientific container formats `.scar v6` / `SC2DSCAR` / `SCARNDv1` / `SZR6` / `.uscar v2`, open scientific plugins for `Zarr v3` / `HDF5` / `LibPressio`, and paper reproducibility suites) is released under the [Apache License, Version 2.0](LICENSE) (see [NOTICE](NOTICE) for copyright and attribution).
-- **Commercial & Enterprise Licensing (Byte-OD):** Industrial/regulated vertical connectors (`IEC 61850`, `OPC-UA`, `SEG-Y`, `DICOM`, distributed cloud HTTP-Range / satellite delta-sync), production behavioral security daemons (`eBPF`/`WAF`/`MCP` runtime enforcement & multi-tenant KMS), embedded RTOS/FPGA ports, large-scale trained models, and SLA/compliance packages are developed separately under commercial licensing by **Byte-OD** (`reisfilho1116@gmail.com`).
+| Tier | License | Scope |
+| :--- | :---: | :--- |
+| **Open-Source Core** *(this repository)* | **`Apache-2.0`** | Complete zero-dependency native stack in [`native/`](native/): `libscar_codec` (`.scar v6`, `SC2DSCAR v2/v3`, `SCARNDv1`, `SZR6 v1/v2`, `E8`/`D4`, `Behrens–Scharf`), single-node `SCache` $O(1)$ & `.uscar v2`, `Apple Metal Zero-Copy`, single-GPU `NVIDIA CUDA` post-backprop training/inference (`scar_train`, `scar_lean`), open scientific plugins (`Zarr v3` / `HDF5` / `LibPressio`), and full paper reproducibility suites. See [LICENSE](LICENSE) and [NOTICE](NOTICE). |
+| **Enterprise & Commercial Extensions** *(Byte-OD private)* | **Commercial / Dual** | Regulated/industrial connectors (`IEC 61850`, `OPC-UA`, `SEG-Y`, `DICOM`, X-ray security screening, HTTP-Range/satellite delta-sync), Paper 3 production security (`ChaCha20-Poly1305` AEAD envelopes, off-FTL ratcheted KEKs, verifiable GDPR/LGPD crypto-shredding, `DualPH` / `eBPF` / `WAF` daemons), Paper 5 multi-node federated `SCache` & multi-tenant unlearning, multi-GPU distributed training, commercial pretrained crystals, RTOS/FPGA ports, and SLA support. |
+
+- **Commercial Inquiries & Pilots:** Email `reisfilho1116@gmail.com` or open a [Collaboration / Pilot Inquiry](.github/ISSUE_TEMPLATE/commercial_pilot.yml).
+- **Security & Governance:** See [SECURITY.md](SECURITY.md), [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and [CONTRIBUTING.md](CONTRIBUTING.md).
 - **Citation:** See [CITATION.cff](CITATION.cff) for BibTeX and Zenodo DOIs (`10.5281/zenodo.25334547`, `10.5281/zenodo.25308166`, `10.5281/zenodo.25297999`).
