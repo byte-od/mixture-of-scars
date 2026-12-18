@@ -1,6 +1,6 @@
 # Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`115` Estado 1 + `23` Estado 2 = `138` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`118` Estado 1 + `24` Estado 2 = `142` símbolos (`0` Estado 3)**
 
 ## Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
@@ -41,13 +41,17 @@
 | `scar_st_u32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Escrita alinhamento-segura `uint32_t` via `memcpy` (Lei 8) |
 | `scar_st_u64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Escrita alinhamento-segura `uint64_t` via `memcpy` (Lei 8) |
 | `scar_st_f32` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Escrita alinhamento-segura `float` via `memcpy` (Lei 8) |
-| `scar_ld_be16` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura big-endian `uint16_t` (FITS/NetCDF/Zarr) |
+| `scar_ld_be16` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura big-endian `uint16_t` (FITS/NetCDF/Zarr/NPY) |
+| `scar_ld_be_i16` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura big-endian `int16_t` via `memcpy` (FITS/NetCDF/NPY) |
 | `scar_ld_be32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura big-endian `uint32_t` |
+| `scar_ld_be_i32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura big-endian `int32_t` via `memcpy` (FITS/NetCDF/NPY) |
 | `scar_ld_be64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura big-endian `uint64_t` |
-| `scar_ld_le16` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura explicitamente little-endian `uint16_t` (GZIP/ZIP/WFDB/Zarr) |
-| `scar_ld_le_i16` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura explicitamente little-endian `int16_t` (EDF/Zarr) |
+| `scar_ld_le16` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura explicitamente little-endian `uint16_t` (GZIP/ZIP/WFDB/Zarr/NPY) |
+| `scar_ld_le_i16` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura explicitamente little-endian `int16_t` (EDF/Zarr/NPY) |
 | `scar_ld_le32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura explicitamente little-endian `uint32_t` (GZIP/ZIP/Zarr/NPY) |
+| `scar_ld_le_i32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura explicitamente little-endian `int32_t` via `memcpy` (Zarr v3/NPY) |
 | `scar_ld_le64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura explicitamente little-endian `uint64_t` (Zarr v3/NPY) |
+| `scar_ld_le_i64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura explicitamente little-endian `int64_t` via `memcpy` (Zarr v3/NPY) |
 | `scar_byte_ranges_overlap` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Verificador *overflow-safe* de sobreposição de faixas de memória para guardas de aliasing |
 | `scar_write_all_fd` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Escrita completa `EINTR`-safe sobre descritor POSIX |
 | `scar_open_regular_fd` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Abertura segura de arquivo regular (`S_ISREG` + rejeição de FIFO/dir) |
@@ -67,7 +71,6 @@
 | `scar_cli_check_path_aliasing` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Matriz fail-closed de anti-aliasing outputs × inputs em CLIs |
 | `scar_canonical_eval_run_backend` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Executor unificado de avaliação canônica `L_FY` + `SCache` $\mathcal{O}(1)$ (`AGENTS.md §4.3`) |
 | `scar_cli_parse_f32_nonneg` | `native/include/scar_cli_args.h` | C11 / C++20 / CUDA | Parser fail-closed de `float >= 0` (rejeita `NaN`/`Inf`/`0x`/`-0.0`) |
-| `scar_cli_parse_f64_nonneg` | `native/include/scar_cli_args.h` | C11 / C++20 / CUDA | Parser fail-closed de `double >= 0` (`--abs-tol` em `compress` e `bench-file`) |
 | `scar_cli_parse_f32_bounded` | `native/include/scar_cli_args.h` | C11 / C++20 / CUDA | Parser fail-closed de `float` em `[min_v, max_v]` (inclusive `min_v < 0`) |
 | `scar_cli_parse_u32_bounded` | `native/include/scar_cli_args.h` | C11 / C++20 / CUDA | Parser fail-closed de `uint32_t` em `[min_v, max_v]` |
 | `scar_cli_parse_u64_bounded` | `native/include/scar_cli_args.h` | C11 / C++20 / CUDA | Parser fail-closed de `uint64_t` em `[min_v, max_v]` |
@@ -132,6 +135,7 @@
 | `parse_trimmed_i64_str` | `native/src/physics/scar_physics_io.c` | `native/include/scar_cli_args.h` (parser `strtoll` com trim local em `scar_physics_io.c`, `2×` local) |
 | `fits_parse_hdu` | `native/src/physics/scar_physics_io.c` | `native/include/scar_physics_lab.h` (parser de HDU FITS 4.0 Primary + MEF local a `scar_physics_io.c`) |
 | `scar_canonical_eval_print_summary` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (`1×` em `scar_train_main.cu`; promover para Estado 1 no 2º chamador) |
+| `scar_cli_parse_f64_nonneg` | `native/include/scar_cli_args.h` | Já em `scar_cli_args.h` (`1×` em `scar_cli.c` via `cli_parse_common_sci_flag` compartilhado por `compress` e `bench-file`; promover para Estado 1 no 2º chamador) |
 | `SCAR_BENCH_MAX_ELEMS` | `native/tools/scar_physics_bench.c` | `native/include/scar_cli_args.h` (teto `67108864u` de elementos em `codec-bench`/`gather-bench`, `2×` local em `scar_physics_bench.c`) |
 | `bench_ligo_detector` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (se surgir 2ª ferramenta de benchmark físico; parametrizado por janela de merger para GW150914/GW230529/GW200129) |
 | `bench_rfi_core` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (se surgir 2ª ferramenta de benchmark físico) |

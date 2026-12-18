@@ -64,7 +64,7 @@ make -C native -j8 cuda
 ```
 
 ### Native CLIs (`native/build/`)
-- **`scar-cli`** — Universal container CLI (`compress`/`decompress`/`gather`/`info` across `.scar v6` 1D/2D `v1/v2/v3`, `--sci2d` with 0-ULP lossless default & `--max-spikes` lossy opt-in, `--nd` `SCARNDv1`, `--zarr` `SZR6 v1/v2`, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard`, plus `build-v9`, `pack-shard`, `infer`, and `point3d`).
+- **`scar-cli`** — Universal container & scientific benchmark CLI (`bench-file`/`compress`/`decompress`/`gather`/`info` with direct magic-byte `.fits`/`.nc`/`.npy` & raw `.bin` input, `.scar v6` 1D/2D `v1/v2/v3`, `--sci2d` with 0-ULP lossless default & `--max-spikes` lossy opt-in, `--nd` `SCARNDv1`, `--zarr` `SZR6 v1/v2`, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard`, plus `build-v9`, `pack-shard`, `infer`, and `point3d`).
 - **`scar_lean` (`scar_lean_metal` / `scar_lean_cuda` / `scar_lean_cpu`)** — Native inference, canonical `Tsallis-1.5` `eval`, `bench`, and reference training.
 - **`scar_train`** (`CUDA`) — Autonomous `Scar Lean -> Titan` 80GB GPU trainer (`UVV(8,16)`, `ATLS`, `RRR -> .uscar v2`, `--val-shard`, `--resume`, atomic `best`+`final` export).
 - **`scar-physics-bench`** — Self-contained Physics Lab benchmark & FIPS 180-4 SHA-256 auditor (deterministic `.txt` + verified `SCARTEL1` `.stel` binary telemetry).
@@ -79,7 +79,7 @@ Run locally after fetching the SHA-256-verified archives via `paper_latex/paper1
 make -C native -f Makefile.physics clean gates
 ```
 
-Measured on Apple M2 (`-O3 -ffp-contract=off`, **`20/20` adversarial gates, `47,332` runtime assertions, `0` failures**, `25/25` SHA-256 files active across `16` Classic v2 + `9` Modern Era v3 archives, `0` external shared libraries via `otool -L`):
+Measured on Apple M2 (`-O3 -ffp-contract=off`, **`21/21` adversarial gates, `47,391` runtime assertions, `0` failures**, `25/25` SHA-256 files active across `16` Classic v2 + `9` Modern Era v3 archives, `0` external shared libraries via `otool -L`):
 
 | Subsystem | Benchmark / Domain | Verified Native Result |
 | :--- | :--- | :--- |

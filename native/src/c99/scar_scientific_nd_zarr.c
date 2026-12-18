@@ -1129,9 +1129,9 @@ static inline double scar_elem_le_to_f64(const uint8_t le[16], ScarZarrDtype dt)
         case SCAR_ZARR_DTYPE_U8:   return (double)le[0];
         case SCAR_ZARR_DTYPE_I16:  return (double)scar_ld_le_i16(le);
         case SCAR_ZARR_DTYPE_U16:  return (double)scar_ld_le16(le);
-        case SCAR_ZARR_DTYPE_I32:  { uint32_t u = scar_ld_le32(le); int32_t v; memcpy(&v, &u, sizeof(v)); return (double)v; }
+        case SCAR_ZARR_DTYPE_I32:  return (double)scar_ld_le_i32(le);
         case SCAR_ZARR_DTYPE_U32:  return (double)scar_ld_le32(le);
-        case SCAR_ZARR_DTYPE_I64:  { uint64_t u = scar_ld_le64(le); int64_t v; memcpy(&v, &u, sizeof(v)); return (double)v; }
+        case SCAR_ZARR_DTYPE_I64:  return (double)scar_ld_le_i64(le);
         case SCAR_ZARR_DTYPE_U64:  return (double)scar_ld_le64(le);
         case SCAR_ZARR_DTYPE_F16:  return (double)scar_f16_bits_to_f32(scar_ld_le16(le));
         case SCAR_ZARR_DTYPE_F32:  return (double)scar_bits_to_f32(scar_ld_le32(le));
@@ -1147,9 +1147,9 @@ static inline uint64_t scar_elem_le_to_u64_bits(const uint8_t le[16], ScarZarrDt
         case SCAR_ZARR_DTYPE_U8:   return (uint64_t)le[0];
         case SCAR_ZARR_DTYPE_I16:  return (uint64_t)(int64_t)scar_ld_le_i16(le);
         case SCAR_ZARR_DTYPE_U16:  return (uint64_t)scar_ld_le16(le);
-        case SCAR_ZARR_DTYPE_I32:  { uint32_t u = scar_ld_le32(le); int32_t v; memcpy(&v, &u, sizeof(v)); return (uint64_t)(int64_t)v; }
+        case SCAR_ZARR_DTYPE_I32:  return (uint64_t)(int64_t)scar_ld_le_i32(le);
         case SCAR_ZARR_DTYPE_U32:  return (uint64_t)scar_ld_le32(le);
-        case SCAR_ZARR_DTYPE_I64:  { uint64_t u = scar_ld_le64(le); int64_t v; memcpy(&v, &u, sizeof(v)); return (uint64_t)v; }
+        case SCAR_ZARR_DTYPE_I64:  return (uint64_t)scar_ld_le_i64(le);
         case SCAR_ZARR_DTYPE_U64:  return scar_ld_le64(le);
         default:                   return 0ULL;
     }

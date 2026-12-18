@@ -143,9 +143,23 @@ static inline uint16_t scar_ld_be16(const uint8_t* p) {
     return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
 }
 
+static inline int16_t scar_ld_be_i16(const uint8_t* p) {
+    uint16_t u = scar_ld_be16(p);
+    int16_t v;
+    memcpy(&v, &u, sizeof(v));
+    return v;
+}
+
 static inline uint32_t scar_ld_be32(const uint8_t* p) {
     return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
            ((uint32_t)p[2] << 8)  | (uint32_t)p[3];
+}
+
+static inline int32_t scar_ld_be_i32(const uint8_t* p) {
+    uint32_t u = scar_ld_be32(p);
+    int32_t v;
+    memcpy(&v, &u, sizeof(v));
+    return v;
 }
 
 static inline uint64_t scar_ld_be64(const uint8_t* p) {
@@ -168,8 +182,22 @@ static inline uint32_t scar_ld_le32(const uint8_t* p) {
            ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
 }
 
+static inline int32_t scar_ld_le_i32(const uint8_t* p) {
+    uint32_t u = scar_ld_le32(p);
+    int32_t v;
+    memcpy(&v, &u, sizeof(v));
+    return v;
+}
+
 static inline uint64_t scar_ld_le64(const uint8_t* p) {
     return (uint64_t)scar_ld_le32(p) | ((uint64_t)scar_ld_le32(p + 4u) << 32);
+}
+
+static inline int64_t scar_ld_le_i64(const uint8_t* p) {
+    uint64_t u = scar_ld_le64(p);
+    int64_t v;
+    memcpy(&v, &u, sizeof(v));
+    return v;
 }
 
 /* Single-source 64-byte container header CRC32 sealing (payload_crc32 + 60B hdr_crc32 + 64B copy).

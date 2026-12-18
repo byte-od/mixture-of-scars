@@ -74,7 +74,6 @@ target_compile_options(scar-cli PRIVATE ${SCAR_SIMD_FLAGS})
 target_link_libraries(scar-cli PRIVATE scar_codec m)
 
 add_executable(scar_lean_cpu src/cli/scar_lean_main.c)
-set_target_properties(scar_lean_cpu PROPERTIES INSTALL_RPATH "${_SCAR_EXE_INSTALL_RPATH}")
 target_compile_options(scar_lean_cpu PRIVATE ${SCAR_SIMD_FLAGS})
 target_link_libraries(scar_lean_cpu PRIVATE scar_codec m)
 if(NOT SCAR_ENABLE_CUDA AND NOT (APPLE AND SCAR_ENABLE_METAL))

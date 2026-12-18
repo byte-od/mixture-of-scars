@@ -485,11 +485,11 @@ int scar_io_load_fits_f32(const char* path, int nan_to_zero, ScarPhysicsTensorF3
             if (has_blank && raw_i == blank_val) is_null = 1;
             else v = (double)raw_i;
         } else if (bitpix == 16) {
-            int64_t raw_i = (int64_t)(int16_t)scar_ld_be16(p + i * 2u);
+            int64_t raw_i = (int64_t)scar_ld_be_i16(p + i * 2u);
             if (has_blank && raw_i == blank_val) is_null = 1;
             else v = (double)raw_i;
         } else if (bitpix == 32) {
-            int64_t raw_i = (int64_t)(int32_t)scar_ld_be32(p + i * 4u);
+            int64_t raw_i = (int64_t)scar_ld_be_i32(p + i * 4u);
             if (has_blank && raw_i == blank_val) is_null = 1;
             else v = (double)raw_i;
         }
@@ -578,8 +578,8 @@ static double nc3_read_elem_f64(const uint8_t* p, uint32_t tp) {
     switch (tp) {
         case 1u: return (double)(int8_t)p[0];
         case 2u: return (double)p[0];
-        case 3u: return (double)(int16_t)scar_ld_be16(p);
-        case 4u: return (double)(int32_t)scar_ld_be32(p);
+        case 3u: return (double)scar_ld_be_i16(p);
+        case 4u: return (double)scar_ld_be_i32(p);
         case 5u: return (double)rd_be_f32(p);
         case 6u: return rd_be_f64(p);
         default: return 0.0;
@@ -1727,34 +1727,30 @@ int scar_io_load_npy_f32(const char* path, int nan_to_zero, ScarPhysicsTensorF32
             case NPY_DTYPE_U1:
                 arr[i] = (float)ep[0];
                 break;
-            case NPY_DTYPE_I2: {
-                uint16_t u = big_endian ? scar_ld_be16(ep) : scar_ld_le16(ep);
-                int16_t v = 0;
-                memcpy(&v, &u, sizeof(v));
-                arr[i] = (float)v;
+            case NPY_DTYPE_I2:
+                arr[i] = (float)(big_endian ? scar_ld_be_i16(ep) : scar_ld_le_i16(ep));
                 break;
-            }
             case NPY_DTYPE_U2: {
                 uint16_t u = big_endian ? scar_ld_be16(ep) : scar_ld_le16(ep);
                 arr[i] = (float)u;
                 break;
             }
-            case NPY_DTYPE_I4: {
-                uint32_t u = big_endian ? scar_ld_be32(ep) : scar_ld_le32(ep);
-                int32_t v = 0;
-                memcpy(&v, &u, sizeof(v));
-                arr[i] = (float)v;
+            case NPY_DTYPE_I4:
+                arr[i] = (float)(big_endian ? scar_ld_be_i32(ep) : scar_ld_le_i32(ep));
                 break;
-            }
             case NPY_DTYPE_U4: {
                 uint32_t u = big_endian ? scar_ld_be32(ep) : scar_ld_le32(ep);
                 arr[i] = (float)u;
                 break;
             }
             case NPY_DTYPE_I8: {
-                uint64_t u = big_endian ? scar_ld_be64(ep) : scar_ld_le64(ep);
                 int64_t v = 0;
-                memcpy(&v, &u, sizeof(v));
+                if (big_endian) {
+                    uint64_t u = scar_ld_be64(ep);
+                    memcpy(&v, &u, sizeof(v));
+                } else {
+                    v = scar_ld_le_i64(ep);
+                }
                 arr[i] = (float)v;
                 break;
             }
@@ -1776,7 +1772,7 @@ int scar_io_load_npy_f32(const char* path, int nan_to_zero, ScarPhysicsTensorF32
                 if (nan_to_zero && ((u & 0x7F800000u) == 0x7F800000u)) {
                     u = 0u;
                 }
-                memcpy(&arr[i], &u, sizeof(u));
+                scar_st_u32(&arr[i], u);
                 break;
             }
             case NPY_DTYPE_F8: {
@@ -1792,7 +1788,7 @@ int scar_io_load_npy_f32(const char* path, int nan_to_zero, ScarPhysicsTensorF32
                     }
                 } else if (dv == 0.0) {
                     uint32_t zbits = ((u >> 63) != 0ULL) ? SCAR_IEEE_F32_NEG_ZERO_BITS : 0u;
-                    memcpy(&arr[i], &zbits, sizeof(zbits));
+                    scar_st_u32(&arr[i], zbits);
                 } else {
                     arr[i] = scar_clamp_f64_to_f32(dv);
                 }

@@ -406,19 +406,15 @@ static int audit_2d_field(
         scar_mmap_close(&mv);
         remove(tmp_path);
 
-        double max_z_bleed = 0.0;
-        for (size_t i = 0u; i < numel; ++i) {
-            if (!scar_isfinite_f32(rec[i])) {
-                free(blob);
-                free(rec);
-                return -1;
-            }
-            if (data[i] == 0.0f) {
-                double e = fabs((double)rec[i]);
-                if (!(e <= max_z_bleed)) max_z_bleed = e;
-            }
+        ScarSciErrorMetrics em;
+        if (scar_sci_eval_metrics_f32(data, rec, numel, &em) != 0 || em.spurious_nan_count > 0u) {
+            free(blob);
+            free(rec);
+            return -1;
         }
-        if (!(max_z_bleed <= out->zero_pixel_max_bleed)) out->zero_pixel_max_bleed = max_z_bleed;
+        if (!(em.max_zero_bleed <= out->zero_pixel_max_bleed)) {
+            out->zero_pixel_max_bleed = em.max_zero_bleed;
+        }
 
         if (m == 0) {
             out->vq4_bytes = blen;
@@ -753,32 +749,22 @@ static int bench_raw_nan_fits_audit(
         free(blob); free(rec); scar_physics_tensor_free(&t);
         return -1;
     }
-    size_t nan_tot = 0u, kept = 0u, fin_n = 0u;
-    double se = 0.0;
-    for (size_t i = 0u; i < t.numel; ++i) {
-        if (scar_isnan_f32(t.data[i])) {
-            nan_tot++;
-            if (scar_isnan_f32(rec[i])) kept++;
-        } else {
-            if (!scar_isfinite_f32(rec[i])) {
-                free(blob); free(rec); scar_physics_tensor_free(&t);
-                return -1;
-            }
-            double d = (double)t.data[i] - (double)rec[i];
-            se += d * d;
-            fin_n++;
-        }
+    ScarSciErrorMetrics em;
+    if (scar_sci_eval_metrics_f32(t.data, rec, t.numel, &em) != 0 || em.spurious_nan_count > 0u) {
+        free(blob); free(rec); scar_physics_tensor_free(&t);
+        return -1;
     }
-    *out_nan_total = nan_tot;
-    *out_nan_kept  = kept;
+    *out_nan_total = em.orig_nan_count;
+    *out_nan_kept  = em.nan_preserved;
     double cx = (double)(t.numel * sizeof(float)) / (double)blen;
-    double fr = sqrt(se / (double)(fin_n > 0u ? fin_n : 1u));
+    double fr = (em.finite_count > 0u) ? em.finite_rmse : 0.0;
     if (out_comp_x)   *out_comp_x   = cx;
     if (out_fin_rmse) *out_fin_rmse = fr;
     free(blob);
     free(rec);
     scar_physics_tensor_free(&t);
-    return (nan_tot > 0u && kept == nan_tot && scar_isfinite_f64(cx) && scar_isfinite_f64(fr)) ? 0 : -1;
+    return (em.orig_nan_count > 0u && em.nan_preserved == em.orig_nan_count &&
+            scar_isfinite_f64(cx) && scar_isfinite_f64(fr)) ? 0 : -1;
 }
 
 /* Shared DRY helper: 2-pass VQ4 + E8 0-spike POPCNT_NANMASK audit (Bolocam + JWST 2D) */
@@ -1105,20 +1091,16 @@ static int bench_nd_cube_fits(
     if (rc == 0) {
         *out_rmse = calc_rmse_f32(clean_in, rec, cube_raw.numel);
         *out_top32_peak = calc_top32_peak_err_f32(clean_in, rec, cube_raw.numel);
-        double fin_se = 0.0;
-        size_t fin_n = 0u;
-        for (size_t i = 0u; i < cube_raw.numel; ++i) {
-            if (!scar_isfinite_f32(rec[i])) { rc = -1; break; }
-            if (scar_isfinite_f32(cube_raw.data[i])) {
-                double d = (double)cube_raw.data[i] - (double)rec[i];
-                fin_se += d * d;
-                ++fin_n;
-            }
-        }
-        double fin_r = sqrt(fin_se / (double)(fin_n > 0u ? fin_n : 1u));
-        if (out_fin_rmse_opt) *out_fin_rmse_opt = fin_r;
-        if (rc == 0 && (!scar_isfinite_f64(*out_rmse) || !scar_isfinite_f64(*out_top32_peak) || !scar_isfinite_f64(fin_r))) {
+        ScarSciErrorMetrics cm, em;
+        if (scar_sci_eval_metrics_f32(clean_in, rec, cube_raw.numel, &cm) != 0 || cm.spurious_nan_count > 0u ||
+            scar_sci_eval_metrics_f32(cube_raw.data, rec, cube_raw.numel, &em) != 0 || em.spurious_nan_count > 0u) {
             rc = -1;
+        } else {
+            double fin_r = (em.finite_count > 0u) ? em.finite_rmse : 0.0;
+            if (out_fin_rmse_opt) *out_fin_rmse_opt = fin_r;
+            if (!scar_isfinite_f64(*out_rmse) || !scar_isfinite_f64(*out_top32_peak) || !scar_isfinite_f64(fin_r)) {
+                rc = -1;
+            }
         }
     }
     free(clean_in);

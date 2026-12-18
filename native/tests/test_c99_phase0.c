@@ -8574,13 +8574,19 @@ static int test_gate19_dry_waves1to4_p0_regressions(void) {
             CHECK_TRUE(scar_test_all_finite_f32(gs_out, 8u) && gs_out[3] == 1.5f && gs_out[0] == 0.0f,
                        "Gate 19f (ADV-R4 #3): GoldenSlice u_lang==NULL unnormalized leaked NaN/Inf");
 
-            /* ADV-R4 #5: explicit little-endian readers scar_ld_le16 / scar_ld_le_i16 / scar_ld_le32 / scar_ld_le64 */
+            /* ADV-R4 #5: explicit little/big-endian readers scar_ld_le* / scar_ld_be_i* */
             const uint8_t le_bytes[8] = { 0x34u, 0x12u, 0xF0u, 0xFFu, 0x78u, 0x56u, 0x34u, 0x12u };
+            const uint8_t neg_i64[8]  = { 0xE8u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu };
+            const uint8_t be_neg[4]   = { 0xFFu, 0xFFu, 0xFFu, 0xF0u };
             CHECK_TRUE(scar_ld_le16(le_bytes) == 0x1234u &&
                        scar_ld_le_i16(le_bytes + 2u) == (int16_t)-16 &&
                        scar_ld_le32(le_bytes) == 0xFFF01234u &&
-                       scar_ld_le64(le_bytes) == 0x12345678FFF01234ULL,
-                       "Gate 19f (ADV-R4 #5): explicit LE byte readers mismatch");
+                       scar_ld_le_i32(le_bytes) == (int32_t)-1043916 &&
+                       scar_ld_le64(le_bytes) == 0x12345678FFF01234ULL &&
+                       scar_ld_le_i64(neg_i64) == (int64_t)-24 &&
+                       scar_ld_be_i16(be_neg + 2u) == (int16_t)-16 &&
+                       scar_ld_be_i32(be_neg) == (int32_t)-16,
+                       "Gate 19f (ADV-R4 #5): explicit LE/BE byte readers mismatch");
 
             /* ADV-R4 #7: scar_tricompass_build_f32 sanitizes h_prev_io even when h_prev_io == hw */
             float tc_hw[64], tc_orig[64], tc_prev[64], tc_out[192];

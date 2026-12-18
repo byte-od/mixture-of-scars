@@ -425,6 +425,185 @@ static void cli_format_shape_str(const uint64_t* shape, uint32_t ndim, char* buf
     }
 }
 
+typedef struct {
+    const char* var_name;
+    int         use_e8;
+    int         force_raw;
+    float       rel_err;
+    double      abs_tol;
+    int         has_rel_err;
+    int         has_abs_tol;
+    int         has_max_spikes;
+    int         has_rows;
+    int         has_cols;
+    int         has_nd;
+    int         has_scar_rank;
+    int         has_spectral_rank;
+    uint32_t    rows;
+    uint32_t    cols;
+    uint32_t    scar_rank;
+    uint32_t    spectral_rank;
+    uint32_t    max_spikes;
+    uint64_t    nd_shape[SCAR_ND_MAX_DIMS];
+    uint32_t    nd_ndim;
+    uint64_t    nd_prod;
+} ScarCliSciOpts;
+
+static void cli_sci_opts_init(ScarCliSciOpts* o, int default_use_e8) {
+    memset(o, 0, sizeof(*o));
+    o->use_e8 = default_use_e8;
+    o->scar_rank = 8u;
+}
+
+/* Returns 1 if consumed, 0 if unrecognized by common table, -1 on parse error. */
+static int cli_parse_common_sci_flag(int argc, char** argv, int* io_idx, ScarCliSciOpts* o) {
+    const char* arg = argv[*io_idx];
+    if (strcmp(arg, "--vq4") == 0) {
+        o->use_e8 = 0;
+        return 1;
+    }
+    if (strcmp(arg, "--e8") == 0) {
+        o->use_e8 = 1;
+        return 1;
+    }
+    if (strcmp(arg, "--raw") == 0) {
+        o->force_raw = 1;
+        return 1;
+    }
+    if (strcmp(arg, "--var") == 0) {
+        return (cli_parse_var_arg(argc, argv, io_idx, &o->var_name) == 0) ? 1 : -1;
+    }
+    if (strcmp(arg, "--codec") == 0) {
+        return (cli_parse_codec_arg(argc, argv, io_idx, &o->use_e8) == 0) ? 1 : -1;
+    }
+    if (strcmp(arg, "--rel-err") == 0 || strcmp(arg, "--max-rel-err") == 0) {
+        if (*io_idx + 1 >= argc) {
+            fprintf(stderr, "Error: missing value for '%s'\n", arg);
+            return -1;
+        }
+        if (parse_f32_nonneg(arg, argv[++(*io_idx)], &o->rel_err) != 0) return -1;
+        o->has_rel_err = 1;
+        return 1;
+    }
+    if (strcmp(arg, "--abs-tol") == 0) {
+        if (*io_idx + 1 >= argc) {
+            fprintf(stderr, "Error: missing value for '%s'\n", arg);
+            return -1;
+        }
+        if (scar_cli_parse_f64_nonneg("Error:", "--abs-tol", argv[++(*io_idx)], &o->abs_tol) != 0) return -1;
+        o->has_abs_tol = 1;
+        return 1;
+    }
+    if (strcmp(arg, "--max-spikes") == 0) {
+        if (*io_idx + 1 >= argc) {
+            fprintf(stderr, "Error: missing value for '%s'\n", arg);
+            return -1;
+        }
+        if (parse_u32_bounded("--max-spikes", argv[++(*io_idx)], 0u, 0x7FFFFFFFu, &o->max_spikes) != 0) return -1;
+        o->has_max_spikes = 1;
+        return 1;
+    }
+    if (strcmp(arg, "--scar-rank") == 0) {
+        if (*io_idx + 1 >= argc) {
+            fprintf(stderr, "Error: missing value for '%s'\n", arg);
+            return -1;
+        }
+        if (parse_u32_bounded("--scar-rank", argv[++(*io_idx)], 0u, 64u, &o->scar_rank) != 0) return -1;
+        o->has_scar_rank = 1;
+        return 1;
+    }
+    if (strcmp(arg, "--spectral-rank") == 0) {
+        if (*io_idx + 1 >= argc) {
+            fprintf(stderr, "Error: missing value for '%s'\n", arg);
+            return -1;
+        }
+        if (parse_u32_bounded("--spectral-rank", argv[++(*io_idx)], 1u, SCAR_ND_MAX_D0, &o->spectral_rank) != 0) return -1;
+        o->has_spectral_rank = 1;
+        return 1;
+    }
+    if (strcmp(arg, "--rows") == 0) {
+        if (*io_idx + 1 >= argc) {
+            fprintf(stderr, "Error: missing value for '%s'\n", arg);
+            return -1;
+        }
+        if (parse_u32_bounded("--rows", argv[++(*io_idx)], 1u, 0x7FFFFFFFu, &o->rows) != 0) return -1;
+        o->has_rows = 1;
+        return 1;
+    }
+    if (strcmp(arg, "--cols") == 0) {
+        if (*io_idx + 1 >= argc) {
+            fprintf(stderr, "Error: missing value for '%s'\n", arg);
+            return -1;
+        }
+        if (parse_u32_bounded("--cols", argv[++(*io_idx)], 1u, 0x7FFFFFFFu, &o->cols) != 0) return -1;
+        o->has_cols = 1;
+        return 1;
+    }
+    if (strcmp(arg, "--nd") == 0) {
+        if (*io_idx + 1 >= argc) {
+            fprintf(stderr, "Error: missing value for '%s'\n", arg);
+            return -1;
+        }
+        if (parse_nd_shape(argv[++(*io_idx)], o->nd_shape, &o->nd_ndim, &o->nd_prod) != 0) return -1;
+        o->has_nd = 1;
+        return 1;
+    }
+    return 0;
+}
+
+static int cli_validate_common_sci_pre(const ScarCliSciOpts* o, int is_sci2d) {
+    if (o->has_rows != o->has_cols) {
+        fprintf(stderr, "Error: '--rows' and '--cols' must be specified together\n");
+        return -1;
+    }
+    if (o->has_nd && (o->has_rows || is_sci2d)) {
+        fprintf(stderr, "Error: '--nd' cannot be combined with '--rows'/'--cols' or '--sci2d'\n");
+        return -1;
+    }
+    if (o->has_abs_tol && o->has_rel_err) {
+        fprintf(stderr, "Error: '--abs-tol' and '--rel-err' cannot be combined\n");
+        return -1;
+    }
+    if (o->has_max_spikes && (o->has_rel_err || o->has_abs_tol)) {
+        fprintf(stderr, "Error: '--max-spikes' cannot be combined with '--rel-err' or '--abs-tol'\n");
+        return -1;
+    }
+    return 0;
+}
+
+static int cli_validate_common_sci_post(
+    const ScarCliSciOpts* o,
+    size_t numel,
+    int is_zarr,
+    const char* nd_d0_hint
+) {
+    if (o->has_rows && (uint64_t)o->rows * (uint64_t)o->cols != (uint64_t)numel) {
+        fprintf(stderr, "Error: --rows (%u) * --cols (%u) != input element count (%zu)\n",
+                o->rows, o->cols, numel);
+        return -1;
+    }
+    if (o->has_nd && o->nd_prod != (uint64_t)numel) {
+        fprintf(stderr, "Error: --nd product (%llu) != input element count (%zu)\n",
+                (unsigned long long)o->nd_prod, numel);
+        return -1;
+    }
+    if (o->has_spectral_rank && !o->has_nd) {
+        fprintf(stderr, "Error: '--spectral-rank' requires 3D/4D input or '--nd'\n");
+        return -1;
+    }
+    if (o->has_nd && !is_zarr && o->nd_shape[0] > (uint64_t)SCAR_ND_MAX_D0) {
+        fprintf(stderr, "Error: leading axis shape[0]=%llu exceeds SCARNDv1 limit SCAR_ND_MAX_D0=%u (%s)\n",
+                (unsigned long long)o->nd_shape[0], SCAR_ND_MAX_D0, nd_d0_hint);
+        return -1;
+    }
+    if (o->has_spectral_rank && (uint64_t)o->spectral_rank > o->nd_shape[0]) {
+        fprintf(stderr, "Error: '--spectral-rank' (%u) exceeds leading axis shape[0] (%llu)\n",
+                o->spectral_rank, (unsigned long long)o->nd_shape[0]);
+        return -1;
+    }
+    return 0;
+}
+
 static int cmd_bench_file(int argc, char** argv) {
     if (argc == 3 && scar_cli_is_help_arg(argv[2])) {
         print_usage(argv[0]);
@@ -435,99 +614,26 @@ static int cmd_bench_file(int argc, char** argv) {
         return 1;
     }
     const char* in_path = argv[2];
-    const char* var_name = NULL;
     const char* out_path = NULL;
-    int use_e8 = 0; /* Paper 1 default scientific codec: D4_VQ4 */
     int lossless = 0;
-    int force_raw = 0;
-    float rel_err = 0.0f;
-    double abs_tol = 0.0;
-    int has_rel_err = 0, has_abs_tol = 0, has_max_spikes = 0;
-    int has_rows = 0, has_cols = 0, has_nd = 0, has_scar_rank = 0, has_spectral_rank = 0;
-    uint32_t rows = 0u, cols = 0u, scar_rank = 8u, spectral_rank = 0u, max_spikes = 0u;
     uint32_t gather_iters = 4096u;
-    uint64_t nd_shape[SCAR_ND_MAX_DIMS];
-    uint32_t nd_ndim = 0u;
-    uint64_t nd_prod = 0ULL;
-    memset(nd_shape, 0, sizeof(nd_shape));
+    ScarCliSciOpts o;
+    cli_sci_opts_init(&o, 0); /* Paper 1 default scientific codec: D4_VQ4 */
 
     for (int i = 3; i < argc; ++i) {
         if (scar_cli_is_help_arg(argv[i])) {
             print_usage(argv[0]);
             return 0;
-        } else if (strcmp(argv[i], "--vq4") == 0) {
-            use_e8 = 0;
-        } else if (strcmp(argv[i], "--e8") == 0) {
-            use_e8 = 1;
-        } else if (strcmp(argv[i], "--codec") == 0) {
-            if (cli_parse_codec_arg(argc, argv, &i, &use_e8) != 0) return 1;
-        } else if (strcmp(argv[i], "--lossless") == 0) {
+        }
+        int common_rc = cli_parse_common_sci_flag(argc, argv, &i, &o);
+        if (common_rc < 0) return 1;
+        if (common_rc > 0) continue;
+        if (strcmp(argv[i], "--lossless") == 0) {
             lossless = 1;
-        } else if (strcmp(argv[i], "--raw") == 0) {
-            force_raw = 1;
-        } else if (strcmp(argv[i], "--var") == 0) {
-            if (cli_parse_var_arg(argc, argv, &i, &var_name) != 0) return 1;
         } else if (strcmp(argv[i], "--out") == 0) {
             if (scar_cli_parse_path_arg("Error:", "--out", argc, argv, &i, &out_path) != 0) {
                 return 1;
             }
-        } else if (strcmp(argv[i], "--rel-err") == 0 || strcmp(argv[i], "--max-rel-err") == 0) {
-            const char* fl = argv[i];
-            if (i + 1 >= argc) {
-                fprintf(stderr, "Error: missing value for '%s'\n", fl);
-                return 1;
-            }
-            if (parse_f32_nonneg(fl, argv[++i], &rel_err) != 0) return 1;
-            has_rel_err = 1;
-        } else if (strcmp(argv[i], "--abs-tol") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
-                return 1;
-            }
-            if (scar_cli_parse_f64_nonneg("Error:", "--abs-tol", argv[++i], &abs_tol) != 0) return 1;
-            has_abs_tol = 1;
-        } else if (strcmp(argv[i], "--max-spikes") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
-                return 1;
-            }
-            if (parse_u32_bounded("--max-spikes", argv[++i], 0u, 0x7FFFFFFFu, &max_spikes) != 0) return 1;
-            has_max_spikes = 1;
-        } else if (strcmp(argv[i], "--scar-rank") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
-                return 1;
-            }
-            if (parse_u32_bounded("--scar-rank", argv[++i], 0u, 64u, &scar_rank) != 0) return 1;
-            has_scar_rank = 1;
-        } else if (strcmp(argv[i], "--spectral-rank") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
-                return 1;
-            }
-            if (parse_u32_bounded("--spectral-rank", argv[++i], 1u, SCAR_ND_MAX_D0, &spectral_rank) != 0) return 1;
-            has_spectral_rank = 1;
-        } else if (strcmp(argv[i], "--rows") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
-                return 1;
-            }
-            if (parse_u32_bounded("--rows", argv[++i], 1u, 0x7FFFFFFFu, &rows) != 0) return 1;
-            has_rows = 1;
-        } else if (strcmp(argv[i], "--cols") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
-                return 1;
-            }
-            if (parse_u32_bounded("--cols", argv[++i], 1u, 0x7FFFFFFFu, &cols) != 0) return 1;
-            has_cols = 1;
-        } else if (strcmp(argv[i], "--nd") == 0) {
-            if (i + 1 >= argc) {
-                fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
-                return 1;
-            }
-            if (parse_nd_shape(argv[++i], nd_shape, &nd_ndim, &nd_prod) != 0) return 1;
-            has_nd = 1;
         } else if (strcmp(argv[i], "--gather-iters") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
@@ -540,32 +646,17 @@ static int cmd_bench_file(int argc, char** argv) {
         }
     }
 
-    if (has_rows != has_cols) {
-        fprintf(stderr, "Error: '--rows' and '--cols' must be specified together\n");
-        return 1;
-    }
-    if (has_nd && has_rows) {
-        fprintf(stderr, "Error: '--nd' cannot be combined with '--rows'/'--cols'\n");
-        return 1;
-    }
-    if (has_rel_err && rel_err == 0.0f) {
+    if (cli_validate_common_sci_pre(&o, 0) != 0) return 1;
+    if (o.has_rel_err && o.rel_err == 0.0f) {
         fprintf(stderr, "Error: '--rel-err 0' is not valid in `bench-file` (use '--lossless' for 0-ULP exact mode)\n");
         return 1;
     }
-    if (has_abs_tol && abs_tol == 0.0) {
+    if (o.has_abs_tol && o.abs_tol == 0.0) {
         fprintf(stderr, "Error: '--abs-tol 0' is not valid in `bench-file` (use '--lossless' for 0-ULP exact mode)\n");
         return 1;
     }
-    if (lossless && (has_rel_err || has_abs_tol || has_max_spikes)) {
+    if (lossless && (o.has_rel_err || o.has_abs_tol || o.has_max_spikes)) {
         fprintf(stderr, "Error: '--lossless' cannot be combined with '--rel-err', '--abs-tol', or '--max-spikes'\n");
-        return 1;
-    }
-    if (has_abs_tol && has_rel_err) {
-        fprintf(stderr, "Error: '--abs-tol' and '--rel-err' cannot be combined\n");
-        return 1;
-    }
-    if (has_max_spikes && (has_rel_err || has_abs_tol)) {
-        fprintf(stderr, "Error: '--max-spikes' cannot be combined with '--rel-err' or '--abs-tol'\n");
         return 1;
     }
     if (out_path != NULL && scar_paths_may_alias(in_path, out_path)) {
@@ -574,54 +665,29 @@ static int cmd_bench_file(int argc, char** argv) {
     }
 
     ScarCliLoadedInput inp;
-    if (cli_load_input_array(in_path, var_name, force_raw, &inp) != 0) {
+    if (cli_load_input_array(in_path, o.var_name, o.force_raw, &inp) != 0) {
         return 1;
     }
 
     if (cli_autoroute_scientific_shape(
-            &inp, &has_rows, &has_cols, &rows, &cols, NULL,
-            &has_nd, nd_shape, &nd_ndim, &nd_prod) != 0) {
+            &inp, &o.has_rows, &o.has_cols, &o.rows, &o.cols, NULL,
+            &o.has_nd, o.nd_shape, &o.nd_ndim, &o.nd_prod) != 0) {
+        cli_loaded_input_free(&inp);
+        return 1;
+    }
+    if (cli_validate_common_sci_post(&o, inp.numel, 0,
+            "pass --rows <R> --cols <C> to benchmark as 2D SC2DSCAR v2") != 0) {
+        cli_loaded_input_free(&inp);
+        return 1;
+    }
+    if (!o.has_rows && !o.has_nd &&
+        (o.has_abs_tol || o.has_max_spikes || o.has_scar_rank || o.has_spectral_rank)) {
+        fprintf(stderr, "Error: '--abs-tol', '--max-spikes', '--scar-rank', and '--spectral-rank' require 2D/3D+ input (or --rows/--cols / --nd)\n");
         cli_loaded_input_free(&inp);
         return 1;
     }
 
-    if (has_rows && (uint64_t)rows * (uint64_t)cols != (uint64_t)inp.numel) {
-        fprintf(stderr, "Error: --rows (%u) * --cols (%u) != input element count (%zu)\n", rows, cols, inp.numel);
-        cli_loaded_input_free(&inp);
-        return 1;
-    }
-    if (has_nd && nd_prod != (uint64_t)inp.numel) {
-        fprintf(stderr, "Error: --nd product (%llu) != input element count (%zu)\n",
-                (unsigned long long)nd_prod, inp.numel);
-        cli_loaded_input_free(&inp);
-        return 1;
-    }
-    if (!has_rows && !has_nd) {
-        if (has_abs_tol || has_max_spikes || has_scar_rank || has_spectral_rank) {
-            fprintf(stderr, "Error: '--abs-tol', '--max-spikes', '--scar-rank', and '--spectral-rank' require 2D/3D+ input (or --rows/--cols / --nd)\n");
-            cli_loaded_input_free(&inp);
-            return 1;
-        }
-    }
-    if (has_spectral_rank && !has_nd) {
-        fprintf(stderr, "Error: '--spectral-rank' requires 3D/4D input or '--nd'\n");
-        cli_loaded_input_free(&inp);
-        return 1;
-    }
-    if (has_nd && nd_shape[0] > (uint64_t)SCAR_ND_MAX_D0) {
-        fprintf(stderr, "Error: leading axis shape[0]=%llu exceeds SCARNDv1 limit SCAR_ND_MAX_D0=%u (pass --rows <R> --cols <C> to benchmark as 2D SC2DSCAR v2)\n",
-                (unsigned long long)nd_shape[0], SCAR_ND_MAX_D0);
-        cli_loaded_input_free(&inp);
-        return 1;
-    }
-    if (has_spectral_rank && (uint64_t)spectral_rank > nd_shape[0]) {
-        fprintf(stderr, "Error: '--spectral-rank' (%u) exceeds leading axis shape[0] (%llu)\n",
-                spectral_rank, (unsigned long long)nd_shape[0]);
-        cli_loaded_input_free(&inp);
-        return 1;
-    }
-
-    const uint32_t sci_codec = use_e8 ? SCAR_SCI2D_CODEC_GOSSET_E8 : SCAR_SCI2D_CODEC_D4_VQ4;
+    const uint32_t sci_codec = o.use_e8 ? SCAR_SCI2D_CODEC_GOSSET_E8 : SCAR_SCI2D_CODEC_D4_VQ4;
     const size_t raw_bytes = inp.numel * sizeof(float);
     uint8_t* enc_buf = NULL;
     size_t enc_len = 0u;
@@ -642,33 +708,33 @@ static int cmd_bench_file(int argc, char** argv) {
     uint64_t eff_shape[SCAR_ND_MAX_DIMS];
     uint32_t eff_ndim = 1u;
 
-    if (has_nd) {
+    if (o.has_nd) {
         container_label = "SCARNDv1 (3D/N-D)";
-        eff_ndim = nd_ndim;
-        for (uint32_t d = 0u; d < nd_ndim; ++d) eff_shape[d] = nd_shape[d];
-        uint32_t d0 = (uint32_t)nd_shape[0];
-        uint32_t srank = has_spectral_rank
-            ? spectral_rank
+        eff_ndim = o.nd_ndim;
+        for (uint32_t d = 0u; d < o.nd_ndim; ++d) eff_shape[d] = o.nd_shape[d];
+        uint32_t d0 = (uint32_t)o.nd_shape[0];
+        uint32_t srank = o.has_spectral_rank
+            ? o.spectral_rank
             : (lossless ? ((d0 <= 16u) ? d0 : 16u)
                         : ((d0 >= 4u) ? ((d0 / 2u < 16u) ? (d0 / 2u) : 16u) : d0));
         if (srank == 0u) srank = 1u;
         ScarNDConfig ncfg;
         scar_nd_default_config(&ncfg, srank, sci_codec);
-        ncfg.spatial_cfg.max_scar_rank = scar_rank;
-        ncfg.max_3d_spikes = has_max_spikes ? max_spikes : 0u;
-        ncfg.spatial_cfg.max_point_spikes = has_max_spikes ? max_spikes : 0u;
-        ncfg.spatial_cfg.max_rel_err = rel_err;
-        ncfg.spatial_cfg.abs_tolerance = abs_tol;
+        ncfg.spatial_cfg.max_scar_rank = o.scar_rank;
+        ncfg.max_3d_spikes = o.has_max_spikes ? o.max_spikes : 0u;
+        ncfg.spatial_cfg.max_point_spikes = o.has_max_spikes ? o.max_spikes : 0u;
+        ncfg.spatial_cfg.max_rel_err = o.rel_err;
+        ncfg.spatial_cfg.abs_tolerance = o.abs_tol;
         ncfg.spatial_cfg.exact_lossless = lossless ? 1 : 0;
 
-        size_t cap = scar_nd_max_encoded_bytes(nd_shape, nd_ndim, &ncfg);
+        size_t cap = scar_nd_max_encoded_bytes(o.nd_shape, o.nd_ndim, &ncfg);
         enc_buf = (cap > 0u) ? (uint8_t*)malloc(cap) : NULL;
         if (!enc_buf) {
             fprintf(stderr, "Error: failed sizing/allocating SCARNDv1 buffer\n");
             goto cleanup;
         }
         double t0 = scar_monotonic_seconds();
-        enc_len = scar_nd_encode_to_buf(inp.data, nd_shape, nd_ndim, &ncfg, NULL, enc_buf, cap);
+        enc_len = scar_nd_encode_to_buf(inp.data, o.nd_shape, o.nd_ndim, &ncfg, NULL, enc_buf, cap);
         t_enc_s = scar_monotonic_seconds() - t0;
         if (enc_len == 0u) {
             fprintf(stderr, "Error: SCARNDv1 encode failed\n");
@@ -722,27 +788,27 @@ static int cmd_bench_file(int argc, char** argv) {
         gather_us = (tg_s * 1e6) / (double)gather_iters;
         gather_mode = 2;
         strip_d0 = nv.d0;
-    } else if (has_rows) {
+    } else if (o.has_rows) {
         container_label = "SC2DSCAR v2 (2D)";
         eff_ndim = 2u;
-        eff_shape[0] = (uint64_t)rows;
-        eff_shape[1] = (uint64_t)cols;
+        eff_shape[0] = (uint64_t)o.rows;
+        eff_shape[1] = (uint64_t)o.cols;
         ScarSci2DConfig scfg;
         scar_sci2d_default_config(&scfg, sci_codec);
-        scfg.max_scar_rank = scar_rank;
-        scfg.max_point_spikes = has_max_spikes ? max_spikes : 0u;
-        scfg.max_rel_err = rel_err;
-        scfg.abs_tolerance = abs_tol;
+        scfg.max_scar_rank = o.scar_rank;
+        scfg.max_point_spikes = o.has_max_spikes ? o.max_spikes : 0u;
+        scfg.max_rel_err = o.rel_err;
+        scfg.abs_tolerance = o.abs_tol;
         scfg.exact_lossless = lossless ? 1 : 0;
 
-        size_t cap = scar_sci2d_max_encoded_bytes(rows, cols, &scfg);
+        size_t cap = scar_sci2d_max_encoded_bytes(o.rows, o.cols, &scfg);
         enc_buf = (cap > 0u) ? (uint8_t*)malloc(cap) : NULL;
         if (!enc_buf) {
             fprintf(stderr, "Error: failed sizing/allocating SC2DSCAR v2 buffer\n");
             goto cleanup;
         }
         double t0 = scar_monotonic_seconds();
-        enc_len = scar_sci2d_encode_to_buf(inp.data, rows, cols, &scfg, NULL, enc_buf, cap);
+        enc_len = scar_sci2d_encode_to_buf(inp.data, o.rows, o.cols, &scfg, NULL, enc_buf, cap);
         t_enc_s = scar_monotonic_seconds() - t0;
         if (enc_len == 0u) {
             fprintf(stderr, "Error: SC2DSCAR v2 encode failed\n");
@@ -778,18 +844,18 @@ static int cmd_bench_file(int argc, char** argv) {
         }
         double tg_s = scar_monotonic_seconds() - tg0;
         /* Verify tail-safe bitwise parity against full decode (including zero-padded tail on non-mult64 cols) */
-        if (cli_verify_sci2d_blk64_parity(blk64, dec_buf, cols, last_r, last_cb, "O(1) gather") != 0) {
+        if (cli_verify_sci2d_blk64_parity(blk64, dec_buf, o.cols, last_r, last_cb, "O(1) gather") != 0) {
             goto cleanup;
         }
         /* Also explicitly verify the final partial edge block when cols % 64 != 0 */
-        if ((cols & 63u) != 0u) {
-            uint32_t edge_r = rows - 1u;
+        if ((o.cols & 63u) != 0u) {
+            uint32_t edge_r = o.rows - 1u;
             uint32_t edge_cb = bv.blocks_per_row - 1u;
             if (scar_v6_read_2d_block_o1(&bv, edge_r, edge_cb, blk64) != 0) {
                 fprintf(stderr, "Error: SC2DSCAR v2 edge-block O(1) gather failed\n");
                 goto cleanup;
             }
-            if (cli_verify_sci2d_blk64_parity(blk64, dec_buf, cols, edge_r, edge_cb, "edge-block") != 0) {
+            if (cli_verify_sci2d_blk64_parity(blk64, dec_buf, o.cols, edge_r, edge_cb, "edge-block") != 0) {
                 goto cleanup;
             }
         }
@@ -798,7 +864,7 @@ static int cmd_bench_file(int argc, char** argv) {
     } else {
         eff_ndim = 1u;
         eff_shape[0] = (uint64_t)inp.numel;
-        float eff_rel = lossless ? 0.0f : ((has_rel_err && rel_err > 0.0f) ? rel_err : 1.0f);
+        float eff_rel = lossless ? 0.0f : ((o.has_rel_err && o.rel_err > 0.0f) ? o.rel_err : 1.0f);
         size_t cap = scar_v6_max_encoded_bytes(inp.numel);
         enc_buf = (cap > 0u) ? (uint8_t*)malloc(cap) : NULL;
         if (!enc_buf) {
@@ -806,7 +872,7 @@ static int cmd_bench_file(int argc, char** argv) {
             goto cleanup;
         }
         double t0 = scar_monotonic_seconds();
-        enc_len = scar_v6_encode_f32_to_buf(inp.data, inp.numel, use_e8, eff_rel, enc_buf, cap);
+        enc_len = scar_v6_encode_f32_to_buf(inp.data, inp.numel, o.use_e8, eff_rel, enc_buf, cap);
         t_enc_s = scar_monotonic_seconds() - t0;
         if (enc_len == 0u) {
             fprintf(stderr, "Error: .scar v6 1D encode failed\n");
@@ -839,10 +905,10 @@ static int cmd_bench_file(int argc, char** argv) {
     printf("Shape       : [%s] (%zu float32 elements, %zu B raw)\n", shape_str, inp.numel, raw_bytes);
     printf("Container   : %s | Codec: %s | Mode: %s\n",
            container_label,
-           use_e8 ? "GOSSET_E8" : "D4_VQ4",
+           o.use_e8 ? "GOSSET_E8" : "D4_VQ4",
            lossless ? "0-ULP lossless"
-                    : (has_abs_tol && abs_tol > 0.0 ? "strict L_inf abs-tol"
-                                                    : (has_rel_err && rel_err > 0.0f ? "bounded rel-err" : "lossy scientific")));
+                    : (o.has_abs_tol && o.abs_tol > 0.0 ? "strict L_inf abs-tol"
+                                                        : (o.has_rel_err && o.rel_err > 0.0f ? "bounded rel-err" : "lossy scientific")));
     printf("Compression : %zu B -> %zu B (%.2fx, %.3f bpp) | CRC32: OK\n", raw_bytes, enc_len, ratio, bpp);
     printf("Throughput  : encode %.2f ms (%.1f MB/s) | decode %.2f ms (%.1f MB/s)\n",
            t_enc_s * 1e3, enc_mbs, t_dec_s * 1e3, dec_mbs);
@@ -938,137 +1004,34 @@ int main(int argc, char** argv) {
         }
         const char* in_path = argv[2];
         const char* out_path = argv[3];
-        const char* var_name = NULL;
-        int use_e8 = 1;
-        int force_raw = 0;
-        float rel_err = 0.0f;
-        double abs_tol = 0.0;
-        int has_rows = 0, has_cols = 0, has_scar_rank = 0, has_spectral_rank = 0;
-        int has_rel_err = 0, has_abs_tol = 0, is_sci2d = 0, has_nd = 0, is_zarr = 0, has_max_spikes = 0;
-        uint32_t rows = 0u, cols = 0u, scar_rank = 8u, spectral_rank = 0u, max_spikes = 0u;
-        uint64_t nd_shape[SCAR_ND_MAX_DIMS];
-        uint32_t nd_ndim = 0u;
-        uint64_t nd_prod = 0ULL;
-        memset(nd_shape, 0, sizeof(nd_shape));
+        int is_sci2d = 0, is_zarr = 0;
+        ScarCliSciOpts o;
+        cli_sci_opts_init(&o, 1);
         for (int i = 4; i < argc; ++i) {
             if (scar_cli_is_help_arg(argv[i])) {
                 print_usage(argv[0]);
                 return 0;
-            } else if (strcmp(argv[i], "--vq4") == 0) {
-                use_e8 = 0;
-            } else if (strcmp(argv[i], "--e8") == 0) {
-                use_e8 = 1;
-            } else if (strcmp(argv[i], "--raw") == 0) {
-                force_raw = 1;
-            } else if (strcmp(argv[i], "--var") == 0) {
-                if (cli_parse_var_arg(argc, argv, &i, &var_name) != 0) return 1;
-            } else if (strcmp(argv[i], "--codec") == 0) {
-                if (cli_parse_codec_arg(argc, argv, &i, &use_e8) != 0) return 1;
-            } else if (strcmp(argv[i], "--rel-err") == 0 || strcmp(argv[i], "--max-rel-err") == 0) {
-                const char* fl = argv[i];
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "Error: missing value for '%s'\n", fl);
-                    return 1;
-                }
-                if (parse_f32_nonneg(fl, argv[++i], &rel_err) != 0) {
-                    return 1;
-                }
-                has_rel_err = 1;
-            } else if (strcmp(argv[i], "--abs-tol") == 0) {
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
-                    return 1;
-                }
-                if (scar_cli_parse_f64_nonneg("Error:", "--abs-tol", argv[++i], &abs_tol) != 0) {
-                    return 1;
-                }
-                has_abs_tol = 1;
-            } else if (strcmp(argv[i], "--sci2d") == 0 || strcmp(argv[i], "--o1-gather") == 0) {
+            }
+            int common_rc = cli_parse_common_sci_flag(argc, argv, &i, &o);
+            if (common_rc < 0) return 1;
+            if (common_rc > 0) continue;
+            if (strcmp(argv[i], "--sci2d") == 0 || strcmp(argv[i], "--o1-gather") == 0) {
                 is_sci2d = 1;
             } else if (strcmp(argv[i], "--zarr") == 0) {
                 is_zarr = 1;
-            } else if (strcmp(argv[i], "--nd") == 0) {
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
-                    return 1;
-                }
-                if (parse_nd_shape(argv[++i], nd_shape, &nd_ndim, &nd_prod) != 0) {
-                    return 1;
-                }
-                has_nd = 1;
-            } else if (strcmp(argv[i], "--rows") == 0) {
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
-                    return 1;
-                }
-                if (parse_u32_bounded("--rows", argv[++i], 1u, 0x7FFFFFFFu, &rows) != 0) {
-                    return 1;
-                }
-                has_rows = 1;
-            } else if (strcmp(argv[i], "--cols") == 0) {
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
-                    return 1;
-                }
-                if (parse_u32_bounded("--cols", argv[++i], 1u, 0x7FFFFFFFu, &cols) != 0) {
-                    return 1;
-                }
-                has_cols = 1;
-            } else if (strcmp(argv[i], "--scar-rank") == 0) {
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
-                    return 1;
-                }
-                if (parse_u32_bounded("--scar-rank", argv[++i], 0u, 64u, &scar_rank) != 0) {
-                    return 1;
-                }
-                has_scar_rank = 1;
-            } else if (strcmp(argv[i], "--spectral-rank") == 0) {
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
-                    return 1;
-                }
-                if (parse_u32_bounded("--spectral-rank", argv[++i], 1u, SCAR_ND_MAX_D0, &spectral_rank) != 0) {
-                    return 1;
-                }
-                has_spectral_rank = 1;
-            } else if (strcmp(argv[i], "--max-spikes") == 0) {
-                if (i + 1 >= argc) {
-                    fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
-                    return 1;
-                }
-                if (parse_u32_bounded("--max-spikes", argv[++i], 0u, 0x7FFFFFFFu, &max_spikes) != 0) {
-                    return 1;
-                }
-                has_max_spikes = 1;
             } else {
                 fprintf(stderr, "Error: unknown argument '%s'\n", argv[i]);
                 return 1;
             }
         }
         /* Pre-load syntax & mutual-exclusion checks + Law-10 anti-aliasing BEFORE opening any file */
-        if (has_rows != has_cols) {
-            fprintf(stderr, "Error: '--rows' and '--cols' must be specified together\n");
-            return 1;
-        }
-        if (has_nd && (has_rows || is_sci2d)) {
-            fprintf(stderr, "Error: '--nd' cannot be combined with '--rows'/'--cols' or '--sci2d'\n");
-            return 1;
-        }
-        if (has_max_spikes && is_zarr) {
+        if (cli_validate_common_sci_pre(&o, is_sci2d) != 0) return 1;
+        if (o.has_max_spikes && is_zarr) {
             fprintf(stderr, "Error: '--max-spikes' cannot be combined with '--zarr'\n");
             return 1;
         }
-        if (has_spectral_rank && is_zarr) {
+        if (o.has_spectral_rank && is_zarr) {
             fprintf(stderr, "Error: '--spectral-rank' cannot be combined with '--zarr'\n");
-            return 1;
-        }
-        if (has_abs_tol && has_rel_err) {
-            fprintf(stderr, "Error: '--abs-tol' and '--rel-err' cannot be combined\n");
-            return 1;
-        }
-        if (has_max_spikes && (has_rel_err || has_abs_tol)) {
-            fprintf(stderr, "Error: '--max-spikes' cannot be combined with '--rel-err' or '--abs-tol'\n");
             return 1;
         }
         if (scar_paths_may_alias(in_path, out_path)) {
@@ -1078,80 +1041,57 @@ int main(int argc, char** argv) {
         }
 
         ScarCliLoadedInput inp;
-        if (cli_load_input_array(in_path, var_name, force_raw, &inp) != 0) {
+        if (cli_load_input_array(in_path, o.var_name, o.force_raw, &inp) != 0) {
             return 1;
         }
 
         /* Auto-route self-describing FITS / NetCDF-3 / .npy shapes when user did not pass explicit shape */
         if (cli_autoroute_scientific_shape(
-                &inp, &has_rows, &has_cols, &rows, &cols, &is_sci2d,
-                &has_nd, nd_shape, &nd_ndim, &nd_prod) != 0) {
+                &inp, &o.has_rows, &o.has_cols, &o.rows, &o.cols, &is_sci2d,
+                &o.has_nd, o.nd_shape, &o.nd_ndim, &o.nd_prod) != 0) {
             cli_loaded_input_free(&inp);
             return 1;
         }
 
         /* Post-load shape & mode validation (preserves 100% raw .bin fail-closed behavior) */
-        if (is_sci2d && !has_rows) {
+        if (is_sci2d && !o.has_rows) {
             fprintf(stderr, "Error: '--sci2d'/'--o1-gather' requires both '--rows' and '--cols'\n");
             cli_loaded_input_free(&inp);
             return 1;
         }
-        if (has_scar_rank && !has_rows && !has_nd) {
+        if (o.has_scar_rank && !o.has_rows && !o.has_nd) {
             fprintf(stderr, "Error: '--scar-rank' requires '--rows'/'--cols' or '--nd'\n");
             cli_loaded_input_free(&inp);
             return 1;
         }
-        if (has_spectral_rank && !has_nd) {
-            fprintf(stderr, "Error: '--spectral-rank' requires 3D/4D input or '--nd'\n");
-            cli_loaded_input_free(&inp);
-            return 1;
-        }
-        if (has_abs_tol && !is_sci2d && !has_nd && !is_zarr) {
+        if (o.has_abs_tol && !is_sci2d && !o.has_nd && !is_zarr) {
             fprintf(stderr, "Error: '--abs-tol' requires '--sci2d', '--nd', or '--zarr'\n");
             cli_loaded_input_free(&inp);
             return 1;
         }
-        if (has_max_spikes && !is_sci2d && !has_nd) {
+        if (o.has_max_spikes && !is_sci2d && !o.has_nd) {
             fprintf(stderr, "Error: '--max-spikes' requires '--sci2d' or '--nd'\n");
             cli_loaded_input_free(&inp);
             return 1;
         }
         size_t numel = inp.numel;
+        if (cli_validate_common_sci_post(&o, numel, is_zarr,
+                "use '--zarr' or explicit '--rows <R> --cols <C>'") != 0) {
+            cli_loaded_input_free(&inp);
+            return 1;
+        }
         int rc = 0;
-        if (has_rows && (uint64_t)rows * (uint64_t)cols != (uint64_t)numel) {
-            cli_loaded_input_free(&inp);
-            fprintf(stderr, "Error: --rows (%u) * --cols (%u) != input float32 count (%zu)\n", rows, cols, numel);
-            return 1;
-        }
-        if (has_nd && nd_prod != (uint64_t)numel) {
-            cli_loaded_input_free(&inp);
-            fprintf(stderr, "Error: --nd product (%llu) != input float32 count (%zu)\n",
-                    (unsigned long long)nd_prod, numel);
-            return 1;
-        }
-        if (has_nd && !is_zarr && nd_shape[0] > (uint64_t)SCAR_ND_MAX_D0) {
-            cli_loaded_input_free(&inp);
-            fprintf(stderr, "Error: leading axis shape[0]=%llu exceeds SCARNDv1 limit SCAR_ND_MAX_D0=%u (use '--zarr' or explicit '--rows <R> --cols <C>')\n",
-                    (unsigned long long)nd_shape[0], SCAR_ND_MAX_D0);
-            return 1;
-        }
-        if (has_spectral_rank && (uint64_t)spectral_rank > nd_shape[0]) {
-            cli_loaded_input_free(&inp);
-            fprintf(stderr, "Error: '--spectral-rank' (%u) exceeds leading axis shape[0] (%llu)\n",
-                    spectral_rank, (unsigned long long)nd_shape[0]);
-            return 1;
-        }
-        const uint32_t sci_codec = use_e8 ? SCAR_SCI2D_CODEC_GOSSET_E8 : SCAR_SCI2D_CODEC_D4_VQ4;
+        const uint32_t sci_codec = o.use_e8 ? SCAR_SCI2D_CODEC_GOSSET_E8 : SCAR_SCI2D_CODEC_D4_VQ4;
         if (is_zarr) {
-            if (has_nd || is_sci2d || (has_abs_tol && abs_tol > 0.0)) {
+            if (o.has_nd || is_sci2d || (o.has_abs_tol && o.abs_tol > 0.0)) {
                 uint64_t zshape[SCAR_ND_MAX_DIMS];
                 uint32_t zndim = 1u;
-                if (has_nd) {
-                    memcpy(zshape, nd_shape, (size_t)nd_ndim * sizeof(uint64_t));
-                    zndim = nd_ndim;
-                } else if (has_rows) {
-                    zshape[0] = (uint64_t)rows;
-                    zshape[1] = (uint64_t)cols;
+                if (o.has_nd) {
+                    memcpy(zshape, o.nd_shape, (size_t)o.nd_ndim * sizeof(uint64_t));
+                    zndim = o.nd_ndim;
+                } else if (o.has_rows) {
+                    zshape[0] = (uint64_t)o.rows;
+                    zshape[1] = (uint64_t)o.cols;
                     zndim = 2u;
                 } else {
                     zshape[0] = (uint64_t)numel;
@@ -1160,10 +1100,10 @@ int main(int argc, char** argv) {
                 ScarStrideView sv;
                 ScarSci2DConfig scfg;
                 scar_sci2d_default_config(&scfg, sci_codec);
-                if (has_scar_rank) scfg.max_scar_rank = scar_rank;
-                scfg.max_rel_err = rel_err;
-                scfg.abs_tolerance = abs_tol;
-                int exact_lossless = ((!has_abs_tol || abs_tol == 0.0) && rel_err == 0.0f) ? 1 : 0;
+                if (o.has_scar_rank) scfg.max_scar_rank = o.scar_rank;
+                scfg.max_rel_err = o.rel_err;
+                scfg.abs_tolerance = o.abs_tol;
+                int exact_lossless = ((!o.has_abs_tol || o.abs_tol == 0.0) && o.rel_err == 0.0f) ? 1 : 0;
                 if (scar_stride_view_init_contiguous(&sv, (void*)(uintptr_t)inp.data, zshape, zndim, SCAR_ZARR_DTYPE_F32, 0) != 0) {
                     rc = -1;
                 } else {
@@ -1175,14 +1115,14 @@ int main(int argc, char** argv) {
                     rc = (nw > 0u) ? write_bytes_to_file(out_path, out_b, nw) : -1;
                     free(out_b);
                 }
-            } else if (has_rows) {
-                size_t cap = scar_v6_max_encoded_2d_bytes(rows, cols, scar_rank);
+            } else if (o.has_rows) {
+                size_t cap = scar_v6_max_encoded_2d_bytes(o.rows, o.cols, o.scar_rank);
                 if (cap == 0u || scar_checked_add_sz(cap, 64u, &cap) != 0) {
                     rc = -1;
                 } else {
                     uint8_t* out_b = (uint8_t*)malloc(cap);
                     size_t nw = (out_b != NULL)
-                        ? scar_zarr3_encode_2d_f32(inp.data, rows, cols, use_e8, scar_rank, rel_err, out_b, cap)
+                        ? scar_zarr3_encode_2d_f32(inp.data, o.rows, o.cols, o.use_e8, o.scar_rank, o.rel_err, out_b, cap)
                         : 0u;
                     rc = (nw > 0u) ? write_bytes_to_file(out_path, out_b, nw) : -1;
                     free(out_b);
@@ -1194,54 +1134,54 @@ int main(int argc, char** argv) {
                 } else {
                     uint8_t* out_b = (uint8_t*)malloc(cap);
                     size_t nw = (out_b != NULL)
-                        ? scar_zarr3_encode_f32(inp.data, numel, use_e8, rel_err, out_b, cap)
+                        ? scar_zarr3_encode_f32(inp.data, numel, o.use_e8, o.rel_err, out_b, cap)
                         : 0u;
                     rc = (nw > 0u) ? write_bytes_to_file(out_path, out_b, nw) : -1;
                     free(out_b);
                 }
             }
-        } else if (has_nd) {
-            uint32_t srank = has_spectral_rank
-                ? spectral_rank
-                : ((nd_shape[0] <= 16ULL) ? (uint32_t)nd_shape[0] : 16u);
+        } else if (o.has_nd) {
+            uint32_t srank = o.has_spectral_rank
+                ? o.spectral_rank
+                : ((o.nd_shape[0] <= 16ULL) ? (uint32_t)o.nd_shape[0] : 16u);
             ScarNDConfig ncfg;
             scar_nd_default_config(&ncfg, srank, sci_codec);
-            if (has_scar_rank) ncfg.spatial_cfg.max_scar_rank = scar_rank;
-            if (has_max_spikes) {
-                ncfg.max_3d_spikes = max_spikes;
-                ncfg.spatial_cfg.max_point_spikes = max_spikes;
+            if (o.has_scar_rank) ncfg.spatial_cfg.max_scar_rank = o.scar_rank;
+            if (o.has_max_spikes) {
+                ncfg.max_3d_spikes = o.max_spikes;
+                ncfg.spatial_cfg.max_point_spikes = o.max_spikes;
             }
-            ncfg.spatial_cfg.max_rel_err = rel_err;
-            ncfg.spatial_cfg.abs_tolerance = abs_tol;
+            ncfg.spatial_cfg.max_rel_err = o.rel_err;
+            ncfg.spatial_cfg.abs_tolerance = o.abs_tol;
             ncfg.spatial_cfg.exact_lossless =
-                ((!has_abs_tol || abs_tol == 0.0) && rel_err == 0.0f && !has_max_spikes) ? 1 : 0;
-            size_t cap = scar_nd_max_encoded_bytes(nd_shape, nd_ndim, &ncfg);
+                ((!o.has_abs_tol || o.abs_tol == 0.0) && o.rel_err == 0.0f && !o.has_max_spikes) ? 1 : 0;
+            size_t cap = scar_nd_max_encoded_bytes(o.nd_shape, o.nd_ndim, &ncfg);
             uint8_t* out_b = (cap > 0u) ? (uint8_t*)malloc(cap) : NULL;
             size_t nw = (out_b != NULL)
-                ? scar_nd_encode_to_buf(inp.data, nd_shape, nd_ndim, &ncfg, NULL, out_b, cap)
+                ? scar_nd_encode_to_buf(inp.data, o.nd_shape, o.nd_ndim, &ncfg, NULL, out_b, cap)
                 : 0u;
             rc = (nw > 0u) ? write_bytes_to_file(out_path, out_b, nw) : -1;
             free(out_b);
         } else if (is_sci2d) {
             ScarSci2DConfig scfg;
             scar_sci2d_default_config(&scfg, sci_codec);
-            if (has_scar_rank) scfg.max_scar_rank = scar_rank;
-            if (has_max_spikes) scfg.max_point_spikes = max_spikes;
-            scfg.max_rel_err = rel_err;
-            scfg.abs_tolerance = abs_tol;
+            if (o.has_scar_rank) scfg.max_scar_rank = o.scar_rank;
+            if (o.has_max_spikes) scfg.max_point_spikes = o.max_spikes;
+            scfg.max_rel_err = o.rel_err;
+            scfg.abs_tolerance = o.abs_tol;
             scfg.exact_lossless =
-                ((!has_abs_tol || abs_tol == 0.0) && rel_err == 0.0f && !has_max_spikes) ? 1 : 0;
-            size_t cap = scar_sci2d_max_encoded_bytes(rows, cols, &scfg);
+                ((!o.has_abs_tol || o.abs_tol == 0.0) && o.rel_err == 0.0f && !o.has_max_spikes) ? 1 : 0;
+            size_t cap = scar_sci2d_max_encoded_bytes(o.rows, o.cols, &scfg);
             uint8_t* out_b = (cap > 0u) ? (uint8_t*)malloc(cap) : NULL;
             size_t nw = (out_b != NULL)
-                ? scar_sci2d_encode_to_buf(inp.data, rows, cols, &scfg, NULL, out_b, cap)
+                ? scar_sci2d_encode_to_buf(inp.data, o.rows, o.cols, &scfg, NULL, out_b, cap)
                 : 0u;
             rc = (nw > 0u) ? write_bytes_to_file(out_path, out_b, nw) : -1;
             free(out_b);
-        } else if (has_rows) {
-            rc = scar_v6_write_2d_file(out_path, inp.data, rows, cols, use_e8, scar_rank, rel_err);
+        } else if (o.has_rows) {
+            rc = scar_v6_write_2d_file(out_path, inp.data, o.rows, o.cols, o.use_e8, o.scar_rank, o.rel_err);
         } else {
-            rc = scar_v6_write_file(out_path, inp.data, numel, use_e8, rel_err);
+            rc = scar_v6_write_file(out_path, inp.data, numel, o.use_e8, o.rel_err);
         }
         cli_loaded_input_free(&inp);
         if (rc != 0) {

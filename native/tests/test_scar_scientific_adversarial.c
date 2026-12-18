@@ -7331,16 +7331,10 @@ static int test_t21_npy_autodetect_and_metrics(void) {
             0x7F800000u,                  /* +Inf */
             0xFF800000u                   /* -Inf */
         };
-        uint8_t pay[24];
-        for (int i = 0; i < 6; ++i) {
-            pay[i * 4 + 0] = (uint8_t)(raw_bits[i] & 0xFFu);
-            pay[i * 4 + 1] = (uint8_t)((raw_bits[i] >> 8) & 0xFFu);
-            pay[i * 4 + 2] = (uint8_t)((raw_bits[i] >> 16) & 0xFFu);
-            pay[i * 4 + 3] = (uint8_t)((raw_bits[i] >> 24) & 0xFFu);
-        }
-        /* Unaligned 65-byte header + trailing comma before '}' */
-        const char* hdr = "{'descr': '<f4', 'fortran_order': False, 'shape': (2, 3), }   \n";
-        CHECK(scar_test_write_npy_file(p, 1u, 0u, hdr, pay, sizeof(pay)) == 0, "T21-2 write v1 f4");
+        float raw_f[6];
+        memcpy(raw_f, raw_bits, sizeof(raw_f));
+        /* Unaligned 65-byte header + trailing comma before '}' via canonical scar_test_write_npy_f32 */
+        CHECK(scar_test_write_npy_f32(p, "(2, 3)", raw_f, 6u) == 0, "T21-2 write v1 f4");
         ScarPhysicsTensorF32 t;
         ScarSciFileFormat fmt = SCAR_SCI_FMT_UNKNOWN;
         char det[64];

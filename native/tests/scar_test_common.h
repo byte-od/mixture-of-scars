@@ -477,8 +477,11 @@ static inline int scar_test_write_npy_file(
     size_t dict_len = strlen(hdr_dict);
     if ((ver_major == 1u && dict_len > 65535u) || (ver_major != 1u && dict_len > (size_t)UINT32_MAX)) return -1;
     size_t prefix = (ver_major == 1u) ? 10u : 12u;
-    if (dict_len > SIZE_MAX - prefix || payload_len > SIZE_MAX - (prefix + dict_len)) return -1;
-    size_t total = prefix + dict_len + payload_len;
+    size_t hdr_total = 0u, total = 0u;
+    if (scar_checked_add_sz(prefix, dict_len, &hdr_total) != 0 ||
+        scar_checked_add_sz(hdr_total, payload_len, &total) != 0) {
+        return -1;
+    }
     uint8_t* buf = (uint8_t*)malloc(total);
     if (!buf) return -1;
     memcpy(buf, "\x93NUMPY", 6u);
@@ -508,11 +511,15 @@ static inline int scar_test_write_npy_f32(
     const float* vals,
     size_t n
 ) {
-    if (path == NULL || shape_tuple == NULL || vals == NULL || n == 0u || n > SIZE_MAX / 4u) return -1;
+    size_t pay_len = 0u;
+    if (path == NULL || shape_tuple == NULL || vals == NULL || n == 0u ||
+        scar_checked_mul_sz(n, 4u, &pay_len) != 0) {
+        return -1;
+    }
     char hdr[160];
     int hn = snprintf(hdr, sizeof(hdr), "{'descr': '<f4', 'fortran_order': False, 'shape': %s, }   \n", shape_tuple);
     if (hn <= 0 || (size_t)hn >= sizeof(hdr)) return -1;
-    uint8_t* pay = (uint8_t*)malloc(n * 4u);
+    uint8_t* pay = (uint8_t*)malloc(pay_len);
     if (!pay) return -1;
     for (size_t i = 0u; i < n; ++i) {
         uint32_t u = scar_ld_u32(&vals[i]);
@@ -521,7 +528,7 @@ static inline int scar_test_write_npy_f32(
         pay[i * 4u + 2u] = (uint8_t)((u >> 16) & 0xFFu);
         pay[i * 4u + 3u] = (uint8_t)((u >> 24) & 0xFFu);
     }
-    int rc = scar_test_write_npy_file(path, 1u, 0u, hdr, pay, n * 4u);
+    int rc = scar_test_write_npy_file(path, 1u, 0u, hdr, pay, pay_len);
     free(pay);
     return rc;
 }
