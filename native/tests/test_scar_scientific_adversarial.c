@@ -7292,6 +7292,244 @@ static int test_t20_p5_gpu_full_encode(void) {
     return 0;
 }
 
+static int test_t21_npy_autodetect_and_metrics(void) {
+    char p[256];
+    CHECK(scar_fmt_tmp_path(p, sizeof(p), "scar_t21_npy_%d.npy", (int)getpid()) == 0, "T21 tmp path");
+    unlink(p);
+
+    /* 1. Format magic detection (short prefix + HDF5/CDF5 fail-closed) */
+    {
+        const uint8_t m_npy[8]  = { 0x93u, 'N', 'U', 'M', 'P', 'Y', 1u, 0u };
+        const uint8_t m_fits[9] = { 'S', 'I', 'M', 'P', 'L', 'E', ' ', ' ', '=' };
+        const uint8_t m_nc1[4]  = { 'C', 'D', 'F', 1u };
+        const uint8_t m_nc2[4]  = { 'C', 'D', 'F', 2u };
+        const uint8_t m_hdf5[8] = { 0x89u, 'H', 'D', 'F', '\r', '\n', 0x1Au, '\n' };
+        const uint8_t m_cdf5[4] = { 'C', 'D', 'F', 5u };
+        const uint8_t m_raw[4]  = { 0u, 0u, 0x80u, 0x3Fu };
+        CHECK(scar_io_detect_scientific_format_bytes(m_npy, sizeof(m_npy)) == SCAR_SCI_FMT_NPY &&
+              scar_io_detect_scientific_format_bytes(m_fits, sizeof(m_fits)) == SCAR_SCI_FMT_FITS &&
+              scar_io_detect_scientific_format_bytes(m_nc1, sizeof(m_nc1)) == SCAR_SCI_FMT_NETCDF3 &&
+              scar_io_detect_scientific_format_bytes(m_nc2, sizeof(m_nc2)) == SCAR_SCI_FMT_NETCDF3 &&
+              scar_io_detect_scientific_format_bytes(m_hdf5, sizeof(m_hdf5)) == SCAR_SCI_FMT_UNSUPPORTED_HDF5 &&
+              scar_io_detect_scientific_format_bytes(m_cdf5, sizeof(m_cdf5)) == SCAR_SCI_FMT_UNSUPPORTED_HDF5 &&
+              scar_io_detect_scientific_format_bytes(m_raw, sizeof(m_raw)) == SCAR_SCI_FMT_UNKNOWN &&
+              scar_io_detect_scientific_format_bytes(NULL, 0u) == SCAR_SCI_FMT_UNKNOWN,
+              "T21-1 magic format detector");
+        CHECK(strcmp(scar_io_scientific_format_name(SCAR_SCI_FMT_NPY), "NPY") == 0 &&
+              strcmp(scar_io_scientific_format_name(SCAR_SCI_FMT_FITS), "FITS") == 0 &&
+              strcmp(scar_io_scientific_format_name(SCAR_SCI_FMT_NETCDF3), "NetCDF-3") == 0,
+              "T21-1 format names");
+    }
+
+    /* 2. Valid NPY v1.0 <f4 (real trailing comma before '}', unaligned header, -0.0f, sNaN, qNaN, +-Inf) */
+    {
+        uint32_t raw_bits[6] = {
+            0x3F800000u,                  /* +1.0f */
+            SCAR_IEEE_F32_NEG_ZERO_BITS,  /* -0.0f */
+            0x7F800001u,                  /* sNaN */
+            0xFFC01234u,                  /* -qNaN */
+            0x7F800000u,                  /* +Inf */
+            0xFF800000u                   /* -Inf */
+        };
+        uint8_t pay[24];
+        for (int i = 0; i < 6; ++i) {
+            pay[i * 4 + 0] = (uint8_t)(raw_bits[i] & 0xFFu);
+            pay[i * 4 + 1] = (uint8_t)((raw_bits[i] >> 8) & 0xFFu);
+            pay[i * 4 + 2] = (uint8_t)((raw_bits[i] >> 16) & 0xFFu);
+            pay[i * 4 + 3] = (uint8_t)((raw_bits[i] >> 24) & 0xFFu);
+        }
+        /* Unaligned 65-byte header + trailing comma before '}' */
+        const char* hdr = "{'descr': '<f4', 'fortran_order': False, 'shape': (2, 3), }   \n";
+        CHECK(scar_test_write_npy_file(p, 1u, 0u, hdr, pay, sizeof(pay)) == 0, "T21-2 write v1 f4");
+        ScarPhysicsTensorF32 t;
+        ScarSciFileFormat fmt = SCAR_SCI_FMT_UNKNOWN;
+        char det[64];
+        CHECK(scar_io_load_scientific_array_f32(p, NULL, 0, &t, &fmt, det, sizeof(det)) == 0 &&
+              fmt == SCAR_SCI_FMT_NPY && t.ndim == 2u && t.shape[0] == 2ULL && t.shape[1] == 3ULL &&
+              t.numel == 6u,
+              "T21-2 load v1 f4 via auto-detect");
+        for (int i = 0; i < 6; ++i) {
+            CHECK(scar_ld_u32(&t.data[i]) == raw_bits[i], "T21-2 raw f4 0-ULP bit preservation");
+        }
+        scar_physics_tensor_free(&t);
+        /* nan_to_zero == 1 zeroes NaN & +-Inf while keeping +1.0f and -0.0f */
+        CHECK(scar_io_load_npy_f32(p, 1, &t) == 0 && t.numel == 6u &&
+              t.data[0] == 1.0f && scar_ld_u32(&t.data[1]) == SCAR_IEEE_F32_NEG_ZERO_BITS &&
+              t.data[2] == 0.0f && t.data[3] == 0.0f && t.data[4] == 0.0f && t.data[5] == 0.0f,
+              "T21-2 nan_to_zero=1");
+        scar_physics_tensor_free(&t);
+        /* Reject --var on non-NetCDF3 */
+        CHECK(scar_io_load_scientific_array_f32(p, "sst", 0, &t, NULL, NULL, 0u) != 0,
+              "T21-2 reject var_name on NPY");
+        unlink(p);
+    }
+
+    /* 3. NPY v2.0 & v3.0, arbitrary key order, double quotes, Python-2 L suffix, BE >f8 (>FLT_MAX clamp & -0.0), >f2, |b1, >i2, <u4, <i8 */
+    {
+        /* v2.0 >f8 with -0.0, 1e100 (clamped to FLT_MAX), -1e100 (-FLT_MAX), +Inf */
+        double dvals[4] = { -0.0, 1.0e100, -1.0e100, (double)INFINITY };
+        uint8_t pay8[32];
+        for (int i = 0; i < 4; ++i) {
+            uint64_t u = scar_f64_to_bits(dvals[i]);
+            for (int b = 0; b < 8; ++b) pay8[i * 8 + b] = (uint8_t)((u >> (56 - 8 * b)) & 0xFFu);
+        }
+        const char* hdr_f8 = "{\"shape\": (4L,), \"fortran_order\": True, \"descr\": \">f8\"}\n";
+        CHECK(scar_test_write_npy_file(p, 2u, 0u, hdr_f8, pay8, sizeof(pay8)) == 0, "T21-3 write v2 >f8");
+        ScarPhysicsTensorF32 t;
+        CHECK(scar_io_load_npy_f32(p, 0, &t) == 0 && t.ndim == 1u && t.shape[0] == 4ULL &&
+              scar_f32_to_bits(t.data[0]) == SCAR_IEEE_F32_NEG_ZERO_BITS &&
+              t.data[1] == FLT_MAX && t.data[2] == -FLT_MAX && isinf(t.data[3]) && t.data[3] > 0.0f,
+              "T21-3 v2 >f8 clamp + -0.0 + 1D fortran_order=True + double quotes + L suffix");
+        scar_physics_tensor_free(&t);
+        unlink(p);
+
+        /* v3.0 <f2 (1.5, -0.0, +Inf, NaN) */
+        uint16_t h16[4] = { 0x3E00u, 0x8000u, 0x7C00u, 0x7E00u };
+        uint8_t pay2[8];
+        for (int i = 0; i < 4; ++i) {
+            pay2[i * 2 + 0] = (uint8_t)(h16[i] & 0xFFu);
+            pay2[i * 2 + 1] = (uint8_t)((h16[i] >> 8) & 0xFFu);
+        }
+        CHECK(scar_test_write_npy_file(p, 3u, 0u, "{'descr':'<f2','fortran_order':False,'shape':(1, 4),}\n", pay2, sizeof(pay2)) == 0,
+              "T21-3 write v3 <f2");
+        CHECK(scar_io_load_npy_f32(p, 0, &t) == 0 && t.ndim == 2u && t.shape[0] == 1ULL && t.shape[1] == 4ULL &&
+              fabsf(t.data[0] - 1.5f) < 1e-6f && scar_f32_to_bits(t.data[1]) == SCAR_IEEE_F32_NEG_ZERO_BITS &&
+              isinf(t.data[2]) && scar_isnan_f32(t.data[3]),
+              "T21-3 v3 <f2 decode");
+        scar_physics_tensor_free(&t);
+        unlink(p);
+
+        /* |b1 (0x00 -> 0.0f, 0xFF -> 1.0f) */
+        const uint8_t payb[3] = { 0x00u, 0x01u, 0xFFu };
+        CHECK(scar_test_write_npy_file(p, 1u, 0u, "{'descr':'|b1','fortran_order':False,'shape':(3,)}\n", payb, sizeof(payb)) == 0 &&
+              scar_io_load_npy_f32(p, 0, &t) == 0 && t.numel == 3u &&
+              t.data[0] == 0.0f && t.data[1] == 1.0f && t.data[2] == 1.0f,
+              "T21-3 |b1 boolean mapping");
+        scar_physics_tensor_free(&t);
+        unlink(p);
+
+        /* >i2 & <i8 */
+        const uint8_t payi2[4] = { 0xFFu, 0xF0u, 0x00u, 0x2Au }; /* -16, 42 */
+        CHECK(scar_test_write_npy_file(p, 1u, 0u, "{'descr':'>i2','fortran_order':False,'shape':(2,)}\n", payi2, sizeof(payi2)) == 0 &&
+              scar_io_load_npy_f32(p, 0, &t) == 0 && t.data[0] == -16.0f && t.data[1] == 42.0f,
+              "T21-3 >i2 decode");
+        scar_physics_tensor_free(&t);
+        unlink(p);
+
+        const uint8_t payi8[8] = { 0xE8u, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu, 0xFFu }; /* -24 */
+        CHECK(scar_test_write_npy_file(p, 1u, 0u, "{'descr':'<i8','fortran_order':False,'shape':(1,)}\n", payi8, sizeof(payi8)) == 0 &&
+              scar_io_load_npy_f32(p, 0, &t) == 0 && t.data[0] == -24.0f,
+              "T21-3 <i8 decode");
+        scar_physics_tensor_free(&t);
+        unlink(p);
+    }
+
+    /* 4. Adversarial malformed NPY rejections */
+    {
+        const uint8_t pay4[16] = {0};
+        ScarPhysicsTensorF32 t;
+        const char* bad_hdrs[] = {
+            "{'descr':'<f4','fortran_order':True,'shape':(2,2)}\n",           /* 2D Fortran order */
+            "{'descr':'|f4','fortran_order':False,'shape':(4,)}\n",           /* '|' on 4B type */
+            "{'descr':'<c8','fortran_order':False,'shape':(2,)}\n",           /* unsupported complex */
+            "{'descr':'<f4','fortran_order':False,'shape':()}\n",             /* 0D scalar */
+            "{'descr':'<f4','fortran_order':False,'shape':(4)}\n",            /* missing comma on 1-tuple */
+            "{'descr':'<f4','fortran_order':False,'shape':(0,4)}\n",          /* zero dim */
+            "{'descr':'<f4','fortran_order':False,'shape':(1,1,1,1,4)}\n",    /* 5D (>4D) */
+            "{'descr':'<f4','fortran_order':False,'shape':(99999999999999,)}\n", /* dim overflow */
+            "{'descr':'<f4','fortran_order':False,'shape':(4,),'extra':1}\n", /* unknown key */
+            "{'descr':'<f4','descr':'<f4','fortran_order':False,'shape':(4,)}\n", /* duplicate key */
+            "{'descr':'<f4','fortran_order':False}\n",                        /* missing shape */
+            "{'descr':'<f4','fortran_order':False,'shape':(4,)} GARBAGE\n",   /* trailing garbage */
+            "{'descr':'<f4','fortran_order':False,'shape':(4,)}   "           /* missing trailing \n */
+        };
+        for (size_t i = 0u; i < sizeof(bad_hdrs) / sizeof(bad_hdrs[0]); ++i) {
+            CHECK(scar_test_write_npy_file(p, 1u, 0u, bad_hdrs[i], pay4, sizeof(pay4)) == 0, "T21-4 write bad hdr");
+            CHECK(scar_io_load_npy_f32(p, 0, &t) != 0, "T21-4 reject malformed NPY header");
+            unlink(p);
+        }
+        /* Bad minor version (1,1) */
+        CHECK(scar_test_write_npy_file(p, 1u, 1u, "{'descr':'<f4','fortran_order':False,'shape':(4,)}\n", pay4, sizeof(pay4)) == 0 &&
+              scar_io_load_npy_f32(p, 0, &t) != 0, "T21-4 reject minor != 0");
+        unlink(p);
+        /* Truncated & trailing payload */
+        CHECK(scar_test_write_npy_file(p, 1u, 0u, "{'descr':'<f4','fortran_order':False,'shape':(4,)}\n", pay4, 12u) == 0 &&
+              scar_io_load_npy_f32(p, 0, &t) != 0, "T21-4 reject truncated payload");
+        unlink(p);
+        const uint8_t pay20[20] = {0};
+        CHECK(scar_test_write_npy_file(p, 1u, 0u, "{'descr':'<f4','fortran_order':False,'shape':(4,)}\n", pay20, sizeof(pay20)) == 0 &&
+              scar_io_load_npy_f32(p, 0, &t) != 0, "T21-4 reject trailing bytes");
+        unlink(p);
+        /* header_len == 0 */
+        const uint8_t zero_hdr[10] = { 0x93u, 'N', 'U', 'M', 'P', 'Y', 1u, 0u, 0u, 0u };
+        CHECK(scar_write_buffer_atomic(p, zero_hdr, sizeof(zero_hdr)) == 0 &&
+              scar_io_load_npy_f32(p, 0, &t) != 0, "T21-4 reject header_len == 0");
+        unlink(p);
+    }
+
+    /* 5. NetCDF-3 auto-var selection on real archive if present + strict "" rejection */
+    {
+        ScarPhysicsTensorF32 t;
+        CHECK(scar_io_load_netcdf3_var_f32(p, "", 0, &t) != 0 &&
+              scar_io_load_netcdf3_var_f32(p, NULL, 0, &t) != 0,
+              "T21-5 netcdf3 explicit API rejects NULL and empty var_name");
+        const char* nc_real = "../data/public_physical_benchmarks/noaa_oisst_v21_ltm_1991_2020.nc";
+        if (access(nc_real, R_OK) == 0) {
+            ScarSciFileFormat fmt = SCAR_SCI_FMT_UNKNOWN;
+            char det[128];
+            CHECK(scar_io_load_scientific_array_f32(nc_real, NULL, 0, &t, &fmt, det, sizeof(det)) == 0 &&
+                  fmt == SCAR_SCI_FMT_NETCDF3 && t.ndim == 3u && strstr(det, "sst") != NULL,
+                  "T21-5 NetCDF-3 auto-var selects 3D data var 'sst' over 1D coords");
+            scar_physics_tensor_free(&t);
+        }
+    }
+
+    /* 6. Single-source FP64 metrics evaluator (finite, NaN, spurious NaN, all-NaN, all-zero, zero-bleed) */
+    {
+        const float orig[6] = { 0.0f, 1.0f, 2.0f, (float)NAN, -0.0f, 4.0f };
+        const float rec_ok[6] = { 0.0f, 1.0f, 2.0f, (float)NAN, -0.0f, 4.0f };
+        ScarSciErrorMetrics m;
+        CHECK(scar_sci_eval_metrics_f32(orig, rec_ok, 6u, &m) == 0 &&
+              m.finite_count == 5u && m.orig_nan_count == 1u && m.nan_preserved == 1u &&
+              m.spurious_nan_count == 0u && m.orig_zero_count == 2u && m.exact_zero_preserved == 2u &&
+              m.max_zero_bleed == 0.0 && m.finite_rmse == 0.0 && m.bitwise_mismatches == 0u &&
+              isinf(m.snr_db) && m.snr_db > 0.0,
+              "T21-6 exact metrics");
+
+        const float rec_sp[6] = { 0.25f, (float)NAN, 2.0f, 0.0f, 0.0f, 4.0f };
+        CHECK(scar_sci_eval_metrics_f32(orig, rec_sp, 6u, &m) == 0 &&
+              m.spurious_nan_count == 1u && m.nan_preserved == 0u &&
+              fabs(m.max_zero_bleed - 0.25) < 1e-9 && scar_isnan_f64(m.finite_rmse),
+              "T21-6 spurious NaN & zero-bleed detection");
+
+        const float all_nan[2] = { (float)NAN, (float)NAN };
+        CHECK(scar_sci_eval_metrics_f32(all_nan, all_nan, 2u, &m) == 0 &&
+              m.finite_count == 0u && m.nan_preserved == 2u && scar_isnan_f64(m.finite_rmse),
+              "T21-6 all-NaN safe metrics");
+
+        const float all_z[2] = { 0.0f, 0.0f };
+        CHECK(scar_sci_eval_metrics_f32(all_z, all_z, 2u, &m) == 0 &&
+              m.finite_count == 2u && m.rel_rmse == 0.0 && isinf(m.snr_db) && m.snr_db > 0.0,
+              "T21-6 all-zero safe metrics");
+
+        /* Law 7 sNaN payload preservation check (0x7F800001u vs 0x7FC00001u must detect bitwise mismatch) */
+        uint32_t snan_a[2] = { 0x7F800001u, SCAR_IEEE_F32_NEG_ZERO_BITS };
+        uint32_t snan_b[2] = { 0x7FC00001u, SCAR_IEEE_F32_NEG_ZERO_BITS };
+        float fa[2], fb[2];
+        memcpy(fa, snan_a, sizeof(fa));
+        memcpy(fb, snan_b, sizeof(fb));
+        CHECK(scar_sci_eval_metrics_f32(fa, fa, 2u, &m) == 0 &&
+              m.orig_nan_count == 1u && m.nan_preserved == 1u && m.bitwise_mismatches == 0u,
+              "T21-6 sNaN exact 0-ULP match");
+        CHECK(scar_sci_eval_metrics_f32(fa, fb, 2u, &m) == 0 &&
+              m.orig_nan_count == 1u && m.nan_preserved == 1u && m.bitwise_mismatches == 1u,
+              "T21-6 sNaN vs qNaN bitwise mismatch detected");
+    }
+
+    printf("[PASS] T21: Fail-Closed NPY (v1/v2/v3, 12 dtypes, LE/BE), Magic Format Detector, NetCDF-3 Auto-Var & FP64 Metrics\n");
+    return 0;
+}
+
 int main(void) {
 #if defined(SCAR_HAS_METAL) && SCAR_HAS_METAL
     if (!scar_metal_is_available()) {
@@ -7324,6 +7562,7 @@ int main(void) {
     if (test_t18_m56_acceleration() != 0) return 1;
     if (test_t19_p4_gpu_3d_and_szr6_v2() != 0) return 1;
     if (test_t20_p5_gpu_full_encode() != 0) return 1;
-    printf("=== ALL 20 ADVERSARIAL GATES PASSED (%d assertions, 0 failures) ===\n", g_checks_passed);
+    if (test_t21_npy_autodetect_and_metrics() != 0) return 1;
+    printf("=== ALL 21 ADVERSARIAL GATES PASSED (%d assertions, 0 failures) ===\n", g_checks_passed);
     return 0;
 }

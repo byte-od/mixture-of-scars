@@ -1,6 +1,6 @@
 # Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`106` Estado 1 + `24` Estado 2 = `130` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`115` Estado 1 + `23` Estado 2 = `138` símbolos (`0` Estado 3)**
 
 ## Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
@@ -46,7 +46,8 @@
 | `scar_ld_be64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura big-endian `uint64_t` |
 | `scar_ld_le16` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura explicitamente little-endian `uint16_t` (GZIP/ZIP/WFDB/Zarr) |
 | `scar_ld_le_i16` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura explicitamente little-endian `int16_t` (EDF/Zarr) |
-| `scar_ld_le32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura explicitamente little-endian `uint32_t` (GZIP/ZIP/Zarr) |
+| `scar_ld_le32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura explicitamente little-endian `uint32_t` (GZIP/ZIP/Zarr/NPY) |
+| `scar_ld_le64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitura explicitamente little-endian `uint64_t` (Zarr v3/NPY) |
 | `scar_byte_ranges_overlap` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Verificador *overflow-safe* de sobreposição de faixas de memória para guardas de aliasing |
 | `scar_write_all_fd` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Escrita completa `EINTR`-safe sobre descritor POSIX |
 | `scar_open_regular_fd` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Abertura segura de arquivo regular (`S_ISREG` + rejeição de FIFO/dir) |
@@ -66,6 +67,7 @@
 | `scar_cli_check_path_aliasing` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Matriz fail-closed de anti-aliasing outputs × inputs em CLIs |
 | `scar_canonical_eval_run_backend` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Executor unificado de avaliação canônica `L_FY` + `SCache` $\mathcal{O}(1)$ (`AGENTS.md §4.3`) |
 | `scar_cli_parse_f32_nonneg` | `native/include/scar_cli_args.h` | C11 / C++20 / CUDA | Parser fail-closed de `float >= 0` (rejeita `NaN`/`Inf`/`0x`/`-0.0`) |
+| `scar_cli_parse_f64_nonneg` | `native/include/scar_cli_args.h` | C11 / C++20 / CUDA | Parser fail-closed de `double >= 0` (`--abs-tol` em `compress` e `bench-file`) |
 | `scar_cli_parse_f32_bounded` | `native/include/scar_cli_args.h` | C11 / C++20 / CUDA | Parser fail-closed de `float` em `[min_v, max_v]` (inclusive `min_v < 0`) |
 | `scar_cli_parse_u32_bounded` | `native/include/scar_cli_args.h` | C11 / C++20 / CUDA | Parser fail-closed de `uint32_t` em `[min_v, max_v]` |
 | `scar_cli_parse_u64_bounded` | `native/include/scar_cli_args.h` | C11 / C++20 / CUDA | Parser fail-closed de `uint64_t` em `[min_v, max_v]` |
@@ -113,6 +115,13 @@
 | `scar_test_fill_p5_sci2d_adversarial_field` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Gerador determinístico adversarial `SC2DSCAR v2` P5 (18-décadas `1e-12/1e+6`, `G0`, `-0.0f`, `sNaN`, `±Inf`, subnormal; `T20` + `Gate 11.13`) |
 | `scar_test_fill_p5_compressible_lossless_field` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Gerador determinístico compressível `RAW_BYPASS == 0` 0-ULP (Exploit A single-rounding + Exploit B `2^-17/FLT_MAX` subnormal `bscale`; `T20` + `Gate 11.13`) |
 | `scar_test_fill_p5_subnormal_3d_cube` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Gerador determinístico 3D all-subnormal `1e-42f` anti-FTZ Gram (`T20` + `Gate 11.13`) |
+| `scar_test_write_npy_file` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Escritor atômico `.npy` v1/v2/v3 único para testes adversariais (`T21` + `Gate 22`) |
+| `scar_test_write_npy_f32` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Escritor atômico `.npy` `<f4` (Law 7 `sNaN`-safe via `scar_ld_u32`) para testes CLI |
+| `scar_io_load_npy_f32` | `native/include/scar_physics_lab.h` | C11 / C++20 | Carregador fail-closed `.npy` v1.0/v2.0/v3.0 (12 dtypes LE/BE, 1D–4D, `0-ULP` `<f4`) |
+| `scar_io_detect_scientific_format_bytes` | `native/include/scar_physics_lab.h` | C11 / C++20 | Detector por prefixo mágico (`FITS`, `NetCDF-3`, `NPY`, `HDF5/CDF5` fail-closed) |
+| `scar_io_scientific_format_name` | `native/include/scar_physics_lab.h` | C11 / C++20 | Rótulo canônico legível de `ScarSciFileFormat` |
+| `scar_io_load_scientific_array_f32` | `native/include/scar_physics_lab.h` | C11 / C++20 | Carregador científico unificado com auto-detecção mágica e auto-var `NetCDF-3` |
+| `scar_sci_eval_metrics_f32` | `native/include/scar_physics_lab.h` | C11 / C++20 | Avaliador único FP64 de RMSE/Rel-RMSE/MaxAbs/SNR, `NaN`/`sNaN` e `zero-bleed` |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -123,7 +132,6 @@
 | `parse_trimmed_i64_str` | `native/src/physics/scar_physics_io.c` | `native/include/scar_cli_args.h` (parser `strtoll` com trim local em `scar_physics_io.c`, `2×` local) |
 | `fits_parse_hdu` | `native/src/physics/scar_physics_io.c` | `native/include/scar_physics_lab.h` (parser de HDU FITS 4.0 Primary + MEF local a `scar_physics_io.c`) |
 | `scar_canonical_eval_print_summary` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (`1×` em `scar_train_main.cu`; promover para Estado 1 no 2º chamador) |
-| `scar_cli_parse_f64_nonneg` | `native/include/scar_cli_args.h` | Já em `scar_cli_args.h` (`1×` em `scar_cli.c`; promover para Estado 1 no 2º chamador) |
 | `SCAR_BENCH_MAX_ELEMS` | `native/tools/scar_physics_bench.c` | `native/include/scar_cli_args.h` (teto `67108864u` de elementos em `codec-bench`/`gather-bench`, `2×` local em `scar_physics_bench.c`) |
 | `bench_ligo_detector` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (se surgir 2ª ferramenta de benchmark físico; parametrizado por janela de merger para GW150914/GW230529/GW200129) |
 | `bench_rfi_core` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (se surgir 2ª ferramenta de benchmark físico) |

@@ -25,14 +25,24 @@ jobs:
         run: |
           zsh .agents/skills/scar-native-engineering/scripts/verify_native_gates.sh --full
 
-      - name: Out-of-Source CMake Build & CTest Parity Check (macOS)
+      - name: Out-of-Source CMake Build, Install & CTest Parity Check (macOS)
         shell: zsh -euo pipefail {0}
         run: |
-          cmake -S native -B native/build_cmake -DCMAKE_BUILD_TYPE=Release
+          cmake -S native -B native/build_cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_INSTALL_PREFIX="${PWD}/native/build_cmake_install"
           cmake --build native/build_cmake -j
           ./native/build_cmake/scar-cli --help >/dev/null
           ctest --test-dir native/build_cmake --output-on-failure
-          rm -rf native/build_cmake
+          cmake --install native/build_cmake
+          ./native/build_cmake_install/bin/scar-cli --help >/dev/null
+          test ! -e "${PWD}/native/build_cmake_install/include/scar/scar_codec_internal.h"
+          test ! -e "${PWD}/native/build_cmake_install/include/scar/scar_cli_args.h"
+          test -f "${PWD}/native/build_cmake_install/lib/pkgconfig/scar_codec.pc"
+          RAW_LIBDIR="$(awk -F= '/^libdir=/{print $2; exit}' "${PWD}/native/build_cmake_install/lib/pkgconfig/scar_codec.pc")"
+          PC_LIBDIR="${RAW_LIBDIR//\$\{exec_prefix\}/${PWD}/native/build_cmake_install}"
+          printf '#include "scar_scientific_codec.h"\n#include "scar_physics_lab.h"\nint main(void){ScarSci2DConfig c;scar_sci2d_default_config(&c,SCAR_SCI2D_CODEC_D4_VQ4);return (int)scar_io_detect_scientific_format_bytes((const uint8_t*)"\\x93NUMPY",6)!=SCAR_SCI_FMT_NPY;}\n' > native/build_cmake/pc_smoke.c
+          clang -std=c11 -I"${PWD}/native/build_cmake_install/include/scar" native/build_cmake/pc_smoke.c -L"${PC_LIBDIR}" -lscar_codec -lm -Wl,-rpath,"${PC_LIBDIR}" -o native/build_cmake/pc_smoke
+          ./native/build_cmake/pc_smoke
+          rm -rf native/build_cmake native/build_cmake_install
 
       - name: Verify Zero External Shared Library Dependencies (otool -L)
         shell: zsh -euo pipefail {0}
@@ -56,24 +66,36 @@ jobs:
         with:
           lfs: false
 
-      - name: Install Clang, CMake, Zsh & Gawk (Zero Python / Zero PyTorch)
+      - name: Install Clang, CMake, Zsh, Gawk & pkg-config (Zero Python / Zero PyTorch)
         run: |
           sudo apt-get update -y
-          sudo apt-get install -y clang cmake make zsh gawk
+          sudo apt-get install -y clang cmake make zsh gawk pkg-config
 
       - name: Run 5-Gate Sovereign Native Verification (C11/C++20 Headers, 8x CUDA sm_80, ASan+UBSan, -O3)
         shell: zsh -euo pipefail {0}
         run: |
           zsh .agents/skills/scar-native-engineering/scripts/verify_native_gates.sh --full
 
-      - name: Out-of-Source CMake Build & CTest Parity Check (Linux)
+      - name: Out-of-Source CMake Build, Install, pkg-config & CTest Parity Check (Linux)
         run: |
           set -euo pipefail
-          cmake -S native -B native/build_cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++
+          cmake -S native -B native/build_cmake -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang -DCMAKE_CXX_COMPILER=clang++ -DCMAKE_INSTALL_PREFIX="${PWD}/native/build_cmake_install"
           cmake --build native/build_cmake -j
           ./native/build_cmake/scar-cli --help >/dev/null
           ctest --test-dir native/build_cmake --output-on-failure
-          rm -rf native/build_cmake
+          cmake --install native/build_cmake
+          ./native/build_cmake_install/bin/scar-cli --help >/dev/null
+          test ! -e "${PWD}/native/build_cmake_install/include/scar/scar_codec_internal.h"
+          test ! -e "${PWD}/native/build_cmake_install/include/scar/scar_cli_args.h"
+          PC_DIR="$(dirname "$(find "${PWD}/native/build_cmake_install" -name scar_codec.pc | head -n 1)")"
+          PKG_CONFIG_PATH="${PC_DIR}" pkg-config --exists --atleast-version=7.2.0 scar_codec
+          PKG_CONFIG_PATH="${PC_DIR}" pkg-config --cflags --libs scar_codec | grep -Fq -- '-lscar_codec'
+          PC_INCDIR="$(PKG_CONFIG_PATH="${PC_DIR}" pkg-config --variable=includedir scar_codec)"
+          PC_LIBDIR="$(PKG_CONFIG_PATH="${PC_DIR}" pkg-config --variable=libdir scar_codec)"
+          printf '#include "scar_scientific_codec.h"\n#include "scar_physics_lab.h"\nint main(void){ScarSci2DConfig c;scar_sci2d_default_config(&c,SCAR_SCI2D_CODEC_D4_VQ4);return (int)scar_io_detect_scientific_format_bytes((const uint8_t*)"\\x93NUMPY",6)!=SCAR_SCI_FMT_NPY;}\n' > native/build_cmake/pc_smoke.c
+          clang -std=c11 "-I${PC_INCDIR}/scar" "-I${PC_INCDIR}" native/build_cmake/pc_smoke.c "-L${PC_LIBDIR}" -lscar_codec -lm -Wl,-rpath,"${PC_LIBDIR}" -o native/build_cmake/pc_smoke
+          ./native/build_cmake/pc_smoke
+          rm -rf native/build_cmake native/build_cmake_install
 
       - name: Verify Zero External Shared Library Dependencies (ldd)
         run: |

@@ -634,20 +634,27 @@ static int nc3_parse_attrs(Nc3Reader* r, Nc3VarMeta* vm_opt) {
     return 0;
 }
 
-int scar_io_load_netcdf3_var_f32(
+static int nc3_load_internal(
     const char* path,
-    const char* var_name,
+    const char* var_name_opt,
     int nan_to_zero,
-    ScarPhysicsTensorF32* out_tensor
+    ScarPhysicsTensorF32* out_tensor,
+    char* out_selected_var_opt,
+    size_t out_selected_var_cap
 ) {
-    if (path == NULL || var_name == NULL || out_tensor == NULL) return -1;
+    if (path == NULL || out_tensor == NULL) return -1;
+    if (var_name_opt != NULL && var_name_opt[0] == '\0') return -1;
     memset(out_tensor, 0, sizeof(*out_tensor));
+    if (out_selected_var_opt != NULL && out_selected_var_cap > 0u) {
+        out_selected_var_opt[0] = '\0';
+    }
 
     ScarMmapView mv;
     if (scar_mmap_open(path, 0, &mv) != 0) return -1;
     const uint8_t* b = (const uint8_t*)mv.base_ptr;
     size_t n = mv.byte_len;
     Nc3VarMeta* vars = NULL;
+    char (*dim_names)[128] = NULL;
     int rc = -1;
     if (n < 16u || memcmp(b, "CDF", 3u) != 0 || (b[3] != 1u && b[3] != 2u)) goto done;
 
@@ -669,8 +676,12 @@ int scar_io_load_netcdf3_var_f32(
     } else if (dtag != 10u || dcnt > 128u) {
         goto done;
     }
+    if (dcnt > 0u) {
+        dim_names = (char (*)[128])calloc((size_t)dcnt, sizeof(*dim_names));
+        if (!dim_names) goto done;
+    }
     for (uint32_t i = 0u; i < dcnt; ++i) {
-        if (nc3_str(&rd, NULL, 0u) != 0 || nc3_u32(&rd, &dim_lens[i]) != 0) goto done;
+        if (nc3_str(&rd, dim_names[i], sizeof(dim_names[i])) != 0 || nc3_u32(&rd, &dim_lens[i]) != 0) goto done;
     }
 
     /* Global attributes */
@@ -686,6 +697,9 @@ int scar_io_load_netcdf3_var_f32(
 
     uint32_t rec_var_cnt = 0u;
     int target_idx = -1;
+    int best_is_data = 0;
+    uint64_t best_numel = 0ULL;
+    uint32_t best_ndims = 0u;
     for (uint32_t i = 0u; i < vcnt; ++i) {
         vars[i].scale_factor = 1.0;
         vars[i].add_offset = 0.0;
@@ -702,7 +716,48 @@ int scar_io_load_netcdf3_var_f32(
             vars[i].is_record = 1;
             ++rec_var_cnt;
         }
-        if (strcmp(vars[i].name, var_name) == 0) target_idx = (int)i;
+        if (var_name_opt != NULL) {
+            if (strcmp(vars[i].name, var_name_opt) == 0) target_idx = (int)i;
+        } else {
+            /* Auto-select best 1D-4D numeric non-NC_CHAR variable (preferring data vars over 1D CF coords) */
+            if (vars[i].ndims >= 1u && vars[i].ndims <= 4u && vars[i].nc_type != 2u &&
+                nc3_type_bytes(vars[i].nc_type) > 0u &&
+                !(vars[i].is_record && (numrecs == 0u || numrecs == 0xFFFFFFFFu))) {
+                uint64_t cand_numel = 1ULL;
+                int dims_ok = 1;
+                for (uint32_t d = 0u; d < vars[i].ndims; ++d) {
+                    uint64_t dl = (d == 0u && vars[i].is_record)
+                                      ? (uint64_t)numrecs
+                                      : (uint64_t)dim_lens[vars[i].dimids[d]];
+                    if (dl == 0ULL || cand_numel > 0x7FFFFFFFULL / dl) {
+                        dims_ok = 0;
+                        break;
+                    }
+                    cand_numel *= dl;
+                }
+                if (dims_ok) {
+                    int is_coord = (vars[i].ndims == 1u && dim_names != NULL &&
+                                    strcmp(vars[i].name, dim_names[vars[i].dimids[0]]) == 0) ? 1 : 0;
+                    int is_data = is_coord ? 0 : 1;
+                    int better = 0;
+                    if (target_idx < 0) {
+                        better = 1;
+                    } else if (is_data != best_is_data) {
+                        better = (is_data > best_is_data);
+                    } else if (cand_numel != best_numel) {
+                        better = (cand_numel > best_numel);
+                    } else if (vars[i].ndims != best_ndims) {
+                        better = (vars[i].ndims > best_ndims);
+                    }
+                    if (better) {
+                        target_idx = (int)i;
+                        best_is_data = is_data;
+                        best_numel = cand_numel;
+                        best_ndims = vars[i].ndims;
+                    }
+                }
+            }
+        }
     }
     if (target_idx < 0) goto done;
 
@@ -776,12 +831,30 @@ int scar_io_load_netcdf3_var_f32(
     out_tensor->data = arr;
     out_tensor->ndim = tv->ndims;
     out_tensor->numel = (size_t)numel;
+    if (out_selected_var_opt != NULL && out_selected_var_cap > 0u) {
+        snprintf(out_selected_var_opt, out_selected_var_cap, "%s", tv->name);
+    }
     rc = 0;
 
 done:
+    if (rc != 0) memset(out_tensor, 0, sizeof(*out_tensor));
+    free(dim_names);
     free(vars);
     scar_mmap_close(&mv);
     return rc;
+}
+
+int scar_io_load_netcdf3_var_f32(
+    const char* path,
+    const char* var_name,
+    int nan_to_zero,
+    ScarPhysicsTensorF32* out_tensor
+) {
+    if (var_name == NULL || var_name[0] == '\0') {
+        if (out_tensor != NULL) memset(out_tensor, 0, sizeof(*out_tensor));
+        return -1;
+    }
+    return nc3_load_internal(path, var_name, nan_to_zero, out_tensor, NULL, 0u);
 }
 
 /* ============================================================================
@@ -1327,5 +1400,586 @@ int scar_io_load_shuttle_zip(const char* zip_path, ScarShuttleDataset* out_ds) {
     out_ds->feat9 = feat9;
     out_ds->labels = lbl;
     out_ds->num_rows = nrows;
+    return 0;
+}
+
+/* ============================================================================
+ * 6. Fail-Closed Pure C11 NPY (v1.0/v2.0/v3.0) Loader, Magic Format Detector &
+ *    Single-Source FP64 Scientific Error Metrics Evaluator
+ * ============================================================================ */
+
+static inline void npy_skip_ws(const char* s, size_t len, size_t* io_pos) {
+    while (*io_pos < len) {
+        char ch = s[*io_pos];
+        if (ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n') {
+            (*io_pos)++;
+        } else {
+            break;
+        }
+    }
+}
+
+static int npy_parse_quoted_str(
+    const char* s,
+    size_t len,
+    size_t* io_pos,
+    char* out,
+    size_t out_cap
+) {
+    if (s == NULL || io_pos == NULL || out == NULL || out_cap < 2u || *io_pos >= len) return -1;
+    char q = s[*io_pos];
+    if (q != '\'' && q != '"') return -1;
+    (*io_pos)++;
+    size_t o = 0u;
+    while (*io_pos < len) {
+        char ch = s[*io_pos];
+        if (ch == '\\') return -1; /* Reject escapes in dtype/key literals */
+        if (ch == q) {
+            (*io_pos)++;
+            out[o] = '\0';
+            return 0;
+        }
+        if (o + 1u >= out_cap) return -1;
+        out[o++] = ch;
+        (*io_pos)++;
+    }
+    return -1;
+}
+
+static int npy_parse_shape_tuple(
+    const char* s,
+    size_t len,
+    size_t* io_pos,
+    uint64_t out_shape[4],
+    uint32_t* out_ndim
+) {
+    if (*io_pos >= len || s[*io_pos] != '(') return -1;
+    (*io_pos)++;
+    npy_skip_ws(s, len, io_pos);
+    if (*io_pos >= len || s[*io_pos] == ')') return -1; /* Reject empty 0D scalar () */
+
+    uint32_t nd = 0u;
+    int saw_comma = 0;
+    for (;;) {
+        npy_skip_ws(s, len, io_pos);
+        if (*io_pos >= len) return -1;
+        if (s[*io_pos] == ')') {
+            (*io_pos)++;
+            break;
+        }
+        if (nd >= 4u) return -1;
+        if (s[*io_pos] < '0' || s[*io_pos] > '9') return -1;
+        uint64_t val = 0ULL;
+        while (*io_pos < len && s[*io_pos] >= '0' && s[*io_pos] <= '9') {
+            uint64_t digit = (uint64_t)(s[*io_pos] - '0');
+            if (val > (0x7FFFFFFFULL - digit) / 10ULL) return -1;
+            val = val * 10ULL + digit;
+            (*io_pos)++;
+        }
+        if (*io_pos < len && (s[*io_pos] == 'L' || s[*io_pos] == 'l')) {
+            (*io_pos)++; /* Accept legacy Python-2 integer suffix in archived .npy headers */
+        }
+        if (val == 0ULL || val > 0x7FFFFFFFULL) return -1;
+        out_shape[nd++] = val;
+        npy_skip_ws(s, len, io_pos);
+        if (*io_pos >= len) return -1;
+        if (s[*io_pos] == ',') {
+            saw_comma = 1;
+            (*io_pos)++;
+            continue;
+        }
+        if (s[*io_pos] == ')') {
+            (*io_pos)++;
+            break;
+        }
+        return -1;
+    }
+    if (nd == 0u) return -1;
+    if (nd == 1u && !saw_comma) return -1; /* Require 1-tuple syntax (N,), reject scalar (N) */
+    *out_ndim = nd;
+    return 0;
+}
+
+typedef enum {
+    NPY_DTYPE_B1 = 1,
+    NPY_DTYPE_I1 = 2,
+    NPY_DTYPE_U1 = 3,
+    NPY_DTYPE_I2 = 4,
+    NPY_DTYPE_U2 = 5,
+    NPY_DTYPE_I4 = 6,
+    NPY_DTYPE_U4 = 7,
+    NPY_DTYPE_I8 = 8,
+    NPY_DTYPE_U8 = 9,
+    NPY_DTYPE_F2 = 10,
+    NPY_DTYPE_F4 = 11,
+    NPY_DTYPE_F8 = 12
+} NpyDtypeKind;
+
+static int npy_parse_descr(
+    const char* descr,
+    NpyDtypeKind* out_kind,
+    size_t* out_elem_bytes,
+    int* out_big_endian
+) {
+    if (descr == NULL || out_kind == NULL || out_elem_bytes == NULL || out_big_endian == NULL) return -1;
+    size_t dlen = strlen(descr);
+    if (dlen != 3u) return -1;
+
+    char bo = descr[0];
+    char tc = descr[1];
+    char sz = descr[2];
+    int big_endian = 0;
+    if (bo == '<') {
+        big_endian = 0;
+    } else if (bo == '>') {
+        big_endian = 1;
+    } else if (bo == '=') {
+        uint16_t one = 1u;
+        big_endian = (((const uint8_t*)&one)[0] == 0u) ? 1 : 0;
+    } else if (bo == '|') {
+        big_endian = 0;
+    } else {
+        return -1;
+    }
+
+    NpyDtypeKind kind;
+    size_t eb = 0u;
+    if (tc == 'b' && sz == '1')      { kind = NPY_DTYPE_B1; eb = 1u; }
+    else if (tc == 'i' && sz == '1') { kind = NPY_DTYPE_I1; eb = 1u; }
+    else if (tc == 'u' && sz == '1') { kind = NPY_DTYPE_U1; eb = 1u; }
+    else if (tc == 'i' && sz == '2') { kind = NPY_DTYPE_I2; eb = 2u; }
+    else if (tc == 'u' && sz == '2') { kind = NPY_DTYPE_U2; eb = 2u; }
+    else if (tc == 'i' && sz == '4') { kind = NPY_DTYPE_I4; eb = 4u; }
+    else if (tc == 'u' && sz == '4') { kind = NPY_DTYPE_U4; eb = 4u; }
+    else if (tc == 'i' && sz == '8') { kind = NPY_DTYPE_I8; eb = 8u; }
+    else if (tc == 'u' && sz == '8') { kind = NPY_DTYPE_U8; eb = 8u; }
+    else if (tc == 'f' && sz == '2') { kind = NPY_DTYPE_F2; eb = 2u; }
+    else if (tc == 'f' && sz == '4') { kind = NPY_DTYPE_F4; eb = 4u; }
+    else if (tc == 'f' && sz == '8') { kind = NPY_DTYPE_F8; eb = 8u; }
+    else return -1;
+
+    /* '|' byte-order is valid ONLY for single-byte dtypes */
+    if (bo == '|' && eb != 1u) return -1;
+
+    *out_kind = kind;
+    *out_elem_bytes = eb;
+    *out_big_endian = big_endian;
+    return 0;
+}
+
+int scar_io_load_npy_f32(const char* path, int nan_to_zero, ScarPhysicsTensorF32* out_tensor) {
+    if (path == NULL || out_tensor == NULL) return -1;
+    memset(out_tensor, 0, sizeof(*out_tensor));
+
+    ScarMmapView mv;
+    if (scar_mmap_open(path, 0, &mv) != 0) return -1;
+    const uint8_t* b = (const uint8_t*)mv.base_ptr;
+    size_t n = mv.byte_len;
+    int rc = -1;
+
+    if (n < 10u || memcmp(b, "\x93NUMPY", 6u) != 0) goto done;
+    uint8_t ver_major = b[6];
+    uint8_t ver_minor = b[7];
+    if (ver_minor != 0u) goto done;
+
+    size_t hdr_off = 0u;
+    size_t hdr_len = 0u;
+    if (ver_major == 1u) {
+        hdr_off = 10u;
+        hdr_len = (size_t)scar_ld_le16(b + 8u);
+    } else if (ver_major == 2u || ver_major == 3u) {
+        if (n < 12u) goto done;
+        hdr_off = 12u;
+        hdr_len = (size_t)scar_ld_le32(b + 8u);
+    } else {
+        goto done;
+    }
+
+    if (hdr_len == 0u || hdr_len > 65536u ||
+        !scar_range_in_bounds_u64((uint64_t)hdr_off, (uint64_t)hdr_len, (uint64_t)n)) {
+        goto done;
+    }
+
+    const char* hdr = (const char*)(b + hdr_off);
+    if (hdr[hdr_len - 1u] != '\n') goto done;
+    for (size_t i = 0u; i < hdr_len; ++i) {
+        if (hdr[i] == '\0') goto done;
+    }
+
+    size_t pos = 0u;
+    npy_skip_ws(hdr, hdr_len, &pos);
+    if (pos >= hdr_len || hdr[pos] != '{') goto done;
+    pos++;
+
+    unsigned seen_mask = 0u;
+    char descr_buf[32];
+    descr_buf[0] = '\0';
+    int fortran_order = 0;
+    uint64_t shape_tmp[4] = {0ULL, 0ULL, 0ULL, 0ULL};
+    uint32_t ndim = 0u;
+
+    for (;;) {
+        npy_skip_ws(hdr, hdr_len, &pos);
+        if (pos >= hdr_len) goto done;
+        if (hdr[pos] == '}') {
+            pos++;
+            break;
+        }
+        char key[32];
+        if (npy_parse_quoted_str(hdr, hdr_len, &pos, key, sizeof(key)) != 0) goto done;
+        npy_skip_ws(hdr, hdr_len, &pos);
+        if (pos >= hdr_len || hdr[pos] != ':') goto done;
+        pos++;
+        npy_skip_ws(hdr, hdr_len, &pos);
+
+        if (strcmp(key, "descr") == 0) {
+            if ((seen_mask & 1u) != 0u) goto done;
+            if (npy_parse_quoted_str(hdr, hdr_len, &pos, descr_buf, sizeof(descr_buf)) != 0) goto done;
+            seen_mask |= 1u;
+        } else if (strcmp(key, "fortran_order") == 0) {
+            if ((seen_mask & 2u) != 0u) goto done;
+            if (pos + 5u <= hdr_len && memcmp(hdr + pos, "False", 5u) == 0) {
+                fortran_order = 0;
+                pos += 5u;
+            } else if (pos + 4u <= hdr_len && memcmp(hdr + pos, "True", 4u) == 0) {
+                fortran_order = 1;
+                pos += 4u;
+            } else {
+                goto done;
+            }
+            /* Reject trailing identifier chars like FalseX */
+            if (pos < hdr_len && (isalnum((unsigned char)hdr[pos]) || hdr[pos] == '_')) goto done;
+            seen_mask |= 2u;
+        } else if (strcmp(key, "shape") == 0) {
+            if ((seen_mask & 4u) != 0u) goto done;
+            if (npy_parse_shape_tuple(hdr, hdr_len, &pos, shape_tmp, &ndim) != 0) goto done;
+            seen_mask |= 4u;
+        } else {
+            goto done;
+        }
+
+        npy_skip_ws(hdr, hdr_len, &pos);
+        if (pos >= hdr_len) goto done;
+        if (hdr[pos] == ',') {
+            pos++;
+            continue;
+        }
+        if (hdr[pos] == '}') {
+            pos++;
+            break;
+        }
+        goto done;
+    }
+
+    if (seen_mask != 7u) goto done;
+
+    /* Reject any non-whitespace garbage between '}' and final '\n' */
+    while (pos + 1u < hdr_len) {
+        char ch = hdr[pos];
+        if (ch == ' ' || ch == '\t') {
+            pos++;
+        } else if (ch == '\r' && pos + 2u == hdr_len) {
+            pos++;
+        } else {
+            goto done;
+        }
+    }
+    if (pos + 1u != hdr_len || hdr[pos] != '\n') goto done;
+
+    NpyDtypeKind kind = NPY_DTYPE_F4;
+    size_t elem_bytes = 0u;
+    int big_endian = 0;
+    if (npy_parse_descr(descr_buf, &kind, &elem_bytes, &big_endian) != 0) goto done;
+
+    uint32_t axes_gt_1 = 0u;
+    uint64_t numel64 = 1ULL;
+    for (uint32_t d = 0u; d < ndim; ++d) {
+        if (shape_tmp[d] > 1ULL) axes_gt_1++;
+        if (shape_tmp[d] == 0ULL || numel64 > 0x7FFFFFFFULL / shape_tmp[d]) goto done;
+        numel64 *= shape_tmp[d];
+    }
+    /* Fortran order is bit-identical to C order iff at most 1 axis has extent > 1 */
+    if (fortran_order && axes_gt_1 > 1u) goto done;
+
+    size_t data_off = hdr_off + hdr_len;
+    size_t data_bytes = 0u;
+    if (numel64 > (uint64_t)(SIZE_MAX / sizeof(float))) goto done;
+    size_t numel = (size_t)numel64;
+    if (scar_checked_mul_sz(numel, elem_bytes, &data_bytes) != 0) goto done;
+    if (data_off > n || (n - data_off) != data_bytes) goto done;
+
+    float* arr = (float*)malloc(numel * sizeof(float));
+    if (!arr) goto done;
+
+    const uint8_t* p = b + data_off;
+    for (size_t i = 0u; i < numel; ++i) {
+        const uint8_t* ep = p + i * elem_bytes;
+        switch (kind) {
+            case NPY_DTYPE_B1:
+                arr[i] = (ep[0] != 0u) ? 1.0f : 0.0f;
+                break;
+            case NPY_DTYPE_I1: {
+                int8_t v = 0;
+                memcpy(&v, ep, 1u);
+                arr[i] = (float)v;
+                break;
+            }
+            case NPY_DTYPE_U1:
+                arr[i] = (float)ep[0];
+                break;
+            case NPY_DTYPE_I2: {
+                uint16_t u = big_endian ? scar_ld_be16(ep) : scar_ld_le16(ep);
+                int16_t v = 0;
+                memcpy(&v, &u, sizeof(v));
+                arr[i] = (float)v;
+                break;
+            }
+            case NPY_DTYPE_U2: {
+                uint16_t u = big_endian ? scar_ld_be16(ep) : scar_ld_le16(ep);
+                arr[i] = (float)u;
+                break;
+            }
+            case NPY_DTYPE_I4: {
+                uint32_t u = big_endian ? scar_ld_be32(ep) : scar_ld_le32(ep);
+                int32_t v = 0;
+                memcpy(&v, &u, sizeof(v));
+                arr[i] = (float)v;
+                break;
+            }
+            case NPY_DTYPE_U4: {
+                uint32_t u = big_endian ? scar_ld_be32(ep) : scar_ld_le32(ep);
+                arr[i] = (float)u;
+                break;
+            }
+            case NPY_DTYPE_I8: {
+                uint64_t u = big_endian ? scar_ld_be64(ep) : scar_ld_le64(ep);
+                int64_t v = 0;
+                memcpy(&v, &u, sizeof(v));
+                arr[i] = (float)v;
+                break;
+            }
+            case NPY_DTYPE_U8: {
+                uint64_t u = big_endian ? scar_ld_be64(ep) : scar_ld_le64(ep);
+                arr[i] = (float)u;
+                break;
+            }
+            case NPY_DTYPE_F2: {
+                uint16_t u = big_endian ? scar_ld_be16(ep) : scar_ld_le16(ep);
+                float fv = scar_f16_bits_to_f32(u);
+                if (nan_to_zero && !scar_isfinite_f32(fv)) fv = 0.0f;
+                arr[i] = fv;
+                break;
+            }
+            case NPY_DTYPE_F4: {
+                /* Law 7: transport raw uint32 bits directly so -0.0f, +-Inf, qNaN & sNaN survive 0-ULP */
+                uint32_t u = big_endian ? scar_ld_be32(ep) : scar_ld_le32(ep);
+                if (nan_to_zero && ((u & 0x7F800000u) == 0x7F800000u)) {
+                    u = 0u;
+                }
+                memcpy(&arr[i], &u, sizeof(u));
+                break;
+            }
+            case NPY_DTYPE_F8: {
+                uint64_t u = big_endian ? scar_ld_be64(ep) : scar_ld_le64(ep);
+                double dv = scar_bits_to_f64(u);
+                if (!scar_isfinite_f64(dv)) {
+                    if (nan_to_zero) {
+                        arr[i] = 0.0f;
+                    } else if (scar_isnan_f64(dv)) {
+                        arr[i] = (float)NAN;
+                    } else {
+                        arr[i] = (dv < 0.0) ? -(float)INFINITY : (float)INFINITY;
+                    }
+                } else if (dv == 0.0) {
+                    uint32_t zbits = ((u >> 63) != 0ULL) ? SCAR_IEEE_F32_NEG_ZERO_BITS : 0u;
+                    memcpy(&arr[i], &zbits, sizeof(zbits));
+                } else {
+                    arr[i] = scar_clamp_f64_to_f32(dv);
+                }
+                break;
+            }
+        }
+    }
+
+    for (uint32_t d = 0u; d < ndim; ++d) out_tensor->shape[d] = shape_tmp[d];
+    out_tensor->data = arr;
+    out_tensor->ndim = ndim;
+    out_tensor->numel = numel;
+    rc = 0;
+
+done:
+    if (rc != 0) memset(out_tensor, 0, sizeof(*out_tensor));
+    scar_mmap_close(&mv);
+    return rc;
+}
+
+ScarSciFileFormat scar_io_detect_scientific_format_bytes(const uint8_t* buf, size_t len) {
+    if (buf == NULL || len == 0u) return SCAR_SCI_FMT_UNKNOWN;
+    if (len >= 6u && memcmp(buf, "\x93NUMPY", 6u) == 0) {
+        return SCAR_SCI_FMT_NPY;
+    }
+    if (len >= 9u && memcmp(buf, "SIMPLE  =", 9u) == 0) {
+        return SCAR_SCI_FMT_FITS;
+    }
+    if (len >= 4u && memcmp(buf, "CDF", 3u) == 0 && (buf[3] == 1u || buf[3] == 2u)) {
+        return SCAR_SCI_FMT_NETCDF3;
+    }
+    if ((len >= 8u && memcmp(buf, "\x89HDF\r\n\x1a\n", 8u) == 0) ||
+        (len >= 4u && memcmp(buf, "CDF\x05", 4u) == 0)) {
+        return SCAR_SCI_FMT_UNSUPPORTED_HDF5;
+    }
+    return SCAR_SCI_FMT_UNKNOWN;
+}
+
+const char* scar_io_scientific_format_name(ScarSciFileFormat fmt) {
+    switch (fmt) {
+        case SCAR_SCI_FMT_FITS:             return "FITS";
+        case SCAR_SCI_FMT_NETCDF3:          return "NetCDF-3";
+        case SCAR_SCI_FMT_NPY:              return "NPY";
+        case SCAR_SCI_FMT_UNSUPPORTED_HDF5: return "HDF5/NetCDF-4 (unsupported)";
+        default:                            return "RAW_F32_BIN";
+    }
+}
+
+int scar_io_load_scientific_array_f32(
+    const char* path,
+    const char* var_name_opt,
+    int nan_to_zero,
+    ScarPhysicsTensorF32* out_tensor,
+    ScarSciFileFormat* out_fmt_opt,
+    char* out_detail_opt,
+    size_t out_detail_cap
+) {
+    if (out_tensor != NULL) memset(out_tensor, 0, sizeof(*out_tensor));
+    if (out_fmt_opt != NULL) *out_fmt_opt = SCAR_SCI_FMT_UNKNOWN;
+    if (out_detail_opt != NULL && out_detail_cap > 0u) out_detail_opt[0] = '\0';
+    if (path == NULL || out_tensor == NULL) return -1;
+
+    ScarMmapView mv;
+    if (scar_mmap_open(path, 0, &mv) != 0) return -1;
+    ScarSciFileFormat fmt = scar_io_detect_scientific_format_bytes(
+        (const uint8_t*)mv.base_ptr, mv.byte_len
+    );
+    scar_mmap_close(&mv);
+
+    if (out_fmt_opt != NULL) *out_fmt_opt = fmt;
+    if (fmt == SCAR_SCI_FMT_FITS) {
+        if (var_name_opt != NULL) return -1;
+        int rc = scar_io_load_fits_f32(path, nan_to_zero, out_tensor);
+        if (rc == 0 && out_detail_opt != NULL && out_detail_cap > 0u) {
+            snprintf(out_detail_opt, out_detail_cap, "FITS");
+        }
+        return rc;
+    }
+    if (fmt == SCAR_SCI_FMT_NETCDF3) {
+        char sel_var[128];
+        sel_var[0] = '\0';
+        int rc = nc3_load_internal(path, var_name_opt, nan_to_zero, out_tensor, sel_var, sizeof(sel_var));
+        if (rc == 0 && out_detail_opt != NULL && out_detail_cap > 0u) {
+            snprintf(out_detail_opt, out_detail_cap, "NetCDF-3 var=%s", sel_var);
+        }
+        return rc;
+    }
+    if (fmt == SCAR_SCI_FMT_NPY) {
+        if (var_name_opt != NULL) return -1;
+        int rc = scar_io_load_npy_f32(path, nan_to_zero, out_tensor);
+        if (rc == 0 && out_detail_opt != NULL && out_detail_cap > 0u) {
+            snprintf(out_detail_opt, out_detail_cap, "NPY");
+        }
+        return rc;
+    }
+    return -1;
+}
+
+int scar_sci_eval_metrics_f32(
+    const float* orig,
+    const float* rec,
+    size_t numel,
+    ScarSciErrorMetrics* out_m
+) {
+    if (orig == NULL || rec == NULL || numel == 0u || out_m == NULL) return -1;
+    memset(out_m, 0, sizeof(*out_m));
+    out_m->numel = numel;
+
+    double sum_sq_err = 0.0;
+    double sum_sq_sig = 0.0;
+    double max_abs = 0.0;
+    double max_zbleed = 0.0;
+    double fmin = 0.0, fmax = 0.0;
+    int has_finite = 0;
+
+    for (size_t i = 0u; i < numel; ++i) {
+        /* Law 7: read raw IEEE-754 uint32 bits via memcpy BEFORE any FP register load (preserves sNaN payloads) */
+        uint32_t ob = scar_ld_u32(&orig[i]);
+        uint32_t rb = scar_ld_u32(&rec[i]);
+        if (ob != rb) out_m->bitwise_mismatches++;
+
+        uint32_t ob_abs = ob & 0x7FFFFFFFu;
+        uint32_t rb_abs = rb & 0x7FFFFFFFu;
+        if (ob_abs > 0x7F800000u) {
+            out_m->orig_nan_count++;
+            if (rb_abs > 0x7F800000u) out_m->nan_preserved++;
+            continue;
+        }
+        if (ob_abs == 0x7F800000u) {
+            out_m->orig_inf_count++;
+            continue;
+        }
+
+        double ov = (double)scar_bits_to_f32(ob);
+        out_m->finite_count++;
+        if (!has_finite) {
+            fmin = ov;
+            fmax = ov;
+            has_finite = 1;
+        } else {
+            if (ov < fmin) fmin = ov;
+            if (ov > fmax) fmax = ov;
+        }
+
+        if (rb_abs >= 0x7F800000u) {
+            out_m->spurious_nan_count++;
+            max_abs = (double)NAN;
+            if (ov == 0.0) {
+                out_m->orig_zero_count++;
+                max_zbleed = (double)NAN;
+            }
+            continue;
+        }
+
+        double rv = (double)scar_bits_to_f32(rb);
+        double diff = ov - rv;
+        double ad = fabs(diff);
+        sum_sq_err += diff * diff;
+        sum_sq_sig += ov * ov;
+        if (!scar_isnan_f64(max_abs) && ad > max_abs) max_abs = ad;
+
+        if (ov == 0.0) {
+            out_m->orig_zero_count++;
+            if (rv == 0.0) out_m->exact_zero_preserved++;
+            double az = fabs(rv);
+            if (!scar_isnan_f64(max_zbleed) && az > max_zbleed) max_zbleed = az;
+        }
+    }
+
+    out_m->finite_min = fmin;
+    out_m->finite_max = fmax;
+    out_m->max_abs_err = max_abs;
+    out_m->max_zero_bleed = max_zbleed;
+
+    if (out_m->finite_count == 0u || out_m->spurious_nan_count > 0u) {
+        out_m->finite_rmse = (double)NAN;
+        out_m->rel_rmse = (double)NAN;
+        out_m->snr_db = (double)NAN;
+    } else {
+        out_m->finite_rmse = sqrt(sum_sq_err / (double)out_m->finite_count);
+        if (sum_sq_sig > 0.0) {
+            out_m->rel_rmse = sqrt(sum_sq_err / sum_sq_sig);
+            out_m->snr_db = (sum_sq_err > 0.0) ? (10.0 * log10(sum_sq_sig / sum_sq_err)) : (double)INFINITY;
+        } else {
+            out_m->rel_rmse = (sum_sq_err == 0.0) ? 0.0 : (double)INFINITY;
+            out_m->snr_db = (sum_sq_err == 0.0) ? (double)INFINITY : -(double)INFINITY;
+        }
+    }
     return 0;
 }

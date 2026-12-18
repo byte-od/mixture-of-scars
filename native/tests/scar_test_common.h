@@ -463,6 +463,69 @@ static inline void scar_test_fill_p5_subnormal_3d_cube(
     }
 }
 
+/* Single-source atomic .npy v1/v2/v3 test writer (shared by test_c99_phase0 & test_scar_scientific_adversarial) */
+static inline int scar_test_write_npy_file(
+    const char* path,
+    uint8_t ver_major,
+    uint8_t ver_minor,
+    const char* hdr_dict,
+    const uint8_t* payload,
+    size_t payload_len
+) {
+    if (path == NULL || hdr_dict == NULL) return -1;
+    if (payload_len > 0u && payload == NULL) return -1;
+    size_t dict_len = strlen(hdr_dict);
+    if ((ver_major == 1u && dict_len > 65535u) || (ver_major != 1u && dict_len > (size_t)UINT32_MAX)) return -1;
+    size_t prefix = (ver_major == 1u) ? 10u : 12u;
+    if (dict_len > SIZE_MAX - prefix || payload_len > SIZE_MAX - (prefix + dict_len)) return -1;
+    size_t total = prefix + dict_len + payload_len;
+    uint8_t* buf = (uint8_t*)malloc(total);
+    if (!buf) return -1;
+    memcpy(buf, "\x93NUMPY", 6u);
+    buf[6] = ver_major;
+    buf[7] = ver_minor;
+    if (ver_major == 1u) {
+        buf[8] = (uint8_t)(dict_len & 0xFFu);
+        buf[9] = (uint8_t)((dict_len >> 8) & 0xFFu);
+    } else {
+        buf[8]  = (uint8_t)(dict_len & 0xFFu);
+        buf[9]  = (uint8_t)((dict_len >> 8) & 0xFFu);
+        buf[10] = (uint8_t)((dict_len >> 16) & 0xFFu);
+        buf[11] = (uint8_t)((dict_len >> 24) & 0xFFu);
+    }
+    memcpy(buf + prefix, hdr_dict, dict_len);
+    if (payload_len > 0u && payload != NULL) {
+        memcpy(buf + prefix + dict_len, payload, payload_len);
+    }
+    int rc = scar_write_buffer_atomic(path, buf, total);
+    free(buf);
+    return rc;
+}
+
+static inline int scar_test_write_npy_f32(
+    const char* path,
+    const char* shape_tuple,
+    const float* vals,
+    size_t n
+) {
+    if (path == NULL || shape_tuple == NULL || vals == NULL || n == 0u || n > SIZE_MAX / 4u) return -1;
+    char hdr[160];
+    int hn = snprintf(hdr, sizeof(hdr), "{'descr': '<f4', 'fortran_order': False, 'shape': %s, }   \n", shape_tuple);
+    if (hn <= 0 || (size_t)hn >= sizeof(hdr)) return -1;
+    uint8_t* pay = (uint8_t*)malloc(n * 4u);
+    if (!pay) return -1;
+    for (size_t i = 0u; i < n; ++i) {
+        uint32_t u = scar_ld_u32(&vals[i]);
+        pay[i * 4u + 0u] = (uint8_t)(u & 0xFFu);
+        pay[i * 4u + 1u] = (uint8_t)((u >> 8) & 0xFFu);
+        pay[i * 4u + 2u] = (uint8_t)((u >> 16) & 0xFFu);
+        pay[i * 4u + 3u] = (uint8_t)((u >> 24) & 0xFFu);
+    }
+    int rc = scar_test_write_npy_file(path, 1u, 0u, hdr, pay, n * 4u);
+    free(pay);
+    return rc;
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -1,9 +1,21 @@
 cmake_minimum_required(VERSION 3.20)
-project(scar_native_titan VERSION 7.0.1 LANGUAGES C CXX)
+project(scar_native_titan VERSION 7.2.0 LANGUAGES C CXX)
+
+include(GNUInstallDirs)
 
 set(CMAKE_C_STANDARD 11)
 set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+set(CMAKE_MACOSX_RPATH ON)
+
+file(RELATIVE_PATH _SCAR_BIN_TO_LIB "${CMAKE_INSTALL_FULL_BINDIR}" "${CMAKE_INSTALL_FULL_LIBDIR}")
+if(APPLE)
+    set(_SCAR_EXE_INSTALL_RPATH "@loader_path/${_SCAR_BIN_TO_LIB}")
+    set(_SCAR_LIB_INSTALL_RPATH "@loader_path")
+else()
+    set(_SCAR_EXE_INSTALL_RPATH "$ORIGIN/${_SCAR_BIN_TO_LIB}")
+    set(_SCAR_LIB_INSTALL_RPATH "$ORIGIN")
+endif()
 
 option(SCAR_ENABLE_CUDA  "Build libscar_titan_cuda + scar_train (NVIDIA CUDA Titan)" OFF)
 if(APPLE)
@@ -41,6 +53,15 @@ add_library(scar_codec SHARED
     src/physics/scar_physics_dsp_synth.c
     src/corpus/scar_corpus_ppmi.c
 )
+target_include_directories(scar_codec PUBLIC
+    $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
+    $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}/scar>
+)
+set_target_properties(scar_codec PROPERTIES
+    VERSION ${PROJECT_VERSION}
+    SOVERSION ${PROJECT_VERSION_MAJOR}
+    INSTALL_RPATH "${_SCAR_LIB_INSTALL_RPATH}"
+)
 target_compile_options(scar_codec PRIVATE ${SCAR_SIMD_FLAGS})
 if(UNIX AND NOT APPLE)
     target_link_libraries(scar_codec PRIVATE m pthread)
@@ -48,26 +69,31 @@ endif()
 
 # CLI, Scar Lean CLI & Isometric Geodesic Expansion Tool
 add_executable(scar-cli src/cli/scar_cli.c)
+set_target_properties(scar-cli PROPERTIES INSTALL_RPATH "${_SCAR_EXE_INSTALL_RPATH}")
 target_compile_options(scar-cli PRIVATE ${SCAR_SIMD_FLAGS})
 target_link_libraries(scar-cli PRIVATE scar_codec m)
 
 add_executable(scar_lean_cpu src/cli/scar_lean_main.c)
+set_target_properties(scar_lean_cpu PROPERTIES INSTALL_RPATH "${_SCAR_EXE_INSTALL_RPATH}")
 target_compile_options(scar_lean_cpu PRIVATE ${SCAR_SIMD_FLAGS})
 target_link_libraries(scar_lean_cpu PRIVATE scar_codec m)
 if(NOT SCAR_ENABLE_CUDA AND NOT (APPLE AND SCAR_ENABLE_METAL))
     add_custom_command(TARGET scar_lean_cpu POST_BUILD
-        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:scar_lean_cpu> ${CMAKE_CURRENT_BINARY_DIR}/scar_lean.tmp
-        COMMAND ${CMAKE_COMMAND} -E rename ${CMAKE_CURRENT_BINARY_DIR}/scar_lean.tmp ${CMAKE_CURRENT_BINARY_DIR}/scar_lean
+        COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:scar_lean_cpu> "${CMAKE_CURRENT_BINARY_DIR}/scar_lean.tmp"
+        COMMAND ${CMAKE_COMMAND} -E rename "${CMAKE_CURRENT_BINARY_DIR}/scar_lean.tmp" "${CMAKE_CURRENT_BINARY_DIR}/scar_lean"
+        VERBATIM
         COMMENT "Atomically installing scar_lean_cpu -> scar_lean"
     )
 endif()
 
 add_executable(scar_expand_isometric tools/scar_expand_isometric.c)
+set_target_properties(scar_expand_isometric PROPERTIES INSTALL_RPATH "${_SCAR_EXE_INSTALL_RPATH}")
 target_compile_options(scar_expand_isometric PRIVATE ${SCAR_SIMD_FLAGS})
 target_link_libraries(scar_expand_isometric PRIVATE scar_codec m)
 
 if(NOT (APPLE AND SCAR_ENABLE_METAL))
     add_executable(scar-physics-bench tools/scar_physics_bench.c)
+    set_target_properties(scar-physics-bench PROPERTIES INSTALL_RPATH "${_SCAR_EXE_INSTALL_RPATH}")
     target_compile_options(scar-physics-bench PRIVATE ${SCAR_SIMD_FLAGS})
     target_link_libraries(scar-physics-bench PRIVATE scar_codec m)
 endif()
@@ -101,12 +127,13 @@ if(APPLE AND SCAR_ENABLE_METAL)
     if(SCAR_METAL_RC EQUAL 0)
         add_custom_command(
             OUTPUT ${CMAKE_CURRENT_BINARY_DIR}/scar.air ${CMAKE_CURRENT_BINARY_DIR}/scar.metallib
-            COMMAND xcrun -sdk macosx metal -fno-fast-math -I${CMAKE_CURRENT_SOURCE_DIR}/include -c ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/scar_infer_shaders.metal -o ${CMAKE_CURRENT_BINARY_DIR}/scar.air
-            COMMAND xcrun -sdk macosx metallib ${CMAKE_CURRENT_BINARY_DIR}/scar.air -o ${CMAKE_CURRENT_BINARY_DIR}/scar.metallib
+            COMMAND xcrun -sdk macosx metal -fno-fast-math -I "${CMAKE_CURRENT_SOURCE_DIR}/include" -c "${CMAKE_CURRENT_SOURCE_DIR}/src/metal/scar_infer_shaders.metal" -o "${CMAKE_CURRENT_BINARY_DIR}/scar.air"
+            COMMAND xcrun -sdk macosx metallib "${CMAKE_CURRENT_BINARY_DIR}/scar.air" -o "${CMAKE_CURRENT_BINARY_DIR}/scar.metallib"
             DEPENDS
                 ${CMAKE_CURRENT_SOURCE_DIR}/src/metal/scar_infer_shaders.metal
                 ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_math_2e_core.inc
                 ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_gpu_abi_structs.inc
+            VERBATIM
             COMMENT "Compiling AOT scar.metallib with strict IEEE-754 (-fno-fast-math)"
         )
         add_custom_target(scar_metallib_aot ALL DEPENDS ${CMAKE_CURRENT_BINARY_DIR}/scar.metallib)
@@ -120,6 +147,11 @@ if(APPLE AND SCAR_ENABLE_METAL)
     if(TARGET scar_metallib_aot)
         add_dependencies(scar_metal_infer scar_metallib_aot)
     endif()
+    set_target_properties(scar_metal_infer PROPERTIES
+        VERSION ${PROJECT_VERSION}
+        SOVERSION ${PROJECT_VERSION_MAJOR}
+        INSTALL_RPATH "${_SCAR_LIB_INSTALL_RPATH}"
+    )
     target_compile_options(scar_metal_infer PRIVATE "$<$<NOT:$<CONFIG:Debug>>:-O3>" -ffp-contract=off -Wall -Wextra -Wno-unused-parameter -Werror -fobjc-arc)
     target_link_libraries(scar_metal_infer PRIVATE scar_codec "-framework Metal" "-framework Foundation")
 
@@ -129,6 +161,7 @@ if(APPLE AND SCAR_ENABLE_METAL)
     add_test(NAME test_metal_phase1 COMMAND /usr/bin/lockf -k /tmp/scar_mps_gpu.lock $<TARGET_FILE:test_metal_phase1> WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 
     add_executable(scar-physics-bench tools/scar_physics_bench.c)
+    set_target_properties(scar-physics-bench PROPERTIES INSTALL_RPATH "${_SCAR_EXE_INSTALL_RPATH}")
     target_compile_options(scar-physics-bench PRIVATE ${SCAR_SIMD_FLAGS})
     target_compile_definitions(scar-physics-bench PRIVATE SCAR_HAS_METAL=1)
     target_link_libraries(scar-physics-bench PRIVATE scar_metal_infer scar_codec "-framework Metal" "-framework Foundation" m)
@@ -146,8 +179,9 @@ if(APPLE AND SCAR_ENABLE_METAL)
     add_dependencies(test_scar_lean_native scar_lean_metal)
     if(NOT SCAR_ENABLE_CUDA)
         add_custom_command(TARGET scar_lean_metal POST_BUILD
-            COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:scar_lean_metal> ${CMAKE_CURRENT_BINARY_DIR}/scar_lean.tmp
-            COMMAND ${CMAKE_COMMAND} -E rename ${CMAKE_CURRENT_BINARY_DIR}/scar_lean.tmp ${CMAKE_CURRENT_BINARY_DIR}/scar_lean
+            COMMAND ${CMAKE_COMMAND} -E copy $<TARGET_FILE:scar_lean_metal> "${CMAKE_CURRENT_BINARY_DIR}/scar_lean.tmp"
+            COMMAND ${CMAKE_COMMAND} -E rename "${CMAKE_CURRENT_BINARY_DIR}/scar_lean.tmp" "${CMAKE_CURRENT_BINARY_DIR}/scar_lean"
+            VERBATIM
             COMMENT "Atomically installing scar_lean_metal -> scar_lean"
         )
     endif()
@@ -203,9 +237,15 @@ if(SCAR_ENABLE_CUDA)
         "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>"
         ${SCAR_CUDA_PTXAS_FLAGS}
     )
+    set_target_properties(scar_titan_cuda PROPERTIES
+        VERSION ${PROJECT_VERSION}
+        SOVERSION ${PROJECT_VERSION_MAJOR}
+        INSTALL_RPATH "${_SCAR_LIB_INSTALL_RPATH}"
+    )
     target_link_libraries(scar_titan_cuda PRIVATE scar_codec)
 
     add_executable(scar_train src/cuda/scar_train_main.cu)
+    set_target_properties(scar_train PROPERTIES INSTALL_RPATH "${_SCAR_EXE_INSTALL_RPATH}")
     target_compile_options(scar_train PRIVATE
         "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-O3>"
         "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>"
@@ -235,3 +275,63 @@ if(SCAR_ENABLE_CUDA)
     add_test(NAME test_titan_cuda COMMAND /bin/sh -c "if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then exec \"$1\"; else echo \"[INFO] No active NVIDIA GPU (nvidia-smi -L unavailable); skipping test_titan_cuda.\"; exit 0; fi" _ $<TARGET_FILE:test_titan_cuda> WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
     set_tests_properties(test_titan_cuda PROPERTIES ENVIRONMENT "SCAR_TEST_BIN_DIR=$<TARGET_FILE_DIR:test_titan_cuda>")
 endif()
+
+# 4. Standard System Installation & pkg-config (Public Header Closure Only; Excludes Internal Headers)
+set(SCAR_PUBLIC_HEADERS
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_api.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_containers.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_math_2e.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_math_2e_core.inc
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_gpu_abi_structs.inc
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_operator_core.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_model_layout.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_scientific_codec.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_physics_lab.h
+)
+
+set(_SCAR_INSTALL_TARGETS scar_codec scar-cli scar-physics-bench scar_expand_isometric)
+if(APPLE AND SCAR_ENABLE_METAL)
+    list(APPEND _SCAR_INSTALL_TARGETS scar_metal_infer)
+endif()
+if(SCAR_ENABLE_CUDA)
+    list(APPEND _SCAR_INSTALL_TARGETS scar_titan_cuda scar_train)
+endif()
+
+install(TARGETS ${_SCAR_INSTALL_TARGETS}
+    RUNTIME DESTINATION ${CMAKE_INSTALL_BINDIR}
+    LIBRARY DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    ARCHIVE DESTINATION ${CMAKE_INSTALL_LIBDIR}
+)
+install(FILES ${SCAR_PUBLIC_HEADERS}
+    DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/scar
+)
+if(APPLE AND SCAR_ENABLE_METAL AND TARGET scar_metallib_aot)
+    install(FILES ${CMAKE_CURRENT_BINARY_DIR}/scar.metallib
+        DESTINATION ${CMAKE_INSTALL_LIBDIR}
+    )
+endif()
+
+if(IS_ABSOLUTE "${CMAKE_INSTALL_LIBDIR}")
+    set(SCAR_PC_LIBDIR "${CMAKE_INSTALL_LIBDIR}")
+else()
+    set(SCAR_PC_LIBDIR "\${exec_prefix}/${CMAKE_INSTALL_LIBDIR}")
+endif()
+if(IS_ABSOLUTE "${CMAKE_INSTALL_INCLUDEDIR}")
+    set(SCAR_PC_INCLUDEDIR "${CMAKE_INSTALL_INCLUDEDIR}")
+else()
+    set(SCAR_PC_INCLUDEDIR "\${prefix}/${CMAKE_INSTALL_INCLUDEDIR}")
+endif()
+if(UNIX AND NOT APPLE)
+    set(SCAR_PC_LIBS_PRIVATE "-lpthread")
+else()
+    set(SCAR_PC_LIBS_PRIVATE "")
+endif()
+
+configure_file(
+    ${CMAKE_CURRENT_SOURCE_DIR}/cmake/scar_codec.pc.in
+    ${CMAKE_CURRENT_BINARY_DIR}/scar_codec.pc
+    @ONLY
+)
+install(FILES ${CMAKE_CURRENT_BINARY_DIR}/scar_codec.pc
+    DESTINATION ${CMAKE_INSTALL_LIBDIR}/pkgconfig
+)

@@ -96,6 +96,58 @@ int scar_io_load_netcdf3_var_f32(
     ScarPhysicsTensorF32* out_tensor
 );
 
+/* NPY binary array format (v1.0/v2.0/v3.0, C-order numeric dtypes: b1/i1/u1/i2/u2/i4/u4/i8/u8/f2/f4/f8, LE/BE, 1D-4D) */
+int scar_io_load_npy_f32(const char* path, int nan_to_zero, ScarPhysicsTensorF32* out_tensor);
+
+typedef enum {
+    SCAR_SCI_FMT_UNKNOWN          = 0,
+    SCAR_SCI_FMT_FITS             = 1,
+    SCAR_SCI_FMT_NETCDF3          = 2,
+    SCAR_SCI_FMT_NPY              = 3,
+    SCAR_SCI_FMT_UNSUPPORTED_HDF5 = 4
+} ScarSciFileFormat;
+
+ScarSciFileFormat scar_io_detect_scientific_format_bytes(const uint8_t* buf, size_t len);
+const char*       scar_io_scientific_format_name(ScarSciFileFormat fmt);
+
+/* Auto-detecting scientific array loader (FITS, NetCDF-3 with optional auto-var, NPY).
+ * Fails closed on recognized-but-malformed scientific files (never silently falls back to raw bin). */
+int scar_io_load_scientific_array_f32(
+    const char* path,
+    const char* var_name_opt,
+    int nan_to_zero,
+    ScarPhysicsTensorF32* out_tensor,
+    ScarSciFileFormat* out_fmt_opt,
+    char* out_detail_opt,
+    size_t out_detail_cap
+);
+
+typedef struct {
+    size_t   numel;
+    size_t   finite_count;
+    size_t   orig_nan_count;
+    size_t   orig_inf_count;
+    size_t   nan_preserved;
+    size_t   spurious_nan_count;
+    size_t   orig_zero_count;
+    size_t   exact_zero_preserved;
+    size_t   bitwise_mismatches;
+    double   finite_min;
+    double   finite_max;
+    double   finite_rmse;
+    double   rel_rmse;
+    double   max_abs_err;
+    double   snr_db;
+    double   max_zero_bleed;
+} ScarSciErrorMetrics;
+
+int scar_sci_eval_metrics_f32(
+    const float* orig,
+    const float* rec,
+    size_t numel,
+    ScarSciErrorMetrics* out_m
+);
+
 /* PhysioNet EDF / EDF+C (returns [n_channels, total_samples]) */
 int scar_io_load_edf_f32(const char* path, uint32_t max_channels, ScarPhysicsTensorF32* out_tensor);
 

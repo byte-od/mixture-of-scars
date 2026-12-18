@@ -8574,11 +8574,12 @@ static int test_gate19_dry_waves1to4_p0_regressions(void) {
             CHECK_TRUE(scar_test_all_finite_f32(gs_out, 8u) && gs_out[3] == 1.5f && gs_out[0] == 0.0f,
                        "Gate 19f (ADV-R4 #3): GoldenSlice u_lang==NULL unnormalized leaked NaN/Inf");
 
-            /* ADV-R4 #5: explicit little-endian readers scar_ld_le16 / scar_ld_le_i16 / scar_ld_le32 */
-            const uint8_t le_bytes[4] = { 0x34u, 0x12u, 0xF0u, 0xFFu };
+            /* ADV-R4 #5: explicit little-endian readers scar_ld_le16 / scar_ld_le_i16 / scar_ld_le32 / scar_ld_le64 */
+            const uint8_t le_bytes[8] = { 0x34u, 0x12u, 0xF0u, 0xFFu, 0x78u, 0x56u, 0x34u, 0x12u };
             CHECK_TRUE(scar_ld_le16(le_bytes) == 0x1234u &&
                        scar_ld_le_i16(le_bytes + 2u) == (int16_t)-16 &&
-                       scar_ld_le32(le_bytes) == 0xFFF01234u,
+                       scar_ld_le32(le_bytes) == 0xFFF01234u &&
+                       scar_ld_le64(le_bytes) == 0x12345678FFF01234ULL,
                        "Gate 19f (ADV-R4 #5): explicit LE byte readers mismatch");
 
             /* ADV-R4 #7: scar_tricompass_build_f32 sanitizes h_prev_io even when h_prev_io == hw */
@@ -9409,6 +9410,128 @@ static int test_gate21_titan_waves1to3_contracts(void) {
     return 0;
 }
 
+static int test_gate22_scientific_cli_bench_and_compress(void) {
+    const char* cli_cands[4] = { "build_san/scar-cli", "./scar-cli", "build/scar-cli", "native/build/scar-cli" };
+    const char* cli_bin = scar_test_find_cli_bin(cli_cands, 4u);
+    CHECK_TRUE(cli_bin != NULL, "Gate 22 scar-cli binary not found");
+
+    char p_npy2d[256], p_npy3d[256], p_npy1d[256], p_out[256], p_bad_fits[256], p_hdf5[256];
+    int pid = (int)getpid();
+    CHECK_TRUE(scar_fmt_tmp_path(p_npy2d, sizeof(p_npy2d), "scar_g22_2d_%d.npy", pid) == 0 &&
+               scar_fmt_tmp_path(p_npy3d, sizeof(p_npy3d), "scar_g22_3d_%d.npy", pid) == 0 &&
+               scar_fmt_tmp_path(p_npy1d, sizeof(p_npy1d), "scar_g22_1d_%d.npy", pid) == 0 &&
+               scar_fmt_tmp_path(p_out, sizeof(p_out), "scar_g22_out_%d.scar", pid) == 0 &&
+               scar_fmt_tmp_path(p_bad_fits, sizeof(p_bad_fits), "scar_g22_bad_%d.fits", pid) == 0 &&
+               scar_fmt_tmp_path(p_hdf5, sizeof(p_hdf5), "scar_g22_bad_%d.h5", pid) == 0,
+               "Gate 22 tmp path format failed");
+    unlink(p_npy2d); unlink(p_npy3d); unlink(p_npy1d); unlink(p_out); unlink(p_bad_fits); unlink(p_hdf5);
+
+    /* 2D non-multiple-of-64 (16 x 77) with NaNs, -0.0f & exact zeros */
+    {
+        const size_t R = 16u, C = 77u, N = R * C;
+        float* a = (float*)malloc(N * sizeof(float));
+        CHECK_TRUE(a != NULL, "Gate 22 alloc 2D");
+        for (size_t r = 0u; r < R; ++r) {
+            for (size_t c = 0u; c < C; ++c) {
+                if (c < 4u) a[r * C + c] = 0.0f;
+                else if (r == 0u && c == 76u) scar_st_u32(&a[r * C + c], 0x7F800001u); /* sNaN */
+                else if (r == 1u && c == 5u) a[r * C + c] = -0.0f;
+                else a[r * C + c] = (float)(10.0 + 0.25 * (double)r + 0.05 * (double)c);
+            }
+        }
+        CHECK_TRUE(scar_test_write_npy_f32(p_npy2d, "(16, 77)", a, N) == 0, "Gate 22 write 2D .npy");
+        free(a);
+
+        char cmd[2048];
+        int cn = 0;
+        /* bench-file default lossy D4 + edge-block O(1) gather + --out */
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --gather-iters 64 --out '%s' >/dev/null 2>&1", cli_bin, p_npy2d, p_out);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && system(cmd) == 0, "Gate 22 bench-file 2D .npy lossy + --out failed");
+
+        /* bench-file --codec e8 + --lossless */
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --codec e8 --lossless --gather-iters 32 >/dev/null 2>&1", cli_bin, p_npy2d);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && system(cmd) == 0, "Gate 22 bench-file 2D .npy lossless failed");
+
+        /* compress directly from 2D .npy with --abs-tol (deferred post-load flag check!) */
+        cn = snprintf(cmd, sizeof(cmd), "'%s' compress '%s' '%s' --codec d4 --abs-tol 1e-2 >/dev/null 2>&1", cli_bin, p_npy2d, p_out);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && system(cmd) == 0, "Gate 22 compress 2D .npy with --abs-tol failed");
+
+        /* Reject aliasing --out == input, --var on non-NetCDF3, and contradictory flags */
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --out '%s' >/dev/null 2>&1", cli_bin, p_npy2d, p_npy2d);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && scar_test_cli_rejected_cleanly(system(cmd)), "Gate 22 bench-file alias must fail closed");
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --var sst >/dev/null 2>&1", cli_bin, p_npy2d);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && scar_test_cli_rejected_cleanly(system(cmd)), "Gate 22 bench-file --var on .npy must fail closed");
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --lossless --max-spikes 10 >/dev/null 2>&1", cli_bin, p_npy2d);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && scar_test_cli_rejected_cleanly(system(cmd)), "Gate 22 contradictory --lossless --max-spikes must fail closed");
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --abs-tol 1e-2 --rel-err 1e-3 >/dev/null 2>&1", cli_bin, p_npy2d);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && scar_test_cli_rejected_cleanly(system(cmd)), "Gate 22 contradictory --abs-tol --rel-err must fail closed");
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --abs-tol 0 >/dev/null 2>&1", cli_bin, p_npy2d);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && scar_test_cli_rejected_cleanly(system(cmd)), "Gate 22 bench-file --abs-tol 0 must fail closed");
+        cn = snprintf(cmd, sizeof(cmd), "'%s' compress '%s' '%s' --abs-tol 1e-2 --rel-err 1e-3 >/dev/null 2>&1", cli_bin, p_npy2d, p_out);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && scar_test_cli_rejected_cleanly(system(cmd)), "Gate 22 compress --abs-tol --rel-err must fail closed");
+        cn = snprintf(cmd, sizeof(cmd), "'%s' compress '%s' '%s' --abs-tol 1e-2 --rel-err 0 >/dev/null 2>&1", cli_bin, p_npy2d, p_out);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && scar_test_cli_rejected_cleanly(system(cmd)), "Gate 22 compress --abs-tol --rel-err 0 must fail closed");
+    }
+
+    /* 3D cube (6 x 8 x 12) bench-file + compress */
+    {
+        const size_t N3 = 6u * 8u * 12u;
+        float* a3 = (float*)malloc(N3 * sizeof(float));
+        CHECK_TRUE(a3 != NULL, "Gate 22 alloc 3D");
+        for (size_t i = 0u; i < N3; ++i) a3[i] = 1.0f + 0.01f * (float)(i % 37u);
+        CHECK_TRUE(scar_test_write_npy_f32(p_npy3d, "(6, 8, 12)", a3, N3) == 0, "Gate 22 write 3D .npy");
+        free(a3);
+        char cmd[2048];
+        int cn = 0;
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --spectral-rank 3 --gather-iters 32 >/dev/null 2>&1", cli_bin, p_npy3d);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && system(cmd) == 0, "Gate 22 bench-file 3D .npy failed");
+        cn = snprintf(cmd, sizeof(cmd), "'%s' compress '%s' '%s' --max-spikes 0 >/dev/null 2>&1", cli_bin, p_npy3d, p_out);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && system(cmd) == 0, "Gate 22 compress 3D .npy failed");
+        cn = snprintf(cmd, sizeof(cmd), "'%s' compress '%s' '%s' --zarr --spectral-rank 3 >/dev/null 2>&1", cli_bin, p_npy3d, p_out);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && scar_test_cli_rejected_cleanly(system(cmd)), "Gate 22 compress --zarr --spectral-rank must fail closed");
+    }
+
+    /* 1D array (128,) bench-file lossy & lossless + reject --abs-tol and --rel-err 0 on 1D */
+    {
+        float a1[128];
+        for (int i = 0; i < 128; ++i) a1[i] = sinf(0.1f * (float)i);
+        CHECK_TRUE(scar_test_write_npy_f32(p_npy1d, "(128,)", a1, 128u) == 0, "Gate 22 write 1D .npy");
+        char cmd[2048];
+        int cn = 0;
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' >/dev/null 2>&1", cli_bin, p_npy1d);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && system(cmd) == 0, "Gate 22 bench-file 1D .npy lossy failed");
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --lossless >/dev/null 2>&1", cli_bin, p_npy1d);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && system(cmd) == 0, "Gate 22 bench-file 1D .npy lossless failed");
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --rel-err 0 >/dev/null 2>&1", cli_bin, p_npy1d);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && scar_test_cli_rejected_cleanly(system(cmd)), "Gate 22 bench-file 1D --rel-err 0 must fail closed");
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --abs-tol 1e-2 >/dev/null 2>&1", cli_bin, p_npy1d);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && scar_test_cli_rejected_cleanly(system(cmd)), "Gate 22 bench-file 1D --abs-tol must fail closed");
+    }
+
+    /* Truncated FITS (2884B % 4 == 0) & HDF5 must fail closed (NEVER fall back to raw .bin!) */
+    {
+        uint8_t bad_fits[2884];
+        memset(bad_fits, ' ', sizeof(bad_fits));
+        memcpy(bad_fits, "SIMPLE  =                    T", 30u);
+        CHECK_TRUE(scar_write_buffer_atomic(p_bad_fits, bad_fits, sizeof(bad_fits)) == 0, "Gate 22 write bad FITS");
+        const uint8_t bad_h5[16] = { 0x89u, 'H', 'D', 'F', '\r', '\n', 0x1Au, '\n', 0, 0, 0, 0, 0, 0, 0, 0 };
+        CHECK_TRUE(scar_write_buffer_atomic(p_hdf5, bad_h5, sizeof(bad_h5)) == 0, "Gate 22 write HDF5");
+        char cmd[2048];
+        int cn = 0;
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' >/dev/null 2>&1", cli_bin, p_bad_fits);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && scar_test_cli_rejected_cleanly(system(cmd)), "Gate 22 truncated FITS must fail closed (no raw fallback)");
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' >/dev/null 2>&1", cli_bin, p_hdf5);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && scar_test_cli_rejected_cleanly(system(cmd)), "Gate 22 HDF5 must fail closed (no raw fallback)");
+        /* --raw override allows compressing arbitrary bytes if explicitly requested */
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --raw >/dev/null 2>&1", cli_bin, p_hdf5);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && system(cmd) == 0, "Gate 22 --raw override should treat file as raw float32");
+    }
+
+    unlink(p_npy2d); unlink(p_npy3d); unlink(p_npy1d); unlink(p_out); unlink(p_bad_fits); unlink(p_hdf5);
+    printf("[PASS] Gate 22: scar-cli bench-file & Direct Scientific Compress (.npy 1D/2D/3D, edge gather, fail-closed FITS/HDF5, --raw)\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -9432,6 +9555,7 @@ int main(void) {
     if (test_gate19_dry_waves1to4_p0_regressions() != 0) return 1;
     if (test_gate20_paper0_noble8_and_e8_multishell() != 0) return 1;
     if (test_gate21_titan_waves1to3_contracts() != 0) return 1;
-    printf("=== ALL 21 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate22_scientific_cli_bench_and_compress() != 0) return 1;
+    printf("=== ALL 22 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

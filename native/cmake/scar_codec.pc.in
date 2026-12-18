@@ -1,0 +1,12 @@
+prefix=@CMAKE_INSTALL_PREFIX@
+exec_prefix=${prefix}
+libdir=@SCAR_PC_LIBDIR@
+includedir=@SCAR_PC_INCLUDEDIR@
+
+Name: scar_codec
+Description: Self-contained native C11/SIMD scientific array codec (SC2DSCAR v2/v3, SCARNDv1, SZR6 v2), O(1) SCache, and FITS/NetCDF-3/NPY I/O
+URL: https://github.com/byte-od/mixture-of-scars
+Version: @PROJECT_VERSION@
+Libs: -L"${libdir}" -lscar_codec -lm
+Libs.private: @SCAR_PC_LIBS_PRIVATE@
+Cflags: -I"${includedir}/scar" -I"${includedir}"
