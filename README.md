@@ -41,7 +41,7 @@ All active scientific codecs, streaming memory engines, GPU training kernels, bi
 ## 2. Quick Start (Bare `clang` / `nvcc` + `make` or `CMake`)
 
 > **Want to test `ScarCodec` on your own `.fits`, `.nc`, `.npy`, or `.bin` files in 60 seconds?**
-> See the dedicated **[ScarCodec Scientific Quickstart (`docs/QUICKSTART_CODEC.md`)](docs/QUICKSTART_CODEC.md)** (`scar-cli bench-file`, `scar-cli compress`, `cmake --install`, and `pkg-config`).
+> See the dedicated **[ScarCodec Scientific Quickstart (`English`)](docs/QUICKSTART_CODEC.md)** · **[Guia Rápido (`Português`)](docs/QUICKSTART_CODEC.pt.md)** (`scar-cli bench-file`, `scar-cli compress`, `cmake --install`, and `pkg-config`).
 
 ### macOS (Apple Silicon — C11 SIMD + Apple Metal Zero-Copy)
 ```bash

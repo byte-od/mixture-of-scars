@@ -1,5 +1,7 @@
 # ScarCodec 60-Second Scientific Quickstart
 
+> **Language / Idioma:** **English** · [Português (PT-BR)](./QUICKSTART_CODEC.pt.md)
+
 Benchmark or compress **your own `.fits`, `.nc` (NetCDF-3 Classic), `.npy` (v1/v2/v3), or raw `float32` `.bin`** arrays in one command — **zero Python, zero external libraries, zero third-party dependencies** (`Apache-2.0`).
 
 > **Published Reference & Reproducibility:**
@@ -63,6 +65,8 @@ cmake --install build_scar
 # Raw float32 binary with explicit 2D shape:
 ./native/build/scar-cli bench-file detector_frame.bin --rows 1024 --cols 2048 --codec e8
 ```
+
+> **Note on HDF5 / NetCDF-4 (`.h5`/`.nc4`), DICOM, and TIFF:** Native dynamic filter plugins (`HDF5 H5Z`, `LibPressio`) are planned for a follow-up wave based on community demand. `scar-cli` detects HDF5/NetCDF-4 and CDF-5 magic headers and fails closed (never misinterpreting them as raw binary); to benchmark an array from `.h5`/`.nc4`/DICOM/TIFF today, export it to `.npy` or raw `float32` `.bin` and pass it directly to `scar-cli bench-file`.
 
 ---
 
@@ -136,8 +140,12 @@ cc -std=c11 -O3 example.c $(pkg-config --cflags --libs scar_codec) -Wl,-rpath,"$
 
 ---
 
-## 5. Companion Constant-RAM $O(1)$ Streaming (`SCache`) & Public Benchmark Suite
+## 5. Offline Adversarial Suite, Constant-RAM $O(1)$ Streaming (`SCache`) & Public Benchmark Suite
 
+- **Run the Offline Adversarial Suite (Zero Downloads — `21` Gates, `47,393` Deterministic Assertions):**
+  ```bash
+  (cd native && ./build/test_scar_scientific_adversarial)
+  ```
 - **Verify the 25-Archive Paper 1 Suite:**
   ```bash
   python3 paper_latex/paper1_scientific_scarcodec/reproducibility/download_archives.py
