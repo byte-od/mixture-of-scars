@@ -35,7 +35,7 @@ cmake --install build_scar
 # 2D FITS image (e.g., JWST MIRI, eROSITA DR1, Spitzer, Bolocam) — D4 VQ4 default:
 ./native/build/scar-cli bench-file your_image.fits
 
-# Optional zero-dep 3-panel visual comparison PNG ([Original | Reconstructed | |Error|], asinh scale, NaNs in cyan):
+# Optional zero-dep 3-panel visual comparison PNG ([Original | Reconstructed | |Error|], asinh, NaNs in cyan, auto FITS/CF origin=lower; pass --preview-flip-y to invert):
 ./native/build/scar-cli bench-file your_image.fits --preview-png preview.png
 
 # Higher compression ratio with Gosset E8 lattice (1.000 bpw):

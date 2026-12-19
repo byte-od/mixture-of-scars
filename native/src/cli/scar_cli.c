@@ -35,9 +35,9 @@ static void print_usage(const char* prog) {
     printf("                 2D scientific files default to SC2DSCAR v2 O(1) gather; bare --rows/--cols on raw .bin uses SC2DSCAR v3.)\n");
     printf("  %s bench-file <in.fits|.nc|.npy|.bin> [--codec d4|e8|--vq4|--e8] [--lossless] [--rel-err <tol>] [--abs-tol <f64>]\n", prog);
     printf("                [--max-spikes <N>] [--scar-rank <0..64>] [--spectral-rank <K>] [--var <nc3_var>] [--raw]\n");
-    printf("                [--rows <R> --cols <C> | --nd <D0,D1,...>] [--gather-iters <N>] [--out <out.scar>] [--preview-png <out.png>]\n");
+    printf("                [--rows <R> --cols <C> | --nd <D0,D1,...>] [--gather-iters <N>] [--out <out.scar>] [--preview-png <out.png> [--preview-flip-y]]\n");
     printf("                (End-to-end scientific codec benchmark: ratio, RMSE/Rel-RMSE/MaxErr/SNR, NaN & zero isolation, O(1) gather/strip,\n");
-    printf("                 and optional 3-panel [Original | Reconstructed | |Error|] zero-dep PNG preview for 2D/3D+ inputs.)\n");
+    printf("                 and optional 3-panel [Original | Reconstructed | |Error|] zero-dep PNG preview with auto FITS/CF Y-orientation.)\n");
     printf("  %s decompress <in.scar|.scarnd|.szr6> <out_f32.bin>\n", prog);
     printf("  %s gather     <in_sci2d.scar> <out_blk64.bin> --row <R> --col-block <CB>\n", prog);
     printf("  %s build-v9   <out.sfield.scar> [--dim <D>] [--cycles <M>] [--scar-rank <R>]\n", prog);
@@ -237,6 +237,7 @@ typedef struct {
     uint64_t             shape[SCAR_ND_MAX_DIMS];
     ScarSciFileFormat    fmt;
     int                  is_scientific;
+    int                  origin_lower;
     char                 detail[160];
 } ScarCliLoadedInput;
 
@@ -296,6 +297,7 @@ static int cli_load_input_array(
         out->ndim = out->tensor.ndim;
         for (uint32_t d = 0u; d < out->ndim; ++d) out->shape[d] = out->tensor.shape[d];
         out->is_scientific = 1;
+        out->origin_lower = out->tensor.origin_lower ? 1 : 0;
         return 0;
     }
 
@@ -617,6 +619,7 @@ static int cmd_bench_file(int argc, char** argv) {
     const char* in_path = argv[2];
     const char* out_path = NULL;
     const char* preview_png_path = NULL;
+    int preview_flip_y = 0;
     int lossless = 0;
     uint32_t gather_iters = 4096u;
     ScarCliSciOpts o;
@@ -640,6 +643,8 @@ static int cmd_bench_file(int argc, char** argv) {
             if (scar_cli_parse_path_arg("Error:", "--preview-png", argc, argv, &i, &preview_png_path) != 0) {
                 return 1;
             }
+        } else if (strcmp(argv[i], "--preview-flip-y") == 0) {
+            preview_flip_y = 1;
         } else if (strcmp(argv[i], "--gather-iters") == 0) {
             if (i + 1 >= argc) {
                 fprintf(stderr, "Error: missing value for '%s'\n", argv[i]);
@@ -663,6 +668,10 @@ static int cmd_bench_file(int argc, char** argv) {
     }
     if (lossless && (o.has_rel_err || o.has_abs_tol || o.has_max_spikes)) {
         fprintf(stderr, "Error: '--lossless' cannot be combined with '--rel-err', '--abs-tol', or '--max-spikes'\n");
+        return 1;
+    }
+    if (preview_flip_y && preview_png_path == NULL) {
+        fprintf(stderr, "Error: '--preview-flip-y' requires '--preview-png <out.png>'\n");
         return 1;
     }
     {
@@ -1019,16 +1028,18 @@ static int cmd_bench_file(int argc, char** argv) {
             pv_rows = o.rows;
             pv_cols = o.cols;
         }
-        if (scar_io_write_comparison_png_f32(preview_png_path, pv_orig, pv_rec, pv_rows, pv_cols, 512u) != 0) {
+        int eff_flip_y = (inp.origin_lower ? 1 : 0) ^ (preview_flip_y ? 1 : 0);
+        if (scar_io_write_comparison_png_ex_f32(preview_png_path, pv_orig, pv_rec, pv_rows, pv_cols, 512u, eff_flip_y) != 0) {
             fprintf(stderr, "Error: failed writing PNG preview '%s'\n", preview_png_path);
             goto cleanup;
         }
+        const char* orig_lbl = eff_flip_y ? "origin=lower" : "origin=upper";
         if (o.has_nd) {
-            printf("Preview PNG : %s (slice %zu/%zu [%ux%u] | [Original | Reconstructed | |Error|], asinh)\n",
-                   preview_png_path, pv_plane_idx, pv_total_planes, pv_rows, pv_cols);
+            printf("Preview PNG : %s (slice %zu/%zu [%ux%u] | [Original | Reconstructed | |Error|], asinh, %s)\n",
+                   preview_png_path, pv_plane_idx, pv_total_planes, pv_rows, pv_cols, orig_lbl);
         } else {
-            printf("Preview PNG : %s ([%ux%u] | [Original | Reconstructed | |Error|], asinh)\n",
-                   preview_png_path, pv_rows, pv_cols);
+            printf("Preview PNG : %s ([%ux%u] | [Original | Reconstructed | |Error|], asinh, %s)\n",
+                   preview_png_path, pv_rows, pv_cols, orig_lbl);
         }
     }
     rc = 0;

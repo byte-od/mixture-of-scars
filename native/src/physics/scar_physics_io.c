@@ -515,6 +515,8 @@ int scar_io_load_fits_f32(const char* path, int nan_to_zero, ScarPhysicsTensorF3
     out_tensor->data = arr;
     out_tensor->ndim = (uint32_t)sel.naxis;
     out_tensor->numel = (size_t)numel;
+    /* IAU/FITS 4.0 spatial display convention: row 0 is at bottom (origin='lower') */
+    out_tensor->origin_lower = (sel.naxis >= 2) ? 1 : 0;
     rc = 0;
 
 done:
@@ -603,7 +605,66 @@ typedef struct {
     double   add_offset;
     int      has_missing;
     double   missing_val;
+    int      cf_north_up;      /* 1 when CF attrs indicate north/upward vertical coordinate (degrees_north, axis=Y, positive=up, latitude) */
+    int      cf_positive_down; /* 1 when CF attr positive="down" (e.g. ocean depth / pressure) */
 } Nc3VarMeta;
+
+static inline unsigned char nc3_ascii_lower(unsigned char c) {
+    return (c >= (unsigned char)'A' && c <= (unsigned char)'Z') ? (unsigned char)(c + 32u) : c;
+}
+
+static inline size_t nc3_cstr_len(const uint8_t* raw, size_t len) {
+    if (raw == NULL || len == 0u) return 0u;
+    const uint8_t* nul = (const uint8_t*)memchr(raw, 0, len);
+    return (nul != NULL) ? (size_t)(nul - raw) : len;
+}
+
+static int nc3_ci_eq_trimmed(const uint8_t* raw, size_t len, const char* lit) {
+    len = nc3_cstr_len(raw, len);
+    size_t s = 0u, e = len;
+    while (s < e && (raw[s] == (uint8_t)' ' || raw[s] == (uint8_t)'\t' || raw[s] == (uint8_t)'\r' || raw[s] == (uint8_t)'\n')) ++s;
+    while (e > s && (raw[e - 1u] == (uint8_t)' ' || raw[e - 1u] == (uint8_t)'\t' || raw[e - 1u] == (uint8_t)'\r' || raw[e - 1u] == (uint8_t)'\n')) --e;
+    size_t n = e - s;
+    size_t ln = strlen(lit);
+    if (n != ln) return 0;
+    for (size_t i = 0u; i < n; ++i) {
+        if (nc3_ascii_lower(raw[s + i]) != nc3_ascii_lower((unsigned char)lit[i])) return 0;
+    }
+    return 1;
+}
+
+static int nc3_ci_contains(const uint8_t* raw, size_t len, const char* needle) {
+    len = nc3_cstr_len(raw, len);
+    size_t ln = strlen(needle);
+    if (ln == 0u || len < ln) return 0;
+    for (size_t i = 0u; i + ln <= len; ++i) {
+        size_t j = 0u;
+        while (j < ln && nc3_ascii_lower(raw[i + j]) == nc3_ascii_lower((unsigned char)needle[j])) ++j;
+        if (j == ln) return 1;
+    }
+    return 0;
+}
+
+static int nc3_is_canonical_y_name(const char* name) {
+    if (name == NULL || name[0] == '\0') return 0;
+    const uint8_t* b = (const uint8_t*)name;
+    size_t len = strlen(name);
+    return nc3_ci_eq_trimmed(b, len, "lat") ||
+           nc3_ci_eq_trimmed(b, len, "latitude") ||
+           nc3_ci_eq_trimmed(b, len, "rlat") ||
+           nc3_ci_eq_trimmed(b, len, "nav_lat") ||
+           nc3_ci_eq_trimmed(b, len, "y") ||
+           nc3_ci_eq_trimmed(b, len, "yc") ||
+           nc3_ci_eq_trimmed(b, len, "northing");
+}
+
+static inline int nc3_is_missing_f64(const Nc3VarMeta* vm, double raw_v) {
+    if (!scar_isfinite_f64(raw_v)) return 1;
+    if (!vm->has_missing || !scar_isfinite_f64(vm->missing_val)) return 0;
+    if (vm->nc_type <= 4u) return (raw_v == vm->missing_val) ? 1 : 0;
+    double tol = 1e-6 * fabs(vm->missing_val);
+    return (fabs(raw_v - vm->missing_val) <= tol) ? 1 : 0;
+}
 
 static int nc3_parse_attrs(Nc3Reader* r, Nc3VarMeta* vm_opt) {
     uint32_t tag = 0u, cnt = 0u;
@@ -632,6 +693,31 @@ static int nc3_parse_attrs(Nc3Reader* r, Nc3VarMeta* vm_opt) {
             } else if (strcmp(aname, "missing_value") == 0 || strcmp(aname, "_FillValue") == 0) {
                 vm_opt->has_missing = 1;
                 vm_opt->missing_val = v0;
+            }
+        } else if (vm_opt != NULL && ne >= 1u && tp == 2u) {
+            /* CF-Conventions string hints for vertical/latitude orientation */
+            const uint8_t* sp = r->b + r->off;
+            if (strcmp(aname, "positive") == 0) {
+                if (nc3_ci_eq_trimmed(sp, raw_sz, "down")) {
+                    vm_opt->cf_positive_down = 1;
+                } else if (nc3_ci_eq_trimmed(sp, raw_sz, "up")) {
+                    vm_opt->cf_north_up = 1;
+                }
+            } else if (strcmp(aname, "axis") == 0) {
+                if (nc3_ci_eq_trimmed(sp, raw_sz, "y")) {
+                    vm_opt->cf_north_up = 1;
+                }
+            } else if (strcmp(aname, "units") == 0) {
+                if (nc3_ci_contains(sp, raw_sz, "degree_north") ||
+                    nc3_ci_contains(sp, raw_sz, "degrees_north")) {
+                    vm_opt->cf_north_up = 1;
+                }
+            } else if (strcmp(aname, "standard_name") == 0) {
+                if (nc3_ci_eq_trimmed(sp, raw_sz, "latitude") ||
+                    nc3_ci_eq_trimmed(sp, raw_sz, "grid_latitude") ||
+                    nc3_ci_eq_trimmed(sp, raw_sz, "projection_y_coordinate")) {
+                    vm_opt->cf_north_up = 1;
+                }
             }
         }
         r->off += pad_sz;
@@ -810,25 +896,13 @@ static int nc3_load_internal(
     float* arr = (float*)malloc(alloc_bytes);
     if (!arr) goto done;
 
-    int is_int_tp = (tv->nc_type <= 4u) ? 1 : 0;
     for (uint64_t r = 0ULL; r < n_rec_loops; ++r) {
         uint64_t rec_off = tv->begin + (tv->is_record ? (r * recsize) : 0ULL);
         const uint8_t* p = b + (size_t)rec_off;
         float* dst_r = arr + (size_t)(r * per_rec_elems);
         for (size_t j = 0u; j < (size_t)per_rec_elems; ++j) {
             double raw_v = nc3_read_elem_f64(p + j * esz, tv->nc_type);
-            int is_miss = !scar_isfinite_f64(raw_v);
-            if (!is_miss && tv->has_missing) {
-                if (scar_isnan_f64(tv->missing_val)) {
-                    /* NaN already caught above */
-                } else if (is_int_tp) {
-                    is_miss = (raw_v == tv->missing_val);
-                } else {
-                    double tol = 1e-6 * fabs(tv->missing_val);
-                    is_miss = (fabs(raw_v - tv->missing_val) <= tol);
-                }
-            }
-            if (is_miss) {
+            if (nc3_is_missing_f64(tv, raw_v)) {
                 dst_r[j] = nan_to_zero ? 0.0f : (float)NAN;
             } else {
                 float fv = (float)(raw_v * tv->scale_factor + tv->add_offset);
@@ -837,9 +911,45 @@ static int nc3_load_internal(
         }
     }
 
+    /* CF-Conventions vertical orientation: check 1D coordinate variable for row axis (dim[ndims-2]) */
+    int nc_origin_lower = 0;
+    if (tv->ndims >= 2u && dim_names != NULL) {
+        uint32_t y_dim_id = tv->dimids[tv->ndims - 2u];
+        uint64_t y_len = out_tensor->shape[tv->ndims - 2u];
+        if (y_len >= 2ULL && y_dim_id < dcnt) {
+            for (uint32_t k = 0u; k < vcnt; ++k) {
+                const Nc3VarMeta* cv = &vars[k];
+                if (cv->ndims != 1u || cv->dimids[0] != y_dim_id || cv->nc_type == 2u) continue;
+                if (strcmp(cv->name, dim_names[y_dim_id]) != 0) continue;
+                if (cv->cf_positive_down) break;
+                if (!cv->cf_north_up && !nc3_is_canonical_y_name(cv->name)) break;
+                size_t esz_c = nc3_type_bytes(cv->nc_type);
+                if (esz_c == 0u) break;
+                uint64_t stride_c = cv->is_record ? recsize : (uint64_t)esz_c;
+                if (stride_c < (uint64_t)esz_c || cv->begin > (uint64_t)n ||
+                    (uint64_t)esz_c > (uint64_t)n - cv->begin) {
+                    break;
+                }
+                uint64_t avail_c = (uint64_t)n - cv->begin - (uint64_t)esz_c;
+                if ((y_len - 1ULL) > avail_c / stride_c) break;
+                double raw0 = nc3_read_elem_f64(b + (size_t)cv->begin, cv->nc_type);
+                double raw1 = nc3_read_elem_f64(b + (size_t)(cv->begin + (y_len - 1ULL) * stride_c), cv->nc_type);
+                if (!nc3_is_missing_f64(cv, raw0) && !nc3_is_missing_f64(cv, raw1)) {
+                    double c0 = raw0 * cv->scale_factor + cv->add_offset;
+                    double c1 = raw1 * cv->scale_factor + cv->add_offset;
+                    if (scar_isfinite_f64(c0) && scar_isfinite_f64(c1) && c0 < c1) {
+                        nc_origin_lower = 1;
+                    }
+                }
+                break;
+            }
+        }
+    }
+
     out_tensor->data = arr;
     out_tensor->ndim = tv->ndims;
     out_tensor->numel = (size_t)numel;
+    out_tensor->origin_lower = nc_origin_lower;
     if (out_selected_var_opt != NULL && out_selected_var_cap > 0u) {
         snprintf(out_selected_var_opt, out_selected_var_cap, "%s", tv->name);
     }
@@ -2067,13 +2177,14 @@ static inline double png_map_asinh01(double v, double lo, double span, double so
     return (t >= 1.0) ? 1.0 : t;
 }
 
-int scar_io_write_comparison_png_f32(
+int scar_io_write_comparison_png_ex_f32(
     const char* out_png_path,
     const float* orig,
     const float* recon,
     uint32_t rows,
     uint32_t cols,
-    uint32_t max_panel_dim
+    uint32_t max_panel_dim,
+    int flip_y
 ) {
     if (out_png_path == NULL || out_png_path[0] == '\0' ||
         orig == NULL || recon == NULL || rows == 0u || cols == 0u) {
@@ -2183,6 +2294,7 @@ int scar_io_write_comparison_png_f32(
         uint8_t* px_base = row_ptr + 1u;
         uint32_t r = (uint32_t)(((uint64_t)py * (uint64_t)rows) / (uint64_t)ph);
         if (r >= rows) r = rows - 1u;
+        if (flip_y != 0) r = rows - 1u - r;
         size_t row_off = (size_t)r * (size_t)cols;
 
         for (uint32_t px = 0u; px < pw; ++px) {
@@ -2341,4 +2453,15 @@ int scar_io_write_comparison_png_f32(
     int wrc = (pos == png_len) ? scar_write_buffer_atomic(out_png_path, png_buf, png_len) : -1;
     free(png_buf);
     return wrc;
+}
+
+int scar_io_write_comparison_png_f32(
+    const char* out_png_path,
+    const float* orig,
+    const float* recon,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t max_panel_dim
+) {
+    return scar_io_write_comparison_png_ex_f32(out_png_path, orig, recon, rows, cols, max_panel_dim, 0);
 }

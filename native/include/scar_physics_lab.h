@@ -81,6 +81,7 @@ typedef struct {
     uint32_t ndim;
     uint64_t shape[4];
     size_t   numel;
+    int      origin_lower; /* 1 when row 0 is bottom/south (FITS WCS, NetCDF CF ascending lat/Y), 0 for top-down */
 } ScarPhysicsTensorF32;
 
 void scar_physics_tensor_free(ScarPhysicsTensorF32* t);
@@ -194,8 +195,19 @@ int  scar_io_load_shuttle_zip(const char* zip_path, ScarShuttleDataset* out_ds);
  * - Uses RFC 2083 PNG + RFC 1950/1951 uncompressed zlib stored blocks + scar_crc32_compute
  * - Law-7 sNaN-safe raw IEEE-754 bit inspection (NaN -> cyan, spurious NaN/Inf -> red, 0 error -> black)
  * - Downsamples deterministically keeping aspect ratio so each panel <= max_panel_dim (default 512 if 0, cap 2048)
+ * - When flip_y != 0, renders row 0 at the bottom of the PNG (scientific origin='lower': FITS, CF ascending lat)
  * - Writes atomically via scar_write_buffer_atomic (O_EXCL + fsync + rename).
  * Returns 0 on success, -1 on invalid arguments, overflow, or I/O failure. */
+int  scar_io_write_comparison_png_ex_f32(
+    const char* out_png_path,
+    const float* orig,
+    const float* recon,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t max_panel_dim,
+    int flip_y
+);
+
 int  scar_io_write_comparison_png_f32(
     const char* out_png_path,
     const float* orig,

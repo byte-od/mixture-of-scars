@@ -1,6 +1,6 @@
 # Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`122` Estado 1 + `24` Estado 2 = `146` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`123` Estado 1 + `24` Estado 2 = `147` símbolos (`0` Estado 3)**
 
 ## Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
@@ -128,7 +128,8 @@
 | `scar_io_scientific_format_name` | `native/include/scar_physics_lab.h` | C11 / C++20 | Rótulo canônico legível de `ScarSciFileFormat` |
 | `scar_io_load_scientific_array_f32` | `native/include/scar_physics_lab.h` | C11 / C++20 | Carregador científico unificado com auto-detecção mágica e auto-var `NetCDF-3` |
 | `scar_sci_eval_metrics_f32` | `native/include/scar_physics_lab.h` | C11 / C++20 | Avaliador único FP64 de RMSE/Rel-RMSE/MaxAbs/SNR, `NaN`/`sNaN` e `zero-bleed` |
-| `scar_io_write_comparison_png_f32` | `native/include/scar_physics_lab.h` | C11 / C++20 | Escritor PNG zero-dep RFC 2083/1950/1951 (3 painéis `Original \| Recon \| \|Erro\|`, `asinh`, Lei 7 `sNaN`-safe) |
+| `scar_io_write_comparison_png_ex_f32` | `native/include/scar_physics_lab.h` | C11 / C++20 | Escritor PNG zero-dep RFC 2083/1950/1951 com orientação `flip_y` (`origin='lower'` FITS/CF) |
+| `scar_io_write_comparison_png_f32` | `native/include/scar_physics_lab.h` | C11 / C++20 | Wrapper top-down (`flip_y=0`) sobre `scar_io_write_comparison_png_ex_f32` |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

@@ -7356,8 +7356,8 @@ static int test_t21_npy_autodetect_and_metrics(void) {
         char det[64];
         CHECK(scar_io_load_scientific_array_f32(p, NULL, 0, &t, &fmt, det, sizeof(det)) == 0 &&
               fmt == SCAR_SCI_FMT_NPY && t.ndim == 2u && t.shape[0] == 2ULL && t.shape[1] == 3ULL &&
-              t.numel == 6u,
-              "T21-2 load v1 f4 via auto-detect");
+              t.numel == 6u && t.origin_lower == 0,
+              "T21-2 load v1 f4 via auto-detect (origin_lower == 0 for NPY)");
         for (int i = 0; i < 6; ++i) {
             CHECK(scar_ld_u32(&t.data[i]) == raw_bits[i], "T21-2 raw f4 0-ULP bit preservation");
         }
@@ -7494,9 +7494,135 @@ static int test_t21_npy_autodetect_and_metrics(void) {
             ScarSciFileFormat fmt = SCAR_SCI_FMT_UNKNOWN;
             char det[128];
             CHECK(scar_io_load_scientific_array_f32(nc_real, NULL, 0, &t, &fmt, det, sizeof(det)) == 0 &&
-                  fmt == SCAR_SCI_FMT_NETCDF3 && t.ndim == 3u && strstr(det, "sst") != NULL,
-                  "T21-5 NetCDF-3 auto-var selects 3D data var 'sst' over 1D coords");
+                  fmt == SCAR_SCI_FMT_NETCDF3 && t.ndim == 3u && strstr(det, "sst") != NULL &&
+                  t.origin_lower == 1,
+                  "T21-5 NetCDF-3 auto-var selects 3D data var 'sst' with CF ascending lat origin_lower==1");
             scar_physics_tensor_free(&t);
+        }
+        /* Synthetic FITS 2D (origin_lower==1) & NetCDF-3 CF vertical-axis direction tests (asc lat, desc lat, positive=down) */
+        {
+            /* Minimal valid 2D FITS (2x2 BITPIX=-32 -> origin_lower == 1) */
+            uint8_t fits_buf[5760];
+            memset(fits_buf, ' ', 2880u);
+            memset(fits_buf + 2880u, 0, 2880u);
+            const char* cards[6] = {
+                "SIMPLE  =                    T",
+                "BITPIX  =                  -32",
+                "NAXIS   =                    2",
+                "NAXIS1  =                    2",
+                "NAXIS2  =                    2",
+                "END"
+            };
+            for (int c = 0; c < 6; ++c) {
+                memcpy(fits_buf + (size_t)c * 80u, cards[c], strlen(cards[c]));
+            }
+            CHECK(scar_write_buffer_atomic(p, fits_buf, sizeof(fits_buf)) == 0 &&
+                  scar_io_load_fits_f32(p, 0, &t) == 0 && t.ndim == 2u && t.origin_lower == 1,
+                  "T21-5 FITS 2D sets origin_lower == 1");
+            scar_physics_tensor_free(&t);
+            unlink(p);
+
+            /* Helper-built minimal NetCDF-3 CDF\x01 with 2D var(y,x) + 1D coord var(y):
+             * case 0: lat [-80, +80] (asc, canonical name + _FillValue=+Inf P1-1 guard) -> origin_lower == 1, finite data intact
+             * case 1: lat [+80, -80] (desc, ERA5-style)                                 -> origin_lower == 0
+             * case 2: lat [-80, +80] (positive="down\0junk" P1-2 overrides lat)         -> origin_lower == 0
+             * case 3: lev [0, 5000]  (positive="up")                                    -> origin_lower == 1
+             * case 4: lat [-80, +80] (positive="\0down" P1-2 leading NUL spoof)         -> origin_lower == 1
+             * case 5: dep [0, 5000]  (units="m\0degrees_north" P1-2 embedded NUL spoof) -> origin_lower == 0 */
+            const char* y_names[6]   = { "lat", "lat", "lat", "lev", "lat", "dep" };
+            const char* attr_nm[6]   = { NULL,  NULL,  "positive", "positive", "positive", "units" };
+            const char* attr_val[6]  = { NULL,  NULL,  "down\0junk", "up", "\0down", "m\0degrees_north" };
+            const size_t attr_len[6] = { 0u,    0u,    9u,           2u,   5u,       15u };
+            const int   add_inf_fv[6]= { 1,     0,     0,            0,    0,        0 };
+            const float y0_vals[6]   = { -80.0f,  80.0f,  -80.0f,    0.0f, -80.0f,    0.0f };
+            const float y1_vals[6]   = {  80.0f, -80.0f,   80.0f, 5000.0f,  80.0f, 5000.0f };
+            const int   exp_ol[6]    = { 1, 0, 0, 1, 1, 0 };
+            for (int tc = 0; tc < 6; ++tc) {
+                uint8_t nc[512];
+                memset(nc, 0, sizeof(nc));
+                size_t pos = 0u;
+                nc[pos++] = 'C'; nc[pos++] = 'D'; nc[pos++] = 'F'; nc[pos++] = 1u;
+                scar_st_be32(nc + pos, 0u); pos += 4u; /* numrecs */
+                /* dim_list: 2 dims (y=2, x=2) */
+                scar_st_be32(nc + pos, 10u); pos += 4u;
+                scar_st_be32(nc + pos, 2u); pos += 4u;
+                scar_st_be32(nc + pos, 3u); pos += 4u; memcpy(nc + pos, y_names[tc], 3u); pos += 4u;
+                scar_st_be32(nc + pos, 2u); pos += 4u;
+                scar_st_be32(nc + pos, 1u); pos += 4u; nc[pos] = 'x'; pos += 4u;
+                scar_st_be32(nc + pos, 2u); pos += 4u;
+                /* global attrs: ABSENT */
+                scar_st_be32(nc + pos, 0u); pos += 4u;
+                scar_st_be32(nc + pos, 0u); pos += 4u;
+                /* var_list: 2 vars (1D coord y, 2D data field) */
+                scar_st_be32(nc + pos, 11u); pos += 4u;
+                scar_st_be32(nc + pos, 2u); pos += 4u;
+                /* var 0: 1D coord */
+                scar_st_be32(nc + pos, 3u); pos += 4u; memcpy(nc + pos, y_names[tc], 3u); pos += 4u;
+                scar_st_be32(nc + pos, 1u); pos += 4u; /* ndims */
+                scar_st_be32(nc + pos, 0u); pos += 4u; /* dimid 0 */
+                if (attr_nm[tc] != NULL) {
+                    size_t an_len = strlen(attr_nm[tc]);
+                    size_t an_pad = (an_len + 3u) & ~(size_t)3u;
+                    size_t pv_len = attr_len[tc];
+                    size_t pv_pad = (pv_len + 3u) & ~(size_t)3u;
+                    scar_st_be32(nc + pos, 12u); pos += 4u;
+                    scar_st_be32(nc + pos, 1u); pos += 4u;
+                    scar_st_be32(nc + pos, (uint32_t)an_len); pos += 4u; memcpy(nc + pos, attr_nm[tc], an_len); pos += an_pad;
+                    scar_st_be32(nc + pos, 2u); pos += 4u; /* NC_CHAR */
+                    scar_st_be32(nc + pos, (uint32_t)pv_len); pos += 4u;
+                    memcpy(nc + pos, attr_val[tc], pv_len); pos += pv_pad;
+                } else if (add_inf_fv[tc]) {
+                    scar_st_be32(nc + pos, 12u); pos += 4u;
+                    scar_st_be32(nc + pos, 1u); pos += 4u;
+                    scar_st_be32(nc + pos, 10u); pos += 4u; memcpy(nc + pos, "_FillValue", 10u); pos += 12u;
+                    scar_st_be32(nc + pos, 5u); pos += 4u; /* NC_FLOAT */
+                    scar_st_be32(nc + pos, 1u); pos += 4u;
+                    scar_st_be32(nc + pos, 0x7F800000u); pos += 4u; /* +Inf */
+                } else {
+                    scar_st_be32(nc + pos, 0u); pos += 4u;
+                    scar_st_be32(nc + pos, 0u); pos += 4u;
+                }
+                scar_st_be32(nc + pos, 5u); pos += 4u; /* NC_FLOAT */
+                scar_st_be32(nc + pos, 8u); pos += 4u; /* vsize */
+                size_t begin0_patch = pos; pos += 4u;
+                /* var 1: 2D data var "fld" */
+                scar_st_be32(nc + pos, 3u); pos += 4u; memcpy(nc + pos, "fld", 3u); pos += 4u;
+                scar_st_be32(nc + pos, 2u); pos += 4u;
+                scar_st_be32(nc + pos, 0u); pos += 4u;
+                scar_st_be32(nc + pos, 1u); pos += 4u;
+                if (add_inf_fv[tc]) {
+                    scar_st_be32(nc + pos, 12u); pos += 4u;
+                    scar_st_be32(nc + pos, 1u); pos += 4u;
+                    scar_st_be32(nc + pos, 10u); pos += 4u; memcpy(nc + pos, "_FillValue", 10u); pos += 12u;
+                    scar_st_be32(nc + pos, 5u); pos += 4u; /* NC_FLOAT */
+                    scar_st_be32(nc + pos, 1u); pos += 4u;
+                    scar_st_be32(nc + pos, 0xFF800000u); pos += 4u; /* -Inf */
+                } else {
+                    scar_st_be32(nc + pos, 0u); pos += 4u;
+                    scar_st_be32(nc + pos, 0u); pos += 4u;
+                }
+                scar_st_be32(nc + pos, 5u); pos += 4u; /* NC_FLOAT */
+                scar_st_be32(nc + pos, 16u); pos += 4u;
+                size_t begin1_patch = pos; pos += 4u;
+                /* Data payloads */
+                uint32_t b0 = (uint32_t)pos;
+                scar_st_be32(nc + begin0_patch, b0);
+                scar_st_be32(nc + pos, scar_f32_to_bits(y0_vals[tc])); pos += 4u;
+                scar_st_be32(nc + pos, scar_f32_to_bits(y1_vals[tc])); pos += 4u;
+                uint32_t b1 = (uint32_t)pos;
+                scar_st_be32(nc + begin1_patch, b1);
+                for (int k = 0; k < 4; ++k) {
+                    scar_st_be32(nc + pos, scar_f32_to_bits((float)(k + 1)));
+                    pos += 4u;
+                }
+                CHECK(scar_write_buffer_atomic(p, nc, pos) == 0 &&
+                      scar_io_load_scientific_array_f32(p, NULL, 0, &t, NULL, NULL, 0u) == 0 &&
+                      t.ndim == 2u && t.origin_lower == exp_ol[tc] &&
+                      t.data[0] == 1.0f && t.data[3] == 4.0f,
+                      "T21-5 NetCDF-3 CF vertical-axis origin_lower + +-Inf FillValue + embedded-NUL guard");
+                scar_physics_tensor_free(&t);
+                unlink(p);
+            }
         }
     }
 
@@ -7648,6 +7774,31 @@ static int test_t21_npy_autodetect_and_metrics(void) {
         free(inf);
         scar_mmap_close(&mv);
         unlink(png_p);
+
+        /* Vertical flip_y=1 check (scientific origin='lower'): top PNG row must match array bottom row (R-1) */
+        {
+            CHECK(scar_io_write_comparison_png_ex_f32(png_p, orig, rec, R, C, 512u, 1) == 0 &&
+                  scar_mmap_open(png_p, 0, &mv) == 0 && mv.byte_len >= 67u,
+                  "T21-7 write flip_y=1 PNG");
+            const uint8_t* fp = (const uint8_t*)mv.base_ptr;
+            uint32_t fidat = scar_ld_be32(fp + 33u);
+            uint8_t* finf = NULL;
+            size_t finf_len = 0u;
+            size_t row_stride = 1u + (size_t)expected_w * 3u;
+            CHECK(scar_deflate_inflate_raw(fp + 43u, (size_t)fidat - 6u, &finf, &finf_len, exp_raw + 64u) == 0 &&
+                  finf != NULL && finf_len == exp_raw,
+                  "T21-7 flip_y=1 inflate");
+            /* In orig[], row 0 col 0 is preserved sNaN (cyan 0,196,224), while row R-1 col 0 is finite (grayscale).
+             * With flip_y=1, cyan must move to the LAST PNG row (R-1) and top PNG row 0 must be grayscale! */
+            const uint8_t* top_px = finf + 1u;
+            const uint8_t* bot_px = finf + (size_t)(R - 1u) * row_stride + 1u;
+            CHECK(top_px[0] == top_px[1] && top_px[1] == top_px[2] &&
+                  bot_px[0] == 0u && bot_px[1] == 196u && bot_px[2] == 224u,
+                  "T21-7 flip_y=1 renders array row 0 at PNG bottom and row R-1 at PNG top");
+            free(finf);
+            scar_mmap_close(&mv);
+            unlink(png_p);
+        }
 
         /* Downsampling & constant-field check (12x8 capped to max_panel_dim=6 -> 6x4 panels) */
         float cfield[96];

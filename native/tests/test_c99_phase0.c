@@ -9473,6 +9473,14 @@ static int test_gate22_scientific_cli_bench_and_compress(void) {
             scar_mmap_close(&mv_png);
         }
         unlink(p_png);
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --gather-iters 16 --preview-png '%s' --preview-flip-y >/dev/null 2>&1",
+                      cli_bin, p_npy2d, p_png);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && system(cmd) == 0,
+                   "Gate 22 bench-file 2D --preview-png --preview-flip-y failed");
+        unlink(p_png);
+        cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --preview-flip-y >/dev/null 2>&1", cli_bin, p_npy2d);
+        CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && scar_test_cli_rejected_cleanly(system(cmd)),
+                   "Gate 22 --preview-flip-y without --preview-png must fail closed");
         cn = snprintf(cmd, sizeof(cmd), "'%s' bench-file '%s' --preview-png '%s' >/dev/null 2>&1", cli_bin, p_npy2d, p_npy2d);
         CHECK_TRUE(cn > 0 && (size_t)cn < sizeof(cmd) && scar_test_cli_rejected_cleanly(system(cmd)),
                    "Gate 22 --preview-png == input alias must fail closed");

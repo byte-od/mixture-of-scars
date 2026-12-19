@@ -35,7 +35,7 @@ O `scar-cli` detecta automaticamente **FITS** (Primary HDU + MEF `IMAGE`/`SCI`, 
 # Imagem FITS 2D (ex.: JWST MIRI, eROSITA DR1, Spitzer, Bolocam) — padrão D4 VQ4:
 ./native/build/scar-cli bench-file sua_imagem.fits
 
-# Preview visual PNG opcional sem dependências ([Original | Reconstruído | |Erro|], escala asinh, NaNs em ciano):
+# Preview visual PNG opcional sem dependências ([Original | Reconstruído | |Erro|], asinh, NaNs em ciano, origin=lower automático em FITS/CF; use --preview-flip-y para inverter):
 ./native/build/scar-cli bench-file sua_imagem.fits --preview-png preview.png
 
 # Maior taxa de compressão com o reticulado Gosset E8 (1.000 bpw):
