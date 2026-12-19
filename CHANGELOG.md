@@ -2,6 +2,18 @@
 
 All notable changes to the sovereign native `Mixture of Scars (MoS)`, `SCache O(1)`, `ScarField`, and `Scientific ScarCodec` stack (`native/`) and its historical research archive (`legacy/`) are documented in this file.
 
+## [7.2.3] — 2026-12-19 (Scientific Y-Axis Auto-Orientation `origin=lower` for FITS/NetCDF-3 `--preview-png`, `--preview-flip-y` & NetCDF-3 P1 Hardening — `CLEAN_ZERO_BUGS` × 3)
+
+### Added & Hardened
+- **Automatic Scientific Vertical Orientation (`origin_lower`) for `--preview-png`:**
+  - Extended `ScarPhysicsTensorF32` with `origin_lower` and added single-source `scar_io_write_comparison_png_ex_f32(..., int flip_y)` (`scar_io_write_comparison_png_f32` preserved as ABI-compatible `flip_y=0` wrapper).
+  - FITS (`ndim >= 2`) automatically sets `origin_lower = 1` (IAU/DS9/Astropy convention); NetCDF-3 inspects the 1D CF-Conventions row-axis coordinate variable (`lat`/`latitude`/`y`, `units="degrees_north"`, `axis="Y"`, `positive="up"`, respecting `positive="down"` and descending ERA5-style latitudes) to flip ascending South-to-North grids (e.g., NOAA OISST) automatically while leaving North-to-South and depth grids unflipped.
+  - Added fail-closed `--preview-flip-y` toggle to `scar-cli bench-file` (requires `--preview-png <out.png>`) with explicit `origin=lower`/`origin=upper` reporting.
+- **NetCDF-3 Adversarial Hardening (`nc3_is_missing_f64` & `nc3_cstr_len`):**
+  - Guarded `!scar_isfinite_f64(vm->missing_val)` so `±Inf` `_FillValue`/`missing_value` attributes never collapse finite values via `fabs(x - Inf) <= 1e-6 * Inf`.
+  - Truncated `NC_CHAR` CF attribute comparisons at the first NUL byte (`memchr`) to prevent embedded/leading NUL spoofing (`"down\0junk"`, `"\0down"`, `"m\0degrees_north"`).
+  - Verified with `3/3 VERDICT: CLEAN_ZERO_BUGS`, `22/22` C99 Gates, `22/22` Adversarial Gates (`42,216` assertions), `5/5` Physics Lab `ASan+UBSan+Alignment` + `25/25` SHA-256, and `1,317` DRY symbols (`0` E3).
+
 ## [7.2.2] — 2026-12-19 (Visual Diagnostics `--preview-png`, 3D Bit-Exact `NaN` Preservation `NAN_FIBER`+`POPCNT_NANMASK` & `SC2DSCAR v2` `BLOCK_MEAN_F16` — `CLEAN_ZERO_BUGS` × 3)
 
 ### Added & Hardened
