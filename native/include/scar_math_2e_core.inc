@@ -130,6 +130,7 @@
 #define SCAR_GPU_1D_BLOCK_256_SHIFT           8u
 #define SCAR_METAL_GEMM_O_TILE_ROWS           256u
 #define SCAR_METAL_GEMM_MAX_O_TILES           65535u
+#define SCAR_METAL_MAX_MODEL_DIM              2048u
 #define SCAR_GEMM_PRE_FLAG_ROW_ZERO           0x0001u
 #define SCAR_GEMM_PRE_FLAG_NEED_2E            0x0002u
 #define SCAR_GEMM_2E_DEADBAND_LO_BITS         0x3F000000u /* 0.5f exact IEEE-754 */

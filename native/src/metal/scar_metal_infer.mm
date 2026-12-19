@@ -868,7 +868,7 @@ int scar_metal_engine_load_zero_copy(
         const ScarTensorDescV9* descs = reinterpret_cast<const ScarTensorDescV9*>(base + eng->hdr.desc_offset);
         const int rc_ext = scar_sfield_v9_extract_config_and_core_f32(
             base, eng->sfield_zc.file_len, &eng->hdr, descs, eng->hdr.num_descriptors,
-            nullptr, 1u, 2048u, 1024u, &eng->cfg, nullptr
+            nullptr, 1u, SCAR_METAL_MAX_MODEL_DIM, SCAR_METAL_MAX_MODEL_DIM, &eng->cfg, nullptr
         );
         if (rc_ext != 0) {
             scar_metal_engine_free(eng);

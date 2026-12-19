@@ -942,7 +942,7 @@ inline float msl_sanitize_state_unit_vec_dev(
             loc_sq += v * v;
         }
         float n2 = msl_tg_reduce_sum(loc_sq, s_red, tid, tg_size);
-        if (n2 >= SCAR_STATE_UNIT_N2_MIN_F32 && n2 <= SCAR_STATE_UNIT_N2_MAX_F32) {
+        if (n2 <= SCAR_STATE_UNIT_N2_MAX_F32) {
             return n2;
         }
     }
@@ -1662,9 +1662,9 @@ kernel void k_frontend_waves(
     device const uchar* seq    = byte_ids + b * p.T;
 
     /* ~24 KiB SRAM total */
-    threadgroup float s_hf[2048];
-    threadgroup float s_hw[2048];
-    threadgroup float s_mspan[2048];
+    threadgroup float s_hf[SCAR_METAL_MAX_MODEL_DIM];
+    threadgroup float s_hw[SCAR_METAL_MAX_MODEL_DIM];
+    threadgroup float s_mspan[SCAR_METAL_MAX_MODEL_DIM];
     threadgroup float s_red[32];
 
     uchar tail_rev[14];
@@ -1713,7 +1713,7 @@ kernel void k_frontend_reflex_surprise(
     float r_temp = msl_sanitize_f32(head_scalars[SCAR_HS_REFLEX_TEMP]);
 
     /* 16.125 KiB SRAM fast-path for V <= 2048; seamless device workspace fallback for V > 2048 */
-    threadgroup float s_hf_prev[2048];
+    threadgroup float s_hf_prev[SCAR_METAL_MAX_MODEL_DIM];
     threadgroup float s_scores[2048];
     threadgroup float s_red[32];
 
@@ -1973,8 +1973,8 @@ kernel void k_f2_pool_compacted_pulses(
     uint Df    = p.d_form;
     uint Dw    = p.d_world;
 
-    threadgroup float s_hf[2048];
-    threadgroup float s_hw[2048];
+    threadgroup float s_hf[SCAR_METAL_MAX_MODEL_DIM];
+    threadgroup float s_hw[SCAR_METAL_MAX_MODEL_DIM];
     threadgroup float s_red[32];
     threadgroup float s_proj8[SCAR_GOLDEN_SLICE_ROWS];
 
@@ -2699,71 +2699,34 @@ kernel void k_bus_prep_qkv_and_tricompass(
         ? bp.qkv_rows
         : scar_core_model_qkv_rows(Dk, Db, G);
 
-    /* ~20.2 KiB SRAM total (supports d_model = 2048, d_key = 1024 within <= 24 KiB < 32 KiB limit) */
-    threadgroup float s_q[1024];
-    threadgroup float s_kclean[1024];
-    threadgroup float s_kprev[1024];
-    threadgroup float s_work[2048];
+    /* ~24.19 KiB SRAM total (supports d_form/d_world/d_bus/d_key <= SCAR_METAL_MAX_MODEL_DIM = 2048 < 32 KiB limit);
+     * k_prev streams directly in device state k_prev_state[b, Dk] with mem_device|mem_threadgroup barriers. */
+    threadgroup float s_q[SCAR_METAL_MAX_MODEL_DIM];
+    threadgroup float s_kclean[SCAR_METAL_MAX_MODEL_DIM];
+    threadgroup float s_work[SCAR_METAL_MAX_MODEL_DIM];
     threadgroup float s_proj8[SCAR_BEHRENS_TOTAL_ROWS];
     threadgroup float s_red[32];
 
-    device float* h_orig = h_origin_state + b * Dw;
-    device float* h_prev = h_prev_state   + b * Dw;
+    device float* k_prev = k_prev_state   + ulong(b) * ulong(Dk);
+    device float* h_orig = h_origin_state + ulong(b) * ulong(Dw);
+    device float* h_prev = h_prev_state   + ulong(b) * ulong(Dw);
 
     bool has_prev = (has_prev_key[b] != 0u);
-    float kp_amax_loc = 0.0f;
-    for (uint c = tid; c < Dk; c += tg_size) {
-        float kv = msl_sanitize_f32(k_prev_state[b * Dk + c]);
-        s_kprev[c] = kv;
-        kp_amax_loc = max(kp_amax_loc, msl_abs_f32(kv));
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
-    float kp_amax = msl_tg_reduce_max(kp_amax_loc, s_red, tid, tg_size);
-    if (has_prev && kp_amax > 2.0f) {
-        msl_unit_row_2e_tg(s_kprev, s_red, Dk, tid, tg_size);
+    if (has_prev) {
+        (void)msl_sanitize_state_unit_vec_dev(k_prev, s_red, Dk, tid, tg_size);
     }
 
     bool in_prompt = false;
     if (bp.lean_mode == 0u && bp.has_tri_compass != 0u) {
-        float orig_amax_loc = 0.0f, prev_amax_loc = 0.0f;
-        for (uint c = tid; c < Dw; c += tg_size) {
-            float vo = msl_sanitize_f32(h_orig[c]);
-            float vp_prev = msl_sanitize_f32(h_prev[c]);
-            h_orig[c] = vo;
-            h_prev[c] = vp_prev;
-            orig_amax_loc = max(orig_amax_loc, msl_abs_f32(vo));
-            prev_amax_loc = max(prev_amax_loc, msl_abs_f32(vp_prev));
-        }
-        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-        float orig_amax = msl_tg_reduce_max(orig_amax_loc, s_red, tid, tg_size);
-        float prev_amax = msl_tg_reduce_max(prev_amax_loc, s_red, tid, tg_size);
-        if (orig_amax > 2.0f) {
-            for (uint c = tid; c < Dw; c += tg_size) s_work[c] = h_orig[c];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            msl_unit_row_2e_tg(s_work, s_red, Dw, tid, tg_size);
-            for (uint c = tid; c < Dw; c += tg_size) h_orig[c] = s_work[c];
-            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-        }
-        if (prev_amax > 2.0f) {
-            for (uint c = tid; c < Dw; c += tg_size) s_work[c] = h_prev[c];
-            threadgroup_barrier(mem_flags::mem_threadgroup);
-            msl_unit_row_2e_tg(s_work, s_red, Dw, tid, tg_size);
-            for (uint c = tid; c < Dw; c += tg_size) h_prev[c] = s_work[c];
-            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-        }
-        float orig_sq = 0.0f;
-        for (uint c = tid; c < Dw; c += tg_size) {
-            float vo = h_orig[c];
-            orig_sq += vo * vo;
-        }
-        float orig_n2 = msl_tg_reduce_sum(orig_sq, s_red, tid, tg_size);
+        float orig_n2 = msl_sanitize_state_unit_vec_dev(h_orig, s_red, Dw, tid, tg_size);
+        (void)msl_sanitize_state_unit_vec_dev(h_prev, s_red, Dw, tid, tg_size);
         in_prompt = (orig_n2 < SCAR_TRICOMPASS_SINGULAR_NORM_SQ_F32);
     }
     float prop_t   = scar_core_clamp_proper_time_f32(proper_time[b]);
 
     for (uint p = p0; p < p1; ++p) {
-        device const float* yrow = qkv_proj + p * out_qkv;
-        device const float* hwp  = pulse_hw + p * Dw;
+        device const float* yrow = qkv_proj + ulong(p) * ulong(out_qkv);
+        device const float* hwp  = pulse_hw + ulong(p) * ulong(Dw);
 
         /* 1. unit_2e + optional Behrens-Scharf clean on Q and K */
         for (uint c = tid; c < Dk; c += tg_size) {
@@ -2784,9 +2747,9 @@ kernel void k_bus_prep_qkv_and_tricompass(
         if (has_prev) {
             for (uint c = tid; c < Dk; c += tg_size) {
                 s_work[c] = SCAR_KEY_1HOP_CUR_W_F32 * s_kclean[c] +
-                            SCAR_KEY_1HOP_PREV_W_F32 * s_kprev[msl_rolled64_src(c, SCAR_KEY_1HOP_ROLL_SHIFT)];
+                            SCAR_KEY_1HOP_PREV_W_F32 * k_prev[msl_rolled64_src(c, SCAR_KEY_1HOP_ROLL_SHIFT)];
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
             msl_unit_row_2e_tg(s_work, s_red, Dk, tid, tg_size);
         } else {
             for (uint c = tid; c < Dk; c += tg_size) s_work[c] = s_kclean[c];
@@ -2794,26 +2757,26 @@ kernel void k_bus_prep_qkv_and_tricompass(
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
         for (uint c = tid; c < Dk; c += tg_size) {
-            s_kprev[c]            = s_kclean[c];
-            q_all_out[p * Dk + c] = s_q[c];
-            k_all_out[p * Dk + c] = s_work[c];
+            k_prev[c]                                = s_kclean[c];
+            q_all_out[ulong(p) * ulong(Dk) + ulong(c)] = s_q[c];
+            k_all_out[ulong(p) * ulong(Dk) + ulong(c)] = s_work[c];
         }
-        threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
         /* 2. Zero-preserving saturation on V + canonical WY beta + ProperTime */
         for (uint d = tid; d < Db; d += tg_size) s_work[d] = yrow[2u * Dk + d];
         threadgroup_barrier(mem_flags::mem_threadgroup);
         msl_zero_preserving_sat_tg(s_work, s_red, Db, tid, tg_size);
-        for (uint d = tid; d < Db; d += tg_size) v_all_out[p * Db + d] = s_work[d];
+        for (uint d = tid; d < Db; d += tg_size) v_all_out[ulong(p) * ulong(Db) + ulong(d)] = s_work[d];
 
         float surp = pulse_surprise[p];
         for (uint g = tid; g < G; g += tg_size) {
-            bet_all_out[p * G + g] = scar_core_wy_beta_f32(surp, yrow[2u * Dk + Db + g]);
+            bet_all_out[ulong(p) * ulong(G) + ulong(g)] = scar_core_wy_beta_f32(surp, yrow[2u * Dk + Db + g]);
         }
         prop_t = scar_core_clamp_proper_time_f32(prop_t + surp);
 
         if (bp.enable_proper_time_phase != 0u) {
-            msl_proper_time_so2_rotate_block64_dev(pulse_hf_inout + p * Df, Df, prop_t, tid, tg_size);
+            msl_proper_time_so2_rotate_block64_dev(pulse_hf_inout + ulong(p) * ulong(Df), Df, prop_t, tid, tg_size);
         }
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
@@ -2834,13 +2797,12 @@ kernel void k_bus_prep_qkv_and_tricompass(
             }
 
             msl_tricompass_build_dev(
-                hwp, h_orig, h_prev, golden_u_lang, tri_in_out + p * (3u * Dw),
+                hwp, h_orig, h_prev, golden_u_lang, tri_in_out + ulong(p) * ulong(3u * Dw),
                 s_proj8, s_red, Dw, tid, tg_size
             );
         }
     }
 
-    for (uint c = tid; c < Dk; c += tg_size) k_prev_state[b * Dk + c] = s_kprev[c];
     if (tid == 0u) {
         proper_time[b] = scar_core_clamp_proper_time_f32(prop_t);
         if (has_prev) has_prev_key[b] = 1u;
@@ -3433,7 +3395,7 @@ kernel void k_scache_bus_o1_scan(
     float tier_w2 = msl_sanitize_f32(head_scalars[SCAR_HS_TIER_BIORTH]);
 
     /* ~25.16 KiB SRAM total (well within 32 KiB Apple Silicon limit) */
-    threadgroup float s_wy[2048];
+    threadgroup float s_wy[SCAR_METAL_MAX_MODEL_DIM];
     threadgroup float s_scratch[SCAR_MSL_USCAR_SROT_CAP];
     threadgroup float s_alpha[256];
     threadgroup float s_red[32];
@@ -3940,8 +3902,8 @@ inline void msl_compute_uv_2e_scales_tg(
 
 #define SCAR_MSL_MOS_CHUNK_SIMDS (SCAR_GPU_1D_BLOCK_256 >> 5u)
 #define SCAR_MSL_CAYLEY_UV_TILE_C 128u
-static_assert(2u * uint(SCAR_CAYLEY_R_TILE_MAX) * SCAR_MSL_CAYLEY_UV_TILE_C <= 4096u,
-              "Cayley U/V SRAM tile must fit inside s_cond_ab[4096]");
+static_assert(2u * uint(SCAR_CAYLEY_R_TILE_MAX) * SCAR_MSL_CAYLEY_UV_TILE_C <= 2u * SCAR_METAL_MAX_MODEL_DIM,
+              "Cayley U/V SRAM tile must fit inside s_cond_ab[2 * SCAR_METAL_MAX_MODEL_DIM]");
 
 kernel void k_cayley_mos_schur_strang_indirect(
     constant ScarMslCayleyMosParams& cp        [[buffer(0)]],
@@ -3969,8 +3931,8 @@ kernel void k_cayley_mos_schur_strang_indirect(
     uint r_cur = (cp.base_active != 0u) ? min(rb, 48u) : 0u;
 
     /* ~29.44 KiB SRAM total (30,148 B <= 32 KiB Apple Silicon limit) */
-    threadgroup float s_x[2048];
-    threadgroup float s_cond_ab[4096];
+    threadgroup float s_x[SCAR_METAL_MAX_MODEL_DIM];
+    threadgroup float s_cond_ab[2u * SCAR_METAL_MAX_MODEL_DIM];
     threadgroup float s_red[32];
     threadgroup float s_mos_chunk_g[SCAR_MSL_MOS_CHUNK_SIMDS];
     threadgroup float s_vtu[SCAR_CAYLEY_R_TILE_MAX * SCAR_CAYLEY_R_TILE_MAX];
@@ -4253,8 +4215,8 @@ kernel void k_fwht64_block_cayley_mixer_indirect(
     uint D   = mp.d_target;
     float alpha = 0.5f * mp.dt_mix;
 
-    threadgroup float s_h[2048];
-    threadgroup float s_u[2048];
+    threadgroup float s_h[SCAR_METAL_MAX_MODEL_DIM];
+    threadgroup float s_u[SCAR_METAL_MAX_MODEL_DIM];
     device float* h_row       = h_target + pid * D;
     device const float* v_row = mix_vel  + pid * D;
 
@@ -4449,7 +4411,7 @@ kernel void k_head_tsallis15_readout(
     uint Dw  = hp.d_world;
     uint Db  = hp.d_bus;
 
-    threadgroup float s_hf[2048];
+    threadgroup float s_hf[SCAR_METAL_MAX_MODEL_DIM];
     threadgroup float s_red[32];
     threadgroup uint  s_idx[32];
 
@@ -4510,7 +4472,7 @@ kernel void k_point_flow_3d_init(
     uint tg_size                               [[threads_per_threadgroup]]
 ) {
     uint Dw = pp.d_world;
-    threadgroup float s_zw[2048];
+    threadgroup float s_zw[SCAR_METAL_MAX_MODEL_DIM];
     threadgroup float s_scores[SCAR_P3D_NUM_ANCHORS];
     threadgroup float s_probs[SCAR_P3D_NUM_ANCHORS];
     threadgroup float s_red[32];

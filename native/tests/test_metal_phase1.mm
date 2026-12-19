@@ -740,11 +740,15 @@ int main(void) {
         }
 
         /* ====================================================================
-         * GATE 5F: Full Width d_model = 2048 (d_key = 1024) Metal Forward + CPU Parity (< 1.5 GiB)
+         * GATE 5F: Full Width d_model = 2048 (d_key = 2048 = SCAR_METAL_MAX_MODEL_DIM)
+         *          B=2 Multi-chunk streaming (b>0 stride + has_prev 1-hop k_prev +
+         *          super-unit amax<=2 / NaN / 1e30 / 1e-42 subnormal sanitization)
+         *          + CPU Parity (< 1.5 GiB) + Fail-Closed Rejection for d_key > 2048
          * ==================================================================== */
         {
             ScarEngineConfig cfg2k;
-            scar_default_config(&cfg2k, 2048u);
+            scar_default_config(&cfg2k, SCAR_METAL_MAX_MODEL_DIM);
+            cfg2k.d_key           = SCAR_METAL_MAX_MODEL_DIM;
             cfg2k.num_cycles      = 2u;
             cfg2k.base_rank       = 4u;
             cfg2k.scar_rank       = 4u;
@@ -754,7 +758,7 @@ int main(void) {
             char path2k[512];
             (void)scar_fmt_tmp_path(path2k, sizeof(path2k), "scar_phase1_2048_%d.sfield.scar", (int)pid);
             if (scar_build_crystal_model_v9(path2k, &cfg2k, nullptr, 0) != 0) {
-                fprintf(stderr, "FAIL: scar_build_crystal_model_v9(d_model=2048) failed!\n");
+                fprintf(stderr, "FAIL: scar_build_crystal_model_v9(d_model=2048, d_key=2048) failed!\n");
                 return 22;
             }
 
@@ -762,32 +766,90 @@ int main(void) {
             ScarMetalEngine* m2k_eng = nullptr;
             if (scar_cpu_engine_load_mmap(path2k, nullptr, &c2k_eng) != 0 ||
                 scar_metal_engine_load_zero_copy(path2k, nullptr, &m2k_eng) != 0) {
-                fprintf(stderr, "FAIL: loading d_model=2048 engine failed!\n");
+                fprintf(stderr, "FAIL: loading d_model=2048 (d_key=2048) engine failed!\n");
+                if (c2k_eng != nullptr) scar_cpu_engine_free(c2k_eng);
+                if (m2k_eng != nullptr) scar_metal_engine_free(m2k_eng);
                 unlink(path2k);
                 return 23;
             }
 
+            const uint32_t B2k = 2u;
+            const uint32_t T2k = 16u;
             ScarBusStateO1 c2k_st = {}, m2k_st = {};
-            scar_cpu_bus_state_init(c2k_eng, 1u, &c2k_st);
-            scar_metal_bus_state_init(m2k_eng, 1u, &m2k_st);
+            if (scar_cpu_bus_state_init(c2k_eng, B2k, &c2k_st) != 0 ||
+                scar_metal_bus_state_init(m2k_eng, B2k, &m2k_st) != 0) {
+                fprintf(stderr, "FAIL: bus_state_init(d_model=2048, d_key=2048, B=2) failed!\n");
+                scar_cpu_bus_state_free(&c2k_st);
+                scar_metal_bus_state_free(&m2k_st);
+                scar_cpu_engine_free(c2k_eng);
+                scar_metal_engine_free(m2k_eng);
+                unlink(path2k);
+                return 23;
+            }
 
-            const uint32_t T2k = 32u;
-            std::vector<uint8_t> seq2k(T2k);
-            for (uint32_t t = 0; t < T2k; ++t) seq2k[t] = (uint8_t)natural_phrase[t % phrase_len];
-            std::vector<float> c2k_log(T2k * 256u), m2k_log(T2k * 256u);
-            std::vector<float> c2k_prb(T2k * 256u), m2k_prb(T2k * 256u);
-            std::vector<uint8_t> c2k_act(T2k), m2k_act(T2k);
+            std::vector<uint8_t> seq2k((size_t)B2k * T2k);
+            for (uint32_t b = 0; b < B2k; ++b) {
+                for (uint32_t t = 0; t < T2k; ++t) {
+                    seq2k[(size_t)b * T2k + t] = (uint8_t)natural_phrase[(t + b * 7u) % phrase_len];
+                }
+            }
+            std::vector<float> c2k_log((size_t)B2k * T2k * 256u), m2k_log((size_t)B2k * T2k * 256u);
+            std::vector<float> c2k_prb((size_t)B2k * T2k * 256u), m2k_prb((size_t)B2k * T2k * 256u);
+            std::vector<uint8_t> c2k_act((size_t)B2k * T2k), m2k_act((size_t)B2k * T2k);
             uint32_t c2k_p = 0u, m2k_p = 0u;
 
-            int rc_c2k = scar_cpu_forward_sequence(c2k_eng, &c2k_st, seq2k.data(), 1u, T2k,
+            int rc_c2k = scar_cpu_forward_sequence(c2k_eng, &c2k_st, seq2k.data(), B2k, T2k,
                                                    c2k_log.data(), c2k_prb.data(), c2k_act.data(), &c2k_p);
-            int rc_m2k = scar_metal_forward_sequence(m2k_eng, &m2k_st, seq2k.data(), 1u, T2k,
+            int rc_m2k = scar_metal_forward_sequence(m2k_eng, &m2k_st, seq2k.data(), B2k, T2k,
                                                      m2k_log.data(), m2k_prb.data(), m2k_act.data(), &m2k_p);
+            double cos2k_a = scar_test_cos_strict_f64(c2k_log.data(), m2k_log.data(), c2k_log.size());
+
+            /* Streaming chunk 2: persistent k_prev_state (has_prev==1, 1-hop roll64 at d_key=2048, B=2) */
+            uint32_t c2k_p2 = 0u, m2k_p2 = 0u;
+            int rc_c2k2 = scar_cpu_forward_sequence(c2k_eng, &c2k_st, seq2k.data(), B2k, T2k,
+                                                    c2k_log.data(), c2k_prb.data(), c2k_act.data(), &c2k_p2);
+            int rc_m2k2 = scar_metal_forward_sequence(m2k_eng, &m2k_st, seq2k.data(), B2k, T2k,
+                                                      m2k_log.data(), m2k_prb.data(), m2k_act.data(), &m2k_p2);
+            double cos2k_b = scar_test_cos_strict_f64(c2k_log.data(), m2k_log.data(), c2k_log.size());
+
+            /* Chunk 3: b=0 amax>2 extreme (1e30+NAN+±4); b=1 super-unit amax<=2 (1.5f -> n2=4608 > 4.0) */
+            for (uint32_t c = 0u; c < cfg2k.d_key; ++c) {
+                float v0 = (c == 0u) ? 1.0e30f : ((c == 1u) ? NAN : ((c & 1u) ? -4.0f : 4.0f));
+                float v1 = 1.5f;
+                c2k_st.k_prev[c] = v0;
+                m2k_st.k_prev[c] = v0;
+                c2k_st.k_prev[(size_t)cfg2k.d_key + c] = v1;
+                m2k_st.k_prev[(size_t)cfg2k.d_key + c] = v1;
+            }
+            c2k_st.has_prev_key[0] = 1u; c2k_st.has_prev_key[1] = 1u;
+            m2k_st.has_prev_key[0] = 1u; m2k_st.has_prev_key[1] = 1u;
+            uint32_t c2k_p3 = 0u, m2k_p3 = 0u;
+            int rc_c2k3 = scar_cpu_forward_sequence(c2k_eng, &c2k_st, seq2k.data(), B2k, T2k,
+                                                    c2k_log.data(), c2k_prb.data(), c2k_act.data(), &c2k_p3);
+            int rc_m2k3 = scar_metal_forward_sequence(m2k_eng, &m2k_st, seq2k.data(), B2k, T2k,
+                                                      m2k_log.data(), m2k_prb.data(), m2k_act.data(), &m2k_p3);
+            double cos2k_c = scar_test_cos_strict_f64(c2k_log.data(), m2k_log.data(), c2k_log.size());
+
+            /* Chunk 4: b=0 NAN + 1.0f (amax<=2, non-finite); b=1 pure 1e-42f subnormals (finite n2<=4) */
+            for (uint32_t c = 0u; c < cfg2k.d_key; ++c) {
+                float v0 = (c == 0u) ? NAN : 1.0f;
+                float v1 = 1.0e-42f;
+                c2k_st.k_prev[c] = v0;
+                m2k_st.k_prev[c] = v0;
+                c2k_st.k_prev[(size_t)cfg2k.d_key + c] = v1;
+                m2k_st.k_prev[(size_t)cfg2k.d_key + c] = v1;
+            }
+            uint32_t c2k_p4 = 0u, m2k_p4 = 0u;
+            int rc_c2k4 = scar_cpu_forward_sequence(c2k_eng, &c2k_st, seq2k.data(), B2k, T2k,
+                                                    c2k_log.data(), c2k_prb.data(), c2k_act.data(), &c2k_p4);
+            int rc_m2k4 = scar_metal_forward_sequence(m2k_eng, &m2k_st, seq2k.data(), B2k, T2k,
+                                                      m2k_log.data(), m2k_prb.data(), m2k_act.data(), &m2k_p4);
+            double cos2k_d = scar_test_cos_strict_f64(c2k_log.data(), m2k_log.data(), c2k_log.size());
 
             size_t alloc2k = scar_metal_allocated_bytes(m2k_eng);
-            double cos2k = scar_test_cos_strict_f64(c2k_log.data(), m2k_log.data(), c2k_log.size());
-            printf("[Gate 5F] d_model=2048 (d_key=1024): rc=(%d,%d) | cos_logits=%.7f | pulses=%u/%u | alloc=%.2f MiB (< 1536 MiB)\n",
-                   rc_c2k, rc_m2k, cos2k, m2k_p, c2k_p, (double)alloc2k / (1024.0 * 1024.0));
+            double cos2k = std::min(std::min(cos2k_a, cos2k_b), std::min(cos2k_c, cos2k_d));
+            int kp_fin_ok = scar_test_all_finite_f32(m2k_st.k_prev, (size_t)B2k * cfg2k.d_key);
+            double cos_kp = scar_test_cos_strict_f64(c2k_st.k_prev, m2k_st.k_prev, (size_t)B2k * cfg2k.d_key);
 
             scar_cpu_bus_state_free(&c2k_st);
             scar_metal_bus_state_free(&m2k_st);
@@ -795,9 +857,35 @@ int main(void) {
             scar_metal_engine_free(m2k_eng);
             unlink(path2k);
 
-            if (rc_c2k != 0 || rc_m2k != 0 || cos2k <= 0.99999 || m2k_p != c2k_p ||
+            /* Fail-closed check: d_key = SCAR_METAL_MAX_MODEL_DIM + 64 (2112) must be rejected with rc == -8 */
+            ScarEngineConfig cfg_over;
+            scar_default_config(&cfg_over, 64u);
+            cfg_over.d_key           = SCAR_METAL_MAX_MODEL_DIM + 64u;
+            cfg_over.num_cycles      = 1u;
+            cfg_over.base_rank       = 4u;
+            cfg_over.scar_rank       = 4u;
+            cfg_over.num_mos_experts = 0u;
+            char path_over[512];
+            (void)scar_fmt_tmp_path(path_over, sizeof(path_over), "scar_phase1_dk2112_%d.sfield.scar", (int)pid);
+            int rc_over_build = scar_build_crystal_model_v9(path_over, &cfg_over, nullptr, 0);
+            ScarMetalEngine* m_over = nullptr;
+            int rc_over_load = (rc_over_build == 0)
+                ? scar_metal_engine_load_zero_copy(path_over, nullptr, &m_over)
+                : -999;
+            if (m_over != nullptr) scar_metal_engine_free(m_over);
+            unlink(path_over);
+
+            printf("[Gate 5F] d_model=2048 (d_key=2048, B=2): cos=(%.7f,%.7f,%.7f,%.7f) | cos_kp=%.7f | kp_fin=%d | p=%u | over2112_rc=%d | alloc=%.2f MiB (< 1536 MiB)\n",
+                   cos2k_a, cos2k_b, cos2k_c, cos2k_d, cos_kp, kp_fin_ok, c2k_p, rc_over_load,
+                   (double)alloc2k / (1024.0 * 1024.0));
+
+            if (rc_c2k != 0 || rc_m2k != 0 || rc_c2k2 != 0 || rc_m2k2 != 0 ||
+                rc_c2k3 != 0 || rc_m2k3 != 0 || rc_c2k4 != 0 || rc_m2k4 != 0 ||
+                cos2k <= 0.99999 || cos_kp <= 0.99999 || c2k_p < 4u ||
+                m2k_p != c2k_p || m2k_p2 != c2k_p2 || m2k_p3 != c2k_p3 || m2k_p4 != c2k_p4 ||
+                !kp_fin_ok || rc_over_build != 0 || rc_over_load != -8 ||
                 alloc2k >= (1536ULL * 1024ULL * 1024ULL)) {
-                fprintf(stderr, "FAIL: d_model=2048 (d_key=1024) Metal parity or <1.5 GiB gate failed!\n");
+                fprintf(stderr, "FAIL: d_model=2048 (d_key=2048, B=2) Metal parity, extreme/super-unit/subnormal k_prev, or over-cap fail-closed gate failed!\n");
                 return 24;
             }
         }
