@@ -2300,106 +2300,193 @@ __global__ void scar_point_flow3d_build_vel_in_kernel(
     }
 }
 
-__global__ void scar_point_flow3d_euler_and_chamfer_grad_kernel(
-    float* __restrict__ d_pts_xyz,              /* [N_pts, 3] */
+/* Wave 6A (V2.3): Polar R_+ x S^2 PointScarFlow 3D forward step (smooth Tsallis-1.5 OT + C^1 antipodal escape) */
+__global__ void scar_point_flow3d_polar_step_fwd_kernel(
+    const float* d_pts_in,                      /* [N_pts, 3] (may alias d_pts_out) */
+    float*       d_pts_out,                     /* [N_pts, 3] (may alias d_pts_in) */
     const float* __restrict__ d_vel_out,        /* [N_pts, 64] */
     const float* __restrict__ d_point3d_poles,  /* [16 * dw + 48] */
     const float* __restrict__ d_w_cap16,        /* [B_f3d, 16] */
     const float* __restrict__ d_centroid3,      /* [B_f3d, 3] */
-    float* __restrict__ d_grad_vel_out,         /* [N_pts, 64] or NULL */
-    float* __restrict__ d_grad_cen3_accum,      /* [B_f3d, 3] or NULL */
-    float* __restrict__ d_loss_3d_accum,        /* [1] or NULL */
     uint32_t dw,
     uint32_t N_pts,
     uint32_t pts_per_grp,
-    float dt,
-    int is_final_step
+    float dt
 ) {
     uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k >= N_pts) return;
 
     uint32_t g = (pts_per_grp > 0u) ? (k / pts_per_grp) : 0u;
-    const float* wc = d_w_cap16 + (size_t)g * (size_t)SCAR_P3D_NUM_ANCHORS;
-    const float* cen3 = d_centroid3 + (size_t)g * 3u;
+    const float* wc    = d_w_cap16 + (size_t)g * (size_t)SCAR_P3D_NUM_ANCHORS;
+    const float* cen3  = d_centroid3 + (size_t)g * 3u;
     const float* dirs3 = d_point3d_poles + (size_t)SCAR_P3D_NUM_ANCHORS * (size_t)dw;
-    float* pt = d_pts_xyz + (size_t)k * 3u;
-    const float* vf = d_vel_out + (size_t)k * 64u;
+    const float* vf    = d_vel_out + (size_t)k * 64u;
 
-    int near_m = 0;
-    pt[0] = scar_dev_sanitize(pt[0]);
-    pt[1] = scar_dev_sanitize(pt[1]);
-    pt[2] = scar_dev_sanitize(pt[2]);
+    float pt_loc[3] = {
+        d_pts_in[(size_t)k * 3u + 0u],
+        d_pts_in[(size_t)k * 3u + 1u],
+        d_pts_in[(size_t)k * 3u + 2u]
+    };
+    scar_core_p3d_polar_ot_e8_step_f32(pt_loc, vf, dirs3, wc, cen3, dt);
+    d_pts_out[(size_t)k * 3u + 0u] = pt_loc[0];
+    d_pts_out[(size_t)k * 3u + 1u] = pt_loc[1];
+    d_pts_out[(size_t)k * 3u + 2u] = pt_loc[2];
+}
 
-    double best_dot = -1.0e300;
-    for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
-        double d3 = (double)pt[0] * (double)scar_dev_sanitize(dirs3[m * 3 + 0]) +
-                    (double)pt[1] * (double)scar_dev_sanitize(dirs3[m * 3 + 1]) +
-                    (double)pt[2] * (double)scar_dev_sanitize(dirs3[m * 3 + 2]);
-        double w = d3 + (double)SCAR_P3D_ANCHOR_CAP_W * (double)scar_dev_sanitize(wc[m]);
-        if (w > best_dot) { best_dot = w; near_m = m; }
+/* Wave 6A (V2.3): Smooth Tsallis-1.5 OT terminal loss + exact analytical gradients (zero argmax!) */
+__global__ void scar_point_flow3d_terminal_loss_kernel(
+    const float* __restrict__ d_pts_final,      /* [N_pts, 3] */
+    const float* __restrict__ d_point3d_poles,  /* [16 * dw + 48] */
+    const float* __restrict__ d_w_cap16,        /* [B_f3d, 16] */
+    const float* __restrict__ d_centroid3,      /* [B_f3d, 3] */
+    float* __restrict__ d_grad_pts_out,         /* [N_pts, 3] */
+    float* __restrict__ d_grad_wcap_accum,      /* [B_f3d, 16] */
+    float* __restrict__ d_grad_cen3_accum,      /* [B_f3d, 3] */
+    float* __restrict__ d_loss_3d_accum,        /* [1] or NULL */
+    uint32_t dw,
+    uint32_t N_pts,
+    uint32_t pts_per_grp
+) {
+    uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= N_pts) return;
+
+    uint32_t g = (pts_per_grp > 0u) ? (k / pts_per_grp) : 0u;
+    const float* wc    = d_w_cap16 + (size_t)g * (size_t)SCAR_P3D_NUM_ANCHORS;
+    const float* cen3  = d_centroid3 + (size_t)g * 3u;
+    const float* dirs3 = d_point3d_poles + (size_t)SCAR_P3D_NUM_ANCHORS * (size_t)dw;
+    float inv_npts = 1.0f / (float)((N_pts > 0u) ? N_pts : 1u);
+
+    float g_pt_k[3] = {0.0f, 0.0f, 0.0f};
+    float g_wc_k[SCAR_P3D_NUM_ANCHORS];
+    float g_cen_k[3] = {0.0f, 0.0f, 0.0f};
+    float lk = scar_p3d_terminal_ot_loss_and_grad_f32(
+        d_pts_final + (size_t)k * 3u, dirs3, wc, cen3, inv_npts,
+        g_pt_k, g_wc_k, g_cen_k
+    );
+    d_grad_pts_out[(size_t)k * 3u + 0u] = g_pt_k[0];
+    d_grad_pts_out[(size_t)k * 3u + 1u] = g_pt_k[1];
+    d_grad_pts_out[(size_t)k * 3u + 2u] = g_pt_k[2];
+    if (d_loss_3d_accum && lk != 0.0f) {
+        atomicAdd(d_loss_3d_accum, lk);
     }
-
-    double vx_ot = (double)SCAR_P3D_OT_ANCHOR_W * ((double)scar_dev_sanitize(dirs3[near_m * 3 + 0]) - (double)pt[0]) +
-                   (double)SCAR_P3D_OT_CENTROID_W * ((double)scar_dev_sanitize(cen3[0]) - (double)pt[0]);
-    double vy_ot = (double)SCAR_P3D_OT_ANCHOR_W * ((double)scar_dev_sanitize(dirs3[near_m * 3 + 1]) - (double)pt[1]) +
-                   (double)SCAR_P3D_OT_CENTROID_W * ((double)scar_dev_sanitize(cen3[1]) - (double)pt[1]);
-    double vz_ot = (double)SCAR_P3D_OT_ANCHOR_W * ((double)scar_dev_sanitize(dirs3[near_m * 3 + 2]) - (double)pt[2]) +
-                   (double)SCAR_P3D_OT_CENTROID_W * ((double)scar_dev_sanitize(cen3[2]) - (double)pt[2]);
-
-    double vx_e8 = 0.0, vy_e8 = 0.0, vz_e8 = 0.0;
-    const double inv_chunks = 1.0 / (double)SCAR_P3D_E8_OUT_CHUNKS;
-    for (int j = 0; j < (int)SCAR_P3D_E8_OUT_CHUNKS; ++j) {
-        vx_e8 += inv_chunks * (double)scar_dev_sanitize(vf[j * 3 + 0]);
-        vy_e8 += inv_chunks * (double)scar_dev_sanitize(vf[j * 3 + 1]);
-        vz_e8 += inv_chunks * (double)scar_dev_sanitize(vf[j * 3 + 2]);
+    double pts_cap = scar_dev_atomic_grad_cap_f64((double)((pts_per_grp > 0u) ? pts_per_grp : 1u), SCAR_CUDA_ATOMIC_GRAD_CAP_FRAC_MED_F64);
+    if (d_grad_cen3_accum) {
+        for (int a = 0; a < 3; ++a) {
+            float v = scar_dev_clamp_f64_to_f32(fmin(fmax((double)g_cen_k[a], -pts_cap), pts_cap));
+            if (v != 0.0f) atomicAdd(&d_grad_cen3_accum[(size_t)g * 3u + (size_t)a], v);
+        }
     }
-    double dt_d = (double)scar_dev_sanitize(dt);
-    pt[0] = scar_dev_clamp_f64_to_f32((double)pt[0] + dt_d * ((double)SCAR_P3D_VEL_OT_W * vx_ot + (double)SCAR_P3D_VEL_E8_W * vx_e8));
-    pt[1] = scar_dev_clamp_f64_to_f32((double)pt[1] + dt_d * ((double)SCAR_P3D_VEL_OT_W * vy_ot + (double)SCAR_P3D_VEL_E8_W * vy_e8));
-    pt[2] = scar_dev_clamp_f64_to_f32((double)pt[2] + dt_d * ((double)SCAR_P3D_VEL_OT_W * vz_ot + (double)SCAR_P3D_VEL_E8_W * vz_e8));
-
-    if (is_final_step && d_grad_vel_out) {
-        double best_d2 = 1.0e300;
-        int tgt_m = 0;
+    if (d_grad_wcap_accum) {
         for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
-            double dx = (double)pt[0] - (double)scar_dev_sanitize(dirs3[m * 3 + 0]);
-            double dy = (double)pt[1] - (double)scar_dev_sanitize(dirs3[m * 3 + 1]);
-            double dz = (double)pt[2] - (double)scar_dev_sanitize(dirs3[m * 3 + 2]);
-            double d2 = dx * dx + dy * dy + dz * dz;
-            if (d2 < best_d2) { best_d2 = d2; tgt_m = m; }
+            float v = scar_dev_clamp_f64_to_f32(fmin(fmax((double)g_wc_k[m], -pts_cap), pts_cap));
+            if (v != 0.0f) atomicAdd(&d_grad_wcap_accum[(size_t)g * (size_t)SCAR_P3D_NUM_ANCHORS + (size_t)m], v);
         }
-        double inv_npts_d = 1.0 / (double)((N_pts > 0u) ? N_pts : 1u);
-        if (d_loss_3d_accum) {
-            atomicAdd(d_loss_3d_accum, scar_dev_clamp_f64_to_f32(fmin(0.5 * best_d2, SCAR_TSALLIS15_LOSS_CAP_F64) * inv_npts_d));
-        }
-        double ex = (double)pt[0] - (double)scar_dev_sanitize(dirs3[tgt_m * 3 + 0]);
-        double ey = (double)pt[1] - (double)scar_dev_sanitize(dirs3[tgt_m * 3 + 1]);
-        double ez = (double)pt[2] - (double)scar_dev_sanitize(dirs3[tgt_m * 3 + 2]);
-        if (d_grad_cen3_accum) {
-            double sc_cen = ((double)SCAR_P3D_VEL_OT_W * (double)SCAR_P3D_OT_CENTROID_W * dt_d) * inv_npts_d;
-            double cen_cap = scar_dev_atomic_grad_cap_f64((double)((pts_per_grp > 0u) ? pts_per_grp : 1u), SCAR_CUDA_ATOMIC_GRAD_CAP_FRAC_MED_F64);
-            atomicAdd(&d_grad_cen3_accum[g * 3u + 0u], scar_dev_clamp_f64_to_f32(fmin(fmax(ex * sc_cen, -cen_cap), cen_cap)));
-            atomicAdd(&d_grad_cen3_accum[g * 3u + 1u], scar_dev_clamp_f64_to_f32(fmin(fmax(ey * sc_cen, -cen_cap), cen_cap)));
-            atomicAdd(&d_grad_cen3_accum[g * 3u + 2u], scar_dev_clamp_f64_to_f32(fmin(fmax(ez * sc_cen, -cen_cap), cen_cap)));
-        }
-        double vel_g_scale = ((double)SCAR_P3D_VEL_E8_W * dt_d) * inv_chunks;
-        float gx = scar_dev_clamp_f64_to_f32(ex * vel_g_scale);
-        float gy = scar_dev_clamp_f64_to_f32(ey * vel_g_scale);
-        float gz = scar_dev_clamp_f64_to_f32(ez * vel_g_scale);
-        float* gv = d_grad_vel_out + (size_t)k * 64u;
-        for (int j = 0; j < (int)SCAR_P3D_E8_OUT_CHUNKS; ++j) {
-            gv[j * 3 + 0] = gx;
-            gv[j * 3 + 1] = gy;
-            gv[j * 3 + 2] = gz;
-        }
-        gv[63] = 0.0f;
     }
 }
 
-/* Pullback PointScarFlow 3D E8 velocity + Tsallis-1.5 OT cap gradients into d_point3d_poles & d_g_phw! */
-__global__ void scar_point_flow3d_train_pullback_kernel(
+/* Wave 6A (V2.3): Exact per-step analytical reverse Polar R_+ x S^2 adjoint (delegates to single-source SCAR_HD helper) */
+__global__ void scar_point_flow3d_polar_step_bwd_kernel(
+    const float* __restrict__ d_pts_in,         /* [N_pts, 3] */
+    const float* __restrict__ d_vel_out,        /* [N_pts, 64] */
+    const float* __restrict__ d_point3d_poles,  /* [16 * dw + 48] */
+    const float* __restrict__ d_w_cap16,        /* [B_f3d, 16] */
+    const float* __restrict__ d_centroid3,      /* [B_f3d, 3] */
+    float* __restrict__ d_grad_pts_inout,       /* [N_pts, 3] in: g_pt_out, out: g_pt_in */
+    float* __restrict__ d_grad_vel_out,         /* [N_pts, 64] */
+    float* __restrict__ d_grad_wcap_accum,      /* [B_f3d, 16] */
+    float* __restrict__ d_grad_cen3_accum,      /* [B_f3d, 3] */
+    uint32_t dw,
+    uint32_t N_pts,
+    uint32_t pts_per_grp,
+    float dt
+) {
+    uint32_t k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= N_pts) return;
+
+    uint32_t g = (pts_per_grp > 0u) ? (k / pts_per_grp) : 0u;
+    const float* wc    = d_w_cap16 + (size_t)g * (size_t)SCAR_P3D_NUM_ANCHORS;
+    const float* cen3  = d_centroid3 + (size_t)g * 3u;
+    const float* dirs3 = d_point3d_poles + (size_t)SCAR_P3D_NUM_ANCHORS * (size_t)dw;
+
+    float g_pt_out[3] = {
+        d_grad_pts_inout[(size_t)k * 3u + 0u],
+        d_grad_pts_inout[(size_t)k * 3u + 1u],
+        d_grad_pts_inout[(size_t)k * 3u + 2u]
+    };
+    float g_pt_in[3] = {0.0f, 0.0f, 0.0f};
+    float g_wc_loc[SCAR_P3D_NUM_ANCHORS];
+    for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) g_wc_loc[m] = 0.0f;
+    float g_cen_loc[3] = {0.0f, 0.0f, 0.0f};
+
+    scar_p3d_polar_ot_e8_step_bwd_f32(
+        d_pts_in + (size_t)k * 3u,
+        d_vel_out + (size_t)k * 64u,
+        dirs3, wc, cen3, dt, g_pt_out,
+        g_pt_in,
+        d_grad_vel_out + (size_t)k * 64u,
+        g_wc_loc,
+        g_cen_loc
+    );
+
+    d_grad_pts_inout[(size_t)k * 3u + 0u] = g_pt_in[0];
+    d_grad_pts_inout[(size_t)k * 3u + 1u] = g_pt_in[1];
+    d_grad_pts_inout[(size_t)k * 3u + 2u] = g_pt_in[2];
+
+    double pts_cap = scar_dev_atomic_grad_cap_f64((double)((pts_per_grp > 0u) ? (pts_per_grp * 4u) : 4u), SCAR_CUDA_ATOMIC_GRAD_CAP_FRAC_MED_F64);
+    if (d_grad_cen3_accum) {
+        for (int a = 0; a < 3; ++a) {
+            float v = scar_dev_clamp_f64_to_f32(fmin(fmax((double)g_cen_loc[a], -pts_cap), pts_cap));
+            if (v != 0.0f) atomicAdd(&d_grad_cen3_accum[(size_t)g * 3u + (size_t)a], v);
+        }
+    }
+    if (d_grad_wcap_accum) {
+        for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
+            float v = scar_dev_clamp_f64_to_f32(fmin(fmax((double)g_wc_loc[m], -pts_cap), pts_cap));
+            if (v != 0.0f) atomicAdd(&d_grad_wcap_accum[(size_t)g * (size_t)SCAR_P3D_NUM_ANCHORS + (size_t)m], v);
+        }
+    }
+}
+
+/* Wave 6A (V2.3): Accumulate w_loss3d * dx[:, 0:dw] -> d_gzw_accum[g, :] & pull back dx[:, dw:dw+64] into g_pt! */
+__global__ void scar_point_flow3d_accum_dx_and_embed_bwd_kernel(
     const float* __restrict__ d_dx_vel,         /* [N_pts, dw + 64] */
+    const float* __restrict__ d_pts_in,         /* [N_pts, 3] */
+    float* __restrict__ d_gzw_accum,            /* [B_f3d, dw] */
+    float* __restrict__ d_grad_pts_inout,       /* [N_pts, 3] */
+    uint32_t N_pts,
+    uint32_t pts_per_grp,
+    uint32_t dw,
+    float tau_val,
+    int pull_embed_to_pt
+) {
+    uint32_t k = blockIdx.x;
+    if (k >= N_pts) return;
+    uint32_t tid = threadIdx.x;
+    uint32_t g = (pts_per_grp > 0u) ? (k / pts_per_grp) : 0u;
+    const float* dx_k = d_dx_vel + (size_t)k * (size_t)(dw + 64u);
+    const double w_loss3d = 0.05;
+    double pts_cap = scar_dev_atomic_grad_cap_f64((double)((pts_per_grp > 0u) ? (pts_per_grp * 4u) : 4u), SCAR_CUDA_ATOMIC_GRAD_CAP_FRAC_MED_F64);
+
+    for (uint32_t d = tid; d < dw; d += blockDim.x) {
+        double v = w_loss3d * (double)scar_dev_sanitize(dx_k[d]);
+        float vf = scar_dev_clamp_f64_to_f32(fmin(fmax(v, -pts_cap), pts_cap));
+        if (vf != 0.0f) {
+            atomicAdd(&d_gzw_accum[(size_t)g * (size_t)dw + (size_t)d], vf);
+        }
+    }
+    if (pull_embed_to_pt && tid == 0u) {
+        scar_p3d_harmonic_embed64_bwd_f32(
+            d_pts_in + (size_t)k * 3u, tau_val, dx_k + (size_t)dw,
+            d_grad_pts_inout + (size_t)k * 3u
+        );
+    }
+}
+
+/* Pullback PointScarFlow 3D 4-step accumulated E8 velocity + Tsallis-1.5 OT cap gradients into d_point3d_poles & d_g_phw! */
+__global__ void scar_point_flow3d_train_pullback_kernel(
+    const float* __restrict__ d_gzw_accum,      /* [B_f3d, dw] (already scaled by w_loss3d / N_pts across 4 steps) */
     const float* __restrict__ d_grad_cen3,      /* [B_f3d, 3] */
+    const float* __restrict__ d_grad_wcap16,    /* [B_f3d, 16] */
     const float* __restrict__ d_w_cap16,        /* [B_f3d, 16] */
     const float* __restrict__ d_zw_groups,      /* [B_f3d, dw] */
     const float* __restrict__ d_invz_groups,    /* [B_f3d] */
@@ -2409,8 +2496,6 @@ __global__ void scar_point_flow3d_train_pullback_kernel(
     float* __restrict__ d_grad_pulse_hw_accum,  /* [max_P, dw] */
     uint32_t B,
     uint32_t B_f3d,
-    uint32_t N_pts,
-    uint32_t pts_per_grp,
     uint32_t dw,
     int use_smem = 1
 ) {
@@ -2423,22 +2508,26 @@ __global__ void scar_point_flow3d_train_pullback_kernel(
     __shared__ float s_ds[SCAR_P3D_NUM_ANCHORS];
 
     const double w_loss3d = 0.05;
-    const float* zw = d_zw_groups + (size_t)g * dw;
+    const float* zw    = d_zw_groups + (size_t)g * dw;
+    const float* gzw_g = d_gzw_accum + (size_t)g * dw;
     const float* dirs3 = d_point3d_poles + (size_t)SCAR_P3D_NUM_ANCHORS * (size_t)dw;
     double grp_cap = scar_dev_atomic_grad_cap_f64((double)((B_f3d > 0u) ? B_f3d : 1u));
 
-    /* 1. Tsallis-1.5 Jacobian pullback for OT centroid w_cap16[g, 0..15] (warp-0 scalar regs, 0 .local arrays!) */
+    /* 1. Tsallis-1.5 Jacobian pullback for OT centroid + direct w_cap16[g, 0..15] (warp-0 scalar regs, 0 .local arrays!) */
     if (warp == 0) {
-        const float* wc = d_w_cap16 + (size_t)g * (size_t)SCAR_P3D_NUM_ANCHORS;
-        const float* gc = d_grad_cen3 + (size_t)g * 3u;
+        const float* wc  = d_w_cap16 + (size_t)g * (size_t)SCAR_P3D_NUM_ANCHORS;
+        const float* gwc = d_grad_wcap16 + (size_t)g * (size_t)SCAR_P3D_NUM_ANCHORS;
+        const float* gc  = d_grad_cen3 + (size_t)g * 3u;
         double gw_m = 0.0, sq_m = 0.0;
         if (lane < (int)SCAR_P3D_NUM_ANCHORS) {
             double gc0 = (double)scar_dev_sanitize(gc[0]);
             double gc1 = (double)scar_dev_sanitize(gc[1]);
             double gc2 = (double)scar_dev_sanitize(gc[2]);
+            double gwc_l = (double)scar_dev_sanitize(gwc[lane]);
             gw_m = w_loss3d * (gc0 * (double)scar_dev_sanitize(dirs3[lane * 3 + 0]) +
                                gc1 * (double)scar_dev_sanitize(dirs3[lane * 3 + 1]) +
-                               gc2 * (double)scar_dev_sanitize(dirs3[lane * 3 + 2]));
+                               gc2 * (double)scar_dev_sanitize(dirs3[lane * 3 + 2]) +
+                               gwc_l);
             double wcm = (double)scar_dev_sanitize(wc[lane]);
             sq_m = (wcm > 1e-12) ? sqrt(wcm) : 0.0;
         }
@@ -2453,17 +2542,11 @@ __global__ void scar_point_flow3d_train_pullback_kernel(
     __syncthreads();
 
     /* Accumulate gradient into d_point3d_poles[0..16, 0..dw] & compute gz_tot[0..dw] (Pass 1 atomicAdd once) */
-    double inv_npts = w_loss3d / (double)((N_pts > 0u) ? N_pts : 1u);
-    uint32_t k0 = g * pts_per_grp;
-    uint32_t k1 = k0 + pts_per_grp;
     double dot_gz = 0.0;
 
     for (uint32_t d = (uint32_t)tid; d < dw; d += 128u) {
-        double gz_acc = 0.0;
+        double gz_acc = (double)scar_dev_sanitize(gzw_g[d]);
         double zw_v = (double)scar_dev_sanitize(zw[d]);
-        for (uint32_t k = k0; k < k1 && k < N_pts; ++k) {
-            gz_acc += inv_npts * (double)scar_dev_sanitize(d_dx_vel[(size_t)k * (size_t)(dw + 64u) + d]);
-        }
         for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
             double dsm = (double)s_ds[m];
             if (dsm != 0.0) {
@@ -2485,9 +2568,7 @@ __global__ void scar_point_flow3d_train_pullback_kernel(
         if (use_smem) {
             gz_acc = (double)s_gz[d];
         } else {
-            for (uint32_t k = k0; k < k1 && k < N_pts; ++k) {
-                gz_acc += inv_npts * (double)scar_dev_sanitize(d_dx_vel[(size_t)k * (size_t)(dw + 64u) + d]);
-            }
+            gz_acc = (double)scar_dev_sanitize(gzw_g[d]);
             for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
                 double dsm = (double)s_ds[m];
                 if (dsm != 0.0) {
@@ -2515,8 +2596,9 @@ static std::atomic<int> g_f3d_pb_cfg_smem[32];
 static std::mutex g_f3d_pb_smem_mu;
 
 static int scar_launch_point_flow3d_train_pullback(
-    const float* d_dx_vel,
+    const float* d_gzw_accum,
     const float* d_grad_cen3,
+    const float* d_grad_wcap16,
     const float* d_w_cap16,
     const float* d_zw_groups,
     const float* d_invz_groups,
@@ -2526,8 +2608,6 @@ static int scar_launch_point_flow3d_train_pullback(
     float* d_grad_pulse_hw_accum,
     uint32_t B,
     uint32_t B_f3d,
-    uint32_t N_pts,
-    uint32_t pts_per_grp,
     uint32_t dw,
     cudaStream_t stream
 ) {
@@ -2583,8 +2663,8 @@ static int scar_launch_point_flow3d_train_pullback(
         use_smem = 1;
     }
     scar_point_flow3d_train_pullback_kernel<<<B_f3d, 128u, launch_smem, stream>>>(
-        d_dx_vel, d_grad_cen3, d_w_cap16, d_zw_groups, d_invz_groups, d_point3d_poles, d_pulse_offsets,
-        d_grad_p3d_poles_accum, d_grad_pulse_hw_accum, B, B_f3d, N_pts, pts_per_grp, dw, use_smem
+        d_gzw_accum, d_grad_cen3, d_grad_wcap16, d_w_cap16, d_zw_groups, d_invz_groups, d_point3d_poles, d_pulse_offsets,
+        d_grad_p3d_poles_accum, d_grad_pulse_hw_accum, B, B_f3d, dw, use_smem
     );
     SCAR_CUDA_CHECK(cudaGetLastError());
     return 0;
@@ -3574,15 +3654,23 @@ static int scar_titan_cuda_load_internal(
         }
     }
 
-    /* Pre-allocated <= 3.80 MiB PointScarFlow 3D workspace (omitted when POINT3D_VEL_E8 is absent, saving 3.8 MiB VRAM!) */
+    /* Pre-allocated <= 3.93 MiB PointScarFlow 3D workspace (omitted when POINT3D_VEL_E8 is absent, saving ~3.9 MiB VRAM!) */
     if (eng->point3d_vel.d_codes_u8 != nullptr && eng->d_point3d_poles != nullptr) {
         const uint32_t kMaxF3dPts  = 128u;
         const uint32_t kMaxF3dGrps = 32u;
         const uint32_t in_vel = dw + 64u;
         const uint32_t f3d_rs_cap = scar_op_xa_scratch_per_row_floats(eng->point3d_vel.rank_scar);
+        size_t plastic_3d_extra = plastic_mode
+            ? (2ULL * (uint64_t)SCAR_P3D_NUM_ANCHORS * dw +
+               5ULL * (uint64_t)kMaxF3dPts * 3ULL +     /* pts_hist[5, 128, 3] */
+               4ULL * (uint64_t)kMaxF3dPts * 64ULL +    /* vo_hist[4, 128, 64] */
+               4ULL * (uint64_t)kMaxF3dPts * 64ULL +    /* gv_hist[4, 128, 64] */
+               (uint64_t)kMaxF3dPts * 3ULL +            /* f3d_gpt[128, 3] */
+               (uint64_t)kMaxF3dGrps * (uint64_t)SCAR_P3D_NUM_ANCHORS) /* f3d_gwc[32, 16] */
+            : 0ULL;
         size_t f3d_floats = (size_t)kMaxF3dPts * (3u + 3u * in_vel + 64u + 64u + f3d_rs_cap)
                           + (size_t)kMaxF3dGrps * (dw + 1u + SCAR_P3D_NUM_ANCHORS + 3u + 3u)
-                          + (plastic_mode ? (2ULL * (uint64_t)SCAR_P3D_NUM_ANCHORS * dw) : 0ULL)
+                          + plastic_3d_extra
                           + 64ULL;
         eng->flow3d_ws_bytes = f3d_floats * sizeof(float);
         if (cudaMalloc((void**)&eng->d_flow3d_ws, eng->flow3d_ws_bytes) != cudaSuccess ||
@@ -4087,6 +4175,7 @@ extern "C" int scar_titan_cuda_anneal_and_export_v9(
     if (eng->point3d_vel.d_codes_u8 != nullptr && eng->d_point3d_poles != nullptr) flags |= SCAR_SFIELD_FLAG_HAS_3D;
     if (is_lean) flags |= SCAR_SFIELD_FLAG_LEAN_CORE;
     if (eng->cfg.enable_proper_time_phase != 0u) flags |= SCAR_SFIELD_FLAG_PROPER_TIME_SO2;
+    if (eng->cfg.enable_mos_dual_cone != 0u && any_mos_experts > 0u) flags |= SCAR_SFIELD_FLAG_MOS_DUAL_CONE;
 
     ScarFieldHeaderV9 hdr;
     memset(&hdr, 0, sizeof(hdr));
@@ -4717,7 +4806,8 @@ static int scar_cuda_eval_flow_generators_and_mos(
             d_tkid, d_tkg, d_ecnt, d_eoff, d_ewr, d_spair,
             d_umos, d_vmos, nullptr,
             (int)max_P, (int)d_cond, (int)db, (int)d_tgt, (int)mos_bank->num_experts, (int)K, (int)mos_bank->mos_rank,
-            eng->stream, nullptr, nullptr, nullptr, SCAR_C1_TAU_MOS_SCAR, &d_cnts[tier]
+            eng->stream, nullptr, nullptr, nullptr, SCAR_C1_TAU_MOS_SCAR, &d_cnts[tier],
+            (eng->cfg.enable_mos_dual_cone != 0u) ? 1 : 0
         );
         if (rc != 0) return rc;
     }
@@ -5681,7 +5771,8 @@ static int scar_cuda_run_flow_halfstep_bwd(
             mos_bank->d_u_2bit, mos_bank->d_a_2bit, mos_bank->d_b_2bit,
             nullptr, nullptr, nullptr, 0.25f * lr_e8, SCAR_C1_TAU_MOS_SCAR,
             (int)max_P, (int)d_cond, (int)db, (int)d_tgt, (int)mos_bank->num_experts, (int)K, (int)mos_bank->mos_rank,
-            eng->stream, nullptr, nullptr, nullptr, step_seed, d_mos_gq
+            eng->stream, nullptr, nullptr, nullptr, step_seed, d_mos_gq,
+            (eng->cfg.enable_mos_dual_cone != 0u) ? 1 : 0
         );
         if (rc != 0) return rc;
         scar_cycle_scatter_active_kernel<<<max_P, 128, 0, eng->stream>>>(act_idx, d_cnts, tier, d_act_h,  d_g_cond, d_cond, 1);
@@ -6193,7 +6284,7 @@ extern "C" int scar_titan_cuda_train_step_no_grad(
     if (rc != 0) return rc;
 
     stage_prof.mark(4, eng->stream);
-    /* 6. PointScarFlow 3D Chamfer-OT Learning Step Across All B Batch Sequences (when 3D enabled!) */
+    /* 6. PointScarFlow 3D Polar R_+ x S^2 Full 4-Step Reverse Analytical Adjoint Across All B Sequences (when 3D enabled!) */
     if (eng->d_flow3d_ws != nullptr && eng->point3d_vel.d_codes_u8 != nullptr && eng->d_point3d_poles != nullptr) {
         const uint32_t kMaxF3dPts  = 128u;
         const uint32_t kMaxF3dGrps = 32u;
@@ -6205,37 +6296,46 @@ extern "C" int scar_titan_cuda_train_step_no_grad(
         uint32_t in_vel = dw + 64u;
 
         const uint32_t f3d_rs_cap = scar_op_xa_scratch_per_row_floats(eng->point3d_vel.rank_scar);
-        float* f3d_pts   = eng->d_flow3d_ws;
-        float* f3d_vin   = f3d_pts   + (size_t)kMaxF3dPts * 3u;
-        float* f3d_vo    = f3d_vin   + (size_t)kMaxF3dPts * in_vel;
-        float* f3d_gv    = f3d_vo    + (size_t)kMaxF3dPts * 64u;
-        float* f3d_dx    = f3d_gv    + (size_t)kMaxF3dPts * 64u;
-        float* f3d_rot   = f3d_dx    + (size_t)kMaxF3dPts * in_vel;
-        float* f3d_xa    = f3d_rot   + (size_t)kMaxF3dPts * in_vel;
-        float* f3d_zw    = f3d_xa    + (size_t)kMaxF3dPts * f3d_rs_cap;
-        float* f3d_invz  = f3d_zw    + (size_t)kMaxF3dGrps * dw;
-        float* f3d_wc    = f3d_invz  + (size_t)kMaxF3dGrps;
-        float* f3d_cen   = f3d_wc    + (size_t)kMaxF3dGrps * SCAR_P3D_NUM_ANCHORS;
-        float* f3d_gcen  = f3d_cen   + (size_t)kMaxF3dGrps * 3u;
-        float* f3d_gpole = f3d_gcen  + (size_t)kMaxF3dGrps * 3u;
-        float* f3d_vpole = f3d_gpole + (size_t)SCAR_P3D_NUM_ANCHORS * dw;
+        float* f3d_pts      = eng->d_flow3d_ws;
+        float* f3d_vin      = f3d_pts      + (size_t)kMaxF3dPts * 3u;
+        float* f3d_vo       = f3d_vin      + (size_t)kMaxF3dPts * in_vel;
+        float* f3d_gv       = f3d_vo       + (size_t)kMaxF3dPts * 64u;
+        float* f3d_dx       = f3d_gv       + (size_t)kMaxF3dPts * 64u;
+        float* f3d_rot      = f3d_dx       + (size_t)kMaxF3dPts * in_vel;
+        float* f3d_xa       = f3d_rot      + (size_t)kMaxF3dPts * in_vel;
+        float* f3d_zw       = f3d_xa       + (size_t)kMaxF3dPts * f3d_rs_cap;
+        float* f3d_invz     = f3d_zw       + (size_t)kMaxF3dGrps * dw;
+        float* f3d_wc       = f3d_invz     + (size_t)kMaxF3dGrps;
+        float* f3d_cen      = f3d_wc       + (size_t)kMaxF3dGrps * SCAR_P3D_NUM_ANCHORS;
+        float* f3d_gcen     = f3d_cen      + (size_t)kMaxF3dGrps * 3u;
+        float* f3d_gpole    = f3d_gcen     + (size_t)kMaxF3dGrps * 3u;
+        float* f3d_vpole    = f3d_gpole    + (size_t)SCAR_P3D_NUM_ANCHORS * dw;
+        float* f3d_pts_hist = f3d_vpole    + (size_t)SCAR_P3D_NUM_ANCHORS * dw;
+        float* f3d_vo_hist  = f3d_pts_hist + 5ULL * (size_t)kMaxF3dPts * 3u;
+        float* f3d_gv_hist  = f3d_vo_hist  + 4ULL * (size_t)kMaxF3dPts * 64u;
+        float* f3d_gpt      = f3d_gv_hist  + 4ULL * (size_t)kMaxF3dPts * 64u;
+        float* f3d_gwc      = f3d_gpt      + (size_t)kMaxF3dPts * 3u;
 
         SCAR_CUDA_CHECK(cudaMemsetAsync(f3d_gcen,  0, (size_t)B_f3d * 3u * sizeof(float), eng->stream));
+        SCAR_CUDA_CHECK(cudaMemsetAsync(f3d_gwc,   0, (size_t)B_f3d * SCAR_P3D_NUM_ANCHORS * sizeof(float), eng->stream));
         SCAR_CUDA_CHECK(cudaMemsetAsync(f3d_gpole, 0, (size_t)SCAR_P3D_NUM_ANCHORS * dw * sizeof(float), eng->stream));
 
         scar_point_flow3d_train_pool_and_init_kernel<<<B_f3d, 128u, 0, eng->stream>>>(
             d_phw, d_poff, eng->d_point3d_poles,
-            f3d_zw, f3d_invz, f3d_vin, f3d_wc, f3d_cen, f3d_pts,
+            f3d_zw, f3d_invz, f3d_vin, f3d_wc, f3d_cen, f3d_pts_hist,
             B, B_f3d, pts_per_grp, dw
         );
 
-        uint32_t f3d_steps = 4u;
-        float f3d_dt = 1.0f / (float)f3d_steps;
+        const uint32_t f3d_steps = 4u;
+        const float f3d_dt = 1.0f / (float)f3d_steps;
         int p3d_rs = (eng->point3d_vel.rank_scar > 0u && eng->point3d_vel.d_ta_2bit && eng->point3d_vel.d_tb_2bit)
                          ? (int)eng->point3d_vel.rank_scar : 0;
         for (uint32_t st = 0u; st < f3d_steps; ++st) {
+            float* pts_cur  = f3d_pts_hist + (size_t)st * (size_t)n_pts * 3u;
+            float* pts_next = f3d_pts_hist + (size_t)(st + 1u) * (size_t)n_pts * 3u;
+            float* vo_st    = f3d_vo_hist  + (size_t)st * (size_t)n_pts * 64u;
             scar_point_flow3d_build_vel_in_kernel<<<n_pts, 128u, 0, eng->stream>>>(
-                f3d_zw, f3d_pts, f3d_vin, n_pts, pts_per_grp, dw, st, f3d_steps
+                f3d_zw, pts_cur, f3d_vin, n_pts, pts_per_grp, dw, st, f3d_steps
             );
             rc = cuda_e8_fwht64_vernier_ternary_gemm_fwd(
                 f3d_vin, eng->point3d_vel.d_codes_u8, nullptr, 0u,
@@ -6243,39 +6343,76 @@ extern "C" int scar_titan_cuda_train_step_no_grad(
                 p3d_rs > 0 ? eng->point3d_vel.d_tb_2bit : nullptr,
                 nullptr, nullptr, eng->d_signs_shared, eng->point3d_vel.d_tau_gamma,
                 eng->point3d_vel.init_tau, p3d_rs > 0 ? eng->point3d_vel.init_gamma : 0.0f,
-                f3d_vo, f3d_rot, f3d_xa,
+                vo_st, f3d_rot, f3d_xa,
                 (int)n_pts, 64, (int)in_vel, p3d_rs, 0, eng->stream
             );
             if (rc != 0) return rc;
-            scar_point_flow3d_euler_and_chamfer_grad_kernel<<<1u, n_pts, 0, eng->stream>>>(
-                f3d_pts, f3d_vo, eng->d_point3d_poles, f3d_wc, f3d_cen,
-                (st == f3d_steps - 1u) ? f3d_gv : nullptr,
-                (st == f3d_steps - 1u) ? f3d_gcen : nullptr,
-                (st == f3d_steps - 1u) ? &eng->d_metrics->loss_flow3d : nullptr,
-                dw, n_pts, pts_per_grp, f3d_dt, (st == f3d_steps - 1u) ? 1 : 0
+            scar_point_flow3d_polar_step_fwd_kernel<<<1u, n_pts, 0, eng->stream>>>(
+                pts_cur, pts_next, vo_st, eng->d_point3d_poles, f3d_wc, f3d_cen,
+                dw, n_pts, pts_per_grp, f3d_dt
             );
         }
-        /* BUG-13: Compute bwd_x BEFORE updating point3d_vel weights, and scale lr_e8 by w_loss3d (0.05f) */
-        rc = cuda_e8_fwht64_vernier_ternary_gemm_bwd_x(
-            f3d_gv, eng->point3d_vel.d_codes_u8, nullptr, 0u,
-            p3d_rs > 0 ? eng->point3d_vel.d_ta_2bit : nullptr,
-            p3d_rs > 0 ? eng->point3d_vel.d_tb_2bit : nullptr,
-            nullptr, nullptr, eng->d_signs_shared, eng->point3d_vel.d_tau_gamma,
-            eng->point3d_vel.init_tau, p3d_rs > 0 ? eng->point3d_vel.init_gamma : 0.0f,
-            f3d_dx, f3d_rot, f3d_xa,
-            (int)n_pts, 64, (int)in_vel, p3d_rs, 0, eng->stream
-        );
-        if (rc != 0) return rc;
 
-        rc = scar_step_e8_plastic(eng, &eng->point3d_vel, f3d_vin, f3d_gv, (int)n_pts, 0.05f * lr_e8, do_heal_atls, nullptr, 0,
-                                  d_uvv_ext, uvv_ext_fl, d_g_rot, g_rot_fl);
-        if (rc != 0) return rc;
+        /* Smooth Tsallis-1.5 OT terminal loss + exact initial g_pt, g_wcap, g_cen */
+        scar_point_flow3d_terminal_loss_kernel<<<1u, n_pts, 0, eng->stream>>>(
+            f3d_pts_hist + (size_t)f3d_steps * (size_t)n_pts * 3u,
+            eng->d_point3d_poles, f3d_wc, f3d_cen,
+            f3d_gpt, f3d_gwc, f3d_gcen, &eng->d_metrics->loss_flow3d,
+            dw, n_pts, pts_per_grp
+        );
+
+        /* Alias f3d_gzw_accum[B_f3d, dw] over dead f3d_vin[kMaxF3dPts, dw+64] (B_f3d*dw <= 32*dw < 128*(dw+64)) */
+        float* f3d_gzw_accum = f3d_vin;
+        SCAR_CUDA_CHECK(cudaMemsetAsync(f3d_gzw_accum, 0, (size_t)B_f3d * dw * sizeof(float), eng->stream));
+
+        /* Exact 4-step reverse analytical adjoint (st = 3..0) BEFORE mutating point3d_vel weights! */
+        for (int st = (int)f3d_steps - 1; st >= 0; --st) {
+            const float* pts_in_st = f3d_pts_hist + (size_t)st * (size_t)n_pts * 3u;
+            const float* vo_st     = f3d_vo_hist  + (size_t)st * (size_t)n_pts * 64u;
+            float* gv_st           = f3d_gv_hist  + (size_t)st * (size_t)n_pts * 64u;
+            scar_point_flow3d_polar_step_bwd_kernel<<<1u, n_pts, 0, eng->stream>>>(
+                pts_in_st, vo_st, eng->d_point3d_poles, f3d_wc, f3d_cen,
+                f3d_gpt, gv_st, f3d_gwc, f3d_gcen,
+                dw, n_pts, pts_per_grp, f3d_dt
+            );
+            rc = cuda_e8_fwht64_vernier_ternary_gemm_bwd_x(
+                gv_st, eng->point3d_vel.d_codes_u8, nullptr, 0u,
+                p3d_rs > 0 ? eng->point3d_vel.d_ta_2bit : nullptr,
+                p3d_rs > 0 ? eng->point3d_vel.d_tb_2bit : nullptr,
+                nullptr, nullptr, eng->d_signs_shared, eng->point3d_vel.d_tau_gamma,
+                eng->point3d_vel.init_tau, p3d_rs > 0 ? eng->point3d_vel.init_gamma : 0.0f,
+                f3d_dx, f3d_rot, f3d_xa,
+                (int)n_pts, 64, (int)in_vel, p3d_rs, 0, eng->stream
+            );
+            if (rc != 0) return rc;
+            float tau_st = (float)st * f3d_dt;
+            scar_point_flow3d_accum_dx_and_embed_bwd_kernel<<<n_pts, 128u, 0, eng->stream>>>(
+                f3d_dx, pts_in_st, f3d_gzw_accum, f3d_gpt,
+                n_pts, pts_per_grp, dw, tau_st, (st > 0) ? 1 : 0
+            );
+        }
 
         rc = scar_launch_point_flow3d_train_pullback(
-            f3d_dx, f3d_gcen, f3d_wc, f3d_zw, f3d_invz, eng->d_point3d_poles, d_poff,
-            f3d_gpole, d_g_phw, B, B_f3d, n_pts, pts_per_grp, dw, eng->stream
+            f3d_gzw_accum, f3d_gcen, f3d_gwc, f3d_wc, f3d_zw, f3d_invz, eng->d_point3d_poles, d_poff,
+            f3d_gpole, d_g_phw, B, B_f3d, dw, eng->stream
         );
         if (rc != 0) return rc;
+
+        /* Update point3d_vel across all 4 steps AFTER all 4 bwd_x calls complete (do_heal_atls on final step only!) */
+        for (uint32_t st = 0u; st < f3d_steps; ++st) {
+            const float* pts_in_st = f3d_pts_hist + (size_t)st * (size_t)n_pts * 3u;
+            const float* gv_st     = f3d_gv_hist  + (size_t)st * (size_t)n_pts * 64u;
+            scar_point_flow3d_build_vel_in_kernel<<<n_pts, 128u, 0, eng->stream>>>(
+                f3d_zw, pts_in_st, f3d_vin, n_pts, pts_per_grp, dw, st, f3d_steps
+            );
+            rc = scar_step_e8_plastic(
+                eng, &eng->point3d_vel, f3d_vin, gv_st, (int)n_pts,
+                0.05f * lr_e8 * f3d_dt, (st == f3d_steps - 1u) ? do_heal_atls : 0, nullptr, 0,
+                d_uvv_ext, uvv_ext_fl, d_g_rot, g_rot_fl
+            );
+            if (rc != 0) return rc;
+        }
+
         const float* p3d_null_ptr = nullptr;
         rc = scar_cuda_prepare_v1_nullspace(eng, eng->point3d_has_v1, eng->d_point3d_v1_cov, dw, &p3d_null_ptr);
         if (rc != 0) return rc;
@@ -6596,9 +6733,9 @@ extern "C" int scar_titan_cuda_point_flow_3d_infer(
                 (int)n_cur, 64, (int)in_vel, p3d_rs, 0, eng->stream
             );
             if (rc != 0) return rc;
-            scar_point_flow3d_euler_and_chamfer_grad_kernel<<<1u, n_cur, 0, eng->stream>>>(
-                f3d_pts, f3d_vo, eng->d_point3d_poles, f3d_wc, f3d_cen,
-                nullptr, nullptr, nullptr, dw, n_cur, n_cur, dt, 0
+            scar_point_flow3d_polar_step_fwd_kernel<<<1u, n_cur, 0, eng->stream>>>(
+                f3d_pts, f3d_pts, f3d_vo, eng->d_point3d_poles, f3d_wc, f3d_cen,
+                dw, n_cur, n_cur, dt
             );
         }
         SCAR_CUDA_CHECK(cudaMemcpyAsync(
@@ -8441,6 +8578,7 @@ extern "C" int scar_titan_cuda_auto_grow_train(
     cfg1.mos_rank                 = (ag.mos_rank > 0u)  ? ag.mos_rank  : 4u;
     cfg1.enable_proper_time_phase = ag.enable_proper_time ? 1u : 0u;
     cfg1.enable_point_3d          = (ag.enable_point_3d > 0) ? 1u : 0u;
+    cfg1.enable_mos_dual_cone     = ag.enable_mos_dual_cone ? 1u : 0u;
 
     ScarTitanCudaEngine* eng1 = nullptr;
     ScarBusStateO1 st1;
@@ -8614,6 +8752,11 @@ extern "C" int scar_titan_cuda_auto_grow_train(
         scar_titan_cuda_free_pinned(h_ooc_pin[0]);
         scar_titan_cuda_free_pinned(h_ooc_pin[1]);
         return -1;
+    }
+
+    /* Preserve ag.enable_mos_dual_cone even when Phase 1 had E0==0 and Phase 2 promotes to E1>0 */
+    if (ag.enable_mos_dual_cone != 0u && eng2->cfg.num_mos_experts > 0u) {
+        eng2->cfg.enable_mos_dual_cone = 1u;
     }
 
     /* Verify exact Day-0 handoff continuity on CUDA BEFORE opening Stage-2 F2 / Gate G0 / Top-K1 schedule! */

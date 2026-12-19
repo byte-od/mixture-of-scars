@@ -1273,6 +1273,452 @@ static inline uint32_t scar_crc32_delta_region(
     return scar_crc32_shift_zeros(h_old ^ h_new, trailing_zeros);
 }
 
+/* ============================================================================
+ * 10. Wave 6A (V2.3): Exact Single-Source PointScarFlow 3D Polar Step & Harmonic
+ *     Embed64 Analytical Pullbacks (SCAR_HD: shared identically by C99 & CUDA!)
+ * ============================================================================ */
+
+SCAR_HD void scar_p3d_polar_ot_e8_step_bwd_f32(
+    const float pt_in[3],
+    const float vf64[64],
+    const float p_dirs3[48],
+    const float w_cap[16],
+    const float target_centroid[3],
+    float dt,
+    const float g_pt_out[3],
+    float g_pt_in_out[3],
+    float g_vf64_out[64],
+    float g_wcap_accum[16],
+    float g_cen3_accum[3]
+) {
+    double ptx = (double)scar_sanitize_f32(pt_in[0]);
+    double pty = (double)scar_sanitize_f32(pt_in[1]);
+    double ptz = (double)scar_sanitize_f32(pt_in[2]);
+    double dt_d = (double)scar_sanitize_f32(dt);
+
+    /* 1. Forward polar decomposition */
+    double r_in = sqrt(ptx * ptx + pty * pty + ptz * ptz);
+    double ux = 0.0, uy = 1.0, uz = 0.0;
+    int has_r_in = (r_in > 1e-12 && scar_isfinite_f64(r_in)) ? 1 : 0;
+    if (has_r_in) {
+        double inv_r = 1.0 / r_in;
+        ux = ptx * inv_r;
+        uy = pty * inv_r;
+        uz = ptz * inv_r;
+    }
+
+    /* 2. Forward smooth Tsallis-1.5 OT anchor blend */
+    float scores[16];
+    float p_ot[16];
+    for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
+        double d0 = (double)scar_sanitize_f32(p_dirs3[m * 3 + 0]);
+        double d1 = (double)scar_sanitize_f32(p_dirs3[m * 3 + 1]);
+        double d2 = (double)scar_sanitize_f32(p_dirs3[m * 3 + 2]);
+        double dot_pd = ptx * d0 + pty * d1 + ptz * d2;
+        scores[m] = scar_clamp_f64_to_f32((double)SCAR_P3D_OT_TEMP_F32 * (dot_pd + (double)SCAR_P3D_ANCHOR_CAP_W * (double)scar_sanitize_f32(w_cap[m])));
+    }
+    scar_core_tsallis15_probs_small_f32(scores, p_ot, (int)SCAR_P3D_NUM_ANCHORS);
+
+    double ax = 0.0, ay = 0.0, az = 0.0;
+    for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
+        double pm = (double)p_ot[m];
+        if (pm > 0.0) {
+            ax += pm * (double)scar_sanitize_f32(p_dirs3[m * 3 + 0]);
+            ay += pm * (double)scar_sanitize_f32(p_dirs3[m * 3 + 1]);
+            az += pm * (double)scar_sanitize_f32(p_dirs3[m * 3 + 2]);
+        }
+    }
+    double tx = (double)SCAR_P3D_OT_ANCHOR_W * ax + (double)SCAR_P3D_OT_CENTROID_W * (double)scar_sanitize_f32(target_centroid[0]);
+    double ty = (double)SCAR_P3D_OT_ANCHOR_W * ay + (double)SCAR_P3D_OT_CENTROID_W * (double)scar_sanitize_f32(target_centroid[1]);
+    double tz = (double)SCAR_P3D_OT_ANCHOR_W * az + (double)SCAR_P3D_OT_CENTROID_W * (double)scar_sanitize_f32(target_centroid[2]);
+
+    const double inv_chunks = 1.0 / (double)SCAR_P3D_E8_OUT_CHUNKS;
+    double vx_e8 = 0.0, vy_e8 = 0.0, vz_e8 = 0.0;
+    for (int j = 0; j < (int)SCAR_P3D_E8_OUT_CHUNKS; ++j) {
+        vx_e8 += inv_chunks * (double)scar_sanitize_f32(vf64[j * 3 + 0]);
+        vy_e8 += inv_chunks * (double)scar_sanitize_f32(vf64[j * 3 + 1]);
+        vz_e8 += inv_chunks * (double)scar_sanitize_f32(vf64[j * 3 + 2]);
+    }
+    double vx = (double)SCAR_P3D_VEL_OT_W * (tx - ptx) + (double)SCAR_P3D_VEL_E8_W * vx_e8;
+    double vy = (double)SCAR_P3D_VEL_OT_W * (ty - pty) + (double)SCAR_P3D_VEL_E8_W * vy_e8;
+    double vz = (double)SCAR_P3D_VEL_OT_W * (tz - ptz) + (double)SCAR_P3D_VEL_E8_W * vz_e8;
+
+    /* 3. Forward polar split & C^1 antipodal escape */
+    double v_rad = vx * ux + vy * uy + vz * uz;
+    double vtx   = vx - v_rad * ux;
+    double vty   = vy - v_rad * uy;
+    double vtz   = vz - v_rad * uz;
+
+    double t_nrm = sqrt(tx * tx + ty * ty + tz * tz);
+    int has_anti = 0;
+    double thx = 0.0, thy = 0.0, thz = 0.0;
+    double u_anti = 0.0, s_anti = 0.0;
+    double ref_x = 0.0, ref_y = 0.0, ref_z = 0.0, ru = 0.0;
+    double epx = 0.0, epy = 0.0, epz = 0.0, en = 0.0;
+    if (t_nrm > 1e-6 && scar_isfinite_f64(t_nrm)) {
+        double inv_tn = 1.0 / t_nrm;
+        thx = tx * inv_tn; thy = ty * inv_tn; thz = tz * inv_tn;
+        double cos_ut = ux * thx + uy * thy + uz * thz;
+        double u_a = ((double)SCAR_P3D_ANTIPODAL_COS_HI_F32 - cos_ut) / (double)SCAR_P3D_ANTIPODAL_WIDTH_F32;
+        if (u_a > 0.0) {
+            u_anti = (u_a >= 1.0) ? 1.0 : u_a;
+            s_anti = u_anti * u_anti;
+            ref_x = (fabs(thx) < 0.9) ? 1.0 : 0.0;
+            ref_y = (fabs(thx) < 0.9) ? 0.0 : 1.0;
+            ref_z = 0.0;
+            ru = ref_x * ux + ref_y * uy + ref_z * uz;
+            double ex = ref_x - ru * ux;
+            double ey = ref_y - ru * uy;
+            double ez = ref_z - ru * uz;
+            en = sqrt(ex * ex + ey * ey + ez * ez);
+            if (en > 1e-6) {
+                has_anti = 1;
+                double inv_en = 1.0 / en;
+                epx = ex * inv_en; epy = ey * inv_en; epz = ez * inv_en;
+                double tw = (double)SCAR_P3D_ANTIPODAL_TWIST_F32 * s_anti;
+                vtx += tw * epx;
+                vty += tw * epy;
+                vtz += tw * epz;
+            }
+        }
+    }
+
+    /* 4. Forward polar retraction */
+    double nux = ux + dt_d * vtx;
+    double nuy = uy + dt_d * vty;
+    double nuz = uz + dt_d * vtz;
+    double un = sqrt(nux * nux + nuy * nuy + nuz * nuz);
+    double u_new_x = ux, u_new_y = uy, u_new_z = uz;
+    int has_un = (un > 1e-12 && scar_isfinite_f64(un)) ? 1 : 0;
+    if (has_un) {
+        double inv_un = 1.0 / un;
+        u_new_x = nux * inv_un;
+        u_new_y = nuy * inv_un;
+        u_new_z = nuz * inv_un;
+    }
+    double r_raw = r_in + dt_d * v_rad;
+    double r_new = r_raw;
+    if (r_new < (double)SCAR_P3D_POLAR_R_MIN_F32) r_new = (double)SCAR_P3D_POLAR_R_MIN_F32;
+    if (r_new > (double)SCAR_P3D_POLAR_R_MAX_F32) r_new = (double)SCAR_P3D_POLAR_R_MAX_F32;
+
+    /* === Reverse Analytical Chain Rule === */
+    double gox = (double)scar_sanitize_f32(g_pt_out[0]);
+    double goy = (double)scar_sanitize_f32(g_pt_out[1]);
+    double goz = (double)scar_sanitize_f32(g_pt_out[2]);
+
+    /* 4b. pt_new = r_new * u_new */
+    double g_r_new = gox * u_new_x + goy * u_new_y + goz * u_new_z;
+    double g_unx = r_new * gox;
+    double g_uny = r_new * goy;
+    double g_unz = r_new * goz;
+
+    double g_r_raw = (r_raw > (double)SCAR_P3D_POLAR_R_MIN_F32 && r_raw < (double)SCAR_P3D_POLAR_R_MAX_F32) ? g_r_new : 0.0;
+    double g_r_in  = g_r_raw;
+    double g_v_rad = dt_d * g_r_raw;
+
+    double g_ux = 0.0, g_uy = 0.0, g_uz = 0.0;
+    double g_vtx = 0.0, g_vty = 0.0, g_vtz = 0.0;
+    if (has_un) {
+        double dot_gu = g_unx * u_new_x + g_uny * u_new_y + g_unz * u_new_z;
+        double inv_un = 1.0 / un;
+        double g_nux = (g_unx - dot_gu * u_new_x) * inv_un;
+        double g_nuy = (g_uny - dot_gu * u_new_y) * inv_un;
+        double g_nuz = (g_unz - dot_gu * u_new_z) * inv_un;
+        g_ux  += g_nux;        g_uy  += g_nuy;        g_uz  += g_nuz;
+        g_vtx += dt_d * g_nux; g_vty += dt_d * g_nuy; g_vtz += dt_d * g_nuz;
+    } else {
+        g_ux += g_unx; g_uy += g_uny; g_uz += g_unz;
+    }
+
+    /* 3b. Antipodal C^1 twist backward */
+    double g_tx = 0.0, g_ty = 0.0, g_tz = 0.0;
+    if (has_anti) {
+        double tw = (double)SCAR_P3D_ANTIPODAL_TWIST_F32 * s_anti;
+        double g_s_anti = (double)SCAR_P3D_ANTIPODAL_TWIST_F32 * (g_vtx * epx + g_vty * epy + g_vtz * epz);
+        double g_epx = tw * g_vtx, g_epy = tw * g_vty, g_epz = tw * g_vtz;
+        double dot_gep = g_epx * epx + g_epy * epy + g_epz * epz;
+        double inv_en = 1.0 / en;
+        double g_ex = (g_epx - dot_gep * epx) * inv_en;
+        double g_ey = (g_epy - dot_gep * epy) * inv_en;
+        double g_ez = (g_epz - dot_gep * epz) * inv_en;
+        double dot_geu = g_ex * ux + g_ey * uy + g_ez * uz;
+        g_ux += -ru * g_ex - dot_geu * ref_x;
+        g_uy += -ru * g_ey - dot_geu * ref_y;
+        g_uz += -ru * g_ez - dot_geu * ref_z;
+        if (u_anti < 1.0) {
+            double g_cos = g_s_anti * (-2.0 * u_anti / (double)SCAR_P3D_ANTIPODAL_WIDTH_F32);
+            g_ux += g_cos * thx; g_uy += g_cos * thy; g_uz += g_cos * thz;
+            double g_thx = g_cos * ux, g_thy = g_cos * uy, g_thz = g_cos * uz;
+            double dot_gth = g_thx * thx + g_thy * thy + g_thz * thz;
+            double inv_tn = 1.0 / t_nrm;
+            g_tx += (g_thx - dot_gth * thx) * inv_tn;
+            g_ty += (g_thy - dot_gth * thy) * inv_tn;
+            g_tz += (g_thz - dot_gth * thz) * inv_tn;
+        }
+    }
+
+    /* 3c. Polar velocity split backward */
+    double g_vrad_eff = g_v_rad - (g_vtx * ux + g_vty * uy + g_vtz * uz);
+    double g_vx = g_vtx + g_vrad_eff * ux;
+    double g_vy = g_vty + g_vrad_eff * uy;
+    double g_vz = g_vtz + g_vrad_eff * uz;
+    g_ux += g_vrad_eff * vx - v_rad * g_vtx;
+    g_uy += g_vrad_eff * vy - v_rad * g_vty;
+    g_uz += g_vrad_eff * vz - v_rad * g_vtz;
+
+    /* 2b. v_tot = VEL_OT_W * (target3 - pt_in) + VEL_E8_W * mean_21(vf64) */
+    g_tx += (double)SCAR_P3D_VEL_OT_W * g_vx;
+    g_ty += (double)SCAR_P3D_VEL_OT_W * g_vy;
+    g_tz += (double)SCAR_P3D_VEL_OT_W * g_vz;
+    double g_ptx = -(double)SCAR_P3D_VEL_OT_W * g_vx;
+    double g_pty = -(double)SCAR_P3D_VEL_OT_W * g_vy;
+    double g_ptz = -(double)SCAR_P3D_VEL_OT_W * g_vz;
+
+    double sc_vf = (double)SCAR_P3D_VEL_E8_W * inv_chunks;
+    float gvf0 = scar_clamp_f64_to_f32(sc_vf * g_vx);
+    float gvf1 = scar_clamp_f64_to_f32(sc_vf * g_vy);
+    float gvf2 = scar_clamp_f64_to_f32(sc_vf * g_vz);
+    for (int j = 0; j < (int)SCAR_P3D_E8_OUT_CHUNKS; ++j) {
+        g_vf64_out[j * 3 + 0] = gvf0;
+        g_vf64_out[j * 3 + 1] = gvf1;
+        g_vf64_out[j * 3 + 2] = gvf2;
+    }
+    g_vf64_out[63] = 0.0f;
+
+    /* 2c. target3 = OT_ANCHOR_W * anchor3 + OT_CENTROID_W * cen3 */
+    if (g_cen3_accum != NULL) {
+        g_cen3_accum[0] = scar_clamp_f64_to_f32((double)g_cen3_accum[0] + (double)SCAR_P3D_OT_CENTROID_W * g_tx);
+        g_cen3_accum[1] = scar_clamp_f64_to_f32((double)g_cen3_accum[1] + (double)SCAR_P3D_OT_CENTROID_W * g_ty);
+        g_cen3_accum[2] = scar_clamp_f64_to_f32((double)g_cen3_accum[2] + (double)SCAR_P3D_OT_CENTROID_W * g_tz);
+    }
+    double g_ax = (double)SCAR_P3D_OT_ANCHOR_W * g_tx;
+    double g_ay = (double)SCAR_P3D_OT_ANCHOR_W * g_ty;
+    double g_az = (double)SCAR_P3D_OT_ANCHOR_W * g_tz;
+
+    /* 2d. Exact Tsallis-1.5 Jacobian pullback for p_ot -> scores -> (pt_in, w_cap) */
+    double u_m[16];
+    double sq_m[16];
+    double sum_sq = 0.0, sum_squ = 0.0;
+    for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
+        if (p_ot[m] > 0.0f) {
+            u_m[m] = g_ax * (double)scar_sanitize_f32(p_dirs3[m * 3 + 0]) +
+                     g_ay * (double)scar_sanitize_f32(p_dirs3[m * 3 + 1]) +
+                     g_az * (double)scar_sanitize_f32(p_dirs3[m * 3 + 2]);
+            sq_m[m] = sqrt((double)p_ot[m]);
+            sum_sq  += sq_m[m];
+            sum_squ += sq_m[m] * u_m[m];
+        } else {
+            u_m[m]  = 0.0;
+            sq_m[m] = 0.0;
+        }
+    }
+    if (sum_sq > 1e-12) {
+        double u_bar = sum_squ / sum_sq;
+        for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
+            if (sq_m[m] > 0.0) {
+                double g_sc = (double)SCAR_P3D_OT_TEMP_F32 * sq_m[m] * (u_m[m] - u_bar);
+                g_ptx += g_sc * (double)scar_sanitize_f32(p_dirs3[m * 3 + 0]);
+                g_pty += g_sc * (double)scar_sanitize_f32(p_dirs3[m * 3 + 1]);
+                g_ptz += g_sc * (double)scar_sanitize_f32(p_dirs3[m * 3 + 2]);
+                if (g_wcap_accum != NULL) {
+                    g_wcap_accum[m] = scar_clamp_f64_to_f32(
+                        (double)g_wcap_accum[m] + (double)SCAR_P3D_ANCHOR_CAP_W * g_sc
+                    );
+                }
+            }
+        }
+    }
+
+    /* 1b. Polar decomposition pt_in -> (r_in, u_hat) backward */
+    if (has_r_in) {
+        double dot_gu = g_ux * ux + g_uy * uy + g_uz * uz;
+        double inv_r  = 1.0 / r_in;
+        g_ptx += g_r_in * ux + (g_ux - dot_gu * ux) * inv_r;
+        g_pty += g_r_in * uy + (g_uy - dot_gu * uy) * inv_r;
+        g_ptz += g_r_in * uz + (g_uz - dot_gu * uz) * inv_r;
+    }
+
+    g_pt_in_out[0] = scar_clamp_f64_to_f32(g_ptx);
+    g_pt_in_out[1] = scar_clamp_f64_to_f32(g_pty);
+    g_pt_in_out[2] = scar_clamp_f64_to_f32(g_ptz);
+}
+
+/* Single-source analytical pullback through unit_row_2e(scar_core_p3d_harmonic_embed64(pt, tau)) -> g_pt[3]! */
+SCAR_HD void scar_p3d_harmonic_embed64_bwd_f32(
+    const float pt_in[3],
+    float tau_val,
+    const float g_emb_unit[64],
+    float g_pt_accum[3]
+) {
+    float emb_raw[64];
+    scar_core_p3d_harmonic_embed64(pt_in[0], pt_in[1], pt_in[2], tau_val, emb_raw);
+
+    /* Pull back through 2^E unit normalization on emb_raw[64] */
+    double n2 = 0.0;
+    for (int i = 0; i < 64; ++i) {
+        double v = (double)scar_sanitize_f32(emb_raw[i]);
+        n2 += v * v;
+    }
+    if (!(n2 > 1e-24) || !scar_isfinite_f64(n2)) return;
+    double nrm = sqrt(n2);
+    double inv_n = 1.0 / nrm;
+    double dot_gu = 0.0;
+    for (int i = 0; i < 64; ++i) {
+        dot_gu += (double)scar_sanitize_f32(g_emb_unit[i]) * ((double)scar_sanitize_f32(emb_raw[i]) * inv_n);
+    }
+    double g_raw[64];
+    for (int i = 0; i < 64; ++i) {
+        double ui = (double)scar_sanitize_f32(emb_raw[i]) * inv_n;
+        g_raw[i] = ((double)scar_sanitize_f32(g_emb_unit[i]) - dot_gu * ui) * inv_n;
+    }
+
+    /* Pull back through scar_core_p3d_harmonic_band4 for f = 0..14 (respecting PT_TRIG_CLAMP) */
+    double px_raw = (double)scar_sanitize_f32(pt_in[0]);
+    double py_raw = (double)scar_sanitize_f32(pt_in[1]);
+    double pz_raw = (double)scar_sanitize_f32(pt_in[2]);
+    double clamp_v = (double)SCAR_P3D_PT_TRIG_CLAMP;
+    int px_in = (px_raw > -clamp_v && px_raw < clamp_v) ? 1 : 0;
+    int py_in = (py_raw > -clamp_v && py_raw < clamp_v) ? 1 : 0;
+    int pz_in = (pz_raw > -clamp_v && pz_raw < clamp_v) ? 1 : 0;
+    double px = (px_raw < -clamp_v) ? -clamp_v : ((px_raw > clamp_v) ? clamp_v : px_raw);
+    double py = (py_raw < -clamp_v) ? -clamp_v : ((py_raw > clamp_v) ? clamp_v : py_raw);
+    double pz = (pz_raw < -clamp_v) ? -clamp_v : ((pz_raw > clamp_v) ? clamp_v : pz_raw);
+    double t  = (double)scar_sanitize_f32(tau_val);
+    if (t < -clamp_v) t = -clamp_v;
+    else if (t > clamp_v) t = clamp_v;
+
+    double gpx = 0.0, gpy = 0.0, gpz = 0.0;
+    for (uint32_t f = 0u; f < SCAR_P3D_HARMONIC_BANDS; ++f) {
+        double freq = (double)SCAR_P3D_HALF_PI_F32 * (double)(f + 1u);
+        double phase = px * freq + py * (freq * (double)SCAR_P3D_FREQ_PHI) +
+                       pz * (freq * (double)SCAR_P3D_FREQ_SILVER) + t * (double)SCAR_P3D_FREQ_PI;
+        double g0 = g_raw[f * 4u + 0u];
+        double g1 = g_raw[f * 4u + 1u];
+        double g2 = g_raw[f * 4u + 2u];
+        double g3 = g_raw[f * 4u + 3u];
+        double g_ph = -g0 * sin(phase) + g1 * cos(phase);
+        gpx += g_ph * freq;
+        gpy += g_ph * (freq * (double)SCAR_P3D_FREQ_PHI);
+        gpz += g_ph * (freq * (double)SCAR_P3D_FREQ_SILVER);
+
+        uint32_t m0 = f % 3u;
+        uint32_t m1 = (f + 1u) % 3u;
+        double pf0 = (m0 == 0u) ? px : ((m0 == 1u) ? py : pz);
+        double pf1 = (m1 == 0u) ? px : ((m1 == 1u) ? py : pz);
+        double d_pf0 = -g2 * freq * sin(freq * pf0);
+        double d_pf1 =  g3 * freq * cos(freq * pf1);
+        if (m0 == 0u) gpx += d_pf0; else if (m0 == 1u) gpy += d_pf0; else gpz += d_pf0;
+        if (m1 == 0u) gpx += d_pf1; else if (m1 == 1u) gpy += d_pf1; else gpz += d_pf1;
+    }
+    if (px_in) g_pt_accum[0] = scar_clamp_f64_to_f32((double)g_pt_accum[0] + gpx);
+    if (py_in) g_pt_accum[1] = scar_clamp_f64_to_f32((double)g_pt_accum[1] + gpy);
+    if (pz_in) g_pt_accum[2] = scar_clamp_f64_to_f32((double)g_pt_accum[2] + gpz);
+}
+
+/* Wave 6A (V2.3): Single-source smooth Tsallis-1.5 OT terminal loss & exact analytical gradient
+ * (Zero hard argmax! Includes exact Tsallis-1.5 Jacobian wrt pt and w_cap16; shared by Lean CPU & CUDA).
+ *   sc[m] = 4.0 * (-0.5 * ||pt - d_m||^2 + 0.50 * w_cap[m]), p16 = Tsallis1.5(sc)
+ *   target = 0.65 * sum_m p16[m] * d_m + 0.35 * centroid
+ *   l_k = 0.5 * ||pt - target||^2  (scaled by inv_npts into gradients!) */
+SCAR_HD float scar_p3d_terminal_ot_loss_and_grad_f32(
+    const float pt[3],
+    const float p_dirs3[SCAR_P3D_NUM_ANCHORS * 3],
+    const float w_cap[SCAR_P3D_NUM_ANCHORS],
+    const float cen3[3],
+    float inv_npts,
+    float g_pt_out[3],
+    float g_wcap_out[SCAR_P3D_NUM_ANCHORS],
+    float g_cen3_out[3]
+) {
+    double px = (double)scar_sanitize_f32(pt[0]);
+    double py = (double)scar_sanitize_f32(pt[1]);
+    double pz = (double)scar_sanitize_f32(pt[2]);
+    double c0 = (double)scar_sanitize_f32(cen3[0]);
+    double c1 = (double)scar_sanitize_f32(cen3[1]);
+    double c2 = (double)scar_sanitize_f32(cen3[2]);
+    double inv_n = (double)scar_sanitize_f32(inv_npts);
+
+    float sc16[SCAR_P3D_NUM_ANCHORS];
+    float p16[SCAR_P3D_NUM_ANCHORS];
+    for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
+        double dxm = px - (double)scar_sanitize_f32(p_dirs3[m * 3 + 0]);
+        double dym = py - (double)scar_sanitize_f32(p_dirs3[m * 3 + 1]);
+        double dzm = pz - (double)scar_sanitize_f32(p_dirs3[m * 3 + 2]);
+        double d2  = dxm * dxm + dym * dym + dzm * dzm;
+        double wc  = (double)scar_sanitize_f32(w_cap[m]);
+        sc16[m] = scar_clamp_f64_to_f32((double)SCAR_P3D_OT_TEMP_F32 * (-0.5 * d2 + (double)SCAR_P3D_ANCHOR_CAP_W * wc));
+    }
+    scar_core_tsallis15_probs_small_f32(sc16, p16, (int)SCAR_P3D_NUM_ANCHORS);
+
+    double ax = 0.0, ay = 0.0, az = 0.0;
+    for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
+        double pm = (double)scar_sanitize_f32(p16[m]);
+        if (pm > 0.0) {
+            ax += pm * (double)scar_sanitize_f32(p_dirs3[m * 3 + 0]);
+            ay += pm * (double)scar_sanitize_f32(p_dirs3[m * 3 + 1]);
+            az += pm * (double)scar_sanitize_f32(p_dirs3[m * 3 + 2]);
+        }
+    }
+    double tx = (double)SCAR_P3D_OT_ANCHOR_W * ax + (double)SCAR_P3D_OT_CENTROID_W * c0;
+    double ty = (double)SCAR_P3D_OT_ANCHOR_W * ay + (double)SCAR_P3D_OT_CENTROID_W * c1;
+    double tz = (double)SCAR_P3D_OT_ANCHOR_W * az + (double)SCAR_P3D_OT_CENTROID_W * c2;
+
+    double ex = px - tx;
+    double ey = py - ty;
+    double ez = pz - tz;
+    double loss_k = 0.5 * (ex * ex + ey * ey + ez * ez);
+    if (!scar_isfinite_f64(loss_k)) loss_k = SCAR_TSALLIS15_LOSS_CAP_F64;
+
+    double gpx = ex * inv_n;
+    double gpy = ey * inv_n;
+    double gpz = ez * inv_n;
+
+    if (g_cen3_out != NULL) {
+        g_cen3_out[0] = scar_clamp_f64_to_f32(-(double)SCAR_P3D_OT_CENTROID_W * ex * inv_n);
+        g_cen3_out[1] = scar_clamp_f64_to_f32(-(double)SCAR_P3D_OT_CENTROID_W * ey * inv_n);
+        g_cen3_out[2] = scar_clamp_f64_to_f32(-(double)SCAR_P3D_OT_CENTROID_W * ez * inv_n);
+    }
+
+    /* Exact Tsallis-1.5 Jacobian pullback for p16(pt, w_cap): dp_m/ds_j = sqrt(p_m)*(delta_mj - sqrt(p_j)/sum(sqrt)) */
+    double gp[SCAR_P3D_NUM_ANCHORS];
+    double sq[SCAR_P3D_NUM_ANCHORS];
+    double sum_sq = 0.0, sum_sq_gp = 0.0;
+    for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
+        double pm = (double)scar_sanitize_f32(p16[m]);
+        if (pm > 1e-18) {
+            double d0 = (double)scar_sanitize_f32(p_dirs3[m * 3 + 0]);
+            double d1 = (double)scar_sanitize_f32(p_dirs3[m * 3 + 1]);
+            double d2 = (double)scar_sanitize_f32(p_dirs3[m * 3 + 2]);
+            gp[m] = -(double)SCAR_P3D_OT_ANCHOR_W * inv_n * (ex * d0 + ey * d1 + ez * d2);
+            sq[m] = sqrt(pm);
+            sum_sq += sq[m];
+            sum_sq_gp += sq[m] * gp[m];
+        } else {
+            gp[m] = 0.0;
+            sq[m] = 0.0;
+        }
+    }
+    double mean_gp = (sum_sq > 1e-18) ? (sum_sq_gp / sum_sq) : 0.0;
+    for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
+        double ds_m = (sq[m] > 0.0) ? (sq[m] * (gp[m] - mean_gp)) : 0.0;
+        if (ds_m != 0.0) {
+            double sc_pt = -(double)SCAR_P3D_OT_TEMP_F32 * ds_m;
+            gpx += sc_pt * (px - (double)scar_sanitize_f32(p_dirs3[m * 3 + 0]));
+            gpy += sc_pt * (py - (double)scar_sanitize_f32(p_dirs3[m * 3 + 1]));
+            gpz += sc_pt * (pz - (double)scar_sanitize_f32(p_dirs3[m * 3 + 2]));
+        }
+        if (g_wcap_out != NULL) {
+            g_wcap_out[m] = scar_clamp_f64_to_f32(ds_m * (double)SCAR_P3D_OT_TEMP_F32 * (double)SCAR_P3D_ANCHOR_CAP_W);
+        }
+    }
+    if (g_pt_out != NULL) {
+        g_pt_out[0] = scar_clamp_f64_to_f32(gpx);
+        g_pt_out[1] = scar_clamp_f64_to_f32(gpy);
+        g_pt_out[2] = scar_clamp_f64_to_f32(gpz);
+    }
+    return scar_clamp_f64_to_f32(fmin(loss_k, SCAR_TSALLIS15_LOSS_CAP_F64) * inv_n);
+}
+
 #ifdef __cplusplus
 }
 #endif

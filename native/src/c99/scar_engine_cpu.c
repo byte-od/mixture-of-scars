@@ -832,6 +832,7 @@ static int scar_append_mos_in_generator_factors(
     const float* cond_ab,       /* [d_ab] = [h_partner, bus_p] */
     uint32_t d_ab,
     uint32_t d_target,
+    int dual_cone,
     float* u_append,            /* [top_k * r_m, d_target] */
     float* v_append             /* [top_k * r_m, d_target] */
 ) {
@@ -842,7 +843,7 @@ static int scar_append_mos_in_generator_factors(
         mos->poles_f32, mos->kg_f32, mos->u_2bit, mos->a_2bit, mos->b_2bit,
         mos->num_experts, mos->mos_rank, top_k,
         h_cond_pole, d_pole, cond_ab, d_ab, d_target,
-        u_append, v_append, NULL, NULL
+        dual_cone, u_append, v_append, NULL, NULL
     );
 }
 
@@ -1479,6 +1480,7 @@ static int scar_cpu_forward_window(
                 hw_p + (size_t)p * dw, dw,
                 cond_buf + (size_t)a * in_ff, dw + db,
                 df,
+                (eng->cfg.enable_mos_dual_cone != 0u) ? 1 : 0,
                 u_tot + (size_t)r_cur * df,
                 v_tot + (size_t)r_cur * df
             );
@@ -1520,6 +1522,7 @@ static int scar_cpu_forward_window(
                 hf_p + (size_t)p * df, df,
                 cond_buf + (size_t)a * in_fw, df + db,
                 dw,
+                (eng->cfg.enable_mos_dual_cone != 0u) ? 1 : 0,
                 u_tot + (size_t)r_cur * dw,
                 v_tot + (size_t)r_cur * dw
             );

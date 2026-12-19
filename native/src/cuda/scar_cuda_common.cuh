@@ -422,6 +422,74 @@ SCAR_DEV float scar_warp_reduce_sum(float val) {
     return val;
 }
 
+/* Wave 6A (V2.4): Zero-SMEM, Zero-.local Warp-32 In-Register Block-64 FWHT-64 & Dense Skew-Orthogonal
+ * R_mix = H64 * J_signed * H64! Lane i in 0..31 owns elements (2*i, 2*i + 1).
+ * Bit-exact with scar_core_mos_rmix_block64_f32 (0 generic SMEM ptrs, Law-6 pure, prescale-safe!). */
+SCAR_DEV void scar_dev_warp32_fwht64_norm_f32(float& v0, float& v1, int lane) {
+    float a = v0, b = v1;
+    v0 = a + b;
+    v1 = a - b;
+    #pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        float o0 = __shfl_xor_sync(SCAR_FULL_WARP_MASK, v0, mask);
+        float o1 = __shfl_xor_sync(SCAR_FULL_WARP_MASK, v1, mask);
+        v0 = ((lane & mask) == 0) ? (v0 + o0) : (o0 - v0);
+        v1 = ((lane & mask) == 0) ? (v1 + o1) : (o1 - v1);
+    }
+    v0 = scar_dev_sanitize(v0 * SCAR_FWHT64_NORM_SCALE);
+    v1 = scar_dev_sanitize(v1 * SCAR_FWHT64_NORM_SCALE);
+}
+
+SCAR_DEV void scar_dev_warp32_rmix64_f32(float& v0, float& v1, int lane) {
+    v0 = scar_dev_sanitize(v0);
+    v1 = scar_dev_sanitize(v1);
+    float amax = fmaxf(fabsf(v0), fabsf(v1));
+    #pragma unroll
+    for (int mask = 16; mask >= 1; mask >>= 1) {
+        amax = fmaxf(amax, __shfl_xor_sync(SCAR_FULL_WARP_MASK, amax, mask));
+    }
+    if (amax == 0.0f) return;
+    int need_ps = (amax >= SCAR_FWHT64_PRESCALE_THRESH_F32) ? 1 : 0;
+    if (need_ps) {
+        v0 *= SCAR_FWHT64_PRESCALE_DOWN;
+        v1 *= SCAR_FWHT64_PRESCALE_DOWN;
+    }
+    scar_dev_warp32_fwht64_norm_f32(v0, v1, lane);
+    float cp = (((uint32_t)SCAR_MOS_RMIX_PAIR_SIGN_MASK_U32 >> (uint32_t)lane) & 1u) ? -1.0f : 1.0f;
+    float t0 = v0;
+    v0 = -cp * v1;
+    v1 =  cp * t0;
+    scar_dev_warp32_fwht64_norm_f32(v0, v1, lane);
+    if (need_ps) {
+        v0 = scar_dev_sanitize((v0 * SCAR_FWHT64_PRESCALE_UP) * SCAR_FWHT64_PRESCALE_UP);
+        v1 = scar_dev_sanitize((v1 * SCAR_FWHT64_PRESCALE_UP) * SCAR_FWHT64_PRESCALE_UP);
+    }
+}
+
+SCAR_DEV void scar_dev_warp32_fwht64_norm_f64(double& v0, double& v1, int lane) {
+    double a = v0, b = v1;
+    v0 = a + b;
+    v1 = a - b;
+    #pragma unroll
+    for (int mask = 1; mask <= 16; mask <<= 1) {
+        double o0 = __shfl_xor_sync(SCAR_FULL_WARP_MASK, v0, mask);
+        double o1 = __shfl_xor_sync(SCAR_FULL_WARP_MASK, v1, mask);
+        v0 = ((lane & mask) == 0) ? (v0 + o0) : (o0 - v0);
+        v1 = ((lane & mask) == 0) ? (v1 + o1) : (o1 - v1);
+    }
+    v0 *= (double)SCAR_FWHT64_NORM_SCALE;
+    v1 *= (double)SCAR_FWHT64_NORM_SCALE;
+}
+
+SCAR_DEV void scar_dev_warp32_rmix64_f64(double& v0, double& v1, int lane) {
+    scar_dev_warp32_fwht64_norm_f64(v0, v1, lane);
+    double cp = (((uint32_t)SCAR_MOS_RMIX_PAIR_SIGN_MASK_U32 >> (uint32_t)lane) & 1u) ? -1.0 : 1.0;
+    double t0 = v0;
+    v0 = -cp * v1;
+    v1 =  cp * t0;
+    scar_dev_warp32_fwht64_norm_f64(v0, v1, lane);
+}
+
 SCAR_DEV double scar_warp_reduce_sum_f64(double val) {
     #pragma unroll
     for (int mask = 16; mask >= 1; mask >>= 1) {
@@ -779,31 +847,43 @@ SCAR_DEV int scar_dev_quant_clamped_rn(float val, int lo, int hi) {
     return q;
 }
 
-/* Single-source joint 4-bit E8 + Vernier Min-MSE search (exact FP64 remainder + 0-ULP prev_code hysteresis!) */
+/* Single-source joint 4-bit E8 + Vernier Min-MSE search (exact FP64 remainder + 0-ULP prev_code hysteresis!)
+ * Wave 6A (V1.2): when sym_h8 != 0 (default in Titan training), skips asymmetric code 241 (+1.5 h_0) for any
+ * new transition while preserving legacy cur_code == 241 only on exact zero-residual non-destructive flush! */
 SCAR_DEV uint8_t scar_dev_uvv_joint_e8_vernier4_min_mse(
     const float w8[8],
     uint8_t cur_code,
-    const float lut_e8_256x8[256][8]
+    const float lut_e8_256x8[256][8],
+    int sym_h8 = 1
 ) {
     const double inv_d4 = 1.0 / (double)SCAR_VORONOI_DELTA_4BIT;
     uint8_t best_code = cur_code;
     double best_d2 = 0.0;
+    double w_s[8];
+    int any_nonfinite = 0;
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
-        double rem_k = (double)w8[k] - (double)lut_e8_256x8[cur_code][k];
+        if (!scar_isfinite_f32(w8[k])) any_nonfinite = 1;
+        w_s[k] = (double)scar_dev_sanitize(w8[k]);
+        double rem_k = w_s[k] - (double)lut_e8_256x8[cur_code][k];
         int qk = scar_dev_quant_clamped_rn(
             scar_dev_clamp_f64_to_f32(rem_k * inv_d4), SCAR_UVV_Q4_LO, SCAR_UVV_Q4_HI
         );
         double err_k = rem_k - (double)qk * (double)SCAR_VORONOI_DELTA_4BIT;
         best_d2 += err_k * err_k;
     }
-    if (best_d2 > 1e-12) {
+    if (best_d2 > 1e-12 || (any_nonfinite && sym_h8 != 0 && cur_code == 241u)) {
+        if (sym_h8 != 0 && cur_code == 241u) {
+            best_d2 = 1e300;
+            best_code = 0u;
+        }
         #pragma unroll 1
         for (int cand = 0; cand < 256; ++cand) {
+            if (sym_h8 != 0 && cand == 241) continue;
             double d2 = 0.0;
             #pragma unroll
             for (int k = 0; k < 8; ++k) {
-                double rem_k = (double)w8[k] - (double)lut_e8_256x8[cand][k];
+                double rem_k = w_s[k] - (double)lut_e8_256x8[cand][k];
                 int qk = scar_dev_quant_clamped_rn(
                     scar_dev_clamp_f64_to_f32(rem_k * inv_d4), SCAR_UVV_Q4_LO, SCAR_UVV_Q4_HI
                 );
@@ -4876,7 +4956,8 @@ int cuda_mos_grouped_2bit_fwd(
     const float* d_mos_c1_a = nullptr,
     const float* d_mos_c1_b = nullptr,
     float c1_tau = SCAR_C1_TAU_MOS_SCAR,
-    const uint32_t* d_N_active = nullptr
+    const uint32_t* d_N_active = nullptr,
+    int dual_cone = 0
 );
 
 int cuda_mos_grouped_2bit_bwd(
@@ -4921,7 +5002,8 @@ int cuda_mos_grouped_2bit_bwd(
     float* d_gtan_a_out = nullptr,
     float* d_gtan_b_out = nullptr,
     uint64_t step_seed = 0ULL,
-    float* d_mos_gq_ws = nullptr
+    float* d_mos_gq_ws = nullptr,
+    int dual_cone = 0
 );
 
 int cuda_harmonic_block_cayley_mixer_step(

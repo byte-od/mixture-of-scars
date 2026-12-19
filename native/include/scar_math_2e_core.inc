@@ -72,6 +72,15 @@
 #define SCAR_E8_MS_SHELL1_F32                 0.8125f
 #define SCAR_E8_MS_SHELL2_F32                 1.125f
 #define SCAR_E8_MS_SHELL3_F32                 1.625f
+/* Wave 6A (V1.2): Kurtosis-gated Lloyd-Max dyadic shells (exact binary16/32; activated ONLY when
+ * post-FWHT block kurtosis k4 <= 3.2 and low-energy fraction p_low < 0.02 — zero regression on tails). */
+#define SCAR_E8_MS_LM_SHELL0_F32              0.5625f
+#define SCAR_E8_MS_LM_SHELL1_F32              0.8125f
+#define SCAR_E8_MS_LM_SHELL2_F32              1.0625f
+#define SCAR_E8_MS_LM_SHELL3_F32              1.4375f
+#define SCAR_E8_MS_GATE_KURT_MAX_F32          3.2f
+#define SCAR_E8_MS_GATE_PLOW_MAX_F32          0.02f
+#define SCAR_E8_MS_GATE_LOW_RMS_FRAC_F32      0.30f
 #endif
 /* Single-source SCARNDv1 & SZR6 v2 constants shared by C11, C++20, CUDA & Metal MSL */
 #ifndef SCAR_ND_MAX_DIMS
@@ -283,6 +292,7 @@
 #define SCAR_FWHT64_CLAMP_PRE8_F32            4.25352958651173079329e37f
 #define SCAR_CAYLEY_R_TILE_MAX                16
 #define SCAR_CAYLEY_FLOW_DT                   0.35f
+#define SCAR_CAYLEY_STRANG_MAX_DT_F32         0.50f
 #define SCAR_CAYLEY_CYCLE_TAU_STRIDE          0.25f
 #define SCAR_CAYLEY_SCHUR_PIV_F32             1e-7f
 #define SCAR_CAYLEY_SCHUR_MAX_SCALE_F32       1.0e2f
@@ -294,11 +304,24 @@
 #define SCAR_MOS_GAMMA_READ_MAX               64.0f
 #define SCAR_MOS_KAPPA_CLAMP_LO               (-1.0f)
 #define SCAR_MOS_KAPPA_DORMANT_CEIL           1.05f
+#define SCAR_MOS_EXEC_FLAG_ENABLED            0x01u
+#define SCAR_MOS_EXEC_FLAG_DUAL_CONE          0x02u
+#define SCAR_MOS_DUAL_CONE_EPS_F32            0.0000152587890625f /* exact 2^-16 */
+/* Semi-bent + odd-weight cubic Boolean mask on F2^5: f(p) = b0*b1 ^ b2*b3 ^ b4*(b0^b2) ^ (p==0).
+ * Breaks H_32 <-> I_32 commutation in R_mix = H_64 * J_signed * H_64 so all 32/32 pairs mix densely
+ * (max_entry=0.3125, L1=4.75) while preserving exact R^T = -R, R^2 = -I, R^T R = I! */
+#define SCAR_MOS_RMIX_PAIR_SIGN_MASK_U32      0x22D27889u
 
 #define SCAR_P3D_NUM_ANCHORS                  16u
 #define SCAR_P3D_HARMONIC_BANDS               15u
 #define SCAR_CAP_RES_DENOM_MIN_F32            1e-6f
 #define SCAR_P3D_CAP_TEMP                     6.0f
+#define SCAR_P3D_OT_TEMP_F32                  4.0f /* 1 / eps_OT with eps_OT = 0.25 (V2.3 smooth Tsallis-1.5 OT) */
+#define SCAR_P3D_POLAR_R_MIN_F32              0.50f
+#define SCAR_P3D_POLAR_R_MAX_F32              1.25f
+#define SCAR_P3D_ANTIPODAL_COS_HI_F32         (-0.90f)
+#define SCAR_P3D_ANTIPODAL_WIDTH_F32          0.10f
+#define SCAR_P3D_ANTIPODAL_TWIST_F32          0.08f
 #define SCAR_P3D_GOLDEN_RATIO_INV             0.61803398875f
 #define SCAR_P3D_TWO_PI_F32                   6.283185307179586f
 #define SCAR_P3D_HALF_PI_F32                  1.57079632679f
@@ -916,6 +939,411 @@ SCAR_M2E_FN float scar_core_mos_effective_gate(float cos_sim, float raw_kappa, f
     return gam * scar_core_c1_cap_resonance(cos_sim, kap);
 }
 
+/* Wave 6A (V2.2): Single-source 2nd-Order Palindromic Strang Cayley-Woodbury schedule (2K-1 substeps
+ * for num_tiles > 1 && |dt| <= SCAR_CAYLEY_STRANG_MAX_DT_F32, falling back symmetrically to Lie-Trotter
+ * for num_tiles == 1 or |dt| > 0.50f so forward(+dt) & reverse(-dt) are always 0.0-ULP algebraic inverses). */
+SCAR_M2E_FN int scar_core_cayley_strang_use_palindrome(int num_tiles, float dt_full) {
+    return (num_tiles > 1 && num_tiles <= 1073741823 &&
+            scar_core_isfinite_f32(dt_full) &&
+            scar_core_abs_f32(dt_full) <= SCAR_CAYLEY_STRANG_MAX_DT_F32) ? 1 : 0;
+}
+
+SCAR_M2E_FN int scar_core_cayley_strang_num_substeps(int num_tiles, float dt_full) {
+    if (num_tiles <= 0) return 0;
+    return scar_core_cayley_strang_use_palindrome(num_tiles, dt_full) ? (2 * num_tiles - 1) : num_tiles;
+}
+
+SCAR_M2E_FN void scar_core_cayley_strang_substep(
+    int num_tiles,
+    int substep,
+    int reverse_order,
+    float dt_full,
+    SCAR_M2E_THR_PTR(int) out_tile_idx,
+    SCAR_M2E_THR_PTR(float) out_dt_sub
+) {
+    if (num_tiles <= 0) {
+        *out_tile_idx = 0;
+        *out_dt_sub   = 0.0f;
+        return;
+    }
+    if (scar_core_cayley_strang_use_palindrome(num_tiles, dt_full)) {
+        int n_sub = 2 * num_tiles - 1;
+        int s = reverse_order ? (n_sub - 1 - substep) : substep;
+        if (s < 0) s = 0;
+        if (s >= n_sub) s = n_sub - 1;
+        if (s < num_tiles - 1) {
+            *out_tile_idx = s;
+            *out_dt_sub   = 0.5f * dt_full;
+        } else if (s == num_tiles - 1) {
+            *out_tile_idx = num_tiles - 1;
+            *out_dt_sub   = dt_full;
+        } else {
+            *out_tile_idx = (n_sub - 1) - s;
+            *out_dt_sub   = 0.5f * dt_full;
+        }
+        return;
+    }
+    int t_idx = reverse_order ? (num_tiles - 1 - substep) : substep;
+    if (t_idx < 0) t_idx = 0;
+    if (t_idx >= num_tiles) t_idx = num_tiles - 1;
+    *out_tile_idx = t_idx;
+    *out_dt_sub   = dt_full;
+}
+
+/* Wave 6A (V2.4): Single-source strictly Block-64-local skew-orthogonal mixing operator
+ *   R_mix(x) = H_64 * J_64 * H_64 * x,  where J_64(a, b) = (-b, +a) on adjacent pairs.
+ * Properties: R_mix^T * R_mix = I_64, R_mix^T = -R_mix (so <R_mix x, x> == 0 for ALL x and backward
+ * transpose is simply -R_mix!), 100% invariant under 7-axis isometric width expansion, 0 extra Metal SRAM. */
+SCAR_M2E_FN void scar_core_fwht64_inplace_norm_f32(SCAR_M2E_THR_PTR(float) v) {
+    for (int len = 1; len < 64; len <<= 1) {
+        int step = len << 1;
+        for (int i = 0; i < 64; i += step) {
+            for (int j = 0; j < len; ++j) {
+                float a = v[i + j];
+                float b = v[i + j + len];
+                v[i + j]       = a + b;
+                v[i + j + len] = a - b;
+            }
+        }
+    }
+    for (int i = 0; i < 64; ++i) {
+        v[i] = scar_core_sanitize_f32(v[i] * SCAR_FWHT64_NORM_SCALE);
+    }
+}
+
+SCAR_M2E_FN void scar_core_mos_rmix_block64_f32(SCAR_M2E_THR_PTR(float) v) {
+    float amax = 0.0f;
+    for (int i = 0; i < 64; ++i) {
+        float x = scar_core_sanitize_f32(v[i]);
+        v[i] = x;
+        float ax = scar_core_abs_f32(x);
+        if (ax > amax) amax = ax;
+    }
+    if (amax == 0.0f) return;
+    int need_ps = (amax >= SCAR_FWHT64_PRESCALE_THRESH_F32) ? 1 : 0;
+    if (need_ps) {
+        for (int i = 0; i < 64; ++i) v[i] *= SCAR_FWHT64_PRESCALE_DOWN;
+    }
+    scar_core_fwht64_inplace_norm_f32(v);
+    for (int i = 0; i < 64; i += 2) {
+        SCAR_M2E_U32 p = (SCAR_M2E_U32)(i >> 1);
+        float cp = (((SCAR_M2E_U32)SCAR_MOS_RMIX_PAIR_SIGN_MASK_U32 >> p) & (SCAR_M2E_U32)1u) ? -1.0f : 1.0f;
+        float a = v[i];
+        float b = v[i + 1];
+        v[i]     = -cp * b;
+        v[i + 1] =  cp * a;
+    }
+    scar_core_fwht64_inplace_norm_f32(v);
+    if (need_ps) {
+        for (int i = 0; i < 64; ++i) v[i] = scar_core_sanitize_f32((v[i] * SCAR_FWHT64_PRESCALE_UP) * SCAR_FWHT64_PRESCALE_UP);
+    }
+}
+
+/* Wave 6A (V2.4): Single-source cancellation-free C^1 Dual-Cone Antithetic MoS Gate (forward-only + full derivs).
+ * Uses rationalized g_raw = (g_+^2 + g_-^2) / (sqrt(g_+^2 + g_-^2 + eps^2) + eps) with exact 0.0f out-of-cone. */
+SCAR_M2E_FN float scar_core_mos_dual_cone_gate(float c0, float c1, float raw_kappa, float raw_gamma) {
+    if (!scar_core_isfinite_f32(raw_kappa) || !scar_core_isfinite_f32(raw_gamma)) return 0.0f;
+    float kap = raw_kappa;
+    if (kap < SCAR_MOS_KAPPA_CLAMP_LO) kap = SCAR_MOS_KAPPA_CLAMP_LO;
+    if (kap > SCAR_MOS_KAPPA_DORMANT_CEIL) kap = SCAR_MOS_KAPPA_DORMANT_CEIL;
+    float gam = raw_gamma;
+    if (gam < 0.0f) gam = 0.0f;
+    if (gam > SCAR_MOS_GAMMA_READ_MAX) gam = SCAR_MOS_GAMMA_READ_MAX;
+    if (!(gam > 0.0f)) return 0.0f;
+    float gp = scar_core_c1_cap_resonance( c0, kap) + scar_core_c1_cap_resonance( c1, kap);
+    float gm = scar_core_c1_cap_resonance(-c0, kap) + scar_core_c1_cap_resonance(-c1, kap);
+    if (!(gp > 0.0f) && !(gm > 0.0f)) return 0.0f;
+    float s2 = gp * gp + gm * gm;
+    float eps = SCAR_MOS_DUAL_CONE_EPS_F32;
+    float r = SCAR_M2E_SQRTF(s2 + eps * eps);
+    float g_raw = s2 / (r + eps);
+    if (g_raw > 1.0f) g_raw = 1.0f;
+    return gam * g_raw;
+}
+
+SCAR_M2E_FN float scar_core_mos_dual_cone_gate_and_deriv(
+    float c0,
+    float c1,
+    float raw_kappa,
+    float raw_gamma,
+    SCAR_M2E_THR_PTR(float) out_dg_dc0,
+    SCAR_M2E_THR_PTR(float) out_dg_dc1,
+    SCAR_M2E_THR_PTR(float) out_dg_dkap,
+    SCAR_M2E_THR_PTR(float) out_dg_dgam
+) {
+    *out_dg_dc0  = 0.0f;
+    *out_dg_dc1  = 0.0f;
+    *out_dg_dkap = 0.0f;
+    *out_dg_dgam = 0.0f;
+    if (!scar_core_isfinite_f32(raw_kappa) || !scar_core_isfinite_f32(raw_gamma)) return 0.0f;
+    float kap = raw_kappa;
+    if (kap < SCAR_MOS_KAPPA_CLAMP_LO) kap = SCAR_MOS_KAPPA_CLAMP_LO;
+    if (kap > SCAR_MOS_KAPPA_DORMANT_CEIL) kap = SCAR_MOS_KAPPA_DORMANT_CEIL;
+    float gam = raw_gamma;
+    if (gam < 0.0f) gam = 0.0f;
+    if (gam > SCAR_MOS_GAMMA_READ_MAX) gam = SCAR_MOS_GAMMA_READ_MAX;
+    if (!(gam > 0.0f)) return 0.0f;
+
+    float cp0 = scar_core_c1_cap_resonance( c0, kap);
+    float cp1 = scar_core_c1_cap_resonance( c1, kap);
+    float cm0 = scar_core_c1_cap_resonance(-c0, kap);
+    float cm1 = scar_core_c1_cap_resonance(-c1, kap);
+    float gp = cp0 + cp1;
+    float gm = cm0 + cm1;
+    if (!(gp > 0.0f) && !(gm > 0.0f)) return 0.0f;
+
+    float s2  = gp * gp + gm * gm;
+    float eps = SCAR_MOS_DUAL_CONE_EPS_F32;
+    float r   = SCAR_M2E_SQRTF(s2 + eps * eps);
+    float g_raw = s2 / (r + eps);
+    int gam_in_range = (raw_gamma <= SCAR_MOS_GAMMA_READ_MAX) ? 1 : 0;
+    int kap_in_range = (raw_kappa >= SCAR_MOS_KAPPA_CLAMP_LO && raw_kappa <= SCAR_MOS_KAPPA_DORMANT_CEIL) ? 1 : 0;
+    if (g_raw >= 1.0f) {
+        *out_dg_dgam = gam_in_range ? 1.0f : 0.0f;
+        return gam;
+    }
+
+    *out_dg_dgam = gam_in_range ? g_raw : 0.0f;
+    float w_gp = (gp / r) * gam;
+    float w_gm = (gm / r) * gam;
+
+    float dcp0 = scar_core_c1_cap_resonance_deriv( c0, kap);
+    float dcp1 = scar_core_c1_cap_resonance_deriv( c1, kap);
+    float dcm0 = scar_core_c1_cap_resonance_deriv(-c0, kap);
+    float dcm1 = scar_core_c1_cap_resonance_deriv(-c1, kap);
+
+    *out_dg_dc0 = w_gp * dcp0 - w_gm * dcm0;
+    *out_dg_dc1 = w_gp * dcp1 - w_gm * dcm1;
+
+    if (kap_in_range) {
+        float denom_k = 1.0f - kap;
+        if (denom_k < SCAR_CAP_RES_DENOM_MIN_F32) denom_k = SCAR_CAP_RES_DENOM_MIN_F32;
+        float inv_dk = 1.0f / denom_k;
+        /* Gate each product on non-zero derivative so c0/c1 = NaN or +-Inf never forms 0 * Inf = NaN! */
+        float dkap_p = ((dcp0 != 0.0f) ? (-dcp0 * (1.0f - c0) * inv_dk) : 0.0f)
+                     + ((dcp1 != 0.0f) ? (-dcp1 * (1.0f - c1) * inv_dk) : 0.0f);
+        float dkap_m = ((dcm0 != 0.0f) ? (-dcm0 * (1.0f + c0) * inv_dk) : 0.0f)
+                     + ((dcm1 != 0.0f) ? (-dcm1 * (1.0f + c1) * inv_dk) : 0.0f);
+        *out_dg_dkap = w_gp * dkap_p + w_gm * dkap_m;
+    }
+    return gam * g_raw;
+}
+
+/* Wave 6A (V2.3): Single-source thread-local Tsallis-1.5 (Entmax-1.5) exact solver for small V <= 16
+ * (Zero SMEM, zero FP64, zero barriers — shared identically across C99, CUDA & Apple Metal MSL!). */
+SCAR_M2E_FN void scar_core_tsallis15_probs_small_f32(
+    SCAR_M2E_THR_PTR(const float) scores,
+    SCAR_M2E_THR_PTR(float) probs,
+    int V
+) {
+    if (V <= 0) return;
+    if (V > 16) V = 16;
+    float z[16];
+    float zmax = -SCAR_M2E_FLT_MAX;
+    for (int i = 0; i < V; ++i) {
+        float s = scar_core_sanitize_f32(scores[i]);
+        z[i] = s;
+        if (s > zmax) zmax = s;
+    }
+    float dz[16];
+    for (int i = 0; i < V; ++i) {
+        float d = z[i] - zmax;
+        if (!scar_core_isfinite_f32(d)) d = -SCAR_M2E_FLT_MAX;
+        dz[i] = d;
+    }
+    float lo = -2.0f;
+    float hi = scar_core_tsallis15_hi_f32((SCAR_M2E_U32)V);
+    for (int it = 0; it < 30; ++it) {
+        float mid = 0.5f * (lo + hi);
+        float sum_p = 0.0f;
+        for (int i = 0; i < V; ++i) {
+            float diff = dz[i] - mid;
+            if (diff > 0.0f) {
+                float u = 0.5f * diff;
+                sum_p += u * u;
+            }
+        }
+        if (sum_p > 1.0f) lo = mid;
+        else              hi = mid;
+    }
+    float tau = 0.5f * (lo + hi);
+    float sum_p = 0.0f;
+    for (int i = 0; i < V; ++i) {
+        float diff = dz[i] - tau;
+        float p = (diff > 0.0f) ? (0.25f * diff * diff) : 0.0f;
+        probs[i] = p;
+        sum_p += p;
+    }
+    if (sum_p > 0.0f && scar_core_isfinite_f32(sum_p)) {
+        float inv_s = 1.0f / sum_p;
+        for (int i = 0; i < V; ++i) probs[i] *= inv_s;
+    } else {
+        float inv_v = 1.0f / (float)V;
+        for (int i = 0; i < V; ++i) probs[i] = inv_v;
+    }
+}
+
+/* Wave 6A (V2.3): Single-source PointScarFlow 3D Polar R_+ x S^2 + Smooth Tsallis-1.5 OT (zero hard argmax)
+ * + C^1 Antipodal Escape Step shared identically across C99, CUDA & Apple Metal MSL! */
+SCAR_M2E_FN void scar_core_p3d_polar_ot_e8_step_f32(
+    SCAR_M2E_THR_PTR(float) pt,
+#ifdef __METAL_VERSION__
+    device const float* vf64,
+    device const float* p_dirs3,
+    device const float* w_cap,
+    device const float* target_centroid,
+#else
+    const float* vf64,
+    const float* p_dirs3,
+    const float* w_cap,
+    const float* target_centroid,
+#endif
+    float dt
+) {
+    float ptx = scar_core_sanitize_f32(pt[0]);
+    float pty = scar_core_sanitize_f32(pt[1]);
+    float ptz = scar_core_sanitize_f32(pt[2]);
+    float dt_s = scar_core_sanitize_f32(dt);
+
+    /* 1. Polar decomposition pt = r_in * u_hat (with 2^E-safe norm) */
+    float p_amax = scar_core_abs_f32(ptx);
+    if (scar_core_abs_f32(pty) > p_amax) p_amax = scar_core_abs_f32(pty);
+    if (scar_core_abs_f32(ptz) > p_amax) p_amax = scar_core_abs_f32(ptz);
+    float r_in = 0.0f;
+    float ux = 0.0f, uy = 1.0f, uz = 0.0f;
+    if (p_amax > 1e-12f) {
+        float s1, s2, inv1, inv2;
+        int e_exp, iz;
+        scar_core_pow2_scales_from_amax_2e(p_amax, &s1, &s2, &inv1, &inv2, &e_exp, &iz);
+        float sx = (ptx * s1) * s2;
+        float sy = (pty * s1) * s2;
+        float sz = (ptz * s1) * s2;
+        float sn = SCAR_M2E_SQRTF(sx * sx + sy * sy + sz * sz);
+        if (sn > 1e-12f) {
+            float inv_sn = 1.0f / sn;
+            ux = sx * inv_sn;
+            uy = sy * inv_sn;
+            uz = sz * inv_sn;
+            r_in = scar_core_sanitize_f32((sn * inv1) * inv2);
+        }
+    }
+
+    /* 2. Smooth Tsallis-1.5 OT anchor blend over all 16 structural poles (zero hard argmax!) */
+    float scores[16];
+    float p_ot[16];
+    for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
+        float d0 = scar_core_sanitize_f32(p_dirs3[m * 3 + 0]);
+        float d1 = scar_core_sanitize_f32(p_dirs3[m * 3 + 1]);
+        float d2 = scar_core_sanitize_f32(p_dirs3[m * 3 + 2]);
+        float dot_pd = scar_core_sanitize_f32(ptx * d0 + pty * d1 + ptz * d2);
+        scores[m] = SCAR_P3D_OT_TEMP_F32 * (dot_pd + SCAR_P3D_ANCHOR_CAP_W * scar_core_sanitize_f32(w_cap[m]));
+    }
+    scar_core_tsallis15_probs_small_f32(scores, p_ot, (int)SCAR_P3D_NUM_ANCHORS);
+
+    float ax = 0.0f, ay = 0.0f, az = 0.0f;
+    for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
+        float pm = p_ot[m];
+        if (pm > 0.0f) {
+            ax += pm * scar_core_sanitize_f32(p_dirs3[m * 3 + 0]);
+            ay += pm * scar_core_sanitize_f32(p_dirs3[m * 3 + 1]);
+            az += pm * scar_core_sanitize_f32(p_dirs3[m * 3 + 2]);
+        }
+    }
+    float tx = SCAR_P3D_OT_ANCHOR_W * ax + SCAR_P3D_OT_CENTROID_W * scar_core_sanitize_f32(target_centroid[0]);
+    float ty = SCAR_P3D_OT_ANCHOR_W * ay + SCAR_P3D_OT_CENTROID_W * scar_core_sanitize_f32(target_centroid[1]);
+    float tz = SCAR_P3D_OT_ANCHOR_W * az + SCAR_P3D_OT_CENTROID_W * scar_core_sanitize_f32(target_centroid[2]);
+
+    float vx_ot = tx - ptx;
+    float vy_ot = ty - pty;
+    float vz_ot = tz - ptz;
+
+    const float inv_chunks = 1.0f / (float)SCAR_P3D_E8_OUT_CHUNKS;
+    float vx_e8 = 0.0f, vy_e8 = 0.0f, vz_e8 = 0.0f;
+    for (SCAR_M2E_U32 j = (SCAR_M2E_U32)0u; j < (SCAR_M2E_U32)SCAR_P3D_E8_OUT_CHUNKS; ++j) {
+        vx_e8 += inv_chunks * scar_core_sanitize_f32(vf64[j * (SCAR_M2E_U32)3u + (SCAR_M2E_U32)0u]);
+        vy_e8 += inv_chunks * scar_core_sanitize_f32(vf64[j * (SCAR_M2E_U32)3u + (SCAR_M2E_U32)1u]);
+        vz_e8 += inv_chunks * scar_core_sanitize_f32(vf64[j * (SCAR_M2E_U32)3u + (SCAR_M2E_U32)2u]);
+    }
+    float vx = scar_core_sanitize_f32(SCAR_P3D_VEL_OT_W * vx_ot + SCAR_P3D_VEL_E8_W * scar_core_sanitize_f32(vx_e8));
+    float vy = scar_core_sanitize_f32(SCAR_P3D_VEL_OT_W * vy_ot + SCAR_P3D_VEL_E8_W * scar_core_sanitize_f32(vy_e8));
+    float vz = scar_core_sanitize_f32(SCAR_P3D_VEL_OT_W * vz_ot + SCAR_P3D_VEL_E8_W * scar_core_sanitize_f32(vz_e8));
+
+    /* 3. Polar velocity split (radial v_rad + strictly tangent v_tan) & C^1 antipodal escape */
+    float v_rad = scar_core_sanitize_f32(vx * ux + vy * uy + vz * uz);
+    float vtx   = scar_core_sanitize_f32(vx - v_rad * ux);
+    float vty   = scar_core_sanitize_f32(vy - v_rad * uy);
+    float vtz   = scar_core_sanitize_f32(vz - v_rad * uz);
+
+    /* 2^E-prescaled target normalization (immune to target_centroid ~ 1e20f squaring overflow in FP32!) */
+    float t_amax = scar_core_abs_f32(tx);
+    if (scar_core_abs_f32(ty) > t_amax) t_amax = scar_core_abs_f32(ty);
+    if (scar_core_abs_f32(tz) > t_amax) t_amax = scar_core_abs_f32(tz);
+    if (t_amax > 1e-6f && scar_core_isfinite_f32(t_amax)) {
+        float ts1, ts2, tinv1, tinv2;
+        int te_exp, tiz;
+        scar_core_pow2_scales_from_amax_2e(t_amax, &ts1, &ts2, &tinv1, &tinv2, &te_exp, &tiz);
+        float stx = (tx * ts1) * ts2;
+        float sty = (ty * ts1) * ts2;
+        float stz = (tz * ts1) * ts2;
+        float stn = SCAR_M2E_SQRTF(stx * stx + sty * sty + stz * stz);
+        if (stn > 1e-12f && scar_core_isfinite_f32(stn)) {
+            float inv_tn = 1.0f / stn;
+            float thx = stx * inv_tn, thy = sty * inv_tn, thz = stz * inv_tn;
+            float cos_ut = ux * thx + uy * thy + uz * thz;
+            float u_anti = scar_core_clamp_unit_f32((SCAR_P3D_ANTIPODAL_COS_HI_F32 - cos_ut) / SCAR_P3D_ANTIPODAL_WIDTH_F32);
+            if (u_anti > 0.0f) {
+                float s_anti = u_anti * u_anti;
+                /* Fixed reference axis selected from target t_hat (never flips w.r.t. u inside antipodal cone!) */
+                float ref_x = (scar_core_abs_f32(thx) < 0.9f) ? 1.0f : 0.0f;
+                float ref_y = (scar_core_abs_f32(thx) < 0.9f) ? 0.0f : 1.0f;
+                float ref_z = 0.0f;
+                float ru = ref_x * ux + ref_y * uy + ref_z * uz;
+                float ex = ref_x - ru * ux;
+                float ey = ref_y - ru * uy;
+                float ez = ref_z - ru * uz;
+                float en = SCAR_M2E_SQRTF(ex * ex + ey * ey + ez * ez);
+                if (en > 1e-6f) {
+                    float tw = (SCAR_P3D_ANTIPODAL_TWIST_F32 * s_anti) / en;
+                    vtx += tw * ex;
+                    vty += tw * ey;
+                    vtz += tw * ez;
+                }
+            }
+        }
+    }
+
+    /* 4. Exact Polar R_+ x S^2 retraction: ||u_hat + dt * v_tan|| >= 1.0 (non-singular!) & r in [0.50, 1.25] */
+    float nux = scar_core_sanitize_f32(ux + dt_s * vtx);
+    float nuy = scar_core_sanitize_f32(uy + dt_s * vty);
+    float nuz = scar_core_sanitize_f32(uz + dt_s * vtz);
+    float u_amax = scar_core_abs_f32(nux);
+    if (scar_core_abs_f32(nuy) > u_amax) u_amax = scar_core_abs_f32(nuy);
+    if (scar_core_abs_f32(nuz) > u_amax) u_amax = scar_core_abs_f32(nuz);
+    if (u_amax > 1e-12f) {
+        float s1, s2, inv1, inv2;
+        int e_exp, iz;
+        scar_core_pow2_scales_from_amax_2e(u_amax, &s1, &s2, &inv1, &inv2, &e_exp, &iz);
+        float sx = (nux * s1) * s2;
+        float sy = (nuy * s1) * s2;
+        float sz = (nuz * s1) * s2;
+        float un = SCAR_M2E_SQRTF(sx * sx + sy * sy + sz * sz);
+        if (un > 1e-12f) {
+            float inv_un = 1.0f / un;
+            ux = sx * inv_un;
+            uy = sy * inv_un;
+            uz = sz * inv_un;
+        }
+    }
+
+    float r_new = scar_core_sanitize_f32(r_in + dt_s * v_rad);
+    if (r_new < SCAR_P3D_POLAR_R_MIN_F32) r_new = SCAR_P3D_POLAR_R_MIN_F32;
+    if (r_new > SCAR_P3D_POLAR_R_MAX_F32) r_new = SCAR_P3D_POLAR_R_MAX_F32;
+
+    pt[0] = scar_core_sanitize_f32(r_new * ux);
+    pt[1] = scar_core_sanitize_f32(r_new * uy);
+    pt[2] = scar_core_sanitize_f32(r_new * uz);
+}
+
 /* Single-source PointScarFlow 3D Fibonacci S^2 seed, target crystal dirs & clamped 64D harmonic embedding */
 SCAR_M2E_FN void scar_core_p3d_fibonacci_s2_point(
     SCAR_M2E_U32 idx,
@@ -1000,12 +1428,70 @@ SCAR_M2E_FN void scar_core_p3d_harmonic_embed64(
 }
 
 /* Single-source Gosset E8-MultiShell 0-ULP dyadic multiplier & 2-bit Block-64 pack/unpack helpers */
-SCAR_M2E_FN float scar_core_e8_ms_shell_mul_f32(SCAR_M2E_U32 shell_idx) {
+SCAR_M2E_FN float scar_core_e8_ms_shell_mul_ex_f32(SCAR_M2E_U32 shell_idx, int use_lm) {
     SCAR_M2E_U32 s = shell_idx & (SCAR_M2E_U32)3u;
+    if (use_lm != 0) {
+        if (s == (SCAR_M2E_U32)0u) return SCAR_E8_MS_LM_SHELL0_F32;
+        if (s == (SCAR_M2E_U32)1u) return SCAR_E8_MS_LM_SHELL1_F32;
+        if (s == (SCAR_M2E_U32)2u) return SCAR_E8_MS_LM_SHELL2_F32;
+        return SCAR_E8_MS_LM_SHELL3_F32;
+    }
     if (s == (SCAR_M2E_U32)0u) return SCAR_E8_MS_SHELL0_F32;
     if (s == (SCAR_M2E_U32)1u) return SCAR_E8_MS_SHELL1_F32;
     if (s == (SCAR_M2E_U32)2u) return SCAR_E8_MS_SHELL2_F32;
     return SCAR_E8_MS_SHELL3_F32;
+}
+
+SCAR_M2E_FN float scar_core_e8_ms_shell_mul_f32(SCAR_M2E_U32 shell_idx) {
+    return scar_core_e8_ms_shell_mul_ex_f32(shell_idx, 0);
+}
+
+/* Wave 6A (V1.2): 2^E-prescaled Block-64 kurtosis + low-energy octad gate for E8-MultiShell M_LM vs M_canon.
+ * Evaluated on post-FWHT-64 block z_rot[64]; immune to subnormals (1e-42) and +-FLT_MAX via 2^E prescaling.
+ * Returns 1 ONLY when raw kurtosis k4 <= 3.2 and low-energy octad fraction p_low < 0.02 (zero regression on tails). */
+SCAR_M2E_FN int scar_core_e8_ms_should_use_lm_block64(SCAR_M2E_THR_PTR(const float) blk64) {
+    float x[64];
+    float amax = 0.0f;
+    for (int i = 0; i < 64; ++i) {
+        float v = scar_core_sanitize_f32(blk64[i]);
+        x[i] = v;
+        float av = scar_core_abs_f32(v);
+        if (av > amax) amax = av;
+    }
+    if (amax == 0.0f) return 0;
+    float s1, s2, inv1, inv2;
+    int e_exp, is_z;
+    scar_core_pow2_scales_from_amax_2e(amax, &s1, &s2, &inv1, &inv2, &e_exp, &is_z);
+    if (is_z != 0) return 0;
+
+    float m2 = 0.0f;
+    float m4 = 0.0f;
+    float oct_n2[8];
+    for (int g = 0; g < 8; ++g) {
+        float on2 = 0.0f;
+        for (int k = 0; k < 8; ++k) {
+            float xs = (x[g * 8 + k] * s1) * s2;
+            float x2 = xs * xs;
+            on2 += x2;
+            m4  += x2 * x2;
+        }
+        oct_n2[g] = on2;
+        m2 += on2;
+    }
+    m2 *= (1.0f / 64.0f);
+    m4 *= (1.0f / 64.0f);
+    if (!(m2 > 0.0f) || !scar_core_isfinite_f32(m2) || !scar_core_isfinite_f32(m4)) return 0;
+    float k4 = m4 / (m2 * m2);
+    if (!scar_core_isfinite_f32(k4) || k4 > SCAR_E8_MS_GATE_KURT_MAX_F32) return 0;
+
+    /* Scale-invariant low-energy octad fraction p_low: octad RMS < 0.30 * block RMS */
+    float low_n2_thresh = (SCAR_E8_MS_GATE_LOW_RMS_FRAC_F32 * SCAR_E8_MS_GATE_LOW_RMS_FRAC_F32) * (8.0f * m2);
+    int n_low = 0;
+    for (int g = 0; g < 8; ++g) {
+        if (oct_n2[g] < low_n2_thresh) ++n_low;
+    }
+    float p_low = (float)n_low * 0.125f;
+    return (p_low < SCAR_E8_MS_GATE_PLOW_MAX_F32) ? 1 : 0;
 }
 
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_e8_ms_pack_blk64(SCAR_M2E_THR_PTR(const SCAR_M2E_U8) shells8) {
@@ -1128,8 +1614,13 @@ SCAR_M2E_FN int scar_core_conway_sloane_prepare_vec8(
 
 /* Single-source O(8) Conway-Sloane Gosset E8 encoder (1.000 bpp + 0x00 Vacuum + H_8 Shell)
  * shared across C99, C++20, NVIDIA CUDA (FP64 SCAR_M2E_CS_REAL), and Apple Metal MSL (FP32 + 2^E).
- * Immune to +-FLT_MAX, NaN, +/-Inf, and subnormals via exact power-of-two scaling above 1e6f. */
-SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8(SCAR_M2E_THR_PTR(const float) x_raw) {
+ * Immune to +-FLT_MAX, NaN, +/-Inf, and subnormals via exact power-of-two scaling above 1e6f.
+ * Wave 6A (V1.2): when sym_h8 != 0, skips asymmetric code 241 (+1.5 h_0) so the active codebook
+ * {0, 1..240, 242..255} is 100% Z_2-antipodal with zero changes to scar_build_canonical_e8_lut256! */
+SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_ex(
+    SCAR_M2E_THR_PTR(const float) x_raw,
+    int sym_h8
+) {
     SCAR_M2E_CS_REAL x[8];
     SCAR_M2E_CS_REAL ax[8];
     SCAR_M2E_CS_REAL sum_abs = (SCAR_M2E_CS_REAL)0.0;
@@ -1153,7 +1644,7 @@ SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8(SCAR_M2E_THR_PTR(con
         best_code    = code240;
     }
 
-    /* 3. H_8 outer shell (241..255): +-1.5 Sylvester Hadamard rows, ||u||^2 = 18 -> half_norm2 = 9.0 */
+    /* 3. H_8 outer shell (241..255; or Z_2-symmetric H_8* = 242..255 when sym_h8 != 0) */
     if ((SCAR_M2E_CS_REAL)1.5 * sum_abs > c9 + best_score) {
         SCAR_M2E_CS_REAL a0 = x[0] + x[1], a1 = x[0] - x[1], a2 = x[2] + x[3], a3 = x[2] - x[3];
         SCAR_M2E_CS_REAL a4 = x[4] + x[5], a5 = x[4] - x[5], a6 = x[6] + x[7], a7 = x[6] - x[7];
@@ -1163,11 +1654,13 @@ SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8(SCAR_M2E_THR_PTR(con
             b0 + b4, b1 + b5, b2 + b6, b3 + b7,
             b0 - b4, b1 - b5, b2 - b6, b3 - b7
         };
-        SCAR_M2E_CS_REAL s_h0 = (SCAR_M2E_CS_REAL)1.5 * w[0] - c9;
-        if (s_h0 > best_score || (s_h0 == best_score && c9 < best_half_n2)) {
-            best_score   = s_h0;
-            best_half_n2 = c9;
-            best_code    = (SCAR_M2E_U8)241u;
+        if (sym_h8 == 0) {
+            SCAR_M2E_CS_REAL s_h0 = (SCAR_M2E_CS_REAL)1.5 * w[0] - c9;
+            if (s_h0 > best_score || (s_h0 == best_score && c9 < best_half_n2)) {
+                best_score   = s_h0;
+                best_half_n2 = c9;
+                best_code    = (SCAR_M2E_U8)241u;
+            }
         }
         for (int r = 1; r < 8; ++r) {
             SCAR_M2E_CS_REAL wr = w[r];
@@ -1182,11 +1675,16 @@ SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8(SCAR_M2E_THR_PTR(con
     return best_code;
 }
 
+SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8(SCAR_M2E_THR_PTR(const float) x_raw) {
+    return scar_core_conway_sloane_encode_vec8_ex(x_raw, 0);
+}
+
 /* Single-source fast FP32 O(8) Conway-Sloane Gosset E8 encoder with exact fallback to
- * scar_core_conway_sloane_encode_vec8 (FP64 on C99/CUDA) for extremes (> 1e5f / < 1e-12f)
- * or near-tie Voronoi boundaries (margin <= 1e-4 * (1 + amax)). Unlocks 64x ALU throughput
- * on 1:64 FP64 GPUs (L4/T4) while guaranteeing 0-mismatch bit-exactness against FP64! */
-SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_fast_f32(SCAR_M2E_THR_PTR(const float) x_raw) {
+ * scar_core_conway_sloane_encode_vec8_ex (forwarding sym_h8!) for extremes or near-ties. */
+SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_fast_f32_ex(
+    SCAR_M2E_THR_PTR(const float) x_raw,
+    int sym_h8
+) {
     float x[8];
     float ax[8];
     float amax = 0.0f;
@@ -1201,7 +1699,7 @@ SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_fast_f32(SCAR_M2E_TH
     }
     if (amax == 0.0f) return (SCAR_M2E_U8)0u;
     if (amax > 1.0e5f || amax < 1.0e-12f) {
-        return scar_core_conway_sloane_encode_vec8(x_raw);
+        return scar_core_conway_sloane_encode_vec8_ex(x_raw, sym_h8);
     }
 
     float eps_tie = 1.0e-4f * (1.0f + amax);
@@ -1244,7 +1742,7 @@ SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_fast_f32(SCAR_M2E_TH
     }
     float dot_sp = sum_abs - (pop ? (2.0f * min_abs) : 0.0f);
     if (scar_core_abs_f32(dot_sp - dot_d8) <= eps_tie) {
-        return scar_core_conway_sloane_encode_vec8(x_raw);
+        return scar_core_conway_sloane_encode_vec8_ex(x_raw, sym_h8);
     }
 
     float dot240 = dot_d8;
@@ -1257,7 +1755,7 @@ SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_fast_f32(SCAR_M2E_TH
 
     float s_240 = dot240 - 4.0f;
     if (scar_core_abs_f32(s_240) <= eps_tie) {
-        return scar_core_conway_sloane_encode_vec8(x_raw);
+        return scar_core_conway_sloane_encode_vec8_ex(x_raw, sym_h8);
     }
     float best_score = 0.0f;
     SCAR_M2E_U8 best_code = (SCAR_M2E_U8)0u;
@@ -1266,7 +1764,7 @@ SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_fast_f32(SCAR_M2E_TH
         best_code = code240;
     }
 
-    /* 3. H_8 outer shell (241..255): +-1.5 Sylvester Hadamard rows, ||u||^2 = 18 -> half_norm2 = 9.0 */
+    /* 3. H_8 outer shell (241..255; or Z_2-symmetric 242..255 when sym_h8 != 0) */
     if (1.5f * sum_abs > 9.0f + best_score - eps_tie) {
         float a0 = x[0] + x[1], a1 = x[0] - x[1], a2 = x[2] + x[3], a3 = x[2] - x[3];
         float a4 = x[4] + x[5], a5 = x[4] - x[5], a6 = x[6] + x[7], a7 = x[6] - x[7];
@@ -1276,19 +1774,21 @@ SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_fast_f32(SCAR_M2E_TH
             b0 + b4, b1 + b5, b2 + b6, b3 + b7,
             b0 - b4, b1 - b5, b2 - b6, b3 - b7
         };
-        float s_h0 = 1.5f * w[0] - 9.0f;
-        if (scar_core_abs_f32(s_h0 - best_score) <= eps_tie) {
-            return scar_core_conway_sloane_encode_vec8(x_raw);
-        }
-        if (s_h0 > best_score) {
-            best_score = s_h0;
-            best_code = (SCAR_M2E_U8)241u;
+        if (sym_h8 == 0) {
+            float s_h0 = 1.5f * w[0] - 9.0f;
+            if (scar_core_abs_f32(s_h0 - best_score) <= eps_tie) {
+                return scar_core_conway_sloane_encode_vec8_ex(x_raw, sym_h8);
+            }
+            if (s_h0 > best_score) {
+                best_score = s_h0;
+                best_code = (SCAR_M2E_U8)241u;
+            }
         }
         for (int r = 1; r < 8; ++r) {
             float wr = w[r];
             float s_hr = 1.5f * scar_core_abs_f32(wr) - 9.0f;
             if (scar_core_abs_f32(s_hr - best_score) <= eps_tie) {
-                return scar_core_conway_sloane_encode_vec8(x_raw);
+                return scar_core_conway_sloane_encode_vec8_ex(x_raw, sym_h8);
             }
             if (s_hr > best_score) {
                 best_score = s_hr;
@@ -1299,12 +1799,16 @@ SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_fast_f32(SCAR_M2E_TH
     return best_code;
 }
 
-/* Single-source O(8) Gosset E8-MultiShell 0-ULP encoder (Paper 0 Theorem 2(3)):
+SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_fast_f32(SCAR_M2E_THR_PTR(const float) x_raw) {
+    return scar_core_conway_sloane_encode_vec8_fast_f32_ex(x_raw, 0);
+}
+
+/* Single-source O(8) Gosset E8-MultiShell 0-ULP encoder (Paper 0 Theorem 2(3) + Wave 6A V1.2 use_lm).
  * Covers 240/240 (100%) minimal E8 root cones across 5 concentric shells (vacuum 0x00 + 4 dyadic
- * multipliers {0.50, 0.8125, 1.125, 1.625}), eliminating the 93.75% H_8 outer-shell dead-zone.
- * Returns root code in [0..240] and writes 2-bit radial shell index [0..3] to *out_shell2 (0 on vacuum). */
-SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_ms(
+ * multipliers: M_canon when use_lm==0, M_LM when use_lm!=0). */
+SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_ms_ex(
     SCAR_M2E_THR_PTR(const float) x_raw,
+    int use_lm,
     SCAR_M2E_THR_PTR(SCAR_M2E_U8) out_shell2
 ) {
     SCAR_M2E_CS_REAL x[8];
@@ -1326,7 +1830,7 @@ SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_ms(
     SCAR_M2E_U8      best_sh    = (SCAR_M2E_U8)0u;
 
     for (SCAR_M2E_U32 sh = (SCAR_M2E_U32)0u; sh < (SCAR_M2E_U32)SCAR_E8_MS_NUM_SHELLS; ++sh) {
-        SCAR_M2E_CS_REAL mu = (SCAR_M2E_CS_REAL)scar_core_e8_ms_shell_mul_f32(sh);
+        SCAR_M2E_CS_REAL mu = (SCAR_M2E_CS_REAL)scar_core_e8_ms_shell_mul_ex_f32(sh, use_lm);
         SCAR_M2E_CS_REAL sc = mu * dot240 - c4 * (mu * mu);
         if (sc > best_score) {
             best_score = sc;
@@ -1336,6 +1840,13 @@ SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_ms(
     }
     *out_shell2 = best_sh;
     return best_code;
+}
+
+SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_ms(
+    SCAR_M2E_THR_PTR(const float) x_raw,
+    SCAR_M2E_THR_PTR(SCAR_M2E_U8) out_shell2
+) {
+    return scar_core_conway_sloane_encode_vec8_ms_ex(x_raw, 0, out_shell2);
 }
 
 /* Single-source post-butterfly bscale split & Block-64 quantizer scale/tournament helpers (C99/CUDA/MSL) */

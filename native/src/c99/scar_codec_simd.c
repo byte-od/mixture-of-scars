@@ -2204,10 +2204,12 @@ void scar_cayley_woodbury_schur_strang_step_f32(
 
     const int r_tile_max = SCAR_CAYLEY_R_TILE_MAX;
     const int num_tiles = (int)(((uint64_t)(uint32_t)r_tot + (uint64_t)(r_tile_max - 1)) / (uint64_t)r_tile_max);
-    const double dt_tile = (double)dt;
+    const int num_substeps = scar_core_cayley_strang_num_substeps(num_tiles, dt);
 
-    for (int step = 0; step < num_tiles; ++step) {
-        int t_idx = reverse_strang ? (num_tiles - 1 - step) : step;
+    for (int step = 0; step < num_substeps; ++step) {
+        int t_idx = 0;
+        float dt_sub = 0.0f;
+        scar_core_cayley_strang_substep(num_tiles, step, reverse_strang, dt, &t_idx, &dt_sub);
         int r0 = t_idx * r_tile_max;
         int r_blk = r_tot - r0;
         if (r_blk > r_tile_max) r_blk = r_tile_max;
@@ -2217,7 +2219,7 @@ void scar_cayley_woodbury_schur_strang_step_f32(
             v_cols + (size_t)r0 * (size_t)D,
             D,
             r_blk,
-            dt_tile
+            (double)dt_sub
         );
     }
 }

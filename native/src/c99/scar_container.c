@@ -2820,6 +2820,7 @@ void scar_default_config(ScarEngineConfig* cfg, uint32_t d_model) {
     cfg->enable_proper_time_phase = 0u;
     cfg->enable_p1_contrastive = 1u;
     cfg->enable_point_3d = 1u;
+    cfg->enable_mos_dual_cone = 0u;
 }
 
 void scar_lean_default_config(ScarEngineConfig* cfg, uint32_t d_model) {
@@ -3647,6 +3648,7 @@ int scar_build_crystal_model_v9_to_alloc(
     hdr.version = 9u;
     hdr.flags = SCAR_SFIELD_FLAG_CRYSTAL_ONLY
               | ((E > 0u && rm > 0u) ? SCAR_SFIELD_FLAG_HAS_MOS : 0u)
+              | ((E > 0u && rm > 0u && cfg.enable_mos_dual_cone != 0u) ? SCAR_SFIELD_FLAG_MOS_DUAL_CONE : 0u)
               | (has_3d ? SCAR_SFIELD_FLAG_HAS_3D : 0u)
               | (cfg.lean_mode ? SCAR_SFIELD_FLAG_LEAN_CORE : 0u)
               | (cfg.enable_proper_time_phase ? SCAR_SFIELD_FLAG_PROPER_TIME_SO2 : 0u);
@@ -4013,6 +4015,8 @@ int scar_sfield_v9_verify_layout_bytes_ex(const uint8_t* base, size_t byte_len, 
         }
     }
     if (shdr.scar_rank == 0u ||
+        ((shdr.flags & SCAR_SFIELD_FLAG_MOS_DUAL_CONE) != 0u &&
+         ((shdr.flags & SCAR_SFIELD_FLAG_HAS_MOS) == 0u || shdr.num_mos_experts == 0u)) ||
         shdr.desc_offset < 64ULL || (shdr.desc_offset & 7ULL) != 0ULL || shdr.desc_offset > (uint64_t)byte_len ||
         (uint64_t)shdr.num_descriptors > ((uint64_t)byte_len - shdr.desc_offset) / sizeof(ScarTensorDescV9)) {
         return -8;
@@ -4204,8 +4208,13 @@ static int scar_expand_or_promote_v9_internal(
     }
     cfg_work.base_rank = rb;
 
-    const int flag_has_mos = ((shdr.flags & SCAR_SFIELD_FLAG_HAS_MOS) != 0u) ? 1 : 0;
-    const int any_src_mos  = scar_sfield_v9_has_any_mos_desc(s_descs, snd, M0);
+    const int flag_has_mos   = ((shdr.flags & SCAR_SFIELD_FLAG_HAS_MOS) != 0u) ? 1 : 0;
+    const int flag_dual_cone = ((shdr.flags & SCAR_SFIELD_FLAG_MOS_DUAL_CONE) != 0u) ? 1 : 0;
+    const int any_src_mos    = scar_sfield_v9_has_any_mos_desc(s_descs, snd, M0);
+    if (flag_dual_cone && (!flag_has_mos || !any_src_mos || E0 == 0u)) {
+        scar_mmap_close(&mv);
+        return -1;
+    }
 
     uint32_t rm = 0u;
     float saved_topk = src_is_lean ? 1.0f : 2.0f;
@@ -4970,10 +4979,12 @@ static int scar_expand_or_promote_v9_internal(
     dhdr.flags = (shdr.flags & ~((uint32_t)SCAR_SFIELD_FLAG_LEAN_CORE
                                | (uint32_t)SCAR_SFIELD_FLAG_HAS_3D
                                | (uint32_t)SCAR_SFIELD_FLAG_HAS_UVV
-                               | (uint32_t)SCAR_SFIELD_FLAG_HAS_MOS))
+                               | (uint32_t)SCAR_SFIELD_FLAG_HAS_MOS
+                               | (uint32_t)SCAR_SFIELD_FLAG_MOS_DUAL_CONE))
                | (uint32_t)SCAR_SFIELD_FLAG_CRYSTAL_ONLY
                | (out_is_lean ? (uint32_t)SCAR_SFIELD_FLAG_LEAN_CORE : 0u)
                | ((E1 > 0u && rm > 0u) ? (uint32_t)SCAR_SFIELD_FLAG_HAS_MOS : 0u)
+               | ((E1 > 0u && rm > 0u && (shdr.flags & SCAR_SFIELD_FLAG_MOS_DUAL_CONE) != 0u) ? (uint32_t)SCAR_SFIELD_FLAG_MOS_DUAL_CONE : 0u)
                | ((want_p3d && want_p3v) ? (uint32_t)SCAR_SFIELD_FLAG_HAS_3D : 0u);
     dhdr.d_form = (uint16_t)df1;
     dhdr.d_world = (uint16_t)cfg_work.d_world;
@@ -5067,6 +5078,7 @@ void scar_auto_grow_default_config(ScarAutoGrowConfig* cfg, uint32_t d_model_ini
     cfg->enable_proper_time  = 0u;
     cfg->enable_point_3d     = 0;
     cfg->keep_3d_off_in_titan = 0;
+    cfg->enable_mos_dual_cone = 0u;
 
     cfg->target_d_world      = d1;
     cfg->target_cycles       = (d1 >= 512u) ? 4u : 3u;

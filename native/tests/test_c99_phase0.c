@@ -8300,7 +8300,7 @@ static int test_gate19_dry_waves1to4_p0_regressions(void) {
         float u_out[4 * 8], v_out[4 * 8];
         int be[4]; float bg[4];
         int r_add = scar_mos_append_factors_f32(
-            poles, kg, u2, a2, b2, 3u, 1u, 2u, h_cond, 8u, h_cond, 8u, 8u, u_out, v_out, be, bg
+            poles, kg, u2, a2, b2, 3u, 1u, 2u, h_cond, 8u, h_cond, 8u, 8u, 0, u_out, v_out, be, bg
         );
         CHECK_TRUE(r_add == 1 && be[0] == 1 && be[1] == -1 && bg[0] > 0.0f &&
                    scar_test_all_finite_f32(u_out, 8u) && scar_test_all_finite_f32(v_out, 8u),
@@ -8367,7 +8367,7 @@ static int test_gate19_dry_waves1to4_p0_regressions(void) {
         float u_e[8], v_e[8];
         int be_e[SCAR_MOS_MAX_TOPK]; float bg_e[SCAR_MOS_MAX_TOPK];
         int r_ext = scar_mos_append_factors_f32(
-            mp_e, mkg_e, mu_e, mu_e, mu_e, 1u, 1u, 1u, mp_e, 8u, cond_ext, 8u, 8u, u_e, v_e, be_e, bg_e
+            mp_e, mkg_e, mu_e, mu_e, mu_e, 1u, 1u, 1u, mp_e, 8u, cond_ext, 8u, 8u, 0, u_e, v_e, be_e, bg_e
         );
         CHECK_TRUE(r_ext == 1 && scar_test_all_finite_f32(u_e, 8u) && scar_test_all_finite_f32(v_e, 8u),
                    "Gate 19f (ADV #6): mos_append_factors overflowed to Inf/NaN on FLT_MAX cond");
@@ -9632,6 +9632,443 @@ static int test_gate22_scientific_cli_bench_and_compress(void) {
     return 0;
 }
 
+static int test_gate23_wave6a_strang_symh8_polar3d_dualcone(void) {
+    /* 23a (6A-1 / V2.2): 2nd-Order Palindromic Strang (r_tot=24, 40) vs Lie-Trotter + exact -dt inverse */
+    {
+        const int D = 64;
+        const int ranks[2] = { 24, 40 };
+        for (int ri = 0; ri < 2; ++ri) {
+            int r_tot = ranks[ri];
+            float x0[64], y_f[64], x_rec[64];
+            float* u = (float*)malloc((size_t)r_tot * (size_t)D * sizeof(float));
+            float* v = (float*)malloc((size_t)r_tot * (size_t)D * sizeof(float));
+            CHECK_TRUE(u != NULL && v != NULL, "Gate 23a OOM");
+            scar_build_harmonic_unit_frame_f32(x0, 1, D, 6101ULL + (uint64_t)ri);
+            scar_build_harmonic_unit_frame_f32(u, r_tot, D, 6201ULL + (uint64_t)ri);
+            scar_build_harmonic_unit_frame_f32(v, r_tot, D, 6301ULL + (uint64_t)ri);
+            const float dts[2] = { 0.35f, 0.75f };
+            for (int di = 0; di < 2; ++di) {
+                float dt = dts[di];
+                scar_cayley_woodbury_schur_strang_step_f32(x0, u, v, D, r_tot, +dt, 0, y_f);
+                scar_cayley_woodbury_schur_strang_step_f32(y_f, u, v, D, r_tot, -dt, 1, x_rec);
+                double err2 = 0.0, ny = 0.0, nx = 0.0;
+                for (int d = 0; d < D; ++d) {
+                    double df = (double)x_rec[d] - (double)x0[d];
+                    err2 += df * df;
+                    ny += (double)y_f[d] * (double)y_f[d];
+                    nx += (double)x0[d]  * (double)x0[d];
+                }
+                CHECK_TRUE(sqrt(err2) < 1e-5 && fabs(ny - nx) < 1e-5,
+                           "Gate 23a: Palindromic Strang / Lie-Trotter reversibility or norm preservation failed");
+            }
+            /* Verify Palindromic Strang has smaller splitting error than 1st-order Lie-Trotter on small dt=0.10 */
+            if (r_tot == 24) {
+                float dt_s = 0.10f;
+                float y_pal[64], y_lt1[64], y_lt[64], y_ref[64];
+                scar_cayley_woodbury_schur_strang_step_f32(x0, u, v, D, 24, dt_s, 0, y_pal);
+                scar_cayley_woodbury_schur_strang_step_f32(x0, u, v, D, 16, dt_s, 0, y_lt1);
+                scar_cayley_woodbury_schur_strang_step_f32(y_lt1, u + 16 * D, v + 16 * D, D, 8, dt_s, 0, y_lt);
+                /* 64-substep fine Strang reference approximates exp(dt * (Omega_0 + Omega_1)) to O((dt/64)^2) */
+                memcpy(y_ref, x0, sizeof(y_ref));
+                for (int s = 0; s < 64; ++s) {
+                    float tmp[64];
+                    scar_cayley_woodbury_schur_strang_step_f32(y_ref, u, v, D, 24, dt_s / 64.0f, 0, tmp);
+                    memcpy(y_ref, tmp, sizeof(y_ref));
+                }
+                double e_pal = 0.0, e_lt = 0.0;
+                for (int d = 0; d < D; ++d) {
+                    double dp = (double)y_pal[d] - (double)y_ref[d];
+                    double dl = (double)y_lt[d]  - (double)y_ref[d];
+                    e_pal += dp * dp;
+                    e_lt  += dl * dl;
+                }
+                CHECK_TRUE(sqrt(e_pal) < 0.25 * sqrt(e_lt),
+                           "Gate 23a: Palindromic Strang did not beat 1st-order Lie-Trotter splitting error");
+            }
+            free(u); free(v);
+        }
+    }
+
+    /* 23b (6A-2 / V1.2): Z2-symmetric H8* (sym_h8=1 skips code 241) + E8-MultiShell Kurtosis Gate */
+    {
+        const float (*lut)[8] = scar_get_canonical_e8_lut();
+        float x_241[8];
+        memcpy(x_241, lut[241], sizeof(x_241));
+        CHECK_TRUE(scar_core_conway_sloane_encode_vec8_ex(x_241, 0) == 241u,
+                   "Gate 23b: canonical sym_h8=0 must still encode code 241");
+        uint8_t c_sym = scar_core_conway_sloane_encode_vec8_ex(x_241, 1);
+        uint8_t c_fast = scar_core_conway_sloane_encode_vec8_fast_f32_ex(x_241, 1);
+        CHECK_TRUE(c_sym != 241u && c_sym == c_fast,
+                   "Gate 23b: sym_h8=1 must skip code 241 and match fast FP32 encoder");
+
+        /* Check exact Z2 antipodal symmetry across 256 diverse vectors (excluding ties) */
+        int sym_ok = 0;
+        for (int i = 0; i < 256; ++i) {
+            float xp[8], xm[8];
+            for (int k = 0; k < 8; ++k) {
+                float v = 2.2f * scar_noble8_kronecker_dither((uint64_t)(i + 17), k, i & 7) + 0.03f * (float)(k + 1);
+                xp[k] = v;
+                xm[k] = -v;
+            }
+            uint8_t cp = scar_core_conway_sloane_encode_vec8_ex(xp, 1);
+            uint8_t cm = scar_core_conway_sloane_encode_vec8_ex(xm, 1);
+            CHECK_TRUE(cp != 241u && cm != 241u, "Gate 23b: sym_h8=1 emitted asymmetric code 241");
+            CHECK_TRUE(scar_core_conway_sloane_encode_vec8_fast_f32_ex(xp, 1) == cp,
+                       "Gate 23b: fast FP32 sym_h8=1 mismatch");
+            double d2_anti = 0.0;
+            for (int k = 0; k < 8; ++k) {
+                double s = (double)lut[cp][k] + (double)lut[cm][k];
+                d2_anti += s * s;
+            }
+            if (d2_anti < 1e-10) ++sym_ok;
+        }
+        CHECK_TRUE(sym_ok >= 250, "Gate 23b: Z2 antipodal symmetry failed under sym_h8=1");
+
+        /* Kurtosis + low-energy octad gate for E8-MultiShell M_LM vs M_canon */
+        float blk_iso[64], blk_spike[64], blk_sparse[64], blk_sub[64], blk_big[64];
+        for (int i = 0; i < 64; ++i) {
+            float s = ((i & 1) ? 1.0f : -1.0f) * (0.85f + 0.15f * (float)(i & 3));
+            blk_iso[i]    = s;
+            blk_spike[i]  = (i == 0) ? 25.0f : 0.5f;
+            blk_sparse[i] = (i < 8) ? 0.0f : s;
+            blk_sub[i]    = s * 1e-40f;
+            blk_big[i]    = s * 1e35f;
+        }
+        CHECK_TRUE(scar_core_e8_ms_should_use_lm_block64(blk_iso) == 1, "Gate 23b: isotropic block should select M_LM");
+        CHECK_TRUE(scar_core_e8_ms_should_use_lm_block64(blk_spike) == 0, "Gate 23b: heavy-tailed spike must keep M_canon");
+        CHECK_TRUE(scar_core_e8_ms_should_use_lm_block64(blk_sparse) == 0, "Gate 23b: sparse zero-octad block must keep M_canon");
+        CHECK_TRUE(scar_core_e8_ms_should_use_lm_block64(blk_sub) == 1 &&
+                   scar_core_e8_ms_should_use_lm_block64(blk_big) == 1,
+                   "Gate 23b: 2^E prescaling failed on subnormal/huge blocks");
+    }
+
+    /* 23c (6A-3 / V2.3): Polar PointScarFlow 3D + C^1 Antipodal Escape + Exact Analytical FD */
+    {
+        float dirs3[SCAR_P3D_NUM_ANCHORS * 3];
+        for (uint32_t m = 0u; m < SCAR_P3D_NUM_ANCHORS; ++m) {
+            scar_core_p3d_target_crystal_dir(m, dirs3 + m * 3u);
+        }
+        float wc[SCAR_P3D_NUM_ANCHORS];
+        float sc_w[SCAR_P3D_NUM_ANCHORS];
+        for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) sc_w[m] = 0.4f * (float)(m % 5) - 0.5f;
+        scar_core_tsallis15_probs_small_f32(sc_w, wc, (int)SCAR_P3D_NUM_ANCHORS);
+        float cen3[3] = { 0.35f, -0.45f, 0.50f };
+        float vf64[64];
+        for (int i = 0; i < 64; ++i) vf64[i] = 0.25f * sinf(0.37f * (float)(i + 1));
+
+        /* Bounds check on extremes & antipodal escape */
+        float pt_ext[3] = { 1e20f, -1e20f, 1e19f };
+        scar_core_p3d_polar_ot_e8_step_f32(pt_ext, vf64, dirs3, wc, cen3, 0.25f);
+        float r_ext = sqrtf(pt_ext[0] * pt_ext[0] + pt_ext[1] * pt_ext[1] + pt_ext[2] * pt_ext[2]);
+        CHECK_TRUE(scar_test_all_finite_f32(pt_ext, 3u) && r_ext >= 0.499f && r_ext <= 1.251f,
+                   "Gate 23c: Polar retraction failed to bound extreme point radius in [0.50, 1.25]");
+
+        /* Exact antipodal deadlock test: all anchors + centroid at (+1,0,0), pt at (-1,0,0), vf=0 ->
+         * without C^1 antipodal escape v_tan == 0 identically (pt[1]==0, cos_move==1.0);
+         * with twist=0.08, dt=0.25 -> tan_disp = 0.02 -> |pt[1]| > 0.01 and cos_move ~ 0.9998 < 0.9999! */
+        float dirs3_anti[SCAR_P3D_NUM_ANCHORS * 3];
+        for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
+            dirs3_anti[m * 3 + 0] = 1.0f;
+            dirs3_anti[m * 3 + 1] = 0.0f;
+            dirs3_anti[m * 3 + 2] = 0.0f;
+        }
+        float wc_hot[SCAR_P3D_NUM_ANCHORS];
+        memset(wc_hot, 0, sizeof(wc_hot));
+        wc_hot[0] = 1.0f;
+        float cen_hot[3] = { 1.0f, 0.0f, 0.0f };
+        float vf_zero[64];
+        memset(vf_zero, 0, sizeof(vf_zero));
+        float pt_anti[3] = { -1.0f, 0.0f, 0.0f };
+        float pt_anti0[3] = { -1.0f, 0.0f, 0.0f };
+        scar_core_p3d_polar_ot_e8_step_f32(pt_anti, vf_zero, dirs3_anti, wc_hot, cen_hot, 0.25f);
+        double r_a0 = sqrt((double)pt_anti0[0] * pt_anti0[0] + (double)pt_anti0[1] * pt_anti0[1] + (double)pt_anti0[2] * pt_anti0[2]);
+        double r_a  = sqrt((double)pt_anti[0] * pt_anti[0] + (double)pt_anti[1] * pt_anti[1] + (double)pt_anti[2] * pt_anti[2]);
+        double cos_move = ((double)pt_anti[0] * pt_anti0[0] + (double)pt_anti[1] * pt_anti0[1] + (double)pt_anti[2] * pt_anti0[2]) / (r_a * r_a0);
+        CHECK_TRUE(r_a >= 0.499 && r_a <= 1.251 && fabsf(pt_anti[1]) > 0.01f && cos_move < 0.9999,
+                   "Gate 23c: Antipodal point remained stuck without transverse escape");
+
+        /* Central FD of scar_p3d_polar_ot_e8_step_bwd_f32 (normal + active antipodal escape cone!) */
+        float g_out[3] = { 0.7f, -0.5f, 0.9f };
+        const float pt_cases[2][3] = {
+            { 0.55f, 0.42f, -0.50f },
+            { -0.96f, 0.14f, -0.10f } /* cos_ut ~ -0.985 with dirs3_anti/cen_hot -> deep inside u_anti in (0,1)! */
+        };
+        for (int ci = 0; ci < 2; ++ci) {
+            const float* pt_in = pt_cases[ci];
+            const float* d3_use = (ci == 0) ? dirs3 : dirs3_anti;
+            const float* wc_use = (ci == 0) ? wc : wc_hot;
+            const float* cen_use = (ci == 0) ? cen3 : cen_hot;
+            float g_pt_a[3], g_vf_a[64], g_wc_a[SCAR_P3D_NUM_ANCHORS], g_cen_a[3];
+            memset(g_wc_a, 0, sizeof(g_wc_a));
+            memset(g_cen_a, 0, sizeof(g_cen_a));
+            scar_p3d_polar_ot_e8_step_bwd_f32(pt_in, vf64, d3_use, wc_use, cen_use, 0.25f, g_out, g_pt_a, g_vf_a, g_wc_a, g_cen_a);
+
+            const float eps = 1e-4f;
+            float g_pt_fd[3], g_cen_fd[3], g_wc_fd[SCAR_P3D_NUM_ANCHORS], g_vf_fd[64];
+            for (int a = 0; a < 3; ++a) {
+                float pp[3] = { pt_in[0], pt_in[1], pt_in[2] }, pm[3] = { pt_in[0], pt_in[1], pt_in[2] };
+                pp[a] += eps; pm[a] -= eps;
+                scar_core_p3d_polar_ot_e8_step_f32(pp, vf64, d3_use, wc_use, cen_use, 0.25f);
+                scar_core_p3d_polar_ot_e8_step_f32(pm, vf64, d3_use, wc_use, cen_use, 0.25f);
+                double lp = (double)g_out[0] * pp[0] + (double)g_out[1] * pp[1] + (double)g_out[2] * pp[2];
+                double lm = (double)g_out[0] * pm[0] + (double)g_out[1] * pm[1] + (double)g_out[2] * pm[2];
+                g_pt_fd[a] = (float)((lp - lm) / (2.0 * eps));
+            }
+            for (int a = 0; a < 3; ++a) {
+                float cp[3] = { cen_use[0], cen_use[1], cen_use[2] }, cm[3] = { cen_use[0], cen_use[1], cen_use[2] };
+                cp[a] += eps; cm[a] -= eps;
+                float pp[3] = { pt_in[0], pt_in[1], pt_in[2] }, pm[3] = { pt_in[0], pt_in[1], pt_in[2] };
+                scar_core_p3d_polar_ot_e8_step_f32(pp, vf64, d3_use, wc_use, cp, 0.25f);
+                scar_core_p3d_polar_ot_e8_step_f32(pm, vf64, d3_use, wc_use, cm, 0.25f);
+                double lp = (double)g_out[0] * pp[0] + (double)g_out[1] * pp[1] + (double)g_out[2] * pp[2];
+                double lm = (double)g_out[0] * pm[0] + (double)g_out[1] * pm[1] + (double)g_out[2] * pm[2];
+                g_cen_fd[a] = (float)((lp - lm) / (2.0 * eps));
+            }
+            for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
+                float wp[SCAR_P3D_NUM_ANCHORS], wm[SCAR_P3D_NUM_ANCHORS];
+                memcpy(wp, wc_use, sizeof(wp)); memcpy(wm, wc_use, sizeof(wm));
+                wp[m] += eps; wm[m] -= eps;
+                float pp[3] = { pt_in[0], pt_in[1], pt_in[2] }, pm[3] = { pt_in[0], pt_in[1], pt_in[2] };
+                scar_core_p3d_polar_ot_e8_step_f32(pp, vf64, d3_use, wp, cen_use, 0.25f);
+                scar_core_p3d_polar_ot_e8_step_f32(pm, vf64, d3_use, wm, cen_use, 0.25f);
+                double lp = (double)g_out[0] * pp[0] + (double)g_out[1] * pp[1] + (double)g_out[2] * pp[2];
+                double lm = (double)g_out[0] * pm[0] + (double)g_out[1] * pm[1] + (double)g_out[2] * pm[2];
+                g_wc_fd[m] = (float)((lp - lm) / (2.0 * eps));
+            }
+            for (int j = 0; j < 64; ++j) {
+                const float eps_vf = 1e-2f; /* Each of 63 channels carries weight 0.25/21 -> 1e-4 loses FP32 ULPs */
+                float vp[64], vm[64];
+                memcpy(vp, vf64, sizeof(vp)); memcpy(vm, vf64, sizeof(vm));
+                vp[j] += eps_vf; vm[j] -= eps_vf;
+                float pp[3] = { pt_in[0], pt_in[1], pt_in[2] }, pm[3] = { pt_in[0], pt_in[1], pt_in[2] };
+                scar_core_p3d_polar_ot_e8_step_f32(pp, vp, d3_use, wc_use, cen_use, 0.25f);
+                scar_core_p3d_polar_ot_e8_step_f32(pm, vm, d3_use, wc_use, cen_use, 0.25f);
+                double lp = (double)g_out[0] * pp[0] + (double)g_out[1] * pp[1] + (double)g_out[2] * pp[2];
+                double lm = (double)g_out[0] * pm[0] + (double)g_out[1] * pm[1] + (double)g_out[2] * pm[2];
+                g_vf_fd[j] = (float)((lp - lm) / (2.0 * eps_vf));
+            }
+            CHECK_TRUE(scar_test_cos_f32(g_pt_a, g_pt_fd, 3u) > 0.999f &&
+                       scar_test_cos_f32(g_cen_a, g_cen_fd, 3u) > 0.999f &&
+                       scar_test_cos_f32(g_vf_a, g_vf_fd, 64u) > 0.999f,
+                       "Gate 23c: Polar step bwd central FD failed on pt/cen/vf");
+            if (ci == 0) {
+                CHECK_TRUE(scar_test_cos_f32(g_wc_a, g_wc_fd, SCAR_P3D_NUM_ANCHORS) > 0.999f,
+                           "Gate 23c: Polar step bwd central FD failed on w_cap");
+            }
+        }
+
+        /* Central FD of scar_p3d_harmonic_embed64_bwd_f32 */
+        float g_emb[64];
+        for (int i = 0; i < 64; ++i) g_emb[i] = cosf(0.41f * (float)(i + 1));
+        float g_eb_a[3] = { 0.0f, 0.0f, 0.0f }, g_eb_fd[3] = { 0.0f, 0.0f, 0.0f };
+        scar_p3d_harmonic_embed64_bwd_f32(pt_cases[0], 0.50f, g_emb, g_eb_a);
+        for (int a = 0; a < 3; ++a) {
+            float pp[3] = { pt_cases[0][0], pt_cases[0][1], pt_cases[0][2] };
+            float pm[3] = { pt_cases[0][0], pt_cases[0][1], pt_cases[0][2] };
+            pp[a] += 1e-4f; pm[a] -= 1e-4f;
+            float ep[64], em[64];
+            scar_core_p3d_harmonic_embed64(pp[0], pp[1], pp[2], 0.50f, ep);
+            scar_core_p3d_harmonic_embed64(pm[0], pm[1], pm[2], 0.50f, em);
+            scar_unit_row_2e_f32(ep, ep, 64, SCAR_UNIT_NORM_EPS_F32);
+            scar_unit_row_2e_f32(em, em, 64, SCAR_UNIT_NORM_EPS_F32);
+            double lp = 0.0, lm = 0.0;
+            for (int i = 0; i < 64; ++i) { lp += (double)g_emb[i] * ep[i]; lm += (double)g_emb[i] * em[i]; }
+            g_eb_fd[a] = (float)((lp - lm) / 2e-4);
+        }
+        CHECK_TRUE(scar_test_cos_f32(g_eb_a, g_eb_fd, 3u) > 0.9999f,
+                   "Gate 23c: scar_p3d_harmonic_embed64_bwd_f32 central FD failed");
+
+        /* Central FD of scar_p3d_terminal_ot_loss_and_grad_f32 */
+        float gt_pt_a[3], gt_wc_a[SCAR_P3D_NUM_ANCHORS], gt_cen_a[3];
+        float gt_pt_fd[3], gt_wc_fd[SCAR_P3D_NUM_ANCHORS], gt_cen_fd[3];
+        (void)scar_p3d_terminal_ot_loss_and_grad_f32(pt_cases[0], dirs3, wc, cen3, 0.25f, gt_pt_a, gt_wc_a, gt_cen_a);
+        for (int a = 0; a < 3; ++a) {
+            float pp[3] = { pt_cases[0][0], pt_cases[0][1], pt_cases[0][2] };
+            float pm[3] = { pt_cases[0][0], pt_cases[0][1], pt_cases[0][2] };
+            pp[a] += 1e-4f; pm[a] -= 1e-4f;
+            float lp = scar_p3d_terminal_ot_loss_and_grad_f32(pp, dirs3, wc, cen3, 0.25f, NULL, NULL, NULL);
+            float lm = scar_p3d_terminal_ot_loss_and_grad_f32(pm, dirs3, wc, cen3, 0.25f, NULL, NULL, NULL);
+            gt_pt_fd[a] = (float)(((double)lp - (double)lm) / 2e-4);
+            float cp[3] = { cen3[0], cen3[1], cen3[2] }, cm[3] = { cen3[0], cen3[1], cen3[2] };
+            cp[a] += 1e-4f; cm[a] -= 1e-4f;
+            lp = scar_p3d_terminal_ot_loss_and_grad_f32(pt_cases[0], dirs3, wc, cp, 0.25f, NULL, NULL, NULL);
+            lm = scar_p3d_terminal_ot_loss_and_grad_f32(pt_cases[0], dirs3, wc, cm, 0.25f, NULL, NULL, NULL);
+            gt_cen_fd[a] = (float)(((double)lp - (double)lm) / 2e-4);
+        }
+        for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
+            float wp[SCAR_P3D_NUM_ANCHORS], wm[SCAR_P3D_NUM_ANCHORS];
+            memcpy(wp, wc, sizeof(wp)); memcpy(wm, wc, sizeof(wm));
+            wp[m] += 1e-4f; wm[m] -= 1e-4f;
+            float lp = scar_p3d_terminal_ot_loss_and_grad_f32(pt_cases[0], dirs3, wp, cen3, 0.25f, NULL, NULL, NULL);
+            float lm = scar_p3d_terminal_ot_loss_and_grad_f32(pt_cases[0], dirs3, wm, cen3, 0.25f, NULL, NULL, NULL);
+            gt_wc_fd[m] = (float)(((double)lp - (double)lm) / 2e-4);
+        }
+        CHECK_TRUE(scar_test_cos_f32(gt_pt_a, gt_pt_fd, 3u) > 0.9999f &&
+                   scar_test_cos_f32(gt_cen_a, gt_cen_fd, 3u) > 0.9999f &&
+                   scar_test_cos_f32(gt_wc_a, gt_wc_fd, SCAR_P3D_NUM_ANCHORS) > 0.999f,
+                   "Gate 23c: scar_p3d_terminal_ot_loss_and_grad_f32 central FD failed");
+    }
+
+    /* 23d (6A-4 / V2.4): MoS Dual-Cone R_mix Orthogonality/Skewness, Gate FD & 7-Axis Isometric Width Expansion */
+    {
+        float x[64], y[64], rx[64], ry[64], rrx[64];
+        for (int i = 0; i < 64; ++i) {
+            x[i] = sinf(0.31f * (float)(i + 1));
+            y[i] = cosf(0.53f * (float)(i + 2));
+        }
+        memcpy(rx, x, sizeof(x)); scar_core_mos_rmix_block64_f32(rx);
+        memcpy(ry, y, sizeof(y)); scar_core_mos_rmix_block64_f32(ry);
+        memcpy(rrx, rx, sizeof(rx)); scar_core_mos_rmix_block64_f32(rrx);
+        double nx = 0.0, nrx = 0.0, dot_xrx = 0.0, dot_rxy = 0.0, dot_xry = 0.0, r2_err = 0.0;
+        for (int i = 0; i < 64; ++i) {
+            nx += (double)x[i] * x[i];
+            nrx += (double)rx[i] * rx[i];
+            dot_xrx += (double)x[i] * rx[i];
+            dot_rxy += (double)rx[i] * y[i];
+            dot_xry += (double)x[i] * ry[i];
+            double dr = (double)rrx[i] + (double)x[i];
+            r2_err += dr * dr;
+        }
+        CHECK_TRUE(fabs(nx - nrx) < 1e-5 && fabs(dot_xrx) < 1e-5 &&
+                   fabs(dot_rxy + dot_xry) < 1e-5 && sqrt(r2_err) < 1e-5,
+                   "Gate 23d: R_mix = H64*J_signed*H64 failed orthogonality, skew-symmetry, or R^2 = -I");
+
+        /* Adversarial P0-4 regression: R_mix(e_0) must mix densely across all 32 pairs (NOT collapse to -e_1!) */
+        float e0[64];
+        memset(e0, 0, sizeof(e0));
+        e0[0] = 1.0f;
+        scar_core_mos_rmix_block64_f32(e0);
+        int nnz_pairs = 0;
+        for (int p = 0; p < 32; ++p) {
+            if (fabsf(e0[2 * p]) > 1e-4f || fabsf(e0[2 * p + 1]) > 1e-4f) ++nnz_pairs;
+        }
+        CHECK_TRUE(nnz_pairs == 32 && fabsf(e0[1]) < 0.40f,
+                   "Gate 23d: R_mix collapsed instead of dense 32/32 pair mixing across Block-64");
+
+        /* Gate FD + antipodal symmetry + bit-exact 0 out-of-cone + NaN/Inf/clamp-boundary safety */
+        float c0 = 0.42f, c1 = -0.31f, kap = 0.15f, gam = 0.85f;
+        float dg_c0, dg_c1, dg_k, dg_g;
+        float g0 = scar_core_mos_dual_cone_gate_and_deriv(c0, c1, kap, gam, &dg_c0, &dg_c1, &dg_k, &dg_g);
+        float g_anti = scar_core_mos_dual_cone_gate(-c0, -c1, kap, gam);
+        CHECK_TRUE(fabsf(g0 - g_anti) < 1e-6f && g0 > 0.0f &&
+                   scar_core_mos_dual_cone_gate(0.05f, -0.05f, 0.50f, 1.0f) == 0.0f,
+                   "Gate 23d: Dual-Cone gate antipodal symmetry or out-of-cone exact zero failed");
+        {
+            float d0, d1, dk, dg;
+            float qn = scar_bits_to_f32(0x7FC00000u);
+            float pi = scar_bits_to_f32(0x7F800000u);
+            float gn = scar_core_mos_dual_cone_gate_and_deriv(qn, 0.8f, 0.2f, 1.0f, &d0, &d1, &dk, &dg);
+            CHECK_TRUE(scar_isfinite_f32(gn) && scar_isfinite_f32(d0) && scar_isfinite_f32(d1) &&
+                       scar_isfinite_f32(dk) && scar_isfinite_f32(dg),
+                       "Gate 23d: Dual-Cone gate_and_deriv produced NaN on c0=qNaN");
+            float gi = scar_core_mos_dual_cone_gate_and_deriv(pi, 0.8f, 0.2f, 100.0f, &d0, &d1, &dk, &dg);
+            CHECK_TRUE(scar_isfinite_f32(gi) && scar_isfinite_f32(dk) && dg == 0.0f,
+                       "Gate 23d: Dual-Cone gate_and_deriv failed on c0=+Inf or clamped raw_gamma");
+        }
+        float e = 1e-4f;
+        float fd_c0 = (scar_core_mos_dual_cone_gate(c0 + e, c1, kap, gam) - scar_core_mos_dual_cone_gate(c0 - e, c1, kap, gam)) / (2.0f * e);
+        float fd_c1 = (scar_core_mos_dual_cone_gate(c0, c1 + e, kap, gam) - scar_core_mos_dual_cone_gate(c0, c1 - e, kap, gam)) / (2.0f * e);
+        float fd_k  = (scar_core_mos_dual_cone_gate(c0, c1, kap + e, gam) - scar_core_mos_dual_cone_gate(c0, c1, kap - e, gam)) / (2.0f * e);
+        float fd_g  = (scar_core_mos_dual_cone_gate(c0, c1, kap, gam + e) - scar_core_mos_dual_cone_gate(c0, c1, kap, gam - e)) / (2.0f * e);
+        CHECK_TRUE(fabsf(dg_c0 - fd_c0) < 1e-3f && fabsf(dg_c1 - fd_c1) < 1e-3f &&
+                   fabsf(dg_k - fd_k) < 1e-3f && fabsf(dg_g - fd_g) < 1e-3f,
+                   "Gate 23d: Dual-Cone gate_and_deriv central FD mismatch");
+
+        /* Law-1 fail-closed check: forged SCAR_SFIELD_FLAG_MOS_DUAL_CONE without HAS_MOS must be rejected
+         * across reconcile_mos_presence, verify_layout_bytes, AND promote_and_grow_v9! */
+        {
+            ScarTensorDescV9 dummy_d;
+            memset(&dummy_d, 0, sizeof(dummy_d));
+            uint32_t ne = 0u, mr = 0u;
+            CHECK_TRUE(scar_sfield_v9_reconcile_mos_presence(
+                           &dummy_d, 0u, 1u,
+                           SCAR_SFIELD_FLAG_CRYSTAL_ONLY | SCAR_SFIELD_FLAG_MOS_DUAL_CONE,
+                           &ne, &mr) != 0,
+                       "Gate 23d: forged DUAL_CONE without HAS_MOS was not rejected by reconcile_mos_presence");
+
+            /* Prescale boundary regression (2^122 == SCAR_FWHT64_PRESCALE_THRESH_F32 must not overflow!) */
+            float v_thr[64];
+            for (int i = 0; i < 64; ++i) v_thr[i] = SCAR_FWHT64_PRESCALE_THRESH_F32;
+            scar_core_mos_rmix_block64_f32(v_thr);
+            double n_thr = 0.0;
+            for (int i = 0; i < 64; ++i) n_thr += (double)v_thr[i] * (double)v_thr[i];
+            double exp_n = 64.0 * (double)SCAR_FWHT64_PRESCALE_THRESH_F32 * (double)SCAR_FWHT64_PRESCALE_THRESH_F32;
+            CHECK_TRUE(scar_test_all_finite_f32(v_thr, 64u) && fabs(sqrt(n_thr) / sqrt(exp_n) - 1.0) < 1e-4,
+                       "Gate 23d: R_mix overflowed at exact SCAR_FWHT64_PRESCALE_THRESH_F32 boundary");
+
+            /* Forged valid-CRC no-MoS container with SCAR_SFIELD_FLAG_MOS_DUAL_CONE set */
+            char p_f0[256], p_f1[256];
+            CHECK_TRUE(scar_fmt_tmp_path(p_f0, sizeof(p_f0), "scar_g23_forged_dc_%d.sfield.scar", (int)getpid()) == 0 &&
+                       scar_fmt_tmp_path(p_f1, sizeof(p_f1), "scar_g23_forged_dc_out_%d.sfield.scar", (int)getpid()) == 0,
+                       "Gate 23d forged tmp paths");
+            unlink(p_f0); unlink(p_f1);
+            ScarEngineConfig c_nomos;
+            scar_lean_default_config(&c_nomos, 64u);
+            c_nomos.num_mos_experts = 0u; c_nomos.mos_top_k = 0u; c_nomos.mos_rank = 0u;
+            CHECK_TRUE(scar_build_crystal_model_v9(p_f0, &c_nomos, (const uint8_t*)"nomos_seed", 10u) == 0,
+                       "Gate 23d build no-MoS crystal failed");
+            ScarMmapView mv_f;
+            memset(&mv_f, 0, sizeof(mv_f)); mv_f.fd = -1;
+            CHECK_TRUE(scar_mmap_open(p_f0, 1, &mv_f) == 0, "Gate 23d mmap rw forged crystal");
+            uint8_t* bf = (uint8_t*)mv_f.base_ptr;
+            ScarFieldHeaderV9 hf;
+            memcpy(&hf, bf, sizeof(hf));
+            hf.flags |= SCAR_SFIELD_FLAG_MOS_DUAL_CONE;
+            memcpy(bf, &hf, sizeof(hf));
+            scar_test_reseal_v9_crcs(bf, mv_f.byte_len);
+            CHECK_TRUE(scar_sfield_v9_verify_layout_bytes(bf, mv_f.byte_len, 1) != 0,
+                       "Gate 23d: scar_sfield_v9_verify_layout_bytes accepted forged DUAL_CONE without HAS_MOS");
+            scar_mmap_close(&mv_f);
+            CHECK_TRUE(scar_promote_and_grow_v9(p_f0, p_f1, 128u, 128u, 128u, 128u, 2u, 4u, 2u, 1, 0) != 0,
+                       "Gate 23d: scar_promote_and_grow_v9 accepted/laundered forged DUAL_CONE without HAS_MOS");
+            unlink(p_f0); unlink(p_f1);
+        }
+
+        /* 7-Axis Isometric Promotion Day-0 Parity with SCAR_SFIELD_FLAG_MOS_DUAL_CONE=1 */
+        char p_src[256], p_dst[256];
+        CHECK_TRUE(scar_fmt_tmp_path(p_src, sizeof(p_src), "scar_g23_dc_src_%d.sfield.scar", (int)getpid()) == 0 &&
+                   scar_fmt_tmp_path(p_dst, sizeof(p_dst), "scar_g23_dc_dst_%d.sfield.scar", (int)getpid()) == 0,
+                   "Gate 23d tmp path");
+        unlink(p_src); unlink(p_dst);
+        ScarEngineConfig c_src;
+        scar_lean_default_config(&c_src, 64u);
+        c_src.num_mos_experts = 4u;
+        c_src.mos_top_k = 2u;
+        c_src.mos_rank = 4u;
+        c_src.enable_mos_dual_cone = 1u;
+        const char* seed = "Dual-Cone Antithetic Block-64 R_mix Isometric Promotion Seed!";
+        CHECK_TRUE(scar_build_crystal_model_v9(p_src, &c_src, (const uint8_t*)seed, strlen(seed)) == 0,
+                   "Gate 23d build dual-cone v9 failed");
+        CHECK_TRUE(scar_promote_and_grow_v9(p_src, p_dst, 128u, 128u, 128u, 128u, 2u, 8u, 2u, 1, 0) == 0,
+                   "Gate 23d isometric promote with dual-cone failed");
+
+        ScarCpuEngine *es = NULL, *ed = NULL;
+        CHECK_TRUE(scar_cpu_engine_load_mmap(p_src, NULL, &es) == 0 &&
+                   scar_cpu_engine_load_mmap(p_dst, NULL, &ed) == 0,
+                   "Gate 23d load dual-cone engines failed");
+        ScarEngineConfig gs, gd;
+        CHECK_TRUE(scar_cpu_engine_get_config(es, &gs) == 0 && gs.enable_mos_dual_cone == 1u &&
+                   scar_cpu_engine_get_config(ed, &gd) == 0 && gd.enable_mos_dual_cone == 1u,
+                   "Gate 23d SCAR_SFIELD_FLAG_MOS_DUAL_CONE not preserved across save/promote");
+        ScarBusStateO1 bs, bd;
+        CHECK_TRUE(scar_cpu_bus_state_init(es, 1u, &bs) == 0 && scar_cpu_bus_state_init(ed, 1u, &bd) == 0,
+                   "Gate 23d bus state init");
+        float ls[16 * 256], ld[16 * 256], ps[16 * 256], pd[16 * 256];
+        uint8_t as[16], ad[16];
+        CHECK_TRUE(scar_cpu_forward_sequence(es, &bs, (const uint8_t*)seed, 1u, 16u, ls, ps, as, NULL) == 0 &&
+                   scar_cpu_forward_sequence(ed, &bd, (const uint8_t*)seed, 1u, 16u, ld, pd, ad, NULL) == 0,
+                   "Gate 23d dual-cone forward failed");
+        float cos_iso = scar_test_cos_f32(ls, ld, 16u * 256u);
+        CHECK_TRUE(cos_iso > 0.99999f, "Gate 23d Dual-Cone 7-axis isometric promotion Day-0 parity failed");
+        scar_cpu_bus_state_free(&bs); scar_cpu_bus_state_free(&bd);
+        scar_cpu_engine_free(es); scar_cpu_engine_free(ed);
+        unlink(p_src); unlink(p_dst);
+    }
+
+    printf("[PASS] Gate 23: Wave 6A (Palindromic Strang 2K-1, sym_h8 Z2 + Kurtosis Gate, Polar PointScarFlow 3D FD, Dual-Cone MoS R_mix & 7-Axis Isometric)\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -9656,6 +10093,7 @@ int main(void) {
     if (test_gate20_paper0_noble8_and_e8_multishell() != 0) return 1;
     if (test_gate21_titan_waves1to3_contracts() != 0) return 1;
     if (test_gate22_scientific_cli_bench_and_compress() != 0) return 1;
-    printf("=== ALL 22 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate23_wave6a_strang_symh8_polar3d_dualcone() != 0) return 1;
+    printf("=== ALL 23 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

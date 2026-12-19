@@ -58,6 +58,7 @@ typedef struct {
     uint32_t enable_proper_time_phase; /* 0 = OFF by default (D1 ablation), 1 = Block-64 planar SO(2) phase */
     uint32_t enable_p1_contrastive; /* 1 = Full default, 0 = Lean default (G4 ablation; opt-in supported) */
     uint32_t enable_point_3d;       /* 1 = Full default, 0 = Lean default (opt-in PointScarFlow 3D!) */
+    uint32_t enable_mos_dual_cone;  /* 0 = Unilateral cap (default, v9 legacy-exact), 1 = Block-64 Dual-Cone MoS */
 } ScarEngineConfig;
 
 void scar_default_config(ScarEngineConfig* cfg, uint32_t d_model);
@@ -475,6 +476,7 @@ typedef struct {
     float    min_live_grad_norm;    /* Minimum tangent gradient norm proving error remains (default: 1e-3f) */
     float    plateau_rel_tol;       /* Relative Tsallis-1.5 EMA improvement floor (default: 0.010f = 1.0%) */
     uint32_t frontier_scouts;       /* 0 or 1 = standard shard sampling; 2..16 = algebraic Tsallis-1.5 Frontier Scouts */
+    uint32_t enable_mos_dual_cone;  /* 0 = Unilateral cap (default), 1 = Wave 6A Block-64 Dual-Cone MoS */
 } ScarAutoGrowConfig;
 
 typedef struct {

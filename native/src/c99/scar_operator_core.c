@@ -544,14 +544,19 @@ int scar_sfield_v9_reconcile_mos_presence(
     uint32_t* io_mos_rank
 ) {
     if (descs == NULL || io_num_mos_experts == NULL || io_mos_rank == NULL) return -1;
-    const int flag_has_mos = ((hdr_flags & SCAR_SFIELD_FLAG_HAS_MOS) != 0u) ? 1 : 0;
-    const int any_mos_desc = scar_sfield_v9_has_any_mos_desc(descs, n_descs, num_cycles);
+    const int flag_has_mos   = ((hdr_flags & SCAR_SFIELD_FLAG_HAS_MOS) != 0u) ? 1 : 0;
+    const int flag_dual_cone = ((hdr_flags & SCAR_SFIELD_FLAG_MOS_DUAL_CONE) != 0u) ? 1 : 0;
+    const int any_mos_desc   = scar_sfield_v9_has_any_mos_desc(descs, n_descs, num_cycles);
     if (!flag_has_mos && !any_mos_desc) {
+        if (flag_dual_cone) return -1; /* Fail-closed: DUAL_CONE flag requires HAS_MOS + MoS bank */
         *io_num_mos_experts = 0u;
         *io_mos_rank        = 0u;
         return 0;
     }
     if (!flag_has_mos || *io_num_mos_experts == 0u || *io_num_mos_experts > SCAR_MAX_MOS_EXPERTS) {
+        return -1;
+    }
+    if (flag_dual_cone && !any_mos_desc) {
         return -1;
     }
     return 0;
@@ -2652,6 +2657,7 @@ int scar_mos_append_factors_f32(
     const float* cond_ab,
     uint32_t d_ab,
     uint32_t d_target,
+    int dual_cone,
     float* u_append,
     float* v_append,
     int* out_best_e_opt,
@@ -2684,9 +2690,25 @@ int scar_mos_append_factors_f32(
     const float* kappas = kg_f32;
     const float* gammas = kg_f32 + E;
 
+    const int use_dc = (dual_cone != 0 && (d_pole & 63u) == 0u) ? 1 : 0;
+    float h_mix_stack[2048];
+    float* h_mix = NULL;
+    if (use_dc) {
+        h_mix = (d_pole <= 2048u) ? h_mix_stack : (float*)malloc((size_t)d_pole * sizeof(float));
+        if (h_mix != NULL) {
+            memcpy(h_mix, h_cond_pole, (size_t)d_pole * sizeof(float));
+            for (uint32_t b = 0u; b < d_pole; b += 64u) {
+                scar_core_mos_rmix_block64_f32(h_mix + b);
+            }
+        }
+    }
+
     for (uint32_t e = 0u; e < E; ++e) {
-        float cos_sim = scar_simd_dot_f32(h_cond_pole, poles_f32 + (size_t)e * d_pole, (int)d_pole);
-        float gate = scar_core_mos_effective_gate(cos_sim, kappas[e], gammas[e]);
+        const float* pe = poles_f32 + (size_t)e * d_pole;
+        float cos_sim = scar_simd_dot_f32(h_cond_pole, pe, (int)d_pole);
+        float gate = (h_mix != NULL)
+            ? scar_core_mos_dual_cone_gate(cos_sim, scar_simd_dot_f32(h_mix, pe, (int)d_pole), kappas[e], gammas[e])
+            : scar_core_mos_effective_gate(cos_sim, kappas[e], gammas[e]);
         if (!(gate > 0.0f)) {
             continue; /* Exact 0.0 out-of-cone leakage! */
         }
@@ -2701,6 +2723,9 @@ int scar_mos_append_factors_f32(
                 break;
             }
         }
+    }
+    if (h_mix != NULL && h_mix != h_mix_stack) {
+        free(h_mix);
     }
 
     if (out_best_e_opt != NULL) {
@@ -2894,12 +2919,14 @@ int scar_sfield_v9_extract_config_and_core_f32(
 
     const uint32_t hdr_lean = ((hdr->flags & SCAR_SFIELD_FLAG_LEAN_CORE) != 0u) ? 1u : 0u;
     const uint32_t hdr_pt   = ((hdr->flags & SCAR_SFIELD_FLAG_PROPER_TIME_SO2) != 0u) ? 1u : 0u;
+    const uint32_t hdr_dc   = ((hdr->flags & SCAR_SFIELD_FLAG_MOS_DUAL_CONE) != 0u) ? 1u : 0u;
 
     ScarEngineConfig cfg;
     if (cfg_override != NULL) {
         cfg = *cfg_override;
         if (hdr_lean != 0u && cfg.lean_mode == 0u) cfg.lean_mode = 1u;
         if (hdr_pt   != 0u && cfg.enable_proper_time_phase == 0u) cfg.enable_proper_time_phase = 1u;
+        if (hdr_dc   != 0u && cfg.enable_mos_dual_cone == 0u) cfg.enable_mos_dual_cone = 1u;
     } else {
         if (hdr_lean != 0u) {
             scar_lean_default_config(&cfg, dw);
@@ -2913,6 +2940,7 @@ int scar_sfield_v9_extract_config_and_core_f32(
         }
         cfg.lean_mode                = hdr_lean;
         cfg.enable_proper_time_phase = hdr_pt;
+        cfg.enable_mos_dual_cone     = hdr_dc;
     }
 
     const int any_3d_desc =

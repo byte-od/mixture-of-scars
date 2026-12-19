@@ -142,6 +142,7 @@ static void scar_print_usage(const char* prog) {
     printf("  --contiguous-stream       Stream contiguous per-lane slices from .scarshard (default: ON)\n");
     printf("  --random-frontier         Use legacy random frontier batch sampling instead of contiguous streaming\n");
     printf("  --wake-mos                Lower stale high-kappa MoS gates to dimension-scaled kappa on --resume\n");
+    printf("  --mos-dual-cone           Enable opt-in Wave 6A Dual-Cone Antithetic FWHT MoS routing (SCAR_SFIELD_FLAG_MOS_DUAL_CONE)\n");
     printf("  --rebasin-every <uint>    Periodic Sinkhorn-Knopp MoS re-basin interval in steps (0 = off, default: 0)\n");
     printf("  --resume <path>           Resume plastic training from an existing .sfield.scar v9 crystal\n");
     printf("  --shard <path>            Input .scarshard path (default: auto-synthesized UTF-8 shard)\n");
@@ -189,6 +190,8 @@ int main(int argc, char** argv) {
     uint32_t mos_exp_ovr     = 0u;
     int      has_mos_tk_ovr  = 0;
     uint32_t mos_topk_ovr    = 0u;
+    int      has_mos_dc_ovr  = 0;
+    uint32_t mos_dc_ovr      = 0u;
     int      has_grow_ovr    = 0;
     uint32_t grow_d_world    = 0u;
     uint32_t grow_cycles     = 0u;
@@ -320,6 +323,9 @@ int main(int argc, char** argv) {
         } else if (strcmp(argv[i], "--mos-topk") == 0 && i + 1 < argc) {
             if (!parse_u32_bounded("--mos-topk", argv[++i], 0u, SCAR_MOS_MAX_TOPK, &mos_topk_ovr)) return 1;
             has_mos_tk_ovr = 1;
+        } else if (strcmp(argv[i], "--mos-dual-cone") == 0) {
+            mos_dc_ovr = 1u;
+            has_mos_dc_ovr = 1;
         } else if (strcmp(argv[i], "--grow-d-world") == 0 && i + 1 < argc) {
             if (scar_cli_parse_u32_mult64("[scar_train]", "--grow-d-world", argv[++i], 0, &grow_d_world) != 0) return 1;
             has_grow_ovr = 1;
@@ -661,6 +667,7 @@ int main(int argc, char** argv) {
         if (has_srank_ovr)                        ag.scar_rank          = scar_rank_ovr;
         if (has_mrank_ovr)                        ag.mos_rank           = mos_rank_ovr;
         if (has_pt_ovr)                           ag.enable_proper_time = proper_time_ovr;
+        if (has_mos_dc_ovr)                       ag.enable_mos_dual_cone = mos_dc_ovr;
         if (has_3d_ovr) {
             ag.enable_point_3d      = (int)enable_3d_ovr;
             ag.keep_3d_off_in_titan = (enable_3d_ovr == 0u) ? 1 : 0;
@@ -837,11 +844,12 @@ int main(int argc, char** argv) {
             (has_mos_exp_ovr && mos_exp_ovr != cfg.num_mos_experts) ||
             (has_mos_tk_ovr && mos_topk_ovr != cfg.mos_top_k) ||
             (has_pt_ovr && proper_time_ovr != cfg.enable_proper_time_phase) ||
-            (has_3d_ovr && enable_3d_ovr != cfg.enable_point_3d)) {
-            fprintf(stderr, "[scar_train] Explicit CLI architecture flag conflicts with --resume crystal '%s' (d_world=%u dk=%u ring=%u biorth=%u/%u lean=%u cycles=%u rb=%u rs=%u rm=%u E=%u K=%u pt=%u 3d=%u).\n",
+            (has_3d_ovr && enable_3d_ovr != cfg.enable_point_3d) ||
+            (has_mos_dc_ovr && mos_dc_ovr != cfg.enable_mos_dual_cone)) {
+            fprintf(stderr, "[scar_train] Explicit CLI architecture flag conflicts with --resume crystal '%s' (d_world=%u dk=%u ring=%u biorth=%u/%u lean=%u cycles=%u rb=%u rs=%u rm=%u E=%u K=%u dc=%u pt=%u 3d=%u).\n",
                     resume_arg, cfg.d_world, cfg.d_key, cfg.ring_len, cfg.biorth_slots, cfg.biorth_buckets,
                     cfg.lean_mode, cfg.num_cycles, cfg.base_rank, cfg.scar_rank,
-                    cfg.mos_rank, cfg.num_mos_experts, cfg.mos_top_k, cfg.enable_proper_time_phase, cfg.enable_point_3d);
+                    cfg.mos_rank, cfg.num_mos_experts, cfg.mos_top_k, cfg.enable_mos_dual_cone, cfg.enable_proper_time_phase, cfg.enable_point_3d);
             return cleanup_and_fail();
         }
         d_model = cfg.d_world;
@@ -895,6 +903,7 @@ int main(int argc, char** argv) {
         if (has_vb_ovr)                           cfg.vernier_bits          = vernier_ovr;
         if (has_pt_ovr)                           cfg.enable_proper_time_phase = proper_time_ovr;
         if (has_3d_ovr)                           cfg.enable_point_3d       = enable_3d_ovr;
+        if (has_mos_dc_ovr)                       cfg.enable_mos_dual_cone  = mos_dc_ovr;
     }
 
     if (uscar_arg != nullptr && (has_ubkt_ovr || has_ucap_ovr)) {
@@ -967,6 +976,7 @@ int main(int argc, char** argv) {
             loaded_cfg.mos_top_k != cfg.mos_top_k ||
             loaded_cfg.enable_proper_time_phase != cfg.enable_proper_time_phase ||
             loaded_cfg.enable_point_3d != cfg.enable_point_3d ||
+            loaded_cfg.enable_mos_dual_cone != cfg.enable_mos_dual_cone ||
             loaded_cfg.lean_mode != cfg.lean_mode) {
             fprintf(stderr, "[scar_train] --resume crystal '%s' changed between validation and load (TOCTOU mismatch).\n", resume_arg);
             return cleanup_and_fail();
@@ -1053,12 +1063,12 @@ int main(int argc, char** argv) {
     /* All startup, TOCTOU, threshold, bus-state, and prefetch checks passed: commit fresh .uscar */
     created_uscar_fresh = 0;
 
-    printf("[scar_train] Config (%s%s): d=%u dk=%u ring=%u bio=%u/%u M=%u r=%u rs=%u E=%u K=%u vb=%u pt=%u B=%u T=%u steps=%u warmup=%u scouts=%u rebasin=%u | F2=(%.2f,%u) G0/S2=(%.2f,%.2f) | SCache O(1)=%zu B\n",
+    printf("[scar_train] Config (%s%s): d=%u dk=%u ring=%u bio=%u/%u M=%u r=%u rs=%u E=%u K=%u dc=%u vb=%u pt=%u B=%u T=%u steps=%u warmup=%u scouts=%u rebasin=%u | F2=(%.2f,%u) G0/S2=(%.2f,%.2f) | SCache O(1)=%zu B\n",
            cfg.lean_mode ? "ScarLean L1..L8" : "Titan Full",
            resume_arg ? " RESUME" : "",
            d_model, cfg.d_key, cfg.ring_len, cfg.biorth_slots, cfg.biorth_buckets,
            cfg.num_cycles, cfg.base_rank, cfg.scar_rank,
-           cfg.num_mos_experts, cfg.mos_top_k, cfg.vernier_bits, cfg.enable_proper_time_phase,
+           cfg.num_mos_experts, cfg.mos_top_k, cfg.enable_mos_dual_cone, cfg.vernier_bits, cfg.enable_proper_time_phase,
            batch_size, seq_len, steps, warmup_steps, frontier_scouts, rebasin_every,
            cfg.f2_coalesce_theta, cfg.f2_max_patch_bytes, cfg.s1_g0_theta, cfg.s2_surprise_theta,
            init_scache_bytes);

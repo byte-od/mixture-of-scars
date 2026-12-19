@@ -4101,6 +4101,78 @@ int main(void) {
             }
         }
 
+        /* --------------------------------------------------------------------
+         * Gate 22: Wave 6A Metal Zero-Copy Parity (SCAR_SFIELD_FLAG_MOS_DUAL_CONE +
+         *          Palindromic Strang r_tot=24 + Polar R_+ x S^2 PointScarFlow 3D!)
+         * -------------------------------------------------------------------- */
+        {
+            ScopedTempFile f_6a("wave6a_dc_strang_p3d", ".sfield.scar");
+            ScarEngineConfig c6a;
+            scar_default_config(&c6a, 128u);
+            c6a.num_cycles = 2u;
+            c6a.base_rank = 12u;
+            c6a.scar_rank = 4u;
+            c6a.num_mos_experts = 8u;
+            c6a.mos_top_k = 2u;
+            c6a.mos_rank = 6u; /* r_tot = 24 > 16 -> 2K-1 Palindromic Strang on Metal! */
+            c6a.enable_mos_dual_cone = 1u;
+            c6a.enable_point_3d = 1u;
+            const char* s6a = "Wave 6A Metal Zero-Copy Dual-Cone R_mix + Palindromic Strang + Polar PointScarFlow 3D!";
+            if (scar_build_crystal_model_v9(f_6a.path, &c6a, reinterpret_cast<const uint8_t*>(s6a), strlen(s6a)) != 0) {
+                fprintf(stderr, "FAIL: Gate 22 build Wave 6A v9 failed!\n");
+                scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
+                unlink(sfield_path); unlink(uscar_path);
+                return 59;
+            }
+            ScarCpuEngine* c6 = nullptr;
+            ScarMetalEngine* m6 = nullptr;
+            if (scar_cpu_engine_load_mmap(f_6a.path, nullptr, &c6) != 0 ||
+                scar_metal_engine_load_zero_copy(f_6a.path, nullptr, &m6) != 0) {
+                fprintf(stderr, "FAIL: Gate 22 load Wave 6A engines failed!\n");
+                if (c6) scar_cpu_engine_free(c6);
+                if (m6) scar_metal_engine_free(m6);
+                scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
+                unlink(sfield_path); unlink(uscar_path);
+                return 60;
+            }
+            ScarEngineConfig g6m = {};
+            int dc_cfg_ok = (scar_metal_engine_get_config(m6, &g6m) == 0 && g6m.enable_mos_dual_cone == 1u) ? 1 : 0;
+            ScarBusStateO1 bs_c6 = {}, bs_m6 = {};
+            int g22_ok = dc_cfg_ok &&
+                         scar_cpu_bus_state_init(c6, 1u, &bs_c6) == 0 &&
+                         scar_metal_bus_state_init(m6, 1u, &bs_m6) == 0;
+            double cos_6a_log = 0.0, cos_6a_3d = 0.0;
+            if (g22_ok) {
+                const uint32_t T6 = 64u;
+                std::vector<float> lc(T6 * 256u), lm(T6 * 256u), pc(T6 * 256u), pm(T6 * 256u);
+                std::vector<uint8_t> ac(T6), am(T6);
+                int rcc = scar_cpu_forward_sequence(c6, &bs_c6, reinterpret_cast<const uint8_t*>(s6a), 1u, T6, lc.data(), pc.data(), ac.data(), nullptr);
+                int rcm = scar_metal_forward_sequence(m6, &bs_m6, reinterpret_cast<const uint8_t*>(s6a), 1u, T6, lm.data(), pm.data(), am.data(), nullptr);
+                cos_6a_log = scar_test_cos_strict_f64(lc.data(), lm.data(), lc.size());
+                std::vector<float> z6(128u), xyzc(128u * 3u), xyzm(128u * 3u);
+                scar_build_harmonic_unit_frame_f32(z6.data(), 1, 128, 6022ULL);
+                int r3c = scar_cpu_point_flow_3d_infer(c6, z6.data(), 128u, 6u, xyzc.data());
+                int r3m = scar_metal_point_flow_3d_infer(m6, z6.data(), 128u, 6u, xyzm.data());
+                cos_6a_3d = scar_test_cos_strict_f64(xyzc.data(), xyzm.data(), xyzc.size());
+                g22_ok = (rcc == 0 && rcm == 0 && r3c == 0 && r3m == 0 &&
+                          scar_isfinite_f64(cos_6a_log) && cos_6a_log > 0.99999 &&
+                          scar_isfinite_f64(cos_6a_3d) && cos_6a_3d > 0.99999 &&
+                          ac == am);
+            }
+            scar_cpu_bus_state_free(&bs_c6);
+            scar_metal_bus_state_free(&bs_m6);
+            scar_cpu_engine_free(c6);
+            scar_metal_engine_free(m6);
+            printf("[Gate 22] Wave 6A Metal (Dual-Cone MoS + Palindromic Strang r_tot=24 + Polar 3D): dc_cfg=%d | cos_logits=%.7f | cos_3d=%.7f\n",
+                   dc_cfg_ok, cos_6a_log, cos_6a_3d);
+            if (!g22_ok) {
+                fprintf(stderr, "FAIL: Gate 22 Wave 6A Metal parity failed!\n");
+                scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
+                unlink(sfield_path); unlink(uscar_path);
+                return 61;
+            }
+        }
+
         scar_metal_engine_free(m_eng);
         scar_cpu_engine_free(c_eng);
         unlink(sfield_path);

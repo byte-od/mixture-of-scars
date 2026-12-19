@@ -756,10 +756,10 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         scar_lean_cpu_free(t0);        scar_lean_cpu_free(t1);
     }
 
-    /* 5h. BUG-14: Direct 2-tile (r_tot=24 > 16) Lie-Trotter dt central FD & -dt exact inverse */
+    /* 5h. BUG-14 + Wave 6A (V2.2): Direct 2-tile (r_tot=24 > 16) Palindromic Strang (dt=0.35) &
+     *     Lie-Trotter fallback (dt=0.75 > 0.50) central FD + exact -dt inverse */
     {
         const int D_fd = 64, r_fd = 24;
-        const float dt_fd = 0.35f;
         float x0[64], c_w[64], y_f[64], x_rec[64];
         float* u_f = (float*)malloc((size_t)r_fd * D_fd * sizeof(float));
         float* v_f = (float*)malloc((size_t)r_fd * D_fd * sizeof(float));
@@ -768,59 +768,90 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         scar_build_harmonic_unit_frame_f32(u_f, r_fd, D_fd, 4303ULL);
         scar_build_harmonic_unit_frame_f32(v_f, r_fd, D_fd, 4404ULL);
 
-        scar_cayley_woodbury_schur_strang_step_f32(x0, u_f, v_f, D_fd, r_fd, +dt_fd, 0, y_f);
-        scar_cayley_woodbury_schur_strang_step_f32(y_f, u_f, v_f, D_fd, r_fd, -dt_fd, 1, x_rec);
-        double inv_e2 = 0.0;
-        for (int d = 0; d < D_fd; ++d) {
-            double df = (double)x_rec[d] - (double)x0[d];
-            inv_e2 += df * df;
-        }
-        CHECK_TRUE(sqrt(inv_e2) < 1e-5, "BUG-14 2-tile r_tot=24 exact -dt inverse failed");
+        const float test_dts[2] = { 0.35f, 0.75f };
+        for (int ti = 0; ti < 2; ++ti) {
+            const float dt_fd = test_dts[ti];
+            const int is_pal = (fabsf(dt_fd) <= SCAR_CAYLEY_STRANG_MAX_DT_F32) ? 1 : 0;
 
-        /* Compute intermediate x_1 = C_0(x0) and adjoint gx_1 = C_1(-dt)(c_w), gx_0 = C_0(-dt)(gx_1) */
-        float x1[64], gx1[64], gx0[64];
-        scar_cayley_woodbury_schur_strang_step_f32(x0,  u_f,            v_f,            D_fd, 16, +dt_fd, 0, x1);
-        scar_cayley_woodbury_schur_strang_step_f32(c_w, u_f + 16 * D_fd, v_f + 16 * D_fd, D_fd, 8,  -dt_fd, 0, gx1);
-        scar_cayley_woodbury_schur_strang_step_f32(gx1, u_f,            v_f,            D_fd, 16, -dt_fd, 0, gx0);
-
-        float m0[64], p0[64], g_ana[64], g_fd[64];
-        double pv = 0.0, vm = 0.0;
-        for (int d = 0; d < D_fd; ++d) {
-            m0[d] = 0.5f * (x0[d] + x1[d]);
-            p0[d] = 0.5f * (gx0[d] + gx1[d]);
-            pv += (double)p0[d] * (double)v_f[d];
-            vm += (double)v_f[d] * (double)m0[d];
-        }
-        for (int d = 0; d < D_fd; ++d) {
-            g_ana[d] = dt_fd * (float)(pv * (double)m0[d] - vm * (double)p0[d]);
-        }
-
-        const float eps = 1e-3f;
-        for (int d = 0; d < D_fd; ++d) {
-            float orig = u_f[d];
-            float yp[64], ym[64];
-            u_f[d] = orig + eps;
-            scar_cayley_woodbury_schur_strang_step_f32(x0, u_f, v_f, D_fd, r_fd, +dt_fd, 0, yp);
-            u_f[d] = orig - eps;
-            scar_cayley_woodbury_schur_strang_step_f32(x0, u_f, v_f, D_fd, r_fd, +dt_fd, 0, ym);
-            u_f[d] = orig;
-            double lp = 0.0, lm = 0.0;
-            for (int j = 0; j < D_fd; ++j) {
-                lp += (double)c_w[j] * (double)yp[j];
-                lm += (double)c_w[j] * (double)ym[j];
+            scar_cayley_woodbury_schur_strang_step_f32(x0, u_f, v_f, D_fd, r_fd, +dt_fd, 0, y_f);
+            scar_cayley_woodbury_schur_strang_step_f32(y_f, u_f, v_f, D_fd, r_fd, -dt_fd, 1, x_rec);
+            double inv_e2 = 0.0;
+            for (int d = 0; d < D_fd; ++d) {
+                double df = (double)x_rec[d] - (double)x0[d];
+                inv_e2 += df * df;
             }
-            g_fd[d] = (float)((lp - lm) / (2.0 * (double)eps));
-        }
+            CHECK_TRUE(sqrt(inv_e2) < 1e-5, "BUG-14/6A-1 2-tile r_tot=24 exact -dt inverse failed");
 
-        double n_ana = 0.0, n_fd = 0.0;
-        for (int d = 0; d < D_fd; ++d) {
-            n_ana += (double)g_ana[d] * (double)g_ana[d];
-            n_fd  += (double)g_fd[d]  * (double)g_fd[d];
+            float g_ana[64];
+            memset(g_ana, 0, sizeof(g_ana));
+            if (is_pal) {
+                /* 3-substep Palindromic Strang: C0(dt/2) -> C1(dt) -> C0(dt/2); sum BOTH tile-0 midpoint contributions! */
+                float dt_h = 0.5f * dt_fd;
+                float x1[64], x2[64], gx2[64], gx1[64], gx0[64];
+                scar_cayley_woodbury_schur_strang_step_f32(x0,  u_f,             v_f,             D_fd, 16, +dt_h,  0, x1);
+                scar_cayley_woodbury_schur_strang_step_f32(x1,  u_f + 16 * D_fd, v_f + 16 * D_fd, D_fd, 8,  +dt_fd, 0, x2);
+                scar_cayley_woodbury_schur_strang_step_f32(c_w, u_f,             v_f,             D_fd, 16, -dt_h,  0, gx2);
+                scar_cayley_woodbury_schur_strang_step_f32(gx2, u_f + 16 * D_fd, v_f + 16 * D_fd, D_fd, 8,  -dt_fd, 0, gx1);
+                scar_cayley_woodbury_schur_strang_step_f32(gx1, u_f,             v_f,             D_fd, 16, -dt_h,  0, gx0);
+                double pvA = 0.0, vmA = 0.0, pvB = 0.0, vmB = 0.0;
+                float mA[64], pA[64], mB[64], pB[64];
+                for (int d = 0; d < D_fd; ++d) {
+                    mA[d] = 0.5f * (x0[d] + x1[d]);  pA[d] = 0.5f * (gx0[d] + gx1[d]);
+                    mB[d] = 0.5f * (x2[d] + y_f[d]); pB[d] = 0.5f * (gx2[d] + c_w[d]);
+                    pvA += (double)pA[d] * (double)v_f[d]; vmA += (double)v_f[d] * (double)mA[d];
+                    pvB += (double)pB[d] * (double)v_f[d]; vmB += (double)v_f[d] * (double)mB[d];
+                }
+                for (int d = 0; d < D_fd; ++d) {
+                    g_ana[d] = (float)((double)dt_h * ((pvA * (double)mA[d] - vmA * (double)pA[d]) +
+                                                       (pvB * (double)mB[d] - vmB * (double)pB[d])));
+                }
+            } else {
+                /* Lie-Trotter fallback (|dt| > 0.50): C0(dt) -> C1(dt) */
+                float x1[64], gx1[64], gx0[64];
+                scar_cayley_woodbury_schur_strang_step_f32(x0,  u_f,             v_f,             D_fd, 16, +dt_fd, 0, x1);
+                scar_cayley_woodbury_schur_strang_step_f32(c_w, u_f + 16 * D_fd, v_f + 16 * D_fd, D_fd, 8,  -dt_fd, 0, gx1);
+                scar_cayley_woodbury_schur_strang_step_f32(gx1, u_f,             v_f,             D_fd, 16, -dt_fd, 0, gx0);
+                float m0[64], p0[64];
+                double pv = 0.0, vm = 0.0;
+                for (int d = 0; d < D_fd; ++d) {
+                    m0[d] = 0.5f * (x0[d] + x1[d]);
+                    p0[d] = 0.5f * (gx0[d] + gx1[d]);
+                    pv += (double)p0[d] * (double)v_f[d];
+                    vm += (double)v_f[d] * (double)m0[d];
+                }
+                for (int d = 0; d < D_fd; ++d) {
+                    g_ana[d] = dt_fd * (float)(pv * (double)m0[d] - vm * (double)p0[d]);
+                }
+            }
+
+            float g_fd[64];
+            const float eps = 1e-3f;
+            for (int d = 0; d < D_fd; ++d) {
+                float orig = u_f[d];
+                float yp[64], ym[64];
+                u_f[d] = orig + eps;
+                scar_cayley_woodbury_schur_strang_step_f32(x0, u_f, v_f, D_fd, r_fd, +dt_fd, 0, yp);
+                u_f[d] = orig - eps;
+                scar_cayley_woodbury_schur_strang_step_f32(x0, u_f, v_f, D_fd, r_fd, +dt_fd, 0, ym);
+                u_f[d] = orig;
+                double lp = 0.0, lm = 0.0;
+                for (int j = 0; j < D_fd; ++j) {
+                    lp += (double)c_w[j] * (double)yp[j];
+                    lm += (double)c_w[j] * (double)ym[j];
+                }
+                g_fd[d] = (float)((lp - lm) / (2.0 * (double)eps));
+            }
+
+            double n_ana = 0.0, n_fd = 0.0;
+            for (int d = 0; d < D_fd; ++d) {
+                n_ana += (double)g_ana[d] * (double)g_ana[d];
+                n_fd  += (double)g_fd[d]  * (double)g_fd[d];
+            }
+            float cos_fd = scar_test_cos_f32(g_ana, g_fd, (size_t)D_fd);
+            double ratio = sqrt(n_fd) / fmax(sqrt(n_ana), 1e-12);
+            CHECK_TRUE(cos_fd > 0.999f && ratio >= 0.98 && ratio <= 1.02,
+                       "BUG-14/6A-1 2-tile Strang/Lie-Trotter dt central FD mismatch");
         }
-        float cos_fd = scar_test_cos_f32(g_ana, g_fd, (size_t)D_fd);
-        double ratio = sqrt(n_fd) / fmax(sqrt(n_ana), 1e-12);
-        CHECK_TRUE(cos_fd > 0.999f && ratio >= 0.98 && ratio <= 1.02,
-                   "BUG-14 2-tile Lie-Trotter dt central FD mismatch");
         free(u_f);
         free(v_f);
     }
@@ -1838,6 +1869,58 @@ static int test_gate7_m71_multicycle_and_goldenslice_adjoint(void) {
                 CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd_ply)),
                            "Gate 7d: --3d-out unwritable path was silently swallowed (exited 0)!");
                 unlink(p_3d_m);
+            }
+
+            /* Gate 7e (Wave 6A): Dual-Cone MoS + Polar 4-Step PointScarFlow 3D + sym_h8 Lean training & export parity */
+            {
+                ScarEngineConfig c6a;
+                scar_lean_default_config(&c6a, 64u);
+                c6a.num_cycles = 1u;
+                c6a.base_rank = 12u;
+                c6a.num_mos_experts = 4u;
+                c6a.mos_top_k = 2u;
+                c6a.mos_rank = 6u; /* r_tot = 24 > 16 -> exercises 2K-1 Palindromic Strang adjoint! */
+                c6a.enable_point_3d = 1u;
+                c6a.enable_mos_dual_cone = 1u;
+                const char* s6a = "Wave 6A Palindromic Strang + Dual-Cone MoS + Polar 4-Step PointScarFlow 3D!";
+                ScarLeanCpuTrainer* tr6 = NULL;
+                CHECK_TRUE(scar_lean_cpu_init_from_t0(&c6a, (const uint8_t*)s6a, strlen(s6a), NULL, &tr6) == 0 && tr6 != NULL,
+                           "Gate 7e Wave 6A Lean init failed");
+                ScarBusStateO1 st6;
+                CHECK_TRUE(scar_lean_cpu_bus_state_init(tr6, 1u, &st6) == 0, "Gate 7e bus init failed");
+                ScarLeanStepMetrics m0, m_last;
+                memset(&m0, 0, sizeof(m0));
+                memset(&m_last, 0, sizeof(m_last));
+                for (int s = 0; s < 6; ++s) {
+                    ScarLeanStepMetrics ms;
+                    CHECK_TRUE(scar_lean_cpu_train_step_no_grad(tr6, &st6, (const uint8_t*)s6a, NULL, 1u, (uint32_t)strlen(s6a),
+                                                                0.04f, 0.04f, &ms) == 0 &&
+                               scar_isfinite_f32(ms.loss_total) && scar_isfinite_f32(ms.loss_point_flow_3d) &&
+                               ms.loss_point_flow_3d >= 0.0f && ms.grad_norm > 0.0f,
+                               "Gate 7e Wave 6A Lean train step failed");
+                    if (s == 0) m0 = ms;
+                    m_last = ms;
+                }
+                CHECK_TRUE(m_last.loss_total < m0.loss_total, "Gate 7e Wave 6A loss did not descend");
+                char p6a[256];
+                CHECK_TRUE(scar_fmt_tmp_path(p6a, sizeof(p6a), "scar_g7e_6a_%d.sfield.scar", (int)getpid()) == 0,
+                           "Gate 7e tmp path");
+                unlink(p6a);
+                CHECK_TRUE(scar_lean_cpu_export_v9(tr6, p6a) == 0, "Gate 7e export v9 failed");
+                ScarCpuEngine* e6 = NULL;
+                CHECK_TRUE(scar_cpu_engine_load_mmap(p6a, NULL, &e6) == 0 && e6 != NULL, "Gate 7e reload v9 failed");
+                ScarEngineConfig g6;
+                CHECK_TRUE(scar_cpu_engine_get_config(e6, &g6) == 0 && g6.enable_mos_dual_cone == 1u && g6.enable_point_3d == 1u,
+                           "Gate 7e reload lost dual_cone or point_3d flag");
+                float z_w[64], xyz_out[16 * 3];
+                scar_build_harmonic_unit_frame_f32(z_w, 1, 64, 6006ULL);
+                CHECK_TRUE(scar_cpu_point_flow_3d_infer(e6, z_w, 16u, 4u, xyz_out) == 0 &&
+                           scar_test_all_finite_f32(xyz_out, 16u * 3u),
+                           "Gate 7e exported Polar 3D inference failed");
+                scar_cpu_engine_free(e6);
+                unlink(p6a);
+                scar_cpu_bus_state_free(&st6);
+                scar_lean_cpu_free(tr6);
             }
         }
 

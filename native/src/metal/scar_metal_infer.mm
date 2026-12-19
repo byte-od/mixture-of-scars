@@ -1579,7 +1579,10 @@ static void encode_sequence_window(
                              eng->desc_by_lid.count(lid_mkg) &&
                              eng->desc_by_lid.count(lid_mu) &&
                              eng->desc_by_lid.count(lid_ma) &&
-                             eng->desc_by_lid.count(lid_mb)) ? 1u : 0u;
+                             eng->desc_by_lid.count(lid_mb))
+                                ? (SCAR_MOS_EXEC_FLAG_ENABLED |
+                                   (c.enable_mos_dual_cone != 0u ? SCAR_MOS_EXEC_FLAG_DUAL_CONE : 0u))
+                                : 0u;
         HostCayleyMosParams cp = {};
         cp.D               = d_target;
         cp.d_pole          = d_partner;

@@ -723,6 +723,7 @@ static int scar_lean_mos_fwd_factors(
     uint32_t top_k,
     const float* h_cond_pole,
     const float* cond_ab,
+    int dual_cone,
     float* u_append,
     float* v_append,
     int out_best_e[SCAR_MOS_MAX_TOPK],
@@ -739,15 +740,15 @@ static int scar_lean_mos_fwd_factors(
         mos->poles.poles, mos->kg_f32, mos->u_2bit, mos->a_2bit, mos->b_2bit,
         mos->num_experts, mos->mos_rank, top_k,
         h_cond_pole, mos->d_cond, cond_ab, mos->d_ab, mos->d_target,
-        u_append, v_append, out_best_e, out_best_g
+        dual_cone, u_append, v_append, out_best_e, out_best_g
     );
 }
 
 /*
  * L6 Exact 1-Step (-dt, reverse_strang=1) Conjugate Symplectic Lie Midpoint Adjoint:
- * Reuses scar_cayley_woodbury_schur_strang_step_f32 directly per reverse Strang tile (0 solver duplication!),
- * recovering x_prev and grad_x via exact orthogonal inverse R(-dt_tile), and computing exact midpoint
- * gradients (gu_out, gv_out) via m = 0.5*(x_prev + y), lambda = 0.5*(grad_x + grad_y)!
+ * Reuses scar_cayley_woodbury_schur_strang_step_f32 directly per reverse Strang substep (0 solver duplication!),
+ * supporting 2nd-order Palindromic Strang (2K-1 substeps with FP64 += accumulation on repeated tiles)
+ * and symmetric Lie-Trotter fallback when |dt| > SCAR_CAYLEY_STRANG_MAX_DT_F32!
  */
 static void scar_lean_cayley_adjoint_1step(
     float* io_x,                /* [D]: y_cur in -> reconstructed x_prev out */
@@ -761,7 +762,11 @@ static void scar_lean_cayley_adjoint_1step(
     float* gv_out,              /* [r_tot, D] */
     float* scratch_4d           /* [4 * D] */
 ) {
-    if (r_tot <= 0 || dt == 0.0f || D <= 0) {
+    if (r_tot > 0 && D > 0) {
+        if (gu_out != NULL) memset(gu_out, 0, (size_t)r_tot * (size_t)D * sizeof(float));
+        if (gv_out != NULL) memset(gv_out, 0, (size_t)r_tot * (size_t)D * sizeof(float));
+    }
+    if (r_tot <= 0 || dt == 0.0f || !scar_isfinite_f32(dt) || D <= 0) {
         return;
     }
     float* x_prev = scratch_4d;
@@ -769,11 +774,14 @@ static void scar_lean_cayley_adjoint_1step(
     float* mid_m  = scratch_4d + 2 * D;
     float* mid_lm = scratch_4d + 3 * D;
 
-    const int r_tile_max = SCAR_CAYLEY_R_TILE_MAX;
-    const int num_tiles  = (r_tot + r_tile_max - 1) / r_tile_max;
-    const float dt_tile  = dt;
+    const int r_tile_max   = SCAR_CAYLEY_R_TILE_MAX;
+    const int num_tiles    = (r_tot + r_tile_max - 1) / r_tile_max;
+    const int num_substeps = scar_core_cayley_strang_num_substeps(num_tiles, dt);
 
-    for (int t_idx = num_tiles - 1; t_idx >= 0; --t_idx) {
+    for (int step = 0; step < num_substeps; ++step) {
+        int t_idx = 0;
+        float dt_sub = 0.0f;
+        scar_core_cayley_strang_substep(num_tiles, step, 1, dt, &t_idx, &dt_sub);
         int r0 = t_idx * r_tile_max;
         int r  = r_tot - r0;
         if (r > r_tile_max) r = r_tile_max;
@@ -783,9 +791,9 @@ static void scar_lean_cayley_adjoint_1step(
         float* gu_tile      = gu_out + (size_t)r0 * (size_t)D;
         float* gv_tile      = gv_out + (size_t)r0 * (size_t)D;
 
-        /* Exact algebraic inverse R(-dt_tile) on both state and costate (since R(dt)^T == R(-dt)!) */
-        scar_cayley_woodbury_schur_strang_step_f32(io_x,  u_tile, v_tile, D, r, -dt_tile, 0, x_prev);
-        scar_cayley_woodbury_schur_strang_step_f32(io_gx, u_tile, v_tile, D, r, -dt_tile, 0, gx_prv);
+        /* Exact algebraic inverse R(-dt_sub) on both state and costate (since R(dt)^T == R(-dt)!) */
+        scar_cayley_woodbury_schur_strang_step_f32(io_x,  u_tile, v_tile, D, r, -dt_sub, 0, x_prev);
+        scar_cayley_woodbury_schur_strang_step_f32(io_gx, u_tile, v_tile, D, r, -dt_sub, 0, gx_prv);
 
         for (int d = 0; d < D; ++d) {
             mid_m[d]  = 0.5f * (io_x[d] + x_prev[d]);
@@ -804,8 +812,10 @@ static void scar_lean_cayley_adjoint_1step(
             float ulm = scar_simd_dot_f32(ui, mid_lm, D);
 
             for (int d = 0; d < D; ++d) {
-                gui[d] = scar_sanitize_f32(-dt_tile * (vm * mid_lm[d] - vlm * mid_m[d]));
-                gvi[d] = scar_sanitize_f32( dt_tile * (um * mid_lm[d] - ulm * mid_m[d]));
+                double dgu = -(double)dt_sub * ((double)vm * (double)mid_lm[d] - (double)vlm * (double)mid_m[d]);
+                double dgv =  (double)dt_sub * ((double)um * (double)mid_lm[d] - (double)ulm * (double)mid_m[d]);
+                gui[d] = scar_clamp_f64_to_f32((double)gui[d] + dgu);
+                gvi[d] = scar_clamp_f64_to_f32((double)gvi[d] + dgv);
             }
         }
 
@@ -821,6 +831,7 @@ static void scar_lean_mos_bwd_factors(
     const float best_g[SCAR_MOS_MAX_TOPK],
     const float* h_cond_pole,
     const float* cond_ab,
+    int dual_cone,
     const float* gu_mos,
     const float* gv_mos,
     float* g_h_cond_pole,
@@ -910,21 +921,60 @@ static void scar_lean_mos_bwd_factors(
         float raw_kap = mos->kg_f32[e];
         float raw_gam = mos->kg_f32[E + (uint32_t)e];
         float cos_sim = scar_simd_dot_f32(h_cond_pole, pole_e, (int)mos->d_cond);
-        if (!(scar_core_mos_effective_gate(cos_sim, raw_kap, raw_gam) > 0.0f)) continue;
-        float kap = fminf(SCAR_MOS_KAPPA_DORMANT_CEIL, fmaxf(SCAR_MOS_KAPPA_CLAMP_LO, raw_kap));
-        float gam = fminf(SCAR_MOS_GAMMA_READ_MAX, fmaxf(0.0f, raw_gam));
-        float cap_val = scar_c1_cap_resonance(cos_sim, kap);
-        float cap_der = scar_c1_cap_resonance_deriv(cos_sim, kap);
-        float denom_k = fmaxf(1.0f - kap, SCAR_CAP_RES_DENOM_MIN_F32);
-        float u_cap   = scar_core_clamp_unit_f32((cos_sim - kap) / denom_k);
 
-        mos->grad_kg[E + (uint32_t)e] += d_gate * cap_val;
-        mos->grad_kg[e]               += -d_gate * gam * cap_der * (1.0f - u_cap);
+        if (dual_cone != 0 && (mos->d_cond & 63u) == 0u) {
+            float h_mix_st[2048], p_mix_st[2048];
+            float* h_mix = (mos->d_cond <= 2048u) ? h_mix_st : (float*)malloc((size_t)mos->d_cond * sizeof(float));
+            float* p_mix = (mos->d_cond <= 2048u) ? p_mix_st : (float*)malloc((size_t)mos->d_cond * sizeof(float));
+            if (h_mix != NULL && p_mix != NULL) {
+                memcpy(h_mix, h_cond_pole, (size_t)mos->d_cond * sizeof(float));
+                for (uint32_t b64 = 0u; b64 < mos->d_cond; b64 += 64u) {
+                    scar_core_mos_rmix_block64_f32(h_mix + b64);
+                }
+                float c1 = scar_simd_dot_f32(h_mix, pole_e, (int)mos->d_cond);
+                float dg_dc0 = 0.0f, dg_dc1 = 0.0f, dg_dkap = 0.0f, dg_dgam = 0.0f;
+                float g_dc = scar_core_mos_dual_cone_gate_and_deriv(
+                    cos_sim, c1, raw_kap, raw_gam, &dg_dc0, &dg_dc1, &dg_dkap, &dg_dgam
+                );
+                if (g_dc > 0.0f) {
+                    mos->grad_kg[E + (uint32_t)e] += d_gate * dg_dgam;
+                    mos->grad_kg[e]               += d_gate * dg_dkap;
+                    float dc0 = d_gate * dg_dc0;
+                    float dc1 = d_gate * dg_dc1;
+                    if (dc0 != 0.0f) {
+                        scar_simd_axpy_f32(dc0, h_cond_pole, g_pole_e, (int)mos->d_cond);
+                        scar_simd_axpy_f32(dc0, pole_e, g_h_cond_pole, (int)mos->d_cond);
+                    }
+                    if (dc1 != 0.0f) {
+                        /* R_mix^T = -R_mix (exact skew-orthogonality of H_64 J_64 H_64!) */
+                        scar_simd_axpy_f32(dc1, h_mix, g_pole_e, (int)mos->d_cond);
+                        memcpy(p_mix, pole_e, (size_t)mos->d_cond * sizeof(float));
+                        for (uint32_t b64 = 0u; b64 < mos->d_cond; b64 += 64u) {
+                            scar_core_mos_rmix_block64_f32(p_mix + b64);
+                        }
+                        scar_simd_axpy_f32(-dc1, p_mix, g_h_cond_pole, (int)mos->d_cond);
+                    }
+                }
+            }
+            if (h_mix != NULL && h_mix != h_mix_st) free(h_mix);
+            if (p_mix != NULL && p_mix != p_mix_st) free(p_mix);
+        } else {
+            if (!(scar_core_mos_effective_gate(cos_sim, raw_kap, raw_gam) > 0.0f)) continue;
+            float kap = fminf(SCAR_MOS_KAPPA_DORMANT_CEIL, fmaxf(SCAR_MOS_KAPPA_CLAMP_LO, raw_kap));
+            float gam = fminf(SCAR_MOS_GAMMA_READ_MAX, fmaxf(0.0f, raw_gam));
+            float cap_val = scar_c1_cap_resonance(cos_sim, kap);
+            float cap_der = scar_c1_cap_resonance_deriv(cos_sim, kap);
+            float denom_k = fmaxf(1.0f - kap, SCAR_CAP_RES_DENOM_MIN_F32);
+            float u_cap   = scar_core_clamp_unit_f32((cos_sim - kap) / denom_k);
 
-        float d_cos = d_gate * gam * cap_der;
-        if (d_cos != 0.0f) {
-            scar_simd_axpy_f32(d_cos, h_cond_pole, g_pole_e, (int)mos->d_cond);
-            scar_simd_axpy_f32(d_cos, pole_e, g_h_cond_pole, (int)mos->d_cond);
+            mos->grad_kg[E + (uint32_t)e] += d_gate * cap_val;
+            mos->grad_kg[e]               += -d_gate * gam * cap_der * (1.0f - u_cap);
+
+            float d_cos = d_gate * gam * cap_der;
+            if (d_cos != 0.0f) {
+                scar_simd_axpy_f32(d_cos, h_cond_pole, g_pole_e, (int)mos->d_cond);
+                scar_simd_axpy_f32(d_cos, pole_e, g_h_cond_pole, (int)mos->d_cond);
+            }
         }
     }
     if (a_tmp != NULL && a_tmp != a_stack) {
@@ -1229,7 +1279,7 @@ static void scar_lean_l8_update_e8_op(
                     float qmc = qmc_amp * scar_noble8_kronecker_dither(step_seed, o, (b64 << 6) + k);
                     cand8[d] = lu_old[d] + m_blk[k] + qmc;
                 }
-                uint8_t new_code = scar_conway_sloane_encode_vec8_fast(cand8);
+                uint8_t new_code = scar_core_conway_sloane_encode_vec8_ex(cand8, 1);
                 if (new_code != old_code) {
                     const float* lu_new = lut_e8[new_code];
                     float align = 0.0f, jn2 = 0.0f;
@@ -1546,22 +1596,26 @@ static void scar_lean_train_optional_point3d_step(
     const uint32_t f3d_steps = 4u;
     const float dt = 1.0f / (float)f3d_steps;
 
-    size_t ws_fl = (size_t)B_f3d * (3ULL * dw + (size_t)SCAR_P3D_NUM_ANCHORS + 6ULL) +
-                   (size_t)n_pts * (3ULL + 2ULL * in_vel + 128ULL) + (size_t)dw + 64ULL;
+    size_t ws_fl = (size_t)B_f3d * (3ULL * dw + 2ULL * (size_t)SCAR_P3D_NUM_ANCHORS + 9ULL) +
+                   (size_t)n_pts * ((size_t)(f3d_steps + 1u) * 3ULL + 3ULL + 2ULL * in_vel + (size_t)f3d_steps * 128ULL) +
+                   (size_t)dw + 64ULL;
     float* ws = (float*)calloc(ws_fl, sizeof(float));
     if (!ws) return;
 
-    float* zw_raw = ws;
-    float* zw_u   = zw_raw + (size_t)B_f3d * dw;
-    float* w_cap  = zw_u   + (size_t)B_f3d * dw;
-    float* cent   = w_cap  + (size_t)B_f3d * (size_t)SCAR_P3D_NUM_ANCHORS;
-    float* pts    = cent   + (size_t)B_f3d * 3u;
-    float* vin    = pts    + (size_t)n_pts * 3u;
-    float* vout   = vin    + (size_t)n_pts * in_vel;
-    float* gv     = vout   + (size_t)n_pts * 64u;
-    float* dx     = gv     + (size_t)n_pts * 64u;
-    float* gzw_u  = dx     + (size_t)n_pts * in_vel;
-    float* gzr    = gzw_u  + (size_t)B_f3d * dw;
+    float* zw_raw    = ws;
+    float* zw_u      = zw_raw    + (size_t)B_f3d * dw;
+    float* w_cap     = zw_u      + (size_t)B_f3d * dw;
+    float* g_wcap    = w_cap     + (size_t)B_f3d * (size_t)SCAR_P3D_NUM_ANCHORS;
+    float* cent      = g_wcap    + (size_t)B_f3d * (size_t)SCAR_P3D_NUM_ANCHORS;
+    float* g_cent    = cent      + (size_t)B_f3d * 3u;
+    float* pts_hist  = g_cent    + (size_t)B_f3d * 3u;                               /* [f3d_steps+1, n_pts, 3] */
+    float* g_pt      = pts_hist  + (size_t)(f3d_steps + 1u) * (size_t)n_pts * 3u;    /* [n_pts, 3] */
+    float* vin       = g_pt      + (size_t)n_pts * 3u;                               /* [n_pts, in_vel] */
+    float* vout_hist = vin       + (size_t)n_pts * in_vel;                           /* [f3d_steps, n_pts, 64] */
+    float* gv_hist   = vout_hist + (size_t)f3d_steps * (size_t)n_pts * 64u;          /* [f3d_steps, n_pts, 64] */
+    float* dx        = gv_hist   + (size_t)f3d_steps * (size_t)n_pts * 64u;          /* [n_pts, in_vel] */
+    float* gzw_u     = dx        + (size_t)n_pts * in_vel;
+    float* gzr       = gzw_u     + (size_t)B_f3d * dw;
 
     const float* p_world = tr->point3d_poles.poles;
     const float* p_dirs3 = tr->point3d_dirs3;
@@ -1592,15 +1646,19 @@ static void scar_lean_train_optional_point3d_step(
         }
 
         for (uint32_t i = 0u; i < pts_per_b; ++i) {
-            scar_core_p3d_fibonacci_s2_point(i, pts_per_b, pts + ((size_t)b * pts_per_b + i) * 3u);
+            scar_core_p3d_fibonacci_s2_point(i, pts_per_b, pts_hist + ((size_t)b * pts_per_b + i) * 3u);
         }
     }
 
+    /* Forward 4-step Polar R_+ x S^2 + Smooth Tsallis-1.5 OT integration (recording pts_hist & vout_hist) */
     for (uint32_t st = 0u; st < f3d_steps; ++st) {
         float tau = (float)st * dt;
+        const float* pts_cur = pts_hist + (size_t)st * (size_t)n_pts * 3u;
+        float* pts_nxt       = pts_hist + (size_t)(st + 1u) * (size_t)n_pts * 3u;
+        float* vout_st       = vout_hist + (size_t)st * (size_t)n_pts * 64u;
         for (uint32_t k = 0u; k < n_pts; ++k) {
             uint32_t b = k / pts_per_b;
-            const float* pt = pts + (size_t)k * 3u;
+            const float* pt = pts_cur + (size_t)k * 3u;
             float* in_row = vin + (size_t)k * in_vel;
             memcpy(in_row, zw_u + (size_t)b * dw, dw * sizeof(float));
             float* emb64 = in_row + dw;
@@ -1610,63 +1668,94 @@ static void scar_lean_train_optional_point3d_step(
         scar_simd_e8_ternary_gemm_f32(
             vin, tr->point3d_vel.codes_u8, tr->point3d_vel.tern_a, tr->point3d_vel.tern_b,
             signs_in, tr->point3d_vel.desc_e8->tau_base, tr->point3d_vel.desc_e8->gamma_scar,
-            vout, (int)n_pts, 64, (int)in_vel, (int)tr->point3d_vel.rank
+            vout_st, (int)n_pts, 64, (int)in_vel, (int)tr->point3d_vel.rank
         );
+        memcpy(pts_nxt, pts_cur, (size_t)n_pts * 3u * sizeof(float));
         for (uint32_t k = 0u; k < n_pts; ++k) {
             uint32_t b = k / pts_per_b;
-            float* pt = pts + (size_t)k * 3u;
-            const float* vf = vout + (size_t)k * 64u;
+            float* pt = pts_nxt + (size_t)k * 3u;
+            const float* vf = vout_st + (size_t)k * 64u;
             const float* wc = w_cap + (size_t)b * (size_t)SCAR_P3D_NUM_ANCHORS;
             const float* cb = cent  + (size_t)b * 3u;
             scar_point3d_ot_e8_step_f32(pt, vf, p_dirs3, wc, cb, dt);
         }
     }
 
+    /* Final Chamfer-OT loss & initial terminal adjoint g_pt = dL/d(pt^{(4)}) */
     double loss_sum = 0.0;
     float inv_npts = 1.0f / (float)n_pts;
+    const float* pts_final = pts_hist + (size_t)f3d_steps * (size_t)n_pts * 3u;
     for (uint32_t k = 0u; k < n_pts; ++k) {
         uint32_t b = k / pts_per_b;
-        const float* pt = pts + (size_t)k * 3u;
+        const float* pt = pts_final + (size_t)k * 3u;
         const float* wc = w_cap + (size_t)b * (size_t)SCAR_P3D_NUM_ANCHORS;
         const float* cb = cent  + (size_t)b * 3u;
-        int near_m = 0;
-        float best_d2 = FLT_MAX;
+        float gwc_k[SCAR_P3D_NUM_ANCHORS];
+        float gcen_k[3];
+        loss_sum += (double)scar_p3d_terminal_ot_loss_and_grad_f32(
+            pt, p_dirs3, wc, cb, inv_npts,
+            g_pt + (size_t)k * 3u, gwc_k, gcen_k
+        );
         for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
-            float dxm = pt[0] - p_dirs3[m * 3 + 0];
-            float dym = pt[1] - p_dirs3[m * 3 + 1];
-            float dzm = pt[2] - p_dirs3[m * 3 + 2];
-            float d2  = dxm * dxm + dym * dym + dzm * dzm - 0.15f * wc[m];
-            if (d2 < best_d2) { best_d2 = d2; near_m = m; }
+            g_wcap[(size_t)b * (size_t)SCAR_P3D_NUM_ANCHORS + (size_t)m] += gwc_k[m];
         }
-        float tx = SCAR_P3D_OT_ANCHOR_W * p_dirs3[near_m * 3 + 0] + SCAR_P3D_OT_CENTROID_W * cb[0];
-        float ty = SCAR_P3D_OT_ANCHOR_W * p_dirs3[near_m * 3 + 1] + SCAR_P3D_OT_CENTROID_W * cb[1];
-        float tz = SCAR_P3D_OT_ANCHOR_W * p_dirs3[near_m * 3 + 2] + SCAR_P3D_OT_CENTROID_W * cb[2];
-        float ex = pt[0] - tx, ey = pt[1] - ty, ez = pt[2] - tz;
-        loss_sum += 0.5 * (double)(ex * ex + ey * ey + ez * ez);
+        g_cent[b * 3u + 0u] += gcen_k[0];
+        g_cent[b * 3u + 1u] += gcen_k[1];
+        g_cent[b * 3u + 2u] += gcen_k[2];
+    }
+    *out_loss_3d = (float)loss_sum;
 
-        float sc_v = SCAR_P3D_VEL_E8_W * dt * inv_npts / (float)SCAR_P3D_E8_OUT_CHUNKS;
-        float* gv_k = gv + (size_t)k * 64u;
-        for (uint32_t j = 0u; j < SCAR_P3D_E8_OUT_CHUNKS; ++j) {
-            gv_k[j * 3u + 0u] = sc_v * ex;
-            gv_k[j * 3u + 1u] = sc_v * ey;
-            gv_k[j * 3u + 2u] = sc_v * ez;
+    /* Exact Full 4-Step Reverse Adjoint (st = 3 .. 0) without mutating point3d_vel weights mid-loop! */
+    for (int st = (int)f3d_steps - 1; st >= 0; --st) {
+        float tau = (float)st * dt;
+        const float* pts_in_st = pts_hist  + (size_t)st * (size_t)n_pts * 3u;
+        const float* vout_st   = vout_hist + (size_t)st * (size_t)n_pts * 64u;
+        float* gv_st           = gv_hist   + (size_t)st * (size_t)n_pts * 64u;
+
+        for (uint32_t k = 0u; k < n_pts; ++k) {
+            uint32_t b = k / pts_per_b;
+            float g_pt_prev[3] = {0.0f, 0.0f, 0.0f};
+            scar_p3d_polar_ot_e8_step_bwd_f32(
+                pts_in_st + (size_t)k * 3u,
+                vout_st   + (size_t)k * 64u,
+                p_dirs3,
+                w_cap     + (size_t)b * (size_t)SCAR_P3D_NUM_ANCHORS,
+                cent      + (size_t)b * 3u,
+                dt,
+                g_pt      + (size_t)k * 3u,
+                g_pt_prev,
+                gv_st     + (size_t)k * 64u,
+                g_wcap    + (size_t)b * (size_t)SCAR_P3D_NUM_ANCHORS,
+                g_cent    + (size_t)b * 3u
+            );
+            g_pt[k * 3u + 0u] = g_pt_prev[0];
+            g_pt[k * 3u + 1u] = g_pt_prev[1];
+            g_pt[k * 3u + 2u] = g_pt_prev[2];
         }
-        /* Centroid OT pullback into point3d_poles [16, dw] and zw_u via exact Tsallis-1.5 Jacobian */
-        float gcx = -SCAR_P3D_OT_CENTROID_W * inv_npts * ex;
-        float gcy = -SCAR_P3D_OT_CENTROID_W * inv_npts * ey;
-        float gcz = -SCAR_P3D_OT_CENTROID_W * inv_npts * ez;
-        const float* zu = zw_u + (size_t)b * dw;
+
+        scar_lean_e8_ternary_input_bwd(&tr->point3d_vel, signs_in, gv_st, (int)n_pts, dx);
+        for (uint32_t k = 0u; k < n_pts; ++k) {
+            uint32_t b = k / pts_per_b;
+            const float* dx_k = dx + (size_t)k * in_vel;
+            scar_simd_axpy_f32(0.10f, dx_k, gzw_u + (size_t)b * dw, (int)dw);
+            /* Pullback dx[:, dw:dw+64] through unit_row_2e(harmonic_embed64(pt_in, tau)) into g_pt! */
+            scar_p3d_harmonic_embed64_bwd_f32(pts_in_st + (size_t)k * 3u, tau, dx_k + dw, g_pt + (size_t)k * 3u);
+        }
+    }
+
+    /* Pullback combined g_cent + g_wcap through Tsallis-1.5 w_cap16 into point3d_poles & zw_u */
+    for (uint32_t b = 0u; b < B_f3d; ++b) {
+        const float* zu = zw_u   + (size_t)b * dw;
+        const float* wc = w_cap  + (size_t)b * (size_t)SCAR_P3D_NUM_ANCHORS;
+        const float* gwc = g_wcap + (size_t)b * (size_t)SCAR_P3D_NUM_ANCHORS;
+        const float* gc  = g_cent + (size_t)b * 3u;
         float u_m[SCAR_P3D_NUM_ANCHORS];
         float sq_m[SCAR_P3D_NUM_ANCHORS];
         float sum_sq = 0.0f;
         float sum_sq_u = 0.0f;
         for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
-            if (wc[m] <= 0.0f) {
-                u_m[m] = 0.0f;
-                sq_m[m] = 0.0f;
-                continue;
-            }
-            u_m[m] = gcx * p_dirs3[m * 3 + 0] + gcy * p_dirs3[m * 3 + 1] + gcz * p_dirs3[m * 3 + 2];
+            if (wc[m] <= 0.0f) { u_m[m] = 0.0f; sq_m[m] = 0.0f; continue; }
+            u_m[m] = gc[0] * p_dirs3[m * 3 + 0] + gc[1] * p_dirs3[m * 3 + 1] + gc[2] * p_dirs3[m * 3 + 2] + gwc[m];
             sq_m[m] = sqrtf(wc[m]);
             sum_sq += sq_m[m];
             sum_sq_u += sq_m[m] * u_m[m];
@@ -1678,25 +1767,36 @@ static void scar_lean_train_optional_point3d_step(
             scar_simd_axpy_f32(gw, zu, tr->point3d_poles.grad + (size_t)m * dw, (int)dw);
             scar_simd_axpy_f32(gw, p_world + (size_t)m * dw, gzw_u + (size_t)b * dw, (int)dw);
         }
-    }
-    *out_loss_3d = (float)(loss_sum * (double)inv_npts);
 
-    scar_lean_e8_ternary_input_bwd(&tr->point3d_vel, signs_in, gv, (int)n_pts, dx);
-    for (uint32_t k = 0u; k < n_pts; ++k) {
-        uint32_t b = k / pts_per_b;
-        scar_simd_axpy_f32(0.10f, dx + (size_t)k * in_vel, gzw_u + (size_t)b * dw, (int)dw);
-    }
-    for (uint32_t b = 0u; b < B_f3d; ++b) {
         uint32_t p0 = pulse_offsets[b], p1 = pulse_offsets[b + 1u];
         uint32_t np = (p1 > p0) ? (p1 - p0) : 1u;
         float inv_np = 1.0f / (float)np;
-        scar_unit_row_bwd_2e_f32(zw_raw + (size_t)b * dw, zw_u + (size_t)b * dw, gzw_u + (size_t)b * dw, gzr, (int)dw, SCAR_UNIT_NORM_EPS_F32);
+        scar_unit_row_bwd_2e_f32(zw_raw + (size_t)b * dw, zu, gzw_u + (size_t)b * dw, gzr, (int)dw, SCAR_UNIT_NORM_EPS_F32);
         for (uint32_t p = p0; p < p1; ++p) {
             scar_simd_axpy_f32(inv_np, gzr, ghw_p + (size_t)p * dw, (int)dw);
         }
     }
-    /* Accumulate velocity E8 + 2-bit ternary scar step directly using (vin, gv) before freeing ws */
-    scar_lean_l8_update_e8_op(&tr->point3d_vel, signs_in, vin, gv, (int)n_pts, lr_e8, tr->step_count ^ 0x3D3ULL, io_e8_jumps, io_tern_flips, io_grad_sq_sum);
+
+    /* Update point3d_vel across all 4 steps AFTER all 4 bwd_x calls complete (zero mid-adjoint weight mutation!) */
+    for (uint32_t st = 0u; st < f3d_steps; ++st) {
+        float tau = (float)st * dt;
+        const float* pts_in_st = pts_hist + (size_t)st * (size_t)n_pts * 3u;
+        const float* gv_st     = gv_hist  + (size_t)st * (size_t)n_pts * 64u;
+        for (uint32_t k = 0u; k < n_pts; ++k) {
+            uint32_t b = k / pts_per_b;
+            const float* pt = pts_in_st + (size_t)k * 3u;
+            float* in_row = vin + (size_t)k * in_vel;
+            memcpy(in_row, zw_u + (size_t)b * dw, dw * sizeof(float));
+            float* emb64 = in_row + dw;
+            scar_core_p3d_harmonic_embed64(pt[0], pt[1], pt[2], tau, emb64);
+            scar_unit_row_2e_f32(emb64, emb64, 64, SCAR_UNIT_NORM_EPS_F32);
+        }
+        scar_lean_l8_update_e8_op(
+            &tr->point3d_vel, signs_in, vin, gv_st, (int)n_pts,
+            lr_e8 * dt, (tr->step_count ^ 0x3D3ULL) + (uint64_t)st * 31ULL,
+            io_e8_jumps, io_tern_flips, io_grad_sq_sum
+        );
+    }
     free(ws);
 }
 
@@ -2247,6 +2347,7 @@ int scar_lean_cpu_train_step_no_grad(
             int dummy_e[SCAR_MOS_MAX_TOPK]; float dummy_g[SCAR_MOS_MAX_TOPK];
             int r_mos = scar_lean_mos_fwd_factors(
                 &cs->mos_f, tk, hw_p + (size_t)p * dw, cond_buf + (size_t)a * in_ff,
+                (tr->cfg.enable_mos_dual_cone != 0u) ? 1 : 0,
                 u_tot + (size_t)r_cur * df, v_tot + (size_t)r_cur * df, dummy_e, dummy_g
             );
             if (r_cur + r_mos > 0) {
@@ -2284,6 +2385,7 @@ int scar_lean_cpu_train_step_no_grad(
             int dummy_e[SCAR_MOS_MAX_TOPK]; float dummy_g[SCAR_MOS_MAX_TOPK];
             int r_mos = scar_lean_mos_fwd_factors(
                 &cs->mos_w, tk, hf_p + (size_t)p * df, cond_buf + (size_t)a * in_fw,
+                (tr->cfg.enable_mos_dual_cone != 0u) ? 1 : 0,
                 u_tot + (size_t)r_cur * dw, v_tot + (size_t)r_cur * dw, dummy_e, dummy_g
             );
             if (r_cur + r_mos > 0) {
@@ -2626,6 +2728,7 @@ int scar_lean_cpu_train_step_no_grad(
             int best_e[SCAR_MOS_MAX_TOPK]; float best_g[SCAR_MOS_MAX_TOPK];
             int r_mos = scar_lean_mos_fwd_factors(
                 &cs->mos_w, tk, hf_p + (size_t)p * df, cond_buf + (size_t)a * in_fw,
+                (tr->cfg.enable_mos_dual_cone != 0u) ? 1 : 0,
                 u_tot + (size_t)r_cur * dw, v_tot + (size_t)r_cur * dw, best_e, best_g
             );
             if (r_cur + r_mos > 0) {
@@ -2644,6 +2747,7 @@ int scar_lean_cpu_train_step_no_grad(
                     scar_lean_mos_bwd_factors(
                         &cs->mos_w, best_e, best_g,
                         hf_p + (size_t)p * df, cond_buf + (size_t)a * in_fw,
+                        (tr->cfg.enable_mos_dual_cone != 0u) ? 1 : 0,
                         gu_tot + (size_t)r_cur * dw, gv_tot + (size_t)r_cur * dw,
                         ghf_p + (size_t)p * df, g_cond_ab, cayley_scratch
                     );
@@ -2699,6 +2803,7 @@ int scar_lean_cpu_train_step_no_grad(
             int best_e[SCAR_MOS_MAX_TOPK]; float best_g[SCAR_MOS_MAX_TOPK];
             int r_mos = scar_lean_mos_fwd_factors(
                 &cs->mos_f, tk, hw_p + (size_t)p * dw, cond_buf + (size_t)a * in_ff,
+                (tr->cfg.enable_mos_dual_cone != 0u) ? 1 : 0,
                 u_tot + (size_t)r_cur * df, v_tot + (size_t)r_cur * df, best_e, best_g
             );
             if (r_cur + r_mos > 0) {
@@ -2717,6 +2822,7 @@ int scar_lean_cpu_train_step_no_grad(
                     scar_lean_mos_bwd_factors(
                         &cs->mos_f, best_e, best_g,
                         hw_p + (size_t)p * dw, cond_buf + (size_t)a * in_ff,
+                        (tr->cfg.enable_mos_dual_cone != 0u) ? 1 : 0,
                         gu_tot + (size_t)r_cur * df, gv_tot + (size_t)r_cur * df,
                         ghw_p + (size_t)p * dw, g_cond_ab, cayley_scratch
                     );

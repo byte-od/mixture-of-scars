@@ -682,6 +682,7 @@ int scar_mos_append_factors_f32(
     const float* cond_ab,       /* [d_ab] */
     uint32_t d_ab,
     uint32_t d_target,
+    int dual_cone,              /* 0 = unilateral cap, 1 = Wave 6A Block-64 Dual-Cone MoS */
     float* u_append,            /* [k_cap * mos_rank, d_target] */
     float* v_append,            /* [k_cap * mos_rank, d_target] */
     int* out_best_e_opt,        /* optional [SCAR_MOS_MAX_TOPK] */
@@ -902,7 +903,7 @@ int scar_ghost_arena_verify_header(
     ScarGhostArenaHeader* out_hdr
 );
 
-/* Single-source PointScarFlow 3D OT anchor + 21-chunk E8 Euler integration step (CPU & Lean C99) */
+/* Single-source PointScarFlow 3D Polar R_+ x S^2 + Smooth Tsallis-1.5 OT + E8 step (delegates 100% DRY!) */
 static inline void scar_point3d_ot_e8_step_f32(
     float* pt,
     const float* vf64,
@@ -911,33 +912,7 @@ static inline void scar_point3d_ot_e8_step_f32(
     const float* target_centroid,
     float dt
 ) {
-    float ptx = scar_sanitize_f32(pt[0]);
-    float pty = scar_sanitize_f32(pt[1]);
-    float ptz = scar_sanitize_f32(pt[2]);
-    int near_m = 0;
-    float best_dot = -FLT_MAX;
-    for (int m = 0; m < (int)SCAR_P3D_NUM_ANCHORS; ++m) {
-        float d3 = scar_sanitize_f32(ptx * p_dirs3[m * 3 + 0] + pty * p_dirs3[m * 3 + 1] + ptz * p_dirs3[m * 3 + 2]);
-        float weighted = d3 + SCAR_P3D_ANCHOR_CAP_W * w_cap[m];
-        if (weighted > best_dot) {
-            best_dot = weighted;
-            near_m = m;
-        }
-    }
-    float vx_ot = SCAR_P3D_OT_ANCHOR_W * (p_dirs3[near_m * 3 + 0] - ptx) + SCAR_P3D_OT_CENTROID_W * (target_centroid[0] - ptx);
-    float vy_ot = SCAR_P3D_OT_ANCHOR_W * (p_dirs3[near_m * 3 + 1] - pty) + SCAR_P3D_OT_CENTROID_W * (target_centroid[1] - pty);
-    float vz_ot = SCAR_P3D_OT_ANCHOR_W * (p_dirs3[near_m * 3 + 2] - ptz) + SCAR_P3D_OT_CENTROID_W * (target_centroid[2] - ptz);
-
-    const float inv_chunks = 1.0f / (float)SCAR_P3D_E8_OUT_CHUNKS;
-    float vx_e8 = 0.0f, vy_e8 = 0.0f, vz_e8 = 0.0f;
-    for (uint32_t j = 0u; j < SCAR_P3D_E8_OUT_CHUNKS; ++j) {
-        vx_e8 += inv_chunks * scar_sanitize_f32(vf64[j * 3u + 0u]);
-        vy_e8 += inv_chunks * scar_sanitize_f32(vf64[j * 3u + 1u]);
-        vz_e8 += inv_chunks * scar_sanitize_f32(vf64[j * 3u + 2u]);
-    }
-    pt[0] = scar_sanitize_f32(ptx + dt * scar_sanitize_f32(SCAR_P3D_VEL_OT_W * vx_ot + SCAR_P3D_VEL_E8_W * scar_sanitize_f32(vx_e8)));
-    pt[1] = scar_sanitize_f32(pty + dt * scar_sanitize_f32(SCAR_P3D_VEL_OT_W * vy_ot + SCAR_P3D_VEL_E8_W * scar_sanitize_f32(vy_e8)));
-    pt[2] = scar_sanitize_f32(ptz + dt * scar_sanitize_f32(SCAR_P3D_VEL_OT_W * vz_ot + SCAR_P3D_VEL_E8_W * scar_sanitize_f32(vz_e8)));
+    scar_core_p3d_polar_ot_e8_step_f32(pt, vf64, p_dirs3, w_cap, target_centroid, dt);
 }
 
 /* Single-source scale-invariant Block-64 Kalman nullspace projector:

@@ -302,14 +302,27 @@ SCAR_DEV double scar_dev_e8_lut_score_f64(const double x_reg[8], int c, double* 
     return dot - half_n2;
 }
 
-SCAR_DEV uint8_t scar_dev_encode_e8_lut_f64(const float* x8, int prefer_old, uint8_t old_c) {
+SCAR_DEV int scar_dev_is_exact_legacy_h8_241(const float x8[8]) {
+    double d2_241 = 0.0;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        double dk = (double)scar_dev_sanitize(x8[k]) - (double)c_lut_e8[241][k];
+        d2_241 += dk * dk;
+    }
+    return (d2_241 <= 1e-12) ? 1 : 0;
+}
+
+SCAR_DEV uint8_t scar_dev_encode_e8_lut_f64(const float* x8, int prefer_old, uint8_t old_c, int sym_h8 = 1) {
     float x_f[8];
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
         x_f[k] = scar_dev_sanitize(x8[k]);
     }
-    uint8_t best_c = scar_core_conway_sloane_encode_vec8(x_f);
-    if (!prefer_old || best_c == old_c) {
+    if (sym_h8 != 0 && prefer_old != 0 && old_c == 241u && scar_dev_is_exact_legacy_h8_241(x_f)) {
+        return 241u;
+    }
+    uint8_t best_c = scar_core_conway_sloane_encode_vec8_ex(x_f, sym_h8);
+    if (!prefer_old || best_c == old_c || (sym_h8 != 0 && old_c == 241u)) {
         return best_c;
     }
     double x_reg[8];
@@ -328,15 +341,20 @@ SCAR_DEV uint8_t scar_dev_encode_e8_lut_f64(const float* x8, int prefer_old, uin
 }
 
 /* Law-6 pure-.shared octad loader -> canonical O(8) fast FP32 Conway-Sloane E8 encoder
- * (with automatic 0-mismatch exact FP64 fallback for extremes & near-ties; 64x ALU on L4/T4!) */
-SCAR_DEV uint8_t scar_dev_encode_e8_smem_octad(const float s_wrot[64], int oct) {
+ * (with automatic 0-mismatch exact FP64 fallback for extremes & near-ties; 64x ALU on L4/T4!).
+ * Wave 6A (V1.2): sym_h8=1 skips asymmetric code 241 (+1.5*h0) in training while preserving exact
+ * zero-residual legacy checkpoints (prev_code == 241 && d2_241 <= 1e-12). */
+SCAR_DEV uint8_t scar_dev_encode_e8_smem_octad(const float s_wrot[64], int oct, int sym_h8 = 1, uint8_t prev_code = 0u) {
     float x8[8];
     int base = oct << 3;
     #pragma unroll
     for (int k = 0; k < 8; ++k) {
         x8[k] = s_wrot[base + k];
     }
-    return scar_core_conway_sloane_encode_vec8_fast_f32(x8);
+    if (sym_h8 != 0 && prev_code == 241u && scar_dev_is_exact_legacy_h8_241(x8)) {
+        return 241u;
+    }
+    return scar_core_conway_sloane_encode_vec8_fast_f32_ex(x8, sym_h8);
 }
 
 /* scar_dev_quant_clamped_rn is defined canonically in scar_cuda_common.cuh */
@@ -357,7 +375,7 @@ __global__ void scar_e8_encode_vec8_kernel(
     for (size_t idx8 = (size_t)blockIdx.x * (size_t)blockDim.x + (size_t)threadIdx.x;
          idx8 < total_vec8;
          idx8 += (size_t)gridDim.x * (size_t)blockDim.x) {
-        d_codes[idx8] = scar_dev_encode_e8_lut_f64(d_w_rot + (idx8 << 3), 0, 0u);
+        d_codes[idx8] = scar_dev_encode_e8_lut_f64(d_w_rot + (idx8 << 3), 0, 0u, 0);
     }
 }
 
@@ -4740,9 +4758,9 @@ __global__ void scar_uvv_commit_vernier_crystal_kernel(
 
             __shared__ uint8_t s_new_c0[8];
             if (tid < 8) {
-                uint8_t best_code0 = scar_dev_encode_e8_smem_octad(s_wrot, tid);
                 int g_byte = (b64 << 3) + tid;
                 uint8_t prev_code = d_codes_u8[(size_t)go * (size_t)i_bytes + (size_t)g_byte];
+                uint8_t best_code0 = scar_dev_encode_e8_smem_octad(s_wrot, tid, 1, prev_code);
                 s_new_c0[tid] = best_code0;
                 d_codes_u8[(size_t)go * (size_t)i_bytes + (size_t)g_byte] = best_code0;
                 if (best_code0 != prev_code) {
@@ -4799,9 +4817,9 @@ __global__ void scar_uvv_commit_vernier_crystal_kernel(
         /* 8 threads encode the 8 E8 octads in parallel via canonical O(8) Conway-Sloane (150x less FP64 compute!) */
         __shared__ uint8_t s_new_c[8];
         if (tid < 8) {
-            uint8_t best_code = scar_dev_encode_e8_smem_octad(s_wrot, tid);
             int g_byte = (b64 << 3) + tid;
             uint8_t prev_code = d_codes_u8[(size_t)go * (size_t)i_bytes + (size_t)g_byte];
+            uint8_t best_code = scar_dev_encode_e8_smem_octad(s_wrot, tid, 1, prev_code);
             s_new_c[tid] = best_code;
             d_codes_u8[(size_t)go * (size_t)i_bytes + (size_t)g_byte] = best_code;
             if (best_code != prev_code) {
@@ -6651,7 +6669,7 @@ __global__ void scar_uvv_fold_fast_scar_kernel(
                 if (use_joint_4bit) {
                     best_code = scar_dev_uvv_joint_e8_vernier4_min_mse(&s_wrot[tid << 3], prev_code, c_lut_e8);
                 } else {
-                    best_code = scar_dev_encode_e8_smem_octad(s_wrot, tid);
+                    best_code = scar_dev_encode_e8_smem_octad(s_wrot, tid, 1, prev_code);
                 }
                 d_codes_u8[(size_t)go * (size_t)i_bytes + (size_t)g_byte] = best_code;
                 if (best_code != prev_code) row_flips += 1u;
@@ -6871,7 +6889,7 @@ __global__ void scar_uvv_switch_gear_kernel(
                 if (tid < 8) {
                     int g_byte = (b << 3) + tid;
                     uint8_t prev_c = d_codes_u8[(size_t)go * (size_t)i_bytes + (size_t)g_byte];
-                    uint8_t best_c = scar_dev_encode_e8_smem_octad(s_wrot, tid);
+                    uint8_t best_c = scar_dev_encode_e8_smem_octad(s_wrot, tid, 1, prev_c);
                     s_new_c[tid] = best_c;
                     d_codes_u8[(size_t)go * (size_t)i_bytes + (size_t)g_byte] = best_c;
                     if (best_c != prev_c) row_flips += 1u;

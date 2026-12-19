@@ -1,6 +1,6 @@
 # Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`103` Estado 1 + `21` Estado 2 = `124` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`104` Estado 1 + `21` Estado 2 = `125` símbolos (`0` Estado 3)**
 
 ## Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
@@ -110,6 +110,7 @@
 | `SCAR_SZR6_V1_FLAG_AUTH` | `native/include/scar_codec_internal.h` | C11 / C++20 | Flag `SZR6 v1` de modo autenticado (`5×` em `scar_zarr3_codec.c`/tests) |
 | `SCAR_SZR6_V1_FLAG_RAW` | `native/include/scar_codec_internal.h` | C11 / C++20 | Flag `SZR6 v1` de bypass raw (`5×` em `scar_zarr3_codec.c`/tests) |
 | `scar_core_zarr_dtype_elem_bytes` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura `{1,2,4,8,16}` dos 14 dtypes `SZR6 v2` (`scar_scientific_nd_zarr.c` + `scar_test_common.h`) |
+| `SCAR_SFIELD_FLAG_MOS_DUAL_CONE` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Flag opt-in `0x40u` de roteamento `MoS` Dual-Cone Antitético em `.sfield.scar v9` (`scar_operator_core.c` + `scar_container.c` + `uvv_titan_engine.cu`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

@@ -120,9 +120,10 @@ static int cmd_info(const char* path) {
         int is_lean = (h.flags & SCAR_SFIELD_FLAG_LEAN_CORE) ? 1 : 0;
         int has_3d  = (h.flags & SCAR_SFIELD_FLAG_HAS_3D) ? 1 : 0;
         int prop_so2 = (h.flags & SCAR_SFIELD_FLAG_PROPER_TIME_SO2) ? 1 : 0;
-        printf("Container: .sfield.scar v%u | bytes=%zu | dims=(%u/%u/%u, k=%u) | cycles=%u | descs=%u | mos=%u | lean=%d | 3d=%d | prop_so2=%d | crc=%s\n",
+        int mos_dc   = (h.flags & SCAR_SFIELD_FLAG_MOS_DUAL_CONE) ? 1 : 0;
+        printf("Container: .sfield.scar v%u | bytes=%zu | dims=(%u/%u/%u, k=%u) | cycles=%u | descs=%u | mos=%u (dc=%d) | lean=%d | 3d=%d | prop_so2=%d | crc=%s\n",
                h.version, mv.byte_len, h.d_form, h.d_world, h.d_bus, h.d_key,
-               h.num_cycles, h.num_descriptors, h.num_mos_experts, is_lean, has_3d, prop_so2, ok ? "OK" : "FAIL");
+               h.num_cycles, h.num_descriptors, h.num_mos_experts, mos_dc, is_lean, has_3d, prop_so2, ok ? "OK" : "FAIL");
         rc = ok ? 0 : 2;
     } else if (mv.byte_len >= 64u && memcmp(p, "USCARv2\0", 8u) == 0) {
         UScarHeaderV2 h;

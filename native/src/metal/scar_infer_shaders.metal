@@ -3575,7 +3575,7 @@ kernel void k_cayley_mos_schur_strang_indirect(
     uint rb  = cp.base_rank;
     uint r_cur = (cp.base_active != 0u) ? min(rb, 48u) : 0u;
 
-    /* ~29.19 KiB SRAM total (<= 32 KiB Apple Silicon limit) */
+    /* ~29.44 KiB SRAM total (30,148 B <= 32 KiB Apple Silicon limit) */
     threadgroup float s_x[2048];
     threadgroup float s_cond_ab[4096];
     threadgroup float s_red[32];
@@ -3592,6 +3592,7 @@ kernel void k_cayley_mos_schur_strang_indirect(
     threadgroup uint  s_mos_row[64];
     threadgroup int   s_best_e[SCAR_MOS_MAX_TOPK];
     threadgroup float s_best_g[SCAR_MOS_MAX_TOPK];
+    threadgroup float s_rmix_blk[64];
     threadgroup uint  s_r_mos_cnt;
 
     device float* x_global = h_state + pid * D;
@@ -3609,12 +3610,13 @@ kernel void k_cayley_mos_schur_strang_indirect(
     if (tid == 0u) s_r_mos_cnt = 0u;
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    if (cp.has_mos != 0u && cp.num_mos_experts > 0u && cp.mos_rank > 0u && cp.mos_top_k > 0u) {
+    if ((cp.has_mos & SCAR_MOS_EXEC_FLAG_ENABLED) != 0u && cp.num_mos_experts > 0u && cp.mos_rank > 0u && cp.mos_top_k > 0u) {
         uint Dp  = cp.d_partner;
         uint Db  = cp.d_bus;
         uint Dab = Dp + Db;
         uint E   = cp.num_mos_experts;
         uint K   = min(min(cp.mos_top_k, SCAR_MOS_MAX_TOPK), E);
+        bool use_dc = ((cp.has_mos & SCAR_MOS_EXEC_FLAG_DUAL_CONE) != 0u) && ((cp.d_pole & 63u) == 0u);
 
         device const float* hp = h_partner + pid * Dp;
         device const float* hb = pulse_bus + pid * Db;
@@ -3628,14 +3630,46 @@ kernel void k_cayley_mos_schur_strang_indirect(
         uint num_simds = min(msl_num_simdgroups(tg_size), SCAR_MSL_MOS_CHUNK_SIMDS);
         for (uint e_base = 0u; e_base < E; e_base += num_simds) {
             uint e_cnt = min(num_simds, E - e_base);
-            if (simd_id < e_cnt) {
-                uint e = e_base + simd_id;
-                device const float* p_e = mos_poles + ulong(e) * ulong(cp.d_pole);
-                float cs_lane = 0.0f;
-                for (uint c = simd_lane; c < cp.d_pole; c += 32u) cs_lane += s_cond_ab[c] * p_e[c];
-                float cs = simd_sum(msl_sanitize_f32(cs_lane));
-                if (simd_lane == 0u) {
-                    s_mos_chunk_g[simd_id] = scar_core_mos_effective_gate(cs, mos_kg[e], mos_kg[E + e]);
+            if (!use_dc) {
+                if (simd_id < e_cnt) {
+                    uint e = e_base + simd_id;
+                    device const float* p_e = mos_poles + ulong(e) * ulong(cp.d_pole);
+                    float cs_lane = 0.0f;
+                    for (uint c = simd_lane; c < cp.d_pole; c += 32u) cs_lane += s_cond_ab[c] * p_e[c];
+                    float cs = simd_sum(msl_sanitize_f32(cs_lane));
+                    if (simd_lane == 0u) {
+                        s_mos_chunk_g[simd_id] = scar_core_mos_effective_gate(cs, mos_kg[e], mos_kg[E + e]);
+                    }
+                }
+            } else {
+                float c0_lane = 0.0f;
+                float c1_lane = 0.0f;
+                uint e_cur = (simd_id < e_cnt) ? (e_base + simd_id) : 0u;
+                device const float* p_e = mos_poles + ulong(e_cur) * ulong(cp.d_pole);
+                for (uint b64 = 0u; b64 < cp.d_pole; b64 += 64u) {
+                    if (tid == 0u) {
+                        float rmix64[64];
+                        for (uint k = 0u; k < 64u; ++k) rmix64[k] = s_cond_ab[b64 + k];
+                        scar_core_mos_rmix_block64_f32(rmix64);
+                        for (uint k = 0u; k < 64u; ++k) s_rmix_blk[k] = rmix64[k];
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                    if (simd_id < e_cnt) {
+                        uint k0 = simd_lane;
+                        uint k1 = simd_lane + 32u;
+                        float p0 = p_e[b64 + k0];
+                        float p1 = p_e[b64 + k1];
+                        c0_lane += s_cond_ab[b64 + k0] * p0 + s_cond_ab[b64 + k1] * p1;
+                        c1_lane += s_rmix_blk[k0]      * p0 + s_rmix_blk[k1]      * p1;
+                    }
+                    threadgroup_barrier(mem_flags::mem_threadgroup);
+                }
+                if (simd_id < e_cnt) {
+                    float c0 = simd_sum(msl_sanitize_f32(c0_lane));
+                    float c1 = simd_sum(msl_sanitize_f32(c1_lane));
+                    if (simd_lane == 0u) {
+                        s_mos_chunk_g[simd_id] = scar_core_mos_dual_cone_gate(c0, c1, mos_kg[e_cur], mos_kg[E + e_cur]);
+                    }
                 }
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3706,13 +3740,18 @@ kernel void k_cayley_mos_schur_strang_indirect(
     uint r_tot = r_cur + s_r_mos_cnt;
     if (r_tot == 0u) return;
 
-    /* 3. Lie-Trotter Tiling (r_tile_max = SCAR_CAYLEY_R_TILE_MAX) + 2x2 Schur Complement (scar_codec_simd.c:1204-1206) */
+    /* 3. Wave 6A (V2.2): 2nd-Order Palindromic Strang Tiling (r_tile_max = SCAR_CAYLEY_R_TILE_MAX) + 2x2 Schur */
+    if (cp.dt != 0.0f && scar_core_isfinite_f32(cp.dt)) {
     const uint kTile = uint(SCAR_CAYLEY_R_TILE_MAX);
-    uint num_tiles = (r_tot + (kTile - 1u)) / kTile;
-    float dt_tile  = cp.dt;
-    float alpha    = 0.5f * dt_tile;
+    int num_tiles    = int((r_tot + (kTile - 1u)) / kTile);
+    int num_substeps = scar_core_cayley_strang_num_substeps(num_tiles, cp.dt);
 
-    for (uint t_idx = 0u; t_idx < num_tiles; ++t_idx) {
+    for (int step = 0; step < num_substeps; ++step) {
+        int t_idx_i = 0;
+        float dt_sub = 0.0f;
+        scar_core_cayley_strang_substep(num_tiles, step, 0, cp.dt, &t_idx_i, &dt_sub);
+        uint t_idx = uint(t_idx_i);
+        float alpha = 0.5f * dt_sub;
         uint r0 = t_idx * kTile;
         uint rt = min(kTile, r_tot - r0);
 
@@ -3790,9 +3829,10 @@ kernel void k_cayley_mos_schur_strang_indirect(
                 float vi = msl_eval_uv_factor(true,  r0 + i, c, D, r_cur, rb, cp.mos_rank, uv_row, mos_u_2bit, mos_b_2bit, s_u_s1, s_u_s2, s_u_scale, s_v_s1, s_v_s2, s_v_scale, s_mos_row);
                 pz += ui * s_z1[i] - vi * s_z2[i];
             }
-            s_x[c] -= dt_tile * pz;
+            s_x[c] -= dt_sub * pz;
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
     }
 
     for (uint c = tid; c < D; c += tg_size) x_global[c] = s_x[c];
@@ -4193,42 +4233,15 @@ kernel void k_point_flow_3d_step(
     uint k                                     [[thread_position_in_grid]]
 ) {
     if (k >= pp.cnt) return;
-    device float* pt = xyz_inout + (pp.p0 + k) * 3u;
+    device float* pt_dev = xyz_inout + (pp.p0 + k) * 3u;
     device const float* vf = vel_out + k * 64u;
     device const float* p_dirs3 = point3d_poles + SCAR_P3D_NUM_ANCHORS * pp.d_world;
 
-    float px = msl_sanitize_f32(pt[0]);
-    float py = msl_sanitize_f32(pt[1]);
-    float pz = msl_sanitize_f32(pt[2]);
-    uint near_m = 0u;
-    float best_dot = -SCAR_FLT_MAX_F32;
-    for (uint m = 0u; m < SCAR_P3D_NUM_ANCHORS; ++m) {
-        float d3 = px * p_dirs3[m * 3u + 0u] + py * p_dirs3[m * 3u + 1u] + pz * p_dirs3[m * 3u + 2u];
-        float weighted = d3 + SCAR_P3D_ANCHOR_CAP_W * w_cap[m];
-        if (weighted > best_dot) {
-            best_dot = weighted;
-            near_m = m;
-        }
-    }
-
-    float vx_ot = SCAR_P3D_OT_ANCHOR_W * (p_dirs3[near_m * 3u + 0u] - px) + SCAR_P3D_OT_CENTROID_W * (target_centroid[0] - px);
-    float vy_ot = SCAR_P3D_OT_ANCHOR_W * (p_dirs3[near_m * 3u + 1u] - py) + SCAR_P3D_OT_CENTROID_W * (target_centroid[1] - py);
-    float vz_ot = SCAR_P3D_OT_ANCHOR_W * (p_dirs3[near_m * 3u + 2u] - pz) + SCAR_P3D_OT_CENTROID_W * (target_centroid[2] - pz);
-
-    const float inv_chunks = 1.0f / float(SCAR_P3D_E8_OUT_CHUNKS);
-    float vx_e8 = 0.0f, vy_e8 = 0.0f, vz_e8 = 0.0f;
-    for (uint j = 0u; j < SCAR_P3D_E8_OUT_CHUNKS; ++j) {
-        vx_e8 += inv_chunks * msl_sanitize_f32(vf[j * 3u + 0u]);
-        vy_e8 += inv_chunks * msl_sanitize_f32(vf[j * 3u + 1u]);
-        vz_e8 += inv_chunks * msl_sanitize_f32(vf[j * 3u + 2u]);
-    }
-    vx_e8 = msl_sanitize_f32(vx_e8);
-    vy_e8 = msl_sanitize_f32(vy_e8);
-    vz_e8 = msl_sanitize_f32(vz_e8);
-
-    pt[0] = msl_sanitize_f32(px + pp.dt * (SCAR_P3D_VEL_OT_W * vx_ot + SCAR_P3D_VEL_E8_W * vx_e8));
-    pt[1] = msl_sanitize_f32(py + pp.dt * (SCAR_P3D_VEL_OT_W * vy_ot + SCAR_P3D_VEL_E8_W * vy_e8));
-    pt[2] = msl_sanitize_f32(pz + pp.dt * (SCAR_P3D_VEL_OT_W * vz_ot + SCAR_P3D_VEL_E8_W * vz_e8));
+    float pt_loc[3] = { pt_dev[0], pt_dev[1], pt_dev[2] };
+    scar_core_p3d_polar_ot_e8_step_f32(pt_loc, vf, p_dirs3, w_cap, target_centroid, pp.dt);
+    pt_dev[0] = pt_loc[0];
+    pt_dev[1] = pt_loc[1];
+    pt_dev[2] = pt_loc[2];
 }
 
 /* ============================================================================
