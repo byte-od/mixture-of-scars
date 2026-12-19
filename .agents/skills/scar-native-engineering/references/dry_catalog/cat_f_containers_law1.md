@@ -1,6 +1,6 @@
 # Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`104` Estado 1 + `21` Estado 2 = `125` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`105` Estado 1 + `21` Estado 2 = `126` símbolos (`0` Estado 3)**
 
 ## Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
@@ -83,6 +83,7 @@
 | `scar_sfield_v9_validate_e8_scar_op` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Validador fail-closed de operador `E8 + TA/TB 2-bit` v9 |
 | `scar_sfield_v9_has_any_mos_desc` | `native/include/scar_operator_core.h` | C11 / C++20 | Varredura $\mathcal{O}(N_{\text{desc}})$ única de presença dos 10 descritores `MoS` em ciclos `0..M-1` |
 | `scar_sfield_v9_reconcile_mos_presence` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Reconciliador fail-closed único de flag `SCAR_SFIELD_FLAG_HAS_MOS` vs descritores `MoS` (CPU/Metal/CUDA) |
+| `scar_sfield_v9_reconcile_3d_presence` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Reconciliador fail-closed 1:1 único de flag `SCAR_SFIELD_FLAG_HAS_3D` vs descritores `POINT3D_*` (`memcpy` alignment-safe, preserva compat legada `rank==0`) |
 | `scar_sfield_v9_validate_mos_bank` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Validador fail-closed de banco `MoS` (5 descritores) v9 |
 | `scar_sfield_v9_verify_layout_bytes` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Verificador canônico Lei 1 de `.sfield.scar v9` (wrapper de `_ex`) |
 | `scar_sfield_v9_verify_layout_bytes_ex` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Verificador granular Lei 1 (magic/CRC/disjunção/unicidade `layer_id`) |

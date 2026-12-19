@@ -3274,7 +3274,7 @@ int scar_build_crystal_model_v9_to_alloc(
     cfg.rrr_rho_thresh = fmaxf(cfg.rrr_rho_thresh, 0.0f);
 
     const int is_lean = (cfg.lean_mode != 0u) ? 1 : 0;
-    const int has_3d  = (!is_lean || cfg.enable_point_3d != 0u) ? 1 : 0;
+    const int has_3d  = (cfg.enable_point_3d != 0u) ? 1 : 0;
     uint32_t V   = (cfg.vocab_size > 0u) ? cfg.vocab_size : 256u;
     uint32_t df  = scar_model_align64_dim(cfg.d_form);
     uint32_t dw  = scar_model_align64_dim(cfg.d_world);
@@ -4109,6 +4109,9 @@ int scar_sfield_v9_verify_layout_bytes_ex(const uint8_t* base, size_t byte_len, 
             return -9;
         }
     }
+    if (scar_sfield_v9_reconcile_3d_presence(base + (size_t)shdr.desc_offset, snd, shdr.flags, NULL) != 0) {
+        return -9;
+    }
     return 0;
 }
 
@@ -4327,7 +4330,7 @@ static int scar_expand_or_promote_v9_internal(
                 }
             }
         }
-        if (!bad_src && (has_p3d != has_p3v || ((shdr.flags & SCAR_SFIELD_FLAG_HAS_3D) != 0u && (!has_p3d || !has_p3v)))) {
+        if (!bad_src && scar_sfield_v9_reconcile_3d_presence(s_descs, snd, shdr.flags, NULL) != 0) {
             bad_src = 1;
         }
         if (!bad_src && ((src_is_lean && any_mix) || (!src_is_lean && (!has_vp || !has_bs || !has_tri || !has_mix)))) {

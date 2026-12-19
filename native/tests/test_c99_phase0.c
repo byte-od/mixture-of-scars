@@ -10336,7 +10336,154 @@ static int test_gate24_titan_phase1_contracts(void) {
         unlink(p_c0); unlink(p_c1);
     }
 
-    printf("[PASS] Gate 24: Titan Phase 1 (EOT 0x04 Wrap Reset, Biorth 0.995 Decay Anti-Freeze, HEAD_TEMP lm=2.0 DRY, P1 Mode, Bit-Exact Causality)\n");
+    /* 24e. Phase 2b: Titan enable_point_3d == 0 round-trip, Titan->Titan promote preservation & Law-1 HAS_3D 1:1 fail-closed */
+    {
+        char p_n3[256], p_n3_up[256], p_f3[256];
+        CHECK_TRUE(scar_fmt_tmp_path(p_n3,    sizeof(p_n3),    "scar_g24_tit_no3d_%d.sfield.scar",    (int)getpid()) == 0 &&
+                   scar_fmt_tmp_path(p_n3_up, sizeof(p_n3_up), "scar_g24_tit_no3d_up_%d.sfield.scar", (int)getpid()) == 0 &&
+                   scar_fmt_tmp_path(p_f3,    sizeof(p_f3),    "scar_g24_forged_3d_%d.sfield.scar",   (int)getpid()) == 0,
+                   "Gate 24e tmp paths");
+        unlink(p_n3); unlink(p_n3_up); unlink(p_f3);
+
+        ScarEngineConfig cn3;
+        scar_default_config(&cn3, 64u);
+        cn3.num_cycles      = 2u;
+        cn3.enable_point_3d = 0u; /* Titan with 3D explicitly OFF */
+        const char* seed3 = "Titan enable_point_3d=0 Law-1 HAS_3D 1:1 contract verification seed!";
+        CHECK_TRUE(scar_build_crystal_model_v9(p_n3, &cn3, (const uint8_t*)seed3, strlen(seed3)) == 0,
+                   "Gate 24e build Titan no-3D failed");
+
+        ScarMmapView mv3;
+        memset(&mv3, 0, sizeof(mv3)); mv3.fd = -1;
+        CHECK_TRUE(scar_mmap_open(p_n3, 0, &mv3) == 0, "Gate 24e mmap no-3D");
+        CHECK_TRUE(scar_sfield_v9_verify_layout_bytes_ex((const uint8_t*)mv3.base_ptr, mv3.byte_len, 1) == 0,
+                   "Gate 24e verify no-3D failed");
+        ScarFieldHeaderV9 h3;
+        memcpy(&h3, mv3.base_ptr, sizeof(h3));
+        CHECK_TRUE((h3.flags & SCAR_SFIELD_FLAG_LEAN_CORE) == 0u && (h3.flags & SCAR_SFIELD_FLAG_HAS_3D) == 0u,
+                   "Gate 24e Titan no-3D must have !LEAN_CORE and !HAS_3D");
+        uint32_t rec3 = 1u;
+        CHECK_TRUE(scar_sfield_v9_reconcile_3d_presence((const uint8_t*)mv3.base_ptr + h3.desc_offset, h3.num_descriptors, h3.flags, &rec3) == 0 && rec3 == 0u,
+                   "Gate 24e reconcile_3d_presence expected 0");
+        scar_mmap_close(&mv3);
+
+        ScarCpuEngine* e3 = NULL;
+        CHECK_TRUE(scar_cpu_engine_load_mmap(p_n3, NULL, &e3) == 0 && e3 != NULL, "Gate 24e load Titan no-3D");
+        ScarEngineConfig gc3;
+        CHECK_TRUE(scar_cpu_engine_get_config(e3, &gc3) == 0 && gc3.lean_mode == 0u && gc3.enable_point_3d == 0u,
+                   "Gate 24e get_config mismatch");
+        ScarBusStateO1 bs3;
+        CHECK_TRUE(scar_cpu_bus_state_init(e3, 1u, &bs3) == 0, "Gate 24e bus init");
+        float l3[16 * 256]; uint8_t a3[16];
+        CHECK_TRUE(scar_cpu_forward_sequence(e3, &bs3, (const uint8_t*)seed3, 1u, 16u, l3, NULL, a3, NULL) == 0,
+                   "Gate 24e forward Titan no-3D failed");
+        float zw3[64], xyz3[16 * 3];
+        memset(zw3, 0, sizeof(zw3)); zw3[0] = 1.0f;
+        CHECK_TRUE(scar_cpu_point_flow_3d_infer(e3, zw3, 16u, 4u, xyz3) != 0,
+                   "Gate 24e 3D infer must fail closed when enable_point_3d==0");
+        scar_cpu_bus_state_free(&bs3);
+        scar_cpu_engine_free(e3);
+        e3 = NULL;
+
+        /* Direct adversarial unit table for scar_sfield_v9_reconcile_3d_presence (NULL, unaligned, dupes, legacy rank=0) */
+        {
+            uint32_t r_out = 99u;
+            CHECK_TRUE(scar_sfield_v9_reconcile_3d_presence(NULL, 0u, 0u, &r_out) == 0 && r_out == 0u, "Gate 24e NULL/0 HAS_3D=0");
+            r_out = 1u;
+            CHECK_TRUE(scar_sfield_v9_reconcile_3d_presence(NULL, 0u, SCAR_SFIELD_FLAG_HAS_3D, &r_out) != 0 && r_out == 0u,
+                       "Gate 24e NULL/0 HAS_3D=1 must fail and zero out_enable_point_3d");
+            r_out = 1u;
+            CHECK_TRUE(scar_sfield_v9_reconcile_3d_presence(NULL, 1u, 0u, &r_out) != 0 && r_out == 0u, "Gate 24e NULL/1 must fail");
+
+            ScarTensorDescV9 d_tab[4];
+            memset(d_tab, 0, sizeof(d_tab));
+            d_tab[0].layer_id = SCAR_LID_POINT3D_POLES;
+            d_tab[1].layer_id = SCAR_LID_POINT3D_VEL_E8; d_tab[1].rank = 4u;
+            d_tab[2].layer_id = SCAR_LID_POINT3D_VEL_TA;
+            d_tab[3].layer_id = SCAR_LID_POINT3D_VEL_TB;
+
+            /* Unaligned buffer (+1 byte) must succeed cleanly without UBSan alignment UB */
+            uint8_t unaligned_buf[1u + 4u * sizeof(ScarTensorDescV9)];
+            memcpy(unaligned_buf + 1u, d_tab, sizeof(d_tab));
+            CHECK_TRUE(scar_sfield_v9_reconcile_3d_presence(unaligned_buf + 1u, 4u, SCAR_SFIELD_FLAG_HAS_3D, &r_out) == 0 && r_out == 1u,
+                       "Gate 24e unaligned valid 3D table failed");
+
+            /* Duplicate VEL_E8 (rank=4 then rank=0 without TA/TB) MUST be rejected! */
+            ScarTensorDescV9 d_dup[3];
+            memset(d_dup, 0, sizeof(d_dup));
+            d_dup[0].layer_id = SCAR_LID_POINT3D_POLES;
+            d_dup[1].layer_id = SCAR_LID_POINT3D_VEL_E8; d_dup[1].rank = 4u;
+            d_dup[2].layer_id = SCAR_LID_POINT3D_VEL_E8; d_dup[2].rank = 0u;
+            CHECK_TRUE(scar_sfield_v9_reconcile_3d_presence(d_dup, 3u, SCAR_SFIELD_FLAG_HAS_3D, &r_out) != 0 && r_out == 0u,
+                       "Gate 24e duplicate VEL_E8 must fail closed");
+            d_dup[1].layer_id = SCAR_LID_POINT3D_POLES;
+            CHECK_TRUE(scar_sfield_v9_reconcile_3d_presence(d_dup, 3u, SCAR_SFIELD_FLAG_HAS_3D, &r_out) != 0,
+                       "Gate 24e duplicate POLES must fail closed");
+
+            /* Legacy rank=0 valid vs orphan TA/TB */
+            ScarTensorDescV9 d_leg[3];
+            memset(d_leg, 0, sizeof(d_leg));
+            d_leg[0].layer_id = SCAR_LID_POINT3D_POLES;
+            d_leg[1].layer_id = SCAR_LID_POINT3D_VEL_E8; d_leg[1].rank = 0u;
+            CHECK_TRUE(scar_sfield_v9_reconcile_3d_presence(d_leg, 2u, SCAR_SFIELD_FLAG_HAS_3D, &r_out) == 0 && r_out == 1u,
+                       "Gate 24e legacy rank==0 3D compat failed");
+            d_leg[2].layer_id = SCAR_LID_POINT3D_VEL_TA;
+            CHECK_TRUE(scar_sfield_v9_reconcile_3d_presence(d_leg, 3u, SCAR_SFIELD_FLAG_HAS_3D, &r_out) != 0,
+                       "Gate 24e legacy rank==0 with orphan TA must fail");
+
+            /* rank > 0 missing TB or missing TA, and HAS_3D=0 with single orphan */
+            CHECK_TRUE(scar_sfield_v9_reconcile_3d_presence(d_tab, 3u, SCAR_SFIELD_FLAG_HAS_3D, &r_out) != 0 &&
+                       scar_sfield_v9_reconcile_3d_presence(&d_tab[0], 1u, 0u, &r_out) != 0 &&
+                       scar_sfield_v9_reconcile_3d_presence(&d_tab[1], 1u, 0u, &r_out) != 0 &&
+                       scar_sfield_v9_reconcile_3d_presence(&d_tab[2], 1u, 0u, &r_out) != 0 &&
+                       scar_sfield_v9_reconcile_3d_presence(&d_tab[3], 1u, 0u, &r_out) != 0,
+                       "Gate 24e missing/orphan 3D descriptors must fail closed");
+        }
+
+        /* Titan->Titan promote with enable_3d_override=-1 preserves !HAS_3D */
+        CHECK_TRUE(scar_promote_and_grow_v9(p_n3, p_n3_up, 128u, 128u, 128u, 128u, 2u, 4u, 2u, 0, -1) == 0,
+                   "Gate 24e Titan->Titan promote no-3D failed");
+        CHECK_TRUE(scar_mmap_open(p_n3_up, 0, &mv3) == 0, "Gate 24e mmap promoted no-3D");
+        memcpy(&h3, mv3.base_ptr, sizeof(h3));
+        CHECK_TRUE((h3.flags & SCAR_SFIELD_FLAG_HAS_3D) == 0u &&
+                   scar_sfield_v9_verify_layout_bytes_ex((const uint8_t*)mv3.base_ptr, mv3.byte_len, 1) == 0,
+                   "Gate 24e Titan->Titan promote failed to preserve !HAS_3D");
+        scar_mmap_close(&mv3);
+
+        /* Adversarial Law-1 check 1: Forge HAS_3D=1 on no-3D crystal -> MUST fail closed (-9) */
+        CHECK_TRUE(scar_mmap_open(p_n3, 1, &mv3) == 0, "Gate 24e rw mmap no-3D");
+        memcpy(&h3, mv3.base_ptr, sizeof(h3));
+        h3.flags |= SCAR_SFIELD_FLAG_HAS_3D;
+        memcpy(mv3.base_ptr, &h3, sizeof(h3));
+        scar_test_reseal_v9_crcs((uint8_t*)mv3.base_ptr, mv3.byte_len);
+        CHECK_TRUE(scar_sfield_v9_verify_layout_bytes_ex((const uint8_t*)mv3.base_ptr, mv3.byte_len, 1) == -9,
+                   "Gate 24e forged HAS_3D=1 w/o POINT3D descs must return -9");
+        scar_mmap_close(&mv3);
+        e3 = NULL;
+        CHECK_TRUE(scar_cpu_engine_load_mmap(p_n3, NULL, &e3) != 0 && e3 == NULL &&
+                   scar_promote_and_grow_v9(p_n3, p_n3_up, 128u, 128u, 128u, 128u, 2u, 4u, 2u, 0, -1) != 0,
+                   "Gate 24e forged HAS_3D=1 must be rejected by loader & promote");
+
+        /* Adversarial Law-1 check 2: Forge HAS_3D=0 on 3D-enabled crystal -> MUST fail closed (-9) */
+        cn3.enable_point_3d = 1u;
+        CHECK_TRUE(scar_build_crystal_model_v9(p_f3, &cn3, (const uint8_t*)seed3, strlen(seed3)) == 0, "Gate 24e build 3D");
+        CHECK_TRUE(scar_mmap_open(p_f3, 1, &mv3) == 0, "Gate 24e rw mmap 3D");
+        memcpy(&h3, mv3.base_ptr, sizeof(h3));
+        h3.flags &= ~SCAR_SFIELD_FLAG_HAS_3D;
+        memcpy(mv3.base_ptr, &h3, sizeof(h3));
+        scar_test_reseal_v9_crcs((uint8_t*)mv3.base_ptr, mv3.byte_len);
+        CHECK_TRUE(scar_sfield_v9_verify_layout_bytes_ex((const uint8_t*)mv3.base_ptr, mv3.byte_len, 1) == -9,
+                   "Gate 24e forged HAS_3D=0 w/ POINT3D descs must return -9");
+        scar_mmap_close(&mv3);
+        e3 = NULL;
+        CHECK_TRUE(scar_cpu_engine_load_mmap(p_f3, NULL, &e3) != 0 && e3 == NULL &&
+                   scar_promote_and_grow_v9(p_f3, p_n3_up, 128u, 128u, 128u, 128u, 2u, 4u, 2u, 0, -1) != 0,
+                   "Gate 24e forged HAS_3D=0 must be rejected by loader & promote");
+
+        unlink(p_n3); unlink(p_n3_up); unlink(p_f3);
+    }
+
+    printf("[PASS] Gate 24: Titan Phase 1+2b (EOT 0x04 Wrap Reset, Biorth 0.995 Decay, HEAD_TEMP lm=2.0 DRY, P1 Mode, Bit-Exact Causality, Titan no-3D & Law-1 HAS_3D)\n");
     return 0;
 }
 

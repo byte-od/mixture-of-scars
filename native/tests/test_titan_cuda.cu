@@ -4266,7 +4266,7 @@ static void run_gate10_m4_regression_gates(void) {
 
                 /* 10.9k: Round-10 Header & CUDA guards (R10-HDR-01..02, R10-CUDA-01..02):
                  * - Non-Lean ring_len=0 bus caps round-trip & subnormal-to-FLT_MAX scar_dev_scale_2step / scar_unit_row_bwd_2e_f32
-                 * - Large FP16 fast-scar fold (2048*4096 -> 2^26) into E8 spinor/H8 codeword 241 (never 0x00 Vacuum!) */
+                 * - Large FP16 fast-scar fold (2048*4096 -> 2^26) into positive Spinor codeword 113u under Wave 6A Z2-antipodal H8* (sym_h8=1, never 0x00 Vacuum!) */
                 {
                     uint32_t rl_t = 32u, bs_t = 64u;
                     scar_unpack_sfield_bus_caps(scar_pack_sfield_bus_caps(0u, 64u), 0u, &rl_t, &bs_t);
@@ -4306,7 +4306,7 @@ static void run_gate10_m4_regression_gates(void) {
 
                     SCAR_VERIFY(rl_t == 0u && bs_t == 64u && n_fm4 == FLT_MAX &&
                                 fabsf(dx_s4[1] - scar_pow2_exact_f32(123)) <= 1e-6f * scar_pow2_exact_f32(123) &&
-                                rc_fold == 0 && h_cd_out[0] == 241u && h_vr_out[0] == 127,
+                                rc_fold == 0 && h_cd_out[0] == 113u && h_vr_out[0] == 127,
                                 "10.9k R10-HDR/CUDA rl=%u nrm=%.3e dx1=%.3e fold_cd=%u vor0=%d",
                                 rl_t, n_fm4, dx_s4[1], (unsigned)h_cd_out[0], (int)h_vr_out[0]);
                 }
@@ -11361,9 +11361,63 @@ static void run_gate11_17_titan_phase1_cuda(void) {
         scar_titan_cuda_free(eng);
     }
 
-    SCAR_VERIFY(causal_ok && p1_ok && biorth_ok,
-                "11.17 Titan Phase 1 CUDA (causal=%d diff=%.2e, p1_toggle=%d, biorth_decay=%d cos=%.7f)",
-                causal_ok ? 1 : 0, max_c_diff, p1_ok ? 1 : 0, biorth_ok ? 1 : 0, bio_cos);
+    /* 11.17d: Titan enable_point_3d == 0 (Phase 2b): zero 3D descriptors, loss_point_flow_3d==0, 3D infer rejected, HAS_3D==0 on export */
+    bool no3d_ok = false;
+    {
+        ScarEngineConfig c_no3d = cfg;
+        c_no3d.lean_mode       = 0u;
+        c_no3d.enable_point_3d = 0u;
+        ScarTitanCudaEngine* e_no3d = nullptr;
+        if (scar_titan_cuda_init_from_t0(&c_no3d, (const uint8_t*)seed, seed_len, nullptr, &e_no3d) == 0 && e_no3d != nullptr) {
+            ScarEngineConfig got_cfg;
+            memset(&got_cfg, 0, sizeof(got_cfg));
+            ScarBusStateO1 st3;
+            memset(&st3, 0, sizeof(st3));
+            if (scar_titan_cuda_engine_get_config(e_no3d, &got_cfg) == 0 &&
+                got_cfg.lean_mode == 0u && got_cfg.enable_point_3d == 0u &&
+                scar_titan_cuda_bus_state_init(e_no3d, 2u, &st3) == 0) {
+                std::vector<uint8_t> seq3(2u * 64u, (uint8_t)'a');
+                std::vector<uint8_t> ooc3(2u * 64u, 0u);
+                for (size_t i = 0; i < seq3.size(); ++i) seq3[i] = (uint8_t)('a' + (i % 26u));
+                ScarTitanStepMetrics m3;
+                memset(&m3, 0, sizeof(m3));
+                std::vector<float> z_w(128u, 0.0f), xyz3(16u * 3u, 0.0f);
+                z_w[0] = 1.0f;
+                int rc_3d_rej = scar_titan_cuda_point_flow_3d_infer(e_no3d, z_w.data(), 16u, 4u, xyz3.data());
+                char p_no3d[256];
+                if (rc_3d_rej != 0 &&
+                    scar_titan_cuda_train_step_no_grad(e_no3d, &st3, seq3.data(), ooc3.data(), 2u, 64u, 0.01f, 0.01f, 0, 0) == 0 &&
+                    scar_titan_cuda_flush_metrics(e_no3d, &m3) == 0 &&
+                    m3.loss_point_flow_3d == 0.0f && isfinite(m3.loss_tsallis_cap) && m3.loss_tsallis_cap >= 0.0f &&
+                    scar_fmt_tmp_path(p_no3d, sizeof(p_no3d), "scar_g1117_no3d_%d.sfield.scar", (int)getpid()) == 0) {
+                    unlink(p_no3d);
+                    if (scar_titan_cuda_anneal_and_export_v9(e_no3d, p_no3d) == 0) {
+                        ScarMmapView mv3;
+                        memset(&mv3, 0, sizeof(mv3)); mv3.fd = -1;
+                        if (scar_mmap_open(p_no3d, 0, &mv3) == 0 &&
+                            scar_sfield_v9_verify_layout_bytes((const uint8_t*)mv3.base_ptr, mv3.byte_len, 1) == 0) {
+                            ScarFieldHeaderV9 h3;
+                            memcpy(&h3, mv3.base_ptr, sizeof(h3));
+                            uint32_t rec3 = 1u;
+                            if ((h3.flags & SCAR_SFIELD_FLAG_HAS_3D) == 0u &&
+                                scar_sfield_v9_reconcile_3d_presence((const uint8_t*)mv3.base_ptr + h3.desc_offset, h3.num_descriptors, h3.flags, &rec3) == 0 &&
+                                rec3 == 0u) {
+                                no3d_ok = true;
+                            }
+                        }
+                        if (mv3.base_ptr) scar_mmap_close(&mv3);
+                    }
+                    unlink(p_no3d);
+                }
+                scar_titan_cuda_bus_state_free(&st3);
+            }
+            scar_titan_cuda_free(e_no3d);
+        }
+    }
+
+    SCAR_VERIFY(causal_ok && p1_ok && biorth_ok && no3d_ok,
+                "11.17 Titan Phase 1+2b CUDA (causal=%d diff=%.2e, p1_toggle=%d, biorth_decay=%d cos=%.7f, titan_no3d=%d)",
+                causal_ok ? 1 : 0, max_c_diff, p1_ok ? 1 : 0, biorth_ok ? 1 : 0, bio_cos, no3d_ok ? 1 : 0);
 }
 
 int main(void) {

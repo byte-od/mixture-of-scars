@@ -505,6 +505,15 @@ int scar_sfield_v9_reconcile_mos_presence(
     uint32_t* io_mos_rank
 );
 
+/* Reconciles SCAR_SFIELD_FLAG_HAS_3D against POINT3D_{POLES,VEL_E8,VEL_TA,VEL_TB} descriptors 1:1 fail-closed
+ * (alignment-safe via memcpy; preserves legacy rank==0 unscarred 3D compat when HAS_3D is set). */
+int scar_sfield_v9_reconcile_3d_presence(
+    const void* descs_raw,
+    uint32_t n_descs,
+    uint32_t hdr_flags,
+    uint32_t* out_enable_point_3d
+);
+
 /* Validates a 5-descriptor MoS expert bank (MOS_P, MOS_KG, MOS_U, MOS_A, MOS_B). */
 int scar_sfield_v9_validate_mos_bank(
     const uint8_t* base,

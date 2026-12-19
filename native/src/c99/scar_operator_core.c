@@ -562,6 +562,51 @@ int scar_sfield_v9_reconcile_mos_presence(
     return 0;
 }
 
+int scar_sfield_v9_reconcile_3d_presence(
+    const void* descs_raw,
+    uint32_t n_descs,
+    uint32_t hdr_flags,
+    uint32_t* out_enable_point_3d
+) {
+    if (out_enable_point_3d != NULL) *out_enable_point_3d = 0u;
+    if (descs_raw == NULL && n_descs > 0u) return -1;
+    const uint8_t* raw = (const uint8_t*)descs_raw;
+    int has_poles = 0, has_vel = 0, has_ta = 0, has_tb = 0;
+    uint32_t vel_rank = 0u;
+    for (uint32_t i = 0u; i < n_descs; ++i) {
+        ScarTensorDescV9 td;
+        memcpy(&td, raw + (size_t)i * sizeof(ScarTensorDescV9), sizeof(td));
+        if (td.layer_id == SCAR_LID_POINT3D_POLES) {
+            if (has_poles) return -1;
+            has_poles = 1;
+        } else if (td.layer_id == SCAR_LID_POINT3D_VEL_E8) {
+            if (has_vel) return -1;
+            has_vel  = 1;
+            vel_rank = td.rank;
+        } else if (td.layer_id == SCAR_LID_POINT3D_VEL_TA) {
+            if (has_ta) return -1;
+            has_ta = 1;
+        } else if (td.layer_id == SCAR_LID_POINT3D_VEL_TB) {
+            if (has_tb) return -1;
+            has_tb = 1;
+        }
+    }
+    const int flag_3d = ((hdr_flags & SCAR_SFIELD_FLAG_HAS_3D) != 0u) ? 1 : 0;
+    const int any_3d  = (has_poles || has_vel || has_ta || has_tb) ? 1 : 0;
+    if (!flag_3d && !any_3d) {
+        return 0;
+    }
+    if (!flag_3d || !has_poles || !has_vel) return -1;
+    /* Preserve Gate 10d legacy unscarred 3D compat: rank == 0 forbids TA/TB; rank > 0 requires both TA and TB */
+    if (vel_rank == 0u) {
+        if (has_ta || has_tb) return -1;
+    } else {
+        if (!has_ta || !has_tb) return -1;
+    }
+    if (out_enable_point_3d != NULL) *out_enable_point_3d = 1u;
+    return 0;
+}
+
 int scar_sfield_v9_validate_mos_bank(
     const uint8_t* base,
     size_t file_len,
@@ -2943,13 +2988,12 @@ int scar_sfield_v9_extract_config_and_core_f32(
         cfg.enable_mos_dual_cone     = hdr_dc;
     }
 
-    const int any_3d_desc =
-        (scar_sfield_v9_find_desc(descs, n_descs, SCAR_LID_POINT3D_POLES)  != NULL ||
-         scar_sfield_v9_find_desc(descs, n_descs, SCAR_LID_POINT3D_VEL_E8) != NULL ||
-         scar_sfield_v9_find_desc(descs, n_descs, SCAR_LID_POINT3D_VEL_TA) != NULL ||
-         scar_sfield_v9_find_desc(descs, n_descs, SCAR_LID_POINT3D_VEL_TB) != NULL) ? 1 : 0;
+    uint32_t rec_3d = 0u;
+    if (scar_sfield_v9_reconcile_3d_presence(descs, n_descs, hdr->flags, &rec_3d) != 0) {
+        return -9;
+    }
 
-    cfg.enable_point_3d = (((hdr->flags & SCAR_SFIELD_FLAG_HAS_3D) != 0u) || any_3d_desc) ? 1u : 0u;
+    cfg.enable_point_3d = rec_3d;
     cfg.vocab_size      = V;
     cfg.d_form          = df;
     cfg.d_world         = dw;

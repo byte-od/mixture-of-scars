@@ -4892,10 +4892,54 @@ int main(void) {
                 }
             }
 
-            printf("[Gate 24] Titan Phase 1 Metal (CausalDiff=%.2e | BiorthDecayCos=%.7f | Eval_dk1536_Ghost loss=%.4f): ok=(%d,%d,%d)\n",
-                   max_causal_diff, cos_bio, eval_loss_1536, ok_24a ? 1 : 0, ok_24b ? 1 : 0, ok_24c ? 1 : 0);
-            if (!(ok_24a && ok_24b && ok_24c)) {
-                fprintf(stderr, "FAIL: Gate 24 Titan Phase 1 Metal verification failed!\n");
+            /* 24d: Phase 2b Titan enable_point_3d == 0 Metal zero-copy parity & fail-closed 3D infer */
+            bool ok_24d = false;
+            double cos_no3d = 0.0;
+            {
+                ScopedTempFile g24_n3("g24_tit_no3d", ".sfield.scar");
+                ScarEngineConfig cn3;
+                scar_default_config(&cn3, 128u);
+                cn3.num_cycles      = 2u;
+                cn3.enable_point_3d = 0u;
+                if (scar_build_crystal_model_v9(g24_n3.path, &cn3,
+                                                reinterpret_cast<const uint8_t*>(seed_corpus), strlen(seed_corpus)) == 0) {
+                    ScarCpuEngine*   ce3 = nullptr;
+                    ScarMetalEngine* me3 = nullptr;
+                    if (scar_cpu_engine_load_mmap(g24_n3.path, nullptr, &ce3) == 0 &&
+                        scar_metal_engine_load_zero_copy(g24_n3.path, nullptr, &me3) == 0) {
+                        ScarEngineConfig gm3;
+                        memset(&gm3, 0, sizeof(gm3));
+                        ScarBusStateO1 cs3 = {}, ms3 = {};
+                        if (scar_metal_engine_get_config(me3, &gm3) == 0 &&
+                            gm3.lean_mode == 0u && gm3.enable_point_3d == 0u &&
+                            scar_cpu_bus_state_init(ce3, 1u, &cs3) == 0 &&
+                            scar_metal_bus_state_init(me3, 1u, &ms3) == 0) {
+                            std::vector<float> cl3(32u * 256u), ml3(32u * 256u);
+                            std::vector<uint8_t> ca3(32u), ma3(32u);
+                            std::vector<float> zw3(128u, 0.0f), xyz3(16u * 3u, 0.0f);
+                            zw3[0] = 1.0f;
+                            if (scar_cpu_forward_sequence(ce3, &cs3, reinterpret_cast<const uint8_t*>(seed_corpus), 1u, 32u, cl3.data(), nullptr, ca3.data(), nullptr) == 0 &&
+                                scar_metal_forward_sequence(me3, &ms3, reinterpret_cast<const uint8_t*>(seed_corpus), 1u, 32u, ml3.data(), nullptr, ma3.data(), nullptr) == 0 &&
+                                scar_metal_point_flow_3d_infer(me3, zw3.data(), 16u, 4u, xyz3.data()) != 0) {
+                                cos_no3d = scar_test_cos_strict_f64(cl3.data(), ml3.data(), cl3.size());
+                                uint32_t am3 = 0u;
+                                for (uint32_t t = 0u; t < 32u; ++t) if (ca3[t] == ma3[t]) am3++;
+                                ok_24d = (scar_isfinite_f64(cos_no3d) && cos_no3d > 0.99999 && am3 == 32u);
+                            }
+                        }
+                        scar_cpu_bus_state_free(&cs3);
+                        scar_metal_bus_state_free(&ms3);
+                    }
+                    if (ce3) scar_cpu_engine_free(ce3);
+                    if (me3) scar_metal_engine_free(me3);
+                }
+            }
+
+            printf("[Gate 24] Titan Phase 1+2b Metal (CausalDiff=%.2e | BiorthDecayCos=%.7f | Eval_dk1536_Ghost loss=%.4f | TitanNo3D cos=%.7f): ok=(%d,%d,%d,%d)\n",
+                   max_causal_diff, cos_bio, eval_loss_1536, cos_no3d,
+                   ok_24a ? 1 : 0, ok_24b ? 1 : 0, ok_24c ? 1 : 0, ok_24d ? 1 : 0);
+            if (!(ok_24a && ok_24b && ok_24c && ok_24d)) {
+                fprintf(stderr, "FAIL: Gate 24 Titan Phase 1+2b Metal verification failed!\n");
                 scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
                 unlink(sfield_path); unlink(uscar_path);
                 return 63;

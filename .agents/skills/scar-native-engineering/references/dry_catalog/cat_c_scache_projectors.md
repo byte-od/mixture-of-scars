@@ -1,6 +1,6 @@
 # Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`101` Estado 1 + `36` Estado 2 = `137` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`101` Estado 1 + `37` Estado 2 = `138` símbolos (`0` Estado 3)**
 
 ## Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
@@ -137,6 +137,7 @@
 | `SCAR_SCACHE_RB_BWD_TILE` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (faixa SMEM `512u` do backward tiled warp-parallel unificado Ring/Biorth, local em `scache_uscar_rrr.cu`) |
 | `SCAR_BIORTH_DUAL_NORM_SQ_CAP_F64` | `native/src/cuda/scache_uscar_rrr.cu` | `native/include/scar_math_2e.h` (teto `1.0e6` de norma quadrática de polo dual no backward Biorth, local em `scache_uscar_rrr.cu`) |
 | `scar_dev_key_1hop_bwd_stats128` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (estatísticas 128T `inv_b`/`f_dk` do estêncil 1-hop `p`/`p+1`, `2×` local em `scache_uscar_rrr.cu`) |
+| `scar_bus_prep_behrens_bwd_kernel` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (kernel 128T Behrens–Scharf+unit_2e bwd reutilizado para `q` e `k` in-place, `2×` local em `scache_uscar_rrr.cu`) |
 | `scar_sc2_uscar_slot_obs_cos` | `native/src/c99/scar_scientific_scache_proj.c` | `native/include/scar_codec_internal.h` (se recall parcial mascarado `.uscar v2` for usado fora do módulo científico) |
 | `scar_lean_wy_advance_chunk_f32` | `native/src/c99/scar_lean_cpu.c` | `native/include/scar_operator_core.h` (avanço de chunk `Chunkwise WY` para checkpointing $\mathcal{O}(1)$ 12-slots, local em `scar_lean_cpu.c`) |
 | `SCAR_WY_BETA_BASE_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.15f`, `1×` em `scar_core_wy_beta_f32`) |
