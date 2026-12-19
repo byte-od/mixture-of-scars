@@ -2,6 +2,20 @@
 
 All notable changes to the sovereign native `Mixture of Scars (MoS)`, `SCache O(1)`, `ScarField`, and `Scientific ScarCodec` stack (`native/`) and its historical research archive (`legacy/`) are documented in this file.
 
+## [7.2.2] — 2026-12-19 (Visual Diagnostics `--preview-png`, 3D Bit-Exact `NaN` Preservation `NAN_FIBER`+`POPCNT_NANMASK` & `SC2DSCAR v2` `BLOCK_MEAN_F16` — `CLEAN_ZERO_BUGS` × 3)
+
+### Added & Hardened
+- **Zero-Dependency Comparison PNG Writer (`--preview-png <out.png>` in `scar-cli bench-file`):**
+  - Added pure-C11 `scar_io_write_comparison_png_f32` (`native/src/physics/scar_physics_io.c`) emitting side-by-side `[Original | Reconstructed | |Error|]` PNG panels with `asinh` contrast stretching, crisp cyan `NaN` mask overlay, `max_dim` downsampling, atomic exclusive write, and zero third-party libraries (documented in both `docs/QUICKSTART_CODEC.md` and `docs/QUICKSTART_CODEC.pt.md`).
+- **Upgrade A — `SCARNDv1` 3D/N-D Bit-Exact `NaN` Preservation (`SCAR_ND_FLAG_NAN_FIBER` + `SCAR_ND_FLAG_POPCNT_NANMASK`):**
+  - Added disjoint fiber-level `NAN_FIBER` (`0x02u`) and voxel-level `POPCNT_NANMASK` (`0x10u`) with temporal-median infill across C99 (`scar_scientific_nd_zarr.c`), Apple Metal Zero-Copy (`scar_infer_shaders.metal`, `scar_scientific_metal.mm`), and NVIDIA CUDA (`scar_scientific_cuda.cu`), lifting `NOAA OISST v2.1 3D` (`1,038,228/1,038,228` `NaN`s, `0` spurious, `36.67 dB` SNR) and `JWST MIRI MRS 3D` (`331,469/331,469` `NaN`s, `0` spurious, `+2.35 dB` SNR, `2.4×` faster decode) from `0%` to `100%` bit-exact `NaN` preservation.
+  - Consolidated POPCNT bitplane primitives (`scar_popcnt_*`) and `scar_nd_validate_view_layout` as single-source Law-1 validators shared across 2D, 3D, $O(1)$ voxel strip decode, Metal, and CUDA.
+- **Upgrade B — `SC2DSCAR v2` `SCAR_SCI2D_SUBFLAG_BLOCK_MEAN_F16` + `mu_valid` Edge Padding:**
+  - Added scale-invariant Q8 auto-gated per-block `fp16` DC mean (`0x0200u`, 64-bit atomic carry in Metal & CUDA, per-block `> 15%` DC gate preventing outlier contamination before Phase 2) and `mu_valid` edge-block tail padding across C99 (`scar_scientific_2d.c`), Apple Metal, and NVIDIA CUDA, eliminating `FWHT-64` DC banding and edge artifacts (`JWST MIRI F1000W 2D`: `+10.84 dB` SNR `26.80 -> 37.64 dB` at `max-spikes 128`, `+26.70 dB` at `max-spikes 0`, `Makefile.physics` VQ4 RMSE `0.474 -> 0.1511`; `eROSITA DR1`: `+4.12 dB` SNR `10.97 -> 15.09 dB`, VQ4 RMSE `0.00738 -> 0.00582`).
+  - Added pure-integer FTZ-immune `scar_core_f16_bits_to_f32`, `scar_core_f16_is_finite_nonzero`, `scar_core_sci2d_quant_mean_f16_f32`, `scar_core_sci2d_blkmean_q8_gate_passes_u64`, `scar_sci2d_quant_mean_f16`, and `scar_sci2d_blkmean_eval_dc_f64`.
+- **Verification & DRY Hardening (`22/22` C99 · `22/22` Adversarial / `48,127` Assertions · `21/21` Metal · `sm_80/89/120` CUDA Law-6 · `1,316` DRY Symbols, `0` E3):**
+  - Added permanent Gate `T22` covering `NAN_FIBER`, `POPCNT_NANMASK`, `BLOCK_MEAN_F16`, constant non-G0 blocks, IEEE-754 extremes, Law-1 forged containers/views, and Metal parity; split `cat_d` into `cat_d1` and `cat_d2` (`10` shards all `< 44 KiB`).
+
 ## [7.2.1] — 2026-12-18 (Community Codec Readiness: Fail-Closed `.npy` Loader, `scar-cli bench-file`, CMake `install()`/`pkg-config`, 60-Second Quickstart & DRY-First Hardening — `CLEAN_ZERO_BUGS` × 3)
 
 ### Added & Hardened

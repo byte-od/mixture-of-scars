@@ -10,8 +10,8 @@ authors:
 url: "https://github.com/byte-od/mixture-of-scars"
 repository-code: "https://github.com/byte-od/mixture-of-scars"
 abstract: "Self-contained zero-third-party-dependency native open-source software stack in C11/SIMD (Arm NEON / x86_64 AVX2+FMA), Apple Metal Zero-Copy (MTLBuffer bytesNoCopy), and NVIDIA CUDA 80GB (C++20/PTX/2-Slice FP16 Dekker-WMMA) implementing: (1) Mixture of Scars (MoS) over Gosset E8 and C^1 rational 2-bit ternary scars with post-backprop reversible symplectic Cayley-Woodbury integration, UVV(8,16) Vernier Voronoi plasticity, ATLS rank-deflated healing, and modular .uscar v2 cartridges; (2) strictly O(1) associative Scar-Cache (SCache, delta_bytes = 0 as T -> infinity) with Chunkwise WY SRAM scan, Biorthogonal Dual Wheel, GoldenSlice, Behrens-Scharf oblique projection, and Tsallis-1.5 Fenchel-Young canonical evaluation; and (3) Scientific ScarCodec (SC2DSCAR v2/v3, SCARNDv1, SZR6 v1/v2 14-dtype strided, FTZ-immune Apple Metal encode/decode/gather/oblique projection) and Physics Lab validated across 25 SHA-256-verified public physical archives (82.85 MB, 1992-2026; 22 adversarial gates / 48,127 runtime assertions, 0 external libraries)."
-version: "7.2.1"
-date-released: "2026-12-18"
+version: "7.2.2"
+date-released: "2026-12-19"
 identifiers:
   - type: doi
     value: "10.5281/zenodo.25393860"
