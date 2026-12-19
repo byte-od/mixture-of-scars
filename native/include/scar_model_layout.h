@@ -135,7 +135,7 @@ SCAR_HD void scar_head_scalar_update_bounds(uint32_t idx, float* out_lo, float* 
     if (idx <= SCAR_HS_MIX_BUS) {
         lo = 0.05f; hi = 2.50f; lm = 0.50f;
     } else if (idx == SCAR_HS_HEAD_TEMP || idx == SCAR_HS_REFLEX_TEMP) {
-        lo = 0.25f; hi = 32.0f; lm = 1.00f;
+        lo = 0.25f; hi = 32.0f; lm = 2.00f;
     } else if (idx == SCAR_HS_CAP_GAIN) {
         lo = 0.00f; hi = SCAR_CAP_GAIN_MAX_F32; lm = 0.50f;
     } else if (idx >= SCAR_HS_NGRAM_BASE && idx < SCAR_HS_TIER_WY) {
@@ -148,6 +148,25 @@ SCAR_HD void scar_head_scalar_update_bounds(uint32_t idx, float* out_lo, float* 
     if (out_lo) *out_lo = lo;
     if (out_hi) *out_hi = hi;
     if (out_lr_mult) *out_lr_mult = lm;
+}
+
+/* Single-source bounded HEAD_SCALARS[0..15] analytical step shared by CUDA Titan & C99 Lean */
+SCAR_HD float scar_head_scalar_step_f32(uint32_t idx, float raw_cur, float raw_grad, float raw_lr) {
+    float cur = scar_core_sanitize_f32(raw_cur);
+    if (idx >= SCAR_HS_COUNT) return cur;
+    float lr_c = scar_core_sanitize_f32(raw_lr);
+    if (lr_c > 2.0f) lr_c = 2.0f;
+    if (!(lr_c > 0.0f)) return cur;
+    float g = scar_core_sanitize_f32(raw_grad);
+    if (g < -4.0f) g = -4.0f;
+    if (g >  4.0f) g =  4.0f;
+    if (scar_core_abs_f32(g) <= 1e-20f) return cur;
+    float lo = 0.0f, hi = 2.0f, lr_m = 0.25f;
+    scar_head_scalar_update_bounds(idx, &lo, &hi, &lr_m);
+    float upd = scar_core_sanitize_f32(cur - lr_m * lr_c * g);
+    if (upd < lo) upd = lo;
+    if (upd > hi) upd = hi;
+    return upd;
 }
 
 SCAR_HD int scar_validate_and_clamp_exec_thresholds(

@@ -5079,6 +5079,7 @@ void scar_auto_grow_default_config(ScarAutoGrowConfig* cfg, uint32_t d_model_ini
     cfg->enable_point_3d     = 0;
     cfg->keep_3d_off_in_titan = 0;
     cfg->enable_mos_dual_cone = 0u;
+    cfg->enable_p1_mode       = 0u;
 
     cfg->target_d_world      = d1;
     cfg->target_cycles       = (d1 >= 512u) ? 4u : 3u;

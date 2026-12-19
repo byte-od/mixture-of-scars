@@ -4024,14 +4024,19 @@ __global__ void scar_bus_ring_biorth_fuse_kernel(
                     uint32_t s_end = (s_base + slots_per_bkt <= b_lim) ? (s_base + slots_per_bkt) : b_lim;
                     uint32_t best_s = s_base;
                     float min_sal = FLT_MAX;
+                    int found_empty = 0;
                     for (uint32_t s = s_base; s < s_end; ++s) {
                         if (!b_val[s]) {
-                            best_s = s;
-                            min_sal = -1.0f;
-                            break;
+                            if (!found_empty) {
+                                best_s = s;
+                                min_sal = -1.0f;
+                                found_empty = 1;
+                            }
+                            continue;
                         }
-                        float sal_s = scar_dev_sanitize(b_sal[s]);
-                        if (sal_s < min_sal) {
+                        float sal_s = scar_core_biorth_decay_salience_f32(b_sal[s]);
+                        b_sal[s] = sal_s;
+                        if (!found_empty && sal_s < min_sal) {
                             min_sal = sal_s;
                             best_s = s;
                         }

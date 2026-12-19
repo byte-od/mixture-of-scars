@@ -124,6 +124,120 @@ struct ScarDeviceMetricsRaw {
     float    mean_scout_salience;/* [17] Zero-Sync GPU S1 Frontier Scout mean window salience */
 };
 
+static inline int scar_cuda_profile_stages_enabled(void) {
+    static int s_cached = -1;
+    return scar_cuda_env_flag_cached("SCAR_CUDA_PROFILE_STAGES", &s_cached);
+}
+
+/* Trivial zero-init POD stage profiler (calloc/free safe inside ScarTitanCudaEngine, 100% Zero-Sync!).
+ * Events are created lazily once when SCAR_CUDA_PROFILE_STAGES=1, recorded asynchronously on eng->stream,
+ * and reported exclusively at explicit sync boundaries (flush_metrics or sync_metrics_to_host != 0). */
+struct ScarCudaStageProfiler {
+    int         initialized;
+    int         active;
+    int         has_pending;
+    uint32_t    marked_mask;
+    cudaEvent_t ev[10];
+    uint8_t     created[10];
+    uint64_t    pending_step;
+    uint32_t    pending_B;
+    uint32_t    pending_T;
+    uint32_t    pending_dw;
+    uint32_t    pending_M;
+
+    void ensure_init() {
+        if (initialized) return;
+        initialized = 1;
+        active = 0;
+        has_pending = 0;
+        marked_mask = 0u;
+        if (scar_cuda_profile_stages_enabled() == 0) return;
+        active = 1;
+        for (int i = 0; i < 10; ++i) {
+            ev[i] = nullptr;
+            created[i] = 0u;
+            if (cudaEventCreate(&ev[i]) == cudaSuccess) {
+                created[i] = 1u;
+            } else {
+                (void)cudaGetLastError();
+                active = 0;
+                break;
+            }
+        }
+        if (!active) {
+            destroy();
+            initialized = 1;
+        }
+    }
+    void begin_step() {
+        has_pending = 0;
+        marked_mask = 0u;
+    }
+    void mark(int idx, cudaStream_t stream) {
+        if (active && idx >= 0 && idx < 10 && created[idx]) {
+            if (cudaEventRecord(ev[idx], stream) == cudaSuccess) {
+                marked_mask |= (1u << (uint32_t)idx);
+            } else {
+                (void)cudaGetLastError();
+            }
+        }
+    }
+    void finish_step(uint64_t step_idx, uint32_t B, uint32_t T, uint32_t dw, uint32_t M) {
+        if (active && marked_mask == 0x3FFu) {
+            pending_step = step_idx;
+            pending_B    = B;
+            pending_T    = T;
+            pending_dw   = dw;
+            pending_M    = M;
+            has_pending  = 1;
+        } else {
+            has_pending = 0;
+        }
+    }
+    void report_if_pending() {
+        if (!active || !has_pending) return;
+        has_pending = 0;
+        float ms[9];
+        for (int i = 0; i < 9; ++i) {
+            ms[i] = 0.0f;
+            if (created[i] && created[i + 1]) {
+                if (cudaEventElapsedTime(&ms[i], ev[i], ev[i + 1]) != cudaSuccess) {
+                    (void)cudaGetLastError();
+                    ms[i] = 0.0f;
+                }
+            }
+        }
+        float tot = 0.0f;
+        if (created[0] && created[9]) {
+            if (cudaEventElapsedTime(&tot, ev[0], ev[9]) != cudaSuccess) {
+                (void)cudaGetLastError();
+                tot = 0.0f;
+            }
+        }
+        fprintf(stderr,
+                "[SCAR_PROFILE step=%llu B=%u T=%u D=%u M=%u] "
+                "F2_fwd=%.2f SCache_fwd=%.2f Cycles_fwd=%.2f Head_Loss=%.2f "
+                "Flow3D=%.2f Cycles_bwd_UVV=%.2f SCache_bwd_UVV=%.2f "
+                "F2_bwd=%.2f Muon=%.2f | TOTAL=%.2f ms\n",
+                (unsigned long long)pending_step, pending_B, pending_T, pending_dw, pending_M,
+                ms[0], ms[1], ms[2], ms[3], ms[4], ms[5], ms[6], ms[7], ms[8], tot);
+        fflush(stderr);
+    }
+    void destroy() {
+        for (int i = 0; i < 10; ++i) {
+            if (created[i] && ev[i] != nullptr) {
+                (void)cudaEventDestroy(ev[i]);
+            }
+            ev[i] = nullptr;
+            created[i] = 0u;
+        }
+        active = 0;
+        has_pending = 0;
+        marked_mask = 0u;
+        initialized = 0;
+    }
+};
+
 struct ScarTitanCudaEngine {
     ScarEngineConfig      cfg;
     cudaStream_t          stream;
@@ -200,6 +314,7 @@ struct ScarTitanCudaEngine {
     ScarDeviceMetricsRaw* d_metrics;
     size_t                last_scache_bytes;
     size_t                model_vram_bytes; /* Strict model + plastic + accum VRAM (0 [O,I] float cache!) */
+    ScarCudaStageProfiler stage_prof;       /* Lazy Zero-Sync 9-stage GPU profiler (SCAR_CUDA_PROFILE_STAGES=1) */
 };
 
 /* ============================================================================
@@ -2015,15 +2130,8 @@ __global__ void scar_update_head_scalars_kernel(
     float lr
 ) {
     int i = (int)threadIdx.x;
-    float lr_c = fminf(scar_dev_sanitize(lr), 2.0f);
-    if (i >= (int)SCAR_HS_COUNT || !(lr_c > 0.0f)) return;
-    float g = scar_dev_clamp_finite(d_grad_hscalars[i], -4.0f, 4.0f);
-    if (fabsf(g) <= 1e-20f) return;
-    float cur = scar_dev_sanitize(d_head_scalars[i]);
-    float lo = 0.0f, hi = 2.0f, lr_m = 0.25f;
-    scar_head_scalar_update_bounds((uint32_t)i, &lo, &hi, &lr_m);
-    float upd = cur - lr_m * lr_c * g;
-    d_head_scalars[i] = scar_dev_clamp_finite(upd, lo, hi);
+    if (i >= (int)SCAR_HS_COUNT) return;
+    d_head_scalars[i] = scar_head_scalar_step_f32((uint32_t)i, d_head_scalars[i], d_grad_hscalars[i], lr);
 }
 
 /* ============================================================================
@@ -4251,6 +4359,15 @@ extern "C" int scar_titan_cuda_set_exec_thresholds(
     return 0;
 }
 
+extern "C" int scar_titan_cuda_set_enable_p1(
+    ScarTitanCudaEngine* eng,
+    uint32_t enable_p1
+) {
+    if (!eng || enable_p1 > 1u) return -1;
+    eng->cfg.enable_p1_contrastive = enable_p1;
+    return 0;
+}
+
 extern "C" void scar_titan_cuda_free(ScarTitanCudaEngine* eng) {
     if (!eng) return;
     if (eng->stream) cudaStreamSynchronize(eng->stream);
@@ -4301,6 +4418,7 @@ extern "C" void scar_titan_cuda_free(ScarTitanCudaEngine* eng) {
     if (eng->h_fwd_out_pin)      cudaFreeHost(eng->h_fwd_out_pin);
     if (eng->h_gj_pin)           cudaFreeHost(eng->h_gj_pin);
     if (eng->d_metrics)          cudaFree(eng->d_metrics);
+    eng->stage_prof.destroy();
     if (eng->has_fwd_in_event)   cudaEventDestroy(eng->fwd_in_done_event);
     if (eng->has_h2d_event)      cudaEventDestroy(eng->h2d_done_event);
     if (eng->stream)      cudaStreamDestroy(eng->stream);
@@ -5454,71 +5572,6 @@ extern "C" int scar_titan_cuda_forward_sequence(
  * 7. Unpruned Zero-Sync @no_grad Titan Training Step & Explicit Metrics Flush
  * ============================================================================ */
 
-static inline int scar_cuda_profile_stages_enabled(void) {
-    static int s_cached = -1;
-    return scar_cuda_env_flag_cached("SCAR_CUDA_PROFILE_STAGES", &s_cached);
-}
-
-struct ScarCudaStageProfiler {
-    bool active;
-    cudaEvent_t ev[10];
-    bool created[10];
-    explicit ScarCudaStageProfiler(bool enable) : active(enable) {
-        for (int i = 0; i < 10; ++i) {
-            ev[i] = nullptr;
-            created[i] = false;
-            if (active) {
-                if (cudaEventCreate(&ev[i]) == cudaSuccess) {
-                    created[i] = true;
-                } else {
-                    (void)cudaGetLastError();
-                    active = false;
-                }
-            }
-        }
-    }
-    ~ScarCudaStageProfiler() {
-        for (int i = 0; i < 10; ++i) {
-            if (created[i] && ev[i] != nullptr) {
-                (void)cudaEventDestroy(ev[i]);
-            }
-        }
-    }
-    void mark(int idx, cudaStream_t stream) {
-        if (active && idx >= 0 && idx < 10 && created[idx]) {
-            (void)cudaEventRecord(ev[idx], stream);
-        }
-    }
-    void report(uint64_t step_idx, uint32_t B, uint32_t T, uint32_t dw, uint32_t M) const {
-        if (!active) return;
-        float ms[9];
-        for (int i = 0; i < 9; ++i) {
-            ms[i] = 0.0f;
-            if (created[i] && created[i + 1]) {
-                if (cudaEventElapsedTime(&ms[i], ev[i], ev[i + 1]) != cudaSuccess) {
-                    (void)cudaGetLastError();
-                    ms[i] = 0.0f;
-                }
-            }
-        }
-        float tot = 0.0f;
-        if (created[0] && created[9]) {
-            if (cudaEventElapsedTime(&tot, ev[0], ev[9]) != cudaSuccess) {
-                (void)cudaGetLastError();
-                tot = 0.0f;
-            }
-        }
-        fprintf(stderr,
-                "[SCAR_PROFILE step=%llu B=%u T=%u D=%u M=%u] "
-                "F2_fwd=%.2f SCache_fwd=%.2f Cycles_fwd=%.2f Head_Loss=%.2f "
-                "Flow3D=%.2f Cycles_bwd_UVV=%.2f SCache_bwd_UVV=%.2f "
-                "F2_bwd=%.2f Muon=%.2f | TOTAL=%.2f ms\n",
-                (unsigned long long)step_idx, B, T, dw, M,
-                ms[0], ms[1], ms[2], ms[3], ms[4], ms[5], ms[6], ms[7], ms[8], tot);
-        fflush(stderr);
-    }
-};
-
 static int scar_step_e8_plastic(
     ScarTitanCudaEngine* eng,
     ScarCudaE8PlasticOp* op,
@@ -6091,7 +6144,9 @@ extern "C" int scar_titan_cuda_train_step_no_grad(
         d_bytes, d_ooc_in, d_tgts, d_ooc, B, T, V
     );
 
-    ScarCudaStageProfiler stage_prof(sync_metrics_to_host != 0 && scar_cuda_profile_stages_enabled() != 0);
+    ScarCudaStageProfiler& stage_prof = eng->stage_prof;
+    stage_prof.ensure_init();
+    stage_prof.begin_step();
     stage_prof.mark(0, eng->stream);
 
     /* 1. F2 CSR Front-End + Reflex Observer Loss/Grad + reflex_temp Grad (V4-01, V4-04) */
@@ -6618,9 +6673,10 @@ extern "C" int scar_titan_cuda_train_step_no_grad(
     }
 
     stage_prof.mark(9, eng->stream);
+    stage_prof.finish_step(eng->step_count, B, T, dw, M);
     if (sync_metrics_to_host) {
         SCAR_CUDA_CHECK(cudaStreamSynchronize(eng->stream));
-        stage_prof.report(eng->step_count, B, T, dw, M);
+        stage_prof.report_if_pending();
     }
     return 0;
 }
@@ -6633,6 +6689,7 @@ extern "C" int scar_titan_cuda_flush_metrics(
     memset(out_metrics, 0, sizeof(*out_metrics));
 
     SCAR_CUDA_CHECK(cudaStreamSynchronize(eng->stream));
+    eng->stage_prof.report_if_pending();
     ScarDeviceMetricsRaw raw;
     SCAR_CUDA_CHECK(cudaMemcpy(&raw, eng->d_metrics, sizeof(raw), cudaMemcpyDeviceToHost));
 
@@ -8579,6 +8636,7 @@ extern "C" int scar_titan_cuda_auto_grow_train(
     cfg1.enable_proper_time_phase = ag.enable_proper_time ? 1u : 0u;
     cfg1.enable_point_3d          = (ag.enable_point_3d > 0) ? 1u : 0u;
     cfg1.enable_mos_dual_cone     = ag.enable_mos_dual_cone ? 1u : 0u;
+    cfg1.enable_p1_contrastive    = (ag.enable_p1_mode == 2u) ? 1u : 0u;
 
     ScarTitanCudaEngine* eng1 = nullptr;
     ScarBusStateO1 st1;
@@ -8776,13 +8834,13 @@ extern "C" int scar_titan_cuda_auto_grow_train(
         }
     }
 
-    /* Activate Full Stage-2 Titan Runtime Schedule (Top-K1 MoS + F2 Concept Coalescing + Gate G0 + S1->S2 + P1) */
+    /* Activate Full Stage-2 Titan Runtime Schedule (Top-K1 MoS + Strict Causal F2=(0.0,1) + Gate G0 + S1->S2) */
     eng2->cfg.mos_top_k             = (K1 > E1) ? E1 : ((K1 > SCAR_MOS_MAX_TOPK) ? SCAR_MOS_MAX_TOPK : K1);
-    if (rc == 0 && scar_titan_cuda_set_exec_thresholds(eng2, 0.32f, 8u, 0.18f, 0.42f) != 0) {
+    if (rc == 0 && scar_titan_cuda_set_exec_thresholds(eng2, 0.0f, 1u, 0.18f, 0.42f) != 0) {
         rc = -1;
     }
     eng2->cfg.wy_chunk_size         = 64u;
-    eng2->cfg.enable_p1_contrastive = 1u;
+    eng2->cfg.enable_p1_contrastive = (ag.enable_p1_mode == 1u) ? 0u : 1u;
 
     /* Wake newly grown dormant collinear experts (BUG-08 / V2-06) AFTER Day-0 handoff_logit_cos measurement */
     if (rc == 0 && scar_wake_dormant_collinear_mos(eng2) != 0) {

@@ -101,6 +101,7 @@ static void scar_print_usage(const char* prog) {
     printf("  --lean                    Use 8-Stage Sovereign Scar Lean (L1..L8, vernier_bits=0, 0.0-drift export)\n");
     printf("  --proper-time <0|1>       Optional planar SO(2) proper-time phase (default: 0 per D1 ablation)\n");
     printf("  --enable-3d <0|1> | --3d  Optional PointScarFlow 3D head (0 = omit 3D, 1 = enable 3D)\n");
+    printf("  --enable-p1 <0|1>         Optional P1 contrastive pull-push regularization (0 = off, 1 = on; default: 1 Titan / 0 Lean)\n");
     printf("  --d-model <uint>          Model dimension (multiple of 64, default: 128; 256 in --auto-grow)\n");
     printf("  --d-key <uint>            SCache associative key width (multiple of 64, default: model default)\n");
     printf("  --ring-len <uint>         SCache SlidingRing slot count ([0..32767], default: 16)\n");
@@ -131,8 +132,8 @@ static void scar_print_usage(const char* prog) {
     printf("  --cosine-lr               Smooth deterministic cosine cooling of lr-e8, lr-pole & Noble-8 QMC dither\n");
     printf("  --lr-min-scale <float>    Minimum cosine lr ratio in [0.0, 1.0] (default: 0.10)\n");
     printf("  --warmup-steps <uint>     Linear deterministic LR warmup steps (from lr-min-scale to 1.0, default: 0)\n");
-    printf("  --f2-theta <float>        Override F2 reflex pulse coalescing threshold in [0.0, 1.0] (0.0 = raw byte pulses)\n");
-    printf("  --f2-max-patch <uint>     Override F2 max UTF-8 bytes per compacted pulse in [1..64]\n");
+    printf("  --f2-theta <float>        Override F2 reflex pulse coalescing threshold in [0.0, 1.0] (T=0 default: 0.0 = strict causal byte pulses)\n");
+    printf("  --f2-max-patch <uint>     Override F2 max UTF-8 bytes per compacted pulse in [1..64] (T=0 default: 1 = strict causal)\n");
     printf("  --s1-g0-theta <float>     Override Gate G0 bypass surprise threshold in [0.0, 2.0] (must be <= s2-theta)\n");
     printf("  --s2-theta <float>        Override Gate S2 full-depth surprise threshold in [0.0, 2.0]\n");
     printf("  --log-every <uint>        Explicit telemetry flush interval (default: 10)\n");
@@ -164,6 +165,8 @@ int main(int argc, char** argv) {
     uint32_t proper_time_ovr = 0u;
     int      has_3d_ovr      = 0;
     uint32_t enable_3d_ovr   = 0u;
+    int      has_p1_ovr      = 0;
+    uint32_t enable_p1_ovr   = 0u;
     int      has_d_ovr       = 0;
     uint32_t d_model         = 128u;
     int      has_dk_ovr      = 0;
@@ -284,6 +287,11 @@ int main(int argc, char** argv) {
         } else if (strcmp(argv[i], "--3d") == 0) {
             enable_3d_ovr = 1u;
             has_3d_ovr = 1;
+        } else if (strcmp(argv[i], "--enable-p1") == 0 && i + 1 < argc) {
+            uint32_t p1v = 0u;
+            if (!parse_u32_bounded("--enable-p1", argv[++i], 0u, 1u, &p1v)) return 1;
+            enable_p1_ovr = p1v;
+            has_p1_ovr = 1;
         } else if (strcmp(argv[i], "--d-model") == 0 && i + 1 < argc) {
             if (scar_cli_parse_u32_mult64("[scar_train]", "--d-model", argv[++i], 0, &d_model) != 0) return 1;
             has_d_ovr = 1;
@@ -697,6 +705,7 @@ int main(int argc, char** argv) {
         ag.cosine_lr    = (uint32_t)cosine_lr;
         ag.lr_min_scale = lr_min_scale;
         if (has_fs_ovr) ag.frontier_scouts = frontier_scouts;
+        if (has_p1_ovr) ag.enable_p1_mode  = enable_p1_ovr ? 2u : 1u;
 
         const uint32_t max_cyc_stel = (ag.target_cycles > 0u) ? ag.target_cycles : ((ag.lean_cycles >= 3u) ? (ag.lean_cycles + 2u) : 4u);
         const uint32_t max_exp_stel = (ag.target_mos_experts > 0u) ? ag.target_mos_experts : (ag.lean_experts * 4u);
@@ -871,6 +880,9 @@ int main(int argc, char** argv) {
             cfg.vernier_bits   = 4u;
             cfg.fast_scar_rank = 0u;
         }
+        /* Strict causal T=0 default: disable F2 multi-byte coalescing lookahead unless explicitly requested. */
+        cfg.f2_coalesce_theta  = 0.0f;
+        cfg.f2_max_patch_bytes = 1u;
         if (has_dk_ovr) {
             uint32_t max_dk = (cfg.d_world > 2048u) ? cfg.d_world : 2048u;
             if (d_key_ovr > max_dk) {
@@ -1006,6 +1018,19 @@ int main(int argc, char** argv) {
             return cleanup_and_fail();
         }
     }
+    if (has_p1_ovr) {
+        if (scar_titan_cuda_set_enable_p1(eng, enable_p1_ovr) != 0 ||
+            scar_titan_cuda_engine_get_config(eng, &cfg) != 0) {
+            fprintf(stderr, "[scar_train] Invalid --enable-p1 value: %u (expected 0 or 1).\n", enable_p1_ovr);
+            return cleanup_and_fail();
+        }
+    }
+    if (cfg.f2_coalesce_theta > 0.0f && cfg.f2_max_patch_bytes > 1u) {
+        fprintf(stderr,
+                "[scar_train] WARNING: F2 multi-byte coalescing is active (f2_theta=%.4f, f2_max_patch=%u > 1). "
+                "Patch compaction introduces non-causal lookahead within the training window; pass --f2-theta 0.0 --f2-max-patch 1 for strict causal LM training.\n",
+                cfg.f2_coalesce_theta, cfg.f2_max_patch_bytes);
+    }
 
     const uint32_t stel_num_layers = cfg.lean_mode ? (1u + 2u * cfg.num_cycles) : (3u + 4u * cfg.num_cycles);
     const uint32_t stel_num_mos    = cfg.num_mos_experts;
@@ -1063,12 +1088,13 @@ int main(int argc, char** argv) {
     /* All startup, TOCTOU, threshold, bus-state, and prefetch checks passed: commit fresh .uscar */
     created_uscar_fresh = 0;
 
-    printf("[scar_train] Config (%s%s): d=%u dk=%u ring=%u bio=%u/%u M=%u r=%u rs=%u E=%u K=%u dc=%u vb=%u pt=%u B=%u T=%u steps=%u warmup=%u scouts=%u rebasin=%u | F2=(%.2f,%u) G0/S2=(%.2f,%.2f) | SCache O(1)=%zu B\n",
+    printf("[scar_train] Config (%s%s): d=%u dk=%u ring=%u bio=%u/%u M=%u r=%u rs=%u E=%u K=%u dc=%u vb=%u pt=%u p1=%u 3d=%u B=%u T=%u steps=%u warmup=%u scouts=%u rebasin=%u | F2=(%.2f,%u) G0/S2=(%.2f,%.2f) | SCache O(1)=%zu B\n",
            cfg.lean_mode ? "ScarLean L1..L8" : "Titan Full",
            resume_arg ? " RESUME" : "",
            d_model, cfg.d_key, cfg.ring_len, cfg.biorth_slots, cfg.biorth_buckets,
            cfg.num_cycles, cfg.base_rank, cfg.scar_rank,
-           cfg.num_mos_experts, cfg.mos_top_k, cfg.enable_mos_dual_cone, cfg.vernier_bits, cfg.enable_proper_time_phase,
+           cfg.num_mos_experts, cfg.mos_top_k, cfg.enable_mos_dual_cone, cfg.vernier_bits,
+           cfg.enable_proper_time_phase, cfg.enable_p1_contrastive, cfg.enable_point_3d,
            batch_size, seq_len, steps, warmup_steps, frontier_scouts, rebasin_every,
            cfg.f2_coalesce_theta, cfg.f2_max_patch_bytes, cfg.s1_g0_theta, cfg.s2_surprise_theta,
            init_scache_bytes);

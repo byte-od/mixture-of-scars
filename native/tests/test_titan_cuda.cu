@@ -11207,9 +11207,168 @@ static void run_gate11_16_wave6a_cuda_fd(void) {
                 strang_ok ? 1 : 0, dc_mos_ok ? 1 : 0);
 }
 
+/* ============================================================================
+ * GATE 11.17: Titan Phase 1 CUDA Contracts
+ *   - Bit-exact causality invariance (F2=(0.0,1), B=2, ring>0, biorth>0, M=2, MoS>0)
+ *   - scar_titan_cuda_set_enable_p1 (0 disables loss_p1_contrastive, invalid rejected)
+ *   - BiorthogonalDualWheel 0.995f salience decay parity vs CPU (160 steps)
+ * ============================================================================ */
+static void run_gate11_17_titan_phase1_cuda(void) {
+    printf("\n--- [Gate 11.17] Titan Phase 1 CUDA (Causality, --enable-p1, Biorth 0.995 Decay) ---\n");
+    const char* seed = "Titan Phase 1 CUDA strict causality, P1 toggle, and Biorth 0.995f decay parity seed!";
+    const size_t seed_len = strlen(seed);
+
+    bool causal_ok = false, p1_ok = false, biorth_ok = false;
+    float max_c_diff = -1.0f;
+    double bio_cos = 0.0;
+
+    ScarEngineConfig cfg;
+    scar_default_config(&cfg, 128u);
+    cfg.num_cycles         = 2u;
+    cfg.ring_len           = 8u;
+    cfg.biorth_slots       = 8u;
+    cfg.biorth_buckets     = 2u;
+    cfg.num_mos_experts    = 4u;
+    cfg.mos_top_k          = 2u;
+    cfg.f2_coalesce_theta  = 0.0f;
+    cfg.f2_max_patch_bytes = 1u;
+
+    ScarTitanCudaEngine* eng = nullptr;
+    if (scar_titan_cuda_init_from_t0(&cfg, (const uint8_t*)seed, seed_len, nullptr, &eng) == 0 && eng != nullptr) {
+        /* 11.17a: Bit-exact causality invariance (B=2, T=64) */
+        const uint32_t B = 2u, T = 64u;
+        std::vector<uint8_t> sA(B * T), sB(B * T);
+        for (uint32_t b = 0u; b < B; ++b) {
+            for (uint32_t t = 0u; t < T; ++t) {
+                uint8_t p = (uint8_t)('a' + ((t + 5u * b) % 26u));
+                sA[b * T + t] = (t < 32u) ? p : (uint8_t)('A' + ((t + b) % 26u));
+                sB[b * T + t] = (t < 32u) ? p : (uint8_t)('z' - ((t + 3u * b) % 26u));
+            }
+        }
+        ScarBusStateO1 sa, sb;
+        memset(&sa, 0, sizeof(sa)); memset(&sb, 0, sizeof(sb));
+        if (scar_titan_cuda_bus_state_init(eng, B, &sa) == 0 &&
+            scar_titan_cuda_bus_state_init(eng, B, &sb) == 0) {
+            std::vector<float> la(B * T * 256u), lb(B * T * 256u);
+            std::vector<uint8_t> aa(B * T), ab(B * T);
+            uint32_t npa = 0u, npb = 0u;
+            if (scar_titan_cuda_forward_sequence(eng, &sa, sA.data(), B, T, la.data(), nullptr, aa.data(), &npa) == 0 &&
+                scar_titan_cuda_forward_sequence(eng, &sb, sB.data(), B, T, lb.data(), nullptr, ab.data(), &npb) == 0) {
+                max_c_diff = 0.0f;
+                uint32_t am = 0u;
+                for (uint32_t b = 0u; b < B; ++b) {
+                    for (uint32_t t = 0u; t < 32u; ++t) {
+                        size_t idx = (size_t)b * T + t;
+                        if (aa[idx] != ab[idx]) am++;
+                        for (uint32_t v = 0u; v < 256u; ++v) {
+                            float d = fabsf(la[idx * 256u + v] - lb[idx * 256u + v]);
+                            if (d > max_c_diff) max_c_diff = d;
+                        }
+                    }
+                }
+                causal_ok = (npa == B * T && npb == B * T && max_c_diff == 0.0f && am == 0u);
+            }
+        }
+        scar_titan_cuda_bus_state_free(&sa);
+        scar_titan_cuda_bus_state_free(&sb);
+
+        /* 11.17b: scar_titan_cuda_set_enable_p1 toggle, fail-closed validation, and positive-control re-enable */
+        int rc_null = scar_titan_cuda_set_enable_p1(nullptr, 0u);
+        int rc_bad  = scar_titan_cuda_set_enable_p1(eng, 2u);
+        int rc_off  = scar_titan_cuda_set_enable_p1(eng, 0u);
+        ScarBusStateO1 pst;
+        memset(&pst, 0, sizeof(pst));
+        if (rc_null != 0 && rc_bad != 0 && rc_off == 0 && scar_titan_cuda_bus_state_init(eng, B, &pst) == 0) {
+            std::vector<uint8_t> ooc(B * T, 0u);
+            if (scar_titan_cuda_train_step_no_grad(eng, &pst, sA.data(), ooc.data(), B, T, 0.01f, 0.01f, 0, 0) == 0) {
+                ScarTitanStepMetrics m0, m1;
+                memset(&m0, 0, sizeof(m0));
+                memset(&m1, 0, sizeof(m1));
+                if (scar_titan_cuda_flush_metrics(eng, &m0) == 0 &&
+                    scar_titan_cuda_set_enable_p1(eng, 1u) == 0 &&
+                    scar_titan_cuda_train_step_no_grad(eng, &pst, sA.data(), ooc.data(), B, T, 0.01f, 0.01f, 0, 0) == 0 &&
+                    scar_titan_cuda_flush_metrics(eng, &m1) == 0 &&
+                    m0.loss_p1_contrastive == 0.0f && isfinite(m0.loss_tsallis_cap) &&
+                    isfinite(m1.loss_p1_contrastive) && m1.loss_p1_contrastive > 0.0f) {
+                    p1_ok = true;
+                }
+            }
+            scar_titan_cuda_bus_state_free(&pst);
+        }
+
+        /* 11.17c: Build deterministic 1-bucket crystal and verify Biorth 0.995f decay parity vs CPU over 160 steps */
+        char p_bio[256];
+        if (scar_fmt_tmp_path(p_bio, sizeof(p_bio), "scar_g1117_bio_%d.sfield.scar", (int)getpid()) == 0) {
+            unlink(p_bio);
+            ScarEngineConfig cbio = cfg;
+            cbio.biorth_slots   = 8u;
+            cbio.biorth_buckets = 1u; /* deterministic single-bucket visit on every pulse (0 FMA sign-boundary flakiness) */
+            if (scar_build_crystal_model_v9(p_bio, &cbio, (const uint8_t*)seed, seed_len) == 0) {
+                ScarCpuEngine* c_eng = nullptr;
+                ScarTitanCudaEngine* g_eng = nullptr;
+                if (scar_cpu_engine_load_mmap(p_bio, nullptr, &c_eng) == 0 &&
+                    scar_titan_cuda_load_crystal_mmap(p_bio, nullptr, &g_eng) == 0) {
+                    const uint32_t Tb = 160u;
+                    std::vector<uint8_t> seq(Tb);
+                    for (uint32_t t = 0u; t < Tb; ++t) seq[t] = (uint8_t)(33u + ((t * 41u + 7u) % 90u));
+                    ScarBusStateO1 cs, gs;
+                    memset(&cs, 0, sizeof(cs)); memset(&gs, 0, sizeof(gs));
+                    if (scar_cpu_bus_state_init(c_eng, 1u, &cs) == 0 &&
+                        scar_titan_cuda_bus_state_init(g_eng, 1u, &gs) == 0) {
+                        /* Pre-saturate all 8 Biorth slots identically on CPU & CUDA to verify anti-freeze decay */
+                        uint8_t init_val[8];
+                        float   init_sal[8];
+                        for (uint32_t s = 0u; s < 8u; ++s) {
+                            init_val[s] = 1u;
+                            init_sal[s] = 4.0f;
+                            cs.biorth_valid[s]    = 1u;
+                            cs.biorth_salience[s] = 4.0f;
+                        }
+                        cudaError_t ce1 = cudaMemcpy(gs.biorth_valid,    init_val, sizeof(init_val), cudaMemcpyHostToDevice);
+                        cudaError_t ce2 = cudaMemcpy(gs.biorth_salience, init_sal, sizeof(init_sal), cudaMemcpyHostToDevice);
+                        /* g_eng->stream is cudaStreamNonBlocking: sync stream 0 so <=64KB pageable H2D completes first */
+                        bool h2d_ok = (ce1 == cudaSuccess && ce2 == cudaSuccess && cudaStreamSynchronize(0) == cudaSuccess);
+                        std::vector<float> cl(Tb * 256u), gl(Tb * 256u);
+                        std::vector<uint8_t> ca(Tb), ga(Tb);
+                        if (h2d_ok &&
+                            scar_cpu_forward_sequence(c_eng, &cs, seq.data(), 1u, Tb, cl.data(), nullptr, ca.data(), nullptr) == 0 &&
+                            scar_titan_cuda_forward_sequence(g_eng, &gs, seq.data(), 1u, Tb, gl.data(), nullptr, ga.data(), nullptr) == 0) {
+                            bio_cos = scar_cosine_similarity_f32_f64(cl.data(), gl.data(), cl.size());
+                            uint32_t am = 0u;
+                            for (uint32_t t = 0u; t < Tb; ++t) if (ca[t] == ga[t]) am++;
+                            float g_sal[8] = {0.0f};
+                            cudaError_t ce3 = cudaMemcpy(g_sal, gs.biorth_salience, sizeof(g_sal), cudaMemcpyDeviceToHost);
+                            float max_g_sal = 0.0f;
+                            bool sal_parity = (ce3 == cudaSuccess);
+                            for (uint32_t s = 0u; s < 8u && sal_parity; ++s) {
+                                if (!isfinite(g_sal[s]) || g_sal[s] < 0.0f || fabsf(g_sal[s] - cs.biorth_salience[s]) > 1e-4f) {
+                                    sal_parity = false;
+                                }
+                                if (g_sal[s] > max_g_sal) max_g_sal = g_sal[s];
+                            }
+                            biorth_ok = (isfinite(bio_cos) && bio_cos > 0.99999 && am == Tb &&
+                                         sal_parity && max_g_sal < 3.6f);
+                        }
+                    }
+                    scar_cpu_bus_state_free(&cs);
+                    scar_titan_cuda_bus_state_free(&gs);
+                }
+                if (c_eng) scar_cpu_engine_free(c_eng);
+                if (g_eng) scar_titan_cuda_free(g_eng);
+                unlink(p_bio);
+            }
+        }
+        scar_titan_cuda_free(eng);
+    }
+
+    SCAR_VERIFY(causal_ok && p1_ok && biorth_ok,
+                "11.17 Titan Phase 1 CUDA (causal=%d diff=%.2e, p1_toggle=%d, biorth_decay=%d cos=%.7f)",
+                causal_ok ? 1 : 0, max_c_diff, p1_ok ? 1 : 0, biorth_ok ? 1 : 0, bio_cos);
+}
+
 int main(void) {
     printf("========================================================================\n");
-    printf("  Sovereign Titan CUDA C++20 Verification Suite (Phases 2-5, Gates 1-11.16)\n");
+    printf("  Sovereign Titan CUDA C++20 Verification Suite (Phases 2-5, Gates 1-11.17)\n");
     printf("========================================================================\n");
 
     int dev_count = 0;
@@ -11236,6 +11395,7 @@ int main(void) {
     run_gate11_14_paper0_upgrades();
     run_gate11_15_titan_waves1to3_cuda();
     run_gate11_16_wave6a_cuda_fd();
+    run_gate11_17_titan_phase1_cuda();
 
     printf("\n========================================================================\n");
     printf("  Summary: %d PASSED, %d FAILED\n", g_checks_passed, g_checks_failed);

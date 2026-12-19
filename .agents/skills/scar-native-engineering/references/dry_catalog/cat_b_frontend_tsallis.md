@@ -1,6 +1,6 @@
 # Categoria B — Frontend (`ByteShockFrontEnd`), Ondas, `F2 CSR`, `HEAD_SCALARS` & `Tsallis-1.5`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `B`** · **`82` Estado 1 + `13` Estado 2 = `95` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `B`** · **`83` Estado 1 + `13` Estado 2 = `96` símbolos (`0` Estado 3)**
 
 ## Categoria B — Frontend (`ByteShockFrontEnd`), Ondas, `F2 CSR`, `HEAD_SCALARS` & `Tsallis-1.5`
 
@@ -57,6 +57,7 @@
 | `scar_core_vocab_token_to_nonvac_byte` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Mapeamento canônico de token para byte UTF-8 não-vácuo (`!= 0x00`) |
 | `scar_core_is_delimiter_byte` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Classificador ASCII/controle de delimitador de morfema |
 | `scar_head_scalar_update_bounds` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Limites `(lo, hi, lr_mult)` de atualização de `HEAD_SCALARS[0..15]` |
+| `scar_head_scalar_step_f32` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Passo único sanitizado e clampado de atualização de `HEAD_SCALARS[idx]` (`scar_lean_cpu.c` + `uvv_titan_engine.cu` + testes) |
 | `SCAR_EXEC_F2_THETA_MAX_F32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Teto `1.0f` de `f2_coalesce_theta` compartilhado por `SCARFDv9`, `CUDA` e CLIs |
 | `SCAR_EXEC_F2_PATCH_BYTES_MIN` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Piso `1u` de `f2_max_patch_bytes` compartilhado por validadores e CLIs |
 | `SCAR_EXEC_F2_PATCH_BYTES_MAX` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Teto `64u` de `f2_max_patch_bytes` compartilhado por validadores e CLIs |

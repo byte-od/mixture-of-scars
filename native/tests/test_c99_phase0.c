@@ -10069,6 +10069,277 @@ static int test_gate23_wave6a_strang_symh8_polar3d_dualcone(void) {
     return 0;
 }
 
+static int test_gate24_titan_phase1_contracts(void) {
+    /* 24a. SCAR_CTRL_DOC_END_U8 (0x04) document-boundary lane reset + ooc_mask purity */
+    {
+        char sh_path[512];
+        (void)scar_fmt_tmp_path(sh_path, sizeof(sh_path), "scar_gate24_eot_%d.scarshard", (int)getpid());
+        unlink(sh_path);
+        uint8_t corpus[256];
+        for (uint32_t i = 0u; i < 256u; ++i) corpus[i] = (uint8_t)('a' + (i % 26u));
+        corpus[0]   = SCAR_CTRL_DOC_END_U8; /* t==0 of window [0..31] */
+        corpus[47]  = SCAR_CTRL_DOC_END_U8; /* mid-window (t=15) of [32..63] -> triggers reset at [64..95] */
+        corpus[127] = SCAR_CTRL_DOC_END_U8; /* t==T-1 of [96..127] -> triggers reset at [128..159] */
+        corpus[160] = SCAR_CTRL_DOC_END_U8; /* t==0 of [160..191] -> triggers reset at [160..191] */
+        corpus[161] = 0x00u;                /* vacuum byte -> ooc_mask MUST be 1 only here */
+        CHECK_TRUE(scar_shard_pack_utf8(sh_path, corpus, sizeof(corpus), 64u) == 0, "Gate 24a pack failed");
+        ScarMmapView mv;
+        memset(&mv, 0, sizeof(mv)); mv.fd = -1;
+        CHECK_TRUE(scar_mmap_open(sh_path, 0, &mv) == 0, "Gate 24a mmap failed");
+
+        uint64_t curs[1] = {UINT64_MAX};
+        uint8_t buf[32], ooc[32], rst[1] = {0u};
+        /* Window 0 [0..31]: initial sentinel -> rst=1; EOT at t=0 has ooc==0 */
+        CHECK_TRUE(scar_shard_sample_contiguous_batch(&mv, curs, 1u, 32u, buf, ooc, rst) == 0, "Gate 24a w0");
+        CHECK_TRUE(rst[0] == 1u && buf[0] == SCAR_CTRL_DOC_END_U8 && ooc[0] == 0u,
+                   "Gate 24a w0 init reset & EOT ooc_mask==0 failed");
+        /* Window 1 [32..63]: prev window had EOT ONLY at t=0 (outside span=31=[1..31]), pos=32 != EOT -> rst=0 */
+        CHECK_TRUE(scar_shard_sample_contiguous_batch(&mv, curs, 1u, 32u, buf, ooc, rst) == 0, "Gate 24a w1");
+        CHECK_TRUE(rst[0] == 0u && buf[15] == SCAR_CTRL_DOC_END_U8 && ooc[15] == 0u,
+                   "Gate 24a w1 must NOT double-reset on prior t=0 EOT and must keep EOT ooc==0");
+        /* Window 2 [64..95]: prev window crossed EOT at 47 -> rst=1 */
+        CHECK_TRUE(scar_shard_sample_contiguous_batch(&mv, curs, 1u, 32u, buf, ooc, rst) == 0, "Gate 24a w2");
+        CHECK_TRUE(rst[0] == 1u, "Gate 24a w2 must reset after mid-window EOT at 47");
+        /* Window 3 [96..127]: prev window [64..95] had NO EOT, pos=96 != EOT -> rst=0 */
+        CHECK_TRUE(scar_shard_sample_contiguous_batch(&mv, curs, 1u, 32u, buf, ooc, rst) == 0, "Gate 24a w3");
+        CHECK_TRUE(rst[0] == 0u && buf[31] == SCAR_CTRL_DOC_END_U8, "Gate 24a w3 must stay contiguous");
+        /* Window 4 [128..159]: prev window ended with EOT at 127 -> rst=1 */
+        CHECK_TRUE(scar_shard_sample_contiguous_batch(&mv, curs, 1u, 32u, buf, ooc, rst) == 0, "Gate 24a w4");
+        CHECK_TRUE(rst[0] == 1u, "Gate 24a w4 must reset after t==T-1 EOT at 127");
+        /* Window 5 [160..191]: starts directly on EOT at 160 -> rst=1; byte 161 is 0x00 -> ooc[1]==1, ooc[0]==0 */
+        CHECK_TRUE(scar_shard_sample_contiguous_batch(&mv, curs, 1u, 32u, buf, ooc, rst) == 0, "Gate 24a w5");
+        CHECK_TRUE(rst[0] == 1u && ooc[0] == 0u && ooc[1] == 1u,
+                   "Gate 24a w5 must reset on pos==EOT and mark ooc==1 strictly on 0x00");
+        /* T == 1 right after EOT at 127 (curs=128) -> span=1 checks pos-1=127 -> rst=1 */
+        curs[0] = 128ULL;
+        CHECK_TRUE(scar_shard_sample_contiguous_batch(&mv, curs, 1u, 1u, buf, ooc, rst) == 0, "Gate 24a T=1");
+        CHECK_TRUE(rst[0] == 1u, "Gate 24a T==1 after EOT must trigger reset");
+
+        scar_mmap_close(&mv);
+        unlink(sh_path);
+
+        /* Mid-window wrap EOT regression (tot=100, T=32, corpus[99]==EOT):
+         * Call at pos=96 wraps mid-window [96..99, 0..27] -> curs=28; next call at pos=28 MUST walk
+         * modularly backwards across 0 into [97..99] and flag did_reset=1! Also verify B=2 independence,
+         * tot==1, and T > tot. */
+        uint8_t c100[100];
+        memset(c100, 'x', sizeof(c100));
+        c100[99] = SCAR_CTRL_DOC_END_U8;
+        CHECK_TRUE(scar_shard_pack_utf8(sh_path, c100, sizeof(c100), 64u) == 0, "Gate 24a wrap100 pack");
+        CHECK_TRUE(scar_mmap_open(sh_path, 0, &mv) == 0, "Gate 24a wrap100 mmap");
+        uint64_t cw[2] = {96ULL, 32ULL};
+        uint8_t bw[2 * 32], ow[2 * 32], rw[2] = {0u, 0u};
+        CHECK_TRUE(scar_shard_sample_contiguous_batch(&mv, cw, 2u, 32u, bw, ow, rw) == 0, "Gate 24a wrap stepA");
+        CHECK_TRUE(rw[0] == 1u && rw[1] == 0u && cw[0] == 28ULL && cw[1] == 64ULL,
+                   "Gate 24a wrap stepA lane0 wrap / lane1 contiguous independence failed");
+        CHECK_TRUE(scar_shard_sample_contiguous_batch(&mv, cw, 2u, 32u, bw, ow, rw) == 0, "Gate 24a wrap stepB");
+        CHECK_TRUE(rw[0] == 1u && rw[1] == 0u,
+                   "Gate 24a wrap stepB must catch pre-wrap corpus[99]==EOT on lane0 while keeping lane1 contiguous");
+        /* T > tot (T=128 > tot=100) must wrap cleanly without OOB */
+        uint8_t b_big[128], o_big[128];
+        cw[0] = 50ULL;
+        CHECK_TRUE(scar_shard_sample_contiguous_batch(&mv, cw, 1u, 128u, b_big, o_big, rw) == 0 && rw[0] == 1u,
+                   "Gate 24a T > tot wrap failed");
+        scar_mmap_close(&mv);
+        unlink(sh_path);
+
+        /* tot == 1 degenerate shard */
+        uint8_t c1[1] = {SCAR_CTRL_DOC_END_U8};
+        CHECK_TRUE(scar_shard_pack_utf8(sh_path, c1, 1u, 64u) == 0, "Gate 24a tot1 pack");
+        CHECK_TRUE(scar_mmap_open(sh_path, 0, &mv) == 0, "Gate 24a tot1 mmap");
+        cw[0] = 0ULL;
+        CHECK_TRUE(scar_shard_sample_contiguous_batch(&mv, cw, 1u, 1u, bw, ow, rw) == 0 && rw[0] == 1u && ow[0] == 0u,
+                   "Gate 24a tot==1 EOT failed");
+        scar_mmap_close(&mv);
+        unlink(sh_path);
+    }
+
+    /* 24b. SCAR_BIORTH_SAL_DECAY_F32 & scar_core_biorth_decay_salience_f32 IEEE-754 extremes + anti-freeze */
+    {
+        CHECK_TRUE(scar_core_biorth_decay_salience_f32(1.0f) == SCAR_BIORTH_SAL_DECAY_F32,
+                   "Gate 24b decay(1.0f) must equal SCAR_BIORTH_SAL_DECAY_F32");
+        CHECK_TRUE(scar_core_biorth_decay_salience_f32(NAN) == 0.0f &&
+                   scar_core_biorth_decay_salience_f32(INFINITY) == 0.0f &&
+                   scar_core_biorth_decay_salience_f32(-INFINITY) == 0.0f &&
+                   scar_core_biorth_decay_salience_f32(-3.0f) == 0.0f &&
+                   scar_core_biorth_decay_salience_f32(1e-42f) == 0.0f &&
+                   scar_core_biorth_decay_salience_f32(1e-31f) == 0.0f,
+                   "Gate 24b decay failed IEEE-754/FTZ extreme checks");
+        float dmax = scar_core_biorth_decay_salience_f32(FLT_MAX);
+        CHECK_TRUE(scar_isfinite_f32(dmax) && dmax > 0.0f && dmax < FLT_MAX,
+                   "Gate 24b decay(FLT_MAX) must remain finite and strictly reduced");
+
+        /* Anti-freeze: seed bucket slots with an artificially high salience 10.0f, then run 300 pulses;
+         * with 0.995f per-visit decay (0.995^300 ~= 0.22), old slots decay and are overwritten! */
+        char p_bio[256];
+        CHECK_TRUE(scar_fmt_tmp_path(p_bio, sizeof(p_bio), "scar_g24_bio_%d.sfield.scar", (int)getpid()) == 0, "Gate 24b tmp");
+        unlink(p_bio);
+        ScarEngineConfig cbio;
+        scar_lean_default_config(&cbio, 64u);
+        cbio.biorth_slots   = 8u;
+        cbio.biorth_buckets = 1u; /* single bucket => visited on every pulse */
+        cbio.f2_coalesce_theta = 0.0f;
+        cbio.f2_max_patch_bytes = 1u;
+        const char* seed = "BiorthogonalDualWheel anti-freeze salience decay verification seed!";
+        CHECK_TRUE(scar_build_crystal_model_v9(p_bio, &cbio, (const uint8_t*)seed, strlen(seed)) == 0, "Gate 24b build");
+        ScarCpuEngine* ebio = NULL;
+        CHECK_TRUE(scar_cpu_engine_load_mmap(p_bio, NULL, &ebio) == 0, "Gate 24b load");
+        ScarBusStateO1 sbio;
+        CHECK_TRUE(scar_cpu_bus_state_init(ebio, 1u, &sbio) == 0, "Gate 24b state init");
+        /* Artificially saturate all 8 slots to high salience 4.0f (would stay frozen forever without decay!) */
+        for (uint32_t s = 0u; s < 8u; ++s) {
+            sbio.biorth_valid[s]    = 1u;
+            sbio.biorth_salience[s] = 4.0f;
+        }
+        uint8_t seq[320];
+        for (uint32_t t = 0u; t < 320u; ++t) seq[t] = (uint8_t)(33u + ((t * 37u + 11u) % 90u));
+        float* lbio = (float*)malloc(320u * 256u * sizeof(float));
+        uint8_t abio[320];
+        CHECK_TRUE(lbio != NULL &&
+                   scar_cpu_forward_sequence(ebio, &sbio, seq, 1u, 320u, lbio, NULL, abio, NULL) == 0,
+                   "Gate 24b forward");
+        float max_sal = 0.0f;
+        for (uint32_t s = 0u; s < 8u; ++s) {
+            CHECK_TRUE(scar_isfinite_f32(sbio.biorth_salience[s]) && sbio.biorth_salience[s] >= 0.0f, "Gate 24b non-finite sal");
+            if (sbio.biorth_salience[s] > max_sal) max_sal = sbio.biorth_salience[s];
+        }
+        /* Without decay, all 8 slots stay pinned at 4.0f; with 0.995f decay over 320 pulses, 4.0*0.995^320 ~= 0.804 */
+        CHECK_TRUE(max_sal < 2.5f, "Gate 24b BiorthogonalDualWheel slots remained frozen instead of decaying");
+        free(lbio);
+        scar_cpu_bus_state_free(&sbio);
+        scar_cpu_engine_free(ebio);
+        unlink(p_bio);
+    }
+
+    /* 24c. scar_head_scalar_step_f32 (DRY helper + HEAD_TEMP/REFLEX_TEMP lm=2.0f) & enable_p1_mode validation */
+    {
+        float lo = 0.0f, hi = 0.0f, lm = 0.0f;
+        scar_head_scalar_update_bounds(SCAR_HS_HEAD_TEMP, &lo, &hi, &lm);
+        CHECK_TRUE(lo == 0.25f && hi == 32.0f && lm == 2.0f, "Gate 24c HEAD_TEMP bounds/lm mismatch");
+        scar_head_scalar_update_bounds(SCAR_HS_REFLEX_TEMP, &lo, &hi, &lm);
+        CHECK_TRUE(lo == 0.25f && hi == 32.0f && lm == 2.0f, "Gate 24c REFLEX_TEMP bounds/lm mismatch");
+
+        float nxt = scar_head_scalar_step_f32(SCAR_HS_HEAD_TEMP, 4.0f, -1.0f, 0.05f);
+        CHECK_TRUE(fabsf(nxt - 4.10f) < 1e-5f, "Gate 24c scar_head_scalar_step_f32 expected 4.10f");
+        float clp_hi = scar_head_scalar_step_f32(SCAR_HS_HEAD_TEMP, 31.5f, -10.0f, 1.0f);
+        CHECK_TRUE(clp_hi == 32.0f, "Gate 24c upper clamp failed");
+        float clp_lo = scar_head_scalar_step_f32(SCAR_HS_HEAD_TEMP, 0.30f, 10.0f, 1.0f);
+        CHECK_TRUE(clp_lo == 0.25f, "Gate 24c lower clamp failed");
+        float nan_s = scar_head_scalar_step_f32(SCAR_HS_HEAD_TEMP, NAN, INFINITY, 0.05f);
+        CHECK_TRUE(scar_isfinite_f32(nan_s) && nan_s >= 0.25f && nan_s <= 32.0f, "Gate 24c NaN/Inf sanitize failed");
+        CHECK_TRUE(scar_head_scalar_step_f32(SCAR_HS_HEAD_TEMP, FLT_MAX, -1.0f, 0.05f) == 32.0f &&
+                   scar_head_scalar_step_f32(SCAR_HS_HEAD_TEMP, -FLT_MAX, 1.0f, 0.05f) == 0.25f &&
+                   scar_head_scalar_step_f32(SCAR_HS_HEAD_TEMP, 4.0f, 1.0f, -1.0f) == 4.0f &&
+                   scar_head_scalar_step_f32(SCAR_HS_HEAD_TEMP, 4.0f, 1.0f, 0.0f) == 4.0f &&
+                   scar_head_scalar_step_f32(SCAR_HS_HEAD_TEMP, 4.0f, 1.0f, NAN) == 4.0f &&
+                   scar_head_scalar_step_f32(SCAR_HS_HEAD_TEMP, 4.0f, 1e-20f, 0.5f) == 4.0f &&
+                   scar_head_scalar_step_f32(SCAR_HS_HEAD_TEMP, 4.0f, NAN, 0.5f) == 4.0f &&
+                   scar_isfinite_f32(scar_head_scalar_step_f32(SCAR_HS_HEAD_TEMP, 1e-42f, -INFINITY, INFINITY)) &&
+                   scar_isfinite_f32(scar_head_scalar_step_f32(SCAR_HS_HEAD_TEMP, -0.0f, 1.0f, 0.05f)) &&
+                   scar_isfinite_f32(scar_head_scalar_step_f32(16u, NAN, 1.0f, 0.05f)),
+                   "Gate 24c IEEE-754/subnormal/lr/grad extreme checks failed");
+        float oob_s = scar_head_scalar_step_f32(999u, NAN, 1.0f, 0.05f);
+        CHECK_TRUE(scar_isfinite_f32(oob_s), "Gate 24c OOB idx must return finite value");
+
+        ScarAutoGrowConfig ag;
+        scar_auto_grow_default_config(&ag, 128u, 50u);
+        CHECK_TRUE(ag.enable_p1_mode == 0u, "Gate 24c default enable_p1_mode must be 0");
+        ScarAutoGrowPlan pl;
+        CHECK_TRUE(scar_auto_grow_resolve_plan(&ag, &pl) == 0, "Gate 24c valid enable_p1_mode=0 rejected");
+        ag.enable_p1_mode = 1u;
+        CHECK_TRUE(scar_auto_grow_resolve_plan(&ag, &pl) == 0, "Gate 24c valid enable_p1_mode=1 rejected");
+        ag.enable_p1_mode = 2u;
+        CHECK_TRUE(scar_auto_grow_resolve_plan(&ag, &pl) == 0, "Gate 24c valid enable_p1_mode=2 rejected");
+        ag.enable_p1_mode = 3u;
+        CHECK_TRUE(scar_auto_grow_resolve_plan(&ag, &pl) != 0, "Gate 24c invalid enable_p1_mode=3 was not rejected");
+    }
+
+    /* 24d. Bit-Exact Causality Invariance (F2=(0.0, 1) -> 0.0f future diff) + Negative Control (F2=(0.99, 8) leaks) */
+    {
+        char p_c0[256], p_c1[256];
+        CHECK_TRUE(scar_fmt_tmp_path(p_c0, sizeof(p_c0), "scar_g24_causal_%d.sfield.scar", (int)getpid()) == 0 &&
+                   scar_fmt_tmp_path(p_c1, sizeof(p_c1), "scar_g24_noncausal_%d.sfield.scar", (int)getpid()) == 0,
+                   "Gate 24d tmp paths");
+        unlink(p_c0); unlink(p_c1);
+        ScarEngineConfig cc;
+        scar_default_config(&cc, 64u);
+        cc.num_cycles          = 2u;
+        cc.ring_len            = 8u;
+        cc.biorth_slots        = 8u;
+        cc.biorth_buckets      = 2u;
+        cc.num_mos_experts     = 4u;
+        cc.mos_top_k           = 2u;
+        cc.f2_coalesce_theta   = 0.0f;
+        cc.f2_max_patch_bytes  = 1u;
+        const char* seed = "Strict causal invariance test seed for F2=(0.0,1) vs non-causal F2=(0.99,8)!";
+        CHECK_TRUE(scar_build_crystal_model_v9(p_c0, &cc, (const uint8_t*)seed, strlen(seed)) == 0, "Gate 24d build causal");
+        cc.f2_coalesce_theta  = 0.99f;
+        cc.f2_max_patch_bytes = 8u;
+        CHECK_TRUE(scar_build_crystal_model_v9(p_c1, &cc, (const uint8_t*)seed, strlen(seed)) == 0, "Gate 24d build noncausal");
+
+        uint8_t seqA[64], seqB[64];
+        for (uint32_t t = 0u; t < 64u; ++t) {
+            seqA[t] = (t < 32u) ? (uint8_t)('a' + (t & 3u)) : (uint8_t)('A' + (t % 26u));
+            seqB[t] = (t < 32u) ? seqA[t] : (uint8_t)('z' - (t % 26u));
+        }
+        /* Positive control: F2=(0.0, 1) => exact 0.0f diff for all t < 32 */
+        ScarCpuEngine* ec = NULL;
+        CHECK_TRUE(scar_cpu_engine_load_mmap(p_c0, NULL, &ec) == 0, "Gate 24d load causal");
+        ScarBusStateO1 sa, sb;
+        CHECK_TRUE(scar_cpu_bus_state_init(ec, 1u, &sa) == 0 && scar_cpu_bus_state_init(ec, 1u, &sb) == 0, "Gate 24d init");
+        float la[64 * 256], lb[64 * 256];
+        uint8_t aa[64], ab[64];
+        uint32_t npa = 0u, npb = 0u;
+        CHECK_TRUE(scar_cpu_forward_sequence(ec, &sa, seqA, 1u, 64u, la, NULL, aa, &npa) == 0 &&
+                   scar_cpu_forward_sequence(ec, &sb, seqB, 1u, 64u, lb, NULL, ab, &npb) == 0,
+                   "Gate 24d causal forward");
+        CHECK_TRUE(npa == 64u && npb == 64u, "Gate 24d F2=(0.0,1) must emit 1 pulse per byte");
+        float max_prefix_diff = 0.0f;
+        uint32_t act_mis = 0u;
+        for (uint32_t t = 0u; t < 32u; ++t) {
+            if (aa[t] != ab[t]) act_mis++;
+            for (uint32_t v = 0u; v < 256u; ++v) {
+                float d = fabsf(la[t * 256u + v] - lb[t * 256u + v]);
+                if (d > max_prefix_diff) max_prefix_diff = d;
+            }
+        }
+        CHECK_TRUE(max_prefix_diff == 0.0f && act_mis == 0u,
+                   "Gate 24d F2=(0.0,1) causal invariance violated (future bytes leaked into prefix)");
+        scar_cpu_bus_state_free(&sa); scar_cpu_bus_state_free(&sb);
+        scar_cpu_engine_free(ec);
+
+        /* Negative control: F2=(0.99, 8) with patch starting at t=24 ('b') followed by low-surprise 'a's:
+         * seqA coalesces [24..31] ('b' + 7*'a') while seqB breaks at t=28 ('Z') leaving [24..27] ('b' + 3*'a'),
+         * changing the pooled patch vector and leaking future byte t=28 backwards into prefix bytes 24..27! */
+        for (uint32_t t = 0u; t < 64u; ++t) {
+            uint8_t base_c = (t == 24u) ? (uint8_t)'b' : (uint8_t)'a';
+            seqA[t] = base_c;
+            seqB[t] = (t < 28u) ? base_c : (uint8_t)'Z';
+        }
+        ScarCpuEngine* enc = NULL;
+        CHECK_TRUE(scar_cpu_engine_load_mmap(p_c1, NULL, &enc) == 0, "Gate 24d load noncausal");
+        CHECK_TRUE(scar_cpu_bus_state_init(enc, 1u, &sa) == 0 && scar_cpu_bus_state_init(enc, 1u, &sb) == 0, "Gate 24d init nc");
+        CHECK_TRUE(scar_cpu_forward_sequence(enc, &sa, seqA, 1u, 64u, la, NULL, aa, &npa) == 0 &&
+                   scar_cpu_forward_sequence(enc, &sb, seqB, 1u, 64u, lb, NULL, ab, &npb) == 0,
+                   "Gate 24d noncausal forward");
+        float nc_diff = 0.0f;
+        for (uint32_t t = 0u; t < 28u; ++t) {
+            for (uint32_t v = 0u; v < 256u; ++v) {
+                float d = fabsf(la[t * 256u + v] - lb[t * 256u + v]);
+                if (d > nc_diff) nc_diff = d;
+            }
+        }
+        CHECK_TRUE(npa < 64u && nc_diff > 1e-6f,
+                   "Gate 24d negative control failed to detect F2 multi-byte coalescing lookahead");
+        scar_cpu_bus_state_free(&sa); scar_cpu_bus_state_free(&sb);
+        scar_cpu_engine_free(enc);
+        unlink(p_c0); unlink(p_c1);
+    }
+
+    printf("[PASS] Gate 24: Titan Phase 1 (EOT 0x04 Wrap Reset, Biorth 0.995 Decay Anti-Freeze, HEAD_TEMP lm=2.0 DRY, P1 Mode, Bit-Exact Causality)\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -10094,6 +10365,7 @@ int main(void) {
     if (test_gate21_titan_waves1to3_contracts() != 0) return 1;
     if (test_gate22_scientific_cli_bench_and_compress() != 0) return 1;
     if (test_gate23_wave6a_strang_symh8_polar3d_dualcone() != 0) return 1;
-    printf("=== ALL 23 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate24_titan_phase1_contracts() != 0) return 1;
+    printf("=== ALL 24 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

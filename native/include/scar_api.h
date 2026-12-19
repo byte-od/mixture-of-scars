@@ -477,6 +477,7 @@ typedef struct {
     float    plateau_rel_tol;       /* Relative Tsallis-1.5 EMA improvement floor (default: 0.010f = 1.0%) */
     uint32_t frontier_scouts;       /* 0 or 1 = standard shard sampling; 2..16 = algebraic Tsallis-1.5 Frontier Scouts */
     uint32_t enable_mos_dual_cone;  /* 0 = Unilateral cap (default), 1 = Wave 6A Block-64 Dual-Cone MoS */
+    uint32_t enable_p1_mode;        /* 0 = default (OFF in Lean, ON in Titan), 1 = force OFF in both, 2 = force ON in both */
 } ScarAutoGrowConfig;
 
 typedef struct {
@@ -610,6 +611,7 @@ void scar_titan_cuda_free(ScarTitanCudaEngine* eng);
 
 int  scar_titan_cuda_bus_state_init(const ScarTitanCudaEngine* eng, uint32_t batch_size, ScarBusStateO1* out_st);
 int  scar_titan_cuda_bus_state_reset_lanes_async(ScarTitanCudaEngine* eng, ScarBusStateO1* state, const uint8_t* lane_reset_mask, uint32_t B);
+int  scar_titan_cuda_set_enable_p1(ScarTitanCudaEngine* eng, uint32_t enable_p1);
 int  scar_titan_cuda_wake_high_kappa_mos(ScarTitanCudaEngine* eng);
 size_t scar_titan_cuda_seq_arena_bytes(const ScarTitanCudaEngine* eng);
 void scar_titan_cuda_bus_state_free(ScarBusStateO1* st);

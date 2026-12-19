@@ -3402,24 +3402,24 @@ kernel void k_scache_bus_o1_scan(
     threadgroup uint  s_ctrl_u[4];
     threadgroup float s_ctrl_f[4];
 
-    device float* r_keys = ring_keys  + b * rl * Dk;
-    device float* r_vals = ring_vals  + b * rl * Db;
-    device uchar* r_val  = ring_valid + b * rl;
+    device float* r_keys = ring_keys  + ulong(b) * ulong(rl) * ulong(Dk);
+    device float* r_vals = ring_vals  + ulong(b) * ulong(rl) * ulong(Db);
+    device uchar* r_val  = ring_valid + ulong(b) * ulong(rl);
 
-    device float* b_keys  = biorth_keys          + b * bslots * Dk;
-    device float* b_duals = biorth_dual_keys     + b * bslots * Dk;
-    device float* b_vals  = biorth_vals          + b * bslots * Db;
-    device float* b_wanc  = biorth_world_anchors + b * bslots * Dw;
-    device float* b_sal   = biorth_salience      + b * bslots;
-    device uchar* b_val   = biorth_valid         + b * bslots;
+    device float* b_keys  = biorth_keys          + ulong(b) * ulong(bslots) * ulong(Dk);
+    device float* b_duals = biorth_dual_keys     + ulong(b) * ulong(bslots) * ulong(Dk);
+    device float* b_vals  = biorth_vals          + ulong(b) * ulong(bslots) * ulong(Db);
+    device float* b_wanc  = biorth_world_anchors + ulong(b) * ulong(bslots) * ulong(Dw);
+    device float* b_sal   = biorth_salience      + ulong(b) * ulong(bslots);
+    device uchar* b_val   = biorth_valid         + ulong(b) * ulong(bslots);
     uint num_simds        = msl_num_simdgroups(tg_size);
 
     for (uint p = p0; p < p1; ++p) {
-        device const float* qp  = q_all  + p * Dk;
-        device const float* kp  = k_all  + p * Dk;
-        device const float* vp  = v_all  + p * Db;
-        device const float* bet = bet_all + p * G;
-        device const float* hwp = pulse_hw + p * Dw;
+        device const float* qp  = q_all    + ulong(p) * ulong(Dk);
+        device const float* kp  = k_all    + ulong(p) * ulong(Dk);
+        device const float* vp  = v_all    + ulong(p) * ulong(Db);
+        device const float* bet = bet_all  + ulong(p) * ulong(G);
+        device const float* hwp = pulse_hw + ulong(p) * ulong(Dw);
         float surp = pulse_surprise[p];
 
         /* 1. Exact Chunkwise WY Equivalent Update + Readout (coalesced 32-lane SIMD-per-row w_fast stream!) */
@@ -3430,7 +3430,7 @@ kernel void k_scache_bus_o1_scan(
             float b_val_g = bet[g];
             float gm = scar_core_wy_gamma_g_f32(b_val_g, g, G);
 
-            device float* w_row = w_fast + ulong((b * G + g) * d_sub + s) * ulong(Dk);
+            device float* w_row = w_fast + ((ulong(b) * ulong(G) + ulong(g)) * ulong(d_sub) + ulong(s)) * ulong(Dk);
             float wk_lane = 0.0f;
             for (uint c = simd_lane; c < Dk; c += 32u) {
                 wk_lane += msl_sanitize_f32(w_row[c]) * kp[c];
@@ -3462,8 +3462,8 @@ kernel void k_scache_bus_o1_scan(
             if (tid == 0u) s_ctrl_u[0] = ring_head[b] % rl;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             uint hd = s_ctrl_u[0];
-            for (uint c = tid; c < Dk; c += tg_size) r_keys[hd * Dk + c] = kp[c];
-            for (uint d = tid; d < Db; d += tg_size) r_vals[hd * Db + d] = vp[d];
+            for (uint c = tid; c < Dk; c += tg_size) r_keys[ulong(hd) * ulong(Dk) + ulong(c)] = kp[c];
+            for (uint d = tid; d < Db; d += tg_size) r_vals[ulong(hd) * ulong(Db) + ulong(d)] = vp[d];
             if (tid == 0u) {
                 r_val[hd]    = 1u;
                 ring_head[b] = (hd + 1u) % rl;
@@ -3481,14 +3481,19 @@ kernel void k_scache_bus_o1_scan(
                 uint s_base = bkt * slots_per_bkt;
                 uint best_s = s_base;
                 float min_sal = SCAR_FLT_MAX_F32;
+                bool found_empty = false;
                 for (uint s = s_base; s < s_base + slots_per_bkt; ++s) {
                     if (b_val[s] == 0u) {
-                        best_s = s;
-                        min_sal = -1.0f;
-                        break;
+                        if (!found_empty) {
+                            best_s = s;
+                            min_sal = -1.0f;
+                            found_empty = true;
+                        }
+                        continue;
                     }
-                    float sal_s = msl_sanitize_f32(b_sal[s]);
-                    if (sal_s < min_sal) {
+                    float sal_s = scar_core_biorth_decay_salience_f32(b_sal[s]);
+                    b_sal[s] = sal_s;
+                    if (!found_empty && sal_s < min_sal) {
                         min_sal = sal_s;
                         best_s = s;
                     }
@@ -3503,9 +3508,9 @@ kernel void k_scache_bus_o1_scan(
                 uint s_base = s_ctrl_u[1];
                 uint best_s = s_ctrl_u[2];
                 uint m_tile = slots_per_bkt;
-                for (uint c = tid; c < Dk; c += tg_size) b_keys[best_s * Dk + c] = kp[c];
-                for (uint d = tid; d < Db; d += tg_size) b_vals[best_s * Db + d] = vp[d];
-                for (uint w = tid; w < Dw; w += tg_size) b_wanc[best_s * Dw + w] = hwp[w];
+                for (uint c = tid; c < Dk; c += tg_size) b_keys[ulong(best_s) * ulong(Dk) + ulong(c)] = kp[c];
+                for (uint d = tid; d < Db; d += tg_size) b_vals[ulong(best_s) * ulong(Db) + ulong(d)] = vp[d];
+                for (uint w = tid; w < Dw; w += tg_size) b_wanc[ulong(best_s) * ulong(Dw) + ulong(w)] = hwp[w];
                 if (tid == 0u) {
                     b_sal[best_s] = surp;
                     b_val[best_s] = 1u;
@@ -3531,7 +3536,7 @@ kernel void k_scache_bus_o1_scan(
         /* 5. Optional Tri-Compass + Zero-Copy USCARv2 O(1) Cartridge Lookup */
         if (bp.lean_mode == 0u && bp.has_tri_compass != 0u) {
             for (uint d = tid; d < Db; d += tg_size) {
-                s_wy[d] = msl_sanitize_f32(s_wy[d] + SCAR_TRICOMPASS_BUS_MIX_F32 * msl_sanitize_f32(tri_out[p * Db + d]));
+                s_wy[d] = msl_sanitize_f32(s_wy[d] + SCAR_TRICOMPASS_BUS_MIX_F32 * msl_sanitize_f32(tri_out[ulong(p) * ulong(Db) + ulong(d)]));
             }
             threadgroup_barrier(mem_flags::mem_threadgroup);
         }
@@ -3549,7 +3554,7 @@ kernel void k_scache_bus_o1_scan(
 
         /* 6. Zero-Preserving Saturation rsqrt(1 + ||raw||^2) */
         msl_zero_preserving_sat_tg(s_wy, s_red, Db, tid, tg_size);
-        for (uint d = tid; d < Db; d += tg_size) pulse_bus_out[p * Db + d] = s_wy[d];
+        for (uint d = tid; d < Db; d += tg_size) pulse_bus_out[ulong(p) * ulong(Db) + ulong(d)] = s_wy[d];
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }

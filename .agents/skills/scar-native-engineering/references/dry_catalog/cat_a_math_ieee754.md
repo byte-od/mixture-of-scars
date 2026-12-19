@@ -60,7 +60,7 @@
 | `SCAR_GPU_1D_BLOCK_256` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Tamanho de bloco/threadgroup 1D canônico `256u` nos kernels científicos e de inferência Metal e CUDA |
 | `SCAR_METAL_GEMM_O_TILE_ROWS` | `native/include/scar_math_2e_core.inc` | ObjC++ / MSL | Contrato único de `256u` linhas/tile (`s_yacc[256]`) no despacho 2D de `k_e8_fwht64_ternary_gemm` e `k_e8_fwht64_ternary_gemm_pre` |
 | `SCAR_METAL_GEMM_MAX_O_TILES` | `native/include/scar_math_2e_core.inc` | ObjC++ / MSL | Limite máximo portátil `65535u` de tiles de saída `o_tiles` em despacho 2D Metal (`4×`) |
-| `SCAR_METAL_MAX_MODEL_DIM` | `native/include/scar_math_2e_core.inc` | ObjC++ / MSL | Teto unificado `2048u` das dimensões de modelo (`d_form`, `d_world`, `d_bus`, `d_key`) nos kernels SRAM de `scar_infer_shaders.metal` e no loader `scar_metal_infer.mm` |
+| `SCAR_METAL_MAX_MODEL_DIM` | `native/include/scar_math_2e_core.inc` | C11 / ObjC++ / MSL | Teto unificado `2048u` das dimensões de modelo (`d_form`, `d_world`, `d_bus`, `d_key`) em `scar_infer_shaders.metal`, `scar_metal_infer.mm` e no avaliador canônico `scar_engine_cpu.c` |
 | `SCAR_GEMM_PRE_FLAG_ROW_ZERO` | `native/include/scar_math_2e_core.inc` | ObjC++ / MSL | Flag `0x0001u` de linha nula/inativa em `ScarGpuGemmPreMeta` (`5×`) |
 | `SCAR_GEMM_PRE_FLAG_NEED_2E` | `native/include/scar_math_2e_core.inc` | ObjC++ / MSL | Flag `0x0002u` de escala `2^E` FTZ-imune ativa em `ScarGpuGemmPreMeta` (`4×`) |
 | `scar_core_nd_tiles_128x8_u64` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Cálculo de grade `(ceil(M/128), ceil(T/8))` 64-bit overflow-safe compartilhado por Metal e CUDA |

@@ -4747,6 +4747,161 @@ int main(void) {
             }
         }
 
+        /* ====================================================================
+         * GATE 24: Titan Phase 1 Metal Contracts
+         *   24a. Bit-exact causality invariance (B=2, ring>0, biorth>0, M=2, MoS>0, F2=(0.0,1))
+         *   24b. BiorthogonalDualWheel 0.995f salience decay CPU==Metal parity over 160 steps
+         *   24c. scar_metal_evaluate_canonical with d_key=1536 (>1024) & ghost_branches=2
+         * ==================================================================== */
+        {
+            bool ok_24a = false, ok_24b = false, ok_24c = false;
+            float max_causal_diff = -1.0f;
+            double cos_bio = 0.0;
+            float eval_loss_1536 = -1.0f;
+
+            /* 24a & 24b: causal invariance + Biorth decay parity */
+            {
+                ScopedTempFile g24_f("g24_causal_bio", ".sfield.scar");
+                ScarEngineConfig c24;
+                scar_default_config(&c24, 128u);
+                c24.num_cycles          = 2u;
+                c24.ring_len            = 8u;
+                c24.biorth_slots        = 8u;
+                c24.biorth_buckets      = 2u;
+                c24.num_mos_experts     = 4u;
+                c24.mos_top_k           = 2u;
+                c24.f2_coalesce_theta   = 0.0f;
+                c24.f2_max_patch_bytes  = 1u;
+                if (scar_build_crystal_model_v9(g24_f.path, &c24,
+                                                reinterpret_cast<const uint8_t*>(seed_corpus), strlen(seed_corpus)) == 0) {
+                    ScarCpuEngine*   c24e = nullptr;
+                    ScarMetalEngine* m24e = nullptr;
+                    if (scar_cpu_engine_load_mmap(g24_f.path, nullptr, &c24e) == 0 &&
+                        scar_metal_engine_load_zero_copy(g24_f.path, nullptr, &m24e) == 0) {
+                        /* 24a: B=2, T=64 causal invariance */
+                        const uint32_t B24 = 2u, T24 = 64u;
+                        std::vector<uint8_t> sA(B24 * T24), sB(B24 * T24);
+                        for (uint32_t b = 0u; b < B24; ++b) {
+                            for (uint32_t t = 0u; t < T24; ++t) {
+                                uint8_t p = static_cast<uint8_t>('a' + ((t + 5u * b) % 26u));
+                                sA[b * T24 + t] = (t < 32u) ? p : static_cast<uint8_t>('A' + ((t + b) % 26u));
+                                sB[b * T24 + t] = (t < 32u) ? p : static_cast<uint8_t>('z' - ((t + 3u * b) % 26u));
+                            }
+                        }
+                        ScarBusStateO1 msa = {}, msb = {};
+                        if (scar_metal_bus_state_init(m24e, B24, &msa) == 0 &&
+                            scar_metal_bus_state_init(m24e, B24, &msb) == 0) {
+                            std::vector<float> la(B24 * T24 * 256u), lb(B24 * T24 * 256u);
+                            std::vector<uint8_t> aa(B24 * T24), ab(B24 * T24);
+                            uint32_t npa = 0u, npb = 0u;
+                            if (scar_metal_forward_sequence(m24e, &msa, sA.data(), B24, T24, la.data(), nullptr, aa.data(), &npa) == 0 &&
+                                scar_metal_forward_sequence(m24e, &msb, sB.data(), B24, T24, lb.data(), nullptr, ab.data(), &npb) == 0) {
+                                max_causal_diff = 0.0f;
+                                uint32_t act_mis = 0u;
+                                for (uint32_t b = 0u; b < B24; ++b) {
+                                    for (uint32_t t = 0u; t < 32u; ++t) {
+                                        size_t idx = (size_t)b * T24 + t;
+                                        if (aa[idx] != ab[idx]) act_mis++;
+                                        for (uint32_t v = 0u; v < 256u; ++v) {
+                                            float d = fabsf(la[idx * 256u + v] - lb[idx * 256u + v]);
+                                            if (d > max_causal_diff) max_causal_diff = d;
+                                        }
+                                    }
+                                }
+                                ok_24a = (npa == B24 * T24 && npb == B24 * T24 && max_causal_diff == 0.0f && act_mis == 0u);
+                            }
+                        }
+                        scar_metal_bus_state_free(&msa);
+                        scar_metal_bus_state_free(&msb);
+
+                        /* 24b: Biorth salience decay CPU==Metal parity + GPU anti-freeze over 160 steps */
+                        const uint32_t Tb = 160u;
+                        std::vector<uint8_t> sb_seq(Tb);
+                        for (uint32_t t = 0u; t < Tb; ++t) sb_seq[t] = static_cast<uint8_t>(33u + ((t * 41u + 7u) % 90u));
+                        ScarBusStateO1 cb_st = {}, mb_st = {};
+                        if (scar_cpu_bus_state_init(c24e, 1u, &cb_st) == 0 &&
+                            scar_metal_bus_state_init(m24e, 1u, &mb_st) == 0) {
+                            /* Seed all 8 slots identically on CPU and Metal unified memory to 4.0f (anti-freeze check!) */
+                            for (uint32_t s = 0u; s < 8u; ++s) {
+                                cb_st.biorth_valid[s]    = 1u;
+                                cb_st.biorth_salience[s] = 4.0f;
+                                mb_st.biorth_valid[s]    = 1u;
+                                mb_st.biorth_salience[s] = 4.0f;
+                            }
+                            std::vector<float> clb(Tb * 256u), mlb(Tb * 256u);
+                            std::vector<uint8_t> cab(Tb), mab(Tb);
+                            if (scar_cpu_forward_sequence(c24e, &cb_st, sb_seq.data(), 1u, Tb, clb.data(), nullptr, cab.data(), nullptr) == 0 &&
+                                scar_metal_forward_sequence(m24e, &mb_st, sb_seq.data(), 1u, Tb, mlb.data(), nullptr, mab.data(), nullptr) == 0) {
+                                cos_bio = scar_test_cos_strict_f64(clb.data(), mlb.data(), clb.size());
+                                uint32_t am = 0u;
+                                for (uint32_t t = 0u; t < Tb; ++t) if (cab[t] == mab[t]) am++;
+                                float max_m_sal = 0.0f;
+                                bool sal_parity = true;
+                                for (uint32_t s = 0u; s < 8u; ++s) {
+                                    float ms = mb_st.biorth_salience[s];
+                                    if (!scar_isfinite_f32(ms) || ms < 0.0f || fabsf(ms - cb_st.biorth_salience[s]) > 1e-4f) {
+                                        sal_parity = false;
+                                    }
+                                    if (ms > max_m_sal) max_m_sal = ms;
+                                }
+                                ok_24b = (scar_isfinite_f64(cos_bio) && cos_bio > 0.99999 && am == Tb &&
+                                          sal_parity && max_m_sal < 3.6f);
+                            }
+                        }
+                        scar_cpu_bus_state_free(&cb_st);
+                        scar_metal_bus_state_free(&mb_st);
+                    }
+                    if (c24e) scar_cpu_engine_free(c24e);
+                    if (m24e) scar_metal_engine_free(m24e);
+                }
+            }
+
+            /* 24c: scar_metal_evaluate_canonical with d_key = 1536 (> 1024) & ghost_branches = 2 */
+            {
+                ScopedTempFile g24_dk("g24_dk1536", ".sfield.scar");
+                ScopedTempFile g24_sh("g24_dk1536", ".scarshard");
+                ScarEngineConfig cdk;
+                scar_lean_default_config(&cdk, 128u);
+                cdk.d_key              = 1536u;
+                cdk.f2_coalesce_theta  = 0.0f;
+                cdk.f2_max_patch_bytes = 1u;
+                std::vector<uint8_t> sh_bytes(512u);
+                for (size_t i = 0u; i < sh_bytes.size(); ++i) sh_bytes[i] = static_cast<uint8_t>(seed_corpus[i % strlen(seed_corpus)]);
+                if (scar_build_crystal_model_v9(g24_dk.path, &cdk, sh_bytes.data(), sh_bytes.size()) == 0 &&
+                    scar_shard_pack_utf8(g24_sh.path, sh_bytes.data(), sh_bytes.size(), 64u) == 0) {
+                    ScarMmapView sh_mv = {nullptr, 0, -1, 0};
+                    if (scar_mmap_open(g24_sh.path, 0, &sh_mv) == 0) {
+                        ScarCanonicalEvalConfig ec;
+                        scar_canonical_eval_default_config(&ec);
+                        ec.backend        = SCAR_EVAL_BACKEND_METAL;
+                        ec.batch_size     = 1u;
+                        ec.seq_len        = 64u;
+                        ec.num_windows    = 2u;
+                        ec.ghost_branches = 2u;
+                        ec.ghost_horizon  = 4u;
+                        ScarCanonicalEvalReport er;
+                        memset(&er, 0, sizeof(er));
+                        if (scar_metal_evaluate_canonical(g24_dk.path, nullptr, &sh_mv, nullptr, &ec, &er) == 0 &&
+                            scar_isfinite_f64(er.loss_fy_stream) && er.loss_fy_stream >= 0.0 &&
+                            er.scache_delta_bytes == 0u && er.ghost_gen_bytes > 0u && er.zero_copy_verified == 1) {
+                            eval_loss_1536 = static_cast<float>(er.loss_fy_stream);
+                            ok_24c = true;
+                        }
+                    }
+                    if (sh_mv.base_ptr) scar_mmap_close(&sh_mv);
+                }
+            }
+
+            printf("[Gate 24] Titan Phase 1 Metal (CausalDiff=%.2e | BiorthDecayCos=%.7f | Eval_dk1536_Ghost loss=%.4f): ok=(%d,%d,%d)\n",
+                   max_causal_diff, cos_bio, eval_loss_1536, ok_24a ? 1 : 0, ok_24b ? 1 : 0, ok_24c ? 1 : 0);
+            if (!(ok_24a && ok_24b && ok_24c)) {
+                fprintf(stderr, "FAIL: Gate 24 Titan Phase 1 Metal verification failed!\n");
+                scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
+                unlink(sfield_path); unlink(uscar_path);
+                return 63;
+            }
+        }
+
         scar_metal_engine_free(m_eng);
         scar_cpu_engine_free(c_eng);
         unlink(sfield_path);

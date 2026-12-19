@@ -1,6 +1,6 @@
 # Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`98` Estado 1 + `36` Estado 2 = `134` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`101` Estado 1 + `36` Estado 2 = `137` símbolos (`0` Estado 3)**
 
 ## Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
@@ -28,8 +28,10 @@
 | `SCAR_BIORTH_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Horizonte `0.025f` do portão da roda dupla biortogonal |
 | `SCAR_BIORTH_HGATE_GAIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Ganho `2.0f` do portão da roda dupla biortogonal |
 | `SCAR_BIORTH_DUAL_CLAMP_MAX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `1.5f` de coeficiente dual biortogonal |
+| `SCAR_BIORTH_SAL_DECAY_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Fator de decaimento `0.995f` de saliência por visita de bucket na roda dupla biortogonal (anti-congelamento) |
 | `SCAR_CTRL_PROMPT_START_U8` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Byte de controle `0x02u` de início de prompt (`Tri-Compass`) |
 | `SCAR_CTRL_PROMPT_END_U8` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Byte de controle `0x03u` de fim de prompt (`Tri-Compass`) |
+| `SCAR_CTRL_DOC_END_U8` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Byte de controle `0x04u` (`EOT`) de fronteira de documento em `.scarshard` (reset de lane `SCache` em `scar_corpus_ppmi.c`) |
 | `SCAR_USCAR_TOP_M_MAX` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `2u` de buckets roteados por consulta `.uscar v2` |
 | `SCAR_GOLDEN_SLICE_ROWS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Posto `8u` do subespaço `GoldenSlice` `U_lang` |
 | `SCAR_GOLDEN_GRAD_CLAMP_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Clamp `10.0f` de gradiente de `GoldenSlice` |
@@ -61,6 +63,7 @@
 | `scar_core_wy_bus_channel` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Mapeamento canônico `(g, s) -> canal` no barramento `d_bus` |
 | `scar_core_biorth_hgate_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Portão de horizonte da roda dupla biortogonal |
 | `scar_core_biorth_clamp_dual_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Clamp seguro de coeficiente dual biortogonal |
+| `scar_core_biorth_decay_salience_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Decaimento sanitizado FTZ-imune (`0.995f`, flush `< 1e-30f -> 0.0f`) de saliência na roda dupla biortogonal (`C99` + `Metal MSL` + `CUDA`) |
 | `scar_core_clamp_proper_time_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Clamp de tempo próprio planar `SO(2)` |
 | `scar_core_proper_time_inv_freq_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Frequência inversa planar `SO(2)` por bloco |
 | `scar_core_ghost_clamp_penalty_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Clamp de penalidade anti-loop do `Ghost-Jump` |

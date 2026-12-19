@@ -251,6 +251,7 @@
 #define SCAR_BIORTH_ACTIVE_EXP_FLOOR          (-100000000)
 #define SCAR_BIORTH_UNIT_EXP_BAND             2
 #define SCAR_BIORTH_EXP_CLAMP                 150
+#define SCAR_BIORTH_SAL_DECAY_F32             0.995f
 #define SCAR_GOLDEN_SLICE_ROWS                8u
 #define SCAR_GOLDEN_GRAD_CLAMP_F32            10.0f
 #define SCAR_BEHRENS_RANK                     8u
@@ -260,6 +261,7 @@
 #define SCAR_TRICOMPASS_BUS_MIX_F32           0.20f
 #define SCAR_CTRL_PROMPT_START_U8             0x02u
 #define SCAR_CTRL_PROMPT_END_U8               0x03u
+#define SCAR_CTRL_DOC_END_U8                  0x04u
 #define SCAR_STATE_UNIT_N2_MIN_F32            0.25f
 #define SCAR_STATE_UNIT_N2_MAX_F32            4.0f
 #define SCAR_STATE_UNIT_AMAX_LO_F32           1e-4f
@@ -679,6 +681,13 @@ SCAR_M2E_FN float scar_core_biorth_clamp_dual_f32(float dc) {
     float s = scar_core_sanitize_f32(dc);
     if (s <= 0.0f) return 0.0f;
     return (s >= SCAR_BIORTH_DUAL_CLAMP_MAX_F32) ? SCAR_BIORTH_DUAL_CLAMP_MAX_F32 : s;
+}
+
+/* Single-source FTZ-immune multiplicative salience decay for BiorthogonalDualWheel (prevents slot freeze) */
+SCAR_M2E_FN float scar_core_biorth_decay_salience_f32(float raw_sal) {
+    if (!scar_core_isfinite_f32(raw_sal) || !(raw_sal > 0.0f)) return 0.0f;
+    float d = raw_sal * SCAR_BIORTH_SAL_DECAY_F32;
+    return (d < 1.0e-30f) ? 0.0f : d;
 }
 
 SCAR_M2E_FN float scar_core_clamp_proper_time_f32(float pt) {

@@ -3396,13 +3396,8 @@ int scar_lean_cpu_train_step_no_grad(
 
     /* 8c. Update head_scalars safely in v9_img & sync E8 scales to live ScarCpuEngine */
     if (lr_pole > 0.0f) {
-        float lr_p = fminf(scar_sanitize_f32(lr_pole), 2.0f);
         for (uint32_t i = 0u; i < SCAR_HS_COUNT; ++i) {
-            float g = fmaxf(-4.0f, fminf(4.0f, scar_sanitize_f32(tr->grad_hscalars[i])));
-            if (fabsf(g) <= 1e-20f) continue;
-            float lo = 0.0f, hi = 2.0f, lr_m = 0.25f;
-            scar_head_scalar_update_bounds(i, &lo, &hi, &lr_m);
-            tr->head_scalars[i] = fmaxf(lo, fminf(hi, scar_sanitize_f32(tr->head_scalars[i]) - lr_m * lr_p * g));
+            tr->head_scalars[i] = scar_head_scalar_step_f32(i, tr->head_scalars[i], tr->grad_hscalars[i], lr_pole);
         }
     }
 

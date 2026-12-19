@@ -76,7 +76,7 @@ int scar_shard_pack_utf8(
             size_t found_nl = 0u;
             for (size_t scan = end_pos; scan > search_lo; --scan) {
                 uint8_t ch = raw_corpus[scan - 1u];
-                if (ch == 0x04u || ch == (uint8_t)'\n') {
+                if (ch == SCAR_CTRL_DOC_END_U8 || ch == (uint8_t)'\n') {
                     found_nl = scan;
                     break;
                 }
@@ -500,6 +500,23 @@ int scar_shard_sample_contiguous_batch(
         } else if (pos >= tot) {
             pos = pos % tot;
             did_reset = 1u;
+        } else {
+            /* Document-boundary EOT (SCAR_CTRL_DOC_END_U8 = 0x04u) lane reset:
+             * Reset before this window if it starts on EOT OR if the previous contiguous window
+             * crossed/ended with EOT (walking modularly across mid-window wraps while excluding its byte 0). */
+            if (corpus[pos] == SCAR_CTRL_DOC_END_U8) {
+                did_reset = 1u;
+            } else if (tot > 1ULL) {
+                uint64_t span  = (T > 1u) ? (uint64_t)(T - 1u) : 1ULL;
+                uint64_t steps = (span < tot - 1ULL) ? span : (tot - 1ULL);
+                for (uint64_t s = 1ULL; s <= steps; ++s) {
+                    uint64_t k = (pos >= s) ? (pos - s) : (tot - (s - pos));
+                    if (corpus[k] == SCAR_CTRL_DOC_END_U8) {
+                        did_reset = 1u;
+                        break;
+                    }
+                }
+            }
         }
 
         uint64_t cur = pos;

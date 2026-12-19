@@ -3291,6 +3291,7 @@ int scar_auto_grow_resolve_plan(
         ag->lean_topk > 64u || ag->target_mos_topk > 64u ||
         ag->titan_fast_rank > 65535u ||
         ag->frontier_scouts > 16u ||
+        ag->enable_p1_mode > 2u ||
         ag->total_steps > (uint32_t)INT32_MAX ||
         ag->min_lean_steps > (uint32_t)INT32_MAX ||
         ag->max_lean_steps > (uint32_t)INT32_MAX ||

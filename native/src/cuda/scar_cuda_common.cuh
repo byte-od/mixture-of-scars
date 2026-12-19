@@ -44,7 +44,7 @@ static inline int scar_cuda_env_flag_cached(const char* name, int* cache_slot) {
     int v = __atomic_load_n(cache_slot, __ATOMIC_RELAXED);
     if (v >= 0) return v;
     const char* env = name ? getenv(name) : nullptr;
-    v = (env != nullptr && env[0] != '\0' && env[0] != '0') ? 1 : 0;
+    v = (env != nullptr && env[0] == '1' && env[1] == '\0') ? 1 : 0;
     __atomic_store_n(cache_slot, v, __ATOMIC_RELAXED);
     return v;
 }

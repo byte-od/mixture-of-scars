@@ -1337,14 +1337,19 @@ static int scar_cpu_forward_window(
                 uint32_t s_base = bkt * slots_per_bkt;
                 uint32_t best_s = s_base;
                 float min_sal = FLT_MAX;
+                int found_empty = 0;
                 for (uint32_t s = s_base; s < s_base + slots_per_bkt; ++s) {
                     if (!b_val[s]) {
-                        best_s = s;
-                        min_sal = -1.0f;
-                        break;
+                        if (!found_empty) {
+                            best_s = s;
+                            min_sal = -1.0f;
+                            found_empty = 1;
+                        }
+                        continue;
                     }
-                    float bs_v = scar_sanitize_f32(b_sal[s]);
-                    if (bs_v < min_sal) {
+                    float bs_v = scar_core_biorth_decay_salience_f32(b_sal[s]);
+                    b_sal[s] = bs_v;
+                    if (!found_empty && bs_v < min_sal) {
                         min_sal = bs_v;
                         best_s = s;
                     }
@@ -2721,7 +2726,8 @@ int scar_canonical_eval_run_backend(
             gj.byte_footprint = 0u;
             gj.delta_arena    = NULL;
         } else if (ops->backend_id == SCAR_EVAL_BACKEND_METAL) {
-            if (ops->d_form > 2048u || ops->d_world > 2048u || ops->d_bus > 2048u || ops->d_key > 1024u) {
+            if (ops->d_form > SCAR_METAL_MAX_MODEL_DIM || ops->d_world > SCAR_METAL_MAX_MODEL_DIM ||
+                ops->d_bus > SCAR_METAL_MAX_MODEL_DIM || ops->d_key > SCAR_METAL_MAX_MODEL_DIM) {
                 return -1;
             }
             /* Metal Ghost-Jump uses GPU gj_ws_buf and never touches gj.delta_arena */
