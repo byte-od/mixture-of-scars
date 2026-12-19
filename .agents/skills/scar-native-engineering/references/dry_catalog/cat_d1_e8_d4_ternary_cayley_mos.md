@@ -1,8 +1,8 @@
-# Categoria D — `Gosset E8`, `D4 VQ4`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
+# Categoria D1 — `Gosset E8`, `D4 VQ4`, `FWHT-64`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D`** · **`218` Estado 1 + `38` Estado 2 = `256` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D1`** · **`168` Estado 1 + `32` Estado 2 = `200` símbolos (`0` Estado 3)**
 
-## Categoria D — `Gosset E8`, `D4 VQ4`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
+## Categoria D1 — `Gosset E8`, `D4 VQ4`, `FWHT-64`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
 ### Estado 1 — Canônico Compartilhado (Reuso Obrigatório, Zero Bypass)
 | Símbolo Canônico | Fonte Única | Alvos | Contrato / Papel |
@@ -25,17 +25,6 @@
 | `SCAR_MOS_KAPPA_DORMANT_CEIL` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `1.05f` de leitura segura de `kappa` dormente do `MoS` |
 | `SCAR_P3D_NUM_ANCHORS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Número canônico `16u` de polos/âncoras de `PointScarFlow 3D` |
 | `SCAR_P3D_HARMONIC_BANDS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Número canônico `15u` de bandas harmônicas 4D (`60` canais + `tau4`) |
-| `SCAR_SCI2D_CODEC_D4_VQ4` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo canônico `D4 VQ4` em `SC2DSCAR v2/v3` |
-| `SCAR_SCI2D_CODEC_GOSSET_E8` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo canônico `Gosset E8` em `SC2DSCAR v2/v3` |
-| `SCAR_SCI2D_G0_SCALE_SENTINEL` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Sentinela `-1.0f` de bloco Gate G0 puro (`+0.0f` preserva cicatriz ativa) |
-| `SCAR_SCI2D_SUBFLAG_RAW_BYPASS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x0001u` de bypass bruto 0-ULP em `SC2DSCAR v2` |
-| `SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x0002u` de equilibração bilateral Ruiz em `SC2DSCAR v2` |
-| `SCAR_SCI2D_SUBFLAG_PER_RANK_GAMMA` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x0004u` de ganho per-rank ternário em `SC2DSCAR v2` |
-| `SCAR_SCI2D_SUBFLAG_POPCNT_ZMASK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x0008u` de máscara POPCNT de zeros exatos em `SC2DSCAR v2` |
-| `SCAR_SCI2D_SUBFLAG_NEG_ZERO_MASK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x0010u` de preservação de `-0.0f` em `SC2DSCAR v2` |
-| `SCAR_SCI2D_SUBFLAG_ROW_SPIKE_CSR` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x0020u` de patches CSR por linha em `SC2DSCAR v2` |
-| `SCAR_SCI2D_SUBFLAG_ADAPTIVE_D4` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x0040u` de codec adaptativo `D4 VQ4` em `SC2DSCAR v2` |
-| `SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x0100u` de máscara POPCNT lossless de `NaN`/`sNaN` em `SC2DSCAR v2` |
 | `SCAR_CS_PRESCALE_AMAX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limiar `1.0e6f` de pré-escala `2^E` nos codificadores Conway–Sloane `E8` e `E8-MultiShell` |
 | `SCAR_E8_MS_NUM_SHELLS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Número canônico `4u` de cascas radiais não-nulas diádicas 0-ULP de `Gosset E8-MultiShell` |
 | `SCAR_E8_MS_SHELL0_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Casca radial 0-ULP `0.50f` (`1/2`) de `Gosset E8-MultiShell` |
@@ -163,43 +152,6 @@
 | `scar_quantize_block64_e8_ms_f32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Quantizador Block-64 `Gosset E8-MultiShell` 0-ULP (`1.25 bpp`) com torneio variacional e refit dual-LS |
 | `scar_e8_ms_blocks_gather_bounded_f32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Gather SIMD limitado Block-64 `Gosset E8-MultiShell` com `zero_masks` e guarda `±FLT_MAX` |
 | `scar_get_canonical_signs64` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Tabela única read-only de 64 sinais Rademacher-0 para `FWHT-64` |
-| `scar_sci_get_default_d4_lut` | `native/include/scar_codec_internal.h` | C11 / ObjC++ / CUDA | Acessor canônico da LUT `D4 VQ4` 256×4 para codecs científicos GPU/CPU |
-| `scar_sci_get_default_d4_soa` | `native/include/scar_codec_internal.h` | C11 / ObjC++ / CUDA | Acessor canônico da LUT `D4 VQ4` transposta `ScarD4LutSoA` 32B-alinhada |
-| `scar_sci_get_default_signs64` | `native/include/scar_codec_internal.h` | C11 / ObjC++ / CUDA | Acessor canônico dos 64 sinais científicos `FWHT-64` |
-| `scar_sci2d_build_gather_params` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ / CUDA | Construtor único de `ScarGpuSci2DGatherParams` (`96B`) para Metal e CUDA |
-| `scar_sci2d_validate_decode_args` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ / CUDA | Validador fail-closed único dos argumentos de decode matricial `SC2DSCAR v2` (`Metal` + `CUDA`) |
-| `scar_sci2d_validate_encode_args` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ / CUDA | Validador fail-closed único de encode `SC2DSCAR v2` com `scar_byte_ranges_overlap` e bounds `num_blocks*64*4` (`C99` + `CUDA` + `Metal`) |
-| `scar_sci2d_build_enc_prep_params` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ / CUDA | Construtor único de `ScarGpuSci2DEncPrepParams` (`32B`) para Metal e CUDA |
-| `scar_sci2d_build_enc_rec_params` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ / CUDA | Construtor único de `ScarGpuSci2DEncRecParams` (`32B`) para Metal e CUDA |
-| `scar_nd_build_gram_params` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ / CUDA | Construtor único de `ScarGpuNdGramParams` (`32B`, via `scar_f32_to_bits`) para Metal e CUDA |
-| `scar_sci2d_ruiz_equilibrate_elem_f64` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Equilibrador escalar único Ruiz FP64 + deadband `[0.25, 4.0]` (`C99` + `CUDA` Pass 1 & 2) |
-| `scar_sci2d_ruiz_choose_col_first_f64` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Decisor único de eixo `col_first` Ruiz (`> 1e35` e `col_spread > row_spread`, `C99` + `CUDA`) |
-| `scar_sci2d_pack_padded64_from_2d` | `native/include/scar_codec_internal.h` | C11 / ObjC++ / CUDA | Empacotador único `2D -> [num_blocks * 64]` com zeramento Gate G0 e cauda (`Metal` + `CUDA` `r > 0`) |
-| `scar_sci2d_unpack_padded64_to_2d` | `native/include/scar_codec_internal.h` | C11 / ObjC++ / CUDA | Desempacotador único `[num_blocks * 64] -> 2D` + sentinela Gate G0 `-1.0f` (`Metal` + `CUDA` `r > 0`) |
-| `ScarSci2DEncBackendOps` | `native/include/scar_codec_internal.h` | C11 / ObjC++ / CUDA | Tabela de hooks de backend GPU para encode unificado `SC2DSCAR v2` (`C99` + `Metal` + `CUDA`) |
-| `scar_sci2d_encode_with_backend` | `native/include/scar_codec_internal.h` | C11 / ObjC++ / CUDA | Motor unificado de encode `SC2DSCAR v2` sem duplicação de framing/spikes/CRC32 (`C99` + `Metal` + `CUDA`) |
-| `ScarNdEncBackendOps` | `native/include/scar_codec_internal.h` | C11 / ObjC++ / CUDA | Tabela de hooks de backend GPU para encode 3D `SCARNDv1` (`C99` + `Metal` + `CUDA`) |
-| `scar_nd_encode_with_backend` | `native/include/scar_codec_internal.h` | C11 / ObjC++ / CUDA | Motor unificado de encode 3D `SCARNDv1` sem duplicação de Gram/Jacobi/framing (`C99` + `Metal` + `CUDA`) |
-| `scar_sci2d_validate_quant_blocks_args` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ / CUDA | Validador fail-closed único dos argumentos de batch quantize GPU (`Metal` + `CUDA`) |
-| `scar_sci2d_build_quant_params` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ / CUDA | Construtor único de `ScarGpuSci2DQuantParams` (`32B`) para Metal e CUDA |
-| `scar_nd_validate_decode_args` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ / CUDA | Validador fail-closed único de decode GPU 3D `SCARNDv1` (`Metal` + `CUDA`) |
-| `scar_nd_build_synth_params` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ / CUDA | Construtor único de `ScarGpuNdSynthParams` (`32B`) para Metal e CUDA |
-| `scar_nd_validate_project_args` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ / CUDA | Validador fail-closed único de projeção Tucker 3D `SCARNDv1` (`Metal` + `CUDA`) |
-| `ScarZarr3GpuDecodePlan` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ / CUDA | Plano único de offsets/tamanhos validados de decode GPU `SZR6 v2` (`Metal` + `CUDA`) |
-| `scar_zarr3_nd_prepare_gpu_plan` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ / CUDA | Planejador único de offsets `payload/exp2/patches` e `unpack_params` de `SZR6 v2` (`Metal` + `CUDA`) |
-| `scar_zarr3_nd_build_unpack_params` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ / CUDA | Construtor único de `ScarGpuSzr6UnpackParams` (`32B`) para Metal e CUDA |
-| `scar_metal_sci2d_decode_zerocopy` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ | Decodificador matricial completo `SC2DSCAR v2` Zero-Copy em Apple Metal |
-| `scar_metal_sci2d_encode_zerocopy` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ | Codificador matricial completo `SC2DSCAR v2` Zero-Copy em Apple Metal |
-| `scar_metal_sci2d_quantize_blocks_zerocopy` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ | Quantizador batch Block-64 `E8`/`D4` Zero-Copy em Apple Metal |
-| `scar_metal_nd_decode_zerocopy` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ | Decodificador 3D `SCARNDv1` Zero-Copy (single-command-buffer) em Apple Metal |
-| `scar_metal_nd_encode_zerocopy` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ | Codificador 3D `SCARNDv1` Zero-Copy (Gram + Tucker + 2D GPU) em Apple Metal |
-| `scar_metal_nd_project_3d_zerocopy` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ | Projeção espectral Tucker 3D `SCARNDv1` Zero-Copy em Apple Metal |
-| `scar_metal_zarr3_nd_decode_contig_zerocopy` | `native/include/scar_scientific_codec.h` | C11 / ObjC++ | Decodificador contíguo 14-dtype `SZR6 v2` Zero-Copy (single-command-buffer) em Apple Metal |
-| `scar_cuda_sci2d_decode_async` | `native/include/scar_scientific_codec.h` | C11 / C++20 / CUDA | Decodificador matricial `SC2DSCAR v2` assíncrono Zero-Sync em CUDA (`nd_decode` + `nd_encode` + `test_titan_cuda.cu`) |
-| `scar_cuda_sci2d_quantize_blocks_async` | `native/include/scar_scientific_codec.h` | C11 / C++20 / CUDA | Quantizador batch Block-64 `E8`/`D4` assíncrono Zero-Sync em CUDA (`encode_core_async` + `quantize_padded_2d` + `test_titan_cuda.cu`) |
-| `scar_cuda_nd_decode_async` | `native/include/scar_scientific_codec.h` | C11 / C++20 / CUDA | Decodificador 3D `SCARNDv1` assíncrono Zero-Sync em CUDA (`scar_cuda_zarr3_nd_decode_contig_async` + `test_titan_cuda.cu`) |
-| `scar_cuda_nd_project_3d_async` | `native/include/scar_scientific_codec.h` | C11 / C++20 / CUDA | Projeção espectral Tucker 3D `SCARNDv1` assíncrona Zero-Sync em CUDA (`cuda_nd_project_3d_hook` + `test_titan_cuda.cu`) |
-| `scar_cuda_sci2d_encode_to_buf` | `native/include/scar_scientific_codec.h` | C11 / C++20 / CUDA | Codificador matricial completo `SC2DSCAR v2` em GPU CUDA (`cuda_nd_encode_2d_hook` + `test_titan_cuda.cu`) |
 | `SCAR_MUON_DEFAULT_MOMENTUM` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Momento padrão `0.90f` do otimizador `Riemannian Muon` |
 | `SCAR_MUON_NS_DEFAULT_STEPS` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Passos padrão `5` de ortogonalização Newton–Schulz do `Muon` |
 | `SCAR_UVV_GRAD_PRESCALE_AMAX_F32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Limiar `1.0e8f` de pré-escalonamento `2^E` de gradientes extremos (`Muon` + `UVV reconstruct`) |
@@ -219,8 +171,6 @@
 | `scar_dev_uvv_joint_e8_vernier4_min_mse` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Codificador conjunto `Gosset E8 + Vernier-4` de MSE mínimo (`3×` em `e8_substrate.cu`) |
 | `SCAR_CAYLEY_SCHUR_MAX_SCALE_F64` | `native/include/scar_math_2e.h` | C11 / CUDA | Limiar de rigidez `1e4` para bypass direto `2r x 2r` no solver `Cayley–Woodbury` FP64 |
 | `scar_rational_c1_ternary_psi_prime_hardened` | `native/include/scar_math_2e.h` | C11 / CUDA | Derivada ternária $C^5$ endurecida estritamente positiva (`z=0 -> +0.0714`) para caminhos discretos 2-bit |
-| `ScarCudaSci2DEncCoreOut` | `native/include/scar_scientific_codec.h` | C11 / CUDA | Estrutura de saída device Zero-Sync de `scar_cuda_sci2d_encode_core_async` (`scar_scientific_cuda.cu` + `test_titan_cuda.cu`) |
-| `scar_cuda_sci2d_encode_core_async` | `native/include/scar_scientific_codec.h` | C11 / CUDA | Núcleo device-to-device 100% Zero-Sync `SC2DSCAR v2 r=0` em CUDA (`scar_scientific_cuda.cu` + `test_titan_cuda.cu`) |
 | `SCAR_C1_PSI_HARD_LAMBDA_F64` | `native/include/scar_math_2e.h` | C11 / CUDA | Peso algébrico `0.05` da derivada endurecida $C^5$ (`3×` em `scar_math_2e.h`) |
 | `SCAR_C1_PSI_HARD_TAU1_F64` | `native/include/scar_math_2e.h` | C11 / CUDA | Escala algébrica `0.70` da derivada endurecida $C^5$ (`3×` em `scar_math_2e.h`) |
 | `SCAR_P3D_FREQ_PHI` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Frequência razão áurea FP32 (`1.61803398875f`, `Point3D` + `scar_core_encode_tau4`) |
@@ -233,12 +183,6 @@
 | `SCAR_QUANT_E8_PEAK_DIV_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`2.25f`, `1×` interno em `scar_core_quant_build_cands3`) |
 | `SCAR_QUANT_E8_RMS_GAIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1.15f`, `1×` interno em `scar_core_quant_build_cands3`) |
 | `SCAR_QUANT_E8_RMS_LO_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.75f`, `1×` interno em `scar_core_quant_build_cands3`) |
-| `scar_cuda_nd_encode_to_buf` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (API pública CUDA de encode completo 3D `SCARNDv1`; exercitada em `test_titan_cuda.cu`, promover no 2º consumidor) |
-| `scar_cuda_gram_sym_f32_async` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (API pública CUDA de Gram simétrico `Dekker-WMMA`; exercitada atualmente em `test_titan_cuda.cu`, promover no 2º consumidor) |
-| `scar_cuda_zarr3_nd_decode_contig_async` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (API pública CUDA de decode contíguo 14-dtype `SZR6 v2`; exercitada atualmente em `test_titan_cuda.cu`, promover no 2º consumidor) |
-| `scar_zarr3_nd_validate_gpu_decode_args` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (validador Lei 1 de `SZR6 v2`, `1×` interno em `scar_zarr3_nd_prepare_gpu_plan`; promover no 2º chamador direto) |
-| `SCAR_SCI2D_SUBFLAG_BIORTH_DUAL` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (subflag `0x0080u` de `SC2DSCAR v2`; `1×` em `scar_scientific_2d.c`) |
-| `SCAR_SCI2D_SUBFLAG_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (máscara `0x01FFu` de validação `SC2DSCAR v2`; `1×` em `scar_scientific_2d.c`) |
 | `scar_core_rademacher0_sign` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_infer_shaders.metal`) |
 | `scar_ternary_byte_has_invalid_11` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`1×` em `scar_operator_core.c`) |
 | `scar_encode_e8_vec8` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (oráculo de referência 8D exercitado em `test_c99_phase0.c`/`test_titan_cuda.cu`) |

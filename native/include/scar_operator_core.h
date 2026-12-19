@@ -48,29 +48,75 @@ SCAR_HD uint16_t scar_f32_to_f16_bits(float x) {
 }
 
 SCAR_HD float scar_f16_bits_to_f32(uint16_t h) {
-    uint32_t sign = ((uint32_t)(h & 0x8000u)) << 16;
-    uint32_t exp  = (uint32_t)((h >> 10) & 0x1Fu);
-    uint32_t mant = (uint32_t)(h & 0x03FFu);
+    return scar_core_f16_bits_to_f32((uint32_t)h);
+}
 
-    if (exp == 0u) {
-        if (mant == 0u) {
-            return scar_bits_to_f32(sign);
+/* Single-source finite FP16 block-mean quantizer & per-block DC energy gate (C99 + CUDA device) */
+SCAR_HD uint16_t scar_sci2d_quant_mean_f16(double mu_d, float* out_mu_q) {
+    if (!scar_isfinite_f64(mu_d)) mu_d = 0.0;
+    if (mu_d > (double)SCAR_FP16_MAX_F32) mu_d = (double)SCAR_FP16_MAX_F32;
+    else if (mu_d < -(double)SCAR_FP16_MAX_F32) mu_d = -(double)SCAR_FP16_MAX_F32;
+    uint16_t h = (uint16_t)scar_core_sci2d_quant_mean_f16_f32((float)mu_d);
+    if (out_mu_q != NULL) *out_mu_q = scar_f16_bits_to_f32(h);
+    return h;
+}
+
+SCAR_HD int scar_sci2d_blkmean_eval_dc_f64(
+    double sum_v,
+    double tot_e,
+    uint32_t cnt,
+    uint16_t mu_h,
+    uint32_t* out_q8_opt
+) {
+    uint32_t q8 = 0u;
+    int pass = 0;
+    if (scar_core_f16_is_finite_nonzero((uint32_t)mu_h) && cnt > 0u &&
+        tot_e > 0.0 && scar_isfinite_f64(tot_e) && scar_isfinite_f64(sum_v)) {
+        double mu_q = (double)scar_f16_bits_to_f32(mu_h);
+        double dc_e = mu_q * (2.0 * sum_v - (double)cnt * mu_q);
+        if (dc_e > 0.0 && scar_isfinite_f64(dc_e)) {
+            double frac = dc_e / tot_e;
+            if (frac > 1.0) frac = 1.0;
+            if (frac < 0.0) frac = 0.0;
+            q8 = (uint32_t)(frac * (double)SCAR_SCI2D_BLKMEAN_Q8_SCALE + 0.5);
+            if (frac * (double)SCAR_SCI2D_BLKMEAN_Q8_SCALE * (double)SCAR_SCI2D_BLKMEAN_Q8_THR_DEN >
+                (double)SCAR_SCI2D_BLKMEAN_Q8_THR_NUM) {
+                pass = 1;
+            }
         }
-        int32_t e = -14;
-        while ((mant & 0x0400u) == 0u) {
-            mant <<= 1;
-            --e;
-        }
-        mant &= 0x03FFu;
-        return scar_bits_to_f32(sign | ((uint32_t)(e + 127) << 23) | (mant << 13));
     }
-    if (exp == 31u) {
-        if (mant == 0u) {
-            return scar_bits_to_f32(sign | 0x7F800000u);
-        }
-        return scar_bits_to_f32(sign | SCAR_IEEE_F32_QNAN_BITS | (mant << 13));
-    }
-    return scar_bits_to_f32(sign | ((exp + (127u - 15u)) << 23) | (mant << 13));
+    if (out_q8_opt != NULL) *out_q8_opt = q8;
+    return pass;
+}
+
+/* Single-source overflow-safe POPCNT sparse bitplane section byte size & Law-1 header bounds validator
+ * (shared across SC2DSCAR v2, SCARNDv1 & public scar_scientific_codec.h GPU validators). */
+static inline uint64_t scar_popcnt_section_bytes_u64(uint32_t dir_words, uint32_t active_blocks) {
+    return 8ULL + (uint64_t)dir_words * 12ULL + (uint64_t)active_blocks * 8ULL;
+}
+
+static inline int scar_popcnt_validate_header_bounds(
+    const uint8_t* base,
+    size_t byte_len,
+    uint32_t sec_off,
+    uint32_t dir_words,
+    uint32_t num_blocks,
+    uint32_t* out_active,
+    uint64_t* out_sec_bytes
+) {
+    if (base == NULL || (sec_off & 63u) != 0u || sec_off < 64u) return -1;
+    uint64_t file_len = (uint64_t)byte_len;
+    uint64_t off64    = (uint64_t)sec_off;
+    if (off64 > file_len || 8ULL > file_len - off64) return -1;
+    uint32_t active = 0u, dw = 0u;
+    memcpy(&active, base + sec_off, 4u);
+    memcpy(&dw, base + sec_off + 4u, 4u);
+    if (dw != dir_words || active == 0u || active > num_blocks) return -1;
+    uint64_t sec_bytes = scar_popcnt_section_bytes_u64(dir_words, active);
+    if (sec_bytes > file_len - off64) return -1;
+    if (out_active != NULL)    *out_active    = active;
+    if (out_sec_bytes != NULL) *out_sec_bytes = sec_bytes;
+    return 0;
 }
 
 /* Overflow/underflow-immune per-channel 2^E + FP16 equilibration across [1e-45f .. FLT_MAX] */

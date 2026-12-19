@@ -26,7 +26,7 @@
 | `ScarGpuSci2DEncPrepParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | ABI preparação/Ruiz/pad64 de encode `SC2DSCAR v2` (`32B`, `Metal` + `CUDA`) |
 | `ScarGpuSci2DEncRecParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | ABI reconstrução `rec_bits` para spikes CSR de encode `SC2DSCAR v2` (`32B`, `Metal` + `CUDA`) |
 | `ScarGpuNdGramParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | ABI Gram espectral 3D `SCARNDv1` (`32B`, `Metal` + `CUDA`) |
-| `ScarGpuNdSynthParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | ABI síntese 3D Tucker & spikes3d `SCARNDv1` (`32B`) |
+| `ScarGpuNdSynthParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | ABI síntese 3D Tucker, `NAN_FIBER`, `POPCNT_NANMASK` & spikes3d `SCARNDv1` (`48B`) |
 | `ScarGpuNdProjParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | ABI projeção espectral Tucker 3D `SCARNDv1` (`16B`) |
 | `ScarGpuNd3DSpike` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | Registro único de spike 3D (`8B`, `flat_idx` + `exact_bits`) em `SCARNDv1` (Metal + CUDA) |
 | `ScarGpuZarrPatchEntryU64` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | Registro único de patch exato 64-bit (`16B`, typedef `ScarZarrPatchEntryU64`) em `SZR6 v2` (C99 + Metal + CUDA) |
@@ -76,7 +76,7 @@
 | `scar_biorth_refresh_duals_2e_block256` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (refresh de polos duais `2^E` `256T`, `4×` local em `scache_uscar_rrr.cu`) |
 | `scar_dev_biorth_bwd_bucket_step256` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (helper `<UseSmem>` `256T` warp-paralelo de pullback de bucket biortogonal, `3×` local em `scache_uscar_rrr.cu`) |
 | `scar_cuda_szr6_store_scalar` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (gravador escalar unificado por largura `{1,2,4,8}` + `scar_core_maybe_bswap*` em `SZR6 v2` unpack & patch CUDA, `5×` local) |
-| `cuda_popcnt_lookup` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (consulta O(1) de máscara POPCNT 64-bit delegando a `scar_core_popcnt_dir_slot_u64`, `3×` local em `scar_scientific_cuda.cu`) |
+| `cuda_popcnt_lookup` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (consulta O(1) de máscara POPCNT 64-bit delegando a `scar_core_popcnt_dir_slot_u64`, `4×` local em `scar_scientific_cuda.cu`) |
 | `ScarCudaBlk64Smem` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (arena SMEM de decodificação de bloco-64 `SC2DSCAR v2`, `3×` local em `scar_scientific_cuda.cu`) |
 | `ScarCudaQuant64Smem` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (arena SMEM de quantização cooperativa 64T `E8`/`D4`, `3×` local em `scar_scientific_cuda.cu`) |
 | `scar_cuda_sci2d_decode_one_block64` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (decodificador único de bloco-64 `SC2DSCAR v2` em `.shared` puro, `2×` local em `scar_scientific_cuda.cu`) |

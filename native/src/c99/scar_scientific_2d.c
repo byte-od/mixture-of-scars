@@ -162,29 +162,7 @@ const float* scar_sci_get_default_signs64(void) {
     return g_sci_signs64;
 }
 
-/* Alignment-safe, 64-bit overflow-proof POPCNT prefix lookup (H1 + H2 + CHG-03) */
-static inline uint64_t scar_popcnt_prefix_lookup(
-    const uint8_t* dir_u64,
-    const uint8_t* prefix_u32,
-    const uint8_t* words_u64,
-    uint32_t dir_words,
-    uint32_t active_cnt,
-    uint32_t blk_idx
-) {
-    if (dir_u64 == NULL || prefix_u32 == NULL || words_u64 == NULL || active_cnt == 0u) {
-        return 0ULL;
-    }
-    uint32_t w = blk_idx >> 6;
-    if (w >= dir_words) return 0ULL;
-    uint64_t slot = 0ULL;
-    if (!scar_core_popcnt_dir_slot_u64(
-            scar_ld_u64(dir_u64 + (size_t)w * 8u),
-            scar_ld_u32(prefix_u32 + (size_t)w * 4u),
-            blk_idx & 63u, active_cnt, &slot)) {
-        return 0ULL;
-    }
-    return scar_ld_u64(words_u64 + (size_t)slot * 8u);
-}
+/* POPCNT sparse bitmask helpers live canonically in scar_codec_internal.h (Estado 1 DRY) */
 
 /* ============================================================================
  * 3. Safe Double Median & MAD Computation (uses canonical scar_cmp_f64_asc)
@@ -301,9 +279,11 @@ size_t scar_sci2d_max_encoded_bytes(uint32_t rows, uint32_t cols, const ScarSci2
     b += SCAR_ALIGN64_U64(scar_op_ta_bytes(max_rank, cols));
     b += SCAR_ALIGN64_U64(scar_op_tb_bytes(rows, max_rank));
     b += SCAR_ALIGN64_U64(num_blocks * ((mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 8ULL : 16ULL));
-    b += SCAR_ALIGN64_U64(num_blocks * 4ULL + 256ULL * 16ULL);
+    b += SCAR_ALIGN64_U64(num_blocks * 6ULL + 256ULL * 16ULL);
     uint64_t dir_words = (num_blocks + 63ULL) >> 6;
-    b += 3ULL * SCAR_ALIGN64_U64(8ULL + dir_words * 12ULL + num_blocks * 8ULL + 64ULL);
+    uint64_t pop_sec = scar_popcnt_section_bytes_u64((uint32_t)dir_words, (uint32_t)num_blocks);
+    if (pop_sec == 0ULL) return 0u;
+    b += 3ULL * SCAR_ALIGN64_U64(pop_sec + 64ULL);
     b += SCAR_ALIGN64_U64(((uint64_t)rows + 1ULL) * 4ULL);
     uint64_t max_spikes = (cfg != NULL && cfg->exact_lossless == 0 && cfg->abs_tolerance <= 0.0 && cfg->max_rel_err <= 0.0f)
                               ? (uint64_t)cfg->max_point_spikes
@@ -339,7 +319,8 @@ size_t scar_sci2d_scratch_bytes(uint32_t rows, uint32_t cols, uint32_t max_scar_
     need += SCAR_ALIGN64_U64(num_blocks)
             + SCAR_ALIGN64_U64(num_blocks * 8ULL) * 3ULL
             + SCAR_ALIGN64_U64(num_blocks * 16ULL)
-            + SCAR_ALIGN64_U64(num_blocks * 4ULL);
+            + SCAR_ALIGN64_U64(num_blocks * 4ULL)
+            + SCAR_ALIGN64_U64(num_blocks * 2ULL);
     uint32_t r_use = (max_scar_rank > 0u) ? max_scar_rank : 1u;
     need += SCAR_ALIGN64_U64(scar_op_ta_bytes(r_use, cols));
     need += SCAR_ALIGN64_U64(scar_op_tb_bytes(rows, r_use));
@@ -384,10 +365,14 @@ typedef struct {
     uint32_t            blocks_per_row;
     uint32_t            codec_mode;
     int                 biorthogonal;
+    int                 use_block_mean;
     const ScarD4LutSoA* d4_soa;
     const uint8_t*      block_is_g0;
+    const uint64_t*     block_zmask;
+    const uint64_t*     block_nan;
     uint8_t*            codes_out;
     float*              scales_out;
+    uint16_t*           block_means_out;
     float*              rec_res_eq_out;
 } ScarQuantRowCtx;
 
@@ -408,14 +393,20 @@ static void scar_quantize_row_worker(size_t r_sz, size_t total_rows, void* user_
         if (ctx->block_is_g0[blk]) {
             /* C4/BUG-01 fix: Exclusive negative sentinel (-1.0f) marks pure Gate G0 blocks! */
             ctx->scales_out[blk] = SCAR_SCI2D_G0_SCALE_SENTINEL;
+            if (ctx->block_means_out != NULL) ctx->block_means_out[blk] = 0u;
             memset(dst_c, 0, code_stride);
             memset(row_rec + c0, 0, (size_t)valid * sizeof(float));
             continue;
         }
         float blk_in[64];
         float blk_out[64];
-        memcpy(blk_in, row_in + c0, (size_t)valid * sizeof(float));
-        if (valid < 64u) memset(blk_in + valid, 0, (size_t)(64u - valid) * sizeof(float));
+        uint64_t skip = ((ctx->block_zmask != NULL) ? ctx->block_zmask[blk] : 0ULL) |
+                        ((ctx->block_nan != NULL) ? ctx->block_nan[blk] : 0ULL);
+        (void)scar_sci2d_prep_block64_f32(
+            row_in + c0, valid, skip, ctx->use_block_mean,
+            (ctx->block_means_out != NULL) ? &ctx->block_means_out[blk] : NULL,
+            NULL, blk_in
+        );
         scar_quantize_one_block64(blk_in, ctx->codec_mode, ctx->biorthogonal,
                                   ctx->d4_soa,
                                   dst_c, &ctx->scales_out[blk], blk_out);
@@ -497,6 +488,7 @@ typedef struct {
     const uint64_t* block_zmask_tmp;
     const uint64_t* block_nzero_tmp;
     const uint64_t* block_nan_tmp;
+    const uint16_t* block_means_f16; /* Non-NULL when use_block_mean != 0 (0-ULP FP64 parity with decoders) */
     uint8_t*        rec_bits_out_bytes; /* Reuses dead x_work slab (alignment-safe 4B stores) */
     uint32_t        cols;
     uint32_t        bpr;
@@ -521,6 +513,9 @@ static void scar_sci2d_rec_bits_row_worker(size_t r_sz, size_t total, void* user
         uint64_t zm  = ctx->block_zmask_tmp[blk];
         uint64_t nzm = ctx->block_nzero_tmp[blk];
         uint64_t nm  = ctx->block_nan_tmp[blk];
+        double mu_d  = (ctx->block_means_f16 != NULL && !ctx->block_is_g0[blk])
+                           ? (double)scar_f16_bits_to_f32(ctx->block_means_f16[blk])
+                           : 0.0;
         if (ctx->eff_rank > 0u && !ctx->block_is_g0[blk]) {
             scar_eval_2d_ternary_scar_slice_ranks_f32(
                 ctx->ta_buf, ctx->tb_buf, (const uint8_t*)ctx->gamma_ranks,
@@ -538,7 +533,7 @@ static void scar_sci2d_rec_bits_row_worker(size_t r_sz, size_t total, void* user
                 rec_bits = (((nzm >> j) & 1ULL) != 0ULL) ? SCAR_IEEE_F32_NEG_ZERO_BITS : 0x00000000u;
             } else {
                 float rec_v = scar_unscale_bilateral_2e_f64(
-                    (double)scar_blk[j] + (double)lrow[c], rmq, re, ctx->col_m_q[c], ctx->col_exp2[c]
+                    ((double)scar_blk[j] + mu_d) + (double)lrow[c], rmq, re, ctx->col_m_q[c], ctx->col_exp2[c]
                 );
                 rec_bits = scar_f32_to_bits(rec_v);
             }
@@ -566,6 +561,7 @@ typedef struct {
     const uint32_t*           row_sp_offs;
     uint8_t*                  codes_out;
     float*                    scales_out;
+    uint16_t*                 block_means_out;
     const ScarD4LutSoA*       d4_soa;
     uint32_t                  cols;
     uint32_t                  bpr;
@@ -573,6 +569,7 @@ typedef struct {
     uint32_t                  eff_tb_row_bytes;
     uint32_t                  codec_mode;
     int                       biorthogonal;
+    int                       use_block_mean;
 } ScarSci2DPostSpikeRefineCtx;
 
 static inline uint64_t scar_sci2d_next_blk_sp_mask(
@@ -597,36 +594,29 @@ static inline uint32_t scar_sci2d_prep_masked_blk64(
     const float* val_row,
     uint32_t c0,
     uint32_t valid,
-    uint64_t sp_mask,
     uint64_t skip_mask,
+    int use_block_mean,
+    uint16_t* out_mean_f16_opt,
+    float* out_mu_q_opt,
     float blk_in[64]
 ) {
-    double sum_k = 0.0;
-    uint32_t n_keep = 0u;
-    if (sp_mask != 0ULL) {
-        for (uint32_t j = 0u; j < valid; ++j) {
-            if (((skip_mask >> j) & 1ULL) != 0ULL) continue;
-            uint32_t ob = scar_ld_u32(&srow[c0 + j]);
-            if ((ob & 0x7F800000u) == 0x7F800000u) continue;
-            sum_k += (double)val_row[c0 + j];
-            ++n_keep;
+    /* Also exclude non-finite original lanes from block mean estimation (Law-7 sNaN-safe) */
+    uint64_t eff_skip = skip_mask;
+    for (uint32_t j = 0u; j < valid; ++j) {
+        if (((eff_skip >> j) & 1ULL) == 0ULL &&
+            (scar_ld_u32(&srow[c0 + j]) & 0x7F800000u) == 0x7F800000u) {
+            eff_skip |= (1ULL << j);
         }
     }
-    float mu_k = (n_keep > 0u) ? (float)(sum_k / (double)n_keep) : 0.0f;
-    if (!scar_isfinite_f32(mu_k)) mu_k = 0.0f;
-    for (uint32_t j = 0u; j < valid; ++j) {
-        blk_in[j] = (((sp_mask >> j) & 1ULL) != 0ULL) ? mu_k : val_row[c0 + j];
-    }
-    if (valid < 64u) memset(blk_in + valid, 0, (size_t)(64u - valid) * sizeof(float));
-    return n_keep;
+    return scar_sci2d_prep_block64_f32(
+        val_row + c0, valid, eff_skip, use_block_mean, out_mean_f16_opt, out_mu_q_opt, blk_in
+    );
 }
 
 /* Unified post-spike lossy Top-K refinement worker (1T == MT bit-exact, zero ABI/format change):
- * 1) Per-row monotonic zero-scar guard evaluated strictly on NON-SPIKED pixels (fixes bright-row
- *    banding on extreme dynamic-range fields like ROSAT where bilateral 2^E scaling causes S[r,:]
- *    to amplify residual error on quiet blocks while spikes already cover the bright outliers).
+ * 1) Per-row monotonic zero-scar guard evaluated strictly on NON-SPIKED pixels.
  * 2) Per-block spike-masked 1x64 re-quantization masking spiked lanes (overwritten at decode time)
- *    to the non-spiked block mean. Both steps enforce joint L2 + L_inf monotonicity in FP64. */
+ *    to the non-spiked block mean (updating block_means_f16 when active). Both enforce L2 + L_inf monotonicity. */
 static void scar_sci2d_post_spike_refine_row_worker(size_t r_sz, size_t total, void* user_ctx) {
     (void)total;
     ScarSci2DPostSpikeRefineCtx* ctx = (ScarSci2DPostSpikeRefineCtx*)user_ctx;
@@ -666,6 +656,9 @@ static void scar_sci2d_post_spike_refine_row_worker(size_t r_sz, size_t total, v
                 if (ctx->block_is_g0[blk]) continue;
                 uint32_t valid = (c0 + 64u <= cols) ? 64u : (cols - c0);
                 uint64_t skip = sp_mask | ctx->block_zmask_tmp[blk] | ctx->block_nan_tmp[blk];
+                double old_mu_d = (ctx->use_block_mean && ctx->block_means_out != NULL)
+                                      ? (double)scar_f16_bits_to_f32(ctx->block_means_out[blk])
+                                      : 0.0;
                 scar_eval_2d_ternary_scar_slice_ranks_f32(
                     ctx->ta_buf, ctx->tb_buf, (const uint8_t*)ctx->gamma_ranks,
                     r, c0, valid, cols, ctx->eff_rank, scar_blk
@@ -680,7 +673,7 @@ static void scar_sci2d_post_spike_refine_row_worker(size_t r_sz, size_t total, v
                         (double)scar_blk[j], rmq, re, ctx->col_m_q[c], ctx->col_exp2[c]
                     );
                     float rec_v = scar_unscale_bilateral_2e_f64(
-                        (double)scar_blk[j] + (double)rr_row[c], rmq, re, ctx->col_m_q[c], ctx->col_exp2[c]
+                        ((double)scar_blk[j] + old_mu_d) + (double)rr_row[c], rmq, re, ctx->col_m_q[c], ctx->col_exp2[c]
                     );
                     if (!scar_isfinite_f32(s_phys) || !scar_isfinite_f32(rec_v)) { finite_ok = 0; break; }
                     double ds = orig_v - (double)s_phys;
@@ -692,7 +685,7 @@ static void scar_sci2d_post_spike_refine_row_worker(size_t r_sz, size_t total, v
                     ++valid_cnt;
                 }
             }
-            if (finite_ok && valid_cnt > 0u && se_with_scar > 0.0 && se_after_s > 0.80 * se_orig) {
+            if (finite_ok && valid_cnt > 0u && se_with_scar > 0.0 && (ctx->use_block_mean || se_after_s > 0.80 * se_orig)) {
                 double se_no_scar = 0.0, max_no_scar = 0.0;
                 int ns_ok = 1;
                 sp_cur = sp_beg;
@@ -703,7 +696,10 @@ static void scar_sci2d_post_spike_refine_row_worker(size_t r_sz, size_t total, v
                     if (ctx->block_is_g0[blk]) continue;
                     uint32_t valid = (c0 + 64u <= cols) ? 64u : (cols - c0);
                     uint64_t skip = sp_mask | ctx->block_zmask_tmp[blk] | ctx->block_nan_tmp[blk];
-                    (void)scar_sci2d_prep_masked_blk64(srow, eq_row, c0, valid, sp_mask, skip, blk_in);
+                    float new_mu_q = 0.0f;
+                    (void)scar_sci2d_prep_masked_blk64(
+                        srow, eq_row, c0, valid, skip, ctx->use_block_mean, NULL, &new_mu_q, blk_in
+                    );
                     float sc_v = 0.0f;
                     scar_quantize_one_block64(blk_in, ctx->codec_mode, ctx->biorthogonal, ctx->d4_soa, blk_c, &sc_v, blk_out);
                     if (!scar_isfinite_f32(sc_v) || sc_v < 0.0f) { ns_ok = 0; break; }
@@ -714,7 +710,7 @@ static void scar_sci2d_post_spike_refine_row_worker(size_t r_sz, size_t total, v
                         if ((ob & 0x7F800000u) == 0x7F800000u) continue;
                         double orig_v = (double)scar_bits_to_f32(ob);
                         float rec_v = scar_unscale_bilateral_2e_f64(
-                            (double)blk_out[j], rmq, re, ctx->col_m_q[c], ctx->col_exp2[c]
+                            (double)new_mu_q + (double)blk_out[j], rmq, re, ctx->col_m_q[c], ctx->col_exp2[c]
                         );
                         if (!scar_isfinite_f32(rec_v)) { ns_ok = 0; break; }
                         double dr = fabs(orig_v - (double)rec_v);
@@ -732,7 +728,13 @@ static void scar_sci2d_post_spike_refine_row_worker(size_t r_sz, size_t total, v
                         if (ctx->block_is_g0[blk]) continue;
                         uint32_t valid = (c0 + 64u <= cols) ? 64u : (cols - c0);
                         uint64_t skip = sp_mask | ctx->block_zmask_tmp[blk] | ctx->block_nan_tmp[blk];
-                        (void)scar_sci2d_prep_masked_blk64(srow, eq_row, c0, valid, sp_mask, skip, blk_in);
+                        uint16_t new_mu_h = 0u;
+                        (void)scar_sci2d_prep_masked_blk64(
+                            srow, eq_row, c0, valid, skip, ctx->use_block_mean, &new_mu_h, NULL, blk_in
+                        );
+                        if (ctx->use_block_mean && ctx->block_means_out != NULL) {
+                            ctx->block_means_out[blk] = new_mu_h;
+                        }
                         scar_quantize_one_block64(
                             blk_in, ctx->codec_mode, ctx->biorthogonal, ctx->d4_soa,
                             ctx->codes_out + (size_t)blk * code_stride,
@@ -759,7 +761,12 @@ static void scar_sci2d_post_spike_refine_row_worker(size_t r_sz, size_t total, v
             uint32_t valid = (c0 + 64u <= cols) ? 64u : (cols - c0);
             uint64_t skip_all = sp_mask | ctx->block_zmask_tmp[blk] | ctx->block_nan_tmp[blk];
 
-            if (scar_sci2d_prep_masked_blk64(srow, frow, c0, valid, sp_mask, skip_all, blk_in) == 0u) continue;
+            uint16_t new_mu_h = 0u;
+            float new_mu_q = 0.0f;
+            if (scar_sci2d_prep_masked_blk64(
+                    srow, frow, c0, valid, skip_all, ctx->use_block_mean, &new_mu_h, &new_mu_q, blk_in) == 0u) {
+                continue;
+            }
 
             float new_sc = 0.0f;
             scar_quantize_one_block64(blk_in, ctx->codec_mode, ctx->biorthogonal, ctx->d4_soa, blk_c, &new_sc, blk_out);
@@ -773,6 +780,9 @@ static void scar_sci2d_post_spike_refine_row_worker(size_t r_sz, size_t total, v
             } else {
                 memset(scar_blk, 0, (size_t)valid * sizeof(float));
             }
+            double old_mu_d = (ctx->use_block_mean && ctx->block_means_out != NULL)
+                                  ? (double)scar_f16_bits_to_f32(ctx->block_means_out[blk])
+                                  : 0.0;
 
             double old_se = 0.0, new_se = 0.0, old_max = 0.0, new_max = 0.0;
             int ok = 1;
@@ -783,10 +793,10 @@ static void scar_sci2d_post_spike_refine_row_worker(size_t r_sz, size_t total, v
                 if ((ob & 0x7F800000u) == 0x7F800000u) continue;
                 double orig_v = (double)scar_bits_to_f32(ob);
                 float old_rec = scar_unscale_bilateral_2e_f64(
-                    (double)scar_blk[lane] + (double)rr_row[c], rmq, re, ctx->col_m_q[c], ctx->col_exp2[c]
+                    ((double)scar_blk[lane] + old_mu_d) + (double)rr_row[c], rmq, re, ctx->col_m_q[c], ctx->col_exp2[c]
                 );
                 float new_rec = scar_unscale_bilateral_2e_f64(
-                    (double)scar_blk[lane] + (double)blk_out[lane], rmq, re, ctx->col_m_q[c], ctx->col_exp2[c]
+                    ((double)scar_blk[lane] + (double)new_mu_q) + (double)blk_out[lane], rmq, re, ctx->col_m_q[c], ctx->col_exp2[c]
                 );
                 if (!scar_isfinite_f32(old_rec) || !scar_isfinite_f32(new_rec)) { ok = 0; break; }
                 double d_old = fabs(orig_v - (double)old_rec);
@@ -799,38 +809,11 @@ static void scar_sci2d_post_spike_refine_row_worker(size_t r_sz, size_t total, v
             if (ok && new_se < old_se && new_max <= old_max * 1.02) {
                 memcpy(ctx->codes_out + (size_t)blk * code_stride, blk_c, code_stride);
                 ctx->scales_out[blk] = new_sc;
+                if (ctx->use_block_mean && ctx->block_means_out != NULL) {
+                    ctx->block_means_out[blk] = new_mu_h;
+                }
             }
         }
-    }
-}
-
-/* Alignment-safe DRY POPCNT sparse bitmask section writer (zmask / nzero / nanmask) */
-static void scar_write_popcnt_section(
-    uint8_t* sec_dst,
-    const uint64_t* block_words,
-    uint32_t num_blocks,
-    uint32_t dir_words,
-    uint32_t active_cnt
-) {
-    scar_st_u32(sec_dst + 0u, active_cnt);
-    scar_st_u32(sec_dst + 4u, dir_words);
-    uint8_t* p_dir = sec_dst + 8u;
-    uint8_t* p_wds = p_dir + (size_t)dir_words * 8u;
-    uint8_t* p_prf = p_wds + (size_t)active_cnt * 8u;
-    uint32_t running = 0u;
-    for (uint32_t w = 0u; w < dir_words; ++w) {
-        scar_st_u32(p_prf + (size_t)w * 4u, running);
-        uint64_t dw = 0ULL;
-        for (uint32_t b = 0u; b < 64u; ++b) {
-            uint64_t blk64 = ((uint64_t)w << 6) + (uint64_t)b;
-            if (blk64 >= (uint64_t)num_blocks) break;
-            if (block_words[blk64] != 0ULL) {
-                dw |= (1ULL << b);
-                scar_st_u64(p_wds + (size_t)running * 8u, block_words[blk64]);
-                ++running;
-            }
-        }
-        scar_st_u64(p_dir + (size_t)w * 8u, dw);
     }
 }
 
@@ -882,42 +865,6 @@ static size_t scar_write_raw_bypass_v6_2d(
     return total;
 }
 
-static inline size_t scar_sci2d_popcnt_section_bytes(uint32_t dir_words, uint32_t active_blocks) {
-    return 8u + (size_t)dir_words * 12u + (size_t)active_blocks * 8u;
-}
-
-static inline size_t scar_sci2d_reserve_popcnt_section(
-    size_t* off_io,
-    uint32_t dir_words,
-    uint32_t active_blocks
-) {
-    if (active_blocks == 0u) return 0u;
-    size_t sec_off = *off_io;
-    *off_io += SCAR_ALIGN64(scar_sci2d_popcnt_section_bytes(dir_words, active_blocks));
-    return sec_off;
-}
-
-static int scar_sci2d_validate_popcnt_section(
-    const uint8_t* base,
-    size_t byte_len,
-    uint32_t sec_off,
-    uint32_t dir_words,
-    uint32_t num_blocks,
-    uint32_t* out_active,
-    ScarSpan64* spans,
-    size_t* n_spans_io
-) {
-    if ((sec_off & 63u) != 0u || !scar_range_in_bounds_u64((uint64_t)sec_off, 8ULL, (uint64_t)byte_len)) return -1;
-    uint32_t active = scar_ld_u32(base + sec_off);
-    uint32_t dw = scar_ld_u32(base + sec_off + 4u);
-    if (dw != dir_words || active == 0u || active > num_blocks) return -1;
-    uint64_t sec_bytes = 8ULL + (uint64_t)dir_words * 12ULL + (uint64_t)active * 8ULL;
-    if (!scar_range_in_bounds_u64((uint64_t)sec_off, sec_bytes, (uint64_t)byte_len)) return -1;
-    if (out_active != NULL) *out_active = active;
-    spans[(*n_spans_io)++] = (ScarSpan64){(uint64_t)sec_off, (uint64_t)sec_off + sec_bytes};
-    return 0;
-}
-
 /* Local FP64 bilateral Ruiz axis loop delegating to canonical scar_sci2d_ruiz_equilibrate_elem_f64 */
 static void scar_sci2d_ruiz_equilibrate_axis_f64(
     const double* amax_raw,
@@ -945,7 +892,8 @@ static int scar_sci2d_run_quantize_pass(
         return gpu_ops_opt->quantize_padded_2d(
             gpu_ops_opt->user_ctx, qctx->x_res_eq, rows, qctx->cols, qctx->blocks_per_row,
             qctx->codec_mode, qctx->biorthogonal, adapt_d4_opt,
-            qctx->block_is_g0, qctx->codes_out, qctx->scales_out, qctx->rec_res_eq_out
+            qctx->block_is_g0, qctx->block_zmask, qctx->block_nan, qctx->use_block_mean,
+            qctx->codes_out, qctx->scales_out, qctx->block_means_out, qctx->rec_res_eq_out
         );
     }
     scar_parallel_chunks_run(rows, 16u, scar_quantize_row_worker, (void*)qctx);
@@ -953,19 +901,22 @@ static int scar_sci2d_run_quantize_pass(
 }
 
 typedef struct {
-    const float*   x_eq;
-    const float*   x_rec_res;
-    float*         s_cur;
-    const uint8_t* ta_buf;
-    const uint8_t* tb_buf;
-    const float*   gamma_ranks;
-    double*        row_num;
-    uint32_t       cols;
-    uint32_t       ta_row_bytes;
-    uint32_t       eff_tb_row_bytes;
-    uint32_t       eff_rank;
-    uint32_t       cur_k;
-    double         delta_g;
+    const float*    x_eq;
+    const float*    x_rec_res;
+    const uint16_t* block_means_f16;
+    const uint8_t*  block_is_g0;
+    float*          s_cur;
+    const uint8_t*  ta_buf;
+    const uint8_t*  tb_buf;
+    const float*    gamma_ranks;
+    double*         row_num;
+    uint32_t        cols;
+    uint32_t        bpr;
+    uint32_t        ta_row_bytes;
+    uint32_t        eff_tb_row_bytes;
+    uint32_t        eff_rank;
+    uint32_t        cur_k;
+    double          delta_g;
 } ScarSci2DGammaRefitCtx;
 
 static void scar_sci2d_eval_scar_mat_worker(size_t r_sz, size_t total, void* user_ctx) {
@@ -998,9 +949,13 @@ static void scar_sci2d_gamma_refit_row_worker(size_t r_sz, size_t total, void* u
     for (uint32_t c = 0u; c < ctx->cols; ++c) {
         float asign = scar_unpack_ternary_elem(ta_row, (size_t)c);
         if (asign == 0.0f) continue;
+        uint32_t blk = r * ctx->bpr + (c >> 6);
+        double mu_d = (ctx->block_means_f16 != NULL && !ctx->block_is_g0[blk])
+                          ? (double)scar_f16_bits_to_f32(ctx->block_means_f16[blk])
+                          : 0.0;
         double prod_sign = (double)bsign * (double)asign;
         double cur_k = gk * prod_sign;
-        double target_k = ((double)erow[c] - (double)lrow[c]) - ((double)srow[c] - cur_k);
+        double target_k = ((double)erow[c] - (mu_d + (double)lrow[c])) - ((double)srow[c] - cur_k);
         acc += prod_sign * target_k;
     }
     ctx->row_num[r] = acc;
@@ -1083,6 +1038,7 @@ size_t scar_sci2d_encode_with_backend(
     uint32_t  code_stride = (cfg.codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 8u : 16u;
     uint8_t*  codes_buf   = (uint8_t*)scar_arena_alloc64(arena, (size_t)num_blocks * (size_t)code_stride);
     float*    scales_buf  = (float*)scar_arena_alloc64(arena, (size_t)num_blocks * sizeof(float));
+    uint16_t* block_means_buf = (uint16_t*)scar_arena_alloc64(arena, (size_t)num_blocks * sizeof(uint16_t));
 
     uint32_t ta_row_bytes = scar_ternary_row_bytes(cols);
     uint32_t r_alloc = (cfg.max_scar_rank > 0u) ? cfg.max_scar_rank : 1u;
@@ -1094,9 +1050,10 @@ size_t scar_sci2d_encode_with_backend(
 
     if (!x_work || !x_eq || !x_fit || !x_rec_res || !row_m_f16 || !row_exp2 || !row_m_q || !row_amax_raw ||
         !col_m_f16 || !col_exp2 || !col_m_q || !col_amax_raw || !block_is_g0 || !block_zmask_tmp ||
-        !block_nzero_tmp || !block_nan_tmp || !codes_buf || !scales_buf || !ta_buf || !tb_buf) {
+        !block_nzero_tmp || !block_nan_tmp || !codes_buf || !scales_buf || !block_means_buf || !ta_buf || !tb_buf) {
         goto cleanup;
     }
+    memset(block_means_buf, 0, (size_t)num_blocks * sizeof(uint16_t));
 
     uint32_t partial_z_blocks = 0u;
     uint32_t neg_zero_blocks = 0u;
@@ -1104,6 +1061,7 @@ size_t scar_sci2d_encode_with_backend(
     uint32_t eff_rank = 0u;
     float adapt_d4_lut[256][4];
     int has_adaptive_d4 = 0;
+    int use_block_mean  = 0;
 
     int use_exact   = (cfg.exact_lossless != 0);
     int use_abs_tol = (!use_exact && cfg.abs_tolerance > 0.0);
@@ -1122,12 +1080,13 @@ size_t scar_sci2d_encode_with_backend(
                 gpu_ops_opt->user_ctx, src, rows, cols, bpr,
                 cfg.codec_mode, cfg.biorthogonal, cfg.preserve_exact_zeros,
                 (spike_cap > 0u) ? 1 : 0,
+                use_exact ? 0 : 1,
                 block_is_g0, block_zmask_tmp, block_nzero_tmp, block_nan_tmp,
                 row_m_f16, row_exp2, row_m_q, row_amax_raw,
                 col_m_f16, col_exp2, col_m_q, col_amax_raw,
-                codes_buf, scales_buf,
+                codes_buf, scales_buf, block_means_buf,
                 (spike_cap > 0u) ? rec_bits_bytes : NULL,
-                &partial_z_blocks, &neg_zero_blocks, &nan_blocks) != 0) {
+                &partial_z_blocks, &neg_zero_blocks, &nan_blocks, &use_block_mean) != 0) {
             goto cleanup;
         }
         gpu_r0_done = 1;
@@ -1325,6 +1284,42 @@ size_t scar_sci2d_encode_with_backend(
         memcpy(x_fit, x_eq, numel * sizeof(float));
     }
 
+    /* Step 3b: Scale-invariant Q8 auto-gate for per-block FP16 DC mean (eliminates FWHT-64 DC banding) */
+    if (!use_exact) {
+        uint64_t dc_q8_sum = 0ULL;
+        uint64_t act_blks  = 0ULL;
+        for (uint32_t r = 0u; r < rows; ++r) {
+            const float* frow = x_fit + (size_t)r * (size_t)cols;
+            for (uint32_t cb = 0u; cb < bpr; ++cb) {
+                uint32_t blk = r * bpr + cb;
+                if (block_is_g0[blk]) continue;
+                uint32_t c0 = cb << 6;
+                uint32_t valid = (c0 + 64u <= cols) ? 64u : (cols - c0);
+                uint64_t skip = block_zmask_tmp[blk] | block_nan_tmp[blk];
+                double sum = 0.0, tot_e = 0.0;
+                uint32_t cnt = 0u;
+                for (uint32_t j = 0u; j < valid; ++j) {
+                    if (((skip >> j) & 1ULL) != 0ULL) continue;
+                    double v = (double)frow[c0 + j];
+                    if (scar_isfinite_f64(v)) {
+                        sum += v;
+                        tot_e += v * v;
+                        ++cnt;
+                    }
+                }
+                if (cnt == 0u) continue;
+                ++act_blks;
+                uint16_t mu_h = scar_sci2d_quant_mean_f16(sum / (double)cnt, NULL);
+                uint32_t q8 = 0u;
+                (void)scar_sci2d_blkmean_eval_dc_f64(sum, tot_e, cnt, mu_h, &q8);
+                dc_q8_sum += (uint64_t)q8;
+            }
+        }
+        if (scar_core_sci2d_blkmean_q8_gate_passes_u64(dc_q8_sum, act_blks)) {
+            use_block_mean = 1;
+        }
+    }
+
     /* Step 4: Row-Aligned Block-64 Lattice Quantization + Pass-2 Biorthogonal */
     if (cfg.codec_mode == SCAR_SCI2D_CODEC_D4_VQ4 && cfg.use_adaptive_d4_lut) {
         memcpy(adapt_d4_lut, g_sci_d4_lut, sizeof(adapt_d4_lut));
@@ -1343,8 +1338,10 @@ size_t scar_sci2d_encode_with_backend(
                 uint32_t c0 = cb << 6;
                 uint32_t valid = (c0 + 64u <= cols) ? 64u : (cols - c0);
                 float z[64];
-                memcpy(z, x_fit + (size_t)r * (size_t)cols + c0, (size_t)valid * sizeof(float));
-                if (valid < 64u) memset(z + valid, 0, (size_t)(64u - valid) * sizeof(float));
+                uint64_t skip = block_zmask_tmp[blk] | block_nan_tmp[blk];
+                (void)scar_sci2d_prep_block64_f32(
+                    x_fit + (size_t)r * (size_t)cols + c0, valid, skip, use_block_mean, NULL, NULL, z
+                );
                 scar_simd_fwht64_batch_f32(z, 1u, g_sci_signs64);
                 double zn2 = 0.0;
                 for (int i = 0; i < 64; ++i) zn2 += (double)z[i] * (double)z[i];
@@ -1381,10 +1378,14 @@ size_t scar_sci2d_encode_with_backend(
     qctx.blocks_per_row = bpr;
     qctx.codec_mode = cfg.codec_mode;
     qctx.biorthogonal = cfg.biorthogonal;
+    qctx.use_block_mean = use_block_mean;
     qctx.d4_soa = use_d4_soa;
     qctx.block_is_g0 = block_is_g0;
+    qctx.block_zmask = block_zmask_tmp;
+    qctx.block_nan = block_nan_tmp;
     qctx.codes_out = codes_buf;
     qctx.scales_out = scales_buf;
+    qctx.block_means_out = use_block_mean ? block_means_buf : NULL;
     qctx.rec_res_eq_out = x_rec_res;
     const float (*adapt_d4_opt)[4] = has_adaptive_d4 ? (const float (*)[4])adapt_d4_lut : NULL;
     if (scar_sci2d_run_quantize_pass(gpu_ops_opt, &qctx, rows, adapt_d4_opt) != 0) goto cleanup;
@@ -1397,12 +1398,15 @@ size_t scar_sci2d_encode_with_backend(
         ScarSci2DGammaRefitCtx gr_ctx;
         gr_ctx.x_eq             = x_eq;
         gr_ctx.x_rec_res        = x_rec_res;
+        gr_ctx.block_means_f16  = use_block_mean ? block_means_buf : NULL;
+        gr_ctx.block_is_g0      = block_is_g0;
         gr_ctx.s_cur            = x_fit; /* Dead between Pass 1 quantize and Pass 2 residual */
         gr_ctx.ta_buf           = ta_buf;
         gr_ctx.tb_buf           = tb_buf;
         gr_ctx.gamma_ranks      = gamma_ranks;
         gr_ctx.row_num          = row_num_tmp;
         gr_ctx.cols             = cols;
+        gr_ctx.bpr              = bpr;
         gr_ctx.ta_row_bytes     = ta_row_bytes;
         gr_ctx.eff_tb_row_bytes = eff_tb_row_bytes;
         gr_ctx.eff_rank         = eff_rank;
@@ -1466,6 +1470,7 @@ size_t scar_sci2d_encode_with_backend(
         rec_ctx.block_zmask_tmp    = block_zmask_tmp;
         rec_ctx.block_nzero_tmp    = block_nzero_tmp;
         rec_ctx.block_nan_tmp      = block_nan_tmp;
+        rec_ctx.block_means_f16    = use_block_mean ? block_means_buf : NULL;
         rec_ctx.rec_bits_out_bytes = rec_bits_bytes;
         rec_ctx.cols               = cols;
         rec_ctx.bpr                = bpr;
@@ -1601,6 +1606,7 @@ size_t scar_sci2d_encode_with_backend(
             ps_ctx.row_sp_offs      = row_sp_offs;
             ps_ctx.codes_out        = codes_buf;
             ps_ctx.scales_out       = scales_buf;
+            ps_ctx.block_means_out  = use_block_mean ? block_means_buf : NULL;
             ps_ctx.d4_soa           = use_d4_soa;
             ps_ctx.cols             = cols;
             ps_ctx.bpr              = bpr;
@@ -1608,10 +1614,26 @@ size_t scar_sci2d_encode_with_backend(
             ps_ctx.eff_tb_row_bytes = (eff_rank > 0u) ? scar_ternary_row_bytes(eff_rank) : 0u;
             ps_ctx.codec_mode       = cfg.codec_mode;
             ps_ctx.biorthogonal     = cfg.biorthogonal;
+            ps_ctx.use_block_mean   = use_block_mean;
             scar_parallel_chunks_run((size_t)rows, (numel >= 16384u && rows >= 32u) ? 32u : SIZE_MAX,
                                      scar_sci2d_post_spike_refine_row_worker, &ps_ctx);
         }
         scar_arena_reset(arena, ref_mark);
+    }
+
+    /* Final anti-bloat check: omit BLOCK_MEAN_F16 table if every stored mean quantized/refined to 0 */
+    if (use_block_mean) {
+        int any_nz_bm = 0;
+        for (uint32_t b = 0u; b < num_blocks; ++b) {
+            if (block_is_g0[b]) {
+                block_means_buf[b] = 0u;
+            } else if (scar_core_f16_is_finite_nonzero((uint32_t)block_means_buf[b])) {
+                any_nz_bm = 1;
+            } else {
+                block_means_buf[b] = 0u;
+            }
+        }
+        if (!any_nz_bm) use_block_mean = 0;
     }
 
     /* Step 6: Layout 64B-Aligned Sections + Anti-Bloat + Alignment-Safe Writes + Dual CRC32 */
@@ -1624,6 +1646,7 @@ size_t scar_sci2d_encode_with_backend(
     if (num_spikes > 0u) subflags |= SCAR_SCI2D_SUBFLAG_ROW_SPIKE_CSR;
     if (has_adaptive_d4) subflags |= SCAR_SCI2D_SUBFLAG_ADAPTIVE_D4;
     if (cfg.biorthogonal) subflags |= SCAR_SCI2D_SUBFLAG_BIORTH_DUAL;
+    if (use_block_mean) subflags |= SCAR_SCI2D_SUBFLAG_BLOCK_MEAN_F16;
 
     size_t off = 128u;
     size_t deq_off = off;
@@ -1643,12 +1666,14 @@ size_t scar_sci2d_encode_with_backend(
     off += SCAR_ALIGN64(codes_bytes);
 
     size_t scales_off = off;
-    size_t scales_bytes = (size_t)num_blocks * sizeof(float) + (has_adaptive_d4 ? (256u * 16u) : 0u);
+    size_t scales_bytes = (size_t)num_blocks * sizeof(float)
+                        + (has_adaptive_d4 ? (256u * 16u) : 0u)
+                        + (use_block_mean ? ((size_t)num_blocks * sizeof(uint16_t)) : 0u);
     off += SCAR_ALIGN64(scales_bytes);
 
-    size_t zmask_off   = scar_sci2d_reserve_popcnt_section(&off, dir_words, partial_z_blocks);
-    size_t nzero_off   = scar_sci2d_reserve_popcnt_section(&off, dir_words, neg_zero_blocks);
-    size_t nanmask_off = scar_sci2d_reserve_popcnt_section(&off, dir_words, nan_blocks);
+    size_t zmask_off   = scar_popcnt_reserve_section(&off, dir_words, partial_z_blocks);
+    size_t nzero_off   = scar_popcnt_reserve_section(&off, dir_words, neg_zero_blocks);
+    size_t nanmask_off = scar_popcnt_reserve_section(&off, dir_words, nan_blocks);
 
     size_t spikes_off = 0u;
     if (num_spikes > 0u) {
@@ -1685,18 +1710,22 @@ size_t scar_sci2d_encode_with_backend(
     if (has_adaptive_d4) {
         memcpy(dst + scales_off + (size_t)num_blocks * sizeof(float), adapt_d4_lut, 256u * 16u);
     }
+    if (use_block_mean) {
+        size_t bm_rel = (size_t)num_blocks * sizeof(float) + (has_adaptive_d4 ? (256u * 16u) : 0u);
+        memcpy(dst + scales_off + bm_rel, block_means_buf, (size_t)num_blocks * sizeof(uint16_t));
+    }
 
     /* Alignment-safe DRY POPCNT section writer (H1/BUG-10) */
     if (partial_z_blocks > 0u) {
-        scar_write_popcnt_section(dst + zmask_off, block_zmask_tmp, num_blocks, dir_words, partial_z_blocks);
+        scar_popcnt_write_section(dst + zmask_off, block_zmask_tmp, num_blocks, dir_words, partial_z_blocks);
     }
 
     if (neg_zero_blocks > 0u) {
-        scar_write_popcnt_section(dst + nzero_off, block_nzero_tmp, num_blocks, dir_words, neg_zero_blocks);
+        scar_popcnt_write_section(dst + nzero_off, block_nzero_tmp, num_blocks, dir_words, neg_zero_blocks);
     }
 
     if (nan_blocks > 0u) {
-        scar_write_popcnt_section(dst + nanmask_off, block_nan_tmp, num_blocks, dir_words, nan_blocks);
+        scar_popcnt_write_section(dst + nanmask_off, block_nan_tmp, num_blocks, dir_words, nan_blocks);
     }
 
     if (num_spikes > 0u) {
@@ -1778,32 +1807,6 @@ size_t scar_sci2d_encode_to_buf(
 /* ============================================================================
  * 7. ScarBlockViewV6 Zero-Copy Bind (Law 1 Order + Full Fail-Closed Validation)
  * ============================================================================ */
-
-static int scar_validate_popcnt_dir_strict(
-    const uint8_t* sec_ptr,
-    uint32_t dir_words,
-    uint32_t active_cnt,
-    uint32_t num_blocks
-) {
-    const uint8_t* p_dir = sec_ptr + 8u;
-    const uint8_t* p_prf = p_dir + (size_t)dir_words * 8u + (size_t)active_cnt * 8u;
-    uint64_t running = 0ULL;
-    for (uint32_t w = 0u; w < dir_words; ++w) {
-        uint32_t stored_pref = scar_ld_u32(p_prf + (size_t)w * 4u);
-        if ((uint64_t)stored_pref != running) return -1;
-        uint64_t dw = scar_ld_u64(p_dir + (size_t)w * 8u);
-        /* Verify trailing bits >= num_blocks in last directory word are strictly zero */
-        if (w + 1u == dir_words) {
-            uint32_t rem = num_blocks & 63u;
-            if (rem != 0u) {
-                uint64_t valid_mask = (1ULL << rem) - 1ULL;
-                if ((dw & ~valid_mask) != 0ULL) return -1;
-            }
-        }
-        running += scar_popcnt_u64(dw);
-    }
-    return (running == (uint64_t)active_cnt) ? 0 : -1;
-}
 
 int scar_block_view_v6_bind(
     const uint8_t* base,
@@ -1909,8 +1912,11 @@ int scar_block_view_v6_bind(
     uint64_t code_stride = (hdr.codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 8ULL : 16ULL;
     uint64_t codes_bytes = (uint64_t)hdr.num_blocks * code_stride;
     int has_adapt_d4 = ((subflags & SCAR_SCI2D_SUBFLAG_ADAPTIVE_D4) != 0u) ? 1 : 0;
-    uint64_t scales_bytes = (uint64_t)hdr.num_blocks * 4ULL + (has_adapt_d4 ? (256ULL * 16ULL) : 0ULL);
+    int has_blk_mean = ((subflags & SCAR_SCI2D_SUBFLAG_BLOCK_MEAN_F16) != 0u) ? 1 : 0;
+    uint64_t bm_rel_off = (uint64_t)hdr.num_blocks * 4ULL + (has_adapt_d4 ? (256ULL * 16ULL) : 0ULL);
+    uint64_t scales_bytes = bm_rel_off + (has_blk_mean ? ((uint64_t)hdr.num_blocks * 2ULL) : 0ULL);
     if ((hdr.codes_offset & 63u) != 0u || (hdr.scales_offset & 63u) != 0u) return -1;
+    if (has_blk_mean && ((uint64_t)hdr.scales_offset + bm_rel_off > (uint64_t)UINT32_MAX)) return -1;
     if (!scar_range_in_bounds_u64((uint64_t)hdr.codes_offset, codes_bytes, (uint64_t)byte_len)) return -1;
     if (!scar_range_in_bounds_u64((uint64_t)hdr.scales_offset, scales_bytes, (uint64_t)byte_len)) return -1;
     spans[n_spans++] = (ScarSpan64){(uint64_t)hdr.codes_offset, (uint64_t)hdr.codes_offset + codes_bytes};
@@ -1922,19 +1928,19 @@ int scar_block_view_v6_bind(
     uint32_t nan_off = ((subflags & SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK) != 0u) ? hdr.masks_offset : 0u;
 
     if ((subflags & SCAR_SCI2D_SUBFLAG_POPCNT_ZMASK) != 0u) {
-        if (scar_sci2d_validate_popcnt_section(base, byte_len, zoff, dir_words, hdr.num_blocks, &zm_active, spans, &n_spans) != 0) return -1;
+        if (scar_popcnt_validate_section(base, byte_len, zoff, dir_words, hdr.num_blocks, &zm_active, spans, &n_spans) != 0) return -1;
     } else if (zoff != 0u) {
         return -1;
     }
 
     if ((subflags & SCAR_SCI2D_SUBFLAG_NEG_ZERO_MASK) != 0u) {
-        if (scar_sci2d_validate_popcnt_section(base, byte_len, noff, dir_words, hdr.num_blocks, &nz_active, spans, &n_spans) != 0) return -1;
+        if (scar_popcnt_validate_section(base, byte_len, noff, dir_words, hdr.num_blocks, &nz_active, spans, &n_spans) != 0) return -1;
     } else if (noff != 0u) {
         return -1;
     }
 
     if ((subflags & SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK) != 0u) {
-        if (scar_sci2d_validate_popcnt_section(base, byte_len, nan_off, dir_words, hdr.num_blocks, &nan_active, spans, &n_spans) != 0) return -1;
+        if (scar_popcnt_validate_section(base, byte_len, nan_off, dir_words, hdr.num_blocks, &nan_active, spans, &n_spans) != 0) return -1;
     } else if (hdr.masks_offset != zoff) {
         return -1;
     }
@@ -1988,9 +1994,17 @@ int scar_block_view_v6_bind(
 
     out_view->codes_u8 = base + hdr.codes_offset;
     out_view->block_scales = base + hdr.scales_offset;
+    if (has_blk_mean) {
+        out_view->block_means_f16 = base + hdr.scales_offset + (size_t)bm_rel_off;
+    }
     for (uint32_t b = 0u; b < hdr.num_blocks; ++b) {
         float s = scar_ld_f32(base + hdr.scales_offset + (size_t)b * 4u);
         if (!scar_isfinite_f32(s) || (s < 0.0f && s != SCAR_SCI2D_G0_SCALE_SENTINEL)) return -1;
+        if (has_blk_mean) {
+            uint16_t mh = scar_ld_u16(out_view->block_means_f16 + (size_t)b * 2u);
+            if ((mh & 0x7C00u) == 0x7C00u) return -1; /* Reject NaN / +-Inf fp16 mean */
+            if (s < 0.0f && (mh & 0x7FFFu) != 0u) return -1; /* Gate G0 block must have zero mean */
+        }
     }
     if (has_adapt_d4) {
         const uint8_t* lut_p = base + hdr.scales_offset + (size_t)hdr.num_blocks * 4u;
@@ -2004,7 +2018,7 @@ int scar_block_view_v6_bind(
     }
 
     if (zm_active > 0u) {
-        if (scar_validate_popcnt_dir_strict(base + zoff, dir_words, zm_active, hdr.num_blocks) != 0) return -1;
+        if (scar_popcnt_validate_dir_strict(base + zoff, dir_words, zm_active, hdr.num_blocks) != 0) return -1;
         out_view->zmask_active_cnt = zm_active;
         out_view->zmask_dir_u64 = base + zoff + 8u;
         out_view->zmask_words_u64 = base + zoff + 8u + (size_t)dir_words * 8u;
@@ -2012,7 +2026,7 @@ int scar_block_view_v6_bind(
     }
 
     if (nz_active > 0u) {
-        if (scar_validate_popcnt_dir_strict(base + noff, dir_words, nz_active, hdr.num_blocks) != 0) return -1;
+        if (scar_popcnt_validate_dir_strict(base + noff, dir_words, nz_active, hdr.num_blocks) != 0) return -1;
         out_view->nzero_active_cnt = nz_active;
         out_view->nzero_dir_u64 = base + noff + 8u;
         out_view->nzero_words_u64 = base + noff + 8u + (size_t)dir_words * 8u;
@@ -2020,7 +2034,7 @@ int scar_block_view_v6_bind(
     }
 
     if (nan_active > 0u) {
-        if (scar_validate_popcnt_dir_strict(base + nan_off, dir_words, nan_active, hdr.num_blocks) != 0) return -1;
+        if (scar_popcnt_validate_dir_strict(base + nan_off, dir_words, nan_active, hdr.num_blocks) != 0) return -1;
         out_view->nan_active_cnt = nan_active;
         out_view->nan_dir_u64 = base + nan_off + 8u;
         out_view->nan_words_u64 = base + nan_off + 8u + (size_t)dir_words * 8u;
@@ -2097,6 +2111,7 @@ int scar_v6_read_2d_block_o1(
     float out_block64[64]
 ) {
     if (view == NULL || out_block64 == NULL || !view->is_2d) return -1;
+    if (scar_sci2d_validate_block_means_view(view) != 0) return -1;
     if (row_idx >= view->rows || col_block_idx >= view->blocks_per_row) return -1;
 
     uint32_t c0 = col_block_idx << 6;
@@ -2113,6 +2128,11 @@ int scar_v6_read_2d_block_o1(
     uint32_t blk = row_idx * view->blocks_per_row + col_block_idx;
     uint32_t dir_words = (uint32_t)(((uint64_t)view->hdr.num_blocks + 63ULL) >> 6);
     float bscale = scar_ld_f32(view->block_scales + (size_t)blk * 4u);
+    uint16_t mu_h = ((view->subflags2d & SCAR_SCI2D_SUBFLAG_BLOCK_MEAN_F16) != 0u && view->block_means_f16 != NULL)
+                        ? scar_ld_u16(view->block_means_f16 + (size_t)blk * 2u)
+                        : 0u;
+    int mu_nz = scar_core_f16_is_finite_nonzero((uint32_t)mu_h);
+    double mu_d = mu_nz ? (double)scar_f16_bits_to_f32(mu_h) : 0.0;
     uint64_t zm = scar_popcnt_prefix_lookup(view->zmask_dir_u64, view->zmask_prefix_u32,
                                             view->zmask_words_u64, dir_words, view->zmask_active_cnt, blk);
     uint64_t nzm = scar_popcnt_prefix_lookup(view->nzero_dir_u64, view->nzero_prefix_u32,
@@ -2121,8 +2141,8 @@ int scar_v6_read_2d_block_o1(
                                             view->nan_words_u64, dir_words, view->nan_active_cnt, blk);
     const uint32_t kCanonQNaN = SCAR_IEEE_F32_QNAN_BITS;
 
-    /* C4/BUG-01 fix: Gate G0 fast path ONLY when bscale == -1.0f sentinel or (bscale == 0 && scar_rank == 0) */
-    if (bscale < 0.0f || (bscale == 0.0f && view->hdr2d.scar_rank == 0u)) {
+    /* C4/BUG-01 fix: Gate G0 fast path ONLY when bscale == -1.0f sentinel or (bscale == 0 && scar_rank == 0 && !mu_nz) */
+    if (bscale < 0.0f || (bscale == 0.0f && view->hdr2d.scar_rank == 0u && !mu_nz)) {
         for (uint32_t j = 0u; j < valid; ++j) {
             if (((nm >> j) & 1ULL) != 0ULL) {
                 memcpy(&out_block64[j], &kCanonQNaN, sizeof(uint32_t));
@@ -2189,7 +2209,7 @@ int scar_v6_read_2d_block_o1(
                 uint32_t c = c0 + j;
                 float cmq = scar_f16_bits_to_f32(scar_ld_u16(view->col_m_f16 + (size_t)c * 2u));
                 int16_t ce = scar_ld_i16(view->col_exp2 + (size_t)c * 2u);
-                out_block64[j] = scar_unscale_bilateral_2e_f64((double)sc_slice[j] + lat_d[j], rmq, re, cmq, ce);
+                out_block64[j] = scar_unscale_bilateral_2e_f64(((double)sc_slice[j] + mu_d) + lat_d[j], rmq, re, cmq, ce);
             }
         }
         if (valid < 64u) memset(out_block64 + valid, 0, (size_t)(64u - valid) * sizeof(float));
@@ -2226,7 +2246,10 @@ int scar_v6_gather_2d_blocks_o1(
     size_t num_queries,
     float* out_blocks64
 ) {
-    if (view == NULL || row_indices == NULL || col_block_indices == NULL || out_blocks64 == NULL) return -1;
+    if (scar_sci2d_validate_block_means_view(view) != 0 ||
+        row_indices == NULL || col_block_indices == NULL || out_blocks64 == NULL) {
+        return -1;
+    }
     for (size_t q = 0u; q < num_queries; ++q) {
         if (scar_v6_read_2d_block_o1(view, row_indices[q], col_block_indices[q], out_blocks64 + q * 64u) != 0) {
             return -1;

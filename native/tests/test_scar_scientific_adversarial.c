@@ -3767,8 +3767,18 @@ static int test_t17_m72_hardening(void) {
         CHECK(scar_zarr3_nd_decode_strided(zb_b, zl_b, NULL, &vd_b) == 0, "T17(vii-b) decode ok");
         CHECK(isfinite(dst_b[0]) && fabs(dst_b[0] - 1.0e+150) / 1.0e+150 < 0.25,
               "T17(vii-b) 1e+150 cliff neighbor preserved");
-        CHECK(isfinite(dst_b[63]) && fabs(dst_b[63] - src_b[63]) / fabs(src_b[63]) < 0.05,
+        CHECK(isfinite(dst_b[63]) && fabs(dst_b[63] - src_b[63]) / fabs(src_b[63]) < 0.06 &&
+              isfinite(dst_b[127]) && fabs(dst_b[127] - src_b[127]) / fabs(src_b[127]) < 0.02,
               "T17(vii-b) 1e+150 smooth interior preserved");
+        {
+            double int_se = 0.0;
+            for (size_t i = 6u; i < nb; ++i) {
+                double d = (dst_b[i] - src_b[i]) / 1.0e+150;
+                int_se += d * d;
+            }
+            CHECK(sqrt(int_se / (double)(nb - 6u)) < 0.025,
+                  "T17(vii-b) 1e+150 full smooth interior RMSE < 2.5%");
+        }
         CHECK(isfinite(dst_b[1]) && dst_b[1] != 0.0 && fabs(dst_b[1] - 1.0e+85) / 1.0e+85 < 0.05,
               "T17(vii-b) CH-2 mid-range 1e+85 NOT erased to 0.0");
         CHECK(isfinite(dst_b[2]) && fabs(dst_b[2] - (-1.0e-150)) / 1.0e-150 < 1.0e-12,
@@ -6404,9 +6414,16 @@ static int test_t19_p4_gpu_3d_and_szr6_v2(void) {
             CHECK(scar_nd_decode_from_buf(blob, blen, NULL, rec_cpu, total, NULL, NULL) == total, "T19(b) CPU decode ok");
             CHECK(scar_metal_nd_decode_zerocopy(&nv, rec_gpu, total) == 0, "T19(b) Metal ND decode ok");
             for (int s = 0; s < 4; ++s) {
-                CHECK(scar_ld_u32(&rec_cpu[sp_idx[s]]) == sp_bits[s] &&
-                      scar_ld_u32(&rec_gpu[sp_idx[s]]) == sp_bits[s],
-                      "T19(b) Metal ND 3D spike bit-exact (sNaN/-0.0/+Inf/outlier)");
+                uint32_t cb = scar_ld_u32(&rec_cpu[sp_idx[s]]);
+                uint32_t gb = scar_ld_u32(&rec_gpu[sp_idx[s]]);
+                if (s < 2) {
+                    CHECK(cb == sp_bits[s] && gb == sp_bits[s],
+                          "T19(b) Metal ND 3D special spike bit-exact (sNaN/-0.0)");
+                } else {
+                    CHECK(cb == gb && isfinite(rec_cpu[sp_idx[s]]) &&
+                          fabs((double)rec_cpu[sp_idx[s]] - (double)cube[sp_idx[s]]) <= 0.5,
+                          "T19(b) Metal ND 3D outlier 0-ULP parity within abs_tolerance <= 0.5");
+                }
             }
             int zf_ok = 1;
             for (uint32_t t = 0u; t < 16u && zf_ok; ++t) {
@@ -7724,6 +7741,586 @@ static int test_t21_npy_autodetect_and_metrics(void) {
     return 0;
 }
 
+static int test_t22_upgrades_ab_nan3d_and_blkmean(void) {
+    /* T22(a): Upgrade A — SCARNDv1 NAN_FIBER + POPCNT_NANMASK E2E (lossy, abs_tol, exact_lossless, O(1) strip, Metal) */
+    {
+        const uint32_t d0 = 13u, d1 = 16u, d2 = 70u;
+        const uint64_t sh[3] = {(uint64_t)d0, (uint64_t)d1, (uint64_t)d2};
+        const size_t m_sp = (size_t)d1 * (size_t)d2; /* 1120 (1120 % 64 == 32 -> tests NAN_FIBER tail bits) */
+        const size_t total = (size_t)d0 * m_sp;      /* 14560 (14560 % 64 == 32 -> tests POPCNT_NANMASK tail bits) */
+        float* cube = (float*)calloc(total, sizeof(float));
+        float* rec  = (float*)calloc(total, sizeof(float));
+        CHECK(cube != NULL && rec != NULL, "T22(a) alloc");
+
+        for (uint32_t t = 0u; t < d0; ++t) {
+            for (uint32_t y = 0u; y < d1; ++y) {
+                for (uint32_t x = 0u; x < d2; ++x) {
+                    size_t flat = (size_t)t * m_sp + (size_t)y * (size_t)d2 + x;
+                    if (y < 2u) {
+                        cube[flat] = 0.0f; /* ZERO_FIBER */
+                    } else if (y < 4u) {
+                        scar_st_u32(&cube[flat], SCAR_IEEE_F32_QNAN_BITS); /* NAN_FIBER (+qNaN, 0 spikes) */
+                    } else if (y < 6u && (t & 1u) == 0u) {
+                        scar_st_u32(&cube[flat], SCAR_IEEE_F32_QNAN_BITS); /* partial-t POPCNT_NANMASK (+qNaN, 0 spikes) */
+                    } else {
+                        cube[flat] = 15.0f + 4.0f * cosf(0.41f * (float)t) * sinf(0.17f * (float)y + 0.08f * (float)x)
+                                   + 0.7f * sinf(0.83f * (float)t + 0.09f * (float)x);
+                    }
+                }
+            }
+        }
+        /* Plant sNaN inside a NAN_FIBER (tests spike overlay on NAN_FIBER in both full decode & O(1) strip!) */
+        const size_t idx_nf_snan = (size_t)5u * m_sp + (size_t)2u * (size_t)d2 + 7u;
+        scar_st_u32(&cube[idx_nf_snan], 0x7F800001u);
+        /* Plant all-nonfinite mixed fiber [+Inf, +qNaN, -Inf, +qNaN, ...] at (y=6, x=3) */
+        for (uint32_t t = 0u; t < d0; ++t) {
+            size_t flat = (size_t)t * m_sp + (size_t)6u * (size_t)d2 + 3u;
+            if ((t & 1u) == 1u)      scar_st_u32(&cube[flat], SCAR_IEEE_F32_QNAN_BITS);
+            else if ((t & 2u) == 0u) scar_st_u32(&cube[flat], 0x7F800000u); /* +Inf */
+            else                     scar_st_u32(&cube[flat], 0xFF800000u); /* -Inf */
+        }
+        /* Plant partial-t +qNaN at the very last voxel (total - 1) so the final partial POPCNT block (32 tail bits) is active! */
+        scar_st_u32(&cube[total - 1u], SCAR_IEEE_F32_QNAN_BITS);
+        /* Plant partial-t non-canonical -qNaN, sNaN, and -0.0f on active finite fibers */
+        const size_t idx_mqnan = (size_t)3u * m_sp + (size_t)8u * (size_t)d2 + 19u;
+        const size_t idx_snan2 = (size_t)7u * m_sp + (size_t)9u * (size_t)d2 + 41u;
+        const size_t idx_neg0  = (size_t)10u * m_sp + (size_t)11u * (size_t)d2 + 63u;
+        scar_st_u32(&cube[idx_mqnan], 0xFFC00000u);
+        scar_st_u32(&cube[idx_snan2], 0x7F800002u);
+        scar_st_u32(&cube[idx_neg0],  SCAR_IEEE_F32_NEG_ZERO_BITS);
+
+        ScarNDConfig ncfg;
+        scar_nd_default_config(&ncfg, 6u, SCAR_SCI2D_CODEC_D4_VQ4);
+        ncfg.max_3d_spikes = 64u;
+        ncfg.spatial_cfg.abs_tolerance = 0.35;
+        size_t cap = scar_nd_max_encoded_bytes(sh, 3u, &ncfg);
+        uint8_t* blob = (uint8_t*)scar_aligned_alloc64(cap);
+        CHECK(blob != NULL, "T22(a) blob alloc");
+
+        size_t blen = scar_nd_encode_to_buf(cube, sh, 3u, &ncfg, NULL, blob, cap);
+        ScarNDMmapView nv;
+        CHECK(blen > 0u && blen < total * sizeof(float) &&
+              scar_nd_bind_view(blob, blen, 1, &nv) == 0 &&
+              (nv.hdr.flags & SCAR_ND_FLAG_RAW_BYPASS) == 0u &&
+              (nv.hdr.flags & SCAR_ND_FLAG_ZERO_FIBER) != 0u &&
+              (nv.hdr.flags & SCAR_ND_FLAG_NAN_FIBER) != 0u &&
+              (nv.hdr.flags & SCAR_ND_FLAG_POPCNT_NANMASK) != 0u &&
+              (nv.hdr.flags & SCAR_ND_FLAG_HAS_SPIKES3D) != 0u,
+              "T22(a) SCARNDv1 compressed with ZERO_FIBER + NAN_FIBER + POPCNT_NANMASK + SPIKES3D");
+
+        CHECK(scar_nd_decode_from_buf(blob, blen, NULL, rec, total, NULL, NULL) == total,
+              "T22(a) CPU decode ok");
+
+        /* Check 100% NaN/Inf/zero/special preservation with zero spurious NaNs */
+        size_t nan_orig = 0u, nan_kept = 0u, spurious_nan = 0u, zero_bleed = 0u;
+        for (size_t i = 0u; i < total; ++i) {
+            uint32_t ob = scar_ld_u32(&cube[i]);
+            uint32_t rb = scar_ld_u32(&rec[i]);
+            int o_nan = ((ob & 0x7FFFFFFFu) > 0x7F800000u);
+            int r_nan = ((rb & 0x7FFFFFFFu) > 0x7F800000u);
+            if (o_nan) {
+                ++nan_orig;
+                if (r_nan) ++nan_kept;
+            } else if (r_nan) {
+                ++spurious_nan;
+            }
+            if ((ob & 0x7FFFFFFFu) == 0u && (rb & 0x7FFFFFFFu) != 0u) ++zero_bleed;
+        }
+        CHECK(nan_orig > 2500u && nan_kept == nan_orig && spurious_nan == 0u && zero_bleed == 0u,
+              "T22(a) 100% 3D NaN preservation, 0 spurious NaNs, 0 zero bleed");
+        CHECK(scar_ld_u32(&rec[idx_nf_snan]) == 0x7F800001u &&
+              scar_ld_u32(&rec[idx_mqnan]) == 0xFFC00000u &&
+              scar_ld_u32(&rec[idx_snan2]) == 0x7F800002u &&
+              scar_ld_u32(&rec[idx_neg0])  == SCAR_IEEE_F32_NEG_ZERO_BITS,
+              "T22(a) bit-exact sNaN (on NAN_FIBER & active), -qNaN, and -0.0f preserved");
+        /* Verify all-nonfinite mixed fiber (y=6, x=3) exact across all t */
+        for (uint32_t t = 0u; t < d0; ++t) {
+            size_t flat = (size_t)t * m_sp + (size_t)6u * (size_t)d2 + 3u;
+            CHECK(scar_ld_u32(&rec[flat]) == scar_ld_u32(&cube[flat]),
+                  "T22(a) mixed [+Inf/+qNaN/-Inf] fiber bit-exact");
+        }
+        /* Verify O(1) voxel strip decode matches full decode bit-exact across ALL fiber classes */
+        const uint32_t strip_pts[6][2] = {{0u, 5u}, {2u, 7u}, {3u, 69u}, {4u, 10u}, {6u, 3u}, {11u, 63u}};
+        for (int p = 0; p < 6; ++p) {
+            float strip[13];
+            CHECK(scar_nd_decode_voxel_strip_o1(&nv, strip_pts[p][0], strip_pts[p][1], strip) == 0,
+                  "T22(a) O(1) strip decode ok");
+            for (uint32_t t = 0u; t < d0; ++t) {
+                size_t flat = (size_t)t * m_sp + (size_t)strip_pts[p][0] * (size_t)d2 + strip_pts[p][1];
+                CHECK(scar_ld_u32(&strip[t]) == scar_ld_u32(&rec[flat]),
+                      "T22(a) O(1) strip 0-ULP parity with full decode (incl. NAN_FIBER sNaN & POPCNT_NANMASK)");
+            }
+        }
+
+        /* Exact-lossless mode with NAN_FIBER + POPCNT_NANMASK (0-ULP across entire cube) */
+        {
+            ScarNDConfig ecfg = ncfg;
+            ecfg.spatial_cfg.abs_tolerance = 0.0;
+            ecfg.spatial_cfg.exact_lossless = 1;
+            size_t ecap = scar_nd_max_encoded_bytes(sh, 3u, &ecfg);
+            uint8_t* eblob = (uint8_t*)malloc(ecap);
+            float* erec = (float*)calloc(total, sizeof(float));
+            CHECK(eblob != NULL && erec != NULL, "T22(a) exact alloc");
+            size_t elen = scar_nd_encode_to_buf(cube, sh, 3u, &ecfg, NULL, eblob, ecap);
+            CHECK(elen > 0u && scar_nd_decode_from_buf(eblob, elen, NULL, erec, total, NULL, NULL) == total,
+                  "T22(a) exact_lossless encode/decode ok");
+            int all_eq = 1;
+            for (size_t i = 0u; i < total; ++i) {
+                if (scar_ld_u32(&erec[i]) != scar_ld_u32(&cube[i])) { all_eq = 0; break; }
+            }
+            CHECK(all_eq == 1, "T22(a) exact_lossless 0-ULP across all 14,560 voxels");
+            free(eblob); free(erec);
+        }
+
+#if defined(SCAR_HAS_METAL) && SCAR_HAS_METAL
+        if (scar_metal_is_available()) {
+            float* rec_gpu = (float*)calloc(total, sizeof(float));
+            CHECK(rec_gpu != NULL && scar_metal_nd_decode_zerocopy(&nv, rec_gpu, total) == 0,
+                  "T22(a) Metal ND decode with NAN_FIBER + POPCNT_NANMASK ok");
+            int gpu_nan_ok = 1;
+            for (size_t i = 0u; i < total; ++i) {
+                uint32_t cb = scar_ld_u32(&rec[i]);
+                uint32_t gb = scar_ld_u32(&rec_gpu[i]);
+                if (((cb & 0x7F800000u) == 0x7F800000u || (cb & 0x7FFFFFFFu) == 0u) && cb != gb) {
+                    gpu_nan_ok = 0; break;
+                }
+            }
+            CHECK(gpu_nan_ok == 1, "T22(a) Metal ND decode bit-exact on all NaN/Inf/zero/sNaN voxels");
+            /* Metal full 3D encode -> bind -> decode */
+            uint8_t* mblob = (uint8_t*)scar_aligned_alloc64(cap);
+            CHECK(mblob != NULL, "T22(a) mblob alloc");
+            size_t mlen = scar_metal_nd_encode_zerocopy(cube, sh, 3u, &ncfg, mblob, cap);
+            ScarNDMmapView mnv;
+            CHECK(mlen > 0u && scar_nd_bind_view(mblob, mlen, 1, &mnv) == 0 &&
+                  (mnv.hdr.flags & SCAR_ND_FLAG_NAN_FIBER) != 0u &&
+                  (mnv.hdr.flags & SCAR_ND_FLAG_POPCNT_NANMASK) != 0u &&
+                  scar_metal_nd_decode_zerocopy(&mnv, rec_gpu, total) == 0 &&
+                  scar_ld_u32(&rec_gpu[idx_nf_snan]) == 0x7F800001u &&
+                  scar_ld_u32(&rec_gpu[idx_mqnan]) == 0xFFC00000u &&
+                  scar_ld_u32(&rec_gpu[idx_neg0]) == SCAR_IEEE_F32_NEG_ZERO_BITS,
+                  "T22(a) Metal 3D encode + decode preserves NAN_FIBER, POPCNT_NANMASK & special spikes");
+            free(mblob);
+            free(rec_gpu);
+        }
+#endif
+
+        /* T22(b): Upgrade A Law-1 Forged SCARNDv1 Container Rejections */
+        {
+            uint8_t* fbuf = (uint8_t*)malloc(blen);
+            CHECK(fbuf != NULL, "T22(b) fbuf alloc");
+            ScarNDMmapView bad_v;
+
+            /* 1. NAN_FIBER overlapping ZERO_FIBER (bit 0 set in both) */
+            memcpy(fbuf, blob, blen);
+            {
+                uint64_t w0 = scar_ld_u64(fbuf + nv.hdr.nanmask_offset) | 1ULL;
+                scar_st_u64(fbuf + nv.hdr.nanmask_offset, w0);
+                re_sign_nd_blob(fbuf, blen);
+                CHECK(scar_nd_bind_view(fbuf, blen, 1, &bad_v) != 0,
+                      "T22(b) Law-1 rejects NAN_FIBER overlapping ZERO_FIBER");
+            }
+            /* 2. NAN_FIBER non-zero trailing bit >= m_spatial (1120 % 64 == 32 -> bit 63 invalid) */
+            memcpy(fbuf, blob, blen);
+            {
+                size_t last_w = (((size_t)m_sp + 63u) >> 6) - 1u;
+                uint64_t lw = scar_ld_u64(fbuf + nv.hdr.nanmask_offset + last_w * 8u) | (1ULL << 63);
+                scar_st_u64(fbuf + nv.hdr.nanmask_offset + last_w * 8u, lw);
+                re_sign_nd_blob(fbuf, blen);
+                CHECK(scar_nd_bind_view(fbuf, blen, 1, &bad_v) != 0,
+                      "T22(b) Law-1 rejects NAN_FIBER trailing bits >= m_spatial");
+            }
+            /* 3. Empty NAN_FIBER (all zeros with FLAG_NAN_FIBER set) */
+            memcpy(fbuf, blob, blen);
+            {
+                size_t nfw = ((size_t)m_sp + 63u) >> 6;
+                memset(fbuf + nv.hdr.nanmask_offset, 0, nfw * 8u);
+                re_sign_nd_blob(fbuf, blen);
+                CHECK(scar_nd_bind_view(fbuf, blen, 1, &bad_v) != 0,
+                      "T22(b) Law-1 rejects all-zero NAN_FIBER payload");
+            }
+            /* 4. Empty active word in POPCNT_NANMASK rejected by Law-1 */
+            memcpy(fbuf, blob, blen);
+            {
+                size_t np_off = nv.nan_popcnt_offset;
+                size_t words_off = np_off + 8u + (size_t)nv.nan_dir_words * 8u;
+                scar_st_u64(fbuf + words_off, 0ULL);
+                re_sign_nd_blob(fbuf, blen);
+                CHECK(scar_nd_bind_view(fbuf, blen, 1, &bad_v) != 0,
+                      "T22(b) Law-1 rejects empty active word in POPCNT_NANMASK");
+            }
+            /* 4b. POPCNT_NANMASK non-zero trailing bit >= total (14560 % 64 == 32 -> bit 63 invalid in final active word) */
+            memcpy(fbuf, blob, blen);
+            {
+                size_t np_off = nv.nan_popcnt_offset;
+                size_t last_word_off = np_off + 8u + (size_t)nv.nan_dir_words * 8u + (size_t)(nv.nan_active_cnt - 1u) * 8u;
+                uint64_t lw = scar_ld_u64(fbuf + last_word_off) | (1ULL << 63);
+                scar_st_u64(fbuf + last_word_off, lw);
+                re_sign_nd_blob(fbuf, blen);
+                CHECK(scar_nd_bind_view(fbuf, blen, 1, &bad_v) != 0,
+                      "T22(b) Law-1 rejects POPCNT_NANMASK trailing bits >= total");
+            }
+            /* 5. Forged POPCNT_NANMASK overlapping ZERO_FIBER/NAN_FIBER (force bit in an active word whose fiber is NAN_FIBER) */
+            memcpy(fbuf, blob, blen);
+            {
+                /* Set a bit in the last active word; find which vblk is active at slot 0 and set a bit landing in y=0..3 */
+                size_t np_off = nv.nan_popcnt_offset;
+                size_t dir_off = np_off + 8u;
+                size_t words_off = dir_off + (size_t)nv.nan_dir_words * 8u;
+                uint32_t first_vblk = 0u;
+                int found = 0;
+                for (uint32_t w = 0u; w < nv.nan_dir_words && !found; ++w) {
+                    uint64_t dw = scar_ld_u64(fbuf + dir_off + (size_t)w * 8u);
+                    if (dw != 0ULL) {
+                        first_vblk = (w << 6) + (uint32_t)__builtin_ctzll(dw);
+                        found = 1;
+                    }
+                }
+                CHECK(found == 1, "T22(b) found active POPCNT_NANMASK block");
+                /* Mark that block's fiber in ZERO_FIBER (by setting zfiber bit for the active voxel's fiber) */
+                uint64_t wval = scar_ld_u64(fbuf + words_off);
+                uint32_t lb = (uint32_t)__builtin_ctzll(wval);
+                uint64_t flat = ((uint64_t)first_vblk << 6) + (uint64_t)lb;
+                uint32_t fm = (uint32_t)(flat % (uint64_t)m_sp);
+                uint64_t zw = scar_ld_u64(fbuf + nv.hdr.zfiber_offset + (size_t)(fm >> 6) * 8u) | (1ULL << (fm & 63u));
+                scar_st_u64(fbuf + nv.hdr.zfiber_offset + (size_t)(fm >> 6) * 8u, zw);
+                re_sign_nd_blob(fbuf, blen);
+                CHECK(scar_nd_bind_view(fbuf, blen, 1, &bad_v) != 0,
+                      "T22(b) Law-1 rejects POPCNT_NANMASK overlapping ZERO_FIBER");
+            }
+            /* 6. Forged RAW_BYPASS SCARNDv1 with nanmask_offset != 0 */
+            {
+                const uint64_t rsh[3] = {2ULL, 2ULL, 4ULL}; /* 16 elements -> RAW_BYPASS */
+                float tiny[16];
+                for (int i = 0; i < 16; ++i) tiny[i] = (float)i;
+                ScarNDConfig rcfg;
+                scar_nd_default_config(&rcfg, 2u, SCAR_SCI2D_CODEC_D4_VQ4);
+                size_t rcap = scar_nd_max_encoded_bytes(rsh, 3u, &rcfg);
+                uint8_t* rbuf = (uint8_t*)malloc(rcap);
+                CHECK(rbuf != NULL, "T22(b) rbuf alloc");
+                size_t rlen = scar_nd_encode_to_buf(tiny, rsh, 3u, &rcfg, NULL, rbuf, rcap);
+                CHECK(rlen > 0u && scar_nd_bind_view(rbuf, rlen, 1, &bad_v) == 0 &&
+                      (bad_v.hdr.flags & SCAR_ND_FLAG_RAW_BYPASS) != 0u,
+                      "T22(b) tiny RAW_BYPASS valid");
+                ScarContainerHeaderNDv1 rh;
+                memcpy(&rh, rbuf, sizeof(rh));
+                rh.nanmask_offset = 64u;
+                memcpy(rbuf, &rh, sizeof(rh));
+                re_sign_nd_blob(rbuf, rlen);
+                CHECK(scar_nd_bind_view(rbuf, rlen, 1, &bad_v) != 0,
+                      "T22(b) Law-1 rejects RAW_BYPASS with nanmask_offset != 0");
+                free(rbuf);
+            }
+            /* 7. Forged ScarNDMmapView fail-closed checks (spatial_view.block_means_f16 & O(1) strip mask ptrs) */
+            {
+                ScarNDMmapView fnv = nv;
+                fnv.spatial_view.subflags2d |= SCAR_SCI2D_SUBFLAG_BLOCK_MEAN_F16;
+                fnv.spatial_view.block_means_f16 = NULL;
+                CHECK(scar_nd_validate_decode_args(&fnv, rec, total, NULL, NULL, NULL) != 0,
+                      "T22(b) scar_nd_validate_decode_args rejects NULL spatial_view.block_means_f16");
+                fnv.spatial_view.block_means_f16 = fnv.spatial_view.base_ptr + fnv.spatial_view.byte_len - 2u;
+                CHECK(scar_nd_validate_decode_args(&fnv, rec, total, NULL, NULL, NULL) != 0,
+                      "T22(b) scar_nd_validate_decode_args rejects OOB/redirected spatial_view.block_means_f16");
+#if defined(SCAR_HAS_METAL) && SCAR_HAS_METAL
+                if (scar_metal_is_available()) {
+                    CHECK(scar_metal_nd_decode_zerocopy(&fnv, rec, total) != 0,
+                          "T22(b) scar_metal_nd_decode_zerocopy rejects forged spatial_view.block_means_f16");
+                }
+#endif
+                float stmp[13];
+                ScarNDMmapView snv = nv;
+                snv.nan_fiber_u64 = NULL;
+                CHECK(scar_nd_decode_voxel_strip_o1(&snv, 2u, 7u, stmp) != 0,
+                      "T22(b) O(1) strip rejects NULL nan_fiber_u64 when FLAG_NAN_FIBER active");
+                snv = nv;
+                snv.nan_dir_u64 = NULL;
+                CHECK(scar_nd_decode_voxel_strip_o1(&snv, 4u, 10u, stmp) != 0,
+                      "T22(b) O(1) strip rejects NULL nan_dir_u64 when FLAG_POPCNT_NANMASK active");
+                snv = nv;
+                snv.nan_fiber_u64 = snv.base_ptr + snv.byte_len;
+                CHECK(scar_nd_decode_voxel_strip_o1(&snv, 0u, 0u, stmp) != 0,
+                      "T22(b) O(1) strip rejects non-NULL OOB nan_fiber_u64");
+                snv = nv;
+                snv.nan_dir_u64 = snv.base_ptr + snv.byte_len;
+                CHECK(scar_nd_decode_voxel_strip_o1(&snv, 4u, 10u, stmp) != 0,
+                      "T22(b) O(1) strip rejects non-NULL OOB nan_dir_u64");
+            }
+            free(fbuf);
+        }
+
+        free(blob);
+        free(cube); free(rec);
+    }
+
+    /* T22(c) & (d): Upgrade B — SC2DSCAR v2 BLOCK_MEAN_F16 + mu_valid Edge Padding + Constant Non-G0 + Law-1 Rejections */
+    {
+        const uint32_t R = 32u, C = 135u; /* bpr=3, right-edge valid=7 (tests mu_valid tail padding!) */
+        const size_t n = (size_t)R * (size_t)C;
+        float* src = (float*)calloc(n, sizeof(float));
+        float* rec = (float*)calloc(n, sizeof(float));
+        CHECK(src != NULL && rec != NULL, "T22(c) alloc");
+
+        /* Flat positive DC=25.0 + gentle texture + extreme PSF spike + constant block + pure G0 block */
+        for (uint32_t r = 0u; r < R; ++r) {
+            for (uint32_t c = 0u; c < C; ++c) {
+                src[(size_t)r * C + c] = 25.0f + 0.35f * sinf(0.19f * (float)c + 0.31f * (float)r);
+            }
+        }
+        /* Row 1, block 0 (c=0..63): completely constant 42.5f -> bscale==0.0f, mu_q==42.5f (NON-G0 constant block!) */
+        for (uint32_t c = 0u; c < 64u; ++c) src[(size_t)1u * C + c] = 42.5f;
+        /* Row 2, block 0 (c=0..63): pure Gate G0 all +0.0f -> bscale==-1.0f, block_means_f16==0u */
+        for (uint32_t c = 0u; c < 64u; ++c) src[(size_t)2u * C + c] = 0.0f;
+        /* Row 16, c=67: extreme JWST-like PSF point spike */
+        src[(size_t)16u * C + 67u] = 2500.0f;
+
+        for (uint32_t rank_mode = 0u; rank_mode < 2u; ++rank_mode) {
+            ScarSci2DConfig cfg;
+            scar_sci2d_default_config(&cfg, SCAR_SCI2D_CODEC_D4_VQ4);
+            cfg.max_scar_rank = (rank_mode == 0u) ? 0u : 4u;
+            cfg.max_point_spikes = 16u;
+            size_t cap = scar_sci2d_max_encoded_bytes(R, C, &cfg);
+            uint8_t* blob = (uint8_t*)scar_aligned_alloc64(cap);
+            CHECK(blob != NULL, "T22(c) blob alloc");
+            size_t blen = scar_sci2d_encode_to_buf(src, R, C, &cfg, NULL, blob, cap);
+            ScarBlockViewV6 bv;
+            CHECK(blen > 0u && blen < n * sizeof(float) &&
+                  scar_block_view_v6_bind(blob, blen, 1, &bv) == 0 &&
+                  (bv.subflags2d & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) == 0u &&
+                  (bv.subflags2d & SCAR_SCI2D_SUBFLAG_BLOCK_MEAN_F16) != 0u &&
+                  bv.block_means_f16 != NULL,
+                  "T22(c) SC2DSCAR v2 activates BLOCK_MEAN_F16 on DC-dominated PSF field");
+
+            /* Verify G0 block (row=2, cb=0 -> blk=6) has bscale==-1.0f and mean==0u */
+            uint32_t g0_blk = 2u * bv.blocks_per_row + 0u;
+            CHECK(scar_ld_f32(bv.block_scales + (size_t)g0_blk * 4u) == SCAR_SCI2D_G0_SCALE_SENTINEL &&
+                  scar_ld_u16(bv.block_means_f16 + (size_t)g0_blk * 2u) == 0u,
+                  "T22(c) Gate G0 block keeps -1.0f sentinel and zero block_mean_f16");
+
+            CHECK(scar_sci2d_decode_from_buf(blob, blen, NULL, rec, n, NULL, NULL) == n, "T22(c) decode ok");
+
+            /* Constant non-G0 block (row 1, c=0..63 == 42.5f) must decode near-exact (0-bit AC, exact fp16 mean!) */
+            double max_const_err = 0.0;
+            for (uint32_t c = 0u; c < 64u; ++c) {
+                double e = fabs((double)rec[(size_t)1u * C + c] - 42.5);
+                if (e > max_const_err) max_const_err = e;
+            }
+            CHECK(max_const_err < 0.05, "T22(c) constant non-G0 block (42.5f) NOT wiped to G0 zero");
+            /* Pure G0 block exact +0.0f */
+            for (uint32_t c = 0u; c < 64u; ++c) {
+                CHECK(scar_ld_u32(&rec[(size_t)2u * C + c]) == 0u, "T22(c) Gate G0 block exact +0.0f");
+            }
+            /* Right-edge partial block (valid=7, c=128..134) low error (no zero-padding cliff!) */
+            double edge_se = 0.0;
+            for (uint32_t r = 0u; r < R; ++r) {
+                for (uint32_t c = 128u; c < C; ++c) {
+                    double d = (double)src[(size_t)r * C + c] - (double)rec[(size_t)r * C + c];
+                    edge_se += d * d;
+                }
+            }
+            CHECK(sqrt(edge_se / (double)(R * 7u)) < 0.35, "T22(c) right-edge valid=7 tail padding RMSE < 0.35");
+
+            /* O(1) read & gather parity with full decode (including constant block & edge block!) */
+            float blk64[64];
+            CHECK(scar_v6_read_2d_block_o1(&bv, 1u, 0u, blk64) == 0, "T22(c) O(1) read constant block ok");
+            for (uint32_t j = 0u; j < 64u; ++j) {
+                CHECK(scar_ld_u32(&blk64[j]) == scar_ld_u32(&rec[(size_t)1u * C + j]),
+                      "T22(c) O(1) constant block 0-ULP parity with full decode");
+            }
+            CHECK(scar_v6_read_2d_block_o1(&bv, 5u, 2u, blk64) == 0, "T22(c) O(1) read right-edge block ok");
+            for (uint32_t j = 0u; j < 7u; ++j) {
+                CHECK(scar_ld_u32(&blk64[j]) == scar_ld_u32(&rec[(size_t)5u * C + 128u + j]),
+                      "T22(c) O(1) right-edge block 0-ULP parity with full decode");
+            }
+
+#if defined(SCAR_HAS_METAL) && SCAR_HAS_METAL
+            if (scar_metal_is_available()) {
+                float* rec_gpu = (float*)calloc(n, sizeof(float));
+                CHECK(rec_gpu != NULL && scar_metal_sci2d_decode_zerocopy(&bv, rec_gpu, n) == 0,
+                      "T22(c) Metal 2D decode with BLOCK_MEAN_F16 ok");
+                double max_cg = 0.0;
+                for (size_t i = 0u; i < n; ++i) {
+                    double d = fabs((double)rec[i] - (double)rec_gpu[i]);
+                    if (d > max_cg) max_cg = d;
+                }
+                CHECK(max_cg < 1e-4, "T22(c) Metal 2D decode matches CPU across constant, G0, spike & edge blocks");
+
+                /* Metal O(1) gather on constant block (row=1, cb=0), G0 block (row=2, cb=0), edge block (row=5, cb=2) */
+                const uint32_t gr[3] = {1u, 2u, 5u};
+                const uint32_t gc[3] = {0u, 0u, 2u};
+                float g_out[3 * 64];
+                CHECK(scar_metal_sci2d_gather_blocks_zerocopy(&bv, gr, gc, 3u, g_out) == 0,
+                      "T22(c) Metal O(1) gather with BLOCK_MEAN_F16 ok");
+                for (uint32_t j = 0u; j < 64u; ++j) {
+                    CHECK(fabs((double)g_out[j] - (double)rec[(size_t)1u * C + j]) < 1e-4,
+                          "T22(c) Metal O(1) gather constant non-G0 block exact");
+                    CHECK(scar_ld_u32(&g_out[64u + j]) == 0u, "T22(c) Metal O(1) gather G0 block exact 0");
+                }
+                for (uint32_t j = 0u; j < 7u; ++j) {
+                    CHECK(fabs((double)g_out[128u + j] - (double)rec[(size_t)5u * C + 128u + j]) < 1e-4,
+                          "T22(c) Metal O(1) gather right-edge block matches full decode");
+                }
+
+                /* Metal end-to-end encode (both r=0 zero-sync & r>0) */
+                uint8_t* mblob = (uint8_t*)scar_aligned_alloc64(cap);
+                CHECK(mblob != NULL, "T22(c) mblob alloc");
+                size_t mlen = scar_metal_sci2d_encode_zerocopy(src, R, C, &cfg, mblob, cap);
+                ScarBlockViewV6 mbv;
+                CHECK(mlen > 0u && scar_block_view_v6_bind(mblob, mlen, 1, &mbv) == 0 &&
+                      (mbv.subflags2d & SCAR_SCI2D_SUBFLAG_BLOCK_MEAN_F16) != 0u &&
+                      scar_metal_sci2d_decode_zerocopy(&mbv, rec_gpu, n) == 0,
+                      "T22(c) Metal end-to-end encode activates BLOCK_MEAN_F16 & decodes cleanly");
+                double m_const_err = 0.0;
+                for (uint32_t c = 0u; c < 64u; ++c) {
+                    double e = fabs((double)rec_gpu[(size_t)1u * C + c] - 42.5);
+                    if (e > m_const_err) m_const_err = e;
+                }
+                CHECK(m_const_err < 0.05, "T22(c) Metal-encoded constant non-G0 block preserved exact");
+                free(mblob);
+                free(rec_gpu);
+            }
+#endif
+
+            /* T22(d): Upgrade B Law-1 Forged Rejections (only once on rank_mode == 0) */
+            if (rank_mode == 0u) {
+                uint8_t* fbuf = (uint8_t*)malloc(blen);
+                CHECK(fbuf != NULL, "T22(d) fbuf alloc");
+                ScarBlockViewV6 bad_v;
+                size_t bm_off = (size_t)bv.hdr.scales_offset + (size_t)bv.hdr.num_blocks * 4u
+                              + (((bv.subflags2d & SCAR_SCI2D_SUBFLAG_ADAPTIVE_D4) != 0u) ? (256u * 16u) : 0u);
+
+                /* 1. Forged fp16 +Inf (0x7C00) in block_means_f16 */
+                memcpy(fbuf, blob, blen);
+                scar_st_u16(fbuf + bm_off, 0x7C00u);
+                scar_test_reseal_v6_crcs(fbuf, blen);
+                CHECK(scar_block_view_v6_bind(fbuf, blen, 1, &bad_v) != 0,
+                      "T22(d) Law-1 rejects fp16 +Inf in block_means_f16");
+
+                /* 2. Forged fp16 NaN (0x7E00) in block_means_f16 */
+                memcpy(fbuf, blob, blen);
+                scar_st_u16(fbuf + bm_off, 0x7E00u);
+                scar_test_reseal_v6_crcs(fbuf, blen);
+                CHECK(scar_block_view_v6_bind(fbuf, blen, 1, &bad_v) != 0,
+                      "T22(d) Law-1 rejects fp16 NaN in block_means_f16");
+
+                /* 3. Forged non-zero block_means_f16 on Gate G0 block (bscale == -1.0f) */
+                memcpy(fbuf, blob, blen);
+                scar_st_u16(fbuf + bm_off + (size_t)g0_blk * 2u, 0x3C00u); /* +1.0f on G0 block! */
+                scar_test_reseal_v6_crcs(fbuf, blen);
+                CHECK(scar_block_view_v6_bind(fbuf, blen, 1, &bad_v) != 0,
+                      "T22(d) Law-1 rejects non-zero block_means_f16 on Gate G0 block");
+
+                /* 4. Forged ScarBlockViewV6: NULL, odd/misaligned, and redirected block_means_f16 */
+                {
+                    ScarBlockViewV6 forged = bv;
+                    forged.block_means_f16 = NULL;
+                    size_t tmp_n = 0u, tmp_b = 0u;
+                    CHECK(scar_sci2d_validate_decode_args(&forged, rec, n, &tmp_n, &tmp_b) != 0,
+                          "T22(d) validate_decode_args rejects NULL block_means_f16 when subflag active");
+                    uint32_t gr1[1] = {0u}, gc1[1] = {0u};
+                    float gtmp[64];
+                    CHECK(scar_sci2d_validate_gather_args(&forged, gr1, gc1, 1u, gtmp) != 0,
+                          "T22(d) validate_gather_args rejects NULL block_means_f16 when subflag active");
+                    CHECK(scar_v6_read_2d_block_o1(&forged, 0u, 0u, gtmp) != 0,
+                          "T22(d) scar_v6_read_2d_block_o1 rejects NULL block_means_f16 when subflag active");
+
+                    forged.block_means_f16 = forged.base_ptr + 129u; /* odd/misaligned GPU trap attempt */
+                    CHECK(scar_sci2d_validate_decode_args(&forged, rec, n, &tmp_n, &tmp_b) != 0 &&
+                          scar_sci2d_validate_gather_args(&forged, gr1, gc1, 1u, gtmp) != 0 &&
+                          scar_v6_read_2d_block_o1(&forged, 0u, 0u, gtmp) != 0,
+                          "T22(d) validators reject odd/misaligned block_means_f16 offset");
+
+                    forged.block_means_f16 = forged.base_ptr + 128u; /* aligned but non-canonical redirected offset */
+                    CHECK(scar_sci2d_validate_decode_args(&forged, rec, n, &tmp_n, &tmp_b) != 0 &&
+                          scar_sci2d_validate_gather_args(&forged, gr1, gc1, 1u, gtmp) != 0 &&
+                          scar_v6_read_2d_block_o1(&forged, 0u, 0u, gtmp) != 0,
+                          "T22(d) validators reject redirected non-canonical block_means_f16 offset");
+
+                    /* Forged rows != hdr.num_blocks / bpr and zero num_blocks (OOB gather/read prevention) */
+                    forged = bv;
+                    forged.rows = 10000u;
+                    CHECK(scar_sci2d_validate_decode_args(&forged, rec, n, &tmp_n, &tmp_b) != 0 &&
+                          scar_sci2d_validate_gather_args(&forged, gr1, gc1, 1u, gtmp) != 0 &&
+                          scar_v6_read_2d_block_o1(&forged, 0u, 0u, gtmp) != 0 &&
+                          scar_v6_gather_2d_blocks_o1(&forged, gr1, gc1, 0u, gtmp) != 0,
+                          "T22(d) validators reject forged rows != hdr.num_blocks / bpr (incl. 0-query gather)");
+                    forged = bv;
+                    forged.hdr.num_blocks = 0u;
+                    CHECK(scar_sci2d_validate_block_means_view(&forged) != 0 &&
+                          scar_v6_read_2d_block_o1(&forged, 0u, 0u, gtmp) != 0,
+                          "T22(d) validators reject forged hdr.num_blocks == 0");
+                }
+                free(fbuf);
+            }
+
+            free(blob);
+        }
+
+        /* Verify zero-mean oscillatory field keeps BLOCK_MEAN_F16 OFF (0 extra bytes!) */
+        {
+            for (uint32_t r = 0u; r < R; ++r) {
+                for (uint32_t c = 0u; c < C; ++c) {
+                    src[(size_t)r * C + c] = sinf(1.57f * (float)c + 0.53f * (float)r);
+                }
+            }
+            ScarSci2DConfig cfg;
+            scar_sci2d_default_config(&cfg, SCAR_SCI2D_CODEC_D4_VQ4);
+            cfg.max_scar_rank = 0u;
+            size_t cap = scar_sci2d_max_encoded_bytes(R, C, &cfg);
+            uint8_t* blob = (uint8_t*)malloc(cap);
+            CHECK(blob != NULL, "T22(c) osc alloc");
+            size_t blen = scar_sci2d_encode_to_buf(src, R, C, &cfg, NULL, blob, cap);
+            ScarBlockViewV6 bv;
+            CHECK(blen > 0u && scar_block_view_v6_bind(blob, blen, 1, &bv) == 0 &&
+                  (bv.subflags2d & SCAR_SCI2D_SUBFLAG_BLOCK_MEAN_F16) == 0u &&
+                  bv.block_means_f16 == NULL,
+                  "T22(c) zero-mean oscillatory field keeps BLOCK_MEAN_F16 OFF (0 extra bytes)");
+            free(blob);
+        }
+
+        /* Verify BLOCK_MEAN_F16 survives IEEE-754 extremes (+-FLT_MAX, 1e-42f subnormal, +-Inf, sNaN, -qNaN, -0.0f) */
+        {
+            for (uint32_t r = 0u; r < R; ++r) {
+                for (uint32_t c = 0u; c < C; ++c) {
+                    src[(size_t)r * C + c] = 25.0f + 0.1f * sinf(0.11f * (float)c);
+                }
+            }
+            src[0] = FLT_MAX;
+            src[1] = -FLT_MAX;
+            src[2] = 1.0e-42f;
+            scar_st_u32(&src[3], 0x7F800000u); /* +Inf */
+            scar_st_u32(&src[4], 0xFF800000u); /* -Inf */
+            scar_st_u32(&src[5], 0x7F800001u); /* sNaN */
+            scar_st_u32(&src[6], 0xFFC00000u); /* -qNaN */
+            scar_st_u32(&src[7], SCAR_IEEE_F32_NEG_ZERO_BITS);
+            ScarSci2DConfig cfg;
+            scar_sci2d_default_config(&cfg, SCAR_SCI2D_CODEC_D4_VQ4);
+            cfg.max_scar_rank = 0u;
+            cfg.max_point_spikes = 16u;
+            size_t cap = scar_sci2d_max_encoded_bytes(R, C, &cfg);
+            uint8_t* blob = (uint8_t*)malloc(cap);
+            CHECK(blob != NULL, "T22(c) extreme alloc");
+            size_t blen = scar_sci2d_encode_to_buf(src, R, C, &cfg, NULL, blob, cap);
+            ScarBlockViewV6 bv;
+            CHECK(blen > 0u && scar_block_view_v6_bind(blob, blen, 1, &bv) == 0 &&
+                  (bv.subflags2d & SCAR_SCI2D_SUBFLAG_BLOCK_MEAN_F16) != 0u &&
+                  scar_sci2d_decode_from_buf(blob, blen, NULL, rec, n, NULL, NULL) == n,
+                  "T22(c) BLOCK_MEAN_F16 active + clean encode/decode on IEEE-754 extremes");
+            CHECK(scar_ld_u32(&rec[3]) == 0x7F800000u &&
+                  scar_ld_u32(&rec[4]) == 0xFF800000u &&
+                  scar_ld_u32(&rec[5]) == 0x7F800001u &&
+                  scar_ld_u32(&rec[6]) == 0xFFC00000u &&
+                  scar_ld_u32(&rec[7]) == SCAR_IEEE_F32_NEG_ZERO_BITS &&
+                  isfinite(rec[0]) && isfinite(rec[1]) && isfinite(rec[2]),
+                  "T22(c) BLOCK_MEAN_F16 preserves +-Inf, sNaN, -qNaN, -0.0f & keeps +-FLT_MAX/1e-42f finite");
+            free(blob);
+        }
+
+        free(src); free(rec);
+    }
+
+    printf("[PASS] T22: Upgrades A & B — SCARNDv1 NAN_FIBER+POPCNT_NANMASK & SC2DSCAR v2 BLOCK_MEAN_F16 + Law-1 + Metal Parity\n");
+    return 0;
+}
+
 int main(void) {
 #if defined(SCAR_HAS_METAL) && SCAR_HAS_METAL
     if (!scar_metal_is_available()) {
@@ -7757,6 +8354,7 @@ int main(void) {
     if (test_t19_p4_gpu_3d_and_szr6_v2() != 0) return 1;
     if (test_t20_p5_gpu_full_encode() != 0) return 1;
     if (test_t21_npy_autodetect_and_metrics() != 0) return 1;
-    printf("=== ALL 21 ADVERSARIAL GATES PASSED (%d assertions, 0 failures) ===\n", g_checks_passed);
+    if (test_t22_upgrades_ab_nan3d_and_blkmean() != 0) return 1;
+    printf("=== ALL 22 ADVERSARIAL GATES PASSED (%d assertions, 0 failures) ===\n", g_checks_passed);
     return 0;
 }

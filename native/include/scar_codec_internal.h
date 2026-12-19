@@ -219,6 +219,119 @@ static inline void scar_st_le16(uint8_t* p, uint16_t v) {
     p[1] = (uint8_t)((v >> 8) & 0xFFu);
 }
 
+/* ============================================================================
+ * Single-Source POPCNT Sparse Bitmask Primitives (shared by SC2DSCAR v2 & SCARNDv1)
+ * ============================================================================ */
+
+static inline uint64_t scar_popcnt_prefix_lookup(
+    const uint8_t* dir_u64,
+    const uint8_t* prefix_u32,
+    const uint8_t* words_u64,
+    uint32_t dir_words,
+    uint32_t active_cnt,
+    uint32_t blk_idx
+) {
+    if (dir_u64 == NULL || prefix_u32 == NULL || words_u64 == NULL || active_cnt == 0u) {
+        return 0ULL;
+    }
+    uint32_t w = blk_idx >> 6;
+    if (w >= dir_words) return 0ULL;
+    uint64_t slot = 0ULL;
+    if (!scar_core_popcnt_dir_slot_u64(
+            scar_ld_u64(dir_u64 + (size_t)w * 8u),
+            scar_ld_u32(prefix_u32 + (size_t)w * 4u),
+            blk_idx & 63u, active_cnt, &slot)) {
+        return 0ULL;
+    }
+    return scar_ld_u64(words_u64 + (size_t)slot * 8u);
+}
+
+static inline size_t scar_popcnt_reserve_section(
+    size_t* off_io,
+    uint32_t dir_words,
+    uint32_t active_blocks
+) {
+    if (active_blocks == 0u) return 0u;
+    size_t sec_off = *off_io;
+    *off_io += (size_t)SCAR_ALIGN64_U64(scar_popcnt_section_bytes_u64(dir_words, active_blocks));
+    return sec_off;
+}
+
+static inline void scar_popcnt_write_section(
+    uint8_t* sec_dst,
+    const uint64_t* block_words,
+    uint32_t num_blocks,
+    uint32_t dir_words,
+    uint32_t active_cnt
+) {
+    scar_st_u32(sec_dst + 0u, active_cnt);
+    scar_st_u32(sec_dst + 4u, dir_words);
+    uint8_t* p_dir = sec_dst + 8u;
+    uint8_t* p_wds = p_dir + (size_t)dir_words * 8u;
+    uint8_t* p_prf = p_wds + (size_t)active_cnt * 8u;
+    uint32_t running = 0u;
+    for (uint32_t w = 0u; w < dir_words; ++w) {
+        scar_st_u32(p_prf + (size_t)w * 4u, running);
+        uint64_t dw = 0ULL;
+        for (uint32_t b = 0u; b < 64u; ++b) {
+            uint64_t blk64 = ((uint64_t)w << 6) + (uint64_t)b;
+            if (blk64 >= (uint64_t)num_blocks) break;
+            if (block_words[blk64] != 0ULL) {
+                dw |= (1ULL << b);
+                scar_st_u64(p_wds + (size_t)running * 8u, block_words[blk64]);
+                ++running;
+            }
+        }
+        scar_st_u64(p_dir + (size_t)w * 8u, dw);
+    }
+}
+
+static inline int scar_popcnt_validate_section(
+    const uint8_t* base,
+    size_t byte_len,
+    uint32_t sec_off,
+    uint32_t dir_words,
+    uint32_t num_blocks,
+    uint32_t* out_active,
+    ScarSpan64* spans,
+    size_t* n_spans_io
+) {
+    uint32_t active = 0u;
+    uint64_t sec_bytes = 0ULL;
+    if (scar_popcnt_validate_header_bounds(base, byte_len, sec_off, dir_words, num_blocks,
+                                           &active, &sec_bytes) != 0) {
+        return -1;
+    }
+    if (out_active != NULL) *out_active = active;
+    spans[(*n_spans_io)++] = (ScarSpan64){(uint64_t)sec_off, (uint64_t)sec_off + sec_bytes};
+    return 0;
+}
+
+static inline int scar_popcnt_validate_dir_strict(
+    const uint8_t* sec_ptr,
+    uint32_t dir_words,
+    uint32_t active_cnt,
+    uint32_t num_blocks
+) {
+    const uint8_t* p_dir = sec_ptr + 8u;
+    const uint8_t* p_prf = p_dir + (size_t)dir_words * 8u + (size_t)active_cnt * 8u;
+    uint64_t running = 0ULL;
+    for (uint32_t w = 0u; w < dir_words; ++w) {
+        uint32_t stored_pref = scar_ld_u32(p_prf + (size_t)w * 4u);
+        if ((uint64_t)stored_pref != running) return -1;
+        uint64_t dw = scar_ld_u64(p_dir + (size_t)w * 8u);
+        if (w + 1u == dir_words) {
+            uint32_t rem = num_blocks & 63u;
+            if (rem != 0u) {
+                uint64_t valid_mask = (1ULL << rem) - 1ULL;
+                if ((dw & ~valid_mask) != 0ULL) return -1;
+            }
+        }
+        running += scar_popcnt_u64(dw);
+    }
+    return (running == (uint64_t)active_cnt) ? 0 : -1;
+}
+
 /* Single-source 64-byte container header CRC32 sealing (payload_crc32 + 60B hdr_crc32 + 64B copy).
  * Fail-closed: ignores invalid pointers or total_len < 64u without OOB reads/writes; safe for in-place/overlapping dst & hdr_64b. */
 static inline void scar_seal_header64_crc32(
@@ -649,6 +762,7 @@ typedef struct {
         int biorthogonal,
         int preserve_exact_zeros,
         int need_rec_bits,
+        int allow_block_mean,
         uint8_t* out_block_is_g0,
         uint64_t* out_block_zmask,
         uint64_t* out_block_nzero,
@@ -663,13 +777,16 @@ typedef struct {
         double* out_col_amax_raw,
         uint8_t* out_codes,
         float* out_scales,
+        uint16_t* out_block_means_f16,
         uint8_t* out_rec_bits_bytes_opt,
         uint32_t* out_partial_z_blocks,
         uint32_t* out_neg_zero_blocks,
-        uint32_t* out_nan_blocks
+        uint32_t* out_nan_blocks,
+        int* out_use_block_mean
     );
     /* Optional GPU batch Block-64 quantizer for max_scar_rank > 0 (Pass 1 & Pass 2):
-     * Handles cols % 64 != 0 padding, G0 sentinel (-1.0f), custom adaptive D4 LUT & post-butterfly rec. */
+     * Handles cols % 64 != 0 mean padding, optional BLOCK_MEAN_F16 centering, G0 sentinel (-1.0f),
+     * custom adaptive D4 LUT & post-butterfly pure-AC rec. */
     int (*quantize_padded_2d)(
         void* user_ctx,
         const float* x_res_eq,
@@ -680,8 +797,12 @@ typedef struct {
         int biorthogonal,
         const float (*d4_lut_opt)[4],
         const uint8_t* block_is_g0,
+        const uint64_t* block_zmask,
+        const uint64_t* block_nan,
+        int use_block_mean,
         uint8_t* out_codes,
         float* out_scales,
+        uint16_t* out_block_means_f16_opt,
         float* out_rec_res_eq
     );
 } ScarSci2DEncBackendOps;
@@ -697,13 +818,67 @@ size_t scar_sci2d_encode_with_backend(
     const ScarSci2DEncBackendOps* gpu_ops_opt
 );
 
+/* Single-source Block-64 centering / mean-tail-padding helper (delegates FP16 quant & DC gate to scar_operator_core.h) */
+static inline uint32_t scar_sci2d_prep_block64_f32(
+    const float* src_row_c0,
+    uint32_t valid,
+    uint64_t skip_mask,
+    int use_block_mean,
+    uint16_t* out_mean_f16_opt,
+    float* out_mu_q_opt,
+    float out_blk64[64]
+) {
+    double sum = 0.0;
+    double tot_e = 0.0;
+    uint32_t cnt = 0u;
+    for (uint32_t j = 0u; j < valid; ++j) {
+        if (((skip_mask >> j) & 1ULL) != 0ULL) continue;
+        double v = (double)src_row_c0[j];
+        if (scar_isfinite_f64(v)) {
+            sum += v;
+            tot_e += v * v;
+            ++cnt;
+        }
+    }
+    double mu_d = (cnt > 0u) ? (sum / (double)cnt) : 0.0;
+    if (use_block_mean) {
+        float mu_q = 0.0f;
+        uint16_t mu_h = scar_sci2d_quant_mean_f16(mu_d, &mu_q);
+        if (mu_h != 0u && !scar_sci2d_blkmean_eval_dc_f64(sum, tot_e, cnt, mu_h, NULL)) {
+            mu_h = 0u;
+            mu_q = 0.0f;
+        }
+        if (out_mean_f16_opt != NULL) *out_mean_f16_opt = mu_h;
+        if (out_mu_q_opt != NULL)     *out_mu_q_opt     = mu_q;
+        for (uint32_t j = 0u; j < valid; ++j) {
+            out_blk64[j] = (((skip_mask >> j) & 1ULL) != 0ULL)
+                ? 0.0f
+                : scar_clamp_f64_to_f32((double)src_row_c0[j] - (double)mu_q);
+        }
+        if (valid < 64u) memset(out_blk64 + valid, 0, (size_t)(64u - valid) * sizeof(float));
+    } else {
+        if (out_mean_f16_opt != NULL) *out_mean_f16_opt = 0u;
+        if (out_mu_q_opt != NULL)     *out_mu_q_opt     = 0.0f;
+        float pad_f = scar_clamp_f64_to_f32(mu_d);
+        for (uint32_t j = 0u; j < valid; ++j) {
+            out_blk64[j] = (((skip_mask >> j) & 1ULL) != 0ULL) ? pad_f : src_row_c0[j];
+        }
+        for (uint32_t j = valid; j < 64u; ++j) out_blk64[j] = pad_f;
+    }
+    return cnt;
+}
+
 /* Single-source 2D <-> padded [num_blocks * 64] packing helpers (DRY shared by Metal & CUDA r>0 GPU encode) */
 static inline void scar_sci2d_pack_padded64_from_2d(
     const float* x_res_eq,
     const uint8_t* block_is_g0,
+    const uint64_t* block_zmask,
+    const uint64_t* block_nan,
     uint32_t rows,
     uint32_t cols,
     uint32_t bpr,
+    int use_block_mean,
+    uint16_t* out_block_means_f16_opt,
     float* out_pad_in
 ) {
     const uint32_t padded_cols = bpr << 6;
@@ -716,9 +891,15 @@ static inline void scar_sci2d_pack_padded64_from_2d(
             uint32_t valid = (c0 + 64u <= cols) ? 64u : (cols - c0);
             if (block_is_g0[blk] != 0u) {
                 memset(prow + c0, 0, 64u * sizeof(float));
+                if (out_block_means_f16_opt != NULL) out_block_means_f16_opt[blk] = 0u;
             } else {
-                memcpy(prow + c0, srow + c0, (size_t)valid * sizeof(float));
-                if (valid < 64u) memset(prow + c0 + valid, 0, (size_t)(64u - valid) * sizeof(float));
+                uint64_t skip = ((block_zmask != NULL) ? block_zmask[blk] : 0ULL) |
+                                ((block_nan != NULL) ? block_nan[blk] : 0ULL);
+                (void)scar_sci2d_prep_block64_f32(
+                    srow + c0, valid, skip, use_block_mean,
+                    (out_block_means_f16_opt != NULL) ? &out_block_means_f16_opt[blk] : NULL,
+                    NULL, prow + c0
+                );
             }
         }
     }

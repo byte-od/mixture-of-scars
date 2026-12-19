@@ -1,6 +1,6 @@
 # Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`146` Estado 1 + `19` Estado 2 = `165` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`148` Estado 1 + `19` Estado 2 = `167` símbolos (`0` Estado 3)**
 
 ## Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
@@ -99,7 +99,9 @@
 | `scar_zero_preserving_sat_vec_f32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Saturação $v/\sqrt{1+\|v\|_2^2}$ preservando zero exato |
 | `scar_zero_preserving_sat_bwd_f32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Adjunto analítico da saturação zero-preserving |
 | `scar_f32_to_f16_bits` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Conversão bit-exata IEEE-754 binary16 RNE |
-| `scar_f16_bits_to_f32` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Decodificador bit-exato IEEE-754 binary16 -> binary32 |
+| `scar_core_f16_bits_to_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Decodificador bit-exato IEEE-754 binary16 -> binary32 puro-inteiro FTZ-imune (fonte única de `scar_f16_bits_to_f32` + shaders MSL/CUDA) |
+| `scar_core_f16_is_finite_nonzero` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Predicado único de IEEE-754 binary16 finito e não-nulo (`C99` + `Metal MSL` + `CUDA`) |
+| `scar_f16_bits_to_f32` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Wrapper `SCAR_HD` que delega a `scar_core_f16_bits_to_f32` |
 | `scar_equilibrate_amax_2e_f16` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Equilibração 1-eixo `2^E + FP16` (`[-149, +127]`, teto `0x3FFF`) |
 | `scar_decode_equilibration_2e_f16` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Decodificador 1-eixo `2^E + FP16` de fator de equilibração |
 | `scar_equilibrate_amax_2e_f64_f16` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Equilibração bilateral Ruiz FP64 (`[-300, +130]`, teto `0x3FFF`) |

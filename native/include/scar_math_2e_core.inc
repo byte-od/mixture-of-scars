@@ -54,7 +54,13 @@
 #define SCAR_SCI2D_SUBFLAG_ADAPTIVE_D4        0x0040u
 #define SCAR_SCI2D_SUBFLAG_BIORTH_DUAL        0x0080u
 #define SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK     0x0100u
-#define SCAR_SCI2D_SUBFLAG_KNOWN_MASK         0x01FFu
+#define SCAR_SCI2D_SUBFLAG_BLOCK_MEAN_F16     0x0200u
+#define SCAR_SCI2D_SUBFLAG_KNOWN_MASK         0x03FFu
+/* Single-source Q8 scale-invariant auto-gate for BLOCK_MEAN_F16 (15% avg per-block DC energy:
+ * dc_sum_q8 * 100ULL > active_cnt * 3840ULL; zero uint32 overflow up to 16.7M blocks). */
+#define SCAR_SCI2D_BLKMEAN_Q8_SCALE           256u
+#define SCAR_SCI2D_BLKMEAN_Q8_THR_NUM         3840u
+#define SCAR_SCI2D_BLKMEAN_Q8_THR_DEN         100u
 #endif
 /* Single-source Gosset E8-MultiShell 0-ULP dyadic radial multipliers (Paper 0 Theorem 2:
  * {1/2, 13/16, 9/8, 13/8} + 0x00 vacuum = 5 concentric shells covering 240/240 E8 root cones;
@@ -72,9 +78,11 @@
 #define SCAR_ND_MAX_DIMS                      32u
 #define SCAR_ND_MAX_D0                        2048u
 #define SCAR_ND_FLAG_ZERO_FIBER               0x01u
+#define SCAR_ND_FLAG_NAN_FIBER                0x02u
 #define SCAR_ND_FLAG_HAS_SPIKES3D             0x04u
 #define SCAR_ND_FLAG_RAW_BYPASS               0x08u
-#define SCAR_ND_FLAG_KNOWN_MASK               0x0Du
+#define SCAR_ND_FLAG_POPCNT_NANMASK           0x10u
+#define SCAR_ND_FLAG_KNOWN_MASK               0x1Fu
 #endif
 #ifndef SCAR_ZARR_DT_BOOL
 #define SCAR_ZARR_DT_BOOL                     0u
@@ -1542,6 +1550,87 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_f32_to_f16_bits(float x) {
         }
     }
     return sign | ((SCAR_M2E_U32)h_exp << (SCAR_M2E_U32)10u) | h_mant;
+}
+
+/* Bit-exact, 100% FTZ-immune IEEE-754 binary16 -> binary32 pure-integer converter
+ * (shared across C11, C++20, NVIDIA CUDA & Apple Metal MSL; preserves subnormal fp16 [2^-24..2^-15] exactly) */
+SCAR_M2E_FN float scar_core_f16_bits_to_f32(SCAR_M2E_U32 h_u32) {
+    SCAR_M2E_U32 h    = h_u32 & (SCAR_M2E_U32)0xFFFFu;
+    SCAR_M2E_U32 sign = (h & (SCAR_M2E_U32)0x8000u) << (SCAR_M2E_U32)16u;
+    SCAR_M2E_U32 exp  = (h >> (SCAR_M2E_U32)10u) & (SCAR_M2E_U32)0x1Fu;
+    SCAR_M2E_U32 mant = h & (SCAR_M2E_U32)0x03FFu;
+
+    if (exp == (SCAR_M2E_U32)0u) {
+        if (mant == (SCAR_M2E_U32)0u) {
+            return SCAR_M2E_BITS_F32(sign);
+        }
+        int e = -14;
+        while ((mant & (SCAR_M2E_U32)0x0400u) == (SCAR_M2E_U32)0u) {
+            mant <<= (SCAR_M2E_U32)1u;
+            --e;
+        }
+        mant &= (SCAR_M2E_U32)0x03FFu;
+        return SCAR_M2E_BITS_F32(sign | ((SCAR_M2E_U32)(e + 127) << (SCAR_M2E_U32)23u) | (mant << (SCAR_M2E_U32)13u));
+    }
+    if (exp == (SCAR_M2E_U32)31u) {
+        if (mant == (SCAR_M2E_U32)0u) {
+            return SCAR_M2E_BITS_F32(sign | (SCAR_M2E_U32)0x7F800000u);
+        }
+        return SCAR_M2E_BITS_F32(sign | (SCAR_M2E_U32)SCAR_IEEE_F32_QNAN_BITS | (mant << (SCAR_M2E_U32)13u));
+    }
+    return SCAR_M2E_BITS_F32(sign | ((exp + (SCAR_M2E_U32)(127u - 15u)) << (SCAR_M2E_U32)23u) | (mant << (SCAR_M2E_U32)13u));
+}
+
+/* Single-source IEEE-754 binary16 finite non-zero predicate (shared across C11/C++20/CUDA/Metal MSL) */
+SCAR_M2E_FN int scar_core_f16_is_finite_nonzero(SCAR_M2E_U32 h_u32) {
+    SCAR_M2E_U32 h = h_u32 & (SCAR_M2E_U32)0xFFFFu;
+    return ((h & (SCAR_M2E_U32)0x7C00u) != (SCAR_M2E_U32)0x7C00u) &&
+           ((h & (SCAR_M2E_U32)0x7FFFu) != (SCAR_M2E_U32)0u);
+}
+
+/* Single-source finite FP16 block-mean quantizer (clamps +-SCAR_FP16_MAX_F32, flushes +-0/Inf/NaN -> 0) */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_sci2d_quant_mean_f16_f32(float mu_f) {
+    if (!scar_core_isfinite_f32(mu_f)) return (SCAR_M2E_U32)0u;
+    if (mu_f > SCAR_FP16_MAX_F32) mu_f = SCAR_FP16_MAX_F32;
+    else if (mu_f < -SCAR_FP16_MAX_F32) mu_f = -SCAR_FP16_MAX_F32;
+    SCAR_M2E_U32 h = scar_core_f32_to_f16_bits(mu_f);
+    return scar_core_f16_is_finite_nonzero(h) ? h : (SCAR_M2E_U32)0u;
+}
+
+/* Single-source global Q8 auto-gate for SC2DSCAR v2 BLOCK_MEAN_F16 (64-bit overflow-proof up to 2^32 blocks) */
+SCAR_M2E_FN int scar_core_sci2d_blkmean_q8_gate_passes_u64(SCAR_M2E_U64 dc_q8_sum, SCAR_M2E_U64 act_blks) {
+    return (act_blks > (SCAR_M2E_U64)0u) &&
+           (dc_q8_sum * (SCAR_M2E_U64)SCAR_SCI2D_BLKMEAN_Q8_THR_DEN >
+            act_blks  * (SCAR_M2E_U64)SCAR_SCI2D_BLKMEAN_Q8_THR_NUM);
+}
+
+/* Single-source per-block FP32 DC energy evaluator (Metal MSL): outputs Q8 [0..256] and returns 1 iff block DC > 15% */
+SCAR_M2E_FN int scar_core_sci2d_blkmean_eval_dc_f32(
+    float sum_v,
+    float tot_e,
+    SCAR_M2E_U32 cnt,
+    SCAR_M2E_U32 mu_h,
+    SCAR_M2E_THR_PTR(SCAR_M2E_U32) out_q8
+) {
+    SCAR_M2E_U32 q8 = (SCAR_M2E_U32)0u;
+    int pass = 0;
+    if (scar_core_f16_is_finite_nonzero(mu_h) && cnt > (SCAR_M2E_U32)0u &&
+        tot_e > 0.0f && scar_core_isfinite_f32(tot_e) && scar_core_isfinite_f32(sum_v)) {
+        float mu_q = scar_core_f16_bits_to_f32(mu_h);
+        float dc_e = mu_q * (2.0f * sum_v - (float)cnt * mu_q);
+        if (dc_e > 0.0f && scar_core_isfinite_f32(dc_e)) {
+            float frac = dc_e / tot_e;
+            if (frac > 1.0f) frac = 1.0f;
+            if (frac < 0.0f) frac = 0.0f;
+            q8 = (SCAR_M2E_U32)(frac * (float)SCAR_SCI2D_BLKMEAN_Q8_SCALE + 0.5f);
+            if (frac * (float)SCAR_SCI2D_BLKMEAN_Q8_SCALE * (float)SCAR_SCI2D_BLKMEAN_Q8_THR_DEN >
+                (float)SCAR_SCI2D_BLKMEAN_Q8_THR_NUM) {
+                pass = 1;
+            }
+        }
+    }
+    *out_q8 = q8;
+    return pass;
 }
 
 /* Bit-exact IEEE-754 binary64 bit pattern of ldexp((double)v, exp2_val) using pure 64-bit integer math.

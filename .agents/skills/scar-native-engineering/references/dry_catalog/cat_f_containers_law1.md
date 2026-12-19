@@ -1,6 +1,6 @@
 # Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`94` Estado 1 + `23` Estado 2 = `117` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`103` Estado 1 + `21` Estado 2 = `124` símbolos (`0` Estado 3)**
 
 ## Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
@@ -34,9 +34,18 @@
 | `SCAR_ND_MAX_DIMS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Posto dimensional máximo `32u` de containers `SCARNDv1` / `SZR6 v2` |
 | `SCAR_ND_MAX_D0` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limite espectral `2048u` do eixo `d0` de `SCARNDv1` |
 | `SCAR_ND_FLAG_ZERO_FIBER` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Flag `0x01u` de máscara de fibras nulas `SCARNDv1` |
+| `SCAR_ND_FLAG_NAN_FIBER` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Flag `0x02u` de máscara de fibras 100% `NaN` `SCARNDv1` |
 | `SCAR_ND_FLAG_HAS_SPIKES3D` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Flag `0x04u` de spikes 3D bit-exatos `SCARNDv1` |
 | `SCAR_ND_FLAG_RAW_BYPASS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Flag `0x08u` de bypass bruto 0-ULP `SCARNDv1` |
-| `SCAR_ND_FLAG_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Máscara `0x0Du` de flags válidas `SCARNDv1` |
+| `SCAR_ND_FLAG_POPCNT_NANMASK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Flag `0x10u` de máscara POPCNT voxel-wise de `NaN` parcial em `t` (`SCARNDv1`) |
+| `SCAR_ND_FLAG_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Máscara `0x1Fu` de flags válidas `SCARNDv1` |
+| `scar_popcnt_section_bytes_u64` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Cálculo overflow-safe de tamanho de seção POPCNT (`8 + dir*8 + active*8 + dir*4`) |
+| `scar_popcnt_validate_header_bounds` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Validação fail-closed Law-1 de cabeçalho e bounds de seção POPCNT |
+| `scar_popcnt_prefix_lookup` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Lookup O(1) alignment-safe de bitmask POPCNT (`SC2DSCAR v2` + `SCARNDv1`) |
+| `scar_popcnt_reserve_section` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Reserva 64B-alinhada de seção POPCNT (`SC2DSCAR v2` + `SCARNDv1`) |
+| `scar_popcnt_write_section` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Escritor alignment-safe de seção POPCNT (`SC2DSCAR v2` + `SCARNDv1`) |
+| `scar_popcnt_validate_section` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Validador Law-1 de cabeçalho/bounds + registro de `ScarSpan64` de seção POPCNT (`SC2DSCAR v2` + `SCARNDv1`) |
+| `scar_popcnt_validate_dir_strict` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Validador estrito de diretório POPCNT (trailing bits + prefixos monotônicos + total `active_cnt`) |
 | `SCAR_ZARR_DT_BOOL` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Código canônico `0u` de `BOOL` em `SZR6 v2` (`ScarZarrDtype` delega) |
 | `SCAR_ZARR_DT_I8` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Código canônico `1u` de `I8` em `SZR6 v2` |
 | `SCAR_ZARR_DT_I16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Código canônico `2u` de `I16` em `SZR6 v2` |
@@ -113,8 +122,6 @@
 | `scar_v6_eval_scar_blk64` | `native/src/c99/scar_container.c` | `native/include/scar_codec_internal.h` (avaliador de bloco-64 ternário `.scar v6` 2D v1/v3, `2×` local em `scar_container.c`) |
 | `scar_v6_compact_spikes_inplace` | `native/src/c99/scar_container.c` | `native/include/scar_codec_internal.h` (compactação in-place de spikes `.scar v6` 1D/2D v3, `2×` local em `scar_container.c`) |
 | `scar_v9_reserve_model_descriptors` | `native/src/c99/scar_container.c` | `native/include/scar_codec_internal.h` (se outro construtor de `.sfield.scar v9` surgir) |
-| `scar_sci2d_reserve_popcnt_section` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (se outro container científico usar seções POPCNT) |
-| `scar_sci2d_validate_popcnt_section` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (se outro validador científico verificar seções POPCNT) |
 | `scar_sci2d_ruiz_equilibrate_axis_f64` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (loop local 1-eixo delegando a `scar_sci2d_ruiz_equilibrate_elem_f64`, `4×` local em `scar_scientific_2d.c`) |
 | `scar_sci2d_run_quantize_pass` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (despacho local unificado GPU/CPU de quantização Pass 1 & Pass 2, `2×` local em `scar_scientific_2d.c`) |
 | `scar_sci2d_eval_scar_mat_worker` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (worker paralelo `O(eff_rank * numel)` de avaliação `s_cur` no refit `gamma_ranks`, `1×` local em `scar_scientific_2d.c`) |
@@ -125,7 +132,7 @@
 | `scar_sci2d_post_spike_refine_row_worker` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (worker paralelo pós-spike monotônico `L2+L_inf` em `FP64`: guarda `zero-scar` por linha + re-quantização mascarada de blocos `1×64` em `SC2DSCAR v2`, `1×` local em `scar_scientific_2d.c`) |
 | `scar_nd_synth_slice_worker` | `native/src/c99/scar_scientific_nd_zarr.c` | `native/include/scar_codec_internal.h` (worker paralelo de síntese espectral 3D `SCARNDv1`, `2×` local em encode/decode) |
 | `SCAR_ZND_FLAG_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (máscara `0x007Fu` de validação `SZR6 v2`; `1×` em `scar_scientific_nd_zarr.c`) |
-| `scar_bv6_u8_offset_or` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (helper interno de offset `uint8_t` bounds-checked de `ScarBlockViewV6`, `7×` interno em `scar_scientific_codec.h`) |
+| `scar_bv6_u8_offset_or` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (helper interno de offset `uint8_t` bounds-checked de `ScarBlockViewV6`, `8×` interno em `scar_scientific_codec.h`) |
 | `scar_bv6_block_scale` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (oráculo exclusivo de teste em `test_scar_scientific_adversarial.c`/`test_titan_cuda.cu`, `0` chamadores de produção) |
 | `scar_bv6_row_exp2` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (oráculo exclusivo de teste em `test_scar_scientific_adversarial.c`/`test_titan_cuda.cu`, `0` chamadores de produção) |
 

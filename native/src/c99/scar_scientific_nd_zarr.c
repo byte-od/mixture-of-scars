@@ -127,20 +127,29 @@ size_t scar_nd_max_encoded_bytes(const uint64_t* shape, uint32_t ndim, const Sca
     if (k_spec > d0) k_spec = d0;
     if ((uint64_t)k_spec * (uint64_t)d1 > (uint64_t)UINT32_MAX) return 0u;
 
+    uint32_t num_vox_blks = (total + 63u) >> 6;
+    uint32_t vox_dir_w    = (num_vox_blks + 63u) >> 6;
+    uint64_t zf_bytes_al  = SCAR_ALIGN64_U64((((uint64_t)m_sp + 63ULL) >> 6) * sizeof(uint64_t));
+    uint64_t np_bytes_al  = SCAR_ALIGN64_U64(scar_popcnt_section_bytes_u64(vox_dir_w, num_vox_blks));
+
     uint64_t b = 64ULL;
-    b += SCAR_ALIGN64_U64((uint64_t)ndim * sizeof(uint64_t));
-    b += SCAR_ALIGN64_U64((uint64_t)d0 * (uint64_t)k_spec * sizeof(float));
-    b += SCAR_ALIGN64_U64((((uint64_t)m_sp + 63ULL) >> 6) * sizeof(uint64_t));
+    if (scar_checked_add_u64(&b, SCAR_ALIGN64_U64((uint64_t)ndim * sizeof(uint64_t))) != 0 ||
+        scar_checked_add_u64(&b, SCAR_ALIGN64_U64((uint64_t)d0 * (uint64_t)k_spec * sizeof(float))) != 0 ||
+        scar_checked_add_u64(&b, zf_bytes_al) != 0 ||
+        scar_checked_add_u64(&b, zf_bytes_al) != 0 || /* worst-case NAN_FIBER */
+        scar_checked_add_u64(&b, np_bytes_al) != 0) { /* worst-case POPCNT_NANMASK */
+        return 0u;
+    }
     uint32_t max_sp = (cfg != NULL && cfg->spatial_cfg.exact_lossless == 0 &&
                        cfg->spatial_cfg.abs_tolerance <= 0.0 && cfg->spatial_cfg.max_rel_err <= 0.0f)
                           ? cfg->max_3d_spikes
                           : total;
     if (max_sp > total) max_sp = total;
-    b += SCAR_ALIGN64_U64((uint64_t)max_sp * sizeof(ScarND3DSpike));
+    if (scar_checked_add_u64(&b, SCAR_ALIGN64_U64((uint64_t)max_sp * sizeof(ScarND3DSpike))) != 0) return 0u;
     const ScarSci2DConfig* scfg = (cfg != NULL) ? &cfg->spatial_cfg : NULL;
     size_t sp2d_max = scar_sci2d_max_encoded_bytes(k_spec * d1, d2, scfg);
     if (sp2d_max == 0u) return 0u;
-    b += SCAR_ALIGN64_U64((uint64_t)sp2d_max);
+    if (scar_checked_add_u64(&b, SCAR_ALIGN64_U64((uint64_t)sp2d_max)) != 0) return 0u;
     uint64_t raw_cap = 64ULL + SCAR_ALIGN64_U64((uint64_t)ndim * sizeof(uint64_t)) + SCAR_ALIGN64_U64((uint64_t)total * 4ULL) + 64ULL;
     if (b < raw_cap) b = raw_cap;
 #if SIZE_MAX < UINT64_MAX
@@ -258,11 +267,19 @@ static void scar_nd_proj_tile_worker(size_t chunk_idx, size_t total, void* user_
 }
 
 typedef struct {
-    const float*    u_spec_f32;  /* Non-NULL for encode synth; NULL for decode synth (uses uspec_bytes) */
-    const uint8_t*  uspec_bytes; /* Non-NULL for decode synth (alignment-safe) */
+    const float*    u_spec_f32;    /* Non-NULL for encode synth; NULL for decode synth (uses uspec_bytes) */
+    const uint8_t*  uspec_bytes;   /* Non-NULL for decode synth (alignment-safe) */
     const float*    emap;
-    const uint64_t* zfiber_u64;  /* Non-NULL for encode synth when zero_fiber_cnt > 0 */
-    const uint8_t*  zfiber_bytes;/* Non-NULL for decode synth when ZERO_FIBER flag set */
+    const uint64_t* zfiber_u64;    /* Non-NULL for encode synth when zero_fiber_cnt > 0 */
+    const uint8_t*  zfiber_bytes;  /* Non-NULL for decode synth when ZERO_FIBER flag set */
+    const uint64_t* nfiber_u64;    /* Non-NULL for encode synth when nan_fiber_cnt > 0 */
+    const uint8_t*  nfiber_bytes;  /* Non-NULL for decode synth when NAN_FIBER flag set */
+    const uint64_t* vox_nan_u64;   /* Non-NULL for encode synth when nan_vox_blocks > 0 */
+    const uint8_t*  nan_dir_u64;   /* Non-NULL for decode synth when POPCNT_NANMASK set */
+    const uint8_t*  nan_prefix_u32;
+    const uint8_t*  nan_words_u64;
+    uint32_t        nan_dir_words;
+    uint32_t        nan_active_cnt;
     float*          dst_3d;
     uint32_t        k_spec;
     size_t          m_spatial;
@@ -274,31 +291,68 @@ static void scar_nd_synth_slice_worker(size_t t_sz, size_t total, void* user_ctx
     uint32_t t = (uint32_t)t_sz;
     uint32_t k_spec = ctx->k_spec;
     size_t ms = ctx->m_spatial;
-    float* out_sl = ctx->dst_3d + (size_t)t * ms;
+    size_t t_off = (size_t)t * ms;
+    float* out_sl = ctx->dst_3d + t_off;
+    const int has_zf = (ctx->zfiber_u64 != NULL || ctx->zfiber_bytes != NULL);
+    const int has_nf = (ctx->nfiber_u64 != NULL || ctx->nfiber_bytes != NULL);
+    const int has_vn = (ctx->vox_nan_u64 != NULL ||
+                        (ctx->nan_dir_u64 != NULL && ctx->nan_active_cnt > 0u));
+
     for (size_t m0 = 0u; m0 < ms; m0 += 64u) {
         size_t tile = (ms - m0 < 64u) ? (ms - m0) : 64u;
+        uint64_t zw = has_zf
+            ? ((ctx->zfiber_u64 != NULL) ? ctx->zfiber_u64[m0 >> 6]
+                                         : scar_ld_u64(ctx->zfiber_bytes + (m0 >> 6) * 8u))
+            : 0ULL;
+        uint64_t nw = has_nf
+            ? ((ctx->nfiber_u64 != NULL) ? ctx->nfiber_u64[m0 >> 6]
+                                         : scar_ld_u64(ctx->nfiber_bytes + (m0 >> 6) * 8u))
+            : 0ULL;
+        uint64_t tile_mask = (tile == 64u) ? ~0ULL : ((1ULL << tile) - 1ULL);
+        int all_skipped = (((zw | nw) & tile_mask) == tile_mask);
+
         double acc[64];
-        memset(acc, 0, tile * sizeof(double));
-        for (uint32_t k = 0u; k < k_spec; ++k) {
-            double utk = (ctx->u_spec_f32 != NULL)
-                ? (double)ctx->u_spec_f32[(size_t)t * (size_t)k_spec + k]
-                : (double)scar_ld_f32(ctx->uspec_bytes + ((size_t)t * (size_t)k_spec + k) * 4u);
-            if (utk == 0.0) continue;
-            const float* ek = ctx->emap + (size_t)k * ms + m0;
-            for (size_t j = 0u; j < tile; ++j) {
-                acc[j] += utk * (double)ek[j];
+        if (!all_skipped) {
+            memset(acc, 0, tile * sizeof(double));
+            for (uint32_t k = 0u; k < k_spec; ++k) {
+                double utk = (ctx->u_spec_f32 != NULL)
+                    ? (double)ctx->u_spec_f32[(size_t)t * (size_t)k_spec + k]
+                    : (double)scar_ld_f32(ctx->uspec_bytes + ((size_t)t * (size_t)k_spec + k) * 4u);
+                if (utk == 0.0) continue;
+                const float* ek = ctx->emap + (size_t)k * ms + m0;
+                for (size_t j = 0u; j < tile; ++j) {
+                    acc[j] += utk * (double)ek[j];
+                }
             }
         }
-        if (ctx->zfiber_u64 != NULL || ctx->zfiber_bytes != NULL) {
-            uint64_t zw = (ctx->zfiber_u64 != NULL)
-                ? ctx->zfiber_u64[m0 >> 6]
-                : scar_ld_u64(ctx->zfiber_bytes + (m0 >> 6) * 8u);
-            for (size_t j = 0u; j < tile; ++j) {
-                out_sl[m0 + j] = (((zw >> j) & 1ULL) != 0ULL) ? 0.0f : scar_clamp_f64_to_f32(acc[j]);
-            }
-        } else {
-            for (size_t j = 0u; j < tile; ++j) {
-                out_sl[m0 + j] = scar_clamp_f64_to_f32(acc[j]);
+
+        uint32_t cached_vblk = UINT32_MAX;
+        uint64_t cached_vw   = 0ULL;
+        for (size_t j = 0u; j < tile; ++j) {
+            if (((nw >> j) & 1ULL) != 0ULL) {
+                scar_st_u32(&out_sl[m0 + j], SCAR_IEEE_F32_QNAN_BITS);
+            } else if (((zw >> j) & 1ULL) != 0ULL) {
+                out_sl[m0 + j] = 0.0f;
+            } else {
+                int is_vnan = 0;
+                if (has_vn) {
+                    size_t flat_idx = t_off + m0 + j;
+                    uint32_t vblk = (uint32_t)(flat_idx >> 6);
+                    if (vblk != cached_vblk) {
+                        cached_vblk = vblk;
+                        cached_vw = (ctx->vox_nan_u64 != NULL)
+                            ? ctx->vox_nan_u64[vblk]
+                            : scar_popcnt_prefix_lookup(
+                                  ctx->nan_dir_u64, ctx->nan_prefix_u32, ctx->nan_words_u64,
+                                  ctx->nan_dir_words, ctx->nan_active_cnt, vblk);
+                    }
+                    is_vnan = (((cached_vw >> (flat_idx & 63u)) & 1ULL) != 0ULL);
+                }
+                if (is_vnan) {
+                    scar_st_u32(&out_sl[m0 + j], SCAR_IEEE_F32_QNAN_BITS);
+                } else {
+                    out_sl[m0 + j] = scar_clamp_f64_to_f32(acc[j]);
+                }
             }
         }
     }
@@ -350,6 +404,8 @@ size_t scar_nd_encode_with_backend(
                              : ((cfg.max_3d_spikes < total_u32) ? cfg.max_3d_spikes : total_u32);
 
     size_t zf_words = (((size_t)m_spatial + 63u) >> 6);
+    uint32_t num_vox_blks = (total_u32 + 63u) >> 6;
+    uint32_t vox_dir_w    = (num_vox_blks + 63u) >> 6;
     size_t emap_rows = (size_t)k_spec * (size_t)d1;
     size_t emap_numel = emap_rows * (size_t)d2_flat;
     ScarSci2DConfig sp_cfg = cfg.spatial_cfg;
@@ -372,12 +428,12 @@ size_t scar_nd_encode_with_backend(
         scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)d1 * (uint64_t)sizeof(double))) != 0 ||
         scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)d1)) != 0 ||
         scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)d0 * (uint64_t)d0 * (uint64_t)sizeof(double)) * 2ULL) != 0 ||
-        scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)d0 * (uint64_t)sizeof(double))) != 0 ||
-        scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)d0 * (uint64_t)sizeof(double))) != 0 ||
+        scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)d0 * (uint64_t)sizeof(double)) * 3ULL) != 0 ||
         scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)m_spatial * (uint64_t)sizeof(float))) != 0 ||
         scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)d0 * (uint64_t)k_spec * (uint64_t)sizeof(float))) != 0 ||
         scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)emap_numel * (uint64_t)sizeof(float)) * 2ULL) != 0 ||
-        scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)zf_words * (uint64_t)sizeof(uint64_t))) != 0 ||
+        scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)zf_words * (uint64_t)sizeof(uint64_t)) * 3ULL) != 0 ||
+        scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)num_vox_blks * (uint64_t)sizeof(uint64_t))) != 0 ||
         scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)sc2d_cap)) != 0 ||
         scar_checked_add_u64(&need_arena64, SCAR_ALIGN64_U64((uint64_t)max_3d_sp * (uint64_t)sizeof(ScarNdSpikeCand))) != 0 ||
         scar_checked_add_u64(&need_arena64, (uint64_t)sci2d_scratch) != 0) {
@@ -401,46 +457,97 @@ size_t scar_nd_encode_with_backend(
     }
 
     size_t encoded_len = 0u;
-    float* work_3d    = (float*)scar_arena_alloc64(arena, total_numel * sizeof(float));
-    uint64_t* zfiber  = (uint64_t*)scar_arena_alloc64(arena, zf_words * sizeof(uint64_t));
-    double* gram      = (double*)scar_arena_alloc64(arena, (size_t)d0 * (size_t)d0 * sizeof(double));
-    double* u_svd     = (double*)scar_arena_alloc64(arena, (size_t)d0 * (size_t)d0 * sizeof(double));
-    double* s_svd     = (double*)scar_arena_alloc64(arena, (size_t)d0 * sizeof(double));
-    double* slice_amax = (double*)scar_arena_alloc64(arena, (size_t)d0 * sizeof(double));
-    float*  fiber_amax = (float*)scar_arena_alloc64(arena, (size_t)m_spatial * sizeof(float));
-    float* u_spec     = (float*)scar_arena_alloc64(arena, (size_t)d0 * (size_t)k_spec * sizeof(float));
-    float* emap       = (float*)scar_arena_alloc64(arena, emap_numel * sizeof(float));
-    float* emap_rec   = (float*)scar_arena_alloc64(arena, emap_numel * sizeof(float));
-    uint8_t* sc2d_blob = (uint8_t*)scar_arena_alloc64(arena, sc2d_cap);
-    if (!work_3d || !zfiber || !gram || !u_svd || !s_svd || !slice_amax || !fiber_amax ||
-        !u_spec || !emap || !emap_rec || !sc2d_blob) {
+    float* work_3d      = (float*)scar_arena_alloc64(arena, total_numel * sizeof(float));
+    uint64_t* zfiber    = (uint64_t*)scar_arena_alloc64(arena, zf_words * sizeof(uint64_t));
+    uint64_t* nfiber    = (uint64_t*)scar_arena_alloc64(arena, zf_words * sizeof(uint64_t));
+    uint64_t* skip_fib  = (uint64_t*)scar_arena_alloc64(arena, zf_words * sizeof(uint64_t));
+    uint64_t* vox_nan   = (uint64_t*)scar_arena_alloc64(arena, (size_t)num_vox_blks * sizeof(uint64_t));
+    double* gram        = (double*)scar_arena_alloc64(arena, (size_t)d0 * (size_t)d0 * sizeof(double));
+    double* u_svd       = (double*)scar_arena_alloc64(arena, (size_t)d0 * (size_t)d0 * sizeof(double));
+    double* s_svd       = (double*)scar_arena_alloc64(arena, (size_t)d0 * sizeof(double));
+    double* slice_amax  = (double*)scar_arena_alloc64(arena, (size_t)d0 * sizeof(double));
+    double* t_med_buf   = (double*)scar_arena_alloc64(arena, (size_t)d0 * sizeof(double));
+    float*  fiber_amax  = (float*)scar_arena_alloc64(arena, (size_t)m_spatial * sizeof(float));
+    float* u_spec       = (float*)scar_arena_alloc64(arena, (size_t)d0 * (size_t)k_spec * sizeof(float));
+    float* emap         = (float*)scar_arena_alloc64(arena, emap_numel * sizeof(float));
+    float* emap_rec     = (float*)scar_arena_alloc64(arena, emap_numel * sizeof(float));
+    uint8_t* sc2d_blob  = (uint8_t*)scar_arena_alloc64(arena, sc2d_cap);
+    if (!work_3d || !zfiber || !nfiber || !skip_fib || !vox_nan || !gram || !u_svd || !s_svd ||
+        !slice_amax || !t_med_buf || !fiber_amax || !u_spec || !emap || !emap_rec || !sc2d_blob) {
         goto cleanup;
     }
 
     memset(zfiber, 0, zf_words * sizeof(uint64_t));
+    memset(nfiber, 0, zf_words * sizeof(uint64_t));
+    memset(skip_fib, 0, zf_words * sizeof(uint64_t));
+    memset(vox_nan, 0, (size_t)num_vox_blks * sizeof(uint64_t));
     memset(slice_amax, 0, (size_t)d0 * sizeof(double));
     size_t zero_fiber_cnt = 0u;
+    size_t nan_fiber_cnt  = 0u;
+    uint32_t nan_vox_blocks = 0u;
     float max_abs_3d = 0.0f;
+
+    /* Law-7 sNaN-safe classification: disjoint ZERO_FIBER, NAN_FIBER & partial-t POPCNT_NANMASK */
     for (uint32_t m = 0u; m < m_spatial; ++m) {
-        int any_nz = 0;
+        uint32_t nan_cnt = 0u;
+        uint32_t inf_cnt = 0u;
+        uint32_t fin_nz_cnt = 0u;
+        uint32_t fin_cnt = 0u;
         float fam = 0.0f;
         for (uint32_t t = 0u; t < d0; ++t) {
-            float v = scar_sanitize_f32(src[(size_t)t * (size_t)m_spatial + m]);
-            work_3d[(size_t)t * (size_t)m_spatial + m] = v;
-            float av = fabsf(v);
-            if (av > max_abs_3d) max_abs_3d = av;
-            if (av > fam) fam = av;
-            if ((double)av > slice_amax[t]) slice_amax[t] = (double)av;
-            if (v != 0.0f) any_nz = 1;
+            size_t flat = (size_t)t * (size_t)m_spatial + m;
+            uint32_t b = scar_ld_u32(&src[flat]);
+            uint32_t abs_b = b & 0x7FFFFFFFu;
+            if (abs_b > 0x7F800000u) {
+                ++nan_cnt;
+                work_3d[flat] = 0.0f;
+            } else if (abs_b == 0x7F800000u) {
+                ++inf_cnt;
+                work_3d[flat] = 0.0f;
+            } else {
+                float v = scar_bits_to_f32(b);
+                work_3d[flat] = v;
+                t_med_buf[fin_cnt++] = (double)v;
+                float av = fabsf(v);
+                if (av > max_abs_3d) max_abs_3d = av;
+                if (av > fam) fam = av;
+                if ((double)av > slice_amax[t]) slice_amax[t] = (double)av;
+                if (v != 0.0f) ++fin_nz_cnt;
+            }
         }
         fiber_amax[m] = fam;
-        if (!any_nz) {
-            zfiber[m >> 6] |= (1ULL << (m & 63u));
+        if (nan_cnt == d0) {
+            nfiber[m >> 6]   |= (1ULL << (m & 63u));
+            skip_fib[m >> 6] |= (1ULL << (m & 63u));
+            ++nan_fiber_cnt;
+        } else if (nan_cnt == 0u && inf_cnt == 0u && fin_nz_cnt == 0u) {
+            zfiber[m >> 6]   |= (1ULL << (m & 63u));
+            skip_fib[m >> 6] |= (1ULL << (m & 63u));
             ++zero_fiber_cnt;
+        } else if (nan_cnt > 0u) {
+            /* Partial-t NaNs: record in 64-voxel POPCNT bitplane & infill smoothly with temporal median */
+            float t_fill = 0.0f;
+            if (fin_cnt > 0u) {
+                qsort(t_med_buf, (size_t)fin_cnt, sizeof(double), scar_cmp_f64_asc);
+                double med_d = (fin_cnt & 1u)
+                    ? t_med_buf[fin_cnt >> 1]
+                    : (t_med_buf[(fin_cnt >> 1) - 1u] + 0.5 * (t_med_buf[fin_cnt >> 1] - t_med_buf[(fin_cnt >> 1) - 1u]));
+                t_fill = scar_clamp_f64_to_f32(med_d);
+            }
+            for (uint32_t t = 0u; t < d0; ++t) {
+                size_t flat = (size_t)t * (size_t)m_spatial + m;
+                if ((scar_ld_u32(&src[flat]) & 0x7FFFFFFFu) > 0x7F800000u) {
+                    work_3d[flat] = t_fill;
+                    uint32_t vblk = (uint32_t)(flat >> 6);
+                    if (vox_nan[vblk] == 0ULL) ++nan_vox_blocks;
+                    vox_nan[vblk] |= (1ULL << (flat & 63u));
+                }
+            }
         }
     }
 
-    if (zero_fiber_cnt > 0u && zero_fiber_cnt < (size_t)m_spatial) {
+    size_t skip_fiber_cnt = zero_fiber_cnt + nan_fiber_cnt;
+    if (skip_fiber_cnt > 0u && skip_fiber_cnt < (size_t)m_spatial) {
         size_t inf_mark = scar_arena_mark(arena);
         double* row_med_buf   = (double*)scar_arena_alloc64(arena, (size_t)d2_flat * sizeof(double));
         double* slice_lat_med = (double*)scar_arena_alloc64(arena, (size_t)d1 * sizeof(double));
@@ -454,12 +561,12 @@ size_t scar_nd_encode_with_backend(
                 size_t cnt = 0u;
                 for (uint32_t x = 0u; x < d2_flat; ++x) {
                     uint32_t m = y * d2_flat + x;
-                    if (((zfiber[m >> 6] >> (m & 63u)) & 1ULL) == 0ULL) row_med_buf[cnt++] = (double)sl[m];
+                    if (((skip_fib[m >> 6] >> (m & 63u)) & 1ULL) == 0ULL) row_med_buf[cnt++] = (double)sl[m];
                 }
                 if (cnt > 0u) {
                     qsort(row_med_buf, cnt, sizeof(double), scar_cmp_f64_asc);
                     slice_lat_med[y] = (cnt & 1u) ? row_med_buf[cnt >> 1]
-                                                  : 0.5 * (row_med_buf[(cnt >> 1) - 1u] + row_med_buf[cnt >> 1]);
+                                                  : (row_med_buf[(cnt >> 1) - 1u] + 0.5 * (row_med_buf[cnt >> 1] - row_med_buf[(cnt >> 1) - 1u]));
                     lat_has_nz[y] = 1u;
                 }
             }
@@ -477,7 +584,7 @@ size_t scar_nd_encode_with_backend(
                 }
                 for (uint32_t x = 0u; x < d2_flat; ++x) {
                     uint32_t m = y * d2_flat + x;
-                    if (((zfiber[m >> 6] >> (m & 63u)) & 1ULL) != 0ULL) sl[m] = (float)slice_lat_med[y];
+                    if (((skip_fib[m >> 6] >> (m & 63u)) & 1ULL) != 0ULL) sl[m] = scar_clamp_f64_to_f32(slice_lat_med[y]);
                 }
             }
         }
@@ -495,19 +602,19 @@ size_t scar_nd_encode_with_backend(
         if (gpu_ops_opt != NULL && gpu_ops_opt->gram_3d != NULL) {
             if (gpu_ops_opt->gram_3d(
                     gpu_ops_opt->user_ctx, work_3d,
-                    (zero_fiber_cnt > 0u) ? zfiber : NULL,
+                    (skip_fiber_cnt > 0u) ? skip_fib : NULL,
                     d0, m_spatial, (uint32_t)step_m, gs1, gs2, gram) != 0) {
                 goto cleanup;
             }
         } else {
             ScarNdGramCtx gctx;
             gctx.work_3d        = work_3d;
-            gctx.zfiber         = zfiber;
+            gctx.zfiber         = skip_fib;
             gctx.gram           = gram;
             gctx.d0             = d0;
             gctx.m_spatial      = m_spatial;
             gctx.step_m         = step_m;
-            gctx.zero_fiber_cnt = zero_fiber_cnt;
+            gctx.zero_fiber_cnt = skip_fiber_cnt;
             gctx.gs1            = gs1;
             gctx.gs2            = gs2;
             scar_parallel_chunks_run((size_t)d0, (d0 >= 8u && m_spatial >= 256u) ? 8u : SIZE_MAX, scar_nd_gram_upper_row_worker, &gctx);
@@ -568,11 +675,12 @@ size_t scar_nd_encode_with_backend(
         if (!sp_cands) goto cleanup;
         /* Parallel 3D spectral synthesis into dead work_3d slab (0 extra arena bytes, 0-ULP bit-exact!) */
         ScarNdSynthSliceCtx sctx;
+        memset(&sctx, 0, sizeof(sctx));
         sctx.u_spec_f32   = u_spec;
-        sctx.uspec_bytes  = NULL;
         sctx.emap         = emap_rec;
         sctx.zfiber_u64   = (zero_fiber_cnt > 0u) ? zfiber : NULL;
-        sctx.zfiber_bytes = NULL;
+        sctx.nfiber_u64   = (nan_fiber_cnt > 0u) ? nfiber : NULL;
+        sctx.vox_nan_u64  = (nan_vox_blocks > 0u) ? vox_nan : NULL;
         sctx.dst_3d       = work_3d;
         sctx.k_spec       = k_spec;
         sctx.m_spatial    = (size_t)m_spatial;
@@ -581,25 +689,33 @@ size_t scar_nd_encode_with_backend(
             const float* orig_sl = src + (size_t)t * (size_t)m_spatial;
             const float* rec_sl  = work_3d + (size_t)t * (size_t)m_spatial;
             for (uint32_t m = 0u; m < m_spatial; ++m) {
-                float rec_v = rec_sl[m];
                 uint32_t orig_bits = scar_ld_u32(&orig_sl[m]);
+                uint32_t rec_bits  = scar_ld_u32(&rec_sl[m]);
                 int orig_is_finite = ((orig_bits & 0x7F800000u) != 0x7F800000u);
-                float ov = orig_is_finite ? orig_sl[m] : 0.0f;
-                uint32_t rec_bits = scar_f32_to_bits(rec_v);
-                double d_err = (orig_is_finite && scar_isfinite_f32(rec_v))
+                int rec_is_finite  = ((rec_bits & 0x7F800000u) != 0x7F800000u);
+                float ov    = orig_is_finite ? scar_bits_to_f32(orig_bits) : 0.0f;
+                float rec_v = rec_is_finite  ? scar_bits_to_f32(rec_bits)  : 0.0f;
+                double d_err = (orig_is_finite && rec_is_finite)
                                    ? fabs((double)ov - (double)rec_v)
                                    : (double)INFINITY;
                 int emit = 0;
                 if (use_exact) {
                     if (orig_bits != rec_bits) emit = 1;
+                } else if (!orig_is_finite) {
+                    /* Canonical +qNaN (SCAR_IEEE_F32_QNAN_BITS) already matches rec_bits via NAN_FIBER/POPCNT_NANMASK (0 spikes!);
+                     * non-canonical NaN payloads (-qNaN/sNaN/custom) and +/-Inf emit exact 3D spikes. */
+                    if (orig_bits != rec_bits) {
+                        emit = (use_abs_tol || use_rel_tol) ? 1 : 2;
+                        d_err = (double)INFINITY;
+                    }
                 } else if (use_abs_tol) {
-                    if (!orig_is_finite || !scar_isfinite_f32(rec_v) ||
+                    if (!rec_is_finite ||
                         (orig_bits == SCAR_IEEE_F32_NEG_ZERO_BITS && rec_bits != SCAR_IEEE_F32_NEG_ZERO_BITS) ||
                         d_err > cfg.spatial_cfg.abs_tolerance) {
                         emit = 1;
                     }
                 } else if (use_rel_tol) {
-                    if (!orig_is_finite || !scar_isfinite_f32(rec_v) ||
+                    if (!rec_is_finite ||
                         (orig_bits == SCAR_IEEE_F32_NEG_ZERO_BITS && rec_bits != SCAR_IEEE_F32_NEG_ZERO_BITS)) {
                         emit = 1;
                     } else {
@@ -611,7 +727,7 @@ size_t scar_nd_encode_with_backend(
                         );
                         if (d_err > (double)cfg.spatial_cfg.max_rel_err * elem_ref) emit = 1;
                     }
-                } else if (!orig_is_finite || d_err > 0.0 ||
+                } else if (!rec_is_finite || d_err > 0.0 ||
                            (orig_bits == SCAR_IEEE_F32_NEG_ZERO_BITS && rec_bits != SCAR_IEEE_F32_NEG_ZERO_BITS)) {
                     emit = 2;
                 }
@@ -660,6 +776,15 @@ size_t scar_nd_encode_with_backend(
     size_t uspec_off = off; off += SCAR_ALIGN64((size_t)d0 * (size_t)k_spec * sizeof(float));
     size_t zf_off = 0u;
     if (zero_fiber_cnt > 0u) { zf_off = off; off += SCAR_ALIGN64(zf_words * sizeof(uint64_t)); }
+    size_t nf_off = 0u, np_off = 0u, nanmask_off = 0u;
+    if (nan_fiber_cnt > 0u) {
+        nf_off = off;
+        off += SCAR_ALIGN64(zf_words * sizeof(uint64_t));
+    }
+    if (nan_vox_blocks > 0u) {
+        np_off = scar_popcnt_reserve_section(&off, vox_dir_w, nan_vox_blocks);
+    }
+    nanmask_off = (nan_fiber_cnt > 0u) ? nf_off : np_off;
     size_t sp3_off = 0u;
     if (num_3d_sp > 0u) { sp3_off = off; off += SCAR_ALIGN64((size_t)num_3d_sp * sizeof(ScarND3DSpike)); }
     size_t sc2d_off = off; off += SCAR_ALIGN64(sc2d_len);
@@ -675,6 +800,10 @@ size_t scar_nd_encode_with_backend(
     memcpy(dst + shape_off, shape, (size_t)ndim * sizeof(uint64_t));
     memcpy(dst + uspec_off, u_spec, (size_t)d0 * (size_t)k_spec * sizeof(float));
     if (zero_fiber_cnt > 0u) memcpy(dst + zf_off, zfiber, zf_words * sizeof(uint64_t));
+    if (nan_fiber_cnt > 0u)  memcpy(dst + nf_off, nfiber, zf_words * sizeof(uint64_t));
+    if (nan_vox_blocks > 0u) {
+        scar_popcnt_write_section(dst + np_off, vox_nan, num_vox_blks, vox_dir_w, nan_vox_blocks);
+    }
     if (num_3d_sp > 0u) {
         for (uint32_t i = 0u; i < num_3d_sp; ++i) {
             ScarND3DSpike s;
@@ -692,6 +821,8 @@ size_t scar_nd_encode_with_backend(
     hdr.ndim = ndim;
     hdr.k_spec = k_spec;
     hdr.flags = ((zero_fiber_cnt > 0u) ? SCAR_ND_FLAG_ZERO_FIBER : 0u)
+                | ((nan_fiber_cnt > 0u) ? SCAR_ND_FLAG_NAN_FIBER : 0u)
+                | ((nan_vox_blocks > 0u) ? SCAR_ND_FLAG_POPCNT_NANMASK : 0u)
                 | ((num_3d_sp > 0u) ? SCAR_ND_FLAG_HAS_SPIKES3D : 0u);
     hdr.num_3d_spikes = num_3d_sp;
     hdr.shape_offset = (uint32_t)shape_off;
@@ -700,6 +831,7 @@ size_t scar_nd_encode_with_backend(
     hdr.spikes3d_offset = (uint32_t)sp3_off;
     hdr.sc2d_offset = (uint32_t)sc2d_off;
     hdr.sc2d_len = (uint32_t)sc2d_len;
+    hdr.nanmask_offset = (uint32_t)nanmask_off;
     scar_seal_header64_crc32(dst, off, &hdr, &hdr.payload_crc32, &hdr.hdr_crc32);
     encoded_len = off;
 
@@ -732,7 +864,7 @@ int scar_nd_bind_view(
 
     ScarContainerHeaderNDv1 hdr;
     memcpy(&hdr, base, sizeof(hdr));
-    if (memcmp(hdr.magic, "SCARNDv1", 8u) != 0 || hdr.version != 1u || hdr.reserved0 != 0u) return -1;
+    if (memcmp(hdr.magic, "SCARNDv1", 8u) != 0 || hdr.version != 1u) return -1;
     if (hdr.ndim < 3u || hdr.ndim > SCAR_ND_MAX_DIMS || (hdr.flags & ~SCAR_ND_FLAG_KNOWN_MASK) != 0u) return -1;
     if (scar_crc32_compute(base, 60u, 0u) != hdr.hdr_crc32) return -1;
     if (verify_crc && scar_crc32_compute(base + 64u, byte_len - 64u, 0u) != hdr.payload_crc32) return -1;
@@ -751,14 +883,15 @@ int scar_nd_bind_view(
     out_view->d1 = d1;
     out_view->d2_flat = d2_flat;
 
-    ScarSpan64 spans[8];
+    ScarSpan64 spans[12];
     size_t n_spans = 0u;
     spans[n_spans++] = (ScarSpan64){0ULL, 64ULL};
     spans[n_spans++] = (ScarSpan64){(uint64_t)hdr.shape_offset, (uint64_t)hdr.shape_offset + shape_bytes};
 
     if ((hdr.flags & SCAR_ND_FLAG_RAW_BYPASS) != 0u) {
         if (hdr.flags != SCAR_ND_FLAG_RAW_BYPASS || hdr.num_3d_spikes != 0u || hdr.k_spec != 0u ||
-            hdr.u_spec_offset != 0u || hdr.zfiber_offset != 0u || hdr.spikes3d_offset != 0u) {
+            hdr.u_spec_offset != 0u || hdr.zfiber_offset != 0u || hdr.spikes3d_offset != 0u ||
+            hdr.nanmask_offset != 0u) {
             return -1;
         }
         uint64_t raw_bytes = (uint64_t)total * 4ULL;
@@ -782,11 +915,38 @@ int scar_nd_bind_view(
     if ((hdr.u_spec_offset & 63u) != 0u || !scar_range_in_bounds_u64((uint64_t)hdr.u_spec_offset, uspec_bytes, (uint64_t)byte_len)) return -1;
     spans[n_spans++] = (ScarSpan64){(uint64_t)hdr.u_spec_offset, (uint64_t)hdr.u_spec_offset + uspec_bytes};
 
+    uint64_t zf_words64 = ((uint64_t)m_sp + 63ULL) >> 6;
+    uint64_t zf_bytes   = zf_words64 * 8ULL;
     if ((hdr.flags & SCAR_ND_FLAG_ZERO_FIBER) != 0u) {
-        uint64_t zf_bytes = (((uint64_t)m_sp + 63ULL) >> 6) * 8ULL;
         if ((hdr.zfiber_offset & 63u) != 0u || !scar_range_in_bounds_u64((uint64_t)hdr.zfiber_offset, zf_bytes, (uint64_t)byte_len)) return -1;
         spans[n_spans++] = (ScarSpan64){(uint64_t)hdr.zfiber_offset, (uint64_t)hdr.zfiber_offset + zf_bytes};
     } else if (hdr.zfiber_offset != 0u) {
+        return -1;
+    }
+
+    int has_nan_fiber  = ((hdr.flags & SCAR_ND_FLAG_NAN_FIBER) != 0u) ? 1 : 0;
+    int has_popcnt_nan = ((hdr.flags & SCAR_ND_FLAG_POPCNT_NANMASK) != 0u) ? 1 : 0;
+    uint32_t np_off = 0u, np_active = 0u;
+    uint32_t num_vox_blks = (total + 63u) >> 6;
+    uint32_t vox_dir_w    = (num_vox_blks + 63u) >> 6;
+    if (has_nan_fiber || has_popcnt_nan) {
+        if ((hdr.nanmask_offset & 63u) != 0u || hdr.nanmask_offset < 64u) return -1;
+        if (has_nan_fiber) {
+            if (!scar_range_in_bounds_u64((uint64_t)hdr.nanmask_offset, zf_bytes, (uint64_t)byte_len)) return -1;
+            spans[n_spans++] = (ScarSpan64){(uint64_t)hdr.nanmask_offset, (uint64_t)hdr.nanmask_offset + zf_bytes};
+        }
+        if (has_popcnt_nan) {
+            uint64_t np_off64 = has_nan_fiber
+                ? ((uint64_t)hdr.nanmask_offset + SCAR_ALIGN64_U64(zf_bytes))
+                : (uint64_t)hdr.nanmask_offset;
+            if (np_off64 > (uint64_t)UINT32_MAX) return -1;
+            np_off = (uint32_t)np_off64;
+            if (scar_popcnt_validate_section(base, byte_len, np_off, vox_dir_w, num_vox_blks,
+                                             &np_active, spans, &n_spans) != 0) {
+                return -1;
+            }
+        }
+    } else if (hdr.nanmask_offset != 0u) {
         return -1;
     }
 
@@ -809,8 +969,79 @@ int scar_nd_bind_view(
     for (uint32_t i = 0u; i < d0 * hdr.k_spec; ++i) {
         if (!scar_isfinite_f32(scar_ld_f32(out_view->u_spec + (size_t)i * 4u))) return -1;
     }
+
+    uint32_t m_rem = m_sp & 63u;
+    uint64_t m_tail_mask = (m_rem != 0u) ? ((1ULL << m_rem) - 1ULL) : ~0ULL;
     if ((hdr.flags & SCAR_ND_FLAG_ZERO_FIBER) != 0u) {
         out_view->zero_fiber_u64 = base + hdr.zfiber_offset;
+        uint64_t last_zw = scar_ld_u64(out_view->zero_fiber_u64 + (size_t)(zf_words64 - 1ULL) * 8u);
+        if ((last_zw & ~m_tail_mask) != 0ULL) return -1;
+    }
+    if (has_nan_fiber) {
+        out_view->nan_fiber_u64 = base + hdr.nanmask_offset;
+        uint64_t nf_any = 0ULL;
+        for (uint64_t w = 0ULL; w < zf_words64; ++w) {
+            uint64_t nw = scar_ld_u64(out_view->nan_fiber_u64 + (size_t)w * 8u);
+            if (w + 1ULL == zf_words64 && (nw & ~m_tail_mask) != 0ULL) return -1;
+            if (out_view->zero_fiber_u64 != NULL) {
+                uint64_t zw = scar_ld_u64(out_view->zero_fiber_u64 + (size_t)w * 8u);
+                if ((zw & nw) != 0ULL) return -1;
+            }
+            nf_any |= nw;
+        }
+        if (nf_any == 0ULL) return -1;
+    }
+    if (has_popcnt_nan) {
+        const uint8_t* np_sec = base + np_off;
+        if (scar_popcnt_validate_dir_strict(np_sec, vox_dir_w, np_active, num_vox_blks) != 0) return -1;
+        out_view->nan_popcnt_offset = np_off;
+        out_view->nan_dir_u64       = np_sec + 8u;
+        out_view->nan_words_u64     = out_view->nan_dir_u64 + (size_t)vox_dir_w * 8u;
+        out_view->nan_prefix_u32    = out_view->nan_words_u64 + (size_t)np_active * 8u;
+        out_view->nan_dir_words     = vox_dir_w;
+        out_view->nan_active_cnt    = np_active;
+
+        /* Law 1 deep check: every active POPCNT word non-zero, zero trailing bits >= total,
+         * and disjoint from ZERO_FIBER | NAN_FIBER */
+        uint32_t tot_rem = total & 63u;
+        uint64_t tot_tail_mask = (tot_rem != 0u) ? ((1ULL << tot_rem) - 1ULL) : ~0ULL;
+        uint32_t slot = 0u;
+        for (uint32_t w = 0u; w < vox_dir_w; ++w) {
+            uint64_t dw = scar_ld_u64(out_view->nan_dir_u64 + (size_t)w * 8u);
+            while (dw != 0ULL) {
+                uint32_t bit = (uint32_t)__builtin_ctzll(dw);
+                dw &= (dw - 1ULL);
+                uint32_t vblk = (w << 6) + bit;
+                uint64_t nm_w = scar_ld_u64(out_view->nan_words_u64 + (size_t)slot * 8u);
+                ++slot;
+                if (nm_w == 0ULL) return -1;
+                if (vblk + 1u == num_vox_blks && (nm_w & ~tot_tail_mask) != 0ULL) return -1;
+                if (out_view->zero_fiber_u64 != NULL || out_view->nan_fiber_u64 != NULL) {
+                    uint64_t base_flat = (uint64_t)vblk << 6;
+                    uint64_t cur_m = base_flat % (uint64_t)m_sp;
+                    uint32_t prev_b = 0u;
+                    uint64_t tmp = nm_w;
+                    while (tmp != 0ULL) {
+                        uint32_t lb = (uint32_t)__builtin_ctzll(tmp);
+                        tmp &= (tmp - 1ULL);
+                        cur_m += (uint64_t)(lb - prev_b);
+                        while (cur_m >= (uint64_t)m_sp) cur_m -= (uint64_t)m_sp;
+                        prev_b = lb;
+                        uint32_t mw = (uint32_t)(cur_m >> 6);
+                        uint64_t mb = 1ULL << (cur_m & 63ULL);
+                        if (out_view->zero_fiber_u64 != NULL &&
+                            (scar_ld_u64(out_view->zero_fiber_u64 + (size_t)mw * 8u) & mb) != 0ULL) {
+                            return -1;
+                        }
+                        if (out_view->nan_fiber_u64 != NULL &&
+                            (scar_ld_u64(out_view->nan_fiber_u64 + (size_t)mw * 8u) & mb) != 0ULL) {
+                            return -1;
+                        }
+                    }
+                }
+            }
+        }
+        if (slot != np_active) return -1;
     }
     if (hdr.num_3d_spikes > 0u) {
         out_view->spikes3d = base + hdr.spikes3d_offset;
@@ -838,8 +1069,12 @@ int scar_nd_decode_voxel_strip_o1(
     uint32_t x_idx,
     float* out_strip_d0
 ) {
-    if (view == NULL || out_strip_d0 == NULL || y_idx >= view->d1 || x_idx >= view->d2_flat) return -1;
-    uint32_t m_spatial = view->d1 * view->d2_flat;
+    size_t m_sp_sz = 0u;
+    if (out_strip_d0 == NULL || scar_nd_validate_view_layout(view, &m_sp_sz, NULL) != 0 ||
+        y_idx >= view->d1 || x_idx >= view->d2_flat) {
+        return -1;
+    }
+    uint32_t m_spatial = (uint32_t)m_sp_sz;
     uint32_t m = y_idx * view->d2_flat + x_idx;
 
     if ((view->hdr.flags & SCAR_ND_FLAG_RAW_BYPASS) != 0u) {
@@ -851,15 +1086,23 @@ int scar_nd_decode_voxel_strip_o1(
     }
 
     uint32_t k_spec = view->hdr.k_spec;
-    if (k_spec == 0u || k_spec > SCAR_ND_MAX_D0) return -1;
 
+    int is_nan_fiber = 0;
+    if ((view->hdr.flags & SCAR_ND_FLAG_NAN_FIBER) != 0u && view->nan_fiber_u64 != NULL) {
+        uint64_t nw = scar_ld_u64(view->nan_fiber_u64 + (size_t)(m >> 6) * 8u);
+        if (((nw >> (m & 63u)) & 1ULL) != 0ULL) is_nan_fiber = 1;
+    }
     int is_zero_fiber = 0;
-    if ((view->hdr.flags & SCAR_ND_FLAG_ZERO_FIBER) != 0u) {
-        uint64_t zw = scar_ld_u64(view->base_ptr + view->hdr.zfiber_offset + (size_t)(m >> 6) * 8u);
+    if (!is_nan_fiber && (view->hdr.flags & SCAR_ND_FLAG_ZERO_FIBER) != 0u && view->zero_fiber_u64 != NULL) {
+        uint64_t zw = scar_ld_u64(view->zero_fiber_u64 + (size_t)(m >> 6) * 8u);
         if (((zw >> (m & 63u)) & 1ULL) != 0ULL) is_zero_fiber = 1;
     }
 
-    if (is_zero_fiber) {
+    if (is_nan_fiber) {
+        for (uint32_t t = 0u; t < view->d0; ++t) {
+            scar_st_u32(&out_strip_d0[t], SCAR_IEEE_F32_QNAN_BITS);
+        }
+    } else if (is_zero_fiber) {
         memset(out_strip_d0, 0, (size_t)view->d0 * sizeof(float));
     } else {
         uint32_t cb = x_idx >> 6;
@@ -871,7 +1114,18 @@ int scar_nd_decode_voxel_strip_o1(
             coeffs[k] = blk64[lane];
         }
         const uint8_t* uspec_p = view->base_ptr + view->hdr.u_spec_offset;
+        int has_popcnt_nan = ((view->hdr.flags & SCAR_ND_FLAG_POPCNT_NANMASK) != 0u && view->nan_active_cnt > 0u);
         for (uint32_t t = 0u; t < view->d0; ++t) {
+            if (has_popcnt_nan) {
+                uint32_t flat_idx = t * m_spatial + m;
+                uint64_t nm_w = scar_popcnt_prefix_lookup(
+                    view->nan_dir_u64, view->nan_prefix_u32, view->nan_words_u64,
+                    view->nan_dir_words, view->nan_active_cnt, flat_idx >> 6);
+                if (((nm_w >> (flat_idx & 63u)) & 1ULL) != 0ULL) {
+                    scar_st_u32(&out_strip_d0[t], SCAR_IEEE_F32_QNAN_BITS);
+                    continue;
+                }
+            }
             double acc = 0.0;
             const uint8_t* urow = uspec_p + ((size_t)t * (size_t)k_spec) * 4u;
             for (uint32_t k = 0u; k < k_spec; ++k) {
@@ -954,16 +1208,19 @@ size_t scar_nd_decode_from_buf(
     }
 
     ScarNdSynthSliceCtx sctx;
-    sctx.u_spec_f32   = NULL;
-    sctx.uspec_bytes  = view.base_ptr + view.hdr.u_spec_offset;
-    sctx.emap         = emap;
-    sctx.zfiber_u64   = NULL;
-    sctx.zfiber_bytes = ((view.hdr.flags & SCAR_ND_FLAG_ZERO_FIBER) != 0u)
-                            ? (view.base_ptr + view.hdr.zfiber_offset)
-                            : NULL;
-    sctx.dst_3d       = dst;
-    sctx.k_spec       = view.hdr.k_spec;
-    sctx.m_spatial    = m_spatial;
+    memset(&sctx, 0, sizeof(sctx));
+    sctx.uspec_bytes    = view.base_ptr + view.hdr.u_spec_offset;
+    sctx.emap           = emap;
+    sctx.zfiber_bytes   = ((view.hdr.flags & SCAR_ND_FLAG_ZERO_FIBER) != 0u) ? view.zero_fiber_u64 : NULL;
+    sctx.nfiber_bytes   = ((view.hdr.flags & SCAR_ND_FLAG_NAN_FIBER) != 0u) ? view.nan_fiber_u64 : NULL;
+    sctx.nan_dir_u64    = view.nan_dir_u64;
+    sctx.nan_prefix_u32 = view.nan_prefix_u32;
+    sctx.nan_words_u64  = view.nan_words_u64;
+    sctx.nan_dir_words  = view.nan_dir_words;
+    sctx.nan_active_cnt = view.nan_active_cnt;
+    sctx.dst_3d         = dst;
+    sctx.k_spec         = view.hdr.k_spec;
+    sctx.m_spatial      = m_spatial;
     scar_parallel_chunks_run((size_t)view.d0, (total >= 16384u && view.d0 >= 4u) ? 4u : SIZE_MAX, scar_nd_synth_slice_worker, &sctx);
     if (view.hdr.num_3d_spikes > 0u) {
         const uint8_t* sp_p = view.base_ptr + view.hdr.spikes3d_offset;

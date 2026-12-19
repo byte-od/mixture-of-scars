@@ -1,6 +1,6 @@
 # Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`58` Estado 1 + `34` Estado 2 = `92` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`58` Estado 1 + `35` Estado 2 = `93` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
@@ -78,14 +78,15 @@
 | `msl_sci2d_quant_eval_cand64` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`1×` em `msl_sci2d_quantize_blocks_impl`; promover no 2º consumidor MSL) |
 | `SCAR_MSL_RUIZ_KEY_EXP_MAX` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`2047`, `1×` em `scar_metal_sci2d_enc_ruiz_pass2_amax_kernel`) |
 | `SCAR_MSL_RUIZ_KEY_MANT_MASK` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`0x1FFFFFu`, `1×` em `scar_metal_sci2d_enc_ruiz_pass2_finalize_kernel`) |
+| `msl_sci2d_frexp_prod_f32` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (split `frexp` FTZ-imune `(v_lat * bscale) -> (m, e)`, `2×` local em `decode_one_block64` & `enc_rec_bits`) |
 | `ScarMetalWorkspaceLayout` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (se `scar_scientific_metal.mm` compartilhar layout de sequência) |
 | `scar_metal_compute_ws_layout` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (se `scar_scientific_metal.mm` compartilhar layout de sequência) |
 | `kMetalBusArenaMagic` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (constante magic `0x534341524D544C31ULL` (`"SCARMTL1"`) da arena `ScarBusStateO1` Metal, `3×` local) |
 | `kMetalGemmDirectNMax` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (limiar `64u` de tokens para despacho direto 2D `(N_max, o_tiles)` Zero-Sync em `scar_metal_infer.mm`, `1×` local) |
 | `kMetalGemmMaxTargetTgs` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (teto-alvo `256u` de threadgroups 2D em `k_e8_fwht64_ternary_gemm`, `1×` local em `scar_metal_infer.mm`) |
 | `metal_clamped_tg_256` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (clamp portátil de `SCAR_GPU_1D_BLOCK_256` ao múltiplo de `threadExecutionWidth <= maxTotalThreadsPerThreadgroup`, `5×` local em `scar_metal_infer.mm`) |
-| `kSciMetalKernelNames` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (tabela única dos 19 nomes de kernels científicos Metal, local em `scar_scientific_metal.mm`) |
-| `kSciMetalKernelCount` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (contagem derivável `sizeof(kSciMetalKernelNames)/sizeof(...)` = `19`, local em `scar_scientific_metal.mm`) |
+| `kSciMetalKernelNames` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (tabela única dos 20 nomes de kernels científicos Metal, local em `scar_scientific_metal.mm`) |
+| `kSciMetalKernelCount` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (contagem derivável `sizeof(kSciMetalKernelNames)/sizeof(...)` = `20`, local em `scar_scientific_metal.mm`) |
 | `kMetalSciGridStrideCap` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (teto `512u` de threadgroups persistentes grid-stride Metal, local em `scar_scientific_metal.mm`) |
 | `metal_sci_grid1d_cap` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (clamp 1D a `kMetalSciGridStrideCap`, `3×` local em `scar_scientific_metal.mm`) |
 | `metal_sci_quant_pso` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (seletor `pso_quant_e8`/`pso_quant` por `codec_mode`, `2×` local em `scar_scientific_metal.mm`) |

@@ -60,6 +60,7 @@ static const char* const kSciMetalKernelNames[] = {
     "scar_metal_sci2d_enc_ruiz_pass2_amax_kernel",
     "scar_metal_sci2d_enc_ruiz_pass2_finalize_kernel",
     "scar_metal_sci2d_enc_ruiz_apply_pad64_kernel",
+    "scar_metal_sci2d_enc_center_blk64_kernel",
     "scar_metal_sci2d_enc_rec_bits_kernel",
     "scar_metal_nd_gram_kernel"
 };
@@ -100,6 +101,7 @@ struct MetalSciContext {
     id<MTLComputePipelineState> pso_enc_ruiz_p2;
     id<MTLComputePipelineState> pso_enc_ruiz_p2_fin;
     id<MTLComputePipelineState> pso_enc_ruiz_apply;
+    id<MTLComputePipelineState> pso_enc_center_blk64;
     id<MTLComputePipelineState> pso_enc_rec_bits;
     id<MTLComputePipelineState> pso_nd_gram;
     id<MTLBuffer>               buf_e8_lut;
@@ -110,7 +112,7 @@ struct MetalSciContext {
 };
 
 static MetalSciContext g_metal_sci = {
-    nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, 0
+    nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, 0
 };
 
 static inline NSUInteger metal_sci_grid1d_cap(size_t n) {
@@ -167,8 +169,9 @@ static int ensure_metal_sci_context(void) {
             g_metal_sci.pso_enc_ruiz_p2              = psos[14];
             g_metal_sci.pso_enc_ruiz_p2_fin          = psos[15];
             g_metal_sci.pso_enc_ruiz_apply           = psos[16];
-            g_metal_sci.pso_enc_rec_bits             = psos[17];
-            g_metal_sci.pso_nd_gram                  = psos[18];
+            g_metal_sci.pso_enc_center_blk64         = psos[17];
+            g_metal_sci.pso_enc_rec_bits             = psos[18];
+            g_metal_sci.pso_nd_gram                  = psos[19];
             g_metal_sci.buf_e8_lut                   = b_e8;
             g_metal_sci.buf_d4_lut                   = b_d4;
             g_metal_sci.buf_signs64                  = b_sg;
@@ -303,14 +306,10 @@ extern "C" int scar_metal_sci2d_gather_blocks_zerocopy(
     size_t num_queries,
     float* out_blocks64
 ) {
-    if (view == NULL || view->base_ptr == NULL || view->byte_len < 128u ||
-        row_indices == NULL || col_block_indices == NULL || out_blocks64 == NULL || !view->is_2d) {
+    if (scar_sci2d_validate_gather_args(view, row_indices, col_block_indices, num_queries, out_blocks64) != 0) {
         return -1;
     }
     if (num_queries == 0u) return 0;
-    if (num_queries > (size_t)UINT32_MAX || num_queries > SIZE_MAX / (64u * sizeof(float))) {
-        return -1;
-    }
     /* Fail-closed query bounds check matching C99 contract (M4) */
     for (size_t q = 0u; q < num_queries; ++q) {
         if (row_indices[q] >= view->rows || col_block_indices[q] >= view->blocks_per_row) {
@@ -868,6 +867,7 @@ static int metal_sci2d_encode_r0_fast(
     int biorthogonal,
     int preserve_exact_zeros,
     int need_rec_bits,
+    int allow_block_mean,
     uint8_t* out_block_is_g0,
     uint64_t* out_block_zmask,
     uint64_t* out_block_nzero,
@@ -882,10 +882,12 @@ static int metal_sci2d_encode_r0_fast(
     double* out_col_amax_raw,
     uint8_t* out_codes,
     float* out_scales,
+    uint16_t* out_block_means_f16,
     uint8_t* out_rec_bits_bytes_opt,
     uint32_t* out_partial_z_blocks,
     uint32_t* out_neg_zero_blocks,
-    uint32_t* out_nan_blocks
+    uint32_t* out_nan_blocks,
+    int* out_use_block_mean
 ) {
     (void)user_ctx;
     if (ensure_metal_sci_context() != 0) return -1;
@@ -898,6 +900,7 @@ static int metal_sci2d_encode_r0_fast(
     const size_t code_stride = (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 8u : 16u;
     const size_t codes_bytes = num_blocks * code_stride;
     const size_t scale_bytes = num_blocks * sizeof(float);
+    const size_t bmean_bytes = num_blocks * sizeof(uint16_t);
     const size_t mask_bytes  = num_blocks * sizeof(uint64_t);
     const size_t a2_len      = (size_t)((rows > cols) ? rows : cols);
 
@@ -917,7 +920,7 @@ static int metal_sci2d_encode_r0_fast(
         id<MTLBuffer> nm_buf     = [g_metal_sci.dev newBufferWithLength:mask_bytes options:MTLResourceStorageModeShared];
         id<MTLBuffer> ramax_buf  = [g_metal_sci.dev newBufferWithLength:(size_t)rows * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> camax_buf  = [g_metal_sci.dev newBufferWithLength:(size_t)cols * sizeof(uint32_t) options:MTLResourceStorageModeShared];
-        id<MTLBuffer> meta_buf   = [g_metal_sci.dev newBufferWithLength:4u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
+        id<MTLBuffer> meta_buf   = [g_metal_sci.dev newBufferWithLength:8u * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> rm_f16_buf = [g_metal_sci.dev newBufferWithLength:(size_t)rows * sizeof(uint16_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> re_buf     = [g_metal_sci.dev newBufferWithLength:(size_t)rows * sizeof(int16_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> rmq_buf    = [g_metal_sci.dev newBufferWithLength:(size_t)rows * sizeof(float) options:MTLResourceStorageModeShared];
@@ -927,25 +930,27 @@ static int metal_sci2d_encode_r0_fast(
         id<MTLBuffer> a2_enc_buf = [g_metal_sci.dev newBufferWithLength:a2_len * sizeof(uint32_t) options:MTLResourceStorageModeShared];
         id<MTLBuffer> codes_buf  = [g_metal_sci.dev newBufferWithLength:codes_bytes options:MTLResourceStorageModeShared];
         id<MTLBuffer> scales_buf = [g_metal_sci.dev newBufferWithLength:scale_bytes options:MTLResourceStorageModeShared];
+        id<MTLBuffer> bmean_buf  = [g_metal_sci.dev newBufferWithLength:bmean_bytes options:MTLResourceStorageModeShared];
         id<MTLBuffer> rec_u_buf  = need_rec_bits
             ? [g_metal_sci.dev newBufferWithLength:src_bytes options:MTLResourceStorageModeShared]
             : g_metal_sci.buf_dummy64;
         if (!src_buf || !xwork_buf || !blk64_buf || !g0_buf || !zm_buf || !nzm_buf || !nm_buf ||
             !ramax_buf || !camax_buf || !meta_buf || !rm_f16_buf || !re_buf || !rmq_buf ||
-            !cm_f16_buf || !ce_buf || !cmq_buf || !a2_enc_buf || !codes_buf || !scales_buf || !rec_u_buf) {
+            !cm_f16_buf || !ce_buf || !cmq_buf || !a2_enc_buf || !codes_buf || !scales_buf || !bmean_buf || !rec_u_buf) {
             return -1;
         }
         memset([ramax_buf contents],  0, (size_t)rows * sizeof(uint32_t));
         memset([camax_buf contents],  0, (size_t)cols * sizeof(uint32_t));
-        memset([meta_buf contents],   0, 4u * sizeof(uint32_t));
+        memset([meta_buf contents],   0, 8u * sizeof(uint32_t));
         memset([a2_enc_buf contents], 0, a2_len * sizeof(uint32_t));
+        memset([bmean_buf contents],  0, bmean_bytes);
 
         MetalSci2DEncPrepParams pp;
-        scar_sci2d_build_enc_prep_params(rows, cols, bpr, preserve_exact_zeros, (uint32_t)num_blocks, 0u, &pp);
+        scar_sci2d_build_enc_prep_params(rows, cols, bpr, preserve_exact_zeros, (uint32_t)num_blocks, 0u, allow_block_mean, &pp);
         const NSUInteger blk_grid  = metal_sci_grid1d_cap(num_blocks);
         const NSUInteger elem_grid = metal_sci_grid1d_cap((size_t)scar_core_ceil_div_256_u64((uint64_t)numel));
 
-        /* 100% Zero-Sync Single Command Buffer: Classify -> Ruiz P1 -> Ruiz P2 -> Ruiz P2 Fin -> Apply -> Quant -> RecBits */
+        /* 100% Zero-Sync Single Command Buffer: Classify -> Ruiz P1/P2/Fin -> Apply -> Center -> Quant -> RecBits */
         id<MTLCommandBuffer> cmd = [g_metal_sci.queue commandBuffer];
         if (!cmd) return -1;
         id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
@@ -971,13 +976,20 @@ static int metal_sci2d_encode_r0_fast(
         };
         encode_metal_sci_stage(enc, g_metal_sci.pso_enc_ruiz_p2_fin, f2bufs, NULL, 8u, &pp, sizeof(pp), MTLSizeMake(1, 1, 1), SCAR_GPU_1D_BLOCK_256);
 
-        id<MTLBuffer> abufs[9] = {
-            xwork_buf, g0_buf, rmq_buf, re_buf, ramax_buf, cmq_buf, ce_buf, camax_buf, blk64_buf
+        id<MTLBuffer> abufs[13] = {
+            xwork_buf, g0_buf, zm_buf, nm_buf, rmq_buf, re_buf, ramax_buf, cmq_buf, ce_buf, camax_buf,
+            blk64_buf, bmean_buf, meta_buf
         };
-        encode_metal_sci_stage(enc, g_metal_sci.pso_enc_ruiz_apply, abufs, NULL, 9u, &pp, sizeof(pp), MTLSizeMake(blk_grid, 1, 1), 64u);
+        encode_metal_sci_stage(enc, g_metal_sci.pso_enc_ruiz_apply, abufs, NULL, 13u, &pp, sizeof(pp), MTLSizeMake(blk_grid, 1, 1), 64u);
+
+        id<MTLBuffer> ctbufs[6] = {
+            g0_buf, zm_buf, nm_buf, blk64_buf, bmean_buf, meta_buf
+        };
+        encode_metal_sci_stage(enc, g_metal_sci.pso_enc_center_blk64, ctbufs, NULL, 6u, &pp, sizeof(pp), MTLSizeMake(blk_grid, 1, 1), 64u);
 
         MetalSci2DQuantParams qp;
-        scar_sci2d_build_quant_params((uint32_t)num_blocks, codec_mode, biorthogonal, 1, 0, 1, 1, &qp);
+        /* emit_g0_mask = 0: never stamp -1.0f on constant non-G0 blocks whose AC residual is 0! */
+        scar_sci2d_build_quant_params((uint32_t)num_blocks, codec_mode, biorthogonal, 1, 0, 0, 1, &qp);
         id<MTLBuffer> qbufs[7] = {
             blk64_buf, g_metal_sci.buf_e8_lut, g_metal_sci.buf_d4_lut, g_metal_sci.buf_signs64,
             codes_buf, scales_buf, g_metal_sci.buf_dummy64
@@ -987,12 +999,13 @@ static int metal_sci2d_encode_r0_fast(
         if (need_rec_bits) {
             MetalSci2DEncRecParams rp;
             scar_sci2d_build_enc_rec_params(rows, cols, bpr, 0u, (uint32_t)num_blocks, codec_mode, &rp);
-            id<MTLBuffer> rbufs[14] = {
-                codes_buf, scales_buf, g_metal_sci.buf_e8_lut, g_metal_sci.buf_d4_lut, g_metal_sci.buf_signs64,
+            id<MTLBuffer> rbufs[16] = {
+                codes_buf, scales_buf, bmean_buf, meta_buf,
+                g_metal_sci.buf_e8_lut, g_metal_sci.buf_d4_lut, g_metal_sci.buf_signs64,
                 g0_buf, zm_buf, nzm_buf, nm_buf,
                 rm_f16_buf, re_buf, cm_f16_buf, ce_buf, rec_u_buf
             };
-            encode_metal_sci_stage(enc, g_metal_sci.pso_enc_rec_bits, rbufs, NULL, 14u, &rp, sizeof(rp), MTLSizeMake(blk_grid, 1, 1), 64u);
+            encode_metal_sci_stage(enc, g_metal_sci.pso_enc_rec_bits, rbufs, NULL, 16u, &rp, sizeof(rp), MTLSizeMake(blk_grid, 1, 1), 64u);
         }
 
         if (commit_metal_sci_cmd(cmd, enc, NULL, nil, 0u, true) != 0) return -1;
@@ -1003,21 +1016,30 @@ static int metal_sci2d_encode_r0_fast(
         *out_partial_z_blocks = h_meta[0];
         *out_neg_zero_blocks  = h_meta[1];
         *out_nan_blocks       = h_meta[2];
+        *out_use_block_mean   = (h_meta[7] != 0u) ? 1 : 0;
         for (uint32_t r = 0u; r < rows; ++r) out_row_amax_raw[r] = scar_f32_abs_bits_to_f64(h_ramax[r] & 0x7FFFFFFFu);
         for (uint32_t c = 0u; c < cols; ++c) out_col_amax_raw[c] = scar_f32_abs_bits_to_f64(h_camax[c] & 0x7FFFFFFFu);
 
-        memcpy(out_block_is_g0, [g0_buf contents],     num_blocks);
-        memcpy(out_block_zmask, [zm_buf contents],     mask_bytes);
-        memcpy(out_block_nzero, [nzm_buf contents],    mask_bytes);
-        memcpy(out_block_nan,   [nm_buf contents],     mask_bytes);
-        memcpy(out_row_m_f16,   [rm_f16_buf contents], (size_t)rows * sizeof(uint16_t));
-        memcpy(out_row_exp2,    [re_buf contents],     (size_t)rows * sizeof(int16_t));
-        memcpy(out_row_m_q,     [rmq_buf contents],    (size_t)rows * sizeof(float));
-        memcpy(out_col_m_f16,   [cm_f16_buf contents], (size_t)cols * sizeof(uint16_t));
-        memcpy(out_col_exp2,    [ce_buf contents],     (size_t)cols * sizeof(int16_t));
-        memcpy(out_col_m_q,     [cmq_buf contents],    (size_t)cols * sizeof(float));
-        memcpy(out_codes,       [codes_buf contents],  codes_bytes);
-        memcpy(out_scales,      [scales_buf contents], scale_bytes);
+        memcpy(out_block_is_g0,     [g0_buf contents],     num_blocks);
+        memcpy(out_block_zmask,     [zm_buf contents],     mask_bytes);
+        memcpy(out_block_nzero,     [nzm_buf contents],    mask_bytes);
+        memcpy(out_block_nan,       [nm_buf contents],     mask_bytes);
+        memcpy(out_row_m_f16,       [rm_f16_buf contents], (size_t)rows * sizeof(uint16_t));
+        memcpy(out_row_exp2,        [re_buf contents],     (size_t)rows * sizeof(int16_t));
+        memcpy(out_row_m_q,         [rmq_buf contents],    (size_t)rows * sizeof(float));
+        memcpy(out_col_m_f16,       [cm_f16_buf contents], (size_t)cols * sizeof(uint16_t));
+        memcpy(out_col_exp2,        [ce_buf contents],     (size_t)cols * sizeof(int16_t));
+        memcpy(out_col_m_q,         [cmq_buf contents],    (size_t)cols * sizeof(float));
+        memcpy(out_codes,           [codes_buf contents],  codes_bytes);
+        memcpy(out_scales,          [scales_buf contents], scale_bytes);
+        memcpy(out_block_means_f16, [bmean_buf contents],  bmean_bytes);
+        for (size_t b = 0u; b < num_blocks; ++b) {
+            if (out_block_is_g0[b] != 0u) {
+                out_scales[b] = SCAR_SCI2D_G0_SCALE_SENTINEL;
+                out_block_means_f16[b] = 0u;
+                memset(out_codes + b * code_stride, 0, code_stride);
+            }
+        }
         if (need_rec_bits && out_rec_bits_bytes_opt != NULL) {
             memcpy(out_rec_bits_bytes_opt, [rec_u_buf contents], src_bytes);
         }
@@ -1035,8 +1057,12 @@ static int metal_sci2d_quantize_padded_2d(
     int biorthogonal,
     const float (*d4_lut_opt)[4],
     const uint8_t* block_is_g0,
+    const uint64_t* block_zmask,
+    const uint64_t* block_nan,
+    int use_block_mean,
     uint8_t* out_codes,
     float* out_scales,
+    uint16_t* out_block_means_f16_opt,
     float* out_rec_res_eq
 ) {
     (void)user_ctx;
@@ -1051,7 +1077,10 @@ static int metal_sci2d_quantize_padded_2d(
         free(pad_rec);
         return -1;
     }
-    scar_sci2d_pack_padded64_from_2d(x_res_eq, block_is_g0, rows, cols, bpr, pad_in);
+    scar_sci2d_pack_padded64_from_2d(
+        x_res_eq, block_is_g0, block_zmask, block_nan, rows, cols, bpr,
+        use_block_mean, out_block_means_f16_opt, pad_in
+    );
     int rc = scar_metal_sci2d_quantize_blocks_zerocopy(
         pad_in, num_blocks, codec_mode, biorthogonal, 1, 0,
         d4_lut_opt, scar_sci_get_default_signs64(), out_codes, out_scales, pad_rec

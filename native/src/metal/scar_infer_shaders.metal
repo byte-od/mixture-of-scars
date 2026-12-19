@@ -5032,6 +5032,21 @@ kernel void k_gj_seed_broadcast(
  *       equilibration and double-float (48-bit) compensated summation.
  * ============================================================================ */
 
+/* Single-source FTZ-immune (v_lat * bscale) -> normalized (mantissa, exp2) split for Metal Sci2D decode & enc_rec_bits */
+inline void msl_sci2d_frexp_prod_f32(float v_lat, uint bs_raw, thread float& out_m, thread int& out_e) {
+    out_m = 0.0f;
+    out_e = 0;
+    int e_v = 0, e_bs = 0;
+    float m_v = msl_frexp_ieee_bits(as_type<uint>(v_lat), e_v);
+    float m_bs = msl_frexp_ieee_bits(bs_raw, e_bs);
+    if (m_v != 0.0f && m_bs != 0.0f) {
+        float p_lat = m_v * m_bs;
+        int e_p = 0;
+        out_m = msl_frexp_ieee_bits(as_type<uint>(p_lat), e_p);
+        out_e = e_v + e_bs + e_p;
+    }
+}
+
 /* Single-source SC2DSCAR v2 Block-64 decode core (shared by gather & full-matrix decode) */
 inline void msl_sci2d_decode_one_block64(
     device const uchar* blob,
@@ -5070,6 +5085,10 @@ inline void msl_sci2d_decode_one_block64(
     bool bs_finite = (bs_exp < 0xFFu);
     bool bs_is_neg = bs_finite && ((bs_raw & 0x80000000u) != 0u) && (bs_mag != 0u);
     bool bs_is_pos = bs_finite && ((bs_raw & 0x80000000u) == 0u) && (bs_mag != 0u);
+    ushort mu_h = ((P.subflags2d & SCAR_SCI2D_SUBFLAG_BLOCK_MEAN_F16) != 0u && P.block_means_offset != 0u)
+                      ? ((device const ushort*)(blob + P.block_means_offset))[blk]
+                      : ushort(0u);
+    bool mu_nz = (scar_core_f16_is_finite_nonzero(uint(mu_h)) != 0);
     ulong zm = ((P.subflags2d & SCAR_SCI2D_SUBFLAG_POPCNT_ZMASK) != 0u)
                    ? msl_popcnt_lookup(blob, P.zmask_offset, P.dir_words, P.zmask_active_cnt, blk)
                    : 0UL;
@@ -5082,8 +5101,8 @@ inline void msl_sci2d_decode_one_block64(
 
     threadgroup uint* s_u32 = (threadgroup uint*)s_buf;
 
-    /* Gate G0 fast path ONLY for negative sentinel (-1.0f) or (bscale == 0.0f && scar_rank == 0) */
-    if (bs_is_neg || (!bs_is_pos && P.scar_rank == 0u)) {
+    /* Gate G0 fast path ONLY for negative sentinel (-1.0f) or (bscale == 0.0f && scar_rank == 0 && !mu_nz) */
+    if (bs_is_neg || (!bs_is_pos && P.scar_rank == 0u && !mu_nz)) {
         uint g0_bits = 0u;
         if (tid < valid) {
             if (((nm >> tid) & 1UL) != 0UL) {
@@ -5124,16 +5143,8 @@ inline void msl_sci2d_decode_one_block64(
         if (bs_is_pos) {
             msl_fwht64_tg(s_buf, tid);
             v_lat = s_buf[tid] * signs64[tid];
-            if (P.scar_rank > 0u) {
-                int e_v = 0, e_bs = 0;
-                float m_v = msl_frexp_ieee_bits(as_type<uint>(v_lat), e_v);
-                float m_bs = msl_frexp_ieee_bits(bs_raw, e_bs);
-                if (m_v != 0.0f && m_bs != 0.0f) {
-                    float p_lat = m_v * m_bs;
-                    int e_p = 0;
-                    lat_m = msl_frexp_ieee_bits(as_type<uint>(p_lat), e_p);
-                    lat_e = e_v + e_bs + e_p;
-                }
+            if (P.scar_rank > 0u || mu_nz) {
+                msl_sci2d_frexp_prod_f32(v_lat, bs_raw, lat_m, lat_e);
             }
         }
 
@@ -5150,7 +5161,7 @@ inline void msl_sci2d_decode_one_block64(
                 device const ushort* col_m = (device const ushort*)(p_deq + ulong(P.rows) * 4UL);
                 device const short*  col_e = (device const short*)(p_deq + ulong(P.rows) * 4UL + ulong(P.cols) * 2UL);
                 uint c = c0 + tid;
-                if (P.scar_rank == 0u) {
+                if (P.scar_rank == 0u && !mu_nz) {
                     float out_v = bs_is_pos
                         ? msl_unscale_bilateral_prod_2e_f32(v_lat, bs_raw, row_m[r], int(row_e[r]), col_m[c], int(col_e[c]))
                         : 0.0f;
@@ -5158,20 +5169,30 @@ inline void msl_sci2d_decode_one_block64(
                 } else {
                     float sc_m = 0.0f;
                     int sc_e = 0;
-                    device const uint* gammas_u = (device const uint*)(blob + P.gamma_offset);
-                    uint ta_rb = scar_core_ternary_row_bytes(P.cols);
-                    uint tb_rb = scar_core_ternary_row_bytes(P.scar_rank);
-                    device const uchar* tb_row = blob + P.tb_offset + ulong(r) * ulong(tb_rb);
-                    for (uint k = 0u; k < P.scar_rank; ++k) {
-                        float bv = msl_unpack_ternary_elem(tb_row, ulong(k));
-                        if (bv == 0.0f) continue;
-                        device const uchar* ta_row = blob + P.ta_offset + ulong(k) * ulong(ta_rb);
-                        float av = msl_unpack_ternary_elem(ta_row, ulong(c));
-                        if (av == 0.0f) continue;
-                        int e_g = 0;
-                        float m_g = msl_frexp_ieee_bits(gammas_u[k], e_g);
-                        if (m_g != 0.0f) {
-                            msl_add_scaled_2e_f32(sc_m, sc_e, (bv * av) * m_g, e_g, sc_m, sc_e);
+                    if (P.scar_rank > 0u) {
+                        device const uint* gammas_u = (device const uint*)(blob + P.gamma_offset);
+                        uint ta_rb = scar_core_ternary_row_bytes(P.cols);
+                        uint tb_rb = scar_core_ternary_row_bytes(P.scar_rank);
+                        device const uchar* tb_row = blob + P.tb_offset + ulong(r) * ulong(tb_rb);
+                        for (uint k = 0u; k < P.scar_rank; ++k) {
+                            float bv = msl_unpack_ternary_elem(tb_row, ulong(k));
+                            if (bv == 0.0f) continue;
+                            device const uchar* ta_row = blob + P.ta_offset + ulong(k) * ulong(ta_rb);
+                            float av = msl_unpack_ternary_elem(ta_row, ulong(c));
+                            if (av == 0.0f) continue;
+                            int e_g = 0;
+                            float m_g = msl_frexp_ieee_bits(gammas_u[k], e_g);
+                            if (m_g != 0.0f) {
+                                msl_add_scaled_2e_f32(sc_m, sc_e, (bv * av) * m_g, e_g, sc_m, sc_e);
+                            }
+                        }
+                    }
+                    if (mu_nz) {
+                        float mu_f = scar_core_f16_bits_to_f32(uint(mu_h));
+                        int mu_e = 0;
+                        float mu_m = msl_frexp_ieee_bits(as_type<uint>(mu_f), mu_e);
+                        if (mu_m != 0.0f) {
+                            msl_add_scaled_2e_f32(sc_m, sc_e, mu_m, mu_e, sc_m, sc_e);
                         }
                     }
                     float eq_m = 0.0f;
@@ -6316,6 +6337,12 @@ kernel void scar_metal_nd_synth_3d_kernel(
         device const ulong* zf = (device const ulong*)(blob + P.zfiber_offset);
         is_zf = (((zf[m >> 6] >> (m & 63UL)) & 1UL) != 0UL);
     }
+    bool is_nf = false;
+    if (valid_m && (P.flags & SCAR_ND_FLAG_NAN_FIBER) != 0u) {
+        device const ulong* nf = (device const ulong*)(blob + P.nan_fiber_offset);
+        is_nf = (((nf[m >> 6] >> (m & 63UL)) & 1UL) != 0UL);
+    }
+    bool skip_tucker = is_zf || is_nf;
 
     device const float* u_spec = (device const float*)(blob + P.u_spec_offset);
     threadgroup float s_u[SCAR_ND_TILE_T][SCAR_ND_K_TILE];
@@ -6348,7 +6375,7 @@ kernel void scar_metal_nd_synth_3d_kernel(
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
-        if (valid_m && !is_zf) {
+        if (valid_m && !skip_tucker) {
             u_flags_seen |= s_u_flags[0] | s_u_flags[1] | s_u_flags[2] | s_u_flags[3] |
                             s_u_flags[4] | s_u_flags[5] | s_u_flags[6] | s_u_flags[7];
             for (uint k = 0u; k < k_tile; ++k) {
@@ -6365,26 +6392,39 @@ kernel void scar_metal_nd_synth_3d_kernel(
     if (valid_m) {
         device uint* dst_u = (device uint*)dst_3d;
         uint all_flags = u_flags_seen | e_flags_seen;
+        bool has_popcnt_nan = ((P.flags & SCAR_ND_FLAG_POPCNT_NANMASK) != 0u) && (P.nan_active_cnt > 0u);
         for (uint r = 0u; r < SCAR_ND_TILE_T; ++r) {
             uint t = t0 + r;
             if (t >= d0) break;
+            ulong flat_idx = ulong(t) * m_sp + m;
             uint bits = 0u;
-            if (!is_zf) {
-                float res_fast = msl_sanitize_f32(acc_fast[r].x + acc_fast[r].y);
-                if (msl_nd_needs_dd_exp_fallback(all_flags, res_fast)) {
-                    MslDdExp acc_e;
-                    acc_e.v = float2(0.0f, 0.0f);
-                    acc_e.e = 0;
-                    ulong u_base = ulong(t) * ulong(k_sp);
-                    for (uint k = 0u; k < k_sp; ++k) {
-                        acc_e = msl_dd_exp_add(acc_e, msl_dd_exp_mul_f32(u_spec[u_base + ulong(k)], emap[ulong(k) * m_sp + m]));
-                    }
-                    bits = msl_dd_exp_to_f32_bits(acc_e);
+            if (is_nf) {
+                bits = SCAR_IEEE_F32_QNAN_BITS;
+            } else if (!is_zf) {
+                bool is_vox_nan = false;
+                if (has_popcnt_nan) {
+                    ulong nm_w = msl_popcnt_lookup(blob, P.nan_popcnt_offset, P.nan_dir_words, P.nan_active_cnt, uint(flat_idx >> 6));
+                    is_vox_nan = (((nm_w >> (flat_idx & 63UL)) & 1UL) != 0UL);
+                }
+                if (is_vox_nan) {
+                    bits = SCAR_IEEE_F32_QNAN_BITS;
                 } else {
-                    bits = as_type<uint>(res_fast);
+                    float res_fast = msl_sanitize_f32(acc_fast[r].x + acc_fast[r].y);
+                    if (msl_nd_needs_dd_exp_fallback(all_flags, res_fast)) {
+                        MslDdExp acc_e;
+                        acc_e.v = float2(0.0f, 0.0f);
+                        acc_e.e = 0;
+                        ulong u_base = ulong(t) * ulong(k_sp);
+                        for (uint k = 0u; k < k_sp; ++k) {
+                            acc_e = msl_dd_exp_add(acc_e, msl_dd_exp_mul_f32(u_spec[u_base + ulong(k)], emap[ulong(k) * m_sp + m]));
+                        }
+                        bits = msl_dd_exp_to_f32_bits(acc_e);
+                    } else {
+                        bits = as_type<uint>(res_fast);
+                    }
                 }
             }
-            dst_u[ulong(t) * m_sp + m] = bits;
+            dst_u[flat_idx] = bits;
         }
     }
 }
@@ -6947,30 +6987,45 @@ kernel void scar_metal_sci2d_enc_ruiz_pass2_finalize_kernel(
     }
 }
 
-/* Step 2 Apply Bilateral Ruiz 2^E + FP16 Directly into Padded [num_blocks * 64] Buffer (0 host repacking!) */
+/* Step 2 Apply Bilateral Ruiz 2^E + FP16 Directly into Padded [num_blocks * 64] Buffer (0 host repacking!)
+ * Also applies mean tail-padding for valid < 64 & masked lanes, computes per-block FP16 DC mean,
+ * and atomically accumulates scale-invariant Q8 auto-gate stats into meta_counts[4..6]. */
 kernel void scar_metal_sci2d_enc_ruiz_apply_pad64_kernel(
-    device const uint*                 x_work_u32   [[buffer(0)]],
-    device const uchar*                block_is_g0  [[buffer(1)]],
-    device const float*                row_m_q      [[buffer(2)]],
-    device const short*                row_exp2     [[buffer(3)]],
-    device const uint*                 row_amax_u32 [[buffer(4)]],
-    device const float*                col_m_q      [[buffer(5)]],
-    device const short*                col_exp2     [[buffer(6)]],
-    device const uint*                 col_amax_u32 [[buffer(7)]],
-    device uint*                       out_blk64_u  [[buffer(8)]],
-    constant ScarMslSci2DEncPrepParams& P           [[buffer(9)]],
+    device const uint*                 x_work_u32       [[buffer(0)]],
+    device const uchar*                block_is_g0      [[buffer(1)]],
+    device const ulong*                block_zmask      [[buffer(2)]],
+    device const ulong*                block_nan        [[buffer(3)]],
+    device const float*                row_m_q          [[buffer(4)]],
+    device const short*                row_exp2         [[buffer(5)]],
+    device const uint*                 row_amax_u32     [[buffer(6)]],
+    device const float*                col_m_q          [[buffer(7)]],
+    device const short*                col_exp2         [[buffer(8)]],
+    device const uint*                 col_amax_u32     [[buffer(9)]],
+    device uint*                       out_blk64_u      [[buffer(10)]],
+    device ushort*                     out_blk_means    [[buffer(11)]],
+    device atomic_uint*                meta_counts      [[buffer(12)]],
+    constant ScarMslSci2DEncPrepParams& P               [[buffer(13)]],
     uint tg_pos  [[threadgroup_position_in_grid]],
     uint num_tgs [[threadgroups_per_grid]],
     uint tid     [[thread_index_in_threadgroup]]
 ) {
     if (tid >= 64u) return;
+    threadgroup float s_eq[64];
+    threadgroup float s_sum[64];
+    threadgroup float s_tot[64];
+    threadgroup uint  s_cnt[64];
+
     for (uint blk = tg_pos; blk < P.num_blocks; blk += num_tgs) {
         uint r     = blk / P.blocks_per_row;
         uint cb    = blk - r * P.blocks_per_row;
         uint c0    = cb << 6;
         uint valid = (c0 + 64u <= P.cols) ? 64u : (P.cols - c0);
-        uint out_b = 0u;
-        if (block_is_g0[blk] == 0u && tid < valid && row_amax_u32[r] != 0u) {
+        bool is_g0 = (block_is_g0[blk] != 0u);
+        ulong skip = is_g0 ? ~0UL : (block_zmask[blk] | block_nan[blk]);
+        bool active_lane = (!is_g0 && tid < valid && (((skip >> tid) & 1UL) == 0UL));
+
+        float eq_v = 0.0f;
+        if (active_lane && row_amax_u32[r] != 0u) {
             uint c = c0 + tid;
             if (col_amax_u32[c] != 0u) {
                 uint w_u = x_work_u32[ulong(r) * ulong(P.cols) + ulong(c)];
@@ -6979,33 +7034,113 @@ kernel void scar_metal_sci2d_enc_ruiz_apply_pad64_kernel(
                     float mw = msl_frexp_ieee_bits(w_u, ew);
                     float q  = mw / (row_m_q[r] * col_m_q[c]);
                     int tot_e = int(row_exp2[r]) + int(col_exp2[c]);
-                    float eq_v = msl_ldexp_2e_ftz_safe(q, ew - tot_e);
-                    out_b = as_type<uint>(eq_v);
+                    eq_v = msl_ldexp_2e_ftz_safe(q, ew - tot_e);
                 }
             }
         }
-        out_blk64_u[ulong(blk) * 64UL + tid] = out_b;
+        s_eq[tid]  = eq_v;
+        s_sum[tid] = active_lane ? eq_v : 0.0f;
+        s_tot[tid] = active_lane ? (eq_v * eq_v) : 0.0f;
+        s_cnt[tid] = active_lane ? 1u : 0u;
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint stride = 32u; stride > 0u; stride >>= 1u) {
+            if (tid < stride) {
+                s_sum[tid] += s_sum[tid + stride];
+                s_tot[tid] += s_tot[tid + stride];
+                s_cnt[tid] += s_cnt[tid + stride];
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+
+        uint cnt = s_cnt[0];
+        float mu_f = (cnt > 0u) ? msl_sanitize_f32(s_sum[0] / float(cnt)) : 0.0f;
+        float out_v = active_lane ? s_eq[tid] : (is_g0 ? 0.0f : mu_f);
+        out_blk64_u[ulong(blk) * 64UL + tid] = as_type<uint>(out_v);
+
+        if (tid == 0u) {
+            ushort mu_h = ushort(0u);
+            if (!is_g0 && cnt > 0u && P.allow_block_mean != 0u) {
+                uint h32 = scar_core_sci2d_quant_mean_f16_f32(mu_f);
+                atomic_fetch_add_explicit(&meta_counts[5], 1u, memory_order_relaxed);
+                uint q8 = 0u;
+                int dc_ok = scar_core_sci2d_blkmean_eval_dc_f32(s_sum[0], s_tot[0], cnt, h32, &q8);
+                if (q8 > 0u) {
+                    /* Exact 64-bit atomic carry accumulation into (meta_counts[4] lo32, meta_counts[6] hi32) */
+                    uint old_lo = atomic_fetch_add_explicit(&meta_counts[4], q8, memory_order_relaxed);
+                    if (old_lo > (0xFFFFFFFFu - q8)) {
+                        atomic_fetch_add_explicit(&meta_counts[6], 1u, memory_order_relaxed);
+                    }
+                }
+                mu_h = (dc_ok != 0) ? ushort(h32) : ushort(0u);
+            }
+            out_blk_means[blk] = mu_h;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
     }
 }
 
-/* Step 5 Reconstruct Exact IEEE-754 rec_bits Directly from (codes, scales, LUT, signs64, deq) —
+/* Step 2b Zero-Sync Auto-Gated Block-64 DC Centering (runs in the same command buffer!) */
+kernel void scar_metal_sci2d_enc_center_blk64_kernel(
+    device const uchar*                block_is_g0      [[buffer(0)]],
+    device const ulong*                block_zmask      [[buffer(1)]],
+    device const ulong*                block_nan        [[buffer(2)]],
+    device uint*                       io_blk64_u       [[buffer(3)]],
+    device ushort*                     io_blk_means     [[buffer(4)]],
+    device uint*                       meta_counts      [[buffer(5)]],
+    constant ScarMslSci2DEncPrepParams& P               [[buffer(6)]],
+    uint tg_pos  [[threadgroup_position_in_grid]],
+    uint num_tgs [[threadgroups_per_grid]],
+    uint tid     [[thread_index_in_threadgroup]]
+) {
+    if (tid >= 64u) return;
+    ulong dc_q8_sum64 = (ulong(meta_counts[6]) << 32) | ulong(meta_counts[4]);
+    bool do_mean = (P.allow_block_mean != 0u &&
+                    scar_core_sci2d_blkmean_q8_gate_passes_u64(dc_q8_sum64, ulong(meta_counts[5])) != 0);
+    if (tg_pos == 0u && tid == 0u) {
+        meta_counts[7] = do_mean ? 1u : 0u;
+    }
+    for (uint blk = tg_pos; blk < P.num_blocks; blk += num_tgs) {
+        if (!do_mean) {
+            if (tid == 0u) io_blk_means[blk] = ushort(0u);
+            continue;
+        }
+        if (block_is_g0[blk] != 0u) {
+            if (tid == 0u) io_blk_means[blk] = ushort(0u);
+            continue;
+        }
+        uint r     = blk / P.blocks_per_row;
+        uint cb    = blk - r * P.blocks_per_row;
+        uint c0    = cb << 6;
+        uint valid = (c0 + 64u <= P.cols) ? 64u : (P.cols - c0);
+        ulong skip = block_zmask[blk] | block_nan[blk];
+        bool active_lane = (tid < valid && (((skip >> tid) & 1UL) == 0UL));
+        float mu_q = scar_core_f16_bits_to_f32(uint(io_blk_means[blk]));
+        float v = active_lane ? msl_sanitize_f32(as_type<float>(io_blk64_u[ulong(blk) * 64UL + tid]) - mu_q) : 0.0f;
+        io_blk64_u[ulong(blk) * 64UL + tid] = as_type<uint>(v);
+    }
+}
+
+/* Step 5 Reconstruct Exact IEEE-754 rec_bits Directly from (codes, scales, block_means, LUT, signs64, deq) —
  * 100% immune to FP32 subnormal truncation & 0-ULP bit-identical to CPU/CUDA/Metal decoders! */
 kernel void scar_metal_sci2d_enc_rec_bits_kernel(
     device const uchar*               codes_u8    [[buffer(0)]],
     device const uint*                scales_u32  [[buffer(1)]],
-    device const float*               e8_lut      [[buffer(2)]],
-    device const float*               d4_lut      [[buffer(3)]],
-    device const float*               signs64     [[buffer(4)]],
-    device const uchar*               block_is_g0 [[buffer(5)]],
-    device const ulong*               block_zmask [[buffer(6)]],
-    device const ulong*               block_nzero [[buffer(7)]],
-    device const ulong*               block_nan   [[buffer(8)]],
-    device const ushort*              row_m_f16   [[buffer(9)]],
-    device const short*               row_exp2    [[buffer(10)]],
-    device const ushort*              col_m_f16   [[buffer(11)]],
-    device const short*               col_exp2    [[buffer(12)]],
-    device uint*                      out_rec_u32 [[buffer(13)]],
-    constant ScarMslSci2DEncRecParams& P          [[buffer(14)]],
+    device const ushort*              blk_means   [[buffer(2)]],
+    device const uint*                meta_counts [[buffer(3)]],
+    device const float*               e8_lut      [[buffer(4)]],
+    device const float*               d4_lut      [[buffer(5)]],
+    device const float*               signs64     [[buffer(6)]],
+    device const uchar*               block_is_g0 [[buffer(7)]],
+    device const ulong*               block_zmask [[buffer(8)]],
+    device const ulong*               block_nzero [[buffer(9)]],
+    device const ulong*               block_nan   [[buffer(10)]],
+    device const ushort*              row_m_f16   [[buffer(11)]],
+    device const short*               row_exp2    [[buffer(12)]],
+    device const ushort*              col_m_f16   [[buffer(13)]],
+    device const short*               col_exp2    [[buffer(14)]],
+    device uint*                      out_rec_u32 [[buffer(15)]],
+    constant ScarMslSci2DEncRecParams& P          [[buffer(16)]],
     uint tg_pos  [[threadgroup_position_in_grid]],
     uint num_tgs [[threadgroups_per_grid]],
     uint tid     [[thread_index_in_threadgroup]]
@@ -7013,6 +7148,7 @@ kernel void scar_metal_sci2d_enc_rec_bits_kernel(
     if (tid >= 64u) return;
     threadgroup float s_buf[64];
     const float sg = signs64[tid];
+    const bool use_bm = (meta_counts[7] != 0u);
 
     for (uint blk = tg_pos; blk < P.num_blocks; blk += num_tgs) {
         uint r     = blk / P.blocks_per_row;
@@ -7024,10 +7160,12 @@ kernel void scar_metal_sci2d_enc_rec_bits_kernel(
         uint bs_exp = (bs_raw >> 23) & 0xFFu;
         uint bs_mag = bs_raw & 0x7FFFFFFFu;
         bool bs_pos = (bs_exp < 0xFFu) && ((bs_raw & 0x80000000u) == 0u) && (bs_mag != 0u);
-        bool is_g0  = (block_is_g0[blk] != 0u) || !bs_pos;
+        ushort mu_h = use_bm ? blk_means[blk] : ushort(0u);
+        bool mu_nz  = (scar_core_f16_is_finite_nonzero(uint(mu_h)) != 0);
+        bool is_g0  = (block_is_g0[blk] != 0u) || (!bs_pos && !mu_nz);
 
         float v_lat = 0.0f;
-        if (!is_g0) {
+        if (!is_g0 && bs_pos) {
             float cw = 0.0f;
             if (P.codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) {
                 uchar code = codes_u8[ulong(blk) * 8UL + (tid >> 3)];
@@ -7051,8 +7189,22 @@ kernel void scar_metal_sci2d_enc_rec_bits_kernel(
                 rb = SCAR_IEEE_F32_QNAN_BITS;
             } else if (is_g0 || (((zm >> tid) & 1UL) != 0UL)) {
                 rb = (((nzm >> tid) & 1UL) != 0UL) ? SCAR_IEEE_F32_NEG_ZERO_BITS : 0x00000000u;
-            } else {
+            } else if (!mu_nz) {
                 float rv = msl_unscale_bilateral_prod_2e_f32(v_lat, bs_raw, row_m_f16[r], int(row_exp2[r]), col_m_f16[c], int(col_exp2[c]));
+                rb = as_type<uint>(rv);
+            } else {
+                float lat_m = 0.0f;
+                int lat_e = 0;
+                if (bs_pos) {
+                    msl_sci2d_frexp_prod_f32(v_lat, bs_raw, lat_m, lat_e);
+                }
+                float mu_f = scar_core_f16_bits_to_f32(uint(mu_h));
+                int mu_e = 0;
+                float mu_m = msl_frexp_ieee_bits(as_type<uint>(mu_f), mu_e);
+                float eq_m = 0.0f;
+                int eq_e = 0;
+                msl_add_scaled_2e_f32(mu_m, mu_e, lat_m, lat_e, eq_m, eq_e);
+                float rv = msl_unscale_bilateral_2e_f32(eq_m, row_m_f16[r], int(row_exp2[r]) + eq_e, col_m_f16[c], int(col_exp2[c]));
                 rb = as_type<uint>(rv);
             }
             out_rec_u32[ulong(r) * ulong(P.cols) + ulong(c)] = rb;

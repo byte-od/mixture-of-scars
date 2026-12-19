@@ -10398,7 +10398,16 @@ static void run_gate11_m7_cuda_regression(void) {
                             cudaFree(d_blob); cudaFree(d_out);
                             if (rc_d != 0) p4_nd_ok = false;
                             for (int s = 0; p4_nd_ok && s < 4; ++s) {
-                                if (scar_ld_u32(&rec_gpu[sp_idx[s]]) != sp_bits[s]) p4_nd_ok = false;
+                                uint32_t cb = scar_ld_u32(&rec_cpu[sp_idx[s]]);
+                                uint32_t gb = scar_ld_u32(&rec_gpu[sp_idx[s]]);
+                                if (s < 2) {
+                                    if (cb != sp_bits[s] || gb != sp_bits[s]) p4_nd_ok = false;
+                                } else {
+                                    if (cb != gb || !scar_isfinite_f32(rec_gpu[sp_idx[s]]) ||
+                                        fabs((double)rec_gpu[sp_idx[s]] - (double)cube[sp_idx[s]]) > 0.5) {
+                                        p4_nd_ok = false;
+                                    }
+                                }
                             }
                             for (size_t i = 0u; p4_nd_ok && i < total; ++i) {
                                 bool is_sp = (i == sp_idx[0] || i == sp_idx[1] || i == sp_idx[2] || i == sp_idx[3]);

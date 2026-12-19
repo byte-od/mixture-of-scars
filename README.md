@@ -80,7 +80,7 @@ Run locally after fetching the SHA-256-verified archives via `paper_latex/paper1
 make -C native -f Makefile.physics clean gates
 ```
 
-Measured on Apple M2 (`-O3 -ffp-contract=off`, **`21/21` adversarial gates, `47,411` runtime assertions, `0` failures**, `25/25` SHA-256 files active across `16` Classic v2 + `9` Modern Era v3 archives, `0` external shared libraries via `otool -L`):
+Measured on Apple M2 (`-O3 -ffp-contract=off`, **`22/22` adversarial gates, `48,127` runtime assertions, `0` failures**, `25/25` SHA-256 files active across `16` Classic v2 + `9` Modern Era v3 archives, `0` external shared libraries via `otool -L`):
 
 | Subsystem | Benchmark / Domain | Verified Native Result |
 | :--- | :--- | :--- |

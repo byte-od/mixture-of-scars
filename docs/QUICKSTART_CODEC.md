@@ -145,7 +145,7 @@ cc -std=c11 -O3 example.c $(pkg-config --cflags --libs scar_codec) -Wl,-rpath,"$
 
 ## 5. Offline Adversarial Suite, Constant-RAM $O(1)$ Streaming (`SCache`) & Public Benchmark Suite
 
-- **Run the Offline Adversarial Suite (Zero Downloads — `21` Gates, `47,411` Deterministic Assertions):**
+- **Run the Offline Adversarial Suite (Zero Downloads — `22` Gates, `48,127` Deterministic Assertions):**
   ```bash
   (cd native && ./build/test_scar_scientific_adversarial)
   ```

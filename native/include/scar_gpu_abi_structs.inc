@@ -259,7 +259,7 @@ typedef struct ScarGpuSci2DGatherParams {
     SCAR_ABI_U32 dir_words;
     SCAR_ABI_U32 nan_offset;
     SCAR_ABI_U32 nan_active_cnt;
-    SCAR_ABI_U32 pad0;
+    SCAR_ABI_U32 block_means_offset; /* byte offset to uint16_t[num_blocks] inside scales_offset (0 if !BLOCK_MEAN_F16) */
 } ScarGpuSci2DGatherParams;
 SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuSci2DGatherParams) == 96, "ScarGpuSci2DGatherParams must be 96 bytes");
 
@@ -287,13 +287,17 @@ typedef struct ScarGpuNdSynthParams {
     SCAR_ABI_U32 d0;
     SCAR_ABI_U32 m_spatial;
     SCAR_ABI_U32 k_spec;
-    SCAR_ABI_U32 flags;           /* SCAR_ND_FLAG_* */
-    SCAR_ABI_U32 u_spec_offset;   /* byte offset inside SCARNDv1 blob */
-    SCAR_ABI_U32 zfiber_offset;   /* byte offset inside SCARNDv1 blob (0 if !ZERO_FIBER) */
-    SCAR_ABI_U32 spikes3d_offset; /* byte offset inside SCARNDv1 blob (0 if !HAS_SPIKES3D) */
+    SCAR_ABI_U32 flags;             /* SCAR_ND_FLAG_* */
+    SCAR_ABI_U32 u_spec_offset;     /* byte offset inside SCARNDv1 blob */
+    SCAR_ABI_U32 zfiber_offset;     /* byte offset inside SCARNDv1 blob (0 if !ZERO_FIBER) */
+    SCAR_ABI_U32 spikes3d_offset;   /* byte offset inside SCARNDv1 blob (0 if !HAS_SPIKES3D) */
     SCAR_ABI_U32 num_3d_spikes;
+    SCAR_ABI_U32 nan_fiber_offset;  /* byte offset inside SCARNDv1 blob (0 if !NAN_FIBER) */
+    SCAR_ABI_U32 nan_popcnt_offset; /* byte offset inside SCARNDv1 blob (0 if !POPCNT_NANMASK) */
+    SCAR_ABI_U32 nan_dir_words;     /* POPCNT directory word count (0 if !POPCNT_NANMASK) */
+    SCAR_ABI_U32 nan_active_cnt;    /* POPCNT active 64-voxel blocks (0 if !POPCNT_NANMASK) */
 } ScarGpuNdSynthParams;
-SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuNdSynthParams) == 32, "ScarGpuNdSynthParams must be 32 bytes");
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuNdSynthParams) == 48, "ScarGpuNdSynthParams must be 48 bytes");
 
 typedef struct ScarGpuNdProjParams {
     SCAR_ABI_U32 d0;
@@ -336,7 +340,7 @@ typedef struct ScarGpuSci2DEncPrepParams {
     SCAR_ABI_U32 preserve_exact_zeros; /* 0 = off, 1 = on/auto (Option B coastal) */
     SCAR_ABI_U32 num_blocks;
     SCAR_ABI_U32 col_first;            /* 0 = row-first Ruiz, 1 = col-first (>35-decade col spread) */
-    SCAR_ABI_U32 pad0;
+    SCAR_ABI_U32 allow_block_mean;     /* 1 = enable Q8 auto-gated BLOCK_MEAN_F16 (0 when exact_lossless) */
     SCAR_ABI_U32 pad1;
 } ScarGpuSci2DEncPrepParams;
 SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuSci2DEncPrepParams) == 32, "ScarGpuSci2DEncPrepParams must be 32 bytes");
