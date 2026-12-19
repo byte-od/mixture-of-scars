@@ -129,6 +129,11 @@
 #define SCAR_GPU_1D_BLOCK_256                 256u
 #define SCAR_GPU_1D_BLOCK_256_SHIFT           8u
 #define SCAR_METAL_GEMM_O_TILE_ROWS           256u
+#define SCAR_METAL_GEMM_MAX_O_TILES           65535u
+#define SCAR_GEMM_PRE_FLAG_ROW_ZERO           0x0001u
+#define SCAR_GEMM_PRE_FLAG_NEED_2E            0x0002u
+#define SCAR_GEMM_2E_DEADBAND_LO_BITS         0x3F000000u /* 0.5f exact IEEE-754 */
+#define SCAR_GEMM_2E_DEADBAND_HI_BITS         0x3F800000u /* 1.0f exact IEEE-754 */
 #endif
 #ifndef SCAR_BSCALE_SPLIT_THRESH_F32
 #define SCAR_BSCALE_SPLIT_THRESH_F32          1.0e35f
@@ -789,15 +794,15 @@ SCAR_M2E_FN float scar_core_ghost_penalized_score_f32(
 }
 
 SCAR_M2E_FN void scar_core_encode_tau4(float tau_val, SCAR_M2E_THR_PTR(float) out4) {
-    const float pi  = SCAR_P3D_FREQ_PI;
-    const float phi = SCAR_P3D_FREQ_PHI;
+    const float pi_v = SCAR_P3D_FREQ_PI;
+    const float phi  = SCAR_P3D_FREQ_PHI;
     float t = scar_core_sanitize_f32(tau_val);
     if (t < -SCAR_P3D_PT_TRIG_CLAMP) t = -SCAR_P3D_PT_TRIG_CLAMP;
     else if (t > SCAR_P3D_PT_TRIG_CLAMP) t = SCAR_P3D_PT_TRIG_CLAMP;
-    out4[0] = SCAR_M2E_COSF(pi * t);
-    out4[1] = SCAR_M2E_SINF(pi * t);
-    out4[2] = SCAR_M2E_COSF(pi * phi * t);
-    out4[3] = SCAR_M2E_SINF(pi * phi * t);
+    out4[0] = SCAR_M2E_COSF(pi_v * t);
+    out4[1] = SCAR_M2E_SINF(pi_v * t);
+    out4[2] = SCAR_M2E_COSF(pi_v * phi * t);
+    out4[3] = SCAR_M2E_SINF(pi_v * phi * t);
 }
 
 SCAR_M2E_FN int scar_core_popcnt_dir_slot_u64(

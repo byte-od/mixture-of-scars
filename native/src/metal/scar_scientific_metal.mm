@@ -34,7 +34,6 @@
 
 using MetalSci2DGatherParams  = ScarGpuSci2DGatherParams;
 using MetalSci2DQuantParams   = ScarGpuSci2DQuantParams;
-using MetalObliqueProjParams  = ScarGpuObliqueProjParams;
 using MetalNdSynthParams      = ScarGpuNdSynthParams;
 using MetalNdProjParams       = ScarGpuNdProjParams;
 using MetalSzr6UnpackParams   = ScarGpuSzr6UnpackParams;
@@ -182,25 +181,6 @@ static int ensure_metal_sci_context(void) {
     return (g_metal_sci.ready == 1) ? 0 : -1;
 }
 
-static void encode_metal_sci_stage(
-    id<MTLComputeCommandEncoder> enc,
-    id<MTLComputePipelineState> pso,
-    id<MTLBuffer> __strong const* bufs,
-    const NSUInteger* offsets_opt,
-    NSUInteger n_bufs,
-    const void* params,
-    NSUInteger params_len,
-    MTLSize grid_tgs,
-    NSUInteger tg_size
-) {
-    [enc setComputePipelineState:pso];
-    for (NSUInteger i = 0u; i < n_bufs; ++i) {
-        [enc setBuffer:bufs[i] offset:(offsets_opt != NULL ? offsets_opt[i] : 0u) atIndex:i];
-    }
-    [enc setBytes:params length:params_len atIndex:n_bufs];
-    [enc dispatchThreadgroups:grid_tgs threadsPerThreadgroup:MTLSizeMake(tg_size, 1, 1)];
-}
-
 static int commit_metal_sci_cmd(
     id<MTLCommandBuffer> cmd,
     id<MTLComputeCommandEncoder> enc,
@@ -230,7 +210,7 @@ static int dispatch_metal_sci_grid(
     if (!cmd) return -1;
     id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
     if (!enc) return -1;
-    encode_metal_sci_stage(enc, pso, bufs, NULL, n_bufs, params, params_len, grid_tgs, tg_size);
+    scar_metal_encode_stage_common(enc, pso, bufs, NULL, n_bufs, params, params_len, grid_tgs, tg_size);
     return commit_metal_sci_cmd(cmd, enc, NULL, nil, 0u, true);
 }
 
@@ -375,7 +355,7 @@ static void encode_metal_sci2d_decode_into(
         blob_buf, g_metal_sci.buf_e8_lut, g_metal_sci.buf_d4_lut, g_metal_sci.buf_signs64, out_buf
     };
     const NSUInteger offs[5] = { blob_off, 0u, 0u, 0u, 0u };
-    encode_metal_sci_stage(
+    scar_metal_encode_stage_common(
         enc, g_metal_sci.pso_decode, bufs, offs, 5u, &p2d, sizeof(p2d),
         MTLSizeMake((NSUInteger)view->hdr.num_blocks, 1, 1), 64u
     );
@@ -578,35 +558,22 @@ extern "C" int scar_metal_oblique_proj_apply_zerocopy(
         }
         if (!in_buf || !out_buf) return -1;
 
-        MetalObliqueProjParams params;
-        params.dim        = dim;
-        params.num_frames = num_frames;
-        params.eff_rank   = eff_rank;
-        params.pad0       = 0u;
-
-        id<MTLComputePipelineState> pso_tiled = (eff_rank <= 16u)
-            ? g_metal_sci.pso_oblique_proj_tiled32_r16
-            : g_metal_sci.pso_oblique_proj_tiled32;
-        const bool use_tiled32 = (eff_rank <= 64u && num_frames >= 32u &&
-                                  [pso_tiled maxTotalThreadsPerThreadgroup] >= 128u);
-        id<MTLComputePipelineState> pso_use = use_tiled32 ? pso_tiled : g_metal_sci.pso_oblique_proj;
-        NSUInteger grid_x = 0u;
-        NSUInteger tg_x   = 0u;
-        if (use_tiled32) {
-            grid_x = ((NSUInteger)num_frames + 31u) >> 5;
-            tg_x   = 128u;
-        } else {
-            NSUInteger max_tg = [g_metal_sci.pso_oblique_proj maxTotalThreadsPerThreadgroup];
-            tg_x = (dim <= 64u) ? 64u : 128u;
-            if (tg_x > max_tg) tg_x = (max_tg >= 64u) ? 64u : 32u;
-            grid_x = (NSUInteger)num_frames;
-        }
-        id<MTLBuffer> bufs[4] = { uj_buf, ut_buf, in_buf, out_buf };
-        if (dispatch_metal_sci_1d(pso_use, bufs, 4u, &params, sizeof(params), grid_x, tg_x) != 0) {
+        id<MTLCommandBuffer> cmd = [g_metal_sci.queue commandBuffer];
+        if (!cmd) return -1;
+        id<MTLComputeCommandEncoder> enc = [cmd computeCommandEncoder];
+        if (!enc) return -1;
+        if (scar_metal_encode_oblique_proj_into(
+                enc,
+                g_metal_sci.pso_oblique_proj,
+                g_metal_sci.pso_oblique_proj_tiled32_r16,
+                g_metal_sci.pso_oblique_proj_tiled32,
+                uj_buf, 0u, ut_buf, 0u, in_buf, 0u, out_buf, 0u,
+                dim, num_frames, eff_rank) != 0) {
+            [enc endEncoding];
             return -1;
         }
-        if (!out_is_zerocopy) {
-            memcpy(out_d_by_t, [out_buf contents], io_bytes);
+        if (commit_metal_sci_cmd(cmd, enc, out_d_by_t, out_buf, io_bytes, out_is_zerocopy) != 0) {
+            return -1;
         }
     }
     return 0;
@@ -638,7 +605,7 @@ static void encode_metal_nd_decode_into(
     NSUInteger gy = ((NSUInteger)ps.d0 + (SCAR_ND_TILE_T - 1u)) >> SCAR_ND_TILE_T_SHIFT;
     id<MTLBuffer> sbufs[3] = { blob_buf, emap_buf, out_3d_buf };
     const NSUInteger soffs[3] = { nd_off, 0u, 0u };
-    encode_metal_sci_stage(
+    scar_metal_encode_stage_common(
         enc, g_metal_sci.pso_nd_synth_3d, sbufs, soffs, 3u, &ps, sizeof(ps),
         MTLSizeMake(gx, gy, 1), SCAR_ND_TILE_M
     );
@@ -647,7 +614,7 @@ static void encode_metal_nd_decode_into(
         NSUInteger sg = (NSUInteger)scar_core_ceil_div_256_u64((uint64_t)ps.num_3d_spikes);
         id<MTLBuffer> spbufs[2] = { blob_buf, out_3d_buf };
         const NSUInteger spoffs[2] = { nd_off, 0u };
-        encode_metal_sci_stage(
+        scar_metal_encode_stage_common(
             enc, g_metal_sci.pso_nd_spikes_3d, spbufs, spoffs, 2u, &ps, sizeof(ps),
             MTLSizeMake(sg, 1, 1), SCAR_GPU_1D_BLOCK_256
         );
@@ -833,7 +800,7 @@ extern "C" int scar_metal_zarr3_nd_decode_contig_zerocopy(
         NSUInteger ug = (NSUInteger)scar_core_ceil_div_256_u64((uint64_t)up.numel);
         id<MTLBuffer> ubufs[3] = { blob_buf, f32_buf, out_buf };
         const NSUInteger uoffs[3] = { 0u, f32_off, 0u };
-        encode_metal_sci_stage(
+        scar_metal_encode_stage_common(
             enc, g_metal_sci.pso_szr6_unpack, ubufs, uoffs, 3u, &up, sizeof(up),
             MTLSizeMake(ug, 1, 1), SCAR_GPU_1D_BLOCK_256
         );
@@ -841,7 +808,7 @@ extern "C" int scar_metal_zarr3_nd_decode_contig_zerocopy(
         if (!plan.is_raw && up.num_patches > 0u) {
             NSUInteger pg = (NSUInteger)scar_core_ceil_div_256_u64((uint64_t)up.num_patches);
             id<MTLBuffer> pbufs[2] = { blob_buf, out_buf };
-            encode_metal_sci_stage(
+            scar_metal_encode_stage_common(
                 enc, g_metal_sci.pso_szr6_patches, pbufs, NULL, 2u, &up, sizeof(up),
                 MTLSizeMake(pg, 1, 1), SCAR_GPU_1D_BLOCK_256
             );
@@ -959,33 +926,33 @@ static int metal_sci2d_encode_r0_fast(
         id<MTLBuffer> cbufs[9] = {
             src_buf, xwork_buf, g0_buf, zm_buf, nzm_buf, nm_buf, ramax_buf, camax_buf, meta_buf
         };
-        encode_metal_sci_stage(enc, g_metal_sci.pso_enc_classify, cbufs, NULL, 9u, &pp, sizeof(pp), MTLSizeMake(blk_grid, 1, 1), 64u);
+        scar_metal_encode_stage_common(enc, g_metal_sci.pso_enc_classify, cbufs, NULL, 9u, &pp, sizeof(pp), MTLSizeMake(blk_grid, 1, 1), 64u);
 
         id<MTLBuffer> p1bufs[9] = {
             ramax_buf, camax_buf, meta_buf, rm_f16_buf, re_buf, rmq_buf, cm_f16_buf, ce_buf, cmq_buf
         };
-        encode_metal_sci_stage(enc, g_metal_sci.pso_enc_ruiz_p1, p1bufs, NULL, 9u, &pp, sizeof(pp), MTLSizeMake(1, 1, 1), SCAR_GPU_1D_BLOCK_256);
+        scar_metal_encode_stage_common(enc, g_metal_sci.pso_enc_ruiz_p1, p1bufs, NULL, 9u, &pp, sizeof(pp), MTLSizeMake(1, 1, 1), SCAR_GPU_1D_BLOCK_256);
 
         id<MTLBuffer> p2bufs[9] = {
             xwork_buf, rmq_buf, re_buf, ramax_buf, cmq_buf, ce_buf, camax_buf, meta_buf, a2_enc_buf
         };
-        encode_metal_sci_stage(enc, g_metal_sci.pso_enc_ruiz_p2, p2bufs, NULL, 9u, &pp, sizeof(pp), MTLSizeMake(elem_grid, 1, 1), SCAR_GPU_1D_BLOCK_256);
+        scar_metal_encode_stage_common(enc, g_metal_sci.pso_enc_ruiz_p2, p2bufs, NULL, 9u, &pp, sizeof(pp), MTLSizeMake(elem_grid, 1, 1), SCAR_GPU_1D_BLOCK_256);
 
         id<MTLBuffer> f2bufs[8] = {
             a2_enc_buf, meta_buf, rm_f16_buf, re_buf, rmq_buf, cm_f16_buf, ce_buf, cmq_buf
         };
-        encode_metal_sci_stage(enc, g_metal_sci.pso_enc_ruiz_p2_fin, f2bufs, NULL, 8u, &pp, sizeof(pp), MTLSizeMake(1, 1, 1), SCAR_GPU_1D_BLOCK_256);
+        scar_metal_encode_stage_common(enc, g_metal_sci.pso_enc_ruiz_p2_fin, f2bufs, NULL, 8u, &pp, sizeof(pp), MTLSizeMake(1, 1, 1), SCAR_GPU_1D_BLOCK_256);
 
         id<MTLBuffer> abufs[13] = {
             xwork_buf, g0_buf, zm_buf, nm_buf, rmq_buf, re_buf, ramax_buf, cmq_buf, ce_buf, camax_buf,
             blk64_buf, bmean_buf, meta_buf
         };
-        encode_metal_sci_stage(enc, g_metal_sci.pso_enc_ruiz_apply, abufs, NULL, 13u, &pp, sizeof(pp), MTLSizeMake(blk_grid, 1, 1), 64u);
+        scar_metal_encode_stage_common(enc, g_metal_sci.pso_enc_ruiz_apply, abufs, NULL, 13u, &pp, sizeof(pp), MTLSizeMake(blk_grid, 1, 1), 64u);
 
         id<MTLBuffer> ctbufs[6] = {
             g0_buf, zm_buf, nm_buf, blk64_buf, bmean_buf, meta_buf
         };
-        encode_metal_sci_stage(enc, g_metal_sci.pso_enc_center_blk64, ctbufs, NULL, 6u, &pp, sizeof(pp), MTLSizeMake(blk_grid, 1, 1), 64u);
+        scar_metal_encode_stage_common(enc, g_metal_sci.pso_enc_center_blk64, ctbufs, NULL, 6u, &pp, sizeof(pp), MTLSizeMake(blk_grid, 1, 1), 64u);
 
         MetalSci2DQuantParams qp;
         /* emit_g0_mask = 0: never stamp -1.0f on constant non-G0 blocks whose AC residual is 0! */
@@ -994,7 +961,7 @@ static int metal_sci2d_encode_r0_fast(
             blk64_buf, g_metal_sci.buf_e8_lut, g_metal_sci.buf_d4_lut, g_metal_sci.buf_signs64,
             codes_buf, scales_buf, g_metal_sci.buf_dummy64
         };
-        encode_metal_sci_stage(enc, metal_sci_quant_pso(codec_mode), qbufs, NULL, 7u, &qp, sizeof(qp), MTLSizeMake(blk_grid, 1, 1), 64u);
+        scar_metal_encode_stage_common(enc, metal_sci_quant_pso(codec_mode), qbufs, NULL, 7u, &qp, sizeof(qp), MTLSizeMake(blk_grid, 1, 1), 64u);
 
         if (need_rec_bits) {
             MetalSci2DEncRecParams rp;
@@ -1005,7 +972,7 @@ static int metal_sci2d_encode_r0_fast(
                 g0_buf, zm_buf, nzm_buf, nm_buf,
                 rm_f16_buf, re_buf, cm_f16_buf, ce_buf, rec_u_buf
             };
-            encode_metal_sci_stage(enc, g_metal_sci.pso_enc_rec_bits, rbufs, NULL, 16u, &rp, sizeof(rp), MTLSizeMake(blk_grid, 1, 1), 64u);
+            scar_metal_encode_stage_common(enc, g_metal_sci.pso_enc_rec_bits, rbufs, NULL, 16u, &rp, sizeof(rp), MTLSizeMake(blk_grid, 1, 1), 64u);
         }
 
         if (commit_metal_sci_cmd(cmd, enc, NULL, nil, 0u, true) != 0) return -1;

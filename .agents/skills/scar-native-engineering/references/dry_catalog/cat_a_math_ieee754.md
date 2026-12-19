@@ -1,6 +1,6 @@
 # Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`148` Estado 1 + `19` Estado 2 = `167` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`151` Estado 1 + `21` Estado 2 = `172` símbolos (`0` Estado 3)**
 
 ## Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
@@ -58,7 +58,10 @@
 | `SCAR_ND_TILE_T_SHIFT` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Shift `3u` (`1u << 3 == 8`) da geometria de tile temporal 3D em Metal e CUDA |
 | `SCAR_ND_K_TILE` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Tamanho de fatia de posto `32u` na redução `K` dos kernels 3D Tucker em Metal e CUDA |
 | `SCAR_GPU_1D_BLOCK_256` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Tamanho de bloco/threadgroup 1D canônico `256u` nos kernels científicos e de inferência Metal e CUDA |
-| `SCAR_METAL_GEMM_O_TILE_ROWS` | `native/include/scar_math_2e_core.inc` | ObjC++ / MSL | Contrato único de `256u` linhas/tile (`s_yacc[256]`) no despacho 2D de `k_e8_fwht64_ternary_gemm` |
+| `SCAR_METAL_GEMM_O_TILE_ROWS` | `native/include/scar_math_2e_core.inc` | ObjC++ / MSL | Contrato único de `256u` linhas/tile (`s_yacc[256]`) no despacho 2D de `k_e8_fwht64_ternary_gemm` e `k_e8_fwht64_ternary_gemm_pre` |
+| `SCAR_METAL_GEMM_MAX_O_TILES` | `native/include/scar_math_2e_core.inc` | ObjC++ / MSL | Limite máximo portátil `65535u` de tiles de saída `o_tiles` em despacho 2D Metal (`4×`) |
+| `SCAR_GEMM_PRE_FLAG_ROW_ZERO` | `native/include/scar_math_2e_core.inc` | ObjC++ / MSL | Flag `0x0001u` de linha nula/inativa em `ScarGpuGemmPreMeta` (`5×`) |
+| `SCAR_GEMM_PRE_FLAG_NEED_2E` | `native/include/scar_math_2e_core.inc` | ObjC++ / MSL | Flag `0x0002u` de escala `2^E` FTZ-imune ativa em `ScarGpuGemmPreMeta` (`4×`) |
 | `scar_core_nd_tiles_128x8_u64` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Cálculo de grade `(ceil(M/128), ceil(T/8))` 64-bit overflow-safe compartilhado por Metal e CUDA |
 | `scar_core_ceil_div_256_u64` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Cálculo de blocos 1D `ceil(n / 256)` 64-bit overflow-safe compartilhado por Metal e CUDA |
 | `SCAR_FLT_TRUE_MIN_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | `2^-149` em FP64 para pisos monotônicos |
@@ -165,6 +168,8 @@
 | `SCAR_SCI2D_RUIZ_ID_LO_F64` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`0.25`, `1×` interno em `scar_sci2d_ruiz_equilibrate_elem_f64`; promover no 2º consumidor direto) |
 | `SCAR_SCI2D_RUIZ_ID_HI_F64` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`4.0`, `1×` interno em `scar_sci2d_ruiz_equilibrate_elem_f64`; promover no 2º consumidor direto) |
 | `SCAR_GPU_1D_BLOCK_256_SHIFT` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`8u`, `1×` interno em `scar_core_ceil_div_256_u64`; promover no 2º consumidor direto) |
+| `SCAR_GEMM_2E_DEADBAND_LO_BITS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0x3F000000u` = `0.5f`, limite inferior da banda morta `2^E` em `msl_e8_gemm_row_2e_prep`) |
+| `SCAR_GEMM_2E_DEADBAND_HI_BITS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0x3F800000u` = `1.0f`, limite superior da banda morta `2^E` em `msl_e8_gemm_row_2e_prep`) |
 | `SCAR_MSL_FTZ_SAFE_EXP_MAX` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`118`, `2×` interno em `msl_scale_2e_ftz_safe`; promover no 2º uso direto) |
 | `SCAR_MSL_ND_HUGE_MAG_BITS` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`0x47800000u` = `2^+16`, `1×` interno em `msl_nd_range_flags_f32`) |
 | `SCAR_MSL_ND_TINY_MAG_BITS` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`0x2B800000u` = `2^-40`, `1×` interno em `msl_nd_range_flags_f32`) |

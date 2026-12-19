@@ -1,6 +1,6 @@
 # Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`58` Estado 1 + `35` Estado 2 = `93` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`79` Estado 1 + `33` Estado 2 = `112` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
@@ -65,6 +65,27 @@
 | `msl_fwht64_tg` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Transformada `FWHT-64` cooperativa em threadgroup (`4×` em MSL) |
 | `msl_unscale_bilateral_2e_f32` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Unscale bilateral 0-ULP FP64-equivalente `uint64` puro (`2×` em MSL) |
 | `msl_tg_cdf_tile_step` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Passo cooperativo de varredura CDF por tile `Tsallis-1.5 + Noble-8 QMC` (`2×` em MSL: readout + `Ghost-Jump`) |
+| `SCAR_METAL_GEMM_DIRECT_N_MAX` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Limiar `64u` de linhas para despacho 2D + pré-estágio 1-TG Zero-Sync em `scar_metal_infer.mm` (`3×`) |
+| `SCAR_METAL_ZC_HARD_WIN_CAP_BYTES` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Teto rígido `2 GiB` por janela `MTLBuffer bytesNoCopy` multi-janela `mmap` (`7×`) |
+| `SCAR_METAL_ZC_MAX_WINDOWS` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Teto anti-DoS `4096u` de janelas `MTLBuffer` por arquivo mapeado (`3×`) |
+| `scar_metal_clamped_tg_256` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Clamp portátil de `SCAR_GPU_1D_BLOCK_256` ao múltiplo de `threadExecutionWidth <= maxTotalThreadsPerThreadgroup` (`19×`) |
+| `scar_metal_encode_stage_common` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Codificador único 1D/2D de estágio de pipeline com offsets explícitos (`16×` em `scar_metal_loader.h` + `scar_scientific_metal.mm`) |
+| `scar_metal_encode_oblique_proj_into` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Encoder Zero-Sync do projetor oblíquo `Behrens–Scharf`/`GoldenSlice` em `MTLComputeCommandEncoder` existente (`6×`) |
+| `ScarMetalZcSpan` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Descritor de intervalo `(off, len)` para fatiamento multi-janela sem partir tensores (`11×`) |
+| `ScarMetalZcWindow` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Janela `16 KiB`-alinhada `[start_off, end_off)` + `__strong id<MTLBuffer>` Zero-Copy (`7×`) |
+| `ScarMetalZeroCopyFile` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Contêiner RAII ARC-safe de `mmap` multi-janela `<= min(maxBufferLength/2, 2 GiB)` (`17×`) |
+| `scar_metal_zc_default_window_cap` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Fonte única do teto padrão de janela `min(maxBufferLength/2, 2 GiB)` alinhado a `page_sz` (`4×`) |
+| `scar_metal_zc_parse_env_window_bytes` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Parser estrito (somente dígitos, fail-closed) do override `SCAR_METAL_ZC_WINDOW_BYTES` (`6×`) |
+| `scar_metal_zc_mmap_open` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Abertura `mmap` preservando `MAP_SHARED` (`.uscar v2` GDPR/RRR) e `scar_mmap_open` (`5×`) |
+| `scar_metal_zc_attach_single_window` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Anexo monolítico Zero-Copy `<= maxBufferLength` para `.uscar v2` e arquivos pequenos (`4×`) |
+| `scar_metal_zc_attach_windows` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Empacotador guloso `16 KiB`-alinhado de janelas `MTLBuffer` sem partir descritores (`4×`) |
+| `scar_metal_zc_resolve` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Resolvedor $\mathcal{O}(\log W)$ `lower_bound` overflow-safe `(byte_off, byte_len) -> (MTLBuffer, rel_off)` (`10×`) |
+| `msl_e8_gemm_n_active` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Contador único de linhas ativas por `tier_slot` compartilhado pelos 3 kernels GEMM `E8+Ternário` (`4×`) |
+| `msl_e8_gemm_load_e8_lut_tg` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Carga cooperativa da LUT canônica `E8` em `half4` SRAM (`stride=3`, `3×` em MSL: fundido + pré-estagiado) |
+| `msl_e8_gemm_row_2e_prep` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Preparador FTZ-imune `2^E` de linha sanitizando `NaN`/`±Inf` antes do `uint` bit-max (`3×` em MSL: fundido + pré-estágio) |
+| `msl_e8_gemm_fwht64_tile_tg` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template único `<EmitHalf>` `FWHT-64` por tile + normalização `2^E` por bloco-64 em `half2` (`3×` em MSL) |
+| `msl_e8_gemm_a_tern_accum_tg` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template único `<ZPtr>` acumulador `A_tern @ s_xrot` (SRAM `s_ztern` + device `pre_ztern`, `3×` em MSL) |
+| `msl_e8_gemm_b_tern_accum_tile` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Epílogo único `B_tern @ s_ztern` compartilhado por GEMM fundido e consumidor pré-estagiado (`3×` em MSL) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -81,10 +102,9 @@
 | `msl_sci2d_frexp_prod_f32` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (split `frexp` FTZ-imune `(v_lat * bscale) -> (m, e)`, `2×` local em `decode_one_block64` & `enc_rec_bits`) |
 | `ScarMetalWorkspaceLayout` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (se `scar_scientific_metal.mm` compartilhar layout de sequência) |
 | `scar_metal_compute_ws_layout` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (se `scar_scientific_metal.mm` compartilhar layout de sequência) |
+| `msl_e8_octad4_dot_h4` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (FMA `half4` por octade com promoção imediata `float4`, `1×` em `k_e8_fwht64_ternary_gemm_pre`; promover no 2º consumidor MSL) |
+| `scar_metal_runtime_allocated_bytes` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (subtração saturante `currentAllocatedSize - total_window_bytes` para teto `1.5 GiB` de buffers ativos, `8×` local em `scar_metal_infer.mm`) |
 | `kMetalBusArenaMagic` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (constante magic `0x534341524D544C31ULL` (`"SCARMTL1"`) da arena `ScarBusStateO1` Metal, `3×` local) |
-| `kMetalGemmDirectNMax` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (limiar `64u` de tokens para despacho direto 2D `(N_max, o_tiles)` Zero-Sync em `scar_metal_infer.mm`, `1×` local) |
-| `kMetalGemmMaxTargetTgs` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (teto-alvo `256u` de threadgroups 2D em `k_e8_fwht64_ternary_gemm`, `1×` local em `scar_metal_infer.mm`) |
-| `metal_clamped_tg_256` | `native/src/metal/scar_metal_infer.mm` | `native/src/metal/scar_metal_loader.h` (clamp portátil de `SCAR_GPU_1D_BLOCK_256` ao múltiplo de `threadExecutionWidth <= maxTotalThreadsPerThreadgroup`, `5×` local em `scar_metal_infer.mm`) |
 | `kSciMetalKernelNames` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (tabela única dos 20 nomes de kernels científicos Metal, local em `scar_scientific_metal.mm`) |
 | `kSciMetalKernelCount` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (contagem derivável `sizeof(kSciMetalKernelNames)/sizeof(...)` = `20`, local em `scar_scientific_metal.mm`) |
 | `kMetalSciGridStrideCap` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (teto `512u` de threadgroups persistentes grid-stride Metal, local em `scar_scientific_metal.mm`) |
@@ -92,8 +112,7 @@
 | `metal_sci_quant_pso` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (seletor `pso_quant_e8`/`pso_quant` por `codec_mode`, `2×` local em `scar_scientific_metal.mm`) |
 | `bind_or_copy_blob_view_buf` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (binding Zero-Copy/copy seguro de `ScarBlockViewV6`, `2×` local em `scar_scientific_metal.mm`) |
 | `bind_or_stage_mtl_buffer` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (binding unificado RO/RW Zero-Copy/staging seguro em Metal, `20×` local em `scar_scientific_metal.mm`) |
-| `encode_metal_sci_stage` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (codificador 1D/2D de estágio de pipeline em `MTLCommandBuffer` compartilhado, `6×` local em `scar_scientific_metal.mm`) |
-| `commit_metal_sci_cmd` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (commit/wait/verificação fail-closed único de `MTLCommandBuffer` científico, `4×` local em `scar_scientific_metal.mm`) |
+| `commit_metal_sci_cmd` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (commit/wait/verificação fail-closed único de `MTLCommandBuffer` científico, `5×` local em `scar_scientific_metal.mm`) |
 | `dispatch_metal_sci_grid` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (helper single-command-buffer 2D de despacho científico em Metal, `2×` local em `scar_scientific_metal.mm`) |
 | `dispatch_metal_sci_1d` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (helper single-command-buffer 1D delegando a `dispatch_metal_sci_grid`, `3×` local em `scar_scientific_metal.mm`) |
 | `encode_metal_sci2d_decode_into` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (encadeamento de decode `SC2DSCAR v2` em `MTLCommandBuffer` compartilhado para 2D/3D/SZR6, `3×` local em `scar_scientific_metal.mm`) |

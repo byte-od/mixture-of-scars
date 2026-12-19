@@ -61,6 +61,15 @@ typedef struct ScarGpuGemmParams {
 } ScarGpuGemmParams;
 SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuGemmParams) == 32, "ScarGpuGemmParams must be 32 bytes");
 
+/* Wave 6B: Per-row metadata emitted by 1-TG GEMM pre-stage (FTZ-immune 2^E scale + flags) */
+typedef struct ScarGpuGemmPreMeta {
+    float        inv_s1;
+    float        inv_s2;
+    SCAR_ABI_I32 row_e;        /* exact binary exponent E where amax in [2^E, 2^(E+1)) (0 in deadband) */
+    SCAR_ABI_U32 flags;        /* SCAR_GEMM_PRE_FLAG_ROW_ZERO | SCAR_GEMM_PRE_FLAG_NEED_2E */
+} ScarGpuGemmPreMeta;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuGemmPreMeta) == 16, "ScarGpuGemmPreMeta must be 16 bytes");
+
 typedef struct ScarGpuBusParams {
     SCAR_ABI_U32 B;
     SCAR_ABI_U32 d_form;

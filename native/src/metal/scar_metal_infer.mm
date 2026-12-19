@@ -45,38 +45,27 @@
 
 namespace {
 
-constexpr size_t   kMetalHardCapBytes     = 1536ULL * 1024ULL * 1024ULL; /* Hard 1.5 GiB Unified Memory cap */
+constexpr size_t   kMetalHardCapBytes     = 1536ULL * 1024ULL * 1024ULL; /* Hard 1.5 GiB active runtime Unified Memory cap */
 constexpr size_t   kPointFlow3DMaxWsBytes = SCAR_P3D_MAX_WS_BYTES;       /* Hard 4.0 MiB PointScarFlow 3D cap */
 constexpr uint64_t kMetalBusArenaMagic    = 0x534341524D544C31ULL;       /* "SCARMTL1" */
-constexpr uint32_t kMetalGemmDirectNMax   = 64u;                         /* Use 2D (N_max, o_tiles) direct grid for low-batch decode/prefill */
-constexpr uint32_t kMetalGemmMaxTargetTgs = 256u;                        /* Target total threadgroups across Apple Silicon GPU cores */
-
-static inline NSUInteger metal_clamped_tg_256(id<MTLComputePipelineState> pso) {
-    NSUInteger max_tg = pso ? [pso maxTotalThreadsPerThreadgroup] : (NSUInteger)SCAR_GPU_1D_BLOCK_256;
-    NSUInteger tg = (max_tg < (NSUInteger)SCAR_GPU_1D_BLOCK_256) ? max_tg : (NSUInteger)SCAR_GPU_1D_BLOCK_256;
-    NSUInteger sg_w = (pso && [pso threadExecutionWidth] > 0u) ? [pso threadExecutionWidth] : 32u;
-    if (tg >= sg_w) tg = (tg / sg_w) * sg_w;
-    return (tg > 0u) ? tg : 1u;
-}
 
 /* ============================================================================
- * 1. Host <-> MSL Constant Structs (Single-Source from scar_gpu_abi_structs.inc)
+ * 1. Host <-> MSL Constant Structs (Single-Source via scar_metal_loader.h -> scar_gpu_abi_structs.inc)
  * ============================================================================ */
 
-#include "scar_gpu_abi_structs.inc"
-
-using HostIndirectArgs    = ScarGpuIndirectArgs;
-using HostFrontendParams  = ScarGpuFrontendParams;
-using HostGemmParams      = ScarGpuGemmParams;
-using HostBusParams       = ScarGpuBusParams;
-using HostFlowPrepParams  = ScarGpuFlowPrepParams;
-using HostCayleyMosParams = ScarGpuCayleyMosParams;
-using HostMixerParams     = ScarGpuMixerParams;
-using HostHeadParams      = ScarGpuHeadParams;
-using HostPoint3DParams   = ScarGpuPoint3DParams;
+using HostIndirectArgs     = ScarGpuIndirectArgs;
+using HostFrontendParams   = ScarGpuFrontendParams;
+using HostGemmParams       = ScarGpuGemmParams;
+using HostGemmPreMeta      = ScarGpuGemmPreMeta;
+using HostBusParams        = ScarGpuBusParams;
+using HostFlowPrepParams   = ScarGpuFlowPrepParams;
+using HostCayleyMosParams  = ScarGpuCayleyMosParams;
+using HostMixerParams      = ScarGpuMixerParams;
+using HostHeadParams       = ScarGpuHeadParams;
+using HostPoint3DParams    = ScarGpuPoint3DParams;
 using HostUscarQueryParams = ScarGpuUscarQueryParams;
-using HostGjCayleyParams  = ScarGpuGjCayleyParams;
-using HostGhostJumpParams = ScarGpuGhostJumpParams;
+using HostGjCayleyParams   = ScarGpuGjCayleyParams;
+using HostGhostJumpParams  = ScarGpuGhostJumpParams;
 
 /* Uses canonical ScarGhostArenaHeader & scar_ghost_arena_verify_header from scar_operator_core.h (ADV-04) */
 
@@ -87,122 +76,6 @@ struct MetalBusArenaPrefix {
     uint64_t  reserved[5];
 };
 static_assert(sizeof(MetalBusArenaPrefix) == 64, "MetalBusArenaPrefix must be 64 bytes");
-
-struct ZeroCopyMappedFile {
-    void*         mmap_ptr       = nullptr;
-    size_t        file_len       = 0;
-    size_t        aligned_len    = 0;
-    int           fd             = -1;
-    int           used_scar_mmap = 0;
-    ScarMmapView  scar_view      = {nullptr, 0, -1, 0};
-    id<MTLBuffer> mtl_buf        = nil;
-
-    void release_all() {
-        mtl_buf = nil;
-        if (used_scar_mmap) {
-            scar_mmap_close(&scar_view);
-            used_scar_mmap = 0;
-            mmap_ptr = nullptr;
-            file_len = 0;
-            aligned_len = 0;
-            fd = -1;
-        } else {
-            if (mmap_ptr != nullptr && mmap_ptr != MAP_FAILED && aligned_len > 0) {
-                ::munmap(mmap_ptr, aligned_len);
-            }
-            if (fd >= 0) {
-                ::close(fd);
-            }
-            mmap_ptr = nullptr;
-            file_len = 0;
-            aligned_len = 0;
-            fd = -1;
-        }
-    }
-};
-
-static int map_file_zero_copy_metal(
-    id<MTLDevice> device,
-    const char* path,
-    bool prefer_shared_map,
-    ZeroCopyMappedFile* out_zc
-) {
-    if (!device || !path || !out_zc) return -1;
-    out_zc->release_all();
-
-    const size_t page_sz = (size_t)getpagesize(); /* 16384 on arm64 Apple Silicon */
-
-    ScarMmapView v = {nullptr, 0, -1, 0};
-    if (scar_mmap_open(path, 0, &v) != 0 || v.base_ptr == nullptr || v.byte_len == 0) {
-        return -2;
-    }
-    const size_t raw_len = v.byte_len;
-    const size_t aligned_len = (raw_len + page_sz - 1ULL) & ~(page_sz - 1ULL);
-
-    if (!prefer_shared_map &&
-        v.byte_len == aligned_len &&
-        (((uintptr_t)v.base_ptr & (page_sz - 1ULL)) == 0ULL)) {
-        id<MTLBuffer> buf = [device newBufferWithBytesNoCopy:v.base_ptr
-                                                      length:(NSUInteger)aligned_len
-                                                     options:MTLResourceStorageModeShared
-                                                 deallocator:nil];
-        if (buf != nil && [buf contents] == v.base_ptr) {
-            out_zc->mmap_ptr       = v.base_ptr;
-            out_zc->file_len       = raw_len;
-            out_zc->aligned_len    = aligned_len;
-            out_zc->fd             = v.fd;
-            out_zc->used_scar_mmap = 1;
-            out_zc->scar_view      = v;
-            out_zc->mtl_buf        = buf;
-            return 0;
-        }
-    }
-    scar_mmap_close(&v);
-
-    uint64_t chk_sz64 = 0ULL;
-    int fd = scar_open_regular_fd(path, 0, &chk_sz64);
-    if (fd < 0) return -3;
-    if (chk_sz64 == 0ULL || chk_sz64 != (uint64_t)raw_len) {
-        ::close(fd);
-        return -3;
-    }
-
-    void* ptr = MAP_FAILED;
-    if (prefer_shared_map) {
-        ptr = ::mmap(nullptr, aligned_len, PROT_READ, MAP_SHARED, fd, 0);
-    }
-    if (ptr == MAP_FAILED) {
-        ptr = ::mmap(nullptr, aligned_len, PROT_READ, MAP_PRIVATE, fd, 0);
-    }
-    if (ptr == MAP_FAILED || ptr == nullptr) {
-        ::close(fd);
-        return -4;
-    }
-
-    if (((uintptr_t)ptr & (page_sz - 1ULL)) != 0ULL) {
-        ::munmap(ptr, aligned_len);
-        ::close(fd);
-        return -5;
-    }
-
-    id<MTLBuffer> buf = [device newBufferWithBytesNoCopy:ptr
-                                                  length:(NSUInteger)aligned_len
-                                                 options:MTLResourceStorageModeShared
-                                             deallocator:nil];
-    if (buf == nil || [buf contents] != ptr) {
-        ::munmap(ptr, aligned_len);
-        ::close(fd);
-        return -6;
-    }
-
-    out_zc->mmap_ptr       = ptr;
-    out_zc->file_len       = raw_len;
-    out_zc->aligned_len    = aligned_len;
-    out_zc->fd             = fd;
-    out_zc->used_scar_mmap = 0;
-    out_zc->mtl_buf        = buf;
-    return 0;
-}
 
 static bool verify_uscar_v2_header_and_bounds(const uint8_t* base, size_t byte_len, UScarHeaderV2* out_hdr) {
     if (!base || byte_len < sizeof(UScarHeaderV2)) return false;
@@ -215,13 +88,17 @@ static bool verify_uscar_v2_header_and_bounds(const uint8_t* base, size_t byte_l
     return true;
 }
 
-/* Single-source Metal AOT/JIT loader shared via scar_metal_loader.h (PAIR-03) */
+/* Single-source Metal AOT/JIT loader shared via scar_metal_loader.h (PAIR-03 / Wave 6B required_fns) */
 static id<MTLLibrary> load_scar_metal_library(id<MTLDevice> device) {
+    NSArray<NSString*>* req_fns = @[
+        @"k_e8_fwht64_gemm_prestage",
+        @"k_e8_fwht64_ternary_gemm_pre"
+    ];
     return scar_metal_load_library_common(
         device,
         (const void*)&load_scar_metal_library,
         "ScarMetalEngine",
-        nil
+        req_fns
     );
 }
 
@@ -236,13 +113,15 @@ struct ScarMetalEngine {
     id<MTLCommandQueue> queue  = nil;
     id<MTLLibrary>      lib    = nil;
 
-    /* 23 Compute Pipeline States */
+    /* 25 Compute Pipeline States (incl. Wave 6B 1-TG GEMM Pre-Stage & Pre-Staged Consumer) */
     id<MTLComputePipelineState> pso_frontend_waves       = nil;
     id<MTLComputePipelineState> pso_frontend_reflex      = nil;
     id<MTLComputePipelineState> pso_f2_scan_batch        = nil;
     id<MTLComputePipelineState> pso_f2_csr_partition     = nil;
     id<MTLComputePipelineState> pso_f2_pool_pulses       = nil;
     id<MTLComputePipelineState> pso_e8_ternary_gemm      = nil;
+    id<MTLComputePipelineState> pso_e8_gemm_prestage     = nil;
+    id<MTLComputePipelineState> pso_e8_gemm_pre          = nil;
     id<MTLComputePipelineState> pso_pack_qkv_in          = nil;
     id<MTLComputePipelineState> pso_bus_prep_qkv_tri     = nil;
     id<MTLComputePipelineState> pso_scache_bus_scan      = nil;
@@ -261,8 +140,8 @@ struct ScarMetalEngine {
     id<MTLComputePipelineState> pso_gj_readout_step      = nil;
     id<MTLComputePipelineState> pso_gj_seed_broadcast    = nil;
 
-    ZeroCopyMappedFile  sfield_zc;
-    ZeroCopyMappedFile  uscar_zc;
+    ScarMetalZeroCopyFile sfield_zc;
+    ScarMetalZeroCopyFile uscar_zc;
     int                 has_uscar          = 0;
     int                 zero_copy_verified = 0;
 
@@ -342,6 +221,16 @@ struct ScarMetalEngine {
     id<MTLBuffer>       gj_ws_buf      = nil;
     size_t              gj_ws_cap      = 0;
 
+    /* Wave 6B: Load-time pre-allocated 1-TG GEMM Pre-Stage scratch (O(1) in T, <= ~1 MiB) */
+    id<MTLBuffer>       gemm_pre_buf        = nil;
+    size_t              gemm_pre_off_meta   = 0;
+    size_t              gemm_pre_off_xrot   = 0;
+    size_t              gemm_pre_off_blk_sc = 0;
+    size_t              gemm_pre_off_ztern  = 0;
+    uint32_t            gemm_pre_max_n      = 0;
+    uint32_t            gemm_pre_max_i      = 0;
+    uint32_t            gemm_pre_max_rs     = 0;
+
     /* Dynamic organ telemetry accumulated from the last scar_metal_forward_sequence call (0 extra GPU syncs) */
     uint64_t            last_g0_pulses  = 0;
     uint64_t            last_s1_pulses  = 0;
@@ -381,23 +270,34 @@ static Point3DWsLayout compute_p3d_ws_layout(uint32_t dw, uint32_t max_chunk_pts
     return l;
 }
 
+/* Single-source active runtime GPU bytes (saturating subtraction of demand-paged Zero-Copy mmap windows!) */
+static size_t scar_metal_runtime_allocated_bytes(const ScarMetalEngine* eng) {
+    if (!eng || eng->device == nil) return 0ULL;
+    const size_t cur = (size_t)[eng->device currentAllocatedSize];
+    const size_t sf_zc = eng->sfield_zc.total_window_bytes();
+    const size_t us_zc = eng->uscar_zc.total_window_bytes();
+    const size_t zc = (sf_zc > SIZE_MAX - us_zc) ? SIZE_MAX : (sf_zc + us_zc);
+    return (cur > zc) ? (cur - zc) : 0ULL;
+}
+
 static int ensure_grow_buffer(
-    id<MTLDevice> dev,
+    const ScarMetalEngine* eng,
     __strong id<MTLBuffer>& buf,
     size_t& cap,
     size_t need_bytes
 ) {
+    if (!eng || eng->device == nil) return -1;
     size_t req = SCAR_ALIGN64(need_bytes > 0 ? need_bytes : 64ULL);
     if (buf != nil && req <= cap) return 0;
     size_t prev_len = (buf != nil) ? (size_t)[buf length] : 0ULL;
-    size_t cur_dev  = (size_t)[dev currentAllocatedSize];
-    size_t base_dev = (cur_dev > prev_len) ? (cur_dev - prev_len) : 0ULL;
-    if (req > kMetalHardCapBytes || (base_dev + req) > kMetalHardCapBytes) {
+    size_t cur_rt   = scar_metal_runtime_allocated_bytes(eng);
+    size_t base_rt  = (cur_rt > prev_len) ? (cur_rt - prev_len) : 0ULL;
+    if (req > kMetalHardCapBytes || base_rt > (kMetalHardCapBytes - req)) {
         return -1;
     }
     buf = nil;
     cap = 0;
-    id<MTLBuffer> nb = [dev newBufferWithLength:(NSUInteger)req options:MTLResourceStorageModeShared];
+    id<MTLBuffer> nb = [eng->device newBufferWithLength:(NSUInteger)req options:MTLResourceStorageModeShared];
     if (nb == nil) return -1;
     buf = nb;
     cap = req;
@@ -606,11 +506,11 @@ static int ensure_workspace_capacity(ScarMetalEngine* eng, uint32_t B, uint32_t 
         return -1;
     }
 
-    /* Enforce strict 1.5 GiB Mac Unified Memory anti-OOM ceiling */
+    /* Enforce strict 1.5 GiB Mac Unified Memory anti-OOM ceiling on active runtime buffers */
     size_t prev_ws_bytes = (eng->ws_buf != nil) ? (size_t)[eng->ws_buf length] : 0ULL;
-    size_t cur_dev_bytes = (size_t)[eng->device currentAllocatedSize];
-    size_t base_dev_bytes = (cur_dev_bytes > prev_ws_bytes) ? (cur_dev_bytes - prev_ws_bytes) : 0ULL;
-    if (lay.total_bytes > kMetalHardCapBytes || (base_dev_bytes + lay.total_bytes) > kMetalHardCapBytes) {
+    size_t cur_rt_bytes  = scar_metal_runtime_allocated_bytes(eng);
+    size_t base_rt_bytes = (cur_rt_bytes > prev_ws_bytes) ? (cur_rt_bytes - prev_ws_bytes) : 0ULL;
+    if (lay.total_bytes > kMetalHardCapBytes || base_rt_bytes > (kMetalHardCapBytes - lay.total_bytes)) {
         return -1;
     }
 
@@ -638,14 +538,21 @@ static void bind_sfield_or_zero(
     NSUInteger buf_idx
 ) {
     auto it = eng->desc_by_lid.find(lid);
-    if (it != eng->desc_by_lid.end()) {
-        [enc setBuffer:eng->sfield_zc.mtl_buf offset:(NSUInteger)it->second.byte_offset atIndex:buf_idx];
-    } else {
-        [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:buf_idx];
+    if (it != eng->desc_by_lid.end() && it->second.byte_len > 0ULL) {
+        id<MTLBuffer> wbuf = nil;
+        NSUInteger woff = 0u;
+        if (scar_metal_zc_resolve(&eng->sfield_zc,
+                                  (size_t)it->second.byte_offset,
+                                  (size_t)it->second.byte_len,
+                                  &wbuf, &woff) == 0 && wbuf != nil) {
+            [enc setBuffer:wbuf offset:woff atIndex:buf_idx];
+            return;
+        }
     }
+    [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:buf_idx];
 }
 
-static void encode_e8_ternary_gemm_slice(
+static bool encode_e8_ternary_gemm_slice(
     id<MTLComputeCommandEncoder> enc,
     ScarMetalEngine* eng,
     uint16_t lid_e8,
@@ -659,25 +566,57 @@ static void encode_e8_ternary_gemm_slice(
     size_t y_off,
     uint32_t N_max,
     uint32_t use_indirect,
-    uint32_t tier_slot
+    uint32_t tier_slot,
+    bool reuse_prestage = false
 ) {
+    if (tier_slot > 3u) return false;
     auto it_e8 = eng->desc_by_lid.find(lid_e8);
-    if (it_e8 == eng->desc_by_lid.end()) return;
+    if (it_e8 == eng->desc_by_lid.end()) return false;
     const ScarTensorDescV9& d_e8 = it_e8->second;
-    if (num_rows_o == 0u || row0 > d_e8.rows || num_rows_o > (d_e8.rows - row0)) return;
+    if (num_rows_o == 0u || row0 > d_e8.rows || num_rows_o > (d_e8.rows - row0) ||
+        d_e8.cols == 0u || (d_e8.cols & 63u) != 0u) {
+        return false;
+    }
 
-    uint32_t r_s = 0;
+    uint32_t r_s = 0u;
     auto it_ta = eng->desc_by_lid.find(lid_ta);
     auto it_tb = eng->desc_by_lid.find(lid_tb);
-    if (d_e8.rank > 0u && lid_ta != 0 && lid_tb != 0 &&
+    if (d_e8.rank > 0u && lid_ta != 0u && lid_tb != 0u &&
         it_ta != eng->desc_by_lid.end() && it_tb != eng->desc_by_lid.end()) {
         r_s = d_e8.rank;
     }
 
-    const size_t e8_off = (size_t)d_e8.byte_offset + (size_t)row0 * (size_t)(d_e8.cols >> 3);
-    const size_t tb_off = (r_s > 0u)
-        ? ((size_t)it_tb->second.byte_offset + (size_t)row0 * (size_t)scar_ternary_row_bytes(r_s))
-        : 0ULL;
+    const size_t e8_row_bytes = (size_t)(d_e8.cols >> 3u);
+    size_t e8_slice_off_delta = 0u, e8_slice_len = 0u;
+    if (scar_checked_mul_sz((size_t)row0, e8_row_bytes, &e8_slice_off_delta) != 0 ||
+        scar_checked_mul_sz((size_t)num_rows_o, e8_row_bytes, &e8_slice_len) != 0 ||
+        e8_slice_len == 0u) {
+        return false;
+    }
+    const size_t e8_off = (size_t)d_e8.byte_offset + e8_slice_off_delta;
+
+    id<MTLBuffer> e8_buf = nil;
+    NSUInteger    e8_rel = 0u;
+    if (scar_metal_zc_resolve(&eng->sfield_zc, e8_off, e8_slice_len, &e8_buf, &e8_rel) != 0 || e8_buf == nil) {
+        return false;
+    }
+
+    id<MTLBuffer> ta_buf = eng->zero_pad_buf;
+    NSUInteger    ta_rel = 0u;
+    id<MTLBuffer> tb_buf = eng->zero_pad_buf;
+    NSUInteger    tb_rel = 0u;
+    if (r_s > 0u) {
+        const size_t tb_row_bytes = (size_t)scar_ternary_row_bytes(r_s);
+        size_t tb_slice_off_delta = 0u, tb_slice_len = 0u;
+        if (scar_checked_mul_sz((size_t)row0, tb_row_bytes, &tb_slice_off_delta) != 0 ||
+            scar_checked_mul_sz((size_t)num_rows_o, tb_row_bytes, &tb_slice_len) != 0 ||
+            tb_slice_len == 0u ||
+            scar_metal_zc_resolve(&eng->sfield_zc, (size_t)it_ta->second.byte_offset, (size_t)it_ta->second.byte_len, &ta_buf, &ta_rel) != 0 ||
+            scar_metal_zc_resolve(&eng->sfield_zc, (size_t)it_tb->second.byte_offset + tb_slice_off_delta, tb_slice_len, &tb_buf, &tb_rel) != 0 ||
+            ta_buf == nil || tb_buf == nil) {
+            return false;
+        }
+    }
 
     HostGemmParams gp = {};
     gp.N_max        = N_max;
@@ -689,53 +628,96 @@ static void encode_e8_ternary_gemm_slice(
     gp.use_indirect = use_indirect;
     gp.tier_slot    = tier_slot;
 
+    const uint32_t n_grid_x = (N_max > 0u) ? N_max : 1u;
+    const uint32_t max_o_tiles = (num_rows_o + (SCAR_METAL_GEMM_O_TILE_ROWS - 1u)) / SCAR_METAL_GEMM_O_TILE_ROWS;
+    /* Wave 6B: Remove obsolete 256-TG cap so s_yacc[256] stays active across unlimited output tiles (<= 65535)! */
+    uint32_t o_tiles = 1u;
+    if ((tier_slot == 0u || n_grid_x <= SCAR_METAL_GEMM_DIRECT_N_MAX) && max_o_tiles > 1u) {
+        o_tiles = (max_o_tiles <= SCAR_METAL_GEMM_MAX_O_TILES) ? max_o_tiles : SCAR_METAL_GEMM_MAX_O_TILES;
+    }
+
+    id<MTLBuffer> idx_buf = (tier_slot == 0u) ? eng->zero_pad_buf : eng->ws_buf;
+    NSUInteger    idx_off = (tier_slot == 0u) ? 0u : (NSUInteger)((tier_slot == 2u) ? eng->off_idx_s2 : eng->off_idx_s12);
+    id<MTLBuffer> tc_buf  = (tier_slot == 0u) ? eng->zero_pad_buf : eng->ws_buf;
+    NSUInteger    tc_off  = (tier_slot == 0u) ? 0u : (NSUInteger)eng->off_tier_counts;
+
+    const bool can_prestage = (o_tiles > 1u) &&
+                              (max_o_tiles <= SCAR_METAL_GEMM_MAX_O_TILES) &&
+                              (eng->gemm_pre_buf != nil) &&
+                              (eng->pso_e8_gemm_prestage != nil) &&
+                              (eng->pso_e8_gemm_pre != nil) &&
+                              (n_grid_x <= eng->gemm_pre_max_n) &&
+                              (d_e8.cols <= eng->gemm_pre_max_i) &&
+                              (r_s <= eng->gemm_pre_max_rs);
+
+    if (can_prestage) {
+        if (!reuse_prestage) {
+            const NSUInteger pre_tg = scar_metal_clamped_tg_256(eng->pso_e8_gemm_prestage);
+            [enc setComputePipelineState:eng->pso_e8_gemm_prestage];
+            [enc setBytes:&gp length:sizeof(gp) atIndex:0];
+            [enc setBuffer:x_buf offset:(NSUInteger)x_off atIndex:1];
+            [enc setBuffer:ta_buf offset:ta_rel atIndex:2];
+            [enc setBuffer:eng->signs64_buf offset:0 atIndex:3];
+            [enc setBuffer:idx_buf offset:idx_off atIndex:4];
+            [enc setBuffer:tc_buf offset:tc_off atIndex:5];
+            [enc setBuffer:eng->gemm_pre_buf offset:(NSUInteger)eng->gemm_pre_off_meta atIndex:6];
+            [enc setBuffer:eng->gemm_pre_buf offset:(NSUInteger)eng->gemm_pre_off_xrot atIndex:7];
+            [enc setBuffer:eng->gemm_pre_buf offset:(NSUInteger)eng->gemm_pre_off_blk_sc atIndex:8];
+            [enc setBuffer:eng->gemm_pre_buf offset:(NSUInteger)eng->gemm_pre_off_ztern atIndex:9];
+            if (tier_slot == 0u) {
+                [enc dispatchThreadgroups:MTLSizeMake(n_grid_x, 1u, 1u)
+                    threadsPerThreadgroup:MTLSizeMake(pre_tg, 1u, 1u)];
+            } else {
+                const uint32_t ind_slot = (tier_slot == 3u) ? 0u : tier_slot;
+                const size_t ind_off = eng->off_indirect_args + (size_t)ind_slot * sizeof(HostIndirectArgs);
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
+                                       indirectBufferOffset:(NSUInteger)ind_off
+                                      threadsPerThreadgroup:MTLSizeMake(pre_tg, 1u, 1u)];
+            }
+        }
+
+        const NSUInteger cons_tg = scar_metal_clamped_tg_256(eng->pso_e8_gemm_pre);
+        [enc setComputePipelineState:eng->pso_e8_gemm_pre];
+        [enc setBytes:&gp length:sizeof(gp) atIndex:0];
+        [enc setBuffer:eng->gemm_pre_buf offset:(NSUInteger)eng->gemm_pre_off_meta atIndex:1];
+        [enc setBuffer:eng->gemm_pre_buf offset:(NSUInteger)eng->gemm_pre_off_xrot atIndex:2];
+        [enc setBuffer:eng->gemm_pre_buf offset:(NSUInteger)eng->gemm_pre_off_blk_sc atIndex:3];
+        [enc setBuffer:eng->gemm_pre_buf offset:(NSUInteger)eng->gemm_pre_off_ztern atIndex:4];
+        [enc setBuffer:e8_buf offset:e8_rel atIndex:5];
+        [enc setBuffer:tb_buf offset:tb_rel atIndex:6];
+        [enc setBuffer:eng->lut_e8_buf offset:0 atIndex:7];
+        [enc setBuffer:idx_buf offset:idx_off atIndex:8];
+        [enc setBuffer:tc_buf offset:tc_off atIndex:9];
+        [enc setBuffer:y_buf offset:(NSUInteger)y_off atIndex:10];
+        [enc dispatchThreadgroups:MTLSizeMake(n_grid_x, o_tiles, 1u)
+            threadsPerThreadgroup:MTLSizeMake(cons_tg, 1u, 1u)];
+        return true;
+    }
+
+    const NSUInteger gemm_tg = scar_metal_clamped_tg_256(eng->pso_e8_ternary_gemm);
     [enc setComputePipelineState:eng->pso_e8_ternary_gemm];
     [enc setBytes:&gp length:sizeof(gp) atIndex:0];
     [enc setBuffer:x_buf offset:(NSUInteger)x_off atIndex:1];
-    [enc setBuffer:eng->sfield_zc.mtl_buf offset:(NSUInteger)e8_off atIndex:2];
-    if (r_s > 0) {
-        [enc setBuffer:eng->sfield_zc.mtl_buf offset:(NSUInteger)it_ta->second.byte_offset atIndex:3];
-        [enc setBuffer:eng->sfield_zc.mtl_buf offset:(NSUInteger)tb_off atIndex:4];
-    } else {
-        [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:3];
-        [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:4];
-    }
+    [enc setBuffer:e8_buf offset:e8_rel atIndex:2];
+    [enc setBuffer:ta_buf offset:ta_rel atIndex:3];
+    [enc setBuffer:tb_buf offset:tb_rel atIndex:4];
     [enc setBuffer:eng->signs64_buf offset:0 atIndex:5];
     [enc setBuffer:eng->lut_e8_buf offset:0 atIndex:6];
+    [enc setBuffer:idx_buf offset:idx_off atIndex:7];
+    [enc setBuffer:tc_buf offset:tc_off atIndex:8];
+    [enc setBuffer:y_buf offset:(NSUInteger)y_off atIndex:9];
 
-    const uint32_t n_grid_x = (N_max > 0u) ? N_max : 1u;
-    const uint32_t max_o_tiles = (num_rows_o + (SCAR_METAL_GEMM_O_TILE_ROWS - 1u)) / SCAR_METAL_GEMM_O_TILE_ROWS;
-    uint32_t o_tiles = 1u;
-    if (n_grid_x <= kMetalGemmDirectNMax && max_o_tiles > 1u) {
-        uint32_t budget = kMetalGemmMaxTargetTgs / n_grid_x;
-        if (budget < 1u) budget = 1u;
-        o_tiles = (max_o_tiles < budget) ? max_o_tiles : budget;
-    }
-    const NSUInteger gemm_tg = metal_clamped_tg_256(eng->pso_e8_ternary_gemm);
-
-    if (tier_slot == 0u) {
-        [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:7];
-        [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:8];
-        [enc setBuffer:y_buf offset:(NSUInteger)y_off atIndex:9];
-        [enc dispatchThreadgroups:MTLSizeMake(n_grid_x, o_tiles, 1)
-            threadsPerThreadgroup:MTLSizeMake(gemm_tg, 1, 1)];
+    if (tier_slot == 0u || o_tiles > 1u) {
+        [enc dispatchThreadgroups:MTLSizeMake(n_grid_x, o_tiles, 1u)
+            threadsPerThreadgroup:MTLSizeMake(gemm_tg, 1u, 1u)];
     } else {
-        size_t idx_off = (tier_slot == 2u) ? eng->off_idx_s2 : eng->off_idx_s12;
-        [enc setBuffer:eng->ws_buf offset:(NSUInteger)idx_off atIndex:7];
-        [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_tier_counts atIndex:8];
-        [enc setBuffer:y_buf offset:(NSUInteger)y_off atIndex:9];
-        if (o_tiles > 1u) {
-            /* Zero-Sync 2D output-tiled dispatch: kernel checks tg_pos.x < d_tier_counts[tier_slot] on GPU */
-            [enc dispatchThreadgroups:MTLSizeMake(n_grid_x, o_tiles, 1)
-                threadsPerThreadgroup:MTLSizeMake(gemm_tg, 1, 1)];
-        } else {
-            uint32_t ind_slot = (tier_slot == 3u) ? 0u : tier_slot;
-            size_t ind_off = eng->off_indirect_args + (size_t)ind_slot * sizeof(HostIndirectArgs);
-            [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
-                                   indirectBufferOffset:(NSUInteger)ind_off
-                                  threadsPerThreadgroup:MTLSizeMake(gemm_tg, 1, 1)];
-        }
+        const uint32_t ind_slot = (tier_slot == 3u) ? 0u : tier_slot;
+        const size_t ind_off = eng->off_indirect_args + (size_t)ind_slot * sizeof(HostIndirectArgs);
+        [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
+                               indirectBufferOffset:(NSUInteger)ind_off
+                              threadsPerThreadgroup:MTLSizeMake(gemm_tg, 1u, 1u)];
     }
+    return false;
 }
 
 static void encode_e8_ternary_gemm(
@@ -871,7 +853,7 @@ int scar_metal_engine_load_zero_copy(
             return -3;
         }
 
-        if (map_file_zero_copy_metal(dev, sfield_path, /*prefer_shared_map=*/false, &eng->sfield_zc) != 0) {
+        if (scar_metal_zc_mmap_open(sfield_path, /*prefer_shared_map=*/false, &eng->sfield_zc) != 0) {
             delete eng;
             return -4;
         }
@@ -1082,10 +1064,40 @@ int scar_metal_engine_load_zero_copy(
             return -9;
         }
 
-        bool zc_ok = (eng->sfield_zc.mtl_buf != nil &&
-                      [eng->sfield_zc.mtl_buf contents] == eng->sfield_zc.mmap_ptr);
+        /* Wave 6B: Attach 16 KiB-aligned Multi-Window Zero-Copy MTLBuffers <= min(maxBufferLength/2, 2 GiB)
+         * after Law-1 descriptor validation so NO tensor is ever split across window boundaries! */
+        std::vector<ScarMetalZcSpan> sf_spans;
+        sf_spans.reserve(eng->desc_by_lid.size());
+        uint32_t max_e8_i  = 0u;
+        uint32_t max_e8_rs = 0u;
+        for (const auto& kv : eng->desc_by_lid) {
+            const ScarTensorDescV9& td = kv.second;
+            if (td.byte_len > 0ULL) {
+                sf_spans.push_back({(size_t)td.byte_offset, (size_t)td.byte_len});
+            }
+            if (td.kind == SCAR_TKIND_E8_CODES) {
+                if (td.cols > max_e8_i)  max_e8_i  = td.cols;
+                if (td.rank > max_e8_rs) max_e8_rs = td.rank;
+            }
+        }
+        const size_t def_win_cap = scar_metal_zc_default_window_cap(dev, eng->sfield_zc.page_sz);
+        const size_t env_win_ov  = scar_metal_zc_parse_env_window_bytes(eng->sfield_zc.page_sz, def_win_cap);
+        if (scar_metal_zc_attach_windows(dev, &eng->sfield_zc, sf_spans.data(), sf_spans.size(), env_win_ov) != 0) {
+            scar_metal_engine_free(eng);
+            return -4;
+        }
+        for (const ScarMetalZcSpan& sp : sf_spans) {
+            id<MTLBuffer> chk_buf = nil;
+            NSUInteger chk_off = 0u;
+            if (scar_metal_zc_resolve(&eng->sfield_zc, sp.off, sp.len, &chk_buf, &chk_off) != 0 || chk_buf == nil) {
+                scar_metal_engine_free(eng);
+                return -4;
+            }
+        }
+
+        bool zc_ok = eng->sfield_zc.verify_zero_copy();
         if (uscar_path != nullptr && uscar_path[0] != '\0') {
-            if (map_file_zero_copy_metal(dev, uscar_path, /*prefer_shared_map=*/true, &eng->uscar_zc) != 0 ||
+            if (scar_metal_zc_mmap_open(uscar_path, /*prefer_shared_map=*/true, &eng->uscar_zc) != 0 ||
                 eng->uscar_zc.file_len < sizeof(UScarHeaderV2)) {
                 scar_metal_engine_free(eng);
                 return -10;
@@ -1097,12 +1109,16 @@ int scar_metal_engine_load_zero_copy(
                 scar_metal_engine_free(eng);
                 return -11;
             }
+            if (scar_metal_zc_attach_single_window(dev, &eng->uscar_zc) != 0 ||
+                !eng->uscar_zc.has_single_buffer()) {
+                scar_metal_engine_free(eng);
+                return -10;
+            }
             eng->has_uscar = 1;
             struct stat ust;
             bool have_stat = (eng->uscar_zc.fd >= 0 && ::fstat(eng->uscar_zc.fd, &ust) == 0 && ust.st_size >= 0);
             capture_uscar_verified_state(eng, eng->uscar_hdr, have_stat, &ust);
-            zc_ok = zc_ok && (eng->uscar_zc.mtl_buf != nil &&
-                              [eng->uscar_zc.mtl_buf contents] == eng->uscar_zc.mmap_ptr);
+            zc_ok = zc_ok && eng->uscar_zc.verify_zero_copy();
         }
         eng->zero_copy_verified = zc_ok ? 1 : 0;
 
@@ -1120,12 +1136,44 @@ int scar_metal_engine_load_zero_copy(
             memset([eng->zero_pad_buf contents], 0, 65536);
         }
 
+        /* Wave 6B: Pre-allocate 1-TG GEMM Pre-Stage scratch once at load time (O(1) in T, < 1 MiB for Titan) */
+        if (max_e8_i >= 64u && (max_e8_i & 63u) == 0u) {
+            const uint32_t pre_n  = SCAR_METAL_GEMM_DIRECT_N_MAX;
+            const uint32_t pre_rs = (max_e8_rs > 0u) ? max_e8_rs : 1u;
+            size_t cur_pre = 0u, nb_meta = 0u, nb_xrot = 0u, nb_blk = 0u, nb_zt = 0u;
+            size_t o_meta = 0u, o_xrot = 0u, o_blk = 0u, o_zt = 0u;
+            if (scar_checked_mul_sz((size_t)pre_n, sizeof(HostGemmPreMeta), &nb_meta) == 0 &&
+                scar_checked_mul3_sz((size_t)pre_n, (size_t)max_e8_i, sizeof(uint16_t), &nb_xrot) == 0 &&
+                scar_checked_mul3_sz((size_t)pre_n, (size_t)(max_e8_i >> 6u), sizeof(float), &nb_blk) == 0 &&
+                scar_checked_mul3_sz((size_t)pre_n, (size_t)pre_rs, sizeof(float), &nb_zt) == 0 &&
+                scar_checked_add_align64(&cur_pre, nb_meta, &o_meta) == 0 &&
+                scar_checked_add_align64(&cur_pre, nb_xrot, &o_xrot) == 0 &&
+                scar_checked_add_align64(&cur_pre, nb_blk, &o_blk) == 0 &&
+                scar_checked_add_align64(&cur_pre, nb_zt, &o_zt) == 0 &&
+                cur_pre <= kMetalHardCapBytes &&
+                scar_metal_runtime_allocated_bytes(eng) <= (kMetalHardCapBytes - cur_pre)) {
+                id<MTLBuffer> pb = [dev newBufferWithLength:(NSUInteger)cur_pre options:MTLResourceStorageModeShared];
+                if (pb != nil) {
+                    eng->gemm_pre_buf        = pb;
+                    eng->gemm_pre_off_meta   = o_meta;
+                    eng->gemm_pre_off_xrot   = o_xrot;
+                    eng->gemm_pre_off_blk_sc = o_blk;
+                    eng->gemm_pre_off_ztern  = o_zt;
+                    eng->gemm_pre_max_n      = pre_n;
+                    eng->gemm_pre_max_i      = max_e8_i;
+                    eng->gemm_pre_max_rs     = max_e8_rs;
+                }
+            }
+        }
+
         eng->pso_frontend_waves      = scar_metal_make_pso_common(dev, eng->lib, "k_frontend_waves", "ScarMetalEngine");
         eng->pso_frontend_reflex     = scar_metal_make_pso_common(dev, eng->lib, "k_frontend_reflex_surprise", "ScarMetalEngine");
         eng->pso_f2_scan_batch       = scar_metal_make_pso_common(dev, eng->lib, "k_f2_scan_boundaries_per_batch", "ScarMetalEngine");
         eng->pso_f2_csr_partition    = scar_metal_make_pso_common(dev, eng->lib, "k_f2_csr_offsets_and_map", "ScarMetalEngine");
         eng->pso_f2_pool_pulses      = scar_metal_make_pso_common(dev, eng->lib, "k_f2_pool_compacted_pulses", "ScarMetalEngine");
         eng->pso_e8_ternary_gemm     = scar_metal_make_pso_common(dev, eng->lib, "k_e8_fwht64_ternary_gemm", "ScarMetalEngine");
+        eng->pso_e8_gemm_prestage    = scar_metal_make_pso_common(dev, eng->lib, "k_e8_fwht64_gemm_prestage", "ScarMetalEngine");
+        eng->pso_e8_gemm_pre         = scar_metal_make_pso_common(dev, eng->lib, "k_e8_fwht64_ternary_gemm_pre", "ScarMetalEngine");
         eng->pso_pack_qkv_in         = scar_metal_make_pso_common(dev, eng->lib, "k_pack_qkv_in_indirect", "ScarMetalEngine");
         eng->pso_bus_prep_qkv_tri    = scar_metal_make_pso_common(dev, eng->lib, "k_bus_prep_qkv_and_tricompass", "ScarMetalEngine");
         eng->pso_scache_bus_scan     = scar_metal_make_pso_common(dev, eng->lib, "k_scache_bus_o1_scan", "ScarMetalEngine");
@@ -1146,6 +1194,7 @@ int scar_metal_engine_load_zero_copy(
 
         if (!eng->pso_frontend_waves || !eng->pso_frontend_reflex || !eng->pso_f2_scan_batch ||
             !eng->pso_f2_csr_partition || !eng->pso_f2_pool_pulses || !eng->pso_e8_ternary_gemm ||
+            !eng->pso_e8_gemm_prestage || !eng->pso_e8_gemm_pre ||
             !eng->pso_pack_qkv_in || !eng->pso_bus_prep_qkv_tri || !eng->pso_scache_bus_scan ||
             !eng->pso_uscar_query || !eng->pso_prep_flow_cond || !eng->pso_cayley_mos_step ||
             !eng->pso_harmonic_mixer || !eng->pso_update_recent || !eng->pso_head_tsallis15 ||
@@ -1160,14 +1209,14 @@ int scar_metal_engine_load_zero_copy(
         if (eng->cfg.enable_point_3d != 0u) {
             Point3DWsLayout p3d_l = compute_p3d_ws_layout(eng->cfg.d_world, 32768u);
             if (p3d_l.total_bytes <= kPointFlow3DMaxWsBytes) {
-                if (ensure_grow_buffer(dev, eng->p3d_ws_buf, eng->p3d_ws_cap, p3d_l.total_bytes) != 0) {
+                if (ensure_grow_buffer(eng, eng->p3d_ws_buf, eng->p3d_ws_cap, p3d_l.total_bytes) != 0) {
                     scar_metal_engine_free(eng);
                     return -13;
                 }
             }
         }
 
-        if (scar_metal_allocated_bytes(eng) > kMetalHardCapBytes) {
+        if (scar_metal_runtime_allocated_bytes(eng) > kMetalHardCapBytes) {
             scar_metal_engine_free(eng);
             return -13;
         }
@@ -1186,6 +1235,8 @@ int scar_metal_engine_get_config(const ScarMetalEngine* eng, ScarEngineConfig* o
 void scar_metal_engine_free(ScarMetalEngine* eng) {
     if (!eng) return;
     @autoreleasepool {
+        eng->gemm_pre_buf   = nil;
+        eng->gemm_pre_max_n = 0; eng->gemm_pre_max_i = 0; eng->gemm_pre_max_rs = 0;
         eng->gj_ws_buf      = nil; eng->gj_ws_cap      = 0;
         eng->p3d_out_buf    = nil; eng->p3d_out_cap    = 0;
         eng->p3d_ws_buf     = nil; eng->p3d_ws_cap     = 0;
@@ -1235,7 +1286,7 @@ int scar_metal_bus_state_init(
     }
 
     const size_t cur = lay.total_bytes;
-    if (cur > kMetalHardCapBytes || (scar_metal_allocated_bytes(eng) + cur) > kMetalHardCapBytes) {
+    if (cur > kMetalHardCapBytes || scar_metal_runtime_allocated_bytes(eng) > (kMetalHardCapBytes - cur)) {
         return -2;
     }
 
@@ -1505,8 +1556,9 @@ static void encode_sequence_window(
     [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_offsets atIndex:8];
     bind_sfield_or_zero(enc, eng, SCAR_LID_HEAD_SCALARS, 9);
     [enc setBuffer:eng->lut_e8_buf offset:0 atIndex:10];
-    if (uscar_active && eng->uscar_zc.mtl_buf != nil) {
-        [enc setBuffer:eng->uscar_zc.mtl_buf offset:0 atIndex:11];
+    id<MTLBuffer> uscar_single = nil;
+    if (uscar_active && eng->uscar_zc.get_single_buffer(&uscar_single) && uscar_single != nil) {
+        [enc setBuffer:uscar_single offset:0 atIndex:11];
     } else {
         [enc setBuffer:eng->zero_pad_buf offset:0 atIndex:11];
     }
@@ -1541,7 +1593,7 @@ static void encode_sequence_window(
     [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_bio_chol atIndex:24];
     [enc setBuffer:eng->ws_buf offset:(NSUInteger)(eng->off_tier_counts + 4ULL * sizeof(uint32_t)) atIndex:25];
     [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(metal_clamped_tg_256(eng->pso_scache_bus_scan), 1, 1)];
+        threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_scache_bus_scan), 1, 1)];
 
     /* 4. Symplectic Macro-Cycles via Hardware GPU Indirect Dispatch */
     auto encode_flow_halfstep = [&](
@@ -1612,7 +1664,7 @@ static void encode_sequence_window(
         [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_tier_counts atIndex:11];
         [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
                                indirectBufferOffset:(NSUInteger)ind_off
-                              threadsPerThreadgroup:MTLSizeMake(metal_clamped_tg_256(eng->pso_cayley_mos_step), 1, 1)];
+                              threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_cayley_mos_step), 1, 1)];
     };
 
     auto encode_harmonic_mixer = [&](
@@ -1652,7 +1704,7 @@ static void encode_sequence_window(
         [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_tier_counts atIndex:4];
         [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
                                indirectBufferOffset:(NSUInteger)ind_off
-                              threadsPerThreadgroup:MTLSizeMake(metal_clamped_tg_256(eng->pso_harmonic_mixer), 1, 1)];
+                              threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_harmonic_mixer), 1, 1)];
     };
 
     for (uint32_t m = 0; m < c.num_cycles; ++m) {
@@ -1721,7 +1773,7 @@ static void encode_sequence_window(
     [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_probs atIndex:11];
     [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_actions atIndex:12];
     [enc dispatchThreadgroups:MTLSizeMake(bt, 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(metal_clamped_tg_256(eng->pso_head_tsallis15), 1, 1)];
+        threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_head_tsallis15), 1, 1)];
 }
 
 int scar_metal_forward_sequence(
@@ -1825,12 +1877,12 @@ int scar_metal_forward_sequence(
 
             uint32_t batch_wins = n_wins;
             {
-                size_t cur_dev  = scar_metal_allocated_bytes(eng);
+                size_t cur_rt   = scar_metal_runtime_allocated_bytes(eng);
                 size_t reusable = eng->seq_in_cap + eng->seq_out_cap + eng->seq_pulses_cap;
-                size_t base_dev = (cur_dev > reusable) ? (cur_dev - reusable) : 0ULL;
+                size_t base_rt  = (cur_rt > reusable) ? (cur_rt - reusable) : 0ULL;
                 size_t headroom = 64ULL * 1024ULL * 1024ULL;
-                size_t avail    = (kMetalHardCapBytes > base_dev + headroom)
-                    ? (kMetalHardCapBytes - base_dev - headroom)
+                size_t avail    = (kMetalHardCapBytes > headroom && base_rt < (kMetalHardCapBytes - headroom))
+                    ? ((kMetalHardCapBytes - headroom) - base_rt)
                     : 0ULL;
                 size_t fit = avail / per_win_tot;
                 if (fit < 1ULL) fit = 1ULL;
@@ -1880,17 +1932,21 @@ int scar_metal_forward_sequence(
                 if (in_req > eng->seq_in_cap)       { eng->seq_in_buf = nil;     eng->seq_in_cap = 0; }
                 if (pls_req > eng->seq_pulses_cap)  { eng->seq_pulses_buf = nil; eng->seq_pulses_cap = 0; }
                 if (out_req == 0ULL || out_req > eng->seq_out_cap) { eng->seq_out_buf = nil; eng->seq_out_cap = 0; }
-                if ((scar_metal_allocated_bytes(eng) +
-                     ((eng->seq_in_buf == nil) ? in_req : 0ULL) +
-                     ((eng->seq_pulses_buf == nil) ? pls_req : 0ULL) +
-                     ((out_req > 0ULL && eng->seq_out_buf == nil) ? out_req : 0ULL)) > kMetalHardCapBytes) {
+                const size_t cur_rt_now = scar_metal_runtime_allocated_bytes(eng);
+                const size_t add_in  = (eng->seq_in_buf == nil) ? in_req : 0ULL;
+                const size_t add_pls = (eng->seq_pulses_buf == nil) ? pls_req : 0ULL;
+                const size_t add_out = (out_req > 0ULL && eng->seq_out_buf == nil) ? out_req : 0ULL;
+                if (add_in > kMetalHardCapBytes ||
+                    add_pls > (kMetalHardCapBytes - add_in) ||
+                    add_out > (kMetalHardCapBytes - add_in - add_pls) ||
+                    cur_rt_now > (kMetalHardCapBytes - add_in - add_pls - add_out)) {
                     if (eng->seq_in_cap > in_req)      { eng->seq_in_buf = nil;     eng->seq_in_cap = 0; }
                     if (eng->seq_pulses_cap > pls_req) { eng->seq_pulses_buf = nil; eng->seq_pulses_cap = 0; }
                     if (eng->seq_out_cap > out_req)    { eng->seq_out_buf = nil;    eng->seq_out_cap = 0; }
                 }
-                if (ensure_grow_buffer(eng->device, eng->seq_in_buf, eng->seq_in_cap, in_total) != 0 ||
-                    ensure_grow_buffer(eng->device, eng->seq_pulses_buf, eng->seq_pulses_cap, pulses_need) != 0 ||
-                    (out_total > 0ULL && ensure_grow_buffer(eng->device, eng->seq_out_buf, eng->seq_out_cap, out_total) != 0)) {
+                if (ensure_grow_buffer(eng, eng->seq_in_buf, eng->seq_in_cap, in_total) != 0 ||
+                    ensure_grow_buffer(eng, eng->seq_pulses_buf, eng->seq_pulses_cap, pulses_need) != 0 ||
+                    (out_total > 0ULL && ensure_grow_buffer(eng, eng->seq_out_buf, eng->seq_out_cap, out_total) != 0)) {
                     return -4;
                 }
 
@@ -2024,7 +2080,7 @@ int scar_metal_point_flow_3d_infer(
     }
 
     @autoreleasepool {
-        if (ensure_grow_buffer(eng->device, eng->p3d_ws_buf, eng->p3d_ws_cap, p3d_l.total_bytes) != 0) {
+        if (ensure_grow_buffer(eng, eng->p3d_ws_buf, eng->p3d_ws_cap, p3d_l.total_bytes) != 0) {
             return -4;
         }
         id<MTLBuffer> p3d_buf = eng->p3d_ws_buf;
@@ -2034,7 +2090,7 @@ int scar_metal_point_flow_3d_infer(
         const float dt = 1.0f / (float)num_steps;
         const bool multi_chunk = (num_points > max_chunk_pts);
         if (multi_chunk) {
-            if (ensure_grow_buffer(eng->device, eng->p3d_out_buf, eng->p3d_out_cap,
+            if (ensure_grow_buffer(eng, eng->p3d_out_buf, eng->p3d_out_cap,
                                    (size_t)num_points * 3ULL * sizeof(float)) != 0) {
                 return -4;
             }
@@ -2205,7 +2261,7 @@ int scar_metal_speculative_ghost_jump(
                                   (eng->uscar_hdr.num_buckets > 0u) &&
                                   (eng->uscar_hdr.d_world == dw) &&
                                   (eng->uscar_hdr.d_bus == db) &&
-                                  (eng->uscar_zc.mtl_buf != nil);
+                                  eng->uscar_zc.has_single_buffer();
 
     const bool has_golden_u = (eng->desc_by_lid.count((uint16_t)SCAR_LID_GOLDEN_U_LANG) > 0u);
     const bool has_bs       = (c.lean_mode == 0u) && (eng->desc_by_lid.count((uint16_t)SCAR_LID_BEHRENS_SCHARF) > 0u);
@@ -2296,8 +2352,12 @@ int scar_metal_speculative_ghost_jump(
     const size_t o_bscores     = push_b((size_t)K_br * sizeof(float));
 
     @autoreleasepool {
-        if (ensure_grow_buffer(eng->device, eng->gj_ws_buf, eng->gj_ws_cap, off) != 0) {
+        if (ensure_grow_buffer(eng, eng->gj_ws_buf, eng->gj_ws_cap, off) != 0) {
             return -4;
+        }
+        id<MTLBuffer> uscar_gj_buf = nil;
+        if (has_uscar_live) {
+            (void)eng->uscar_zc.get_single_buffer(&uscar_gj_buf);
         }
         id<MTLBuffer> gj_buf = eng->gj_ws_buf;
         uint8_t* gj_raw = static_cast<uint8_t*>([gj_buf contents]);
@@ -2384,7 +2444,7 @@ int scar_metal_speculative_ghost_jump(
             [enc setBuffer:gj_buf offset:(NSUInteger)o_tri_in      atIndex:24];
             [enc setBuffer:gj_buf offset:(NSUInteger)o_root_hw_raw atIndex:25];
             [enc setBuffer:gj_buf offset:(NSUInteger)o_vhw_raw     atIndex:26];
-            [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(metal_clamped_tg_256(eng->pso_gj_wave_goldenslice), 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_gj_wave_goldenslice), 1, 1)];
 
             /* Stage 2a: Existing BUS_QKV_E8 (+ 2-bit Ternary Scar) GEMM -> True d_key Projection */
             encode_e8_ternary_gemm(
@@ -2423,10 +2483,10 @@ int scar_metal_speculative_ghost_jump(
                 [enc setBytes:&up length:sizeof(up) atIndex:0];
                 [enc setBuffer:gj_buf offset:(NSUInteger)o_hw_flow atIndex:1];
                 [enc setBuffer:eng->lut_e8_buf offset:0            atIndex:2];
-                [enc setBuffer:eng->uscar_zc.mtl_buf offset:0      atIndex:3];
+                [enc setBuffer:uscar_gj_buf offset:0      atIndex:3];
                 [enc setBuffer:gj_buf offset:(NSUInteger)o_uscar_y atIndex:4];
                 [enc setBuffer:eng->zero_pad_buf offset:0          atIndex:5];
-                [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(metal_clamped_tg_256(eng->pso_uscar_query), 1, 1)];
+                [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_uscar_query), 1, 1)];
             }
 
             /* Stage 3: True d_key Read-Only SCache (Behrens-Scharf + 1-Hop + W_fast/WY + Ring + Biorth + Sat + SO2) */
@@ -2475,7 +2535,7 @@ int scar_metal_speculative_ghost_jump(
             [enc setBuffer:gj_buf offset:(NSUInteger)o_hw_flow     atIndex:24];
             [enc setBuffer:gj_buf offset:(NSUInteger)o_bus_p       atIndex:25];
             [enc setBuffer:gj_buf offset:(NSUInteger)o_cond        atIndex:26];
-            [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(metal_clamped_tg_256(eng->pso_gj_scache_ro_dkey), 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_gj_scache_ro_dkey), 1, 1)];
 
             /* Stage 4: Optional Cycle-0 Symplectic Geodesic Step (rb <= SCAR_GHOST_FLOW_RANK_CAP, honoring v_row0 = full_rb * d!) */
             if (c.num_cycles > 0u) {
@@ -2487,13 +2547,15 @@ int scar_metal_speculative_ghost_jump(
                     if (active) {
                         const uint32_t slice_rows = rb * dim;
                         const uint32_t vrow0      = full_rb * dim;
-                        encode_e8_ternary_gemm_slice(
+                        const bool u_prestaged = encode_e8_ternary_gemm_slice(
                             enc, eng, lid_e8, lid_ta, lid_tb,
-                            0u, slice_rows, gj_buf, o_cond, gj_buf, o_u_gen, n_rows, 0u, 0u
+                            0u, slice_rows, gj_buf, o_cond, gj_buf, o_u_gen, n_rows, 0u, 0u,
+                            /*reuse_prestage=*/false
                         );
-                        encode_e8_ternary_gemm_slice(
+                        (void)encode_e8_ternary_gemm_slice(
                             enc, eng, lid_e8, lid_ta, lid_tb,
-                            vrow0, slice_rows, gj_buf, o_cond, gj_buf, o_v_gen, n_rows, 0u, 0u
+                            vrow0, slice_rows, gj_buf, o_cond, gj_buf, o_v_gen, n_rows, 0u, 0u,
+                            /*reuse_prestage=*/u_prestaged
                         );
                     }
                     if (dispatch_step) {
@@ -2513,7 +2575,7 @@ int scar_metal_speculative_ghost_jump(
                         [enc setBuffer:gj_buf offset:(NSUInteger)o_v_gen   atIndex:3];
                         [enc setBuffer:gj_buf offset:(NSUInteger)o_bus_p   atIndex:4];
                         [enc setBuffer:gj_buf offset:(NSUInteger)o_cond    atIndex:5];
-                        [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(metal_clamped_tg_256(eng->pso_gj_cayley_step), 1, 1)];
+                        [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_gj_cayley_step), 1, 1)];
                     }
                 };
                 encode_gj_cycle0_flow(
@@ -2571,7 +2633,7 @@ int scar_metal_speculative_ghost_jump(
             [enc setBuffer:gj_buf offset:(NSUInteger)o_seed_bytes  atIndex:25];
             [enc setBuffer:gj_buf offset:(NSUInteger)o_bbytes      atIndex:26];
             [enc setBuffer:gj_buf offset:(NSUInteger)o_bscores     atIndex:27];
-            [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(metal_clamped_tg_256(eng->pso_gj_readout_step), 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(n_rows, 1, 1) threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_gj_readout_step), 1, 1)];
         };
 
         /* Root seed evaluation (n_rows = 1) */
@@ -2595,7 +2657,7 @@ int scar_metal_speculative_ghost_jump(
             [enc setBuffer:gj_buf offset:(NSUInteger)o_virt_dk     atIndex:9];
             [enc setBuffer:gj_buf offset:(NSUInteger)o_virt_du     atIndex:10];
             [enc setBuffer:gj_buf offset:(NSUInteger)o_virt_gm     atIndex:11];
-            [enc dispatchThreadgroups:MTLSizeMake(K_br, 1, 1) threadsPerThreadgroup:MTLSizeMake(metal_clamped_tg_256(eng->pso_gj_seed_broadcast), 1, 1)];
+            [enc dispatchThreadgroups:MTLSizeMake(K_br, 1, 1) threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_gj_seed_broadcast), 1, 1)];
         }
 
         /* Horizon rollout steps s = 0 .. H_st - 1 across all K_br branches in parallel */

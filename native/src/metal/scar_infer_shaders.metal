@@ -30,6 +30,7 @@ using namespace metal;
 using ScarMslIndirectArgs      = ScarGpuIndirectArgs;
 using ScarMslFrontendParams    = ScarGpuFrontendParams;
 using ScarMslGemmParams        = ScarGpuGemmParams;
+using ScarMslGemmPreMeta       = ScarGpuGemmPreMeta;
 using ScarMslBusParams         = ScarGpuBusParams;
 using ScarMslFlowPrepParams    = ScarGpuFlowPrepParams;
 using ScarMslCayleyMosParams   = ScarGpuCayleyMosParams;
@@ -2015,6 +2016,455 @@ kernel void k_f2_pool_compacted_pulses(
 
 #define SCAR_MSL_E8_LUT_H4_STRIDE 3u
 
+inline uint msl_e8_gemm_n_active(
+    constant ScarMslGemmParams& gp,
+    device const uint* d_tier_counts
+) {
+    if (gp.tier_slot == 0u) return gp.N_max;
+    if (gp.tier_slot == 3u) return d_tier_counts[0];
+    if (gp.tier_slot <= 2u) return d_tier_counts[gp.tier_slot];
+    return 0u;
+}
+
+inline void msl_e8_gemm_load_e8_lut_tg(
+    device const float4* lut_e8_f4,
+    threadgroup half4* s_lut_h4,
+    uint tid,
+    uint tg_size
+) {
+    for (uint cw = tid; cw < 256u; cw += tg_size) {
+        s_lut_h4[cw * SCAR_MSL_E8_LUT_H4_STRIDE + 0u] = half4(lut_e8_f4[cw * 2u + 0u]);
+        s_lut_h4[cw * SCAR_MSL_E8_LUT_H4_STRIDE + 1u] = half4(lut_e8_f4[cw * 2u + 1u]);
+    }
+}
+
+/* Single-source FTZ-immune 2^E row amax prep: sanitizes NaN/+-Inf BEFORE uint bit-max reduction! */
+inline void msl_e8_gemm_row_2e_prep(
+    device const float* x_row,
+    uint I,
+    threadgroup uint* s_red_u,
+    uint tid,
+    uint tg_size,
+    thread float& out_s1,
+    thread float& out_s2,
+    thread float& out_inv_s1,
+    thread float& out_inv_s2,
+    thread int&   out_row_e,
+    thread bool&  out_need_2e,
+    thread bool&  out_is_zero
+) {
+    uint local_amax_u = 0u;
+    for (uint c = tid; c < I; c += tg_size) {
+        uint ax_u = as_type<uint>(msl_sanitize_f32(x_row[c])) & 0x7FFFFFFFu;
+        if (ax_u > local_amax_u) local_amax_u = ax_u;
+    }
+    uint row_amax_u = msl_tg_reduce_max_uint(local_amax_u, s_red_u, tid, tg_size);
+    if (row_amax_u == 0u) {
+        out_s1 = 1.0f; out_s2 = 1.0f; out_inv_s1 = 1.0f; out_inv_s2 = 1.0f;
+        out_row_e = 0; out_need_2e = false; out_is_zero = true;
+        return;
+    }
+    out_is_zero = false;
+    if (row_amax_u < SCAR_GEMM_2E_DEADBAND_LO_BITS || row_amax_u > SCAR_GEMM_2E_DEADBAND_HI_BITS) {
+        int z_dum = 0;
+        msl_pow2_scales_from_amax_bits_2e(
+            row_amax_u, out_s1, out_s2, out_inv_s1, out_inv_s2, out_row_e, z_dum
+        );
+        out_need_2e = (z_dum == 0);
+    } else {
+        out_s1 = 1.0f; out_s2 = 1.0f; out_inv_s1 = 1.0f; out_inv_s2 = 1.0f;
+        out_row_e = 0; out_need_2e = false;
+    }
+}
+
+/* Single-source FWHT-64 tile transform shared by fused GEMM (EmitHalf=false) and 1-TG pre-stage (EmitHalf=true).
+ * When EmitHalf=true, emits per-block-64 2^E-normalized half2 x_rot (immune to mixed-scale subnormal FTZ down to 2^-126!). */
+template <bool EmitHalf>
+inline void msl_e8_gemm_fwht64_tile_tg(
+    device const float* x_row,
+    device const float* signs_in64,
+    uint i_base,
+    uint tile_I,
+    bool need_row_2e,
+    float row_s1,
+    float row_s2,
+    int row_e,
+    uint simd_id,
+    uint simd_lane,
+    uint num_simd_groups,
+    threadgroup float* s_xrot,
+    device half* pre_xrot_h_row,
+    device float* pre_blk_sc_row
+) {
+    uint tile_blks64 = tile_I / 64u;
+    for (uint blk = simd_id; blk < tile_blks64; blk += num_simd_groups) {
+        uint local_off = blk * 64u;
+        uint c0 = local_off + 2u * simd_lane;
+        uint c1 = c0 + 1u;
+        float x0 = msl_sanitize_f32(x_row[i_base + c0]);
+        float x1 = msl_sanitize_f32(x_row[i_base + c1]);
+        if (need_row_2e) {
+            x0 = msl_scale_2e_ftz_safe(x0, row_s1, row_s2, -row_e);
+            x1 = msl_scale_2e_ftz_safe(x1, row_s1, row_s2, -row_e);
+        }
+        float v0 = x0 * signs_in64[2u * simd_lane];
+        float v1 = x1 * signs_in64[2u * simd_lane + 1u];
+        msl_fwht64_simd32_norm(v0, v1, simd_lane);
+        s_xrot[c0] = v0;
+        s_xrot[c1] = v1;
+        if (EmitHalf) {
+            uint bmax_u = simd_max(max(as_type<uint>(v0) & 0x7FFFFFFFu, as_type<uint>(v1) & 0x7FFFFFFFu));
+            half vh0 = half(0.0h);
+            half vh1 = half(0.0h);
+            float blk_sc = 0.0f;
+            if (bmax_u != 0u) {
+                float bs1 = 1.0f, bs2 = 1.0f, bi1 = 1.0f, bi2 = 1.0f;
+                int e_blk = 0, bz = 0;
+                msl_pow2_scales_from_amax_bits_2e(bmax_u, bs1, bs2, bi1, bi2, e_blk, bz);
+                if (bz == 0 && e_blk >= -149 && e_blk <= 126) {
+                    if (e_blk == 0) {
+                        vh0 = half(v0);
+                        vh1 = half(v1);
+                        blk_sc = 1.0f;
+                    } else {
+                        vh0 = half(msl_scale_2e_ftz_safe(v0, bs1, bs2, -e_blk));
+                        vh1 = half(msl_scale_2e_ftz_safe(v1, bs1, bs2, -e_blk));
+                        blk_sc = (e_blk >= -126)
+                            ? msl_pow2_exact_f32(e_blk)
+                            : as_type<float>(1u << uint(e_blk + 149));
+                    }
+                }
+            }
+            ((device half2*)(pre_xrot_h_row + i_base + local_off))[simd_lane] = half2(vh0, vh1);
+            if (simd_lane == 0u) {
+                pre_blk_sc_row[(i_base >> 6u) + blk] = blk_sc;
+            }
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+}
+
+/* Single-source 2-bit ternary A_tern @ s_xrot accumulator shared by fused SRAM (s_ztern) and 1-TG pre-stage (pre_ztern). */
+template <typename ZPtr>
+inline void msl_e8_gemm_a_tern_accum_tg(
+    device const uchar* a_tern_2bit,
+    threadgroup const float* s_xrot,
+    ZPtr z_dst,
+    uint r_base,
+    uint r_tile,
+    uint i_base,
+    uint tile_I,
+    uint total_a_bytes,
+    bool overwrite_init,
+    uint simd_id,
+    uint simd_lane,
+    uint num_simd_groups
+) {
+    uint a_byte_off   = i_base >> 2u;
+    uint tile_a_bytes = scar_core_ternary_row_bytes(tile_I);
+    for (uint r_loc = simd_id; r_loc < r_tile; r_loc += num_simd_groups) {
+        device const uchar* a_row = a_tern_2bit + ulong(r_base + r_loc) * ulong(total_a_bytes) + ulong(a_byte_off);
+        float acc_lane = 0.0f;
+        for (uint bi = simd_lane; bi < tile_a_bytes; bi += 32u) {
+            uchar pk = a_row[bi];
+            if (pk == 0u) continue;
+            uint cb = bi * 4u;
+            for (uint sub = 0u; sub < 4u; ++sub) {
+                uint c_idx = cb + sub;
+                if (c_idx >= tile_I) break;
+                uchar cd = (pk >> (sub * 2u)) & 3u;
+                if (cd == 1u) acc_lane += s_xrot[c_idx];
+                else if (cd == 2u) acc_lane -= s_xrot[c_idx];
+            }
+        }
+        float acc_a = simd_sum(msl_sanitize_f32(acc_lane));
+        if (simd_lane == 0u) {
+            float clean_a = msl_sanitize_f32(acc_a);
+            if (overwrite_init) {
+                z_dst[r_loc] = clean_a;
+            } else {
+                z_dst[r_loc] = msl_sanitize_f32(z_dst[r_loc] + clean_a);
+            }
+        }
+    }
+}
+
+/* Single-source 2-bit ternary B_tern @ s_ztern epilogue shared by fused GEMM and pre-staged consumer. */
+inline void msl_e8_gemm_b_tern_accum_tile(
+    device const uchar* b_tern_2bit,
+    threadgroup const float* s_ztern,
+    threadgroup float* s_yacc,
+    device float* y_row,
+    bool use_s_yacc,
+    uint o_begin,
+    uint o_end,
+    uint r_base,
+    uint r_tile,
+    uint b_packed_bytes,
+    float scale_scar,
+    uint tid,
+    uint tg_size
+) {
+    uint r_bytes_lim = scar_core_ternary_row_bytes(r_tile);
+    uint b_byte_off  = r_base >> 2u;
+    for (uint o = o_begin + tid; o < o_end; o += tg_size) {
+        device const uchar* b_row = b_tern_2bit + ulong(o) * ulong(b_packed_bytes) + ulong(b_byte_off);
+        float dot_b = 0.0f;
+        for (uint bi = 0u; bi < r_bytes_lim; ++bi) {
+            uchar pk = b_row[bi];
+            if (pk == 0u) continue;
+            uint rb = bi * 4u;
+            for (uint sub = 0u; sub < 4u; ++sub) {
+                uint r_idx = rb + sub;
+                if (r_idx >= r_tile) break;
+                uchar cd = (pk >> (sub * 2u)) & 3u;
+                if (cd == 1u) dot_b += s_ztern[r_idx];
+                else if (cd == 2u) dot_b -= s_ztern[r_idx];
+            }
+        }
+        float add_b = msl_sanitize_f32(scale_scar * msl_sanitize_f32(dot_b));
+        if (use_s_yacc) s_yacc[o - o_begin] = msl_sanitize_f32(s_yacc[o - o_begin] + add_b);
+        else            y_row[o]            = msl_sanitize_f32(y_row[o] + add_b);
+    }
+}
+
+/* Wave 6B: Per-octad native FP16 half4 FMA (0-ULP E8 LUT), promoted to float4 per octad (zero cross-octad FP16 cancellation) */
+inline float msl_e8_octad4_dot_h4(
+    half4 rx0, half4 rx1, half4 rx2, half4 rx3,
+    half4 rx4, half4 rx5, half4 rx6, half4 rx7,
+    uchar4 c4,
+    threadgroup const half4* s_lut_h4
+) {
+    if (as_type<uint>(c4) == 0u) return 0.0f;
+    uint l0 = uint(c4.x) * SCAR_MSL_E8_LUT_H4_STRIDE;
+    uint l1 = uint(c4.y) * SCAR_MSL_E8_LUT_H4_STRIDE;
+    uint l2 = uint(c4.z) * SCAR_MSL_E8_LUT_H4_STRIDE;
+    uint l3 = uint(c4.w) * SCAR_MSL_E8_LUT_H4_STRIDE;
+    float4 acc = float4(fma(rx0, s_lut_h4[l0 + 0u], rx1 * s_lut_h4[l0 + 1u]))
+               + float4(fma(rx2, s_lut_h4[l1 + 0u], rx3 * s_lut_h4[l1 + 1u]))
+               + float4(fma(rx4, s_lut_h4[l2 + 0u], rx5 * s_lut_h4[l2 + 1u]))
+               + float4(fma(rx6, s_lut_h4[l3 + 0u], rx7 * s_lut_h4[l3 + 1u]));
+    return (acc.x + acc.y) + (acc.z + acc.w);
+}
+
+/* Wave 6B: 1-TG Pre-Stage Kernel — computes 2^E scaling, FWHT-64 (half2 + per-block-64 2^E scale),
+ * and full A_tern @ x_rot ONCE per active token (eliminates 2x..256x redundant reads across o_tiles!) */
+kernel void k_e8_fwht64_gemm_prestage(
+    constant ScarMslGemmParams& gp             [[buffer(0)]],
+    device const float* x_in                   [[buffer(1)]],
+    device const uchar* a_tern_2bit            [[buffer(2)]],
+    device const float* signs_in64             [[buffer(3)]],
+    device const uint*  idx_map                [[buffer(4)]],
+    device const uint*  d_tier_counts          [[buffer(5)]],
+    device ScarMslGemmPreMeta* pre_meta        [[buffer(6)]],
+    device half*        pre_xrot_h             [[buffer(7)]],
+    device float*       pre_blk_sc             [[buffer(8)]],
+    device float*       pre_ztern              [[buffer(9)]],
+    uint  tok_id                               [[threadgroup_position_in_grid]],
+    uint  tid                                  [[thread_index_in_threadgroup]],
+    uint  tg_size                              [[threads_per_threadgroup]],
+    uint  simd_lane                            [[thread_index_in_simdgroup]],
+    uint  simd_id                              [[simdgroup_index_in_threadgroup]]
+) {
+    uint n_active = msl_e8_gemm_n_active(gp, d_tier_counts);
+    if (tok_id >= n_active) return;
+
+    uint I = gp.I;
+    float tau_clean = msl_sanitize_f32(gp.tau_base);
+    float gam_clean = msl_sanitize_f32(gp.gamma_scar);
+    if (I == 0u || (I & 63u) != 0u || !msl_op_is_active(tau_clean, gp.r_s, gam_clean)) {
+        if (tid == 0u) {
+            ScarMslGemmPreMeta zm = { 1.0f, 1.0f, 0, SCAR_GEMM_PRE_FLAG_ROW_ZERO };
+            pre_meta[tok_id] = zm;
+        }
+        return;
+    }
+
+    threadgroup float4 s_xrot4[256]; /* 4 KiB */
+    threadgroup float* s_xrot = (threadgroup float*)s_xrot4;
+    threadgroup uint   s_red_u[32];  /* 128 B */
+
+    uint row_idx = (gp.use_indirect != 0u) ? idx_map[tok_id] : tok_id;
+    device const float* x_row = x_in + ulong(row_idx) * ulong(I);
+
+    float row_s1 = 1.0f, row_s2 = 1.0f, row_inv_s1 = 1.0f, row_inv_s2 = 1.0f;
+    int row_e = 0;
+    bool need_row_2e = false, row_is_zero = false;
+    msl_e8_gemm_row_2e_prep(
+        x_row, I, s_red_u, tid, tg_size,
+        row_s1, row_s2, row_inv_s1, row_inv_s2, row_e, need_row_2e, row_is_zero
+    );
+
+    if (tid == 0u) {
+        ScarMslGemmPreMeta m;
+        m.inv_s1 = row_inv_s1;
+        m.inv_s2 = row_inv_s2;
+        m.row_e  = row_e;
+        m.flags  = (row_is_zero ? SCAR_GEMM_PRE_FLAG_ROW_ZERO : 0u) |
+                   (need_row_2e ? SCAR_GEMM_PRE_FLAG_NEED_2E  : 0u);
+        pre_meta[tok_id] = m;
+    }
+    if (row_is_zero) return;
+
+    bool has_scar        = (gp.r_s > 0u && msl_abs_f32(gam_clean) > 0.0f);
+    uint total_a_bytes   = scar_core_ternary_row_bytes(I);
+    uint num_blks64      = I >> 6u;
+    uint num_simd_groups = msl_num_simdgroups(tg_size);
+
+    device half*  xrot_h_row = pre_xrot_h + ulong(tok_id) * ulong(I);
+    device float* blk_sc_row = pre_blk_sc + ulong(tok_id) * ulong(num_blks64);
+    device float* ztern_row  = pre_ztern  + ulong(tok_id) * ulong(max(gp.r_s, 1u));
+
+    for (uint i_base = 0u; i_base < I; i_base += 1024u) {
+        uint tile_I = min(1024u, I - i_base);
+        msl_e8_gemm_fwht64_tile_tg<true>(
+            x_row, signs_in64, i_base, tile_I,
+            need_row_2e, row_s1, row_s2, row_e,
+            simd_id, simd_lane, num_simd_groups,
+            s_xrot, xrot_h_row, blk_sc_row
+        );
+        if (has_scar) {
+            msl_e8_gemm_a_tern_accum_tg(
+                a_tern_2bit, s_xrot, ztern_row,
+                0u, gp.r_s, i_base, tile_I, total_a_bytes,
+                (i_base == 0u), simd_id, simd_lane, num_simd_groups
+            );
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+/* Wave 6B: Pre-Staged E8 + 2-Bit Ternary Consumer Kernel (unlimited o_tiles <= 65535, 8 KiB SRAM,
+ * s_yacc ALWAYS in SRAM, per-octad half4 FMA with per-block-64 2^E scale -> float4 promotion!) */
+kernel void k_e8_fwht64_ternary_gemm_pre(
+    constant ScarMslGemmParams& gp             [[buffer(0)]],
+    device const ScarMslGemmPreMeta* pre_meta  [[buffer(1)]],
+    device const half*  pre_xrot_h             [[buffer(2)]],
+    device const float* pre_blk_sc             [[buffer(3)]],
+    device const float* pre_ztern              [[buffer(4)]],
+    device const uchar* codes_u8               [[buffer(5)]],
+    device const uchar* b_tern_2bit            [[buffer(6)]],
+    device const float4* lut_e8_f4             [[buffer(7)]],
+    device const uint*  idx_map                [[buffer(8)]],
+    device const uint*  d_tier_counts          [[buffer(9)]],
+    device float*       y_out                  [[buffer(10)]],
+    uint2 tg_pos                               [[threadgroup_position_in_grid]],
+    uint2 num_tgs                              [[threadgroups_per_grid]],
+    uint  tid                                  [[thread_index_in_threadgroup]],
+    uint2 tg_dims                              [[threads_per_threadgroup]],
+    uint  simd_lane                            [[thread_index_in_simdgroup]],
+    uint  simd_id                              [[simdgroup_index_in_threadgroup]]
+) {
+    uint tg_size  = tg_dims.x;
+    uint tok_id   = tg_pos.x;
+    uint n_active = msl_e8_gemm_n_active(gp, d_tier_counts);
+    if (tok_id >= n_active) return;
+
+    uint O             = gp.O;
+    uint n_o_tiles     = max(num_tgs.y, 1u);
+    uint rows_per_tile = (O + n_o_tiles - 1u) / n_o_tiles;
+    uint o_begin       = tg_pos.y * rows_per_tile;
+    uint o_end         = min(O, o_begin + rows_per_tile);
+    if (o_begin >= o_end) return;
+
+    uint tile_o = o_end - o_begin;
+    if (tile_o > SCAR_METAL_GEMM_O_TILE_ROWS) return;
+
+    uint row_idx    = (gp.use_indirect != 0u) ? idx_map[tok_id] : tok_id;
+    uint I          = gp.I;
+    float tau_clean = msl_sanitize_f32(gp.tau_base);
+    float gam_clean = msl_sanitize_f32(gp.gamma_scar);
+    bool has_scar   = (gp.r_s > 0u && msl_abs_f32(gam_clean) > 0.0f);
+
+    device float* y_row = y_out + ulong(row_idx) * ulong(O);
+    if (I == 0u || (I & 63u) != 0u || !msl_op_is_active(tau_clean, gp.r_s, gam_clean)) {
+        for (uint o = o_begin + tid; o < o_end; o += tg_size) y_row[o] = 0.0f;
+        return;
+    }
+
+    ScarMslGemmPreMeta meta = pre_meta[tok_id];
+    if ((meta.flags & SCAR_GEMM_PRE_FLAG_ROW_ZERO) != 0u) {
+        for (uint o = o_begin + tid; o < o_end; o += tg_size) y_row[o] = 0.0f;
+        return;
+    }
+
+    /* 8.0 KiB SRAM total (no s_xrot4!): 6 KiB E8 half4 LUT + 1 KiB s_yacc + 1 KiB s_ztern */
+    threadgroup half4 s_lut_h4[256u * SCAR_MSL_E8_LUT_H4_STRIDE];
+    threadgroup float s_yacc[SCAR_METAL_GEMM_O_TILE_ROWS];
+    threadgroup float s_ztern[256];
+
+    if (tau_clean != 0.0f) {
+        msl_e8_gemm_load_e8_lut_tg(lut_e8_f4, s_lut_h4, tid, tg_size);
+    }
+    for (uint oi = tid; oi < tile_o; oi += tg_size) s_yacc[oi] = 0.0f;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    float scale_base     = tau_clean / sqrt(float(max(I, 1u)));
+    float scale_scar     = has_scar ? (gam_clean / sqrt(float(max(I, 1u)) * float(max(gp.r_s, 1u)))) : 0.0f;
+    uint total_e8_groups = I / 8u;
+    uint num_blks64      = I >> 6u;
+    uint b_packed_bytes  = scar_core_ternary_row_bytes(gp.r_s);
+    uint num_simd_groups = msl_num_simdgroups(tg_size);
+
+    if (tau_clean != 0.0f) {
+        device const half*  xrot_h_row = pre_xrot_h + ulong(tok_id) * ulong(I);
+        device const float* blk_sc_row = pre_blk_sc + ulong(tok_id) * ulong(num_blks64);
+        for (uint i_base = 0u; i_base < I; i_base += 1024u) {
+            uint tile_I       = min(1024u, I - i_base);
+            uint g_off        = i_base / 8u;
+            uint tile_groups4 = (tile_I / 8u) >> 2u;
+            bool lane_active  = (simd_lane < tile_groups4);
+            half4 rx0 = half4(0.0h), rx1 = half4(0.0h), rx2 = half4(0.0h), rx3 = half4(0.0h);
+            half4 rx4 = half4(0.0h), rx5 = half4(0.0h), rx6 = half4(0.0h), rx7 = half4(0.0h);
+            float blk_sc = 0.0f;
+            if (lane_active) {
+                device const half4* xh4 = (device const half4*)(xrot_h_row + i_base);
+                uint xb = simd_lane * 8u;
+                rx0 = xh4[xb + 0u]; rx1 = xh4[xb + 1u];
+                rx2 = xh4[xb + 2u]; rx3 = xh4[xb + 3u];
+                rx4 = xh4[xb + 4u]; rx5 = xh4[xb + 5u];
+                rx6 = xh4[xb + 6u]; rx7 = xh4[xb + 7u];
+                blk_sc = blk_sc_row[(i_base >> 6u) + (simd_lane >> 1u)];
+            }
+            for (uint o = o_begin + simd_id; o < o_end; o += num_simd_groups) {
+                float dot_lane = 0.0f;
+                if (lane_active) {
+                    device const uchar4* w_codes4 = (device const uchar4*)(codes_u8 + ulong(o) * ulong(total_e8_groups) + ulong(g_off));
+                    dot_lane = msl_e8_octad4_dot_h4(rx0, rx1, rx2, rx3, rx4, rx5, rx6, rx7, w_codes4[simd_lane], s_lut_h4) * blk_sc;
+                }
+                float dot_e8 = simd_sum(msl_sanitize_f32(dot_lane));
+                if (simd_lane == 0u) {
+                    float add_e8 = msl_sanitize_f32(scale_base * msl_sanitize_f32(dot_e8));
+                    s_yacc[o - o_begin] = msl_sanitize_f32(s_yacc[o - o_begin] + add_e8);
+                }
+            }
+        }
+        /* Unconditional cross-SIMD barrier (E8 writes by simd_id, B_tern/epilogue read by tid!) */
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+
+    if (has_scar) {
+        device const float* ztern_row = pre_ztern + ulong(tok_id) * ulong(gp.r_s);
+        for (uint r_base = 0u; r_base < gp.r_s; r_base += 256u) {
+            uint r_tile = min(256u, gp.r_s - r_base);
+            for (uint r = tid; r < r_tile; r += tg_size) s_ztern[r] = ztern_row[r_base + r];
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            msl_e8_gemm_b_tern_accum_tile(
+                b_tern_2bit, s_ztern, s_yacc, y_row, true,
+                o_begin, o_end, r_base, r_tile, b_packed_bytes, scale_scar, tid, tg_size
+            );
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    bool need_row_2e = ((meta.flags & SCAR_GEMM_PRE_FLAG_NEED_2E) != 0u);
+    for (uint o = o_begin + tid; o < o_end; o += tg_size) {
+        float v = msl_sanitize_f32(s_yacc[o - o_begin]);
+        if (need_row_2e) v = msl_scale_2e_ftz_safe(v, meta.inv_s1, meta.inv_s2, meta.row_e);
+        y_row[o] = v;
+    }
+}
+
 kernel void k_e8_fwht64_ternary_gemm(
     constant ScarMslGemmParams& gp             [[buffer(0)]],
     device const float* x_in                   [[buffer(1)]],
@@ -2035,8 +2485,7 @@ kernel void k_e8_fwht64_ternary_gemm(
 ) {
     uint tg_size  = tg_dims.x;
     uint tok_id   = tg_pos.x;
-    uint n_active = (gp.tier_slot == 0u) ? gp.N_max :
-                    ((gp.tier_slot == 3u) ? d_tier_counts[0] : d_tier_counts[gp.tier_slot]);
+    uint n_active = msl_e8_gemm_n_active(gp, d_tier_counts);
     if (tok_id >= n_active) return;
 
     uint O = gp.O;
@@ -2060,43 +2509,34 @@ kernel void k_e8_fwht64_ternary_gemm(
     threadgroup float* s_xrot = (threadgroup float*)s_xrot4;
     threadgroup float  s_ztern[256];                               /* 1 KiB */
     threadgroup float  s_yacc[SCAR_METAL_GEMM_O_TILE_ROWS];        /* 1 KiB */
-    threadgroup float  s_red[32];                                  /* 128 B */
+    threadgroup uint   s_red_u[32];                                /* 128 B */
 
     device float* y_row = y_out + ulong(row_idx) * ulong(O);
-    if (!msl_op_is_active(tau_clean, gp.r_s, gam_clean)) {
+    if (I == 0u || (I & 63u) != 0u || !msl_op_is_active(tau_clean, gp.r_s, gam_clean)) {
         for (uint o = o_begin + tid; o < o_end; o += tg_size) y_row[o] = 0.0f;
         return;
     }
 
     device const float* x_row = x_in + ulong(row_idx) * ulong(I);
-    float local_amax = 0.0f;
-    for (uint c = tid; c < I; c += tg_size) {
-        float ax = msl_abs_f32(msl_sanitize_f32(x_row[c]));
-        if (ax > local_amax) local_amax = ax;
-    }
-    float row_amax = msl_tg_reduce_max(local_amax, s_red, tid, tg_size);
-    if (row_amax == 0.0f) {
+    float row_s1 = 1.0f, row_s2 = 1.0f, row_inv_s1 = 1.0f, row_inv_s2 = 1.0f;
+    int row_e = 0;
+    bool need_row_2e = false, row_is_zero = false;
+    msl_e8_gemm_row_2e_prep(
+        x_row, I, s_red_u, tid, tg_size,
+        row_s1, row_s2, row_inv_s1, row_inv_s2, row_e, need_row_2e, row_is_zero
+    );
+    if (row_is_zero) {
         for (uint o = o_begin + tid; o < o_end; o += tg_size) y_row[o] = 0.0f;
         return;
     }
 
-    for (uint cw = tid; cw < 256u; cw += tg_size) {
-        s_lut_h4[cw * SCAR_MSL_E8_LUT_H4_STRIDE + 0u] = half4(lut_e8_f4[cw * 2u + 0u]);
-        s_lut_h4[cw * SCAR_MSL_E8_LUT_H4_STRIDE + 1u] = half4(lut_e8_f4[cw * 2u + 1u]);
-    }
+    msl_e8_gemm_load_e8_lut_tg(lut_e8_f4, s_lut_h4, tid, tg_size);
     if (use_s_yacc) {
         for (uint oi = tid; oi < tile_o; oi += tg_size) s_yacc[oi] = 0.0f;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     } else {
         for (uint o = o_begin + tid; o < o_end; o += tg_size) y_row[o] = 0.0f;
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-    }
-
-    float row_s1 = 1.0f, row_s2 = 1.0f, row_inv_s1 = 1.0f, row_inv_s2 = 1.0f;
-    bool need_row_2e = (row_amax < 1e-30f || row_amax > 1e30f);
-    if (need_row_2e) {
-        int e_dum = 0, z_dum = 0;
-        msl_pow2_scales_from_amax_2e(row_amax, row_s1, row_s2, row_inv_s1, row_inv_s2, e_dum, z_dum);
     }
 
     float scale_base     = tau_clean / sqrt(float(max(I, 1u)));
@@ -2115,50 +2555,20 @@ kernel void k_e8_fwht64_ternary_gemm(
         }
 
         for (uint i_base = 0u; i_base < I; i_base += 1024u) {
-            uint tile_I      = min(1024u, I - i_base);
-            uint tile_blks64 = tile_I / 64u;
-
-            for (uint blk = simd_id; blk < tile_blks64; blk += num_simd_groups) {
-                uint local_off = blk * 64u;
-                uint c0 = local_off + 2u * simd_lane;
-                uint c1 = c0 + 1u;
-                float x0 = msl_sanitize_f32(x_row[i_base + c0]);
-                float x1 = msl_sanitize_f32(x_row[i_base + c1]);
-                if (need_row_2e) {
-                    x0 = (x0 * row_s1) * row_s2;
-                    x1 = (x1 * row_s1) * row_s2;
-                }
-                float v0 = x0 * signs_in64[2u * simd_lane];
-                float v1 = x1 * signs_in64[2u * simd_lane + 1u];
-                msl_fwht64_simd32_norm(v0, v1, simd_lane);
-                s_xrot[c0] = v0;
-                s_xrot[c1] = v1;
-            }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+            uint tile_I = min(1024u, I - i_base);
+            msl_e8_gemm_fwht64_tile_tg<false>(
+                x_row, signs_in64, i_base, tile_I,
+                need_row_2e, row_s1, row_s2, row_e,
+                simd_id, simd_lane, num_simd_groups,
+                s_xrot, nullptr, nullptr
+            );
 
             if (r_tile > 0u) {
-                uint a_byte_off   = i_base >> 2u;
-                uint tile_a_bytes = scar_core_ternary_row_bytes(tile_I);
-                for (uint r_loc = simd_id; r_loc < r_tile; r_loc += num_simd_groups) {
-                    device const uchar* a_row = a_tern_2bit + ulong(r_base + r_loc) * ulong(total_a_bytes) + ulong(a_byte_off);
-                    float acc_lane = 0.0f;
-                    for (uint bi = simd_lane; bi < tile_a_bytes; bi += 32u) {
-                        uchar pk = a_row[bi];
-                        if (pk == 0u) continue;
-                        uint cb = bi * 4u;
-                        for (uint sub = 0u; sub < 4u; ++sub) {
-                            uint c_idx = cb + sub;
-                            if (c_idx >= tile_I) break;
-                            uchar cd = (pk >> (sub * 2u)) & 3u;
-                            if (cd == 1u) acc_lane += s_xrot[c_idx];
-                            else if (cd == 2u) acc_lane -= s_xrot[c_idx];
-                        }
-                    }
-                    float acc_a = simd_sum(msl_sanitize_f32(acc_lane));
-                    if (simd_lane == 0u) {
-                        s_ztern[r_loc] = msl_sanitize_f32(s_ztern[r_loc] + msl_sanitize_f32(acc_a));
-                    }
-                }
+                msl_e8_gemm_a_tern_accum_tg(
+                    a_tern_2bit, s_xrot, s_ztern,
+                    r_base, r_tile, i_base, tile_I, total_a_bytes,
+                    false, simd_id, simd_lane, num_simd_groups
+                );
             }
 
             if (r_base == 0u && tau_clean != 0.0f) {
@@ -2205,27 +2615,10 @@ kernel void k_e8_fwht64_ternary_gemm(
         }
 
         if (r_tile > 0u) {
-            uint r_bytes_lim = scar_core_ternary_row_bytes(r_tile);
-            uint b_byte_off  = r_base >> 2u;
-            for (uint o = o_begin + tid; o < o_end; o += tg_size) {
-                device const uchar* b_row = b_tern_2bit + ulong(o) * ulong(b_packed_bytes) + ulong(b_byte_off);
-                float dot_b = 0.0f;
-                for (uint bi = 0u; bi < r_bytes_lim; ++bi) {
-                    uchar pk = b_row[bi];
-                    if (pk == 0u) continue;
-                    uint rb = bi * 4u;
-                    for (uint sub = 0u; sub < 4u; ++sub) {
-                        uint r_idx = rb + sub;
-                        if (r_idx >= r_tile) break;
-                        uchar cd = (pk >> (sub * 2u)) & 3u;
-                        if (cd == 1u) dot_b += s_ztern[r_idx];
-                        else if (cd == 2u) dot_b -= s_ztern[r_idx];
-                    }
-                }
-                float add_b = msl_sanitize_f32(scale_scar * msl_sanitize_f32(dot_b));
-                if (use_s_yacc) s_yacc[o - o_begin] = msl_sanitize_f32(s_yacc[o - o_begin] + add_b);
-                else            y_row[o]            = msl_sanitize_f32(y_row[o] + add_b);
-            }
+            msl_e8_gemm_b_tern_accum_tile(
+                b_tern_2bit, s_ztern, s_yacc, y_row, use_s_yacc,
+                o_begin, o_end, r_base, r_tile, b_packed_bytes, scale_scar, tid, tg_size
+            );
             if (use_s_yacc) threadgroup_barrier(mem_flags::mem_threadgroup);
             else            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         }
@@ -2234,12 +2627,12 @@ kernel void k_e8_fwht64_ternary_gemm(
     if (use_s_yacc) {
         for (uint o = o_begin + tid; o < o_end; o += tg_size) {
             float v = msl_sanitize_f32(s_yacc[o - o_begin]);
-            if (need_row_2e) v = msl_sanitize_f32((v * row_inv_s1) * row_inv_s2);
+            if (need_row_2e) v = msl_scale_2e_ftz_safe(v, row_inv_s1, row_inv_s2, row_e);
             y_row[o] = v;
         }
     } else if (need_row_2e) {
         for (uint o = o_begin + tid; o < o_end; o += tg_size) {
-            y_row[o] = msl_sanitize_f32((msl_sanitize_f32(y_row[o]) * row_inv_s1) * row_inv_s2);
+            y_row[o] = msl_scale_2e_ftz_safe(msl_sanitize_f32(y_row[o]), row_inv_s1, row_inv_s2, row_e);
         }
     }
 }
