@@ -1165,6 +1165,18 @@ SCAR_DEV void scar_dev_atomic_max_f32(float* addr, float val) {
     }
 }
 
+/* Portable L2-coherent 64-bit unsigned atomicMax via atomicCAS (universal across sm_75..120 & CUDA stubs) */
+SCAR_DEV void scar_dev_atomic_max_u64(uint64_t* addr, uint64_t val) {
+    unsigned long long int* addr_u = reinterpret_cast<unsigned long long int*>(addr);
+    unsigned long long int val_u   = static_cast<unsigned long long int>(val);
+    unsigned long long int old_u   = atomicCAS(addr_u, 0ULL, 0ULL);
+    while (old_u < val_u) {
+        unsigned long long int assumed = old_u;
+        old_u = atomicCAS(addr_u, assumed, val_u);
+        if (old_u == assumed) break;
+    }
+}
+
 /* Saturating IEEE-754 FP64->FP32 atomicAdd: preserves exact full [-FLT_MAX, +FLT_MAX] range without +-Inf/NaN overflow.
  * Always commits via atomicCAS (never early-breaks on stale L1 *addr_u) so opposite-sign cross-SM updates stay L2-coherent! */
 SCAR_DEV void scar_dev_atomic_add_sat_f64_to_f32(float* addr, double delta) {
@@ -5309,8 +5321,77 @@ int cuda_harmonic_block_cayley_mixer_bwd(
 #define SCAR_WY_CKPT_SLOTS_MIN          8u
 #define SCAR_RRR_PER_BATCH_META_FLOATS  8ULL  /* obs_cnt[1] + rt_bkts[2] + assign_bkt[1] + assign_slot[1] + owner[1] + pad */
 #define SCAR_BEHRENS_BWD_MAX_CTAS       256u
+#define SCAR_RING_BANDED_TILE_Q         64u   /* Query/Key tile width for Wave 7A-1b 768-CTA Banded Dekker-WMMA Ring */
+#define SCAR_RING_BANDED_MAX_RL         512u  /* Max ring_len eligible for Banded Dekker-WMMA Ring fast path */
+#define SCAR_BIORTH_BUCKET_SMEM_MAX     64u   /* Max slots_per_bkt for pure-.shared 256T Cholesky+TRSM */
 
 static_assert(sizeof(int32_t) == sizeof(float), "RRR/USCAR workspace relies on 32-bit int/float parity");
+
+SCAR_HD bool scar_scache_can_ring_banded(int is_mh, uint32_t rl, uint32_t dk, uint32_t db) {
+    return (is_mh != 0) && (rl > 0u) && (rl <= SCAR_RING_BANDED_MAX_RL) && (dk >= 16u) && (db >= 16u);
+}
+
+SCAR_HD bool scar_scache_can_biorth_bucket(uint32_t bslots, uint32_t bbuckets) {
+    return (bslots > 0u) && (bbuckets >= 2u) && (bbuckets <= SCAR_BIORTH_MAX_BUCKETS) &&
+           ((bslots % bbuckets) == 0u) && ((bslots / bbuckets) <= SCAR_BIORTH_BUCKET_SMEM_MAX);
+}
+
+SCAR_HD bool scar_scache_use_split_rb_fast(
+    int is_mh,
+    int update_state,
+    uint32_t rl,
+    uint32_t bslots,
+    uint32_t bbuckets,
+    uint32_t dk,
+    uint32_t db
+) {
+    if (rl == 0u && bslots == 0u) return false;
+    bool ring_ok = (rl == 0u) || ((update_state != 0) && scar_scache_can_ring_banded(is_mh, rl, dk, db));
+    bool bio_ok  = (bslots == 0u) || scar_scache_can_biorth_bucket(bslots, bbuckets);
+    return ring_ok && bio_ok;
+}
+
+/* Single-source BiorthogonalDualWheel sign-bit bucket hash (raw >= 0.0f preserves NaN->0 bit parity with CPU/Metal) */
+SCAR_DEV uint32_t scar_dev_biorth_hash_bucket(const float* kp, uint32_t dk, uint32_t n_bkts) {
+    if (kp == nullptr || n_bkts <= 1u) return 0u;
+    uint32_t hbits = 0u;
+    for (uint32_t bit = 0u; bit < SCAR_BIORTH_HASH_BITS && (bit * SCAR_BIORTH_HASH_STRIDE) < dk; ++bit) {
+        if (kp[bit * SCAR_BIORTH_HASH_STRIDE] >= 0.0f) hbits |= (1u << bit);
+    }
+    return hbits % n_bkts;
+}
+
+/* Deterministic lowest-slot cosine tie-break comparator shared across Biorth fwd/bwd reductions */
+SCAR_DEV bool scar_dev_biorth_cos_better(float cand_cos, int cand_s, float best_cos, int best_s) {
+    return (cand_s >= 0) &&
+           (cand_cos > best_cos || (cand_cos == best_cos && (best_s < 0 || cand_s < best_s)));
+}
+
+/* Pack finite (max_bcos, s_star >= 0) into sortable uint64_t for atomicMax (0ULL == no valid slot, lowest s_star tie-break!) */
+SCAR_DEV uint64_t scar_dev_biorth_pack_max_u64(float max_bcos, int s_star) {
+    if (s_star < 0) return 0ULL;
+    float mb = scar_dev_sanitize(max_bcos);
+    if (mb == 0.0f) mb = 0.0f; /* canonicalize -0.0f -> +0.0f */
+    uint32_t bits = __float_as_uint(mb);
+    uint32_t ordered = (bits & 0x80000000u) ? ~bits : (bits | 0x80000000u);
+    return ((uint64_t)ordered << 32) | (uint64_t)(~(uint32_t)s_star);
+}
+
+/* Unpack (max_bcos, s_star) and return h_gate = scar_core_biorth_hgate_f32(max_bcos) (0.0f when pack == 0ULL). */
+SCAR_DEV float scar_dev_biorth_unpack_max_u64(uint64_t pack, float* out_max_bcos, int* out_s_star) {
+    if (pack == 0ULL) {
+        if (out_max_bcos) *out_max_bcos = SCAR_SCACHE_COS_INIT_F32;
+        if (out_s_star)   *out_s_star   = -1;
+        return 0.0f;
+    }
+    uint32_t ordered = (uint32_t)(pack >> 32);
+    uint32_t bits = (ordered & 0x80000000u) ? (ordered & 0x7FFFFFFFu) : ~ordered;
+    float mb = scar_dev_sanitize(__uint_as_float(bits));
+    int ss = (int)(~(uint32_t)(pack & 0xFFFFFFFFULL));
+    if (out_max_bcos) *out_max_bcos = mb;
+    if (out_s_star)   *out_s_star   = ss;
+    return scar_core_biorth_hgate_f32(mb);
+}
 
 SCAR_HD uint32_t scar_wy_clamp_chunk_size(uint32_t wy_chunk_size) {
     return (wy_chunk_size > 0u && wy_chunk_size <= 64u) ? wy_chunk_size : 64u;

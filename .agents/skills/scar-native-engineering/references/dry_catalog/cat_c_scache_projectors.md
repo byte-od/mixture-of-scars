@@ -1,6 +1,6 @@
 # Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`130` Estado 1 + `40` Estado 2 = `170` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`136` Estado 1 + `48` Estado 2 = `184` símbolos (`0` Estado 3)**
 
 ## Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
@@ -137,6 +137,12 @@
 | `scar_wy_ckpt_plan` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Particionador 2-níveis `(seg_len, n_macro, k_local)` único entre `fwd` e `bwd` WY (`Wave 7A-1a`) |
 | `scar_wy_use_tiled16` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Predicado único de despacho Dekker-WMMA `tiled16` vs `reg64` (`d_k_head > 64 \|\| (d_k_head >= 16 && C >= 16)`, `Wave 7A-1a`) |
 | `scar_rrr_per_batch_work_floats` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Dimensionamento único por batch do workspace paralelo de `Online RRR` (`scache_uscar_rrr.cu` `workspace_floats_ex` + `online_rrr`, `Wave 7A-1a`) |
+| `SCAR_RING_BANDED_TILE_Q` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Largura de tile `64u` (`Q`/`K`) do `SlidingRing` 768-CTA Banded `Dekker-WMMA` (`fwd`/`bwd_dq`/`bwd_dkv`/host grid, `Wave 7A-1b`) |
+| `SCAR_BIORTH_BUCKET_SMEM_MAX` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Teto `64u` de `slots_per_bkt` para Cholesky+TRSM `inv_Lii` em `.shared` puro (`scache_uscar_rrr.cu` `25×` + `.cuh`, `Wave 7A-1b`) |
+| `scar_scache_use_split_rb_fast` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Predicado único de despacho e workspace do caminho Split-RB (`Banded Ring` + `2-Stage Biorth`, `Wave 7A-1b`) |
+| `scar_dev_biorth_hash_bucket` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Hash sign-bit canônico de bucket `BiorthogonalDualWheel` (`NaN->0` parity, compartilhado por `fuse_kernel` e `biorth_bucket_fwd`, `Wave 7A-1b`) |
+| `scar_dev_biorth_cos_better` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Comparador determinístico de cosseno com desempate menor `s` (`6×` em `biorth_bucket_fwd` e `ring_biorth_bwd`, `Wave 7A-1b`) |
+| `scar_dev_biorth_unpack_max_u64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Desempacotador IEEE-754 ordenável `(max_bcos, s_star) -> h_gate` compartilhado por `fuse_parallel`, `fusion_bwd`, `bwd_prep_ghgate` e `bucket_bwd` (`Wave 7A-1b`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -181,6 +187,14 @@
 | `scar_core_cycle_has_interleaved_mem` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (regra canônica de posicionamento intercalado dos estágios internos `L_mem`, `1×` em `scar_container.c`) |
 | `SCAR_RRR_PER_BATCH_META_FLOATS` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (`8ULL` metadados por batch do `Online RRR` paralelo, `1×` em `scar_rrr_per_batch_work_floats`) |
 | `SCAR_BEHRENS_BWD_MAX_CTAS` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (`256u` teto de CTAs da redução parcial sem atômicos `Behrens–Scharf`, `1×` em `scache_uscar_rrr.cu`) |
+| `scar_scache_can_ring_banded` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (predicado de elegibilidade `Banded Ring` `is_mh && rl<=512`, `1×` em `scar_scache_use_split_rb_fast`) |
+| `SCAR_RING_BANDED_MAX_RL` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (teto `512u` de `ring_len` elegível ao `Banded Ring` `Dekker-WMMA`, `1×` em `scar_scache_can_ring_banded`) |
+| `scar_scache_can_biorth_bucket` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (predicado de elegibilidade `2-Stage Biorth` `bbuckets>=2 && spb<=64`, `1×` em `scar_scache_use_split_rb_fast`) |
+| `scar_dev_biorth_pack_max_u64` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (empacotador `uint64_t` ordenável para `atomicMax` com tie-break determinístico menor `s`, `1×` em `scar_biorth_bucket_fwd_kernel`) |
+| `scar_dev_atomic_max_u64` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (`atomicMax` portátil `uint64_t` via `atomicCAS` para `sm_75..120`, `1×` em `scar_biorth_bucket_fwd_kernel`) |
+| `scar_dev_ring_virtual_row` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (mapeador global de linha virtual `v in [0, rl+L_b)` para `init_ring`/batch, `5×` local em `scache_uscar_rrr.cu`) |
+| `scar_dev_ring_virtual_key_norm2_warp8` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (redução intra-warp 8-lanes `\|\|K_v\|\|^2` para strip de 16 chaves virtuais, `2×` local em `scache_uscar_rrr.cu`) |
+| `scar_dev_biorth_commit_slot_block256` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (decaimento de saliência, seleção/eviction, undo logging e commit 256T por bucket Biorth, `2×` local em `scache_uscar_rrr.cu`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**
