@@ -1,6 +1,6 @@
 # Categoria D1 — `Gosset E8`, `D4 VQ4`, `FWHT-64`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D1`** · **`209` Estado 1 + `42` Estado 2 = `251` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D1`** · **`219` Estado 1 + `37` Estado 2 = `256` símbolos (`0` Estado 3)**
 
 ## Categoria D1 — `Gosset E8`, `D4 VQ4`, `FWHT-64`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
@@ -33,6 +33,10 @@
 | `SCAR_E8_MS_SHELL1_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Casca radial 0-ULP `0.8125f` (`13/16`) de `Gosset E8-MultiShell` |
 | `SCAR_E8_MS_SHELL2_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Casca radial 0-ULP `1.125f` (`9/8`) de `Gosset E8-MultiShell` |
 | `SCAR_E8_MS_SHELL3_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Casca radial 0-ULP `1.625f` (`13/8`) de `Gosset E8-MultiShell` |
+| `SCAR_E8_MS_LM_SHELL0_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Casca `M_LM` `0.5625f` (`9/16`) `E8-MS` |
+| `SCAR_E8_MS_LM_SHELL1_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Casca `M_LM` `0.8125f` (`13/16`) `E8-MS` |
+| `SCAR_E8_MS_LM_SHELL2_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Casca `M_LM` `1.0625f` (`17/16`) `E8-MS` |
+| `SCAR_E8_MS_LM_SHELL3_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Casca `M_LM` `1.4375f` (`23/16`) `E8-MS` |
 | `SCAR_E8_MS_PACK_SHELL1_U16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Palavra empacotada `0x5555u` (8× Shell-1 `0.8125f` por Block-64 `SCARFD10`) |
 | `SCAR_E8_MS_L8_DITHER_MAX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `0.08f` (`< 0.15625f`) de dither QMC no estágio L8 para zero thrashing radial |
 | `SCAR_E8_MS_RADIAL_RMS_CEIL` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto radial `1.80` acima da casca externa `1.625` (salvaguarda compressiva `SCARFD10`) |
@@ -41,7 +45,10 @@
 | `scar_core_e8_ms_unpack_octad` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Desempacotador 2-bit por octade `[0..7]` das cascas `E8-MultiShell` (`C99/CUDA/MSL`) |
 | `scar_core_conway_sloane_prepare_vec8` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Preâmbulo único sanitize + pré-escala `2^E` FTZ-immune dos codificadores `E8` e `E8-MultiShell` |
 | `scar_core_conway_sloane_best240_vec8` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Maximizador direcional $\mathcal{O}(8)$ sobre as 240 raízes mínimas `E8` compartilhado por 1-casca e `E8-MultiShell` |
-| `scar_core_conway_sloane_encode_vec8_ms` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Codificador $\mathcal{O}(8)$ `Gosset E8-MultiShell` 0-ULP (240/240 cones, 5 cascas, `C99/CUDA/MSL`) |
+| `scar_core_conway_sloane_best240_fast_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Maximizador FP32 $\mathcal{O}(8)$ 240 raízes `E8` com detector de empate |
+| `scar_core_conway_sloane_encode_vec8_ms_ex` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Codificador $\mathcal{O}(8)$ `E8-MS` FP64 (`M_canon`/`M_LM`) |
+| `scar_core_conway_sloane_encode_vec8_ms` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Codificador $\mathcal{O}(8)$ `Gosset E8-MultiShell` 0-ULP (240/240 cones, 5 cascas) |
+| `scar_core_conway_sloane_encode_vec8_ms_fast_f32_ex` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Codificador rápido FP32 $\mathcal{O}(8)$ `E8-MS` com fallback FP64 em extremos/empates |
 | `SCAR_QUANT_SCALE_MIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `1e-35f` de escala válida no quantizador Block-64 (`C99/CUDA/MSL`) |
 | `SCAR_QUANT_PRESCALE_LO_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limiar inferior `1e-28f` de pré-escala `2^E` no quantizador Block-64 |
 | `SCAR_QUANT_PRESCALE_HI_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limiar superior `1e28f` de pré-escala `2^E` no quantizador Block-64 |
@@ -180,7 +187,8 @@
 | `scar_dev_ternary_inv_sigma_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Denominador inverso RMS `1/max(0.68*dim^-0.5, 1e-8)` para ternário $C^1$ (`5×` em `.cuh`/`.cu`) |
 | `scar_dev_uvv_joint_e8_vernier4_min_mse` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Codificador conjunto `Gosset E8 + Vernier-4` de MSE mínimo |
 | `scar_dev_e8_ms_shell_mul` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Extrator 0-ULP de multiplicador de casca `E8-MultiShell` a partir de `shells_u16` (`e8_substrate.cu`) |
-| `scar_dev_uvv_joint_e8_ms_vernier4_min_mse` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Codificador conjunto `E8-MultiShell + Vernier-4` de MSE mínimo (`FP32` rápido + fallback `FP64`, `e8_substrate.cu`) |
+| `scar_dev_uvv_joint_e8_ms_vernier4_min_mse_impl` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Decomposição algébrica separável exata $\mathcal{O}(32)$ `<Real>` sobre todas as `961` candidatas `E8-MultiShell + Vernier-4` (`FP32` + `FP64`) |
+| `scar_dev_uvv_joint_e8_ms_vernier4_min_mse` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Codificador conjunto `E8-MultiShell + Vernier-4` de MSE mínimo exato $\mathcal{O}(32)$ (`FP32` `amax<=64` + `FP64` `amax>64`, `e8_substrate.cu`) |
 | `SCAR_CAYLEY_SCHUR_MAX_SCALE_F64` | `native/include/scar_math_2e.h` | C11 / CUDA | Limiar de rigidez `1e4` para bypass direto `2r x 2r` no solver `Cayley–Woodbury` FP64 |
 | `scar_rational_c1_ternary_psi_prime_hardened` | `native/include/scar_math_2e.h` | C11 / CUDA | Derivada ternária $C^5$ endurecida estritamente positiva (`z=0 -> +0.0714`) para caminhos discretos 2-bit |
 | `SCAR_C1_PSI_HARD_LAMBDA_F64` | `native/include/scar_math_2e.h` | C11 / CUDA | Peso algébrico `0.05` da derivada endurecida $C^5$ (`3×` em `scar_math_2e.h`) |
@@ -214,13 +222,15 @@
 | `scar_p3d_polar_ot_e8_step_bwd_f32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Adjunto analítico reverso exato em FP64 do passo polar `PointScarFlow 3D` (`Lean/CUDA`) |
 | `scar_p3d_harmonic_embed64_bwd_f32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Adjunto analítico exato do embedding harmônico 64D normalizado de `PointScarFlow 3D` (`Lean/CUDA`) |
 | `scar_p3d_terminal_ot_loss_and_grad_f32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Perda terminal suave `Tsallis-1.5` OT + gradiente exato de `PointScarFlow 3D` (zero `argmax`, `Lean/CUDA`) |
+| `scar_dev_warp32_fwht64_norm_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | `FWHT-64` ortogonal FP32 em registradores warp-32 (0 SMEM, 0 `.local`, Lei 6 pura) |
+| `scar_dev_warp32_fwht64_signed_prescaled_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | `FWHT-64` Rademacher FP32 pré-escalada em registradores warp-32 (`fwd`/`inv`, 0 SMEM, `e8_substrate.cu`) |
 | `scar_dev_warp32_fwht64_norm_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | `FWHT-64` ortogonal FP64 em registradores warp-32 (0 SMEM, 0 `.local`, Lei 6 pura) |
 | `scar_dev_warp32_rmix64_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | $R_{\text{mix}} = H_{64} J_{64} H_{64}$ FP64 em registradores warp-32 (0 SMEM, 0 `.local`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
-| `scar_dev_warp32_fwht64_norm_f32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (`FWHT-64` FP32 em registradores warp-32; epílogo `bwd_dxrot` na Wave 7A-4) |
+| `scar_core_conway_sloane_encode_vec8_ms_fast_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `e8_substrate.cu`, wrapper `use_lm=0` de `scar_core_conway_sloane_encode_vec8_ms_fast_f32_ex`) |
 | `SCAR_BLOCK_CAYLEY_DET_EPS_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` interno em `scar_core_safe_inv_det_f32`) |
 | `SCAR_QUANT_E8_PEAK_DIV_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`2.25f`, `1×` interno em `scar_core_quant_build_cands3`) |
 | `SCAR_QUANT_E8_RMS_GAIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1.15f`, `1×` interno em `scar_core_quant_build_cands3`) |
@@ -253,15 +263,10 @@
 | `SCAR_INIT_TAU_FLOW` | `native/include/scar_model_layout.h` | Já em `scar_model_layout.h` (`0.50f`, `1×` em `scar_container.c`) |
 | `scar_threshold_vec_ternary_i8` | `native/src/c99/scar_operator_core.c` | `native/include/scar_operator_core.h` (quantização ternária `{-1,0,+1}` de vetor FP64 por limiar, `4×` local em `scar_operator_core.c`) |
 | `SCAR_E8_MS_RADIAL_RMS_TARGET` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1.50`, alvo radial compressivo `E8-MultiShell`, `1×` em `e8_substrate.cu`) |
-| `SCAR_E8_MS_LM_SHELL0_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.5625f`, `1×` em `scar_core_e8_ms_shell_mul_ex_f32`) |
-| `SCAR_E8_MS_LM_SHELL1_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.8125f`, `1×` em `scar_core_e8_ms_shell_mul_ex_f32`) |
-| `SCAR_E8_MS_LM_SHELL2_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1.0625f`, `1×` em `scar_core_e8_ms_shell_mul_ex_f32`) |
-| `SCAR_E8_MS_LM_SHELL3_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1.4375f`, `1×` em `scar_core_e8_ms_shell_mul_ex_f32`) |
 | `SCAR_E8_MS_GATE_KURT_MAX_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`3.2f`, `1×` em `scar_core_e8_ms_should_use_lm_block64`) |
 | `SCAR_E8_MS_GATE_PLOW_MAX_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.02f`, `1×` em `scar_core_e8_ms_should_use_lm_block64`) |
 | `SCAR_E8_MS_GATE_LOW_RMS_FRAC_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.30f`, `1×` em `scar_core_e8_ms_should_use_lm_block64`) |
 | `scar_core_e8_ms_should_use_lm_block64` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (gate Block-64 por curtose + fração de baixa energia `2^E`-prescalado para `M_LM` vs `M_canon`) |
-| `scar_core_conway_sloane_encode_vec8_ms_ex` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` delegado por `scar_core_conway_sloane_encode_vec8_ms` + modo `use_lm`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

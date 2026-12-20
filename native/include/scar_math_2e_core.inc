@@ -1813,31 +1813,16 @@ SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8(SCAR_M2E_THR_PTR(con
     return scar_core_conway_sloane_encode_vec8_ex(x_raw, 0);
 }
 
-/* Single-source fast FP32 O(8) Conway-Sloane Gosset E8 encoder with exact fallback to
- * scar_core_conway_sloane_encode_vec8_ex (forwarding sym_h8!) for extremes or near-ties. */
-SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_fast_f32_ex(
-    SCAR_M2E_THR_PTR(const float) x_raw,
-    int sym_h8
+/* Single-source fast FP32 O(8) D8 + Even-Parity Spinor best-240 core (shared by E8 & E8-MultiShell fast encoders).
+ * Returns 1 if clean (non-tie between D8 and Spinors), or 0 if caller must fall back to exact FP64 encoder. */
+SCAR_M2E_FN int scar_core_conway_sloane_best240_fast_f32(
+    SCAR_M2E_THR_PTR(const float) x,
+    SCAR_M2E_THR_PTR(const float) ax,
+    float sum_abs,
+    float eps_tie,
+    SCAR_M2E_THR_PTR(float) out_dot240,
+    SCAR_M2E_THR_PTR(SCAR_M2E_U8) out_code240
 ) {
-    float x[8];
-    float ax[8];
-    float amax = 0.0f;
-    float sum_abs = 0.0f;
-    for (int k = 0; k < 8; ++k) {
-        float v = scar_core_sanitize_f32(x_raw[k]);
-        x[k] = v;
-        float av = scar_core_abs_f32(v);
-        ax[k] = av;
-        if (av > amax) amax = av;
-        sum_abs += av;
-    }
-    if (amax == 0.0f) return (SCAR_M2E_U8)0u;
-    if (amax > 1.0e5f || amax < 1.0e-12f) {
-        return scar_core_conway_sloane_encode_vec8_ex(x_raw, sym_h8);
-    }
-
-    float eps_tie = 1.0e-4f * (1.0f + amax);
-
     /* 1. D8 roots (1..112): two +-2.0, ||u||^2 = 8 */
     int i1 = 0, i2 = 1;
     if (ax[1] > ax[0]) {
@@ -1876,15 +1861,48 @@ SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_fast_f32_ex(
     }
     float dot_sp = sum_abs - (pop ? (2.0f * min_abs) : 0.0f);
     if (scar_core_abs_f32(dot_sp - dot_d8) <= eps_tie) {
+        return 0;
+    }
+
+    if (dot_sp > dot_d8) {
+        int even_mask = pop ? (mask ^ (1 << min_idx)) : mask;
+        *out_dot240  = dot_sp;
+        *out_code240 = (SCAR_M2E_U8)(113 + (even_mask >> 1));
+    } else {
+        *out_dot240  = dot_d8;
+        *out_code240 = code_d8;
+    }
+    return 1;
+}
+
+/* Single-source fast FP32 O(8) Conway-Sloane Gosset E8 encoder with exact fallback to
+ * scar_core_conway_sloane_encode_vec8_ex (forwarding sym_h8!) for extremes or near-ties. */
+SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_fast_f32_ex(
+    SCAR_M2E_THR_PTR(const float) x_raw,
+    int sym_h8
+) {
+    float x[8];
+    float ax[8];
+    float amax = 0.0f;
+    float sum_abs = 0.0f;
+    for (int k = 0; k < 8; ++k) {
+        float v = scar_core_sanitize_f32(x_raw[k]);
+        x[k] = v;
+        float av = scar_core_abs_f32(v);
+        ax[k] = av;
+        if (av > amax) amax = av;
+        sum_abs += av;
+    }
+    if (amax == 0.0f) return (SCAR_M2E_U8)0u;
+    if (amax > 1.0e5f || amax < 1.0e-12f) {
         return scar_core_conway_sloane_encode_vec8_ex(x_raw, sym_h8);
     }
 
-    float dot240 = dot_d8;
-    SCAR_M2E_U8 code240 = code_d8;
-    if (dot_sp > dot_d8) {
-        int even_mask = pop ? (mask ^ (1 << min_idx)) : mask;
-        dot240 = dot_sp;
-        code240 = (SCAR_M2E_U8)(113 + (even_mask >> 1));
+    float eps_tie = 1.0e-4f * (1.0f + amax);
+    float dot240 = 0.0f;
+    SCAR_M2E_U8 code240 = (SCAR_M2E_U8)0u;
+    if (!scar_core_conway_sloane_best240_fast_f32(x, ax, sum_abs, eps_tie, &dot240, &code240)) {
+        return scar_core_conway_sloane_encode_vec8_ex(x_raw, sym_h8);
     }
 
     float s_240 = dot240 - 4.0f;
@@ -1981,6 +1999,77 @@ SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_ms(
     SCAR_M2E_THR_PTR(SCAR_M2E_U8) out_shell2
 ) {
     return scar_core_conway_sloane_encode_vec8_ms_ex(x_raw, 0, out_shell2);
+}
+
+/* Wave 7A-4: Single-source fast FP32 O(8) E8-MultiShell encoder with cancellation-free exact dyadic
+ * radial Voronoi thresholds 4*(mu_k + mu_{k+1}) and 0-mismatch exact FP64 fallback on extremes/near-ties. */
+SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_ms_fast_f32_ex(
+    SCAR_M2E_THR_PTR(const float) x_raw,
+    int use_lm,
+    SCAR_M2E_THR_PTR(SCAR_M2E_U8) out_shell2
+) {
+    float x[8];
+    float ax[8];
+    float amax = 0.0f;
+    float sum_abs = 0.0f;
+    for (int k = 0; k < 8; ++k) {
+        float v = scar_core_sanitize_f32(x_raw[k]);
+        x[k] = v;
+        float av = scar_core_abs_f32(v);
+        ax[k] = av;
+        if (av > amax) amax = av;
+        sum_abs += av;
+    }
+    if (amax == 0.0f) {
+        *out_shell2 = (SCAR_M2E_U8)0u;
+        return (SCAR_M2E_U8)0u;
+    }
+    if (amax > 1.0e5f || amax < 1.0e-12f) {
+        return scar_core_conway_sloane_encode_vec8_ms_ex(x_raw, use_lm, out_shell2);
+    }
+
+    float eps_tie = 1.0e-4f * (1.0f + amax);
+    float dot240 = 0.0f;
+    SCAR_M2E_U8 code240 = (SCAR_M2E_U8)0u;
+    if (!scar_core_conway_sloane_best240_fast_f32(x, ax, sum_abs, eps_tie, &dot240, &code240)) {
+        return scar_core_conway_sloane_encode_vec8_ms_ex(x_raw, use_lm, out_shell2);
+    }
+
+    /* Exact dyadic Voronoi radial midpoints 4*(mu_k + mu_{k+1}) between shells derived compile-time
+     * from canonical shell macros (zero score cancellation, zero magic-literal drift!):
+     * M_canon -> {2.0, 5.25, 7.75, 11.0} | M_LM -> {2.25, 5.5, 7.5, 10.0} */
+    float t0 = (use_lm != 0) ? (4.0f * SCAR_E8_MS_LM_SHELL0_F32)
+                             : (4.0f * SCAR_E8_MS_SHELL0_F32);
+    float t1 = (use_lm != 0) ? (4.0f * (SCAR_E8_MS_LM_SHELL0_F32 + SCAR_E8_MS_LM_SHELL1_F32))
+                             : (4.0f * (SCAR_E8_MS_SHELL0_F32 + SCAR_E8_MS_SHELL1_F32));
+    float t2 = (use_lm != 0) ? (4.0f * (SCAR_E8_MS_LM_SHELL1_F32 + SCAR_E8_MS_LM_SHELL2_F32))
+                             : (4.0f * (SCAR_E8_MS_SHELL1_F32 + SCAR_E8_MS_SHELL2_F32));
+    float t3 = (use_lm != 0) ? (4.0f * (SCAR_E8_MS_LM_SHELL2_F32 + SCAR_E8_MS_LM_SHELL3_F32))
+                             : (4.0f * (SCAR_E8_MS_SHELL2_F32 + SCAR_E8_MS_SHELL3_F32));
+
+    if (scar_core_abs_f32(dot240 - t0) <= eps_tie ||
+        scar_core_abs_f32(dot240 - t1) <= eps_tie ||
+        scar_core_abs_f32(dot240 - t2) <= eps_tie ||
+        scar_core_abs_f32(dot240 - t3) <= eps_tie) {
+        return scar_core_conway_sloane_encode_vec8_ms_ex(x_raw, use_lm, out_shell2);
+    }
+
+    if (dot240 < t0) {
+        *out_shell2 = (SCAR_M2E_U8)0u;
+        return (SCAR_M2E_U8)0u;
+    }
+    SCAR_M2E_U8 sh = (dot240 < t1) ? (SCAR_M2E_U8)0u
+                   : ((dot240 < t2) ? (SCAR_M2E_U8)1u
+                   : ((dot240 < t3) ? (SCAR_M2E_U8)2u : (SCAR_M2E_U8)3u));
+    *out_shell2 = sh;
+    return code240;
+}
+
+SCAR_M2E_FN SCAR_M2E_U8 scar_core_conway_sloane_encode_vec8_ms_fast_f32(
+    SCAR_M2E_THR_PTR(const float) x_raw,
+    SCAR_M2E_THR_PTR(SCAR_M2E_U8) out_shell2
+) {
+    return scar_core_conway_sloane_encode_vec8_ms_fast_f32_ex(x_raw, 0, out_shell2);
 }
 
 /* Single-source post-butterfly bscale split & Block-64 quantizer scale/tournament helpers (C99/CUDA/MSL) */

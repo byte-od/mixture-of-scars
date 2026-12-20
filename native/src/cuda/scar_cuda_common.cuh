@@ -152,10 +152,17 @@ static inline cudaError_t scar_cuda_free_async(void* ptr, cudaStream_t stream) {
 #define SCAR_DEKKER_ANCHOR_ZERO_LO          (-4)                /* Snap anchor to 0 for normal exponents in [-4, +2] */
 #define SCAR_DEKKER_ANCHOR_ZERO_HI          2                   /* Upper bound of zero-snap exponent band (avoids rescaling ~1.0) */
 #define SCAR_DEKKER_MAX_REANCHORS           3u                  /* Max CTA-uniform upward re-anchors per GEMM K-loop */
-#define SCAR_UVV_EXT_TILE_ROWS_MAX          1024u               /* Max wide-arena UVV tile rows (32 NS tiles <= 56 frob slots) */
-#define SCAR_UVV_EXT_WIDE_I_THRESH          6144u               /* Max plastic_I using full 1024-row UVV arena (covers Giant I=4608!) */
-#define SCAR_UVV_EXT_TILE_ROWS_WIDE_I       512u                /* Fallback UVV tile rows when max_plastic_I > SCAR_UVV_EXT_WIDE_I_THRESH */
+#define SCAR_UVV_EXT_TILE_ROWS_MAX          4096u               /* Wave 7A-4: Max wide-arena UVV tile rows (128 NS tiles) */
+#define SCAR_UVV_EXT_WIDE_I_THRESH          2048u               /* Max plastic_I using full 4096-row UVV arena (covers Titan-1024-MH4 I<=2048!) */
+#define SCAR_UVV_EXT_MID_I_THRESH           6144u               /* Max plastic_I using 2048-row mid UVV arena (covers Giant I=4608!) */
+#define SCAR_UVV_EXT_TILE_ROWS_MID_I        2048u               /* Mid-tier UVV tile rows when 2048 < max_plastic_I <= 6144 */
+#define SCAR_UVV_EXT_TILE_ROWS_WIDE_I       512u                /* Fallback UVV tile rows when max_plastic_I > SCAR_UVV_EXT_MID_I_THRESH */
+#define SCAR_UVV_SCALARS_COUNT              (8u + (SCAR_UVV_EXT_TILE_ROWS_MAX >> 5)) /* 136 floats: [0..7] grads + [8..135] NS frob slots */
 #define SCAR_DEKKER_K32_SMEM_LDM            40                  /* 16B-aligned padded SMEM row stride for K=32 FP16 Dekker tiles */
+static_assert(SCAR_UVV_SCALARS_COUNT >= 8u + ((SCAR_UVV_EXT_TILE_ROWS_MAX + 31u) / 32u),
+              "SCAR_UVV_SCALARS_COUNT must fit all NS tile frob slots");
+static_assert((SCAR_DEKKER_K32_SMEM_LDM & 1) == 0,
+              "SCAR_DEKKER_K32_SMEM_LDM must be even for 4B-aligned paired STS.32");
 #define SCAR_DEKKER_TILE_64                 64u                 /* 256-thread Dekker-WMMA 64x64 tile width (E8 fwd/bwd & UVV grad) */
 #define SCAR_L2_SWIZZLE_GROUP_E8_FWD        8u                  /* L2 CTA swizzle X-group for e8_fwd (512 rows ~6.4 MiB << 40 MiB L2) */
 #define SCAR_L2_SWIZZLE_GROUP_E8_BWD        4u                  /* L2 CTA swizzle X-group for e8_bwd_dxrot (256 rows ~25 MiB < 40 MiB L2) */
@@ -336,6 +343,8 @@ struct ScarUvvPrepackLayout {
     size_t x_ext_off;
     size_t dy_ext_off;
     size_t any_ext_off;
+    size_t col_amax_off;    /* Wave 7A-4: uint32_t[max(max_I, tile_rows)] for 2-stage Split-N prepack */
+    size_t col_inv_min_off; /* Wave 7A-4: uint32_t[max(max_I, tile_rows)] inverted float bits for atomicMax min_nz */
     size_t total_floats;
 };
 
@@ -350,7 +359,8 @@ static inline bool scar_uvv_compute_prepack_layout(
         out->dy_hi_off = 0u; out->dy_lo_off = 0u;
         out->x_exp_off = 0u; out->dy_exp_off = 0u;
         out->x_ext_off = 0u; out->dy_ext_off = 0u;
-        out->any_ext_off = 0u; out->total_floats = 0u;
+        out->any_ext_off = 0u; out->col_amax_off = 0u; out->col_inv_min_off = 0u;
+        out->total_floats = 0u;
     }
     if (N == 0u || max_I == 0u || tile_rows == 0u) return false;
     size_t n_pad32 = 0u;
@@ -371,18 +381,21 @@ static inline bool scar_uvv_compute_prepack_layout(
     size_t dy_exp_fl  = (tile_rows + 1u) >> 1;            /* int16_t[tile_rows] in float units */
     size_t x_ext_fl   = (max_I + (size_t)(SCAR_DEKKER_TILE_64 - 1u)) / (size_t)SCAR_DEKKER_TILE_64;
     size_t dy_ext_fl  = (tile_rows + (size_t)(SCAR_DEKKER_TILE_64 - 1u)) / (size_t)SCAR_DEKKER_TILE_64;
+    size_t stats_fl   = (max_I > tile_rows) ? max_I : tile_rows;
     size_t cur = 0u;
     ScarUvvPrepackLayout lay;
     lay.n_pad32 = n_pad32;
-    if (!push_fl(cur, x_half_fl,  &lay.x_hi_off))    return false;
-    if (!push_fl(cur, x_half_fl,  &lay.x_lo_off))    return false;
-    if (!push_fl(cur, dy_half_fl, &lay.dy_hi_off))   return false;
-    if (!push_fl(cur, dy_half_fl, &lay.dy_lo_off))   return false;
-    if (!push_fl(cur, x_exp_fl,   &lay.x_exp_off))   return false;
-    if (!push_fl(cur, dy_exp_fl,  &lay.dy_exp_off))  return false;
-    if (!push_fl(cur, x_ext_fl,   &lay.x_ext_off))   return false;
-    if (!push_fl(cur, dy_ext_fl,  &lay.dy_ext_off))  return false;
-    if (!push_fl(cur, 16u,        &lay.any_ext_off)) return false;
+    if (!push_fl(cur, x_half_fl,  &lay.x_hi_off))        return false;
+    if (!push_fl(cur, x_half_fl,  &lay.x_lo_off))        return false;
+    if (!push_fl(cur, dy_half_fl, &lay.dy_hi_off))       return false;
+    if (!push_fl(cur, dy_half_fl, &lay.dy_lo_off))       return false;
+    if (!push_fl(cur, x_exp_fl,   &lay.x_exp_off))       return false;
+    if (!push_fl(cur, dy_exp_fl,  &lay.dy_exp_off))      return false;
+    if (!push_fl(cur, x_ext_fl,   &lay.x_ext_off))       return false;
+    if (!push_fl(cur, dy_ext_fl,  &lay.dy_ext_off))      return false;
+    if (!push_fl(cur, 16u,        &lay.any_ext_off))     return false;
+    if (!push_fl(cur, stats_fl,   &lay.col_amax_off))    return false;
+    if (!push_fl(cur, stats_fl,   &lay.col_inv_min_off)) return false;
     lay.total_floats = cur;
     if (out) *out = lay;
     return true;
@@ -450,6 +463,46 @@ SCAR_DEV void scar_dev_warp32_fwht64_norm_f32(float& v0, float& v1, int lane) {
     }
     v0 = scar_dev_sanitize(v0 * SCAR_FWHT64_NORM_SCALE);
     v1 = scar_dev_sanitize(v1 * SCAR_FWHT64_NORM_SCALE);
+}
+
+/* Wave 7A-4: Zero-SMEM warp-32 prescale-safe FWHT-64 with Rademacher sign (fwd or inv).
+ * Lane i in 0..31 owns elements (2*i, 2*i + 1). Matches scar_dev_fwht64_2stage_smem bit-for-bit!
+ * When prescaled by 2^-6, scar_dev_warp32_fwht64_norm_f32 applies 2^-3, so 2x *8.0f restores exact 2^-3! */
+SCAR_DEV void scar_dev_warp32_fwht64_signed_prescaled_f32(
+    float& v0,
+    float& v1,
+    float sgn0,
+    float sgn1,
+    int lane,
+    int inverse
+) {
+    v0 = scar_dev_sanitize(v0);
+    v1 = scar_dev_sanitize(v1);
+    float s0 = scar_dev_sanitize(sgn0);
+    float s1 = scar_dev_sanitize(sgn1);
+    if (!inverse) {
+        v0 = scar_dev_sanitize(v0 * s0);
+        v1 = scar_dev_sanitize(v1 * s1);
+    }
+    unsigned hi_mask = __ballot_sync(
+        SCAR_FULL_WARP_MASK,
+        (fabsf(v0) > SCAR_FWHT64_PRESCALE_THRESH_F32 || fabsf(v1) > SCAR_FWHT64_PRESCALE_THRESH_F32) ? 1 : 0
+    );
+    if (hi_mask != 0u) {
+        v0 *= SCAR_FWHT64_PRESCALE_DOWN;
+        v1 *= SCAR_FWHT64_PRESCALE_DOWN;
+        scar_dev_warp32_fwht64_norm_f32(v0, v1, lane);
+        v0 = fminf(fmaxf(v0, -SCAR_FWHT64_CLAMP_PRE8_F32), SCAR_FWHT64_CLAMP_PRE8_F32) * SCAR_FWHT64_PRESCALE_UP;
+        v1 = fminf(fmaxf(v1, -SCAR_FWHT64_CLAMP_PRE8_F32), SCAR_FWHT64_CLAMP_PRE8_F32) * SCAR_FWHT64_PRESCALE_UP;
+        v0 = fminf(fmaxf(v0, -SCAR_FWHT64_CLAMP_PRE8_F32), SCAR_FWHT64_CLAMP_PRE8_F32) * SCAR_FWHT64_PRESCALE_UP;
+        v1 = fminf(fmaxf(v1, -SCAR_FWHT64_CLAMP_PRE8_F32), SCAR_FWHT64_CLAMP_PRE8_F32) * SCAR_FWHT64_PRESCALE_UP;
+    } else {
+        scar_dev_warp32_fwht64_norm_f32(v0, v1, lane);
+    }
+    if (inverse) {
+        v0 = scar_dev_sanitize(v0 * s0);
+        v1 = scar_dev_sanitize(v1 * s1);
+    }
 }
 
 SCAR_DEV void scar_dev_warp32_fwht64_norm_f64(double& v0, double& v1, int lane) {
@@ -846,8 +899,160 @@ SCAR_DEV float scar_dev_e8_ms_shell_mul(
     return scar_core_e8_ms_shell_mul_f32(sh2);
 }
 
-/* Single-source joint 4-bit E8-MultiShell + Vernier Min-MSE search (FP32 fast path + FP64 extreme fallback,
- * 0-ULP (cur_code, cur_sh) hysteresis, canonical code <= 240u & code==0 -> sh==0, #pragma unroll 1 for sm_120). */
+/* Wave 7A-4: Exact O(32) separable algebraic decomposition of joint 4-bit E8-MultiShell + Vernier Min-MSE!
+ * Explores ALL 961 candidates (vacuum + 112 D8 x 4 + 128 even-parity spinors x 4) EXACTLY in 8 ops/shell
+ * using cancellation-free factored deltas + direct 8-term non-negative re-sum, preserving exact (cur_code, cur_sh)
+ * 0-ULP hysteresis and identical O(32) FP64 precision above amax > 64.0f (100x+ speedup over 240x4 brute force!). */
+template <typename Real>
+SCAR_DEV uint8_t scar_dev_uvv_joint_e8_ms_vernier4_min_mse_impl(
+    const float w_f[8],
+    uint8_t best_code,
+    uint8_t best_sh,
+    const float lut_e8_256x8[256][8],
+    Real eps_hyst,
+    uint8_t* out_sh
+) {
+    const Real d4     = (Real)SCAR_VORONOI_DELTA_4BIT;
+    const Real inv_d4 = (Real)1.0 / d4;
+    auto eval_coord = [d4, inv_d4](Real w_k, Real u_k, int* out_q, Real* out_err) -> Real {
+        Real rem = w_k - u_k;
+        float r_f = (sizeof(Real) == sizeof(float)) ? (float)rem : scar_dev_clamp_f64_to_f32((double)(rem * inv_d4));
+        int qk = scar_dev_quant_clamped_rn(
+            (sizeof(Real) == sizeof(float)) ? ((float)rem * (float)inv_d4) : r_f,
+            SCAR_UVV_Q4_LO, SCAR_UVV_Q4_HI
+        );
+        Real err = rem - (Real)qk * d4;
+        *out_q = qk;
+        *out_err = err;
+        return err * err;
+    };
+
+    Real cur_mu = (best_code != 0u) ? (Real)scar_core_e8_ms_shell_mul_f32((uint32_t)best_sh) : (Real)0.0;
+    Real best_d2 = (Real)0.0;
+    #pragma unroll
+    for (int k = 0; k < 8; ++k) {
+        int qk = 0;
+        Real ek = (Real)0.0;
+        best_d2 += eval_coord((Real)w_f[k], cur_mu * (Real)lut_e8_256x8[best_code][k], &qk, &ek);
+    }
+    if (best_d2 > eps_hyst) {
+        /* Precompute vacuum 0x00 exact per-coordinate errors once */
+        int  q0[8];
+        Real err0[8];
+        Real e0_sq[8];
+        Real d2_vac = (Real)0.0;
+        #pragma unroll
+        for (int k = 0; k < 8; ++k) {
+            e0_sq[k] = eval_coord((Real)w_f[k], (Real)0.0, &q0[k], &err0[k]);
+            d2_vac += e0_sq[k];
+        }
+        if (d2_vac + eps_hyst < best_d2) {
+            best_d2 = d2_vac;
+            best_code = 0u;
+            best_sh = 0u;
+        }
+
+        /* Exact global minimum over all 112 D8 + 128 Even-Parity Spinors for each of the 4 shells */
+        #pragma unroll 1
+        for (uint32_t sh = 0u; sh < SCAR_E8_MS_NUM_SHELLS; ++sh) {
+            const Real mu  = (Real)scar_core_e8_ms_shell_mul_f32(sh);
+            const Real mu2 = (Real)2.0 * mu;
+
+            /* A. Exact D8 optimum (1..112): top-2 coordinates with largest cancellation-free gain */
+            int  d8_neg[8];
+            Real d8_sq[8];
+            int  i1 = 0, i2 = 1;
+            Real g1 = (Real)-1.0e30, g2 = (Real)-1.0e30;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                Real wk = (Real)w_f[k];
+                int qp = 0, qm = 0;
+                Real ep = (Real)0.0, em = (Real)0.0;
+                Real sqp = eval_coord(wk,  mu2, &qp, &ep);
+                Real sqm = eval_coord(wk, -mu2, &qm, &em);
+                int is_neg = (sqm < sqp) ? 1 : 0;
+                int qb     = is_neg ? qm : qp;
+                Real eb    = is_neg ? em : ep;
+                Real ub    = is_neg ? -mu2 : mu2;
+                d8_neg[k]  = is_neg;
+                d8_sq[k]   = is_neg ? sqm : sqp;
+                /* Cancellation-free gain: e0^2 - eb^2 = (u + (qb - q0)*d4) * (err0 + eb) */
+                Real gk = (ub + (Real)(qb - q0[k]) * d4) * (err0[k] + eb);
+                if (k == 0) {
+                    i1 = 0; g1 = gk;
+                } else if (k == 1) {
+                    if (gk > g1) { i2 = i1; g2 = g1; i1 = 1; g1 = gk; }
+                    else         { i2 = 1;  g2 = gk; }
+                } else if (gk > g1) {
+                    i2 = i1; g2 = g1; i1 = k; g1 = gk;
+                } else if (gk > g2) {
+                    i2 = k; g2 = gk;
+                }
+            }
+            int ia = (i1 < i2) ? i1 : i2;
+            int ib = (i1 < i2) ? i2 : i1;
+            Real d2_d8 = (Real)0.0;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                d2_d8 += (k == ia || k == ib) ? d8_sq[k] : e0_sq[k];
+            }
+            if (d2_d8 + eps_hyst < best_d2) {
+                int pair_idx = (ia * (15 - ia)) / 2 + (ib - ia - 1);
+                int s_bits = (d8_neg[ia] ? 2 : 0) | (d8_neg[ib] ? 1 : 0);
+                best_d2   = d2_d8;
+                best_code = (uint8_t)(1 + 4 * pair_idx + s_bits);
+                best_sh   = (uint8_t)sh;
+            }
+
+            /* B. Exact Even-Parity Spinor optimum (113..240): separable sign pick + min-cost parity flip */
+            int  mask = 0, pop = 0, flip_idx = 0;
+            Real min_flip = (Real)0.0;
+            Real sp_best[8], sp_alt[8];
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                Real wk = (Real)w_f[k];
+                int qp = 0, qm = 0;
+                Real ep = (Real)0.0, em = (Real)0.0;
+                Real sqp = eval_coord(wk,  mu, &qp, &ep);
+                Real sqm = eval_coord(wk, -mu, &qm, &em);
+                int is_neg = (sqm < sqp) ? 1 : 0;
+                if (is_neg) {
+                    mask |= (1 << k);
+                    pop ^= 1;
+                    sp_best[k] = sqm;
+                    sp_alt[k]  = sqp;
+                } else {
+                    sp_best[k] = sqp;
+                    sp_alt[k]  = sqm;
+                }
+                /* Cancellation-free |ep^2 - em^2| = |(-2*mu + (qm - qp)*d4) * (ep + em)| */
+                Real diff = (-mu2 + (Real)(qm - qp) * d4) * (ep + em);
+                Real cost = (diff < (Real)0.0) ? -diff : diff;
+                if (k == 0 || cost < min_flip) {
+                    min_flip = cost;
+                    flip_idx = k;
+                }
+            }
+            if (pop) {
+                mask ^= (1 << flip_idx);
+                sp_best[flip_idx] = sp_alt[flip_idx];
+            }
+            Real d2_sp = (Real)0.0;
+            #pragma unroll
+            for (int k = 0; k < 8; ++k) d2_sp += sp_best[k];
+            if (d2_sp + eps_hyst < best_d2) {
+                best_d2   = d2_sp;
+                best_code = (uint8_t)(113 + (mask >> 1));
+                best_sh   = (uint8_t)sh;
+            }
+        }
+    }
+    if (out_sh != nullptr) *out_sh = (best_code != 0u) ? best_sh : 0u;
+    return best_code;
+}
+
+/* Single-source joint 4-bit E8-MultiShell + Vernier Min-MSE search (exact O(32) FP32 fast path amax<=64 +
+ * exact O(32) FP64 extreme fallback, 0-ULP (cur_code, cur_sh) hysteresis, canonical code<=240u & code==0->sh==0). */
 SCAR_DEV uint8_t scar_dev_uvv_joint_e8_ms_vernier4_min_mse(
     const float w8[8],
     uint8_t cur_code,
@@ -855,8 +1060,6 @@ SCAR_DEV uint8_t scar_dev_uvv_joint_e8_ms_vernier4_min_mse(
     const float lut_e8_256x8[256][8],
     uint8_t* out_sh
 ) {
-    const float inv_d4_f = 1.0f / SCAR_VORONOI_DELTA_4BIT;
-    const double inv_d4_d = 1.0 / (double)SCAR_VORONOI_DELTA_4BIT;
     uint8_t best_code = (cur_code <= 240u) ? cur_code : 0u;
     uint8_t best_sh   = (best_code != 0u) ? (uint8_t)(cur_sh & 3u) : 0u;
     float w_f[8];
@@ -868,89 +1071,10 @@ SCAR_DEV uint8_t scar_dev_uvv_joint_e8_ms_vernier4_min_mse(
         float aw = fabsf(wf);
         if (aw > amax) amax = aw;
     }
-
-    if (amax <= SCAR_CS_PRESCALE_AMAX_F32) {
-        float cur_mu = (best_code != 0u) ? scar_core_e8_ms_shell_mul_f32((uint32_t)best_sh) : 0.0f;
-        float best_d2 = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            float rem_k = w_f[k] - cur_mu * lut_e8_256x8[best_code][k];
-            int qk = scar_dev_quant_clamped_rn(rem_k * inv_d4_f, SCAR_UVV_Q4_LO, SCAR_UVV_Q4_HI);
-            float err_k = rem_k - (float)qk * SCAR_VORONOI_DELTA_4BIT;
-            best_d2 += err_k * err_k;
-        }
-        if (best_d2 > 1e-10f) {
-            /* Test vacuum 0x00 first */
-            float d2_vac = 0.0f;
-            #pragma unroll
-            for (int k = 0; k < 8; ++k) {
-                int qk = scar_dev_quant_clamped_rn(w_f[k] * inv_d4_f, SCAR_UVV_Q4_LO, SCAR_UVV_Q4_HI);
-                float err_k = w_f[k] - (float)qk * SCAR_VORONOI_DELTA_4BIT;
-                d2_vac += err_k * err_k;
-            }
-            if (d2_vac + 1e-10f < best_d2) {
-                best_d2 = d2_vac;
-                best_code = 0u;
-                best_sh = 0u;
-            }
-            /* Exact MultiShell search across all 240 canonical roots x 4 dyadic shells in fast FP32 */
-            #pragma unroll 1
-            for (int cand = 1; cand <= 240; ++cand) {
-                #pragma unroll 1
-                for (uint32_t sh = 0u; sh < SCAR_E8_MS_NUM_SHELLS; ++sh) {
-                    float mu = scar_core_e8_ms_shell_mul_f32(sh);
-                    float d2 = 0.0f;
-                    #pragma unroll
-                    for (int k = 0; k < 8; ++k) {
-                        float rem_k = w_f[k] - mu * lut_e8_256x8[cand][k];
-                        int qk = scar_dev_quant_clamped_rn(rem_k * inv_d4_f, SCAR_UVV_Q4_LO, SCAR_UVV_Q4_HI);
-                        float err_k = rem_k - (float)qk * SCAR_VORONOI_DELTA_4BIT;
-                        d2 += err_k * err_k;
-                    }
-                    if (d2 + 1e-10f < best_d2) {
-                        best_d2 = d2;
-                        best_code = (uint8_t)cand;
-                        best_sh = (uint8_t)sh;
-                    }
-                }
-            }
-        }
-    } else {
-        double cur_mu = (best_code != 0u) ? (double)scar_core_e8_ms_shell_mul_f32((uint32_t)best_sh) : 0.0;
-        double best_d2 = 0.0;
-        #pragma unroll
-        for (int k = 0; k < 8; ++k) {
-            double rem_k = (double)w_f[k] - cur_mu * (double)lut_e8_256x8[best_code][k];
-            int qk = scar_dev_quant_clamped_rn(scar_dev_clamp_f64_to_f32(rem_k * inv_d4_d), SCAR_UVV_Q4_LO, SCAR_UVV_Q4_HI);
-            double err_k = rem_k - (double)qk * (double)SCAR_VORONOI_DELTA_4BIT;
-            best_d2 += err_k * err_k;
-        }
-        if (best_d2 > 1e-12) {
-            #pragma unroll 1
-            for (int cand = 0; cand <= 240; ++cand) {
-                uint32_t n_sh = (cand == 0) ? 1u : SCAR_E8_MS_NUM_SHELLS;
-                #pragma unroll 1
-                for (uint32_t sh = 0u; sh < n_sh; ++sh) {
-                    double mu = (cand != 0) ? (double)scar_core_e8_ms_shell_mul_f32(sh) : 0.0;
-                    double d2 = 0.0;
-                    #pragma unroll
-                    for (int k = 0; k < 8; ++k) {
-                        double rem_k = (double)w_f[k] - mu * (double)lut_e8_256x8[cand][k];
-                        int qk = scar_dev_quant_clamped_rn(scar_dev_clamp_f64_to_f32(rem_k * inv_d4_d), SCAR_UVV_Q4_LO, SCAR_UVV_Q4_HI);
-                        double err_k = rem_k - (double)qk * (double)SCAR_VORONOI_DELTA_4BIT;
-                        d2 += err_k * err_k;
-                    }
-                    if (d2 + 1e-12 < best_d2) {
-                        best_d2 = d2;
-                        best_code = (uint8_t)cand;
-                        best_sh = (cand != 0) ? (uint8_t)sh : 0u;
-                    }
-                }
-            }
-        }
+    if (amax <= 64.0f) {
+        return scar_dev_uvv_joint_e8_ms_vernier4_min_mse_impl<float>(w_f, best_code, best_sh, lut_e8_256x8, 1e-10f, out_sh);
     }
-    if (out_sh != nullptr) *out_sh = (best_code != 0u) ? best_sh : 0u;
-    return best_code;
+    return scar_dev_uvv_joint_e8_ms_vernier4_min_mse_impl<double>(w_f, best_code, best_sh, lut_e8_256x8, 1e-12, out_sh);
 }
 
 /* Single-source joint 4-bit E8 + Vernier Min-MSE search (legacy single-shell wrapper for unit tests) */
@@ -3214,9 +3338,16 @@ SCAR_DEV bool scar_dev_e8_tile64_has_ext(
 struct alignas(16) ScarDekkerWmmaSmem64x64K32Fast {
     union {
         ScarDekkerStage64x64E8 st[2];                 /* 30,720 B (2 stages -> 1-barrier double buffering!) */
-        float c_acc[64][64];                          /* 16,384 B (epilogue single-shot flush <= 30,720 B!) */
+        struct {
+            float    c_acc[64][64];                   /* 16,384 B (epilogue single-shot flush) */
+            float    xa_ep[64][33];                   /*  8,448 B (r_tot <= 32 SMEM staging!) */
+            uint8_t  b_u8[64][8];                     /*    512 B (r_s   <= 32 2-bit staging!) */
+            uint16_t bp_h[64][16];                    /*  2,048 B (r_fast <= 16 FP16 staging!) */
+        } epi;                                        /* 27,392 B <= 30,720 B (+0 B SMEM!) */
     } u;
 };
+static_assert(sizeof(ScarDekkerWmmaSmem64x64K32Fast) == 2u * sizeof(ScarDekkerStage64x64E8),
+              "Wave 7A-4 epi overlay must add +0 B SMEM");
 
 struct ScarDekkerWmmaAcc64x64Fast {
 #if defined(__CUDA_ARCH__) && (__CUDA_ARCH__ >= 700)
@@ -3283,13 +3414,13 @@ SCAR_DEV void scar_dev_dekker_wmma_64x64_fast_finalize(
     #pragma unroll
     for (int ni = 0; ni < 2; ++ni) {
         scar_dev_dekker_wmma_fold_hl_frag(acc.c_hh[ni], acc.c_lh[ni]);
-        wmma::store_matrix_sync(&sm.u.c_acc[wm_base][wn_base + ni * 16], acc.c_hh[ni], 64, wmma::mem_row_major);
+        wmma::store_matrix_sync(&sm.u.epi.c_acc[wm_base][wn_base + ni * 16], acc.c_hh[ni], 64, wmma::mem_row_major);
     }
 #else
     #pragma unroll
     for (int u = 0; u < 16; ++u) {
         int idx = tid + u * 256;
-        sm.u.c_acc[idx >> 6][idx & 63] = scar_dev_clamp_f64_to_f32(acc.c_f64[u]);
+        sm.u.epi.c_acc[idx >> 6][idx & 63] = scar_dev_clamp_f64_to_f32(acc.c_f64[u]);
     }
 #endif
     __syncthreads();
@@ -4688,7 +4819,7 @@ struct ScarStreamingE8Accum {
     float*    d_prec_mats;      /* [max_n_blk, 64, 64] */
     float*    d_null_mats;      /* [max_n_blk, 64, 64] */
     float*    d_ns_bmat;        /* [2 * 1024] Newton-Schulz 32x32 Gram scratch */
-    float*    d_scalars;        /* [64] device scratch scalars (amax_x, amax_dy, g_tau, g_gam, ...) */
+    float*    d_scalars;        /* [SCAR_UVV_SCALARS_COUNT] (136) device scratch scalars (g_tau, g_gam, [8..135] NS frob) */
     float*    d_row_scales;     /* [SCAR_UVV_EXT_TILE_ROWS_MAX] per-row radial scale [0.5, 1.80] for MultiShell UVV equivariance */
     uint32_t  tile_rows;
     uint32_t  max_in_features;

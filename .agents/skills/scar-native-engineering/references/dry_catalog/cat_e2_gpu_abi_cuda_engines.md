@@ -1,6 +1,6 @@
 # Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`36` Estado 1 + `105` Estado 2 = `141` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`36` Estado 1 + `106` Estado 2 = `142` símbolos (`0` Estado 3)**
 
 ## Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
@@ -34,7 +34,6 @@
 | `ScarZarrPatchEntryU64` | `native/include/scar_scientific_codec.h` | C11 / C++20 / CUDA | Typedef canônico para `ScarGpuZarrPatchEntryU64` (`16B`, zero struct privada em C99) |
 | `ScarGpuSzr6UnpackParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | ABI unpack 14-dtype & patches `SZR6 v2` (`32B`) |
 | `ScarGpuObliqueProjParams` | `native/include/scar_gpu_abi_structs.inc` | ObjC++ / MSL | ABI projetor oblíquo `Behrens–Scharf` em GPU (`16B`) |
-
 | `ScarGpuBlockGemvParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `64B` Block-GEMV estendido `SC2DSCAR v2` (`scar_scientific_codec.h` + `scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
 | `ScarGpuMoeRouteParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `32B` roteamento MoE Top-K `<= 8` `Tsallis-1.5` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
 | `ScarGpuDeltaNetStepParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `48B` passo recorrente `Gated DeltaNet` $\mathcal{O}(1)$ zero-`eps` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
@@ -140,13 +139,14 @@
 | `scar_sinkhorn_rebasin_family` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/cayley_mos_grouped.cu` (orquestrador `Sinkhorn-Perm` por banco `form`/`world`, `2×` local) |
 | `scar_atls_compute_ws_layout` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (se outro `.cu` compartilhar workspace `ATLS`) |
 | `scar_dev_e8_lut_score_f64` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (escore Voronoi 8D `dot - 0.5*n2` sobre `c_lut_e8`, `2×` local em `e8_substrate.cu`) |
-| `scar_dev_warp0_accum_flips` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (redução warp-0 e commit atômico de `flips` `E8`, `4×` local em `e8_substrate.cu`) |
+| `scar_dev_warp0_accum_flips` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (redução warp-0 e commit atômico de `flips` `E8`, `3×` local em `e8_substrate.cu`) |
 | `scar_dev_unpack_mom_elem` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (desempacotador unificado INT4/INT8 de momento `UVV`, `7×` local em `e8_substrate.cu`) |
 | `scar_dev_encode_e8_smem_octad` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (wrapper Law-6 `.shared`-puro `s_wrot[64]` -> `scar_core_conway_sloane_encode_vec8`, fallback `1×` dentro de `scar_dev_encode_e8_ms_smem_octad`) |
-| `scar_dev_encode_e8_ms_smem_octad` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (wrapper Law-6 `.shared`-puro `s_wrot[64]` -> `scar_core_conway_sloane_encode_vec8_ms`, `5×` local em `e8_substrate.cu`) |
+| `scar_dev_encode_e8_ms_smem_octad` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (wrapper Law-6 `.shared`-puro `s_wrot[64]` -> `scar_core_conway_sloane_encode_vec8_ms_fast_f32`, `5×` local em `e8_substrate.cu`) |
 | `scar_dev_is_exact_legacy_h8_241` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (guarda única de preservação zero-resíduo do código legado `241` em `sym_h8=1`, `2×` local em `e8_substrate.cu`) |
-| `scar_dev_project_bp_delta_tile64` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (projeção fast-scar `bp_delta` 64T com redução única pós-loop, `2×` local em `e8_substrate.cu`) |
-| `scar_dev_project_and_consolidate_bp_tile64` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (projeção fast-scar `ap_f16` via `FWHT-64` + consolidação `65%` de `bp_delta`, `2×` local em `e8_substrate.cu`) |
+| `scar_dev_e8_bwd_fused_fwht_row_warp32` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (epílogo warp-32 `FWHT-64` inversa + sinais Rademacher fundido no `bwd_dxrot` fast e ext, `2×` local em `e8_substrate.cu`) |
+| `scar_dev_project_bp_delta_tile256` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (projeção fast-scar `bp_delta` 256T 8-warps com redução cooperativa pós-loop, `2×` local em `e8_substrate.cu`) |
+| `scar_dev_project_and_consolidate_bp_tile256` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (projeção fast-scar `ap_f16` via `FWHT-64` warp-32 + consolidação `65%` de `bp_delta` 256T, `2×` local em `e8_substrate.cu`) |
 | `scar_mh_head_unit_norm_qk_kernel` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (normalização `unit_2e` 1-warp/cabeça Stage-0 MH, `1×` local em `scache_uscar_rrr.cu`) |
 | `scar_mh_head_unit_norm_qk_bwd_inplace_kernel` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (pullback in-place `unit_2e` por cabeça entre `cuda_wy_bwd_scan` e Ring/Biorth, `1×` local em `scache_uscar_rrr.cu`) |
 | `scar_cuda_run_inner_mem_stage_fwd` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (estágio interno `Pure-MH-WY` forward compartilhado por `forward_chunk` e `train_step_no_grad`, `2×` local em `uvv_titan_engine.cu`) |

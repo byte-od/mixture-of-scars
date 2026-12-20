@@ -6416,7 +6416,26 @@ static int scar_cuda_compute_train_arena_layout(
 
     uint32_t max_in_src = (eng->e8_accum.max_in_features >= 64u) ? eng->e8_accum.max_in_features : eng->max_in_dim;
     uint32_t max_plastic_I = (max_in_src >= 64u) ? (uint32_t)SCAR_ALIGN64((size_t)max_in_src) : 64u;
-    uint32_t uvv_tile_r = (max_plastic_I <= SCAR_UVV_EXT_WIDE_I_THRESH) ? SCAR_UVV_EXT_TILE_ROWS_MAX : SCAR_UVV_EXT_TILE_ROWS_WIDE_I;
+    uint32_t max_plastic_O = 64u;
+    auto acc_plastic_o = [&](uint32_t r) { if (r > max_plastic_O) max_plastic_O = r; };
+    acc_plastic_o(eng->bus_qkv.rows);
+    acc_plastic_o(eng->tri_compass.rows);
+    acc_plastic_o(eng->point3d_vel.rows);
+    if (eng->cycles != nullptr) {
+        for (uint32_t m = 0u; m < eng->cfg.num_cycles; ++m) {
+            acc_plastic_o(eng->cycles[m].flow_f.rows);
+            acc_plastic_o(eng->cycles[m].flow_w.rows);
+            acc_plastic_o(eng->cycles[m].mix_f.rows);
+            acc_plastic_o(eng->cycles[m].mix_w.rows);
+            if (eng->cycles[m].has_mem_qkv) acc_plastic_o(eng->cycles[m].mem_qkv.rows);
+        }
+    }
+    uint32_t uvv_tile_r = (max_plastic_I <= SCAR_UVV_EXT_WIDE_I_THRESH)
+        ? ((d.max_P >= 65536u) ? SCAR_UVV_EXT_TILE_ROWS_MID_I : SCAR_UVV_EXT_TILE_ROWS_MAX)
+        : ((max_plastic_I <= SCAR_UVV_EXT_MID_I_THRESH) ? SCAR_UVV_EXT_TILE_ROWS_MID_I : SCAR_UVV_EXT_TILE_ROWS_WIDE_I);
+    uint32_t max_o_al64 = (uint32_t)SCAR_ALIGN64((size_t)max_plastic_O);
+    if (uvv_tile_r > max_o_al64) uvv_tile_r = max_o_al64;
+    if (uvv_tile_r < 64u) uvv_tile_r = 64u;
     size_t uvv_prepack_fl = scar_uvv_prepack_workspace_floats((size_t)d.max_P, (size_t)max_plastic_I, (size_t)uvv_tile_r);
     if (uvv_prepack_fl == SIZE_MAX) return -1;
 
