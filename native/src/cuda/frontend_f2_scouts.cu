@@ -1819,8 +1819,11 @@ __global__ void scar_s1_g0_partition_3way_kernel(
     float s2_surprise_theta,
     int32_t* __restrict__ d_idx_s2_out,
     int32_t* __restrict__ d_idx_s12_out,
-    uint32_t* __restrict__ d_counts_out /* [4]: {n_s2, n_s12, n_g0, total_pulses} */
+    uint32_t* __restrict__ d_counts_out, /* [4]: {n_s2, n_s12, n_g0, total_pulses} */
+    const ScarStepControlBlock* __restrict__ d_step_ctrl
 ) {
+    const float eff_s1_theta = scar_dev_ctrl_s1_theta(d_step_ctrl, s1_g0_theta);
+    const float eff_s2_theta = scar_dev_ctrl_s2_theta(d_step_ctrl, s2_surprise_theta);
     /* Single-block warp-ballot order-preserving stream compaction across arbitrary T_pulsos! */
     int tid = (int)threadIdx.x; /* 256 threads = 8 warps */
     int warp = tid >> 5;
@@ -1849,9 +1852,9 @@ __global__ void scar_s1_g0_partition_3way_kernel(
         bool valid = (p < total_p);
         float s = valid ? scar_dev_sanitize(d_pulse_surprise[p]) : 0.0f;
 
-        bool is_g0  = valid && (s < s1_g0_theta);
+        bool is_g0  = valid && (s < eff_s1_theta);
         bool is_s12 = valid && (!is_g0);
-        bool is_s2  = valid && (s >= s2_surprise_theta);
+        bool is_s2  = valid && (s >= eff_s2_theta);
 
         uint32_t m_s2  = __ballot_sync(SCAR_FULL_WARP_MASK, is_s2);
         uint32_t m_s12 = __ballot_sync(SCAR_FULL_WARP_MASK, is_s12);
@@ -1909,12 +1912,13 @@ int cuda_s1_g0_partition_3way(
     int32_t* d_idx_s12_out,
     uint32_t* d_counts_out,
     uint32_t max_P,
-    cudaStream_t stream
+    cudaStream_t stream,
+    const ScarStepControlBlock* d_step_ctrl
 ) {
     (void)max_P;
     scar_s1_g0_partition_3way_kernel<<<1, 256, 0, stream>>>(
         d_pulse_surprise, d_T_pulsos, s1_g0_theta, s2_surprise_theta,
-        d_idx_s2_out, d_idx_s12_out, d_counts_out
+        d_idx_s2_out, d_idx_s12_out, d_counts_out, d_step_ctrl
     );
     SCAR_CUDA_CHECK(cudaGetLastError());
     return 0;

@@ -2943,8 +2943,13 @@ __global__ void scar_mos_grouped_2bit_c1_update_kernel(
     int d_target,
     int E,
     int r_m,
-    uint64_t step_seed
+    uint64_t step_seed,
+    const ScarStepControlBlock* __restrict__ d_step_ctrl = nullptr,
+    float ctrl_lr_scale = 0.25f,
+    uint64_t ctrl_step_xor_tag = 0ULL
 ) {
+    const float eff_lr_mos = scar_dev_ctrl_lr_e8(d_step_ctrl, lr_mos, ctrl_lr_scale);
+    const uint64_t eff_step_seed = scar_dev_ctrl_step_xor(d_step_ctrl, step_seed, ctrl_step_xor_tag);
     int e = (int)blockIdx.x;
     if (e >= E || d_cond <= 0 || d_bus <= 0 || d_target <= 0 || d_target > INT32_MAX - 512 || d_cond > (INT32_MAX - 512) - d_bus || r_m <= 0) return;
 
@@ -2998,8 +3003,8 @@ __global__ void scar_mos_grouped_2bit_c1_update_kernel(
                 u_r,
                 d_mos_latent_u ? (d_mos_latent_u + er * (size_t)d_target) : nullptr,
                 d_gtan_u_out ? (d_gtan_u_out + er * (size_t)d_target) : nullptr,
-                g_u_glob, d_target, lr_mos, c1_tau, tid,
-                step_seed, 0x554D4F535F303031ULL ^ r_tag, e
+                g_u_glob, d_target, eff_lr_mos, c1_tau, tid,
+                eff_step_seed, 0x554D4F535F303031ULL ^ r_tag, e
             );
         }
         if (d_mos_a_upd_2bit || d_gtan_a_out) {
@@ -3008,8 +3013,8 @@ __global__ void scar_mos_grouped_2bit_c1_update_kernel(
                 a_r,
                 d_mos_latent_a ? (d_mos_latent_a + er * (size_t)d_in) : nullptr,
                 d_gtan_a_out ? (d_gtan_a_out + er * (size_t)d_in) : nullptr,
-                g_a_glob, d_in, lr_mos, c1_tau, tid,
-                step_seed, 0x414D4F535F303032ULL ^ r_tag, e
+                g_a_glob, d_in, eff_lr_mos, c1_tau, tid,
+                eff_step_seed, 0x414D4F535F303032ULL ^ r_tag, e
             );
         }
         if (d_mos_b_upd_2bit || d_gtan_b_out) {
@@ -3018,8 +3023,8 @@ __global__ void scar_mos_grouped_2bit_c1_update_kernel(
                 b_r,
                 d_mos_latent_b ? (d_mos_latent_b + er * (size_t)d_target) : nullptr,
                 d_gtan_b_out ? (d_gtan_b_out + er * (size_t)d_target) : nullptr,
-                g_b_glob, d_target, lr_mos, c1_tau, tid,
-                step_seed, 0x424D4F535F303033ULL ^ r_tag, e
+                g_b_glob, d_target, eff_lr_mos, c1_tau, tid,
+                eff_step_seed, 0x424D4F535F303033ULL ^ r_tag, e
             );
         }
     }
@@ -3121,7 +3126,10 @@ int cuda_mos_grouped_2bit_bwd_commit(
     float* d_gtan_u_out,
     float* d_gtan_a_out,
     float* d_gtan_b_out,
-    uint64_t step_seed
+    uint64_t step_seed,
+    const ScarStepControlBlock* d_step_ctrl,
+    float ctrl_lr_scale,
+    uint64_t ctrl_step_xor_tag
 ) {
     if (E <= 0 || r_m <= 0) return 0;
     if (!d_mos_gq_ws || !d_expert_counts) return -2;
@@ -3140,7 +3148,8 @@ int cuda_mos_grouped_2bit_bwd_commit(
             d_mos_u_upd_2bit, d_mos_a_upd_2bit, d_mos_b_upd_2bit,
             d_mos_latent_u, d_mos_latent_a, d_mos_latent_b,
             d_gtan_u_out, d_gtan_a_out, d_gtan_b_out,
-            lr_mos, c1_tau, d_cond, d_bus, d_target, E, r_m, step_seed
+            lr_mos, c1_tau, d_cond, d_bus, d_target, E, r_m, step_seed,
+            d_step_ctrl, ctrl_lr_scale, ctrl_step_xor_tag
         );
         SCAR_CUDA_CHECK(cudaGetLastError());
     }

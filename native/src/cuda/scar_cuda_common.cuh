@@ -406,15 +406,133 @@ static inline size_t scar_uvv_prepack_workspace_floats(size_t N, size_t max_I, s
     return scar_uvv_compute_prepack_layout(N, max_I, tile_rows, &lay) ? lay.total_floats : SIZE_MAX;
 }
 
-/* M5.14a: Single-source pulse-chunking budget for Stages 4 & 7 (0 = default 4096 pulses) */
+/* M5.14a / Wave 7B-3: Single-source pulse-chunking budget for Stages 4 & 7.
+ * SCAR_CUDA_CYCLE_CHUNK_PULSES_DEFAULT (4096u) and scar_cuda_effective_cycle_chunk_pulses are preserved
+ * for Gate 11.18 compatibility; scar_cuda_auto_cycle_chunk_pulses selects VRAM-adaptive 1K..16K chunks
+ * deterministically from device totalGlobalMem and exact cycle-scratch cost per pulse. */
 #ifndef SCAR_CUDA_CYCLE_CHUNK_PULSES_DEFAULT
 #define SCAR_CUDA_CYCLE_CHUNK_PULSES_DEFAULT 4096u
+#endif
+#ifndef SCAR_CUDA_CYCLE_CHUNK_PULSES_MIN
+#define SCAR_CUDA_CYCLE_CHUNK_PULSES_MIN     1024u
+#endif
+#ifndef SCAR_CUDA_CYCLE_CHUNK_PULSES_2K
+#define SCAR_CUDA_CYCLE_CHUNK_PULSES_2K      2048u
+#endif
+#ifndef SCAR_CUDA_CYCLE_CHUNK_PULSES_8K
+#define SCAR_CUDA_CYCLE_CHUNK_PULSES_8K      8192u
+#endif
+#ifndef SCAR_CUDA_CYCLE_CHUNK_PULSES_16K
+#define SCAR_CUDA_CYCLE_CHUNK_PULSES_16K     16384u
 #endif
 
 static inline uint32_t scar_cuda_effective_cycle_chunk_pulses(uint32_t max_P, uint32_t req_chunk) {
     if (max_P == 0u) return 0u;
     uint32_t eff = (req_chunk == 0u) ? SCAR_CUDA_CYCLE_CHUNK_PULSES_DEFAULT : req_chunk;
     return (eff > max_P) ? max_P : eff;
+}
+
+static inline uint32_t scar_cuda_auto_cycle_chunk_pulses(
+    size_t total_vram_bytes,
+    uint32_t max_P,
+    uint32_t max_d,
+    uint32_t db,
+    uint32_t rb,
+    uint32_t r_tot_max
+) {
+    if (max_P == 0u) return 0u;
+    if (total_vram_bytes == 0u || max_d == 0u) {
+        return scar_cuda_effective_cycle_chunk_pulses(max_P, SCAR_CUDA_CYCLE_CHUNK_PULSES_DEFAULT);
+    }
+    /* Exact per-chunk-pulse byte cost of cycle-chunked scratch in Stages 4 & 7:
+     * ~[4*(r_tot_max + 1) + 2*rb + 10] * max_d * 4 + 2 * db * 4 bytes/pulse. */
+    const uint64_t coeff_d = 4ULL * ((uint64_t)r_tot_max + 1ULL) + 2ULL * (uint64_t)rb + 10ULL;
+    const uint64_t b_per_p_d = (coeff_d <= (UINT64_MAX / 4ULL) / (uint64_t)max_d)
+                                   ? (coeff_d * (uint64_t)max_d * 4ULL)
+                                   : UINT64_MAX;
+    const uint64_t b_per_p_b = ((uint64_t)db <= (UINT64_MAX / 8ULL)) ? ((uint64_t)db * 8ULL) : UINT64_MAX;
+    const uint64_t b_per_p = (b_per_p_d <= UINT64_MAX - b_per_p_b) ? (b_per_p_d + b_per_p_b) : UINT64_MAX;
+    if (b_per_p == 0ULL) {
+        return scar_cuda_effective_cycle_chunk_pulses(max_P, SCAR_CUDA_CYCLE_CHUNK_PULSES_DEFAULT);
+    }
+    const uint64_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+    uint64_t budget_bytes = (3ULL * kGiB) / 2ULL; /* 1.5 GiB on <36 GiB GPUs */
+    if ((uint64_t)total_vram_bytes >= 70ULL * kGiB) {
+        budget_bytes = 4ULL * kGiB;               /* 4.0 GiB on 80GB+ A100/H100/Blackwell */
+    } else if ((uint64_t)total_vram_bytes >= 36ULL * kGiB) {
+        budget_bytes = (5ULL * kGiB) / 2ULL;      /* 2.5 GiB on 40GB/48GB GPUs */
+    }
+    uint32_t chosen = SCAR_CUDA_CYCLE_CHUNK_PULSES_MIN;
+    const uint32_t cands[5] = {
+        SCAR_CUDA_CYCLE_CHUNK_PULSES_16K,
+        SCAR_CUDA_CYCLE_CHUNK_PULSES_8K,
+        SCAR_CUDA_CYCLE_CHUNK_PULSES_DEFAULT,
+        SCAR_CUDA_CYCLE_CHUNK_PULSES_2K,
+        SCAR_CUDA_CYCLE_CHUNK_PULSES_MIN
+    };
+    for (int i = 0; i < 5; ++i) {
+        uint64_t c = (uint64_t)cands[i];
+        if (b_per_p <= budget_bytes / c) {
+            chosen = cands[i];
+            break;
+        }
+    }
+    return (chosen > max_P) ? max_P : chosen;
+}
+
+/* Wave 7B-3: Single-source 64B device-resident per-step control block for opt-in CUDA Graphs.
+ * Updated via by-value 1-thread kernel launch before cudaGraphLaunch (0 B pinned host buffer,
+ * 0 CPU/DMA overwrite race, 0 host-device sync) so captured graphs dynamically consume lr_e8,
+ * lr_pole, step_count (Noble-8 QMC), and Gate G0/S1/S2 thresholds across steps. */
+struct alignas(64) ScarStepControlBlock {
+    float    lr_e8;
+    float    lr_pole;
+    float    s1_g0_theta;
+    float    s2_surprise_theta;
+    uint64_t step_count;
+    uint32_t flags;
+    uint32_t reserved[9];
+};
+static_assert(sizeof(ScarStepControlBlock) == 64u, "ScarStepControlBlock must be 64B");
+
+SCAR_DEV float scar_dev_ctrl_lr_e8(const ScarStepControlBlock* d_ctrl, float host_lr, float scale_mul = 1.0f) {
+    return (d_ctrl != nullptr) ? (d_ctrl->lr_e8 * scale_mul) : host_lr;
+}
+
+SCAR_DEV float scar_dev_ctrl_lr_pole(const ScarStepControlBlock* d_ctrl, float host_lr, float scale_mul = 1.0f) {
+    return (d_ctrl != nullptr) ? (d_ctrl->lr_pole * scale_mul) : host_lr;
+}
+
+SCAR_DEV uint64_t scar_dev_ctrl_step_add(const ScarStepControlBlock* d_ctrl, uint64_t host_step, uint64_t add_off) {
+    return (d_ctrl != nullptr) ? (d_ctrl->step_count + add_off) : host_step;
+}
+
+SCAR_DEV uint64_t scar_dev_ctrl_step_xor(const ScarStepControlBlock* d_ctrl, uint64_t host_seed, uint64_t xor_tag) {
+    return (d_ctrl != nullptr) ? (d_ctrl->step_count ^ xor_tag) : host_seed;
+}
+
+SCAR_DEV float scar_dev_ctrl_s1_theta(const ScarStepControlBlock* d_ctrl, float host_theta) {
+    return (d_ctrl != nullptr) ? d_ctrl->s1_g0_theta : host_theta;
+}
+
+SCAR_DEV float scar_dev_ctrl_s2_theta(const ScarStepControlBlock* d_ctrl, float host_theta) {
+    return (d_ctrl != nullptr) ? d_ctrl->s2_surprise_theta : host_theta;
+}
+
+SCAR_HD float scar_l8_vel_lr_f32(float lr) {
+    float s = scar_core_sanitize_f32(lr);
+    if (!(s > 0.0f)) return 0.0f;
+    if (s >= 0.1f) return 0.35f;
+    return 3.5f * s;
+}
+
+/* Single-source CUDA 11/12+ portable cudaGraphInstantiate wrapper */
+static inline cudaError_t scar_cuda_graph_instantiate(cudaGraphExec_t* out_exec, cudaGraph_t graph) {
+#if !defined(CUDART_VERSION) || (CUDART_VERSION >= 12000)
+    return cudaGraphInstantiate(out_exec, graph, 0ULL);
+#else
+    return cudaGraphInstantiate(out_exec, graph, nullptr, nullptr, 0u);
+#endif
 }
 
 /* Single-source unsigned-safe active row count clamp (guards d_N_active[0] >= 0x80000000u wrap-to-negative!) */
@@ -5277,6 +5395,7 @@ struct ScarStreamingE8Accum {
 };
 
 int  scar_cuda_ensure_e8_lut_initialized(void);
+int  scar_cuda_ensure_e8_lut_ready_for_capture(cudaStream_t stream);
 int  cuda_uscar_route_e8_top_buckets(
     const float* d_h_world,             /* [N_p_max, row_stride_floats] */
     const uint32_t* d_N_p_ptr,          /* [1] device count or NULL */
@@ -5399,7 +5518,8 @@ int cuda_riemannian_muon_2d_step(
     int ns_steps,
     cudaStream_t stream = 0,
     float* d_work_scratch = nullptr, /* Pre-allocated device scratch (>= 2*R*D + ((R+31)/32)*1025 + 16 floats) */
-    size_t work_scratch_floats = 0   /* Must satisfy >= 2*R*D + ((R+31)/32)*1025 + 16 for zero cudaMalloc */
+    size_t work_scratch_floats = 0,  /* Must satisfy >= 2*R*D + ((R+31)/32)*1025 + 16 for zero cudaMalloc */
+    const ScarStepControlBlock* d_step_ctrl = nullptr
 );
 
 /* Wave 7B-2: Transient Zero-Shadow Block-64 FP16 + 2^E UVV Gradient Accumulation View
@@ -5477,7 +5597,9 @@ int cuda_uvv_step_local_tiled(
     size_t ext_x_rot_floats = 0,
     uint16_t* d_shells_u16 = nullptr,
     int fast_1slice = 0,
-    const ScarUvvGradAccum* grad_accum = nullptr
+    const ScarUvvGradAccum* grad_accum = nullptr,
+    const ScarStepControlBlock* d_step_ctrl = nullptr,
+    float ctrl_lr_scale = 1.0f
 );
 
 int cuda_uvv_fold_fast_scar_into_vernier(
@@ -5643,7 +5765,8 @@ int cuda_s1_g0_partition_3way(
     int32_t* d_idx_s12_out,         /* [max_P] active S1+S2 pulse indices (non-G0) */
     uint32_t* d_counts_out,         /* [4] device {n_s2, n_s12, n_g0, total_pulses} */
     uint32_t max_P,
-    cudaStream_t stream = 0
+    cudaStream_t stream = 0,
+    const ScarStepControlBlock* d_step_ctrl = nullptr
 );
 
 int cuda_s1_frontier_scout_score_windows(
@@ -5821,7 +5944,10 @@ int cuda_mos_grouped_2bit_bwd_commit(
     float* d_gtan_u_out = nullptr,
     float* d_gtan_a_out = nullptr,
     float* d_gtan_b_out = nullptr,
-    uint64_t step_seed = 0ULL
+    uint64_t step_seed = 0ULL,
+    const ScarStepControlBlock* d_step_ctrl = nullptr,
+    float ctrl_lr_scale = 0.25f,
+    uint64_t ctrl_step_xor_tag = 0ULL
 );
 
 int cuda_mos_grouped_2bit_bwd(
@@ -6329,7 +6455,8 @@ int cuda_scache_bus_full_fwd_bwd(
     const uint16_t* d_tc_shells_u16 = nullptr,  /* [d_bus, (3*dw)/64] SCARFD10 E8-MultiShell */
     float* d_sat_inv_inout = nullptr,           /* Optional [max_P] persistent saturation scale (Stage 3 write -> Stage 8 read) */
     int skip_uscar_recompute_bwd = 0,           /* 1 -> Stage 8 skips redundant USCAR + preserves restored d_bus_ctx_out/d_sat_inv_inout */
-    int fast_1slice = 0                         /* 1 -> opt-in Wave 7B-1 1-Slice FP16 + 2^E training path (0 = exact 2-Slice Dekker) */
+    int fast_1slice = 0,                        /* 1 -> opt-in Wave 7B-1 1-Slice FP16 + 2^E training path (0 = exact 2-Slice Dekker) */
+    const ScarStepControlBlock* d_step_ctrl = nullptr
 );
 
 /* Stage-7 Online RRR Minting + W_fast Deflation decoupled from Forward (run post-Step 8 Backward, BUG-10) */

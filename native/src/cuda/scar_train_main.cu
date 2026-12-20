@@ -155,6 +155,8 @@ static void scar_print_usage(const char* prog) {
     printf("  --eval-windows <uint>     Multi-window O(1) SCache streaming windows for --val-shard eval (default: 4)\n");
     printf("  --fast-1slice <0|1>       Opt-in 1-slice FP16+2^E Tensor Core training (auto-fallback to 2-slice Dekker; default: 0)\n");
     printf("  --grad-accum <uint>       Opt-in Zero-Shadow Block-64 FP16+2^E micro-batch gradient accumulation K in [1..%u] (default: 1)\n", SCAR_CUDA_GRAD_ACCUM_MAX);
+    printf("  --chunk-pulses <uint>     Pulse-chunk cap for Stages 4 & 7 (0 = VRAM-adaptive 1K..16K, default: 0)\n");
+    printf("  --cuda-graphs <0|1>       Opt-in CUDA Graph capture/replay with ScarStepControlBlock (default: 0)\n");
     printf("  --uscar <path>            Optional .uscar v2 mmap path for online RRR cartridges\n");
     printf("  --stel <path>             Optional .stel (SCARTEL1) binary ring telemetry mmap path\n");
     printf("  --out <path>              Output final .sfield.scar v9 path (default: <tmpdir>/scar_titan_trained.sfield.scar, tmpdir = $SCAR_TEST_TMPDIR | /tmp | $TMPDIR)\n");
@@ -255,6 +257,10 @@ int main(int argc, char** argv) {
     uint32_t fast_1slice_ovr = 0u;
     int      has_grad_accum_ovr = 0;
     uint32_t grad_accum      = 1u;
+    int      has_chunk_pulses_ovr = 0;
+    uint32_t chunk_pulses_ovr = 0u;
+    int      has_cuda_graphs_ovr = 0;
+    uint32_t cuda_graphs_ovr = 0u;
     const char* resume_arg   = nullptr;
     const char* shard_arg    = nullptr;
     int         has_fs_ovr   = 0;
@@ -456,6 +462,12 @@ int main(int argc, char** argv) {
         } else if (strcmp(argv[i], "--grad-accum") == 0 && i + 1 < argc) {
             if (!parse_u32_bounded("--grad-accum", argv[++i], 1u, SCAR_CUDA_GRAD_ACCUM_MAX, &grad_accum)) return 1;
             has_grad_accum_ovr = 1;
+        } else if (strcmp(argv[i], "--chunk-pulses") == 0 && i + 1 < argc) {
+            if (!parse_u32_bounded("--chunk-pulses", argv[++i], 0u, (uint32_t)INT32_MAX, &chunk_pulses_ovr)) return 1;
+            has_chunk_pulses_ovr = 1;
+        } else if (strcmp(argv[i], "--cuda-graphs") == 0 && i + 1 < argc) {
+            if (!parse_u32_bounded("--cuda-graphs", argv[++i], 0u, 1u, &cuda_graphs_ovr)) return 1;
+            has_cuda_graphs_ovr = 1;
         } else if (strcmp(argv[i], "--resume") == 0) {
             if (scar_cli_parse_path_arg("[scar_train]", "--resume", argc, argv, &i, &resume_arg) != 0) return 1;
         } else if (strcmp(argv[i], "--shard") == 0) {
@@ -490,8 +502,9 @@ int main(int argc, char** argv) {
         (warmup_steps > 0u || gate_warmup_steps > 0u || has_scache_mh_ovr || has_mem_stages_ovr ||
          has_f2_th_ovr || has_f2_mp_ovr || has_s1_th_ovr || has_s2_th_ovr ||
          has_atls_ovr || has_exp_best_ovr || has_stream_ovr || wake_mos || has_fast_1slice_ovr || has_grad_accum_ovr ||
+         has_chunk_pulses_ovr || has_cuda_graphs_ovr ||
          has_dk_ovr || has_rl_ovr || has_bs_ovr || has_bb_ovr || has_ubkt_ovr || has_ucap_ovr)) {
-        fprintf(stderr, "[scar_train] '--warmup-steps', '--gate-warmup-steps', '--scache-mh'/'--num-mem-stages', '--f2-*'/'--s1-g0-theta'/'--s2-theta', '--d-key'/'--ring-len'/'--biorth-*'/'--uscar-*', '--atls-every', '--export-best-every', '--contiguous-stream'/'--random-frontier', '--wake-mos', '--fast-1slice', and '--grad-accum' are supported in direct/resume training (not '--auto-grow').\n");
+        fprintf(stderr, "[scar_train] '--warmup-steps', '--gate-warmup-steps', '--scache-mh'/'--num-mem-stages', '--f2-*'/'--s1-g0-theta'/'--s2-theta', '--d-key'/'--ring-len'/'--biorth-*'/'--uscar-*', '--atls-every', '--export-best-every', '--contiguous-stream'/'--random-frontier', '--wake-mos', '--fast-1slice', '--grad-accum', '--chunk-pulses', and '--cuda-graphs' are supported in direct/resume training (not '--auto-grow').\n");
         return 1;
     }
     if (use_lean && (has_scache_mh_ovr || (has_mem_stages_ovr && num_mem_stages_ovr > 1u))) {
@@ -1096,6 +1109,20 @@ int main(int argc, char** argv) {
             return cleanup_and_fail();
         }
     }
+    if (has_chunk_pulses_ovr) {
+        if (scar_titan_cuda_set_cycle_chunk_pulses(eng, chunk_pulses_ovr) != 0) {
+            fprintf(stderr, "[scar_train] Invalid --chunk-pulses value: %u (expected 0..%u).\n",
+                    chunk_pulses_ovr, (uint32_t)INT32_MAX);
+            return cleanup_and_fail();
+        }
+    }
+    if (has_cuda_graphs_ovr) {
+        if (scar_titan_cuda_set_cuda_graphs(eng, cuda_graphs_ovr) != 0) {
+            fprintf(stderr, "[scar_train] Invalid --cuda-graphs value: %u (expected 0 or 1 in plastic mode).\n",
+                    cuda_graphs_ovr);
+            return cleanup_and_fail();
+        }
+    }
     if (cfg.f2_coalesce_theta > 0.0f && cfg.f2_max_patch_bytes > 1u) {
         fprintf(stderr,
                 "[scar_train] WARNING: F2 multi-byte coalescing is active (f2_theta=%.4f, f2_max_patch=%u > 1). "
@@ -1173,7 +1200,7 @@ int main(int argc, char** argv) {
         }
     }
 
-    printf("[scar_train] Config (%s%s): d=%u dk=%u mh=%u(H=%u,Lmem=%u) ring=%u bio=%u/%u M=%u r=%u rs=%u E=%u K=%u dc=%u vb=%u pt=%u p1=%u 3d=%u fast_1slice=%u grad_accum=%u B=%u T=%u steps=%u warmup=%u gwarm=%u scouts=%u rebasin=%u | F2=(%.2f,%u) G0/S2=(%.2f,%.2f) | SCache O(1)=%zu B\n",
+    printf("[scar_train] Config (%s%s): d=%u dk=%u mh=%u(H=%u,Lmem=%u) ring=%u bio=%u/%u M=%u r=%u rs=%u E=%u K=%u dc=%u vb=%u pt=%u p1=%u 3d=%u fast_1slice=%u grad_accum=%u chunk_P=%u graphs=%u B=%u T=%u steps=%u warmup=%u gwarm=%u scouts=%u rebasin=%u | F2=(%.2f,%u) G0/S2=(%.2f,%.2f) | SCache O(1)=%zu B\n",
            cfg.lean_mode ? "ScarLean L1..L8" : "Titan Full",
            resume_arg ? " RESUME" : "",
            d_model, cfg.d_key, cfg.enable_scache_mh, cfg.num_subspaces, cfg.num_mem_stages,
@@ -1181,6 +1208,7 @@ int main(int argc, char** argv) {
            cfg.num_cycles, cfg.base_rank, cfg.scar_rank,
            cfg.num_mos_experts, cfg.mos_top_k, cfg.enable_mos_dual_cone, cfg.vernier_bits,
            cfg.enable_proper_time_phase, cfg.enable_p1_contrastive, cfg.enable_point_3d, fast_1slice_ovr, grad_accum,
+           chunk_pulses_ovr, cuda_graphs_ovr,
            batch_size, seq_len, steps, warmup_steps, gate_warmup_steps, frontier_scouts, rebasin_every,
            target_f2_th, target_f2_mp, target_s1_th, target_s2_th,
            init_scache_bytes);

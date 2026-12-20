@@ -16318,9 +16318,196 @@ static void run_gate11_22b_wave7b2_grad_accum_cuda(void) {
                 ok_b1_api_midwin ? 1 : 0, ok_b2_fp16_2e_extremes ? 1 : 0, ok_b3_e2e_k4_full ? 1 : 0);
 }
 
+/* ============================================================================
+ * Gate 11.22c: Wave 7B-3 VRAM-Adaptive chunk_P + Predicated Zeroing + Opt-In CUDA Graphs
+ * ============================================================================ */
+static void run_gate11_22c_wave7b3_chunk_and_graphs_cuda(void) {
+    printf("\n--- [Gate 11.22c] Wave 7B-3 VRAM-Adaptive chunk_P + Predicated Zeroing + Opt-In CUDA Graphs ---\n");
+    const char* seed =
+        "Sovereign Wave 7B-3 Gate 11.22c: deterministic VRAM-adaptive chunk_P, predicated active-row zeroing, "
+        "opt-in CUDA Graphs with ScarStepControlBlock (dynamic LR, Noble-8 QMC step_count, Gate G0/S1/S2, K_acc).";
+    const size_t seed_len = strlen(seed);
+    const size_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+
+    /* 11.22c-1: Deterministic VRAM-adaptive chunk_P tiers + overflow + fail-closed APIs */
+    bool ok_c1_auto_chunk =
+        (scar_cuda_auto_cycle_chunk_pulses(80ULL * kGiB, 0u, 1024u, 256u, 8u, 20u) == 0u) &&
+        (scar_cuda_auto_cycle_chunk_pulses(0u, 8192u, 1024u, 256u, 8u, 20u) == SCAR_CUDA_CYCLE_CHUNK_PULSES_DEFAULT) &&
+        (scar_cuda_auto_cycle_chunk_pulses(80ULL * kGiB, 32768u, 512u, 256u, 8u, 20u) == SCAR_CUDA_CYCLE_CHUNK_PULSES_16K) &&
+        (scar_cuda_auto_cycle_chunk_pulses(80ULL * kGiB, 32768u, 1024u, 256u, 8u, 20u) == SCAR_CUDA_CYCLE_CHUNK_PULSES_8K) &&
+        (scar_cuda_auto_cycle_chunk_pulses(80ULL * kGiB, 32768u, 1536u, 1536u, 8u, 24u) == SCAR_CUDA_CYCLE_CHUNK_PULSES_DEFAULT) &&
+        (scar_cuda_auto_cycle_chunk_pulses(80ULL * kGiB, 32768u, 4096u, 1024u, 8u, 32u) == SCAR_CUDA_CYCLE_CHUNK_PULSES_MIN) &&
+        (scar_cuda_auto_cycle_chunk_pulses(40ULL * kGiB, 32768u, 1024u, 256u, 8u, 20u) == SCAR_CUDA_CYCLE_CHUNK_PULSES_DEFAULT) &&
+        (scar_cuda_auto_cycle_chunk_pulses(24ULL * kGiB, 32768u, 1024u, 256u, 8u, 20u) == SCAR_CUDA_CYCLE_CHUNK_PULSES_2K) &&
+        (scar_cuda_auto_cycle_chunk_pulses(80ULL * kGiB, 512u, 512u, 256u, 8u, 20u) == 512u) &&
+        (scar_cuda_auto_cycle_chunk_pulses(80ULL * kGiB, 32768u, UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX) == SCAR_CUDA_CYCLE_CHUNK_PULSES_MIN) &&
+        (scar_l8_vel_lr_f32(NAN) == 0.0f) &&
+        (scar_l8_vel_lr_f32(-1.0f) == 0.0f) &&
+        (scar_l8_vel_lr_f32(0.0f) == 0.0f) &&
+        (fabsf(scar_l8_vel_lr_f32(0.05f) - 0.175f) < 1e-6f) &&
+        (scar_l8_vel_lr_f32(FLT_MAX) == 0.35f) &&
+        (scar_titan_cuda_set_cuda_graphs(nullptr, 1u) == -1);
+
+    /* 11.22c-2: Eager vs CUDA Graph Parity across dynamic LR, QMC step_count, G0/S2 thresholds,
+     *           ooc_mask toggle, lr==0 fallback, ATLS fallback, K_acc=2, fast_1slice=1, B*T realloc & Point3D B*T<128! */
+    bool ok_c2_graph_parity = false;
+    bool ok_c3_api_guards   = false;
+    double graph_cos = 0.0;
+    float  max_loss_diff = 0.0f;
+
+    ScarEngineConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.vocab_size = 256u; cfg.d_form = 64u; cfg.d_world = 64u; cfg.d_bus = 64u;
+    cfg.d_key = 64u; cfg.num_subspaces = 1u; cfg.ring_len = 8u; cfg.biorth_slots = 8u; cfg.biorth_buckets = 2u;
+    cfg.num_cycles = 2u; cfg.base_rank = 2u; cfg.scar_rank = 4u;
+    cfg.num_mos_experts = 4u; cfg.mos_top_k = 2u; cfg.mos_rank = 2u;
+    cfg.enable_mos_dual_cone = 1u; cfg.enable_scache_mh = 1u; cfg.num_mem_stages = 2u;
+    cfg.wy_chunk_size = 16u; cfg.vacuum_kappa = 0.50f;
+    cfg.f2_coalesce_theta = 0.0f; cfg.f2_max_patch_bytes = 1u;
+    cfg.s1_g0_theta = 0.05f; cfg.s2_surprise_theta = 0.25f;
+    cfg.vernier_bits = 4u; cfg.fast_scar_rank = 0u;
+    cfg.enable_point_3d = 1u; cfg.enable_p1_contrastive = 1u; cfg.lean_mode = 0u;
+
+    char p_init[256];
+    snprintf(p_init, sizeof(p_init), "%s/scar_g1122c_init_%d.sfield.scar", scar_resolve_tmpdir(), (int)getpid());
+    ScarTitanCudaEngine* e_seed = nullptr;
+    if (scar_titan_cuda_init_from_t0(&cfg, (const uint8_t*)seed, seed_len, nullptr, &e_seed) == 0 && e_seed) {
+        int exp_rc = scar_titan_cuda_anneal_and_export_v9(e_seed, p_init);
+        scar_titan_cuda_free(e_seed);
+        if (exp_rc == 0) {
+            ScarTitanCudaEngine* e_eager = nullptr;
+            ScarTitanCudaEngine* e_graph = nullptr;
+            ScarTitanCudaEngine* e_crys  = nullptr;
+            if (scar_titan_cuda_load_plastic_v9(p_init, nullptr, 4u, 0u, &e_eager) == 0 &&
+                scar_titan_cuda_load_plastic_v9(p_init, nullptr, 4u, 0u, &e_graph) == 0 &&
+                scar_titan_cuda_load_crystal_mmap(p_init, nullptr, &e_crys) == 0 &&
+                e_eager && e_graph && e_crys) {
+
+                ok_c3_api_guards =
+                    (scar_titan_cuda_set_cuda_graphs(e_crys, 1u) == -1) &&
+                    (scar_titan_cuda_set_cuda_graphs(e_crys, 0u) == 0) &&
+                    (scar_titan_cuda_set_cuda_graphs(e_graph, 2u) == -2) &&
+                    (scar_titan_cuda_set_cuda_graphs(e_graph, 1u) == 0);
+
+                /* Non-divisor chunk_P = 19 exercises multi-chunk + empty tail + predicated active-row zeroing! */
+                bool setup_ok = ok_c3_api_guards &&
+                    (scar_titan_cuda_set_cycle_chunk_pulses(e_eager, 19u) == 0) &&
+                    (scar_titan_cuda_set_cycle_chunk_pulses(e_graph, 19u) == 0) &&
+                    (scar_titan_cuda_set_exec_thresholds(e_eager, 0.0f, 1u, 0.05f, 0.25f) == 0) &&
+                    (scar_titan_cuda_set_exec_thresholds(e_graph, 0.0f, 1u, 0.05f, 0.25f) == 0);
+
+                const uint32_t B = 2u;
+                ScarBusStateO1 st_e = {}, st_g = {};
+                if (setup_ok &&
+                    scar_titan_cuda_bus_state_init(e_eager, B, &st_e) == 0 &&
+                    scar_titan_cuda_bus_state_init(e_graph, B, &st_g) == 0) {
+                    const size_t sc0_e = st_e.total_allocated_bytes;
+                    const size_t sc0_g = st_g.total_allocated_bytes;
+                    std::vector<uint8_t> seq(B * 48u), ooc(B * 48u, 0u);
+                    for (size_t i = 0u; i < seq.size(); ++i) {
+                        seq[i] = (uint8_t)seed[(i * 7u + 3u) % seed_len];
+                        ooc[i] = ((i % 13u) == 0u) ? 1u : 0u;
+                    }
+
+                    auto run_pair = [&](uint32_t B_cur, uint32_t T_cur, const uint8_t* ooc_p,
+                                        float lr_e, float lr_p, int heal) -> bool {
+                        ScarTitanStepMetrics me = {}, mg = {};
+                        if (scar_titan_cuda_train_step_no_grad(e_eager, &st_e, seq.data(), ooc_p, B_cur, T_cur, lr_e, lr_p, heal, 0) != 0 ||
+                            scar_titan_cuda_train_step_no_grad(e_graph, &st_g, seq.data(), ooc_p, B_cur, T_cur, lr_e, lr_p, heal, 0) != 0 ||
+                            scar_titan_cuda_flush_metrics(e_eager, &me) != 0 ||
+                            scar_titan_cuda_flush_metrics(e_graph, &mg) != 0) {
+                            return false;
+                        }
+                        if (!scar_isfinite_f32(me.loss_total) || !scar_isfinite_f32(mg.loss_total)) return false;
+                        float d_loss = fabsf(me.loss_tsallis_cap - mg.loss_tsallis_cap);
+                        if (d_loss > max_loss_diff) max_loss_diff = d_loss;
+                        return (d_loss < 2e-3f) &&
+                               (me.g0_bypassed_pulses == mg.g0_bypassed_pulses) &&
+                               (me.s2_active_pulses == mg.s2_active_pulses);
+                    };
+
+                    bool steps_ok = true;
+                    /* Step 0: B=1, T=16 (< 128! exercises PointScarFlow 3D arena floor + initial graph capture!) */
+                    steps_ok = steps_ok && run_pair(1u, 16u, nullptr, 0.02f, 0.02f, 0);
+                    /* Step 1: B=2, T=32 capture (triggers seq_arena growth + graph invalidation!) */
+                    steps_ok = steps_ok && run_pair(2u, 32u, nullptr, 0.02f, 0.02f, 0);
+                    /* Step 2: Graph REPLAY with CHANGED LR + CHANGED s1/s2 thresholds + non-NULL ooc_mask + step_count++! */
+                    steps_ok = steps_ok &&
+                        (scar_titan_cuda_set_exec_thresholds(e_eager, 0.0f, 1u, 0.01f, 0.12f) == 0) &&
+                        (scar_titan_cuda_set_exec_thresholds(e_graph, 0.0f, 1u, 0.01f, 0.12f) == 0) &&
+                        run_pair(2u, 32u, ooc.data(), 0.012f, 0.015f, 0);
+                    /* Step 3: High s2_theta -> empty S2 tail chunks + predicated active-row zeroing! */
+                    steps_ok = steps_ok &&
+                        (scar_titan_cuda_set_exec_thresholds(e_eager, 0.0f, 1u, 0.05f, 0.99f) == 0) &&
+                        (scar_titan_cuda_set_exec_thresholds(e_graph, 0.0f, 1u, 0.05f, 0.99f) == 0) &&
+                        run_pair(2u, 32u, nullptr, 0.01f, 0.01f, 0);
+                    /* Step 4: lr==0 eager fallback + ATLS heal==1 eager fallback! */
+                    steps_ok = steps_ok && run_pair(2u, 32u, nullptr, 0.0f, 0.0f, 0);
+                    steps_ok = steps_ok && run_pair(2u, 32u, nullptr, 0.01f, 0.01f, 1);
+
+                    /* Step 5..8: K_acc=2 + fast_1slice=1 + mid-window -3 guard on set_cuda_graphs & set_cycle_chunk_pulses! */
+                    steps_ok = steps_ok &&
+                        (scar_titan_cuda_set_fast_1slice(e_eager, 1u) == 0) &&
+                        (scar_titan_cuda_set_fast_1slice(e_graph, 1u) == 0) &&
+                        (scar_titan_cuda_set_grad_accum_steps(e_eager, 2u) == 0) &&
+                        (scar_titan_cuda_set_grad_accum_steps(e_graph, 2u) == 0) &&
+                        (scar_titan_cuda_set_exec_thresholds(e_eager, 0.0f, 1u, 0.02f, 0.20f) == 0) &&
+                        (scar_titan_cuda_set_exec_thresholds(e_graph, 0.0f, 1u, 0.02f, 0.20f) == 0);
+                    if (steps_ok) {
+                        /* Micro 0 of K_acc=2 (reset slot capture) */
+                        steps_ok = run_pair(2u, 48u, ooc.data(), 0.015f, 0.015f, 0);
+                        /* Mid-window -3 guards! */
+                        ok_c3_api_guards = ok_c3_api_guards &&
+                            (scar_titan_cuda_set_cuda_graphs(e_graph, 0u) == -3) &&
+                            (scar_titan_cuda_set_cycle_chunk_pulses(e_graph, 0u) == -3);
+                        /* Micro 1 of K_acc=2 (commit slot capture) */
+                        steps_ok = steps_ok && run_pair(2u, 48u, nullptr, 0.015f, 0.015f, 0);
+                        /* Second K_acc=2 window (pure graph replay on both reset & commit slots!) */
+                        steps_ok = steps_ok && run_pair(2u, 48u, nullptr, 0.010f, 0.010f, 0);
+                        steps_ok = steps_ok && run_pair(2u, 48u, ooc.data(), 0.010f, 0.010f, 0);
+                    }
+
+                    /* Verify post-training forward logit cosine parity + strict SCache O(1) delta_bytes == 0 */
+                    if (steps_ok &&
+                        st_e.total_allocated_bytes == sc0_e &&
+                        st_g.total_allocated_bytes == sc0_g) {
+                        std::vector<float> le((size_t)B * 32u * 256u, 0.0f), lg((size_t)B * 32u * 256u, 0.0f);
+                        ScarBusStateO1 sfe = {}, sfg = {};
+                        if (scar_titan_cuda_bus_state_init(e_eager, B, &sfe) == 0 &&
+                            scar_titan_cuda_bus_state_init(e_graph, B, &sfg) == 0 &&
+                            scar_titan_cuda_forward_sequence(e_eager, &sfe, seq.data(), B, 32u, le.data(), nullptr, nullptr, nullptr) == 0 &&
+                            scar_titan_cuda_forward_sequence(e_graph, &sfg, seq.data(), B, 32u, lg.data(), nullptr, nullptr, nullptr) == 0) {
+                            double dot = 0.0, ne = 0.0, ng = 0.0;
+                            for (size_t i = 0u; i < le.size(); ++i) {
+                                dot += (double)le[i] * (double)lg[i];
+                                ne  += (double)le[i] * (double)le[i];
+                                ng  += (double)lg[i] * (double)lg[i];
+                            }
+                            graph_cos = (ne > 0.0 && ng > 0.0) ? (dot / sqrt(ne * ng)) : 0.0;
+                            if (graph_cos > 0.9995) ok_c2_graph_parity = true;
+                        }
+                        scar_titan_cuda_bus_state_free(&sfe);
+                        scar_titan_cuda_bus_state_free(&sfg);
+                    }
+                    scar_titan_cuda_bus_state_free(&st_e);
+                    scar_titan_cuda_bus_state_free(&st_g);
+                }
+            }
+            if (e_eager) scar_titan_cuda_free(e_eager);
+            if (e_graph) scar_titan_cuda_free(e_graph);
+            if (e_crys)  scar_titan_cuda_free(e_crys);
+        }
+        unlink(p_init);
+    }
+
+    SCAR_VERIFY(ok_c1_auto_chunk && ok_c2_graph_parity && ok_c3_api_guards,
+                "11.22c Wave 7B-3 chunk_P + Predicated Zero + CUDA Graphs (auto_chunk=%d | graph_parity=%d cos=%.7f dloss=%.2e | api_guards=%d)",
+                ok_c1_auto_chunk ? 1 : 0, ok_c2_graph_parity ? 1 : 0, graph_cos, max_loss_diff, ok_c3_api_guards ? 1 : 0);
+}
+
 int main(void) {
     printf("========================================================================\n");
-    printf("  Sovereign Titan CUDA C++20 Verification Suite (Phases 2-5, Gates 1-11.22b)\n");
+    printf("  Sovereign Titan CUDA C++20 Verification Suite (Phases 2-5, Gates 1-11.22c)\n");
     printf("========================================================================\n");
 
     int dev_count = 0;
@@ -16358,6 +16545,7 @@ int main(void) {
     run_gate11_21e_wave7a4_e8_uvv_cuda();
     run_gate11_22a_wave7b1_1slice_fp16_cuda();
     run_gate11_22b_wave7b2_grad_accum_cuda();
+    run_gate11_22c_wave7b3_chunk_and_graphs_cuda();
 
     printf("\n========================================================================\n");
     printf("  Summary: %d PASSED, %d FAILED\n", g_checks_passed, g_checks_failed);

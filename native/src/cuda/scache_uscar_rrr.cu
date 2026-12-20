@@ -4381,8 +4381,11 @@ __global__ void scar_bus_ring_biorth_fuse_kernel(
     float* __restrict__ d_b_ev_key = nullptr,
     float* __restrict__ d_b_ev_val = nullptr,
     uint8_t* __restrict__ d_b_ev_valid = nullptr,
-    int is_mh = 0
+    int is_mh = 0,
+    const ScarStepControlBlock* __restrict__ d_step_ctrl = nullptr
 ) {
+    const float eff_s1_theta = scar_dev_ctrl_s1_theta(d_step_ctrl, s1_g0_theta);
+    const float eff_s2_theta = scar_dev_ctrl_s2_theta(d_step_ctrl, s2_surprise_theta);
     uint32_t b = blockIdx.x;
     if (b >= B || d_pulse_offsets == nullptr) return;
     int32_t p0 = d_pulse_offsets[b];
@@ -4584,7 +4587,7 @@ __global__ void scar_bus_ring_biorth_fuse_kernel(
         /* 4. Causal updates to Ring & Biorthogonal Shock Bank (with optional eviction undo logging for bwd!) */
         if (update_state) {
             if (r_lim > 0u && r_keys && r_vals && r_val &&
-                scar_core_ring_should_write_f32(surp, s1_g0_theta, is_mh) != 0) {
+                scar_core_ring_should_write_f32(surp, eff_s1_theta, is_mh) != 0) {
                 uint32_t hd = s_rhead % rl;
                 __syncthreads();
                 if (d_r_wslot) {
@@ -4609,7 +4612,7 @@ __global__ void scar_bus_ring_biorth_fuse_kernel(
                 __syncthreads();
             }
 
-            if (b_lim > 0u && slots_per_bkt > 0u && b_keys && b_duals && b_vals && b_wanc && b_sal && b_val && surp >= s2_surprise_theta) {
+            if (b_lim > 0u && slots_per_bkt > 0u && b_keys && b_duals && b_vals && b_wanc && b_sal && b_val && surp >= eff_s2_theta) {
                 uint32_t bkt    = scar_dev_biorth_hash_bucket(kp, dk, n_bkts);
                 uint32_t s_base = bkt * slots_per_bkt;
                 uint32_t m_bkt  = (s_base + slots_per_bkt <= b_lim) ? slots_per_bkt : (b_lim - s_base);
@@ -4958,8 +4961,10 @@ __global__ void scar_biorth_bucket_fwd_kernel(
     uint32_t n_bkts,
     uint32_t dk,
     uint32_t db,
-    uint32_t dw
+    uint32_t dw,
+    const ScarStepControlBlock* __restrict__ d_step_ctrl = nullptr
 ) {
+    const float eff_s2_theta = scar_dev_ctrl_s2_theta(d_step_ctrl, s2_surprise_theta);
     uint32_t b   = blockIdx.x;
     uint32_t bkt = blockIdx.y;
     if (b >= B || bkt >= n_bkts || n_bkts == 0u || bslots == 0u || d_pulse_offsets == nullptr ||
@@ -5081,7 +5086,7 @@ __global__ void scar_biorth_bucket_fwd_kernel(
         __syncthreads();
 
         /* Causal write: ONLY the hashed owner bucket executes decay + eviction + Cholesky dual refresh! */
-        if (update_state != 0 && b_wanc != nullptr && b_sal != nullptr && surp >= s2_surprise_theta &&
+        if (update_state != 0 && b_wanc != nullptr && b_sal != nullptr && surp >= eff_s2_theta &&
             bkt == scar_dev_biorth_hash_bucket(kp, dk, n_bkts)) {
             const float* hwp = d_pulse_hw ? (d_pulse_hw + (size_t)p * dw) : nullptr;
             int chosen = scar_dev_biorth_commit_slot_block256(
@@ -8300,7 +8305,8 @@ int cuda_scache_bus_full_fwd_bwd(
     const uint16_t* d_tc_shells_u16,
     float* d_sat_inv_inout,
     int skip_uscar_recompute_bwd,
-    int fast_1slice
+    int fast_1slice,
+    const ScarStepControlBlock* d_step_ctrl
 ) {
     (void)e8_accum;
     if (state == nullptr || B == 0u || max_P == 0u) return 0;
@@ -8714,7 +8720,7 @@ int cuda_scache_bus_full_fwd_bwd(
                 state->biorth_world_anchors, state->biorth_salience, state->biorth_valid,
                 d_bio_raw, d_bio_max_pack,
                 d_b_wslot, d_b_ev_key, d_b_ev_val, d_b_ev_valid,
-                s2_surprise_theta, update_state, B, max_P, eff_bslots, n_bkts, dk, db, dw
+                s2_surprise_theta, update_state, B, max_P, eff_bslots, n_bkts, dk, db, dw, d_step_ctrl
             );
             err = cudaGetLastError();
             if (err != cudaSuccess) return fail_ret(-((int)err));
@@ -8747,7 +8753,7 @@ int cuda_scache_bus_full_fwd_bwd(
             bio_chol_ptr,
             d_r_wslot, d_r_ev_key, d_r_ev_val, d_r_ev_valid,
             d_b_wslot, d_b_ev_key, d_b_ev_val, d_b_ev_valid,
-            is_mh
+            is_mh, d_step_ctrl
         );
         err = cudaGetLastError();
         if (err != cudaSuccess) return fail_ret(-((int)err));

@@ -97,6 +97,26 @@ int scar_cuda_ensure_e8_lut_initialized(void) {
     return scar_cuda_ensure_e8_lut_initialized_on_stream(0);
 }
 
+int scar_cuda_ensure_e8_lut_ready_for_capture(cudaStream_t stream) {
+    int rc = scar_cuda_ensure_e8_lut_initialized_on_stream(stream);
+    if (rc != 0) return rc;
+    int dev = 0;
+    SCAR_CUDA_CHECK(cudaGetDevice(&dev));
+    if (dev < 0 || dev >= 32) {
+        SCAR_CUDA_CHECK(cudaStreamSynchronize(stream));
+        return 0;
+    }
+    if (g_e8_lut_state[dev].load(std::memory_order_acquire) == 2u) {
+        return 0;
+    }
+    std::lock_guard<std::mutex> lock(g_e8_lut_mu);
+    if (g_e8_lut_state[dev].load(std::memory_order_acquire) == 1u && g_e8_lut_events[dev] != nullptr) {
+        SCAR_CUDA_CHECK(cudaEventSynchronize(g_e8_lut_events[dev]));
+        g_e8_lut_state[dev].store(2u, std::memory_order_release);
+    }
+    return 0;
+}
+
 int scar_streaming_e8_accum_init(ScarStreamingE8Accum* acc, uint32_t max_in_features) {
     if (!acc) return -1;
     memset(acc, 0, sizeof(*acc));
@@ -4064,7 +4084,10 @@ __global__ void scar_muon_geodesic_retract_kernel(
     const uint32_t* __restrict__ d_active_rows = nullptr,
     int allow_subunit = 0,
     const float* __restrict__ d_row_scale = nullptr,
-    const float* d_w_in = nullptr           /* [R, D] optional read-only input (eliminates D2D cudaMemcpyAsync!) */
+    const float* d_w_in = nullptr,          /* [R, D] optional read-only input (eliminates D2D cudaMemcpyAsync!) */
+    const ScarStepControlBlock* __restrict__ d_step_ctrl = nullptr,
+    float ctrl_lr_scale = 1.0f,
+    int ctrl_use_pole_lr = 0
 ) {
     int r = (int)blockIdx.x;
     if (r >= R) return;
@@ -4107,7 +4130,10 @@ __global__ void scar_muon_geodesic_retract_kernel(
     }
     float u_nrm = (float)sqrt(scar_dev_coop128_reduce_sum_f64(nrm_sq, warp, lane));
     float row_sc = (d_row_scale != nullptr) ? scar_dev_clamp_finite(d_row_scale[r], 0.0f, 1.0f) : 1.0f;
-    float lr_c = fminf(scar_dev_sanitize(lr), 2.0f) * row_sc;
+    float eff_lr = (ctrl_use_pole_lr != 0)
+        ? scar_dev_ctrl_lr_pole(d_step_ctrl, lr, ctrl_lr_scale)
+        : scar_dev_ctrl_lr_e8(d_step_ctrl, lr, ctrl_lr_scale);
+    float lr_c = fminf(scar_dev_sanitize(eff_lr), 2.0f) * row_sc;
     if (!(u_nrm > 1e-8f) || !(lr_c > 0.0f)) {
         flush_noop();
         return;
@@ -4205,9 +4231,10 @@ int cuda_riemannian_muon_2d_step(
     int ns_steps,
     cudaStream_t stream,
     float* d_work_scratch,
-    size_t work_scratch_floats
+    size_t work_scratch_floats,
+    const ScarStepControlBlock* d_step_ctrl
 ) {
-    if (R <= 0 || D <= 0 || !(lr > 0.0f)) return 0;
+    if (R <= 0 || D <= 0 || (d_step_ctrl == nullptr && !(lr > 0.0f))) return 0;
     if ((size_t)(unsigned)R > (SIZE_MAX / sizeof(float)) / (size_t)(unsigned)D / 4ULL) return -2;
 
     size_t rd_floats = (size_t)(unsigned)R * (size_t)(unsigned)D;
@@ -4254,7 +4281,7 @@ int cuda_riemannian_muon_2d_step(
     }
 
     scar_muon_geodesic_retract_kernel<<<R, 128, 0, stream>>>(
-        d_poles, cur, d_null_mats, R, D, lr, nullptr, 0, d_row_scale
+        d_poles, cur, d_null_mats, R, D, lr, nullptr, 0, d_row_scale, nullptr, d_step_ctrl, 1.0f, 1
     );
     err = cudaGetLastError();
     if (tmp_alloc) {
@@ -5862,7 +5889,9 @@ __global__ void scar_l8_velocity_retract_kernel(
     int c_rows,
     float lr,
     const uint32_t* __restrict__ d_active_rows,
-    const float* d_w_in = nullptr           /* [c_rows, I] optional read-only input */
+    const float* d_w_in = nullptr,          /* [c_rows, I] optional read-only input */
+    const ScarStepControlBlock* __restrict__ d_step_ctrl = nullptr,
+    float ctrl_lr_scale = 1.0f
 ) {
     int rr = (int)blockIdx.x;
     int go = r0 + rr;
@@ -5871,7 +5900,10 @@ __global__ void scar_l8_velocity_retract_kernel(
     int tid = (int)threadIdx.x; /* 64 threads */
     float* w_out = d_w_inout + (size_t)rr * (size_t)I;
     const float* w_in = (d_w_in != nullptr) ? (d_w_in + (size_t)rr * (size_t)I) : w_out;
-    float lr_c = fminf(scar_dev_sanitize(lr), 2.0f);
+    float eff_lr = (d_step_ctrl != nullptr)
+        ? scar_l8_vel_lr_f32(scar_dev_ctrl_lr_e8(d_step_ctrl, 0.0f, ctrl_lr_scale))
+        : scar_dev_sanitize(lr);
+    float lr_c = fminf(scar_dev_sanitize(eff_lr), 2.0f);
     if ((d_active_rows != nullptr && d_active_rows[0] == 0u) || !(lr_c > 0.0f)) {
         if (d_w_in != nullptr && d_w_in != d_w_inout) {
             for (int col = tid; col < I; col += 64) {
@@ -6118,12 +6150,16 @@ __global__ void scar_uvv_commit_vernier_crystal_kernel(
     __half* __restrict__ d_mom_sc_f16 = nullptr,
     float* __restrict__ d_res_rot_scratch = nullptr,
     float lr = 0.05f,
-    const float* __restrict__ d_row_scales = nullptr
+    const float* __restrict__ d_row_scales = nullptr,
+    const ScarStepControlBlock* __restrict__ d_step_ctrl = nullptr,
+    float ctrl_lr_scale = 1.0f
 ) {
     int rr = (int)blockIdx.x;
     int go = r0 + rr;
     if (rr >= c_rows || go >= O) return;
     if (d_active_rows != nullptr && d_active_rows[0] == 0u) return;
+    const float eff_lr = scar_dev_ctrl_lr_e8(d_step_ctrl, lr, ctrl_lr_scale);
+    const uint64_t eff_step = scar_dev_ctrl_step_add(d_step_ctrl, step_count, 0ULL);
 
     int tid  = (int)threadIdx.x; /* 256 threads = 8 warps, 1 Block-64 per warp! */
     int warp = tid >> 5;
@@ -6263,10 +6299,10 @@ __global__ void scar_uvv_commit_vernier_crystal_kernel(
 
         if (vernier_bits == 0u) {
             float dither_amp = has_shells
-                ? fminf(SCAR_E8_MS_L8_DITHER_MAX_F32, 4.0f * fmaxf(scar_dev_sanitize(lr), 0.0f))
-                : fminf(0.25f, 8.0f * fmaxf(scar_dev_sanitize(lr), 0.0f));
-            s_wrot[warp][lane << 1]       = w_rot_b0 + d_rot0 + dither_amp * scar_dev_noble8_kronecker_dither(step_count, go, col0);
-            s_wrot[warp][(lane << 1) + 1] = w_rot_b1 + d_rot1 + dither_amp * scar_dev_noble8_kronecker_dither(step_count, go, col0 + 1);
+                ? fminf(SCAR_E8_MS_L8_DITHER_MAX_F32, 4.0f * fmaxf(scar_dev_sanitize(eff_lr), 0.0f))
+                : fminf(0.25f, 8.0f * fmaxf(scar_dev_sanitize(eff_lr), 0.0f));
+            s_wrot[warp][lane << 1]       = w_rot_b0 + d_rot0 + dither_amp * scar_dev_noble8_kronecker_dither(eff_step, go, col0);
+            s_wrot[warp][(lane << 1) + 1] = w_rot_b1 + d_rot1 + dither_amp * scar_dev_noble8_kronecker_dither(eff_step, go, col0 + 1);
             __syncwarp(SCAR_FULL_WARP_MASK);
 
             int my_jumped = 0;
@@ -6333,8 +6369,8 @@ __global__ void scar_uvv_commit_vernier_crystal_kernel(
             q_old1 = (int)v_i8[col0 + 1];
         }
 
-        float u01_0 = scar_dev_noble8_kronecker_dither(step_count, go, col0)     + 0.5f;
-        float u01_1 = scar_dev_noble8_kronecker_dither(step_count, go, col0 + 1) + 0.5f;
+        float u01_0 = scar_dev_noble8_kronecker_dither(eff_step, go, col0)     + 0.5f;
+        float u01_1 = scar_dev_noble8_kronecker_dither(eff_step, go, col0 + 1) + 0.5f;
         int q_uncl0 = q_old0 + scar_dev_quant_clamped_floor((d_rot0 / v_del) + u01_0, -512, 512);
         int q_uncl1 = q_old1 + scar_dev_quant_clamped_floor((d_rot1 / v_del) + u01_1, -512, 512);
 
@@ -6406,10 +6442,13 @@ __global__ void scar_uvv_update_tau_gamma_saddle_kernel(
     const float* __restrict__ d_g_gam,  /* [1] or NULL */
     float lr,
     int update_gamma,
-    const uint32_t* __restrict__ d_active_rows
+    const uint32_t* __restrict__ d_active_rows,
+    const ScarStepControlBlock* __restrict__ d_step_ctrl = nullptr,
+    float ctrl_lr_scale = 1.0f
 ) {
     if (threadIdx.x != 0) return;
-    float lr_c = fminf(scar_dev_sanitize(lr), 2.0f);
+    float eff_lr = scar_dev_ctrl_lr_e8(d_step_ctrl, lr, ctrl_lr_scale);
+    float lr_c = fminf(scar_dev_sanitize(eff_lr), 2.0f);
     if (!(lr_c > 0.0f)) return;
     if (d_active_rows != nullptr && d_active_rows[0] == 0u) return;
     float tau_old = scar_dev_sanitize(d_tau_gamma[0]);
@@ -6805,10 +6844,15 @@ __global__ void scar_uvv_apply_rational_c1_ternary_rows_kernel(
     uint64_t step_seed,
     float lr,
     float c1_tau,
-    const uint32_t* __restrict__ d_active_rows
+    const uint32_t* __restrict__ d_active_rows,
+    const ScarStepControlBlock* __restrict__ d_step_ctrl = nullptr,
+    float ctrl_lr_scale = 1.0f,
+    uint64_t ctrl_step_add = 0ULL
 ) {
     int rr = (int)blockIdx.x;
-    float lr_c = fminf(scar_dev_sanitize(lr), 2.0f);
+    float eff_lr = scar_dev_ctrl_lr_e8(d_step_ctrl, lr, ctrl_lr_scale);
+    uint64_t eff_seed = scar_dev_ctrl_step_add(d_step_ctrl, step_seed, ctrl_step_add);
+    float lr_c = fminf(scar_dev_sanitize(eff_lr), 2.0f);
     if (rr >= rows || cols < 1 || !(lr_c > 0.0f)) return;
     if (d_active_rows != nullptr && d_active_rows[0] == 0u) return;
 
@@ -6817,7 +6861,7 @@ __global__ void scar_uvv_apply_rational_c1_ternary_rows_kernel(
     const float* g_row = d_grad_rows + (size_t)rr * (size_t)cols;
     scar_dev_apply_rational_c1_ternary_row_common<64>(
         p_row, p_row, nullptr, nullptr, g_row,
-        cols, lr_c, c1_tau, tid, step_seed, row_offset + rr, 1
+        cols, lr_c, c1_tau, tid, eff_seed, row_offset + rr, 1
     );
 }
 
@@ -7920,7 +7964,9 @@ int cuda_uvv_step_local_tiled(
     size_t ext_x_rot_floats,
     uint16_t* d_shells_u16,
     int fast_1slice,
-    const ScarUvvGradAccum* grad_accum
+    const ScarUvvGradAccum* grad_accum,
+    const ScarStepControlBlock* d_step_ctrl,
+    float ctrl_lr_scale
 ) {
     if (!accum || N <= 0 || O <= 0 || I <= 0) return 0;
     if ((I & 63) != 0 || (uint32_t)I > accum->max_in_features) return -2;
@@ -7935,11 +7981,11 @@ int cuda_uvv_step_local_tiled(
             }
         }
     }
-    if (!use_ga && !(lr > 0.0f)) return 0;
+    if (!use_ga && d_step_ctrl == nullptr && !(lr > 0.0f)) return 0;
 
     const bool is_reset  = !use_ga || (grad_accum->micro_idx == 0u);
     const bool is_commit = !use_ga || (grad_accum->micro_idx + 1u == grad_accum->accum_k);
-    const bool do_commit_weights = is_commit && (lr > 0.0f);
+    const bool do_commit_weights = is_commit && (d_step_ctrl != nullptr || lr > 0.0f);
     const uint32_t* d_commit_active = use_ga ? grad_accum->d_active_micros : d_active_rows;
 
     int rc = scar_cuda_ensure_e8_lut_initialized_on_stream(stream);
@@ -8252,14 +8298,14 @@ int cuda_uvv_step_local_tiled(
 
             /* Wave 7A-4: Zero-copy out-of-place retract (eliminates D2D cudaMemcpyAsync!) + 256T 8-warp commit! */
             if (vernier_bits == 0u) {
-                float lr_l8_vel = fminf(0.35f, 3.5f * lr);
+                float lr_l8_vel = scar_l8_vel_lr_f32(lr);
                 scar_l8_velocity_retract_kernel<<<c_rows, 64, 0, stream>>>(
                     d_w_new, d_ns_dir, null_mats_ptr, d_mom_q, d_mom_sc_f16,
-                    O, I, r0, c_rows, lr_l8_vel, d_commit_active, d_tile_w_eff
+                    O, I, r0, c_rows, lr_l8_vel, d_commit_active, d_tile_w_eff, d_step_ctrl, ctrl_lr_scale
                 );
             } else {
                 scar_muon_geodesic_retract_kernel<<<c_rows, 128, 0, stream>>>(
-                    d_w_new, d_ns_dir, null_mats_ptr, c_rows, I, lr, d_commit_active, 1, nullptr, d_tile_w_eff
+                    d_w_new, d_ns_dir, null_mats_ptr, c_rows, I, lr, d_commit_active, 1, nullptr, d_tile_w_eff, d_step_ctrl, ctrl_lr_scale, 0
                 );
             }
 
@@ -8270,7 +8316,7 @@ int cuda_uvv_step_local_tiled(
                 d_codes_u8, d_shells_u16, d_vor, d_bp_f16, d_ap_f16, d_signs_in,
                 d_e8_flips_counter, vernier_bits, O, I, r_fast, r0, c_rows,
                 step_count, fast_blend, d_commit_active,
-                d_mom_q, d_mom_sc_f16, d_free_tile, lr, accum->d_row_scales
+                d_mom_q, d_mom_sc_f16, d_free_tile, lr, accum->d_row_scales, d_step_ctrl, ctrl_lr_scale
             );
         }
         r0 += c_rows;
@@ -8384,7 +8430,8 @@ int cuda_uvv_step_local_tiled(
             scar_uvv_apply_rational_c1_ternary_rows_kernel<<<r_chunk, 64, 0, stream>>>(
                 d_a_tern_2bit + (size_t)r0_s * i_q,
                 d_tile_grad_eff, r_chunk, I, I, r0_s,
-                step_count + 0xA17EULL, lr, SCAR_C1_TAU_E8_SCAR, d_active_rows
+                step_count + 0xA17EULL, lr, SCAR_C1_TAU_E8_SCAR, d_active_rows,
+                d_step_ctrl, ctrl_lr_scale, 0xA17EULL
             );
             ke = cudaGetLastError();
             return (ke != cudaSuccess) ? -((int)ke) : 0;
@@ -8470,7 +8517,8 @@ int cuda_uvv_step_local_tiled(
                 scar_uvv_apply_rational_c1_ternary_rows_kernel<<<o_cnt, 64, 0, stream>>>(
                     d_b_tern_2bit + (size_t)o0 * r_q,
                     gb_buf, o_cnt, r_s, r_s, o0,
-                    step_count + 0xB28FULL, lr, SCAR_C1_TAU_E8_SCAR, d_active_rows
+                    step_count + 0xB28FULL, lr, SCAR_C1_TAU_E8_SCAR, d_active_rows,
+                    d_step_ctrl, ctrl_lr_scale, 0xB28FULL
                 );
             }
             o0 += o_cnt;
@@ -8490,11 +8538,13 @@ int cuda_uvv_step_local_tiled(
             if (te != cudaSuccess) return cleanup_tern(te);
             scar_uvv_apply_rational_c1_ternary_rows_kernel<<<r_s, 64, 0, stream>>>(
                 d_a_tern_2bit, grad_accum->d_ga_acc, r_s, I, I, 0,
-                step_count + 0xA17EULL, lr, SCAR_C1_TAU_E8_SCAR, d_commit_active
+                step_count + 0xA17EULL, lr, SCAR_C1_TAU_E8_SCAR, d_commit_active,
+                d_step_ctrl, ctrl_lr_scale, 0xA17EULL
             );
             scar_uvv_apply_rational_c1_ternary_rows_kernel<<<O, 64, 0, stream>>>(
                 d_b_tern_2bit, grad_accum->d_gb_acc, O, r_s, r_s, 0,
-                step_count + 0xB28FULL, lr, SCAR_C1_TAU_E8_SCAR, d_commit_active
+                step_count + 0xB28FULL, lr, SCAR_C1_TAU_E8_SCAR, d_commit_active,
+                d_step_ctrl, ctrl_lr_scale, 0xB28FULL
             );
         }
         te = cudaGetLastError();
@@ -8505,7 +8555,7 @@ int cuda_uvv_step_local_tiled(
     if (do_commit_weights && d_tau_gamma != nullptr) {
         scar_uvv_update_tau_gamma_saddle_kernel<<<1, 1, 0, stream>>>(
             d_tau_gamma, accum->d_scalars + 0, has_gam_grad ? (accum->d_scalars + 1) : nullptr,
-            lr, has_gam_grad, d_commit_active
+            lr, has_gam_grad, d_commit_active, d_step_ctrl, ctrl_lr_scale
         );
     }
 
