@@ -1,6 +1,6 @@
 # Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`27` Estado 1 + `77` Estado 2 = `104` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`27` Estado 1 + `86` Estado 2 = `113` símbolos (`0` Estado 3)**
 
 ## Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
@@ -97,11 +97,20 @@
 | `cuda_nd_encode_2d_hook` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (hook CUDA de encode 2D de eigenmaps 3D `SCARNDv1`, `1×` local) |
 | `cuda_nd_decode_2d_hook` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (hook CUDA de decode 2D de eigenmaps 3D `SCARNDv1`, `1×` local) |
 | `scar_dev_block64_cholesky_inv_smem256` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (núcleo Block-64 Cholesky inverso `.shared` puro Lei 6, `2×` local em `e8_substrate.cu`) |
-| `scar_cuda_eval_flow_generators_and_mos` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (se outro motor CUDA orquestrar macro-ciclos) |
+| `scar_cuda_eval_flow_generators_and_mos_chunk` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (avaliador por pulse-chunk de geradores `FLOW + MoS`, compartilhado por fwd & bwd) |
 | `scar_cuda_run_flow_halfstep_fwd` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (se outro motor CUDA orquestrar macro-ciclos) |
 | `scar_cuda_run_flow_halfstep_bwd` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (se outro motor CUDA orquestrar macro-ciclos) |
 | `scar_cuda_run_mixer_fwd` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (se outro motor CUDA orquestrar macro-ciclos) |
 | `scar_cuda_run_mixer_bwd` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (se outro motor CUDA orquestrar macro-ciclos) |
+| `scar_chunk_active_count_kernel` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (kernel 1T Zero-Sync de contagem ativa por pulse-chunk, `4×` local) |
+| `scar_accum_ecnt_sat_kernel` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (acumulador saturante `int64->int32` de hits por especialista `MoS` entre pulse-chunks, `1×` local) |
+| `scar_cuda_compute_seq_arena_dims` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (dimensões/guardas overflow únicas compartilhadas por Fwd, Train e Estimator, `2×` local) |
+| `scar_cuda_push_cycle_fwd_scratch` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (layout único de scratch chunked dos macro-ciclos compartilhado por Fwd e Train, `2×` local) |
+| `scar_cuda_bind_cycle_fwd_ws` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (binder POD `ScarCudaCycleWorkspace` compartilhado por Fwd e Train, `2×` local) |
+| `scar_cuda_compute_fwd_arena_layout` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (layout de união disjunta do forward `M5.14a`, `1×` local) |
+| `scar_cuda_compute_train_arena_layout` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (layout de união disjunta + sub-união do treino compartilhado por `train_step_no_grad` e `estimate_train_arena_bytes`, `2×` local) |
+| `scar_mos_validate_base_dims` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (validador único de dimensões `MoS 2-bit` compartilhado por `fwd`/`bwd_accum`/`bwd_commit`/`bwd`, `4×` local) |
+| `scar_mos_compute_gq_bytes` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (cálculo overflow-safe de bytes de `d_mos_gq` compartilhado por `bwd_accum`/`bwd_commit`/`bwd`, `3×` local) |
 | `scar_sinkhorn_update_dual_kernel` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/cayley_mos_grouped.cu` (se outro pipeline CUDA usar re-basin Sinkhorn) |
 | `scar_sinkhorn_extract_bijective_perm_kernel` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/cayley_mos_grouped.cu` (extrator de permutação bijetiva `0 B` SMEM via `d_used_r/c` arena, `1×` local) |
 | `scar_mos_gather_permuted_kernel` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (kernel template `<typename T>` unificado de gather permutado `Sinkhorn-Perm`, `1` TU local) |

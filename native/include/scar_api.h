@@ -612,8 +612,10 @@ void scar_titan_cuda_free(ScarTitanCudaEngine* eng);
 int  scar_titan_cuda_bus_state_init(const ScarTitanCudaEngine* eng, uint32_t batch_size, ScarBusStateO1* out_st);
 int  scar_titan_cuda_bus_state_reset_lanes_async(ScarTitanCudaEngine* eng, ScarBusStateO1* state, const uint8_t* lane_reset_mask, uint32_t B);
 int  scar_titan_cuda_set_enable_p1(ScarTitanCudaEngine* eng, uint32_t enable_p1);
+int  scar_titan_cuda_set_cycle_chunk_pulses(ScarTitanCudaEngine* eng, uint32_t chunk_pulses);
 int  scar_titan_cuda_wake_high_kappa_mos(ScarTitanCudaEngine* eng);
 size_t scar_titan_cuda_seq_arena_bytes(const ScarTitanCudaEngine* eng);
+size_t scar_titan_cuda_estimate_train_arena_bytes(const ScarTitanCudaEngine* eng, uint32_t B, uint32_t T);
 void scar_titan_cuda_bus_state_free(ScarBusStateO1* st);
 
 /* Zero-Sync, Zero-Autograd (@no_grad), Unpruned Titan CUDA Training Step */

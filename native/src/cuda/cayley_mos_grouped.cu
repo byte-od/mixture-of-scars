@@ -1406,6 +1406,53 @@ __global__ void scar_mos_grouped_2bit_exec_fwd_kernel(
     }
 }
 
+/* Single-source MoS grouped 2-bit dimension validation & gq workspace byte calculation */
+static inline int scar_mos_validate_base_dims(
+    int M_act,
+    int d_cond,
+    int d_bus,
+    int d_target,
+    int E,
+    int K,
+    int r_m,
+    int check_mk
+) {
+    if (d_cond <= 0 || d_bus <= 0 || d_target <= 0 ||
+        d_target > INT32_MAX - 512 || d_cond > (INT32_MAX - 512) - d_bus ||
+        E <= 0 || E > INT32_MAX - 128 || r_m <= 0) {
+        return -2;
+    }
+    if (check_mk) {
+        if (M_act <= 0 || K <= 0 || K > INT32_MAX - 128 ||
+            (uint64_t)(unsigned)M_act * (uint64_t)(unsigned)K > (uint64_t)INT32_MAX ||
+            (uint64_t)(unsigned)K * (uint64_t)(unsigned)r_m > (uint64_t)INT32_MAX) {
+            return -2;
+        }
+    }
+    return 0;
+}
+
+static inline int scar_mos_compute_gq_bytes(
+    int d_cond,
+    int d_bus,
+    int d_target,
+    int E,
+    int r_m,
+    size_t* out_bytes
+) {
+    int d_in = d_cond + d_bus;
+    size_t dt2 = 0u, gq_floats = 0u, er_tot = 0u, total_gq_floats = 0u, total_gq_bytes = 0u;
+    if (scar_checked_mul_sz((size_t)d_target, 2u, &dt2) != 0 ||
+        scar_checked_add_sz(dt2, (size_t)d_in, &gq_floats) != 0 ||
+        scar_checked_mul_sz((size_t)E, (size_t)r_m, &er_tot) != 0 ||
+        scar_checked_mul_sz(er_tot, gq_floats, &total_gq_floats) != 0 ||
+        scar_checked_mul_sz(total_gq_floats, sizeof(float), &total_gq_bytes) != 0) {
+        return -2;
+    }
+    if (out_bytes) *out_bytes = total_gq_bytes;
+    return 0;
+}
+
 int cuda_mos_grouped_2bit_fwd(
     const float* d_h_cond,
     const float* d_bus_ctx,
@@ -1439,11 +1486,7 @@ int cuda_mos_grouped_2bit_fwd(
     int dual_cone
 ) {
     if (M_act <= 0 || E <= 0 || K <= 0 || r_m <= 0) return 0;
-    if (d_cond <= 0 || d_bus <= 0 || d_target <= 0 ||
-        d_target > INT32_MAX - 512 || d_cond > (INT32_MAX - 512) - d_bus ||
-        E > INT32_MAX - 128 || K > INT32_MAX - 128 ||
-        (uint64_t)(unsigned)M_act * (uint64_t)(unsigned)K > (uint64_t)INT32_MAX ||
-        (uint64_t)(unsigned)K * (uint64_t)(unsigned)r_m > (uint64_t)INT32_MAX) {
+    if (scar_mos_validate_base_dims(M_act, d_cond, d_bus, d_target, E, K, r_m, 1) != 0) {
         return -2;
     }
 
@@ -1562,7 +1605,9 @@ __global__ void scar_mos_grouped_2bit_accum_bwd_parallel_kernel(
     int E,
     int K,
     int r_m,
-    int dual_cone
+    int dual_cone,
+    uint32_t cap_denom_mult,
+    const uint32_t* __restrict__ d_N_active
 ) {
     int e = (int)blockIdx.x;
     if (e >= E || d_cond <= 0 || d_bus <= 0 || d_target <= 0 || d_target > INT32_MAX - 512 || d_cond > (INT32_MAX - 512) - d_bus || K <= 0 || r_m <= 0) return;
@@ -1590,8 +1635,10 @@ __global__ void scar_mos_grouped_2bit_accum_bwd_parallel_kernel(
     float gam_e = fminf(fmaxf(raw_gam_e, 0.0f), SCAR_MOS_GAMMA_READ_MAX);
     size_t denom_kr = 2ULL * (size_t)K * (size_t)r_m;
     size_t n_chunks = ((size_t)cnt + 31ULL) / 32ULL;
+    double eff_chunks_d = (double)((n_chunks > 0ULL) ? n_chunks : 1ULL) *
+                          (double)((cap_denom_mult > 0u) ? cap_denom_mult : 1u);
     double atomic_cap_kr    = scar_dev_atomic_grad_cap_f64((double)denom_kr, SCAR_CUDA_ATOMIC_GRAD_CAP_FRAC_HI_F64);
-    double atomic_cap_chunk = scar_dev_atomic_grad_cap_f64((double)((n_chunks > 0ULL) ? n_chunks : 1ULL), SCAR_CUDA_ATOMIC_GRAD_CAP_FRAC_HI_F64);
+    double atomic_cap_chunk = scar_dev_atomic_grad_cap_f64(eff_chunks_d, SCAR_CUDA_ATOMIC_GRAD_CAP_FRAC_HI_F64);
     float inv_sqrt_ab = rsqrtf((float)d_in);
     float inv_sig_t = scar_dev_ternary_inv_sigma_f32((uint32_t)d_target);
     float inv_sig_i = scar_dev_ternary_inv_sigma_f32((uint32_t)d_in);
@@ -1643,7 +1690,7 @@ __global__ void scar_mos_grouped_2bit_accum_bwd_parallel_kernel(
 
         /* Phase A: Load chunk metadata & compute token inv_hcn + cos_e ONCE per token (not r_m times!) */
         scar_dev_mos_load_chunk_meta_128(
-            d_sorted_pair_idx, d_topk_gates, nullptr, off0, idx0, cnt_chunk, M_act, K,
+            d_sorted_pair_idx, d_topk_gates, d_N_active, off0, idx0, cnt_chunk, M_act, K,
             s_m, s_kslot, s_rt_g, tid
         );
         if (tid < 32) {
@@ -2283,6 +2330,124 @@ __global__ void scar_mos_grouped_2bit_c1_update_kernel(
     }
 }
 
+int cuda_mos_grouped_2bit_bwd_accum(
+    const float* d_h_cond,
+    const float* d_bus_ctx,
+    const float* d_mos_poles,
+    const float* d_mos_kg,
+    const uint8_t* d_mos_u_2bit,
+    const uint8_t* d_mos_a_2bit,
+    const uint8_t* d_mos_b_2bit,
+    const float* d_topk_gates,
+    const int32_t* d_expert_counts,
+    const int32_t* d_expert_offsets,
+    const int32_t* d_sorted_pair_idx,
+    const float* d_gu_mos,
+    const float* d_gv_mos,
+    float* d_gh_cond_out,
+    float* d_gbus_ctx_out,
+    float* d_gpoles_out,
+    float* d_gkg_out,
+    const float* d_mos_latent_u,
+    const float* d_mos_latent_a,
+    const float* d_mos_latent_b,
+    float* d_mos_gq_ws,
+    int zero_gq,
+    uint32_t cap_denom_mult,
+    float c1_tau,
+    int M_act,
+    int d_cond,
+    int d_bus,
+    int d_target,
+    int E,
+    int K,
+    int r_m,
+    cudaStream_t stream,
+    int dual_cone,
+    const uint32_t* d_N_active
+) {
+    if (M_act <= 0 || E <= 0 || K <= 0 || r_m <= 0) return 0;
+    if (!d_mos_gq_ws || !d_expert_counts || !d_expert_offsets || !d_sorted_pair_idx) return -2;
+    if (scar_mos_validate_base_dims(M_act, d_cond, d_bus, d_target, E, K, r_m, 1) != 0) {
+        return -2;
+    }
+
+    size_t total_gq_bytes = 0u;
+    if (scar_mos_compute_gq_bytes(d_cond, d_bus, d_target, E, r_m, &total_gq_bytes) != 0) {
+        return -2;
+    }
+    if (zero_gq != 0) {
+        SCAR_CUDA_CHECK(cudaMemsetAsync(d_mos_gq_ws, 0, total_gq_bytes, stream));
+    }
+
+    size_t total_mk = (size_t)M_act * (size_t)K;
+    size_t chunks_mk = (total_mk + 31ULL) / 32ULL;
+    uint32_t gy_chunks = (chunks_mk > 65535ULL) ? 65535u : ((chunks_mk > 0ULL) ? (uint32_t)chunks_mk : 1u);
+    uint32_t eff_cap_mult = (cap_denom_mult > 0u) ? cap_denom_mult : 1u;
+
+    scar_mos_grouped_2bit_accum_bwd_parallel_kernel<<<dim3((uint32_t)E, gy_chunks, 1u), 128, 0, stream>>>(
+        d_h_cond, d_bus_ctx, d_mos_poles, d_mos_kg,
+        d_mos_u_2bit, d_mos_a_2bit, d_mos_b_2bit,
+        d_topk_gates, d_expert_counts, d_expert_offsets, d_sorted_pair_idx,
+        d_gu_mos, d_gv_mos,
+        d_gh_cond_out, d_gbus_ctx_out, d_gpoles_out, d_gkg_out,
+        d_mos_latent_u, d_mos_latent_a, d_mos_latent_b,
+        d_mos_gq_ws, c1_tau, M_act, d_cond, d_bus, d_target, E, K, r_m,
+        dual_cone, eff_cap_mult, d_N_active
+    );
+    SCAR_CUDA_CHECK(cudaGetLastError());
+    return 0;
+}
+
+int cuda_mos_grouped_2bit_bwd_commit(
+    const uint8_t* d_mos_u_2bit,
+    const uint8_t* d_mos_a_2bit,
+    const uint8_t* d_mos_b_2bit,
+    const int32_t* d_expert_counts,
+    const float* d_mos_gq_ws,
+    uint8_t* d_mos_u_upd_2bit,
+    uint8_t* d_mos_a_upd_2bit,
+    uint8_t* d_mos_b_upd_2bit,
+    float* d_mos_latent_u,
+    float* d_mos_latent_a,
+    float* d_mos_latent_b,
+    float lr_mos,
+    float c1_tau,
+    int d_cond,
+    int d_bus,
+    int d_target,
+    int E,
+    int r_m,
+    cudaStream_t stream,
+    float* d_gtan_u_out,
+    float* d_gtan_a_out,
+    float* d_gtan_b_out,
+    uint64_t step_seed
+) {
+    if (E <= 0 || r_m <= 0) return 0;
+    if (!d_mos_gq_ws || !d_expert_counts) return -2;
+    if (scar_mos_validate_base_dims(1, d_cond, d_bus, d_target, E, 1, r_m, 0) != 0) {
+        return -2;
+    }
+    if (scar_mos_compute_gq_bytes(d_cond, d_bus, d_target, E, r_m, nullptr) != 0) {
+        return -2;
+    }
+    if (d_mos_u_upd_2bit || d_mos_a_upd_2bit || d_mos_b_upd_2bit ||
+        d_gtan_u_out || d_gtan_a_out || d_gtan_b_out) {
+        uint32_t gy_rm = ((uint32_t)r_m > 65535u) ? 65535u : (uint32_t)r_m;
+        scar_mos_grouped_2bit_c1_update_kernel<<<dim3((uint32_t)E, gy_rm, 1u), 128, 0, stream>>>(
+            d_mos_u_2bit, d_mos_a_2bit, d_mos_b_2bit,
+            d_expert_counts, d_mos_gq_ws,
+            d_mos_u_upd_2bit, d_mos_a_upd_2bit, d_mos_b_upd_2bit,
+            d_mos_latent_u, d_mos_latent_a, d_mos_latent_b,
+            d_gtan_u_out, d_gtan_a_out, d_gtan_b_out,
+            lr_mos, c1_tau, d_cond, d_bus, d_target, E, r_m, step_seed
+        );
+        SCAR_CUDA_CHECK(cudaGetLastError());
+    }
+    return 0;
+}
+
 int cuda_mos_grouped_2bit_bwd(
     const float* d_h_cond,
     const float* d_bus_ctx,
@@ -2333,21 +2498,12 @@ int cuda_mos_grouped_2bit_bwd(
     (void)d_v_mos;
     (void)d_mos_inv_r;
     if (M_act <= 0 || E <= 0 || K <= 0 || r_m <= 0) return 0;
-    if (d_cond <= 0 || d_bus <= 0 || d_target <= 0 ||
-        d_target > INT32_MAX - 512 || d_cond > (INT32_MAX - 512) - d_bus ||
-        E > INT32_MAX - 128 || K > INT32_MAX - 128 ||
-        (uint64_t)(unsigned)M_act * (uint64_t)(unsigned)K > (uint64_t)INT32_MAX ||
-        (uint64_t)(unsigned)K * (uint64_t)(unsigned)r_m > (uint64_t)INT32_MAX) {
+    if (scar_mos_validate_base_dims(M_act, d_cond, d_bus, d_target, E, K, r_m, 1) != 0) {
         return -2;
     }
 
-    int d_in = d_cond + d_bus;
-    size_t dt2 = 0u, gq_floats = 0u, er_tot = 0u, total_gq_floats = 0u, total_gq_bytes = 0u;
-    if (scar_checked_mul_sz((size_t)d_target, 2u, &dt2) != 0 ||
-        scar_checked_add_sz(dt2, (size_t)d_in, &gq_floats) != 0 ||
-        scar_checked_mul_sz((size_t)E, (size_t)r_m, &er_tot) != 0 ||
-        scar_checked_mul_sz(er_tot, gq_floats, &total_gq_floats) != 0 ||
-        scar_checked_mul_sz(total_gq_floats, sizeof(float), &total_gq_bytes) != 0) {
+    size_t total_gq_bytes = 0u;
+    if (scar_mos_compute_gq_bytes(d_cond, d_bus, d_target, E, r_m, &total_gq_bytes) != 0) {
         return -2;
     }
 
@@ -2357,48 +2513,35 @@ int cuda_mos_grouped_2bit_bwd(
         SCAR_CUDA_CHECK(scar_cuda_malloc_async((void**)&d_gq_alloc, total_gq_bytes, stream));
         d_gq = d_gq_alloc;
     }
-    cudaError_t err = cudaMemsetAsync(d_gq, 0, total_gq_bytes, stream);
-    if (err != cudaSuccess) {
-        if (d_gq_alloc) (void)scar_cuda_free_async(d_gq_alloc, stream);
-        SCAR_CUDA_CHECK(err);
-    }
 
-    size_t total_mk = (size_t)M_act * (size_t)K;
-    size_t chunks_mk = (total_mk + 31ULL) / 32ULL;
-    uint32_t gy_chunks = (chunks_mk > 65535ULL) ? 65535u : ((chunks_mk > 0ULL) ? (uint32_t)chunks_mk : 1u);
-
-    scar_mos_grouped_2bit_accum_bwd_parallel_kernel<<<dim3((uint32_t)E, gy_chunks, 1u), 128, 0, stream>>>(
+    int rc = cuda_mos_grouped_2bit_bwd_accum(
         d_h_cond, d_bus_ctx, d_mos_poles, d_mos_kg,
         d_mos_u_2bit, d_mos_a_2bit, d_mos_b_2bit,
         d_topk_gates, d_expert_counts, d_expert_offsets, d_sorted_pair_idx,
         d_gu_mos, d_gv_mos,
         d_gh_cond_out, d_gbus_ctx_out, d_gpoles_out, d_gkg_out,
         d_mos_latent_u, d_mos_latent_a, d_mos_latent_b,
-        d_gq, c1_tau, M_act, d_cond, d_bus, d_target, E, K, r_m, dual_cone
+        d_gq, 1, 1u, c1_tau, M_act, d_cond, d_bus, d_target, E, K, r_m,
+        stream, dual_cone, nullptr
     );
-    err = cudaGetLastError();
-
-    if (err == cudaSuccess &&
-        (d_mos_u_upd_2bit || d_mos_a_upd_2bit || d_mos_b_upd_2bit ||
-         d_gtan_u_out || d_gtan_a_out || d_gtan_b_out)) {
-        uint32_t gy_rm = ((uint32_t)r_m > 65535u) ? 65535u : (uint32_t)r_m;
-        scar_mos_grouped_2bit_c1_update_kernel<<<dim3((uint32_t)E, gy_rm, 1u), 128, 0, stream>>>(
+    if (rc == 0) {
+        rc = cuda_mos_grouped_2bit_bwd_commit(
             d_mos_u_2bit, d_mos_a_2bit, d_mos_b_2bit,
             d_expert_counts, d_gq,
             d_mos_u_upd_2bit, d_mos_a_upd_2bit, d_mos_b_upd_2bit,
             d_mos_latent_u, d_mos_latent_a, d_mos_latent_b,
-            d_gtan_u_out, d_gtan_a_out, d_gtan_b_out,
-            lr_mos, c1_tau, d_cond, d_bus, d_target, E, r_m, step_seed
+            lr_mos, c1_tau, d_cond, d_bus, d_target, E, r_m,
+            stream, d_gtan_u_out, d_gtan_a_out, d_gtan_b_out, step_seed
         );
-        err = cudaGetLastError();
     }
 
     if (d_gq_alloc) {
         cudaError_t free_err = scar_cuda_free_async(d_gq_alloc, stream);
-        if (err == cudaSuccess) err = free_err;
+        if (rc == 0 && free_err != cudaSuccess) {
+            SCAR_CUDA_CHECK(free_err);
+        }
     }
-    SCAR_CUDA_CHECK(err);
-    return 0;
+    return rc;
 }
 
 /* ============================================================================

@@ -1,6 +1,6 @@
 # Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`105` Estado 1 + `21` Estado 2 = `126` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`107` Estado 1 + `21` Estado 2 = `128` símbolos (`0` Estado 3)**
 
 ## Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
@@ -91,6 +91,8 @@
 | `scar_metal_engine_get_config` | `native/include/scar_api.h` | C11 / ObjC++ | Acessor TOCTOU-free da configuração carregada em `ScarMetalEngine` |
 | `scar_titan_cuda_engine_get_config` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Acessor TOCTOU-free da configuração carregada em `ScarTitanCudaEngine` |
 | `scar_titan_cuda_set_exec_thresholds` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Configurador fail-closed Zero-Sync de limiares `F2`/`Gate G0/S1/S2` em `ScarTitanCudaEngine` |
+| `scar_titan_cuda_set_cycle_chunk_pulses` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Configurador fail-closed do teto de pulse-chunking dos Estágios 4 & 7 (`M5.14a`, `0` = default `4096u`) |
+| `scar_titan_cuda_estimate_train_arena_bytes` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Estimador exato sem alocação da arena de treino via `scar_cuda_compute_train_arena_layout` (`M5.14a`) |
 | `scar_sci2d_config_validate_tolerances` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Validador fail-closed de `max_rel_err` e `abs_tolerance` |
 | `scar_szr6_inspect_version` | `native/include/scar_codec_internal.h` | C11 / C++20 | Discriminador único `SZR6 v1` (`<f4`) vs `SZR6 v2` (`N-D`) |
 | `scar_zarr3_nd_verify_v2_bytes` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Verificador fail-closed Lei 1 de container `SZR6 v2` |

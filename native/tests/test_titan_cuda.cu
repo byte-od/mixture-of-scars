@@ -11420,9 +11420,279 @@ static void run_gate11_17_titan_phase1_cuda(void) {
                 causal_ok ? 1 : 0, max_c_diff, p1_ok ? 1 : 0, biorth_ok ? 1 : 0, bio_cos, no3d_ok ? 1 : 0);
 }
 
+static void run_gate11_18_pulse_chunking_m514a_cuda(void) {
+    printf("\n--- [Gate 11.18] M5.14a Pulse-Chunking Stages 4&7, MoS Accum/Commit & Disjoint Stage Union ---\n");
+    const char* seed =
+        "Pulse chunking preserves exact reversible Cayley-Woodbury symplectic flow, "
+        "grouped 2-bit MoS accum/commit invariance, and O(1) SCache delta_bytes==0.\n";
+    const size_t seed_len = strlen(seed);
+
+    /* 11.18a: Forward bit-exact parity (max_abs_diff == 0.0f) across chunk=4096, chunk=37 (non-divisor), chunk=1,
+     * with non-square df=128 != dw=192, M=2, MoS (dual_cone=0 & 1), MIX_W/F, and active Gate G0/S1/S2! */
+    bool fwd_ok = true;
+    float max_fwd_diff = 0.0f;
+    for (uint32_t dc = 0u; dc <= 1u; ++dc) {
+        ScarEngineConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.vocab_size           = 256u;
+        cfg.d_form               = 128u;
+        cfg.d_world              = 192u;
+        cfg.d_bus                = 128u;
+        cfg.d_key                = 64u;
+        cfg.num_subspaces        = 2u;
+        cfg.num_cycles           = 2u;
+        cfg.base_rank            = 2u;
+        cfg.scar_rank            = 4u;
+        cfg.num_mos_experts      = 4u;
+        cfg.mos_top_k            = 2u;
+        cfg.mos_rank             = 2u;
+        cfg.enable_mos_dual_cone = dc;
+        cfg.enable_point_3d      = 0u;
+        cfg.enable_p1_contrastive = 0u;
+        cfg.lean_mode            = 0u;
+        cfg.f2_coalesce_theta    = 0.0f;
+        cfg.f2_max_patch_bytes   = 1u;
+        cfg.s1_g0_theta          = 0.35f;
+        cfg.s2_surprise_theta    = 0.90f;
+        cfg.vacuum_kappa         = -0.50f;
+        cfg.wy_chunk_size        = 16u;
+        cfg.vernier_bits         = 8u;
+        cfg.fast_scar_rank       = 4u;
+
+        ScarTitanCudaEngine* eng = nullptr;
+        if (scar_titan_cuda_init_from_t0(&cfg, (const uint8_t*)seed, seed_len, nullptr, &eng) != 0 || !eng) {
+            fwd_ok = false;
+            break;
+        }
+        const uint32_t B = 2u, T = 64u, V = cfg.vocab_size;
+        std::vector<uint8_t> seq((size_t)B * T, 0u);
+        for (size_t i = 0; i < seq.size(); ++i) seq[i] = (uint8_t)seed[i % seed_len];
+        std::vector<float> l_ref((size_t)B * T * V, 0.0f), l_c37((size_t)B * T * V, 0.0f), l_c1((size_t)B * T * V, 0.0f);
+        std::vector<uint8_t> a_ref((size_t)B * T, 0u), a_c37((size_t)B * T, 0u), a_c1((size_t)B * T, 0u);
+
+        auto run_fwd_cfg = [&](uint32_t c_sz, std::vector<float>& logits, std::vector<uint8_t>& acts) -> bool {
+            ScarBusStateO1 st;
+            memset(&st, 0, sizeof(st));
+            if (scar_titan_cuda_set_cycle_chunk_pulses(eng, c_sz) != 0) return false;
+            if (scar_titan_cuda_bus_state_init(eng, B, &st) != 0) return false;
+            size_t b0 = st.total_allocated_bytes;
+            int rc = scar_titan_cuda_forward_sequence(eng, &st, seq.data(), B, T, logits.data(), nullptr, acts.data(), nullptr);
+            size_t b1 = st.total_allocated_bytes;
+            scar_titan_cuda_bus_state_free(&st);
+            return (rc == 0 && b0 == b1);
+        };
+
+        if (!run_fwd_cfg(4096u, l_ref, a_ref) ||
+            !run_fwd_cfg(37u,   l_c37, a_c37) ||
+            !run_fwd_cfg(1u,    l_c1,  a_c1)) {
+            fwd_ok = false;
+        } else {
+            for (size_t i = 0; i < l_ref.size(); ++i) {
+                float d37 = fabsf(l_ref[i] - l_c37[i]);
+                float d1  = fabsf(l_ref[i] - l_c1[i]);
+                if (!isfinite(l_ref[i]) || !isfinite(l_c37[i]) || !isfinite(l_c1[i])) { fwd_ok = false; break; }
+                if (d37 > max_fwd_diff) max_fwd_diff = d37;
+                if (d1  > max_fwd_diff) max_fwd_diff = d1;
+            }
+            for (size_t i = 0; i < a_ref.size(); ++i) {
+                if (a_ref[i] != a_c37[i] || a_ref[i] != a_c1[i]) { fwd_ok = false; break; }
+            }
+        }
+        scar_titan_cuda_free(eng);
+    }
+    if (max_fwd_diff > 1e-6f) fwd_ok = false;
+
+    /* 11.18b + 11.18c: Full Zero-Sync train_step_no_grad parity (unchunked vs chunk=37, 2 steps + ATLS,
+     * df=128 != dw=192, Gate G0/S1/S2 active -> tests o_c_ecnt_tot), live arena shrinkage, exact estimate parity,
+     * fail-closed API checks, and target Titan-1024/1536 arena budgets! */
+    bool train_ok = false;
+    bool arena_ok = false;
+    bool api_ok   = false;
+    double post_train_cos = 0.0;
+    size_t est_1024_dk64 = 0u, est_1024_dk1024 = 0u, est_1536_dk1536 = 0u;
+    size_t live_ref = 0u, live_chk = 0u;
+    {
+        ScarEngineConfig cfg;
+        memset(&cfg, 0, sizeof(cfg));
+        cfg.vocab_size            = 256u;
+        cfg.d_form                = 128u;
+        cfg.d_world               = 192u;
+        cfg.d_bus                 = 128u;
+        cfg.d_key                 = 64u;
+        cfg.num_subspaces         = 2u;
+        cfg.num_cycles            = 2u;
+        cfg.base_rank             = 2u;
+        cfg.scar_rank             = 4u;
+        cfg.num_mos_experts       = 4u;
+        cfg.mos_top_k             = 2u;
+        cfg.mos_rank              = 2u;
+        cfg.enable_mos_dual_cone  = 1u;
+        cfg.enable_point_3d       = 0u;
+        cfg.enable_p1_contrastive = 0u;
+        cfg.lean_mode             = 0u;
+        cfg.f2_coalesce_theta     = 0.0f;
+        cfg.f2_max_patch_bytes    = 1u;
+        cfg.s1_g0_theta           = 0.35f;
+        cfg.s2_surprise_theta     = 0.90f;
+        cfg.vacuum_kappa          = -0.50f;
+        cfg.wy_chunk_size         = 16u;
+        cfg.vernier_bits          = 8u;
+        cfg.fast_scar_rank        = 4u;
+
+        char p_init[256];
+        if (scar_fmt_tmp_path(p_init, sizeof(p_init), "scar_g1118_init_%d.sfield.scar", (int)getpid()) == 0) {
+            unlink(p_init);
+            ScarTitanCudaEngine* e_seed = nullptr;
+            if (scar_titan_cuda_init_from_t0(&cfg, (const uint8_t*)seed, seed_len, nullptr, &e_seed) == 0 && e_seed) {
+                int rc_exp = scar_titan_cuda_anneal_and_export_v9(e_seed, p_init);
+                scar_titan_cuda_free(e_seed);
+                if (rc_exp == 0) {
+                    ScarTitanCudaEngine *e_ref = nullptr, *e_chk = nullptr, *e_crys = nullptr;
+                    if (scar_titan_cuda_load_plastic_v9(p_init, nullptr, 8u, 4u, &e_ref) == 0 && e_ref &&
+                        scar_titan_cuda_load_plastic_v9(p_init, nullptr, 8u, 4u, &e_chk) == 0 && e_chk &&
+                        scar_titan_cuda_load_crystal_mmap(p_init, nullptr, &e_crys) == 0 && e_crys) {
+                        const uint32_t B = 2u, T = 64u, V = cfg.vocab_size;
+                        std::vector<uint8_t> seq((size_t)B * T, 0u), ooc((size_t)B * T, 0u);
+                        for (size_t i = 0; i < seq.size(); ++i) seq[i] = (uint8_t)seed[i % seed_len];
+
+                        /* Restore exact runtime execution thresholds (not serialized in v9) so >= 2 non-empty chunks execute */
+                        bool thr_ok =
+                            (scar_titan_cuda_set_exec_thresholds(e_ref, 0.0f, 1u, 0.05f, 0.25f) == 0) &&
+                            (scar_titan_cuda_set_exec_thresholds(e_chk, 0.0f, 1u, 0.05f, 0.25f) == 0) &&
+                            (scar_titan_cuda_set_enable_p1(e_ref, 0u) == 0) &&
+                            (scar_titan_cuda_set_enable_p1(e_chk, 0u) == 0);
+
+                        /* Fail-closed API, crystal_mmap estimator parity & DRY helper checks */
+                        api_ok = thr_ok &&
+                            (scar_cuda_effective_cycle_chunk_pulses(0u, 37u) == 0u) &&
+                            (scar_cuda_effective_cycle_chunk_pulses(128u, 0u) == 128u) &&
+                            (scar_cuda_effective_cycle_chunk_pulses(8192u, 0u) == SCAR_CUDA_CYCLE_CHUNK_PULSES_DEFAULT) &&
+                            (scar_cuda_effective_cycle_chunk_pulses(128u, 37u) == 37u) &&
+                            (scar_cuda_effective_cycle_chunk_pulses(128u, 99999u) == 128u) &&
+                            (scar_titan_cuda_set_cycle_chunk_pulses(nullptr, 37u) == -1) &&
+                            (scar_titan_cuda_set_cycle_chunk_pulses(e_chk, (uint32_t)INT32_MAX + 1u) == -2) &&
+                            (scar_titan_cuda_estimate_train_arena_bytes(nullptr, B, T) == 0u) &&
+                            (scar_titan_cuda_estimate_train_arena_bytes(e_chk, 0u, T) == 0u) &&
+                            (scar_titan_cuda_estimate_train_arena_bytes(e_chk, 65536u, 65536u) == 0u) &&
+                            (scar_titan_cuda_estimate_train_arena_bytes(e_crys, B, T) ==
+                             scar_titan_cuda_estimate_train_arena_bytes(e_ref, B, T)) &&
+                            (cuda_mos_grouped_2bit_bwd_accum(
+                                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                nullptr, 0, 1u, 0.25f, 4, 64, 64, 64, 2, 1, 2, 0, 0, nullptr) == -2) &&
+                            (cuda_mos_grouped_2bit_bwd_commit(
+                                nullptr, nullptr, nullptr, nullptr, nullptr,
+                                nullptr, nullptr, nullptr, nullptr, nullptr, nullptr,
+                                0.01f, 0.25f, 64, 64, 64, 2, 2, 0, nullptr, nullptr, nullptr, 0ULL) == -2);
+
+                        ScarBusStateO1 st_ref, st_chk;
+                        memset(&st_ref, 0, sizeof(st_ref));
+                        memset(&st_chk, 0, sizeof(st_chk));
+                        if (scar_titan_cuda_set_cycle_chunk_pulses(e_ref, 4096u) == 0 &&
+                            scar_titan_cuda_set_cycle_chunk_pulses(e_chk, 37u) == 0 &&
+                            scar_titan_cuda_bus_state_init(e_ref, B, &st_ref) == 0 &&
+                            scar_titan_cuda_bus_state_init(e_chk, B, &st_chk) == 0) {
+                            size_t est_ref = scar_titan_cuda_estimate_train_arena_bytes(e_ref, B, T);
+                            size_t est_chk = scar_titan_cuda_estimate_train_arena_bytes(e_chk, B, T);
+                            size_t sc0_r = st_ref.total_allocated_bytes;
+                            size_t sc0_c = st_chk.total_allocated_bytes;
+                            ScarTitanStepMetrics m1_r, m1_c, m2_r, m2_c;
+                            memset(&m1_r, 0, sizeof(m1_r)); memset(&m1_c, 0, sizeof(m1_c));
+                            memset(&m2_r, 0, sizeof(m2_r)); memset(&m2_c, 0, sizeof(m2_c));
+                            int ok_steps =
+                                (scar_titan_cuda_train_step_no_grad(e_ref, &st_ref, seq.data(), ooc.data(), B, T, 0.01f, 0.01f, 0, 0) == 0) &&
+                                (scar_titan_cuda_flush_metrics(e_ref, &m1_r) == 0) &&
+                                (scar_titan_cuda_train_step_no_grad(e_chk, &st_chk, seq.data(), ooc.data(), B, T, 0.01f, 0.01f, 0, 0) == 0) &&
+                                (scar_titan_cuda_flush_metrics(e_chk, &m1_c) == 0) &&
+                                (scar_titan_cuda_train_step_no_grad(e_ref, &st_ref, seq.data(), ooc.data(), B, T, 0.01f, 0.01f, 1, 0) == 0) &&
+                                (scar_titan_cuda_flush_metrics(e_ref, &m2_r) == 0) &&
+                                (scar_titan_cuda_train_step_no_grad(e_chk, &st_chk, seq.data(), ooc.data(), B, T, 0.01f, 0.01f, 1, 0) == 0) &&
+                                (scar_titan_cuda_flush_metrics(e_chk, &m2_c) == 0);
+                            live_ref = scar_titan_cuda_seq_arena_bytes(e_ref);
+                            live_chk = scar_titan_cuda_seq_arena_bytes(e_chk);
+                            if (ok_steps &&
+                                m1_r.compacted_pulses == B * T &&
+                                m1_r.compacted_pulses > m1_r.g0_bypassed_pulses + 37u &&
+                                m1_r.s2_active_pulses > 37u &&
+                                st_ref.total_allocated_bytes == sc0_r &&
+                                st_chk.total_allocated_bytes == sc0_c &&
+                                est_ref == live_ref && est_chk == live_chk && live_chk < live_ref) {
+                                /* Verify step-1 forward loss parity + post-step forward cosine similarity */
+                                bool loss1_ok = (fabsf(m1_r.loss_tsallis_cap - m1_c.loss_tsallis_cap) < 1e-5f) &&
+                                                (fabsf(m1_r.loss_reflex - m1_c.loss_reflex) < 1e-5f) &&
+                                                isfinite(m2_r.loss_tsallis_cap) && isfinite(m2_c.loss_tsallis_cap) &&
+                                                (fabsf(m2_r.loss_tsallis_cap - m2_c.loss_tsallis_cap) < 1e-2f);
+                                std::vector<float> lr_post((size_t)B * T * V, 0.0f), lc_post((size_t)B * T * V, 0.0f);
+                                ScarBusStateO1 sf_r, sf_c;
+                                memset(&sf_r, 0, sizeof(sf_r)); memset(&sf_c, 0, sizeof(sf_c));
+                                if (loss1_ok &&
+                                    scar_titan_cuda_bus_state_init(e_ref, B, &sf_r) == 0 &&
+                                    scar_titan_cuda_bus_state_init(e_chk, B, &sf_c) == 0 &&
+                                    scar_titan_cuda_forward_sequence(e_ref, &sf_r, seq.data(), B, T, lr_post.data(), nullptr, nullptr, nullptr) == 0 &&
+                                    scar_titan_cuda_forward_sequence(e_chk, &sf_c, seq.data(), B, T, lc_post.data(), nullptr, nullptr, nullptr) == 0) {
+                                    double dot = 0.0, nr = 0.0, nc = 0.0;
+                                    for (size_t i = 0; i < lr_post.size(); ++i) {
+                                        dot += (double)lr_post[i] * (double)lc_post[i];
+                                        nr  += (double)lr_post[i] * (double)lr_post[i];
+                                        nc  += (double)lc_post[i] * (double)lc_post[i];
+                                    }
+                                    post_train_cos = (nr > 0.0 && nc > 0.0) ? (dot / sqrt(nr * nc)) : 0.0;
+                                    if (post_train_cos > 0.9999) train_ok = true;
+                                }
+                                scar_titan_cuda_bus_state_free(&sf_r);
+                                scar_titan_cuda_bus_state_free(&sf_c);
+                            }
+                        }
+                        scar_titan_cuda_bus_state_free(&st_ref);
+                        scar_titan_cuda_bus_state_free(&st_chk);
+                    }
+                    if (e_ref) scar_titan_cuda_free(e_ref);
+                    if (e_chk) scar_titan_cuda_free(e_chk);
+                    if (e_crys) scar_titan_cuda_free(e_crys);
+                }
+            }
+            unlink(p_init);
+        }
+
+        /* Exact target Titan-1024 / Titan-1536 arena budget proofs (O(1) in M, so M=1 gives exact M=12 arena!) */
+        auto probe_budget = [&](uint32_t dim, uint32_t dk, uint32_t G, uint32_t rb, uint32_t E, uint32_t B_b, uint32_t T_b) -> size_t {
+            ScarEngineConfig cb = cfg;
+            cb.d_form = dim; cb.d_world = dim; cb.d_bus = dim;
+            cb.d_key = dk; cb.num_subspaces = G;
+            cb.num_cycles = 1u; cb.base_rank = rb; cb.scar_rank = 16u;
+            cb.num_mos_experts = E; cb.mos_top_k = 2u; cb.mos_rank = 8u;
+            cb.enable_point_3d = 0u; cb.lean_mode = 0u;
+            ScarTitanCudaEngine* eb = nullptr;
+            size_t bytes = 0u;
+            if (scar_titan_cuda_init_from_t0(&cb, (const uint8_t*)seed, seed_len, nullptr, &eb) == 0 && eb) {
+                bytes = scar_titan_cuda_estimate_train_arena_bytes(eb, B_b, T_b);
+                scar_titan_cuda_free(eb);
+            }
+            return bytes;
+        };
+        const size_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+        est_1024_dk64   = probe_budget(1024u,   64u, 16u, 4u, 64u, 32u, 2048u);
+        est_1024_dk1024 = probe_budget(1024u, 1024u, 16u, 4u, 64u, 32u, 2048u);
+        est_1536_dk1536 = probe_budget(1536u, 1536u, 16u, 8u, 16u, 16u, 2048u);
+        arena_ok = (est_1024_dk64   > 0u && est_1024_dk64   <= 14ULL * kGiB) &&
+                   (est_1024_dk1024 > 0u && est_1024_dk1024 <= 18ULL * kGiB) &&
+                   (est_1536_dk1536 > 0u && est_1536_dk1536 <= 16ULL * kGiB);
+    }
+
+    const double kGiBd = 1024.0 * 1024.0 * 1024.0;
+    SCAR_VERIFY(fwd_ok && train_ok && arena_ok && api_ok,
+                "11.18 M5.14a Pulse-Chunking (fwd=%d diff=%.2e, train=%d cos=%.7f, live=%zu<%zu, "
+                "arena=%d [1024/dk64=%.2fG, 1024/dk1024=%.2fG, 1536/dk1536=%.2fG], api=%d)",
+                fwd_ok ? 1 : 0, max_fwd_diff, train_ok ? 1 : 0, post_train_cos,
+                live_chk, live_ref, arena_ok ? 1 : 0,
+                (double)est_1024_dk64 / kGiBd, (double)est_1024_dk1024 / kGiBd,
+                (double)est_1536_dk1536 / kGiBd, api_ok ? 1 : 0);
+}
+
 int main(void) {
     printf("========================================================================\n");
-    printf("  Sovereign Titan CUDA C++20 Verification Suite (Phases 2-5, Gates 1-11.17)\n");
+    printf("  Sovereign Titan CUDA C++20 Verification Suite (Phases 2-5, Gates 1-11.18)\n");
     printf("========================================================================\n");
 
     int dev_count = 0;
@@ -11450,6 +11720,7 @@ int main(void) {
     run_gate11_15_titan_waves1to3_cuda();
     run_gate11_16_wave6a_cuda_fd();
     run_gate11_17_titan_phase1_cuda();
+    run_gate11_18_pulse_chunking_m514a_cuda();
 
     printf("\n========================================================================\n");
     printf("  Summary: %d PASSED, %d FAILED\n", g_checks_passed, g_checks_failed);

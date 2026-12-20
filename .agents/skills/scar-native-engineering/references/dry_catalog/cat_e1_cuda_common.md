@@ -1,6 +1,6 @@
 # Categoria E1 — Reduções Cooperativas, Primitivas & Helpers `CUDA` (`scar_cuda_common.cuh`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E1`** · **`137` Estado 1 + `49` Estado 2 = `186` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E1`** · **`141` Estado 1 + `49` Estado 2 = `190` símbolos (`0` Estado 3)**
 
 ## Categoria E1 — Reduções Cooperativas, Primitivas & Helpers `CUDA` (`scar_cuda_common.cuh`)
 
@@ -144,6 +144,10 @@
 | `scar_dev_coop256_extract_top8_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Extrator cooperativo 256T `Top-8` (`top1`, `topk`, `sum_topk`) em `.shared` puro (fwd & bwd em `uvv_titan_engine.cu`) |
 | `scar_dev_decode_tri_pair` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Decodificador triangular genérico `<StrictLower, IdxT, OutT>` (`4×` em `scache_uscar_rrr.cu`: WY + Biorth) |
 | `scar_dev_coop_tsallis15_select_qmc_u32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Seletor cooperativo `<128/256>` FP64 `Tsallis-1.5 + Noble-8 QMC` em `.shared` puro (zero `argmax`; `frontend_f2_scouts.cu` + `scar_dev_coop128_ghost_select_qmc_u32`) |
+| `SCAR_CUDA_CYCLE_CHUNK_PULSES_DEFAULT` | `native/src/cuda/scar_cuda_common.cuh` | CUDA Host | Orçamento padrão `4096u` de pulsos por chunk nos Estágios 4 & 7 (`M5.14a`, `scar_cuda_common.cuh` + `uvv_titan_engine.cu` + `test_titan_cuda.cu`) |
+| `scar_cuda_effective_cycle_chunk_pulses` | `native/src/cuda/scar_cuda_common.cuh` | CUDA Host | Normalizador fail-closed de tamanho efetivo de chunk `min(max_P, req ? req : 4096u)` (`uvv_titan_engine.cu` + `test_titan_cuda.cu`) |
+| `cuda_mos_grouped_2bit_bwd_accum` | `native/src/cuda/scar_cuda_common.cuh` | CUDA Host | Acumulador `MoS 2-bit` por pulse-chunk com guarda `cap_denom_mult` e `d_N_active` (`cayley_mos_grouped.cu` + `uvv_titan_engine.cu` + `test_titan_cuda.cu`) |
+| `cuda_mos_grouped_2bit_bwd_commit` | `native/src/cuda/scar_cuda_common.cuh` | CUDA Host | Commit único pós-chunk `C^1 2-bit` sobre `d_ecnt_tot` e `d_mos_gq` (`cayley_mos_grouped.cu` + `uvv_titan_engine.cu` + `test_titan_cuda.cu`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

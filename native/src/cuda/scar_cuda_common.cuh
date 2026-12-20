@@ -392,6 +392,17 @@ static inline size_t scar_uvv_prepack_workspace_floats(size_t N, size_t max_I, s
     return scar_uvv_compute_prepack_layout(N, max_I, tile_rows, &lay) ? lay.total_floats : SIZE_MAX;
 }
 
+/* M5.14a: Single-source pulse-chunking budget for Stages 4 & 7 (0 = default 4096 pulses) */
+#ifndef SCAR_CUDA_CYCLE_CHUNK_PULSES_DEFAULT
+#define SCAR_CUDA_CYCLE_CHUNK_PULSES_DEFAULT 4096u
+#endif
+
+static inline uint32_t scar_cuda_effective_cycle_chunk_pulses(uint32_t max_P, uint32_t req_chunk) {
+    if (max_P == 0u) return 0u;
+    uint32_t eff = (req_chunk == 0u) ? SCAR_CUDA_CYCLE_CHUNK_PULSES_DEFAULT : req_chunk;
+    return (eff > max_P) ? max_P : eff;
+}
+
 /* Single-source unsigned-safe active row count clamp (guards d_N_active[0] >= 0x80000000u wrap-to-negative!) */
 SCAR_DEV int scar_dev_clamp_active_rows(int N, const uint32_t* d_N_active) {
     if (N <= 0) return 0;
@@ -4958,6 +4969,69 @@ int cuda_mos_grouped_2bit_fwd(
     float c1_tau = SCAR_C1_TAU_MOS_SCAR,
     const uint32_t* d_N_active = nullptr,
     int dual_cone = 0
+);
+
+int cuda_mos_grouped_2bit_bwd_accum(
+    const float* d_h_cond,          /* [M_act, d_cond] */
+    const float* d_bus_ctx,         /* [M_act, d_bus] */
+    const float* d_mos_poles,       /* [E, d_cond] */
+    const float* d_mos_kg,          /* [2, E] */
+    const uint8_t* d_mos_u_2bit,    /* [E * r_m, d_target / 4] */
+    const uint8_t* d_mos_a_2bit,    /* [E * r_m, (d_cond + d_bus) / 4] */
+    const uint8_t* d_mos_b_2bit,    /* [E * r_m, d_target / 4] */
+    const float* d_topk_gates,      /* [M_act, K] */
+    const int32_t* d_expert_counts, /* [E] */
+    const int32_t* d_expert_offsets,/* [E + 1] */
+    const int32_t* d_sorted_pair_idx,/* [M_act * K] */
+    const float* d_gu_mos,          /* [M_act, K * r_m, d_target] */
+    const float* d_gv_mos,          /* [M_act, K * r_m, d_target] */
+    float* d_gh_cond_out,           /* [M_act, d_cond] accumulated (+=) */
+    float* d_gbus_ctx_out,          /* [M_act, d_bus] accumulated (+=) */
+    float* d_gpoles_out,            /* [E, d_cond] or NULL */
+    float* d_gkg_out,               /* [2, E] or NULL */
+    const float* d_mos_latent_u,    /* Optional [E * r_m, d_target] or NULL */
+    const float* d_mos_latent_a,
+    const float* d_mos_latent_b,
+    float* d_mos_gq_ws,             /* REQUIRED non-NULL [E * r_m, 2 * d_target + d_cond + d_bus] */
+    int zero_gq,                    /* 1 = memset d_mos_gq_ws to 0 first, 0 = accumulate across pulse chunks */
+    uint32_t cap_denom_mult,        /* >= 1: total pulse chunks sharing d_mos_gq_ws/d_gpoles/d_gkg */
+    float c1_tau,
+    int M_act,
+    int d_cond,
+    int d_bus,
+    int d_target,
+    int E,
+    int K,
+    int r_m,
+    cudaStream_t stream = 0,
+    int dual_cone = 0,
+    const uint32_t* d_N_active = nullptr
+);
+
+int cuda_mos_grouped_2bit_bwd_commit(
+    const uint8_t* d_mos_u_2bit,    /* [E * r_m, d_target / 4] */
+    const uint8_t* d_mos_a_2bit,    /* [E * r_m, (d_cond + d_bus) / 4] */
+    const uint8_t* d_mos_b_2bit,    /* [E * r_m, d_target / 4] */
+    const int32_t* d_expert_counts, /* REQUIRED non-NULL [E] total counts across all pulse chunks */
+    const float* d_mos_gq_ws,       /* REQUIRED non-NULL [E * r_m, 2 * d_target + d_cond + d_bus] */
+    uint8_t* d_mos_u_upd_2bit,      /* In-place Rational C^1 Zero-STE ternary update or NULL */
+    uint8_t* d_mos_a_upd_2bit,
+    uint8_t* d_mos_b_upd_2bit,
+    float* d_mos_latent_u,          /* Optional [E * r_m, d_target] or NULL */
+    float* d_mos_latent_a,
+    float* d_mos_latent_b,
+    float lr_mos,
+    float c1_tau,
+    int d_cond,
+    int d_bus,
+    int d_target,
+    int E,
+    int r_m,
+    cudaStream_t stream = 0,
+    float* d_gtan_u_out = nullptr,
+    float* d_gtan_a_out = nullptr,
+    float* d_gtan_b_out = nullptr,
+    uint64_t step_seed = 0ULL
 );
 
 int cuda_mos_grouped_2bit_bwd(

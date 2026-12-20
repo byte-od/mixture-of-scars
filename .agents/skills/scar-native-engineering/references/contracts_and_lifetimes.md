@@ -25,23 +25,14 @@
 
 ## 2. Vida Útil das Fatias de `d_seq_ws` (`uvv_titan_engine.cu`) & `accum->d_scalars[0..63]` (`e8_substrate.cu`)
 
-### 2.1 `d_seq_ws` (`0` `cudaMallocAsync` em regime permanente)
-- **Vivas desde o Estágio 1 (Front-End) até o Estágio 5 (Pullback Front-End):**
-  `o_b_ids`, `o_hf_raw`, `o_hw_raw`, `o_surp`, `o_p_off`, `o_b2p`, `o_p_st`, `o_p_len`, `o_p_surp`, `o_p_ctrl`.
-- **Vivas desde o Estágio 2/3 (SCache & Macro-Ciclos) até o Estágio 4 (Reversão Simplética & WY Reverso):**
-  `o_q_all`, `o_k_all`, `o_v_all`, `o_b_all`, `o_w_init`, `o_hf_p`, `o_hw_p`, `o_bus_p`, `o_idx_s12`, `o_idx_s2`, `o_t_cnts`.
-- **Viva entre `scar_launch_simplex_head_logits_fwd` e `scar_launch_simplex_head_and_p1_bwd`:**
-  `o_m8` (`[B * T]` floats guardando a margem top-8 $m_8$ antes de $T_{\text{eff}}$).
-- **Slabs dedicados e reuso seguro em `d_seq_arena`:**
-  - `o_ref_invn`: `[V]` `double` (`8B`-aligned via `SCAR_ALIGN64`), vivo apenas no Estágio 1 (`cuda_frontend_f2_csr_fwd`).
-  - `o_mos_gq`: `[E * r_m, 3 * max_d + d_bus + 8]` `float`, vivo apenas dentro de `cuda_mos_grouped_2bit_bwd` (Estágio 5a).
-  - `o_muon_wrk`: `[2 * max(V,E) * max(d_form,d_world,d_bus) + ...]` `float`; reutilizado no Estágio 1 como `d_reflex_gpoles_ws [V, d_form]` (morto antes do Estágio 6/7 de Muon).
-  - `o_act_h` (`d_ghfb_ws`), `o_act_hy` (`d_ghw_ws`, dimensionado com **`max_d_hy = max(max(df, dw), db)`** para não invadir `o_act_hc` quando `db > max(df, dw)`), `o_act_bp` (`d_gbus_ws`): mortos após o Estágio 4/5b, reutilizados no Estágio 5c; `o_act_h` (`[max_P, max_d >= d_world]`) fica morto após o Estágio 7 e é reutilizado no Estágio 9 como `d_scratch_byte_gms` na redução `SMEM` bijetiva de `cuda_frontend_f2_csr_bwd` (`0` bytes extras de VRAM).
-  - `o_uvv_ext`: slab disjunto para `uvv_tile_r = 1024` (`SCAR_UVV_EXT_TILE_ROWS_MAX`, `max_plastic_I <= 4096`) ou `512` (`> 4096`): `3 * uvv_tile_r * max_plastic_I + (uvv_tile_r >> 5) * 1024 + 2 * max_P * 32` floats, passado como `d_ext_work` (com `d_g_rot` como `d_ext_x_rot`) nas 7 chamadas `scar_step_e8_plastic`, preservando `ScarStreamingE8Accum::workspace_bytes < 4.5 MiB`.
-- **Janela Tripartida de `o_logits` (`[B * T, V]`):**
-  1. Estágio 1 (`cuda_frontend_f2_csr_fwd`): workspace `d_reflex_z_ws` (`2 <= V <= 65535`).
-  2. Estágio 4 (`scar_launch_simplex_head_logits_fwd`): logits finais até `scar_tsallis15_loss_bwd` concluir.
-  3. Estágio 5c (`scar_launch_simplex_head_and_p1_bwd`): primeiro `d_mteff_ws` e depois `d_cw_out` em `scar_simplex_head_p1_cw_gemm_kernel`.
+### 2.1 `d_seq_arena` (`M5.14a` Pulse-Chunking + União Disjunta de 4 Ramos + Sub-União, `0` `cudaMallocAsync` em regime permanente)
+- **Layout Único:** `scar_cuda_compute_fwd_arena_layout` e `scar_cuda_compute_train_arena_layout` (`uvv_titan_engine.cu`, compartilhado bit-a-bit com `scar_titan_cuda_estimate_train_arena_bytes`) dividem a arena em **Persistentes** + **União Disjunta de Estágios** (`0` sobreposição viva, Lei 4):
+  - **Persistentes (Estágios 1..10):** `o_bytes..o_prop_tp`, `o_g_phf/w/pbus/hfraw`, `o_phw_raw/gs`, `o_f2_wrk`, `o_ref_invn`, `o_muon_wrk` (também reutilizado como `d_reflex_gpoles_ws [V, df]` no Estágio 1, morto antes do Estágio 6/7/10), `o_scout_sal`, `o_grad_golden`, `o_grad_bs`, `o_st_snap` (`snap_lay.total_bytes`).
+  - **Ramo A (Estágios 4, 6, 7 — Pulse-Chunked em `chunk_P = min(max_P, cycle_chunk_pulses)` com default `4096u`):** `o_a_uvv_ext` + `o_a_g_rot [max_P, max_in_fl]` (Estágios 4/6/7) + captura `[max_P, *]` para `1×` `scar_step_e8_plastic` pós-chunk (`o_c_full_x [max_P, max_flow_in]`, `o_c_full_dy [max_P, max(2*rb*max_d, max_d)]`) + todo scratch de ciclo/MoS/mixer em `chunk_P` (`o_act_h`, `o_act_hy [chunk_P, max(max_d, db)]`, `o_act_hc/bp/cp`, `o_gen`, `o_umos/vmos`, `o_utot/vtot`, `o_gutot/gvtot`, `o_mix_*`, `o_tkid/tkg/spair`, `o_g_xa`, `o_chunk_cnt`) + `O(E)` (`o_ecnt/eoff/ewr/ecnt_tot`, `o_mos_gq`). Em `forward_chunk`, `o_g_rot` também reduz para `[chunk_P, max_in_fl]`.
+  - **Ramo B (Estágios 3 & 8):** `o_b_qkv_x [max_P, df+dw]`, `o_b_qkv_dy [max_P, qkv_rows]`, `[o_b_tc_in [max_P, 3*dw], o_b_tc_g [max_P, db]]` (quando `has_tc`), seguidos pela **Sub-União** `max(o_bus_wrk [Sub-B1: Estágios 3, 8a, 8b], o_s8_uvv_ext + o_s8_g_rot [Sub-B2: Estágio 8c estritamente após online_rrr liberar o_bus_wrk])`.
+  - **Ramo C (Estágio 5; `o_s5_logits` em `union_base` também serve `d_reflex_z_ws` no Estágio 1 pois S1 usa apenas Persistentes!):** `o_s5_logits`, `o_s5_hfb`, `o_s5_glogits`, `o_s5_wsup`, `o_s5_m8`, `o_s5_ghfb [max_P, df]`, `o_s5_ghw [max_P, dw]`, `o_s5_gbus [max_P, db]` (janela tripartida de `o_s5_logits`: Estágio 1 `d_reflex_z_ws` -> Estágio 5a logits -> Estágio 5c `d_mteff_ws`/`d_cw_out`).
+  - **Ramo D (Estágio 9):** `o_s9_b_ghf [max_P, df]`, `o_s9_b_ghw [max_P, dw]`, `o_s9_tmp_hw [max_P, dw]` (`d_scratch_byte_gms` estritamente disjunto de `o_s9_b_gh{f,w}`).
+- **Orçamento Certificado `M5.14a` (`d_seq_arena` em `B=32, T=2048` / `B=16, T=2048`):** `d=1024, dk=64, B=32, T=2048` `~12.2 GiB` (`<= 14 GiB`), `d=1024, dk=1024, B=32, T=2048` `~16.9 GiB` (`<= 18 GiB`), `d=1536, dk=1536, B=16, T=2048` `~13.5 GiB` (`<= 16 GiB`).
 
 ### 2.2 Mapa de Slots de `ScarStreamingE8Accum::d_scalars` (`[64]` `float32`)
 
