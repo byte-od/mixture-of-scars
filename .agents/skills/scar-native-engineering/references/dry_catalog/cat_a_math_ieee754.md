@@ -1,6 +1,6 @@
 # Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`159` Estado 1 + `22` Estado 2 = `181` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`154` Estado 1 + `25` Estado 2 = `179` símbolos (`0` Estado 3)**
 
 ## Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
@@ -67,7 +67,6 @@
 | `scar_core_ceil_div_256_u64` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Cálculo de blocos 1D `ceil(n / 256)` 64-bit overflow-safe compartilhado por Metal e CUDA |
 | `SCAR_FLT_TRUE_MIN_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | `2^-149` em FP64 para pisos monotônicos |
 | `SCAR_UNIT_NORM_SQ_EPS_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Piso `1e-300` de norma quadrática unitária em FP64 |
-| `SCAR_TRICOMPASS_SINGULAR_NORM_SQ_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Piso `1e-8` FP64 de norma quadrática singular do `Tri-Compass` / `h_origin` (`2×`) |
 | `SCAR_MGS2_ORTHO_FLOOR_SQ_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Piso `1e-12` de ortonormalização `MGS2` em FP64 |
 | `scar_f32_to_bits` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Conversão estrita `float -> uint32_t` sem punning UB |
 | `scar_bits_to_f32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Conversão estrita `uint32_t -> float` sem punning UB |
@@ -92,7 +91,6 @@
 | `scar_safe_inv_sqrt_f64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | $1/\sqrt{x}$ parametrizado por piso `min_sq` (fail-closed -> `0.0`) |
 | `scar_unit_inv_norm_f64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | $1/\sqrt{n_2}$ seguro (`> 1e-300` finito -> `0.0` fora) |
 | `scar_tricompass_inv_norm_f64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | $1/\sqrt{n_2}$ seguro do `Tri-Compass` (`>= 1e-8` finito) |
-| `scar_cap_inv_norm_f64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Clamp de teto de norma em FP64 (`1/sqrt(n2)` se `n2 > cap_sq`, senão `1.0`; `4×` em CUDA) |
 | `scar_sat_scale_from_n2_f64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Fator $1/\sqrt{1 + n_2}$ para saturação zero-preserving |
 | `scar_gauss_jordan_f64_inline` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Solver Gauss–Jordan FP64 com guarda `n <= 46340`, pivoteamento parcial e rejeição total de `NaN`/`Inf` |
 | `scar_apply_bscale_f64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Produto `x_unscaled * bscale` em FP64 antes de unscale `2^E` |
@@ -119,9 +117,6 @@
 | `scar_splitmix64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Hash determinístico 64-bit (Zero-Gaussiana) |
 | `scar_rademacher_sign` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Sinal determinístico Rademacher `±1.0f` via `splitmix64` |
 | `scar_noble8_kronecker_dither` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Dither irracional QMC `Noble-8` determinístico |
-| `scar_dev_isfinite_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Verificação IEEE-754 FP64 bit-exata em device |
-| `scar_dev_f64_exponent` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Extração de expoente `2^E` FP64 em device |
-| `scar_dev_noble8_kronecker_dither` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Dither irracional `Noble-8 QMC` em device |
 | `msl_two_sum` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Soma compensada Knuth `float2` (`3×` em MSL) |
 | `msl_two_prod` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Produto exato FMA `float2` (`11×` em MSL) |
 | `msl_dd_add` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Adição *double-float* 48-bit (`12×` em MSL) |
@@ -189,9 +184,12 @@
 | `scar_scache_biorth_recall_unbounded_f32` | `native/include/scar_api.h` | Já na C ABI pública (`scar_api.h`; exercitada atualmente em `test_c99_phase0.c`, `0` chamadores de produção) |
 | `scar_algebraic_sigmoid_f32` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (oráculo exclusivo de teste em `test_c99_phase0.c`/`test_titan_cuda.cu`, `0` chamadores de produção) |
 | `scar_sc2_gram_sym_f64` | `native/src/c99/scar_scientific_scache_proj.c` | `native/include/scar_operator_core.h` (se outro módulo C99 calcular Gram simétrico `C @ C^T`) |
-| `scar_dev_spd_cholesky_factor_f64` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (fatoração Cholesky SPD FP64 in-place com piso diagonal, local em `scache_uscar_rrr.cu`) |
-| `scar_dev_spd_cholesky_factor_auto_f64` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (Cholesky SPD FP64 com cálculo automático de piso diagonal, `3×` local em `scache_uscar_rrr.cu`) |
 | `scar_core_qw4_clamp_sal_decay_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_qw4_validate_engine_config`; promover no 2º consumidor direto) |
+| `scar_cap_inv_norm_f64` | `native/include/scar_math_2e.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `scar_dev_isfinite_f64` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `SCAR_TRICOMPASS_SINGULAR_NORM_SQ_F64` | `native/include/scar_math_2e.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `scar_dev_f64_exponent` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `scar_dev_noble8_kronecker_dither` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

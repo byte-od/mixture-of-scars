@@ -27,7 +27,7 @@ All active scientific codecs, streaming memory engines, GPU training kernels, bi
 | :--- | :--- | :--- |
 | **`libscar_codec`** | [`native/src/c99/`](native/src/c99/), [`native/src/physics/`](native/src/physics/), [`native/include/`](native/include/) | Sterbenz–Dekker $2^E$ arithmetic, `Gosset E8` (`1.000 bpw` Conway–Sloane $O(8)$ + `0x00` vacuum + $H_8$), `D4 VQ4` (`LUT256`), `FWHT-64`, `2-bit` $C^1$ rational ternary scars, `64B`-aligned `CRC32` `mmap` containers (`.scar v6` `SC2DSCAR v1/v2/v3`, `SCARNDv1`, `.sfield.scar v9`, `.uscar v2` with `< 1 ms` RAM `0x00` erasure `uscar_v2_wipe_gdpr_0x00`, `.stel`, `SZR6 v1/v2`), `ScarPhysicalSCacheO1` ($\Delta\text{bytes} = 0$), `GoldenSlice` / `Behrens–Scharf` oblique projector, self-contained Physics Lab (`scar-physics-bench`), 7-axis isometric promoter, and reference C11 SIMD engine. |
 | **`libscar_metal_infer`** | [`native/src/metal/`](native/src/metal/) | **Apple Silicon Zero-Copy Metal (`MTLBuffer bytesNoCopy`)** inference and scientific encode/decode/gather/projection over `.sfield.scar v9`, `.uscar v2`, `SC2DSCAR v2`, `SCARNDv1`, and `SZR6 v2` (`< 1.5 GiB`, indirect GPU dispatch, optional AOT `scar.metallib` with runtime MSL fallback, FTZ-immune IEEE-754 subnormal unscaling). |
-| **`libscar_titan_cuda`** | [`native/src/cuda/`](native/src/cuda/) | **NVIDIA CUDA 80GB (`sm_75..sm_120`)** post-backprop reversible symplectic training (`UVV(8,16)` Vernier Voronoi, `ATLS` rank-deflated healing, `2-Slice FP16 Dekker-WMMA`, `Chunkwise WY` SRAM $O(1)$, `RRR -> .uscar v2`, `S1 Frontier Scouts`, `scar_train`), crystallized CUDA inference, and scientific GPU decode/projection (`scar_scientific_cuda.cu`). |
+| **`libscar_scientific_cuda`** | [`native/src/cuda/scar_scientific_cuda.cu`](native/src/cuda/scar_scientific_cuda.cu) | **NVIDIA CUDA (`sm_75..sm_120`)** scientific `ScarCodec` GPU encode/decode/gather/projection (`SC2DSCAR v2`, `SCARNDv1`, `SZR6 v2`, oblique projector). *(Note: the commercial B2B **Scar Titan** CUDA 80GB training engine now resides exclusively in Byte-OD's private B2B repository `byte-od/scar_b2b`.)* |
 | **`libscar_corpus`** | [`native/src/corpus/`](native/src/corpus/) | `mmap` `.scarshard` UTF-8 corpus packer/sampler, bipartite `PPMI-1.5` (`Jacobi-SVD`) spectral seed, and linear $O(N)$ Suffix Automaton. |
 
 ### Core Architectural Properties
@@ -59,17 +59,18 @@ zsh .agents/skills/scar-native-engineering/scripts/verify_native_gates.sh --full
 # Host C11/SIMD libraries, CLIs, and tests
 make -C native c99 test_c99
 
-# NVIDIA CUDA 80GB training & inference (when nvcc is installed)
+# NVIDIA CUDA Scientific ScarCodec library (when nvcc is installed)
 make -C native -j8 cuda
-./native/build/test_titan_cuda
 ```
 
 ### Native CLIs (`native/build/`)
 - **`scar-cli`** — Universal container & scientific benchmark CLI (`bench-file`/`compress`/`decompress`/`gather`/`info` with direct magic-byte `.fits`/`.nc`/`.npy` & raw `.bin` input, `.scar v6` 1D/2D `v1/v2/v3`, `--sci2d` with 0-ULP lossless default & `--max-spikes` lossy opt-in, `--nd` `SCARNDv1`, `--zarr` `SZR6 v1/v2`, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard`, plus `build-v9`, `pack-shard`, `infer`, and `point3d`).
-- **`scar_lean` (`scar_lean_metal` / `scar_lean_cuda` / `scar_lean_cpu`)** — Native inference, canonical `Tsallis-1.5` `eval`, `bench`, and reference training.
-- **`scar_train`** (`CUDA`) — Autonomous `Scar Lean -> Titan` 80GB GPU trainer (`UVV(8,16)`, `ATLS`, `RRR -> .uscar v2`, `--val-shard`, `--resume`, atomic `best`+`final` export).
+- **`scar_lean` (`scar_lean_metal` / `scar_lean_cpu`)** — Native reference inference, canonical `Tsallis-1.5` `eval`, and `bench`.
 - **`scar-physics-bench`** — Self-contained Physics Lab benchmark & FIPS 180-4 SHA-256 auditor (deterministic `.txt` + verified `SCARTEL1` `.stel` binary telemetry).
-- **`scar_expand_isometric`** — 7-axis zero-shock isometric crystal promoter (`Lean -> Titan`, `logit_cos == 1.0000000`).
+- **`scar-qw4-convert` / `scar-qw4-infer`** — External `Qwen4-35B-SCache` open-core conversion & Apple Metal/CPU Zero-Copy inference PoC.
+- **`scar_expand_isometric`** — 7-axis zero-shock isometric crystal promoter (`logit_cos == 1.0000000`).
+
+> **Open-Core Boundary (`Apache-2.0` vs. Byte-OD B2B):** This repository (`byte-od/mixture-of-scars`) is the **Apache-2.0 Open-Source Core** for `ScarCodec`, `Physics Lab`, `ScarPhysicalSCacheO1` ($\Delta\text{bytes} = 0$), `.uscar v2`, `Qwen4-SCache` PoC, and Zenodo paper reproducibility. Commercial **Scar Titan** B2B CUDA 80GB training (`scar_train`, Wave 7+ accelerations, and commercial model weights) is maintained exclusively in Byte-OD's private B2B repository.
 
 ---
 

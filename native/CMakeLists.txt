@@ -17,7 +17,7 @@ else()
     set(_SCAR_LIB_INSTALL_RPATH "$ORIGIN")
 endif()
 
-option(SCAR_ENABLE_CUDA  "Build libscar_titan_cuda + scar_train (NVIDIA CUDA Titan)" OFF)
+option(SCAR_ENABLE_CUDA  "Build libscar_scientific_cuda (NVIDIA CUDA Scientific ScarCodec)" OFF)
 if(APPLE)
     option(SCAR_ENABLE_METAL "Build libscar_metal_infer (Apple Silicon Metal Zero-Copy)" ON)
 else()
@@ -208,7 +208,7 @@ endif()
 
 add_dependencies(test_c99_phase0 scar-qw4-infer)
 
-# 3. libscar_titan_cuda + scar_train (NVIDIA CUDA C++20 / PTX / WMMA Titan Scale)
+# 3. libscar_scientific_cuda (NVIDIA CUDA C++20 Scientific ScarCodec)
 if(SCAR_ENABLE_CUDA)
     set(CMAKE_CUDA_STANDARD 20)
     set(CMAKE_CUDA_STANDARD_REQUIRED ON)
@@ -231,71 +231,20 @@ if(SCAR_ENABLE_CUDA)
     if(_SCAR_DEFAULT_CUDA_ARCH AND "${_SCAR_NVCC_ARCHS}" MATCHES "compute_120" AND "${_SCAR_HOST_GPU_CC}" MATCHES "(^|\n)12\\.")
         list(APPEND CMAKE_CUDA_ARCHITECTURES 120)
     endif()
-    set(_SCAR_ARCH_PROBE "${CMAKE_CUDA_ARCHITECTURES}")
-    if("${CMAKE_CUDA_ARCHITECTURES}" MATCHES "native")
-        string(APPEND _SCAR_ARCH_PROBE ";${CMAKE_CUDA_ARCHITECTURES_NATIVE}")
-    endif()
-    if("${CMAKE_CUDA_ARCHITECTURES}" MATCHES "all")
-        string(APPEND _SCAR_ARCH_PROBE ";${CMAKE_CUDA_ARCHITECTURES_ALL};${_SCAR_NVCC_ARCHS}")
-    endif()
-    option(SCAR_CUDA_SM120_PTXAS_O0 "Force -Xptxas=-O0 on sm_120 (debug fallback; Phase 2b 9dc8068 certified native sm_120 -O3 118/118)" OFF)
-    string(FIND "${_SCAR_ARCH_PROBE}" "120" _SCAR_HAS_SM120)
-    if(SCAR_CUDA_SM120_PTXAS_O0 AND NOT _SCAR_HAS_SM120 EQUAL -1)
-        set(SCAR_CUDA_PTXAS_FLAGS "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-Xptxas=-O0>")
-    else()
-        set(SCAR_CUDA_PTXAS_FLAGS "")
-    endif()
 
-    add_library(scar_titan_cuda SHARED
-        src/cuda/e8_substrate.cu
-        src/cuda/frontend_f2_scouts.cu
-        src/cuda/cayley_mos_grouped.cu
-        src/cuda/scache_uscar_rrr.cu
-        src/cuda/uvv_titan_engine.cu
+    add_library(scar_scientific_cuda SHARED
         src/cuda/scar_scientific_cuda.cu
     )
-    target_compile_options(scar_titan_cuda PRIVATE
+    target_compile_options(scar_scientific_cuda PRIVATE
         "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-O3>"
         "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>"
-        ${SCAR_CUDA_PTXAS_FLAGS}
     )
-    set_target_properties(scar_titan_cuda PROPERTIES
+    set_target_properties(scar_scientific_cuda PROPERTIES
         VERSION ${PROJECT_VERSION}
         SOVERSION ${PROJECT_VERSION_MAJOR}
         INSTALL_RPATH "${_SCAR_LIB_INSTALL_RPATH}"
     )
-    target_link_libraries(scar_titan_cuda PRIVATE scar_codec)
-
-    add_executable(scar_train src/cuda/scar_train_main.cu)
-    set_target_properties(scar_train PROPERTIES INSTALL_RPATH "${_SCAR_EXE_INSTALL_RPATH}")
-    target_compile_options(scar_train PRIVATE
-        "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-O3>"
-        "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>"
-        ${SCAR_CUDA_PTXAS_FLAGS}
-    )
-    target_link_libraries(scar_train PRIVATE scar_titan_cuda scar_codec)
-
-    add_executable(scar_lean_cuda src/cli/scar_lean_main.c)
-    target_compile_options(scar_lean_cuda PRIVATE ${SCAR_SIMD_FLAGS})
-    target_compile_definitions(scar_lean_cuda PRIVATE SCAR_HAS_CUDA=1)
-    target_link_libraries(scar_lean_cuda PRIVATE scar_titan_cuda scar_codec m)
-    add_dependencies(scar_lean_cuda scar_lean_cpu)
-    add_custom_command(TARGET scar_lean_cuda POST_BUILD
-        COMMAND /bin/sh -c "if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then \"\$4\" -E copy \"\$1\" \"\$3.tmp\"; else \"\$4\" -E copy \"\$2\" \"\$3.tmp\"; fi && \"\$4\" -E rename \"\$3.tmp\" \"\$3\"" _ $<TARGET_FILE:scar_lean_cuda> $<TARGET_FILE:scar_lean_cpu> ${CMAKE_CURRENT_BINARY_DIR}/scar_lean ${CMAKE_COMMAND}
-        VERBATIM
-        COMMENT "Atomically installing scar_lean (CUDA when nvidia-smi detects GPU, else CPU)"
-    )
-
-    add_executable(test_titan_cuda tests/test_titan_cuda.cu)
-    target_compile_options(test_titan_cuda PRIVATE
-        "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-O3>"
-        "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>"
-        ${SCAR_CUDA_PTXAS_FLAGS}
-    )
-    target_link_libraries(test_titan_cuda PRIVATE scar_titan_cuda scar_codec)
-    add_dependencies(test_titan_cuda scar_train scar_lean_cuda)
-    add_test(NAME test_titan_cuda COMMAND /bin/sh -c "if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then exec \"$1\"; else echo \"[INFO] No active NVIDIA GPU (nvidia-smi -L unavailable); skipping test_titan_cuda.\"; exit 0; fi" _ $<TARGET_FILE:test_titan_cuda> WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
-    set_tests_properties(test_titan_cuda PROPERTIES ENVIRONMENT "SCAR_TEST_BIN_DIR=$<TARGET_FILE_DIR:test_titan_cuda>")
+    target_link_libraries(scar_scientific_cuda PRIVATE scar_codec)
 endif()
 
 # 4. Standard System Installation & pkg-config (Public Header Closure Only; Excludes Internal Headers)
@@ -318,7 +267,7 @@ if(APPLE AND SCAR_ENABLE_METAL)
     list(APPEND _SCAR_INSTALL_TARGETS scar_metal_infer)
 endif()
 if(SCAR_ENABLE_CUDA)
-    list(APPEND _SCAR_INSTALL_TARGETS scar_titan_cuda scar_train)
+    list(APPEND _SCAR_INSTALL_TARGETS scar_scientific_cuda)
 endif()
 
 install(TARGETS ${_SCAR_INSTALL_TARGETS}

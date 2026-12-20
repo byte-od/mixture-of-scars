@@ -1,6 +1,6 @@
 # Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`131` Estado 1 + `24` Estado 2 = `155` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`125` Estado 1 + `29` Estado 2 = `154` símbolos (`0` Estado 3)**
 
 ## Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
@@ -79,7 +79,6 @@
 | `scar_cli_parse_f32_bounded` | `native/include/scar_cli_args.h` | C11 / C++20 / CUDA | Parser fail-closed de `float` em `[min_v, max_v]` (inclusive `min_v < 0`) |
 | `scar_cli_parse_u32_bounded` | `native/include/scar_cli_args.h` | C11 / C++20 / CUDA | Parser fail-closed de `uint32_t` em `[min_v, max_v]` |
 | `scar_cli_parse_u64_bounded` | `native/include/scar_cli_args.h` | C11 / C++20 / CUDA | Parser fail-closed de `uint64_t` em `[min_v, max_v]` |
-| `scar_cli_parse_i32_bounded` | `native/include/scar_cli_args.h` | C11 / C++20 / CUDA | Parser fail-closed de `int` em `[min_v, max_v]` |
 | `scar_cli_parse_u32_mult64` | `native/include/scar_cli_args.h` | C11 / C++20 / CUDA | Parser fail-closed de múltiplo exato de 64 em `[64, 65472]` |
 | `scar_cli_is_help_arg` | `native/include/scar_cli_args.h` | C11 / C++20 / CUDA | Predicado único de flag `--help` / `-h` em loop de opções (nunca sequestra valores literais) |
 | `scar_cli_is_flag_or_help_arg` | `native/include/scar_cli_args.h` | C11 / C++20 / CUDA | Predicado de rejeição de flags (`-h`/`--help`/`--*`) e strings vazias em caminhos/posicionais |
@@ -114,15 +113,10 @@
 | `scar_test_all_finite_f32` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Verificação de finitude de array `float32` em testes |
 | `scar_test_cos_strict_f64` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Cosseno estrito de paridade (rejeita `NaN`/`Inf` com `-1.0`) |
 | `scar_test_check_2bit_ternary` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Wrapper de teste sobre `scar_ternary_matrix_validate_2bit` |
-| `scar_test_fill_m56_decode_matrix` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Gerador determinístico de matriz `SC2DSCAR v2` para testes `M5.6` (`T18` + `Gate 11.8`) |
-| `scar_test_fill_m56_quant_blocks16` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Gerador determinístico de 16 blocos-64 (extremos IEEE-754) para `M5.6` (`T18` + `Gate 11.8`) |
 | `scar_test_build_m56_oblique_basis` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Construtor determinístico da base oblíqua `U_J`/`U_tilde_J` para `M5.6` (`T18` + `Gate 11.8`) |
 | `scar_test_fill_m56_oblique_frames` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Gerador determinístico de quadros `in_d_by_t` para `M5.6` (`T18` + `Gate 11.8`) |
 | `scar_test_fill_p4_nd_cube_and_spikes` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Gerador determinístico de volume 3D `SCARNDv1` + 4 spikes adversariais (`T19` + `Gate 11.12`) |
-| `scar_test_fill_p4_szr6_dtype_buf` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Gerador determinístico dos 14 dtypes LE/BE `SZR6 v2` com extremos IEEE-754/inteiros (`T19` + `Gate 11.12`) |
 | `scar_test_fill_p5_sci2d_adversarial_field` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Gerador determinístico adversarial `SC2DSCAR v2` P5 (18-décadas `1e-12/1e+6`, `G0`, `-0.0f`, `sNaN`, `±Inf`, subnormal; `T20` + `Gate 11.13`) |
-| `scar_test_fill_p5_compressible_lossless_field` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Gerador determinístico compressível `RAW_BYPASS == 0` 0-ULP (Exploit A single-rounding + Exploit B `2^-17/FLT_MAX` subnormal `bscale`; `T20` + `Gate 11.13`) |
-| `scar_test_fill_p5_subnormal_3d_cube` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Gerador determinístico 3D all-subnormal `1e-42f` anti-FTZ Gram (`T20` + `Gate 11.13`) |
 | `scar_test_write_npy_file` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Escritor atômico `.npy` v1/v2/v3 único para testes adversariais (`T21` + `Gate 22`) |
 | `scar_test_write_npy_f32` | `native/tests/scar_test_common.h` | Tests (C11/ObjC++/CUDA) | Escritor atômico `.npy` `<f4` (Law 7 `sNaN`-safe via `scar_ld_u32`) para testes CLI |
 | `scar_io_load_npy_f32` | `native/include/scar_physics_lab.h` | C11 / C++20 | Carregador fail-closed `.npy` v1.0/v2.0/v3.0 (12 dtypes LE/BE, 1D–4D, `0-ULP` `<f4`) |
@@ -164,8 +158,13 @@
 | `bench_szr6_f64_ligo_file` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (se surgir 2ª ferramenta de benchmark `SZR6 v2` FP64) |
 | `parse_nd_shape` | `native/src/cli/scar_cli.c` | `native/include/scar_cli_args.h` (se outro CLI aceitar `--nd D0,D1,D2,...`) |
 | `lean_run_autoregressive_infer` | `native/src/cli/scar_lean_main.c` | `native/include/scar_cli_args.h` (se outro CLI executar inferência autorregressiva multi-backend) |
-| `run_val_shard_eval` | `native/src/cuda/scar_train_main.cu` | `native/src/cuda/scar_cuda_common.cuh` (se outro binário CUDA rodar avaliação held-out `--val-shard`) |
 | `scar_checked_align_pow2_u64` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (alinhamento `uint64_t` potência de 2 *overflow-safe*, `1` TU em `scar_qw4_containers.c`; promover no 2º TU) |
+| `scar_test_fill_m56_decode_matrix` | `native/tests/scar_test_common.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `scar_test_fill_p4_szr6_dtype_buf` | `native/tests/scar_test_common.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `scar_test_fill_p5_compressible_lossless_field` | `native/tests/scar_test_common.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `scar_test_fill_p5_subnormal_3d_cube` | `native/tests/scar_test_common.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `scar_cli_parse_i32_bounded` | `native/include/scar_cli_args.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `scar_test_fill_m56_quant_blocks16` | `native/tests/scar_test_common.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

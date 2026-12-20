@@ -1,6 +1,6 @@
 # Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`88` Estado 1 + `46` Estado 2 = `134` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`88` Estado 1 + `45` Estado 2 = `133` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
@@ -141,7 +141,6 @@
 | `k_qw4_deltanet_conv` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel de conv1d circular depthwise + porta racional $C^1$ DeltaNet, ligado em `scar_qw4_metal.mm`) |
 | `k_qw4_deltanet_recur` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel de recorrência matricial $\mathcal{O}(1)$ DeltaNet + `2^E` RMS zero-`eps`, ligado em `scar_qw4_metal.mm`) |
 | `k_qw4_scache_mh_step` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel de passo `SCache MH` $\mathcal{O}(1)$ transplantado + `SlidingRing` + `BiorthDualWheel`, ligado em `scar_qw4_metal.mm`) |
-| `k_qw4_hc_apply` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel de epílogo Hyper-Connections `hc_count=4`, ligado em `scar_qw4_metal.mm`) |
 | `k_qw4_engram_fuse` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel de fusão Layer-1 PLE/Engram `SCARENG1` com conv1d + porta $C^1$, ligado em `scar_qw4_metal.mm`) |
 | `k_qw4_elem_op` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel unificado de `2^E` RMS, porta $C^1$, residual, acumulação MoE e acabamento SCache, ligado em `scar_qw4_metal.mm`) |
 | `k_qw4_tsallis15_sample` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel de readout pós-Transformer `Tsallis-1.5` + `0xFFFFFFFFu` vácuo + `Noble-8 QMC`, ligado em `scar_qw4_metal.mm`) |

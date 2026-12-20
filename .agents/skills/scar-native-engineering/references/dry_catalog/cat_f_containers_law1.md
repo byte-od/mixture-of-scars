@@ -1,6 +1,6 @@
 # Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`175` Estado 1 + `24` Estado 2 = `199` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`170` Estado 1 + `29` Estado 2 = `199` símbolos (`0` Estado 3)**
 
 ## Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
@@ -89,11 +89,6 @@
 | `scar_sfield_v9_verify_layout_bytes_ex` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Verificador granular Lei 1 (magic/CRC/disjunção/unicidade `layer_id`) |
 | `scar_cpu_engine_get_config` | `native/include/scar_api.h` | C11 / C++20 | Acessor TOCTOU-free da configuração carregada em `ScarCpuEngine` |
 | `scar_metal_engine_get_config` | `native/include/scar_api.h` | C11 / ObjC++ | Acessor TOCTOU-free da configuração carregada em `ScarMetalEngine` |
-| `scar_titan_cuda_engine_get_config` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Acessor TOCTOU-free da configuração carregada em `ScarTitanCudaEngine` |
-| `scar_titan_cuda_set_exec_thresholds` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Configurador fail-closed Zero-Sync de limiares `F2`/`Gate G0/S1/S2` em `ScarTitanCudaEngine` |
-| `scar_titan_cuda_set_cycle_chunk_pulses` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Configurador fail-closed do teto de pulse-chunking dos Estágios 4 & 7 (`M5.14a`, `0` = default `4096u`) |
-| `scar_titan_cuda_set_fast_1slice` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Configurador opt-in fail-closed de treino `1-slice FP16+2^E` (`Wave 7B-1`, rejeita cristal, default `0`) |
-| `scar_titan_cuda_estimate_train_arena_bytes` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Estimador exato sem alocação da arena de treino via `scar_cuda_compute_train_arena_layout` (`M5.14a`) |
 | `scar_sci2d_config_validate_tolerances` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Validador fail-closed de `max_rel_err` e `abs_tolerance` |
 | `scar_szr6_inspect_version` | `native/include/scar_codec_internal.h` | C11 / C++20 | Discriminador único `SZR6 v1` (`<f4`) vs `SZR6 v2` (`N-D`) |
 | `scar_zarr3_nd_verify_v2_bytes` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Verificador fail-closed Lei 1 de container `SZR6 v2` |
@@ -210,6 +205,11 @@
 | `scar_bv6_row_exp2` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (oráculo exclusivo de teste em `test_scar_scientific_adversarial.c`/`test_titan_cuda.cu`, `0` chamadores de produção) |
 | `ScarQw4SubId` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (enum canônico de sub-IDs `SCARQW41`) |
 | `scar_json_parse_i64` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (parser overflow-safe JSON `int64_t` em `scar_safetensors.c`; promover no 2º chamador direto) |
+| `scar_titan_cuda_engine_get_config` | `native/include/scar_api.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `scar_titan_cuda_set_exec_thresholds` | `native/include/scar_api.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `scar_titan_cuda_set_cycle_chunk_pulses` | `native/include/scar_api.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `scar_titan_cuda_set_fast_1slice` | `native/include/scar_api.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `scar_titan_cuda_estimate_train_arena_bytes` | `native/include/scar_api.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

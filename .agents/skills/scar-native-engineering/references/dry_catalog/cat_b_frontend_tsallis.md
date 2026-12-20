@@ -1,6 +1,6 @@
 # Categoria B — Frontend (`ByteShockFrontEnd`), Ondas, `F2 CSR`, `HEAD_SCALARS` & `Tsallis-1.5`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `B`** · **`83` Estado 1 + `13` Estado 2 = `96` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `B`** · **`74` Estado 1 + `22` Estado 2 = `96` símbolos (`0` Estado 3)**
 
 ## Categoria B — Frontend (`ByteShockFrontEnd`), Ondas, `F2 CSR`, `HEAD_SCALARS` & `Tsallis-1.5`
 
@@ -41,7 +41,6 @@
 | `SCAR_CAP_MARGIN_SLOPE_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Inclinação `6.0f` de `1 + 6 * m_8` no ganho adaptativo |
 | `SCAR_VAC_WORLD_W_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Peso `0.70f` do suporte de mundo para abstenção `0x00` |
 | `SCAR_VAC_BUS_W_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Peso `0.30f` do suporte de barramento para abstenção `0x00` |
-| `SCAR_REFLEX_TEMP_DEFAULT_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Temperatura padrão `8.0f` do sensor reflexo `System 1` |
 | `SCAR_REFLEX_LOSS_WEIGHT_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Peso `0.15f` da perda reflexa `System 1` no treino |
 | `SCAR_TSALLIS15_SHIFT_MIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `-16.0f` de shift da bisseção `Tsallis-1.5` em FP32/MSL |
 | `SCAR_TSALLIS15_PSUM_EPS_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `1e-20f` de normalização `p_sum` `Tsallis-1.5` em FP32/MSL |
@@ -51,7 +50,6 @@
 | `SCAR_TSALLIS15_LOSS_CAP_F64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Teto finito `1.0e34` da perda Fenchel–Young `Tsallis-1.5` |
 | `scar_core_f2_boundary_step_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Regra única `F2` de fronteira/FIR/carry entre janelas |
 | `scar_core_rolled64_src_col` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Rotação intra-bloco-64 de fonte de onda |
-| `scar_core_rolled64_dst_col` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Rotação intra-bloco-64 inversa (scatter/backward) |
 | `scar_core_default_head_scalar_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Seed T=0 canônico de `HEAD_SCALARS[0..15]` (Lean vs Titan) |
 | `scar_core_world_support_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Suporte geométrico $0.70\,c_w + 0.30\,c_b$ para `cap_gain` / vácuo `0x00` |
 | `scar_core_vocab_token_to_nonvac_byte` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Mapeamento canônico de token para byte UTF-8 não-vácuo (`!= 0x00`) |
@@ -59,8 +57,6 @@
 | `scar_head_scalar_update_bounds` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Limites `(lo, hi, lr_mult)` de atualização de `HEAD_SCALARS[0..15]` |
 | `scar_head_scalar_step_f32` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Passo único sanitizado e clampado de atualização de `HEAD_SCALARS[idx]` (`scar_lean_cpu.c` + `uvv_titan_engine.cu` + testes) |
 | `SCAR_EXEC_F2_THETA_MAX_F32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Teto `1.0f` de `f2_coalesce_theta` compartilhado por `SCARFDv9`, `CUDA` e CLIs |
-| `SCAR_EXEC_F2_PATCH_BYTES_MIN` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Piso `1u` de `f2_max_patch_bytes` compartilhado por validadores e CLIs |
-| `SCAR_EXEC_F2_PATCH_BYTES_MAX` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Teto `64u` de `f2_max_patch_bytes` compartilhado por validadores e CLIs |
 | `SCAR_EXEC_GATE_THETA_MAX_F32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Teto `2.0f` de `s1_g0_theta` / `s2_surprise_theta` (`SCARFDv9`, `CUDA`, CLIs) |
 | `SCAR_EXEC_VACUUM_KAPPA_ABS_F32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Limite simétrico `±2.0f` de `vacuum_kappa` (`SCARFDv9`, validadores) |
 | `scar_validate_and_clamp_exec_thresholds` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Validador/clamp único de limiares `F2`/`S1`/`S2`/`vacuum_kappa` |
@@ -69,7 +65,6 @@
 | `scar_top8_cap_margin_f32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Margem `m_8` top-1 vs top-8 para ganho adaptativo |
 | `scar_adaptive_cap_temp_f64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Temperatura adaptativa `T_eff` + derivadas exatas em FP64 |
 | `scar_tsallis15_probs_f32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Projeção `Tsallis-1.5` shift-invariante com fallback uniforme em empate |
-| `scar_tsallis15_fy_from_tau_f64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Fórmula exata $L_{\text{FY}}(z, y) \ge 0$ a partir de $\tau^*$ |
 | `scar_tsallis15_fenchel_young_loss_f64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Perda canônica Fenchel–Young `Tsallis-1.5` (52 iterações FP64) |
 | `scar_causal_byte_at` | `native/include/scar_codec_internal.h` | C11 / C++20 | Lookback causal único sobre janela atual + `recent_bytes[<=64]` |
 | `scar_add_rolled64_f32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Acumulação SIMD/C99 de onda rotacionada em bloco-64 |
@@ -80,10 +75,6 @@
 | `scar_dev_rolled64_col` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Rotação intra-bloco-64 de coluna da onda causal em device (`frontend_f2_scouts.cu` + `.cuh`) |
 | `scar_dev_fetch_causal_byte` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Leitor causal de byte sobre janela + `recent_bytes[<=64]` em device |
 | `ScarDevCausalWindow` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Janela causal extraída (`id0`, 6 lags, `rep1..3`, span de morfema; `2` `.cu`) |
-| `scar_dev_load_ngram_weights` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Carregador sanitizado dos 7 pesos de onda em `HEAD_SCALARS[6..12]` (`2` `.cu`) |
-| `scar_dev_extract_causal_window` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Extrator único da janela causal `ByteShockFrontEnd` (`2` `.cu`) |
-| `scar_dev_eval_byte_wave_col` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Avaliador de coluna da onda 7-tap + `rep1..3` em FP64 (`2` `.cu`) |
-| `scar_dev_eval_morpheme_span_col` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Avaliador de coluna do acumulador de morfema delimitado (`2` `.cu`) |
 | `scar_core_vacuum_should_abstain_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Regra canônica única de abstenção epistêmica em vácuo `0x00` (`max_world_support < vacuum_kappa`) |
 | `scar_adaptive_cap_temp_dteff_dm8_f64` | `native/include/scar_math_2e.h` | C11 / CUDA | Derivada analítica exata `d(T_eff)/d(m_8)` acoplada (incluindo regime saturado `raw_cg > 4`) |
 | `scar_top8_clarke_m8_elem_f64` | `native/include/scar_math_2e.h` | C11 / CUDA | Elemento do subgradiente simétrico de Clarke `d(m_8)/d(c_v)` somando `0.0` sob empates arbitrários |
@@ -107,6 +98,15 @@
 | `SCAR_SCOUTS_SAL_GAIN_SLOPE_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_core_scouts_salience_gain_f32`) |
 | `scar_score_span_tsallis15_salience` | `native/src/corpus/scar_corpus_ppmi.c` | `native/include/scar_math_2e.h` (se GPU/Metal passar a pontuar saliência de janela) |
 | `scar_shard_draw_one_window` | `native/src/corpus/scar_corpus_ppmi.c` | `native/include/scar_codec_internal.h` (se outro sampler de shard surgir) |
+| `scar_tsallis15_fy_from_tau_f64` | `native/include/scar_math_2e.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `scar_dev_load_ngram_weights` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `scar_dev_extract_causal_window` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `scar_dev_eval_byte_wave_col` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `SCAR_REFLEX_TEMP_DEFAULT_F32` | `native/include/scar_math_2e_core.inc` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `scar_core_rolled64_dst_col` | `native/include/scar_math_2e_core.inc` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `SCAR_EXEC_F2_PATCH_BYTES_MIN` | `native/include/scar_math_2e.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `SCAR_EXEC_F2_PATCH_BYTES_MAX` | `native/include/scar_math_2e.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `scar_dev_eval_morpheme_span_col` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

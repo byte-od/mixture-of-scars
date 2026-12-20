@@ -56,11 +56,6 @@ C99_SRCS := \
     src/corpus/scar_corpus_ppmi.c
 
 CUDA_SRCS := \
-    src/cuda/e8_substrate.cu \
-    src/cuda/frontend_f2_scouts.cu \
-    src/cuda/cayley_mos_grouped.cu \
-    src/cuda/scache_uscar_rrr.cu \
-    src/cuda/uvv_titan_engine.cu \
     src/cuda/scar_scientific_cuda.cu
 
 C99_HDRS   := $(wildcard include/*.h include/*.inc)
@@ -94,10 +89,7 @@ else
 endif
 
 CUDA_TARGETS := \
-    $(BUILD)/libscar_titan_cuda.so \
-    $(BUILD)/scar_train \
-    $(BUILD)/scar_lean_cuda \
-    $(BUILD)/test_titan_cuda
+    $(BUILD)/libscar_scientific_cuda.so
 
 # Atomic fresh-inode executable installation (prevents XNU arm64 SIGKILL / Linux ETXTBSY)
 INSTALL_BIN_ATOMIC = if ! cmp -s $(1) $(2) 2>/dev/null; then cp -p $(1) $(2).tmp.$$$$ && mv -f $(2).tmp.$$$$ $(2); fi
@@ -197,24 +189,11 @@ endif
 	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/test_scar_scientific_adversarial_metal,$(BUILD)/test_scar_scientific_adversarial)
 endif
 
-$(BUILD)/libscar_titan_cuda.so: $(CUDA_SRCS) $(CUDA_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(NVCC) $(NVCCFLAGS) --compiler-options '-fPIC' -shared $(CUDA_SRCS) -L$(BUILD) -lscar_codec -Xlinker -soname -Xlinker libscar_titan_cuda.so -Xlinker -rpath -Xlinker '$$ORIGIN' -o $@
-
-$(BUILD)/scar_train: src/cuda/scar_train_main.cu $(CUDA_HDRS) $(BUILD)/libscar_titan_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(NVCC) $(NVCCFLAGS) src/cuda/scar_train_main.cu -L$(BUILD) -lscar_titan_cuda -lscar_codec -Xlinker -rpath -Xlinker '$$ORIGIN' -o $@
-
-$(BUILD)/scar_lean_cuda: src/cli/scar_lean_main.c $(C99_HDRS) $(BUILD)/libscar_titan_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_CUDA=1 src/cli/scar_lean_main.c -L$(BUILD) -lscar_titan_cuda -lscar_codec $(RPATH_FLAG) -o $@ $(HOST_LIBS)
-
-$(BUILD)/test_titan_cuda: tests/test_titan_cuda.cu $(CUDA_HDRS) tests/scar_test_common.h $(BUILD)/libscar_titan_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(NVCC) $(NVCCFLAGS) tests/test_titan_cuda.cu -L$(BUILD) -lscar_titan_cuda -lscar_codec -Xlinker -rpath -Xlinker '$$ORIGIN' -o $@
+$(BUILD)/libscar_scientific_cuda.so: $(CUDA_SRCS) $(CUDA_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(NVCC) $(NVCCFLAGS) --compiler-options '-fPIC' -shared $(CUDA_SRCS) -L$(BUILD) -lscar_codec -Xlinker -soname -Xlinker libscar_scientific_cuda.so -Xlinker -rpath -Xlinker '$$ORIGIN' -o $@
 
 cuda: $(C99_TARGETS) $(CUDA_TARGETS)
-	@if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then \
-		$(call INSTALL_BIN_ATOMIC,$(BUILD)/scar_lean_cuda,$(BUILD)/scar_lean); \
-	else \
-		$(call INSTALL_BIN_ATOMIC,$(BUILD)/scar_lean_cpu,$(BUILD)/scar_lean); \
-	fi
+	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/scar_lean_cpu,$(BUILD)/scar_lean)
 
 ifeq ($(UNAME_S),Darwin)
 test_c99: all
@@ -234,11 +213,7 @@ test_metal: metal
 	/usr/bin/lockf -k /tmp/scar_mps_gpu.lock $(BUILD)/test_scar_scientific_adversarial
 
 test_cuda: cuda
-	@if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then \
-		$(BUILD)/test_titan_cuda; \
-	else \
-		echo "[INFO] nvcc present without active NVIDIA GPU (nvidia-smi -L unavailable); CUDA binaries compiled, skipping $(BUILD)/test_titan_cuda."; \
-	fi
+	@echo "[INFO] Built libscar_scientific_cuda.so (Open-Core Scientific ScarCodec CUDA)."
 
 clean:
 	rm -rf $(BUILD)
