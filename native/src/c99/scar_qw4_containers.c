@@ -10,13 +10,41 @@
  * alignment-safe), Law-10 (atomic O_CREAT|O_EXCL|O_NOFOLLOW + fsync + rename).
  */
 
+#if !defined(_POSIX_C_SOURCE) || _POSIX_C_SOURCE < 200809L
+#define _POSIX_C_SOURCE 200809L
+#endif
+
 #include "scar_qw4_containers.h"
 #include "scar_codec_internal.h"
 #include <errno.h>
 #include <math.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
+
+typedef char scar_assert_qw4_off_t_64b[(sizeof(off_t) >= 8) ? 1 : -1];
+
+static int scar_dst_path_reject_nonreg(const char* dst_path) {
+    struct stat st;
+    if (lstat(dst_path, &st) == 0 && !S_ISREG(st.st_mode)) {
+        return -1; /* Reject existing symlinks, directories, FIFOs before writing gigabytes (Law 10) */
+    }
+    return 0;
+}
+
+static int scar_fd_write_zeros_crc32(int fd, uint64_t count, uint32_t* io_crc_opt) {
+    static const uint8_t zbuf[4096] = {0};
+    while (count > 0ULL) {
+        size_t chunk = (count > (uint64_t)sizeof(zbuf)) ? sizeof(zbuf) : (size_t)count;
+        if (scar_write_all_fd(fd, zbuf, chunk) != 0) return -1;
+        if (io_crc_opt != NULL) {
+            *io_crc_opt = scar_crc32_compute(zbuf, chunk, *io_crc_opt);
+        }
+        count -= (uint64_t)chunk;
+    }
+    return 0;
+}
 
 static int scar_qw4_cmp_u32_asc(const void* a, const void* b) {
     uint32_t va = *(const uint32_t*)a;
@@ -33,6 +61,62 @@ static int scar_qw4_cmp_u64_asc(const void* a, const void* b) {
 /* ============================================================================
  * 1. SCARQW41 — 64-Bit Model Manifest + Contiguous LayerMoESlab
  * ============================================================================ */
+
+size_t scar_qw4_pack_moe_slab_to_buf(
+    uint32_t num_experts,
+    uint32_t has_shared,
+    uint32_t top_k,
+    const ScarMoeSlabEntryInput* entries,
+    uint32_t num_entries,
+    uint8_t* dst,
+    size_t dst_cap
+) {
+    if (num_experts == 0u || num_experts > 4096u || has_shared > 1u) return 0u;
+    if (top_k == 0u || top_k > SCAR_MOE_MAX_TOPK || top_k > num_experts) return 0u;
+    uint32_t expected_entries = num_experts * 2u + (has_shared ? 3u : 0u);
+    if (entries == NULL || num_entries != expected_entries || num_entries > 16384u) return 0u;
+
+    uint64_t off = 64ULL + (uint64_t)num_entries * (uint64_t)sizeof(ScarMoeExpertEntry);
+    if (scar_checked_align_pow2_u64(off, 64ULL, &off) != 0) return 0u;
+    for (uint32_t i = 0u; i < num_entries; ++i) {
+        if (entries[i].byte_len < 128u || (dst != NULL && entries[i].blob == NULL)) return 0u;
+        uint64_t al = 0ULL;
+        if (scar_checked_align_pow2_u64((uint64_t)entries[i].byte_len, 64ULL, &al) != 0) return 0u;
+        if (scar_checked_add_u64(&off, al) != 0) return 0u;
+    }
+    if (off > 0x7FFFFFFFULL || !scar_u64_fits_size_t(off)) return 0u;
+    size_t total = (size_t)off;
+    if (dst == NULL) return total;
+    if (dst_cap < total) return 0u;
+
+    memset(dst, 0, total);
+    ScarMoeSlabHeaderV1 sh;
+    memset(&sh, 0, sizeof(sh));
+    memcpy(sh.magic, "MOESLAB1", 8u);
+    sh.num_entries    = num_entries;
+    sh.num_experts    = num_experts;
+    sh.has_shared     = has_shared;
+    sh.top_k          = top_k;
+    sh.entries_offset = 64u;
+    sh.slab_bytes     = (uint32_t)total;
+    memcpy(dst, &sh, sizeof(sh));
+
+    uint64_t cur = 64ULL + (uint64_t)num_entries * (uint64_t)sizeof(ScarMoeExpertEntry);
+    cur = SCAR_ALIGN64_U64(cur);
+    for (uint32_t i = 0u; i < num_entries; ++i) {
+        ScarMoeExpertEntry e;
+        e.expert_id  = entries[i].expert_id;
+        e.proj_kind  = entries[i].proj_kind;
+        e.rel_offset = (uint32_t)cur;
+        e.byte_len   = entries[i].byte_len;
+        memcpy(dst + 64u + (size_t)i * sizeof(ScarMoeExpertEntry), &e, sizeof(e));
+        memcpy(dst + (size_t)cur, entries[i].blob, (size_t)entries[i].byte_len);
+        cur += SCAR_ALIGN64_U64((uint64_t)entries[i].byte_len);
+    }
+
+    if (scar_qw4_validate_moe_slab(dst, total, NULL) != 0) return 0u;
+    return total;
+}
 
 int scar_qw4_validate_moe_slab(const uint8_t* slab_ptr, size_t slab_len, ScarMoeSlabHeaderV1* out_hdr) {
     if (slab_ptr == NULL || slab_len < 64u || slab_len > 0x7FFFFFFFu) {
@@ -265,16 +349,7 @@ int scar_qw4_view_find_tensor(const ScarQw4View* view, uint32_t tensor_id, ScarQ
 }
 
 static int scar_qw4_writer_write_zeros(ScarQw4StreamWriter* w, uint64_t count, int update_crc) {
-    static const uint8_t zbuf[4096] = {0};
-    while (count > 0ULL) {
-        size_t chunk = (count > (uint64_t)sizeof(zbuf)) ? sizeof(zbuf) : (size_t)count;
-        if (scar_write_all_fd(w->fd, zbuf, chunk) != 0) return -1;
-        if (update_crc) {
-            w->running_payload_crc = scar_crc32_compute(zbuf, chunk, w->running_payload_crc);
-        }
-        count -= (uint64_t)chunk;
-    }
-    return 0;
+    return scar_fd_write_zeros_crc32(w->fd, count, update_crc ? &w->running_payload_crc : NULL);
 }
 
 int scar_qw4_writer_begin(
@@ -303,6 +378,7 @@ int scar_qw4_writer_begin(
         if (moe_top_k == 0u || moe_top_k > SCAR_MOE_MAX_TOPK || moe_top_k > num_experts) return -1;
     }
     if (max_descriptors > SCAR_QW4_MAX_TENSORS) return -1;
+    if (scar_dst_path_reject_nonreg(dst_path) != 0) return -1;
 
     size_t dlen = strlen(dst_path);
     if (dlen >= sizeof(w->dst_path)) return -1;
@@ -587,17 +663,7 @@ int scar_engram_encode_row_f32(const float* row_in, uint32_t row_dim, int use_mu
             scar_quantize_block64_custom_soa_f32(blk_clean, 1, 1, 1, 1, NULL, signs64, codes, &sc, NULL);
         }
 
-        uint16_t sc_h = 0u;
-        if (scar_isfinite_f32(sc) && sc > 0.0f) {
-            if (sc > SCAR_FP16_MAX_F32) {
-                sc_h = 0x7BFFu;
-            } else {
-                sc_h = scar_f32_to_f16_bits(sc);
-                if ((sc_h & 0x8000u) != 0u || (sc_h & 0x7C00u) == 0x7C00u) {
-                    sc_h = 0x7BFFu;
-                }
-            }
-        }
+        uint16_t sc_h = (uint16_t)scar_core_f32_to_f16_pos_scale_bits(sc);
         if (sc_h == 0u) {
             memset(codes, 0, sizeof(codes));
             shells16 = 0u;
@@ -755,6 +821,216 @@ size_t scar_engram_pack_to_buf(
     return total;
 }
 
+int scar_engram_writer_begin(
+    ScarEngramStreamWriter* w,
+    const char* dst_path,
+    uint32_t row_dim,
+    int use_multishell,
+    uint32_t num_heads,
+    uint32_t ngram_size,
+    uint64_t num_entries,
+    const int64_t multipliers[3],
+    const int64_t* head_offsets,
+    const int64_t* head_vocab_sizes
+) {
+    if (w == NULL || dst_path == NULL || dst_path[0] == '\0') return -1;
+    memset(w, 0, sizeof(*w));
+    w->fd = -1;
+
+    if (row_dim < 64u || row_dim > SCAR_ENGRAM_MAX_ROW_DIM || (row_dim & 63u) != 0u) return -1;
+    if (num_heads == 0u || num_heads > SCAR_ENGRAM_MAX_HEADS) return -1;
+    if (ngram_size != 2u && ngram_size != 3u) return -1;
+    if (num_entries == 0ULL) return -1;
+    if (multipliers == NULL || head_offsets == NULL || head_vocab_sizes == NULL) return -1;
+    for (uint32_t h = 0u; h < num_heads; ++h) {
+        if (head_offsets[h] < 0 || head_vocab_sizes[h] <= 0) return -1;
+        uint64_t uo = (uint64_t)head_offsets[h], uv = (uint64_t)head_vocab_sizes[h];
+        if (uo > num_entries || uv > num_entries - uo) return -1;
+    }
+    if (scar_dst_path_reject_nonreg(dst_path) != 0) return -1;
+
+    size_t dlen = strlen(dst_path);
+    if (dlen >= sizeof(w->dst_path)) return -1;
+    memcpy(w->dst_path, dst_path, dlen + 1u);
+
+    uint32_t stride = (row_dim / 64u) * (use_multishell ? 12u : 10u);
+    uint64_t meta_bytes = (3ULL + 2ULL * (uint64_t)num_heads) * 8ULL;
+    uint64_t meta_al = 0ULL, data_bytes = 0ULL, data_al = 0ULL;
+    if (scar_checked_align_pow2_u64(meta_bytes, 64ULL, &meta_al) != 0) return -1;
+    if (scar_checked_mul_u64(num_entries, (uint64_t)stride, &data_bytes) != 0) return -1;
+    if (scar_checked_align_pow2_u64(data_bytes, 64ULL, &data_al) != 0) return -1;
+    uint64_t data_off = 64ULL;
+    uint64_t total_est = 0ULL;
+    if (scar_checked_add_u64(&data_off, meta_al) != 0) return -1;
+    total_est = data_off;
+    if (scar_checked_add_u64(&total_est, data_al) != 0) return -1;
+
+    int fd = scar_open_unique_tmp_fd(dst_path, w->tmp_path, sizeof(w->tmp_path));
+    if (fd < 0) return -1;
+    w->fd = fd;
+
+    if (scar_fd_write_zeros_crc32(w->fd, 64ULL, NULL) != 0) {
+        scar_engram_writer_abort(w);
+        return -1;
+    }
+
+    uint8_t meta_buf[640]; /* max (3 + 2*32)*8 = 536 B <= 640 B */
+    memset(meta_buf, 0, sizeof(meta_buf));
+    for (uint32_t k = 0u; k < 3u; ++k) {
+        uint64_t u = 0ULL;
+        memcpy(&u, &multipliers[k], sizeof(u));
+        scar_st_le64(meta_buf + (size_t)k * 8u, u);
+    }
+    for (uint32_t h = 0u; h < num_heads; ++h) {
+        uint64_t uo = 0ULL, uv = 0ULL;
+        memcpy(&uo, &head_offsets[h], sizeof(uo));
+        memcpy(&uv, &head_vocab_sizes[h], sizeof(uv));
+        scar_st_le64(meta_buf + 24u + (size_t)h * 8u, uo);
+        scar_st_le64(meta_buf + 24u + ((size_t)num_heads + (size_t)h) * 8u, uv);
+    }
+    if (scar_write_all_fd(w->fd, meta_buf, (size_t)meta_al) != 0) {
+        scar_engram_writer_abort(w);
+        return -1;
+    }
+    w->running_payload_crc = scar_crc32_compute(meta_buf, (size_t)meta_al, 0u);
+
+    memcpy(w->hdr.magic, SCAR_ENGRAM_MAGIC, 8u);
+    w->hdr.version          = SCAR_ENGRAM_VERSION;
+    w->hdr.flags            = use_multishell ? SCAR_ENGRAM_FLAG_MULTISHELL : 0u;
+    w->hdr.row_dim          = row_dim;
+    w->hdr.row_stride_bytes = stride;
+    w->hdr.num_heads        = num_heads;
+    w->hdr.ngram_size       = ngram_size;
+    w->hdr.num_entries      = num_entries;
+    w->hdr.meta_offset      = 64ULL;
+    w->hdr.data_offset      = data_off;
+    w->rows_written         = 0ULL;
+    w->cur_offset           = data_off;
+    return 0;
+}
+
+typedef struct {
+    const float* rows_f32;
+    uint32_t     row_dim;
+    uint32_t     stride;
+    int          use_ms;
+    uint8_t*     out_packed;
+} ScarEngramEncChunkCtx;
+
+static void scar_engram_enc_chunk_worker(size_t chunk_idx, size_t total_chunks, void* user_ctx) {
+    (void)total_chunks;
+    ScarEngramEncChunkCtx* ctx = (ScarEngramEncChunkCtx*)user_ctx;
+    (void)scar_engram_encode_row_f32(
+        ctx->rows_f32 + chunk_idx * (size_t)ctx->row_dim,
+        ctx->row_dim,
+        ctx->use_ms,
+        ctx->out_packed + chunk_idx * (size_t)ctx->stride
+    );
+}
+
+int scar_engram_writer_append_rows_f32(
+    ScarEngramStreamWriter* w,
+    const float* rows_f32,
+    uint64_t num_rows
+) {
+    if (w == NULL || w->fd < 0) return -1;
+    if (num_rows == 0ULL) return 0;
+    if (rows_f32 == NULL) return -1;
+    if (num_rows > w->hdr.num_entries - w->rows_written) return -1;
+
+    uint32_t stride = w->hdr.row_stride_bytes;
+    uint32_t dim    = w->hdr.row_dim;
+    int      use_ms = ((w->hdr.flags & SCAR_ENGRAM_FLAG_MULTISHELL) != 0u) ? 1 : 0;
+    const uint64_t kBatch = 1024ULL;
+    size_t batch_bytes = 0u;
+    if (scar_checked_mul_sz((size_t)kBatch, (size_t)stride, &batch_bytes) != 0) return -1;
+    uint8_t* pk = (uint8_t*)malloc(batch_bytes);
+    if (pk == NULL) {
+        scar_engram_writer_abort(w);
+        return -1;
+    }
+
+    uint64_t done = 0ULL;
+    while (done < num_rows) {
+        uint64_t cur = num_rows - done;
+        if (cur > kBatch) cur = kBatch;
+        ScarEngramEncChunkCtx ctx;
+        ctx.rows_f32   = rows_f32 + (size_t)(done * (uint64_t)dim);
+        ctx.row_dim    = dim;
+        ctx.stride     = stride;
+        ctx.use_ms     = use_ms;
+        ctx.out_packed = pk;
+        scar_parallel_chunks_run((size_t)cur, 64u, scar_engram_enc_chunk_worker, &ctx);
+
+        size_t wbytes = (size_t)cur * (size_t)stride;
+        if (scar_write_all_fd(w->fd, pk, wbytes) != 0) {
+            free(pk);
+            scar_engram_writer_abort(w);
+            return -1;
+        }
+        w->running_payload_crc = scar_crc32_compute(pk, wbytes, w->running_payload_crc);
+        w->cur_offset   += (uint64_t)wbytes;
+        w->rows_written += cur;
+        done            += cur;
+    }
+    free(pk);
+    return 0;
+}
+
+int scar_engram_writer_commit(ScarEngramStreamWriter* w) {
+    if (w == NULL || w->fd < 0) return -1;
+    if (w->rows_written != w->hdr.num_entries) {
+        scar_engram_writer_abort(w);
+        return -1;
+    }
+    uint64_t aligned_eof = 0ULL;
+    if (scar_checked_align_pow2_u64(w->cur_offset, 64ULL, &aligned_eof) != 0) {
+        scar_engram_writer_abort(w);
+        return -1;
+    }
+    uint64_t tail_pad = aligned_eof - w->cur_offset;
+    if (tail_pad > 0ULL && scar_fd_write_zeros_crc32(w->fd, tail_pad, &w->running_payload_crc) != 0) {
+        scar_engram_writer_abort(w);
+        return -1;
+    }
+    w->cur_offset        = aligned_eof;
+    w->hdr.payload_crc32 = w->running_payload_crc;
+    w->hdr.hdr_crc32     = scar_crc32_compute(&w->hdr, offsetof(ScarEngramHeaderV1, hdr_crc32), 0u);
+
+    if (lseek(w->fd, (off_t)0, SEEK_SET) != (off_t)0 ||
+        scar_write_all_fd(w->fd, &w->hdr, sizeof(w->hdr)) != 0 ||
+        fsync(w->fd) != 0) {
+        scar_engram_writer_abort(w);
+        return -1;
+    }
+    if (close(w->fd) != 0) {
+        w->fd = -1;
+        scar_engram_writer_abort(w);
+        return -1;
+    }
+    w->fd = -1;
+    if (rename(w->tmp_path, w->dst_path) != 0) {
+        scar_engram_writer_abort(w);
+        return -1;
+    }
+    memset(w, 0, sizeof(*w));
+    w->fd = -1;
+    return 0;
+}
+
+void scar_engram_writer_abort(ScarEngramStreamWriter* w) {
+    if (w == NULL) return;
+    if (w->fd >= 0) {
+        (void)close(w->fd);
+        w->fd = -1;
+    }
+    if (w->tmp_path[0] != '\0') {
+        (void)unlink(w->tmp_path);
+    }
+    memset(w, 0, sizeof(*w));
+    w->fd = -1;
+}
+
 /* ============================================================================
  * 3. SCARBPE1 — 64B-Aligned Binary uint32_t External BPE Container
  * ============================================================================ */
@@ -889,7 +1165,7 @@ int scar_bpe_view_bind(const uint8_t* base, size_t byte_len, int verify_crc, Sca
     if (prev != 0u) return -1;
     for (uint32_t t = 0u; t < hdr.vocab_size; ++t) {
         uint32_t cur = scar_ld_u32(off_ptr + ((size_t)t + 1u) * 4u);
-        if (cur <= prev) return -1;
+        if (cur < prev) return -1; /* cur == prev allowed for unassigned vocab tail holes (e.g. Qwen4 248044..248319) */
         if ((cur - prev) > SCAR_BPE_MAX_TOK_LEN) return -1;
         prev = cur;
     }
@@ -919,7 +1195,7 @@ int scar_bpe_view_bind(const uint8_t* base, size_t byte_len, int verify_crc, Sca
             uint32_t ms = scar_ld_u32(off_ptr + (size_t)me.merged_id * 4u);
             uint32_t me_end = scar_ld_u32(off_ptr + ((size_t)me.merged_id + 1u) * 4u);
             uint32_t llen = le - ls, rlen = re - rs, mlen = me_end - ms;
-            if (mlen != llen + rlen ||
+            if (llen == 0u || rlen == 0u || mlen != llen + rlen ||
                 memcmp(str_ptr + ms, str_ptr + ls, (size_t)llen) != 0 ||
                 memcmp(str_ptr + ms + llen, str_ptr + rs, (size_t)rlen) != 0) {
                 ok = 0;
@@ -1106,4 +1382,566 @@ size_t scar_bpe_encode_bytes(
     }
     free(seq);
     return n;
+}
+
+/* ============================================================================
+ * 4. Offline HuggingFace tokenizer.json -> SCARBPE1 Converter (Zero JSON Runtime)
+ * ============================================================================ */
+
+static void scar_bpe_build_gpt2_u2b(int16_t u2b[0x144]) {
+    for (int i = 0; i < 0x144; ++i) u2b[i] = -1;
+    uint8_t direct[256];
+    memset(direct, 0, sizeof(direct));
+    for (int b = 0x21; b <= 0x7E; ++b) { u2b[b] = (int16_t)b; direct[b] = 1u; }
+    for (int b = 0xA1; b <= 0xAC; ++b) { u2b[b] = (int16_t)b; direct[b] = 1u; }
+    for (int b = 0xAE; b <= 0xFF; ++b) { u2b[b] = (int16_t)b; direct[b] = 1u; }
+    int next_cp = 256;
+    for (int b = 0; b < 256; ++b) {
+        if (!direct[b]) {
+            u2b[next_cp++] = (int16_t)b;
+        }
+    }
+}
+
+static int scar_bpe_decode_gpt2_utf8(
+    const uint8_t* in,
+    size_t in_len,
+    const int16_t u2b[0x144],
+    uint8_t* out,
+    size_t out_cap,
+    size_t* out_len
+) {
+    size_t i = 0u, w = 0u;
+    while (i < in_len) {
+        size_t start_i = i;
+        uint32_t cp = 0u;
+        uint8_t c0 = in[i++];
+        if (c0 < 0x80u) {
+            cp = c0;
+        } else if ((c0 & 0xE0u) == 0xC0u) {
+            if (i >= in_len || (in[i] & 0xC0u) != 0x80u) return -1;
+            cp = ((uint32_t)(c0 & 0x1Fu) << 6) | (uint32_t)(in[i++] & 0x3Fu);
+            if (cp < 0x80u) return -1;
+        } else if ((c0 & 0xF0u) == 0xE0u) {
+            if (i + 1u >= in_len || (in[i] & 0xC0u) != 0x80u || (in[i + 1u] & 0xC0u) != 0x80u) return -1;
+            cp = ((uint32_t)(c0 & 0x0Fu) << 12) | ((uint32_t)(in[i] & 0x3Fu) << 6) | (uint32_t)(in[i + 1u] & 0x3Fu);
+            i += 2u;
+            if (cp < 0x800u || (cp >= 0xD800u && cp <= 0xDFFFu)) return -1;
+        } else if ((c0 & 0xF8u) == 0xF0u) {
+            if (i + 2u >= in_len || (in[i] & 0xC0u) != 0x80u || (in[i + 1u] & 0xC0u) != 0x80u || (in[i + 2u] & 0xC0u) != 0x80u) {
+                return -1;
+            }
+            cp = ((uint32_t)(c0 & 0x07u) << 18) | ((uint32_t)(in[i] & 0x3Fu) << 12) |
+                 ((uint32_t)(in[i + 1u] & 0x3Fu) << 6) | (uint32_t)(in[i + 2u] & 0x3Fu);
+            i += 3u;
+            if (cp < 0x10000u || cp > 0x10FFFFu) return -1;
+        } else {
+            return -1;
+        }
+        if (cp < 0x144u && u2b[cp] >= 0) {
+            if (w >= out_cap) return -1;
+            out[w++] = (uint8_t)u2b[cp];
+        } else {
+            /* Pass valid non-GPT2 UTF-8 (e.g., CJK/emoji/space in model.vocab) through verbatim */
+            size_t seq_len = i - start_i;
+            if (seq_len > out_cap - w) return -1;
+            memcpy(out + w, in + start_i, seq_len);
+            w += seq_len;
+        }
+    }
+    *out_len = w;
+    return 0;
+}
+
+typedef struct {
+    uint8_t* raw_key;
+    uint32_t raw_len;
+    uint8_t* dec_bytes;
+    uint32_t dec_len;
+    uint8_t  from_vocab;
+    uint8_t  from_added;
+} ScarHfTokSlot;
+
+typedef struct {
+    uint64_t hash;
+    uint32_t id;
+    uint8_t  used;
+} ScarHfKeyMapSlot;
+
+static int scar_hf_keymap_find(
+    const ScarHfKeyMapSlot* ht,
+    size_t ht_mask,
+    const ScarHfTokSlot* slots,
+    const uint8_t* key,
+    size_t key_len,
+    uint32_t* out_id
+) {
+    uint64_t h = scar_hash_bytes_fnv1a64(key, key_len);
+    size_t pos = (size_t)(h & (uint64_t)ht_mask);
+    while (ht[pos].used) {
+        if (ht[pos].hash == h) {
+            uint32_t tid = ht[pos].id;
+            if ((size_t)slots[tid].raw_len == key_len &&
+                (key_len == 0u || memcmp(slots[tid].raw_key, key, key_len) == 0)) {
+                *out_id = tid;
+                return 0;
+            }
+        }
+        pos = (pos + 1u) & ht_mask;
+    }
+    return -1;
+}
+
+typedef struct {
+    uint8_t* left;
+    uint32_t left_len;
+    uint8_t* right;
+    uint32_t right_len;
+} ScarHfRawMerge;
+
+static int scar_hf_ensure_slot_cap(ScarHfTokSlot** slots_io, uint32_t* cap_io, uint32_t need_id) {
+    if (need_id >= SCAR_BPE_MAX_VOCAB) return -1;
+    if (need_id < *cap_io) return 0;
+    uint32_t new_cap = (*cap_io == 0u) ? 4096u : (*cap_io);
+    while (new_cap <= need_id) {
+        if (new_cap >= SCAR_BPE_MAX_VOCAB / 2u) {
+            new_cap = SCAR_BPE_MAX_VOCAB;
+            break;
+        }
+        new_cap <<= 1;
+    }
+    ScarHfTokSlot* ns = (ScarHfTokSlot*)realloc(*slots_io, (size_t)new_cap * sizeof(ScarHfTokSlot));
+    if (ns == NULL) return -1;
+    memset(ns + *cap_io, 0, (size_t)(new_cap - *cap_io) * sizeof(ScarHfTokSlot));
+    *slots_io = ns;
+    *cap_io   = new_cap;
+    return 0;
+}
+
+int scar_bpe_convert_hf_tokenizer_json(
+    const uint8_t* json_bytes,
+    size_t json_len,
+    uint32_t bos_id,
+    uint32_t eos_id,
+    uint32_t min_vocab_size,
+    int decode_gpt2_byte_level,
+    uint8_t** out_buf,
+    size_t* out_len
+) {
+    if (json_bytes == NULL || json_len < 2u || json_len > (128u * 1024u * 1024u)) return -1;
+    if (out_buf == NULL || out_len == NULL) return -1;
+    if (min_vocab_size > SCAR_BPE_MAX_VOCAB) return -1;
+    *out_buf = NULL;
+    *out_len = 0u;
+
+    int16_t u2b[0x144];
+    scar_bpe_build_gpt2_u2b(u2b);
+
+    ScarHfTokSlot* slots = NULL;
+    uint32_t slot_cap = 0u;
+    uint32_t max_id_plus1 = 0u;
+    ScarHfRawMerge* raw_merges = NULL;
+    uint32_t n_raw_merges = 0u, cap_raw_merges = 0u;
+    int seen_vocab = 0, seen_model = 0, seen_added = 0, seen_merges = 0;
+
+    char* tmp_str = (char*)malloc(SCAR_BPE_MAX_TOK_LEN * 4u + 16u);
+    char* tmp_str2 = (char*)malloc(SCAR_BPE_MAX_TOK_LEN * 4u + 16u);
+    uint8_t* dec_tmp = (uint8_t*)malloc(SCAR_BPE_MAX_TOK_LEN + 16u);
+    ScarHfKeyMapSlot* ht = NULL;
+    uint32_t* offsets = NULL;
+    uint8_t* strings = NULL;
+    ScarBpeMergeEntry* merges = NULL;
+    uint8_t* packed = NULL;
+    int rc = -1;
+
+    if (!tmp_str || !tmp_str2 || !dec_tmp) goto cleanup;
+
+    ScarJsonCursor j = {json_bytes, json_len, 0u};
+    scar_json_skip_ws(&j);
+    if (j.pos >= j.len || j.ptr[j.pos] != '{') goto cleanup;
+    j.pos++;
+    scar_json_skip_ws(&j);
+    if (j.pos < j.len && j.ptr[j.pos] == '}') goto cleanup;
+
+    for (;;) {
+        char root_key[128];
+        if (scar_json_parse_string(&j, root_key, sizeof(root_key), NULL, 0) != 0) goto cleanup;
+        scar_json_skip_ws(&j);
+        if (j.pos >= j.len || j.ptr[j.pos] != ':') goto cleanup;
+        j.pos++;
+
+        if (strcmp(root_key, "added_tokens") == 0) {
+            if (seen_added) goto cleanup;
+            seen_added = 1;
+            scar_json_skip_ws(&j);
+            if (j.pos >= j.len || j.ptr[j.pos] != '[') goto cleanup;
+            j.pos++;
+            scar_json_skip_ws(&j);
+            if (j.pos < j.len && j.ptr[j.pos] == ']') {
+                j.pos++;
+            } else {
+                for (;;) {
+                    scar_json_skip_ws(&j);
+                    if (j.pos >= j.len || j.ptr[j.pos] != '{') goto cleanup;
+                    j.pos++;
+                    scar_json_skip_ws(&j);
+                    int has_id = 0, has_content = 0;
+                    uint64_t tid64 = 0ULL;
+                    size_t clen = 0u;
+                    if (j.pos < j.len && j.ptr[j.pos] == '}') {
+                        j.pos++;
+                    } else {
+                        for (;;) {
+                            char ak[64];
+                            if (scar_json_parse_string(&j, ak, sizeof(ak), NULL, 0) != 0) goto cleanup;
+                            scar_json_skip_ws(&j);
+                            if (j.pos >= j.len || j.ptr[j.pos] != ':') goto cleanup;
+                            j.pos++;
+                            if (strcmp(ak, "id") == 0) {
+                                if (has_id) goto cleanup;
+                                if (scar_json_parse_u64(&j, &tid64) != 0) goto cleanup;
+                                has_id = 1;
+                            } else if (strcmp(ak, "content") == 0) {
+                                if (has_content) goto cleanup;
+                                if (scar_json_parse_string(&j, tmp_str, SCAR_BPE_MAX_TOK_LEN + 1u, &clen, 1) != 0) {
+                                    goto cleanup;
+                                }
+                                has_content = 1;
+                            } else {
+                                if (scar_json_skip_value(&j, 1) != 0) goto cleanup;
+                            }
+                            scar_json_skip_ws(&j);
+                            if (j.pos >= j.len) goto cleanup;
+                            if (j.ptr[j.pos] == ',') { j.pos++; continue; }
+                            if (j.ptr[j.pos] == '}') { j.pos++; break; }
+                            goto cleanup;
+                        }
+                    }
+                    if (has_id && tid64 >= (uint64_t)SCAR_BPE_MAX_VOCAB) goto cleanup;
+                    if (has_id && has_content && clen > 0u && clen <= SCAR_BPE_MAX_TOK_LEN) {
+                        uint32_t tid = (uint32_t)tid64;
+                        if (scar_hf_ensure_slot_cap(&slots, &slot_cap, tid) != 0) goto cleanup;
+                        if (tid + 1u > max_id_plus1) max_id_plus1 = tid + 1u;
+                        if (slots[tid].from_added) goto cleanup;
+                        if (!slots[tid].from_vocab) {
+                            slots[tid].dec_bytes = (uint8_t*)malloc(clen);
+                            if (!slots[tid].dec_bytes) goto cleanup;
+                            memcpy(slots[tid].dec_bytes, tmp_str, clen);
+                            slots[tid].dec_len = (uint32_t)clen;
+                        } else if ((size_t)slots[tid].dec_len != clen ||
+                                   memcmp(slots[tid].dec_bytes, tmp_str, clen) != 0) {
+                            /* Raw UTF-8 added_token overrides non-merge vocab entry */
+                            uint8_t* nb = (uint8_t*)malloc(clen);
+                            if (!nb) goto cleanup;
+                            memcpy(nb, tmp_str, clen);
+                            free(slots[tid].dec_bytes);
+                            slots[tid].dec_bytes = nb;
+                            slots[tid].dec_len   = (uint32_t)clen;
+                        }
+                        slots[tid].from_added = 1u;
+                    }
+                    scar_json_skip_ws(&j);
+                    if (j.pos >= j.len) goto cleanup;
+                    if (j.ptr[j.pos] == ',') { j.pos++; continue; }
+                    if (j.ptr[j.pos] == ']') { j.pos++; break; }
+                    goto cleanup;
+                }
+            }
+        } else if (strcmp(root_key, "model") == 0) {
+            if (seen_model) goto cleanup;
+            seen_model = 1;
+            scar_json_skip_ws(&j);
+            if (j.pos >= j.len || j.ptr[j.pos] != '{') goto cleanup;
+            j.pos++;
+            scar_json_skip_ws(&j);
+            if (j.pos < j.len && j.ptr[j.pos] == '}') {
+                j.pos++;
+            } else {
+                for (;;) {
+                    char mk[64];
+                    if (scar_json_parse_string(&j, mk, sizeof(mk), NULL, 0) != 0) goto cleanup;
+                    scar_json_skip_ws(&j);
+                    if (j.pos >= j.len || j.ptr[j.pos] != ':') goto cleanup;
+                    j.pos++;
+
+                    if (strcmp(mk, "vocab") == 0) {
+                        if (seen_vocab) goto cleanup;
+                        seen_vocab = 1;
+                        scar_json_skip_ws(&j);
+                        if (j.pos >= j.len || j.ptr[j.pos] != '{') goto cleanup;
+                        j.pos++;
+                        scar_json_skip_ws(&j);
+                        if (j.pos < j.len && j.ptr[j.pos] == '}') {
+                            j.pos++;
+                        } else {
+                            for (;;) {
+                                size_t rlen = 0u;
+                                if (scar_json_parse_string(&j, tmp_str, SCAR_BPE_MAX_TOK_LEN * 4u + 1u, &rlen, 1) != 0) {
+                                    goto cleanup;
+                                }
+                                scar_json_skip_ws(&j);
+                                if (j.pos >= j.len || j.ptr[j.pos] != ':') goto cleanup;
+                                j.pos++;
+                                uint64_t tid64 = 0ULL;
+                                if (scar_json_parse_u64(&j, &tid64) != 0 || tid64 >= (uint64_t)SCAR_BPE_MAX_VOCAB) {
+                                    goto cleanup;
+                                }
+                                uint32_t tid = (uint32_t)tid64;
+                                if (rlen == 0u) goto cleanup;
+                                size_t dlen = 0u;
+                                if (decode_gpt2_byte_level) {
+                                    if (scar_bpe_decode_gpt2_utf8((const uint8_t*)tmp_str, rlen, u2b,
+                                                                  dec_tmp, SCAR_BPE_MAX_TOK_LEN, &dlen) != 0 ||
+                                        dlen == 0u) {
+                                        goto cleanup;
+                                    }
+                                } else {
+                                    if (rlen > SCAR_BPE_MAX_TOK_LEN) goto cleanup;
+                                    memcpy(dec_tmp, tmp_str, rlen);
+                                    dlen = rlen;
+                                }
+                                if (scar_hf_ensure_slot_cap(&slots, &slot_cap, tid) != 0) goto cleanup;
+                                if (slots[tid].from_vocab) goto cleanup;
+                                if (tid + 1u > max_id_plus1) max_id_plus1 = tid + 1u;
+                                slots[tid].raw_key = (uint8_t*)malloc(rlen);
+                                if (!slots[tid].raw_key) goto cleanup;
+                                memcpy(slots[tid].raw_key, tmp_str, rlen);
+                                slots[tid].raw_len = (uint32_t)rlen;
+                                if (!slots[tid].from_added) {
+                                    slots[tid].dec_bytes = (uint8_t*)malloc(dlen);
+                                    if (!slots[tid].dec_bytes) goto cleanup;
+                                    memcpy(slots[tid].dec_bytes, dec_tmp, dlen);
+                                    slots[tid].dec_len = (uint32_t)dlen;
+                                }
+                                slots[tid].from_vocab = 1u;
+
+                                scar_json_skip_ws(&j);
+                                if (j.pos >= j.len) goto cleanup;
+                                if (j.ptr[j.pos] == ',') { j.pos++; continue; }
+                                if (j.ptr[j.pos] == '}') { j.pos++; break; }
+                                goto cleanup;
+                            }
+                        }
+                    } else if (strcmp(mk, "merges") == 0) {
+                        if (seen_merges) goto cleanup;
+                        seen_merges = 1;
+                        scar_json_skip_ws(&j);
+                        if (j.pos >= j.len || j.ptr[j.pos] != '[') goto cleanup;
+                        j.pos++;
+                        scar_json_skip_ws(&j);
+                        if (j.pos < j.len && j.ptr[j.pos] == ']') {
+                            j.pos++;
+                        } else {
+                            for (;;) {
+                                if (n_raw_merges >= SCAR_BPE_MAX_MERGES) goto cleanup;
+                                scar_json_skip_ws(&j);
+                                if (j.pos >= j.len) goto cleanup;
+                                size_t l_len = 0u, r_len = 0u;
+                                const uint8_t* l_ptr = NULL;
+                                const uint8_t* r_ptr = NULL;
+                                if (j.ptr[j.pos] == '[') {
+                                    /* HF tokenizers >= 0.20 format: ["left", "right"] */
+                                    j.pos++;
+                                    if (scar_json_parse_string(&j, tmp_str, SCAR_BPE_MAX_TOK_LEN * 4u + 1u, &l_len, 1) != 0) goto cleanup;
+                                    scar_json_skip_ws(&j);
+                                    if (j.pos >= j.len || j.ptr[j.pos] != ',') goto cleanup;
+                                    j.pos++;
+                                    if (scar_json_parse_string(&j, tmp_str2, SCAR_BPE_MAX_TOK_LEN * 4u + 1u, &r_len, 1) != 0) goto cleanup;
+                                    scar_json_skip_ws(&j);
+                                    if (j.pos >= j.len || j.ptr[j.pos] != ']') goto cleanup;
+                                    j.pos++;
+                                    l_ptr = (const uint8_t*)tmp_str;
+                                    r_ptr = (const uint8_t*)tmp_str2;
+                                } else if (j.ptr[j.pos] == '"') {
+                                    /* Legacy HF format: "left right" (single ASCII space separator) */
+                                    size_t flen = 0u;
+                                    if (scar_json_parse_string(&j, tmp_str, SCAR_BPE_MAX_TOK_LEN * 4u + 1u, &flen, 1) != 0) goto cleanup;
+                                    size_t sp_pos = SIZE_MAX;
+                                    for (size_t k = 0u; k < flen; ++k) {
+                                        if (tmp_str[k] == ' ') {
+                                            if (sp_pos != SIZE_MAX) goto cleanup; /* Ambiguous >=2 spaces */
+                                            sp_pos = k;
+                                        }
+                                    }
+                                    if (sp_pos == SIZE_MAX || sp_pos == 0u || sp_pos + 1u >= flen) goto cleanup;
+                                    l_ptr = (const uint8_t*)tmp_str;
+                                    l_len = sp_pos;
+                                    r_ptr = (const uint8_t*)tmp_str + sp_pos + 1u;
+                                    r_len = flen - sp_pos - 1u;
+                                } else {
+                                    goto cleanup;
+                                }
+                                if (l_len == 0u || r_len == 0u) goto cleanup;
+                                if (n_raw_merges == cap_raw_merges) {
+                                    uint32_t nc = (cap_raw_merges == 0u) ? 4096u : (cap_raw_merges * 2u);
+                                    if (nc > SCAR_BPE_MAX_MERGES) nc = SCAR_BPE_MAX_MERGES;
+                                    ScarHfRawMerge* nm = (ScarHfRawMerge*)realloc(raw_merges, (size_t)nc * sizeof(ScarHfRawMerge));
+                                    if (!nm) goto cleanup;
+                                    raw_merges = nm;
+                                    cap_raw_merges = nc;
+                                }
+                                raw_merges[n_raw_merges].left  = (uint8_t*)malloc(l_len);
+                                raw_merges[n_raw_merges].right = (uint8_t*)malloc(r_len);
+                                if (!raw_merges[n_raw_merges].left || !raw_merges[n_raw_merges].right) {
+                                    free(raw_merges[n_raw_merges].left);
+                                    free(raw_merges[n_raw_merges].right);
+                                    goto cleanup;
+                                }
+                                memcpy(raw_merges[n_raw_merges].left, l_ptr, l_len);
+                                memcpy(raw_merges[n_raw_merges].right, r_ptr, r_len);
+                                raw_merges[n_raw_merges].left_len  = (uint32_t)l_len;
+                                raw_merges[n_raw_merges].right_len = (uint32_t)r_len;
+                                n_raw_merges++;
+
+                                scar_json_skip_ws(&j);
+                                if (j.pos >= j.len) goto cleanup;
+                                if (j.ptr[j.pos] == ',') { j.pos++; continue; }
+                                if (j.ptr[j.pos] == ']') { j.pos++; break; }
+                                goto cleanup;
+                            }
+                        }
+                    } else {
+                        if (scar_json_skip_value(&j, 1) != 0) goto cleanup;
+                    }
+                    scar_json_skip_ws(&j);
+                    if (j.pos >= j.len) goto cleanup;
+                    if (j.ptr[j.pos] == ',') { j.pos++; continue; }
+                    if (j.ptr[j.pos] == '}') { j.pos++; break; }
+                    goto cleanup;
+                }
+            }
+        } else {
+            if (scar_json_skip_value(&j, 1) != 0) goto cleanup;
+        }
+
+        scar_json_skip_ws(&j);
+        if (j.pos >= j.len) goto cleanup;
+        if (j.ptr[j.pos] == ',') { j.pos++; continue; }
+        if (j.ptr[j.pos] == '}') { j.pos++; break; }
+        goto cleanup;
+    }
+    scar_json_skip_ws(&j);
+    if (j.pos != j.len || !seen_vocab || max_id_plus1 == 0u) goto cleanup;
+
+    uint32_t vocab_size = (min_vocab_size > max_id_plus1) ? min_vocab_size : max_id_plus1;
+    if (vocab_size == 0u || vocab_size > SCAR_BPE_MAX_VOCAB) goto cleanup;
+    if (scar_hf_ensure_slot_cap(&slots, &slot_cap, vocab_size - 1u) != 0) goto cleanup;
+
+    /* Build O(V) hash table of raw model.vocab keys for O(1) merge resolution */
+    uint32_t n_vocab_keys = 0u;
+    for (uint32_t i = 0u; i < max_id_plus1; ++i) {
+        if (slots[i].from_vocab) ++n_vocab_keys;
+    }
+    if (n_vocab_keys == 0u) goto cleanup;
+
+    size_t ht_cap = 16u;
+    size_t ht_need = (size_t)n_vocab_keys * 2u + 1u;
+    while (ht_cap < ht_need && ht_cap <= (SIZE_MAX >> 1)) ht_cap <<= 1;
+    if (ht_cap <= (size_t)n_vocab_keys) goto cleanup;
+    ht = (ScarHfKeyMapSlot*)calloc(ht_cap, sizeof(ScarHfKeyMapSlot));
+    if (!ht) goto cleanup;
+    size_t ht_mask = ht_cap - 1u;
+
+    for (uint32_t i = 0u; i < max_id_plus1; ++i) {
+        if (!slots[i].from_vocab) continue;
+        uint64_t h = scar_hash_bytes_fnv1a64(slots[i].raw_key, slots[i].raw_len);
+        size_t pos = (size_t)(h & (uint64_t)ht_mask);
+        while (ht[pos].used) {
+            if (ht[pos].hash == h && slots[ht[pos].id].raw_len == slots[i].raw_len &&
+                memcmp(slots[ht[pos].id].raw_key, slots[i].raw_key, slots[i].raw_len) == 0) {
+                goto cleanup; /* Duplicate raw vocab key */
+            }
+            pos = (pos + 1u) & ht_mask;
+        }
+        ht[pos].hash = h;
+        ht[pos].id   = i;
+        ht[pos].used = 1u;
+    }
+
+    if (n_raw_merges > 0u) {
+        merges = (ScarBpeMergeEntry*)malloc((size_t)n_raw_merges * sizeof(ScarBpeMergeEntry));
+        if (!merges) goto cleanup;
+        for (uint32_t m = 0u; m < n_raw_merges; ++m) {
+            uint32_t lid = 0u, rid = 0u, mid = 0u;
+            if (scar_hf_keymap_find(ht, ht_mask, slots, raw_merges[m].left, raw_merges[m].left_len, &lid) != 0 ||
+                scar_hf_keymap_find(ht, ht_mask, slots, raw_merges[m].right, raw_merges[m].right_len, &rid) != 0) {
+                goto cleanup;
+            }
+            size_t mlen = (size_t)raw_merges[m].left_len + (size_t)raw_merges[m].right_len;
+            if (mlen > SCAR_BPE_MAX_TOK_LEN * 4u) goto cleanup;
+            memcpy(tmp_str, raw_merges[m].left, raw_merges[m].left_len);
+            memcpy(tmp_str + raw_merges[m].left_len, raw_merges[m].right, raw_merges[m].right_len);
+            if (scar_hf_keymap_find(ht, ht_mask, slots, (const uint8_t*)tmp_str, mlen, &mid) != 0) {
+                goto cleanup;
+            }
+            /* Re-verify added_tokens never mutated a merge-referenced token's bytes */
+            if (slots[lid].from_added || slots[rid].from_added || slots[mid].from_added) {
+                if ((uint64_t)slots[mid].dec_len != (uint64_t)slots[lid].dec_len + (uint64_t)slots[rid].dec_len ||
+                    memcmp(slots[mid].dec_bytes, slots[lid].dec_bytes, slots[lid].dec_len) != 0 ||
+                    memcmp(slots[mid].dec_bytes + slots[lid].dec_len, slots[rid].dec_bytes, slots[rid].dec_len) != 0) {
+                    goto cleanup;
+                }
+            }
+            merges[m].left_id   = lid;
+            merges[m].right_id  = rid;
+            merges[m].merged_id = mid;
+        }
+    }
+
+    uint64_t str_tot64 = 0ULL;
+    for (uint32_t i = 0u; i < vocab_size; ++i) {
+        if (scar_checked_add_u64(&str_tot64, (uint64_t)slots[i].dec_len) != 0) goto cleanup;
+    }
+    if (str_tot64 == 0ULL || str_tot64 > (uint64_t)UINT32_MAX || !scar_u64_fits_size_t(str_tot64)) goto cleanup;
+
+    offsets = (uint32_t*)malloc(((size_t)vocab_size + 1u) * sizeof(uint32_t));
+    strings = (uint8_t*)malloc((size_t)str_tot64);
+    if (!offsets || !strings) goto cleanup;
+    uint32_t cur_off = 0u;
+    offsets[0] = 0u;
+    for (uint32_t i = 0u; i < vocab_size; ++i) {
+        if (slots[i].dec_len > 0u) {
+            memcpy(strings + cur_off, slots[i].dec_bytes, slots[i].dec_len);
+            cur_off += slots[i].dec_len;
+        }
+        offsets[i + 1u] = cur_off;
+    }
+
+    uint32_t eff_bos = (bos_id < vocab_size) ? bos_id : SCAR_QW4_VACUUM_TOKEN_SENTINEL;
+    uint32_t eff_eos = (eos_id < vocab_size) ? eos_id : SCAR_QW4_VACUUM_TOKEN_SENTINEL;
+    size_t need_bytes = scar_bpe_pack_to_buf(vocab_size, n_raw_merges, eff_bos, eff_eos,
+                                             offsets, strings, cur_off, merges, NULL, 0u);
+    if (need_bytes == 0u) goto cleanup;
+    packed = (uint8_t*)malloc(need_bytes);
+    if (!packed) goto cleanup;
+    if (scar_bpe_pack_to_buf(vocab_size, n_raw_merges, eff_bos, eff_eos,
+                             offsets, strings, cur_off, merges, packed, need_bytes) != need_bytes) {
+        goto cleanup;
+    }
+
+    *out_buf = packed;
+    *out_len = need_bytes;
+    packed = NULL;
+    rc = 0;
+
+cleanup:
+    free(packed);
+    free(merges);
+    free(strings);
+    free(offsets);
+    free(ht);
+    for (uint32_t m = 0u; m < n_raw_merges; ++m) {
+        free(raw_merges[m].left);
+        free(raw_merges[m].right);
+    }
+    free(raw_merges);
+    for (uint32_t i = 0u; i < slot_cap; ++i) {
+        free(slots[i].raw_key);
+        free(slots[i].dec_bytes);
+    }
+    free(slots);
+    free(dec_tmp);
+    free(tmp_str2);
+    free(tmp_str);
+    return rc;
 }

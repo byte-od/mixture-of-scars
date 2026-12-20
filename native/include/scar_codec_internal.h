@@ -63,6 +63,18 @@ static inline int scar_range_in_bounds_u64(uint64_t off, uint64_t len, uint64_t 
     return (off <= file_len && len <= (file_len - off)) ? 1 : 0;
 }
 
+/* Single-source FNV-1a 64-bit + splitmix64 byte-slice hash (shared by BPE & converter hash tables) */
+static inline uint64_t scar_hash_bytes_fnv1a64(const uint8_t* p, size_t len) {
+    uint64_t h = 0xCBF29CE484222325ULL;
+    if (p != NULL) {
+        for (size_t i = 0u; i < len; ++i) {
+            h ^= (uint64_t)p[i];
+            h *= 0x100000001B3ULL;
+        }
+    }
+    return scar_core_splitmix64(h);
+}
+
 static inline int scar_checked_mul_sz(size_t a, size_t b, size_t* out) {
     if (out == NULL) return -1;
     if (a != 0u && b > SIZE_MAX / a) return -1;
@@ -509,6 +521,18 @@ void scar_quantize_block64_e8_ms_f32(
     const float* signs64_opt,
     uint8_t out_codes8[8],
     uint16_t* out_shells16,
+    float* out_scale,
+    float out_rec[64]
+);
+/* Raw-domain Block-64 quantizer (apply_fwht64 == 0) for FWHT_WIDE 512/1024 pre-rotated tiles. */
+void scar_quantize_block64_direct_f32(
+    const float x_in[64],
+    int use_e8,
+    int use_multishell,
+    int biorthogonal,
+    const ScarD4LutSoA* d4_soa_opt,
+    uint8_t* out_codes,
+    uint16_t* out_shells16_opt,
     float* out_scale,
     float out_rec[64]
 );
@@ -1021,6 +1045,32 @@ size_t scar_nd_encode_with_backend(
     size_t dst_cap,
     const ScarNdEncBackendOps* gpu_ops_opt
 );
+
+/* ============================================================================
+ * 6. Bounded RFC-8259 Offline JSON Micro-Lexer (Strictly Offline Ingestion)
+ *    Implemented in scar_safetensors.c; shared by safetensors headers,
+ *    tokenizer.json -> SCARBPE1, and scar-qw4-convert (index.json / config.json).
+ *    Zero JSON in runtime engines; zero coupling to Makefile.physics.
+ * ============================================================================ */
+
+typedef struct {
+    const uint8_t* ptr;
+    size_t         len;
+    size_t         pos;
+} ScarJsonCursor;
+
+void scar_json_skip_ws(ScarJsonCursor* j);
+int  scar_json_parse_string(
+    ScarJsonCursor* j,
+    char* out_buf,
+    size_t out_cap,
+    size_t* out_len_opt,
+    int allow_nul
+);
+int  scar_json_parse_u64(ScarJsonCursor* j, uint64_t* out_val);
+int  scar_json_parse_i64(ScarJsonCursor* j, int64_t* out_val);
+int  scar_json_parse_bool(ScarJsonCursor* j, int* out_val);
+int  scar_json_skip_value(ScarJsonCursor* j, int depth);
 
 #ifdef __cplusplus
 }

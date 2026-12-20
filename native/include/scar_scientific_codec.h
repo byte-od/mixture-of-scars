@@ -579,6 +579,30 @@ size_t scar_sci2d_pack_precomputed_to_buf(
     size_t dst_cap
 );
 
+/* Extended SC2DSCAR v2 encoder configuration (E8-MultiShell / INT4-B64 / FWHT-Wide / INT4_SCAR / COL_SPIKE_FP16). */
+typedef struct {
+    uint32_t codec_mode;         /* D4_VQ4 (0), GOSSET_E8 (1), or INT4_BLK64 (2) */
+    uint32_t use_fp16_scales;    /* 1 = FP16 block scales, 0 = FP32 */
+    uint32_t use_e8_multishell;  /* 1 = E8-MultiShell (requires GOSSET_E8) */
+    uint32_t use_fwht_wide;      /* 1 = FWHT-512/1024 pre-rotation (auto-disabled if cols % 512 != 0 when auto) */
+    uint32_t scar_rank;          /* 0..64 residual low-rank scar */
+    uint32_t use_int4_scar;      /* 1 = INT4-B64 scar (requires scar_rank > 0), 0 = 2-bit ternary scar */
+    uint32_t num_col_spikes;     /* 0..cols top outlier columns preserved exact in FP16 */
+} ScarSci2DExtConfig;
+
+void scar_sci2d_default_ext_config(ScarSci2DExtConfig* cfg, uint32_t codec_mode);
+
+/* Encodes [rows, cols] float32 matrix into extended SC2DSCAR v2 container (0 on error).
+ * Pass dst == NULL for exact/upper-bound required bytes; streams low-RAM when scar_rank == 0 && num_col_spikes == 0. */
+size_t scar_sci2d_encode_extended_to_buf(
+    const float* src,
+    uint32_t rows,
+    uint32_t cols,
+    const ScarSci2DExtConfig* cfg,
+    uint8_t* dst,
+    size_t dst_cap
+);
+
 int scar_block_view_v6_bind(
     const uint8_t* base,
     size_t byte_len,

@@ -1676,6 +1676,7 @@ if [[ "${MODE}" == "--full" ]]; then
   clang -std=c11 "${SAN_FLAGS[@]}" src/cli/scar_cli.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar-cli "${SAN_HOST_LIBS[@]}"
   clang -std=c11 "${SAN_FLAGS[@]}" src/cli/scar_lean_main.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar_lean_cpu "${SAN_HOST_LIBS[@]}"
   clang -std=c11 "${SAN_FLAGS[@]}" tools/scar_expand_isometric.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar_expand_isometric "${SAN_HOST_LIBS[@]}"
+  clang -std=c11 "${SAN_FLAGS[@]}" tools/scar_qw4_convert.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar-qw4-convert "${SAN_HOST_LIBS[@]}"
   clang -std=c11 "${SAN_FLAGS[@]}" tests/test_c99_phase0.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/test_c99_phase0 "${SAN_HOST_LIBS[@]}"
   clang -std=c11 "${SAN_FLAGS[@]}" tests/test_scar_lean_native.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/test_scar_lean_native "${SAN_HOST_LIBS[@]}"
 
@@ -1696,6 +1697,9 @@ if [[ "${MODE}" == "--full" ]]; then
     run_gpu_cmd ./build_san/scar-physics-bench rfi-filter --n-ant 16 --jammer-amp 1000
     run_gpu_cmd ./build_san/scar-physics-bench codec-bench --rows 64 --cols 128 --iters 1
     ./build_san/scar-physics-bench gather-bench --rows 64 --cols 128 --iters 200
+    ./build_san/scar-qw4-convert --self-test
+    assert_cli_clean_reject "scar-qw4-convert --bad-flag" ./build_san/scar-qw4-convert --bad-flag
+    assert_cli_clean_reject "scar-qw4-convert missing args" ./build_san/scar-qw4-convert --model-dir /tmp
     assert_cli_clean_reject "scar-physics-bench --bad-flag" ./build_san/scar-physics-bench gather-bench --bad-flag
     assert_cli_clean_reject "scar-physics-bench --rows 0" ./build_san/scar-physics-bench gather-bench --rows 0
     if [[ -f "../data/public_physical_benchmarks/spitzer_irac.fits" ]]; then
@@ -1716,6 +1720,7 @@ fi
 run_gpu_cmd ./build/scar-physics-bench rfi-filter --n-ant 16 --jammer-amp 1000
 run_gpu_cmd ./build/scar-physics-bench codec-bench --rows 64 --cols 128 --iters 1
 ./build/scar-physics-bench gather-bench --rows 64 --cols 128 --iters 200
+./build/scar-qw4-convert --self-test
 if command -v nvcc >/dev/null 2>&1; then
   make -j8 cuda
   if command -v nvidia-smi >/dev/null 2>&1 && nvidia-smi -L >/dev/null 2>&1; then

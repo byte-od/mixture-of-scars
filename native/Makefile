@@ -72,6 +72,7 @@ C99_TARGETS := \
     $(BUILD)/scar-cli \
     $(BUILD)/scar_lean_cpu \
     $(BUILD)/scar_expand_isometric \
+    $(BUILD)/scar-qw4-convert \
     $(BUILD)/test_c99_phase0 \
     $(BUILD)/test_scar_lean_native
 
@@ -121,6 +122,9 @@ $(BUILD)/scar_lean_cpu: src/cli/scar_lean_main.c $(C99_HDRS) $(BUILD)/libscar_co
 
 $(BUILD)/scar_expand_isometric: tools/scar_expand_isometric.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
 	$(CC) $(CFLAGS_BASE) tools/scar_expand_isometric.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+
+$(BUILD)/scar-qw4-convert: tools/scar_qw4_convert.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $(CFLAGS_BASE) tools/scar_qw4_convert.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
 $(BUILD)/test_c99_phase0: tests/test_c99_phase0.c $(TEST_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
 	$(CC) $(CFLAGS_BASE) tests/test_c99_phase0.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)

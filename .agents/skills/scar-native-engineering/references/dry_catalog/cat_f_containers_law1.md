@@ -1,6 +1,6 @@
 # Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`135` Estado 1 + `27` Estado 2 = `162` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`156` Estado 1 + `26` Estado 2 = `182` símbolos (`0` Estado 3)**
 
 ## Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
@@ -133,7 +133,7 @@
 | `scar_engram_decode_row_o1_f32` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Decodificador O(1) alignment-safe Law-8 (`scar_ld_u16`, `FWHT-64` normalizado + `signs64`) de `SCARENG1` |
 | `scar_engram_pack_to_buf` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Empacotador fail-closed com dual CRC32 e auto-validação do container `SCARENG1` |
 | `scar_bpe_pack_to_buf` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Empacotador 64B-alinhado `uint32_t` com dual CRC32 do container `SCARBPE1` |
-| `scar_bpe_view_bind` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Binder Law-1 de `SCARBPE1` (offsets estritamente crescentes, sem self-loop nem pares duplicados) |
+| `scar_bpe_view_bind` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Binder Law-1 de `SCARBPE1` (offsets não-decrescentes com suporte a lacunas finais, rejeita tokens vazios em merges, self-loop e pares duplicados) |
 | `scar_bpe_decode_tokens` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Decodificador overflow-safe `uint32_t[] -> bytes` sobre `ScarBpeView` |
 | `scar_bpe_encode_bytes` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Codificador determinístico `bytes -> uint32_t[]` com tabela hash de merges sobre `ScarBpeView` |
 | `scar_safetensors_bind` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Parser puro C11 RFC-8259 (profundidade `<= 32`, `<= 64 MiB`) + Law-1 disjunção de `safetensors` |
@@ -142,6 +142,27 @@
 | `scar_safetensors_find` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Busca exata por nome de tensor em `ScarSafetensorsView` |
 | `scar_safetensors_read_f32` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Leitor Law-8 alignment-safe para `BF16`/`F16`/`F32`/`F64`/`F8_E4M3`/`F8_E5M2`/`I64`..`BOOL` |
 | `scar_bv6_block_scale` | `native/include/scar_scientific_codec.h` | C11 / C++20 / CUDA | Leitor alignment-safe de escala por bloco `SC2DSCAR v2` (`FP16_SCALES` ou `FP32`, `scar_scientific_2d.c` + testes) |
+| `scar_qw4_writer_abort` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Limpeza segura + `unlink` de tmp em falha do escritor `SCARQW41` (`scar_qw4_containers.c` + `scar-qw4-convert`) |
+| `scar_bpe_token_bytes` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Consulta O(1) de bytes por `token_id` em `ScarBpeView` (`scar_qw4_containers.c` + `scar-qw4-convert` + testes) |
+| `scar_safetensors_dtype_bytes` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Largura em bytes dos dtypes `safetensors` (`scar_safetensors.c` + testes) |
+| `scar_qw4_make_tensor_id` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Mapeamento bijetivo não-nulo `(layer_idx, sub_id) -> uint32_t tensor_id` |
+| `ScarMoeSlabEntryInput` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Entrada de blob `SC2DSCAR v2` para empacotamento em `LayerMoESlab` contíguo |
+| `scar_qw4_pack_moe_slab_to_buf` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Empacotador `< 2 GiB` 64B-alinhado + auto-validador de `LayerMoESlab` (`scar_qw4_containers.c` + `scar-qw4-convert` + testes) |
+| `ScarEngramStreamWriter` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Escritor streaming atômico 64-bit `SCARENG1` (`O_EXCL`/`O_NOFOLLOW` + CRC32 incremental + `fsync` + `rename`) |
+| `scar_engram_writer_begin` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Inicialização atômica do escritor streaming `SCARENG1` (metadados 64B-alinhados + `lstat` anti-symlink) |
+| `scar_engram_writer_append_rows_f32` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Append paralelo (`scar_parallel_chunks_run`) em blocos de 1024 linhas `E8`/`E8-MS` + CRC32 incremental |
+| `scar_engram_writer_commit` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Selagem fail-closed (`rows_written == num_entries`, pad 64B, dual CRC32, `lseek(0)`, `fsync`, `rename`) |
+| `scar_engram_writer_abort` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Limpeza segura + `unlink` de tmp em falha do escritor streaming `SCARENG1` |
+| `scar_bpe_convert_hf_tokenizer_json` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Conversor offline `tokenizer.json -> SCARBPE1` (GPT-2 inverse `U+0100->0x00`, `added_tokens` raw UTF-8, `["a","b"]` & `"a b"`, lacunas) |
+| `scar_safetensors_read_slice_f32` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Leitor alignment-safe de fatia arbitrária `[elem_offset .. +elem_count)` em `ScarSafetensorsView` (`scar_safetensors.c` + `scar-qw4-convert` + testes) |
+| `scar_safetensors_read_i64` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Leitor exato 64-bit `I64` (`> 2^24` sem perda FP32, `scar_ld_le_i64`, fail-closed fora de `SCAR_ST_DT_I64`) |
+| `ScarJsonCursor` | `native/include/scar_codec_internal.h` | C11 / C++20 | Cursor do micro-lexer RFC-8259 offline compartilhado por `safetensors`, `tokenizer.json`, `config.json` e `index.json` |
+| `scar_json_skip_ws` | `native/include/scar_codec_internal.h` | C11 / C++20 | Avanço de espaços RFC-8259 sobre `ScarJsonCursor` |
+| `scar_json_parse_string` | `native/include/scar_codec_internal.h` | C11 / C++20 | Parser de string JSON com decodificação UTF-8/surrogates e modo NUL-safe (`allow_nul`) |
+| `scar_json_parse_u64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Parser overflow-safe de inteiro JSON `uint64_t` |
+| `scar_json_parse_bool` | `native/include/scar_codec_internal.h` | C11 / C++20 | Parser de booleano JSON (`true`/`false`) |
+| `scar_json_skip_value` | `native/include/scar_codec_internal.h` | C11 / C++20 | Skipper recursivo com limite de profundidade `<= 32` sobre `ScarJsonCursor` |
+| `scar_hash_bytes_fnv1a64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Hash FNV-1a 64-bit + `scar_core_splitmix64` compartilhado por tabelas `SCARBPE1` e `scar-qw4-convert` |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -170,9 +191,8 @@
 | `scar_bv6_row_exp2` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (oráculo exclusivo de teste em `test_scar_scientific_adversarial.c`/`test_titan_cuda.cu`, `0` chamadores de produção) |
 | `scar_core_engram_ngram_hash_u64` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (hash determinístico 64-bit de N-grama PLE/Engram; promover no runtime Marco 3) |
 | `scar_qw4_view_get_desc` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (leitor indexado alignment-safe de descritor `SCARQW41`; promover no loader Marco 3) |
-| `scar_qw4_writer_abort` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (limpeza segura + `unlink` de tmp em falha do escritor `SCARQW41`; promover no conversor Marco 2) |
-| `scar_bpe_token_bytes` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (consulta O(1) de bytes por `token_id` em `ScarBpeView`; promover no CLI Marco 3) |
-| `scar_safetensors_dtype_bytes` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (largura em bytes dos dtypes `safetensors`; promover no conversor Marco 2) |
+| `ScarQw4SubId` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (enum canônico de sub-IDs `SCARQW41`; promover no loader Marco 3) |
+| `scar_json_parse_i64` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (parser overflow-safe JSON `int64_t` em `scar_safetensors.c`; promover no 2º chamador direto) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

@@ -1,6 +1,6 @@
 # Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`125` Estado 1 + `26` Estado 2 = `151` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`127` Estado 1 + `24` Estado 2 = `151` símbolos (`0` Estado 3)**
 
 ## Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
@@ -132,11 +132,12 @@
 | `scar_sci_eval_metrics_f32` | `native/include/scar_physics_lab.h` | C11 / C++20 | Avaliador único FP64 de RMSE/Rel-RMSE/MaxAbs/SNR, `NaN`/`sNaN` e `zero-bleed` |
 | `scar_io_write_comparison_png_ex_f32` | `native/include/scar_physics_lab.h` | C11 / C++20 | Escritor PNG zero-dep RFC 2083/1950/1951 com orientação `flip_y` (`origin='lower'` FITS/CF) |
 | `scar_io_write_comparison_png_f32` | `native/include/scar_physics_lab.h` | C11 / C++20 | Wrapper top-down (`flip_y=0`) sobre `scar_io_write_comparison_png_ex_f32` |
+| `scar_resolve_tmpdir` | `native/include/scar_containers.h` | C11 / C++20 | Resolvedor canônico de diretório temporário (`SCAR_TEST_TMPDIR -> /tmp -> TMPDIR -> build/test_tmp`; `scar_container.c` + `scar-qw4-convert` + testes) |
+| `scar_st_le64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Escrita little-endian alignment-safe `uint64_t` (`scar_qw4_containers.c` + `scar-qw4-convert` + testes) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
-| `scar_resolve_tmpdir` | `native/include/scar_containers.h` | Já em `scar_containers.h` (`1×` em `scar_container.c`; promover para Estado 1 no 2º chamador) |
 | `scar_arena_init_ext` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (API pública de arena sobre buffer externo 64B via `scar_align64_uptr`) |
 | `parse_trimmed_f64_str` | `native/src/physics/scar_physics_io.c` | `native/include/scar_cli_args.h` (parser `strtod` com trim local em `scar_physics_io.c`, `2×` local) |
 | `parse_trimmed_i64_str` | `native/src/physics/scar_physics_io.c` | `native/include/scar_cli_args.h` (parser `strtoll` com trim local em `scar_physics_io.c`, `2×` local) |
@@ -161,7 +162,6 @@
 | `lean_run_autoregressive_infer` | `native/src/cli/scar_lean_main.c` | `native/include/scar_cli_args.h` (se outro CLI executar inferência autorregressiva multi-backend) |
 | `run_val_shard_eval` | `native/src/cuda/scar_train_main.cu` | `native/src/cuda/scar_cuda_common.cuh` (se outro binário CUDA rodar avaliação held-out `--val-shard`) |
 | `scar_checked_align_pow2_u64` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (alinhamento `uint64_t` potência de 2 *overflow-safe*, `1` TU em `scar_qw4_containers.c`; promover no 2º TU) |
-| `scar_st_le64` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (escrita little-endian alignment-safe `uint64_t`, `1` TU em `scar_qw4_containers.c`; promover no 2º TU) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

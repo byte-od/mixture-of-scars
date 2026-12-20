@@ -1134,6 +1134,7 @@ static void scar_quantize_block64_custom_soa_impl(
     int init_by_rms,
     int biorthogonal,
     int post_scale_rec,
+    int apply_fwht64,
     const ScarD4LutSoA* d4_soa_opt,
     const float* signs64_opt,
     uint8_t* out_codes,
@@ -1186,7 +1187,9 @@ static void scar_quantize_block64_custom_soa_impl(
             z_rot[i] = (z_rot[i] * bs1) * bs2;
         }
     }
-    scar_fwht64_block_simd(z_rot, signs64_opt);
+    if (apply_fwht64) {
+        scar_fwht64_block_simd(z_rot, signs64_opt);
+    }
 
     const ScarD4LutSoA* d4_soa = (!use_e8) ? ((d4_soa_opt != NULL) ? d4_soa_opt : &g_scar_d4_soa) : NULL;
 
@@ -1275,7 +1278,11 @@ static void scar_quantize_block64_custom_soa_impl(
     } else {
         if (out_shells16_opt != NULL) *out_shells16_opt = best_shells16;
         if (out_rec != NULL) {
-            if (post_scale_rec != 0 || fabsf(sc_opt) > SCAR_BSCALE_SPLIT_THRESH_F32) {
+            if (!apply_fwht64) {
+                for (int i = 0; i < 64; ++i) {
+                    out_rec[i] = scar_core_apply_bscale_split_f32(u_hat[i], sc_opt);
+                }
+            } else if (post_scale_rec != 0 || fabsf(sc_opt) > SCAR_BSCALE_SPLIT_THRESH_F32) {
                 float u_amax = 0.0f;
                 for (int i = 0; i < 64; ++i) {
                     float au = fabsf(u_hat[i]);
@@ -1330,7 +1337,7 @@ void scar_quantize_block64_custom_soa_f32(
     float out_rec[64]
 ) {
     scar_quantize_block64_custom_soa_impl(
-        x_in, use_e8, init_by_rms, biorthogonal, post_scale_rec,
+        x_in, use_e8, init_by_rms, biorthogonal, post_scale_rec, 1,
         d4_soa_opt, signs64_opt, out_codes, NULL, out_scale, out_rec
     );
 }
@@ -1349,8 +1356,28 @@ void scar_quantize_block64_e8_ms_f32(
         return;
     }
     scar_quantize_block64_custom_soa_impl(
-        x_in, 1, 1, biorthogonal, post_scale_rec,
+        x_in, 1, 1, biorthogonal, post_scale_rec, 1,
         NULL, signs64_opt, out_codes8, out_shells16, out_scale, out_rec
+    );
+}
+
+void scar_quantize_block64_direct_f32(
+    const float x_in[64],
+    int use_e8,
+    int use_multishell,
+    int biorthogonal,
+    const ScarD4LutSoA* d4_soa_opt,
+    uint8_t* out_codes,
+    uint16_t* out_shells16_opt,
+    float* out_scale,
+    float out_rec[64]
+) {
+    if (use_multishell && (!use_e8 || out_shells16_opt == NULL)) {
+        return;
+    }
+    scar_quantize_block64_custom_soa_impl(
+        x_in, use_e8, 1, biorthogonal, 1, 0,
+        d4_soa_opt, NULL, out_codes, use_multishell ? out_shells16_opt : NULL, out_scale, out_rec
     );
 }
 

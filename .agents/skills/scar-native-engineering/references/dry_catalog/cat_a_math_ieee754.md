@@ -1,6 +1,6 @@
 # Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`152` Estado 1 + `21` Estado 2 = `173` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`154` Estado 1 + `21` Estado 2 = `175` símbolos (`0` Estado 3)**
 
 ## Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
@@ -159,6 +159,8 @@
 | `SCAR_QMC_U01_MAX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto estrito `1 - 2^-24` (`0.99999994f`) de quantil QMC em `(0, 1)` |
 | `scar_core_clamp_qmc_u01_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Clamp fail-closed de quantil `u_qmc` em `(0, 1)` (`NaN -> 0.5f`; C99 + CUDA + Metal MSL) |
 | `scar_core_isnan_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Predicado bit-exato IEEE-754 de `NaN` FP32 (`scar_isnan_f32` + `scar_core_clamp_qmc_u01_f32`) |
+| `scar_core_f32_to_f16_finite_bits` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Quantizador IEEE-754 binary16 assinalado finito (`±65504`, flush `±0/Inf/NaN -> 0`; `BLOCK_MEAN_F16` + `COL_SPIKE_FP16` + `RAW_FP16`) |
+| `scar_core_f32_to_f16_pos_scale_bits` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Quantizador IEEE-754 binary16 de escala positiva (`<=0/non-finite -> 0`, `>65504 -> 0x7BFF`; `SC2DSCAR v2` + `SCARENG1`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

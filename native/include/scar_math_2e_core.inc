@@ -2223,13 +2223,33 @@ SCAR_M2E_FN int scar_core_f16_is_finite_nonzero(SCAR_M2E_U32 h_u32) {
            ((h & (SCAR_M2E_U32)0x7FFFu) != (SCAR_M2E_U32)0u);
 }
 
+/* Single-source IEEE-754 binary16 finite signed quantizer (clamps +-SCAR_FP16_MAX_F32, flushes +-0/Inf/NaN -> 0) */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_f32_to_f16_finite_bits(float v) {
+    if (!scar_core_isfinite_f32(v)) return (SCAR_M2E_U32)0u;
+    if (v > SCAR_FP16_MAX_F32) v = SCAR_FP16_MAX_F32;
+    else if (v < -SCAR_FP16_MAX_F32) v = -SCAR_FP16_MAX_F32;
+    SCAR_M2E_U32 h = scar_core_f32_to_f16_bits(v);
+    if ((h & (SCAR_M2E_U32)0x7C00u) == (SCAR_M2E_U32)0x7C00u) {
+        return ((h & (SCAR_M2E_U32)0x8000u) != (SCAR_M2E_U32)0u) ? (SCAR_M2E_U32)0xFBFFu : (SCAR_M2E_U32)0x7BFFu;
+    }
+    return ((h & (SCAR_M2E_U32)0x7FFFu) != (SCAR_M2E_U32)0u) ? h : (SCAR_M2E_U32)0u;
+}
+
+/* Single-source IEEE-754 binary16 positive block-scale quantizer (<=0/non-finite -> 0, >65504 -> 0x7BFF) */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_f32_to_f16_pos_scale_bits(float sc) {
+    if (!scar_core_isfinite_f32(sc) || !(sc > 0.0f)) return (SCAR_M2E_U32)0u;
+    if (sc > SCAR_FP16_MAX_F32) return (SCAR_M2E_U32)0x7BFFu;
+    SCAR_M2E_U32 h = scar_core_f32_to_f16_bits(sc);
+    if ((h & (SCAR_M2E_U32)0x8000u) != (SCAR_M2E_U32)0u ||
+        (h & (SCAR_M2E_U32)0x7C00u) == (SCAR_M2E_U32)0x7C00u) {
+        return (SCAR_M2E_U32)0x7BFFu;
+    }
+    return ((h & (SCAR_M2E_U32)0x7FFFu) != (SCAR_M2E_U32)0u) ? h : (SCAR_M2E_U32)0u;
+}
+
 /* Single-source finite FP16 block-mean quantizer (clamps +-SCAR_FP16_MAX_F32, flushes +-0/Inf/NaN -> 0) */
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_sci2d_quant_mean_f16_f32(float mu_f) {
-    if (!scar_core_isfinite_f32(mu_f)) return (SCAR_M2E_U32)0u;
-    if (mu_f > SCAR_FP16_MAX_F32) mu_f = SCAR_FP16_MAX_F32;
-    else if (mu_f < -SCAR_FP16_MAX_F32) mu_f = -SCAR_FP16_MAX_F32;
-    SCAR_M2E_U32 h = scar_core_f32_to_f16_bits(mu_f);
-    return scar_core_f16_is_finite_nonzero(h) ? h : (SCAR_M2E_U32)0u;
+    return scar_core_f32_to_f16_finite_bits(mu_f);
 }
 
 /* Single-source global Q8 auto-gate for SC2DSCAR v2 BLOCK_MEAN_F16 (64-bit overflow-proof up to 2^32 blocks) */

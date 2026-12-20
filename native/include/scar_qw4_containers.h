@@ -46,6 +46,64 @@ enum ScarQw4TensorKind {
     SCAR_QW4_TKIND_RAW_I64        = 5u  /* Exact int64 metadata (PLE multipliers / offsets) */
 };
 
+/* Deterministic component sub-IDs within root (layer_idx = 0xFFFFFFFFu) or layer L (0..num_layers-1).
+ * Bijective mapping scar_qw4_make_tensor_id guarantees non-zero collision-free uint32_t tensor IDs. */
+enum ScarQw4SubId {
+    /* Root tensors (layer_idx == 0xFFFFFFFFu) */
+    SCAR_QW4_SUB_EMBED_TOKENS      = 1u,
+    SCAR_QW4_SUB_FINAL_NORM        = 2u,
+    SCAR_QW4_SUB_LM_HEAD           = 3u,
+    /* Layer norms & Hyper-Connections (hc_count = 4) */
+    SCAR_QW4_SUB_INPUT_NORM        = 10u,
+    SCAR_QW4_SUB_POST_ATTN_NORM    = 11u,
+    SCAR_QW4_SUB_HC_ATTN_NORM      = 12u,
+    SCAR_QW4_SUB_HC_ATTN_DOWN      = 13u,
+    SCAR_QW4_SUB_HC_ATTN_UP        = 14u,
+    SCAR_QW4_SUB_HC_ATTN_INJECT    = 15u,
+    SCAR_QW4_SUB_HC_MLP_NORM       = 16u,
+    SCAR_QW4_SUB_HC_MLP_DOWN       = 17u,
+    SCAR_QW4_SUB_HC_MLP_UP         = 18u,
+    SCAR_QW4_SUB_HC_MLP_INJECT     = 19u,
+    /* Gated DeltaNet (30x linear_attention layers) */
+    SCAR_QW4_SUB_DN_IN_QKV         = 20u,
+    SCAR_QW4_SUB_DN_IN_Z           = 21u,
+    SCAR_QW4_SUB_DN_IN_A           = 22u,
+    SCAR_QW4_SUB_DN_IN_B           = 23u,
+    SCAR_QW4_SUB_DN_CONV1D         = 24u,
+    SCAR_QW4_SUB_DN_A_LOG          = 25u,
+    SCAR_QW4_SUB_DN_DT_BIAS        = 26u,
+    SCAR_QW4_SUB_DN_NORM           = 27u,
+    SCAR_QW4_SUB_DN_OUT_PROJ       = 28u,
+    /* QSA projections (10x full_attention layers; indexer.* 100% dropped for SCache O(1) transplant) */
+    SCAR_QW4_SUB_QSA_Q_PROJ        = 30u,
+    SCAR_QW4_SUB_QSA_K_PROJ        = 31u,
+    SCAR_QW4_SUB_QSA_V_PROJ        = 32u,
+    SCAR_QW4_SUB_QSA_O_PROJ        = 33u,
+    SCAR_QW4_SUB_QSA_Q_NORM        = 34u,
+    SCAR_QW4_SUB_QSA_K_NORM        = 35u,
+    /* MoE (40x layers: router + shared gate + contiguous LayerMoESlab) */
+    SCAR_QW4_SUB_MOE_GATE          = 40u,
+    SCAR_QW4_SUB_MOE_SHARED_GATE   = 41u,
+    SCAR_QW4_SUB_MOE_SLAB          = 42u,
+    /* PLE / Engram projections & metadata (Layer 1) */
+    SCAR_QW4_SUB_PLE_KEY_PROJ      = 50u,
+    SCAR_QW4_SUB_PLE_VALUE_PROJ    = 51u,
+    SCAR_QW4_SUB_PLE_CONV1D        = 52u,
+    SCAR_QW4_SUB_PLE_NORM_KEY      = 53u,
+    SCAR_QW4_SUB_PLE_NORM_QUERY    = 54u,
+    SCAR_QW4_SUB_PLE_NORM_CONV     = 55u,
+    SCAR_QW4_SUB_PLE_MULTIPLIERS   = 56u,
+    SCAR_QW4_SUB_PLE_HEAD_OFFSETS  = 57u,
+    SCAR_QW4_SUB_PLE_HEAD_VOCABS   = 58u
+};
+
+static inline uint32_t scar_qw4_make_tensor_id(uint32_t layer_idx, uint32_t sub_id) {
+    if (sub_id == 0u || sub_id > 0xFFFFu) return 0u;
+    if (layer_idx == 0xFFFFFFFFu) return (0xFFFFu << 16) | sub_id;
+    if (layer_idx >= 0xFFFEu) return 0u;
+    return ((layer_idx + 1u) << 16) | sub_id;
+}
+
 typedef struct {
     char     magic[8];          /* "SCARQW41" */
     uint32_t version;           /* 1 */
@@ -107,6 +165,25 @@ typedef struct {
     ScarQw4HeaderV1  hdr;
     const uint8_t*   descs_ptr; /* Alignment-safe const uint8_t* to ScarQw4TensorDescV1[num_descriptors] */
 } ScarQw4View;
+
+typedef struct {
+    uint32_t       expert_id;
+    uint32_t       proj_kind;   /* 0=gate_up, 1=down, 2=shared_gate, 3=shared_up, 4=shared_down */
+    const uint8_t* blob;
+    uint32_t       byte_len;
+} ScarMoeSlabEntryInput;
+
+/* Packs contiguous LayerMoESlab (< 2 GiB, 64B-aligned payloads) & self-validates via scar_qw4_validate_moe_slab.
+ * Pass dst == NULL for exact required byte size. Returns written/required bytes or 0 on error. */
+size_t scar_qw4_pack_moe_slab_to_buf(
+    uint32_t num_experts,
+    uint32_t has_shared,
+    uint32_t top_k,
+    const ScarMoeSlabEntryInput* entries,
+    uint32_t num_entries,
+    uint8_t* dst,
+    size_t dst_cap
+);
 
 int scar_qw4_validate_moe_slab(const uint8_t* slab_ptr, size_t slab_len, ScarMoeSlabHeaderV1* out_hdr);
 int scar_qw4_view_bind(const uint8_t* base, size_t byte_len, int verify_crc, ScarQw4View* out_view);
@@ -206,6 +283,37 @@ size_t scar_engram_pack_to_buf(
     size_t dst_cap
 );
 
+/* Streaming 64-bit atomic SCARENG1 writer for 3.20–3.84 GB (160M rows) tables in < 16 MB RAM. */
+typedef struct {
+    int                fd;
+    char               tmp_path[1024];
+    char               dst_path[1024];
+    ScarEngramHeaderV1 hdr;
+    uint64_t           rows_written;
+    uint64_t           cur_offset;
+    uint32_t           running_payload_crc;
+} ScarEngramStreamWriter;
+
+int scar_engram_writer_begin(
+    ScarEngramStreamWriter* w,
+    const char* dst_path,
+    uint32_t row_dim,
+    int use_multishell,
+    uint32_t num_heads,
+    uint32_t ngram_size,
+    uint64_t num_entries,
+    const int64_t multipliers[3],
+    const int64_t* head_offsets,
+    const int64_t* head_vocab_sizes
+);
+int scar_engram_writer_append_rows_f32(
+    ScarEngramStreamWriter* w,
+    const float* rows_f32,
+    uint64_t num_rows
+);
+int  scar_engram_writer_commit(ScarEngramStreamWriter* w);
+void scar_engram_writer_abort(ScarEngramStreamWriter* w);
+
 /* ============================================================================
  * 3. SCARBPE1 — 64B-Aligned Binary uint32_t External BPE Container (Zero JSON)
  * ============================================================================ */
@@ -279,6 +387,21 @@ size_t scar_bpe_encode_bytes(
     size_t out_cap
 );
 
+/* Offline HuggingFace tokenizer.json -> SCARBPE1 binary converter (zero JSON at runtime).
+ * Supports both legacy "a b" and HF v0.20+ ["a","b"] merges, GPT-2 byte_to_unicode inverse on
+ * model.vocab/merges (never on raw UTF-8 added_tokens), and optional vocab_size tail holes.
+ * Allocates exact sealed SCARBPE1 buffer into *out_buf / *out_len (caller free()s *out_buf). */
+int scar_bpe_convert_hf_tokenizer_json(
+    const uint8_t* json_bytes,
+    size_t json_len,
+    uint32_t bos_id,
+    uint32_t eos_id,
+    uint32_t min_vocab_size,
+    int decode_gpt2_byte_level,
+    uint8_t** out_buf,
+    size_t* out_len
+);
+
 /* ============================================================================
  * 4. Pure-C11 Zero-Dep Safetensors Reader (Law 1 Disjointness & Law 8 Safe)
  * ============================================================================ */
@@ -333,10 +456,23 @@ int  scar_safetensors_bind(const uint8_t* base, size_t byte_len, ScarSafetensors
 int  scar_safetensors_open_mmap(const char* path, ScarSafetensorsView* out_view);
 void scar_safetensors_close(ScarSafetensorsView* view);
 const ScarSafetensorsTensorInfo* scar_safetensors_find(const ScarSafetensorsView* view, const char* name);
+int  scar_safetensors_read_slice_f32(
+    const ScarSafetensorsView* view,
+    const ScarSafetensorsTensorInfo* info,
+    uint64_t elem_offset,
+    size_t elem_count,
+    float* out_f32
+);
 int  scar_safetensors_read_f32(
     const ScarSafetensorsView* view,
     const ScarSafetensorsTensorInfo* info,
     float* out_f32,
+    size_t out_numel_cap
+);
+int  scar_safetensors_read_i64(
+    const ScarSafetensorsView* view,
+    const ScarSafetensorsTensorInfo* info,
+    int64_t* out_i64,
     size_t out_numel_cap
 );
 

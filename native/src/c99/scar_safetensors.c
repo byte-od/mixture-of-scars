@@ -58,13 +58,8 @@ static uint32_t scar_st_parse_dtype_str(const char* s) {
     return SCAR_ST_DT_UNKNOWN;
 }
 
-typedef struct {
-    const uint8_t* ptr;
-    size_t         len;
-    size_t         pos;
-} ScarStJson;
-
-static void st_skip_ws(ScarStJson* j) {
+void scar_json_skip_ws(ScarJsonCursor* j) {
+    if (j == NULL) return;
     while (j->pos < j->len) {
         uint8_t c = j->ptr[j->pos];
         if (c == ' ' || c == '\t' || c == '\n' || c == '\r') {
@@ -82,7 +77,7 @@ static int st_hex_digit(uint8_t c) {
     return -1;
 }
 
-static int st_parse_hex4(ScarStJson* j, uint32_t* out_val) {
+static int st_parse_hex4(ScarJsonCursor* j, uint32_t* out_val) {
     if (j->pos + 4u > j->len) return -1;
     uint32_t v = 0u;
     for (int i = 0; i < 4; ++i) {
@@ -94,35 +89,41 @@ static int st_parse_hex4(ScarStJson* j, uint32_t* out_val) {
     return 0;
 }
 
-static int st_emit_utf8(uint32_t cp, char* out, size_t cap, size_t* w_io) {
-    if (out == NULL) return 0;
-    if (cp == 0u) return -1; /* Disallow embedded NUL in tensor/key names */
-    if (cp <= 0x7Fu) {
-        if (*w_io + 1u >= cap) return -1;
-        out[(*w_io)++] = (char)cp;
-    } else if (cp <= 0x7FFu) {
-        if (*w_io + 2u >= cap) return -1;
-        out[(*w_io)++] = (char)(0xC0u | (cp >> 6));
-        out[(*w_io)++] = (char)(0x80u | (cp & 0x3Fu));
-    } else if (cp <= 0xFFFFu) {
-        if (*w_io + 3u >= cap) return -1;
-        out[(*w_io)++] = (char)(0xE0u | (cp >> 12));
-        out[(*w_io)++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-        out[(*w_io)++] = (char)(0x80u | (cp & 0x3Fu));
-    } else if (cp <= 0x10FFFFu) {
-        if (*w_io + 4u >= cap) return -1;
-        out[(*w_io)++] = (char)(0xF0u | (cp >> 18));
-        out[(*w_io)++] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
-        out[(*w_io)++] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
-        out[(*w_io)++] = (char)(0x80u | (cp & 0x3Fu));
-    } else {
-        return -1;
+static int st_emit_utf8(uint32_t cp, char* out, size_t cap, size_t* w_io, int allow_nul) {
+    if (cp == 0u && !allow_nul) return -1;
+    size_t add = (cp <= 0x7Fu) ? 1u : ((cp <= 0x7FFu) ? 2u : ((cp <= 0xFFFFu) ? 3u : ((cp <= 0x10FFFFu) ? 4u : 0u)));
+    if (add == 0u) return -1;
+    if (out != NULL) {
+        if (cap == 0u || *w_io >= cap || add > (cap - 1u - *w_io)) return -1;
+        if (add == 1u) {
+            out[*w_io] = (char)cp;
+        } else if (add == 2u) {
+            out[*w_io]      = (char)(0xC0u | (cp >> 6));
+            out[*w_io + 1u] = (char)(0x80u | (cp & 0x3Fu));
+        } else if (add == 3u) {
+            out[*w_io]      = (char)(0xE0u | (cp >> 12));
+            out[*w_io + 1u] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[*w_io + 2u] = (char)(0x80u | (cp & 0x3Fu));
+        } else {
+            out[*w_io]      = (char)(0xF0u | (cp >> 18));
+            out[*w_io + 1u] = (char)(0x80u | ((cp >> 12) & 0x3Fu));
+            out[*w_io + 2u] = (char)(0x80u | ((cp >> 6) & 0x3Fu));
+            out[*w_io + 3u] = (char)(0x80u | (cp & 0x3Fu));
+        }
     }
+    *w_io += add;
     return 0;
 }
 
-static int st_parse_string(ScarStJson* j, char* out_buf, size_t out_cap) {
-    st_skip_ws(j);
+int scar_json_parse_string(
+    ScarJsonCursor* j,
+    char* out_buf,
+    size_t out_cap,
+    size_t* out_len_opt,
+    int allow_nul
+) {
+    if (j == NULL) return -1;
+    scar_json_skip_ws(j);
     if (j->pos >= j->len || j->ptr[j->pos] != '"') return -1;
     j->pos++;
     size_t w = 0u;
@@ -133,6 +134,7 @@ static int st_parse_string(ScarStJson* j, char* out_buf, size_t out_cap) {
                 if (w >= out_cap) return -1;
                 out_buf[w] = '\0';
             }
+            if (out_len_opt != NULL) *out_len_opt = w;
             return 0;
         }
         if (c < 0x20u) return -1; /* RFC-8259 forbids unescaped control characters */
@@ -170,19 +172,21 @@ static int st_parse_string(ScarStJson* j, char* out_buf, size_t out_cap) {
                 default:
                     return -1;
             }
-            if (st_emit_utf8(cp, out_buf, out_cap, &w) != 0) return -1;
+            if (st_emit_utf8(cp, out_buf, out_cap, &w, allow_nul) != 0) return -1;
         } else {
             if (out_buf != NULL) {
                 if (w + 1u >= out_cap) return -1;
-                out_buf[w++] = (char)c;
+                out_buf[w] = (char)c;
             }
+            w++;
         }
     }
     return -1; /* Unterminated string */
 }
 
-static int st_parse_u64(ScarStJson* j, uint64_t* out_val) {
-    st_skip_ws(j);
+int scar_json_parse_u64(ScarJsonCursor* j, uint64_t* out_val) {
+    if (j == NULL || out_val == NULL) return -1;
+    scar_json_skip_ws(j);
     if (j->pos >= j->len) return -1;
     uint8_t c0 = j->ptr[j->pos];
     if (c0 < '0' || c0 > '9') return -1;
@@ -207,7 +211,46 @@ static int st_parse_u64(ScarStJson* j, uint64_t* out_val) {
     return 0;
 }
 
-static int st_skip_number(ScarStJson* j) {
+int scar_json_parse_i64(ScarJsonCursor* j, int64_t* out_val) {
+    if (j == NULL || out_val == NULL) return -1;
+    scar_json_skip_ws(j);
+    if (j->pos >= j->len) return -1;
+    int neg = 0;
+    if (j->ptr[j->pos] == '-') {
+        neg = 1;
+        j->pos++;
+        if (j->pos >= j->len || j->ptr[j->pos] < '0' || j->ptr[j->pos] > '9') return -1;
+    }
+    uint64_t mag = 0ULL;
+    if (scar_json_parse_u64(j, &mag) != 0) return -1;
+    if (!neg) {
+        if (mag > (uint64_t)INT64_MAX) return -1;
+        *out_val = (int64_t)mag;
+    } else {
+        uint64_t min_mag = (uint64_t)INT64_MAX + 1ULL;
+        if (mag > min_mag) return -1;
+        *out_val = (mag == min_mag) ? INT64_MIN : -(int64_t)mag;
+    }
+    return 0;
+}
+
+int scar_json_parse_bool(ScarJsonCursor* j, int* out_val) {
+    if (j == NULL || out_val == NULL) return -1;
+    scar_json_skip_ws(j);
+    if (j->pos + 4u <= j->len && memcmp(j->ptr + j->pos, "true", 4u) == 0) {
+        j->pos += 4u;
+        *out_val = 1;
+        return 0;
+    }
+    if (j->pos + 5u <= j->len && memcmp(j->ptr + j->pos, "false", 5u) == 0) {
+        j->pos += 5u;
+        *out_val = 0;
+        return 0;
+    }
+    return -1;
+}
+
+static int st_skip_number(ScarJsonCursor* j) {
     if (j->pos < j->len && j->ptr[j->pos] == '-') j->pos++;
     if (j->pos >= j->len) return -1;
     uint8_t c0 = j->ptr[j->pos];
@@ -233,28 +276,28 @@ static int st_skip_number(ScarStJson* j) {
     return 0;
 }
 
-static int st_skip_value(ScarStJson* j, int depth) {
-    if (depth > 32) return -1;
-    st_skip_ws(j);
+int scar_json_skip_value(ScarJsonCursor* j, int depth) {
+    if (j == NULL || depth > 32) return -1;
+    scar_json_skip_ws(j);
     if (j->pos >= j->len) return -1;
     uint8_t c = j->ptr[j->pos];
     if (c == '"') {
-        return st_parse_string(j, NULL, 0u);
+        return scar_json_parse_string(j, NULL, 0u, NULL, 1);
     }
     if (c == '{') {
         j->pos++;
-        st_skip_ws(j);
+        scar_json_skip_ws(j);
         if (j->pos < j->len && j->ptr[j->pos] == '}') {
             j->pos++;
             return 0;
         }
         for (;;) {
-            if (st_parse_string(j, NULL, 0u) != 0) return -1;
-            st_skip_ws(j);
+            if (scar_json_parse_string(j, NULL, 0u, NULL, 1) != 0) return -1;
+            scar_json_skip_ws(j);
             if (j->pos >= j->len || j->ptr[j->pos] != ':') return -1;
             j->pos++;
-            if (st_skip_value(j, depth + 1) != 0) return -1;
-            st_skip_ws(j);
+            if (scar_json_skip_value(j, depth + 1) != 0) return -1;
+            scar_json_skip_ws(j);
             if (j->pos >= j->len) return -1;
             if (j->ptr[j->pos] == ',') {
                 j->pos++;
@@ -269,14 +312,14 @@ static int st_skip_value(ScarStJson* j, int depth) {
     }
     if (c == '[') {
         j->pos++;
-        st_skip_ws(j);
+        scar_json_skip_ws(j);
         if (j->pos < j->len && j->ptr[j->pos] == ']') {
             j->pos++;
             return 0;
         }
         for (;;) {
-            if (st_skip_value(j, depth + 1) != 0) return -1;
-            st_skip_ws(j);
+            if (scar_json_skip_value(j, depth + 1) != 0) return -1;
+            scar_json_skip_ws(j);
             if (j->pos >= j->len) return -1;
             if (j->ptr[j->pos] == ',') {
                 j->pos++;
@@ -304,8 +347,15 @@ static int st_skip_value(ScarStJson* j, int depth) {
     return st_skip_number(j);
 }
 
+static inline void st_skip_ws(ScarJsonCursor* j) { scar_json_skip_ws(j); }
+static inline int  st_parse_string(ScarJsonCursor* j, char* out, size_t cap) {
+    return scar_json_parse_string(j, out, cap, NULL, 0);
+}
+static inline int  st_parse_u64(ScarJsonCursor* j, uint64_t* out) { return scar_json_parse_u64(j, out); }
+static inline int  st_skip_value(ScarJsonCursor* j, int d) { return scar_json_skip_value(j, d); }
+
 static int st_parse_tensor_entry(
-    ScarStJson* j,
+    ScarJsonCursor* j,
     const char* name,
     uint64_t payload_len,
     ScarSafetensorsTensorInfo* out_info
@@ -432,7 +482,7 @@ int scar_safetensors_bind(const uint8_t* base, size_t byte_len, ScarSafetensorsV
     if (hlen > (uint64_t)(byte_len - 8u)) return -1;
 
     uint64_t payload_len = (uint64_t)byte_len - 8ULL - hlen;
-    ScarStJson j;
+    ScarJsonCursor j;
     j.ptr = base + 8u;
     j.len = (size_t)hlen;
     j.pos = 0u;
@@ -640,28 +690,38 @@ static inline float scar_st_f8_e4m3_to_f32(uint8_t b) {
     return out;
 }
 
-int scar_safetensors_read_f32(
+int scar_safetensors_read_slice_f32(
     const ScarSafetensorsView* view,
     const ScarSafetensorsTensorInfo* info,
-    float* out_f32,
-    size_t out_numel_cap
+    uint64_t elem_offset,
+    size_t elem_count,
+    float* out_f32
 ) {
     if (view == NULL || info == NULL || view->payload_ptr == NULL) return -1;
-    if (info->numel > (uint64_t)out_numel_cap) return -1;
-    if (info->numel > 0ULL && out_f32 == NULL) return -1;
+    if (elem_offset > info->numel || (uint64_t)elem_count > info->numel - elem_offset) return -1;
+    if (elem_count > 0u && out_f32 == NULL) return -1;
     if (info->data_start > info->data_end || info->data_end > view->payload_len) return -1;
 
     uint32_t dt_sz = scar_safetensors_dtype_bytes(info->dtype);
-    uint64_t exp_bytes = 0ULL;
-    if (dt_sz == 0u || scar_checked_mul_u64(info->numel, (uint64_t)dt_sz, &exp_bytes) != 0) return -1;
-    if ((info->data_end - info->data_start) != exp_bytes) return -1;
-    if (!scar_u64_fits_size_t(info->data_start) || !scar_u64_fits_size_t(exp_bytes)) return -1;
+    uint64_t total_exp_bytes = 0ULL;
+    if (dt_sz == 0u || scar_checked_mul_u64(info->numel, (uint64_t)dt_sz, &total_exp_bytes) != 0) return -1;
+    if ((info->data_end - info->data_start) != total_exp_bytes) return -1;
 
-    const uint8_t* p = view->payload_ptr + (size_t)info->data_start;
-    size_t n = (size_t)info->numel;
+    uint64_t slice_rel_off = 0ULL;
+    uint64_t slice_bytes = 0ULL;
+    if (scar_checked_mul_u64(elem_offset, (uint64_t)dt_sz, &slice_rel_off) != 0 ||
+        scar_checked_mul_u64((uint64_t)elem_count, (uint64_t)dt_sz, &slice_bytes) != 0) {
+        return -1;
+    }
+    uint64_t abs_off = info->data_start;
+    if (scar_checked_add_u64(&abs_off, slice_rel_off) != 0) return -1;
+    if (!scar_u64_fits_size_t(abs_off) || !scar_u64_fits_size_t(slice_bytes)) return -1;
+
+    const uint8_t* p = view->payload_ptr + (size_t)abs_off;
+    size_t n = elem_count;
     size_t out_bytes = 0u;
     if (scar_checked_mul_sz(n, sizeof(float), &out_bytes) != 0) return -1;
-    if (n > 0u && scar_byte_ranges_overlap(out_f32, out_bytes, p, (size_t)exp_bytes)) return -1;
+    if (n > 0u && scar_byte_ranges_overlap(out_f32, out_bytes, p, (size_t)slice_bytes)) return -1;
 
     switch (info->dtype) {
         case SCAR_ST_DT_BF16:
@@ -747,4 +807,43 @@ int scar_safetensors_read_f32(
         default:
             return -1;
     }
+}
+
+int scar_safetensors_read_f32(
+    const ScarSafetensorsView* view,
+    const ScarSafetensorsTensorInfo* info,
+    float* out_f32,
+    size_t out_numel_cap
+) {
+    if (info == NULL || info->numel > (uint64_t)out_numel_cap) return -1;
+    return scar_safetensors_read_slice_f32(view, info, 0ULL, (size_t)info->numel, out_f32);
+}
+
+int scar_safetensors_read_i64(
+    const ScarSafetensorsView* view,
+    const ScarSafetensorsTensorInfo* info,
+    int64_t* out_i64,
+    size_t out_numel_cap
+) {
+    if (view == NULL || info == NULL || view->payload_ptr == NULL) return -1;
+    if (info->dtype != SCAR_ST_DT_I64) return -1;
+    if (info->numel > (uint64_t)out_numel_cap) return -1;
+    if (info->numel > 0ULL && out_i64 == NULL) return -1;
+    if (info->data_start > info->data_end || info->data_end > view->payload_len) return -1;
+
+    uint64_t exp_bytes = 0ULL;
+    if (scar_checked_mul_u64(info->numel, 8ULL, &exp_bytes) != 0) return -1;
+    if ((info->data_end - info->data_start) != exp_bytes) return -1;
+    if (!scar_u64_fits_size_t(info->data_start) || !scar_u64_fits_size_t(exp_bytes)) return -1;
+
+    const uint8_t* p = view->payload_ptr + (size_t)info->data_start;
+    size_t n = (size_t)info->numel;
+    size_t out_bytes = 0u;
+    if (scar_checked_mul_sz(n, sizeof(int64_t), &out_bytes) != 0) return -1;
+    if (n > 0u && scar_byte_ranges_overlap(out_i64, out_bytes, p, (size_t)exp_bytes)) return -1;
+
+    for (size_t i = 0u; i < n; ++i) {
+        out_i64[i] = scar_ld_le_i64(p + i * 8u);
+    }
+    return 0;
 }

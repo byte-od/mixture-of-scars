@@ -800,8 +800,10 @@ int scar_fmt_tmp_path(char* out_path, size_t out_cap, const char* fmt, ...) {
 int scar_write_all_fd(int fd, const void* buf, size_t len) {
     const uint8_t* p = (const uint8_t*)buf;
     size_t rem = len;
+    const size_t kMaxChunk = (size_t)1u << 28; /* 256 MiB: avoids macOS Darwin EINVAL on write >= 2 GiB */
     while (rem > 0) {
-        ssize_t nw = write(fd, p, rem);
+        size_t chunk = (rem > kMaxChunk) ? kMaxChunk : rem;
+        ssize_t nw = write(fd, p, chunk);
         if (nw < 0) {
             if (errno == EINTR) continue;
             return -1;

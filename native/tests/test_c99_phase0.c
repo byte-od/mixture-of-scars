@@ -11232,9 +11232,14 @@ static int test_gate27_qw4_containers_and_safetensors(void) {
                    "Gate 27: SCARBPE1 non-concatenation merge rejected");
         uint32_t bad_offs[9];
         memcpy(bad_offs, offs, sizeof(offs));
-        bad_offs[2] = bad_offs[1]; /* empty token 1 */
+        bad_offs[2] = bad_offs[1]; /* unassigned hole token 1 allowed when unreferenced, rejected in merges! */
+        CHECK_TRUE(scar_bpe_pack_to_buf(8u, 0u, 0u, 1u, bad_offs, strs, cur, NULL, bbuf, bsz) > 0u,
+                   "Gate 27: SCARBPE1 unassigned vocab hole allowed without merges");
+        CHECK_TRUE(scar_bpe_pack_to_buf(8u, 1u, 0u, 1u, bad_offs, strs, cur, merges, bbuf, bsz) == 0u,
+                   "Gate 27: SCARBPE1 empty token referenced by merge rejected");
+        bad_offs[2] = bad_offs[1] - 1u; /* non-monotonic offset rejected */
         CHECK_TRUE(scar_bpe_pack_to_buf(8u, 0u, 0u, 1u, bad_offs, strs, cur, NULL, bbuf, bsz) == 0u,
-                   "Gate 27: SCARBPE1 empty token rejected");
+                   "Gate 27: SCARBPE1 non-monotonic offsets rejected");
         free(bbuf);
     }
 
@@ -11351,6 +11356,297 @@ static int test_gate27_qw4_containers_and_safetensors(void) {
     return 0;
 }
 
+/* ============================================================================
+ * GATE 28 (Marco 2): Streaming SCARENG1 Writer, LayerMoESlab Packer,
+ *   Safetensors slice_f32 & exact I64 (> 2^24), HF tokenizer.json -> SCARBPE1,
+ *   & scar-qw4-convert CLI End-to-End + Adversarial Rejections
+ * ============================================================================ */
+static int test_gate28_marco2_qw4_streaming_and_cli(void) {
+    const int pid = (int)getpid();
+
+    /* 1. ScarEngramStreamWriter (E8 & E8-MS multi-chunk + truncated commit fail-closed) */
+    for (int ms = 0; ms < 2; ++ms) {
+        char p_eng[512];
+        CHECK_TRUE(scar_fmt_tmp_path(p_eng, sizeof(p_eng), "scar_g28_eng%d_%d.eng.scar", ms, pid) == 0,
+                   "Gate 28: tmp engram path");
+        const uint32_t dim = 128u;
+        const uint64_t total_rows = 10ULL;
+        const int64_t mults[3] = {1000000007LL, 2000000011LL, 3000000019LL};
+        const int64_t h_offs[2] = {0LL, 5LL};
+        const int64_t h_vocs[2] = {5LL, 5LL};
+        float rows[10 * 128];
+        for (uint64_t r = 0ULL; r < total_rows; ++r) {
+            for (uint32_t c = 0u; c < dim; ++c) {
+                rows[r * dim + c] = 0.25f * cosf(0.73f * (float)(c + 1u) + 0.37f * (float)(r + 1u)) +
+                                    0.17f * sinf(1.618f * (float)(c + 1u) - 0.53f * (float)(r + 1u));
+            }
+        }
+        ScarEngramStreamWriter ew;
+        CHECK_TRUE(scar_engram_writer_begin(&ew, p_eng, dim, ms, 2u, 3u, total_rows, mults, h_offs, h_vocs) == 0,
+                   "Gate 28: SCARENG1 stream writer_begin failed");
+        CHECK_TRUE(scar_engram_writer_append_rows_f32(&ew, rows, 4ULL) == 0 &&
+                   scar_engram_writer_append_rows_f32(&ew, rows + 4u * dim, 6ULL) == 0 &&
+                   scar_engram_writer_commit(&ew) == 0,
+                   "Gate 28: SCARENG1 stream append+commit failed");
+
+        ScarMmapView mm = {NULL, 0, -1, 0};
+        CHECK_TRUE(scar_mmap_open(p_eng, 0, &mm) == 0, "Gate 28: SCARENG1 stream mmap failed");
+        ScarEngramView ev;
+        CHECK_TRUE(scar_engram_view_bind((const uint8_t*)mm.base_ptr, mm.byte_len, 1, &ev) == 0 &&
+                   ev.hdr.num_entries == total_rows && ev.multipliers[0] == 1000000007LL,
+                   "Gate 28: SCARENG1 stream bind + CRC32 failed");
+        float dec[128];
+        double cos_r7 = 0.0;
+        CHECK_TRUE(scar_engram_decode_row_o1_f32(&ev, 7ULL, dec) == 0 &&
+                   (cos_r7 = scar_cosine_similarity_f32_f64(rows + 7u * dim, dec, dim)) > (ms ? 0.82 : 0.78),
+                   "Gate 28: SCARENG1 stream row decode fidelity failed");
+        (void)cos_r7;
+        scar_mmap_close(&mm);
+        unlink(p_eng);
+
+        /* Truncated commit (only 3 of 10 rows appended) MUST fail closed & leave no published file */
+        ScarEngramStreamWriter ew_bad;
+        CHECK_TRUE(scar_engram_writer_begin(&ew_bad, p_eng, dim, ms, 2u, 3u, total_rows, mults, h_offs, h_vocs) == 0 &&
+                   scar_engram_writer_append_rows_f32(&ew_bad, rows, 3ULL) == 0 &&
+                   scar_engram_writer_commit(&ew_bad) != 0,
+                   "Gate 28: SCARENG1 truncated commit must fail closed");
+        {
+            struct stat st_miss;
+            CHECK_TRUE(lstat(p_eng, &st_miss) != 0, "Gate 28: truncated SCARENG1 left no file on disk");
+        }
+        /* IEEE-754 extremes in ScarEngramStreamWriter -> finite decode */
+        if (ms == 1) {
+            float ext_row[128];
+            for (uint32_t c = 0u; c < dim; ++c) ext_row[c] = 0.1f;
+            ext_row[0] = FLT_MAX; ext_row[1] = -FLT_MAX; ext_row[2] = 1e-42f;
+            ext_row[3] = (float)INFINITY; ext_row[4] = (float)NAN;
+            const int64_t o1[1] = {0LL}, v1[1] = {1LL};
+            ScarEngramStreamWriter ew_ext;
+            CHECK_TRUE(scar_engram_writer_begin(&ew_ext, p_eng, dim, 1, 1u, 2u, 1ULL, mults, o1, v1) == 0 &&
+                       scar_engram_writer_append_rows_f32(&ew_ext, ext_row, 1ULL) == 0 &&
+                       scar_engram_writer_commit(&ew_ext) == 0,
+                       "Gate 28: SCARENG1 IEEE-754 extremes write ok");
+            ScarMmapView mm_e = {NULL, 0, -1, 0};
+            ScarEngramView ev_e;
+            CHECK_TRUE(scar_mmap_open(p_eng, 0, &mm_e) == 0 &&
+                       scar_engram_view_bind((const uint8_t*)mm_e.base_ptr, mm_e.byte_len, 1, &ev_e) == 0 &&
+                       scar_engram_decode_row_o1_f32(&ev_e, 0ULL, dec) == 0,
+                       "Gate 28: SCARENG1 IEEE-754 extremes bind+decode ok");
+            for (uint32_t c = 0u; c < dim; ++c) CHECK_TRUE(isfinite(dec[c]), "Gate 28: SCARENG1 extreme finite");
+            scar_mmap_close(&mm_e);
+            unlink(p_eng);
+        }
+    }
+
+    /* 2. scar_qw4_pack_moe_slab_to_buf (valid + duplicate/incomplete rejections) */
+    {
+        float mat[16 * 64];
+        for (size_t i = 0u; i < 16u * 64u; ++i) mat[i] = 0.2f * sinf(0.19f * (float)(i + 1u));
+        ScarSci2DExtConfig cfg;
+        scar_sci2d_default_ext_config(&cfg, SCAR_SCI2D_CODEC_GOSSET_E8);
+        cfg.use_e8_multishell = 1u;
+        cfg.use_fp16_scales   = 1u;
+        size_t blen = scar_sci2d_encode_extended_to_buf(mat, 16u, 64u, &cfg, NULL, 0u);
+        uint8_t* blob = (uint8_t*)malloc(blen);
+        CHECK_TRUE(blob != NULL && scar_sci2d_encode_extended_to_buf(mat, 16u, 64u, &cfg, blob, blen) == blen,
+                   "Gate 28: encode MoE blob");
+        ScarMoeSlabEntryInput ents[7] = {
+            {0u, 0u, blob, (uint32_t)blen}, {0u, 1u, blob, (uint32_t)blen},
+            {1u, 0u, blob, (uint32_t)blen}, {1u, 1u, blob, (uint32_t)blen},
+            {2u, 2u, blob, (uint32_t)blen}, {2u, 3u, blob, (uint32_t)blen}, {2u, 4u, blob, (uint32_t)blen}
+        };
+        size_t ssz = scar_qw4_pack_moe_slab_to_buf(2u, 1u, 2u, ents, 7u, NULL, 0u);
+        uint8_t* slab = (uint8_t*)malloc(ssz);
+        ScarMoeSlabHeaderV1 sh;
+        CHECK_TRUE(ssz > 64u && slab != NULL &&
+                   scar_qw4_pack_moe_slab_to_buf(2u, 1u, 2u, ents, 7u, slab, ssz) == ssz &&
+                   scar_qw4_validate_moe_slab(slab, ssz, &sh) == 0 && sh.num_entries == 7u,
+                   "Gate 28: scar_qw4_pack_moe_slab_to_buf pack & validate failed");
+        /* Duplicate (0,0) rejected */
+        ScarMoeSlabEntryInput bad_ents[7];
+        memcpy(bad_ents, ents, sizeof(ents));
+        bad_ents[1].proj_kind = 0u;
+        CHECK_TRUE(scar_qw4_pack_moe_slab_to_buf(2u, 1u, 2u, bad_ents, 7u, slab, ssz) == 0u,
+                   "Gate 28: duplicate MoE entry rejected");
+        free(slab); free(blob);
+    }
+
+    /* 3. scar_safetensors_read_slice_f32 & scar_safetensors_read_i64 (> 2^24 precision!) */
+    {
+        const char* hdr =
+            "{\"w\":{\"dtype\":\"BF16\",\"shape\":[2,3],\"data_offsets\":[0,12]},"
+            "\"off\":{\"dtype\":\"I64\",\"shape\":[2],\"data_offsets\":[12,28]}}";
+        uint64_t hl = (uint64_t)strlen(hdr);
+        uint8_t img[256];
+        memset(img, 0, sizeof(img));
+        scar_st_le64(img, hl);
+        memcpy(img + 8u, hdr, (size_t)hl);
+        uint8_t* p = img + 8u + (size_t)hl;
+        const float vals[6] = {1.0f, -2.0f, 3.5f, -4.0f, 5.25f, 6.0f};
+        for (int i = 0; i < 6; ++i) scar_st_le16(p + i * 2, (uint16_t)(scar_f32_to_bits(vals[i]) >> 16));
+        const int64_t offs[2] = { 160003584LL, -9007199254740993LL };
+        for (int i = 0; i < 2; ++i) {
+            uint64_t u = 0ULL; memcpy(&u, &offs[i], 8u);
+            scar_st_le64(p + 12u + i * 8u, u);
+        }
+        ScarSafetensorsView sv;
+        CHECK_TRUE(scar_safetensors_bind(img, 8u + (size_t)hl + 28u, &sv) == 0, "Gate 28: st bind");
+        const ScarSafetensorsTensorInfo* tw = scar_safetensors_find(&sv, "w");
+        const ScarSafetensorsTensorInfo* to = scar_safetensors_find(&sv, "off");
+        float sl[3] = {0};
+        int64_t io[2] = {0};
+        CHECK_TRUE(tw != NULL && scar_safetensors_read_slice_f32(&sv, tw, 3ULL, 3u, sl) == 0 &&
+                   sl[0] == -4.0f && sl[1] == 5.25f && sl[2] == 6.0f,
+                   "Gate 28: scar_safetensors_read_slice_f32 exact slice [3..5]");
+        CHECK_TRUE(scar_safetensors_read_slice_f32(&sv, tw, 5ULL, 2u, sl) != 0,
+                   "Gate 28: scar_safetensors_read_slice_f32 OOB rejected");
+        CHECK_TRUE(to != NULL && scar_safetensors_read_i64(&sv, to, io, 2u) == 0 &&
+                   io[0] == 160003584LL && io[1] == -9007199254740993LL,
+                   "Gate 28: scar_safetensors_read_i64 exact 64-bit > 2^24 preservation");
+        CHECK_TRUE(scar_safetensors_read_i64(&sv, tw, io, 2u) != 0,
+                   "Gate 28: scar_safetensors_read_i64 rejects BF16 dtype");
+        scar_safetensors_close(&sv);
+    }
+
+    /* 4. scar_bpe_convert_hf_tokenizer_json (U+0100->0x00, U+0120->' ', added_tokens, ["a","b"] & "a b", holes) */
+    {
+        const char* tj_v20 =
+            "{\"added_tokens\":[{\"id\":6,\"content\":\" hello \",\"special\":true}],"
+            "\"model\":{\"type\":\"BPE\","
+            "\"vocab\":{\"\\u0100\":0,\"\\u0120\":1,\"a\":2,\"b\":3,\"ab\":4,\"\\u4e16\\u754c\":5},"
+            "\"merges\":[[\"a\",\"b\"]]}}";
+        uint8_t* bbuf = NULL;
+        size_t blen = 0u;
+        CHECK_TRUE(scar_bpe_convert_hf_tokenizer_json((const uint8_t*)tj_v20, strlen(tj_v20),
+                                                      SCAR_QW4_VACUUM_TOKEN_SENTINEL, 6u, 10u, 1,
+                                                      &bbuf, &blen) == 0 && bbuf != NULL,
+                   "Gate 28: HF v0.20 tokenizer.json -> SCARBPE1 failed");
+        ScarBpeView bv;
+        CHECK_TRUE(scar_bpe_view_bind(bbuf, blen, 1, &bv) == 0 &&
+                   bv.hdr.vocab_size == 10u && bv.hdr.num_merges == 1u,
+                   "Gate 28: converted SCARBPE1 bind + vocab tail hole failed");
+        const uint8_t* tp = NULL; uint32_t tl = 0u;
+        CHECK_TRUE(scar_bpe_token_bytes(&bv, 0u, &tp, &tl) == 0 && tl == 1u && tp[0] == 0x00u,
+                   "Gate 28: GPT-2 U+0100 -> 0x00 exact");
+        CHECK_TRUE(scar_bpe_token_bytes(&bv, 1u, &tp, &tl) == 0 && tl == 1u && tp[0] == ' ',
+                   "Gate 28: GPT-2 U+0120 -> space exact");
+        CHECK_TRUE(scar_bpe_token_bytes(&bv, 6u, &tp, &tl) == 0 && tl == 7u && memcmp(tp, " hello ", 7u) == 0,
+                   "Gate 28: raw UTF-8 added_token preserved verbatim (not GPT-2 decoded)");
+        CHECK_TRUE(scar_bpe_token_bytes(&bv, 9u, &tp, &tl) == 0 && tl == 0u,
+                   "Gate 28: unassigned tail hole returns len 0");
+        free(bbuf); bbuf = NULL;
+
+        /* Legacy "a b" string merge format */
+        const char* tj_leg =
+            "{\"model\":{\"vocab\":{\"a\":0,\"b\":1,\"ab\":2},\"merges\":[\"a b\"]}}";
+        CHECK_TRUE(scar_bpe_convert_hf_tokenizer_json((const uint8_t*)tj_leg, strlen(tj_leg),
+                                                      0u, 1u, 3u, 1, &bbuf, &blen) == 0 &&
+                   scar_bpe_view_bind(bbuf, blen, 1, &bv) == 0 && bv.hdr.num_merges == 1u,
+                   "Gate 28: legacy 'a b' merge format failed");
+        free(bbuf); bbuf = NULL;
+
+        /* Malformed / hostile tokenizer.json payloads rejected fail-closed */
+        const char* bad_tjs[7] = {
+            "{\"model\":{\"vocab\":{",
+            "{\"model\":{\"vocab\":{\"a\":0}},\"model\":{\"vocab\":{\"b\":1}}}",           /* duplicate model */
+            "{\"added_tokens\":[{\"id\":999999999,\"content\":\"\"}],\"model\":{\"vocab\":{\"a\":0}}}", /* huge id w/ empty content */
+            "{\"added_tokens\":[{\"id\":0,\"id\":1,\"content\":\"x\"}],\"model\":{\"vocab\":{\"a\":0}}}", /* duplicate id key */
+            "{\"model\":{\"vocab\":{\"a\":0,\"b\":1},\"merges\":[[\"\",\"b\"]]}}",       /* empty merge token */
+            "{\"model\":{\"vocab\":{}}}",                                                /* 0-vocab */
+            "{\"model\":{\"vocab\":{\"\\uD800\":0}}}"                                    /* lone UTF-16 surrogate */
+        };
+        for (int bi = 0; bi < 7; ++bi) {
+            CHECK_TRUE(scar_bpe_convert_hf_tokenizer_json((const uint8_t*)bad_tjs[bi], strlen(bad_tjs[bi]),
+                                                          0u, 0u, 0u, 1, &bbuf, &blen) != 0,
+                       "Gate 28: hostile tokenizer.json must fail closed");
+        }
+        /* RFC-8259 strict scar_json_parse_i64 rejects whitespace after '-' */
+        {
+            const char* ws_neg = "- 42";
+            ScarJsonCursor cj = { (const uint8_t*)ws_neg, strlen(ws_neg), 0u };
+            int64_t iv = 0LL;
+            CHECK_TRUE(scar_json_parse_i64(&cj, &iv) != 0, "Gate 28: JSON i64 '- 42' rejected");
+        }
+    }
+
+    /* 5. scar-qw4-convert CLI --self-test & adversarial traversal/aliasing/unknown rejections */
+    {
+        const char* cli_cands[4] = { "build_san/scar-qw4-convert", "./scar-qw4-convert",
+                                     "build/scar-qw4-convert", "native/build/scar-qw4-convert" };
+        const char* cli_bin = scar_test_find_cli_bin(cli_cands, 4u);
+        CHECK_TRUE(cli_bin != NULL, "Gate 28: scar-qw4-convert binary not found");
+
+        char cmd[2048];
+        snprintf(cmd, sizeof(cmd), "%s --self-test >/dev/null 2>&1", cli_bin);
+        CHECK_TRUE(system(cmd) == 0, "Gate 28: scar-qw4-convert --self-test failed");
+
+        /* Adversarial index.json with '../evil.safetensors' path traversal MUST be rejected cleanly */
+        char adv_dir[512], p_cfg[640], p_idx[640], p_out[640];
+        CHECK_TRUE(scar_fmt_tmp_path(adv_dir, sizeof(adv_dir), "scar_g28_adv_%d", pid) == 0, "Gate 28: adv_dir");
+        (void)mkdir(adv_dir, 0700);
+        snprintf(p_cfg, sizeof(p_cfg), "%s/config.json", adv_dir);
+        snprintf(p_idx, sizeof(p_idx), "%s/model.safetensors.index.json", adv_dir);
+        snprintf(p_out, sizeof(p_out), "%s_out.qw4.scar", adv_dir);
+        const char* ctxt = "{\"hidden_size\":64,\"num_hidden_layers\":1,\"vocab_size\":4}";
+        const char* bad_idx = "{\"weight_map\":{\"model.norm.weight\":\"../evil.safetensors\"}}";
+        CHECK_TRUE(scar_write_buffer_atomic(p_cfg, ctxt, strlen(ctxt)) == 0 &&
+                   scar_write_buffer_atomic(p_idx, bad_idx, strlen(bad_idx)) == 0,
+                   "Gate 28: write traversal fixture");
+        snprintf(cmd, sizeof(cmd), "%s --model-dir %s --out-model %s >/dev/null 2>&1", cli_bin, adv_dir, p_out);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
+                   "Gate 28: scar-qw4-convert must reject '../evil.safetensors' traversal");
+
+        /* Adversarial output inside --model-dir aliasing MUST be rejected cleanly */
+        char p_alias[640];
+        snprintf(p_alias, sizeof(p_alias), "%s/out.qw4.scar", adv_dir);
+        snprintf(cmd, sizeof(cmd), "%s --model-dir %s --out-model %s >/dev/null 2>&1", cli_bin, adv_dir, p_alias);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
+                   "Gate 28: scar-qw4-convert must reject output aliasing inside --model-dir");
+
+        /* Hostile config.json: huge num_experts (2^31) & empty eos_token_id: [] MUST fail closed */
+        const char* bad_cfgs[2] = {
+            "{\"hidden_size\":64,\"num_hidden_layers\":1,\"vocab_size\":4,\"num_experts\":2147483648,\"num_experts_per_tok\":1}",
+            "{\"hidden_size\":64,\"num_hidden_layers\":1,\"vocab_size\":4,\"eos_token_id\":[]}"
+        };
+        const char* good_idx = "{\"weight_map\":{\"model.norm.weight\":\"shard.safetensors\"}}";
+        CHECK_TRUE(scar_write_buffer_atomic(p_idx, good_idx, strlen(good_idx)) == 0, "Gate 28: write good idx");
+        for (int ci = 0; ci < 2; ++ci) {
+            CHECK_TRUE(scar_write_buffer_atomic(p_cfg, bad_cfgs[ci], strlen(bad_cfgs[ci])) == 0, "Gate 28: write bad cfg");
+            snprintf(cmd, sizeof(cmd), "%s --model-dir %s --out-model %s >/dev/null 2>&1", cli_bin, adv_dir, p_out);
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
+                       "Gate 28: scar-qw4-convert must reject hostile config.json");
+        }
+
+        /* Hostile index.json: FP8 weight_scale_inv, unknown tensor, duplicate weight_map key */
+        const char* ok_cfg = "{\"hidden_size\":64,\"num_hidden_layers\":1,\"vocab_size\":4}";
+        CHECK_TRUE(scar_write_buffer_atomic(p_cfg, ok_cfg, strlen(ok_cfg)) == 0, "Gate 28: restore ok cfg");
+        const char* bad_idxs[3] = {
+            "{\"weight_map\":{\"model.layers.0.self_attn.q_proj.weight_scale_inv\":\"s.safetensors\"}}",
+            "{\"weight_map\":{\"model.bogus_unknown_tensor.weight\":\"s.safetensors\"}}",
+            "{\"weight_map\":{\"model.norm.weight\":\"a.safetensors\",\"model.norm.weight\":\"b.safetensors\"}}"
+        };
+        for (int ii = 0; ii < 3; ++ii) {
+            CHECK_TRUE(scar_write_buffer_atomic(p_idx, bad_idxs[ii], strlen(bad_idxs[ii])) == 0, "Gate 28: write bad idx");
+            snprintf(cmd, sizeof(cmd), "%s --model-dir %s --out-model %s >/dev/null 2>&1", cli_bin, adv_dir, p_out);
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
+                       "Gate 28: scar-qw4-convert must reject FP8/unknown/duplicate weight_map");
+        }
+
+        /* Hostile dangling symlink at model.safetensors.index.json MUST fail closed (no silent fallback!) */
+        unlink(p_idx);
+        CHECK_TRUE(symlink("/nonexistent_scar_target_12345", p_idx) == 0, "Gate 28: create dangling symlink");
+        snprintf(cmd, sizeof(cmd), "%s --model-dir %s --out-model %s >/dev/null 2>&1", cli_bin, adv_dir, p_out);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
+                   "Gate 28: scar-qw4-convert must reject dangling symlink index.json");
+
+        unlink(p_cfg); unlink(p_idx); unlink(p_out); unlink(p_alias);
+        rmdir(adv_dir);
+    }
+
+    printf("[PASS] Gate 28: Marco 2 Streaming SCARENG1 + LayerMoESlab + Slice/I64 + HF BPE + scar-qw4-convert CLI\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -11380,6 +11676,7 @@ int main(void) {
     if (test_gate25_iso_mh4_c99() != 0) return 1;
     if (test_gate26_scarfd10_multishell_c99() != 0) return 1;
     if (test_gate27_qw4_containers_and_safetensors() != 0) return 1;
-    printf("=== ALL 27 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate28_marco2_qw4_streaming_and_cli() != 0) return 1;
+    printf("=== ALL 28 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

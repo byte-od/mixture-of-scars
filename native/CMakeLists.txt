@@ -92,6 +92,11 @@ set_target_properties(scar_expand_isometric PROPERTIES INSTALL_RPATH "${_SCAR_EX
 target_compile_options(scar_expand_isometric PRIVATE ${SCAR_SIMD_FLAGS})
 target_link_libraries(scar_expand_isometric PRIVATE scar_codec m)
 
+add_executable(scar-qw4-convert tools/scar_qw4_convert.c)
+set_target_properties(scar-qw4-convert PROPERTIES INSTALL_RPATH "${_SCAR_EXE_INSTALL_RPATH}")
+target_compile_options(scar-qw4-convert PRIVATE ${SCAR_SIMD_FLAGS})
+target_link_libraries(scar-qw4-convert PRIVATE scar_codec m)
+
 if(NOT (APPLE AND SCAR_ENABLE_METAL))
     add_executable(scar-physics-bench tools/scar_physics_bench.c)
     set_target_properties(scar-physics-bench PROPERTIES INSTALL_RPATH "${_SCAR_EXE_INSTALL_RPATH}")
@@ -103,7 +108,7 @@ enable_testing()
 add_executable(test_c99_phase0 tests/test_c99_phase0.c)
 target_compile_options(test_c99_phase0 PRIVATE ${SCAR_SIMD_FLAGS})
 target_link_libraries(test_c99_phase0 PRIVATE scar_codec m)
-add_dependencies(test_c99_phase0 scar-cli scar_expand_isometric)
+add_dependencies(test_c99_phase0 scar-cli scar_expand_isometric scar-qw4-convert)
 add_test(NAME test_c99_phase0 COMMAND test_c99_phase0 WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
 set_tests_properties(test_c99_phase0 PROPERTIES ENVIRONMENT "SCAR_TEST_BIN_DIR=$<TARGET_FILE_DIR:test_c99_phase0>")
 
@@ -292,7 +297,7 @@ set(SCAR_PUBLIC_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_physics_lab.h
 )
 
-set(_SCAR_INSTALL_TARGETS scar_codec scar-cli scar-physics-bench scar_expand_isometric)
+set(_SCAR_INSTALL_TARGETS scar_codec scar-cli scar-physics-bench scar_expand_isometric scar-qw4-convert)
 if(APPLE AND SCAR_ENABLE_METAL)
     list(APPEND _SCAR_INSTALL_TARGETS scar_metal_infer)
 endif()

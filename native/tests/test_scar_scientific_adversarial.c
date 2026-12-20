@@ -8795,6 +8795,311 @@ static int test_t23_sc2dscar_v2_extended_modes(void) {
     return 0;
 }
 
+/* ============================================================================
+ * T24 (Marco 2): Extended SC2DSCAR v2 Encoder/Decoder Full Matrix & Adversaries
+ *   - All 4 substrates (D4_VQ4, GOSSET_E8, E8_MULTISHELL, INT4_BLK64)
+ *   - FP32 & FP16 scales, FWHT_WIDE (512 & 1024) + Rademacher sign alignment
+ *   - 2-bit ternary scar & INT4_SCAR (incl. zero-mean antisymmetric rank-1)
+ *   - COL_SPIKE_FP16 outlier preservation, non-64-multiple dims (19x73)
+ *   - IEEE-754 extremes (±FLT_MAX, 1e-42, ±Inf, NaN, all-zero) & forged G0+FWHT
+ * ============================================================================ */
+static int test_t24_sc2dscar_v2_extended_encoder(void) {
+    /* 1. Full combo matrix on 16x512 harmonic + outlier column matrix */
+    {
+        const uint32_t R = 16u, C = 512u;
+        const size_t N = (size_t)R * (size_t)C;
+        float* src = (float*)malloc(N * sizeof(float));
+        float* dec = (float*)malloc(N * sizeof(float));
+        CHECK(src && dec, "T24(1) alloc");
+        for (uint32_t r = 0u; r < R; ++r) {
+            for (uint32_t c = 0u; c < C; ++c) {
+                float u = 0.25f * sinf(0.11f * (float)(r + 1u)) * cosf(0.07f * (float)(c + 1u));
+                float b = 0.15f * cosf(0.73f * (float)(r * 13u + c + 1u));
+                src[(size_t)r * C + c] = u + b;
+            }
+            /* Inject strong outlier columns at c=17 and c=301 */
+            src[(size_t)r * C + 17u]  = 18.0f * sinf(0.41f * (float)(r + 1u));
+            src[(size_t)r * C + 301u] = -24.0f * cosf(0.29f * (float)(r + 1u));
+        }
+
+        const uint32_t modes[4] = {
+            SCAR_SCI2D_CODEC_D4_VQ4,
+            SCAR_SCI2D_CODEC_GOSSET_E8,
+            SCAR_SCI2D_CODEC_GOSSET_E8, /* with E8-MultiShell */
+            SCAR_SCI2D_CODEC_INT4_BLK64
+        };
+        const uint32_t ms_flags[4] = { 0u, 0u, 1u, 0u };
+
+        for (int mi = 0; mi < 4; ++mi) {
+            for (uint32_t fw = 0u; fw < 2u; ++fw) {
+                for (uint32_t f16 = 0u; f16 < 2u; ++f16) {
+                    ScarSci2DExtConfig cfg;
+                    scar_sci2d_default_ext_config(&cfg, modes[mi]);
+                    cfg.use_e8_multishell = ms_flags[mi];
+                    cfg.use_fwht_wide     = fw;
+                    cfg.use_fp16_scales   = f16;
+                    cfg.num_col_spikes    = (fw == 1u && f16 == 1u) ? 2u : 0u;
+                    cfg.scar_rank         = (mi == 3 && f16 == 1u) ? 4u : ((mi == 0 && fw == 0u && f16 == 1u) ? 2u : 0u);
+                    cfg.use_int4_scar     = (mi == 3 && f16 == 1u) ? 1u : 0u;
+
+                    size_t need = scar_sci2d_encode_extended_to_buf(src, R, C, &cfg, NULL, 0u);
+                    CHECK(need > 128u, "T24(1) size query > 128");
+                    uint8_t* blob = (uint8_t*)malloc(need);
+                    CHECK(blob != NULL, "T24(1) blob alloc");
+                    size_t written = scar_sci2d_encode_extended_to_buf(src, R, C, &cfg, blob, need);
+                    CHECK(written > 128u && written <= need, "T24(1) encode succeeded");
+
+                    ScarBlockViewV6 bv;
+                    CHECK(scar_block_view_v6_bind(blob, written, 1, &bv) == 0, "T24(1) bind + CRC32 ok");
+                    CHECK(scar_sci2d_decode_from_buf(blob, written, NULL, dec, N, NULL, NULL) == N,
+                          "T24(1) full decode ok");
+
+                    /* Verify O(1) block reader matches full decode bit-for-bit on row 5, blk 3 */
+                    float blk64[64];
+                    CHECK(scar_v6_read_2d_block_o1(&bv, 5u, 3u, blk64) == 0, "T24(1) O(1) block read ok");
+                    for (uint32_t k = 0u; k < 64u; ++k) {
+                        CHECK(fabsf(blk64[k] - dec[5u * C + 3u * 64u + k]) <= 1e-5f,
+                              "T24(1) O(1) read matches full decode");
+                    }
+
+                    double dot = 0.0, na = 0.0, nb = 0.0;
+                    for (size_t i = 0u; i < N; ++i) {
+                        CHECK(isfinite(dec[i]), "T24(1) decoded finite");
+                        dot += (double)src[i] * (double)dec[i];
+                        na  += (double)src[i] * (double)src[i];
+                        nb  += (double)dec[i] * (double)dec[i];
+                    }
+                    double cosv = dot / (sqrt(na) * sqrt(nb) + 1e-12);
+                    double min_cos = (mi == 3) ? 0.98 : ((mi == 0) ? 0.90 : 0.78);
+                    if (cfg.num_col_spikes > 0u) min_cos = (mi == 3) ? 0.995 : 0.95;
+                    CHECK(cosv > min_cos, "T24(1) extended codec cosine above bound");
+
+                    /* Forged Gate G0 (-1.0f / 0xBC00) on FWHT_WIDE must be rejected fail-closed */
+                    if (fw == 1u && mi == 3 && f16 == 1u) {
+                        uint8_t* bad = (uint8_t*)malloc(written);
+                        CHECK(bad != NULL, "T24(1) forged alloc");
+                        memcpy(bad, blob, written);
+                        ScarContainerHeaderV6 h1;
+                        memcpy(&h1, bad, sizeof(h1));
+                        uint16_t neg_one = 0xBC00u;
+                        memcpy(bad + h1.scales_offset, &neg_one, 2u);
+                        scar_seal_header64_crc32(bad, written, &h1, &h1.payload_crc32, &h1.hdr_crc32);
+                        ScarBlockViewV6 bv_bad;
+                        CHECK(scar_block_view_v6_bind(bad, written, 1, &bv_bad) != 0,
+                              "T24(1) forged FWHT_WIDE + G0 scale sentinel rejected");
+                        free(bad);
+                    }
+                    free(blob);
+                }
+            }
+        }
+        free(src); free(dec);
+    }
+
+    /* 2. FWHT_WIDE 1024 + exact Rademacher sign vector x[i] = scar_core_rademacher0_sign(i) */
+    {
+        const uint32_t R = 4u, C = 1024u;
+        const size_t N = (size_t)R * (size_t)C;
+        float* src = (float*)malloc(N * sizeof(float));
+        float* dec = (float*)malloc(N * sizeof(float));
+        CHECK(src && dec, "T24(2) alloc");
+        for (uint32_t r = 0u; r < R; ++r) {
+            for (uint32_t c = 0u; c < C; ++c) {
+                src[(size_t)r * C + c] = scar_core_rademacher0_sign(c) * (float)(r + 1u);
+            }
+        }
+        ScarSci2DExtConfig cfg;
+        scar_sci2d_default_ext_config(&cfg, SCAR_SCI2D_CODEC_INT4_BLK64);
+        cfg.use_fwht_wide   = 1u;
+        cfg.use_fp16_scales = 1u;
+        size_t need = scar_sci2d_encode_extended_to_buf(src, R, C, &cfg, NULL, 0u);
+        uint8_t* blob = (uint8_t*)malloc(need);
+        CHECK(need > 128u && blob != NULL, "T24(2) blob");
+        size_t written = scar_sci2d_encode_extended_to_buf(src, R, C, &cfg, blob, need);
+        ScarBlockViewV6 bv;
+        CHECK(written > 128u && scar_block_view_v6_bind(blob, written, 1, &bv) == 0 && bv.fwht_width == 1024u,
+              "T24(2) FWHT_WIDE 1024 bind ok");
+        CHECK(scar_sci2d_decode_from_buf(blob, written, NULL, dec, N, NULL, NULL) == N, "T24(2) decode ok");
+        double max_e = 0.0;
+        for (size_t i = 0u; i < N; ++i) {
+            double e = fabs((double)src[i] - (double)dec[i]);
+            if (e > max_e) max_e = e;
+        }
+        CHECK(max_e < 0.05, "T24(2) FWHT_WIDE 1024 Rademacher spike cancellation exact");
+        free(blob); free(src); free(dec);
+    }
+
+    /* 3. Zero-mean antisymmetric rank-1 + non-64-multiple dims (19x73) + IEEE-754 extremes + all-zero */
+    {
+        const uint32_t R = 19u, C = 73u;
+        const size_t N = (size_t)R * (size_t)C;
+        float* src = (float*)calloc(N, sizeof(float));
+        float* dec = (float*)calloc(N, sizeof(float));
+        CHECK(src && dec, "T24(3) alloc");
+
+        /* 3a. All-zero matrix -> exact zeros, COL_SPIKE cleared, no G0 sentinel */
+        ScarSci2DExtConfig cfg;
+        scar_sci2d_default_ext_config(&cfg, SCAR_SCI2D_CODEC_INT4_BLK64);
+        cfg.use_fp16_scales = 1u;
+        cfg.scar_rank       = 4u;
+        cfg.use_int4_scar   = 1u;
+        cfg.num_col_spikes  = 3u;
+        size_t need = scar_sci2d_encode_extended_to_buf(src, R, C, &cfg, NULL, 0u);
+        uint8_t* blob = (uint8_t*)malloc(need);
+        CHECK(need > 128u && blob != NULL, "T24(3a) alloc");
+        size_t w = scar_sci2d_encode_extended_to_buf(src, R, C, &cfg, blob, need);
+        ScarBlockViewV6 bv;
+        CHECK(w > 128u && scar_block_view_v6_bind(blob, w, 1, &bv) == 0 &&
+              (bv.subflags2d & SCAR_SCI2D_SUBFLAG_COL_SPIKE_FP16) == 0u && bv.col_spike_ids == NULL,
+              "T24(3a) all-zero clears col spikes & binds");
+        CHECK(scar_sci2d_decode_from_buf(blob, w, NULL, dec, N, NULL, NULL) == N, "T24(3a) decode ok");
+        for (size_t i = 0u; i < N; ++i) CHECK(dec[i] == 0.0f, "T24(3a) all-zero exact");
+        free(blob);
+
+        /* 3b. Antisymmetric zero-mean rank-1 with E8 + INT4_SCAR(rank=2) on 19x73 */
+        for (uint32_t r = 0u; r < R; ++r) {
+            float ur = (r & 1u) ? -1.0f : 1.0f;
+            for (uint32_t c = 0u; c < C; ++c) {
+                float vc = (c & 1u) ? -1.0f : 1.0f;
+                src[(size_t)r * C + c] = 3.0f * ur * vc;
+            }
+        }
+        scar_sci2d_default_ext_config(&cfg, SCAR_SCI2D_CODEC_GOSSET_E8);
+        cfg.use_e8_multishell = 1u;
+        cfg.use_fp16_scales   = 1u;
+        cfg.scar_rank         = 2u;
+        cfg.use_int4_scar     = 1u;
+        need = scar_sci2d_encode_extended_to_buf(src, R, C, &cfg, NULL, 0u);
+        blob = (uint8_t*)malloc(need);
+        w = scar_sci2d_encode_extended_to_buf(src, R, C, &cfg, blob, need);
+        CHECK(w > 128u && scar_sci2d_decode_from_buf(blob, w, NULL, dec, N, NULL, NULL) == N,
+              "T24(3b) antisymmetric rank-1 E8-MS + INT4_SCAR 19x73 decode ok");
+        double dot = 0.0, na = 0.0, nb = 0.0;
+        for (size_t i = 0u; i < N; ++i) {
+            dot += (double)src[i] * (double)dec[i];
+            na  += (double)src[i] * (double)src[i];
+            nb  += (double)dec[i] * (double)dec[i];
+        }
+        CHECK(dot / (sqrt(na) * sqrt(nb) + 1e-12) > 0.99,
+              "T24(3b) antisymmetric zero-mean rank-1 recovered > 0.99 cosine");
+        free(blob);
+
+        /* 3c. IEEE-754 extremes (±FLT_MAX, 1e-42f, 1e20f, 1e-20f, ±Inf, qNaN, sNaN, -0.0f) -> strictly finite decode */
+        src[0] = FLT_MAX;
+        src[1] = -FLT_MAX;
+        src[2] = 1e-42f;
+        src[3] = (float)INFINITY;
+        src[4] = -(float)INFINITY;
+        src[5] = (float)NAN;
+        src[6] = -0.0f;
+        src[7] = scar_bits_to_f32(0x7F800001u); /* sNaN */
+        src[8] = 1e20f;
+        src[9] = 1e-20f;
+        scar_sci2d_default_ext_config(&cfg, SCAR_SCI2D_CODEC_INT4_BLK64);
+        cfg.use_fp16_scales = 1u;
+        cfg.num_col_spikes  = 2u;
+        cfg.scar_rank       = 2u;
+        cfg.use_int4_scar   = 1u;
+        need = scar_sci2d_encode_extended_to_buf(src, R, C, &cfg, NULL, 0u);
+        blob = (uint8_t*)malloc(need);
+        w = scar_sci2d_encode_extended_to_buf(src, R, C, &cfg, blob, need);
+        CHECK(w > 128u && scar_sci2d_decode_from_buf(blob, w, NULL, dec, N, NULL, NULL) == N,
+              "T24(3c) IEEE-754 extremes encode/decode ok");
+        for (size_t i = 0u; i < N; ++i) CHECK(isfinite(dec[i]), "T24(3c) all outputs finite");
+        free(blob);
+
+        /* 3d. P0 Regression (Pair #2 / Adv #1): INT4_BLK64 + use_fp16_scales=0 on unit-scale matrix with
+         * a subnormal-only block (1.4e-45f -> sc_d = 2e-46 -> underflows to 0.0f -> zero UBSan float-cast-overflow!) */
+        {
+            const uint32_t SR = 4u, SC = 128u;
+            const size_t SN = (size_t)SR * (size_t)SC;
+            float* s_in  = (float*)calloc(SN, sizeof(float));
+            float* s_dec = (float*)calloc(SN, sizeof(float));
+            CHECK(s_in && s_dec, "T24(3d) alloc");
+            for (uint32_t r = 0u; r < SR; ++r) {
+                for (uint32_t c = 0u; c < 64u; ++c) s_in[r * SC + c] = 1.0f;
+            }
+            for (uint32_t c = 64u; c < SC; ++c) s_in[0u * SC + c] = 1.0f; /* col_amax = 1.0 on cols 64..127 */
+            s_in[1u * SC + 64u] = scar_bits_to_f32(0x00000001u); /* min subnormal 2^-149 = 1.4e-45f alone in blk(1,1)! */
+            ScarSci2DExtConfig scfg;
+            scar_sci2d_default_ext_config(&scfg, SCAR_SCI2D_CODEC_INT4_BLK64);
+            scfg.use_fp16_scales = 0u;
+            size_t sn_need = scar_sci2d_encode_extended_to_buf(s_in, SR, SC, &scfg, NULL, 0u);
+            uint8_t* sb = (uint8_t*)malloc(sn_need);
+            CHECK(sb != NULL, "T24(3d) blob");
+            size_t sw = scar_sci2d_encode_extended_to_buf(s_in, SR, SC, &scfg, sb, sn_need);
+            CHECK(sw > 128u && scar_sci2d_decode_from_buf(sb, sw, NULL, s_dec, SN, NULL, NULL) == SN,
+                  "T24(3d) INT4_BLK64 FP32-scale subnormal-only block encodes/decodes cleanly");
+            for (size_t i = 0u; i < SN; ++i) CHECK(isfinite(s_dec[i]), "T24(3d) finite");
+            free(sb); free(s_in); free(s_dec);
+        }
+
+        /* 3e. P0 Regression (Pair #1): 2-bit ternary scar with cfg.scar_rank = 8u on a rank-2 matrix
+         * (eff_rank <= 4 crosses the multiple-of-4 TB byte-stride boundary — zero double-compaction corruption!) */
+        {
+            const uint32_t TR = 16u, TC = 64u;
+            const size_t TN = (size_t)TR * (size_t)TC;
+            float* t_in  = (float*)calloc(TN, sizeof(float));
+            float* t_dec = (float*)calloc(TN, sizeof(float));
+            CHECK(t_in && t_dec, "T24(3e) alloc");
+            for (uint32_t r = 0u; r < TR; ++r) {
+                float u0 = (r < 8u) ? 1.0f : -1.0f;
+                float u1 = ((r & 1u) == 0u) ? 1.0f : -1.0f;
+                for (uint32_t c = 0u; c < TC; ++c) {
+                    float v0 = (c < 32u) ? 1.0f : -1.0f;
+                    float v1 = ((c & 2u) == 0u) ? 1.0f : -1.0f;
+                    t_in[r * TC + c] = 10.0f * u0 * v0 + 4.0f * u1 * v1;
+                }
+            }
+            ScarSci2DExtConfig tcfg;
+            scar_sci2d_default_ext_config(&tcfg, SCAR_SCI2D_CODEC_GOSSET_E8);
+            tcfg.use_fp16_scales = 1u;
+            tcfg.scar_rank       = 8u; /* tb_old_stride = 2 bytes, eff_rank <= 4 -> stride 1 byte! */
+            tcfg.use_int4_scar   = 0u;
+            size_t tneed = scar_sci2d_encode_extended_to_buf(t_in, TR, TC, &tcfg, NULL, 0u);
+            uint8_t* tb = (uint8_t*)malloc(tneed);
+            CHECK(tb != NULL, "T24(3e) blob");
+            size_t tw = scar_sci2d_encode_extended_to_buf(t_in, TR, TC, &tcfg, tb, tneed);
+            CHECK(tw > 128u && scar_sci2d_decode_from_buf(tb, tw, NULL, t_dec, TN, NULL, NULL) == TN,
+                  "T24(3e) 2-bit ternary scar rank=8->eff<=4 decode ok");
+            double td = 0.0, tna = 0.0, tnb = 0.0;
+            for (size_t i = 0u; i < TN; ++i) {
+                td  += (double)t_in[i] * (double)t_dec[i];
+                tna += (double)t_in[i] * (double)t_in[i];
+                tnb += (double)t_dec[i] * (double)t_dec[i];
+            }
+            CHECK(td / (sqrt(tna) * sqrt(tnb) + 1e-12) > 0.98,
+                  "T24(3e) 2-bit ternary TB stride regression > 0.98 cosine");
+            free(tb); free(t_in); free(t_dec);
+        }
+
+        /* 3f. Fail-closed config & overlap rejections */
+        {
+            ScarSci2DExtConfig badc;
+            uint8_t tiny[256];
+            scar_sci2d_default_ext_config(&badc, SCAR_SCI2D_CODEC_D4_VQ4);
+            badc.use_e8_multishell = 1u; /* E8-MS with D4 invalid */
+            CHECK(scar_sci2d_encode_extended_to_buf(src, R, C, &badc, tiny, sizeof(tiny)) == 0u,
+                  "T24(3f) E8-MS + D4 rejected");
+            scar_sci2d_default_ext_config(&badc, SCAR_SCI2D_CODEC_INT4_BLK64);
+            badc.use_fwht_wide = 1u; /* cols=73 not multiple of 512 */
+            CHECK(scar_sci2d_encode_extended_to_buf(src, R, C, &badc, tiny, sizeof(tiny)) == 0u,
+                  "T24(3f) FWHT_WIDE with cols=73 rejected");
+            scar_sci2d_default_ext_config(&badc, SCAR_SCI2D_CODEC_INT4_BLK64);
+            badc.num_col_spikes = C + 1u;
+            CHECK(scar_sci2d_encode_extended_to_buf(src, R, C, &badc, tiny, sizeof(tiny)) == 0u,
+                  "T24(3f) num_col_spikes > cols rejected");
+            scar_sci2d_default_ext_config(&badc, SCAR_SCI2D_CODEC_INT4_BLK64);
+            CHECK(scar_sci2d_encode_extended_to_buf(src, R, C, &badc, (uint8_t*)src, N * sizeof(float)) == 0u,
+                  "T24(3f) src/dst aliasing rejected");
+        }
+        free(src); free(dec);
+    }
+
+    printf("[PASS] T24: Extended SC2DSCAR v2 Encoder/Decoder Full Matrix & IEEE-754 Adversaries\n");
+    return 0;
+}
+
 int main(void) {
 #if defined(SCAR_HAS_METAL) && SCAR_HAS_METAL
     if (!scar_metal_is_available()) {
@@ -8830,6 +9135,7 @@ int main(void) {
     if (test_t21_npy_autodetect_and_metrics() != 0) return 1;
     if (test_t22_upgrades_ab_nan3d_and_blkmean() != 0) return 1;
     if (test_t23_sc2dscar_v2_extended_modes() != 0) return 1;
-    printf("=== ALL 23 ADVERSARIAL GATES PASSED (%d assertions, 0 failures) ===\n", g_checks_passed);
+    if (test_t24_sc2dscar_v2_extended_encoder() != 0) return 1;
+    printf("=== ALL 24 ADVERSARIAL GATES PASSED (%d assertions, 0 failures) ===\n", g_checks_passed);
     return 0;
 }
