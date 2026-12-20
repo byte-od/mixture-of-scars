@@ -1,6 +1,6 @@
 # Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`36` Estado 1 + `97` Estado 2 = `133` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`36` Estado 1 + `105` Estado 2 = `141` símbolos (`0` Estado 3)**
 
 ## Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
@@ -48,13 +48,21 @@
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
-| `scar_dev_mos_eval_chunk_norms_128` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (normas de bloco de postos `MoS` `<= 32`, `2×` local em `cayley_mos_grouped.cu`) |
+| `scar_dev_mos_eval_chunk_norms_128` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (normas de bloco de postos `MoS` `<= 32`, `3×` local em `cayley_mos_grouped.cu`) |
 | `scar_dev_mos_load_chunk_meta_128` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (carregador de metadados de 32 tokens `MoS`, `2×` local em `cayley_mos_grouped.cu`) |
-| `scar_dev_mos_stage_ub_tile_128` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (staging 64-col `u_unit`/`b_unit` `MoS`, `3×` local em `cayley_mos_grouped.cu`) |
+| `scar_dev_mos_stage_ub_tile_128` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (staging 64-col `u_unit`/`b_unit` `MoS`, `1×` local em `cayley_mos_grouped.cu`) |
 | `scar_dev_mos_wmma_proj_a_32x32` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (projeção `WMMA` `X@A_e^T` compartilhada por `MoS` `fwd`/`bwd`, `4×` local em `cayley_mos_grouped.cu`) |
 | `scar_dev_cayley_gj128_f64` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (solver Gauss–Jordan FP64 cooperativo 128T `.shared`-puro `n <= 48`, `3×` local em `cayley_mos_grouped.cu`) |
 | `scar_dev_mos_uv_rank_base` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (indexador Zero-Copy strided `U/V` MoS compartilhado por `exec_fwd` e `accum_bwd`, `6×` local em `cayley_mos_grouped.cu`) |
 | `scar_mos_validate_uv_stride` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (validador fail-closed `-2` de stride/offset Zero-Copy MoS, `2×` local em `cayley_mos_grouped.cu`) |
+| `scar_dev_mos_topk_insert` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (inserção determinística Top-K MoS `(eff DESC, e ASC)` NaN-safe, `3×` local em `cayley_mos_grouped.cu`) |
+| `scar_mos_compute_adaptive_gy` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (seletor adaptativo compacto de `grid.y` MoS fwd/bwd com `gy=1` persistente para `E>=32`, `2×` local em `cayley_mos_grouped.cu`) |
+| `scar_dev_accum_or_atomic_add_capped_f64_to_f32` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (acumulador aditivo NaN-safe com teto `±cap` e `+=` sem atômico em `single_cta`, `8×` local em `cayley_mos_grouped.cu`) |
+| `ScarMosPhaseASmem` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (arena SRAM `+0 B` dentro de `u_sm` para hoisting `-R_mix(pole_e)` na Fase A MoS, `1×` local) |
+| `ScarMosB34OneSmem` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (arena SRAM `+0 B` dentro de `u_sm` para fusão B3+B4 em leitura única MoS, `1×` local) |
+| `scar_dev_mos_stage_one_tile_128` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (staging 64-col de matriz única `U`/`B` MoS, `3×` local em `cayley_mos_grouped.cu`) |
+| `scar_dev_mos_b34_fused_one_128` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (núcleo fundido B3+B4 em leitura única por lado U/B com fallback fail-closed, `2×` local em `cayley_mos_grouped.cu`) |
+| `scar_dev_mos_b34_unfused_fp64_one_128` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (fallback exato FP64 independente por lado U/B para extremos/dimensões largas, `2×` local em `cayley_mos_grouped.cu`) |
 | `scar_dev_prefetch_e8_vernier_raw` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (prefetch não-bloqueante `LDG.32`/`LDG.64` de Vernier 4/8-bit, `8×` local em `e8_substrate.cu`) |
 | `scar_dev_hadd_e8_pair_u32` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (`HFMA2` 0.0-ULP exato E8+Vernier em pares FP16, `8×` local em `e8_substrate.cu`) |
 | `scar_dev_hmul_e8_pair_u32` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (`HMUL2` 0.0-ULP exato de casca `E8-MultiShell` em pares FP16, `4×` local em `e8_substrate.cu`) |

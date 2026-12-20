@@ -452,32 +452,6 @@ SCAR_DEV void scar_dev_warp32_fwht64_norm_f32(float& v0, float& v1, int lane) {
     v1 = scar_dev_sanitize(v1 * SCAR_FWHT64_NORM_SCALE);
 }
 
-SCAR_DEV void scar_dev_warp32_rmix64_f32(float& v0, float& v1, int lane) {
-    v0 = scar_dev_sanitize(v0);
-    v1 = scar_dev_sanitize(v1);
-    float amax = fmaxf(fabsf(v0), fabsf(v1));
-    #pragma unroll
-    for (int mask = 16; mask >= 1; mask >>= 1) {
-        amax = fmaxf(amax, __shfl_xor_sync(SCAR_FULL_WARP_MASK, amax, mask));
-    }
-    if (amax == 0.0f) return;
-    int need_ps = (amax >= SCAR_FWHT64_PRESCALE_THRESH_F32) ? 1 : 0;
-    if (need_ps) {
-        v0 *= SCAR_FWHT64_PRESCALE_DOWN;
-        v1 *= SCAR_FWHT64_PRESCALE_DOWN;
-    }
-    scar_dev_warp32_fwht64_norm_f32(v0, v1, lane);
-    float cp = (((uint32_t)SCAR_MOS_RMIX_PAIR_SIGN_MASK_U32 >> (uint32_t)lane) & 1u) ? -1.0f : 1.0f;
-    float t0 = v0;
-    v0 = -cp * v1;
-    v1 =  cp * t0;
-    scar_dev_warp32_fwht64_norm_f32(v0, v1, lane);
-    if (need_ps) {
-        v0 = scar_dev_sanitize((v0 * SCAR_FWHT64_PRESCALE_UP) * SCAR_FWHT64_PRESCALE_UP);
-        v1 = scar_dev_sanitize((v1 * SCAR_FWHT64_PRESCALE_UP) * SCAR_FWHT64_PRESCALE_UP);
-    }
-}
-
 SCAR_DEV void scar_dev_warp32_fwht64_norm_f64(double& v0, double& v1, int lane) {
     double a = v0, b = v1;
     v0 = a + b;

@@ -1,6 +1,6 @@
 # Categoria D1 — `Gosset E8`, `D4 VQ4`, `FWHT-64`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D1`** · **`211` Estado 1 + `41` Estado 2 = `252` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D1`** · **`209` Estado 1 + `42` Estado 2 = `251` símbolos (`0` Estado 3)**
 
 ## Categoria D1 — `Gosset E8`, `D4 VQ4`, `FWHT-64`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
@@ -214,14 +214,13 @@
 | `scar_p3d_polar_ot_e8_step_bwd_f32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Adjunto analítico reverso exato em FP64 do passo polar `PointScarFlow 3D` (`Lean/CUDA`) |
 | `scar_p3d_harmonic_embed64_bwd_f32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Adjunto analítico exato do embedding harmônico 64D normalizado de `PointScarFlow 3D` (`Lean/CUDA`) |
 | `scar_p3d_terminal_ot_loss_and_grad_f32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Perda terminal suave `Tsallis-1.5` OT + gradiente exato de `PointScarFlow 3D` (zero `argmax`, `Lean/CUDA`) |
-| `scar_dev_warp32_fwht64_norm_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | `FWHT-64` ortogonal FP32 em registradores warp-32 (0 SMEM, 0 `.local`, Lei 6 pura) |
-| `scar_dev_warp32_rmix64_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | $R_{\text{mix}} = H_{64} J_{64} H_{64}$ FP32 em registradores warp-32 (0 SMEM, 0 `.local`) |
 | `scar_dev_warp32_fwht64_norm_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | `FWHT-64` ortogonal FP64 em registradores warp-32 (0 SMEM, 0 `.local`, Lei 6 pura) |
 | `scar_dev_warp32_rmix64_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | $R_{\text{mix}} = H_{64} J_{64} H_{64}$ FP64 em registradores warp-32 (0 SMEM, 0 `.local`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
+| `scar_dev_warp32_fwht64_norm_f32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (`FWHT-64` FP32 em registradores warp-32; epílogo `bwd_dxrot` na Wave 7A-4) |
 | `SCAR_BLOCK_CAYLEY_DET_EPS_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` interno em `scar_core_safe_inv_det_f32`) |
 | `SCAR_QUANT_E8_PEAK_DIV_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`2.25f`, `1×` interno em `scar_core_quant_build_cands3`) |
 | `SCAR_QUANT_E8_RMS_GAIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1.15f`, `1×` interno em `scar_core_quant_build_cands3`) |
