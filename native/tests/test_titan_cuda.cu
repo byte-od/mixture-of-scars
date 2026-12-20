@@ -11878,7 +11878,9 @@ static void run_gate11_19_iso_mh4_cuda(void) {
             9u  * out_qkv_fd + 2u * dk_fd + db_fd + 0u,
             29u * out_qkv_fd + 2u * dk_fd + db_fd + 1u
         };
-        const float eps_fd = 1e-3f;
+        /* Optimal FP32 central-FD step (5e-3f): avoids catastrophic cancellation of L(yp)-L(ym)
+         * against the O(1) h_pbus0 baseline (~3e-3 ULP noise at eps=1e-3f vs ~4.6e-4 at eps=5e-3f). */
+        const float eps_fd = 5e-3f;
         double num_err_sq = 0.0, ref_sq = 0.0;
         for (size_t k = 0u; k < sizeof(probe_idx) / sizeof(probe_idx[0]); ++k) {
             size_t idx = probe_idx[k];
