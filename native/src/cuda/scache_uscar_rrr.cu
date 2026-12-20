@@ -4512,7 +4512,7 @@ __global__ void scar_online_rrr_check_load_and_prep_obs_kernel(
     }
     double fro2_tot = scar_dev_coop128_reduce_sum_f64(fro2, warp, lane);
     if (tid == 0) {
-        double denom = (double)scar_core_rrr_energy_denom_f32(G, d_sub, w_kdim);
+        double denom = (double)scar_core_rrr_energy_denom_ex_f32(G, d_sub, w_kdim, is_mh);
         double rho_e = fro2_tot / denom;
         s_trig = (rrr_rho_thresh > 0.0f && rho_e > (double)rrr_rho_thresh) ? 1 : 0;
         if (!s_trig) {

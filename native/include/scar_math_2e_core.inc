@@ -699,12 +699,25 @@ SCAR_M2E_FN float scar_core_wy_gamma_f32(float beta) {
     return scar_core_wy_gamma_g_f32(beta, (SCAR_M2E_U32)0u, (SCAR_M2E_U32)1u);
 }
 
-SCAR_M2E_FN float scar_core_rrr_energy_denom_f32(SCAR_M2E_U32 G, SCAR_M2E_U32 d_sub, SCAR_M2E_U32 dk) {
+SCAR_M2E_FN float scar_core_rrr_energy_denom_ex_f32(
+    SCAR_M2E_U32 G,
+    SCAR_M2E_U32 d_sub,
+    SCAR_M2E_U32 dk,
+    int is_mh
+) {
     SCAR_M2E_U32 min_d = (d_sub < dk) ? d_sub : dk;
     if (min_d == (SCAR_M2E_U32)0u) min_d = (SCAR_M2E_U32)1u;
     if (min_d > (SCAR_M2E_U32)4u) min_d = (SCAR_M2E_U32)4u;
-    SCAR_M2E_U32 g_eff = (G > (SCAR_M2E_U32)0u) ? G : (SCAR_M2E_U32)1u;
+    /* In MH mode, v is globally saturated (||v||_2^2 < 1 across all H heads), so total ||W_fast||_F^2
+     * is H-invariant (not O(H)); keep denom O(1) in H so RRR scales identically from H=2 to H=32. */
+    SCAR_M2E_U32 g_eff = (is_mh != 0)
+        ? (SCAR_M2E_U32)1u
+        : ((G > (SCAR_M2E_U32)0u) ? G : (SCAR_M2E_U32)1u);
     return (float)g_eff * (float)min_d;
+}
+
+SCAR_M2E_FN float scar_core_rrr_energy_denom_f32(SCAR_M2E_U32 G, SCAR_M2E_U32 d_sub, SCAR_M2E_U32 dk) {
+    return scar_core_rrr_energy_denom_ex_f32(G, d_sub, dk, 0);
 }
 
 SCAR_M2E_FN float scar_core_wy_beta_f32(float surp, float b_raw) {

@@ -9190,11 +9190,15 @@ static int test_gate21_titan_waves1to3_contracts(void) {
                    "Gate 21b d=1536 MoS kappa out of healthy ~0.5-sigma range");
     }
 
-    /* 21c. Dimension-invariant RRR energy denominator (same threshold scaling at d_bus=64 and d_bus=1536!) */
+    /* 21c. Dimension- & head-invariant RRR energy denominator (legacy G=4 AND MH H=2..32!) */
     {
         float d64   = scar_core_rrr_energy_denom_f32(4u, 16u, 32u);
         float d1536 = scar_core_rrr_energy_denom_f32(4u, 384u, 768u);
-        CHECK_TRUE(d64 == 16.0f && d1536 == 16.0f, "Gate 21c RRR energy denom must be dimension-invariant");
+        float mh2   = scar_core_rrr_energy_denom_ex_f32(2u, 64u, 64u, 1);
+        float mh16  = scar_core_rrr_energy_denom_ex_f32(16u, 64u, 64u, 1);
+        float mh32  = scar_core_rrr_energy_denom_ex_f32(32u, 64u, 64u, 1);
+        CHECK_TRUE(d64 == 16.0f && d1536 == 16.0f && mh2 == 4.0f && mh16 == 4.0f && mh32 == 4.0f,
+                   "Gate 21c RRR energy denom must be dimension-invariant (legacy) and H-invariant (MH)");
     }
 
     /* 21d. Phrase/n-gram + 3-char-run GhostJump anti-loop preserves English double letters & spaces */
