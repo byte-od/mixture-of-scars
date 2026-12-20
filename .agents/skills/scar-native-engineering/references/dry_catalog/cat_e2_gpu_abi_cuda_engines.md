@@ -1,6 +1,6 @@
 # Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`27` Estado 1 + `99` Estado 2 = `126` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`36` Estado 1 + `97` Estado 2 = `133` símbolos (`0` Estado 3)**
 
 ## Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
@@ -35,6 +35,16 @@
 | `ScarGpuSzr6UnpackParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | ABI unpack 14-dtype & patches `SZR6 v2` (`32B`) |
 | `ScarGpuObliqueProjParams` | `native/include/scar_gpu_abi_structs.inc` | ObjC++ / MSL | ABI projetor oblíquo `Behrens–Scharf` em GPU (`16B`) |
 
+| `ScarGpuBlockGemvParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `64B` Block-GEMV estendido `SC2DSCAR v2` (`scar_scientific_codec.h` + `scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `ScarGpuMoeRouteParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `32B` roteamento MoE Top-K `<= 8` `Tsallis-1.5` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `ScarGpuDeltaNetStepParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `48B` passo recorrente `Gated DeltaNet` $\mathcal{O}(1)$ zero-`eps` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `ScarGpuEngramFuseParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `32B` fusão Layer-1 PLE/Engram `SCARENG1` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `ScarGpuQw4SampleParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `32B` amostragem `Tsallis-1.5` + `0xFFFFFFFFu` vácuo + `Noble-8 QMC` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `ScarGpuMoeExpertSlot` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `80B` slot pré-indexado de especialista em `LayerMoESlab` para despacho GPU-only Zero-Sync (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `ScarGpuQw4ScacheParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `64B` passo `SCache MH` $\mathcal{O}(1)$ transplantado (`W_fast` + `SlidingRing` + `BiorthDualWheel`, `scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `ScarGpuQw4HcParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `32B` mistura Hyper-Connections `hc_count=4` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `ScarGpuQw4ElemParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `32B` unificada para `2^E` RMS, porta $C^1$, residual, acumulação MoE e acabamento SCache (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
@@ -42,6 +52,9 @@
 | `scar_dev_mos_load_chunk_meta_128` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (carregador de metadados de 32 tokens `MoS`, `2×` local em `cayley_mos_grouped.cu`) |
 | `scar_dev_mos_stage_ub_tile_128` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (staging 64-col `u_unit`/`b_unit` `MoS`, `3×` local em `cayley_mos_grouped.cu`) |
 | `scar_dev_mos_wmma_proj_a_32x32` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (projeção `WMMA` `X@A_e^T` compartilhada por `MoS` `fwd`/`bwd`, `4×` local em `cayley_mos_grouped.cu`) |
+| `scar_dev_cayley_gj128_f64` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (solver Gauss–Jordan FP64 cooperativo 128T `.shared`-puro `n <= 48`, `3×` local em `cayley_mos_grouped.cu`) |
+| `scar_dev_mos_uv_rank_base` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (indexador Zero-Copy strided `U/V` MoS compartilhado por `exec_fwd` e `accum_bwd`, `6×` local em `cayley_mos_grouped.cu`) |
+| `scar_mos_validate_uv_stride` | `native/src/cuda/cayley_mos_grouped.cu` | `native/src/cuda/scar_cuda_common.cuh` (validador fail-closed `-2` de stride/offset Zero-Copy MoS, `2×` local em `cayley_mos_grouped.cu`) |
 | `scar_dev_prefetch_e8_vernier_raw` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (prefetch não-bloqueante `LDG.32`/`LDG.64` de Vernier 4/8-bit, `8×` local em `e8_substrate.cu`) |
 | `scar_dev_hadd_e8_pair_u32` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (`HFMA2` 0.0-ULP exato E8+Vernier em pares FP16, `8×` local em `e8_substrate.cu`) |
 | `scar_dev_hmul_e8_pair_u32` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (`HMUL2` 0.0-ULP exato de casca `E8-MultiShell` em pares FP16, `4×` local em `e8_substrate.cu`) |
@@ -132,11 +145,6 @@
 | `scar_cuda_run_inner_mem_stage_bwd` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (estágio interno `Pure-MH-WY` reverso $\mathcal{O}(1)$ + UVV no Estágio 7, `1×` local em `uvv_titan_engine.cu`) |
 | `scar_wake_dormant_mh_stage0_heads_kernel` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (wake Zero-Sync Passo-1 de cabeças MH Camada-0 recém-expandidas `Q_h==K_h` harmônico E8, `1×` local em `uvv_titan_engine.cu`) |
 | `scar_wake_dormant_mh_stage0_heads` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (orquestrador Zero-Sync Passo-1 acoplado a `scar_wake_dormant_collinear_mos`, `1×` local em `uvv_titan_engine.cu`) |
-| `ScarGpuBlockGemvParams` | `native/include/scar_gpu_abi_structs.inc` | Já em `scar_gpu_abi_structs.inc` (ABI `64B` GEMV `E8-MS`/`D4`/`INT4-B64` + `INT4_SCAR` + `COL_SPIKE_FP16`, pronto para Metal/CUDA Marco 3) |
-| `ScarGpuMoeRouteParams` | `native/include/scar_gpu_abi_structs.inc` | Já em `scar_gpu_abi_structs.inc` (ABI `32B` roteamento MoE Top-K <= `SCAR_MOE_MAX_TOPK`, pronto para Metal/CUDA Marco 3) |
-| `ScarGpuDeltaNetStepParams` | `native/include/scar_gpu_abi_structs.inc` | Já em `scar_gpu_abi_structs.inc` (ABI `48B` passo recorrente `Gated DeltaNet` O(1), pronto para Metal/CUDA Marco 3) |
-| `ScarGpuEngramFuseParams` | `native/include/scar_gpu_abi_structs.inc` | Já em `scar_gpu_abi_structs.inc` (ABI `32B` fusão PLE/Engram `SCARENG1` em GPU, pronto para Metal/CUDA Marco 3) |
-| `ScarGpuQw4SampleParams` | `native/include/scar_gpu_abi_structs.inc` | Já em `scar_gpu_abi_structs.inc` (ABI `32B` amostragem `Tsallis-1.5` + `Noble-8 QMC` + vácuo `0x00` sobre `V=248320`, pronto para Metal/CUDA Marco 3) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

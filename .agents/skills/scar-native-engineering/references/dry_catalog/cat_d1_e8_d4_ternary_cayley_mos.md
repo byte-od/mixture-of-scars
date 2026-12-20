@@ -1,6 +1,6 @@
 # Categoria D1 — `Gosset E8`, `D4 VQ4`, `FWHT-64`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D1`** · **`208` Estado 1 + `42` Estado 2 = `250` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D1`** · **`211` Estado 1 + `41` Estado 2 = `252` símbolos (`0` Estado 3)**
 
 ## Categoria D1 — `Gosset E8`, `D4 VQ4`, `FWHT-64`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
@@ -12,8 +12,10 @@
 | `SCAR_FWHT64_PRESCALE_UP` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Pós-escala exata `8.0f` (`2^+3`) da `FWHT-64` |
 | `SCAR_FWHT64_PRESCALE_THRESH_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limiar `5.31691198e36f` de ativação de pré-escala da `FWHT-64` |
 | `SCAR_FWHT64_CLAMP_PRE8_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `4.25352958651173079329e37f` (`FLT_MAX/8`) pré-unscale da `FWHT-64` |
-| `SCAR_CAYLEY_R_TILE_MAX` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura de tile `16` de Lie–Trotter + Schur `2x2` |
+| `SCAR_CAYLEY_R_TILE_MAX` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura de tile `24` de Schur `2x2` + Strang palindrômico (`r_tot <= 24` exato indiviso) |
+| `SCAR_CAYLEY_R_TILE_TRI` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Tamanho triangular simétrico `R*(R+1)/2 = 300` para blocos `s_vtv`/`s_utu` compactados em `Cayley` |
 | `SCAR_CAYLEY_SCHUR_PIV_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Pivô mínimo `1e-7f` Schur `2x2` em FP32/MSL |
+| `SCAR_CAYLEY_SCHUR_MAX_SCALE_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limiar rigidez `1.0e2f` FP32 Schur/Apply (`2×`: Metal MSL + CUDA `cayley_mos_grouped.cu`) |
 | `SCAR_CAYLEY_GJ_PIV_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Pivô mínimo `1e-12f` Gauss–Jordan `2r x 2r` em FP32/MSL |
 | `SCAR_CAYLEY_UV_CLAMP_ABS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Clamp `1.0e8f` de geradores `U/V` de `Cayley–Woodbury` |
 | `SCAR_BLOCK_CAYLEY_DT_MIX` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Passo `0.20f` do mixer harmônico `BlockCayley` |
@@ -189,6 +191,7 @@
 | `scar_core_cayley_strang_use_palindrome` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Predicado `num_tiles > 1 && |dt| <= 0.50f` do palindrômico Strang `2K-1` |
 | `scar_core_cayley_strang_num_substeps` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Contagem única de subpassos `2K-1` (Strang) ou `K` (Lie–Trotter) em `Cayley–Woodbury` |
 | `scar_core_cayley_strang_substep` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Seletor único `(t_idx, dt_sub)` palindrômico Strang forward/reverse (`C99/Lean/CUDA/MSL`) |
+| `scar_core_tri_sym_idx` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Índice triangular inferior `hi*(hi+1)/2 + lo` para matrizes simétricas `s_vtv`/`s_utu` em `C99/CUDA/MSL` |
 | `scar_core_e8_ms_shell_mul_ex_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Lookup 0-ULP diádico de casca `E8-MultiShell` (`M_canon` vs `M_LM`) |
 | `scar_core_conway_sloane_encode_vec8_ex` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Codificador $\mathcal{O}(8)$ `Gosset E8` com modo `sym_h8` ($Z_2$-simétrico pulando código `241`) |
 | `scar_core_conway_sloane_encode_vec8_fast_f32_ex` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Codificador rápido FP32 $\mathcal{O}(8)$ `Gosset E8` com fallback exato FP64 e modo `sym_h8` |
@@ -239,7 +242,6 @@
 | `scar_lean_project_v1_nullspace_block64` | `native/src/c99/scar_lean_cpu.c` | `native/include/scar_operator_core.h` (se outro treinador C99 projetar gradientes no subespaço nulo `V1` Block-64) |
 | `scar_lean_update_c1_ternary_elem_i8` | `native/src/c99/scar_lean_cpu.c` | `native/include/scar_operator_core.h` (se outro treinador C99 atualizar cicatrizes ternárias $C^1$ com momento INT8) |
 | `scar_lean_quant_sym_i8_row` | `native/src/c99/scar_lean_cpu.c` | `native/include/scar_operator_core.h` (quantizador simétrico INT8 `[-127, +127]` de momento em `scar_lean_cpu.c`, `4×` local) |
-| `SCAR_CAYLEY_SCHUR_MAX_SCALE_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (limiar rigidez `1e2f` FP32; `1×` em `scar_infer_shaders.metal`) |
 | `scar_core_ternary_tail_mask` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` delegado por `scar_ternary_tail_mask`) |
 | `scar_core_ternary_byte_has_invalid_11` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` delegado por `scar_ternary_byte_has_invalid_11`) |
 | `SCAR_P3D_HALF_PI_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1.57079632679f`, `1×` em `Point3D`) |

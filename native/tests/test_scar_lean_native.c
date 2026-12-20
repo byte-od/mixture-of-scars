@@ -756,10 +756,13 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
         scar_lean_cpu_free(t0);        scar_lean_cpu_free(t1);
     }
 
-    /* 5h. BUG-14 + Wave 6A (V2.2): Direct 2-tile (r_tot=24 > 16) Palindromic Strang (dt=0.35) &
+    /* 5h. BUG-14 + Wave 6A/7A-2: Direct 2-tile (r_tot=SCAR_CAYLEY_R_TILE_MAX+8) Palindromic Strang (dt=0.35) &
      *     Lie-Trotter fallback (dt=0.75 > 0.50) central FD + exact -dt inverse */
     {
-        const int D_fd = 64, r_fd = 24;
+        const int D_fd = 64;
+        const int r_t0 = SCAR_CAYLEY_R_TILE_MAX;
+        const int r_t1 = 8;
+        const int r_fd = r_t0 + r_t1;
         float x0[64], c_w[64], y_f[64], x_rec[64];
         float* u_f = (float*)malloc((size_t)r_fd * D_fd * sizeof(float));
         float* v_f = (float*)malloc((size_t)r_fd * D_fd * sizeof(float));
@@ -780,7 +783,7 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
                 double df = (double)x_rec[d] - (double)x0[d];
                 inv_e2 += df * df;
             }
-            CHECK_TRUE(sqrt(inv_e2) < 1e-5, "BUG-14/6A-1 2-tile r_tot=24 exact -dt inverse failed");
+            CHECK_TRUE(sqrt(inv_e2) < 1e-5, "BUG-14/6A-1 2-tile r_tot=R_TILE_MAX+8 exact -dt inverse failed");
 
             float g_ana[64];
             memset(g_ana, 0, sizeof(g_ana));
@@ -788,11 +791,11 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
                 /* 3-substep Palindromic Strang: C0(dt/2) -> C1(dt) -> C0(dt/2); sum BOTH tile-0 midpoint contributions! */
                 float dt_h = 0.5f * dt_fd;
                 float x1[64], x2[64], gx2[64], gx1[64], gx0[64];
-                scar_cayley_woodbury_schur_strang_step_f32(x0,  u_f,             v_f,             D_fd, 16, +dt_h,  0, x1);
-                scar_cayley_woodbury_schur_strang_step_f32(x1,  u_f + 16 * D_fd, v_f + 16 * D_fd, D_fd, 8,  +dt_fd, 0, x2);
-                scar_cayley_woodbury_schur_strang_step_f32(c_w, u_f,             v_f,             D_fd, 16, -dt_h,  0, gx2);
-                scar_cayley_woodbury_schur_strang_step_f32(gx2, u_f + 16 * D_fd, v_f + 16 * D_fd, D_fd, 8,  -dt_fd, 0, gx1);
-                scar_cayley_woodbury_schur_strang_step_f32(gx1, u_f,             v_f,             D_fd, 16, -dt_h,  0, gx0);
+                scar_cayley_woodbury_schur_strang_step_f32(x0,  u_f,              v_f,              D_fd, r_t0, +dt_h,  0, x1);
+                scar_cayley_woodbury_schur_strang_step_f32(x1,  u_f + r_t0 * D_fd, v_f + r_t0 * D_fd, D_fd, r_t1, +dt_fd, 0, x2);
+                scar_cayley_woodbury_schur_strang_step_f32(c_w, u_f,              v_f,              D_fd, r_t0, -dt_h,  0, gx2);
+                scar_cayley_woodbury_schur_strang_step_f32(gx2, u_f + r_t0 * D_fd, v_f + r_t0 * D_fd, D_fd, r_t1, -dt_fd, 0, gx1);
+                scar_cayley_woodbury_schur_strang_step_f32(gx1, u_f,              v_f,              D_fd, r_t0, -dt_h,  0, gx0);
                 double pvA = 0.0, vmA = 0.0, pvB = 0.0, vmB = 0.0;
                 float mA[64], pA[64], mB[64], pB[64];
                 for (int d = 0; d < D_fd; ++d) {
@@ -808,9 +811,9 @@ static int test_gate5_high_rank_uscar_isometric_and_proper_time(void) {
             } else {
                 /* Lie-Trotter fallback (|dt| > 0.50): C0(dt) -> C1(dt) */
                 float x1[64], gx1[64], gx0[64];
-                scar_cayley_woodbury_schur_strang_step_f32(x0,  u_f,             v_f,             D_fd, 16, +dt_fd, 0, x1);
-                scar_cayley_woodbury_schur_strang_step_f32(c_w, u_f + 16 * D_fd, v_f + 16 * D_fd, D_fd, 8,  -dt_fd, 0, gx1);
-                scar_cayley_woodbury_schur_strang_step_f32(gx1, u_f,             v_f,             D_fd, 16, -dt_fd, 0, gx0);
+                scar_cayley_woodbury_schur_strang_step_f32(x0,  u_f,              v_f,              D_fd, r_t0, +dt_fd, 0, x1);
+                scar_cayley_woodbury_schur_strang_step_f32(c_w, u_f + r_t0 * D_fd, v_f + r_t0 * D_fd, D_fd, r_t1, -dt_fd, 0, gx1);
+                scar_cayley_woodbury_schur_strang_step_f32(gx1, u_f,              v_f,              D_fd, r_t0, -dt_fd, 0, gx0);
                 float m0[64], p0[64];
                 double pv = 0.0, vm = 0.0;
                 for (int d = 0; d < D_fd; ++d) {
@@ -1876,10 +1879,10 @@ static int test_gate7_m71_multicycle_and_goldenslice_adjoint(void) {
                 ScarEngineConfig c6a;
                 scar_lean_default_config(&c6a, 64u);
                 c6a.num_cycles = 1u;
-                c6a.base_rank = 12u;
+                c6a.base_rank = 20u;
                 c6a.num_mos_experts = 4u;
                 c6a.mos_top_k = 2u;
-                c6a.mos_rank = 6u; /* r_tot = 24 > 16 -> exercises 2K-1 Palindromic Strang adjoint! */
+                c6a.mos_rank = 6u; /* r_tot = 32 > SCAR_CAYLEY_R_TILE_MAX (24) -> exercises 2K-1 Palindromic Strang adjoint! */
                 c6a.enable_point_3d = 1u;
                 c6a.enable_mos_dual_cone = 1u;
                 const char* s6a = "Wave 6A Palindromic Strang + Dual-Cone MoS + Polar 4-Step PointScarFlow 3D!";

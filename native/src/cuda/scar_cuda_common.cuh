@@ -5134,7 +5134,10 @@ int cuda_mos_grouped_2bit_fwd(
     const float* d_mos_c1_b = nullptr,
     float c1_tau = SCAR_C1_TAU_MOS_SCAR,
     const uint32_t* d_N_active = nullptr,
-    int dual_cone = 0
+    int dual_cone = 0,
+    int uv_stride_ranks = 0,        /* 0 => contiguous K * r_m; >0 => strided [M_act, uv_stride_ranks, d_target] */
+    int uv_rank_off = 0,            /* rank offset within uv_stride_ranks (must be 0 when uv_stride_ranks == 0) */
+    int uv_skip_memset = 0          /* 1 => caller manages inactive slots via r_eff / d_N_active (Zero-Copy fast path) */
 );
 
 int cuda_mos_grouped_2bit_bwd_accum(
@@ -5171,7 +5174,9 @@ int cuda_mos_grouped_2bit_bwd_accum(
     int r_m,
     cudaStream_t stream = 0,
     int dual_cone = 0,
-    const uint32_t* d_N_active = nullptr
+    const uint32_t* d_N_active = nullptr,
+    int uv_stride_ranks = 0,        /* 0 => contiguous K * r_m; >0 => strided [M_act, uv_stride_ranks, d_target] */
+    int uv_rank_off = 0             /* rank offset within uv_stride_ranks (must be 0 when uv_stride_ranks == 0) */
 );
 
 int cuda_mos_grouped_2bit_bwd_commit(

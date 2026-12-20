@@ -32,6 +32,7 @@
 #include "scar_model_layout.h"
 #include "scar_scientific_codec.h"
 #include "scar_qw4_containers.h"
+#include "scar_qw4_test_fixture.h"
 
 #include <errno.h>
 #include <float.h>
@@ -620,9 +621,9 @@ static int test_gate4_harmonic_and_cayley_schur(void) {
         CHECK_TRUE(fabsf(sqrtf(n2) - 1.0f) < 1e-5f, "Overcomplete harmonic unit norm failed");
     }
 
-    /* 3. Unrestricted-rank Cayley-Woodbury (r = 4, 8, 16, 32, 64) norm preservation & exact -dt inverse */
+    /* 3. Unrestricted-rank Cayley-Woodbury (r = 4, 8, 16, 20, 24, 36, 64) norm preservation & exact -dt inverse */
     const int D = 128;
-    const int ranks[5] = {4, 8, 16, 32, 64};
+    const int ranks[7] = {4, 8, 16, 20, 24, 36, 64};
     float x0[128], y[128], x_rec[128];
     scar_build_harmonic_unit_frame_f32(x0, 1, D, 555ULL);
 
@@ -632,7 +633,7 @@ static int test_gate4_harmonic_and_cayley_schur(void) {
     scar_build_harmonic_unit_frame_f32(v_mat, 64, D, 777ULL);
 
     float worst_norm_err = 0.0f, worst_inv_err = 0.0f;
-    for (int k = 0; k < 5; ++k) {
+    for (int k = 0; k < 7; ++k) {
         int r = ranks[k];
         scar_cayley_woodbury_schur_strang_step_f32(x0, u_mat, v_mat, D, r, +0.45f, 0, y);
         scar_cayley_woodbury_schur_strang_step_f32(y,  u_mat, v_mat, D, r, -0.45f, 1, x_rec);
@@ -650,11 +651,14 @@ static int test_gate4_harmonic_and_cayley_schur(void) {
     }
     CHECK_TRUE(worst_norm_err < 1e-6f && worst_inv_err < 1e-6f, "Schur-Strang Cayley-Woodbury r=4..64 failed");
 
-    /* Pathological singular-A check: U == -V with dt = 2.0 (alpha = 1.0 -> A = I - I = 0, Omega = 0 => y == x0) */
-    float v_neg[4 * 128];
-    for (int i = 0; i < 4 * D; ++i) v_neg[i] = -u_mat[i];
+    /* Pathological singular-A check: U == -V with dt = 2.0 (alpha = 1.0 -> A = I - I = 0, Omega = 0 => y == x0)
+     * Tested at both r=4 and full tile boundary r=SCAR_CAYLEY_R_TILE_MAX (24 -> 48x48 fallback)! */
+    float v_neg[SCAR_CAYLEY_R_TILE_MAX * 128];
+    for (int i = 0; i < SCAR_CAYLEY_R_TILE_MAX * D; ++i) v_neg[i] = -u_mat[i];
     scar_cayley_woodbury_schur_strang_step_f32(x0, u_mat, v_neg, D, 4, 2.0f, 0, y);
-    CHECK_TRUE(scar_test_cos_f32(x0, y, D) > 0.999999f, "Adversarial singular-A Schur fallback failed");
+    CHECK_TRUE(scar_test_cos_f32(x0, y, D) > 0.999999f, "Adversarial singular-A Schur fallback (r=4) failed");
+    scar_cayley_woodbury_schur_strang_step_f32(x0, u_mat, v_neg, D, SCAR_CAYLEY_R_TILE_MAX, 2.0f, 0, y);
+    CHECK_TRUE(scar_test_cos_f32(x0, y, D) > 0.999999f, "Adversarial singular-A Schur fallback (r=24 -> 48x48) failed");
 
     free(u_mat);
     free(v_mat);
@@ -9632,11 +9636,13 @@ static int test_gate22_scientific_cli_bench_and_compress(void) {
 }
 
 static int test_gate23_wave6a_strang_symh8_polar3d_dualcone(void) {
-    /* 23a (6A-1 / V2.2): 2nd-Order Palindromic Strang (r_tot=24, 40) vs Lie-Trotter + exact -dt inverse */
+    /* 23a (6A-1 / 7A-2): Exact undivided Cayley (r_tot <= 24) & 2nd-Order Palindromic Strang (r_tot = 36, 56) vs Lie-Trotter */
     {
         const int D = 64;
-        const int ranks[2] = { 24, 40 };
-        for (int ri = 0; ri < 2; ++ri) {
+        const int r_tile = SCAR_CAYLEY_R_TILE_MAX;
+        const int r_2tile = r_tile + 12; /* 36 > 24 -> 2-tile Palindromic Strang */
+        const int ranks[4] = { 20, r_tile, r_2tile, 2 * r_tile + 8 };
+        for (int ri = 0; ri < 4; ++ri) {
             int r_tot = ranks[ri];
             float x0[64], y_f[64], x_rec[64];
             float* u = (float*)malloc((size_t)r_tot * (size_t)D * sizeof(float));
@@ -9660,18 +9666,47 @@ static int test_gate23_wave6a_strang_symh8_polar3d_dualcone(void) {
                 CHECK_TRUE(sqrt(err2) < 1e-5 && fabs(ny - nx) < 1e-5,
                            "Gate 23a: Palindromic Strang / Lie-Trotter reversibility or norm preservation failed");
             }
-            /* Verify Palindromic Strang has smaller splitting error than 1st-order Lie-Trotter on small dt=0.10 */
-            if (r_tot == 24) {
+            /* Wave 7A-2: Verify exact undivided Cayley residual ||(I + a*Omega)y - (I - a*Omega)x||_2 < 1e-5 at r_tot == R_TILE_MAX */
+            if (r_tot == r_tile) {
+                float dt_ex = 0.35f;
+                double a = 0.5 * (double)dt_ex;
+                scar_cayley_woodbury_schur_strang_step_f32(x0, u, v, D, r_tile, dt_ex, 0, y_f);
+                double res2 = 0.0;
+                double vy_plus_vx[SCAR_CAYLEY_R_TILE_MAX];
+                double uy_plus_ux[SCAR_CAYLEY_R_TILE_MAX];
+                for (int i = 0; i < r_tile; ++i) {
+                    double sv = 0.0, su = 0.0;
+                    for (int d = 0; d < D; ++d) {
+                        double sp = (double)y_f[d] + (double)x0[d];
+                        sv += (double)v[i * D + d] * sp;
+                        su += (double)u[i * D + d] * sp;
+                    }
+                    vy_plus_vx[i] = sv;
+                    uy_plus_ux[i] = su;
+                }
+                for (int d = 0; d < D; ++d) {
+                    double om_sp = 0.0;
+                    for (int i = 0; i < r_tile; ++i) {
+                        om_sp += (double)u[i * D + d] * vy_plus_vx[i] - (double)v[i * D + d] * uy_plus_ux[i];
+                    }
+                    double r_d = ((double)y_f[d] - (double)x0[d]) + a * om_sp;
+                    res2 += r_d * r_d;
+                }
+                CHECK_TRUE(sqrt(res2) < 1e-5,
+                           "Gate 23a: Exact undivided Cayley residual failed at r_tot == SCAR_CAYLEY_R_TILE_MAX");
+            }
+            /* Verify multi-tile Palindromic Strang beats 1st-order Lie-Trotter splitting error at r_tot = R_TILE_MAX + 12 */
+            if (r_tot == r_2tile) {
                 float dt_s = 0.10f;
                 float y_pal[64], y_lt1[64], y_lt[64], y_ref[64];
-                scar_cayley_woodbury_schur_strang_step_f32(x0, u, v, D, 24, dt_s, 0, y_pal);
-                scar_cayley_woodbury_schur_strang_step_f32(x0, u, v, D, 16, dt_s, 0, y_lt1);
-                scar_cayley_woodbury_schur_strang_step_f32(y_lt1, u + 16 * D, v + 16 * D, D, 8, dt_s, 0, y_lt);
+                scar_cayley_woodbury_schur_strang_step_f32(x0, u, v, D, r_2tile, dt_s, 0, y_pal);
+                scar_cayley_woodbury_schur_strang_step_f32(x0, u, v, D, r_tile, dt_s, 0, y_lt1);
+                scar_cayley_woodbury_schur_strang_step_f32(y_lt1, u + r_tile * D, v + r_tile * D, D, 12, dt_s, 0, y_lt);
                 /* 64-substep fine Strang reference approximates exp(dt * (Omega_0 + Omega_1)) to O((dt/64)^2) */
                 memcpy(y_ref, x0, sizeof(y_ref));
                 for (int s = 0; s < 64; ++s) {
                     float tmp[64];
-                    scar_cayley_woodbury_schur_strang_step_f32(y_ref, u, v, D, 24, dt_s / 64.0f, 0, tmp);
+                    scar_cayley_woodbury_schur_strang_step_f32(y_ref, u, v, D, r_2tile, dt_s / 64.0f, 0, tmp);
                     memcpy(y_ref, tmp, sizeof(y_ref));
                 }
                 double e_pal = 0.0, e_lt = 0.0;
@@ -11647,6 +11682,157 @@ static int test_gate28_marco2_qw4_streaming_and_cli(void) {
     return 0;
 }
 
+static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
+    /* 1. Exact Orthogonal-Adjoint Block-GEMV parity vs dense scar_v6_decode_f32_from_buf
+     *    across ALL 4 codecs (E8, E8-MS, D4, INT4-B64) x FWHT-64/512/1024 x FP16/FP32 scales
+     *    x 2-bit/INT4_SCAR x COL_SPIKE_FP16 x non-64-mult cols x extreme col_exp2 (-110 / +100). */
+    typedef struct {
+        uint32_t rows, cols, codec, scar_rank, col_spikes;
+        int      fp16_sc, e8_ms, int4_scar, fwht_w;
+        float    scale;
+    } GemvCase;
+    const GemvCase cases[8] = {
+        { 48u,  128u, SCAR_SCI2D_CODEC_GOSSET_E8,   0u, 0u, 1, 0, 0, 0, 0.4f },
+        { 48u,  192u, SCAR_SCI2D_CODEC_GOSSET_E8,   4u, 3u, 1, 1, 0, 0, 0.4f },
+        { 36u,  128u, SCAR_SCI2D_CODEC_D4_VQ4,      4u, 2u, 0, 0, 0, 0, 0.5f },
+        { 40u,  128u, SCAR_SCI2D_CODEC_INT4_BLK64,  6u, 3u, 1, 0, 1, 0, 0.3f },
+        { 32u,  512u, SCAR_SCI2D_CODEC_GOSSET_E8,   4u, 2u, 1, 1, 1, 1, 0.3f },
+        { 24u, 1024u, SCAR_SCI2D_CODEC_INT4_BLK64,  4u, 4u, 1, 0, 1, 1, 0.3f },
+        { 29u,   77u, SCAR_SCI2D_CODEC_GOSSET_E8,   2u, 2u, 1, 1, 0, 0, 0.5f }, /* non-64-mult */
+        { 32u,  128u, SCAR_SCI2D_CODEC_GOSSET_E8,   2u, 2u, 1, 1, 1, 0, 1.0e-32f } /* extreme tiny scale */
+    };
+    for (size_t ci = 0u; ci < 8u; ++ci) {
+        const GemvCase* tc = &cases[ci];
+        size_t blen = 0u;
+        uint8_t* blob = scar_test_qw4_encode_mat(
+            tc->rows, tc->cols, tc->codec, tc->fp16_sc, tc->e8_ms, tc->scar_rank,
+            tc->int4_scar, tc->fwht_w, tc->col_spikes, (uint32_t)(1000u + ci), tc->scale, &blen);
+        CHECK_TRUE(blob != NULL && blen >= 128u, "Gate 29: encode Block-GEMV case failed");
+        ScarBlockViewV6 bv;
+        CHECK_TRUE(scar_block_view_v6_bind(blob, blen, 1, &bv) == 0, "Gate 29: bind Block-GEMV case failed");
+        size_t numel = (size_t)tc->rows * (size_t)tc->cols;
+        float* w_dec = (float*)malloc(numel * sizeof(float));
+        float* x_in  = (float*)malloc((size_t)tc->cols * sizeof(float));
+        float* y_gemv = (float*)malloc((size_t)tc->rows * sizeof(float));
+        float* y_ref  = (float*)malloc((size_t)tc->rows * sizeof(float));
+        CHECK_TRUE(w_dec && x_in && y_gemv && y_ref, "Gate 29: OOM");
+        CHECK_TRUE(scar_v6_decode_f32_from_buf(blob, blen, w_dec, numel) == numel, "Gate 29: dense decode failed");
+        scar_test_qw4_fill_harmonic(x_in, 1u, tc->cols, (uint32_t)(2000u + ci), (ci == 7u) ? 1.0e28f : 1.5f);
+
+        CHECK_TRUE(scar_qw4_cpu_block_gemv_f32(&bv, x_in, y_gemv) == 0, "Gate 29: cpu block_gemv failed");
+        double err2 = 0.0, ref2 = 0.0;
+        for (uint32_t r = 0u; r < tc->rows; ++r) {
+            double acc = 0.0;
+            for (uint32_t c = 0u; c < tc->cols; ++c) {
+                acc += (double)w_dec[(size_t)r * (size_t)tc->cols + c] * (double)x_in[c];
+            }
+            y_ref[r] = (float)acc;
+            CHECK_TRUE(scar_isfinite_f32(y_gemv[r]), "Gate 29: non-finite Block-GEMV output");
+            double d = (double)y_gemv[r] - acc;
+            err2 += d * d;
+            ref2 += acc * acc;
+        }
+        double rel = (ref2 > 0.0) ? sqrt(err2 / ref2) : sqrt(err2);
+        CHECK_TRUE(rel < 1.0e-5, "Gate 29: Block-GEMV vs dense decode rel_err >= 1e-5");
+        free(y_ref); free(y_gemv); free(x_in); free(w_dec); free(blob);
+    }
+
+    /* 2. Full Multi-Layer Qwen4-SCache C99 Engine:
+     *    DeltaNet + Transplanted SCache MH O(1) + MoE + Shared + HC=4 + PLE/Engram + BPE + .uscar v2 */
+    const int pid = (int)getpid();
+    char p_model[512], p_eng[512], p_bpe[512], p_uscar[512];
+    CHECK_TRUE(scar_fmt_tmp_path(p_model, sizeof(p_model), "scar_g29_%d.qw4.scar", pid) == 0 &&
+               scar_fmt_tmp_path(p_eng,   sizeof(p_eng),   "scar_g29_%d.scareng",  pid) == 0 &&
+               scar_fmt_tmp_path(p_bpe,   sizeof(p_bpe),   "scar_g29_%d.scarbpe",  pid) == 0 &&
+               scar_fmt_tmp_path(p_uscar, sizeof(p_uscar), "scar_g29_%d.uscar",    pid) == 0,
+               "Gate 29: tmp path fmt");
+    unlink(p_model); unlink(p_eng); unlink(p_bpe); unlink(p_uscar);
+
+    uint64_t chash = 0ULL;
+    CHECK_TRUE(scar_test_qw4_build_full_fixture(p_model, p_eng, p_bpe, p_uscar, &chash) == 0,
+               "Gate 29: build full fixture failed");
+
+    ScarQw4EngineConfig cfg;
+    scar_qw4_default_engine_config(&cfg);
+    ScarQw4CpuEngine* eng = NULL;
+    CHECK_TRUE(scar_qw4_cpu_open(p_model, p_eng, p_bpe, p_uscar, &cfg, &eng) == 0 && eng != NULL,
+               "Gate 29: scar_qw4_cpu_open failed");
+    ScarQw4ModelInfo info;
+    CHECK_TRUE(scar_qw4_cpu_get_info(eng, &info) == 0 &&
+               info.d_model == 64u && info.num_layers == 2u && info.vocab_size == 128u &&
+               info.hc_count == 4u && info.deltanet_layers == 1u && info.scache_layers == 1u &&
+               info.moe_layers == 2u && info.has_engram == 1u && info.has_uscar == 1u &&
+               scar_qw4_cpu_get_bpe(eng) != NULL && scar_qw4_cpu_state_bytes(eng) > 0ULL,
+               "Gate 29: model info mismatch");
+
+    /* Continuous T=1..128 streaming: delta_bytes == 0, finite logits, active .uscar v2 hits */
+    float logits_a[128], logits_b[128];
+    uint32_t tok = 10u;
+    uint32_t pre_wipe_hits = 0u;
+    uint8_t gen_seq[64];
+    for (uint32_t t = 0u; t < 128u; ++t) {
+        ScarQw4StepMetrics m;
+        CHECK_TRUE(scar_qw4_cpu_step_token(eng, tok, (t == 0u) ? logits_a : NULL, &m) == 0,
+                   "Gate 29: cpu step_token failed");
+        CHECK_TRUE(m.delta_bytes == 0 && m.state_bytes == scar_qw4_cpu_state_bytes(eng) &&
+                   m.is_vacuum == 0u && m.chosen_token < 128u && m.support_size >= 1u &&
+                   scar_isfinite_f32(m.max_prob) && scar_isfinite_f32(m.scache_innovation),
+                   "Gate 29: O(1) delta_bytes or step metrics violated");
+        pre_wipe_hits += m.uscar_hits;
+        if (t < 64u) gen_seq[t] = (uint8_t)m.chosen_token;
+        tok = m.chosen_token;
+    }
+    CHECK_TRUE(pre_wipe_hits >= 64u, "Gate 29: expected active .uscar v2 recall hits before GDPR wipe");
+    CHECK_TRUE(scar_forensic_longest_common_substring_c99(gen_seq, 64u, gen_seq, 64u) == 64u,
+               "Gate 29: Suffix Automaton LCS audit failed");
+
+    /* Noble-8 QMC determinism across reset_state */
+    CHECK_TRUE(scar_qw4_cpu_reset_state(eng) == 0, "Gate 29: reset_state failed");
+    ScarQw4StepMetrics m_det;
+    CHECK_TRUE(scar_qw4_cpu_step_token(eng, 10u, logits_b, &m_det) == 0 &&
+               memcmp(logits_a, logits_b, sizeof(logits_a)) == 0,
+               "Gate 29: Noble-8 QMC / reset_state determinism failed");
+
+    /* Live < 1 ms GDPR 0x00 surgical wipe -> post-wipe uscar_hits == 0! */
+    CHECK_TRUE(scar_qw4_cpu_gdpr_wipe_0x00(eng, chash) == 0, "Gate 29: GDPR 0x00 wipe failed");
+    ScarQw4StepMetrics m_post;
+    CHECK_TRUE(scar_qw4_cpu_step_token(eng, 10u, NULL, &m_post) == 0 && m_post.uscar_hits == 0u,
+               "Gate 29: post-GDPR-wipe .uscar v2 leak detected (uscar_hits != 0)");
+    scar_qw4_cpu_close(eng);
+
+    /* Epistemic vacuum abstention 0xFFFFFFFFu */
+    ScarQw4EngineConfig vcfg = cfg;
+    vcfg.vacuum_kappa = 0.99999f;
+    ScarQw4CpuEngine* vac_eng = NULL;
+    CHECK_TRUE(scar_qw4_cpu_open(p_model, p_eng, p_bpe, NULL, &vcfg, &vac_eng) == 0 && vac_eng != NULL,
+               "Gate 29: open vacuum engine failed");
+    ScarQw4StepMetrics vm;
+    CHECK_TRUE(scar_qw4_cpu_step_token(vac_eng, 10u, NULL, &vm) == 0 &&
+               vm.is_vacuum == 1u && vm.chosen_token == SCAR_QW4_VACUUM_TOKEN_SENTINEL,
+               "Gate 29: epistemic vacuum abstention 0xFFFFFFFFu failed");
+    scar_qw4_cpu_close(vac_eng);
+
+    unlink(p_model); unlink(p_eng); unlink(p_bpe); unlink(p_uscar);
+
+    /* 3. scar-qw4-infer CLI --self-test & adversarial rejections */
+    {
+        const char* cli_cands[4] = { "build_san/scar-qw4-infer", "./scar-qw4-infer",
+                                     "build/scar-qw4-infer", "native/build/scar-qw4-infer" };
+        const char* cli_bin = scar_test_find_cli_bin(cli_cands, 4u);
+        CHECK_TRUE(cli_bin != NULL, "Gate 29: scar-qw4-infer binary not found");
+        char cmd[2048];
+        snprintf(cmd, sizeof(cmd), "%s --self-test >/dev/null 2>&1", cli_bin);
+        CHECK_TRUE(system(cmd) == 0, "Gate 29: scar-qw4-infer --self-test failed");
+        snprintf(cmd, sizeof(cmd), "%s --unknown-flag >/dev/null 2>&1", cli_bin);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 29: unknown flag not rejected");
+        snprintf(cmd, sizeof(cmd), "%s --model /nonexistent_qw4_999.scar >/dev/null 2>&1", cli_bin);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 29: missing model not rejected");
+    }
+
+    printf("[PASS] Gate 29: Marco 3 Qwen4-SCache Block-GEMV (4 Codecs/FWHT-1024/INT4_SCAR/ColSpike) + C99 O(1) Engine + GDPR Wipe + CLI\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -11677,6 +11863,7 @@ int main(void) {
     if (test_gate26_scarfd10_multishell_c99() != 0) return 1;
     if (test_gate27_qw4_containers_and_safetensors() != 0) return 1;
     if (test_gate28_marco2_qw4_streaming_and_cli() != 0) return 1;
-    printf("=== ALL 28 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate29_marco3_qw4_c99_engine_and_cli() != 0) return 1;
+    printf("=== ALL 29 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

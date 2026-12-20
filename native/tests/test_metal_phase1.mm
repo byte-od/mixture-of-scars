@@ -26,6 +26,7 @@
 #include "scar_test_common.h"
 #include "scar_model_layout.h"
 #include "scar_scientific_codec.h"
+#include "scar_qw4_test_fixture.h"
 #include "../src/metal/scar_metal_loader.h"
 
 static void make_unique_tmp_path(char* buf, size_t cap, const char* tag, const char* ext) {
@@ -1384,7 +1385,7 @@ int main(void) {
             cfg14.scar_rank       = 8u;
             cfg14.num_mos_experts = 8u;
             cfg14.mos_top_k       = 2u;
-            cfg14.mos_rank        = 4u; /* r_tot = 16 + 2 * 4 = 24 > 16 */
+            cfg14.mos_rank        = 4u; /* r_tot = 16 + 2 * 4 = 24 == SCAR_CAYLEY_R_TILE_MAX (exact undivided Cayley!) */
 
             if (scar_build_crystal_model_v9(g8_f.path, &cfg14,
                                             reinterpret_cast<const uint8_t*>(seed_corpus), strlen(seed_corpus)) != 0) {
@@ -4193,11 +4194,11 @@ int main(void) {
             ScarEngineConfig c6a;
             scar_default_config(&c6a, 128u);
             c6a.num_cycles = 2u;
-            c6a.base_rank = 12u;
+            c6a.base_rank = 24u;
             c6a.scar_rank = 4u;
             c6a.num_mos_experts = 8u;
             c6a.mos_top_k = 2u;
-            c6a.mos_rank = 6u; /* r_tot = 24 > 16 -> 2K-1 Palindromic Strang on Metal! */
+            c6a.mos_rank = 6u; /* r_tot = 24 + 2*6 = 36 > SCAR_CAYLEY_R_TILE_MAX (24) -> 2K-1 Palindromic Strang on Metal! */
             c6a.enable_mos_dual_cone = 1u;
             c6a.enable_point_3d = 1u;
             const char* s6a = "Wave 6A Metal Zero-Copy Dual-Cone R_mix + Palindromic Strang + Polar PointScarFlow 3D!";
@@ -4246,7 +4247,7 @@ int main(void) {
             scar_metal_bus_state_free(&bs_m6);
             scar_cpu_engine_free(c6);
             scar_metal_engine_free(m6);
-            printf("[Gate 22] Wave 6A Metal (Dual-Cone MoS + Palindromic Strang r_tot=24 + Polar 3D): dc_cfg=%d | cos_logits=%.7f | cos_3d=%.7f\n",
+            printf("[Gate 22] Wave 6A/7A-2 Metal (Dual-Cone MoS + Palindromic Strang r_tot=36 + Polar 3D): dc_cfg=%d | cos_logits=%.7f | cos_3d=%.7f\n",
                    dc_cfg_ok, cos_6a_log, cos_6a_3d);
             if (!g22_ok) {
                 fprintf(stderr, "FAIL: Gate 22 Wave 6A Metal parity failed!\n");
@@ -5322,6 +5323,146 @@ int main(void) {
                 scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
                 unlink(sfield_path); unlink(uscar_path);
                 return 65;
+            }
+        }
+
+        /* =====================================================================
+         * Gate 27: Marco 3 Route 1 Qwen4-35B-SCache Apple Metal Zero-Copy Parity:
+         *   (27a) Standalone Block-GEMV Metal vs C99 across ALL 4 codecs x FWHT-64/512/1024
+         *         x FP16/FP32 x 2-bit/INT4_SCAR x COL_SPIKE_FP16 x non-64-mult x extreme 1e-32
+         *   (27b) Full multi-layer DeltaNet + Transplanted SCache MH + GPU-only MoE Top-K
+         *         + Shared + HC=4 + PLE/Engram + BPE + .uscar v2: CPU == Metal (cos > 0.9999,
+         *         exact token match, delta_bytes == 0) + Multi-Window ZC (>= 2 windows)
+         *   (27c) Coherent < 1 ms GDPR 0x00 wipe on Metal (prefer_shared_map = true) +
+         *         0xFFFFFFFFu epistemic vacuum abstention parity.
+         * ===================================================================== */
+        {
+            bool ok_27a = true, ok_27b = false, ok_27c = false;
+            double max_rel_27a = 0.0;
+            double min_cos_27b = 1.0;
+            size_t win_cnt_27b = 0u;
+
+            /* 27a: Standalone Block-GEMV Metal vs C99 */
+            struct G27GemvCase {
+                uint32_t rows, cols, codec, scar_rank, col_spikes;
+                int fp16_sc, e8_ms, int4_scar, fwht_w;
+                float scale;
+            };
+            const G27GemvCase g27_cases[7] = {
+                { 48u,  128u, SCAR_SCI2D_CODEC_GOSSET_E8,  0u, 0u, 1, 0, 0, 0, 0.4f },
+                { 48u,  192u, SCAR_SCI2D_CODEC_GOSSET_E8,  4u, 3u, 1, 1, 0, 0, 0.4f },
+                { 36u,  128u, SCAR_SCI2D_CODEC_D4_VQ4,     4u, 2u, 0, 0, 0, 0, 0.5f },
+                { 40u,  128u, SCAR_SCI2D_CODEC_INT4_BLK64, 6u, 3u, 1, 0, 1, 0, 0.3f },
+                { 32u,  512u, SCAR_SCI2D_CODEC_GOSSET_E8,  4u, 2u, 1, 1, 1, 1, 0.3f },
+                { 24u, 1024u, SCAR_SCI2D_CODEC_INT4_BLK64, 4u, 4u, 1, 0, 1, 1, 0.3f },
+                { 29u,   77u, SCAR_SCI2D_CODEC_GOSSET_E8,  2u, 2u, 1, 1, 1, 0, 1.0e-32f }
+            };
+            for (size_t ci = 0u; ci < 7u; ++ci) {
+                const G27GemvCase& tc = g27_cases[ci];
+                size_t blen = 0u;
+                uint8_t* blob = scar_test_qw4_encode_mat(
+                    tc.rows, tc.cols, tc.codec, tc.fp16_sc, tc.e8_ms, tc.scar_rank,
+                    tc.int4_scar, tc.fwht_w, tc.col_spikes, (uint32_t)(3000u + ci), tc.scale, &blen);
+                ScarBlockViewV6 bv;
+                if (!blob || scar_block_view_v6_bind(blob, blen, 1, &bv) != 0) {
+                    free(blob); ok_27a = false; break;
+                }
+                std::vector<float> xin(tc.cols), yc(tc.rows), ym(tc.rows);
+                scar_test_qw4_fill_harmonic(xin.data(), 1u, tc.cols, (uint32_t)(4000u + ci), (ci == 6u) ? 1.0e28f : 1.5f);
+                if (scar_qw4_cpu_block_gemv_f32(&bv, xin.data(), yc.data()) != 0 ||
+                    scar_qw4_metal_block_gemv_f32(&bv, xin.data(), ym.data()) != 0) {
+                    free(blob); ok_27a = false; break;
+                }
+                double e2 = 0.0, r2 = 0.0;
+                for (uint32_t r = 0u; r < tc.rows; ++r) {
+                    if (!scar_isfinite_f32(ym[r])) { ok_27a = false; break; }
+                    double d = (double)ym[r] - (double)yc[r];
+                    e2 += d * d; r2 += (double)yc[r] * (double)yc[r];
+                }
+                double rel = (r2 > 0.0) ? sqrt(e2 / r2) : sqrt(e2);
+                if (rel > max_rel_27a) max_rel_27a = rel;
+                if (!(rel < 1.0e-4)) ok_27a = false;
+                free(blob);
+            }
+
+            /* 27b & 27c: Full Multi-Layer Fixture + Multi-Window ZC + GDPR Wipe + Vacuum */
+            {
+                ScopedTempFile f_mod("g27_qw4", ".scar");
+                ScopedTempFile f_eng("g27_qw4", ".scareng");
+                ScopedTempFile f_bpe("g27_qw4", ".scarbpe");
+                ScopedTempFile f_usc("g27_qw4", ".uscar");
+                uint64_t chash27 = 0ULL;
+                if (scar_test_qw4_build_full_fixture(f_mod.path, f_eng.path, f_bpe.path, f_usc.path, &chash27) == 0) {
+                    ScarQw4EngineConfig cfg27;
+                    scar_qw4_default_engine_config(&cfg27);
+                    /* Force multi-window ScarMetalZeroCopyFile split (32 KiB windows) */
+                    setenv("SCAR_METAL_ZC_WINDOW_BYTES", "32768", 1);
+                    ScarQw4CpuEngine*   c27 = nullptr;
+                    ScarQw4MetalEngine* m27 = nullptr;
+                    int oc = scar_qw4_cpu_open(f_mod.path, f_eng.path, f_bpe.path, f_usc.path, &cfg27, &c27);
+                    int om = scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, f_usc.path, &cfg27, &m27);
+                    unsetenv("SCAR_METAL_ZC_WINDOW_BYTES");
+
+                    if (oc == 0 && om == 0 && c27 != nullptr && m27 != nullptr) {
+                        win_cnt_27b = scar_qw4_metal_window_count(m27);
+                        bool step_ok = (scar_qw4_metal_is_zero_copy(m27) == 1 && win_cnt_27b >= 2u);
+                        uint32_t tok = 12u;
+                        uint32_t m_hits_pre = 0u, c_hits_pre = 0u;
+                        std::vector<float> lc(128u), lm(128u);
+                        for (uint32_t t = 0u; t < 16u; ++t) {
+                            ScarQw4StepMetrics mc = {}, mm = {};
+                            if (scar_qw4_cpu_step_token(c27, tok, lc.data(), &mc) != 0 ||
+                                scar_qw4_metal_step_token(m27, tok, lm.data(), &mm) != 0) {
+                                step_ok = false; break;
+                            }
+                            double cs = scar_test_cos_strict_f64(lc.data(), lm.data(), 128u);
+                            if (cs < min_cos_27b) min_cos_27b = cs;
+                            if (!(cs > 0.9999) || mc.chosen_token != mm.chosen_token ||
+                                mm.delta_bytes != 0 || mc.delta_bytes != 0) {
+                                step_ok = false; break;
+                            }
+                            c_hits_pre += mc.uscar_hits;
+                            m_hits_pre += mm.uscar_hits;
+                            tok = mc.chosen_token;
+                        }
+                        ok_27b = (step_ok && c_hits_pre >= 8u && m_hits_pre >= 8u);
+
+                        /* 27c: Coherent < 1 ms GDPR 0x00 wipe on Metal (prefer_shared_map = true) + Vacuum parity */
+                        bool wipe_ok = false, vac_ok = false;
+                        if (scar_qw4_metal_gdpr_wipe_0x00(m27, chash27) == 0) {
+                            ScarQw4StepMetrics mc2 = {}, mm2 = {};
+                            if (scar_qw4_cpu_step_token(c27, 15u, lc.data(), &mc2) == 0 &&
+                                scar_qw4_metal_step_token(m27, 15u, lm.data(), &mm2) == 0 &&
+                                mc2.uscar_hits == 0u && mm2.uscar_hits == 0u &&
+                                scar_test_cos_strict_f64(lc.data(), lm.data(), 128u) > 0.9999) {
+                                wipe_ok = true;
+                            }
+                        }
+                        ScarQw4EngineConfig vcfg27 = cfg27;
+                        vcfg27.vacuum_kappa = 0.99999f;
+                        ScarQw4MetalEngine* mvac = nullptr;
+                        if (scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, nullptr, &vcfg27, &mvac) == 0 && mvac != nullptr) {
+                            ScarQw4StepMetrics vm = {};
+                            if (scar_qw4_metal_step_token(mvac, 10u, nullptr, &vm) == 0 &&
+                                vm.is_vacuum == 1u && vm.chosen_token == SCAR_QW4_VACUUM_TOKEN_SENTINEL) {
+                                vac_ok = true;
+                            }
+                            scar_qw4_metal_close(mvac);
+                        }
+                        ok_27c = (wipe_ok && vac_ok);
+                    }
+                    if (m27) scar_qw4_metal_close(m27);
+                    if (c27) scar_qw4_cpu_close(c27);
+                }
+            }
+
+            printf("[Gate 27] Marco 3 Qwen4-SCache Metal Zero-Copy (GEMV max_rel=%.2e | E2E min_cos=%.6f wins=%zu | GDPR+Vac): ok=(%d,%d,%d)\n",
+                   max_rel_27a, min_cos_27b, win_cnt_27b, ok_27a ? 1 : 0, ok_27b ? 1 : 0, ok_27c ? 1 : 0);
+            if (!(ok_27a && ok_27b && ok_27c)) {
+                fprintf(stderr, "FAIL: Gate 27 Marco 3 Qwen4-SCache Metal Zero-Copy verification failed!\n");
+                scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
+                unlink(sfield_path); unlink(uscar_path);
+                return 66;
             }
         }
 

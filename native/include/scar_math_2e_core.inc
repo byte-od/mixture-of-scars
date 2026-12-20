@@ -64,6 +64,7 @@
 #define SCAR_SCI2D_SUBFLAG_COL_SPIKE_FP16     0x4000u /* Exact sparse FP16 columns (mutually exclusive with ROW_SPIKE_CSR) */
 #define SCAR_SCI2D_SUBFLAG_LEGACY_MASK        0x03FFu /* Subflags supported by legacy scientific GPU decode/gather */
 #define SCAR_SCI2D_SUBFLAG_KNOWN_MASK         0x7FFFu
+#define SCAR_SCI2D_SUBFLAG_GEMV_SUPPORTED_MASK 0x7C86u /* BILATERAL_DEQ|PER_RANK_GAMMA|BIORTH_DUAL|FP16_SCALES|E8_MULTISHELL|INT4_SCAR|FWHT_WIDE|COL_SPIKE_FP16 */
 /* Single-source Q8 scale-invariant auto-gate for BLOCK_MEAN_F16 (15% avg per-block DC energy:
  * dc_sum_q8 * 100ULL > active_cnt * 3840ULL; zero uint32 overflow up to 16.7M blocks). */
 #define SCAR_SCI2D_BLKMEAN_Q8_SCALE           256u
@@ -312,7 +313,8 @@
 #define SCAR_FWHT64_PRESCALE_UP               8.0f
 #define SCAR_FWHT64_PRESCALE_THRESH_F32       5.31691198e36f
 #define SCAR_FWHT64_CLAMP_PRE8_F32            4.25352958651173079329e37f
-#define SCAR_CAYLEY_R_TILE_MAX                16
+#define SCAR_CAYLEY_R_TILE_MAX                24
+#define SCAR_CAYLEY_R_TILE_TRI                ((SCAR_CAYLEY_R_TILE_MAX * (SCAR_CAYLEY_R_TILE_MAX + 1)) / 2)
 #define SCAR_CAYLEY_FLOW_DT                   0.35f
 #define SCAR_CAYLEY_STRANG_MAX_DT_F32         0.50f
 #define SCAR_CAYLEY_CYCLE_TAU_STRIDE          0.25f
@@ -1112,6 +1114,14 @@ SCAR_M2E_FN void scar_core_cayley_strang_substep(
     if (t_idx >= num_tiles) t_idx = num_tiles - 1;
     *out_tile_idx = t_idx;
     *out_dt_sub   = dt_full;
+}
+
+/* Wave 7A-2: Single-source lower-triangular symmetric index for packed Cayley Gram blocks
+ * (shared across C11, C++20, CUDA & Apple Metal MSL; shrinks s_vtv/s_utu from R^2 -> R*(R+1)/2). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_tri_sym_idx(SCAR_M2E_U32 i, SCAR_M2E_U32 j) {
+    SCAR_M2E_U32 hi = (i >= j) ? i : j;
+    SCAR_M2E_U32 lo = (i >= j) ? j : i;
+    return ((hi * (hi + (SCAR_M2E_U32)1u)) >> 1) + lo;
 }
 
 /* Wave 6A (V2.4): Single-source strictly Block-64-local skew-orthogonal mixing operator
@@ -2509,4 +2519,70 @@ SCAR_M2E_FN SCAR_M2E_U64 scar_core_engram_ngram_hash_u64(
     if (ngram_n >= (SCAR_M2E_U32)3u) h ^= (SCAR_M2E_U64)t2 * m2;
     h ^= head_seed;
     return h % mod_v;
+}
+
+/* ============================================================================
+ * 12. Sovereign C^1 Algebraic Gates, 2^E Positive Rates & Route-1 Qw4 Helpers
+ *     (100% Zero-Transcendental / Zero-SiLU / Overflow-Immune)
+ * ============================================================================ */
+
+/* Smooth C^1 algebraic logistic in [0, 1] with exact f(0)=0.5, f'(0)=0.25 (delegates to scar_core_algebraic_sigmoid_f32). */
+SCAR_M2E_FN float scar_core_c1_logistic_f32(float x) {
+    return scar_core_algebraic_sigmoid_f32(0.5f * scar_core_sanitize_f32(x));
+}
+
+/* Cancellation-free & overflow-immune C^1 algebraic softpos >= 0 with f(0)=ln(2), f'(0)=0.5. */
+SCAR_M2E_FN float scar_core_c1_softpos_f32(float x) {
+    float sx = scar_core_sanitize_f32(x);
+    if (sx > 1.0e18f) return sx;
+    if (sx < -1.0e18f) return 0.0f;
+    const float c2 = 1.921812055f; /* (2 * ln(2))^2 */
+    float hyp = SCAR_M2E_SQRTF(sx * sx + c2);
+    if (sx >= 0.0f) {
+        return 0.5f * (sx + hyp);
+    }
+    float den = hyp - sx;
+    return (den > 0.0f) ? ((0.5f * c2) / den) : 0.0f;
+}
+
+/* Smooth C^1 rational decay 1 / (1 + r + 0.5*r^2) in (0, 1] for r >= 0 (f(0)=1, f'(0)=-1, f''(0)=+1). */
+SCAR_M2E_FN float scar_core_c1_decay_f32(float rate) {
+    float r = scar_core_sanitize_f32(rate);
+    if (!(r > 0.0f)) return 1.0f;
+    if (r >= 1.0e18f) return 0.0f;
+    float d = 1.0f + r + 0.5f * r * r;
+    return (scar_core_isfinite_f32(d) && d > 0.0f) ? (1.0f / d) : 0.0f;
+}
+
+/* Pure 2^E + degree-4 polynomial positive rate mapping for DeltaNet A_log in [-20, 20] (zero libm transcendental). */
+SCAR_M2E_FN float scar_core_c1_exp_rate_f32(float a_log) {
+    float a = scar_core_sanitize_f32(a_log);
+    if (a < -20.0f) a = -20.0f;
+    if (a >  20.0f) a =  20.0f;
+    float t = a * 1.4426950408889634f; /* a * log2(e) */
+    int ei = (int)t;
+    if ((float)ei > t) --ei;
+    float f = t - (float)ei;
+    if (f < 0.0f) f = 0.0f;
+    if (f > 1.0f) f = 1.0f;
+    float p = 1.0f + f * (0.69314718f + f * (0.24022651f + f * (0.05550411f + f * 0.01112220f)));
+    return scar_core_pow2_exact_f32(ei) * p;
+}
+
+/* Canonical Qw4 SlidingRing/Biorth salience decay clamp in [0.9f, 0.99999f] (prevents FP32 freeze & preserves 128k). */
+SCAR_M2E_FN float scar_core_qw4_clamp_sal_decay_f32(float d) {
+    if (!scar_core_isfinite_f32(d)) return 0.9995f;
+    if (d < 0.9f) return 0.9f;
+    if (d > 0.99999f) return 0.99999f;
+    return d;
+}
+
+/* Multi-timescale algebraic SCache head decay alpha_h in (0, 1] for head h in [0..H-1] (zero libm exp). */
+SCAR_M2E_FN float scar_core_qw4_scache_alpha_f32(SCAR_M2E_U32 h, SCAR_M2E_U32 H) {
+    float frac = (H > 1u) ? ((float)h / (float)(H - 1u)) : 0.0f;
+    int e_shift = (int)(frac * 10.0f);
+    if (e_shift < 0) e_shift = 0;
+    if (e_shift > 10) e_shift = 10;
+    float tau_h = 4.0f * scar_core_pow2_exact_f32(e_shift);
+    return scar_core_c1_decay_f32(1.0f / tau_h);
 }

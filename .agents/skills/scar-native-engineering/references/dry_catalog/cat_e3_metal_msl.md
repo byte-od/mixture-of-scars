@@ -1,6 +1,6 @@
 # Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`80` Estado 1 + `33` Estado 2 = `113` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`80` Estado 1 + `47` Estado 2 = `127` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
@@ -15,7 +15,7 @@
 | `msl_num_simdgroups` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Contador único `max(tg_size >> 5u, 1u)` de SIMD groups ativos por threadgroup (`6×` em MSL) |
 | `SCAR_MSL_E8_LUT_H4_STRIDE` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Stride coprimo `3u` de `s_lut_h4[256*3]` 0-ULP `half4` em `k_e8_fwht64_ternary_gemm` (`7×` em MSL) |
 | `SCAR_MSL_MOS_CHUNK_SIMDS` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Largura `8u` (`SCAR_GPU_1D_BLOCK_256 >> 5u`) do buffer `s_mos_chunk_g` de roteamento paralelo `MoS` (`2×` em MSL) |
-| `SCAR_MSL_CAYLEY_UV_TILE_C` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Largura `128u` do tile SRAM `U/V` em `s_cond_ab[4096]` no `k_cayley_mos_schur_strang_indirect` (`11×` em MSL) |
+| `SCAR_MSL_CAYLEY_UV_TILE_C` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Largura `64u` do tile SRAM `U/V` (`2*24*64=3072 <= 4096`) em `s_cond_ab[4096]` no `k_cayley_mos_schur_strang_indirect` |
 | `msl_tg_reduce_max` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Redução threadgroup máximo FP32 (`24×`) |
 | `msl_tg_reduce_min_uint` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Redução threadgroup mínimo `uint` para desempate/limites determinísticos (`6×`) |
 | `msl_tg_reduce_max_uint` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Redução threadgroup máximo `uint` 100% FTZ-imune para bit-max IEEE-754 (`6×`) |
@@ -39,7 +39,7 @@
 | `msl_biorth_chol_trsm_generic` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template único TRSM Cholesky biortogonal (`_tg` e `_dev`, `2×`) |
 | `msl_uscar_v2_query_row_o1` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template único de consulta `.uscar v2` (`SCache` e `Ghost-Jump`, `2×`) |
 | `msl_scache_ring_biorth_readout_generic` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template único de leitura `SlidingRing + BiorthogonalDualWheel` (`SCache` e `Ghost-Jump`, `2×`) |
-| `msl_schur_solve_tile16` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Solver Schur `2x2` + fallback `2r x 2r` para `Cayley–Woodbury` (`2×`) |
+| `msl_schur_solve_tile` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template `<KTile>` solver Schur `2x2` simétrico compactado + fallback `2r x 2r` para `Cayley–Woodbury` (`2×`: `KTile=24` & `KTile=8`) |
 | `msl_eval_uv_factor` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Avaliador on-the-fly de fatores `(U, V)` base + `MoS` 2-bit (`4×`) |
 | `msl_compute_uv_2e_scales_tg` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Normalizador `2^E` de colunas geradoras `(U, V)` em MSL (`2×`) |
 | `msl_sci2d_decode_one_block64` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Decodificador único de bloco-64 `SC2DSCAR v2` compartilhado por `gather` e `decode` (`2×`) |
@@ -92,6 +92,7 @@
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
 | `msl_tg_tsallis15_select_qmc_u32` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`1×` em `k_head_tsallis15_readout`; promover no 2º consumidor MSL) |
+| `msl_solve_rxr` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (template `<KTile>` solver linear `r x r` com guarda NaN em threadgroup, `1×` em `msl_schur_solve_tile`) |
 | `MslGhostPenalizedView` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (view indexável para bisseção unificada `msl_tsallis15_bisect_tau_generic` em `msl_tg_ghost_select_qmc_penalized_u32`) |
 | `msl_tg_ghost_select_qmc_penalized_u32` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`1×` em `k_gj_readout_step`; promover no 2º consumidor MSL) |
 | `msl_tsallis15_prob_at_generic` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`1×` em `msl_reflex_score_and_surprise_generic`) |
@@ -124,6 +125,19 @@
 | `metal_nd_project_3d_hook` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (hook Metal de projeção Tucker 3D `SCARNDv1`, `1×` local em `scar_scientific_metal.mm`) |
 | `metal_nd_encode_2d_hook` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (hook Metal de encode 2D de eigenmaps 3D `SCARNDv1`, `1×` local em `scar_scientific_metal.mm`) |
 | `metal_nd_decode_2d_hook` | `native/src/metal/scar_scientific_metal.mm` | `native/src/metal/scar_metal_loader.h` (hook Metal de decode 2D de eigenmaps 3D `SCARNDv1`, `1×` local em `scar_scientific_metal.mm`) |
+| `k_qw4_embed_lookup` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel O(1) de lookup `embed_tokens` `SC2DSCAR v2` replicado em `h_state`, ligado em `scar_qw4_metal.mm`) |
+| `k_qw4_gemv_prep_tiles` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel de pré-escalonamento `2^E` por tile + adjunto ortogonal `FWHT-64/512/1024`, ligado em `scar_qw4_metal.mm`) |
+| `k_qw4_gemv_prep_scar` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel de pré-cálculo `z_scar` + `ref_e` para `2-bit`/`INT4_SCAR`, ligado em `scar_qw4_metal.mm`) |
+| `k_qw4_block_gemv` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel grid-stride 4-linhas/TG de Block-GEMV `SC2DSCAR v2` standalone + MoE indireto, ligado em `scar_qw4_metal.mm`) |
+| `k_qw4_raw_f16_gemv` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel 4-linhas/TG de matvec FP16 bruto para roteador MoE e Hyper-Connections, ligado em `scar_qw4_metal.mm`) |
+| `k_qw4_moe_route_tsallis15` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel GPU-only de roteamento MoE Top-K `<= 8` com `Tsallis-1.5` esparso, ligado em `scar_qw4_metal.mm`) |
+| `k_qw4_deltanet_conv` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel de conv1d circular depthwise + porta racional $C^1$ DeltaNet, ligado em `scar_qw4_metal.mm`) |
+| `k_qw4_deltanet_recur` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel de recorrência matricial $\mathcal{O}(1)$ DeltaNet + `2^E` RMS zero-`eps`, ligado em `scar_qw4_metal.mm`) |
+| `k_qw4_scache_mh_step` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel de passo `SCache MH` $\mathcal{O}(1)$ transplantado + `SlidingRing` + `BiorthDualWheel`, ligado em `scar_qw4_metal.mm`) |
+| `k_qw4_hc_apply` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel de epílogo Hyper-Connections `hc_count=4`, ligado em `scar_qw4_metal.mm`) |
+| `k_qw4_engram_fuse` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel de fusão Layer-1 PLE/Engram `SCARENG1` com conv1d + porta $C^1$, ligado em `scar_qw4_metal.mm`) |
+| `k_qw4_elem_op` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel unificado de `2^E` RMS, porta $C^1$, residual, acumulação MoE e acabamento SCache, ligado em `scar_qw4_metal.mm`) |
+| `k_qw4_tsallis15_sample` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel de readout pós-Transformer `Tsallis-1.5` + `0xFFFFFFFFu` vácuo + `Noble-8 QMC`, ligado em `scar_qw4_metal.mm`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

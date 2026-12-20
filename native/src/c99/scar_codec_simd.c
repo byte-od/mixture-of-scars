@@ -20,7 +20,7 @@
  *      and GF(8) Bent/Kerdock + FWHT-64 rotated block-orthonormal / tight frames (rows > cols or rows > 256),
  *      exact unit rows via 2^E norm.
  *   6. scar_cayley_woodbury_schur_strang_step_f32:
- *      Unrestricted-rank (r = 4, 8, 16, 32, 64+) symplectic Cayley-Woodbury step via Strang tiling (r_tile <= 16)
+ *      Unrestricted-rank (r = 4, 8, 16, 20, 24, 32, 64+) symplectic Cayley-Woodbury step via Strang tiling (r_tile <= 24)
  *      and exact 2x2 Block Schur Complement, preserving ||y||_2 == ||x||_2 and exact algebraic -dt inverse.
  *   7. Shared C99 Linear Algebra Helpers (Conway-Sloane O(8) E8 encoder, One-Sided Jacobi SVD, SPD Cholesky).
  */
@@ -2073,7 +2073,7 @@ static double scar_gauss_jordan_f64(int n, int nrhs, double* mat, double* rhs) {
     return scar_gauss_jordan_f64_inline(n, nrhs, mat, rhs);
 }
 
-static void scar_cayley_schur_tile16_f32(
+static void scar_cayley_schur_tile_f32(
     float* cur_x,           /* [D] updated in-place */
     const float* u_tile,    /* [r, D] */
     const float* v_tile,    /* [r, D] */
@@ -2087,8 +2087,8 @@ static void scar_cayley_schur_tile16_f32(
     const double alpha = 0.5 * dt_d;
 
     double vtu[SCAR_CAYLEY_R_TILE_MAX * SCAR_CAYLEY_R_TILE_MAX];
-    double vtv[SCAR_CAYLEY_R_TILE_MAX * SCAR_CAYLEY_R_TILE_MAX];
-    double utu[SCAR_CAYLEY_R_TILE_MAX * SCAR_CAYLEY_R_TILE_MAX];
+    double vtv[SCAR_CAYLEY_R_TILE_TRI];
+    double utu[SCAR_CAYLEY_R_TILE_TRI];
     double b1[SCAR_CAYLEY_R_TILE_MAX];
     double b2[SCAR_CAYLEY_R_TILE_MAX];
 
@@ -2121,10 +2121,9 @@ static void scar_cayley_schur_tile16_f32(
                     vv += (double)scar_sanitize_f32(vi[d]) * (double)scar_sanitize_f32(vj[d]);
                     uu += (double)scar_sanitize_f32(ui[d]) * (double)scar_sanitize_f32(uj[d]);
                 }
-                vtv[i * r + j] = vv;
-                vtv[j * r + i] = vv;
-                utu[i * r + j] = uu;
-                utu[j * r + i] = uu;
+                uint32_t tri = scar_core_tri_sym_idx((uint32_t)i, (uint32_t)j);
+                vtv[tri] = vv;
+                utu[tri] = uu;
             }
         }
     }
@@ -2133,8 +2132,12 @@ static void scar_cayley_schur_tile16_f32(
      * to avoid O(S_t^2) cancellation and solve the unconditionally nonsingular 2r x 2r system directly. */
     double gram_amax = 0.0;
     for (int i = 0; i < r * r; ++i) {
-        double a1 = fabs(vtu[i]), a2 = fabs(vtv[i]), a3 = fabs(utu[i]);
+        double a1 = fabs(vtu[i]);
         if (a1 > gram_amax) gram_amax = a1;
+    }
+    const int r_tri = (r * (r + 1)) / 2;
+    for (int i = 0; i < r_tri; ++i) {
+        double a2 = fabs(vtv[i]), a3 = fabs(utu[i]);
         if (a2 > gram_amax) gram_amax = a2;
         if (a3 > gram_amax) gram_amax = a3;
     }
@@ -2149,7 +2152,7 @@ static void scar_cayley_schur_tile16_f32(
         for (int i = 0; i < r; ++i) {
             for (int j = 0; j < r; ++j) {
                 A_mat[i * r + j] = ((i == j) ? 1.0 : 0.0) + alpha * vtu[i * r + j];
-                aug_rhs1[i * nrhs1 + j] = -alpha * vtv[i * r + j];
+                aug_rhs1[i * nrhs1 + j] = -alpha * vtv[scar_core_tri_sym_idx((uint32_t)i, (uint32_t)j)];
             }
             aug_rhs1[i * nrhs1 + r] = b1[i];
         }
@@ -2163,7 +2166,7 @@ static void scar_cayley_schur_tile16_f32(
             for (int i = 0; i < r; ++i) {
                 double c2_w1 = 0.0;
                 for (int k = 0; k < r; ++k) {
-                    c2_w1 += (alpha * utu[i * r + k]) * aug_rhs1[k * nrhs1 + r];
+                    c2_w1 += (alpha * utu[scar_core_tri_sym_idx((uint32_t)i, (uint32_t)k)]) * aug_rhs1[k * nrhs1 + r];
                 }
                 rhs2[i] = b2[i] - c2_w1;
 
@@ -2171,7 +2174,7 @@ static void scar_cayley_schur_tile16_f32(
                     double d2_ij = ((i == j) ? 1.0 : 0.0) - alpha * vtu[j * r + i];
                     double c2_wb = 0.0;
                     for (int k = 0; k < r; ++k) {
-                        c2_wb += (alpha * utu[i * r + k]) * aug_rhs1[k * nrhs1 + j];
+                        c2_wb += (alpha * utu[scar_core_tri_sym_idx((uint32_t)i, (uint32_t)k)]) * aug_rhs1[k * nrhs1 + j];
                     }
                     S_mat[i * r + j] = d2_ij - c2_wb;
                 }
@@ -2203,9 +2206,10 @@ static void scar_cayley_schur_tile16_f32(
             b_full[i]     = b1[i];
             b_full[r + i] = b2[i];
             for (int j = 0; j < r; ++j) {
-                M_full[i * n2 + j]           = ((i == j) ? 1.0 : 0.0) + alpha * vtu[i * r + j];
-                M_full[i * n2 + (r + j)]     = -alpha * vtv[i * r + j];
-                M_full[(r + i) * n2 + j]     =  alpha * utu[i * r + j];
+                uint32_t tri = scar_core_tri_sym_idx((uint32_t)i, (uint32_t)j);
+                M_full[i * n2 + j]             = ((i == j) ? 1.0 : 0.0) + alpha * vtu[i * r + j];
+                M_full[i * n2 + (r + j)]       = -alpha * vtv[tri];
+                M_full[(r + i) * n2 + j]       =  alpha * utu[tri];
                 M_full[(r + i) * n2 + (r + j)] = ((i == j) ? 1.0 : 0.0) - alpha * vtu[j * r + i];
             }
         }
@@ -2277,7 +2281,7 @@ void scar_cayley_woodbury_schur_strang_step_f32(
         int r0 = t_idx * r_tile_max;
         int r_blk = r_tot - r0;
         if (r_blk > r_tile_max) r_blk = r_tile_max;
-        scar_cayley_schur_tile16_f32(
+        scar_cayley_schur_tile_f32(
             y_out,
             u_cols + (size_t)r0 * (size_t)D,
             v_cols + (size_t)r0 * (size_t)D,
