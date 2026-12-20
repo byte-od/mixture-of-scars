@@ -316,6 +316,7 @@ int scar_lean_cpu_init_from_t0(
         scar_lean_default_config(&tr->cfg, 64u);
     }
     if (tr->cfg.vocab_size > 65535u ||
+        tr->cfg.enable_scache_mh != 0u || tr->cfg.num_mem_stages > 1u ||
         tr->cfg.d_form > SCAR_MAX_DIM_ALIGN64 || tr->cfg.d_world > SCAR_MAX_DIM_ALIGN64 ||
         tr->cfg.d_bus > SCAR_MAX_DIM_ALIGN64 || tr->cfg.d_key > SCAR_MAX_DIM_ALIGN64 ||
         tr->cfg.num_cycles > SCAR_MAX_MACRO_CYCLES || tr->cfg.num_subspaces > 65535u ||

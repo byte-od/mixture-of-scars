@@ -3627,6 +3627,34 @@ SCAR_DEV float scar_dev_unit_proj_grad_f32(float g, float u, double dot_gu, doub
     );
 }
 
+/* Single-source register-only warp-level 64-dim unit_2e forward (0 SMEM, 0 pointers, Law-6 pure):
+ * Mirrors Metal MSL msl_unit64_simd_pair: each warp lane holds (lane, lane + 32) of a 64-dim head. */
+SCAR_DEV void scar_dev_warp_unit64_f32(float& v0, float& v1) {
+    double x0 = (double)scar_dev_sanitize(v0);
+    double x1 = (double)scar_dev_sanitize(v1);
+    double inv_n = scar_unit_inv_norm_f64(scar_warp_reduce_sum_f64(x0 * x0 + x1 * x1));
+    v0 = scar_dev_clamp_f64_to_f32(x0 * inv_n);
+    v1 = scar_dev_clamp_f64_to_f32(x1 * inv_n);
+}
+
+/* Single-source register-only warp-level 64-dim unit_2e analytical pullback (0 SMEM, 0 pointers, Law-6 pure):
+ * Inputs: raw pre-norm (x0_raw, x1_raw), post-norm (u0, u1), upstream grad (g0, g1); outputs pullback in (g0, g1). */
+SCAR_DEV void scar_dev_warp_unit64_bwd_f32(
+    float x0_raw, float x1_raw,
+    float u0, float u1,
+    float& g0, float& g1
+) {
+    double x0 = (double)scar_dev_sanitize(x0_raw);
+    double x1 = (double)scar_dev_sanitize(x1_raw);
+    double inv_n = scar_unit_inv_norm_f64(scar_warp_reduce_sum_f64(x0 * x0 + x1 * x1));
+    double dot_gu = scar_warp_reduce_sum_f64(
+        (double)scar_dev_sanitize(g0) * (double)scar_dev_sanitize(u0) +
+        (double)scar_dev_sanitize(g1) * (double)scar_dev_sanitize(u1)
+    );
+    g0 = scar_dev_unit_proj_grad_f32(g0, u0, dot_gu, inv_n);
+    g1 = scar_dev_unit_proj_grad_f32(g1, u1, dot_gu, inv_n);
+}
+
 static_assert(SCAR_BEHRENS_RANK == 8u && SCAR_GOLDEN_SLICE_ROWS == 8u,
               "scar_dev_mat8_* requires rank-8 Behrens-Scharf and GoldenSlice rows");
 
@@ -5153,7 +5181,7 @@ int cuda_wy_fwd_scan(
     const float* d_v,               /* [B_tot, L_max, d_bus] */
     const float* d_beta,            /* [B_tot, L_max, G] */
     const int32_t* d_pulse_offsets, /* [B + 1] or NULL (dense [B, L, ...]) */
-    float* d_w_fast_inout,          /* [B, G, d_sub, d_key] updated in-place (or cloned) */
+    float* d_w_fast_inout,          /* [B, G, d_sub, d_k_head] updated in-place (or cloned) */
     float* d_wy_out,                /* [total_P, d_bus] */
     uint32_t B,
     uint32_t L_dense,               /* Used when d_pulse_offsets == NULL */
@@ -5161,9 +5189,10 @@ int cuda_wy_fwd_scan(
     uint32_t d_sub,
     uint32_t d_key,
     uint32_t wy_chunk_size,         /* 64 (unclamped!) */
-    int enable_gamma_decay,         /* 1 -> gamma_i = 1.0f - 0.02f * beta */
+    int enable_gamma_decay,         /* 1 -> gamma_i retention */
     cudaStream_t stream = 0,
-    uint32_t max_P_opt = 0u         /* Optional upper bound clamping ragged d_pulse_offsets */
+    uint32_t max_P_opt = 0u,        /* Optional upper bound clamping ragged d_pulse_offsets */
+    int is_mh = 0                   /* 1 -> Multi-Head Block-Diagonal (d_k_head=64, k_off=g*64, MH slope LUT) */
 );
 
 int cuda_wy_bwd_scan(
@@ -5171,7 +5200,7 @@ int cuda_wy_bwd_scan(
     const float* d_k,               /* [B, L, d_key] */
     const float* d_v,               /* [B, L, d_bus] */
     const float* d_beta,            /* [B, L, G] */
-    const float* d_w_init,          /* [B, G, d_sub, d_key] snapshot before fwd */
+    const float* d_w_init,          /* [B, G, d_sub, d_k_head] snapshot before fwd */
     const float* d_grad_wy_out,     /* [total_P, d_bus] */
     const int32_t* d_pulse_offsets, /* [B + 1] or NULL */
     float* d_dq_out,                /* [total_P, d_key] */
@@ -5188,7 +5217,8 @@ int cuda_wy_bwd_scan(
     uint32_t wy_chunk_size,         /* 64 (unclamped!) */
     int enable_gamma_decay,
     cudaStream_t stream = 0,
-    uint32_t max_P_opt = 0u         /* Optional upper bound clamping ragged d_pulse_offsets */
+    uint32_t max_P_opt = 0u,        /* Optional upper bound clamping ragged d_pulse_offsets */
+    int is_mh = 0                   /* 1 -> Multi-Head Block-Diagonal (d_k_head=64, k_off=g*64, zero atomic contention) */
 );
 
 /* Device-resident mirror of USCARv2 store for Zero-Sync O(1) GPU query + Online RRR minting */
@@ -5245,7 +5275,87 @@ size_t cuda_scache_bus_workspace_floats(
     int need_bwd,
     uint32_t ring_len = 0u,
     uint32_t biorth_slots = 0u,
-    uint32_t biorth_buckets = 0u
+    uint32_t biorth_buckets = 0u,
+    int enable_scache_mh = 0
+);
+
+/* Reusable [hf | hw] -> x_qkv concatenation + Interleaved Pure-MH-WY inner stage helpers */
+int cuda_bus_concat_hf_hw(
+    const float* d_hf,
+    const float* d_hw,
+    const uint32_t* d_T_pulsos,
+    float* d_x_qkv_out,
+    uint32_t max_P,
+    uint32_t df,
+    uint32_t dw,
+    cudaStream_t stream = 0
+);
+
+int cuda_scache_mh_inner_prep_qkv_fwd(
+    const float* d_y_qkv,
+    const float* d_pulse_surprise,
+    const uint32_t* d_T_pulsos,
+    float* d_q_out,
+    float* d_k_out,
+    float* d_v_out,
+    float* d_beta_out,
+    uint32_t max_P,
+    uint32_t out_qkv,
+    uint32_t dk,
+    uint32_t db,
+    uint32_t G,
+    cudaStream_t stream = 0
+);
+
+int cuda_scache_mh_inner_bus_inject_fwd(
+    const float* d_wy_out,
+    const uint32_t* d_T_pulsos,
+    float* d_pbus_inout,
+    uint32_t max_P,
+    uint32_t db,
+    cudaStream_t stream = 0
+);
+
+int cuda_scache_mh_inner_bus_uninject_and_sat_bwd(
+    const float* d_wy_out,
+    const float* d_g_pbus,
+    const uint32_t* d_T_pulsos,
+    float* d_pbus_inout,
+    float* d_g_wy_out,
+    uint32_t max_P,
+    uint32_t db,
+    cudaStream_t stream = 0
+);
+
+int cuda_scache_mh_inner_prep_qkv_bwd(
+    const float* d_y_qkv,
+    const float* d_pulse_surprise,
+    const float* d_q,
+    const float* d_k,
+    const float* d_v,
+    const float* d_dq,
+    const float* d_dk,
+    const float* d_dv,
+    const float* d_dbeta,
+    const uint32_t* d_T_pulsos,
+    float* d_dy_qkv_out,
+    uint32_t max_P,
+    uint32_t out_qkv,
+    uint32_t dk,
+    uint32_t db,
+    uint32_t G,
+    cudaStream_t stream = 0
+);
+
+int cuda_scache_mh_inner_accum_dx_hf_hw(
+    const float* d_dx_qkv,
+    const uint32_t* d_T_pulsos,
+    float* d_g_phf_inout,
+    float* d_g_phw_inout,
+    uint32_t max_P,
+    uint32_t df,
+    uint32_t dw,
+    cudaStream_t stream = 0
 );
 
 int cuda_proper_time_so2_rotate_pulses(

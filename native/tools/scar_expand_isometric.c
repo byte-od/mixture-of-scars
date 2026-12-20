@@ -24,7 +24,7 @@
 static void print_usage(FILE* out, const char* prog) {
     fprintf(out, "Usage: %s <in.sfield.scar> <out.sfield.scar> [--d-form DF] [--d-world DW] [--d-bus DB] [--d-key DK]\n",
             prog);
-    fprintf(out, "          [--cycles M] [--mos-experts E] [--mos-topk K] [--enable-3d 0|1] [--promote-titan]\n");
+    fprintf(out, "          [--cycles M] [--mos-experts E] [--mos-topk K] [--num-mem-stages L] [--enable-3d 0|1] [--promote-titan]\n");
 }
 
 static int parse_u32_arg(const char* flag, const char* str, uint32_t* out_val, int require_mult64) {
@@ -46,7 +46,7 @@ int main(int argc, char** argv) {
 
     const char* in_path  = argv[1];
     const char* out_path = argv[2];
-    uint32_t df = 0u, dw = 0u, db = 0u, dk = 0u, cycles = 0u, mos_exp = 0u, mos_topk = 0u;
+    uint32_t df = 0u, dw = 0u, db = 0u, dk = 0u, cycles = 0u, mos_exp = 0u, mos_topk = 0u, num_mem_stages = 0u;
     int promote_titan = 0;
     int enable_3d_ovr = -1;
 
@@ -71,6 +71,13 @@ int main(int argc, char** argv) {
                 return 1;
             }
         }
+        else if (strcmp(argv[i], "--num-mem-stages") == 0 && i + 1 < argc) {
+            if (parse_u32_arg("--num-mem-stages", argv[++i], &num_mem_stages, 0) != 0) return 1;
+            if (num_mem_stages == 0u || num_mem_stages > SCAR_MAX_MACRO_CYCLES) {
+                fprintf(stderr, "Error: '--num-mem-stages' (%u) must be in [1..%u]\n", num_mem_stages, SCAR_MAX_MACRO_CYCLES);
+                return 1;
+            }
+        }
         else if (strcmp(argv[i], "--enable-3d") == 0 && i + 1 < argc) {
             uint32_t e3d = 0u;
             if (parse_u32_arg("--enable-3d", argv[++i], &e3d, 0) != 0 || e3d > 1u) return 1;
@@ -90,8 +97,8 @@ int main(int argc, char** argv) {
         return 1;
     }
 
-    int rc = scar_promote_and_grow_v9(
-        in_path, out_path, df, dw, db, dk, cycles, mos_exp, mos_topk, promote_titan, enable_3d_ovr
+    int rc = scar_promote_and_grow_v9_ex(
+        in_path, out_path, df, dw, db, dk, cycles, mos_exp, mos_topk, promote_titan, enable_3d_ovr, num_mem_stages
     );
     if (rc != 0) {
         fprintf(stderr, "Error: %s failed (%s -> %s)\n",

@@ -4422,7 +4422,7 @@ static int test_gate11_operator_core_and_2d_scar_codec(void) {
                    scar_op_uvv_mom_bytes(32u, 128u, 0u) == 4096u &&
                    scar_op_uvv_mom_bytes(32u, 128u, 4u) == 2048u &&
                    scar_op_uvv_mom_bytes(32u, 128u, 8u) == 4096u &&
-                   scar_sfield_v9_max_descriptors(4u) == 144u &&
+                   scar_sfield_v9_max_descriptors(4u) == 156u &&
                    scar_op_is_active(0.0f, 5u, 0.25f) == 1 &&
                    scar_op_is_active(0.0f, 0u, 0.25f) == 0 &&
                    scar_op_is_active(0.0f, 5u, 0.0f) == 0 &&
@@ -10487,6 +10487,239 @@ static int test_gate24_titan_phase1_contracts(void) {
     return 0;
 }
 
+static int test_gate25_iso_mh4_c99(void) {
+    const char* seed =
+        "Sovereign Titan-1024-MH4 interleaved multi-head block-diagonal SCache WY 7-axis isometric test seed. "
+        "Zero backprop, zero Softmax, zero Gaussian, strict O(1) SCache delta_bytes==0.";
+    const char* test_seq =
+        "The Gosset E8 crystal preserves isometric logits under 7-axis morphogenesis from H=2 to H=3 and H=4!";
+    const uint32_t T_seq = (uint32_t)strlen(test_seq);
+
+    char p_base[512], p_grow3[512], p_grow4[512], p_bad[512];
+    CHECK_TRUE(scar_make_tmp_path(p_base,  sizeof(p_base),  "g25_mh4_base.sfield.scar") == 0 &&
+               scar_make_tmp_path(p_grow3, sizeof(p_grow3), "g25_mh4_g192.sfield.scar") == 0 &&
+               scar_make_tmp_path(p_grow4, sizeof(p_grow4), "g25_mh4_g256.sfield.scar") == 0 &&
+               scar_make_tmp_path(p_bad,   sizeof(p_bad),   "g25_mh4_bad.sfield.scar")  == 0,
+               "Gate 25: tmp path alloc failed");
+
+    /* 25a: Build MH4 (d=128, H=2, M=4, L_mem=2, E=4, K=2, no 3D), verify layout, streaming O(1), Ghost-Jump, Lean fail-closed */
+    ScarEngineConfig cfg;
+    scar_default_config(&cfg, 128u);
+    cfg.d_key                = 128u;
+    cfg.num_subspaces        = 2u;
+    cfg.num_cycles           = 4u;
+    cfg.base_rank            = 2u;
+    cfg.scar_rank            = 8u;
+    cfg.num_mos_experts      = 4u;
+    cfg.mos_top_k            = 2u;
+    cfg.mos_rank             = 4u;
+    cfg.enable_point_3d      = 0u;
+    cfg.enable_scache_mh     = 1u;
+    cfg.num_mem_stages       = 2u;
+    cfg.f2_coalesce_theta    = 0.0f;
+    cfg.f2_max_patch_bytes   = 1u;
+    cfg.s1_g0_theta          = 0.0f;
+    cfg.s2_surprise_theta    = 0.0f;
+
+    CHECK_TRUE(scar_build_crystal_model_v9(p_base, &cfg, (const uint8_t*)seed, strlen(seed)) == 0,
+               "Gate 25a: build MH4 crystal failed");
+
+    ScarCpuEngine* e_base = NULL;
+    CHECK_TRUE(scar_cpu_engine_load_mmap(p_base, NULL, &e_base) == 0 && e_base != NULL,
+               "Gate 25a: load MH4 crystal failed");
+    ScarEngineConfig gcfg;
+    memset(&gcfg, 0, sizeof(gcfg));
+    CHECK_TRUE(scar_cpu_engine_get_config(e_base, &gcfg) == 0 &&
+               gcfg.enable_scache_mh == 1u && gcfg.num_mem_stages == 2u &&
+               gcfg.d_key == 128u && gcfg.num_subspaces == 2u,
+               "Gate 25a: extracted MH4 config mismatch");
+
+    /* Fail-closed: Scar Lean trainer MUST reject MH4 */
+    {
+        ScarLeanCpuTrainer* lt = NULL;
+        CHECK_TRUE(scar_lean_cpu_init_from_t0(&gcfg, (const uint8_t*)seed, strlen(seed), NULL, &lt) != 0 && lt == NULL,
+                   "Gate 25a: scar_lean_cpu_init_from_t0 must reject enable_scache_mh/num_mem_stages>1");
+    }
+
+    ScarBusStateO1 st_base;
+    memset(&st_base, 0, sizeof(st_base));
+    CHECK_TRUE(scar_cpu_bus_state_init(e_base, 1u, &st_base) == 0 &&
+               st_base.enable_scache_mh == 1u && st_base.num_mem_stages == 2u &&
+               st_base.w_fast_inner != NULL,
+               "Gate 25a: MH4 bus state init failed");
+    const size_t init_bytes = st_base.total_allocated_bytes;
+
+    const size_t log_len = (size_t)T_seq * (size_t)gcfg.vocab_size;
+    float* log_base = (float*)calloc(log_len, sizeof(float));
+    float* prb_base = (float*)calloc(log_len, sizeof(float));
+    uint8_t* act_base = (uint8_t*)calloc(T_seq, sizeof(uint8_t));
+    CHECK_TRUE(log_base && prb_base && act_base, "Gate 25a: OOM");
+
+    CHECK_TRUE(scar_cpu_forward_sequence(e_base, &st_base, (const uint8_t*)test_seq, 1u, T_seq,
+                                         log_base, prb_base, act_base, NULL) == 0 &&
+               st_base.total_allocated_bytes == init_bytes &&
+               scar_test_all_finite_f32(log_base, log_len) &&
+               scar_test_all_finite_f32(prb_base, log_len),
+               "Gate 25a: MH4 CPU forward failed or delta_bytes != 0");
+
+    /* Verify Ghost-Jump runs cleanly on MH4 */
+    {
+        VirtualGhostJumpDelta gj;
+        memset(&gj, 0, sizeof(gj));
+        uint8_t gj_bytes[4] = {0};
+        float gj_scores[2] = {0};
+        CHECK_TRUE(scar_ghost_jump_init(&gj, 2u, 4u, 128u) == 0 &&
+                   scar_cpu_speculative_ghost_jump(e_base, &st_base, &gj,
+                                                   (const uint8_t*)test_seq, 16u, 0.25f,
+                                                   gj_bytes, gj_scores) == 0 &&
+                   scar_isfinite_f32(gj_scores[0]) && scar_isfinite_f32(gj_scores[1]),
+                   "Gate 25a: MH4 CPU Ghost-Jump failed");
+        scar_ghost_jump_free(&gj);
+    }
+
+    /* 25b: 7-Axis Isometric Promotion (Gate Iso-MH4):
+     *      (d=128, M=4, L_mem=2, E=4) -> (d=192, M=6, L_mem=3, E=8) & (d=256, M=8, L_mem=4, E=8) */
+    CHECK_TRUE(scar_promote_and_grow_v9_ex(p_base, p_grow3, 192u, 192u, 192u, 192u, 6u, 8u, 2u, 0, -1, 3u) == 0 &&
+               scar_promote_and_grow_v9_ex(p_base, p_grow4, 256u, 256u, 256u, 256u, 8u, 8u, 2u, 0, -1, 4u) == 0,
+               "Gate 25b: 7-axis MH4 isometric promotion failed");
+
+    const char* gpaths[2] = { p_grow3, p_grow4 };
+    const uint32_t exp_dim[2]  = { 192u, 256u };
+    const uint32_t exp_G[2]    = { 3u,   4u   };
+    const uint32_t exp_Lmem[2] = { 3u,   4u   };
+    float* log_g = (float*)calloc(log_len, sizeof(float));
+    CHECK_TRUE(log_g != NULL, "Gate 25b: OOM");
+    for (int gi = 0; gi < 2; ++gi) {
+        ScarCpuEngine* eg = NULL;
+        ScarEngineConfig cg;
+        ScarBusStateO1 sg;
+        memset(&cg, 0, sizeof(cg));
+        memset(&sg, 0, sizeof(sg));
+        CHECK_TRUE(scar_cpu_engine_load_mmap(gpaths[gi], NULL, &eg) == 0 && eg != NULL &&
+                   scar_cpu_engine_get_config(eg, &cg) == 0 &&
+                   cg.d_world == exp_dim[gi] && cg.d_bus == exp_dim[gi] && cg.d_key == exp_dim[gi] &&
+                   cg.num_subspaces == exp_G[gi] && cg.enable_scache_mh == 1u &&
+                   cg.num_mem_stages == exp_Lmem[gi] &&
+                   scar_cpu_bus_state_init(eg, 1u, &sg) == 0 &&
+                   scar_cpu_forward_sequence(eg, &sg, (const uint8_t*)test_seq, 1u, T_seq,
+                                             log_g, NULL, NULL, NULL) == 0,
+                   "Gate 25b: promoted MH4 load or forward failed");
+        double cos_g = scar_test_cos_strict_f64(log_base, log_g, log_len);
+        float max_d = 0.0f;
+        for (size_t i = 0u; i < log_len; ++i) {
+            float dfv = fabsf(log_base[i] - log_g[i]);
+            if (dfv > max_d) max_d = dfv;
+        }
+        CHECK_TRUE(scar_isfinite_f64(cos_g) && cos_g > 0.999999 && max_d < 1e-5f,
+                   "Gate 25b: Gate Iso-MH4 0-shock violated");
+        scar_cpu_bus_state_free(&sg);
+        scar_cpu_engine_free(eg);
+    }
+    free(log_g);
+
+    /* 25c: Law-1 Adversarial Forged MH4 Containers + Reconciler + Promote Bounds */
+    {
+        /* Reconciler unit checks: CYCLE_MEM_QKV(0), m>=M, rank==0, orphan without MH, MH|LEAN */
+        ScarTensorDescV9 d_bad[3];
+        memset(d_bad, 0, sizeof(d_bad));
+        uint32_t emh = 0u, lmem = 0u;
+        d_bad[0].layer_id = (uint16_t)SCAR_LID_CYCLE_MEM_QKV_E8(0u); d_bad[0].rank = 4u;
+        d_bad[1].layer_id = (uint16_t)SCAR_LID_CYCLE_MEM_QKV_TA(0u);
+        d_bad[2].layer_id = (uint16_t)SCAR_LID_CYCLE_MEM_QKV_TB(0u);
+        CHECK_TRUE(scar_sfield_v9_reconcile_mh_presence(d_bad, 3u, 4u, SCAR_SFIELD_FLAG_SCACHE_MH, 128u, 128u, 2u, &emh, &lmem) != 0,
+                   "Gate 25c: CYCLE_MEM_QKV(0) must fail closed");
+        d_bad[0].layer_id = (uint16_t)SCAR_LID_CYCLE_MEM_QKV_E8(4u); /* m == M */
+        d_bad[1].layer_id = (uint16_t)SCAR_LID_CYCLE_MEM_QKV_TA(4u);
+        d_bad[2].layer_id = (uint16_t)SCAR_LID_CYCLE_MEM_QKV_TB(4u);
+        CHECK_TRUE(scar_sfield_v9_reconcile_mh_presence(d_bad, 3u, 4u, SCAR_SFIELD_FLAG_SCACHE_MH, 128u, 128u, 2u, &emh, &lmem) != 0,
+                   "Gate 25c: CYCLE_MEM_QKV(M) must fail closed");
+        d_bad[0].layer_id = (uint16_t)SCAR_LID_CYCLE_MEM_QKV_E8(2u); d_bad[0].rank = 0u;
+        d_bad[1].layer_id = (uint16_t)SCAR_LID_CYCLE_MEM_QKV_TA(2u);
+        d_bad[2].layer_id = (uint16_t)SCAR_LID_CYCLE_MEM_QKV_TB(2u);
+        CHECK_TRUE(scar_sfield_v9_reconcile_mh_presence(d_bad, 3u, 4u, SCAR_SFIELD_FLAG_SCACHE_MH, 128u, 128u, 2u, &emh, &lmem) != 0,
+                   "Gate 25c: CYCLE_MEM_QKV rank==0 must fail closed");
+        d_bad[0].rank = 4u;
+        CHECK_TRUE(scar_sfield_v9_reconcile_mh_presence(d_bad, 3u, 4u, 0u, 128u, 128u, 2u, &emh, &lmem) != 0 &&
+                   scar_sfield_v9_reconcile_mh_presence(d_bad, 2u, 4u, SCAR_SFIELD_FLAG_SCACHE_MH, 128u, 128u, 2u, &emh, &lmem) != 0 &&
+                   scar_sfield_v9_reconcile_mh_presence(d_bad, 3u, 4u, SCAR_SFIELD_FLAG_SCACHE_MH | SCAR_SFIELD_FLAG_LEAN_CORE, 128u, 128u, 2u, &emh, &lmem) != 0 &&
+                   scar_sfield_v9_reconcile_mh_presence(d_bad, 3u, 4u, SCAR_SFIELD_FLAG_SCACHE_MH, 128u, 64u, 2u, &emh, &lmem) != 0 &&
+                   scar_sfield_v9_reconcile_mh_presence(d_bad, 3u, 4u, SCAR_SFIELD_FLAG_SCACHE_MH, 128u, 128u, 4u, &emh, &lmem) != 0 &&
+                   scar_sfield_v9_reconcile_mh_presence(NULL, 0u, 0u, SCAR_SFIELD_FLAG_SCACHE_MH, 128u, 128u, 2u, &emh, &lmem) != 0,
+                   "Gate 25c: invalid MH flags/geometry/orphans/M==0 must fail closed");
+
+        /* Standalone duplicate layer_id & mismatched triad ({E8(1),E8(2),TA(1),TA(1),TB(1),TB(2)}) must fail closed */
+        {
+            ScarTensorDescV9 d_tri[6];
+            memset(d_tri, 0, sizeof(d_tri));
+            d_tri[0].layer_id = (uint16_t)SCAR_LID_CYCLE_MEM_QKV_E8(1u); d_tri[0].rank = 4u;
+            d_tri[1].layer_id = (uint16_t)SCAR_LID_CYCLE_MEM_QKV_E8(2u); d_tri[1].rank = 4u;
+            d_tri[2].layer_id = (uint16_t)SCAR_LID_CYCLE_MEM_QKV_TA(1u);
+            d_tri[3].layer_id = (uint16_t)SCAR_LID_CYCLE_MEM_QKV_TA(1u); /* duplicate TA(1), missing TA(2) */
+            d_tri[4].layer_id = (uint16_t)SCAR_LID_CYCLE_MEM_QKV_TB(1u);
+            d_tri[5].layer_id = (uint16_t)SCAR_LID_CYCLE_MEM_QKV_TB(2u);
+            CHECK_TRUE(scar_sfield_v9_reconcile_mh_presence(d_tri, 6u, 4u, SCAR_SFIELD_FLAG_SCACHE_MH, 128u, 128u, 2u, &emh, &lmem) != 0,
+                       "Gate 25c: duplicate TA(1) / missing TA(2) must fail closed");
+            d_tri[1].layer_id = (uint16_t)SCAR_LID_CYCLE_MEM_QKV_E8(1u); /* duplicate E8(1) */
+            d_tri[5].layer_id = (uint16_t)SCAR_LID_CYCLE_MEM_QKV_TB(1u);
+            CHECK_TRUE(scar_sfield_v9_reconcile_mh_presence(d_tri, 6u, 4u, SCAR_SFIELD_FLAG_SCACHE_MH, 128u, 128u, 2u, &emh, &lmem) != 0,
+                       "Gate 25c: duplicate E8(1)/TA(1)/TB(1) triad must fail closed");
+        }
+
+        /* Valid SCACHE_MH crystal loaded with cfg_override->lean_mode == 1 must fail closed (-9) */
+        {
+            ScarMmapView mvb = {NULL, 0, -1, 0};
+            CHECK_TRUE(scar_mmap_open(p_base, 0, &mvb) == 0, "Gate 25c: mmap base ro");
+            ScarEngineConfig ov;
+            scar_lean_default_config(&ov, 128u);
+            ov.lean_mode = 1u;
+            ScarEngineConfig out_cfg;
+            memset(&out_cfg, 0, sizeof(out_cfg));
+            ScarFieldHeaderV9 out_hdr;
+            memcpy(&out_hdr, mvb.base_ptr, sizeof(out_hdr));
+            const ScarTensorDescV9* out_descs = (const ScarTensorDescV9*)(const void*)((const uint8_t*)mvb.base_ptr + out_hdr.desc_offset);
+            CHECK_TRUE(scar_sfield_v9_extract_config_and_core_f32(
+                           (const uint8_t*)mvb.base_ptr, mvb.byte_len,
+                           &out_hdr, out_descs, out_hdr.num_descriptors,
+                           &ov, 1u, 4096u, 4096u, &out_cfg, NULL) == -9,
+                       "Gate 25c: cfg_override lean_mode=1 on SCACHE_MH crystal must return -9");
+            scar_mmap_close(&mvb);
+        }
+
+        /* Forge MH flag off on p_base (which has CYCLE_MEM_QKV) -> verify_ex must fail (-9) */
+        CHECK_TRUE(scar_copy_file_atomic(p_base, p_bad) == 0, "Gate 25c: copy base");
+        ScarMmapView mv = {NULL, 0, -1, 0};
+        CHECK_TRUE(scar_mmap_open(p_bad, 1, &mv) == 0, "Gate 25c: mmap rw");
+        ScarFieldHeaderV9 fh;
+        memcpy(&fh, mv.base_ptr, sizeof(fh));
+        fh.flags &= ~SCAR_SFIELD_FLAG_SCACHE_MH;
+        memcpy(mv.base_ptr, &fh, sizeof(fh));
+        scar_test_reseal_v9_crcs((uint8_t*)mv.base_ptr, mv.byte_len);
+        CHECK_TRUE(scar_sfield_v9_verify_layout_bytes_ex((const uint8_t*)mv.base_ptr, mv.byte_len, 1) == -9,
+                   "Gate 25c: forged SCACHE_MH=0 with CYCLE_MEM_QKV must return -9");
+        /* Restore MH, forge dk=64 -> must return -9 */
+        fh.flags |= SCAR_SFIELD_FLAG_SCACHE_MH;
+        fh.d_key = 64u;
+        memcpy(mv.base_ptr, &fh, sizeof(fh));
+        scar_test_reseal_v9_crcs((uint8_t*)mv.base_ptr, mv.byte_len);
+        CHECK_TRUE(scar_sfield_v9_verify_layout_bytes_ex((const uint8_t*)mv.base_ptr, mv.byte_len, 1) == -9,
+                   "Gate 25c: forged SCACHE_MH with dk!=db must return -9");
+        scar_mmap_close(&mv);
+
+        /* Promote invalid targets: shrinking L_mem or L_mem > M -> must fail closed */
+        CHECK_TRUE(scar_promote_and_grow_v9_ex(p_base, p_bad, 192u, 192u, 192u, 192u, 6u, 8u, 2u, 0, -1, 1u) != 0 &&
+                   scar_promote_and_grow_v9_ex(p_base, p_bad, 192u, 192u, 192u, 192u, 4u, 8u, 2u, 0, -1, 5u) != 0,
+                   "Gate 25c: invalid promote L_mem bounds must fail closed");
+    }
+
+    free(log_base); free(prb_base); free(act_base);
+    scar_cpu_bus_state_free(&st_base);
+    scar_cpu_engine_free(e_base);
+    unlink(p_base); unlink(p_grow3); unlink(p_grow4); unlink(p_bad);
+
+    printf("[PASS] Gate 25: Gate Iso-MH4 C99 (Multi-Head Block-Diagonal SCache + L_mem Interleaved + 7-Axis 0-Shock Promotion + Law-1)\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -10513,6 +10746,7 @@ int main(void) {
     if (test_gate22_scientific_cli_bench_and_compress() != 0) return 1;
     if (test_gate23_wave6a_strang_symh8_polar3d_dualcone() != 0) return 1;
     if (test_gate24_titan_phase1_contracts() != 0) return 1;
-    printf("=== ALL 24 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate25_iso_mh4_c99() != 0) return 1;
+    printf("=== ALL 25 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

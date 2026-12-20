@@ -125,6 +125,7 @@ struct ScarMetalEngine {
     id<MTLComputePipelineState> pso_pack_qkv_in          = nil;
     id<MTLComputePipelineState> pso_bus_prep_qkv_tri     = nil;
     id<MTLComputePipelineState> pso_scache_bus_scan      = nil;
+    id<MTLComputePipelineState> pso_scache_mh_inner_scan = nil;
     id<MTLComputePipelineState> pso_uscar_query          = nil;
     id<MTLComputePipelineState> pso_prep_flow_cond       = nil;
     id<MTLComputePipelineState> pso_cayley_mos_step      = nil;
@@ -948,9 +949,10 @@ int scar_metal_engine_load_zero_copy(
             }
         }
 
-        /* Validate all cycles m = 0..M-1 FLOW_F / FLOW_W / MIX_* descriptors */
+        /* Validate all cycles m = 0..M-1 FLOW_F / FLOW_W / MIX_* / optional CYCLE_MEM_QKV descriptors */
         const uint32_t max_ff_cols = scar_model_flow_cond_cols(dw, db);
         const uint32_t max_fw_cols = scar_model_flow_cond_cols(df, db);
+        uint32_t inner_mem_seen = 0u;
         for (uint32_t m = 0u; m < M; ++m) {
             if (!check_e8_and_tern((uint16_t)SCAR_LID_FLOW_F_E8(m), (uint16_t)SCAR_LID_FLOW_F_TA(m), (uint16_t)SCAR_LID_FLOW_F_TB(m),
                                    2u * df, dw + db + 4u, true) ||
@@ -1007,6 +1009,29 @@ int scar_metal_engine_load_zero_copy(
                 scar_metal_engine_free(eng);
                 return -9;
             }
+            if (m > 0u && eng->desc_by_lid.count((uint16_t)SCAR_LID_CYCLE_MEM_QKV_E8(m)) > 0u) {
+                if (eng->cfg.enable_scache_mh == 0u ||
+                    !check_e8_and_tern(
+                        (uint16_t)SCAR_LID_CYCLE_MEM_QKV_E8(m),
+                        (uint16_t)SCAR_LID_CYCLE_MEM_QKV_TA(m),
+                        (uint16_t)SCAR_LID_CYCLE_MEM_QKV_TB(m),
+                        2u * dk + db + eng->cfg.num_subspaces, df + dw, true)) {
+                    scar_metal_engine_free(eng);
+                    return -9;
+                }
+                const ScarTensorDescV9& d_mq = eng->desc_by_lid.at((uint16_t)SCAR_LID_CYCLE_MEM_QKV_E8(m));
+                if (d_mq.cols != df + dw ||
+                    d_mq.rows > scar_model_qkv_rows(dk, db, eng->cfg.num_subspaces) ||
+                    d_mq.rank != eng->cfg.scar_rank) {
+                    scar_metal_engine_free(eng);
+                    return -9;
+                }
+                ++inner_mem_seen;
+            }
+        }
+        if (1u + inner_mem_seen != eng->cfg.num_mem_stages) {
+            scar_metal_engine_free(eng);
+            return -9;
         }
 
         /* Complete 5-descriptor MoS validation across all cycles m = 0..M-1 (BUG-30) */
@@ -1177,6 +1202,7 @@ int scar_metal_engine_load_zero_copy(
         eng->pso_pack_qkv_in         = scar_metal_make_pso_common(dev, eng->lib, "k_pack_qkv_in_indirect", "ScarMetalEngine");
         eng->pso_bus_prep_qkv_tri    = scar_metal_make_pso_common(dev, eng->lib, "k_bus_prep_qkv_and_tricompass", "ScarMetalEngine");
         eng->pso_scache_bus_scan     = scar_metal_make_pso_common(dev, eng->lib, "k_scache_bus_o1_scan", "ScarMetalEngine");
+        eng->pso_scache_mh_inner_scan = scar_metal_make_pso_common(dev, eng->lib, "k_scache_mh_inner_wy_scan", "ScarMetalEngine");
         eng->pso_uscar_query         = scar_metal_make_pso_common(dev, eng->lib, "k_uscar_v2_query_o1", "ScarMetalEngine");
         eng->pso_prep_flow_cond      = scar_metal_make_pso_common(dev, eng->lib, "k_prep_flow_cond_indirect", "ScarMetalEngine");
         eng->pso_cayley_mos_step     = scar_metal_make_pso_common(dev, eng->lib, "k_cayley_mos_schur_strang_indirect", "ScarMetalEngine");
@@ -1195,7 +1221,7 @@ int scar_metal_engine_load_zero_copy(
         if (!eng->pso_frontend_waves || !eng->pso_frontend_reflex || !eng->pso_f2_scan_batch ||
             !eng->pso_f2_csr_partition || !eng->pso_f2_pool_pulses || !eng->pso_e8_ternary_gemm ||
             !eng->pso_e8_gemm_prestage || !eng->pso_e8_gemm_pre ||
-            !eng->pso_pack_qkv_in || !eng->pso_bus_prep_qkv_tri || !eng->pso_scache_bus_scan ||
+            !eng->pso_pack_qkv_in || !eng->pso_bus_prep_qkv_tri || !eng->pso_scache_bus_scan || !eng->pso_scache_mh_inner_scan ||
             !eng->pso_uscar_query || !eng->pso_prep_flow_cond || !eng->pso_cayley_mos_step ||
             !eng->pso_harmonic_mixer || !eng->pso_update_recent || !eng->pso_head_tsallis15 ||
             !eng->pso_p3d_init || !eng->pso_p3d_prep || !eng->pso_p3d_step ||
@@ -1491,6 +1517,7 @@ static void encode_sequence_window(
     bp.has_behrens_scharf       = has_bs_desc ? 1u : 0u;
     bp.has_tri_compass          = has_tri_desc ? 1u : 0u;
     bp.qkv_rows                 = eng->desc_by_lid.at((uint16_t)SCAR_LID_BUS_QKV_E8).rows;
+    bp.enable_scache_mh         = (c.enable_scache_mh != 0u) ? 1u : 0u;
 
     [enc setComputePipelineState:eng->pso_pack_qkv_in];
     [enc setBytes:&bp length:sizeof(bp) atIndex:0];
@@ -1707,7 +1734,46 @@ static void encode_sequence_window(
                               threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_harmonic_mixer), 1, 1)];
     };
 
+    uint32_t inner_mem_idx = 0u;
     for (uint32_t m = 0; m < c.num_cycles; ++m) {
+        /* Optional Interleaved Multi-Head Pure-WY SCache Stage BEFORE cycle m (all T_pulsos, BEFORE indirect G0/S1/S2!) */
+        if (m > 0u && c.enable_scache_mh != 0u && state->w_fast_inner != nullptr &&
+            eng->desc_by_lid.count((uint16_t)SCAR_LID_CYCLE_MEM_QKV_E8(m)) > 0u) {
+            HostBusParams bp_im = bp;
+            bp_im.qkv_rows = eng->desc_by_lid.at((uint16_t)SCAR_LID_CYCLE_MEM_QKV_E8(m)).rows;
+
+            [enc setComputePipelineState:eng->pso_pack_qkv_in];
+            [enc setBytes:&bp_im length:sizeof(bp_im) atIndex:0];
+            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_hf atIndex:1];
+            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_hw atIndex:2];
+            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_tier_counts atIndex:3];
+            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_qkv_in atIndex:4];
+            [enc dispatchThreadgroupsWithIndirectBuffer:eng->ws_buf
+                                   indirectBufferOffset:(NSUInteger)eng->off_indirect_args
+                                  threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+            encode_e8_ternary_gemm(
+                enc, eng,
+                (uint16_t)SCAR_LID_CYCLE_MEM_QKV_E8(m),
+                (uint16_t)SCAR_LID_CYCLE_MEM_QKV_TA(m),
+                (uint16_t)SCAR_LID_CYCLE_MEM_QKV_TB(m),
+                eng->ws_buf, eng->off_qkv_in, eng->ws_buf, eng->off_qkv_proj, bt, 0u, 3u
+            );
+
+            size_t stage_floats = (size_t)B * (size_t)c.d_bus * (size_t)SCAR_MH_HEAD_DIM;
+            const float* wf_stage_ptr = state->w_fast_inner + (size_t)inner_mem_idx * stage_floats;
+            [enc setComputePipelineState:eng->pso_scache_mh_inner_scan];
+            [enc setBytes:&bp_im length:sizeof(bp_im) atIndex:0];
+            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_qkv_proj atIndex:1];
+            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_surprise atIndex:2];
+            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_offsets atIndex:3];
+            [enc setBuffer:st_buf offset:st_off(wf_stage_ptr) atIndex:4];
+            [enc setBuffer:eng->ws_buf offset:(NSUInteger)eng->off_pulse_bus atIndex:5];
+            [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_scache_mh_inner_scan), 1, 1)];
+            ++inner_mem_idx;
+        }
+
         uint32_t tier  = (m == 0u) ? 1u : 2u;
         size_t idx_off = (tier == 2u) ? eng->off_idx_s2 : eng->off_idx_s12;
         size_t ind_off = eng->off_indirect_args + (size_t)tier * sizeof(HostIndirectArgs);
@@ -2397,6 +2463,7 @@ int scar_metal_speculative_ghost_jump(
         gp_base.enable_proper_time_phase = c.enable_proper_time_phase ? 1u : 0u;
         gp_base.num_cycles               = c.num_cycles;
         gp_base.rep_tail_byte            = rep_tail_byte;
+        gp_base.enable_scache_mh         = (c.enable_scache_mh != 0u) ? 1u : 0u;
 
         /* Single MTLCommandBuffer + single MTLComputeCommandEncoder for entire root + H_st rollout (ZERO mid-rollout syncs!) */
         id<MTLCommandBuffer> cmd = [eng->queue commandBuffer];

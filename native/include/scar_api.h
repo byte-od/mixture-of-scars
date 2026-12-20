@@ -25,7 +25,7 @@ extern "C" {
  * ============================================================================ */
 
 #ifndef SCAR_MAX_MACRO_CYCLES
-/* Max macro-cycles M = 2038 so SCAR_LID_MIX_F_E8(2037) = 300 + 2037*32 + 21 = 65505 <= UINT16_MAX */
+/* Max macro-cycles M = 2038 so SCAR_LID_CYCLE_MEM_QKV_TB(2037) = 300 + 2037*32 + 28 = 65512 <= UINT16_MAX */
 #define SCAR_MAX_MACRO_CYCLES  2038u
 #endif
 
@@ -59,6 +59,8 @@ typedef struct {
     uint32_t enable_p1_contrastive; /* 1 = Full default, 0 = Lean default (G4 ablation; opt-in supported) */
     uint32_t enable_point_3d;       /* 1 = Full default, 0 = Lean default (opt-in PointScarFlow 3D!) */
     uint32_t enable_mos_dual_cone;  /* 0 = Unilateral cap (default, v9 legacy-exact), 1 = Block-64 Dual-Cone MoS */
+    uint32_t enable_scache_mh;      /* 0 = Legacy shared-key WY, 1 = Multi-Head Block-Diagonal (H=db/64, d_k_head=64) */
+    uint32_t num_mem_stages;        /* 0 or 1 = Stage 0 only; 2..M = Stage 0 + (L_mem-1) interleaved pure-MH-WY stages */
 } ScarEngineConfig;
 
 void scar_default_config(ScarEngineConfig* cfg, uint32_t d_model);
@@ -102,6 +104,9 @@ typedef struct {
     uint32_t* rrr_drain_count;      /* [B] device counter of online RRR drains */
     float*    f2_prev_s_raw;        /* [B] causal FIR surprise carry across windows */
     uint32_t* f2_patch_len;         /* [B] causal F2 patch length carry across windows (>0 = started) */
+    uint32_t  enable_scache_mh;     /* 0 = legacy [B, G, d_sub, d_key], 1 = MH [B, H, 64, 64] */
+    uint32_t  num_mem_stages;       /* L_mem >= 1 (1 = Stage 0 only; >1 = Stage 0 + w_fast_inner) */
+    float*    w_fast_inner;         /* [L_mem - 1, B, H, 64, 64] or NULL if num_mem_stages <= 1 */
 } ScarBusStateO1;
 
 /* VirtualGhostJumpDelta: O(1) speculative lookahead + repulsive cosine anti-loop without cloning ScarBusStateO1! */
@@ -330,6 +335,22 @@ int scar_promote_and_grow_v9(
     uint32_t target_mos_topk,
     int promote_to_titan,
     int enable_3d_override          /* -1 = auto (keep or enable on Titan), 0 = omit 3D, 1 = enable 3D */
+);
+
+/* Extended 7-Axis Promotion & Isometric Expansion adding interleaved SCache stage count L_mem (0 = preserve). */
+int scar_promote_and_grow_v9_ex(
+    const char* in_path,
+    const char* out_path,
+    uint32_t target_d_form,
+    uint32_t target_d_world,
+    uint32_t target_d_bus,
+    uint32_t target_d_key,
+    uint32_t target_cycles,
+    uint32_t target_mos_experts,
+    uint32_t target_mos_topk,
+    int promote_to_titan,
+    int enable_3d_override,
+    uint32_t target_num_mem_stages  /* 0 = preserve source L_mem; >= src L_mem & <= M1 = add zero-shock stages */
 );
 
 typedef struct ScarCpuEngine ScarCpuEngine;

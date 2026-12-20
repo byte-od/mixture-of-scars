@@ -607,6 +607,91 @@ int scar_sfield_v9_reconcile_3d_presence(
     return 0;
 }
 
+int scar_sfield_v9_reconcile_mh_presence(
+    const void* descs_raw,
+    uint32_t n_descs,
+    uint32_t num_cycles,
+    uint32_t hdr_flags,
+    uint32_t db,
+    uint32_t dk,
+    uint32_t G,
+    uint32_t* out_enable_mh,
+    uint32_t* out_num_mem_stages
+) {
+    if (out_enable_mh != NULL) *out_enable_mh = 0u;
+    if (out_num_mem_stages != NULL) *out_num_mem_stages = 1u;
+    if (descs_raw == NULL && n_descs > 0u) return -1;
+
+    const int flag_mh   = ((hdr_flags & SCAR_SFIELD_FLAG_SCACHE_MH) != 0u) ? 1 : 0;
+    const int flag_lean = ((hdr_flags & SCAR_SFIELD_FLAG_LEAN_CORE) != 0u) ? 1 : 0;
+    if (flag_mh) {
+        if (flag_lean != 0 || num_cycles == 0u || !scar_core_mh_geometry_valid(db, dk, G)) {
+            return -1;
+        }
+    }
+
+    const uint8_t* raw = (const uint8_t*)descs_raw;
+    uint32_t e8_cnt = 0u, ta_cnt = 0u, tb_cnt = 0u;
+    for (uint32_t i = 0u; i < n_descs; ++i) {
+        ScarTensorDescV9 td;
+        memcpy(&td, raw + (size_t)i * sizeof(ScarTensorDescV9), sizeof(td));
+        if (td.layer_id < 300u) continue;
+        const uint32_t rel = (uint32_t)td.layer_id - 300u;
+        const uint32_t off = rel & 31u;
+        const uint32_t m   = rel >> 5;
+        if (off < 26u || off > 28u) continue;
+        if (!flag_mh || m == 0u || m >= num_cycles) {
+            return -1;
+        }
+        /* Reject duplicate CYCLE_MEM_QKV_{E8,TA,TB}(m) layer_ids standalone (Law-1!) */
+        for (uint32_t j = 0u; j < i; ++j) {
+            ScarTensorDescV9 tj;
+            memcpy(&tj, raw + (size_t)j * sizeof(ScarTensorDescV9), sizeof(tj));
+            if (tj.layer_id == td.layer_id) return -1;
+        }
+        if (off == 26u) {
+            if (td.rank == 0u) return -1;
+            ++e8_cnt;
+            /* Verify exact 1:1 (TA(m), TB(m)) completeness for this cycle m */
+            const uint16_t want_ta = (uint16_t)SCAR_LID_CYCLE_MEM_QKV_TA(m);
+            const uint16_t want_tb = (uint16_t)SCAR_LID_CYCLE_MEM_QKV_TB(m);
+            int found_ta = 0, found_tb = 0;
+            for (uint32_t j = 0u; j < n_descs; ++j) {
+                ScarTensorDescV9 tj;
+                memcpy(&tj, raw + (size_t)j * sizeof(ScarTensorDescV9), sizeof(tj));
+                if (tj.layer_id == want_ta) found_ta = 1;
+                if (tj.layer_id == want_tb) found_tb = 1;
+            }
+            if (!found_ta || !found_tb) return -1;
+        } else {
+            if (off == 27u) ++ta_cnt;
+            else ++tb_cnt;
+            /* Verify matching CYCLE_MEM_QKV_E8(m) exists (no orphan TA/TB!) */
+            const uint16_t want_e8 = (uint16_t)SCAR_LID_CYCLE_MEM_QKV_E8(m);
+            int found_e8 = 0;
+            for (uint32_t j = 0u; j < n_descs; ++j) {
+                ScarTensorDescV9 tj;
+                memcpy(&tj, raw + (size_t)j * sizeof(ScarTensorDescV9), sizeof(tj));
+                if (tj.layer_id == want_e8) {
+                    found_e8 = 1;
+                    break;
+                }
+            }
+            if (!found_e8) return -1;
+        }
+    }
+    if (ta_cnt != e8_cnt || tb_cnt != e8_cnt) {
+        return -1;
+    }
+    if (num_cycles > 0u && e8_cnt >= num_cycles) {
+        return -1;
+    }
+
+    if (out_enable_mh != NULL) *out_enable_mh = (uint32_t)flag_mh;
+    if (out_num_mem_stages != NULL) *out_num_mem_stages = 1u + e8_cnt;
+    return 0;
+}
+
 int scar_sfield_v9_validate_mos_bank(
     const uint8_t* base,
     size_t file_len,
@@ -2401,35 +2486,58 @@ int scar_bus_state_compute_layout(
     const uint32_t bs      = cfg->biorth_slots;
     const uint32_t raw_bbk = cfg->biorth_buckets;
     const uint32_t bbk     = (raw_bbk > 0u && bs >= raw_bbk) ? raw_bbk : 1u;
+    const uint32_t is_mh   = (cfg->enable_scache_mh != 0u) ? 1u : 0u;
+    const uint32_t l_mem   = (cfg->num_mem_stages > 0u) ? cfg->num_mem_stages : 1u;
+    if (is_mh != 0u) {
+        if (cfg->lean_mode != 0u || !scar_core_mh_geometry_valid(db, dk, G)) {
+            return -1;
+        }
+    } else if (l_mem > 1u) {
+        return -1;
+    }
+    if (cfg->num_cycles > 0u && l_mem > cfg->num_cycles) {
+        return -1;
+    }
+    const uint32_t wf_kdim = scar_core_wy_head_key_dim(dk, (int)is_mh);
     const int has_ring     = (rl > 0u) ? 1 : 0;
     const int has_biorth   = (bs > 0u) ? 1 : 0;
     const int has_tri_hist = (cfg->lean_mode == 0u && has_tri_compass_op != 0) ? 1 : 0;
 
-    out_lay->batch_size     = B;
-    out_lay->d_bus          = db;
-    out_lay->d_key          = dk;
-    out_lay->d_world        = dw;
-    out_lay->num_subspaces  = G;
-    out_lay->ring_len       = rl;
-    out_lay->biorth_slots   = bs;
-    out_lay->biorth_buckets = bbk;
-    out_lay->has_ring       = has_ring;
-    out_lay->has_biorth     = has_biorth;
-    out_lay->has_tri_hist   = has_tri_hist;
-    out_lay->prefix_bytes   = prefix_bytes;
+    out_lay->batch_size       = B;
+    out_lay->d_bus            = db;
+    out_lay->d_key            = dk;
+    out_lay->d_world          = dw;
+    out_lay->num_subspaces    = G;
+    out_lay->ring_len         = rl;
+    out_lay->biorth_slots     = bs;
+    out_lay->biorth_buckets   = bbk;
+    out_lay->enable_scache_mh = is_mh;
+    out_lay->num_mem_stages   = l_mem;
+    out_lay->w_fast_key_dim   = wf_kdim;
+    out_lay->has_ring         = has_ring;
+    out_lay->has_biorth       = has_biorth;
+    out_lay->has_tri_hist     = has_tri_hist;
+    out_lay->prefix_bytes     = prefix_bytes;
 
-    size_t db_b = 0u, dk_b = 0u, dw_b = 0u;
+    size_t db_b = 0u, dk_b = 0u, dw_b = 0u, wfk_b = 0u;
     if (scar_checked_mul_sz((size_t)db, sizeof(float), &db_b) != 0 ||
         scar_checked_mul_sz((size_t)dk, sizeof(float), &dk_b) != 0 ||
-        scar_checked_mul_sz((size_t)dw, sizeof(float), &dw_b) != 0) {
+        scar_checked_mul_sz((size_t)dw, sizeof(float), &dw_b) != 0 ||
+        scar_checked_mul_sz((size_t)wf_kdim, sizeof(float), &wfk_b) != 0) {
         return -1;
     }
 
     size_t cur = prefix_bytes;
     size_t nb  = 0u;
 
-    if (scar_checked_mul3_sz((size_t)B, (size_t)db, dk_b, &nb) != 0 ||
+    if (scar_checked_mul3_sz((size_t)B, (size_t)db, wfk_b, &nb) != 0 ||
         scar_checked_add_align64(&cur, nb, &out_lay->off_w_fast) != 0) return -1;
+    out_lay->off_w_fast_inner = cur;
+    if (l_mem > 1u) {
+        size_t nb_inner = 0u;
+        if (scar_checked_mul_sz((size_t)(l_mem - 1u), nb, &nb_inner) != 0 ||
+            scar_checked_add_align64(&cur, nb_inner, &out_lay->off_w_fast_inner) != 0) return -1;
+    }
     if (scar_checked_mul_sz((size_t)B, dk_b, &nb) != 0 ||
         scar_checked_add_align64(&cur, nb, &out_lay->off_k_prev) != 0) return -1;
     if (scar_checked_mul_sz((size_t)B, sizeof(uint8_t), &nb) != 0 ||
@@ -2516,11 +2624,16 @@ void scar_bus_state_bind_arena(
     out_st->total_allocated_bytes = lay->total_bytes;
     out_st->arena_ptr             = arena_base;
     out_st->on_device             = on_device;
+    out_st->enable_scache_mh      = lay->enable_scache_mh;
+    out_st->num_mem_stages        = lay->num_mem_stages;
 
     if (arena_base == NULL) return;
     uint8_t* raw = (uint8_t*)arena_base;
 
     out_st->w_fast          = (float*)(void*)(raw + lay->off_w_fast);
+    if (lay->num_mem_stages > 1u) {
+        out_st->w_fast_inner = (float*)(void*)(raw + lay->off_w_fast_inner);
+    }
     out_st->k_prev          = (float*)(void*)(raw + lay->off_k_prev);
     out_st->has_prev_key    = (uint8_t*)(void*)(raw + lay->off_has_prev_key);
     out_st->proper_time     = (float*)(void*)(raw + lay->off_proper_time);
@@ -2992,8 +3105,17 @@ int scar_sfield_v9_extract_config_and_core_f32(
     if (scar_sfield_v9_reconcile_3d_presence(descs, n_descs, hdr->flags, &rec_3d) != 0) {
         return -9;
     }
+    uint32_t rec_mh = 0u, rec_lmem = 1u;
+    if (scar_sfield_v9_reconcile_mh_presence(descs, n_descs, M, hdr->flags, db, dk, G, &rec_mh, &rec_lmem) != 0) {
+        return -9;
+    }
+    if (rec_mh != 0u && cfg.lean_mode != 0u) {
+        return -9;
+    }
 
-    cfg.enable_point_3d = rec_3d;
+    cfg.enable_point_3d  = rec_3d;
+    cfg.enable_scache_mh = rec_mh;
+    cfg.num_mem_stages   = rec_lmem;
     cfg.vocab_size      = V;
     cfg.d_form          = df;
     cfg.d_world         = dw;
@@ -3189,7 +3311,13 @@ int scar_bus_state_validate(
         db != lay.d_bus || dk != lay.d_key ||
         dw != lay.d_world || state->num_subspaces != lay.num_subspaces ||
         rl != lay.ring_len || bs != lay.biorth_slots ||
-        state->biorth_buckets != lay.biorth_buckets) {
+        state->biorth_buckets != lay.biorth_buckets ||
+        state->enable_scache_mh != lay.enable_scache_mh ||
+        state->num_mem_stages != lay.num_mem_stages) {
+        return -2;
+    }
+    if ((lay.num_mem_stages > 1u && state->w_fast_inner == NULL) ||
+        (lay.num_mem_stages <= 1u && state->w_fast_inner != NULL)) {
         return -2;
     }
     if (!state->w_fast || !state->k_prev || !state->has_prev_key || !state->proper_time ||
@@ -3218,7 +3346,7 @@ int scar_bus_state_validate(
         return -3;
     }
 
-    ScarSpan64 spans[22];
+    ScarSpan64 spans[24];
     size_t n_spans = 0u;
     if (eff_prefix > 0u) {
         spans[n_spans].lo = 0ULL;
@@ -3232,13 +3360,14 @@ int scar_bus_state_validate(
         ++n_spans; \
     } while (0)
 
-    size_t db_b = 0u, dk_b = 0u, dw_b = 0u, brl = 0u, bbs = 0u;
+    size_t db_b = 0u, dk_b = 0u, dw_b = 0u, wfk_b = 0u, brl = 0u, bbs = 0u;
     size_t req_wf = 0u, req_kp = 0u, req_ho = 0u, req_pt = 0u, req_rb = 0u, req_u32 = 0u;
     if (scar_checked_mul_sz((size_t)db, sizeof(float), &db_b) != 0 ||
         scar_checked_mul_sz((size_t)dk, sizeof(float), &dk_b) != 0 ||
         scar_checked_mul_sz((size_t)dw, sizeof(float), &dw_b) != 0 ||
+        scar_checked_mul_sz((size_t)lay.w_fast_key_dim, sizeof(float), &wfk_b) != 0 ||
         scar_checked_mul_sz((size_t)B, dk_b, &req_kp) != 0 ||
-        scar_checked_mul_sz((size_t)db, req_kp, &req_wf) != 0 ||
+        scar_checked_mul3_sz((size_t)B, (size_t)db, wfk_b, &req_wf) != 0 ||
         scar_checked_mul_sz((size_t)B, dw_b, &req_ho) != 0 ||
         scar_checked_mul_sz((size_t)B, sizeof(float), &req_pt) != 0 ||
         scar_checked_mul_sz((size_t)B, (size_t)SCAR_RECENT_BYTES_CAP * sizeof(uint8_t), &req_rb) != 0 ||
@@ -3255,6 +3384,14 @@ int scar_bus_state_validate(
         return -3;
     }
     SCAR_BUS_PUSH_SPAN(state->w_fast,          req_wf);
+    if (lay.num_mem_stages > 1u) {
+        size_t req_wfi = 0u;
+        if (scar_checked_mul_sz((size_t)(lay.num_mem_stages - 1u), req_wf, &req_wfi) != 0 ||
+            !scar_bus_ptr_in_arena(ap, eff_prefix, tot, state->w_fast_inner, req_wfi, 4u)) {
+            return -3;
+        }
+        SCAR_BUS_PUSH_SPAN(state->w_fast_inner, req_wfi);
+    }
     SCAR_BUS_PUSH_SPAN(state->k_prev,          req_kp);
     SCAR_BUS_PUSH_SPAN(state->has_prev_key,    (size_t)B);
     SCAR_BUS_PUSH_SPAN(state->proper_time,     req_pt);
@@ -3413,7 +3550,8 @@ uint64_t scar_model_count_e8_blocks(
 
     uint64_t blk = 0ULL;
     uint64_t qkv_r = scar_model_qkv_rows((uint32_t)dk, (uint32_t)db, (uint32_t)G);
-    blk += (qkv_r * (df + dw)) >> 3;
+    uint64_t l_mem = (cfg->enable_scache_mh != 0u && cfg->num_mem_stages > 1u) ? (uint64_t)cfg->num_mem_stages : 1ULL;
+    blk += l_mem * ((qkv_r * (df + dw)) >> 3);
     if (has_tri_compass) {
         blk += (db * (3ULL * dw)) >> 3;
     }

@@ -382,7 +382,7 @@ SCAR_HD size_t scar_op_uvv_mom_bytes(uint32_t rows, uint32_t cols, uint32_t vern
 }
 
 SCAR_HD uint32_t scar_sfield_v9_max_descriptors(uint32_t num_cycles) {
-    return 40u + 26u * num_cycles;
+    return 40u + 29u * num_cycles;
 }
 
 /* ============================================================================
@@ -512,6 +512,20 @@ int scar_sfield_v9_reconcile_3d_presence(
     uint32_t n_descs,
     uint32_t hdr_flags,
     uint32_t* out_enable_point_3d
+);
+
+/* Reconciles SCAR_SFIELD_FLAG_SCACHE_MH against (db, dk, G, LEAN_CORE) and CYCLE_MEM_QKV_{E8,TA,TB}(m)
+ * descriptors fail-closed (alignment-safe via memcpy; derives num_mem_stages = 1 + count(m in 1..M-1)). */
+int scar_sfield_v9_reconcile_mh_presence(
+    const void* descs_raw,
+    uint32_t n_descs,
+    uint32_t num_cycles,
+    uint32_t hdr_flags,
+    uint32_t db,
+    uint32_t dk,
+    uint32_t G,
+    uint32_t* out_enable_mh,
+    uint32_t* out_num_mem_stages
 );
 
 /* Validates a 5-descriptor MoS expert bank (MOS_P, MOS_KG, MOS_U, MOS_A, MOS_B). */
@@ -761,12 +775,16 @@ typedef struct {
     uint32_t ring_len;
     uint32_t biorth_slots;
     uint32_t biorth_buckets; /* Canonicalized: (raw_bbk > 0 && bs >= raw_bbk) ? raw_bbk : 1u */
+    uint32_t enable_scache_mh;
+    uint32_t num_mem_stages; /* L_mem >= 1 (1 = Stage 0 only; >1 = Stage 0 + w_fast_inner) */
+    uint32_t w_fast_key_dim; /* d_k_head = 64 in MH mode, else d_key */
     int      has_ring;
     int      has_biorth;
     int      has_tri_hist;
     size_t   prefix_bytes;   /* 64B-aligned prefix (64 on Metal, 0 on CPU/CUDA) */
     size_t   total_bytes;    /* Strictly O(1) in sequence length T */
     size_t   off_w_fast;
+    size_t   off_w_fast_inner;
     size_t   off_k_prev;
     size_t   off_has_prev_key;
     size_t   off_proper_time;

@@ -93,7 +93,7 @@ typedef struct ScarGpuBusParams {
     SCAR_ABI_U32 has_behrens_scharf;
     SCAR_ABI_U32 has_tri_compass;
     SCAR_ABI_U32 qkv_rows;
-    SCAR_ABI_U32 pad1;
+    SCAR_ABI_U32 enable_scache_mh;
     SCAR_ABI_U32 pad2;
 } ScarGpuBusParams;
 SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuBusParams) == 96, "ScarGpuBusParams must be 96 bytes");
@@ -211,8 +211,12 @@ typedef struct ScarGpuGhostJumpParams {
     SCAR_ABI_U32 enable_proper_time_phase;
     SCAR_ABI_U32 num_cycles;
     SCAR_ABI_U32 rep_tail_byte;  /* non-zero repeat tail byte when prefix_len>=2 && p[-1]==p[-2], else 0 */
+    SCAR_ABI_U32 enable_scache_mh;
+    SCAR_ABI_U32 pad0;
+    SCAR_ABI_U32 pad1;
+    SCAR_ABI_U32 pad2;
 } ScarGpuGhostJumpParams;
-SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuGhostJumpParams) == 112, "ScarGpuGhostJumpParams must be 112 bytes");
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuGhostJumpParams) == 128, "ScarGpuGhostJumpParams must be 128 bytes");
 
 typedef struct ScarGpuUScarBucketDir {
     SCAR_ABI_U32 bucket_id;

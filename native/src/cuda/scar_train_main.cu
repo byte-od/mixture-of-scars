@@ -104,6 +104,8 @@ static void scar_print_usage(const char* prog) {
     printf("  --enable-p1 <0|1>         Optional P1 contrastive pull-push regularization (0 = off, 1 = on; default: 1 Titan / 0 Lean)\n");
     printf("  --d-model <uint>          Model dimension (multiple of 64, default: 128; 256 in --auto-grow)\n");
     printf("  --d-key <uint>            SCache associative key width (multiple of 64, default: model default)\n");
+    printf("  --scache-mh               Enable Multi-Head Block-Diagonal SCache WY (H=d_bus/64 x 64, log-spaced tau in [4..8192])\n");
+    printf("  --num-mem-stages <uint>   Total interleaved SCache stages L_mem in [1..M] (requires --scache-mh for > 1, default: 1)\n");
     printf("  --ring-len <uint>         SCache SlidingRing slot count ([0..32767], default: 16)\n");
     printf("  --biorth-slots <uint>     SCache BiorthogonalDualWheel slot count ([0..65535], default: 16)\n");
     printf("  --biorth-buckets <uint>   SCache BiorthogonalDualWheel bucket count ([1..64], slots/buckets<=64, default: 4)\n");
@@ -136,6 +138,7 @@ static void scar_print_usage(const char* prog) {
     printf("  --f2-max-patch <uint>     Override F2 max UTF-8 bytes per compacted pulse in [1..64] (T=0 default: 1 = strict causal)\n");
     printf("  --s1-g0-theta <float>     Override Gate G0 bypass surprise threshold in [0.0, 2.0] (must be <= s2-theta)\n");
     printf("  --s2-theta <float>        Override Gate S2 full-depth surprise threshold in [0.0, 2.0]\n");
+    printf("  --gate-warmup-steps <u>   Keep G0/S2 gates at (0.0, 0.0) for the first N steps before engaging target thresholds (default: 0)\n");
     printf("  --log-every <uint>        Explicit telemetry flush interval (default: 10)\n");
     printf("  --gear-switch-step <int>  Step to shift UVV(4,0) -> UVV(8,16) + V1 (default: 25, -1 in --lean)\n");
     printf("  --atls-every <uint>       Periodic ATLS + projector calibration interval in steps (0 = off, default: 64)\n");
@@ -171,6 +174,11 @@ int main(int argc, char** argv) {
     uint32_t d_model         = 128u;
     int      has_dk_ovr      = 0;
     uint32_t d_key_ovr       = 0u;
+    int      has_scache_mh_ovr = 0;
+    uint32_t scache_mh_ovr   = 0u;
+    int      has_mem_stages_ovr = 0;
+    uint32_t num_mem_stages_ovr = 1u;
+    uint32_t gate_warmup_steps = 0u;
     int      has_rl_ovr      = 0;
     uint32_t ring_len_ovr    = 0u;
     int      has_bs_ovr      = 0;
@@ -298,6 +306,12 @@ int main(int argc, char** argv) {
         } else if (strcmp(argv[i], "--d-key") == 0 && i + 1 < argc) {
             if (scar_cli_parse_u32_mult64("[scar_train]", "--d-key", argv[++i], 0, &d_key_ovr) != 0) return 1;
             has_dk_ovr = 1;
+        } else if (strcmp(argv[i], "--scache-mh") == 0) {
+            scache_mh_ovr = 1u;
+            has_scache_mh_ovr = 1;
+        } else if (strcmp(argv[i], "--num-mem-stages") == 0 && i + 1 < argc) {
+            if (!parse_u32_bounded("--num-mem-stages", argv[++i], 1u, SCAR_MAX_MACRO_CYCLES, &num_mem_stages_ovr)) return 1;
+            has_mem_stages_ovr = 1;
         } else if (strcmp(argv[i], "--ring-len") == 0 && i + 1 < argc) {
             if (!parse_u32_bounded("--ring-len", argv[++i], 0u, SCAR_SFIELD_MAX_RING_LEN, &ring_len_ovr)) return 1;
             has_rl_ovr = 1;
@@ -406,6 +420,8 @@ int main(int argc, char** argv) {
                 return 1;
             }
             has_s2_th_ovr = 1;
+        } else if (strcmp(argv[i], "--gate-warmup-steps") == 0 && i + 1 < argc) {
+            if (!parse_u32_bounded("--gate-warmup-steps", argv[++i], 0u, (uint32_t)INT32_MAX, &gate_warmup_steps)) return 1;
         } else if (strcmp(argv[i], "--log-every") == 0 && i + 1 < argc) {
             if (!parse_u32_bounded("--log-every", argv[++i], 1u, UINT32_MAX, &log_every)) return 1;
             has_log_ovr = 1;
@@ -459,10 +475,19 @@ int main(int argc, char** argv) {
         return 1;
     }
     if ((auto_grow || has_grow_ovr) &&
-        (warmup_steps > 0u || has_f2_th_ovr || has_f2_mp_ovr || has_s1_th_ovr || has_s2_th_ovr ||
+        (warmup_steps > 0u || gate_warmup_steps > 0u || has_scache_mh_ovr || has_mem_stages_ovr ||
+         has_f2_th_ovr || has_f2_mp_ovr || has_s1_th_ovr || has_s2_th_ovr ||
          has_atls_ovr || has_exp_best_ovr || has_stream_ovr || wake_mos ||
          has_dk_ovr || has_rl_ovr || has_bs_ovr || has_bb_ovr || has_ubkt_ovr || has_ucap_ovr)) {
-        fprintf(stderr, "[scar_train] '--warmup-steps', '--f2-*'/'--s1-g0-theta'/'--s2-theta', '--d-key'/'--ring-len'/'--biorth-*'/'--uscar-*', '--atls-every', '--export-best-every', '--contiguous-stream'/'--random-frontier', and '--wake-mos' are supported in direct/resume training (not '--auto-grow').\n");
+        fprintf(stderr, "[scar_train] '--warmup-steps', '--gate-warmup-steps', '--scache-mh'/'--num-mem-stages', '--f2-*'/'--s1-g0-theta'/'--s2-theta', '--d-key'/'--ring-len'/'--biorth-*'/'--uscar-*', '--atls-every', '--export-best-every', '--contiguous-stream'/'--random-frontier', and '--wake-mos' are supported in direct/resume training (not '--auto-grow').\n");
+        return 1;
+    }
+    if (use_lean && (has_scache_mh_ovr || (has_mem_stages_ovr && num_mem_stages_ovr > 1u))) {
+        fprintf(stderr, "[scar_train] '--scache-mh' / '--num-mem-stages > 1' cannot be combined with '--lean'.\n");
+        return 1;
+    }
+    if (resume_arg == nullptr && has_mem_stages_ovr && num_mem_stages_ovr > 1u && !has_scache_mh_ovr) {
+        fprintf(stderr, "[scar_train] '--num-mem-stages > 1' requires '--scache-mh'.\n");
         return 1;
     }
     if ((has_ubkt_ovr || has_ucap_ovr) && uscar_arg == nullptr) {
@@ -854,10 +879,12 @@ int main(int argc, char** argv) {
             (has_mos_tk_ovr && mos_topk_ovr != cfg.mos_top_k) ||
             (has_pt_ovr && proper_time_ovr != cfg.enable_proper_time_phase) ||
             (has_3d_ovr && enable_3d_ovr != cfg.enable_point_3d) ||
-            (has_mos_dc_ovr && mos_dc_ovr != cfg.enable_mos_dual_cone)) {
-            fprintf(stderr, "[scar_train] Explicit CLI architecture flag conflicts with --resume crystal '%s' (d_world=%u dk=%u ring=%u biorth=%u/%u lean=%u cycles=%u rb=%u rs=%u rm=%u E=%u K=%u dc=%u pt=%u 3d=%u).\n",
+            (has_mos_dc_ovr && mos_dc_ovr != cfg.enable_mos_dual_cone) ||
+            (has_scache_mh_ovr && scache_mh_ovr != cfg.enable_scache_mh) ||
+            (has_mem_stages_ovr && num_mem_stages_ovr != cfg.num_mem_stages)) {
+            fprintf(stderr, "[scar_train] Explicit CLI architecture flag conflicts with --resume crystal '%s' (d_world=%u dk=%u ring=%u biorth=%u/%u lean=%u mh=%u Lmem=%u cycles=%u rb=%u rs=%u rm=%u E=%u K=%u dc=%u pt=%u 3d=%u).\n",
                     resume_arg, cfg.d_world, cfg.d_key, cfg.ring_len, cfg.biorth_slots, cfg.biorth_buckets,
-                    cfg.lean_mode, cfg.num_cycles, cfg.base_rank, cfg.scar_rank,
+                    cfg.lean_mode, cfg.enable_scache_mh, cfg.num_mem_stages, cfg.num_cycles, cfg.base_rank, cfg.scar_rank,
                     cfg.mos_rank, cfg.num_mos_experts, cfg.mos_top_k, cfg.enable_mos_dual_cone, cfg.enable_proper_time_phase, cfg.enable_point_3d);
             return cleanup_and_fail();
         }
@@ -916,6 +943,23 @@ int main(int argc, char** argv) {
         if (has_pt_ovr)                           cfg.enable_proper_time_phase = proper_time_ovr;
         if (has_3d_ovr)                           cfg.enable_point_3d       = enable_3d_ovr;
         if (has_mos_dc_ovr)                       cfg.enable_mos_dual_cone  = mos_dc_ovr;
+        if (has_scache_mh_ovr && scache_mh_ovr != 0u) {
+            if (has_dk_ovr && d_key_ovr != cfg.d_bus) {
+                fprintf(stderr, "[scar_train] '--scache-mh' requires '--d-key' == d_bus (%u), got %u.\n",
+                        cfg.d_bus, d_key_ovr);
+                return cleanup_and_fail();
+            }
+            cfg.enable_scache_mh = 1u;
+            cfg.d_key            = cfg.d_bus;
+            cfg.num_subspaces    = cfg.d_bus / SCAR_MH_HEAD_DIM;
+            cfg.num_mem_stages   = has_mem_stages_ovr ? num_mem_stages_ovr : 1u;
+            if (!scar_core_mh_geometry_valid(cfg.d_bus, cfg.d_key, cfg.num_subspaces) ||
+                cfg.num_mem_stages == 0u || cfg.num_mem_stages > cfg.num_cycles) {
+                fprintf(stderr, "[scar_train] Invalid MH4 geometry: d_bus=%u d_key=%u H=%u L_mem=%u M=%u (require d_bus==d_key==64*H and 1<=L_mem<=M).\n",
+                        cfg.d_bus, cfg.d_key, cfg.num_subspaces, cfg.num_mem_stages, cfg.num_cycles);
+                return cleanup_and_fail();
+            }
+        }
     }
 
     if (uscar_arg != nullptr && (has_ubkt_ovr || has_ucap_ovr)) {
@@ -989,6 +1033,8 @@ int main(int argc, char** argv) {
             loaded_cfg.enable_proper_time_phase != cfg.enable_proper_time_phase ||
             loaded_cfg.enable_point_3d != cfg.enable_point_3d ||
             loaded_cfg.enable_mos_dual_cone != cfg.enable_mos_dual_cone ||
+            loaded_cfg.enable_scache_mh != cfg.enable_scache_mh ||
+            loaded_cfg.num_mem_stages != cfg.num_mem_stages ||
             loaded_cfg.lean_mode != cfg.lean_mode) {
             fprintf(stderr, "[scar_train] --resume crystal '%s' changed between validation and load (TOCTOU mismatch).\n", resume_arg);
             return cleanup_and_fail();
@@ -1032,7 +1078,8 @@ int main(int argc, char** argv) {
                 cfg.f2_coalesce_theta, cfg.f2_max_patch_bytes);
     }
 
-    const uint32_t stel_num_layers = cfg.lean_mode ? (1u + 2u * cfg.num_cycles) : (3u + 4u * cfg.num_cycles);
+    const uint32_t inner_mem_layers = (cfg.num_mem_stages > 1u) ? (cfg.num_mem_stages - 1u) : 0u;
+    const uint32_t stel_num_layers = (cfg.lean_mode ? (1u + 2u * cfg.num_cycles) : (3u + 4u * cfg.num_cycles)) + inner_mem_layers;
     const uint32_t stel_num_mos    = cfg.num_mos_experts;
     if (stel_arg != nullptr) {
         if (scar_stel_create_file(stel_arg, 256u, stel_num_layers, stel_num_mos) != 0 ||
@@ -1088,15 +1135,29 @@ int main(int argc, char** argv) {
     /* All startup, TOCTOU, threshold, bus-state, and prefetch checks passed: commit fresh .uscar */
     created_uscar_fresh = 0;
 
-    printf("[scar_train] Config (%s%s): d=%u dk=%u ring=%u bio=%u/%u M=%u r=%u rs=%u E=%u K=%u dc=%u vb=%u pt=%u p1=%u 3d=%u B=%u T=%u steps=%u warmup=%u scouts=%u rebasin=%u | F2=(%.2f,%u) G0/S2=(%.2f,%.2f) | SCache O(1)=%zu B\n",
+    const float    target_f2_th = cfg.f2_coalesce_theta;
+    const uint32_t target_f2_mp = cfg.f2_max_patch_bytes;
+    const float    target_s1_th = cfg.s1_g0_theta;
+    const float    target_s2_th = cfg.s2_surprise_theta;
+    int gate_warmup_active = (gate_warmup_steps > 0u && (target_s1_th > 0.0f || target_s2_th > 0.0f)) ? 1 : 0;
+    if (gate_warmup_active) {
+        if (scar_titan_cuda_set_exec_thresholds(eng, target_f2_th, target_f2_mp, 0.0f, 0.0f) != 0) {
+            free(lane_cursors); free(lane_reset[0]); free(lane_reset[1]);
+            fprintf(stderr, "[scar_train] Failed to engage --gate-warmup-steps thresholds.\n");
+            return cleanup_and_fail();
+        }
+    }
+
+    printf("[scar_train] Config (%s%s): d=%u dk=%u mh=%u(H=%u,Lmem=%u) ring=%u bio=%u/%u M=%u r=%u rs=%u E=%u K=%u dc=%u vb=%u pt=%u p1=%u 3d=%u B=%u T=%u steps=%u warmup=%u gwarm=%u scouts=%u rebasin=%u | F2=(%.2f,%u) G0/S2=(%.2f,%.2f) | SCache O(1)=%zu B\n",
            cfg.lean_mode ? "ScarLean L1..L8" : "Titan Full",
            resume_arg ? " RESUME" : "",
-           d_model, cfg.d_key, cfg.ring_len, cfg.biorth_slots, cfg.biorth_buckets,
+           d_model, cfg.d_key, cfg.enable_scache_mh, cfg.num_subspaces, cfg.num_mem_stages,
+           cfg.ring_len, cfg.biorth_slots, cfg.biorth_buckets,
            cfg.num_cycles, cfg.base_rank, cfg.scar_rank,
            cfg.num_mos_experts, cfg.mos_top_k, cfg.enable_mos_dual_cone, cfg.vernier_bits,
            cfg.enable_proper_time_phase, cfg.enable_p1_contrastive, cfg.enable_point_3d,
-           batch_size, seq_len, steps, warmup_steps, frontier_scouts, rebasin_every,
-           cfg.f2_coalesce_theta, cfg.f2_max_patch_bytes, cfg.s1_g0_theta, cfg.s2_surprise_theta,
+           batch_size, seq_len, steps, warmup_steps, gate_warmup_steps, frontier_scouts, rebasin_every,
+           target_f2_th, target_f2_mp, target_s1_th, target_s2_th,
            init_scache_bytes);
 
     double t_start = scar_monotonic_seconds();
@@ -1110,6 +1171,20 @@ int main(int argc, char** argv) {
     int train_rc = 0;
 
     for (uint32_t step = 0u; step < steps; ++step) {
+        if (gate_warmup_active && step == gate_warmup_steps) {
+            if (scar_titan_cuda_set_exec_thresholds(eng, target_f2_th, target_f2_mp, target_s1_th, target_s2_th) != 0) {
+                fprintf(stderr, "[scar_train] Failed to engage target G0/S2 gates at step %u.\n", step);
+                train_rc = 1;
+                break;
+            }
+            gate_warmup_active    = 0;
+            has_best              = 0;
+            best_loss             = FLT_MAX;
+            best_step             = 0ULL;
+            last_best_export_step = 0ULL;
+            printf("[scar_train] Step %u: Gate warmup complete -> engaged target G0/S2=(%.2f,%.2f) (resetting .best baseline)\n",
+                   step, target_s1_th, target_s2_th);
+        }
         if (gear_step >= 0 && step == (uint32_t)gear_step) {
             if (scar_titan_cuda_consolidate_v1_domain(eng, 0.50f) != 0 ||
                 scar_titan_cuda_set_plasticity_gear(eng, 8u, 16u) != 0) {
@@ -1184,7 +1259,21 @@ int main(int argc, char** argv) {
             const bool can_export_best = (export_best_every <= 1u || !has_best || step == steps - 1u ||
                                           (step1 - last_best_export_step) >= (uint64_t)export_best_every);
             if (can_export_best && scar_cli_should_update_best_cap(m.loss_tsallis_cap, has_best, best_loss)) {
-                if (scar_titan_cuda_anneal_and_export_v9(eng, best_path) != 0) {
+                if (gate_warmup_active) {
+                    if (scar_titan_cuda_set_exec_thresholds(eng, target_f2_th, target_f2_mp, target_s1_th, target_s2_th) != 0) {
+                        fprintf(stderr, "[scar_train] Failed restoring target gates for best export at step %llu.\n",
+                                (unsigned long long)step1);
+                        train_rc = 1;
+                        break;
+                    }
+                }
+                int exp_best_rc = scar_titan_cuda_anneal_and_export_v9(eng, best_path);
+                if (gate_warmup_active) {
+                    if (scar_titan_cuda_set_exec_thresholds(eng, target_f2_th, target_f2_mp, 0.0f, 0.0f) != 0 && exp_best_rc == 0) {
+                        exp_best_rc = -1;
+                    }
+                }
+                if (exp_best_rc != 0) {
                     fprintf(stderr, "[scar_train] Failed to export best crystal to %s at step %llu.\n",
                             best_path, (unsigned long long)step1);
                     train_rc = 1;
@@ -1258,7 +1347,11 @@ int main(int argc, char** argv) {
     double bytes_per_sec = (elapsed > 1e-9) ? ((double)steps * (double)bt_bytes / elapsed) : 0.0;
 
     if (train_rc == 0) {
-        if (scar_titan_cuda_anneal_and_export_v9(eng, out_path) != 0) {
+        if (gate_warmup_active &&
+            scar_titan_cuda_set_exec_thresholds(eng, target_f2_th, target_f2_mp, target_s1_th, target_s2_th) != 0) {
+            fprintf(stderr, "[scar_train] Failed restoring target gates before final export.\n");
+            train_rc = 1;
+        } else if (scar_titan_cuda_anneal_and_export_v9(eng, out_path) != 0) {
             fprintf(stderr, "[scar_train] Failed to anneal and export crystal to %s\n", out_path);
             train_rc = 1;
         } else {

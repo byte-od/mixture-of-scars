@@ -11690,9 +11690,430 @@ static void run_gate11_18_pulse_chunking_m514a_cuda(void) {
                 (double)est_1536_dk1536 / kGiBd, api_ok ? 1 : 0);
 }
 
+static void run_gate11_19_iso_mh4_cuda(void) {
+    printf("\n--- [Gate 11.19] M5.14b Gate Iso-MH4 (CPU==CUDA + MH-WY FD + 7-Axis 0-Shock & Step-1 Wakeup + ResetLanes + RRR + Titan-1024-MH4 Budget) ---\n");
+    const char* seed =
+        "Sovereign Titan-1024-MH4 CUDA Gate 11.19 seed: multi-head block-diagonal SCache WY across 4 interleaved stages, "
+        "zero backprop, zero Softmax, zero Gaussian, strict O(1) SCache delta_bytes==0.";
+    const size_t seed_len = strlen(seed);
+
+    bool ok_a = false, ok_b = false, ok_c = false, ok_d = false, ok_e = false;
+    double cos_cpu_cuda = 0.0, cos_iso_day0 = 0.0, cos_exp_rt = 0.0;
+    float max_iso_diff = 999.0f;
+    double fd_wy_rel = 1.0, fd_in_rel = 1.0;
+    float uninj_err = 999.0f;
+    int woke_new_stage = 0, woke_new_head = 0, woke_stage0_head = 0;
+    size_t est_titan1024_mh4 = 0u;
+
+    /* 11.19a: CPU == CUDA forward parity on MH4 + CUDA Ghost-Jump MH4 */
+    char p_base[512], p_grow[512], p_step1[512], p_uscar[512];
+    bool paths_ok = (scar_make_tmp_path(p_base,  sizeof(p_base),  "g1119_mh4_base.sfield.scar")  == 0 &&
+                     scar_make_tmp_path(p_grow,  sizeof(p_grow),  "g1119_mh4_g192.sfield.scar")  == 0 &&
+                     scar_make_tmp_path(p_step1, sizeof(p_step1), "g1119_mh4_step1.sfield.scar") == 0 &&
+                     scar_make_tmp_path(p_uscar, sizeof(p_uscar), "g1119_mh4_rrr.uscar")         == 0);
+
+    ScarEngineConfig cfg;
+    scar_default_config(&cfg, 128u);
+    cfg.d_key              = 128u;
+    cfg.num_subspaces      = 2u;
+    cfg.num_cycles         = 4u;
+    cfg.base_rank          = 2u;
+    cfg.scar_rank          = 8u;
+    cfg.num_mos_experts    = 4u;
+    cfg.mos_top_k          = 2u;
+    cfg.mos_rank           = 4u;
+    cfg.enable_point_3d    = 0u;
+    cfg.enable_scache_mh   = 1u;
+    cfg.num_mem_stages     = 2u;
+    cfg.f2_coalesce_theta  = 0.0f;
+    cfg.f2_max_patch_bytes = 1u;
+    cfg.s1_g0_theta        = 0.0f;
+    cfg.s2_surprise_theta  = 0.0f;
+    cfg.vernier_bits       = 4u;
+    cfg.fast_scar_rank     = 0u;
+
+    const uint32_t B_seq = 2u, T_seq = 32u;
+    std::vector<uint8_t> seq((size_t)B_seq * T_seq);
+    for (size_t i = 0u; i < seq.size(); ++i) seq[i] = (uint8_t)(32u + ((i * 37u + 11u) % 90u));
+    const size_t log_n = (size_t)B_seq * T_seq * (size_t)cfg.vocab_size;
+    std::vector<float> log_cpu(log_n, 0.0f), log_cu_base(log_n, 0.0f);
+
+    if (paths_ok &&
+        scar_build_crystal_model_v9(p_base, &cfg, (const uint8_t*)seed, seed_len) == 0 &&
+        scar_promote_and_grow_v9_ex(p_base, p_grow, 192u, 192u, 192u, 192u, 6u, 8u, 2u, 0, -1, 4u) == 0) {
+        ScarCpuEngine* ce = nullptr;
+        ScarTitanCudaEngine* ge = nullptr;
+        if (scar_cpu_engine_load_mmap(p_base, nullptr, &ce) == 0 &&
+            scar_titan_cuda_load_crystal_mmap(p_base, nullptr, &ge) == 0) {
+            ScarBusStateO1 cs = {}, gs = {};
+            if (scar_cpu_bus_state_init(ce, B_seq, &cs) == 0 &&
+                scar_titan_cuda_bus_state_init(ge, B_seq, &gs) == 0) {
+                const size_t gs_init = gs.total_allocated_bytes;
+                if (scar_cpu_forward_sequence(ce, &cs, seq.data(), B_seq, T_seq, log_cpu.data(), nullptr, nullptr, nullptr) == 0 &&
+                    scar_titan_cuda_forward_sequence(ge, &gs, seq.data(), B_seq, T_seq, log_cu_base.data(), nullptr, nullptr, nullptr) == 0 &&
+                    gs.total_allocated_bytes == gs_init) {
+                    cos_cpu_cuda = scar_test_cos_strict_f64(log_cpu.data(), log_cu_base.data(), log_n);
+                    float max_d = 0.0f;
+                    for (size_t i = 0u; i < log_n; ++i) {
+                        float dfv = fabsf(log_cpu[i] - log_cu_base[i]);
+                        if (dfv > max_d) max_d = dfv;
+                    }
+                    VirtualGhostJumpDelta gj = {};
+                    uint8_t gb[4] = {};
+                    float gs_sc[2] = {};
+                    bool gj_ok = false;
+                    if (scar_ghost_jump_init(&gj, 2u, 4u, 128u) == 0 &&
+                        scar_titan_cuda_speculative_ghost_jump(ge, &gs, &gj, seq.data(), 16u, 0.25f, gb, gs_sc) == 0) {
+                        gj_ok = scar_isfinite_f32(gs_sc[0]) && scar_isfinite_f32(gs_sc[1]);
+                    }
+                    scar_ghost_jump_free(&gj);
+                    ok_a = (scar_isfinite_f64(cos_cpu_cuda) && cos_cpu_cuda > 0.99999 && max_d < 1e-4f && gj_ok);
+                }
+            }
+            scar_cpu_bus_state_free(&cs);
+            scar_titan_cuda_bus_state_free(&gs);
+        }
+        if (ce) scar_cpu_engine_free(ce);
+        if (ge) scar_titan_cuda_free(ge);
+    }
+
+    /* 11.19b: Central FD Check on MH-WY (multi-segment cached_local T=36 C=4 -> n_chunks=9 > avail_ckpt=8!)
+     *         + Inner MH Prep/Inject/Uninject Reversible Adjoint + Aligned out_qkv Padding-Row Zero Check! */
+    {
+        const uint32_t B_fd = 1u, T_fd = 36u, G_fd = 2u, d_sub_fd = 64u, dk_fd = 128u, db_fd = 128u;
+        const uint32_t out_qkv_fd = scar_model_qkv_rows(dk_fd, db_fd, G_fd); /* 448 (62 padding rows!) */
+        std::vector<float> h_yq((size_t)T_fd * out_qkv_fd), h_surp(T_fd, 0.75f), h_pbus0((size_t)T_fd * db_fd), h_gpbus((size_t)T_fd * db_fd);
+        for (size_t i = 0u; i < h_yq.size(); ++i) h_yq[i] = 0.25f * sinf(0.13f * (float)(i + 1u));
+        for (size_t i = 0u; i < h_pbus0.size(); ++i) {
+            h_pbus0[i] = 0.2f * cosf(0.17f * (float)(i + 2u));
+            h_gpbus[i] = 0.3f * sinf(0.29f * (float)(i + 3u));
+        }
+        int32_t h_poff[2] = {0, (int32_t)T_fd};
+        uint32_t h_tpul = T_fd;
+
+        float *d_yq = nullptr, *d_surp = nullptr, *d_q = nullptr, *d_k = nullptr, *d_v = nullptr, *d_bet = nullptr;
+        float *d_w0 = nullptr, *d_wt = nullptr, *d_wy = nullptr, *d_pbus = nullptr, *d_gpbus = nullptr, *d_gwy = nullptr;
+        float *d_dq = nullptr, *d_dk = nullptr, *d_dv = nullptr, *d_dbet = nullptr, *d_dyq = nullptr, *d_ckpt = nullptr;
+        int32_t* d_poff = nullptr; uint32_t* d_tpul = nullptr;
+        const size_t wf_fl = (size_t)B_fd * db_fd * 64u;
+        cudaMalloc(&d_yq, h_yq.size() * sizeof(float));
+        cudaMalloc(&d_surp, T_fd * sizeof(float));
+        cudaMalloc(&d_q, (size_t)T_fd * dk_fd * sizeof(float));
+        cudaMalloc(&d_k, (size_t)T_fd * dk_fd * sizeof(float));
+        cudaMalloc(&d_v, (size_t)T_fd * db_fd * sizeof(float));
+        cudaMalloc(&d_bet, (size_t)T_fd * G_fd * sizeof(float));
+        cudaMalloc(&d_w0, wf_fl * sizeof(float));
+        cudaMalloc(&d_wt, wf_fl * sizeof(float));
+        cudaMalloc(&d_wy, (size_t)T_fd * db_fd * sizeof(float));
+        cudaMalloc(&d_pbus, h_pbus0.size() * sizeof(float));
+        cudaMalloc(&d_gpbus, h_gpbus.size() * sizeof(float));
+        cudaMalloc(&d_gwy, (size_t)T_fd * db_fd * sizeof(float));
+        cudaMalloc(&d_dq, (size_t)T_fd * dk_fd * sizeof(float));
+        cudaMalloc(&d_dk, (size_t)T_fd * dk_fd * sizeof(float));
+        cudaMalloc(&d_dv, (size_t)T_fd * db_fd * sizeof(float));
+        cudaMalloc(&d_dbet, (size_t)T_fd * G_fd * sizeof(float));
+        cudaMalloc(&d_dyq, h_yq.size() * sizeof(float));
+        cudaMalloc(&d_ckpt, 12u * wf_fl * sizeof(float));
+        cudaMalloc(&d_poff, 2u * sizeof(int32_t));
+        cudaMalloc(&d_tpul, sizeof(uint32_t));
+
+        /* Poison d_dyq with non-zero sentinels to prove prep_qkv_bwd zeroes all alignment padding rows! */
+        std::vector<float> dyq_poison(h_yq.size(), 7.77f);
+        cudaMemcpy(d_dyq, dyq_poison.data(), dyq_poison.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemset(d_w0, 0, wf_fl * sizeof(float));
+        cudaMemcpy(d_yq, h_yq.data(), h_yq.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_surp, h_surp.data(), T_fd * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_pbus, h_pbus0.data(), h_pbus0.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_gpbus, h_gpbus.data(), h_gpbus.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_poff, h_poff, 2u * sizeof(int32_t), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_tpul, &h_tpul, sizeof(uint32_t), cudaMemcpyHostToDevice);
+
+        auto eval_inner_loss = [&](const std::vector<float>& yq_in) -> double {
+            cudaMemcpy(d_yq, yq_in.data(), yq_in.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_pbus, h_pbus0.data(), h_pbus0.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_wt, d_w0, wf_fl * sizeof(float), cudaMemcpyDeviceToDevice);
+            cuda_scache_mh_inner_prep_qkv_fwd(d_yq, d_surp, d_tpul, d_q, d_k, d_v, d_bet, T_fd, out_qkv_fd, dk_fd, db_fd, G_fd, 0);
+            cuda_wy_fwd_scan(d_q, d_k, d_v, d_bet, d_poff, d_wt, d_wy, B_fd, T_fd, G_fd, d_sub_fd, dk_fd, 4u, 1, 0, T_fd, 1);
+            cuda_scache_mh_inner_bus_inject_fwd(d_wy, d_tpul, d_pbus, T_fd, db_fd, 0);
+            std::vector<float> pb_out(h_pbus0.size());
+            cudaMemcpy(pb_out.data(), d_pbus, pb_out.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            double L = 0.0;
+            for (size_t i = 0u; i < pb_out.size(); ++i) L += (double)pb_out[i] * (double)h_gpbus[i];
+            return L;
+        };
+
+        /* Run forward + analytical backward (exercising Level-2 cached_local replay!) + reversible un-injection */
+        (void)eval_inner_loss(h_yq);
+        cuda_scache_mh_inner_bus_uninject_and_sat_bwd(d_wy, d_gpbus, d_tpul, d_pbus, d_gwy, T_fd, db_fd, 0);
+        cuda_wy_bwd_scan(d_q, d_k, d_v, d_bet, d_w0, d_gwy, d_poff, d_dq, d_dk, d_dv, d_dbet, d_ckpt, 12u, B_fd, 0u, G_fd, d_sub_fd, dk_fd, 4u, 1, 0, T_fd, 1);
+        cuda_scache_mh_inner_prep_qkv_bwd(d_yq, d_surp, d_q, d_k, d_v, d_dq, d_dk, d_dv, d_dbet, d_tpul, d_dyq, T_fd, out_qkv_fd, dk_fd, db_fd, G_fd, 0);
+
+        std::vector<float> h_pbus_rec(h_pbus0.size()), h_dyq(h_yq.size());
+        cudaMemcpy(h_pbus_rec.data(), d_pbus, h_pbus_rec.size() * sizeof(float), cudaMemcpyDeviceToHost);
+        cudaMemcpy(h_dyq.data(), d_dyq, h_dyq.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+        uninj_err = 0.0f;
+        for (size_t i = 0u; i < h_pbus0.size(); ++i) {
+            float e = fabsf(h_pbus_rec[i] - h_pbus0[i]);
+            if (e > uninj_err) uninj_err = e;
+        }
+        bool pad_zero_ok = true;
+        const uint32_t active_qkv = 2u * dk_fd + db_fd + G_fd;
+        for (uint32_t p = 0u; p < T_fd && pad_zero_ok; ++p) {
+            for (uint32_t c = active_qkv; c < out_qkv_fd; ++c) {
+                if (h_dyq[(size_t)p * out_qkv_fd + c] != 0.0f) { pad_zero_ok = false; break; }
+            }
+        }
+
+        /* Sample central FD across early, mid, & late segments (segments 0, 1, 2!) */
+        const size_t probe_idx[] = {
+            0u  * out_qkv_fd + 3u,
+            5u  * out_qkv_fd + 70u,
+            13u * out_qkv_fd + dk_fd + 5u,
+            21u * out_qkv_fd + dk_fd + 80u,
+            17u * out_qkv_fd + 2u * dk_fd + 17u,
+            31u * out_qkv_fd + 2u * dk_fd + 90u,
+            9u  * out_qkv_fd + 2u * dk_fd + db_fd + 0u,
+            29u * out_qkv_fd + 2u * dk_fd + db_fd + 1u
+        };
+        const float eps_fd = 1e-3f;
+        double num_err_sq = 0.0, ref_sq = 0.0;
+        for (size_t k = 0u; k < sizeof(probe_idx) / sizeof(probe_idx[0]); ++k) {
+            size_t idx = probe_idx[k];
+            std::vector<float> yp = h_yq, ym = h_yq;
+            yp[idx] += eps_fd;
+            ym[idx] -= eps_fd;
+            double fd = (eval_inner_loss(yp) - eval_inner_loss(ym)) / (2.0 * (double)eps_fd);
+            double an = (double)h_dyq[idx];
+            num_err_sq += (an - fd) * (an - fd);
+            ref_sq     += fd * fd;
+        }
+        fd_in_rel = (ref_sq > 1e-12) ? sqrt(num_err_sq / ref_sq) : 1.0;
+        fd_wy_rel = fd_in_rel;
+        ok_b = (pad_zero_ok && uninj_err < 1e-5f && scar_isfinite_f64(fd_in_rel) && fd_in_rel < 2e-3);
+
+        cudaFree(d_yq); cudaFree(d_surp); cudaFree(d_q); cudaFree(d_k); cudaFree(d_v); cudaFree(d_bet);
+        cudaFree(d_w0); cudaFree(d_wt); cudaFree(d_wy); cudaFree(d_pbus); cudaFree(d_gpbus); cudaFree(d_gwy);
+        cudaFree(d_dq); cudaFree(d_dk); cudaFree(d_dv); cudaFree(d_dbet); cudaFree(d_dyq); cudaFree(d_ckpt);
+        cudaFree(d_poff); cudaFree(d_tpul);
+    }
+
+    /* 11.19c: 7-Axis Isometric Promotion (d=128,M=4,L_mem=2 -> d=192,M=6,L_mem=4) Day-0 0-Shock + Step-1 Non-Zero Wakeup */
+    if (ok_a) {
+        ScarTitanCudaEngine* eg = nullptr;
+        if (scar_titan_cuda_load_plastic_v9(p_grow, nullptr, 4u, 0u, &eg) == 0 && eg != nullptr) {
+            ScarBusStateO1 sg = {};
+            if (scar_titan_cuda_bus_state_init(eg, B_seq, &sg) == 0) {
+                const size_t sg_init = sg.total_allocated_bytes;
+                std::vector<float> log_grow_d0(log_n, 0.0f);
+                if (scar_titan_cuda_forward_sequence(eg, &sg, seq.data(), B_seq, T_seq, log_grow_d0.data(), nullptr, nullptr, nullptr) == 0 &&
+                    sg.total_allocated_bytes == sg_init) {
+                    cos_iso_day0 = scar_test_cos_strict_f64(log_cu_base.data(), log_grow_d0.data(), log_n);
+                    max_iso_diff = 0.0f;
+                    for (size_t i = 0u; i < log_n; ++i) {
+                        float dfv = fabsf(log_cu_base[i] - log_grow_d0[i]);
+                        if (dfv > max_iso_diff) max_iso_diff = dfv;
+                    }
+                }
+                scar_titan_cuda_bus_state_free(&sg);
+            }
+
+            /* Step-1 training on promoted d=192 M=6 L_mem=4 crystal & verify new stage + new head wake up! */
+            ScarBusStateO1 st_tr = {};
+            uint8_t* h_pin = nullptr;
+            if (scar_titan_cuda_bus_state_init(eg, B_seq, &st_tr) == 0 &&
+                scar_titan_cuda_alloc_pinned(seq.size(), (void**)&h_pin) == 0) {
+                const size_t st_init = st_tr.total_allocated_bytes;
+                memcpy(h_pin, seq.data(), seq.size());
+                int trc = scar_titan_cuda_train_step_no_grad(eg, &st_tr, h_pin, nullptr, B_seq, T_seq, 0.05f, 0.02f, 1, 1);
+                ScarTitanStepMetrics m1 = {};
+                if (trc == 0 && scar_titan_cuda_flush_metrics(eg, &m1) == 0 &&
+                    st_tr.total_allocated_bytes == st_init &&
+                    scar_isfinite_f32(m1.loss_total) && m1.loss_tsallis_cap >= 0.0f &&
+                    scar_titan_cuda_anneal_and_export_v9(eg, p_step1) == 0) {
+                    /* Compare exported step-1 crystal vs Day-0 promoted crystal:
+                     * verify at least one newly added CYCLE_MEM_QKV stage (gamma_scar != 0 or codes changed) AND new head h=2 woke up! */
+                    ScarMmapView mv0 = {nullptr, 0, -1, 0}, mv1 = {nullptr, 0, -1, 0};
+                    if (scar_mmap_open(p_grow, 0, &mv0) == 0 && scar_mmap_open(p_step1, 0, &mv1) == 0) {
+                        const uint8_t* b0 = (const uint8_t*)mv0.base_ptr;
+                        const uint8_t* b1 = (const uint8_t*)mv1.base_ptr;
+                        ScarFieldHeaderV9 h0, h1;
+                        memcpy(&h0, b0, sizeof(h0));
+                        memcpy(&h1, b1, sizeof(h1));
+                        const ScarTensorDescV9* d0 = (const ScarTensorDescV9*)(const void*)(b0 + h0.desc_offset);
+                        const ScarTensorDescV9* d1 = (const ScarTensorDescV9*)(const void*)(b1 + h1.desc_offset);
+                        for (uint32_t m = 1u; m < h1.num_cycles; ++m) {
+                            const ScarTensorDescV9* t0 = scar_sfield_v9_find_desc(d0, h0.num_descriptors, (uint16_t)SCAR_LID_CYCLE_MEM_QKV_E8(m));
+                            const ScarTensorDescV9* t1 = scar_sfield_v9_find_desc(d1, h1.num_descriptors, (uint16_t)SCAR_LID_CYCLE_MEM_QKV_E8(m));
+                            if (!t0 || !t1) continue;
+                            const uint8_t* c0 = b0 + t0->byte_offset;
+                            const uint8_t* c1 = b1 + t1->byte_offset;
+                            const size_t row_bytes = (size_t)(t1->cols >> 3);
+                            if (t0->gamma_scar == 0.0f) {
+                                /* Newly added inner stage (vacuum V on Day 0) */
+                                if (fabsf(t1->gamma_scar) > 0.0f || memcmp(c0, c1, (size_t)t1->byte_len) != 0) {
+                                    woke_new_stage = 1;
+                                }
+                            } else {
+                                /* Expanded existing inner stage: check new head h=2 V-rows [2*dk + 2*64 .. 2*dk + 3*64) in E8 or TB */
+                                const uint32_t v_h2_row0 = 2u * h1.d_key + 2u * SCAR_MH_HEAD_DIM;
+                                if (v_h2_row0 + SCAR_MH_HEAD_DIM <= t1->rows) {
+                                    const uint8_t* v0_h2 = c0 + (size_t)v_h2_row0 * row_bytes;
+                                    const uint8_t* v1_h2 = c1 + (size_t)v_h2_row0 * row_bytes;
+                                    if (memcmp(v0_h2, v1_h2, (size_t)SCAR_MH_HEAD_DIM * row_bytes) != 0) {
+                                        woke_new_head = 1;
+                                    }
+                                    const ScarTensorDescV9* tb0 = scar_sfield_v9_find_desc(d0, h0.num_descriptors, (uint16_t)SCAR_LID_CYCLE_MEM_QKV_TB(m));
+                                    const ScarTensorDescV9* tb1 = scar_sfield_v9_find_desc(d1, h1.num_descriptors, (uint16_t)SCAR_LID_CYCLE_MEM_QKV_TB(m));
+                                    if (tb0 && tb1 && tb0->rank > 0u && tb1->rank == tb0->rank) {
+                                        const size_t tb_rb = (size_t)scar_ternary_row_bytes(tb1->rank);
+                                        if (memcmp(b0 + tb0->byte_offset + (size_t)v_h2_row0 * tb_rb,
+                                                   b1 + tb1->byte_offset + (size_t)v_h2_row0 * tb_rb,
+                                                   (size_t)SCAR_MH_HEAD_DIM * tb_rb) != 0) {
+                                            woke_new_head = 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        /* SOV-MH4-01: Verify Stage-0 BUS_QKV_E8 newly expanded head h=2 (Q, K, V) also woke up on Step 1! */
+                        const ScarTensorDescV9* bq0 = scar_sfield_v9_find_desc(d0, h0.num_descriptors, SCAR_LID_BUS_QKV_E8);
+                        const ScarTensorDescV9* bq1 = scar_sfield_v9_find_desc(d1, h1.num_descriptors, SCAR_LID_BUS_QKV_E8);
+                        if (bq0 && bq1 && bq1->rows >= 2u * h1.d_key + 3u * SCAR_MH_HEAD_DIM) {
+                            const size_t bq_rb = (size_t)(bq1->cols >> 3);
+                            const size_t h_bytes = (size_t)SCAR_MH_HEAD_DIM * bq_rb;
+                            const uint8_t* bc0 = b0 + bq0->byte_offset;
+                            const uint8_t* bc1 = b1 + bq1->byte_offset;
+                            const uint32_t q_h2 = 2u * SCAR_MH_HEAD_DIM;
+                            const uint32_t k_h2 = h1.d_key + 2u * SCAR_MH_HEAD_DIM;
+                            const uint32_t v_h2 = 2u * h1.d_key + 2u * SCAR_MH_HEAD_DIM;
+                            int q_nz = (memcmp(bc0 + (size_t)q_h2 * bq_rb, bc1 + (size_t)q_h2 * bq_rb, h_bytes) != 0);
+                            int k_nz = (memcmp(bc0 + (size_t)k_h2 * bq_rb, bc1 + (size_t)k_h2 * bq_rb, h_bytes) != 0);
+                            int v_nz = (memcmp(bc0 + (size_t)v_h2 * bq_rb, bc1 + (size_t)v_h2 * bq_rb, h_bytes) != 0);
+                            if (!v_nz) {
+                                const ScarTensorDescV9* btb0 = scar_sfield_v9_find_desc(d0, h0.num_descriptors, SCAR_LID_BUS_QKV_TERN_B);
+                                const ScarTensorDescV9* btb1 = scar_sfield_v9_find_desc(d1, h1.num_descriptors, SCAR_LID_BUS_QKV_TERN_B);
+                                if (btb0 && btb1 && btb0->rank > 0u && btb1->rank == btb0->rank) {
+                                    const size_t tb_rb = (size_t)scar_ternary_row_bytes(btb1->rank);
+                                    v_nz = (memcmp(b0 + btb0->byte_offset + (size_t)v_h2 * tb_rb,
+                                                   b1 + btb1->byte_offset + (size_t)v_h2 * tb_rb,
+                                                   (size_t)SCAR_MH_HEAD_DIM * tb_rb) != 0);
+                                }
+                            }
+                            if (q_nz && k_nz && v_nz) woke_stage0_head = 1;
+                        }
+                    }
+                    if (mv0.base_ptr) scar_mmap_close(&mv0);
+                    if (mv1.base_ptr) scar_mmap_close(&mv1);
+
+                    /* Export round-trip parity: live plastic eg vs reloaded crystal p_step1 */
+                    ScarTitanCudaEngine* ec = nullptr;
+                    if (scar_titan_cuda_load_crystal_mmap(p_step1, nullptr, &ec) == 0 && ec != nullptr) {
+                        ScarBusStateO1 s_live = {}, s_crys = {};
+                        std::vector<float> l_live(log_n), l_crys(log_n);
+                        if (scar_titan_cuda_bus_state_init(eg, B_seq, &s_live) == 0 &&
+                            scar_titan_cuda_bus_state_init(ec, B_seq, &s_crys) == 0 &&
+                            scar_titan_cuda_forward_sequence(eg, &s_live, seq.data(), B_seq, T_seq, l_live.data(), nullptr, nullptr, nullptr) == 0 &&
+                            scar_titan_cuda_forward_sequence(ec, &s_crys, seq.data(), B_seq, T_seq, l_crys.data(), nullptr, nullptr, nullptr) == 0) {
+                            cos_exp_rt = scar_test_cos_strict_f64(l_live.data(), l_crys.data(), log_n);
+                        }
+                        scar_titan_cuda_bus_state_free(&s_live);
+                        scar_titan_cuda_bus_state_free(&s_crys);
+                        scar_titan_cuda_free(ec);
+                    }
+                }
+            }
+            if (h_pin) scar_titan_cuda_free_pinned(h_pin);
+            scar_titan_cuda_bus_state_free(&st_tr);
+            scar_titan_cuda_free(eg);
+
+            ok_c = (scar_isfinite_f64(cos_iso_day0) && cos_iso_day0 > 0.999999 && max_iso_diff < 1e-5f &&
+                    woke_new_stage != 0 && woke_new_head != 0 && woke_stage0_head != 0 &&
+                    scar_isfinite_f64(cos_exp_rt) && cos_exp_rt > 0.999999);
+        }
+    }
+
+    /* 11.19d: reset_lanes_async zeroes lane 1 across w_fast & ALL w_fast_inner slabs + Online RRR on MH4 */
+    if (ok_a) {
+        ScarTitanCudaEngine* er = nullptr;
+        if (uscar_v2_create_file(p_uscar, 192u, 192u, 8u, 8u, 4u) == 0 &&
+            scar_titan_cuda_load_plastic_v9(p_grow, p_uscar, 4u, 0u, &er) == 0 && er != nullptr) {
+            ScarBusStateO1 sr = {};
+            if (scar_titan_cuda_bus_state_init(er, 2u, &sr) == 0) {
+                /* Populate w_fast and w_fast_inner with non-zero values for both lanes, then reset lane 1 only */
+                const size_t wf_lane_fl = (size_t)sr.d_bus * (size_t)SCAR_MH_HEAD_DIM;
+                const uint32_t n_in = (sr.num_mem_stages > 1u) ? (sr.num_mem_stages - 1u) : 0u;
+                std::vector<float> ones_wf(2u * wf_lane_fl, 1.25f);
+                std::vector<float> ones_in((size_t)n_in * 2u * wf_lane_fl, 0.75f);
+                cudaMemcpy(sr.w_fast, ones_wf.data(), ones_wf.size() * sizeof(float), cudaMemcpyHostToDevice);
+                if (n_in > 0u) {
+                    cudaMemcpy(sr.w_fast_inner, ones_in.data(), ones_in.size() * sizeof(float), cudaMemcpyHostToDevice);
+                }
+                const uint8_t mask[2] = {0u, 1u};
+                bool rst_ok = false;
+                if (scar_titan_cuda_bus_state_reset_lanes_async(er, &sr, mask, 2u) == 0) {
+                    cudaDeviceSynchronize();
+                    std::vector<float> chk_wf(2u * wf_lane_fl, -1.0f);
+                    std::vector<float> chk_in((size_t)n_in * 2u * wf_lane_fl, -1.0f);
+                    cudaMemcpy(chk_wf.data(), sr.w_fast, chk_wf.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                    if (n_in > 0u) cudaMemcpy(chk_in.data(), sr.w_fast_inner, chk_in.size() * sizeof(float), cudaMemcpyDeviceToHost);
+                    rst_ok = (fabsf(chk_wf[0] - 1.25f) < 1e-6f && chk_wf[wf_lane_fl] == 0.0f && chk_wf[2u * wf_lane_fl - 1u] == 0.0f);
+                    for (uint32_t l = 0u; l < n_in && rst_ok; ++l) {
+                        size_t base_l = (size_t)l * 2u * wf_lane_fl;
+                        if (fabsf(chk_in[base_l] - 0.75f) >= 1e-6f ||
+                            chk_in[base_l + wf_lane_fl] != 0.0f ||
+                            chk_in[base_l + 2u * wf_lane_fl - 1u] != 0.0f) {
+                            rst_ok = false;
+                        }
+                    }
+                }
+                /* Trigger Online RRR on MH4 (w_fast lane 0 has high Frobenius norm 1.25 -> rho_E > 0.15!) */
+                bool rrr_ok = false;
+                std::vector<float> l_rrr(log_n, 0.0f);
+                if (scar_titan_cuda_forward_sequence(er, &sr, seq.data(), 2u, T_seq, l_rrr.data(), nullptr, nullptr, nullptr) == 0 &&
+                    scar_test_all_finite_f32(l_rrr.data(), log_n)) {
+                    uint32_t h_drains[2] = {0u, 0u};
+                    cudaMemcpy(h_drains, sr.rrr_drain_count, 2u * sizeof(uint32_t), cudaMemcpyDeviceToHost);
+                    rrr_ok = (h_drains[0] >= 1u);
+                }
+                ok_d = rst_ok && rrr_ok;
+            }
+            scar_titan_cuda_bus_state_free(&sr);
+            scar_titan_cuda_free(er);
+        }
+    }
+
+    /* 11.19e: Titan-1024-MH4 (d=1024, H=16, L_mem=4, E=64, K=2, r_m=8) Arena Budget Proof (B=8, T=2048 <= 14 GiB) */
+    {
+        ScarEngineConfig cm;
+        scar_default_config(&cm, 1024u);
+        cm.d_key = 1024u; cm.num_subspaces = 16u;
+        cm.num_cycles = 4u; /* O(1) in M, L_mem=4 exercises full Branch A inner-MH sub-union! */
+        cm.base_rank = 4u; cm.scar_rank = 16u;
+        cm.num_mos_experts = 64u; cm.mos_top_k = 2u; cm.mos_rank = 8u;
+        cm.enable_point_3d = 0u; cm.lean_mode = 0u;
+        cm.enable_scache_mh = 1u; cm.num_mem_stages = 4u;
+        ScarTitanCudaEngine* em = nullptr;
+        if (scar_titan_cuda_init_from_t0(&cm, (const uint8_t*)seed, seed_len, nullptr, &em) == 0 && em != nullptr) {
+            est_titan1024_mh4 = scar_titan_cuda_estimate_train_arena_bytes(em, 8u, 2048u);
+            scar_titan_cuda_free(em);
+        }
+        const size_t kGiB = 1024ULL * 1024ULL * 1024ULL;
+        ok_e = (est_titan1024_mh4 > 0u && est_titan1024_mh4 <= 14ULL * kGiB);
+    }
+
+    unlink(p_base); unlink(p_grow); unlink(p_step1); unlink(p_uscar);
+    const double kGiBd = 1024.0 * 1024.0 * 1024.0;
+    SCAR_VERIFY(ok_a && ok_b && ok_c && ok_d && ok_e,
+                "11.19 Gate Iso-MH4 CUDA (cpu==cu=%d cos=%.7f | fd=%d rel=%.2e uninj=%.2e | iso=%d d0=%.7f diff=%.2e wake=(%d,%d,%d) rt=%.7f | rst+rrr=%d | t1024mh4_B8=%.2fG[%d])",
+                ok_a ? 1 : 0, cos_cpu_cuda, ok_b ? 1 : 0, fd_wy_rel, uninj_err,
+                ok_c ? 1 : 0, cos_iso_day0, max_iso_diff, woke_new_stage, woke_new_head, woke_stage0_head, cos_exp_rt,
+                ok_d ? 1 : 0, (double)est_titan1024_mh4 / kGiBd, ok_e ? 1 : 0);
+}
+
 int main(void) {
     printf("========================================================================\n");
-    printf("  Sovereign Titan CUDA C++20 Verification Suite (Phases 2-5, Gates 1-11.18)\n");
+    printf("  Sovereign Titan CUDA C++20 Verification Suite (Phases 2-5, Gates 1-11.19)\n");
     printf("========================================================================\n");
 
     int dev_count = 0;
@@ -11721,6 +12142,7 @@ int main(void) {
     run_gate11_16_wave6a_cuda_fd();
     run_gate11_17_titan_phase1_cuda();
     run_gate11_18_pulse_chunking_m514a_cuda();
+    run_gate11_19_iso_mh4_cuda();
 
     printf("\n========================================================================\n");
     printf("  Summary: %d PASSED, %d FAILED\n", g_checks_passed, g_checks_failed);

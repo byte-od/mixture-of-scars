@@ -49,7 +49,7 @@ extern "C" {
 #define SCAR_LID_POINT3D_VEL_TB     222u  /* 2-bit [64, (r_s + 3)/4] */
 
 /* Per Macro-Cycle m in [0 .. num_cycles-1], base = 300 + m * 32.
- * SCAR_MAX_MACRO_CYCLES (2038u, single-source in scar_api.h) guarantees 300 + (m * 32) + 25 <= 65509 <= 65535. */
+ * SCAR_MAX_MACRO_CYCLES (2038u, single-source in scar_api.h) guarantees 300 + (m * 32) + 28 <= 65512 <= 65535. */
 #ifndef SCAR_MAX_MOS_EXPERTS
 #define SCAR_MAX_MOS_EXPERTS        65535u
 #endif
@@ -239,11 +239,20 @@ SCAR_HD int scar_validate_exec_thresholds_strict(
 #define SCAR_LID_MIX_F_TA(m)        (SCAR_CYCLE_BASE(m) + 24u)  /* 2-bit [r_s, (d_world + d_bus)/4] */
 #define SCAR_LID_MIX_F_TB(m)        (SCAR_CYCLE_BASE(m) + 25u)  /* 2-bit [d_form, (r_s + 3)/4] */
 
+/* Optional Interleaved Multi-Head SCache Pure-WY Stage per cycle m in [1 .. num_cycles-1] (SCAR_SFIELD_FLAG_SCACHE_MH) */
+#define SCAR_LID_CYCLE_MEM_QKV_E8(m) (SCAR_CYCLE_BASE(m) + 26u) /* E8 [out_qkv, d_form + d_world] */
+#define SCAR_LID_CYCLE_MEM_QKV_TA(m) (SCAR_CYCLE_BASE(m) + 27u) /* 2-bit [r_s, (d_form + d_world)/4] */
+#define SCAR_LID_CYCLE_MEM_QKV_TB(m) (SCAR_CYCLE_BASE(m) + 28u) /* 2-bit [out_qkv, (r_s + 3)/4] */
+
 /* ADV-03 single-source predicate: returns 1 for primary required E8 operators (BUS_QKV_E8,
- * FLOW_F_E8(m), FLOW_W_E8(m)) that MUST carry scar_rank >= 1 on disk (AGENTS.md §4.1). */
+ * FLOW_F_E8(m), FLOW_W_E8(m), CYCLE_MEM_QKV_E8(m)) that MUST carry scar_rank >= 1 on disk (AGENTS.md §4.1). */
 SCAR_HD int scar_sfield_v9_is_primary_e8_lid(uint16_t lid) {
-    return (lid == (uint16_t)SCAR_LID_BUS_QKV_E8) ||
-           (lid >= 300u && (((lid - 300u) & 31u) == 0u || ((lid - 300u) & 31u) == 10u));
+    if (lid == (uint16_t)SCAR_LID_BUS_QKV_E8) return 1;
+    if (lid >= 300u) {
+        uint32_t off = (uint32_t)(lid - 300u) & 31u;
+        return (off == 0u || off == 10u || off == 26u) ? 1 : 0;
+    }
+    return 0;
 }
 
 /* ============================================================================
@@ -273,6 +282,10 @@ SCAR_HD void scar_encode_tau4(float tau_val, float out4[4]) {
 /* Canonical 16-channel cyclic subspace-to-bus channel map (preserves lossless isometric width expansion!) */
 SCAR_HD uint32_t scar_wy_bus_channel(uint32_t db, uint32_t G, uint32_t d_sub, uint32_t g, uint32_t s) {
     return scar_core_wy_bus_channel(db, G, d_sub, g, s);
+}
+
+SCAR_HD uint32_t scar_wy_bus_channel_ex(uint32_t db, uint32_t G, uint32_t d_sub, uint32_t g, uint32_t s, int is_mh) {
+    return scar_core_wy_bus_channel_ex(db, G, d_sub, g, s, is_mh);
 }
 
 /* Exact bijection inverse of scar_wy_bus_channel: maps bus channel b_ch -> physical w_fast row gs = g * d_sub + s */

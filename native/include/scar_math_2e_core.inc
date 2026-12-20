@@ -230,6 +230,8 @@
 #define SCAR_WY_DECAY_SLOPE_F32               0.02f
 #define SCAR_WY_GAMMA_MIN_F32                 0.5f
 #define SCAR_WY_GAMMA_MAX_F32                 1.0f
+#define SCAR_MH_HEAD_DIM                      64u
+#define SCAR_MH_STAGE_RES_SCALE_F32           0.5f
 #define SCAR_WY_BETA_BASE_F32                 0.15f
 #define SCAR_WY_BETA_SPAN_F32                 0.85f
 #define SCAR_KEY_1HOP_CUR_W_F32               0.72f
@@ -625,8 +627,47 @@ SCAR_M2E_FN float scar_core_adaptive_cap_temp_f32(float head_temp, float cap_gai
     return scar_core_sanitize_f32(ht / (1.0f + cg / (1.0f + SCAR_CAP_MARGIN_SLOPE_F32 * mm)));
 }
 
-/* Single-source SCache Chunkwise WY multi-timescale gamma_i(g) [0.5, 2.0], write beta, bus channel,
- * dimension-scaled Ring/Biorth cones, dimension-invariant RRR energy denominator & ProperTime */
+/* Single-source SCache Chunkwise WY multi-timescale gamma_i(g) [0.5, 1.0], Multi-Head Block-Diagonal
+ * (H = db/64, d_sub = d_k_head = 64, log-spaced tau_h in [4..8192] indexed by h & 15), write beta,
+ * bus channel, Ring write gate, interleaved memory stage placement & ProperTime */
+SCAR_M2E_FN int scar_core_mh_geometry_valid(SCAR_M2E_U32 db, SCAR_M2E_U32 dk, SCAR_M2E_U32 G) {
+    return (db >= (SCAR_M2E_U32)SCAR_MH_HEAD_DIM &&
+            (db & ((SCAR_M2E_U32)SCAR_MH_HEAD_DIM - (SCAR_M2E_U32)1u)) == (SCAR_M2E_U32)0u &&
+            dk == db &&
+            G == (db >> (SCAR_M2E_U32)6u)) ? 1 : 0;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_wy_head_key_dim(SCAR_M2E_U32 dk, int is_mh) {
+    return (is_mh != 0) ? (SCAR_M2E_U32)SCAR_MH_HEAD_DIM : dk;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_wy_head_key_off(SCAR_M2E_U32 g, int is_mh) {
+    return (is_mh != 0) ? (g * (SCAR_M2E_U32)SCAR_MH_HEAD_DIM) : (SCAR_M2E_U32)0u;
+}
+
+/* Compile-time 16-entry log-spaced Multi-Head WY decay slope LUT: slope[i] = 0.25 * 2^(-11*i/15), tau in [4..8192].
+ * Indexed by (g & 15u) so 7-axis isometric width expansion H: 16 -> 24 -> 32 is 0-ULP invariant! */
+SCAR_M2E_FN float scar_core_wy_mh_decay_slope_f32(SCAR_M2E_U32 g) {
+    switch (g & (SCAR_M2E_U32)15u) {
+        case 0u:  return 0.25000000f;
+        case 1u:  return 0.15035494f;
+        case 2u:  return 0.09042646f;
+        case 3u:  return 0.05438411f;
+        case 4u:  return 0.03270768f;
+        case 5u:  return 0.01967105f;
+        case 6u:  return 0.01183056f;
+        case 7u:  return 0.00711513f;
+        case 8u:  return 0.00427918f;
+        case 9u:  return 0.00257358f;
+        case 10u: return 0.00154780f;
+        case 11u: return 0.00093088f;
+        case 12u: return 0.00055985f;
+        case 13u: return 0.00033671f;
+        case 14u: return 0.00020250f;
+        default:  return 0.0001220703125f;
+    }
+}
+
 SCAR_M2E_FN float scar_core_wy_decay_slope_g_f32(SCAR_M2E_U32 g, SCAR_M2E_U32 G) {
     if (G <= (SCAR_M2E_U32)1u || g == (SCAR_M2E_U32)0u) return SCAR_WY_DECAY_SLOPE_F32;
     SCAR_M2E_U32 sh = (g < (SCAR_M2E_U32)4u) ? g : (SCAR_M2E_U32)4u;
@@ -634,12 +675,20 @@ SCAR_M2E_FN float scar_core_wy_decay_slope_g_f32(SCAR_M2E_U32 g, SCAR_M2E_U32 G)
     return SCAR_WY_DECAY_SLOPE_F32 * scale;
 }
 
-SCAR_M2E_FN float scar_core_wy_gamma_g_f32(float beta, SCAR_M2E_U32 g, SCAR_M2E_U32 G) {
-    float slope = scar_core_wy_decay_slope_g_f32(g, G);
+SCAR_M2E_FN float scar_core_wy_decay_slope_ex_f32(SCAR_M2E_U32 g, SCAR_M2E_U32 G, int is_mh) {
+    return (is_mh != 0) ? scar_core_wy_mh_decay_slope_f32(g) : scar_core_wy_decay_slope_g_f32(g, G);
+}
+
+SCAR_M2E_FN float scar_core_wy_gamma_ex_f32(float beta, SCAR_M2E_U32 g, SCAR_M2E_U32 G, int is_mh) {
+    float slope = scar_core_wy_decay_slope_ex_f32(g, G, is_mh);
     float gm = 1.0f - slope * scar_core_sanitize_f32(beta);
     if (gm < SCAR_WY_GAMMA_MIN_F32) return SCAR_WY_GAMMA_MIN_F32;
     if (gm > SCAR_WY_GAMMA_MAX_F32) return SCAR_WY_GAMMA_MAX_F32;
     return gm;
+}
+
+SCAR_M2E_FN float scar_core_wy_gamma_g_f32(float beta, SCAR_M2E_U32 g, SCAR_M2E_U32 G) {
+    return scar_core_wy_gamma_ex_f32(beta, g, G, 0);
 }
 
 SCAR_M2E_FN float scar_core_wy_gamma_f32(float beta) {
@@ -670,6 +719,39 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_wy_bus_channel(
             (db % ((SCAR_M2E_U32)16u * G)) == (SCAR_M2E_U32)0u)
         ? (((s >> (SCAR_M2E_U32)4u) * ((SCAR_M2E_U32)16u * G)) + g * (SCAR_M2E_U32)16u + (s & (SCAR_M2E_U32)15u))
         : (g * d_sub + s);
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_wy_bus_channel_ex(
+    SCAR_M2E_U32 db,
+    SCAR_M2E_U32 G,
+    SCAR_M2E_U32 d_sub,
+    SCAR_M2E_U32 g,
+    SCAR_M2E_U32 s,
+    int is_mh
+) {
+    return (is_mh != 0) ? (g * d_sub + s) : scar_core_wy_bus_channel(db, G, d_sub, g, s);
+}
+
+/* Single-source SlidingRing write gate: MH decouples SlidingRing writes from Gate G0 s1_g0_theta */
+SCAR_M2E_FN int scar_core_ring_should_write_f32(float surp, float s1_g0_theta, int is_mh) {
+    return (is_mh != 0) ? 1 : ((scar_core_sanitize_f32(surp) >= s1_g0_theta) ? 1 : 0);
+}
+
+/* Single-source T=0 interleaved inner MH-WY stage placement: m_l = (l * M) / L_mem for l = 1 .. L_mem - 1 */
+SCAR_M2E_FN int scar_core_cycle_has_interleaved_mem(
+    SCAR_M2E_U32 m,
+    SCAR_M2E_U32 num_cycles,
+    SCAR_M2E_U32 num_mem_stages
+) {
+    if (num_mem_stages <= (SCAR_M2E_U32)1u || num_cycles <= (SCAR_M2E_U32)1u ||
+        num_mem_stages > num_cycles || m == (SCAR_M2E_U32)0u || m >= num_cycles) {
+        return 0;
+    }
+    for (SCAR_M2E_U32 l = (SCAR_M2E_U32)1u; l < num_mem_stages; ++l) {
+        SCAR_M2E_U32 m_l = (l * num_cycles) / num_mem_stages;
+        if (m_l == m) return 1;
+    }
+    return 0;
 }
 
 SCAR_M2E_FN float scar_core_biorth_hgate_f32(float max_cos) {

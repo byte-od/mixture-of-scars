@@ -1,6 +1,6 @@
 # Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`79` Estado 1 + `33` Estado 2 = `112` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`80` Estado 1 + `33` Estado 2 = `113` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
@@ -86,6 +86,7 @@
 | `msl_e8_gemm_fwht64_tile_tg` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template único `<EmitHalf>` `FWHT-64` por tile + normalização `2^E` por bloco-64 em `half2` (`3×` em MSL) |
 | `msl_e8_gemm_a_tern_accum_tg` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template único `<ZPtr>` acumulador `A_tern @ s_xrot` (SRAM `s_ztern` + device `pre_ztern`, `3×` em MSL) |
 | `msl_e8_gemm_b_tern_accum_tile` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Epílogo único `B_tern @ s_ztern` compartilhado por GEMM fundido e consumidor pré-estagiado (`3×` em MSL) |
+| `msl_unit64_simd_pair` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Normalização `unit_2e` 64-dim em 1 SIMD group (`0 B` SRAM, extreme-safe, `5×` em `SCache MH` / `inner WY` / `Ghost-Jump`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

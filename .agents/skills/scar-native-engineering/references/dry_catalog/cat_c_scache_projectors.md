@@ -1,6 +1,6 @@
 # Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`101` Estado 1 + `37` Estado 2 = `138` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`119` Estado 1 + `39` Estado 2 = `158` símbolos (`0` Estado 3)**
 
 ## Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
@@ -108,6 +108,24 @@
 | `scar_dev_find_batch_for_pulse` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Busca binária upper-bound `p -> b` em `d_pulse_offsets` imune a batches vazios/offsets negativos e fail-closed `B` (`5×` em `scache_uscar_rrr.cu`) |
 | `SCAR_V1_NULLSPACE_RIDGE_ALPHA_F64` | `native/include/scar_math_2e.h` | C11 / CUDA | Coeficiente escala-invariante `1e-2` do projetor nulo Kalman `V1` (`lambda_eff = alpha * tr(C) / 64`) |
 | `scar_block64_nullspace_projector_from_cov_f32` | `native/include/scar_operator_core.h` | C11 (`libscar_codec`, `scar_lean_cpu.c`) | Projetor nulo Kalman Block-64 escala-invariante `2^E`-prescaled Cholesky (`5.6e-41f .. FLT_MAX`) |
+| `SCAR_MH_HEAD_DIM` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Dimensão fixa por cabeça `64u` do `SCache` Multi-Head Block-Diagonal (`M5.14b`) |
+| `SCAR_MH_STAGE_RES_SCALE_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Escala residual `0.5f` dos estágios internos intercalados `Pure-MH-WY` (`M5.14b`) |
+| `scar_core_mh_geometry_valid` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Validador único fail-closed `d_bus == d_key == G * 64` do modo `SCACHE_MH` (`M5.14b`) |
+| `scar_core_wy_head_key_dim` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura de chave por cabeça (`64u` em MH, `d_key` em legado) compartilhada por C99/Metal/CUDA (`M5.14b`) |
+| `scar_core_wy_head_key_off` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset de chave por cabeça (`g * 64u` em MH, `0u` em legado) compartilhado por C99/Metal/CUDA (`M5.14b`) |
+| `scar_core_wy_decay_slope_ex_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Seletor único de inclinação `WY` (MH LUT-16 vs legado multi-escala, `M5.14b`) |
+| `scar_core_wy_gamma_ex_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Retenção contrativa `WY` unificada MH (`tau in [4..8192]`) vs legado (`M5.14b`) |
+| `scar_core_wy_bus_channel_ex` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Mapeamento único `(g, s) -> canal` contíguo (`g*64+s`) em MH vs intercalado em legado (`M5.14b`) |
+| `scar_core_ring_should_write_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Predicado unificado de escrita no `SlidingRing` (`M5.14b`, C99/Metal/CUDA) |
+| `scar_wy_bus_channel_ex` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Wrapper C/C++/CUDA de `scar_core_wy_bus_channel_ex` (`M5.14b`) |
+| `scar_dev_warp_unit64_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Normalização unitária `2^E` warp-level 64-dim em registradores (`0` SMEM, `0` ponteiros, Lei 6 pura; `7×` em `scache_uscar_rrr.cu` + `uvv_titan_engine.cu`) |
+| `scar_dev_warp_unit64_bwd_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Pullback analítico unitário `2^E` warp-level 64-dim em registradores (`0` SMEM, `0` ponteiros, Lei 6 pura; `4×` em `scache_uscar_rrr.cu`) |
+| `cuda_bus_concat_hf_hw` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Concatenação `[hf \| hw] -> x_qkv` reutilizável em `scache_uscar_rrr.cu` & `uvv_titan_engine.cu` (`M5.14b`) |
+| `cuda_scache_mh_inner_prep_qkv_fwd` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Preparação QKV (unit_2e por cabeça + sat V + beta) dos estágios internos `Pure-MH-WY` (`M5.14b`) |
+| `cuda_scache_mh_inner_bus_inject_fwd` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Injeção residual `pbus += 0.5 * sat(wy_l)` dos estágios internos `Pure-MH-WY` (`M5.14b`) |
+| `cuda_scache_mh_inner_bus_uninject_and_sat_bwd` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Reversão $\mathcal{O}(1)$ `pbus -= 0.5 * sat(wy_l)` + pullback exato `sat` (`M5.14b`) |
+| `cuda_scache_mh_inner_prep_qkv_bwd` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Pullback analítico QKV (unit_2e por cabeça + sat V + beta) dos estágios internos `Pure-MH-WY` (`M5.14b`) |
+| `cuda_scache_mh_inner_accum_dx_hf_hw` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Acumulação `dx_qkv -> (g_phf, g_phw)` reutilizando `scar_bus_split_dx_qkv_kernel` (`M5.14b`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -149,6 +167,8 @@
 | `SCAR_GHOST_TRANS_LOGIT_W_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_core_ghost_trans_conf_f32`) |
 | `scar_core_ghost_ngram_repeat_score_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (penalidade n-grama/run anti-loop `Ghost-Jump`, `1×` em `scar_core_ghost_penalized_score_f32`) |
 | `SCAR_PROJ_CALIB_BETA_SCALE_F32` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`1×` em `uvv_titan_engine.cu`) |
+| `scar_core_wy_mh_decay_slope_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (LUT periódica 16-entradas log-espaçada $\tau_h \in [4..8192]$, `1×` em `scar_core_wy_decay_slope_ex_f32`) |
+| `scar_core_cycle_has_interleaved_mem` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (regra canônica de posicionamento intercalado dos estágios internos `L_mem`, `1×` em `scar_container.c`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

@@ -100,6 +100,9 @@ struct ScarCudaMacroCycle {
     ScarCudaMosBank     mos_w;
     ScarCudaE8PlasticOp mix_w;
     ScarCudaE8PlasticOp mix_f;
+    ScarCudaE8PlasticOp mem_qkv;
+    int                 has_mem_qkv;
+    uint32_t            mem_stage_idx;
 };
 
 /* Device-resident step metrics buffer (materialized to host ONLY when sync_metrics_to_host != 0 or flush_metrics!) */
@@ -3406,6 +3409,7 @@ static int scar_ensure_engine_atls_ws_for(
             rc = grow_for_op(&eng->cycles[m].flow_w); if (rc != 0) break;
             rc = grow_for_op(&eng->cycles[m].mix_w);  if (rc != 0) break;
             rc = grow_for_op(&eng->cycles[m].mix_f);  if (rc != 0) break;
+            rc = grow_for_op(&eng->cycles[m].mem_qkv); if (rc != 0) break;
         }
     }
     if (eng->e8_accum.atls_ws_bytes > old_bytes) {
@@ -3673,7 +3677,7 @@ static int scar_titan_cuda_load_internal(
         scar_titan_cuda_free(eng);
         return -1;
     }
-
+    uint32_t next_mem_stage = 0u;
     for (uint32_t m = 0; m < M; ++m) {
         ScarCudaMacroCycle* cy = &eng->cycles[m];
         if (scar_alloc_e8_plastic_op(&cy->flow_f, base, sf_mmap.byte_len, descs, nd, (uint16_t)SCAR_LID_FLOW_F_E8(m), (uint16_t)SCAR_LID_FLOW_F_TA(m), (uint16_t)SCAR_LID_FLOW_F_TB(m), eng->cfg.scar_rank, plastic_mode, vb, rf) != 0 ||
@@ -3726,6 +3730,25 @@ static int scar_titan_cuda_load_internal(
         if (cy->mix_w.cols > max_in)  max_in = cy->mix_w.cols;
         if (cy->mix_f.cols > max_in)  max_in = cy->mix_f.cols;
 
+        if (has_desc((uint16_t)SCAR_LID_CYCLE_MEM_QKV_E8(m))) {
+            if (m == 0u || eng->cfg.enable_scache_mh == 0u ||
+                scar_alloc_e8_plastic_op(&cy->mem_qkv, base, sf_mmap.byte_len, descs, nd,
+                    (uint16_t)SCAR_LID_CYCLE_MEM_QKV_E8(m),
+                    (uint16_t)SCAR_LID_CYCLE_MEM_QKV_TA(m),
+                    (uint16_t)SCAR_LID_CYCLE_MEM_QKV_TB(m),
+                    eng->cfg.scar_rank, plastic_mode, vb, rf) != 0 ||
+                cy->mem_qkv.rows != max_qkv_rows ||
+                cy->mem_qkv.cols != df + dw ||
+                cy->mem_qkv.rank_scar != eng->cfg.scar_rank) {
+                scar_mmap_close(&sf_mmap);
+                scar_titan_cuda_free(eng);
+                return -1;
+            }
+            cy->has_mem_qkv   = 1;
+            cy->mem_stage_idx = next_mem_stage++;
+            if (cy->mem_qkv.cols > max_in) max_in = cy->mem_qkv.cols;
+        }
+
         if (eng->cfg.num_mos_experts > 0u) {
             uint32_t E = eng->cfg.num_mos_experts;
             if (scar_alloc_mos_bank(&cy->mos_f, base, sf_mmap.byte_len, descs, nd,
@@ -3753,7 +3776,13 @@ static int scar_titan_cuda_load_internal(
         }
         eng->model_vram_bytes += cy->flow_f.vram_bytes + cy->flow_w.vram_bytes
                                + cy->mix_w.vram_bytes + cy->mix_f.vram_bytes
+                               + cy->mem_qkv.vram_bytes
                                + cy->mos_f.vram_bytes + cy->mos_w.vram_bytes;
+    }
+    if (next_mem_stage != ((eng->cfg.num_mem_stages > 1u) ? (eng->cfg.num_mem_stages - 1u) : 0u)) {
+        scar_mmap_close(&sf_mmap);
+        scar_titan_cuda_free(eng);
+        return -1;
     }
     if (eng->cfg.num_mos_experts > 0u && eng->cfg.mos_rank > 0u &&
         (eng->cfg.mos_top_k == 0u || eng->cfg.mos_top_k > 64u)) {
@@ -3938,7 +3967,7 @@ extern "C" int scar_titan_cuda_set_plasticity_gear(
     if (eng->cfg.num_cycles > 0u && !eng->cycles) return -1;
 
     const uint32_t M = eng->cfg.num_cycles;
-    const size_t num_ops = 3u + 4u * (size_t)M;
+    const size_t num_ops = 3u + 5u * (size_t)M;
     ScarOpGearStage* stages = (ScarOpGearStage*)calloc(num_ops, sizeof(ScarOpGearStage));
     if (!stages) return -1;
 
@@ -3957,9 +3986,11 @@ extern "C" int scar_titan_cuda_set_plasticity_gear(
         if (rc != 0) goto abort_stage;
         rc = scar_stage_op_gear(eng, &cy->flow_w, vernier_bits, fast_scar_rank, eng->step_count + 71ULL + m,  &stages[idx++]);
         if (rc != 0) goto abort_stage;
-        rc = scar_stage_op_gear(eng, &cy->mix_w,  vernier_bits, fast_scar_rank, eng->step_count + 101ULL + m, &stages[idx++]);
+        rc = scar_stage_op_gear(eng, &cy->mix_w,   vernier_bits, fast_scar_rank, eng->step_count + 101ULL + m, &stages[idx++]);
         if (rc != 0) goto abort_stage;
-        rc = scar_stage_op_gear(eng, &cy->mix_f,  vernier_bits, fast_scar_rank, eng->step_count + 131ULL + m, &stages[idx++]);
+        rc = scar_stage_op_gear(eng, &cy->mix_f,   vernier_bits, fast_scar_rank, eng->step_count + 131ULL + m, &stages[idx++]);
+        if (rc != 0) goto abort_stage;
+        rc = scar_stage_op_gear(eng, &cy->mem_qkv, vernier_bits, fast_scar_rank, eng->step_count + 163ULL + m, &stages[idx++]);
         if (rc != 0) goto abort_stage;
     }
 
@@ -4044,8 +4075,9 @@ static int scar_titan_cuda_enqueue_v1_and_projectors_async(
         ScarCudaMacroCycle* cy = &eng->cycles[m];
         rc = scar_consolidate_op_v1(&cy->flow_f, a, eng->stream, &eng->model_vram_bytes); if (rc != 0) return rc;
         rc = scar_consolidate_op_v1(&cy->flow_w, a, eng->stream, &eng->model_vram_bytes); if (rc != 0) return rc;
-        rc = scar_consolidate_op_v1(&cy->mix_w,  a, eng->stream, &eng->model_vram_bytes); if (rc != 0) return rc;
-        rc = scar_consolidate_op_v1(&cy->mix_f,  a, eng->stream, &eng->model_vram_bytes); if (rc != 0) return rc;
+        rc = scar_consolidate_op_v1(&cy->mix_w,   a, eng->stream, &eng->model_vram_bytes); if (rc != 0) return rc;
+        rc = scar_consolidate_op_v1(&cy->mix_f,   a, eng->stream, &eng->model_vram_bytes); if (rc != 0) return rc;
+        rc = scar_consolidate_op_v1(&cy->mem_qkv, a, eng->stream, &eng->model_vram_bytes); if (rc != 0) return rc;
         rc = scar_consolidate_pole_v1(&cy->mos_f.poles, a, eng->stream, &eng->model_vram_bytes); if (rc != 0) return rc;
         rc = scar_consolidate_pole_v1(&cy->mos_w.poles, a, eng->stream, &eng->model_vram_bytes); if (rc != 0) return rc;
     }
@@ -4111,6 +4143,7 @@ extern "C" int scar_titan_cuda_anneal_and_export_v9(
             frc = scar_flush_op_crystal(eng, &cy->flow_w);       if (frc != 0) return frc;
             frc = scar_flush_op_crystal(eng, &cy->mix_w);        if (frc != 0) return frc;
             frc = scar_flush_op_crystal(eng, &cy->mix_f);        if (frc != 0) return frc;
+            frc = scar_flush_op_crystal(eng, &cy->mem_qkv);      if (frc != 0) return frc;
         }
     }
     SCAR_CUDA_CHECK(cudaStreamSynchronize(eng->stream));
@@ -4279,6 +4312,12 @@ extern "C" int scar_titan_cuda_anneal_and_export_v9(
             snprintf(nm2, sizeof(nm2), "mix_f_tb_c%u", m);
             push_e8_op(&cy->mix_f, nm0, nm1, nm2);
         }
+        if (cy->has_mem_qkv && cy->mem_qkv.d_codes_u8 != nullptr) {
+            snprintf(nm0, sizeof(nm0), "mem_qkv_e8_c%u", m);
+            snprintf(nm1, sizeof(nm1), "mem_qkv_ta_c%u", m);
+            snprintf(nm2, sizeof(nm2), "mem_qkv_tb_c%u", m);
+            push_e8_op(&cy->mem_qkv, nm0, nm1, nm2);
+        }
     }
 
     if (export_copy_err) {
@@ -4317,6 +4356,7 @@ extern "C" int scar_titan_cuda_anneal_and_export_v9(
     if (is_lean) flags |= SCAR_SFIELD_FLAG_LEAN_CORE;
     if (eng->cfg.enable_proper_time_phase != 0u) flags |= SCAR_SFIELD_FLAG_PROPER_TIME_SO2;
     if (eng->cfg.enable_mos_dual_cone != 0u && any_mos_experts > 0u) flags |= SCAR_SFIELD_FLAG_MOS_DUAL_CONE;
+    if (eng->cfg.enable_scache_mh != 0u) flags |= SCAR_SFIELD_FLAG_SCACHE_MH;
 
     ScarFieldHeaderV9 hdr;
     memset(&hdr, 0, sizeof(hdr));
@@ -4432,6 +4472,7 @@ extern "C" void scar_titan_cuda_free(ScarTitanCudaEngine* eng) {
             scar_free_e8_plastic_op(&eng->cycles[m].flow_w);
             scar_free_e8_plastic_op(&eng->cycles[m].mix_w);
             scar_free_e8_plastic_op(&eng->cycles[m].mix_f);
+            scar_free_e8_plastic_op(&eng->cycles[m].mem_qkv);
             scar_free_mos_bank(&eng->cycles[m].mos_f);
             scar_free_mos_bank(&eng->cycles[m].mos_w);
         }
@@ -4508,18 +4549,28 @@ extern "C" int scar_titan_cuda_bus_state_reset_lanes_async(
     if (!scar_cuda_validate_bus_state(eng, state, B)) return -2;
     const uint32_t G = (state->num_subspaces > 0u) ? state->num_subspaces : 1u;
     const uint32_t d_sub = (state->d_bus > 0u && G > 0u) ? (state->d_bus / G) : 0u;
-    const size_t wf_stride = (size_t)G * (size_t)d_sub * (size_t)state->d_key;
+    const uint32_t w_kdim = scar_core_wy_head_key_dim(state->d_key, state->enable_scache_mh != 0u);
+    const size_t wf_stride = (size_t)G * (size_t)d_sub * (size_t)w_kdim;
     const uint32_t rl = state->ring_len;
     const uint32_t bs = state->biorth_slots;
     const uint32_t dk = state->d_key;
     const uint32_t db = state->d_bus;
     const uint32_t dw = state->d_world;
+    const uint32_t n_inner = (state->w_fast_inner != nullptr && state->num_mem_stages > 1u) ? (state->num_mem_stages - 1u) : 0u;
+    const size_t inner_lane_stride = (size_t)db * (size_t)SCAR_MH_HEAD_DIM;
+    const size_t inner_stage_stride = (size_t)state->batch_size * inner_lane_stride;
     cudaStream_t st = eng->stream;
 
     for (uint32_t b = 0u; b < B; ++b) {
         if (!lane_reset_mask[b]) continue;
         if (state->w_fast && wf_stride > 0u)
             SCAR_CUDA_CHECK(cudaMemsetAsync(state->w_fast + (size_t)b * wf_stride, 0, wf_stride * sizeof(float), st));
+        for (uint32_t l = 0u; l < n_inner; ++l) {
+            SCAR_CUDA_CHECK(cudaMemsetAsync(
+                state->w_fast_inner + (size_t)l * inner_stage_stride + (size_t)b * inner_lane_stride,
+                0, inner_lane_stride * sizeof(float), st
+            ));
+        }
         if (state->k_prev && dk > 0u)
             SCAR_CUDA_CHECK(cudaMemsetAsync(state->k_prev + (size_t)b * dk, 0, (size_t)dk * sizeof(float), st));
         if (state->has_prev_key)
@@ -4750,6 +4801,7 @@ static uint32_t scar_max_op_r_tot(const ScarTitanCudaEngine* eng) {
             chk(&eng->cycles[m].flow_w);
             chk(&eng->cycles[m].mix_w);
             chk(&eng->cycles[m].mix_f);
+            chk(&eng->cycles[m].mem_qkv);
         }
     }
     return max_r;
@@ -4759,6 +4811,13 @@ static void scar_bus_effective_ranks(const ScarTitanCudaEngine* eng, uint32_t* o
     uint32_t rs = eng->cfg.scar_rank;
     if (eng->bus_qkv.d_codes_u8 && eng->bus_qkv.rank_scar > rs) rs = eng->bus_qkv.rank_scar;
     if (eng->tri_compass.d_codes_u8 && eng->tri_compass.rank_scar > rs) rs = eng->tri_compass.rank_scar;
+    if (eng->cycles) {
+        for (uint32_t m = 0u; m < eng->cfg.num_cycles; ++m) {
+            if (eng->cycles[m].mem_qkv.d_codes_u8 && eng->cycles[m].mem_qkv.rank_scar > rs) {
+                rs = eng->cycles[m].mem_qkv.rank_scar;
+            }
+        }
+    }
     *out_rs = rs;
     *out_rf = 0u;
 }
@@ -4850,6 +4909,88 @@ __global__ void scar_wake_high_kappa_mos_kernel(
     }
 }
 
+/* SOV-MH4-01 Zero-Sync Step-1 GPU Wake for Dormant Newly Expanded Stage-0 MH Heads (Q_h == K_h == 0x00) */
+__global__ void scar_wake_dormant_mh_stage0_heads_kernel(
+    uint8_t* __restrict__ d_codes_u8,       /* [out_qkv, cols / 8] */
+    const uint8_t* __restrict__ d_tb_2bit,  /* [out_qkv, (rank_scar + 3) >> 2] or NULL */
+    uint8_t* __restrict__ d_vor_u8,         /* [out_qkv, vor_row_bytes] or NULL */
+    uint32_t G,
+    uint32_t dk,
+    uint32_t cols,
+    uint32_t rank_scar,
+    size_t vor_row_bytes,
+    uint8_t vor_zero_byte
+) {
+    uint32_t h = blockIdx.x;
+    if (h >= G || !d_codes_u8 || cols == 0u || (cols & 7u) != 0u ||
+        (uint64_t)(h + 1u) * (uint64_t)SCAR_MH_HEAD_DIM > (uint64_t)dk) return;
+    int tid = (int)threadIdx.x; /* 128 threads */
+    __shared__ uint32_t s_nonzero;
+    if (tid == 0) s_nonzero = 0u;
+    __syncthreads();
+
+    const uint32_t q_row0 = h * SCAR_MH_HEAD_DIM;
+    const uint32_t k_row0 = dk + q_row0;
+    const size_t row_e8_bytes  = (size_t)(cols >> 3);
+    const size_t head_e8_bytes = (size_t)SCAR_MH_HEAD_DIM * row_e8_bytes;
+
+    uint32_t loc_nz = 0u;
+    for (size_t idx = (size_t)tid; idx < head_e8_bytes; idx += 128ULL) {
+        if (d_codes_u8[(size_t)q_row0 * row_e8_bytes + idx] != 0u ||
+            d_codes_u8[(size_t)k_row0 * row_e8_bytes + idx] != 0u) {
+            loc_nz = 1u;
+            break;
+        }
+    }
+    if (!loc_nz && d_tb_2bit != nullptr && rank_scar > 0u) {
+        const size_t row_tb_bytes  = (size_t)scar_ternary_row_bytes(rank_scar);
+        const size_t head_tb_bytes = (size_t)SCAR_MH_HEAD_DIM * row_tb_bytes;
+        for (size_t idx = (size_t)tid; idx < head_tb_bytes; idx += 128ULL) {
+            if (d_tb_2bit[(size_t)q_row0 * row_tb_bytes + idx] != 0u ||
+                d_tb_2bit[(size_t)k_row0 * row_tb_bytes + idx] != 0u) {
+                loc_nz = 1u;
+                break;
+            }
+        }
+    }
+    if (loc_nz) atomicOr(&s_nonzero, 1u);
+    __syncthreads();
+    if (s_nonzero != 0u) return;
+
+    /* Seed deterministic harmonic Gosset E8 collinear codes Q_h == K_h (in [1..240], zero Gaussians!) while keeping V_h == 0x00 */
+    for (size_t idx = (size_t)tid; idx < head_e8_bytes; idx += 128ULL) {
+        uint64_t key = 0x4D483057414B4531ULL ^ ((uint64_t)h << 40) ^ ((uint64_t)idx * 0x9E3779B97F4A7C15ULL);
+        uint8_t code = (uint8_t)(1u + (uint32_t)(scar_splitmix64(key) % 240ULL));
+        d_codes_u8[(size_t)q_row0 * row_e8_bytes + idx] = code;
+        d_codes_u8[(size_t)k_row0 * row_e8_bytes + idx] = code;
+    }
+    if (d_vor_u8 != nullptr && vor_row_bytes > 0u) {
+        const size_t head_vor_bytes = (size_t)SCAR_MH_HEAD_DIM * vor_row_bytes;
+        for (size_t idx = (size_t)tid; idx < head_vor_bytes; idx += 128ULL) {
+            d_vor_u8[(size_t)q_row0 * vor_row_bytes + idx] = vor_zero_byte;
+            d_vor_u8[(size_t)k_row0 * vor_row_bytes + idx] = vor_zero_byte;
+        }
+    }
+}
+
+static int scar_wake_dormant_mh_stage0_heads(ScarTitanCudaEngine* eng) {
+    if (!eng || !eng->plastic_mode || eng->cfg.enable_scache_mh == 0u || !eng->bus_qkv.d_codes_u8) return 0;
+    const uint32_t G  = eng->cfg.num_subspaces;
+    const uint32_t dk = eng->cfg.d_key;
+    if (!scar_core_mh_geometry_valid(eng->cfg.d_bus, dk, G) || eng->bus_qkv.rows < 2u * dk) return 0;
+    const size_t vor_row_bytes = (eng->bus_qkv.d_vor != nullptr && eng->bus_qkv.vernier_bits > 0u)
+        ? (size_t)scar_op_uvv_vor_bytes(1u, eng->bus_qkv.cols, eng->bus_qkv.vernier_bits) : 0u;
+    const uint8_t vor_zero_byte = (eng->bus_qkv.vernier_bits == 4u) ? 0x88u : 0x00u;
+    scar_wake_dormant_mh_stage0_heads_kernel<<<G, 128u, 0, eng->stream>>>(
+        eng->bus_qkv.d_codes_u8,
+        eng->bus_qkv.d_tb_2bit,
+        (uint8_t*)eng->bus_qkv.d_vor,
+        G, dk, eng->bus_qkv.cols, eng->bus_qkv.rank_scar, vor_row_bytes, vor_zero_byte
+    );
+    SCAR_CUDA_CHECK(cudaGetLastError());
+    return 0;
+}
+
 static int scar_wake_dormant_collinear_mos(ScarTitanCudaEngine* eng) {
     if (!eng || !eng->cycles) return 0;
     for (uint32_t m = 0u; m < eng->cfg.num_cycles; ++m) {
@@ -4866,7 +5007,7 @@ static int scar_wake_dormant_collinear_mos(ScarTitanCudaEngine* eng) {
             }
         }
     }
-    return 0;
+    return scar_wake_dormant_mh_stage0_heads(eng);
 }
 
 extern "C" int scar_titan_cuda_wake_high_kappa_mos(ScarTitanCudaEngine* eng) {
@@ -5275,11 +5416,12 @@ struct ScarCudaFwdArenaLayout {
     size_t o_f2_wrk, o_ref_invn;
     /* Disjoint Stage Union:
      *   Branch S3 (Stage 3): o_bus_wrk
-     *   Branch S4 (Stage 4): chunked cycle scratch + o_g_rot [chunk_P, max_in_fl]
+     *   Branch S4 (Stage 4): Sub-Union max(chunked cycle scratch + o_g_rot, inner-MH pure-WY scratch)
      *   Branch S5 (Stage 5; o_logits also reused as Stage-1 reflex_z_ws while S1 uses only Persistent!) */
     size_t o_bus_wrk;
     ScarCudaCycleFwdScratchOffsets cyc;
     size_t o_g_rot;
+    size_t o_im_x, o_im_yqkv, o_im_q, o_im_k, o_im_v, o_im_bet, o_im_wy, o_im_rot, o_im_xa;
     size_t o_logits, o_hfb, o_probs, o_wsup, o_acts;
     size_t total_bytes;
 };
@@ -5302,7 +5444,8 @@ static int scar_cuda_compute_fwd_arena_layout(
     scar_bus_effective_ranks(eng, &bus_rs, &bus_rf);
     size_t bus_w_fl = cuda_scache_bus_workspace_floats(
         B, d.max_P, d.df, d.dw, d.db, eng->cfg.d_key, eng->cfg.num_subspaces,
-        (int)bus_rs, (int)bus_rf, 0, ring_len, biorth_slots, biorth_buckets
+        (int)bus_rs, (int)bus_rf, 0, ring_len, biorth_slots, biorth_buckets,
+        (eng->cfg.enable_scache_mh != 0u) ? 1 : 0
     );
     if (bus_w_fl == SIZE_MAX) return -1;
     out->bus_w_fl = bus_w_fl;
@@ -5338,11 +5481,28 @@ static int scar_cuda_compute_fwd_arena_layout(
     out->o_bus_wrk = push_bytes(mul_sz(bus_w_fl, sizeof(float)));
     if (ab.off > union_max) union_max = ab.off;
 
-    /* Branch S4: Pulse-chunked Macro-Cycles (chunk_P-sized!) */
+    /* Branch S4: Sub-Union max(Pulse-chunked Macro-Cycles, Interleaved Pure-MH-WY inner stage) */
     ab.off = union_base;
     scar_cuda_push_cycle_fwd_scratch(ab, d, &out->cyc);
     out->g_rot_fl = mul_sz((size_t)d.chunk_P, (size_t)d.max_in_fl);
     out->o_g_rot  = push_bytes(mul_sz(out->g_rot_fl, sizeof(float)));
+    size_t s4_end_cyc = ab.off;
+    if (eng->cfg.enable_scache_mh != 0u && eng->cfg.num_mem_stages > 1u) {
+        ab.off = union_base;
+        size_t in_qkv = ab.add_sz((size_t)d.df, (size_t)d.dw);
+        size_t im_rot_cols = (in_qkv > (size_t)d.qkv_rows) ? in_qkv : (size_t)d.qkv_rows;
+        size_t xa_pr = (size_t)scar_op_xa_scratch_per_row_floats(d.max_op_r_tot);
+        out->o_im_x    = push_bytes(mul_sz((size_t)d.max_P, mul_sz(in_qkv, sizeof(float))));
+        out->o_im_yqkv = push_bytes(mul_sz((size_t)d.max_P, mul_sz((size_t)d.qkv_rows, sizeof(float))));
+        out->o_im_q    = push_bytes(mul_sz((size_t)d.max_P, mul_sz((size_t)eng->cfg.d_key, sizeof(float))));
+        out->o_im_k    = push_bytes(mul_sz((size_t)d.max_P, mul_sz((size_t)eng->cfg.d_key, sizeof(float))));
+        out->o_im_v    = push_bytes(mul_sz((size_t)d.max_P, mul_sz((size_t)d.db, sizeof(float))));
+        out->o_im_bet  = push_bytes(mul_sz((size_t)d.max_P, mul_sz((size_t)eng->cfg.num_subspaces, sizeof(float))));
+        out->o_im_wy   = push_bytes(mul_sz((size_t)d.max_P, mul_sz((size_t)d.db, sizeof(float))));
+        out->o_im_rot  = push_bytes(mul_sz((size_t)d.max_P, mul_sz(im_rot_cols, sizeof(float))));
+        out->o_im_xa   = push_bytes(mul_sz((size_t)d.max_P, mul_sz(xa_pr, sizeof(float))));
+    }
+    if (s4_end_cyc > ab.off) ab.off = s4_end_cyc;
     if (ab.off > union_max) union_max = ab.off;
 
     /* Branch S5: Head & Tsallis-1.5 (o_logits at union_base also serves Stage-1 reflex_z_ws!) */
@@ -5358,6 +5518,63 @@ static int scar_cuda_compute_fwd_arena_layout(
     if (ab.ovf) return -1;
     out->total_bytes = ab.off;
     return 0;
+}
+
+/* M5.14b Interleaved Pure-MH-WY inner stage forward (disjoint sub-union in Stage 4) */
+static int scar_cuda_run_inner_mem_stage_fwd(
+    ScarTitanCudaEngine* eng,
+    const ScarCudaMacroCycle* cy,
+    ScarBusStateO1* state,
+    const float* d_phf,
+    const float* d_phw,
+    const float* d_psurp,
+    const int32_t* d_poff,
+    const uint32_t* d_tpul,
+    float* d_pbus,
+    float* d_im_x,
+    float* d_im_yqkv,
+    float* d_im_q,
+    float* d_im_k,
+    float* d_im_v,
+    float* d_im_bet,
+    float* d_im_wy,
+    float* d_im_rot,
+    float* d_im_xa,
+    uint32_t B,
+    uint32_t max_P
+) {
+    if (!cy->has_mem_qkv || !cy->mem_qkv.d_codes_u8 || !state->w_fast_inner || max_P == 0u) return 0;
+    const uint32_t df = eng->cfg.d_form;
+    const uint32_t dw = eng->cfg.d_world;
+    const uint32_t db = eng->cfg.d_bus;
+    const uint32_t dk = eng->cfg.d_key;
+    const uint32_t G  = eng->cfg.num_subspaces;
+    const uint32_t d_sub = db / G;
+    const uint32_t out_qkv = cy->mem_qkv.rows;
+    int rc = cuda_bus_concat_hf_hw(d_phf, d_phw, d_tpul, d_im_x, max_P, df, dw, eng->stream);
+    if (rc != 0) return rc;
+    rc = cuda_e8_fwht64_vernier_ternary_gemm_fwd(
+        d_im_x, cy->mem_qkv.d_codes_u8, nullptr, 0u,
+        cy->mem_qkv.d_ta_2bit, cy->mem_qkv.d_tb_2bit, nullptr, nullptr,
+        eng->d_signs_shared, cy->mem_qkv.d_tau_gamma, cy->mem_qkv.init_tau, cy->mem_qkv.init_gamma,
+        d_im_yqkv, d_im_rot, d_im_xa,
+        (int)max_P, (int)out_qkv, (int)(df + dw), (int)cy->mem_qkv.rank_scar, 0, eng->stream, d_tpul
+    );
+    if (rc != 0) return rc;
+    rc = cuda_scache_mh_inner_prep_qkv_fwd(
+        d_im_yqkv, d_psurp, d_tpul, d_im_q, d_im_k, d_im_v, d_im_bet,
+        max_P, out_qkv, dk, db, G, eng->stream
+    );
+    if (rc != 0) return rc;
+    float* d_w_stage = state->w_fast_inner
+                     + (size_t)cy->mem_stage_idx * (size_t)state->batch_size * (size_t)db * (size_t)SCAR_MH_HEAD_DIM;
+    rc = cuda_wy_fwd_scan(
+        d_im_q, d_im_k, d_im_v, d_im_bet, d_poff,
+        d_w_stage, d_im_wy,
+        B, max_P / B, G, d_sub, dk, eng->cfg.wy_chunk_size, 1, eng->stream, max_P, 1
+    );
+    if (rc != 0) return rc;
+    return cuda_scache_mh_inner_bus_inject_fwd(d_im_wy, d_tpul, d_pbus, max_P, db, eng->stream);
 }
 
 static int scar_titan_cuda_forward_chunk(
@@ -5493,6 +5710,19 @@ static int scar_titan_cuda_forward_chunk(
         int tier = (m == 0u) ? 1 : 0; /* 1 -> n_s12, 0 -> n_s2 */
         const int32_t* act_idx = (m == 0u) ? d_idxs12 : d_idxs2;
         ScarCudaMacroCycle* cy = &eng->cycles[m];
+
+        /* 4.0 Optional Interleaved Pure-MH-WY inner stage BEFORE cycle m (all pulses, disjoint in Branch S4!) */
+        if (cy->has_mem_qkv && state->w_fast_inner != nullptr) {
+            rc = scar_cuda_run_inner_mem_stage_fwd(
+                eng, cy, state, d_phf, d_phw, d_psurp, d_poff, d_tpul, d_pbus,
+                (float*)(void*)(p + lay.o_im_x),    (float*)(void*)(p + lay.o_im_yqkv),
+                (float*)(void*)(p + lay.o_im_q),    (float*)(void*)(p + lay.o_im_k),
+                (float*)(void*)(p + lay.o_im_v),    (float*)(void*)(p + lay.o_im_bet),
+                (float*)(void*)(p + lay.o_im_wy),   (float*)(void*)(p + lay.o_im_rot),
+                (float*)(void*)(p + lay.o_im_xa),   B, max_P
+            );
+            if (rc != 0) return rc;
+        }
 
         float tau4[4];
         scar_encode_tau4((float)(m + 1u) * SCAR_CAYLEY_CYCLE_TAU_STRIDE, tau4);
@@ -6102,8 +6332,8 @@ struct ScarCudaTrainArenaLayout {
     size_t o_phf, o_phw, o_psurp, o_pctrl, o_idxs2, o_idxs12, o_cnts, o_pbus, o_prop_tp;
     size_t o_g_phf, o_g_phw, o_g_pbus, o_g_hfraw, o_phw_raw, o_phw_gs;
     size_t o_f2_wrk, o_ref_invn, o_muon_wrk, o_scout_sal, o_grad_golden, o_grad_bs, o_st_snap;
-    /* Law-4 Disjoint Stage Union (4 pairwise-disjoint branches + Sub-Union in Branch B):
-     *   Branch A (Stages 4, 6, 7): o_a_uvv_ext + o_a_g_rot + full_x/dy + chunk_P cycle scratch + o_mos_gq
+    /* Law-4 Disjoint Stage Union (4 pairwise-disjoint branches + Sub-Unions in Branch A & Branch B):
+     *   Branch A (Stages 4, 6, 7): o_a_uvv_ext + o_a_g_rot + max(cycle scratch, inner-MH pure-WY fwd/bwd scratch)
      *   Branch B (Stages 3 & 8):   o_b_qkv_{x,dy}, [o_b_tc_{in,g}] + max(o_bus_wrk, o_s8_uvv_ext + o_s8_g_rot)
      *   Branch C (Stage 5; o_s5_logits at union_base also serves Stage-1 reflex_z_ws): head + P1 bwd
      *   Branch D (Stage 9):        o_s9_b_ghf, o_s9_b_ghw, o_s9_tmp_hw */
@@ -6111,6 +6341,9 @@ struct ScarCudaTrainArenaLayout {
     size_t o_c_full_x, o_c_full_dy;
     ScarCudaCycleFwdScratchOffsets cyc;
     size_t o_gutot, o_gvtot, o_mix_gh, o_mix_ghp, o_mix_ghc, o_mix_gbp, o_mix_sgen, o_ecnt_tot, o_mos_gq;
+    size_t o_im_x, o_im_yqkv, o_im_q, o_im_k, o_im_v, o_im_bet, o_im_wy;
+    size_t o_im_gwy, o_im_dq, o_im_dk, o_im_dv, o_im_dbeta, o_im_dyqkv, o_im_dxqkv;
+    size_t o_im_wtmp, o_im_wyckpt, o_im_rot, o_im_xa;
     size_t o_b_qkv_x, o_b_qkv_dy, o_b_tc_in, o_b_tc_g, o_bus_wrk, o_s8_uvv_ext, o_s8_g_rot;
     size_t o_s5_logits, o_s5_hfb, o_s5_glogits, o_s5_wsup, o_s5_m8, o_s5_ghfb, o_s5_ghw, o_s5_gbus;
     size_t o_s9_b_ghf, o_s9_b_ghw, o_s9_tmp_hw;
@@ -6138,7 +6371,8 @@ static int scar_cuda_compute_train_arena_layout(
     size_t bus_w_fl = cuda_scache_bus_workspace_floats(
         B, d.max_P, d.df, d.dw, d.db, eng->cfg.d_key, eng->cfg.num_subspaces,
         (int)bus_rs, (int)bus_rf, 1,
-        out->snap_lay.ring_len, out->snap_lay.biorth_slots, out->snap_lay.biorth_buckets
+        out->snap_lay.ring_len, out->snap_lay.biorth_slots, out->snap_lay.biorth_buckets,
+        (eng->cfg.enable_scache_mh != 0u) ? 1 : 0
     );
     if (bus_w_fl == SIZE_MAX) return -1;
 
@@ -6221,9 +6455,10 @@ static int scar_cuda_compute_train_arena_layout(
     size_t union_base = ab.off;
     size_t union_max  = union_base;
 
-    /* Branch A (Stages 4, 6, 7): UVV/rot + full_x/dy capture + chunk_P cycle scratch + MoS accum */
+    /* Branch A (Stages 4, 6, 7): UVV/rot + Sub-Union max(cycle scratch, inner-MH pure-WY fwd/bwd scratch) */
     out->o_a_uvv_ext = push_bytes(mul_sz(uvv_ext_fl, sizeof(float)));
     out->o_a_g_rot   = push_bytes(mul_sz(g_rot_fl, sizeof(float)));
+    size_t a_sub_base = ab.off;
     out->o_c_full_x  = push_bytes(mul_sz((size_t)d.max_P, mul_sz((size_t)d.max_flow_in, sizeof(float))));
     out->o_c_full_dy = push_bytes(mul_sz((size_t)d.max_P, mul_sz((size_t)d.max_cycle_out, sizeof(float))));
     scar_cuda_push_cycle_fwd_scratch(ab, d, &out->cyc);
@@ -6239,6 +6474,35 @@ static int scar_cuda_compute_train_arena_layout(
     out->o_mix_sgen    = push_bytes(mul_sz((size_t)d.chunk_P, mul_sz((size_t)d.max_d, sizeof(float))));
     out->o_ecnt_tot    = push_bytes(mul_sz((size_t)d.E + 4u, sizeof(int32_t)));
     out->o_mos_gq      = push_bytes(mul_sz(mos_gq_fl, sizeof(float)));
+    size_t a_end_cyc = ab.off;
+    if (eng->cfg.enable_scache_mh != 0u && eng->cfg.num_mem_stages > 1u) {
+        ab.off = a_sub_base;
+        size_t in_qkv = ab.add_sz((size_t)d.df, (size_t)d.dw);
+        size_t dk = (size_t)eng->cfg.d_key;
+        size_t G  = (size_t)eng->cfg.num_subspaces;
+        size_t wf_im_fl = mul_sz(mul_sz((size_t)B, (size_t)d.db), (size_t)SCAR_MH_HEAD_DIM);
+        size_t im_rot_cols = (in_qkv > (size_t)d.qkv_rows) ? in_qkv : (size_t)d.qkv_rows;
+        size_t xa_pr = (size_t)scar_op_xa_scratch_per_row_floats(d.max_op_r_tot);
+        out->o_im_x      = push_bytes(mul_sz((size_t)d.max_P, mul_sz(in_qkv, sizeof(float))));
+        out->o_im_yqkv   = push_bytes(mul_sz((size_t)d.max_P, mul_sz((size_t)d.qkv_rows, sizeof(float))));
+        out->o_im_q      = push_bytes(mul_sz((size_t)d.max_P, mul_sz(dk, sizeof(float))));
+        out->o_im_k      = push_bytes(mul_sz((size_t)d.max_P, mul_sz(dk, sizeof(float))));
+        out->o_im_v      = push_bytes(mul_sz((size_t)d.max_P, mul_sz((size_t)d.db, sizeof(float))));
+        out->o_im_bet    = push_bytes(mul_sz((size_t)d.max_P, mul_sz(G, sizeof(float))));
+        out->o_im_wy     = push_bytes(mul_sz((size_t)d.max_P, mul_sz((size_t)d.db, sizeof(float))));
+        out->o_im_gwy    = push_bytes(mul_sz((size_t)d.max_P, mul_sz((size_t)d.db, sizeof(float))));
+        out->o_im_dq     = push_bytes(mul_sz((size_t)d.max_P, mul_sz(dk, sizeof(float))));
+        out->o_im_dk     = push_bytes(mul_sz((size_t)d.max_P, mul_sz(dk, sizeof(float))));
+        out->o_im_dv     = push_bytes(mul_sz((size_t)d.max_P, mul_sz((size_t)d.db, sizeof(float))));
+        out->o_im_dbeta  = push_bytes(mul_sz((size_t)d.max_P, mul_sz(G, sizeof(float))));
+        out->o_im_dyqkv  = push_bytes(mul_sz((size_t)d.max_P, mul_sz((size_t)d.qkv_rows, sizeof(float))));
+        out->o_im_dxqkv  = push_bytes(mul_sz((size_t)d.max_P, mul_sz(in_qkv, sizeof(float))));
+        out->o_im_wtmp   = push_bytes(mul_sz(wf_im_fl, sizeof(float)));
+        out->o_im_wyckpt = push_bytes(mul_sz(mul_sz(12ULL, wf_im_fl), sizeof(float)));
+        out->o_im_rot    = push_bytes(mul_sz((size_t)d.max_P, mul_sz(im_rot_cols, sizeof(float))));
+        out->o_im_xa     = push_bytes(mul_sz((size_t)d.max_P, mul_sz(xa_pr, sizeof(float))));
+    }
+    if (a_end_cyc > ab.off) ab.off = a_end_cyc;
     if (ab.off > union_max) union_max = ab.off;
 
     /* Branch B (Stages 3 & 8): QKV/TriCompass outputs + Sub-Union max(o_bus_wrk, o_s8_uvv_ext + o_s8_g_rot) */
@@ -6281,6 +6545,128 @@ static int scar_cuda_compute_train_arena_layout(
     if (ab.ovf) return -1;
     out->total_bytes = ab.off;
     return 0;
+}
+
+/* M5.14b Reversible O(1) Interleaved Pure-MH-WY inner stage backward + UVV plasticity (Stage 7, Branch A Sub-A2) */
+static int scar_cuda_run_inner_mem_stage_bwd(
+    ScarTitanCudaEngine* eng,
+    ScarCudaMacroCycle* cy,
+    const ScarBusStateO1* snap_st,
+    const float* d_phf,
+    const float* d_phw,
+    const float* d_psurp,
+    const int32_t* d_poff,
+    const uint32_t* d_tpul,
+    float* d_pbus,
+    const float* d_g_pbus,
+    float* d_g_phf,
+    float* d_g_phw,
+    uint8_t* arena_base,
+    const ScarCudaTrainArenaLayout& lay,
+    uint32_t B,
+    uint32_t max_P,
+    float lr_e8,
+    int do_heal_atls
+) {
+    if (!cy->has_mem_qkv || !cy->mem_qkv.d_codes_u8 || !snap_st->w_fast_inner || max_P == 0u) return 0;
+    const uint32_t df = eng->cfg.d_form;
+    const uint32_t dw = eng->cfg.d_world;
+    const uint32_t db = eng->cfg.d_bus;
+    const uint32_t dk = eng->cfg.d_key;
+    const uint32_t G  = eng->cfg.num_subspaces;
+    const uint32_t d_sub = db / G;
+    const uint32_t out_qkv = cy->mem_qkv.rows;
+
+    float* d_im_x      = (float*)(void*)(arena_base + lay.o_im_x);
+    float* d_im_yqkv   = (float*)(void*)(arena_base + lay.o_im_yqkv);
+    float* d_im_q      = (float*)(void*)(arena_base + lay.o_im_q);
+    float* d_im_k      = (float*)(void*)(arena_base + lay.o_im_k);
+    float* d_im_v      = (float*)(void*)(arena_base + lay.o_im_v);
+    float* d_im_bet    = (float*)(void*)(arena_base + lay.o_im_bet);
+    float* d_im_wy     = (float*)(void*)(arena_base + lay.o_im_wy);
+    float* d_im_gwy    = (float*)(void*)(arena_base + lay.o_im_gwy);
+    float* d_im_dq     = (float*)(void*)(arena_base + lay.o_im_dq);
+    float* d_im_dk     = (float*)(void*)(arena_base + lay.o_im_dk);
+    float* d_im_dv     = (float*)(void*)(arena_base + lay.o_im_dv);
+    float* d_im_dbeta  = (float*)(void*)(arena_base + lay.o_im_dbeta);
+    float* d_im_dyqkv  = (float*)(void*)(arena_base + lay.o_im_dyqkv);
+    float* d_im_dxqkv  = (float*)(void*)(arena_base + lay.o_im_dxqkv);
+    float* d_im_wtmp   = (float*)(void*)(arena_base + lay.o_im_wtmp);
+    float* d_im_wyckpt = (float*)(void*)(arena_base + lay.o_im_wyckpt);
+    float* d_im_rot    = (float*)(void*)(arena_base + lay.o_im_rot);
+    float* d_im_xa     = (float*)(void*)(arena_base + lay.o_im_xa);
+    float* d_a_uvv_ext = (float*)(void*)(arena_base + lay.o_a_uvv_ext);
+    float* d_a_g_rot   = (float*)(void*)(arena_base + lay.o_a_g_rot);
+
+    int rc = cuda_bus_concat_hf_hw(d_phf, d_phw, d_tpul, d_im_x, max_P, df, dw, eng->stream);
+    if (rc != 0) return rc;
+    rc = cuda_e8_fwht64_vernier_ternary_gemm_fwd(
+        d_im_x, cy->mem_qkv.d_codes_u8, nullptr, 0u,
+        cy->mem_qkv.d_ta_2bit, cy->mem_qkv.d_tb_2bit, nullptr, nullptr,
+        eng->d_signs_shared, cy->mem_qkv.d_tau_gamma, cy->mem_qkv.init_tau, cy->mem_qkv.init_gamma,
+        d_im_yqkv, d_im_rot, d_im_xa,
+        (int)max_P, (int)out_qkv, (int)(df + dw), (int)cy->mem_qkv.rank_scar, 0, eng->stream, d_tpul
+    );
+    if (rc != 0) return rc;
+    rc = cuda_scache_mh_inner_prep_qkv_fwd(
+        d_im_yqkv, d_psurp, d_tpul, d_im_q, d_im_k, d_im_v, d_im_bet,
+        max_P, out_qkv, dk, db, G, eng->stream
+    );
+    if (rc != 0) return rc;
+
+    /* Preserve snap_st->w_fast_inner[l] read-only: copy W_0 -> d_im_wtmp for recomputed forward scan! */
+    const float* d_w0 = snap_st->w_fast_inner
+                      + (size_t)cy->mem_stage_idx * (size_t)snap_st->batch_size * (size_t)db * (size_t)SCAR_MH_HEAD_DIM;
+    const size_t wf_im_bytes = (size_t)B * (size_t)db * (size_t)SCAR_MH_HEAD_DIM * sizeof(float);
+    SCAR_CUDA_CHECK(cudaMemcpyAsync(d_im_wtmp, d_w0, wf_im_bytes, cudaMemcpyDeviceToDevice, eng->stream));
+    rc = cuda_wy_fwd_scan(
+        d_im_q, d_im_k, d_im_v, d_im_bet, d_poff,
+        d_im_wtmp, d_im_wy,
+        B, max_P / B, G, d_sub, dk, eng->cfg.wy_chunk_size, 1, eng->stream, max_P, 1
+    );
+    if (rc != 0) return rc;
+
+    /* Un-inject d_pbus -= 0.5 * sat(d_im_wy) & pull back sat -> d_im_gwy */
+    rc = cuda_scache_mh_inner_bus_uninject_and_sat_bwd(
+        d_im_wy, d_g_pbus, d_tpul, d_pbus, d_im_gwy, max_P, db, eng->stream
+    );
+    if (rc != 0) return rc;
+
+    /* Exact reverse chunkwise MH-WY adjoint using unmodified d_w0 */
+    rc = cuda_wy_bwd_scan(
+        d_im_q, d_im_k, d_im_v, d_im_bet, d_w0,
+        d_im_gwy, d_poff,
+        d_im_dq, d_im_dk, d_im_dv, d_im_dbeta,
+        d_im_wyckpt, 12u, B, 0u, G, d_sub, dk, eng->cfg.wy_chunk_size, 1, eng->stream, max_P, 1
+    );
+    if (rc != 0) return rc;
+
+    rc = cuda_scache_mh_inner_prep_qkv_bwd(
+        d_im_yqkv, d_psurp, d_im_q, d_im_k, d_im_v,
+        d_im_dq, d_im_dk, d_im_dv, d_im_dbeta, d_tpul,
+        d_im_dyqkv, max_P, out_qkv, dk, db, G, eng->stream
+    );
+    if (rc != 0) return rc;
+
+    rc = cuda_e8_fwht64_vernier_ternary_gemm_bwd_x(
+        d_im_dyqkv, cy->mem_qkv.d_codes_u8, nullptr, 0u,
+        cy->mem_qkv.d_ta_2bit, cy->mem_qkv.d_tb_2bit, nullptr, nullptr,
+        eng->d_signs_shared, cy->mem_qkv.d_tau_gamma, cy->mem_qkv.init_tau, cy->mem_qkv.init_gamma,
+        d_im_dxqkv, d_im_rot, d_im_xa,
+        (int)max_P, (int)out_qkv, (int)(df + dw), (int)cy->mem_qkv.rank_scar, 0, eng->stream, d_tpul
+    );
+    if (rc != 0) return rc;
+
+    rc = cuda_scache_mh_inner_accum_dx_hf_hw(
+        d_im_dxqkv, d_tpul, d_g_phf, d_g_phw, max_P, df, dw, eng->stream
+    );
+    if (rc != 0) return rc;
+
+    return scar_step_e8_plastic(
+        eng, &cy->mem_qkv, d_im_x, d_im_dyqkv, (int)max_P,
+        lr_e8, do_heal_atls, d_tpul, 1,
+        d_a_uvv_ext, lay.uvv_ext_fl, d_a_g_rot, lay.g_rot_fl
+    );
 }
 
 extern "C" size_t scar_titan_cuda_estimate_train_arena_bytes(const ScarTitanCudaEngine* eng, uint32_t B, uint32_t T) {
@@ -6326,7 +6712,9 @@ extern "C" int scar_titan_cuda_train_step_no_grad(
     if (state->total_allocated_bytes < lay.snap_lay.total_bytes ||
         state->ring_len != lay.snap_lay.ring_len ||
         state->biorth_slots != lay.snap_lay.biorth_slots ||
-        state->biorth_buckets != lay.snap_lay.biorth_buckets) {
+        state->biorth_buckets != lay.snap_lay.biorth_buckets ||
+        state->enable_scache_mh != lay.snap_lay.enable_scache_mh ||
+        state->num_mem_stages != lay.snap_lay.num_mem_stages) {
         return -2;
     }
 
@@ -6553,6 +6941,19 @@ extern "C" int scar_titan_cuda_train_step_no_grad(
         int tier = (m == 0u) ? 1 : 0;
         const int32_t* act_idx = (m == 0u) ? d_idxs12 : d_idxs2;
         ScarCudaMacroCycle* cy = &eng->cycles[m];
+
+        /* 4.0 Optional Interleaved Pure-MH-WY inner stage BEFORE cycle m (all pulses, Sub-Branch A2!) */
+        if (cy->has_mem_qkv && state->w_fast_inner != nullptr) {
+            rc = scar_cuda_run_inner_mem_stage_fwd(
+                eng, cy, state, d_phf, d_phw, d_psurp, d_poff, d_tpul, d_pbus,
+                (float*)(void*)(p + lay.o_im_x),    (float*)(void*)(p + lay.o_im_yqkv),
+                (float*)(void*)(p + lay.o_im_q),    (float*)(void*)(p + lay.o_im_k),
+                (float*)(void*)(p + lay.o_im_v),    (float*)(void*)(p + lay.o_im_bet),
+                (float*)(void*)(p + lay.o_im_wy),   (float*)(void*)(p + lay.o_im_rot),
+                (float*)(void*)(p + lay.o_im_xa),   B, max_P
+            );
+            if (rc != 0) return rc;
+        }
 
         float tau4[4];
         scar_encode_tau4((float)(m + 1u) * SCAR_CAYLEY_CYCLE_TAU_STRIDE, tau4);
@@ -6807,6 +7208,16 @@ extern "C" int scar_titan_cuda_train_step_no_grad(
             0x4D4F53465F425744ULL
         );
         if (rc != 0) return rc;
+
+        /* 7d. Reverse Interleaved Pure-MH-WY inner stage (un-injects d_pbus & updates cy->mem_qkv!) */
+        if (cy->has_mem_qkv && snap_st.w_fast_inner != nullptr) {
+            rc = scar_cuda_run_inner_mem_stage_bwd(
+                eng, cy, &snap_st, d_phf, d_phw, d_psurp, d_poff, d_tpul,
+                d_pbus, d_g_pbus, d_g_phf, d_g_phw,
+                p, lay, B, max_P, lr_e8, do_heal_atls
+            );
+            if (rc != 0) return rc;
+        }
     }
 
     /* Exact O(1) inverse of optional Planar SO(2) ProperTime phase (-ang on d_phf & d_g_phf) BEFORE BUS_QKV_E8 backward! */
@@ -7340,7 +7751,8 @@ __global__ void scar_gj_scache_ro_dkey_kernel(
     uint32_t rl, uint32_t rl_alloc,
     uint32_t bs, uint32_t bs_alloc,
     uint32_t in_ff_padded,
-    int has_tri, int has_uscar, int lean_mode, uint32_t enable_proper_time_phase
+    int has_tri, int has_uscar, int lean_mode, uint32_t enable_proper_time_phase,
+    int enable_scache_mh = 0
 ) {
     uint32_t row = blockIdx.x;
     if (row >= n_rows) return;
@@ -7351,6 +7763,7 @@ __global__ void scar_gj_scache_ro_dkey_kernel(
     __shared__ float  s_dk_dot_k[SCAR_GHOST_MAX_VIRT_DELTAS];
     __shared__ float  s_dk_dot_q[SCAR_GHOST_MAX_VIRT_DELTAS];
     __shared__ float  s_decay_j[SCAR_GHOST_MAX_VIRT_DELTAS];
+    __shared__ float  s_q_head[SCAR_MH_HEAD_DIM];
     __shared__ float  s_decay_w0;
     __shared__ float  s_bet;
     __shared__ float  s_gm;
@@ -7455,29 +7868,44 @@ __global__ void scar_gj_scache_ro_dkey_kernel(
         __syncthreads();
     }
 
-    /* 5. Virtual rank-n_delta inner products in d_key space + <kp, qp> */
-    #pragma unroll 1
-    for (uint32_t j = 0u; j < n_delta; ++j) {
-        const float* dkj = vdk_base + (size_t)j * dk;
-        double dk_k = 0.0, dk_q = 0.0;
-        for (uint32_t k = (uint32_t)tid; k < dk; k += 128u) {
-            double dj = (double)scar_dev_sanitize(dkj[k]);
-            dk_k += dj * (double)kp[k];
-            dk_q += dj * (double)qp[k];
+    /* 5. Virtual rank-n_delta inner products in d_key space + <kp, qp> (or per-head unit_2e out_dk in MH mode!) */
+    const int is_mh = (enable_scache_mh != 0) ? 1 : 0;
+    const uint32_t w_kdim = scar_core_wy_head_key_dim(dk, is_mh);
+    if (is_mh != 0) {
+        for (uint32_t h = (uint32_t)warp; h < G; h += 4u) {
+            uint32_t off = h * SCAR_MH_HEAD_DIM;
+            uint32_t c0  = off + (uint32_t)lane;
+            uint32_t c1  = c0 + 32u;
+            float k0 = out_dk[c0], k1 = out_dk[c1];
+            scar_dev_warp_unit64_f32(k0, k1);
+            out_dk[c0] = k0;
+            out_dk[c1] = k1;
         }
-        double dkk_tot = scar_dev_coop128_reduce_sum_f64(dk_k, warp, lane);
-        double dkq_tot = scar_dev_coop128_reduce_sum_f64(dk_q, warp, lane);
-        if (tid == 0) {
-            s_dk_dot_k[j] = scar_dev_clamp_f64_to_f32(dkk_tot);
-            s_dk_dot_q[j] = scar_dev_clamp_f64_to_f32(dkq_tot);
-        }
-    }
-    {
-        double kq = 0.0;
-        for (uint32_t k = (uint32_t)tid; k < dk; k += 128u) kq += (double)kp[k] * (double)qp[k];
-        double kq_tot = scar_dev_coop128_reduce_sum_f64(kq, warp, lane);
-        if (tid == 0) s_k_dot_q = scar_dev_clamp_f64_to_f32(kq_tot);
         __syncthreads();
+    } else {
+        #pragma unroll 1
+        for (uint32_t j = 0u; j < n_delta; ++j) {
+            const float* dkj = vdk_base + (size_t)j * dk;
+            double dk_k = 0.0, dk_q = 0.0;
+            for (uint32_t k = (uint32_t)tid; k < dk; k += 128u) {
+                double dj = (double)scar_dev_sanitize(dkj[k]);
+                dk_k += dj * (double)kp[k];
+                dk_q += dj * (double)qp[k];
+            }
+            double dkk_tot = scar_dev_coop128_reduce_sum_f64(dk_k, warp, lane);
+            double dkq_tot = scar_dev_coop128_reduce_sum_f64(dk_q, warp, lane);
+            if (tid == 0) {
+                s_dk_dot_k[j] = scar_dev_clamp_f64_to_f32(dkk_tot);
+                s_dk_dot_q[j] = scar_dev_clamp_f64_to_f32(dkq_tot);
+            }
+        }
+        {
+            double kq = 0.0;
+            for (uint32_t k = (uint32_t)tid; k < dk; k += 128u) kq += (double)kp[k] * (double)qp[k];
+            double kq_tot = scar_dev_coop128_reduce_sum_f64(kq, warp, lane);
+            if (tid == 0) s_k_dot_q = scar_dev_clamp_f64_to_f32(kq_tot);
+            __syncthreads();
+        }
     }
 
     /* 6. Read-only SlidingRing resonance weights in d_key space (single-source helper) */
@@ -7502,9 +7930,35 @@ __global__ void scar_gj_scache_ro_dkey_kernel(
 
     #pragma unroll 1
     for (uint32_t g = 0u; g < g_use; ++g) {
+        const uint32_t k_off = scar_core_wy_head_key_off(g, is_mh);
+        if (is_mh != 0) {
+            if (warp == 0) {
+                uint32_t c0 = k_off + (uint32_t)lane;
+                uint32_t c1 = c0 + 32u;
+                float qh0 = qp[c0], qh1 = qp[c1];
+                scar_dev_warp_unit64_f32(qh0, qh1);
+                s_q_head[(uint32_t)lane]       = qh0;
+                s_q_head[(uint32_t)lane + 32u] = qh1;
+                double k0 = (double)out_dk[c0];
+                double k1 = (double)out_dk[c1];
+                double kq_h = scar_warp_reduce_sum_f64(k0 * (double)qh0 + k1 * (double)qh1);
+                if (lane == 0) s_k_dot_q = scar_dev_clamp_f64_to_f32(kq_h);
+                for (uint32_t j = 0u; j < n_delta; ++j) {
+                    const float* dkj = vdk_base + (size_t)j * dk + k_off;
+                    double dj0 = (double)scar_dev_sanitize(dkj[(uint32_t)lane]);
+                    double dj1 = (double)scar_dev_sanitize(dkj[(uint32_t)lane + 32u]);
+                    double dkk = scar_warp_reduce_sum_f64(dj0 * k0 + dj1 * k1);
+                    double dkq = scar_warp_reduce_sum_f64(dj0 * (double)qh0 + dj1 * (double)qh1);
+                    if (lane == 0) {
+                        s_dk_dot_k[j] = scar_dev_clamp_f64_to_f32(dkk);
+                        s_dk_dot_q[j] = scar_dev_clamp_f64_to_f32(dkq);
+                    }
+                }
+            }
+        }
         if (tid == 0) {
             float bet = scar_core_wy_beta_f32(SCAR_GHOST_VIRT_SURPRISE_F32, b_raw[g]);
-            float gm  = scar_core_wy_gamma_g_f32(bet, g, g_use);
+            float gm  = scar_core_wy_gamma_ex_f32(bet, g, g_use, is_mh);
             s_bet = bet;
             s_gm  = gm;
             out_gm[g] = gm;
@@ -7525,17 +7979,26 @@ __global__ void scar_gj_scache_ro_dkey_kernel(
         const float decay_w0 = s_decay_w0;
         const float k_dot_q  = s_k_dot_q;
         const float inv_rw   = (rw_sum > (double)SCAR_RING_WSUM_EPS_F32) ? (float)(1.0 / rw_sum) : 0.0f;
-        const float* w_g     = d_w_fast_ro ? (d_w_fast_ro + (size_t)g * d_sub * dk) : nullptr;
+        const float* w_g     = d_w_fast_ro ? (d_w_fast_ro + (size_t)g * d_sub * w_kdim) : nullptr;
+        const float* kh_use  = (is_mh != 0) ? (out_dk + k_off) : kp;
 
         for (uint32_t s_sub = (uint32_t)tid; s_sub < d_sub; s_sub += 128u) {
-            uint32_t d_ch = scar_wy_bus_channel(db, g_use, d_sub, g, s_sub);
+            uint32_t d_ch = scar_wy_bus_channel_ex(db, g_use, d_sub, g, s_sub, is_mh);
             double wk_d = 0.0, wq_d = 0.0;
             if (w_g != nullptr) {
-                const float* w_row = w_g + (size_t)s_sub * dk;
-                for (uint32_t k = 0u; k < dk; ++k) {
-                    double wv = (double)scar_dev_sanitize(w_row[k]);
-                    wk_d += wv * (double)kp[k];
-                    wq_d += wv * (double)qp[k];
+                const float* w_row = w_g + (size_t)s_sub * w_kdim;
+                if (is_mh != 0) {
+                    for (uint32_t k = 0u; k < w_kdim; ++k) {
+                        double wv = (double)scar_dev_sanitize(w_row[k]);
+                        wk_d += wv * (double)kh_use[k];
+                        wq_d += wv * (double)s_q_head[k];
+                    }
+                } else {
+                    for (uint32_t k = 0u; k < w_kdim; ++k) {
+                        double wv = (double)scar_dev_sanitize(w_row[k]);
+                        wk_d += wv * (double)kh_use[k];
+                        wq_d += wv * (double)qp[k];
+                    }
                 }
                 wk_d *= (double)decay_w0;
                 wq_d *= (double)decay_w0;
@@ -8269,7 +8732,8 @@ extern "C" int scar_titan_cuda_speculative_ghost_jump(
             step_idx, n_rows, H1, out_qkv, df, dw, db, dk, G,
             rl, rl_alloc, bs, bs_alloc,
             flow_f_active ? in_ff_padded : 0u,
-            has_tri, has_uscar, lean_mode, pt_en
+            has_tri, has_uscar, lean_mode, pt_en,
+            (eng->cfg.enable_scache_mh != 0u) ? 1 : 0
         );
 
         /* Stage 4: Optional Cycle-0 Symplectic Geodesic Lookahead (rb <= SCAR_GHOST_FLOW_RANK_CAP, honoring v_row0 = full_rb * d!) */

@@ -4946,6 +4946,180 @@ int main(void) {
             }
         }
 
+        /* Gate 25 (Phase 3B / M5.14b): Gate Iso-MH4 Metal Zero-Copy Parity + 7-Axis Promotion + Ghost-Jump + Canonical Eval */
+        {
+            ScopedTempFile f_mh_base("g25_mh4_base", ".sfield.scar");
+            ScopedTempFile f_mh_grow("g25_mh4_g192", ".sfield.scar");
+            ScopedTempFile f_mh_sh("g25_mh4_eval", ".scarshard");
+
+            ScarEngineConfig cmh;
+            scar_default_config(&cmh, 128u);
+            cmh.d_key                = 128u;
+            cmh.num_subspaces        = 2u;
+            cmh.num_cycles           = 4u;
+            cmh.base_rank            = 2u;
+            cmh.scar_rank            = 8u;
+            cmh.num_mos_experts      = 4u;
+            cmh.mos_top_k            = 2u;
+            cmh.mos_rank             = 4u;
+            cmh.enable_point_3d      = 0u;
+            cmh.enable_scache_mh     = 1u;
+            cmh.num_mem_stages       = 2u;
+            cmh.f2_coalesce_theta    = 0.0f;
+            cmh.f2_max_patch_bytes   = 1u;
+            cmh.s1_g0_theta          = 0.0f;
+            cmh.s2_surprise_theta    = 0.0f;
+
+            bool ok_25a = false, ok_25b = false, ok_25c = false;
+            double cos_base_cm = 0.0, cos_iso_m = 0.0, cos_grow_cm = 0.0;
+            float max_iso_diff = 999.0f;
+            float eval_mh_loss = -1.0f;
+
+            const char* mh_seq = "Sovereign Metal Zero-Copy MH4 7-axis isometric test sequence across 4 interleaved stages!";
+            const uint32_t T_mh = static_cast<uint32_t>(strlen(mh_seq));
+            const size_t log_n = static_cast<size_t>(T_mh) * 256u;
+
+            if (scar_build_crystal_model_v9(f_mh_base.path, &cmh,
+                                            reinterpret_cast<const uint8_t*>(seed_corpus), strlen(seed_corpus)) == 0 &&
+                scar_promote_and_grow_v9_ex(f_mh_base.path, f_mh_grow.path,
+                                            192u, 192u, 192u, 192u, 6u, 8u, 2u, 0, -1, 4u) == 0) {
+                ScarCpuEngine*   ce_b = nullptr;
+                ScarMetalEngine* me_b = nullptr;
+                ScarCpuEngine*   ce_g = nullptr;
+                ScarMetalEngine* me_g = nullptr;
+                std::vector<float> cl_b(log_n), ml_b(log_n), cl_g(log_n), ml_g(log_n);
+                std::vector<uint8_t> ca_b(T_mh), ma_b(T_mh), ca_g(T_mh), ma_g(T_mh);
+
+                if (scar_cpu_engine_load_mmap(f_mh_base.path, nullptr, &ce_b) == 0 &&
+                    scar_metal_engine_load_zero_copy(f_mh_base.path, nullptr, &me_b) == 0) {
+                    ScarEngineConfig gm_b;
+                    memset(&gm_b, 0, sizeof(gm_b));
+                    ScarBusStateO1 cs_b = {}, ms_b = {};
+                    if (scar_metal_engine_get_config(me_b, &gm_b) == 0 &&
+                        gm_b.enable_scache_mh == 1u && gm_b.num_mem_stages == 2u &&
+                        scar_cpu_bus_state_init(ce_b, 1u, &cs_b) == 0 &&
+                        scar_metal_bus_state_init(me_b, 1u, &ms_b) == 0) {
+                        const size_t mb_init = ms_b.total_allocated_bytes;
+                        if (scar_cpu_forward_sequence(ce_b, &cs_b, reinterpret_cast<const uint8_t*>(mh_seq), 1u, T_mh,
+                                                      cl_b.data(), nullptr, ca_b.data(), nullptr) == 0 &&
+                            scar_metal_forward_sequence(me_b, &ms_b, reinterpret_cast<const uint8_t*>(mh_seq), 1u, T_mh,
+                                                        ml_b.data(), nullptr, ma_b.data(), nullptr) == 0 &&
+                            ms_b.total_allocated_bytes == mb_init) {
+                            cos_base_cm = scar_test_cos_strict_f64(cl_b.data(), ml_b.data(), log_n);
+                            uint32_t act_eq = 0u;
+                            for (uint32_t t = 0u; t < T_mh; ++t) if (ca_b[t] == ma_b[t]) act_eq++;
+
+                            /* Ghost-Jump MH4 CPU vs Metal parity (root virtual delta vdk/vdu cos > 0.99999 + finite scores) */
+                            VirtualGhostJumpDelta gj_c = {}, gj_m = {};
+                            uint8_t gb_c[4] = {}, gb_m[4] = {};
+                            float   gs_c[2] = {}, gs_m[2] = {};
+                            bool gj_ok = false;
+                            if (scar_ghost_jump_init(&gj_c, 2u, 4u, 128u) == 0 &&
+                                scar_ghost_jump_init(&gj_m, 2u, 4u, 128u) == 0 &&
+                                scar_cpu_speculative_ghost_jump(ce_b, &cs_b, &gj_c, reinterpret_cast<const uint8_t*>(mh_seq), 16u, 0.25f, gb_c, gs_c) == 0 &&
+                                scar_metal_speculative_ghost_jump(me_b, &ms_b, &gj_m, reinterpret_cast<const uint8_t*>(mh_seq), 16u, 0.25f, gb_m, gs_m) == 0 &&
+                                gj_c.delta_arena != nullptr && gj_m.delta_arena != nullptr) {
+                                ScarGhostArenaHeader hc = {}, hm = {};
+                                memcpy(&hc, gj_c.delta_arena, sizeof(hc));
+                                memcpy(&hm, gj_m.delta_arena, sizeof(hm));
+                                const float* vdk_c = reinterpret_cast<const float*>(static_cast<const uint8_t*>(gj_c.delta_arena) + hc.off_virt_dk);
+                                const float* vdk_m = reinterpret_cast<const float*>(static_cast<const uint8_t*>(gj_m.delta_arena) + hm.off_virt_dk);
+                                const float* vdu_c = reinterpret_cast<const float*>(static_cast<const uint8_t*>(gj_c.delta_arena) + hc.off_virt_du);
+                                const float* vdu_m = reinterpret_cast<const float*>(static_cast<const uint8_t*>(gj_m.delta_arena) + hm.off_virt_du);
+                                double vdk_cos = scar_test_cos_strict_f64(vdk_c, vdk_m, 128u);
+                                double vdu_cos = scar_test_cos_strict_f64(vdu_c, vdu_m, 128u);
+                                gj_ok = scar_isfinite_f32(gs_m[0]) && scar_isfinite_f32(gs_m[1]) &&
+                                        scar_isfinite_f64(vdk_cos) && vdk_cos > 0.99999 &&
+                                        scar_isfinite_f64(vdu_cos) && vdu_cos > 0.99999 &&
+                                        fabsf(gs_c[0] - gs_m[0]) < 0.05f && fabsf(gs_c[1] - gs_m[1]) < 0.05f;
+                            }
+                            scar_ghost_jump_free(&gj_c);
+                            scar_ghost_jump_free(&gj_m);
+
+                            ok_25a = (scar_isfinite_f64(cos_base_cm) && cos_base_cm > 0.99999 &&
+                                      act_eq == T_mh && gj_ok);
+                        }
+                    }
+                    scar_cpu_bus_state_free(&cs_b);
+                    scar_metal_bus_state_free(&ms_b);
+                }
+
+                if (ok_25a &&
+                    scar_cpu_engine_load_mmap(f_mh_grow.path, nullptr, &ce_g) == 0 &&
+                    scar_metal_engine_load_zero_copy(f_mh_grow.path, nullptr, &me_g) == 0) {
+                    ScarEngineConfig gm_g;
+                    memset(&gm_g, 0, sizeof(gm_g));
+                    ScarBusStateO1 cs_g = {}, ms_g = {};
+                    if (scar_metal_engine_get_config(me_g, &gm_g) == 0 &&
+                        gm_g.d_world == 192u && gm_g.d_key == 192u && gm_g.num_subspaces == 3u &&
+                        gm_g.enable_scache_mh == 1u && gm_g.num_mem_stages == 4u &&
+                        scar_cpu_bus_state_init(ce_g, 1u, &cs_g) == 0 &&
+                        scar_metal_bus_state_init(me_g, 1u, &ms_g) == 0) {
+                        const size_t mg_init = ms_g.total_allocated_bytes;
+                        if (scar_cpu_forward_sequence(ce_g, &cs_g, reinterpret_cast<const uint8_t*>(mh_seq), 1u, T_mh,
+                                                      cl_g.data(), nullptr, ca_g.data(), nullptr) == 0 &&
+                            scar_metal_forward_sequence(me_g, &ms_g, reinterpret_cast<const uint8_t*>(mh_seq), 1u, T_mh,
+                                                        ml_g.data(), nullptr, ma_g.data(), nullptr) == 0 &&
+                            ms_g.total_allocated_bytes == mg_init) {
+                            cos_iso_m   = scar_test_cos_strict_f64(ml_b.data(), ml_g.data(), log_n);
+                            cos_grow_cm = scar_test_cos_strict_f64(cl_g.data(), ml_g.data(), log_n);
+                            max_iso_diff = 0.0f;
+                            for (size_t i = 0u; i < log_n; ++i) {
+                                float dfv = fabsf(ml_b[i] - ml_g[i]);
+                                if (dfv > max_iso_diff) max_iso_diff = dfv;
+                            }
+                            ok_25b = (scar_isfinite_f64(cos_iso_m) && cos_iso_m > 0.999999 &&
+                                      max_iso_diff < 1e-5f &&
+                                      scar_isfinite_f64(cos_grow_cm) && cos_grow_cm > 0.99999);
+                        }
+                    }
+                    scar_cpu_bus_state_free(&cs_g);
+                    scar_metal_bus_state_free(&ms_g);
+                }
+
+                if (ce_b) scar_cpu_engine_free(ce_b);
+                if (me_b) scar_metal_engine_free(me_b);
+                if (ce_g) scar_cpu_engine_free(ce_g);
+                if (me_g) scar_metal_engine_free(me_g);
+
+                /* 25c: Canonical Metal Zero-Copy evaluation on promoted d=192 L_mem=4 MH4 crystal */
+                std::vector<uint8_t> sh_mh(512u);
+                for (size_t i = 0u; i < sh_mh.size(); ++i) sh_mh[i] = static_cast<uint8_t>(seed_corpus[i % strlen(seed_corpus)]);
+                if (scar_shard_pack_utf8(f_mh_sh.path, sh_mh.data(), sh_mh.size(), 64u) == 0) {
+                    ScarMmapView sh_mv = {nullptr, 0, -1, 0};
+                    if (scar_mmap_open(f_mh_sh.path, 0, &sh_mv) == 0) {
+                        ScarCanonicalEvalConfig ec;
+                        scar_canonical_eval_default_config(&ec);
+                        ec.backend        = SCAR_EVAL_BACKEND_METAL;
+                        ec.batch_size     = 1u;
+                        ec.seq_len        = 64u;
+                        ec.num_windows    = 2u;
+                        ec.ghost_branches = 2u;
+                        ec.ghost_horizon  = 4u;
+                        ScarCanonicalEvalReport er;
+                        memset(&er, 0, sizeof(er));
+                        if (scar_metal_evaluate_canonical(f_mh_grow.path, nullptr, &sh_mv, nullptr, &ec, &er) == 0 &&
+                            scar_isfinite_f64(er.loss_fy_stream) && er.loss_fy_stream >= 0.0 &&
+                            er.scache_delta_bytes == 0u && er.ghost_gen_bytes > 0u && er.zero_copy_verified == 1) {
+                            eval_mh_loss = static_cast<float>(er.loss_fy_stream);
+                            ok_25c = true;
+                        }
+                    }
+                    if (sh_mv.base_ptr) scar_mmap_close(&sh_mv);
+                }
+            }
+
+            printf("[Gate 25] Gate Iso-MH4 Metal Zero-Copy (BaseCPU=Metal=%.7f | Iso128->192_L4 cos=%.7f diff=%.2e | GrowCPU=Metal=%.7f | EvalLoss=%.4f): ok=(%d,%d,%d)\n",
+                   cos_base_cm, cos_iso_m, max_iso_diff, cos_grow_cm, eval_mh_loss,
+                   ok_25a ? 1 : 0, ok_25b ? 1 : 0, ok_25c ? 1 : 0);
+            if (!(ok_25a && ok_25b && ok_25c)) {
+                fprintf(stderr, "FAIL: Gate 25 Gate Iso-MH4 Metal Zero-Copy verification failed!\n");
+                scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
+                unlink(sfield_path); unlink(uscar_path);
+                return 64;
+            }
+        }
+
         scar_metal_engine_free(m_eng);
         scar_cpu_engine_free(c_eng);
         unlink(sfield_path);

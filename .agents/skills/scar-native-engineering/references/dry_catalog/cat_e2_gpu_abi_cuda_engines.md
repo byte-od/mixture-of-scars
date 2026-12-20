@@ -1,6 +1,6 @@
 # Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`27` Estado 1 + `86` Estado 2 = `113` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`27` Estado 1 + `92` Estado 2 = `119` símbolos (`0` Estado 3)**
 
 ## Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
@@ -19,7 +19,7 @@
 | `ScarGpuPoint3DParams` | `native/include/scar_gpu_abi_structs.inc` | ObjC++ / MSL | ABI `PointScarFlow 3D` (`32B`) |
 | `ScarGpuUscarQueryParams` | `native/include/scar_gpu_abi_structs.inc` | ObjC++ / MSL | ABI consulta $\mathcal{O}(1)$ `.uscar v2` (`32B`) |
 | `ScarGpuGjCayleyParams` | `native/include/scar_gpu_abi_structs.inc` | ObjC++ / MSL | ABI `Cayley` no `Ghost-Jump` (`32B`) |
-| `ScarGpuGhostJumpParams` | `native/include/scar_gpu_abi_structs.inc` | ObjC++ / MSL | ABI `VirtualGhostJumpDelta` (`112B`) |
+| `ScarGpuGhostJumpParams` | `native/include/scar_gpu_abi_structs.inc` | ObjC++ / MSL | ABI `VirtualGhostJumpDelta` (`128B`, inclui `enable_scache_mh`) |
 | `ScarGpuUScarBucketDir` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | Diretório único de bucket `.uscar v2` (`64B`, typedef `UScarBucketDirEntry`) |
 | `ScarGpuUScarMeta` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | Metadado único de cartucho `.uscar v2` (`64B`, typedef `UScarCartridgeMeta`) |
 | `ScarGpuSci2DGatherParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / ObjC++ / CUDA / MSL | ABI gather $\mathcal{O}(1)$ `SC2DSCAR v2` (`96B`) |
@@ -124,6 +124,12 @@
 | `scar_dev_is_exact_legacy_h8_241` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (guarda única de preservação zero-resíduo do código legado `241` em `sym_h8=1`, `2×` local em `e8_substrate.cu`) |
 | `scar_dev_project_bp_delta_tile64` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (projeção fast-scar `bp_delta` 64T com redução única pós-loop, `2×` local em `e8_substrate.cu`) |
 | `scar_dev_project_and_consolidate_bp_tile64` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (projeção fast-scar `ap_f16` via `FWHT-64` + consolidação `65%` de `bp_delta`, `2×` local em `e8_substrate.cu`) |
+| `scar_mh_head_unit_norm_qk_kernel` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (normalização `unit_2e` 1-warp/cabeça Stage-0 MH, `1×` local em `scache_uscar_rrr.cu`) |
+| `scar_mh_head_unit_norm_qk_bwd_inplace_kernel` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (pullback in-place `unit_2e` por cabeça entre `cuda_wy_bwd_scan` e Ring/Biorth, `1×` local em `scache_uscar_rrr.cu`) |
+| `scar_cuda_run_inner_mem_stage_fwd` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (estágio interno `Pure-MH-WY` forward compartilhado por `forward_chunk` e `train_step_no_grad`, `2×` local em `uvv_titan_engine.cu`) |
+| `scar_cuda_run_inner_mem_stage_bwd` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (estágio interno `Pure-MH-WY` reverso $\mathcal{O}(1)$ + UVV no Estágio 7, `1×` local em `uvv_titan_engine.cu`) |
+| `scar_wake_dormant_mh_stage0_heads_kernel` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (wake Zero-Sync Passo-1 de cabeças MH Camada-0 recém-expandidas `Q_h==K_h` harmônico E8, `1×` local em `uvv_titan_engine.cu`) |
+| `scar_wake_dormant_mh_stage0_heads` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (orquestrador Zero-Sync Passo-1 acoplado a `scar_wake_dormant_collinear_mos`, `1×` local em `uvv_titan_engine.cu`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

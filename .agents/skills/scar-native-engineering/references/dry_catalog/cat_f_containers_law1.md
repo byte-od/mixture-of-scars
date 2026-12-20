@@ -1,6 +1,6 @@
 # Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`107` Estado 1 + `21` Estado 2 = `128` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`110` Estado 1 + `23` Estado 2 = `133` símbolos (`0` Estado 3)**
 
 ## Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
@@ -74,7 +74,7 @@
 | `scar_v6_max_encoded_2d_bytes` | `native/include/scar_api.h` | C11 / C++20 | Capacidade máxima determinística de container `.scar v6` 2D (`SC2DSCAR v1/v3`) |
 | `scar_v6_encode_2d_f32_to_buf` | `native/include/scar_api.h` | C11 / C++20 | Codificador canônico `.scar v6` 2D em buffer |
 | `scar_v6_decode_f32_from_buf` | `native/include/scar_codec_internal.h` | C11 / C++20 | Decodificador canônico `.scar v6` 1D/2D com verificação Lei 1 |
-| `scar_sfield_v9_max_descriptors` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Limite superior `40u + 26u * num_cycles` de descritores v9 |
+| `scar_sfield_v9_max_descriptors` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Limite superior `40u + 29u * num_cycles` de descritores v9 (incl. `CYCLE_MEM_QKV`) |
 | `scar_sfield_v9_find_desc` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Busca de descritor `const` por `layer_id` em `.sfield.scar v9` |
 | `scar_sfield_v9_find_mut_desc` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Busca de descritor mutável por `layer_id` em `.sfield.scar v9` |
 | `scar_sfield_v9_parse_mos_top_k` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Parser seguro de `mos_top_k` imune a `+Inf`/`NaN` UB |
@@ -114,6 +114,9 @@
 | `SCAR_SZR6_V1_FLAG_RAW` | `native/include/scar_codec_internal.h` | C11 / C++20 | Flag `SZR6 v1` de bypass raw (`5×` em `scar_zarr3_codec.c`/tests) |
 | `scar_core_zarr_dtype_elem_bytes` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura `{1,2,4,8,16}` dos 14 dtypes `SZR6 v2` (`scar_scientific_nd_zarr.c` + `scar_test_common.h`) |
 | `SCAR_SFIELD_FLAG_MOS_DUAL_CONE` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Flag opt-in `0x40u` de roteamento `MoS` Dual-Cone Antitético em `.sfield.scar v9` (`scar_operator_core.c` + `scar_container.c` + `uvv_titan_engine.cu`) |
+| `SCAR_SFIELD_FLAG_SCACHE_MH` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Flag opt-in `0x80u` de `SCache` Multi-Head Block-Diagonal (`M5.14b`) em `.sfield.scar v9` |
+| `scar_sfield_v9_reconcile_mh_presence` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Reconciliador fail-closed 1:1 de `SCAR_SFIELD_FLAG_SCACHE_MH` + geometria `d_bus==d_key==64*G` + `CYCLE_MEM_QKV(m)` (`M5.14b`, alignment-safe) |
+| `scar_promote_and_grow_v9_ex` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Expansão/promoção geodésica isométrica 7-eixos com `target_num_mem_stages` (`Gate Iso-MH4`, `M5.14b`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -126,6 +129,8 @@
 | `scar_v6_eval_scar_blk64` | `native/src/c99/scar_container.c` | `native/include/scar_codec_internal.h` (avaliador de bloco-64 ternário `.scar v6` 2D v1/v3, `2×` local em `scar_container.c`) |
 | `scar_v6_compact_spikes_inplace` | `native/src/c99/scar_container.c` | `native/include/scar_codec_internal.h` (compactação in-place de spikes `.scar v6` 1D/2D v3, `2×` local em `scar_container.c`) |
 | `scar_v9_reserve_model_descriptors` | `native/src/c99/scar_container.c` | `native/include/scar_codec_internal.h` (se outro construtor de `.sfield.scar v9` surgir) |
+| `scar_seed_collinear_qk_vacuum_v_mem_qkv` | `native/src/c99/scar_container.c` | `native/include/scar_codec_internal.h` (semente colinear `Q==K` + vácuo `V=0x00` para estágios internos recém-crescidos `Gate Iso-MH4`, `1×` local em `scar_container.c`) |
+| `scar_seed_expanded_mh_inner_new_heads` | `native/src/c99/scar_container.c` | `native/include/scar_codec_internal.h` (semente colinear `Q==K` + vácuo `V=0x00` para cabeças novas `h >= H0` de estágios expandidos `Gate Iso-MH4`, `1×` local em `scar_container.c`) |
 | `scar_sci2d_ruiz_equilibrate_axis_f64` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (loop local 1-eixo delegando a `scar_sci2d_ruiz_equilibrate_elem_f64`, `4×` local em `scar_scientific_2d.c`) |
 | `scar_sci2d_run_quantize_pass` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (despacho local unificado GPU/CPU de quantização Pass 1 & Pass 2, `2×` local em `scar_scientific_2d.c`) |
 | `scar_sci2d_eval_scar_mat_worker` | `native/src/c99/scar_scientific_2d.c` | `native/include/scar_codec_internal.h` (worker paralelo `O(eff_rank * numel)` de avaliação `s_cur` no refit `gamma_ranks`, `1×` local em `scar_scientific_2d.c`) |

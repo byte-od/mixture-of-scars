@@ -142,6 +142,7 @@ enum ScarTensorKindV9 {
 #define SCAR_SFIELD_FLAG_LEAN_CORE       0x10u /* 8-Stage Sovereign Scar Lean topology (no redundant mixers/tiers) */
 #define SCAR_SFIELD_FLAG_PROPER_TIME_SO2 0x20u /* Optional planar SO(2) proper-time phase (OFF by default per D1) */
 #define SCAR_SFIELD_FLAG_MOS_DUAL_CONE   0x40u /* Optional Wave 6A (V2.4) Block-64 skew-orthogonal Dual-Cone MoS */
+#define SCAR_SFIELD_FLAG_SCACHE_MH       0x80u /* Optional Wave M5.14b Multi-Head Block-Diagonal SCache (H=db/64, d_k_head=64) */
 
 typedef struct {
     char     magic[8];          /* "SCARFDv9" */

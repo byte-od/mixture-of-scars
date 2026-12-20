@@ -700,8 +700,9 @@ inline float msl_safe_state_cos_serial(
     return (n2 > SCAR_STATE_UNIT_N2_FALLBACK_EPS_F32) ? msl_sanitize_f32(dp * rsqrt(n2)) : 0.0f;
 }
 
+template <typename QPtr>
 inline float msl_safe_state_dot_serial(
-    device const float* q_unit,
+    QPtr q_unit,
     device const float* v_vec,
     uint D
 ) {
@@ -3342,6 +3343,27 @@ inline void msl_scache_ring_biorth_readout_generic(
 }
 
 /* Kernel 4c: Exact Chunkwise WY + SlidingRing + Cached BiorthogonalDualWheel + USCARv2 + Saturation */
+/* Single-source 32-lane SIMD 64-dim 2^E-safe unit normalization (0 B SRAM, 0 barriers, exact 2^E from 1e-42f to FLT_MAX) */
+inline void msl_unit64_simd_pair(thread float& a0, thread float& a1) {
+    a0 = msl_sanitize_f32(a0);
+    a1 = msl_sanitize_f32(a1);
+    float am = simd_max(max(msl_abs_f32(a0), msl_abs_f32(a1)));
+    float s1, s2, inv_s1, inv_s2;
+    int e_exp, is_z;
+    msl_pow2_scales_from_amax_2e(am, s1, s2, inv_s1, inv_s2, e_exp, is_z);
+    if (is_z == 0) {
+        float x0 = (a0 * s1) * s2;
+        float x1 = (a1 * s1) * s2;
+        float n2 = simd_sum(x0 * x0 + x1 * x1);
+        float inv_n = (n2 > 0.0f && scar_core_isfinite_f32(n2)) ? rsqrt(n2) : 0.0f;
+        a0 = msl_sanitize_f32(x0 * inv_n);
+        a1 = msl_sanitize_f32(x1 * inv_n);
+    } else {
+        a0 = 0.0f;
+        a1 = 0.0f;
+    }
+}
+
 kernel void k_scache_bus_o1_scan(
     constant ScarMslBusParams& bp              [[buffer(0)]],
     device const float* q_all                  [[buffer(1)]], /* [T_pulsos, d_key] */
@@ -3423,29 +3445,55 @@ kernel void k_scache_bus_o1_scan(
         float surp = pulse_surprise[p];
 
         /* 1. Exact Chunkwise WY Equivalent Update + Readout (coalesced 32-lane SIMD-per-row w_fast stream!) */
+        const int is_mh = (bp.enable_scache_mh != 0u) ? 1 : 0;
+        const uint w_kdim = scar_core_wy_head_key_dim(Dk, is_mh);
         for (uint gs = simd_id; gs < G * d_sub; gs += num_simds) {
             uint g = gs / d_sub;
             uint s = gs % d_sub;
-            uint d_ch = scar_core_wy_bus_channel(Db, G, d_sub, g, s);
+            uint d_ch = scar_core_wy_bus_channel_ex(Db, G, d_sub, g, s, is_mh);
+            uint k_off = scar_core_wy_head_key_off(g, is_mh);
             float b_val_g = bet[g];
-            float gm = scar_core_wy_gamma_g_f32(b_val_g, g, G);
+            float gm = scar_core_wy_gamma_ex_f32(b_val_g, g, G, is_mh);
 
-            device float* w_row = w_fast + ((ulong(b) * ulong(G) + ulong(g)) * ulong(d_sub) + ulong(s)) * ulong(Dk);
-            float wk_lane = 0.0f;
-            for (uint c = simd_lane; c < Dk; c += 32u) {
-                wk_lane += msl_sanitize_f32(w_row[c]) * kp[c];
-            }
-            float wk  = simd_sum(msl_sanitize_f32(wk_lane));
-            float u_s = msl_sanitize_f32(b_val_g * (vp[d_ch] - gm * msl_sanitize_f32(wk)));
-            float y_lane = 0.0f;
-            for (uint c = simd_lane; c < Dk; c += 32u) {
-                float wn = msl_sanitize_f32(gm * msl_sanitize_f32(w_row[c]) + u_s * kp[c]);
-                w_row[c] = wn;
-                y_lane += wn * qp[c];
-            }
-            float y_s = simd_sum(msl_sanitize_f32(y_lane));
-            if (simd_lane == 0u) {
-                s_wy[d_ch] = msl_sanitize_f32(tier_w0 * msl_sanitize_f32(y_s));
+            device float* w_row = w_fast + ((ulong(b) * ulong(G) + ulong(g)) * ulong(d_sub) + ulong(s)) * ulong(w_kdim);
+            if (is_mh != 0) {
+                /* Per-head unit_2e(qp[k_off..+63]) and unit_2e(kp[k_off..+63]) in registers (0 B extra SRAM;
+                 * leaves global unit q_all/k_all intact for SlidingRing & BiorthogonalDualWheel!) */
+                uint c0 = simd_lane;
+                uint c1 = simd_lane + 32u;
+                float q0 = qp[k_off + c0], q1 = qp[k_off + c1];
+                msl_unit64_simd_pair(q0, q1);
+                float k0 = kp[k_off + c0], k1 = kp[k_off + c1];
+                msl_unit64_simd_pair(k0, k1);
+                float w0 = msl_sanitize_f32(w_row[c0]);
+                float w1 = msl_sanitize_f32(w_row[c1]);
+                float wk = simd_sum(msl_sanitize_f32(w0 * k0 + w1 * k1));
+                float u_s = msl_sanitize_f32(b_val_g * (vp[d_ch] - gm * msl_sanitize_f32(wk)));
+                float wn0 = msl_sanitize_f32(gm * w0 + u_s * k0);
+                float wn1 = msl_sanitize_f32(gm * w1 + u_s * k1);
+                w_row[c0] = wn0;
+                w_row[c1] = wn1;
+                float y_s = simd_sum(msl_sanitize_f32(wn0 * q0 + wn1 * q1));
+                if (simd_lane == 0u) {
+                    s_wy[d_ch] = msl_sanitize_f32(tier_w0 * msl_sanitize_f32(y_s));
+                }
+            } else {
+                float wk_lane = 0.0f;
+                for (uint c = simd_lane; c < Dk; c += 32u) {
+                    wk_lane += msl_sanitize_f32(w_row[c]) * kp[c];
+                }
+                float wk  = simd_sum(msl_sanitize_f32(wk_lane));
+                float u_s = msl_sanitize_f32(b_val_g * (vp[d_ch] - gm * msl_sanitize_f32(wk)));
+                float y_lane = 0.0f;
+                for (uint c = simd_lane; c < Dk; c += 32u) {
+                    float wn = msl_sanitize_f32(gm * msl_sanitize_f32(w_row[c]) + u_s * kp[c]);
+                    w_row[c] = wn;
+                    y_lane += wn * qp[c];
+                }
+                float y_s = simd_sum(msl_sanitize_f32(y_lane));
+                if (simd_lane == 0u) {
+                    s_wy[d_ch] = msl_sanitize_f32(tier_w0 * msl_sanitize_f32(y_s));
+                }
             }
         }
         threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -3458,7 +3506,7 @@ kernel void k_scache_bus_o1_scan(
         );
 
         /* 4. Causal Updates to SlidingRing & Biorthogonal Shock Bank */
-        if (rl > 0u && surp >= bp.s1_g0_theta) {
+        if (rl > 0u && scar_core_ring_should_write_f32(surp, bp.s1_g0_theta, is_mh) != 0) {
             if (tid == 0u) s_ctrl_u[0] = ring_head[b] % rl;
             threadgroup_barrier(mem_flags::mem_threadgroup);
             uint hd = s_ctrl_u[0];
@@ -3556,6 +3604,84 @@ kernel void k_scache_bus_o1_scan(
         msl_zero_preserving_sat_tg(s_wy, s_red, Db, tid, tg_size);
         for (uint d = tid; d < Db; d += tg_size) pulse_bus_out[ulong(p) * ulong(Db) + ulong(d)] = s_wy[d];
         threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+}
+
+/* Kernel 4c-MH: Fused Interleaved Multi-Head Pure-WY SCache Stage (l >= 1, 16.1 KiB SRAM << 32 KiB, 100% uniform barriers) */
+kernel void k_scache_mh_inner_wy_scan(
+    constant ScarMslBusParams& bp              [[buffer(0)]],
+    device const float* y_qkv                  [[buffer(1)]], /* [T_pulsos, bp.qkv_rows] */
+    device const float* pulse_surprise         [[buffer(2)]], /* [T_pulsos] */
+    device const uint*  pulse_offsets          [[buffer(3)]], /* [B + 1] */
+    device float*       w_fast_stage           [[buffer(4)]], /* [B, H, 64, 64] */
+    device float*       pulse_bus_inout        [[buffer(5)]], /* [T_pulsos, Db] (+= 0.5f * sat(wy)) */
+    uint b                                     [[threadgroup_position_in_grid]],
+    uint tid                                   [[thread_index_in_threadgroup]],
+    uint tg_size                               [[threads_per_threadgroup]],
+    uint simd_lane                             [[thread_index_in_simdgroup]],
+    uint simd_id                               [[simdgroup_index_in_threadgroup]]
+) {
+    if (b >= bp.B) return;
+    uint p0 = pulse_offsets[b];
+    uint p1 = pulse_offsets[b + 1u];
+    if (p0 >= p1) return;
+
+    uint Dk = bp.d_key;
+    uint Db = bp.d_bus;
+    uint G  = max(bp.num_subspaces, 1u);
+    uint qkv_rows = bp.qkv_rows;
+    uint num_simds = msl_num_simdgroups(tg_size);
+
+    /* 16.125 KiB SRAM total (well within 32 KiB Apple Silicon limit) */
+    threadgroup float s_v[SCAR_METAL_MAX_MODEL_DIM];
+    threadgroup float s_wy[SCAR_METAL_MAX_MODEL_DIM];
+    threadgroup float s_red[32];
+
+    for (uint p = p0; p < p1; ++p) {
+        device const float* yrow = y_qkv + ulong(p) * ulong(qkv_rows);
+        device const float* b_raw = yrow + 2u * Dk + Db;
+        float surp = pulse_surprise[p];
+
+        /* 1. Global zero-preserving saturation on V */
+        for (uint d = tid; d < Db; d += tg_size) s_v[d] = msl_sanitize_f32(yrow[2u * Dk + d]);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        msl_zero_preserving_sat_tg(s_v, s_red, Db, tid, tg_size);
+
+        /* 2. Coalesced 32-lane SIMD-per-row Block-Diagonal 64x64 MH-WY Update + Readout */
+        for (uint gs = simd_id; gs < Db; gs += num_simds) {
+            uint g = gs >> 6;
+            uint k_off = g * SCAR_MH_HEAD_DIM;
+            float b_val_g = scar_core_wy_beta_f32(surp, b_raw[g]);
+            float gm = scar_core_wy_gamma_ex_f32(b_val_g, g, G, 1);
+
+            uint c0 = simd_lane;
+            uint c1 = simd_lane + 32u;
+            float q0 = yrow[k_off + c0], q1 = yrow[k_off + c1];
+            msl_unit64_simd_pair(q0, q1);
+            float k0 = yrow[Dk + k_off + c0], k1 = yrow[Dk + k_off + c1];
+            msl_unit64_simd_pair(k0, k1);
+
+            device float* w_row = w_fast_stage + (ulong(b) * ulong(Db) + ulong(gs)) * ulong(SCAR_MH_HEAD_DIM);
+            float w0 = msl_sanitize_f32(w_row[c0]);
+            float w1 = msl_sanitize_f32(w_row[c1]);
+            float wk = simd_sum(msl_sanitize_f32(w0 * k0 + w1 * k1));
+            float u_s = msl_sanitize_f32(b_val_g * (s_v[gs] - gm * msl_sanitize_f32(wk)));
+            float wn0 = msl_sanitize_f32(gm * w0 + u_s * k0);
+            float wn1 = msl_sanitize_f32(gm * w1 + u_s * k1);
+            w_row[c0] = wn0;
+            w_row[c1] = wn1;
+            float y_s = simd_sum(msl_sanitize_f32(wn0 * q0 + wn1 * q1));
+            if (simd_lane == 0u) s_wy[gs] = msl_sanitize_f32(y_s);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        /* 3. Global zero-preserving saturation + reversible residual injection into pulse_bus */
+        msl_zero_preserving_sat_tg(s_wy, s_red, Db, tid, tg_size);
+        device float* bus_dst = pulse_bus_inout + ulong(p) * ulong(Db);
+        for (uint d = tid; d < Db; d += tg_size) {
+            bus_dst[d] = msl_sanitize_f32(msl_sanitize_f32(bus_dst[d]) + SCAR_MH_STAGE_RES_SCALE_F32 * s_wy[d]);
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     }
 }
 
@@ -4889,25 +5015,45 @@ kernel void k_gj_scache_ro_dkey(
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     }
 
-    /* 4. Read-only W_fast + Virtual Rank-n_delta WY Overlay in true d_key space (scar_engine_cpu.c:2595-2636) */
-    for (uint j = 0u; j < nd_use; ++j) {
-        device const float* dkj = virt_dk_b + ulong(j) * ulong(Dk);
-        float lk = 0.0f, lq = 0.0f;
-        for (uint c = tid; c < Dk; c += tg_size) {
-            float dj = dkj[c];
-            lk += dj * out_dk[c];
-            lq += dj * q_row[c];
+    /* 4. Read-only W_fast + Virtual Rank-n_delta WY Overlay in true d_key space (or per-head 64x64 in MH mode!) */
+    const int is_mh = (gp.enable_scache_mh != 0u) ? 1 : 0;
+    const uint w_kdim = scar_core_wy_head_key_dim(Dk, is_mh);
+    threadgroup float s_q_head[SCAR_MH_HEAD_DIM];
+    if (is_mh != 0) {
+        /* Per-head unit_2e on out_dk (used exclusively by WY + virt_dk; keeps global q_row intact for Ring/Biorth!) */
+        for (uint h = simd_id; h < G; h += num_simds) {
+            uint k_off = h * SCAR_MH_HEAD_DIM;
+            uint c0 = simd_lane;
+            uint c1 = simd_lane + 32u;
+            float k0 = out_dk[k_off + c0], k1 = out_dk[k_off + c1];
+            msl_unit64_simd_pair(k0, k1);
+            out_dk[k_off + c0] = k0;
+            out_dk[k_off + c1] = k1;
         }
-        float rk = msl_tg_reduce_sum(lk, s_red, tid, tg_size);
-        float rq = msl_tg_reduce_sum(lq, s_red, tid, tg_size);
-        if (tid == 0u) {
-            s_dk_dot_k[j] = msl_sanitize_f32(rk);
-            s_dk_dot_q[j] = msl_sanitize_f32(rq);
-        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     }
-    float kq_loc = 0.0f;
-    for (uint c = tid; c < Dk; c += tg_size) kq_loc += out_dk[c] * q_row[c];
-    float k_dot_q = msl_sanitize_f32(msl_tg_reduce_sum(kq_loc, s_red, tid, tg_size));
+
+    float k_dot_q = 0.0f;
+    if (is_mh == 0) {
+        for (uint j = 0u; j < nd_use; ++j) {
+            device const float* dkj = virt_dk_b + ulong(j) * ulong(Dk);
+            float lk = 0.0f, lq = 0.0f;
+            for (uint c = tid; c < Dk; c += tg_size) {
+                float dj = dkj[c];
+                lk += dj * out_dk[c];
+                lq += dj * q_row[c];
+            }
+            float rk = msl_tg_reduce_sum(lk, s_red, tid, tg_size);
+            float rq = msl_tg_reduce_sum(lq, s_red, tid, tg_size);
+            if (tid == 0u) {
+                s_dk_dot_k[j] = msl_sanitize_f32(rk);
+                s_dk_dot_q[j] = msl_sanitize_f32(rq);
+            }
+        }
+        float kq_loc = 0.0f;
+        for (uint c = tid; c < Dk; c += tg_size) kq_loc += out_dk[c] * q_row[c];
+        k_dot_q = msl_sanitize_f32(msl_tg_reduce_sum(kq_loc, s_red, tid, tg_size));
+    }
 
     float tier_w0 = msl_sanitize_f32(head_scalars[SCAR_HS_TIER_WY]);
     float tier_w1 = msl_sanitize_f32(head_scalars[SCAR_HS_TIER_RING]);
@@ -4915,8 +5061,39 @@ kernel void k_gj_scache_ro_dkey(
     device const float* b_raw = yrow + 2u * Dk + Db;
 
     for (uint g = 0u; g < G; ++g) {
+        uint k_off = scar_core_wy_head_key_off(g, is_mh);
         float bet = scar_core_wy_beta_f32(SCAR_GHOST_VIRT_SURPRISE_F32, b_raw[g]);
-        float gm  = scar_core_wy_gamma_g_f32(bet, g, G);
+        float gm  = scar_core_wy_gamma_ex_f32(bet, g, G, is_mh);
+        if (is_mh != 0) {
+            if (simd_id == 0u) {
+                uint c0 = simd_lane;
+                uint c1 = simd_lane + 32u;
+                float q0 = msl_sanitize_f32(q_row[k_off + c0]);
+                float q1 = msl_sanitize_f32(q_row[k_off + c1]);
+                msl_unit64_simd_pair(q0, q1);
+                s_q_head[c0] = q0;
+                s_q_head[c1] = q1;
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            for (uint j = 0u; j < nd_use; ++j) {
+                device const float* dkj_g = virt_dk_b + ulong(j) * ulong(Dk) + ulong(k_off);
+                float lk = 0.0f, lq = 0.0f;
+                for (uint c = tid; c < SCAR_MH_HEAD_DIM; c += tg_size) {
+                    float dj = dkj_g[c];
+                    lk += dj * out_dk[k_off + c];
+                    lq += dj * s_q_head[c];
+                }
+                float rk = msl_tg_reduce_sum(lk, s_red, tid, tg_size);
+                float rq = msl_tg_reduce_sum(lq, s_red, tid, tg_size);
+                if (tid == 0u) {
+                    s_dk_dot_k[j] = msl_sanitize_f32(rk);
+                    s_dk_dot_q[j] = msl_sanitize_f32(rq);
+                }
+            }
+            float kq_loc = 0.0f;
+            for (uint c = tid; c < SCAR_MH_HEAD_DIM; c += tg_size) kq_loc += out_dk[k_off + c] * s_q_head[c];
+            k_dot_q = msl_sanitize_f32(msl_tg_reduce_sum(kq_loc, s_red, tid, tg_size));
+        }
         if (tid == 0u) {
             out_gm[g] = gm;
             float cum_w0 = 1.0f;
@@ -4931,23 +5108,23 @@ kernel void k_gj_scache_ro_dkey(
         threadgroup_barrier(mem_flags::mem_threadgroup);
 
         float decay_w0 = s_decay_w0;
-        device const float* w_g = st_w_fast + ulong(g) * ulong(d_sub) * ulong(Dk);
+        device const float* w_g = st_w_fast + ulong(g) * ulong(d_sub) * ulong(w_kdim);
         /* Coalesced SIMD-per-row single-pass fused (wk, wq) dot over w_fast with exact 2^E extreme fallback */
         for (uint s = simd_id; s < d_sub; s += num_simds) {
-            uint d_ch = scar_core_wy_bus_channel(Db, G, d_sub, g, s);
-            device const float* w_row = w_g + ulong(s) * ulong(Dk);
+            uint d_ch = scar_core_wy_bus_channel_ex(Db, G, d_sub, g, s, is_mh);
+            device const float* w_row = w_g + ulong(s) * ulong(w_kdim);
             float wk_lane = 0.0f;
             float wq_lane = 0.0f;
             float wv_amax_lane = 0.0f;
             uint  bad_lane = 0u;
-            for (uint c = simd_lane; c < Dk; c += simd_width) {
+            for (uint c = simd_lane; c < w_kdim; c += simd_width) {
                 float raw_wv = w_row[c];
                 if (!scar_core_isfinite_f32(raw_wv)) bad_lane = 1u;
                 float wv = msl_sanitize_f32(raw_wv);
                 float av = msl_abs_f32(wv);
                 if (av > wv_amax_lane) wv_amax_lane = av;
-                wk_lane += wv * out_dk[c];
-                wq_lane += wv * q_row[c];
+                wk_lane += wv * out_dk[k_off + c];
+                wq_lane += wv * ((is_mh != 0) ? s_q_head[c] : q_row[c]);
             }
             float wv_amax = simd_max(wv_amax_lane);
             uint  any_bad = simd_max(bad_lane);
@@ -4956,8 +5133,10 @@ kernel void k_gj_scache_ro_dkey(
             if (simd_lane == 0u) {
                 if (any_bad != 0u || wv_amax > SCAR_SAT_FP32_AMAX_FALLBACK_F32 ||
                     !scar_core_isfinite_f32(wk_sum) || !scar_core_isfinite_f32(wq_sum)) {
-                    wk_sum = msl_safe_state_dot_serial(out_dk, w_row, Dk);
-                    wq_sum = msl_safe_state_dot_serial(q_row,  w_row, Dk);
+                    wk_sum = msl_safe_state_dot_serial(out_dk + k_off, w_row, w_kdim);
+                    wq_sum = (is_mh != 0)
+                        ? msl_safe_state_dot_serial(s_q_head, w_row, w_kdim)
+                        : msl_safe_state_dot_serial(q_row, w_row, w_kdim);
                 }
                 float wk = msl_sanitize_f32(decay_w0 * msl_sanitize_f32(wk_sum));
                 float wq = msl_sanitize_f32(decay_w0 * msl_sanitize_f32(wq_sum));
