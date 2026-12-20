@@ -127,6 +127,19 @@ void scar_ghost_jump_free(VirtualGhostJumpDelta* gj);
 
 void scar_simd_fwht64_batch_f32(float* data, size_t num_blocks64, const float* signs64);
 
+void scar_simd_e8_ms_ternary_gemm_f32(
+    const float* x,                 /* [N, I] */
+    const uint8_t* codes_u8,        /* [O, I/8] (codes <= 240u) */
+    const uint16_t* shells_u16,     /* [O, I/64] 8x2-bit shells per Block-64, or NULL (uniform 1.0f) */
+    const uint8_t* a_tern_2bit,     /* [r_s, I/4] or NULL */
+    const uint8_t* b_tern_2bit,     /* [O, r_s/4] or NULL */
+    const float* signs_in,          /* [I] +-1 Rademacher */
+    float tau_base,
+    float gamma_scar,
+    float* y_out,                   /* [N, O] */
+    int N, int O, int I, int r_s
+);
+
 void scar_simd_e8_ternary_gemm_f32(
     const float* x,                 /* [N, I] */
     const uint8_t* codes_u8,        /* [O, I/8] (1.000 bpw) */

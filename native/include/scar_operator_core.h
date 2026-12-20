@@ -356,6 +356,20 @@ SCAR_HD uint64_t scar_op_e8_bytes(uint32_t rows, uint32_t cols) {
     return (uint64_t)rows * (uint64_t)(cols >> 3);
 }
 
+/* Wave 6C (SCARFD10): Co-located 2-section E8-MultiShell slab sizing (1.250 bpw = codes_u8 + 64B-align + shells_u16) */
+SCAR_HD uint64_t scar_op_e8_shells_bytes(uint32_t rows, uint32_t cols) {
+    return (uint64_t)rows * (uint64_t)(cols >> 6) * 2ULL;
+}
+
+SCAR_HD uint64_t scar_op_e8_shells_offset(uint32_t rows, uint32_t cols) {
+    uint64_t c_bytes = scar_op_e8_bytes(rows, cols);
+    return (c_bytes + 63ULL) & ~63ULL;
+}
+
+SCAR_HD uint64_t scar_op_e8_ms_slab_bytes(uint32_t rows, uint32_t cols) {
+    return scar_op_e8_shells_offset(rows, cols) + scar_op_e8_shells_bytes(rows, cols);
+}
+
 SCAR_HD uint64_t scar_op_ta_bytes(uint32_t rank_scar, uint32_t cols) {
     return (uint64_t)rank_scar * (uint64_t)scar_ternary_row_bytes(cols);
 }
@@ -390,6 +404,7 @@ SCAR_HD uint32_t scar_sfield_v9_max_descriptors(uint32_t num_cycles) {
  * ============================================================================ */
 
 int scar_ternary_matrix_validate_2bit(const uint8_t* packed, uint32_t rows, uint32_t logical_cols);
+int scar_e8_ms_validate_codes_le240(const uint8_t* codes, uint64_t n_bytes);
 
 const ScarTensorDescV9* scar_sfield_v9_find_desc(
     const ScarTensorDescV9* descs,

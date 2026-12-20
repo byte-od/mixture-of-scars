@@ -612,9 +612,10 @@ void scar_simd_fwht64_batch_f32(float* data, size_t num_blocks64, const float* s
  * 4. Fused Gosset E8 (1.000 bpw) + 2-Bit Ternary Scar SIMD GEMM
  * ============================================================================ */
 
-void scar_simd_e8_ternary_gemm_f32(
+void scar_simd_e8_ms_ternary_gemm_f32(
     const float* x,                 /* [N, I] */
-    const uint8_t* codes_u8,        /* [O, I/8] (1.000 bpw) */
+    const uint8_t* codes_u8,        /* [O, I/8] (codes <= 240u) */
+    const uint16_t* shells_u16,     /* [O, I/64] 8x2-bit shells per Block-64, or NULL (uniform 1.0f) */
     const uint8_t* a_tern_2bit,     /* [r_s, I/4] or NULL */
     const uint8_t* b_tern_2bit,     /* [O, r_s/4] or NULL */
     const float* signs_in,          /* [I] +-1 Rademacher */
@@ -751,6 +752,7 @@ void scar_simd_e8_ternary_gemm_f32(
             float val = 0.0f;
             if (tau_clean != 0.0f) {
                 const uint8_t* c_row = codes_u8 + (size_t)o * (size_t)n_groups8;
+                const uint16_t* sh_row = (shells_u16 != NULL) ? (shells_u16 + (size_t)o * (size_t)(I >> 6)) : NULL;
 #if defined(SCAR_USE_NEON)
                 float32x4_t acc0 = vdupq_n_f32(0.0f);
                 float32x4_t acc1 = vdupq_n_f32(0.0f);
@@ -759,8 +761,16 @@ void scar_simd_e8_ternary_gemm_f32(
                     if (c != 0u) {
                         const float* u = g_scar_e8_lut[c];
                         const float* xr = x_rot + (g << 3);
-                        acc0 = vfmaq_f32(acc0, vld1q_f32(xr), vld1q_f32(u));
-                        acc1 = vfmaq_f32(acc1, vld1q_f32(xr + 4), vld1q_f32(u + 4));
+                        if (sh_row != NULL) {
+                            float mu = scar_core_e8_ms_shell_mul_f32(
+                                scar_core_e8_ms_unpack_octad((uint32_t)sh_row[g >> 3], (uint32_t)(g & 7)));
+                            float32x4_t mv = vdupq_n_f32(mu);
+                            acc0 = vfmaq_f32(acc0, vld1q_f32(xr), vmulq_f32(vld1q_f32(u), mv));
+                            acc1 = vfmaq_f32(acc1, vld1q_f32(xr + 4), vmulq_f32(vld1q_f32(u + 4), mv));
+                        } else {
+                            acc0 = vfmaq_f32(acc0, vld1q_f32(xr), vld1q_f32(u));
+                            acc1 = vfmaq_f32(acc1, vld1q_f32(xr + 4), vld1q_f32(u + 4));
+                        }
                     }
                 }
                 float32x4_t s4 = vaddq_f32(acc0, acc1);
@@ -771,7 +781,13 @@ void scar_simd_e8_ternary_gemm_f32(
                 for (int g = 0; g < n_groups8; ++g) {
                     uint8_t c = c_row[g];
                     if (c != 0u) {
-                        acc = SCAR_MM256_FMADD_PS(_mm256_loadu_ps(x_rot + (g << 3)), _mm256_loadu_ps(g_scar_e8_lut[c]), acc);
+                        __m256 uv = _mm256_loadu_ps(g_scar_e8_lut[c]);
+                        if (sh_row != NULL) {
+                            float mu = scar_core_e8_ms_shell_mul_f32(
+                                scar_core_e8_ms_unpack_octad((uint32_t)sh_row[g >> 3], (uint32_t)(g & 7)));
+                            uv = _mm256_mul_ps(uv, _mm256_set1_ps(mu));
+                        }
+                        acc = SCAR_MM256_FMADD_PS(_mm256_loadu_ps(x_rot + (g << 3)), uv, acc);
                     }
                 }
                 __m128 s4 = _mm_add_ps(_mm256_castps256_ps128(acc), _mm256_extractf128_ps(acc, 1));
@@ -786,8 +802,12 @@ void scar_simd_e8_ternary_gemm_f32(
                     if (c != 0u) {
                         const float* u = g_scar_e8_lut[c];
                         const float* xr = x_rot + (g << 3);
+                        float mu = (sh_row != NULL)
+                            ? scar_core_e8_ms_shell_mul_f32(
+                                  scar_core_e8_ms_unpack_octad((uint32_t)sh_row[g >> 3], (uint32_t)(g & 7)))
+                            : 1.0f;
                         for (int d = 0; d < 8; ++d) {
-                            dot_e8 = fmaf(xr[d], u[d], dot_e8);
+                            dot_e8 = fmaf(xr[d], u[d] * mu, dot_e8);
                         }
                     }
                 }
@@ -837,6 +857,23 @@ void scar_simd_e8_ternary_gemm_f32(
 
     if (x_rot != x_rot_stack) free(x_rot);
     if (z_tern != z_tern_stack) free(z_tern);
+}
+
+void scar_simd_e8_ternary_gemm_f32(
+    const float* x,
+    const uint8_t* codes_u8,
+    const uint8_t* a_tern_2bit,
+    const uint8_t* b_tern_2bit,
+    const float* signs_in,
+    float tau_base,
+    float gamma_scar,
+    float* y_out,
+    int N, int O, int I, int r_s
+) {
+    scar_simd_e8_ms_ternary_gemm_f32(
+        x, codes_u8, NULL, a_tern_2bit, b_tern_2bit, signs_in,
+        tau_base, gamma_scar, y_out, N, O, I, r_s
+    );
 }
 
 /* ============================================================================

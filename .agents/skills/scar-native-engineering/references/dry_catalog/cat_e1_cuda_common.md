@@ -198,7 +198,7 @@
 | `SCAR_MUON_NS_C` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`2.0315`, coeficiente `c` de `Newton–Schulz`, `1×` em `e8_substrate.cu`) |
 | `SCAR_DEKKER_FP16_INV_SCALE_SQ` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1/2048^2`, `1×` em `.cuh`) |
 | `SCAR_E8_RADIAL_BLK8_ACT_EPS` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1e-10`, piso de bloco-8 não-vácuo na guarda radial `E8`, `1×` em `e8_substrate.cu`) |
-| `SCAR_E8_RADIAL_RMS_CEIL` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1.15`, teto RMS da guarda radial `E8`, `1×` em `e8_substrate.cu`) |
+| `SCAR_E8_RADIAL_RMS_CEIL` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (alias CUDA de `SCAR_E8_MS_RADIAL_RMS_CEIL = 1.80`, `1×` em `e8_substrate.cu`) |
 | `scar_dev_atomic_max_f32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`atomicCAS` max FP32 em device, `1×` em `uvv_titan_engine.cu`) |
 | `scar_cuda_verbose_err_enabled` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (flag cacheada de log detalhado de erro CUDA, `1×` em `.cuh`) |
 

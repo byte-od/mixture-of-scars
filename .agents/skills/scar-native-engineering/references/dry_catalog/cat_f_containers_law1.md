@@ -1,6 +1,6 @@
 # Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`110` Estado 1 + `23` Estado 2 = `133` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`113` Estado 1 + `23` Estado 2 = `136` símbolos (`0` Estado 3)**
 
 ## Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
@@ -113,8 +113,11 @@
 | `SCAR_SZR6_V1_FLAG_AUTH` | `native/include/scar_codec_internal.h` | C11 / C++20 | Flag `SZR6 v1` de modo autenticado (`5×` em `scar_zarr3_codec.c`/tests) |
 | `SCAR_SZR6_V1_FLAG_RAW` | `native/include/scar_codec_internal.h` | C11 / C++20 | Flag `SZR6 v1` de bypass raw (`5×` em `scar_zarr3_codec.c`/tests) |
 | `scar_core_zarr_dtype_elem_bytes` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura `{1,2,4,8,16}` dos 14 dtypes `SZR6 v2` (`scar_scientific_nd_zarr.c` + `scar_test_common.h`) |
-| `SCAR_SFIELD_FLAG_MOS_DUAL_CONE` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Flag opt-in `0x40u` de roteamento `MoS` Dual-Cone Antitético em `.sfield.scar v9` (`scar_operator_core.c` + `scar_container.c` + `uvv_titan_engine.cu`) |
-| `SCAR_SFIELD_FLAG_SCACHE_MH` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Flag opt-in `0x80u` de `SCache` Multi-Head Block-Diagonal (`M5.14b`) em `.sfield.scar v9` |
+| `SCAR_SFIELD_MAGIC_V10` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Magic canônico `"SCARFD10"` do container nativo puro `E8-MultiShell` (`1.250 bpw`) |
+| `SCAR_SFIELD_VERSION_V10` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Versão canônica `10u` do container `SCARFD10` (sem caminho dual legado `v9`) |
+| `SCAR_SFIELD_FLAG_KNOWN_MASK` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Máscara estrita Law-1 `0xFFu` de flags conhecidas em `SCARFD10` (`-8` em bits desconhecidos) |
+| `SCAR_SFIELD_FLAG_MOS_DUAL_CONE` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Flag opt-in `0x40u` de roteamento `MoS` Dual-Cone Antitético em `.sfield.scar` (`SCARFD10`) |
+| `SCAR_SFIELD_FLAG_SCACHE_MH` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Flag opt-in `0x80u` de `SCache` Multi-Head Block-Diagonal (`M5.14b`) em `.sfield.scar` (`SCARFD10`) |
 | `scar_sfield_v9_reconcile_mh_presence` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Reconciliador fail-closed 1:1 de `SCAR_SFIELD_FLAG_SCACHE_MH` + geometria `d_bus==d_key==64*G` + `CYCLE_MEM_QKV(m)` (`M5.14b`, alignment-safe) |
 | `scar_promote_and_grow_v9_ex` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Expansão/promoção geodésica isométrica 7-eixos com `target_num_mem_stages` (`Gate Iso-MH4`, `M5.14b`) |
 

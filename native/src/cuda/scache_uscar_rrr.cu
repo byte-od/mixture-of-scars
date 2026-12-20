@@ -6592,7 +6592,9 @@ int cuda_scache_bus_full_fwd_bwd(
     int tc_r_s,
     int tc_r_fast,
     float* d_grad_behrens_scharf,
-    uint32_t* d_uscar_hits
+    uint32_t* d_uscar_hits,
+    const uint16_t* d_qkv_shells_u16,
+    const uint16_t* d_tc_shells_u16
 ) {
     (void)e8_accum;
     if (state == nullptr || B == 0u || max_P == 0u) return 0;
@@ -6780,7 +6782,7 @@ int cuda_scache_bus_full_fwd_bwd(
         d_qkv_ta, d_qkv_tb, d_qkv_bp, d_qkv_ap,
         d_qkv_signs, d_qkv_tau_gamma, host_qkv_tau, host_qkv_gamma,
         d_y_qkv, d_gemm_rot, d_gemm_xa,
-        (int)max_P, (int)out_qkv, (int)in_qkv, r_s, r_fast, stream, d_T_pulsos
+        (int)max_P, (int)out_qkv, (int)in_qkv, r_s, r_fast, stream, d_T_pulsos, d_qkv_shells_u16
     );
     if (rc != 0) return fail_ret(rc);
 
@@ -6871,7 +6873,7 @@ int cuda_scache_bus_full_fwd_bwd(
             d_tc_ta, d_tc_tb, d_tc_bp, d_tc_ap,
             d_tc_signs, d_tc_tau_gamma, host_tc_tau, host_tc_gamma,
             d_tri_out, d_gemm_rot, d_gemm_xa,
-            (int)max_P, (int)db, (int)(3u * dw), eff_tc_rs, eff_tc_rf, stream, d_T_pulsos
+            (int)max_P, (int)db, (int)(3u * dw), eff_tc_rs, eff_tc_rf, stream, d_T_pulsos, d_tc_shells_u16
         );
         if (rc != 0) return fail_ret(rc);
     }
@@ -7039,7 +7041,7 @@ int cuda_scache_bus_full_fwd_bwd(
                 d_tc_ta, d_tc_tb, d_tc_bp, d_tc_ap,
                 d_tc_signs, d_tc_tau_gamma, host_tc_tau, host_tc_gamma,
                 d_g_tri_in, d_gemm_rot, d_gemm_xa,
-                (int)max_P, (int)db, (int)(3u * dw), eff_tc_rs, eff_tc_rf, stream, d_T_pulsos
+                (int)max_P, (int)db, (int)(3u * dw), eff_tc_rs, eff_tc_rf, stream, d_T_pulsos, d_tc_shells_u16
             );
             if (rc != 0) return fail_ret(rc);
         }
@@ -7097,7 +7099,7 @@ int cuda_scache_bus_full_fwd_bwd(
             d_qkv_ta, d_qkv_tb, d_qkv_bp, d_qkv_ap,
             d_qkv_signs, d_qkv_tau_gamma, host_qkv_tau, host_qkv_gamma,
             d_dx_qkv, d_gemm_rot, d_gemm_xa,
-            (int)max_P, (int)out_qkv, (int)in_qkv, r_s, r_fast, stream, d_T_pulsos
+            (int)max_P, (int)out_qkv, (int)in_qkv, r_s, r_fast, stream, d_T_pulsos, d_qkv_shells_u16
         );
         if (rc != 0) return fail_ret(rc);
 

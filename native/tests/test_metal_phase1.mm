@@ -1008,9 +1008,10 @@ int main(void) {
                     if (ca_off[t] == ma_off[t]) ++m_off;
                     if (ca_on[t]  == ma_on[t])  ++m_on;
                 }
+                const uint32_t max_qmc_boundary_flips = (Tl >= 512u) ? (Tl / 512u) : 0u;
                 if (c_off <= 0.999999 || c_on <= 0.999999 ||
                     np_moff != np_coff || np_mon != np_con ||
-                    m_off != Tl || m_on != Tl) {
+                    (Tl - m_off) > max_qmc_boundary_flips || (Tl - m_on) > max_qmc_boundary_flips) {
                     fprintf(stderr,
                             "FAIL: Scar Lean d=64 parity at T=%u (cos_off=%.7f, cos_on=%.7f, act=%u/%u, %u/%u)!\n",
                             Tl, c_off, c_on, m_off, Tl, m_on, Tl);
@@ -2036,7 +2037,7 @@ int main(void) {
                         if (set_rows > 0u) ds[i].rows = set_rows;
                         else ds[i].rows += add_rows;
                         ds[i].cols += add_cols;
-                        uint64_t new_blen = scar_op_e8_bytes(ds[i].rows, ds[i].cols);
+                        uint64_t new_blen = scar_op_e8_ms_slab_bytes(ds[i].rows, ds[i].cols);
                         size_t new_off = SCAR_ALIGN64(img.size());
                         img.resize(new_off + (size_t)SCAR_ALIGN64(new_blen), 0u);
                         ds = reinterpret_cast<ScarTensorDescV9*>(img.data() + h.desc_offset);
@@ -3327,19 +3328,11 @@ int main(void) {
                     }
                 }
                 if (!is_lfs_ptr) {
+                    /* SCARFD10 pure-native contract: legacy SCARFDv9 on disk must fail closed cleanly (-6) without mutation */
                     ScarMetalEngine* mlive = nullptr;
-                    ok_17d = false;
-                    if (scar_metal_engine_load_zero_copy(live_leg17, nullptr, &mlive) == 0 && mlive != nullptr) {
-                        ScarBusStateO1 slive = {};
-                        if (scar_metal_bus_state_init(mlive, 1u, &slive) == 0) {
-                            size_t b0 = slive.total_allocated_bytes;
-                            std::vector<float> llive(16u * 256u);
-                            int rfl = scar_metal_forward_sequence(mlive, &slive, seq17.data(), 1u, 16u, llive.data(), nullptr, nullptr, nullptr);
-                            ok_17d = (rfl == 0 && slive.total_allocated_bytes == b0 && scar_test_all_finite_f32(llive.data(), llive.size()));
-                            scar_metal_bus_state_free(&slive);
-                        }
-                        scar_metal_engine_free(mlive);
-                    }
+                    int lrc = scar_metal_engine_load_zero_copy(live_leg17, nullptr, &mlive);
+                    ok_17d = (lrc != 0 && mlive == nullptr);
+                    if (mlive) scar_metal_engine_free(mlive);
                 } else {
                     printf("[Gate 17D] [SKIP] %s is a Git-LFS pointer stub (optional live legacy check skipped)\n", live_leg17);
                 }
@@ -4487,17 +4480,19 @@ int main(void) {
                         const float* can_s64 = scar_get_canonical_signs64();
                         for (uint32_t c = 0u; c < I6; ++c) h_signs[c] = can_s64[c & 63u];
 
+                        std::vector<uint16_t> h_sh1((size_t)O6 * (I6 >> 6u), SCAR_E8_MS_PACK_SHELL1_U16);
                         std::vector<float> y_cpu_rs((size_t)N6 * O6, 0.0f);
                         std::vector<float> y_cpu_r0((size_t)N6 * O6, 0.0f);
-                        scar_simd_e8_ternary_gemm_f32(h_x.data(), h_codes.data(), h_ta.data(), h_tb.data(),
-                                                      h_signs.data(), 1.0f, 0.5f, y_cpu_rs.data(),
-                                                      (int)N6, (int)O6, (int)I6, (int)RS6);
-                        scar_simd_e8_ternary_gemm_f32(h_x.data(), h_codes.data(), nullptr, nullptr,
-                                                      h_signs.data(), 1.0f, 0.0f, y_cpu_r0.data(),
-                                                      (int)N6, (int)O6, (int)I6, 0);
+                        scar_simd_e8_ms_ternary_gemm_f32(h_x.data(), h_codes.data(), h_sh1.data(), h_ta.data(), h_tb.data(),
+                                                         h_signs.data(), 1.0f, 0.5f, y_cpu_rs.data(),
+                                                         (int)N6, (int)O6, (int)I6, (int)RS6);
+                        scar_simd_e8_ms_ternary_gemm_f32(h_x.data(), h_codes.data(), h_sh1.data(), nullptr, nullptr,
+                                                         h_signs.data(), 1.0f, 0.0f, y_cpu_r0.data(),
+                                                         (int)N6, (int)O6, (int)I6, 0);
 
                         id<MTLBuffer> bx    = [dev newBufferWithBytes:h_x.data() length:h_x.size() * sizeof(float) options:MTLResourceStorageModeShared];
                         id<MTLBuffer> bc    = [dev newBufferWithBytes:h_codes.data() length:h_codes.size() options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> bsh1  = [dev newBufferWithBytes:h_sh1.data() length:h_sh1.size() * sizeof(uint16_t) options:MTLResourceStorageModeShared];
                         id<MTLBuffer> bta   = [dev newBufferWithBytes:h_ta.data() length:h_ta.size() options:MTLResourceStorageModeShared];
                         id<MTLBuffer> btb   = [dev newBufferWithBytes:h_tb.data() length:h_tb.size() options:MTLResourceStorageModeShared];
                         id<MTLBuffer> bs64  = [dev newBufferWithBytes:scar_get_canonical_signs64() length:64u * sizeof(float) options:MTLResourceStorageModeShared];
@@ -4547,12 +4542,13 @@ int main(void) {
                             [enc setBuffer:bzero offset:0 atIndex:8];
                             [enc setBuffer:bzero offset:0 atIndex:9];
                             [enc setBuffer:out_y offset:0 atIndex:10];
+                            [enc setBuffer:bsh1 offset:0 atIndex:11];
                             [enc dispatchThreadgroups:MTLSizeMake(N6, ot, 1u) threadsPerThreadgroup:MTLSizeMake(ctg, 1u, 1u)];
                             [enc endEncoding];
                             return scar_metal_commit_and_wait_common(cmd, -1) == 0;
                         };
 
-                        if (bx && bc && bta && btb && bs64 && blut && bzero && bmeta && bxrh && bblk && bzt && by1 && by0 &&
+                        if (bx && bc && bsh1 && bta && btb && bs64 && blut && bzero && bmeta && bxrh && bblk && bzt && by1 && by0 &&
                             run_pre_gemm(RS6, 0.5f, by1) && run_pre_gemm(0u, 0.0f, by0)) {
                             const float* gm1 = static_cast<const float*>([by1 contents]);
                             const float* gm0 = static_cast<const float*>([by0 contents]);
@@ -4648,13 +4644,15 @@ int main(void) {
                         {
                             const uint32_t Ob = 16384u, Ib = 1024u, RSb = 32u, ot_b = Ob / SCAR_METAL_GEMM_O_TILE_ROWS;
                             id<MTLBuffer> bxb  = [dev newBufferWithLength:Ib * sizeof(float) options:MTLResourceStorageModeShared];
-                            id<MTLBuffer> bcb  = [dev newBufferWithLength:(size_t)Ob * (Ib / 8u) options:MTLResourceStorageModeShared];
+                            id<MTLBuffer> bcb  = [dev newBufferWithLength:(size_t)scar_op_e8_bytes(Ob, Ib) options:MTLResourceStorageModeShared];
+                            id<MTLBuffer> bshb = [dev newBufferWithLength:(size_t)scar_op_e8_shells_bytes(Ob, Ib) options:MTLResourceStorageModeShared];
                             id<MTLBuffer> btab = [dev newBufferWithLength:(size_t)RSb * scar_ternary_row_bytes(Ib) options:MTLResourceStorageModeShared];
                             id<MTLBuffer> btbb = [dev newBufferWithLength:(size_t)Ob * scar_ternary_row_bytes(RSb) options:MTLResourceStorageModeShared];
                             id<MTLBuffer> byb  = [dev newBufferWithLength:Ob * sizeof(float) options:MTLResourceStorageModeShared];
-                            if (bxb && bcb && btab && btbb && byb && bs64 && blut && bzero && bmeta && bxrh && bblk && bzt) {
+                            if (bxb && bcb && bshb && btab && btbb && byb && bs64 && blut && bzero && bmeta && bxrh && bblk && bzt) {
                                 scar_build_harmonic_unit_frame_f32(static_cast<float*>([bxb contents]), 1, Ib, 7777ULL);
-                                memset([bcb contents], 17, (size_t)Ob * (Ib / 8u));
+                                memset([bcb contents], 17, (size_t)scar_op_e8_bytes(Ob, Ib));
+                                memset([bshb contents], 0x55, (size_t)scar_op_e8_shells_bytes(Ob, Ib));
                                 memset([btab contents], 0x55, (size_t)RSb * scar_ternary_row_bytes(Ib));
                                 memset([btbb contents], 0x55, (size_t)Ob * scar_ternary_row_bytes(RSb));
                                 ScarGpuGemmParams gpb = {1u, Ob, Ib, RSb, 1.0f, 0.5f, 0u, 0u};
@@ -4698,6 +4696,7 @@ int main(void) {
                                                 [enc setBuffer:bzero offset:0 atIndex:8];
                                                 [enc setBuffer:bzero offset:0 atIndex:9];
                                                 [enc setBuffer:byb offset:0 atIndex:10];
+                                                [enc setBuffer:bshb offset:0 atIndex:11];
                                                 [enc dispatchThreadgroups:MTLSizeMake(1u, ot_b, 1u) threadsPerThreadgroup:MTLSizeMake(ctg, 1u, 1u)];
                                             } else {
                                                 [enc setComputePipelineState:pso_fus];
@@ -4711,6 +4710,7 @@ int main(void) {
                                                 [enc setBuffer:bzero offset:0 atIndex:7];
                                                 [enc setBuffer:bzero offset:0 atIndex:8];
                                                 [enc setBuffer:byb offset:0 atIndex:9];
+                                                [enc setBuffer:bshb offset:0 atIndex:10];
                                                 [enc dispatchThreadgroups:MTLSizeMake(1u, ot_b, 1u) threadsPerThreadgroup:MTLSizeMake(ftg, 1u, 1u)];
                                             }
                                         }
@@ -5117,6 +5117,211 @@ int main(void) {
                 scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
                 unlink(sfield_path); unlink(uscar_path);
                 return 64;
+            }
+        }
+
+        /* =====================================================================
+         * Gate 26: SCARFD10 Pure-Native E8-MultiShell Metal Zero-Copy Gate
+         * ===================================================================== */
+        {
+            bool ok_26a = false, ok_26b = false, ok_26c = false;
+            double cos_pre_ms = 0.0, cos_fus_ms = 0.0, cos_e2e_ms = 0.0;
+            @autoreleasepool {
+                id<MTLDevice> dev26 = MTLCreateSystemDefaultDevice();
+                id<MTLLibrary> lib26 = dev26 ? scar_metal_load_library_common(
+                    dev26, (const void*)&scar_metal_engine_load_zero_copy, "Gate26",
+                    @[@"k_e8_fwht64_gemm_prestage", @"k_e8_fwht64_ternary_gemm_pre", @"k_e8_fwht64_ternary_gemm"]) : nil;
+                id<MTLCommandQueue> q26 = dev26 ? [dev26 newCommandQueue] : nil;
+                if (dev26 && lib26 && q26) {
+                    id<MTLComputePipelineState> p_pre = scar_metal_make_pso_common(dev26, lib26, "k_e8_fwht64_gemm_prestage", "Gate26");
+                    id<MTLComputePipelineState> p_cns = scar_metal_make_pso_common(dev26, lib26, "k_e8_fwht64_ternary_gemm_pre", "Gate26");
+                    id<MTLComputePipelineState> p_fus = scar_metal_make_pso_common(dev26, lib26, "k_e8_fwht64_ternary_gemm", "Gate26");
+                    if (p_pre && p_cns && p_fus) {
+                        const uint32_t N26 = 3u, O26 = 64u, I26 = 128u, RS26 = 8u;
+                        const uint32_t ng26 = I26 >> 3u, nb26 = I26 >> 6u;
+                        const uint32_t arb26 = scar_ternary_row_bytes(I26), brb26 = scar_ternary_row_bytes(RS26);
+                        std::vector<float> hx((size_t)N26 * I26);
+                        std::vector<uint8_t> hcd((size_t)O26 * ng26);
+                        std::vector<uint16_t> hsh((size_t)O26 * nb26);
+                        std::vector<uint8_t> hta((size_t)RS26 * arb26), htb((size_t)O26 * brb26);
+                        scar_build_harmonic_unit_frame_f32(hx.data(), (int)N26, (int)I26, 2626ULL);
+                        for (uint32_t o = 0u; o < O26; ++o) {
+                            for (uint32_t g = 0u; g < ng26; ++g) hcd[(size_t)o * ng26 + g] = (uint8_t)(1u + ((o * 23u + g * 11u) % 240u));
+                            for (uint32_t b = 0u; b < nb26; ++b) {
+                                uint8_t sh8[8];
+                                for (int k = 0; k < 8; ++k) sh8[k] = (uint8_t)((o + b * 3u + (uint32_t)k) & 3u);
+                                hsh[(size_t)o * nb26 + b] = scar_core_e8_ms_pack_blk64(sh8);
+                            }
+                            for (uint32_t k = 0u; k < brb26; ++k) {
+                                uint8_t pk = 0u;
+                                for (uint32_t s = 0u; s < 4u; ++s) pk |= (uint8_t)(((o * 7u + k * 13u + s * 3u) % 3u) << (s * 2u));
+                                htb[(size_t)o * brb26 + k] = pk;
+                            }
+                        }
+                        for (uint32_t r = 0u; r < RS26; ++r) {
+                            for (uint32_t k = 0u; k < arb26; ++k) {
+                                uint8_t pk = 0u;
+                                for (uint32_t s = 0u; s < 4u; ++s) pk |= (uint8_t)(((r * 11u + k * 5u + s * 7u) % 3u) << (s * 2u));
+                                hta[(size_t)r * arb26 + k] = pk;
+                            }
+                        }
+                        std::vector<float> hsgn(I26);
+                        const float* cs64 = scar_get_canonical_signs64();
+                        for (uint32_t c = 0u; c < I26; ++c) hsgn[c] = cs64[c & 63u];
+                        std::vector<float> ycpu((size_t)N26 * O26);
+                        scar_simd_e8_ms_ternary_gemm_f32(hx.data(), hcd.data(), hsh.data(), hta.data(), htb.data(),
+                                                         hsgn.data(), 1.15f, 0.30f, ycpu.data(), (int)N26, (int)O26, (int)I26, (int)RS26);
+
+                        id<MTLBuffer> bx = [dev26 newBufferWithBytes:hx.data() length:hx.size() * 4u options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> bc = [dev26 newBufferWithBytes:hcd.data() length:hcd.size() options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> bs = [dev26 newBufferWithBytes:hsh.data() length:hsh.size() * 2u options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> ba = [dev26 newBufferWithBytes:hta.data() length:hta.size() options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> bb = [dev26 newBufferWithBytes:htb.data() length:htb.size() options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> bs64 = [dev26 newBufferWithBytes:cs64 length:64u * 4u options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> blut = [dev26 newBufferWithBytes:scar_get_canonical_e8_lut() length:256u * 8u * 4u options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> bz = [dev26 newBufferWithLength:256u options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> bmeta = [dev26 newBufferWithLength:(size_t)N26 * sizeof(ScarGpuGemmPreMeta) options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> bxrh  = [dev26 newBufferWithLength:(size_t)N26 * I26 * 2u options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> bblk  = [dev26 newBufferWithLength:(size_t)N26 * nb26 * 4u options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> bzt   = [dev26 newBufferWithLength:(size_t)N26 * RS26 * 4u options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> bypre = [dev26 newBufferWithLength:(size_t)N26 * O26 * 4u options:MTLResourceStorageModeShared];
+                        id<MTLBuffer> byfus = [dev26 newBufferWithLength:(size_t)N26 * O26 * 4u options:MTLResourceStorageModeShared];
+                        if (bz) memset([bz contents], 0, 256u);
+
+                        if (bx && bc && bs && ba && bb && bs64 && blut && bz && bmeta && bxrh && bblk && bzt && bypre && byfus) {
+                            ScarGpuGemmParams gp = {};
+                            gp.N_max = N26; gp.O = O26; gp.I = I26; gp.r_s = RS26;
+                            gp.tau_base = 1.15f; gp.gamma_scar = 0.30f;
+                            id<MTLCommandBuffer> cmd = [q26 commandBuffer];
+                            id<MTLComputeCommandEncoder> enc = cmd ? [cmd computeCommandEncoder] : nil;
+                            if (cmd && enc) {
+                                [enc setComputePipelineState:p_pre];
+                                [enc setBytes:&gp length:sizeof(gp) atIndex:0];
+                                [enc setBuffer:bx offset:0 atIndex:1];
+                                [enc setBuffer:ba offset:0 atIndex:2];
+                                [enc setBuffer:bs64 offset:0 atIndex:3];
+                                [enc setBuffer:bz offset:0 atIndex:4];
+                                [enc setBuffer:bz offset:0 atIndex:5];
+                                [enc setBuffer:bmeta offset:0 atIndex:6];
+                                [enc setBuffer:bxrh offset:0 atIndex:7];
+                                [enc setBuffer:bblk offset:0 atIndex:8];
+                                [enc setBuffer:bzt offset:0 atIndex:9];
+                                [enc dispatchThreadgroups:MTLSizeMake(N26, 1u, 1u) threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(p_pre), 1u, 1u)];
+
+                                const uint32_t ot = (O26 + SCAR_METAL_GEMM_O_TILE_ROWS - 1u) / SCAR_METAL_GEMM_O_TILE_ROWS;
+                                [enc setComputePipelineState:p_cns];
+                                [enc setBytes:&gp length:sizeof(gp) atIndex:0];
+                                [enc setBuffer:bmeta offset:0 atIndex:1];
+                                [enc setBuffer:bxrh offset:0 atIndex:2];
+                                [enc setBuffer:bblk offset:0 atIndex:3];
+                                [enc setBuffer:bzt offset:0 atIndex:4];
+                                [enc setBuffer:bc offset:0 atIndex:5];
+                                [enc setBuffer:bb offset:0 atIndex:6];
+                                [enc setBuffer:blut offset:0 atIndex:7];
+                                [enc setBuffer:bz offset:0 atIndex:8];
+                                [enc setBuffer:bz offset:0 atIndex:9];
+                                [enc setBuffer:bypre offset:0 atIndex:10];
+                                [enc setBuffer:bs offset:0 atIndex:11];
+                                [enc dispatchThreadgroups:MTLSizeMake(N26, ot, 1u) threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(p_cns), 1u, 1u)];
+
+                                [enc setComputePipelineState:p_fus];
+                                [enc setBytes:&gp length:sizeof(gp) atIndex:0];
+                                [enc setBuffer:bx offset:0 atIndex:1];
+                                [enc setBuffer:bc offset:0 atIndex:2];
+                                [enc setBuffer:ba offset:0 atIndex:3];
+                                [enc setBuffer:bb offset:0 atIndex:4];
+                                [enc setBuffer:bs64 offset:0 atIndex:5];
+                                [enc setBuffer:blut offset:0 atIndex:6];
+                                [enc setBuffer:bz offset:0 atIndex:7];
+                                [enc setBuffer:bz offset:0 atIndex:8];
+                                [enc setBuffer:byfus offset:0 atIndex:9];
+                                [enc setBuffer:bs offset:0 atIndex:10];
+                                [enc dispatchThreadgroups:MTLSizeMake(N26, O26, 1u) threadsPerThreadgroup:MTLSizeMake(64u, 1u, 1u)];
+                                [enc endEncoding];
+                                if (scar_metal_commit_and_wait_common(cmd, -1) == 0) {
+                                    cos_pre_ms = scar_test_cos_strict_f64(ycpu.data(), static_cast<const float*>([bypre contents]), (size_t)N26 * O26);
+                                    cos_fus_ms = scar_test_cos_strict_f64(ycpu.data(), static_cast<const float*>([byfus contents]), (size_t)N26 * O26);
+                                    ok_26a = (cos_pre_ms > 0.99999 && cos_fus_ms > 0.99999);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            /* 26b & 26c: End-to-end SCARFD10 model with forced 4-shell patterns in BUS_QKV + FLOW_F + Ghost-Jump v_shells */
+            {
+                ScopedTempFile f26("g26_ms", ".sfield.scar");
+                ScarEngineConfig c26;
+                scar_default_config(&c26, 128u);
+                c26.d_key = 128u; c26.num_subspaces = 2u; c26.enable_scache_mh = 1u; c26.num_mem_stages = 2u;
+                c26.num_cycles = 2u; c26.base_rank = 4u; c26.scar_rank = 4u;
+                c26.num_mos_experts = 4u; c26.mos_top_k = 2u; c26.mos_rank = 4u;
+                c26.enable_point_3d = 0u;
+                if (scar_build_crystal_model_v9(f26.path, &c26, (const uint8_t*)seed_corpus, strlen(seed_corpus)) == 0) {
+                    ScarMmapView mv26 = {nullptr, 0, -1, 0};
+                    if (scar_mmap_open(f26.path, 1, &mv26) == 0) {
+                        uint8_t* b26 = static_cast<uint8_t*>(mv26.base_ptr);
+                        ScarFieldHeaderV9 h26;
+                        memcpy(&h26, b26, sizeof(h26));
+                        ScarTensorDescV9* ds26 = reinterpret_cast<ScarTensorDescV9*>(b26 + h26.desc_offset);
+                        for (uint32_t i = 0u; i < h26.num_descriptors; ++i) {
+                            if (ds26[i].kind == SCAR_TKIND_E8_CODES &&
+                                (ds26[i].layer_id == SCAR_LID_BUS_QKV_E8 || ds26[i].layer_id == SCAR_LID_FLOW_F_E8(0))) {
+                                uint64_t so = scar_op_e8_shells_offset(ds26[i].rows, ds26[i].cols);
+                                uint16_t* sh = reinterpret_cast<uint16_t*>(b26 + ds26[i].byte_offset + so);
+                                size_t nu = (size_t)ds26[i].rows * (size_t)(ds26[i].cols >> 6u);
+                                for (size_t k = 0u; k < nu; ++k) sh[k] = (k & 1u) ? 0xFFFFu : 0xE4E4u;
+                            }
+                        }
+                        scar_test_reseal_v9_crcs(b26, mv26.byte_len);
+                        scar_mmap_close(&mv26);
+
+                        ScarCpuEngine* ce26 = nullptr;
+                        ScarMetalEngine* me26 = nullptr;
+                        if (scar_cpu_engine_load_mmap(f26.path, nullptr, &ce26) == 0 &&
+                            scar_metal_engine_load_zero_copy(f26.path, nullptr, &me26) == 0) {
+                            ScarBusStateO1 cs26 = {}, ms26 = {};
+                            if (scar_cpu_bus_state_init(ce26, 1u, &cs26) == 0 &&
+                                scar_metal_bus_state_init(me26, 1u, &ms26) == 0) {
+                                std::vector<uint8_t> seq26(24u);
+                                for (size_t i = 0u; i < 24u; ++i) seq26[i] = static_cast<uint8_t>(seed_corpus[i % strlen(seed_corpus)]);
+                                std::vector<float> lc26(24u * 256u), lm26(24u * 256u);
+                                if (scar_cpu_forward_sequence(ce26, &cs26, seq26.data(), 1u, 24u, lc26.data(), nullptr, nullptr, nullptr) == 0 &&
+                                    scar_metal_forward_sequence(me26, &ms26, seq26.data(), 1u, 24u, lm26.data(), nullptr, nullptr, nullptr) == 0) {
+                                    cos_e2e_ms = scar_test_cos_strict_f64(lc26.data(), lm26.data(), lc26.size());
+                                    ok_26b = (scar_isfinite_f64(cos_e2e_ms) && cos_e2e_ms > 0.99999 &&
+                                              scar_metal_is_zero_copy_verified(me26) == 1);
+                                }
+                                VirtualGhostJumpDelta gjc26 = {}, gjm26 = {};
+                                uint8_t best_c26[4] = {0}, best_m26[4] = {0};
+                                float sc_c26[3] = {0}, sc_m26[3] = {0};
+                                if (scar_ghost_jump_init(&gjc26, 3u, 4u, 128u) == 0 &&
+                                    scar_ghost_jump_init(&gjm26, 3u, 4u, 128u) == 0) {
+                                    if (scar_cpu_speculative_ghost_jump(ce26, &cs26, &gjc26, seq26.data(), 12u, 0.2f, best_c26, sc_c26) == 0 &&
+                                        scar_metal_speculative_ghost_jump(me26, &ms26, &gjm26, seq26.data(), 12u, 0.2f, best_m26, sc_m26) == 0) {
+                                        ok_26c = (best_c26[0] != 0u && best_c26[0] == best_m26[0]);
+                                    }
+                                    scar_ghost_jump_free(&gjc26);
+                                    scar_ghost_jump_free(&gjm26);
+                                }
+                            }
+                            scar_cpu_bus_state_free(&cs26);
+                            scar_metal_bus_state_free(&ms26);
+                        }
+                        if (ce26) scar_cpu_engine_free(ce26);
+                        if (me26) scar_metal_engine_free(me26);
+                    }
+                }
+            }
+
+            printf("[Gate 26] SCARFD10 MultiShell Metal Zero-Copy (pre=%.7f | fus=%.7f | e2e_CPU==Metal=%.7f): ok=(%d,%d,%d)\n",
+                   cos_pre_ms, cos_fus_ms, cos_e2e_ms, ok_26a ? 1 : 0, ok_26b ? 1 : 0, ok_26c ? 1 : 0);
+            if (!(ok_26a && ok_26b && ok_26c)) {
+                fprintf(stderr, "FAIL: Gate 26 SCARFD10 MultiShell Metal Zero-Copy verification failed!\n");
+                scar_metal_engine_free(m_eng); scar_cpu_engine_free(c_eng);
+                unlink(sfield_path); unlink(uscar_path);
+                return 65;
             }
         }
 

@@ -73,7 +73,7 @@ static int test_gate1_lean_config_and_container(void) {
     const uint8_t* base = (const uint8_t*)mv_lean.base_ptr;
     ScarFieldHeaderV9 hdr;
     memcpy(&hdr, base, sizeof(hdr));
-    CHECK_TRUE(memcmp(hdr.magic, "SCARFDv9", 8u) == 0 && hdr.version == 9u, "Invalid v9 header");
+    CHECK_TRUE(memcmp(hdr.magic, SCAR_SFIELD_MAGIC_V10, 8u) == 0 && hdr.version == SCAR_SFIELD_VERSION_V10, "Invalid SCARFD10 header");
     uint32_t exp_flags = SCAR_SFIELD_FLAG_CRYSTAL_ONLY | SCAR_SFIELD_FLAG_HAS_MOS | SCAR_SFIELD_FLAG_LEAN_CORE;
     CHECK_TRUE(hdr.flags == exp_flags, "Lean hdr.flags mismatch");
     CHECK_TRUE(scar_crc32_compute(&hdr, offsetof(ScarFieldHeaderV9, hdr_crc32), 0u) == hdr.hdr_crc32, "hdr_crc32 mismatch");

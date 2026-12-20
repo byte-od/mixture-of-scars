@@ -2938,7 +2938,8 @@ int cuda_harmonic_block_cayley_mixer_step(
     const uint8_t* d_ta_2bit,
     const uint8_t* d_tb_2bit,
     float host_gamma,
-    int r_s
+    int r_s,
+    const uint16_t* d_mix_shells_u16
 ) {
     if (M_act <= 0 || d_target <= 0) return 0;
     if (d_cond <= 0 || d_bus <= 0 || d_target > INT32_MAX - 512 || d_cond > (INT32_MAX - 512) - d_bus) return -2;
@@ -2956,7 +2957,7 @@ int cuda_harmonic_block_cayley_mixer_step(
         nullptr, nullptr, d_signs_in,
         d_tau_gamma, host_tau, eff_rs > 0 ? host_gamma : 0.0f,
         d_scratch_gen, d_gemm_rot_scratch, d_gemm_xa_scratch,
-        M_act, d_target, d_cond + d_bus, eff_rs, 0, stream, d_N_active
+        M_act, d_target, d_cond + d_bus, eff_rs, 0, stream, d_N_active, d_mix_shells_u16
     );
     if (rc != 0) return rc;
 
@@ -3004,7 +3005,8 @@ int cuda_harmonic_block_cayley_mixer_bwd(
     const uint8_t* d_ta_2bit,
     const uint8_t* d_tb_2bit,
     float host_gamma,
-    int r_s
+    int r_s,
+    const uint16_t* d_mix_shells_u16
 ) {
     if (M_act <= 0 || d_target <= 0) return 0;
     if (d_cond <= 0 || d_bus <= 0 || d_target > INT32_MAX - 512 || d_cond > (INT32_MAX - 512) - d_bus) return -2;
@@ -3023,7 +3025,7 @@ int cuda_harmonic_block_cayley_mixer_bwd(
         nullptr, nullptr, d_signs_in,
         d_tau_gamma, host_tau, eff_rs > 0 ? host_gamma : 0.0f,
         d_scratch_gen, d_gemm_rot_scratch, d_gemm_xa_scratch,
-        M_act, d_target, d_in, eff_rs, 0, stream, d_N_active
+        M_act, d_target, d_in, eff_rs, 0, stream, d_N_active, d_mix_shells_u16
     );
     if (rc != 0) return rc;
 
@@ -3044,7 +3046,7 @@ int cuda_harmonic_block_cayley_mixer_bwd(
             nullptr, nullptr, d_signs_in,
             d_tau_gamma, host_tau, eff_rs > 0 ? host_gamma : 0.0f,
             d_scratch_dx_cat, d_gemm_rot_scratch, d_gemm_xa_scratch,
-            M_act, d_target, d_in, eff_rs, 0, stream, d_N_active
+            M_act, d_target, d_in, eff_rs, 0, stream, d_N_active, d_mix_shells_u16
         );
         if (rc != 0) return rc;
 

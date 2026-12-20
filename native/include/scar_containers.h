@@ -135,6 +135,8 @@ enum ScarTensorKindV9 {
     SCAR_TKIND_UVV_PLASTIC = 6  /* Optional CUDA training plastic state (Vernier + mom_q + cov) */
 };
 
+#define SCAR_SFIELD_MAGIC_V10            "SCARFD10"
+#define SCAR_SFIELD_VERSION_V10          10u
 #define SCAR_SFIELD_FLAG_CRYSTAL_ONLY    0x01u
 #define SCAR_SFIELD_FLAG_HAS_MOS         0x02u
 #define SCAR_SFIELD_FLAG_HAS_3D          0x04u
@@ -143,10 +145,11 @@ enum ScarTensorKindV9 {
 #define SCAR_SFIELD_FLAG_PROPER_TIME_SO2 0x20u /* Optional planar SO(2) proper-time phase (OFF by default per D1) */
 #define SCAR_SFIELD_FLAG_MOS_DUAL_CONE   0x40u /* Optional Wave 6A (V2.4) Block-64 skew-orthogonal Dual-Cone MoS */
 #define SCAR_SFIELD_FLAG_SCACHE_MH       0x80u /* Optional Wave M5.14b Multi-Head Block-Diagonal SCache (H=db/64, d_k_head=64) */
+#define SCAR_SFIELD_FLAG_KNOWN_MASK      0xFFu /* Law-1 strict mask of known SCARFD10 header flags */
 
 typedef struct {
-    char     magic[8];          /* "SCARFDv9" */
-    uint32_t version;           /* 9 */
+    char     magic[8];          /* "SCARFD10" */
+    uint32_t version;           /* 10 */
     uint32_t flags;             /* SCAR_SFIELD_FLAG_* bitmask */
     uint16_t d_form;
     uint16_t d_world;

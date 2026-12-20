@@ -2094,7 +2094,7 @@ static int test_gate8_cpu_engine_scache_o1_and_3d(void) {
                 for (uint32_t i = 0u; i < h16.num_descriptors; ++i) {
                     if (d16[i].layer_id == SCAR_LID_FLOW_F_E8(0)) {
                         d16[i].rows = 64u; /* < 2 * df = 128; also shrink FLOW_F_TB(0) below so scar_v9_tern_pair_ok passes and hits rows % (2*df) != 0! */
-                        d16[i].byte_len = scar_op_e8_bytes(64u, d16[i].cols);
+                        d16[i].byte_len = scar_op_e8_ms_slab_bytes(64u, d16[i].cols);
                         d16[i].tensor_crc32 = scar_crc32_compute(b16 + d16[i].byte_offset, (size_t)d16[i].byte_len, 0u);
                         ff0_rank = d16[i].rank;
                         found_ff0 = 1;
@@ -4179,17 +4179,11 @@ static int test_gate10_wave2_unified_scars_and_scouts(void) {
                 }
             }
             if (!is_lfs_ptr) {
+                /* SCARFD10 pure-native contract: legacy SCARFDv9 on disk must fail closed cleanly (-6) without mutation */
                 ScarCpuEngine* elive = NULL;
-                CHECK_TRUE(scar_cpu_engine_load_mmap(live_leg, NULL, &elive) == 0 && elive != NULL,
-                           "Gate 10d: live legacy d1024 crystal failed to load");
-                ScarBusStateO1 slive;
-                CHECK_TRUE(scar_cpu_bus_state_init(elive, 1u, &slive) == 0, "Gate 10d: live d1024 state init failed");
-                size_t b0 = slive.total_allocated_bytes;
-                float l_live[8 * 256];
-                CHECK_TRUE(scar_cpu_forward_sequence(elive, &slive, seq10, 1u, 8u, l_live, NULL, NULL, NULL) == 0 &&
-                           slive.total_allocated_bytes == b0, "Gate 10d: live d1024 forward or O(1) invariant failed");
-                scar_cpu_bus_state_free(&slive);
-                scar_cpu_engine_free(elive);
+                int leg_rc = scar_cpu_engine_load_mmap(live_leg, NULL, &elive);
+                CHECK_TRUE(leg_rc != 0 && elive == NULL,
+                           "Gate 10d: legacy SCARFDv9 crystal must fail closed under SCARFD10");
             } else {
                 printf("       -> [Gate 10d] [SKIP] %s is a Git-LFS pointer stub (optional live legacy check skipped)\n", live_leg);
             }
@@ -10720,6 +10714,245 @@ static int test_gate25_iso_mh4_c99(void) {
     return 0;
 }
 
+static int test_gate26_scarfd10_multishell_c99(void) {
+    printf("[Gate 26] Testing SCARFD10 Pure-Native E8-MultiShell (1.25 bpw Slab + 4 Shells + Law-1 + Iso-MH4)...\n");
+
+    /* 26a: MultiShell SIMD GEMM exactness across all 4 shells {0.50, 0.8125, 1.125, 1.625} */
+    {
+        const int N = 4, O = 24, I = 128, RS = 8;
+        const int ng = I / 8;
+        const int nb = I / 64;
+        float x[4 * 128];
+        float signs[128];
+        uint8_t codes[24 * 16];
+        uint16_t shells[24 * 2];
+        uint16_t shells_s1[24 * 2];
+        uint8_t ta[8 * 32];
+        uint8_t tb[24 * 2];
+        float y_ms[4 * 24], y_ref[4 * 24], y_s1_null[4 * 24], y_s1_exp[4 * 24];
+
+        scar_build_harmonic_unit_frame_f32(x, N, I, 2601ULL);
+        const float* can_s = scar_get_canonical_signs64();
+        for (int c = 0; c < I; ++c) signs[c] = can_s[c & 63];
+
+        for (int o = 0; o < O; ++o) {
+            for (int g = 0; g < ng; ++g) {
+                codes[o * ng + g] = ((o + g) % 13 == 0) ? 0u : (uint8_t)(1u + ((o * 29 + g * 17) % 240));
+            }
+            for (int b = 0; b < nb; ++b) {
+                uint8_t sh8[8];
+                for (int oct = 0; oct < 8; ++oct) sh8[oct] = (uint8_t)((o + b * 3 + oct) & 3);
+                shells[o * nb + b] = scar_core_e8_ms_pack_blk64(sh8);
+                shells_s1[o * nb + b] = SCAR_E8_MS_PACK_SHELL1_U16;
+            }
+            for (int bi = 0; bi < 2; ++bi) {
+                uint8_t pk = 0u;
+                for (int s = 0; s < 4; ++s) {
+                    uint8_t cd = (uint8_t)(((o * 7 + bi * 13 + s * 3) % 3));
+                    pk |= (uint8_t)(cd << (s * 2));
+                }
+                tb[o * 2 + bi] = pk;
+            }
+        }
+        for (int r = 0; r < RS; ++r) {
+            for (int k = 0; k < 32; ++k) {
+                uint8_t pk = 0u;
+                for (int s = 0; s < 4; ++s) {
+                    uint8_t cd = (uint8_t)(((r * 11 + k * 5 + s * 7) % 3));
+                    pk |= (uint8_t)(cd << (s * 2));
+                }
+                ta[r * 32 + k] = pk;
+            }
+        }
+
+        const float tau = 1.25f, gam = 0.35f;
+        scar_simd_e8_ms_ternary_gemm_f32(x, codes, shells, ta, tb, signs, tau, gam, y_ms, N, O, I, RS);
+        scar_simd_e8_ternary_gemm_f32(x, codes, NULL, NULL, signs, tau, 0.0f, y_s1_null, N, O, I, 0);
+        scar_simd_e8_ms_ternary_gemm_f32(x, codes, shells_s1, NULL, NULL, signs, tau, 0.0f, y_s1_exp, N, O, I, 0);
+
+        /* Exact scalar reference in FP64 */
+        const float (*lut)[8] = scar_get_canonical_e8_lut();
+        const double sc_e8   = (double)tau / sqrt((double)I);
+        const double sc_tern = (double)gam / sqrt((double)((size_t)I * (size_t)RS));
+        for (int n = 0; n < N; ++n) {
+            float xr[128];
+            for (int c = 0; c < I; ++c) xr[c] = x[n * I + c] * signs[c];
+            for (int b = 0; b < nb; ++b) scar_core_fwht64_inplace_norm_f32(xr + b * 64);
+            double zt[8];
+            for (int r = 0; r < RS; ++r) {
+                double s = 0.0;
+                for (int c = 0; c < I; ++c) {
+                    double tv = (double)scar_unpack_ternary_elem(ta + r * 32, (size_t)c);
+                    s += tv * (double)xr[c];
+                }
+                zt[r] = s;
+            }
+            for (int o = 0; o < O; ++o) {
+                double acc = 0.0;
+                for (int g = 0; g < ng; ++g) {
+                    uint8_t code = codes[o * ng + g];
+                    uint16_t spk = shells[o * nb + (g >> 3)];
+                    uint32_t sidx = scar_core_e8_ms_unpack_octad((uint32_t)spk, (uint32_t)(g & 7));
+                    double mu = (double)scar_core_e8_ms_shell_mul_f32(sidx);
+                    const float* lv = lut[code];
+                    double dot8 = 0.0;
+                    for (int k = 0; k < 8; ++k) dot8 += (double)lv[k] * (double)xr[g * 8 + k];
+                    acc += mu * dot8;
+                }
+                double t_acc = 0.0;
+                for (int r = 0; r < RS; ++r) {
+                    double bv = (double)scar_unpack_ternary_elem(tb + o * 2, (size_t)r);
+                    t_acc += bv * zt[r];
+                }
+                y_ref[n * O + o] = (float)(sc_e8 * acc + sc_tern * t_acc);
+            }
+        }
+        double cos_ms = scar_test_cos_f32(y_ms, y_ref, (size_t)(N * O));
+        double cos_diff = scar_test_cos_f32(y_ms, y_s1_exp, (size_t)(N * O));
+        float max_e = 0.0f, max_s1_ratio_err = 0.0f;
+        for (int i = 0; i < N * O; ++i) {
+            float e = fabsf(y_ms[i] - y_ref[i]);
+            if (e > max_e) max_e = e;
+            float re = fabsf(y_s1_exp[i] - SCAR_E8_MS_SHELL1_F32 * y_s1_null[i]);
+            if (re > max_s1_ratio_err) max_s1_ratio_err = re;
+        }
+        CHECK_TRUE(cos_ms >= 0.999999 && max_e < 1e-4f, "Gate 26a: MultiShell SIMD vs scalar ref mismatch");
+        CHECK_TRUE(max_s1_ratio_err < 1e-4f, "Gate 26a: explicit Shell-1 (0x5555) != 0.8125 * NULL-shells");
+        CHECK_TRUE(cos_diff < 0.99, "Gate 26a: MultiShell output suspiciously identical to uniform Shell-1!");
+    }
+
+    /* 26b: SCARFD10 container Law-1 adversarial rejection + 7-axis MH4 0-shock + Ghost-Jump v_shells */
+    {
+        char p_base[512], p_grow[512], p_bad[512];
+        int pid = (int)getpid();
+        (void)scar_fmt_tmp_path(p_base, sizeof(p_base), "scar_g26_base_%d.sfield.scar", pid);
+        (void)scar_fmt_tmp_path(p_grow, sizeof(p_grow), "scar_g26_grow_%d.sfield.scar", pid);
+        (void)scar_fmt_tmp_path(p_bad,  sizeof(p_bad),  "scar_g26_bad_%d.sfield.scar",  pid);
+
+        ScarEngineConfig cfg;
+        scar_default_config(&cfg, 128u);
+        cfg.d_key = 128u; cfg.num_subspaces = 2u; cfg.enable_scache_mh = 1u; cfg.num_mem_stages = 2u;
+        cfg.num_cycles = 2u; cfg.base_rank = 4u; cfg.scar_rank = 4u;
+        cfg.num_mos_experts = 4u; cfg.mos_top_k = 2u; cfg.mos_rank = 4u;
+        cfg.enable_point_3d = 0u;
+        const char* seed = "SCARFD10 MultiShell Sovereign Native Corpus with Harmonic Geometry 0123456789.\n";
+        CHECK_TRUE(scar_build_crystal_model_v9(p_base, &cfg, (const uint8_t*)seed, strlen(seed)) == 0,
+                   "Gate 26b: build SCARFD10 base failed");
+
+        /* Inspect header, verify SCARFD10 + >=2 distinct shells populated, then force all 4 shells into BUS_QKV & FLOW_F */
+        ScarMmapView mv = {NULL, 0, -1, 0};
+        CHECK_TRUE(scar_mmap_open(p_base, 1, &mv) == 0, "Gate 26b: mmap base rw");
+        uint8_t* img = (uint8_t*)mv.base_ptr;
+        ScarFieldHeaderV9 hdr;
+        memcpy(&hdr, img, sizeof(hdr));
+        CHECK_TRUE(memcmp(hdr.magic, SCAR_SFIELD_MAGIC_V10, 8u) == 0 && hdr.version == SCAR_SFIELD_VERSION_V10,
+                   "Gate 26b: header is not SCARFD10 v10");
+        ScarTensorDescV9* ds = (ScarTensorDescV9*)(void*)(img + hdr.desc_offset);
+        uint32_t shell_mask_seen = 0u;
+        for (uint32_t i = 0u; i < hdr.num_descriptors; ++i) {
+            if (ds[i].kind != SCAR_TKIND_E8_CODES) continue;
+            uint64_t exp_slab = scar_op_e8_ms_slab_bytes(ds[i].rows, ds[i].cols);
+            CHECK_TRUE(ds[i].byte_len == exp_slab, "Gate 26b: E8 descriptor byte_len != slab_bytes");
+            uint64_t sh_off = scar_op_e8_shells_offset(ds[i].rows, ds[i].cols);
+            uint16_t* sh = (uint16_t*)(void*)(img + ds[i].byte_offset + sh_off);
+            size_t n_u16 = (size_t)ds[i].rows * (size_t)(ds[i].cols >> 6);
+            for (size_t k = 0u; k < n_u16; ++k) {
+                for (int o = 0; o < 8; ++o) shell_mask_seen |= (1u << scar_core_e8_ms_unpack_octad((uint32_t)sh[k], (uint32_t)o));
+            }
+            /* Deliberately stamp 0xFFFF (bytes 255,255) & mixed 0xE4E4 (shells 0,1,2,3) into Section 1 to verify codes validator never scans Section 1 */
+            if (ds[i].layer_id == SCAR_LID_BUS_QKV_E8 || ds[i].layer_id == SCAR_LID_FLOW_F_E8(0)) {
+                for (size_t k = 0u; k < n_u16; ++k) sh[k] = (k & 1u) ? 0xFFFFu : 0xE4E4u;
+            }
+        }
+        CHECK_TRUE(__builtin_popcount(shell_mask_seen) >= 2, "Gate 26b: seeded SCARFD10 should populate >=2 shells");
+        scar_test_reseal_v9_crcs(img, mv.byte_len);
+        CHECK_TRUE(scar_sfield_v9_verify_layout_bytes_ex(img, mv.byte_len, 1) == 0,
+                   "Gate 26b: valid SCARFD10 with 0xFFFF shells failed verification");
+        scar_mmap_close(&mv);
+
+        /* 7-axis isometric promotion preserves exact 0-shock across MultiShell + Ghost-Jump v_shells */
+        CHECK_TRUE(scar_promote_and_grow_v9_ex(p_base, p_grow, 192u, 192u, 192u, 192u, 4u, 8u, 2u, 0, -1, 4u) == 0,
+                   "Gate 26b: 7-axis MH4 SCARFD10 promotion failed");
+        ScarCpuEngine *eb = NULL, *eg = NULL;
+        CHECK_TRUE(scar_cpu_engine_load_mmap(p_base, NULL, &eb) == 0 &&
+                   scar_cpu_engine_load_mmap(p_grow, NULL, &eg) == 0,
+                   "Gate 26b: load base/grow SCARFD10 failed");
+        ScarBusStateO1 sb, sg;
+        CHECK_TRUE(scar_cpu_bus_state_init(eb, 1u, &sb) == 0 && scar_cpu_bus_state_init(eg, 1u, &sg) == 0,
+                   "Gate 26b: state init failed");
+        uint8_t seq[32];
+        for (int i = 0; i < 32; ++i) seq[i] = (uint8_t)seed[i];
+        float lb[32 * 256], lg[32 * 256];
+        CHECK_TRUE(scar_cpu_forward_sequence(eb, &sb, seq, 1u, 32u, lb, NULL, NULL, NULL) == 0 &&
+                   scar_cpu_forward_sequence(eg, &sg, seq, 1u, 32u, lg, NULL, NULL, NULL) == 0,
+                   "Gate 26b: forward base/grow failed");
+        double cos_iso = scar_test_cos_f32(lb, lg, 32u * 256u);
+        float max_iso = 0.0f;
+        for (int i = 0; i < 32 * 256; ++i) {
+            float d = fabsf(lb[i] - lg[i]);
+            if (d > max_iso) max_iso = d;
+        }
+        CHECK_TRUE(cos_iso >= 0.999999 && max_iso < 1e-4f, "Gate 26b: 7-axis SCARFD10 Day-0 0-shock broken");
+
+        VirtualGhostJumpDelta gjb, gjg;
+        uint8_t best_b[4] = {0}, best_g[4] = {0};
+        float scores_b[3] = {0}, scores_g[3] = {0};
+        CHECK_TRUE(scar_ghost_jump_init(&gjb, 3u, 4u, 128u) == 0 &&
+                   scar_ghost_jump_init(&gjg, 3u, 4u, 192u) == 0 &&
+                   scar_cpu_speculative_ghost_jump(eb, &sb, &gjb, seq, 16u, 0.2f, best_b, scores_b) == 0 &&
+                   scar_cpu_speculative_ghost_jump(eg, &sg, &gjg, seq, 16u, 0.2f, best_g, scores_g) == 0 &&
+                   best_b[0] != 0u && best_b[0] == best_g[0],
+                   "Gate 26b: Ghost-Jump v_shells parity across 7-axis SCARFD10 promotion failed");
+        scar_ghost_jump_free(&gjb); scar_ghost_jump_free(&gjg);
+        scar_cpu_bus_state_free(&sb); scar_cpu_bus_state_free(&sg);
+        scar_cpu_engine_free(eb); scar_cpu_engine_free(eg);
+
+        /* Adversarial Law-1 rejections: SCARFDv9 (-6), unknown flag 0x100u (-8), truncated slab (-9), code=241 (-9) */
+        CHECK_TRUE(scar_build_crystal_model_v9(p_bad, &cfg, (const uint8_t*)seed, strlen(seed)) == 0,
+                   "Gate 26b: build bad copy failed");
+        ScarMmapView mb = {NULL, 0, -1, 0};
+        CHECK_TRUE(scar_mmap_open(p_bad, 1, &mb) == 0, "Gate 26b: mmap bad rw");
+        uint8_t* bi = (uint8_t*)mb.base_ptr;
+        ScarFieldHeaderV9 bh;
+        memcpy(&bh, bi, sizeof(bh));
+        /* 1. Legacy SCARFDv9 magic/version -> -6 */
+        memcpy(bh.magic, "SCARFDv9", 8u); bh.version = 9u;
+        memcpy(bi, &bh, sizeof(bh)); scar_test_reseal_v9_crcs(bi, mb.byte_len);
+        CHECK_TRUE(scar_sfield_v9_verify_layout_bytes_ex(bi, mb.byte_len, 1) == -6,
+                   "Gate 26b: legacy SCARFDv9 must return -6");
+        /* 2. Unknown flag bit 0x100u -> -8 */
+        memcpy(bh.magic, SCAR_SFIELD_MAGIC_V10, 8u); bh.version = SCAR_SFIELD_VERSION_V10;
+        bh.flags |= 0x100u;
+        memcpy(bi, &bh, sizeof(bh)); scar_test_reseal_v9_crcs(bi, mb.byte_len);
+        CHECK_TRUE(scar_sfield_v9_verify_layout_bytes_ex(bi, mb.byte_len, 1) == -8,
+                   "Gate 26b: unknown flag 0x100u must return -8");
+        bh.flags &= ~0x100u;
+        /* 3. Forged code=241 in Section 0 -> -9 */
+        ScarTensorDescV9* bds = (ScarTensorDescV9*)(void*)(bi + bh.desc_offset);
+        uint32_t e8_i = 0u;
+        for (uint32_t i = 0u; i < bh.num_descriptors; ++i) {
+            if (bds[i].kind == SCAR_TKIND_E8_CODES) { e8_i = i; break; }
+        }
+        uint8_t orig_c = bi[bds[e8_i].byte_offset];
+        bi[bds[e8_i].byte_offset] = 241u;
+        memcpy(bi, &bh, sizeof(bh)); scar_test_reseal_v9_crcs(bi, mb.byte_len);
+        CHECK_TRUE(scar_sfield_v9_verify_layout_bytes_ex(bi, mb.byte_len, 1) == -9,
+                   "Gate 26b: forged E8 code=241 must return -9");
+        bi[bds[e8_i].byte_offset] = orig_c;
+        /* 4. Truncated E8 slab (< scar_op_e8_ms_slab_bytes) -> -9 */
+        bds[e8_i].byte_len = scar_op_e8_bytes(bds[e8_i].rows, bds[e8_i].cols);
+        memcpy(bi, &bh, sizeof(bh)); scar_test_reseal_v9_crcs(bi, mb.byte_len);
+        CHECK_TRUE(scar_sfield_v9_verify_layout_bytes_ex(bi, mb.byte_len, 1) == -9,
+                   "Gate 26b: truncated E8 slab (v9 1.0 bpw byte_len) must return -9");
+        scar_mmap_close(&mb);
+
+        unlink(p_base); unlink(p_grow); unlink(p_bad);
+    }
+
+    printf("[PASS] Gate 26: SCARFD10 Pure-Native E8-MultiShell (4-Shell SIMD + Law-1 + 7-Axis MH4 0-Shock + Ghost-Jump v_shells)\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -10747,6 +10980,7 @@ int main(void) {
     if (test_gate23_wave6a_strang_symh8_polar3d_dualcone() != 0) return 1;
     if (test_gate24_titan_phase1_contracts() != 0) return 1;
     if (test_gate25_iso_mh4_c99() != 0) return 1;
-    printf("=== ALL 25 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate26_scarfd10_multishell_c99() != 0) return 1;
+    printf("=== ALL 26 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

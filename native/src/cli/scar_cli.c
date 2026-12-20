@@ -113,7 +113,7 @@ static int cmd_info(const char* path) {
             fprintf(stderr, "Invalid SZR6 container header in '%s'\n", path);
             rc = 2;
         }
-    } else if (mv.byte_len >= 64u && memcmp(p, "SCARFDv9", 8u) == 0) {
+    } else if (mv.byte_len >= 64u && memcmp(p, SCAR_SFIELD_MAGIC_V10, 8u) == 0) {
         ScarFieldHeaderV9 h;
         memcpy(&h, p, sizeof(h));
         int ok = (scar_sfield_v9_verify_layout_bytes(p, mv.byte_len, 1) == 0);
@@ -122,7 +122,7 @@ static int cmd_info(const char* path) {
         int prop_so2 = (h.flags & SCAR_SFIELD_FLAG_PROPER_TIME_SO2) ? 1 : 0;
         int mos_dc   = (h.flags & SCAR_SFIELD_FLAG_MOS_DUAL_CONE) ? 1 : 0;
         int is_mh    = (h.flags & SCAR_SFIELD_FLAG_SCACHE_MH) ? 1 : 0;
-        printf("Container: .sfield.scar v%u | bytes=%zu | dims=(%u/%u/%u, k=%u) | cycles=%u | descs=%u | mos=%u (dc=%d) | mh=%d | lean=%d | 3d=%d | prop_so2=%d | crc=%s\n",
+        printf("Container: .sfield.scar v%u (E8-MultiShell 1.25bpw) | bytes=%zu | dims=(%u/%u/%u, k=%u) | cycles=%u | descs=%u | mos=%u (dc=%d) | mh=%d | lean=%d | 3d=%d | prop_so2=%d | crc=%s\n",
                h.version, mv.byte_len, h.d_form, h.d_world, h.d_bus, h.d_key,
                h.num_cycles, h.num_descriptors, h.num_mos_experts, mos_dc, is_mh, is_lean, has_3d, prop_so2, ok ? "OK" : "FAIL");
         rc = ok ? 0 : 2;

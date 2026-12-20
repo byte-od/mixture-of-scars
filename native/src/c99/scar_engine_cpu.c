@@ -68,9 +68,10 @@
  * ============================================================================ */
 
 typedef struct {
-    const uint8_t* codes_u8;
-    const uint8_t* tern_a;
-    const uint8_t* tern_b;
+    const uint8_t*  codes_u8;
+    const uint16_t* shells_u16;
+    const uint8_t*  tern_a;
+    const uint8_t*  tern_b;
     uint32_t rows;
     uint32_t cols;
     uint32_t rank;
@@ -163,6 +164,7 @@ static int scar_bind_optional_e8_view(
         return 0;
     }
     out_op->codes_u8   = base + de->byte_offset;
+    out_op->shells_u16 = (const uint16_t*)(const void*)(base + de->byte_offset + scar_op_e8_shells_offset(de->rows, de->cols));
     out_op->rows       = de->rows;
     out_op->cols       = de->cols;
     out_op->rank       = de->rank;
@@ -1165,8 +1167,8 @@ static int scar_cpu_forward_window(
         memcpy(x_qkv + (size_t)p * in_qkv,      hf_p + (size_t)p * df, df * sizeof(float));
         memcpy(x_qkv + (size_t)p * in_qkv + df, hw_p + (size_t)p * dw, dw * sizeof(float));
     }
-    scar_simd_e8_ternary_gemm_f32(
-        x_qkv, eng->bus_qkv.codes_u8, eng->bus_qkv.tern_a, eng->bus_qkv.tern_b,
+    scar_simd_e8_ms_ternary_gemm_f32(
+        x_qkv, eng->bus_qkv.codes_u8, eng->bus_qkv.shells_u16, eng->bus_qkv.tern_a, eng->bus_qkv.tern_b,
         eng->signs_in, eng->bus_qkv.tau_base, eng->bus_qkv.gamma_scar,
         y_qkv, (int)T_pulsos, (int)out_qkv, (int)in_qkv, (int)eng->bus_qkv.rank
     );
@@ -1354,8 +1356,8 @@ static int scar_cpu_forward_window(
 
     /* Batch Tri-Compass E8 GEMM across all T_pulsos (skipped when run_tricompass == 0; tri_out remains 0) */
     if (run_tricompass) {
-        scar_simd_e8_ternary_gemm_f32(
-            tri_in, eng->tri_compass.codes_u8, eng->tri_compass.tern_a, eng->tri_compass.tern_b,
+        scar_simd_e8_ms_ternary_gemm_f32(
+            tri_in, eng->tri_compass.codes_u8, eng->tri_compass.shells_u16, eng->tri_compass.tern_a, eng->tri_compass.tern_b,
             eng->signs_in, eng->tri_compass.tau_base, eng->tri_compass.gamma_scar,
             tri_out, (int)T_pulsos, (int)db, (int)(3u * dw), (int)eng->tri_compass.rank
         );
@@ -1515,8 +1517,8 @@ static int scar_cpu_forward_window(
                 memcpy(im_x + (size_t)p * im_in,      hf_p + (size_t)p * df, df * sizeof(float));
                 memcpy(im_x + (size_t)p * im_in + df, hw_p + (size_t)p * dw, dw * sizeof(float));
             }
-            scar_simd_e8_ternary_gemm_f32(
-                im_x, cv->mem_qkv.codes_u8, cv->mem_qkv.tern_a, cv->mem_qkv.tern_b,
+            scar_simd_e8_ms_ternary_gemm_f32(
+                im_x, cv->mem_qkv.codes_u8, cv->mem_qkv.shells_u16, cv->mem_qkv.tern_a, cv->mem_qkv.tern_b,
                 eng->signs_in, cv->mem_qkv.tau_base, cv->mem_qkv.gamma_scar,
                 im_yqkv, (int)T_pulsos, (int)im_out, (int)im_in, (int)cv->mem_qkv.rank
             );
@@ -1612,8 +1614,8 @@ static int scar_cpu_forward_window(
             memcpy(c_row + dw,      bus_p + (size_t)p * db, db * sizeof(float));
             memcpy(c_row + dw + db, tau4, 4u * sizeof(float));
         }
-        scar_simd_e8_ternary_gemm_f32(
-            cond_buf, cv->flow_f.codes_u8, cv->flow_f.tern_a, cv->flow_f.tern_b,
+        scar_simd_e8_ms_ternary_gemm_f32(
+            cond_buf, cv->flow_f.codes_u8, cv->flow_f.shells_u16, cv->flow_f.tern_a, cv->flow_f.tern_b,
             eng->signs_in, cv->flow_f.tau_base, cv->flow_f.gamma_scar,
             gen_out, (int)m_act, (int)out_ff, (int)in_ff, (int)cv->flow_f.rank
         );
@@ -1654,8 +1656,8 @@ static int scar_cpu_forward_window(
             memcpy(c_row + df,      bus_p + (size_t)p * db, db * sizeof(float));
             memcpy(c_row + df + db, tau4, 4u * sizeof(float));
         }
-        scar_simd_e8_ternary_gemm_f32(
-            cond_buf, cv->flow_w.codes_u8, cv->flow_w.tern_a, cv->flow_w.tern_b,
+        scar_simd_e8_ms_ternary_gemm_f32(
+            cond_buf, cv->flow_w.codes_u8, cv->flow_w.shells_u16, cv->flow_w.tern_a, cv->flow_w.tern_b,
             eng->signs_in, cv->flow_w.tau_base, cv->flow_w.gamma_scar,
             gen_out, (int)m_act, (int)out_fw, (int)in_fw, (int)cv->flow_w.rank
         );
@@ -1696,8 +1698,8 @@ static int scar_cpu_forward_window(
                 memcpy(c_row,      hf_p + (size_t)p * df, df * sizeof(float));
                 memcpy(c_row + df, bus_p + (size_t)p * db, db * sizeof(float));
             }
-            scar_simd_e8_ternary_gemm_f32(
-                cond_buf, cv->mix_w.codes_u8, cv->mix_w.tern_a, cv->mix_w.tern_b,
+            scar_simd_e8_ms_ternary_gemm_f32(
+                cond_buf, cv->mix_w.codes_u8, cv->mix_w.shells_u16, cv->mix_w.tern_a, cv->mix_w.tern_b,
                 eng->signs_in, cv->mix_w.tau_base, cv->mix_w.gamma_scar,
                 gen_out, (int)m_act, (int)dw, (int)(df + db), (int)cv->mix_w.rank
             );
@@ -1715,8 +1717,8 @@ static int scar_cpu_forward_window(
                 memcpy(c_row,      hw_p + (size_t)p * dw, dw * sizeof(float));
                 memcpy(c_row + dw, bus_p + (size_t)p * db, db * sizeof(float));
             }
-            scar_simd_e8_ternary_gemm_f32(
-                cond_buf, cv->mix_f.codes_u8, cv->mix_f.tern_a, cv->mix_f.tern_b,
+            scar_simd_e8_ms_ternary_gemm_f32(
+                cond_buf, cv->mix_f.codes_u8, cv->mix_f.shells_u16, cv->mix_f.tern_a, cv->mix_f.tern_b,
                 eng->signs_in, cv->mix_f.tau_base, cv->mix_f.gamma_scar,
                 gen_out, (int)m_act, (int)df, (int)(dw + db), (int)cv->mix_f.rank
             );
@@ -2035,8 +2037,8 @@ int scar_cpu_point_flow_3d_infer(
                 scar_unit_row_2e_f32(emb64, emb64, 64, SCAR_UNIT_NORM_EPS_F32);
             }
 
-            scar_simd_e8_ternary_gemm_f32(
-                vel_in, eng->point3d_vel.codes_u8, eng->point3d_vel.tern_a, eng->point3d_vel.tern_b,
+            scar_simd_e8_ms_ternary_gemm_f32(
+                vel_in, eng->point3d_vel.codes_u8, eng->point3d_vel.shells_u16, eng->point3d_vel.tern_a, eng->point3d_vel.tern_b,
                 eng->signs_in, eng->point3d_vel.tau_base, eng->point3d_vel.gamma_scar,
                 vel_out, (int)cnt, 64, (int)in_vel, (int)eng->point3d_vel.rank
             );
@@ -2205,16 +2207,17 @@ static void scar_ghost_cycle0_flow_step(
     uint32_t slice_rows = rb_cap * d_target;
     size_t v_row0 = (size_t)full_rb * d_target;
     const uint8_t* v_codes = flow_op->codes_u8 + v_row0 * (size_t)(flow_op->cols >> 3);
+    const uint16_t* v_shells = flow_op->shells_u16 + v_row0 * (size_t)(flow_op->cols >> 6);
     const uint8_t* v_tb = (flow_op->tern_b != NULL && flow_op->rank > 0u)
         ? (flow_op->tern_b + v_row0 * (size_t)scar_ternary_row_bytes(flow_op->rank))
         : NULL;
-    scar_simd_e8_ternary_gemm_f32(
-        cond_buf, flow_op->codes_u8, flow_op->tern_a, flow_op->tern_b,
+    scar_simd_e8_ms_ternary_gemm_f32(
+        cond_buf, flow_op->codes_u8, flow_op->shells_u16, flow_op->tern_a, flow_op->tern_b,
         signs_in, flow_op->tau_base, flow_op->gamma_scar,
         gen_out, 1, (int)slice_rows, (int)flow_op->cols, (int)flow_op->rank
     );
-    scar_simd_e8_ternary_gemm_f32(
-        cond_buf, v_codes, flow_op->tern_a, v_tb,
+    scar_simd_e8_ms_ternary_gemm_f32(
+        cond_buf, v_codes, v_shells, flow_op->tern_a, v_tb,
         signs_in, flow_op->tau_base, flow_op->gamma_scar,
         gen_out + slice_rows, 1, (int)slice_rows, (int)flow_op->cols, (int)flow_op->rank
     );
@@ -2288,8 +2291,8 @@ static void scar_ghost_eval_virtual_step(
     /* 1. BUS_QKV_E8 + Behrens-Scharf + 1-hop causal key */
     memcpy(x_qkv,      out_hf_flow, df * sizeof(float));
     memcpy(x_qkv + df, out_hw_flow, dw * sizeof(float));
-    scar_simd_e8_ternary_gemm_f32(
-        x_qkv, eng->bus_qkv.codes_u8, eng->bus_qkv.tern_a, eng->bus_qkv.tern_b,
+    scar_simd_e8_ms_ternary_gemm_f32(
+        x_qkv, eng->bus_qkv.codes_u8, eng->bus_qkv.shells_u16, eng->bus_qkv.tern_a, eng->bus_qkv.tern_b,
         eng->signs_in, eng->bus_qkv.tau_base, eng->bus_qkv.gamma_scar,
         y_qkv, 1, (int)eng->bus_qkv.rows, (int)eng->bus_qkv.cols, (int)eng->bus_qkv.rank
     );
@@ -2423,8 +2426,8 @@ static void scar_ghost_eval_virtual_step(
     if (run_tricompass) {
         scar_tricompass_build_f32(out_hw_flow, eng->golden_u_lang, virt_h_orig, virt_h_prev, dw, tri_in);
 
-        scar_simd_e8_ternary_gemm_f32(
-            tri_in, eng->tri_compass.codes_u8, eng->tri_compass.tern_a, eng->tri_compass.tern_b,
+        scar_simd_e8_ms_ternary_gemm_f32(
+            tri_in, eng->tri_compass.codes_u8, eng->tri_compass.shells_u16, eng->tri_compass.tern_a, eng->tri_compass.tern_b,
             eng->signs_in, eng->tri_compass.tau_base, eng->tri_compass.gamma_scar,
             tri_out, 1, (int)db, (int)(3u * dw), (int)eng->tri_compass.rank
         );

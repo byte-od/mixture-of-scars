@@ -588,17 +588,29 @@ static bool encode_e8_ternary_gemm_slice(
     }
 
     const size_t e8_row_bytes = (size_t)(d_e8.cols >> 3u);
+    const size_t sh_row_bytes = (size_t)(d_e8.cols >> 6u) * sizeof(uint16_t);
+    const uint64_t sh_base_rel = scar_op_e8_shells_offset(d_e8.rows, d_e8.cols);
     size_t e8_slice_off_delta = 0u, e8_slice_len = 0u;
+    size_t sh_slice_off_delta = 0u, sh_slice_len = 0u;
     if (scar_checked_mul_sz((size_t)row0, e8_row_bytes, &e8_slice_off_delta) != 0 ||
         scar_checked_mul_sz((size_t)num_rows_o, e8_row_bytes, &e8_slice_len) != 0 ||
-        e8_slice_len == 0u) {
+        scar_checked_mul_sz((size_t)row0, sh_row_bytes, &sh_slice_off_delta) != 0 ||
+        scar_checked_mul_sz((size_t)num_rows_o, sh_row_bytes, &sh_slice_len) != 0 ||
+        e8_slice_len == 0u || sh_slice_len == 0u ||
+        sh_base_rel > d_e8.byte_len ||
+        (uint64_t)sh_slice_off_delta > (d_e8.byte_len - sh_base_rel) ||
+        (uint64_t)sh_slice_len > (d_e8.byte_len - sh_base_rel - (uint64_t)sh_slice_off_delta)) {
         return false;
     }
     const size_t e8_off = (size_t)d_e8.byte_offset + e8_slice_off_delta;
+    const size_t sh_off = (size_t)(d_e8.byte_offset + sh_base_rel) + sh_slice_off_delta;
 
     id<MTLBuffer> e8_buf = nil;
     NSUInteger    e8_rel = 0u;
-    if (scar_metal_zc_resolve(&eng->sfield_zc, e8_off, e8_slice_len, &e8_buf, &e8_rel) != 0 || e8_buf == nil) {
+    id<MTLBuffer> sh_buf = nil;
+    NSUInteger    sh_rel = 0u;
+    if (scar_metal_zc_resolve(&eng->sfield_zc, e8_off, e8_slice_len, &e8_buf, &e8_rel) != 0 || e8_buf == nil ||
+        scar_metal_zc_resolve(&eng->sfield_zc, sh_off, sh_slice_len, &sh_buf, &sh_rel) != 0 || sh_buf == nil) {
         return false;
     }
 
@@ -690,6 +702,7 @@ static bool encode_e8_ternary_gemm_slice(
         [enc setBuffer:idx_buf offset:idx_off atIndex:8];
         [enc setBuffer:tc_buf offset:tc_off atIndex:9];
         [enc setBuffer:y_buf offset:(NSUInteger)y_off atIndex:10];
+        [enc setBuffer:sh_buf offset:sh_rel atIndex:11];
         [enc dispatchThreadgroups:MTLSizeMake(n_grid_x, o_tiles, 1u)
             threadsPerThreadgroup:MTLSizeMake(cons_tg, 1u, 1u)];
         return true;
@@ -707,6 +720,7 @@ static bool encode_e8_ternary_gemm_slice(
     [enc setBuffer:idx_buf offset:idx_off atIndex:7];
     [enc setBuffer:tc_buf offset:tc_off atIndex:8];
     [enc setBuffer:y_buf offset:(NSUInteger)y_off atIndex:9];
+    [enc setBuffer:sh_buf offset:sh_rel atIndex:10];
 
     if (tier_slot == 0u || o_tiles > 1u) {
         [enc dispatchThreadgroups:MTLSizeMake(n_grid_x, o_tiles, 1u)

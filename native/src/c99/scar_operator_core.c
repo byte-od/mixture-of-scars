@@ -428,6 +428,16 @@ static int scar_v9_tern_pair_ok(
     return 1;
 }
 
+int scar_e8_ms_validate_codes_le240(const uint8_t* codes, uint64_t n_bytes) {
+    if (codes == NULL && n_bytes > 0ULL) return -1;
+    for (uint64_t i = 0ULL; i < n_bytes; ++i) {
+        if (codes[i] > 240u) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 int scar_sfield_v9_validate_e8_scar_op(
     const uint8_t* base,
     size_t file_len,
@@ -472,8 +482,10 @@ int scar_sfield_v9_validate_e8_scar_op(
         return -1;
     }
 
-    uint64_t req_e8 = scar_op_e8_bytes(de->rows, de->cols);
-    if (de->byte_len < req_e8) {
+    uint64_t req_slab = scar_op_e8_ms_slab_bytes(de->rows, de->cols);
+    uint64_t req_codes = scar_op_e8_bytes(de->rows, de->cols);
+    if (de->byte_len < req_slab ||
+        scar_e8_ms_validate_codes_le240(base + (size_t)de->byte_offset, req_codes) != 0) {
         return -1;
     }
 
@@ -3072,6 +3084,10 @@ int scar_sfield_v9_extract_config_and_core_f32(
         (df & 63u) != 0u || (dw & 63u) != 0u || (db & 63u) != 0u || (dk & 63u) != 0u ||
         df > cap_d || dw > cap_d || db > cap_d || dk > cap_dk ||
         (db % G) != 0u) {
+        return -8;
+    }
+
+    if ((hdr->flags & ~SCAR_SFIELD_FLAG_KNOWN_MASK) != 0u) {
         return -8;
     }
 

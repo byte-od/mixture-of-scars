@@ -51,9 +51,10 @@ typedef struct {
 
 typedef struct {
     ScarTensorDescV9* desc_e8;  /* Mutable descriptor inside tr->v9_img (tau_base, gamma_scar) */
-    uint8_t* codes_u8;          /* Direct pointer into tr->v9_img [O, I/8] (1.000 bpw) */
-    uint8_t* tern_a;            /* Direct pointer into tr->v9_img [r_s, I/4] or NULL */
-    uint8_t* tern_b;            /* Direct pointer into tr->v9_img [O, r_s/4] or NULL */
+    uint8_t*  codes_u8;         /* Direct pointer into tr->v9_img [O, I/8] (codes <= 240u) */
+    uint16_t* shells_u16;       /* Direct pointer into tr->v9_img [O, I/64] (8x2-bit shells) */
+    uint8_t*  tern_a;           /* Direct pointer into tr->v9_img [r_s, I/4] or NULL */
+    uint8_t*  tern_b;           /* Direct pointer into tr->v9_img [O, r_s/4] or NULL */
     uint32_t rows;              /* O */
     uint32_t cols;              /* I (multiple of 64) */
     uint32_t rank;              /* r_s (multiple of 4 or 0) */
@@ -176,9 +177,10 @@ static int scar_lean_bind_e8(
     if (de == NULL || (de->cols & 63u) != 0u ||
         !scar_isfinite_f32(de->tau_base) || !scar_isfinite_f32(de->gamma_scar)) return -1;
 
-    out_op->desc_e8  = de;
-    out_op->codes_u8 = base + de->byte_offset;
-    out_op->rows     = de->rows;
+    out_op->desc_e8    = de;
+    out_op->codes_u8   = base + de->byte_offset;
+    out_op->shells_u16 = (uint16_t*)(void*)(base + de->byte_offset + scar_op_e8_shells_offset(de->rows, de->cols));
+    out_op->rows       = de->rows;
     out_op->cols     = de->cols;
     out_op->rank     = de->rank;
 
@@ -1024,11 +1026,18 @@ static void scar_lean_e8_ternary_input_bwd(
 
             float w_e8 = gyo * scale_e8;
             const uint8_t* c_row = op->codes_u8 + (size_t)o * (size_t)n_groups8;
+            const uint16_t* sh_row = op->shells_u16 + (size_t)o * (size_t)(I >> 6);
             for (int g = 0; g < n_groups8; ++g) {
-                const float* lu = lut_e8[c_row[g]];
-                float* dst8 = dx_n + (g << 3);
-                for (int d = 0; d < 8; ++d) {
-                    dst8[d] += w_e8 * lu[d];
+                uint8_t c = c_row[g];
+                if (c != 0u) {
+                    float mu = scar_core_e8_ms_shell_mul_f32(
+                        scar_core_e8_ms_unpack_octad((uint32_t)sh_row[g >> 3], (uint32_t)(g & 7)));
+                    float w_eff = w_e8 * mu;
+                    const float* lu = lut_e8[c];
+                    float* dst8 = dx_n + (g << 3);
+                    for (int d = 0; d < 8; ++d) {
+                        dst8[d] += w_eff * lu[d];
+                    }
                 }
             }
 
@@ -1208,7 +1217,7 @@ static void scar_lean_l8_update_e8_op(
     const float lr_e8_c      = fminf(fmaxf(scar_sanitize_f32(lr_e8), 0.0f), 2.0f);
     const float lr_lut_step  = fminf(1.25f, 8.0f * lr_e8_c);
     const float lr_tern_step = fminf(0.85f, 5.0f * lr_e8_c);
-    const float qmc_amp      = fminf(0.35f, 10.0f * lr_e8_c);
+    const float qmc_amp      = fminf(SCAR_E8_MS_L8_DITHER_MAX_F32, 4.0f * lr_e8_c);
 
     for (int o = 0; o < O; ++o) {
         memset(g_row, 0, (size_t)I * sizeof(float));
@@ -1231,13 +1240,19 @@ static void scar_lean_l8_update_e8_op(
         scar_simd_fwht64_batch_f32(g_row, (size_t)n_blk64, signs_in);
 
         uint8_t* c_row = op->codes_u8 + (size_t)o * (size_t)n_groups8;
+        uint16_t* sh_row = op->shells_u16 + (size_t)o * (size_t)n_blk64;
         double w_n2 = 0.0;
         double gw_dot = 0.0;
         for (int g = 0; g < n_groups8; ++g) {
-            const float* lu = lut_e8[c_row[g]];
+            uint8_t code = c_row[g];
+            float mu = (code != 0u)
+                ? scar_core_e8_ms_shell_mul_f32(
+                      scar_core_e8_ms_unpack_octad((uint32_t)sh_row[g >> 3], (uint32_t)(g & 7)))
+                : 0.0f;
+            const float* lu = lut_e8[code];
             for (int d = 0; d < 8; ++d) {
                 int c = (g << 3) + d;
-                float wl = lu[d];
+                float wl = mu * lu[d];
                 w_lut[c] = wl;
                 w_n2   += (double)wl * (double)wl;
                 gw_dot += (double)g_row[c] * (double)wl;
@@ -1270,33 +1285,48 @@ static void scar_lean_l8_update_e8_op(
                 m_blk[k] = fmaxf(-4.0f, fminf(4.0f, scar_sanitize_f32(mv)));
             }
 
+            uint16_t cur_sh16 = sh_row[b64];
+            uint8_t sh8_new[8];
+            int sh_dirty = 0;
             for (int g8 = 0; g8 < 8; ++g8) {
                 int g_global = (b64 << 3) + g8;
                 uint8_t old_code = c_row[g_global];
+                uint8_t old_sh2  = (uint8_t)scar_core_e8_ms_unpack_octad((uint32_t)cur_sh16, (uint32_t)g8);
+                sh8_new[g8] = old_sh2;
+                float mu_old = (old_code != 0u) ? scar_core_e8_ms_shell_mul_f32((uint32_t)old_sh2) : 0.0f;
                 const float* lu_old = lut_e8[old_code];
                 float cand8[8];
                 for (int d = 0; d < 8; ++d) {
                     int k = (g8 << 3) + d;
                     float qmc = qmc_amp * scar_noble8_kronecker_dither(step_seed, o, (b64 << 6) + k);
-                    cand8[d] = lu_old[d] + m_blk[k] + qmc;
+                    cand8[d] = mu_old * lu_old[d] + m_blk[k] + qmc;
                 }
-                uint8_t new_code = scar_core_conway_sloane_encode_vec8_ex(cand8, 1);
-                if (new_code != old_code) {
+                uint8_t new_sh2 = 0u;
+                uint8_t new_code = scar_core_conway_sloane_encode_vec8_ms(cand8, &new_sh2);
+                int jumped = (new_code != old_code) || (new_code != 0u && new_sh2 != old_sh2);
+                if (jumped) {
+                    float mu_new = (new_code != 0u) ? scar_core_e8_ms_shell_mul_f32((uint32_t)new_sh2) : 0.0f;
                     const float* lu_new = lut_e8[new_code];
                     float align = 0.0f, jn2 = 0.0f;
                     for (int d = 0; d < 8; ++d) {
-                        float jmp = lu_new[d] - lu_old[d];
+                        float jmp = mu_new * lu_new[d] - mu_old * lu_old[d];
                         align += m_blk[(g8 << 3) + d] * jmp;
                         jn2   += jmp * jmp;
                     }
-                    if (align > 0.22f * jn2) {
+                    float align_k = (new_code == old_code) ? 0.50f : 0.22f;
+                    if (align > align_k * jn2) {
                         c_row[g_global] = new_code;
+                        sh8_new[g8] = (new_code != 0u) ? new_sh2 : 0u;
+                        sh_dirty = 1;
                         *io_e8_flips += 1u;
                         for (int d = 0; d < 8; ++d) {
-                            m_blk[(g8 << 3) + d] -= (lu_new[d] - lu_old[d]);
+                            m_blk[(g8 << 3) + d] -= (mu_new * lu_new[d] - mu_old * lu_old[d]);
                         }
                     }
                 }
+            }
+            if (sh_dirty) {
+                sh_row[b64] = (uint16_t)scar_core_e8_ms_pack_blk64(sh8_new);
             }
 
             scar_lean_quant_sym_i8_row(
@@ -1666,8 +1696,8 @@ static void scar_lean_train_optional_point3d_step(
             scar_core_p3d_harmonic_embed64(pt[0], pt[1], pt[2], tau, emb64);
             scar_unit_row_2e_f32(emb64, emb64, 64, SCAR_UNIT_NORM_EPS_F32);
         }
-        scar_simd_e8_ternary_gemm_f32(
-            vin, tr->point3d_vel.codes_u8, tr->point3d_vel.tern_a, tr->point3d_vel.tern_b,
+        scar_simd_e8_ms_ternary_gemm_f32(
+            vin, tr->point3d_vel.codes_u8, tr->point3d_vel.shells_u16, tr->point3d_vel.tern_a, tr->point3d_vel.tern_b,
             signs_in, tr->point3d_vel.desc_e8->tau_base, tr->point3d_vel.desc_e8->gamma_scar,
             vout_st, (int)n_pts, 64, (int)in_vel, (int)tr->point3d_vel.rank
         );
@@ -2163,8 +2193,8 @@ int scar_lean_cpu_train_step_no_grad(
         memcpy(x_qkv + (size_t)p * in_qkv,      hf_p + (size_t)p * df, df * sizeof(float));
         memcpy(x_qkv + (size_t)p * in_qkv + df, hw_p + (size_t)p * dw, dw * sizeof(float));
     }
-    scar_simd_e8_ternary_gemm_f32(
-        x_qkv, tr->bus_qkv.codes_u8, tr->bus_qkv.tern_a, tr->bus_qkv.tern_b,
+    scar_simd_e8_ms_ternary_gemm_f32(
+        x_qkv, tr->bus_qkv.codes_u8, tr->bus_qkv.shells_u16, tr->bus_qkv.tern_a, tr->bus_qkv.tern_b,
         signs_in, tr->bus_qkv.desc_e8->tau_base, tr->bus_qkv.desc_e8->gamma_scar,
         y_qkv, (int)T_pulsos, (int)out_qkv, (int)in_qkv, (int)tr->bus_qkv.rank
     );
@@ -2329,8 +2359,8 @@ int scar_lean_cpu_train_step_no_grad(
             memcpy(cr + dw,      bus_p + (size_t)p * db, db * sizeof(float));
             memcpy(cr + dw + db, tau4, 4u * sizeof(float));
         }
-        scar_simd_e8_ternary_gemm_f32(
-            cond_buf, cs->flow_f.codes_u8, cs->flow_f.tern_a, cs->flow_f.tern_b,
+        scar_simd_e8_ms_ternary_gemm_f32(
+            cond_buf, cs->flow_f.codes_u8, cs->flow_f.shells_u16, cs->flow_f.tern_a, cs->flow_f.tern_b,
             signs_in, cs->flow_f.desc_e8->tau_base, cs->flow_f.desc_e8->gamma_scar,
             gen_out, (int)m_act, (int)out_ff, (int)in_ff, (int)cs->flow_f.rank
         );
@@ -2367,8 +2397,8 @@ int scar_lean_cpu_train_step_no_grad(
             memcpy(cr + df,      bus_p + (size_t)p * db, db * sizeof(float));
             memcpy(cr + df + db, tau4, 4u * sizeof(float));
         }
-        scar_simd_e8_ternary_gemm_f32(
-            cond_buf, cs->flow_w.codes_u8, cs->flow_w.tern_a, cs->flow_w.tern_b,
+        scar_simd_e8_ms_ternary_gemm_f32(
+            cond_buf, cs->flow_w.codes_u8, cs->flow_w.shells_u16, cs->flow_w.tern_a, cs->flow_w.tern_b,
             signs_in, cs->flow_w.desc_e8->tau_base, cs->flow_w.desc_e8->gamma_scar,
             gen_out, (int)m_act, (int)out_fw, (int)in_fw, (int)cs->flow_w.rank
         );
@@ -2708,8 +2738,8 @@ int scar_lean_cpu_train_step_no_grad(
             memcpy(cr + df,      bus_p + (size_t)p * db, db * sizeof(float));
             memcpy(cr + df + db, tau4, 4u * sizeof(float));
         }
-        scar_simd_e8_ternary_gemm_f32(
-            cond_buf, cs->flow_w.codes_u8, cs->flow_w.tern_a, cs->flow_w.tern_b,
+        scar_simd_e8_ms_ternary_gemm_f32(
+            cond_buf, cs->flow_w.codes_u8, cs->flow_w.shells_u16, cs->flow_w.tern_a, cs->flow_w.tern_b,
             signs_in, cs->flow_w.desc_e8->tau_base, cs->flow_w.desc_e8->gamma_scar,
             gen_out, (int)m_act, (int)out_fw, (int)in_fw, (int)cs->flow_w.rank
         );
@@ -2783,8 +2813,8 @@ int scar_lean_cpu_train_step_no_grad(
             memcpy(cr + dw,      bus_p + (size_t)p * db, db * sizeof(float));
             memcpy(cr + dw + db, tau4, 4u * sizeof(float));
         }
-        scar_simd_e8_ternary_gemm_f32(
-            cond_buf, cs->flow_f.codes_u8, cs->flow_f.tern_a, cs->flow_f.tern_b,
+        scar_simd_e8_ms_ternary_gemm_f32(
+            cond_buf, cs->flow_f.codes_u8, cs->flow_f.shells_u16, cs->flow_f.tern_a, cs->flow_f.tern_b,
             signs_in, cs->flow_f.desc_e8->tau_base, cs->flow_f.desc_e8->gamma_scar,
             gen_out, (int)m_act, (int)out_ff, (int)in_ff, (int)cs->flow_f.rank
         );
@@ -3392,7 +3422,7 @@ int scar_lean_cpu_train_step_no_grad(
     scar_lean_l8_update_pole_state(&tr->out_world_anchors, lr_pole, l8_scratch, &grad_sq_sum, &met.max_norm_err);
     scar_lean_l8_update_pole_state(&tr->out_bus_anchors,   lr_pole, l8_scratch, &grad_sq_sum, &met.max_norm_err);
     if (tr->has_point_3d) {
-        scar_lean_l8_update_pole_state(&tr->point3d_poles, lr_pole, l8_scratch, &grad_sq_sum, &met.max_norm_err);
+        scar_lean_l8_update_pole_state(&tr->point3d_poles, 0.5f * lr_pole, l8_scratch, &grad_sq_sum, &met.max_norm_err);
     }
 
     /* 8c. Update head_scalars safely in v9_img & sync E8 scales to live ScarCpuEngine */

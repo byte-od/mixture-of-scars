@@ -47,8 +47,9 @@ struct ScarCudaPoleParam {
 };
 
 struct ScarCudaE8PlasticOp {
-    uint8_t* d_codes_u8;        /* [O, I/8] 1.000 bpw Gosset E8 */
-    uint8_t* d_ta_2bit;         /* [r_s, I/4] or NULL */
+    uint8_t*  d_codes_u8;        /* [O, I/8] Section 0 of co-located SCARFD10 slab (1.25 bpw total) */
+    uint16_t* d_shells_u16;      /* [O, I/64] Section 1 interior pointer inside d_codes_u8 slab (DO NOT cudaFree!) */
+    uint8_t*  d_ta_2bit;         /* [r_s, I/4] or NULL */
     uint8_t* d_tb_2bit;         /* [O, r_s/4] or NULL */
     float*   d_tau_gamma;       /* [2] {tau_base, gamma_scar} */
 
@@ -3006,9 +3007,18 @@ static int scar_alloc_e8_plastic_op(
     op->init_gamma = de->gamma_scar;
 
     size_t c_bytes = (size_t)scar_op_e8_bytes(op->rows, op->cols);
-    SCAR_CUDA_CHECK(cudaMalloc((void**)&op->d_codes_u8, c_bytes));
-    SCAR_CUDA_CHECK(cudaMemcpy(op->d_codes_u8, base + de->byte_offset, c_bytes, cudaMemcpyHostToDevice));
-    op->vram_bytes += c_bytes;
+    size_t sh_off  = (size_t)scar_op_e8_shells_offset(op->rows, op->cols);
+    size_t slab_b  = (size_t)scar_op_e8_ms_slab_bytes(op->rows, op->cols);
+    if (slab_b == 0u || sh_off < c_bytes || slab_b < sh_off || de->byte_len < (uint64_t)slab_b) {
+        return -1;
+    }
+    SCAR_CUDA_CHECK(cudaMalloc((void**)&op->d_codes_u8, slab_b));
+    SCAR_CUDA_CHECK(cudaMemcpy(op->d_codes_u8, base + de->byte_offset, slab_b, cudaMemcpyHostToDevice));
+    if (sh_off > c_bytes) {
+        SCAR_CUDA_CHECK(cudaMemset(op->d_codes_u8 + c_bytes, 0, sh_off - c_bytes));
+    }
+    op->d_shells_u16 = (uint16_t*)(void*)(op->d_codes_u8 + sh_off);
+    op->vram_bytes += slab_b;
 
     float h_tg[2] = {de->tau_base, de->gamma_scar};
     SCAR_CUDA_CHECK(cudaMalloc((void**)&op->d_tau_gamma, 2 * sizeof(float)));
@@ -3184,7 +3194,8 @@ static int scar_stage_op_gear(
             nullptr, eng->d_signs_shared, nullptr,
             fold_old_fast ? op->d_bp_f16 : nullptr,
             fold_old_fast ? op->d_ap_f16 : nullptr,
-            fold_old_fast ? (int)op->fast_scar_rank : 0
+            fold_old_fast ? (int)op->fast_scar_rank : 0,
+            op->d_shells_u16
         );
         if (rc != 0) {
             if (d_nvor) cudaFree(d_nvor);
@@ -4223,7 +4234,7 @@ extern "C" int scar_titan_cuda_anneal_and_export_v9(
             }
         }
         push_desc(SCAR_TKIND_E8_CODES, op->lid_e8, op->rows, op->cols, op->rank_scar,
-                  h_tg[0], h_tg[1], op->d_codes_u8, (size_t)scar_op_e8_bytes(op->rows, op->cols), nm_e8);
+                  h_tg[0], h_tg[1], op->d_codes_u8, (size_t)scar_op_e8_ms_slab_bytes(op->rows, op->cols), nm_e8);
         if (op->rank_scar > 0u && op->d_ta_2bit && op->d_tb_2bit) {
             push_desc(SCAR_TKIND_TERN_PACKED, op->lid_ta, op->rank_scar, op->cols, op->rank_scar,
                       0.0f, 0.0f, op->d_ta_2bit, (size_t)scar_op_ta_bytes(op->rank_scar, op->cols), nm_ta);
@@ -4346,6 +4357,13 @@ extern "C" int scar_titan_cuda_anneal_and_export_v9(
             free(copies);
             return -1;
         }
+        if (descs[i].kind == SCAR_TKIND_E8_CODES) {
+            size_t cb_i = (size_t)scar_op_e8_bytes(descs[i].rows, descs[i].cols);
+            size_t so_i = (size_t)scar_op_e8_shells_offset(descs[i].rows, descs[i].cols);
+            if (so_i > cb_i && (uint64_t)so_i <= descs[i].byte_len) {
+                memset(img + descs[i].byte_offset + cb_i, 0, so_i - cb_i);
+            }
+        }
         descs[i].tensor_crc32 = scar_crc32_compute(img + descs[i].byte_offset, (size_t)descs[i].byte_len, 0u);
     }
     memcpy(img + desc_offset, descs, nd * sizeof(ScarTensorDescV9));
@@ -4360,8 +4378,8 @@ extern "C" int scar_titan_cuda_anneal_and_export_v9(
 
     ScarFieldHeaderV9 hdr;
     memset(&hdr, 0, sizeof(hdr));
-    memcpy(hdr.magic, "SCARFDv9", 8u);
-    hdr.version         = 9u;
+    memcpy(hdr.magic, SCAR_SFIELD_MAGIC_V10, 8u);
+    hdr.version         = SCAR_SFIELD_VERSION_V10;
     hdr.flags           = flags;
     hdr.d_form          = (uint16_t)df;
     hdr.d_world         = (uint16_t)dw;
@@ -4912,6 +4930,7 @@ __global__ void scar_wake_high_kappa_mos_kernel(
 /* SOV-MH4-01 Zero-Sync Step-1 GPU Wake for Dormant Newly Expanded Stage-0 MH Heads (Q_h == K_h == 0x00) */
 __global__ void scar_wake_dormant_mh_stage0_heads_kernel(
     uint8_t* __restrict__ d_codes_u8,       /* [out_qkv, cols / 8] */
+    uint16_t* __restrict__ d_shells_u16,    /* [out_qkv, cols / 64] or NULL */
     const uint8_t* __restrict__ d_tb_2bit,  /* [out_qkv, (rank_scar + 3) >> 2] or NULL */
     uint8_t* __restrict__ d_vor_u8,         /* [out_qkv, vor_row_bytes] or NULL */
     uint32_t G,
@@ -4922,7 +4941,7 @@ __global__ void scar_wake_dormant_mh_stage0_heads_kernel(
     uint8_t vor_zero_byte
 ) {
     uint32_t h = blockIdx.x;
-    if (h >= G || !d_codes_u8 || cols == 0u || (cols & 7u) != 0u ||
+    if (h >= G || !d_codes_u8 || cols == 0u || (cols & 63u) != 0u ||
         (uint64_t)(h + 1u) * (uint64_t)SCAR_MH_HEAD_DIM > (uint64_t)dk) return;
     int tid = (int)threadIdx.x; /* 128 threads */
     __shared__ uint32_t s_nonzero;
@@ -4957,12 +4976,20 @@ __global__ void scar_wake_dormant_mh_stage0_heads_kernel(
     __syncthreads();
     if (s_nonzero != 0u) return;
 
-    /* Seed deterministic harmonic Gosset E8 collinear codes Q_h == K_h (in [1..240], zero Gaussians!) while keeping V_h == 0x00 */
+    /* Seed deterministic harmonic Gosset E8 collinear codes Q_h == K_h (in [1..240], Shell-1 0x5555, zero Gaussians!) while keeping V_h == 0x00 */
     for (size_t idx = (size_t)tid; idx < head_e8_bytes; idx += 128ULL) {
         uint64_t key = 0x4D483057414B4531ULL ^ ((uint64_t)h << 40) ^ ((uint64_t)idx * 0x9E3779B97F4A7C15ULL);
         uint8_t code = (uint8_t)(1u + (uint32_t)(scar_splitmix64(key) % 240ULL));
         d_codes_u8[(size_t)q_row0 * row_e8_bytes + idx] = code;
         d_codes_u8[(size_t)k_row0 * row_e8_bytes + idx] = code;
+    }
+    if (d_shells_u16 != nullptr) {
+        const size_t row_sh_u16  = (size_t)(cols >> 6);
+        const size_t head_sh_u16 = (size_t)SCAR_MH_HEAD_DIM * row_sh_u16;
+        for (size_t idx = (size_t)tid; idx < head_sh_u16; idx += 128ULL) {
+            d_shells_u16[(size_t)q_row0 * row_sh_u16 + idx] = SCAR_E8_MS_PACK_SHELL1_U16;
+            d_shells_u16[(size_t)k_row0 * row_sh_u16 + idx] = SCAR_E8_MS_PACK_SHELL1_U16;
+        }
     }
     if (d_vor_u8 != nullptr && vor_row_bytes > 0u) {
         const size_t head_vor_bytes = (size_t)SCAR_MH_HEAD_DIM * vor_row_bytes;
@@ -4983,6 +5010,7 @@ static int scar_wake_dormant_mh_stage0_heads(ScarTitanCudaEngine* eng) {
     const uint8_t vor_zero_byte = (eng->bus_qkv.vernier_bits == 4u) ? 0x88u : 0x00u;
     scar_wake_dormant_mh_stage0_heads_kernel<<<G, 128u, 0, eng->stream>>>(
         eng->bus_qkv.d_codes_u8,
+        eng->bus_qkv.d_shells_u16,
         eng->bus_qkv.d_tb_2bit,
         (uint8_t*)eng->bus_qkv.d_vor,
         G, dk, eng->bus_qkv.cols, eng->bus_qkv.rank_scar, vor_row_bytes, vor_zero_byte
@@ -5276,7 +5304,7 @@ static int scar_cuda_eval_flow_generators_and_mos_chunk(
         flow_op->d_ta_2bit, flow_op->d_tb_2bit, nullptr, nullptr,
         eng->d_signs_shared, flow_op->d_tau_gamma, flow_op->init_tau, flow_op->init_gamma,
         cw->d_gen, cw->d_g_rot, cw->d_g_xa, (int)c_len, (int)flow_op->rows, (int)flow_op->cols,
-        (int)flow_op->rank_scar, 0, eng->stream, d_chunk_cnt
+        (int)flow_op->rank_scar, 0, eng->stream, d_chunk_cnt, flow_op->d_shells_u16
     );
     if (rc != 0) return rc;
 
@@ -5395,7 +5423,8 @@ static int scar_cuda_run_mixer_fwd(
             SCAR_BLOCK_CAYLEY_DT_MIX, 0, cw->d_act_hy, cw->d_act_cp, cw->d_gen,
             (int)c_len, (int)d_tgt, (int)d_cond, (int)db, eng->stream,
             cw->d_g_rot, cw->d_g_xa, cw->d_chunk_cnt,
-            mix_op->d_ta_2bit, mix_op->d_tb_2bit, mix_op->init_gamma, (int)mix_op->rank_scar
+            mix_op->d_ta_2bit, mix_op->d_tb_2bit, mix_op->init_gamma, (int)mix_op->rank_scar,
+            mix_op->d_shells_u16
         );
         if (rc != 0) return rc;
         scar_cycle_scatter_active_kernel<<<c_len, 128, 0, eng->stream>>>(
@@ -5558,7 +5587,8 @@ static int scar_cuda_run_inner_mem_stage_fwd(
         cy->mem_qkv.d_ta_2bit, cy->mem_qkv.d_tb_2bit, nullptr, nullptr,
         eng->d_signs_shared, cy->mem_qkv.d_tau_gamma, cy->mem_qkv.init_tau, cy->mem_qkv.init_gamma,
         d_im_yqkv, d_im_rot, d_im_xa,
-        (int)max_P, (int)out_qkv, (int)(df + dw), (int)cy->mem_qkv.rank_scar, 0, eng->stream, d_tpul
+        (int)max_P, (int)out_qkv, (int)(df + dw), (int)cy->mem_qkv.rank_scar, 0, eng->stream, d_tpul,
+        cy->mem_qkv.d_shells_u16
     );
     if (rc != 0) return rc;
     rc = cuda_scache_mh_inner_prep_qkv_fwd(
@@ -5698,7 +5728,9 @@ static int scar_titan_cuda_forward_chunk(
         nullptr, nullptr, nullptr, nullptr, nullptr,
         (eng->cfg.enable_proper_time_phase != 0u) ? 1 : 0, d_phf, nullptr,
         tc_rs, tc_rf, nullptr,
-        d_accum_pulses ? (d_accum_pulses + 4) : nullptr
+        d_accum_pulses ? (d_accum_pulses + 4) : nullptr,
+        eng->bus_qkv.d_shells_u16,
+        (eng->cfg.lean_mode == 0u) ? eng->tri_compass.d_shells_u16 : nullptr
     );
     if (rc != 0) return rc;
 
@@ -6048,7 +6080,8 @@ static int scar_step_e8_plastic(
         (int)op->rank_scar, (int)op->fast_scar_rank,
         eng->step_count, lr_e8, do_heal_atls, eng->stream,
         d_active_rows, dy_already_scaled,
-        d_ext_work, ext_work_floats, d_ext_x_rot, ext_x_rot_floats
+        d_ext_work, ext_work_floats, d_ext_x_rot, ext_x_rot_floats,
+        op->d_shells_u16
     );
     return rc;
 }
@@ -6150,7 +6183,8 @@ static int scar_cuda_run_mixer_bwd(
             d_xcat_c, d_ggen_c, cw->d_mix_sgen, cw->d_act_cp,
             (int)c_len, (int)d_tgt, (int)d_cond, (int)db, eng->stream,
             cw->d_g_rot, cw->d_g_xa, cw->d_chunk_cnt,
-            mix_op->d_ta_2bit, mix_op->d_tb_2bit, mix_op->init_gamma, (int)mix_op->rank_scar
+            mix_op->d_ta_2bit, mix_op->d_tb_2bit, mix_op->init_gamma, (int)mix_op->rank_scar,
+            mix_op->d_shells_u16
         );
         if (rc != 0) return rc;
         scar_cycle_scatter_active_kernel<<<c_len, 128, 0, eng->stream>>>(act_idx_c, cw->d_chunk_cnt, 0, cw->d_act_hy,  d_ph_tgt, d_tgt,  0);
@@ -6285,7 +6319,7 @@ static int scar_cuda_run_flow_halfstep_bwd(
             flow_op->d_ta_2bit, flow_op->d_tb_2bit, nullptr, nullptr,
             eng->d_signs_shared, flow_op->d_tau_gamma, flow_op->init_tau, flow_op->init_gamma,
             cw->d_act_cp, cw->d_g_rot, cw->d_g_xa, (int)c_len, (int)flow_op->rows, (int)flow_op->cols,
-            (int)flow_op->rank_scar, 0, eng->stream, cw->d_chunk_cnt
+            (int)flow_op->rank_scar, 0, eng->stream, cw->d_chunk_cnt, flow_op->d_shells_u16
         );
         if (rc != 0) return rc;
         scar_cycle_scatter_dx_flow_kernel<<<c_len, 128, 0, eng->stream>>>(
@@ -6605,7 +6639,8 @@ static int scar_cuda_run_inner_mem_stage_bwd(
         cy->mem_qkv.d_ta_2bit, cy->mem_qkv.d_tb_2bit, nullptr, nullptr,
         eng->d_signs_shared, cy->mem_qkv.d_tau_gamma, cy->mem_qkv.init_tau, cy->mem_qkv.init_gamma,
         d_im_yqkv, d_im_rot, d_im_xa,
-        (int)max_P, (int)out_qkv, (int)(df + dw), (int)cy->mem_qkv.rank_scar, 0, eng->stream, d_tpul
+        (int)max_P, (int)out_qkv, (int)(df + dw), (int)cy->mem_qkv.rank_scar, 0, eng->stream, d_tpul,
+        cy->mem_qkv.d_shells_u16
     );
     if (rc != 0) return rc;
     rc = cuda_scache_mh_inner_prep_qkv_fwd(
@@ -6653,7 +6688,8 @@ static int scar_cuda_run_inner_mem_stage_bwd(
         cy->mem_qkv.d_ta_2bit, cy->mem_qkv.d_tb_2bit, nullptr, nullptr,
         eng->d_signs_shared, cy->mem_qkv.d_tau_gamma, cy->mem_qkv.init_tau, cy->mem_qkv.init_gamma,
         d_im_dxqkv, d_im_rot, d_im_xa,
-        (int)max_P, (int)out_qkv, (int)(df + dw), (int)cy->mem_qkv.rank_scar, 0, eng->stream, d_tpul
+        (int)max_P, (int)out_qkv, (int)(df + dw), (int)cy->mem_qkv.rank_scar, 0, eng->stream, d_tpul,
+        cy->mem_qkv.d_shells_u16
     );
     if (rc != 0) return rc;
 
@@ -6921,7 +6957,10 @@ extern "C" int scar_titan_cuda_train_step_no_grad(
         (eng->cfg.enable_proper_time_phase != 0u) ? 1 : 0,
         d_phf,
         (eng->cfg.enable_proper_time_phase != 0u) ? d_prop_tp : nullptr,
-        tc_rs, tc_rf
+        tc_rs, tc_rf,
+        nullptr, nullptr,
+        eng->bus_qkv.d_shells_u16,
+        (eng->cfg.lean_mode == 0u) ? eng->tri_compass.d_shells_u16 : nullptr
     );
     if (rc != 0) return rc;
 
@@ -7084,7 +7123,7 @@ extern "C" int scar_titan_cuda_train_step_no_grad(
                 nullptr, nullptr, eng->d_signs_shared, eng->point3d_vel.d_tau_gamma,
                 eng->point3d_vel.init_tau, p3d_rs > 0 ? eng->point3d_vel.init_gamma : 0.0f,
                 vo_st, f3d_rot, f3d_xa,
-                (int)n_pts, 64, (int)in_vel, p3d_rs, 0, eng->stream
+                (int)n_pts, 64, (int)in_vel, p3d_rs, 0, eng->stream, nullptr, eng->point3d_vel.d_shells_u16
             );
             if (rc != 0) return rc;
             scar_point_flow3d_polar_step_fwd_kernel<<<1u, n_pts, 0, eng->stream>>>(
@@ -7122,7 +7161,7 @@ extern "C" int scar_titan_cuda_train_step_no_grad(
                 nullptr, nullptr, eng->d_signs_shared, eng->point3d_vel.d_tau_gamma,
                 eng->point3d_vel.init_tau, p3d_rs > 0 ? eng->point3d_vel.init_gamma : 0.0f,
                 f3d_dx, f3d_rot, f3d_xa,
-                (int)n_pts, 64, (int)in_vel, p3d_rs, 0, eng->stream
+                (int)n_pts, 64, (int)in_vel, p3d_rs, 0, eng->stream, nullptr, eng->point3d_vel.d_shells_u16
             );
             if (rc != 0) return rc;
             float tau_st = (float)st * f3d_dt;
@@ -7249,7 +7288,9 @@ extern "C" int scar_titan_cuda_train_step_no_grad(
         0, nullptr, nullptr,
         tc_rs, tc_rf,
         (eng->d_behrens_scharf != nullptr) ? d_grad_bs : nullptr,
-        nullptr
+        nullptr,
+        eng->bus_qkv.d_shells_u16,
+        (eng->cfg.lean_mode == 0u) ? eng->tri_compass.d_shells_u16 : nullptr
     );
     if (rc != 0) return rc;
 
@@ -7467,7 +7508,7 @@ extern "C" int scar_titan_cuda_point_flow_3d_infer(
                 nullptr, nullptr, eng->d_signs_shared, eng->point3d_vel.d_tau_gamma,
                 eng->point3d_vel.init_tau, p3d_rs > 0 ? eng->point3d_vel.init_gamma : 0.0f,
                 f3d_vo, f3d_rot, f3d_xa,
-                (int)n_cur, 64, (int)in_vel, p3d_rs, 0, eng->stream
+                (int)n_cur, 64, (int)in_vel, p3d_rs, 0, eng->stream, nullptr, eng->point3d_vel.d_shells_u16
             );
             if (rc != 0) return rc;
             scar_point_flow3d_polar_step_fwd_kernel<<<1u, n_cur, 0, eng->stream>>>(
@@ -8693,7 +8734,8 @@ extern "C" int scar_titan_cuda_speculative_ghost_jump(
             eng->d_signs_shared, eng->bus_qkv.d_tau_gamma,
             eng->bus_qkv.init_tau, eng->bus_qkv.init_gamma,
             d_y_qkv, d_gemm_rot, d_gemm_xa,
-            (int)n_rows, (int)out_qkv, (int)(df + dw), (int)eng->bus_qkv.rank_scar, 0, eng->stream
+            (int)n_rows, (int)out_qkv, (int)(df + dw), (int)eng->bus_qkv.rank_scar, 0, eng->stream,
+            nullptr, eng->bus_qkv.d_shells_u16
         );
         if (s_rc != 0) return s_rc;
 
@@ -8705,7 +8747,8 @@ extern "C" int scar_titan_cuda_speculative_ghost_jump(
                 eng->d_signs_shared, eng->tri_compass.d_tau_gamma,
                 eng->tri_compass.init_tau, eng->tri_compass.init_gamma,
                 d_tri_out, d_gemm_rot, d_gemm_xa,
-                (int)n_rows, (int)db, (int)(3u * dw), (int)eng->tri_compass.rank_scar, 0, eng->stream
+                (int)n_rows, (int)db, (int)(3u * dw), (int)eng->tri_compass.rank_scar, 0, eng->stream,
+                nullptr, eng->tri_compass.d_shells_u16
             );
             if (s_rc != 0) return s_rc;
         }
@@ -8744,6 +8787,9 @@ extern "C" int scar_titan_cuda_speculative_ghost_jump(
                 const uint32_t slice_rows = rb_use * d_tgt;
                 const size_t   vrow0      = (size_t)full_rb * d_tgt;
                 const uint8_t* v_codes    = op.d_codes_u8 + vrow0 * (size_t)(op.cols >> 3);
+                const uint16_t* v_shells  = (op.d_shells_u16 != nullptr)
+                    ? (op.d_shells_u16 + vrow0 * (size_t)(op.cols >> 6))
+                    : nullptr;
                 const uint8_t* v_tb       = (op.d_tb_2bit != nullptr && op.rank_scar > 0u)
                     ? (op.d_tb_2bit + vrow0 * (size_t)scar_ternary_row_bytes(op.rank_scar))
                     : nullptr;
@@ -8753,7 +8799,8 @@ extern "C" int scar_titan_cuda_speculative_ghost_jump(
                     eng->d_signs_shared, op.d_tau_gamma,
                     op.init_tau, op.init_gamma,
                     d_u_gen, d_gemm_rot, d_gemm_xa,
-                    (int)n_rows, (int)slice_rows, (int)in_pad, (int)op.rank_scar, 0, eng->stream
+                    (int)n_rows, (int)slice_rows, (int)in_pad, (int)op.rank_scar, 0, eng->stream,
+                    nullptr, op.d_shells_u16
                 );
                 if (f_rc != 0) return f_rc;
                 f_rc = cuda_e8_fwht64_vernier_ternary_gemm_fwd(
@@ -8762,7 +8809,8 @@ extern "C" int scar_titan_cuda_speculative_ghost_jump(
                     eng->d_signs_shared, op.d_tau_gamma,
                     op.init_tau, op.init_gamma,
                     d_v_gen, d_gemm_rot, d_gemm_xa,
-                    (int)n_rows, (int)slice_rows, (int)in_pad, (int)op.rank_scar, 0, eng->stream
+                    (int)n_rows, (int)slice_rows, (int)in_pad, (int)op.rank_scar, 0, eng->stream,
+                    nullptr, v_shells
                 );
                 if (f_rc != 0) return f_rc;
                 scar_gj_unit_rows_kernel<<<n_rows * rb_use, 128u, 0, eng->stream>>>(d_u_gen, n_rows * rb_use, d_tgt);

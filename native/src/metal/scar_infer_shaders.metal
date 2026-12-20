@@ -2229,11 +2229,13 @@ inline void msl_e8_gemm_b_tern_accum_tile(
     }
 }
 
-/* Wave 6B: Per-octad native FP16 half4 FMA (0-ULP E8 LUT), promoted to float4 per octad (zero cross-octad FP16 cancellation) */
+/* Wave 6B+6C: Per-octad native FP16 half4 FMA (0-ULP E8 LUT), scaled by exact FP32 E8-MultiShell multiplier on float4 promotion (0 B extra SRAM) */
 inline float msl_e8_octad4_dot_h4(
     half4 rx0, half4 rx1, half4 rx2, half4 rx3,
     half4 rx4, half4 rx5, half4 rx6, half4 rx7,
     uchar4 c4,
+    uint sh16,
+    uint oct0,
     threadgroup const half4* s_lut_h4
 ) {
     if (as_type<uint>(c4) == 0u) return 0.0f;
@@ -2241,10 +2243,14 @@ inline float msl_e8_octad4_dot_h4(
     uint l1 = uint(c4.y) * SCAR_MSL_E8_LUT_H4_STRIDE;
     uint l2 = uint(c4.z) * SCAR_MSL_E8_LUT_H4_STRIDE;
     uint l3 = uint(c4.w) * SCAR_MSL_E8_LUT_H4_STRIDE;
-    float4 acc = float4(fma(rx0, s_lut_h4[l0 + 0u], rx1 * s_lut_h4[l0 + 1u]))
-               + float4(fma(rx2, s_lut_h4[l1 + 0u], rx3 * s_lut_h4[l1 + 1u]))
-               + float4(fma(rx4, s_lut_h4[l2 + 0u], rx5 * s_lut_h4[l2 + 1u]))
-               + float4(fma(rx6, s_lut_h4[l3 + 0u], rx7 * s_lut_h4[l3 + 1u]));
+    float m0 = scar_core_e8_ms_shell_mul_f32(scar_core_e8_ms_unpack_octad(sh16, oct0 + 0u));
+    float m1 = scar_core_e8_ms_shell_mul_f32(scar_core_e8_ms_unpack_octad(sh16, oct0 + 1u));
+    float m2 = scar_core_e8_ms_shell_mul_f32(scar_core_e8_ms_unpack_octad(sh16, oct0 + 2u));
+    float m3 = scar_core_e8_ms_shell_mul_f32(scar_core_e8_ms_unpack_octad(sh16, oct0 + 3u));
+    float4 acc = m0 * float4(fma(rx0, s_lut_h4[l0 + 0u], rx1 * s_lut_h4[l0 + 1u]))
+               + m1 * float4(fma(rx2, s_lut_h4[l1 + 0u], rx3 * s_lut_h4[l1 + 1u]))
+               + m2 * float4(fma(rx4, s_lut_h4[l2 + 0u], rx5 * s_lut_h4[l2 + 1u]))
+               + m3 * float4(fma(rx6, s_lut_h4[l3 + 0u], rx7 * s_lut_h4[l3 + 1u]));
     return (acc.x + acc.y) + (acc.z + acc.w);
 }
 
@@ -2349,6 +2355,7 @@ kernel void k_e8_fwht64_ternary_gemm_pre(
     device const uint*  idx_map                [[buffer(8)]],
     device const uint*  d_tier_counts          [[buffer(9)]],
     device float*       y_out                  [[buffer(10)]],
+    device const ushort* shells_u16            [[buffer(11)]],
     uint2 tg_pos                               [[threadgroup_position_in_grid]],
     uint2 num_tgs                              [[threadgroups_per_grid]],
     uint  tid                                  [[thread_index_in_threadgroup]],
@@ -2431,7 +2438,10 @@ kernel void k_e8_fwht64_ternary_gemm_pre(
                 float dot_lane = 0.0f;
                 if (lane_active) {
                     device const uchar4* w_codes4 = (device const uchar4*)(codes_u8 + ulong(o) * ulong(total_e8_groups) + ulong(g_off));
-                    dot_lane = msl_e8_octad4_dot_h4(rx0, rx1, rx2, rx3, rx4, rx5, rx6, rx7, w_codes4[simd_lane], s_lut_h4) * blk_sc;
+                    uint b64_idx = (i_base >> 6u) + (simd_lane >> 1u);
+                    uint sh16 = uint(shells_u16[ulong(o) * ulong(num_blks64) + ulong(b64_idx)]);
+                    uint oct0 = (simd_lane & 1u) << 2u;
+                    dot_lane = msl_e8_octad4_dot_h4(rx0, rx1, rx2, rx3, rx4, rx5, rx6, rx7, w_codes4[simd_lane], sh16, oct0, s_lut_h4) * blk_sc;
                 }
                 float dot_e8 = simd_sum(msl_sanitize_f32(dot_lane));
                 if (simd_lane == 0u) {
@@ -2477,6 +2487,7 @@ kernel void k_e8_fwht64_ternary_gemm(
     device const uint*  idx_map                [[buffer(7)]],
     device const uint*  d_tier_counts          [[buffer(8)]],
     device float*       y_out                  [[buffer(9)]],
+    device const ushort* shells_u16            [[buffer(10)]],
     uint2 tg_pos                               [[threadgroup_position_in_grid]],
     uint2 num_tgs                              [[threadgroups_per_grid]],
     uint  tid                                  [[thread_index_in_threadgroup]],
@@ -2586,21 +2597,29 @@ kernel void k_e8_fwht64_ternary_gemm(
                     rx4 = s_xrot4[xb + 4u]; rx5 = s_xrot4[xb + 5u];
                     rx6 = s_xrot4[xb + 6u]; rx7 = s_xrot4[xb + 7u];
                 }
-                /* 100% coalesced 128B uchar4 burst + register rx0..rx7 + exact 0-ULP half4 E8 LUT (branchless) */
+                /* 100% coalesced 128B uchar4 burst + register rx0..rx7 + exact 0-ULP half4 E8 LUT + MultiShell */
+                uint num_blks64 = I >> 6u;
                 for (uint o = o_begin + simd_id; o < o_end; o += num_simd_groups) {
                     float dot_lane = 0.0f;
                     if (lane_active) {
                         device const uchar4* w_codes4 = (device const uchar4*)(codes_u8 + ulong(o) * ulong(total_e8_groups) + ulong(g_off));
                         uchar4 c4 = w_codes4[simd_lane];
                         if (as_type<uint>(c4) != 0u) {
+                            uint b64_idx = (i_base >> 6u) + (simd_lane >> 1u);
+                            uint sh16 = uint(shells_u16[ulong(o) * ulong(num_blks64) + ulong(b64_idx)]);
+                            uint oct0 = (simd_lane & 1u) << 2u;
+                            float m0 = scar_core_e8_ms_shell_mul_f32(scar_core_e8_ms_unpack_octad(sh16, oct0 + 0u));
+                            float m1 = scar_core_e8_ms_shell_mul_f32(scar_core_e8_ms_unpack_octad(sh16, oct0 + 1u));
+                            float m2 = scar_core_e8_ms_shell_mul_f32(scar_core_e8_ms_unpack_octad(sh16, oct0 + 2u));
+                            float m3 = scar_core_e8_ms_shell_mul_f32(scar_core_e8_ms_unpack_octad(sh16, oct0 + 3u));
                             uint l0 = uint(c4.x) * SCAR_MSL_E8_LUT_H4_STRIDE;
                             uint l1 = uint(c4.y) * SCAR_MSL_E8_LUT_H4_STRIDE;
                             uint l2 = uint(c4.z) * SCAR_MSL_E8_LUT_H4_STRIDE;
                             uint l3 = uint(c4.w) * SCAR_MSL_E8_LUT_H4_STRIDE;
-                            dot_lane += dot(rx0, float4(s_lut_h4[l0 + 0u])) + dot(rx1, float4(s_lut_h4[l0 + 1u]))
-                                      + dot(rx2, float4(s_lut_h4[l1 + 0u])) + dot(rx3, float4(s_lut_h4[l1 + 1u]))
-                                      + dot(rx4, float4(s_lut_h4[l2 + 0u])) + dot(rx5, float4(s_lut_h4[l2 + 1u]))
-                                      + dot(rx6, float4(s_lut_h4[l3 + 0u])) + dot(rx7, float4(s_lut_h4[l3 + 1u]));
+                            dot_lane += m0 * (dot(rx0, float4(s_lut_h4[l0 + 0u])) + dot(rx1, float4(s_lut_h4[l0 + 1u])))
+                                      + m1 * (dot(rx2, float4(s_lut_h4[l1 + 0u])) + dot(rx3, float4(s_lut_h4[l1 + 1u])))
+                                      + m2 * (dot(rx4, float4(s_lut_h4[l2 + 0u])) + dot(rx5, float4(s_lut_h4[l2 + 1u])))
+                                      + m3 * (dot(rx6, float4(s_lut_h4[l3 + 0u])) + dot(rx7, float4(s_lut_h4[l3 + 1u])));
                         }
                     }
                     float dot_e8 = simd_sum(msl_sanitize_f32(dot_lane));

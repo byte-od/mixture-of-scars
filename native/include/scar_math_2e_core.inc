@@ -72,6 +72,10 @@
 #define SCAR_E8_MS_SHELL1_F32                 0.8125f
 #define SCAR_E8_MS_SHELL2_F32                 1.125f
 #define SCAR_E8_MS_SHELL3_F32                 1.625f
+#define SCAR_E8_MS_PACK_SHELL1_U16            0x5555u /* 8x Shell-1 (0.8125f) packed per Block-64 */
+#define SCAR_E8_MS_L8_DITHER_MAX_F32          0.08f   /* Strictly < 0.15625f Shell-0 half-width (zero L8 thrashing) */
+#define SCAR_E8_MS_RADIAL_RMS_CEIL            1.80    /* Above outer Shell-3 (1.625): compressive safeguard ceiling */
+#define SCAR_E8_MS_RADIAL_RMS_TARGET          1.50    /* Compressive safeguard target (preserves Shell-2/3 dynamic range) */
 /* Wave 6A (V1.2): Kurtosis-gated Lloyd-Max dyadic shells (exact binary16/32; activated ONLY when
  * post-FWHT block kurtosis k4 <= 3.2 and low-energy fraction p_low < 0.02 — zero regression on tails). */
 #define SCAR_E8_MS_LM_SHELL0_F32              0.5625f

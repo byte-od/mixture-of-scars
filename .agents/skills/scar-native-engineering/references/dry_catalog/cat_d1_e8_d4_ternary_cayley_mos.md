@@ -1,6 +1,6 @@
 # Categoria D1 — `Gosset E8`, `D4 VQ4`, `FWHT-64`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D1`** · **`198` Estado 1 + `41` Estado 2 = `239` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D1`** · **`208` Estado 1 + `42` Estado 2 = `250` símbolos (`0` Estado 3)**
 
 ## Categoria D1 — `Gosset E8`, `D4 VQ4`, `FWHT-64`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
@@ -31,6 +31,9 @@
 | `SCAR_E8_MS_SHELL1_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Casca radial 0-ULP `0.8125f` (`13/16`) de `Gosset E8-MultiShell` |
 | `SCAR_E8_MS_SHELL2_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Casca radial 0-ULP `1.125f` (`9/8`) de `Gosset E8-MultiShell` |
 | `SCAR_E8_MS_SHELL3_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Casca radial 0-ULP `1.625f` (`13/8`) de `Gosset E8-MultiShell` |
+| `SCAR_E8_MS_PACK_SHELL1_U16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Palavra empacotada `0x5555u` (8× Shell-1 `0.8125f` por Block-64 `SCARFD10`) |
+| `SCAR_E8_MS_L8_DITHER_MAX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `0.08f` (`< 0.15625f`) de dither QMC no estágio L8 para zero thrashing radial |
+| `SCAR_E8_MS_RADIAL_RMS_CEIL` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto radial `1.80` acima da casca externa `1.625` (salvaguarda compressiva `SCARFD10`) |
 | `scar_core_e8_ms_shell_mul_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Lookup 0-ULP do multiplicador radial diádico 2-bit de `Gosset E8-MultiShell` (`C99/CUDA/MSL`) |
 | `scar_core_e8_ms_pack_blk64` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Empacotador 8×2-bit (`uint16_t`) das cascas `E8-MultiShell` por Block-64 (`C99/CUDA/MSL`) |
 | `scar_core_e8_ms_unpack_octad` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Desempacotador 2-bit por octade `[0..7]` das cascas `E8-MultiShell` (`C99/CUDA/MSL`) |
@@ -129,6 +132,11 @@
 | `scar_model_flow_cond_cols` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Colunas de condicionamento de fluxo: `align64(d_partner + db + 4)` |
 | `scar_default_ckpt_every` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Cadência Lei 10 de checkpoint/auto-grow (`>= 10` passos) |
 | `scar_op_e8_bytes` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Contrato de tamanho em bytes de matriz `E8` (`rows * (cols>>3)`) |
+| `scar_op_e8_shells_bytes` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Tamanho em bytes da Seção 1 (`shells_u16`, `rows * (cols>>6) * 2`) do slab `SCARFD10` |
+| `scar_op_e8_shells_offset` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Deslocamento 64B-alinhado da Seção 1 (`shells_u16`) dentro do slab `SCARFD10` |
+| `scar_op_e8_ms_slab_bytes` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Tamanho total do slab colocalizado de 2 seções `SCARFD10` (`1.250 bpw`) |
+| `scar_e8_ms_validate_codes_le240` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Validador Law-1 de Seção 0 (`codes_u8[k] <= 240u`) em `SCARFD10` (`scar_operator_core.c` + `scar_container.c`) |
+| `scar_simd_e8_ms_ternary_gemm_f32` | `native/include/scar_api.h` | C11 / C++20 | GEMM SIMD NEON/AVX2/Scalar `Gosset E8-MultiShell + 2-bit Ternary` (`SCARFD10`, `shells_u16` opcional) |
 | `scar_op_ta_bytes` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Contrato de tamanho em bytes de `TA` (`rank * row_bytes(cols)`) |
 | `scar_op_tb_bytes` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Contrato de tamanho em bytes de `TB` (`rows * row_bytes(rank)`) |
 | `scar_op_xa_scratch_per_row_floats` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Stride de `xa_scratch` reservando `+2` slots `(d_row_exp, d_row_flags + d_any_ext)` |
@@ -155,10 +163,10 @@
 | `SCAR_MUON_DEFAULT_MOMENTUM` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Momento padrão `0.90f` do otimizador `Riemannian Muon` |
 | `SCAR_MUON_NS_DEFAULT_STEPS` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Passos padrão `5` de ortogonalização Newton–Schulz do `Muon` |
 | `SCAR_UVV_GRAD_PRESCALE_AMAX_F32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Limiar `1.0e8f` de pré-escalonamento `2^E` de gradientes extremos (`Muon` + `UVV reconstruct`) |
-| `SCAR_VORONOI_DELTA_4BIT` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Passo diádico `0.1875f` (`3/16`) de Vernier 4-bit `UVV` (atravessa todas as paredes Voronoi `E8`) |
-| `SCAR_VORONOI_DELTA_8BIT` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Passo diádico `0.01171875f` (`3/256`, aninhamento exato `16:1`) de Vernier 8-bit `UVV` |
+| `SCAR_VORONOI_DELTA_4BIT` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Passo diádico `0.125f` (`2^-3`, `< 0.15625f` zero ping-pong em `E8-MultiShell`) de Vernier 4-bit `UVV` |
+| `SCAR_VORONOI_DELTA_8BIT` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Passo diádico `0.0078125f` (`2^-7`, aninhamento exato `16:1`, 0.0-ULP FP16) de Vernier 8-bit `UVV` |
 | `SCAR_DEKKER_FP16_INV_SCALE` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Fator inverso `1/2048` (`2^-11`) do split 2-slice `Dekker-WMMA` FP16 |
-| `SCAR_E8_SUBUNIT_NORM_SQ_THRESH` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Limiar `0.25` da guarda anti-explosão `was_subunit` no cristal `E8` |
+| `SCAR_E8_SUBUNIT_NORM_SQ_THRESH` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Limiar `0.98` da guarda anti-explosão `was_subunit` em `SCARFD10` (evita explosão radial em linhas despertando) |
 | `SCAR_MAX_STREAM_WORKSPACE_BYTES` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Teto `< 4.5 MiB` do workspace de tiles streaming `E8` |
 | `SCAR_FAST_SCAR_AP_SEED` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Seed determinística `0xA9F16000ULL` para `ap_f16` fast-scar `UVV` |
 | `scar_unpack_s4_nibble` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Desempacotador de nibble com sinal 4-bit `UVV` |
@@ -168,7 +176,9 @@
 | `scar_uvv_vernier_bounds` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Envelope homotético `16:1` (`[-128, +112]` / `[-8, +7]`) |
 | `scar_uvv_mom_bounds` | `native/src/cuda/scar_cuda_common.cuh` | CUDA C++20 | Limites simétricos de momento INT4/INT8 `UVV` (`[-8, +7]` / `[-127, +127]`; `4×` em `e8_substrate.cu`) |
 | `scar_dev_ternary_inv_sigma_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Denominador inverso RMS `1/max(0.68*dim^-0.5, 1e-8)` para ternário $C^1$ (`5×` em `.cuh`/`.cu`) |
-| `scar_dev_uvv_joint_e8_vernier4_min_mse` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Codificador conjunto `Gosset E8 + Vernier-4` de MSE mínimo (`3×` em `e8_substrate.cu`) |
+| `scar_dev_uvv_joint_e8_vernier4_min_mse` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Codificador conjunto `Gosset E8 + Vernier-4` de MSE mínimo |
+| `scar_dev_e8_ms_shell_mul` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Extrator 0-ULP de multiplicador de casca `E8-MultiShell` a partir de `shells_u16` (`e8_substrate.cu`) |
+| `scar_dev_uvv_joint_e8_ms_vernier4_min_mse` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Codificador conjunto `E8-MultiShell + Vernier-4` de MSE mínimo (`FP32` rápido + fallback `FP64`, `e8_substrate.cu`) |
 | `SCAR_CAYLEY_SCHUR_MAX_SCALE_F64` | `native/include/scar_math_2e.h` | C11 / CUDA | Limiar de rigidez `1e4` para bypass direto `2r x 2r` no solver `Cayley–Woodbury` FP64 |
 | `scar_rational_c1_ternary_psi_prime_hardened` | `native/include/scar_math_2e.h` | C11 / CUDA | Derivada ternária $C^5$ endurecida estritamente positiva (`z=0 -> +0.0714`) para caminhos discretos 2-bit |
 | `SCAR_C1_PSI_HARD_LAMBDA_F64` | `native/include/scar_math_2e.h` | C11 / CUDA | Peso algébrico `0.05` da derivada endurecida $C^5$ (`3×` em `scar_math_2e.h`) |
@@ -241,6 +251,7 @@
 | `SCAR_INIT_TAU_BUS_QKV` | `native/include/scar_model_layout.h` | Já em `scar_model_layout.h` (`0.85f`, `1×` em `scar_container.c`) |
 | `SCAR_INIT_TAU_FLOW` | `native/include/scar_model_layout.h` | Já em `scar_model_layout.h` (`0.50f`, `1×` em `scar_container.c`) |
 | `scar_threshold_vec_ternary_i8` | `native/src/c99/scar_operator_core.c` | `native/include/scar_operator_core.h` (quantização ternária `{-1,0,+1}` de vetor FP64 por limiar, `4×` local em `scar_operator_core.c`) |
+| `SCAR_E8_MS_RADIAL_RMS_TARGET` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1.50`, alvo radial compressivo `E8-MultiShell`, `1×` em `e8_substrate.cu`) |
 | `SCAR_E8_MS_LM_SHELL0_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.5625f`, `1×` em `scar_core_e8_ms_shell_mul_ex_f32`) |
 | `SCAR_E8_MS_LM_SHELL1_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.8125f`, `1×` em `scar_core_e8_ms_shell_mul_ex_f32`) |
 | `SCAR_E8_MS_LM_SHELL2_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1.0625f`, `1×` em `scar_core_e8_ms_shell_mul_ex_f32`) |
