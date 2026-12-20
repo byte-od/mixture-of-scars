@@ -11845,6 +11845,37 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
 
     unlink(p_model); unlink(p_eng); unlink(p_bpe); unlink(p_uscar);
 
+    /* 2b. Official Qwen4-35B-A3B root hyper_connection_mixer (FINAL_HC without FINAL_NORM, lowrank=5*D > 4*D) */
+    {
+        int fhc_ok = 0; uint32_t fhc_lr = 0u;
+        CHECK_TRUE(scar_qw4_validate_final_hc(64u, 4u, 0, 1, 256u, 1u, 1, 320u, 256u, 1, 256u, 320u, &fhc_ok, &fhc_lr) == 0 &&
+                   fhc_ok == 1 && fhc_lr == 320u, "Gate 29: validate_final_hc valid case failed");
+        CHECK_TRUE(scar_qw4_validate_final_hc(64u, 1u, 0, 1, 256u, 1u, 1, 320u, 256u, 1, 256u, 320u, NULL, NULL) != 0,
+                   "Gate 29: validate_final_hc must reject hc_count != 4");
+        CHECK_TRUE(scar_qw4_validate_final_hc(64u, 4u, 1, 1, 256u, 1u, 1, 320u, 256u, 0, 0u, 0u, NULL, NULL) != 0,
+                   "Gate 29: validate_final_hc must reject partial FINAL_HC");
+        CHECK_TRUE(scar_qw4_validate_final_hc(64u, 4u, 0, 0, 0u, 0u, 0, 0u, 0u, 0, 0u, 0u, NULL, NULL) != 0,
+                   "Gate 29: validate_final_hc must reject missing both FINAL_NORM and FINAL_HC");
+        CHECK_TRUE(scar_qw4_validate_final_hc(64u, 4u, 0, 1, 256u, 1u, 1, 320u, 256u, 1, 256u, 16u, NULL, NULL) != 0,
+                   "Gate 29: validate_final_hc must reject mismatched down.rows != up.cols");
+
+        CHECK_TRUE(scar_test_qw4_build_full_fixture_ex(p_model, p_eng, p_bpe, NULL, NULL, 1) == 0,
+                   "Gate 29: build FINAL_HC-only fixture failed");
+        ScarQw4CpuEngine* fhc_eng = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(p_model, p_eng, p_bpe, NULL, &cfg, &fhc_eng) == 0 && fhc_eng != NULL,
+                   "Gate 29: open FINAL_HC-only C99 engine failed");
+        uint64_t sb0 = scar_qw4_cpu_state_bytes(fhc_eng);
+        float lg[128];
+        ScarQw4StepMetrics fm;
+        for (uint32_t t = 0u; t < 4u; ++t) {
+            CHECK_TRUE(scar_qw4_cpu_step_token(fhc_eng, 10u + t, lg, &fm) == 0 && fm.delta_bytes == 0ULL &&
+                       scar_qw4_cpu_state_bytes(fhc_eng) == sb0 && fm.is_vacuum == 0u,
+                       "Gate 29: FINAL_HC-only C99 step failed");
+        }
+        scar_qw4_cpu_close(fhc_eng);
+        unlink(p_model); unlink(p_eng); unlink(p_bpe);
+    }
+
     /* 3. scar-qw4-infer CLI --self-test & adversarial rejections */
     {
         const char* cli_cands[4] = { "build_san/scar-qw4-infer", "./scar-qw4-infer",

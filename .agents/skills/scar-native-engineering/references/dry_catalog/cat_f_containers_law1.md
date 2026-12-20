@@ -1,6 +1,6 @@
 # Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`173` Estado 1 + `24` Estado 2 = `197` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`175` Estado 1 + `24` Estado 2 = `199` símbolos (`0` Estado 3)**
 
 ## Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
@@ -92,6 +92,7 @@
 | `scar_titan_cuda_engine_get_config` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Acessor TOCTOU-free da configuração carregada em `ScarTitanCudaEngine` |
 | `scar_titan_cuda_set_exec_thresholds` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Configurador fail-closed Zero-Sync de limiares `F2`/`Gate G0/S1/S2` em `ScarTitanCudaEngine` |
 | `scar_titan_cuda_set_cycle_chunk_pulses` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Configurador fail-closed do teto de pulse-chunking dos Estágios 4 & 7 (`M5.14a`, `0` = default `4096u`) |
+| `scar_titan_cuda_set_fast_1slice` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Configurador opt-in fail-closed de treino `1-slice FP16+2^E` (`Wave 7B-1`, rejeita cristal, default `0`) |
 | `scar_titan_cuda_estimate_train_arena_bytes` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Estimador exato sem alocação da arena de treino via `scar_cuda_compute_train_arena_layout` (`M5.14a`) |
 | `scar_sci2d_config_validate_tolerances` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Validador fail-closed de `max_rel_err` e `abs_tolerance` |
 | `scar_szr6_inspect_version` | `native/include/scar_codec_internal.h` | C11 / C++20 | Discriminador único `SZR6 v1` (`<f4`) vs `SZR6 v2` (`N-D`) |
@@ -171,6 +172,7 @@
 | `scar_qw4_default_engine_config` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Inicializador canônico de `ScarQw4EngineConfig` (`scar_qw4_engine_cpu.c` + `scar_qw4_metal.mm` + `scar_qw4_infer.c` + testes) |
 | `scar_qw4_validate_engine_config` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Validador fail-closed único de `ScarQw4EngineConfig` (`scar_qw4_engine_cpu.c` + `scar_qw4_metal.mm`) |
 | `scar_qw4_validate_deltanet_geom` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Validador único de geometria GQA DeltaNet (`kd == vd`, `nv % nk == 0`, C99 + Metal Marco 3) |
+| `scar_qw4_validate_final_hc` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Validador fail-closed único de `hyper_connection_mixer` raiz (`FINAL_HC`) vs `final_norm` (`scar_qw4_engine_cpu.c` + `scar_qw4_metal.mm` + testes) |
 | `scar_qw4_decode_engram_step_f32` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Decodificador O(1) de passo `SCARENG1` (`ple_tok_hist -> e_cat`, `scar_qw4_engine_cpu.c` + `scar_qw4_metal.mm`) |
 | `scar_qw4_cpu_block_gemv_f32` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Block-GEMV ortogonal-adjunto de referência C99 sobre `SC2DSCAR v2` estendido |
 | `scar_qw4_cpu_open` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Abertura fail-closed do motor C99 Qwen4-SCache (`scar_qw4_engine_cpu.c` + `scar_qw4_infer.c` + testes) |

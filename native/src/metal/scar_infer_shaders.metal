@@ -9476,6 +9476,32 @@ kernel void k_qw4_elem_op(
                 buf_out[ulong(f) * ulong(D) + ulong(c)] = msl_sanitize_f32(v);
             }
         }
+    } else if (ep.mode == 6u) {
+        /* Final Hyper-Connection gated output contraction: buf_a = h_norm[hc*D], buf_b = mix_raw[hc*D], buf_out = y[D] */
+        uint D = ep.dim;
+        uint hc = ep.num_groups;
+        uint c = tg_pos.x * tg_size + tid;
+        if (c < D) {
+            if (hc == 0u) {
+                buf_out[c] = 0.0f;
+            } else {
+                float acc_m = 0.0f;
+                int   acc_e = 0;
+                for (uint s = 0u; s < hc; ++s) {
+                    ulong idx = ulong(s) * ulong(D) + ulong(c);
+                    uint hu = as_type<uint>(msl_sanitize_f32(buf_a[idx]));
+                    uint gu = as_type<uint>(scar_core_c1_logistic_f32(msl_sanitize_f32(buf_b[idx])));
+                    msl_qw4_fma_2e_bits(hu, gu, acc_m, acc_e);
+                }
+                float val = 0.0f;
+                if (acc_m != 0.0f) {
+                    int ie = 0;
+                    float im = msl_frexp_ieee_bits(as_type<uint>(1.0f / float(hc)), ie);
+                    val = msl_ldexp_2e_ftz_safe(acc_m * im, acc_e + ie);
+                }
+                buf_out[c] = msl_sanitize_f32(val);
+            }
+        }
     }
 }
 

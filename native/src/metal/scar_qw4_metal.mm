@@ -293,6 +293,11 @@ struct ScarQw4MetalEngine {
     /* Global model tensors */
     Qw4MtlMatSlot         embed_tokens;
     Qw4MtlRawSlot         final_norm;
+    Qw4MtlRawSlot         final_hc_norm;
+    Qw4MtlRawSlot         final_hc_down;
+    Qw4MtlRawSlot         final_hc_up;
+    bool                  has_final_hc     = false;
+    uint32_t              final_hc_lowrank = 0u;
     Qw4MtlMatSlot         lm_head;
     std::vector<Qw4MtlLayer> layers;
 
@@ -927,6 +932,15 @@ int scar_qw4_metal_open(
                 } else if (td.sub_id == SCAR_QW4_SUB_FINAL_NORM) {
                     if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.rows != h->d_model || td.cols != 1u ||
                         qw4_bind_mtl_raw(&eng->qw4_zc, off, blen, td.rows, td.cols, sizeof(float), &eng->final_norm) != 0) goto fail;
+                } else if (td.sub_id == SCAR_QW4_SUB_FINAL_HC_NORM) {
+                    if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.cols != 1u ||
+                        qw4_bind_mtl_raw(&eng->qw4_zc, off, blen, td.rows, td.cols, sizeof(float), &eng->final_hc_norm) != 0) goto fail;
+                } else if (td.sub_id == SCAR_QW4_SUB_FINAL_HC_DOWN) {
+                    if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
+                        qw4_bind_mtl_raw(&eng->qw4_zc, off, blen, td.rows, td.cols, sizeof(uint16_t), &eng->final_hc_down) != 0) goto fail;
+                } else if (td.sub_id == SCAR_QW4_SUB_FINAL_HC_UP) {
+                    if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
+                        qw4_bind_mtl_raw(&eng->qw4_zc, off, blen, td.rows, td.cols, sizeof(uint16_t), &eng->final_hc_up) != 0) goto fail;
                 } else if (td.sub_id == SCAR_QW4_SUB_LM_HEAD) {
                     if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB ||
                         qw4_bind_mtl_mat(&eng->qw4_zc, off, blen, td.rows, td.cols, h->vocab_size, h->d_model, vc, &eng->lm_head) != 0) goto fail;
@@ -1167,7 +1181,7 @@ int scar_qw4_metal_open(
             }
         }
 
-        if (!eng->embed_tokens.present || !eng->final_norm.present) goto fail;
+        if (!eng->embed_tokens.present) goto fail;
         if (!eng->lm_head.present) eng->lm_head = eng->embed_tokens; /* tied embeddings */
 
         /* 7. Validate per-layer topology (exact C99 fail-closed parity) & allocate strictly O(1) GPU state */
@@ -1334,6 +1348,26 @@ int scar_qw4_metal_open(
             }
         }
 
+        /* Validate root hyper_connection_mixer (FINAL_HC) vs final_norm AFTER hc_count is finalized! */
+        {
+            int has_fhc = 0;
+            uint32_t r_fhc = 0u;
+            if (scar_qw4_validate_final_hc(
+                    D, eng->info.hc_count, eng->final_norm.present ? 1 : 0,
+                    eng->final_hc_norm.present ? 1 : 0, eng->final_hc_norm.rows, eng->final_hc_norm.cols,
+                    eng->final_hc_down.present ? 1 : 0, eng->final_hc_down.rows, eng->final_hc_down.cols,
+                    eng->final_hc_up.present   ? 1 : 0, eng->final_hc_up.rows,   eng->final_hc_up.cols,
+                    &has_fhc, &r_fhc) != 0) {
+                goto fail;
+            }
+            eng->has_final_hc     = (has_fhc != 0);
+            eng->final_hc_lowrank = r_fhc;
+            if (eng->has_final_hc) {
+                if (r_fhc > max_work_dim) max_work_dim = r_fhc;
+                if (4u * D > max_work_dim) max_work_dim = 4u * D;
+            }
+        }
+
         /* 8. Allocate fixed GPU global state & scratch buffers ONCE */
         uint32_t hc_tot = eng->info.hc_count * D;
         eng->d_h_state       = [eng->device newBufferWithLength:(NSUInteger)((size_t)hc_tot * sizeof(float)) options:shr];
@@ -1413,6 +1447,9 @@ void scar_qw4_metal_close(ScarQw4MetalEngine* eng) {
         eng->layers.clear();
         eng->embed_tokens.clear();
         eng->final_norm.clear();
+        eng->final_hc_norm.clear();
+        eng->final_hc_down.clear();
+        eng->final_hc_up.clear();
         eng->lm_head.clear();
         eng->uscar_buf = nil;
         eng->d_e8_lut = nil; eng->d_d4_lut = nil; eng->d_signs64 = nil; eng->d_dummy = nil;
@@ -1891,26 +1928,57 @@ int scar_qw4_metal_step_token(
             }
         }
 
-        /* 3. Collapse HC streams -> final_norm (2^E RMS) -> lm_head Block-GEMV */
-        id<MTLBuffer> final_in = eng->d_h_state;
-        if (eng->info.hc_count > 1u) {
+        /* 3. Root output contraction (hyper_connection_mixer OR HC collapse) + optional final_norm -> lm_head */
+        if (eng->has_final_hc) {
+            const uint32_t H4 = 4u * D;
+            qw4_encode_rms_2e(eng, enc, eng->d_h_state, &eng->final_hc_norm, H4, eng->d_h_tmp);
+            qw4_encode_raw_f16_gemv(eng, enc, eng->final_hc_down, eng->d_h_tmp, eng->d_work_a, 0u, 0u);
+            qw4_encode_raw_f16_gemv(eng, enc, eng->final_hc_up, eng->d_work_a, eng->d_work_c, 0u, 0u);
+            id<MTLBuffer> fhc_dst = eng->final_norm.present ? eng->d_x_in : eng->d_x_norm;
             ScarGpuQw4ElemParams ep = {};
             ep.dim        = D;
-            ep.num_groups = eng->info.hc_count;
-            ep.mode       = 4u;
+            ep.num_groups = 4u;
+            ep.mode       = 6u;
             NSUInteger e_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
             [enc setComputePipelineState:eng->pso_elem_op];
             [enc setBytes:&ep length:sizeof(ep) atIndex:0];
-            [enc setBuffer:eng->d_h_state offset:0 atIndex:1];
-            [enc setBuffer:eng->d_dummy offset:0 atIndex:2];
+            [enc setBuffer:eng->d_h_tmp offset:0 atIndex:1];
+            [enc setBuffer:eng->d_work_c offset:0 atIndex:2];
             [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
-            [enc setBuffer:eng->d_x_in offset:0 atIndex:4];
+            [enc setBuffer:fhc_dst offset:0 atIndex:4];
             [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)D + e_tg - 1u) / e_tg, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(e_tg, 1, 1)];
-            final_in = eng->d_x_in;
+            if (eng->final_norm.present) {
+                qw4_encode_rms_2e(eng, enc, eng->d_x_in, &eng->final_norm, D, eng->d_x_norm);
+            }
+        } else {
+            id<MTLBuffer> final_in = eng->d_h_state;
+            if (eng->info.hc_count > 1u) {
+                ScarGpuQw4ElemParams ep = {};
+                ep.dim        = D;
+                ep.num_groups = eng->info.hc_count;
+                ep.mode       = 4u;
+                NSUInteger e_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
+                [enc setComputePipelineState:eng->pso_elem_op];
+                [enc setBytes:&ep length:sizeof(ep) atIndex:0];
+                [enc setBuffer:eng->d_h_state offset:0 atIndex:1];
+                [enc setBuffer:eng->d_dummy offset:0 atIndex:2];
+                [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
+                [enc setBuffer:eng->d_x_in offset:0 atIndex:4];
+                [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)D + e_tg - 1u) / e_tg, 1, 1)
+                    threadsPerThreadgroup:MTLSizeMake(e_tg, 1, 1)];
+                final_in = eng->d_x_in;
+            }
+            id<MTLBuffer> lm_in = final_in;
+            if (eng->final_norm.present) {
+                qw4_encode_rms_2e(eng, enc, final_in, &eng->final_norm, D, eng->d_x_norm);
+                lm_in = eng->d_x_norm;
+            }
+            qw4_encode_block_gemv(eng, enc, eng->lm_head, lm_in, 0u, eng->d_logits, 0u);
         }
-        qw4_encode_rms_2e(eng, enc, final_in, &eng->final_norm, D, eng->d_x_norm);
-        qw4_encode_block_gemv(eng, enc, eng->lm_head, eng->d_x_norm, 0u, eng->d_logits, 0u);
+        if (eng->has_final_hc) {
+            qw4_encode_block_gemv(eng, enc, eng->lm_head, eng->d_x_norm, 0u, eng->d_logits, 0u);
+        }
 
         /* 4. Sovereign Post-Transformer Readout (Tsallis-1.5 + 0xFFFFFFFFu vacuum + Noble-8 QMC) */
         {

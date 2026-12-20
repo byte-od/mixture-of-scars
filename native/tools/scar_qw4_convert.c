@@ -634,6 +634,21 @@ static int qw4_classify_tensor(const char* raw_name, uint32_t num_layers, Qw4Cla
         out->sc2d_role = QW4_SC2D_ROLE_HEAD;
         return 0;
     }
+    if (strcmp(p, "hyper_connection_mixer.hc_norm.weight") == 0) {
+        out->action = QW4_ACT_RAW_F32;
+        out->sub_id = SCAR_QW4_SUB_FINAL_HC_NORM;
+        return 0;
+    }
+    if (strcmp(p, "hyper_connection_mixer.input_mix_weight_down.weight") == 0) {
+        out->action = QW4_ACT_RAW_F16;
+        out->sub_id = SCAR_QW4_SUB_FINAL_HC_DOWN;
+        return 0;
+    }
+    if (strcmp(p, "hyper_connection_mixer.input_mix_weight_up.weight") == 0) {
+        out->action = QW4_ACT_RAW_F16;
+        out->sub_id = SCAR_QW4_SUB_FINAL_HC_UP;
+        return 0;
+    }
 
     /* Layer tensors: layers.<L>.<rest> */
     if (strncmp(p, "layers.", 7u) != 0) {
@@ -656,28 +671,36 @@ static int qw4_classify_tensor(const char* raw_name, uint32_t num_layers, Qw4Cla
     if (strcmp(rest, "post_attention_layernorm.weight") == 0) {
         out->action = QW4_ACT_RAW_F32; out->sub_id = SCAR_QW4_SUB_POST_ATTN_NORM; return 0;
     }
-    if (strcmp(rest, "hc_attn.norm.weight") == 0 || strcmp(rest, "attn_hc.norm.weight") == 0) {
+    if (strcmp(rest, "hc_attn.norm.weight") == 0 || strcmp(rest, "attn_hc.norm.weight") == 0 ||
+        strcmp(rest, "attn_hyper_connection.hc_norm.weight") == 0) {
         out->action = QW4_ACT_RAW_F32; out->sub_id = SCAR_QW4_SUB_HC_ATTN_NORM; return 0;
     }
-    if (strcmp(rest, "hc_attn.down.weight") == 0 || strcmp(rest, "attn_hc.down.weight") == 0) {
+    if (strcmp(rest, "hc_attn.down.weight") == 0 || strcmp(rest, "attn_hc.down.weight") == 0 ||
+        strcmp(rest, "attn_hyper_connection.input_mix_weight_down.weight") == 0) {
         out->action = QW4_ACT_RAW_F16; out->sub_id = SCAR_QW4_SUB_HC_ATTN_DOWN; return 0;
     }
-    if (strcmp(rest, "hc_attn.up.weight") == 0 || strcmp(rest, "attn_hc.up.weight") == 0) {
+    if (strcmp(rest, "hc_attn.up.weight") == 0 || strcmp(rest, "attn_hc.up.weight") == 0 ||
+        strcmp(rest, "attn_hyper_connection.input_mix_weight_up.weight") == 0) {
         out->action = QW4_ACT_RAW_F16; out->sub_id = SCAR_QW4_SUB_HC_ATTN_UP; return 0;
     }
-    if (strcmp(rest, "hc_attn.inject.weight") == 0 || strcmp(rest, "attn_hc.inject.weight") == 0) {
+    if (strcmp(rest, "hc_attn.inject.weight") == 0 || strcmp(rest, "attn_hc.inject.weight") == 0 ||
+        strcmp(rest, "attn_hyper_connection.block_inject_weight.weight") == 0) {
         out->action = QW4_ACT_RAW_F16; out->sub_id = SCAR_QW4_SUB_HC_ATTN_INJECT; return 0;
     }
-    if (strcmp(rest, "hc_mlp.norm.weight") == 0 || strcmp(rest, "mlp_hc.norm.weight") == 0) {
+    if (strcmp(rest, "hc_mlp.norm.weight") == 0 || strcmp(rest, "mlp_hc.norm.weight") == 0 ||
+        strcmp(rest, "mlp_hyper_connection.hc_norm.weight") == 0) {
         out->action = QW4_ACT_RAW_F32; out->sub_id = SCAR_QW4_SUB_HC_MLP_NORM; return 0;
     }
-    if (strcmp(rest, "hc_mlp.down.weight") == 0 || strcmp(rest, "mlp_hc.down.weight") == 0) {
+    if (strcmp(rest, "hc_mlp.down.weight") == 0 || strcmp(rest, "mlp_hc.down.weight") == 0 ||
+        strcmp(rest, "mlp_hyper_connection.input_mix_weight_down.weight") == 0) {
         out->action = QW4_ACT_RAW_F16; out->sub_id = SCAR_QW4_SUB_HC_MLP_DOWN; return 0;
     }
-    if (strcmp(rest, "hc_mlp.up.weight") == 0 || strcmp(rest, "mlp_hc.up.weight") == 0) {
+    if (strcmp(rest, "hc_mlp.up.weight") == 0 || strcmp(rest, "mlp_hc.up.weight") == 0 ||
+        strcmp(rest, "mlp_hyper_connection.input_mix_weight_up.weight") == 0) {
         out->action = QW4_ACT_RAW_F16; out->sub_id = SCAR_QW4_SUB_HC_MLP_UP; return 0;
     }
-    if (strcmp(rest, "hc_mlp.inject.weight") == 0 || strcmp(rest, "mlp_hc.inject.weight") == 0) {
+    if (strcmp(rest, "hc_mlp.inject.weight") == 0 || strcmp(rest, "mlp_hc.inject.weight") == 0 ||
+        strcmp(rest, "mlp_hyper_connection.block_inject_weight.weight") == 0) {
         out->action = QW4_ACT_RAW_F16; out->sub_id = SCAR_QW4_SUB_HC_MLP_INJECT; return 0;
     }
 
@@ -769,19 +792,6 @@ static int qw4_classify_tensor(const char* raw_name, uint32_t num_layers, Qw4Cla
     /* PLE / Engram (Layer 1) */
     if (strncmp(rest, "ple.", 4u) == 0 || strncmp(rest, "engram.", 7u) == 0) {
         const char* pr = (rest[0] == 'p') ? (rest + 4u) : (rest + 7u);
-        if (strncmp(pr, "ngram_embedding.shard_", 22u) == 0) {
-            uint32_t sid = 0u;
-            const char* srest = NULL;
-            if (qw4_parse_u32_prefix(pr + 22u, &sid, &srest) == 0 &&
-                strcmp(srest, ".weight") == 0 && sid < QW4_MAX_PLE_SHARDS) {
-                out->action = QW4_ACT_PLE_SHARD;
-                out->aux_idx = sid;
-                return 0;
-            }
-        }
-        if (strcmp(pr, "ngram_embedding.weight") == 0) {
-            out->action = QW4_ACT_PLE_SHARD; out->aux_idx = 0u; return 0;
-        }
         if (strcmp(pr, "key_proj.weight") == 0) {
             out->action = QW4_ACT_SC2D; out->sub_id = SCAR_QW4_SUB_PLE_KEY_PROJ; out->sc2d_role = QW4_SC2D_ROLE_DENSE; return 0;
         }
@@ -800,13 +810,28 @@ static int qw4_classify_tensor(const char* raw_name, uint32_t num_layers, Qw4Cla
         if (strcmp(pr, "norm_conv.weight") == 0) {
             out->action = QW4_ACT_RAW_F32; out->sub_id = SCAR_QW4_SUB_PLE_NORM_CONV; return 0;
         }
-        if (strcmp(pr, "layer_multipliers") == 0 || strcmp(pr, "multipliers") == 0) {
+        /* Official Qwen4 nests embedding shards + I64 metadata under ple.ple_embedding.* (scoped strictly here!) */
+        const char* pe = (strncmp(pr, "ple_embedding.", 14u) == 0) ? (pr + 14u) : pr;
+        if (strncmp(pe, "ngram_embedding.shard_", 22u) == 0) {
+            uint32_t sid = 0u;
+            const char* srest = NULL;
+            if (qw4_parse_u32_prefix(pe + 22u, &sid, &srest) == 0 &&
+                strcmp(srest, ".weight") == 0 && sid < QW4_MAX_PLE_SHARDS) {
+                out->action = QW4_ACT_PLE_SHARD;
+                out->aux_idx = sid;
+                return 0;
+            }
+        }
+        if (strcmp(pe, "ngram_embedding.weight") == 0) {
+            out->action = QW4_ACT_PLE_SHARD; out->aux_idx = 0u; return 0;
+        }
+        if (strcmp(pe, "layer_multipliers") == 0 || strcmp(pe, "multipliers") == 0) {
             out->action = QW4_ACT_RAW_I64; out->sub_id = SCAR_QW4_SUB_PLE_MULTIPLIERS; return 0;
         }
-        if (strcmp(pr, "ngram_heads_offsets") == 0 || strcmp(pr, "head_offsets") == 0) {
+        if (strcmp(pe, "ngram_heads_offsets") == 0 || strcmp(pe, "head_offsets") == 0) {
             out->action = QW4_ACT_RAW_I64; out->sub_id = SCAR_QW4_SUB_PLE_HEAD_OFFSETS; return 0;
         }
-        if (strcmp(pr, "ngram_heads_vocab_sizes") == 0 || strcmp(pr, "head_vocab_sizes") == 0) {
+        if (strcmp(pe, "ngram_heads_vocab_sizes") == 0 || strcmp(pe, "head_vocab_sizes") == 0) {
             out->action = QW4_ACT_RAW_I64; out->sub_id = SCAR_QW4_SUB_PLE_HEAD_VOCABS; return 0;
         }
     }
@@ -1390,12 +1415,43 @@ static int qw4_convert_model(const Qw4ConvertOpts* opts) {
     size_t   bpe_len = 0u;
     if (opts->out_bpe != NULL) {
         struct stat bst;
-        if (lstat(opts->out_bpe, &bst) == 0 && !S_ISREG(bst.st_mode)) {
-            fprintf(stderr, "scar-qw4-convert: --out-bpe '%s' exists and is not a regular file\n", opts->out_bpe);
+        errno = 0;
+        if (lstat(opts->out_bpe, &bst) == 0) {
+            if (!S_ISREG(bst.st_mode)) {
+                fprintf(stderr, "scar-qw4-convert: --out-bpe '%s' exists and is not a regular file\n", opts->out_bpe);
+                goto cleanup;
+            }
+        } else if (errno != ENOENT) {
+            fprintf(stderr, "scar-qw4-convert: cannot stat --out-bpe '%s' (errno=%d)\n", opts->out_bpe, errno);
             goto cleanup;
         }
         char tok_path[QW4_MAX_PATH_LEN];
         if (qw4_join_path(opts->model_dir, "tokenizer.json", tok_path, sizeof(tok_path)) != 0) goto cleanup;
+        struct stat tst;
+        errno = 0;
+        if (lstat(tok_path, &tst) != 0) {
+            if (errno != ENOENT) {
+                fprintf(stderr, "scar-qw4-convert: cannot stat '%s' (errno=%d)\n", tok_path, errno);
+                goto cleanup;
+            }
+            /* Official Qwen4-35B-A3B layout: tokenizer-compat/tokenizer.json (reject symlinked compat dir!) */
+            char compat_dir[QW4_MAX_PATH_LEN];
+            struct stat dst;
+            if (qw4_join_path(opts->model_dir, "tokenizer-compat", compat_dir, sizeof(compat_dir)) != 0) goto cleanup;
+            errno = 0;
+            if (lstat(compat_dir, &dst) != 0 || !S_ISDIR(dst.st_mode)) {
+                fprintf(stderr, "scar-qw4-convert: tokenizer.json not found and '%s' is not a regular directory\n", compat_dir);
+                goto cleanup;
+            }
+            if (qw4_join_path(compat_dir, "tokenizer.json", tok_path, sizeof(tok_path)) != 0) goto cleanup;
+        }
+        for (size_t i = 0u; i < n_out; ++i) {
+            if (scar_paths_may_alias(out_paths[i], tok_path)) {
+                fprintf(stderr, "scar-qw4-convert: output '%s' (%s) aliases tokenizer input '%s'\n",
+                        out_names[i], out_paths[i], tok_path);
+                goto cleanup;
+            }
+        }
         size_t jlen = 0u;
         uint8_t* jraw = qw4_read_regular_file(tok_path, QW4_MAX_TOKENIZER_BYTES, &jlen);
         if (jraw == NULL) {
@@ -1703,13 +1759,18 @@ static int qw4_run_self_test(void) {
         return -1;
     }
 
-    char p_cfg[640], p_tok[640], p_idx[640], p_s1[640], p_s2[640];
+    char p_cfg[640], p_compat[640], p_tok[640], p_idx[640], p_s1[640], p_s2[640];
     char p_out_m[640], p_out_e[640], p_out_b[640];
     if (qw4_join_path(tmp_dir, "config.json", p_cfg, sizeof(p_cfg)) != 0 ||
-        qw4_join_path(tmp_dir, "tokenizer.json", p_tok, sizeof(p_tok)) != 0 ||
+        qw4_join_path(tmp_dir, "tokenizer-compat", p_compat, sizeof(p_compat)) != 0 ||
+        qw4_join_path(p_compat, "tokenizer.json", p_tok, sizeof(p_tok)) != 0 ||
         qw4_join_path(tmp_dir, "model.safetensors.index.json", p_idx, sizeof(p_idx)) != 0 ||
         qw4_join_path(tmp_dir, "model-00001-of-00002.safetensors", p_s1, sizeof(p_s1)) != 0 ||
         qw4_join_path(tmp_dir, "model-00002-of-00002.safetensors", p_s2, sizeof(p_s2)) != 0) {
+        rmdir(tmp_dir);
+        return -1;
+    }
+    if (mkdir(p_compat, 0700) != 0 && errno != EEXIST) {
         rmdir(tmp_dir);
         return -1;
     }
@@ -1733,13 +1794,21 @@ static int qw4_run_self_test(void) {
         "{\"added_tokens\":[{\"id\":5,\"content\":\"<|im_end|>\",\"special\":true}],"
         "\"model\":{\"type\":\"BPE\",\"vocab\":{\"\\u0100\":0,\"a\":1,\"b\":2,\"ab\":3,\"\\u0120\":4},"
         "\"merges\":[[\"a\",\"b\"]]}}";
-    /* 2-shard weight_map splitting MoE gate_up & down across shards + QSA indexer drop + PLE shards */
+    /* 2-shard weight_map exercising official Qwen/Qwen4-35B-A3B tensor names:
+     *   - root hyper_connection_mixer.{hc_norm,input_mix_weight_down,input_mix_weight_up}.weight (no norm.weight!)
+     *   - layer attn_hyper_connection.* + MoE split across shards + QSA indexer drop
+     *   - Layer-1 ple.ple_embedding.{ngram_embedding.shard_*, layer_multipliers, ngram_heads_offsets} */
     const char* idx_json =
         "{\"weight_map\":{"
         "\"model.language_model.embed_tokens.weight\":\"model-00001-of-00002.safetensors\","
-        "\"model.language_model.norm.weight\":\"model-00001-of-00002.safetensors\","
+        "\"model.language_model.hyper_connection_mixer.hc_norm.weight\":\"model-00001-of-00002.safetensors\","
+        "\"model.language_model.hyper_connection_mixer.input_mix_weight_down.weight\":\"model-00001-of-00002.safetensors\","
+        "\"model.language_model.hyper_connection_mixer.input_mix_weight_up.weight\":\"model-00002-of-00002.safetensors\","
         "\"lm_head.weight\":\"model-00002-of-00002.safetensors\","
-        "\"model.language_model.layers.0.input_layernorm.weight\":\"model-00001-of-00002.safetensors\","
+        "\"model.language_model.layers.0.attn_hyper_connection.hc_norm.weight\":\"model-00001-of-00002.safetensors\","
+        "\"model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight\":\"model-00001-of-00002.safetensors\","
+        "\"model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up.weight\":\"model-00002-of-00002.safetensors\","
+        "\"model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight\":\"model-00002-of-00002.safetensors\","
         "\"model.language_model.layers.0.linear_attn.in_proj_qkv.weight\":\"model-00001-of-00002.safetensors\","
         "\"model.language_model.layers.0.linear_attn.A_log\":\"model-00001-of-00002.safetensors\","
         "\"model.language_model.layers.0.mlp.gate.weight\":\"model-00001-of-00002.safetensors\","
@@ -1750,15 +1819,18 @@ static int qw4_run_self_test(void) {
         "\"model.language_model.layers.0.mlp.shared_expert.down_proj.weight\":\"model-00002-of-00002.safetensors\","
         "\"model.language_model.layers.1.self_attn.q_proj.weight\":\"model-00002-of-00002.safetensors\","
         "\"model.language_model.layers.1.self_attn.indexer.wk.weight\":\"model-00002-of-00002.safetensors\","
-        "\"model.language_model.layers.1.ple.layer_multipliers\":\"model-00002-of-00002.safetensors\","
-        "\"model.language_model.layers.1.ple.ngram_heads_offsets\":\"model-00002-of-00002.safetensors\","
-        "\"model.language_model.layers.1.ple.ngram_embedding.shard_0.weight\":\"model-00001-of-00002.safetensors\","
-        "\"model.language_model.layers.1.ple.ngram_embedding.shard_1.weight\":\"model-00002-of-00002.safetensors\""
+        "\"model.language_model.layers.1.ple.ple_embedding.layer_multipliers\":\"model-00002-of-00002.safetensors\","
+        "\"model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets\":\"model-00002-of-00002.safetensors\","
+        "\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight\":\"model-00001-of-00002.safetensors\","
+        "\"model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight\":\"model-00002-of-00002.safetensors\""
         "}}";
 
     int rc = -1;
     uint16_t* t_emb    = (uint16_t*)malloc(8u * 128u * sizeof(uint16_t));
-    float*    t_norm   = (float*)malloc(128u * sizeof(float));
+    uint16_t* t_hcn    = (uint16_t*)malloc(512u * sizeof(uint16_t));
+    uint16_t* t_hcd    = (uint16_t*)malloc(32u * 512u * sizeof(uint16_t));
+    uint16_t* t_hcu    = (uint16_t*)malloc(512u * 32u * sizeof(uint16_t));
+    uint16_t* t_hci    = (uint16_t*)malloc(4u * 512u * sizeof(uint16_t));
     uint16_t* t_qkv    = (uint16_t*)malloc(128u * 128u * sizeof(uint16_t));
     float*    t_alog   = (float*)malloc(16u * sizeof(float));
     uint16_t* t_gate   = (uint16_t*)malloc(4u * 128u * sizeof(uint16_t));
@@ -1773,12 +1845,16 @@ static int qw4_run_self_test(void) {
     uint16_t* t_ple1   = (uint16_t*)malloc(64u * 128u * sizeof(uint16_t));
     int64_t   t_mult[3] = { 1000000007LL, 2000000011LL, 1LL };
     int64_t   t_offs[2] = { 0LL, 64LL };
-    if (!t_emb || !t_norm || !t_qkv || !t_alog || !t_gate || !t_moe_gu || !t_moe_dn ||
+    if (!t_emb || !t_hcn || !t_hcd || !t_hcu || !t_hci || !t_qkv || !t_alog || !t_gate || !t_moe_gu || !t_moe_dn ||
         !t_sh_g || !t_sh_u || !t_sh_d || !t_qproj || !t_idxwk || !t_ple0 || !t_ple1) {
         goto cleanup;
     }
 
     qw4_fill_harmonic_bf16(t_emb,    8u * 128u, 1u);
+    qw4_fill_harmonic_bf16(t_hcn,    512u, 13u);
+    qw4_fill_harmonic_bf16(t_hcd,    32u * 512u, 14u);
+    qw4_fill_harmonic_bf16(t_hcu,    512u * 32u, 15u);
+    qw4_fill_harmonic_bf16(t_hci,    4u * 512u, 16u);
     qw4_fill_harmonic_bf16(t_qkv,    128u * 128u, 2u);
     qw4_fill_harmonic_bf16(t_gate,   4u * 128u, 3u);
     qw4_fill_harmonic_bf16(t_moe_gu, 4u * 128u * 128u, 4u);
@@ -1790,30 +1866,34 @@ static int qw4_run_self_test(void) {
     qw4_fill_harmonic_bf16(t_idxwk,  16u * 128u, 10u);
     qw4_fill_harmonic_bf16(t_ple0,   64u * 128u, 11u);
     qw4_fill_harmonic_bf16(t_ple1,   64u * 128u, 12u);
-    for (size_t i = 0u; i < 128u; ++i) t_norm[i] = 1.0f + 0.005f * (float)i;
     for (size_t i = 0u; i < 16u; ++i)  t_alog[i] = -2.5f - 0.1f * (float)i;
 
     SynthTensorSpec s1_specs[] = {
         { "model.language_model.embed_tokens.weight", "BF16", 2u, {8u, 128u, 0u}, t_emb, 8u * 128u * 2u },
-        { "model.language_model.norm.weight", "F32", 1u, {128u, 0u, 0u}, t_norm, 128u * 4u },
-        { "model.language_model.layers.0.input_layernorm.weight", "F32", 1u, {128u, 0u, 0u}, t_norm, 128u * 4u },
+        { "model.language_model.hyper_connection_mixer.hc_norm.weight", "BF16", 1u, {512u, 0u, 0u}, t_hcn, 512u * 2u },
+        { "model.language_model.hyper_connection_mixer.input_mix_weight_down.weight", "BF16", 2u, {32u, 512u, 0u}, t_hcd, 32u * 512u * 2u },
+        { "model.language_model.layers.0.attn_hyper_connection.hc_norm.weight", "BF16", 1u, {512u, 0u, 0u}, t_hcn, 512u * 2u },
+        { "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_down.weight", "BF16", 2u, {32u, 512u, 0u}, t_hcd, 32u * 512u * 2u },
         { "model.language_model.layers.0.linear_attn.in_proj_qkv.weight", "BF16", 2u, {128u, 128u, 0u}, t_qkv, 128u * 128u * 2u },
         { "model.language_model.layers.0.linear_attn.A_log", "F32", 1u, {16u, 0u, 0u}, t_alog, 16u * 4u },
         { "model.language_model.layers.0.mlp.gate.weight", "BF16", 2u, {4u, 128u, 0u}, t_gate, 4u * 128u * 2u },
         { "model.language_model.layers.0.mlp.experts.gate_up_proj", "BF16", 3u, {4u, 128u, 128u}, t_moe_gu, 4u * 128u * 128u * 2u },
-        { "model.language_model.layers.1.ple.ngram_embedding.shard_0.weight", "BF16", 2u, {64u, 128u, 0u}, t_ple0, 64u * 128u * 2u }
+        { "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_0.weight", "BF16", 2u, {64u, 128u, 0u}, t_ple0, 64u * 128u * 2u }
     };
     SynthTensorSpec s2_specs[] = {
         { "lm_head.weight", "BF16", 2u, {8u, 128u, 0u}, t_emb, 8u * 128u * 2u },
+        { "model.language_model.hyper_connection_mixer.input_mix_weight_up.weight", "BF16", 2u, {512u, 32u, 0u}, t_hcu, 512u * 32u * 2u },
+        { "model.language_model.layers.0.attn_hyper_connection.input_mix_weight_up.weight", "BF16", 2u, {512u, 32u, 0u}, t_hcu, 512u * 32u * 2u },
+        { "model.language_model.layers.0.attn_hyper_connection.block_inject_weight.weight", "BF16", 2u, {4u, 512u, 0u}, t_hci, 4u * 512u * 2u },
         { "model.language_model.layers.0.mlp.experts.down_proj", "BF16", 3u, {4u, 128u, 64u}, t_moe_dn, 4u * 128u * 64u * 2u },
         { "model.language_model.layers.0.mlp.shared_expert.gate_proj.weight", "BF16", 2u, {64u, 128u, 0u}, t_sh_g, 64u * 128u * 2u },
         { "model.language_model.layers.0.mlp.shared_expert.up_proj.weight", "BF16", 2u, {64u, 128u, 0u}, t_sh_u, 64u * 128u * 2u },
         { "model.language_model.layers.0.mlp.shared_expert.down_proj.weight", "BF16", 2u, {128u, 64u, 0u}, t_sh_d, 128u * 64u * 2u },
         { "model.language_model.layers.1.self_attn.q_proj.weight", "BF16", 2u, {128u, 128u, 0u}, t_qproj, 128u * 128u * 2u },
         { "model.language_model.layers.1.self_attn.indexer.wk.weight", "BF16", 2u, {16u, 128u, 0u}, t_idxwk, 16u * 128u * 2u },
-        { "model.language_model.layers.1.ple.layer_multipliers", "I64", 1u, {3u, 0u, 0u}, t_mult, 3u * 8u },
-        { "model.language_model.layers.1.ple.ngram_heads_offsets", "I64", 1u, {2u, 0u, 0u}, t_offs, 2u * 8u },
-        { "model.language_model.layers.1.ple.ngram_embedding.shard_1.weight", "BF16", 2u, {64u, 128u, 0u}, t_ple1, 64u * 128u * 2u }
+        { "model.language_model.layers.1.ple.ple_embedding.layer_multipliers", "I64", 1u, {3u, 0u, 0u}, t_mult, 3u * 8u },
+        { "model.language_model.layers.1.ple.ple_embedding.ngram_heads_offsets", "I64", 1u, {2u, 0u, 0u}, t_offs, 2u * 8u },
+        { "model.language_model.layers.1.ple.ple_embedding.ngram_embedding.shard_1.weight", "BF16", 2u, {64u, 128u, 0u}, t_ple1, 64u * 128u * 2u }
     };
 
     if (scar_write_buffer_atomic(p_cfg, cfg_json, strlen(cfg_json)) != 0 ||
@@ -1853,10 +1933,14 @@ static int qw4_run_self_test(void) {
         fprintf(stderr, "scar-qw4-convert --self-test: SCARQW41 bind/flags failed\n");
         ok = 0;
     }
-    /* Verify Layer 0 MoESlab + Layer 1 QSA q_proj cosine + PLE I64 multipliers */
+    /* Verify root FINAL_HC + Layer 0 HC_ATTN + MoESlab + Layer 1 QSA q_proj cosine + PLE I64 multipliers */
     if (ok) {
-        ScarQw4TensorDescV1 d_moe, d_qp, d_pm;
-        if (scar_qw4_view_find_tensor(&qv, scar_qw4_make_tensor_id(0u, SCAR_QW4_SUB_MOE_SLAB), &d_moe) != 0 ||
+        ScarQw4TensorDescV1 d_fhn, d_fhd, d_fhu, d_hca, d_moe, d_qp, d_pm;
+        if (scar_qw4_view_find_tensor(&qv, scar_qw4_make_tensor_id(0xFFFFFFFFu, SCAR_QW4_SUB_FINAL_HC_NORM), &d_fhn) != 0 ||
+            scar_qw4_view_find_tensor(&qv, scar_qw4_make_tensor_id(0xFFFFFFFFu, SCAR_QW4_SUB_FINAL_HC_DOWN), &d_fhd) != 0 ||
+            scar_qw4_view_find_tensor(&qv, scar_qw4_make_tensor_id(0xFFFFFFFFu, SCAR_QW4_SUB_FINAL_HC_UP), &d_fhu) != 0 ||
+            scar_qw4_view_find_tensor(&qv, scar_qw4_make_tensor_id(0u, SCAR_QW4_SUB_HC_ATTN_INJECT), &d_hca) != 0 ||
+            scar_qw4_view_find_tensor(&qv, scar_qw4_make_tensor_id(0u, SCAR_QW4_SUB_MOE_SLAB), &d_moe) != 0 ||
             scar_qw4_view_find_tensor(&qv, scar_qw4_make_tensor_id(1u, SCAR_QW4_SUB_QSA_Q_PROJ), &d_qp) != 0 ||
             scar_qw4_view_find_tensor(&qv, scar_qw4_make_tensor_id(1u, SCAR_QW4_SUB_PLE_MULTIPLIERS), &d_pm) != 0) {
             fprintf(stderr, "scar-qw4-convert --self-test: missing expected descriptors\n");
@@ -1947,11 +2031,13 @@ static int qw4_run_self_test(void) {
     }
 
 cleanup:
-    free(t_emb); free(t_norm); free(t_qkv); free(t_alog); free(t_gate);
+    free(t_emb); free(t_hcn); free(t_hcd); free(t_hcu); free(t_hci);
+    free(t_qkv); free(t_alog); free(t_gate);
     free(t_moe_gu); free(t_moe_dn); free(t_sh_g); free(t_sh_u); free(t_sh_d);
     free(t_qproj); free(t_idxwk); free(t_ple0); free(t_ple1);
     unlink(p_cfg); unlink(p_tok); unlink(p_idx); unlink(p_s1); unlink(p_s2);
     unlink(p_out_m); unlink(p_out_e); unlink(p_out_b);
+    rmdir(p_compat);
     rmdir(tmp_dir);
     return rc;
 }

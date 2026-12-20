@@ -554,6 +554,11 @@ struct ScarQw4CpuEngine {
     /* Root tensors */
     Qw4MatSlot          embed_tokens;
     Qw4RawSlot          final_norm;
+    Qw4RawSlot          final_hc_norm;
+    Qw4RawSlot          final_hc_down;
+    Qw4RawSlot          final_hc_up;
+    int                 has_final_hc;
+    uint32_t            final_hc_lowrank;
     Qw4MatSlot          lm_head;
 
     Qw4CpuLayer*        layers;
@@ -859,6 +864,15 @@ int scar_qw4_cpu_open(
             } else if (td.sub_id == SCAR_QW4_SUB_FINAL_NORM) {
                 if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.rows != h->d_model || td.cols != 1u ||
                     qw4_validate_raw_bytes(&eng->qw4_view, &td, 4u, &eng->final_norm) != 0) goto fail;
+            } else if (td.sub_id == SCAR_QW4_SUB_FINAL_HC_NORM) {
+                if (td.kind != SCAR_QW4_TKIND_RAW_FP32 || td.cols != 1u ||
+                    qw4_validate_raw_bytes(&eng->qw4_view, &td, 4u, &eng->final_hc_norm) != 0) goto fail;
+            } else if (td.sub_id == SCAR_QW4_SUB_FINAL_HC_DOWN) {
+                if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
+                    qw4_validate_raw_bytes(&eng->qw4_view, &td, 2u, &eng->final_hc_down) != 0) goto fail;
+            } else if (td.sub_id == SCAR_QW4_SUB_FINAL_HC_UP) {
+                if (td.kind != SCAR_QW4_TKIND_RAW_FP16 ||
+                    qw4_validate_raw_bytes(&eng->qw4_view, &td, 2u, &eng->final_hc_up) != 0) goto fail;
             } else if (td.sub_id == SCAR_QW4_SUB_LM_HEAD) {
                 if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB || td.rows != h->vocab_size || td.cols != h->d_model ||
                     qw4_bind_mat_blob(p, blen, h->vocab_size, h->d_model, vc, &eng->lm_head) != 0) goto fail;
@@ -1000,7 +1014,7 @@ int scar_qw4_cpu_open(
         }
     }
 
-    if (!eng->embed_tokens.present || !eng->final_norm.present) goto fail;
+    if (!eng->embed_tokens.present) goto fail;
     if (!eng->lm_head.present) {
         /* Tied embeddings fallback */
         eng->lm_head = eng->embed_tokens;
@@ -1171,6 +1185,20 @@ int scar_qw4_cpu_open(
             ly->has_ple = 1;
             if (p_rows > max_work) max_work = p_rows;
         }
+    }
+
+    /* Validate root hyper_connection_mixer (FINAL_HC) vs final_norm AFTER hc_count is finalized! */
+    if (scar_qw4_validate_final_hc(
+            D, eng->info.hc_count, eng->final_norm.present,
+            eng->final_hc_norm.present, eng->final_hc_norm.rows, eng->final_hc_norm.cols,
+            eng->final_hc_down.present, eng->final_hc_down.rows, eng->final_hc_down.cols,
+            eng->final_hc_up.present,   eng->final_hc_up.rows,   eng->final_hc_up.cols,
+            &eng->has_final_hc, &eng->final_hc_lowrank) != 0) {
+        goto fail;
+    }
+    if (eng->has_final_hc) {
+        if (eng->final_hc_lowrank > max_work) max_work = eng->final_hc_lowrank;
+        if (4u * D > max_work) max_work = 4u * D;
     }
 
     /* Compute max Block-GEMV scratch capacities across all SC2D tensors (ZERO per-token malloc!) */
@@ -1942,18 +1970,46 @@ int scar_qw4_cpu_step_token(
         }
     }
 
-    /* 3. Collapse HC streams -> final_norm (2^E RMS) -> lm_head Block-GEMV */
-    if (eng->info.hc_count > 1u) {
-        float inv_hc = 1.0f / (float)eng->info.hc_count;
+    /* 3. Root output contraction (hyper_connection_mixer OR HC collapse) + optional final_norm -> lm_head */
+    if (eng->has_final_hc) {
+        const uint32_t H4 = 4u * D;
+        float* h_norm  = eng->h_tmp;
+        float* low     = eng->work_a;
+        float* mix_raw = eng->work_c;
+        float* dst_out = eng->final_norm.present ? eng->x_in : eng->x_norm;
+        qw4_rms_norm_2e_f32(eng->h_state, (const float*)eng->final_hc_norm.ptr, H4, h_norm);
+        qw4_raw_f16_matvec(eng->final_hc_down.ptr, eng->final_hc_lowrank, H4, h_norm, low);
+        qw4_raw_f16_matvec(eng->final_hc_up.ptr, H4, eng->final_hc_lowrank, low, mix_raw);
         for (uint32_t c = 0u; c < D; ++c) {
             double acc = 0.0;
-            for (uint32_t s = 0u; s < eng->info.hc_count; ++s) acc += (double)eng->h_state[s * D + c];
-            eng->x_in[c] = scar_clamp_f64_to_f32(acc * (double)inv_hc);
+            for (uint32_t s = 0u; s < 4u; ++s) {
+                size_t idx = (size_t)s * (size_t)D + (size_t)c;
+                double hn = (double)scar_core_sanitize_f32(h_norm[idx]);
+                double g  = (double)scar_core_c1_logistic_f32(scar_core_sanitize_f32(mix_raw[idx]));
+                acc += hn * g;
+            }
+            dst_out[c] = scar_clamp_f64_to_f32(acc * 0.25);
+        }
+        if (eng->final_norm.present) {
+            qw4_rms_norm_2e_f32(eng->x_in, (const float*)eng->final_norm.ptr, D, eng->x_norm);
         }
     } else {
-        memcpy(eng->x_in, eng->h_state, (size_t)D * sizeof(float));
+        if (eng->info.hc_count > 1u) {
+            float inv_hc = 1.0f / (float)eng->info.hc_count;
+            for (uint32_t c = 0u; c < D; ++c) {
+                double acc = 0.0;
+                for (uint32_t s = 0u; s < eng->info.hc_count; ++s) acc += (double)eng->h_state[s * D + c];
+                eng->x_in[c] = scar_clamp_f64_to_f32(acc * (double)inv_hc);
+            }
+        } else {
+            memcpy(eng->x_in, eng->h_state, (size_t)D * sizeof(float));
+        }
+        if (eng->final_norm.present) {
+            qw4_rms_norm_2e_f32(eng->x_in, (const float*)eng->final_norm.ptr, D, eng->x_norm);
+        } else {
+            memcpy(eng->x_norm, eng->x_in, (size_t)D * sizeof(float));
+        }
     }
-    qw4_rms_norm_2e_f32(eng->x_in, (const float*)eng->final_norm.ptr, D, eng->x_norm);
     if (qw4_cpu_block_gemv_with_scratch_f32(&eng->lm_head.view, eng->x_norm, eng->logits_buf, &eng->gemv_scratch) != 0) return -1;
     memcpy(eng->ple_tok_hist, next_ple_hist, sizeof(eng->ple_tok_hist));
     if (out_logits_opt != NULL) {

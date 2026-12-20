@@ -5522,7 +5522,37 @@ int main(void) {
                         }
                         if (mal27) scar_qw4_metal_close(mal27);
                         if (cal27) scar_qw4_cpu_close(cal27);
-                        ok_27c = (wipe_ok && vac_ok && al_ok);
+
+                        /* Gate 27d: Official Qwen4 root hyper_connection_mixer (FINAL_HC without FINAL_NORM, lowrank=5*D) CPU == Metal */
+                        bool fhc_ok = false;
+                        {
+                            ScopedTempFile f_mod_hc("m3_fhc_mod", ".qw4.scar");
+                            ScopedTempFile f_eng_hc("m3_fhc_eng", ".eng.scar");
+                            ScopedTempFile f_bpe_hc("m3_fhc_bpe", ".bpe.scar");
+                            if (scar_test_qw4_build_full_fixture_ex(f_mod_hc.path, f_eng_hc.path, f_bpe_hc.path, nullptr, nullptr, 1) == 0) {
+                                ScarQw4CpuEngine* cf = nullptr;
+                                ScarQw4MetalEngine* mf = nullptr;
+                                if (scar_qw4_cpu_open(f_mod_hc.path, f_eng_hc.path, f_bpe_hc.path, nullptr, &cfg27, &cf) == 0 &&
+                                    scar_qw4_metal_open(f_mod_hc.path, f_eng_hc.path, f_bpe_hc.path, nullptr, &cfg27, &mf) == 0) {
+                                    bool step_ok = true;
+                                    for (uint32_t t = 0u; t < 4u; ++t) {
+                                        std::vector<float> lc(128u, 0.0f), lm(128u, 0.0f);
+                                        ScarQw4StepMetrics sc = {}, sm = {};
+                                        if (scar_qw4_cpu_step_token(cf, 20u + t, lc.data(), &sc) != 0 ||
+                                            scar_qw4_metal_step_token(mf, 20u + t, lm.data(), &sm) != 0 ||
+                                            sc.delta_bytes != 0ULL || sm.delta_bytes != 0ULL ||
+                                            sc.chosen_token != sm.chosen_token ||
+                                            !(scar_test_cos_strict_f64(lc.data(), lm.data(), 128u) > 0.99999)) {
+                                            step_ok = false; break;
+                                        }
+                                    }
+                                    fhc_ok = step_ok;
+                                }
+                                if (mf) scar_qw4_metal_close(mf);
+                                if (cf) scar_qw4_cpu_close(cf);
+                            }
+                        }
+                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok);
                     }
                     if (m27) scar_qw4_metal_close(m27);
                     if (c27) scar_qw4_cpu_close(c27);

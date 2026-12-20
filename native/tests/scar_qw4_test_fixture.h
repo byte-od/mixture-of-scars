@@ -154,15 +154,19 @@ static inline int scar_test_qw4_append_f16(
  *   - D=64, V=128, E=4, K=2, INTER=64, 2 layers, HC=4 (lowrank=16)
  *   - L0: Gated DeltaNet + MoE + Shared Expert + HC=4
  *   - L1: PLE/Engram (SCARENG1 E8-MS) + Transplanted SCache MH O(1) + .uscar v2 + MoE + Shared + HC=4
+ *   - use_final_hc_only != 0: omits FINAL_NORM and emits root hyper_connection_mixer (FINAL_HC) with
+ *     lowrank = 5*D > 4*D matching official Qwen/Qwen4-35B-A3B layout & stress-testing scratch sizing!
  *   - SCARBPE1 binary tokenizer + .uscar v2 with guaranteed-hit cartridge for GDPR wipe testing. */
-static inline int scar_test_qw4_build_full_fixture(
+static inline int scar_test_qw4_build_full_fixture_ex(
     const char* p_model,
     const char* p_engram,
     const char* p_bpe,
     const char* p_uscar,
-    uint64_t* out_cartridge_hash
+    uint64_t* out_cartridge_hash,
+    int use_final_hc_only
 ) {
     const uint32_t D = 64u, V = 128u, E = 4u, K = 2u, INTER = 64u, HC = 4u, HC_LR = 16u;
+    const uint32_t FINAL_HC_LR = 5u * D; /* > 4*D: permanently guards root lowrank scratch sizing! */
     const uint32_t ENG_H = 4u, ENG_RD = 64u, ENG_DIM = ENG_H * ENG_RD; /* 256 */
     const uint32_t NUM_LAYERS = 2u;
 
@@ -175,10 +179,22 @@ static inline int scar_test_qw4_build_full_fixture(
 
     /* Root tensors */
     if (scar_test_qw4_append_mat(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_EMBED_TOKENS, V, D, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 0u, 0, 0u, 11u, 0.35f) != 0 ||
-        scar_test_qw4_append_f32(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_FINAL_NORM, D, 1.0f) != 0 ||
         scar_test_qw4_append_mat(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_LM_HEAD, V, D, SCAR_SCI2D_CODEC_INT4_BLK64, 0, 4u, 1, 2u, 12u, 0.25f) != 0) {
         scar_qw4_writer_abort(&wr);
         return -1;
+    }
+    if (use_final_hc_only) {
+        if (scar_test_qw4_append_f32(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_FINAL_HC_NORM, HC * D, 1.0f) != 0 ||
+            scar_test_qw4_append_f16(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_FINAL_HC_DOWN, FINAL_HC_LR, HC * D, 13u, 0.1f) != 0 ||
+            scar_test_qw4_append_f16(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_FINAL_HC_UP, HC * D, FINAL_HC_LR, 14u, 0.1f) != 0) {
+            scar_qw4_writer_abort(&wr);
+            return -1;
+        }
+    } else {
+        if (scar_test_qw4_append_f32(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_FINAL_NORM, D, 1.0f) != 0) {
+            scar_qw4_writer_abort(&wr);
+            return -1;
+        }
     }
 
     /* L0: Asymmetric GQA DeltaNet (nk=1, nv=2, kd=32, vd=32 -> qkv_tot=2*32+64=128=2*D) + HC=4
@@ -332,6 +348,16 @@ static inline int scar_test_qw4_build_full_fixture(
         if (mrc != 0) return -1;
     }
     return 0;
+}
+
+static inline int scar_test_qw4_build_full_fixture(
+    const char* p_model,
+    const char* p_engram,
+    const char* p_bpe,
+    const char* p_uscar,
+    uint64_t* out_cartridge_hash
+) {
+    return scar_test_qw4_build_full_fixture_ex(p_model, p_engram, p_bpe, p_uscar, out_cartridge_hash, 0);
 }
 
 #ifdef __cplusplus

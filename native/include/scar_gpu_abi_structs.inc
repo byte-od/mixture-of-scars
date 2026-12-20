@@ -505,7 +505,7 @@ typedef struct ScarGpuQw4ElemParams {
     SCAR_ABI_U32 dim;
     SCAR_ABI_U32 num_groups;
     SCAR_ABI_U32 group_dim;
-    SCAR_ABI_U32 mode;             /* 0=rms_2e, 1=c1_gate_mul, 2=res_add, 3=moe_accum, 4=zero_buf */
+    SCAR_ABI_U32 mode;             /* 0=rms_2e, 1=c1_gate_mul, 2=res_add, 3=moe_accum, 4=hc_collapse, 5=scache_finish, 6=final_hc_contract */
     SCAR_ABI_U32 aux0;
     SCAR_ABI_U32 aux1;
     float        alpha;

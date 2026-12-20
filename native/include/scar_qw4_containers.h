@@ -53,6 +53,9 @@ enum ScarQw4SubId {
     SCAR_QW4_SUB_EMBED_TOKENS      = 1u,
     SCAR_QW4_SUB_FINAL_NORM        = 2u,
     SCAR_QW4_SUB_LM_HEAD           = 3u,
+    SCAR_QW4_SUB_FINAL_HC_NORM     = 4u, /* root hyper_connection_mixer.hc_norm.weight [4*D] RAW_FP32 */
+    SCAR_QW4_SUB_FINAL_HC_DOWN     = 5u, /* root hyper_connection_mixer.input_mix_weight_down.weight [r, 4*D] RAW_FP16 */
+    SCAR_QW4_SUB_FINAL_HC_UP       = 6u, /* root hyper_connection_mixer.input_mix_weight_up.weight [4*D, r] RAW_FP16 */
     /* Layer norms & Hyper-Connections (hc_count = 4) */
     SCAR_QW4_SUB_INPUT_NORM        = 10u,
     SCAR_QW4_SUB_POST_ATTN_NORM    = 11u,

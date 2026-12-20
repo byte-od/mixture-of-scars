@@ -1,6 +1,6 @@
 # Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`130` Estado 1 + `24` Estado 2 = `154` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`131` Estado 1 + `24` Estado 2 = `155` símbolos (`0` Estado 3)**
 
 ## Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
@@ -137,6 +137,7 @@
 | `scar_test_qw4_fill_harmonic` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Gerador harmônico determinístico Zero-Gaussiana compartilhado por Gate 29 (`test_c99_phase0.c`) e Gate 27 (`test_metal_phase1.mm`) |
 | `scar_test_qw4_encode_mat` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Codificador de matriz `SC2DSCAR v2` estendido de teste compartilhado por Gate 29 e Gate 27 |
 | `scar_test_qw4_build_full_fixture` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Construtor de bundle sintético completo Qwen4-SCache (DeltaNet+SCache+MoE+HC4+PLE+BPE+`.uscar v2`) compartilhado por Gate 29 e Gate 27 |
+| `scar_test_qw4_build_full_fixture_ex` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Construtor parametrizado (`FINAL_NORM` ou `FINAL_HC` raiz `lowrank=5*D` sem `FINAL_NORM`) compartilhado por `scar_qw4_test_fixture.h`, Gate 29 e Gate 27 |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

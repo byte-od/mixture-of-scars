@@ -142,6 +142,36 @@ static inline int scar_qw4_decode_engram_step_f32(
     return 0;
 }
 
+/* Single-source fail-closed validator for root hyper_connection_mixer (FINAL_HC) vs final_norm.
+ * Enforces all-or-nothing on {norm, down, up}, hc_count == 4u when FINAL_HC is present, exact
+ * [4*D] / [r, 4*D] / [4*D, r] shapes, and requires at least one of final_norm or FINAL_HC. */
+static inline int scar_qw4_validate_final_hc(
+    uint32_t d_model,
+    uint32_t hc_count,
+    int has_final_norm,
+    int has_hc_norm, uint32_t norm_rows, uint32_t norm_cols,
+    int has_hc_down, uint32_t down_rows, uint32_t down_cols,
+    int has_hc_up,   uint32_t up_rows,   uint32_t up_cols,
+    int* out_has_final_hc,
+    uint32_t* out_final_hc_lowrank
+) {
+    if (out_has_final_hc != NULL) *out_has_final_hc = 0;
+    if (out_final_hc_lowrank != NULL) *out_final_hc_lowrank = 0u;
+    int any = (has_hc_norm || has_hc_down || has_hc_up) ? 1 : 0;
+    if (any) {
+        if (!has_hc_norm || !has_hc_down || !has_hc_up) return -1;
+        if (hc_count != 4u || d_model == 0u || d_model > (UINT32_MAX / 4u)) return -1;
+        uint32_t h4 = 4u * d_model;
+        if (norm_rows != h4 || norm_cols != 1u) return -1;
+        if (down_rows == 0u || down_cols != h4) return -1;
+        if (up_rows != h4 || up_cols != down_rows) return -1;
+        if (out_has_final_hc != NULL) *out_has_final_hc = 1;
+        if (out_final_hc_lowrank != NULL) *out_final_hc_lowrank = down_rows;
+        return 0;
+    }
+    return has_final_norm ? 0 : -1;
+}
+
 /* ============================================================================
  * 1. Extended SC2DSCAR v2 Orthogonal-Adjoint Block-GEMV (C99 Reference)
  *    Computes out_y[rows] = W[rows, cols] @ in_x[cols] directly from a bound
