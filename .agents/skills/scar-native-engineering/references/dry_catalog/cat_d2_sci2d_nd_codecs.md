@@ -1,6 +1,6 @@
 # Categoria D2 — Codecs Científicos (`SC2DSCAR v2/v3`, `SCARNDv1`, `SZR6 v2`, Ruiz Bilateral & GPU Encode/Decode/Gather)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D2`** · **`80` Estado 1 + `12` Estado 2 = `92` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D2`** · **`82` Estado 1 + `12` Estado 2 = `94` símbolos (`0` Estado 3)**
 
 ## Categoria D2 — Codecs Científicos (`SC2DSCAR v2/v3`, `SCARNDv1`, `SZR6 v2`, Ruiz Bilateral & GPU Encode/Decode/Gather)
 
@@ -87,6 +87,8 @@
 | `scar_sci2d_default_ext_config` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Inicializador canônico de `ScarSci2DExtConfig` (`scar_scientific_2d.c` + `scar-qw4-convert` + testes) |
 | `scar_sci2d_encode_extended_to_buf` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Codificador estendido streaming `SC2DSCAR v2` com Ruiz FP64, `FWHT-Wide`, `COL_SPIKE_FP16` e `INT4_SCAR` |
 | `scar_quantize_block64_direct_f32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Quantizador raw-domain `E8`/`E8-MS`/`D4` sem `FWHT-64` interno (`apply_fwht64=0`) para tiles pré-rotacionados `FWHT_WIDE` |
+| `scar_core_int4_unpack_nibble_i32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Desempacotador de nibble signed 4-bit simétrico `[-7..+7]` (`scar_scientific_2d.c` + `scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal`) |
+| `scar_sci2d_build_block_gemv_params` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Construtor fail-closed de `ScarGpuBlockGemvParams` a partir de `ScarBlockViewV6` (C99 + Metal Marco 3) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -99,10 +101,10 @@
 | `SCAR_SCI2D_SUBFLAG_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (máscara `0x7FFFu` de validação `SC2DSCAR v2`; `scar_scientific_2d.c`) |
 | `SCAR_SCI2D_SUBFLAG_LEGACY_MASK` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (máscara `0x03FFu` de subflags legados para guarda fail-closed GPU; `scar_scientific_codec.h`) |
 | `scar_core_sci2d_blkmean_eval_dc_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (avaliador FP32 de energia DC por bloco + Q8 `[0..256]`; `1×` em `scar_infer_shaders.metal`) |
-| `scar_core_int4_unpack_nibble_i32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (desempacotador de nibble signed 4-bit; promover nos kernels Metal/CUDA Marco 3) |
-| `scar_core_int4_byte_sym_valid` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (validador Law-1 de rejeição do nibble `-8`/`0x8`; promover nos kernels Marco 3) |
-| `scar_core_int4_blk64_row_code_bytes` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (bytes de códigos `INT4-B64` por linha; promover no conversor Marco 2 / Metal Marco 3) |
+| `scar_core_int4_byte_sym_valid` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (validador Law-1 de rejeição do nibble `-8`/`0x8`; promover no 2º consumidor direto) |
+| `scar_core_int4_blk64_row_code_bytes` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (bytes de códigos `INT4-B64` por linha; promover no 2º consumidor direto) |
 | `scar_sci2d_is_legacy_v2_mode` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (guarda fail-closed impedindo kernels GPU legados de lerem modos estendidos) |
+| `SCAR_SCI2D_SUBFLAG_GEMV_SUPPORTED_MASK` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (máscara `0x7C86u` de subflags suportados por Block-GEMV, `1×` em `scar_sci2d_build_block_gemv_params`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

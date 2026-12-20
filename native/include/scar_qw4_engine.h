@@ -1,0 +1,232 @@
+/*
+ * native/include/scar_qw4_engine.h
+ *
+ * Route 1 PoC (Qwen4-35B-SCache, Paper 2b) Public C11/C++20 Inference Engine ABI:
+ *   - Strictly isolated external-checkpoint engine (zero coupling to core SCARFD10 / Makefile.physics)
+ *   - 30x Gated DeltaNet + 10x Transplanted Sovereign SCache MH O(1) (zero KV-Cache, delta_bytes == 0)
+ *   - 40x MoE Top-K (K <= SCAR_MOE_MAX_TOPK = 8) via contiguous LayerMoESlab + Tsallis-1.5 routing
+ *   - Optional Layer-1 PLE/Engram (SCARENG1 64-bit O(1) mmap CPU decode, zero GPU pinning)
+ *   - Optional .uscar v2 long-term memory with < 1 ms GDPR 0x00 surgical wipe
+ *   - 100% Post-Transformer Readout: Tsallis-1.5 + 0xFFFFFFFFu epistemic vacuum + Noble-8 QMC + LCS anti-loop
+ */
+
+#ifndef SCAR_QW4_ENGINE_H
+#define SCAR_QW4_ENGINE_H
+
+#include "scar_api.h"
+#include "scar_containers.h"
+#include "scar_qw4_containers.h"
+#include "scar_scientific_codec.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define SCAR_QW4_RECENT_RING_CAP 64u
+#define SCAR_QW4_MAX_RING_LEN    64u
+#define SCAR_QW4_MAX_BIORTH_SLOTS 64u
+
+typedef struct {
+    int      verify_crc;     /* 1 = full payload CRC32 at open (default fail-closed), 0 = hdr + Law-1 layout only */
+    uint32_t ring_len;       /* SlidingRing capacity in [4..SCAR_QW4_MAX_RING_LEN], default 32 */
+    uint32_t biorth_slots;   /* BiorthogonalDualWheel capacity in [4..SCAR_QW4_MAX_BIORTH_SLOTS], default 32 */
+    float    sal_decay;      /* SlidingRing/Biorth salience decay in [0.9f, 0.99999f], default 0.9995f */
+    float    surp_thresh;    /* Innovation residual threshold for Biorth write, default 0.15f */
+    float    inv_temp;       /* Positive inverse temperature (> 0.0f), default 1.0f */
+    float    vacuum_kappa;   /* Scale-invariant epistemic abstention floor on max Tsallis prob (>= 0.0f), default 0.0f */
+    float    anti_loop_pen;  /* Repulsion penalty on recent-ring tokens (>= 0.0f), default 0.0f */
+} ScarQw4EngineConfig;
+
+typedef struct {
+    uint32_t d_model;
+    uint32_t num_layers;
+    uint32_t vocab_size;
+    uint32_t num_experts;
+    uint32_t moe_top_k;
+    uint32_t hc_count;         /* 1 (standard residual) or 4 (Hyper-Connections) */
+    uint32_t deltanet_layers;
+    uint32_t scache_layers;
+    uint32_t moe_layers;
+    uint32_t has_engram;
+    uint32_t has_uscar;
+    uint32_t pad0;
+} ScarQw4ModelInfo;
+
+typedef struct {
+    uint32_t chosen_token;     /* Token ID in [0..vocab_size-1] or SCAR_QW4_VACUUM_TOKEN_SENTINEL */
+    uint32_t is_vacuum;        /* 1 iff epistemic vacuum abstention triggered */
+    uint32_t support_size;     /* Non-zero support cardinality of Tsallis-1.5 readout */
+    uint32_t uscar_hits;       /* Active .uscar v2 recall hits across SCache layers on this step */
+    float    max_prob;         /* Peak Tsallis-1.5 probability */
+    float    scache_innovation;/* Mean WY innovation residual across SCache layers */
+    uint64_t state_bytes;      /* Total persistent O(1) state bytes allocated */
+    int64_t  delta_bytes;      /* Change in persistent state bytes vs init (MUST == 0!) */
+    uint32_t step_idx;         /* Monotonic token step index */
+    uint32_t pad0;
+} ScarQw4StepMetrics;
+
+static inline void scar_qw4_default_engine_config(ScarQw4EngineConfig* cfg) {
+    if (cfg == NULL) return;
+    cfg->verify_crc    = 1;
+    cfg->ring_len      = 32u;
+    cfg->biorth_slots  = 32u;
+    cfg->sal_decay     = 0.9995f;
+    cfg->surp_thresh   = 0.15f;
+    cfg->inv_temp      = 1.0f;
+    cfg->vacuum_kappa  = 0.0f;
+    cfg->anti_loop_pen = 0.0f;
+}
+
+/* Single-source fail-closed ScarQw4EngineConfig validator (shared by C99 & Apple Metal). */
+static inline int scar_qw4_validate_engine_config(
+    const ScarQw4EngineConfig* cfg_opt,
+    ScarQw4EngineConfig* out_cfg
+) {
+    if (out_cfg == NULL) return -1;
+    if (cfg_opt != NULL) *out_cfg = *cfg_opt;
+    else scar_qw4_default_engine_config(out_cfg);
+    if (out_cfg->ring_len < 4u || out_cfg->ring_len > SCAR_QW4_MAX_RING_LEN) return -1;
+    if (out_cfg->biorth_slots < 4u || out_cfg->biorth_slots > SCAR_QW4_MAX_BIORTH_SLOTS) return -1;
+    if (!scar_isfinite_f32(out_cfg->sal_decay) || out_cfg->sal_decay < 0.9f || out_cfg->sal_decay > 0.99999f) return -1;
+    out_cfg->sal_decay = scar_core_qw4_clamp_sal_decay_f32(out_cfg->sal_decay);
+    if (!scar_isfinite_f32(out_cfg->surp_thresh) || out_cfg->surp_thresh < 0.0f || out_cfg->surp_thresh > 1.0f) return -1;
+    if (!scar_isfinite_f32(out_cfg->inv_temp) || !(out_cfg->inv_temp > 0.0f)) return -1;
+    if (!scar_isfinite_f32(out_cfg->vacuum_kappa) || out_cfg->vacuum_kappa < 0.0f || out_cfg->vacuum_kappa > 1.0f) return -1;
+    if (!scar_isfinite_f32(out_cfg->anti_loop_pen) || out_cfg->anti_loop_pen < 0.0f) return -1;
+    return 0;
+}
+
+/* Single-source DeltaNet GQA head geometry solver (kd == vd, nv % nk == 0; supports Qwen4-35B nk=16, nv=32, kd=vd=128). */
+static inline int scar_qw4_validate_deltanet_geom(
+    uint32_t nv,
+    uint32_t v_total,
+    uint32_t qkv_total,
+    uint32_t* out_nk,
+    uint32_t* out_kd,
+    uint32_t* out_vd
+) {
+    if (nv == 0u || v_total == 0u || (v_total % nv) != 0u ||
+        qkv_total <= v_total || ((qkv_total - v_total) & 1u) != 0u) {
+        return -1;
+    }
+    uint32_t vd = v_total / nv;
+    uint32_t qk_tot = (qkv_total - v_total) >> 1;
+    if (vd == 0u || vd > 256u || (qk_tot % vd) != 0u) return -1;
+    uint32_t nk = qk_tot / vd;
+    if (nk == 0u || nk > nv || (nv % nk) != 0u) return -1;
+    if (out_nk != NULL) *out_nk = nk;
+    if (out_kd != NULL) *out_kd = vd;
+    if (out_vd != NULL) *out_vd = vd;
+    return 0;
+}
+
+/* Single-source O(1) SCARENG1 multi-head N-gram decode into out_cat[num_heads * row_dim] (shared by C99 & Metal). */
+static inline int scar_qw4_decode_engram_step_f32(
+    const ScarEngramView* ev,
+    const uint32_t tok_hist[3],
+    float* out_cat
+) {
+    if (ev == NULL || tok_hist == NULL || out_cat == NULL) return -1;
+    const uint32_t nh = ev->hdr.num_heads;
+    const uint32_t rd = ev->hdr.row_dim;
+    for (uint32_t h = 0u; h < nh; ++h) {
+        uint64_t head_seed = scar_core_splitmix64(0x9E3779B97F4A7C15ULL ^ (uint64_t)h);
+        uint64_t rel_idx = scar_core_engram_ngram_hash_u64(
+            tok_hist[0], tok_hist[1], tok_hist[2],
+            ev->hdr.ngram_size,
+            (uint64_t)ev->multipliers[0], (uint64_t)ev->multipliers[1], (uint64_t)ev->multipliers[2],
+            head_seed, (uint64_t)ev->head_vocab_sizes[h]);
+        uint64_t row_idx = (uint64_t)ev->head_offsets[h] + rel_idx;
+        if (scar_engram_decode_row_o1_f32(ev, row_idx, out_cat + (size_t)h * (size_t)rd) != 0) return -1;
+    }
+    return 0;
+}
+
+/* ============================================================================
+ * 1. Extended SC2DSCAR v2 Orthogonal-Adjoint Block-GEMV (C99 Reference)
+ *    Computes out_y[rows] = W[rows, cols] @ in_x[cols] directly from a bound
+ *    extended SC2DSCAR v2 blob (E8/E8-MS/D4/INT4-B64, FWHT_WIDE, COL_SPIKE,
+ *    2-bit/INT4_SCAR, bilateral 2^E per-tile prescaling).
+ * ============================================================================ */
+
+int scar_qw4_cpu_block_gemv_f32(
+    const ScarBlockViewV6* view,
+    const float* in_x,
+    float* out_y
+);
+
+/* ============================================================================
+ * 2. C99 Sovereign Reference Engine (Opaque Handle, Strictly O(1) State)
+ * ============================================================================ */
+
+typedef struct ScarQw4CpuEngine ScarQw4CpuEngine;
+
+int  scar_qw4_cpu_open(
+    const char* qw4_path,
+    const char* engram_path_opt,
+    const char* bpe_path_opt,
+    const char* uscar_path_opt,
+    const ScarQw4EngineConfig* cfg_opt,
+    ScarQw4CpuEngine** out_eng
+);
+void scar_qw4_cpu_close(ScarQw4CpuEngine* eng);
+int  scar_qw4_cpu_reset_state(ScarQw4CpuEngine* eng);
+int  scar_qw4_cpu_get_info(const ScarQw4CpuEngine* eng, ScarQw4ModelInfo* out_info);
+uint64_t scar_qw4_cpu_state_bytes(const ScarQw4CpuEngine* eng);
+const ScarBpeView* scar_qw4_cpu_get_bpe(const ScarQw4CpuEngine* eng);
+
+/* Executes 1 token step through all layers (DeltaNet + transplanted SCache MH O(1) + MoE + PLE + lm_head)
+ * and sovereign Tsallis-1.5 + Noble-8 QMC + epistemic vacuum readout.
+ * Optional out_logits_opt [vocab_size] receives raw pre-sampling logits when non-NULL. */
+int  scar_qw4_cpu_step_token(
+    ScarQw4CpuEngine* eng,
+    uint32_t token_id,
+    float* out_logits_opt,
+    ScarQw4StepMetrics* out_metrics
+);
+
+/* Direct GDPR 0x00 surgical wipe on attached .uscar v2 cartridge (< 1 ms) */
+int  scar_qw4_cpu_gdpr_wipe_0x00(ScarQw4CpuEngine* eng, uint64_t cartridge_hash);
+
+/* ============================================================================
+ * 3. Apple Metal Zero-Copy Engine (macOS Apple Silicon, 1 MTLCommandBuffer/tok)
+ * ============================================================================ */
+
+typedef struct ScarQw4MetalEngine ScarQw4MetalEngine;
+
+int  scar_qw4_metal_is_available(void);
+int  scar_qw4_metal_block_gemv_f32(
+    const ScarBlockViewV6* view,
+    const float* in_x,
+    float* out_y
+);
+int  scar_qw4_metal_open(
+    const char* qw4_path,
+    const char* engram_path_opt,
+    const char* bpe_path_opt,
+    const char* uscar_path_opt,
+    const ScarQw4EngineConfig* cfg_opt,
+    ScarQw4MetalEngine** out_eng
+);
+void scar_qw4_metal_close(ScarQw4MetalEngine* eng);
+int  scar_qw4_metal_reset_state(ScarQw4MetalEngine* eng);
+int  scar_qw4_metal_get_info(const ScarQw4MetalEngine* eng, ScarQw4ModelInfo* out_info);
+uint64_t scar_qw4_metal_state_bytes(const ScarQw4MetalEngine* eng);
+size_t   scar_qw4_metal_window_count(const ScarQw4MetalEngine* eng);
+int      scar_qw4_metal_is_zero_copy(const ScarQw4MetalEngine* eng);
+const ScarBpeView* scar_qw4_metal_get_bpe(const ScarQw4MetalEngine* eng);
+
+int  scar_qw4_metal_step_token(
+    ScarQw4MetalEngine* eng,
+    uint32_t token_id,
+    float* out_logits_opt,
+    ScarQw4StepMetrics* out_metrics
+);
+
+int  scar_qw4_metal_gdpr_wipe_0x00(ScarQw4MetalEngine* eng, uint64_t cartridge_hash);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SCAR_QW4_ENGINE_H */

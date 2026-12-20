@@ -49,6 +49,7 @@ add_library(scar_codec SHARED
     src/c99/scar_scientific_nd_zarr.c
     src/c99/scar_scientific_scache_proj.c
     src/c99/scar_qw4_containers.c
+    src/c99/scar_qw4_engine_cpu.c
     src/c99/scar_safetensors.c
     src/physics/scar_deflate_sha256.c
     src/physics/scar_physics_io.c
@@ -102,6 +103,11 @@ if(NOT (APPLE AND SCAR_ENABLE_METAL))
     set_target_properties(scar-physics-bench PROPERTIES INSTALL_RPATH "${_SCAR_EXE_INSTALL_RPATH}")
     target_compile_options(scar-physics-bench PRIVATE ${SCAR_SIMD_FLAGS})
     target_link_libraries(scar-physics-bench PRIVATE scar_codec m)
+
+    add_executable(scar-qw4-infer tools/scar_qw4_infer.c)
+    set_target_properties(scar-qw4-infer PROPERTIES INSTALL_RPATH "${_SCAR_EXE_INSTALL_RPATH}")
+    target_compile_options(scar-qw4-infer PRIVATE ${SCAR_SIMD_FLAGS})
+    target_link_libraries(scar-qw4-infer PRIVATE scar_codec m)
 endif()
 
 enable_testing()
@@ -149,6 +155,7 @@ if(APPLE AND SCAR_ENABLE_METAL)
     add_library(scar_metal_infer SHARED
         src/metal/scar_metal_infer.mm
         src/metal/scar_scientific_metal.mm
+        src/metal/scar_qw4_metal.mm
     )
     if(TARGET scar_metallib_aot)
         add_dependencies(scar_metal_infer scar_metallib_aot)
@@ -172,6 +179,12 @@ if(APPLE AND SCAR_ENABLE_METAL)
     target_compile_definitions(scar-physics-bench PRIVATE SCAR_HAS_METAL=1)
     target_link_libraries(scar-physics-bench PRIVATE scar_metal_infer scar_codec "-framework Metal" "-framework Foundation" m)
 
+    add_executable(scar-qw4-infer tools/scar_qw4_infer.c)
+    set_target_properties(scar-qw4-infer PROPERTIES INSTALL_RPATH "${_SCAR_EXE_INSTALL_RPATH}")
+    target_compile_options(scar-qw4-infer PRIVATE ${SCAR_SIMD_FLAGS})
+    target_compile_definitions(scar-qw4-infer PRIVATE SCAR_HAS_METAL=1)
+    target_link_libraries(scar-qw4-infer PRIVATE scar_metal_infer scar_codec "-framework Metal" "-framework Foundation" m)
+
     add_executable(test_scar_scientific_adversarial tests/test_scar_scientific_adversarial.c)
     target_compile_options(test_scar_scientific_adversarial PRIVATE ${SCAR_SIMD_FLAGS})
     target_compile_definitions(test_scar_scientific_adversarial PRIVATE SCAR_HAS_METAL=1)
@@ -192,6 +205,8 @@ if(APPLE AND SCAR_ENABLE_METAL)
         )
     endif()
 endif()
+
+add_dependencies(test_c99_phase0 scar-qw4-infer)
 
 # 3. libscar_titan_cuda + scar_train (NVIDIA CUDA C++20 / PTX / WMMA Titan Scale)
 if(SCAR_ENABLE_CUDA)
@@ -294,10 +309,11 @@ set(SCAR_PUBLIC_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_model_layout.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_scientific_codec.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_qw4_containers.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_qw4_engine.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_physics_lab.h
 )
 
-set(_SCAR_INSTALL_TARGETS scar_codec scar-cli scar-physics-bench scar_expand_isometric scar-qw4-convert)
+set(_SCAR_INSTALL_TARGETS scar_codec scar-cli scar-physics-bench scar_expand_isometric scar-qw4-convert scar-qw4-infer)
 if(APPLE AND SCAR_ENABLE_METAL)
     list(APPEND _SCAR_INSTALL_TARGETS scar_metal_infer)
 endif()

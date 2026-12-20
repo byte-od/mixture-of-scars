@@ -418,29 +418,29 @@ SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuMoeRouteParams) == 32, "ScarGpuMoeRoutePara
 
 typedef struct ScarGpuDeltaNetStepParams {
     SCAR_ABI_U32 d_model;
-    SCAR_ABI_U32 num_k_heads;      /* 16 */
-    SCAR_ABI_U32 num_v_heads;      /* 32 */
-    SCAR_ABI_U32 k_head_dim;       /* 128 */
-    SCAR_ABI_U32 v_head_dim;       /* 128 */
-    SCAR_ABI_U32 conv_kernel;      /* 4 */
+    SCAR_ABI_U32 num_k_heads;      /* e.g. 16 (dynamic from SCARQW41) */
+    SCAR_ABI_U32 num_v_heads;      /* e.g. 32 (dynamic from SCARQW41) */
+    SCAR_ABI_U32 k_head_dim;       /* e.g. 128 */
+    SCAR_ABI_U32 v_head_dim;       /* e.g. 128 */
+    SCAR_ABI_U32 conv_kernel;      /* e.g. 4 */
     SCAR_ABI_U32 conv_pos;         /* circular slot index in [0..conv_kernel-1] */
     SCAR_ABI_U32 batch_size;
-    float        rms_eps;
-    SCAR_ABI_U32 pad0;
-    SCAR_ABI_U32 pad1;
+    SCAR_ABI_U32 has_norm;         /* 1 iff linear_attn.norm present (2^E RMS, zero eps) */
+    SCAR_ABI_U32 has_z_gate;       /* 1 iff in_proj_z present */
+    SCAR_ABI_U32 pad_reserved;     /* Must be 0 */
     SCAR_ABI_U32 pad2;
 } ScarGpuDeltaNetStepParams;
 SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuDeltaNetStepParams) == 48, "ScarGpuDeltaNetStepParams must be 48 bytes");
 
 typedef struct ScarGpuEngramFuseParams {
     SCAR_ABI_U32 d_model;          /* 2048 */
-    SCAR_ABI_U32 hc_count;         /* 4 */
-    SCAR_ABI_U32 conv_kernel;      /* 4 */
+    SCAR_ABI_U32 hc_count;         /* 1 or 4 */
+    SCAR_ABI_U32 conv_kernel;      /* e.g. 4 */
     SCAR_ABI_U32 conv_pos;
-    float        rms_eps;
+    SCAR_ABI_U32 e_dim;            /* num_heads * row_dim (e.g. 16*128 = 2048) */
     SCAR_ABI_U32 batch_size;
-    SCAR_ABI_U32 pad0;
-    SCAR_ABI_U32 pad1;
+    SCAR_ABI_U32 flags;            /* bit0: has_conv1d, bit1: has_norms */
+    SCAR_ABI_U32 pad_reserved;     /* Must be 0 */
 } ScarGpuEngramFuseParams;
 SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuEngramFuseParams) == 32, "ScarGpuEngramFuseParams must be 32 bytes");
 
@@ -451,10 +451,67 @@ typedef struct ScarGpuQw4SampleParams {
     float        vacuum_kappa;
     float        u_qmc;
     float        anti_loop_pen;
-    SCAR_ABI_U32 pad0;
-    SCAR_ABI_U32 pad1;
+    SCAR_ABI_U32 recent_len;       /* Active length of recent_tokens ring (<= 64) */
+    SCAR_ABI_U32 flags;            /* Reserved (0) */
 } ScarGpuQw4SampleParams;
 SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuQw4SampleParams) == 32, "ScarGpuQw4SampleParams must be 32 bytes");
+
+/* Pre-indexed per-expert GPU descriptor table entry inside LayerMoESlab (100% Zero-Sync MoE Top-8). */
+typedef struct ScarGpuMoeExpertSlot {
+    SCAR_ABI_U32           blob_rel_offset; /* 64B-aligned offset of expert SC2DSCAR v2 inside LayerMoESlab */
+    SCAR_ABI_U32           expert_id;
+    SCAR_ABI_U32           proj_kind;       /* 0=gate_up, 1=down, 2=sh_gate, 3=sh_up, 4=sh_down */
+    SCAR_ABI_U32           pad0;
+    ScarGpuBlockGemvParams gemv;
+} ScarGpuMoeExpertSlot;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuMoeExpertSlot) == 80, "ScarGpuMoeExpertSlot must be 80 bytes");
+
+/* Route 1 Transplanted QSA -> Sovereign SCache MH O(1) GPU step parameters (64B). */
+typedef struct ScarGpuQw4ScacheParams {
+    SCAR_ABI_U32 d_model;          /* d_bus == d_key == d_model (multiple of 64) */
+    SCAR_ABI_U32 num_heads;        /* d_model / 64 (e.g. 32 for D=2048) */
+    SCAR_ABI_U32 q_in_dim;         /* o_proj.cols (e.g. 4096 or D) */
+    SCAR_ABI_U32 kv_in_dim;        /* k_proj.rows (e.g. 512 or D) */
+    SCAR_ABI_U32 ring_len;         /* Fixed SlidingRing capacity (<= 64) */
+    SCAR_ABI_U32 biorth_slots;     /* Fixed BiorthogonalDualWheel capacity (<= 64) */
+    SCAR_ABI_U32 has_q_gate;       /* 1 iff q_proj.rows == 2 * q_in_dim */
+    SCAR_ABI_U32 q_norm_dim;       /* 0 if absent, else q_norm.rows dividing q_in_dim */
+    SCAR_ABI_U32 k_norm_dim;       /* 0 if absent, else k_norm.rows dividing kv_in_dim */
+    SCAR_ABI_U32 has_uscar;        /* 1 iff .uscar v2 attached */
+    SCAR_ABI_U32 ring_pos;         /* Circular write cursor */
+    SCAR_ABI_U32 biorth_count;     /* Current filled biorth slots <= biorth_slots */
+    SCAR_ABI_U32 step_idx;         /* Current token step */
+    SCAR_ABI_U32 ring_valid;       /* min(step_idx, ring_len) */
+    float        sal_decay;        /* Clamped in [0.9, 0.99999] */
+    float        surp_thresh;      /* Biorthogonal write threshold */
+} ScarGpuQw4ScacheParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuQw4ScacheParams) == 64, "ScarGpuQw4ScacheParams must be 64 bytes");
+
+/* Hyper-Connections (hc_count = 4) mixing parameters (32B). */
+typedef struct ScarGpuQw4HcParams {
+    SCAR_ABI_U32 d_model;
+    SCAR_ABI_U32 hc_count;         /* 4 when HC present */
+    SCAR_ABI_U32 hc_lowrank;       /* e.g. 256 */
+    SCAR_ABI_U32 mode;             /* 0=pre_mix, 1=post_inject */
+    SCAR_ABI_U32 pad0;
+    SCAR_ABI_U32 pad1;
+    SCAR_ABI_U32 pad2;
+    SCAR_ABI_U32 pad3;
+} ScarGpuQw4HcParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuQw4HcParams) == 32, "ScarGpuQw4HcParams must be 32 bytes");
+
+/* Unified Qw4 elementwise / 2^E RMS / C1-gate / residual kernel parameters (32B). */
+typedef struct ScarGpuQw4ElemParams {
+    SCAR_ABI_U32 dim;
+    SCAR_ABI_U32 num_groups;
+    SCAR_ABI_U32 group_dim;
+    SCAR_ABI_U32 mode;             /* 0=rms_2e, 1=c1_gate_mul, 2=res_add, 3=moe_accum, 4=zero_buf */
+    SCAR_ABI_U32 aux0;
+    SCAR_ABI_U32 aux1;
+    float        alpha;
+    float        beta;
+} ScarGpuQw4ElemParams;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuQw4ElemParams) == 32, "ScarGpuQw4ElemParams must be 32 bytes");
 
 #undef SCAR_ABI_STATIC_ASSERT
 #undef SCAR_ABI_U64

@@ -1,6 +1,6 @@
 # Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`127` Estado 1 + `24` Estado 2 = `151` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`130` Estado 1 + `24` Estado 2 = `154` símbolos (`0` Estado 3)**
 
 ## Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
@@ -134,6 +134,9 @@
 | `scar_io_write_comparison_png_f32` | `native/include/scar_physics_lab.h` | C11 / C++20 | Wrapper top-down (`flip_y=0`) sobre `scar_io_write_comparison_png_ex_f32` |
 | `scar_resolve_tmpdir` | `native/include/scar_containers.h` | C11 / C++20 | Resolvedor canônico de diretório temporário (`SCAR_TEST_TMPDIR -> /tmp -> TMPDIR -> build/test_tmp`; `scar_container.c` + `scar-qw4-convert` + testes) |
 | `scar_st_le64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Escrita little-endian alignment-safe `uint64_t` (`scar_qw4_containers.c` + `scar-qw4-convert` + testes) |
+| `scar_test_qw4_fill_harmonic` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Gerador harmônico determinístico Zero-Gaussiana compartilhado por Gate 29 (`test_c99_phase0.c`) e Gate 27 (`test_metal_phase1.mm`) |
+| `scar_test_qw4_encode_mat` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Codificador de matriz `SC2DSCAR v2` estendido de teste compartilhado por Gate 29 e Gate 27 |
+| `scar_test_qw4_build_full_fixture` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Construtor de bundle sintético completo Qwen4-SCache (DeltaNet+SCache+MoE+HC4+PLE+BPE+`.uscar v2`) compartilhado por Gate 29 e Gate 27 |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

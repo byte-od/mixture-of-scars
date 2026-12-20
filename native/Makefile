@@ -48,6 +48,7 @@ C99_SRCS := \
     src/c99/scar_scientific_nd_zarr.c \
     src/c99/scar_scientific_scache_proj.c \
     src/c99/scar_qw4_containers.c \
+    src/c99/scar_qw4_engine_cpu.c \
     src/c99/scar_safetensors.c \
     src/physics/scar_deflate_sha256.c \
     src/physics/scar_physics_io.c \
@@ -63,7 +64,7 @@ CUDA_SRCS := \
     src/cuda/scar_scientific_cuda.cu
 
 C99_HDRS   := $(wildcard include/*.h include/*.inc)
-TEST_HDRS  := $(C99_HDRS) tests/scar_test_common.h
+TEST_HDRS  := $(C99_HDRS) tests/scar_test_common.h tests/scar_qw4_test_fixture.h
 METAL_HDRS := $(C99_HDRS) src/metal/scar_metal_loader.h
 CUDA_HDRS  := $(C99_HDRS) src/cuda/scar_cuda_common.cuh
 
@@ -77,17 +78,18 @@ C99_TARGETS := \
     $(BUILD)/test_scar_lean_native
 
 ifeq ($(UNAME_S),Darwin)
-    C99_TARGETS += $(BUILD)/scar-physics-bench_cpu $(BUILD)/test_scar_scientific_adversarial_cpu
+    C99_TARGETS += $(BUILD)/scar-physics-bench_cpu $(BUILD)/scar-qw4-infer_cpu $(BUILD)/test_scar_scientific_adversarial_cpu
     METAL_COMPILER := $(shell xcrun -sdk macosx metal --version >/dev/null 2>&1 && xcrun -sdk macosx -f metal 2>/dev/null)
     METAL_TARGETS := \
         $(if $(METAL_COMPILER),$(BUILD)/scar.metallib,) \
         $(BUILD)/libscar_metal_infer.dylib \
         $(BUILD)/scar_lean_metal \
         $(BUILD)/scar-physics-bench_metal \
+        $(BUILD)/scar-qw4-infer_metal \
         $(BUILD)/test_metal_phase1 \
         $(BUILD)/test_scar_scientific_adversarial_metal
 else
-    C99_TARGETS += $(BUILD)/scar-physics-bench $(BUILD)/test_scar_scientific_adversarial
+    C99_TARGETS += $(BUILD)/scar-physics-bench $(BUILD)/scar-qw4-infer $(BUILD)/test_scar_scientific_adversarial
     METAL_TARGETS :=
 endif
 
@@ -136,11 +138,17 @@ ifeq ($(UNAME_S),Darwin)
 $(BUILD)/scar-physics-bench_cpu: tools/scar_physics_bench.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
 	$(CC) $(CFLAGS_BASE) tools/scar_physics_bench.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
+$(BUILD)/scar-qw4-infer_cpu: tools/scar_qw4_infer.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $(CFLAGS_BASE) tools/scar_qw4_infer.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+
 $(BUILD)/test_scar_scientific_adversarial_cpu: tests/test_scar_scientific_adversarial.c $(TEST_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
 	$(CC) $(CFLAGS_BASE) tests/test_scar_scientific_adversarial.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 else
 $(BUILD)/scar-physics-bench: tools/scar_physics_bench.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
 	$(CC) $(CFLAGS_BASE) tools/scar_physics_bench.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+
+$(BUILD)/scar-qw4-infer: tools/scar_qw4_infer.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $(CFLAGS_BASE) tools/scar_qw4_infer.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
 $(BUILD)/test_scar_scientific_adversarial: tests/test_scar_scientific_adversarial.c $(TEST_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
 	$(CC) $(CFLAGS_BASE) tests/test_scar_scientific_adversarial.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
@@ -150,6 +158,7 @@ c99: $(C99_TARGETS)
 	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/scar_lean_cpu,$(BUILD)/scar_lean)
 ifeq ($(UNAME_S),Darwin)
 	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/scar-physics-bench_cpu,$(BUILD)/scar-physics-bench)
+	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/scar-qw4-infer_cpu,$(BUILD)/scar-qw4-infer)
 	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/test_scar_scientific_adversarial_cpu,$(BUILD)/test_scar_scientific_adversarial)
 endif
 
@@ -158,8 +167,8 @@ $(BUILD)/scar.metallib: src/metal/scar_infer_shaders.metal $(C99_HDRS) | $(BUILD
 	xcrun -sdk macosx metal -fno-fast-math $(INCLUDES) -c src/metal/scar_infer_shaders.metal -o $(BUILD)/scar.air
 	xcrun -sdk macosx metallib $(BUILD)/scar.air -o $@
 
-$(BUILD)/libscar_metal_infer.dylib: src/metal/scar_metal_infer.mm src/metal/scar_scientific_metal.mm $(METAL_HDRS) $(BUILD)/libscar_codec.dylib $(if $(METAL_COMPILER),$(BUILD)/scar.metallib,) | $(BUILD)
-	$(CXX) $(CXXFLAGS_BASE) -fobjc-arc $(METAL_DYLIB_FLAGS) src/metal/scar_metal_infer.mm src/metal/scar_scientific_metal.mm $(BUILD)/libscar_codec.dylib -Wl,-rpath,@loader_path -framework Metal -framework Foundation -o $@
+$(BUILD)/libscar_metal_infer.dylib: src/metal/scar_metal_infer.mm src/metal/scar_scientific_metal.mm src/metal/scar_qw4_metal.mm $(METAL_HDRS) $(BUILD)/libscar_codec.dylib $(if $(METAL_COMPILER),$(BUILD)/scar.metallib,) | $(BUILD)
+	$(CXX) $(CXXFLAGS_BASE) -fobjc-arc $(METAL_DYLIB_FLAGS) src/metal/scar_metal_infer.mm src/metal/scar_scientific_metal.mm src/metal/scar_qw4_metal.mm $(BUILD)/libscar_codec.dylib -Wl,-rpath,@loader_path -framework Metal -framework Foundation -o $@
 
 $(BUILD)/scar_lean_metal: src/cli/scar_lean_main.c $(C99_HDRS) $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
 	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_METAL=1 src/cli/scar_lean_main.c $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $@ $(HOST_LIBS)
@@ -169,6 +178,9 @@ $(BUILD)/test_metal_phase1: tests/test_metal_phase1.mm $(TEST_HDRS) $(BUILD)/lib
 
 $(BUILD)/scar-physics-bench_metal: tools/scar_physics_bench.c $(C99_HDRS) $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
 	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_METAL=1 tools/scar_physics_bench.c $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $@ $(HOST_LIBS)
+
+$(BUILD)/scar-qw4-infer_metal: tools/scar_qw4_infer.c $(C99_HDRS) $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
+	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_METAL=1 tools/scar_qw4_infer.c $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $@ $(HOST_LIBS)
 
 $(BUILD)/test_scar_scientific_adversarial_metal: tests/test_scar_scientific_adversarial.c $(TEST_HDRS) $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
 	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_METAL=1 tests/test_scar_scientific_adversarial.c $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $@ $(HOST_LIBS)
@@ -181,6 +193,7 @@ ifeq ($(METAL_COMPILER),)
 endif
 	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/scar_lean_metal,$(BUILD)/scar_lean)
 	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/scar-physics-bench_metal,$(BUILD)/scar-physics-bench)
+	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/scar-qw4-infer_metal,$(BUILD)/scar-qw4-infer)
 	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/test_scar_scientific_adversarial_metal,$(BUILD)/test_scar_scientific_adversarial)
 endif
 

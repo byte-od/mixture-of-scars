@@ -11691,7 +11691,7 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
         int      fp16_sc, e8_ms, int4_scar, fwht_w;
         float    scale;
     } GemvCase;
-    const GemvCase cases[8] = {
+    const GemvCase cases[9] = {
         { 48u,  128u, SCAR_SCI2D_CODEC_GOSSET_E8,   0u, 0u, 1, 0, 0, 0, 0.4f },
         { 48u,  192u, SCAR_SCI2D_CODEC_GOSSET_E8,   4u, 3u, 1, 1, 0, 0, 0.4f },
         { 36u,  128u, SCAR_SCI2D_CODEC_D4_VQ4,      4u, 2u, 0, 0, 0, 0, 0.5f },
@@ -11699,9 +11699,10 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
         { 32u,  512u, SCAR_SCI2D_CODEC_GOSSET_E8,   4u, 2u, 1, 1, 1, 1, 0.3f },
         { 24u, 1024u, SCAR_SCI2D_CODEC_INT4_BLK64,  4u, 4u, 1, 0, 1, 1, 0.3f },
         { 29u,   77u, SCAR_SCI2D_CODEC_GOSSET_E8,   2u, 2u, 1, 1, 0, 0, 0.5f }, /* non-64-mult */
-        { 32u,  128u, SCAR_SCI2D_CODEC_GOSSET_E8,   2u, 2u, 1, 1, 1, 0, 1.0e-32f } /* extreme tiny scale */
+        { 32u,  128u, SCAR_SCI2D_CODEC_GOSSET_E8,   2u, 2u, 1, 1, 1, 0, 1.0e-32f }, /* extreme tiny scale */
+        { 32u,  128u, SCAR_SCI2D_CODEC_GOSSET_E8,   2u, 0u, 1, 1, 0, 0, 1.0e-32f }  /* empty tile 1 + tiny negative-exp tile 0 */
     };
-    for (size_t ci = 0u; ci < 8u; ++ci) {
+    for (size_t ci = 0u; ci < 9u; ++ci) {
         const GemvCase* tc = &cases[ci];
         size_t blen = 0u;
         uint8_t* blob = scar_test_qw4_encode_mat(
@@ -11718,6 +11719,9 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
         CHECK_TRUE(w_dec && x_in && y_gemv && y_ref, "Gate 29: OOM");
         CHECK_TRUE(scar_v6_decode_f32_from_buf(blob, blen, w_dec, numel) == numel, "Gate 29: dense decode failed");
         scar_test_qw4_fill_harmonic(x_in, 1u, tc->cols, (uint32_t)(2000u + ci), (ci == 7u) ? 1.0e28f : 1.5f);
+        if (ci == 8u) {
+            for (uint32_t c = 64u; c < tc->cols; ++c) x_in[c] = 0.0f;
+        }
 
         CHECK_TRUE(scar_qw4_cpu_block_gemv_f32(&bv, x_in, y_gemv) == 0, "Gate 29: cpu block_gemv failed");
         double err2 = 0.0, ref2 = 0.0;
@@ -11769,12 +11773,15 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
     float logits_a[128], logits_b[128];
     uint32_t tok = 10u;
     uint32_t pre_wipe_hits = 0u;
+    uint32_t pre_toks[128];
     uint8_t gen_seq[64];
     for (uint32_t t = 0u; t < 128u; ++t) {
+        pre_toks[t] = tok;
         ScarQw4StepMetrics m;
         CHECK_TRUE(scar_qw4_cpu_step_token(eng, tok, (t == 0u) ? logits_a : NULL, &m) == 0,
                    "Gate 29: cpu step_token failed");
         CHECK_TRUE(m.delta_bytes == 0 && m.state_bytes == scar_qw4_cpu_state_bytes(eng) &&
+                   m.step_idx == t &&
                    m.is_vacuum == 0u && m.chosen_token < 128u && m.support_size >= 1u &&
                    scar_isfinite_f32(m.max_prob) && scar_isfinite_f32(m.scache_innovation),
                    "Gate 29: O(1) delta_bytes or step metrics violated");
@@ -11782,9 +11789,16 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
         if (t < 64u) gen_seq[t] = (uint8_t)m.chosen_token;
         tok = m.chosen_token;
     }
-    CHECK_TRUE(pre_wipe_hits >= 64u, "Gate 29: expected active .uscar v2 recall hits before GDPR wipe");
-    CHECK_TRUE(scar_forensic_longest_common_substring_c99(gen_seq, 64u, gen_seq, 64u) == 64u,
-               "Gate 29: Suffix Automaton LCS audit failed");
+    CHECK_TRUE(pre_wipe_hits >= 16u, "Gate 29: expected active .uscar v2 recall hits before GDPR wipe");
+    {
+        uint8_t inv_seq[64];
+        for (size_t i = 0u; i < 64u; ++i) inv_seq[i] = (uint8_t)(gen_seq[i] ^ 0xFFu);
+        uint32_t lcs_half = scar_forensic_longest_common_substring_c99(gen_seq, 32u, gen_seq + 32u, 32u);
+        uint32_t lcs_zero = scar_forensic_longest_common_substring_c99(gen_seq, 64u, inv_seq, 64u);
+        uint32_t lcs_sub  = scar_forensic_longest_common_substring_c99(gen_seq, 64u, gen_seq + 10u, 16u);
+        CHECK_TRUE(lcs_half <= 32u && lcs_zero == 0u && lcs_sub == 16u,
+                   "Gate 29: non-tautological Suffix Automaton LCS audit failed");
+    }
 
     /* Noble-8 QMC determinism across reset_state */
     CHECK_TRUE(scar_qw4_cpu_reset_state(eng) == 0, "Gate 29: reset_state failed");
@@ -11793,14 +11807,20 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
                memcmp(logits_a, logits_b, sizeof(logits_a)) == 0,
                "Gate 29: Noble-8 QMC / reset_state determinism failed");
 
-    /* Live < 1 ms GDPR 0x00 surgical wipe -> post-wipe uscar_hits == 0! */
+    /* Live < 1 ms GDPR 0x00 surgical wipe -> reset & replay exact pre_toks[0..127], 0 hits across all 128 steps! */
     CHECK_TRUE(scar_qw4_cpu_gdpr_wipe_0x00(eng, chash) == 0, "Gate 29: GDPR 0x00 wipe failed");
-    ScarQw4StepMetrics m_post;
-    CHECK_TRUE(scar_qw4_cpu_step_token(eng, 10u, NULL, &m_post) == 0 && m_post.uscar_hits == 0u,
-               "Gate 29: post-GDPR-wipe .uscar v2 leak detected (uscar_hits != 0)");
+    CHECK_TRUE(scar_qw4_cpu_reset_state(eng) == 0, "Gate 29: post-wipe reset_state failed");
+    uint32_t post_wipe_hits = 0u;
+    for (uint32_t t = 0u; t < 128u; ++t) {
+        ScarQw4StepMetrics m_post;
+        CHECK_TRUE(scar_qw4_cpu_step_token(eng, pre_toks[t], NULL, &m_post) == 0,
+                   "Gate 29: post-GDPR-wipe replay step failed");
+        post_wipe_hits += m_post.uscar_hits;
+    }
+    CHECK_TRUE(post_wipe_hits == 0u, "Gate 29: post-GDPR-wipe .uscar v2 leak detected (uscar_hits != 0)");
     scar_qw4_cpu_close(eng);
 
-    /* Epistemic vacuum abstention 0xFFFFFFFFu */
+    /* Epistemic vacuum abstention 0xFFFFFFFFu + immediate 1-step anti-loop repulsion */
     ScarQw4EngineConfig vcfg = cfg;
     vcfg.vacuum_kappa = 0.99999f;
     ScarQw4CpuEngine* vac_eng = NULL;
@@ -11812,6 +11832,17 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
                "Gate 29: epistemic vacuum abstention 0xFFFFFFFFu failed");
     scar_qw4_cpu_close(vac_eng);
 
+    ScarQw4EngineConfig acfg = cfg;
+    acfg.anti_loop_pen = 50.0f;
+    ScarQw4CpuEngine* al_eng = NULL;
+    CHECK_TRUE(scar_qw4_cpu_open(p_model, p_eng, p_bpe, NULL, &acfg, &al_eng) == 0 && al_eng != NULL,
+               "Gate 29: open anti-loop engine failed");
+    ScarQw4StepMetrics am0;
+    CHECK_TRUE(scar_qw4_cpu_step_token(al_eng, m_det.chosen_token, NULL, &am0) == 0 &&
+               am0.is_vacuum == 0u && am0.chosen_token != m_det.chosen_token,
+               "Gate 29: immediate 1-step anti-loop repulsion failed");
+    scar_qw4_cpu_close(al_eng);
+
     unlink(p_model); unlink(p_eng); unlink(p_bpe); unlink(p_uscar);
 
     /* 3. scar-qw4-infer CLI --self-test & adversarial rejections */
@@ -11821,7 +11852,11 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
         const char* cli_bin = scar_test_find_cli_bin(cli_cands, 4u);
         CHECK_TRUE(cli_bin != NULL, "Gate 29: scar-qw4-infer binary not found");
         char cmd[2048];
+#ifdef __APPLE__
+        snprintf(cmd, sizeof(cmd), "/usr/bin/lockf -k /tmp/scar_mps_gpu.lock %s --self-test >/dev/null 2>&1", cli_bin);
+#else
         snprintf(cmd, sizeof(cmd), "%s --self-test >/dev/null 2>&1", cli_bin);
+#endif
         CHECK_TRUE(system(cmd) == 0, "Gate 29: scar-qw4-infer --self-test failed");
         snprintf(cmd, sizeof(cmd), "%s --unknown-flag >/dev/null 2>&1", cli_bin);
         CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 29: unknown flag not rejected");

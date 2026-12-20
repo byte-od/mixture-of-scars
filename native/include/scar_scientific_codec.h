@@ -335,6 +335,101 @@ static inline void scar_sci2d_build_gather_params(
                                     : 0u;
 }
 
+/* Single-source fail-closed SC2DSCAR v2 extended Block-GEMV parameter builder (shared by C99, Metal & CUDA).
+ * Rejects unsupported legacy sparse-mask modes (RAW_BYPASS, POPCNT_ZMASK, NEG_ZERO_MASK, ROW_SPIKE_CSR,
+ * ADAPTIVE_D4, POPCNT_NANMASK, BLOCK_MEAN_F16) so orthogonal-adjoint Block-GEMV is 100% exact. */
+static inline int scar_sci2d_build_block_gemv_params(
+    const ScarBlockViewV6* view,
+    ScarGpuBlockGemvParams* out_p
+) {
+    if (view == NULL || out_p == NULL || view->base_ptr == NULL || !view->is_2d ||
+        view->rows == 0u || view->cols == 0u || view->cols > UINT32_MAX - 63u ||
+        view->blocks_per_row == 0u || view->hdr.num_blocks == 0u) {
+        return -1;
+    }
+    if (view->blocks_per_row != ((view->cols + 63u) >> 6) ||
+        (uint64_t)view->rows * (uint64_t)view->blocks_per_row != (uint64_t)view->hdr.num_blocks) {
+        return -1;
+    }
+    if (view->row_m_f16 == NULL || view->row_exp2 == NULL ||
+        view->col_m_f16 == NULL || view->col_exp2 == NULL ||
+        view->codes_u8 == NULL || view->block_scales == NULL) {
+        return -1;
+    }
+    if (view->hdr.codec_mode != SCAR_SCI2D_CODEC_D4_VQ4 &&
+        view->hdr.codec_mode != SCAR_SCI2D_CODEC_GOSSET_E8 &&
+        view->hdr.codec_mode != SCAR_SCI2D_CODEC_INT4_BLK64) {
+        return -1;
+    }
+    if ((view->subflags2d & SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ) == 0u) {
+        return -1;
+    }
+    if ((view->subflags2d & ~SCAR_SCI2D_SUBFLAG_GEMV_SUPPORTED_MASK) != 0u) {
+        return -1;
+    }
+    if (((view->subflags2d & SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) != 0u) &&
+        view->hdr.codec_mode != SCAR_SCI2D_CODEC_GOSSET_E8) {
+        return -1;
+    }
+    uint32_t fwht_w = 64u;
+    if ((view->subflags2d & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) != 0u) {
+        fwht_w = scar_core_sci2d_fwht_wide_width(view->cols);
+        if (fwht_w == 0u) return -1;
+    }
+    uint32_t deq_off    = scar_bv6_u8_offset_or(view, view->row_m_f16, 0u);
+    uint32_t codes_off  = scar_bv6_u8_offset_or(view, view->codes_u8, 0u);
+    uint32_t scales_off = scar_bv6_u8_offset_or(view, view->block_scales, 0u);
+    if (deq_off < 128u || codes_off < 128u || scales_off < 128u) {
+        return -1;
+    }
+    uint32_t shells_off = 0u;
+    if ((view->subflags2d & SCAR_SCI2D_SUBFLAG_E8_MULTISHELL) != 0u) {
+        shells_off = scar_bv6_u8_offset_or(view, view->e8_shells_u16, 0u);
+        if (shells_off < 128u) return -1;
+    }
+    uint32_t sr = view->hdr2d.scar_rank;
+    if (sr > 64u) return -1;
+    if (((view->subflags2d & SCAR_SCI2D_SUBFLAG_INT4_SCAR) != 0u) && sr == 0u) return -1;
+    uint32_t gamma_off = 0u, ta_off = 0u, tb_off = 0u;
+    if (sr > 0u) {
+        gamma_off = scar_bv6_u8_offset_or(view, view->gamma_ranks, 0u);
+        ta_off    = scar_bv6_u8_offset_or(view, view->ta_2bit, 0u);
+        tb_off    = scar_bv6_u8_offset_or(view, view->tb_2bit, 0u);
+        if (gamma_off < 128u || ta_off < 128u || tb_off < 128u) return -1;
+    }
+    uint32_t num_sp = 0u, sp_off = 0u;
+    if ((view->subflags2d & SCAR_SCI2D_SUBFLAG_COL_SPIKE_FP16) != 0u) {
+        num_sp = view->hdr.num_spikes;
+        sp_off = scar_bv6_u8_offset_or(view, view->col_spike_ids, 0u);
+        if (num_sp == 0u || num_sp > view->cols || sp_off < 128u || view->col_spike_vals_f16 == NULL) return -1;
+    }
+    /* Reject negative Gate G0 blocks combined with scar/col-spike (preserves exact block-zeroing contract) */
+    if (sr > 0u || num_sp > 0u) {
+        for (uint32_t b = 0u; b < view->hdr.num_blocks; ++b) {
+            if (scar_bv6_block_scale(view, b) < 0.0f) return -1;
+        }
+    }
+
+    memset(out_p, 0, sizeof(*out_p));
+    out_p->rows           = view->rows;
+    out_p->cols           = view->cols;
+    out_p->blocks_per_row = view->blocks_per_row;
+    out_p->codec_mode     = view->hdr.codec_mode;
+    out_p->subflags2d     = view->subflags2d;
+    out_p->scar_rank      = sr;
+    out_p->fwht_width     = fwht_w;
+    out_p->num_col_spikes = num_sp;
+    out_p->deq_offset     = deq_off;
+    out_p->codes_offset   = codes_off;
+    out_p->shells_offset  = shells_off;
+    out_p->scales_offset  = scales_off;
+    out_p->gamma_offset   = gamma_off;
+    out_p->ta_offset      = ta_off;
+    out_p->tb_offset      = tb_off;
+    out_p->spikes_offset  = sp_off;
+    return 0;
+}
+
 /* Single-source SC2DSCAR v2 GPU batch Block-64 quantize parameter builder (shared by Metal & CUDA) */
 static inline void scar_sci2d_build_quant_params(
     uint32_t num_blocks,

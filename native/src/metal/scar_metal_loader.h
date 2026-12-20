@@ -254,12 +254,16 @@ static inline int scar_metal_commit_and_wait_common(
 }
 
 /* Single-source portable threadgroup clamp to <= 256 aligned to threadExecutionWidth (shared across Metal TUs). */
-static inline NSUInteger scar_metal_clamped_tg_256(id<MTLComputePipelineState> pso) {
-    NSUInteger max_tg = pso ? [pso maxTotalThreadsPerThreadgroup] : (NSUInteger)SCAR_GPU_1D_BLOCK_256;
-    NSUInteger tg = (max_tg < (NSUInteger)SCAR_GPU_1D_BLOCK_256) ? max_tg : (NSUInteger)SCAR_GPU_1D_BLOCK_256;
+static inline NSUInteger scar_metal_clamped_tg(id<MTLComputePipelineState> pso, NSUInteger want) {
+    NSUInteger max_tg = pso ? [pso maxTotalThreadsPerThreadgroup] : want;
+    NSUInteger tg = (max_tg < want) ? max_tg : want;
     NSUInteger sg_w = (pso && [pso threadExecutionWidth] > 0u) ? [pso threadExecutionWidth] : 32u;
     if (tg >= sg_w) tg = (tg / sg_w) * sg_w;
     return (tg > 0u) ? tg : 1u;
+}
+
+static inline NSUInteger scar_metal_clamped_tg_256(id<MTLComputePipelineState> pso) {
+    return scar_metal_clamped_tg(pso, (NSUInteger)SCAR_GPU_1D_BLOCK_256);
 }
 
 /* Single-source Metal compute stage encoder supporting explicit per-buffer offsets (Zero-Sync composable). */

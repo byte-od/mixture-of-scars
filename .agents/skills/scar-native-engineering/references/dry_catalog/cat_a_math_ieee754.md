@@ -1,6 +1,6 @@
 # Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`154` Estado 1 + `21` Estado 2 = `175` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`159` Estado 1 + `22` Estado 2 = `181` símbolos (`0` Estado 3)**
 
 ## Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
@@ -161,6 +161,11 @@
 | `scar_core_isnan_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Predicado bit-exato IEEE-754 de `NaN` FP32 (`scar_isnan_f32` + `scar_core_clamp_qmc_u01_f32`) |
 | `scar_core_f32_to_f16_finite_bits` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Quantizador IEEE-754 binary16 assinalado finito (`±65504`, flush `±0/Inf/NaN -> 0`; `BLOCK_MEAN_F16` + `COL_SPIKE_FP16` + `RAW_FP16`) |
 | `scar_core_f32_to_f16_pos_scale_bits` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Quantizador IEEE-754 binary16 de escala positiva (`<=0/non-finite -> 0`, `>65504 -> 0x7BFF`; `SC2DSCAR v2` + `SCARENG1`) |
+| `scar_core_c1_logistic_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Porta logística $C^1$ puramente algébrica `0.5*(1 + 0.5x/sqrt(1+(0.5x)^2))` (zero `expf(-)`, C99 + Metal MSL Marco 3) |
+| `scar_core_c1_softpos_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Ativação positiva suave $C^1$ `0.5*(x + sqrt(x^2 + (2*ln(2))^2))` imune a cancelamento e overflow (C99 + Metal MSL Marco 3) |
+| `scar_core_c1_decay_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Decaimento algébrico racional `1 / (1 + r + 0.5*r^2)` em `(0, 1]` (zero `expf(-)`, DeltaNet C99 + Metal MSL Marco 3) |
+| `scar_core_c1_exp_rate_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Taxa positiva `2^E` + polinômio grau-4 sem `libm` `expf` para `A_log` DeltaNet (C99 + Metal MSL Marco 3) |
+| `scar_core_qw4_scache_alpha_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Decaimento multi-escala $C^1$ por cabeça `h/H` do `SCache MH` (`scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -186,6 +191,7 @@
 | `scar_sc2_gram_sym_f64` | `native/src/c99/scar_scientific_scache_proj.c` | `native/include/scar_operator_core.h` (se outro módulo C99 calcular Gram simétrico `C @ C^T`) |
 | `scar_dev_spd_cholesky_factor_f64` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (fatoração Cholesky SPD FP64 in-place com piso diagonal, local em `scache_uscar_rrr.cu`) |
 | `scar_dev_spd_cholesky_factor_auto_f64` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (Cholesky SPD FP64 com cálculo automático de piso diagonal, `3×` local em `scache_uscar_rrr.cu`) |
+| `scar_core_qw4_clamp_sal_decay_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_qw4_validate_engine_config`; promover no 2º consumidor direto) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**
