@@ -5441,6 +5441,8 @@ int main(void) {
                 if (scar_test_qw4_build_full_fixture(f_mod.path, f_eng.path, f_bpe.path, f_usc.path, &chash27) == 0) {
                     ScarQw4EngineConfig cfg27;
                     scar_qw4_default_engine_config(&cfg27);
+                    /* Exercise BOTH pre-eviction (t<8) and post-eviction W_fast + Per-KV-Head Biorth (t>=8) */
+                    cfg27.ring_len = 8u;
                     /* Force multi-window ScarMetalZeroCopyFile split (32 KiB windows) */
                     setenv("SCAR_METAL_ZC_WINDOW_BYTES", "32768", 1);
                     ScarQw4CpuEngine*   c27 = nullptr;
@@ -5455,6 +5457,7 @@ int main(void) {
                         uint32_t tok = 12u;
                         uint32_t pre_toks[16] = {};
                         uint32_t m_hits_pre = 0u, c_hits_pre = 0u;
+                        uint32_t evict_innov_hits = 0u;
                         std::vector<float> lc(128u), lm(128u);
                         for (uint32_t t = 0u; t < 16u; ++t) {
                             pre_toks[t] = tok;
@@ -5467,14 +5470,16 @@ int main(void) {
                             if (cs < min_cos_27b) min_cos_27b = cs;
                             if (!(cs > 0.9999) || mc.chosen_token != mm.chosen_token ||
                                 mc.step_idx != t || mm.step_idx != t ||
-                                mm.delta_bytes != 0 || mc.delta_bytes != 0) {
+                                mm.delta_bytes != 0 || mc.delta_bytes != 0 ||
+                                fabsf(mc.scache_innovation - mm.scache_innovation) > 1.0e-3f) {
                                 step_ok = false; break;
                             }
+                            if (t >= cfg27.ring_len && mm.scache_innovation > 0.0f) evict_innov_hits++;
                             c_hits_pre += mc.uscar_hits;
                             m_hits_pre += mm.uscar_hits;
                             tok = mc.chosen_token;
                         }
-                        ok_27b = (step_ok && c_hits_pre >= 1u && c_hits_pre == m_hits_pre);
+                        ok_27b = (step_ok && c_hits_pre >= 1u && c_hits_pre == m_hits_pre && evict_innov_hits >= 4u);
 
                         /* 27c: Coherent < 1 ms GDPR 0x00 wipe on Metal (single-fd MAP_SHARED) -> replay EXACT pre_toks[0..15]! */
                         bool wipe_ok = false, vac_ok = false, al_ok = false;

@@ -95,12 +95,17 @@ struct Qw4MtlLayer {
     uint32_t dn_conv_k      = 0u;
     uint32_t dn_qkv_total   = 0u;
 
-    /* Transplanted QSA -> SCache MH O(1) */
+    /* Transplanted QSA -> Sovereign Native GQA SCache MH O(1) */
     Qw4MtlMatSlot qsa_q, qsa_k, qsa_v, qsa_o;
     Qw4MtlRawSlot qsa_q_norm, qsa_k_norm;
     uint32_t qsa_o_in     = 0u;
     uint32_t qsa_kv_out   = 0u;
     uint32_t qsa_has_gate = 0u;
+    uint32_t qsa_hd       = 0u;
+    uint32_t qsa_n_q      = 0u;
+    uint32_t qsa_n_kv     = 0u;
+    uint32_t qsa_sub_d    = 0u;
+    uint32_t qsa_h_kv_sub = 0u;
 
     /* MoE */
     Qw4MtlRawSlot moe_gate, moe_shared_gate;
@@ -138,7 +143,7 @@ struct Qw4MtlLayer {
     id<MTLBuffer> sc_biorth_v   = nil;
     id<MTLBuffer> sc_biorth_p   = nil;
     id<MTLBuffer> sc_biorth_sal = nil;
-    id<MTLBuffer> sc_meta_buf   = nil; /* uint32_t[4]: ring_pos, ring_valid, biorth_count, as_uint(innov) */
+    id<MTLBuffer> sc_meta_buf   = nil; /* uint32_t[8]: ring_pos, ring_valid, biorth_count, as_uint(innov), evicted_flag */
 
     id<MTLBuffer> ple_conv_ring = nil;
     uint32_t      ple_conv_pos  = 0u;
@@ -332,7 +337,7 @@ struct ScarQw4MetalEngine {
     id<MTLBuffer>         d_work_c    = nil;
     id<MTLBuffer>         d_work_d    = nil;
     id<MTLBuffer>         d_work_e    = nil;
-    id<MTLBuffer>         d_work_sc   = nil; /* [5*D + 8192] */
+    id<MTLBuffer>         d_work_sc   = nil; /* [D + 2*max_sc_kv_out + max_sc_hd + 8192] */
     id<MTLBuffer>         d_uscar_tmp = nil; /* [D] */
     id<MTLBuffer>         d_uscar_hits = nil; /* [1] uint32_t */
     id<MTLBuffer>         d_engram_cat = nil; /* [e_dim] */
@@ -1198,6 +1203,8 @@ int scar_qw4_metal_open(
         /* 7. Validate per-layer topology (exact C99 fail-closed parity) & allocate strictly O(1) GPU state */
         uint64_t state_bytes = 0ULL;
         const uint32_t D = h->d_model;
+        uint32_t max_sc_kv_out = D;
+        uint32_t max_sc_hd     = 64u;
         for (uint32_t l = 0u; l < h->num_layers; ++l) {
             Qw4MtlLayer& ly = eng->layers[l];
 
@@ -1274,25 +1281,36 @@ int scar_qw4_metal_open(
             } else if (any_qsa) {
                 if (!ly.qsa_q.present || !ly.qsa_k.present || !ly.qsa_v.present || !ly.qsa_o.present) goto fail;
                 uint32_t o_in = ly.qsa_o.cols;
+                uint32_t q_out = ly.qsa_q.rows;
                 uint32_t kv_out = ly.qsa_k.rows;
-                if (o_in < D || (o_in % D) != 0u || kv_out == 0u || ly.qsa_v.rows != kv_out) goto fail;
-                if (kv_out != D && (D % kv_out) != 0u) goto fail;
-                if (ly.qsa_q.rows == o_in) ly.qsa_has_gate = 0u;
-                else if (ly.qsa_q.rows == 2u * o_in) ly.qsa_has_gate = 1u;
-                else goto fail;
-                if (ly.qsa_q_norm.present && (o_in % ly.qsa_q_norm.rows) != 0u) goto fail;
-                if (ly.qsa_k_norm.present && (kv_out % ly.qsa_k_norm.rows) != 0u) goto fail;
+                uint32_t qnd = ly.qsa_q_norm.present ? ly.qsa_q_norm.rows : 0u;
+                uint32_t knd = ly.qsa_k_norm.present ? ly.qsa_k_norm.rows : 0u;
+                uint32_t has_gate = 0u, hd = 0u, n_q = 0u, n_kv = 0u, sub_d = 0u, h_kv_sub = 0u;
+                if (scar_qw4_validate_qsa_gqa_geom(
+                        D, q_out, kv_out, ly.qsa_v.rows, o_in, qnd, knd,
+                        &has_gate, &hd, &n_q, &n_kv, &sub_d, &h_kv_sub) != 0) {
+                    goto fail;
+                }
 
-                ly.has_scache = true;
-                ly.qsa_o_in   = o_in;
-                ly.qsa_kv_out = kv_out;
+                ly.has_scache   = true;
+                ly.qsa_o_in     = o_in;
+                ly.qsa_kv_out   = kv_out;
+                ly.qsa_has_gate = has_gate;
+                ly.qsa_hd       = hd;
+                ly.qsa_n_q      = n_q;
+                ly.qsa_n_kv     = n_kv;
+                ly.qsa_sub_d    = sub_d;
+                ly.qsa_h_kv_sub = h_kv_sub;
 
-                uint32_t H = D >> 6;
-                size_t wf_sz = (size_t)H * 64u * 64u * sizeof(float);
-                size_t rk_sz = (size_t)cfg.ring_len * (size_t)D * sizeof(float);
+                size_t wf_sz = 0u, rk_sz = 0u, bk_sz = 0u;
+                if (scar_checked_mul3_sz((size_t)kv_out, (size_t)sub_d, sizeof(float), &wf_sz) != 0 ||
+                    scar_checked_mul3_sz((size_t)cfg.ring_len, (size_t)kv_out, sizeof(float), &rk_sz) != 0 ||
+                    scar_checked_mul3_sz((size_t)cfg.biorth_slots, (size_t)kv_out, sizeof(float), &bk_sz) != 0) {
+                    goto fail;
+                }
                 size_t rs_sz = (size_t)cfg.ring_len * sizeof(float);
-                size_t bk_sz = (size_t)cfg.biorth_slots * (size_t)D * sizeof(float);
                 size_t bs_sz = (size_t)cfg.biorth_slots * sizeof(float);
+                size_t mt_sz = 8u * sizeof(uint32_t);
                 ly.sc_w_fast     = [eng->device newBufferWithLength:(NSUInteger)wf_sz options:shr];
                 ly.sc_ring_k     = [eng->device newBufferWithLength:(NSUInteger)rk_sz options:shr];
                 ly.sc_ring_v     = [eng->device newBufferWithLength:(NSUInteger)rk_sz options:shr];
@@ -1301,7 +1319,7 @@ int scar_qw4_metal_open(
                 ly.sc_biorth_v   = [eng->device newBufferWithLength:(NSUInteger)bk_sz options:shr];
                 ly.sc_biorth_p   = [eng->device newBufferWithLength:(NSUInteger)bk_sz options:shr];
                 ly.sc_biorth_sal = [eng->device newBufferWithLength:(NSUInteger)bs_sz options:shr];
-                ly.sc_meta_buf   = [eng->device newBufferWithLength:4u * sizeof(uint32_t) options:shr];
+                ly.sc_meta_buf   = [eng->device newBufferWithLength:(NSUInteger)mt_sz options:shr];
                 if (!ly.sc_w_fast || !ly.sc_ring_k || !ly.sc_ring_v || !ly.sc_ring_sal ||
                     !ly.sc_biorth_k || !ly.sc_biorth_v || !ly.sc_biorth_p || !ly.sc_biorth_sal || !ly.sc_meta_buf) {
                     goto fail;
@@ -1314,8 +1332,13 @@ int scar_qw4_metal_open(
                 memset([ly.sc_biorth_v contents], 0, bk_sz);
                 memset([ly.sc_biorth_p contents], 0, bk_sz);
                 memset([ly.sc_biorth_sal contents], 0, bs_sz);
-                memset([ly.sc_meta_buf contents], 0, 4u * sizeof(uint32_t));
-                state_bytes += (uint64_t)(wf_sz + 2u * rk_sz + rs_sz + 3u * bk_sz + bs_sz + 16u);
+                memset([ly.sc_meta_buf contents], 0, mt_sz);
+                state_bytes += (uint64_t)(wf_sz + 2u * rk_sz + rs_sz + 3u * bk_sz + bs_sz + mt_sz);
+                if (q_out > max_work_dim) max_work_dim = q_out;
+                if (o_in > max_work_dim) max_work_dim = o_in;
+                if (kv_out > max_work_dim) max_work_dim = kv_out;
+                if (kv_out > max_sc_kv_out) max_sc_kv_out = kv_out;
+                if (hd > max_sc_hd) max_sc_hd = hd;
                 eng->info.scache_layers++;
             }
 
@@ -1420,7 +1443,10 @@ int scar_qw4_metal_open(
         eng->d_work_c  = [eng->device newBufferWithLength:(NSUInteger)((size_t)max_work_dim * sizeof(float)) options:shr];
         eng->d_work_d  = [eng->device newBufferWithLength:(NSUInteger)((size_t)max_work_dim * sizeof(float)) options:shr];
         eng->d_work_e  = [eng->device newBufferWithLength:(NSUInteger)((size_t)max_work_dim * sizeof(float)) options:shr];
-        eng->d_work_sc = [eng->device newBufferWithLength:(NSUInteger)(((size_t)5u * D + 8192u) * sizeof(float)) options:shr];
+        size_t sc_work_elems = (size_t)D + 2u * (size_t)max_sc_kv_out + (size_t)max_sc_hd + 8192u;
+        size_t sc_work_bytes = 0u;
+        if (scar_checked_mul_sz(sc_work_elems, sizeof(float), &sc_work_bytes) != 0) goto fail;
+        eng->d_work_sc = [eng->device newBufferWithLength:(NSUInteger)sc_work_bytes options:shr];
         eng->d_uscar_tmp  = [eng->device newBufferWithLength:(NSUInteger)((size_t)D * sizeof(float)) options:shr];
         eng->d_uscar_hits = [eng->device newBufferWithLength:sizeof(uint32_t) options:shr];
         eng->d_engram_cat = [eng->device newBufferWithLength:(NSUInteger)((size_t)max_e_dim * sizeof(float)) options:shr];
@@ -1742,14 +1768,12 @@ int scar_qw4_metal_step_token(
 
                     qw4_encode_block_gemv(eng, enc, ly.dn_out_proj, eng->d_work_a, 0u, eng->d_sub_out, 0u);
                 } else {
-                    /* Transplanted Sovereign SCache MH O(1) */
+                    /* Transplanted Sovereign Native GQA SCache MH O(1) */
                     if (ly.qsa_has_gate != 0u) {
                         qw4_encode_block_gemv(eng, enc, ly.qsa_q, norm_in, 0u, eng->d_work_e, 0u);
-                        uint32_t qnd = ly.qsa_q_norm.present ? ly.qsa_q_norm.rows : 0u;
-                        uint32_t knd = ly.qsa_k_norm.present ? ly.qsa_k_norm.rows : 0u;
                         ScarGpuQw4ElemParams dep = {};
                         dep.dim       = ly.qsa_o_in;
-                        dep.group_dim = scar_qw4_qsa_head_dim(ly.qsa_o_in, qnd, knd);
+                        dep.group_dim = ly.qsa_hd;
                         dep.mode      = 7u;
                         NSUInteger d_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
                         [enc setComputePipelineState:eng->pso_elem_op];
@@ -1768,16 +1792,19 @@ int scar_qw4_metal_step_token(
 
                     ScarGpuQw4ScacheParams sp = {};
                     sp.d_model      = D;
-                    sp.num_heads    = D >> 6;
+                    sp.h_kv_sub     = ly.qsa_h_kv_sub;
                     sp.q_in_dim     = ly.qsa_o_in;
                     sp.kv_in_dim    = ly.qsa_kv_out;
                     sp.ring_len     = eng->cfg.ring_len;
                     sp.biorth_slots = eng->cfg.biorth_slots;
-                    sp.has_q_gate   = ly.qsa_has_gate;
-                    sp.q_norm_dim   = (ly.qsa_q_norm.present && (ly.qsa_o_in % ly.qsa_q_norm.rows) == 0u) ? ly.qsa_q_norm.rows : 0u;
-                    sp.k_norm_dim   = (ly.qsa_k_norm.present && (ly.qsa_kv_out % ly.qsa_k_norm.rows) == 0u) ? ly.qsa_k_norm.rows : 0u;
+                    sp.sub_d        = ly.qsa_sub_d;
+                    sp.q_norm_dim   = ly.qsa_q_norm.present ? ly.qsa_hd : 0u;
+                    sp.k_norm_dim   = ly.qsa_k_norm.present ? ly.qsa_hd : 0u;
                     sp.has_uscar    = eng->has_uscar ? 1u : 0u;
+                    sp.head_dim     = ly.qsa_hd;
+                    sp.n_q_heads    = ly.qsa_n_q;
                     sp.step_idx     = (uint32_t)eng->step_idx;
+                    sp.n_kv_heads   = ly.qsa_n_kv;
                     sp.sal_decay    = eng->cfg.sal_decay;
                     sp.surp_thresh  = eng->cfg.surp_thresh;
 
@@ -1800,6 +1827,7 @@ int scar_qw4_metal_step_token(
                     [enc setBuffer:ly.sc_biorth_sal offset:0 atIndex:13];
                     [enc setBuffer:eng->d_work_sc offset:0 atIndex:14];
                     [enc setBuffer:ly.sc_meta_buf offset:0 atIndex:15];
+                    [enc setBuffer:eng->d_work_e offset:0 atIndex:16]; /* y_sc[o_in] output (dead after de-interleave) */
                     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_scache_mh), 1, 1)];
 
@@ -1816,7 +1844,7 @@ int scar_qw4_metal_step_token(
                         up.count_hits           = 1u;
                         [enc setComputePipelineState:eng->pso_uscar_query];
                         [enc setBytes:&up length:sizeof(up) atIndex:0];
-                        [enc setBuffer:eng->d_work_sc offset:0 atIndex:1]; /* qu at offset 0 of d_work_sc */
+                        [enc setBuffer:eng->d_work_sc offset:0 atIndex:1]; /* qu_D at offset 0 of d_work_sc */
                         [enc setBuffer:eng->d_e8_lut offset:0 atIndex:2];
                         [enc setBuffer:eng->uscar_buf offset:0 atIndex:3];
                         [enc setBuffer:eng->d_uscar_tmp offset:0 atIndex:4];
@@ -1825,22 +1853,22 @@ int scar_qw4_metal_step_token(
                             threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_uscar_query), 1, 1)];
                     }
 
-                    /* SCache finish: add 0.5*uscar_tmp + broadcast [D -> o_in] + optional C^1 gate */
+                    /* SCache finish: y_sc[o_in] + optional 0.5*uscar_tmp[idx % D] + optional C^1 Q-gate -> d_work_d[o_in] */
                     {
                         ScarGpuQw4ElemParams ep = {};
-                        ep.dim        = D;
-                        ep.num_groups = ly.qsa_o_in / D;
-                        ep.mode       = 5u;
-                        ep.aux0       = eng->has_uscar ? 1u : 0u;
-                        ep.aux1       = ly.qsa_has_gate;
+                        ep.dim       = ly.qsa_o_in;
+                        ep.group_dim = D;
+                        ep.mode      = 5u;
+                        ep.aux0      = eng->has_uscar ? 1u : 0u;
+                        ep.aux1      = ly.qsa_has_gate;
                         NSUInteger e_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
                         [enc setComputePipelineState:eng->pso_elem_op];
                         [enc setBytes:&ep length:sizeof(ep) atIndex:0];
-                        [enc setBuffer:eng->d_work_sc offset:(NSUInteger)((size_t)3u * D * sizeof(float)) atIndex:1]; /* yp */
-                        [enc setBuffer:eng->d_uscar_tmp offset:0 atIndex:2];
-                        [enc setBuffer:eng->d_work_a offset:0 atIndex:3]; /* q_raw */
-                        [enc setBuffer:eng->d_work_d offset:0 atIndex:4]; /* y_o_in */
-                        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)D + e_tg - 1u) / e_tg, 1, 1)
+                        [enc setBuffer:eng->d_work_e offset:0 atIndex:1];     /* y_sc[o_in] */
+                        [enc setBuffer:eng->d_uscar_tmp offset:0 atIndex:2];  /* uscar_tmp[D] */
+                        [enc setBuffer:eng->d_work_a offset:0 atIndex:3];     /* q_raw[2*o_in] */
+                        [enc setBuffer:eng->d_work_d offset:0 atIndex:4];     /* y_o_in[o_in] */
+                        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)ly.qsa_o_in + e_tg - 1u) / e_tg, 1, 1)
                             threadsPerThreadgroup:MTLSizeMake(e_tg, 1, 1)];
                     }
                     qw4_encode_block_gemv(eng, enc, ly.qsa_o, eng->d_work_d, 0u, eng->d_sub_out, 0u);

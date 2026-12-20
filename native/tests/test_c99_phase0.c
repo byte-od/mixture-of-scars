@@ -11773,6 +11773,7 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
     float logits_a[128], logits_b[128];
     uint32_t tok = 10u;
     uint32_t pre_wipe_hits = 0u;
+    uint32_t post_evict_innov_cnt = 0u;
     uint32_t pre_toks[128];
     uint8_t gen_seq[64];
     for (uint32_t t = 0u; t < 128u; ++t) {
@@ -11785,11 +11786,17 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
                    m.is_vacuum == 0u && m.chosen_token < 128u && m.support_size >= 1u &&
                    scar_isfinite_f32(m.max_prob) && scar_isfinite_f32(m.scache_innovation),
                    "Gate 29: O(1) delta_bytes or step metrics violated");
+        if (t < cfg.ring_len) {
+            CHECK_TRUE(m.scache_innovation == 0.0f, "Gate 29: pre-eviction innovation must be 0.0f");
+        } else if (m.scache_innovation > 0.0f) {
+            post_evict_innov_cnt++;
+        }
         pre_wipe_hits += m.uscar_hits;
         if (t < 64u) gen_seq[t] = (uint8_t)m.chosen_token;
         tok = m.chosen_token;
     }
     CHECK_TRUE(pre_wipe_hits >= 16u, "Gate 29: expected active .uscar v2 recall hits before GDPR wipe");
+    CHECK_TRUE(post_evict_innov_cnt >= 32u, "Gate 29: expected active post-eviction W_fast/Biorth innovation");
     {
         uint8_t inv_seq[64];
         for (size_t i = 0u; i < 64u; ++i) inv_seq[i] = (uint8_t)(gen_seq[i] ^ 0xFFu);
@@ -11935,6 +11942,21 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
         bad_ev.head_vocab_sizes[0] = 0;
         CHECK_TRUE(scar_qw4_decode_engram_step_f32(&bad_ev, h_step, dummy_cat) != 0,
                    "Gate 29: decode_engram must reject non-positive head_vocab_sizes");
+        /* Single-source Native GQA validator checks (Qwen4-35B real + absent-norm small kv_out + adversarial rejections) */
+        uint32_t g_gate = 0u, g_hd = 0u, g_nq = 0u, g_nkv = 0u, g_sub = 0u, g_hkv = 0u;
+        CHECK_TRUE(scar_qw4_validate_qsa_gqa_geom(2048u, 8192u, 512u, 512u, 4096u, 256u, 256u,
+                                                  &g_gate, &g_hd, &g_nq, &g_nkv, &g_sub, &g_hkv) == 0 &&
+                   g_gate == 1u && g_hd == 256u && g_nq == 16u && g_nkv == 2u && g_sub == 64u && g_hkv == 8u,
+                   "Gate 29: validate_qsa_gqa_geom Qwen4-35B real geometry failed");
+        CHECK_TRUE(scar_qw4_validate_qsa_gqa_geom(64u, 128u, 32u, 32u, 128u, 0u, 0u,
+                                                  &g_gate, &g_hd, &g_nq, &g_nkv, &g_sub, &g_hkv) == 0 &&
+                   g_gate == 0u && g_hd == 32u && g_nq == 4u && g_nkv == 1u && g_sub == 32u && g_hkv == 1u,
+                   "Gate 29: validate_qsa_gqa_geom absent-norm kv_out=32 failed");
+        CHECK_TRUE(scar_qw4_validate_qsa_gqa_geom(64u, 256u, 32u, 32u, 128u, 32u, 16u, NULL, NULL, NULL, NULL, NULL, NULL) != 0 &&
+                   scar_qw4_validate_qsa_gqa_geom(64u, 256u, 32u, 32u, 128u, 48u, 0u, NULL, NULL, NULL, NULL, NULL, NULL) != 0 &&
+                   scar_qw4_validate_qsa_gqa_geom(64u, 256u, 32u, 32u, 128u, 64u, 0u, NULL, NULL, NULL, NULL, NULL, NULL) != 0 &&
+                   scar_qw4_validate_qsa_gqa_geom(2048u, 4096u, 2048u, 2048u, 4096u, 2048u, 2048u, NULL, NULL, NULL, NULL, NULL, NULL) != 0,
+                   "Gate 29: validate_qsa_gqa_geom failed to reject invalid norms/head_dim");
     }
 
     /* 3. scar-qw4-infer CLI --self-test & adversarial rejections */

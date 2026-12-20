@@ -235,12 +235,13 @@ static inline int scar_test_qw4_build_full_fixture_ex(
         scar_qw4_writer_append_tensor(&wr, scar_qw4_make_tensor_id(1u, SCAR_QW4_SUB_PLE_HEAD_VOCABS), 1u,
                                       SCAR_QW4_TKIND_RAW_I64, SCAR_QW4_SUB_PLE_HEAD_VOCABS, 4u, 1u, 0u,
                                       (const uint8_t*)ple_hvoc, sizeof(ple_hvoc)) != 0 ||
-        scar_test_qw4_append_mat(&wr, 1u, SCAR_QW4_SUB_QSA_Q_PROJ, 2u * D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 2u, 1, 0u, 33u, 0.2f) != 0 ||
-        scar_test_qw4_append_mat(&wr, 1u, SCAR_QW4_SUB_QSA_K_PROJ, D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 0u, 0, 0u, 34u, 0.2f) != 0 ||
-        scar_test_qw4_append_mat(&wr, 1u, SCAR_QW4_SUB_QSA_V_PROJ, D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 0u, 0, 0u, 35u, 0.2f) != 0 ||
-        scar_test_qw4_append_mat(&wr, 1u, SCAR_QW4_SUB_QSA_O_PROJ, D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 2u, 0, 1u, 36u, 0.2f) != 0 ||
-        scar_test_qw4_append_f32(&wr, 1u, SCAR_QW4_SUB_QSA_Q_NORM, 32u, 0.1f) != 0 ||
-        scar_test_qw4_append_f32(&wr, 1u, SCAR_QW4_SUB_QSA_K_NORM, 32u, 0.1f) != 0) {
+        /* Asymmetric GQA QSA matching Qwen4-35B ratio: o_in=2*D (128), kv_out=D/2 (32), hd=16 -> n_q=8, n_kv=2 (4:1 GQA), has_q_gate=1 */
+        scar_test_qw4_append_mat(&wr, 1u, SCAR_QW4_SUB_QSA_Q_PROJ, 4u * D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 2u, 1, 0u, 33u, 0.2f) != 0 ||
+        scar_test_qw4_append_mat(&wr, 1u, SCAR_QW4_SUB_QSA_K_PROJ, D / 2u, D, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 0u, 0, 0u, 34u, 0.2f) != 0 ||
+        scar_test_qw4_append_mat(&wr, 1u, SCAR_QW4_SUB_QSA_V_PROJ, D / 2u, D, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 0u, 0, 0u, 35u, 0.2f) != 0 ||
+        scar_test_qw4_append_mat(&wr, 1u, SCAR_QW4_SUB_QSA_O_PROJ, D, 2u * D, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 2u, 0, 1u, 36u, 0.2f) != 0 ||
+        scar_test_qw4_append_f32(&wr, 1u, SCAR_QW4_SUB_QSA_Q_NORM, 16u, 0.1f) != 0 ||
+        scar_test_qw4_append_f32(&wr, 1u, SCAR_QW4_SUB_QSA_K_NORM, 16u, 0.1f) != 0) {
         scar_qw4_writer_abort(&wr);
         return -1;
     }

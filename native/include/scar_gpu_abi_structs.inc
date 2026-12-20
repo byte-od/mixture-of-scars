@@ -466,22 +466,22 @@ typedef struct ScarGpuMoeExpertSlot {
 } ScarGpuMoeExpertSlot;
 SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuMoeExpertSlot) == 80, "ScarGpuMoeExpertSlot must be 80 bytes");
 
-/* Route 1 Transplanted QSA -> Sovereign SCache MH O(1) GPU step parameters (64B). */
+/* Route 1 Transplanted QSA -> Sovereign Native GQA SCache MH O(1) GPU step parameters (64B). */
 typedef struct ScarGpuQw4ScacheParams {
     SCAR_ABI_U32 d_model;          /* d_bus == d_key == d_model (multiple of 64) */
-    SCAR_ABI_U32 num_heads;        /* d_model / 64 (e.g. 32 for D=2048) */
+    SCAR_ABI_U32 h_kv_sub;         /* kv_in_dim / sub_d (number of W_fast sub_d x sub_d blocks) */
     SCAR_ABI_U32 q_in_dim;         /* o_proj.cols (e.g. 4096 or D) */
     SCAR_ABI_U32 kv_in_dim;        /* k_proj.rows (e.g. 512 or D) */
     SCAR_ABI_U32 ring_len;         /* Fixed SlidingRing capacity (<= 64) */
     SCAR_ABI_U32 biorth_slots;     /* Fixed BiorthogonalDualWheel capacity (<= 64) */
-    SCAR_ABI_U32 has_q_gate;       /* 1 iff q_proj.rows == 2 * q_in_dim */
-    SCAR_ABI_U32 q_norm_dim;       /* 0 if absent, else q_norm.rows dividing q_in_dim */
-    SCAR_ABI_U32 k_norm_dim;       /* 0 if absent, else k_norm.rows dividing kv_in_dim */
+    SCAR_ABI_U32 sub_d;            /* W_fast block dim in [1..64] dividing head_dim */
+    SCAR_ABI_U32 q_norm_dim;       /* 0 if absent, else head_dim */
+    SCAR_ABI_U32 k_norm_dim;       /* 0 if absent, else head_dim */
     SCAR_ABI_U32 has_uscar;        /* 1 iff .uscar v2 attached */
-    SCAR_ABI_U32 ring_pos;         /* Circular write cursor */
-    SCAR_ABI_U32 biorth_count;     /* Current filled biorth slots <= biorth_slots */
+    SCAR_ABI_U32 head_dim;         /* Validated GQA head_dim in [1..1024] */
+    SCAR_ABI_U32 n_q_heads;        /* q_in_dim / head_dim */
     SCAR_ABI_U32 step_idx;         /* Current token step */
-    SCAR_ABI_U32 ring_valid;       /* min(step_idx, ring_len) */
+    SCAR_ABI_U32 n_kv_heads;       /* kv_in_dim / head_dim (divides n_q_heads) */
     float        sal_decay;        /* Clamped in [0.9, 0.99999] */
     float        surp_thresh;      /* Biorthogonal write threshold */
 } ScarGpuQw4ScacheParams;

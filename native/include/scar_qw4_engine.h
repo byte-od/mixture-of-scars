@@ -166,6 +166,65 @@ static inline uint32_t scar_qw4_qsa_head_dim(uint32_t o_in, uint32_t q_norm_dim,
     return ((o_in % 64u) == 0u) ? 64u : o_in;
 }
 
+/* Single-source fail-closed validator for QSA -> Sovereign Native GQA SCache MH O(1) geometry.
+ * Enforces exact head_dim / GQA divisibility, 1 <= head_dim <= 1024, sub_d <= 64 dividing head_dim,
+ * q_out == o_in || q_out == 2*o_in, and o_in >= d_model (multiple of d_model) for .uscar v2 projection. */
+static inline int scar_qw4_validate_qsa_gqa_geom(
+    uint32_t d_model,
+    uint32_t q_out,
+    uint32_t k_out,
+    uint32_t v_out,
+    uint32_t o_in,
+    uint32_t q_norm_dim,
+    uint32_t k_norm_dim,
+    uint32_t* out_has_gate,
+    uint32_t* out_hd,
+    uint32_t* out_n_q,
+    uint32_t* out_n_kv,
+    uint32_t* out_sub_d,
+    uint32_t* out_h_kv_sub
+) {
+    if (d_model < 64u || (d_model & 63u) != 0u) return -1;
+    if (o_in < d_model || (o_in % d_model) != 0u || o_in > 65536u) return -1;
+    if (k_out == 0u || v_out != k_out || k_out > o_in || (o_in % k_out) != 0u) return -1;
+    uint32_t has_gate = 0u;
+    if (q_out == o_in) has_gate = 0u;
+    else if (q_out == 2u * o_in) has_gate = 1u;
+    else return -1;
+    if (q_norm_dim > 0u && ((o_in % q_norm_dim) != 0u || (k_out % q_norm_dim) != 0u)) return -1;
+    if (k_norm_dim > 0u && ((o_in % k_norm_dim) != 0u || (k_out % k_norm_dim) != 0u)) return -1;
+    if (q_norm_dim > 0u && k_norm_dim > 0u && q_norm_dim != k_norm_dim) return -1;
+    uint32_t hd = 0u;
+    if (q_norm_dim > 0u || k_norm_dim > 0u) {
+        hd = scar_qw4_qsa_head_dim(o_in, q_norm_dim, k_norm_dim);
+    } else if ((o_in % 64u) == 0u && (k_out % 64u) == 0u) {
+        hd = scar_qw4_qsa_head_dim(o_in, 0u, 0u);
+    } else {
+        uint32_t cap = (k_out < 64u) ? k_out : 64u;
+        for (uint32_t cand = cap; cand >= 1u; --cand) {
+            if ((o_in % cand) == 0u && (k_out % cand) == 0u) { hd = cand; break; }
+        }
+    }
+    if (hd == 0u || hd > 1024u || (o_in % hd) != 0u || (k_out % hd) != 0u) return -1;
+    uint32_t n_q  = o_in / hd;
+    uint32_t n_kv = k_out / hd;
+    if (n_kv == 0u || n_q < n_kv || (n_q % n_kv) != 0u) return -1;
+    uint32_t sub_d = 1u;
+    uint32_t scap = (hd < 64u) ? hd : 64u;
+    for (uint32_t s = scap; s >= 1u; --s) {
+        if ((hd % s) == 0u) { sub_d = s; break; }
+    }
+    uint32_t h_kv_sub = k_out / sub_d;
+    if (h_kv_sub == 0u) return -1;
+    if (out_has_gate) *out_has_gate = has_gate;
+    if (out_hd)       *out_hd       = hd;
+    if (out_n_q)      *out_n_q      = n_q;
+    if (out_n_kv)     *out_n_kv     = n_kv;
+    if (out_sub_d)    *out_sub_d    = sub_d;
+    if (out_h_kv_sub) *out_h_kv_sub = h_kv_sub;
+    return 0;
+}
+
 /* Single-source O(1) SCARENG1 multi-head N-gram decode into out_cat[num_heads * row_dim] (shared by C99 & Metal).
  * Matches official Qwen4MoeTextNGramEmbedding: heads split across orders 2..ngram_size, head_seed = 0. */
 static inline int scar_qw4_decode_engram_step_f32(
