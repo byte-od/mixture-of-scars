@@ -15401,9 +15401,466 @@ static void run_gate11_21e_wave7a4_e8_uvv_cuda(void) {
                 ok_e4_uvv_100sm ? 1 : 0, ok_e5_budget_e2e ? 1 : 0);
 }
 
+static void run_gate11_22a_wave7b1_1slice_fp16_cuda(void) {
+    bool ok_a1_api_infer  = true;
+    bool ok_a2_e8_shapes  = true;
+    bool ok_a3_e8_mixed   = true;
+    bool ok_a4_uvv_1slice = true;
+    bool ok_a5_e2e_train  = true;
+
+    const char* seed = "Wave 7B-1 Sovereign 1-Slice FP16+2^E cp.async + ldmatrix + mma.sync.m16n8k16 Zero-Sync Auto-Fallback!";
+    const size_t seed_len = strlen(seed);
+
+    /* 11.22a-1: API fail-closed on NULL / invalid / crystal + 0.0-ULP inference isolation */
+    {
+        char p_crys[512];
+        ScarEngineConfig cfg;
+        scar_default_config(&cfg, 128u);
+        cfg.d_key = 128u; cfg.num_subspaces = 2u; cfg.enable_scache_mh = 1u; cfg.num_mem_stages = 2u;
+        cfg.num_cycles = 2u; cfg.base_rank = 4u; cfg.scar_rank = 8u;
+        cfg.num_mos_experts = 8u; cfg.mos_top_k = 2u; cfg.mos_rank = 4u;
+        cfg.enable_mos_dual_cone = 1u;
+
+        if (scar_titan_cuda_set_fast_1slice(nullptr, 1u) == 0 ||
+            scar_make_tmp_path(p_crys, sizeof(p_crys), "g1122a_crys.sfield.scar") != 0 ||
+            scar_build_crystal_model_v9(p_crys, &cfg, reinterpret_cast<const uint8_t*>(seed), seed_len) != 0) {
+            ok_a1_api_infer = false;
+        } else {
+            ScarTitanCudaEngine* ec = nullptr;
+            ScarTitanCudaEngine* ep = nullptr;
+            if (scar_titan_cuda_load_crystal_mmap(p_crys, nullptr, &ec) != 0 || !ec ||
+                scar_titan_cuda_load_plastic_v9(p_crys, nullptr, 4u, 0u, &ep) != 0 || !ep) {
+                ok_a1_api_infer = false;
+            } else {
+                /* Crystal engine MUST reject enable=1u fail-closed, accept 0u; plastic MUST reject enable=2u */
+                if (scar_titan_cuda_set_fast_1slice(ec, 1u) == 0 ||
+                    scar_titan_cuda_set_fast_1slice(ec, 0u) != 0 ||
+                    scar_titan_cuda_set_fast_1slice(ep, 2u) == 0 ||
+                    scar_titan_cuda_set_fast_1slice(ep, 1u) != 0) {
+                    ok_a1_api_infer = false;
+                }
+                /* Inference forward_sequence MUST be 0.0-ULP bitwise identical regardless of fast_1slice! */
+                if (ok_a1_api_infer) {
+                    const uint32_t B = 2u, T = 32u;
+                    const size_t log_n = (size_t)B * T * (size_t)cfg.vocab_size;
+                    std::vector<uint8_t> seq((size_t)B * T);
+                    for (size_t i = 0u; i < seq.size(); ++i) seq[i] = (uint8_t)seed[i % seed_len];
+                    std::vector<float> l0(log_n, 0.0f), l1(log_n, 0.0f);
+                    ScarBusStateO1 s0 = {}, s1 = {};
+                    if (scar_titan_cuda_bus_state_init(ep, B, &s0) != 0 ||
+                        scar_titan_cuda_bus_state_init(ep, B, &s1) != 0) {
+                        ok_a1_api_infer = false;
+                    } else {
+                        int rc0 = scar_titan_cuda_set_fast_1slice(ep, 0u);
+                        int rf0 = scar_titan_cuda_forward_sequence(ep, &s0, seq.data(), B, T, l0.data(), nullptr, nullptr, nullptr);
+                        int rc1 = scar_titan_cuda_set_fast_1slice(ep, 1u);
+                        int rf1 = scar_titan_cuda_forward_sequence(ep, &s1, seq.data(), B, T, l1.data(), nullptr, nullptr, nullptr);
+                        float max_d = 0.0f;
+                        for (size_t i = 0u; i < log_n; ++i) {
+                            float d = fabsf(l0[i] - l1[i]);
+                            if (d > max_d) max_d = d;
+                        }
+                        if (rc0 != 0 || rf0 != 0 || rc1 != 0 || rf1 != 0 || max_d != 0.0f) {
+                            ok_a1_api_infer = false;
+                        }
+                    }
+                    scar_titan_cuda_bus_state_free(&s0);
+                    scar_titan_cuda_bus_state_free(&s1);
+                }
+            }
+            if (ec) scar_titan_cuda_free(ec);
+            if (ep) scar_titan_cuda_free(ep);
+            unlink(p_crys);
+        }
+    }
+
+    /* 11.22a-2: E8 Forward & Backward fast_1slice=1 vs 0 across O>I (O<=2I prepack), O%8!=0 (UseDyPrepack=false),
+     *           r_s=19 (r_s%4!=0), r_tot=44 (>32 unstaged), and unaligned d_x_rot_scratch! */
+    {
+        struct ShapeCase { int N, O, I, rs, rf; bool unaligned_rot; };
+        const ShapeCase cases[] = {
+            {193, 192, 128, 19,  8, false}, /* O > I & O <= 2*I -> 1-slice dy prepack + staged epi! */
+            {150,  71, 128, 40,  4, false}, /* O % 8 != 0 -> UseDyPrepack=false dual-row + unstaged epi! */
+            {137, 128, 128,  8,  0, true }  /* 4B-aligned (non-16B) x_rot_scratch -> safe fallback! */
+        };
+        for (size_t ci = 0u; ci < sizeof(cases) / sizeof(cases[0]) && ok_a2_e8_shapes; ++ci) {
+            const int N = cases[ci].N, O = cases[ci].O, I = cases[ci].I;
+            const int RS = cases[ci].rs, RF = cases[ci].rf;
+            const int ng = I >> 3, nb = I >> 6;
+            const size_t i_q = (size_t)scar_ternary_row_bytes((uint32_t)I);
+            const size_t r_q = (size_t)scar_ternary_row_bytes((uint32_t)RS);
+
+            std::vector<float> hx((size_t)N * I), hdy((size_t)N * O), hsgn(I);
+            std::vector<uint8_t> hcd((size_t)O * ng), hta((size_t)RS * i_q, 0u), htb((size_t)O * r_q, 0u);
+            std::vector<uint16_t> hsh((size_t)O * nb);
+            std::vector<__half> hbp((size_t)O * (size_t)(RF > 0 ? RF : 1)), hap((size_t)(RF > 0 ? RF : 1) * I);
+            scar_build_harmonic_unit_frame_f32(hx.data(), N, I, 112201ULL + ci);
+            scar_build_harmonic_unit_frame_f32(hdy.data(), N, O, 112211ULL + ci);
+            const float* cs64 = scar_get_canonical_signs64();
+            for (int c = 0; c < I; ++c) hsgn[c] = cs64[c & 63];
+            for (int o = 0; o < O; ++o) {
+                for (int g = 0; g < ng; ++g) hcd[(size_t)o * ng + g] = ((o + g) % 13 == 0) ? 0u : (uint8_t)(1u + ((o * 31 + g * 19) % 240));
+                for (int b = 0; b < nb; ++b) {
+                    uint8_t sh8[8];
+                    for (int k = 0; k < 8; ++k) sh8[k] = (hcd[(size_t)o * ng + (size_t)(b * 8 + k)] != 0u) ? (uint8_t)((o + b + k) & 3) : 0u;
+                    hsh[(size_t)o * nb + b] = scar_core_e8_ms_pack_blk64(sh8);
+                }
+                for (size_t k = 0; k < r_q; ++k) htb[(size_t)o * r_q + k] = (uint8_t)(((o * 7 + (int)k * 11) % 3) | ((((o + (int)k) % 3) << 2)));
+                for (int rf = 0; rf < RF; ++rf) hbp[(size_t)o * RF + rf] = __float2half_rn(0.15f * sinf((float)(o * 5 + rf + 1)));
+            }
+            for (int r = 0; r < RS; ++r) {
+                for (size_t k = 0; k < i_q; ++k) hta[(size_t)r * i_q + k] = (uint8_t)(((r * 5 + (int)k * 13) % 3) | ((((r + (int)k) % 3) << 4)));
+            }
+            for (int rf = 0; rf < RF; ++rf) {
+                for (int c = 0; c < I; ++c) hap[(size_t)rf * I + c] = __float2half_rn(0.12f * cosf((float)(rf * 7 + c + 1)));
+            }
+
+            float *d_x = nullptr, *d_dy = nullptr, *d_sgn = nullptr, *d_y0 = nullptr, *d_y1 = nullptr;
+            float *d_dx0 = nullptr, *d_dx1 = nullptr, *d_rot = nullptr, *d_xa = nullptr;
+            uint8_t *d_cd = nullptr, *d_ta = nullptr, *d_tb = nullptr;
+            uint16_t* d_sh = nullptr;
+            __half *d_bp = nullptr, *d_ap = nullptr;
+            size_t xa_fl = (size_t)N * (size_t)scar_op_xa_scratch_per_row_floats((uint32_t)(RS + RF));
+            cudaMalloc(&d_x, hx.size() * sizeof(float));
+            cudaMalloc(&d_dy, hdy.size() * sizeof(float));
+            cudaMalloc(&d_sgn, hsgn.size() * sizeof(float));
+            cudaMalloc(&d_y0, (size_t)N * O * sizeof(float));
+            cudaMalloc(&d_y1, (size_t)N * O * sizeof(float));
+            cudaMalloc(&d_dx0, (size_t)N * I * sizeof(float));
+            cudaMalloc(&d_dx1, (size_t)N * I * sizeof(float));
+            cudaMalloc(&d_rot, ((size_t)N * (size_t)(I > O ? I : O) + 16u) * sizeof(float));
+            cudaMalloc(&d_xa, xa_fl * sizeof(float));
+            cudaMalloc(&d_cd, hcd.size());
+            cudaMalloc(&d_sh, hsh.size() * sizeof(uint16_t));
+            cudaMalloc(&d_ta, hta.size());
+            cudaMalloc(&d_tb, htb.size());
+            if (RF > 0) {
+                cudaMalloc(&d_bp, hbp.size() * sizeof(__half));
+                cudaMalloc(&d_ap, hap.size() * sizeof(__half));
+                cudaMemcpy(d_bp, hbp.data(), hbp.size() * sizeof(__half), cudaMemcpyHostToDevice);
+                cudaMemcpy(d_ap, hap.data(), hap.size() * sizeof(__half), cudaMemcpyHostToDevice);
+            }
+            cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_dy, hdy.data(), hdy.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_sgn, hsgn.data(), hsgn.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_cd, hcd.data(), hcd.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_sh, hsh.data(), hsh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_ta, hta.data(), hta.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_tb, htb.data(), htb.size(), cudaMemcpyHostToDevice);
+
+            float* d_rot_arg = cases[ci].unaligned_rot ? (d_rot + 1) : d_rot;
+            int rf0 = cuda_e8_fwht64_vernier_ternary_gemm_fwd(
+                d_x, d_cd, nullptr, 0u, d_ta, d_tb, d_bp, d_ap, d_sgn, nullptr, 0.9f, 0.35f,
+                d_y0, d_rot_arg, d_xa, N, O, I, RS, RF, 0, nullptr, d_sh, 0
+            );
+            int rf1 = cuda_e8_fwht64_vernier_ternary_gemm_fwd(
+                d_x, d_cd, nullptr, 0u, d_ta, d_tb, d_bp, d_ap, d_sgn, nullptr, 0.9f, 0.35f,
+                d_y1, d_rot_arg, d_xa, N, O, I, RS, RF, 0, nullptr, d_sh, 1
+            );
+            int rb0 = cuda_e8_fwht64_vernier_ternary_gemm_bwd_x(
+                d_dy, d_cd, nullptr, 0u, d_ta, d_tb, d_bp, d_ap, d_sgn, nullptr, 0.9f, 0.35f,
+                d_dx0, d_rot_arg, d_xa, N, O, I, RS, RF, 0, nullptr, d_sh, 0
+            );
+            int rb1 = cuda_e8_fwht64_vernier_ternary_gemm_bwd_x(
+                d_dy, d_cd, nullptr, 0u, d_ta, d_tb, d_bp, d_ap, d_sgn, nullptr, 0.9f, 0.35f,
+                d_dx1, d_rot_arg, d_xa, N, O, I, RS, RF, 0, nullptr, d_sh, 1
+            );
+            cudaDeviceSynchronize();
+            std::vector<float> hy0((size_t)N * O), hy1((size_t)N * O), hdx0((size_t)N * I), hdx1((size_t)N * I);
+            cudaMemcpy(hy0.data(), d_y0, hy0.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(hy1.data(), d_y1, hy1.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(hdx0.data(), d_dx0, hdx0.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(hdx1.data(), d_dx1, hdx1.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+            double cf = scar_test_cos_strict_f64(hy0.data(), hy1.data(), hy0.size());
+            double cb = scar_test_cos_strict_f64(hdx0.data(), hdx1.data(), hdx0.size());
+            if (rf0 != 0 || rf1 != 0 || rb0 != 0 || rb1 != 0 ||
+                !scar_test_all_finite_f32(hy1.data(), hy1.size()) ||
+                !scar_test_all_finite_f32(hdx1.data(), hdx1.size()) ||
+                !(cf > 0.9999) || !(cb > 0.9999)) {
+                ok_a2_e8_shapes = false;
+            }
+            cudaFree(d_x); cudaFree(d_dy); cudaFree(d_sgn); cudaFree(d_y0); cudaFree(d_y1);
+            cudaFree(d_dx0); cudaFree(d_dx1); cudaFree(d_rot); cudaFree(d_xa);
+            cudaFree(d_cd); cudaFree(d_sh); cudaFree(d_ta); cudaFree(d_tb);
+            if (d_bp) cudaFree(d_bp);
+            if (d_ap) cudaFree(d_ap);
+        }
+    }
+
+    /* 11.22a-3: Mixed-scale EXT + FWHT cancellation + ragged d_N_active cutting [0..64) & [64..128) + NaN poison */
+    {
+        const int N = 160, O = 128, I = 128, ng = I >> 3, nb = I >> 6;
+        std::vector<float> hx((size_t)N * I), hdy((size_t)N * O), hsgn(I);
+        std::vector<uint8_t> hcd((size_t)O * ng);
+        std::vector<uint16_t> hsh((size_t)O * nb);
+        scar_build_harmonic_unit_frame_f32(hx.data(), N, I, 112231ULL);
+        scar_build_harmonic_unit_frame_f32(hdy.data(), N, O, 112232ULL);
+        const float* cs64 = scar_get_canonical_signs64();
+        for (int c = 0; c < I; ++c) hsgn[c] = cs64[c & 63];
+        for (int o = 0; o < O; ++o) {
+            for (int g = 0; g < ng; ++g) hcd[(size_t)o * ng + g] = (uint8_t)(1u + ((o * 17 + g * 23) % 240));
+            for (int b = 0; b < nb; ++b) {
+                uint8_t sh8[8] = {0u, 1u, 2u, 3u, 1u, 2u, 3u, 0u};
+                hsh[(size_t)o * nb + b] = scar_core_e8_ms_pack_blk64(sh8);
+            }
+        }
+        /* Row 10: extreme mixed-scale contrast > 2^11; Row 70 (upper half of tile 0): extreme contrast > 2^11;
+         * Row 5: FWHT cancellation (< 2^-11 in second 64-block vs first 64-block) */
+        hx[(size_t)10 * I + 0] = 1.0e18f; hx[(size_t)10 * I + 64] = 1.0e-2f;
+        hx[(size_t)70 * I + 0] = 1.0e16f; hx[(size_t)70 * I + 64] = 1.0e-2f;
+        for (int c = 0; c < 64; ++c) hx[(size_t)5 * I + c] = 1.0f * hsgn[c];
+        for (int c = 64; c < 128; ++c) hx[(size_t)5 * I + c] = 1.0e-5f * hsgn[c];
+        hdy[(size_t)10 * O + 0] = 1.0e18f; hdy[(size_t)10 * O + 64] = 1.0e-2f;
+        hdy[(size_t)70 * O + 0] = 1.0e16f; hdy[(size_t)70 * O + 64] = 1.0e-2f;
+
+        float *d_x = nullptr, *d_dy = nullptr, *d_sgn = nullptr, *d_y0 = nullptr, *d_y1 = nullptr;
+        float *d_dx0 = nullptr, *d_dx1 = nullptr, *d_rot = nullptr, *d_xa = nullptr;
+        uint8_t* d_cd = nullptr; uint16_t* d_sh = nullptr; uint32_t* d_nact = nullptr;
+        cudaMalloc(&d_x, hx.size() * sizeof(float));
+        cudaMalloc(&d_dy, hdy.size() * sizeof(float));
+        cudaMalloc(&d_sgn, hsgn.size() * sizeof(float));
+        cudaMalloc(&d_y0, (size_t)N * O * sizeof(float));
+        cudaMalloc(&d_y1, (size_t)N * O * sizeof(float));
+        cudaMalloc(&d_dx0, (size_t)N * I * sizeof(float));
+        cudaMalloc(&d_dx1, (size_t)N * I * sizeof(float));
+        cudaMalloc(&d_rot, (size_t)N * I * sizeof(float));
+        cudaMalloc(&d_xa, (size_t)N * (size_t)scar_op_xa_scratch_per_row_floats(0u) * sizeof(float));
+        cudaMalloc(&d_cd, hcd.size());
+        cudaMalloc(&d_sh, hsh.size() * sizeof(uint16_t));
+        cudaMalloc(&d_nact, sizeof(uint32_t));
+        cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_dy, hdy.data(), hdy.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_sgn, hsgn.data(), hsgn.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_cd, hcd.data(), hcd.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(d_sh, hsh.data(), hsh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+
+        const uint32_t act_cases[] = {40u, 95u}; /* 40 cuts inside [0..64), 95 cuts inside [64..128) */
+        for (size_t ai = 0u; ai < 2u && ok_a3_e8_mixed; ++ai) {
+            const uint32_t n_act = act_cases[ai];
+            cudaMemcpy(d_nact, &n_act, sizeof(uint32_t), cudaMemcpyHostToDevice);
+            std::vector<float> nan_y((size_t)N * O, NAN), nan_dx((size_t)N * I, NAN);
+            cudaMemcpy(d_y1, nan_y.data(), nan_y.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_dx1, nan_dx.data(), nan_dx.size() * sizeof(float), cudaMemcpyHostToDevice);
+
+            int rf0 = cuda_e8_fwht64_vernier_ternary_gemm_fwd(d_x, d_cd, nullptr, 0u, nullptr, nullptr, nullptr, nullptr, d_sgn, nullptr, 1.0f, 0.0f, d_y0, d_rot, d_xa, N, O, I, 0, 0, 0, d_nact, d_sh, 0);
+            int rf1 = cuda_e8_fwht64_vernier_ternary_gemm_fwd(d_x, d_cd, nullptr, 0u, nullptr, nullptr, nullptr, nullptr, d_sgn, nullptr, 1.0f, 0.0f, d_y1, d_rot, d_xa, N, O, I, 0, 0, 0, d_nact, d_sh, 1);
+            int rb0 = cuda_e8_fwht64_vernier_ternary_gemm_bwd_x(d_dy, d_cd, nullptr, 0u, nullptr, nullptr, nullptr, nullptr, d_sgn, nullptr, 1.0f, 0.0f, d_dx0, d_rot, d_xa, N, O, I, 0, 0, 0, d_nact, d_sh, 0);
+            int rb1 = cuda_e8_fwht64_vernier_ternary_gemm_bwd_x(d_dy, d_cd, nullptr, 0u, nullptr, nullptr, nullptr, nullptr, d_sgn, nullptr, 1.0f, 0.0f, d_dx1, d_rot, d_xa, N, O, I, 0, 0, 0, d_nact, d_sh, 1);
+            cudaDeviceSynchronize();
+            std::vector<float> hy0((size_t)N * O), hy1((size_t)N * O), hdx0((size_t)N * I), hdx1((size_t)N * I);
+            cudaMemcpy(hy0.data(), d_y0, hy0.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(hy1.data(), d_y1, hy1.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(hdx0.data(), d_dx0, hdx0.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(hdx1.data(), d_dx1, hdx1.size() * sizeof(float), cudaMemcpyDeviceToHost);
+            if (rf0 != 0 || rf1 != 0 || rb0 != 0 || rb1 != 0 ||
+                !scar_test_all_finite_f32(hy1.data(), hy1.size()) ||
+                !scar_test_all_finite_f32(hdx1.data(), hdx1.size())) {
+                ok_a3_e8_mixed = false;
+                break;
+            }
+            /* Every inactive row [n_act .. N) MUST be exact 0.0f (zero NaN poison survivors!) */
+            for (int r = (int)n_act; r < N && ok_a3_e8_mixed; ++r) {
+                for (int c = 0; c < O; ++c) if (hy1[(size_t)r * O + c] != 0.0f) ok_a3_e8_mixed = false;
+                for (int c = 0; c < I; ++c) if (hdx1[(size_t)r * I + c] != 0.0f) ok_a3_e8_mixed = false;
+            }
+            /* Exact fallback rows (10 and 70 if active) must match 2-slice Dekker to < 1e-4 relative error! */
+            auto check_row_close = [&](const std::vector<float>& a, const std::vector<float>& b, int row, int cols, double tol) -> bool {
+                double err2 = 0.0, ref2 = 0.0;
+                for (int c = 0; c < cols; ++c) {
+                    double da = (double)a[(size_t)row * cols + c];
+                    double db = (double)b[(size_t)row * cols + c];
+                    err2 += (da - db) * (da - db);
+                    ref2 += da * da;
+                }
+                return (ref2 > 0.0) && (sqrt(err2 / ref2) < tol);
+            };
+            if (!check_row_close(hy0, hy1, 10, O, 1e-4) || !check_row_close(hdx0, hdx1, 10, I, 1e-4) ||
+                !check_row_close(hy0, hy1, 5, O, 1e-3) || !check_row_close(hy0, hy1, 0, O, 1e-3)) {
+                ok_a3_e8_mixed = false;
+            }
+            if (n_act > 70u && (!check_row_close(hy0, hy1, 70, O, 1e-4) || !check_row_close(hdx0, hdx1, 70, I, 1e-4))) {
+                ok_a3_e8_mixed = false;
+            }
+        }
+        cudaFree(d_x); cudaFree(d_dy); cudaFree(d_sgn); cudaFree(d_y0); cudaFree(d_y1);
+        cudaFree(d_dx0); cudaFree(d_dx1); cudaFree(d_rot); cudaFree(d_xa);
+        cudaFree(d_cd); cudaFree(d_sh); cudaFree(d_nact);
+    }
+
+    /* 11.22a-4: UVV tile_grad_prepack_1slice across BOTH N=256 (mat_t_kernel, sn=1, split_k=1) AND
+     *           N=4096 (mat_t_emit_kernel sn=8 + 128x128 Split-K + quadrant-only EXT paired_128 XOR + NaN-poisoned scratch + n_act=0) */
+    {
+        const int uvv_n_cases[] = {256, 4096};
+        for (size_t ui = 0u; ui < 2u && ok_a4_uvv_1slice; ++ui) {
+            const int N = uvv_n_cases[ui], O = 192, I = 192, RS = 8, RF = 0;
+            const int ng = I >> 3, nb = I >> 6;
+            const size_t i_q = (size_t)scar_ternary_row_bytes((uint32_t)I);
+            const size_t r_q = (size_t)scar_ternary_row_bytes((uint32_t)RS);
+            ScarStreamingE8Accum acc_u;
+            if (scar_streaming_e8_accum_init(&acc_u, (uint32_t)I) != 0) {
+                ok_a4_uvv_1slice = false;
+                break;
+            }
+            std::vector<float> hx((size_t)N * I), hdy((size_t)N * O), hsgn(I);
+            std::vector<uint8_t> hcd((size_t)O * ng), hta((size_t)RS * i_q, 0u), htb((size_t)O * r_q, 0u);
+            std::vector<uint16_t> hsh((size_t)O * nb);
+            scar_build_harmonic_unit_frame_f32(hx.data(), N, I, 112241ULL + ui);
+            scar_build_harmonic_unit_frame_f32(hdy.data(), N, O, 112242ULL + ui);
+            /* Quadrant-only EXT: col 70 (x_tile_ext[1]=1) and row 130 (dy_tile_ext[2]=1) exceed 2^11 contrast! */
+            hx[(size_t)0 * I + 70]   = 1.0e4f; hx[(size_t)64 * I + 70]  = 1.0e-2f;
+            hdy[(size_t)0 * O + 130] = 1.0e4f; hdy[(size_t)64 * O + 130] = 1.0e-2f;
+            const float* cs64 = scar_get_canonical_signs64();
+            for (int c = 0; c < I; ++c) hsgn[c] = cs64[c & 63];
+            for (int o = 0; o < O; ++o) {
+                for (int g = 0; g < ng; ++g) hcd[(size_t)o * ng + g] = (uint8_t)(1u + ((o * 19 + g * 11) % 240));
+                for (int b = 0; b < nb; ++b) {
+                    uint8_t sh8[8] = {1u, 2u, 1u, 2u, 1u, 2u, 1u, 2u};
+                    hsh[(size_t)o * nb + b] = scar_core_e8_ms_pack_blk64(sh8);
+                }
+            }
+            ScarUvvPrepackLayout pp_lay;
+            scar_uvv_compute_prepack_layout((size_t)N, (size_t)I, (size_t)O, &pp_lay);
+            size_t ext_fl = 3ULL * (size_t)O * (size_t)I + (size_t)(O >> 5) * 1024ULL + 2ULL * (size_t)N * 32ULL + 128ULL + pp_lay.total_floats;
+
+            float *d_x = nullptr, *d_dy = nullptr, *d_cov = nullptr, *d_sgn = nullptr, *d_tg0 = nullptr, *d_tg1 = nullptr, *d_ext = nullptr, *d_xr = nullptr;
+            uint8_t *d_cd0 = nullptr, *d_cd1 = nullptr, *d_vor0 = nullptr, *d_vor1 = nullptr, *d_mom0 = nullptr, *d_mom1 = nullptr, *d_ta = nullptr, *d_tb = nullptr;
+            uint16_t *d_sh0 = nullptr, *d_sh1 = nullptr;
+            __half *d_msc = nullptr, *d_ema = nullptr;
+            uint32_t *d_fl0 = nullptr, *d_fl1 = nullptr, *d_zact = nullptr;
+            cudaMalloc(&d_x, hx.size() * sizeof(float));
+            cudaMalloc(&d_dy, hdy.size() * sizeof(float));
+            cudaMalloc(&d_cov, (size_t)nb * 4096ULL * sizeof(float));
+            cudaMalloc(&d_sgn, hsgn.size() * sizeof(float));
+            cudaMalloc(&d_tg0, 2u * sizeof(float));
+            cudaMalloc(&d_tg1, 2u * sizeof(float));
+            cudaMalloc(&d_ext, ext_fl * sizeof(float));
+            cudaMalloc(&d_xr, (size_t)N * I * sizeof(float));
+            cudaMalloc(&d_cd0, hcd.size()); cudaMalloc(&d_cd1, hcd.size());
+            cudaMalloc(&d_sh0, hsh.size() * sizeof(uint16_t)); cudaMalloc(&d_sh1, hsh.size() * sizeof(uint16_t));
+            cudaMalloc(&d_vor0, (size_t)O * (size_t)(I >> 1)); cudaMalloc(&d_vor1, (size_t)O * (size_t)(I >> 1));
+            cudaMalloc(&d_mom0, (size_t)O * (size_t)(I >> 1)); cudaMalloc(&d_mom1, (size_t)O * (size_t)(I >> 1));
+            cudaMalloc(&d_msc, (size_t)O * (size_t)nb * sizeof(__half));
+            cudaMalloc(&d_ema, (size_t)O * sizeof(__half));
+            cudaMalloc(&d_ta, hta.size()); cudaMalloc(&d_tb, htb.size());
+            cudaMalloc(&d_fl0, sizeof(uint32_t)); cudaMalloc(&d_fl1, sizeof(uint32_t));
+            cudaMalloc(&d_zact, sizeof(uint32_t));
+
+            const float h_tg_init[2] = {1.0f, 0.25f};
+            cudaMemcpy(d_x, hx.data(), hx.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_dy, hdy.data(), hdy.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_sgn, hsgn.data(), hsgn.size() * sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_cd0, hcd.data(), hcd.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_cd1, hcd.data(), hcd.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_sh0, hsh.data(), hsh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_sh1, hsh.data(), hsh.size() * sizeof(uint16_t), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_tg0, h_tg_init, sizeof(h_tg_init), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_tg1, h_tg_init, sizeof(h_tg_init), cudaMemcpyHostToDevice);
+            cudaMemset(d_cov, 0, (size_t)nb * 4096ULL * sizeof(float));
+            cudaMemset(d_vor0, 0, (size_t)O * (size_t)(I >> 1)); cudaMemset(d_vor1, 0, (size_t)O * (size_t)(I >> 1));
+            cudaMemset(d_mom0, 0, (size_t)O * (size_t)(I >> 1)); cudaMemset(d_mom1, 0, (size_t)O * (size_t)(I >> 1));
+            cudaMemset(d_msc, 0, (size_t)O * (size_t)nb * sizeof(__half));
+            cudaMemset(d_ema, 0, (size_t)O * sizeof(__half));
+            cudaMemcpy(d_ta, hta.data(), hta.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_tb, htb.data(), htb.size(), cudaMemcpyHostToDevice);
+            cudaMemset(d_fl0, 0, sizeof(uint32_t)); cudaMemset(d_fl1, 0, sizeof(uint32_t));
+            cudaMemset(d_zact, 0, sizeof(uint32_t));
+            /* Poison d_ext with 0xFF (NaN) to prove Split-K zeroing & paired_128 XOR cover 100% of tiles! */
+            cudaMemset(d_ext, 0xFF, ext_fl * sizeof(float));
+
+            int rc0 = cuda_uvv_step_local_tiled(
+                &acc_u, d_x, d_dy, d_cd0, d_vor0, d_mom0, d_msc, d_cov, nullptr, d_ema,
+                d_ta, d_tb, nullptr, nullptr, d_sgn, d_tg0, d_fl0, 4u, N, O, I, RS, RF,
+                1ULL, 0.03f, 0, 0, nullptr, 0, d_ext, ext_fl, d_xr, (size_t)N * I, d_sh0, 0
+            );
+            cudaMemset(d_cov, 0, (size_t)nb * 4096ULL * sizeof(float));
+            cudaMemset(d_msc, 0, (size_t)O * (size_t)nb * sizeof(__half));
+            cudaMemset(d_ema, 0, (size_t)O * sizeof(__half));
+            cudaMemcpy(d_ta, hta.data(), hta.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(d_tb, htb.data(), htb.size(), cudaMemcpyHostToDevice);
+            cudaMemset(d_ext, 0xFF, ext_fl * sizeof(float));
+            int rc1 = cuda_uvv_step_local_tiled(
+                &acc_u, d_x, d_dy, d_cd1, d_vor1, d_mom1, d_msc, d_cov, nullptr, d_ema,
+                d_ta, d_tb, nullptr, nullptr, d_sgn, d_tg1, d_fl1, 4u, N, O, I, RS, RF,
+                1ULL, 0.03f, 0, 0, nullptr, 0, d_ext, ext_fl, d_xr, (size_t)N * I, d_sh1, 1
+            );
+            /* Also verify d_active_rows == 0 is a clean no-op in fast_1slice=1 with NaN-poisoned d_ext! */
+            cudaMemset(d_ext, 0xFF, ext_fl * sizeof(float));
+            int rc_z = cuda_uvv_step_local_tiled(
+                &acc_u, d_x, d_dy, d_cd1, d_vor1, d_mom1, d_msc, d_cov, nullptr, d_ema,
+                d_ta, d_tb, nullptr, nullptr, d_sgn, d_tg1, d_fl1, 4u, N, O, I, RS, RF,
+                2ULL, 0.03f, 0, 0, d_zact, 0, d_ext, ext_fl, d_xr, (size_t)N * I, d_sh1, 1
+            );
+            cudaDeviceSynchronize();
+            float tg0[2] = {}, tg1[2] = {};
+            cudaMemcpy(tg0, d_tg0, sizeof(tg0), cudaMemcpyDeviceToHost);
+            cudaMemcpy(tg1, d_tg1, sizeof(tg1), cudaMemcpyDeviceToHost);
+            if (rc0 != 0 || rc1 != 0 || rc_z != 0 ||
+                !scar_isfinite_f32(tg1[0]) || !scar_isfinite_f32(tg1[1]) ||
+                fabsf(tg1[0] - tg0[0]) > 5e-3f || fabsf(tg1[1] - tg0[1]) > 5e-3f) {
+                ok_a4_uvv_1slice = false;
+            }
+            cudaFree(d_x); cudaFree(d_dy); cudaFree(d_cov); cudaFree(d_sgn);
+            cudaFree(d_tg0); cudaFree(d_tg1); cudaFree(d_ext); cudaFree(d_xr);
+            cudaFree(d_cd0); cudaFree(d_cd1); cudaFree(d_sh0); cudaFree(d_sh1);
+            cudaFree(d_vor0); cudaFree(d_vor1); cudaFree(d_mom0); cudaFree(d_mom1);
+            cudaFree(d_msc); cudaFree(d_ema); cudaFree(d_ta); cudaFree(d_tb);
+            cudaFree(d_fl0); cudaFree(d_fl1); cudaFree(d_zact);
+            scar_streaming_e8_accum_free(&acc_u);
+        }
+    }
+
+    /* 11.22a-5: E2E ScarTitanCudaEngine training with fast_1slice=1 vs 0 (SCache O(1) delta_bytes==0, finite loss) */
+    {
+        ScarEngineConfig cfg;
+        scar_default_config(&cfg, 128u);
+        cfg.d_key = 128u; cfg.num_subspaces = 2u; cfg.enable_scache_mh = 1u; cfg.num_mem_stages = 2u;
+        cfg.num_cycles = 2u; cfg.base_rank = 4u; cfg.scar_rank = 8u;
+        cfg.num_mos_experts = 8u; cfg.mos_top_k = 2u; cfg.mos_rank = 4u;
+        cfg.enable_mos_dual_cone = 1u;
+
+        ScarTitanCudaEngine *e0 = nullptr, *e1 = nullptr;
+        if (scar_titan_cuda_init_from_t0(&cfg, reinterpret_cast<const uint8_t*>(seed), (uint32_t)seed_len, nullptr, &e0) != 0 || !e0 ||
+            scar_titan_cuda_init_from_t0(&cfg, reinterpret_cast<const uint8_t*>(seed), (uint32_t)seed_len, nullptr, &e1) != 0 || !e1 ||
+            scar_titan_cuda_set_fast_1slice(e1, 1u) != 0) {
+            ok_a5_e2e_train = false;
+        } else {
+            ScarBusStateO1 s0 = {}, s1 = {};
+            if (scar_titan_cuda_bus_state_init(e0, 2u, &s0) != 0 ||
+                scar_titan_cuda_bus_state_init(e1, 2u, &s1) != 0) {
+                ok_a5_e2e_train = false;
+            } else {
+                const uint32_t T = 64u;
+                std::vector<uint8_t> seq(2u * T);
+                for (size_t k = 0u; k < seq.size(); ++k) seq[k] = (uint8_t)seed[k % seed_len];
+                ScarTitanStepMetrics m0 = {}, m1 = {};
+                int r0 = scar_titan_cuda_train_step_no_grad(e0, &s0, seq.data(), nullptr, 2u, T, 0.03f, 0.03f, 1, 0);
+                int f0 = scar_titan_cuda_flush_metrics(e0, &m0);
+                int r1 = scar_titan_cuda_train_step_no_grad(e1, &s1, seq.data(), nullptr, 2u, T, 0.03f, 0.03f, 1, 0);
+                int f1 = scar_titan_cuda_flush_metrics(e1, &m1);
+                if (r0 != 0 || f0 != 0 || r1 != 0 || f1 != 0 ||
+                    !scar_isfinite_f32(m0.loss_total) || !scar_isfinite_f32(m1.loss_total) ||
+                    !(m1.grad_norm > 0.0f) || fabsf(m1.loss_total - m0.loss_total) > 2e-2f ||
+                    s1.total_allocated_bytes != s0.total_allocated_bytes) {
+                    ok_a5_e2e_train = false;
+                }
+            }
+            scar_titan_cuda_bus_state_free(&s0);
+            scar_titan_cuda_bus_state_free(&s1);
+        }
+        if (e0) scar_titan_cuda_free(e0);
+        if (e1) scar_titan_cuda_free(e1);
+    }
+
+    SCAR_VERIFY(ok_a1_api_infer && ok_a2_e8_shapes && ok_a3_e8_mixed && ok_a4_uvv_1slice && ok_a5_e2e_train,
+                "11.22a Wave 7B-1 1-Slice FP16+2^E MMA (api_iso=%d | e8_shapes=%d | e8_mixed=%d | uvv_1s=%d | e2e=%d)",
+                ok_a1_api_infer ? 1 : 0, ok_a2_e8_shapes ? 1 : 0, ok_a3_e8_mixed ? 1 : 0,
+                ok_a4_uvv_1slice ? 1 : 0, ok_a5_e2e_train ? 1 : 0);
+}
+
 int main(void) {
     printf("========================================================================\n");
-    printf("  Sovereign Titan CUDA C++20 Verification Suite (Phases 2-5, Gates 1-11.21e)\n");
+    printf("  Sovereign Titan CUDA C++20 Verification Suite (Phases 2-5, Gates 1-11.22a)\n");
     printf("========================================================================\n");
 
     int dev_count = 0;
@@ -15439,6 +15896,7 @@ int main(void) {
     run_gate11_21c_wave7a2_cayley_mos_cuda();
     run_gate11_21d_wave7a3_dualcone_mos_cuda();
     run_gate11_21e_wave7a4_e8_uvv_cuda();
+    run_gate11_22a_wave7b1_1slice_fp16_cuda();
 
     printf("\n========================================================================\n");
     printf("  Summary: %d PASSED, %d FAILED\n", g_checks_passed, g_checks_failed);

@@ -153,6 +153,7 @@ static void scar_print_usage(const char* prog) {
     printf("  --frontier-scouts <uint>  Algebraic Tsallis-1.5 Frontier Scout candidates K in [1..16] (default: 2)\n");
     printf("  --val-shard <path>        Optional validation .scarshard for post-export canonical evaluation (AGENTS.md §4.3)\n");
     printf("  --eval-windows <uint>     Multi-window O(1) SCache streaming windows for --val-shard eval (default: 4)\n");
+    printf("  --fast-1slice <0|1>       Opt-in 1-slice FP16+2^E Tensor Core training (auto-fallback to 2-slice Dekker; default: 0)\n");
     printf("  --uscar <path>            Optional .uscar v2 mmap path for online RRR cartridges\n");
     printf("  --stel <path>             Optional .stel (SCARTEL1) binary ring telemetry mmap path\n");
     printf("  --out <path>              Output final .sfield.scar v9 path (default: <tmpdir>/scar_titan_trained.sfield.scar, tmpdir = $SCAR_TEST_TMPDIR | /tmp | $TMPDIR)\n");
@@ -249,6 +250,8 @@ int main(int argc, char** argv) {
     int      contiguous_stream = 1;
     int      wake_mos        = 0;
     uint32_t rebasin_every   = 0u;
+    int      has_fast_1slice_ovr = 0;
+    uint32_t fast_1slice_ovr = 0u;
     const char* resume_arg   = nullptr;
     const char* shard_arg    = nullptr;
     int         has_fs_ovr   = 0;
@@ -444,6 +447,9 @@ int main(int argc, char** argv) {
             wake_mos = 1;
         } else if (strcmp(argv[i], "--rebasin-every") == 0 && i + 1 < argc) {
             if (!parse_u32_bounded("--rebasin-every", argv[++i], 0u, (uint32_t)INT32_MAX, &rebasin_every)) return 1;
+        } else if (strcmp(argv[i], "--fast-1slice") == 0 && i + 1 < argc) {
+            if (!parse_u32_bounded("--fast-1slice", argv[++i], 0u, 1u, &fast_1slice_ovr)) return 1;
+            has_fast_1slice_ovr = 1;
         } else if (strcmp(argv[i], "--resume") == 0) {
             if (scar_cli_parse_path_arg("[scar_train]", "--resume", argc, argv, &i, &resume_arg) != 0) return 1;
         } else if (strcmp(argv[i], "--shard") == 0) {
@@ -477,9 +483,9 @@ int main(int argc, char** argv) {
     if ((auto_grow || has_grow_ovr) &&
         (warmup_steps > 0u || gate_warmup_steps > 0u || has_scache_mh_ovr || has_mem_stages_ovr ||
          has_f2_th_ovr || has_f2_mp_ovr || has_s1_th_ovr || has_s2_th_ovr ||
-         has_atls_ovr || has_exp_best_ovr || has_stream_ovr || wake_mos ||
+         has_atls_ovr || has_exp_best_ovr || has_stream_ovr || wake_mos || has_fast_1slice_ovr ||
          has_dk_ovr || has_rl_ovr || has_bs_ovr || has_bb_ovr || has_ubkt_ovr || has_ucap_ovr)) {
-        fprintf(stderr, "[scar_train] '--warmup-steps', '--gate-warmup-steps', '--scache-mh'/'--num-mem-stages', '--f2-*'/'--s1-g0-theta'/'--s2-theta', '--d-key'/'--ring-len'/'--biorth-*'/'--uscar-*', '--atls-every', '--export-best-every', '--contiguous-stream'/'--random-frontier', and '--wake-mos' are supported in direct/resume training (not '--auto-grow').\n");
+        fprintf(stderr, "[scar_train] '--warmup-steps', '--gate-warmup-steps', '--scache-mh'/'--num-mem-stages', '--f2-*'/'--s1-g0-theta'/'--s2-theta', '--d-key'/'--ring-len'/'--biorth-*'/'--uscar-*', '--atls-every', '--export-best-every', '--contiguous-stream'/'--random-frontier', '--wake-mos', and '--fast-1slice' are supported in direct/resume training (not '--auto-grow').\n");
         return 1;
     }
     if (use_lean && (has_scache_mh_ovr || (has_mem_stages_ovr && num_mem_stages_ovr > 1u))) {
@@ -1071,6 +1077,12 @@ int main(int argc, char** argv) {
             return cleanup_and_fail();
         }
     }
+    if (has_fast_1slice_ovr) {
+        if (scar_titan_cuda_set_fast_1slice(eng, fast_1slice_ovr) != 0) {
+            fprintf(stderr, "[scar_train] Invalid --fast-1slice value: %u (expected 0 or 1 in plastic mode).\n", fast_1slice_ovr);
+            return cleanup_and_fail();
+        }
+    }
     if (cfg.f2_coalesce_theta > 0.0f && cfg.f2_max_patch_bytes > 1u) {
         fprintf(stderr,
                 "[scar_train] WARNING: F2 multi-byte coalescing is active (f2_theta=%.4f, f2_max_patch=%u > 1). "
@@ -1148,14 +1160,14 @@ int main(int argc, char** argv) {
         }
     }
 
-    printf("[scar_train] Config (%s%s): d=%u dk=%u mh=%u(H=%u,Lmem=%u) ring=%u bio=%u/%u M=%u r=%u rs=%u E=%u K=%u dc=%u vb=%u pt=%u p1=%u 3d=%u B=%u T=%u steps=%u warmup=%u gwarm=%u scouts=%u rebasin=%u | F2=(%.2f,%u) G0/S2=(%.2f,%.2f) | SCache O(1)=%zu B\n",
+    printf("[scar_train] Config (%s%s): d=%u dk=%u mh=%u(H=%u,Lmem=%u) ring=%u bio=%u/%u M=%u r=%u rs=%u E=%u K=%u dc=%u vb=%u pt=%u p1=%u 3d=%u fast_1slice=%u B=%u T=%u steps=%u warmup=%u gwarm=%u scouts=%u rebasin=%u | F2=(%.2f,%u) G0/S2=(%.2f,%.2f) | SCache O(1)=%zu B\n",
            cfg.lean_mode ? "ScarLean L1..L8" : "Titan Full",
            resume_arg ? " RESUME" : "",
            d_model, cfg.d_key, cfg.enable_scache_mh, cfg.num_subspaces, cfg.num_mem_stages,
            cfg.ring_len, cfg.biorth_slots, cfg.biorth_buckets,
            cfg.num_cycles, cfg.base_rank, cfg.scar_rank,
            cfg.num_mos_experts, cfg.mos_top_k, cfg.enable_mos_dual_cone, cfg.vernier_bits,
-           cfg.enable_proper_time_phase, cfg.enable_p1_contrastive, cfg.enable_point_3d,
+           cfg.enable_proper_time_phase, cfg.enable_p1_contrastive, cfg.enable_point_3d, fast_1slice_ovr,
            batch_size, seq_len, steps, warmup_steps, gate_warmup_steps, frontier_scouts, rebasin_every,
            target_f2_th, target_f2_mp, target_s1_th, target_s2_th,
            init_scache_bytes);

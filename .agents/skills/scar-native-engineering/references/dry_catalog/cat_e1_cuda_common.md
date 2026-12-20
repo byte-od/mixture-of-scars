@@ -1,6 +1,6 @@
 # Categoria E1 — Reduções Cooperativas, Primitivas & Helpers `CUDA` (`scar_cuda_common.cuh`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E1`** · **`145` Estado 1 + `48` Estado 2 = `193` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E1`** · **`167` Estado 1 + `52` Estado 2 = `219` símbolos (`0` Estado 3)**
 
 ## Categoria E1 — Reduções Cooperativas, Primitivas & Helpers `CUDA` (`scar_cuda_common.cuh`)
 
@@ -152,6 +152,28 @@
 | `scar_cuda_effective_cycle_chunk_pulses` | `native/src/cuda/scar_cuda_common.cuh` | CUDA Host | Normalizador fail-closed de tamanho efetivo de chunk `min(max_P, req ? req : 4096u)` (`uvv_titan_engine.cu` + `test_titan_cuda.cu`) |
 | `cuda_mos_grouped_2bit_bwd_accum` | `native/src/cuda/scar_cuda_common.cuh` | CUDA Host | Acumulador `MoS 2-bit` por pulse-chunk com guarda `cap_denom_mult` e `d_N_active` (`cayley_mos_grouped.cu` + `uvv_titan_engine.cu` + `test_titan_cuda.cu`) |
 | `cuda_mos_grouped_2bit_bwd_commit` | `native/src/cuda/scar_cuda_common.cuh` | CUDA Host | Commit único pós-chunk `C^1 2-bit` sobre `d_ecnt_tot` e `d_mos_gq` (`cayley_mos_grouped.cu` + `uvv_titan_engine.cu` + `test_titan_cuda.cu`) |
+| `SCAR_E8_ROW_FLAG_PREPACKED_1SLICE` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Bit `0x04u` autodescritivo de linha densa `1-slice FP16` (Wave 7B-1) |
+| `SCAR_FP16_1SLICE_RANGE_MAX` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Contraste `2^11` (`2048.0`) com fallback Zero-Sync para Dekker 2-slice |
+| `scar_dev_e8_row_is_prepacked_1slice` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Predicado bit `0x04u` em `lowrank_proj`/`e8_fwd_ext` |
+| `scar_dev_zero_tile_256t` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Zera tile `<TileM, TileN>` (`64x64`/`128x64`/`128x128`/`64x128`) em 256T |
+| `scar_dev_e8_tile_has_ext` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Predicado uniforme CTA `<64|128>` de fallback `EXT` (partição XOR) |
+| `scar_dev_uvv_tile_is_ext` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Partição XOR exata `<64|128>` de `uvv_tile_grad` 1-slice vs fallback |
+| `scar_dev_pack_1slice_f32_8_to_u4` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Empacotador 8 floats -> `uint4` 1-slice FP16 (`__float22half2_rn` em `sm_70+`) |
+| `scar_dev_cp_async_cg_16b_zero` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Cópia assíncrona 16B `cp.async.cg` predicada com zero-fill em `.shared` |
+| `scar_dev_cp_async_commit_group` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Commit de grupo `cp.async` (`sm_80+` NVCC, no-op em fallback) |
+| `scar_dev_cp_async_wait_group` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Espera `cp.async.wait_group<N>` com barreira `"memory"` (`sm_80+`) |
+| `scar_ptx_mma_m16n8k16_f32_f16` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | PTX `mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32` (`sm_80+`) |
+| `ScarFp16Stage128xNK32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Estágio SMEM `128xTileN x K=32` 1-slice FP16 (`ldm=40`, 16B-alinhado) |
+| `ScarFp16MmaSmem128x128K32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | SMEM 2-estágios `40.0 KiB` + união `epi` (`+0 B`) |
+| `ScarFp16MmaAcc32xN` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Acumuladores `32xWarpN` (`mma` regs em `sm_80+`, `wmma` em `sm_70..75`) |
+| `scar_dev_fp16_mma_acc_init` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Inicializador zero de `ScarFp16MmaAcc32xN<WarpN>` |
+| `scar_dev_fp16_mma_step_32xN_k32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Passo `32xWarpN x K=32` 1-slice (`ldmatrix`+`mma` / `wmma` / FP64) |
+| `scar_dev_fp16_mma_for_each_elem_32xN` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Epílogo direto em registradores (`sm_80+`) ou `t_tmp` (`sm_70..75`) |
+| `SCAR_E8_EPI_MAX_RS` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Teto `r_s = 32` do staging low-rank em SMEM (`64x64` & `128x128`) |
+| `SCAR_E8_EPI_MAX_RFAST` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Teto `r_fast = 16` do staging low-rank em SMEM (`64x64` & `128x128`) |
+| `SCAR_E8_EPI_MAX_RTOT` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Teto `r_tot = 32` do staging low-rank em SMEM (`64x64` & `128x128`) |
+| `SCAR_E8_EPI_XA_LDM` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Stride `33` (`r_tot + 1`) bank-conflict-free de `xa_ep` em SMEM |
+| `SCAR_E8_EPI_B_U8_MAX` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Largura `8` bytes (`r_s/4`) de `b_u8` em SMEM |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -204,6 +226,10 @@
 | `SCAR_E8_RADIAL_RMS_CEIL` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (alias CUDA de `SCAR_E8_MS_RADIAL_RMS_CEIL = 1.80`, `1×` em `e8_substrate.cu`) |
 | `scar_dev_atomic_max_f32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`atomicCAS` max FP32 em device, `1×` em `uvv_titan_engine.cu`) |
 | `scar_cuda_verbose_err_enabled` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (flag cacheada de log detalhado de erro CUDA, `1×` em `.cuh`) |
+| `scar_ptx_ldmatrix_x4_a16x16` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`ldmatrix.x4` A 16x16 `sm_80+`, `1×` interno em `scar_dev_fp16_mma_step_32xN_k32`) |
+| `scar_ptx_ldmatrix_x4_b16x16` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`ldmatrix.x4` B 16x16 `sm_80+`, `1×` interno em `scar_dev_fp16_mma_step_32xN_k32`) |
+| `scar_dev_fp16_mma_store_half64x64` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (flush metade `64x64` -> `c_acc[64][64]`, `1×` em `scar_e8_vernier_bwd_dxrot_1slice_kernel`) |
+| `ScarFp16MmaSmem128x64K32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (SMEM 2-estágios `30.0 KiB` + `c_acc[64][64]` `+0 B`, `1×` em `scar_e8_vernier_bwd_dxrot_1slice_kernel`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

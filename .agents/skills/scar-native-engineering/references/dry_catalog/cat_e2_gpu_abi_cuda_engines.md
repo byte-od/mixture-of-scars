@@ -1,6 +1,6 @@
 # Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`36` Estado 1 + `106` Estado 2 = `142` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`36` Estado 1 + `110` Estado 2 = `146` símbolos (`0` Estado 3)**
 
 ## Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
@@ -67,7 +67,7 @@
 | `scar_dev_hmul_e8_pair_u32` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (`HMUL2` 0.0-ULP exato de casca `E8-MultiShell` em pares FP16, `4×` local em `e8_substrate.cu`) |
 | `scar_dev_decode_e8_vernier_cw_h16` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (decodificador 100% 32-bank SMEM `s_e8_h16` + `HMUL2` MultiShell + `HFMA2` sem `__constant__`, `2×` local em `e8_substrate.cu`) |
 | `scar_dev_load_sanitized_f32` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (load vetorizado templated `<N, CheckBounds, Sanitize>` `float4`/escalar em `e8_substrate.cu`, `6×` local) |
-| `scar_dev_store_b64x32_fwd_h16` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (decodificador 1-codeword/thread `STS.128` para `b_hi[64][40]` row-major, `4×` local em `e8_substrate.cu`) |
+| `scar_dev_store_b64x32_fwd_h16` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (decodificador `<TileN>` 1-codeword/thread `STS.128` para `b_hi[64|128][40]` row-major, `8×` local em `e8_substrate.cu`) |
 | `scar_dev_store_b64x32_bwd_h16` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (decodificador 1-codeword/thread transposto `0`-bank-conflict para `b_hi[64][40]`, `4×` local em `e8_substrate.cu`) |
 | `scar_dev_scale_reg8_2step` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (reescala pós-prefetch 2-passos `2^E` em 8 registradores, `2×` local em `e8_substrate.cu`) |
 | `SCAR_E8_PREPACK_RANGE_MAX` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (teto unificado de faixa dinâmica `2^22 = 4194304.0` para pré-empacotamento `fwd_prep` e `bwd_prep`, `rel_err <= 2^-14 < 1e-4`, `3×` em `e8_substrate.cu`) |
@@ -76,7 +76,7 @@
 | `scar_dev_e8_classify_row_2e_policy` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (classificador único `prepack` vs `ext` + escala `2^E` + `atomicOr(d_any_ext)`, `2×` em `e8_substrate.cu`) |
 | `scar_dev_load_prepack_octad_u4` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (load `2× LDG.128` de octade `(hi8, lo8)` em `x_rot_buf`, `3×` em `e8_substrate.cu`) |
 | `scar_dev_unpack_prepack_octad_elem_f32` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (unpack escalar de octade `(hi8, lo8)` em `scar_lowrank_proj_fwd_kernel`, `2×` local em `e8_substrate.cu`) |
-| `scar_dev_load_xrot_8_f32` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (load transparente `8× f32` ou unpack octad em tiles mistos `e8_fwd_ext`, `2×` local em `e8_substrate.cu`) |
+| `scar_dev_load_xrot_8_f32` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (load transparente `8× f32`, unpack 1-slice FP16 ou octad 2-slice em tiles mistos `e8_fwd_ext`, `2×` local em `e8_substrate.cu`) |
 | `scar_dev_e8_fwd_write_epilogue_elem` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (epílogo único low-rank ternário + fast scar + unscale `2^E` de `e8_fwd_prepack` e `e8_fwd_ext`, `2×` em `e8_substrate.cu`) |
 | `scar_dev_dekker_pack_a64x32_fast_from_reg8` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (empacotador zero-shuffle `4× F2FP -> 2× STS.128` para `e8_bwd_dxrot_fast`, `2×` local em `e8_substrate.cu`) |
 | `scar_dev_ns_tile32_sym_bmat_from_sg` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (espelhamento simétrico `32x32` + `B = b*G + c*G^2` compartilhado por `ns_gram_bmat` e `ns_bmat_from_gram`, `2×` local em `e8_substrate.cu`) |
@@ -144,7 +144,11 @@
 | `scar_dev_encode_e8_smem_octad` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (wrapper Law-6 `.shared`-puro `s_wrot[64]` -> `scar_core_conway_sloane_encode_vec8`, fallback `1×` dentro de `scar_dev_encode_e8_ms_smem_octad`) |
 | `scar_dev_encode_e8_ms_smem_octad` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (wrapper Law-6 `.shared`-puro `s_wrot[64]` -> `scar_core_conway_sloane_encode_vec8_ms_fast_f32`, `5×` local em `e8_substrate.cu`) |
 | `scar_dev_is_exact_legacy_h8_241` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (guarda única de preservação zero-resíduo do código legado `241` em `sym_h8=1`, `2×` local em `e8_substrate.cu`) |
-| `scar_dev_e8_bwd_fused_fwht_row_warp32` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (epílogo warp-32 `FWHT-64` inversa + sinais Rademacher fundido no `bwd_dxrot` fast e ext, `2×` local em `e8_substrate.cu`) |
+| `scar_dev_e8_bwd_fused_fwht_row_warp32` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (epílogo warp-32 `FWHT-64` inversa + sinais Rademacher fundido no `bwd_dxrot` fast, 1-slice e ext, `3×` local em `e8_substrate.cu`) |
+| `scar_dev_e8_fwd_write_epilogue_staged_elem` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (epílogo `.shared`-puro low-rank staged compartilhado por `fwd_prepack` `64x64` e `fwd_1slice` `128x128`, `2×` local em `e8_substrate.cu`) |
+| `scar_dev_e8_fwd_stage_epilogue_256t` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (stager cooperativo 256T `.shared`-puro `<TileM, TileN>` de `xa_ep`/`b_u8`/`bp_h`, `2×` local em `e8_substrate.cu`) |
+| `scar_dev_uvv_prepack_classify_row` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (classificador `2^E` e contraste `1-slice`/`2-slice` compartilhado por `mat_t_kernel` e `mat_t_emit_kernel`, `2×` local em `e8_substrate.cu`) |
+| `scar_dev_uvv_prepack_store_octad_u4` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (emissor `STG.128` 1-slice/2-slice compartilhado por `mat_t_kernel` e `mat_t_emit_kernel`, `2×` local em `e8_substrate.cu`) |
 | `scar_dev_project_bp_delta_tile256` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (projeção fast-scar `bp_delta` 256T 8-warps com redução cooperativa pós-loop, `2×` local em `e8_substrate.cu`) |
 | `scar_dev_project_and_consolidate_bp_tile256` | `native/src/cuda/e8_substrate.cu` | `native/src/cuda/scar_cuda_common.cuh` (projeção fast-scar `ap_f16` via `FWHT-64` warp-32 + consolidação `65%` de `bp_delta` 256T, `2×` local em `e8_substrate.cu`) |
 | `scar_mh_head_unit_norm_qk_kernel` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (normalização `unit_2e` 1-warp/cabeça Stage-0 MH, `1×` local em `scache_uscar_rrr.cu`) |
