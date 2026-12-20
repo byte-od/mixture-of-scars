@@ -184,14 +184,14 @@ static inline int scar_test_qw4_build_full_fixture_ex(
         return -1;
     }
     if (use_final_hc_only) {
-        if (scar_test_qw4_append_f32(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_FINAL_HC_NORM, HC * D, 1.0f) != 0 ||
+        if (scar_test_qw4_append_f32(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_FINAL_HC_NORM, HC * D, 0.1f) != 0 ||
             scar_test_qw4_append_f16(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_FINAL_HC_DOWN, FINAL_HC_LR, HC * D, 13u, 0.1f) != 0 ||
             scar_test_qw4_append_f16(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_FINAL_HC_UP, HC * D, FINAL_HC_LR, 14u, 0.1f) != 0) {
             scar_qw4_writer_abort(&wr);
             return -1;
         }
     } else {
-        if (scar_test_qw4_append_f32(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_FINAL_NORM, D, 1.0f) != 0) {
+        if (scar_test_qw4_append_f32(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_FINAL_NORM, D, 0.1f) != 0) {
             scar_qw4_writer_abort(&wr);
             return -1;
         }
@@ -199,8 +199,8 @@ static inline int scar_test_qw4_build_full_fixture_ex(
 
     /* L0: Asymmetric GQA DeltaNet (nk=1, nv=2, kd=32, vd=32 -> qkv_tot=2*32+64=128=2*D) + HC=4
      * Permanently exercises real Qwen4-35B asymmetric GQA ratio nv/nk = 2 (matches nk=16, nv=32). */
-    if (scar_test_qw4_append_f32(&wr, 0u, SCAR_QW4_SUB_INPUT_NORM, D, 1.0f) != 0 ||
-        scar_test_qw4_append_f32(&wr, 0u, SCAR_QW4_SUB_POST_ATTN_NORM, D, 1.0f) != 0 ||
+    if (scar_test_qw4_append_f32(&wr, 0u, SCAR_QW4_SUB_INPUT_NORM, D, 0.1f) != 0 ||
+        scar_test_qw4_append_f32(&wr, 0u, SCAR_QW4_SUB_POST_ATTN_NORM, D, 0.1f) != 0 ||
         scar_test_qw4_append_mat(&wr, 0u, SCAR_QW4_SUB_DN_IN_QKV, 2u * D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 2u, 0, 0u, 21u, 0.2f) != 0 ||
         scar_test_qw4_append_mat(&wr, 0u, SCAR_QW4_SUB_DN_IN_Z, D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 0, 0u, 0, 0u, 22u, 0.2f) != 0 ||
         scar_test_qw4_append_mat(&wr, 0u, SCAR_QW4_SUB_DN_IN_A, 2u, D, SCAR_SCI2D_CODEC_D4_VQ4, 0, 0u, 0, 0u, 23u, 0.1f) != 0 ||
@@ -214,15 +214,17 @@ static inline int scar_test_qw4_build_full_fixture_ex(
         return -1;
     }
 
-    /* L1: PLE/Engram (including Layer-1 RAW_I64 metadata matching scar-qw4-convert!) + SCache MH O(1) */
+    /* L1: PLE/Engram (including norm_key/query/conv + dilated conv1d + RAW_I64 metadata) + SCache MH O(1) */
     const int64_t ple_mults[3] = { 1315423911LL, 2654435761LL, 1000003LL };
     const int64_t ple_hoff[4]  = { 0LL, 16LL, 32LL, 48LL };
     const int64_t ple_hvoc[4]  = { 16LL, 16LL, 16LL, 16LL };
-    if (scar_test_qw4_append_f32(&wr, 1u, SCAR_QW4_SUB_INPUT_NORM, D, 1.0f) != 0 ||
-        scar_test_qw4_append_f32(&wr, 1u, SCAR_QW4_SUB_POST_ATTN_NORM, D, 1.0f) != 0 ||
+    if (scar_test_qw4_append_f32(&wr, 1u, SCAR_QW4_SUB_INPUT_NORM, D, 0.1f) != 0 ||
+        scar_test_qw4_append_f32(&wr, 1u, SCAR_QW4_SUB_POST_ATTN_NORM, D, 0.1f) != 0 ||
         scar_test_qw4_append_mat(&wr, 1u, SCAR_QW4_SUB_PLE_KEY_PROJ, HC * D, ENG_DIM, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 0u, 0, 0u, 30u, 0.15f) != 0 ||
         scar_test_qw4_append_mat(&wr, 1u, SCAR_QW4_SUB_PLE_VALUE_PROJ, D, ENG_DIM, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 0u, 0, 0u, 31u, 0.15f) != 0 ||
-        scar_test_qw4_append_f32(&wr, 1u, SCAR_QW4_SUB_PLE_NORM_KEY, HC * D, 1.0f) != 0 ||
+        scar_test_qw4_append_f32(&wr, 1u, SCAR_QW4_SUB_PLE_NORM_KEY, HC * D, 0.1f) != 0 ||
+        scar_test_qw4_append_f32(&wr, 1u, SCAR_QW4_SUB_PLE_NORM_QUERY, HC * D, 0.1f) != 0 ||
+        scar_test_qw4_append_f32(&wr, 1u, SCAR_QW4_SUB_PLE_NORM_CONV, HC * D, 0.1f) != 0 ||
         scar_test_qw4_append_f16(&wr, 1u, SCAR_QW4_SUB_PLE_CONV1D, HC * D, 4u, 32u, 0.25f) != 0 ||
         scar_qw4_writer_append_tensor(&wr, scar_qw4_make_tensor_id(1u, SCAR_QW4_SUB_PLE_MULTIPLIERS), 1u,
                                       SCAR_QW4_TKIND_RAW_I64, SCAR_QW4_SUB_PLE_MULTIPLIERS, 3u, 1u, 0u,
@@ -237,19 +239,19 @@ static inline int scar_test_qw4_build_full_fixture_ex(
         scar_test_qw4_append_mat(&wr, 1u, SCAR_QW4_SUB_QSA_K_PROJ, D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 0u, 0, 0u, 34u, 0.2f) != 0 ||
         scar_test_qw4_append_mat(&wr, 1u, SCAR_QW4_SUB_QSA_V_PROJ, D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 0u, 0, 0u, 35u, 0.2f) != 0 ||
         scar_test_qw4_append_mat(&wr, 1u, SCAR_QW4_SUB_QSA_O_PROJ, D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 2u, 0, 1u, 36u, 0.2f) != 0 ||
-        scar_test_qw4_append_f32(&wr, 1u, SCAR_QW4_SUB_QSA_Q_NORM, 32u, 1.0f) != 0 ||
-        scar_test_qw4_append_f32(&wr, 1u, SCAR_QW4_SUB_QSA_K_NORM, 32u, 1.0f) != 0) {
+        scar_test_qw4_append_f32(&wr, 1u, SCAR_QW4_SUB_QSA_Q_NORM, 32u, 0.1f) != 0 ||
+        scar_test_qw4_append_f32(&wr, 1u, SCAR_QW4_SUB_QSA_K_NORM, 32u, 0.1f) != 0) {
         scar_qw4_writer_abort(&wr);
         return -1;
     }
 
     /* Hyper-Connections (hc_count=4) + MoE on both layers */
     for (uint32_t l = 0u; l < NUM_LAYERS; ++l) {
-        if (scar_test_qw4_append_f32(&wr, l, SCAR_QW4_SUB_HC_ATTN_NORM, HC * D, 1.0f) != 0 ||
+        if (scar_test_qw4_append_f32(&wr, l, SCAR_QW4_SUB_HC_ATTN_NORM, HC * D, 0.1f) != 0 ||
             scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_ATTN_DOWN, HC_LR, HC * D, 40u + l * 10u, 0.1f) != 0 ||
             scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_ATTN_UP, HC * D, HC_LR, 41u + l * 10u, 0.1f) != 0 ||
             scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_ATTN_INJECT, HC, HC * D, 42u + l * 10u, 0.1f) != 0 ||
-            scar_test_qw4_append_f32(&wr, l, SCAR_QW4_SUB_HC_MLP_NORM, HC * D, 1.0f) != 0 ||
+            scar_test_qw4_append_f32(&wr, l, SCAR_QW4_SUB_HC_MLP_NORM, HC * D, 0.1f) != 0 ||
             scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_MLP_DOWN, HC_LR, HC * D, 43u + l * 10u, 0.1f) != 0 ||
             scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_MLP_UP, HC * D, HC_LR, 44u + l * 10u, 0.1f) != 0 ||
             scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_MLP_INJECT, HC, HC * D, 45u + l * 10u, 0.1f) != 0 ||

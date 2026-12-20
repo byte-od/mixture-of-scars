@@ -2620,6 +2620,41 @@ SCAR_M2E_FN float scar_core_c1_logistic_f32(float x) {
     return scar_core_algebraic_sigmoid_f32(0.5f * scar_core_sanitize_f32(x));
 }
 
+/* Smooth C^1 algebraic self-gated activation x * c1_logistic(x) (zero SiLU / zero expf / -Inf*0-safe). */
+SCAR_M2E_FN float scar_core_c1_x_logistic_f32(float x) {
+    float sx = scar_core_sanitize_f32(x);
+    return scar_core_sanitize_f32(sx * scar_core_c1_logistic_f32(sx));
+}
+
+/* FTZ-immune exact 2^E signed square root: sign(x) * sqrt(|x|), zero ad-hoc eps (C11/C++20/CUDA/MSL). */
+SCAR_M2E_FN float scar_core_signed_sqrt_f32(float x) {
+    float sx = scar_core_sanitize_f32(x);
+    SCAR_M2E_U32 b = SCAR_M2E_F32_BITS(sx);
+    SCAR_M2E_U32 mag = b & (SCAR_M2E_U32)0x7FFFFFFFu;
+    if (mag == (SCAR_M2E_U32)0u) return 0.0f;
+    SCAR_M2E_U32 sign = b & (SCAR_M2E_U32)0x80000000u;
+    SCAR_M2E_U32 exp_u = (mag >> 23) & (SCAR_M2E_U32)0xFFu;
+    int e_unb;
+    SCAR_M2E_U32 norm_m;
+    if (exp_u != (SCAR_M2E_U32)0u) {
+        e_unb = (int)exp_u - 127;
+        norm_m = mag & (SCAR_M2E_U32)0x007FFFFFu;
+    } else {
+        SCAR_M2E_U32 mant = mag & (SCAR_M2E_U32)0x007FFFFFu;
+        SCAR_M2E_U32 lz = scar_core_clz32(mant);
+        SCAR_M2E_U32 shift = lz - (SCAR_M2E_U32)8u;
+        norm_m = (mant << shift) & (SCAR_M2E_U32)0x007FFFFFu;
+        e_unb = -118 - (int)lz;
+    }
+    float m = SCAR_M2E_BITS_F32((SCAR_M2E_U32)0x3F800000u | norm_m);
+    if ((e_unb & 1) != 0) {
+        m *= 2.0f;
+        e_unb -= 1;
+    }
+    float res = SCAR_M2E_SQRTF(m) * scar_core_pow2_exact_f32(e_unb / 2);
+    return (sign != (SCAR_M2E_U32)0u) ? -res : res;
+}
+
 /* Cancellation-free & overflow-immune C^1 algebraic softpos >= 0 with f(0)=ln(2), f'(0)=0.5. */
 SCAR_M2E_FN float scar_core_c1_softpos_f32(float x) {
     float sx = scar_core_sanitize_f32(x);
@@ -2674,4 +2709,12 @@ SCAR_M2E_FN float scar_core_qw4_scache_alpha_f32(SCAR_M2E_U32 h, SCAR_M2E_U32 H)
     if (e_shift > 10) e_shift = 10;
     float tau_h = 4.0f * scar_core_pow2_exact_f32(e_shift);
     return scar_core_c1_decay_f32(1.0f / tau_h);
+}
+
+/* Overflow-safe dilated causal conv1d circular ring length: (conv_k - 1) * max(dilation, 1) + 1 (0u on uint32 overflow). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M2E_U32 dilation) {
+    if (conv_k <= (SCAR_M2E_U32)1u) return (SCAR_M2E_U32)1u;
+    SCAR_M2E_U64 d = (dilation > (SCAR_M2E_U32)0u) ? (SCAR_M2E_U64)dilation : (SCAR_M2E_U64)1u;
+    SCAR_M2E_U64 r = (SCAR_M2E_U64)(conv_k - (SCAR_M2E_U32)1u) * d + (SCAR_M2E_U64)1u;
+    return (r > (SCAR_M2E_U64)0xFFFFFFFFu) ? (SCAR_M2E_U32)0u : (SCAR_M2E_U32)r;
 }

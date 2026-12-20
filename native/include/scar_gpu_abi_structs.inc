@@ -436,11 +436,11 @@ typedef struct ScarGpuEngramFuseParams {
     SCAR_ABI_U32 d_model;          /* 2048 */
     SCAR_ABI_U32 hc_count;         /* 1 or 4 */
     SCAR_ABI_U32 conv_kernel;      /* e.g. 4 */
-    SCAR_ABI_U32 conv_pos;
-    SCAR_ABI_U32 e_dim;            /* num_heads * row_dim (e.g. 16*128 = 2048) */
+    SCAR_ABI_U32 conv_pos;         /* circular slot in [0..ring_len-1] */
+    SCAR_ABI_U32 e_dim;            /* p_rows = hc_count * d_model (or d_model) */
     SCAR_ABI_U32 batch_size;
-    SCAR_ABI_U32 flags;            /* bit0: has_conv1d, bit1: has_norms */
-    SCAR_ABI_U32 pad_reserved;     /* Must be 0 */
+    SCAR_ABI_U32 flags;            /* bit0: conv1d, bit1: norm_key, bit2: norm_query, bit3: norm_conv */
+    SCAR_ABI_U32 conv_dilation;    /* dilation >= 1 (ngram_size = 3 for Qwen4 PLE) */
 } ScarGpuEngramFuseParams;
 SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuEngramFuseParams) == 32, "ScarGpuEngramFuseParams must be 32 bytes");
 
@@ -487,25 +487,12 @@ typedef struct ScarGpuQw4ScacheParams {
 } ScarGpuQw4ScacheParams;
 SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuQw4ScacheParams) == 64, "ScarGpuQw4ScacheParams must be 64 bytes");
 
-/* Hyper-Connections (hc_count = 4) mixing parameters (32B). */
-typedef struct ScarGpuQw4HcParams {
-    SCAR_ABI_U32 d_model;
-    SCAR_ABI_U32 hc_count;         /* 4 when HC present */
-    SCAR_ABI_U32 hc_lowrank;       /* e.g. 256 */
-    SCAR_ABI_U32 mode;             /* 0=pre_mix, 1=post_inject */
-    SCAR_ABI_U32 pad0;
-    SCAR_ABI_U32 pad1;
-    SCAR_ABI_U32 pad2;
-    SCAR_ABI_U32 pad3;
-} ScarGpuQw4HcParams;
-SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuQw4HcParams) == 32, "ScarGpuQw4HcParams must be 32 bytes");
-
 /* Unified Qw4 elementwise / 2^E RMS / C1-gate / residual kernel parameters (32B). */
 typedef struct ScarGpuQw4ElemParams {
     SCAR_ABI_U32 dim;
     SCAR_ABI_U32 num_groups;
     SCAR_ABI_U32 group_dim;
-    SCAR_ABI_U32 mode;             /* 0=rms_2e, 1=c1_gate_mul, 2=res_add, 3=moe_accum, 4=hc_collapse, 5=scache_finish, 6=final_hc_contract */
+    SCAR_ABI_U32 mode;             /* 0=rms_2e, 1=c1_gate_mul, 2=res_add, 3=moe_accum, 4=hc_collapse, 5=scache_finish, 6=hc_contract, 7=qsa_deinterleave */
     SCAR_ABI_U32 aux0;
     SCAR_ABI_U32 aux1;
     float        alpha;

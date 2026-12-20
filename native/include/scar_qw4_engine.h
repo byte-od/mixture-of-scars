@@ -120,7 +120,54 @@ static inline int scar_qw4_validate_deltanet_geom(
     return 0;
 }
 
-/* Single-source O(1) SCARENG1 multi-head N-gram decode into out_cat[num_heads * row_dim] (shared by C99 & Metal). */
+/* Single-source EOS-safe PLE padding token & circular history transition (matches Qwen4 _shift_right_ignore_eos). */
+static inline uint32_t scar_qw4_ple_pad_token_id(int has_bpe, uint32_t eos_id, uint32_t vocab_size) {
+    return (has_bpe && eos_id != SCAR_QW4_VACUUM_TOKEN_SENTINEL && eos_id < vocab_size) ? eos_id : 0u;
+}
+
+static inline void scar_qw4_ple_step_hist(
+    const uint32_t cur_hist[3],
+    uint32_t token_id,
+    int has_bpe,
+    uint32_t eos_id,
+    uint32_t vocab_size,
+    uint32_t out_step_hist[3],
+    uint32_t out_commit_hist[3]
+) {
+    if (cur_hist == NULL || out_step_hist == NULL || out_commit_hist == NULL) return;
+    /* Snapshot inputs first so in-place aliasing (cur_hist == out_step_hist / out_commit_hist) is safe. */
+    uint32_t h0 = cur_hist[0];
+    uint32_t h1 = cur_hist[1];
+    out_step_hist[0] = token_id;
+    out_step_hist[1] = h0;
+    out_step_hist[2] = h1;
+    int is_eos = (has_bpe && eos_id != SCAR_QW4_VACUUM_TOKEN_SENTINEL &&
+                  eos_id < vocab_size && token_id == eos_id) ? 1 : 0;
+    if (is_eos) {
+        out_commit_hist[0] = eos_id;
+        out_commit_hist[1] = eos_id;
+        out_commit_hist[2] = eos_id;
+    } else {
+        out_commit_hist[0] = token_id;
+        out_commit_hist[1] = h0;
+        out_commit_hist[2] = h1;
+    }
+}
+
+/* Single-source dilated causal conv1d circular buffer length (delegates to scar_core_ple_conv_ring_len). */
+static inline uint32_t scar_qw4_ple_conv_ring_len(uint32_t conv_k, uint32_t dilation) {
+    return scar_core_ple_conv_ring_len(conv_k, dilation);
+}
+
+/* Single-source QSA head_dim resolver for per-head [Q, gate] de-interleave (shared by C99 & Metal). */
+static inline uint32_t scar_qw4_qsa_head_dim(uint32_t o_in, uint32_t q_norm_dim, uint32_t k_norm_dim) {
+    if (q_norm_dim > 0u && (o_in % q_norm_dim) == 0u) return q_norm_dim;
+    if (k_norm_dim > 0u && (o_in % k_norm_dim) == 0u) return k_norm_dim;
+    return ((o_in % 64u) == 0u) ? 64u : o_in;
+}
+
+/* Single-source O(1) SCARENG1 multi-head N-gram decode into out_cat[num_heads * row_dim] (shared by C99 & Metal).
+ * Matches official Qwen4MoeTextNGramEmbedding: heads split across orders 2..ngram_size, head_seed = 0. */
 static inline int scar_qw4_decode_engram_step_f32(
     const ScarEngramView* ev,
     const uint32_t tok_hist[3],
@@ -129,14 +176,21 @@ static inline int scar_qw4_decode_engram_step_f32(
     if (ev == NULL || tok_hist == NULL || out_cat == NULL) return -1;
     const uint32_t nh = ev->hdr.num_heads;
     const uint32_t rd = ev->hdr.row_dim;
+    if (nh == 0u || nh > SCAR_ENGRAM_MAX_HEADS || rd == 0u) return -1;
+    const uint32_t n_orders = (ev->hdr.ngram_size > 1u) ? (ev->hdr.ngram_size - 1u) : 1u;
+    const uint32_t heads_per_ngram = (nh >= n_orders) ? (nh / n_orders) : 1u;
     for (uint32_t h = 0u; h < nh; ++h) {
-        uint64_t head_seed = scar_core_splitmix64(0x9E3779B97F4A7C15ULL ^ (uint64_t)h);
+        if (ev->head_offsets[h] < 0 || ev->head_vocab_sizes[h] <= 0) return -1;
+        uint32_t ngram_n = 2u + (h / heads_per_ngram);
+        if (ngram_n > ev->hdr.ngram_size) ngram_n = ev->hdr.ngram_size;
         uint64_t rel_idx = scar_core_engram_ngram_hash_u64(
             tok_hist[0], tok_hist[1], tok_hist[2],
-            ev->hdr.ngram_size,
+            ngram_n,
             (uint64_t)ev->multipliers[0], (uint64_t)ev->multipliers[1], (uint64_t)ev->multipliers[2],
-            head_seed, (uint64_t)ev->head_vocab_sizes[h]);
-        uint64_t row_idx = (uint64_t)ev->head_offsets[h] + rel_idx;
+            0ULL, (uint64_t)ev->head_vocab_sizes[h]);
+        uint64_t base_off = (uint64_t)ev->head_offsets[h];
+        if (rel_idx > UINT64_MAX - base_off) return -1;
+        uint64_t row_idx = base_off + rel_idx;
         if (scar_engram_decode_row_o1_f32(ev, row_idx, out_cat + (size_t)h * (size_t)rd) != 0) return -1;
     }
     return 0;

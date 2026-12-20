@@ -8051,6 +8051,7 @@ inline void msl_qw4_rms_norm_2e_generic(
     InPtr x_in,
     device const float* w_opt,
     bool has_w,
+    bool add_one_w,
     uint dim,
     OutPtr out_y,
     threadgroup float* s_red,
@@ -8086,7 +8087,10 @@ inline void msl_qw4_rms_norm_2e_generic(
     for (uint c = tid; c < dim; c += tg_size) {
         float sv = msl_ldexp_2e_ftz_safe(msl_sanitize_f32(x_in[c]), -e_max);
         float v  = sv * inv_rms_s;
-        if (has_w) v *= msl_sanitize_f32(w_opt[c]);
+        if (has_w) {
+            float ws = msl_sanitize_f32(w_opt[c]);
+            v *= add_one_w ? msl_sanitize_f32(1.0f + ws) : ws;
+        }
         out_y[c] = msl_sanitize_f32(v);
     }
     if (IsDevice) {
@@ -8765,12 +8769,14 @@ kernel void k_qw4_block_gemv(
     }
 }
 
-/* Kernel QW4-3: Raw FP16 matvec (moe_router, moe_shared_gate, hc_*, etc.), 4 rows/TG. */
+/* Kernel QW4-3: Raw FP16 matvec (moe_router, moe_shared_gate, hc_*, etc.), 4 rows/TG.
+ * ep.aux0 != 0u enables 2^E-exact pre-activation scaling by ep.alpha.
+ * ep.mode: 0=raw, 1=c1_logistic, 2=c1_x_logistic, 3=2*c1_logistic. */
 kernel void k_qw4_raw_f16_gemv(
     device const ushort*          w_f16 [[buffer(0)]],
     device const float*           x_in  [[buffer(1)]],
     device float*                 out_y [[buffer(2)]],
-    constant ScarGpuQw4ElemParams& ep   [[buffer(3)]], /* dim = rows, group_dim = cols, mode = 0 raw / 1 c1_logistic */
+    constant ScarGpuQw4ElemParams& ep   [[buffer(3)]],
     uint tg_x    [[threadgroup_position_in_grid]],
     uint num_tgs [[threadgroups_per_grid]],
     uint tid     [[thread_index_in_threadgroup]]
@@ -8794,9 +8800,27 @@ kernel void k_qw4_raw_f16_gemv(
             ? msl_ldexp_2e_ftz_safe(lane_m, lane_e - row_max_e) : 0.0f;
         float sum_s = simd_sum(lane_s);
         if (lane == 0u) {
-            float sum = (row_max_e > -1000000 && sum_s != 0.0f)
-                ? msl_ldexp_2e_ftz_safe(sum_s, row_max_e) : 0.0f;
-            out_y[r] = (ep.mode == 1u) ? scar_core_c1_logistic_f32(sum) : msl_sanitize_f32(sum);
+            float sum = 0.0f;
+            if (row_max_e > -1000000 && sum_s != 0.0f) {
+                if (ep.aux0 != 0u) {
+                    uint au = as_type<uint>(msl_sanitize_f32(ep.alpha));
+                    if ((au & 0x7FFFFFFFu) != 0u) {
+                        int ae = 0, se = 0;
+                        float am = msl_frexp_ieee_bits(au, ae);
+                        float sm = msl_frexp_ieee_bits(as_type<uint>(sum_s), se);
+                        if (sm != 0.0f) {
+                            sum = msl_ldexp_2e_ftz_safe(sm * am, row_max_e + se + ae);
+                        }
+                    }
+                } else {
+                    sum = msl_ldexp_2e_ftz_safe(sum_s, row_max_e);
+                }
+            }
+            float res = msl_sanitize_f32(sum);
+            if (ep.mode == 1u)      res = scar_core_c1_logistic_f32(res);
+            else if (ep.mode == 2u) res = scar_core_c1_x_logistic_f32(res);
+            else if (ep.mode == 3u) res = 2.0f * scar_core_c1_logistic_f32(res);
+            out_y[r] = res;
         }
     }
 }
@@ -8876,13 +8900,14 @@ kernel void k_qw4_deltanet_conv(
     int   acc_e = 0;
     ulong wbase = ulong(gid) * ulong(ck);
     for (uint k = 0u; k < ck; ++k) {
-        uint slot = (pos + ck - (ck - 1u - k)) % ck;
+        uint lag  = ck - 1u - k;
+        uint slot = (pos >= lag) ? (pos - lag) : (pos + (ck - lag));
         uint wu = as_type<uint>(scar_core_f16_bits_to_f32(uint(conv_w[wbase + ulong(k)])));
         uint xu = as_type<uint>(msl_sanitize_f32(conv_ring[ulong(slot) * ulong(qkv_total) + ulong(gid)]));
         msl_qw4_fma_2e_bits(wu, xu, acc_m, acc_e);
     }
     float acc = msl_sanitize_f32((acc_m != 0.0f) ? msl_ldexp_2e_ftz_safe(acc_m, acc_e) : 0.0f);
-    qkv_out[gid] = msl_sanitize_f32(acc * scar_core_c1_logistic_f32(acc));
+    qkv_out[gid] = scar_core_c1_x_logistic_f32(acc);
 }
 
 /* Kernel QW4-5b: DeltaNet Strictly O(1) Matrix Recurrence + 2^E RMS Norm + C^1 Gate.
@@ -8922,6 +8947,11 @@ kernel void k_qw4_deltanet_recur(
     threadgroup_barrier(mem_flags::mem_threadgroup);
     msl_qw4_unit_row_2e_generic<false>(s_q, kd, s_red, s_ured, tid, tg_size);
     msl_qw4_unit_row_2e_generic<false>(s_k, kd, s_red, s_ured, tid, tg_size);
+    float q_scale = rsqrt(float(kd));
+    for (uint i = tid; i < kd; i += tg_size) {
+        s_q[i] = msl_sanitize_f32(s_q[i] * q_scale);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
 
     float al = msl_sanitize_f32(a_log[vh]);
     float dt = msl_sanitize_f32(dt_bias[vh]);
@@ -8954,13 +8984,15 @@ kernel void k_qw4_deltanet_recur(
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
     if (dp.has_norm != 0u) {
-        msl_qw4_rms_norm_2e_generic<false>(s_y, norm_w, true, vd, s_y, s_red, s_ured, tid, tg_size);
+        /* Qwen4MoeTextRMSNormGated uses direct weight w (add_one_w = false) */
+        msl_qw4_rms_norm_2e_generic<false>(s_y, norm_w, true, false, vd, s_y, s_red, s_ured, tid, tg_size);
     }
     for (uint j = tid; j < vd; j += tg_size) {
         float yv = s_y[j];
         if (dp.has_z_gate != 0u) {
+            /* Official output_gate_type = "sigmoid" -> pure C^1 logistic gate */
             float zv = msl_sanitize_f32(z_raw[ulong(vh) * ulong(vd) + ulong(j)]);
-            yv *= zv * scar_core_c1_logistic_f32(zv);
+            yv *= scar_core_c1_logistic_f32(zv);
         }
         out_y[ulong(vh) * ulong(vd) + ulong(j)] = msl_sanitize_f32(yv);
     }
@@ -9003,18 +9035,18 @@ kernel void k_qw4_scache_mh_step(
     threadgroup float s_rscores[64];
     threadgroup float s_rprobs[64];
 
-    /* Optional per-head 2^E RMS norm on q_raw / k_raw */
+    /* Optional per-head zero-centered 2^E RMS norm on q_raw / k_raw (Qwen4MoeTextRMSNorm: 1 + w) */
     if (sp.q_norm_dim > 0u) {
         uint nq = sp.q_in_dim / sp.q_norm_dim;
         for (uint g = 0u; g < nq; ++g) {
-            msl_qw4_rms_norm_2e_generic<true>(q_raw + ulong(g) * ulong(sp.q_norm_dim), q_norm_w, true,
+            msl_qw4_rms_norm_2e_generic<true>(q_raw + ulong(g) * ulong(sp.q_norm_dim), q_norm_w, true, true,
                                               sp.q_norm_dim, q_raw + ulong(g) * ulong(sp.q_norm_dim), s_red, s_ured, tid, tg_size);
         }
     }
     if (sp.k_norm_dim > 0u) {
         uint nk = sp.kv_in_dim / sp.k_norm_dim;
         for (uint g = 0u; g < nk; ++g) {
-            msl_qw4_rms_norm_2e_generic<true>(k_raw + ulong(g) * ulong(sp.k_norm_dim), k_norm_w, true,
+            msl_qw4_rms_norm_2e_generic<true>(k_raw + ulong(g) * ulong(sp.k_norm_dim), k_norm_w, true, true,
                                               sp.k_norm_dim, k_raw + ulong(g) * ulong(sp.k_norm_dim), s_red, s_ured, tid, tg_size);
         }
     }
@@ -9290,58 +9322,85 @@ kernel void k_qw4_scache_mh_step(
     }
 }
 
-/* Kernel QW4-7: Hyper-Connections pre-mix epilogue (after 2^E RMS + raw_f16 down/up/inject). */
-kernel void k_qw4_hc_apply(
-    constant ScarGpuQw4HcParams& hp [[buffer(0)]],
-    device float*       h_state  [[buffer(1)]], /* [4 * D] */
-    device const float* hc_delta [[buffer(2)]], /* [4 * D] */
-    device const float* hc_inj   [[buffer(3)]], /* [4] */
-    device float*       out_sub  [[buffer(4)]], /* [D] */
-    uint tid     [[thread_index_in_threadgroup]],
-    uint tg_size [[threads_per_threadgroup]]
-) {
-    uint D = hp.d_model;
-    uint H4 = 4u * D;
-    for (uint c = tid; c < H4; c += tg_size) {
-        h_state[c] = msl_sanitize_f32(h_state[c] + 0.25f * msl_sanitize_f32(hc_delta[c]));
-    }
-    threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-    float sw0 = scar_core_c1_logistic_f32(msl_sanitize_f32(hc_inj[0]));
-    float sw1 = scar_core_c1_logistic_f32(msl_sanitize_f32(hc_inj[1]));
-    float sw2 = scar_core_c1_logistic_f32(msl_sanitize_f32(hc_inj[2]));
-    float sw3 = scar_core_c1_logistic_f32(msl_sanitize_f32(hc_inj[3]));
-    float wsum = sw0 + sw1 + sw2 + sw3;
-    float inv_w = (wsum > 0.0f) ? (1.0f / wsum) : 0.25f;
-    sw0 *= inv_w; sw1 *= inv_w; sw2 *= inv_w; sw3 *= inv_w;
-    for (uint c = tid; c < D; c += tg_size) {
-        out_sub[c] = msl_sanitize_f32(sw0 * h_state[c] + sw1 * h_state[D + c]
-                                    + sw2 * h_state[2u * D + c] + sw3 * h_state[3u * D + c]);
-    }
-}
-
-/* Kernel QW4-8: Layer-1 PLE/Engram Fuse (norm_key + optional circular conv1d + gated h_state injection). */
+/* Kernel QW4-7: Layer-1 PLE/Engram Fuse (Qwen4MoeTextPLELayer exact equation:
+ * grouped 1+w norm_key & norm_query -> signed_sqrt gate -> gv -> grouped 1+w norm_conv + dilated causal conv1d + c1_x_logistic).
+ * Grid = (1, 1, 1), tg_size = 256 (<= 256 B SRAM; reuses k_ple after dot & gv_scratch for zero-clobber!). */
 kernel void k_qw4_engram_fuse(
     constant ScarGpuEngramFuseParams& fp [[buffer(0)]],
-    device float*        k_ple     [[buffer(1)]], /* [pr] */
-    device const float*  v_ple     [[buffer(2)]], /* [D] */
-    device const float*  norm_key  [[buffer(3)]], /* optional [pr] */
-    device const ushort* conv_w    [[buffer(4)]], /* optional [pr * conv_kernel] FP16 */
-    device float*        conv_ring [[buffer(5)]], /* optional [conv_kernel * pr] */
-    device float*        h_state   [[buffer(6)]], /* [hc_count * D] */
+    device float*        k_ple      [[buffer(1)]], /* [pr] (reused as conv_in after dot!) */
+    device const float*  v_ple      [[buffer(2)]], /* [D] */
+    device const float*  norm_key   [[buffer(3)]], /* optional [pr] (flags & 2u) */
+    device const ushort* conv_w     [[buffer(4)]], /* optional [pr * conv_kernel] FP16 (flags & 1u) */
+    device float*        conv_ring  [[buffer(5)]], /* optional [ring_len * pr] (flags & 1u) */
+    device float*        h_state    [[buffer(6)]], /* [hc_count * D] */
+    device const float*  norm_query [[buffer(7)]], /* optional [pr] (flags & 4u) */
+    device const float*  norm_conv  [[buffer(8)]], /* optional [pr] (flags & 8u) */
+    device float*        gv_scratch [[buffer(9)]], /* [pr] scratch: query_normed -> gv */
     uint tid     [[thread_index_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]]
 ) {
     uint D  = fp.d_model;
     uint pr = fp.e_dim;
+    uint n_streams = (fp.hc_count > 0u && ulong(pr) == ulong(fp.hc_count) * ulong(D)) ? fp.hc_count : 1u;
     threadgroup float s_red[32];
     threadgroup uint  s_ured[32];
 
     if ((fp.flags & 2u) != 0u) {
-        msl_qw4_rms_norm_2e_generic<true>(k_ple, norm_key, true, pr, k_ple, s_red, s_ured, tid, tg_size);
+        for (uint s = 0u; s < n_streams; ++s) {
+            ulong off = ulong(s) * ulong(D);
+            msl_qw4_rms_norm_2e_generic<true>(k_ple + off, norm_key + off, true, true, D, k_ple + off, s_red, s_ured, tid, tg_size);
+        }
     }
-    if ((fp.flags & 1u) != 0u && fp.conv_kernel > 0u) {
-        uint ck  = fp.conv_kernel;
-        uint pos = fp.conv_pos % ck;
+
+    int isd_e = 0;
+    float isd_m = msl_frexp_ieee_bits(as_type<uint>(rsqrt(float(D))), isd_e);
+    bool has_nq = ((fp.flags & 4u) != 0u);
+    for (uint s = 0u; s < n_streams; ++s) {
+        ulong off = ulong(s) * ulong(D);
+        device const float* hs = h_state + off;
+        device const float* ks = k_ple + off;
+        device float* gvs      = gv_scratch + off;
+        if (has_nq) {
+            msl_qw4_rms_norm_2e_generic<true>(hs, norm_query + off, true, true, D, gvs, s_red, s_ured, tid, tg_size);
+        }
+        float lm = 0.0f;
+        int   le = 0;
+        for (uint c = tid; c < D; c += tg_size) {
+            uint qu = as_type<uint>(msl_sanitize_f32(has_nq ? gvs[c] : hs[c]));
+            uint ku = as_type<uint>(msl_sanitize_f32(ks[c]));
+            msl_qw4_fma_2e_bits(qu, ku, lm, le);
+        }
+        uint eb = (lm != 0.0f) ? uint(le + 1000000) : 0u;
+        uint max_eb = msl_tg_reduce_max_uint(eb, s_ured, tid, tg_size);
+        float ls = (max_eb > 0u && lm != 0.0f)
+            ? msl_ldexp_2e_ftz_safe(lm, le - (int(max_eb) - 1000000)) : 0.0f;
+        float dot_s = msl_tg_reduce_sum(ls, s_red, tid, tg_size);
+        int de = 0;
+        float dm = (max_eb > 0u && dot_s != 0.0f) ? msl_frexp_ieee_bits(as_type<uint>(dot_s), de) : 0.0f;
+        float raw_g = (max_eb > 0u && dm != 0.0f)
+            ? msl_ldexp_2e_ftz_safe(dm * isd_m, (int(max_eb) - 1000000) + de + isd_e) : 0.0f;
+        float gate = scar_core_c1_logistic_f32(scar_core_signed_sqrt_f32(msl_sanitize_f32(raw_g)));
+        for (uint c = tid; c < D; c += tg_size) {
+            gvs[c] = msl_sanitize_f32(gate * msl_sanitize_f32(v_ple[c]));
+        }
+        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+    }
+
+    uint ck       = fp.conv_kernel;
+    uint dil      = max(fp.conv_dilation, 1u);
+    uint ple_rlen = ((fp.flags & 1u) != 0u && ck > 0u) ? scar_core_ple_conv_ring_len(ck, dil) : 0u;
+    if (ple_rlen > 0u) {
+        if ((fp.flags & 8u) != 0u) {
+            for (uint s = 0u; s < n_streams; ++s) {
+                ulong off = ulong(s) * ulong(D);
+                msl_qw4_rms_norm_2e_generic<true>(gv_scratch + off, norm_conv + off, true, true, D, k_ple + off, s_red, s_ured, tid, tg_size);
+            }
+        } else {
+            for (uint c = tid; c < pr; c += tg_size) k_ple[c] = gv_scratch[c];
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        }
+        uint rlen = ple_rlen;
+        uint pos  = fp.conv_pos % rlen;
         for (uint c = tid; c < pr; c += tg_size) {
             conv_ring[ulong(pos) * ulong(pr) + ulong(c)] = msl_sanitize_f32(k_ple[c]);
         }
@@ -9351,44 +9410,24 @@ kernel void k_qw4_engram_fuse(
             int   acc_e = 0;
             ulong wb = ulong(c) * ulong(ck);
             for (uint k = 0u; k < ck; ++k) {
-                uint slot = (pos + ck - (ck - 1u - k)) % ck;
+                uint lag  = (ck - 1u - k) * dil;
+                uint slot = (pos >= lag) ? (pos - lag) : (pos + (rlen - lag));
                 uint wu = as_type<uint>(scar_core_f16_bits_to_f32(uint(conv_w[wb + ulong(k)])));
                 uint xu = as_type<uint>(msl_sanitize_f32(conv_ring[ulong(slot) * ulong(pr) + ulong(c)]));
                 msl_qw4_fma_2e_bits(wu, xu, acc_m, acc_e);
             }
-            k_ple[c] = msl_sanitize_f32((acc_m != 0.0f) ? msl_ldexp_2e_ftz_safe(acc_m, acc_e) : 0.0f);
+            float cv = scar_core_c1_x_logistic_f32(
+                msl_sanitize_f32((acc_m != 0.0f) ? msl_ldexp_2e_ftz_safe(acc_m, acc_e) : 0.0f));
+            h_state[c] = msl_sanitize_f32(msl_sanitize_f32(h_state[c]) + msl_sanitize_f32(gv_scratch[c]) + cv);
         }
-        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-    }
-
-    uint n_streams = (pr == fp.hc_count * D) ? fp.hc_count : 1u;
-    float inv_sqrt_d = rsqrt(float(D));
-    for (uint s = 0u; s < n_streams; ++s) {
-        device float* hs = h_state + ulong(s) * ulong(D);
-        device const float* ks = k_ple + ulong(s) * ulong(D);
-        float lm = 0.0f;
-        int   le = 0;
-        for (uint c = tid; c < D; c += tg_size) {
-            uint hu = as_type<uint>(msl_sanitize_f32(hs[c]));
-            uint ku = as_type<uint>(msl_sanitize_f32(ks[c]));
-            msl_qw4_fma_2e_bits(hu, ku, lm, le);
+    } else {
+        for (uint c = tid; c < pr; c += tg_size) {
+            h_state[c] = msl_sanitize_f32(msl_sanitize_f32(h_state[c]) + msl_sanitize_f32(gv_scratch[c]));
         }
-        uint eb = (lm != 0.0f) ? uint(le + 1000000) : 0u;
-        uint max_eb = msl_tg_reduce_max_uint(eb, s_ured, tid, tg_size);
-        float ls = (max_eb > 0u && lm != 0.0f)
-            ? msl_ldexp_2e_ftz_safe(lm, le - (int(max_eb) - 1000000)) : 0.0f;
-        float dot_s = msl_tg_reduce_sum(ls, s_red, tid, tg_size);
-        float dot = (max_eb > 0u && dot_s != 0.0f)
-            ? msl_ldexp_2e_ftz_safe(dot_s, int(max_eb) - 1000000) : 0.0f;
-        float gate = scar_core_c1_logistic_f32(msl_sanitize_f32(dot * inv_sqrt_d));
-        for (uint c = tid; c < D; c += tg_size) {
-            hs[c] = msl_sanitize_f32(msl_sanitize_f32(hs[c]) + gate * msl_sanitize_f32(v_ple[c]));
-        }
-        threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
     }
 }
 
-/* Kernel QW4-9: Unified Elementwise / 2^E RMS / C^1 Gate-Mul / Residual / MoE Accum / SCache Finish. */
+/* Kernel QW4-8: Unified Elementwise / Grouped 2^E RMS / C^1 Gate-Mul / Residual / MoE Accum / SCache Finish / HC Contract / QSA De-interleave. */
 kernel void k_qw4_elem_op(
     constant ScarGpuQw4ElemParams& ep [[buffer(0)]],
     device const float* buf_a [[buffer(1)]],
@@ -9403,29 +9442,34 @@ kernel void k_qw4_elem_op(
     threadgroup float s_red[32];
     threadgroup uint  s_ured[32];
     if (ep.mode == 0u) {
-        /* 2^E RMS norm (buf_a = x, buf_b = w_opt if aux0 != 0, buf_out = y) */
-        msl_qw4_rms_norm_2e_generic<true>(buf_a, buf_b, ep.aux0 != 0u, ep.dim, buf_out, s_red, s_ured, tid, tg_size);
+        /* Grouped 2^E RMS norm: tg_pos.x = group idx, dim = group_dim, group_dim = per_group_w, aux0 = has_w, aux1 = add_one_w */
+        uint g = tg_pos.x;
+        ulong x_off = ulong(g) * ulong(ep.dim);
+        ulong w_off = (ep.group_dim != 0u) ? x_off : 0UL;
+        msl_qw4_rms_norm_2e_generic<true>(buf_a + x_off, buf_b + w_off, ep.aux0 != 0u, ep.aux1 != 0u,
+                                          ep.dim, buf_out + x_off, s_red, s_ured, tid, tg_size);
     } else if (ep.mode == 1u) {
         /* C^1 gated mul: buf_a = gate_up[slot_y * 2*inter], buf_out = act[slot_y * inter] */
         uint slot_y = tg_pos.y;
         uint inter = ep.dim;
         uint i = tg_pos.x * tg_size + tid;
         if (i < inter) {
-            device const float* gu = buf_a + ulong(slot_y) * ulong(2u * inter);
+            device const float* gu = buf_a + ulong(slot_y) * (2UL * ulong(inter));
             device float* act = buf_out + ulong(slot_y) * ulong(inter);
-            float g = msl_sanitize_f32(gu[i]);
-            float u = msl_sanitize_f32(gu[inter + i]);
-            act[i] = msl_sanitize_f32((g * scar_core_c1_logistic_f32(g)) * u);
+            float g = msl_sanitize_f32(gu[ulong(i)]);
+            float u = msl_sanitize_f32(gu[ulong(inter) + ulong(i)]);
+            act[ulong(i)] = msl_sanitize_f32(scar_core_c1_x_logistic_f32(g) * u);
         }
     } else if (ep.mode == 2u) {
-        /* Residual add into hc_count streams: buf_out[s*D + c] += buf_a[c] */
+        /* Residual add into hc_count streams: buf_out[s*D + c] += (aux0 ? buf_b[s] : 1.0f) * buf_a[c] */
         uint D = ep.dim;
         uint hc = max(ep.num_groups, 1u);
         uint c = tg_pos.x * tg_size + tid;
         if (c < D) {
             float add = msl_sanitize_f32(buf_a[c]);
             for (uint s = 0u; s < hc; ++s) {
-                buf_out[ulong(s) * ulong(D) + ulong(c)] = msl_sanitize_f32(buf_out[ulong(s) * ulong(D) + ulong(c)] + add);
+                float iw = (ep.aux0 != 0u) ? msl_sanitize_f32(buf_b[s]) : 1.0f;
+                buf_out[ulong(s) * ulong(D) + ulong(c)] = msl_sanitize_f32(buf_out[ulong(s) * ulong(D) + ulong(c)] + iw * add);
             }
         }
     } else if (ep.mode == 3u) {
@@ -9477,7 +9521,7 @@ kernel void k_qw4_elem_op(
             }
         }
     } else if (ep.mode == 6u) {
-        /* Final Hyper-Connection gated output contraction: buf_a = h_norm[hc*D], buf_b = mix_raw[hc*D], buf_out = y[D] */
+        /* Unified Hyper-Connection gated input/output contraction: buf_a = h_norm[hc*D], buf_b = mix_raw[hc*D], buf_out = y[D] */
         uint D = ep.dim;
         uint hc = ep.num_groups;
         uint c = tg_pos.x * tg_size + tid;
@@ -9501,6 +9545,19 @@ kernel void k_qw4_elem_op(
                 }
                 buf_out[c] = msl_sanitize_f32(val);
             }
+        }
+    } else if (ep.mode == 7u) {
+        /* Out-of-place QSA per-head [H, 2*hd] -> [Q(o_in), gate(o_in)] de-interleave:
+         * buf_a = q_interleaved[2*o_in], buf_out = q_deinterleaved[2*o_in], dim = o_in, group_dim = hd */
+        uint o_in = ep.dim;
+        uint hd   = max(ep.group_dim, 1u);
+        uint idx  = tg_pos.x * tg_size + tid;
+        if (idx < o_in) {
+            uint h_i = idx / hd;
+            uint d_i = idx - h_i * hd;
+            ulong src_base = ulong(h_i) * (2UL * ulong(hd)) + ulong(d_i);
+            buf_out[idx]                     = msl_sanitize_f32(buf_a[src_base]);
+            buf_out[ulong(o_in) + ulong(idx)] = msl_sanitize_f32(buf_a[src_base + ulong(hd)]);
         }
     }
 }

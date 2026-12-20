@@ -11874,6 +11874,67 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
         }
         scar_qw4_cpu_close(fhc_eng);
         unlink(p_model); unlink(p_eng); unlink(p_bpe);
+
+        /* 2c. Sovereign 2^E signed_sqrt, c1_x_logistic, PLE EOS-reset history, dilated ring len & QSA head_dim */
+        CHECK_TRUE(fabsf(scar_core_signed_sqrt_f32(4.0f) - 2.0f) < 1e-6f &&
+                   fabsf(scar_core_signed_sqrt_f32(-4.0f) + 2.0f) < 1e-6f &&
+                   scar_core_signed_sqrt_f32(0.0f) == 0.0f &&
+                   scar_core_signed_sqrt_f32(-0.0f) == 0.0f &&
+                   scar_core_signed_sqrt_f32((float)NAN) == 0.0f &&
+                   scar_isfinite_f32(scar_core_signed_sqrt_f32(FLT_MAX)) &&
+                   scar_isfinite_f32(scar_core_signed_sqrt_f32(-FLT_MAX)) &&
+                   fabsf(scar_core_signed_sqrt_f32(1.0e-42f) - 1.0e-21f) < 1.0e-24f &&
+                   fabsf(scar_core_signed_sqrt_f32(-1.0e-42f) + 1.0e-21f) < 1.0e-24f,
+                   "Gate 29: scar_core_signed_sqrt_f32 extreme/subnormal check failed");
+        CHECK_TRUE(scar_core_c1_x_logistic_f32(0.0f) == 0.0f &&
+                   scar_core_c1_x_logistic_f32((float)NAN) == 0.0f &&
+                   scar_isfinite_f32(scar_core_c1_x_logistic_f32(FLT_MAX)) &&
+                   scar_isfinite_f32(scar_core_c1_x_logistic_f32(-FLT_MAX)) &&
+                   scar_core_c1_x_logistic_f32(2.0f) > 1.0f &&
+                   scar_core_c1_x_logistic_f32(-2.0f) < 0.0f &&
+                   scar_core_c1_x_logistic_f32(-2.0f) > -1.0f,
+                   "Gate 29: scar_core_c1_x_logistic_f32 extreme check failed");
+        uint32_t h_cur[3] = {2u, 2u, 2u}, h_step[3] = {0}, h_com[3] = {0};
+        CHECK_TRUE(scar_qw4_ple_pad_token_id(1, 2u, 128u) == 2u &&
+                   scar_qw4_ple_pad_token_id(0, 2u, 128u) == 0u &&
+                   scar_qw4_ple_conv_ring_len(4u, 3u) == 10u &&
+                   scar_qw4_ple_conv_ring_len(4u, 0u) == 4u &&
+                   scar_qw4_ple_conv_ring_len(65536u, 65537u) == 0u &&
+                   scar_qw4_qsa_head_dim(4096u, 256u, 256u) == 256u &&
+                   scar_qw4_qsa_head_dim(4096u, 0u, 0u) == 64u,
+                   "Gate 29: PLE/QSA helper contract check failed");
+        scar_qw4_ple_step_hist(h_cur, 10u, 1, 2u, 128u, h_step, h_com);
+        CHECK_TRUE(h_step[0] == 10u && h_step[1] == 2u && h_step[2] == 2u &&
+                   h_com[0] == 10u && h_com[1] == 2u && h_com[2] == 2u,
+                   "Gate 29: PLE step 0 hist mismatch");
+        /* In-place aliasing safety: cur_hist == out_step_hist */
+        memcpy(h_cur, h_com, sizeof(h_cur));
+        scar_qw4_ple_step_hist(h_cur, 15u, 1, 2u, 128u, h_cur, h_com);
+        CHECK_TRUE(h_cur[0] == 15u && h_cur[1] == 10u && h_cur[2] == 2u &&
+                   h_com[0] == 15u && h_com[1] == 10u && h_com[2] == 2u,
+                   "Gate 29: PLE in-place aliasing mismatch");
+        scar_qw4_ple_step_hist(h_cur, 2u, 1, 2u, 128u, h_step, h_com); /* EOS token! */
+        CHECK_TRUE(h_step[0] == 2u && h_step[1] == 15u && h_step[2] == 10u &&
+                   h_com[0] == 2u && h_com[1] == 2u && h_com[2] == 2u,
+                   "Gate 29: PLE EOS segment-reset mismatch");
+        /* Standalone adversarial bounds on public scar_qw4_decode_engram_step_f32 */
+        ScarEngramView bad_ev;
+        memset(&bad_ev, 0, sizeof(bad_ev));
+        float dummy_cat[8] = {0};
+        bad_ev.hdr.num_heads = SCAR_ENGRAM_MAX_HEADS + 1u;
+        bad_ev.hdr.row_dim = 4u;
+        CHECK_TRUE(scar_qw4_decode_engram_step_f32(&bad_ev, h_step, dummy_cat) != 0,
+                   "Gate 29: decode_engram must reject num_heads > MAX");
+        bad_ev.hdr.num_heads = 1u;
+        bad_ev.hdr.ngram_size = 2u;
+        bad_ev.head_offsets[0] = -1;
+        bad_ev.head_vocab_sizes[0] = 8;
+        CHECK_TRUE(scar_qw4_decode_engram_step_f32(&bad_ev, h_step, dummy_cat) != 0,
+                   "Gate 29: decode_engram must reject negative head_offsets");
+        bad_ev.head_offsets[0] = 0;
+        bad_ev.head_vocab_sizes[0] = 0;
+        CHECK_TRUE(scar_qw4_decode_engram_step_f32(&bad_ev, h_step, dummy_cat) != 0,
+                   "Gate 29: decode_engram must reject non-positive head_vocab_sizes");
     }
 
     /* 3. scar-qw4-infer CLI --self-test & adversarial rejections */

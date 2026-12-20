@@ -36,38 +36,50 @@
 static void qw4_rms_norm_2e_f32(
     const float* x,
     const float* w_opt,
-    uint32_t dim,
+    uint32_t num_groups,
+    uint32_t group_dim,
+    int add_one_w,
+    int per_group_w,
     float* out
 ) {
-    if (dim == 0u || x == NULL || out == NULL) return;
-    float amax = 0.0f;
-    for (uint32_t i = 0u; i < dim; ++i) {
-        float ax = fabsf(scar_core_sanitize_f32(x[i]));
-        if (ax > amax) amax = ax;
-    }
-    float s1 = 1.0f, s2 = 1.0f, inv_s1 = 1.0f, inv_s2 = 1.0f;
-    int e_exp = 0, is_zero = 1;
-    scar_pow2_scales_from_amax_2e(amax, &s1, &s2, &inv_s1, &inv_s2, &e_exp, &is_zero);
-    (void)inv_s1; (void)inv_s2; (void)e_exp;
-    if (is_zero) {
-        memset(out, 0, (size_t)dim * sizeof(float));
-        return;
-    }
-    double sum_sq = 0.0;
-    for (uint32_t i = 0u; i < dim; ++i) {
-        double y = (double)((scar_core_sanitize_f32(x[i]) * s1) * s2);
-        sum_sq += y * y;
-    }
-    double mean_sq = sum_sq / (double)dim;
-    if (!(mean_sq > 0.0) || !scar_isfinite_f64(mean_sq)) {
-        memset(out, 0, (size_t)dim * sizeof(float));
-        return;
-    }
-    double inv_rms_y = 1.0 / sqrt(mean_sq);
-    for (uint32_t i = 0u; i < dim; ++i) {
-        double y = (double)((scar_core_sanitize_f32(x[i]) * s1) * s2);
-        double w = (w_opt != NULL) ? (double)scar_core_sanitize_f32(w_opt[i]) : 1.0;
-        out[i] = scar_clamp_f64_to_f32(y * inv_rms_y * w);
+    if (num_groups == 0u || group_dim == 0u || x == NULL || out == NULL) return;
+    for (uint32_t g = 0u; g < num_groups; ++g) {
+        const float* xg = x + (size_t)g * (size_t)group_dim;
+        float* yg       = out + (size_t)g * (size_t)group_dim;
+        const float* wg = (w_opt != NULL) ? (per_group_w ? (w_opt + (size_t)g * (size_t)group_dim) : w_opt) : NULL;
+        float amax = 0.0f;
+        for (uint32_t i = 0u; i < group_dim; ++i) {
+            float ax = fabsf(scar_core_sanitize_f32(xg[i]));
+            if (ax > amax) amax = ax;
+        }
+        float s1 = 1.0f, s2 = 1.0f, inv_s1 = 1.0f, inv_s2 = 1.0f;
+        int e_exp = 0, is_zero = 1;
+        scar_pow2_scales_from_amax_2e(amax, &s1, &s2, &inv_s1, &inv_s2, &e_exp, &is_zero);
+        (void)inv_s1; (void)inv_s2; (void)e_exp;
+        if (is_zero) {
+            memset(yg, 0, (size_t)group_dim * sizeof(float));
+            continue;
+        }
+        double sum_sq = 0.0;
+        for (uint32_t i = 0u; i < group_dim; ++i) {
+            double y = (double)((scar_core_sanitize_f32(xg[i]) * s1) * s2);
+            sum_sq += y * y;
+        }
+        double mean_sq = sum_sq / (double)group_dim;
+        if (!(mean_sq > 0.0) || !scar_isfinite_f64(mean_sq)) {
+            memset(yg, 0, (size_t)group_dim * sizeof(float));
+            continue;
+        }
+        double inv_rms_y = 1.0 / sqrt(mean_sq);
+        for (uint32_t i = 0u; i < group_dim; ++i) {
+            double y = (double)((scar_core_sanitize_f32(xg[i]) * s1) * s2);
+            double w = 1.0;
+            if (wg != NULL) {
+                double ws = (double)scar_core_sanitize_f32(wg[i]);
+                w = add_one_w ? (1.0 + ws) : ws;
+            }
+            yg[i] = scar_clamp_f64_to_f32(y * inv_rms_y * w);
+        }
     }
 }
 
@@ -511,6 +523,8 @@ typedef struct {
     Qw4MatSlot   ple_key_proj, ple_value_proj;
     Qw4RawSlot   ple_conv1d, ple_norm_key, ple_norm_query, ple_norm_conv;
     uint32_t     ple_conv_k;
+    uint32_t     ple_conv_dil;
+    uint32_t     ple_conv_ring_len;
 
     /* Strictly O(1) Per-Layer Persistent State */
     float*       dn_conv_ring;    /* [dn_conv_k * dn_qkv_total] */
@@ -529,7 +543,7 @@ typedef struct {
     float*       sc_biorth_sal;   /* [biorth_slots] */
     uint32_t     sc_biorth_count;
 
-    float*       ple_conv_ring;   /* [ple_conv_k * ple_proj_rows] */
+    float*       ple_conv_ring;   /* [ple_conv_ring_len * ple_proj_rows] */
     uint32_t     ple_conv_pos;
 } Qw4CpuLayer;
 
@@ -573,6 +587,7 @@ struct ScarQw4CpuEngine {
     uint32_t            ple_tok_hist[3];
 
     /* Pre-allocated scratch (zero per-token malloc!) */
+    float               hc_inj[4];    /* dedicated per-sublayer HC injection weights */
     float*              h_state;      /* [hc_count * d_model] */
     float*              h_tmp;        /* [hc_count * d_model] */
     float*              x_in;         /* [d_model] */
@@ -1161,7 +1176,7 @@ int scar_qw4_cpu_open(
             if (h->num_experts > max_work) max_work = h->num_experts;
         }
 
-        /* PLE / Engram validation (reject orphaned PLE norms/conv1d & mismatched norm_key) */
+        /* PLE / Engram validation (reject orphaned PLE norms/conv1d & mismatched norm dims) */
         if (ly->ple_key_proj.present || ly->ple_value_proj.present || ly->ple_conv1d.present ||
             ly->ple_norm_key.present || ly->ple_norm_query.present || ly->ple_norm_conv.present) {
             if (!ly->ple_key_proj.present || !ly->ple_value_proj.present) goto fail;
@@ -1174,13 +1189,23 @@ int scar_qw4_cpu_open(
             if (p_rows != D && p_rows != eng->info.hc_count * D) goto fail;
             if (ly->ple_value_proj.rows != D) goto fail;
             if (ly->ple_norm_key.present && ly->ple_norm_key.rows != p_rows) goto fail;
+            if (ly->ple_norm_query.present && ly->ple_norm_query.rows != p_rows) goto fail;
+            if (ly->ple_norm_conv.present && ly->ple_norm_conv.rows != p_rows) goto fail;
             if (ly->ple_conv1d.present) {
                 if (ly->ple_conv1d.rows != p_rows || ly->ple_conv1d.cols == 0u || ly->ple_conv1d.cols > 16u) goto fail;
-                ly->ple_conv_k = ly->ple_conv1d.cols;
-                size_t pc_n = (size_t)ly->ple_conv_k * (size_t)p_rows;
-                ly->ple_conv_ring = (float*)calloc(pc_n, sizeof(float));
-                if (!ly->ple_conv_ring) goto fail;
-                state_bytes += (uint64_t)pc_n * sizeof(float);
+                uint32_t dil = (eng->has_engram && eng->eng_view.hdr.ngram_size > 0u) ? eng->eng_view.hdr.ngram_size : 1u;
+                if (dil > 4u) goto fail;
+                ly->ple_conv_k        = ly->ple_conv1d.cols;
+                ly->ple_conv_dil      = dil;
+                ly->ple_conv_ring_len = scar_qw4_ple_conv_ring_len(ly->ple_conv_k, dil);
+                if (ly->ple_conv_ring_len == 0u) goto fail;
+                if (eng->has_engram) {
+                    size_t pc_n = 0u;
+                    if (scar_checked_mul_sz((size_t)ly->ple_conv_ring_len, (size_t)p_rows, &pc_n) != 0) goto fail;
+                    ly->ple_conv_ring = (float*)calloc(pc_n, sizeof(float));
+                    if (!ly->ple_conv_ring) goto fail;
+                    state_bytes += (uint64_t)pc_n * sizeof(float);
+                }
             }
             ly->has_ple = 1;
             if (p_rows > max_work) max_work = p_rows;
@@ -1275,6 +1300,12 @@ int scar_qw4_cpu_open(
         goto fail;
     }
 
+    uint32_t ple_pad_id = scar_qw4_ple_pad_token_id(
+        eng->has_bpe, eng->has_bpe ? eng->bpe_view.hdr.eos_id : 0u, h->vocab_size);
+    eng->ple_tok_hist[0] = ple_pad_id;
+    eng->ple_tok_hist[1] = ple_pad_id;
+    eng->ple_tok_hist[2] = ple_pad_id;
+
     state_bytes += (uint64_t)(SCAR_QW4_RECENT_RING_CAP + 3u) * sizeof(uint32_t);
     eng->init_state_bytes = state_bytes;
     eng->cur_state_bytes  = state_bytes;
@@ -1312,8 +1343,8 @@ int scar_qw4_cpu_reset_state(ScarQw4CpuEngine* eng) {
         ly->sc_ring_pos = 0u;
         ly->sc_ring_valid = 0u;
         ly->sc_biorth_count = 0u;
-        if (ly->ple_conv_ring) {
-            memset(ly->ple_conv_ring, 0, (size_t)ly->ple_conv_k * (size_t)ly->ple_key_proj.rows * sizeof(float));
+        if (ly->ple_conv_ring && ly->ple_conv_ring_len > 0u) {
+            memset(ly->ple_conv_ring, 0, (size_t)ly->ple_conv_ring_len * (size_t)ly->ple_key_proj.rows * sizeof(float));
         }
         ly->ple_conv_pos = 0u;
     }
@@ -1321,7 +1352,11 @@ int scar_qw4_cpu_reset_state(ScarQw4CpuEngine* eng) {
     eng->recent_len = 0u;
     eng->recent_pos = 0u;
     memset(eng->recent_tokens, 0, sizeof(eng->recent_tokens));
-    memset(eng->ple_tok_hist, 0, sizeof(eng->ple_tok_hist));
+    uint32_t ple_pad_id = scar_qw4_ple_pad_token_id(
+        eng->has_bpe, eng->has_bpe ? eng->bpe_view.hdr.eos_id : 0u, eng->info.vocab_size);
+    eng->ple_tok_hist[0] = ple_pad_id;
+    eng->ple_tok_hist[1] = ple_pad_id;
+    eng->ple_tok_hist[2] = ple_pad_id;
     return 0;
 }
 
@@ -1414,22 +1449,33 @@ static int qw4_run_scache_mh_layer(
         return -1;
     }
 
-    /* Optional per-head 2^E Q/K norm */
+    /* De-interleave QSA q_proj per-head [H, 2*hd] -> [Q(o_in), gate(o_in)] out-of-place via work_d */
+    if (ly->qsa_has_gate) {
+        uint32_t qnd = ly->qsa_q_norm.present ? ly->qsa_q_norm.rows : 0u;
+        uint32_t knd = ly->qsa_k_norm.present ? ly->qsa_k_norm.rows : 0u;
+        uint32_t hd  = scar_qw4_qsa_head_dim(ly->qsa_o_in, qnd, knd);
+        uint32_t nh  = ly->qsa_o_in / hd;
+        for (uint32_t h_i = 0u; h_i < nh; ++h_i) {
+            memcpy(y_o_in + (size_t)h_i * (size_t)hd,
+                   q_raw + (size_t)h_i * 2u * (size_t)hd,
+                   (size_t)hd * sizeof(float));
+            memcpy(y_o_in + (size_t)ly->qsa_o_in + (size_t)h_i * (size_t)hd,
+                   q_raw + ((size_t)h_i * 2u + 1u) * (size_t)hd,
+                   (size_t)hd * sizeof(float));
+        }
+        memcpy(q_raw, y_o_in, (size_t)2u * (size_t)ly->qsa_o_in * sizeof(float));
+    }
+
+    /* Optional per-head zero-centered 2^E Q/K norm (Qwen4MoeTextRMSNorm: 1 + w, shared [head_dim] weight) */
     if (ly->qsa_q_norm.present) {
         uint32_t qnd = ly->qsa_q_norm.rows;
         uint32_t nq  = ly->qsa_o_in / qnd;
-        const float* qw = (const float*)ly->qsa_q_norm.ptr;
-        for (uint32_t h = 0u; h < nq; ++h) {
-            qw4_rms_norm_2e_f32(q_raw + (size_t)h * qnd, qw, qnd, q_raw + (size_t)h * qnd);
-        }
+        qw4_rms_norm_2e_f32(q_raw, (const float*)ly->qsa_q_norm.ptr, nq, qnd, 1, 0, q_raw);
     }
     if (ly->qsa_k_norm.present) {
         uint32_t knd = ly->qsa_k_norm.rows;
         uint32_t nk  = ly->qsa_kv_out / knd;
-        const float* kw = (const float*)ly->qsa_k_norm.ptr;
-        for (uint32_t h = 0u; h < nk; ++h) {
-            qw4_rms_norm_2e_f32(k_raw + (size_t)h * knd, kw, knd, k_raw + (size_t)h * knd);
-        }
+        qw4_rms_norm_2e_f32(k_raw, (const float*)ly->qsa_k_norm.ptr, nk, knd, 1, 0, k_raw);
     }
 
     /* Fold Q [o_in -> D] & norm-preserving GQA-repeat K/V [kv_out -> D] using pre-allocated sc_work (0 malloc!) */
@@ -1633,17 +1679,18 @@ static int qw4_run_deltanet_layer(
             const uint8_t* wptr = ly->dn_conv1d.ptr + (size_t)c * (size_t)ck * 2u;
             double acc = 0.0;
             for (uint32_t k = 0u; k < ck; ++k) {
-                uint32_t slot = (pos + ck - (ck - 1u - k)) % ck;
+                uint32_t lag  = ck - 1u - k;
+                uint32_t slot = (pos >= lag) ? (pos - lag) : (pos + (ck - lag));
                 float w = scar_f16_bits_to_f32(scar_ld_le16(wptr + (size_t)k * 2u));
                 acc += (double)w * (double)ly->dn_conv_ring[(size_t)slot * (size_t)Q + c];
             }
             float cv = scar_clamp_f64_to_f32(acc);
-            qkv[c] = cv * scar_core_c1_logistic_f32(cv);
+            qkv[c] = scar_core_c1_x_logistic_f32(cv);
         }
         ly->dn_conv_pos = (pos + 1u) % ck;
     } else {
         for (uint32_t c = 0u; c < ly->dn_qkv_total; ++c) {
-            qkv[c] = qkv[c] * scar_core_c1_logistic_f32(qkv[c]);
+            qkv[c] = scar_core_c1_x_logistic_f32(qkv[c]);
         }
     }
 
@@ -1668,6 +1715,8 @@ static int qw4_run_deltanet_layer(
         }
         (void)scar_unit_row_2e_f32(q_all + (size_t)kh_idx * kd, qp, (int)kd, 0.0f);
         (void)scar_unit_row_2e_f32(k_all + (size_t)kh_idx * kd, kp, (int)kd, 0.0f);
+        float q_scale = 1.0f / sqrtf((float)kd);
+        for (uint32_t j = 0u; j < kd; ++j) qp[j] *= q_scale;
         const float* vh = v_all + (size_t)h * vd;
 
         float a_log = scar_bits_to_f32(scar_ld_u32(ly->dn_a_log.ptr + (size_t)h * 4u));
@@ -1693,13 +1742,15 @@ static int qw4_run_deltanet_layer(
             oh[i] = scar_clamp_f64_to_f32(sq);
         }
         if (ly->dn_norm.present) {
-            qw4_rms_norm_2e_f32(oh, (const float*)ly->dn_norm.ptr, vd, oh);
+            /* Qwen4MoeTextRMSNormGated uses direct weight w (add_one_w = 0) */
+            qw4_rms_norm_2e_f32(oh, (const float*)ly->dn_norm.ptr, 1u, vd, 0, 0, oh);
         }
         if (ly->dn_in_z.present) {
+            /* Official output_gate_type = "sigmoid" -> pure C^1 logistic gate */
             const float* zh = z + (size_t)h * vd;
             for (uint32_t i = 0u; i < vd; ++i) {
                 float zv = scar_core_sanitize_f32(zh[i]);
-                oh[i] = scar_clamp_f64_to_f32((double)oh[i] * ((double)zv * (double)scar_core_c1_logistic_f32(zv)));
+                oh[i] = scar_clamp_f64_to_f32((double)oh[i] * (double)scar_core_c1_logistic_f32(zv));
             }
         }
         if (kd > 256u) { free(qp); free(kp); }
@@ -1760,7 +1811,7 @@ static int qw4_run_moe_layer(
         for (uint32_t i = 0u; i < inter; ++i) {
             float g = scar_core_sanitize_f32(gu_buf[i]);
             float u = scar_core_sanitize_f32(gu_buf[inter + i]);
-            act_buf[i] = scar_clamp_f64_to_f32(((double)g * (double)scar_core_c1_logistic_f32(g)) * (double)u);
+            act_buf[i] = scar_clamp_f64_to_f32((double)scar_core_c1_x_logistic_f32(g) * (double)u);
         }
         if (qw4_cpu_block_gemv_with_scratch_f32(&ly->moe_slab.routed_down[eid].view, act_buf, exp_out, &eng->gemv_scratch) != 0) return -1;
         for (uint32_t c = 0u; c < D; ++c) {
@@ -1784,7 +1835,7 @@ static int qw4_run_moe_layer(
         for (uint32_t i = 0u; i < si; ++i) {
             float g = scar_core_sanitize_f32(gu_buf[i]);
             float u = scar_core_sanitize_f32(gu_buf[si + i]);
-            act_buf[i] = scar_clamp_f64_to_f32(((double)g * (double)scar_core_c1_logistic_f32(g)) * (double)u);
+            act_buf[i] = scar_clamp_f64_to_f32((double)scar_core_c1_x_logistic_f32(g) * (double)u);
         }
         if (qw4_cpu_block_gemv_with_scratch_f32(&ly->moe_slab.shared[2].view, act_buf, exp_out, &eng->gemv_scratch) != 0) return -1;
         for (uint32_t c = 0u; c < D; ++c) {
@@ -1798,9 +1849,10 @@ static int qw4_run_ple_engram(ScarQw4CpuEngine* eng, Qw4CpuLayer* ly, const uint
     if (!ly->has_ple || !eng->has_engram) return 0;
     const ScarEngramView* ev = &eng->eng_view;
     const uint32_t D  = eng->info.d_model;
-    float* e_cat = eng->work_a; /* [nh * rd] */
-    float* k_ple = eng->work_b; /* [ple_key_proj.rows] */
-    float* v_ple = eng->work_c; /* [D] */
+    float* e_cat  = eng->work_a; /* [nh * rd] */
+    float* k_ple  = eng->work_b; /* [ple_key_proj.rows] */
+    float* v_ple  = eng->work_c; /* [D] */
+    float* gv_buf = eng->work_d; /* [ple_key_proj.rows] */
 
     if (scar_qw4_decode_engram_step_f32(ev, ple_hist, e_cat) != 0) return -1;
 
@@ -1810,70 +1862,107 @@ static int qw4_run_ple_engram(ScarQw4CpuEngine* eng, Qw4CpuLayer* ly, const uint
     }
 
     uint32_t pr = ly->ple_key_proj.rows;
+    uint32_t n_streams = (pr == eng->info.hc_count * D) ? eng->info.hc_count : 1u;
+
+    /* Exact Qwen4MoeTextPLELayer: grouped (1+w) norm_key & norm_query -> signed_sqrt gate -> gv -> norm_conv + dilated conv1d */
     if (ly->ple_norm_key.present) {
-        qw4_rms_norm_2e_f32(k_ple, (const float*)ly->ple_norm_key.ptr, pr, k_ple);
+        qw4_rms_norm_2e_f32(k_ple, (const float*)ly->ple_norm_key.ptr, n_streams, D, 1, 1, k_ple);
     }
-    if (ly->ple_conv_k > 0u) {
-        uint32_t ck = ly->ple_conv_k;
-        uint32_t pos = ly->ple_conv_pos;
-        memcpy(ly->ple_conv_ring + (size_t)pos * (size_t)pr, k_ple, (size_t)pr * sizeof(float));
+    const float* q_src = eng->h_state;
+    if (ly->ple_norm_query.present) {
+        qw4_rms_norm_2e_f32(eng->h_state, (const float*)ly->ple_norm_query.ptr, n_streams, D, 1, 1, eng->h_tmp);
+        q_src = eng->h_tmp;
+    }
+
+    double inv_sqrt_d = 1.0 / sqrt((double)D);
+    for (uint32_t s = 0u; s < n_streams; ++s) {
+        const float* qs = q_src + (size_t)s * (size_t)D;
+        const float* ks = k_ple + (size_t)s * (size_t)D;
+        float* gvs      = gv_buf + (size_t)s * (size_t)D;
+        double dot = 0.0;
+        for (uint32_t c = 0u; c < D; ++c) {
+            dot += (double)scar_core_sanitize_f32(qs[c]) * (double)scar_core_sanitize_f32(ks[c]);
+        }
+        float raw_g = scar_clamp_f64_to_f32(dot * inv_sqrt_d);
+        float gate  = scar_core_c1_logistic_f32(scar_core_signed_sqrt_f32(raw_g));
+        for (uint32_t c = 0u; c < D; ++c) {
+            gvs[c] = scar_clamp_f64_to_f32((double)gate * (double)scar_core_sanitize_f32(v_ple[c]));
+        }
+    }
+
+    if (ly->ple_conv_k > 0u && ly->ple_conv_ring != NULL && ly->ple_conv_ring_len > 0u) {
+        float* conv_in = eng->work_a; /* e_cat is dead, size >= pr */
+        if (ly->ple_norm_conv.present) {
+            qw4_rms_norm_2e_f32(gv_buf, (const float*)ly->ple_norm_conv.ptr, n_streams, D, 1, 1, conv_in);
+        } else {
+            memcpy(conv_in, gv_buf, (size_t)pr * sizeof(float));
+        }
+        uint32_t ck   = ly->ple_conv_k;
+        uint32_t dil  = (ly->ple_conv_dil > 0u) ? ly->ple_conv_dil : 1u;
+        uint32_t rlen = ly->ple_conv_ring_len;
+        uint32_t pos  = ly->ple_conv_pos % rlen;
+        memcpy(ly->ple_conv_ring + (size_t)pos * (size_t)pr, conv_in, (size_t)pr * sizeof(float));
         for (uint32_t c = 0u; c < pr; ++c) {
             const uint8_t* wptr = ly->ple_conv1d.ptr + (size_t)c * (size_t)ck * 2u;
             double acc = 0.0;
             for (uint32_t k = 0u; k < ck; ++k) {
-                uint32_t slot = (pos + ck - (ck - 1u - k)) % ck;
+                uint32_t lag  = (ck - 1u - k) * dil;
+                uint32_t slot = (pos >= lag) ? (pos - lag) : (pos + (rlen - lag));
                 float w = scar_f16_bits_to_f32(scar_ld_le16(wptr + (size_t)k * 2u));
                 acc += (double)w * (double)ly->ple_conv_ring[(size_t)slot * (size_t)pr + c];
             }
-            k_ple[c] = scar_clamp_f64_to_f32(acc);
+            float cv = scar_core_c1_x_logistic_f32(scar_clamp_f64_to_f32(acc));
+            eng->h_state[c] = scar_clamp_f64_to_f32((double)eng->h_state[c] + (double)gv_buf[c] + (double)cv);
         }
-        ly->ple_conv_pos = (pos + 1u) % ck;
-    }
-
-    /* Gated injection into h_state (both hc_count=1 and hc_count=4) */
-    uint32_t n_streams = (pr == eng->info.hc_count * D) ? eng->info.hc_count : 1u;
-    for (uint32_t s = 0u; s < n_streams; ++s) {
-        float* hs = eng->h_state + (size_t)s * (size_t)D;
-        const float* ks = k_ple + (size_t)s * (size_t)D;
-        double dot = 0.0;
-        for (uint32_t c = 0u; c < D; ++c) dot += (double)hs[c] * (double)ks[c];
-        float gate = scar_core_c1_logistic_f32((float)(dot / sqrt((double)D)));
-        for (uint32_t c = 0u; c < D; ++c) {
-            hs[c] = scar_clamp_f64_to_f32((double)hs[c] + (double)gate * (double)v_ple[c]);
+        ly->ple_conv_pos = (pos + 1u) % rlen;
+    } else {
+        for (uint32_t c = 0u; c < pr; ++c) {
+            eng->h_state[c] = scar_clamp_f64_to_f32((double)eng->h_state[c] + (double)gv_buf[c]);
         }
     }
     return 0;
 }
 
-static void qw4_hc_pre_mix(
+/* Unified Qwen4MoeTextGatedResidual for ALL 81 HC blocks (attn_hc, mlp_hc, and root FINAL_HC).
+ * Preserves h_state intact; outputs mixed_input[D] and optional injection_weights[4]. */
+static void qw4_hc_mix_input(
     ScarQw4CpuEngine* eng,
     const Qw4RawSlot* hc_norm,
     const Qw4RawSlot* hc_down,
     const Qw4RawSlot* hc_up,
-    const Qw4RawSlot* hc_inject,
+    const Qw4RawSlot* hc_inject_opt,
     uint32_t hc_lowrank,
-    float* out_sub_in
+    float* out_mixed,
+    float* out_inj_opt
 ) {
-    const uint32_t D = eng->info.d_model;
+    if (eng == NULL || hc_norm == NULL || hc_down == NULL || hc_up == NULL || out_mixed == NULL) return;
+    const uint32_t D  = eng->info.d_model;
     const uint32_t H4 = 4u * D;
-    float* h_norm = eng->h_tmp;
-    float* low    = eng->work_a;
-    float* inj    = eng->work_b;
-    qw4_rms_norm_2e_f32(eng->h_state, (const float*)hc_norm->ptr, H4, h_norm);
+    float* h_norm  = eng->h_tmp;
+    float* low     = eng->work_a;
+    float* mix_raw = eng->work_c;
+    qw4_rms_norm_2e_f32(eng->h_state, (const float*)hc_norm->ptr, 4u, D, 1, 1, h_norm);
     qw4_raw_f16_matvec(hc_down->ptr, hc_lowrank, H4, h_norm, low);
-    qw4_raw_f16_matvec(hc_up->ptr, H4, hc_lowrank, low, eng->work_c);
-    qw4_raw_f16_matvec(hc_inject->ptr, 4u, H4, h_norm, inj);
-    for (uint32_t c = 0u; c < H4; ++c) {
-        eng->h_state[c] = scar_clamp_f64_to_f32((double)eng->h_state[c] + 0.25 * (double)eng->work_c[c]);
+    for (uint32_t i = 0u; i < hc_lowrank; ++i) {
+        low[i] = scar_core_c1_x_logistic_f32(scar_clamp_f64_to_f32((double)low[i] * 0.25));
     }
-    float w_sum = 0.0f;
-    float sw[4];
-    for (uint32_t s = 0u; s < 4u; ++s) { sw[s] = scar_core_c1_logistic_f32(inj[s]); w_sum += sw[s]; }
-    float inv_w = (w_sum > 0.0f) ? (1.0f / w_sum) : 0.25f;
+    qw4_raw_f16_matvec(hc_up->ptr, H4, hc_lowrank, low, mix_raw);
     for (uint32_t c = 0u; c < D; ++c) {
         double acc = 0.0;
-        for (uint32_t s = 0u; s < 4u; ++s) acc += (double)(sw[s] * inv_w) * (double)eng->h_state[s * D + c];
-        out_sub_in[c] = scar_clamp_f64_to_f32(acc);
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            size_t idx = (size_t)s * (size_t)D + (size_t)c;
+            double hn = (double)scar_core_sanitize_f32(h_norm[idx]);
+            double g  = (double)scar_core_c1_logistic_f32(scar_core_sanitize_f32(mix_raw[idx]));
+            acc += hn * g;
+        }
+        out_mixed[c] = scar_clamp_f64_to_f32(acc * 0.25);
+    }
+    if (hc_inject_opt != NULL && hc_inject_opt->present && out_inj_opt != NULL) {
+        float inj_raw[4];
+        qw4_raw_f16_matvec(hc_inject_opt->ptr, 4u, H4, h_norm, inj_raw);
+        for (uint32_t s = 0u; s < 4u; ++s) {
+            out_inj_opt[s] = 2.0f * scar_core_c1_logistic_f32(scar_clamp_f64_to_f32((double)inj_raw[s] * 0.25));
+        }
     }
 }
 
@@ -1891,8 +1980,13 @@ int scar_qw4_cpu_step_token(
     const uint32_t D = eng->info.d_model;
     const uint32_t V = eng->info.vocab_size;
 
-    /* Prepare next 3-token PLE history (committed ONLY after step succeeds!) */
-    uint32_t next_ple_hist[3] = { token_id, eng->ple_tok_hist[0], eng->ple_tok_hist[1] };
+    /* Prepare EOS-safe 3-token PLE history (committed ONLY after step succeeds!) */
+    uint32_t step_ple_hist[3];
+    uint32_t commit_ple_hist[3];
+    scar_qw4_ple_step_hist(
+        eng->ple_tok_hist, token_id,
+        eng->has_bpe, eng->has_bpe ? eng->bpe_view.hdr.eos_id : 0u, V,
+        step_ple_hist, commit_ple_hist);
 
     /* 1. O(1) embed_tokens single-row decode (zero full-vocab materialization!) */
     const uint32_t ebpr = eng->embed_tokens.view.blocks_per_row;
@@ -1915,19 +2009,19 @@ int scar_qw4_cpu_step_token(
     for (uint32_t l = 0u; l < eng->info.num_layers; ++l) {
         Qw4CpuLayer* ly = &eng->layers[l];
         if (ly->has_ple) {
-            if (qw4_run_ple_engram(eng, ly, next_ple_hist) != 0) return -1;
+            if (qw4_run_ple_engram(eng, ly, step_ple_hist) != 0) return -1;
         }
 
         /* Attention / Recurrence sublayer */
         if (ly->has_deltanet || ly->has_scache) {
             if (ly->has_hc) {
-                qw4_hc_pre_mix(eng, &ly->hc_attn_norm, &ly->hc_attn_down, &ly->hc_attn_up,
-                               &ly->hc_attn_inject, ly->hc_lowrank, eng->x_in);
+                qw4_hc_mix_input(eng, &ly->hc_attn_norm, &ly->hc_attn_down, &ly->hc_attn_up,
+                                 &ly->hc_attn_inject, ly->hc_lowrank, eng->x_in, eng->hc_inj);
             } else {
                 memcpy(eng->x_in, eng->h_state, (size_t)D * sizeof(float));
             }
             if (ly->input_norm.present) {
-                qw4_rms_norm_2e_f32(eng->x_in, (const float*)ly->input_norm.ptr, D, eng->x_norm);
+                qw4_rms_norm_2e_f32(eng->x_in, (const float*)ly->input_norm.ptr, 1u, D, 1, 0, eng->x_norm);
             } else {
                 memcpy(eng->x_norm, eng->x_in, (size_t)D * sizeof(float));
             }
@@ -1940,9 +2034,10 @@ int scar_qw4_cpu_step_token(
                 innov_cnt++;
             }
             for (uint32_t s = 0u; s < eng->info.hc_count; ++s) {
+                double iw = ly->has_hc ? (double)eng->hc_inj[s] : 1.0;
                 float* hs = eng->h_state + (size_t)s * (size_t)D;
                 for (uint32_t c = 0u; c < D; ++c) {
-                    hs[c] = scar_clamp_f64_to_f32((double)hs[c] + (double)eng->sub_out[c]);
+                    hs[c] = scar_clamp_f64_to_f32((double)hs[c] + iw * (double)eng->sub_out[c]);
                 }
             }
         }
@@ -1950,21 +2045,22 @@ int scar_qw4_cpu_step_token(
         /* MoE sublayer */
         if (ly->has_moe) {
             if (ly->has_hc) {
-                qw4_hc_pre_mix(eng, &ly->hc_mlp_norm, &ly->hc_mlp_down, &ly->hc_mlp_up,
-                               &ly->hc_mlp_inject, ly->hc_lowrank, eng->x_in);
+                qw4_hc_mix_input(eng, &ly->hc_mlp_norm, &ly->hc_mlp_down, &ly->hc_mlp_up,
+                                 &ly->hc_mlp_inject, ly->hc_lowrank, eng->x_in, eng->hc_inj);
             } else {
                 memcpy(eng->x_in, eng->h_state, (size_t)D * sizeof(float));
             }
             if (ly->post_attn_norm.present) {
-                qw4_rms_norm_2e_f32(eng->x_in, (const float*)ly->post_attn_norm.ptr, D, eng->x_norm);
+                qw4_rms_norm_2e_f32(eng->x_in, (const float*)ly->post_attn_norm.ptr, 1u, D, 1, 0, eng->x_norm);
             } else {
                 memcpy(eng->x_norm, eng->x_in, (size_t)D * sizeof(float));
             }
             if (qw4_run_moe_layer(eng, ly, eng->x_norm, eng->sub_out) != 0) return -1;
             for (uint32_t s = 0u; s < eng->info.hc_count; ++s) {
+                double iw = ly->has_hc ? (double)eng->hc_inj[s] : 1.0;
                 float* hs = eng->h_state + (size_t)s * (size_t)D;
                 for (uint32_t c = 0u; c < D; ++c) {
-                    hs[c] = scar_clamp_f64_to_f32((double)hs[c] + (double)eng->sub_out[c]);
+                    hs[c] = scar_clamp_f64_to_f32((double)hs[c] + iw * (double)eng->sub_out[c]);
                 }
             }
         }
@@ -1972,26 +2068,11 @@ int scar_qw4_cpu_step_token(
 
     /* 3. Root output contraction (hyper_connection_mixer OR HC collapse) + optional final_norm -> lm_head */
     if (eng->has_final_hc) {
-        const uint32_t H4 = 4u * D;
-        float* h_norm  = eng->h_tmp;
-        float* low     = eng->work_a;
-        float* mix_raw = eng->work_c;
         float* dst_out = eng->final_norm.present ? eng->x_in : eng->x_norm;
-        qw4_rms_norm_2e_f32(eng->h_state, (const float*)eng->final_hc_norm.ptr, H4, h_norm);
-        qw4_raw_f16_matvec(eng->final_hc_down.ptr, eng->final_hc_lowrank, H4, h_norm, low);
-        qw4_raw_f16_matvec(eng->final_hc_up.ptr, H4, eng->final_hc_lowrank, low, mix_raw);
-        for (uint32_t c = 0u; c < D; ++c) {
-            double acc = 0.0;
-            for (uint32_t s = 0u; s < 4u; ++s) {
-                size_t idx = (size_t)s * (size_t)D + (size_t)c;
-                double hn = (double)scar_core_sanitize_f32(h_norm[idx]);
-                double g  = (double)scar_core_c1_logistic_f32(scar_core_sanitize_f32(mix_raw[idx]));
-                acc += hn * g;
-            }
-            dst_out[c] = scar_clamp_f64_to_f32(acc * 0.25);
-        }
+        qw4_hc_mix_input(eng, &eng->final_hc_norm, &eng->final_hc_down, &eng->final_hc_up,
+                         NULL, eng->final_hc_lowrank, dst_out, NULL);
         if (eng->final_norm.present) {
-            qw4_rms_norm_2e_f32(eng->x_in, (const float*)eng->final_norm.ptr, D, eng->x_norm);
+            qw4_rms_norm_2e_f32(eng->x_in, (const float*)eng->final_norm.ptr, 1u, D, 1, 0, eng->x_norm);
         }
     } else {
         if (eng->info.hc_count > 1u) {
@@ -2005,13 +2086,13 @@ int scar_qw4_cpu_step_token(
             memcpy(eng->x_in, eng->h_state, (size_t)D * sizeof(float));
         }
         if (eng->final_norm.present) {
-            qw4_rms_norm_2e_f32(eng->x_in, (const float*)eng->final_norm.ptr, D, eng->x_norm);
+            qw4_rms_norm_2e_f32(eng->x_in, (const float*)eng->final_norm.ptr, 1u, D, 1, 0, eng->x_norm);
         } else {
             memcpy(eng->x_norm, eng->x_in, (size_t)D * sizeof(float));
         }
     }
     if (qw4_cpu_block_gemv_with_scratch_f32(&eng->lm_head.view, eng->x_norm, eng->logits_buf, &eng->gemv_scratch) != 0) return -1;
-    memcpy(eng->ple_tok_hist, next_ple_hist, sizeof(eng->ple_tok_hist));
+    memcpy(eng->ple_tok_hist, commit_ple_hist, sizeof(eng->ple_tok_hist));
     if (out_logits_opt != NULL) {
         memcpy(out_logits_opt, eng->logits_buf, (size_t)V * sizeof(float));
     }
