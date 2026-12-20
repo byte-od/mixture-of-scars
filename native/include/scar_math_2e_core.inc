@@ -44,7 +44,9 @@
 #ifndef SCAR_SCI2D_CODEC_D4_VQ4
 #define SCAR_SCI2D_CODEC_D4_VQ4               0u
 #define SCAR_SCI2D_CODEC_GOSSET_E8            1u
+#define SCAR_SCI2D_CODEC_INT4_BLK64           2u
 #define SCAR_SCI2D_G0_SCALE_SENTINEL          (-1.0f)
+#define SCAR_SCI2D_G0_SCALE_F16_SENTINEL      0xBC00u /* -1.0 in IEEE-754 binary16 */
 #define SCAR_SCI2D_SUBFLAG_RAW_BYPASS         0x0001u
 #define SCAR_SCI2D_SUBFLAG_BILATERAL_DEQ      0x0002u
 #define SCAR_SCI2D_SUBFLAG_PER_RANK_GAMMA     0x0004u
@@ -55,7 +57,13 @@
 #define SCAR_SCI2D_SUBFLAG_BIORTH_DUAL        0x0080u
 #define SCAR_SCI2D_SUBFLAG_POPCNT_NANMASK     0x0100u
 #define SCAR_SCI2D_SUBFLAG_BLOCK_MEAN_F16     0x0200u
-#define SCAR_SCI2D_SUBFLAG_KNOWN_MASK         0x03FFu
+#define SCAR_SCI2D_SUBFLAG_FP16_SCALES        0x0400u /* Block-64 scales stored as uint16_t binary16 (2 B/blk) */
+#define SCAR_SCI2D_SUBFLAG_E8_MULTISHELL      0x0800u /* E8 2-bit radial shells co-located at codes_offset + align64 */
+#define SCAR_SCI2D_SUBFLAG_INT4_SCAR          0x1000u /* INT4-B64 symmetric scars + co-located FP16 scales in TA/TB */
+#define SCAR_SCI2D_SUBFLAG_FWHT_WIDE          0x2000u /* Wide FWHT-1024 (cols%1024==0) or FWHT-512 (cols%512==0) */
+#define SCAR_SCI2D_SUBFLAG_COL_SPIKE_FP16     0x4000u /* Exact sparse FP16 columns (mutually exclusive with ROW_SPIKE_CSR) */
+#define SCAR_SCI2D_SUBFLAG_LEGACY_MASK        0x03FFu /* Subflags supported by legacy scientific GPU decode/gather */
+#define SCAR_SCI2D_SUBFLAG_KNOWN_MASK         0x7FFFu
 /* Single-source Q8 scale-invariant auto-gate for BLOCK_MEAN_F16 (15% avg per-block DC energy:
  * dc_sum_q8 * 100ULL > active_cnt * 3840ULL; zero uint32 overflow up to 16.7M blocks). */
 #define SCAR_SCI2D_BLKMEAN_Q8_SCALE           256u
@@ -315,6 +323,8 @@
 #define SCAR_BLOCK_CAYLEY_DT_MIX              0.20f
 #define SCAR_BLOCK_CAYLEY_DET_EPS_F32         1e-12f
 #define SCAR_MOS_MAX_TOPK                     4u
+#define SCAR_MOE_MAX_TOPK                     8u
+#define SCAR_QW4_VACUUM_TOKEN_SENTINEL        0xFFFFFFFFu
 #define SCAR_MOS_GAMMA_READ_MAX               64.0f
 #define SCAR_MOS_KAPPA_CLAMP_LO               (-1.0f)
 #define SCAR_MOS_KAPPA_DORMANT_CEIL           1.05f
@@ -2400,4 +2410,83 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_f32_bits_to_total_order(SCAR_M2E_U32 b) {
 
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_total_order_to_f32_bits(SCAR_M2E_U32 k) {
     return ((k & (SCAR_M2E_U32)0x80000000u) != (SCAR_M2E_U32)0u) ? (k ^ (SCAR_M2E_U32)0x80000000u) : (~k);
+}
+
+/* ============================================================================
+ * Single-Source SC2DSCAR v2 Extended Codec, Symmetric INT4-B64 & Engram Hash
+ * Helpers (C11, C++20, CUDA & Metal MSL)
+ * ============================================================================ */
+
+/* Returns byte stride per Block-64 code block (0u on unknown codec_mode -> fail-closed). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_sci2d_code_stride(SCAR_M2E_U32 codec_mode) {
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_D4_VQ4)      return (SCAR_M2E_U32)16u;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_GOSSET_E8)   return (SCAR_M2E_U32)8u;
+    if (codec_mode == (SCAR_M2E_U32)SCAR_SCI2D_CODEC_INT4_BLK64)  return (SCAR_M2E_U32)32u;
+    return (SCAR_M2E_U32)0u;
+}
+
+/* Deterministic FWHT_WIDE transform width: 1024 if cols%1024==0, 512 if cols%512==0, else 0 (invalid). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_sci2d_fwht_wide_width(SCAR_M2E_U32 cols) {
+    if (cols >= (SCAR_M2E_U32)1024u && (cols & (SCAR_M2E_U32)1023u) == (SCAR_M2E_U32)0u) return (SCAR_M2E_U32)1024u;
+    if (cols >= (SCAR_M2E_U32)512u  && (cols & (SCAR_M2E_U32)511u)  == (SCAR_M2E_U32)0u) return (SCAR_M2E_U32)512u;
+    return (SCAR_M2E_U32)0u;
+}
+
+/* Symmetric signed INT4 [-7..+7] 4-bit two's-complement pack/unpack (LSB-first: even=lo, odd=hi;
+ * nibble 0x8 (-8) is reserved/invalid so 0x00 always unpacks cleanly to (0, 0)). */
+SCAR_M2E_FN SCAR_M2E_U8 scar_core_int4_pack_pair_u8(int q0, int q1) {
+    if (q0 < -7) q0 = -7;
+    if (q0 >  7) q0 =  7;
+    if (q1 < -7) q1 = -7;
+    if (q1 >  7) q1 =  7;
+    SCAR_M2E_U32 lo = ((SCAR_M2E_U32)q0) & (SCAR_M2E_U32)0x0Fu;
+    SCAR_M2E_U32 hi = ((SCAR_M2E_U32)q1) & (SCAR_M2E_U32)0x0Fu;
+    return (SCAR_M2E_U8)(lo | (hi << (SCAR_M2E_U32)4u));
+}
+
+SCAR_M2E_FN int scar_core_int4_unpack_nibble_i32(SCAR_M2E_U32 nib4) {
+    SCAR_M2E_U32 n = nib4 & (SCAR_M2E_U32)0x0Fu;
+    return ((n & (SCAR_M2E_U32)0x08u) != (SCAR_M2E_U32)0u)
+        ? ((int)n - 16)
+        : (int)n;
+}
+
+SCAR_M2E_FN int scar_core_int4_byte_sym_valid(SCAR_M2E_U8 packed) {
+    SCAR_M2E_U32 lo = ((SCAR_M2E_U32)packed) & (SCAR_M2E_U32)0x0Fu;
+    SCAR_M2E_U32 hi = (((SCAR_M2E_U32)packed) >> (SCAR_M2E_U32)4u) & (SCAR_M2E_U32)0x0Fu;
+    return (lo != (SCAR_M2E_U32)0x08u && hi != (SCAR_M2E_U32)0x08u) ? 1 : 0;
+}
+
+/* Packed INT4 codes bytes per row for Block-64 padded dimension dim (32 B per 64-elem block). */
+SCAR_M2E_FN SCAR_M2E_U64 scar_core_int4_blk64_row_code_bytes(SCAR_M2E_U32 dim) {
+    SCAR_M2E_U64 blks = ((SCAR_M2E_U64)dim + (SCAR_M2E_U64)63ULL) >> (SCAR_M2E_U64)6u;
+    return blks * (SCAR_M2E_U64)32ULL;
+}
+
+/* Co-located INT4-B64 slab bytes for [rows, dim]: align64(rows * blks * 32) + rows * blks * 2 (FP16 scales). */
+SCAR_M2E_FN SCAR_M2E_U64 scar_core_int4_blk64_slab_bytes(SCAR_M2E_U32 rows, SCAR_M2E_U32 dim) {
+    SCAR_M2E_U64 blks = ((SCAR_M2E_U64)dim + (SCAR_M2E_U64)63ULL) >> (SCAR_M2E_U64)6u;
+    SCAR_M2E_U64 total_blks = (SCAR_M2E_U64)rows * blks;
+    SCAR_M2E_U64 codes_aligned = ((total_blks * (SCAR_M2E_U64)32ULL) + (SCAR_M2E_U64)63ULL) & ~(SCAR_M2E_U64)63ULL;
+    return codes_aligned + total_blks * (SCAR_M2E_U64)2ULL;
+}
+
+/* Deterministic 64-bit prime-multiplier N-gram hash for PLE/Engram O(1) lookup (zero div-by-zero). */
+SCAR_M2E_FN SCAR_M2E_U64 scar_core_engram_ngram_hash_u64(
+    SCAR_M2E_U32 t0,
+    SCAR_M2E_U32 t1,
+    SCAR_M2E_U32 t2,
+    SCAR_M2E_U32 ngram_n,
+    SCAR_M2E_U64 m0,
+    SCAR_M2E_U64 m1,
+    SCAR_M2E_U64 m2,
+    SCAR_M2E_U64 head_seed,
+    SCAR_M2E_U64 mod_v
+) {
+    if (mod_v == (SCAR_M2E_U64)0ULL) return (SCAR_M2E_U64)0ULL;
+    SCAR_M2E_U64 h = (SCAR_M2E_U64)t0 * m0;
+    if (ngram_n >= (SCAR_M2E_U32)2u) h ^= (SCAR_M2E_U64)t1 * m1;
+    if (ngram_n >= (SCAR_M2E_U32)3u) h ^= (SCAR_M2E_U64)t2 * m2;
+    h ^= head_seed;
+    return h % mod_v;
 }

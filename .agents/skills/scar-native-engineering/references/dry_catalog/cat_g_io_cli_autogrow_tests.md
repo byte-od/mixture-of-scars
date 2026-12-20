@@ -1,6 +1,6 @@
 # Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`123` Estado 1 + `24` Estado 2 = `147` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`125` Estado 1 + `26` Estado 2 = `151` símbolos (`0` Estado 3)**
 
 ## Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
@@ -17,6 +17,8 @@
 | `scar_checked_mul3_sz` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Multiplicação tripla `a * b * c` em `size_t` *overflow-safe* |
 | `scar_checked_add_sz` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Adição `size_t` *overflow-safe* |
 | `scar_checked_add_u64` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Adição `uint64_t` *overflow-safe* |
+| `scar_checked_mul_u64` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Multiplicação `uint64_t` *overflow-safe* (`SCARQW41`, `SCARENG1`, `safetensors`) |
+| `scar_u64_fits_size_t` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Predicado Law-6 (`#if SIZE_MAX < UINT64_MAX`, zero `-Werror=type-limits` no GCC 64-bit) |
 | `scar_range_in_bounds_u64` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Verificação *overflow-safe* `[off, off + len) <= total` em `uint64_t` |
 | `scar_checked_add_align64` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Acumulação 64B-alinhada *overflow-safe* |
 | `scar_checked_align_pow2_sz` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Alinhamento `size_t` para potência de 2 *overflow-safe* (`4B`, `64B`, etc.) |
@@ -158,6 +160,8 @@
 | `parse_nd_shape` | `native/src/cli/scar_cli.c` | `native/include/scar_cli_args.h` (se outro CLI aceitar `--nd D0,D1,D2,...`) |
 | `lean_run_autoregressive_infer` | `native/src/cli/scar_lean_main.c` | `native/include/scar_cli_args.h` (se outro CLI executar inferência autorregressiva multi-backend) |
 | `run_val_shard_eval` | `native/src/cuda/scar_train_main.cu` | `native/src/cuda/scar_cuda_common.cuh` (se outro binário CUDA rodar avaliação held-out `--val-shard`) |
+| `scar_checked_align_pow2_u64` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (alinhamento `uint64_t` potência de 2 *overflow-safe*, `1` TU em `scar_qw4_containers.c`; promover no 2º TU) |
+| `scar_st_le64` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (escrita little-endian alignment-safe `uint64_t`, `1` TU em `scar_qw4_containers.c`; promover no 2º TU) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

@@ -94,7 +94,8 @@ static inline int scar_sci2d_validate_quant_blocks_args(
     if (num_blocks == 0u || num_blocks > (size_t)UINT32_MAX) return -1;
     if (codec_mode != SCAR_SCI2D_CODEC_D4_VQ4 && codec_mode != SCAR_SCI2D_CODEC_GOSSET_E8) return -1;
     if (num_blocks > (SIZE_MAX / (64u * sizeof(float)))) return -1;
-    const size_t code_stride = (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 8u : 16u;
+    const size_t code_stride = (size_t)scar_core_sci2d_code_stride(codec_mode);
+    if (code_stride == 0u) return -1;
     if (out_in_bytes != NULL)     *out_in_bytes     = num_blocks * 64u * sizeof(float);
     if (out_codes_bytes != NULL)  *out_codes_bytes  = num_blocks * code_stride;
     if (out_scales_bytes != NULL) *out_scales_bytes = num_blocks * sizeof(float);
@@ -185,8 +186,9 @@ typedef struct {
     const uint8_t*             col_exp2;           /* int16_t[cols] */
     const uint8_t*             ta_2bit;            /* [scar_rank, (cols+3)>>2] */
     const uint8_t*             tb_2bit;            /* [rows, (scar_rank+3)>>2] */
-    const uint8_t*             codes_u8;           /* E8 [num_blocks*8] or D4 [num_blocks*16] */
-    const uint8_t*             block_scales;       /* float[num_blocks] */
+    const uint8_t*             codes_u8;           /* E8 [num_blocks*8], D4 [num_blocks*16], or INT4_BLK64 [num_blocks*32] */
+    const uint8_t*             e8_shells_u16;      /* Optional uint16_t[num_blocks] co-located after codes_u8 (E8_MULTISHELL) */
+    const uint8_t*             block_scales;       /* float[num_blocks] or uint16_t[num_blocks] when FP16_SCALES */
     const uint8_t*             d4_lut256;          /* Optional adaptive float[256][4] or NULL */
     const uint8_t*             block_means_f16;    /* Optional uint16_t[num_blocks] inside scales_offset or NULL */
     const uint8_t*             zmask_dir_u64;      /* uint64_t[(num_blocks+63)/64] */
@@ -203,6 +205,9 @@ typedef struct {
     uint32_t                   nan_active_cnt;
     const uint8_t*             row_spike_offsets;  /* uint32_t[rows + 1] */
     const uint8_t*             row_spikes;         /* ScarSci2DSpikeEntry[num_spikes] */
+    const uint8_t*             col_spike_ids;      /* Optional uint32_t[num_spikes] strictly ascending < cols (COL_SPIKE_FP16) */
+    const uint8_t*             col_spike_vals_f16; /* Optional uint16_t[num_spikes * rows] col-major (COL_SPIKE_FP16) */
+    uint32_t                   fwht_width;         /* 64 (default), 512 or 1024 (FWHT_WIDE) */
     const uint8_t*             raw_bypass_f32;     /* float[rows*cols] non-NULL iff RAW_BYPASS */
     int                        is_mmap_page_backed;/* 1 iff bound via scar_block_view_v6_bind_mmap */
 } ScarBlockViewV6;
@@ -218,7 +223,13 @@ static inline float scar_bv6_gamma_rank(const ScarBlockViewV6* v, uint32_t k) {
 static inline float scar_bv6_block_scale(const ScarBlockViewV6* v, uint32_t blk) {
     float x = 0.0f;
     if (v != NULL && v->block_scales != NULL && blk < v->hdr.num_blocks) {
-        memcpy(&x, v->block_scales + (size_t)blk * sizeof(float), sizeof(float));
+        if ((v->subflags2d & SCAR_SCI2D_SUBFLAG_FP16_SCALES) != 0u) {
+            uint16_t h = 0u;
+            memcpy(&h, v->block_scales + (size_t)blk * sizeof(uint16_t), sizeof(uint16_t));
+            x = scar_core_f16_bits_to_f32((uint32_t)h);
+        } else {
+            memcpy(&x, v->block_scales + (size_t)blk * sizeof(float), sizeof(float));
+        }
     }
     return x;
 }
@@ -452,6 +463,17 @@ static inline int scar_sci2d_validate_encode_args(
     return 0;
 }
 
+/* Single-source fail-closed predicate: returns 1 iff view uses only legacy scientific GPU modes
+ * (D4_VQ4 or GOSSET_E8 and subflags within SCAR_SCI2D_SUBFLAG_LEGACY_MASK 0x03FFu). */
+static inline int scar_sci2d_is_legacy_v2_mode(const ScarBlockViewV6* view) {
+    if (view == NULL || !view->is_2d) return 0;
+    if (view->hdr.codec_mode != SCAR_SCI2D_CODEC_D4_VQ4 &&
+        view->hdr.codec_mode != SCAR_SCI2D_CODEC_GOSSET_E8) {
+        return 0;
+    }
+    return ((view->subflags2d & ~SCAR_SCI2D_SUBFLAG_LEGACY_MASK) == 0u) ? 1 : 0;
+}
+
 /* Single-source fail-closed SC2DSCAR v2 geometry & block_means_f16 view validator (shared by decode, gather, O(1) read & ND):
  * enforces valid 2D dimensions, num_blocks == rows * bpr > 0, exact canonical 4B-aligned offset, & uintptr_t-safe bounds. */
 static inline int scar_sci2d_validate_block_means_view(const ScarBlockViewV6* view) {
@@ -463,7 +485,7 @@ static inline int scar_sci2d_validate_block_means_view(const ScarBlockViewV6* vi
         return -1;
     }
     if ((view->subflags2d & SCAR_SCI2D_SUBFLAG_BLOCK_MEAN_F16) == 0u) return 0;
-    if ((view->subflags2d & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) != 0u) return -1;
+    if ((view->subflags2d & (SCAR_SCI2D_SUBFLAG_RAW_BYPASS | SCAR_SCI2D_SUBFLAG_FP16_SCALES)) != 0u) return -1;
     if (view->block_means_f16 == NULL) return -1;
     uintptr_t base_u = (uintptr_t)view->base_ptr;
     uintptr_t bm_u   = (uintptr_t)view->block_means_f16;
@@ -494,6 +516,7 @@ static inline int scar_sci2d_validate_decode_args(
         view->blocks_per_row == 0u || view->hdr.num_blocks == 0u || out_mat == NULL) {
         return -1;
     }
+    if (!scar_sci2d_is_legacy_v2_mode(view)) return -1;
     if (scar_sci2d_validate_block_means_view(view) != 0) return -1;
     if ((size_t)view->rows > SIZE_MAX / (size_t)view->cols) return -1;
     size_t numel = (size_t)view->rows * (size_t)view->cols;
@@ -516,12 +539,45 @@ static inline int scar_sci2d_validate_gather_args(
         view->blocks_per_row == 0u || view->hdr.num_blocks == 0u) {
         return -1;
     }
+    if (!scar_sci2d_is_legacy_v2_mode(view)) return -1;
     if (scar_sci2d_validate_block_means_view(view) != 0) return -1;
     if (num_queries == 0u) return 0;
     if (row_indices == NULL || col_block_indices == NULL || out_blocks64 == NULL) return -1;
     if (num_queries > (size_t)UINT32_MAX || num_queries > SIZE_MAX / (64u * sizeof(float))) return -1;
     return 0;
 }
+
+/* Precomputed extended SC2DSCAR v2 serialization spec (Route 1 E8-MS / INT4-B64 / FWHT-Wide / COL_SPIKE_FP16).
+ * Caller supplies pre-quantized arrays; scar_sci2d_pack_precomputed_to_buf validates all invariants and
+ * seals a canonical Law-1 SC2DSCAR v2 blob readable by scar_block_view_v6_bind & scar_sci2d_decode_from_buf. */
+typedef struct {
+    uint32_t        rows;
+    uint32_t        cols;
+    uint32_t        codec_mode;          /* D4_VQ4 (0), GOSSET_E8 (1), or INT4_BLK64 (2) */
+    uint32_t        subflags2d;          /* BILATERAL_DEQ + optional FP16_SCALES/E8_MULTISHELL/INT4_SCAR/FWHT_WIDE/COL_SPIKE_FP16 */
+    uint32_t        scar_rank;           /* 0..64 */
+    const uint16_t* row_m_f16;           /* [rows] */
+    const int16_t*  row_exp2;            /* [rows] */
+    const uint16_t* col_m_f16;           /* [cols] */
+    const int16_t*  col_exp2;            /* [cols] */
+    const uint8_t*  codes_u8;            /* [num_blocks * code_stride] */
+    const uint16_t* e8_shells_u16;       /* [num_blocks] iff E8_MULTISHELL */
+    const void*     block_scales;        /* uint16_t[num_blocks] if FP16_SCALES, else float[num_blocks] */
+    const float*    gamma_ranks;         /* [scar_rank] iff scar_rank > 0 */
+    const uint8_t*  ta_slab;             /* 2-bit [r, (cols+3)>>2] or INT4-B64 slab [r, cols] iff scar_rank > 0 */
+    const uint8_t*  tb_slab;             /* 2-bit [rows, (r+3)>>2] or INT4-B64 slab [r, rows] iff scar_rank > 0 */
+    uint32_t        num_col_spikes;      /* K iff COL_SPIKE_FP16 (0 < K <= cols) */
+    const uint32_t* col_spike_ids;       /* [K] strictly ascending < cols */
+    const uint16_t* col_spike_vals_f16;  /* [K * rows] column-major */
+} ScarSci2DPrecomputedSpec;
+
+int scar_fwht_wide_inplace_f32(float* x, uint32_t width);
+
+size_t scar_sci2d_pack_precomputed_to_buf(
+    const ScarSci2DPrecomputedSpec* spec,
+    uint8_t* dst,
+    size_t dst_cap
+);
 
 int scar_block_view_v6_bind(
     const uint8_t* base,
@@ -950,6 +1006,7 @@ static inline int scar_nd_validate_view_layout(
             view->spatial_view.blocks_per_row != exp_bpr ||
             view->spatial_view.hdr.num_blocks == 0u ||
             (uint64_t)view->spatial_view.hdr.num_blocks != exp_nblk ||
+            !scar_sci2d_is_legacy_v2_mode(&view->spatial_view) ||
             scar_sci2d_validate_block_means_view(&view->spatial_view) != 0) {
             return -1;
         }
@@ -1242,6 +1299,9 @@ static inline int scar_zarr3_nd_prepare_gpu_plan(
         if (scar_nd_bind_view(src + out_plan->pay_off, (size_t)out_plan->hdr.payload_len, 0, &out_plan->nd_view) != 0) {
             return -1;
         }
+        if (scar_nd_validate_view_layout(&out_plan->nd_view, NULL, NULL) != 0) {
+            return -1;
+        }
         if ((out_plan->nd_view.hdr.flags & SCAR_ND_FLAG_RAW_BYPASS) != 0u) {
             out_plan->nd_raw_bypass = 1;
         } else {
@@ -1252,6 +1312,10 @@ static inline int scar_zarr3_nd_prepare_gpu_plan(
         }
     } else {
         if (scar_block_view_v6_bind(src + out_plan->pay_off, (size_t)out_plan->hdr.payload_len, 0, &out_plan->b2d_view) != 0) {
+            return -1;
+        }
+        if (!scar_sci2d_is_legacy_v2_mode(&out_plan->b2d_view) ||
+            scar_sci2d_validate_block_means_view(&out_plan->b2d_view) != 0) {
             return -1;
         }
     }

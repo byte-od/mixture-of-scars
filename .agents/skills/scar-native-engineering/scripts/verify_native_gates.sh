@@ -1641,6 +1641,7 @@ if [[ "${MODE}" == "--full" ]]; then
     src/c99/scar_codec_simd.c src/c99/scar_operator_core.c src/c99/scar_container.c src/c99/scar_zarr3_codec.c \
     src/c99/scar_uscar_v2.c src/c99/scar_engine_cpu.c src/c99/scar_lean_cpu.c \
     src/c99/scar_scientific_2d.c src/c99/scar_scientific_nd_zarr.c src/c99/scar_scientific_scache_proj.c \
+    src/c99/scar_qw4_containers.c src/c99/scar_safetensors.c \
     src/physics/scar_deflate_sha256.c src/physics/scar_physics_io.c src/physics/scar_physics_dsp_synth.c \
     src/corpus/scar_corpus_ppmi.c -o "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_HOST_LIBS[@]}"
 

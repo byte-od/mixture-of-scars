@@ -31,6 +31,7 @@
 #include "scar_test_common.h"
 #include "scar_model_layout.h"
 #include "scar_scientific_codec.h"
+#include "scar_qw4_containers.h"
 
 #include <errno.h>
 #include <float.h>
@@ -10957,6 +10958,399 @@ static int test_gate26_scarfd10_multishell_c99(void) {
     return 0;
 }
 
+/* ============================================================================
+ * Gate 27: Route 1 PoC Containers (SCARQW41 + LayerMoESlab, SCARENG1, SCARBPE1,
+ *          and Pure-C11 Zero-Dep Safetensors Reader — Happy-Path + Adversarial)
+ * ============================================================================ */
+static int test_gate27_qw4_containers_and_safetensors(void) {
+    int pid = (int)getpid();
+
+    /* 1. SCARQW41 Streaming Atomic Writer + LayerMoESlab + Law-1 Adversarial */
+    {
+        char p_qw4[512];
+        CHECK_TRUE(scar_fmt_tmp_path(p_qw4, sizeof(p_qw4), "scar_g27_qw4_%d.scarqw4", pid) == 0,
+                   "Gate 27: tmp path failed");
+        unlink(p_qw4);
+
+        /* Build complete valid LayerMoESlab: 2 routed experts (gate_up + down) + 3 shared = 7 entries (>=128B each) */
+        uint8_t slab[1280];
+        memset(slab, 0, sizeof(slab));
+        ScarMoeSlabHeaderV1 sh;
+        memset(&sh, 0, sizeof(sh));
+        memcpy(sh.magic, "MOESLAB1", 8u);
+        sh.num_entries = 7u;
+        sh.num_experts = 2u;
+        sh.has_shared  = 1u;
+        sh.top_k       = 2u;
+        sh.entries_offset = 64u;
+        sh.slab_bytes  = sizeof(slab);
+        memcpy(slab, &sh, 64u);
+        ScarMoeExpertEntry ents[7] = {
+            {0u, 0u,  192u, 128u},
+            {0u, 1u,  320u, 128u},
+            {1u, 0u,  448u, 128u},
+            {1u, 1u,  576u, 128u},
+            {2u, 2u,  704u, 128u},
+            {2u, 3u,  832u, 128u},
+            {2u, 4u,  960u, 128u}
+        };
+        memcpy(slab + 64u, ents, sizeof(ents));
+        for (size_t i = 192u; i < 1088u; ++i) slab[i] = (uint8_t)(i & 0xFFu);
+
+        ScarQw4StreamWriter w;
+        CHECK_TRUE(scar_qw4_writer_begin(&w, p_qw4,
+                                         SCAR_QW4_FLAG_HAS_SCACHE_10 | SCAR_QW4_FLAG_HAS_ENGRAM_EXT,
+                                         2048u, 40u, 248320u, 2u, 2u, 8u) == 0,
+                   "Gate 27: SCARQW41 writer_begin failed");
+        uint8_t raw_f16[32];
+        for (size_t i = 0u; i < sizeof(raw_f16); ++i) raw_f16[i] = (uint8_t)(i + 1u);
+        CHECK_TRUE(scar_qw4_writer_append_tensor(&w, 101u, 0xFFFFFFFFu, SCAR_QW4_TKIND_RAW_FP16,
+                                                 1u, 1u, 16u, 0u, raw_f16, sizeof(raw_f16)) == 0,
+                   "Gate 27: SCARQW41 append raw_f16 failed");
+        CHECK_TRUE(scar_qw4_writer_append_tensor(&w, 102u, 3u, SCAR_QW4_TKIND_LAYER_MOE_SLAB,
+                                                 2u, 2u, 2048u, 1u, slab, sizeof(slab)) == 0,
+                   "Gate 27: SCARQW41 append LayerMoESlab failed");
+        /* Mismatched rows/aux0 vs slab header must be rejected */
+        CHECK_TRUE(scar_qw4_writer_append_tensor(&w, 103u, 4u, SCAR_QW4_TKIND_LAYER_MOE_SLAB,
+                                                 2u, 2u, 2048u, 0u, slab, sizeof(slab)) != 0,
+                   "Gate 27: SCARQW41 mismatched has_shared/aux0 rejected");
+        /* Duplicate tensor_id must fail cleanly */
+        CHECK_TRUE(scar_qw4_writer_append_tensor(&w, 101u, 0u, SCAR_QW4_TKIND_RAW_FP16,
+                                                 1u, 1u, 16u, 0u, raw_f16, sizeof(raw_f16)) != 0,
+                   "Gate 27: SCARQW41 duplicate tensor_id must fail");
+        CHECK_TRUE(scar_qw4_writer_commit(&w) == 0, "Gate 27: SCARQW41 commit failed");
+
+        ScarMmapView mm = {NULL, 0, -1, 0};
+        CHECK_TRUE(scar_mmap_open(p_qw4, 0, &mm) == 0, "Gate 27: SCARQW41 mmap failed");
+        CHECK_TRUE((mm.byte_len & (SCAR_QW4_PAGE_ALIGN - 1u)) == 0u,
+                   "Gate 27: SCARQW41 16 KiB Apple Silicon alignment check");
+        ScarQw4View qv;
+        CHECK_TRUE(scar_qw4_view_bind((const uint8_t*)mm.base_ptr, mm.byte_len, 1, &qv) == 0,
+                   "Gate 27: SCARQW41 bind + dual CRC32 failed");
+        ScarQw4TensorDescV1 td;
+        CHECK_TRUE(scar_qw4_view_find_tensor(&qv, 102u, &td) == 0 &&
+                   td.kind == SCAR_QW4_TKIND_LAYER_MOE_SLAB && td.layer_idx == 3u &&
+                   td.byte_len == sizeof(slab),
+                   "Gate 27: SCARQW41 find_tensor LayerMoESlab failed");
+
+        /* Adversarial copies: bad CRC, overlapping experts, incomplete slab, truncated blob (<128B), top_k > 8 */
+        uint8_t* bad = (uint8_t*)malloc(mm.byte_len);
+        CHECK_TRUE(bad != NULL, "Gate 27: bad alloc");
+        memcpy(bad, mm.base_ptr, mm.byte_len);
+        bad[td.byte_offset] ^= 0xFFu;
+        ScarQw4View qv_bad;
+        CHECK_TRUE(scar_qw4_view_bind(bad, mm.byte_len, 1, &qv_bad) != 0,
+                   "Gate 27: SCARQW41 tampered payload rejected");
+
+        /* Overlapping expert spans in LayerMoESlab */
+        uint8_t bad_slab[1280];
+        memcpy(bad_slab, slab, sizeof(slab));
+        ScarMoeExpertEntry bad_e = {0u, 1u, 192u, 128u}; /* overlaps entry 0 */
+        memcpy(bad_slab + 64u + 16u, &bad_e, sizeof(bad_e));
+        CHECK_TRUE(scar_qw4_validate_moe_slab(bad_slab, sizeof(bad_slab), NULL) != 0,
+                   "Gate 27: overlapping LayerMoESlab experts rejected");
+
+        /* Truncated expert blob (< 128B) rejected */
+        memcpy(bad_slab, slab, sizeof(slab));
+        ScarMoeExpertEntry tiny_e = {0u, 0u, 192u, 64u};
+        memcpy(bad_slab + 64u, &tiny_e, sizeof(tiny_e));
+        CHECK_TRUE(scar_qw4_validate_moe_slab(bad_slab, sizeof(bad_slab), NULL) != 0,
+                   "Gate 27: truncated LayerMoESlab entry (<128B) rejected");
+
+        /* Incomplete LayerMoESlab (num_entries mismatch) rejected */
+        memcpy(bad_slab, slab, sizeof(slab));
+        ScarMoeSlabHeaderV1 inc_sh = sh;
+        inc_sh.num_entries = 6u; /* missing 1 shared entry */
+        memcpy(bad_slab, &inc_sh, 64u);
+        CHECK_TRUE(scar_qw4_validate_moe_slab(bad_slab, sizeof(bad_slab), NULL) != 0,
+                   "Gate 27: incomplete LayerMoESlab rejected");
+
+        /* top_k > SCAR_MOE_MAX_TOPK rejected */
+        memcpy(bad_slab, slab, sizeof(slab));
+        ScarMoeSlabHeaderV1 bad_sh = sh;
+        bad_sh.top_k = SCAR_MOE_MAX_TOPK + 1u;
+        memcpy(bad_slab, &bad_sh, 64u);
+        CHECK_TRUE(scar_qw4_validate_moe_slab(bad_slab, sizeof(bad_slab), NULL) != 0,
+                   "Gate 27: LayerMoESlab top_k > SCAR_MOE_MAX_TOPK rejected");
+
+        free(bad);
+        scar_mmap_close(&mm);
+        unlink(p_qw4);
+    }
+
+    /* 2. SCARENG1 (E8 20 B/row odd-row alignment & E8-MS 24 B/row + n-gram hash + Adversarial) */
+    double engram_cos_avg[2] = {0.0, 0.0};
+    for (int ms = 0; ms < 2; ++ms) {
+        const uint32_t dim = 128u;
+        const uint64_t n_rows = 5ULL; /* odd rows exercise 4B-aligned 20B stride under UBSan alignment! */
+        const uint32_t stride = (dim / 64u) * (ms ? 12u : 10u);
+        float src_rows[5 * 128];
+        uint8_t packed[5 * 24];
+        memset(packed, 0, sizeof(packed));
+        for (uint64_t r = 0ULL; r < n_rows; ++r) {
+            for (uint32_t c = 0u; c < dim; ++c) {
+                src_rows[r * dim + c] = sinf(0.17f * (float)(c + 1u) + 0.71f * (float)(r + 1u));
+            }
+            CHECK_TRUE(scar_engram_encode_row_f32(&src_rows[r * dim], dim, ms, packed + r * stride) == 0,
+                       "Gate 27: SCARENG1 encode_row failed");
+        }
+
+        const int64_t mults[3] = {1000003LL, 1000033LL, 1000037LL};
+        const int64_t h_offs[2] = {0LL, 2LL};
+        const int64_t h_vocs[2] = {2LL, 3LL};
+        size_t need = scar_engram_pack_to_buf(dim, ms, 2u, 3u, n_rows, mults, h_offs, h_vocs, NULL, NULL, 0u);
+        uint8_t* buf = (uint8_t*)malloc(need);
+        CHECK_TRUE(need > 64u && buf != NULL, "Gate 27: SCARENG1 alloc");
+        CHECK_TRUE(scar_engram_pack_to_buf(dim, ms, 2u, 3u, n_rows, mults, h_offs, h_vocs, packed, buf, need) == need,
+                   "Gate 27: SCARENG1 pack failed");
+
+        ScarEngramView ev;
+        CHECK_TRUE(scar_engram_view_bind(buf, need, 1, &ev) == 0 && ev.hdr.row_stride_bytes == stride,
+                   "Gate 27: SCARENG1 bind failed");
+        double cos_sum = 0.0;
+        for (uint64_t r = 0ULL; r < n_rows; ++r) {
+            float dec[128];
+            CHECK_TRUE(scar_engram_decode_row_o1_f32(&ev, r, dec) == 0, "Gate 27: SCARENG1 decode row failed");
+            double dot = 0.0, na = 0.0, nb = 0.0;
+            for (uint32_t c = 0u; c < dim; ++c) {
+                dot += (double)src_rows[r * dim + c] * (double)dec[c];
+                na  += (double)src_rows[r * dim + c] * (double)src_rows[r * dim + c];
+                nb  += (double)dec[c] * (double)dec[c];
+            }
+            double cos_sim = dot / (sqrt(na) * sqrt(nb) + 1e-12);
+            CHECK_TRUE(cos_sim > (ms ? 0.82 : 0.78) &&
+                       fabs(nb - na * cos_sim * cos_sim) / (na + 1e-12) < 0.02,
+                       "Gate 27: SCARENG1 E8/E8-MS cosine & orthogonal LS energy fidelity");
+            cos_sum += cos_sim;
+        }
+        engram_cos_avg[ms] = cos_sum / (double)n_rows;
+        /* Deterministic n-gram hash + bounds */
+        uint64_t hidx = scar_core_engram_ngram_hash_u64(123u, 456u, 789u, 3u,
+                                                        (uint64_t)mults[0], (uint64_t)mults[1], (uint64_t)mults[2],
+                                                        0x9E3779B97F4A7C15ULL, (uint64_t)h_vocs[1]);
+        CHECK_TRUE(hidx < (uint64_t)h_vocs[1], "Gate 27: engram n-gram hash in vocab bounds");
+        CHECK_TRUE(scar_core_engram_ngram_hash_u64(1u, 2u, 3u, 3u, 5u, 7u, 11u, 13ULL, 0ULL) == 0ULL,
+                   "Gate 27: engram n-gram hash mod 0 fail-safe");
+
+        /* Adversarial: OOB row_idx, head_vocab_size == 0, forged code=241 (E8-MS only!) */
+        float dec_oob[128];
+        CHECK_TRUE(scar_engram_decode_row_o1_f32(&ev, n_rows, dec_oob) != 0,
+                   "Gate 27: SCARENG1 OOB row_idx rejected");
+        const int64_t bad_vocs[2] = {2LL, 0LL};
+        CHECK_TRUE(scar_engram_pack_to_buf(dim, ms, 2u, 3u, n_rows, mults, h_offs, bad_vocs, packed, buf, need) == 0u,
+                   "Gate 27: SCARENG1 zero head_vocab_size rejected");
+        if (ms == 1) {
+            buf[ev.hdr.data_offset] = 241u;
+            CHECK_TRUE(scar_engram_decode_row_o1_f32(&ev, 0ULL, dec_oob) != 0,
+                       "Gate 27: SCARENG1 E8-MS forged code=241 rejected");
+        } else {
+            /* Plain E8 (ms==0) MUST encode & decode H_8 outer-shell codes 241..255 cleanly! */
+            const float (*e8_lut)[8] = scar_get_canonical_e8_lut();
+            const float* signs64 = scar_get_canonical_signs64();
+            float h8_row[64];
+            for (uint32_t g = 0u; g < 8u; ++g) {
+                uint8_t c = (g == 0u) ? 241u : 1u;
+                for (uint32_t k = 0u; k < 8u; ++k) h8_row[g * 8u + k] = e8_lut[c][k];
+            }
+            scar_simd_fwht64_batch_f32(h8_row, 1u, NULL);
+            for (uint32_t i = 0u; i < 64u; ++i) h8_row[i] *= signs64[i];
+            uint8_t h8_pk[10];
+            CHECK_TRUE(scar_engram_encode_row_f32(h8_row, 64u, 0, h8_pk) == 0 && h8_pk[0] >= 241u,
+                       "Gate 27: SCARENG1 plain-E8 emits H_8 code >= 241");
+            const int64_t h1_off[1] = {0LL}, h1_voc[1] = {1LL};
+            size_t h8_sz = scar_engram_pack_to_buf(64u, 0, 1u, 2u, 1ULL, mults, h1_off, h1_voc, NULL, NULL, 0u);
+            uint8_t* h8_buf = (uint8_t*)malloc(h8_sz);
+            ScarEngramView h8_ev;
+            float h8_dec[64];
+            CHECK_TRUE(h8_buf != NULL &&
+                       scar_engram_pack_to_buf(64u, 0, 1u, 2u, 1ULL, mults, h1_off, h1_voc, h8_pk, h8_buf, h8_sz) == h8_sz &&
+                       scar_engram_view_bind(h8_buf, h8_sz, 1, &h8_ev) == 0 &&
+                       scar_engram_decode_row_o1_f32(&h8_ev, 0ULL, h8_dec) == 0,
+                       "Gate 27: SCARENG1 plain-E8 H_8 code >= 241 decodes cleanly");
+            double d_h8 = 0.0, n_a = 0.0, n_b = 0.0;
+            for (uint32_t i = 0u; i < 64u; ++i) {
+                d_h8 += (double)h8_row[i] * (double)h8_dec[i];
+                n_a  += (double)h8_row[i] * (double)h8_row[i];
+                n_b  += (double)h8_dec[i] * (double)h8_dec[i];
+            }
+            CHECK_TRUE((d_h8 / (sqrt(n_a) * sqrt(n_b) + 1e-12)) > 0.999,
+                       "Gate 27: SCARENG1 plain-E8 H_8 exact reconstruction cos > 0.999");
+            free(h8_buf);
+        }
+        free(buf);
+    }
+    CHECK_TRUE(engram_cos_avg[1] > engram_cos_avg[0],
+               "Gate 27: SCARENG1 E8-MultiShell strictly outperforms plain E8");
+
+    /* 3. SCARBPE1 Pack + Bind + Encode/Decode + Adversarial */
+    {
+        /* Mini byte-level vocab: tokens 0..4 = 'a','b','c','d','e', 5="ab", 6="abc", 7="de" */
+        const char* toks[8] = {"a", "b", "c", "d", "e", "ab", "abc", "de"};
+        uint32_t offs[9];
+        uint8_t strs[64];
+        uint32_t cur = 0u;
+        offs[0] = 0u;
+        for (uint32_t i = 0u; i < 8u; ++i) {
+            uint32_t l = (uint32_t)strlen(toks[i]);
+            memcpy(strs + cur, toks[i], l);
+            cur += l;
+            offs[i + 1u] = cur;
+        }
+        ScarBpeMergeEntry merges[3] = {
+            {0u, 1u, 5u}, /* a + b -> ab */
+            {5u, 2u, 6u}, /* ab + c -> abc */
+            {3u, 4u, 7u}  /* d + e -> de */
+        };
+        size_t bsz = scar_bpe_pack_to_buf(8u, 3u, 0u, SCAR_QW4_VACUUM_TOKEN_SENTINEL,
+                                          offs, strs, cur, merges, NULL, 0u);
+        uint8_t* bbuf = (uint8_t*)malloc(bsz);
+        CHECK_TRUE(bsz > 64u && bbuf != NULL, "Gate 27: SCARBPE1 alloc");
+        CHECK_TRUE(scar_bpe_pack_to_buf(8u, 3u, 0u, SCAR_QW4_VACUUM_TOKEN_SENTINEL,
+                                        offs, strs, cur, merges, bbuf, bsz) == bsz,
+                   "Gate 27: SCARBPE1 pack failed");
+        ScarBpeView bv;
+        CHECK_TRUE(scar_bpe_view_bind(bbuf, bsz, 1, &bv) == 0, "Gate 27: SCARBPE1 bind failed");
+        const uint8_t msg[7] = {'a', 'b', 'c', 'd', 'e', 'a', 'b'};
+        uint32_t ids[16];
+        size_t ntok = scar_bpe_encode_bytes(&bv, msg, sizeof(msg), ids, 16u);
+        CHECK_TRUE(ntok == 3u && ids[0] == 6u && ids[1] == 7u && ids[2] == 5u,
+                   "Gate 27: SCARBPE1 encode exact merges [abc, de, ab]");
+        uint8_t dec[16];
+        size_t dlen = scar_bpe_decode_tokens(&bv, ids, ntok, dec, sizeof(dec));
+        CHECK_TRUE(dlen == sizeof(msg) && memcmp(dec, msg, sizeof(msg)) == 0,
+                   "Gate 27: SCARBPE1 decode round-trip exact");
+
+        /* Adversarial: self-loop merge, duplicate pair, non-concatenation merge, empty token */
+        ScarBpeMergeEntry bad_self[1] = {{0u, 1u, 0u}};
+        CHECK_TRUE(scar_bpe_pack_to_buf(8u, 1u, 0u, 1u, offs, strs, cur, bad_self, bbuf, bsz) == 0u,
+                   "Gate 27: SCARBPE1 self-loop merge rejected");
+        ScarBpeMergeEntry bad_dup[2] = {{0u, 1u, 5u}, {0u, 1u, 6u}};
+        CHECK_TRUE(scar_bpe_pack_to_buf(8u, 2u, 0u, 1u, offs, strs, cur, bad_dup, bbuf, bsz) == 0u,
+                   "Gate 27: SCARBPE1 duplicate merge pair rejected");
+        ScarBpeMergeEntry bad_concat[1] = {{0u, 1u, 7u}}; /* "a"+"b" != "de" */
+        CHECK_TRUE(scar_bpe_pack_to_buf(8u, 1u, 0u, 1u, offs, strs, cur, bad_concat, bbuf, bsz) == 0u,
+                   "Gate 27: SCARBPE1 non-concatenation merge rejected");
+        uint32_t bad_offs[9];
+        memcpy(bad_offs, offs, sizeof(offs));
+        bad_offs[2] = bad_offs[1]; /* empty token 1 */
+        CHECK_TRUE(scar_bpe_pack_to_buf(8u, 0u, 0u, 1u, bad_offs, strs, cur, NULL, bbuf, bsz) == 0u,
+                   "Gate 27: SCARBPE1 empty token rejected");
+        free(bbuf);
+    }
+
+    /* 4. Pure-C11 Zero-Dep Safetensors Reader (Multi-Dtype + Unaligned + Adversarial) */
+    {
+        /* Construct valid safetensors in memory with __metadata__ containing escaped "{}" and \u0041 */
+        const char* hdr_json =
+            "{\"__metadata__\":{\"note\":\"nested \\\"{}\\\" \\u0041\",\"sub\":{\"arr\":[1,-2.5e3,true,false,null]}},"
+            "\"t_u8\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]},"
+            "\"t_bf16\":{\"dtype\":\"BF16\",\"shape\":[2],\"data_offsets\":[1,5]},"
+            "\"t_f16\":{\"dtype\":\"F16\",\"shape\":[2],\"data_offsets\":[5,9]},"
+            "\"t_f32\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[9,13]},"
+            "\"t_i64\":{\"dtype\":\"I64\",\"shape\":[1],\"data_offsets\":[13,21]},"
+            "\"t_f8e4m3\":{\"dtype\":\"F8_E4M3\",\"shape\":[3],\"data_offsets\":[21,24]},"
+            "\"t_f8e5m2\":{\"dtype\":\"F8_E5M2\",\"shape\":[1],\"data_offsets\":[24,25]},"
+            "\"t_bool\":{\"dtype\":\"BOOL\",\"shape\":[2],\"data_offsets\":[25,27]}}";
+        uint64_t hlen = (uint64_t)strlen(hdr_json);
+        size_t total = 8u + (size_t)hlen + 27u;
+        uint8_t* st = (uint8_t*)calloc(1u, total);
+        CHECK_TRUE(st != NULL, "Gate 27: safetensors alloc");
+        scar_st_u64(st, hlen);
+        memcpy(st + 8u, hdr_json, (size_t)hlen);
+        uint8_t* pay = st + 8u + (size_t)hlen;
+        pay[0] = 7u; /* U8 at +0 (forces odd offsets +1,+5,+9,+13 for Law-8 alignment stress!) */
+        /* BF16: +1.5f (0x3FC0) and -2.0f (0xC000) */
+        scar_st_le16(pay + 1u, 0x3FC0u);
+        scar_st_le16(pay + 3u, 0xC000u);
+        /* F16: +0.5f, -4.0f */
+        scar_st_le16(pay + 5u, scar_f32_to_f16_bits(0.5f));
+        scar_st_le16(pay + 7u, scar_f32_to_f16_bits(-4.0f));
+        /* F32: 3.25f at unaligned +9 */
+        float f32_v = 3.25f;
+        memcpy(pay + 9u, &f32_v, 4u);
+        /* I64: -12345 at unaligned +13 */
+        int64_t i64_v = -12345LL;
+        memcpy(pay + 13u, &i64_v, 8u);
+        /* F8_E4M3: 0x38 (+1.0), 0x7E (+448.0), 0x7F (NaN) */
+        pay[21] = 0x38u;
+        pay[22] = 0x7Eu;
+        pay[23] = 0x7Fu;
+        /* F8_E5M2: 0x3C (+1.0) */
+        pay[24] = 0x3Cu;
+        /* BOOL: 0x05 -> 1.0f, 0x00 -> 0.0f */
+        pay[25] = 0x05u;
+        pay[26] = 0x00u;
+
+        /* Test both in-memory bind AND mmap open */
+        char p_st[512];
+        CHECK_TRUE(scar_fmt_tmp_path(p_st, sizeof(p_st), "scar_g27_%d.safetensors", pid) == 0 &&
+                   scar_write_buffer_atomic(p_st, st, total) == 0,
+                   "Gate 27: safetensors atomic write failed");
+        ScarSafetensorsView sv;
+        CHECK_TRUE(scar_safetensors_open_mmap(p_st, &sv) == 0 && sv.num_tensors == 8u,
+                   "Gate 27: safetensors open_mmap failed");
+
+        float out[4];
+        const ScarSafetensorsTensorInfo* ti = NULL;
+        ti = scar_safetensors_find(&sv, "t_bf16");
+        CHECK_TRUE(ti != NULL && scar_safetensors_read_f32(&sv, ti, out, 4u) == 0 &&
+                   out[0] == 1.5f && out[1] == -2.0f, "Gate 27: safetensors unaligned BF16 exact");
+        ti = scar_safetensors_find(&sv, "t_f16");
+        CHECK_TRUE(ti != NULL && scar_safetensors_read_f32(&sv, ti, out, 4u) == 0 &&
+                   out[0] == 0.5f && out[1] == -4.0f, "Gate 27: safetensors unaligned F16 exact");
+        ti = scar_safetensors_find(&sv, "t_f32");
+        CHECK_TRUE(ti != NULL && scar_safetensors_read_f32(&sv, ti, out, 4u) == 0 &&
+                   out[0] == 3.25f, "Gate 27: safetensors unaligned F32 exact");
+        ti = scar_safetensors_find(&sv, "t_i64");
+        CHECK_TRUE(ti != NULL && scar_safetensors_read_f32(&sv, ti, out, 4u) == 0 &&
+                   out[0] == -12345.0f, "Gate 27: safetensors unaligned I64 exact");
+        ti = scar_safetensors_find(&sv, "t_f8e4m3");
+        CHECK_TRUE(ti != NULL && scar_safetensors_read_f32(&sv, ti, out, 4u) == 0 &&
+                   out[0] == 1.0f && out[1] == 448.0f && isnan(out[2]),
+                   "Gate 27: safetensors F8_E4M3 (1.0, 448.0, NaN) exact");
+        ti = scar_safetensors_find(&sv, "t_f8e5m2");
+        CHECK_TRUE(ti != NULL && scar_safetensors_read_f32(&sv, ti, out, 4u) == 0 &&
+                   out[0] == 1.0f, "Gate 27: safetensors F8_E5M2 exact");
+        ti = scar_safetensors_find(&sv, "t_bool");
+        CHECK_TRUE(ti != NULL && scar_safetensors_read_f32(&sv, ti, out, 4u) == 0 &&
+                   out[0] == 1.0f && out[1] == 0.0f, "Gate 27: safetensors BOOL normalized 1.0/0.0");
+        scar_safetensors_close(&sv);
+        unlink(p_st);
+        free(st);
+
+        /* Adversarial safetensors payloads */
+        const char* bad_jsons[6] = {
+            /* 0: overlapping data_offsets */
+            "{\"a\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[0,4]},"
+            "\"b\":{\"dtype\":\"F32\",\"shape\":[1],\"data_offsets\":[2,6]}}",
+            /* 1: shape product uint64 overflow */
+            "{\"a\":{\"dtype\":\"U8\",\"shape\":[4294967296,4294967296],\"data_offsets\":[0,0]}}",
+            /* 2: duplicate tensor name */
+            "{\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]},"
+            "\"a\":{\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[1,2]}}",
+            /* 3: trailing garbage after root '}' */
+            "{} extra",
+            /* 4: duplicate key inside tensor object */
+            "{\"a\":{\"dtype\":\"U8\",\"dtype\":\"U8\",\"shape\":[1],\"data_offsets\":[0,1]}}",
+            /* 5: unknown dtype */
+            "{\"a\":{\"dtype\":\"COMPLEX64\",\"shape\":[1],\"data_offsets\":[0,8]}}"
+        };
+        for (int bi = 0; bi < 6; ++bi) {
+            uint64_t bl = (uint64_t)strlen(bad_jsons[bi]);
+            uint8_t bbuf[512];
+            memset(bbuf, 0, sizeof(bbuf));
+            scar_st_u64(bbuf, bl);
+            memcpy(bbuf + 8u, bad_jsons[bi], (size_t)bl);
+            ScarSafetensorsView bsv;
+            CHECK_TRUE(scar_safetensors_bind(bbuf, 8u + (size_t)bl + 16u, &bsv) != 0,
+                       "Gate 27: adversarial safetensors payload must be rejected");
+        }
+    }
+
+    printf("[PASS] Gate 27: Route 1 Containers (SCARQW41 + LayerMoESlab, SCARENG1, SCARBPE1, Pure-C11 Safetensors)\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -10985,6 +11379,7 @@ int main(void) {
     if (test_gate24_titan_phase1_contracts() != 0) return 1;
     if (test_gate25_iso_mh4_c99() != 0) return 1;
     if (test_gate26_scarfd10_multishell_c99() != 0) return 1;
-    printf("=== ALL 26 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate27_qw4_containers_and_safetensors() != 0) return 1;
+    printf("=== ALL 27 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

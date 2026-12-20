@@ -864,7 +864,8 @@ static int metal_sci2d_encode_r0_fast(
     if (num_blocks == 0u || num_blocks > SIZE_MAX / (64u * sizeof(float))) return -1;
     const size_t src_bytes   = numel * sizeof(float);
     const size_t blk64_bytes = num_blocks * 64u * sizeof(float);
-    const size_t code_stride = (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 8u : 16u;
+    const size_t code_stride = (size_t)scar_core_sci2d_code_stride(codec_mode);
+    if (code_stride == 0u) return -1;
     const size_t codes_bytes = num_blocks * code_stride;
     const size_t scale_bytes = num_blocks * sizeof(float);
     const size_t bmean_bytes = num_blocks * sizeof(uint16_t);

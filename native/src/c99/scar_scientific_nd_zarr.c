@@ -1057,6 +1057,9 @@ int scar_nd_bind_view(
     if (scar_block_view_v6_bind(base + hdr.sc2d_offset, hdr.sc2d_len, verify_crc, &out_view->spatial_view) != 0) {
         return -1;
     }
+    if (!scar_sci2d_is_legacy_v2_mode(&out_view->spatial_view)) {
+        return -1;
+    }
     if (out_view->spatial_view.rows != hdr.k_spec * d1 || out_view->spatial_view.cols != d2_flat) {
         return -1;
     }

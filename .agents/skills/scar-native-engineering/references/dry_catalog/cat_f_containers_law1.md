@@ -1,6 +1,6 @@
 # Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`113` Estado 1 + `23` Estado 2 = `136` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`135` Estado 1 + `27` Estado 2 = `162` símbolos (`0` Estado 3)**
 
 ## Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
@@ -120,6 +120,28 @@
 | `SCAR_SFIELD_FLAG_SCACHE_MH` | `native/include/scar_containers.h` | C11 / C++20 / CUDA | Flag opt-in `0x80u` de `SCache` Multi-Head Block-Diagonal (`M5.14b`) em `.sfield.scar` (`SCARFD10`) |
 | `scar_sfield_v9_reconcile_mh_presence` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Reconciliador fail-closed 1:1 de `SCAR_SFIELD_FLAG_SCACHE_MH` + geometria `d_bus==d_key==64*G` + `CYCLE_MEM_QKV(m)` (`M5.14b`, alignment-safe) |
 | `scar_promote_and_grow_v9_ex` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Expansão/promoção geodésica isométrica 7-eixos com `target_num_mem_stages` (`Gate Iso-MH4`, `M5.14b`) |
+| `SCAR_MOE_MAX_TOPK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto canônico `8u` de MoE Top-K para PoC externa (`SCAR_MOS_MAX_TOPK = 4u` soberano intocado) |
+| `SCAR_QW4_VACUUM_TOKEN_SENTINEL` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Sentinela `0xFFFFFFFFu` de vácuo/abstenção epistêmica em vocabulários `uint32_t` (`V=248320`) |
+| `scar_qw4_validate_moe_slab` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Validador Law-1 de `LayerMoESlab` contíguo (`< 2 GiB`, spans disjuntos, sem `(expert_id, proj_kind)` duplicado) |
+| `scar_qw4_view_bind` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Binder fail-closed Law-1 + dual CRC32 + alinhamento 16 KiB do container `SCARQW41` |
+| `scar_qw4_view_find_tensor` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Busca alignment-safe por `tensor_id` em `ScarQw4View` |
+| `scar_qw4_writer_begin` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Abertura atômica (`scar_open_unique_tmp_fd`, `O_EXCL`/`O_NOFOLLOW`) do escritor streaming `SCARQW41` |
+| `scar_qw4_writer_append_tensor` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Append 64B-alinhado com CRC32 incremental e validação `LayerMoESlab` no escritor `SCARQW41` |
+| `scar_qw4_writer_commit` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Selagem 16 KiB + `hdr_crc32` + `fsync` + `rename` atômico do escritor `SCARQW41` |
+| `scar_engram_view_bind` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Binder fail-closed 64-bit Law-1 do container `SCARENG1` (`E8` `20 B/row` / `E8-MS` `24 B/row`, zero `% 0`) |
+| `scar_engram_encode_row_f32` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Codificador Block-64 `E8`/`E8-MS` + `signs64` + escala `FP16` de linha `SCARENG1` |
+| `scar_engram_decode_row_o1_f32` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Decodificador O(1) alignment-safe Law-8 (`scar_ld_u16`, `FWHT-64` normalizado + `signs64`) de `SCARENG1` |
+| `scar_engram_pack_to_buf` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Empacotador fail-closed com dual CRC32 e auto-validação do container `SCARENG1` |
+| `scar_bpe_pack_to_buf` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Empacotador 64B-alinhado `uint32_t` com dual CRC32 do container `SCARBPE1` |
+| `scar_bpe_view_bind` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Binder Law-1 de `SCARBPE1` (offsets estritamente crescentes, sem self-loop nem pares duplicados) |
+| `scar_bpe_decode_tokens` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Decodificador overflow-safe `uint32_t[] -> bytes` sobre `ScarBpeView` |
+| `scar_bpe_encode_bytes` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Codificador determinístico `bytes -> uint32_t[]` com tabela hash de merges sobre `ScarBpeView` |
+| `scar_safetensors_bind` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Parser puro C11 RFC-8259 (profundidade `<= 32`, `<= 64 MiB`) + Law-1 disjunção de `safetensors` |
+| `scar_safetensors_open_mmap` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Abertura `mmap` segura (`scar_mmap_open`) + bind de arquivo `.safetensors` |
+| `scar_safetensors_close` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Liberação segura de `ScarSafetensorsView` (`tensors` + `munmap`) |
+| `scar_safetensors_find` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Busca exata por nome de tensor em `ScarSafetensorsView` |
+| `scar_safetensors_read_f32` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Leitor Law-8 alignment-safe para `BF16`/`F16`/`F32`/`F64`/`F8_E4M3`/`F8_E5M2`/`I64`..`BOOL` |
+| `scar_bv6_block_scale` | `native/include/scar_scientific_codec.h` | C11 / C++20 / CUDA | Leitor alignment-safe de escala por bloco `SC2DSCAR v2` (`FP16_SCALES` ou `FP32`, `scar_scientific_2d.c` + testes) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -145,8 +167,12 @@
 | `scar_nd_synth_slice_worker` | `native/src/c99/scar_scientific_nd_zarr.c` | `native/include/scar_codec_internal.h` (worker paralelo de síntese espectral 3D `SCARNDv1`, `2×` local em encode/decode) |
 | `SCAR_ZND_FLAG_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (máscara `0x007Fu` de validação `SZR6 v2`; `1×` em `scar_scientific_nd_zarr.c`) |
 | `scar_bv6_u8_offset_or` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (helper interno de offset `uint8_t` bounds-checked de `ScarBlockViewV6`, `8×` interno em `scar_scientific_codec.h`) |
-| `scar_bv6_block_scale` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (oráculo exclusivo de teste em `test_scar_scientific_adversarial.c`/`test_titan_cuda.cu`, `0` chamadores de produção) |
 | `scar_bv6_row_exp2` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (oráculo exclusivo de teste em `test_scar_scientific_adversarial.c`/`test_titan_cuda.cu`, `0` chamadores de produção) |
+| `scar_core_engram_ngram_hash_u64` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (hash determinístico 64-bit de N-grama PLE/Engram; promover no runtime Marco 3) |
+| `scar_qw4_view_get_desc` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (leitor indexado alignment-safe de descritor `SCARQW41`; promover no loader Marco 3) |
+| `scar_qw4_writer_abort` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (limpeza segura + `unlink` de tmp em falha do escritor `SCARQW41`; promover no conversor Marco 2) |
+| `scar_bpe_token_bytes` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (consulta O(1) de bytes por `token_id` em `ScarBpeView`; promover no CLI Marco 3) |
+| `scar_safetensors_dtype_bytes` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (largura em bytes dos dtypes `safetensors`; promover no conversor Marco 2) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

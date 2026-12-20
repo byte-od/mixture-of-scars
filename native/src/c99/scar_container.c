@@ -2022,7 +2022,7 @@ size_t scar_v6_decode_f32_with_arena(
     if (calc_hdr_crc != hdr.hdr_crc32) {
         return 0;
     }
-    if ((hdr.flags & 0xFF80u) != 0u || hdr.codec_mode > 1u) {
+    if ((hdr.flags & 0xFF80u) != 0u) {
         return 0;
     }
 
@@ -2043,7 +2043,7 @@ size_t scar_v6_decode_f32_with_arena(
         if (memcmp(h2d.magic2d, "SC2DSCAR", 8u) != 0) {
             return 0;
         }
-        /* Universal dispatch: version2d == 2u is canonically owned by scar_scientific_2d.c */
+        /* Universal dispatch: version2d == 2u is canonically owned by scar_scientific_2d.c (incl. INT4_BLK64) */
         if (h2d.version2d == 2u) {
             return scar_sci2d_decode_from_buf(src, src_len, arena, dst, dst_numel_cap, NULL, NULL);
         }
@@ -2051,6 +2051,9 @@ size_t scar_v6_decode_f32_with_arena(
             return 0;
         }
         is_v3 = (h2d.version2d == 3u) ? 1 : 0;
+    }
+    if (hdr.codec_mode > 1u) {
+        return 0;
     }
 
     if (hdr.orig_numel == 0u || hdr.orig_numel > 0x7FFFFFFFu ||

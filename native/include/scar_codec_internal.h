@@ -35,6 +35,30 @@ static inline int scar_checked_add_u64(uint64_t* acc, uint64_t v) {
     return 0;
 }
 
+static inline int scar_checked_mul_u64(uint64_t a, uint64_t b, uint64_t* out) {
+    if (out == NULL) return -1;
+    if (a != 0ULL && b > UINT64_MAX / a) return -1;
+    *out = a * b;
+    return 0;
+}
+
+static inline int scar_checked_align_pow2_u64(uint64_t n, uint64_t align_pow2, uint64_t* out) {
+    if (out == NULL || align_pow2 == 0ULL || (align_pow2 & (align_pow2 - 1ULL)) != 0ULL) return -1;
+    uint64_t mask = align_pow2 - 1ULL;
+    if (n > UINT64_MAX - mask) return -1;
+    *out = (n + mask) & ~mask;
+    return 0;
+}
+
+static inline int scar_u64_fits_size_t(uint64_t v) {
+#if SIZE_MAX < UINT64_MAX
+    return (v <= (uint64_t)SIZE_MAX) ? 1 : 0;
+#else
+    (void)v;
+    return 1;
+#endif
+}
+
 static inline int scar_range_in_bounds_u64(uint64_t off, uint64_t len, uint64_t file_len) {
     return (off <= file_len && len <= (file_len - off)) ? 1 : 0;
 }
@@ -217,6 +241,12 @@ static inline void scar_st_be32(uint8_t* p, uint32_t v) {
 static inline void scar_st_le16(uint8_t* p, uint16_t v) {
     p[0] = (uint8_t)(v & 0xFFu);
     p[1] = (uint8_t)((v >> 8) & 0xFFu);
+}
+
+static inline void scar_st_le64(uint8_t* p, uint64_t v) {
+    for (unsigned i = 0u; i < 8u; ++i) {
+        p[i] = (uint8_t)((v >> (i * 8u)) & 0xFFULL);
+    }
 }
 
 /* ============================================================================
@@ -917,7 +947,8 @@ static inline void scar_sci2d_unpack_padded64_to_2d(
     float* out_rec_res_eq
 ) {
     const uint32_t padded_cols = bpr << 6;
-    const size_t   code_stride = (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 8u : 16u;
+    const size_t   code_stride = (size_t)scar_core_sci2d_code_stride(codec_mode);
+    if (code_stride == 0u) return;
     for (uint32_t r = 0u; r < rows; ++r) {
         float* drow = out_rec_res_eq + (size_t)r * (size_t)cols;
         const float* prow = pad_rec + (size_t)r * (size_t)padded_cols;

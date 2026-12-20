@@ -2523,7 +2523,8 @@ extern "C" int scar_cuda_sci2d_encode_core_async(
     const size_t numel       = static_cast<size_t>(rows) * static_cast<size_t>(cols);
     const size_t src_bytes   = numel * sizeof(float);
     const size_t nb_sz       = static_cast<size_t>(num_blocks);
-    const size_t code_stride = (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 8u : 16u;
+    const size_t code_stride = static_cast<size_t>(scar_core_sci2d_code_stride(codec_mode));
+    if (code_stride == 0u) return -1;
     const size_t blk64_bytes = nb_sz * 64u * sizeof(float);
     const size_t a2_cap      = static_cast<size_t>((rows > cols) ? rows : cols);
     const size_t meta_bytes  = (out_dev->d_block_means_f16_opt != NULL) ? (8u * sizeof(uint32_t)) : (4u * sizeof(uint32_t));
@@ -2756,7 +2757,8 @@ static int cuda_sci2d_encode_r0_fast_hook(
     const size_t numel       = static_cast<size_t>(rows) * static_cast<size_t>(cols);
     const size_t num_blocks  = static_cast<size_t>(rows) * static_cast<size_t>(bpr);
     const size_t src_bytes   = numel * sizeof(float);
-    const size_t code_stride = (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 8u : 16u;
+    const size_t code_stride = static_cast<size_t>(scar_core_sci2d_code_stride(codec_mode));
+    if (code_stride == 0u) return -1;
     const size_t codes_bytes = num_blocks * code_stride;
     const size_t scale_bytes = num_blocks * sizeof(float);
     const size_t bmean_bytes = num_blocks * sizeof(uint16_t);
@@ -2889,7 +2891,8 @@ static int cuda_sci2d_quantize_padded_2d_hook(
     if (num_blocks == 0u || num_blocks > SIZE_MAX / (64u * sizeof(float))) return -1;
     const size_t blk64_numel = num_blocks * 64u;
     const size_t blk64_bytes = blk64_numel * sizeof(float);
-    const size_t code_stride = (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 8u : 16u;
+    const size_t code_stride = static_cast<size_t>(scar_core_sci2d_code_stride(codec_mode));
+    if (code_stride == 0u) return -1;
     const size_t codes_bytes = num_blocks * code_stride;
     const size_t scale_bytes = num_blocks * sizeof(float);
 

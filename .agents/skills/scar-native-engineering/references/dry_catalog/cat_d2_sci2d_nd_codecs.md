@@ -1,6 +1,6 @@
 # Categoria D2 — Codecs Científicos (`SC2DSCAR v2/v3`, `SCARNDv1`, `SZR6 v2`, Ruiz Bilateral & GPU Encode/Decode/Gather)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D2`** · **`62` Estado 1 + `7` Estado 2 = `69` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D2`** · **`74` Estado 1 + `14` Estado 2 = `88` símbolos (`0` Estado 3)**
 
 ## Categoria D2 — Codecs Científicos (`SC2DSCAR v2/v3`, `SCARNDv1`, `SZR6 v2`, Ruiz Bilateral & GPU Encode/Decode/Gather)
 
@@ -69,6 +69,18 @@
 | `scar_cuda_sci2d_encode_to_buf` | `native/include/scar_scientific_codec.h` | C11 / C++20 / CUDA | Codificador matricial completo `SC2DSCAR v2` em GPU CUDA (`cuda_nd_encode_2d_hook` + `test_titan_cuda.cu`) |
 | `ScarCudaSci2DEncCoreOut` | `native/include/scar_scientific_codec.h` | C11 / CUDA | Estrutura de saída device Zero-Sync de `scar_cuda_sci2d_encode_core_async` (`scar_scientific_cuda.cu` + `test_titan_cuda.cu`) |
 | `scar_cuda_sci2d_encode_core_async` | `native/include/scar_scientific_codec.h` | C11 / CUDA | Núcleo device-to-device 100% Zero-Sync `SC2DSCAR v2 r=0` em CUDA (`scar_scientific_cuda.cu` + `test_titan_cuda.cu`) |
+| `SCAR_SCI2D_CODEC_INT4_BLK64` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo canônico `2u` `INT4-B64` simétrico `[-7..+7]` em `SC2DSCAR v2` |
+| `SCAR_SCI2D_G0_SCALE_F16_SENTINEL` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Sentinela `0xBC00u` (`-1.0f` FP16) de bloco Gate G0 sob `FP16_SCALES` |
+| `SCAR_SCI2D_SUBFLAG_FP16_SCALES` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x0400u` de escalas de bloco em `FP16` (`SC2DSCAR v2`, incompatível com `BLOCK_MEAN_F16`) |
+| `SCAR_SCI2D_SUBFLAG_E8_MULTISHELL` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x0800u` de cascas radiais 2-bit `E8-MultiShell` em `SC2DSCAR v2` |
+| `SCAR_SCI2D_SUBFLAG_INT4_SCAR` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x1000u` de cicatrizes residuais `INT4-B64` (`TA` + `TB` transposto) em `SC2DSCAR v2` |
+| `SCAR_SCI2D_SUBFLAG_FWHT_WIDE` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x2000u` de rotação `FWHT-512`/`FWHT-1024` pré-quantização em `SC2DSCAR v2` |
+| `SCAR_SCI2D_SUBFLAG_COL_SPIKE_FP16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Subflag `0x4000u` de correções esparsas por coluna em `FP16` (`ids` estritamente crescentes) |
+| `scar_core_sci2d_code_stride` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Stride único de bytes de código por Block-64 (`D4=16`, `E8=8`, `INT4_BLK64=32`) |
+| `scar_core_int4_blk64_slab_bytes` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Tamanho co-localizado de slab `INT4-B64` (`align64(blks*32) + blks*2` escalas `FP16`) |
+| `ScarSci2DPrecomputedSpec` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Especificação de empacotamento estendido `SC2DSCAR v2` (`E8-MS`/`INT4-B64`/`FWHT-Wide`/`COL_SPIKE`) |
+| `scar_fwht_wide_inplace_f32` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Transformada `FWHT-512`/`FWHT-1024` ortogonal com pré-escala `2^E` (`±FLT_MAX`/subnormais) |
+| `scar_sci2d_pack_precomputed_to_buf` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Empacotador fail-closed Law-1 de blobs `SC2DSCAR v2` pré-quantizados com auto-validação |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -78,8 +90,15 @@
 | `scar_cuda_zarr3_nd_decode_contig_async` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (API pública CUDA de decode contíguo 14-dtype `SZR6 v2`; exercitada atualmente em `test_titan_cuda.cu`, promover no 2º consumidor) |
 | `scar_zarr3_nd_validate_gpu_decode_args` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (validador Lei 1 de `SZR6 v2`, `1×` interno em `scar_zarr3_nd_prepare_gpu_plan`; promover no 2º chamador direto) |
 | `SCAR_SCI2D_SUBFLAG_BIORTH_DUAL` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (subflag `0x0080u` de `SC2DSCAR v2`; `1×` em `scar_scientific_2d.c`) |
-| `SCAR_SCI2D_SUBFLAG_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (máscara `0x03FFu` de validação `SC2DSCAR v2`; `1×` em `scar_scientific_2d.c`) |
+| `SCAR_SCI2D_SUBFLAG_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (máscara `0x7FFFu` de validação `SC2DSCAR v2`; `scar_scientific_2d.c`) |
+| `SCAR_SCI2D_SUBFLAG_LEGACY_MASK` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (máscara `0x03FFu` de subflags legados para guarda fail-closed GPU; `scar_scientific_codec.h`) |
 | `scar_core_sci2d_blkmean_eval_dc_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (avaliador FP32 de energia DC por bloco + Q8 `[0..256]`; `1×` em `scar_infer_shaders.metal`) |
+| `scar_core_sci2d_fwht_wide_width` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (resolutor `{512,1024,0}` de largura `FWHT_WIDE`; promover no 2º backend GPU Marco 3) |
+| `scar_core_int4_pack_pair_u8` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (empacotador simétrico `[-7..+7]` em 1 byte; promover no conversor Marco 2) |
+| `scar_core_int4_unpack_nibble_i32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (desempacotador de nibble signed 4-bit; promover nos kernels Metal/CUDA Marco 3) |
+| `scar_core_int4_byte_sym_valid` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (validador Law-1 de rejeição do nibble `-8`/`0x8`; promover nos kernels Marco 3) |
+| `scar_core_int4_blk64_row_code_bytes` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (bytes de códigos `INT4-B64` por linha; promover no conversor Marco 2 / Metal Marco 3) |
+| `scar_sci2d_is_legacy_v2_mode` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (guarda fail-closed impedindo kernels GPU legados de lerem modos estendidos) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

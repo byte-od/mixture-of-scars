@@ -65,6 +65,10 @@ static int cmd_info(const char* path) {
         int ok = (scar_v6_decode_f32_from_buf(p, mv.byte_len, NULL, 0) > 0u);
         int is_raw = ((h.flags & SCAR_V6_FLAG_RAW_BYPASS) != 0u) ? 1 : 0;
         const char* raw_tag = is_raw ? ", RAW_BYPASS" : "";
+        const char* codec_name = (h.codec_mode == SCAR_SCI2D_CODEC_D4_VQ4) ? "D4_VQ4"
+                               : (h.codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? "GOSSET_E8"
+                               : (h.codec_mode == SCAR_SCI2D_CODEC_INT4_BLK64) ? "INT4_BLK64"
+                               : "UNKNOWN";
         if ((h.flags & SCAR_V6_FLAG_2D_SCAR) != 0u && mv.byte_len >= 128u) {
             ScarV6Scar2DHeader h2d;
             memcpy(&h2d, p + 64u, sizeof(h2d));
@@ -72,12 +76,12 @@ static int cmd_info(const char* path) {
                            (h2d.version2d == 2u && (h2d.reserved[0] & SCAR_SCI2D_SUBFLAG_RAW_BYPASS) != 0u);
             const char* raw2d_tag = is_raw2d ? ", RAW_BYPASS" : "";
             printf("Container: .scar v%u (%s%s) | bytes=%zu | numel=%u | 2d=(v%u, %ux%u, rank=%u, gamma=%.4f) | blocks=%u | spikes=%u | crc=%s\n",
-                   h.version, h.codec_mode ? "GOSSET_E8" : "D4_VQ4", raw2d_tag, mv.byte_len,
+                   h.version, codec_name, raw2d_tag, mv.byte_len,
                    h.orig_numel, h2d.version2d, h2d.rows, h2d.cols, h2d.scar_rank, h2d.gamma_scar,
                    h.num_blocks, h.num_spikes, ok ? "OK" : "FAIL");
         } else {
             printf("Container: .scar v%u (%s%s) | bytes=%zu | numel=%u | blocks=%u | spikes=%u | crc=%s\n",
-                   h.version, h.codec_mode ? "GOSSET_E8" : "D4_VQ4", raw_tag, mv.byte_len,
+                   h.version, codec_name, raw_tag, mv.byte_len,
                    h.orig_numel, h.num_blocks, h.num_spikes, ok ? "OK" : "FAIL");
         }
         rc = ok ? 0 : 2;

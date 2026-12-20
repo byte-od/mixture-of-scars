@@ -48,6 +48,8 @@ add_library(scar_codec SHARED
     src/c99/scar_scientific_2d.c
     src/c99/scar_scientific_nd_zarr.c
     src/c99/scar_scientific_scache_proj.c
+    src/c99/scar_qw4_containers.c
+    src/c99/scar_safetensors.c
     src/physics/scar_deflate_sha256.c
     src/physics/scar_physics_io.c
     src/physics/scar_physics_dsp_synth.c
@@ -286,6 +288,7 @@ set(SCAR_PUBLIC_HEADERS
     ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_operator_core.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_model_layout.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_scientific_codec.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_qw4_containers.h
     ${CMAKE_CURRENT_SOURCE_DIR}/include/scar_physics_lab.h
 )
 

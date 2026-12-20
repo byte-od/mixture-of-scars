@@ -3307,7 +3307,7 @@ static int run_codec_bench(uint32_t rows, uint32_t cols, uint32_t codec_mode, ui
     {
         const size_t n_blocks = numel / 64u;
         const size_t q_bytes  = n_blocks * 64u * sizeof(float);
-        const size_t c_stride = (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8) ? 8u : 16u;
+        const size_t c_stride = (size_t)scar_core_sci2d_code_stride(codec_mode);
         uint8_t* codes_buf = (n_blocks > 0u) ? (uint8_t*)scar_aligned_alloc_page(n_blocks * c_stride) : NULL;
         float* scales_buf  = (n_blocks > 0u) ? (float*)scar_aligned_alloc_page(n_blocks * sizeof(float)) : NULL;
         if (n_blocks == 0u || !codes_buf || !scales_buf) {

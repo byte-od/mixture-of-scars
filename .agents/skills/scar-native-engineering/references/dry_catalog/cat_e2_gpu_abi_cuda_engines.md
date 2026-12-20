@@ -1,6 +1,6 @@
 # Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`27` Estado 1 + `94` Estado 2 = `121` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`27` Estado 1 + `99` Estado 2 = `126` símbolos (`0` Estado 3)**
 
 ## Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
@@ -132,6 +132,11 @@
 | `scar_cuda_run_inner_mem_stage_bwd` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (estágio interno `Pure-MH-WY` reverso $\mathcal{O}(1)$ + UVV no Estágio 7, `1×` local em `uvv_titan_engine.cu`) |
 | `scar_wake_dormant_mh_stage0_heads_kernel` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (wake Zero-Sync Passo-1 de cabeças MH Camada-0 recém-expandidas `Q_h==K_h` harmônico E8, `1×` local em `uvv_titan_engine.cu`) |
 | `scar_wake_dormant_mh_stage0_heads` | `native/src/cuda/uvv_titan_engine.cu` | `native/src/cuda/scar_cuda_common.cuh` (orquestrador Zero-Sync Passo-1 acoplado a `scar_wake_dormant_collinear_mos`, `1×` local em `uvv_titan_engine.cu`) |
+| `ScarGpuBlockGemvParams` | `native/include/scar_gpu_abi_structs.inc` | Já em `scar_gpu_abi_structs.inc` (ABI `64B` GEMV `E8-MS`/`D4`/`INT4-B64` + `INT4_SCAR` + `COL_SPIKE_FP16`, pronto para Metal/CUDA Marco 3) |
+| `ScarGpuMoeRouteParams` | `native/include/scar_gpu_abi_structs.inc` | Já em `scar_gpu_abi_structs.inc` (ABI `32B` roteamento MoE Top-K <= `SCAR_MOE_MAX_TOPK`, pronto para Metal/CUDA Marco 3) |
+| `ScarGpuDeltaNetStepParams` | `native/include/scar_gpu_abi_structs.inc` | Já em `scar_gpu_abi_structs.inc` (ABI `48B` passo recorrente `Gated DeltaNet` O(1), pronto para Metal/CUDA Marco 3) |
+| `ScarGpuEngramFuseParams` | `native/include/scar_gpu_abi_structs.inc` | Já em `scar_gpu_abi_structs.inc` (ABI `32B` fusão PLE/Engram `SCARENG1` em GPU, pronto para Metal/CUDA Marco 3) |
+| `ScarGpuQw4SampleParams` | `native/include/scar_gpu_abi_structs.inc` | Já em `scar_gpu_abi_structs.inc` (ABI `32B` amostragem `Tsallis-1.5` + `Noble-8 QMC` + vácuo `0x00` sobre `V=248320`, pronto para Metal/CUDA Marco 3) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**
