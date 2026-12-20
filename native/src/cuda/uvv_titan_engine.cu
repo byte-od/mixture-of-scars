@@ -6363,7 +6363,7 @@ struct ScarCudaTrainArenaLayout {
     /* Persistent across stages */
     size_t o_bytes, o_ooc_in, o_prev_rb, o_prev_rl, o_prev_sr, o_prev_pl, o_tgts, o_ooc;
     size_t o_hf_raw, o_hw_raw, o_surp_bt, o_brk_bt, o_poff, o_tpul, o_b2p, o_pend;
-    size_t o_phf, o_phw, o_psurp, o_pctrl, o_idxs2, o_idxs12, o_cnts, o_pbus, o_prop_tp;
+    size_t o_phf, o_phw, o_psurp, o_pctrl, o_idxs2, o_idxs12, o_cnts, o_pbus, o_prop_tp, o_sat_inv_save;
     size_t o_g_phf, o_g_phw, o_g_pbus, o_g_hfraw, o_phw_raw, o_phw_gs;
     size_t o_f2_wrk, o_ref_invn, o_muon_wrk, o_scout_sal, o_grad_golden, o_grad_bs, o_st_snap;
     /* Law-4 Disjoint Stage Union (4 pairwise-disjoint branches + Sub-Unions in Branch A & Branch B):
@@ -6469,6 +6469,7 @@ static int scar_cuda_compute_train_arena_layout(
     out->o_cnts        = push_bytes(4u * sizeof(uint32_t));
     out->o_pbus        = push_bytes(mul_sz((size_t)d.max_P, mul_sz((size_t)d.db, sizeof(float))));
     out->o_prop_tp     = push_bytes(mul_sz((size_t)d.max_P, sizeof(float)));
+    out->o_sat_inv_save = push_bytes(mul_sz((size_t)d.max_P, sizeof(float)));
 
     out->o_g_phf       = push_bytes(mul_sz((size_t)d.max_P, mul_sz((size_t)d.df, sizeof(float))));
     out->o_g_phw       = push_bytes(mul_sz((size_t)d.max_P, mul_sz((size_t)d.dw, sizeof(float))));
@@ -6532,7 +6533,8 @@ static int scar_cuda_compute_train_arena_layout(
         out->o_im_dyqkv  = push_bytes(mul_sz((size_t)d.max_P, mul_sz((size_t)d.qkv_rows, sizeof(float))));
         out->o_im_dxqkv  = push_bytes(mul_sz((size_t)d.max_P, mul_sz(in_qkv, sizeof(float))));
         out->o_im_wtmp   = push_bytes(mul_sz(wf_im_fl, sizeof(float)));
-        out->o_im_wyckpt = push_bytes(mul_sz(mul_sz(12ULL, wf_im_fl), sizeof(float)));
+        size_t im_wy_slots = (size_t)scar_wy_default_ckpt_slots(SCAR_MH_HEAD_DIM, 1);
+        out->o_im_wyckpt = push_bytes(mul_sz(mul_sz(im_wy_slots, wf_im_fl), sizeof(float)));
         out->o_im_rot    = push_bytes(mul_sz((size_t)d.max_P, mul_sz(im_rot_cols, sizeof(float))));
         out->o_im_xa     = push_bytes(mul_sz((size_t)d.max_P, mul_sz(xa_pr, sizeof(float))));
     }
@@ -6649,7 +6651,8 @@ static int scar_cuda_run_inner_mem_stage_bwd(
     );
     if (rc != 0) return rc;
 
-    /* Preserve snap_st->w_fast_inner[l] read-only: copy W_0 -> d_im_wtmp for recomputed forward scan! */
+    /* Preserve snap_st->w_fast_inner[l] read-only: copy W_0 -> d_im_wtmp and pre-populate Level-1 WY ckpts during fwd! */
+    const uint32_t im_wy_slots = scar_wy_default_ckpt_slots(SCAR_MH_HEAD_DIM, 1);
     const float* d_w0 = snap_st->w_fast_inner
                       + (size_t)cy->mem_stage_idx * (size_t)snap_st->batch_size * (size_t)db * (size_t)SCAR_MH_HEAD_DIM;
     const size_t wf_im_bytes = (size_t)B * (size_t)db * (size_t)SCAR_MH_HEAD_DIM * sizeof(float);
@@ -6657,7 +6660,8 @@ static int scar_cuda_run_inner_mem_stage_bwd(
     rc = cuda_wy_fwd_scan(
         d_im_q, d_im_k, d_im_v, d_im_bet, d_poff,
         d_im_wtmp, d_im_wy,
-        B, max_P / B, G, d_sub, dk, eng->cfg.wy_chunk_size, 1, eng->stream, max_P, 1
+        B, max_P / B, G, d_sub, dk, eng->cfg.wy_chunk_size, 1, eng->stream, max_P, 1,
+        d_im_wyckpt, im_wy_slots
     );
     if (rc != 0) return rc;
 
@@ -6667,12 +6671,12 @@ static int scar_cuda_run_inner_mem_stage_bwd(
     );
     if (rc != 0) return rc;
 
-    /* Exact reverse chunkwise MH-WY adjoint using unmodified d_w0 */
+    /* Exact reverse chunkwise MH-WY adjoint using pre-populated checkpoints (0 Level-1 replay!) */
     rc = cuda_wy_bwd_scan(
         d_im_q, d_im_k, d_im_v, d_im_bet, d_w0,
         d_im_gwy, d_poff,
         d_im_dq, d_im_dk, d_im_dv, d_im_dbeta,
-        d_im_wyckpt, 12u, B, 0u, G, d_sub, dk, eng->cfg.wy_chunk_size, 1, eng->stream, max_P, 1
+        d_im_wyckpt, im_wy_slots, B, 0u, G, d_sub, dk, eng->cfg.wy_chunk_size, 1, eng->stream, max_P, 1, 1
     );
     if (rc != 0) return rc;
 
@@ -6792,8 +6796,9 @@ extern "C" int scar_titan_cuda_train_step_no_grad(
     int32_t*  d_idxs2   = (int32_t*)(void*)(p + lay.o_idxs2);
     int32_t*  d_idxs12  = (int32_t*)(void*)(p + lay.o_idxs12);
     uint32_t* d_cnts    = (uint32_t*)(void*)(p + lay.o_cnts);
-    float*    d_pbus    = (float*)(void*)(p + lay.o_pbus);
-    float*    d_prop_tp = (float*)(void*)(p + lay.o_prop_tp);
+    float*    d_pbus         = (float*)(void*)(p + lay.o_pbus);
+    float*    d_prop_tp      = (float*)(void*)(p + lay.o_prop_tp);
+    float*    d_sat_inv_save = (float*)(void*)(p + lay.o_sat_inv_save);
 
     float*    d_g_phf       = (float*)(void*)(p + lay.o_g_phf);
     float*    d_g_phw       = (float*)(void*)(p + lay.o_g_phw);
@@ -6960,7 +6965,9 @@ extern "C" int scar_titan_cuda_train_step_no_grad(
         tc_rs, tc_rf,
         nullptr, nullptr,
         eng->bus_qkv.d_shells_u16,
-        (eng->cfg.lean_mode == 0u) ? eng->tri_compass.d_shells_u16 : nullptr
+        (eng->cfg.lean_mode == 0u) ? eng->tri_compass.d_shells_u16 : nullptr,
+        d_sat_inv_save,
+        0
     );
     if (rc != 0) return rc;
 
@@ -7290,7 +7297,9 @@ extern "C" int scar_titan_cuda_train_step_no_grad(
         (eng->d_behrens_scharf != nullptr) ? d_grad_bs : nullptr,
         nullptr,
         eng->bus_qkv.d_shells_u16,
-        (eng->cfg.lean_mode == 0u) ? eng->tri_compass.d_shells_u16 : nullptr
+        (eng->cfg.lean_mode == 0u) ? eng->tri_compass.d_shells_u16 : nullptr,
+        d_sat_inv_save,
+        1
     );
     if (rc != 0) return rc;
 

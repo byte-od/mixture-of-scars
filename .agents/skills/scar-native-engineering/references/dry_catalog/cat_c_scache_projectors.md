@@ -1,6 +1,6 @@
 # Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`120` Estado 1 + `39` Estado 2 = `159` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`130` Estado 1 + `40` Estado 2 = `170` símbolos (`0` Estado 3)**
 
 ## Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
@@ -127,6 +127,16 @@
 | `cuda_scache_mh_inner_bus_uninject_and_sat_bwd` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Reversão $\mathcal{O}(1)$ `pbus -= 0.5 * sat(wy_l)` + pullback exato `sat` (`M5.14b`) |
 | `cuda_scache_mh_inner_prep_qkv_bwd` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Pullback analítico QKV (unit_2e por cabeça + sat V + beta) dos estágios internos `Pure-MH-WY` (`M5.14b`) |
 | `cuda_scache_mh_inner_accum_dx_hf_hw` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Acumulação `dx_qkv -> (g_phf, g_phw)` reutilizando `scar_bus_split_dx_qkv_kernel` (`M5.14b`) |
+| `SCAR_WY_CKPT_SLOTS_LEGACY` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Slots $\mathcal{O}(1)$ legado (`12u`) de checkpoints WY para `d_k_head > 64` (`Wave 7A-1a`) |
+| `SCAR_WY_CKPT_SLOTS_DEFAULT` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Slots $\mathcal{O}(1)$ padrão (`36u`: 4 reservados + 32 diretos, zero-replay até `T<=2048 @ C=64`) para MH / `d_k_head <= 64` (`Wave 7A-1a`) |
+| `SCAR_WY_CKPT_RSV_SLOTS` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Slots reservados (`4u`: `g_dw`, `g_w_cur`, `g_w_c0`, `g_u_ext`) da arena WY (`Wave 7A-1a`) |
+| `SCAR_WY_CKPT_SLOTS_MIN` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Mínimo fail-closed (`8u`) de slots para ativar checkpoints WY pré-populados (`Wave 7A-1a`) |
+| `scar_wy_clamp_chunk_size` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Clamp canônico `1..64` de `wy_chunk_size` compartilhado host/device `fwd`/`bwd` (`Wave 7A-1a`) |
+| `scar_wy_default_ckpt_slots` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Seletor único $\mathcal{O}(1)$ de slots WY (`36u` MH/`d_k_head<=64`, `12u` legado) compartilhado entre `scache_uscar_rrr.cu` & `uvv_titan_engine.cu` (`Wave 7A-1a`) |
+| `scar_wy_effective_bwd_chunk_size` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Tamanho efetivo de chunk `min(clamp(C), d_k_head)` alinhando 1:1 `cuda_wy_fwd_scan` e `cuda_wy_bwd_scan` (`Wave 7A-1a`) |
+| `scar_wy_ckpt_plan` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Particionador 2-níveis `(seg_len, n_macro, k_local)` único entre `fwd` e `bwd` WY (`Wave 7A-1a`) |
+| `scar_wy_use_tiled16` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Predicado único de despacho Dekker-WMMA `tiled16` vs `reg64` (`d_k_head > 64 \|\| (d_k_head >= 16 && C >= 16)`, `Wave 7A-1a`) |
+| `scar_rrr_per_batch_work_floats` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Dimensionamento único por batch do workspace paralelo de `Online RRR` (`scache_uscar_rrr.cu` `workspace_floats_ex` + `online_rrr`, `Wave 7A-1a`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -138,7 +148,6 @@
 | `SCAR_WY_FWD_S_TILE_ROWS` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (constante compile-time `16u` acoplada host/device para `gridDim.z` fwd WY, `1` TU local) |
 | `SCAR_WY_BWD_S_TILE_SHIFT` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (constante compile-time `6u` acoplada host/device para `gridDim.z` bwd WY, `1` TU local) |
 | `SCAR_WY_BWD_S_TILE_ROWS` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (constante compile-time `64u` acoplada host/device para `gridDim.z` bwd WY, `1` TU local) |
-| `scar_wy_clamp_chunk_size` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (clamp `1..64` de `wy_chunk_size` compartilhado host/device `fwd`/`bwd`, `3×` local em `scache_uscar_rrr.cu`) |
 | `scar_dev_wy_solve_u_warp` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (se outro `.cu` precisar de `Chunkwise WY`) |
 | `scar_dev_wy_load_tile16` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (carregador cooperativo 128T `16`-col em `s_tile[64][17]`, `2×` local em `scache_uscar_rrr.cu`) |
 | `scar_dev_wy_wmma_load_va_row2` | `native/src/cuda/scache_uscar_rrr.cu` | `native/src/cuda/scar_cuda_common.cuh` (carregador global `va[2]` row-major `16x64x16` WY Dekker-WMMA, `4×` local em `scache_uscar_rrr.cu`) |
@@ -170,6 +179,8 @@
 | `SCAR_PROJ_CALIB_BETA_SCALE_F32` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`1×` em `uvv_titan_engine.cu`) |
 | `scar_core_wy_mh_decay_slope_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (LUT periódica 16-entradas log-espaçada $\tau_h \in [4..8192]$, `1×` em `scar_core_wy_decay_slope_ex_f32`) |
 | `scar_core_cycle_has_interleaved_mem` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (regra canônica de posicionamento intercalado dos estágios internos `L_mem`, `1×` em `scar_container.c`) |
+| `SCAR_RRR_PER_BATCH_META_FLOATS` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (`8ULL` metadados por batch do `Online RRR` paralelo, `1×` em `scar_rrr_per_batch_work_floats`) |
+| `SCAR_BEHRENS_BWD_MAX_CTAS` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (`256u` teto de CTAs da redução parcial sem atômicos `Behrens–Scharf`, `1×` em `scache_uscar_rrr.cu`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

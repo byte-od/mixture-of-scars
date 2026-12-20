@@ -5303,6 +5303,59 @@ int cuda_harmonic_block_cayley_mixer_bwd(
 
 /* --- scache_uscar_rrr.cu --- */
 
+#define SCAR_WY_CKPT_SLOTS_LEGACY       12u
+#define SCAR_WY_CKPT_SLOTS_DEFAULT      36u   /* 4 reserved + 32 direct O(1) checkpoints (0 replay for T<=2048 @ C=64) */
+#define SCAR_WY_CKPT_RSV_SLOTS          4u
+#define SCAR_WY_CKPT_SLOTS_MIN          8u
+#define SCAR_RRR_PER_BATCH_META_FLOATS  8ULL  /* obs_cnt[1] + rt_bkts[2] + assign_bkt[1] + assign_slot[1] + owner[1] + pad */
+#define SCAR_BEHRENS_BWD_MAX_CTAS       256u
+
+static_assert(sizeof(int32_t) == sizeof(float), "RRR/USCAR workspace relies on 32-bit int/float parity");
+
+SCAR_HD uint32_t scar_wy_clamp_chunk_size(uint32_t wy_chunk_size) {
+    return (wy_chunk_size > 0u && wy_chunk_size <= 64u) ? wy_chunk_size : 64u;
+}
+
+SCAR_HD uint32_t scar_wy_default_ckpt_slots(uint32_t d_k_head, int is_mh) {
+    return (is_mh != 0 || d_k_head <= SCAR_MH_HEAD_DIM) ? SCAR_WY_CKPT_SLOTS_DEFAULT : SCAR_WY_CKPT_SLOTS_LEGACY;
+}
+
+SCAR_HD uint32_t scar_wy_effective_bwd_chunk_size(uint32_t wy_chunk_size, uint32_t d_k_head) {
+    uint32_t c_max = scar_wy_clamp_chunk_size(wy_chunk_size);
+    uint32_t c_eff = (d_k_head < c_max) ? d_k_head : c_max;
+    return (c_eff > 0u) ? c_eff : 1u;
+}
+
+SCAR_HD void scar_wy_ckpt_plan(
+    int n_chunks,
+    int avail_ckpt,
+    int* out_seg_len,
+    int* out_n_macro,
+    int* out_k_local
+) {
+    int eff_avail = (avail_ckpt > 0) ? avail_ckpt : 1;
+    bool direct_ckpt = (n_chunks <= eff_avail);
+    int k_macro = direct_ckpt ? ((n_chunks > 0) ? n_chunks : 1) : ((eff_avail >= 4) ? (eff_avail / 2) : 1);
+    int seg_len = direct_ckpt ? 1 : ((n_chunks + k_macro - 1) / k_macro);
+    if (seg_len < 1) seg_len = 1;
+    int n_macro = (n_chunks > 0) ? ((n_chunks + seg_len - 1) / seg_len) : 0;
+    int k_local = eff_avail - n_macro;
+    if (k_local < 0) k_local = 0;
+    if (out_seg_len) *out_seg_len = seg_len;
+    if (out_n_macro) *out_n_macro = n_macro;
+    if (out_k_local) *out_k_local = k_local;
+}
+
+SCAR_HD bool scar_wy_use_tiled16(uint32_t d_k_head, int C) {
+    return (d_k_head > SCAR_MH_HEAD_DIM) || (d_k_head >= 16u && C >= 16);
+}
+
+static inline size_t scar_rrr_per_batch_work_floats(uint32_t dw, uint32_t dk, uint32_t db) {
+    return 32ULL * ((size_t)dw + (size_t)dk + 2ULL * (size_t)db)
+         + (size_t)db * 16ULL
+         + SCAR_RRR_PER_BATCH_META_FLOATS;
+}
+
 int cuda_wy_fwd_scan(
     const float* d_q,               /* [B_tot, L_max, d_key] or ragged via pulse_offsets */
     const float* d_k,               /* [B_tot, L_max, d_key] */
@@ -5320,7 +5373,9 @@ int cuda_wy_fwd_scan(
     int enable_gamma_decay,         /* 1 -> gamma_i retention */
     cudaStream_t stream = 0,
     uint32_t max_P_opt = 0u,        /* Optional upper bound clamping ragged d_pulse_offsets */
-    int is_mh = 0                   /* 1 -> Multi-Head Block-Diagonal (d_k_head=64, k_off=g*64, MH slope LUT) */
+    int is_mh = 0,                  /* 1 -> Multi-Head Block-Diagonal (d_k_head=64, k_off=g*64, MH slope LUT) */
+    float* d_wy_ckpt_out = nullptr, /* Optional [B*G, ckpt_slots_per_bg, d_sub*d_k_head] pre-populated for bwd */
+    uint32_t ckpt_slots_per_bg = 0u /* >= SCAR_WY_CKPT_SLOTS_MIN to populate Level-1 checkpoints during fwd */
 );
 
 int cuda_wy_bwd_scan(
@@ -5346,7 +5401,8 @@ int cuda_wy_bwd_scan(
     int enable_gamma_decay,
     cudaStream_t stream = 0,
     uint32_t max_P_opt = 0u,        /* Optional upper bound clamping ragged d_pulse_offsets */
-    int is_mh = 0                   /* 1 -> Multi-Head Block-Diagonal (d_k_head=64, k_off=g*64, zero atomic contention) */
+    int is_mh = 0,                  /* 1 -> Multi-Head Block-Diagonal (d_k_head=64, k_off=g*64, zero atomic contention) */
+    int ckpts_prepopulated = 0      /* 1 -> skip Level-1 fwd replay (fail-closed if arena null / slots < 8 / mode != 1) */
 );
 
 /* Device-resident mirror of USCARv2 store for Zero-Sync O(1) GPU query + Online RRR minting */
@@ -5563,7 +5619,9 @@ int cuda_scache_bus_full_fwd_bwd(
     float* d_grad_behrens_scharf = nullptr, /* [16, d_key] optional analytical Behrens-Scharf grad */
     uint32_t* d_uscar_hits = nullptr,       /* [1] optional atomic .uscar v2 hit counter */
     const uint16_t* d_qkv_shells_u16 = nullptr, /* [out_qkv, (df+dw)/64] SCARFD10 E8-MultiShell */
-    const uint16_t* d_tc_shells_u16 = nullptr   /* [d_bus, (3*dw)/64] SCARFD10 E8-MultiShell */
+    const uint16_t* d_tc_shells_u16 = nullptr,  /* [d_bus, (3*dw)/64] SCARFD10 E8-MultiShell */
+    float* d_sat_inv_inout = nullptr,           /* Optional [max_P] persistent saturation scale (Stage 3 write -> Stage 8 read) */
+    int skip_uscar_recompute_bwd = 0            /* 1 -> Stage 8 skips redundant USCAR + preserves restored d_bus_ctx_out/d_sat_inv_inout */
 );
 
 /* Stage-7 Online RRR Minting + W_fast Deflation decoupled from Forward (run post-Step 8 Backward, BUG-10) */
