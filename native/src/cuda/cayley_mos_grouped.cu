@@ -1784,27 +1784,6 @@ static inline int scar_mos_validate_base_dims(
     return 0;
 }
 
-static inline int scar_mos_compute_gq_bytes(
-    int d_cond,
-    int d_bus,
-    int d_target,
-    int E,
-    int r_m,
-    size_t* out_bytes
-) {
-    int d_in = d_cond + d_bus;
-    size_t dt2 = 0u, gq_floats = 0u, er_tot = 0u, total_gq_floats = 0u, total_gq_bytes = 0u;
-    if (scar_checked_mul_sz((size_t)d_target, 2u, &dt2) != 0 ||
-        scar_checked_add_sz(dt2, (size_t)d_in, &gq_floats) != 0 ||
-        scar_checked_mul_sz((size_t)E, (size_t)r_m, &er_tot) != 0 ||
-        scar_checked_mul_sz(er_tot, gq_floats, &total_gq_floats) != 0 ||
-        scar_checked_mul_sz(total_gq_floats, sizeof(float), &total_gq_bytes) != 0) {
-        return -2;
-    }
-    if (out_bytes) *out_bytes = total_gq_bytes;
-    return 0;
-}
-
 /* Wave 7A-3: Single-source compact adaptive grid.y chooser for MoS fwd & bwd (0 host sync, >=1, <=65535).
  * For bwd with E >= 32 (e.g. Titan-1024-MH4 E=64), launches 1 persistent CTA/expert (gy=1) eliminating
  * 98.4% empty CTAs and 100% intra-expert atomicAdds on d_gq_accum / d_gpoles_out / d_gkg_out. */

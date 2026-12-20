@@ -29,6 +29,11 @@ extern "C" {
 #define SCAR_MAX_MACRO_CYCLES  2038u
 #endif
 
+#ifndef SCAR_CUDA_GRAD_ACCUM_MAX
+/* Max micro-batches per Zero-Shadow Block-64 FP16+2^E gradient accumulation window (Wave 7B-2) */
+#define SCAR_CUDA_GRAD_ACCUM_MAX 16u
+#endif
+
 typedef struct {
     uint32_t vocab_size;            /* Default 256 (UTF-8 byte-level, 0x00 = Vacuum) */
     uint32_t d_form;                /* Multiple of 64 */
@@ -648,6 +653,7 @@ int  scar_titan_cuda_bus_state_reset_lanes_async(ScarTitanCudaEngine* eng, ScarB
 int  scar_titan_cuda_set_enable_p1(ScarTitanCudaEngine* eng, uint32_t enable_p1);
 int  scar_titan_cuda_set_cycle_chunk_pulses(ScarTitanCudaEngine* eng, uint32_t chunk_pulses);
 int  scar_titan_cuda_set_fast_1slice(ScarTitanCudaEngine* eng, uint32_t enable);
+int  scar_titan_cuda_set_grad_accum_steps(ScarTitanCudaEngine* eng, uint32_t k_accum);
 int  scar_titan_cuda_wake_high_kappa_mos(ScarTitanCudaEngine* eng);
 size_t scar_titan_cuda_seq_arena_bytes(const ScarTitanCudaEngine* eng);
 size_t scar_titan_cuda_estimate_train_arena_bytes(const ScarTitanCudaEngine* eng, uint32_t B, uint32_t T);

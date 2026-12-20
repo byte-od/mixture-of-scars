@@ -5402,6 +5402,45 @@ int cuda_riemannian_muon_2d_step(
     size_t work_scratch_floats = 0   /* Must satisfy >= 2*R*D + ((R+31)/32)*1025 + 16 for zero cudaMalloc */
 );
 
+/* Wave 7B-2: Transient Zero-Shadow Block-64 FP16 + 2^E UVV Gradient Accumulation View
+ * (strictly transient across micro_idx = 0..accum_k-1, cleared to EMPTY on commit; 0 B when k_accum == 1). */
+struct ScarUvvGradAccum {
+    uint16_t* d_grad_h16;      /* [O, I] transient FP16 mantissa (2 B/elem) */
+    int16_t*  d_grad_exp;      /* [O, I/64] Block-64 2^E exponent (SCAR_DEKKER_EXP_EMPTY_SENTINEL when zero) */
+    float*    d_ga_acc;        /* [r_s, I] FP32 ternary A grad accum (NULL when r_s == 0) */
+    float*    d_gb_acc;        /* [O, r_s] FP32 ternary B grad accum (NULL when r_s == 0) */
+    float*    d_gam_acc;       /* [1] FP32 gamma_scar grad accum (NULL when r_s == 0) */
+    uint32_t* d_active_micros; /* [1] Zero-Sync count of active micro-batches in window */
+    uint32_t  accum_k;         /* total micro-steps in window (>= 2 when active) */
+    uint32_t  micro_idx;       /* 0 .. accum_k - 1 (0=reset, accum_k-1=commit) */
+    float     avg_denom;       /* explicit averaging divisor (> 0, e.g. K_acc; <= 0 -> d_active_micros[0]) */
+};
+
+/* Single-source 1D Zero-Sync gradient accumulation helpers (defined in e8_substrate.cu) */
+int cuda_grad_accum_add_f32(
+    float* d_dst,
+    const float* d_src,
+    size_t count,
+    const uint32_t* d_active_guard,
+    cudaStream_t stream = 0
+);
+
+int cuda_grad_accum_scale_f32(
+    float* d_buf,
+    size_t count,
+    double scale,
+    const uint32_t* d_active_guard,
+    cudaStream_t stream = 0,
+    const uint32_t* d_denom_u32 = nullptr
+);
+
+int cuda_grad_accum_fill_i16(
+    int16_t* d_buf,
+    size_t count,
+    int16_t val,
+    cudaStream_t stream = 0
+);
+
 int cuda_uvv_step_local_tiled(
     ScarStreamingE8Accum* accum,
     const float* d_x,               /* [N, I] */
@@ -5437,7 +5476,8 @@ int cuda_uvv_step_local_tiled(
     float* d_ext_x_rot = nullptr,
     size_t ext_x_rot_floats = 0,
     uint16_t* d_shells_u16 = nullptr,
-    int fast_1slice = 0
+    int fast_1slice = 0,
+    const ScarUvvGradAccum* grad_accum = nullptr
 );
 
 int cuda_uvv_fold_fast_scar_into_vernier(
@@ -5659,6 +5699,29 @@ int cuda_cayley_adjoint_halfstep(
     int rm = 0,
     const uint32_t* d_N_active = nullptr
 );
+
+/* Single-source overflow-safe MoS gq workspace byte-size calculator (shared by cayley_mos_grouped & uvv_titan_engine) */
+static inline int scar_mos_compute_gq_bytes(
+    int d_cond,
+    int d_bus,
+    int d_target,
+    int E,
+    int r_m,
+    size_t* out_bytes
+) {
+    if (d_cond <= 0 || d_bus <= 0 || d_target <= 0 || E <= 0 || r_m <= 0) return -2;
+    size_t d_in = 0u, dt2 = 0u, gq_floats = 0u, er_tot = 0u, total_gq_floats = 0u, total_gq_bytes = 0u;
+    if (scar_checked_add_sz((size_t)d_cond, (size_t)d_bus, &d_in) != 0 ||
+        scar_checked_mul_sz((size_t)d_target, 2u, &dt2) != 0 ||
+        scar_checked_add_sz(dt2, d_in, &gq_floats) != 0 ||
+        scar_checked_mul_sz((size_t)E, (size_t)r_m, &er_tot) != 0 ||
+        scar_checked_mul_sz(er_tot, gq_floats, &total_gq_floats) != 0 ||
+        scar_checked_mul_sz(total_gq_floats, sizeof(float), &total_gq_bytes) != 0) {
+        return -2;
+    }
+    if (out_bytes) *out_bytes = total_gq_bytes;
+    return 0;
+}
 
 int cuda_mos_grouped_2bit_fwd(
     const float* d_h_cond,          /* [M_act, d_cond] */

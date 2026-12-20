@@ -154,6 +154,7 @@ static void scar_print_usage(const char* prog) {
     printf("  --val-shard <path>        Optional validation .scarshard for post-export canonical evaluation (AGENTS.md §4.3)\n");
     printf("  --eval-windows <uint>     Multi-window O(1) SCache streaming windows for --val-shard eval (default: 4)\n");
     printf("  --fast-1slice <0|1>       Opt-in 1-slice FP16+2^E Tensor Core training (auto-fallback to 2-slice Dekker; default: 0)\n");
+    printf("  --grad-accum <uint>       Opt-in Zero-Shadow Block-64 FP16+2^E micro-batch gradient accumulation K in [1..%u] (default: 1)\n", SCAR_CUDA_GRAD_ACCUM_MAX);
     printf("  --uscar <path>            Optional .uscar v2 mmap path for online RRR cartridges\n");
     printf("  --stel <path>             Optional .stel (SCARTEL1) binary ring telemetry mmap path\n");
     printf("  --out <path>              Output final .sfield.scar v9 path (default: <tmpdir>/scar_titan_trained.sfield.scar, tmpdir = $SCAR_TEST_TMPDIR | /tmp | $TMPDIR)\n");
@@ -252,6 +253,8 @@ int main(int argc, char** argv) {
     uint32_t rebasin_every   = 0u;
     int      has_fast_1slice_ovr = 0;
     uint32_t fast_1slice_ovr = 0u;
+    int      has_grad_accum_ovr = 0;
+    uint32_t grad_accum      = 1u;
     const char* resume_arg   = nullptr;
     const char* shard_arg    = nullptr;
     int         has_fs_ovr   = 0;
@@ -450,6 +453,9 @@ int main(int argc, char** argv) {
         } else if (strcmp(argv[i], "--fast-1slice") == 0 && i + 1 < argc) {
             if (!parse_u32_bounded("--fast-1slice", argv[++i], 0u, 1u, &fast_1slice_ovr)) return 1;
             has_fast_1slice_ovr = 1;
+        } else if (strcmp(argv[i], "--grad-accum") == 0 && i + 1 < argc) {
+            if (!parse_u32_bounded("--grad-accum", argv[++i], 1u, SCAR_CUDA_GRAD_ACCUM_MAX, &grad_accum)) return 1;
+            has_grad_accum_ovr = 1;
         } else if (strcmp(argv[i], "--resume") == 0) {
             if (scar_cli_parse_path_arg("[scar_train]", "--resume", argc, argv, &i, &resume_arg) != 0) return 1;
         } else if (strcmp(argv[i], "--shard") == 0) {
@@ -483,9 +489,9 @@ int main(int argc, char** argv) {
     if ((auto_grow || has_grow_ovr) &&
         (warmup_steps > 0u || gate_warmup_steps > 0u || has_scache_mh_ovr || has_mem_stages_ovr ||
          has_f2_th_ovr || has_f2_mp_ovr || has_s1_th_ovr || has_s2_th_ovr ||
-         has_atls_ovr || has_exp_best_ovr || has_stream_ovr || wake_mos || has_fast_1slice_ovr ||
+         has_atls_ovr || has_exp_best_ovr || has_stream_ovr || wake_mos || has_fast_1slice_ovr || has_grad_accum_ovr ||
          has_dk_ovr || has_rl_ovr || has_bs_ovr || has_bb_ovr || has_ubkt_ovr || has_ucap_ovr)) {
-        fprintf(stderr, "[scar_train] '--warmup-steps', '--gate-warmup-steps', '--scache-mh'/'--num-mem-stages', '--f2-*'/'--s1-g0-theta'/'--s2-theta', '--d-key'/'--ring-len'/'--biorth-*'/'--uscar-*', '--atls-every', '--export-best-every', '--contiguous-stream'/'--random-frontier', '--wake-mos', and '--fast-1slice' are supported in direct/resume training (not '--auto-grow').\n");
+        fprintf(stderr, "[scar_train] '--warmup-steps', '--gate-warmup-steps', '--scache-mh'/'--num-mem-stages', '--f2-*'/'--s1-g0-theta'/'--s2-theta', '--d-key'/'--ring-len'/'--biorth-*'/'--uscar-*', '--atls-every', '--export-best-every', '--contiguous-stream'/'--random-frontier', '--wake-mos', '--fast-1slice', and '--grad-accum' are supported in direct/resume training (not '--auto-grow').\n");
         return 1;
     }
     if (use_lean && (has_scache_mh_ovr || (has_mem_stages_ovr && num_mem_stages_ovr > 1u))) {
@@ -1083,6 +1089,13 @@ int main(int argc, char** argv) {
             return cleanup_and_fail();
         }
     }
+    if (has_grad_accum_ovr) {
+        if (scar_titan_cuda_set_grad_accum_steps(eng, grad_accum) != 0) {
+            fprintf(stderr, "[scar_train] Invalid --grad-accum value: %u (expected 1..%u in plastic mode).\n",
+                    grad_accum, SCAR_CUDA_GRAD_ACCUM_MAX);
+            return cleanup_and_fail();
+        }
+    }
     if (cfg.f2_coalesce_theta > 0.0f && cfg.f2_max_patch_bytes > 1u) {
         fprintf(stderr,
                 "[scar_train] WARNING: F2 multi-byte coalescing is active (f2_theta=%.4f, f2_max_patch=%u > 1). "
@@ -1160,14 +1173,14 @@ int main(int argc, char** argv) {
         }
     }
 
-    printf("[scar_train] Config (%s%s): d=%u dk=%u mh=%u(H=%u,Lmem=%u) ring=%u bio=%u/%u M=%u r=%u rs=%u E=%u K=%u dc=%u vb=%u pt=%u p1=%u 3d=%u fast_1slice=%u B=%u T=%u steps=%u warmup=%u gwarm=%u scouts=%u rebasin=%u | F2=(%.2f,%u) G0/S2=(%.2f,%.2f) | SCache O(1)=%zu B\n",
+    printf("[scar_train] Config (%s%s): d=%u dk=%u mh=%u(H=%u,Lmem=%u) ring=%u bio=%u/%u M=%u r=%u rs=%u E=%u K=%u dc=%u vb=%u pt=%u p1=%u 3d=%u fast_1slice=%u grad_accum=%u B=%u T=%u steps=%u warmup=%u gwarm=%u scouts=%u rebasin=%u | F2=(%.2f,%u) G0/S2=(%.2f,%.2f) | SCache O(1)=%zu B\n",
            cfg.lean_mode ? "ScarLean L1..L8" : "Titan Full",
            resume_arg ? " RESUME" : "",
            d_model, cfg.d_key, cfg.enable_scache_mh, cfg.num_subspaces, cfg.num_mem_stages,
            cfg.ring_len, cfg.biorth_slots, cfg.biorth_buckets,
            cfg.num_cycles, cfg.base_rank, cfg.scar_rank,
            cfg.num_mos_experts, cfg.mos_top_k, cfg.enable_mos_dual_cone, cfg.vernier_bits,
-           cfg.enable_proper_time_phase, cfg.enable_p1_contrastive, cfg.enable_point_3d, fast_1slice_ovr,
+           cfg.enable_proper_time_phase, cfg.enable_p1_contrastive, cfg.enable_point_3d, fast_1slice_ovr, grad_accum,
            batch_size, seq_len, steps, warmup_steps, gate_warmup_steps, frontier_scouts, rebasin_every,
            target_f2_th, target_f2_mp, target_s1_th, target_s2_th,
            init_scache_bytes);
@@ -1207,56 +1220,62 @@ int main(int argc, char** argv) {
             printf("[scar_train] Step %u: Consolidated V1 Nullspace + Shifted UVV(4,0) -> UVV(8,16)\n", step);
         }
 
-        int cur = (int)(step & 1u);
-        int nxt = cur ^ 1;
         uint64_t step1 = (uint64_t)step + 1ULL;
         int do_heal = (atls_every > 0u && (step1 % (uint64_t)atls_every) == 0ULL) ? 1 : 0;
+        float lr_scale = scar_cli_warmup_cosine_lr_scale(step, steps, warmup_steps, cosine_lr, lr_min_scale);
+        const uint64_t total_mbs = (uint64_t)steps * (uint64_t)grad_accum;
 
-        /* Ensure prior step's async H2D DMA from h_batch[nxt]/h_ooc[nxt] completed BEFORE we overwrite nxt below!
-         * Note: waits ONLY on step-1's H2D copy event, preserving 100% overlap with step's H2D + compute kernels! */
-        if (step > 0u) {
-            int wrc = scar_titan_cuda_wait_h2d_copy(eng);
-            if (wrc != 0) {
-                fprintf(stderr, "[scar_train] scar_titan_cuda_wait_h2d_copy failed at step %u (rc=%d).\n", step, wrc);
+        for (uint32_t mb = 0u; mb < grad_accum; ++mb) {
+            uint64_t mb_global = (uint64_t)step * (uint64_t)grad_accum + (uint64_t)mb;
+            int cur = (int)(mb_global & 1ULL);
+            int nxt = cur ^ 1;
+
+            /* Ensure prior micro-batch's async H2D DMA from h_batch[nxt]/h_ooc[nxt] completed BEFORE overwriting nxt! */
+            if (mb_global > 0ULL) {
+                int wrc = scar_titan_cuda_wait_h2d_copy(eng);
+                if (wrc != 0) {
+                    fprintf(stderr, "[scar_train] scar_titan_cuda_wait_h2d_copy failed at step %u mb %u (rc=%d).\n", step, mb, wrc);
+                    train_rc = 1;
+                    break;
+                }
+                if (contiguous_stream) {
+                    int any_rst = 0;
+                    for (uint32_t b = 0u; b < batch_size; ++b) {
+                        if (lane_reset[cur][b]) { any_rst = 1; break; }
+                    }
+                    if (any_rst && scar_titan_cuda_bus_state_reset_lanes_async(eng, &bus_state, lane_reset[cur], batch_size) != 0) {
+                        fprintf(stderr, "[scar_train] scar_titan_cuda_bus_state_reset_lanes_async failed at step %u mb %u.\n", step, mb);
+                        train_rc = 1;
+                        break;
+                    }
+                }
+            }
+
+            /* Enqueue micro-batch asynchronously on GPU with sync_metrics_to_host = 0 (100% Zero-Sync!) */
+            int do_heal_mb = (mb + 1u == grad_accum) ? do_heal : 0;
+            int rc = scar_titan_cuda_train_step_no_grad(
+                eng, &bus_state, h_batch[cur], h_ooc[cur],
+                batch_size, seq_len, lr_e8 * lr_scale, lr_pole * lr_scale, do_heal_mb, 0
+            );
+            if (rc != 0) {
+                fprintf(stderr, "[scar_train] Train step %u mb %u failed (rc=%d).\n", step, mb, rc);
                 train_rc = 1;
                 break;
             }
-            if (contiguous_stream) {
-                int any_rst = 0;
-                for (uint32_t b = 0u; b < batch_size; ++b) {
-                    if (lane_reset[cur][b]) { any_rst = 1; break; }
-                }
-                if (any_rst && scar_titan_cuda_bus_state_reset_lanes_async(eng, &bus_state, lane_reset[cur], batch_size) != 0) {
-                    fprintf(stderr, "[scar_train] scar_titan_cuda_bus_state_reset_lanes_async failed at step %u.\n", step);
+
+            /* Overlap CPU mmap batch prefetch for mb_global + 1 while GPU executes cur! */
+            if (mb_global + 1ULL < total_mbs) {
+                int p_rc = contiguous_stream
+                    ? scar_shard_sample_contiguous_batch(&shard_mmap, lane_cursors, batch_size, seq_len, h_batch[nxt], h_ooc[nxt], lane_reset[nxt])
+                    : scar_shard_sample_frontier_batch(&shard_mmap, mb_global + 2ULL, batch_size, seq_len, frontier_scouts, h_batch[nxt], h_ooc[nxt], nullptr);
+                if (p_rc != 0) {
+                    fprintf(stderr, "[scar_train] Shard batch sampling failed at mb %llu.\n", (unsigned long long)(mb_global + 1ULL));
                     train_rc = 1;
                     break;
                 }
             }
         }
-
-        /* Enqueue step asynchronously on GPU with sync_metrics_to_host = 0 (100% Zero-Sync!) */
-        float lr_scale = scar_cli_warmup_cosine_lr_scale(step, steps, warmup_steps, cosine_lr, lr_min_scale);
-        int rc = scar_titan_cuda_train_step_no_grad(
-            eng, &bus_state, h_batch[cur], h_ooc[cur],
-            batch_size, seq_len, lr_e8 * lr_scale, lr_pole * lr_scale, do_heal, 0
-        );
-        if (rc != 0) {
-            fprintf(stderr, "[scar_train] Train step %u failed (rc=%d).\n", step, rc);
-            train_rc = 1;
-            break;
-        }
-
-        /* Overlap CPU mmap batch prefetch for step + 1 while GPU executes step (h_batch[nxt] DMA is 100% retired)! */
-        if (step < steps - 1u) {
-            int p_rc = contiguous_stream
-                ? scar_shard_sample_contiguous_batch(&shard_mmap, lane_cursors, batch_size, seq_len, h_batch[nxt], h_ooc[nxt], lane_reset[nxt])
-                : scar_shard_sample_frontier_batch(&shard_mmap, step1 + 1ULL, batch_size, seq_len, frontier_scouts, h_batch[nxt], h_ooc[nxt], nullptr);
-            if (p_rc != 0) {
-                fprintf(stderr, "[scar_train] Shard batch sampling failed at step %llu.\n", (unsigned long long)step1);
-                train_rc = 1;
-                break;
-            }
-        }
+        if (train_rc != 0) break;
 
         /* Materialize telemetry ONLY at explicit CLI log boundaries */
         if (step == 0u || (step1 % (uint64_t)log_every) == 0ULL || step == steps - 1u) {
@@ -1356,7 +1375,7 @@ int main(int argc, char** argv) {
     }
 
     double elapsed = scar_monotonic_seconds() - t_start;
-    double bytes_per_sec = (elapsed > 1e-9) ? ((double)steps * (double)bt_bytes / elapsed) : 0.0;
+    double bytes_per_sec = (elapsed > 1e-9) ? ((double)steps * (double)grad_accum * (double)bt_bytes / elapsed) : 0.0;
 
     if (train_rc == 0) {
         if (gate_warmup_active &&
