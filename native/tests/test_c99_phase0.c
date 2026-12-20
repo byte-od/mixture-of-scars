@@ -11255,6 +11255,86 @@ static int test_gate27_qw4_containers_and_safetensors(void) {
         CHECK_TRUE(dlen == sizeof(msg) && memcmp(dec, msg, sizeof(msg)) == 0,
                    "Gate 27: SCARBPE1 decode round-trip exact");
 
+        /* Atomic <|...|> special-token matching (longest-match, malformed fallback, exact round-trip) */
+        {
+            const char* stoks[13] = {
+                "a", "b", "c", "<", "|", ">", "x", "ab", "abc",
+                "<|im|>", "<|im_start|>", "<|im_end|>", "<|im|>x|>"
+            };
+            uint32_t soffs[14];
+            uint8_t sstrs[128];
+            uint32_t scur = 0u;
+            soffs[0] = 0u;
+            for (uint32_t i = 0u; i < 13u; ++i) {
+                uint32_t l = (uint32_t)strlen(stoks[i]);
+                memcpy(sstrs + scur, stoks[i], l);
+                scur += l;
+                soffs[i + 1u] = scur;
+            }
+            ScarBpeMergeEntry smerges[2] = { {0u, 1u, 7u}, {7u, 2u, 8u} };
+            size_t sbsz = scar_bpe_pack_to_buf(13u, 2u, 11u, SCAR_QW4_VACUUM_TOKEN_SENTINEL,
+                                               soffs, sstrs, scur, smerges, NULL, 0u);
+            uint8_t* sbbuf = (uint8_t*)malloc(sbsz);
+            CHECK_TRUE(sbsz > 64u && sbbuf != NULL, "Gate 27: SCARBPE1 special alloc");
+            CHECK_TRUE(scar_bpe_pack_to_buf(13u, 2u, 11u, SCAR_QW4_VACUUM_TOKEN_SENTINEL,
+                                            soffs, sstrs, scur, smerges, sbbuf, sbsz) == sbsz,
+                       "Gate 27: SCARBPE1 special pack failed");
+            ScarBpeView sbv;
+            CHECK_TRUE(scar_bpe_view_bind(sbbuf, sbsz, 1, &sbv) == 0, "Gate 27: SCARBPE1 special bind failed");
+            const char* smsg = "<|im_start|>abc<|im|>x|><|x<|im_end|>";
+            uint32_t sids[32];
+            size_t sntok = scar_bpe_encode_bytes(&sbv, (const uint8_t*)smsg, strlen(smsg), sids, 32u);
+            /* Expected: <|im_start|>(10), abc(8), <|im|>x|>(12, longest match over <|im|>), <(3), |(4), x(6), <|im_end|>(11) */
+            CHECK_TRUE(sntok == 7u && sids[0] == 10u && sids[1] == 8u && sids[2] == 12u &&
+                       sids[3] == 3u && sids[4] == 4u && sids[5] == 6u && sids[6] == 11u,
+                       "Gate 27: SCARBPE1 atomic special-token longest-match + malformed fallback failed");
+            /* Short 3-byte malformed input "<|x" must not over-read */
+            size_t s3 = scar_bpe_encode_bytes(&sbv, (const uint8_t*)"<|x", 3u, sids, 32u);
+            CHECK_TRUE(s3 == 3u && sids[0] == 3u && sids[1] == 4u && sids[2] == 6u,
+                       "Gate 27: SCARBPE1 3-byte malformed special failed");
+            /* Size-query mode (out_ids == NULL) must match exact token count; undersized out_cap must fail closed */
+            CHECK_TRUE(scar_bpe_encode_bytes(&sbv, (const uint8_t*)smsg, strlen(smsg), NULL, 0u) == 7u,
+                       "Gate 27: SCARBPE1 special size-query mismatch");
+            CHECK_TRUE(scar_bpe_encode_bytes(&sbv, (const uint8_t*)smsg, strlen(smsg), sids, 6u) == 0u,
+                       "Gate 27: SCARBPE1 undersized out_cap must fail closed");
+            /* Hostile unbound vocab_size > SCAR_BPE_MAX_VOCAB must fail closed */
+            ScarBpeView bad_sbv = sbv;
+            bad_sbv.hdr.vocab_size = SCAR_BPE_MAX_VOCAB + 1u;
+            CHECK_TRUE(scar_bpe_encode_bytes(&bad_sbv, (const uint8_t*)smsg, strlen(smsg), sids, 32u) == 0u,
+                       "Gate 27: SCARBPE1 hostile vocab_size > SCAR_BPE_MAX_VOCAB must fail closed");
+            free(sbbuf);
+
+            /* Exercise dynamic realloc growth (> 64 atomic <|...|> special tokens) */
+            const uint32_t nv_big = 72u;
+            uint32_t boffs[73];
+            uint8_t bstrs[1024];
+            uint32_t bcur = 0u;
+            boffs[0] = 0u;
+            bstrs[bcur++] = 'a'; boffs[1] = bcur;
+            for (uint32_t i = 1u; i < nv_big; ++i) {
+                char tmp[16];
+                int n = snprintf(tmp, sizeof(tmp), "<|s%02u|>", i);
+                CHECK_TRUE(n > 0 && bcur + (uint32_t)n <= sizeof(bstrs), "Gate 27: big special buf");
+                memcpy(bstrs + bcur, tmp, (size_t)n);
+                bcur += (uint32_t)n;
+                boffs[i + 1u] = bcur;
+            }
+            size_t bbsz = scar_bpe_pack_to_buf(nv_big, 0u, 1u, SCAR_QW4_VACUUM_TOKEN_SENTINEL,
+                                               boffs, bstrs, bcur, NULL, NULL, 0u);
+            uint8_t* bbbuf = (uint8_t*)malloc(bbsz);
+            CHECK_TRUE(bbsz > 64u && bbbuf != NULL &&
+                       scar_bpe_pack_to_buf(nv_big, 0u, 1u, SCAR_QW4_VACUUM_TOKEN_SENTINEL,
+                                            boffs, bstrs, bcur, NULL, bbbuf, bbsz) == bbsz,
+                       "Gate 27: SCARBPE1 >64 specials pack failed");
+            ScarBpeView bbv;
+            CHECK_TRUE(scar_bpe_view_bind(bbbuf, bbsz, 1, &bbv) == 0, "Gate 27: SCARBPE1 >64 specials bind failed");
+            const char* bmsg = "<|s70|>a<|s71|>";
+            size_t bnt = scar_bpe_encode_bytes(&bbv, (const uint8_t*)bmsg, strlen(bmsg), sids, 32u);
+            CHECK_TRUE(bnt == 3u && sids[0] == 70u && sids[1] == 0u && sids[2] == 71u,
+                       "Gate 27: SCARBPE1 >64 specials realloc growth encode failed");
+            free(bbbuf);
+        }
+
         /* Adversarial: self-loop merge, duplicate pair, non-concatenation merge, empty token */
         ScarBpeMergeEntry bad_self[1] = {{0u, 1u, 0u}};
         CHECK_TRUE(scar_bpe_pack_to_buf(8u, 1u, 0u, 1u, offs, strs, cur, bad_self, bbuf, bsz) == 0u,
@@ -11899,8 +11979,48 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
                    scar_isfinite_f32(scar_core_c1_x_logistic_f32(-FLT_MAX)) &&
                    scar_core_c1_x_logistic_f32(2.0f) > 1.0f &&
                    scar_core_c1_x_logistic_f32(-2.0f) < 0.0f &&
-                   scar_core_c1_x_logistic_f32(-2.0f) > -1.0f,
-                   "Gate 29: scar_core_c1_x_logistic_f32 extreme check failed");
+                   scar_core_c1_x_logistic_f32(-2.0f) > -1.0f &&
+                   /* 2^E exp_rate, softpos, decay, logistic tail accuracy & IEEE-754 extremes */
+                   fabsf(scar_core_c1_exp_rate_f32(0.0f) - 1.0f) < 1.0e-6f &&
+                   scar_core_c1_exp_rate_f32(-87.0f) > 1.0e-38f &&
+                   scar_core_c1_exp_rate_f32(-88.0f) == 0.0f &&
+                   scar_isfinite_f32(scar_core_c1_exp_rate_f32(88.0f)) &&
+                   scar_isfinite_f32(scar_core_c1_exp_rate_f32(FLT_MAX)) &&
+                   scar_core_c1_exp_rate_f32(-FLT_MAX) == 0.0f &&
+                   fabsf(scar_core_c1_exp_rate_f32((float)NAN) - 1.0f) < 1.0e-6f &&
+                   scar_core_c1_softpos_f32(-10.0f) > 4.5e-5f &&
+                   scar_core_c1_softpos_f32(-10.0f) < 4.6e-5f &&
+                   fabsf(scar_core_c1_softpos_f32(0.0f) - 0.69314718f) < 2.0e-6f &&
+                   fabsf(scar_core_c1_softpos_f32(-16.999f) - scar_core_c1_softpos_f32(-17.001f)) < 1.0e-9f &&
+                   scar_core_c1_softpos_f32(-87.0f) == 0.0f &&
+                   scar_core_c1_softpos_f32(-FLT_MAX) == 0.0f &&
+                   scar_core_c1_softpos_f32(FLT_MAX) == FLT_MAX &&
+                   fabsf(scar_core_c1_softpos_f32((float)NAN) - 0.69314718f) < 2.0e-6f &&
+                   scar_core_c1_decay_f32(0.0f) == 1.0f &&
+                   scar_core_c1_decay_f32(-0.0f) == 1.0f &&
+                   scar_core_c1_decay_f32(1.0e-42f) <= 1.0f &&
+                   scar_core_c1_decay_f32(1.0e-42f) > 0.999999f &&
+                   scar_core_c1_decay_f32(5.0f) > 0.0067f &&
+                   scar_core_c1_decay_f32(5.0f) < 0.0068f &&
+                   scar_core_c1_decay_f32(87.0f) > 1.0e-38f &&
+                   scar_core_c1_decay_f32(88.0f) == 0.0f &&
+                   scar_core_c1_decay_f32(FLT_MAX) == 0.0f &&
+                   scar_core_c1_decay_f32((float)NAN) == 1.0f &&
+                   scar_core_c1_logistic_f32(0.0f) == 0.5f &&
+                   scar_core_c1_logistic_f32(-0.0f) == 0.5f &&
+                   scar_core_c1_logistic_f32(-8.0f) > 3.3e-4f &&
+                   scar_core_c1_logistic_f32(-8.0f) < 3.4e-4f &&
+                   scar_core_c1_logistic_f32(-87.0f) == 0.0f &&
+                   scar_core_c1_logistic_f32(87.0f) == 1.0f &&
+                   scar_core_c1_logistic_f32(-FLT_MAX) == 0.0f &&
+                   scar_core_c1_logistic_f32(FLT_MAX) == 1.0f &&
+                   scar_core_c1_logistic_f32((float)NAN) == 0.5f &&
+                   /* UB-safe out-of-range h >= H and edge H in {0, 1} for scar_core_qw4_scache_alpha_f32 */
+                   scar_core_qw4_scache_alpha_f32(UINT32_MAX, 2u) == scar_core_qw4_scache_alpha_f32(1u, 2u) &&
+                   scar_core_qw4_scache_alpha_f32(0u, 0u) > 0.7f &&
+                   scar_core_qw4_scache_alpha_f32(0u, 0u) < 0.8f &&
+                   scar_core_qw4_scache_alpha_f32(5u, 1u) == scar_core_qw4_scache_alpha_f32(0u, 1u),
+                   "Gate 29: scar_core_c1_{exp_rate,x_logistic,softpos,decay,logistic} extreme/tail check failed");
         uint32_t h_cur[3] = {2u, 2u, 2u}, h_step[3] = {0}, h_com[3] = {0};
         CHECK_TRUE(scar_qw4_ple_pad_token_id(1, 2u, 128u) == 2u &&
                    scar_qw4_ple_pad_token_id(0, 2u, 128u) == 0u &&

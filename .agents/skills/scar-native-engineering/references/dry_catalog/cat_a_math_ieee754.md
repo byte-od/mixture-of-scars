@@ -156,10 +156,10 @@
 | `scar_core_isnan_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Predicado bit-exato IEEE-754 de `NaN` FP32 (`scar_isnan_f32` + `scar_core_clamp_qmc_u01_f32`) |
 | `scar_core_f32_to_f16_finite_bits` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Quantizador IEEE-754 binary16 assinalado finito (`±65504`, flush `±0/Inf/NaN -> 0`; `BLOCK_MEAN_F16` + `COL_SPIKE_FP16` + `RAW_FP16`) |
 | `scar_core_f32_to_f16_pos_scale_bits` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Quantizador IEEE-754 binary16 de escala positiva (`<=0/non-finite -> 0`, `>65504 -> 0x7BFF`; `SC2DSCAR v2` + `SCARENG1`) |
-| `scar_core_c1_logistic_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Porta logística $C^1$ puramente algébrica `0.5*(1 + 0.5x/sqrt(1+(0.5x)^2))` (zero `expf(-)`, C99 + Metal MSL Marco 3) |
-| `scar_core_c1_softpos_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Ativação positiva suave $C^1$ `0.5*(x + sqrt(x^2 + (2*ln(2))^2))` imune a cancelamento e overflow (C99 + Metal MSL Marco 3) |
-| `scar_core_c1_decay_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Decaimento algébrico racional `1 / (1 + r + 0.5*r^2)` em `(0, 1]` (zero `expf(-)`, DeltaNet C99 + Metal MSL Marco 3) |
-| `scar_core_c1_exp_rate_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Taxa positiva `2^E` + polinômio grau-4 sem `libm` `expf` para `A_log` DeltaNet (C99 + Metal MSL Marco 3) |
+| `scar_core_c1_logistic_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Porta logística $2^E$ racional exata em `[0, 1]` via `scar_core_c1_exp_rate_f32` (zero `libm`, C99 + Metal MSL Marco 3) |
+| `scar_core_c1_softpos_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Ativação positiva suave $2^E$ `max(x,0)+2*atanh(u/(2+u))` FTZ-imune e sem cancelamento/overflow (zero `libm`, C99 + Metal MSL Marco 3) |
+| `scar_core_c1_decay_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Decaimento $2^E$ em `[0, 1]` via `scar_core_c1_exp_rate_f32(-r)` (zero `libm`, DeltaNet/SCache C99 + Metal MSL Marco 3) |
+| `scar_core_c1_exp_rate_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Taxa positiva `2^E` + polinômio grau-6 em `[-87, 88]` estritamente normal FTZ-imune (zero `libm`, C99 + Metal MSL Marco 3) |
 | `scar_core_qw4_scache_alpha_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Decaimento multi-escala $C^1$ por cabeça `h/H` do `SCache MH` (`scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
