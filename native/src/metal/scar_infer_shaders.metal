@@ -8082,8 +8082,7 @@ inline void msl_qw4_rms_norm_2e_generic(
         lsum += sv * sv;
     }
     float sum2 = msl_tg_reduce_sum(lsum, s_red, tid, tg_size);
-    float rms_s = sqrt(sum2 / float(dim));
-    float inv_rms_s = (rms_s > 0.0f) ? (1.0f / rms_s) : 0.0f;
+    float inv_rms_s = scar_core_qw4_sat_inv_rms_2e_f32(sum2 / float(dim), e_max);
     for (uint c = tid; c < dim; c += tg_size) {
         float sv = msl_ldexp_2e_ftz_safe(msl_sanitize_f32(x_in[c]), -e_max);
         float v  = sv * inv_rms_s;

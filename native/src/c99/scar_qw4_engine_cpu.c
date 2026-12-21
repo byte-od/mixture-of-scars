@@ -55,7 +55,7 @@ static void qw4_rms_norm_2e_f32(
         float s1 = 1.0f, s2 = 1.0f, inv_s1 = 1.0f, inv_s2 = 1.0f;
         int e_exp = 0, is_zero = 1;
         scar_pow2_scales_from_amax_2e(amax, &s1, &s2, &inv_s1, &inv_s2, &e_exp, &is_zero);
-        (void)inv_s1; (void)inv_s2; (void)e_exp;
+        (void)inv_s1; (void)inv_s2;
         if (is_zero) {
             memset(yg, 0, (size_t)group_dim * sizeof(float));
             continue;
@@ -70,7 +70,7 @@ static void qw4_rms_norm_2e_f32(
             memset(yg, 0, (size_t)group_dim * sizeof(float));
             continue;
         }
-        double inv_rms_y = 1.0 / sqrt(mean_sq);
+        double inv_rms_y = (double)scar_core_qw4_sat_inv_rms_2e_f32((float)mean_sq, e_exp);
         for (uint32_t i = 0u; i < group_dim; ++i) {
             double y = (double)((scar_core_sanitize_f32(xg[i]) * s1) * s2);
             double w = 1.0;

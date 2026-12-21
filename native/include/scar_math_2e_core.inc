@@ -2733,3 +2733,50 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
     SCAR_M2E_U64 r = (SCAR_M2E_U64)(conv_k - (SCAR_M2E_U32)1u) * d + (SCAR_M2E_U64)1u;
     return (r > (SCAR_M2E_U64)0xFFFFFFFFu) ? (SCAR_M2E_U32)0u : (SCAR_M2E_U32)r;
 }
+
+/* Natural zero-preserving spherical saturation radius sigma_0 = 1e-3 for Route-1 Qw4 2^E norms
+ * (smoothly damps silent DeltaNet/QSA/HC heads with RMS ~ 1e-5 instead of amplifying noise by 60,000x). */
+#define SCAR_QW4_SAT_RADIUS_F32 1.0e-3f
+
+/* Computes 1 / sqrt(mean_sq_y + (sigma_0 * 2^(-scale_exp))^2) in 2^E-scaled coordinates y = x * 2^(-scale_exp).
+ * 100% overflow-, underflow- & Metal AGX FTZ-immune across all finite mean_sq_y and scale_exp in [INT_MIN, INT_MAX]. */
+SCAR_M2E_FN float scar_core_qw4_sat_inv_rms_2e_f32(float mean_sq_y, int scale_exp) {
+    float ms = scar_core_sanitize_f32(mean_sq_y);
+    SCAR_M2E_U32 ms_bits = SCAR_M2E_F32_BITS(ms);
+    if (ms_bits == (SCAR_M2E_U32)0u || (ms_bits & (SCAR_M2E_U32)0x80000000u) != (SCAR_M2E_U32)0u) return 0.0f;
+    if (scale_exp >= 20) {
+        if (ms >= 1.0e-10f) {
+            float r = SCAR_M2E_SQRTF(ms);
+            return (r > 0.0f && scar_core_isfinite_f32(r)) ? scar_core_sanitize_f32(1.0f / r) : 0.0f;
+        }
+        /* Small/subnormal ms (< 1e-10): FTZ-immune 2^E sqrt + exact hypot blend with sigma_y (zero 19->20 jump!). */
+        float r_ms = scar_core_signed_sqrt_f32(ms);
+        if (!(r_ms > 0.0f)) return 0.0f;
+        if (scale_exp >= 116) return scar_core_sanitize_f32(1.0f / r_ms);
+        float sig_y = SCAR_QW4_SAT_RADIUS_F32 * scar_core_pow2_exact_f32(-scale_exp);
+        float hi = (r_ms >= sig_y) ? r_ms : sig_y;
+        float lo = (r_ms >= sig_y) ? sig_y : r_ms;
+        float u  = lo / hi;
+        return scar_core_sanitize_f32((1.0f / hi) / SCAR_M2E_SQRTF(1.0f + u * u));
+    }
+    if (scale_exp <= -30) {
+        if (scale_exp <= -136) return 0.0f;
+        /* Split 2^scale_exp = 2^(-10) * 2^(scale_exp + 10) so both powers stay strictly normal in [-125, -10]. */
+        float base = (1000.0f * scar_core_pow2_exact_f32(-10)) * scar_core_pow2_exact_f32(scale_exp + 10);
+        if (ms <= 16.0f) return base;
+        float sb = SCAR_M2E_SQRTF(ms) * base;
+        if (!scar_core_isfinite_f32(sb)) return 0.0f;
+        if (sb >= 1.0e4f) return base / sb;
+        return base / SCAR_M2E_SQRTF(1.0f + sb * sb);
+    }
+    float sig_y  = SCAR_QW4_SAT_RADIUS_F32 * scar_core_pow2_exact_f32(-scale_exp);
+    float sig_sq = sig_y * sig_y;
+    float den    = ms + sig_sq;
+    if (!scar_core_isfinite_f32(den) || !(den > 0.0f)) {
+        float s_ms = ms * scar_core_pow2_exact_f32(-64);
+        float r = SCAR_M2E_SQRTF(s_ms);
+        return (r > 0.0f && scar_core_isfinite_f32(r)) ? (scar_core_pow2_exact_f32(-32) / r) : 0.0f;
+    }
+    float r = SCAR_M2E_SQRTF(den);
+    return (r > 0.0f && scar_core_isfinite_f32(r)) ? scar_core_sanitize_f32(1.0f / r) : 0.0f;
+}

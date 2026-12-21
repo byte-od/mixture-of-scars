@@ -1,6 +1,6 @@
 # Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`154` Estado 1 + `25` Estado 2 = `179` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`155` Estado 1 + `26` Estado 2 = `181` símbolos (`0` Estado 3)**
 
 ## Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
@@ -161,6 +161,7 @@
 | `scar_core_c1_decay_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Decaimento $2^E$ em `[0, 1]` via `scar_core_c1_exp_rate_f32(-r)` (zero `libm`, DeltaNet/SCache C99 + Metal MSL Marco 3) |
 | `scar_core_c1_exp_rate_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Taxa positiva `2^E` + polinômio grau-6 em `[-87, 88]` estritamente normal FTZ-imune (zero `libm`, C99 + Metal MSL Marco 3) |
 | `scar_core_qw4_scache_alpha_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Decaimento multi-escala $C^1$ por cabeça `h/H` do `SCache MH` (`scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal`) |
+| `scar_core_qw4_sat_inv_rms_2e_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Inverso da norma esférica $2^E$ com saturação zero-preserving (`sigma_0=1e-3`, FTZ/overflow-imune, C99 + Metal MSL Qw4) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -185,6 +186,7 @@
 | `scar_algebraic_sigmoid_f32` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (oráculo exclusivo de teste em `test_c99_phase0.c`/`test_titan_cuda.cu`, `0` chamadores de produção) |
 | `scar_sc2_gram_sym_f64` | `native/src/c99/scar_scientific_scache_proj.c` | `native/include/scar_operator_core.h` (se outro módulo C99 calcular Gram simétrico `C @ C^T`) |
 | `scar_core_qw4_clamp_sal_decay_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_qw4_validate_engine_config`; promover no 2º consumidor direto) |
+| `SCAR_QW4_SAT_RADIUS_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1.0e-3f`, `2×` interno em `scar_core_qw4_sat_inv_rms_2e_f32`; promover no 2º consumidor direto) |
 | `scar_cap_inv_norm_f64` | `native/include/scar_math_2e.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_isfinite_f64` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_TRICOMPASS_SINGULAR_NORM_SQ_F64` | `native/include/scar_math_2e.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |

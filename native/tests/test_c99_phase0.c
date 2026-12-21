@@ -12019,8 +12019,28 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
                    scar_core_qw4_scache_alpha_f32(UINT32_MAX, 2u) == scar_core_qw4_scache_alpha_f32(1u, 2u) &&
                    scar_core_qw4_scache_alpha_f32(0u, 0u) > 0.7f &&
                    scar_core_qw4_scache_alpha_f32(0u, 0u) < 0.8f &&
-                   scar_core_qw4_scache_alpha_f32(5u, 1u) == scar_core_qw4_scache_alpha_f32(0u, 1u),
-                   "Gate 29: scar_core_c1_{exp_rate,x_logistic,softpos,decay,logistic} extreme/tail check failed");
+                   scar_core_qw4_scache_alpha_f32(5u, 1u) == scar_core_qw4_scache_alpha_f32(0u, 1u) &&
+                   /* Zero-preserving 2^E saturation inv-RMS (normal, silent head, boundary & IEEE-754 extremes) */
+                   fabsf(scar_core_qw4_sat_inv_rms_2e_f32(1.0f, 0) - 0.9999995f) < 1.0e-5f &&
+                   fabsf(scar_core_qw4_sat_inv_rms_2e_f32(1.0f, -10) - 0.698673f) < 1.0e-5f &&
+                   fabsf(scar_core_qw4_sat_inv_rms_2e_f32(1.0f, -29) - 1.862645e-6f) < 1.0e-9f &&
+                   fabsf(scar_core_qw4_sat_inv_rms_2e_f32(1.0f, -30) - 9.313226e-7f) < 1.0e-9f &&
+                   scar_core_qw4_sat_inv_rms_2e_f32(1.0f, -135) > 2.0e-38f &&
+                   scar_core_qw4_sat_inv_rms_2e_f32(1.0f, -136) == 0.0f &&
+                   scar_core_qw4_sat_inv_rms_2e_f32(1.0f, INT32_MIN) == 0.0f &&
+                   fabsf(scar_core_qw4_sat_inv_rms_2e_f32(1.0f, INT32_MAX) - 1.0f) < 1.0e-6f &&
+                   scar_isfinite_f32(scar_core_qw4_sat_inv_rms_2e_f32(FLT_MAX, 0)) &&
+                   scar_isfinite_f32(scar_core_qw4_sat_inv_rms_2e_f32(FLT_MAX, -30)) &&
+                   /* R2 adversarial: small/subnormal mean_sq_y continuity across 19->20 & FTZ safety */
+                   fabsf(scar_core_qw4_sat_inv_rms_2e_f32(1.0e-20f, 19) - 5.2356e8f) < 1.0e6f &&
+                   fabsf(scar_core_qw4_sat_inv_rms_2e_f32(1.0e-20f, 20) - 1.0429e9f) < 2.0e6f &&
+                   fabsf(scar_core_qw4_sat_inv_rms_2e_f32(1.0e-42f, 0) - 1000.0f) < 1.0e-2f &&
+                   fabsf(scar_core_qw4_sat_inv_rms_2e_f32(1.0e-42f, 20) - 1.048576e9f) < 2.0e6f &&
+                   fabsf(scar_core_qw4_sat_inv_rms_2e_f32(1.0e-42f, 127) - 1.0e21f) < 1.0e18f &&
+                   scar_core_qw4_sat_inv_rms_2e_f32(0.0f, 0) == 0.0f &&
+                   scar_core_qw4_sat_inv_rms_2e_f32(-1.0f, 0) == 0.0f &&
+                   scar_core_qw4_sat_inv_rms_2e_f32((float)NAN, 0) == 0.0f,
+                   "Gate 29: scar_core_c1_{exp_rate,x_logistic,softpos,decay,logistic} & sat_inv_rms extreme/tail check failed");
         uint32_t h_cur[3] = {2u, 2u, 2u}, h_step[3] = {0}, h_com[3] = {0};
         CHECK_TRUE(scar_qw4_ple_pad_token_id(1, 2u, 128u) == 2u &&
                    scar_qw4_ple_pad_token_id(0, 2u, 128u) == 0u &&
