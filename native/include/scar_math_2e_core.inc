@@ -794,11 +794,32 @@ SCAR_M2E_FN float scar_core_biorth_clamp_dual_f32(float dc) {
     return (s >= SCAR_BIORTH_DUAL_CLAMP_MAX_F32) ? SCAR_BIORTH_DUAL_CLAMP_MAX_F32 : s;
 }
 
+/* Single-source FTZ-immune multiplicative salience decay (sanitized, decay capped <= 1.0, flushes < 1e-30 to 0). */
+SCAR_M2E_FN float scar_core_decay_salience_f32(float raw_sal, float decay) {
+    if (!scar_core_isfinite_f32(raw_sal) || !(raw_sal > 0.0f)) return 0.0f;
+    if (!scar_core_isfinite_f32(decay) || !(decay > 0.0f)) return 0.0f;
+    float d_eff = (decay > 1.0f) ? 1.0f : decay;
+    float ns = raw_sal * d_eff;
+    return (ns < 1.0e-30f) ? 0.0f : ns;
+}
+
 /* Single-source FTZ-immune multiplicative salience decay for BiorthogonalDualWheel (prevents slot freeze) */
 SCAR_M2E_FN float scar_core_biorth_decay_salience_f32(float raw_sal) {
-    if (!scar_core_isfinite_f32(raw_sal) || !(raw_sal > 0.0f)) return 0.0f;
-    float d = raw_sal * SCAR_BIORTH_SAL_DECAY_F32;
-    return (d < 1.0e-30f) ? 0.0f : d;
+    return scar_core_decay_salience_f32(raw_sal, SCAR_BIORTH_SAL_DECAY_F32);
+}
+
+/* Single-source Qw4 Biorth salience decay capped at SCAR_BIORTH_SAL_DECAY_F32 (unfreezes cold-start anchors). */
+SCAR_M2E_FN float scar_core_qw4_biorth_decay_salience_f32(float raw_sal, float sal_decay) {
+    if (!scar_core_isfinite_f32(sal_decay) || !(sal_decay > 0.0f)) return 0.0f;
+    float d_cap = (sal_decay < SCAR_BIORTH_SAL_DECAY_F32) ? sal_decay : SCAR_BIORTH_SAL_DECAY_F32;
+    return scar_core_decay_salience_f32(raw_sal, d_cap);
+}
+
+/* Overflow-safe FP32 midpoint 0.5*a + 0.5*b (prevents (3e38 + 3e38) -> +Inf overflow; exact C99 == Metal parity). */
+SCAR_M2E_FN float scar_core_midpoint_f32(float a, float b) {
+    float sa = scar_core_sanitize_f32(a);
+    float sb = scar_core_sanitize_f32(b);
+    return scar_core_sanitize_f32(0.5f * sa + 0.5f * sb);
 }
 
 SCAR_M2E_FN float scar_core_clamp_proper_time_f32(float pt) {
@@ -808,9 +829,126 @@ SCAR_M2E_FN float scar_core_clamp_proper_time_f32(float pt) {
     return s;
 }
 
-SCAR_M2E_FN float scar_core_proper_time_inv_freq_f32(SCAR_M2E_U32 k, SCAR_M2E_U32 block_dim) {
+SCAR_M2E_FN float scar_core_so2_inv_freq_base_f32(SCAR_M2E_U32 k, SCAR_M2E_U32 block_dim, float base_freq) {
     float bd = (block_dim >= (SCAR_M2E_U32)2u) ? (float)block_dim : 2.0f;
-    return SCAR_M2E_POWF(SCAR_PROPER_TIME_BASE_F32, (-2.0f * (float)k) / bd);
+    float bf = (scar_core_isfinite_f32(base_freq) && base_freq >= 1.0f) ? base_freq : SCAR_PROPER_TIME_BASE_F32;
+    return SCAR_M2E_POWF(bf, (-2.0f * (float)k) / bd);
+}
+
+SCAR_M2E_FN float scar_core_proper_time_inv_freq_f32(SCAR_M2E_U32 k, SCAR_M2E_U32 block_dim) {
+    return scar_core_so2_inv_freq_base_f32(k, block_dim, SCAR_PROPER_TIME_BASE_F32);
+}
+
+/* Exact FP32 double-float (48-bit) Knuth-TwoSum Cody-Waite 2*pi range-reduced SO(2) phase angle in [-pi, pi]
+ * for any uint32 step_u32 in [0..UINT32_MAX] and any inv_freq (accurate to < 1e-6 rad under -ffp-contract=off). */
+SCAR_M2E_FN float scar_core_so2_angle_u32_f32(SCAR_M2E_U32 step_u32, int neg_sign, float inv_freq) {
+    float ifq = scar_core_sanitize_f32(inv_freq);
+    if (step_u32 == (SCAR_M2E_U32)0u || ifq == 0.0f) return 0.0f;
+    /* Exact 8-bit mantissa decomposition of 2*pi: with |ifq| <= pi, |q| <= 256 (9 bits) => q*c0, q*c1, q*c2 are 0-ULP exact! */
+    const float c0         = 6.28125f;                /* 0x1.92p+2  */
+    const float c1         = 0.00193023681640625f;    /* 0x1.fap-10 */
+    const float c2         = 5.066394805908203125e-6f;/* 0x1.54p-18 */
+    const float c3         = 3.968374073793e-9f;      /* tail       */
+    const float inv_two_pi = 0.15915494309189535f;
+    const float pi_val     = 3.14159265358979323846f;
+    const float two_pi_val = 6.28318530717958647692f;
+    /* Pre-reduce |ifq| > pi modulo 2*pi into [-pi, pi] via overflow-free power-of-two scaling (0-cost for |ifq| <= pi). */
+    if (ifq > pi_val || ifq < -pi_val) {
+        float sign_ifq = (ifq < 0.0f) ? -1.0f : 1.0f;
+        float ax = (ifq < 0.0f) ? -ifq : ifq;
+        float s = two_pi_val;
+        while (s <= ax * 0.5f) {
+            s *= 2.0f;
+        }
+        while (ax > pi_val && s >= two_pi_val) {
+            if (ax >= s) ax -= s;
+            s *= 0.5f;
+        }
+        if (ax > pi_val) ax -= two_pi_val;
+        ifq = sign_ifq * ax;
+        if (ifq == 0.0f) return 0.0f;
+    }
+    /* Exact 12-bit split of ifq (|ifq| <= pi) so byte_v * ifq_hi and byte_v * ifq_lo are 0-ULP exact! */
+    SCAR_M2E_U32 ifq_bits = SCAR_M2E_F32_BITS(ifq);
+    float ifq_hi = SCAR_M2E_BITS_F32(ifq_bits & (SCAR_M2E_U32)0xFFFFF000u);
+    float ifq_lo = ifq - ifq_hi;
+    const float c_parts[4] = { c0, c1, c2, c3 };
+    float r_hi = 0.0f;
+    float r_lo = 0.0f;
+    for (int sh = 24; sh >= 0; sh -= 8) {
+        r_hi *= 256.0f;
+        r_lo *= 256.0f;
+        SCAR_M2E_U32 byte_v = (step_u32 >> (SCAR_M2E_U32)sh) & (SCAR_M2E_U32)0xFFu;
+        if (byte_v != (SCAR_M2E_U32)0u) {
+            float p_hi = (float)byte_v * ifq_hi;
+            float p_lo = (float)byte_v * ifq_lo;
+            float s1 = r_hi + p_hi;
+            float v1 = s1 - r_hi;
+            float e1 = (r_hi - (s1 - v1)) + (p_hi - v1);
+            r_hi = s1; r_lo += e1;
+            float rn1 = r_hi + r_lo;
+            float vn1 = rn1 - r_hi;
+            r_lo = (r_hi - (rn1 - vn1)) + (r_lo - vn1);
+            r_hi = rn1;
+
+            float s2 = r_hi + p_lo;
+            float v2 = s2 - r_hi;
+            float e2 = (r_hi - (s2 - v2)) + (p_lo - v2);
+            r_hi = s2; r_lo += e2;
+            float rn2 = r_hi + r_lo;
+            float vn2 = rn2 - r_hi;
+            r_lo = (r_hi - (rn2 - vn2)) + (r_lo - vn2);
+            r_hi = rn2;
+        }
+        float q = SCAR_M2E_FLOORF((r_hi + r_lo) * inv_two_pi + 0.5f);
+        if (q != 0.0f) {
+            for (int ci = 0; ci < 4; ++ci) {
+                float qc = -q * c_parts[ci];
+                float sk = r_hi + qc;
+                float vk = sk - r_hi;
+                float ek = (r_hi - (sk - vk)) + (qc - vk);
+                r_hi = sk; r_lo += ek;
+                float rnk = r_hi + r_lo;
+                float vnk = rnk - r_hi;
+                r_lo = (r_hi - (rnk - vnk)) + (r_lo - vnk);
+                r_hi = rnk;
+            }
+        }
+    }
+    float ang = r_hi + r_lo;
+    if (ang >  pi_val) ang -= two_pi_val;
+    if (ang < -pi_val) ang += two_pi_val;
+    if (ang >  pi_val) ang  =  pi_val;
+    if (ang < -pi_val) ang  = -pi_val;
+    ang = scar_core_sanitize_f32(ang);
+    return (neg_sign != 0) ? -ang : ang;
+}
+
+/* Overflow-safe planar SO(2) pair rotation (prescales amax > 1e37f to prevent +-FLT_MAX -> Inf/NaN). */
+SCAR_M2E_FN void scar_core_so2_rotate_pair_f32(
+    float x0_in,
+    float x1_in,
+    float ang,
+    SCAR_M2E_THR_PTR(float) out_y0,
+    SCAR_M2E_THR_PTR(float) out_y1
+) {
+    float x0 = scar_core_sanitize_f32(x0_in);
+    float x1 = scar_core_sanitize_f32(x1_in);
+    float a  = scar_core_sanitize_f32(ang);
+    float c  = SCAR_M2E_COSF(a);
+    float s  = SCAR_M2E_SINF(a);
+    float ax0 = scar_core_abs_f32(x0);
+    float ax1 = scar_core_abs_f32(x1);
+    float amax = (ax0 >= ax1) ? ax0 : ax1;
+    if (amax > 1.0e37f) {
+        float y0 = (x0 * 0.5f) * c - (x1 * 0.5f) * s;
+        float y1 = (x0 * 0.5f) * s + (x1 * 0.5f) * c;
+        *out_y0 = scar_core_sanitize_f32(y0 * 2.0f);
+        *out_y1 = scar_core_sanitize_f32(y1 * 2.0f);
+    } else {
+        *out_y0 = scar_core_sanitize_f32(x0 * c - x1 * s);
+        *out_y1 = scar_core_sanitize_f32(x0 * s + x1 * c);
+    }
 }
 
 /* Single-source Ghost-Jump, Harmonic Tau4, Rademacher0, BlockCayley inv_det & MoS gate */
@@ -2755,6 +2893,24 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 #define SCAR_QW4_MOE_IND_SCAR_DN         5u
 #define SCAR_QW4_MOE_IND_DN              6u
 #define SCAR_QW4_MOE_IND_COUNT           7u
+#define SCAR_QW4_SO2_BASE_FREQ_F32       1.0e7f
+#define SCAR_QW4_SCACHE_RING_BETA_F32    0.5f
+#define SCAR_QW4_SCACHE_RING_BETA_MAX_F32 4.0f
+#define SCAR_QW4_BIORTH_DEDUP_COS_F32    0.92f
+#define SCAR_QW4_LT_BLEND_MAX_F32        0.25f
+
+/* Tsallis-1.5 K-simplex centroid curvature alignment (1 / sqrt(K) for K >= 2, else 1.0). */
+SCAR_M2E_FN float scar_core_tsallis15_simplex_inv_temp_f32(SCAR_M2E_U32 k) {
+    if (k < (SCAR_M2E_U32)2u) return 1.0f;
+    return 1.0f / SCAR_M2E_SQRTF((float)k);
+}
+
+/* Effective Component-5 planar SO(2) phase dim for a Qw4 SCache head: min(cfg_dim, head_dim) rounded down to even. */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_so2_eff_dim(SCAR_M2E_U32 cfg_so2_dim, SCAR_M2E_U32 head_dim) {
+    if (cfg_so2_dim == (SCAR_M2E_U32)0u || head_dim < (SCAR_M2E_U32)2u) return (SCAR_M2E_U32)0u;
+    SCAR_M2E_U32 d = (cfg_so2_dim < head_dim) ? cfg_so2_dim : head_dim;
+    return d & ~(SCAR_M2E_U32)1u;
+}
 
 /* Canonical Block-GEMV tile width (64 for standard Block-64, or fwht_width in {512,1024} when FWHT_WIDE). */
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_gemv_tile_w(SCAR_M2E_U32 subflags2d, SCAR_M2E_U32 fwht_width) {

@@ -3342,6 +3342,98 @@ int scar_qw4_metal_gdpr_wipe_0x00(ScarQw4MetalEngine* eng, uint64_t cartridge_ha
     return uscar_v2_wipe_gdpr_0x00(&eng->uscar_rw_mm, cartridge_hash);
 }
 
+/* DRY single-source encoder for 1 SCache MH token step (update + parallel recall + optional .uscar v2 query). */
+static void qw4_encode_scache_mh_step(
+    ScarQw4MetalEngine* eng,
+    id<MTLComputeCommandEncoder> enc,
+    const Qw4MtlLayer& ly,
+    uint32_t step_u32,
+    NSUInteger q_off,
+    NSUInteger kv_off,
+    NSUInteger o_off,
+    NSUInteger uscar_out_off,
+    uint32_t uscar_count_hits
+) {
+    ScarGpuQw4ScacheParams sp = {};
+    sp.d_model       = eng->info.d_model;
+    sp.h_kv_sub      = ly.qsa_h_kv_sub;
+    sp.q_in_dim      = ly.qsa_o_in;
+    sp.kv_in_dim     = ly.qsa_kv_out;
+    sp.ring_len      = eng->cfg.ring_len;
+    sp.biorth_slots  = eng->cfg.biorth_slots;
+    sp.sub_d         = ly.qsa_sub_d;
+    sp.q_norm_dim    = ly.qsa_q_norm.present ? ly.qsa_hd : 0u;
+    sp.k_norm_dim    = ly.qsa_k_norm.present ? ly.qsa_hd : 0u;
+    sp.has_uscar     = eng->has_uscar ? 1u : 0u;
+    sp.head_dim      = ly.qsa_hd;
+    sp.n_q_heads     = ly.qsa_n_q;
+    sp.step_idx      = step_u32;
+    sp.n_kv_heads    = ly.qsa_n_kv;
+    sp.sal_decay     = eng->cfg.sal_decay;
+    sp.surp_thresh   = eng->cfg.surp_thresh;
+    sp.so2_phase_dim = eng->cfg.so2_phase_dim;
+    sp.so2_base_freq = eng->cfg.so2_base_freq;
+    sp.ring_beta     = eng->cfg.scache_ring_beta;
+    sp.pad0          = 0u;
+
+    [enc setComputePipelineState:eng->pso_scache_update];
+    [enc setBytes:&sp length:sizeof(sp) atIndex:0];
+    [enc setBuffer:eng->d_work_a offset:q_off atIndex:1];
+    [enc setBuffer:eng->d_work_b offset:kv_off atIndex:2];
+    [enc setBuffer:eng->d_work_c offset:kv_off atIndex:3];
+    if (sp.q_norm_dim > 0u) [enc setBuffer:ly.qsa_q_norm.buf offset:ly.qsa_q_norm.rel_off atIndex:4];
+    else                    [enc setBuffer:eng->d_dummy offset:0 atIndex:4];
+    if (sp.k_norm_dim > 0u) [enc setBuffer:ly.qsa_k_norm.buf offset:ly.qsa_k_norm.rel_off atIndex:5];
+    else                    [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
+    [enc setBuffer:ly.sc_w_fast offset:0 atIndex:6];
+    [enc setBuffer:ly.sc_ring_k offset:0 atIndex:7];
+    [enc setBuffer:ly.sc_ring_v offset:0 atIndex:8];
+    [enc setBuffer:ly.sc_ring_sal offset:0 atIndex:9];
+    [enc setBuffer:ly.sc_biorth_k offset:0 atIndex:10];
+    [enc setBuffer:ly.sc_biorth_v offset:0 atIndex:11];
+    [enc setBuffer:ly.sc_biorth_p offset:0 atIndex:12];
+    [enc setBuffer:ly.sc_biorth_sal offset:0 atIndex:13];
+    [enc setBuffer:eng->d_work_sc offset:0 atIndex:14];
+    [enc setBuffer:ly.sc_meta_buf offset:0 atIndex:15];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_scache_update), 1, 1)];
+
+    [enc setComputePipelineState:eng->pso_scache_recall];
+    [enc setBytes:&sp length:sizeof(sp) atIndex:0];
+    [enc setBuffer:eng->d_work_a offset:q_off atIndex:1];
+    [enc setBuffer:ly.sc_w_fast offset:0 atIndex:2];
+    [enc setBuffer:ly.sc_ring_k offset:0 atIndex:3];
+    [enc setBuffer:ly.sc_ring_v offset:0 atIndex:4];
+    [enc setBuffer:ly.sc_biorth_v offset:0 atIndex:5];
+    [enc setBuffer:ly.sc_biorth_p offset:0 atIndex:6];
+    [enc setBuffer:ly.sc_meta_buf offset:0 atIndex:7];
+    [enc setBuffer:eng->d_work_e offset:o_off atIndex:8];
+    [enc setBuffer:ly.sc_biorth_k offset:0 atIndex:9];
+    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)std::max(ly.qsa_n_q, 1u), 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_scache_recall), 1, 1)];
+
+    if (eng->has_uscar) {
+        ScarGpuUscarQueryParams up = {};
+        up.n_rows               = 1u;
+        up.d_world              = eng->uscar_hdr.d_world;
+        up.d_bus                = eng->uscar_hdr.d_bus;
+        up.uscar_num_buckets    = eng->uscar_hdr.num_buckets;
+        up.uscar_max_leaf_cap   = eng->uscar_hdr.max_leaf_cap;
+        up.uscar_num_cartridges = eng->uscar_hdr.num_cartridges;
+        up.uscar_top_m          = (eng->uscar_hdr.top_m_buckets > 0u) ? eng->uscar_hdr.top_m_buckets : 1u;
+        up.count_hits           = uscar_count_hits;
+        [enc setComputePipelineState:eng->pso_uscar_query];
+        [enc setBytes:&up length:sizeof(up) atIndex:0];
+        [enc setBuffer:eng->d_work_sc offset:0 atIndex:1];
+        [enc setBuffer:eng->d_e8_lut offset:0 atIndex:2];
+        [enc setBuffer:eng->uscar_buf offset:0 atIndex:3];
+        [enc setBuffer:eng->d_uscar_tmp offset:uscar_out_off atIndex:4];
+        [enc setBuffer:eng->d_uscar_hits offset:0 atIndex:5];
+        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+            threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_uscar_query), 1, 1)];
+    }
+}
+
 /* DRY helper: Root output contraction (FINAL_HC or HC collapse) + optional final_norm + lm_head + 3-stage Tsallis-1.5 sampler.
  * Shared identically by scar_qw4_metal_step_token_ex (h_buf=d_h_state, h_off=0) & scar_qw4_metal_prefill_tokens (last token slice). */
 static void qw4_encode_final_readout(
@@ -3678,82 +3770,7 @@ int scar_qw4_metal_step_token_ex(
                     qw4_encode_block_gemv(eng, enc, ly.qsa_k, norm_in, 0u, eng->d_work_b, 0u);
                     qw4_encode_block_gemv(eng, enc, ly.qsa_v, norm_in, 0u, eng->d_work_c, 0u);
 
-                    ScarGpuQw4ScacheParams sp = {};
-                    sp.d_model      = D;
-                    sp.h_kv_sub     = ly.qsa_h_kv_sub;
-                    sp.q_in_dim     = ly.qsa_o_in;
-                    sp.kv_in_dim    = ly.qsa_kv_out;
-                    sp.ring_len     = eng->cfg.ring_len;
-                    sp.biorth_slots = eng->cfg.biorth_slots;
-                    sp.sub_d        = ly.qsa_sub_d;
-                    sp.q_norm_dim   = ly.qsa_q_norm.present ? ly.qsa_hd : 0u;
-                    sp.k_norm_dim   = ly.qsa_k_norm.present ? ly.qsa_hd : 0u;
-                    sp.has_uscar    = eng->has_uscar ? 1u : 0u;
-                    sp.head_dim     = ly.qsa_hd;
-                    sp.n_q_heads    = ly.qsa_n_q;
-                    sp.step_idx     = (uint32_t)eng->step_idx;
-                    sp.n_kv_heads   = ly.qsa_n_kv;
-                    sp.sal_decay    = eng->cfg.sal_decay;
-                    sp.surp_thresh  = eng->cfg.surp_thresh;
-
-                    /* Stage A: 1-TG state update (norms + eviction drain + ring write + meta + qu_D) */
-                    [enc setComputePipelineState:eng->pso_scache_update];
-                    [enc setBytes:&sp length:sizeof(sp) atIndex:0];
-                    [enc setBuffer:eng->d_work_a offset:0 atIndex:1];
-                    [enc setBuffer:eng->d_work_b offset:0 atIndex:2];
-                    [enc setBuffer:eng->d_work_c offset:0 atIndex:3];
-                    if (sp.q_norm_dim > 0u) [enc setBuffer:ly.qsa_q_norm.buf offset:ly.qsa_q_norm.rel_off atIndex:4];
-                    else                    [enc setBuffer:eng->d_dummy offset:0 atIndex:4];
-                    if (sp.k_norm_dim > 0u) [enc setBuffer:ly.qsa_k_norm.buf offset:ly.qsa_k_norm.rel_off atIndex:5];
-                    else                    [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
-                    [enc setBuffer:ly.sc_w_fast offset:0 atIndex:6];
-                    [enc setBuffer:ly.sc_ring_k offset:0 atIndex:7];
-                    [enc setBuffer:ly.sc_ring_v offset:0 atIndex:8];
-                    [enc setBuffer:ly.sc_ring_sal offset:0 atIndex:9];
-                    [enc setBuffer:ly.sc_biorth_k offset:0 atIndex:10];
-                    [enc setBuffer:ly.sc_biorth_v offset:0 atIndex:11];
-                    [enc setBuffer:ly.sc_biorth_p offset:0 atIndex:12];
-                    [enc setBuffer:ly.sc_biorth_sal offset:0 atIndex:13];
-                    [enc setBuffer:eng->d_work_sc offset:0 atIndex:14];
-                    [enc setBuffer:ly.sc_meta_buf offset:0 atIndex:15];
-                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_scache_update), 1, 1)];
-
-                    /* Stage B: Multi-TG parallel GQA recall (Grid = (n_q, 1, 1), 8 SIMDgroups parallelizing ring/biorth slots!) */
-                    [enc setComputePipelineState:eng->pso_scache_recall];
-                    [enc setBytes:&sp length:sizeof(sp) atIndex:0];
-                    [enc setBuffer:eng->d_work_a offset:0 atIndex:1];
-                    [enc setBuffer:ly.sc_w_fast offset:0 atIndex:2];
-                    [enc setBuffer:ly.sc_ring_k offset:0 atIndex:3];
-                    [enc setBuffer:ly.sc_ring_v offset:0 atIndex:4];
-                    [enc setBuffer:ly.sc_biorth_v offset:0 atIndex:5];
-                    [enc setBuffer:ly.sc_biorth_p offset:0 atIndex:6];
-                    [enc setBuffer:ly.sc_meta_buf offset:0 atIndex:7];
-                    [enc setBuffer:eng->d_work_e offset:0 atIndex:8]; /* y_sc[o_in] output (dead after de-interleave) */
-                    [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)std::max(ly.qsa_n_q, 1u), 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_scache_recall), 1, 1)];
-
-                    /* Optional .uscar v2 O(1) GPU query reusing canonical k_uscar_v2_query_o1 */
-                    if (eng->has_uscar) {
-                        ScarGpuUscarQueryParams up = {};
-                        up.n_rows               = 1u;
-                        up.d_world              = eng->uscar_hdr.d_world;
-                        up.d_bus                = eng->uscar_hdr.d_bus;
-                        up.uscar_num_buckets    = eng->uscar_hdr.num_buckets;
-                        up.uscar_max_leaf_cap   = eng->uscar_hdr.max_leaf_cap;
-                        up.uscar_num_cartridges = eng->uscar_hdr.num_cartridges;
-                        up.uscar_top_m          = (eng->uscar_hdr.top_m_buckets > 0u) ? eng->uscar_hdr.top_m_buckets : 1u;
-                        up.count_hits           = 1u;
-                        [enc setComputePipelineState:eng->pso_uscar_query];
-                        [enc setBytes:&up length:sizeof(up) atIndex:0];
-                        [enc setBuffer:eng->d_work_sc offset:0 atIndex:1]; /* qu_D at offset 0 of d_work_sc */
-                        [enc setBuffer:eng->d_e8_lut offset:0 atIndex:2];
-                        [enc setBuffer:eng->uscar_buf offset:0 atIndex:3];
-                        [enc setBuffer:eng->d_uscar_tmp offset:0 atIndex:4];
-                        [enc setBuffer:eng->d_uscar_hits offset:0 atIndex:5];
-                        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_uscar_query), 1, 1)];
-                    }
+                    qw4_encode_scache_mh_step(eng, enc, ly, (uint32_t)eng->step_idx, 0u, 0u, 0u, 0u, 1u);
 
                     /* SCache finish: y_sc[o_in] + optional 0.5*uscar_tmp[idx % D] + optional C^1 Q-gate -> d_work_d[o_in] */
                     {
@@ -4318,88 +4335,14 @@ static int qw4_metal_prefill_chunk(
                     qw4_encode_block_gemm(eng, enc, ly.qsa_k, norm_in, 0u, eng->d_work_b, 0u, B, ly.qsa_kv_out);
                     qw4_encode_block_gemm(eng, enc, ly.qsa_v, norm_in, 0u, eng->d_work_c, 0u, B, ly.qsa_kv_out);
 
-                    ScarGpuQw4ScacheParams sp = {};
-                    sp.d_model      = D;
-                    sp.h_kv_sub     = ly.qsa_h_kv_sub;
-                    sp.q_in_dim     = ly.qsa_o_in;
-                    sp.kv_in_dim    = ly.qsa_kv_out;
-                    sp.ring_len     = eng->cfg.ring_len;
-                    sp.biorth_slots = eng->cfg.biorth_slots;
-                    sp.sub_d        = ly.qsa_sub_d;
-                    sp.q_norm_dim   = ly.qsa_q_norm.present ? ly.qsa_hd : 0u;
-                    sp.k_norm_dim   = ly.qsa_k_norm.present ? ly.qsa_hd : 0u;
-                    sp.has_uscar    = eng->has_uscar ? 1u : 0u;
-                    sp.head_dim     = ly.qsa_hd;
-                    sp.n_q_heads    = ly.qsa_n_q;
-                    sp.n_kv_heads   = ly.qsa_n_kv;
-                    sp.sal_decay    = eng->cfg.sal_decay;
-                    sp.surp_thresh  = eng->cfg.surp_thresh;
-
-                    const NSUInteger su_tg = scar_metal_clamped_tg_256(eng->pso_scache_update);
-                    const NSUInteger sr_tg = scar_metal_clamped_tg_256(eng->pso_scache_recall);
-                    const NSUInteger uq_tg = scar_metal_clamped_tg_256(eng->pso_uscar_query);
                     for (uint32_t b = 0u; b < B; ++b) {
-                        sp.step_idx = (uint32_t)(base_step + (uint64_t)b);
                         const NSUInteger q_off  = (NSUInteger)((size_t)b * (size_t)q_stride * sizeof(float));
                         const NSUInteger kv_off = (NSUInteger)((size_t)b * (size_t)ly.qsa_kv_out * sizeof(float));
                         const NSUInteger o_off  = (NSUInteger)((size_t)b * (size_t)ly.qsa_o_in * sizeof(float));
-
-                        [enc setComputePipelineState:eng->pso_scache_update];
-                        [enc setBytes:&sp length:sizeof(sp) atIndex:0];
-                        [enc setBuffer:eng->d_work_a offset:q_off atIndex:1];
-                        [enc setBuffer:eng->d_work_b offset:kv_off atIndex:2];
-                        [enc setBuffer:eng->d_work_c offset:kv_off atIndex:3];
-                        if (sp.q_norm_dim > 0u) [enc setBuffer:ly.qsa_q_norm.buf offset:ly.qsa_q_norm.rel_off atIndex:4];
-                        else                    [enc setBuffer:eng->d_dummy offset:0 atIndex:4];
-                        if (sp.k_norm_dim > 0u) [enc setBuffer:ly.qsa_k_norm.buf offset:ly.qsa_k_norm.rel_off atIndex:5];
-                        else                    [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
-                        [enc setBuffer:ly.sc_w_fast offset:0 atIndex:6];
-                        [enc setBuffer:ly.sc_ring_k offset:0 atIndex:7];
-                        [enc setBuffer:ly.sc_ring_v offset:0 atIndex:8];
-                        [enc setBuffer:ly.sc_ring_sal offset:0 atIndex:9];
-                        [enc setBuffer:ly.sc_biorth_k offset:0 atIndex:10];
-                        [enc setBuffer:ly.sc_biorth_v offset:0 atIndex:11];
-                        [enc setBuffer:ly.sc_biorth_p offset:0 atIndex:12];
-                        [enc setBuffer:ly.sc_biorth_sal offset:0 atIndex:13];
-                        [enc setBuffer:eng->d_work_sc offset:0 atIndex:14];
-                        [enc setBuffer:ly.sc_meta_buf offset:0 atIndex:15];
-                        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(su_tg, 1, 1)];
-
-                        [enc setComputePipelineState:eng->pso_scache_recall];
-                        [enc setBytes:&sp length:sizeof(sp) atIndex:0];
-                        [enc setBuffer:eng->d_work_a offset:q_off atIndex:1];
-                        [enc setBuffer:ly.sc_w_fast offset:0 atIndex:2];
-                        [enc setBuffer:ly.sc_ring_k offset:0 atIndex:3];
-                        [enc setBuffer:ly.sc_ring_v offset:0 atIndex:4];
-                        [enc setBuffer:ly.sc_biorth_v offset:0 atIndex:5];
-                        [enc setBuffer:ly.sc_biorth_p offset:0 atIndex:6];
-                        [enc setBuffer:ly.sc_meta_buf offset:0 atIndex:7];
-                        [enc setBuffer:eng->d_work_e offset:o_off atIndex:8];
-                        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)std::max(ly.qsa_n_q, 1u), 1, 1)
-                            threadsPerThreadgroup:MTLSizeMake(sr_tg, 1, 1)];
-
-                        /* Query .uscar v2 IMMEDIATELY while d_work_sc[0..D-1] holds token b's qu_D! */
-                        if (eng->has_uscar) {
-                            ScarGpuUscarQueryParams up = {};
-                            up.n_rows               = 1u;
-                            up.d_world              = eng->uscar_hdr.d_world;
-                            up.d_bus                = eng->uscar_hdr.d_bus;
-                            up.uscar_num_buckets    = eng->uscar_hdr.num_buckets;
-                            up.uscar_max_leaf_cap   = eng->uscar_hdr.max_leaf_cap;
-                            up.uscar_num_cartridges = eng->uscar_hdr.num_cartridges;
-                            up.uscar_top_m          = (eng->uscar_hdr.top_m_buckets > 0u) ? eng->uscar_hdr.top_m_buckets : 1u;
-                            up.count_hits           = (is_last_chunk && b + 1u == B) ? 1u : 0u;
-                            [enc setComputePipelineState:eng->pso_uscar_query];
-                            [enc setBytes:&up length:sizeof(up) atIndex:0];
-                            [enc setBuffer:eng->d_work_sc offset:0 atIndex:1];
-                            [enc setBuffer:eng->d_e8_lut offset:0 atIndex:2];
-                            [enc setBuffer:eng->uscar_buf offset:0 atIndex:3];
-                            [enc setBuffer:eng->d_uscar_tmp offset:(NSUInteger)((size_t)b * (size_t)D * sizeof(float)) atIndex:4];
-                            [enc setBuffer:eng->d_uscar_hits offset:0 atIndex:5];
-                            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-                                threadsPerThreadgroup:MTLSizeMake(uq_tg, 1, 1)];
-                        }
+                        const NSUInteger u_off  = (NSUInteger)((size_t)b * (size_t)D * sizeof(float));
+                        qw4_encode_scache_mh_step(eng, enc, ly, (uint32_t)(base_step + (uint64_t)b),
+                                                  q_off, kv_off, o_off, u_off,
+                                                  (is_last_chunk && b + 1u == B) ? 1u : 0u);
                     }
 
                     {

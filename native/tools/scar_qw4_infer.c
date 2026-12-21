@@ -484,7 +484,9 @@ static void qw4_print_usage(void) {
         "  --ring-len <u32>         SCache SlidingRing capacity in [4,512] (default: 256)\n"
         "  --temp <f32>             Positive Tsallis-1.5 temperature (default: 1.0)\n"
         "  --vacuum-kappa <f32>     Epistemic abstention floor in [0,1] (default: 0.0)\n"
-        "  --anti-loop <f32>        Generation-only recent-ring repulsion penalty >= 0 (default: 0.0)\n"
+        "  --anti-loop <f32>        Generation-only presence repulsion penalty >= 0 (default: 0.0)\n"
+        "  --so2-phase <u32>        Component-5 planar SO(2) phase dim: 0 or multiple of 64 (default: 64)\n"
+        "  --ring-beta <f32>        SCache SlidingRing Tsallis-1.5 scale in (0,4] (default: 0.5)\n"
         "  --backend <auto|metal|cpu> Execution backend (default: auto)\n"
         "  --no-verify-crc          Skip full payload CRC32 at open (Law-1 checks remain)\n"
         "  --bench-o1 <steps>       Run N-step O(1) streaming benchmark (verifies delta_bytes==0)\n"
@@ -510,6 +512,8 @@ int main(int argc, char** argv) {
     float temp              = 1.0f;
     float vacuum_kappa      = 0.0f;
     float anti_loop         = 0.0f;
+    uint32_t so2_phase_dim  = SCAR_PROPER_TIME_BLOCK_DIM;
+    float ring_beta         = SCAR_QW4_SCACHE_RING_BETA_F32;
     int verify_crc          = 1;
     int do_self_test        = 0;
     int do_gdpr_wipe        = 0;
@@ -560,6 +564,14 @@ int main(int argc, char** argv) {
             if (++i >= argc || scar_cli_parse_f32_bounded("scar-qw4-infer:", "--vacuum-kappa", argv[i], 0.0f, 1.0f, &vacuum_kappa) != 0) return 1;
         } else if (strcmp(a, "--anti-loop") == 0) {
             if (++i >= argc || scar_cli_parse_f32_nonneg("scar-qw4-infer:", "--anti-loop", argv[i], &anti_loop) != 0) return 1;
+        } else if (strcmp(a, "--so2-phase") == 0) {
+            if (++i >= argc || scar_cli_parse_u32_bounded("scar-qw4-infer:", "--so2-phase", argv[i], 0u, SCAR_QW4_MAX_HEAD_DIM, &so2_phase_dim) != 0) return 1;
+            if (so2_phase_dim != 0u && (so2_phase_dim & (SCAR_PROPER_TIME_BLOCK_DIM - 1u)) != 0u) {
+                fprintf(stderr, "scar-qw4-infer: --so2-phase must be 0 or a multiple of 64 (got %u)\n", so2_phase_dim);
+                return 1;
+            }
+        } else if (strcmp(a, "--ring-beta") == 0) {
+            if (++i >= argc || scar_cli_parse_f32_bounded("scar-qw4-infer:", "--ring-beta", argv[i], 1.0e-4f, SCAR_QW4_SCACHE_RING_BETA_MAX_F32, &ring_beta) != 0) return 1;
         } else if (strcmp(a, "--gdpr-wipe") == 0) {
             if (++i >= argc || qw4_parse_hex_u64_strict("--gdpr-wipe", argv[i], &gdpr_hash) != 0) return 1;
             do_gdpr_wipe = 1;
@@ -605,8 +617,10 @@ int main(int argc, char** argv) {
     cfg.verify_crc    = verify_crc;
     cfg.ring_len      = ring_len;
     cfg.inv_temp      = 1.0f / temp;
-    cfg.vacuum_kappa  = vacuum_kappa;
-    cfg.anti_loop_pen = anti_loop;
+    cfg.vacuum_kappa     = vacuum_kappa;
+    cfg.anti_loop_pen    = anti_loop;
+    cfg.so2_phase_dim    = so2_phase_dim;
+    cfg.scache_ring_beta = ring_beta;
 
     ScarQw4CpuEngine* cpu = NULL;
 #ifdef SCAR_HAS_METAL
@@ -894,6 +908,7 @@ int main(int argc, char** argv) {
                 }
                 (void)fflush(stdout);
                 if (bpe->hdr.eos_id < info.vocab_size && cur_tok == bpe->hdr.eos_id) break;
+                if (ptr != NULL && tlen == 10u && memcmp(ptr, "<|im_end|>", 10u) == 0) break;
             } else {
                 printf(" %u", cur_tok);
                 (void)fflush(stdout);

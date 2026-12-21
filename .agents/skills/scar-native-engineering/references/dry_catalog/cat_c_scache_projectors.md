@@ -1,6 +1,6 @@
 # Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`87` Estado 1 + `73` Estado 2 = `160` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`100` Estado 1 + `72` Estado 2 = `172` símbolos (`0` Estado 3)**
 
 ## Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
@@ -58,9 +58,22 @@
 | `scar_core_wy_bus_channel` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Mapeamento canônico `(g, s) -> canal` no barramento `d_bus` |
 | `scar_core_biorth_hgate_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Portão de horizonte da roda dupla biortogonal |
 | `scar_core_biorth_clamp_dual_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Clamp seguro de coeficiente dual biortogonal |
-| `scar_core_biorth_decay_salience_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Decaimento sanitizado FTZ-imune (`0.995f`, flush `< 1e-30f -> 0.0f`) de saliência na roda dupla biortogonal (`C99` + `Metal MSL` + `CUDA`) |
+| `scar_core_decay_salience_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Decaimento sanitizado FTZ-imune de saliência (`decay <= 1.0`, flush `< 1e-30f -> 0.0f`; `C99` + `Metal MSL` + `CUDA` + testes) |
+| `scar_core_biorth_decay_salience_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Decaimento sanitizado FTZ-imune (`0.995f`, delega a `scar_core_decay_salience_f32`) de saliência na roda dupla biortogonal (`C99` + `Metal MSL` + `CUDA`) |
+| `scar_core_qw4_biorth_decay_salience_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Decaimento de saliência `Biorth` Qw4 limitado a `SCAR_BIORTH_SAL_DECAY_F32` (`C99` + `Metal MSL` + testes) |
+| `scar_core_midpoint_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Ponto médio FP32 overflow-safe `0.5f*a + 0.5f*b` sanitizado (`C99` + `Metal MSL` + testes) |
 | `scar_core_clamp_proper_time_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Clamp de tempo próprio planar `SO(2)` |
-| `scar_core_proper_time_inv_freq_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Frequência inversa planar `SO(2)` por bloco |
+| `scar_core_proper_time_inv_freq_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Frequência inversa planar `SO(2)` por bloco (delega a `scar_core_so2_inv_freq_base_f32`) |
+| `scar_core_so2_inv_freq_base_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Frequência inversa planar `SO(2)` parametrizada em `base_freq` (`scar_core_proper_time_inv_freq_f32` + `scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal`) |
+| `scar_core_so2_angle_u32_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Redução exata Cody-Waite $2\pi$ em FP32 para ângulo `SO(2)` de `uint32_t step` (`0..UINT32_MAX`, C99 + Metal MSL + testes) |
+| `scar_core_so2_rotate_pair_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Rotação planar `SO(2)` overflow-safe (`amax > 1e37f`) de par `(x0, x1)` (C99 + Metal MSL + testes) |
+| `scar_core_qw4_so2_eff_dim` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Dimensão efetiva par `min(cfg_so2_dim, head_dim) & ~1u` de fase planar `SO(2)` em `SCache MH` (C99 + Metal MSL + testes) |
+| `SCAR_QW4_SO2_BASE_FREQ_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Base de frequência `1.0e7f` padrão Qwen4 `SO(2)` (`scar_qw4_engine.h` + `test_metal_phase1.mm`) |
+| `SCAR_QW4_SCACHE_RING_BETA_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Escala de curvatura `0.5f` do `SlidingRing` `Tsallis-1.5` (`scar_qw4_engine.h` + `scar_infer_shaders.metal` + `scar_qw4_infer.c`) |
+| `SCAR_QW4_SCACHE_RING_BETA_MAX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto fail-closed `4.0f` de `scache_ring_beta` (`scar_qw4_engine.h` + `scar_qw4_infer.c`) |
+| `SCAR_QW4_BIORTH_DEDUP_COS_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limiar `0.92f` de deduplicação média per-head de chaves no `BiorthogonalDualWheel` (`scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal`) |
+| `SCAR_QW4_LT_BLEND_MAX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Ganho máximo `0.25f` de mistura longo-prazo `W_fast`/`Biorth` (`scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal`) |
+| `SCAR_PROPER_TIME_BASE_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Base de frequência `1000.0f` do tempo próprio planar `SO(2)` (`scar_core_so2_inv_freq_base_f32` + `scar_core_proper_time_inv_freq_f32`) |
 | `scar_core_ghost_clamp_penalty_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Clamp de penalidade anti-loop do `Ghost-Jump` |
 | `scar_core_ghost_temp_denom_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Denominador seguro de temperatura no `Ghost-Jump` |
 | `scar_core_ghost_trans_conf_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Confiança de transição do lookahead `VirtualGhostJumpDelta` |
@@ -105,10 +118,9 @@
 | `scar_sc2_uscar_slot_obs_cos` | `native/src/c99/scar_scientific_scache_proj.c` | `native/include/scar_codec_internal.h` (se recall parcial mascarado `.uscar v2` for usado fora do módulo científico) |
 | `scar_lean_wy_advance_chunk_f32` | `native/src/c99/scar_lean_cpu.c` | `native/include/scar_operator_core.h` (avanço de chunk `Chunkwise WY` para checkpointing $\mathcal{O}(1)$ 12-slots, local em `scar_lean_cpu.c`) |
 | `SCAR_WY_BETA_BASE_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.15f`, `1×` em `scar_core_wy_beta_f32`) |
-| `SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1e-12f`, `1×` em `scar_infer_shaders.metal`) |
-| `SCAR_BIORTH_CHOL_DIAG_MIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1e-6f`, `1×` em `scar_infer_shaders.metal`) |
+| `SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1e-12f`, `2×` em `scar_infer_shaders.metal`) |
+| `SCAR_BIORTH_CHOL_DIAG_MIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1e-6f`, `1×` em `scar_codec_simd.c`) |
 | `SCAR_BEHRENS_INIT_DAMP_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_container.c`) |
-| `SCAR_PROPER_TIME_BASE_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_core_proper_time_inv_freq_f32`) |
 | `SCAR_USCAR_DEFAULT_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_uscar_v2.c`) |
 | `SCAR_GHOST_TRANS_LOGIT_W_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_core_ghost_trans_conf_f32`) |
 | `scar_core_ghost_ngram_repeat_score_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (penalidade n-grama/run anti-loop `Ghost-Jump`, `1×` em `scar_core_ghost_penalized_score_f32`) |

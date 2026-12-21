@@ -466,7 +466,7 @@ typedef struct ScarGpuMoeExpertSlot {
 } ScarGpuMoeExpertSlot;
 SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuMoeExpertSlot) == 80, "ScarGpuMoeExpertSlot must be 80 bytes");
 
-/* Route 1 Transplanted QSA -> Sovereign Native GQA SCache MH O(1) GPU step parameters (64B). */
+/* Route 1 Transplanted QSA -> Sovereign Native GQA SCache MH O(1) GPU step parameters (80B). */
 typedef struct ScarGpuQw4ScacheParams {
     SCAR_ABI_U32 d_model;          /* d_bus == d_key == d_model (multiple of 64) */
     SCAR_ABI_U32 h_kv_sub;         /* kv_in_dim / sub_d (number of W_fast sub_d x sub_d blocks) */
@@ -484,8 +484,12 @@ typedef struct ScarGpuQw4ScacheParams {
     SCAR_ABI_U32 n_kv_heads;       /* kv_in_dim / head_dim (divides n_q_heads) */
     float        sal_decay;        /* Clamped in [0.9, 0.99999] */
     float        surp_thresh;      /* Biorthogonal write threshold */
+    SCAR_ABI_U32 so2_phase_dim;    /* Component-5 planar SO(2) dim (0 or multiple of 64, clamped per head) */
+    float        so2_base_freq;    /* Component-5 planar SO(2) base frequency (default 1e7) */
+    float        ring_beta;        /* SlidingRing Tsallis-1.5 curvature scale (default 0.5) */
+    SCAR_ABI_U32 pad0;             /* Explicit 16B alignment padding */
 } ScarGpuQw4ScacheParams;
-SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuQw4ScacheParams) == 64, "ScarGpuQw4ScacheParams must be 64 bytes");
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuQw4ScacheParams) == 80, "ScarGpuQw4ScacheParams must be 80 bytes");
 
 /* Unified Qw4 elementwise / 2^E RMS / C1-gate / residual kernel parameters (32B). */
 typedef struct ScarGpuQw4ElemParams {

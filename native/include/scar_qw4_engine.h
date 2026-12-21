@@ -34,7 +34,10 @@ typedef struct {
     float    surp_thresh;    /* Innovation residual threshold for Biorth write, default 0.15f */
     float    inv_temp;       /* Positive inverse temperature (> 0.0f), default 1.0f */
     float    vacuum_kappa;   /* Scale-invariant epistemic abstention floor on max Tsallis prob (>= 0.0f), default 0.0f */
-    float    anti_loop_pen;  /* Repulsion penalty on recent-ring tokens (>= 0.0f), default 0.0f */
+    float    anti_loop_pen;  /* Presence repulsion penalty on unique recent-ring tokens (>= 0.0f), default 0.0f */
+    uint32_t so2_phase_dim;  /* Component-5 planar SO(2) phase dim (0 or multiple of 64 <= 1024), default 64 */
+    float    so2_base_freq;  /* Component-5 planar SO(2) base frequency in [10.0f, 1e12f], default 1e7f */
+    float    scache_ring_beta;/* SlidingRing Tsallis-1.5 curvature scale in (0.0f, 4.0f], default 0.5f */
 } ScarQw4EngineConfig;
 
 typedef struct {
@@ -73,8 +76,11 @@ static inline void scar_qw4_default_engine_config(ScarQw4EngineConfig* cfg) {
     cfg->sal_decay     = 0.9995f;
     cfg->surp_thresh   = 0.15f;
     cfg->inv_temp      = 1.0f;
-    cfg->vacuum_kappa  = 0.0f;
-    cfg->anti_loop_pen = 0.0f;
+    cfg->vacuum_kappa     = 0.0f;
+    cfg->anti_loop_pen    = 0.0f;
+    cfg->so2_phase_dim    = SCAR_PROPER_TIME_BLOCK_DIM;
+    cfg->so2_base_freq    = SCAR_QW4_SO2_BASE_FREQ_F32;
+    cfg->scache_ring_beta = SCAR_QW4_SCACHE_RING_BETA_F32;
 }
 
 /* Single-source fail-closed ScarQw4EngineConfig validator (shared by C99 & Apple Metal). */
@@ -93,6 +99,19 @@ static inline int scar_qw4_validate_engine_config(
     if (!scar_isfinite_f32(out_cfg->inv_temp) || !(out_cfg->inv_temp > 0.0f)) return -1;
     if (!scar_isfinite_f32(out_cfg->vacuum_kappa) || out_cfg->vacuum_kappa < 0.0f || out_cfg->vacuum_kappa > 1.0f) return -1;
     if (!scar_isfinite_f32(out_cfg->anti_loop_pen) || out_cfg->anti_loop_pen < 0.0f) return -1;
+    if (out_cfg->so2_phase_dim != 0u &&
+        ((out_cfg->so2_phase_dim & (SCAR_PROPER_TIME_BLOCK_DIM - 1u)) != 0u ||
+         out_cfg->so2_phase_dim > SCAR_QW4_MAX_HEAD_DIM)) {
+        return -1;
+    }
+    if (!scar_isfinite_f32(out_cfg->so2_base_freq) ||
+        out_cfg->so2_base_freq < 10.0f || out_cfg->so2_base_freq > 1.0e12f) {
+        return -1;
+    }
+    if (!scar_isfinite_f32(out_cfg->scache_ring_beta) ||
+        !(out_cfg->scache_ring_beta > 0.0f) || out_cfg->scache_ring_beta > SCAR_QW4_SCACHE_RING_BETA_MAX_F32) {
+        return -1;
+    }
     return 0;
 }
 

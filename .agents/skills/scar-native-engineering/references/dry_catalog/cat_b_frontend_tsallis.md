@@ -1,6 +1,6 @@
 # Categoria B — Frontend (`ByteShockFrontEnd`), Ondas, `F2 CSR`, `HEAD_SCALARS` & `Tsallis-1.5`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `B`** · **`74` Estado 1 + `22` Estado 2 = `96` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `B`** · **`75` Estado 1 + `22` Estado 2 = `97` símbolos (`0` Estado 3)**
 
 ## Categoria B — Frontend (`ByteShockFrontEnd`), Ondas, `F2 CSR`, `HEAD_SCALARS` & `Tsallis-1.5`
 
@@ -81,6 +81,7 @@
 | `scar_validate_exec_thresholds_strict` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Validador estrito fail-closed de limiares de execução (`uvv_titan_engine.cu` + `test_c99_phase0.c`) |
 | `scar_core_noble8_qmc_u01_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Quantil determinístico `Noble-8 QMC` 128-bit em `(0, 1)` (zero PRNG/Gaussiana; C99 + CUDA + Metal MSL) |
 | `scar_tsallis15_select_qmc_u32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Seletor pós-Transformer por inversão de CDF `Noble-8 QMC` sobre suporte esparso `Tsallis-1.5` (zero `argmax`; `scar_engine_cpu.c` + `test_c99_phase0.c`) |
+| `scar_core_tsallis15_simplex_inv_temp_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Alinhamento de curvatura $1/\sqrt{K}$ no centróide do $K$-simplex `Tsallis-1.5` para roteamento MoE Top-K (`scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal` + testes) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

@@ -1326,6 +1326,72 @@ static size_t scar_bpe_encode_chunk_with_ht(
     return n;
 }
 
+/* Helper: encode a non-special UTF-8 segment respecting Qwen4's \s+(?!\S) multi-space split
+ * (runs of n >= 2 ASCII spaces before a non-whitespace byte split into [n-1 spaces] + [' ' + word]). */
+static size_t scar_bpe_encode_segment_with_ht(
+    const uint32_t* byte_to_tok,
+    const ScarBpeMergeSlot* ht,
+    size_t ht_mask,
+    const uint8_t* seg,
+    size_t seg_len,
+    uint32_t* chunk_seq,
+    uint32_t* out_seq
+) {
+    if (seg_len == 0u) return 0u;
+    size_t total = 0u;
+    size_t sub_start = 0u;
+    size_t i = 0u;
+    while (i < seg_len) {
+        if (seg[i] == (uint8_t)' ') {
+            size_t run_end = i;
+            while (run_end < seg_len && seg[run_end] == (uint8_t)' ') run_end++;
+            size_t run_len = run_end - i;
+            if (run_len >= 2u && run_end < seg_len) {
+                uint8_t nxt = seg[run_end];
+                if (nxt != (uint8_t)' ' && nxt != (uint8_t)'\t' && nxt != (uint8_t)'\n' && nxt != (uint8_t)'\r') {
+                    size_t split_at = run_end - 1u;
+                    if (split_at > sub_start) {
+                        size_t cn = scar_bpe_encode_chunk_with_ht(
+                            byte_to_tok, ht, ht_mask, seg + sub_start, split_at - sub_start, chunk_seq);
+                        if (cn == 0u) return 0u;
+                        memcpy(out_seq + total, chunk_seq, cn * sizeof(uint32_t));
+                        total += cn;
+                        sub_start = split_at;
+                    }
+                }
+            }
+            i = run_end;
+        } else {
+            i++;
+        }
+    }
+    if (seg_len > sub_start) {
+        size_t cn = scar_bpe_encode_chunk_with_ht(
+            byte_to_tok, ht, ht_mask, seg + sub_start, seg_len - sub_start, chunk_seq);
+        if (cn == 0u) return 0u;
+        memcpy(out_seq + total, chunk_seq, cn * sizeof(uint32_t));
+        total += cn;
+    }
+    return total;
+}
+
+static int scar_bpe_is_special_tag_bytes(const uint8_t* tp, uint32_t tlen, uint8_t is_merged) {
+    if (tlen >= 4u && tlen <= 64u &&
+        tp[0] == '<' && tp[1] == '|' && tp[tlen - 2u] == '|' && tp[tlen - 1u] == '>') {
+        return 1;
+    }
+    if (is_merged == 0u && tlen >= 3u && tlen <= 64u && tp[0] == '<' && tp[tlen - 1u] == '>') {
+        for (uint32_t k = 1u; k + 1u < tlen; ++k) {
+            uint8_t ch = tp[k];
+            int ok = ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') ||
+                      (ch >= '0' && ch <= '9') || ch == '_' || ch == '/' || ch == '-');
+            if (!ok) return 0;
+        }
+        return 1;
+    }
+    return 0;
+}
+
 size_t scar_bpe_encode_bytes(
     const ScarBpeView* view,
     const uint8_t* text,
@@ -1342,7 +1408,17 @@ size_t scar_bpe_encode_bytes(
     size_t seq_bytes = 0u;
     if (scar_checked_mul_sz(text_len, sizeof(uint32_t), &seq_bytes) != 0) return 0u;
 
-    /* Collect single-byte tokens and <|...|> atomic special tokens (e.g. <|im_start|>, <|im_end|>) */
+    /* Mark merged_ids so only genuinely unmerged <...> tags (e.g. <think>, </think>, <tool_call>)
+     * plus <|...|> tokens are collected as atomic special tokens (never normal merged <>, <?>). */
+    uint8_t* is_merged = (uint8_t*)calloc((size_t)view->hdr.vocab_size, 1u);
+    if (is_merged == NULL) return 0u;
+    for (uint32_t m = 0u; m < view->hdr.num_merges; ++m) {
+        ScarBpeMergeEntry me;
+        memcpy(&me, view->merges_ptr + (size_t)m * sizeof(ScarBpeMergeEntry), sizeof(me));
+        if (me.merged_id < view->hdr.vocab_size) is_merged[me.merged_id] = 1u;
+    }
+
+    /* Collect single-byte tokens and atomic special tokens (<|...|>, unmerged <think>, </think>, etc.) */
     uint32_t byte_to_tok[256];
     for (uint32_t b = 0u; b < 256u; ++b) byte_to_tok[b] = SCAR_QW4_VACUUM_TOKEN_SENTINEL;
     ScarBpeSpecialTok* specials = NULL;
@@ -1353,26 +1429,29 @@ size_t scar_bpe_encode_bytes(
         const uint8_t* tp = NULL;
         uint32_t tlen = 0u;
         if (scar_bpe_token_bytes(view, t, &tp, &tlen) != 0) {
+            free(is_merged);
             free(specials);
             return 0u;
         }
         if (tlen == 1u && byte_to_tok[tp[0]] == SCAR_QW4_VACUUM_TOKEN_SENTINEL) {
             byte_to_tok[tp[0]] = t;
-        } else if (tlen >= 4u && tlen <= 64u &&
-                   tp[0] == '<' && tp[1] == '|' && tp[tlen - 2u] == '|' && tp[tlen - 1u] == '>') {
+        } else if (scar_bpe_is_special_tag_bytes(tp, tlen, is_merged[t])) {
             if (n_specials == specials_cap) {
                 size_t new_cap = (specials_cap == 0u) ? 64u : 0u;
                 size_t new_bytes = 0u;
                 if (specials_cap != 0u && scar_checked_mul_sz(specials_cap, 2u, &new_cap) != 0) {
+                    free(is_merged);
                     free(specials);
                     return 0u;
                 }
                 if (scar_checked_mul_sz(new_cap, sizeof(ScarBpeSpecialTok), &new_bytes) != 0) {
+                    free(is_merged);
                     free(specials);
                     return 0u;
                 }
                 ScarBpeSpecialTok* grown = (ScarBpeSpecialTok*)realloc(specials, new_bytes);
                 if (grown == NULL) {
+                    free(is_merged);
                     free(specials);
                     return 0u;
                 }
@@ -1385,6 +1464,7 @@ size_t scar_bpe_encode_bytes(
             n_specials++;
         }
     }
+    free(is_merged);
 
     uint32_t* out_seq   = (uint32_t*)malloc(seq_bytes);
     uint32_t* chunk_seq = (uint32_t*)malloc(seq_bytes);
@@ -1432,10 +1512,12 @@ size_t scar_bpe_encode_bytes(
     while (pos < text_len) {
         uint32_t matched_id  = SCAR_QW4_VACUUM_TOKEN_SENTINEL;
         uint32_t matched_len = 0u;
-        if (n_specials > 0u && text_len - pos >= 4u && text[pos] == '<' && text[pos + 1u] == '|') {
+        if (n_specials > 0u && text_len - pos >= 3u && text[pos] == '<') {
+            uint8_t c1 = text[pos + 1u];
             for (size_t s = 0u; s < n_specials; ++s) {
                 uint32_t sl = specials[s].len;
                 if (sl > matched_len && (size_t)sl <= text_len - pos &&
+                    specials[s].ptr[1] == c1 &&
                     memcmp(text + pos, specials[s].ptr, sl) == 0) {
                     matched_len = sl;
                     matched_id  = specials[s].id;
@@ -1444,10 +1526,9 @@ size_t scar_bpe_encode_bytes(
         }
         if (matched_len > 0u) {
             if (pos > chunk_start) {
-                size_t cn = scar_bpe_encode_chunk_with_ht(
-                    byte_to_tok, ht, ht_mask, text + chunk_start, pos - chunk_start, chunk_seq);
+                size_t cn = scar_bpe_encode_segment_with_ht(
+                    byte_to_tok, ht, ht_mask, text + chunk_start, pos - chunk_start, chunk_seq, out_seq + total_out);
                 if (cn == 0u) { free(specials); free(ht); free(out_seq); free(chunk_seq); return 0u; }
-                memcpy(out_seq + total_out, chunk_seq, cn * sizeof(uint32_t));
                 total_out += cn;
             }
             out_seq[total_out++] = matched_id;
@@ -1458,10 +1539,9 @@ size_t scar_bpe_encode_bytes(
         }
     }
     if (text_len > chunk_start) {
-        size_t cn = scar_bpe_encode_chunk_with_ht(
-            byte_to_tok, ht, ht_mask, text + chunk_start, text_len - chunk_start, chunk_seq);
+        size_t cn = scar_bpe_encode_segment_with_ht(
+            byte_to_tok, ht, ht_mask, text + chunk_start, text_len - chunk_start, chunk_seq, out_seq + total_out);
         if (cn == 0u) { free(specials); free(ht); free(out_seq); free(chunk_seq); return 0u; }
-        memcpy(out_seq + total_out, chunk_seq, cn * sizeof(uint32_t));
         total_out += cn;
     }
 
