@@ -520,7 +520,9 @@ int scar_qw4_cpu_block_gemv_f32(
 
 typedef struct {
     int             present;
+    int             is_raw_f16;
     ScarBlockViewV6 view;
+    const uint8_t*  raw_ptr;
     uint32_t        rows;
     uint32_t        cols;
 } Qw4MatSlot;
@@ -692,15 +694,15 @@ static int qw4_validate_raw_bytes(const ScarQw4View* qv, const ScarQw4TensorDesc
 }
 
 static void qw4_track_gemv_caps(
-    const ScarBlockViewV6* bv,
+    const Qw4MatSlot* slot,
     uint32_t* io_padded_cols,
     uint32_t* io_tiles,
     uint32_t* io_scar_rank,
     uint32_t* io_col_spikes
 ) {
-    if (bv == NULL) return;
+    if (slot == NULL || !slot->present || slot->is_raw_f16) return;
     ScarGpuBlockGemvParams gp;
-    if (scar_sci2d_build_block_gemv_params(bv, &gp) != 0) return;
+    if (scar_sci2d_build_block_gemv_params(&slot->view, &gp) != 0) return;
     uint32_t pc = gp.blocks_per_row << 6;
     if (pc > *io_padded_cols) *io_padded_cols = pc;
     uint32_t tw = scar_core_qw4_gemv_tile_w(gp.subflags2d, gp.fwht_width);
@@ -711,16 +713,72 @@ static void qw4_track_gemv_caps(
 }
 
 static int qw4_bind_mat_blob(const uint8_t* blob, size_t len, uint32_t exp_rows, uint32_t exp_cols, int verify_crc, Qw4MatSlot* dst) {
-    if (dst->present) return -1;
+    if (dst == NULL || dst->present) return -1;
     if (scar_block_view_v6_bind(blob, len, verify_crc, &dst->view) != 0) return -1;
     ScarGpuBlockGemvParams gp;
     if (scar_sci2d_build_block_gemv_params(&dst->view, &gp) != 0) return -1;
     if (exp_rows > 0u && dst->view.rows != exp_rows) return -1;
     if (exp_cols > 0u && dst->view.cols != exp_cols) return -1;
-    dst->present = 1;
-    dst->rows    = dst->view.rows;
-    dst->cols    = dst->view.cols;
+    dst->present    = 1;
+    dst->is_raw_f16 = 0;
+    dst->raw_ptr    = NULL;
+    dst->rows       = dst->view.rows;
+    dst->cols       = dst->view.cols;
     return 0;
+}
+
+/* Single-source dual SC2D_BLOB | RAW_FP16 matrix slot binder (RAW_FP16 restricted strictly to scar_qw4_sub_allows_raw_f16_mat). */
+static int qw4_bind_mat_or_raw_f16(
+    const ScarQw4View* qv,
+    const ScarQw4TensorDescV1* td,
+    uint32_t exp_rows,
+    uint32_t exp_cols,
+    int verify_crc,
+    Qw4MatSlot* dst
+) {
+    if (qv == NULL || td == NULL || dst == NULL || dst->present) return -1;
+    if (td->rows == 0u || td->cols == 0u) return -1;
+    if (exp_rows > 0u && td->rows != exp_rows) return -1;
+    if (exp_cols > 0u && td->cols != exp_cols) return -1;
+    if (td->kind == SCAR_QW4_TKIND_SC2D_BLOB) {
+        const uint8_t* p = qv->base_ptr + (size_t)td->byte_offset;
+        return qw4_bind_mat_blob(p, (size_t)td->byte_len, td->rows, td->cols, verify_crc, dst);
+    }
+    if (td->kind == SCAR_QW4_TKIND_RAW_FP16 && scar_qw4_sub_allows_raw_f16_mat(td->sub_id)) {
+        Qw4RawSlot tmp;
+        memset(&tmp, 0, sizeof(tmp));
+        if (qw4_validate_raw_bytes(qv, td, 2u, &tmp) != 0) return -1;
+        memset(&dst->view, 0, sizeof(dst->view));
+        dst->present    = 1;
+        dst->is_raw_f16 = 1;
+        dst->raw_ptr    = tmp.ptr;
+        dst->rows       = tmp.rows;
+        dst->cols       = tmp.cols;
+        return 0;
+    }
+    return -1;
+}
+
+/* Single-source matrix-vector dispatcher supporting both SC2D_BLOB and RAW_FP16 Qw4MatSlot (aliasing-safe). */
+static int qw4_mat_gemv_f32(
+    const Qw4MatSlot* slot,
+    const float* in_x,
+    float* out_y,
+    Qw4CpuGemvScratch* scratch
+) {
+    if (slot == NULL || !slot->present || in_x == NULL || out_y == NULL) return -1;
+    if (slot->is_raw_f16) {
+        size_t x_bytes = 0u, y_bytes = 0u;
+        if (slot->raw_ptr == NULL ||
+            scar_checked_mul_sz((size_t)slot->cols, sizeof(float), &x_bytes) != 0 ||
+            scar_checked_mul_sz((size_t)slot->rows, sizeof(float), &y_bytes) != 0 ||
+            scar_byte_ranges_overlap(in_x, x_bytes, out_y, y_bytes)) {
+            return -1;
+        }
+        qw4_raw_f16_matvec(slot->raw_ptr, slot->rows, slot->cols, in_x, out_y);
+        return 0;
+    }
+    return qw4_cpu_block_gemv_with_scratch_f32(&slot->view, in_x, out_y, scratch);
 }
 
 static int qw4_bind_moe_slab_cpu(
@@ -994,12 +1052,10 @@ int scar_qw4_cpu_open(
                     qw4_bind_mat_blob(p, blen, td.rows, h->d_model, vc, &ly->dn_in_z) != 0) goto fail;
                 break;
             case SCAR_QW4_SUB_DN_IN_A:
-                if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB || td.rows == 0u || td.cols != h->d_model ||
-                    qw4_bind_mat_blob(p, blen, td.rows, h->d_model, vc, &ly->dn_in_a) != 0) goto fail;
+                if (qw4_bind_mat_or_raw_f16(&eng->qw4_view, &td, 0u, h->d_model, vc, &ly->dn_in_a) != 0) goto fail;
                 break;
             case SCAR_QW4_SUB_DN_IN_B:
-                if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB || td.rows == 0u || td.cols != h->d_model ||
-                    qw4_bind_mat_blob(p, blen, td.rows, h->d_model, vc, &ly->dn_in_b) != 0) goto fail;
+                if (qw4_bind_mat_or_raw_f16(&eng->qw4_view, &td, 0u, h->d_model, vc, &ly->dn_in_b) != 0) goto fail;
                 break;
             case SCAR_QW4_SUB_DN_CONV1D:
                 if (td.kind != SCAR_QW4_TKIND_RAW_FP16 || qw4_validate_raw_bytes(&eng->qw4_view, &td, 2u, &ly->dn_conv1d) != 0) goto fail;
@@ -1022,12 +1078,10 @@ int scar_qw4_cpu_open(
                     qw4_bind_mat_blob(p, blen, td.rows, h->d_model, vc, &ly->qsa_q) != 0) goto fail;
                 break;
             case SCAR_QW4_SUB_QSA_K_PROJ:
-                if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB || td.rows == 0u || td.cols != h->d_model ||
-                    qw4_bind_mat_blob(p, blen, td.rows, h->d_model, vc, &ly->qsa_k) != 0) goto fail;
+                if (qw4_bind_mat_or_raw_f16(&eng->qw4_view, &td, 0u, h->d_model, vc, &ly->qsa_k) != 0) goto fail;
                 break;
             case SCAR_QW4_SUB_QSA_V_PROJ:
-                if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB || td.rows == 0u || td.cols != h->d_model ||
-                    qw4_bind_mat_blob(p, blen, td.rows, h->d_model, vc, &ly->qsa_v) != 0) goto fail;
+                if (qw4_bind_mat_or_raw_f16(&eng->qw4_view, &td, 0u, h->d_model, vc, &ly->qsa_v) != 0) goto fail;
                 break;
             case SCAR_QW4_SUB_QSA_O_PROJ:
                 if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB || td.rows != h->d_model || td.cols == 0u ||
@@ -1301,29 +1355,29 @@ int scar_qw4_cpu_open(
     uint32_t max_tiles    = max_pad_cols >> 6;
     uint32_t max_sr       = 0u;
     uint32_t max_sp       = 0u;
-    qw4_track_gemv_caps(&eng->embed_tokens.view, &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-    qw4_track_gemv_caps(&eng->lm_head.view,      &max_pad_cols, &max_tiles, &max_sr, &max_sp);
+    qw4_track_gemv_caps(&eng->embed_tokens, &max_pad_cols, &max_tiles, &max_sr, &max_sp);
+    qw4_track_gemv_caps(&eng->lm_head,      &max_pad_cols, &max_tiles, &max_sr, &max_sp);
     for (uint32_t l = 0u; l < h->num_layers; ++l) {
         const Qw4CpuLayer* ly = &eng->layers[l];
-        if (ly->dn_in_qkv.present)   qw4_track_gemv_caps(&ly->dn_in_qkv.view,   &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-        if (ly->dn_in_z.present)     qw4_track_gemv_caps(&ly->dn_in_z.view,     &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-        if (ly->dn_in_a.present)     qw4_track_gemv_caps(&ly->dn_in_a.view,     &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-        if (ly->dn_in_b.present)     qw4_track_gemv_caps(&ly->dn_in_b.view,     &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-        if (ly->dn_out_proj.present) qw4_track_gemv_caps(&ly->dn_out_proj.view, &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-        if (ly->qsa_q.present)       qw4_track_gemv_caps(&ly->qsa_q.view,       &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-        if (ly->qsa_k.present)       qw4_track_gemv_caps(&ly->qsa_k.view,       &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-        if (ly->qsa_v.present)       qw4_track_gemv_caps(&ly->qsa_v.view,       &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-        if (ly->qsa_o.present)       qw4_track_gemv_caps(&ly->qsa_o.view,       &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-        if (ly->ple_key_proj.present)   qw4_track_gemv_caps(&ly->ple_key_proj.view,   &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-        if (ly->ple_value_proj.present) qw4_track_gemv_caps(&ly->ple_value_proj.view, &max_pad_cols, &max_tiles, &max_sr, &max_sp);
+        qw4_track_gemv_caps(&ly->dn_in_qkv,      &max_pad_cols, &max_tiles, &max_sr, &max_sp);
+        qw4_track_gemv_caps(&ly->dn_in_z,        &max_pad_cols, &max_tiles, &max_sr, &max_sp);
+        qw4_track_gemv_caps(&ly->dn_in_a,        &max_pad_cols, &max_tiles, &max_sr, &max_sp);
+        qw4_track_gemv_caps(&ly->dn_in_b,        &max_pad_cols, &max_tiles, &max_sr, &max_sp);
+        qw4_track_gemv_caps(&ly->dn_out_proj,    &max_pad_cols, &max_tiles, &max_sr, &max_sp);
+        qw4_track_gemv_caps(&ly->qsa_q,          &max_pad_cols, &max_tiles, &max_sr, &max_sp);
+        qw4_track_gemv_caps(&ly->qsa_k,          &max_pad_cols, &max_tiles, &max_sr, &max_sp);
+        qw4_track_gemv_caps(&ly->qsa_v,          &max_pad_cols, &max_tiles, &max_sr, &max_sp);
+        qw4_track_gemv_caps(&ly->qsa_o,          &max_pad_cols, &max_tiles, &max_sr, &max_sp);
+        qw4_track_gemv_caps(&ly->ple_key_proj,   &max_pad_cols, &max_tiles, &max_sr, &max_sp);
+        qw4_track_gemv_caps(&ly->ple_value_proj, &max_pad_cols, &max_tiles, &max_sr, &max_sp);
         if (ly->moe_slab.present) {
             for (uint32_t e = 0u; e < ly->moe_slab.num_experts; ++e) {
-                qw4_track_gemv_caps(&ly->moe_slab.routed_gate_up[e].view, &max_pad_cols, &max_tiles, &max_sr, &max_sp);
-                qw4_track_gemv_caps(&ly->moe_slab.routed_down[e].view,    &max_pad_cols, &max_tiles, &max_sr, &max_sp);
+                qw4_track_gemv_caps(&ly->moe_slab.routed_gate_up[e], &max_pad_cols, &max_tiles, &max_sr, &max_sp);
+                qw4_track_gemv_caps(&ly->moe_slab.routed_down[e],    &max_pad_cols, &max_tiles, &max_sr, &max_sp);
             }
             if (ly->moe_slab.has_shared) {
                 for (uint32_t s = 0u; s < 3u; ++s) {
-                    qw4_track_gemv_caps(&ly->moe_slab.shared[s].view, &max_pad_cols, &max_tiles, &max_sr, &max_sp);
+                    qw4_track_gemv_caps(&ly->moe_slab.shared[s], &max_pad_cols, &max_tiles, &max_sr, &max_sp);
                 }
             }
         }
@@ -1536,9 +1590,9 @@ static int qw4_run_scache_mh_layer(
     float* v_raw  = eng->work_c; /* [kv_out] */
     float* y_o_in = eng->work_d; /* [o_in] */
 
-    if (qw4_cpu_block_gemv_with_scratch_f32(&ly->qsa_q.view, x_norm, q_raw, &eng->gemv_scratch) != 0 ||
-        qw4_cpu_block_gemv_with_scratch_f32(&ly->qsa_k.view, x_norm, k_raw, &eng->gemv_scratch) != 0 ||
-        qw4_cpu_block_gemv_with_scratch_f32(&ly->qsa_v.view, x_norm, v_raw, &eng->gemv_scratch) != 0) {
+    if (qw4_mat_gemv_f32(&ly->qsa_q, x_norm, q_raw, &eng->gemv_scratch) != 0 ||
+        qw4_mat_gemv_f32(&ly->qsa_k, x_norm, k_raw, &eng->gemv_scratch) != 0 ||
+        qw4_mat_gemv_f32(&ly->qsa_v, x_norm, v_raw, &eng->gemv_scratch) != 0) {
         return -1;
     }
 
@@ -1827,7 +1881,7 @@ static int qw4_run_scache_mh_layer(
             y_o_in[idx] = scar_clamp_f64_to_f32((double)y_o_in[idx] * g);
         }
     }
-    return qw4_cpu_block_gemv_with_scratch_f32(&ly->qsa_o.view, y_o_in, out_y, &eng->gemv_scratch);
+    return qw4_mat_gemv_f32(&ly->qsa_o, y_o_in, out_y, &eng->gemv_scratch);
 }
 
 static int qw4_run_deltanet_layer(
@@ -1842,13 +1896,13 @@ static int qw4_run_deltanet_layer(
     float* b_v = eng->work_c + ly->dn_num_v_heads; /* [nv] */
     float* o_v = eng->work_d; /* [v_total] */
 
-    if (qw4_cpu_block_gemv_with_scratch_f32(&ly->dn_in_qkv.view, x_norm, qkv, &eng->gemv_scratch) != 0 ||
-        qw4_cpu_block_gemv_with_scratch_f32(&ly->dn_in_a.view, x_norm, a_v, &eng->gemv_scratch) != 0 ||
-        qw4_cpu_block_gemv_with_scratch_f32(&ly->dn_in_b.view, x_norm, b_v, &eng->gemv_scratch) != 0) {
+    if (qw4_mat_gemv_f32(&ly->dn_in_qkv, x_norm, qkv, &eng->gemv_scratch) != 0 ||
+        qw4_mat_gemv_f32(&ly->dn_in_a, x_norm, a_v, &eng->gemv_scratch) != 0 ||
+        qw4_mat_gemv_f32(&ly->dn_in_b, x_norm, b_v, &eng->gemv_scratch) != 0) {
         return -1;
     }
     if (ly->dn_in_z.present) {
-        if (qw4_cpu_block_gemv_with_scratch_f32(&ly->dn_in_z.view, x_norm, z, &eng->gemv_scratch) != 0) return -1;
+        if (qw4_mat_gemv_f32(&ly->dn_in_z, x_norm, z, &eng->gemv_scratch) != 0) return -1;
     }
 
     /* Circular depthwise conv1d + C^1 algebraic gate */
@@ -1937,7 +1991,7 @@ static int qw4_run_deltanet_layer(
         }
         if (kd > 256u) { free(qp); free(kp); }
     }
-    return qw4_cpu_block_gemv_with_scratch_f32(&ly->dn_out_proj.view, o_v, out_y, &eng->gemv_scratch);
+    return qw4_mat_gemv_f32(&ly->dn_out_proj, o_v, out_y, &eng->gemv_scratch);
 }
 
 static int qw4_run_moe_layer(
@@ -1993,13 +2047,13 @@ static int qw4_run_moe_layer(
         float w = top_w[k];
         if (!(w > 0.0f)) continue;
         uint32_t eid = top_ids[k];
-        if (qw4_cpu_block_gemv_with_scratch_f32(&ly->moe_slab.routed_gate_up[eid].view, x_norm, gu_buf, &eng->gemv_scratch) != 0) return -1;
+        if (qw4_mat_gemv_f32(&ly->moe_slab.routed_gate_up[eid], x_norm, gu_buf, &eng->gemv_scratch) != 0) return -1;
         for (uint32_t i = 0u; i < inter; ++i) {
             float g = scar_core_sanitize_f32(gu_buf[i]);
             float u = scar_core_sanitize_f32(gu_buf[inter + i]);
             act_buf[i] = scar_clamp_f64_to_f32((double)scar_core_c1_x_logistic_f32(g) * (double)u);
         }
-        if (qw4_cpu_block_gemv_with_scratch_f32(&ly->moe_slab.routed_down[eid].view, act_buf, exp_out, &eng->gemv_scratch) != 0) return -1;
+        if (qw4_mat_gemv_f32(&ly->moe_slab.routed_down[eid], act_buf, exp_out, &eng->gemv_scratch) != 0) return -1;
         for (uint32_t c = 0u; c < D; ++c) {
             out_y[c] = scar_clamp_f64_to_f32((double)out_y[c] + (double)w * (double)exp_out[c]);
         }
@@ -2014,8 +2068,8 @@ static int qw4_run_moe_layer(
             sg = scar_core_c1_logistic_f32(dot_sg);
         }
         const uint32_t si = ly->moe_slab.sh_inter;
-        if (qw4_cpu_block_gemv_with_scratch_f32(&ly->moe_slab.shared[0].view, x_norm, gu_buf, &eng->gemv_scratch) != 0 ||
-            qw4_cpu_block_gemv_with_scratch_f32(&ly->moe_slab.shared[1].view, x_norm, gu_buf + si, &eng->gemv_scratch) != 0) {
+        if (qw4_mat_gemv_f32(&ly->moe_slab.shared[0], x_norm, gu_buf, &eng->gemv_scratch) != 0 ||
+            qw4_mat_gemv_f32(&ly->moe_slab.shared[1], x_norm, gu_buf + si, &eng->gemv_scratch) != 0) {
             return -1;
         }
         for (uint32_t i = 0u; i < si; ++i) {
@@ -2023,7 +2077,7 @@ static int qw4_run_moe_layer(
             float u = scar_core_sanitize_f32(gu_buf[si + i]);
             act_buf[i] = scar_clamp_f64_to_f32((double)scar_core_c1_x_logistic_f32(g) * (double)u);
         }
-        if (qw4_cpu_block_gemv_with_scratch_f32(&ly->moe_slab.shared[2].view, act_buf, exp_out, &eng->gemv_scratch) != 0) return -1;
+        if (qw4_mat_gemv_f32(&ly->moe_slab.shared[2], act_buf, exp_out, &eng->gemv_scratch) != 0) return -1;
         for (uint32_t c = 0u; c < D; ++c) {
             out_y[c] = scar_clamp_f64_to_f32((double)out_y[c] + (double)sg * (double)exp_out[c]);
         }
@@ -2042,8 +2096,8 @@ static int qw4_run_ple_engram(ScarQw4CpuEngine* eng, Qw4CpuLayer* ly, const uint
 
     if (scar_qw4_decode_engram_step_f32(ev, ple_hist, e_cat) != 0) return -1;
 
-    if (qw4_cpu_block_gemv_with_scratch_f32(&ly->ple_key_proj.view, e_cat, k_ple, &eng->gemv_scratch) != 0 ||
-        qw4_cpu_block_gemv_with_scratch_f32(&ly->ple_value_proj.view, e_cat, v_ple, &eng->gemv_scratch) != 0) {
+    if (qw4_mat_gemv_f32(&ly->ple_key_proj, e_cat, k_ple, &eng->gemv_scratch) != 0 ||
+        qw4_mat_gemv_f32(&ly->ple_value_proj, e_cat, v_ple, &eng->gemv_scratch) != 0) {
         return -1;
     }
 
@@ -2292,7 +2346,7 @@ int scar_qw4_cpu_step_token_ex(
                 memcpy(eng->x_norm, eng->x_in, (size_t)D * sizeof(float));
             }
         }
-        if (qw4_cpu_block_gemv_with_scratch_f32(&eng->lm_head.view, eng->x_norm, eng->logits_buf, &eng->gemv_scratch) != 0) return -1;
+        if (qw4_mat_gemv_f32(&eng->lm_head, eng->x_norm, eng->logits_buf, &eng->gemv_scratch) != 0) return -1;
         memcpy(eng->ple_tok_hist, commit_ple_hist, sizeof(eng->ple_tok_hist));
         if (out_logits_opt != NULL) {
             memcpy(out_logits_opt, eng->logits_buf, (size_t)V * sizeof(float));

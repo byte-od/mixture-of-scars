@@ -1,6 +1,6 @@
 # Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`127` Estado 1 + `28` Estado 2 = `155` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`131` Estado 1 + `28` Estado 2 = `159` símbolos (`0` Estado 3)**
 
 ## Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
@@ -133,7 +133,11 @@
 | `scar_test_qw4_encode_mat` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Codificador de matriz `SC2DSCAR v2` estendido de teste compartilhado por Gate 29 e Gate 27 |
 | `scar_test_qw4_build_full_fixture` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Construtor de bundle sintético completo Qwen4-SCache (DeltaNet+SCache+MoE+HC4+PLE+BPE+`.uscar v2`) compartilhado por Gate 29 e Gate 27 |
 | `scar_test_qw4_build_full_fixture_ex` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Construtor parametrizado (`FINAL_NORM` ou `FINAL_HC` raiz `lowrank=5*D` sem `FINAL_NORM`) compartilhado por `scar_qw4_test_fixture.h`, Gate 29 e Gate 27 |
-| `scar_test_qw4_build_full_fixture_custom` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Construtor parametrizado (`FINAL_HC`, `moe_inter`, `top_k`, `include_moe`) compartilhado por `scar_qw4_test_fixture.h` e Gate 27f (Metal MoE LRU) |
+| `SCAR_TEST_QW4_FIX_FINAL_HC` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Bitmask flag `1` de fixture Qwen4-SCache: emite `FINAL_HC` raiz (`lowrank=5*D`) sem `FINAL_NORM` |
+| `SCAR_TEST_QW4_FIX_RAW_F16_T2` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Bitmask flag `2` de fixture Qwen4-SCache: promove projeções da allowlist Wave T2 para `RAW_FP16` |
+| `SCAR_TEST_QW4_FIX_BAD_RAW_F16_QKV` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Bitmask flag `4` adversarial: força `RAW_FP16` em `DN_IN_QKV` fora da allowlist (deve ser rejeitado fail-closed) |
+| `SCAR_TEST_QW4_FIX_BAD_NAN_F16` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Bitmask flag `8` adversarial: injeta `0x7E00` (`qNaN`) em `DN_IN_A` `RAW_FP16` (deve ser rejeitado fail-closed) |
+| `scar_test_qw4_build_full_fixture_custom` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Construtor parametrizado (`SCAR_TEST_QW4_FIX_*` bitmask, `moe_inter`, `top_k`, `include_moe`) compartilhado por `scar_qw4_test_fixture.h`, Gate 29 (`test_c99_phase0.c`) e Gate 27 (`test_metal_phase1.mm`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

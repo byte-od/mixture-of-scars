@@ -1,6 +1,6 @@
 # Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`200` Estado 1 + `32` Estado 2 = `232` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`201` Estado 1 + `32` Estado 2 = `233` símbolos (`0` Estado 3)**
 
 ## Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
@@ -161,6 +161,7 @@
 | `scar_bpe_token_bytes` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Consulta O(1) de bytes por `token_id` em `ScarBpeView` (`scar_qw4_containers.c` + `scar-qw4-convert` + testes) |
 | `scar_safetensors_dtype_bytes` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Largura em bytes dos dtypes `safetensors` (`scar_safetensors.c` + testes) |
 | `scar_qw4_make_tensor_id` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Mapeamento bijetivo não-nulo `(layer_idx, sub_id) -> uint32_t tensor_id` |
+| `scar_qw4_sub_allows_raw_f16_mat` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Allowlist canônica fail-closed dos 4 `sub_id` (`DN_IN_{A,B}`, `QSA_{K,V}_PROJ`) elegíveis a `RAW_FP16` dual (`scar-qw4-convert` + C99 + Metal + testes) |
 | `ScarMoeSlabEntryInput` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Entrada de blob `SC2DSCAR v2` para empacotamento em `LayerMoESlab` contíguo |
 | `scar_qw4_pack_moe_slab_to_buf` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Empacotador `< 2 GiB` 64B-alinhado + auto-validador de `LayerMoESlab` (`scar_qw4_containers.c` + `scar-qw4-convert` + testes) |
 | `ScarEngramStreamWriter` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Escritor streaming atômico 64-bit `SCARENG1` (`O_EXCL`/`O_NOFOLLOW` + CRC32 incremental + `fsync` + `rename`) |

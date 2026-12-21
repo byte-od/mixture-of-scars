@@ -9093,6 +9093,115 @@ static int test_t24_sc2dscar_v2_extended_encoder(void) {
             CHECK(scar_sci2d_encode_extended_to_buf(src, R, C, &badc, (uint8_t*)src, N * sizeof(float)) == 0u,
                   "T24(3f) src/dst aliasing rejected");
         }
+
+        /* 3g. Wave T2 Regression: MSE-optimal 5-point INT4_BLK64 clipping beats absmax on outlier-heavy blocks
+         * AND stays 100% finite/non-NaN under mixed NaN/+Inf/-FLT_MAX/subnormal + partial valid < 64 + FP16 underflow! */
+        {
+            const uint32_t MR = 64u, MC = 64u;
+            const size_t MN = (size_t)MR * (size_t)MC;
+            float* m_in  = (float*)calloc(MN, sizeof(float));
+            float* m_dec = (float*)calloc(MN, sizeof(float));
+            CHECK(m_in && m_dec, "T24(3g) alloc");
+            /* Every row r AND every col c has amax == 1.0f (diagonal +-1.0f outlier), so bilateral Ruiz
+             * equilibration is exact identity (1.0 * 2^0) and 5-point clipping genuinely fires on all 64 rows! */
+            for (uint32_t r = 0u; r < MR; ++r) {
+                for (uint32_t c = 0u; c < MC; ++c) {
+                    if (c == r) {
+                        m_in[r * MC + c] = (r & 1u) ? -1.0f : 1.0f;
+                    } else {
+                        float sgn = ((c + r) & 1u) ? -1.0f : 1.0f;
+                        m_in[r * MC + c] = sgn * (0.34f + 0.003f * (float)((r + c) % 12u));
+                    }
+                }
+            }
+            ScarSci2DExtConfig mcfg;
+            scar_sci2d_default_ext_config(&mcfg, SCAR_SCI2D_CODEC_INT4_BLK64);
+            mcfg.use_fp16_scales = 1u;
+            size_t mneed = scar_sci2d_encode_extended_to_buf(m_in, MR, MC, &mcfg, NULL, 0u);
+            uint8_t* mb = (uint8_t*)malloc(mneed);
+            CHECK(mb != NULL, "T24(3g) blob");
+            size_t mw = scar_sci2d_encode_extended_to_buf(m_in, MR, MC, &mcfg, mb, mneed);
+            CHECK(mw > 128u && scar_sci2d_decode_from_buf(mb, mw, NULL, m_dec, MN, NULL, NULL) == MN,
+                  "T24(3g) MSE INT4_BLK64 decode ok");
+            const double sc_abs_f16 = (double)scar_f16_bits_to_f32(scar_core_f32_to_f16_pos_scale_bits(1.0f / 7.0f));
+            double mse_t2 = 0.0, mse_abs = 0.0;
+            uint32_t clipped_rows = 0u;
+            for (uint32_t r = 0u; r < MR; ++r) {
+                if (fabsf(m_dec[r * MC + r]) < 0.97f) clipped_rows++;
+                for (uint32_t c = 0u; c < MC; ++c) {
+                    double x = (double)m_in[r * MC + c];
+                    double d_t2 = x - (double)m_dec[r * MC + c];
+                    mse_t2 += d_t2 * d_t2;
+                    double qv = x / sc_abs_f16;
+                    int qi = (int)(qv >= 0.0 ? (qv + 0.5) : (qv - 0.5));
+                    if (qi > 7) qi = 7;
+                    if (qi < -7) qi = -7;
+                    double d_ab = x - (double)qi * sc_abs_f16;
+                    mse_abs += d_ab * d_ab;
+                }
+            }
+            CHECK(clipped_rows == MR && mse_t2 < mse_abs,
+                  "T24(3g) 5-point MSE clipping genuinely fired on all 64 identity-Ruiz rows and strictly beat absmax MSE");
+            free(mb); free(m_in); free(m_dec);
+
+            /* Identity-Ruiz 2x128 block-diagonal (1.0f + 1e-42f subnormal blocks) under use_fp16_scales=1:
+             * every row/col has amax == 1.0f so Ruiz is exact identity, forcing off-diagonal 1e-42f blocks
+             * straight into scar_ext_quant_int4_blk64's !found FP16-underflow zero-flush path! */
+            {
+                const uint32_t SR = 2u, SC = 128u;
+                const size_t SN = (size_t)SR * (size_t)SC;
+                float s_in[2u * 128u], s_dec[2u * 128u];
+                for (uint32_t r = 0u; r < SR; ++r) {
+                    for (uint32_t c = 0u; c < SC; ++c) {
+                        int in_unit_blk = ((r == 0u && c < 64u) || (r == 1u && c >= 64u));
+                        float mag = in_unit_blk ? 1.0f : 1.0e-42f;
+                        s_in[r * SC + c] = ((r + c) & 1u) ? -mag : mag;
+                    }
+                }
+                ScarSci2DExtConfig scfg;
+                scar_sci2d_default_ext_config(&scfg, SCAR_SCI2D_CODEC_INT4_BLK64);
+                scfg.use_fp16_scales = 1u;
+                size_t sneed = scar_sci2d_encode_extended_to_buf(s_in, SR, SC, &scfg, NULL, 0u);
+                uint8_t* sb = (uint8_t*)malloc(sneed);
+                CHECK(sb != NULL, "T24(3g) subnormal blob");
+                size_t sw = scar_sci2d_encode_extended_to_buf(s_in, SR, SC, &scfg, sb, sneed);
+                CHECK(sw > 128u && scar_sci2d_decode_from_buf(sb, sw, NULL, s_dec, SN, NULL, NULL) == SN,
+                      "T24(3g) subnormal FP16-underflow INT4_BLK64 decode ok");
+                for (uint32_t r = 0u; r < SR; ++r) {
+                    for (uint32_t c = 0u; c < SC; ++c) {
+                        float v = s_dec[r * SC + c];
+                        int in_unit_blk = ((r == 0u && c < 64u) || (r == 1u && c >= 64u));
+                        CHECK(isfinite(v), "T24(3g) subnormal finite");
+                        if (!in_unit_blk) {
+                            CHECK(v == 0.0f, "T24(3g) subnormal FP16-underflow clean zero-flush");
+                        } else {
+                            CHECK(fabsf(v) > 0.9f, "T24(3g) unit block preserved");
+                        }
+                    }
+                }
+                free(sb);
+            }
+
+            /* Extreme IEEE-754 mix (NaN + +-FLT_MAX + subnormal + partial valid=37 < 64) with FP32 scales */
+            const uint32_t ER = 2u, EC = 37u;
+            const size_t EN = (size_t)ER * (size_t)EC;
+            float* e_in  = (float*)calloc(EN, sizeof(float));
+            float* e_dec = (float*)calloc(EN, sizeof(float));
+            CHECK(e_in && e_dec, "T24(3g) extreme alloc");
+            e_in[0] = FLT_MAX; e_in[1] = -FLT_MAX; e_in[2] = (float)NAN; e_in[3] = 1.0e-42f;
+            e_in[EC + 0u] = (float)INFINITY; e_in[EC + 1u] = -(float)INFINITY; e_in[EC + 2u] = 1.0f;
+            ScarSci2DExtConfig ecfg;
+            scar_sci2d_default_ext_config(&ecfg, SCAR_SCI2D_CODEC_INT4_BLK64);
+            ecfg.use_fp16_scales = 0u;
+            size_t eneed = scar_sci2d_encode_extended_to_buf(e_in, ER, EC, &ecfg, NULL, 0u);
+            uint8_t* eb = (uint8_t*)malloc(eneed);
+            CHECK(eb != NULL, "T24(3g) extreme blob");
+            size_t ew = scar_sci2d_encode_extended_to_buf(e_in, ER, EC, &ecfg, eb, eneed);
+            CHECK(ew > 128u && scar_sci2d_decode_from_buf(eb, ew, NULL, e_dec, EN, NULL, NULL) == EN,
+                  "T24(3g) extreme mixed NaN/Inf/FLT_MAX/subnormal INT4_BLK64 decode ok");
+            for (size_t i = 0u; i < EN; ++i) CHECK(isfinite(e_dec[i]), "T24(3g) extreme finite");
+            free(eb); free(e_in); free(e_dec);
+        }
         free(src); free(dec);
     }
 

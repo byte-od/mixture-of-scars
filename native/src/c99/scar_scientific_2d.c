@@ -2109,6 +2109,15 @@ static inline uint16_t scar_ext_scale_to_f16(float sc, float* out_sc_q) {
     return sc_h;
 }
 
+/* Exact odd-symmetric INT4 rounding in [-7, +7] (preserves quant(-x) == -quant(x) for INT4_SCAR sign-folding). */
+static inline int scar_ext_round_int4_sym(double v) {
+    if (!scar_isfinite_f64(v)) return 0;
+    if (v >  7.0) return  7;
+    if (v < -7.0) return -7;
+    return (int)(v >= 0.0 ? (v + 0.5) : (v - 0.5));
+}
+
+/* Scale-invariant 5-point MSE-optimal symmetric INT4 Block-64 quantizer (zero format change, guaranteed MSE <= absmax). */
 static inline void scar_ext_quant_int4_blk64(
     const float blk[64],
     uint32_t valid,
@@ -2118,9 +2127,13 @@ static inline void scar_ext_quant_int4_blk64(
     uint16_t* out_sc_f16,
     float* out_rec_opt
 ) {
+    if (valid > 64u) valid = 64u;
+    double b_clean[64];
     double amax = 0.0;
     for (uint32_t i = 0u; i < valid; ++i) {
-        double av = fabs((double)blk[i]);
+        double v = (double)scar_core_sanitize_f32(blk[i]);
+        b_clean[i] = v;
+        double av = fabs(v);
         if (av > amax) amax = av;
     }
     if (!(amax > 0.0) || !scar_isfinite_f64(amax)) {
@@ -2130,43 +2143,72 @@ static inline void scar_ext_quant_int4_blk64(
         if (out_rec_opt) memset(out_rec_opt, 0, 64u * sizeof(float));
         return;
     }
-    double sc_d = amax / 7.0;
-    float sc_eff = scar_clamp_f64_to_f32(sc_d);
-    if (use_fp16_sc) {
-        uint16_t sc_h = scar_ext_scale_to_f16(sc_eff, &sc_eff);
-        if (out_sc_f16) *out_sc_f16 = sc_h;
+
+    /* Normalize lanes by inv_amax so |u_norm[i]| <= 1.0 (100% immune to FP64 MSE overflow/underflow across 1e-42..FLT_MAX). */
+    const double inv_amax = 1.0 / amax;
+    double u_norm[64];
+    for (uint32_t i = 0u; i < valid; ++i) {
+        u_norm[i] = b_clean[i] * inv_amax;
     }
-    if (!(sc_eff > 0.0f) || !scar_isfinite_f32(sc_eff)) {
+
+    static const double k_clip_ratios[5] = { 1.00, 0.96, 0.92, 0.88, 0.84 };
+    int      found       = 0;
+    double   best_mse    = 0.0;
+    float    best_sc_eff = 0.0f;
+    uint16_t best_sc_h   = 0u;
+    float    prev_sc_eff = -1.0f;
+    int8_t   best_q[64];
+    memset(best_q, 0, sizeof(best_q));
+
+    for (int ci = 0; ci < 5; ++ci) {
+        double sc_d = (amax * k_clip_ratios[ci]) / 7.0;
+        float sc_eff = scar_clamp_f64_to_f32(sc_d);
+        uint16_t sc_h = 0u;
+        if (use_fp16_sc) {
+            sc_h = scar_ext_scale_to_f16(sc_eff, &sc_eff);
+        }
+        if (!(sc_eff > 0.0f) || !scar_isfinite_f32(sc_eff)) continue;
+        if (found && sc_eff == prev_sc_eff) continue;
+        prev_sc_eff = sc_eff;
+
+        const double inv_sc = 1.0 / (double)sc_eff;
+        const double s_u    = (double)sc_eff * inv_amax;
+        int8_t cand_q[64];
+        double mse = 0.0;
+        for (uint32_t i = 0u; i < valid; ++i) {
+            int qi = scar_ext_round_int4_sym(b_clean[i] * inv_sc);
+            cand_q[i] = (int8_t)qi;
+            double diff = u_norm[i] - (double)qi * s_u;
+            mse += diff * diff;
+        }
+        if (scar_isfinite_f64(mse) && (!found || mse < best_mse)) {
+            found       = 1;
+            best_mse    = mse;
+            best_sc_eff = sc_eff;
+            best_sc_h   = sc_h;
+            memcpy(best_q, cand_q, (size_t)valid);
+        }
+    }
+
+    if (!found) {
         memset(out_codes32, 0, 32u);
         if (out_sc_f32) *out_sc_f32 = 0.0f;
         if (out_sc_f16) *out_sc_f16 = 0u;
         if (out_rec_opt) memset(out_rec_opt, 0, 64u * sizeof(float));
         return;
     }
-    if (out_sc_f32) *out_sc_f32 = sc_eff;
-    double inv_sc = 1.0 / (double)sc_eff;
+
+    if (out_sc_f32) *out_sc_f32 = best_sc_eff;
+    if (use_fp16_sc && out_sc_f16) *out_sc_f16 = best_sc_h;
     for (uint32_t j = 0u; j < 32u; ++j) {
         uint32_t i0 = j * 2u;
         uint32_t i1 = i0 + 1u;
-        int q0 = 0, q1 = 0;
-        if (i0 < valid) {
-            double v0 = (double)blk[i0] * inv_sc;
-            if (!scar_isfinite_f64(v0)) v0 = 0.0;
-            else if (v0 > 7.0) v0 = 7.0;
-            else if (v0 < -7.0) v0 = -7.0;
-            q0 = (int)(v0 >= 0.0 ? (v0 + 0.5) : (v0 - 0.5));
-        }
-        if (i1 < valid) {
-            double v1 = (double)blk[i1] * inv_sc;
-            if (!scar_isfinite_f64(v1)) v1 = 0.0;
-            else if (v1 > 7.0) v1 = 7.0;
-            else if (v1 < -7.0) v1 = -7.0;
-            q1 = (int)(v1 >= 0.0 ? (v1 + 0.5) : (v1 - 0.5));
-        }
+        int q0 = (i0 < valid) ? (int)best_q[i0] : 0;
+        int q1 = (i1 < valid) ? (int)best_q[i1] : 0;
         out_codes32[j] = scar_core_int4_pack_pair_u8(q0, q1);
         if (out_rec_opt != NULL) {
-            out_rec_opt[i0] = (float)((double)q0 * (double)sc_eff);
-            out_rec_opt[i1] = (float)((double)q1 * (double)sc_eff);
+            out_rec_opt[i0] = (i0 < valid) ? scar_clamp_f64_to_f32((double)q0 * (double)best_sc_eff) : 0.0f;
+            out_rec_opt[i1] = (i1 < valid) ? scar_clamp_f64_to_f32((double)q1 * (double)best_sc_eff) : 0.0f;
         }
     }
 }

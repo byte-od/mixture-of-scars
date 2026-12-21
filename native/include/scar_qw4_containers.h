@@ -107,6 +107,15 @@ static inline uint32_t scar_qw4_make_tensor_id(uint32_t layer_idx, uint32_t sub_
     return ((layer_idx + 1u) << 16) | sub_id;
 }
 
+/* Single-source Tier-2 allowlist of dense matrix sub-IDs that support dual SC2D_BLOB | RAW_FP16 encoding
+ * (shared fail-closed by scar-qw4-convert, C99 engine, and Apple Metal engine). */
+static inline int scar_qw4_sub_allows_raw_f16_mat(uint32_t sub_id) {
+    return (sub_id == SCAR_QW4_SUB_DN_IN_A ||
+            sub_id == SCAR_QW4_SUB_DN_IN_B ||
+            sub_id == SCAR_QW4_SUB_QSA_K_PROJ ||
+            sub_id == SCAR_QW4_SUB_QSA_V_PROJ) ? 1 : 0;
+}
+
 typedef struct {
     char     magic[8];          /* "SCARQW41" */
     uint32_t version;           /* 1 */

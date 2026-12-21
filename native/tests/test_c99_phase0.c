@@ -12145,6 +12145,55 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
                    scar_qw4_validate_qsa_gqa_geom(64u, 256u, 32u, 32u, 128u, 64u, 0u, NULL, NULL, NULL, NULL, NULL, NULL) != 0 &&
                    scar_qw4_validate_qsa_gqa_geom(2048u, 4096u, 2048u, 2048u, 4096u, 2048u, 2048u, NULL, NULL, NULL, NULL, NULL, NULL) != 0,
                    "Gate 29: validate_qsa_gqa_geom failed to reject invalid norms/head_dim");
+        /* Wave T2 C99 cross-platform regression: RAW_FP16 allowlist + dual-kind decode/prefill + fail-closed rejections */
+        {
+            char p_t2m[512], p_t2e[512], p_t2b[512], p_t2u[512], p_bad_qkv[512], p_bad_nan[512];
+            int pid_t2 = (int)getpid();
+            CHECK_TRUE(scar_fmt_tmp_path(p_t2m, sizeof(p_t2m), "g29_t2_mod_%d.qw4.scar", pid_t2) == 0 &&
+                       scar_fmt_tmp_path(p_t2e, sizeof(p_t2e), "g29_t2_eng_%d.eng.scar", pid_t2) == 0 &&
+                       scar_fmt_tmp_path(p_t2b, sizeof(p_t2b), "g29_t2_bpe_%d.bpe.scar", pid_t2) == 0 &&
+                       scar_fmt_tmp_path(p_t2u, sizeof(p_t2u), "g29_t2_usc_%d.uscar",    pid_t2) == 0 &&
+                       scar_fmt_tmp_path(p_bad_qkv, sizeof(p_bad_qkv), "g29_t2_bqkv_%d.qw4.scar", pid_t2) == 0 &&
+                       scar_fmt_tmp_path(p_bad_nan, sizeof(p_bad_nan), "g29_t2_bnan_%d.qw4.scar", pid_t2) == 0,
+                       "Gate 29 T2: tmp path fmt");
+            uint64_t ch_t2 = 0ULL;
+            CHECK_TRUE(scar_test_qw4_build_full_fixture_custom(
+                           p_t2m, p_t2e, p_t2b, p_t2u, &ch_t2,
+                           SCAR_TEST_QW4_FIX_FINAL_HC | SCAR_TEST_QW4_FIX_RAW_F16_T2, 64u, 2u, 1) == 0 &&
+                       scar_test_qw4_build_full_fixture_custom(
+                           p_bad_qkv, NULL, NULL, NULL, NULL, SCAR_TEST_QW4_FIX_BAD_RAW_F16_QKV, 64u, 2u, 1) == 0 &&
+                       scar_test_qw4_build_full_fixture_custom(
+                           p_bad_nan, NULL, NULL, NULL, NULL, SCAR_TEST_QW4_FIX_BAD_NAN_F16, 64u, 2u, 1) == 0,
+                       "Gate 29 T2: fixture build");
+            ScarQw4EngineConfig cfg_t2;
+            scar_qw4_default_engine_config(&cfg_t2);
+            ScarQw4CpuEngine *e_t2 = NULL, *e_bq = NULL, *e_bn = NULL;
+            CHECK_TRUE(scar_qw4_cpu_open(p_t2m, p_t2e, p_t2b, p_t2u, &cfg_t2, &e_t2) == 0 && e_t2 != NULL &&
+                       scar_qw4_cpu_open(p_bad_qkv, NULL, NULL, NULL, &cfg_t2, &e_bq) != 0 && e_bq == NULL &&
+                       scar_qw4_cpu_open(p_bad_nan, NULL, NULL, NULL, &cfg_t2, &e_bn) != 0 && e_bn == NULL,
+                       "Gate 29 T2: C99 RAW_FP16 open & fail-closed rejection");
+            uint32_t toks_t2[4] = { 5u, 17u, 42u, 9u };
+            float l_seq[128], l_pre[128];
+            ScarQw4StepMetrics ms_t2 = {0}, mp_t2 = {0};
+            for (int i = 0; i < 4; ++i) {
+                CHECK_TRUE(scar_qw4_cpu_step_token(e_t2, toks_t2[i], l_seq, &ms_t2) == 0 && ms_t2.delta_bytes == 0,
+                           "Gate 29 T2: C99 step_token");
+            }
+            CHECK_TRUE(scar_qw4_cpu_reset_state(e_t2) == 0 &&
+                       scar_qw4_cpu_prefill_tokens(e_t2, toks_t2, 4u, 0u, l_pre, &mp_t2) == 0 &&
+                       mp_t2.delta_bytes == 0 &&
+                       ms_t2.chosen_token == mp_t2.chosen_token &&
+                       scar_test_cos_strict_f64(l_seq, l_pre, 128u) > 0.999999 &&
+                       scar_qw4_sub_allows_raw_f16_mat(SCAR_QW4_SUB_DN_IN_A) == 1 &&
+                       scar_qw4_sub_allows_raw_f16_mat(SCAR_QW4_SUB_DN_IN_B) == 1 &&
+                       scar_qw4_sub_allows_raw_f16_mat(SCAR_QW4_SUB_QSA_K_PROJ) == 1 &&
+                       scar_qw4_sub_allows_raw_f16_mat(SCAR_QW4_SUB_QSA_V_PROJ) == 1 &&
+                       scar_qw4_sub_allows_raw_f16_mat(SCAR_QW4_SUB_DN_IN_QKV) == 0,
+                       "Gate 29 T2: C99 RAW_FP16 step==prefill parity & allowlist");
+            scar_qw4_cpu_close(e_t2);
+            unlink(p_t2m); unlink(p_t2e); unlink(p_t2b); unlink(p_t2u);
+            unlink(p_bad_qkv); unlink(p_bad_nan);
+        }
     }
 
     /* 3. scar-qw4-infer CLI --self-test & adversarial rejections */

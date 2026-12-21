@@ -44,24 +44,6 @@ namespace {
 
 static void scar_qw4_metal_anchor_symbol(void) {}
 
-struct Qw4MtlMatSlot {
-    bool                   present = false;
-    id<MTLBuffer>          buf     = nil;
-    NSUInteger             rel_off = 0u;
-    ScarGpuBlockGemvParams gp      = {};
-    uint32_t               rows    = 0u;
-    uint32_t               cols    = 0u;
-
-    void clear() {
-        present = false;
-        buf     = nil;
-        rel_off = 0u;
-        memset(&gp, 0, sizeof(gp));
-        rows = 0u;
-        cols = 0u;
-    }
-};
-
 struct Qw4MtlRawSlot {
     bool          present = false;
     id<MTLBuffer> buf     = nil;
@@ -75,6 +57,36 @@ struct Qw4MtlRawSlot {
         rel_off = 0u;
         rows    = 0u;
         cols    = 0u;
+    }
+};
+
+struct Qw4MtlMatSlot {
+    bool                   present    = false;
+    bool                   is_raw_f16 = false;
+    id<MTLBuffer>          buf        = nil;
+    NSUInteger             rel_off    = 0u;
+    ScarGpuBlockGemvParams gp         = {};
+    uint32_t               rows       = 0u;
+    uint32_t               cols       = 0u;
+
+    Qw4MtlRawSlot as_raw_slot() const {
+        Qw4MtlRawSlot rw;
+        rw.present = present;
+        rw.buf     = buf;
+        rw.rel_off = rel_off;
+        rw.rows    = rows;
+        rw.cols    = cols;
+        return rw;
+    }
+
+    void clear() {
+        present    = false;
+        is_raw_f16 = false;
+        buf        = nil;
+        rel_off    = 0u;
+        memset(&gp, 0, sizeof(gp));
+        rows = 0u;
+        cols = 0u;
     }
 };
 
@@ -217,12 +229,13 @@ static int qw4_bind_mtl_mat(
     id<MTLBuffer> mb = nil;
     NSUInteger roff = 0u;
     if (scar_metal_zc_resolve(zc, file_off, blen, &mb, &roff) != 0) return -1;
-    out_slot->present = true;
-    out_slot->buf     = mb;
-    out_slot->rel_off = roff;
-    out_slot->gp      = gp;
-    out_slot->rows    = bv.rows;
-    out_slot->cols    = bv.cols;
+    out_slot->present    = true;
+    out_slot->is_raw_f16 = false;
+    out_slot->buf        = mb;
+    out_slot->rel_off    = roff;
+    out_slot->gp         = gp;
+    out_slot->rows       = bv.rows;
+    out_slot->cols       = bv.cols;
     return 0;
 }
 
@@ -264,6 +277,38 @@ static int qw4_bind_mtl_raw(
     out_slot->rows    = rows;
     out_slot->cols    = cols;
     return 0;
+}
+
+/* Single-source dual SC2D_BLOB | RAW_FP16 Metal matrix slot binder (RAW_FP16 restricted strictly to scar_qw4_sub_allows_raw_f16_mat). */
+static int qw4_bind_mtl_mat_or_raw_f16(
+    const ScarMetalZeroCopyFile* zc,
+    const ScarQw4TensorDescV1& td,
+    uint32_t exp_rows,
+    uint32_t exp_cols,
+    int verify_crc,
+    Qw4MtlMatSlot* out_slot
+) {
+    if (zc == nullptr || out_slot == nullptr || out_slot->present) return -1;
+    if (td.rows == 0u || td.cols == 0u) return -1;
+    if ((exp_rows != 0u && td.rows != exp_rows) || (exp_cols != 0u && td.cols != exp_cols)) return -1;
+    const size_t off  = (size_t)td.byte_offset;
+    const size_t blen = (size_t)td.byte_len;
+    if (td.kind == SCAR_QW4_TKIND_SC2D_BLOB) {
+        return qw4_bind_mtl_mat(zc, off, blen, td.rows, td.cols, exp_rows, exp_cols, verify_crc, out_slot);
+    }
+    if (td.kind == SCAR_QW4_TKIND_RAW_FP16 && scar_qw4_sub_allows_raw_f16_mat(td.sub_id)) {
+        Qw4MtlRawSlot tmp;
+        if (qw4_bind_mtl_raw(zc, off, blen, td.rows, td.cols, 2u, &tmp) != 0) return -1;
+        out_slot->present    = true;
+        out_slot->is_raw_f16 = true;
+        out_slot->buf        = tmp.buf;
+        out_slot->rel_off    = tmp.rel_off;
+        memset(&out_slot->gp, 0, sizeof(out_slot->gp));
+        out_slot->rows       = tmp.rows;
+        out_slot->cols       = tmp.cols;
+        return 0;
+    }
+    return -1;
 }
 
 static constexpr uint32_t kQw4LruEmpty = 0xFFFFFFFFu;
@@ -653,6 +698,33 @@ struct ScarQw4MetalEngine {
     id<MTLBuffer>         d_samp_cand_val = nil; /* [SCAR_QW4_SAMP_MAX_CANDS] float */
 };
 
+static void qw4_encode_raw_f16_gemv(
+    ScarQw4MetalEngine* eng,
+    id<MTLComputeCommandEncoder> enc,
+    const Qw4MtlRawSlot& w,
+    id<MTLBuffer> x_buf,
+    id<MTLBuffer> y_buf,
+    NSUInteger y_off,
+    uint32_t mode,
+    uint32_t use_alpha,
+    float alpha,
+    NSUInteger x_off = 0u
+);
+static void qw4_encode_raw_f16_gemm(
+    ScarQw4MetalEngine* eng,
+    id<MTLComputeCommandEncoder> enc,
+    const Qw4MtlRawSlot& w,
+    id<MTLBuffer> x_buf,
+    id<MTLBuffer> y_buf,
+    NSUInteger y_off,
+    uint32_t batch_size,
+    uint32_t y_stride,
+    uint32_t mode,
+    uint32_t use_alpha,
+    float alpha,
+    NSUInteger x_off = 0u
+);
+
 static void qw4_encode_block_gemv(
     ScarQw4MetalEngine* eng,
     id<MTLComputeCommandEncoder> enc,
@@ -662,6 +734,10 @@ static void qw4_encode_block_gemv(
     id<MTLBuffer> y_buf,
     NSUInteger y_off
 ) {
+    if (mat.is_raw_f16) {
+        qw4_encode_raw_f16_gemv(eng, enc, mat.as_raw_slot(), x_buf, y_buf, y_off, 0u, 0u, 1.0f, x_off);
+        return;
+    }
     uint32_t n_tiles = qw4_gemv_num_tiles(mat.gp);
     ScarGpuQw4ElemParams ep = {};
     ep.dim       = eng->gemv_scratch_stride;
@@ -752,6 +828,10 @@ static void qw4_encode_block_gemm(
 ) {
     if (batch_size <= 1u) {
         qw4_encode_block_gemv(eng, enc, mat, x_buf, x_off, y_buf, y_off);
+        return;
+    }
+    if (mat.is_raw_f16) {
+        qw4_encode_raw_f16_gemm(eng, enc, mat.as_raw_slot(), x_buf, y_buf, y_off, batch_size, y_stride, 0u, 0u, 1.0f, x_off);
         return;
     }
     const uint32_t padded_cols = mat.gp.blocks_per_row << 6;
@@ -1184,6 +1264,13 @@ static void qw4_encode_moe_grouped_gemm(
     }
 }
 
+/* Single-source Law-8 alignment check for ushort4/float4 vectorized raw FP16 GEMV/GEMM. */
+static inline uint32_t qw4_raw_f16_use_vec4(NSUInteger rel_off, NSUInteger x_off, uint32_t cols) {
+    return ((((uint64_t)rel_off & 7ULL) == 0ULL) &&
+            (((uint64_t)x_off & 15ULL) == 0ULL) &&
+            ((cols & 3u) == 0u)) ? 1u : 0u;
+}
+
 static void qw4_encode_raw_f16_gemv(
     ScarQw4MetalEngine* eng,
     id<MTLComputeCommandEncoder> enc,
@@ -1193,19 +1280,20 @@ static void qw4_encode_raw_f16_gemv(
     NSUInteger y_off,
     uint32_t mode,      /* 0=raw, 1=c1_logistic, 2=c1_x_logistic, 3=2*c1_logistic */
     uint32_t use_alpha, /* 1 to apply 2^E pre-activation scaling by alpha */
-    float alpha
+    float alpha,
+    NSUInteger x_off
 ) {
     ScarGpuQw4ElemParams ep = {};
     ep.dim       = w.rows;
     ep.group_dim = w.cols;
     ep.mode      = mode;
     ep.aux0      = use_alpha;
-    ep.aux1      = ((((uint64_t)w.rel_off & 7ULL) == 0ULL) && ((w.cols & 3u) == 0u)) ? 1u : 0u;
+    ep.aux1      = qw4_raw_f16_use_vec4(w.rel_off, x_off, w.cols);
     ep.alpha     = alpha;
     uint32_t row_tgs = std::min((w.rows + 3u) / 4u, 32768u);
     [enc setComputePipelineState:eng->pso_raw_f16_gemv];
     [enc setBuffer:w.buf offset:w.rel_off atIndex:0];
-    [enc setBuffer:x_buf offset:0 atIndex:1];
+    [enc setBuffer:x_buf offset:x_off atIndex:1];
     [enc setBuffer:y_buf offset:y_off atIndex:2];
     [enc setBytes:&ep length:sizeof(ep) atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake(row_tgs, 1, 1)
@@ -1223,13 +1311,14 @@ static void qw4_encode_raw_f16_gemm(
     uint32_t y_stride,
     uint32_t mode,      /* 0=raw, 1=c1_logistic, 2=c1_x_logistic, 3=2*c1_logistic */
     uint32_t use_alpha, /* 1 to apply 2^E pre-activation scaling by alpha */
-    float alpha
+    float alpha,
+    NSUInteger x_off
 ) {
     if (batch_size <= 1u) {
-        qw4_encode_raw_f16_gemv(eng, enc, w, x_buf, y_buf, y_off, mode, use_alpha, alpha);
+        qw4_encode_raw_f16_gemv(eng, enc, w, x_buf, y_buf, y_off, mode, use_alpha, alpha, x_off);
         return;
     }
-    const uint32_t use_vec4 = ((((uint64_t)w.rel_off & 7ULL) == 0ULL) && ((w.cols & 3u) == 0u)) ? 1u : 0u;
+    const uint32_t use_vec4 = qw4_raw_f16_use_vec4(w.rel_off, x_off, w.cols);
     ScarGpuQw4ElemParams ep = {};
     ep.dim        = w.rows;
     ep.group_dim  = w.cols;
@@ -1242,7 +1331,7 @@ static void qw4_encode_raw_f16_gemm(
     const uint32_t num_chunks = (batch_size + SCAR_QW4_RAW_GEMM_TM - 1u) / SCAR_QW4_RAW_GEMM_TM;
     [enc setComputePipelineState:eng->pso_raw_f16_gemm];
     [enc setBuffer:w.buf offset:w.rel_off atIndex:0];
-    [enc setBuffer:x_buf offset:0 atIndex:1];
+    [enc setBuffer:x_buf offset:x_off atIndex:1];
     [enc setBuffer:y_buf offset:y_off atIndex:2];
     [enc setBytes:&ep length:sizeof(ep) atIndex:3];
     [enc dispatchThreadgroups:MTLSizeMake(row_tgs, num_chunks, 1)
@@ -2333,6 +2422,7 @@ int scar_qw4_metal_open(
         }
 
         auto track_gemv_only = [&](const Qw4MtlMatSlot& m) {
+            if (m.is_raw_f16) return;
             uint32_t pc = m.gp.blocks_per_row << 6;
             if (pc > max_padded_cols) max_padded_cols = pc;
             uint32_t nt = qw4_gemv_num_tiles(m.gp);
@@ -2399,12 +2489,10 @@ int scar_qw4_metal_open(
                         qw4_bind_mtl_mat(&eng->qw4_zc, off, blen, td.rows, td.cols, 0u, h->d_model, vc, &ly.dn_in_z) != 0) goto fail;
                     track_mat(ly.dn_in_z); break;
                 case SCAR_QW4_SUB_DN_IN_A:
-                    if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB ||
-                        qw4_bind_mtl_mat(&eng->qw4_zc, off, blen, td.rows, td.cols, 0u, h->d_model, vc, &ly.dn_in_a) != 0) goto fail;
+                    if (qw4_bind_mtl_mat_or_raw_f16(&eng->qw4_zc, td, 0u, h->d_model, vc, &ly.dn_in_a) != 0) goto fail;
                     track_mat(ly.dn_in_a); break;
                 case SCAR_QW4_SUB_DN_IN_B:
-                    if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB ||
-                        qw4_bind_mtl_mat(&eng->qw4_zc, off, blen, td.rows, td.cols, 0u, h->d_model, vc, &ly.dn_in_b) != 0) goto fail;
+                    if (qw4_bind_mtl_mat_or_raw_f16(&eng->qw4_zc, td, 0u, h->d_model, vc, &ly.dn_in_b) != 0) goto fail;
                     track_mat(ly.dn_in_b); break;
                 case SCAR_QW4_SUB_DN_OUT_PROJ:
                     if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB ||
@@ -2431,12 +2519,10 @@ int scar_qw4_metal_open(
                         qw4_bind_mtl_mat(&eng->qw4_zc, off, blen, td.rows, td.cols, 0u, h->d_model, vc, &ly.qsa_q) != 0) goto fail;
                     track_mat(ly.qsa_q); break;
                 case SCAR_QW4_SUB_QSA_K_PROJ:
-                    if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB ||
-                        qw4_bind_mtl_mat(&eng->qw4_zc, off, blen, td.rows, td.cols, 0u, h->d_model, vc, &ly.qsa_k) != 0) goto fail;
+                    if (qw4_bind_mtl_mat_or_raw_f16(&eng->qw4_zc, td, 0u, h->d_model, vc, &ly.qsa_k) != 0) goto fail;
                     track_mat(ly.qsa_k); break;
                 case SCAR_QW4_SUB_QSA_V_PROJ:
-                    if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB ||
-                        qw4_bind_mtl_mat(&eng->qw4_zc, off, blen, td.rows, td.cols, 0u, h->d_model, vc, &ly.qsa_v) != 0) goto fail;
+                    if (qw4_bind_mtl_mat_or_raw_f16(&eng->qw4_zc, td, 0u, h->d_model, vc, &ly.qsa_v) != 0) goto fail;
                     track_mat(ly.qsa_v); break;
                 case SCAR_QW4_SUB_QSA_O_PROJ:
                     if (td.kind != SCAR_QW4_TKIND_SC2D_BLOB ||
