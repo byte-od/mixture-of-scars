@@ -8357,34 +8357,39 @@ kernel void k_qw4_embed_lookup(
     }
 }
 
-/* Indirect slot resolver shared by standalone Block-GEMV (mode=0) & GPU-only MoE (mode=1/2/3). */
-inline void msl_qw4_resolve_gemv_slot(
+/* Indirect slot + multi-pool resolver shared by standalone Block-GEMV (mode=0) & MoE (mode=1/2/3). */
+inline device const uchar* msl_qw4_resolve_gemv_slot(
     ScarGpuBlockGemvParams standalone_gp,
+    device const uchar* blob_base0,
+    device const uchar* blob_base1,
+    device const uchar* blob_base2,
+    device const uchar* blob_base3,
     device const ScarGpuMoeExpertSlot* moe_slots,
     device const uint* topk_ids,
     ScarGpuQw4ElemParams ep, /* mode: 0=standalone, 1=moe_gate_up, 2=moe_down, 3=direct_slot(aux0) */
     uint slot_y,
-    thread ScarGpuBlockGemvParams& out_gp,
-    thread ulong& out_blob_off
+    thread ScarGpuBlockGemvParams& out_gp
 ) {
     if (ep.mode == 0u) {
         out_gp = standalone_gp;
-        out_blob_off = 0UL;
-    } else if (ep.mode == 1u) {
+        return blob_base0;
+    }
+    ScarGpuMoeExpertSlot sl;
+    if (ep.mode == 1u) {
         uint eid = topk_ids[slot_y];
-        ScarGpuMoeExpertSlot sl = moe_slots[eid * 2u + 0u];
-        out_gp = sl.gemv;
-        out_blob_off = ulong(sl.blob_rel_offset);
+        sl = moe_slots[eid * 2u + 0u];
     } else if (ep.mode == 2u) {
         uint eid = topk_ids[slot_y];
-        ScarGpuMoeExpertSlot sl = moe_slots[eid * 2u + 1u];
-        out_gp = sl.gemv;
-        out_blob_off = ulong(sl.blob_rel_offset);
+        sl = moe_slots[eid * 2u + 1u];
     } else {
-        ScarGpuMoeExpertSlot sl = moe_slots[ep.aux0];
-        out_gp = sl.gemv;
-        out_blob_off = ulong(sl.blob_rel_offset);
+        sl = moe_slots[ep.aux0];
     }
+    out_gp = sl.gemv;
+    uint pidx = sl.pool_idx & 3u;
+    device const uchar* base = (pidx == 1u) ? blob_base1
+                             : ((pidx == 2u) ? blob_base2
+                             : ((pidx == 3u) ? blob_base3 : blob_base0));
+    return base + ulong(sl.blob_rel_offset);
 }
 
 /* Kernel QW4-2a: Per-tile 2^E prescaling & exact 3-branch orthogonal adjoint input preparation.
@@ -8402,6 +8407,9 @@ kernel void k_qw4_gemv_prep_tiles(
     device float*                      out_x_rot     [[buffer(8)]],
     device int*                        out_tile_e    [[buffer(9)]],
     constant ScarGpuQw4ElemParams&     ep            [[buffer(10)]], /* mode, aux0=direct_slot, aux1=x_stride, dim=scratch_stride, group_dim=tile_stride */
+    device const uchar*                blob_base1    [[buffer(14)]],
+    device const uchar*                blob_base2    [[buffer(15)]],
+    device const uchar*                blob_base3    [[buffer(16)]],
     uint2 tg_pos   [[threadgroup_position_in_grid]],
     uint  tid      [[thread_index_in_threadgroup]],
     uint2 tg_size2 [[threads_per_threadgroup]]
@@ -8409,15 +8417,15 @@ kernel void k_qw4_gemv_prep_tiles(
     uint tg_size = tg_size2.x;
     uint slot_y = tg_pos.y;
     ScarGpuBlockGemvParams gp;
-    ulong blob_off = 0UL;
-    msl_qw4_resolve_gemv_slot(standalone_gp, moe_slots, topk_ids, ep, slot_y, gp, blob_off);
+    device const uchar* blob = msl_qw4_resolve_gemv_slot(
+        standalone_gp, blob_base, blob_base1, blob_base2, blob_base3,
+        moe_slots, topk_ids, ep, slot_y, gp);
     bool use_fwht_w = ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) != 0u);
     uint tile_w = use_fwht_w ? gp.fwht_width : 64u;
     uint padded_cols = gp.blocks_per_row << 6;
     uint n_tiles = padded_cols / tile_w;
     if (tg_pos.x >= n_tiles) return;
 
-    device const uchar* blob = blob_base + blob_off;
     device const float* xr = (ep.mode == 2u) ? (x_in + ulong(slot_y) * ulong(ep.aux1)) : x_in;
     ulong s_off = ulong(slot_y) * ulong(ep.dim);
     ulong t_off = ulong(slot_y) * ulong(ep.group_dim);
@@ -8508,6 +8516,9 @@ kernel void k_qw4_gemv_prep_scar(
     device float*                      out_z_scar    [[buffer(7)]], /* [n_slots * 64] */
     device int*                        out_z_e       [[buffer(8)]], /* [n_slots * 64] per-rank 2^E exponent */
     constant ScarGpuQw4ElemParams&     ep            [[buffer(9)]], /* mode, aux0, dim=scratch_stride, group_dim=tile_stride */
+    device const uchar*                blob_base1    [[buffer(14)]],
+    device const uchar*                blob_base2    [[buffer(15)]],
+    device const uchar*                blob_base3    [[buffer(16)]],
     uint2 tg_pos   [[threadgroup_position_in_grid]],
     uint  tid      [[thread_index_in_threadgroup]],
     uint2 tg_size2 [[threads_per_threadgroup]]
@@ -8516,8 +8527,9 @@ kernel void k_qw4_gemv_prep_scar(
     uint tg_size = tg_size2.x;
     uint slot_y = tg_pos.y;
     ScarGpuBlockGemvParams gp;
-    ulong blob_off = 0UL;
-    msl_qw4_resolve_gemv_slot(standalone_gp, moe_slots, topk_ids, ep, slot_y, gp, blob_off);
+    device const uchar* blob = msl_qw4_resolve_gemv_slot(
+        standalone_gp, blob_base, blob_base1, blob_base2, blob_base3,
+        moe_slots, topk_ids, ep, slot_y, gp);
 
     uint k = tg_pos.x;
     if (k >= gp.scar_rank) return;
@@ -8525,7 +8537,6 @@ kernel void k_qw4_gemv_prep_scar(
     threadgroup int   s_emax[32];
     threadgroup float s_red[32];
 
-    device const uchar* blob = blob_base + blob_off;
     ulong s_off = ulong(slot_y) * ulong(ep.dim);
     bool use_i4_scar = ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_INT4_SCAR) != 0u);
     float lane_m = 0.0f;
@@ -8605,16 +8616,19 @@ kernel void k_qw4_block_gemv(
     device const float*                d4_lut        [[buffer(11)]],
     device float*                      out_y         [[buffer(12)]],
     constant ScarGpuQw4ElemParams&     ep            [[buffer(13)]], /* mode, aux0, aux1=y_stride, dim=scratch_stride, group_dim=tile_stride */
+    device const uchar*                blob_base1    [[buffer(14)]],
+    device const uchar*                blob_base2    [[buffer(15)]],
+    device const uchar*                blob_base3    [[buffer(16)]],
     uint2 tg_pos   [[threadgroup_position_in_grid]],
     uint2 num_tgs  [[threadgroups_per_grid]],
     uint  tid      [[thread_index_in_threadgroup]]
 ) {
     uint slot_y = tg_pos.y;
     ScarGpuBlockGemvParams gp;
-    ulong blob_off = 0UL;
-    msl_qw4_resolve_gemv_slot(standalone_gp, moe_slots, topk_ids, ep, slot_y, gp, blob_off);
+    device const uchar* blob = msl_qw4_resolve_gemv_slot(
+        standalone_gp, blob_base, blob_base1, blob_base2, blob_base3,
+        moe_slots, topk_ids, ep, slot_y, gp);
 
-    device const uchar* blob = blob_base + blob_off;
     ulong s_off = ulong(slot_y) * ulong(ep.dim);
     ulong t_off = ulong(slot_y) * ulong(ep.group_dim);
     device float* yr = (ep.mode == 1u || ep.mode == 2u) ? (out_y + ulong(slot_y) * ulong(ep.aux1)) : out_y;

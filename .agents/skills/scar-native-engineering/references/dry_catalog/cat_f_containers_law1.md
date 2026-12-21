@@ -1,6 +1,6 @@
 # Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`178` Estado 1 + `29` Estado 2 = `207` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`182` Estado 1 + `30` Estado 2 = `212` símbolos (`0` Estado 3)**
 
 ## Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
@@ -175,10 +175,14 @@
 | `scar_qw4_decode_engram_step_f32` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Decodificador O(1) de passo `SCARENG1` (`ple_tok_hist -> e_cat`, `scar_qw4_engine_cpu.c` + `scar_qw4_metal.mm`) |
 | `scar_qw4_cpu_block_gemv_f32` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Block-GEMV ortogonal-adjunto de referência C99 sobre `SC2DSCAR v2` estendido |
 | `scar_qw4_cpu_open` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Abertura fail-closed do motor C99 Qwen4-SCache (`scar_qw4_engine_cpu.c` + `scar_qw4_infer.c` + testes) |
+| `SCAR_QW4_STEP_SKIP_READOUT` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Flag `0x0001u` para pular `lm_head` + sampler em tokens intermediários de prefill preservando estado $\mathcal{O}(1)$ idêntico |
+| `scar_qw4_validate_step_flags` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Validador fail-closed único de `step_flags` + `out_logits_opt` compartilhado por C99 e Metal |
+| `scar_qw4_cpu_step_token_ex` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Passo $\mathcal{O}(1)$ C99 com flags (`SCAR_QW4_STEP_SKIP_READOUT`, `scar_qw4_engine_cpu.c` + `scar_qw4_infer.c` + testes) |
 | `scar_qw4_cpu_step_token` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Passo $\mathcal{O}(1)$ por token do motor C99 Qwen4-SCache (`scar_qw4_engine_cpu.c` + `scar_qw4_infer.c` + testes) |
 | `scar_qw4_cpu_close` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Encerramento seguro do motor C99 Qwen4-SCache |
 | `scar_qw4_cpu_clear_recent_tokens` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Limpeza O(1) exclusiva do anel anti-loop recente C99 (preserva SCache/DeltaNet/PLE/step_idx; `scar_qw4_engine_cpu.c` + `scar_qw4_infer.c` + Gate 29) |
 | `scar_qw4_metal_open` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Abertura multi-window Zero-Copy do motor Apple Metal Qwen4-SCache (`scar_qw4_metal.mm` + `scar_qw4_infer.c` + Gate 27) |
+| `scar_qw4_metal_step_token_ex` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Passo $\mathcal{O}(1)$ Metal com flags (`SCAR_QW4_STEP_SKIP_READOUT`, `scar_qw4_metal.mm` + `scar_qw4_infer.c` + Gate 27) |
 | `scar_qw4_metal_step_token` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Passo Zero-Sync (1 `MTLCommandBuffer`/token) do motor Metal Qwen4-SCache |
 | `scar_qw4_metal_close` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Encerramento Law-10 ARC do motor Metal Qwen4-SCache |
 | `scar_qw4_metal_clear_recent_tokens` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Limpeza O(1) exclusiva do anel anti-loop recente Metal (preserva SCache/DeltaNet/PLE/step_idx; `scar_qw4_metal.mm` + `scar_qw4_infer.c` + Gate 27) |
@@ -218,6 +222,7 @@
 | `scar_titan_cuda_set_cycle_chunk_pulses` | `native/include/scar_api.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_titan_cuda_set_fast_1slice` | `native/include/scar_api.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_titan_cuda_estimate_train_arena_bytes` | `native/include/scar_api.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `SCAR_QW4_STEP_KNOWN_MASK` | `native/include/scar_qw4_engine.h` | Já em `scar_qw4_engine.h` (máscara `0x0001u` usada exclusivamente por `scar_qw4_validate_step_flags`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

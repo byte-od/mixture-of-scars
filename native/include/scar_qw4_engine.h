@@ -320,9 +320,28 @@ int  scar_qw4_cpu_get_info(const ScarQw4CpuEngine* eng, ScarQw4ModelInfo* out_in
 uint64_t scar_qw4_cpu_state_bytes(const ScarQw4CpuEngine* eng);
 const ScarBpeView* scar_qw4_cpu_get_bpe(const ScarQw4CpuEngine* eng);
 
-/* Executes 1 token step through all layers (DeltaNet + transplanted SCache MH O(1) + MoE + PLE + lm_head)
- * and sovereign Tsallis-1.5 + Noble-8 QMC + epistemic vacuum readout.
- * Optional out_logits_opt [vocab_size] receives raw pre-sampling logits when non-NULL. */
+/* Step execution flags for scar_qw4_{cpu,metal}_step_token_ex(). */
+#define SCAR_QW4_STEP_SKIP_READOUT 0x0001u
+#define SCAR_QW4_STEP_KNOWN_MASK   SCAR_QW4_STEP_SKIP_READOUT
+
+/* Single-source fail-closed validator for step_flags + out_logits_opt across C99 & Metal. */
+static inline int scar_qw4_validate_step_flags(uint32_t step_flags, const float* out_logits_opt) {
+    if ((step_flags & ~SCAR_QW4_STEP_KNOWN_MASK) != 0u) return -1;
+    if ((step_flags & SCAR_QW4_STEP_SKIP_READOUT) != 0u && out_logits_opt != NULL) return -1;
+    return 0;
+}
+
+/* Executes 1 token step through all layers (DeltaNet + transplanted SCache MH O(1) + MoE + PLE)
+ * and optional sovereign Tsallis-1.5 + Noble-8 QMC + epistemic vacuum readout.
+ * Pass step_flags = SCAR_QW4_STEP_SKIP_READOUT on non-final prefill tokens to skip lm_head + sampler
+ * while updating all O(1) recurrent state identically (requires out_logits_opt == NULL). */
+int  scar_qw4_cpu_step_token_ex(
+    ScarQw4CpuEngine* eng,
+    uint32_t token_id,
+    uint32_t step_flags,
+    float* out_logits_opt,
+    ScarQw4StepMetrics* out_metrics
+);
 int  scar_qw4_cpu_step_token(
     ScarQw4CpuEngine* eng,
     uint32_t token_id,
@@ -347,15 +366,17 @@ int  scar_qw4_cpu_gdpr_wipe_0x00(ScarQw4CpuEngine* eng, uint64_t cartridge_hash)
 typedef struct ScarQw4MetalEngine ScarQw4MetalEngine;
 
 typedef struct ScarQw4MetalLruStats {
-    uint32_t enabled;         /* 1 if Budgeted MoE Expert LRU Mode is active, 0 if Full Zero-Copy */
+    uint32_t enabled;         /* 1 if Budgeted MoE Expert LRU/S3-FIFO Mode is active, 0 if Full Zero-Copy */
     uint32_t pool_slots;      /* Uniform 64B-aligned routed (gate_up + down) expert slots */
     uint64_t wired_zc_bytes;  /* Total bytesNoCopy Metal window bytes currently wired */
     uint64_t file_bytes;      /* Total SCARQW41 file size in bytes */
-    uint64_t pool_bytes;      /* Pre-allocated GPU LRU pool size in bytes (0 when Full ZC) */
+    uint64_t pool_bytes;      /* Pre-allocated GPU multi-pool size in bytes (0 when Full ZC) */
     uint64_t slot_stride;     /* Uniform 64B-aligned bytes per routed expert slot */
     uint64_t cache_hits;      /* Routed Top-K expert cache hits */
-    uint64_t cache_misses;    /* Routed Top-K expert cache misses (mmap -> pool copies) */
+    uint64_t cache_misses;    /* Routed Top-K expert cache misses (pread -> pool copies) */
     uint64_t cache_evictions; /* Occupied slots evicted to admit misses */
+    uint32_t num_pools;       /* Number of GPU pool MTLBuffers allocated (0 in Full ZC, 1..4 in LRU) */
+    uint32_t pad0;
 } ScarQw4MetalLruStats;
 
 int  scar_qw4_metal_is_available(void);
@@ -384,6 +405,13 @@ int      scar_qw4_metal_is_zero_copy(const ScarQw4MetalEngine* eng);
 int      scar_qw4_metal_get_lru_stats(const ScarQw4MetalEngine* eng, ScarQw4MetalLruStats* out_stats);
 const ScarBpeView* scar_qw4_metal_get_bpe(const ScarQw4MetalEngine* eng);
 
+int  scar_qw4_metal_step_token_ex(
+    ScarQw4MetalEngine* eng,
+    uint32_t token_id,
+    uint32_t step_flags,
+    float* out_logits_opt,
+    ScarQw4StepMetrics* out_metrics
+);
 int  scar_qw4_metal_step_token(
     ScarQw4MetalEngine* eng,
     uint32_t token_id,

@@ -39,7 +39,7 @@
 | `ScarGpuDeltaNetStepParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `48B` passo recorrente `Gated DeltaNet` $\mathcal{O}(1)$ zero-`eps` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
 | `ScarGpuEngramFuseParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `32B` fusão Layer-1 PLE/Engram `SCARENG1` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
 | `ScarGpuQw4SampleParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `32B` amostragem `Tsallis-1.5` + `0xFFFFFFFFu` vácuo + `Noble-8 QMC` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
-| `ScarGpuMoeExpertSlot` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `80B` slot pré-indexado de especialista em `LayerMoESlab` para despacho GPU-only Zero-Sync (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `ScarGpuMoeExpertSlot` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `80B` slot pré-indexado de especialista (`pool_idx` multi-pool `0..3`) em `LayerMoESlab` para despacho GPU-only Zero-Sync (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
 | `ScarGpuQw4ScacheParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `64B` passo `SCache MH` $\mathcal{O}(1)$ transplantado (`W_fast` + `SlidingRing` + `BiorthDualWheel`, `scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
 | `ScarGpuQw4ElemParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `32B` unificada para `2^E` RMS, porta $C^1$, residual, acumulação MoE e acabamento SCache (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
 

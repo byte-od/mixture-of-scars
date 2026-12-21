@@ -2038,13 +2038,16 @@ static void qw4_hc_mix_input(
  * 6. Full Token Step + Sovereign Tsallis-1.5 / 0xFFFFFFFFu / Noble-8 QMC Readout
  * ============================================================================ */
 
-int scar_qw4_cpu_step_token(
+int scar_qw4_cpu_step_token_ex(
     ScarQw4CpuEngine* eng,
     uint32_t token_id,
+    uint32_t step_flags,
     float* out_logits_opt,
     ScarQw4StepMetrics* out_metrics
 ) {
     if (eng == NULL || token_id >= eng->info.vocab_size) return -1;
+    if (scar_qw4_validate_step_flags(step_flags, out_logits_opt) != 0) return -1;
+    const int skip_readout = ((step_flags & SCAR_QW4_STEP_SKIP_READOUT) != 0u) ? 1 : 0;
     const uint32_t D = eng->info.d_model;
     const uint32_t V = eng->info.vocab_size;
 
@@ -2134,95 +2137,104 @@ int scar_qw4_cpu_step_token(
         }
     }
 
-    /* 3. Root output contraction (hyper_connection_mixer OR HC collapse) + optional final_norm -> lm_head */
-    if (eng->has_final_hc) {
-        float* dst_out = eng->final_norm.present ? eng->x_in : eng->x_norm;
-        qw4_hc_mix_input(eng, &eng->final_hc_norm, &eng->final_hc_down, &eng->final_hc_up,
-                         NULL, eng->final_hc_lowrank, dst_out, NULL);
-        if (eng->final_norm.present) {
-            qw4_rms_norm_2e_f32(eng->x_in, (const float*)eng->final_norm.ptr, 1u, D, 1, 0, eng->x_norm);
-        }
-    } else {
-        if (eng->info.hc_count > 1u) {
-            float inv_hc = 1.0f / (float)eng->info.hc_count;
-            for (uint32_t c = 0u; c < D; ++c) {
-                double acc = 0.0;
-                for (uint32_t s = 0u; s < eng->info.hc_count; ++s) acc += (double)eng->h_state[s * D + c];
-                eng->x_in[c] = scar_clamp_f64_to_f32(acc * (double)inv_hc);
-            }
-        } else {
-            memcpy(eng->x_in, eng->h_state, (size_t)D * sizeof(float));
-        }
-        if (eng->final_norm.present) {
-            qw4_rms_norm_2e_f32(eng->x_in, (const float*)eng->final_norm.ptr, 1u, D, 1, 0, eng->x_norm);
-        } else {
-            memcpy(eng->x_norm, eng->x_in, (size_t)D * sizeof(float));
-        }
-    }
-    if (qw4_cpu_block_gemv_with_scratch_f32(&eng->lm_head.view, eng->x_norm, eng->logits_buf, &eng->gemv_scratch) != 0) return -1;
-    memcpy(eng->ple_tok_hist, commit_ple_hist, sizeof(eng->ple_tok_hist));
-    if (out_logits_opt != NULL) {
-        memcpy(out_logits_opt, eng->logits_buf, (size_t)V * sizeof(float));
-    }
-
-    /* Update O(1) recent-token ring BEFORE sampling so the current token_id is immediately repulsed! */
-    eng->recent_tokens[eng->recent_pos] = token_id;
-    eng->recent_pos = (eng->recent_pos + 1u) % SCAR_QW4_RECENT_RING_CAP;
-    if (eng->recent_len < SCAR_QW4_RECENT_RING_CAP) eng->recent_len++;
-
-    /* 4. Sovereign Post-Transformer Readout: Anti-Loop + Tsallis-1.5 + Vacuum 0xFFFFFFFFu + Noble-8 QMC */
-    int any_finite = 0;
-    for (uint32_t i = 0u; i < V; ++i) {
-        if (scar_isfinite_f32(eng->logits_buf[i])) { any_finite = 1; break; }
-    }
-
     uint32_t chosen = SCAR_QW4_VACUUM_TOKEN_SENTINEL;
-    uint32_t is_vac = 1u;
+    uint32_t is_vac = 0u;
     uint32_t supp   = 0u;
     float    max_p  = 0.0f;
 
-    if (any_finite) {
-        for (uint32_t i = 0u; i < V; ++i) {
-            eng->logits_buf[i] = scar_clamp_f64_to_f32((double)scar_core_sanitize_f32(eng->logits_buf[i]) * (double)eng->cfg.inv_temp);
-        }
-        if (eng->cfg.anti_loop_pen > 0.0f) {
-            for (uint32_t r = 0u; r < eng->recent_len; ++r) {
-                uint32_t rt = eng->recent_tokens[r];
-                if (rt < V) {
-                    eng->logits_buf[rt] = scar_clamp_f64_to_f32((double)eng->logits_buf[rt] - (double)eng->cfg.anti_loop_pen);
-                }
+    if (skip_readout) {
+        /* Skip FINAL_HC/final_norm/lm_head/sampler on non-final prefill tokens while committing identical O(1) state! */
+        memcpy(eng->ple_tok_hist, commit_ple_hist, sizeof(eng->ple_tok_hist));
+        eng->recent_tokens[eng->recent_pos] = token_id;
+        eng->recent_pos = (eng->recent_pos + 1u) % SCAR_QW4_RECENT_RING_CAP;
+        if (eng->recent_len < SCAR_QW4_RECENT_RING_CAP) eng->recent_len++;
+    } else {
+        /* 3. Root output contraction (hyper_connection_mixer OR HC collapse) + optional final_norm -> lm_head */
+        if (eng->has_final_hc) {
+            float* dst_out = eng->final_norm.present ? eng->x_in : eng->x_norm;
+            qw4_hc_mix_input(eng, &eng->final_hc_norm, &eng->final_hc_down, &eng->final_hc_up,
+                             NULL, eng->final_hc_lowrank, dst_out, NULL);
+            if (eng->final_norm.present) {
+                qw4_rms_norm_2e_f32(eng->x_in, (const float*)eng->final_norm.ptr, 1u, D, 1, 0, eng->x_norm);
             }
-        }
-        if (V == 1u) {
-            eng->probs_buf[0] = 1.0f;
         } else {
-            float tok_lam = 0.0f;
-            scar_tsallis15_probs_f32(eng->logits_buf, eng->probs_buf, &tok_lam, (int)V);
-        }
-        for (uint32_t i = 0u; i < V; ++i) {
-            float pr = eng->probs_buf[i];
-            if (pr > 0.0f) {
-                supp++;
-                if (pr > max_p) max_p = pr;
+            if (eng->info.hc_count > 1u) {
+                float inv_hc = 1.0f / (float)eng->info.hc_count;
+                for (uint32_t c = 0u; c < D; ++c) {
+                    double acc = 0.0;
+                    for (uint32_t s = 0u; s < eng->info.hc_count; ++s) acc += (double)eng->h_state[s * D + c];
+                    eng->x_in[c] = scar_clamp_f64_to_f32(acc * (double)inv_hc);
+                }
+            } else {
+                memcpy(eng->x_in, eng->h_state, (size_t)D * sizeof(float));
+            }
+            if (eng->final_norm.present) {
+                qw4_rms_norm_2e_f32(eng->x_in, (const float*)eng->final_norm.ptr, 1u, D, 1, 0, eng->x_norm);
+            } else {
+                memcpy(eng->x_norm, eng->x_in, (size_t)D * sizeof(float));
             }
         }
-        if (supp > 0u && !(max_p < eng->cfg.vacuum_kappa)) {
-            float u_qmc = scar_core_noble8_qmc_u01_f32(eng->step_idx, 0, 0);
-            double cdf = 0.0;
-            uint32_t last_supp = SCAR_QW4_VACUUM_TOKEN_SENTINEL;
+        if (qw4_cpu_block_gemv_with_scratch_f32(&eng->lm_head.view, eng->x_norm, eng->logits_buf, &eng->gemv_scratch) != 0) return -1;
+        memcpy(eng->ple_tok_hist, commit_ple_hist, sizeof(eng->ple_tok_hist));
+        if (out_logits_opt != NULL) {
+            memcpy(out_logits_opt, eng->logits_buf, (size_t)V * sizeof(float));
+        }
+
+        /* Update O(1) recent-token ring BEFORE sampling so the current token_id is immediately repulsed! */
+        eng->recent_tokens[eng->recent_pos] = token_id;
+        eng->recent_pos = (eng->recent_pos + 1u) % SCAR_QW4_RECENT_RING_CAP;
+        if (eng->recent_len < SCAR_QW4_RECENT_RING_CAP) eng->recent_len++;
+
+        /* 4. Sovereign Post-Transformer Readout: Anti-Loop + Tsallis-1.5 + Vacuum 0xFFFFFFFFu + Noble-8 QMC */
+        int any_finite = 0;
+        for (uint32_t i = 0u; i < V; ++i) {
+            if (scar_isfinite_f32(eng->logits_buf[i])) { any_finite = 1; break; }
+        }
+        is_vac = 1u;
+
+        if (any_finite) {
             for (uint32_t i = 0u; i < V; ++i) {
-                float pr = eng->probs_buf[i];
-                if (pr > 0.0f) {
-                    last_supp = i;
-                    cdf += (double)pr;
-                    if (cdf >= (double)u_qmc) {
-                        chosen = i;
-                        break;
+                eng->logits_buf[i] = scar_clamp_f64_to_f32((double)scar_core_sanitize_f32(eng->logits_buf[i]) * (double)eng->cfg.inv_temp);
+            }
+            if (eng->cfg.anti_loop_pen > 0.0f) {
+                for (uint32_t r = 0u; r < eng->recent_len; ++r) {
+                    uint32_t rt = eng->recent_tokens[r];
+                    if (rt < V) {
+                        eng->logits_buf[rt] = scar_clamp_f64_to_f32((double)eng->logits_buf[rt] - (double)eng->cfg.anti_loop_pen);
                     }
                 }
             }
-            if (chosen == SCAR_QW4_VACUUM_TOKEN_SENTINEL) chosen = last_supp;
-            is_vac = (chosen == SCAR_QW4_VACUUM_TOKEN_SENTINEL) ? 1u : 0u;
+            if (V == 1u) {
+                eng->probs_buf[0] = 1.0f;
+            } else {
+                float tok_lam = 0.0f;
+                scar_tsallis15_probs_f32(eng->logits_buf, eng->probs_buf, &tok_lam, (int)V);
+            }
+            for (uint32_t i = 0u; i < V; ++i) {
+                float pr = eng->probs_buf[i];
+                if (pr > 0.0f) {
+                    supp++;
+                    if (pr > max_p) max_p = pr;
+                }
+            }
+            if (supp > 0u && !(max_p < eng->cfg.vacuum_kappa)) {
+                float u_qmc = scar_core_noble8_qmc_u01_f32(eng->step_idx, 0, 0);
+                double cdf = 0.0;
+                uint32_t last_supp = SCAR_QW4_VACUUM_TOKEN_SENTINEL;
+                for (uint32_t i = 0u; i < V; ++i) {
+                    float pr = eng->probs_buf[i];
+                    if (pr > 0.0f) {
+                        last_supp = i;
+                        cdf += (double)pr;
+                        if (cdf >= (double)u_qmc) {
+                            chosen = i;
+                            break;
+                        }
+                    }
+                }
+                if (chosen == SCAR_QW4_VACUUM_TOKEN_SENTINEL) chosen = last_supp;
+                is_vac = (chosen == SCAR_QW4_VACUUM_TOKEN_SENTINEL) ? 1u : 0u;
+            }
         }
     }
 
@@ -2240,4 +2252,13 @@ int scar_qw4_cpu_step_token(
     }
     eng->step_idx++;
     return 0;
+}
+
+int scar_qw4_cpu_step_token(
+    ScarQw4CpuEngine* eng,
+    uint32_t token_id,
+    float* out_logits_opt,
+    ScarQw4StepMetrics* out_metrics
+) {
+    return scar_qw4_cpu_step_token_ex(eng, token_id, 0u, out_logits_opt, out_metrics);
 }

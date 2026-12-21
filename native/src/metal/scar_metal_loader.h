@@ -32,6 +32,7 @@
 #define SCAR_METAL_GEMM_DIRECT_N_MAX     64u
 #define SCAR_METAL_ZC_HARD_WIN_CAP_BYTES (2ULL * 1024ULL * 1024ULL * 1024ULL) /* 2 GiB per mmap MTLBuffer window */
 #define SCAR_METAL_ZC_MAX_WINDOWS        4096u
+#define SCAR_METAL_MOE_MAX_POOLS         4u
 
 static inline id<MTLLibrary> scar_metal_load_library_common(
     id<MTLDevice> device,

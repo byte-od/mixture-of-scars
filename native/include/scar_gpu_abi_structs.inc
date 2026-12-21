@@ -456,12 +456,12 @@ typedef struct ScarGpuQw4SampleParams {
 } ScarGpuQw4SampleParams;
 SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuQw4SampleParams) == 32, "ScarGpuQw4SampleParams must be 32 bytes");
 
-/* Pre-indexed per-expert GPU descriptor table entry inside LayerMoESlab (100% Zero-Sync MoE Top-8). */
+/* Pre-indexed per-expert GPU descriptor table entry inside LayerMoESlab or Multi-Pool MoE LRU (80B). */
 typedef struct ScarGpuMoeExpertSlot {
-    SCAR_ABI_U32           blob_rel_offset; /* 64B-aligned offset of expert SC2DSCAR v2 inside LayerMoESlab */
+    SCAR_ABI_U32           blob_rel_offset; /* 64B-aligned offset of expert SC2DSCAR v2 inside slab/pool[pool_idx] */
     SCAR_ABI_U32           expert_id;
     SCAR_ABI_U32           proj_kind;       /* 0=gate_up, 1=down, 2=sh_gate, 3=sh_up, 4=sh_down */
-    SCAR_ABI_U32           pad0;
+    SCAR_ABI_U32           pool_idx;        /* 0 in Full ZC / standalone; 0..3 pool buffer index in Multi-Pool LRU */
     ScarGpuBlockGemvParams gemv;
 } ScarGpuMoeExpertSlot;
 SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuMoeExpertSlot) == 80, "ScarGpuMoeExpertSlot must be 80 bytes");

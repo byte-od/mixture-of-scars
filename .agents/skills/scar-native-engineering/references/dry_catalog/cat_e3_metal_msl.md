@@ -1,6 +1,6 @@
 # Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`90` Estado 1 + `45` Estado 2 = `135` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`92` Estado 1 + `45` Estado 2 = `137` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
@@ -68,6 +68,7 @@
 | `SCAR_METAL_GEMM_DIRECT_N_MAX` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Limiar `64u` de linhas para despacho 2D + pré-estágio 1-TG Zero-Sync em `scar_metal_infer.mm` (`3×`) |
 | `SCAR_METAL_ZC_HARD_WIN_CAP_BYTES` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Teto rígido `2 GiB` por janela `MTLBuffer bytesNoCopy` multi-janela `mmap` (`7×`) |
 | `SCAR_METAL_ZC_MAX_WINDOWS` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Teto anti-DoS `4096u` de janelas `MTLBuffer` por arquivo mapeado (`3×`) |
+| `SCAR_METAL_MOE_MAX_POOLS` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Teto canônico `4u` de buffers de pool GPU Multi-Pool S3-FIFO MoE (`<= 4 × 2 GiB`) |
 | `scar_metal_clamped_tg` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Clamp portátil de `want` threads/TG ao múltiplo de `threadExecutionWidth <= maxTotalThreadsPerThreadgroup` (`scar_metal_loader.h` + `scar_qw4_metal.mm`) |
 | `scar_metal_clamped_tg_256` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Clamp portátil de `SCAR_GPU_1D_BLOCK_256` delegando a `scar_metal_clamped_tg` (`19×`) |
 | `scar_metal_encode_stage_common` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Codificador único 1D/2D de estágio de pipeline com offsets explícitos (`16×` em `scar_metal_loader.h` + `scar_scientific_metal.mm`) |
@@ -97,6 +98,7 @@
 | `msl_qw4_block_scale_bits` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Leitor bit-level `uint` de escala de bloco FP16/FP32 preservando subnormais `1e-42f` (`3×` em `k_qw4_embed_lookup` + `k_qw4_block_gemv`) |
 | `msl_qw4_fma_2e_bits` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Acumulador FMA `2^E` bit-level FTZ-imune `(au, bu) -> (acc_m, acc_e)` contra `(+Inf)+(-Inf)=NaN` e subnormais `1e-42f` (`9×` nos kernels `k_qw4_*`) |
 | `msl_qw4_unit_row_2e_generic` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template único `<IsDevice, VecPtr>` normalização unitária `2^E` bit-level FTZ-imune (`6×` em `k_qw4_deltanet_recur` + `k_qw4_scache_mh_step`) |
+| `msl_qw4_resolve_gemv_slot` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Resolvedor indireto de slot + multi-pool (`blob_base0..3` por `sl.pool_idx & 3u`) compartilhado pelos 3 kernels GEMV Qw4 (`prep_tiles`/`prep_scar`/`block_gemv`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

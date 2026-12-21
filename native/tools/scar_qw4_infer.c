@@ -379,24 +379,25 @@ static int qw4_run_self_test(void) {
     if (scar_qw4_metal_is_available()) {
         const char* prev_lru_mb = getenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
         const char* prev_lru_sl = getenv("SCAR_METAL_MOE_LRU_MAX_SLOTS");
-        char saved_lru_mb[64];
-        char saved_lru_sl[64];
-        int had_lru_mb = 0, had_lru_sl = 0;
-        if (prev_lru_mb != NULL) {
-            snprintf(saved_lru_mb, sizeof(saved_lru_mb), "%s", prev_lru_mb);
-            had_lru_mb = 1;
-        }
-        if (prev_lru_sl != NULL) {
-            snprintf(saved_lru_sl, sizeof(saved_lru_sl), "%s", prev_lru_sl);
-            had_lru_sl = 1;
-        }
+        const char* prev_lru_pc = getenv("SCAR_METAL_MOE_POOL_CAP_BYTES");
+        const char* prev_lru_di = getenv("SCAR_METAL_MOE_DIRECT_IO");
+        char saved_lru_mb[64], saved_lru_sl[64], saved_lru_pc[64], saved_lru_di[64];
+        int had_lru_mb = 0, had_lru_sl = 0, had_lru_pc = 0, had_lru_di = 0;
+        if (prev_lru_mb != NULL) { snprintf(saved_lru_mb, sizeof(saved_lru_mb), "%s", prev_lru_mb); had_lru_mb = 1; }
+        if (prev_lru_sl != NULL) { snprintf(saved_lru_sl, sizeof(saved_lru_sl), "%s", prev_lru_sl); had_lru_sl = 1; }
+        if (prev_lru_pc != NULL) { snprintf(saved_lru_pc, sizeof(saved_lru_pc), "%s", prev_lru_pc); had_lru_pc = 1; }
+        if (prev_lru_di != NULL) { snprintf(saved_lru_di, sizeof(saved_lru_di), "%s", prev_lru_di); had_lru_di = 1; }
         (void)unsetenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
         (void)unsetenv("SCAR_METAL_MOE_LRU_MAX_SLOTS");
+        (void)unsetenv("SCAR_METAL_MOE_POOL_CAP_BYTES");
+        (void)unsetenv("SCAR_METAL_MOE_DIRECT_IO");
 
         ScarQw4MetalEngine* mtl = NULL;
         int m_open_rc = scar_qw4_metal_open(p_model, NULL, NULL, p_uscar, &cfg, &mtl);
         if (had_lru_mb) (void)setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", saved_lru_mb, 1);
         if (had_lru_sl) (void)setenv("SCAR_METAL_MOE_LRU_MAX_SLOTS", saved_lru_sl, 1);
+        if (had_lru_pc) (void)setenv("SCAR_METAL_MOE_POOL_CAP_BYTES", saved_lru_pc, 1);
+        if (had_lru_di) (void)setenv("SCAR_METAL_MOE_DIRECT_IO", saved_lru_di, 1);
         if (m_open_rc != 0) {
             scar_qw4_cpu_close(cpu);
             goto cleanup;
@@ -619,12 +620,12 @@ int main(int argc, char** argv) {
         memset(&lru_st, 0, sizeof(lru_st));
         (void)scar_qw4_metal_get_lru_stats(mtl, &lru_st);
         if (lru_st.enabled != 0u) {
-            printf("[scar-qw4-infer] backend=metal-moe-lru windows=%zu zc_dense=1 wired_mb=%.1f/%.1f lru_pool_mb=%.1f lru_slots=%u d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u state_bytes=%llu\n",
+            printf("[scar-qw4-infer] backend=metal-moe-lru windows=%zu zc_dense=1 wired_mb=%.1f/%.1f lru_pool_mb=%.1f lru_slots=%u pools=%u d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u state_bytes=%llu\n",
                    scar_qw4_metal_window_count(mtl),
                    (double)lru_st.wired_zc_bytes / (1024.0 * 1024.0),
                    (double)lru_st.file_bytes / (1024.0 * 1024.0),
                    (double)lru_st.pool_bytes / (1024.0 * 1024.0),
-                   lru_st.pool_slots,
+                   lru_st.pool_slots, lru_st.num_pools,
                    info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
                    info.moe_layers, info.hc_count, info.vocab_size, cfg.ring_len,
                    (unsigned long long)scar_qw4_metal_state_bytes(mtl));
@@ -637,6 +638,7 @@ int main(int argc, char** argv) {
                    info.moe_layers, info.hc_count, info.vocab_size, cfg.ring_len,
                    (unsigned long long)scar_qw4_metal_state_bytes(mtl));
         }
+        (void)fflush(stdout);
     } else
 #endif
     {
@@ -747,6 +749,7 @@ int main(int argc, char** argv) {
         memset(&last_m, 0, sizeof(last_m));
         for (size_t i = 0u; i < prompt_len; ++i) {
             int rc = -1;
+            uint32_t pflags = (i + 1u < prompt_len) ? SCAR_QW4_STEP_SKIP_READOUT : 0u;
             if (i + 1u == prompt_len) {
                 /* Generation-only anti-loop: clear prompt-prefix history before sampling token #1 */
                 int crc = -1;
@@ -758,10 +761,10 @@ int main(int argc, char** argv) {
                 if (crc != 0) { free(prompt_ids); exit_code = 1; goto done; }
             }
 #ifdef SCAR_HAS_METAL
-            if (use_metal) rc = scar_qw4_metal_step_token(mtl, prompt_ids[i], NULL, &last_m);
+            if (use_metal) rc = scar_qw4_metal_step_token_ex(mtl, prompt_ids[i], pflags, NULL, &last_m);
             else
 #endif
-            rc = scar_qw4_cpu_step_token(cpu, prompt_ids[i], NULL, &last_m);
+            rc = scar_qw4_cpu_step_token_ex(cpu, prompt_ids[i], pflags, NULL, &last_m);
             if (rc != 0) { free(prompt_ids); exit_code = 1; goto done; }
         }
         /* Clear final prompt token too so anti-loop during generation repulses ONLY generated tokens */
@@ -775,6 +778,7 @@ int main(int argc, char** argv) {
             if (crc != 0) { free(prompt_ids); exit_code = 1; goto done; }
         }
         printf("output:");
+        (void)fflush(stdout);
         uint8_t prompt_audit[4096];
         size_t  prompt_audit_len = 0u;
         for (size_t i = 0u; i < prompt_len && prompt_audit_len < sizeof(prompt_audit); ++i) {
@@ -799,6 +803,7 @@ int main(int argc, char** argv) {
         for (uint32_t g = 0u; g < max_tokens; ++g) {
             if (cur_vac != 0u || cur_tok == SCAR_QW4_VACUUM_TOKEN_SENTINEL) {
                 printf(" <VACUUM:0xFFFFFFFF>");
+                (void)fflush(stdout);
                 break;
             }
             if (bpe != NULL) {
@@ -815,9 +820,11 @@ int main(int argc, char** argv) {
                 } else {
                     printf(" [%u]", cur_tok);
                 }
+                (void)fflush(stdout);
                 if (bpe->hdr.eos_id < info.vocab_size && cur_tok == bpe->hdr.eos_id) break;
             } else {
                 printf(" %u", cur_tok);
+                (void)fflush(stdout);
                 if (gen_audit_len < sizeof(gen_audit)) {
                     gen_audit[gen_audit_len++] = (uint8_t)(cur_tok & 0xFFu);
                 }
