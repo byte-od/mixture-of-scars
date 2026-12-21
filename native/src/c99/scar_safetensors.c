@@ -10,6 +10,7 @@
 
 #include "scar_qw4_containers.h"
 #include "scar_codec_internal.h"
+#include <errno.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -235,16 +236,26 @@ int scar_json_parse_i64(ScarJsonCursor* j, int64_t* out_val) {
 }
 
 int scar_json_parse_bool(ScarJsonCursor* j, int* out_val) {
-    if (j == NULL || out_val == NULL) return -1;
+    if (j == NULL || out_val == NULL || j->pos > j->len) return -1;
     scar_json_skip_ws(j);
-    if (j->pos + 4u <= j->len && memcmp(j->ptr + j->pos, "true", 4u) == 0) {
+    if ((j->len - j->pos) >= 4u && memcmp(j->ptr + j->pos, "true", 4u) == 0) {
         j->pos += 4u;
         *out_val = 1;
         return 0;
     }
-    if (j->pos + 5u <= j->len && memcmp(j->ptr + j->pos, "false", 5u) == 0) {
+    if ((j->len - j->pos) >= 5u && memcmp(j->ptr + j->pos, "false", 5u) == 0) {
         j->pos += 5u;
         *out_val = 0;
+        return 0;
+    }
+    return -1;
+}
+
+int scar_json_parse_null(ScarJsonCursor* j) {
+    if (j == NULL || j->pos > j->len) return -1;
+    scar_json_skip_ws(j);
+    if ((j->len - j->pos) >= 4u && memcmp(j->ptr + j->pos, "null", 4u) == 0) {
+        j->pos += 4u;
         return 0;
     }
     return -1;
@@ -274,6 +285,72 @@ static int st_skip_number(ScarJsonCursor* j) {
         while (j->pos < j->len && j->ptr[j->pos] >= '0' && j->ptr[j->pos] <= '9') j->pos++;
     }
     return 0;
+}
+
+int scar_json_parse_f64(ScarJsonCursor* j, double* out_val) {
+    if (j == NULL || out_val == NULL) return -1;
+    scar_json_skip_ws(j);
+    size_t start = j->pos;
+    if (st_skip_number(j) != 0) return -1;
+    size_t n = j->pos - start;
+    if (n == 0u || n >= 128u) return -1;
+    char tmp[128];
+    memcpy(tmp, j->ptr + start, n);
+    tmp[n] = '\0';
+    errno = 0;
+    char* endp = NULL;
+    double v = strtod(tmp, &endp);
+    if (endp != tmp + n || !scar_isfinite_f64(v)) return -1;
+    *out_val = v;
+    return 0;
+}
+
+size_t scar_json_escape_bytes(
+    const uint8_t* src,
+    size_t src_len,
+    char* dst,
+    size_t dst_cap
+) {
+    if (src == NULL && src_len > 0u) return SIZE_MAX;
+    static const char hex[17] = "0123456789abcdef";
+    size_t w = 0u;
+    for (size_t i = 0u; i < src_len; ++i) {
+        uint8_t c = src[i];
+        size_t add = 1u;
+        char esc[6];
+        if (c == '"' || c == '\\') {
+            esc[0] = '\\'; esc[1] = (char)c; add = 2u;
+        } else if (c == '\b') {
+            esc[0] = '\\'; esc[1] = 'b'; add = 2u;
+        } else if (c == '\f') {
+            esc[0] = '\\'; esc[1] = 'f'; add = 2u;
+        } else if (c == '\n') {
+            esc[0] = '\\'; esc[1] = 'n'; add = 2u;
+        } else if (c == '\r') {
+            esc[0] = '\\'; esc[1] = 'r'; add = 2u;
+        } else if (c == '\t') {
+            esc[0] = '\\'; esc[1] = 't'; add = 2u;
+        } else if (c < 0x20u) {
+            esc[0] = '\\'; esc[1] = 'u'; esc[2] = '0'; esc[3] = '0';
+            esc[4] = hex[(c >> 4) & 0x0Fu];
+            esc[5] = hex[c & 0x0Fu];
+            add = 6u;
+        } else {
+            esc[0] = (char)c;
+            add = 1u;
+        }
+        if (w > SIZE_MAX - add - 1u) return SIZE_MAX;
+        if (dst != NULL) {
+            if (w + add >= dst_cap) return SIZE_MAX;
+            memcpy(dst + w, esc, add);
+        }
+        w += add;
+    }
+    if (dst != NULL) {
+        if (dst_cap == 0u || w >= dst_cap) return SIZE_MAX;
+        dst[w] = '\0';
+    }
+    return w;
 }
 
 int scar_json_skip_value(ScarJsonCursor* j, int depth) {

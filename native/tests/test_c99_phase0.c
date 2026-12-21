@@ -32,6 +32,7 @@
 #include "scar_model_layout.h"
 #include "scar_scientific_codec.h"
 #include "scar_qw4_containers.h"
+#include "scar_qw4_agent.h"
 #include "scar_qw4_test_fixture.h"
 
 #include <errno.h>
@@ -12302,6 +12303,440 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
     return 0;
 }
 
+typedef struct {
+    char content[256];
+    size_t content_len;
+    char reasoning[256];
+    size_t reasoning_len;
+    int invalid_utf8_chunks;
+} TestStreamSink;
+
+static int test_gate30_is_valid_utf8(const uint8_t* p, size_t n) {
+    size_t i = 0u;
+    while (i < n) {
+        uint8_t b0 = p[i];
+        if (b0 < 0x80u) {
+            i++;
+        } else if (b0 >= 0xC2u && b0 <= 0xDFu) {
+            if (i + 1u >= n || (p[i + 1u] & 0xC0u) != 0x80u) return 0;
+            i += 2u;
+        } else if (b0 >= 0xE0u && b0 <= 0xEFu) {
+            if (i + 2u >= n || (p[i + 1u] & 0xC0u) != 0x80u || (p[i + 2u] & 0xC0u) != 0x80u) return 0;
+            if (b0 == 0xE0u && p[i + 1u] < 0xA0u) return 0;
+            if (b0 == 0xEDu && p[i + 1u] >= 0xA0u) return 0;
+            i += 3u;
+        } else if (b0 >= 0xF0u && b0 <= 0xF4u) {
+            if (i + 3u >= n || (p[i + 1u] & 0xC0u) != 0x80u ||
+                (p[i + 2u] & 0xC0u) != 0x80u || (p[i + 3u] & 0xC0u) != 0x80u) return 0;
+            if (b0 == 0xF0u && p[i + 1u] < 0x90u) return 0;
+            if (b0 == 0xF4u && p[i + 1u] >= 0x90u) return 0;
+            i += 4u;
+        } else {
+            return 0;
+        }
+    }
+    return 1;
+}
+
+static int test_gate30_stream_cb(ScarQw4StreamChannel ch, const char* s, size_t n, void* ctx) {
+    TestStreamSink* sk = (TestStreamSink*)ctx;
+    if (!test_gate30_is_valid_utf8((const uint8_t*)s, n)) {
+        sk->invalid_utf8_chunks++;
+    }
+    if (ch == SCAR_QW4_STREAM_REASONING) {
+        if (sk->reasoning_len + n < sizeof(sk->reasoning)) {
+            memcpy(sk->reasoning + sk->reasoning_len, s, n);
+            sk->reasoning_len += n;
+            sk->reasoning[sk->reasoning_len] = '\0';
+        }
+    } else {
+        if (sk->content_len + n < sizeof(sk->content)) {
+            memcpy(sk->content + sk->content_len, s, n);
+            sk->content_len += n;
+            sk->content[sk->content_len] = '\0';
+        }
+    }
+    return 0;
+}
+
+static int test_gate30_wavea1_state_snapshot_and_agent(void) {
+    const unsigned long pid = (unsigned long)getpid();
+    char p_m[512], p_e[512], p_b[512], p_u[512], p_st[512], p_sym[512];
+    CHECK_TRUE(scar_fmt_tmp_path(p_m,   sizeof(p_m),   "scar_g30_%lu.qw4.scar", pid) == 0, "Gate 30: tmp model path");
+    CHECK_TRUE(scar_fmt_tmp_path(p_e,   sizeof(p_e),   "scar_g30_%lu.eng.scar", pid) == 0, "Gate 30: tmp engram path");
+    CHECK_TRUE(scar_fmt_tmp_path(p_b,   sizeof(p_b),   "scar_g30_%lu.bpe.scar", pid) == 0, "Gate 30: tmp bpe path");
+    CHECK_TRUE(scar_fmt_tmp_path(p_u,   sizeof(p_u),   "scar_g30_%lu.uscar",    pid) == 0, "Gate 30: tmp uscar path");
+    CHECK_TRUE(scar_fmt_tmp_path(p_st,  sizeof(p_st),  "scar_g30_%lu.qw4state", pid) == 0, "Gate 30: tmp state path");
+    CHECK_TRUE(scar_fmt_tmp_path(p_sym, sizeof(p_sym), "scar_g30_%lu.symlink",  pid) == 0, "Gate 30: tmp sym path");
+    (void)unlink(p_m); (void)unlink(p_e); (void)unlink(p_b); (void)unlink(p_u);
+    (void)unlink(p_st); (void)unlink(p_sym);
+
+    uint64_t chash = 0ULL;
+    CHECK_TRUE(scar_test_qw4_build_full_fixture(p_m, p_e, p_b, p_u, &chash) == 0, "Gate 30: fixture build failed");
+
+    ScarQw4EngineConfig cfg;
+    scar_qw4_default_engine_config(&cfg);
+    cfg.ring_len     = 16u;
+    cfg.biorth_slots = 8u;
+    cfg.sink_len     = 4u;
+
+    ScarQw4CpuEngine* eng = NULL;
+    CHECK_TRUE(scar_qw4_cpu_open(p_m, p_e, p_b, p_u, &cfg, &eng) == 0 && eng != NULL, "Gate 30: cpu_open failed");
+    size_t snap_sz = scar_qw4_cpu_state_snapshot_bytes(eng);
+    CHECK_TRUE(snap_sz >= (size_t)SCAR_QW4_STATE_DESCS_OFFSET && (snap_sz & 63u) == 0u, "Gate 30: snapshot size 64B aligned");
+
+    /* 1. Prefill 36 tokens (> ring_len + sink_len = 20 so W_fast, Biorth, Sink, DeltaNet, PLE are ALL active!) */
+    uint32_t seq[40];
+    for (uint32_t i = 0u; i < 40u; ++i) seq[i] = (i * 11u + 3u) % 128u;
+    ScarQw4StepMetrics m_pre;
+    CHECK_TRUE(scar_qw4_cpu_prefill_tokens(eng, seq, 36u, SCAR_QW4_STEP_SKIP_READOUT, NULL, &m_pre) == 0, "Gate 30: prefill 36");
+    CHECK_TRUE(m_pre.delta_bytes == 0 && m_pre.step_idx == 35ULL, "Gate 30: prefill step_idx & delta_bytes==0");
+
+    uint8_t* snap = (uint8_t*)malloc(snap_sz);
+    CHECK_TRUE(snap != NULL, "Gate 30: malloc snap");
+    size_t written = 0u;
+    CHECK_TRUE(scar_qw4_cpu_save_state_mem(eng, snap, snap_sz, &written) == 0 && written == snap_sz, "Gate 30: save_state_mem");
+    CHECK_TRUE(scar_qw4_state_validate_buf(snap, snap_sz, 1, NULL) == 0, "Gate 30: validate_buf valid");
+    CHECK_TRUE(scar_qw4_cpu_save_state_file(eng, p_st) == 0, "Gate 30: save_state_file atomic");
+
+    /* Reference continuation tokens 36..39 */
+    float ref_logits[128];
+    ScarQw4StepMetrics ref_m;
+    for (uint32_t i = 36u; i < 40u; ++i) {
+        CHECK_TRUE(scar_qw4_cpu_step_token(eng, seq[i], ref_logits, &ref_m) == 0 && ref_m.delta_bytes == 0, "Gate 30: ref cont");
+    }
+
+    /* Reset -> load_state_mem -> 0.0-ULP bit-identical continuation! */
+    CHECK_TRUE(scar_qw4_cpu_reset_state(eng) == 0, "Gate 30: reset_state");
+    CHECK_TRUE(scar_qw4_cpu_load_state_mem(eng, snap, snap_sz, 1) == 0, "Gate 30: load_state_mem");
+    float got_logits[128];
+    ScarQw4StepMetrics got_m;
+    for (uint32_t i = 36u; i < 40u; ++i) {
+        CHECK_TRUE(scar_qw4_cpu_step_token(eng, seq[i], got_logits, &got_m) == 0 && got_m.delta_bytes == 0, "Gate 30: mem cont");
+    }
+    CHECK_TRUE(memcmp(ref_logits, got_logits, sizeof(ref_logits)) == 0 &&
+               ref_m.chosen_token == got_m.chosen_token && ref_m.step_idx == got_m.step_idx,
+               "Gate 30: load_state_mem 0.0-ULP bit-identical continuation");
+
+    /* Reset -> load_state_file -> 0.0-ULP bit-identical continuation! */
+    CHECK_TRUE(scar_qw4_cpu_reset_state(eng) == 0, "Gate 30: reset_state 2");
+    CHECK_TRUE(scar_qw4_cpu_load_state_file(eng, p_st, 1) == 0, "Gate 30: load_state_file");
+    for (uint32_t i = 36u; i < 40u; ++i) {
+        CHECK_TRUE(scar_qw4_cpu_step_token(eng, seq[i], got_logits, &got_m) == 0, "Gate 30: file cont");
+    }
+    CHECK_TRUE(memcmp(ref_logits, got_logits, sizeof(ref_logits)) == 0, "Gate 30: load_state_file 0.0-ULP match");
+
+    /* 2. Transactional fail-closed corruption suite (live engine state at step 36 MUST stay untouched!) */
+    CHECK_TRUE(scar_qw4_cpu_load_state_mem(eng, snap, snap_sz, 1) == 0, "Gate 30: reload baseline");
+    uint8_t* bad = (uint8_t*)malloc(snap_sz);
+    CHECK_TRUE(bad != NULL, "Gate 30: malloc bad");
+
+    /* 2a. Bad magic */
+    memcpy(bad, snap, snap_sz); bad[0] ^= 0xFFu;
+    CHECK_TRUE(scar_qw4_cpu_load_state_mem(eng, bad, snap_sz, 1) != 0, "Gate 30: bad magic rejected");
+    /* 2b. Bad hdr_crc32 */
+    memcpy(bad, snap, snap_sz); bad[offsetof(ScarQw4StateHeaderV1, hdr_crc32)] ^= 1u;
+    CHECK_TRUE(scar_qw4_cpu_load_state_mem(eng, bad, snap_sz, 1) != 0, "Gate 30: bad hdr_crc32 rejected");
+    /* 2c. Bad payload_crc32 */
+    memcpy(bad, snap, snap_sz); bad[snap_sz - 1u] ^= 1u;
+    CHECK_TRUE(scar_qw4_cpu_load_state_mem(eng, bad, snap_sz, 1) != 0, "Gate 30: bad payload_crc32 rejected");
+    /* 2d. Truncated */
+    CHECK_TRUE(scar_qw4_cpu_load_state_mem(eng, snap, snap_sz - 64u, 1) != 0, "Gate 30: truncated rejected");
+    /* 2e. Forged causal invariant (wrong dn_conv_pos with valid CRCs!) */
+    memcpy(bad, snap, snap_sz);
+    {
+        ScarQw4StateLayerDescV1 ld0;
+        memcpy(&ld0, bad + (size_t)SCAR_QW4_STATE_DESCS_OFFSET, sizeof(ld0));
+        ld0.dn_conv_pos = (ld0.dn_conv_pos + 1u) % ld0.dn_conv_k;
+        memcpy(bad + (size_t)SCAR_QW4_STATE_DESCS_OFFSET, &ld0, sizeof(ld0));
+        scar_test_qw4_reseal_state_crcs(bad, snap_sz);
+        CHECK_TRUE(scar_qw4_cpu_load_state_mem(eng, bad, snap_sz, 1) != 0, "Gate 30: forged dn_conv_pos rejected");
+    }
+    /* 2f. Injected NaN in dn_state_s with valid CRCs! */
+    memcpy(bad, snap, snap_sz);
+    {
+        ScarQw4StateLayerDescV1 ld0;
+        memcpy(&ld0, bad + (size_t)SCAR_QW4_STATE_DESCS_OFFSET, sizeof(ld0));
+        uint32_t qnan = 0x7FC00000u;
+        memcpy(bad + (size_t)ld0.payload_offset, &qnan, sizeof(qnan));
+        scar_test_qw4_reseal_state_crcs(bad, snap_sz);
+        CHECK_TRUE(scar_qw4_cpu_load_state_mem(eng, bad, snap_sz, 1) != 0, "Gate 30: NaN payload rejected");
+    }
+    /* 2g. Symlink rejected on load_state_file (O_NOFOLLOW) */
+    CHECK_TRUE(symlink(p_st, p_sym) == 0, "Gate 30: create symlink");
+    CHECK_TRUE(scar_qw4_cpu_load_state_file(eng, p_sym, 1) != 0, "Gate 30: symlink load rejected");
+    /* 2h. Mismatched config (different ring_len) rejected */
+    {
+        ScarQw4EngineConfig cfg2 = cfg;
+        cfg2.ring_len = 24u;
+        ScarQw4CpuEngine* eng2 = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(p_m, p_e, p_b, p_u, &cfg2, &eng2) == 0, "Gate 30: open ring_len=24");
+        CHECK_TRUE(scar_qw4_cpu_load_state_mem(eng2, snap, snap_sz, 1) != 0, "Gate 30: mismatched ring_len rejected");
+        scar_qw4_cpu_close(eng2);
+    }
+    /* Verify live engine was 100% untouched by ALL failed loads above! */
+    for (uint32_t i = 36u; i < 40u; ++i) {
+        CHECK_TRUE(scar_qw4_cpu_step_token(eng, seq[i], got_logits, &got_m) == 0, "Gate 30: post-corrupt cont");
+    }
+    CHECK_TRUE(memcmp(ref_logits, got_logits, sizeof(ref_logits)) == 0, "Gate 30: transactional load preserved live state");
+
+    /* 2i. step_idx == SCAR_QW4_STATE_MAX_STEP_IDX boundary: snapshot loads cleanly, next step/prefill fails closed! */
+    memcpy(bad, snap, snap_sz);
+    {
+        ScarQw4StateHeaderV1 sh;
+        memcpy(&sh, bad, sizeof(sh));
+        sh.step_idx = SCAR_QW4_STATE_MAX_STEP_IDX;
+        memcpy(bad, &sh, sizeof(sh));
+        for (uint32_t l = 0u; l < sh.num_layers; ++l) {
+            ScarQw4StateLayerDescV1 ld;
+            size_t loff = (size_t)SCAR_QW4_STATE_DESCS_OFFSET + (size_t)l * sizeof(ld);
+            memcpy(&ld, bad + loff, sizeof(ld));
+            if ((ld.layer_flags & SCAR_QW4_STATE_LAYER_DN) != 0u && ld.dn_conv_k > 0u) {
+                ld.dn_conv_pos = (uint32_t)(sh.step_idx % (uint64_t)ld.dn_conv_k);
+            }
+            if ((ld.layer_flags & SCAR_QW4_STATE_LAYER_SCACHE) != 0u) {
+                ld.sc_ring_pos = (uint32_t)(sh.step_idx % (uint64_t)sh.ring_len);
+            }
+            if ((ld.layer_flags & SCAR_QW4_STATE_LAYER_PLE) != 0u && ld.ple_conv_ring_len > 0u) {
+                ld.ple_conv_pos = (uint32_t)(sh.step_idx % (uint64_t)ld.ple_conv_ring_len);
+            }
+            memcpy(bad + loff, &ld, sizeof(ld));
+        }
+        scar_test_qw4_reseal_state_crcs(bad, snap_sz);
+        CHECK_TRUE(scar_qw4_cpu_load_state_mem(eng, bad, snap_sz, 1) == 0, "Gate 30: MAX_STEP_IDX snapshot valid");
+        CHECK_TRUE(scar_qw4_cpu_step_token(eng, seq[0], NULL, &got_m) != 0, "Gate 30: step at MAX_STEP_IDX fails closed");
+        CHECK_TRUE(scar_qw4_cpu_prefill_tokens(eng, seq, 2u, SCAR_QW4_STEP_SKIP_READOUT, NULL, &got_m) != 0,
+                   "Gate 30: prefill at MAX_STEP_IDX fails closed");
+        CHECK_TRUE(scar_qw4_cpu_reset_state(eng) == 0, "Gate 30: reset after MAX_STEP_IDX test");
+    }
+    free(bad);
+
+    /* 3. ScarQw4BackendOps + ScarQw4PrefixCache (strict m < n, LRU eviction, GDPR epoch wipe) */
+    {
+        ScarQw4BackendOps ops;
+        CHECK_TRUE(scar_qw4_backend_init_cpu(eng, &ops) == 0, "Gate 30: backend_init_cpu");
+        ScarQw4PrefixCache* cache = scar_qw4_prefix_cache_create(2u, (uint64_t)snap_sz * 2ULL);
+        CHECK_TRUE(cache != NULL, "Gate 30: prefix_cache_create");
+
+        ScarQw4PrefillResult pf1, pf2;
+        CHECK_TRUE(scar_qw4_cached_prefill(&ops, cache, seq, 28u, 16u, &pf1) == 0, "Gate 30: cached_prefill 1");
+        CHECK_TRUE(pf1.cached_prefix_tokens == 0u && pf1.last_metrics.delta_bytes == 0, "Gate 30: cold miss");
+        /* Query with same prefix [0..26] + different suffix -> MUST hit 27 (m < n)! */
+        uint32_t seq2[32];
+        memcpy(seq2, seq, 28u * sizeof(uint32_t));
+        seq2[27] = 77u; seq2[28] = 88u; seq2[29] = 99u;
+        CHECK_TRUE(scar_qw4_cached_prefill(&ops, cache, seq2, 30u, 16u, &pf2) == 0, "Gate 30: cached_prefill 2");
+        CHECK_TRUE(pf2.cached_prefix_tokens == 27u && pf2.last_metrics.delta_bytes == 0, "Gate 30: strict prefix hit 27");
+
+        /* Exact match m == n MUST NOT return 27 on query_len == 27 (strict m < n); hits shorter 16 instead! */
+        const uint8_t* sp = NULL;
+        size_t sl = 0u;
+        uint32_t m_exact = scar_qw4_prefix_cache_find_longest(cache, seq, 27u, &sp, &sl);
+        CHECK_TRUE(m_exact < 27u, "Gate 30: m < n strictly enforced");
+
+        /* GDPR epoch bump invalidates all cached snapshots! */
+        scar_qw4_prefix_cache_bump_uscar_epoch(cache);
+        CHECK_TRUE(scar_qw4_prefix_cache_find_longest(cache, seq2, 30u, &sp, &sl) == 0u, "Gate 30: GDPR epoch clears cache");
+        scar_qw4_prefix_cache_destroy(cache);
+    }
+
+    /* 4. Agentic Wire JSON Parser + ChatML Formatter + <think>/<tool_call> Parser + 4-byte UTF-8 StreamDecoder */
+    {
+        const char* req_j =
+            "{\"messages\":[{\"role\":\"system\",\"content\":\"Be concise.\"},"
+            "{\"role\":\"user\",\"content\":\"Read main.c\"}],"
+            "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\"}}}],"
+            "\"temperature\":0,\"max_tokens\":64,\"stream\":false}";
+        ScarQw4ChatRequest creq;
+        char emsg[128];
+        CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)req_j, strlen(req_j), 512u, &creq, emsg, sizeof(emsg)) == 0,
+                   "Gate 30: parse valid chat request");
+        CHECK_TRUE(creq.num_messages == 2u && creq.tools_raw_json != NULL && creq.has_temperature == 1 &&
+                   scar_qw4_map_temp_to_tsallis_inv_temp(creq.temperature) == SCAR_QW4_ZERO_TEMP_INV_TEMP_F32,
+                   "Gate 30: temp=0 maps to finite Tsallis inv_temp (zero argmax)");
+        char* prompt = NULL;
+        size_t plen = 0u, sys_b = 0u;
+        CHECK_TRUE(scar_qw4_format_chat_prompt(&creq, &prompt, &plen, &sys_b) == 0 &&
+                   sys_b > 0u && sys_b < plen && strstr(prompt, "<tools>") != NULL,
+                   "Gate 30: format ChatML with tools & sys_prefix_bytes");
+        free(prompt);
+        scar_qw4_chat_request_free(&creq);
+
+        /* Reject forbidden n=2 and logprobs=true */
+        const char* bad_n = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"n\":2}";
+        CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)bad_n, strlen(bad_n), 64u, &creq, NULL, 0u) != 0,
+                   "Gate 30: reject n=2");
+        const char* bad_lp = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"logprobs\":true}";
+        CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)bad_lp, strlen(bad_lp), 64u, &creq, NULL, 0u) != 0,
+                   "Gate 30: reject logprobs=true");
+
+        /* Structured <think> + <tool_call> parser (incl. pre-<think> preservation & truncated UTF-8 sanitization) */
+        const char* raw_asst =
+            "Intro <think>Need to inspect file.</think>\n"
+            "<tool_call>\n{\"name\":\"read_file\",\"arguments\":{\"path\":\"main.c\",\"start\":1}}\n</tool_call>\n"
+            "Checking now.";
+        ScarQw4ParsedOutput po;
+        CHECK_TRUE(scar_qw4_parse_assistant_output(raw_asst, strlen(raw_asst), &po) == 0, "Gate 30: parse assistant output");
+        CHECK_TRUE(po.reasoning_content != NULL && strcmp(po.reasoning_content, "Need to inspect file.") == 0,
+                   "Gate 30: extracted reasoning_content");
+        CHECK_TRUE(po.num_tool_calls == 1u && strcmp(po.tool_calls[0].name, "read_file") == 0 &&
+                   strstr(po.tool_calls[0].arguments_json, "main.c") != NULL,
+                   "Gate 30: extracted structured tool_call");
+        CHECK_TRUE(po.content != NULL && strstr(po.content, "Intro") != NULL && strstr(po.content, "Checking now.") != NULL,
+                   "Gate 30: visible content preserves pre-<think> and post-<tool_call>");
+        scar_qw4_parsed_output_free(&po);
+
+        const char raw_trunc[] = "Lead <think>trunc\xF0\x9F";
+        CHECK_TRUE(scar_qw4_parse_assistant_output(raw_trunc, sizeof(raw_trunc) - 1u, &po) == 0, "Gate 30: parse unclosed think");
+        CHECK_TRUE(po.content != NULL && strcmp(po.content, "Lead") == 0 &&
+                   po.reasoning_content != NULL &&
+                   test_gate30_is_valid_utf8((const uint8_t*)po.reasoning_content, strlen(po.reasoning_content)) &&
+                   strstr(po.reasoning_content, "\xEF\xBF\xBD") != NULL,
+                   "Gate 30: unclosed think preserves pre-text and sanitizes truncated UTF-8");
+        scar_qw4_parsed_output_free(&po);
+
+        /* Embedded 0x00 NUL parity between non-streaming JSON & SSE */
+        {
+            const char raw_nul[] = "<think>\0thought</think>\0hello";
+            CHECK_TRUE(scar_qw4_parse_assistant_output(raw_nul, sizeof(raw_nul) - 1u, &po) == 0 &&
+                       po.reasoning_content_len == 8u && po.content_len == 6u,
+                       "Gate 30: parse embedded NUL preserves exact lengths");
+            char* rj = NULL;
+            size_t rjl = 0u;
+            CHECK_TRUE(scar_qw4_build_chat_response_json(
+                           "id0", "m0", 1ULL, &po, "stop", 1u, 0u, 1u, 0.0, 0.0, 0.0, 64ULL, 0LL, &rj, &rjl) == 0 &&
+                       rj != NULL &&
+                       strstr(rj, "\\u0000thought") != NULL &&
+                       strstr(rj, "\\u0000hello") != NULL,
+                       "Gate 30: build_chat_response_json escapes embedded NUL matching SSE");
+            free(rj);
+            scar_qw4_parsed_output_free(&po);
+        }
+
+        /* Adversarial format_chat_prompt: duplicate "arguments" keys (zero UAF/double-free) & NULL role fail-closed */
+        {
+            const char* dup_args_req =
+                "{\"messages\":[{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":["
+                "{\"id\":\"c1\",\"type\":\"function\",\"function\":{\"name\":\"f\",\"arguments\":\"{}\",\"arguments\":123}}"
+                "]},{\"role\":\"user\",\"content\":\"ok\"}]}";
+            ScarQw4ChatRequest dreq;
+            CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)dup_args_req, strlen(dup_args_req), 64u, &dreq, NULL, 0u) == 0,
+                       "Gate 30: parse dup arguments tool_calls");
+            char* dprompt = NULL;
+            size_t dplen = 0u;
+            CHECK_TRUE(scar_qw4_format_chat_prompt(&dreq, &dprompt, &dplen, NULL) == 0 && dprompt != NULL,
+                       "Gate 30: format_chat_prompt dup arguments safe under ASan");
+            free(dprompt);
+            scar_qw4_chat_request_free(&dreq);
+
+            ScarQw4ChatMessage null_msg;
+            memset(&null_msg, 0, sizeof(null_msg));
+            ScarQw4ChatRequest bad_req;
+            memset(&bad_req, 0, sizeof(bad_req));
+            bad_req.messages = &null_msg;
+            bad_req.num_messages = 1u;
+            CHECK_TRUE(scar_qw4_format_chat_prompt(&bad_req, &dprompt, &dplen, NULL) != 0,
+                       "Gate 30: format_chat_prompt rejects NULL role");
+        }
+
+        /* 1-byte-at-a-time AND whole-string UTF-8 (4-byte 🚀 + partial tag <t followed by 2-byte é) stream test */
+        const uint8_t stream_in[] =
+            "<think>ok</think>Hi \xF0\x9F\x9A\x80<t\xC3\xA9<tool_call>{\"name\":\"x\"}</tool_call>!";
+        for (int mode = 0; mode < 2; ++mode) {
+            ScarQw4StreamDecoder sdec;
+            TestStreamSink sink;
+            memset(&sink, 0, sizeof(sink));
+            scar_qw4_stream_decoder_init(&sdec, 0);
+            if (mode == 0) {
+                for (size_t i = 0u; i < sizeof(stream_in) - 1u; ++i) {
+                    CHECK_TRUE(scar_qw4_stream_decoder_feed(&sdec, stream_in + i, 1u, test_gate30_stream_cb, &sink) == 0,
+                               "Gate 30: stream feed 1 byte");
+                }
+            } else {
+                CHECK_TRUE(scar_qw4_stream_decoder_feed(&sdec, stream_in, sizeof(stream_in) - 1u, test_gate30_stream_cb, &sink) == 0,
+                           "Gate 30: stream feed whole buffer");
+            }
+            CHECK_TRUE(scar_qw4_stream_decoder_finish(&sdec, test_gate30_stream_cb, &sink) == 0, "Gate 30: stream finish");
+            CHECK_TRUE(sink.invalid_utf8_chunks == 0, "Gate 30: every SSE callback chunk MUST be complete valid UTF-8");
+            CHECK_TRUE(strcmp(sink.reasoning, "ok") == 0, "Gate 30: stream split <think> channel");
+            CHECK_TRUE(strcmp(sink.content, "Hi \xF0\x9F\x9A\x80<t\xC3\xA9!") == 0,
+                       "Gate 30: stream 4B/2B UTF-8 + partial tag + tool_call suppression");
+        }
+
+        /* Scoped <think>/<tool_call> parity (PoC 1A/1B/2A/2B): tags nested inside other tags NEVER corrupt state */
+        {
+            const char* nest1 = "<think>Explain <tool_call> tag</think>Hello";
+            CHECK_TRUE(scar_qw4_parse_assistant_output(nest1, strlen(nest1), &po) == 0 &&
+                       po.num_tool_calls == 0u &&
+                       po.reasoning_content != NULL && strcmp(po.reasoning_content, "Explain <tool_call> tag") == 0 &&
+                       po.content != NULL && strcmp(po.content, "Hello") == 0,
+                       "Gate 30: <tool_call> inside <think> stays reasoning (non-stream)");
+            scar_qw4_parsed_output_free(&po);
+
+            ScarQw4StreamDecoder sd1;
+            TestStreamSink sk1;
+            memset(&sk1, 0, sizeof(sk1));
+            scar_qw4_stream_decoder_init(&sd1, 0);
+            for (size_t i = 0u; i < strlen(nest1); ++i) {
+                CHECK_TRUE(scar_qw4_stream_decoder_feed(&sd1, (const uint8_t*)nest1 + i, 1u, test_gate30_stream_cb, &sk1) == 0,
+                           "Gate 30: nest1 feed");
+            }
+            CHECK_TRUE(scar_qw4_stream_decoder_finish(&sd1, test_gate30_stream_cb, &sk1) == 0 &&
+                       strcmp(sk1.reasoning, "Explain <tool_call> tag") == 0 &&
+                       strcmp(sk1.content, "Hello") == 0,
+                       "Gate 30: <tool_call> inside <think> stays reasoning (SSE)");
+
+            const char* nest2 = "<tool_call>{\"name\":\"f\",\"arguments\":{\"s\":\"<think>x</think><think>\"}}</tool_call>OK";
+            CHECK_TRUE(scar_qw4_parse_assistant_output(nest2, strlen(nest2), &po) == 0 &&
+                       po.num_tool_calls == 1u &&
+                       strcmp(po.tool_calls[0].name, "f") == 0 &&
+                       strstr(po.tool_calls[0].arguments_json, "<think>x</think><think>") != NULL &&
+                       po.reasoning_content == NULL &&
+                       po.content != NULL && strcmp(po.content, "OK") == 0,
+                       "Gate 30: <think> inside <tool_call> never breaks tool extraction (non-stream)");
+            scar_qw4_parsed_output_free(&po);
+
+            ScarQw4StreamDecoder sd2;
+            TestStreamSink sk2;
+            memset(&sk2, 0, sizeof(sk2));
+            scar_qw4_stream_decoder_init(&sd2, 0);
+            for (size_t i = 0u; i < strlen(nest2); ++i) {
+                CHECK_TRUE(scar_qw4_stream_decoder_feed(&sd2, (const uint8_t*)nest2 + i, 1u, test_gate30_stream_cb, &sk2) == 0,
+                           "Gate 30: nest2 feed");
+            }
+            CHECK_TRUE(scar_qw4_stream_decoder_finish(&sd2, test_gate30_stream_cb, &sk2) == 0 &&
+                       sk2.reasoning_len == 0u &&
+                       strcmp(sk2.content, "OK") == 0,
+                       "Gate 30: <think> inside <tool_call> never latches reasoning (SSE)");
+        }
+    }
+
+    /* 5. scar-qw4-serve binary --self-test & adversarial CLI rejections */
+    {
+        const char* srv_cands[4] = { "build_san/scar-qw4-serve", "./scar-qw4-serve",
+                                     "build/scar-qw4-serve", "native/build/scar-qw4-serve" };
+        const char* srv_bin = scar_test_find_cli_bin(srv_cands, 4u);
+        CHECK_TRUE(srv_bin != NULL, "Gate 30: scar-qw4-serve binary not found");
+        char cmd[2048];
+#ifdef __APPLE__
+        snprintf(cmd, sizeof(cmd), "/usr/bin/lockf -k /tmp/scar_mps_gpu.lock %s --self-test >/dev/null 2>&1", srv_bin);
+#else
+        snprintf(cmd, sizeof(cmd), "%s --self-test >/dev/null 2>&1", srv_bin);
+#endif
+        CHECK_TRUE(system(cmd) == 0, "Gate 30: scar-qw4-serve --self-test failed");
+        snprintf(cmd, sizeof(cmd), "%s --port 99999 >/dev/null 2>&1", srv_bin);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 30: serve --port 99999 not rejected");
+    }
+
+    free(snap);
+    scar_qw4_cpu_close(eng);
+    (void)unlink(p_m); (void)unlink(p_e); (void)unlink(p_b); (void)unlink(p_u);
+    (void)unlink(p_st); (void)unlink(p_sym);
+
+    printf("[PASS] Gate 30: Wave A1 SCARQW4S O(1) State Snapshot (0.0-ULP + Transactional) + PrefixCache + Agentic Parser + scar-qw4-serve\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -12333,6 +12768,7 @@ int main(void) {
     if (test_gate27_qw4_containers_and_safetensors() != 0) return 1;
     if (test_gate28_marco2_qw4_streaming_and_cli() != 0) return 1;
     if (test_gate29_marco3_qw4_c99_engine_and_cli() != 0) return 1;
-    printf("=== ALL 29 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate30_wavea1_state_snapshot_and_agent() != 0) return 1;
+    printf("=== ALL 30 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

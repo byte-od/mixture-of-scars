@@ -17,7 +17,9 @@
 #include "scar_qw4_containers.h"
 #include "scar_codec_internal.h"
 #include <errno.h>
+#include <fcntl.h>
 #include <math.h>
+#include <stddef.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
@@ -2118,5 +2120,977 @@ cleanup:
     free(dec_tmp);
     free(tmp_str2);
     free(tmp_str);
+    return rc;
+}
+
+/* ============================================================================
+ * 5. SCARQW4S — 64B-Aligned Binary O(1) State Snapshot Engine (Law 1 & Law 8)
+ *    Single-source serializer, validator, transactional unpacker, and atomic
+ *    file I/O shared identically by C99 and Apple Metal engines.
+ * ============================================================================ */
+
+#define SCAR_QW4_STATE_MAX_ATTN_Q15 (1u << 30)
+
+typedef struct {
+    uint64_t dn_conv_off,     dn_conv_bytes;
+    uint64_t dn_state_off,    dn_state_bytes;
+    uint64_t sc_wfast_off,    sc_wfast_bytes;
+    uint64_t sc_rk_off,       sc_rk_bytes;
+    uint64_t sc_rv_off,       sc_rv_bytes;
+    uint64_t sc_ra_off,       sc_ra_bytes;
+    uint64_t sc_sk_off,       sc_sk_bytes;
+    uint64_t sc_sv_off,       sc_sv_bytes;
+    uint64_t sc_bk_off,       sc_bk_bytes;
+    uint64_t sc_bkr_off,      sc_bkr_bytes;
+    uint64_t sc_bv_off,       sc_bv_bytes;
+    uint64_t sc_bp_off,       sc_bp_bytes;
+    uint64_t sc_bsal_off,     sc_bsal_bytes;
+    uint64_t sc_bbirth_off,   sc_bbirth_bytes;
+    uint64_t sc_buloo_off,    sc_buloo_bytes;
+    uint64_t sc_battn_off,    sc_battn_bytes;
+    uint64_t sc_bcnt_off,     sc_bcnt_bytes;
+    uint64_t sc_sema_off,     sc_sema_bytes;
+    uint64_t ple_conv_off,    ple_conv_bytes;
+    uint64_t total_layer_bytes;
+} Qw4StateLayerLayout;
+
+static int qw4_state_add_aligned_seg(uint64_t* io_cur, uint64_t raw_bytes, uint64_t* out_off, uint64_t* out_bytes) {
+    *out_off   = *io_cur;
+    *out_bytes = raw_bytes;
+    if (raw_bytes == 0ULL) return 0;
+    uint64_t aligned = 0ULL;
+    if (scar_checked_align_pow2_u64(raw_bytes, 64ULL, &aligned) != 0) return -1;
+    return scar_checked_add_u64(io_cur, aligned);
+}
+
+static int qw4_state_mul3_u64(uint64_t a, uint64_t b, uint64_t c, uint64_t* out_v) {
+    uint64_t ab = 0ULL;
+    if (scar_checked_mul_u64(a, b, &ab) != 0) return -1;
+    return scar_checked_mul_u64(ab, c, out_v);
+}
+
+static int qw4_state_compute_layer_layout(
+    uint32_t layer_flags,
+    uint32_t dn_num_v_heads,
+    uint32_t dn_k_dim,
+    uint32_t dn_v_dim,
+    uint32_t dn_conv_k,
+    uint32_t dn_qkv_total,
+    uint32_t qsa_kv_out,
+    uint32_t qsa_n_kv,
+    uint32_t qsa_sub_d,
+    uint32_t ring_len,
+    uint32_t biorth_slots,
+    uint32_t sink_len,
+    uint32_t ple_conv_ring_len,
+    uint32_t ple_proj_rows,
+    Qw4StateLayerLayout* out_lay
+) {
+    if (out_lay == NULL) return -1;
+    memset(out_lay, 0, sizeof(*out_lay));
+    if ((layer_flags & ~SCAR_QW4_STATE_LAYER_KNOWN_MASK) != 0u) return -1;
+    uint64_t cur = 0ULL;
+
+    if ((layer_flags & SCAR_QW4_STATE_LAYER_DN) != 0u) {
+        if (dn_num_v_heads == 0u || dn_k_dim == 0u || dn_v_dim == 0u || dn_k_dim != dn_v_dim) return -1;
+        uint64_t conv_b = 0ULL, s_b = 0ULL;
+        if (dn_conv_k > 0u) {
+            if (dn_qkv_total == 0u || qw4_state_mul3_u64((uint64_t)dn_conv_k, (uint64_t)dn_qkv_total, 4ULL, &conv_b) != 0) return -1;
+        }
+        uint64_t s_el = 0ULL;
+        if (qw4_state_mul3_u64((uint64_t)dn_num_v_heads, (uint64_t)dn_k_dim, (uint64_t)dn_v_dim, &s_el) != 0 ||
+            scar_checked_mul_u64(s_el, 4ULL, &s_b) != 0) {
+            return -1;
+        }
+        if (qw4_state_add_aligned_seg(&cur, conv_b, &out_lay->dn_conv_off,  &out_lay->dn_conv_bytes)  != 0 ||
+            qw4_state_add_aligned_seg(&cur, s_b,    &out_lay->dn_state_off, &out_lay->dn_state_bytes) != 0) {
+            return -1;
+        }
+    }
+
+    if ((layer_flags & SCAR_QW4_STATE_LAYER_SCACHE) != 0u) {
+        if (qsa_kv_out == 0u || qsa_n_kv == 0u || qsa_sub_d == 0u || (qsa_kv_out % qsa_n_kv) != 0u ||
+            ring_len < SCAR_QW4_MIN_RING_LEN || ring_len > SCAR_QW4_MAX_RING_LEN ||
+            biorth_slots < SCAR_QW4_MIN_BIORTH_SLOTS || biorth_slots > SCAR_QW4_MAX_BIORTH_SLOTS ||
+            sink_len > SCAR_QW4_MAX_SINK_LEN || sink_len > ring_len) {
+            return -1;
+        }
+        uint64_t wf_b = 0ULL, rg_b = 0ULL, ra_b = 0ULL, sk_b = 0ULL, bo_b = 0ULL, bs_b = 0ULL, nk_b = 0ULL;
+        if (qw4_state_mul3_u64((uint64_t)qsa_kv_out,   (uint64_t)qsa_sub_d,    4ULL, &wf_b) != 0 ||
+            qw4_state_mul3_u64((uint64_t)ring_len,     (uint64_t)qsa_kv_out,   4ULL, &rg_b) != 0 ||
+            qw4_state_mul3_u64((uint64_t)qsa_n_kv,     (uint64_t)ring_len,     4ULL, &ra_b) != 0 ||
+            qw4_state_mul3_u64((uint64_t)sink_len,     (uint64_t)qsa_kv_out,   4ULL, &sk_b) != 0 ||
+            qw4_state_mul3_u64((uint64_t)biorth_slots, (uint64_t)qsa_kv_out,   4ULL, &bo_b) != 0 ||
+            qw4_state_mul3_u64((uint64_t)qsa_n_kv,     (uint64_t)biorth_slots, 4ULL, &bs_b) != 0 ||
+            scar_checked_mul_u64((uint64_t)qsa_n_kv, 4ULL, &nk_b) != 0) {
+            return -1;
+        }
+        if (qw4_state_add_aligned_seg(&cur, wf_b, &out_lay->sc_wfast_off,  &out_lay->sc_wfast_bytes)  != 0 ||
+            qw4_state_add_aligned_seg(&cur, rg_b, &out_lay->sc_rk_off,     &out_lay->sc_rk_bytes)     != 0 ||
+            qw4_state_add_aligned_seg(&cur, rg_b, &out_lay->sc_rv_off,     &out_lay->sc_rv_bytes)     != 0 ||
+            qw4_state_add_aligned_seg(&cur, ra_b, &out_lay->sc_ra_off,     &out_lay->sc_ra_bytes)     != 0 ||
+            qw4_state_add_aligned_seg(&cur, sk_b, &out_lay->sc_sk_off,     &out_lay->sc_sk_bytes)     != 0 ||
+            qw4_state_add_aligned_seg(&cur, sk_b, &out_lay->sc_sv_off,     &out_lay->sc_sv_bytes)     != 0 ||
+            qw4_state_add_aligned_seg(&cur, bo_b, &out_lay->sc_bk_off,     &out_lay->sc_bk_bytes)     != 0 ||
+            qw4_state_add_aligned_seg(&cur, bo_b, &out_lay->sc_bkr_off,    &out_lay->sc_bkr_bytes)    != 0 ||
+            qw4_state_add_aligned_seg(&cur, bo_b, &out_lay->sc_bv_off,     &out_lay->sc_bv_bytes)     != 0 ||
+            qw4_state_add_aligned_seg(&cur, bo_b, &out_lay->sc_bp_off,     &out_lay->sc_bp_bytes)     != 0 ||
+            qw4_state_add_aligned_seg(&cur, bs_b, &out_lay->sc_bsal_off,   &out_lay->sc_bsal_bytes)   != 0 ||
+            qw4_state_add_aligned_seg(&cur, bs_b, &out_lay->sc_bbirth_off, &out_lay->sc_bbirth_bytes) != 0 ||
+            qw4_state_add_aligned_seg(&cur, bs_b, &out_lay->sc_buloo_off,  &out_lay->sc_buloo_bytes)  != 0 ||
+            qw4_state_add_aligned_seg(&cur, bs_b, &out_lay->sc_battn_off,  &out_lay->sc_battn_bytes)  != 0 ||
+            qw4_state_add_aligned_seg(&cur, nk_b, &out_lay->sc_bcnt_off,   &out_lay->sc_bcnt_bytes)   != 0 ||
+            qw4_state_add_aligned_seg(&cur, nk_b, &out_lay->sc_sema_off,   &out_lay->sc_sema_bytes)   != 0) {
+            return -1;
+        }
+    }
+
+    if ((layer_flags & SCAR_QW4_STATE_LAYER_PLE) != 0u) {
+        if (ple_conv_ring_len == 0u || ple_proj_rows == 0u) return -1;
+        uint64_t ple_b = 0ULL;
+        if (qw4_state_mul3_u64((uint64_t)ple_conv_ring_len, (uint64_t)ple_proj_rows, 4ULL, &ple_b) != 0 ||
+            qw4_state_add_aligned_seg(&cur, ple_b, &out_lay->ple_conv_off, &out_lay->ple_conv_bytes) != 0) {
+            return -1;
+        }
+    }
+
+    out_lay->total_layer_bytes = cur;
+    return 0;
+}
+
+static uint32_t qw4_state_layer_flags_from_bind(const ScarQw4StateLayerBind* lb) {
+    uint32_t f = 0u;
+    if (lb->has_deltanet != 0u) f |= SCAR_QW4_STATE_LAYER_DN;
+    if (lb->has_scache   != 0u) f |= SCAR_QW4_STATE_LAYER_SCACHE;
+    if (lb->has_ple_conv != 0u && lb->ple_conv_ring != NULL && lb->ple_conv_ring_len > 0u) {
+        f |= SCAR_QW4_STATE_LAYER_PLE;
+    }
+    return f;
+}
+
+static void qw4_state_fnv_feed_u32(uint64_t* h, uint32_t v) {
+    uint8_t b[4];
+    scar_st_u32(b, v);
+    for (size_t i = 0u; i < 4u; ++i) {
+        *h ^= (uint64_t)b[i];
+        *h *= 1099511628211ULL;
+    }
+}
+
+static void qw4_state_fnv_feed_u64(uint64_t* h, uint64_t v) {
+    qw4_state_fnv_feed_u32(h, (uint32_t)(v & 0xFFFFFFFFULL));
+    qw4_state_fnv_feed_u32(h, (uint32_t)(v >> 32));
+}
+
+uint64_t scar_qw4_state_compute_geom_hash(const ScarQw4StateEngineBind* eb) {
+    if (eb == NULL || eb->layers == NULL || eb->num_layers == 0u) return 0ULL;
+    uint64_t h = scar_hash_bytes_fnv1a64((const uint8_t*)"SCARQW4S_GEOM_V1", 16u);
+    qw4_state_fnv_feed_u32(&h, eb->qw4_hdr_crc32);
+    qw4_state_fnv_feed_u32(&h, eb->qw4_payload_crc32);
+    qw4_state_fnv_feed_u64(&h, eb->qw4_total_bytes);
+    qw4_state_fnv_feed_u32(&h, eb->qw4_num_descriptors);
+    qw4_state_fnv_feed_u32(&h, eb->d_model);
+    qw4_state_fnv_feed_u32(&h, eb->num_layers);
+    qw4_state_fnv_feed_u32(&h, eb->vocab_size);
+    qw4_state_fnv_feed_u32(&h, eb->num_experts);
+    qw4_state_fnv_feed_u32(&h, eb->moe_top_k);
+    qw4_state_fnv_feed_u32(&h, eb->hc_count);
+    qw4_state_fnv_feed_u32(&h, eb->has_final_hc);
+    qw4_state_fnv_feed_u32(&h, eb->deltanet_layers);
+    qw4_state_fnv_feed_u32(&h, eb->scache_layers);
+    qw4_state_fnv_feed_u32(&h, eb->has_engram ? 1u : 0u);
+    qw4_state_fnv_feed_u32(&h, eb->ple_pad_id);
+    if (eb->has_engram) {
+        qw4_state_fnv_feed_u32(&h, eb->eng_hdr_crc32);
+        qw4_state_fnv_feed_u32(&h, eb->eng_payload_crc32);
+    }
+    qw4_state_fnv_feed_u32(&h, eb->ring_len);
+    qw4_state_fnv_feed_u32(&h, eb->biorth_slots);
+    qw4_state_fnv_feed_u32(&h, eb->sink_len);
+    qw4_state_fnv_feed_u32(&h, eb->so2_phase_dim);
+    qw4_state_fnv_feed_u32(&h, scar_f32_to_bits(eb->so2_base_freq));
+    qw4_state_fnv_feed_u32(&h, scar_f32_to_bits(eb->scache_ring_beta));
+    qw4_state_fnv_feed_u32(&h, scar_f32_to_bits(eb->sal_decay));
+    qw4_state_fnv_feed_u32(&h, scar_f32_to_bits(eb->surp_thresh));
+
+    for (uint32_t l = 0u; l < eb->num_layers; ++l) {
+        const ScarQw4StateLayerBind* lb = &eb->layers[l];
+        uint32_t lf = qw4_state_layer_flags_from_bind(lb);
+        qw4_state_fnv_feed_u32(&h, l);
+        qw4_state_fnv_feed_u32(&h, lf);
+        if ((lf & SCAR_QW4_STATE_LAYER_DN) != 0u) {
+            qw4_state_fnv_feed_u32(&h, lb->dn_num_v_heads);
+            qw4_state_fnv_feed_u32(&h, lb->dn_k_dim);
+            qw4_state_fnv_feed_u32(&h, lb->dn_v_dim);
+            qw4_state_fnv_feed_u32(&h, lb->dn_conv_k);
+            qw4_state_fnv_feed_u32(&h, lb->dn_qkv_total);
+        }
+        if ((lf & SCAR_QW4_STATE_LAYER_SCACHE) != 0u) {
+            qw4_state_fnv_feed_u32(&h, lb->qsa_kv_out);
+            qw4_state_fnv_feed_u32(&h, lb->qsa_n_kv);
+            qw4_state_fnv_feed_u32(&h, lb->qsa_hd);
+            qw4_state_fnv_feed_u32(&h, lb->qsa_sub_d);
+        }
+        if ((lf & SCAR_QW4_STATE_LAYER_PLE) != 0u) {
+            qw4_state_fnv_feed_u32(&h, lb->ple_conv_ring_len);
+            qw4_state_fnv_feed_u32(&h, lb->ple_proj_rows);
+        }
+    }
+    return h;
+}
+
+size_t scar_qw4_state_calc_total_bytes(const ScarQw4StateEngineBind* eb) {
+    if (eb == NULL || eb->layers == NULL || eb->num_layers == 0u || eb->num_layers > SCAR_QW4_MAX_TENSORS) return 0u;
+    uint64_t descs_b = 0ULL;
+    if (scar_checked_mul_u64((uint64_t)eb->num_layers, (uint64_t)sizeof(ScarQw4StateLayerDescV1), &descs_b) != 0) {
+        return 0u;
+    }
+    uint64_t cur = SCAR_QW4_STATE_DESCS_OFFSET;
+    if (scar_checked_add_u64(&cur, descs_b) != 0) return 0u;
+    for (uint32_t l = 0u; l < eb->num_layers; ++l) {
+        const ScarQw4StateLayerBind* lb = &eb->layers[l];
+        uint32_t lf = qw4_state_layer_flags_from_bind(lb);
+        Qw4StateLayerLayout lay;
+        if (qw4_state_compute_layer_layout(
+                lf, lb->dn_num_v_heads, lb->dn_k_dim, lb->dn_v_dim, lb->dn_conv_k, lb->dn_qkv_total,
+                lb->qsa_kv_out, lb->qsa_n_kv, lb->qsa_sub_d,
+                eb->ring_len, eb->biorth_slots, eb->sink_len,
+                lb->ple_conv_ring_len, lb->ple_proj_rows, &lay) != 0) {
+            return 0u;
+        }
+        if (scar_checked_add_u64(&cur, lay.total_layer_bytes) != 0) return 0u;
+    }
+    if (!scar_u64_fits_size_t(cur)) return 0u;
+    return (size_t)cur;
+}
+
+static int qw4_state_validate_f32_slice(const uint8_t* p, uint64_t nbytes, int check_range, float min_v, float max_v) {
+    if ((nbytes & 3ULL) != 0ULL) return -1;
+    uint64_t n = nbytes >> 2;
+    for (uint64_t i = 0ULL; i < n; ++i) {
+        float v = scar_bits_to_f32(scar_ld_le32(p + (size_t)(i * 4ULL)));
+        if (!scar_isfinite_f32(v)) return -1;
+        if (check_range && (v < min_v || v > max_v)) return -1;
+    }
+    return 0;
+}
+
+static int qw4_state_validate_u32_max(const uint8_t* p, uint64_t nbytes, uint32_t max_v) {
+    if ((nbytes & 3ULL) != 0ULL) return -1;
+    uint64_t n = nbytes >> 2;
+    for (uint64_t i = 0ULL; i < n; ++i) {
+        uint32_t v = scar_ld_le32(p + (size_t)(i * 4ULL));
+        if (v > max_v) return -1;
+    }
+    return 0;
+}
+
+static int qw4_state_check_causal_invariants(
+    const ScarQw4StateHeaderV1* hdr,
+    const ScarQw4StateLayerDescV1* ld
+) {
+    if (hdr->step_idx > SCAR_QW4_STATE_MAX_STEP_IDX) return -1;
+    if ((ld->layer_flags & SCAR_QW4_STATE_LAYER_DN) != 0u) {
+        if (ld->dn_conv_k > 0u) {
+            if (ld->dn_conv_pos != (uint32_t)(hdr->step_idx % (uint64_t)ld->dn_conv_k)) return -1;
+        } else if (ld->dn_conv_pos != 0u) {
+            return -1;
+        }
+    }
+    if ((ld->layer_flags & SCAR_QW4_STATE_LAYER_SCACHE) != 0u) {
+        uint64_t rl = (uint64_t)hdr->ring_len;
+        uint64_t sl = (uint64_t)hdr->sink_len;
+        uint32_t exp_rpos  = (uint32_t)(hdr->step_idx % rl);
+        uint32_t exp_rval  = (hdr->step_idx < rl) ? (uint32_t)hdr->step_idx : hdr->ring_len;
+        uint32_t exp_sink  = 0u;
+        if (hdr->step_idx > rl) {
+            uint64_t past = hdr->step_idx - rl;
+            exp_sink = (past < sl) ? (uint32_t)past : hdr->sink_len;
+        }
+        uint32_t exp_evict = (hdr->step_idx > rl + sl) ? 1u : 0u;
+        if (ld->sc_ring_pos   != exp_rpos ||
+            ld->sc_ring_valid != exp_rval ||
+            ld->sc_sink_count != exp_sink ||
+            ld->sc_evicted    != exp_evict) {
+            return -1;
+        }
+    }
+    if ((ld->layer_flags & SCAR_QW4_STATE_LAYER_PLE) != 0u) {
+        if (ld->ple_conv_ring_len == 0u ||
+            ld->ple_conv_pos != (uint32_t)(hdr->step_idx % (uint64_t)ld->ple_conv_ring_len)) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static int qw4_state_validate_layer_payload(
+    const ScarQw4StateHeaderV1* hdr,
+    const ScarQw4StateLayerDescV1* ld,
+    const Qw4StateLayerLayout* lay,
+    const uint8_t* layer_base
+) {
+    if ((ld->layer_flags & SCAR_QW4_STATE_LAYER_DN) != 0u) {
+        if (lay->dn_conv_bytes > 0ULL &&
+            qw4_state_validate_f32_slice(layer_base + (size_t)lay->dn_conv_off, lay->dn_conv_bytes, 0, 0.0f, 0.0f) != 0) {
+            return -1;
+        }
+        if (qw4_state_validate_f32_slice(layer_base + (size_t)lay->dn_state_off, lay->dn_state_bytes, 0, 0.0f, 0.0f) != 0) {
+            return -1;
+        }
+    }
+    if ((ld->layer_flags & SCAR_QW4_STATE_LAYER_SCACHE) != 0u) {
+        if (qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_wfast_off, lay->sc_wfast_bytes, 0, 0.0f, 0.0f) != 0 ||
+            qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_rk_off,    lay->sc_rk_bytes,    0, 0.0f, 0.0f) != 0 ||
+            qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_rv_off,    lay->sc_rv_bytes,    0, 0.0f, 0.0f) != 0 ||
+            qw4_state_validate_u32_max  (layer_base + (size_t)lay->sc_ra_off,    lay->sc_ra_bytes,    SCAR_QW4_STATE_MAX_ATTN_Q15) != 0) {
+            return -1;
+        }
+        if (lay->sc_sk_bytes > 0ULL) {
+            if (qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_sk_off, lay->sc_sk_bytes, 0, 0.0f, 0.0f) != 0 ||
+                qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_sv_off, lay->sc_sv_bytes, 0, 0.0f, 0.0f) != 0) {
+                return -1;
+            }
+        }
+        if (qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_bk_off,    lay->sc_bk_bytes,    0, 0.0f, 0.0f) != 0 ||
+            qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_bkr_off,   lay->sc_bkr_bytes,   0, 0.0f, 0.0f) != 0 ||
+            qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_bv_off,    lay->sc_bv_bytes,    0, 0.0f, 0.0f) != 0 ||
+            qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_bp_off,    lay->sc_bp_bytes,    0, 0.0f, 0.0f) != 0 ||
+            qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_bsal_off,  lay->sc_bsal_bytes,  1, 0.0f, SCAR_QW4_BIORTH_SAL_CAP_F32) != 0 ||
+            qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_buloo_off, lay->sc_buloo_bytes, 1, 0.0f, 1.0f) != 0 ||
+            qw4_state_validate_u32_max  (layer_base + (size_t)lay->sc_battn_off, lay->sc_battn_bytes, SCAR_QW4_STATE_MAX_ATTN_Q15) != 0 ||
+            qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_sema_off,  lay->sc_sema_bytes,  1, 0.0f, SCAR_QW4_BIORTH_SAL_CAP_F32) != 0) {
+            return -1;
+        }
+        const uint8_t* bcnt_p   = layer_base + (size_t)lay->sc_bcnt_off;
+        const uint8_t* bbirth_p = layer_base + (size_t)lay->sc_bbirth_off;
+        for (uint32_t hkv = 0u; hkv < ld->qsa_n_kv; ++hkv) {
+            uint32_t bc = scar_ld_le32(bcnt_p + (size_t)hkv * 4u);
+            if (bc > hdr->biorth_slots) return -1;
+            if (ld->sc_evicted == 0u && bc != 0u) return -1;
+            for (uint32_t m = 0u; m < bc; ++m) {
+                uint32_t bstep = scar_ld_le32(bbirth_p + ((size_t)hkv * (size_t)hdr->biorth_slots + (size_t)m) * 4u);
+                if ((uint64_t)bstep + (uint64_t)hdr->ring_len >= hdr->step_idx) return -1;
+            }
+        }
+    }
+    if ((ld->layer_flags & SCAR_QW4_STATE_LAYER_PLE) != 0u) {
+        if (qw4_state_validate_f32_slice(layer_base + (size_t)lay->ple_conv_off, lay->ple_conv_bytes, 0, 0.0f, 0.0f) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+int scar_qw4_state_validate_buf(
+    const uint8_t* buf,
+    size_t byte_len,
+    int verify_crc,
+    ScarQw4StateHeaderV1* out_hdr_opt
+) {
+    if (buf == NULL || byte_len < (size_t)SCAR_QW4_STATE_DESCS_OFFSET) return -1;
+    ScarQw4StateHeaderV1 hdr;
+    memcpy(&hdr, buf, sizeof(hdr));
+    if (memcmp(hdr.magic, SCAR_QW4_STATE_MAGIC, 8u) != 0) return -1;
+    if (hdr.version != SCAR_QW4_STATE_VERSION) return -1;
+    if ((hdr.flags & ~SCAR_QW4_STATE_FLAG_KNOWN_MASK) != 0u) return -1;
+    if (hdr.reserved[0] != 0u || hdr.reserved[1] != 0u) return -1;
+
+    uint32_t exp_hcrc = scar_crc32_compute(buf, offsetof(ScarQw4StateHeaderV1, hdr_crc32), 0u);
+    if (hdr.hdr_crc32 != exp_hcrc) return -1;
+
+    if (hdr.d_model < 64u || (hdr.d_model & 63u) != 0u ||
+        hdr.num_layers == 0u || hdr.num_layers > SCAR_QW4_MAX_TENSORS ||
+        hdr.vocab_size == 0u || (hdr.hc_count != 1u && hdr.hc_count != 4u)) {
+        return -1;
+    }
+    if (hdr.ring_len < SCAR_QW4_MIN_RING_LEN || hdr.ring_len > SCAR_QW4_MAX_RING_LEN ||
+        hdr.biorth_slots < SCAR_QW4_MIN_BIORTH_SLOTS || hdr.biorth_slots > SCAR_QW4_MAX_BIORTH_SLOTS ||
+        hdr.sink_len > SCAR_QW4_MAX_SINK_LEN || hdr.sink_len > hdr.ring_len) {
+        return -1;
+    }
+    if (hdr.step_idx > SCAR_QW4_STATE_MAX_STEP_IDX) return -1;
+    if (hdr.recent_len > SCAR_QW4_RECENT_RING_CAP || hdr.recent_pos >= SCAR_QW4_RECENT_RING_CAP) return -1;
+    if (hdr.recent_len < SCAR_QW4_RECENT_RING_CAP && hdr.recent_pos != hdr.recent_len) return -1;
+    for (uint32_t i = 0u; i < 3u; ++i) {
+        if (hdr.ple_tok_hist[i] >= hdr.vocab_size) return -1;
+    }
+
+    if (hdr.layer_descs_offset != SCAR_QW4_STATE_DESCS_OFFSET) return -1;
+    uint64_t descs_bytes = 0ULL;
+    if (scar_checked_mul_u64((uint64_t)hdr.num_layers, (uint64_t)sizeof(ScarQw4StateLayerDescV1), &descs_bytes) != 0) {
+        return -1;
+    }
+    uint64_t exp_payload_off = SCAR_QW4_STATE_DESCS_OFFSET;
+    if (scar_checked_add_u64(&exp_payload_off, descs_bytes) != 0) return -1;
+    if (hdr.payload_offset != exp_payload_off) return -1;
+    if ((hdr.total_bytes & 63ULL) != 0ULL || hdr.total_bytes < hdr.payload_offset ||
+        hdr.total_bytes != (uint64_t)byte_len) {
+        return -1;
+    }
+
+    if (verify_crc) {
+        uint32_t pcrc = scar_crc32_compute(
+            buf + (size_t)SCAR_QW4_STATE_RECENT_OFFSET,
+            byte_len - (size_t)SCAR_QW4_STATE_RECENT_OFFSET,
+            0u);
+        if (pcrc != hdr.payload_crc32) return -1;
+    }
+
+    /* Validate recent_tokens[0..63] */
+    const uint8_t* rtok_p = buf + (size_t)SCAR_QW4_STATE_RECENT_OFFSET;
+    for (uint32_t i = 0u; i < SCAR_QW4_RECENT_RING_CAP; ++i) {
+        uint32_t tid = scar_ld_le32(rtok_p + (size_t)i * 4u);
+        if (i < hdr.recent_len) {
+            if (tid >= hdr.vocab_size) return -1;
+        } else if (tid != 0u) {
+            return -1;
+        }
+    }
+
+    /* Law-1 Phase A: verify ALL layer descriptors, counts, bounds & global span disjointness BEFORE scanning payloads! */
+    ScarSpan64* spans = (ScarSpan64*)malloc((size_t)hdr.num_layers * sizeof(ScarSpan64));
+    if (spans == NULL) return -1;
+    size_t n_spans = 0u;
+    uint32_t dn_cnt = 0u, sc_cnt = 0u;
+    int rc = -1;
+
+    for (uint32_t l = 0u; l < hdr.num_layers; ++l) {
+        ScarQw4StateLayerDescV1 ld;
+        memcpy(&ld, buf + (size_t)hdr.layer_descs_offset + (size_t)l * sizeof(ld), sizeof(ld));
+        if (ld.layer_idx != l || (ld.layer_flags & ~SCAR_QW4_STATE_LAYER_KNOWN_MASK) != 0u) goto done;
+        if (ld.reserved0 != 0u || ld.reserved[0] != 0ULL || ld.reserved[1] != 0ULL ||
+            ld.reserved[2] != 0ULL || ld.reserved[3] != 0ULL) {
+            goto done;
+        }
+        if ((ld.layer_flags & SCAR_QW4_STATE_LAYER_DN) != 0u) dn_cnt++;
+        if ((ld.layer_flags & SCAR_QW4_STATE_LAYER_SCACHE) != 0u) {
+            if (ld.qsa_n_kv == 0u || ld.qsa_hd == 0u ||
+                (ld.qsa_kv_out % ld.qsa_n_kv) != 0u ||
+                ld.qsa_hd != (ld.qsa_kv_out / ld.qsa_n_kv)) {
+                goto done;
+            }
+            sc_cnt++;
+        }
+        if (qw4_state_check_causal_invariants(&hdr, &ld) != 0) goto done;
+
+        Qw4StateLayerLayout lay;
+        if (qw4_state_compute_layer_layout(
+                ld.layer_flags, ld.dn_num_v_heads, ld.dn_k_dim, ld.dn_v_dim, ld.dn_conv_k, ld.dn_qkv_total,
+                ld.qsa_kv_out, ld.qsa_n_kv, ld.qsa_sub_d,
+                hdr.ring_len, hdr.biorth_slots, hdr.sink_len,
+                ld.ple_conv_ring_len, ld.ple_proj_rows, &lay) != 0) {
+            goto done;
+        }
+        if (ld.payload_bytes != lay.total_layer_bytes) goto done;
+        if ((ld.payload_offset & 63ULL) != 0ULL || (ld.payload_bytes & 63ULL) != 0ULL) goto done;
+        if (ld.payload_offset < hdr.payload_offset ||
+            !scar_range_in_bounds_u64(ld.payload_offset, ld.payload_bytes, hdr.total_bytes)) {
+            goto done;
+        }
+        if (ld.payload_bytes > 0ULL) {
+            spans[n_spans].lo = ld.payload_offset;
+            spans[n_spans].hi = ld.payload_offset + ld.payload_bytes;
+            n_spans++;
+        }
+    }
+    if (dn_cnt != hdr.deltanet_layers || sc_cnt != hdr.scache_layers) goto done;
+    if (n_spans > 0u && !scar_spans64_verify_disjoint(spans, n_spans)) {
+        goto done;
+    }
+
+    /* Law-1 Phase B: scan disjoint layer payloads for IEEE-754 finitude & strict domain bounds */
+    for (uint32_t l = 0u; l < hdr.num_layers; ++l) {
+        ScarQw4StateLayerDescV1 ld;
+        memcpy(&ld, buf + (size_t)hdr.layer_descs_offset + (size_t)l * sizeof(ld), sizeof(ld));
+        if (ld.payload_bytes == 0ULL) continue;
+        Qw4StateLayerLayout lay;
+        if (qw4_state_compute_layer_layout(
+                ld.layer_flags, ld.dn_num_v_heads, ld.dn_k_dim, ld.dn_v_dim, ld.dn_conv_k, ld.dn_qkv_total,
+                ld.qsa_kv_out, ld.qsa_n_kv, ld.qsa_sub_d,
+                hdr.ring_len, hdr.biorth_slots, hdr.sink_len,
+                ld.ple_conv_ring_len, ld.ple_proj_rows, &lay) != 0) {
+            goto done;
+        }
+        if (qw4_state_validate_layer_payload(&hdr, &ld, &lay, buf + (size_t)ld.payload_offset) != 0) {
+            goto done;
+        }
+    }
+
+    if (out_hdr_opt != NULL) *out_hdr_opt = hdr;
+    rc = 0;
+
+done:
+    free(spans);
+    return rc;
+}
+
+static void qw4_state_copy_f32_to_le(uint8_t* dst, const float* src, uint64_t nbytes) {
+    if (nbytes == 0ULL) return;
+    memcpy(dst, src, (size_t)nbytes);
+}
+
+static void qw4_state_copy_le_to_f32(float* dst, const uint8_t* src, uint64_t nbytes) {
+    if (nbytes == 0ULL) return;
+    memcpy(dst, src, (size_t)nbytes);
+}
+
+/* Transposes [nv, rows, cols] -> [nv, cols, rows] for C99 [nv, vd, kd] <-> canonical [nv, kd, vd]. */
+static void qw4_state_transpose_batched_f32(
+    const float* src,
+    float* dst,
+    uint32_t nv,
+    uint32_t src_rows,
+    uint32_t src_cols
+) {
+    const size_t mat_n = (size_t)src_rows * (size_t)src_cols;
+    for (uint32_t h = 0u; h < nv; ++h) {
+        const float* s = src + (size_t)h * mat_n;
+        float*       d = dst + (size_t)h * mat_n;
+        for (uint32_t r = 0u; r < src_rows; ++r) {
+            for (uint32_t c = 0u; c < src_cols; ++c) {
+                d[(size_t)c * (size_t)src_rows + (size_t)r] = s[(size_t)r * (size_t)src_cols + (size_t)c];
+            }
+        }
+    }
+}
+
+int scar_qw4_state_pack_mem(
+    const ScarQw4StateEngineBind* eb,
+    uint8_t* dst,
+    size_t dst_cap,
+    size_t* out_written
+) {
+    if (out_written != NULL) *out_written = 0u;
+    if (eb == NULL || eb->layers == NULL || eb->step_idx_ptr == NULL ||
+        eb->recent_len_ptr == NULL || eb->recent_pos_ptr == NULL ||
+        eb->recent_tokens == NULL || eb->ple_tok_hist == NULL || dst == NULL) {
+        return -1;
+    }
+    const size_t need = scar_qw4_state_calc_total_bytes(eb);
+    if (need == 0u || dst_cap < need) return -1;
+    if (*eb->step_idx_ptr > SCAR_QW4_STATE_MAX_STEP_IDX) return -1;
+
+    memset(dst, 0, need);
+
+    ScarQw4StateHeaderV1 hdr;
+    memset(&hdr, 0, sizeof(hdr));
+    memcpy(hdr.magic, SCAR_QW4_STATE_MAGIC, 8u);
+    hdr.version            = SCAR_QW4_STATE_VERSION;
+    hdr.flags              = eb->has_engram ? SCAR_QW4_STATE_FLAG_HAS_ENGRAM : 0u;
+    hdr.d_model            = eb->d_model;
+    hdr.num_layers         = eb->num_layers;
+    hdr.vocab_size         = eb->vocab_size;
+    hdr.hc_count           = eb->hc_count;
+    hdr.deltanet_layers    = eb->deltanet_layers;
+    hdr.scache_layers      = eb->scache_layers;
+    hdr.ring_len           = eb->ring_len;
+    hdr.biorth_slots       = eb->biorth_slots;
+    hdr.sink_len           = eb->sink_len;
+    hdr.recent_len         = *eb->recent_len_ptr;
+    hdr.recent_pos         = *eb->recent_pos_ptr;
+    hdr.ple_tok_hist[0]    = eb->ple_tok_hist[0];
+    hdr.ple_tok_hist[1]    = eb->ple_tok_hist[1];
+    hdr.ple_tok_hist[2]    = eb->ple_tok_hist[2];
+    hdr.step_idx           = *eb->step_idx_ptr;
+    hdr.model_geom_hash    = scar_qw4_state_compute_geom_hash(eb);
+    hdr.layer_descs_offset = SCAR_QW4_STATE_DESCS_OFFSET;
+    hdr.payload_offset     = SCAR_QW4_STATE_DESCS_OFFSET + (uint64_t)eb->num_layers * (uint64_t)sizeof(ScarQw4StateLayerDescV1);
+    hdr.total_bytes        = (uint64_t)need;
+
+    if (hdr.recent_len > SCAR_QW4_RECENT_RING_CAP || hdr.recent_pos >= SCAR_QW4_RECENT_RING_CAP) return -1;
+    for (uint32_t i = 0u; i < hdr.recent_len; ++i) {
+        scar_st_u32(dst + (size_t)SCAR_QW4_STATE_RECENT_OFFSET + (size_t)i * 4u, eb->recent_tokens[i]);
+    }
+
+    uint64_t cur_off = hdr.payload_offset;
+    for (uint32_t l = 0u; l < eb->num_layers; ++l) {
+        const ScarQw4StateLayerBind* lb = &eb->layers[l];
+        uint32_t lf = qw4_state_layer_flags_from_bind(lb);
+        Qw4StateLayerLayout lay;
+        if (qw4_state_compute_layer_layout(
+                lf, lb->dn_num_v_heads, lb->dn_k_dim, lb->dn_v_dim, lb->dn_conv_k, lb->dn_qkv_total,
+                lb->qsa_kv_out, lb->qsa_n_kv, lb->qsa_sub_d,
+                eb->ring_len, eb->biorth_slots, eb->sink_len,
+                lb->ple_conv_ring_len, lb->ple_proj_rows, &lay) != 0) {
+            return -1;
+        }
+
+        ScarQw4StateLayerDescV1 ld;
+        memset(&ld, 0, sizeof(ld));
+        ld.layer_idx      = l;
+        ld.layer_flags    = lf;
+        ld.payload_offset = cur_off;
+        ld.payload_bytes  = lay.total_layer_bytes;
+
+        uint8_t* lbase = dst + (size_t)cur_off;
+
+        if ((lf & SCAR_QW4_STATE_LAYER_DN) != 0u) {
+            if (lb->dn_conv_pos_ptr == NULL || lb->dn_state_s == NULL ||
+                (lb->dn_conv_k > 0u && lb->dn_conv_ring == NULL)) {
+                return -1;
+            }
+            ld.dn_num_v_heads = lb->dn_num_v_heads;
+            ld.dn_k_dim       = lb->dn_k_dim;
+            ld.dn_v_dim       = lb->dn_v_dim;
+            ld.dn_conv_k      = lb->dn_conv_k;
+            ld.dn_qkv_total   = lb->dn_qkv_total;
+            ld.dn_conv_pos    = *lb->dn_conv_pos_ptr;
+            if (lay.dn_conv_bytes > 0ULL) {
+                qw4_state_copy_f32_to_le(lbase + (size_t)lay.dn_conv_off, lb->dn_conv_ring, lay.dn_conv_bytes);
+            }
+            if (eb->dn_state_transposed) {
+                /* C99 stores [nv, vd, kd] -> canonical [nv, kd, vd] */
+                float* tmp_s = (float*)malloc((size_t)lay.dn_state_bytes);
+                if (tmp_s == NULL) return -1;
+                qw4_state_transpose_batched_f32(lb->dn_state_s, tmp_s, lb->dn_num_v_heads, lb->dn_v_dim, lb->dn_k_dim);
+                qw4_state_copy_f32_to_le(lbase + (size_t)lay.dn_state_off, tmp_s, lay.dn_state_bytes);
+                free(tmp_s);
+            } else {
+                qw4_state_copy_f32_to_le(lbase + (size_t)lay.dn_state_off, lb->dn_state_s, lay.dn_state_bytes);
+            }
+        }
+
+        if ((lf & SCAR_QW4_STATE_LAYER_SCACHE) != 0u) {
+            if (lb->sc_w_fast == NULL || lb->sc_ring_k == NULL || lb->sc_ring_v == NULL ||
+                lb->sc_ring_attn_q15 == NULL ||
+                (eb->sink_len > 0u && (lb->sc_sink_k == NULL || lb->sc_sink_v == NULL)) ||
+                lb->sc_biorth_k == NULL || lb->sc_biorth_k_rot == NULL ||
+                lb->sc_biorth_v == NULL || lb->sc_biorth_poles == NULL ||
+                lb->sc_biorth_sal == NULL || lb->sc_biorth_birth == NULL ||
+                lb->sc_biorth_u_loo == NULL || lb->sc_biorth_attn_q15 == NULL) {
+                return -1;
+            }
+            ld.qsa_kv_out = lb->qsa_kv_out;
+            ld.qsa_n_kv   = lb->qsa_n_kv;
+            ld.qsa_hd     = lb->qsa_hd;
+            ld.qsa_sub_d  = lb->qsa_sub_d;
+
+            if (lb->sc_meta_buf != NULL) {
+                const uint32_t need_meta = scar_core_qw4_sc_meta_len(lb->qsa_n_kv);
+                if (need_meta == 0u || lb->sc_meta_u32_len < need_meta) return -1;
+                ld.sc_ring_pos   = lb->sc_meta_buf[0];
+                ld.sc_ring_valid = lb->sc_meta_buf[1];
+                ld.sc_sink_count = lb->sc_meta_buf[2];
+                ld.sc_evicted    = lb->sc_meta_buf[4];
+                for (uint32_t hkv = 0u; hkv < lb->qsa_n_kv; ++hkv) {
+                    uint32_t mh = SCAR_QW4_SC_META_HDR_LEN + SCAR_QW4_SC_META_PER_KV * hkv;
+                    scar_st_u32(lbase + (size_t)lay.sc_bcnt_off + (size_t)hkv * 4u, lb->sc_meta_buf[mh]);
+                    scar_st_u32(lbase + (size_t)lay.sc_sema_off + (size_t)hkv * 4u, lb->sc_meta_buf[mh + 1u]);
+                }
+            } else {
+                if (lb->sc_ring_pos_ptr == NULL || lb->sc_ring_valid_ptr == NULL ||
+                    lb->sc_sink_count_ptr == NULL || lb->sc_evicted_ptr == NULL ||
+                    lb->sc_biorth_count == NULL || lb->sc_span_ema == NULL) {
+                    return -1;
+                }
+                ld.sc_ring_pos   = *lb->sc_ring_pos_ptr;
+                ld.sc_ring_valid = *lb->sc_ring_valid_ptr;
+                ld.sc_sink_count = *lb->sc_sink_count_ptr;
+                ld.sc_evicted    = *lb->sc_evicted_ptr;
+                for (uint32_t hkv = 0u; hkv < lb->qsa_n_kv; ++hkv) {
+                    scar_st_u32(lbase + (size_t)lay.sc_bcnt_off + (size_t)hkv * 4u, lb->sc_biorth_count[hkv]);
+                    scar_st_u32(lbase + (size_t)lay.sc_sema_off + (size_t)hkv * 4u, scar_f32_to_bits(lb->sc_span_ema[hkv]));
+                }
+            }
+
+            qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_wfast_off, lb->sc_w_fast, lay.sc_wfast_bytes);
+            qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_rk_off,    lb->sc_ring_k, lay.sc_rk_bytes);
+            qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_rv_off,    lb->sc_ring_v, lay.sc_rv_bytes);
+            memcpy(lbase + (size_t)lay.sc_ra_off, lb->sc_ring_attn_q15, (size_t)lay.sc_ra_bytes);
+            if (lay.sc_sk_bytes > 0ULL) {
+                qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_sk_off, lb->sc_sink_k, lay.sc_sk_bytes);
+                qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_sv_off, lb->sc_sink_v, lay.sc_sv_bytes);
+            }
+            qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_bk_off,    lb->sc_biorth_k,     lay.sc_bk_bytes);
+            qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_bkr_off,   lb->sc_biorth_k_rot, lay.sc_bkr_bytes);
+            qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_bv_off,    lb->sc_biorth_v,     lay.sc_bv_bytes);
+            qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_bp_off,    lb->sc_biorth_poles, lay.sc_bp_bytes);
+            qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_bsal_off,  lb->sc_biorth_sal,   lay.sc_bsal_bytes);
+            memcpy(lbase + (size_t)lay.sc_bbirth_off, lb->sc_biorth_birth,    (size_t)lay.sc_bbirth_bytes);
+            qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_buloo_off, lb->sc_biorth_u_loo, lay.sc_buloo_bytes);
+            memcpy(lbase + (size_t)lay.sc_battn_off,  lb->sc_biorth_attn_q15, (size_t)lay.sc_battn_bytes);
+        }
+
+        if ((lf & SCAR_QW4_STATE_LAYER_PLE) != 0u) {
+            if (lb->ple_conv_pos_ptr == NULL || lb->ple_conv_ring == NULL) return -1;
+            ld.ple_conv_ring_len = lb->ple_conv_ring_len;
+            ld.ple_proj_rows     = lb->ple_proj_rows;
+            ld.ple_conv_pos      = *lb->ple_conv_pos_ptr;
+            qw4_state_copy_f32_to_le(lbase + (size_t)lay.ple_conv_off, lb->ple_conv_ring, lay.ple_conv_bytes);
+        }
+
+        memcpy(dst + (size_t)hdr.layer_descs_offset + (size_t)l * sizeof(ld), &ld, sizeof(ld));
+        cur_off += lay.total_layer_bytes;
+    }
+
+    if (cur_off != hdr.total_bytes) return -1;
+    hdr.payload_crc32 = scar_crc32_compute(
+        dst + (size_t)SCAR_QW4_STATE_RECENT_OFFSET,
+        need - (size_t)SCAR_QW4_STATE_RECENT_OFFSET,
+        0u);
+    memcpy(dst, &hdr, sizeof(hdr));
+    hdr.hdr_crc32 = scar_crc32_compute(dst, offsetof(ScarQw4StateHeaderV1, hdr_crc32), 0u);
+    memcpy(dst, &hdr, sizeof(hdr));
+
+    /* Fail-closed self-verification of produced snapshot before returning success */
+    if (scar_qw4_state_validate_buf(dst, need, 0, NULL) != 0) return -1;
+    if (out_written != NULL) *out_written = need;
+    return 0;
+}
+
+int scar_qw4_state_unpack_mem(
+    const ScarQw4StateEngineBind* eb,
+    const uint8_t* src,
+    size_t src_len,
+    int verify_crc
+) {
+    if (eb == NULL || eb->layers == NULL || eb->step_idx_ptr == NULL ||
+        eb->recent_len_ptr == NULL || eb->recent_pos_ptr == NULL ||
+        eb->recent_tokens == NULL || eb->ple_tok_hist == NULL || src == NULL) {
+        return -1;
+    }
+
+    /* Phase 1 (100% Read-Only Fail-Closed Validation — ZERO mutations on error!) */
+    ScarQw4StateHeaderV1 hdr;
+    if (scar_qw4_state_validate_buf(src, src_len, verify_crc, &hdr) != 0) return -1;
+
+    const uint64_t exp_hash = scar_qw4_state_compute_geom_hash(eb);
+    const size_t   exp_len  = scar_qw4_state_calc_total_bytes(eb);
+    if (exp_len == 0u || src_len != exp_len) return -1;
+    if (hdr.model_geom_hash != exp_hash) return -1;
+    if (hdr.d_model != eb->d_model || hdr.num_layers != eb->num_layers ||
+        hdr.vocab_size != eb->vocab_size || hdr.hc_count != eb->hc_count ||
+        hdr.deltanet_layers != eb->deltanet_layers || hdr.scache_layers != eb->scache_layers ||
+        hdr.ring_len != eb->ring_len || hdr.biorth_slots != eb->biorth_slots ||
+        hdr.sink_len != eb->sink_len) {
+        return -1;
+    }
+    uint32_t exp_flags = eb->has_engram ? SCAR_QW4_STATE_FLAG_HAS_ENGRAM : 0u;
+    if (hdr.flags != exp_flags) return -1;
+
+    /* Verify exact per-layer geometry match + pre-check transpose buffer capacity */
+    size_t max_dn_state_bytes = 0u;
+    for (uint32_t l = 0u; l < eb->num_layers; ++l) {
+        const ScarQw4StateLayerBind* lb = &eb->layers[l];
+        uint32_t exp_lf = qw4_state_layer_flags_from_bind(lb);
+        ScarQw4StateLayerDescV1 ld;
+        memcpy(&ld, src + (size_t)hdr.layer_descs_offset + (size_t)l * sizeof(ld), sizeof(ld));
+        if (ld.layer_flags != exp_lf) return -1;
+        if ((exp_lf & SCAR_QW4_STATE_LAYER_DN) != 0u) {
+            if (ld.dn_num_v_heads != lb->dn_num_v_heads || ld.dn_k_dim != lb->dn_k_dim ||
+                ld.dn_v_dim != lb->dn_v_dim || ld.dn_conv_k != lb->dn_conv_k ||
+                ld.dn_qkv_total != lb->dn_qkv_total ||
+                lb->dn_conv_pos_ptr == NULL || lb->dn_state_s == NULL ||
+                (lb->dn_conv_k > 0u && lb->dn_conv_ring == NULL)) {
+                return -1;
+            }
+            if (eb->dn_state_transposed) {
+                size_t sb = (size_t)lb->dn_num_v_heads * (size_t)lb->dn_k_dim * (size_t)lb->dn_v_dim * sizeof(float);
+                if (sb > max_dn_state_bytes) max_dn_state_bytes = sb;
+            }
+        }
+        if ((exp_lf & SCAR_QW4_STATE_LAYER_SCACHE) != 0u) {
+            if (ld.qsa_kv_out != lb->qsa_kv_out || ld.qsa_n_kv != lb->qsa_n_kv ||
+                ld.qsa_hd != lb->qsa_hd || ld.qsa_sub_d != lb->qsa_sub_d ||
+                lb->sc_w_fast == NULL || lb->sc_ring_k == NULL || lb->sc_ring_v == NULL ||
+                lb->sc_ring_attn_q15 == NULL ||
+                (eb->sink_len > 0u && (lb->sc_sink_k == NULL || lb->sc_sink_v == NULL)) ||
+                lb->sc_biorth_k == NULL || lb->sc_biorth_k_rot == NULL ||
+                lb->sc_biorth_v == NULL || lb->sc_biorth_poles == NULL ||
+                lb->sc_biorth_sal == NULL || lb->sc_biorth_birth == NULL ||
+                lb->sc_biorth_u_loo == NULL || lb->sc_biorth_attn_q15 == NULL) {
+                return -1;
+            }
+            if (lb->sc_meta_buf != NULL) {
+                uint32_t nm = scar_core_qw4_sc_meta_len(lb->qsa_n_kv);
+                if (nm == 0u || lb->sc_meta_u32_len < nm) return -1;
+            } else if (lb->sc_ring_pos_ptr == NULL || lb->sc_ring_valid_ptr == NULL ||
+                       lb->sc_sink_count_ptr == NULL || lb->sc_evicted_ptr == NULL ||
+                       lb->sc_biorth_count == NULL || lb->sc_span_ema == NULL) {
+                return -1;
+            }
+        }
+        if ((exp_lf & SCAR_QW4_STATE_LAYER_PLE) != 0u) {
+            if (ld.ple_conv_ring_len != lb->ple_conv_ring_len || ld.ple_proj_rows != lb->ple_proj_rows ||
+                lb->ple_conv_pos_ptr == NULL || lb->ple_conv_ring == NULL) {
+                return -1;
+            }
+        }
+    }
+
+    float* tmp_dn = NULL;
+    if (max_dn_state_bytes > 0u) {
+        tmp_dn = (float*)malloc(max_dn_state_bytes);
+        if (tmp_dn == NULL) return -1;
+    }
+
+    /* Phase 2 (Infallible Commit — Every byte already validated!) */
+    *eb->step_idx_ptr   = hdr.step_idx;
+    *eb->recent_len_ptr = hdr.recent_len;
+    *eb->recent_pos_ptr = hdr.recent_pos;
+    eb->ple_tok_hist[0] = hdr.ple_tok_hist[0];
+    eb->ple_tok_hist[1] = hdr.ple_tok_hist[1];
+    eb->ple_tok_hist[2] = hdr.ple_tok_hist[2];
+    for (uint32_t i = 0u; i < SCAR_QW4_RECENT_RING_CAP; ++i) {
+        eb->recent_tokens[i] = scar_ld_le32(src + (size_t)SCAR_QW4_STATE_RECENT_OFFSET + (size_t)i * 4u);
+    }
+
+    for (uint32_t l = 0u; l < eb->num_layers; ++l) {
+        const ScarQw4StateLayerBind* lb = &eb->layers[l];
+        ScarQw4StateLayerDescV1 ld;
+        memcpy(&ld, src + (size_t)hdr.layer_descs_offset + (size_t)l * sizeof(ld), sizeof(ld));
+        Qw4StateLayerLayout lay;
+        (void)qw4_state_compute_layer_layout(
+            ld.layer_flags, ld.dn_num_v_heads, ld.dn_k_dim, ld.dn_v_dim, ld.dn_conv_k, ld.dn_qkv_total,
+            ld.qsa_kv_out, ld.qsa_n_kv, ld.qsa_sub_d,
+            hdr.ring_len, hdr.biorth_slots, hdr.sink_len,
+            ld.ple_conv_ring_len, ld.ple_proj_rows, &lay);
+        const uint8_t* lbase = src + (size_t)ld.payload_offset;
+
+        if ((ld.layer_flags & SCAR_QW4_STATE_LAYER_DN) != 0u) {
+            *lb->dn_conv_pos_ptr = ld.dn_conv_pos;
+            if (lay.dn_conv_bytes > 0ULL) {
+                qw4_state_copy_le_to_f32(lb->dn_conv_ring, lbase + (size_t)lay.dn_conv_off, lay.dn_conv_bytes);
+            }
+            if (eb->dn_state_transposed) {
+                /* Canonical [nv, kd, vd] -> C99 [nv, vd, kd] */
+                qw4_state_copy_le_to_f32(tmp_dn, lbase + (size_t)lay.dn_state_off, lay.dn_state_bytes);
+                qw4_state_transpose_batched_f32(tmp_dn, lb->dn_state_s, lb->dn_num_v_heads, lb->dn_k_dim, lb->dn_v_dim);
+            } else {
+                qw4_state_copy_le_to_f32(lb->dn_state_s, lbase + (size_t)lay.dn_state_off, lay.dn_state_bytes);
+            }
+        }
+
+        if ((ld.layer_flags & SCAR_QW4_STATE_LAYER_SCACHE) != 0u) {
+            qw4_state_copy_le_to_f32(lb->sc_w_fast, lbase + (size_t)lay.sc_wfast_off, lay.sc_wfast_bytes);
+            qw4_state_copy_le_to_f32(lb->sc_ring_k, lbase + (size_t)lay.sc_rk_off,    lay.sc_rk_bytes);
+            qw4_state_copy_le_to_f32(lb->sc_ring_v, lbase + (size_t)lay.sc_rv_off,    lay.sc_rv_bytes);
+            memcpy(lb->sc_ring_attn_q15, lbase + (size_t)lay.sc_ra_off, (size_t)lay.sc_ra_bytes);
+            if (lay.sc_sk_bytes > 0ULL) {
+                qw4_state_copy_le_to_f32(lb->sc_sink_k, lbase + (size_t)lay.sc_sk_off, lay.sc_sk_bytes);
+                qw4_state_copy_le_to_f32(lb->sc_sink_v, lbase + (size_t)lay.sc_sv_off, lay.sc_sv_bytes);
+            }
+            qw4_state_copy_le_to_f32(lb->sc_biorth_k,     lbase + (size_t)lay.sc_bk_off,    lay.sc_bk_bytes);
+            qw4_state_copy_le_to_f32(lb->sc_biorth_k_rot, lbase + (size_t)lay.sc_bkr_off,   lay.sc_bkr_bytes);
+            qw4_state_copy_le_to_f32(lb->sc_biorth_v,     lbase + (size_t)lay.sc_bv_off,    lay.sc_bv_bytes);
+            qw4_state_copy_le_to_f32(lb->sc_biorth_poles, lbase + (size_t)lay.sc_bp_off,    lay.sc_bp_bytes);
+            qw4_state_copy_le_to_f32(lb->sc_biorth_sal,   lbase + (size_t)lay.sc_bsal_off,  lay.sc_bsal_bytes);
+            memcpy(lb->sc_biorth_birth,    lbase + (size_t)lay.sc_bbirth_off, (size_t)lay.sc_bbirth_bytes);
+            qw4_state_copy_le_to_f32(lb->sc_biorth_u_loo, lbase + (size_t)lay.sc_buloo_off, lay.sc_buloo_bytes);
+            memcpy(lb->sc_biorth_attn_q15, lbase + (size_t)lay.sc_battn_off,  (size_t)lay.sc_battn_bytes);
+
+            if (lb->sc_meta_buf != NULL) {
+                memset(lb->sc_meta_buf, 0, (size_t)lb->sc_meta_u32_len * sizeof(uint32_t));
+                lb->sc_meta_buf[0] = ld.sc_ring_pos;
+                lb->sc_meta_buf[1] = ld.sc_ring_valid;
+                lb->sc_meta_buf[2] = ld.sc_sink_count;
+                lb->sc_meta_buf[3] = 0u; /* deterministic clear of transient innov_bits */
+                lb->sc_meta_buf[4] = ld.sc_evicted;
+                for (uint32_t hkv = 0u; hkv < lb->qsa_n_kv; ++hkv) {
+                    uint32_t mh = SCAR_QW4_SC_META_HDR_LEN + SCAR_QW4_SC_META_PER_KV * hkv;
+                    lb->sc_meta_buf[mh]      = scar_ld_le32(lbase + (size_t)lay.sc_bcnt_off + (size_t)hkv * 4u);
+                    lb->sc_meta_buf[mh + 1u] = scar_ld_le32(lbase + (size_t)lay.sc_sema_off + (size_t)hkv * 4u);
+                }
+            } else {
+                *lb->sc_ring_pos_ptr   = ld.sc_ring_pos;
+                *lb->sc_ring_valid_ptr = ld.sc_ring_valid;
+                *lb->sc_sink_count_ptr = ld.sc_sink_count;
+                *lb->sc_evicted_ptr    = ld.sc_evicted;
+                for (uint32_t hkv = 0u; hkv < lb->qsa_n_kv; ++hkv) {
+                    lb->sc_biorth_count[hkv] = scar_ld_le32(lbase + (size_t)lay.sc_bcnt_off + (size_t)hkv * 4u);
+                    lb->sc_span_ema[hkv]     = scar_bits_to_f32(scar_ld_le32(lbase + (size_t)lay.sc_sema_off + (size_t)hkv * 4u));
+                }
+            }
+        }
+
+        if ((ld.layer_flags & SCAR_QW4_STATE_LAYER_PLE) != 0u) {
+            *lb->ple_conv_pos_ptr = ld.ple_conv_pos;
+            qw4_state_copy_le_to_f32(lb->ple_conv_ring, lbase + (size_t)lay.ple_conv_off, lay.ple_conv_bytes);
+        }
+    }
+
+    free(tmp_dn);
+    return 0;
+}
+
+int scar_qw4_state_save_file_bind(const ScarQw4StateEngineBind* eb, const char* path) {
+    if (eb == NULL || path == NULL || path[0] == '\0') return -1;
+    if (scar_dst_path_reject_nonreg(path) != 0) return -1;
+    size_t need = scar_qw4_state_calc_total_bytes(eb);
+    if (need == 0u) return -1;
+    uint8_t* buf = (uint8_t*)malloc(need);
+    if (buf == NULL) return -1;
+    size_t written = 0u;
+    int rc = scar_qw4_state_pack_mem(eb, buf, need, &written);
+    if (rc == 0 && written == need) {
+        rc = scar_write_buffer_atomic(path, buf, written);
+    } else {
+        rc = -1;
+    }
+    free(buf);
+    return rc;
+}
+
+int scar_qw4_state_load_file_bind(const ScarQw4StateEngineBind* eb, const char* path, int verify_crc) {
+    if (eb == NULL || path == NULL || path[0] == '\0') return -1;
+    size_t expected = scar_qw4_state_calc_total_bytes(eb);
+    if (expected == 0u) return -1;
+
+    /* Strict POSIX anti-symlink check (works even when O_NOFOLLOW is hidden under strict _POSIX_C_SOURCE) */
+    struct stat lst;
+    if (lstat(path, &lst) != 0 || !S_ISREG(lst.st_mode)) return -1;
+
+    int flags = O_RDONLY | O_NONBLOCK;
+#ifdef O_NOFOLLOW
+    flags |= O_NOFOLLOW;
+#endif
+    int fd = open(path, flags);
+    if (fd < 0) return -1;
+
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_dev != lst.st_dev || st.st_ino != lst.st_ino ||
+        st.st_size < 0 || (uint64_t)st.st_size != (uint64_t)expected) {
+        close(fd);
+        return -1;
+    }
+
+    uint8_t* buf = (uint8_t*)malloc(expected);
+    if (buf == NULL) {
+        close(fd);
+        return -1;
+    }
+
+    size_t got = 0u;
+    while (got < expected) {
+        ssize_t n = read(fd, buf + got, expected - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            free(buf);
+            close(fd);
+            return -1;
+        }
+        if (n == 0) {
+            free(buf);
+            close(fd);
+            return -1;
+        }
+        got += (size_t)n;
+    }
+    /* Reject concurrent file growth: verify EOF immediately after expected bytes */
+    uint8_t extra = 0u;
+    ssize_t eof_r = 0;
+    do {
+        eof_r = read(fd, &extra, 1u);
+    } while (eof_r < 0 && errno == EINTR);
+    close(fd);
+    if (eof_r != 0) {
+        free(buf);
+        return -1;
+    }
+
+    int rc = scar_qw4_state_unpack_mem(eb, buf, expected, verify_crc);
+    free(buf);
     return rc;
 }

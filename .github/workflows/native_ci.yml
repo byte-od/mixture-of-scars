@@ -36,13 +36,15 @@ jobs:
           ./native/build_cmake_install/bin/scar-cli --help >/dev/null
           ./native/build_cmake_install/bin/scar-qw4-infer --help >/dev/null
           /usr/bin/lockf -k /tmp/scar_mps_gpu.lock ./native/build_cmake_install/bin/scar-qw4-infer --self-test >/dev/null
+          ./native/build_cmake_install/bin/scar-qw4-serve --help >/dev/null
+          /usr/bin/lockf -k /tmp/scar_mps_gpu.lock ./native/build_cmake_install/bin/scar-qw4-serve --self-test >/dev/null
           test ! -e "${PWD}/native/build_cmake_install/include/scar/scar_codec_internal.h"
           test ! -e "${PWD}/native/build_cmake_install/include/scar/scar_cli_args.h"
           test -f "${PWD}/native/build_cmake_install/lib/pkgconfig/scar_codec.pc"
           grep -Fxq 'Version: 7.2.3' "${PWD}/native/build_cmake_install/lib/pkgconfig/scar_codec.pc"
           RAW_LIBDIR="$(awk -F= '/^libdir=/{print $2; exit}' "${PWD}/native/build_cmake_install/lib/pkgconfig/scar_codec.pc")"
           PC_LIBDIR="${RAW_LIBDIR//\$\{exec_prefix\}/${PWD}/native/build_cmake_install}"
-          printf '#include "scar_scientific_codec.h"\n#include "scar_physics_lab.h"\n#include "scar_qw4_engine.h"\nint main(void){ScarSci2DConfig c;ScarQw4EngineConfig qc;scar_sci2d_default_config(&c,SCAR_SCI2D_CODEC_D4_VQ4);scar_qw4_default_engine_config(&qc);return (int)scar_io_detect_scientific_format_bytes((const uint8_t*)"\\x93NUMPY",6)!=SCAR_SCI_FMT_NPY;}\n' > native/build_cmake/pc_smoke.c
+          printf '#include "scar_scientific_codec.h"\n#include "scar_physics_lab.h"\n#include "scar_qw4_engine.h"\n#include "scar_qw4_agent.h"\nint main(void){ScarSci2DConfig c;ScarQw4EngineConfig qc;scar_sci2d_default_config(&c,SCAR_SCI2D_CODEC_D4_VQ4);scar_qw4_default_engine_config(&qc);return (int)scar_io_detect_scientific_format_bytes((const uint8_t*)"\\x93NUMPY",6)!=SCAR_SCI_FMT_NPY;}\n' > native/build_cmake/pc_smoke.c
           clang -std=c11 -I"${PWD}/native/build_cmake_install/include/scar" native/build_cmake/pc_smoke.c -L"${PC_LIBDIR}" -lscar_codec -lm -Wl,-rpath,"${PC_LIBDIR}" -o native/build_cmake/pc_smoke
           ./native/build_cmake/pc_smoke
           rm -rf native/build_cmake native/build_cmake_install
@@ -50,7 +52,7 @@ jobs:
       - name: Verify Zero External Shared Library Dependencies (otool -L)
         shell: zsh -euo pipefail {0}
         run: |
-          for bin in native/build/libscar_codec.dylib native/build/libscar_metal_infer.dylib native/build/scar-cli native/build/scar_lean native/build/scar_lean_cpu native/build/scar_lean_metal native/build/scar-physics-bench native/build/scar-physics-bench_cpu native/build/scar-physics-bench_metal native/build/scar_expand_isometric native/build/scar-qw4-convert native/build/scar-qw4-infer native/build/scar-qw4-infer_cpu native/build/scar-qw4-infer_metal; do
+          for bin in native/build/libscar_codec.dylib native/build/libscar_metal_infer.dylib native/build/scar-cli native/build/scar_lean native/build/scar_lean_cpu native/build/scar_lean_metal native/build/scar-physics-bench native/build/scar-physics-bench_cpu native/build/scar-physics-bench_metal native/build/scar_expand_isometric native/build/scar-qw4-convert native/build/scar-qw4-infer native/build/scar-qw4-infer_cpu native/build/scar-qw4-infer_metal native/build/scar-qw4-serve native/build/scar-qw4-serve_cpu native/build/scar-qw4-serve_metal; do
             [[ -f "${bin}" ]] || { echo "[FAIL] Missing expected binary: ${bin}" >&2; exit 1; }
             echo "=== otool -L ${bin} ==="
             out="$(otool -L "${bin}")"
@@ -90,6 +92,8 @@ jobs:
           ./native/build_cmake_install/bin/scar-cli --help >/dev/null
           ./native/build_cmake_install/bin/scar-qw4-infer --help >/dev/null
           ./native/build_cmake_install/bin/scar-qw4-infer --self-test >/dev/null
+          ./native/build_cmake_install/bin/scar-qw4-serve --help >/dev/null
+          ./native/build_cmake_install/bin/scar-qw4-serve --self-test >/dev/null
           test ! -e "${PWD}/native/build_cmake_install/include/scar/scar_codec_internal.h"
           test ! -e "${PWD}/native/build_cmake_install/include/scar/scar_cli_args.h"
           PC_DIR="$(dirname "$(find "${PWD}/native/build_cmake_install" -name scar_codec.pc | head -n 1)")"
@@ -97,7 +101,7 @@ jobs:
           PKG_CONFIG_PATH="${PC_DIR}" pkg-config --cflags --libs scar_codec | grep -Fq -- '-lscar_codec'
           PC_INCDIR="$(PKG_CONFIG_PATH="${PC_DIR}" pkg-config --variable=includedir scar_codec)"
           PC_LIBDIR="$(PKG_CONFIG_PATH="${PC_DIR}" pkg-config --variable=libdir scar_codec)"
-          printf '#include "scar_scientific_codec.h"\n#include "scar_physics_lab.h"\n#include "scar_qw4_engine.h"\nint main(void){ScarSci2DConfig c;ScarQw4EngineConfig qc;scar_sci2d_default_config(&c,SCAR_SCI2D_CODEC_D4_VQ4);scar_qw4_default_engine_config(&qc);return (int)scar_io_detect_scientific_format_bytes((const uint8_t*)"\\x93NUMPY",6)!=SCAR_SCI_FMT_NPY;}\n' > native/build_cmake/pc_smoke.c
+          printf '#include "scar_scientific_codec.h"\n#include "scar_physics_lab.h"\n#include "scar_qw4_engine.h"\n#include "scar_qw4_agent.h"\nint main(void){ScarSci2DConfig c;ScarQw4EngineConfig qc;scar_sci2d_default_config(&c,SCAR_SCI2D_CODEC_D4_VQ4);scar_qw4_default_engine_config(&qc);return (int)scar_io_detect_scientific_format_bytes((const uint8_t*)"\\x93NUMPY",6)!=SCAR_SCI_FMT_NPY;}\n' > native/build_cmake/pc_smoke.c
           clang -std=c11 "-I${PC_INCDIR}/scar" "-I${PC_INCDIR}" native/build_cmake/pc_smoke.c "-L${PC_LIBDIR}" -lscar_codec -lm -Wl,-rpath,"${PC_LIBDIR}" -o native/build_cmake/pc_smoke
           ./native/build_cmake/pc_smoke
           rm -rf native/build_cmake native/build_cmake_install
@@ -105,7 +109,7 @@ jobs:
       - name: Verify Zero External Shared Library Dependencies (ldd)
         run: |
           set -euo pipefail
-          for bin in native/build/libscar_codec.so native/build/scar-cli native/build/scar_lean_cpu native/build/scar_lean native/build/scar-physics-bench native/build/scar_expand_isometric native/build/scar-qw4-convert native/build/scar-qw4-infer; do
+          for bin in native/build/libscar_codec.so native/build/scar-cli native/build/scar_lean_cpu native/build/scar_lean native/build/scar-physics-bench native/build/scar_expand_isometric native/build/scar-qw4-convert native/build/scar-qw4-infer native/build/scar-qw4-serve; do
             [[ -f "${bin}" ]] || { echo "[FAIL] Missing expected binary: ${bin}" >&2; exit 1; }
             echo "=== ldd ${bin} ==="
             out="$(ldd "${bin}")"

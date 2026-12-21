@@ -488,6 +488,89 @@ int  scar_safetensors_read_i64(
     size_t out_numel_cap
 );
 
+/* ============================================================================
+ * 5. SCARQW4S — 64B-Aligned Binary O(1) State Snapshot Container (Law 1)
+ *    Cross-backend portable (C99 <-> Apple Metal) with strict model/config
+ *    geometry hash binding, causal step_idx invariants, CRC32 integrity,
+ *    and explicit exclusion of external .uscar v2 (preserves GDPR 0x00 wipe).
+ * ============================================================================ */
+
+#define SCAR_QW4_STATE_MAGIC            "SCARQW4S"
+#define SCAR_QW4_STATE_VERSION          1u
+#define SCAR_QW4_STATE_FLAG_HAS_ENGRAM  0x0001u
+#define SCAR_QW4_STATE_FLAG_KNOWN_MASK  0x0001u
+#define SCAR_QW4_STATE_LAYER_DN         0x0001u
+#define SCAR_QW4_STATE_LAYER_SCACHE     0x0002u
+#define SCAR_QW4_STATE_LAYER_PLE        0x0004u
+#define SCAR_QW4_STATE_LAYER_KNOWN_MASK 0x0007u
+#define SCAR_QW4_STATE_RECENT_OFFSET    128ULL
+#define SCAR_QW4_STATE_DESCS_OFFSET     384ULL
+#define SCAR_QW4_STATE_MAX_STEP_IDX     ((uint64_t)UINT32_MAX - (uint64_t)SCAR_QW4_PREFILL_MAX_BATCH)
+
+typedef struct {
+    char     magic[8];           /* "SCARQW4S" */
+    uint32_t version;            /* 1 */
+    uint32_t flags;              /* SCAR_QW4_STATE_FLAG_* */
+    uint32_t d_model;
+    uint32_t num_layers;
+    uint32_t vocab_size;
+    uint32_t hc_count;
+    uint32_t deltanet_layers;
+    uint32_t scache_layers;
+    uint32_t ring_len;
+    uint32_t biorth_slots;
+    uint32_t sink_len;
+    uint32_t recent_len;         /* <= SCAR_QW4_RECENT_RING_CAP (64) */
+    uint32_t recent_pos;         /* <  SCAR_QW4_RECENT_RING_CAP (64) */
+    uint32_t ple_tok_hist[3];    /* each < vocab_size */
+    uint64_t step_idx;           /* Exact monotonic step index */
+    uint64_t model_geom_hash;    /* Deterministic FNV1a-64 over weights/config/layer geometry */
+    uint64_t layer_descs_offset; /* SCAR_QW4_STATE_DESCS_OFFSET (384) */
+    uint64_t payload_offset;     /* 64B-aligned start of per-layer state payloads */
+    uint64_t total_bytes;        /* 64B-aligned total snapshot size in bytes */
+    uint32_t reserved[2];        /* Must be 0 */
+    uint32_t payload_crc32;      /* CRC32 over bytes [128 .. total_bytes) */
+    uint32_t hdr_crc32;          /* CRC32 over bytes [0 .. 124) */
+} ScarQw4StateHeaderV1;
+typedef char scar_assert_qw4_state_hdr_128b[(sizeof(ScarQw4StateHeaderV1) == 128) ? 1 : -1];
+
+typedef struct {
+    uint32_t layer_idx;
+    uint32_t layer_flags;        /* SCAR_QW4_STATE_LAYER_* */
+    uint32_t dn_num_v_heads;
+    uint32_t dn_k_dim;
+    uint32_t dn_v_dim;
+    uint32_t dn_conv_k;
+    uint32_t dn_qkv_total;
+    uint32_t dn_conv_pos;
+    uint32_t qsa_kv_out;
+    uint32_t qsa_n_kv;
+    uint32_t qsa_hd;
+    uint32_t qsa_sub_d;
+    uint32_t sc_ring_pos;
+    uint32_t sc_ring_valid;
+    uint32_t sc_sink_count;
+    uint32_t sc_evicted;
+    uint32_t ple_conv_ring_len;
+    uint32_t ple_proj_rows;
+    uint32_t ple_conv_pos;
+    uint32_t reserved0;          /* Must be 0 */
+    uint64_t payload_offset;     /* 64B-aligned offset relative to start of snapshot */
+    uint64_t payload_bytes;      /* 64B-aligned byte length of this layer's payload */
+    uint64_t reserved[4];        /* Must be 0 */
+} ScarQw4StateLayerDescV1;
+typedef char scar_assert_qw4_state_ldesc_128b[(sizeof(ScarQw4StateLayerDescV1) == 128) ? 1 : -1];
+
+/* Standalone Law-1 fail-closed validator for a SCARQW4S v1 snapshot buffer.
+ * Verifies magic, version, flags, reserved==0, hdr_crc32, total_bytes, 64B alignment,
+ * disjoint layer payload spans, optional payload_crc32, and global/layer index bounds. */
+int scar_qw4_state_validate_buf(
+    const uint8_t* buf,
+    size_t byte_len,
+    int verify_crc,
+    ScarQw4StateHeaderV1* out_hdr_opt
+);
+
 #ifdef __cplusplus
 }
 #endif

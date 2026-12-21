@@ -49,6 +49,7 @@ C99_SRCS := \
     src/c99/scar_scientific_scache_proj.c \
     src/c99/scar_qw4_containers.c \
     src/c99/scar_qw4_engine_cpu.c \
+    src/c99/scar_qw4_agent.c \
     src/c99/scar_safetensors.c \
     src/physics/scar_deflate_sha256.c \
     src/physics/scar_physics_io.c \
@@ -73,7 +74,7 @@ C99_TARGETS := \
     $(BUILD)/test_scar_lean_native
 
 ifeq ($(UNAME_S),Darwin)
-    C99_TARGETS += $(BUILD)/scar-physics-bench_cpu $(BUILD)/scar-qw4-infer_cpu $(BUILD)/test_scar_scientific_adversarial_cpu
+    C99_TARGETS += $(BUILD)/scar-physics-bench_cpu $(BUILD)/scar-qw4-infer_cpu $(BUILD)/scar-qw4-serve_cpu $(BUILD)/test_scar_scientific_adversarial_cpu
     METAL_COMPILER := $(shell xcrun -sdk macosx metal --version >/dev/null 2>&1 && xcrun -sdk macosx -f metal 2>/dev/null)
     METAL_TARGETS := \
         $(if $(METAL_COMPILER),$(BUILD)/scar.metallib,) \
@@ -81,10 +82,11 @@ ifeq ($(UNAME_S),Darwin)
         $(BUILD)/scar_lean_metal \
         $(BUILD)/scar-physics-bench_metal \
         $(BUILD)/scar-qw4-infer_metal \
+        $(BUILD)/scar-qw4-serve_metal \
         $(BUILD)/test_metal_phase1 \
         $(BUILD)/test_scar_scientific_adversarial_metal
 else
-    C99_TARGETS += $(BUILD)/scar-physics-bench $(BUILD)/scar-qw4-infer $(BUILD)/test_scar_scientific_adversarial
+    C99_TARGETS += $(BUILD)/scar-physics-bench $(BUILD)/scar-qw4-infer $(BUILD)/scar-qw4-serve $(BUILD)/test_scar_scientific_adversarial
     METAL_TARGETS :=
 endif
 
@@ -130,8 +132,11 @@ ifeq ($(UNAME_S),Darwin)
 $(BUILD)/scar-physics-bench_cpu: tools/scar_physics_bench.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
 	$(CC) $(CFLAGS_BASE) tools/scar_physics_bench.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
-$(BUILD)/scar-qw4-infer_cpu: tools/scar_qw4_infer.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+$(BUILD)/scar-qw4-infer_cpu: tools/scar_qw4_infer.c tools/scar_qw4_tool_common.h $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
 	$(CC) $(CFLAGS_BASE) tools/scar_qw4_infer.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+
+$(BUILD)/scar-qw4-serve_cpu: tools/scar_qw4_serve.c tools/scar_qw4_tool_common.h $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $(CFLAGS_BASE) tools/scar_qw4_serve.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
 $(BUILD)/test_scar_scientific_adversarial_cpu: tests/test_scar_scientific_adversarial.c $(TEST_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
 	$(CC) $(CFLAGS_BASE) tests/test_scar_scientific_adversarial.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
@@ -139,8 +144,11 @@ else
 $(BUILD)/scar-physics-bench: tools/scar_physics_bench.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
 	$(CC) $(CFLAGS_BASE) tools/scar_physics_bench.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
-$(BUILD)/scar-qw4-infer: tools/scar_qw4_infer.c $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+$(BUILD)/scar-qw4-infer: tools/scar_qw4_infer.c tools/scar_qw4_tool_common.h $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
 	$(CC) $(CFLAGS_BASE) tools/scar_qw4_infer.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+
+$(BUILD)/scar-qw4-serve: tools/scar_qw4_serve.c tools/scar_qw4_tool_common.h $(C99_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $(CFLAGS_BASE) tools/scar_qw4_serve.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
 
 $(BUILD)/test_scar_scientific_adversarial: tests/test_scar_scientific_adversarial.c $(TEST_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
 	$(CC) $(CFLAGS_BASE) tests/test_scar_scientific_adversarial.c $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
@@ -151,6 +159,7 @@ c99: $(C99_TARGETS)
 ifeq ($(UNAME_S),Darwin)
 	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/scar-physics-bench_cpu,$(BUILD)/scar-physics-bench)
 	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/scar-qw4-infer_cpu,$(BUILD)/scar-qw4-infer)
+	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/scar-qw4-serve_cpu,$(BUILD)/scar-qw4-serve)
 	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/test_scar_scientific_adversarial_cpu,$(BUILD)/test_scar_scientific_adversarial)
 endif
 
@@ -171,8 +180,11 @@ $(BUILD)/test_metal_phase1: tests/test_metal_phase1.mm $(TEST_HDRS) $(BUILD)/lib
 $(BUILD)/scar-physics-bench_metal: tools/scar_physics_bench.c $(C99_HDRS) $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
 	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_METAL=1 tools/scar_physics_bench.c $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $@ $(HOST_LIBS)
 
-$(BUILD)/scar-qw4-infer_metal: tools/scar_qw4_infer.c $(C99_HDRS) $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
+$(BUILD)/scar-qw4-infer_metal: tools/scar_qw4_infer.c tools/scar_qw4_tool_common.h $(C99_HDRS) $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
 	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_METAL=1 tools/scar_qw4_infer.c $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $@ $(HOST_LIBS)
+
+$(BUILD)/scar-qw4-serve_metal: tools/scar_qw4_serve.c tools/scar_qw4_tool_common.h $(C99_HDRS) $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
+	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_METAL=1 tools/scar_qw4_serve.c $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $@ $(HOST_LIBS)
 
 $(BUILD)/test_scar_scientific_adversarial_metal: tests/test_scar_scientific_adversarial.c $(TEST_HDRS) $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib | $(BUILD)
 	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_METAL=1 tests/test_scar_scientific_adversarial.c $(BUILD)/libscar_metal_infer.dylib $(BUILD)/libscar_codec.dylib $(RPATH_FLAG) -framework Metal -framework Foundation -o $@ $(HOST_LIBS)
@@ -186,6 +198,7 @@ endif
 	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/scar_lean_metal,$(BUILD)/scar_lean)
 	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/scar-physics-bench_metal,$(BUILD)/scar-physics-bench)
 	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/scar-qw4-infer_metal,$(BUILD)/scar-qw4-infer)
+	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/scar-qw4-serve_metal,$(BUILD)/scar-qw4-serve)
 	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/test_scar_scientific_adversarial_metal,$(BUILD)/test_scar_scientific_adversarial)
 endif
 

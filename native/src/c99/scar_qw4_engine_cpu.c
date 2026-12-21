@@ -644,7 +644,7 @@ struct ScarQw4CpuEngine {
     /* Persistent O(1) global state */
     uint64_t            init_state_bytes;
     uint64_t            cur_state_bytes;
-    uint32_t            step_idx;
+    uint64_t            step_idx;
     uint32_t            recent_tokens[SCAR_QW4_RECENT_RING_CAP];
     uint32_t            recent_len;
     uint32_t            recent_pos;
@@ -1566,6 +1566,185 @@ int scar_qw4_cpu_gdpr_wipe_0x00(ScarQw4CpuEngine* eng, uint64_t cartridge_hash) 
     return uscar_v2_wipe_gdpr_0x00(&eng->uscar_mm, cartridge_hash);
 }
 
+int scar_qw4_cpu_set_readout_params(
+    ScarQw4CpuEngine* eng,
+    float inv_temp,
+    float vacuum_kappa,
+    float anti_loop_pen
+) {
+    if (eng == NULL) return -1;
+    if (scar_qw4_validate_readout_params(inv_temp, vacuum_kappa, anti_loop_pen) != 0) return -1;
+    eng->cfg.inv_temp      = inv_temp;
+    eng->cfg.vacuum_kappa  = vacuum_kappa;
+    eng->cfg.anti_loop_pen = anti_loop_pen;
+    return 0;
+}
+
+static int qw4_cpu_build_state_bind(
+    ScarQw4CpuEngine* eng,
+    ScarQw4StateEngineBind* out_eb,
+    ScarQw4StateLayerBind** out_layers
+) {
+    if (eng == NULL || out_eb == NULL || out_layers == NULL || eng->info.num_layers == 0u) return -1;
+    ScarQw4StateLayerBind* lbs = (ScarQw4StateLayerBind*)calloc(eng->info.num_layers, sizeof(ScarQw4StateLayerBind));
+    if (lbs == NULL) return -1;
+    memset(out_eb, 0, sizeof(*out_eb));
+    out_eb->d_model             = eng->info.d_model;
+    out_eb->num_layers          = eng->info.num_layers;
+    out_eb->vocab_size          = eng->info.vocab_size;
+    out_eb->num_experts         = eng->info.num_experts;
+    out_eb->moe_top_k           = eng->info.moe_top_k;
+    out_eb->hc_count            = eng->info.hc_count;
+    out_eb->has_final_hc        = eng->has_final_hc ? 1u : 0u;
+    out_eb->deltanet_layers     = eng->info.deltanet_layers;
+    out_eb->scache_layers       = eng->info.scache_layers;
+    out_eb->has_engram          = eng->has_engram ? 1u : 0u;
+    out_eb->ple_pad_id          = scar_qw4_ple_pad_token_id(
+        eng->has_bpe, eng->has_bpe ? eng->bpe_view.hdr.eos_id : 0u, eng->info.vocab_size);
+    out_eb->ring_len            = eng->cfg.ring_len;
+    out_eb->biorth_slots        = eng->cfg.biorth_slots;
+    out_eb->sink_len            = eng->cfg.sink_len;
+    out_eb->so2_phase_dim       = eng->cfg.so2_phase_dim;
+    out_eb->so2_base_freq       = eng->cfg.so2_base_freq;
+    out_eb->scache_ring_beta    = eng->cfg.scache_ring_beta;
+    out_eb->sal_decay           = eng->cfg.sal_decay;
+    out_eb->surp_thresh         = eng->cfg.surp_thresh;
+    out_eb->qw4_hdr_crc32       = eng->qw4_view.hdr.hdr_crc32;
+    out_eb->qw4_payload_crc32   = eng->qw4_view.hdr.payload_crc32;
+    out_eb->qw4_total_bytes     = eng->qw4_view.hdr.total_bytes;
+    out_eb->qw4_num_descriptors = eng->qw4_view.hdr.num_descriptors;
+    if (eng->has_engram) {
+        out_eb->eng_hdr_crc32     = eng->eng_view.hdr.hdr_crc32;
+        out_eb->eng_payload_crc32 = eng->eng_view.hdr.payload_crc32;
+    }
+    out_eb->dn_state_transposed = 1; /* C99 stores [nv, vd, kd] */
+    out_eb->step_idx_ptr        = &eng->step_idx;
+    out_eb->recent_len_ptr      = &eng->recent_len;
+    out_eb->recent_pos_ptr      = &eng->recent_pos;
+    out_eb->recent_tokens       = eng->recent_tokens;
+    out_eb->ple_tok_hist        = eng->ple_tok_hist;
+    out_eb->layers              = lbs;
+
+    for (uint32_t l = 0u; l < eng->info.num_layers; ++l) {
+        Qw4CpuLayer* ly = &eng->layers[l];
+        ScarQw4StateLayerBind* lb = &lbs[l];
+        if (ly->has_deltanet) {
+            lb->has_deltanet    = 1u;
+            lb->dn_num_v_heads  = ly->dn_num_v_heads;
+            lb->dn_k_dim        = ly->dn_k_dim;
+            lb->dn_v_dim        = ly->dn_v_dim;
+            lb->dn_conv_k       = ly->dn_conv_k;
+            lb->dn_qkv_total    = ly->dn_qkv_total;
+            lb->dn_conv_pos_ptr = &ly->dn_conv_pos;
+            lb->dn_conv_ring    = ly->dn_conv_ring;
+            lb->dn_state_s      = ly->dn_state_s;
+        }
+        if (ly->has_scache) {
+            lb->has_scache         = 1u;
+            lb->qsa_kv_out         = ly->qsa_kv_out;
+            lb->qsa_n_kv           = ly->qsa_n_kv;
+            lb->qsa_hd             = ly->qsa_hd;
+            lb->qsa_sub_d          = ly->qsa_sub_d;
+            lb->sc_ring_pos_ptr    = &ly->sc_ring_pos;
+            lb->sc_ring_valid_ptr  = &ly->sc_ring_valid;
+            lb->sc_sink_count_ptr  = &ly->sc_sink_count;
+            lb->sc_evicted_ptr     = &ly->sc_evicted;
+            lb->sc_w_fast          = ly->sc_w_fast;
+            lb->sc_ring_k          = ly->sc_ring_k;
+            lb->sc_ring_v          = ly->sc_ring_v;
+            lb->sc_ring_attn_q15   = ly->sc_ring_attn_q15;
+            lb->sc_sink_k          = ly->sc_sink_k;
+            lb->sc_sink_v          = ly->sc_sink_v;
+            lb->sc_biorth_k        = ly->sc_biorth_k;
+            lb->sc_biorth_k_rot    = ly->sc_biorth_k_rot;
+            lb->sc_biorth_v        = ly->sc_biorth_v;
+            lb->sc_biorth_poles    = ly->sc_biorth_poles;
+            lb->sc_biorth_sal      = ly->sc_biorth_sal;
+            lb->sc_biorth_birth    = ly->sc_biorth_birth;
+            lb->sc_biorth_u_loo    = ly->sc_biorth_u_loo;
+            lb->sc_biorth_attn_q15 = ly->sc_biorth_attn_q15;
+            lb->sc_biorth_count    = ly->sc_biorth_count;
+            lb->sc_span_ema        = ly->sc_span_ema;
+        }
+        if (eng->has_engram && ly->ple_conv_ring != NULL && ly->ple_conv_ring_len > 0u) {
+            lb->has_ple_conv      = 1u;
+            lb->ple_conv_ring_len = ly->ple_conv_ring_len;
+            lb->ple_proj_rows     = ly->ple_key_proj.rows;
+            lb->ple_conv_pos_ptr  = &ly->ple_conv_pos;
+            lb->ple_conv_ring     = ly->ple_conv_ring;
+        }
+    }
+    *out_layers = lbs;
+    return 0;
+}
+
+size_t scar_qw4_cpu_state_snapshot_bytes(const ScarQw4CpuEngine* eng) {
+    if (eng == NULL) return 0u;
+    ScarQw4StateEngineBind eb;
+    ScarQw4StateLayerBind* lbs = NULL;
+    if (qw4_cpu_build_state_bind((ScarQw4CpuEngine*)eng, &eb, &lbs) != 0) return 0u;
+    size_t n = scar_qw4_state_calc_total_bytes(&eb);
+    free(lbs);
+    return n;
+}
+
+int scar_qw4_cpu_save_state_mem(
+    const ScarQw4CpuEngine* eng,
+    uint8_t* dst,
+    size_t dst_cap,
+    size_t* out_written
+) {
+    if (out_written != NULL) *out_written = 0u;
+    if (eng == NULL) return -1;
+    ScarQw4StateEngineBind eb;
+    ScarQw4StateLayerBind* lbs = NULL;
+    if (qw4_cpu_build_state_bind((ScarQw4CpuEngine*)eng, &eb, &lbs) != 0) return -1;
+    int rc = scar_qw4_state_pack_mem(&eb, dst, dst_cap, out_written);
+    free(lbs);
+    return rc;
+}
+
+int scar_qw4_cpu_load_state_mem(
+    ScarQw4CpuEngine* eng,
+    const uint8_t* src,
+    size_t src_len,
+    int verify_crc
+) {
+    if (eng == NULL) return -1;
+    ScarQw4StateEngineBind eb;
+    ScarQw4StateLayerBind* lbs = NULL;
+    if (qw4_cpu_build_state_bind(eng, &eb, &lbs) != 0) return -1;
+    int rc = scar_qw4_state_unpack_mem(&eb, src, src_len, verify_crc);
+    free(lbs);
+    if (rc == 0 && eng->h_state != NULL) {
+        memset(eng->h_state, 0, (size_t)eng->info.hc_count * (size_t)eng->info.d_model * sizeof(float));
+    }
+    return rc;
+}
+
+int scar_qw4_cpu_save_state_file(const ScarQw4CpuEngine* eng, const char* path) {
+    if (eng == NULL) return -1;
+    ScarQw4StateEngineBind eb;
+    ScarQw4StateLayerBind* lbs = NULL;
+    if (qw4_cpu_build_state_bind((ScarQw4CpuEngine*)eng, &eb, &lbs) != 0) return -1;
+    int rc = scar_qw4_state_save_file_bind(&eb, path);
+    free(lbs);
+    return rc;
+}
+
+int scar_qw4_cpu_load_state_file(ScarQw4CpuEngine* eng, const char* path, int verify_crc) {
+    if (eng == NULL) return -1;
+    ScarQw4StateEngineBind eb;
+    ScarQw4StateLayerBind* lbs = NULL;
+    if (qw4_cpu_build_state_bind(eng, &eb, &lbs) != 0) return -1;
+    int rc = scar_qw4_state_load_file_bind(&eb, path, verify_crc);
+    free(lbs);
+    if (rc == 0 && eng->h_state != NULL) {
+        memset(eng->h_state, 0, (size_t)eng->info.hc_count * (size_t)eng->info.d_model * sizeof(float));
+    }
+    return rc;
+}
+
 /* ============================================================================
  * 5. Per-Layer Execution Kernels (DeltaNet, SCache MH O(1), MoE, PLE, HC)
  * ============================================================================ */
@@ -2357,7 +2536,7 @@ int scar_qw4_cpu_step_token_ex(
     float* out_logits_opt,
     ScarQw4StepMetrics* out_metrics
 ) {
-    if (eng == NULL || token_id >= eng->info.vocab_size) return -1;
+    if (eng == NULL || token_id >= eng->info.vocab_size || eng->step_idx >= SCAR_QW4_STATE_MAX_STEP_IDX) return -1;
     if (scar_qw4_validate_step_flags(step_flags, out_logits_opt) != 0) return -1;
     const int skip_readout = ((step_flags & SCAR_QW4_STEP_SKIP_READOUT) != 0u) ? 1 : 0;
     const uint32_t D = eng->info.d_model;
@@ -2566,7 +2745,6 @@ int scar_qw4_cpu_step_token_ex(
         out_metrics->state_bytes       = eng->cur_state_bytes;
         out_metrics->delta_bytes       = (int64_t)(eng->cur_state_bytes - eng->init_state_bytes);
         out_metrics->step_idx          = eng->step_idx;
-        out_metrics->pad0              = 0u;
     }
     eng->step_idx++;
     return 0;
@@ -2589,7 +2767,10 @@ int scar_qw4_cpu_prefill_tokens(
     float* out_last_logits_opt,
     ScarQw4StepMetrics* out_last_metrics
 ) {
-    if (eng == NULL) return -1;
+    if (eng == NULL || eng->step_idx > SCAR_QW4_STATE_MAX_STEP_IDX ||
+        (uint64_t)count > (SCAR_QW4_STATE_MAX_STEP_IDX - eng->step_idx)) {
+        return -1;
+    }
     if (scar_qw4_validate_prefill_args(token_ids, count, eng->info.vocab_size, step_flags, out_last_logits_opt) != 0) {
         return -1;
     }

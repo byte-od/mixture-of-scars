@@ -1,0 +1,338 @@
+/*
+ * native/include/scar_qw4_agent.h
+ *
+ * Route 1 PoC (Qwen4-35B-SCache, Paper 2b) Sovereign Native Agentic Layer:
+ *   - Backend-agnostic ScarQw4BackendOps vtable (C99 & Apple Metal Zero-Copy)
+ *   - Bounded In-RAM O(1) SCARQW4S Prefix Snapshot Cache (ScarQw4PrefixCache,
+ *     exact token-prefix memcmp, dual entry+byte caps, GDPR uscar_epoch invalidation)
+ *   - Qwen4 ChatML + <tools> Prompt Formatter & <think>/<tool_call> Structured Parser
+ *   - Incremental 4-byte UTF-8 + Delimiter Holdback Stream Decoder (SSE safe)
+ *   - External OpenAI HTTP/1.1 Wire JSON Request/Response Adapter (zero third-party deps;
+ *     100% Tsallis-1.5 + Noble-8 QMC + 0xFFFFFFFFu epistemic vacuum — zero argmax/Softmax)
+ *
+ * Architectural Transparency (AGENTS.md §1):
+ *   Strictly isolated external-checkpoint Route 1 PoC adapter. Core sovereign
+ *   MoS + SCache engines (SCARFD10, Titan-1024-MH4, Makefile.physics) do not
+ *   depend on this header.
+ */
+
+#ifndef SCAR_QW4_AGENT_H
+#define SCAR_QW4_AGENT_H
+
+#include "scar_qw4_engine.h"
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define SCAR_QW4_PREFIX_CACHE_MAX_ENTRIES   16u
+#define SCAR_QW4_PREFIX_CACHE_MAX_TOKENS    65536u
+#define SCAR_QW4_AGENT_MAX_MESSAGES         128u
+#define SCAR_QW4_AGENT_MAX_TOOL_CALLS       32u
+#define SCAR_QW4_AGENT_MAX_STOP_STRINGS     8u
+#define SCAR_QW4_AGENT_DEFAULT_MAX_TOKENS   512u
+#define SCAR_QW4_AGENT_HARD_MAX_TOKENS      16384u
+#define SCAR_QW4_ZERO_TEMP_INV_TEMP_F32     16.0f /* High finite Tsallis-1.5 inv_temp (zero argmax!) */
+
+/* ============================================================================
+ * 1. Backend-Agnostic Vtable (Zero #ifdef SCAR_HAS_METAL Sprawl in Consumers)
+ * ============================================================================ */
+
+typedef struct {
+    void*       ctx;
+    const char* backend_name;
+    int      (*reset_state)(void* ctx);
+    int      (*clear_recent_tokens)(void* ctx);
+    int      (*get_info)(const void* ctx, ScarQw4ModelInfo* out_info);
+    uint64_t (*state_bytes)(const void* ctx);
+    const ScarBpeView* (*get_bpe)(const void* ctx);
+    int      (*step_token_ex)(void* ctx, uint32_t token_id, uint32_t step_flags,
+                              float* out_logits_opt, ScarQw4StepMetrics* out_metrics);
+    int      (*prefill_tokens)(void* ctx, const uint32_t* token_ids, uint32_t count,
+                               uint32_t step_flags, float* out_last_logits_opt,
+                               ScarQw4StepMetrics* out_last_metrics);
+    int      (*set_readout_params)(void* ctx, float inv_temp, float vacuum_kappa, float anti_loop_pen);
+    int      (*gdpr_wipe_0x00)(void* ctx, uint64_t cartridge_hash);
+    size_t   (*state_snapshot_bytes)(const void* ctx);
+    int      (*save_state_mem)(const void* ctx, uint8_t* dst, size_t dst_cap, size_t* out_written);
+    int      (*load_state_mem)(void* ctx, const uint8_t* src, size_t src_len, int verify_crc);
+    int      (*save_state_file)(const void* ctx, const char* path);
+    int      (*load_state_file)(void* ctx, const char* path, int verify_crc);
+} ScarQw4BackendOps;
+
+int scar_qw4_backend_init_cpu(ScarQw4CpuEngine* eng, ScarQw4BackendOps* out_ops);
+
+/* Header-only Metal vtable wrappers so libscar_codec stays 100% free of Metal framework deps. */
+static inline int scar_qw4_mtl_wrap_reset(void* c) { return scar_qw4_metal_reset_state((ScarQw4MetalEngine*)c); }
+static inline int scar_qw4_mtl_wrap_clear_rec(void* c) { return scar_qw4_metal_clear_recent_tokens((ScarQw4MetalEngine*)c); }
+static inline int scar_qw4_mtl_wrap_info(const void* c, ScarQw4ModelInfo* i) { return scar_qw4_metal_get_info((const ScarQw4MetalEngine*)c, i); }
+static inline uint64_t scar_qw4_mtl_wrap_sbytes(const void* c) { return scar_qw4_metal_state_bytes((const ScarQw4MetalEngine*)c); }
+static inline const ScarBpeView* scar_qw4_mtl_wrap_bpe(const void* c) { return scar_qw4_metal_get_bpe((const ScarQw4MetalEngine*)c); }
+static inline int scar_qw4_mtl_wrap_step(void* c, uint32_t t, uint32_t f, float* l, ScarQw4StepMetrics* m) {
+    return scar_qw4_metal_step_token_ex((ScarQw4MetalEngine*)c, t, f, l, m);
+}
+static inline int scar_qw4_mtl_wrap_prefill(void* c, const uint32_t* ids, uint32_t n, uint32_t f, float* l, ScarQw4StepMetrics* m) {
+    return scar_qw4_metal_prefill_tokens((ScarQw4MetalEngine*)c, ids, n, f, l, m);
+}
+static inline int scar_qw4_mtl_wrap_readout(void* c, float it, float vk, float al) {
+    return scar_qw4_metal_set_readout_params((ScarQw4MetalEngine*)c, it, vk, al);
+}
+static inline int scar_qw4_mtl_wrap_wipe(void* c, uint64_t h) { return scar_qw4_metal_gdpr_wipe_0x00((ScarQw4MetalEngine*)c, h); }
+static inline size_t scar_qw4_mtl_wrap_snap_sz(const void* c) { return scar_qw4_metal_state_snapshot_bytes((const ScarQw4MetalEngine*)c); }
+static inline int scar_qw4_mtl_wrap_save_m(const void* c, uint8_t* d, size_t cap, size_t* w) {
+    return scar_qw4_metal_save_state_mem((const ScarQw4MetalEngine*)c, d, cap, w);
+}
+static inline int scar_qw4_mtl_wrap_load_m(void* c, const uint8_t* s, size_t len, int vc) {
+    return scar_qw4_metal_load_state_mem((ScarQw4MetalEngine*)c, s, len, vc);
+}
+static inline int scar_qw4_mtl_wrap_save_f(const void* c, const char* p) { return scar_qw4_metal_save_state_file((const ScarQw4MetalEngine*)c, p); }
+static inline int scar_qw4_mtl_wrap_load_f(void* c, const char* p, int vc) { return scar_qw4_metal_load_state_file((ScarQw4MetalEngine*)c, p, vc); }
+
+static inline int scar_qw4_backend_init_metal(ScarQw4MetalEngine* eng, ScarQw4BackendOps* out_ops) {
+    if (eng == NULL || out_ops == NULL) return -1;
+    out_ops->ctx                  = eng;
+    out_ops->backend_name         = "metal";
+    out_ops->reset_state          = scar_qw4_mtl_wrap_reset;
+    out_ops->clear_recent_tokens  = scar_qw4_mtl_wrap_clear_rec;
+    out_ops->get_info             = scar_qw4_mtl_wrap_info;
+    out_ops->state_bytes          = scar_qw4_mtl_wrap_sbytes;
+    out_ops->get_bpe              = scar_qw4_mtl_wrap_bpe;
+    out_ops->step_token_ex        = scar_qw4_mtl_wrap_step;
+    out_ops->prefill_tokens       = scar_qw4_mtl_wrap_prefill;
+    out_ops->set_readout_params   = scar_qw4_mtl_wrap_readout;
+    out_ops->gdpr_wipe_0x00       = scar_qw4_mtl_wrap_wipe;
+    out_ops->state_snapshot_bytes = scar_qw4_mtl_wrap_snap_sz;
+    out_ops->save_state_mem       = scar_qw4_mtl_wrap_save_m;
+    out_ops->load_state_mem       = scar_qw4_mtl_wrap_load_m;
+    out_ops->save_state_file      = scar_qw4_mtl_wrap_save_f;
+    out_ops->load_state_file      = scar_qw4_mtl_wrap_load_f;
+    return 0;
+}
+
+/* ============================================================================
+ * 2. Bounded In-RAM O(1) SCARQW4S Prefix Snapshot Cache (LRU)
+ * ============================================================================ */
+
+typedef struct ScarQw4PrefixCache ScarQw4PrefixCache;
+
+typedef struct {
+    uint32_t max_entries;
+    uint32_t active_entries;
+    uint64_t max_total_bytes;
+    uint64_t cur_total_bytes;
+    uint64_t hits;
+    uint64_t misses;
+    uint64_t evictions;
+    uint64_t uscar_epoch;
+} ScarQw4PrefixCacheStats;
+
+typedef struct {
+    uint32_t prompt_tokens;
+    uint32_t cached_prefix_tokens;
+    double   restore_ms;
+    double   prefill_ms;
+    ScarQw4StepMetrics last_metrics;
+} ScarQw4PrefillResult;
+
+ScarQw4PrefixCache* scar_qw4_prefix_cache_create(uint32_t max_entries, uint64_t max_total_bytes);
+void scar_qw4_prefix_cache_destroy(ScarQw4PrefixCache* cache);
+void scar_qw4_prefix_cache_clear(ScarQw4PrefixCache* cache);
+void scar_qw4_prefix_cache_bump_uscar_epoch(ScarQw4PrefixCache* cache);
+int  scar_qw4_prefix_cache_get_stats(const ScarQw4PrefixCache* cache, ScarQw4PrefixCacheStats* out_stats);
+
+/* Inserts or refreshes a verified SCARQW4S snapshot for exact token sequence tokens[0..n_tokens-1]. */
+int  scar_qw4_prefix_cache_put(
+    ScarQw4PrefixCache* cache,
+    const uint32_t* tokens,
+    uint32_t n_tokens,
+    const uint8_t* snap_buf,
+    size_t snap_len
+);
+
+/* Finds longest strict prefix (m < query_len) with exact memcmp token equality and matching uscar_epoch.
+ * Returns matched prefix length m (0 on miss) and borrows internal read-only snapshot pointer until next mutation. */
+uint32_t scar_qw4_prefix_cache_find_longest(
+    ScarQw4PrefixCache* cache,
+    const uint32_t* query_tokens,
+    uint32_t query_len,
+    const uint8_t** out_snap_ptr,
+    size_t* out_snap_len
+);
+
+/* Single-source cached prefill pipeline:
+ *   1. Looks up longest strict prefix (m < n_tokens) in cache_opt and restores SCARQW4S (< 30 ms) or resets state.
+ *   2. Prefills delta tokens [m .. n_tokens - 2] with SKIP_READOUT; optionally snapshots at sys_prefix_len_opt and n_tokens - 1.
+ *   3. Clears recent_tokens ring before final readout token (n_tokens - 1) and again right after (generation-only anti-loop).
+ *   4. Executes final readout step via Tsallis-1.5 + Noble-8 QMC + epistemic vacuum. */
+int scar_qw4_cached_prefill(
+    const ScarQw4BackendOps* ops,
+    ScarQw4PrefixCache* cache_opt,
+    const uint32_t* tokens,
+    uint32_t n_tokens,
+    uint32_t sys_prefix_len_opt,
+    ScarQw4PrefillResult* out_res
+);
+
+/* Single-source stop-token predicate (ALWAYS check metrics.is_vacuum != 0u BEFORE calling!).
+ * Matches eos_id, <|im_end|>, and <|endoftext|> if present in BPE. */
+int scar_qw4_is_stop_token(const ScarBpeView* bpe, uint32_t token_id);
+
+/* ============================================================================
+ * 3. Qwen4 ChatML Formatter, Structured Output Parser & Wire JSON Adapter
+ * ============================================================================ */
+
+typedef struct {
+    char* role;           /* "system", "user", "assistant", "tool" */
+    char* content;        /* UTF-8 text (may be empty) */
+    char* tool_calls_raw; /* Optional raw JSON array of assistant tool_calls */
+} ScarQw4ChatMessage;
+
+typedef struct {
+    ScarQw4ChatMessage* messages;
+    uint32_t            num_messages;
+    char*               tools_raw_json;   /* Optional raw JSON array from request "tools" */
+    char*               stop_strings[SCAR_QW4_AGENT_MAX_STOP_STRINGS];
+    uint32_t            num_stop_strings;
+    uint32_t            max_tokens;
+    int                 stream;
+    int                 enable_thinking;
+    int                 has_temperature;
+    float               temperature;
+    int                 has_vacuum_kappa;
+    float               vacuum_kappa;
+    int                 has_anti_loop;
+    float               anti_loop_pen;
+} ScarQw4ChatRequest;
+
+typedef struct {
+    char* id;
+    char* name;
+    char* arguments_json; /* Validated JSON object string (never NULL when parsed) */
+} ScarQw4ToolCall;
+
+typedef struct {
+    char*            reasoning_content;     /* Extracted <think>...</think> (NULL if absent) */
+    size_t           reasoning_content_len; /* Exact byte length of reasoning_content (NUL-safe) */
+    char*            content;               /* Visible assistant response (empty string if tool-only) */
+    size_t           content_len;           /* Exact byte length of content (NUL-safe) */
+    ScarQw4ToolCall* tool_calls;
+    uint32_t         num_tool_calls;
+} ScarQw4ParsedOutput;
+
+void scar_qw4_chat_request_free(ScarQw4ChatRequest* req);
+void scar_qw4_parsed_output_free(ScarQw4ParsedOutput* out);
+
+/* Parses an OpenAI-compatible POST /v1/chat/completions JSON body using ScarJsonCursor.
+ * Rejects unsupported Transformer options (n != 1, logprobs: true, negative/NaN temperature, empty messages).
+ * Returns 0 on success, -1 on malformed/unsupported request. */
+int scar_qw4_parse_chat_request_json(
+    const uint8_t* body,
+    size_t body_len,
+    uint32_t default_max_tokens,
+    ScarQw4ChatRequest* out_req,
+    char* err_msg_opt,
+    size_t err_cap
+);
+
+/* Formats a ScarQw4ChatRequest into canonical Qwen4 ChatML UTF-8 prompt bytes (caller free()s *out_prompt).
+ * If out_sys_prefix_bytes_opt != NULL, outputs byte offset right after the initial system(+tools) turn so
+ * callers can tokenize & snapshot the shared system+tools prefix independently of user turns! */
+int scar_qw4_format_chat_prompt(
+    const ScarQw4ChatRequest* req,
+    char** out_prompt,
+    size_t* out_prompt_len,
+    size_t* out_sys_prefix_bytes_opt
+);
+
+/* Parses raw assistant generation text into reasoning_content (<think>), structured tool_calls (<tool_call>),
+ * and visible content. Handles unclosed <think>, multiple <tool_call> blocks, and truncated JSON gracefully. */
+int scar_qw4_parse_assistant_output(
+    const char* raw_text,
+    size_t raw_len,
+    ScarQw4ParsedOutput* out_parsed
+);
+
+/* Incremental UTF-8 + <think>/<tool_call> tag-split streamer for token-by-token SSE delivery.
+ * Never emits broken partial UTF-8 bytes or split delimiter tags across SSE chunks. */
+typedef enum {
+    SCAR_QW4_STREAM_CONTENT   = 0,
+    SCAR_QW4_STREAM_REASONING = 1
+} ScarQw4StreamChannel;
+
+typedef int (*ScarQw4StreamEmitFn)(
+    ScarQw4StreamChannel channel,
+    const char* utf8_chunk,
+    size_t chunk_len,
+    void* user_ctx
+);
+
+typedef struct {
+    int     in_think;
+    int     in_tool_call;
+    uint8_t utf8_hold[4];
+    size_t  utf8_hold_len;
+    char    tag_hold[32];
+    size_t  tag_hold_len;
+} ScarQw4StreamDecoder;
+
+void scar_qw4_stream_decoder_init(ScarQw4StreamDecoder* dec, int starts_in_think);
+int  scar_qw4_stream_decoder_feed(
+    ScarQw4StreamDecoder* dec,
+    const uint8_t* raw_bytes,
+    size_t raw_len,
+    ScarQw4StreamEmitFn emit_fn,
+    void* user_ctx
+);
+int  scar_qw4_stream_decoder_finish(
+    ScarQw4StreamDecoder* dec,
+    ScarQw4StreamEmitFn emit_fn,
+    void* user_ctx
+);
+
+/* Maps an OpenAI temperature >= 0 onto a strictly finite positive Tsallis-1.5 inv_temp (zero argmax!). */
+float scar_qw4_map_temp_to_tsallis_inv_temp(float temperature);
+
+/* Builds complete OpenAI-compatible JSON response body (caller free()s *out_json). */
+int scar_qw4_build_chat_response_json(
+    const char* req_id,
+    const char* model_name,
+    uint64_t created_ts,
+    const ScarQw4ParsedOutput* parsed,
+    const char* finish_reason,
+    uint32_t prompt_tokens,
+    uint32_t cached_prefix_tokens,
+    uint32_t completion_tokens,
+    double restore_ms,
+    double prefill_ms,
+    double decode_tps,
+    uint64_t scache_state_bytes,
+    int64_t delta_bytes,
+    char** out_json,
+    size_t* out_len
+);
+
+/* Builds one OpenAI-compatible SSE chunk JSON line payload (without "data: " / "\n\n", caller free()s).
+ * Set finish_reason_opt != NULL for the final chunk (may include parsed tool_calls + usage). */
+int scar_qw4_build_sse_chunk_json(
+    const char* req_id,
+    const char* model_name,
+    uint64_t created_ts,
+    int is_first_role_chunk,
+    ScarQw4StreamChannel channel,
+    const char* delta_text_opt,
+    size_t delta_len,
+    const ScarQw4ToolCall* tool_calls_opt,
+    uint32_t num_tool_calls,
+    const char* finish_reason_opt,
+    char** out_json,
+    size_t* out_len
+);
+
+#ifdef __cplusplus
+}
+#endif
+
+#endif /* SCAR_QW4_AGENT_H */

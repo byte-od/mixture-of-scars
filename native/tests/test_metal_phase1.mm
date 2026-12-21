@@ -27,6 +27,7 @@
 #include "scar_model_layout.h"
 #include "scar_scientific_codec.h"
 #include "scar_qw4_test_fixture.h"
+#include "scar_qw4_agent.h"
 #include "../src/metal/scar_metal_loader.h"
 
 static void make_unique_tmp_path(char* buf, size_t cap, const char* tag, const char* ext) {
@@ -6989,11 +6990,128 @@ int main(void) {
                             if (cl1z) scar_qw4_cpu_close(cl1z);
                             wavel1_ok = (g27_l1_1 && g27_l1_2 && g27_l1_3);
                         }
-                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok && wavel1_ok);
+
+                        /* Wave A1 Gate 27l: Metal SCARQW4S O(1) State Snapshot 0.0-ULP + Cross-Backend (C99 <-> Metal) Portability
+                         * (proves dn_state_s [nv,kd,vd] <-> [nv,vd,kd] transpose & sc_meta_buf parity) + Transactional NaN Reject */
+                        bool wavea1_ok = false;
+                        {
+                            ScarQw4EngineConfig cfg_a1;
+                            scar_qw4_default_engine_config(&cfg_a1);
+                            cfg_a1.ring_len     = 16u;
+                            cfg_a1.biorth_slots = 8u;
+                            cfg_a1.sink_len     = 4u;
+
+                            ScarQw4MetalEngine* ma1 = nullptr;
+                            ScarQw4CpuEngine*   ca1 = nullptr;
+                            if (scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, f_usc.path, &cfg_a1, &ma1) == 0 &&
+                                scar_qw4_cpu_open  (f_mod.path, f_eng.path, f_bpe.path, f_usc.path, &cfg_a1, &ca1) == 0) {
+                                const size_t m_sz = scar_qw4_metal_state_snapshot_bytes(ma1);
+                                const size_t c_sz = scar_qw4_cpu_state_snapshot_bytes(ca1);
+                                bool sz_ok = (m_sz > 0u && m_sz == c_sz && (m_sz & 63u) == 0u);
+                                std::vector<uint8_t> m_snap(m_sz), c_snap(c_sz);
+                                uint32_t a1_toks[40];
+                                for (uint32_t i = 0u; i < 40u; ++i) a1_toks[i] = (i * 13u + 5u) % 128u;
+
+                                size_t mw = 0u, cw = 0u;
+                                ScarQw4StepMetrics m_pf = {}, c_pf = {};
+                                bool pre_ok = sz_ok &&
+                                    scar_qw4_metal_prefill_tokens(ma1, a1_toks, 36u, SCAR_QW4_STEP_SKIP_READOUT, nullptr, &m_pf) == 0 &&
+                                    scar_qw4_cpu_prefill_tokens  (ca1, a1_toks, 36u, SCAR_QW4_STEP_SKIP_READOUT, nullptr, &c_pf) == 0 &&
+                                    m_pf.delta_bytes == 0 && c_pf.delta_bytes == 0 &&
+                                    scar_qw4_metal_save_state_mem(ma1, m_snap.data(), m_sz, &mw) == 0 && mw == m_sz &&
+                                    scar_qw4_cpu_save_state_mem  (ca1, c_snap.data(), c_sz, &cw) == 0 && cw == c_sz;
+
+                                std::vector<float> lm_ref(128u), lc_ref(128u), lm_got(128u), lc_got(128u);
+                                ScarQw4StepMetrics mm_r = {}, mc_r = {}, mm_g = {}, mc_g = {};
+                                bool ref_ok = pre_ok;
+                                for (uint32_t i = 36u; i < 40u && ref_ok; ++i) {
+                                    if (scar_qw4_metal_step_token(ma1, a1_toks[i], lm_ref.data(), &mm_r) != 0 ||
+                                        scar_qw4_cpu_step_token  (ca1, a1_toks[i], lc_ref.data(), &mc_r) != 0 ||
+                                        mm_r.delta_bytes != 0 || mc_r.delta_bytes != 0) {
+                                        ref_ok = false;
+                                    }
+                                }
+
+                                /* 1. Metal same-backend 0.0-ULP bit-identical restore */
+                                bool m_exact_ok = ref_ok &&
+                                    scar_qw4_metal_reset_state(ma1) == 0 &&
+                                    scar_qw4_metal_load_state_mem(ma1, m_snap.data(), m_sz, 1) == 0;
+                                for (uint32_t i = 36u; i < 40u && m_exact_ok; ++i) {
+                                    if (scar_qw4_metal_step_token(ma1, a1_toks[i], lm_got.data(), &mm_g) != 0) m_exact_ok = false;
+                                }
+                                if (m_exact_ok) {
+                                    m_exact_ok = (memcmp(lm_ref.data(), lm_got.data(), 128u * sizeof(float)) == 0 &&
+                                                  mm_r.chosen_token == mm_g.chosen_token && mm_r.step_idx == mm_g.step_idx);
+                                }
+
+                                /* 2. Cross-backend C99 -> Metal & Metal -> C99 portability! */
+                                bool x_c2m_ok = ref_ok &&
+                                    scar_qw4_metal_reset_state(ma1) == 0 &&
+                                    scar_qw4_metal_load_state_mem(ma1, c_snap.data(), c_sz, 1) == 0;
+                                for (uint32_t i = 36u; i < 40u && x_c2m_ok; ++i) {
+                                    if (scar_qw4_metal_step_token(ma1, a1_toks[i], lm_got.data(), &mm_g) != 0) x_c2m_ok = false;
+                                }
+                                if (x_c2m_ok) {
+                                    x_c2m_ok = (mm_g.chosen_token == mm_r.chosen_token &&
+                                                scar_test_cos_strict_f64(lm_ref.data(), lm_got.data(), 128u) > 0.9999);
+                                }
+
+                                bool x_m2c_ok = ref_ok &&
+                                    scar_qw4_cpu_reset_state(ca1) == 0 &&
+                                    scar_qw4_cpu_load_state_mem(ca1, m_snap.data(), m_sz, 1) == 0;
+                                for (uint32_t i = 36u; i < 40u && x_m2c_ok; ++i) {
+                                    if (scar_qw4_cpu_step_token(ca1, a1_toks[i], lc_got.data(), &mc_g) != 0) x_m2c_ok = false;
+                                }
+                                if (x_m2c_ok) {
+                                    x_m2c_ok = (mc_g.chosen_token == mc_r.chosen_token &&
+                                                scar_test_cos_strict_f64(lc_ref.data(), lc_got.data(), 128u) > 0.9999);
+                                }
+
+                                /* 3. Transactional NaN rejection on Metal (live Metal state stays untouched!) */
+                                bool tx_ok = ref_ok &&
+                                    scar_qw4_metal_load_state_mem(ma1, m_snap.data(), m_sz, 1) == 0;
+                                if (tx_ok) {
+                                    std::vector<uint8_t> bad_m = m_snap;
+                                    ScarQw4StateLayerDescV1 ld0;
+                                    memcpy(&ld0, bad_m.data() + (size_t)SCAR_QW4_STATE_DESCS_OFFSET, sizeof(ld0));
+                                    uint32_t qnan = 0x7FC00000u;
+                                    memcpy(bad_m.data() + (size_t)ld0.payload_offset, &qnan, sizeof(qnan));
+                                    scar_test_qw4_reseal_state_crcs(bad_m.data(), bad_m.size());
+                                    if (scar_qw4_metal_load_state_mem(ma1, bad_m.data(), bad_m.size(), 1) == 0) {
+                                        tx_ok = false;
+                                    } else {
+                                        for (uint32_t i = 36u; i < 40u && tx_ok; ++i) {
+                                            if (scar_qw4_metal_step_token(ma1, a1_toks[i], lm_got.data(), &mm_g) != 0) tx_ok = false;
+                                        }
+                                        if (tx_ok && memcmp(lm_ref.data(), lm_got.data(), 128u * sizeof(float)) != 0) tx_ok = false;
+                                    }
+                                }
+
+                                /* 4. Metal backend vtable + ScarQw4PrefixCache hit check */
+                                bool pc_ok = ref_ok;
+                                if (pc_ok) {
+                                    ScarQw4BackendOps mops;
+                                    ScarQw4PrefixCache* mpc = scar_qw4_prefix_cache_create(2u, (uint64_t)m_sz * 2ULL);
+                                    ScarQw4PrefillResult pf_a = {}, pf_b = {};
+                                    if (mpc == nullptr || scar_qw4_backend_init_metal(ma1, &mops) != 0 ||
+                                        scar_qw4_cached_prefill(&mops, mpc, a1_toks, 28u, 16u, &pf_a) != 0 ||
+                                        pf_a.cached_prefix_tokens != 0u ||
+                                        scar_qw4_cached_prefill(&mops, mpc, a1_toks, 32u, 16u, &pf_b) != 0 ||
+                                        pf_b.cached_prefix_tokens != 27u || pf_b.last_metrics.delta_bytes != 0) {
+                                        pc_ok = false;
+                                    }
+                                    scar_qw4_prefix_cache_destroy(mpc);
+                                }
+                                wavea1_ok = (m_exact_ok && x_c2m_ok && x_m2c_ok && tx_ok && pc_ok);
+                            }
+                            if (ma1) scar_qw4_metal_close(ma1);
+                            if (ca1) scar_qw4_cpu_close(ca1);
+                        }
+                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok && wavel1_ok && wavea1_ok);
                         if (!ok_27c) {
-                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d wavel1=%d\n",
+                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d wavel1=%d wavea1=%d\n",
                                     wipe_ok?1:0, vac_ok?1:0, al_ok?1:0, fhc_ok?1:0, r512_clr_ok?1:0,
-                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0, wavel1_ok?1:0);
+                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0, wavel1_ok?1:0, wavea1_ok?1:0);
                         }
                     }
                     if (m27) scar_qw4_metal_close(m27);

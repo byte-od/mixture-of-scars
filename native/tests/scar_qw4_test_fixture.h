@@ -13,6 +13,7 @@
 #include "scar_codec_internal.h"
 
 #include <math.h>
+#include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -439,6 +440,18 @@ static inline int scar_test_qw4_build_full_fixture(
     uint64_t* out_cartridge_hash
 ) {
     return scar_test_qw4_build_full_fixture_ex(p_model, p_engram, p_bpe, p_uscar, out_cartridge_hash, 0);
+}
+
+static inline void scar_test_qw4_reseal_state_crcs(uint8_t* buf, size_t len) {
+    if (buf == NULL || len < (size_t)SCAR_QW4_STATE_RECENT_OFFSET) return;
+    ScarQw4StateHeaderV1 hdr;
+    memcpy(&hdr, buf, sizeof(hdr));
+    hdr.payload_crc32 = scar_crc32_compute(
+        buf + (size_t)SCAR_QW4_STATE_RECENT_OFFSET,
+        len - (size_t)SCAR_QW4_STATE_RECENT_OFFSET, 0u);
+    memcpy(buf, &hdr, sizeof(hdr));
+    hdr.hdr_crc32 = scar_crc32_compute(buf, offsetof(ScarQw4StateHeaderV1, hdr_crc32), 0u);
+    memcpy(buf, &hdr, sizeof(hdr));
 }
 
 #ifdef __cplusplus

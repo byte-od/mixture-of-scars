@@ -1,0 +1,470 @@
+/*
+ * native/tools/scar_qw4_tool_common.h
+ *
+ * Single-Source Internal Helper Shared by scar-qw4-infer & scar-qw4-serve:
+ *   - Common QW4 CLI options parser (Law-10 fail-closed via scar_cli_args.h)
+ *   - Backend-agnostic engine opener/closer populating ScarQw4BackendOps
+ *   - Deterministic Zero-Gaussian synthetic mini SCARQW41 + SCARBPE1 + .uscar v2
+ *     self-test fixture builder (atomic writers only, zero truncating overwrite)
+ */
+
+#ifndef SCAR_QW4_TOOL_COMMON_H
+#define SCAR_QW4_TOOL_COMMON_H
+
+#include "scar_qw4_agent.h"
+#include "scar_cli_args.h"
+#include "scar_codec_internal.h"
+
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+typedef struct {
+    const char*         model_path;
+    const char*         engram_path;
+    const char*         bpe_path;
+    const char*         uscar_path;
+    const char*         backend_str;
+    const char*         load_state_path;
+    const char*         save_state_path;
+    ScarQw4EngineConfig cfg;
+    float               temp;
+    int                 do_self_test;
+} ScarQw4ToolOpts;
+
+static inline void scar_qw4_tool_opts_init(ScarQw4ToolOpts* o) {
+    memset(o, 0, sizeof(*o));
+    scar_qw4_default_engine_config(&o->cfg);
+    o->backend_str = "auto";
+    o->temp        = 1.0f;
+}
+
+/* Returns 1 if flag matched & parsed, 0 if not a common flag, -1 on parse error. */
+static inline int scar_qw4_tool_parse_common_opt(
+    const char* prog_tag,
+    int argc,
+    char** argv,
+    int* io_idx,
+    ScarQw4ToolOpts* o
+) {
+    const char* a = argv[*io_idx];
+    if (strcmp(a, "--self-test") == 0) {
+        o->do_self_test = 1;
+        return 1;
+    } else if (strcmp(a, "--no-verify-crc") == 0) {
+        o->cfg.verify_crc = 0;
+        return 1;
+    } else if (strcmp(a, "--model") == 0) {
+        return (scar_cli_parse_path_arg(prog_tag, "--model", argc, argv, io_idx, &o->model_path) == 0) ? 1 : -1;
+    } else if (strcmp(a, "--engram") == 0) {
+        return (scar_cli_parse_path_arg(prog_tag, "--engram", argc, argv, io_idx, &o->engram_path) == 0) ? 1 : -1;
+    } else if (strcmp(a, "--bpe") == 0) {
+        return (scar_cli_parse_path_arg(prog_tag, "--bpe", argc, argv, io_idx, &o->bpe_path) == 0) ? 1 : -1;
+    } else if (strcmp(a, "--uscar") == 0) {
+        return (scar_cli_parse_path_arg(prog_tag, "--uscar", argc, argv, io_idx, &o->uscar_path) == 0) ? 1 : -1;
+    } else if (strcmp(a, "--load-state") == 0) {
+        return (scar_cli_parse_path_arg(prog_tag, "--load-state", argc, argv, io_idx, &o->load_state_path) == 0) ? 1 : -1;
+    } else if (strcmp(a, "--save-state") == 0) {
+        return (scar_cli_parse_path_arg(prog_tag, "--save-state", argc, argv, io_idx, &o->save_state_path) == 0) ? 1 : -1;
+    } else if (strcmp(a, "--backend") == 0) {
+        if (++(*io_idx) >= argc) {
+            fprintf(stderr, "%s missing value for --backend\n", prog_tag);
+            return -1;
+        }
+        o->backend_str = argv[*io_idx];
+        if (strcmp(o->backend_str, "auto") != 0 &&
+            strcmp(o->backend_str, "metal") != 0 &&
+            strcmp(o->backend_str, "cpu") != 0) {
+            fprintf(stderr, "%s --backend must be auto|metal|cpu (got '%s')\n", prog_tag, o->backend_str);
+            return -1;
+        }
+        return 1;
+    } else if (strcmp(a, "--ring-len") == 0) {
+        if (++(*io_idx) >= argc ||
+            scar_cli_parse_u32_bounded(prog_tag, "--ring-len", argv[*io_idx],
+                                       SCAR_QW4_MIN_RING_LEN, SCAR_QW4_MAX_RING_LEN, &o->cfg.ring_len) != 0) {
+            return -1;
+        }
+        return 1;
+    } else if (strcmp(a, "--biorth-slots") == 0) {
+        if (++(*io_idx) >= argc ||
+            scar_cli_parse_u32_bounded(prog_tag, "--biorth-slots", argv[*io_idx],
+                                       SCAR_QW4_MIN_BIORTH_SLOTS, SCAR_QW4_MAX_BIORTH_SLOTS, &o->cfg.biorth_slots) != 0) {
+            return -1;
+        }
+        return 1;
+    } else if (strcmp(a, "--sink-len") == 0) {
+        if (++(*io_idx) >= argc ||
+            scar_cli_parse_u32_bounded(prog_tag, "--sink-len", argv[*io_idx],
+                                       0u, SCAR_QW4_MAX_SINK_LEN, &o->cfg.sink_len) != 0) {
+            return -1;
+        }
+        return 1;
+    } else if (strcmp(a, "--temp") == 0) {
+        if (++(*io_idx) >= argc ||
+            scar_cli_parse_f32_bounded(prog_tag, "--temp", argv[*io_idx], 0.0f, 1000.0f, &o->temp) != 0) {
+            return -1;
+        }
+        return 1;
+    } else if (strcmp(a, "--vacuum-kappa") == 0) {
+        if (++(*io_idx) >= argc ||
+            scar_cli_parse_f32_bounded(prog_tag, "--vacuum-kappa", argv[*io_idx], 0.0f, 1.0f, &o->cfg.vacuum_kappa) != 0) {
+            return -1;
+        }
+        return 1;
+    } else if (strcmp(a, "--anti-loop") == 0) {
+        if (++(*io_idx) >= argc ||
+            scar_cli_parse_f32_nonneg(prog_tag, "--anti-loop", argv[*io_idx], &o->cfg.anti_loop_pen) != 0) {
+            return -1;
+        }
+        return 1;
+    } else if (strcmp(a, "--so2-phase") == 0) {
+        if (++(*io_idx) >= argc ||
+            scar_cli_parse_u32_bounded(prog_tag, "--so2-phase", argv[*io_idx], 0u, SCAR_QW4_MAX_HEAD_DIM, &o->cfg.so2_phase_dim) != 0) {
+            return -1;
+        }
+        if (o->cfg.so2_phase_dim != 0u && (o->cfg.so2_phase_dim & (SCAR_PROPER_TIME_BLOCK_DIM - 1u)) != 0u) {
+            fprintf(stderr, "%s --so2-phase must be 0 or a multiple of 64 (got %u)\n", prog_tag, o->cfg.so2_phase_dim);
+            return -1;
+        }
+        return 1;
+    } else if (strcmp(a, "--ring-beta") == 0) {
+        if (++(*io_idx) >= argc ||
+            scar_cli_parse_f32_bounded(prog_tag, "--ring-beta", argv[*io_idx], 1.0e-4f,
+                                       SCAR_QW4_SCACHE_RING_BETA_MAX_F32, &o->cfg.scache_ring_beta) != 0) {
+            return -1;
+        }
+        return 1;
+    }
+    return 0;
+}
+
+typedef struct {
+    int                 use_metal;
+    ScarQw4CpuEngine*   cpu_eng;
+    ScarQw4MetalEngine* mtl_eng;
+    ScarQw4BackendOps   ops;
+} ScarQw4ToolEngine;
+
+static inline void scar_qw4_tool_close_engine(ScarQw4ToolEngine* te) {
+    if (te == NULL) return;
+#ifdef SCAR_HAS_METAL
+    if (te->mtl_eng != NULL) {
+        scar_qw4_metal_close(te->mtl_eng);
+        te->mtl_eng = NULL;
+    }
+#endif
+    if (te->cpu_eng != NULL) {
+        scar_qw4_cpu_close(te->cpu_eng);
+        te->cpu_eng = NULL;
+    }
+    memset(te, 0, sizeof(*te));
+}
+
+static inline int scar_qw4_tool_open_engine(
+    const char* prog_tag,
+    const ScarQw4ToolOpts* o,
+    ScarQw4ToolEngine* out_te
+) {
+    memset(out_te, 0, sizeof(*out_te));
+    ScarQw4EngineConfig cfg = o->cfg;
+    cfg.inv_temp = scar_qw4_map_temp_to_tsallis_inv_temp(o->temp);
+    if (scar_qw4_validate_engine_config(&cfg, &cfg) != 0) {
+        fprintf(stderr, "%s invalid engine configuration (check --ring-len/--sink-len/--temp)\n", prog_tag);
+        return -1;
+    }
+
+    int use_metal = 0;
+#ifdef SCAR_HAS_METAL
+    if (strcmp(o->backend_str, "metal") == 0) {
+        if (!scar_qw4_metal_is_available()) {
+            fprintf(stderr, "%s Metal backend requested but no Apple GPU available\n", prog_tag);
+            return -1;
+        }
+        use_metal = 1;
+    } else if (strcmp(o->backend_str, "auto") == 0) {
+        use_metal = scar_qw4_metal_is_available() ? 1 : 0;
+    }
+#else
+    if (strcmp(o->backend_str, "metal") == 0) {
+        fprintf(stderr, "%s Metal backend not compiled into this binary\n", prog_tag);
+        return -1;
+    }
+#endif
+
+    out_te->use_metal = use_metal;
+    if (use_metal) {
+#ifdef SCAR_HAS_METAL
+        if (scar_qw4_metal_open(o->model_path, o->engram_path, o->bpe_path, o->uscar_path,
+                                &cfg, &out_te->mtl_eng) != 0 ||
+            scar_qw4_backend_init_metal(out_te->mtl_eng, &out_te->ops) != 0) {
+            fprintf(stderr, "%s failed to open Metal engine on '%s'\n", prog_tag, o->model_path);
+            scar_qw4_tool_close_engine(out_te);
+            return -1;
+        }
+#endif
+    } else {
+        if (scar_qw4_cpu_open(o->model_path, o->engram_path, o->bpe_path, o->uscar_path,
+                              &cfg, &out_te->cpu_eng) != 0 ||
+            scar_qw4_backend_init_cpu(out_te->cpu_eng, &out_te->ops) != 0) {
+            fprintf(stderr, "%s failed to open C99 engine on '%s'\n", prog_tag, o->model_path);
+            scar_qw4_tool_close_engine(out_te);
+            return -1;
+        }
+    }
+
+    if (o->load_state_path != NULL) {
+        if (out_te->ops.load_state_file(out_te->ops.ctx, o->load_state_path, cfg.verify_crc) != 0) {
+            fprintf(stderr, "%s failed to load SCARQW4S state snapshot '%s'\n", prog_tag, o->load_state_path);
+            scar_qw4_tool_close_engine(out_te);
+            return -1;
+        }
+    }
+    return 0;
+}
+
+/* ============================================================================
+ * Deterministic Zero-Gaussian Mini Fixture Builder (Shared by infer & serve)
+ * ============================================================================ */
+
+static inline void scar_qw4_tool_fill_harmonic(float* dst, uint32_t rows, uint32_t cols, uint32_t seed, float scale) {
+    for (uint32_t r = 0u; r < rows; ++r) {
+        for (uint32_t c = 0u; c < cols; ++c) {
+            uint64_t h = scar_core_splitmix64(((uint64_t)seed << 32) ^ ((uint64_t)r * 1315423911ULL) ^ (uint64_t)c);
+            double ang = (double)(h & 0xFFFFULL) * ((2.0 * SCAR_PI_F64) / 65536.0);
+            dst[(size_t)r * (size_t)cols + c] = (float)(sin(ang) * (double)scale);
+        }
+    }
+}
+
+static inline uint8_t* scar_qw4_tool_encode_mat(
+    uint32_t rows, uint32_t cols, uint32_t codec_mode,
+    uint32_t scar_rank, int use_e8_ms, uint32_t seed, float scale, size_t* out_len
+) {
+    float* w = (float*)malloc((size_t)rows * (size_t)cols * sizeof(float));
+    if (w == NULL) return NULL;
+    scar_qw4_tool_fill_harmonic(w, rows, cols, seed, scale);
+    ScarSci2DExtConfig ec;
+    scar_sci2d_default_ext_config(&ec, codec_mode);
+    ec.use_fp16_scales   = 1u;
+    ec.use_e8_multishell = (codec_mode == SCAR_SCI2D_CODEC_GOSSET_E8 && use_e8_ms != 0) ? 1u : 0u;
+    ec.scar_rank         = scar_rank;
+    ec.use_int4_scar     = (scar_rank > 0u) ? 1u : 0u;
+    ec.use_fwht_wide     = 0u;
+    ec.num_col_spikes    = 0u;
+
+    size_t need = scar_sci2d_encode_extended_to_buf(w, rows, cols, &ec, NULL, 0u);
+    if (need == 0u) { free(w); return NULL; }
+    uint8_t* blob = (uint8_t*)malloc(need);
+    if (blob == NULL) { free(w); return NULL; }
+    size_t got = scar_sci2d_encode_extended_to_buf(w, rows, cols, &ec, blob, need);
+    free(w);
+    if (got == 0u) { free(blob); return NULL; }
+    *out_len = got;
+    return blob;
+}
+
+static inline int scar_qw4_tool_append_mat(
+    ScarQw4StreamWriter* wr, uint32_t layer_idx, uint32_t sub_id,
+    uint32_t rows, uint32_t cols, uint32_t codec_mode,
+    uint32_t scar_rank, int use_e8_ms, uint32_t seed, float scale
+) {
+    size_t blen = 0u;
+    uint8_t* blob = scar_qw4_tool_encode_mat(rows, cols, codec_mode, scar_rank, use_e8_ms, seed, scale, &blen);
+    if (blob == NULL) return -1;
+    int rc = scar_qw4_writer_append_tensor(
+        wr, scar_qw4_make_tensor_id(layer_idx, sub_id), layer_idx,
+        SCAR_QW4_TKIND_SC2D_BLOB, sub_id, rows, cols, 0u, blob, (uint64_t)blen);
+    free(blob);
+    return rc;
+}
+
+static inline int scar_qw4_tool_append_f32(ScarQw4StreamWriter* wr, uint32_t layer_idx, uint32_t sub_id, uint32_t n, float val) {
+    float* buf = (float*)malloc((size_t)n * sizeof(float));
+    if (buf == NULL) return -1;
+    for (uint32_t i = 0u; i < n; ++i) buf[i] = val;
+    int rc = scar_qw4_writer_append_tensor(
+        wr, scar_qw4_make_tensor_id(layer_idx, sub_id), layer_idx,
+        SCAR_QW4_TKIND_RAW_FP32, sub_id, n, 1u, 0u,
+        (const uint8_t*)buf, (uint64_t)n * sizeof(float));
+    free(buf);
+    return rc;
+}
+
+static inline int scar_qw4_tool_append_f16(
+    ScarQw4StreamWriter* wr, uint32_t layer_idx, uint32_t sub_id,
+    uint32_t rows, uint32_t cols, uint32_t seed, float scale
+) {
+    size_t n = (size_t)rows * (size_t)cols;
+    float* tmp = (float*)malloc(n * sizeof(float));
+    uint16_t* hbuf = (uint16_t*)malloc(n * sizeof(uint16_t));
+    if (!tmp || !hbuf) { free(tmp); free(hbuf); return -1; }
+    scar_qw4_tool_fill_harmonic(tmp, rows, cols, seed, scale);
+    for (size_t i = 0u; i < n; ++i) hbuf[i] = (uint16_t)scar_core_f32_to_f16_bits(tmp[i]);
+    free(tmp);
+    int rc = scar_qw4_writer_append_tensor(
+        wr, scar_qw4_make_tensor_id(layer_idx, sub_id), layer_idx,
+        SCAR_QW4_TKIND_RAW_FP16, sub_id, rows, cols, 0u,
+        (const uint8_t*)hbuf, (uint64_t)n * 2ULL);
+    free(hbuf);
+    return rc;
+}
+
+/* Builds a complete 2-layer mini SCARQW41 (D=64, V=264 byte-level + ChatML specials, E=4, K=2),
+ * plus optional SCARBPE1 (vocab_size = 264) and optional .uscar v2 file using atomic writers. */
+static inline int scar_qw4_tool_build_mini_fixture(
+    const char* p_model,
+    const char* p_bpe_opt,
+    const char* p_uscar_opt,
+    uint32_t vocab_size_in
+) {
+    const uint32_t D = 64u;
+    const uint32_t V = (vocab_size_in >= 128u) ? vocab_size_in : 128u;
+    const uint32_t E = 4u;
+    const uint32_t K = 2u;
+    const uint32_t INTER = 64u;
+    const uint32_t NUM_LAYERS = 2u;
+
+    ScarQw4StreamWriter wr;
+    memset(&wr, 0, sizeof(wr));
+    if (scar_qw4_writer_begin(&wr, p_model, SCAR_QW4_FLAG_HAS_SCACHE_10,
+                              D, NUM_LAYERS, V, E, K, 128u) != 0) {
+        return -1;
+    }
+
+    if (scar_qw4_tool_append_mat(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_EMBED_TOKENS, V, D, SCAR_SCI2D_CODEC_GOSSET_E8, 0u, 1, 101u, 0.35f) != 0 ||
+        scar_qw4_tool_append_f32(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_FINAL_NORM, D, 1.0f) != 0 ||
+        scar_qw4_tool_append_mat(&wr, 0xFFFFFFFFu, SCAR_QW4_SUB_LM_HEAD, V, D, SCAR_SCI2D_CODEC_INT4_BLK64, 4u, 0, 102u, 0.25f) != 0) {
+        scar_qw4_writer_abort(&wr);
+        return -1;
+    }
+
+    /* L0: DeltaNet + MoE */
+    if (scar_qw4_tool_append_f32(&wr, 0u, SCAR_QW4_SUB_INPUT_NORM, D, 1.0f) != 0 ||
+        scar_qw4_tool_append_f32(&wr, 0u, SCAR_QW4_SUB_POST_ATTN_NORM, D, 1.0f) != 0 ||
+        scar_qw4_tool_append_mat(&wr, 0u, SCAR_QW4_SUB_DN_IN_QKV, 3u * D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 0u, 1, 201u, 0.2f) != 0 ||
+        scar_qw4_tool_append_mat(&wr, 0u, SCAR_QW4_SUB_DN_IN_Z, D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 0u, 0, 202u, 0.2f) != 0 ||
+        scar_qw4_tool_append_mat(&wr, 0u, SCAR_QW4_SUB_DN_IN_A, 2u, D, SCAR_SCI2D_CODEC_D4_VQ4, 0u, 0, 203u, 0.1f) != 0 ||
+        scar_qw4_tool_append_mat(&wr, 0u, SCAR_QW4_SUB_DN_IN_B, 2u, D, SCAR_SCI2D_CODEC_D4_VQ4, 0u, 0, 204u, 0.1f) != 0 ||
+        scar_qw4_tool_append_mat(&wr, 0u, SCAR_QW4_SUB_DN_OUT_PROJ, D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 0u, 1, 205u, 0.2f) != 0 ||
+        scar_qw4_tool_append_f16(&wr, 0u, SCAR_QW4_SUB_DN_CONV1D, 3u * D, 4u, 206u, 0.25f) != 0 ||
+        scar_qw4_tool_append_f32(&wr, 0u, SCAR_QW4_SUB_DN_A_LOG, 2u, -0.5f) != 0 ||
+        scar_qw4_tool_append_f32(&wr, 0u, SCAR_QW4_SUB_DN_DT_BIAS, 2u, 0.1f) != 0 ||
+        scar_qw4_tool_append_f32(&wr, 0u, SCAR_QW4_SUB_DN_NORM, 32u, 1.0f) != 0) {
+        scar_qw4_writer_abort(&wr);
+        return -1;
+    }
+
+    /* L1: Transplanted SCache MH O(1) */
+    if (scar_qw4_tool_append_f32(&wr, 1u, SCAR_QW4_SUB_INPUT_NORM, D, 1.0f) != 0 ||
+        scar_qw4_tool_append_f32(&wr, 1u, SCAR_QW4_SUB_POST_ATTN_NORM, D, 1.0f) != 0 ||
+        scar_qw4_tool_append_mat(&wr, 1u, SCAR_QW4_SUB_QSA_Q_PROJ, 2u * D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 0u, 1, 301u, 0.2f) != 0 ||
+        scar_qw4_tool_append_mat(&wr, 1u, SCAR_QW4_SUB_QSA_K_PROJ, D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 0u, 1, 302u, 0.2f) != 0 ||
+        scar_qw4_tool_append_mat(&wr, 1u, SCAR_QW4_SUB_QSA_V_PROJ, D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 0u, 1, 303u, 0.2f) != 0 ||
+        scar_qw4_tool_append_mat(&wr, 1u, SCAR_QW4_SUB_QSA_O_PROJ, D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 0u, 1, 304u, 0.2f) != 0) {
+        scar_qw4_writer_abort(&wr);
+        return -1;
+    }
+
+    for (uint32_t l = 0u; l < NUM_LAYERS; ++l) {
+        if (scar_qw4_tool_append_f16(&wr, l, SCAR_QW4_SUB_MOE_GATE, E, D, 400u + l * 10u, 0.2f) != 0 ||
+            scar_qw4_tool_append_f16(&wr, l, SCAR_QW4_SUB_MOE_SHARED_GATE, 1u, D, 401u + l * 10u, 0.2f) != 0) {
+            scar_qw4_writer_abort(&wr);
+            return -1;
+        }
+        uint8_t* eblobs[11];
+        size_t elens[11];
+        ScarMoeSlabEntryInput ents[11];
+        memset(eblobs, 0, sizeof(eblobs));
+        uint32_t idx = 0u;
+        int e_ok = 1;
+        for (uint32_t e = 0u; e < E; ++e) {
+            eblobs[idx] = scar_qw4_tool_encode_mat(2u * INTER, D, SCAR_SCI2D_CODEC_GOSSET_E8, 0u, 1, 500u + l * 100u + e * 2u, 0.15f, &elens[idx]);
+            if (!eblobs[idx]) { e_ok = 0; break; }
+            ents[idx].expert_id = e; ents[idx].proj_kind = 0u; ents[idx].blob = eblobs[idx]; ents[idx].byte_len = (uint32_t)elens[idx];
+            idx++;
+            eblobs[idx] = scar_qw4_tool_encode_mat(D, INTER, SCAR_SCI2D_CODEC_GOSSET_E8, 0u, 1, 501u + l * 100u + e * 2u, 0.15f, &elens[idx]);
+            if (!eblobs[idx]) { e_ok = 0; break; }
+            ents[idx].expert_id = e; ents[idx].proj_kind = 1u; ents[idx].blob = eblobs[idx]; ents[idx].byte_len = (uint32_t)elens[idx];
+            idx++;
+        }
+        if (e_ok) {
+            eblobs[idx] = scar_qw4_tool_encode_mat(INTER, D, SCAR_SCI2D_CODEC_GOSSET_E8, 0u, 0, 700u + l, 0.15f, &elens[idx]);
+            ents[idx].expert_id = E; ents[idx].proj_kind = 2u; ents[idx].blob = eblobs[idx]; ents[idx].byte_len = (uint32_t)elens[idx]; idx++;
+            eblobs[idx] = scar_qw4_tool_encode_mat(INTER, D, SCAR_SCI2D_CODEC_GOSSET_E8, 0u, 0, 701u + l, 0.15f, &elens[idx]);
+            ents[idx].expert_id = E; ents[idx].proj_kind = 3u; ents[idx].blob = eblobs[idx]; ents[idx].byte_len = (uint32_t)elens[idx]; idx++;
+            eblobs[idx] = scar_qw4_tool_encode_mat(D, INTER, SCAR_SCI2D_CODEC_GOSSET_E8, 0u, 0, 702u + l, 0.15f, &elens[idx]);
+            ents[idx].expert_id = E; ents[idx].proj_kind = 4u; ents[idx].blob = eblobs[idx]; ents[idx].byte_len = (uint32_t)elens[idx]; idx++;
+            if (!eblobs[8] || !eblobs[9] || !eblobs[10]) e_ok = 0;
+        }
+        size_t slab_sz = e_ok ? scar_qw4_pack_moe_slab_to_buf(E, 1u, K, ents, idx, NULL, 0u) : 0u;
+        uint8_t* slab = (slab_sz > 0u) ? (uint8_t*)malloc(slab_sz) : NULL;
+        int sl_rc = -1;
+        if (slab && scar_qw4_pack_moe_slab_to_buf(E, 1u, K, ents, idx, slab, slab_sz) == slab_sz) {
+            sl_rc = scar_qw4_writer_append_tensor(
+                &wr, scar_qw4_make_tensor_id(l, SCAR_QW4_SUB_MOE_SLAB), l,
+                SCAR_QW4_TKIND_LAYER_MOE_SLAB, SCAR_QW4_SUB_MOE_SLAB, E, INTER, 1u,
+                slab, (uint64_t)slab_sz);
+        }
+        free(slab);
+        for (uint32_t j = 0u; j < 11u; ++j) free(eblobs[j]);
+        if (sl_rc != 0) { scar_qw4_writer_abort(&wr); return -1; }
+    }
+    if (scar_qw4_writer_commit(&wr) != 0) {
+        scar_qw4_writer_abort(&wr);
+        return -1;
+    }
+
+    if (p_bpe_opt != NULL) {
+        if (V < 264u) return -1;
+        static const char* kSpecials[8] = {
+            "<|im_start|>", "<|im_end|>", "<|endoftext|>", "<think>",
+            "</think>", "<tool_call>", "</tool_call>", "<tool_response>"
+        };
+        uint32_t* offs = (uint32_t*)calloc((size_t)V + 1u, sizeof(uint32_t));
+        uint8_t*  strs = (uint8_t*)malloc((size_t)V * 16u + 256u);
+        if (offs == NULL || strs == NULL) { free(offs); free(strs); return -1; }
+        uint32_t cur = 0u;
+        for (uint32_t i = 0u; i < V; ++i) {
+            offs[i] = cur;
+            if (i < 256u) {
+                strs[cur++] = (uint8_t)i;
+            } else if (i < 264u) {
+                const char* sp = kSpecials[i - 256u];
+                uint32_t sl = (uint32_t)strlen(sp);
+                memcpy(strs + cur, sp, sl);
+                cur += sl;
+            }
+        }
+        offs[V] = cur;
+        size_t need = scar_bpe_pack_to_buf(V, 0u, 256u, 257u, offs, strs, cur, NULL, NULL, 0u);
+        uint8_t* bbuf = (need > 0u) ? (uint8_t*)malloc(need) : NULL;
+        int brc = -1;
+        if (bbuf != NULL &&
+            scar_bpe_pack_to_buf(V, 0u, 256u, 257u, offs, strs, cur, NULL, bbuf, need) == need &&
+            scar_write_buffer_atomic(p_bpe_opt, bbuf, need) == 0) {
+            brc = 0;
+        }
+        free(bbuf);
+        free(offs);
+        free(strs);
+        if (brc != 0) return -1;
+    }
+
+    if (p_uscar_opt != NULL) {
+        const uint64_t test_hash = 0xCAFEBABE12345678ULL;
+        if (uscar_v2_create_file(p_uscar_opt, D, D, 4u, 8u, 4u) != 0) return -1;
+        ScarMmapView um;
+        if (scar_mmap_open(p_uscar_opt, 1, &um) != 0) return -1;
+        float q_obs[64], y_obs[64];
+        for (uint32_t i = 0u; i < D; ++i) { q_obs[i] = (i == 0u) ? 1.0f : 0.0f; y_obs[i] = 0.5f; }
+        int mrc = uscar_v2_mint_rrr_cartridge(&um, test_hash, q_obs, y_obs, 1, 2u, 1.0e-2f, 0.0f);
+        scar_mmap_close(&um);
+        if (mrc != 0) return -1;
+    }
+    return 0;
+}
+
+#endif /* SCAR_QW4_TOOL_COMMON_H */

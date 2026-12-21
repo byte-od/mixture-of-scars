@@ -66,8 +66,7 @@ typedef struct {
     float    scache_innovation;/* Mean WY innovation residual across SCache layers */
     uint64_t state_bytes;      /* Total persistent O(1) state bytes allocated */
     int64_t  delta_bytes;      /* Change in persistent state bytes vs init (MUST == 0!) */
-    uint32_t step_idx;         /* Monotonic token step index */
-    uint32_t pad0;
+    uint64_t step_idx;         /* Monotonic token step index */
 } ScarQw4StepMetrics;
 
 static inline void scar_qw4_default_engine_config(ScarQw4EngineConfig* cfg) {
@@ -86,6 +85,18 @@ static inline void scar_qw4_default_engine_config(ScarQw4EngineConfig* cfg) {
     cfg->scache_ring_beta = SCAR_QW4_SCACHE_RING_BETA_F32;
 }
 
+/* Single-source fail-closed readout-only parameter validator (Tsallis-1.5 inv_temp > 0, vacuum_kappa in [0,1], anti_loop_pen >= 0). */
+static inline int scar_qw4_validate_readout_params(
+    float inv_temp,
+    float vacuum_kappa,
+    float anti_loop_pen
+) {
+    if (!scar_isfinite_f32(inv_temp) || !(inv_temp > 0.0f)) return -1;
+    if (!scar_isfinite_f32(vacuum_kappa) || vacuum_kappa < 0.0f || vacuum_kappa > 1.0f) return -1;
+    if (!scar_isfinite_f32(anti_loop_pen) || anti_loop_pen < 0.0f) return -1;
+    return 0;
+}
+
 /* Single-source fail-closed ScarQw4EngineConfig validator (shared by C99 & Apple Metal). */
 static inline int scar_qw4_validate_engine_config(
     const ScarQw4EngineConfig* cfg_opt,
@@ -100,9 +111,7 @@ static inline int scar_qw4_validate_engine_config(
     if (!scar_isfinite_f32(out_cfg->sal_decay) || out_cfg->sal_decay < 0.9f || out_cfg->sal_decay > 0.99999f) return -1;
     out_cfg->sal_decay = scar_core_qw4_clamp_sal_decay_f32(out_cfg->sal_decay);
     if (!scar_isfinite_f32(out_cfg->surp_thresh) || out_cfg->surp_thresh < 0.0f || out_cfg->surp_thresh > 1.0f) return -1;
-    if (!scar_isfinite_f32(out_cfg->inv_temp) || !(out_cfg->inv_temp > 0.0f)) return -1;
-    if (!scar_isfinite_f32(out_cfg->vacuum_kappa) || out_cfg->vacuum_kappa < 0.0f || out_cfg->vacuum_kappa > 1.0f) return -1;
-    if (!scar_isfinite_f32(out_cfg->anti_loop_pen) || out_cfg->anti_loop_pen < 0.0f) return -1;
+    if (scar_qw4_validate_readout_params(out_cfg->inv_temp, out_cfg->vacuum_kappa, out_cfg->anti_loop_pen) != 0) return -1;
     if (out_cfg->so2_phase_dim != 0u &&
         ((out_cfg->so2_phase_dim & (SCAR_PROPER_TIME_BLOCK_DIM - 1u)) != 0u ||
          out_cfg->so2_phase_dim > SCAR_QW4_MAX_HEAD_DIM)) {
@@ -402,6 +411,31 @@ int  scar_qw4_cpu_prefill_tokens(
 /* Direct GDPR 0x00 surgical wipe on attached .uscar v2 cartridge (< 1 ms) */
 int  scar_qw4_cpu_gdpr_wipe_0x00(ScarQw4CpuEngine* eng, uint64_t cartridge_hash);
 
+/* Readout-only Tsallis-1.5 / vacuum / anti-loop parameter update (never alters baked SCache dynamics). */
+int  scar_qw4_cpu_set_readout_params(
+    ScarQw4CpuEngine* eng,
+    float inv_temp,
+    float vacuum_kappa,
+    float anti_loop_pen
+);
+
+/* Strictly O(1) cross-backend binary state snapshot / restore (SCARQW4S v1, Law 1, transactional). */
+size_t scar_qw4_cpu_state_snapshot_bytes(const ScarQw4CpuEngine* eng);
+int    scar_qw4_cpu_save_state_mem(
+    const ScarQw4CpuEngine* eng,
+    uint8_t* dst,
+    size_t dst_cap,
+    size_t* out_written
+);
+int    scar_qw4_cpu_load_state_mem(
+    ScarQw4CpuEngine* eng,
+    const uint8_t* src,
+    size_t src_len,
+    int verify_crc
+);
+int    scar_qw4_cpu_save_state_file(const ScarQw4CpuEngine* eng, const char* path);
+int    scar_qw4_cpu_load_state_file(ScarQw4CpuEngine* eng, const char* path, int verify_crc);
+
 /* ============================================================================
  * 3. Apple Metal Engine (macOS Apple Silicon)
  *    - Full Zero-Copy Mode (default when file <= 75% recommendedMaxWorkingSetSize):
@@ -480,6 +514,31 @@ int  scar_qw4_metal_prefill_tokens(
 );
 
 int  scar_qw4_metal_gdpr_wipe_0x00(ScarQw4MetalEngine* eng, uint64_t cartridge_hash);
+
+/* Readout-only Tsallis-1.5 / vacuum / anti-loop parameter update (never alters baked SCache dynamics). */
+int  scar_qw4_metal_set_readout_params(
+    ScarQw4MetalEngine* eng,
+    float inv_temp,
+    float vacuum_kappa,
+    float anti_loop_pen
+);
+
+/* Strictly O(1) cross-backend binary state snapshot / restore (SCARQW4S v1, Law 1, transactional). */
+size_t scar_qw4_metal_state_snapshot_bytes(const ScarQw4MetalEngine* eng);
+int    scar_qw4_metal_save_state_mem(
+    const ScarQw4MetalEngine* eng,
+    uint8_t* dst,
+    size_t dst_cap,
+    size_t* out_written
+);
+int    scar_qw4_metal_load_state_mem(
+    ScarQw4MetalEngine* eng,
+    const uint8_t* src,
+    size_t src_len,
+    int verify_crc
+);
+int    scar_qw4_metal_save_state_file(const ScarQw4MetalEngine* eng, const char* path);
+int    scar_qw4_metal_load_state_file(ScarQw4MetalEngine* eng, const char* path, int verify_crc);
 
 #ifdef __cplusplus
 }

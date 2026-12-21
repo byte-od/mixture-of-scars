@@ -1069,8 +1069,123 @@ int  scar_json_parse_string(
 );
 int  scar_json_parse_u64(ScarJsonCursor* j, uint64_t* out_val);
 int  scar_json_parse_i64(ScarJsonCursor* j, int64_t* out_val);
+int  scar_json_parse_f64(ScarJsonCursor* j, double* out_val);
 int  scar_json_parse_bool(ScarJsonCursor* j, int* out_val);
+int  scar_json_parse_null(ScarJsonCursor* j);
 int  scar_json_skip_value(ScarJsonCursor* j, int depth);
+/* Escapes raw bytes into JSON string interior (without surrounding quotes).
+ * Pass dst == NULL to query exact required length (excluding NUL).
+ * Returns written/required byte count, or SIZE_MAX on overflow/insufficient dst_cap. */
+size_t scar_json_escape_bytes(
+    const uint8_t* src,
+    size_t src_len,
+    char* dst,
+    size_t dst_cap
+);
+
+/* ============================================================================
+ * 7. Single-Source SCARQW4S O(1) State Snapshot Pack/Unpack Adapter
+ *    Shared identically by C99 (scar_qw4_engine_cpu.c) and Apple Metal
+ *    (scar_qw4_metal.mm). Canonical dn_state_s layout is [nv, kd, vd].
+ * ============================================================================ */
+
+typedef struct {
+    uint32_t  has_deltanet;
+    uint32_t  has_scache;
+    uint32_t  has_ple_conv;
+    uint32_t  dn_num_v_heads;
+    uint32_t  dn_k_dim;
+    uint32_t  dn_v_dim;
+    uint32_t  dn_conv_k;
+    uint32_t  dn_qkv_total;
+    uint32_t* dn_conv_pos_ptr;
+    float*    dn_conv_ring;      /* [dn_conv_k * dn_qkv_total] */
+    float*    dn_state_s;        /* [nv * kd * vd] (or [nv * vd * kd] when dn_state_transposed != 0) */
+
+    uint32_t  qsa_kv_out;
+    uint32_t  qsa_n_kv;
+    uint32_t  qsa_hd;
+    uint32_t  qsa_sub_d;
+    uint32_t* sc_ring_pos_ptr;
+    uint32_t* sc_ring_valid_ptr;
+    uint32_t* sc_sink_count_ptr;
+    uint32_t* sc_evicted_ptr;
+    float*    sc_w_fast;         /* [qsa_kv_out * qsa_sub_d] */
+    float*    sc_ring_k;         /* [ring_len * qsa_kv_out] */
+    float*    sc_ring_v;         /* [ring_len * qsa_kv_out] */
+    uint32_t* sc_ring_attn_q15;  /* [qsa_n_kv * ring_len] */
+    float*    sc_sink_k;         /* [sink_len * qsa_kv_out] or NULL when sink_len == 0 */
+    float*    sc_sink_v;         /* [sink_len * qsa_kv_out] or NULL when sink_len == 0 */
+    float*    sc_biorth_k;       /* [biorth_slots * qsa_kv_out] */
+    float*    sc_biorth_k_rot;   /* [biorth_slots * qsa_kv_out] */
+    float*    sc_biorth_v;       /* [biorth_slots * qsa_kv_out] */
+    float*    sc_biorth_poles;   /* [biorth_slots * qsa_kv_out] */
+    float*    sc_biorth_sal;     /* [qsa_n_kv * biorth_slots] */
+    uint32_t* sc_biorth_birth;   /* [qsa_n_kv * biorth_slots] */
+    float*    sc_biorth_u_loo;   /* [qsa_n_kv * biorth_slots] */
+    uint32_t* sc_biorth_attn_q15;/* [qsa_n_kv * biorth_slots] */
+    uint32_t* sc_biorth_count;   /* [qsa_n_kv] (direct on C99; NULL if sc_meta_buf != NULL on Metal) */
+    float*    sc_span_ema;       /* [qsa_n_kv] (direct on C99; NULL if sc_meta_buf != NULL on Metal) */
+    uint32_t* sc_meta_buf;       /* Metal unified uint32_t[8 + 4*qsa_n_kv], NULL on C99 */
+    uint32_t  sc_meta_u32_len;
+
+    uint32_t  ple_conv_ring_len;
+    uint32_t  ple_proj_rows;
+    uint32_t* ple_conv_pos_ptr;
+    float*    ple_conv_ring;     /* [ple_conv_ring_len * ple_proj_rows] */
+} ScarQw4StateLayerBind;
+
+typedef struct {
+    uint32_t  d_model;
+    uint32_t  num_layers;
+    uint32_t  vocab_size;
+    uint32_t  num_experts;
+    uint32_t  moe_top_k;
+    uint32_t  hc_count;
+    uint32_t  has_final_hc;
+    uint32_t  deltanet_layers;
+    uint32_t  scache_layers;
+    uint32_t  has_engram;
+    uint32_t  ple_pad_id;
+    uint32_t  ring_len;
+    uint32_t  biorth_slots;
+    uint32_t  sink_len;
+    uint32_t  so2_phase_dim;
+    float     so2_base_freq;
+    float     scache_ring_beta;
+    float     sal_decay;
+    float     surp_thresh;
+    uint32_t  qw4_hdr_crc32;
+    uint32_t  qw4_payload_crc32;
+    uint64_t  qw4_total_bytes;
+    uint32_t  qw4_num_descriptors;
+    uint32_t  eng_hdr_crc32;
+    uint32_t  eng_payload_crc32;
+    int       dn_state_transposed; /* 1 on C99 ([nv,vd,kd]); 0 on Metal ([nv,kd,vd]) */
+    uint64_t* step_idx_ptr;
+    uint32_t* recent_len_ptr;
+    uint32_t* recent_pos_ptr;
+    uint32_t* recent_tokens;     /* [SCAR_QW4_RECENT_RING_CAP] */
+    uint32_t* ple_tok_hist;      /* [3] */
+    const ScarQw4StateLayerBind* layers; /* [num_layers] */
+} ScarQw4StateEngineBind;
+
+uint64_t scar_qw4_state_compute_geom_hash(const ScarQw4StateEngineBind* eb);
+size_t   scar_qw4_state_calc_total_bytes(const ScarQw4StateEngineBind* eb);
+int      scar_qw4_state_pack_mem(
+    const ScarQw4StateEngineBind* eb,
+    uint8_t* dst,
+    size_t dst_cap,
+    size_t* out_written
+);
+int      scar_qw4_state_unpack_mem(
+    const ScarQw4StateEngineBind* eb,
+    const uint8_t* src,
+    size_t src_len,
+    int verify_crc
+);
+int      scar_qw4_state_save_file_bind(const ScarQw4StateEngineBind* eb, const char* path);
+int      scar_qw4_state_load_file_bind(const ScarQw4StateEngineBind* eb, const char* path, int verify_crc);
 
 #ifdef __cplusplus
 }

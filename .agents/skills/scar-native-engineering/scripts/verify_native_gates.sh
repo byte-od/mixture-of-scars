@@ -24,7 +24,7 @@ if [[ "${#HDR_FILES[@]}" -lt 9 ]]; then
   echo "[FAIL] Gate 1 expected >= 9 headers in native/include/*.h (found ${#HDR_FILES[@]})!" >&2
   exit 1
 fi
-for h in "${HDR_FILES[@]}" tests/scar_test_common.h tests/scar_qw4_test_fixture.h; do
+for h in "${HDR_FILES[@]}" tests/scar_test_common.h tests/scar_qw4_test_fixture.h tools/scar_qw4_tool_common.h; do
   clang -std=c11 -x c-header -Iinclude -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$h"
   clang++ -std=c++20 -x c++-header -Iinclude -Wall -Wextra -Wconversion -Wshadow -Werror -fsyntax-only "$h"
 done
@@ -1641,7 +1641,7 @@ if [[ "${MODE}" == "--full" ]]; then
     src/c99/scar_codec_simd.c src/c99/scar_operator_core.c src/c99/scar_container.c src/c99/scar_zarr3_codec.c \
     src/c99/scar_uscar_v2.c src/c99/scar_engine_cpu.c src/c99/scar_lean_cpu.c \
     src/c99/scar_scientific_2d.c src/c99/scar_scientific_nd_zarr.c src/c99/scar_scientific_scache_proj.c \
-    src/c99/scar_qw4_containers.c src/c99/scar_qw4_engine_cpu.c src/c99/scar_safetensors.c \
+    src/c99/scar_qw4_containers.c src/c99/scar_qw4_engine_cpu.c src/c99/scar_qw4_agent.c src/c99/scar_safetensors.c \
     src/physics/scar_deflate_sha256.c src/physics/scar_physics_io.c src/physics/scar_physics_dsp_synth.c \
     src/corpus/scar_corpus_ppmi.c -o "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_HOST_LIBS[@]}"
 
@@ -1669,6 +1669,9 @@ if [[ "${MODE}" == "--full" ]]; then
     clang -std=c11 "${SAN_FLAGS[@]}" -DSCAR_HAS_METAL=1 tools/scar_qw4_infer.c \
       build_san/libscar_metal_infer.dylib build_san/libscar_codec.dylib -Wl,-rpath,@loader_path \
       -framework Metal -framework Foundation -o build_san/scar-qw4-infer -lm
+    clang -std=c11 "${SAN_FLAGS[@]}" -DSCAR_HAS_METAL=1 tools/scar_qw4_serve.c \
+      build_san/libscar_metal_infer.dylib build_san/libscar_codec.dylib -Wl,-rpath,@loader_path \
+      -framework Metal -framework Foundation -o build_san/scar-qw4-serve -lm
   else
     clang -std=c11 "${SAN_FLAGS[@]}" tests/test_scar_scientific_adversarial.c \
       "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/test_scar_scientific_adversarial "${SAN_HOST_LIBS[@]}"
@@ -1676,6 +1679,8 @@ if [[ "${MODE}" == "--full" ]]; then
       "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar-physics-bench "${SAN_HOST_LIBS[@]}"
     clang -std=c11 "${SAN_FLAGS[@]}" tools/scar_qw4_infer.c \
       "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar-qw4-infer "${SAN_HOST_LIBS[@]}"
+    clang -std=c11 "${SAN_FLAGS[@]}" tools/scar_qw4_serve.c \
+      "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar-qw4-serve "${SAN_HOST_LIBS[@]}"
   fi
 
   clang -std=c11 "${SAN_FLAGS[@]}" src/cli/scar_cli.c "build_san/libscar_codec.${SAN_SHARED_EXT}" "${SAN_RPATH[@]}" -o build_san/scar-cli "${SAN_HOST_LIBS[@]}"
@@ -1704,10 +1709,14 @@ if [[ "${MODE}" == "--full" ]]; then
     ./build_san/scar-physics-bench gather-bench --rows 64 --cols 128 --iters 200
     ./build_san/scar-qw4-convert --self-test
     run_gpu_cmd ./build_san/scar-qw4-infer --self-test
+    run_gpu_cmd ./build_san/scar-qw4-serve --self-test
     assert_cli_clean_reject "scar-qw4-convert --bad-flag" ./build_san/scar-qw4-convert --bad-flag
     assert_cli_clean_reject "scar-qw4-convert missing args" ./build_san/scar-qw4-convert --model-dir /tmp
     assert_cli_clean_reject "scar-qw4-infer --bad-flag" ./build_san/scar-qw4-infer --bad-flag
     assert_cli_clean_reject "scar-qw4-infer missing model" ./build_san/scar-qw4-infer --model /nonexistent_qw4_san.scar
+    assert_cli_clean_reject "scar-qw4-serve --bad-flag" ./build_san/scar-qw4-serve --bad-flag
+    assert_cli_clean_reject "scar-qw4-serve --port 99999" ./build_san/scar-qw4-serve --port 99999
+    assert_cli_clean_reject "scar-qw4-serve missing model" ./build_san/scar-qw4-serve --bpe /nonexistent.bpe.scar
     assert_cli_clean_reject "scar-physics-bench --bad-flag" ./build_san/scar-physics-bench gather-bench --bad-flag
     assert_cli_clean_reject "scar-physics-bench --rows 0" ./build_san/scar-physics-bench gather-bench --rows 0
     if [[ -f "../data/public_physical_benchmarks/spitzer_irac.fits" ]]; then
@@ -1730,6 +1739,7 @@ run_gpu_cmd ./build/scar-physics-bench codec-bench --rows 64 --cols 128 --iters 
 ./build/scar-physics-bench gather-bench --rows 64 --cols 128 --iters 200
 ./build/scar-qw4-convert --self-test
 run_gpu_cmd ./build/scar-qw4-infer --self-test
+run_gpu_cmd ./build/scar-qw4-serve --self-test
 if command -v nvcc >/dev/null 2>&1; then
   make -j8 cuda
 fi

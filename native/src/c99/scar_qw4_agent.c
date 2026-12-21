@@ -1,0 +1,1780 @@
+/*
+ * native/src/c99/scar_qw4_agent.c
+ *
+ * Route 1 PoC (Qwen4-35B-SCache, Paper 2b) Sovereign Native Agentic Layer:
+ *   - Backend-agnostic C99 vtable initializer (Metal wrapper lives inline in scar_qw4_agent.h)
+ *   - Bounded In-RAM O(1) SCARQW4S Prefix Snapshot Cache (exact memcmp, dual entry+byte caps)
+ *   - Cached prefill pipeline with generation-only anti-loop clearing & Tsallis-1.5 readout
+ *   - Qwen4 ChatML + <tools> formatter, <think>/<tool_call> parser, 4-byte UTF-8 SSE stream decoder
+ *   - External OpenAI HTTP wire JSON parser/builder built 100% on ScarJsonCursor (zero third-party deps)
+ */
+
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "scar_qw4_agent.h"
+#include "scar_codec_internal.h"
+
+#include <ctype.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+/* ============================================================================
+ * 1. Growable Bounded String Builder & Timing Helper
+ * ============================================================================ */
+
+#define SCAR_QW4_AGENT_MAX_STRBUF (16u * 1024u * 1024u)
+
+typedef struct {
+    char*  data;
+    size_t len;
+    size_t cap;
+    int    err;
+} Qw4StrBuf;
+
+static void sb_init(Qw4StrBuf* sb) {
+    sb->data = NULL;
+    sb->len  = 0u;
+    sb->cap  = 0u;
+    sb->err  = 0;
+}
+
+static void sb_free(Qw4StrBuf* sb) {
+    free(sb->data);
+    sb->data = NULL;
+    sb->len  = 0u;
+    sb->cap  = 0u;
+}
+
+static int sb_reserve(Qw4StrBuf* sb, size_t extra) {
+    if (sb->err) return -1;
+    if (extra > SCAR_QW4_AGENT_MAX_STRBUF || sb->len > SCAR_QW4_AGENT_MAX_STRBUF - extra) {
+        sb->err = 1;
+        return -1;
+    }
+    size_t need = sb->len + extra + 1u;
+    if (need <= sb->cap) return 0;
+    size_t ncap = (sb->cap == 0u) ? 256u : sb->cap;
+    while (ncap < need) {
+        if (ncap > (SCAR_QW4_AGENT_MAX_STRBUF + 1u) / 2u) {
+            ncap = SCAR_QW4_AGENT_MAX_STRBUF + 1u;
+            break;
+        }
+        ncap *= 2u;
+    }
+    if (ncap < need) {
+        sb->err = 1;
+        return -1;
+    }
+    char* p = (char*)realloc(sb->data, ncap);
+    if (p == NULL) {
+        sb->err = 1;
+        return -1;
+    }
+    sb->data = p;
+    sb->cap  = ncap;
+    sb->data[sb->len] = '\0';
+    return 0;
+}
+
+static void sb_append_mem(Qw4StrBuf* sb, const char* s, size_t n) {
+    if (sb->err || n == 0u) return;
+    if (s == NULL) { sb->err = 1; return; }
+    if (sb_reserve(sb, n) != 0) return;
+    memcpy(sb->data + sb->len, s, n);
+    sb->len += n;
+    sb->data[sb->len] = '\0';
+}
+
+static void sb_append_str(Qw4StrBuf* sb, const char* s) {
+    if (s != NULL) sb_append_mem(sb, s, strlen(s));
+}
+
+static void sb_append_json_str(Qw4StrBuf* sb, const char* s, size_t n) {
+    sb_append_mem(sb, "\"", 1u);
+    if (!sb->err && n > 0u) {
+        if (s == NULL) { sb->err = 1; return; }
+        size_t esc_len = scar_json_escape_bytes((const uint8_t*)s, n, NULL, 0u);
+        if (esc_len == SIZE_MAX || sb_reserve(sb, esc_len) != 0) {
+            sb->err = 1;
+            return;
+        }
+        size_t got = scar_json_escape_bytes((const uint8_t*)s, n, sb->data + sb->len, sb->cap - sb->len);
+        if (got != esc_len) {
+            sb->err = 1;
+            return;
+        }
+        sb->len += got;
+        sb->data[sb->len] = '\0';
+    }
+    sb_append_mem(sb, "\"", 1u);
+}
+
+static void sb_append_u64(Qw4StrBuf* sb, uint64_t v) {
+    char tmp[32];
+    int n = snprintf(tmp, sizeof(tmp), "%llu", (unsigned long long)v);
+    if (n > 0 && (size_t)n < sizeof(tmp)) sb_append_mem(sb, tmp, (size_t)n);
+    else sb->err = 1;
+}
+
+static void sb_append_i64(Qw4StrBuf* sb, int64_t v) {
+    char tmp[32];
+    int n = snprintf(tmp, sizeof(tmp), "%lld", (long long)v);
+    if (n > 0 && (size_t)n < sizeof(tmp)) sb_append_mem(sb, tmp, (size_t)n);
+    else sb->err = 1;
+}
+
+static void sb_append_f64_2(Qw4StrBuf* sb, double v) {
+    if (!scar_isfinite_f64(v)) v = 0.0;
+    char tmp[64];
+    int n = snprintf(tmp, sizeof(tmp), "%.2f", v);
+    if (n > 0 && (size_t)n < sizeof(tmp)) sb_append_mem(sb, tmp, (size_t)n);
+    else sb->err = 1;
+}
+
+static char* qw4_dup_mem(const char* s, size_t n) {
+    char* p = (char*)malloc(n + 1u);
+    if (p == NULL) return NULL;
+    if (n > 0u && s != NULL) memcpy(p, s, n);
+    p[n] = '\0';
+    return p;
+}
+
+/* ============================================================================
+ * 2. C99 Backend Vtable Initializer
+ * ============================================================================ */
+
+static int qw4_cpu_wrap_reset(void* c) { return scar_qw4_cpu_reset_state((ScarQw4CpuEngine*)c); }
+static int qw4_cpu_wrap_clear_rec(void* c) { return scar_qw4_cpu_clear_recent_tokens((ScarQw4CpuEngine*)c); }
+static int qw4_cpu_wrap_info(const void* c, ScarQw4ModelInfo* i) { return scar_qw4_cpu_get_info((const ScarQw4CpuEngine*)c, i); }
+static uint64_t qw4_cpu_wrap_sbytes(const void* c) { return scar_qw4_cpu_state_bytes((const ScarQw4CpuEngine*)c); }
+static const ScarBpeView* qw4_cpu_wrap_bpe(const void* c) { return scar_qw4_cpu_get_bpe((const ScarQw4CpuEngine*)c); }
+static int qw4_cpu_wrap_step(void* c, uint32_t t, uint32_t f, float* l, ScarQw4StepMetrics* m) {
+    return scar_qw4_cpu_step_token_ex((ScarQw4CpuEngine*)c, t, f, l, m);
+}
+static int qw4_cpu_wrap_prefill(void* c, const uint32_t* ids, uint32_t n, uint32_t f, float* l, ScarQw4StepMetrics* m) {
+    return scar_qw4_cpu_prefill_tokens((ScarQw4CpuEngine*)c, ids, n, f, l, m);
+}
+static int qw4_cpu_wrap_readout(void* c, float it, float vk, float al) {
+    return scar_qw4_cpu_set_readout_params((ScarQw4CpuEngine*)c, it, vk, al);
+}
+static int qw4_cpu_wrap_wipe(void* c, uint64_t h) { return scar_qw4_cpu_gdpr_wipe_0x00((ScarQw4CpuEngine*)c, h); }
+static size_t qw4_cpu_wrap_snap_sz(const void* c) { return scar_qw4_cpu_state_snapshot_bytes((const ScarQw4CpuEngine*)c); }
+static int qw4_cpu_wrap_save_m(const void* c, uint8_t* d, size_t cap, size_t* w) {
+    return scar_qw4_cpu_save_state_mem((const ScarQw4CpuEngine*)c, d, cap, w);
+}
+static int qw4_cpu_wrap_load_m(void* c, const uint8_t* s, size_t len, int vc) {
+    return scar_qw4_cpu_load_state_mem((ScarQw4CpuEngine*)c, s, len, vc);
+}
+static int qw4_cpu_wrap_save_f(const void* c, const char* p) { return scar_qw4_cpu_save_state_file((const ScarQw4CpuEngine*)c, p); }
+static int qw4_cpu_wrap_load_f(void* c, const char* p, int vc) { return scar_qw4_cpu_load_state_file((ScarQw4CpuEngine*)c, p, vc); }
+
+int scar_qw4_backend_init_cpu(ScarQw4CpuEngine* eng, ScarQw4BackendOps* out_ops) {
+    if (eng == NULL || out_ops == NULL) return -1;
+    out_ops->ctx                  = eng;
+    out_ops->backend_name         = "cpu";
+    out_ops->reset_state          = qw4_cpu_wrap_reset;
+    out_ops->clear_recent_tokens  = qw4_cpu_wrap_clear_rec;
+    out_ops->get_info             = qw4_cpu_wrap_info;
+    out_ops->state_bytes          = qw4_cpu_wrap_sbytes;
+    out_ops->get_bpe              = qw4_cpu_wrap_bpe;
+    out_ops->step_token_ex        = qw4_cpu_wrap_step;
+    out_ops->prefill_tokens       = qw4_cpu_wrap_prefill;
+    out_ops->set_readout_params   = qw4_cpu_wrap_readout;
+    out_ops->gdpr_wipe_0x00       = qw4_cpu_wrap_wipe;
+    out_ops->state_snapshot_bytes = qw4_cpu_wrap_snap_sz;
+    out_ops->save_state_mem       = qw4_cpu_wrap_save_m;
+    out_ops->load_state_mem       = qw4_cpu_wrap_load_m;
+    out_ops->save_state_file      = qw4_cpu_wrap_save_f;
+    out_ops->load_state_file      = qw4_cpu_wrap_load_f;
+    return 0;
+}
+
+/* ============================================================================
+ * 3. Bounded In-RAM O(1) SCARQW4S Prefix Snapshot Cache (LRU)
+ * ============================================================================ */
+
+typedef struct {
+    int       occupied;
+    uint32_t* tokens;
+    uint32_t  n_tokens;
+    uint64_t  tok_hash;
+    uint64_t  uscar_epoch;
+    uint64_t  lru_tick;
+    uint8_t*  snap_buf;
+    size_t    snap_len;
+} Qw4PrefixSlot;
+
+struct ScarQw4PrefixCache {
+    uint32_t       max_entries;
+    uint64_t       max_total_bytes;
+    uint64_t       cur_total_bytes;
+    uint64_t       tick;
+    uint64_t       hits;
+    uint64_t       misses;
+    uint64_t       evictions;
+    uint64_t       uscar_epoch;
+    Qw4PrefixSlot* slots;
+};
+
+static void qw4_prefix_slot_free(ScarQw4PrefixCache* c, Qw4PrefixSlot* s) {
+    if (!s->occupied) return;
+    if (c->cur_total_bytes >= (uint64_t)s->snap_len) {
+        c->cur_total_bytes -= (uint64_t)s->snap_len;
+    } else {
+        c->cur_total_bytes = 0ULL;
+    }
+    free(s->tokens);
+    free(s->snap_buf);
+    memset(s, 0, sizeof(*s));
+}
+
+ScarQw4PrefixCache* scar_qw4_prefix_cache_create(uint32_t max_entries, uint64_t max_total_bytes) {
+    if (max_entries > SCAR_QW4_PREFIX_CACHE_MAX_ENTRIES) return NULL;
+    ScarQw4PrefixCache* c = (ScarQw4PrefixCache*)calloc(1u, sizeof(ScarQw4PrefixCache));
+    if (c == NULL) return NULL;
+    c->max_entries     = max_entries;
+    c->max_total_bytes = max_total_bytes;
+    if (max_entries > 0u) {
+        c->slots = (Qw4PrefixSlot*)calloc(max_entries, sizeof(Qw4PrefixSlot));
+        if (c->slots == NULL) {
+            free(c);
+            return NULL;
+        }
+    }
+    return c;
+}
+
+void scar_qw4_prefix_cache_clear(ScarQw4PrefixCache* cache) {
+    if (cache == NULL) return;
+    for (uint32_t i = 0u; i < cache->max_entries; ++i) {
+        qw4_prefix_slot_free(cache, &cache->slots[i]);
+    }
+    cache->cur_total_bytes = 0ULL;
+}
+
+void scar_qw4_prefix_cache_destroy(ScarQw4PrefixCache* cache) {
+    if (cache == NULL) return;
+    scar_qw4_prefix_cache_clear(cache);
+    free(cache->slots);
+    free(cache);
+}
+
+void scar_qw4_prefix_cache_bump_uscar_epoch(ScarQw4PrefixCache* cache) {
+    if (cache == NULL) return;
+    cache->uscar_epoch++;
+    scar_qw4_prefix_cache_clear(cache);
+}
+
+int scar_qw4_prefix_cache_get_stats(const ScarQw4PrefixCache* cache, ScarQw4PrefixCacheStats* out_stats) {
+    if (cache == NULL || out_stats == NULL) return -1;
+    uint32_t act = 0u;
+    for (uint32_t i = 0u; i < cache->max_entries; ++i) {
+        if (cache->slots[i].occupied) act++;
+    }
+    out_stats->max_entries     = cache->max_entries;
+    out_stats->active_entries  = act;
+    out_stats->max_total_bytes = cache->max_total_bytes;
+    out_stats->cur_total_bytes = cache->cur_total_bytes;
+    out_stats->hits            = cache->hits;
+    out_stats->misses          = cache->misses;
+    out_stats->evictions       = cache->evictions;
+    out_stats->uscar_epoch     = cache->uscar_epoch;
+    return 0;
+}
+
+int scar_qw4_prefix_cache_put(
+    ScarQw4PrefixCache* cache,
+    const uint32_t* tokens,
+    uint32_t n_tokens,
+    const uint8_t* snap_buf,
+    size_t snap_len
+) {
+    if (cache == NULL || cache->max_entries == 0u || tokens == NULL || snap_buf == NULL) return -1;
+    if (n_tokens == 0u || n_tokens > SCAR_QW4_PREFIX_CACHE_MAX_TOKENS || snap_len == 0u) return -1;
+    if ((uint64_t)snap_len > cache->max_total_bytes) return 0; /* Exceeds RAM budget: skip cleanly without eviction storm */
+
+    uint64_t th = scar_hash_bytes_fnv1a64((const uint8_t*)tokens, (size_t)n_tokens * sizeof(uint32_t));
+
+    /* Replace existing identical prefix in-place if present */
+    int target = -1;
+    for (uint32_t i = 0u; i < cache->max_entries; ++i) {
+        Qw4PrefixSlot* s = &cache->slots[i];
+        if (s->occupied && s->uscar_epoch == cache->uscar_epoch &&
+            s->n_tokens == n_tokens && s->tok_hash == th &&
+            memcmp(s->tokens, tokens, (size_t)n_tokens * sizeof(uint32_t)) == 0) {
+            target = (int)i;
+            break;
+        }
+    }
+
+    if (target >= 0) {
+        qw4_prefix_slot_free(cache, &cache->slots[target]);
+    }
+
+    /* Evict LRU entries until both slot and byte budgets have room (overflow-safe) */
+    while (cache->cur_total_bytes > cache->max_total_bytes ||
+           (uint64_t)snap_len > cache->max_total_bytes - cache->cur_total_bytes) {
+        int lru_i = -1;
+        uint64_t min_t = UINT64_MAX;
+        for (uint32_t i = 0u; i < cache->max_entries; ++i) {
+            if (cache->slots[i].occupied && cache->slots[i].lru_tick < min_t) {
+                min_t = cache->slots[i].lru_tick;
+                lru_i = (int)i;
+            }
+        }
+        if (lru_i < 0) break;
+        qw4_prefix_slot_free(cache, &cache->slots[lru_i]);
+        cache->evictions++;
+    }
+
+    if (target < 0) {
+        for (uint32_t i = 0u; i < cache->max_entries; ++i) {
+            if (!cache->slots[i].occupied) {
+                target = (int)i;
+                break;
+            }
+        }
+    }
+    if (target < 0) {
+        uint64_t min_t = UINT64_MAX;
+        for (uint32_t i = 0u; i < cache->max_entries; ++i) {
+            if (cache->slots[i].lru_tick < min_t) {
+                min_t  = cache->slots[i].lru_tick;
+                target = (int)i;
+            }
+        }
+        if (target >= 0 && cache->slots[target].occupied) {
+            qw4_prefix_slot_free(cache, &cache->slots[target]);
+            cache->evictions++;
+        }
+    }
+    if (target < 0) return -1;
+
+    uint32_t* tcopy = (uint32_t*)malloc((size_t)n_tokens * sizeof(uint32_t));
+    uint8_t*  scopy = (uint8_t*)malloc(snap_len);
+    if (tcopy == NULL || scopy == NULL) {
+        free(tcopy);
+        free(scopy);
+        return -1;
+    }
+    memcpy(tcopy, tokens, (size_t)n_tokens * sizeof(uint32_t));
+    memcpy(scopy, snap_buf, snap_len);
+
+    Qw4PrefixSlot* dst = &cache->slots[target];
+    dst->occupied    = 1;
+    dst->tokens      = tcopy;
+    dst->n_tokens    = n_tokens;
+    dst->tok_hash    = th;
+    dst->uscar_epoch = cache->uscar_epoch;
+    dst->lru_tick    = ++cache->tick;
+    dst->snap_buf    = scopy;
+    dst->snap_len    = snap_len;
+    cache->cur_total_bytes += (uint64_t)snap_len;
+    return 0;
+}
+
+uint32_t scar_qw4_prefix_cache_find_longest(
+    ScarQw4PrefixCache* cache,
+    const uint32_t* query_tokens,
+    uint32_t query_len,
+    const uint8_t** out_snap_ptr,
+    size_t* out_snap_len
+) {
+    if (out_snap_ptr != NULL) *out_snap_ptr = NULL;
+    if (out_snap_len != NULL) *out_snap_len = 0u;
+    if (cache == NULL || query_tokens == NULL || query_len <= 1u) {
+        if (cache != NULL) cache->misses++;
+        return 0u;
+    }
+
+    int best_idx = -1;
+    uint32_t best_len = 0u;
+    for (uint32_t i = 0u; i < cache->max_entries; ++i) {
+        const Qw4PrefixSlot* s = &cache->slots[i];
+        /* Strict m < query_len guarantees >= 1 token remains for final readout! */
+        if (!s->occupied || s->uscar_epoch != cache->uscar_epoch ||
+            s->n_tokens == 0u || s->n_tokens >= query_len || s->n_tokens <= best_len) {
+            continue;
+        }
+        if (memcmp(s->tokens, query_tokens, (size_t)s->n_tokens * sizeof(uint32_t)) == 0) {
+            best_len = s->n_tokens;
+            best_idx = (int)i;
+        }
+    }
+    if (best_idx < 0) {
+        cache->misses++;
+        return 0u;
+    }
+    cache->hits++;
+    cache->slots[best_idx].lru_tick = ++cache->tick;
+    if (out_snap_ptr != NULL) *out_snap_ptr = cache->slots[best_idx].snap_buf;
+    if (out_snap_len != NULL) *out_snap_len = cache->slots[best_idx].snap_len;
+    return best_len;
+}
+
+static void qw4_cache_capture_snapshot(
+    const ScarQw4BackendOps* ops,
+    ScarQw4PrefixCache* cache,
+    const uint32_t* tokens,
+    uint32_t prefix_len
+) {
+    if (ops == NULL || cache == NULL || cache->max_entries == 0u || prefix_len == 0u) return;
+    size_t sz = ops->state_snapshot_bytes(ops->ctx);
+    if (sz == 0u || (uint64_t)sz > cache->max_total_bytes) return;
+    uint8_t* tmp = (uint8_t*)malloc(sz);
+    if (tmp == NULL) return;
+    size_t written = 0u;
+    if (ops->save_state_mem(ops->ctx, tmp, sz, &written) == 0 && written == sz) {
+        (void)scar_qw4_prefix_cache_put(cache, tokens, prefix_len, tmp, written);
+    }
+    free(tmp);
+}
+
+int scar_qw4_cached_prefill(
+    const ScarQw4BackendOps* ops,
+    ScarQw4PrefixCache* cache_opt,
+    const uint32_t* tokens,
+    uint32_t n_tokens,
+    uint32_t sys_prefix_len_opt,
+    ScarQw4PrefillResult* out_res
+) {
+    if (ops == NULL || ops->ctx == NULL || tokens == NULL || n_tokens == 0u || out_res == NULL) return -1;
+    memset(out_res, 0, sizeof(*out_res));
+    out_res->prompt_tokens = n_tokens;
+
+    uint32_t start_pos = 0u;
+    const uint8_t* snap_ptr = NULL;
+    size_t snap_len = 0u;
+    if (cache_opt != NULL && n_tokens > 1u) {
+        uint32_t hit_len = scar_qw4_prefix_cache_find_longest(cache_opt, tokens, n_tokens, &snap_ptr, &snap_len);
+        if (hit_len > 0u && snap_ptr != NULL && snap_len > 0u) {
+            double t0 = scar_monotonic_ms();
+            if (ops->load_state_mem(ops->ctx, snap_ptr, snap_len, 1) == 0) {
+                out_res->restore_ms           = scar_monotonic_ms() - t0;
+                out_res->cached_prefix_tokens = hit_len;
+                start_pos                     = hit_len;
+            }
+        }
+    }
+    if (start_pos == 0u) {
+        if (ops->reset_state(ops->ctx) != 0) return -1;
+    }
+
+    double tp0 = scar_monotonic_ms();
+    uint32_t pre_end = n_tokens - 1u;
+
+    /* Optional intermediate system+tools prefix snapshot capture (reusable across unrelated user prompts!) */
+    if (cache_opt != NULL && sys_prefix_len_opt > start_pos && sys_prefix_len_opt < pre_end) {
+        if (ops->prefill_tokens(ops->ctx, tokens + start_pos, sys_prefix_len_opt - start_pos,
+                                SCAR_QW4_STEP_SKIP_READOUT, NULL, &out_res->last_metrics) != 0) {
+            return -1;
+        }
+        start_pos = sys_prefix_len_opt;
+        qw4_cache_capture_snapshot(ops, cache_opt, tokens, start_pos);
+    }
+
+    if (pre_end > start_pos) {
+        if (ops->prefill_tokens(ops->ctx, tokens + start_pos, pre_end - start_pos,
+                                SCAR_QW4_STEP_SKIP_READOUT, NULL, &out_res->last_metrics) != 0) {
+            return -1;
+        }
+        start_pos = pre_end;
+        if (cache_opt != NULL && pre_end > out_res->cached_prefix_tokens) {
+            qw4_cache_capture_snapshot(ops, cache_opt, tokens, pre_end);
+        }
+    }
+
+    /* Generation-only anti-loop ring discipline (matches scar-qw4-infer exactly!) */
+    if (ops->clear_recent_tokens(ops->ctx) != 0) return -1;
+    if (ops->step_token_ex(ops->ctx, tokens[n_tokens - 1u], 0u, NULL, &out_res->last_metrics) != 0) {
+        return -1;
+    }
+    if (ops->clear_recent_tokens(ops->ctx) != 0) return -1;
+
+    out_res->prefill_ms = scar_monotonic_ms() - tp0;
+    return 0;
+}
+
+int scar_qw4_is_stop_token(const ScarBpeView* bpe, uint32_t token_id) {
+    if (bpe == NULL) return 0;
+    if (token_id == SCAR_QW4_VACUUM_TOKEN_SENTINEL) return 0; /* Caller MUST handle is_vacuum separately! */
+    if (bpe->hdr.eos_id != SCAR_QW4_VACUUM_TOKEN_SENTINEL && token_id == bpe->hdr.eos_id) return 1;
+    const uint8_t* ptr = NULL;
+    uint32_t len = 0u;
+    if (scar_bpe_token_bytes(bpe, token_id, &ptr, &len) == 0 && ptr != NULL) {
+        if ((len == 10u && memcmp(ptr, "<|im_end|>", 10u) == 0) ||
+            (len == 13u && memcmp(ptr, "<|endoftext|>", 13u) == 0)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* ============================================================================
+ * 4. Qwen4 ChatML + <tools> Prompt Formatter
+ * ============================================================================ */
+
+void scar_qw4_chat_request_free(ScarQw4ChatRequest* req) {
+    if (req == NULL) return;
+    if (req->messages != NULL) {
+        for (uint32_t i = 0u; i < req->num_messages; ++i) {
+            free(req->messages[i].role);
+            free(req->messages[i].content);
+            free(req->messages[i].tool_calls_raw);
+        }
+        free(req->messages);
+    }
+    free(req->tools_raw_json);
+    for (uint32_t i = 0u; i < req->num_stop_strings; ++i) {
+        free(req->stop_strings[i]);
+    }
+    memset(req, 0, sizeof(*req));
+}
+
+void scar_qw4_parsed_output_free(ScarQw4ParsedOutput* out) {
+    if (out == NULL) return;
+    free(out->reasoning_content);
+    free(out->content);
+    if (out->tool_calls != NULL) {
+        for (uint32_t i = 0u; i < out->num_tool_calls; ++i) {
+            free(out->tool_calls[i].id);
+            free(out->tool_calls[i].name);
+            free(out->tool_calls[i].arguments_json);
+        }
+        free(out->tool_calls);
+    }
+    memset(out, 0, sizeof(*out));
+}
+
+static int qw4_json_read_alloc_string(ScarJsonCursor* j, char** out_str) {
+    if (out_str == NULL) return -1;
+    *out_str = NULL;
+    ScarJsonCursor probe = *j;
+    size_t slen = 0u;
+    if (scar_json_parse_string(&probe, NULL, 0u, &slen, 0) != 0) return -1;
+    if (slen > SCAR_QW4_AGENT_MAX_STRBUF) return -1;
+    char* buf = (char*)malloc(slen + 1u);
+    if (buf == NULL) return -1;
+    if (scar_json_parse_string(j, buf, slen + 1u, NULL, 0) != 0) {
+        free(buf);
+        return -1;
+    }
+    *out_str = buf;
+    return 0;
+}
+
+static int qw4_parse_single_message(ScarJsonCursor* j, ScarQw4ChatMessage* out_m) {
+    memset(out_m, 0, sizeof(*out_m));
+    scar_json_skip_ws(j);
+    if (j->pos >= j->len || j->ptr[j->pos] != '{') return -1;
+    j->pos++;
+    scar_json_skip_ws(j);
+    if (j->pos < j->len && j->ptr[j->pos] == '}') { j->pos++; return -1; } /* empty message object */
+
+    for (;;) {
+        char key[64];
+        if (scar_json_parse_string(j, key, sizeof(key), NULL, 0) != 0) goto fail;
+        scar_json_skip_ws(j);
+        if (j->pos >= j->len || j->ptr[j->pos] != ':') goto fail;
+        j->pos++;
+        scar_json_skip_ws(j);
+
+        if (strcmp(key, "role") == 0) {
+            free(out_m->role);
+            if (qw4_json_read_alloc_string(j, &out_m->role) != 0) goto fail;
+        } else if (strcmp(key, "content") == 0) {
+            free(out_m->content);
+            out_m->content = NULL;
+            if (scar_json_parse_null(j) == 0) {
+                out_m->content = qw4_dup_mem("", 0u);
+                if (out_m->content == NULL) goto fail;
+            } else if (j->pos < j->len && j->ptr[j->pos] == '"') {
+                if (qw4_json_read_alloc_string(j, &out_m->content) != 0) goto fail;
+            } else if (j->pos < j->len && j->ptr[j->pos] == '[') {
+                /* OpenAI content-part array: concatenate all {"type":"text","text":"..."} parts */
+                Qw4StrBuf parts;
+                sb_init(&parts);
+                j->pos++;
+                scar_json_skip_ws(j);
+                if (j->pos < j->len && j->ptr[j->pos] == ']') {
+                    j->pos++;
+                } else {
+                    for (;;) {
+                        scar_json_skip_ws(j);
+                        if (j->pos >= j->len || j->ptr[j->pos] != '{') { sb_free(&parts); goto fail; }
+                        j->pos++;
+                        scar_json_skip_ws(j);
+                        if (j->pos < j->len && j->ptr[j->pos] == '}') {
+                            j->pos++;
+                        } else {
+                            for (;;) {
+                                char pk[64];
+                                if (scar_json_parse_string(j, pk, sizeof(pk), NULL, 0) != 0) { sb_free(&parts); goto fail; }
+                                scar_json_skip_ws(j);
+                                if (j->pos >= j->len || j->ptr[j->pos] != ':') { sb_free(&parts); goto fail; }
+                                j->pos++;
+                                if (strcmp(pk, "text") == 0) {
+                                    char* t = NULL;
+                                    if (qw4_json_read_alloc_string(j, &t) != 0) { sb_free(&parts); goto fail; }
+                                    sb_append_str(&parts, t);
+                                    free(t);
+                                } else {
+                                    if (scar_json_skip_value(j, 2) != 0) { sb_free(&parts); goto fail; }
+                                }
+                                scar_json_skip_ws(j);
+                                if (j->pos < j->len && j->ptr[j->pos] == ',') { j->pos++; continue; }
+                                if (j->pos < j->len && j->ptr[j->pos] == '}') { j->pos++; break; }
+                                sb_free(&parts); goto fail;
+                            }
+                        }
+                        scar_json_skip_ws(j);
+                        if (j->pos < j->len && j->ptr[j->pos] == ',') { j->pos++; continue; }
+                        if (j->pos < j->len && j->ptr[j->pos] == ']') { j->pos++; break; }
+                        sb_free(&parts); goto fail;
+                    }
+                }
+                if (parts.err) { sb_free(&parts); goto fail; }
+                out_m->content = (parts.data != NULL) ? parts.data : qw4_dup_mem("", 0u);
+                if (out_m->content == NULL) goto fail;
+            } else {
+                goto fail;
+            }
+        } else if (strcmp(key, "tool_calls") == 0) {
+            free(out_m->tool_calls_raw);
+            out_m->tool_calls_raw = NULL;
+            if (scar_json_parse_null(j) != 0) {
+                size_t start = j->pos;
+                if (j->pos >= j->len || j->ptr[j->pos] != '[') goto fail;
+                if (scar_json_skip_value(j, 1) != 0) goto fail;
+                out_m->tool_calls_raw = qw4_dup_mem((const char*)(j->ptr + start), j->pos - start);
+                if (out_m->tool_calls_raw == NULL) goto fail;
+            }
+        } else {
+            if (scar_json_skip_value(j, 1) != 0) goto fail;
+        }
+
+        scar_json_skip_ws(j);
+        if (j->pos >= j->len) goto fail;
+        if (j->ptr[j->pos] == ',') { j->pos++; continue; }
+        if (j->ptr[j->pos] == '}') { j->pos++; break; }
+        goto fail;
+    }
+
+    if (out_m->role == NULL ||
+        (strcmp(out_m->role, "system") != 0 &&
+         strcmp(out_m->role, "user") != 0 &&
+         strcmp(out_m->role, "assistant") != 0 &&
+         strcmp(out_m->role, "tool") != 0)) {
+        goto fail;
+    }
+    if (out_m->content == NULL) {
+        out_m->content = qw4_dup_mem("", 0u);
+        if (out_m->content == NULL) goto fail;
+    }
+    return 0;
+
+fail:
+    free(out_m->role);
+    free(out_m->content);
+    free(out_m->tool_calls_raw);
+    memset(out_m, 0, sizeof(*out_m));
+    return -1;
+}
+
+static void qw4_set_err(char* err_msg_opt, size_t err_cap, const char* msg) {
+    if (err_msg_opt != NULL && err_cap > 0u) {
+        (void)snprintf(err_msg_opt, err_cap, "%s", msg);
+    }
+}
+
+int scar_qw4_parse_chat_request_json(
+    const uint8_t* body,
+    size_t body_len,
+    uint32_t default_max_tokens,
+    ScarQw4ChatRequest* out_req,
+    char* err_msg_opt,
+    size_t err_cap
+) {
+    if (out_req == NULL) return -1;
+    memset(out_req, 0, sizeof(*out_req));
+    out_req->max_tokens      = (default_max_tokens > 0u && default_max_tokens <= SCAR_QW4_AGENT_HARD_MAX_TOKENS)
+                                   ? default_max_tokens : SCAR_QW4_AGENT_DEFAULT_MAX_TOKENS;
+    out_req->enable_thinking = 1;
+
+    if (body == NULL || body_len == 0u) {
+        qw4_set_err(err_msg_opt, err_cap, "empty request body");
+        return -1;
+    }
+
+    ScarJsonCursor j;
+    j.ptr = body;
+    j.len = body_len;
+    j.pos = 0u;
+    scar_json_skip_ws(&j);
+    if (j.pos >= j.len || j.ptr[j.pos] != '{') {
+        qw4_set_err(err_msg_opt, err_cap, "request body must be a JSON object");
+        return -1;
+    }
+    j.pos++;
+    scar_json_skip_ws(&j);
+    if (j.pos < j.len && j.ptr[j.pos] == '}') {
+        qw4_set_err(err_msg_opt, err_cap, "missing required 'messages' array");
+        return -1;
+    }
+
+    for (;;) {
+        char key[64];
+        if (scar_json_parse_string(&j, key, sizeof(key), NULL, 0) != 0) {
+            qw4_set_err(err_msg_opt, err_cap, "malformed JSON key");
+            goto fail;
+        }
+        scar_json_skip_ws(&j);
+        if (j.pos >= j.len || j.ptr[j.pos] != ':') {
+            qw4_set_err(err_msg_opt, err_cap, "expected ':' after key");
+            goto fail;
+        }
+        j.pos++;
+        scar_json_skip_ws(&j);
+
+        if (strcmp(key, "messages") == 0) {
+            if (out_req->messages != NULL) {
+                qw4_set_err(err_msg_opt, err_cap, "duplicate 'messages' field");
+                goto fail;
+            }
+            if (j.pos >= j.len || j.ptr[j.pos] != '[') {
+                qw4_set_err(err_msg_opt, err_cap, "'messages' must be an array");
+                goto fail;
+            }
+            j.pos++;
+            scar_json_skip_ws(&j);
+            if (j.pos < j.len && j.ptr[j.pos] == ']') {
+                qw4_set_err(err_msg_opt, err_cap, "'messages' array must not be empty");
+                goto fail;
+            }
+            uint32_t cap = 8u;
+            out_req->messages = (ScarQw4ChatMessage*)calloc(cap, sizeof(ScarQw4ChatMessage));
+            if (out_req->messages == NULL) goto fail;
+            for (;;) {
+                if (out_req->num_messages >= SCAR_QW4_AGENT_MAX_MESSAGES) {
+                    qw4_set_err(err_msg_opt, err_cap, "too many messages");
+                    goto fail;
+                }
+                if (out_req->num_messages == cap) {
+                    cap *= 2u;
+                    ScarQw4ChatMessage* next = (ScarQw4ChatMessage*)realloc(
+                        out_req->messages, (size_t)cap * sizeof(ScarQw4ChatMessage));
+                    if (next == NULL) goto fail;
+                    out_req->messages = next;
+                }
+                if (qw4_parse_single_message(&j, &out_req->messages[out_req->num_messages]) != 0) {
+                    qw4_set_err(err_msg_opt, err_cap, "invalid message object");
+                    goto fail;
+                }
+                out_req->num_messages++;
+                scar_json_skip_ws(&j);
+                if (j.pos < j.len && j.ptr[j.pos] == ',') { j.pos++; continue; }
+                if (j.pos < j.len && j.ptr[j.pos] == ']') { j.pos++; break; }
+                qw4_set_err(err_msg_opt, err_cap, "malformed 'messages' array");
+                goto fail;
+            }
+        } else if (strcmp(key, "tools") == 0) {
+            free(out_req->tools_raw_json);
+            out_req->tools_raw_json = NULL;
+            if (scar_json_parse_null(&j) != 0) {
+                size_t start = j.pos;
+                if (j.pos >= j.len || j.ptr[j.pos] != '[') {
+                    qw4_set_err(err_msg_opt, err_cap, "'tools' must be a JSON array or null");
+                    goto fail;
+                }
+                if (scar_json_skip_value(&j, 0) != 0) {
+                    qw4_set_err(err_msg_opt, err_cap, "malformed 'tools' array");
+                    goto fail;
+                }
+                out_req->tools_raw_json = qw4_dup_mem((const char*)(j.ptr + start), j.pos - start);
+                if (out_req->tools_raw_json == NULL) goto fail;
+            }
+        } else if (strcmp(key, "max_tokens") == 0 || strcmp(key, "max_completion_tokens") == 0) {
+            if (scar_json_parse_null(&j) != 0) {
+                uint64_t mt = 0ULL;
+                if (scar_json_parse_u64(&j, &mt) != 0 || mt > (uint64_t)SCAR_QW4_AGENT_HARD_MAX_TOKENS) {
+                    qw4_set_err(err_msg_opt, err_cap, "invalid 'max_tokens' (must be integer in [0, 16384])");
+                    goto fail;
+                }
+                out_req->max_tokens = (uint32_t)mt;
+            }
+        } else if (strcmp(key, "stream") == 0) {
+            if (scar_json_parse_null(&j) != 0) {
+                if (scar_json_parse_bool(&j, &out_req->stream) != 0) {
+                    qw4_set_err(err_msg_opt, err_cap, "'stream' must be boolean");
+                    goto fail;
+                }
+            }
+        } else if (strcmp(key, "enable_thinking") == 0) {
+            if (scar_json_parse_null(&j) != 0) {
+                if (scar_json_parse_bool(&j, &out_req->enable_thinking) != 0) {
+                    qw4_set_err(err_msg_opt, err_cap, "'enable_thinking' must be boolean");
+                    goto fail;
+                }
+            }
+        } else if (strcmp(key, "temperature") == 0) {
+            if (scar_json_parse_null(&j) != 0) {
+                double tv = 0.0;
+                if (scar_json_parse_f64(&j, &tv) != 0 || !scar_isfinite_f64(tv) || tv < 0.0 || tv > 100.0) {
+                    qw4_set_err(err_msg_opt, err_cap, "'temperature' must be finite in [0, 100]");
+                    goto fail;
+                }
+                out_req->has_temperature = 1;
+                out_req->temperature     = (float)tv;
+            }
+        } else if (strcmp(key, "vacuum_kappa") == 0) {
+            if (scar_json_parse_null(&j) != 0) {
+                double vk = 0.0;
+                if (scar_json_parse_f64(&j, &vk) != 0 || !scar_isfinite_f64(vk) || vk < 0.0 || vk > 1.0) {
+                    qw4_set_err(err_msg_opt, err_cap, "'vacuum_kappa' must be finite in [0, 1]");
+                    goto fail;
+                }
+                out_req->has_vacuum_kappa = 1;
+                out_req->vacuum_kappa     = (float)vk;
+            }
+        } else if (strcmp(key, "anti_loop_pen") == 0) {
+            if (scar_json_parse_null(&j) != 0) {
+                double al = 0.0;
+                if (scar_json_parse_f64(&j, &al) != 0 || !scar_isfinite_f64(al) || al < 0.0 || al > 100.0) {
+                    qw4_set_err(err_msg_opt, err_cap, "'anti_loop_pen' must be finite in [0, 100]");
+                    goto fail;
+                }
+                out_req->has_anti_loop = 1;
+                out_req->anti_loop_pen = (float)al;
+            }
+        } else if (strcmp(key, "n") == 0) {
+            if (scar_json_parse_null(&j) != 0) {
+                uint64_t nv = 0ULL;
+                if (scar_json_parse_u64(&j, &nv) != 0 || nv != 1ULL) {
+                    qw4_set_err(err_msg_opt, err_cap, "only n=1 is supported in sovereign O(1) mode");
+                    goto fail;
+                }
+            }
+        } else if (strcmp(key, "logprobs") == 0) {
+            if (scar_json_parse_null(&j) != 0) {
+                int lp = 0;
+                if (scar_json_parse_bool(&j, &lp) != 0 || lp != 0) {
+                    qw4_set_err(err_msg_opt, err_cap, "Softmax logprobs are forbidden in sovereign Tsallis-1.5 mode");
+                    goto fail;
+                }
+            }
+        } else if (strcmp(key, "stop") == 0) {
+            if (scar_json_parse_null(&j) != 0) {
+                if (j.pos < j.len && j.ptr[j.pos] == '"') {
+                    if (out_req->num_stop_strings < SCAR_QW4_AGENT_MAX_STOP_STRINGS) {
+                        char* s = NULL;
+                        if (qw4_json_read_alloc_string(&j, &s) != 0) goto fail;
+                        if (s[0] != '\0') out_req->stop_strings[out_req->num_stop_strings++] = s;
+                        else free(s);
+                    } else {
+                        if (scar_json_skip_value(&j, 0) != 0) goto fail;
+                    }
+                } else if (j.pos < j.len && j.ptr[j.pos] == '[') {
+                    j.pos++;
+                    scar_json_skip_ws(&j);
+                    if (j.pos < j.len && j.ptr[j.pos] == ']') {
+                        j.pos++;
+                    } else {
+                        for (;;) {
+                            char* s = NULL;
+                            if (qw4_json_read_alloc_string(&j, &s) != 0) {
+                                qw4_set_err(err_msg_opt, err_cap, "'stop' array entries must be strings");
+                                goto fail;
+                            }
+                            if (s[0] != '\0' && out_req->num_stop_strings < SCAR_QW4_AGENT_MAX_STOP_STRINGS) {
+                                out_req->stop_strings[out_req->num_stop_strings++] = s;
+                            } else {
+                                free(s);
+                            }
+                            scar_json_skip_ws(&j);
+                            if (j.pos < j.len && j.ptr[j.pos] == ',') { j.pos++; continue; }
+                            if (j.pos < j.len && j.ptr[j.pos] == ']') { j.pos++; break; }
+                            goto fail;
+                        }
+                    }
+                } else {
+                    qw4_set_err(err_msg_opt, err_cap, "'stop' must be string, array of strings, or null");
+                    goto fail;
+                }
+            }
+        } else {
+            if (scar_json_skip_value(&j, 0) != 0) {
+                qw4_set_err(err_msg_opt, err_cap, "malformed JSON value");
+                goto fail;
+            }
+        }
+
+        scar_json_skip_ws(&j);
+        if (j.pos >= j.len) {
+            qw4_set_err(err_msg_opt, err_cap, "unterminated JSON object");
+            goto fail;
+        }
+        if (j.ptr[j.pos] == ',') { j.pos++; continue; }
+        if (j.ptr[j.pos] == '}') { j.pos++; break; }
+        qw4_set_err(err_msg_opt, err_cap, "expected ',' or '}' in JSON object");
+        goto fail;
+    }
+
+    scar_json_skip_ws(&j);
+    if (j.pos != j.len) {
+        qw4_set_err(err_msg_opt, err_cap, "trailing garbage after JSON object");
+        goto fail;
+    }
+    if (out_req->num_messages == 0u) {
+        qw4_set_err(err_msg_opt, err_cap, "missing required 'messages' array");
+        goto fail;
+    }
+    return 0;
+
+fail:
+    scar_qw4_chat_request_free(out_req);
+    return -1;
+}
+
+static void qw4_append_tools_system_block(Qw4StrBuf* sb, const char* tools_raw_json) {
+    if (tools_raw_json == NULL || tools_raw_json[0] == '\0') return;
+    sb_append_str(sb,
+        "\n\n# Tools\n\n"
+        "You may call one or more functions to assist with the user query.\n\n"
+        "You are provided with function signatures within <tools></tools> XML tags:\n"
+        "<tools>\n");
+    /* Emit each tool element (one per line if array, or raw JSON fallback) */
+    ScarJsonCursor j = { (const uint8_t*)tools_raw_json, strlen(tools_raw_json), 0u };
+    scar_json_skip_ws(&j);
+    if (j.pos < j.len && j.ptr[j.pos] == '[') {
+        j.pos++;
+        scar_json_skip_ws(&j);
+        while (j.pos < j.len && j.ptr[j.pos] != ']') {
+            size_t s0 = j.pos;
+            if (scar_json_skip_value(&j, 0) != 0) break;
+            sb_append_mem(sb, (const char*)(j.ptr + s0), j.pos - s0);
+            sb_append_mem(sb, "\n", 1u);
+            scar_json_skip_ws(&j);
+            if (j.pos < j.len && j.ptr[j.pos] == ',') { j.pos++; scar_json_skip_ws(&j); }
+        }
+    } else {
+        sb_append_str(sb, tools_raw_json);
+        sb_append_mem(sb, "\n", 1u);
+    }
+    sb_append_str(sb,
+        "</tools>\n\n"
+        "For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n"
+        "<tool_call>\n"
+        "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"
+        "</tool_call>");
+}
+
+int scar_qw4_format_chat_prompt(
+    const ScarQw4ChatRequest* req,
+    char** out_prompt,
+    size_t* out_prompt_len,
+    size_t* out_sys_prefix_bytes_opt
+) {
+    if (out_prompt != NULL) *out_prompt = NULL;
+    if (out_prompt_len != NULL) *out_prompt_len = 0u;
+    if (out_sys_prefix_bytes_opt != NULL) *out_sys_prefix_bytes_opt = 0u;
+    if (req == NULL || req->messages == NULL || req->num_messages == 0u ||
+        out_prompt == NULL || out_prompt_len == NULL) {
+        return -1;
+    }
+    for (uint32_t i = 0u; i < req->num_messages; ++i) {
+        if (req->messages[i].role == NULL || req->messages[i].role[0] == '\0') return -1;
+    }
+
+    Qw4StrBuf sb;
+    sb_init(&sb);
+
+    uint32_t start_idx = 0u;
+    int has_tools = (req->tools_raw_json != NULL && req->tools_raw_json[0] != '\0') ? 1 : 0;
+    int has_first_sys = (strcmp(req->messages[0].role, "system") == 0) ? 1 : 0;
+
+    if (has_first_sys || has_tools) {
+        sb_append_str(&sb, "<|im_start|>system\n");
+        if (has_first_sys) {
+            sb_append_str(&sb, req->messages[0].content);
+            start_idx = 1u;
+        } else {
+            sb_append_str(&sb, "You are a helpful assistant.");
+        }
+        if (has_tools) {
+            qw4_append_tools_system_block(&sb, req->tools_raw_json);
+        }
+        sb_append_str(&sb, "<|im_end|>\n");
+        if (out_sys_prefix_bytes_opt != NULL) *out_sys_prefix_bytes_opt = sb.len;
+    }
+
+    for (uint32_t i = start_idx; i < req->num_messages; ++i) {
+        const ScarQw4ChatMessage* m = &req->messages[i];
+        if (strcmp(m->role, "tool") == 0) {
+            /* Qwen4/Qwen3 ChatML wraps consecutive tool responses inside a single user turn */
+            int prev_is_tool = (i > start_idx && strcmp(req->messages[i - 1u].role, "tool") == 0);
+            int next_is_tool = (i + 1u < req->num_messages && strcmp(req->messages[i + 1u].role, "tool") == 0);
+            if (!prev_is_tool) sb_append_str(&sb, "<|im_start|>user\n");
+            else               sb_append_mem(&sb, "\n", 1u);
+            sb_append_str(&sb, "<tool_response>\n");
+            sb_append_str(&sb, m->content);
+            sb_append_str(&sb, "\n</tool_response>");
+            if (!next_is_tool) sb_append_str(&sb, "<|im_end|>\n");
+        } else if (strcmp(m->role, "assistant") == 0) {
+            sb_append_str(&sb, "<|im_start|>assistant\n");
+            sb_append_str(&sb, m->content);
+            if (m->tool_calls_raw != NULL && m->tool_calls_raw[0] != '\0') {
+                /* Render assistant historical OpenAI tool_calls as <tool_call> blocks */
+                ScarJsonCursor tj = { (const uint8_t*)m->tool_calls_raw, strlen(m->tool_calls_raw), 0u };
+                scar_json_skip_ws(&tj);
+                if (tj.pos < tj.len && tj.ptr[tj.pos] == '[') {
+                    tj.pos++;
+                    scar_json_skip_ws(&tj);
+                    while (tj.pos < tj.len && tj.ptr[tj.pos] != ']') {
+                        size_t o0 = tj.pos;
+                        if (scar_json_skip_value(&tj, 0) != 0) break;
+                        ScarJsonCursor obj = { tj.ptr + o0, tj.pos - o0, 0u };
+                        char* fn_name = NULL;
+                        char* fn_args = NULL;
+                        scar_json_skip_ws(&obj);
+                        if (obj.pos < obj.len && obj.ptr[obj.pos] == '{') {
+                            obj.pos++;
+                            for (;;) {
+                                char k[64];
+                                if (scar_json_parse_string(&obj, k, sizeof(k), NULL, 0) != 0) break;
+                                scar_json_skip_ws(&obj);
+                                if (obj.pos >= obj.len || obj.ptr[obj.pos] != ':') break;
+                                obj.pos++;
+                                scar_json_skip_ws(&obj);
+                                if (strcmp(k, "function") == 0 && obj.pos < obj.len && obj.ptr[obj.pos] == '{') {
+                                    obj.pos++;
+                                    for (;;) {
+                                        char fk[64];
+                                        if (scar_json_parse_string(&obj, fk, sizeof(fk), NULL, 0) != 0) break;
+                                        scar_json_skip_ws(&obj);
+                                        if (obj.pos >= obj.len || obj.ptr[obj.pos] != ':') break;
+                                        obj.pos++;
+                                        scar_json_skip_ws(&obj);
+                                        if (strcmp(fk, "name") == 0) {
+                                            free(fn_name);
+                                            fn_name = NULL;
+                                            (void)qw4_json_read_alloc_string(&obj, &fn_name);
+                                        } else if (strcmp(fk, "arguments") == 0) {
+                                            free(fn_args);
+                                            fn_args = NULL;
+                                            if (obj.pos < obj.len && obj.ptr[obj.pos] == '"') {
+                                                (void)qw4_json_read_alloc_string(&obj, &fn_args);
+                                            } else {
+                                                size_t a0 = obj.pos;
+                                                if (scar_json_skip_value(&obj, 2) == 0) {
+                                                    fn_args = qw4_dup_mem((const char*)(obj.ptr + a0), obj.pos - a0);
+                                                }
+                                            }
+                                        } else {
+                                            (void)scar_json_skip_value(&obj, 2);
+                                        }
+                                        scar_json_skip_ws(&obj);
+                                        if (obj.pos < obj.len && obj.ptr[obj.pos] == ',') { obj.pos++; continue; }
+                                        if (obj.pos < obj.len && obj.ptr[obj.pos] == '}') { obj.pos++; break; }
+                                        break;
+                                    }
+                                } else {
+                                    if (scar_json_skip_value(&obj, 1) != 0) break;
+                                }
+                                scar_json_skip_ws(&obj);
+                                if (obj.pos < obj.len && obj.ptr[obj.pos] == ',') { obj.pos++; continue; }
+                                break;
+                            }
+                        }
+                        if (fn_name != NULL && fn_name[0] != '\0') {
+                            sb_append_str(&sb, "\n<tool_call>\n{\"name\": ");
+                            sb_append_json_str(&sb, fn_name, strlen(fn_name));
+                            sb_append_str(&sb, ", \"arguments\": ");
+                            sb_append_str(&sb, (fn_args != NULL && fn_args[0] != '\0') ? fn_args : "{}");
+                            sb_append_str(&sb, "}\n</tool_call>");
+                        }
+                        free(fn_name);
+                        free(fn_args);
+                        scar_json_skip_ws(&tj);
+                        if (tj.pos < tj.len && tj.ptr[tj.pos] == ',') { tj.pos++; scar_json_skip_ws(&tj); }
+                    }
+                }
+            }
+            sb_append_str(&sb, "<|im_end|>\n");
+        } else {
+            sb_append_str(&sb, "<|im_start|>");
+            sb_append_str(&sb, m->role);
+            sb_append_mem(&sb, "\n", 1u);
+            sb_append_str(&sb, m->content);
+            sb_append_str(&sb, "<|im_end|>\n");
+        }
+    }
+
+    sb_append_str(&sb, "<|im_start|>assistant\n");
+    if (!req->enable_thinking) {
+        sb_append_str(&sb, "<think>\n\n</think>\n");
+    }
+    if (sb.err || sb.data == NULL) {
+        sb_free(&sb);
+        return -1;
+    }
+    *out_prompt     = sb.data;
+    *out_prompt_len = sb.len;
+    return 0;
+}
+
+/* ============================================================================
+ * 5. Structured <think> + <tool_call> Output Parser
+ * ============================================================================ */
+
+static const char* qw4_memmem(const char* hay, size_t hay_len, const char* needle, size_t needle_len) {
+    if (needle_len == 0u) return hay;
+    if (hay == NULL || needle == NULL || hay_len < needle_len) return NULL;
+    for (size_t i = 0u; i + needle_len <= hay_len; ++i) {
+        if (hay[i] == needle[0] && memcmp(hay + i, needle, needle_len) == 0) {
+            return hay + i;
+        }
+    }
+    return NULL;
+}
+
+static int qw4_parse_tool_call_json_block(
+    const char* raw,
+    size_t raw_len,
+    uint32_t call_idx,
+    ScarQw4ToolCall* out_tc
+) {
+    memset(out_tc, 0, sizeof(*out_tc));
+    ScarJsonCursor j = { (const uint8_t*)raw, raw_len, 0u };
+    scar_json_skip_ws(&j);
+    if (j.pos >= j.len || j.ptr[j.pos] != '{') return -1;
+    j.pos++;
+    scar_json_skip_ws(&j);
+    if (j.pos < j.len && j.ptr[j.pos] == '}') return -1;
+
+    char* name = NULL;
+    char* args = NULL;
+    for (;;) {
+        char key[64];
+        if (scar_json_parse_string(&j, key, sizeof(key), NULL, 0) != 0) goto fail;
+        scar_json_skip_ws(&j);
+        if (j.pos >= j.len || j.ptr[j.pos] != ':') goto fail;
+        j.pos++;
+        scar_json_skip_ws(&j);
+
+        if (strcmp(key, "name") == 0) {
+            free(name);
+            if (qw4_json_read_alloc_string(&j, &name) != 0) goto fail;
+        } else if (strcmp(key, "arguments") == 0) {
+            free(args);
+            args = NULL;
+            if (j.pos < j.len && j.ptr[j.pos] == '"') {
+                if (qw4_json_read_alloc_string(&j, &args) != 0) goto fail;
+            } else if (j.pos < j.len && j.ptr[j.pos] == '{') {
+                size_t a0 = j.pos;
+                if (scar_json_skip_value(&j, 1) != 0) goto fail;
+                args = qw4_dup_mem((const char*)(j.ptr + a0), j.pos - a0);
+                if (args == NULL) goto fail;
+            } else {
+                goto fail;
+            }
+        } else {
+            if (scar_json_skip_value(&j, 1) != 0) goto fail;
+        }
+        scar_json_skip_ws(&j);
+        if (j.pos < j.len && j.ptr[j.pos] == ',') { j.pos++; continue; }
+        if (j.pos < j.len && j.ptr[j.pos] == '}') { j.pos++; break; }
+        goto fail;
+    }
+    scar_json_skip_ws(&j);
+    if (j.pos != j.len || name == NULL || name[0] == '\0') goto fail;
+    if (args == NULL) {
+        args = qw4_dup_mem("{}", 2u);
+        if (args == NULL) goto fail;
+    }
+    char id_buf[32];
+    (void)snprintf(id_buf, sizeof(id_buf), "call_scar_%u", call_idx);
+    out_tc->id             = qw4_dup_mem(id_buf, strlen(id_buf));
+    out_tc->name           = name;
+    out_tc->arguments_json = args;
+    if (out_tc->id == NULL) {
+        free(out_tc->name);
+        free(out_tc->arguments_json);
+        memset(out_tc, 0, sizeof(*out_tc));
+        return -1;
+    }
+    return 0;
+
+fail:
+    free(name);
+    free(args);
+    return -1;
+}
+
+static void qw4_trim_span(const char* s, size_t n, const char** out_p, size_t* out_n) {
+    while (n > 0u && isspace((unsigned char)*s)) { s++; n--; }
+    while (n > 0u && isspace((unsigned char)s[n - 1u])) { n--; }
+    *out_p = s;
+    *out_n = n;
+}
+
+static size_t qw4_utf8_expected_len(uint8_t b0) {
+    if (b0 < 0x80u) return 1u;
+    if (b0 >= 0xC2u && b0 <= 0xDFu) return 2u;
+    if (b0 >= 0xE0u && b0 <= 0xEFu) return 3u;
+    if (b0 >= 0xF0u && b0 <= 0xF4u) return 4u;
+    return 0u; /* invalid lead byte */
+}
+
+static int qw4_utf8_valid_seq(const uint8_t* b, size_t n) {
+    if (n == 1u) return (b[0] < 0x80u) ? 1 : 0;
+    if (n == 2u) return (b[0] >= 0xC2u && b[0] <= 0xDFu && (b[1] & 0xC0u) == 0x80u) ? 1 : 0;
+    if (n == 3u) {
+        if ((b[1] & 0xC0u) != 0x80u || (b[2] & 0xC0u) != 0x80u) return 0;
+        if (b[0] == 0xE0u && b[1] < 0xA0u) return 0; /* overlong */
+        if (b[0] == 0xEDu && b[1] >= 0xA0u) return 0; /* UTF-16 surrogate */
+        return 1;
+    }
+    if (n == 4u) {
+        if ((b[1] & 0xC0u) != 0x80u || (b[2] & 0xC0u) != 0x80u || (b[3] & 0xC0u) != 0x80u) return 0;
+        if (b[0] == 0xF0u && b[1] < 0x90u) return 0; /* overlong */
+        if (b[0] == 0xF4u && b[1] > 0x8Fu) return 0; /* > U+10FFFF */
+        return 1;
+    }
+    return 0;
+}
+
+static int qw4_sanitize_utf8_to_sb(const uint8_t* raw, size_t raw_len, Qw4StrBuf* sb) {
+    static const char kRepl[3] = { (char)0xEF, (char)0xBF, (char)0xBD };
+    size_t i = 0u;
+    while (i < raw_len) {
+        size_t elen = qw4_utf8_expected_len(raw[i]);
+        if (elen >= 1u && elen <= raw_len - i && qw4_utf8_valid_seq(raw + i, elen)) {
+            sb_append_mem(sb, (const char*)(raw + i), elen);
+            i += elen;
+        } else {
+            sb_append_mem(sb, kRepl, 3u);
+            i++;
+        }
+        if (sb->err) return -1;
+    }
+    return 0;
+}
+
+int scar_qw4_parse_assistant_output(
+    const char* raw_text,
+    size_t raw_len,
+    ScarQw4ParsedOutput* out_parsed
+) {
+    if (out_parsed == NULL) return -1;
+    memset(out_parsed, 0, sizeof(*out_parsed));
+    if (raw_text == NULL) raw_len = 0u;
+
+    /* Sanitize UTF-8 first so non-streaming JSON responses never emit broken mid-codepoint BPE tails */
+    Qw4StrBuf san_sb;
+    sb_init(&san_sb);
+    if (raw_len > 0u && qw4_sanitize_utf8_to_sb((const uint8_t*)raw_text, raw_len, &san_sb) != 0) {
+        sb_free(&san_sb);
+        return -1;
+    }
+    const char* base = (san_sb.data != NULL) ? san_sb.data : "";
+    const size_t base_len = san_sb.len;
+
+    Qw4StrBuf vis, reason;
+    sb_init(&vis);
+    sb_init(&reason);
+    const char* cur = base;
+    size_t rem = base_len;
+    ScarQw4ToolCall tcs[SCAR_QW4_AGENT_MAX_TOOL_CALLS];
+    uint32_t n_tc = 0u;
+
+    /* Single left-to-right scoped scan (exact structural parity with ScarQw4StreamDecoder):
+     * whichever tag (<think> vs <tool_call>) opens first owns all inner bytes until its matching
+     * closing tag, so <tool_call> inside <think> stays reasoning and <think> inside <tool_call>
+     * never corrupts tool_calls JSON! */
+    while (rem > 0u) {
+        const char* t_open  = qw4_memmem(cur, rem, "<think>", 7u);
+        const char* tc_open = qw4_memmem(cur, rem, "<tool_call>", 11u);
+        if (t_open == NULL && tc_open == NULL) {
+            sb_append_mem(&vis, cur, rem);
+            break;
+        }
+        if (t_open != NULL && (tc_open == NULL || t_open < tc_open)) {
+            if (t_open > cur) {
+                sb_append_mem(&vis, cur, (size_t)(t_open - cur));
+            }
+            const char* after_open = t_open + 7u;
+            size_t after_len = (size_t)((base + base_len) - after_open);
+            const char* t_close = qw4_memmem(after_open, after_len, "</think>", 8u);
+            const char* r_seg = after_open;
+            size_t r_len = (t_close != NULL) ? (size_t)(t_close - after_open) : after_len;
+            if (r_len > 0u) {
+                if (reason.len > 0u) sb_append_mem(&reason, "\n", 1u);
+                sb_append_mem(&reason, r_seg, r_len);
+            }
+            if (t_close == NULL) {
+                break;
+            }
+            cur = t_close + 8u;
+            rem = (size_t)((base + base_len) - cur);
+        } else {
+            if (tc_open > cur) {
+                sb_append_mem(&vis, cur, (size_t)(tc_open - cur));
+            }
+            const char* body_start = tc_open + 11u;
+            size_t body_rem = (size_t)((base + base_len) - body_start);
+            const char* tc_close = qw4_memmem(body_start, body_rem, "</tool_call>", 12u);
+            if (tc_close == NULL) {
+                /* Unclosed <tool_call>: preserve raw text in visible content without crashing */
+                sb_append_mem(&vis, tc_open, (size_t)((base + base_len) - tc_open));
+                break;
+            }
+            ScarQw4ToolCall parsed_tc;
+            if (n_tc < SCAR_QW4_AGENT_MAX_TOOL_CALLS &&
+                qw4_parse_tool_call_json_block(body_start, (size_t)(tc_close - body_start), n_tc, &parsed_tc) == 0) {
+                tcs[n_tc++] = parsed_tc;
+            } else {
+                /* Malformed tool_call JSON: keep in visible content so caller sees raw output */
+                sb_append_mem(&vis, tc_open, (size_t)((tc_close + 12u) - tc_open));
+            }
+            cur = tc_close + 12u;
+            rem = (size_t)((base + base_len) - cur);
+        }
+    }
+
+    sb_free(&san_sb);
+    if (vis.err || reason.err) {
+        for (uint32_t i = 0u; i < n_tc; ++i) {
+            free(tcs[i].id); free(tcs[i].name); free(tcs[i].arguments_json);
+        }
+        sb_free(&vis);
+        sb_free(&reason);
+        goto fail;
+    }
+
+    if (reason.len > 0u) {
+        const char* rp = (reason.data != NULL) ? reason.data : "";
+        size_t rn = reason.len;
+        qw4_trim_span(rp, rn, &rp, &rn);
+        if (rn > 0u) {
+            out_parsed->reasoning_content = qw4_dup_mem(rp, rn);
+            if (out_parsed->reasoning_content == NULL) {
+                for (uint32_t i = 0u; i < n_tc; ++i) {
+                    free(tcs[i].id); free(tcs[i].name); free(tcs[i].arguments_json);
+                }
+                sb_free(&vis);
+                sb_free(&reason);
+                goto fail;
+            }
+            out_parsed->reasoning_content_len = rn;
+        }
+    }
+    sb_free(&reason);
+
+    const char* vp = (vis.data != NULL) ? vis.data : "";
+    size_t vn = vis.len;
+    qw4_trim_span(vp, vn, &vp, &vn);
+    out_parsed->content     = qw4_dup_mem(vp, vn);
+    out_parsed->content_len = vn;
+    sb_free(&vis);
+    if (out_parsed->content == NULL) {
+        for (uint32_t i = 0u; i < n_tc; ++i) {
+            free(tcs[i].id); free(tcs[i].name); free(tcs[i].arguments_json);
+        }
+        goto fail;
+    }
+
+    if (n_tc > 0u) {
+        out_parsed->tool_calls = (ScarQw4ToolCall*)malloc((size_t)n_tc * sizeof(ScarQw4ToolCall));
+        if (out_parsed->tool_calls == NULL) {
+            for (uint32_t i = 0u; i < n_tc; ++i) {
+                free(tcs[i].id); free(tcs[i].name); free(tcs[i].arguments_json);
+            }
+            goto fail;
+        }
+        memcpy(out_parsed->tool_calls, tcs, (size_t)n_tc * sizeof(ScarQw4ToolCall));
+        out_parsed->num_tool_calls = n_tc;
+    }
+    return 0;
+
+fail:
+    scar_qw4_parsed_output_free(out_parsed);
+    return -1;
+}
+
+/* ============================================================================
+ * 6. Incremental 4-Byte UTF-8 + Delimiter Holdback Stream Decoder (SSE Safe)
+ * ============================================================================ */
+
+void scar_qw4_stream_decoder_init(ScarQw4StreamDecoder* dec, int starts_in_think) {
+    if (dec == NULL) return;
+    memset(dec, 0, sizeof(*dec));
+    dec->in_think = (starts_in_think != 0) ? 1 : 0;
+}
+
+/* Emits validated complete UTF-8 spans without EVER splitting multi-byte codepoints!
+ * All 4 XML delimiters (<think>, </think>, <tool_call>, </tool_call>) are pure ASCII (< 0x80). */
+static int qw4_stream_flush_tag_hold(
+    ScarQw4StreamDecoder* dec,
+    ScarQw4StreamEmitFn emit_fn,
+    void* user_ctx
+) {
+    if (dec->tag_hold_len == 0u) return 0;
+    if (!dec->in_tool_call && emit_fn != NULL) {
+        ScarQw4StreamChannel ch = dec->in_think ? SCAR_QW4_STREAM_REASONING : SCAR_QW4_STREAM_CONTENT;
+        if (emit_fn(ch, dec->tag_hold, dec->tag_hold_len, user_ctx) != 0) return -1;
+    }
+    dec->tag_hold_len = 0u;
+    return 0;
+}
+
+static int qw4_stream_emit_tag_filtered(
+    ScarQw4StreamDecoder* dec,
+    const char* s,
+    size_t n,
+    int flush_all,
+    ScarQw4StreamEmitFn emit_fn,
+    void* user_ctx
+) {
+    static const char* kTags[4] = { "<think>", "</think>", "<tool_call>", "</tool_call>" };
+    static const size_t kLens[4] = { 7u, 8u, 11u, 12u };
+
+    size_t pos = 0u;
+    while (pos < n) {
+        if (dec->tag_hold_len == 0u) {
+            if (s[pos] != '<') {
+                /* Fast path: scan entire contiguous UTF-8 span until next '<' or end of validated buffer */
+                size_t start = pos;
+                while (pos < n && s[pos] != '<') pos++;
+                if (!dec->in_tool_call && emit_fn != NULL) {
+                    ScarQw4StreamChannel ch = dec->in_think ? SCAR_QW4_STREAM_REASONING : SCAR_QW4_STREAM_CONTENT;
+                    if (emit_fn(ch, s + start, pos - start, user_ctx) != 0) return -1;
+                }
+                continue;
+            }
+            /* Begin potential ASCII tag */
+            dec->tag_hold[0]  = '<';
+            dec->tag_hold_len = 1u;
+            pos++;
+            continue;
+        }
+
+        /* Active partial ASCII tag in tag_hold[0..tag_hold_len-1] */
+        unsigned char c = (unsigned char)s[pos];
+        if (c >= 0x80u) {
+            /* Non-ASCII lead byte can never match an ASCII XML tag: flush ASCII tag_hold FIRST,
+             * leaving pos at the start of the intact multi-byte UTF-8 sequence! */
+            if (qw4_stream_flush_tag_hold(dec, emit_fn, user_ctx) != 0) return -1;
+            continue;
+        }
+        if (c == '<') {
+            /* New '<' starts a fresh candidate: flush prior partial tag_hold first */
+            if (qw4_stream_flush_tag_hold(dec, emit_fn, user_ctx) != 0) return -1;
+            dec->tag_hold[0]  = '<';
+            dec->tag_hold_len = 1u;
+            pos++;
+            continue;
+        }
+
+        if (dec->tag_hold_len < sizeof(dec->tag_hold)) {
+            dec->tag_hold[dec->tag_hold_len++] = (char)c;
+        }
+        pos++;
+
+        /* Scope tag transitions strictly by active state so <tool_call> inside <think> stays
+         * reasoning and <think> inside <tool_call> never latches reasoning mode! */
+        unsigned allowed_mask = dec->in_think
+            ? (1u << 1)
+            : (dec->in_tool_call ? (1u << 3) : ((1u << 0) | (1u << 2)));
+
+        int exact_idx = -1;
+        int has_prefix = 0;
+        for (int t = 0; t < 4; ++t) {
+            if ((allowed_mask & (1u << (unsigned)t)) == 0u) continue;
+            if (dec->tag_hold_len == kLens[t] && memcmp(dec->tag_hold, kTags[t], kLens[t]) == 0) {
+                exact_idx = t;
+                break;
+            }
+            if (dec->tag_hold_len < kLens[t] && memcmp(dec->tag_hold, kTags[t], dec->tag_hold_len) == 0) {
+                has_prefix = 1;
+            }
+        }
+        if (exact_idx >= 0) {
+            if (exact_idx == 0)      dec->in_think     = 1;
+            else if (exact_idx == 1) dec->in_think     = 0;
+            else if (exact_idx == 2) dec->in_tool_call = 1;
+            else if (exact_idx == 3) dec->in_tool_call = 0;
+            dec->tag_hold_len = 0u;
+        } else if (!has_prefix) {
+            /* Pure ASCII bytes in tag_hold failed to match any active XML tag -> flush intact */
+            if (qw4_stream_flush_tag_hold(dec, emit_fn, user_ctx) != 0) return -1;
+        }
+    }
+
+    if (flush_all && dec->tag_hold_len > 0u) {
+        if (qw4_stream_flush_tag_hold(dec, emit_fn, user_ctx) != 0) return -1;
+    }
+    return 0;
+}
+
+int scar_qw4_stream_decoder_feed(
+    ScarQw4StreamDecoder* dec,
+    const uint8_t* raw_bytes,
+    size_t raw_len,
+    ScarQw4StreamEmitFn emit_fn,
+    void* user_ctx
+) {
+    if (dec == NULL) return -1;
+    if (raw_bytes == NULL || raw_len == 0u) return 0;
+
+    static const char kRepl[3] = { (char)0xEF, (char)0xBF, (char)0xBD }; /* U+FFFD */
+    char clean[512];
+    size_t cn = 0u;
+
+    size_t i = 0u;
+    while (i < raw_len) {
+        uint8_t b = raw_bytes[i];
+        if (dec->utf8_hold_len == 0u) {
+            size_t elen = qw4_utf8_expected_len(b);
+            if (elen == 1u) {
+                clean[cn++] = (char)b;
+            } else if (elen >= 2u) {
+                dec->utf8_hold[0]  = b;
+                dec->utf8_hold_len = 1u;
+            } else {
+                memcpy(clean + cn, kRepl, 3u);
+                cn += 3u;
+            }
+            i++;
+        } else {
+            size_t elen = qw4_utf8_expected_len(dec->utf8_hold[0]);
+            if ((b & 0xC0u) == 0x80u && dec->utf8_hold_len < elen) {
+                dec->utf8_hold[dec->utf8_hold_len++] = b;
+                i++;
+                if (dec->utf8_hold_len == elen) {
+                    if (qw4_utf8_valid_seq(dec->utf8_hold, elen)) {
+                        memcpy(clean + cn, dec->utf8_hold, elen);
+                        cn += elen;
+                    } else {
+                        memcpy(clean + cn, kRepl, 3u);
+                        cn += 3u;
+                    }
+                    dec->utf8_hold_len = 0u;
+                }
+            } else {
+                /* Broken prior sequence: emit U+FFFD and re-process current byte b (no i++ wraparound!) */
+                memcpy(clean + cn, kRepl, 3u);
+                cn += 3u;
+                dec->utf8_hold_len = 0u;
+            }
+        }
+        if (cn >= sizeof(clean) - 8u) {
+            if (qw4_stream_emit_tag_filtered(dec, clean, cn, 0, emit_fn, user_ctx) != 0) return -1;
+            cn = 0u;
+        }
+    }
+    if (cn > 0u) {
+        if (qw4_stream_emit_tag_filtered(dec, clean, cn, 0, emit_fn, user_ctx) != 0) return -1;
+    }
+    return 0;
+}
+
+int scar_qw4_stream_decoder_finish(
+    ScarQw4StreamDecoder* dec,
+    ScarQw4StreamEmitFn emit_fn,
+    void* user_ctx
+) {
+    if (dec == NULL) return -1;
+    if (dec->utf8_hold_len > 0u) {
+        static const char kRepl[3] = { (char)0xEF, (char)0xBF, (char)0xBD };
+        dec->utf8_hold_len = 0u;
+        if (qw4_stream_emit_tag_filtered(dec, kRepl, 3u, 0, emit_fn, user_ctx) != 0) return -1;
+    }
+    return qw4_stream_emit_tag_filtered(dec, NULL, 0u, 1, emit_fn, user_ctx);
+}
+
+/* ============================================================================
+ * 7. Sovereign Tsallis-1.5 Temperature Map & OpenAI Wire Response Builders
+ * ============================================================================ */
+
+float scar_qw4_map_temp_to_tsallis_inv_temp(float temperature) {
+    if (!scar_isfinite_f32(temperature) || temperature <= 0.0f) {
+        return SCAR_QW4_ZERO_TEMP_INV_TEMP_F32; /* Never argmax: strictly finite positive Tsallis-1.5 inv_temp */
+    }
+    float inv_t = 1.0f / temperature;
+    if (!scar_isfinite_f32(inv_t) || inv_t > SCAR_QW4_ZERO_TEMP_INV_TEMP_F32) {
+        inv_t = SCAR_QW4_ZERO_TEMP_INV_TEMP_F32;
+    }
+    if (inv_t < 0.01f) inv_t = 0.01f;
+    return inv_t;
+}
+
+static void qw4_append_tool_calls_array(
+    Qw4StrBuf* sb,
+    const ScarQw4ToolCall* tcs,
+    uint32_t n_tc,
+    int is_sse_delta
+) {
+    sb_append_mem(sb, "[", 1u);
+    for (uint32_t i = 0u; i < n_tc; ++i) {
+        if (i > 0u) sb_append_mem(sb, ",", 1u);
+        sb_append_mem(sb, "{", 1u);
+        if (is_sse_delta) {
+            sb_append_str(sb, "\"index\":");
+            sb_append_u64(sb, i);
+            sb_append_mem(sb, ",", 1u);
+        }
+        const char* tid  = (tcs[i].id             != NULL) ? tcs[i].id             : "";
+        const char* tnm  = (tcs[i].name           != NULL) ? tcs[i].name           : "";
+        const char* targ = (tcs[i].arguments_json != NULL) ? tcs[i].arguments_json : "{}";
+        sb_append_str(sb, "\"id\":");
+        sb_append_json_str(sb, tid, strlen(tid));
+        sb_append_str(sb, ",\"type\":\"function\",\"function\":{\"name\":");
+        sb_append_json_str(sb, tnm, strlen(tnm));
+        sb_append_str(sb, ",\"arguments\":");
+        sb_append_json_str(sb, targ, strlen(targ));
+        sb_append_str(sb, "}}");
+    }
+    sb_append_mem(sb, "]", 1u);
+}
+
+int scar_qw4_build_chat_response_json(
+    const char* req_id,
+    const char* model_name,
+    uint64_t created_ts,
+    const ScarQw4ParsedOutput* parsed,
+    const char* finish_reason,
+    uint32_t prompt_tokens,
+    uint32_t cached_prefix_tokens,
+    uint32_t completion_tokens,
+    double restore_ms,
+    double prefill_ms,
+    double decode_tps,
+    uint64_t scache_state_bytes,
+    int64_t delta_bytes,
+    char** out_json,
+    size_t* out_len
+) {
+    if (req_id == NULL || model_name == NULL || parsed == NULL || finish_reason == NULL ||
+        out_json == NULL || out_len == NULL) {
+        return -1;
+    }
+    *out_json = NULL;
+    *out_len  = 0u;
+
+    Qw4StrBuf sb;
+    sb_init(&sb);
+    sb_append_str(&sb, "{\"id\":");
+    sb_append_json_str(&sb, req_id, strlen(req_id));
+    sb_append_str(&sb, ",\"object\":\"chat.completion\",\"created\":");
+    sb_append_u64(&sb, created_ts);
+    sb_append_str(&sb, ",\"model\":");
+    sb_append_json_str(&sb, model_name, strlen(model_name));
+    sb_append_str(&sb, ",\"choices\":[{\"index\":0,\"message\":{\"role\":\"assistant\",\"content\":");
+    if (parsed->content != NULL && (parsed->content_len > 0u || parsed->num_tool_calls == 0u)) {
+        sb_append_json_str(&sb, parsed->content, parsed->content_len);
+    } else {
+        sb_append_str(&sb, "null");
+    }
+    if (parsed->reasoning_content != NULL && parsed->reasoning_content_len > 0u) {
+        sb_append_str(&sb, ",\"reasoning_content\":");
+        sb_append_json_str(&sb, parsed->reasoning_content, parsed->reasoning_content_len);
+    }
+    if (parsed->num_tool_calls > 0u && parsed->tool_calls != NULL) {
+        sb_append_str(&sb, ",\"tool_calls\":");
+        qw4_append_tool_calls_array(&sb, parsed->tool_calls, parsed->num_tool_calls, 0);
+    }
+    sb_append_str(&sb, "},\"finish_reason\":");
+    sb_append_json_str(&sb, finish_reason, strlen(finish_reason));
+    sb_append_str(&sb, "}],\"usage\":{\"prompt_tokens\":");
+    sb_append_u64(&sb, prompt_tokens);
+    sb_append_str(&sb, ",\"completion_tokens\":");
+    sb_append_u64(&sb, completion_tokens);
+    sb_append_str(&sb, ",\"total_tokens\":");
+    sb_append_u64(&sb, (uint64_t)prompt_tokens + (uint64_t)completion_tokens);
+    sb_append_str(&sb, ",\"cached_prefix_tokens\":");
+    sb_append_u64(&sb, cached_prefix_tokens);
+    sb_append_str(&sb, ",\"restore_ms\":");
+    sb_append_f64_2(&sb, restore_ms);
+    sb_append_str(&sb, ",\"prefill_ms\":");
+    sb_append_f64_2(&sb, prefill_ms);
+    sb_append_str(&sb, ",\"decode_tps\":");
+    sb_append_f64_2(&sb, decode_tps);
+    sb_append_str(&sb, ",\"scache_state_bytes\":");
+    sb_append_u64(&sb, scache_state_bytes);
+    sb_append_str(&sb, ",\"delta_bytes\":");
+    sb_append_i64(&sb, delta_bytes);
+    sb_append_str(&sb, "}}");
+
+    if (sb.err || sb.data == NULL) {
+        sb_free(&sb);
+        return -1;
+    }
+    *out_json = sb.data;
+    *out_len  = sb.len;
+    return 0;
+}
+
+int scar_qw4_build_sse_chunk_json(
+    const char* req_id,
+    const char* model_name,
+    uint64_t created_ts,
+    int is_first_role_chunk,
+    ScarQw4StreamChannel channel,
+    const char* delta_text_opt,
+    size_t delta_len,
+    const ScarQw4ToolCall* tool_calls_opt,
+    uint32_t num_tool_calls,
+    const char* finish_reason_opt,
+    char** out_json,
+    size_t* out_len
+) {
+    if (req_id == NULL || model_name == NULL || out_json == NULL || out_len == NULL) return -1;
+    *out_json = NULL;
+    *out_len  = 0u;
+
+    Qw4StrBuf sb;
+    sb_init(&sb);
+    sb_append_str(&sb, "{\"id\":");
+    sb_append_json_str(&sb, req_id, strlen(req_id));
+    sb_append_str(&sb, ",\"object\":\"chat.completion.chunk\",\"created\":");
+    sb_append_u64(&sb, created_ts);
+    sb_append_str(&sb, ",\"model\":");
+    sb_append_json_str(&sb, model_name, strlen(model_name));
+    sb_append_str(&sb, ",\"choices\":[{\"index\":0,\"delta\":{");
+
+    int need_comma = 0;
+    if (is_first_role_chunk) {
+        sb_append_str(&sb, "\"role\":\"assistant\"");
+        need_comma = 1;
+    }
+    if (delta_text_opt != NULL && delta_len > 0u) {
+        if (need_comma) sb_append_mem(&sb, ",", 1u);
+        sb_append_str(&sb, (channel == SCAR_QW4_STREAM_REASONING) ? "\"reasoning_content\":" : "\"content\":");
+        sb_append_json_str(&sb, delta_text_opt, delta_len);
+        need_comma = 1;
+    }
+    if (tool_calls_opt != NULL && num_tool_calls > 0u) {
+        if (need_comma) sb_append_mem(&sb, ",", 1u);
+        sb_append_str(&sb, "\"tool_calls\":");
+        qw4_append_tool_calls_array(&sb, tool_calls_opt, num_tool_calls, 1);
+    }
+    sb_append_str(&sb, "},\"finish_reason\":");
+    if (finish_reason_opt != NULL) {
+        sb_append_json_str(&sb, finish_reason_opt, strlen(finish_reason_opt));
+    } else {
+        sb_append_str(&sb, "null");
+    }
+    sb_append_str(&sb, "}]}");
+
+    if (sb.err || sb.data == NULL) {
+        sb_free(&sb);
+        return -1;
+    }
+    *out_json = sb.data;
+    *out_len  = sb.len;
+    return 0;
+}
