@@ -487,24 +487,44 @@ static inline size_t scar_metal_zc_default_window_cap(id<MTLDevice> device, size
     return (cap >= page_sz) ? cap : 0u;
 }
 
-/* Strict parser for optional SCAR_METAL_ZC_WINDOW_BYTES override (digits-only, clamped to [page_sz, default_win_cap]). */
-static inline size_t scar_metal_zc_parse_env_window_bytes(size_t page_sz, size_t default_win_cap) {
-    const char* env = getenv("SCAR_METAL_ZC_WINDOW_BYTES");
-    if (env == nullptr || env[0] == '\0' || page_sz == 0u || default_win_cap < page_sz) return 0u;
+/* Strict digits-only uint64 env parser.
+ * Returns:
+ *   1  if env_name is set and parses as a valid decimal uint64 (including "0"),
+ *   0  if env_name is unset or empty,
+ *  -1  if env_name is set to a malformed, negative, non-digit, or overflowing value. */
+static inline int scar_metal_parse_env_u64_strict(const char* env_name, uint64_t* out_val) {
+    if (out_val != nullptr) *out_val = 0ULL;
+    if (env_name == nullptr || env_name[0] == '\0') return 0;
+    const char* env = getenv(env_name);
+    if (env == nullptr || env[0] == '\0') return 0;
     for (const char* p = env; *p != '\0'; ++p) {
-        if (*p < '0' || *p > '9') return 0u;
+        if (*p < '0' || *p > '9') return -1;
     }
     errno = 0;
     char* endp = nullptr;
     unsigned long long parsed = strtoull(env, &endp, 10);
-    if (errno != 0 || endp == env || endp == nullptr || *endp != '\0' || parsed == 0ULL) return 0u;
+    if (errno != 0 || endp == env || endp == nullptr || *endp != '\0') return -1;
+#if ULLONG_MAX > UINT64_MAX
+    if (parsed > (unsigned long long)UINT64_MAX) return -1;
+#endif
+    if (out_val != nullptr) *out_val = (uint64_t)parsed;
+    return 1;
+}
+
+/* Strict parser for optional SCAR_METAL_ZC_WINDOW_BYTES override (digits-only, clamped to [page_sz, default_win_cap]). */
+static inline size_t scar_metal_zc_parse_env_window_bytes(size_t page_sz, size_t default_win_cap) {
+    if (page_sz == 0u || default_win_cap < page_sz) return 0u;
+    uint64_t parsed = 0ULL;
+    if (scar_metal_parse_env_u64_strict("SCAR_METAL_ZC_WINDOW_BYTES", &parsed) != 1 || parsed == 0ULL) {
+        return 0u;
+    }
     size_t val = default_win_cap;
 #if SIZE_MAX < UINT64_MAX
-    if (parsed < (unsigned long long)SIZE_MAX) {
+    if (parsed < (uint64_t)SIZE_MAX) {
         val = (size_t)parsed;
     }
 #else
-    if (parsed < (unsigned long long)default_win_cap) {
+    if (parsed < (uint64_t)default_win_cap) {
         val = (size_t)parsed;
     }
 #endif
@@ -622,12 +642,18 @@ static inline int scar_metal_zc_attach_single_window(
     return 0;
 }
 
-static inline int scar_metal_zc_attach_windows(
+/* Gap-aware multi-window Zero-Copy attachment:
+ *   - max_gap_bytes == SIZE_MAX: legacy Full Zero-Copy mode (allows whole-file single-window shortcut
+ *     when aligned_len <= win_cap and merges sorted spans up to win_cap regardless of gap).
+ *   - max_gap_bytes < SIZE_MAX: selective sparse-window mode (NEVER wires excluded gaps larger than
+ *     max_gap_bytes and bypasses the whole-file single-window shortcut so unrequested slabs stay unwired). */
+static inline int scar_metal_zc_attach_windows_ex(
     id<MTLDevice> device,
     ScarMetalZeroCopyFile* zc,
     const ScarMetalZcSpan* spans,
     size_t num_spans,
-    size_t max_window_bytes_override
+    size_t max_window_bytes_override,
+    size_t max_gap_bytes
 ) {
     if (device == nil || zc == nullptr || zc->mmap_ptr == nullptr ||
         zc->aligned_len == 0u || zc->page_sz == 0u) {
@@ -646,7 +672,7 @@ static inline int scar_metal_zc_attach_windows(
         win_cap = ov;
     }
 
-    if (zc->aligned_len <= win_cap) {
+    if (max_gap_bytes == SIZE_MAX && zc->aligned_len <= win_cap) {
         return scar_metal_zc_attach_single_window(device, zc);
     }
 
@@ -693,8 +719,9 @@ static inline int scar_metal_zc_attach_windows(
         if (s_end <= cur_end) {
             continue;
         }
+        const size_t gap = (s_start > cur_end) ? (s_start - cur_end) : 0u;
         const size_t merged_len = s_end - cur_base;
-        if (merged_len <= win_cap && merged_len <= dev_max) {
+        if (gap <= max_gap_bytes && merged_len <= win_cap && merged_len <= dev_max) {
             cur_end = s_end;
         } else {
             if (planned.size() >= (size_t)SCAR_METAL_ZC_MAX_WINDOWS) return -6;
@@ -732,6 +759,16 @@ static inline int scar_metal_zc_attach_windows(
         }
     }
     return 0;
+}
+
+static inline int scar_metal_zc_attach_windows(
+    id<MTLDevice> device,
+    ScarMetalZeroCopyFile* zc,
+    const ScarMetalZcSpan* spans,
+    size_t num_spans,
+    size_t max_window_bytes_override
+) {
+    return scar_metal_zc_attach_windows_ex(device, zc, spans, num_spans, max_window_bytes_override, SIZE_MAX);
 }
 
 static inline int scar_metal_zc_resolve(

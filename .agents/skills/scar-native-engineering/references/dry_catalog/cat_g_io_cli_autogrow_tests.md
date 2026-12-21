@@ -1,6 +1,6 @@
 # Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`125` Estado 1 + `29` Estado 2 = `154` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`127` Estado 1 + `28` Estado 2 = `155` símbolos (`0` Estado 3)**
 
 ## Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
@@ -128,10 +128,12 @@
 | `scar_io_write_comparison_png_f32` | `native/include/scar_physics_lab.h` | C11 / C++20 | Wrapper top-down (`flip_y=0`) sobre `scar_io_write_comparison_png_ex_f32` |
 | `scar_resolve_tmpdir` | `native/include/scar_containers.h` | C11 / C++20 | Resolvedor canônico de diretório temporário (`SCAR_TEST_TMPDIR -> /tmp -> TMPDIR -> build/test_tmp`; `scar_container.c` + `scar-qw4-convert` + testes) |
 | `scar_st_le64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Escrita little-endian alignment-safe `uint64_t` (`scar_qw4_containers.c` + `scar-qw4-convert` + testes) |
+| `scar_checked_align_pow2_u64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Alinhamento `uint64_t` potência de 2 *overflow-safe* (`scar_qw4_containers.c` + `scar_qw4_metal.mm`) |
 | `scar_test_qw4_fill_harmonic` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Gerador harmônico determinístico Zero-Gaussiana compartilhado por Gate 29 (`test_c99_phase0.c`) e Gate 27 (`test_metal_phase1.mm`) |
 | `scar_test_qw4_encode_mat` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Codificador de matriz `SC2DSCAR v2` estendido de teste compartilhado por Gate 29 e Gate 27 |
 | `scar_test_qw4_build_full_fixture` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Construtor de bundle sintético completo Qwen4-SCache (DeltaNet+SCache+MoE+HC4+PLE+BPE+`.uscar v2`) compartilhado por Gate 29 e Gate 27 |
 | `scar_test_qw4_build_full_fixture_ex` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Construtor parametrizado (`FINAL_NORM` ou `FINAL_HC` raiz `lowrank=5*D` sem `FINAL_NORM`) compartilhado por `scar_qw4_test_fixture.h`, Gate 29 e Gate 27 |
+| `scar_test_qw4_build_full_fixture_custom` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Construtor parametrizado (`FINAL_HC`, `moe_inter`, `top_k`, `include_moe`) compartilhado por `scar_qw4_test_fixture.h` e Gate 27f (Metal MoE LRU) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -158,7 +160,6 @@
 | `bench_szr6_f64_ligo_file` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (se surgir 2ª ferramenta de benchmark `SZR6 v2` FP64) |
 | `parse_nd_shape` | `native/src/cli/scar_cli.c` | `native/include/scar_cli_args.h` (se outro CLI aceitar `--nd D0,D1,D2,...`) |
 | `lean_run_autoregressive_infer` | `native/src/cli/scar_lean_main.c` | `native/include/scar_cli_args.h` (se outro CLI executar inferência autorregressiva multi-backend) |
-| `scar_checked_align_pow2_u64` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (alinhamento `uint64_t` potência de 2 *overflow-safe*, `1` TU em `scar_qw4_containers.c`; promover no 2º TU) |
 | `scar_test_fill_m56_decode_matrix` | `native/tests/scar_test_common.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_test_fill_p4_szr6_dtype_buf` | `native/tests/scar_test_common.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_test_fill_p5_compressible_lossless_field` | `native/tests/scar_test_common.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |

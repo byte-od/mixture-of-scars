@@ -157,15 +157,21 @@ static inline int scar_test_qw4_append_f16(
  *   - use_final_hc_only != 0: omits FINAL_NORM and emits root hyper_connection_mixer (FINAL_HC) with
  *     lowrank = 5*D > 4*D matching official Qwen/Qwen4-35B-A3B layout & stress-testing scratch sizing!
  *   - SCARBPE1 binary tokenizer + .uscar v2 with guaranteed-hit cartridge for GDPR wipe testing. */
-static inline int scar_test_qw4_build_full_fixture_ex(
+static inline int scar_test_qw4_build_full_fixture_custom(
     const char* p_model,
     const char* p_engram,
     const char* p_bpe,
     const char* p_uscar,
     uint64_t* out_cartridge_hash,
-    int use_final_hc_only
+    int use_final_hc_only,
+    uint32_t moe_inter_override,
+    uint32_t top_k_override,
+    int include_moe
 ) {
-    const uint32_t D = 64u, V = 128u, E = 4u, K = 2u, INTER = 64u, HC = 4u, HC_LR = 16u;
+    const uint32_t D = 64u, V = 128u, HC = 4u, HC_LR = 16u;
+    const uint32_t E = include_moe ? 4u : 0u;
+    const uint32_t K = include_moe ? ((top_k_override > 0u && top_k_override <= 4u) ? top_k_override : 2u) : 0u;
+    const uint32_t INTER = (moe_inter_override >= 64u && (moe_inter_override & 63u) == 0u) ? moe_inter_override : 64u;
     const uint32_t FINAL_HC_LR = 5u * D; /* > 4*D: permanently guards root lowrank scratch sizing! */
     const uint32_t ENG_H = 4u, ENG_RD = 64u, ENG_DIM = ENG_H * ENG_RD; /* 256 */
     const uint32_t NUM_LAYERS = 2u;
@@ -246,7 +252,7 @@ static inline int scar_test_qw4_build_full_fixture_ex(
         return -1;
     }
 
-    /* Hyper-Connections (hc_count=4) + MoE on both layers */
+    /* Hyper-Connections (hc_count=4) + optional MoE on both layers */
     for (uint32_t l = 0u; l < NUM_LAYERS; ++l) {
         if (scar_test_qw4_append_f32(&wr, l, SCAR_QW4_SUB_HC_ATTN_NORM, HC * D, 0.1f) != 0 ||
             scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_ATTN_DOWN, HC_LR, HC * D, 40u + l * 10u, 0.1f) != 0 ||
@@ -255,8 +261,12 @@ static inline int scar_test_qw4_build_full_fixture_ex(
             scar_test_qw4_append_f32(&wr, l, SCAR_QW4_SUB_HC_MLP_NORM, HC * D, 0.1f) != 0 ||
             scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_MLP_DOWN, HC_LR, HC * D, 43u + l * 10u, 0.1f) != 0 ||
             scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_MLP_UP, HC * D, HC_LR, 44u + l * 10u, 0.1f) != 0 ||
-            scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_MLP_INJECT, HC, HC * D, 45u + l * 10u, 0.1f) != 0 ||
-            scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_MOE_GATE, E, D, 50u + l * 10u, 0.2f) != 0 ||
+            scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_MLP_INJECT, HC, HC * D, 45u + l * 10u, 0.1f) != 0) {
+            scar_qw4_writer_abort(&wr);
+            return -1;
+        }
+        if (!include_moe) continue;
+        if (scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_MOE_GATE, E, D, 50u + l * 10u, 0.2f) != 0 ||
             scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_MOE_SHARED_GATE, 1u, D, 51u + l * 10u, 0.2f) != 0) {
             scar_qw4_writer_abort(&wr);
             return -1;
@@ -351,6 +361,18 @@ static inline int scar_test_qw4_build_full_fixture_ex(
         if (mrc != 0) return -1;
     }
     return 0;
+}
+
+static inline int scar_test_qw4_build_full_fixture_ex(
+    const char* p_model,
+    const char* p_engram,
+    const char* p_bpe,
+    const char* p_uscar,
+    uint64_t* out_cartridge_hash,
+    int use_final_hc_only
+) {
+    return scar_test_qw4_build_full_fixture_custom(
+        p_model, p_engram, p_bpe, p_uscar, out_cartridge_hash, use_final_hc_only, 64u, 2u, 1);
 }
 
 static inline int scar_test_qw4_build_full_fixture(

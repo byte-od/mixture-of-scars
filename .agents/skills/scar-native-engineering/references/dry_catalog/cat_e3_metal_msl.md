@@ -1,6 +1,6 @@
 # Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`88` Estado 1 + `45` Estado 2 = `133` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`90` Estado 1 + `45` Estado 2 = `135` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
@@ -76,10 +76,12 @@
 | `ScarMetalZcWindow` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Janela `16 KiB`-alinhada `[start_off, end_off)` + `__strong id<MTLBuffer>` Zero-Copy (`7×`) |
 | `ScarMetalZeroCopyFile` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Contêiner RAII ARC-safe de `mmap` multi-janela `<= min(maxBufferLength/2, 2 GiB)` (`17×`) |
 | `scar_metal_zc_default_window_cap` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Fonte única do teto padrão de janela `min(maxBufferLength/2, 2 GiB)` alinhado a `page_sz` (`4×`) |
+| `scar_metal_parse_env_u64_strict` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Parser estrito fail-closed (somente dígitos, `1`/`0`/`-1`) de variáveis de ambiente `uint64_t` (`SCAR_METAL_ZC_WINDOW_BYTES` + `SCAR_METAL_MOE_LRU_*`) |
 | `scar_metal_zc_parse_env_window_bytes` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Parser estrito (somente dígitos, fail-closed) do override `SCAR_METAL_ZC_WINDOW_BYTES` (`6×`) |
 | `scar_metal_zc_mmap_open` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Abertura `mmap` preservando `MAP_SHARED` (`.uscar v2` GDPR/RRR) e `scar_mmap_open` (`5×`) |
 | `scar_metal_zc_attach_single_window` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Anexo monolítico Zero-Copy `<= maxBufferLength` para `.uscar v2` e arquivos pequenos (`4×`) |
-| `scar_metal_zc_attach_windows` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Empacotador guloso `16 KiB`-alinhado de janelas `MTLBuffer` sem partir descritores (`4×`) |
+| `scar_metal_zc_attach_windows_ex` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Empacotador multi-janela Zero-Copy `16 KiB`-alinhado com `max_gap_bytes` (esparso seletivo sem cruzar lacunas de slabs MoE ou legado `SIZE_MAX`) |
+| `scar_metal_zc_attach_windows` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Empacotador guloso `16 KiB`-alinhado de janelas `MTLBuffer` sem partir descritores (`4×`, delega a `scar_metal_zc_attach_windows_ex(..., SIZE_MAX)`) |
 | `scar_metal_zc_resolve` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Resolvedor $\mathcal{O}(\log W)$ `lower_bound` overflow-safe `(byte_off, byte_len) -> (MTLBuffer, rel_off)` (`10×`) |
 | `msl_e8_gemm_n_active` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Contador único de linhas ativas por `tier_slot` compartilhado pelos 3 kernels GEMM `E8+Ternário` (`4×`) |
 | `msl_e8_gemm_load_e8_lut_tg` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Carga cooperativa da LUT canônica `E8` em `half4` SRAM (`stride=3`, `3×` em MSL: fundido + pré-estagiado) |

@@ -334,10 +334,29 @@ int  scar_qw4_cpu_step_token(
 int  scar_qw4_cpu_gdpr_wipe_0x00(ScarQw4CpuEngine* eng, uint64_t cartridge_hash);
 
 /* ============================================================================
- * 3. Apple Metal Zero-Copy Engine (macOS Apple Silicon, 1 MTLCommandBuffer/tok)
+ * 3. Apple Metal Engine (macOS Apple Silicon)
+ *    - Full Zero-Copy Mode (default when file <= 75% recommendedMaxWorkingSetSize):
+ *      1 MTLCommandBuffer/token, 100% Zero-Sync, entire SCARQW41 bytesNoCopy.
+ *    - Budgeted MoE Expert LRU Mode (auto-enabled on 16 GB Macs for >12 GB MoE
+ *      models, or via SCAR_METAL_MOE_LRU_BUDGET_MB): dense + shared weights stay
+ *      Zero-Copy bytesNoCopy while routed Top-K MoE experts stream through a
+ *      fixed pre-allocated 64B-aligned GPU LRU pool (zero per-token malloc,
+ *      strictly O(1) SCache delta_bytes == 0).
  * ============================================================================ */
 
 typedef struct ScarQw4MetalEngine ScarQw4MetalEngine;
+
+typedef struct ScarQw4MetalLruStats {
+    uint32_t enabled;         /* 1 if Budgeted MoE Expert LRU Mode is active, 0 if Full Zero-Copy */
+    uint32_t pool_slots;      /* Uniform 64B-aligned routed (gate_up + down) expert slots */
+    uint64_t wired_zc_bytes;  /* Total bytesNoCopy Metal window bytes currently wired */
+    uint64_t file_bytes;      /* Total SCARQW41 file size in bytes */
+    uint64_t pool_bytes;      /* Pre-allocated GPU LRU pool size in bytes (0 when Full ZC) */
+    uint64_t slot_stride;     /* Uniform 64B-aligned bytes per routed expert slot */
+    uint64_t cache_hits;      /* Routed Top-K expert cache hits */
+    uint64_t cache_misses;    /* Routed Top-K expert cache misses (mmap -> pool copies) */
+    uint64_t cache_evictions; /* Occupied slots evicted to admit misses */
+} ScarQw4MetalLruStats;
 
 int  scar_qw4_metal_is_available(void);
 int  scar_qw4_metal_block_gemv_f32(
@@ -360,7 +379,9 @@ int  scar_qw4_metal_clear_recent_tokens(ScarQw4MetalEngine* eng);
 int  scar_qw4_metal_get_info(const ScarQw4MetalEngine* eng, ScarQw4ModelInfo* out_info);
 uint64_t scar_qw4_metal_state_bytes(const ScarQw4MetalEngine* eng);
 size_t   scar_qw4_metal_window_count(const ScarQw4MetalEngine* eng);
+/* Returns 1 iff FULL-model Zero-Copy Mode is active (0 in Budgeted MoE LRU Mode, where dense+shared stay ZC). */
 int      scar_qw4_metal_is_zero_copy(const ScarQw4MetalEngine* eng);
+int      scar_qw4_metal_get_lru_stats(const ScarQw4MetalEngine* eng, ScarQw4MetalLruStats* out_stats);
 const ScarBpeView* scar_qw4_metal_get_bpe(const ScarQw4MetalEngine* eng);
 
 int  scar_qw4_metal_step_token(

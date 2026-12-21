@@ -5443,6 +5443,26 @@ int main(void) {
                     scar_qw4_default_engine_config(&cfg27);
                     /* Exercise BOTH pre-eviction (t<8) and post-eviction W_fast + Per-KV-Head Biorth (t>=8) */
                     cfg27.ring_len = 8u;
+                    /* RAII isolation of optional LRU env overrides across all of Gates 27b-27f */
+                    struct ScopedLruEnv {
+                        bool had_mb = false, had_sl = false;
+                        std::string val_mb, val_sl;
+                        ScopedLruEnv() {
+                            const char* a = getenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
+                            const char* b = getenv("SCAR_METAL_MOE_LRU_MAX_SLOTS");
+                            if (a != nullptr) { had_mb = true; val_mb = a; }
+                            if (b != nullptr) { had_sl = true; val_sl = b; }
+                            unsetenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
+                            unsetenv("SCAR_METAL_MOE_LRU_MAX_SLOTS");
+                        }
+                        ~ScopedLruEnv() {
+                            if (had_mb) setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", val_mb.c_str(), 1);
+                            else        unsetenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
+                            if (had_sl) setenv("SCAR_METAL_MOE_LRU_MAX_SLOTS", val_sl.c_str(), 1);
+                            else        unsetenv("SCAR_METAL_MOE_LRU_MAX_SLOTS");
+                        }
+                    } env_guard;
+
                     /* Force multi-window ScarMetalZeroCopyFile split (32 KiB windows) */
                     setenv("SCAR_METAL_ZC_WINDOW_BYTES", "32768", 1);
                     ScarQw4CpuEngine*   c27 = nullptr;
@@ -5607,7 +5627,210 @@ int main(void) {
                             if (m_base) scar_qw4_metal_close(m_base);
                             if (c_clr)  scar_qw4_cpu_close(c_clr);
                         }
-                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok);
+
+                        /* Gate 27f: Option C — Budgeted MoE Expert LRU Mode + Gap-Aware ZC Windows + Adversarial Guards */
+                        bool lru_ok = false;
+                        {
+                            /* 27f-0: Direct unit check of scar_metal_zc_attach_windows_ex(max_gap_bytes=0) zero-bridging */
+                            bool gap_unit_ok = false;
+                            {
+                                ScopedTempFile f_gap("g27f_gap", ".bin");
+                                const size_t gap_file_sz = 128u * 1024u;
+                                std::vector<uint8_t> zeros(gap_file_sz, 0x5Au);
+                                if (scar_write_buffer_atomic(f_gap.path, zeros.data(), zeros.size()) == 0) {
+                                    id<MTLDevice> dev_g = MTLCreateSystemDefaultDevice();
+                                    ScarMetalZeroCopyFile zc_gap;
+                                    if (dev_g != nil && scar_metal_zc_mmap_open(f_gap.path, false, &zc_gap) == 0) {
+                                        const ScarMetalZcSpan gspans[2] = { {0u, 4096u}, {98304u, 4096u} };
+                                        if (scar_metal_zc_attach_windows_ex(dev_g, &zc_gap, gspans, 2u, 0u, 0u) == 0 &&
+                                            zc_gap.verify_zero_copy() &&
+                                            zc_gap.window_count() == 2u &&
+                                            zc_gap.total_window_bytes() < zc_gap.aligned_len) {
+                                            id<MTLBuffer> b0 = nil, b1 = nil, bg = nil;
+                                            NSUInteger o0 = 0u, o1 = 0u, og = 0u;
+                                            if (scar_metal_zc_resolve(&zc_gap, 0u, 4096u, &b0, &o0) == 0 &&
+                                                scar_metal_zc_resolve(&zc_gap, 98304u, 4096u, &b1, &o1) == 0 &&
+                                                scar_metal_zc_resolve(&zc_gap, 49152u, 4096u, &bg, &og) != 0) {
+                                                gap_unit_ok = true;
+                                            }
+                                            b0 = nil; b1 = nil; bg = nil;
+                                        }
+                                        zc_gap.release_all();
+                                    }
+                                    dev_g = nil;
+                                }
+                            }
+
+                            /* 27f-1 & 27f-2: Larger routed MoE slabs (INTER=256 -> >100 KiB/layer) guaranteeing unwired pages */
+                            bool lru_min_ok = false, lru_hit_ok = false, lru_adv_ok = false;
+                            {
+                                ScopedTempFile f_lm("g27f_lru", ".qw4.scar");
+                                ScopedTempFile f_le("g27f_lru", ".eng.scar");
+                                ScopedTempFile f_lb("g27f_lru", ".bpe.scar");
+                                if (scar_test_qw4_build_full_fixture_custom(
+                                        f_lm.path, f_le.path, f_lb.path, nullptr, nullptr, 0, 256u, 2u, 1) == 0) {
+                                    ScarQw4CpuEngine* c_ref = nullptr;
+                                    ScarQw4MetalEngine* m_zc = nullptr;
+                                    setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", "0", 1);
+                                    unsetenv("SCAR_METAL_MOE_LRU_MAX_SLOTS");
+                                    int rc_c  = scar_qw4_cpu_open(f_lm.path, f_le.path, f_lb.path, nullptr, &cfg27, &c_ref);
+                                    int rc_zc = scar_qw4_metal_open(f_lm.path, f_le.path, f_lb.path, nullptr, &cfg27, &m_zc);
+
+                                    /* Sub-case A: MAX_SLOTS == K (2) -> minimum pin-safe boundary */
+                                    setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", "1", 1);
+                                    setenv("SCAR_METAL_MOE_LRU_MAX_SLOTS", "2", 1);
+                                    ScarQw4MetalEngine* m_min = nullptr;
+                                    int rc_min = scar_qw4_metal_open(f_lm.path, f_le.path, f_lb.path, nullptr, &cfg27, &m_min);
+
+                                    /* Sub-case B: MAX_SLOTS = 5 (< 8 total experts across 2 layers) -> hits + misses + evictions */
+                                    setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", "1", 1);
+                                    setenv("SCAR_METAL_MOE_LRU_MAX_SLOTS", "5", 1);
+                                    ScarQw4MetalEngine* m_hit = nullptr;
+                                    int rc_hit = scar_qw4_metal_open(f_lm.path, f_le.path, f_lb.path, nullptr, &cfg27, &m_hit);
+
+                                    if (rc_c == 0 && rc_zc == 0 && rc_min == 0 && rc_hit == 0 &&
+                                        c_ref != nullptr && m_zc != nullptr && m_min != nullptr && m_hit != nullptr) {
+                                        ScarQw4MetalLruStats st_zc = {}, st_min = {}, st_hit = {};
+                                        bool open_ok = (scar_qw4_metal_get_lru_stats(nullptr, &st_zc) != 0 &&
+                                                        scar_qw4_metal_get_lru_stats(m_zc, &st_zc) == 0 &&
+                                                        st_zc.enabled == 0u && scar_qw4_metal_is_zero_copy(m_zc) == 1 &&
+                                                        scar_qw4_metal_get_lru_stats(m_min, &st_min) == 0 &&
+                                                        st_min.enabled == 1u && scar_qw4_metal_is_zero_copy(m_min) == 0 &&
+                                                        st_min.pool_slots == 2u &&
+                                                        st_min.wired_zc_bytes > 0ULL && st_min.wired_zc_bytes < st_min.file_bytes &&
+                                                        scar_qw4_metal_get_lru_stats(m_hit, &st_hit) == 0 &&
+                                                        st_hit.enabled == 1u && st_hit.pool_slots == 5u &&
+                                                        st_hit.wired_zc_bytes > 0ULL && st_hit.wired_zc_bytes < st_hit.file_bytes);
+                                        bool min_steps_ok = open_ok;
+                                        bool hit_steps_ok = open_ok;
+                                        std::vector<float> lc_f(128u), lzc(128u), lmin(128u), lhit(128u);
+                                        uint32_t tok_f = 9u;
+                                        for (uint32_t t = 0u; t < 12u && (min_steps_ok || hit_steps_ok); ++t) {
+                                            ScarQw4StepMetrics mc = {}, mzc = {}, mmin = {}, mhit = {};
+                                            if (scar_qw4_cpu_step_token(c_ref, tok_f, lc_f.data(), &mc) != 0 ||
+                                                scar_qw4_metal_step_token(m_zc, tok_f, lzc.data(), &mzc) != 0 ||
+                                                scar_qw4_metal_step_token(m_min, tok_f, lmin.data(), &mmin) != 0 ||
+                                                scar_qw4_metal_step_token(m_hit, tok_f, lhit.data(), &mhit) != 0) {
+                                                min_steps_ok = false; hit_steps_ok = false; break;
+                                            }
+                                            double cos_min_zc = scar_test_cos_strict_f64(lzc.data(), lmin.data(), 128u);
+                                            double cos_hit_zc = scar_test_cos_strict_f64(lzc.data(), lhit.data(), 128u);
+                                            double cos_hit_c  = scar_test_cos_strict_f64(lc_f.data(), lhit.data(), 128u);
+                                            if (!(cos_min_zc > 0.99999) || mmin.chosen_token != mzc.chosen_token || mmin.delta_bytes != 0) {
+                                                min_steps_ok = false;
+                                            }
+                                            if (!(cos_hit_zc > 0.99999) || !(cos_hit_c > 0.9999) ||
+                                                mhit.chosen_token != mzc.chosen_token || mhit.delta_bytes != 0) {
+                                                hit_steps_ok = false;
+                                            }
+                                            tok_f = mc.chosen_token;
+                                        }
+                                        (void)scar_qw4_metal_get_lru_stats(m_min, &st_min);
+                                        (void)scar_qw4_metal_get_lru_stats(m_hit, &st_hit);
+                                        lru_min_ok = (min_steps_ok && st_min.cache_misses > 0ULL && st_min.cache_evictions > 0ULL);
+
+                                        /* Verify reset_state() preserves warm LRU cache cleanly and replays bit-identically */
+                                        bool reset_ok = false;
+                                        if (hit_steps_ok && st_hit.cache_hits > 0ULL && st_hit.cache_misses > 0ULL &&
+                                            scar_qw4_metal_reset_state(m_zc) == 0 && scar_qw4_metal_reset_state(m_hit) == 0) {
+                                            ScarQw4StepMetrics mzc0 = {}, mhit0 = {};
+                                            if (scar_qw4_metal_step_token(m_zc, 9u, lzc.data(), &mzc0) == 0 &&
+                                                scar_qw4_metal_step_token(m_hit, 9u, lhit.data(), &mhit0) == 0 &&
+                                                mhit0.chosen_token == mzc0.chosen_token && mhit0.delta_bytes == 0 &&
+                                                scar_test_cos_strict_f64(lzc.data(), lhit.data(), 128u) > 0.99999) {
+                                                reset_ok = true;
+                                            }
+                                        }
+                                        lru_hit_ok = (hit_steps_ok && reset_ok);
+                                    }
+                                    if (m_hit) scar_qw4_metal_close(m_hit);
+                                    if (m_min) scar_qw4_metal_close(m_min);
+                                    if (m_zc)  scar_qw4_metal_close(m_zc);
+                                    if (c_ref) scar_qw4_cpu_close(c_ref);
+
+                                    /* Adversarial fail-closed env checks */
+                                    const char* bad_mb[] = { "abc", "-1", "99999999999999999999999" };
+                                    lru_adv_ok = true;
+                                    unsetenv("SCAR_METAL_MOE_LRU_MAX_SLOTS");
+                                    for (size_t bi = 0u; bi < sizeof(bad_mb) / sizeof(bad_mb[0]); ++bi) {
+                                        setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", bad_mb[bi], 1);
+                                        ScarQw4MetalEngine* mbad = nullptr;
+                                        if (scar_qw4_metal_open(f_lm.path, f_le.path, f_lb.path, nullptr, &cfg27, &mbad) == 0 || mbad != nullptr) {
+                                            lru_adv_ok = false;
+                                            if (mbad) scar_qw4_metal_close(mbad);
+                                        }
+                                    }
+                                    const char* bad_sl[] = { "abc", "0", "1" }; /* K=2, so 0 and 1 must fail closed */
+                                    setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", "1", 1);
+                                    for (size_t bi = 0u; bi < sizeof(bad_sl) / sizeof(bad_sl[0]); ++bi) {
+                                        setenv("SCAR_METAL_MOE_LRU_MAX_SLOTS", bad_sl[bi], 1);
+                                        ScarQw4MetalEngine* mbad = nullptr;
+                                        if (scar_qw4_metal_open(f_lm.path, f_le.path, f_lb.path, nullptr, &cfg27, &mbad) == 0 || mbad != nullptr) {
+                                            lru_adv_ok = false;
+                                            if (mbad) scar_qw4_metal_close(mbad);
+                                        }
+                                    }
+                                }
+                            }
+
+                            /* 27f-3: K=1, pool_slots=1 intrusive DLL edge case + 0-MoE dense-only safety (zero SIGFPE) */
+                            bool lru_edge_ok = false;
+                            {
+                                ScopedTempFile f_k1("g27f_k1", ".qw4.scar");
+                                ScopedTempFile f_dn("g27f_dn", ".qw4.scar");
+                                bool k1_ok = false, dn_ok = false;
+                                if (scar_test_qw4_build_full_fixture_custom(
+                                        f_k1.path, nullptr, nullptr, nullptr, nullptr, 0, 64u, 1u, 1) == 0) {
+                                    setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", "1", 1);
+                                    setenv("SCAR_METAL_MOE_LRU_MAX_SLOTS", "1", 1);
+                                    ScarQw4MetalEngine* mk1 = nullptr;
+                                    ScarQw4CpuEngine*   ck1 = nullptr;
+                                    if (scar_qw4_cpu_open(f_k1.path, nullptr, nullptr, nullptr, &cfg27, &ck1) == 0 &&
+                                        scar_qw4_metal_open(f_k1.path, nullptr, nullptr, nullptr, &cfg27, &mk1) == 0) {
+                                        ScarQw4MetalLruStats sk1 = {};
+                                        std::vector<float> lc_k1(128u), lm_k1(128u);
+                                        ScarQw4StepMetrics mc = {}, mm = {};
+                                        if (scar_qw4_metal_get_lru_stats(mk1, &sk1) == 0 &&
+                                            sk1.enabled == 1u && sk1.pool_slots == 1u &&
+                                            scar_qw4_cpu_step_token(ck1, 5u, lc_k1.data(), &mc) == 0 &&
+                                            scar_qw4_metal_step_token(mk1, 5u, lm_k1.data(), &mm) == 0 &&
+                                            mm.delta_bytes == 0 && mc.chosen_token == mm.chosen_token &&
+                                            scar_test_cos_strict_f64(lc_k1.data(), lm_k1.data(), 128u) > 0.9999) {
+                                            k1_ok = true;
+                                        }
+                                    }
+                                    if (mk1) scar_qw4_metal_close(mk1);
+                                    if (ck1) scar_qw4_cpu_close(ck1);
+                                }
+                                if (scar_test_qw4_build_full_fixture_custom(
+                                        f_dn.path, nullptr, nullptr, nullptr, nullptr, 0, 64u, 0u, 0) == 0) {
+                                    setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", "1", 1);
+                                    unsetenv("SCAR_METAL_MOE_LRU_MAX_SLOTS");
+                                    ScarQw4MetalEngine* mdn = nullptr;
+                                    ScarQw4CpuEngine*   cdn = nullptr;
+                                    if (scar_qw4_cpu_open(f_dn.path, nullptr, nullptr, nullptr, &cfg27, &cdn) == 0 &&
+                                        scar_qw4_metal_open(f_dn.path, nullptr, nullptr, nullptr, &cfg27, &mdn) == 0) {
+                                        ScarQw4MetalLruStats sdn = {};
+                                        std::vector<float> lc_dn(128u), lm_dn(128u);
+                                        ScarQw4StepMetrics mc = {}, mm = {};
+                                        if (scar_qw4_metal_get_lru_stats(mdn, &sdn) == 0 &&
+                                            sdn.enabled == 0u && scar_qw4_metal_is_zero_copy(mdn) == 1 &&
+                                            scar_qw4_cpu_step_token(cdn, 6u, lc_dn.data(), &mc) == 0 &&
+                                            scar_qw4_metal_step_token(mdn, 6u, lm_dn.data(), &mm) == 0 &&
+                                            mm.delta_bytes == 0 && mc.chosen_token == mm.chosen_token &&
+                                            scar_test_cos_strict_f64(lc_dn.data(), lm_dn.data(), 128u) > 0.9999) {
+                                            dn_ok = true;
+                                        }
+                                    }
+                                    if (mdn) scar_qw4_metal_close(mdn);
+                                    if (cdn) scar_qw4_cpu_close(cdn);
+                                }
+                                lru_edge_ok = (k1_ok && dn_ok);
+                            }
+
+                            lru_ok = (gap_unit_ok && lru_min_ok && lru_hit_ok && lru_adv_ok && lru_edge_ok);
+                        }
+                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok);
                     }
                     if (m27) scar_qw4_metal_close(m27);
                     if (c27) scar_qw4_cpu_close(c27);

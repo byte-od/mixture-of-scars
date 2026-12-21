@@ -377,8 +377,27 @@ static int qw4_run_self_test(void) {
     /* Verify Metal Zero-Copy parity when compiled with SCAR_HAS_METAL */
 #ifdef SCAR_HAS_METAL
     if (scar_qw4_metal_is_available()) {
+        const char* prev_lru_mb = getenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
+        const char* prev_lru_sl = getenv("SCAR_METAL_MOE_LRU_MAX_SLOTS");
+        char saved_lru_mb[64];
+        char saved_lru_sl[64];
+        int had_lru_mb = 0, had_lru_sl = 0;
+        if (prev_lru_mb != NULL) {
+            snprintf(saved_lru_mb, sizeof(saved_lru_mb), "%s", prev_lru_mb);
+            had_lru_mb = 1;
+        }
+        if (prev_lru_sl != NULL) {
+            snprintf(saved_lru_sl, sizeof(saved_lru_sl), "%s", prev_lru_sl);
+            had_lru_sl = 1;
+        }
+        (void)unsetenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
+        (void)unsetenv("SCAR_METAL_MOE_LRU_MAX_SLOTS");
+
         ScarQw4MetalEngine* mtl = NULL;
-        if (scar_qw4_metal_open(p_model, NULL, NULL, p_uscar, &cfg, &mtl) != 0) {
+        int m_open_rc = scar_qw4_metal_open(p_model, NULL, NULL, p_uscar, &cfg, &mtl);
+        if (had_lru_mb) (void)setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", saved_lru_mb, 1);
+        if (had_lru_sl) (void)setenv("SCAR_METAL_MOE_LRU_MAX_SLOTS", saved_lru_sl, 1);
+        if (m_open_rc != 0) {
             scar_qw4_cpu_close(cpu);
             goto cleanup;
         }
@@ -432,6 +451,20 @@ cleanup:
     (void)unlink(p_uscar);
     return ok ? 0 : 1;
 }
+
+#ifdef SCAR_HAS_METAL
+static void qw4_print_metal_lru_suffix(const ScarQw4MetalEngine* mtl) {
+    ScarQw4MetalLruStats lru_end;
+    if (scar_qw4_metal_get_lru_stats(mtl, &lru_end) == 0 && lru_end.enabled != 0u) {
+        uint64_t tot_q = lru_end.cache_hits + lru_end.cache_misses;
+        double hr = (tot_q > 0ULL) ? (100.0 * (double)lru_end.cache_hits / (double)tot_q) : 0.0;
+        printf(" moe_lru(hits=%llu misses=%llu evicts=%llu hit_rate=%.1f%%)",
+               (unsigned long long)lru_end.cache_hits,
+               (unsigned long long)lru_end.cache_misses,
+               (unsigned long long)lru_end.cache_evictions, hr);
+    }
+}
+#endif
 
 static void qw4_print_usage(void) {
     printf(
@@ -577,16 +610,33 @@ int main(int argc, char** argv) {
 #ifdef SCAR_HAS_METAL
     if (use_metal) {
         if (scar_qw4_metal_open(model_path, engram_path, bpe_path, uscar_path, &cfg, &mtl) != 0) {
-            fprintf(stderr, "scar-qw4-infer: failed to open Metal Zero-Copy engine for '%s'\n", model_path);
+            fprintf(stderr, "scar-qw4-infer: failed to open Metal engine for '%s'\n", model_path);
             return 1;
         }
         (void)scar_qw4_metal_get_info(mtl, &info);
         bpe = scar_qw4_metal_get_bpe(mtl);
-        printf("[scar-qw4-infer] backend=metal-zc windows=%zu zc=%d d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u state_bytes=%llu\n",
-               scar_qw4_metal_window_count(mtl), scar_qw4_metal_is_zero_copy(mtl),
-               info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
-               info.moe_layers, info.hc_count, info.vocab_size, cfg.ring_len,
-               (unsigned long long)scar_qw4_metal_state_bytes(mtl));
+        ScarQw4MetalLruStats lru_st;
+        memset(&lru_st, 0, sizeof(lru_st));
+        (void)scar_qw4_metal_get_lru_stats(mtl, &lru_st);
+        if (lru_st.enabled != 0u) {
+            printf("[scar-qw4-infer] backend=metal-moe-lru windows=%zu zc_dense=1 wired_mb=%.1f/%.1f lru_pool_mb=%.1f lru_slots=%u d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u state_bytes=%llu\n",
+                   scar_qw4_metal_window_count(mtl),
+                   (double)lru_st.wired_zc_bytes / (1024.0 * 1024.0),
+                   (double)lru_st.file_bytes / (1024.0 * 1024.0),
+                   (double)lru_st.pool_bytes / (1024.0 * 1024.0),
+                   lru_st.pool_slots,
+                   info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
+                   info.moe_layers, info.hc_count, info.vocab_size, cfg.ring_len,
+                   (unsigned long long)scar_qw4_metal_state_bytes(mtl));
+        } else {
+            printf("[scar-qw4-infer] backend=metal-zc windows=%zu zc=%d wired_mb=%.1f/%.1f d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u state_bytes=%llu\n",
+                   scar_qw4_metal_window_count(mtl), scar_qw4_metal_is_zero_copy(mtl),
+                   (double)lru_st.wired_zc_bytes / (1024.0 * 1024.0),
+                   (double)lru_st.file_bytes / (1024.0 * 1024.0),
+                   info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
+                   info.moe_layers, info.hc_count, info.vocab_size, cfg.ring_len,
+                   (unsigned long long)scar_qw4_metal_state_bytes(mtl));
+        }
     } else
 #endif
     {
@@ -650,9 +700,13 @@ int main(int argc, char** argv) {
         }
         double elapsed_s = (scar_monotonic_ms() - t0) / 1000.0;
         double tps = (elapsed_s > 0.0) ? ((double)bench_steps / elapsed_s) : 0.0;
-        printf("[scar-qw4-infer] bench_o1 steps=%u tok_per_s=%.2f delta_bytes=%lld vacuum=%u uscar_hits=%u mean_innov=%.4f\n",
+        printf("[scar-qw4-infer] bench_o1 steps=%u tok_per_s=%.2f delta_bytes=%lld vacuum=%u uscar_hits=%u mean_innov=%.4f",
                bench_steps, tps, (long long)max_delta, total_vac, total_uscar_hits,
                innov_acc / (double)bench_steps);
+#ifdef SCAR_HAS_METAL
+        if (use_metal) qw4_print_metal_lru_suffix(mtl);
+#endif
+        printf("\n");
         if (max_delta != 0) exit_code = 1;
         goto done;
     }
@@ -787,9 +841,13 @@ int main(int argc, char** argv) {
         uint32_t lcs_self = (half_g > 0u)
             ? scar_forensic_longest_common_substring_c99(gen_audit, half_g, gen_audit + half_g, gen_audit_len - half_g)
             : 0u;
-        printf("\n[scar-qw4-infer] done delta_bytes=%lld support=%u max_prob=%.4f uscar_hits=%u lcs_prompt=%u lcs_self=%u\n",
+        printf("\n[scar-qw4-infer] done delta_bytes=%lld support=%u max_prob=%.4f uscar_hits=%u lcs_prompt=%u lcs_self=%u",
                (long long)last_m.delta_bytes, last_m.support_size, last_m.max_prob,
                last_m.uscar_hits, lcs_prompt, lcs_self);
+#ifdef SCAR_HAS_METAL
+        if (use_metal) qw4_print_metal_lru_suffix(mtl);
+#endif
+        printf("\n");
         free(prompt_ids);
     }
 
