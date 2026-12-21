@@ -488,6 +488,7 @@ static void qw4_print_usage(void) {
         "  --backend <auto|metal|cpu> Execution backend (default: auto)\n"
         "  --no-verify-crc          Skip full payload CRC32 at open (Law-1 checks remain)\n"
         "  --bench-o1 <steps>       Run N-step O(1) streaming benchmark (verifies delta_bytes==0)\n"
+        "  --bench-prefill <tokens> Run N-token batched prompt prefill benchmark (verifies delta_bytes==0)\n"
         "  --gdpr-wipe <hex64>      Execute live <1 ms GDPR 0x00 wipe on attached .uscar v2\n"
         "  --self-test              Run full synthetic end-to-end verification\n"
         "  -h, --help               Show this help\n"
@@ -505,6 +506,7 @@ int main(int argc, char** argv) {
     uint32_t max_tokens     = 16u;
     uint32_t ring_len       = 256u;
     uint32_t bench_steps    = 0u;
+    uint32_t bench_prefill  = 0u;
     float temp              = 1.0f;
     float vacuum_kappa      = 0.0f;
     float anti_loop         = 0.0f;
@@ -550,6 +552,8 @@ int main(int argc, char** argv) {
                                                           SCAR_QW4_MIN_RING_LEN, SCAR_QW4_MAX_RING_LEN, &ring_len) != 0) return 1;
         } else if (strcmp(a, "--bench-o1") == 0) {
             if (++i >= argc || scar_cli_parse_u32_bounded("scar-qw4-infer:", "--bench-o1", argv[i], 1u, 10000000u, &bench_steps) != 0) return 1;
+        } else if (strcmp(a, "--bench-prefill") == 0) {
+            if (++i >= argc || scar_cli_parse_u32_bounded("scar-qw4-infer:", "--bench-prefill", argv[i], 1u, 10000000u, &bench_prefill) != 0) return 1;
         } else if (strcmp(a, "--temp") == 0) {
             if (++i >= argc || scar_cli_parse_f32_bounded("scar-qw4-infer:", "--temp", argv[i], 1.0e-4f, 1000.0f, &temp) != 0) return 1;
         } else if (strcmp(a, "--vacuum-kappa") == 0) {
@@ -567,6 +571,10 @@ int main(int argc, char** argv) {
 
     if (do_self_test) {
         return qw4_run_self_test();
+    }
+    if (bench_steps > 0u && bench_prefill > 0u) {
+        fprintf(stderr, "scar-qw4-infer: --bench-o1 and --bench-prefill are mutually exclusive\n");
+        return 1;
     }
     if (model_path == NULL) {
         fprintf(stderr, "scar-qw4-infer: --model <path> is required (or pass --self-test)\n");
@@ -713,6 +721,50 @@ int main(int argc, char** argv) {
         goto done;
     }
 
+    if (bench_prefill > 0u) {
+        enum { QW4_BENCH_PREFILL_CHUNK = 1024u };
+        uint32_t chunk_buf[QW4_BENCH_PREFILL_CHUNK];
+        double t0 = scar_monotonic_ms();
+        int64_t max_delta = 0;
+        ScarQw4StepMetrics last_m;
+        memset(&last_m, 0, sizeof(last_m));
+        uint32_t done_toks = 0u;
+        while (done_toks < bench_prefill) {
+            uint32_t rem = bench_prefill - done_toks;
+            uint32_t chunk_len = (rem < (uint32_t)QW4_BENCH_PREFILL_CHUNK) ? rem : (uint32_t)QW4_BENCH_PREFILL_CHUNK;
+            for (uint32_t j = 0u; j < chunk_len; ++j) {
+                uint64_t h = scar_core_splitmix64((uint64_t)(done_toks + j + 1u) * 0x9E3779B97F4A7C15ULL);
+                chunk_buf[j] = (uint32_t)(h % (uint64_t)info.vocab_size);
+            }
+            uint32_t cflags = (done_toks + chunk_len < bench_prefill) ? SCAR_QW4_STEP_SKIP_READOUT : 0u;
+            int prc = -1;
+#ifdef SCAR_HAS_METAL
+            if (use_metal) prc = scar_qw4_metal_prefill_tokens(mtl, chunk_buf, chunk_len, cflags, NULL, &last_m);
+            else
+#endif
+            prc = scar_qw4_cpu_prefill_tokens(cpu, chunk_buf, chunk_len, cflags, NULL, &last_m);
+            if (prc != 0) {
+                fprintf(stderr, "scar-qw4-infer: --bench-prefill failed at offset %u\n", done_toks);
+                exit_code = 1;
+                goto done;
+            }
+            if (last_m.delta_bytes != 0) max_delta = last_m.delta_bytes;
+            done_toks += chunk_len;
+        }
+        double elapsed_ms = scar_monotonic_ms() - t0;
+        double elapsed_s  = elapsed_ms / 1000.0;
+        double tps = (elapsed_s > 0.0) ? ((double)bench_prefill / elapsed_s) : 0.0;
+        printf("[scar-qw4-infer] bench_prefill tokens=%u prefill_tok_per_s=%.2f elapsed_ms=%.1f delta_bytes=%lld chosen=%u vacuum=%u uscar_hits=%u",
+               bench_prefill, tps, elapsed_ms, (long long)max_delta,
+               last_m.chosen_token, last_m.is_vacuum, last_m.uscar_hits);
+#ifdef SCAR_HAS_METAL
+        if (use_metal) qw4_print_metal_lru_suffix(mtl);
+#endif
+        printf("\n");
+        if (max_delta != 0) exit_code = 1;
+        goto done;
+    }
+
     /* Prompt prefill + generation */
     uint32_t* prompt_ids = NULL;
     size_t prompt_len = 0u;
@@ -747,24 +799,42 @@ int main(int argc, char** argv) {
     if (prompt_len > 0u) {
         ScarQw4StepMetrics last_m;
         memset(&last_m, 0, sizeof(last_m));
-        for (size_t i = 0u; i < prompt_len; ++i) {
-            int rc = -1;
-            uint32_t pflags = (i + 1u < prompt_len) ? SCAR_QW4_STEP_SKIP_READOUT : 0u;
-            if (i + 1u == prompt_len) {
-                /* Generation-only anti-loop: clear prompt-prefix history before sampling token #1 */
-                int crc = -1;
+        double t_prefill0 = scar_monotonic_ms();
+        /* Wave C: Batched prefill for prompt[0..prompt_len-2] with SKIP_READOUT, then clear recent_tokens
+         * and readout final prompt token prompt[prompt_len-1] so generation-only --anti-loop & --max-tokens 0 match 100%. */
+        if (prompt_len > 1u) {
+            size_t prefix_done = 0u;
+            const size_t prefix_total = prompt_len - 1u;
+            while (prefix_done < prefix_total) {
+                size_t rem = prefix_total - prefix_done;
+                uint32_t chunk_len = (rem > 65536u) ? 65536u : (uint32_t)rem;
+                int prc = -1;
 #ifdef SCAR_HAS_METAL
-                if (use_metal) crc = scar_qw4_metal_clear_recent_tokens(mtl);
+                if (use_metal) prc = scar_qw4_metal_prefill_tokens(mtl, prompt_ids + prefix_done, chunk_len, SCAR_QW4_STEP_SKIP_READOUT, NULL, NULL);
                 else
 #endif
-                crc = scar_qw4_cpu_clear_recent_tokens(cpu);
-                if (crc != 0) { free(prompt_ids); exit_code = 1; goto done; }
+                prc = scar_qw4_cpu_prefill_tokens(cpu, prompt_ids + prefix_done, chunk_len, SCAR_QW4_STEP_SKIP_READOUT, NULL, NULL);
+                if (prc != 0) { free(prompt_ids); exit_code = 1; goto done; }
+                prefix_done += (size_t)chunk_len;
             }
+        }
+        {
+            /* Generation-only anti-loop: clear prompt-prefix history before sampling token #1 */
+            int crc = -1;
 #ifdef SCAR_HAS_METAL
-            if (use_metal) rc = scar_qw4_metal_step_token_ex(mtl, prompt_ids[i], pflags, NULL, &last_m);
+            if (use_metal) crc = scar_qw4_metal_clear_recent_tokens(mtl);
             else
 #endif
-            rc = scar_qw4_cpu_step_token_ex(cpu, prompt_ids[i], pflags, NULL, &last_m);
+            crc = scar_qw4_cpu_clear_recent_tokens(cpu);
+            if (crc != 0) { free(prompt_ids); exit_code = 1; goto done; }
+        }
+        {
+            int rc = -1;
+#ifdef SCAR_HAS_METAL
+            if (use_metal) rc = scar_qw4_metal_step_token_ex(mtl, prompt_ids[prompt_len - 1u], 0u, NULL, &last_m);
+            else
+#endif
+            rc = scar_qw4_cpu_step_token_ex(cpu, prompt_ids[prompt_len - 1u], 0u, NULL, &last_m);
             if (rc != 0) { free(prompt_ids); exit_code = 1; goto done; }
         }
         /* Clear final prompt token too so anti-loop during generation repulses ONLY generated tokens */
@@ -777,6 +847,8 @@ int main(int argc, char** argv) {
             crc = scar_qw4_cpu_clear_recent_tokens(cpu);
             if (crc != 0) { free(prompt_ids); exit_code = 1; goto done; }
         }
+        double prefill_ms = scar_monotonic_ms() - t_prefill0;
+        double prefill_tps = (prefill_ms > 0.0) ? ((double)prompt_len / (prefill_ms / 1000.0)) : 0.0;
         printf("output:");
         (void)fflush(stdout);
         uint8_t prompt_audit[4096];
@@ -848,9 +920,9 @@ int main(int argc, char** argv) {
         uint32_t lcs_self = (half_g > 0u)
             ? scar_forensic_longest_common_substring_c99(gen_audit, half_g, gen_audit + half_g, gen_audit_len - half_g)
             : 0u;
-        printf("\n[scar-qw4-infer] done delta_bytes=%lld support=%u max_prob=%.4f uscar_hits=%u lcs_prompt=%u lcs_self=%u",
+        printf("\n[scar-qw4-infer] done delta_bytes=%lld support=%u max_prob=%.4f uscar_hits=%u lcs_prompt=%u lcs_self=%u prefill_tok=%zu prefill_ms=%.1f prefill_tps=%.2f",
                (long long)last_m.delta_bytes, last_m.support_size, last_m.max_prob,
-               last_m.uscar_hits, lcs_prompt, lcs_self);
+               last_m.uscar_hits, lcs_prompt, lcs_self, prompt_len, prefill_ms, prefill_tps);
 #ifdef SCAR_HAS_METAL
         if (use_metal) qw4_print_metal_lru_suffix(mtl);
 #endif

@@ -2734,7 +2734,7 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
     return (r > (SCAR_M2E_U64)0xFFFFFFFFu) ? (SCAR_M2E_U32)0u : (SCAR_M2E_U32)r;
 }
 
-/* Single-source Route-1 Qw4 SCache & recent-ring capacities (shared across C11 / C++20 / CUDA / Metal MSL). */
+/* Single-source Route-1 Qw4 SCache, recent-ring, sampler & batched prefill capacities (shared across C11 / C++20 / CUDA / Metal MSL). */
 #define SCAR_QW4_RECENT_RING_CAP   64u
 #define SCAR_QW4_MIN_RING_LEN       4u
 #define SCAR_QW4_MAX_RING_LEN          512u
@@ -2743,6 +2743,18 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 #define SCAR_QW4_SAMP_NUM_TGS           64u
 #define SCAR_QW4_SAMP_MAX_CANDS       1024u
 #define SCAR_QW4_SAMP_FILTER_MARGIN_F32 2.0001f
+#define SCAR_QW4_PREFILL_MAX_BATCH      32u
+#define SCAR_QW4_GEMM_TM                 8u
+#define SCAR_QW4_RAW_GEMM_TM             4u
+#define SCAR_QW4_MOE_MAX_ASSIGN        256u
+#define SCAR_QW4_MOE_IND_PREP_GU         0u
+#define SCAR_QW4_MOE_IND_SCAR_GU         1u
+#define SCAR_QW4_MOE_IND_GU              2u
+#define SCAR_QW4_MOE_IND_ACT             3u
+#define SCAR_QW4_MOE_IND_PREP_DN         4u
+#define SCAR_QW4_MOE_IND_SCAR_DN         5u
+#define SCAR_QW4_MOE_IND_DN              6u
+#define SCAR_QW4_MOE_IND_COUNT           7u
 
 /* Canonical Block-GEMV tile width (64 for standard Block-64, or fwht_width in {512,1024} when FWHT_WIDE). */
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_gemv_tile_w(SCAR_M2E_U32 subflags2d, SCAR_M2E_U32 fwht_width) {

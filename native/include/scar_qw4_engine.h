@@ -331,6 +331,23 @@ static inline int scar_qw4_validate_step_flags(uint32_t step_flags, const float*
     return 0;
 }
 
+/* Single-source atomic fail-closed pre-validator for batched prefill_tokens across C99 & Metal.
+ * Pre-scans ALL token_ids[0..count-1] < vocab_size BEFORE any recurrent state mutation! */
+static inline int scar_qw4_validate_prefill_args(
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint32_t vocab_size,
+    uint32_t step_flags,
+    const float* out_last_logits_opt
+) {
+    if (token_ids == NULL || count == 0u || vocab_size == 0u) return -1;
+    if (scar_qw4_validate_step_flags(step_flags, out_last_logits_opt) != 0) return -1;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (token_ids[i] >= vocab_size) return -1;
+    }
+    return 0;
+}
+
 /* Executes 1 token step through all layers (DeltaNet + transplanted SCache MH O(1) + MoE + PLE)
  * and optional sovereign Tsallis-1.5 + Noble-8 QMC + epistemic vacuum readout.
  * Pass step_flags = SCAR_QW4_STEP_SKIP_READOUT on non-final prefill tokens to skip lm_head + sampler
@@ -347,6 +364,16 @@ int  scar_qw4_cpu_step_token(
     uint32_t token_id,
     float* out_logits_opt,
     ScarQw4StepMetrics* out_metrics
+);
+/* Batched prompt prefill (C99 exact sequential reference parity):
+ * Processes token_ids[0..count-1] skipping readout on 0..count-2 and honoring step_flags on count-1. */
+int  scar_qw4_cpu_prefill_tokens(
+    ScarQw4CpuEngine* eng,
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint32_t step_flags,
+    float* out_last_logits_opt,
+    ScarQw4StepMetrics* out_last_metrics
 );
 
 /* Direct GDPR 0x00 surgical wipe on attached .uscar v2 cartridge (< 1 ms) */
@@ -417,6 +444,16 @@ int  scar_qw4_metal_step_token(
     uint32_t token_id,
     float* out_logits_opt,
     ScarQw4StepMetrics* out_metrics
+);
+/* Batched prompt prefill on Apple Metal (chunks of B <= SCAR_QW4_PREFILL_MAX_BATCH = 32,
+ * weight-reusing Block-GEMM + SRAM-resident DeltaNet + grouped MoE; strictly O(1) delta_bytes == 0). */
+int  scar_qw4_metal_prefill_tokens(
+    ScarQw4MetalEngine* eng,
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint32_t step_flags,
+    float* out_last_logits_opt,
+    ScarQw4StepMetrics* out_last_metrics
 );
 
 int  scar_qw4_metal_gdpr_wipe_0x00(ScarQw4MetalEngine* eng, uint64_t cartridge_hash);

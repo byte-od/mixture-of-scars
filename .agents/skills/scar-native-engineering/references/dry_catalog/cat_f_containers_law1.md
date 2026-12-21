@@ -1,6 +1,6 @@
 # Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`186` Estado 1 + `31` Estado 2 = `217` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`200` Estado 1 + `32` Estado 2 = `232` símbolos (`0` Estado 3)**
 
 ## Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
@@ -125,6 +125,17 @@
 | `SCAR_QW4_MAX_HEAD_DIM` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto canônico `1024u` de `head_dim` QSA/SCache GQA (`scar_qw4_engine.h` + `scar_infer_shaders.metal`) |
 | `SCAR_QW4_SAMP_NUM_TGS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Grade canônica `64u` TGs para estágios paralelos 1–2 do sampler `Tsallis-1.5` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm` + testes) |
 | `SCAR_QW4_SAMP_MAX_CANDS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Capacidade SRAM `1024u` de candidatos filtrados no sampler `Tsallis-1.5` com fallback full-vocab (`scar_infer_shaders.metal` + `scar_qw4_metal.mm` + testes) |
+| `SCAR_QW4_PREFILL_MAX_BATCH` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto canônico `32u` de lote de prompt prefill Wave C (`scar_infer_shaders.metal` + `scar_qw4_metal.mm` + testes) |
+| `SCAR_QW4_GEMM_TM` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura de micro-tile de tokens `8u` para `k_qw4_block_gemm` + `k_qw4_moe_group_sort` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm` + testes) |
+| `SCAR_QW4_RAW_GEMM_TM` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura de micro-tile de tokens `4u` para `k_qw4_raw_f16_gemm` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm` + testes) |
+| `SCAR_QW4_MOE_MAX_ASSIGN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Capacidade fixa `256u` (`32 * 8`) de atribuições MoE por lote (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `SCAR_QW4_MOE_IND_PREP_GU` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Índice indireto `0u` de `k_qw4_gemv_prep_tiles` MoE `gate_up` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `SCAR_QW4_MOE_IND_SCAR_GU` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Índice indireto `1u` de `k_qw4_gemv_prep_scar` MoE `gate_up` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `SCAR_QW4_MOE_IND_GU` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Índice indireto `2u` de `k_qw4_block_gemm` MoE `gate_up` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `SCAR_QW4_MOE_IND_ACT` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Índice indireto `3u` de `k_qw4_elem_op` porta $C^1$ MoE (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `SCAR_QW4_MOE_IND_PREP_DN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Índice indireto `4u` de `k_qw4_gemv_prep_tiles` MoE `down` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `SCAR_QW4_MOE_IND_SCAR_DN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Índice indireto `5u` de `k_qw4_gemv_prep_scar` MoE `down` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `SCAR_QW4_MOE_IND_DN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Índice indireto `6u` de `k_qw4_block_gemm` MoE `down` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
 | `scar_core_qw4_gemv_tile_w` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura canônica de tile Block-GEMV (`64` ou `fwht_width` em `FWHT_WIDE`, `scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
 | `scar_qw4_validate_moe_slab` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Validador Law-1 de `LayerMoESlab` contíguo (`< 2 GiB`, spans disjuntos, sem `(expert_id, proj_kind)` duplicado) |
 | `scar_qw4_view_bind` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Binder fail-closed Law-1 + dual CRC32 + alinhamento 16 KiB do container `SCARQW41` |
@@ -181,12 +192,15 @@
 | `scar_qw4_cpu_open` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Abertura fail-closed do motor C99 Qwen4-SCache (`scar_qw4_engine_cpu.c` + `scar_qw4_infer.c` + testes) |
 | `SCAR_QW4_STEP_SKIP_READOUT` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Flag `0x0001u` para pular `lm_head` + sampler em tokens intermediários de prefill preservando estado $\mathcal{O}(1)$ idêntico |
 | `scar_qw4_validate_step_flags` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Validador fail-closed único de `step_flags` + `out_logits_opt` compartilhado por C99 e Metal |
+| `scar_qw4_validate_prefill_args` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Pré-validador atômico fail-closed de `token_ids[0..count-1] < vocab_size` + `step_flags` compartilhado por C99 e Metal antes de qualquer mutação |
 | `scar_qw4_cpu_step_token_ex` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Passo $\mathcal{O}(1)$ C99 com flags (`SCAR_QW4_STEP_SKIP_READOUT`, `scar_qw4_engine_cpu.c` + `scar_qw4_infer.c` + testes) |
+| `scar_qw4_cpu_prefill_tokens` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Prefill em lote C99 atômico (`scar_qw4_engine_cpu.c` + `scar_qw4_infer.c` + testes) |
 | `scar_qw4_cpu_step_token` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Passo $\mathcal{O}(1)$ por token do motor C99 Qwen4-SCache (`scar_qw4_engine_cpu.c` + `scar_qw4_infer.c` + testes) |
 | `scar_qw4_cpu_close` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Encerramento seguro do motor C99 Qwen4-SCache |
 | `scar_qw4_cpu_clear_recent_tokens` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Limpeza O(1) exclusiva do anel anti-loop recente C99 (preserva SCache/DeltaNet/PLE/step_idx; `scar_qw4_engine_cpu.c` + `scar_qw4_infer.c` + Gate 29) |
 | `scar_qw4_metal_open` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Abertura multi-window Zero-Copy do motor Apple Metal Qwen4-SCache (`scar_qw4_metal.mm` + `scar_qw4_infer.c` + Gate 27) |
 | `scar_qw4_metal_step_token_ex` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Passo $\mathcal{O}(1)$ Metal com flags (`SCAR_QW4_STEP_SKIP_READOUT`, `scar_qw4_metal.mm` + `scar_qw4_infer.c` + Gate 27) |
+| `scar_qw4_metal_prefill_tokens` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Prefill em lote Metal Wave C (`B <= 32`, weight-reuse GEMM + Zero-Sync indirect MoE + pin-safe LRU sub-waves, `scar_qw4_metal.mm` + `scar_qw4_infer.c` + Gate 27) |
 | `scar_qw4_metal_step_token` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Passo Zero-Sync (1 `MTLCommandBuffer`/token) do motor Metal Qwen4-SCache |
 | `scar_qw4_metal_close` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Encerramento Law-10 ARC do motor Metal Qwen4-SCache |
 | `scar_qw4_metal_clear_recent_tokens` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Limpeza O(1) exclusiva do anel anti-loop recente Metal (preserva SCache/DeltaNet/PLE/step_idx; `scar_qw4_metal.mm` + `scar_qw4_infer.c` + Gate 27) |
@@ -228,6 +242,7 @@
 | `scar_titan_cuda_estimate_train_arena_bytes` | `native/include/scar_api.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_QW4_STEP_KNOWN_MASK` | `native/include/scar_qw4_engine.h` | Já em `scar_qw4_engine.h` (máscara `0x0001u` usada exclusivamente por `scar_qw4_validate_step_flags`) |
 | `SCAR_QW4_SAMP_FILTER_MARGIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (margem `2.0001f` do filtro exato `(z - zmax) >= -2.0001f` em `k_qw4_tsallis15_stage2`) |
+| `SCAR_QW4_MOE_IND_COUNT` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (contagem canônica `7u` de slots `ScarGpuIndirectArgs` em `scar_qw4_metal.mm`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

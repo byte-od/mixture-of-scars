@@ -1,6 +1,6 @@
 # Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`94` Estado 1 + `50` Estado 2 = `144` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`98` Estado 1 + `53` Estado 2 = `151` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
@@ -100,7 +100,11 @@
 | `msl_qw4_block_scale_bits` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Leitor bit-level `uint` de escala de bloco FP16/FP32 preservando subnormais `1e-42f` (`3×` em `k_qw4_embed_lookup` + `k_qw4_block_gemv`) |
 | `msl_qw4_fma_2e_bits` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Acumulador FMA `2^E` bit-level FTZ-imune `(au, bu) -> (acc_m, acc_e)` contra `(+Inf)+(-Inf)=NaN` e subnormais `1e-42f` (`9×` nos kernels `k_qw4_*`) |
 | `msl_qw4_unit_row_2e_generic` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template único `<IsDevice, VecPtr>` normalização unitária `2^E` bit-level FTZ-imune (`6×` em `k_qw4_deltanet_recur` + `k_qw4_scache_mh_{update,recall}`) |
-| `msl_qw4_resolve_gemv_slot` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Resolvedor indireto de slot + multi-pool (`blob_base0..3` por `sl.pool_idx & 3u`) compartilhado pelos 3 kernels GEMV Qw4 (`prep_tiles`/`prep_scar`/`block_gemv`) |
+| `msl_qw4_resolve_gemv_slot` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Resolvedor indireto de slot + multi-pool (`blob_base0..3` por `sl.pool_idx & 3u`) compartilhado pelos kernels GEMV/GEMM Qw4 (`prep_tiles`/`prep_scar`/`block_gemv`/`block_gemm`) |
+| `msl_qw4_f16x4_to_f32x4_finite` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Conversão vetorial `ushort4` FP16 -> `float4` finito com máscara NaN/Inf (`k_qw4_raw_f16_gemv` + `k_qw4_raw_f16_gemm`) |
+| `msl_qw4_int4_unpack16_u2` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Desempacotador `INT4_BLK64` 16-nibbles via `uint2` + `extract_bits` compartilhado por `msl_qw4_int4_dot16_u2` (`k_qw4_block_gemv`) e `k_qw4_block_gemm` |
+| `msl_qw4_raw_f16_epilogue` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Epílogo de soma `2^E` (`alpha`) + portas racionais $C^1$ (`raw`/`c1_logistic`/`c1_x_logistic`/`2*c1_logistic`) compartilhado por `k_qw4_raw_f16_gemv` e `k_qw4_raw_f16_gemm` |
+| `msl_qw4_deltanet_gate_params` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Cálculo exato `2^E` dos gates `(g_decay, beta)` de `Gated DeltaNet` compartilhado por `k_qw4_deltanet_recur` e `k_qw4_deltanet_recur_batch` |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -153,8 +157,11 @@
 | `k_qw4_tsallis15_stage1` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (estágio 1 paralelo `64-TG` do sampler `Tsallis-1.5`: `any_finite` pré-sanitize, `inv_temp`, anti-loop exato via bloom SRAM, `zmax`, ligado em `scar_qw4_metal.mm`) |
 | `k_qw4_tsallis15_stage2` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (estágio 2 paralelo `64-TG` de filtro exato `(z - zmax) >= -2.0001f` para suporte `Tsallis-1.5`, ligado em `scar_qw4_metal.mm`) |
 | `k_qw4_tsallis15_stage3` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (estágio 3 de readout `Tsallis-1.5` + sort bitônico ascendente em SRAM + vácuo `0xFFFFFFFFu` + `Noble-8 QMC` + fallback full-vocab, ligado em `scar_qw4_metal.mm`) |
-| `msl_qw4_f16x4_to_f32x4_finite` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (conversão vetorial `ushort4` FP16 -> `float4` finito com máscara NaN/Inf, `1×` em `k_qw4_raw_f16_gemv`) |
-| `msl_qw4_int4_dot16_u2` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (produto escalar `INT4_BLK64` 16-elementos via `uint2` + `extract_bits`, `1×` em `k_qw4_block_gemv`) |
+| `k_qw4_block_gemm` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel Wave C `4 rows x TM=8 tokens/TG` reutilizando pesos `SC2DSCAR v2` com isolamento `2^E` estrito por token para denso/shared/MoE agrupado, ligado em `scar_qw4_metal.mm`) |
+| `k_qw4_raw_f16_gemm` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel Wave C `4 rows x TM=4 tokens/TG` FP16 bruto com isolamento `2^E` por token e `y_stride`, ligado em `scar_qw4_metal.mm`) |
+| `k_qw4_moe_group_sort` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel Wave C 100% GPU-side sort bitônico SRAM `<= 256` atribuições MoE + emissão de `ScarGpuMoeGemmChunk[]` e `ScarGpuIndirectArgs[7]` clampados `>= 1u`, ligado em `scar_qw4_metal.mm`) |
+| `k_qw4_deltanet_recur_batch` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel Wave C `Gated DeltaNet` em lote residente em SRAM `20.125 KiB <= 32 KiB`, ligado em `scar_qw4_metal.mm`) |
+| `msl_qw4_int4_dot16_u2` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (produto escalar `INT4_BLK64` 16-elementos via `msl_qw4_int4_unpack16_u2`, `1×` em `k_qw4_block_gemv`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

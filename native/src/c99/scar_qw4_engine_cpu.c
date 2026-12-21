@@ -2262,3 +2262,28 @@ int scar_qw4_cpu_step_token(
 ) {
     return scar_qw4_cpu_step_token_ex(eng, token_id, 0u, out_logits_opt, out_metrics);
 }
+
+int scar_qw4_cpu_prefill_tokens(
+    ScarQw4CpuEngine* eng,
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint32_t step_flags,
+    float* out_last_logits_opt,
+    ScarQw4StepMetrics* out_last_metrics
+) {
+    if (eng == NULL) return -1;
+    if (scar_qw4_validate_prefill_args(token_ids, count, eng->info.vocab_size, step_flags, out_last_logits_opt) != 0) {
+        return -1;
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+        const int is_last = (i + 1u == count) ? 1 : 0;
+        const uint32_t f = is_last ? step_flags : SCAR_QW4_STEP_SKIP_READOUT;
+        if (scar_qw4_cpu_step_token_ex(
+                eng, token_ids[i], f,
+                is_last ? out_last_logits_opt : NULL,
+                is_last ? out_last_metrics : NULL) != 0) {
+            return -1;
+        }
+    }
+    return 0;
+}

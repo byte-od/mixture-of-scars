@@ -470,6 +470,35 @@ struct Qw4MoeLruCache {
 
 } /* namespace */
 
+/* Plain-C miss job executed in parallel via dispatch_apply_f (ZERO ObjC/ARC calls in workers!). */
+struct Qw4MoeMissJob {
+    int                  io_fd;
+    size_t               file_len;
+    uint8_t*             dst_gu;
+    uint8_t*             dst_dn;
+    size_t               gu_off;
+    size_t               dn_off;
+    uint32_t             gu_len;
+    uint32_t             dn_len;
+    uint64_t             down_rel;
+    uint64_t             slot_stride;
+    uint32_t             eid;
+    uint32_t             key;
+    uint32_t             slot;
+    uint32_t             pool_idx;
+    uint64_t             local_off;
+    uint32_t             d_model;
+    uint32_t             moe_inter;
+    uint32_t             scratch_stride;
+    uint32_t             tile_stride;
+    int                  verify_crc;
+    bool                 need_validate;
+    /* Worker outputs (committed serially by main thread in Phase C) */
+    int                  ok;
+    ScarGpuMoeExpertSlot gu_slot;
+    ScarGpuMoeExpertSlot dn_slot;
+};
+
 struct Qw4SharedEventWaiter {
     std::mutex mu;
     std::condition_variable cv;
@@ -486,22 +515,26 @@ struct ScarQw4MetalEngine {
     id<MTLLibrary>        lib    = nil;
 
     /* Compute pipelines */
-    id<MTLComputePipelineState> pso_embed         = nil;
-    id<MTLComputePipelineState> pso_prep_tiles    = nil;
-    id<MTLComputePipelineState> pso_prep_scar     = nil;
-    id<MTLComputePipelineState> pso_block_gemv    = nil;
-    id<MTLComputePipelineState> pso_raw_f16_gemv  = nil;
-    id<MTLComputePipelineState> pso_moe_route     = nil;
-    id<MTLComputePipelineState> pso_dn_conv       = nil;
-    id<MTLComputePipelineState> pso_dn_recur      = nil;
-    id<MTLComputePipelineState> pso_scache_update = nil;
-    id<MTLComputePipelineState> pso_scache_recall = nil;
-    id<MTLComputePipelineState> pso_engram_fuse   = nil;
-    id<MTLComputePipelineState> pso_elem_op       = nil;
-    id<MTLComputePipelineState> pso_sample_s1     = nil;
-    id<MTLComputePipelineState> pso_sample_s2     = nil;
-    id<MTLComputePipelineState> pso_sample_s3     = nil;
-    id<MTLComputePipelineState> pso_uscar_query   = nil;
+    id<MTLComputePipelineState> pso_embed          = nil;
+    id<MTLComputePipelineState> pso_prep_tiles     = nil;
+    id<MTLComputePipelineState> pso_prep_scar      = nil;
+    id<MTLComputePipelineState> pso_block_gemv     = nil;
+    id<MTLComputePipelineState> pso_block_gemm     = nil;
+    id<MTLComputePipelineState> pso_raw_f16_gemv   = nil;
+    id<MTLComputePipelineState> pso_raw_f16_gemm   = nil;
+    id<MTLComputePipelineState> pso_moe_route      = nil;
+    id<MTLComputePipelineState> pso_moe_group_sort = nil;
+    id<MTLComputePipelineState> pso_dn_conv        = nil;
+    id<MTLComputePipelineState> pso_dn_recur       = nil;
+    id<MTLComputePipelineState> pso_dn_recur_batch = nil;
+    id<MTLComputePipelineState> pso_scache_update  = nil;
+    id<MTLComputePipelineState> pso_scache_recall  = nil;
+    id<MTLComputePipelineState> pso_engram_fuse    = nil;
+    id<MTLComputePipelineState> pso_elem_op        = nil;
+    id<MTLComputePipelineState> pso_sample_s1      = nil;
+    id<MTLComputePipelineState> pso_sample_s2      = nil;
+    id<MTLComputePipelineState> pso_sample_s3      = nil;
+    id<MTLComputePipelineState> pso_uscar_query    = nil;
 
     /* Zero-Copy weight & optional .uscar v2 files */
     ScarMetalZeroCopyFile qw4_zc;
@@ -554,8 +587,10 @@ struct ScarQw4MetalEngine {
     bool                  moe_lru_enabled    = false;
     Qw4MoeLruCache        moe_lru;
     id<MTLBuffer>         moe_lru_pool_bufs[SCAR_METAL_MOE_MAX_POOLS] = {nil, nil, nil, nil};
-    id<MTLBuffer>         d_moe_active_slots = nil; /* ScarGpuMoeExpertSlot[2 * SCAR_MOE_MAX_TOPK] */
+    id<MTLBuffer>         d_moe_active_slots = nil; /* ScarGpuMoeExpertSlot[2 * W_max] */
     id<MTLBuffer>         d_iota_k           = nil; /* uint32_t[SCAR_MOE_MAX_TOPK] = {0..7} */
+    uint32_t              moe_lru_max_wave   = 0u;  /* min(pool_slots, min(E, SCAR_QW4_MOE_MAX_ASSIGN)) */
+    std::vector<Qw4MoeMissJob> moe_miss_jobs;       /* Pre-allocated once at open() (zero per-call heap alloc!) */
     int                   moe_io_fd          = -1;  /* Companion direct-I/O fd if SCAR_METAL_MOE_DIRECT_IO=1, else -1 (reuses qw4_zc.fd) */
     id<MTLSharedEvent>                    moe_shared_ev   = nil;
     MTLSharedEventListener*               moe_ev_listener = nil;
@@ -563,38 +598,49 @@ struct ScarQw4MetalEngine {
     uint64_t                              moe_ev_val      = 0ULL;
     std::shared_ptr<Qw4SharedEventWaiter> moe_ev_waiter;
 
-    /* Pre-allocated fixed GPU scratch (ZERO per-token allocations!) */
-    uint32_t              gemv_scratch_stride = 0u;
-    uint32_t              gemv_tile_stride    = 0u;
-    id<MTLBuffer>         d_x_col_m   = nil; /* [8 * gemv_scratch_stride] */
-    id<MTLBuffer>         d_x_col_e   = nil; /* [8 * gemv_scratch_stride] */
-    id<MTLBuffer>         d_x_rot     = nil; /* [8 * gemv_scratch_stride] */
-    id<MTLBuffer>         d_tile_e    = nil; /* [8 * gemv_tile_stride] */
-    id<MTLBuffer>         d_z_scar    = nil; /* [8 * 64] */
-    id<MTLBuffer>         d_z_e       = nil; /* [8 * 64] */
+    /* Pre-allocated fixed GPU scratch (ZERO per-token/per-prefill allocations! Capacity covers B <= SCAR_QW4_PREFILL_MAX_BATCH) */
+    uint32_t              gemv_scratch_stride     = 0u;
+    uint32_t              gemv_tile_stride        = 0u;
+    uint32_t              moe_gemm_scratch_stride = 0u;
+    uint32_t              moe_gemm_tile_stride    = 0u;
+    id<MTLBuffer>         d_batch_h_state   = nil; /* [B_max * hc_count * D] transient prefill stream state */
+    id<MTLBuffer>         d_batch_token_ids = nil; /* [B_max] uint32_t */
+    id<MTLBuffer>         d_x_col_m   = nil; /* [max(B_max*gemv_scr, assign_max*moe_scr)] */
+    id<MTLBuffer>         d_x_col_e   = nil; /* [max(B_max*gemv_scr, assign_max*moe_scr)] */
+    id<MTLBuffer>         d_x_rot     = nil; /* [max(B_max*gemv_scr, assign_max*moe_scr)] */
+    id<MTLBuffer>         d_tile_e    = nil; /* [max(B_max*gemv_tile, assign_max*moe_tile)] */
+    id<MTLBuffer>         d_z_scar    = nil; /* [assign_max * 64] */
+    id<MTLBuffer>         d_z_e       = nil; /* [assign_max * 64] */
 
-    id<MTLBuffer>         d_x_in      = nil; /* [D] */
-    id<MTLBuffer>         d_x_norm    = nil; /* [D] */
-    id<MTLBuffer>         d_sub_out   = nil; /* [D] */
-    id<MTLBuffer>         d_h_tmp     = nil; /* [4 * D] */
-    id<MTLBuffer>         d_hc_inj    = nil; /* [4] dedicated per-sublayer HC injection weights */
-    id<MTLBuffer>         d_work_a    = nil;
-    id<MTLBuffer>         d_work_b    = nil;
-    id<MTLBuffer>         d_work_c    = nil;
-    id<MTLBuffer>         d_work_d    = nil;
-    id<MTLBuffer>         d_work_e    = nil;
+    id<MTLBuffer>         d_x_in      = nil; /* [B_max * D] */
+    id<MTLBuffer>         d_x_norm    = nil; /* [B_max * D] */
+    id<MTLBuffer>         d_sub_out   = nil; /* [B_max * D] */
+    id<MTLBuffer>         d_h_tmp     = nil; /* [B_max * 4 * D] */
+    id<MTLBuffer>         d_hc_inj    = nil; /* [B_max * 4] dedicated per-sublayer HC injection weights */
+    id<MTLBuffer>         d_work_a    = nil; /* [B_max * max_work_dim] */
+    id<MTLBuffer>         d_work_b    = nil; /* [B_max * max_work_dim] */
+    id<MTLBuffer>         d_work_c    = nil; /* [B_max * max_work_dim] */
+    id<MTLBuffer>         d_work_d    = nil; /* [B_max * max_work_dim] */
+    id<MTLBuffer>         d_work_e    = nil; /* [B_max * max_work_dim] */
     id<MTLBuffer>         d_work_sc   = nil; /* [D + 2*max_sc_kv_out + max_sc_hd + 2*SCAR_QW4_MAX_BIORTH_SLOTS^2] */
-    id<MTLBuffer>         d_uscar_tmp = nil; /* [D] */
+    id<MTLBuffer>         d_uscar_tmp = nil; /* [B_max * D] */
     id<MTLBuffer>         d_uscar_hits = nil; /* [1] uint32_t */
-    id<MTLBuffer>         d_engram_cat = nil; /* [e_dim] */
+    id<MTLBuffer>         d_engram_cat = nil; /* [B_max * max_e_dim] */
 
-    id<MTLBuffer>         d_moe_scores   = nil; /* [E] */
-    id<MTLBuffer>         d_moe_topk_ids = nil; /* [8] */
-    id<MTLBuffer>         d_moe_topk_w   = nil; /* [9]: topk_w[0..7] + shared_gate[8] */
-    id<MTLBuffer>         d_moe_gu       = nil; /* [8 * 2 * max_inter] */
-    id<MTLBuffer>         d_moe_act      = nil; /* [8 * max_inter] */
-    id<MTLBuffer>         d_moe_exp_out  = nil; /* [8 * D] */
-    id<MTLBuffer>         d_moe_sh_out   = nil; /* [D] */
+    id<MTLBuffer>         d_moe_scores     = nil; /* [B_max * E] */
+    id<MTLBuffer>         d_moe_topk_ids   = nil; /* [B_max * 8] */
+    id<MTLBuffer>         d_moe_topk_w     = nil; /* [B_max * 8] (clean stride 8!) */
+    id<MTLBuffer>         d_moe_sh_gate    = nil; /* [B_max] dedicated shared gate (zero 128B cache-line sharing!) */
+    id<MTLBuffer>         d_moe_gu         = nil; /* [assign_max * 2 * max_inter] */
+    id<MTLBuffer>         d_moe_act        = nil; /* [assign_max * max_inter] */
+    id<MTLBuffer>         d_moe_exp_out    = nil; /* [assign_max * D] */
+    id<MTLBuffer>         d_moe_sh_out     = nil; /* [B_max * D] */
+    id<MTLBuffer>         d_moe_chunks     = nil; /* [SCAR_QW4_MOE_MAX_ASSIGN] ScarGpuMoeGemmChunk */
+    id<MTLBuffer>         d_moe_assign_eid = nil; /* [SCAR_QW4_MOE_MAX_ASSIGN] uint32_t */
+    id<MTLBuffer>         d_moe_assign_tok = nil; /* [SCAR_QW4_MOE_MAX_ASSIGN] uint32_t */
+    id<MTLBuffer>         d_moe_assign_dst = nil; /* [SCAR_QW4_MOE_MAX_ASSIGN] uint32_t */
+    id<MTLBuffer>         d_moe_meta       = nil; /* [2] uint32_t: total_assign, num_chunks */
+    id<MTLBuffer>         d_moe_indirect   = nil; /* [SCAR_QW4_MOE_IND_COUNT] ScarGpuIndirectArgs */
 
     id<MTLBuffer>         d_logits        = nil; /* [V] */
     id<MTLBuffer>         d_logits_work   = nil; /* [V] */
@@ -639,6 +685,8 @@ static void qw4_encode_block_gemv(
     [enc setBuffer:eng->d_x_rot offset:0 atIndex:8];
     [enc setBuffer:eng->d_tile_e offset:0 atIndex:9];
     [enc setBytes:&ep length:sizeof(ep) atIndex:10];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:11];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:12];
     [enc setBuffer:eng->d_dummy offset:0 atIndex:14];
     [enc setBuffer:eng->d_dummy offset:0 atIndex:15];
     [enc setBuffer:eng->d_dummy offset:0 atIndex:16];
@@ -658,6 +706,7 @@ static void qw4_encode_block_gemv(
         [enc setBuffer:eng->d_z_scar offset:0 atIndex:7];
         [enc setBuffer:eng->d_z_e offset:0 atIndex:8];
         [enc setBytes:&ep length:sizeof(ep) atIndex:9];
+        [enc setBuffer:eng->d_dummy offset:0 atIndex:11];
         [enc setBuffer:eng->d_dummy offset:0 atIndex:14];
         [enc setBuffer:eng->d_dummy offset:0 atIndex:15];
         [enc setBuffer:eng->d_dummy offset:0 atIndex:16];
@@ -686,6 +735,104 @@ static void qw4_encode_block_gemv(
     [enc setBuffer:eng->d_dummy offset:0 atIndex:15];
     [enc setBuffer:eng->d_dummy offset:0 atIndex:16];
     [enc dispatchThreadgroups:MTLSizeMake(row_tgs, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
+}
+
+/* Wave C: Batched weight-reusing Block-GEMM for dense & shared projections (B <= SCAR_QW4_PREFILL_MAX_BATCH). */
+static void qw4_encode_block_gemm(
+    ScarQw4MetalEngine* eng,
+    id<MTLComputeCommandEncoder> enc,
+    const Qw4MtlMatSlot& mat,
+    id<MTLBuffer> x_buf,
+    NSUInteger x_off,
+    id<MTLBuffer> y_buf,
+    NSUInteger y_off,
+    uint32_t batch_size,
+    uint32_t y_stride
+) {
+    if (batch_size <= 1u) {
+        qw4_encode_block_gemv(eng, enc, mat, x_buf, x_off, y_buf, y_off);
+        return;
+    }
+    const uint32_t padded_cols = mat.gp.blocks_per_row << 6;
+    const uint32_t n_tiles     = qw4_gemv_num_tiles(mat.gp);
+    const uint32_t tile_w      = scar_core_qw4_gemv_tile_w(mat.gp.subflags2d, mat.gp.fwht_width);
+    const NSUInteger prep_tg   = (tile_w <= 64u)
+        ? scar_metal_clamped_tg(eng->pso_prep_tiles, 64u)
+        : scar_metal_clamped_tg_256(eng->pso_prep_tiles);
+
+    ScarGpuQw4ElemParams ep = {};
+    ep.dim        = padded_cols;
+    ep.group_dim  = n_tiles;
+    ep.mode       = 0u;
+    ep.aux0       = batch_size;
+    ep.aux1       = mat.cols;
+    ep.num_groups = 0u;
+
+    [enc setComputePipelineState:eng->pso_prep_tiles];
+    [enc setBytes:&mat.gp length:sizeof(mat.gp) atIndex:0];
+    [enc setBuffer:mat.buf offset:mat.rel_off atIndex:1];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:2];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
+    [enc setBuffer:x_buf offset:x_off atIndex:4];
+    [enc setBuffer:eng->d_signs64 offset:0 atIndex:5];
+    [enc setBuffer:eng->d_x_col_m offset:0 atIndex:6];
+    [enc setBuffer:eng->d_x_col_e offset:0 atIndex:7];
+    [enc setBuffer:eng->d_x_rot offset:0 atIndex:8];
+    [enc setBuffer:eng->d_tile_e offset:0 atIndex:9];
+    [enc setBytes:&ep length:sizeof(ep) atIndex:10];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:11];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:12];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:14];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:15];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:16];
+    [enc dispatchThreadgroups:MTLSizeMake(n_tiles, batch_size, 1)
+        threadsPerThreadgroup:MTLSizeMake(prep_tg, 1, 1)];
+
+    if (mat.gp.scar_rank > 0u) {
+        [enc setComputePipelineState:eng->pso_prep_scar];
+        [enc setBytes:&mat.gp length:sizeof(mat.gp) atIndex:0];
+        [enc setBuffer:mat.buf offset:mat.rel_off atIndex:1];
+        [enc setBuffer:eng->d_dummy offset:0 atIndex:2];
+        [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
+        [enc setBuffer:eng->d_x_col_m offset:0 atIndex:4];
+        [enc setBuffer:eng->d_x_col_e offset:0 atIndex:5];
+        [enc setBuffer:eng->d_tile_e offset:0 atIndex:6];
+        [enc setBuffer:eng->d_z_scar offset:0 atIndex:7];
+        [enc setBuffer:eng->d_z_e offset:0 atIndex:8];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:9];
+        [enc setBuffer:eng->d_dummy offset:0 atIndex:11];
+        [enc setBuffer:eng->d_dummy offset:0 atIndex:14];
+        [enc setBuffer:eng->d_dummy offset:0 atIndex:15];
+        [enc setBuffer:eng->d_dummy offset:0 atIndex:16];
+        [enc dispatchThreadgroups:MTLSizeMake(mat.gp.scar_rank, batch_size, 1)
+            threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg(eng->pso_prep_scar, 128u), 1, 1)];
+    }
+
+    ep.aux1 = (y_stride > 0u) ? y_stride : mat.rows;
+    const uint32_t row_tgs    = std::min((mat.rows + 3u) / 4u, 32768u);
+    const uint32_t num_chunks = (batch_size + SCAR_QW4_GEMM_TM - 1u) / SCAR_QW4_GEMM_TM;
+    [enc setComputePipelineState:eng->pso_block_gemm];
+    [enc setBytes:&mat.gp length:sizeof(mat.gp) atIndex:0];
+    [enc setBuffer:mat.buf offset:mat.rel_off atIndex:1];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:2];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
+    [enc setBuffer:eng->d_x_col_m offset:0 atIndex:4];
+    [enc setBuffer:eng->d_x_col_e offset:0 atIndex:5];
+    [enc setBuffer:eng->d_x_rot offset:0 atIndex:6];
+    [enc setBuffer:eng->d_tile_e offset:0 atIndex:7];
+    [enc setBuffer:eng->d_z_scar offset:0 atIndex:8];
+    [enc setBuffer:eng->d_z_e offset:0 atIndex:9];
+    [enc setBuffer:eng->d_e8_lut offset:0 atIndex:10];
+    [enc setBuffer:eng->d_d4_lut offset:0 atIndex:11];
+    [enc setBuffer:y_buf offset:y_off atIndex:12];
+    [enc setBytes:&ep length:sizeof(ep) atIndex:13];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:14];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:15];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:16];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:17];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:18];
+    [enc dispatchThreadgroups:MTLSizeMake(row_tgs, num_chunks, 1)
         threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
 }
 
@@ -736,6 +883,8 @@ static void qw4_encode_moe_slot_gemv(
     [enc setBuffer:eng->d_x_rot offset:0 atIndex:8];
     [enc setBuffer:eng->d_tile_e offset:0 atIndex:9];
     [enc setBytes:&ep length:sizeof(ep) atIndex:10];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:11];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:12];
     [enc setBuffer:b1 offset:0 atIndex:14];
     [enc setBuffer:b2 offset:0 atIndex:15];
     [enc setBuffer:b3 offset:0 atIndex:16];
@@ -754,6 +903,7 @@ static void qw4_encode_moe_slot_gemv(
         [enc setBuffer:eng->d_z_scar offset:0 atIndex:7];
         [enc setBuffer:eng->d_z_e offset:0 atIndex:8];
         [enc setBytes:&ep length:sizeof(ep) atIndex:9];
+        [enc setBuffer:eng->d_dummy offset:0 atIndex:11];
         [enc setBuffer:b1 offset:0 atIndex:14];
         [enc setBuffer:b2 offset:0 atIndex:15];
         [enc setBuffer:b3 offset:0 atIndex:16];
@@ -785,6 +935,255 @@ static void qw4_encode_moe_slot_gemv(
         threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
 }
 
+/* Wave C: Grouped MoE batched dispatch (shared by Full ZC indirect & Budgeted MoE LRU direct sub-waves!). */
+static void qw4_encode_moe_grouped_gemm(
+    ScarQw4MetalEngine* eng,
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> blob_buf0,
+    NSUInteger blob_off0,
+    id<MTLBuffer> blob_buf1,
+    id<MTLBuffer> blob_buf2,
+    id<MTLBuffer> blob_buf3,
+    id<MTLBuffer> slots_buf,
+    uint32_t d_model,
+    uint32_t moe_inter,
+    uint32_t max_tiles_gu,
+    uint32_t max_tiles_dn,
+    uint32_t max_scar_gu,
+    uint32_t max_scar_dn,
+    bool use_indirect,
+    uint32_t direct_total_assign,
+    uint32_t direct_num_chunks,
+    id<MTLBuffer> norm_in
+) {
+    if (!use_indirect && (direct_total_assign == 0u || direct_num_chunks == 0u)) return;
+    id<MTLBuffer> b1 = (blob_buf1 != nil) ? blob_buf1 : eng->d_dummy;
+    id<MTLBuffer> b2 = (blob_buf2 != nil) ? blob_buf2 : eng->d_dummy;
+    id<MTLBuffer> b3 = (blob_buf3 != nil) ? blob_buf3 : eng->d_dummy;
+    const uint32_t ind_guard = use_indirect ? 1u : 0u;
+
+    ScarGpuBlockGemvParams dummy_gp = {};
+    const uint32_t gu_scr  = (uint32_t)SCAR_ALIGN64_U64((uint64_t)d_model);
+    const uint32_t gu_tstr = std::max(max_tiles_gu, 1u);
+    const uint32_t dn_scr  = (uint32_t)SCAR_ALIGN64_U64((uint64_t)moe_inter);
+    const uint32_t dn_tstr = std::max(max_tiles_dn, 1u);
+    const NSUInteger prep_tg = scar_metal_clamped_tg_256(eng->pso_prep_tiles);
+    const NSUInteger scar_tg = scar_metal_clamped_tg(eng->pso_prep_scar, 128u);
+    const NSUInteger act_tg  = scar_metal_clamped_tg_256(eng->pso_elem_op);
+    const uint32_t row_tgs_gu = std::min((2u * moe_inter + 3u) / 4u, 32768u);
+    const uint32_t row_tgs_dn = std::min((d_model + 3u) / 4u, 32768u);
+    const uint32_t act_tgs    = (uint32_t)(((NSUInteger)moe_inter + act_tg - 1u) / act_tg);
+
+    /* 1. Grouped MoE gate_up */
+    {
+        ScarGpuQw4ElemParams ep = {};
+        ep.dim        = gu_scr;
+        ep.group_dim  = gu_tstr;
+        ep.mode       = 5u;
+        ep.aux1       = d_model;
+        ep.num_groups = ind_guard;
+
+        [enc setComputePipelineState:eng->pso_prep_tiles];
+        [enc setBytes:&dummy_gp length:sizeof(dummy_gp) atIndex:0];
+        [enc setBuffer:blob_buf0 offset:blob_off0 atIndex:1];
+        [enc setBuffer:slots_buf offset:0 atIndex:2];
+        [enc setBuffer:eng->d_moe_assign_eid offset:0 atIndex:3];
+        [enc setBuffer:norm_in offset:0 atIndex:4];
+        [enc setBuffer:eng->d_signs64 offset:0 atIndex:5];
+        [enc setBuffer:eng->d_x_col_m offset:0 atIndex:6];
+        [enc setBuffer:eng->d_x_col_e offset:0 atIndex:7];
+        [enc setBuffer:eng->d_x_rot offset:0 atIndex:8];
+        [enc setBuffer:eng->d_tile_e offset:0 atIndex:9];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:10];
+        [enc setBuffer:eng->d_moe_assign_tok offset:0 atIndex:11];
+        [enc setBuffer:eng->d_moe_meta offset:0 atIndex:12];
+        [enc setBuffer:b1 offset:0 atIndex:14];
+        [enc setBuffer:b2 offset:0 atIndex:15];
+        [enc setBuffer:b3 offset:0 atIndex:16];
+        if (use_indirect) {
+            [enc dispatchThreadgroupsWithIndirectBuffer:eng->d_moe_indirect
+                                   indirectBufferOffset:(NSUInteger)(SCAR_QW4_MOE_IND_PREP_GU * sizeof(ScarGpuIndirectArgs))
+                                  threadsPerThreadgroup:MTLSizeMake(prep_tg, 1, 1)];
+        } else {
+            [enc dispatchThreadgroups:MTLSizeMake(gu_tstr, direct_total_assign, 1)
+                threadsPerThreadgroup:MTLSizeMake(prep_tg, 1, 1)];
+        }
+
+        if (max_scar_gu > 0u) {
+            [enc setComputePipelineState:eng->pso_prep_scar];
+            [enc setBytes:&dummy_gp length:sizeof(dummy_gp) atIndex:0];
+            [enc setBuffer:blob_buf0 offset:blob_off0 atIndex:1];
+            [enc setBuffer:slots_buf offset:0 atIndex:2];
+            [enc setBuffer:eng->d_moe_assign_eid offset:0 atIndex:3];
+            [enc setBuffer:eng->d_x_col_m offset:0 atIndex:4];
+            [enc setBuffer:eng->d_x_col_e offset:0 atIndex:5];
+            [enc setBuffer:eng->d_tile_e offset:0 atIndex:6];
+            [enc setBuffer:eng->d_z_scar offset:0 atIndex:7];
+            [enc setBuffer:eng->d_z_e offset:0 atIndex:8];
+            [enc setBytes:&ep length:sizeof(ep) atIndex:9];
+            [enc setBuffer:eng->d_moe_meta offset:0 atIndex:11];
+            [enc setBuffer:b1 offset:0 atIndex:14];
+            [enc setBuffer:b2 offset:0 atIndex:15];
+            [enc setBuffer:b3 offset:0 atIndex:16];
+            if (use_indirect) {
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->d_moe_indirect
+                                       indirectBufferOffset:(NSUInteger)(SCAR_QW4_MOE_IND_SCAR_GU * sizeof(ScarGpuIndirectArgs))
+                                      threadsPerThreadgroup:MTLSizeMake(scar_tg, 1, 1)];
+            } else {
+                [enc dispatchThreadgroups:MTLSizeMake(max_scar_gu, direct_total_assign, 1)
+                    threadsPerThreadgroup:MTLSizeMake(scar_tg, 1, 1)];
+            }
+        }
+
+        ep.mode = 1u;
+        ep.aux1 = 2u * moe_inter;
+        [enc setComputePipelineState:eng->pso_block_gemm];
+        [enc setBytes:&dummy_gp length:sizeof(dummy_gp) atIndex:0];
+        [enc setBuffer:blob_buf0 offset:blob_off0 atIndex:1];
+        [enc setBuffer:slots_buf offset:0 atIndex:2];
+        [enc setBuffer:eng->d_moe_chunks offset:0 atIndex:3];
+        [enc setBuffer:eng->d_x_col_m offset:0 atIndex:4];
+        [enc setBuffer:eng->d_x_col_e offset:0 atIndex:5];
+        [enc setBuffer:eng->d_x_rot offset:0 atIndex:6];
+        [enc setBuffer:eng->d_tile_e offset:0 atIndex:7];
+        [enc setBuffer:eng->d_z_scar offset:0 atIndex:8];
+        [enc setBuffer:eng->d_z_e offset:0 atIndex:9];
+        [enc setBuffer:eng->d_e8_lut offset:0 atIndex:10];
+        [enc setBuffer:eng->d_d4_lut offset:0 atIndex:11];
+        [enc setBuffer:eng->d_moe_gu offset:0 atIndex:12];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:13];
+        [enc setBuffer:b1 offset:0 atIndex:14];
+        [enc setBuffer:b2 offset:0 atIndex:15];
+        [enc setBuffer:b3 offset:0 atIndex:16];
+        [enc setBuffer:eng->d_moe_assign_dst offset:0 atIndex:17];
+        [enc setBuffer:eng->d_moe_meta offset:0 atIndex:18];
+        if (use_indirect) {
+            [enc dispatchThreadgroupsWithIndirectBuffer:eng->d_moe_indirect
+                                   indirectBufferOffset:(NSUInteger)(SCAR_QW4_MOE_IND_GU * sizeof(ScarGpuIndirectArgs))
+                                  threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
+        } else {
+            [enc dispatchThreadgroups:MTLSizeMake(row_tgs_gu, direct_num_chunks, 1)
+                threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
+        }
+    }
+
+    /* 2. C^1 gated mul across all sorted assignments */
+    {
+        ScarGpuQw4ElemParams ep = {};
+        ep.dim        = moe_inter;
+        ep.mode       = 1u;
+        ep.num_groups = ind_guard;
+        [enc setComputePipelineState:eng->pso_elem_op];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:0];
+        [enc setBuffer:eng->d_moe_gu offset:0 atIndex:1];
+        [enc setBuffer:eng->d_dummy offset:0 atIndex:2];
+        [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
+        [enc setBuffer:eng->d_moe_act offset:0 atIndex:4];
+        [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
+        [enc setBuffer:eng->d_moe_meta offset:0 atIndex:6];
+        if (use_indirect) {
+            [enc dispatchThreadgroupsWithIndirectBuffer:eng->d_moe_indirect
+                                   indirectBufferOffset:(NSUInteger)(SCAR_QW4_MOE_IND_ACT * sizeof(ScarGpuIndirectArgs))
+                                  threadsPerThreadgroup:MTLSizeMake(act_tg, 1, 1)];
+        } else {
+            [enc dispatchThreadgroups:MTLSizeMake(act_tgs, direct_total_assign, 1)
+                threadsPerThreadgroup:MTLSizeMake(act_tg, 1, 1)];
+        }
+    }
+
+    /* 3. Grouped MoE down (scatters directly to d_moe_exp_out[assign_dst[a] * D], zero atomics!) */
+    {
+        ScarGpuQw4ElemParams ep = {};
+        ep.dim        = dn_scr;
+        ep.group_dim  = dn_tstr;
+        ep.mode       = 2u;
+        ep.aux1       = moe_inter;
+        ep.num_groups = ind_guard;
+
+        [enc setComputePipelineState:eng->pso_prep_tiles];
+        [enc setBytes:&dummy_gp length:sizeof(dummy_gp) atIndex:0];
+        [enc setBuffer:blob_buf0 offset:blob_off0 atIndex:1];
+        [enc setBuffer:slots_buf offset:0 atIndex:2];
+        [enc setBuffer:eng->d_moe_assign_eid offset:0 atIndex:3];
+        [enc setBuffer:eng->d_moe_act offset:0 atIndex:4];
+        [enc setBuffer:eng->d_signs64 offset:0 atIndex:5];
+        [enc setBuffer:eng->d_x_col_m offset:0 atIndex:6];
+        [enc setBuffer:eng->d_x_col_e offset:0 atIndex:7];
+        [enc setBuffer:eng->d_x_rot offset:0 atIndex:8];
+        [enc setBuffer:eng->d_tile_e offset:0 atIndex:9];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:10];
+        [enc setBuffer:eng->d_dummy offset:0 atIndex:11];
+        [enc setBuffer:eng->d_moe_meta offset:0 atIndex:12];
+        [enc setBuffer:b1 offset:0 atIndex:14];
+        [enc setBuffer:b2 offset:0 atIndex:15];
+        [enc setBuffer:b3 offset:0 atIndex:16];
+        if (use_indirect) {
+            [enc dispatchThreadgroupsWithIndirectBuffer:eng->d_moe_indirect
+                                   indirectBufferOffset:(NSUInteger)(SCAR_QW4_MOE_IND_PREP_DN * sizeof(ScarGpuIndirectArgs))
+                                  threadsPerThreadgroup:MTLSizeMake(prep_tg, 1, 1)];
+        } else {
+            [enc dispatchThreadgroups:MTLSizeMake(dn_tstr, direct_total_assign, 1)
+                threadsPerThreadgroup:MTLSizeMake(prep_tg, 1, 1)];
+        }
+
+        if (max_scar_dn > 0u) {
+            [enc setComputePipelineState:eng->pso_prep_scar];
+            [enc setBytes:&dummy_gp length:sizeof(dummy_gp) atIndex:0];
+            [enc setBuffer:blob_buf0 offset:blob_off0 atIndex:1];
+            [enc setBuffer:slots_buf offset:0 atIndex:2];
+            [enc setBuffer:eng->d_moe_assign_eid offset:0 atIndex:3];
+            [enc setBuffer:eng->d_x_col_m offset:0 atIndex:4];
+            [enc setBuffer:eng->d_x_col_e offset:0 atIndex:5];
+            [enc setBuffer:eng->d_tile_e offset:0 atIndex:6];
+            [enc setBuffer:eng->d_z_scar offset:0 atIndex:7];
+            [enc setBuffer:eng->d_z_e offset:0 atIndex:8];
+            [enc setBytes:&ep length:sizeof(ep) atIndex:9];
+            [enc setBuffer:eng->d_moe_meta offset:0 atIndex:11];
+            [enc setBuffer:b1 offset:0 atIndex:14];
+            [enc setBuffer:b2 offset:0 atIndex:15];
+            [enc setBuffer:b3 offset:0 atIndex:16];
+            if (use_indirect) {
+                [enc dispatchThreadgroupsWithIndirectBuffer:eng->d_moe_indirect
+                                       indirectBufferOffset:(NSUInteger)(SCAR_QW4_MOE_IND_SCAR_DN * sizeof(ScarGpuIndirectArgs))
+                                      threadsPerThreadgroup:MTLSizeMake(scar_tg, 1, 1)];
+            } else {
+                [enc dispatchThreadgroups:MTLSizeMake(max_scar_dn, direct_total_assign, 1)
+                    threadsPerThreadgroup:MTLSizeMake(scar_tg, 1, 1)];
+            }
+        }
+
+        ep.aux1 = d_model;
+        [enc setComputePipelineState:eng->pso_block_gemm];
+        [enc setBytes:&dummy_gp length:sizeof(dummy_gp) atIndex:0];
+        [enc setBuffer:blob_buf0 offset:blob_off0 atIndex:1];
+        [enc setBuffer:slots_buf offset:0 atIndex:2];
+        [enc setBuffer:eng->d_moe_chunks offset:0 atIndex:3];
+        [enc setBuffer:eng->d_x_col_m offset:0 atIndex:4];
+        [enc setBuffer:eng->d_x_col_e offset:0 atIndex:5];
+        [enc setBuffer:eng->d_x_rot offset:0 atIndex:6];
+        [enc setBuffer:eng->d_tile_e offset:0 atIndex:7];
+        [enc setBuffer:eng->d_z_scar offset:0 atIndex:8];
+        [enc setBuffer:eng->d_z_e offset:0 atIndex:9];
+        [enc setBuffer:eng->d_e8_lut offset:0 atIndex:10];
+        [enc setBuffer:eng->d_d4_lut offset:0 atIndex:11];
+        [enc setBuffer:eng->d_moe_exp_out offset:0 atIndex:12];
+        [enc setBytes:&ep length:sizeof(ep) atIndex:13];
+        [enc setBuffer:b1 offset:0 atIndex:14];
+        [enc setBuffer:b2 offset:0 atIndex:15];
+        [enc setBuffer:b3 offset:0 atIndex:16];
+        [enc setBuffer:eng->d_moe_assign_dst offset:0 atIndex:17];
+        [enc setBuffer:eng->d_moe_meta offset:0 atIndex:18];
+        if (use_indirect) {
+            [enc dispatchThreadgroupsWithIndirectBuffer:eng->d_moe_indirect
+                                   indirectBufferOffset:(NSUInteger)(SCAR_QW4_MOE_IND_DN * sizeof(ScarGpuIndirectArgs))
+                                  threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
+        } else {
+            [enc dispatchThreadgroups:MTLSizeMake(row_tgs_dn, direct_num_chunks, 1)
+                threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
+        }
+    }
+}
+
 static void qw4_encode_raw_f16_gemv(
     ScarQw4MetalEngine* eng,
     id<MTLComputeCommandEncoder> enc,
@@ -813,15 +1212,53 @@ static void qw4_encode_raw_f16_gemv(
         threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
 }
 
+static void qw4_encode_raw_f16_gemm(
+    ScarQw4MetalEngine* eng,
+    id<MTLComputeCommandEncoder> enc,
+    const Qw4MtlRawSlot& w,
+    id<MTLBuffer> x_buf,
+    id<MTLBuffer> y_buf,
+    NSUInteger y_off,
+    uint32_t batch_size,
+    uint32_t y_stride,
+    uint32_t mode,      /* 0=raw, 1=c1_logistic, 2=c1_x_logistic, 3=2*c1_logistic */
+    uint32_t use_alpha, /* 1 to apply 2^E pre-activation scaling by alpha */
+    float alpha
+) {
+    if (batch_size <= 1u) {
+        qw4_encode_raw_f16_gemv(eng, enc, w, x_buf, y_buf, y_off, mode, use_alpha, alpha);
+        return;
+    }
+    const uint32_t use_vec4 = ((((uint64_t)w.rel_off & 7ULL) == 0ULL) && ((w.cols & 3u) == 0u)) ? 1u : 0u;
+    ScarGpuQw4ElemParams ep = {};
+    ep.dim        = w.rows;
+    ep.group_dim  = w.cols;
+    ep.num_groups = batch_size;
+    ep.mode       = mode;
+    ep.aux0       = (use_alpha ? 1u : 0u) | (use_vec4 ? 2u : 0u);
+    ep.aux1       = (y_stride > 0u) ? y_stride : w.rows;
+    ep.alpha      = alpha;
+    const uint32_t row_tgs    = std::min((w.rows + 3u) / 4u, 32768u);
+    const uint32_t num_chunks = (batch_size + SCAR_QW4_RAW_GEMM_TM - 1u) / SCAR_QW4_RAW_GEMM_TM;
+    [enc setComputePipelineState:eng->pso_raw_f16_gemm];
+    [enc setBuffer:w.buf offset:w.rel_off atIndex:0];
+    [enc setBuffer:x_buf offset:0 atIndex:1];
+    [enc setBuffer:y_buf offset:y_off atIndex:2];
+    [enc setBytes:&ep length:sizeof(ep) atIndex:3];
+    [enc dispatchThreadgroups:MTLSizeMake(row_tgs, num_chunks, 1)
+        threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
+}
+
 static void qw4_encode_moe_shared_gate(
     ScarQw4MetalEngine* eng,
     id<MTLComputeCommandEncoder> enc,
     const Qw4MtlLayer& ly,
-    id<MTLBuffer> norm_in
+    id<MTLBuffer> norm_in,
+    uint32_t batch_size = 1u
 ) {
     if (ly.moe_has_shared != 0u && ly.moe_shared_gate.present) {
-        qw4_encode_raw_f16_gemv(eng, enc, ly.moe_shared_gate, norm_in,
-                                eng->d_moe_topk_w, 8u * sizeof(float), 1u, 0u, 1.0f);
+        qw4_encode_raw_f16_gemm(eng, enc, ly.moe_shared_gate, norm_in,
+                                eng->d_moe_sh_gate, 0u, batch_size, 1u, 1u, 0u, 1.0f);
     }
 }
 
@@ -830,16 +1267,19 @@ static void qw4_encode_moe_shared_body(
     ScarQw4MetalEngine* eng,
     id<MTLComputeCommandEncoder> enc,
     const Qw4MtlLayer& ly,
-    id<MTLBuffer> norm_in
+    id<MTLBuffer> norm_in,
+    uint32_t batch_size = 1u
 ) {
     if (ly.moe_has_shared == 0u) return;
-    qw4_encode_block_gemv(eng, enc, ly.moe_sh_mats[0], norm_in, 0u, eng->d_moe_gu, 0u);
-    qw4_encode_block_gemv(eng, enc, ly.moe_sh_mats[1], norm_in, 0u, eng->d_moe_gu,
-                          (NSUInteger)((size_t)ly.moe_sh_inter * sizeof(float)));
+    const uint32_t gu_stride = 2u * ly.moe_sh_inter;
+    qw4_encode_block_gemm(eng, enc, ly.moe_sh_mats[0], norm_in, 0u, eng->d_moe_gu, 0u, batch_size, gu_stride);
+    qw4_encode_block_gemm(eng, enc, ly.moe_sh_mats[1], norm_in, 0u, eng->d_moe_gu,
+                          (NSUInteger)((size_t)ly.moe_sh_inter * sizeof(float)), batch_size, gu_stride);
     {
         ScarGpuQw4ElemParams ep = {};
-        ep.dim  = ly.moe_sh_inter;
-        ep.mode = 1u;
+        ep.dim        = ly.moe_sh_inter;
+        ep.mode       = 1u;
+        ep.num_groups = 0u;
         NSUInteger e_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
         [enc setComputePipelineState:eng->pso_elem_op];
         [enc setBytes:&ep length:sizeof(ep) atIndex:0];
@@ -847,10 +1287,12 @@ static void qw4_encode_moe_shared_body(
         [enc setBuffer:eng->d_dummy offset:0 atIndex:2];
         [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
         [enc setBuffer:eng->d_moe_act offset:0 atIndex:4];
-        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)ly.moe_sh_inter + e_tg - 1u) / e_tg, 1, 1)
+        [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
+        [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
+        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)ly.moe_sh_inter + e_tg - 1u) / e_tg, batch_size, 1)
             threadsPerThreadgroup:MTLSizeMake(e_tg, 1, 1)];
     }
-    qw4_encode_block_gemv(eng, enc, ly.moe_sh_mats[2], eng->d_moe_act, 0u, eng->d_moe_sh_out, 0u);
+    qw4_encode_block_gemm(eng, enc, ly.moe_sh_mats[2], eng->d_moe_act, 0u, eng->d_moe_sh_out, 0u, batch_size, eng->info.d_model);
 }
 
 /* Advise POSIX_MADV_RANDOM strictly on page-aligned interior byte ranges of routed MoE slabs
@@ -964,35 +1406,6 @@ static int qw4_pread_exact(int fd, void* dst, size_t len, size_t off, size_t fil
     return 0;
 }
 
-/* Plain-C miss job executed in parallel via dispatch_apply_f (ZERO ObjC/ARC calls in workers!). */
-struct Qw4MoeMissJob {
-    int                  io_fd;
-    size_t               file_len;
-    uint8_t*             dst_gu;
-    uint8_t*             dst_dn;
-    size_t               gu_off;
-    size_t               dn_off;
-    uint32_t             gu_len;
-    uint32_t             dn_len;
-    uint64_t             down_rel;
-    uint64_t             slot_stride;
-    uint32_t             eid;
-    uint32_t             key;
-    uint32_t             slot;
-    uint32_t             pool_idx;
-    uint64_t             local_off;
-    uint32_t             d_model;
-    uint32_t             moe_inter;
-    uint32_t             scratch_stride;
-    uint32_t             tile_stride;
-    int                  verify_crc;
-    bool                 need_validate;
-    /* Worker outputs (committed serially by main thread in Phase C) */
-    int                  ok;
-    ScarGpuMoeExpertSlot gu_slot;
-    ScarGpuMoeExpertSlot dn_slot;
-};
-
 static void qw4_moe_miss_worker_one(Qw4MoeMissJob* j) {
     j->ok = 0;
     /* Fast path: 1 contiguous pread when down immediately follows 64B-aligned gate_up on disk! */
@@ -1028,48 +1441,40 @@ static void qw4_moe_miss_dispatch_fn(void* ctx, size_t idx) {
     qw4_moe_miss_worker_one(&jobs[idx]);
 }
 
-/* 3-Phase Atomic Pin-Safe S3-FIFO-MoE + Parallel pread() + Exact Dead-Expert Skip (0.0-ULP):
- *   0. Filter active Tsallis-1.5 experts (isfinite && w > 0), compact d_moe_topk_w[0..K_eff-1] (preserving [8]!).
- *   A. Serial pin hits + deduplicated victim reservation (detaching evicted keys immediately).
- *   B. Parallel dispatch_apply_f pread_exact + lazy Law-1 validation directly in L2-hot pool slots.
- *   C. Serial atomic commit (or rollback returning failed slots to free_stack) + dynamic active max_tiles/max_scar. */
-static int qw4_moe_lru_resolve_layer(
+/* Single-source 3-phase atomic pin-safe S3-FIFO-MoE loader for any unique expert set (1 <= num_uniq <= moe_lru_max_wave).
+ * Shared by single-token qw4_moe_lru_resolve_layer AND batched prefill sub-waves (zero duplication!). */
+static int qw4_moe_lru_load_expert_set(
     ScarQw4MetalEngine* eng,
     uint32_t layer_idx,
     Qw4MtlLayer& ly,
-    uint32_t K,
-    uint32_t* out_k_eff,
+    const uint32_t* uniq_eids,
+    uint32_t num_uniq,
     uint32_t* out_max_tiles_gu,
     uint32_t* out_max_tiles_dn,
     uint32_t* out_max_scar_gu,
     uint32_t* out_max_scar_dn
 ) {
-    if (out_k_eff != nullptr) *out_k_eff = 0u;
     if (out_max_tiles_gu != nullptr) *out_max_tiles_gu = 1u;
     if (out_max_tiles_dn != nullptr) *out_max_tiles_dn = 1u;
     if (out_max_scar_gu  != nullptr) *out_max_scar_gu  = 0u;
     if (out_max_scar_dn  != nullptr) *out_max_scar_dn  = 0u;
 
     if (eng == nullptr || !eng->moe_lru_enabled || eng->d_moe_active_slots == nil ||
-        eng->d_moe_topk_ids == nil || eng->d_moe_topk_w == nil) {
+        uniq_eids == nullptr || num_uniq == 0u || num_uniq > eng->moe_lru_max_wave) {
         return -1;
     }
     const int io_fd = (eng->moe_io_fd >= 0) ? eng->moe_io_fd : eng->qw4_zc.fd;
     if (io_fd < 0) return -1;
 
     Qw4MoeLruCache& lru = eng->moe_lru;
-    if (K == 0u || K > (uint32_t)SCAR_MOE_MAX_TOPK || K > lru.pool_slots ||
+    if (num_uniq > lru.pool_slots || num_uniq > (uint32_t)eng->moe_miss_jobs.size() ||
         lru.num_pools == 0u || lru.num_pools > (uint32_t)SCAR_METAL_MOE_MAX_POOLS ||
-        lru.slots_per_pool == 0u) {
-        return -1;
-    }
-    if (ly.moe_num_experts == 0u || ly.moe_num_experts != lru.num_experts ||
+        lru.slots_per_pool == 0u || ly.moe_num_experts == 0u ||
+        ly.moe_num_experts != lru.num_experts ||
         ly.moe_lru_experts.size() != (size_t)ly.moe_num_experts) {
         return -1;
     }
 
-    const uint32_t* topk_ids = static_cast<const uint32_t*>([eng->d_moe_topk_ids contents]);
-    float* topk_w = static_cast<float*>([eng->d_moe_topk_w contents]);
     ScarGpuMoeExpertSlot* act_slots = static_cast<ScarGpuMoeExpertSlot*>([eng->d_moe_active_slots contents]);
     uint8_t* pool_ptrs[SCAR_METAL_MOE_MAX_POOLS] = {nullptr, nullptr, nullptr, nullptr};
     for (uint32_t p = 0u; p < lru.num_pools; ++p) {
@@ -1077,50 +1482,24 @@ static int qw4_moe_lru_resolve_layer(
         pool_ptrs[p] = static_cast<uint8_t*>([eng->moe_lru_pool_bufs[p] contents]);
         if (pool_ptrs[p] == nullptr) return -1;
     }
-    if (topk_ids == nullptr || topk_w == nullptr || act_slots == nullptr) return -1;
+    if (act_slots == nullptr) return -1;
 
-    /* 0. Validate all K GPU-returned eids & filter exact Tsallis-1.5 dead experts (w <= 0 or non-finite) */
-    uint32_t act_eids[SCAR_MOE_MAX_TOPK];
-    uint32_t act_keys[SCAR_MOE_MAX_TOPK];
-    float    act_w[SCAR_MOE_MAX_TOPK];
-    uint32_t k_eff = 0u;
-    for (uint32_t k = 0u; k < K; ++k) {
-        const uint32_t eid = topk_ids[k];
-        if (eid >= ly.moe_num_experts) return -1;
-        const float w = topk_w[k];
-        if (scar_isfinite_f32(w) && w > 0.0f) {
-            const uint64_t key64 = (uint64_t)layer_idx * (uint64_t)lru.num_experts + (uint64_t)eid;
-            if (key64 >= (uint64_t)lru.expert_to_slot.size()) return -1;
-            act_eids[k_eff] = eid;
-            act_keys[k_eff] = (uint32_t)key64;
-            act_w[k_eff]    = w;
-            k_eff++;
-        }
-    }
-    /* Compact active weights into d_moe_topk_w[0..k_eff-1] and zero [k_eff..K-1] (NEVER touch [8]!) */
-    for (uint32_t k = 0u; k < k_eff; ++k) topk_w[k] = act_w[k];
-    for (uint32_t k = k_eff; k < K; ++k)  topk_w[k] = 0.0f;
-    if (out_k_eff != nullptr) *out_k_eff = k_eff;
-    if (k_eff == 0u) return 0;
-
-    /* Phase A: Pin hits & serially reserve deduplicated victim slots for unique misses */
+    /* Phase A: Fresh per-wave pin epoch -> pin hits & reserve deduplicated victims for misses */
     lru.cur_pin_epoch++;
     if (lru.cur_pin_epoch == 0ULL) {
         std::fill(lru.slot_pin_epoch.begin(), lru.slot_pin_epoch.end(), 0ULL);
         lru.cur_pin_epoch = 1ULL;
     }
 
-    for (uint32_t k = 0u; k < k_eff; ++k) {
-        const uint32_t key = act_keys[k];
-        const uint32_t s = lru.expert_to_slot[key];
+    for (uint32_t u = 0u; u < num_uniq; ++u) {
+        const uint32_t eid = uniq_eids[u];
+        if (eid >= ly.moe_num_experts) return -1;
+        const uint64_t key64 = (uint64_t)layer_idx * (uint64_t)lru.num_experts + (uint64_t)eid;
+        if (key64 >= (uint64_t)lru.expert_to_slot.size()) return -1;
+        const uint32_t s = lru.expert_to_slot[(size_t)key64];
         if (s != kQw4LruEmpty) {
-            if (s >= lru.pool_slots) return -1;
-            if (!ly.moe_lru_experts[act_eids[k]].validated) return -1;
-            bool dup_prev = false;
-            for (uint32_t j = 0u; j < k; ++j) {
-                if (act_keys[j] == key) { dup_prev = true; break; }
-            }
-            if (!dup_prev) {
+            if (s >= lru.pool_slots || !ly.moe_lru_experts[eid].validated) return -1;
+            if (lru.slot_pin_epoch[s] != lru.cur_pin_epoch) {
                 if (lru.slot_freq[s] < 3u) lru.slot_freq[s]++;
                 lru.slot_pin_epoch[s] = lru.cur_pin_epoch;
                 lru.cache_hits++;
@@ -1128,13 +1507,13 @@ static int qw4_moe_lru_resolve_layer(
         }
     }
 
-    Qw4MoeMissJob jobs[SCAR_MOE_MAX_TOPK];
+    Qw4MoeMissJob* jobs = eng->moe_miss_jobs.data();
     uint32_t num_misses = 0u;
     const int vc = eng->cfg.verify_crc ? 1 : 0;
 
-    for (uint32_t k = 0u; k < k_eff; ++k) {
-        const uint32_t eid = act_eids[k];
-        const uint32_t key = act_keys[k];
+    for (uint32_t u = 0u; u < num_uniq; ++u) {
+        const uint32_t eid = uniq_eids[u];
+        const uint32_t key = (uint32_t)((uint64_t)layer_idx * (uint64_t)lru.num_experts + (uint64_t)eid);
         if (lru.expert_to_slot[key] != kQw4LruEmpty) continue;
         bool already_queued = false;
         for (uint32_t j = 0u; j < num_misses; ++j) {
@@ -1151,18 +1530,13 @@ static int qw4_moe_lru_resolve_layer(
             (size_t)meta.gu_byte_len > eng->qw4_zc.file_len - meta.gu_file_off ||
             meta.dn_file_off > eng->qw4_zc.file_len ||
             (size_t)meta.dn_byte_len > eng->qw4_zc.file_len - meta.dn_file_off) {
-            /* Return any previously reserved slots cleanly before failing */
-            for (uint32_t r = 0u; r < num_misses; ++r) {
-                lru.free_stack.push_back(jobs[r].slot);
-            }
+            for (uint32_t r = 0u; r < num_misses; ++r) lru.free_stack.push_back(jobs[r].slot);
             return -1;
         }
 
         const uint32_t s = lru.reserve_victim_slot();
         if (s == kQw4LruEmpty || s >= lru.pool_slots) {
-            for (uint32_t r = 0u; r < num_misses; ++r) {
-                lru.free_stack.push_back(jobs[r].slot);
-            }
+            for (uint32_t r = 0u; r < num_misses; ++r) lru.free_stack.push_back(jobs[r].slot);
             return -1;
         }
         uint32_t pidx = 0u;
@@ -1173,9 +1547,7 @@ static int qw4_moe_lru_resolve_layer(
             lru.slot_stride > lru.pool_buf_bytes[pidx] - local_off ||
             local_off + down_rel64 > (uint64_t)UINT32_MAX) {
             lru.free_stack.push_back(s);
-            for (uint32_t r = 0u; r < num_misses; ++r) {
-                lru.free_stack.push_back(jobs[r].slot);
-            }
+            for (uint32_t r = 0u; r < num_misses; ++r) lru.free_stack.push_back(jobs[r].slot);
             return -1;
         }
         lru.slot_pin_epoch[s] = lru.cur_pin_epoch;
@@ -1199,13 +1571,13 @@ static int qw4_moe_lru_resolve_layer(
         jb.local_off      = local_off;
         jb.d_model        = eng->info.d_model;
         jb.moe_inter      = ly.moe_inter;
-        jb.scratch_stride = eng->gemv_scratch_stride;
-        jb.tile_stride    = eng->gemv_tile_stride;
+        jb.scratch_stride = eng->moe_gemm_scratch_stride;
+        jb.tile_stride    = eng->moe_gemm_tile_stride;
         jb.verify_crc     = vc;
         jb.need_validate  = !meta.validated;
     }
 
-    /* Phase B: Execute parallel pread + lazy Law-1 validation (inline for M==1, GCD for M>1) */
+    /* Phase B: Parallel pread + lazy Law-1 validation (inline for M==1, GCD for M>1) */
     if (num_misses == 1u) {
         qw4_moe_miss_worker_one(&jobs[0]);
     } else if (num_misses > 1u) {
@@ -1242,12 +1614,12 @@ static int qw4_moe_lru_resolve_layer(
     }
     if (any_err) return -1;
 
-    /* Populate d_moe_active_slots[0..2*k_eff-1] & compute tight per-dispatch max_tiles/max_scar */
+    /* Populate d_moe_active_slots[0..2*num_uniq-1] & compute tight per-wave max_tiles/max_scar */
     uint32_t eff_tiles_gu = 1u, eff_tiles_dn = 1u;
     uint32_t eff_scar_gu  = 0u, eff_scar_dn  = 0u;
-    for (uint32_t k = 0u; k < k_eff; ++k) {
-        const uint32_t eid = act_eids[k];
-        const uint32_t key = act_keys[k];
+    for (uint32_t u = 0u; u < num_uniq; ++u) {
+        const uint32_t eid = uniq_eids[u];
+        const uint32_t key = (uint32_t)((uint64_t)layer_idx * (uint64_t)lru.num_experts + (uint64_t)eid);
         const uint32_t s = lru.expert_to_slot[key];
         if (s == kQw4LruEmpty || s >= lru.pool_slots) return -1;
         const Qw4MtlLayer::Qw4MoeLruExpertMeta& meta = ly.moe_lru_experts[eid];
@@ -1258,13 +1630,13 @@ static int qw4_moe_lru_resolve_layer(
         const uint64_t down_rel64 = SCAR_ALIGN64_U64((uint64_t)meta.gu_byte_len);
         if (pidx >= lru.num_pools || local_off + down_rel64 > (uint64_t)UINT32_MAX) return -1;
 
-        act_slots[k * 2u + 0u]                 = meta.gu_slot;
-        act_slots[k * 2u + 0u].blob_rel_offset = (uint32_t)local_off;
-        act_slots[k * 2u + 0u].pool_idx        = pidx;
+        act_slots[u * 2u + 0u]                 = meta.gu_slot;
+        act_slots[u * 2u + 0u].blob_rel_offset = (uint32_t)local_off;
+        act_slots[u * 2u + 0u].pool_idx        = pidx;
 
-        act_slots[k * 2u + 1u]                 = meta.dn_slot;
-        act_slots[k * 2u + 1u].blob_rel_offset = (uint32_t)(local_off + down_rel64);
-        act_slots[k * 2u + 1u].pool_idx        = pidx;
+        act_slots[u * 2u + 1u]                 = meta.dn_slot;
+        act_slots[u * 2u + 1u].blob_rel_offset = (uint32_t)(local_off + down_rel64);
+        act_slots[u * 2u + 1u].pool_idx        = pidx;
 
         const uint32_t nt_gu = qw4_gemv_num_tiles(meta.gu_slot.gemv);
         const uint32_t nt_dn = qw4_gemv_num_tiles(meta.dn_slot.gemv);
@@ -1280,6 +1652,128 @@ static int qw4_moe_lru_resolve_layer(
     return 0;
 }
 
+/* Single-token MoE LRU layer resolver (delegates 3-phase pin/pread/commit to qw4_moe_lru_load_expert_set). */
+static int qw4_moe_lru_resolve_layer(
+    ScarQw4MetalEngine* eng,
+    uint32_t layer_idx,
+    Qw4MtlLayer& ly,
+    uint32_t K,
+    uint32_t* out_k_eff,
+    uint32_t* out_max_tiles_gu,
+    uint32_t* out_max_tiles_dn,
+    uint32_t* out_max_scar_gu,
+    uint32_t* out_max_scar_dn
+) {
+    if (out_k_eff != nullptr) *out_k_eff = 0u;
+    if (eng == nullptr || !eng->moe_lru_enabled || eng->d_moe_topk_ids == nil || eng->d_moe_topk_w == nil) {
+        return -1;
+    }
+    if (K == 0u || K > (uint32_t)SCAR_MOE_MAX_TOPK || K > eng->moe_lru.pool_slots) return -1;
+
+    const uint32_t* topk_ids = static_cast<const uint32_t*>([eng->d_moe_topk_ids contents]);
+    float* topk_w = static_cast<float*>([eng->d_moe_topk_w contents]);
+    if (topk_ids == nullptr || topk_w == nullptr) return -1;
+
+    uint32_t act_eids[SCAR_MOE_MAX_TOPK];
+    float    act_w[SCAR_MOE_MAX_TOPK];
+    uint32_t k_eff = 0u;
+    for (uint32_t k = 0u; k < K; ++k) {
+        const uint32_t eid = topk_ids[k];
+        if (eid >= ly.moe_num_experts) return -1;
+        const float w = topk_w[k];
+        if (scar_isfinite_f32(w) && w > 0.0f) {
+            act_eids[k_eff] = eid;
+            act_w[k_eff]    = w;
+            k_eff++;
+        }
+    }
+    for (uint32_t k = 0u; k < k_eff; ++k) topk_w[k] = act_w[k];
+    for (uint32_t k = k_eff; k < K; ++k)  topk_w[k] = 0.0f;
+    if (out_k_eff != nullptr) *out_k_eff = k_eff;
+    if (k_eff == 0u) return 0;
+
+    return qw4_moe_lru_load_expert_set(
+        eng, layer_idx, ly, act_eids, k_eff,
+        out_max_tiles_gu, out_max_tiles_dn, out_max_scar_gu, out_max_scar_dn);
+}
+
+/* Wave C: Host grouped MoE plan for Budgeted MoE LRU mode (hit-first ordering prevents intra-layer self-eviction!). */
+struct Qw4MoeBatchPlan {
+    uint32_t num_uniq = 0u;
+    uint32_t uniq_eids[SCAR_QW4_MOE_MAX_ASSIGN];
+    uint32_t uniq_start[SCAR_QW4_MOE_MAX_ASSIGN];
+    uint32_t uniq_cnt[SCAR_QW4_MOE_MAX_ASSIGN];
+    uint32_t assign_tok[SCAR_QW4_MOE_MAX_ASSIGN];
+    uint32_t assign_dst[SCAR_QW4_MOE_MAX_ASSIGN];
+};
+
+static int qw4_moe_lru_build_batch_plan(
+    ScarQw4MetalEngine* eng,
+    uint32_t layer_idx,
+    const Qw4MtlLayer& ly,
+    uint32_t B,
+    uint32_t K,
+    Qw4MoeBatchPlan* out_plan
+) {
+    if (eng == nullptr || out_plan == nullptr || eng->d_moe_topk_ids == nil || eng->d_moe_topk_w == nil) return -1;
+    out_plan->num_uniq = 0u;
+    if (B == 0u || B > SCAR_QW4_PREFILL_MAX_BATCH || K == 0u || K > (uint32_t)SCAR_MOE_MAX_TOPK) return -1;
+
+    const uint32_t* topk_ids = static_cast<const uint32_t*>([eng->d_moe_topk_ids contents]);
+    float* topk_w = static_cast<float*>([eng->d_moe_topk_w contents]);
+    if (topk_ids == nullptr || topk_w == nullptr) return -1;
+
+    struct Pair { uint32_t eid; uint32_t b; uint32_t k; };
+    Pair pairs[SCAR_QW4_MOE_MAX_ASSIGN];
+    uint32_t n_act = 0u;
+    for (uint32_t b = 0u; b < B; ++b) {
+        for (uint32_t k = 0u; k < K; ++k) {
+            const uint32_t eid = topk_ids[b * (uint32_t)SCAR_MOE_MAX_TOPK + k];
+            if (eid >= ly.moe_num_experts) return -1;
+            const float w = topk_w[b * (uint32_t)SCAR_MOE_MAX_TOPK + k];
+            if (scar_isfinite_f32(w) && w > 0.0f) {
+                pairs[n_act++] = { eid, b, k };
+            } else {
+                topk_w[b * (uint32_t)SCAR_MOE_MAX_TOPK + k] = 0.0f;
+            }
+        }
+    }
+    if (n_act == 0u) return 0;
+
+    /* Sort by (is_miss, eid, b, k): already-cached hits packed into Wave 0 first! */
+    const Qw4MoeLruCache& lru = eng->moe_lru;
+    const uint64_t layer_base = (uint64_t)layer_idx * (uint64_t)lru.num_experts;
+    auto is_miss = [&](uint32_t eid) -> int {
+        const uint64_t key = layer_base + (uint64_t)eid;
+        return (key < (uint64_t)lru.expert_to_slot.size() && lru.expert_to_slot[(size_t)key] != kQw4LruEmpty) ? 0 : 1;
+    };
+    std::sort(pairs, pairs + n_act, [&](const Pair& a, const Pair& c) {
+        int ma = is_miss(a.eid), mc = is_miss(c.eid);
+        if (ma != mc) return ma < mc;
+        if (a.eid != c.eid) return a.eid < c.eid;
+        if (a.b != c.b) return a.b < c.b;
+        return a.k < c.k;
+    });
+
+    uint32_t u = 0u;
+    uint32_t pos = 0u;
+    while (pos < n_act) {
+        const uint32_t eid = pairs[pos].eid;
+        const uint32_t st  = pos;
+        while (pos < n_act && pairs[pos].eid == eid) {
+            out_plan->assign_tok[pos] = pairs[pos].b;
+            out_plan->assign_dst[pos] = pairs[pos].b * K + pairs[pos].k;
+            pos++;
+        }
+        out_plan->uniq_eids[u]  = eid;
+        out_plan->uniq_start[u] = st;
+        out_plan->uniq_cnt[u]   = pos - st;
+        u++;
+    }
+    out_plan->num_uniq = u;
+    return 0;
+}
+
 static void qw4_encode_rms_2e(
     ScarQw4MetalEngine* eng,
     id<MTLComputeCommandEncoder> enc,
@@ -1289,7 +1783,9 @@ static void qw4_encode_rms_2e(
     uint32_t group_dim,
     uint32_t per_group_w,
     uint32_t add_one_w,
-    id<MTLBuffer> out_buf
+    id<MTLBuffer> out_buf,
+    NSUInteger x_off = 0u,
+    uint32_t batch_size = 1u
 ) {
     ScarGpuQw4ElemParams ep = {};
     ep.dim        = group_dim;
@@ -1300,33 +1796,38 @@ static void qw4_encode_rms_2e(
     ep.aux1       = add_one_w;
     [enc setComputePipelineState:eng->pso_elem_op];
     [enc setBytes:&ep length:sizeof(ep) atIndex:0];
-    [enc setBuffer:x_buf offset:0 atIndex:1];
+    [enc setBuffer:x_buf offset:x_off atIndex:1];
     if (ep.aux0 != 0u) [enc setBuffer:w_opt->buf offset:w_opt->rel_off atIndex:2];
     else               [enc setBuffer:eng->d_dummy offset:0 atIndex:2];
     [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
     [enc setBuffer:out_buf offset:0 atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake(num_groups, 1, 1)
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(num_groups, batch_size, 1)
         threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_elem_op), 1, 1)];
 }
 
 /* Unified Qwen4MoeTextGatedResidual encoder for ALL 81 HC blocks (attn_hc, mlp_hc, and root FINAL_HC).
- * Preserves d_h_state intact; outputs out_mixed[D] and optional out_inj_opt[4]. */
+ * Preserves h_buf intact; outputs out_mixed[B * D] and optional out_inj_opt[B * 4]. */
 static void qw4_encode_hc_mix_input(
     ScarQw4MetalEngine* eng,
     id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> h_buf,
+    NSUInteger h_off,
     const Qw4MtlRawSlot& hc_norm,
     const Qw4MtlRawSlot& hc_down,
     const Qw4MtlRawSlot& hc_up,
     const Qw4MtlRawSlot* hc_inject_opt,
     id<MTLBuffer> out_mixed,
-    id<MTLBuffer> out_inj_opt
+    id<MTLBuffer> out_inj_opt,
+    uint32_t batch_size = 1u
 ) {
     uint32_t D = eng->info.d_model;
-    qw4_encode_rms_2e(eng, enc, eng->d_h_state, &hc_norm, 4u, D, 1u, 1u, eng->d_h_tmp);
-    qw4_encode_raw_f16_gemv(eng, enc, hc_down, eng->d_h_tmp, eng->d_work_a, 0u, 2u, 1u, 0.25f);
-    qw4_encode_raw_f16_gemv(eng, enc, hc_up,   eng->d_work_a, eng->d_work_c, 0u, 0u, 0u, 1.0f);
+    qw4_encode_rms_2e(eng, enc, h_buf, &hc_norm, 4u, D, 1u, 1u, eng->d_h_tmp, h_off, batch_size);
+    qw4_encode_raw_f16_gemm(eng, enc, hc_down, eng->d_h_tmp, eng->d_work_a, 0u, batch_size, hc_down.rows, 2u, 1u, 0.25f);
+    qw4_encode_raw_f16_gemm(eng, enc, hc_up,   eng->d_work_a, eng->d_work_c, 0u, batch_size, hc_up.rows,   0u, 0u, 1.0f);
     if (hc_inject_opt != nullptr && hc_inject_opt->present && out_inj_opt != nil) {
-        qw4_encode_raw_f16_gemv(eng, enc, *hc_inject_opt, eng->d_h_tmp, out_inj_opt, 0u, 3u, 1u, 0.25f);
+        qw4_encode_raw_f16_gemm(eng, enc, *hc_inject_opt, eng->d_h_tmp, out_inj_opt, 0u, batch_size, 4u, 3u, 1u, 0.25f);
     }
     ScarGpuQw4ElemParams ep = {};
     ep.dim        = D;
@@ -1339,31 +1840,37 @@ static void qw4_encode_hc_mix_input(
     [enc setBuffer:eng->d_work_c offset:0 atIndex:2];
     [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
     [enc setBuffer:out_mixed offset:0 atIndex:4];
-    [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)D + e_tg - 1u) / e_tg, 1, 1)
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
+    [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)D + e_tg - 1u) / e_tg, batch_size, 1)
         threadsPerThreadgroup:MTLSizeMake(e_tg, 1, 1)];
 }
 
 struct Qw4MetalSharedCtx {
-    id<MTLDevice>               device            = nil;
-    id<MTLCommandQueue>         queue             = nil;
-    id<MTLLibrary>              lib               = nil;
-    id<MTLComputePipelineState> pso_embed         = nil;
-    id<MTLComputePipelineState> pso_prep_tiles    = nil;
-    id<MTLComputePipelineState> pso_prep_scar     = nil;
-    id<MTLComputePipelineState> pso_block_gemv    = nil;
-    id<MTLComputePipelineState> pso_raw_f16_gemv  = nil;
-    id<MTLComputePipelineState> pso_moe_route     = nil;
-    id<MTLComputePipelineState> pso_dn_conv       = nil;
-    id<MTLComputePipelineState> pso_dn_recur      = nil;
-    id<MTLComputePipelineState> pso_scache_update = nil;
-    id<MTLComputePipelineState> pso_scache_recall = nil;
-    id<MTLComputePipelineState> pso_engram_fuse   = nil;
-    id<MTLComputePipelineState> pso_elem_op       = nil;
-    id<MTLComputePipelineState> pso_sample_s1     = nil;
-    id<MTLComputePipelineState> pso_sample_s2     = nil;
-    id<MTLComputePipelineState> pso_sample_s3     = nil;
-    id<MTLComputePipelineState> pso_uscar_query   = nil;
-    bool                        ready             = false;
+    id<MTLDevice>               device             = nil;
+    id<MTLCommandQueue>         queue              = nil;
+    id<MTLLibrary>              lib                = nil;
+    id<MTLComputePipelineState> pso_embed          = nil;
+    id<MTLComputePipelineState> pso_prep_tiles     = nil;
+    id<MTLComputePipelineState> pso_prep_scar      = nil;
+    id<MTLComputePipelineState> pso_block_gemv     = nil;
+    id<MTLComputePipelineState> pso_block_gemm     = nil;
+    id<MTLComputePipelineState> pso_raw_f16_gemv   = nil;
+    id<MTLComputePipelineState> pso_raw_f16_gemm   = nil;
+    id<MTLComputePipelineState> pso_moe_route      = nil;
+    id<MTLComputePipelineState> pso_moe_group_sort = nil;
+    id<MTLComputePipelineState> pso_dn_conv        = nil;
+    id<MTLComputePipelineState> pso_dn_recur       = nil;
+    id<MTLComputePipelineState> pso_dn_recur_batch = nil;
+    id<MTLComputePipelineState> pso_scache_update  = nil;
+    id<MTLComputePipelineState> pso_scache_recall  = nil;
+    id<MTLComputePipelineState> pso_engram_fuse    = nil;
+    id<MTLComputePipelineState> pso_elem_op        = nil;
+    id<MTLComputePipelineState> pso_sample_s1      = nil;
+    id<MTLComputePipelineState> pso_sample_s2      = nil;
+    id<MTLComputePipelineState> pso_sample_s3      = nil;
+    id<MTLComputePipelineState> pso_uscar_query    = nil;
+    bool                        ready              = false;
 };
 
 static const Qw4MetalSharedCtx* qw4_get_shared_metal_ctx(void) {
@@ -1382,10 +1889,14 @@ static const Qw4MetalSharedCtx* qw4_get_shared_metal_ctx(void) {
                 @"k_qw4_gemv_prep_tiles",
                 @"k_qw4_gemv_prep_scar",
                 @"k_qw4_block_gemv",
+                @"k_qw4_block_gemm",
                 @"k_qw4_raw_f16_gemv",
+                @"k_qw4_raw_f16_gemm",
                 @"k_qw4_moe_route_tsallis15",
+                @"k_qw4_moe_group_sort",
                 @"k_qw4_deltanet_conv",
                 @"k_qw4_deltanet_recur",
+                @"k_qw4_deltanet_recur_batch",
                 @"k_qw4_scache_mh_update",
                 @"k_qw4_scache_mh_recall",
                 @"k_qw4_engram_fuse",
@@ -1399,27 +1910,33 @@ static const Qw4MetalSharedCtx* qw4_get_shared_metal_ctx(void) {
                 c->device, (const void*)&scar_qw4_metal_anchor_symbol, "ScarQw4Metal", req);
             if (c->lib == nil) { delete c; return; }
 
-            c->pso_embed         = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_embed_lookup", "ScarQw4Metal");
-            c->pso_prep_tiles    = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_gemv_prep_tiles", "ScarQw4Metal");
-            c->pso_prep_scar     = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_gemv_prep_scar", "ScarQw4Metal");
-            c->pso_block_gemv    = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_block_gemv", "ScarQw4Metal");
-            c->pso_raw_f16_gemv  = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_raw_f16_gemv", "ScarQw4Metal");
-            c->pso_moe_route     = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_moe_route_tsallis15", "ScarQw4Metal");
-            c->pso_dn_conv       = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_deltanet_conv", "ScarQw4Metal");
-            c->pso_dn_recur      = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_deltanet_recur", "ScarQw4Metal");
-            c->pso_scache_update = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_scache_mh_update", "ScarQw4Metal");
-            c->pso_scache_recall = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_scache_mh_recall", "ScarQw4Metal");
-            c->pso_engram_fuse   = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_engram_fuse", "ScarQw4Metal");
-            c->pso_elem_op       = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_elem_op", "ScarQw4Metal");
-            c->pso_sample_s1     = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_tsallis15_stage1", "ScarQw4Metal");
-            c->pso_sample_s2     = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_tsallis15_stage2", "ScarQw4Metal");
-            c->pso_sample_s3     = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_tsallis15_stage3", "ScarQw4Metal");
-            c->pso_uscar_query   = scar_metal_make_pso_common(c->device, c->lib, "k_uscar_v2_query_o1", "ScarQw4Metal");
+            c->pso_embed          = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_embed_lookup", "ScarQw4Metal");
+            c->pso_prep_tiles     = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_gemv_prep_tiles", "ScarQw4Metal");
+            c->pso_prep_scar      = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_gemv_prep_scar", "ScarQw4Metal");
+            c->pso_block_gemv     = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_block_gemv", "ScarQw4Metal");
+            c->pso_block_gemm     = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_block_gemm", "ScarQw4Metal");
+            c->pso_raw_f16_gemv   = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_raw_f16_gemv", "ScarQw4Metal");
+            c->pso_raw_f16_gemm   = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_raw_f16_gemm", "ScarQw4Metal");
+            c->pso_moe_route      = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_moe_route_tsallis15", "ScarQw4Metal");
+            c->pso_moe_group_sort = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_moe_group_sort", "ScarQw4Metal");
+            c->pso_dn_conv        = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_deltanet_conv", "ScarQw4Metal");
+            c->pso_dn_recur       = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_deltanet_recur", "ScarQw4Metal");
+            c->pso_dn_recur_batch = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_deltanet_recur_batch", "ScarQw4Metal");
+            c->pso_scache_update  = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_scache_mh_update", "ScarQw4Metal");
+            c->pso_scache_recall  = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_scache_mh_recall", "ScarQw4Metal");
+            c->pso_engram_fuse    = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_engram_fuse", "ScarQw4Metal");
+            c->pso_elem_op        = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_elem_op", "ScarQw4Metal");
+            c->pso_sample_s1      = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_tsallis15_stage1", "ScarQw4Metal");
+            c->pso_sample_s2      = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_tsallis15_stage2", "ScarQw4Metal");
+            c->pso_sample_s3      = scar_metal_make_pso_common(c->device, c->lib, "k_qw4_tsallis15_stage3", "ScarQw4Metal");
+            c->pso_uscar_query    = scar_metal_make_pso_common(c->device, c->lib, "k_uscar_v2_query_o1", "ScarQw4Metal");
 
             if (!c->pso_embed || !c->pso_prep_tiles || !c->pso_prep_scar || !c->pso_block_gemv ||
-                !c->pso_raw_f16_gemv || !c->pso_moe_route || !c->pso_dn_conv || !c->pso_dn_recur ||
-                !c->pso_scache_update || !c->pso_scache_recall || !c->pso_engram_fuse || !c->pso_elem_op ||
-                !c->pso_sample_s1 || !c->pso_sample_s2 || !c->pso_sample_s3 || !c->pso_uscar_query) {
+                !c->pso_block_gemm || !c->pso_raw_f16_gemv || !c->pso_raw_f16_gemm ||
+                !c->pso_moe_route || !c->pso_moe_group_sort || !c->pso_dn_conv || !c->pso_dn_recur ||
+                !c->pso_dn_recur_batch || !c->pso_scache_update || !c->pso_scache_recall ||
+                !c->pso_engram_fuse || !c->pso_elem_op || !c->pso_sample_s1 || !c->pso_sample_s2 ||
+                !c->pso_sample_s3 || !c->pso_uscar_query) {
                 delete c;
                 return;
             }
@@ -1433,25 +1950,29 @@ static const Qw4MetalSharedCtx* qw4_get_shared_metal_ctx(void) {
 static int qw4_load_psos(ScarQw4MetalEngine* eng) {
     const Qw4MetalSharedCtx* c = qw4_get_shared_metal_ctx();
     if (c == nullptr) return -1;
-    eng->device            = c->device;
-    eng->queue             = c->queue;
-    eng->lib               = c->lib;
-    eng->pso_embed         = c->pso_embed;
-    eng->pso_prep_tiles    = c->pso_prep_tiles;
-    eng->pso_prep_scar     = c->pso_prep_scar;
-    eng->pso_block_gemv    = c->pso_block_gemv;
-    eng->pso_raw_f16_gemv  = c->pso_raw_f16_gemv;
-    eng->pso_moe_route     = c->pso_moe_route;
-    eng->pso_dn_conv       = c->pso_dn_conv;
-    eng->pso_dn_recur      = c->pso_dn_recur;
-    eng->pso_scache_update = c->pso_scache_update;
-    eng->pso_scache_recall = c->pso_scache_recall;
-    eng->pso_engram_fuse   = c->pso_engram_fuse;
-    eng->pso_elem_op       = c->pso_elem_op;
-    eng->pso_sample_s1     = c->pso_sample_s1;
-    eng->pso_sample_s2     = c->pso_sample_s2;
-    eng->pso_sample_s3     = c->pso_sample_s3;
-    eng->pso_uscar_query   = c->pso_uscar_query;
+    eng->device             = c->device;
+    eng->queue              = c->queue;
+    eng->lib                = c->lib;
+    eng->pso_embed          = c->pso_embed;
+    eng->pso_prep_tiles     = c->pso_prep_tiles;
+    eng->pso_prep_scar      = c->pso_prep_scar;
+    eng->pso_block_gemv     = c->pso_block_gemv;
+    eng->pso_block_gemm     = c->pso_block_gemm;
+    eng->pso_raw_f16_gemv   = c->pso_raw_f16_gemv;
+    eng->pso_raw_f16_gemm   = c->pso_raw_f16_gemm;
+    eng->pso_moe_route      = c->pso_moe_route;
+    eng->pso_moe_group_sort = c->pso_moe_group_sort;
+    eng->pso_dn_conv        = c->pso_dn_conv;
+    eng->pso_dn_recur       = c->pso_dn_recur;
+    eng->pso_dn_recur_batch = c->pso_dn_recur_batch;
+    eng->pso_scache_update  = c->pso_scache_update;
+    eng->pso_scache_recall  = c->pso_scache_recall;
+    eng->pso_engram_fuse    = c->pso_engram_fuse;
+    eng->pso_elem_op        = c->pso_elem_op;
+    eng->pso_sample_s1      = c->pso_sample_s1;
+    eng->pso_sample_s2      = c->pso_sample_s2;
+    eng->pso_sample_s3      = c->pso_sample_s3;
+    eng->pso_uscar_query    = c->pso_uscar_query;
     return 0;
 }
 
@@ -1798,11 +2319,13 @@ int scar_qw4_metal_open(
         /* 6. Bind all model descriptors & build per-layer ScarGpuMoeExpertSlot[] / LRU metadata tables */
         eng->layers.resize(h->num_layers);
         const int vc = cfg.verify_crc ? 1 : 0;
-        uint32_t max_padded_cols = (uint32_t)SCAR_ALIGN64_U64(h->d_model);
-        uint32_t max_tiles_any   = max_padded_cols >> 6;
-        uint32_t max_work_dim    = h->d_model * 4u;
-        uint32_t max_moe_inter   = 64u;
-        uint32_t max_e_dim       = 64u;
+        uint32_t max_padded_cols     = (uint32_t)SCAR_ALIGN64_U64(h->d_model);
+        uint32_t max_tiles_any       = max_padded_cols >> 6;
+        uint32_t max_moe_padded_cols = max_padded_cols;
+        uint32_t max_moe_tiles_any   = max_tiles_any;
+        uint32_t max_work_dim        = h->d_model * 4u;
+        uint32_t max_moe_inter       = 64u;
+        uint32_t max_e_dim           = 64u;
         if (eng->has_engram) {
             uint64_t ed64 = (uint64_t)eng->eng_view.hdr.num_heads * (uint64_t)eng->eng_view.hdr.row_dim;
             if (ed64 == 0ULL || ed64 > (uint64_t)UINT32_MAX) goto fail;
@@ -2078,6 +2601,10 @@ int scar_qw4_metal_open(
                         if (i_al > max_padded_cols) max_padded_cols = i_al;
                         if ((d_al >> 6) > max_tiles_any) max_tiles_any = (d_al >> 6);
                         if ((i_al >> 6) > max_tiles_any) max_tiles_any = (i_al >> 6);
+                        if (d_al > max_moe_padded_cols) max_moe_padded_cols = d_al;
+                        if (i_al > max_moe_padded_cols) max_moe_padded_cols = i_al;
+                        if ((d_al >> 6) > max_moe_tiles_any) max_moe_tiles_any = (d_al >> 6);
+                        if ((i_al >> 6) > max_moe_tiles_any) max_moe_tiles_any = (i_al >> 6);
                     }
                     if (ly.moe_inter > max_moe_inter) max_moe_inter = ly.moe_inter;
                     if (ly.moe_sh_inter > max_moe_inter) max_moe_inter = ly.moe_sh_inter;
@@ -2377,7 +2904,16 @@ int scar_qw4_metal_open(
             }
         }
 
-        /* 8. Allocate fixed GPU global state & scratch buffers ONCE */
+        /* 8. Allocate fixed GPU global state & batched-prefill scratch buffers ONCE (delta_bytes == 0!) */
+        const size_t max_buf_len = (size_t)[eng->device maxBufferLength];
+        uint64_t total_scratch_bytes = 0ULL;
+        auto alloc_scratch = [&](size_t n_bytes) -> id<MTLBuffer> {
+            if (n_bytes == 0u || n_bytes > max_buf_len) return nil;
+            id<MTLBuffer> b = [eng->device newBufferWithLength:(NSUInteger)n_bytes options:shr];
+            if (b != nil) total_scratch_bytes += (uint64_t)n_bytes;
+            return b;
+        };
+
         uint32_t hc_tot = eng->info.hc_count * D;
         eng->d_h_state       = [eng->device newBufferWithLength:(NSUInteger)((size_t)hc_tot * sizeof(float)) options:shr];
         eng->d_recent_tokens = [eng->device newBufferWithLength:SCAR_QW4_RECENT_RING_CAP * sizeof(uint32_t) options:shr];
@@ -2388,64 +2924,103 @@ int scar_qw4_metal_open(
         eng->state_bytes      = state_bytes;
         eng->init_state_bytes = state_bytes;
 
-        eng->gemv_scratch_stride = max_padded_cols;
-        eng->gemv_tile_stride    = max_tiles_any;
+        eng->gemv_scratch_stride     = max_padded_cols;
+        eng->gemv_tile_stride        = max_tiles_any;
+        eng->moe_gemm_scratch_stride = max_moe_padded_cols;
+        eng->moe_gemm_tile_stride    = max_moe_tiles_any;
+        const uint32_t B_max = SCAR_QW4_PREFILL_MAX_BATCH;
         uint32_t k_max = std::max(h->moe_top_k, 1u);
         if (k_max > SCAR_MOE_MAX_TOPK) k_max = SCAR_MOE_MAX_TOPK;
+        const uint32_t assign_max = B_max * k_max;
 
-        eng->d_x_col_m = [eng->device newBufferWithLength:(NSUInteger)((size_t)k_max * max_padded_cols * sizeof(float)) options:shr];
-        eng->d_x_col_e = [eng->device newBufferWithLength:(NSUInteger)((size_t)k_max * max_padded_cols * sizeof(int32_t)) options:shr];
-        eng->d_x_rot   = [eng->device newBufferWithLength:(NSUInteger)((size_t)k_max * max_padded_cols * sizeof(float)) options:shr];
-        eng->d_tile_e  = [eng->device newBufferWithLength:(NSUInteger)((size_t)k_max * max_tiles_any * sizeof(int32_t)) options:shr];
-        eng->d_z_scar  = [eng->device newBufferWithLength:(NSUInteger)((size_t)k_max * 64u * sizeof(float)) options:shr];
-        eng->d_z_e     = [eng->device newBufferWithLength:(NSUInteger)((size_t)k_max * 64u * sizeof(int32_t)) options:shr];
+        size_t sz_x_dense = 0u, sz_x_moe = 0u, sz_t_dense = 0u, sz_t_moe = 0u;
+        size_t sz_z = 0u, sz_bh = 0u, sz_d = 0u, sz_4d = 0u, sz_wk = 0u, sz_eng = 0u;
+        size_t sz_msc = 0u, sz_mgu = 0u, sz_mact = 0u, sz_mout = 0u;
+        const uint32_t E_cap = std::max(h->num_experts, 1u);
+        if (scar_checked_mul3_sz((size_t)B_max,      (size_t)max_padded_cols,     sizeof(float), &sz_x_dense) != 0 ||
+            scar_checked_mul3_sz((size_t)assign_max, (size_t)max_moe_padded_cols, sizeof(float), &sz_x_moe)   != 0 ||
+            scar_checked_mul3_sz((size_t)B_max,      (size_t)max_tiles_any,       sizeof(int32_t), &sz_t_dense) != 0 ||
+            scar_checked_mul3_sz((size_t)assign_max, (size_t)max_moe_tiles_any,   sizeof(int32_t), &sz_t_moe)   != 0 ||
+            scar_checked_mul3_sz((size_t)assign_max, 64u,                         sizeof(float), &sz_z)    != 0 ||
+            scar_checked_mul3_sz((size_t)B_max,      (size_t)hc_tot,              sizeof(float), &sz_bh)   != 0 ||
+            scar_checked_mul3_sz((size_t)B_max,      (size_t)D,                   sizeof(float), &sz_d)    != 0 ||
+            scar_checked_mul3_sz((size_t)B_max,      (size_t)(4u * D),            sizeof(float), &sz_4d)   != 0 ||
+            scar_checked_mul3_sz((size_t)B_max,      (size_t)max_work_dim,        sizeof(float), &sz_wk)   != 0 ||
+            scar_checked_mul3_sz((size_t)B_max,      (size_t)max_e_dim,           sizeof(float), &sz_eng)  != 0 ||
+            scar_checked_mul3_sz((size_t)B_max,      (size_t)E_cap,               sizeof(float), &sz_msc)  != 0 ||
+            scar_checked_mul3_sz((size_t)assign_max, (size_t)(2u * max_moe_inter), sizeof(float), &sz_mgu) != 0 ||
+            scar_checked_mul3_sz((size_t)assign_max, (size_t)max_moe_inter,       sizeof(float), &sz_mact) != 0 ||
+            scar_checked_mul3_sz((size_t)assign_max, (size_t)D,                   sizeof(float), &sz_mout) != 0) {
+            goto fail;
+        }
+        const size_t sz_x_buf = std::max(sz_x_dense, sz_x_moe);
+        const size_t sz_t_buf = std::max(sz_t_dense, sz_t_moe);
 
-        eng->d_x_in    = [eng->device newBufferWithLength:(NSUInteger)((size_t)D * sizeof(float)) options:shr];
-        eng->d_x_norm  = [eng->device newBufferWithLength:(NSUInteger)((size_t)D * sizeof(float)) options:shr];
-        eng->d_sub_out = [eng->device newBufferWithLength:(NSUInteger)((size_t)D * sizeof(float)) options:shr];
-        eng->d_h_tmp   = [eng->device newBufferWithLength:(NSUInteger)((size_t)4u * D * sizeof(float)) options:shr];
-        eng->d_hc_inj  = [eng->device newBufferWithLength:4u * sizeof(float) options:shr];
-        eng->d_work_a  = [eng->device newBufferWithLength:(NSUInteger)((size_t)max_work_dim * sizeof(float)) options:shr];
-        eng->d_work_b  = [eng->device newBufferWithLength:(NSUInteger)((size_t)max_work_dim * sizeof(float)) options:shr];
-        eng->d_work_c  = [eng->device newBufferWithLength:(NSUInteger)((size_t)max_work_dim * sizeof(float)) options:shr];
-        eng->d_work_d  = [eng->device newBufferWithLength:(NSUInteger)((size_t)max_work_dim * sizeof(float)) options:shr];
-        eng->d_work_e  = [eng->device newBufferWithLength:(NSUInteger)((size_t)max_work_dim * sizeof(float)) options:shr];
+        eng->d_batch_h_state   = alloc_scratch(sz_bh);
+        eng->d_batch_token_ids = alloc_scratch((size_t)B_max * sizeof(uint32_t));
+        eng->d_x_col_m = alloc_scratch(sz_x_buf);
+        eng->d_x_col_e = alloc_scratch(sz_x_buf);
+        eng->d_x_rot   = alloc_scratch(sz_x_buf);
+        eng->d_tile_e  = alloc_scratch(sz_t_buf);
+        eng->d_z_scar  = alloc_scratch(sz_z);
+        eng->d_z_e     = alloc_scratch(sz_z);
+
+        eng->d_x_in    = alloc_scratch(sz_d);
+        eng->d_x_norm  = alloc_scratch(sz_d);
+        eng->d_sub_out = alloc_scratch(sz_d);
+        eng->d_h_tmp   = alloc_scratch(sz_4d);
+        eng->d_hc_inj  = alloc_scratch((size_t)B_max * 4u * sizeof(float));
+        eng->d_work_a  = alloc_scratch(sz_wk);
+        eng->d_work_b  = alloc_scratch(sz_wk);
+        eng->d_work_c  = alloc_scratch(sz_wk);
+        eng->d_work_d  = alloc_scratch(sz_wk);
+        eng->d_work_e  = alloc_scratch(sz_wk);
         size_t sc_work_elems = (size_t)D + 2u * (size_t)max_sc_kv_out + (size_t)max_sc_hd +
                                2u * (size_t)SCAR_QW4_MAX_BIORTH_SLOTS * (size_t)SCAR_QW4_MAX_BIORTH_SLOTS;
         size_t sc_work_bytes = 0u;
         if (scar_checked_mul_sz(sc_work_elems, sizeof(float), &sc_work_bytes) != 0) goto fail;
-        eng->d_work_sc = [eng->device newBufferWithLength:(NSUInteger)sc_work_bytes options:shr];
-        eng->d_uscar_tmp  = [eng->device newBufferWithLength:(NSUInteger)((size_t)D * sizeof(float)) options:shr];
-        eng->d_uscar_hits = [eng->device newBufferWithLength:sizeof(uint32_t) options:shr];
-        eng->d_engram_cat = [eng->device newBufferWithLength:(NSUInteger)((size_t)max_e_dim * sizeof(float)) options:shr];
+        eng->d_work_sc    = alloc_scratch(sc_work_bytes);
+        eng->d_uscar_tmp  = alloc_scratch(sz_d);
+        eng->d_uscar_hits = alloc_scratch(sizeof(uint32_t));
+        eng->d_engram_cat = alloc_scratch(sz_eng);
 
-        uint32_t E_cap = std::max(h->num_experts, 1u);
-        eng->d_moe_scores   = [eng->device newBufferWithLength:(NSUInteger)((size_t)E_cap * sizeof(float)) options:shr];
-        eng->d_moe_topk_ids = [eng->device newBufferWithLength:8u * sizeof(uint32_t) options:shr];
-        eng->d_moe_topk_w   = [eng->device newBufferWithLength:9u * sizeof(float) options:shr];
-        eng->d_moe_gu       = [eng->device newBufferWithLength:(NSUInteger)((size_t)k_max * 2u * max_moe_inter * sizeof(float)) options:shr];
-        eng->d_moe_act      = [eng->device newBufferWithLength:(NSUInteger)((size_t)k_max * max_moe_inter * sizeof(float)) options:shr];
-        eng->d_moe_exp_out  = [eng->device newBufferWithLength:(NSUInteger)((size_t)k_max * D * sizeof(float)) options:shr];
-        eng->d_moe_sh_out   = [eng->device newBufferWithLength:(NSUInteger)((size_t)D * sizeof(float)) options:shr];
+        eng->d_moe_scores     = alloc_scratch(sz_msc);
+        eng->d_moe_topk_ids   = alloc_scratch((size_t)B_max * (size_t)SCAR_MOE_MAX_TOPK * sizeof(uint32_t));
+        eng->d_moe_topk_w     = alloc_scratch((size_t)B_max * (size_t)SCAR_MOE_MAX_TOPK * sizeof(float));
+        eng->d_moe_sh_gate    = alloc_scratch((size_t)B_max * sizeof(float));
+        eng->d_moe_gu         = alloc_scratch(sz_mgu);
+        eng->d_moe_act        = alloc_scratch(sz_mact);
+        eng->d_moe_exp_out    = alloc_scratch(sz_mout);
+        eng->d_moe_sh_out     = alloc_scratch(sz_d);
+        eng->d_moe_chunks     = alloc_scratch((size_t)SCAR_QW4_MOE_MAX_ASSIGN * sizeof(ScarGpuMoeGemmChunk));
+        eng->d_moe_assign_eid = alloc_scratch((size_t)SCAR_QW4_MOE_MAX_ASSIGN * sizeof(uint32_t));
+        eng->d_moe_assign_tok = alloc_scratch((size_t)SCAR_QW4_MOE_MAX_ASSIGN * sizeof(uint32_t));
+        eng->d_moe_assign_dst = alloc_scratch((size_t)SCAR_QW4_MOE_MAX_ASSIGN * sizeof(uint32_t));
+        eng->d_moe_meta       = alloc_scratch(2u * sizeof(uint32_t));
+        eng->d_moe_indirect   = alloc_scratch((size_t)SCAR_ALIGN64_U64((uint64_t)SCAR_QW4_MOE_IND_COUNT * sizeof(ScarGpuIndirectArgs)));
 
-        eng->d_logits        = [eng->device newBufferWithLength:(NSUInteger)((size_t)h->vocab_size * sizeof(float)) options:shr];
-        eng->d_logits_work   = [eng->device newBufferWithLength:(NSUInteger)((size_t)h->vocab_size * sizeof(float)) options:shr];
-        eng->d_probs_work    = [eng->device newBufferWithLength:(NSUInteger)((size_t)h->vocab_size * sizeof(float)) options:shr];
-        eng->d_sample_meta   = [eng->device newBufferWithLength:4u * sizeof(uint32_t) options:shr];
-        eng->d_samp_tg_fin   = [eng->device newBufferWithLength:(NSUInteger)SCAR_QW4_SAMP_NUM_TGS * sizeof(uint32_t) options:shr];
-        eng->d_samp_tg_zmax  = [eng->device newBufferWithLength:(NSUInteger)SCAR_QW4_SAMP_NUM_TGS * sizeof(float) options:shr];
-        eng->d_samp_cand_cnt = [eng->device newBufferWithLength:sizeof(uint32_t) options:shr];
-        eng->d_samp_cand_idx = [eng->device newBufferWithLength:(NSUInteger)SCAR_QW4_SAMP_MAX_CANDS * sizeof(uint32_t) options:shr];
-        eng->d_samp_cand_val = [eng->device newBufferWithLength:(NSUInteger)SCAR_QW4_SAMP_MAX_CANDS * sizeof(float) options:shr];
+        eng->d_logits        = alloc_scratch((size_t)h->vocab_size * sizeof(float));
+        eng->d_logits_work   = alloc_scratch((size_t)h->vocab_size * sizeof(float));
+        eng->d_probs_work    = alloc_scratch((size_t)h->vocab_size * sizeof(float));
+        eng->d_sample_meta   = alloc_scratch(4u * sizeof(uint32_t));
+        eng->d_samp_tg_fin   = alloc_scratch((size_t)SCAR_QW4_SAMP_NUM_TGS * sizeof(uint32_t));
+        eng->d_samp_tg_zmax  = alloc_scratch((size_t)SCAR_QW4_SAMP_NUM_TGS * sizeof(float));
+        eng->d_samp_cand_cnt = alloc_scratch(sizeof(uint32_t));
+        eng->d_samp_cand_idx = alloc_scratch((size_t)SCAR_QW4_SAMP_MAX_CANDS * sizeof(uint32_t));
+        eng->d_samp_cand_val = alloc_scratch((size_t)SCAR_QW4_SAMP_MAX_CANDS * sizeof(float));
 
-        if (!eng->d_x_col_m || !eng->d_x_col_e || !eng->d_x_rot || !eng->d_tile_e || !eng->d_z_scar || !eng->d_z_e ||
+        if (!eng->d_batch_h_state || !eng->d_batch_token_ids ||
+            !eng->d_x_col_m || !eng->d_x_col_e || !eng->d_x_rot || !eng->d_tile_e || !eng->d_z_scar || !eng->d_z_e ||
             !eng->d_x_in || !eng->d_x_norm || !eng->d_sub_out || !eng->d_h_tmp || !eng->d_hc_inj ||
             !eng->d_work_a || !eng->d_work_b || !eng->d_work_c || !eng->d_work_d || !eng->d_work_e || !eng->d_work_sc ||
             !eng->d_uscar_tmp || !eng->d_uscar_hits || !eng->d_engram_cat ||
-            !eng->d_moe_scores || !eng->d_moe_topk_ids || !eng->d_moe_topk_w || !eng->d_moe_gu || !eng->d_moe_act ||
-            !eng->d_moe_exp_out || !eng->d_moe_sh_out || !eng->d_logits || !eng->d_logits_work ||
-            !eng->d_probs_work || !eng->d_sample_meta || !eng->d_samp_tg_fin || !eng->d_samp_tg_zmax ||
-            !eng->d_samp_cand_cnt || !eng->d_samp_cand_idx || !eng->d_samp_cand_val) {
+            !eng->d_moe_scores || !eng->d_moe_topk_ids || !eng->d_moe_topk_w || !eng->d_moe_sh_gate ||
+            !eng->d_moe_gu || !eng->d_moe_act || !eng->d_moe_exp_out || !eng->d_moe_sh_out ||
+            !eng->d_moe_chunks || !eng->d_moe_assign_eid || !eng->d_moe_assign_tok || !eng->d_moe_assign_dst ||
+            !eng->d_moe_meta || !eng->d_moe_indirect ||
+            !eng->d_logits || !eng->d_logits_work || !eng->d_probs_work || !eng->d_sample_meta ||
+            !eng->d_samp_tg_fin || !eng->d_samp_tg_zmax || !eng->d_samp_cand_cnt ||
+            !eng->d_samp_cand_idx || !eng->d_samp_cand_val) {
             goto fail;
         }
 
@@ -2486,10 +3061,11 @@ int scar_qw4_metal_open(
                 target_bytes = std::min<uint64_t>(req_bytes, max_pool_total_bytes);
             } else {
                 const uint64_t wired_bytes = (uint64_t)eng->qw4_zc.total_window_bytes();
+                const uint64_t fixed_gpu_bytes = wired_bytes + state_bytes + total_scratch_bytes;
                 const uint64_t os_headroom = 512ULL * 1024ULL * 1024ULL; /* 512 MiB headroom under 75% RWSS (8.0 GiB on M2 16GB) */
                 uint64_t avail = (uint64_t)min_pool_sz;
-                if (rwss_thresh > wired_bytes && (rwss_thresh - wired_bytes) > os_headroom) {
-                    avail = rwss_thresh - wired_bytes - os_headroom;
+                if (rwss_thresh > fixed_gpu_bytes && (rwss_thresh - fixed_gpu_bytes) > os_headroom) {
+                    avail = rwss_thresh - fixed_gpu_bytes - os_headroom;
                 }
                 target_bytes = std::min<uint64_t>(std::max<uint64_t>(avail, (uint64_t)min_pool_sz), max_pool_total_bytes);
             }
@@ -2522,15 +3098,19 @@ int scar_qw4_metal_open(
                 rem_slots -= p_slots;
             }
 
-            eng->d_moe_active_slots = [eng->device newBufferWithLength:(NSUInteger)(2u * (size_t)SCAR_MOE_MAX_TOPK * sizeof(ScarGpuMoeExpertSlot))
+            const uint32_t W_max = std::min(pool_slots, std::min(h->num_experts, (uint32_t)SCAR_QW4_MOE_MAX_ASSIGN));
+            if (W_max < K_req) goto fail;
+            eng->moe_lru_max_wave   = W_max;
+            eng->d_moe_active_slots = [eng->device newBufferWithLength:(NSUInteger)(2u * (size_t)W_max * sizeof(ScarGpuMoeExpertSlot))
                                                                options:shr];
             eng->d_iota_k           = [eng->device newBufferWithLength:(NSUInteger)((size_t)SCAR_MOE_MAX_TOPK * sizeof(uint32_t))
                                                                options:shr];
             if (!eng->d_moe_active_slots || !eng->d_iota_k) goto fail;
+            eng->moe_miss_jobs.resize((size_t)W_max);
 
             uint32_t* iota_p = static_cast<uint32_t*>([eng->d_iota_k contents]);
             for (uint32_t k = 0u; k < (uint32_t)SCAR_MOE_MAX_TOPK; ++k) iota_p[k] = k;
-            memset([eng->d_moe_active_slots contents], 0, 2u * (size_t)SCAR_MOE_MAX_TOPK * sizeof(ScarGpuMoeExpertSlot));
+            memset([eng->d_moe_active_slots contents], 0, 2u * (size_t)W_max * sizeof(ScarGpuMoeExpertSlot));
 
             eng->moe_lru.num_experts     = h->num_experts;
             eng->moe_lru.pool_slots      = pool_slots;
@@ -2608,18 +3188,23 @@ void scar_qw4_metal_close(ScarQw4MetalEngine* eng) {
         eng->uscar_buf = nil;
         eng->d_e8_lut = nil; eng->d_d4_lut = nil; eng->d_signs64 = nil; eng->d_dummy = nil;
         eng->d_h_state = nil; eng->d_recent_tokens = nil;
+        eng->d_batch_h_state = nil; eng->d_batch_token_ids = nil;
         eng->d_x_col_m = nil; eng->d_x_col_e = nil; eng->d_x_rot = nil;
         eng->d_tile_e = nil; eng->d_z_scar = nil; eng->d_z_e = nil;
         eng->d_x_in = nil; eng->d_x_norm = nil; eng->d_sub_out = nil; eng->d_h_tmp = nil; eng->d_hc_inj = nil;
         eng->d_work_a = nil; eng->d_work_b = nil; eng->d_work_c = nil;
         eng->d_work_d = nil; eng->d_work_e = nil; eng->d_work_sc = nil;
         eng->d_uscar_tmp = nil; eng->d_uscar_hits = nil; eng->d_engram_cat = nil;
-        eng->d_moe_scores = nil; eng->d_moe_topk_ids = nil; eng->d_moe_topk_w = nil;
+        eng->d_moe_scores = nil; eng->d_moe_topk_ids = nil; eng->d_moe_topk_w = nil; eng->d_moe_sh_gate = nil;
         eng->d_moe_gu = nil; eng->d_moe_act = nil; eng->d_moe_exp_out = nil; eng->d_moe_sh_out = nil;
+        eng->d_moe_chunks = nil; eng->d_moe_assign_eid = nil; eng->d_moe_assign_tok = nil;
+        eng->d_moe_assign_dst = nil; eng->d_moe_meta = nil; eng->d_moe_indirect = nil;
         for (uint32_t p = 0u; p < (uint32_t)SCAR_METAL_MOE_MAX_POOLS; ++p) {
             eng->moe_lru_pool_bufs[p] = nil;
         }
         eng->d_moe_active_slots = nil; eng->d_iota_k = nil;
+        eng->moe_miss_jobs.clear();
+        eng->moe_lru_max_wave = 0u;
         eng->moe_shared_ev = nil;
         eng->moe_ev_listener = nil;
         if (eng->moe_ev_queue != nil) {
@@ -2633,8 +3218,10 @@ void scar_qw4_metal_close(ScarQw4MetalEngine* eng) {
         eng->d_samp_tg_fin = nil; eng->d_samp_tg_zmax = nil;
         eng->d_samp_cand_cnt = nil; eng->d_samp_cand_idx = nil; eng->d_samp_cand_val = nil;
         eng->pso_embed = nil; eng->pso_prep_tiles = nil; eng->pso_prep_scar = nil;
-        eng->pso_block_gemv = nil; eng->pso_raw_f16_gemv = nil; eng->pso_moe_route = nil;
-        eng->pso_dn_conv = nil; eng->pso_dn_recur = nil;
+        eng->pso_block_gemv = nil; eng->pso_block_gemm = nil;
+        eng->pso_raw_f16_gemv = nil; eng->pso_raw_f16_gemm = nil;
+        eng->pso_moe_route = nil; eng->pso_moe_group_sort = nil;
+        eng->pso_dn_conv = nil; eng->pso_dn_recur = nil; eng->pso_dn_recur_batch = nil;
         eng->pso_scache_update = nil; eng->pso_scache_recall = nil;
         eng->pso_engram_fuse = nil; eng->pso_elem_op = nil;
         eng->pso_sample_s1 = nil; eng->pso_sample_s2 = nil; eng->pso_sample_s3 = nil;
@@ -2755,6 +3342,142 @@ int scar_qw4_metal_gdpr_wipe_0x00(ScarQw4MetalEngine* eng, uint64_t cartridge_ha
     return uscar_v2_wipe_gdpr_0x00(&eng->uscar_rw_mm, cartridge_hash);
 }
 
+/* DRY helper: Root output contraction (FINAL_HC or HC collapse) + optional final_norm + lm_head + 3-stage Tsallis-1.5 sampler.
+ * Shared identically by scar_qw4_metal_step_token_ex (h_buf=d_h_state, h_off=0) & scar_qw4_metal_prefill_tokens (last token slice). */
+static void qw4_encode_final_readout(
+    ScarQw4MetalEngine* eng,
+    id<MTLComputeCommandEncoder> enc,
+    id<MTLBuffer> h_buf,
+    NSUInteger h_off,
+    uint64_t readout_step_idx
+) {
+    const uint32_t D = eng->info.d_model;
+    const uint32_t V = eng->info.vocab_size;
+    if (eng->has_final_hc) {
+        id<MTLBuffer> fhc_dst = eng->final_norm.present ? eng->d_x_in : eng->d_x_norm;
+        qw4_encode_hc_mix_input(eng, enc, h_buf, h_off, eng->final_hc_norm, eng->final_hc_down,
+                                eng->final_hc_up, nullptr, fhc_dst, nil, 1u);
+        if (eng->final_norm.present) {
+            qw4_encode_rms_2e(eng, enc, eng->d_x_in, &eng->final_norm, 1u, D, 0u, 1u, eng->d_x_norm, 0u, 1u);
+        }
+        qw4_encode_block_gemv(eng, enc, eng->lm_head, eng->d_x_norm, 0u, eng->d_logits, 0u);
+    } else {
+        id<MTLBuffer> final_in = h_buf;
+        NSUInteger final_off   = h_off;
+        if (eng->info.hc_count > 1u) {
+            ScarGpuQw4ElemParams ep = {};
+            ep.dim        = D;
+            ep.num_groups = eng->info.hc_count;
+            ep.mode       = 4u;
+            NSUInteger e_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
+            [enc setComputePipelineState:eng->pso_elem_op];
+            [enc setBytes:&ep length:sizeof(ep) atIndex:0];
+            [enc setBuffer:h_buf offset:h_off atIndex:1];
+            [enc setBuffer:eng->d_dummy offset:0 atIndex:2];
+            [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
+            [enc setBuffer:eng->d_x_in offset:0 atIndex:4];
+            [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
+            [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
+            [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)D + e_tg - 1u) / e_tg, 1, 1)
+                threadsPerThreadgroup:MTLSizeMake(e_tg, 1, 1)];
+            final_in  = eng->d_x_in;
+            final_off = 0u;
+        }
+        id<MTLBuffer> lm_in = final_in;
+        NSUInteger lm_off   = final_off;
+        if (eng->final_norm.present) {
+            qw4_encode_rms_2e(eng, enc, final_in, &eng->final_norm, 1u, D, 0u, 1u, eng->d_x_norm, final_off, 1u);
+            lm_in  = eng->d_x_norm;
+            lm_off = 0u;
+        }
+        qw4_encode_block_gemv(eng, enc, eng->lm_head, lm_in, lm_off, eng->d_logits, 0u);
+    }
+
+    /* 3-Stage Parallel Sovereign Post-Transformer Readout (Exact Tsallis-1.5 + 0xFFFFFFFFu Vacuum + Noble-8 QMC) */
+    ScarGpuQw4SampleParams sp = {};
+    sp.vocab_size    = V;
+    sp.step_idx      = (uint32_t)readout_step_idx;
+    sp.inv_temp      = eng->cfg.inv_temp;
+    sp.vacuum_kappa  = eng->cfg.vacuum_kappa;
+    sp.u_qmc         = scar_core_noble8_qmc_u01_f32(readout_step_idx, 0, 0);
+    sp.anti_loop_pen = eng->cfg.anti_loop_pen;
+    sp.recent_len    = eng->recent_len;
+    sp.flags         = 0u;
+
+    [enc setComputePipelineState:eng->pso_sample_s1];
+    [enc setBytes:&sp length:sizeof(sp) atIndex:0];
+    [enc setBuffer:eng->d_logits offset:0 atIndex:1];
+    [enc setBuffer:eng->d_logits_work offset:0 atIndex:2];
+    [enc setBuffer:eng->d_recent_tokens offset:0 atIndex:3];
+    [enc setBuffer:eng->d_samp_tg_fin offset:0 atIndex:4];
+    [enc setBuffer:eng->d_samp_tg_zmax offset:0 atIndex:5];
+    [enc setBuffer:eng->d_samp_cand_cnt offset:0 atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(SCAR_QW4_SAMP_NUM_TGS, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_sample_s1), 1, 1)];
+
+    [enc setComputePipelineState:eng->pso_sample_s2];
+    [enc setBytes:&sp length:sizeof(sp) atIndex:0];
+    [enc setBuffer:eng->d_logits_work offset:0 atIndex:1];
+    [enc setBuffer:eng->d_samp_tg_fin offset:0 atIndex:2];
+    [enc setBuffer:eng->d_samp_tg_zmax offset:0 atIndex:3];
+    [enc setBuffer:eng->d_samp_cand_cnt offset:0 atIndex:4];
+    [enc setBuffer:eng->d_samp_cand_idx offset:0 atIndex:5];
+    [enc setBuffer:eng->d_samp_cand_val offset:0 atIndex:6];
+    [enc dispatchThreadgroups:MTLSizeMake(SCAR_QW4_SAMP_NUM_TGS, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_sample_s2), 1, 1)];
+
+    [enc setComputePipelineState:eng->pso_sample_s3];
+    [enc setBytes:&sp length:sizeof(sp) atIndex:0];
+    [enc setBuffer:eng->d_logits_work offset:0 atIndex:1];
+    [enc setBuffer:eng->d_probs_work offset:0 atIndex:2];
+    [enc setBuffer:eng->d_samp_tg_fin offset:0 atIndex:3];
+    [enc setBuffer:eng->d_samp_tg_zmax offset:0 atIndex:4];
+    [enc setBuffer:eng->d_samp_cand_cnt offset:0 atIndex:5];
+    [enc setBuffer:eng->d_samp_cand_idx offset:0 atIndex:6];
+    [enc setBuffer:eng->d_samp_cand_val offset:0 atIndex:7];
+    [enc setBuffer:eng->d_sample_meta offset:0 atIndex:8];
+    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+        threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_sample_s3), 1, 1)];
+}
+
+/* DRY helper: Populate ScarQw4StepMetrics after GPU completion (shared by step_token_ex & prefill_tokens). */
+static void qw4_populate_step_metrics(
+    const ScarQw4MetalEngine* eng,
+    bool skip_readout,
+    uint64_t reported_step_idx,
+    ScarQw4StepMetrics* out_metrics
+) {
+    if (eng == nullptr || out_metrics == nullptr) return;
+    double innov_sum = 0.0;
+    uint32_t innov_cnt = 0u;
+    for (const Qw4MtlLayer& ly : eng->layers) {
+        if (ly.has_scache && ly.sc_meta_buf != nil) {
+            const uint32_t* lm = static_cast<const uint32_t*>([ly.sc_meta_buf contents]);
+            float iv = scar_bits_to_f32(lm[3]);
+            innov_sum += (double)iv;
+            innov_cnt++;
+        }
+    }
+    if (skip_readout) {
+        out_metrics->chosen_token = SCAR_QW4_VACUUM_TOKEN_SENTINEL;
+        out_metrics->is_vacuum    = 0u;
+        out_metrics->support_size = 0u;
+        out_metrics->max_prob     = 0.0f;
+    } else {
+        const uint32_t* sm = static_cast<const uint32_t*>([eng->d_sample_meta contents]);
+        out_metrics->chosen_token = sm[0];
+        out_metrics->is_vacuum    = sm[1];
+        out_metrics->support_size = sm[2];
+        out_metrics->max_prob     = scar_bits_to_f32(sm[3]);
+    }
+    out_metrics->uscar_hits        = *static_cast<const uint32_t*>([eng->d_uscar_hits contents]);
+    out_metrics->scache_innovation = (innov_cnt > 0u) ? (float)(innov_sum / (double)innov_cnt) : 0.0f;
+    out_metrics->state_bytes       = eng->state_bytes;
+    out_metrics->delta_bytes       = (int64_t)eng->state_bytes - (int64_t)eng->init_state_bytes;
+    out_metrics->step_idx          = (uint32_t)reported_step_idx;
+    out_metrics->pad0              = 0u;
+}
+
 int scar_qw4_metal_step_token_ex(
     ScarQw4MetalEngine* eng,
     uint32_t token_id,
@@ -2812,6 +3535,7 @@ int scar_qw4_metal_step_token_ex(
         /* 1. O(1) embed_tokens single-row decode into h_state[hc_count * D] */
         {
             ScarGpuQw4ElemParams ep = {};
+            ep.mode = 0u;
             ep.aux0 = token_id;
             ep.aux1 = eng->info.hc_count;
             uint32_t n_tiles = qw4_gemv_num_tiles(eng->embed_tokens.gp);
@@ -2823,6 +3547,7 @@ int scar_qw4_metal_step_token_ex(
             [enc setBuffer:eng->d_signs64 offset:0 atIndex:4];
             [enc setBuffer:eng->d_h_state offset:0 atIndex:5];
             [enc setBytes:&ep length:sizeof(ep) atIndex:6];
+            [enc setBuffer:eng->d_dummy offset:0 atIndex:7];
             [enc dispatchThreadgroups:MTLSizeMake(n_tiles, 1, 1)
                 threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_embed), 1, 1)];
         }
@@ -2875,8 +3600,8 @@ int scar_qw4_metal_step_token_ex(
             if (ly.has_deltanet || ly.has_scache) {
                 id<MTLBuffer> sub_in_buf = eng->d_h_state;
                 if (ly.has_hc) {
-                    qw4_encode_hc_mix_input(eng, enc, ly.hc_attn_norm, ly.hc_attn_down,
-                                            ly.hc_attn_up, &ly.hc_attn_inject, eng->d_x_in, eng->d_hc_inj);
+                    qw4_encode_hc_mix_input(eng, enc, eng->d_h_state, 0u, ly.hc_attn_norm, ly.hc_attn_down,
+                                            ly.hc_attn_up, &ly.hc_attn_inject, eng->d_x_in, eng->d_hc_inj, 1u);
                     sub_in_buf = eng->d_x_in;
                 }
                 if (ly.input_norm.present) {
@@ -2943,6 +3668,8 @@ int scar_qw4_metal_step_token_ex(
                         [enc setBuffer:eng->d_dummy offset:0 atIndex:2];
                         [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
                         [enc setBuffer:eng->d_work_a offset:0 atIndex:4];
+                        [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
+                        [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
                         [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)ly.qsa_o_in + d_tg - 1u) / d_tg, 1, 1)
                             threadsPerThreadgroup:MTLSizeMake(d_tg, 1, 1)];
                     } else {
@@ -3043,6 +3770,8 @@ int scar_qw4_metal_step_token_ex(
                         [enc setBuffer:eng->d_uscar_tmp offset:0 atIndex:2];  /* uscar_tmp[D] */
                         [enc setBuffer:eng->d_work_a offset:0 atIndex:3];     /* q_raw[2*o_in] */
                         [enc setBuffer:eng->d_work_d offset:0 atIndex:4];     /* y_o_in[o_in] */
+                        [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
+                        [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
                         [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)ly.qsa_o_in + e_tg - 1u) / e_tg, 1, 1)
                             threadsPerThreadgroup:MTLSizeMake(e_tg, 1, 1)];
                     }
@@ -3063,6 +3792,8 @@ int scar_qw4_metal_step_token_ex(
                     [enc setBuffer:(ly.has_hc ? eng->d_hc_inj : eng->d_dummy) offset:0 atIndex:2];
                     [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
                     [enc setBuffer:eng->d_h_state offset:0 atIndex:4];
+                    [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
+                    [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
                     [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)D + e_tg - 1u) / e_tg, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(e_tg, 1, 1)];
                 }
@@ -3072,8 +3803,8 @@ int scar_qw4_metal_step_token_ex(
             if (ly.has_moe) {
                 id<MTLBuffer> sub_in_buf = eng->d_h_state;
                 if (ly.has_hc) {
-                    qw4_encode_hc_mix_input(eng, enc, ly.hc_mlp_norm, ly.hc_mlp_down,
-                                            ly.hc_mlp_up, &ly.hc_mlp_inject, eng->d_x_in, eng->d_hc_inj);
+                    qw4_encode_hc_mix_input(eng, enc, eng->d_h_state, 0u, ly.hc_mlp_norm, ly.hc_mlp_down,
+                                            ly.hc_mlp_up, &ly.hc_mlp_inject, eng->d_x_in, eng->d_hc_inj, 1u);
                     sub_in_buf = eng->d_x_in;
                 }
                 if (ly.post_attn_norm.present) {
@@ -3220,6 +3951,8 @@ int scar_qw4_metal_step_token_ex(
                         [enc setBuffer:eng->d_dummy offset:0 atIndex:2];
                         [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
                         [enc setBuffer:eng->d_moe_act offset:0 atIndex:4];
+                        [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
+                        [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
                         [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)ly.moe_inter + e_tg - 1u) / e_tg, k_eff, 1)
                             threadsPerThreadgroup:MTLSizeMake(e_tg, 1, 1)];
                     }
@@ -3235,6 +3968,7 @@ int scar_qw4_metal_step_token_ex(
                     ScarGpuQw4ElemParams ep = {};
                     ep.dim        = D;
                     ep.num_groups = k_eff;
+                    ep.group_dim  = k_eff;
                     ep.mode       = 3u;
                     ep.aux0       = ly.moe_has_shared;
                     ep.aux1       = ly.moe_shared_gate.present ? 1u : 0u;
@@ -3245,6 +3979,8 @@ int scar_qw4_metal_step_token_ex(
                     [enc setBuffer:eng->d_moe_topk_w offset:0 atIndex:2];
                     [enc setBuffer:eng->d_moe_sh_out offset:0 atIndex:3];
                     [enc setBuffer:eng->d_sub_out offset:0 atIndex:4];
+                    [enc setBuffer:eng->d_moe_sh_gate offset:0 atIndex:5];
+                    [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
                     [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)D + e_tg - 1u) / e_tg, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(e_tg, 1, 1)];
                 }
@@ -3261,6 +3997,8 @@ int scar_qw4_metal_step_token_ex(
                     [enc setBuffer:(ly.has_hc ? eng->d_hc_inj : eng->d_dummy) offset:0 atIndex:2];
                     [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
                     [enc setBuffer:eng->d_h_state offset:0 atIndex:4];
+                    [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
+                    [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
                     [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)D + e_tg - 1u) / e_tg, 1, 1)
                         threadsPerThreadgroup:MTLSizeMake(e_tg, 1, 1)];
                 }
@@ -3269,92 +4007,7 @@ int scar_qw4_metal_step_token_ex(
 
         /* 3 & 4. Root contraction + lm_head + Tsallis-1.5 readout (skipped on non-final prefill tokens!) */
         if (!skip_readout) {
-            if (eng->has_final_hc) {
-                id<MTLBuffer> fhc_dst = eng->final_norm.present ? eng->d_x_in : eng->d_x_norm;
-                qw4_encode_hc_mix_input(eng, enc, eng->final_hc_norm, eng->final_hc_down,
-                                        eng->final_hc_up, nullptr, fhc_dst, nil);
-                if (eng->final_norm.present) {
-                    qw4_encode_rms_2e(eng, enc, eng->d_x_in, &eng->final_norm, 1u, D, 0u, 1u, eng->d_x_norm);
-                }
-            } else {
-                id<MTLBuffer> final_in = eng->d_h_state;
-                if (eng->info.hc_count > 1u) {
-                    ScarGpuQw4ElemParams ep = {};
-                    ep.dim        = D;
-                    ep.num_groups = eng->info.hc_count;
-                    ep.mode       = 4u;
-                    NSUInteger e_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
-                    [enc setComputePipelineState:eng->pso_elem_op];
-                    [enc setBytes:&ep length:sizeof(ep) atIndex:0];
-                    [enc setBuffer:eng->d_h_state offset:0 atIndex:1];
-                    [enc setBuffer:eng->d_dummy offset:0 atIndex:2];
-                    [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
-                    [enc setBuffer:eng->d_x_in offset:0 atIndex:4];
-                    [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)D + e_tg - 1u) / e_tg, 1, 1)
-                        threadsPerThreadgroup:MTLSizeMake(e_tg, 1, 1)];
-                    final_in = eng->d_x_in;
-                }
-                id<MTLBuffer> lm_in = final_in;
-                if (eng->final_norm.present) {
-                    qw4_encode_rms_2e(eng, enc, final_in, &eng->final_norm, 1u, D, 0u, 1u, eng->d_x_norm);
-                    lm_in = eng->d_x_norm;
-                }
-                qw4_encode_block_gemv(eng, enc, eng->lm_head, lm_in, 0u, eng->d_logits, 0u);
-            }
-            if (eng->has_final_hc) {
-                qw4_encode_block_gemv(eng, enc, eng->lm_head, eng->d_x_norm, 0u, eng->d_logits, 0u);
-            }
-
-            /* 3-Stage Parallel Sovereign Post-Transformer Readout (Exact Tsallis-1.5 + 0xFFFFFFFFu Vacuum + Noble-8 QMC) */
-            {
-                ScarGpuQw4SampleParams sp = {};
-                sp.vocab_size    = V;
-                sp.step_idx      = (uint32_t)eng->step_idx;
-                sp.inv_temp      = eng->cfg.inv_temp;
-                sp.vacuum_kappa  = eng->cfg.vacuum_kappa;
-                sp.u_qmc         = scar_core_noble8_qmc_u01_f32(eng->step_idx, 0, 0);
-                sp.anti_loop_pen = eng->cfg.anti_loop_pen;
-                sp.recent_len    = eng->recent_len;
-                sp.flags         = 0u;
-
-                /* Stage 1: Parallel any_finite + inv_temp + exact anti-loop + per-TG zmax + reset cand_cnt */
-                [enc setComputePipelineState:eng->pso_sample_s1];
-                [enc setBytes:&sp length:sizeof(sp) atIndex:0];
-                [enc setBuffer:eng->d_logits offset:0 atIndex:1];
-                [enc setBuffer:eng->d_logits_work offset:0 atIndex:2];
-                [enc setBuffer:eng->d_recent_tokens offset:0 atIndex:3];
-                [enc setBuffer:eng->d_samp_tg_fin offset:0 atIndex:4];
-                [enc setBuffer:eng->d_samp_tg_zmax offset:0 atIndex:5];
-                [enc setBuffer:eng->d_samp_cand_cnt offset:0 atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake(SCAR_QW4_SAMP_NUM_TGS, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_sample_s1), 1, 1)];
-
-                /* Stage 2: Parallel exact support filter ((z - zmax) >= -2.0001f) */
-                [enc setComputePipelineState:eng->pso_sample_s2];
-                [enc setBytes:&sp length:sizeof(sp) atIndex:0];
-                [enc setBuffer:eng->d_logits_work offset:0 atIndex:1];
-                [enc setBuffer:eng->d_samp_tg_fin offset:0 atIndex:2];
-                [enc setBuffer:eng->d_samp_tg_zmax offset:0 atIndex:3];
-                [enc setBuffer:eng->d_samp_cand_cnt offset:0 atIndex:4];
-                [enc setBuffer:eng->d_samp_cand_idx offset:0 atIndex:5];
-                [enc setBuffer:eng->d_samp_cand_val offset:0 atIndex:6];
-                [enc dispatchThreadgroups:MTLSizeMake(SCAR_QW4_SAMP_NUM_TGS, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_sample_s2), 1, 1)];
-
-                /* Stage 3: Ascending-ID bitonic sort + exact Tsallis-1.5 + Noble-8 QMC (or full-vocab fallback) */
-                [enc setComputePipelineState:eng->pso_sample_s3];
-                [enc setBytes:&sp length:sizeof(sp) atIndex:0];
-                [enc setBuffer:eng->d_logits_work offset:0 atIndex:1];
-                [enc setBuffer:eng->d_probs_work offset:0 atIndex:2];
-                [enc setBuffer:eng->d_samp_tg_fin offset:0 atIndex:3];
-                [enc setBuffer:eng->d_samp_tg_zmax offset:0 atIndex:4];
-                [enc setBuffer:eng->d_samp_cand_cnt offset:0 atIndex:5];
-                [enc setBuffer:eng->d_samp_cand_idx offset:0 atIndex:6];
-                [enc setBuffer:eng->d_samp_cand_val offset:0 atIndex:7];
-                [enc setBuffer:eng->d_sample_meta offset:0 atIndex:8];
-                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
-                    threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_sample_s3), 1, 1)];
-            }
+            qw4_encode_final_readout(eng, enc, eng->d_h_state, 0u, eng->step_idx);
         }
 
         [enc endEncoding];
@@ -3388,34 +4041,7 @@ int scar_qw4_metal_step_token_ex(
         }
 
         if (out_metrics != nullptr) {
-            double innov_sum = 0.0;
-            uint32_t innov_cnt = 0u;
-            for (const Qw4MtlLayer& ly : eng->layers) {
-                if (ly.has_scache && ly.sc_meta_buf != nil) {
-                    const uint32_t* lm = static_cast<const uint32_t*>([ly.sc_meta_buf contents]);
-                    float iv = scar_bits_to_f32(lm[3]);
-                    innov_sum += (double)iv;
-                    innov_cnt++;
-                }
-            }
-            if (skip_readout) {
-                out_metrics->chosen_token = SCAR_QW4_VACUUM_TOKEN_SENTINEL;
-                out_metrics->is_vacuum    = 0u;
-                out_metrics->support_size = 0u;
-                out_metrics->max_prob     = 0.0f;
-            } else {
-                const uint32_t* sm = static_cast<const uint32_t*>([eng->d_sample_meta contents]);
-                out_metrics->chosen_token = sm[0];
-                out_metrics->is_vacuum    = sm[1];
-                out_metrics->support_size = sm[2];
-                out_metrics->max_prob     = scar_bits_to_f32(sm[3]);
-            }
-            out_metrics->uscar_hits        = *static_cast<const uint32_t*>([eng->d_uscar_hits contents]);
-            out_metrics->scache_innovation = (innov_cnt > 0u) ? (float)(innov_sum / (double)innov_cnt) : 0.0f;
-            out_metrics->state_bytes       = eng->state_bytes;
-            out_metrics->delta_bytes       = (int64_t)eng->state_bytes - (int64_t)eng->init_state_bytes;
-            out_metrics->step_idx          = (uint32_t)eng->step_idx; /* 0-based step index matching C99 */
-            out_metrics->pad0              = 0u;
+            qw4_populate_step_metrics(eng, skip_readout, eng->step_idx, out_metrics);
         }
         eng->step_idx++;
         return 0;
@@ -3454,6 +4080,722 @@ int scar_qw4_metal_step_token(
     ScarQw4StepMetrics* out_metrics
 ) {
     return scar_qw4_metal_step_token_ex(eng, token_id, 0u, out_logits_opt, out_metrics);
+}
+
+/* Wave C: Batched Prompt Prefill (chunks of B <= SCAR_QW4_PREFILL_MAX_BATCH = 32):
+ *   - Upfront atomic fail-closed validation of ALL token_ids[0..count-1] < vocab_size (zero partial state mutation!)
+ *   - B == 1 remainder delegates directly to scar_qw4_metal_step_token_ex
+ *   - Full Zero-Copy: 1 MTLCommandBuffer per chunk (100% Zero-Sync, GPU-only k_qw4_moe_group_sort + indirect GEMM)
+ *   - Budgeted MoE LRU: 1 hit-first S3-FIFO resolution per layer (pin-safe sub-waves <= pool_slots, Wave 0 overlaps GPU shared_body via MTLSharedEvent)
+ *   - Strictly O(1) persistent state (delta_bytes == 0), exact parity with sequential step_token_ex! */
+static int qw4_metal_prefill_chunk(
+    ScarQw4MetalEngine* eng,
+    const uint32_t* chunk_tokens,
+    uint32_t B,
+    bool is_last_chunk,
+    uint32_t step_flags,
+    float* out_last_logits_opt,
+    ScarQw4StepMetrics* out_last_metrics
+) {
+    if (B == 1u) {
+        const uint32_t f = is_last_chunk ? step_flags : SCAR_QW4_STEP_SKIP_READOUT;
+        return scar_qw4_metal_step_token_ex(
+            eng, chunk_tokens[0], f,
+            is_last_chunk ? out_last_logits_opt : nullptr,
+            is_last_chunk ? out_last_metrics : nullptr);
+    }
+
+    const bool skip_readout = (!is_last_chunk || (step_flags & SCAR_QW4_STEP_SKIP_READOUT) != 0u);
+    const uint32_t D  = eng->info.d_model;
+    const uint32_t V  = eng->info.vocab_size;
+    const uint32_t hc = eng->info.hc_count;
+    const uint64_t base_step = eng->step_idx;
+    const int has_bpe_i = eng->has_bpe ? 1 : 0;
+    const uint32_t eos_id = eng->has_bpe ? eng->bpe_view.hdr.eos_id : 0u;
+
+    /* Prepare EOS-safe sequential PLE token history for all B tokens (committed ONLY after GPU succeeds!) */
+    uint32_t cur_ple_hist[3];
+    memcpy(cur_ple_hist, eng->ple_tok_hist, sizeof(cur_ple_hist));
+
+    uint32_t saved_recent[SCAR_QW4_RECENT_RING_CAP];
+    const uint32_t old_recent_pos = eng->recent_pos;
+    const uint32_t old_recent_len = eng->recent_len;
+    bool committed_any_cb = false;
+    int rc = -1;
+
+    @autoreleasepool {
+        if (eng->has_engram && eng->any_ple) {
+            const uint32_t e_dim = eng->eng_view.hdr.num_heads * eng->eng_view.hdr.row_dim;
+            float* dst_cat = static_cast<float*>([eng->d_engram_cat contents]);
+            for (uint32_t b = 0u; b < B; ++b) {
+                uint32_t step_h[3], next_h[3];
+                scar_qw4_ple_step_hist(cur_ple_hist, chunk_tokens[b], has_bpe_i, eos_id, V, step_h, next_h);
+                if (scar_qw4_decode_engram_step_f32(&eng->eng_view, step_h, dst_cat + (size_t)b * (size_t)e_dim) != 0) {
+                    return -1;
+                }
+                memcpy(cur_ple_hist, next_h, sizeof(cur_ple_hist));
+            }
+        } else {
+            for (uint32_t b = 0u; b < B; ++b) {
+                uint32_t step_h[3], next_h[3];
+                scar_qw4_ple_step_hist(cur_ple_hist, chunk_tokens[b], has_bpe_i, eos_id, V, step_h, next_h);
+                memcpy(cur_ple_hist, next_h, sizeof(cur_ple_hist));
+            }
+        }
+
+        /* Snapshot & update recent_tokens ring for all B tokens (exact sequential parity + rollback on failure!) */
+        uint32_t* rec_p = static_cast<uint32_t*>([eng->d_recent_tokens contents]);
+        memcpy(saved_recent, rec_p, sizeof(saved_recent));
+        for (uint32_t b = 0u; b < B; ++b) {
+            rec_p[eng->recent_pos] = chunk_tokens[b];
+            eng->recent_pos = (eng->recent_pos + 1u) % SCAR_QW4_RECENT_RING_CAP;
+            if (eng->recent_len < SCAR_QW4_RECENT_RING_CAP) eng->recent_len++;
+        }
+
+        memcpy([eng->d_batch_token_ids contents], chunk_tokens, (size_t)B * sizeof(uint32_t));
+        if (is_last_chunk) {
+            *static_cast<uint32_t*>([eng->d_uscar_hits contents]) = 0u;
+        }
+
+        id<MTLCommandBuffer> prev_done = nil;
+        id<MTLCommandBuffer> in_flight_cmd = nil;
+        id<MTLCommandBuffer> cmd = [eng->queue commandBuffer];
+        id<MTLComputeCommandEncoder> enc = (cmd != nil) ? [cmd computeCommandEncoder] : nil;
+        if (cmd == nil || enc == nil) goto chunk_fail;
+
+        /* 1. Batched O(1) embed_tokens decode into d_batch_h_state[B * hc * D] */
+        {
+            ScarGpuQw4ElemParams ep = {};
+            ep.mode = 1u;
+            ep.aux1 = hc;
+            uint32_t n_tiles = qw4_gemv_num_tiles(eng->embed_tokens.gp);
+            [enc setComputePipelineState:eng->pso_embed];
+            [enc setBytes:&eng->embed_tokens.gp length:sizeof(eng->embed_tokens.gp) atIndex:0];
+            [enc setBuffer:eng->embed_tokens.buf offset:eng->embed_tokens.rel_off atIndex:1];
+            [enc setBuffer:eng->d_e8_lut offset:0 atIndex:2];
+            [enc setBuffer:eng->d_d4_lut offset:0 atIndex:3];
+            [enc setBuffer:eng->d_signs64 offset:0 atIndex:4];
+            [enc setBuffer:eng->d_batch_h_state offset:0 atIndex:5];
+            [enc setBytes:&ep length:sizeof(ep) atIndex:6];
+            [enc setBuffer:eng->d_batch_token_ids offset:0 atIndex:7];
+            [enc dispatchThreadgroups:MTLSizeMake(n_tiles, B, 1)
+                threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_embed), 1, 1)];
+        }
+
+        /* 2. All layers batched across B tokens */
+        for (uint32_t l = 0u; l < eng->info.num_layers; ++l) {
+            Qw4MtlLayer& ly = eng->layers[l];
+
+            /* Optional Layer-1 PLE/Engram: batched Block-GEMM projections + causal dilated conv1d per token b */
+            if (ly.has_ple) {
+                const uint32_t pr = ly.ple_key_proj.rows;
+                qw4_encode_block_gemm(eng, enc, ly.ple_key_proj, eng->d_engram_cat, 0u, eng->d_work_b, 0u, B, pr);
+                qw4_encode_block_gemm(eng, enc, ly.ple_value_proj, eng->d_engram_cat, 0u, eng->d_work_c, 0u, B, D);
+
+                ScarGpuEngramFuseParams fp = {};
+                fp.d_model       = D;
+                fp.hc_count      = hc;
+                fp.conv_kernel   = ly.ple_conv_k;
+                fp.e_dim         = pr;
+                fp.batch_size    = 1u;
+                fp.flags         = (ly.ple_conv_k > 0u ? 1u : 0u) |
+                                   (ly.ple_norm_key.present ? 2u : 0u) |
+                                   (ly.ple_norm_query.present ? 4u : 0u) |
+                                   (ly.ple_norm_conv.present ? 8u : 0u);
+                fp.conv_dilation = (ly.ple_conv_k > 0u && ly.ple_conv_dil > 0u) ? ly.ple_conv_dil : 1u;
+                const NSUInteger ef_tg = scar_metal_clamped_tg_256(eng->pso_engram_fuse);
+
+                [enc setComputePipelineState:eng->pso_engram_fuse];
+                if ((fp.flags & 2u) != 0u) [enc setBuffer:ly.ple_norm_key.buf offset:ly.ple_norm_key.rel_off atIndex:3];
+                else                       [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
+                if (ly.ple_conv_k > 0u) {
+                    [enc setBuffer:ly.ple_conv1d.buf offset:ly.ple_conv1d.rel_off atIndex:4];
+                    [enc setBuffer:ly.ple_conv_ring offset:0 atIndex:5];
+                } else {
+                    [enc setBuffer:eng->d_dummy offset:0 atIndex:4];
+                    [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
+                }
+                if ((fp.flags & 4u) != 0u) [enc setBuffer:ly.ple_norm_query.buf offset:ly.ple_norm_query.rel_off atIndex:7];
+                else                       [enc setBuffer:eng->d_dummy offset:0 atIndex:7];
+                if ((fp.flags & 8u) != 0u) [enc setBuffer:ly.ple_norm_conv.buf offset:ly.ple_norm_conv.rel_off atIndex:8];
+                else                       [enc setBuffer:eng->d_dummy offset:0 atIndex:8];
+                [enc setBuffer:eng->d_work_a offset:0 atIndex:9];
+
+                for (uint32_t b = 0u; b < B; ++b) {
+                    fp.conv_pos = (ly.ple_conv_k > 0u && ly.ple_conv_ring_len > 0u)
+                        ? ((ly.ple_conv_pos + b) % ly.ple_conv_ring_len) : 0u;
+                    [enc setBytes:&fp length:sizeof(fp) atIndex:0];
+                    [enc setBuffer:eng->d_work_b offset:(NSUInteger)((size_t)b * (size_t)pr * sizeof(float)) atIndex:1];
+                    [enc setBuffer:eng->d_work_c offset:(NSUInteger)((size_t)b * (size_t)D * sizeof(float)) atIndex:2];
+                    [enc setBuffer:eng->d_batch_h_state offset:(NSUInteger)((size_t)b * (size_t)hc * (size_t)D * sizeof(float)) atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(ef_tg, 1, 1)];
+                }
+            }
+
+            /* Attention / Recurrence sublayer */
+            if (ly.has_deltanet || ly.has_scache) {
+                id<MTLBuffer> sub_in_buf = eng->d_batch_h_state;
+                if (ly.has_hc) {
+                    qw4_encode_hc_mix_input(eng, enc, eng->d_batch_h_state, 0u, ly.hc_attn_norm, ly.hc_attn_down,
+                                            ly.hc_attn_up, &ly.hc_attn_inject, eng->d_x_in, eng->d_hc_inj, B);
+                    sub_in_buf = eng->d_x_in;
+                }
+                if (ly.input_norm.present) {
+                    qw4_encode_rms_2e(eng, enc, sub_in_buf, &ly.input_norm, 1u, D, 0u, 1u, eng->d_x_norm, 0u, B);
+                }
+                id<MTLBuffer> norm_in = ly.input_norm.present ? eng->d_x_norm : sub_in_buf;
+
+                if (ly.has_deltanet) {
+                    qw4_encode_block_gemm(eng, enc, ly.dn_in_qkv, norm_in, 0u, eng->d_work_a, 0u, B, ly.dn_qkv_total);
+                    if (ly.dn_in_z.present) {
+                        qw4_encode_block_gemm(eng, enc, ly.dn_in_z, norm_in, 0u, eng->d_work_b, 0u, B, ly.dn_in_z.rows);
+                    }
+                    qw4_encode_block_gemm(eng, enc, ly.dn_in_a, norm_in, 0u, eng->d_work_c, 0u, B, ly.dn_num_v_heads);
+                    qw4_encode_block_gemm(eng, enc, ly.dn_in_b, norm_in, 0u, eng->d_work_d, 0u, B, ly.dn_num_v_heads);
+
+                    ScarGpuDeltaNetStepParams dp = {};
+                    dp.d_model     = D;
+                    dp.num_k_heads = ly.dn_num_k_heads;
+                    dp.num_v_heads = ly.dn_num_v_heads;
+                    dp.k_head_dim  = ly.dn_k_dim;
+                    dp.v_head_dim  = ly.dn_v_dim;
+                    dp.conv_kernel = ly.dn_conv_k;
+                    dp.conv_pos    = ly.dn_conv_pos;
+                    dp.batch_size  = B;
+                    dp.has_norm    = ly.dn_norm.present ? 1u : 0u;
+                    dp.has_z_gate  = ly.dn_in_z.present ? 1u : 0u;
+
+                    [enc setComputePipelineState:eng->pso_dn_conv];
+                    [enc setBytes:&dp length:sizeof(dp) atIndex:0];
+                    [enc setBuffer:eng->d_work_a offset:0 atIndex:1];
+                    [enc setBuffer:ly.dn_conv1d.buf offset:ly.dn_conv1d.rel_off atIndex:2];
+                    [enc setBuffer:ly.dn_conv_ring offset:0 atIndex:3];
+                    [enc setBuffer:eng->d_work_e offset:0 atIndex:4];
+                    NSUInteger c_tg = scar_metal_clamped_tg(eng->pso_dn_conv, 64u);
+                    [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)ly.dn_qkv_total + c_tg - 1u) / c_tg, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(c_tg, 1, 1)];
+
+                    [enc setComputePipelineState:eng->pso_dn_recur_batch];
+                    [enc setBytes:&dp length:sizeof(dp) atIndex:0];
+                    [enc setBuffer:eng->d_work_e offset:0 atIndex:1];
+                    [enc setBuffer:(ly.dn_in_z.present ? eng->d_work_b : eng->d_dummy) offset:0 atIndex:2];
+                    [enc setBuffer:eng->d_work_c offset:0 atIndex:3];
+                    [enc setBuffer:eng->d_work_d offset:0 atIndex:4];
+                    [enc setBuffer:ly.dn_a_log.buf offset:ly.dn_a_log.rel_off atIndex:5];
+                    [enc setBuffer:ly.dn_dt_bias.buf offset:ly.dn_dt_bias.rel_off atIndex:6];
+                    if (ly.dn_norm.present) [enc setBuffer:ly.dn_norm.buf offset:ly.dn_norm.rel_off atIndex:7];
+                    else                    [enc setBuffer:eng->d_dummy offset:0 atIndex:7];
+                    [enc setBuffer:ly.dn_state_s offset:0 atIndex:8];
+                    [enc setBuffer:eng->d_work_a offset:0 atIndex:9];
+                    [enc dispatchThreadgroups:MTLSizeMake(ly.dn_num_v_heads, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg(eng->pso_dn_recur_batch, 128u), 1, 1)];
+
+                    qw4_encode_block_gemm(eng, enc, ly.dn_out_proj, eng->d_work_a, 0u, eng->d_sub_out, 0u, B, D);
+                } else {
+                    /* Transplanted Sovereign Native GQA SCache MH O(1): batched Q/K/V/O GEMMs + strictly causal b=0..B-1 update+recall+uscar */
+                    const uint32_t q_stride = (ly.qsa_has_gate != 0u) ? (2u * ly.qsa_o_in) : ly.qsa_o_in;
+                    if (ly.qsa_has_gate != 0u) {
+                        qw4_encode_block_gemm(eng, enc, ly.qsa_q, norm_in, 0u, eng->d_work_e, 0u, B, q_stride);
+                        ScarGpuQw4ElemParams dep = {};
+                        dep.dim       = ly.qsa_o_in;
+                        dep.group_dim = ly.qsa_hd;
+                        dep.mode      = 7u;
+                        NSUInteger d_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
+                        [enc setComputePipelineState:eng->pso_elem_op];
+                        [enc setBytes:&dep length:sizeof(dep) atIndex:0];
+                        [enc setBuffer:eng->d_work_e offset:0 atIndex:1];
+                        [enc setBuffer:eng->d_dummy offset:0 atIndex:2];
+                        [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
+                        [enc setBuffer:eng->d_work_a offset:0 atIndex:4];
+                        [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
+                        [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)ly.qsa_o_in + d_tg - 1u) / d_tg, B, 1)
+                            threadsPerThreadgroup:MTLSizeMake(d_tg, 1, 1)];
+                    } else {
+                        qw4_encode_block_gemm(eng, enc, ly.qsa_q, norm_in, 0u, eng->d_work_a, 0u, B, q_stride);
+                    }
+                    qw4_encode_block_gemm(eng, enc, ly.qsa_k, norm_in, 0u, eng->d_work_b, 0u, B, ly.qsa_kv_out);
+                    qw4_encode_block_gemm(eng, enc, ly.qsa_v, norm_in, 0u, eng->d_work_c, 0u, B, ly.qsa_kv_out);
+
+                    ScarGpuQw4ScacheParams sp = {};
+                    sp.d_model      = D;
+                    sp.h_kv_sub     = ly.qsa_h_kv_sub;
+                    sp.q_in_dim     = ly.qsa_o_in;
+                    sp.kv_in_dim    = ly.qsa_kv_out;
+                    sp.ring_len     = eng->cfg.ring_len;
+                    sp.biorth_slots = eng->cfg.biorth_slots;
+                    sp.sub_d        = ly.qsa_sub_d;
+                    sp.q_norm_dim   = ly.qsa_q_norm.present ? ly.qsa_hd : 0u;
+                    sp.k_norm_dim   = ly.qsa_k_norm.present ? ly.qsa_hd : 0u;
+                    sp.has_uscar    = eng->has_uscar ? 1u : 0u;
+                    sp.head_dim     = ly.qsa_hd;
+                    sp.n_q_heads    = ly.qsa_n_q;
+                    sp.n_kv_heads   = ly.qsa_n_kv;
+                    sp.sal_decay    = eng->cfg.sal_decay;
+                    sp.surp_thresh  = eng->cfg.surp_thresh;
+
+                    const NSUInteger su_tg = scar_metal_clamped_tg_256(eng->pso_scache_update);
+                    const NSUInteger sr_tg = scar_metal_clamped_tg_256(eng->pso_scache_recall);
+                    const NSUInteger uq_tg = scar_metal_clamped_tg_256(eng->pso_uscar_query);
+                    for (uint32_t b = 0u; b < B; ++b) {
+                        sp.step_idx = (uint32_t)(base_step + (uint64_t)b);
+                        const NSUInteger q_off  = (NSUInteger)((size_t)b * (size_t)q_stride * sizeof(float));
+                        const NSUInteger kv_off = (NSUInteger)((size_t)b * (size_t)ly.qsa_kv_out * sizeof(float));
+                        const NSUInteger o_off  = (NSUInteger)((size_t)b * (size_t)ly.qsa_o_in * sizeof(float));
+
+                        [enc setComputePipelineState:eng->pso_scache_update];
+                        [enc setBytes:&sp length:sizeof(sp) atIndex:0];
+                        [enc setBuffer:eng->d_work_a offset:q_off atIndex:1];
+                        [enc setBuffer:eng->d_work_b offset:kv_off atIndex:2];
+                        [enc setBuffer:eng->d_work_c offset:kv_off atIndex:3];
+                        if (sp.q_norm_dim > 0u) [enc setBuffer:ly.qsa_q_norm.buf offset:ly.qsa_q_norm.rel_off atIndex:4];
+                        else                    [enc setBuffer:eng->d_dummy offset:0 atIndex:4];
+                        if (sp.k_norm_dim > 0u) [enc setBuffer:ly.qsa_k_norm.buf offset:ly.qsa_k_norm.rel_off atIndex:5];
+                        else                    [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
+                        [enc setBuffer:ly.sc_w_fast offset:0 atIndex:6];
+                        [enc setBuffer:ly.sc_ring_k offset:0 atIndex:7];
+                        [enc setBuffer:ly.sc_ring_v offset:0 atIndex:8];
+                        [enc setBuffer:ly.sc_ring_sal offset:0 atIndex:9];
+                        [enc setBuffer:ly.sc_biorth_k offset:0 atIndex:10];
+                        [enc setBuffer:ly.sc_biorth_v offset:0 atIndex:11];
+                        [enc setBuffer:ly.sc_biorth_p offset:0 atIndex:12];
+                        [enc setBuffer:ly.sc_biorth_sal offset:0 atIndex:13];
+                        [enc setBuffer:eng->d_work_sc offset:0 atIndex:14];
+                        [enc setBuffer:ly.sc_meta_buf offset:0 atIndex:15];
+                        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(su_tg, 1, 1)];
+
+                        [enc setComputePipelineState:eng->pso_scache_recall];
+                        [enc setBytes:&sp length:sizeof(sp) atIndex:0];
+                        [enc setBuffer:eng->d_work_a offset:q_off atIndex:1];
+                        [enc setBuffer:ly.sc_w_fast offset:0 atIndex:2];
+                        [enc setBuffer:ly.sc_ring_k offset:0 atIndex:3];
+                        [enc setBuffer:ly.sc_ring_v offset:0 atIndex:4];
+                        [enc setBuffer:ly.sc_biorth_v offset:0 atIndex:5];
+                        [enc setBuffer:ly.sc_biorth_p offset:0 atIndex:6];
+                        [enc setBuffer:ly.sc_meta_buf offset:0 atIndex:7];
+                        [enc setBuffer:eng->d_work_e offset:o_off atIndex:8];
+                        [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)std::max(ly.qsa_n_q, 1u), 1, 1)
+                            threadsPerThreadgroup:MTLSizeMake(sr_tg, 1, 1)];
+
+                        /* Query .uscar v2 IMMEDIATELY while d_work_sc[0..D-1] holds token b's qu_D! */
+                        if (eng->has_uscar) {
+                            ScarGpuUscarQueryParams up = {};
+                            up.n_rows               = 1u;
+                            up.d_world              = eng->uscar_hdr.d_world;
+                            up.d_bus                = eng->uscar_hdr.d_bus;
+                            up.uscar_num_buckets    = eng->uscar_hdr.num_buckets;
+                            up.uscar_max_leaf_cap   = eng->uscar_hdr.max_leaf_cap;
+                            up.uscar_num_cartridges = eng->uscar_hdr.num_cartridges;
+                            up.uscar_top_m          = (eng->uscar_hdr.top_m_buckets > 0u) ? eng->uscar_hdr.top_m_buckets : 1u;
+                            up.count_hits           = (is_last_chunk && b + 1u == B) ? 1u : 0u;
+                            [enc setComputePipelineState:eng->pso_uscar_query];
+                            [enc setBytes:&up length:sizeof(up) atIndex:0];
+                            [enc setBuffer:eng->d_work_sc offset:0 atIndex:1];
+                            [enc setBuffer:eng->d_e8_lut offset:0 atIndex:2];
+                            [enc setBuffer:eng->uscar_buf offset:0 atIndex:3];
+                            [enc setBuffer:eng->d_uscar_tmp offset:(NSUInteger)((size_t)b * (size_t)D * sizeof(float)) atIndex:4];
+                            [enc setBuffer:eng->d_uscar_hits offset:0 atIndex:5];
+                            [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                                threadsPerThreadgroup:MTLSizeMake(uq_tg, 1, 1)];
+                        }
+                    }
+
+                    {
+                        ScarGpuQw4ElemParams ep = {};
+                        ep.dim       = ly.qsa_o_in;
+                        ep.group_dim = D;
+                        ep.mode      = 5u;
+                        ep.aux0      = eng->has_uscar ? 1u : 0u;
+                        ep.aux1      = ly.qsa_has_gate;
+                        NSUInteger e_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
+                        [enc setComputePipelineState:eng->pso_elem_op];
+                        [enc setBytes:&ep length:sizeof(ep) atIndex:0];
+                        [enc setBuffer:eng->d_work_e offset:0 atIndex:1];
+                        [enc setBuffer:eng->d_uscar_tmp offset:0 atIndex:2];
+                        [enc setBuffer:eng->d_work_a offset:0 atIndex:3];
+                        [enc setBuffer:eng->d_work_d offset:0 atIndex:4];
+                        [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
+                        [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
+                        [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)ly.qsa_o_in + e_tg - 1u) / e_tg, B, 1)
+                            threadsPerThreadgroup:MTLSizeMake(e_tg, 1, 1)];
+                    }
+                    qw4_encode_block_gemm(eng, enc, ly.qsa_o, eng->d_work_d, 0u, eng->d_sub_out, 0u, B, D);
+                }
+
+                /* Residual add into d_batch_h_state[B * hc * D] */
+                {
+                    ScarGpuQw4ElemParams ep = {};
+                    ep.dim        = D;
+                    ep.num_groups = hc;
+                    ep.mode       = 2u;
+                    ep.aux0       = ly.has_hc ? 1u : 0u;
+                    NSUInteger e_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
+                    [enc setComputePipelineState:eng->pso_elem_op];
+                    [enc setBytes:&ep length:sizeof(ep) atIndex:0];
+                    [enc setBuffer:eng->d_sub_out offset:0 atIndex:1];
+                    [enc setBuffer:(ly.has_hc ? eng->d_hc_inj : eng->d_dummy) offset:0 atIndex:2];
+                    [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
+                    [enc setBuffer:eng->d_batch_h_state offset:0 atIndex:4];
+                    [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
+                    [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)D + e_tg - 1u) / e_tg, B, 1)
+                        threadsPerThreadgroup:MTLSizeMake(e_tg, 1, 1)];
+                }
+            }
+
+            /* Grouped Batched MoE Top-K Sublayer */
+            if (ly.has_moe) {
+                id<MTLBuffer> sub_in_buf = eng->d_batch_h_state;
+                if (ly.has_hc) {
+                    qw4_encode_hc_mix_input(eng, enc, eng->d_batch_h_state, 0u, ly.hc_mlp_norm, ly.hc_mlp_down,
+                                            ly.hc_mlp_up, &ly.hc_mlp_inject, eng->d_x_in, eng->d_hc_inj, B);
+                    sub_in_buf = eng->d_x_in;
+                }
+                if (ly.post_attn_norm.present) {
+                    qw4_encode_rms_2e(eng, enc, sub_in_buf, &ly.post_attn_norm, 1u, D, 0u, 1u, eng->d_x_norm, 0u, B);
+                }
+                id<MTLBuffer> norm_in = ly.post_attn_norm.present ? eng->d_x_norm : sub_in_buf;
+
+                /* 1. Batched Router (raw FP16 GEMM) + Batched Tsallis-1.5 Top-K routing */
+                qw4_encode_raw_f16_gemm(eng, enc, ly.moe_gate, norm_in, eng->d_moe_scores, 0u, B, ly.moe_num_experts, 0u, 0u, 1.0f);
+                uint32_t K = std::min(eng->info.moe_top_k, std::min(ly.moe_num_experts, (uint32_t)SCAR_MOE_MAX_TOPK));
+                if (K == 0u) K = 1u;
+                {
+                    ScarGpuMoeRouteParams mp = {};
+                    mp.d_model        = D;
+                    mp.moe_inter      = ly.moe_inter;
+                    mp.num_experts    = ly.moe_num_experts;
+                    mp.top_k          = K;
+                    mp.has_shared     = ly.moe_has_shared;
+                    mp.norm_topk_prob = 1u;
+                    [enc setComputePipelineState:eng->pso_moe_route];
+                    [enc setBytes:&mp length:sizeof(mp) atIndex:0];
+                    [enc setBuffer:eng->d_moe_scores offset:0 atIndex:1];
+                    [enc setBuffer:eng->d_moe_topk_ids offset:0 atIndex:2];
+                    [enc setBuffer:eng->d_moe_topk_w offset:0 atIndex:3];
+                    [enc dispatchThreadgroups:MTLSizeMake(B, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg(eng->pso_moe_route, 128u), 1, 1)];
+                }
+
+                /* 2. Batched shared gate BEFORE MTLSharedEvent signal (dedicated d_moe_sh_gate[B]!) */
+                qw4_encode_moe_shared_gate(eng, enc, ly, norm_in, B);
+
+                if (!eng->moe_lru_enabled) {
+                    /* Full Zero-Copy: 100% Zero-Sync GPU-only group sort + indirect grouped Block-GEMM! */
+                    qw4_encode_moe_shared_body(eng, enc, ly, norm_in, B);
+
+                    const NSUInteger act_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
+                    ScarGpuMoeGroupSortParams sp = {};
+                    sp.batch_size   = B;
+                    sp.top_k        = K;
+                    sp.num_experts  = ly.moe_num_experts;
+                    sp.max_tiles_gu = ly.moe_max_tiles_gu;
+                    sp.max_scar_gu  = ly.moe_max_scar_gu;
+                    sp.row_tgs_gu   = std::min((2u * ly.moe_inter + 3u) / 4u, 32768u);
+                    sp.act_tgs      = (uint32_t)(((NSUInteger)ly.moe_inter + act_tg - 1u) / act_tg);
+                    sp.max_tiles_dn = ly.moe_max_tiles_dn;
+                    sp.max_scar_dn  = ly.moe_max_scar_dn;
+                    sp.row_tgs_dn   = std::min((D + 3u) / 4u, 32768u);
+
+                    [enc setComputePipelineState:eng->pso_moe_group_sort];
+                    [enc setBytes:&sp length:sizeof(sp) atIndex:0];
+                    [enc setBuffer:eng->d_moe_topk_ids offset:0 atIndex:1];
+                    [enc setBuffer:eng->d_moe_topk_w offset:0 atIndex:2];
+                    [enc setBuffer:eng->d_moe_assign_eid offset:0 atIndex:3];
+                    [enc setBuffer:eng->d_moe_assign_tok offset:0 atIndex:4];
+                    [enc setBuffer:eng->d_moe_assign_dst offset:0 atIndex:5];
+                    [enc setBuffer:eng->d_moe_chunks offset:0 atIndex:6];
+                    [enc setBuffer:eng->d_moe_meta offset:0 atIndex:7];
+                    [enc setBuffer:eng->d_moe_indirect offset:0 atIndex:8];
+                    [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
+                        threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_moe_group_sort), 1, 1)];
+
+                    qw4_encode_moe_grouped_gemm(
+                        eng, enc, ly.moe_slab_buf, ly.moe_slab_rel_off,
+                        eng->d_dummy, eng->d_dummy, eng->d_dummy, ly.moe_slots_buf,
+                        D, ly.moe_inter, ly.moe_max_tiles_gu, ly.moe_max_tiles_dn,
+                        ly.moe_max_scar_gu, ly.moe_max_scar_dn, true, 0u, 0u, norm_in);
+                } else {
+                    /* Budgeted MoE LRU: overlap batched GPU shared_body with Wave 0 hit-first CPU pread via MTLSharedEvent! */
+                    [enc endEncoding];
+                    enc = nil;
+
+                    if (ly.moe_has_shared != 0u && eng->moe_shared_ev != nil && eng->moe_ev_listener != nil && eng->moe_ev_waiter != nullptr) {
+                        if (eng->moe_ev_val == UINT64_MAX) goto chunk_fail;
+                        const uint64_t sig = ++eng->moe_ev_val;
+                        [cmd encodeSignalEvent:eng->moe_shared_ev value:sig];
+
+                        enc = [cmd computeCommandEncoder];
+                        if (enc == nil) goto chunk_fail;
+                        qw4_encode_moe_shared_body(eng, enc, ly, norm_in, B);
+                        [enc endEncoding];
+                        enc = nil;
+
+                        std::shared_ptr<Qw4SharedEventWaiter> waiter = eng->moe_ev_waiter;
+                        [eng->moe_shared_ev notifyListener:eng->moe_ev_listener atValue:sig block:^(id<MTLSharedEvent> ev, uint64_t val) {
+                            (void)ev;
+                            std::lock_guard<std::mutex> lk(waiter->mu);
+                            if (val > waiter->signaled_val) waiter->signaled_val = val;
+                            waiter->cv.notify_all();
+                        }];
+                        [cmd addCompletedHandler:^(id<MTLCommandBuffer> cb) {
+                            if (cb.status != MTLCommandBufferStatusCompleted) {
+                                std::lock_guard<std::mutex> lk(waiter->mu);
+                                if (sig > waiter->failed_sig) waiter->failed_sig = sig;
+                                waiter->cv.notify_all();
+                            }
+                        }];
+
+                        committed_any_cb = true;
+                        [cmd commit];
+                        prev_done = in_flight_cmd;
+                        in_flight_cmd = cmd;
+                        cmd = nil;
+
+                        {
+                            std::unique_lock<std::mutex> lk(waiter->mu);
+                            waiter->cv.wait(lk, [&]() {
+                                return waiter->signaled_val >= sig || waiter->failed_sig >= sig;
+                            });
+                            if (waiter->failed_sig >= sig) goto chunk_fail;
+                        }
+                        if (prev_done != nil) {
+                            [prev_done waitUntilCompleted];
+                            bool prev_ok = (prev_done.status == MTLCommandBufferStatusCompleted);
+                            prev_done = nil;
+                            if (!prev_ok) goto chunk_fail;
+                        }
+                    } else {
+                        committed_any_cb = true;
+                        if (scar_metal_commit_and_wait_common(cmd, -1) != 0) goto chunk_fail;
+                        cmd = nil;
+                        if (in_flight_cmd != nil) {
+                            [in_flight_cmd waitUntilCompleted];
+                            bool prev_ok = (in_flight_cmd.status == MTLCommandBufferStatusCompleted);
+                            in_flight_cmd = nil;
+                            if (!prev_ok) goto chunk_fail;
+                        }
+                    }
+
+                    Qw4MoeBatchPlan plan;
+                    if (qw4_moe_lru_build_batch_plan(eng, l, ly, B, K, &plan) != 0) goto chunk_fail;
+
+                    id<MTLBuffer> pb0 = eng->moe_lru_pool_bufs[0];
+                    id<MTLBuffer> pb1 = (eng->moe_lru_pool_bufs[1] != nil) ? eng->moe_lru_pool_bufs[1] : eng->d_dummy;
+                    id<MTLBuffer> pb2 = (eng->moe_lru_pool_bufs[2] != nil) ? eng->moe_lru_pool_bufs[2] : eng->d_dummy;
+                    id<MTLBuffer> pb3 = (eng->moe_lru_pool_bufs[3] != nil) ? eng->moe_lru_pool_bufs[3] : eng->d_dummy;
+
+                    if (plan.num_uniq == 0u) {
+                        cmd = [eng->queue commandBuffer];
+                        enc = (cmd != nil) ? [cmd computeCommandEncoder] : nil;
+                        if (cmd == nil || enc == nil) goto chunk_fail;
+                    } else {
+                        const uint32_t wave_cap = eng->moe_lru_max_wave;
+                        if (wave_cap == 0u) goto chunk_fail;
+                        uint32_t u_pos = 0u;
+                        while (u_pos < plan.num_uniq) {
+                            const uint32_t w_cnt = std::min(wave_cap, plan.num_uniq - u_pos);
+                            const bool is_last_wave = (u_pos + w_cnt >= plan.num_uniq);
+
+                            /* If wave > 0, previous wave's CB was ALREADY committed and waited before we touch pool/slots! */
+                            uint32_t eff_t_gu = 1u, eff_t_dn = 1u, eff_s_gu = 0u, eff_s_dn = 0u;
+                            if (qw4_moe_lru_load_expert_set(
+                                    eng, l, ly, plan.uniq_eids + u_pos, w_cnt,
+                                    &eff_t_gu, &eff_t_dn, &eff_s_gu, &eff_s_dn) != 0) {
+                                goto chunk_fail;
+                            }
+
+                            /* Build wave-local sorted assignments & TM=8 chunks in GPU shared buffers */
+                            uint32_t* ae_p = static_cast<uint32_t*>([eng->d_moe_assign_eid contents]);
+                            uint32_t* at_p = static_cast<uint32_t*>([eng->d_moe_assign_tok contents]);
+                            uint32_t* ad_p = static_cast<uint32_t*>([eng->d_moe_assign_dst contents]);
+                            ScarGpuMoeGemmChunk* ch_p = static_cast<ScarGpuMoeGemmChunk*>([eng->d_moe_chunks contents]);
+                            uint32_t w_assign = 0u;
+                            uint32_t w_chunks = 0u;
+                            for (uint32_t lu = 0u; lu < w_cnt; ++lu) {
+                                const uint32_t st  = plan.uniq_start[u_pos + lu];
+                                const uint32_t cnt = plan.uniq_cnt[u_pos + lu];
+                                const uint32_t a0  = w_assign;
+                                for (uint32_t c = 0u; c < cnt; ++c) {
+                                    ae_p[w_assign] = lu;
+                                    at_p[w_assign] = plan.assign_tok[st + c];
+                                    ad_p[w_assign] = plan.assign_dst[st + c];
+                                    w_assign++;
+                                }
+                                uint32_t off = 0u;
+                                while (off < cnt) {
+                                    const uint32_t tc = std::min((uint32_t)SCAR_QW4_GEMM_TM, cnt - off);
+                                    ch_p[w_chunks++] = { lu, a0 + off, tc, 0u };
+                                    off += tc;
+                                }
+                            }
+
+                            cmd = [eng->queue commandBuffer];
+                            enc = (cmd != nil) ? [cmd computeCommandEncoder] : nil;
+                            if (cmd == nil || enc == nil) goto chunk_fail;
+
+                            qw4_encode_moe_grouped_gemm(
+                                eng, enc, pb0, 0u, pb1, pb2, pb3, eng->d_moe_active_slots,
+                                D, ly.moe_inter, eff_t_gu, eff_t_dn, eff_s_gu, eff_s_dn,
+                                false, w_assign, w_chunks, norm_in);
+
+                            if (!is_last_wave) {
+                                /* Mandatory barrier before Wave w+1 evicts pool slots or rewrites d_moe_active_slots! */
+                                [enc endEncoding];
+                                enc = nil;
+                                committed_any_cb = true;
+                                if (scar_metal_commit_and_wait_common(cmd, -1) != 0) goto chunk_fail;
+                                cmd = nil;
+                                if (in_flight_cmd != nil) {
+                                    [in_flight_cmd waitUntilCompleted];
+                                    bool prev_ok = (in_flight_cmd.status == MTLCommandBufferStatusCompleted);
+                                    in_flight_cmd = nil;
+                                    if (!prev_ok) goto chunk_fail;
+                                }
+                            }
+                            u_pos += w_cnt;
+                        }
+                    }
+                }
+
+                /* 4. Batched MoE weighted accumulate + residual add into d_batch_h_state[B * hc * D] */
+                {
+                    ScarGpuQw4ElemParams ep = {};
+                    ep.dim        = D;
+                    ep.num_groups = K;
+                    ep.group_dim  = K;
+                    ep.mode       = 3u;
+                    ep.aux0       = ly.moe_has_shared;
+                    ep.aux1       = ly.moe_shared_gate.present ? 1u : 0u;
+                    NSUInteger e_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
+                    [enc setComputePipelineState:eng->pso_elem_op];
+                    [enc setBytes:&ep length:sizeof(ep) atIndex:0];
+                    [enc setBuffer:eng->d_moe_exp_out offset:0 atIndex:1];
+                    [enc setBuffer:eng->d_moe_topk_w offset:0 atIndex:2];
+                    [enc setBuffer:eng->d_moe_sh_out offset:0 atIndex:3];
+                    [enc setBuffer:eng->d_sub_out offset:0 atIndex:4];
+                    [enc setBuffer:eng->d_moe_sh_gate offset:0 atIndex:5];
+                    [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)D + e_tg - 1u) / e_tg, B, 1)
+                        threadsPerThreadgroup:MTLSizeMake(e_tg, 1, 1)];
+                }
+                {
+                    ScarGpuQw4ElemParams ep = {};
+                    ep.dim        = D;
+                    ep.num_groups = hc;
+                    ep.mode       = 2u;
+                    ep.aux0       = ly.has_hc ? 1u : 0u;
+                    NSUInteger e_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
+                    [enc setComputePipelineState:eng->pso_elem_op];
+                    [enc setBytes:&ep length:sizeof(ep) atIndex:0];
+                    [enc setBuffer:eng->d_sub_out offset:0 atIndex:1];
+                    [enc setBuffer:(ly.has_hc ? eng->d_hc_inj : eng->d_dummy) offset:0 atIndex:2];
+                    [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
+                    [enc setBuffer:eng->d_batch_h_state offset:0 atIndex:4];
+                    [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
+                    [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
+                    [enc dispatchThreadgroups:MTLSizeMake(((NSUInteger)D + e_tg - 1u) / e_tg, B, 1)
+                        threadsPerThreadgroup:MTLSizeMake(e_tg, 1, 1)];
+                }
+            }
+        }
+
+        /* 3 & 4. Optional final-token readout ONLY on final chunk & !skip_readout */
+        if (!skip_readout) {
+            const NSUInteger last_h_off = (NSUInteger)((size_t)(B - 1u) * (size_t)hc * (size_t)D * sizeof(float));
+            qw4_encode_final_readout(eng, enc, eng->d_batch_h_state, last_h_off, base_step + (uint64_t)(B - 1u));
+        }
+
+        [enc endEncoding];
+        enc = nil;
+        committed_any_cb = true;
+        rc = scar_metal_commit_and_wait_common(cmd, -1);
+        cmd = nil;
+        if (in_flight_cmd != nil) {
+            [in_flight_cmd waitUntilCompleted];
+            bool prev_ok = (in_flight_cmd.status == MTLCommandBufferStatusCompleted);
+            in_flight_cmd = nil;
+            if (!prev_ok) rc = -1;
+        }
+        if (rc != 0) goto chunk_fail;
+
+        /* Commit PLE token history & circular conv positions ONLY after GPU CB succeeds */
+        memcpy(eng->ple_tok_hist, cur_ple_hist, sizeof(eng->ple_tok_hist));
+        for (Qw4MtlLayer& ly : eng->layers) {
+            if (ly.has_ple && ly.ple_conv_ring_len > 0u) {
+                ly.ple_conv_pos = (ly.ple_conv_pos + B) % ly.ple_conv_ring_len;
+            }
+            if (ly.has_deltanet && ly.dn_conv_k > 0u) {
+                ly.dn_conv_pos = (ly.dn_conv_pos + B) % ly.dn_conv_k;
+            }
+        }
+
+        if (is_last_chunk) {
+            if (!skip_readout && out_last_logits_opt != nullptr) {
+                memcpy(out_last_logits_opt, [eng->d_logits contents], (size_t)V * sizeof(float));
+            }
+            if (out_last_metrics != nullptr) {
+                qw4_populate_step_metrics(eng, skip_readout, base_step + (uint64_t)(B - 1u), out_last_metrics);
+            }
+        }
+        eng->step_idx += (uint64_t)B;
+        return 0;
+
+    chunk_fail:
+        if (enc != nil) {
+            [enc endEncoding];
+            enc = nil;
+        }
+        if (prev_done != nil) {
+            [prev_done waitUntilCompleted];
+            prev_done = nil;
+        }
+        if (in_flight_cmd != nil) {
+            [in_flight_cmd waitUntilCompleted];
+            in_flight_cmd = nil;
+        }
+        if (eng->moe_shared_ev != nil) {
+            uint64_t sv = eng->moe_shared_ev.signaledValue;
+            if (sv > eng->moe_ev_val) eng->moe_ev_val = sv;
+        }
+        memcpy(rec_p, saved_recent, sizeof(saved_recent));
+        eng->recent_pos = old_recent_pos;
+        eng->recent_len = old_recent_len;
+        if (committed_any_cb) {
+            eng->state_poisoned = true;
+        }
+        return -1;
+    }
+}
+
+int scar_qw4_metal_prefill_tokens(
+    ScarQw4MetalEngine* eng,
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint32_t step_flags,
+    float* out_last_logits_opt,
+    ScarQw4StepMetrics* out_last_metrics
+) {
+    if (eng == nullptr || eng->state_poisoned) return -1;
+    if (scar_qw4_validate_prefill_args(token_ids, count, eng->info.vocab_size, step_flags, out_last_logits_opt) != 0) {
+        return -1;
+    }
+    uint32_t pos = 0u;
+    while (pos < count) {
+        const uint32_t B = std::min((uint32_t)SCAR_QW4_PREFILL_MAX_BATCH, count - pos);
+        const bool is_last_chunk = (pos + B >= count);
+        if (qw4_metal_prefill_chunk(
+                eng, token_ids + pos, B, is_last_chunk, step_flags,
+                is_last_chunk ? out_last_logits_opt : nullptr,
+                is_last_chunk ? out_last_metrics : nullptr) != 0) {
+            if (pos > 0u) eng->state_poisoned = true;
+            return -1;
+        }
+        pos += B;
+    }
+    return 0;
 }
 
 } /* extern "C" */
