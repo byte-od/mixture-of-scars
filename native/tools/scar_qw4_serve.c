@@ -771,7 +771,7 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     }
 
     ScarQw4ParsedOutput parsed;
-    if (scar_qw4_parse_assistant_output(raw_out, raw_len, &parsed) != 0) {
+    if (scar_qw4_parse_assistant_output_ex(raw_out, raw_len, req.tools_raw_json, &parsed) != 0) {
         free(raw_out);
         scar_qw4_chat_request_free(&req);
         return req.stream ? -1 : serve_send_error(cfd, 500, "Internal Server Error", "output parse failed");

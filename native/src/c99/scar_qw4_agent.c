@@ -939,12 +939,201 @@ fail:
     return -1;
 }
 
+enum {
+    QW4_XML_MAX_PARAMS    = 64u,
+    QW4_XML_MAX_IDENT_LEN = 128u,
+    QW4_XML_IDENT_BUF_CAP = QW4_XML_MAX_IDENT_LEN + 1u
+};
+
+static int qw4_is_ascii_ws(uint8_t c) {
+    return (c == ' ' || c == '\t' || c == '\r' || c == '\n') ? 1 : 0;
+}
+
+static int qw4_xml_ident_valid(const char* p, size_t n) {
+    if (p == NULL || n == 0u || n > (size_t)QW4_XML_MAX_IDENT_LEN) return 0;
+    for (size_t i = 0u; i < n; ++i) {
+        unsigned char c = (unsigned char)p[i];
+        if (c <= 0x20u || c == 0x7Fu || c == '<' || c == '>') return 0;
+    }
+    return 1;
+}
+
+static const char* qw4_memmem(const char* hay, size_t hay_len, const char* needle, size_t needle_len) {
+    if (needle_len == 0u) return hay;
+    if (hay == NULL || needle == NULL || hay_len < needle_len) return NULL;
+    for (size_t i = 0u; i + needle_len <= hay_len; ++i) {
+        if (hay[i] == needle[0] && memcmp(hay + i, needle, needle_len) == 0) {
+            return hay + i;
+        }
+    }
+    return NULL;
+}
+
+/* Atomically formats historical OpenAI tool_call as Qwen4 native XML <function=...><parameter=...>...</parameter></function>.
+ * Returns 0 on full success (appended to dst), or -1 on any schema/injection/parse issue (dst untouched, caller uses JSON). */
+static int qw4_try_append_tool_call_xml(Qw4StrBuf* dst, const char* fn_name, const char* fn_args) {
+    if (dst == NULL || fn_name == NULL || !qw4_xml_ident_valid(fn_name, strlen(fn_name))) return -1;
+
+    Qw4StrBuf tmp;
+    sb_init(&tmp);
+    char* seen_keys[QW4_XML_MAX_PARAMS];
+    uint32_t n_seen = 0u;
+    int rc = -1;
+
+    sb_append_str(&tmp, "\n<tool_call>\n<function=");
+    sb_append_str(&tmp, fn_name);
+    sb_append_str(&tmp, ">\n");
+
+    if (fn_args != NULL && fn_args[0] != '\0') {
+        ScarJsonCursor aj = { (const uint8_t*)fn_args, strlen(fn_args), 0u };
+        scar_json_skip_ws(&aj);
+        if (aj.pos >= aj.len || aj.ptr[aj.pos] != '{') goto cleanup;
+        aj.pos++;
+        scar_json_skip_ws(&aj);
+        if (aj.pos < aj.len && aj.ptr[aj.pos] == '}') {
+            aj.pos++;
+        } else {
+            for (;;) {
+                if (n_seen >= (uint32_t)QW4_XML_MAX_PARAMS) goto cleanup;
+                char* pk = NULL;
+                if (qw4_json_read_alloc_string(&aj, &pk) != 0) goto cleanup;
+                size_t pk_len = strlen(pk);
+                if (!qw4_xml_ident_valid(pk, pk_len)) { free(pk); goto cleanup; }
+                int dup = 0;
+                for (uint32_t s = 0u; s < n_seen; ++s) {
+                    if (strcmp(seen_keys[s], pk) == 0) { dup = 1; break; }
+                }
+                if (dup) { free(pk); goto cleanup; }
+                seen_keys[n_seen++] = pk;
+
+                scar_json_skip_ws(&aj);
+                if (aj.pos >= aj.len || aj.ptr[aj.pos] != ':') goto cleanup;
+                aj.pos++;
+                scar_json_skip_ws(&aj);
+                if (aj.pos >= aj.len) goto cleanup;
+
+                char* pv_alloc = NULL;
+                const char* vp = NULL;
+                size_t vlen = 0u;
+                if (aj.ptr[aj.pos] == '"') {
+                    if (qw4_json_read_alloc_string(&aj, &pv_alloc) != 0) goto cleanup;
+                    vp   = pv_alloc;
+                    vlen = strlen(pv_alloc);
+                } else {
+                    size_t v0 = aj.pos;
+                    if (scar_json_skip_value(&aj, 1) != 0) goto cleanup;
+                    vp   = (const char*)(aj.ptr + v0);
+                    vlen = aj.pos - v0;
+                }
+
+                /* Block all XML & ChatML special-token framing injection inside historical multi-turn tool arguments */
+                static const struct { const char* tag; size_t len; } kForbiddenFraming[] = {
+                    { "<function=",      10u }, { "</function>",      11u },
+                    { "<parameter=",     11u }, { "</parameter>",     12u },
+                    { "<tool_call>",     11u }, { "</tool_call>",     12u },
+                    { "<tool_response>", 15u }, { "</tool_response>", 16u },
+                    { "<tools>",          7u }, { "</tools>",          8u },
+                    { "<think>",          7u }, { "</think>",          8u },
+                    { "<|im_start|>",    12u }, { "<|im_end|>",       10u },
+                    { "<|endoftext|>",   13u }
+                };
+                int has_forbidden = 0;
+                for (size_t fi = 0u; fi < sizeof(kForbiddenFraming) / sizeof(kForbiddenFraming[0]); ++fi) {
+                    if (qw4_memmem(vp, vlen, kForbiddenFraming[fi].tag, kForbiddenFraming[fi].len) != NULL) {
+                        has_forbidden = 1;
+                        break;
+                    }
+                }
+                if (has_forbidden) {
+                    free(pv_alloc);
+                    goto cleanup;
+                }
+
+                sb_append_str(&tmp, "<parameter=");
+                sb_append_mem(&tmp, pk, pk_len);
+                sb_append_str(&tmp, ">\n");
+                sb_append_mem(&tmp, vp, vlen);
+                sb_append_str(&tmp, "\n</parameter>\n");
+                free(pv_alloc);
+
+                scar_json_skip_ws(&aj);
+                if (aj.pos < aj.len && aj.ptr[aj.pos] == ',') { aj.pos++; scar_json_skip_ws(&aj); continue; }
+                if (aj.pos < aj.len && aj.ptr[aj.pos] == '}') { aj.pos++; break; }
+                goto cleanup;
+            }
+        }
+        scar_json_skip_ws(&aj);
+        if (aj.pos != aj.len) goto cleanup;
+    }
+
+    sb_append_str(&tmp, "</function>\n</tool_call>");
+    if (tmp.err || tmp.data == NULL) goto cleanup;
+    sb_append_mem(dst, tmp.data, tmp.len);
+    rc = 0;
+
+cleanup:
+    for (uint32_t s = 0u; s < n_seen; ++s) free(seen_keys[s]);
+    sb_free(&tmp);
+    return rc;
+}
+
+/* Appends raw bytes replacing every '<' with "\u003c" so JSON string literals inside ChatML
+ * cannot inject framing tags (</tool_call>, <|im_end|>, <|im_start|>) while staying 100% RFC-8259 valid. */
+static void qw4_sb_append_no_lt_json(Qw4StrBuf* sb, const char* s, size_t n) {
+    size_t i = 0u;
+    while (i < n) {
+        size_t start = i;
+        while (i < n && s[i] != '<') i++;
+        if (i > start) sb_append_mem(sb, s + start, i - start);
+        if (i < n && s[i] == '<') {
+            sb_append_mem(sb, "\\u003c", 6u);
+            i++;
+        }
+    }
+}
+
+static void qw4_sb_append_json_str_no_lt(Qw4StrBuf* sb, const char* s, size_t n) {
+    Qw4StrBuf tmp;
+    sb_init(&tmp);
+    sb_append_json_str(&tmp, s, n);
+    if (tmp.err || tmp.data == NULL) {
+        sb->err = 1;
+    } else {
+        qw4_sb_append_no_lt_json(sb, tmp.data, tmp.len);
+    }
+    sb_free(&tmp);
+}
+
+static void qw4_append_tool_call_json_fallback(Qw4StrBuf* sb, const char* fn_name, const char* fn_args) {
+    sb_append_str(sb, "\n<tool_call>\n{\"name\": ");
+    qw4_sb_append_json_str_no_lt(sb, fn_name, strlen(fn_name));
+    sb_append_str(sb, ", \"arguments\": ");
+    if (fn_args == NULL || fn_args[0] == '\0') {
+        sb_append_str(sb, "{}");
+    } else {
+        size_t alen = strlen(fn_args);
+        ScarJsonCursor aj = { (const uint8_t*)fn_args, alen, 0u };
+        scar_json_skip_ws(&aj);
+        int is_valid_obj = 0;
+        if (aj.pos < aj.len && aj.ptr[aj.pos] == '{' && scar_json_skip_value(&aj, 0) == 0) {
+            scar_json_skip_ws(&aj);
+            if (aj.pos == aj.len) is_valid_obj = 1;
+        }
+        if (is_valid_obj) {
+            /* Valid RFC-8259 object: '<' can only occur inside string literals, so \u003c is strictly valid */
+            qw4_sb_append_no_lt_json(sb, fn_args, alen);
+        } else {
+            qw4_sb_append_json_str_no_lt(sb, fn_args, alen);
+        }
+    }
+    sb_append_str(sb, "}\n</tool_call>");
+}
+
 static void qw4_append_tools_system_block(Qw4StrBuf* sb, const char* tools_raw_json) {
     if (tools_raw_json == NULL || tools_raw_json[0] == '\0') return;
     sb_append_str(sb,
         "\n\n# Tools\n\n"
-        "You may call one or more functions to assist with the user query.\n\n"
-        "You are provided with function signatures within <tools></tools> XML tags:\n"
+        "You have access to the following functions:\n\n"
         "<tools>\n");
     /* Emit each tool element (one per line if array, or raw JSON fallback) */
     ScarJsonCursor j = { (const uint8_t*)tools_raw_json, strlen(tools_raw_json), 0u };
@@ -966,9 +1155,13 @@ static void qw4_append_tools_system_block(Qw4StrBuf* sb, const char* tools_raw_j
     }
     sb_append_str(sb,
         "</tools>\n\n"
-        "For each function call, return a json object with function name and arguments within <tool_call></tool_call> XML tags:\n"
+        "If you choose to call a function ONLY reply in the following format with NO suffix:\n\n"
         "<tool_call>\n"
-        "{\"name\": <function-name>, \"arguments\": <args-json-object>}\n"
+        "<function=example_function_name>\n"
+        "<parameter=example_parameter_1>\n"
+        "value_1\n"
+        "</parameter>\n"
+        "</function>\n"
         "</tool_call>");
 }
 
@@ -1090,11 +1283,9 @@ int scar_qw4_format_chat_prompt(
                             }
                         }
                         if (fn_name != NULL && fn_name[0] != '\0') {
-                            sb_append_str(&sb, "\n<tool_call>\n{\"name\": ");
-                            sb_append_json_str(&sb, fn_name, strlen(fn_name));
-                            sb_append_str(&sb, ", \"arguments\": ");
-                            sb_append_str(&sb, (fn_args != NULL && fn_args[0] != '\0') ? fn_args : "{}");
-                            sb_append_str(&sb, "}\n</tool_call>");
+                            if (qw4_try_append_tool_call_xml(&sb, fn_name, fn_args) != 0) {
+                                qw4_append_tool_call_json_fallback(&sb, fn_name, fn_args);
+                            }
                         }
                         free(fn_name);
                         free(fn_args);
@@ -1127,18 +1318,42 @@ int scar_qw4_format_chat_prompt(
 }
 
 /* ============================================================================
- * 5. Structured <think> + <tool_call> Output Parser
+ * 5. Structured <think> + <tool_call> Output Parser (Hermes JSON + Qwen4 XML)
  * ============================================================================ */
 
-static const char* qw4_memmem(const char* hay, size_t hay_len, const char* needle, size_t needle_len) {
-    if (needle_len == 0u) return hay;
-    if (hay == NULL || needle == NULL || hay_len < needle_len) return NULL;
-    for (size_t i = 0u; i + needle_len <= hay_len; ++i) {
-        if (hay[i] == needle[0] && memcmp(hay + i, needle, needle_len) == 0) {
-            return hay + i;
+/* Unconditional ownership transfer of heap-allocated name/args into out_tc.
+ * Always frees name/args on any error so neither JSON nor XML callers can leak. */
+static int qw4_init_tool_call(
+    uint32_t call_idx,
+    char* name,
+    char* args,
+    ScarQw4ToolCall* out_tc
+) {
+    memset(out_tc, 0, sizeof(*out_tc));
+    if (name == NULL || name[0] == '\0') {
+        free(name);
+        free(args);
+        return -1;
+    }
+    if (args == NULL) {
+        args = qw4_dup_mem("{}", 2u);
+        if (args == NULL) {
+            free(name);
+            return -1;
         }
     }
-    return NULL;
+    char id_buf[32];
+    (void)snprintf(id_buf, sizeof(id_buf), "call_scar_%u", call_idx);
+    char* id = qw4_dup_mem(id_buf, strlen(id_buf));
+    if (id == NULL) {
+        free(name);
+        free(args);
+        return -1;
+    }
+    out_tc->id             = id;
+    out_tc->name           = name;
+    out_tc->arguments_json = args;
+    return 0;
 }
 
 static int qw4_parse_tool_call_json_block(
@@ -1167,6 +1382,7 @@ static int qw4_parse_tool_call_json_block(
 
         if (strcmp(key, "name") == 0) {
             free(name);
+            name = NULL;
             if (qw4_json_read_alloc_string(&j, &name) != 0) goto fail;
         } else if (strcmp(key, "arguments") == 0) {
             free(args);
@@ -1190,28 +1406,477 @@ static int qw4_parse_tool_call_json_block(
         goto fail;
     }
     scar_json_skip_ws(&j);
-    if (j.pos != j.len || name == NULL || name[0] == '\0') goto fail;
-    if (args == NULL) {
-        args = qw4_dup_mem("{}", 2u);
-        if (args == NULL) goto fail;
-    }
-    char id_buf[32];
-    (void)snprintf(id_buf, sizeof(id_buf), "call_scar_%u", call_idx);
-    out_tc->id             = qw4_dup_mem(id_buf, strlen(id_buf));
-    out_tc->name           = name;
-    out_tc->arguments_json = args;
-    if (out_tc->id == NULL) {
-        free(out_tc->name);
-        free(out_tc->arguments_json);
-        memset(out_tc, 0, sizeof(*out_tc));
-        return -1;
-    }
-    return 0;
+    if (j.pos != j.len) goto fail;
+    return qw4_init_tool_call(call_idx, name, args, out_tc);
 
 fail:
     free(name);
     free(args);
     return -1;
+}
+
+/* Helper: reads a JSON string token up to QW4_XML_MAX_IDENT_LEN bytes without allocating, or skips if longer.
+ * Returns 1 if parsed into buf (length in *out_len), 0 if skipped cleanly, -1 on syntax error or non-string. */
+static int qw4_json_read_short_or_skip(ScarJsonCursor* j, char buf[QW4_XML_IDENT_BUF_CAP], size_t* out_len) {
+    if (j->pos >= j->len || j->ptr[j->pos] != '"') return -1;
+    ScarJsonCursor probe = *j;
+    size_t slen = 0u;
+    if (scar_json_parse_string(&probe, buf, (size_t)QW4_XML_IDENT_BUF_CAP, &slen, 0) == 0) {
+        *j = probe;
+        if (out_len != NULL) *out_len = slen;
+        return 1;
+    }
+    if (scar_json_skip_value(j, 1) != 0) return -1;
+    return 0;
+}
+
+/* Advances a JSON object cursor (positioned inside '{'...'}') by one key:value member.
+ * Returns: 1 = read member (*out_krc==1 => short key in kbuf[0..*out_klen), 0 => long key skipped),
+ *          0 = reached closing '}', -1 = syntax error (fail-closed). */
+static int qw4_json_obj_next_field(
+    ScarJsonCursor* j,
+    char kbuf[QW4_XML_IDENT_BUF_CAP],
+    size_t* out_klen,
+    int* out_krc,
+    const uint8_t** out_vptr,
+    size_t* out_vlen,
+    int depth
+) {
+    scar_json_skip_ws(j);
+    if (j->pos >= j->len) return -1;
+    if (j->ptr[j->pos] == '}') return 0;
+    int krc = qw4_json_read_short_or_skip(j, kbuf, out_klen);
+    if (krc < 0) return -1;
+    scar_json_skip_ws(j);
+    if (j->pos >= j->len || j->ptr[j->pos] != ':') return -1;
+    j->pos++;
+    scar_json_skip_ws(j);
+    size_t v0 = j->pos;
+    if (scar_json_skip_value(j, depth) != 0) return -1;
+    *out_krc  = krc;
+    *out_vptr = j->ptr + v0;
+    *out_vlen = j->pos - v0;
+    scar_json_skip_ws(j);
+    if (j->pos < j->len && j->ptr[j->pos] == ',') {
+        j->pos++;
+        scar_json_skip_ws(j);
+        if (j->pos >= j->len || j->ptr[j->pos] == '}') return -1; /* forbid trailing comma */
+        return 1;
+    }
+    if (j->pos < j->len && j->ptr[j->pos] == '}') return 1;
+    return -1;
+}
+
+/* Finds the last value span for `want_key` inside a JSON object slice `[obj_ptr, obj_ptr + obj_len)`.
+ * Returns 1 if found (populating *out_val_ptr / *out_val_len), 0 otherwise (fail-closed on malformed JSON). */
+static int qw4_json_obj_find_field(
+    const uint8_t* obj_ptr,
+    size_t obj_len,
+    const char* want_key,
+    size_t want_len,
+    int depth,
+    const uint8_t** out_val_ptr,
+    size_t* out_val_len
+) {
+    if (obj_ptr == NULL || obj_len == 0u || want_key == NULL) return 0;
+    ScarJsonCursor j = { obj_ptr, obj_len, 0u };
+    scar_json_skip_ws(&j);
+    if (j.pos >= j.len || j.ptr[j.pos] != '{') return 0;
+    j.pos++;
+    int found = 0;
+    const uint8_t* best_ptr = NULL;
+    size_t best_len = 0u;
+    for (;;) {
+        char kbuf[QW4_XML_IDENT_BUF_CAP];
+        size_t klen = 0u;
+        int krc = 0;
+        const uint8_t* vptr = NULL;
+        size_t vlen = 0u;
+        int nrc = qw4_json_obj_next_field(&j, kbuf, &klen, &krc, &vptr, &vlen, depth);
+        if (nrc < 0) return 0;
+        if (nrc == 0) break;
+        if (krc == 1 && klen == want_len && memcmp(kbuf, want_key, want_len) == 0) {
+            found = 1;
+            best_ptr = vptr;
+            best_len = vlen;
+        }
+    }
+    if (!found) return 0;
+    if (out_val_ptr != NULL) *out_val_ptr = best_ptr;
+    if (out_val_len != NULL) *out_val_len = best_len;
+    return 1;
+}
+
+/* Resolves which of the validated XML keys `keys[0..n_keys-1]` have schema `parameters.properties[key].type == "string"`
+ * for `fn_name` in ONE single linear pass over `tools_raw_json_opt` (strictly O(M) per validated tool call). */
+static void qw4_schema_resolve_string_params(
+    const char* tools_raw_json_opt,
+    size_t tools_raw_len,
+    const char* fn_name,
+    size_t fn_name_len,
+    const char* const* keys,
+    const size_t* key_lens,
+    uint32_t n_keys,
+    uint8_t* out_is_string
+) {
+    if (n_keys == 0u || out_is_string == NULL) return;
+    memset(out_is_string, 0, n_keys);
+    if (tools_raw_json_opt == NULL || tools_raw_len == 0u || fn_name == NULL ||
+        fn_name_len > (size_t)QW4_XML_MAX_IDENT_LEN) {
+        return;
+    }
+    ScarJsonCursor j = { (const uint8_t*)tools_raw_json_opt, tools_raw_len, 0u };
+    scar_json_skip_ws(&j);
+    if (j.pos >= j.len || j.ptr[j.pos] != '[') return;
+    j.pos++;
+    scar_json_skip_ws(&j);
+    while (j.pos < j.len && j.ptr[j.pos] != ']') {
+        size_t o0 = j.pos;
+        if (scar_json_skip_value(&j, 0) != 0) return;
+        const uint8_t* fn_ptr = NULL; size_t fn_len = 0u;
+        const uint8_t* nm_ptr = NULL; size_t nm_len = 0u;
+        if (qw4_json_obj_find_field(j.ptr + o0, j.pos - o0, "function", 8u, 1, &fn_ptr, &fn_len) &&
+            qw4_json_obj_find_field(fn_ptr, fn_len, "name", 4u, 2, &nm_ptr, &nm_len)) {
+            ScarJsonCursor nj = { nm_ptr, nm_len, 0u };
+            char nm[QW4_XML_IDENT_BUF_CAP];
+            size_t nml = 0u;
+            if (scar_json_parse_string(&nj, nm, (size_t)QW4_XML_IDENT_BUF_CAP, &nml, 0) == 0 &&
+                nml == fn_name_len && memcmp(nm, fn_name, fn_name_len) == 0) {
+                const uint8_t* params_ptr = NULL; size_t params_len = 0u;
+                const uint8_t* props_ptr  = NULL; size_t props_len  = 0u;
+                if (!qw4_json_obj_find_field(fn_ptr, fn_len, "parameters", 10u, 2, &params_ptr, &params_len) ||
+                    !qw4_json_obj_find_field(params_ptr, params_len, "properties", 10u, 3, &props_ptr, &props_len)) {
+                    return;
+                }
+                ScarJsonCursor pj = { props_ptr, props_len, 0u };
+                scar_json_skip_ws(&pj);
+                if (pj.pos >= pj.len || pj.ptr[pj.pos] != '{') return;
+                pj.pos++;
+                for (;;) {
+                    char pk[QW4_XML_IDENT_BUF_CAP];
+                    size_t pkl = 0u;
+                    int pkrc = 0;
+                    const uint8_t* prop_ptr = NULL;
+                    size_t prop_len = 0u;
+                    int nrc = qw4_json_obj_next_field(&pj, pk, &pkl, &pkrc, &prop_ptr, &prop_len, 4);
+                    if (nrc < 0) { memset(out_is_string, 0, n_keys); return; }
+                    if (nrc == 0) break;
+                    if (pkrc == 1) {
+                        for (uint32_t ki = 0u; ki < n_keys; ++ki) {
+                            if (key_lens[ki] == pkl && memcmp(keys[ki], pk, pkl) == 0) {
+                                const uint8_t* type_ptr = NULL;
+                                size_t type_len = 0u;
+                                uint8_t is_str = 0u;
+                                if (qw4_json_obj_find_field(prop_ptr, prop_len, "type", 4u, 5, &type_ptr, &type_len)) {
+                                    ScarJsonCursor tj = { type_ptr, type_len, 0u };
+                                    char tv[QW4_XML_IDENT_BUF_CAP];
+                                    size_t tvl = 0u;
+                                    if (scar_json_parse_string(&tj, tv, (size_t)QW4_XML_IDENT_BUF_CAP, &tvl, 0) == 0 &&
+                                        tvl == 6u && memcmp(tv, "string", 6u) == 0) {
+                                        is_str = 1u;
+                                    }
+                                }
+                                out_is_string[ki] = is_str; /* last-key-wins if schema duplicates property */
+                                break;
+                            }
+                        }
+                    }
+                }
+                return;
+            }
+        }
+        scar_json_skip_ws(&j);
+        if (j.pos < j.len && j.ptr[j.pos] == ',') { j.pos++; scar_json_skip_ws(&j); continue; }
+        break;
+    }
+}
+
+/* Appends an XML parameter value to args_sb as RFC-8259 JSON.
+ * Never strips leading spaces/tabs (preserving code indentation!) and respects string schema declarations. */
+static void qw4_append_xml_param_value_json(
+    Qw4StrBuf* args_sb,
+    const char* val,
+    size_t vlen,
+    int force_string
+) {
+    if (!force_string && vlen > 0u) {
+        uint8_t b0 = (uint8_t)val[0];
+        if (b0 == '{' || b0 == '[') {
+            if (vlen >= 2u) {
+                ScarJsonCursor vj = { (const uint8_t*)val, vlen, 0u };
+                if (scar_json_skip_value(&vj, 0) == 0 && vj.pos == vlen) {
+                    sb_append_mem(args_sb, val, vlen);
+                    return;
+                }
+            }
+        } else if ((vlen == 4u && memcmp(val, "true", 4u) == 0) ||
+                   (vlen == 5u && memcmp(val, "false", 5u) == 0) ||
+                   (vlen == 4u && memcmp(val, "null", 4u) == 0)) {
+            sb_append_mem(args_sb, val, vlen);
+            return;
+        } else if (b0 == '-' || (b0 >= '0' && b0 <= '9')) {
+            ScarJsonCursor vj = { (const uint8_t*)val, vlen, 0u };
+            double num = 0.0;
+            if (scar_json_parse_f64(&vj, &num) == 0 && vj.pos == vlen) {
+                /* Emit validated raw numeric bytes verbatim (preserves exact 64-bit integer digits & -0) */
+                sb_append_mem(args_sb, val, vlen);
+                return;
+            }
+        }
+    }
+    sb_append_json_str(args_sb, val, vlen);
+}
+
+/* Strictly O(1): returns 1 if [p, end) starts with `prefix` (e.g. "<function=" or "<parameter=") followed by a valid
+ * XML identifier (<= QW4_XML_MAX_IDENT_LEN bytes) and '>'. If out_after_gt_opt != NULL, stores pointer past '>'. */
+static int qw4_xml_has_ident_tag_at(
+    const char* p,
+    const char* end,
+    const char* prefix,
+    size_t prefix_len,
+    const char** out_after_gt_opt
+) {
+    if (p == NULL || end <= p || (size_t)(end - p) < prefix_len + 2u) return 0;
+    if (memcmp(p, prefix, prefix_len) != 0) return 0;
+    const char* id = p + prefix_len;
+    size_t avail = (size_t)(end - id);
+    size_t cap = (avail < (size_t)QW4_XML_IDENT_BUF_CAP) ? avail : (size_t)QW4_XML_IDENT_BUF_CAP;
+    const char* gt = (const char*)memchr(id, '>', cap);
+    if (gt == NULL || !qw4_xml_ident_valid(id, (size_t)(gt - id))) return 0;
+    if (out_after_gt_opt != NULL) *out_after_gt_opt = gt + 1;
+    return 1;
+}
+
+/* Strictly O(N) search for first `prefix` (e.g. "<function=" or "<parameter=") followed by valid ident + '>' in [lo, hi). */
+static const char* qw4_xml_find_ident_tag(
+    const char* lo,
+    const char* hi,
+    const char* prefix,
+    size_t prefix_len,
+    const char** out_after_gt_opt
+) {
+    const char* cur = lo;
+    while (cur < hi) {
+        const char* cand = qw4_memmem(cur, (size_t)(hi - cur), prefix, prefix_len);
+        if (cand == NULL) return NULL;
+        if (qw4_xml_has_ident_tag_at(cand, hi, prefix, prefix_len, out_after_gt_opt)) return cand;
+        cur = cand + prefix_len;
+    }
+    return NULL;
+}
+
+/* Strictly O(N) detection of multi-<function> / <tool_call> / stray-</function> smuggling inside [val_start, close_tag),
+ * while still allowing literal code strings such as `const char* s = "</parameter></function>";`. */
+static int qw4_xml_val_has_function_smuggling(const char* val_start, const char* close_tag) {
+    /* Pass A: on first </function>, run tail scans ONCE (strictly O(N)); on each </function>, check immediate </function>/<think>. */
+    const char* first_fc = qw4_memmem(val_start, (size_t)(close_tag - val_start), "</function>", 11u);
+    if (first_fc != NULL) {
+        const char* tail = first_fc + 11u;
+        if (qw4_memmem(tail, (size_t)(close_tag - tail), "<tool_call>", 11u) != NULL ||
+            qw4_xml_find_ident_tag(tail, close_tag, "<function=",  10u, NULL) != NULL ||
+            qw4_xml_find_ident_tag(tail, close_tag, "<parameter=", 11u, NULL) != NULL) {
+            return 1;
+        }
+        const char* scan = first_fc;
+        while (scan < close_tag) {
+            const char* fc = qw4_memmem(scan, (size_t)(close_tag - scan), "</function>", 11u);
+            if (fc == NULL) break;
+            const char* after = fc + 11u;
+            while (after < close_tag && qw4_is_ascii_ws((uint8_t)*after)) after++;
+            if (((size_t)(close_tag - after) >= 11u && memcmp(after, "</function>", 11u) == 0) ||
+                ((size_t)(close_tag - after) >=  7u && memcmp(after, "<think>",      7u) == 0)) {
+                return 1;
+            }
+            scan = after;
+        }
+    }
+
+    /* Pass B: on first inner </parameter>, run tail scans ONCE for <tool_call> / <function=ID> (omitted </function>,
+     * including prose between calls), and check each </parameter> for immediate <think>. */
+    const char* first_pc = qw4_memmem(val_start, (size_t)(close_tag - val_start), "</parameter>", 12u);
+    if (first_pc != NULL) {
+        const char* ptail = first_pc + 12u;
+        if (qw4_memmem(ptail, (size_t)(close_tag - ptail), "<tool_call>", 11u) != NULL ||
+            qw4_xml_find_ident_tag(ptail, close_tag, "<function=", 10u, NULL) != NULL) {
+            return 1;
+        }
+        const char* pscan = first_pc;
+        while (pscan < close_tag) {
+            const char* pc = qw4_memmem(pscan, (size_t)(close_tag - pscan), "</parameter>", 12u);
+            if (pc == NULL) break;
+            const char* after = pc + 12u;
+            while (after < close_tag && qw4_is_ascii_ws((uint8_t)*after)) after++;
+            if ((size_t)(close_tag - after) >= 7u && memcmp(after, "<think>", 7u) == 0) {
+                return 1;
+            }
+            pscan = after;
+        }
+    }
+
+    /* Pass C: any inner <tool_call> followed anywhere before close_tag by <function=ID> (omitted </parameter></function>). */
+    const char* first_tc = qw4_memmem(val_start, (size_t)(close_tag - val_start), "<tool_call>", 11u);
+    if (first_tc != NULL && qw4_xml_find_ident_tag(first_tc + 11u, close_tag, "<function=", 10u, NULL) != NULL) {
+        return 1;
+    }
+
+    /* Pass D: any inner <function=ID> immediately followed (after ws) by <parameter=ID> (omitted </parameter></function><tool_call>). */
+    const char* fscan = val_start;
+    while (fscan < close_tag) {
+        const char* after_gt = NULL;
+        const char* fn = qw4_xml_find_ident_tag(fscan, close_tag, "<function=", 10u, &after_gt);
+        if (fn == NULL) break;
+        const char* after = after_gt;
+        while (after < close_tag && qw4_is_ascii_ws((uint8_t)*after)) after++;
+        if (qw4_xml_has_ident_tag_at(after, close_tag, "<parameter=", 11u, NULL)) {
+            return 1;
+        }
+        fscan = after;
+    }
+    return 0;
+}
+
+/* Two-phase parser for Qwen4/Qwen3.5-Coder native XML tool call:
+ *   <function=NAME>
+ *   <parameter=KEY>
+ *   VAL
+ *   </parameter>
+ *   </function>
+ * Phase 1 validates ALL parameter bounds, identifiers, uniqueness, smuggling, and trailing bytes with ZERO
+ * heap allocation and ZERO schema scans (preventing Theta(N*M) DoS on malformed blocks).
+ * Phase 2 resolves `tools_raw_json_opt` ONCE per validated call and emits RFC-8259 JSON arguments. */
+static int qw4_parse_tool_call_qwen4_xml_block(
+    const char* raw,
+    size_t raw_len,
+    uint32_t call_idx,
+    const char* tools_raw_json_opt,
+    size_t tools_raw_len,
+    ScarQw4ToolCall* out_tc
+) {
+    memset(out_tc, 0, sizeof(*out_tc));
+    if (raw == NULL || raw_len == 0u) return -1;
+
+    /* Trim outer ASCII whitespace only */
+    const char* p = raw;
+    size_t n = raw_len;
+    while (n > 0u && qw4_is_ascii_ws((uint8_t)*p)) { p++; n--; }
+    while (n > 0u && qw4_is_ascii_ws((uint8_t)p[n - 1u])) { n--; }
+
+    /* Minimum: "<function=" (10) + 1-char name + ">" (1) + "</function>" (11) = 22 */
+    if (n < 22u || memcmp(p, "<function=", 10u) != 0 || memcmp(p + n - 11u, "</function>", 11u) != 0) {
+        return -1;
+    }
+    const char* fn_end = p + n - 11u;
+    const char* fn_name_start = p + 10u;
+    const char* fn_gt = (const char*)memchr(fn_name_start, '>', (size_t)(fn_end - fn_name_start));
+    if (fn_gt == NULL) return -1;
+    size_t fn_name_len = (size_t)(fn_gt - fn_name_start);
+    if (!qw4_xml_ident_valid(fn_name_start, fn_name_len)) return -1;
+
+    /* Phase 1: strictly O(block_len) validation with zero mallocs & zero schema scans */
+    const char* seen_ptr[QW4_XML_MAX_PARAMS];
+    size_t      seen_len[QW4_XML_MAX_PARAMS];
+    const char* val_ptr[QW4_XML_MAX_PARAMS];
+    size_t      val_len[QW4_XML_MAX_PARAMS];
+    uint32_t    n_params = 0u;
+
+    const char* cur = fn_gt + 1u;
+    while (cur < fn_end) {
+        while (cur < fn_end && qw4_is_ascii_ws((uint8_t)*cur)) cur++;
+        if (cur == fn_end) break;
+        if (n_params >= (uint32_t)QW4_XML_MAX_PARAMS) return -1;
+        if ((size_t)(fn_end - cur) < 13u || memcmp(cur, "<parameter=", 11u) != 0) return -1;
+
+        const char* k_start = cur + 11u;
+        const char* k_gt = (const char*)memchr(k_start, '>', (size_t)(fn_end - k_start));
+        if (k_gt == NULL) return -1;
+        size_t k_len = (size_t)(k_gt - k_start);
+        if (!qw4_xml_ident_valid(k_start, k_len)) return -1;
+
+        for (uint32_t s = 0u; s < n_params; ++s) {
+            if (seen_len[s] == k_len && memcmp(seen_ptr[s], k_start, k_len) == 0) return -1;
+        }
+
+        const char* val_start = k_gt + 1u;
+        const char* scan = val_start;
+        const char* close_tag = NULL;
+        while (scan < fn_end) {
+            const char* cand = qw4_memmem(scan, (size_t)(fn_end - scan), "</parameter>", 12u);
+            if (cand == NULL) break;
+            const char* after = cand + 12u;
+            while (after < fn_end && qw4_is_ascii_ws((uint8_t)*after)) after++;
+            if (after == fn_end || qw4_xml_has_ident_tag_at(after, fn_end, "<parameter=", 11u, NULL)) {
+                close_tag = cand;
+                break;
+            }
+            scan = after;
+        }
+        if (close_tag == NULL || qw4_xml_val_has_function_smuggling(val_start, close_tag)) return -1;
+
+        /* Strip at most 1 leading \r?\n then at most 1 matching trailing newline (preserving all spaces/tabs
+         * AND preserving a literal payload trailing '\r' when wrapped in plain LF '\n'!). */
+        const char* vp = val_start;
+        size_t vlen = (size_t)(close_tag - val_start);
+        int lead_lf_only = 0;
+        if (vlen >= 2u && vp[0] == '\r' && vp[1] == '\n') { vp += 2u; vlen -= 2u; }
+        else if (vlen >= 1u && vp[0] == '\n')              { vp += 1u; vlen -= 1u; lead_lf_only = 1; }
+        if (!lead_lf_only && vlen >= 2u && vp[vlen - 2u] == '\r' && vp[vlen - 1u] == '\n') { vlen -= 2u; }
+        else if (vlen >= 1u && vp[vlen - 1u] == '\n')                                       { vlen -= 1u; }
+
+        seen_ptr[n_params] = k_start;
+        seen_len[n_params] = k_len;
+        val_ptr[n_params]  = vp;
+        val_len[n_params]  = vlen;
+        n_params++;
+        cur = close_tag + 12u;
+    }
+
+    while (cur < fn_end && qw4_is_ascii_ws((uint8_t)*cur)) cur++;
+    if (cur != fn_end) return -1;
+
+    /* Phase 2: resolve schema ONCE per validated tool call (bounded by <= SCAR_QW4_AGENT_MAX_TOOL_CALLS) */
+    uint8_t is_str[QW4_XML_MAX_PARAMS];
+    if (n_params > 0u) {
+        qw4_schema_resolve_string_params(
+            tools_raw_json_opt, tools_raw_len,
+            fn_name_start, fn_name_len,
+            seen_ptr, seen_len, n_params, is_str
+        );
+    }
+
+    Qw4StrBuf args_sb;
+    sb_init(&args_sb);
+    sb_append_mem(&args_sb, "{", 1u);
+    for (uint32_t pi = 0u; pi < n_params; ++pi) {
+        if (pi > 0u) sb_append_mem(&args_sb, ",", 1u);
+        sb_append_json_str(&args_sb, seen_ptr[pi], seen_len[pi]);
+        sb_append_mem(&args_sb, ":", 1u);
+        qw4_append_xml_param_value_json(&args_sb, val_ptr[pi], val_len[pi], (int)is_str[pi]);
+        if (args_sb.err) goto fail;
+    }
+    sb_append_mem(&args_sb, "}", 1u);
+    if (args_sb.err || args_sb.data == NULL) goto fail;
+
+    char* name = qw4_dup_mem(fn_name_start, fn_name_len);
+    if (name == NULL) goto fail;
+    char* args = args_sb.data; /* ownership transferred to qw4_init_tool_call */
+    args_sb.data = NULL;
+    return qw4_init_tool_call(call_idx, name, args, out_tc);
+
+fail:
+    sb_free(&args_sb);
+    return -1;
+}
+
+static int qw4_parse_tool_call_block(
+    const char* raw,
+    size_t raw_len,
+    uint32_t call_idx,
+    const char* tools_raw_json_opt,
+    size_t tools_raw_len,
+    ScarQw4ToolCall* out_tc
+) {
+    if (qw4_parse_tool_call_json_block(raw, raw_len, call_idx, out_tc) == 0) return 0;
+    return qw4_parse_tool_call_qwen4_xml_block(raw, raw_len, call_idx, tools_raw_json_opt, tools_raw_len, out_tc);
 }
 
 static void qw4_trim_span(const char* s, size_t n, const char** out_p, size_t* out_n) {
@@ -1264,9 +1929,10 @@ static int qw4_sanitize_utf8_to_sb(const uint8_t* raw, size_t raw_len, Qw4StrBuf
     return 0;
 }
 
-int scar_qw4_parse_assistant_output(
+int scar_qw4_parse_assistant_output_ex(
     const char* raw_text,
     size_t raw_len,
+    const char* tools_raw_json_opt,
     ScarQw4ParsedOutput* out_parsed
 ) {
     if (out_parsed == NULL) return -1;
@@ -1288,16 +1954,29 @@ int scar_qw4_parse_assistant_output(
     sb_init(&reason);
     const char* cur = base;
     size_t rem = base_len;
+    const size_t tools_raw_len = (tools_raw_json_opt != NULL) ? strlen(tools_raw_json_opt) : 0u;
     ScarQw4ToolCall tcs[SCAR_QW4_AGENT_MAX_TOOL_CALLS];
     uint32_t n_tc = 0u;
 
-    /* Single left-to-right scoped scan (exact structural parity with ScarQw4StreamDecoder):
+    /* Single left-to-right strictly O(N) scoped scan (exact structural parity with ScarQw4StreamDecoder):
      * whichever tag (<think> vs <tool_call>) opens first owns all inner bytes until its matching
      * closing tag, so <tool_call> inside <think> stays reasoning and <think> inside <tool_call>
      * never corrupts tool_calls JSON! */
+    const char* next_t  = NULL;
+    const char* next_tc = NULL;
+    int t_done  = 0;
+    int tc_done = 0;
     while (rem > 0u) {
-        const char* t_open  = qw4_memmem(cur, rem, "<think>", 7u);
-        const char* tc_open = qw4_memmem(cur, rem, "<tool_call>", 11u);
+        if (!t_done && (next_t == NULL || next_t < cur)) {
+            next_t = qw4_memmem(cur, rem, "<think>", 7u);
+            if (next_t == NULL) t_done = 1;
+        }
+        if (!tc_done && (next_tc == NULL || next_tc < cur)) {
+            next_tc = qw4_memmem(cur, rem, "<tool_call>", 11u);
+            if (next_tc == NULL) tc_done = 1;
+        }
+        const char* t_open  = next_t;
+        const char* tc_open = next_tc;
         if (t_open == NULL && tc_open == NULL) {
             sb_append_mem(&vis, cur, rem);
             break;
@@ -1334,10 +2013,11 @@ int scar_qw4_parse_assistant_output(
             }
             ScarQw4ToolCall parsed_tc;
             if (n_tc < SCAR_QW4_AGENT_MAX_TOOL_CALLS &&
-                qw4_parse_tool_call_json_block(body_start, (size_t)(tc_close - body_start), n_tc, &parsed_tc) == 0) {
+                qw4_parse_tool_call_block(body_start, (size_t)(tc_close - body_start), n_tc,
+                                          tools_raw_json_opt, tools_raw_len, &parsed_tc) == 0) {
                 tcs[n_tc++] = parsed_tc;
             } else {
-                /* Malformed tool_call JSON: keep in visible content so caller sees raw output */
+                /* Malformed tool_call JSON/XML: keep in visible content so caller sees raw output */
                 sb_append_mem(&vis, tc_open, (size_t)((tc_close + 12u) - tc_open));
             }
             cur = tc_close + 12u;
@@ -1403,6 +2083,14 @@ int scar_qw4_parse_assistant_output(
 fail:
     scar_qw4_parsed_output_free(out_parsed);
     return -1;
+}
+
+int scar_qw4_parse_assistant_output(
+    const char* raw_text,
+    size_t raw_len,
+    ScarQw4ParsedOutput* out_parsed
+) {
+    return scar_qw4_parse_assistant_output_ex(raw_text, raw_len, NULL, out_parsed);
 }
 
 /* ============================================================================

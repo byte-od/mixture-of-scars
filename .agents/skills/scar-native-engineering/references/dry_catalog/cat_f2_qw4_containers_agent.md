@@ -1,6 +1,6 @@
 # Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`), `Safetensors`, `ScarJsonCursor` & Camada Agêntica
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`139` Estado 1 + `15` Estado 2 = `154` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`140` Estado 1 + `15` Estado 2 = `155` símbolos (`0` Estado 3)**
 
 ## Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`), `Safetensors`, `ScarJsonCursor` & Camada Agêntica
 
@@ -134,7 +134,8 @@
 | `scar_qw4_parsed_output_free` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Liberação segura de `ScarQw4ParsedOutput` (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30) |
 | `scar_qw4_parse_chat_request_json` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Parser OpenAI `/v1/chat/completions` sobre `ScarJsonCursor` rejeitando `n != 1` e `logprobs: true` (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30) |
 | `scar_qw4_format_chat_prompt` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Formatador Qwen4 ChatML + `<tools>` + `<tool_response>` com fronteira `sys_prefix_bytes` (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30) |
-| `scar_qw4_parse_assistant_output` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Extrator estruturado de `<think>` + `<tool_call>` JSON + conteúdo visível (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30) |
+| `scar_qw4_parse_assistant_output_ex` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Extrator estruturado schema-aware de `<think>` + `<tool_call>` (Hermes JSON & Qwen4 XML `<function=...><parameter=...>`) (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30) |
+| `scar_qw4_parse_assistant_output` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Wrapper de conveniência (`tools_raw_json_opt = NULL`) sobre `scar_qw4_parse_assistant_output_ex` (`scar_qw4_agent.c` + Gate 30) |
 | `scar_qw4_stream_decoder_init` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Inicializador do decodificador incremental UTF-8 4-bytes + holdback de tags SSE (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30) |
 | `scar_qw4_stream_decoder_feed` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Alimentador incremental UTF-8/tags SSE (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30) |
 | `scar_qw4_stream_decoder_finish` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Flush final com `U+FFFD` para UTF-8 truncado em EOS (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30) |

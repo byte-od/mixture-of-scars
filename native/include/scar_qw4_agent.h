@@ -247,8 +247,18 @@ int scar_qw4_format_chat_prompt(
     size_t* out_sys_prefix_bytes_opt
 );
 
-/* Parses raw assistant generation text into reasoning_content (<think>), structured tool_calls (<tool_call>),
- * and visible content. Handles unclosed <think>, multiple <tool_call> blocks, and truncated JSON gracefully. */
+/* Parses raw assistant generation text into reasoning_content (<think>), structured tool_calls (<tool_call>,
+ * supporting both Hermes JSON and Qwen4 native XML <function=...><parameter=...>...</parameter></function>),
+ * and visible content. When tools_raw_json_opt != NULL, XML parameters declared as "type":"string" in the
+ * tool schema stay strings without JSON coercion. */
+int scar_qw4_parse_assistant_output_ex(
+    const char* raw_text,
+    size_t raw_len,
+    const char* tools_raw_json_opt,
+    ScarQw4ParsedOutput* out_parsed
+);
+
+/* Convenience wrapper calling scar_qw4_parse_assistant_output_ex(..., NULL, out_parsed). */
 int scar_qw4_parse_assistant_output(
     const char* raw_text,
     size_t raw_len,
