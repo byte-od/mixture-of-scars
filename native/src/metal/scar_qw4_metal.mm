@@ -164,15 +164,21 @@ struct Qw4MtlLayer {
     uint32_t      dn_conv_pos  = 0u;
     id<MTLBuffer> dn_state_s   = nil;
 
-    id<MTLBuffer> sc_w_fast     = nil;
-    id<MTLBuffer> sc_ring_k     = nil;
-    id<MTLBuffer> sc_ring_v     = nil;
-    id<MTLBuffer> sc_ring_sal   = nil;
-    id<MTLBuffer> sc_biorth_k   = nil;
-    id<MTLBuffer> sc_biorth_v   = nil;
-    id<MTLBuffer> sc_biorth_p   = nil;
-    id<MTLBuffer> sc_biorth_sal = nil;
-    id<MTLBuffer> sc_meta_buf   = nil; /* uint32_t[8]: ring_pos, ring_valid, biorth_count, as_uint(innov), evicted_flag */
+    id<MTLBuffer> sc_w_fast          = nil;
+    id<MTLBuffer> sc_ring_k          = nil;
+    id<MTLBuffer> sc_ring_v          = nil;
+    id<MTLBuffer> sc_ring_attn_q15   = nil; /* uint32_t[n_kv * ring_len] */
+    id<MTLBuffer> sc_sink_k          = nil; /* float[sink_len * kv_out] (nil when sink_len == 0) */
+    id<MTLBuffer> sc_sink_v          = nil; /* float[sink_len * kv_out] (nil when sink_len == 0) */
+    id<MTLBuffer> sc_biorth_k        = nil; /* float[n_kv * biorth_slots * hd] phase-0 unit */
+    id<MTLBuffer> sc_biorth_k_rot    = nil; /* float[n_kv * biorth_slots * hd] verbatim SO(2)-rotated */
+    id<MTLBuffer> sc_biorth_v        = nil; /* float[n_kv * biorth_slots * hd] */
+    id<MTLBuffer> sc_biorth_p        = nil; /* float[n_kv * biorth_slots * hd] */
+    id<MTLBuffer> sc_biorth_sal      = nil; /* float[n_kv * biorth_slots] */
+    id<MTLBuffer> sc_biorth_birth    = nil; /* uint32_t[n_kv * biorth_slots] */
+    id<MTLBuffer> sc_biorth_u_loo    = nil; /* float[n_kv * biorth_slots] */
+    id<MTLBuffer> sc_biorth_attn_q15 = nil; /* uint32_t[n_kv * biorth_slots] */
+    id<MTLBuffer> sc_meta_buf        = nil; /* uint32_t[8 + 4*n_kv]: rpos,rval,sink_cnt,innov,evicted + per-KV [bcnt,span_ema] */
 
     id<MTLBuffer> ple_conv_ring = nil;
     uint32_t      ple_conv_pos  = 0u;
@@ -193,8 +199,10 @@ struct Qw4MtlLayer {
         ple_key_proj.clear(); ple_value_proj.clear();
         ple_conv1d.clear(); ple_norm_key.clear(); ple_norm_query.clear(); ple_norm_conv.clear();
         dn_conv_ring = nil; dn_state_s = nil;
-        sc_w_fast = nil; sc_ring_k = nil; sc_ring_v = nil; sc_ring_sal = nil;
-        sc_biorth_k = nil; sc_biorth_v = nil; sc_biorth_p = nil; sc_biorth_sal = nil;
+        sc_w_fast = nil; sc_ring_k = nil; sc_ring_v = nil; sc_ring_attn_q15 = nil;
+        sc_sink_k = nil; sc_sink_v = nil;
+        sc_biorth_k = nil; sc_biorth_k_rot = nil; sc_biorth_v = nil; sc_biorth_p = nil;
+        sc_biorth_sal = nil; sc_biorth_birth = nil; sc_biorth_u_loo = nil; sc_biorth_attn_q15 = nil;
         sc_meta_buf = nil;
         ple_conv_ring = nil;
     }
@@ -667,7 +675,7 @@ struct ScarQw4MetalEngine {
     id<MTLBuffer>         d_work_c    = nil; /* [B_max * max_work_dim] */
     id<MTLBuffer>         d_work_d    = nil; /* [B_max * max_work_dim] */
     id<MTLBuffer>         d_work_e    = nil; /* [B_max * max_work_dim] */
-    id<MTLBuffer>         d_work_sc   = nil; /* [D + 2*max_sc_kv_out + max_sc_hd + 2*SCAR_QW4_MAX_BIORTH_SLOTS^2] */
+    id<MTLBuffer>         d_work_sc   = nil; /* [D + 3*max_sc_kv_out + max_sc_hd + 2*SCAR_QW4_MAX_BIORTH_SLOTS^2] */
     id<MTLBuffer>         d_uscar_tmp = nil; /* [B_max * D] */
     id<MTLBuffer>         d_uscar_hits = nil; /* [1] uint32_t */
     id<MTLBuffer>         d_engram_cat = nil; /* [B_max * max_e_dim] */
@@ -2876,38 +2884,61 @@ int scar_qw4_metal_open(
                 ly.qsa_sub_d    = sub_d;
                 ly.qsa_h_kv_sub = h_kv_sub;
 
-                size_t wf_sz = 0u, rk_sz = 0u, bk_sz = 0u;
-                if (scar_checked_mul3_sz((size_t)kv_out, (size_t)sub_d, sizeof(float), &wf_sz) != 0 ||
+                const size_t max_sc_buf = (size_t)[eng->device maxBufferLength];
+                size_t wf_sz = 0u, rk_sz = 0u, ra_sz = 0u, sk_sz = 0u, bk_sz = 0u, bs_sz = 0u, mt_sz = 0u;
+                const uint32_t meta_u32_len = scar_core_qw4_sc_meta_len(n_kv);
+                if (meta_u32_len == 0u ||
+                    scar_checked_mul3_sz((size_t)kv_out, (size_t)sub_d, sizeof(float), &wf_sz) != 0 ||
                     scar_checked_mul3_sz((size_t)cfg.ring_len, (size_t)kv_out, sizeof(float), &rk_sz) != 0 ||
-                    scar_checked_mul3_sz((size_t)cfg.biorth_slots, (size_t)kv_out, sizeof(float), &bk_sz) != 0) {
+                    scar_checked_mul3_sz((size_t)n_kv, (size_t)cfg.ring_len, sizeof(uint32_t), &ra_sz) != 0 ||
+                    scar_checked_mul3_sz((size_t)cfg.sink_len, (size_t)kv_out, sizeof(float), &sk_sz) != 0 ||
+                    scar_checked_mul3_sz((size_t)cfg.biorth_slots, (size_t)kv_out, sizeof(float), &bk_sz) != 0 ||
+                    scar_checked_mul3_sz((size_t)n_kv, (size_t)cfg.biorth_slots, sizeof(float), &bs_sz) != 0 ||
+                    scar_checked_mul_sz((size_t)meta_u32_len, sizeof(uint32_t), &mt_sz) != 0 ||
+                    wf_sz > max_sc_buf || rk_sz > max_sc_buf || ra_sz > max_sc_buf ||
+                    sk_sz > max_sc_buf || bk_sz > max_sc_buf || bs_sz > max_sc_buf || mt_sz > max_sc_buf) {
                     goto fail;
                 }
-                size_t rs_sz = (size_t)cfg.ring_len * sizeof(float);
-                size_t bs_sz = (size_t)cfg.biorth_slots * sizeof(float);
-                size_t mt_sz = 8u * sizeof(uint32_t);
-                ly.sc_w_fast     = [eng->device newBufferWithLength:(NSUInteger)wf_sz options:shr];
-                ly.sc_ring_k     = [eng->device newBufferWithLength:(NSUInteger)rk_sz options:shr];
-                ly.sc_ring_v     = [eng->device newBufferWithLength:(NSUInteger)rk_sz options:shr];
-                ly.sc_ring_sal   = [eng->device newBufferWithLength:(NSUInteger)rs_sz options:shr];
-                ly.sc_biorth_k   = [eng->device newBufferWithLength:(NSUInteger)bk_sz options:shr];
-                ly.sc_biorth_v   = [eng->device newBufferWithLength:(NSUInteger)bk_sz options:shr];
-                ly.sc_biorth_p   = [eng->device newBufferWithLength:(NSUInteger)bk_sz options:shr];
-                ly.sc_biorth_sal = [eng->device newBufferWithLength:(NSUInteger)bs_sz options:shr];
-                ly.sc_meta_buf   = [eng->device newBufferWithLength:(NSUInteger)mt_sz options:shr];
-                if (!ly.sc_w_fast || !ly.sc_ring_k || !ly.sc_ring_v || !ly.sc_ring_sal ||
-                    !ly.sc_biorth_k || !ly.sc_biorth_v || !ly.sc_biorth_p || !ly.sc_biorth_sal || !ly.sc_meta_buf) {
+                ly.sc_w_fast          = [eng->device newBufferWithLength:(NSUInteger)wf_sz options:shr];
+                ly.sc_ring_k          = [eng->device newBufferWithLength:(NSUInteger)rk_sz options:shr];
+                ly.sc_ring_v          = [eng->device newBufferWithLength:(NSUInteger)rk_sz options:shr];
+                ly.sc_ring_attn_q15   = [eng->device newBufferWithLength:(NSUInteger)ra_sz options:shr];
+                if (sk_sz > 0u) {
+                    ly.sc_sink_k      = [eng->device newBufferWithLength:(NSUInteger)sk_sz options:shr];
+                    ly.sc_sink_v      = [eng->device newBufferWithLength:(NSUInteger)sk_sz options:shr];
+                }
+                ly.sc_biorth_k        = [eng->device newBufferWithLength:(NSUInteger)bk_sz options:shr];
+                ly.sc_biorth_k_rot    = [eng->device newBufferWithLength:(NSUInteger)bk_sz options:shr];
+                ly.sc_biorth_v        = [eng->device newBufferWithLength:(NSUInteger)bk_sz options:shr];
+                ly.sc_biorth_p        = [eng->device newBufferWithLength:(NSUInteger)bk_sz options:shr];
+                ly.sc_biorth_sal      = [eng->device newBufferWithLength:(NSUInteger)bs_sz options:shr];
+                ly.sc_biorth_birth    = [eng->device newBufferWithLength:(NSUInteger)bs_sz options:shr];
+                ly.sc_biorth_u_loo    = [eng->device newBufferWithLength:(NSUInteger)bs_sz options:shr];
+                ly.sc_biorth_attn_q15 = [eng->device newBufferWithLength:(NSUInteger)bs_sz options:shr];
+                ly.sc_meta_buf        = [eng->device newBufferWithLength:(NSUInteger)mt_sz options:shr];
+                if (!ly.sc_w_fast || !ly.sc_ring_k || !ly.sc_ring_v || !ly.sc_ring_attn_q15 ||
+                    (sk_sz > 0u && (!ly.sc_sink_k || !ly.sc_sink_v)) ||
+                    !ly.sc_biorth_k || !ly.sc_biorth_k_rot || !ly.sc_biorth_v || !ly.sc_biorth_p ||
+                    !ly.sc_biorth_sal || !ly.sc_biorth_birth || !ly.sc_biorth_u_loo ||
+                    !ly.sc_biorth_attn_q15 || !ly.sc_meta_buf) {
                     goto fail;
                 }
                 memset([ly.sc_w_fast contents], 0, wf_sz);
                 memset([ly.sc_ring_k contents], 0, rk_sz);
                 memset([ly.sc_ring_v contents], 0, rk_sz);
-                memset([ly.sc_ring_sal contents], 0, rs_sz);
+                memset([ly.sc_ring_attn_q15 contents], 0, ra_sz);
+                if (ly.sc_sink_k) memset([ly.sc_sink_k contents], 0, sk_sz);
+                if (ly.sc_sink_v) memset([ly.sc_sink_v contents], 0, sk_sz);
                 memset([ly.sc_biorth_k contents], 0, bk_sz);
+                memset([ly.sc_biorth_k_rot contents], 0, bk_sz);
                 memset([ly.sc_biorth_v contents], 0, bk_sz);
                 memset([ly.sc_biorth_p contents], 0, bk_sz);
                 memset([ly.sc_biorth_sal contents], 0, bs_sz);
+                memset([ly.sc_biorth_birth contents], 0, bs_sz);
+                memset([ly.sc_biorth_u_loo contents], 0, bs_sz);
+                memset([ly.sc_biorth_attn_q15 contents], 0, bs_sz);
                 memset([ly.sc_meta_buf contents], 0, mt_sz);
-                state_bytes += (uint64_t)(wf_sz + 2u * rk_sz + rs_sz + 3u * bk_sz + bs_sz + mt_sz);
+                state_bytes += (uint64_t)(wf_sz + 2u * rk_sz + ra_sz + 2u * sk_sz + 4u * bk_sz + 4u * bs_sz + mt_sz);
                 if (q_out > max_work_dim) max_work_dim = q_out;
                 if (o_in > max_work_dim) max_work_dim = o_in;
                 if (kv_out > max_work_dim) max_work_dim = kv_out;
@@ -3061,7 +3092,7 @@ int scar_qw4_metal_open(
         eng->d_work_c  = alloc_scratch(sz_wk);
         eng->d_work_d  = alloc_scratch(sz_wk);
         eng->d_work_e  = alloc_scratch(sz_wk);
-        size_t sc_work_elems = (size_t)D + 2u * (size_t)max_sc_kv_out + (size_t)max_sc_hd +
+        size_t sc_work_elems = (size_t)D + 3u * (size_t)max_sc_kv_out + (size_t)max_sc_hd +
                                2u * (size_t)SCAR_QW4_MAX_BIORTH_SLOTS * (size_t)SCAR_QW4_MAX_BIORTH_SLOTS;
         size_t sc_work_bytes = 0u;
         if (scar_checked_mul_sz(sc_work_elems, sizeof(float), &sc_work_bytes) != 0) goto fail;
@@ -3341,15 +3372,21 @@ int scar_qw4_metal_reset_state(ScarQw4MetalEngine* eng) {
             if (ly.dn_conv_ring) memset([ly.dn_conv_ring contents], 0, [ly.dn_conv_ring length]);
             if (ly.dn_state_s)   memset([ly.dn_state_s contents], 0, [ly.dn_state_s length]);
             ly.dn_conv_pos = 0u;
-            if (ly.sc_w_fast)     memset([ly.sc_w_fast contents], 0, [ly.sc_w_fast length]);
-            if (ly.sc_ring_k)     memset([ly.sc_ring_k contents], 0, [ly.sc_ring_k length]);
-            if (ly.sc_ring_v)     memset([ly.sc_ring_v contents], 0, [ly.sc_ring_v length]);
-            if (ly.sc_ring_sal)   memset([ly.sc_ring_sal contents], 0, [ly.sc_ring_sal length]);
-            if (ly.sc_biorth_k)   memset([ly.sc_biorth_k contents], 0, [ly.sc_biorth_k length]);
-            if (ly.sc_biorth_v)   memset([ly.sc_biorth_v contents], 0, [ly.sc_biorth_v length]);
-            if (ly.sc_biorth_p)   memset([ly.sc_biorth_p contents], 0, [ly.sc_biorth_p length]);
-            if (ly.sc_biorth_sal) memset([ly.sc_biorth_sal contents], 0, [ly.sc_biorth_sal length]);
-            if (ly.sc_meta_buf)   memset([ly.sc_meta_buf contents], 0, [ly.sc_meta_buf length]);
+            if (ly.sc_w_fast)          memset([ly.sc_w_fast contents], 0, [ly.sc_w_fast length]);
+            if (ly.sc_ring_k)          memset([ly.sc_ring_k contents], 0, [ly.sc_ring_k length]);
+            if (ly.sc_ring_v)          memset([ly.sc_ring_v contents], 0, [ly.sc_ring_v length]);
+            if (ly.sc_ring_attn_q15)   memset([ly.sc_ring_attn_q15 contents], 0, [ly.sc_ring_attn_q15 length]);
+            if (ly.sc_sink_k)          memset([ly.sc_sink_k contents], 0, [ly.sc_sink_k length]);
+            if (ly.sc_sink_v)          memset([ly.sc_sink_v contents], 0, [ly.sc_sink_v length]);
+            if (ly.sc_biorth_k)        memset([ly.sc_biorth_k contents], 0, [ly.sc_biorth_k length]);
+            if (ly.sc_biorth_k_rot)    memset([ly.sc_biorth_k_rot contents], 0, [ly.sc_biorth_k_rot length]);
+            if (ly.sc_biorth_v)        memset([ly.sc_biorth_v contents], 0, [ly.sc_biorth_v length]);
+            if (ly.sc_biorth_p)        memset([ly.sc_biorth_p contents], 0, [ly.sc_biorth_p length]);
+            if (ly.sc_biorth_sal)      memset([ly.sc_biorth_sal contents], 0, [ly.sc_biorth_sal length]);
+            if (ly.sc_biorth_birth)    memset([ly.sc_biorth_birth contents], 0, [ly.sc_biorth_birth length]);
+            if (ly.sc_biorth_u_loo)    memset([ly.sc_biorth_u_loo contents], 0, [ly.sc_biorth_u_loo length]);
+            if (ly.sc_biorth_attn_q15) memset([ly.sc_biorth_attn_q15 contents], 0, [ly.sc_biorth_attn_q15 length]);
+            if (ly.sc_meta_buf)        memset([ly.sc_meta_buf contents], 0, [ly.sc_meta_buf length]);
             if (ly.ple_conv_ring) memset([ly.ple_conv_ring contents], 0, [ly.ple_conv_ring length]);
             ly.ple_conv_pos = 0u;
         }
@@ -3460,7 +3497,10 @@ static void qw4_encode_scache_mh_step(
     sp.so2_phase_dim = eng->cfg.so2_phase_dim;
     sp.so2_base_freq = eng->cfg.so2_base_freq;
     sp.ring_beta     = eng->cfg.scache_ring_beta;
-    sp.pad0          = 0u;
+    sp.sink_len      = eng->cfg.sink_len;
+
+    id<MTLBuffer> sink_k_buf = (ly.sc_sink_k != nil) ? ly.sc_sink_k : eng->d_dummy;
+    id<MTLBuffer> sink_v_buf = (ly.sc_sink_v != nil) ? ly.sc_sink_v : eng->d_dummy;
 
     [enc setComputePipelineState:eng->pso_scache_update];
     [enc setBytes:&sp length:sizeof(sp) atIndex:0];
@@ -3474,13 +3514,19 @@ static void qw4_encode_scache_mh_step(
     [enc setBuffer:ly.sc_w_fast offset:0 atIndex:6];
     [enc setBuffer:ly.sc_ring_k offset:0 atIndex:7];
     [enc setBuffer:ly.sc_ring_v offset:0 atIndex:8];
-    [enc setBuffer:ly.sc_ring_sal offset:0 atIndex:9];
+    [enc setBuffer:ly.sc_ring_attn_q15 offset:0 atIndex:9];
     [enc setBuffer:ly.sc_biorth_k offset:0 atIndex:10];
     [enc setBuffer:ly.sc_biorth_v offset:0 atIndex:11];
     [enc setBuffer:ly.sc_biorth_p offset:0 atIndex:12];
     [enc setBuffer:ly.sc_biorth_sal offset:0 atIndex:13];
     [enc setBuffer:eng->d_work_sc offset:0 atIndex:14];
     [enc setBuffer:ly.sc_meta_buf offset:0 atIndex:15];
+    [enc setBuffer:sink_k_buf offset:0 atIndex:16];
+    [enc setBuffer:sink_v_buf offset:0 atIndex:17];
+    [enc setBuffer:ly.sc_biorth_k_rot offset:0 atIndex:18];
+    [enc setBuffer:ly.sc_biorth_birth offset:0 atIndex:19];
+    [enc setBuffer:ly.sc_biorth_u_loo offset:0 atIndex:20];
+    [enc setBuffer:ly.sc_biorth_attn_q15 offset:0 atIndex:21];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_scache_update), 1, 1)];
 
@@ -3491,10 +3537,13 @@ static void qw4_encode_scache_mh_step(
     [enc setBuffer:ly.sc_ring_k offset:0 atIndex:3];
     [enc setBuffer:ly.sc_ring_v offset:0 atIndex:4];
     [enc setBuffer:ly.sc_biorth_v offset:0 atIndex:5];
-    [enc setBuffer:ly.sc_biorth_p offset:0 atIndex:6];
+    [enc setBuffer:ly.sc_biorth_k_rot offset:0 atIndex:6];
     [enc setBuffer:ly.sc_meta_buf offset:0 atIndex:7];
     [enc setBuffer:eng->d_work_e offset:o_off atIndex:8];
-    [enc setBuffer:ly.sc_biorth_k offset:0 atIndex:9];
+    [enc setBuffer:sink_k_buf offset:0 atIndex:9];
+    [enc setBuffer:sink_v_buf offset:0 atIndex:10];
+    [enc setBuffer:ly.sc_ring_attn_q15 offset:0 atIndex:11];
+    [enc setBuffer:ly.sc_biorth_attn_q15 offset:0 atIndex:12];
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)std::max(ly.qsa_n_q, 1u), 1, 1)
         threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_scache_recall), 1, 1)];
 
@@ -3631,7 +3680,7 @@ static void qw4_populate_step_metrics(
     for (const Qw4MtlLayer& ly : eng->layers) {
         if (ly.has_scache && ly.sc_meta_buf != nil) {
             const uint32_t* lm = static_cast<const uint32_t*>([ly.sc_meta_buf contents]);
-            float iv = scar_bits_to_f32(lm[3]);
+            float iv = scar_bits_to_f32(lm[SCAR_QW4_SC_META_INNOV_IDX]);
             innov_sum += (double)iv;
             innov_cnt++;
         }

@@ -5441,8 +5441,9 @@ int main(void) {
                 if (scar_test_qw4_build_full_fixture(f_mod.path, f_eng.path, f_bpe.path, f_usc.path, &chash27) == 0) {
                     ScarQw4EngineConfig cfg27;
                     scar_qw4_default_engine_config(&cfg27);
-                    /* Exercise BOTH pre-eviction (t<8) and post-eviction W_fast + Per-KV-Head Biorth (t>=8) */
+                    /* Exercise BOTH pre-eviction (t<8), sink pinning (t=8..9) and post-eviction W_fast + Biorth (t>=10) */
                     cfg27.ring_len = 8u;
+                    cfg27.sink_len = 2u;
                     /* RAII isolation of optional LRU env overrides across all of Gates 27b-27f */
                     struct ScopedLruEnv {
                         bool had_mb = false, had_sl = false, had_pc = false, had_dio = false;
@@ -6673,6 +6674,10 @@ int main(void) {
                                 if (c_fc) scar_qw4_cpu_close(c_fc);
                             }
                             wavec_ok = (g27_c1_ok && g27_c2_ok && g27_c3_ok && g27_c4_ok);
+                            if (!wavec_ok) {
+                                fprintf(stderr, "  [Gate 27h detail] c1=%d c2=%d c3=%d c4=%d\n",
+                                        g27_c1_ok?1:0, g27_c2_ok?1:0, g27_c3_ok?1:0, g27_c4_ok?1:0);
+                            }
                         }
 
                         /* Gate 27i (Wave Q — Quality Restoration):
@@ -6726,14 +6731,12 @@ int main(void) {
                                         }
                                     }
                                 }
-                                /* Overflow-free midpoint + salience decay helpers */
+                                /* Salience decay + Wave L1 non-rotting age & LOO uniqueness helpers */
                                 {
-                                    float mp = scar_core_midpoint_f32(3.0e38f, 3.0e38f);
-                                    if (!scar_isfinite_f32(mp) || !(fabsf(mp - 3.0e38f) < 1.0e33f)) g27_q1_ok = false;
                                     if (scar_core_decay_salience_f32(1.0e-31f, 0.9995f) != 0.0f ||
                                         scar_core_decay_salience_f32((float)NAN, 0.99f) != 0.0f ||
-                                        !(fabsf(scar_core_qw4_biorth_decay_salience_f32(1.0f, 0.9995f) - SCAR_BIORTH_SAL_DECAY_F32) < 1.0e-6f) ||
-                                        !(fabsf(scar_core_qw4_biorth_decay_salience_f32(1.0f, 0.95f) - 0.95f) < 1.0e-6f)) {
+                                        !(scar_core_qw4_biorth_age_factor_f32(2048u, 0u, 0.9995f) > 0.94f) ||
+                                        scar_core_qw4_loo_uniqueness_f32(4.0f) != 0.5f) {
                                         g27_q1_ok = false;
                                     }
                                 }
@@ -6923,11 +6926,74 @@ int main(void) {
                             }
                             wavet2_ok = (g27_t2_1 && g27_t2_2);
                         }
-                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok);
+
+                        /* Gate 27k (Wave L1 — Long-Horizon Sovereign SCache O(1)):
+                         *   (27k-1) Exact 0.0-ULP bit-identity for T <= ring_len (sink=4/biorth=6 vs sink=0/biorth=256)
+                         *   (27k-2) Post-eviction n_kv=2 long-horizon C99 == Metal parity (T=64, ring=20 > min_age=16, sink=4, biorth=6)
+                         *           actively exercising ring_attn_q15 atomics, LOO Biorth eviction, parallel Cholesky/TRSM & prefill==step
+                         *   (27k-3) Edge configs: sink_len=0 (no nil buffer!) & biorth_slots=256 > hd=16 rank-deficient Cholesky (44 evicts) */
+                        bool wavel1_ok = false;
+                        {
+                            bool g27_l1_1 = false, g27_l1_2 = false, g27_l1_3 = false;
+                            ScarQw4EngineConfig cfg_l1 = cfg27;
+                            cfg_l1.ring_len = 20u; cfg_l1.sink_len = 4u; cfg_l1.biorth_slots = 6u; cfg_l1.surp_thresh = 0.0f;
+                            ScarQw4EngineConfig cfg_l1_zero = cfg_l1;
+                            cfg_l1_zero.sink_len = 0u; cfg_l1_zero.biorth_slots = SCAR_QW4_MAX_BIORTH_SLOTS;
+                            ScarQw4CpuEngine *cl1 = nullptr, *cl1z = nullptr;
+                            ScarQw4MetalEngine *ml1 = nullptr, *ml1z = nullptr;
+                            if (scar_qw4_cpu_open(f_mod.path, f_eng.path, f_bpe.path, f_usc.path, &cfg_l1, &cl1) == 0 &&
+                                scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, f_usc.path, &cfg_l1, &ml1) == 0 &&
+                                scar_qw4_cpu_open(f_mod.path, f_eng.path, f_bpe.path, f_usc.path, &cfg_l1_zero, &cl1z) == 0 &&
+                                scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, f_usc.path, &cfg_l1_zero, &ml1z) == 0) {
+                                uint32_t l1_toks[64];
+                                for (uint32_t s = 0u; s < 64u; ++s) l1_toks[s] = (s * 19u + 7u) % 128u;
+                                std::vector<float> lc1(128u), lm1(128u), lc2(128u), lm2(128u), lm_pre(128u);
+                                ScarQw4StepMetrics mc1 = {}, mm1 = {}, mc2 = {}, mm2 = {}, mmp = {};
+                                bool id_ok = true, par_ok = true, edge_ok = true;
+                                for (uint32_t s = 0u; s < 64u; ++s) {
+                                    if (scar_qw4_cpu_step_token(cl1, l1_toks[s], lc1.data(), &mc1) != 0 ||
+                                        scar_qw4_metal_step_token(ml1, l1_toks[s], lm1.data(), &mm1) != 0 ||
+                                        scar_qw4_cpu_step_token(cl1z, l1_toks[s], lc2.data(), &mc2) != 0 ||
+                                        scar_qw4_metal_step_token(ml1z, l1_toks[s], lm2.data(), &mm2) != 0 ||
+                                        mc1.delta_bytes != 0 || mm1.delta_bytes != 0 ||
+                                        mc2.delta_bytes != 0 || mm2.delta_bytes != 0) {
+                                        par_ok = false; edge_ok = false; id_ok = false; break;
+                                    }
+                                    if (s < cfg_l1.ring_len) {
+                                        if (memcmp(lc1.data(), lc2.data(), 128u * sizeof(float)) != 0 ||
+                                            memcmp(lm1.data(), lm2.data(), 128u * sizeof(float)) != 0) {
+                                            id_ok = false;
+                                        }
+                                    }
+                                    if (mc1.chosen_token != mm1.chosen_token ||
+                                        !(scar_test_cos_strict_f64(lc1.data(), lm1.data(), 128u) > 0.9999)) {
+                                        par_ok = false;
+                                    }
+                                    if (mc2.chosen_token != mm2.chosen_token ||
+                                        !(scar_test_cos_strict_f64(lc2.data(), lm2.data(), 128u) > 0.9999)) {
+                                        edge_ok = false;
+                                    }
+                                }
+                                if (par_ok && scar_qw4_metal_reset_state(ml1) == 0 &&
+                                    scar_qw4_metal_prefill_tokens(ml1, l1_toks, 64u, 0u, lm_pre.data(), &mmp) == 0 &&
+                                    mmp.delta_bytes == 0 && mmp.chosen_token == mm1.chosen_token &&
+                                    scar_test_cos_strict_f64(lm1.data(), lm_pre.data(), 128u) > 0.99999) {
+                                    g27_l1_2 = true;
+                                }
+                                g27_l1_1 = id_ok;
+                                g27_l1_3 = edge_ok;
+                            }
+                            if (ml1)  scar_qw4_metal_close(ml1);
+                            if (ml1z) scar_qw4_metal_close(ml1z);
+                            if (cl1)  scar_qw4_cpu_close(cl1);
+                            if (cl1z) scar_qw4_cpu_close(cl1z);
+                            wavel1_ok = (g27_l1_1 && g27_l1_2 && g27_l1_3);
+                        }
+                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok && wavel1_ok);
                         if (!ok_27c) {
-                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d\n",
+                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d wavel1=%d\n",
                                     wipe_ok?1:0, vac_ok?1:0, al_ok?1:0, fhc_ok?1:0, r512_clr_ok?1:0,
-                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0);
+                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0, wavel1_ok?1:0);
                         }
                     }
                     if (m27) scar_qw4_metal_close(m27);

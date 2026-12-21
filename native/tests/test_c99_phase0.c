@@ -11866,8 +11866,8 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
                    m.is_vacuum == 0u && m.chosen_token < 128u && m.support_size >= 1u &&
                    scar_isfinite_f32(m.max_prob) && scar_isfinite_f32(m.scache_innovation),
                    "Gate 29: O(1) delta_bytes or step metrics violated");
-        if (t < cfg.ring_len) {
-            CHECK_TRUE(m.scache_innovation == 0.0f, "Gate 29: pre-eviction innovation must be 0.0f");
+        if (t < cfg.ring_len + cfg.sink_len) {
+            CHECK_TRUE(m.scache_innovation == 0.0f, "Gate 29: pre-eviction / sink-pin innovation must be 0.0f");
         } else if (m.scache_innovation > 0.0f) {
             post_evict_innov_cnt++;
         }
@@ -12191,8 +12191,81 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
                        scar_qw4_sub_allows_raw_f16_mat(SCAR_QW4_SUB_DN_IN_QKV) == 0,
                        "Gate 29 T2: C99 RAW_FP16 step==prefill parity & allowlist");
             scar_qw4_cpu_close(e_t2);
-            unlink(p_t2m); unlink(p_t2e); unlink(p_t2b); unlink(p_t2u);
             unlink(p_bad_qkv); unlink(p_bad_nan);
+
+            /* Wave L1 C99 cross-platform regression: helpers + 0-ULP T<=ring_len + n_kv=2 LOO Biorth eviction + Q15 ring_age>=16 + sink_len=0/8 + reset */
+            CHECK_TRUE(scar_core_qw4_q15_unit_u32(8u) == SCAR_QW4_Q15_BASE_SCALE_U32 &&
+                       scar_core_qw4_q15_unit_u32(65536u) >= 1u &&
+                       scar_core_qw4_q15_unit_u32(UINT32_MAX) == 1u &&
+                       scar_core_qw4_prob_to_q15_u32((float)NAN, 32768u) == 0u &&
+                       scar_core_qw4_prob_to_q15_u32(1.5f, 32768u) == 32768u &&
+                       scar_core_qw4_prob_to_q15_u32(1.0f, UINT32_MAX) == UINT32_MAX &&
+                       scar_core_qw4_attn_sat_sal_f32(0u, 8u) == 0.80f &&
+                       scar_core_qw4_attn_sat_sal_f32(32768u * 8u, 8u) > 1.0f &&
+                       scar_core_qw4_biorth_base_sal_f32(1.0f, 0.0f) == 0.60f &&
+                       scar_core_qw4_biorth_base_sal_f32(1.0f, 1.0f) == 1.00f &&
+                       scar_core_qw4_biorth_base_sal_f32((float)NAN, (float)NAN) > 0.45f &&
+                       !signbit(scar_core_qw4_biorth_base_sal_f32(-0.0f, 0.0f)) &&
+                       scar_core_qw4_biorth_age_factor_f32(10u, 20u, 0.9995f) == 1.0f &&
+                       scar_core_qw4_biorth_age_factor_f32(2048u, 0u, 0.9995f) > 0.94f &&
+                       scar_core_qw4_biorth_age_factor_f32(100000u, 0u, 0.9995f) > 0.90f &&
+                       scar_core_qw4_loo_uniqueness_f32((float)NAN) == 0.0f &&
+                       scar_core_qw4_loo_uniqueness_f32(0.0f) == 0.0f &&
+                       scar_core_qw4_loo_uniqueness_f32(1.0f) == 1.0f &&
+                       scar_core_qw4_loo_uniqueness_f32(4.0f) == 0.5f &&
+                       scar_core_qw4_wfast_gate_f32(1.0f) == 0.0f &&
+                       scar_core_qw4_wfast_gate_f32(0.0f) > 0.07f &&
+                       scar_core_qw4_biorth_ridge_f32(128u, 64u) > SCAR_BIORTH_LAMBDA_DEFAULT_F32 &&
+                       scar_core_qw4_sc_meta_len(2u) == 16u &&
+                       scar_core_qw4_sc_meta_len(0x40000000u) == 0u,
+                       "Gate 29 L1: Wave L1 helper contracts & IEEE-754 extremes failed");
+            ScarQw4EngineConfig c_bad, c_val;
+            scar_qw4_default_engine_config(&c_bad);
+            c_bad.sink_len = SCAR_QW4_MAX_SINK_LEN + 1u;
+            CHECK_TRUE(scar_qw4_validate_engine_config(&c_bad, &c_val) != 0, "Gate 29 L1: sink_len > MAX must fail");
+            scar_qw4_default_engine_config(&c_bad);
+            c_bad.ring_len = 4u; c_bad.sink_len = 6u;
+            CHECK_TRUE(scar_qw4_validate_engine_config(&c_bad, &c_val) != 0, "Gate 29 L1: sink_len > ring_len must fail");
+            scar_qw4_default_engine_config(&c_bad);
+            c_bad.biorth_slots = SCAR_QW4_MIN_BIORTH_SLOTS - 1u;
+            CHECK_TRUE(scar_qw4_validate_engine_config(&c_bad, &c_val) != 0, "Gate 29 L1: biorth_slots < MIN must fail");
+            scar_qw4_default_engine_config(&c_bad);
+            c_bad.biorth_slots = SCAR_QW4_MAX_BIORTH_SLOTS + 1u;
+            CHECK_TRUE(scar_qw4_validate_engine_config(&c_bad, &c_val) != 0, "Gate 29 L1: biorth_slots > MAX must fail");
+
+            ScarQw4EngineConfig cfg_l1a, cfg_l1b;
+            scar_qw4_default_engine_config(&cfg_l1a);
+            cfg_l1a.ring_len = 20u; cfg_l1a.sink_len = SCAR_QW4_MAX_SINK_LEN; cfg_l1a.biorth_slots = 4u; cfg_l1a.surp_thresh = 0.0f;
+            cfg_l1b = cfg_l1a; cfg_l1b.sink_len = 0u; cfg_l1b.biorth_slots = SCAR_QW4_MAX_BIORTH_SLOTS;
+            ScarQw4CpuEngine *ea = NULL, *eb = NULL;
+            CHECK_TRUE(scar_qw4_cpu_open(p_t2m, p_t2e, p_t2b, p_t2u, &cfg_l1a, &ea) == 0 && ea != NULL &&
+                       scar_qw4_cpu_open(p_t2m, p_t2e, p_t2b, p_t2u, &cfg_l1b, &eb) == 0 && eb != NULL,
+                       "Gate 29 L1: open sink=8/biorth=4 & sink=0/biorth=256 failed");
+            float la[128], lb[128], la_rep[128];
+            ScarQw4StepMetrics ma = {0}, mb = {0}, ma_rep = {0};
+            for (uint32_t s = 0u; s < 64u; ++s) {
+                uint32_t tk = (s * 17u + 5u) % 128u;
+                CHECK_TRUE(scar_qw4_cpu_step_token(ea, tk, la, &ma) == 0 && ma.delta_bytes == 0 &&
+                           scar_qw4_cpu_step_token(eb, tk, lb, &mb) == 0 && mb.delta_bytes == 0,
+                           "Gate 29 L1: step_token failed");
+                if (s < cfg_l1a.ring_len) {
+                    /* Exact 0.0-ULP bit-identity for T <= ring_len regardless of sink_len / biorth_slots! */
+                    CHECK_TRUE(memcmp(la, lb, sizeof(la)) == 0 && ma.chosen_token == mb.chosen_token,
+                               "Gate 29 L1: 0.0-ULP bit-identity violated for T <= ring_len");
+                }
+            }
+            /* Deterministic reset_state replay post-eviction */
+            CHECK_TRUE(scar_qw4_cpu_reset_state(ea) == 0, "Gate 29 L1: reset_state failed");
+            for (uint32_t s = 0u; s < 64u; ++s) {
+                uint32_t tk = (s * 17u + 5u) % 128u;
+                CHECK_TRUE(scar_qw4_cpu_step_token(ea, tk, la_rep, &ma_rep) == 0 && ma_rep.delta_bytes == 0,
+                           "Gate 29 L1: replay step_token failed");
+            }
+            CHECK_TRUE(memcmp(la, la_rep, sizeof(la)) == 0 && ma.chosen_token == ma_rep.chosen_token,
+                       "Gate 29 L1: reset_state replay mismatch");
+            scar_qw4_cpu_close(ea);
+            scar_qw4_cpu_close(eb);
+            unlink(p_t2m); unlink(p_t2e); unlink(p_t2b); unlink(p_t2u);
         }
     }
 
@@ -12217,6 +12290,12 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
         CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 29: --ring-len 3 not rejected");
         snprintf(cmd, sizeof(cmd), "%s --ring-len 513 >/dev/null 2>&1", cli_bin);
         CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 29: --ring-len 513 not rejected");
+        snprintf(cmd, sizeof(cmd), "%s --biorth-slots 3 >/dev/null 2>&1", cli_bin);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 29: --biorth-slots 3 not rejected");
+        snprintf(cmd, sizeof(cmd), "%s --biorth-slots 257 >/dev/null 2>&1", cli_bin);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 29: --biorth-slots 257 not rejected");
+        snprintf(cmd, sizeof(cmd), "%s --sink-len 9 >/dev/null 2>&1", cli_bin);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 29: --sink-len 9 not rejected");
     }
 
     printf("[PASS] Gate 29: Marco 3 Qwen4-SCache Block-GEMV (4 Codecs/FWHT-1024/INT4_SCAR/ColSpike) + C99 O(1) Engine + GDPR Wipe + CLI\n");

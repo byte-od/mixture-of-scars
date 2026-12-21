@@ -23,21 +23,23 @@ extern "C" {
 #endif
 
 /* Single-source capacities SCAR_QW4_RECENT_RING_CAP (64u), SCAR_QW4_MIN_RING_LEN (4u),
- * SCAR_QW4_MAX_RING_LEN (512u), SCAR_QW4_MAX_BIORTH_SLOTS (64u) are defined in scar_math_2e_core.inc
+ * SCAR_QW4_MAX_RING_LEN (512u), SCAR_QW4_MIN_BIORTH_SLOTS (4u), SCAR_QW4_MAX_BIORTH_SLOTS (256u),
+ * SCAR_QW4_MAX_SINK_LEN (8u), SCAR_QW4_MAX_JOINT_SLOTS (776u) are defined in scar_math_2e_core.inc
  * (shared across C11 / C++20 / Metal MSL). */
 
 typedef struct {
     int      verify_crc;     /* 1 = full payload CRC32 at open (default fail-closed), 0 = hdr + Law-1 layout only */
     uint32_t ring_len;       /* SlidingRing capacity in [SCAR_QW4_MIN_RING_LEN..SCAR_QW4_MAX_RING_LEN], default 32 */
-    uint32_t biorth_slots;   /* BiorthogonalDualWheel capacity in [4..SCAR_QW4_MAX_BIORTH_SLOTS], default 32 */
-    float    sal_decay;      /* SlidingRing/Biorth salience decay in [0.9f, 0.99999f], default 0.9995f */
-    float    surp_thresh;    /* Innovation residual threshold for Biorth write, default 0.15f */
+    uint32_t biorth_slots;   /* Per-KV-head BiorthogonalDualWheel capacity in [4..SCAR_QW4_MAX_BIORTH_SLOTS], default 32 */
+    uint32_t sink_len;       /* Pinned attention sink capacity in [0..min(SCAR_QW4_MAX_SINK_LEN, ring_len)], default 4 */
+    float    sal_decay;      /* Non-rotting C1 rational age decay in [0.9f, 0.99999f], default 0.9995f */
+    float    surp_thresh;    /* Salience/novelty threshold for Biorth admission in [0.0f, 1.0f], default 0.05f */
     float    inv_temp;       /* Positive inverse temperature (> 0.0f), default 1.0f */
     float    vacuum_kappa;   /* Scale-invariant epistemic abstention floor on max Tsallis prob (>= 0.0f), default 0.0f */
     float    anti_loop_pen;  /* Presence repulsion penalty on unique recent-ring tokens (>= 0.0f), default 0.0f */
     uint32_t so2_phase_dim;  /* Component-5 planar SO(2) phase dim (0 or multiple of 64 <= 1024), default 64 */
     float    so2_base_freq;  /* Component-5 planar SO(2) base frequency in [10.0f, 1e12f], default 1e7f */
-    float    scache_ring_beta;/* SlidingRing Tsallis-1.5 curvature scale in (0.0f, 4.0f], default 0.5f */
+    float    scache_ring_beta;/* Joint Tsallis-1.5 curvature scale in (0.0f, 4.0f], default 0.5f */
 } ScarQw4EngineConfig;
 
 typedef struct {
@@ -70,12 +72,13 @@ typedef struct {
 
 static inline void scar_qw4_default_engine_config(ScarQw4EngineConfig* cfg) {
     if (cfg == NULL) return;
-    cfg->verify_crc    = 1;
-    cfg->ring_len      = 32u;
-    cfg->biorth_slots  = 32u;
-    cfg->sal_decay     = 0.9995f;
-    cfg->surp_thresh   = 0.15f;
-    cfg->inv_temp      = 1.0f;
+    cfg->verify_crc       = 1;
+    cfg->ring_len         = 32u;
+    cfg->biorth_slots     = 32u;
+    cfg->sink_len         = 4u;
+    cfg->sal_decay        = 0.9995f;
+    cfg->surp_thresh      = 0.05f;
+    cfg->inv_temp         = 1.0f;
     cfg->vacuum_kappa     = 0.0f;
     cfg->anti_loop_pen    = 0.0f;
     cfg->so2_phase_dim    = SCAR_PROPER_TIME_BLOCK_DIM;
@@ -92,7 +95,8 @@ static inline int scar_qw4_validate_engine_config(
     if (cfg_opt != NULL) *out_cfg = *cfg_opt;
     else scar_qw4_default_engine_config(out_cfg);
     if (out_cfg->ring_len < SCAR_QW4_MIN_RING_LEN || out_cfg->ring_len > SCAR_QW4_MAX_RING_LEN) return -1;
-    if (out_cfg->biorth_slots < 4u || out_cfg->biorth_slots > SCAR_QW4_MAX_BIORTH_SLOTS) return -1;
+    if (out_cfg->biorth_slots < SCAR_QW4_MIN_BIORTH_SLOTS || out_cfg->biorth_slots > SCAR_QW4_MAX_BIORTH_SLOTS) return -1;
+    if (out_cfg->sink_len > SCAR_QW4_MAX_SINK_LEN || out_cfg->sink_len > out_cfg->ring_len) return -1;
     if (!scar_isfinite_f32(out_cfg->sal_decay) || out_cfg->sal_decay < 0.9f || out_cfg->sal_decay > 0.99999f) return -1;
     out_cfg->sal_decay = scar_core_qw4_clamp_sal_decay_f32(out_cfg->sal_decay);
     if (!scar_isfinite_f32(out_cfg->surp_thresh) || out_cfg->surp_thresh < 0.0f || out_cfg->surp_thresh > 1.0f) return -1;

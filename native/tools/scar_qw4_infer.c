@@ -481,7 +481,9 @@ static void qw4_print_usage(void) {
         "  --prompt <utf8>          Prompt text (encoded via SCARBPE1 or byte fallback)\n"
         "  --prompt-tokens <csv>    Explicit comma-separated uint32 token IDs\n"
         "  --max-tokens <u32>       Maximum tokens to generate (default: 16)\n"
-        "  --ring-len <u32>         SCache SlidingRing capacity in [4,512] (default: 256)\n"
+        "  --ring-len <u32>         SCache SlidingRing capacity in [4,512] (default: 512)\n"
+        "  --biorth-slots <u32>     Per-KV-head BiorthogonalDualWheel slots in [4,256] (default: 256)\n"
+        "  --sink-len <u32>         Pinned attention sink slots in [0,8] (default: 4)\n"
         "  --temp <f32>             Positive Tsallis-1.5 temperature (default: 1.0)\n"
         "  --vacuum-kappa <f32>     Epistemic abstention floor in [0,1] (default: 0.0)\n"
         "  --anti-loop <f32>        Generation-only presence repulsion penalty >= 0 (default: 0.0)\n"
@@ -505,16 +507,20 @@ int main(int argc, char** argv) {
     const char* prompt_str  = NULL;
     const char* prompt_csv  = NULL;
     const char* backend_str = "auto";
+    ScarQw4EngineConfig cfg;
+    scar_qw4_default_engine_config(&cfg);
     uint32_t max_tokens     = 16u;
-    uint32_t ring_len       = 256u;
+    uint32_t ring_len       = SCAR_QW4_MAX_RING_LEN;
+    uint32_t biorth_slots   = SCAR_QW4_MAX_BIORTH_SLOTS;
+    uint32_t sink_len       = cfg.sink_len;
     uint32_t bench_steps    = 0u;
     uint32_t bench_prefill  = 0u;
     float temp              = 1.0f;
-    float vacuum_kappa      = 0.0f;
-    float anti_loop         = 0.0f;
-    uint32_t so2_phase_dim  = SCAR_PROPER_TIME_BLOCK_DIM;
-    float ring_beta         = SCAR_QW4_SCACHE_RING_BETA_F32;
-    int verify_crc          = 1;
+    float vacuum_kappa      = cfg.vacuum_kappa;
+    float anti_loop         = cfg.anti_loop_pen;
+    uint32_t so2_phase_dim  = cfg.so2_phase_dim;
+    float ring_beta         = cfg.scache_ring_beta;
+    int verify_crc          = cfg.verify_crc;
     int do_self_test        = 0;
     int do_gdpr_wipe        = 0;
     uint64_t gdpr_hash      = 0ULL;
@@ -554,6 +560,12 @@ int main(int argc, char** argv) {
         } else if (strcmp(a, "--ring-len") == 0) {
             if (++i >= argc || scar_cli_parse_u32_bounded("scar-qw4-infer:", "--ring-len", argv[i],
                                                           SCAR_QW4_MIN_RING_LEN, SCAR_QW4_MAX_RING_LEN, &ring_len) != 0) return 1;
+        } else if (strcmp(a, "--biorth-slots") == 0) {
+            if (++i >= argc || scar_cli_parse_u32_bounded("scar-qw4-infer:", "--biorth-slots", argv[i],
+                                                          SCAR_QW4_MIN_BIORTH_SLOTS, SCAR_QW4_MAX_BIORTH_SLOTS, &biorth_slots) != 0) return 1;
+        } else if (strcmp(a, "--sink-len") == 0) {
+            if (++i >= argc || scar_cli_parse_u32_bounded("scar-qw4-infer:", "--sink-len", argv[i],
+                                                          0u, SCAR_QW4_MAX_SINK_LEN, &sink_len) != 0) return 1;
         } else if (strcmp(a, "--bench-o1") == 0) {
             if (++i >= argc || scar_cli_parse_u32_bounded("scar-qw4-infer:", "--bench-o1", argv[i], 1u, 10000000u, &bench_steps) != 0) return 1;
         } else if (strcmp(a, "--bench-prefill") == 0) {
@@ -612,11 +624,11 @@ int main(int argc, char** argv) {
     }
 #endif
 
-    ScarQw4EngineConfig cfg;
-    scar_qw4_default_engine_config(&cfg);
-    cfg.verify_crc    = verify_crc;
-    cfg.ring_len      = ring_len;
-    cfg.inv_temp      = 1.0f / temp;
+    cfg.verify_crc       = verify_crc;
+    cfg.ring_len         = ring_len;
+    cfg.biorth_slots     = biorth_slots;
+    cfg.sink_len         = sink_len;
+    cfg.inv_temp         = 1.0f / temp;
     cfg.vacuum_kappa     = vacuum_kappa;
     cfg.anti_loop_pen    = anti_loop;
     cfg.so2_phase_dim    = so2_phase_dim;
@@ -642,22 +654,22 @@ int main(int argc, char** argv) {
         memset(&lru_st, 0, sizeof(lru_st));
         (void)scar_qw4_metal_get_lru_stats(mtl, &lru_st);
         if (lru_st.enabled != 0u) {
-            printf("[scar-qw4-infer] backend=metal-moe-lru windows=%zu zc_dense=1 wired_mb=%.1f/%.1f lru_pool_mb=%.1f lru_slots=%u pools=%u d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u state_bytes=%llu\n",
+            printf("[scar-qw4-infer] backend=metal-moe-lru windows=%zu zc_dense=1 wired_mb=%.1f/%.1f lru_pool_mb=%.1f lru_slots=%u pools=%u d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u sink=%u state_bytes=%llu\n",
                    scar_qw4_metal_window_count(mtl),
                    (double)lru_st.wired_zc_bytes / (1024.0 * 1024.0),
                    (double)lru_st.file_bytes / (1024.0 * 1024.0),
                    (double)lru_st.pool_bytes / (1024.0 * 1024.0),
                    lru_st.pool_slots, lru_st.num_pools,
                    info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
-                   info.moe_layers, info.hc_count, info.vocab_size, cfg.ring_len,
+                   info.moe_layers, info.hc_count, info.vocab_size, cfg.ring_len, cfg.biorth_slots, cfg.sink_len,
                    (unsigned long long)scar_qw4_metal_state_bytes(mtl));
         } else {
-            printf("[scar-qw4-infer] backend=metal-zc windows=%zu zc=%d wired_mb=%.1f/%.1f d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u state_bytes=%llu\n",
+            printf("[scar-qw4-infer] backend=metal-zc windows=%zu zc=%d wired_mb=%.1f/%.1f d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u sink=%u state_bytes=%llu\n",
                    scar_qw4_metal_window_count(mtl), scar_qw4_metal_is_zero_copy(mtl),
                    (double)lru_st.wired_zc_bytes / (1024.0 * 1024.0),
                    (double)lru_st.file_bytes / (1024.0 * 1024.0),
                    info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
-                   info.moe_layers, info.hc_count, info.vocab_size, cfg.ring_len,
+                   info.moe_layers, info.hc_count, info.vocab_size, cfg.ring_len, cfg.biorth_slots, cfg.sink_len,
                    (unsigned long long)scar_qw4_metal_state_bytes(mtl));
         }
         (void)fflush(stdout);
@@ -670,9 +682,9 @@ int main(int argc, char** argv) {
         }
         (void)scar_qw4_cpu_get_info(cpu, &info);
         bpe = scar_qw4_cpu_get_bpe(cpu);
-        printf("[scar-qw4-infer] backend=c99 d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u state_bytes=%llu\n",
+        printf("[scar-qw4-infer] backend=c99 d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u sink=%u state_bytes=%llu\n",
                info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
-               info.moe_layers, info.hc_count, info.vocab_size, cfg.ring_len,
+               info.moe_layers, info.hc_count, info.vocab_size, cfg.ring_len, cfg.biorth_slots, cfg.sink_len,
                (unsigned long long)scar_qw4_cpu_state_bytes(cpu));
     }
 

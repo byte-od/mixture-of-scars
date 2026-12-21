@@ -808,20 +808,6 @@ SCAR_M2E_FN float scar_core_biorth_decay_salience_f32(float raw_sal) {
     return scar_core_decay_salience_f32(raw_sal, SCAR_BIORTH_SAL_DECAY_F32);
 }
 
-/* Single-source Qw4 Biorth salience decay capped at SCAR_BIORTH_SAL_DECAY_F32 (unfreezes cold-start anchors). */
-SCAR_M2E_FN float scar_core_qw4_biorth_decay_salience_f32(float raw_sal, float sal_decay) {
-    if (!scar_core_isfinite_f32(sal_decay) || !(sal_decay > 0.0f)) return 0.0f;
-    float d_cap = (sal_decay < SCAR_BIORTH_SAL_DECAY_F32) ? sal_decay : SCAR_BIORTH_SAL_DECAY_F32;
-    return scar_core_decay_salience_f32(raw_sal, d_cap);
-}
-
-/* Overflow-safe FP32 midpoint 0.5*a + 0.5*b (prevents (3e38 + 3e38) -> +Inf overflow; exact C99 == Metal parity). */
-SCAR_M2E_FN float scar_core_midpoint_f32(float a, float b) {
-    float sa = scar_core_sanitize_f32(a);
-    float sb = scar_core_sanitize_f32(b);
-    return scar_core_sanitize_f32(0.5f * sa + 0.5f * sb);
-}
-
 SCAR_M2E_FN float scar_core_clamp_proper_time_f32(float pt) {
     float s = scar_core_sanitize_f32(pt);
     if (s < -SCAR_PROPER_TIME_CLAMP_F32) return -SCAR_PROPER_TIME_CLAMP_F32;
@@ -2873,10 +2859,13 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 }
 
 /* Single-source Route-1 Qw4 SCache, recent-ring, sampler & batched prefill capacities (shared across C11 / C++20 / CUDA / Metal MSL). */
-#define SCAR_QW4_RECENT_RING_CAP   64u
-#define SCAR_QW4_MIN_RING_LEN       4u
+#define SCAR_QW4_RECENT_RING_CAP        64u
+#define SCAR_QW4_MIN_RING_LEN            4u
 #define SCAR_QW4_MAX_RING_LEN          512u
-#define SCAR_QW4_MAX_BIORTH_SLOTS       64u
+#define SCAR_QW4_MIN_BIORTH_SLOTS        4u
+#define SCAR_QW4_MAX_BIORTH_SLOTS      256u
+#define SCAR_QW4_MAX_SINK_LEN            8u
+#define SCAR_QW4_MAX_JOINT_SLOTS       (SCAR_QW4_MAX_RING_LEN + SCAR_QW4_MAX_SINK_LEN + SCAR_QW4_MAX_BIORTH_SLOTS)
 #define SCAR_QW4_MAX_HEAD_DIM         1024u
 #define SCAR_QW4_SAMP_NUM_TGS           64u
 #define SCAR_QW4_SAMP_MAX_CANDS       1024u
@@ -2896,8 +2885,86 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 #define SCAR_QW4_SO2_BASE_FREQ_F32       1.0e7f
 #define SCAR_QW4_SCACHE_RING_BETA_F32    0.5f
 #define SCAR_QW4_SCACHE_RING_BETA_MAX_F32 4.0f
-#define SCAR_QW4_BIORTH_DEDUP_COS_F32    0.92f
-#define SCAR_QW4_LT_BLEND_MAX_F32        0.25f
+#define SCAR_QW4_BIORTH_DEDUP_COS_F32    0.985f
+#define SCAR_QW4_BIORTH_SAL_CAP_F32      1.50f
+#define SCAR_QW4_BIORTH_SPAN_MOM_F32     0.70f
+#define SCAR_QW4_BIORTH_RECALL_BOOST_F32 0.05f
+#define SCAR_QW4_RING_ATTN_MIN_AGE       16u
+#define SCAR_QW4_Q15_BASE_SCALE_U32      32768u
+#define SCAR_QW4_WF_UNCERT_GAIN_F32      0.08f
+#define SCAR_QW4_SC_META_HDR_LEN         8u
+#define SCAR_QW4_SC_META_PER_KV          4u
+#define SCAR_QW4_SC_META_INNOV_IDX       3u
+
+/* Wave L1: Overflow-safe deterministic Q15 attention quantum per GQA ratio (512 * gqa_rep * unit <= 2^30 << UINT32_MAX). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_q15_unit_u32(SCAR_M2E_U32 gqa_rep) {
+    if (gqa_rep <= (SCAR_M2E_U32)64u) return (SCAR_M2E_U32)SCAR_QW4_Q15_BASE_SCALE_U32;
+    SCAR_M2E_U32 div = ((gqa_rep - (SCAR_M2E_U32)1u) >> (SCAR_M2E_U32)6u) + (SCAR_M2E_U32)1u;
+    SCAR_M2E_U32 q = (SCAR_M2E_U32)SCAR_QW4_Q15_BASE_SCALE_U32 / div;
+    return (q > (SCAR_M2E_U32)0u) ? q : (SCAR_M2E_U32)1u;
+}
+
+/* Wave L1: Deterministic NaN/negative/overflow-safe probability -> Q15 integer conversion (C99 == Metal atomic parity). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_prob_to_q15_u32(float p, SCAR_M2E_U32 q15_unit) {
+    if (q15_unit == (SCAR_M2E_U32)0u) return (SCAR_M2E_U32)0u;
+    float pc = scar_core_clamp_unit_f32(p);
+    float fq = pc * (float)q15_unit + 0.5f;
+    if (!(fq < (float)q15_unit)) return q15_unit;
+    return (SCAR_M2E_U32)fq;
+}
+
+/* Wave L1: C1 rational non-local attention-saturated salience in [0.80, 1.35] (zero exp/log, GQA-normalized). */
+SCAR_M2E_FN float scar_core_qw4_attn_sat_sal_f32(SCAR_M2E_U32 q15_sum, SCAR_M2E_U32 gqa_rep) {
+    SCAR_M2E_U32 rep  = (gqa_rep > (SCAR_M2E_U32)0u) ? gqa_rep : (SCAR_M2E_U32)1u;
+    SCAR_M2E_U32 unit = scar_core_qw4_q15_unit_u32(rep);
+    float a = (float)q15_sum / ((float)unit * (float)rep);
+    if (!scar_core_isfinite_f32(a) || a < 0.0f) a = 0.0f;
+    return 0.80f + 0.55f * (a / (a + 1.0f));
+}
+
+/* Wave L1: Geometric-first base salience combining non-local attention [0.80,1.35] with WY value surprise [0.60,1.00]. */
+SCAR_M2E_FN float scar_core_qw4_biorth_base_sal_f32(float s_attn, float surp) {
+    float sa = scar_core_isfinite_f32(s_attn) ? s_attn : 0.80f;
+    if (!(sa > 0.0f)) sa = 0.0f;
+    float sp = scar_core_clamp_unit_f32(surp);
+    return sa * (0.60f + 0.40f * sp);
+}
+
+/* Wave L1: Non-rotting C1 rational age tie-breaker in (0.90, 1.00] parameterized by sal_decay (zero exp/log, wrap-safe). */
+SCAR_M2E_FN float scar_core_qw4_biorth_age_factor_f32(
+    SCAR_M2E_U32 cur_step,
+    SCAR_M2E_U32 birth_step,
+    float sal_decay
+) {
+    if (cur_step <= birth_step) return 1.0f;
+    float d = scar_core_qw4_clamp_sal_decay_f32(sal_decay);
+    float x = (float)(cur_step - birth_step) * (1.0f - d);
+    if (!scar_core_isfinite_f32(x) || x < 0.0f) return 0.90f;
+    return 0.90f + 0.10f / (1.0f + x);
+}
+
+/* Wave L1: Exact strictly-monotonic ridge Behrens-Scharf LOO uniqueness 1 / sqrt((G + lambda I)^{-1}_{mm}) in [0, 1]. */
+SCAR_M2E_FN float scar_core_qw4_loo_uniqueness_f32(float inv_gram_diag) {
+    if (!scar_core_isfinite_f32(inv_gram_diag) || !(inv_gram_diag > 1.0e-12f)) return 0.0f;
+    return scar_core_clamp_unit_f32(1.0f / SCAR_M2E_SQRTF(inv_gram_diag));
+}
+
+/* Wave L1: Epistemic-uncertainty complement gate for W_fast associative gist (0.0 on sharp needle/sink hit p_max -> 1). */
+SCAR_M2E_FN float scar_core_qw4_wfast_gate_f32(float p_max) {
+    return SCAR_QW4_WF_UNCERT_GAIN_F32 * scar_core_clamp_unit_f32(1.0f - scar_core_clamp_unit_f32(p_max));
+}
+
+/* Wave L1: Rank-aware Biorth Gram ridge (guards FP32 Cholesky when bcnt > head_dim; identical in C99 & Metal). */
+SCAR_M2E_FN float scar_core_qw4_biorth_ridge_f32(SCAR_M2E_U32 bcnt, SCAR_M2E_U32 head_dim) {
+    return (bcnt > head_dim) ? 5.0e-3f : SCAR_BIORTH_LAMBDA_DEFAULT_F32;
+}
+
+/* Wave L1: Single-source uint32 element count of per-layer GPU SCache metadata buffer [8 + 4 * n_kv] (0 on u32 overflow). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_sc_meta_len(SCAR_M2E_U32 n_kv) {
+    SCAR_M2E_U32 nk = (n_kv > (SCAR_M2E_U32)0u) ? n_kv : (SCAR_M2E_U32)1u;
+    SCAR_M2E_U64 r = (SCAR_M2E_U64)SCAR_QW4_SC_META_HDR_LEN + (SCAR_M2E_U64)SCAR_QW4_SC_META_PER_KV * (SCAR_M2E_U64)nk;
+    return (r > (SCAR_M2E_U64)0xFFFFFFFFu) ? (SCAR_M2E_U32)0u : (SCAR_M2E_U32)r;
+}
 
 /* Tsallis-1.5 K-simplex centroid curvature alignment (1 / sqrt(K) for K >= 2, else 1.0). */
 SCAR_M2E_FN float scar_core_tsallis15_simplex_inv_temp_f32(SCAR_M2E_U32 k) {
