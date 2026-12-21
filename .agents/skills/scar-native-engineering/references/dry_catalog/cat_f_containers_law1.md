@@ -1,6 +1,6 @@
 # Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`182` Estado 1 + `30` Estado 2 = `212` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F`** · **`186` Estado 1 + `31` Estado 2 = `217` símbolos (`0` Estado 3)**
 
 ## Categoria F — Containers `mmap`, Validadores Lei 1, `.sfield.scar v9`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
@@ -122,6 +122,10 @@
 | `SCAR_QW4_MIN_RING_LEN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso canônico `4u` da capacidade do `SlidingRing` SCache Qw4 (`scar_qw4_engine.h` + `scar_qw4_infer.c` + testes) |
 | `SCAR_QW4_MAX_RING_LEN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto canônico `512u` da capacidade do `SlidingRing` SCache Qw4 (`scar_qw4_engine.h` + `scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal` + `scar_qw4_infer.c`) |
 | `SCAR_QW4_MAX_BIORTH_SLOTS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto canônico `64u` da roda dupla biortogonal SCache Qw4 (`scar_qw4_engine.h` + `scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal`) |
+| `SCAR_QW4_MAX_HEAD_DIM` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto canônico `1024u` de `head_dim` QSA/SCache GQA (`scar_qw4_engine.h` + `scar_infer_shaders.metal`) |
+| `SCAR_QW4_SAMP_NUM_TGS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Grade canônica `64u` TGs para estágios paralelos 1–2 do sampler `Tsallis-1.5` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm` + testes) |
+| `SCAR_QW4_SAMP_MAX_CANDS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Capacidade SRAM `1024u` de candidatos filtrados no sampler `Tsallis-1.5` com fallback full-vocab (`scar_infer_shaders.metal` + `scar_qw4_metal.mm` + testes) |
+| `scar_core_qw4_gemv_tile_w` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura canônica de tile Block-GEMV (`64` ou `fwht_width` em `FWHT_WIDE`, `scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
 | `scar_qw4_validate_moe_slab` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Validador Law-1 de `LayerMoESlab` contíguo (`< 2 GiB`, spans disjuntos, sem `(expert_id, proj_kind)` duplicado) |
 | `scar_qw4_view_bind` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Binder fail-closed Law-1 + dual CRC32 + alinhamento 16 KiB do container `SCARQW41` |
 | `scar_qw4_view_find_tensor` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Busca alignment-safe por `tensor_id` em `ScarQw4View` |
@@ -223,6 +227,7 @@
 | `scar_titan_cuda_set_fast_1slice` | `native/include/scar_api.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_titan_cuda_estimate_train_arena_bytes` | `native/include/scar_api.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_QW4_STEP_KNOWN_MASK` | `native/include/scar_qw4_engine.h` | Já em `scar_qw4_engine.h` (máscara `0x0001u` usada exclusivamente por `scar_qw4_validate_step_flags`) |
+| `SCAR_QW4_SAMP_FILTER_MARGIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (margem `2.0001f` do filtro exato `(z - zmax) >= -2.0001f` em `k_qw4_tsallis15_stage2`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

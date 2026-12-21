@@ -2737,8 +2737,21 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 /* Single-source Route-1 Qw4 SCache & recent-ring capacities (shared across C11 / C++20 / CUDA / Metal MSL). */
 #define SCAR_QW4_RECENT_RING_CAP   64u
 #define SCAR_QW4_MIN_RING_LEN       4u
-#define SCAR_QW4_MAX_RING_LEN     512u
-#define SCAR_QW4_MAX_BIORTH_SLOTS  64u
+#define SCAR_QW4_MAX_RING_LEN          512u
+#define SCAR_QW4_MAX_BIORTH_SLOTS       64u
+#define SCAR_QW4_MAX_HEAD_DIM         1024u
+#define SCAR_QW4_SAMP_NUM_TGS           64u
+#define SCAR_QW4_SAMP_MAX_CANDS       1024u
+#define SCAR_QW4_SAMP_FILTER_MARGIN_F32 2.0001f
+
+/* Canonical Block-GEMV tile width (64 for standard Block-64, or fwht_width in {512,1024} when FWHT_WIDE). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_gemv_tile_w(SCAR_M2E_U32 subflags2d, SCAR_M2E_U32 fwht_width) {
+    if ((subflags2d & (SCAR_M2E_U32)SCAR_SCI2D_SUBFLAG_FWHT_WIDE) != (SCAR_M2E_U32)0u &&
+        fwht_width >= (SCAR_M2E_U32)64u) {
+        return fwht_width;
+    }
+    return (SCAR_M2E_U32)64u;
+}
 
 /* Natural zero-preserving spherical saturation radius sigma_0 = 1e-3 for Route-1 Qw4 2^E norms
  * (smoothly damps silent DeltaNet/QSA/HC heads with RMS ~ 1e-5 instead of amplifying noise by 60,000x). */

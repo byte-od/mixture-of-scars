@@ -270,7 +270,7 @@ static int qw4_cpu_block_gemv_with_scratch_f32(
 
     const int use_fwht_w  = ((p.subflags2d & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) != 0u) ? 1 : 0;
     const int use_i4_scar = ((p.subflags2d & SCAR_SCI2D_SUBFLAG_INT4_SCAR) != 0u) ? 1 : 0;
-    const uint32_t tile_w = use_fwht_w ? p.fwht_width : 64u;
+    const uint32_t tile_w = scar_core_qw4_gemv_tile_w(p.subflags2d, p.fwht_width);
     if (tile_w == 0u || (padded_cols % tile_w) != 0u) return -1;
     const uint32_t n_tiles = padded_cols / tile_w;
     const uint32_t blks_per_tile = tile_w >> 6;
@@ -651,7 +651,7 @@ static void qw4_track_gemv_caps(
     if (scar_sci2d_build_block_gemv_params(bv, &gp) != 0) return;
     uint32_t pc = gp.blocks_per_row << 6;
     if (pc > *io_padded_cols) *io_padded_cols = pc;
-    uint32_t tw = ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) != 0u) ? gp.fwht_width : 64u;
+    uint32_t tw = scar_core_qw4_gemv_tile_w(gp.subflags2d, gp.fwht_width);
     uint32_t nt = (tw > 0u) ? (pc / tw) : gp.blocks_per_row;
     if (nt > *io_tiles) *io_tiles = nt;
     if (gp.scar_rank > *io_scar_rank) *io_scar_rank = gp.scar_rank;

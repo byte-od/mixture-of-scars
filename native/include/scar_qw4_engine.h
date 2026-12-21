@@ -205,7 +205,7 @@ static inline int scar_qw4_validate_qsa_gqa_geom(
             if ((o_in % cand) == 0u && (k_out % cand) == 0u) { hd = cand; break; }
         }
     }
-    if (hd == 0u || hd > 1024u || (o_in % hd) != 0u || (k_out % hd) != 0u) return -1;
+    if (hd == 0u || hd > SCAR_QW4_MAX_HEAD_DIM || (o_in % hd) != 0u || (k_out % hd) != 0u) return -1;
     uint32_t n_q  = o_in / hd;
     uint32_t n_kv = k_out / hd;
     if (n_kv == 0u || n_q < n_kv || (n_q % n_kv) != 0u) return -1;

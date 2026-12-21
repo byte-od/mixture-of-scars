@@ -266,7 +266,13 @@ static inline int scar_test_qw4_build_full_fixture_custom(
             return -1;
         }
         if (!include_moe) continue;
-        if (scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_MOE_GATE, E, D, 50u + l * 10u, 0.2f) != 0 ||
+        /* include_moe == 2: L0 has_shared=1, L1 has_shared=0 (exercises both MTLSharedEvent overlap & non-shared drain!) */
+        const uint32_t layer_has_shared = (include_moe == 2 && l == 1u) ? 0u : 1u;
+        if (scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_MOE_GATE, E, D, 50u + l * 10u, 0.2f) != 0) {
+            scar_qw4_writer_abort(&wr);
+            return -1;
+        }
+        if (layer_has_shared != 0u &&
             scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_MOE_SHARED_GATE, 1u, D, 51u + l * 10u, 0.2f) != 0) {
             scar_qw4_writer_abort(&wr);
             return -1;
@@ -288,7 +294,7 @@ static inline int scar_test_qw4_build_full_fixture_custom(
             ents[idx].expert_id = e; ents[idx].proj_kind = 1u; ents[idx].blob = eblobs[idx]; ents[idx].byte_len = (uint32_t)elens[idx];
             idx++;
         }
-        if (e_ok) {
+        if (e_ok && layer_has_shared != 0u) {
             eblobs[idx] = scar_test_qw4_encode_mat(INTER, D, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 1, 0u, 0, 0, 0u, 800u + l, 0.15f, &elens[idx]);
             ents[idx].expert_id = E; ents[idx].proj_kind = 2u; ents[idx].blob = eblobs[idx]; ents[idx].byte_len = (uint32_t)elens[idx]; idx++;
             eblobs[idx] = scar_test_qw4_encode_mat(INTER, D, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 1, 0u, 0, 0, 0u, 801u + l, 0.15f, &elens[idx]);
@@ -297,13 +303,13 @@ static inline int scar_test_qw4_build_full_fixture_custom(
             ents[idx].expert_id = E; ents[idx].proj_kind = 4u; ents[idx].blob = eblobs[idx]; ents[idx].byte_len = (uint32_t)elens[idx]; idx++;
             if (!eblobs[8] || !eblobs[9] || !eblobs[10]) e_ok = 0;
         }
-        size_t ssz = e_ok ? scar_qw4_pack_moe_slab_to_buf(E, 1u, K, ents, idx, NULL, 0u) : 0u;
+        size_t ssz = e_ok ? scar_qw4_pack_moe_slab_to_buf(E, layer_has_shared, K, ents, idx, NULL, 0u) : 0u;
         uint8_t* slab = (ssz > 0u) ? (uint8_t*)malloc(ssz) : NULL;
         int sl_rc = -1;
-        if (slab && scar_qw4_pack_moe_slab_to_buf(E, 1u, K, ents, idx, slab, ssz) == ssz) {
+        if (slab && scar_qw4_pack_moe_slab_to_buf(E, layer_has_shared, K, ents, idx, slab, ssz) == ssz) {
             sl_rc = scar_qw4_writer_append_tensor(
                 &wr, scar_qw4_make_tensor_id(l, SCAR_QW4_SUB_MOE_SLAB), l,
-                SCAR_QW4_TKIND_LAYER_MOE_SLAB, SCAR_QW4_SUB_MOE_SLAB, E, INTER, 1u, slab, (uint64_t)ssz);
+                SCAR_QW4_TKIND_LAYER_MOE_SLAB, SCAR_QW4_SUB_MOE_SLAB, E, INTER, layer_has_shared, slab, (uint64_t)ssz);
         }
         free(slab);
         for (uint32_t j = 0u; j < 11u; ++j) free(eblobs[j]);
