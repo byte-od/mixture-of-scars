@@ -447,9 +447,10 @@ static void qw4_print_usage(void) {
         "  --prompt <utf8>          Prompt text (encoded via SCARBPE1 or byte fallback)\n"
         "  --prompt-tokens <csv>    Explicit comma-separated uint32 token IDs\n"
         "  --max-tokens <u32>       Maximum tokens to generate (default: 16)\n"
+        "  --ring-len <u32>         SCache SlidingRing capacity in [4,512] (default: 256)\n"
         "  --temp <f32>             Positive Tsallis-1.5 temperature (default: 1.0)\n"
         "  --vacuum-kappa <f32>     Epistemic abstention floor in [0,1] (default: 0.0)\n"
-        "  --anti-loop <f32>        Recent-ring repulsion penalty >= 0 (default: 0.0)\n"
+        "  --anti-loop <f32>        Generation-only recent-ring repulsion penalty >= 0 (default: 0.0)\n"
         "  --backend <auto|metal|cpu> Execution backend (default: auto)\n"
         "  --no-verify-crc          Skip full payload CRC32 at open (Law-1 checks remain)\n"
         "  --bench-o1 <steps>       Run N-step O(1) streaming benchmark (verifies delta_bytes==0)\n"
@@ -468,6 +469,7 @@ int main(int argc, char** argv) {
     const char* prompt_csv  = NULL;
     const char* backend_str = "auto";
     uint32_t max_tokens     = 16u;
+    uint32_t ring_len       = 256u;
     uint32_t bench_steps    = 0u;
     float temp              = 1.0f;
     float vacuum_kappa      = 0.0f;
@@ -509,6 +511,9 @@ int main(int argc, char** argv) {
             }
         } else if (strcmp(a, "--max-tokens") == 0) {
             if (++i >= argc || scar_cli_parse_u32_bounded("scar-qw4-infer:", "--max-tokens", argv[i], 0u, 1048576u, &max_tokens) != 0) return 1;
+        } else if (strcmp(a, "--ring-len") == 0) {
+            if (++i >= argc || scar_cli_parse_u32_bounded("scar-qw4-infer:", "--ring-len", argv[i],
+                                                          SCAR_QW4_MIN_RING_LEN, SCAR_QW4_MAX_RING_LEN, &ring_len) != 0) return 1;
         } else if (strcmp(a, "--bench-o1") == 0) {
             if (++i >= argc || scar_cli_parse_u32_bounded("scar-qw4-infer:", "--bench-o1", argv[i], 1u, 10000000u, &bench_steps) != 0) return 1;
         } else if (strcmp(a, "--temp") == 0) {
@@ -556,6 +561,7 @@ int main(int argc, char** argv) {
     ScarQw4EngineConfig cfg;
     scar_qw4_default_engine_config(&cfg);
     cfg.verify_crc    = verify_crc;
+    cfg.ring_len      = ring_len;
     cfg.inv_temp      = 1.0f / temp;
     cfg.vacuum_kappa  = vacuum_kappa;
     cfg.anti_loop_pen = anti_loop;
@@ -576,10 +582,10 @@ int main(int argc, char** argv) {
         }
         (void)scar_qw4_metal_get_info(mtl, &info);
         bpe = scar_qw4_metal_get_bpe(mtl);
-        printf("[scar-qw4-infer] backend=metal-zc windows=%zu zc=%d d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u state_bytes=%llu\n",
+        printf("[scar-qw4-infer] backend=metal-zc windows=%zu zc=%d d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u state_bytes=%llu\n",
                scar_qw4_metal_window_count(mtl), scar_qw4_metal_is_zero_copy(mtl),
                info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
-               info.moe_layers, info.hc_count, info.vocab_size,
+               info.moe_layers, info.hc_count, info.vocab_size, cfg.ring_len,
                (unsigned long long)scar_qw4_metal_state_bytes(mtl));
     } else
 #endif
@@ -590,9 +596,9 @@ int main(int argc, char** argv) {
         }
         (void)scar_qw4_cpu_get_info(cpu, &info);
         bpe = scar_qw4_cpu_get_bpe(cpu);
-        printf("[scar-qw4-infer] backend=c99 d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u state_bytes=%llu\n",
+        printf("[scar-qw4-infer] backend=c99 d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u state_bytes=%llu\n",
                info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
-               info.moe_layers, info.hc_count, info.vocab_size,
+               info.moe_layers, info.hc_count, info.vocab_size, cfg.ring_len,
                (unsigned long long)scar_qw4_cpu_state_bytes(cpu));
     }
 
@@ -687,12 +693,32 @@ int main(int argc, char** argv) {
         memset(&last_m, 0, sizeof(last_m));
         for (size_t i = 0u; i < prompt_len; ++i) {
             int rc = -1;
+            if (i + 1u == prompt_len) {
+                /* Generation-only anti-loop: clear prompt-prefix history before sampling token #1 */
+                int crc = -1;
+#ifdef SCAR_HAS_METAL
+                if (use_metal) crc = scar_qw4_metal_clear_recent_tokens(mtl);
+                else
+#endif
+                crc = scar_qw4_cpu_clear_recent_tokens(cpu);
+                if (crc != 0) { free(prompt_ids); exit_code = 1; goto done; }
+            }
 #ifdef SCAR_HAS_METAL
             if (use_metal) rc = scar_qw4_metal_step_token(mtl, prompt_ids[i], NULL, &last_m);
             else
 #endif
             rc = scar_qw4_cpu_step_token(cpu, prompt_ids[i], NULL, &last_m);
             if (rc != 0) { free(prompt_ids); exit_code = 1; goto done; }
+        }
+        /* Clear final prompt token too so anti-loop during generation repulses ONLY generated tokens */
+        {
+            int crc = -1;
+#ifdef SCAR_HAS_METAL
+            if (use_metal) crc = scar_qw4_metal_clear_recent_tokens(mtl);
+            else
+#endif
+            crc = scar_qw4_cpu_clear_recent_tokens(cpu);
+            if (crc != 0) { free(prompt_ids); exit_code = 1; goto done; }
         }
         printf("output:");
         uint8_t prompt_audit[4096];

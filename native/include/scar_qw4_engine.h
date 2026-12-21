@@ -22,13 +22,13 @@
 extern "C" {
 #endif
 
-#define SCAR_QW4_RECENT_RING_CAP 64u
-#define SCAR_QW4_MAX_RING_LEN    64u
-#define SCAR_QW4_MAX_BIORTH_SLOTS 64u
+/* Single-source capacities SCAR_QW4_RECENT_RING_CAP (64u), SCAR_QW4_MIN_RING_LEN (4u),
+ * SCAR_QW4_MAX_RING_LEN (512u), SCAR_QW4_MAX_BIORTH_SLOTS (64u) are defined in scar_math_2e_core.inc
+ * (shared across C11 / C++20 / Metal MSL). */
 
 typedef struct {
     int      verify_crc;     /* 1 = full payload CRC32 at open (default fail-closed), 0 = hdr + Law-1 layout only */
-    uint32_t ring_len;       /* SlidingRing capacity in [4..SCAR_QW4_MAX_RING_LEN], default 32 */
+    uint32_t ring_len;       /* SlidingRing capacity in [SCAR_QW4_MIN_RING_LEN..SCAR_QW4_MAX_RING_LEN], default 32 */
     uint32_t biorth_slots;   /* BiorthogonalDualWheel capacity in [4..SCAR_QW4_MAX_BIORTH_SLOTS], default 32 */
     float    sal_decay;      /* SlidingRing/Biorth salience decay in [0.9f, 0.99999f], default 0.9995f */
     float    surp_thresh;    /* Innovation residual threshold for Biorth write, default 0.15f */
@@ -85,7 +85,7 @@ static inline int scar_qw4_validate_engine_config(
     if (out_cfg == NULL) return -1;
     if (cfg_opt != NULL) *out_cfg = *cfg_opt;
     else scar_qw4_default_engine_config(out_cfg);
-    if (out_cfg->ring_len < 4u || out_cfg->ring_len > SCAR_QW4_MAX_RING_LEN) return -1;
+    if (out_cfg->ring_len < SCAR_QW4_MIN_RING_LEN || out_cfg->ring_len > SCAR_QW4_MAX_RING_LEN) return -1;
     if (out_cfg->biorth_slots < 4u || out_cfg->biorth_slots > SCAR_QW4_MAX_BIORTH_SLOTS) return -1;
     if (!scar_isfinite_f32(out_cfg->sal_decay) || out_cfg->sal_decay < 0.9f || out_cfg->sal_decay > 0.99999f) return -1;
     out_cfg->sal_decay = scar_core_qw4_clamp_sal_decay_f32(out_cfg->sal_decay);
@@ -314,6 +314,8 @@ int  scar_qw4_cpu_open(
 );
 void scar_qw4_cpu_close(ScarQw4CpuEngine* eng);
 int  scar_qw4_cpu_reset_state(ScarQw4CpuEngine* eng);
+/* Clears ONLY the O(1) recent-token repulsion ring (preserves SCache, DeltaNet, PLE, step_idx, state_bytes). */
+int  scar_qw4_cpu_clear_recent_tokens(ScarQw4CpuEngine* eng);
 int  scar_qw4_cpu_get_info(const ScarQw4CpuEngine* eng, ScarQw4ModelInfo* out_info);
 uint64_t scar_qw4_cpu_state_bytes(const ScarQw4CpuEngine* eng);
 const ScarBpeView* scar_qw4_cpu_get_bpe(const ScarQw4CpuEngine* eng);
@@ -353,6 +355,8 @@ int  scar_qw4_metal_open(
 );
 void scar_qw4_metal_close(ScarQw4MetalEngine* eng);
 int  scar_qw4_metal_reset_state(ScarQw4MetalEngine* eng);
+/* Clears ONLY the O(1) recent-token repulsion ring (preserves SCache, DeltaNet, PLE, step_idx, state_bytes). */
+int  scar_qw4_metal_clear_recent_tokens(ScarQw4MetalEngine* eng);
 int  scar_qw4_metal_get_info(const ScarQw4MetalEngine* eng, ScarQw4ModelInfo* out_info);
 uint64_t scar_qw4_metal_state_bytes(const ScarQw4MetalEngine* eng);
 size_t   scar_qw4_metal_window_count(const ScarQw4MetalEngine* eng);

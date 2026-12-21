@@ -11930,6 +11930,54 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
                "Gate 29: immediate 1-step anti-loop repulsion failed");
     scar_qw4_cpu_close(al_eng);
 
+    /* ring_len up to SCAR_QW4_MAX_RING_LEN (512u) + bounds fail-closed + clear_recent_tokens */
+    {
+        ScarQw4EngineConfig bcfg = cfg, vout;
+        CHECK_TRUE(SCAR_QW4_MAX_RING_LEN == 512u, "Gate 29: SCAR_QW4_MAX_RING_LEN must be 512u");
+        bcfg.ring_len = SCAR_QW4_MIN_RING_LEN - 1u;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&bcfg, &vout) != 0,
+                   "Gate 29: ring_len < 4 must be rejected");
+        bcfg.ring_len = SCAR_QW4_MAX_RING_LEN + 1u;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&bcfg, &vout) != 0,
+                   "Gate 29: ring_len > 512 must be rejected");
+        CHECK_TRUE(scar_qw4_cpu_clear_recent_tokens(NULL) != 0,
+                   "Gate 29: clear_recent_tokens(NULL) must fail");
+
+        ScarQw4EngineConfig r512_base = cfg;
+        r512_base.ring_len      = SCAR_QW4_MAX_RING_LEN;
+        r512_base.inv_temp      = 0.01f; /* wide Tsallis-1.5 support so every vocab token has prob > 0 */
+        r512_base.anti_loop_pen = 0.0f;
+        ScarQw4EngineConfig r512_al = r512_base;
+        r512_al.anti_loop_pen   = 50.0f;
+
+        ScarQw4CpuEngine *e_base = NULL, *e_keep = NULL, *e_clr = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(p_model, p_eng, p_bpe, NULL, &r512_base, &e_base) == 0 &&
+                   scar_qw4_cpu_open(p_model, p_eng, p_bpe, NULL, &r512_al,   &e_keep) == 0 &&
+                   scar_qw4_cpu_open(p_model, p_eng, p_bpe, NULL, &r512_al,   &e_clr)  == 0,
+                   "Gate 29: ring_len=512 C99 open failed");
+        uint64_t sb_clr = scar_qw4_cpu_state_bytes(e_clr);
+        ScarQw4StepMetrics m_b0, m_k0, m_c0, m_b1, m_k1, m_c1;
+        float lg_b1[128], lg_c1[128];
+        CHECK_TRUE(scar_qw4_cpu_step_token(e_base, 10u, NULL, &m_b0) == 0 &&
+                   scar_qw4_cpu_step_token(e_keep, 10u, NULL, &m_k0) == 0 &&
+                   scar_qw4_cpu_step_token(e_clr,  10u, NULL, &m_c0) == 0,
+                   "Gate 29: ring_len=512 step 0 failed");
+        CHECK_TRUE(scar_qw4_cpu_clear_recent_tokens(e_clr) == 0 &&
+                   scar_qw4_cpu_state_bytes(e_clr) == sb_clr,
+                   "Gate 29: clear_recent_tokens failed or mutated state_bytes");
+        CHECK_TRUE(scar_qw4_cpu_step_token(e_base, 11u, lg_b1, &m_b1) == 0 &&
+                   scar_qw4_cpu_step_token(e_keep, 11u, NULL,  &m_k1) == 0 &&
+                   scar_qw4_cpu_step_token(e_clr,  11u, lg_c1, &m_c1) == 0,
+                   "Gate 29: ring_len=512 step 1 failed");
+        CHECK_TRUE(m_c1.step_idx == 1u && m_c1.delta_bytes == 0 && m_c1.scache_innovation == 0.0f &&
+                   memcmp(lg_b1, lg_c1, sizeof(lg_b1)) == 0 &&
+                   m_b1.support_size == 128u && m_c1.support_size == 127u && m_k1.support_size == 126u,
+                   "Gate 29: clear_recent_tokens must remove token-0 repulsion while preserving SCache/step_idx");
+        scar_qw4_cpu_close(e_clr);
+        scar_qw4_cpu_close(e_keep);
+        scar_qw4_cpu_close(e_base);
+    }
+
     unlink(p_model); unlink(p_eng); unlink(p_bpe); unlink(p_uscar);
 
     /* 2b. Official Qwen4-35B-A3B root hyper_connection_mixer (FINAL_HC without FINAL_NORM, lowrank=5*D > 4*D) */
@@ -12116,6 +12164,10 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
         CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 29: unknown flag not rejected");
         snprintf(cmd, sizeof(cmd), "%s --model /nonexistent_qw4_999.scar >/dev/null 2>&1", cli_bin);
         CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 29: missing model not rejected");
+        snprintf(cmd, sizeof(cmd), "%s --ring-len 3 >/dev/null 2>&1", cli_bin);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 29: --ring-len 3 not rejected");
+        snprintf(cmd, sizeof(cmd), "%s --ring-len 513 >/dev/null 2>&1", cli_bin);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 29: --ring-len 513 not rejected");
     }
 
     printf("[PASS] Gate 29: Marco 3 Qwen4-SCache Block-GEMV (4 Codecs/FWHT-1024/INT4_SCAR/ColSpike) + C99 O(1) Engine + GDPR Wipe + CLI\n");

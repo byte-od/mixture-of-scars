@@ -472,8 +472,8 @@ typedef struct ScarGpuQw4ScacheParams {
     SCAR_ABI_U32 h_kv_sub;         /* kv_in_dim / sub_d (number of W_fast sub_d x sub_d blocks) */
     SCAR_ABI_U32 q_in_dim;         /* o_proj.cols (e.g. 4096 or D) */
     SCAR_ABI_U32 kv_in_dim;        /* k_proj.rows (e.g. 512 or D) */
-    SCAR_ABI_U32 ring_len;         /* Fixed SlidingRing capacity (<= 64) */
-    SCAR_ABI_U32 biorth_slots;     /* Fixed BiorthogonalDualWheel capacity (<= 64) */
+    SCAR_ABI_U32 ring_len;         /* Fixed SlidingRing capacity (<= SCAR_QW4_MAX_RING_LEN = 512) */
+    SCAR_ABI_U32 biorth_slots;     /* Fixed BiorthogonalDualWheel capacity (<= SCAR_QW4_MAX_BIORTH_SLOTS = 64) */
     SCAR_ABI_U32 sub_d;            /* W_fast block dim in [1..64] dividing head_dim */
     SCAR_ABI_U32 q_norm_dim;       /* 0 if absent, else head_dim */
     SCAR_ABI_U32 k_norm_dim;       /* 0 if absent, else head_dim */

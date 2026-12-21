@@ -8999,7 +8999,7 @@ kernel void k_qw4_deltanet_recur(
 
 /* Kernel QW4-6: Transplanted Sovereign Native GQA SCache MH O(1) Step
  * (Eviction-Consolidated W_fast + Per-KV-Head BiorthogonalDualWheel + Causal GQA SlidingRing Tsallis-1.5).
- * Grid = (1, 1, 1), tg_size = 256 (<= 2 KiB SRAM; uses device d_work_sc for qu_D, ku_kv, pred, q_tmp, d_L, d_inv). */
+ * Grid = (1, 1, 1), tg_size = 256 (<= 5 KiB SRAM; uses device d_work_sc for qu_D, ku_kv, pred, q_tmp, d_L, d_inv). */
 kernel void k_qw4_scache_mh_step(
     constant ScarGpuQw4ScacheParams& sp [[buffer(0)]],
     device float*       q_raw      [[buffer(1)]], /* [q_in_dim * (1 + has_q_gate)] */
@@ -9015,7 +9015,7 @@ kernel void k_qw4_scache_mh_step(
     device float*       biorth_v   [[buffer(11)]], /* [biorth_slots * kv_in_dim] */
     device float*       biorth_p   [[buffer(12)]], /* [biorth_slots * kv_in_dim] */
     device float*       biorth_sal [[buffer(13)]], /* [biorth_slots] */
-    device float*       d_work_sc  [[buffer(14)]], /* [D + 2*kv_in_dim + head_dim + 8192] */
+    device float*       d_work_sc  [[buffer(14)]], /* [D + 2*kv_in_dim + head_dim + 2*SCAR_QW4_MAX_BIORTH_SLOTS^2] */
     device uint*        d_sc_meta  [[buffer(15)]], /* [8]: rpos, rval, bcnt, as_uint(surp), evicted */
     device float*       y_sc       [[buffer(16)]], /* [q_in_dim] native GQA output */
     uint tid     [[thread_index_in_threadgroup]],
@@ -9032,17 +9032,18 @@ kernel void k_qw4_scache_mh_step(
     uint h_kv_sub = max(sp.h_kv_sub, 1u);
     uint blk_per_h = max(hd / sub_d, 1u);
 
+    const ulong b_stride = ulong(SCAR_QW4_MAX_BIORTH_SLOTS);
     device float* qu_D  = d_work_sc + 0UL;
     device float* ku_kv = d_work_sc + ulong(D);
     device float* pred  = ku_kv + ulong(kv_dim);
     device float* q_tmp = pred + ulong(kv_dim);
     device float* d_L   = q_tmp + ulong(hd);
-    device float* d_inv = d_L + 4096UL;
+    device float* d_inv = d_L + b_stride * b_stride;
 
     threadgroup float s_red[32];
     threadgroup uint  s_ured[32];
-    threadgroup float s_rscores[64];
-    threadgroup float s_rprobs[64];
+    threadgroup float s_rscores[SCAR_QW4_MAX_RING_LEN];
+    threadgroup float s_rprobs[SCAR_QW4_MAX_RING_LEN];
     threadgroup uint  s_slot;
     threadgroup uint  s_new_cnt;
 
@@ -9061,11 +9062,16 @@ kernel void k_qw4_scache_mh_step(
     }
 
     /* 1. Snapshot metadata & drain evicted slot BEFORE overwriting (zero blind-spot disjoint partition) */
+    uint rl      = min(max(sp.ring_len, 1u), SCAR_QW4_MAX_RING_LEN);
+    uint bmax    = min(max(sp.biorth_slots, 1u), SCAR_QW4_MAX_BIORTH_SLOTS);
     uint rpos    = d_sc_meta[0];
     uint rval    = d_sc_meta[1];
     uint bcnt    = d_sc_meta[2];
     uint evicted = d_sc_meta[4];
-    bool evicting_now = (rval >= sp.ring_len);
+    if (rpos >= rl) rpos = rpos % rl;
+    if (rval > rl)  rval = rl;
+    if (bcnt > bmax) bcnt = bmax;
+    bool evicting_now = (rval >= rl);
     float surp = 0.0f;
 
     if (evicting_now) {
@@ -9169,12 +9175,12 @@ kernel void k_qw4_scache_mh_step(
             if (tid == 0u) {
                 uint slot = bcnt;
                 uint new_cnt = bcnt;
-                if (slot < sp.biorth_slots) {
+                if (slot < bmax) {
                     new_cnt = bcnt + 1u;
                 } else {
                     slot = 0u;
                     float min_s = biorth_sal[0];
-                    for (uint m = 1u; m < sp.biorth_slots; ++m) {
+                    for (uint m = 1u; m < bmax; ++m) {
                         if (biorth_sal[m] < min_s) { min_s = biorth_sal[m]; slot = m; }
                     }
                 }
@@ -9215,35 +9221,35 @@ kernel void k_qw4_scache_mh_step(
                         }
                         dot = (gm != 0.0f) ? msl_ldexp_2e_ftz_safe(gm, ge) : 0.0f;
                     }
-                    d_L[ulong(i) * 64UL + ulong(j)] = dot;
+                    d_L[ulong(i) * b_stride + ulong(j)] = dot;
                 }
                 threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
                 if (tid == 0u) {
                     for (uint i = 0u; i < M; ++i) {
                         for (uint j = 0u; j <= i; ++j) {
-                            float sum = d_L[ulong(i) * 64UL + ulong(j)];
+                            float sum = d_L[ulong(i) * b_stride + ulong(j)];
                             for (uint k = 0u; k < j; ++k) {
-                                sum -= d_L[ulong(i) * 64UL + ulong(k)] * d_L[ulong(j) * 64UL + ulong(k)];
+                                sum -= d_L[ulong(i) * b_stride + ulong(k)] * d_L[ulong(j) * b_stride + ulong(k)];
                             }
                             if (i == j) {
-                                d_L[ulong(i) * 64UL + ulong(i)] = (sum > SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F32) ? sqrt(sum) : SCAR_BIORTH_CHOL_DIAG_MIN_F32;
+                                d_L[ulong(i) * b_stride + ulong(i)] = (sum > SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F32) ? sqrt(sum) : SCAR_BIORTH_CHOL_DIAG_MIN_F32;
                             } else {
-                                d_L[ulong(i) * 64UL + ulong(j)] = sum / d_L[ulong(j) * 64UL + ulong(j)];
+                                d_L[ulong(i) * b_stride + ulong(j)] = sum / d_L[ulong(j) * b_stride + ulong(j)];
                             }
                         }
                     }
                     for (uint col = 0u; col < M; ++col) {
-                        float yv[64];
+                        float yv[SCAR_QW4_MAX_BIORTH_SLOTS];
                         for (uint i = 0u; i < M; ++i) {
                             float s = (i == col) ? 1.0f : 0.0f;
-                            for (uint k = 0u; k < i; ++k) s -= d_L[ulong(i) * 64UL + ulong(k)] * yv[k];
-                            yv[i] = s / d_L[ulong(i) * 64UL + ulong(i)];
+                            for (uint k = 0u; k < i; ++k) s -= d_L[ulong(i) * b_stride + ulong(k)] * yv[k];
+                            yv[i] = s / d_L[ulong(i) * b_stride + ulong(i)];
                         }
                         for (int i = int(M) - 1; i >= 0; --i) {
                             float s = yv[i];
-                            for (uint k = uint(i) + 1u; k < M; ++k) s -= d_L[ulong(k) * 64UL + ulong(i)] * d_inv[ulong(k) * 64UL + ulong(col)];
-                            d_inv[ulong(i) * 64UL + ulong(col)] = s / d_L[ulong(i) * 64UL + ulong(i)];
+                            for (uint k = uint(i) + 1u; k < M; ++k) s -= d_L[ulong(k) * b_stride + ulong(i)] * d_inv[ulong(k) * b_stride + ulong(col)];
+                            d_inv[ulong(i) * b_stride + ulong(col)] = s / d_L[ulong(i) * b_stride + ulong(i)];
                         }
                     }
                 }
@@ -9256,7 +9262,7 @@ kernel void k_qw4_scache_mh_step(
                     float pm = 0.0f;
                     int   pe = 0;
                     for (uint j = 0u; j < M; ++j) {
-                        msl_qw4_fma_2e_bits(as_type<uint>(msl_sanitize_f32(d_inv[ulong(i) * 64UL + ulong(j)])),
+                        msl_qw4_fma_2e_bits(as_type<uint>(msl_sanitize_f32(d_inv[ulong(i) * b_stride + ulong(j)])),
                                             as_type<uint>(biorth_k[ulong(j) * ulong(kv_dim) + hoff + ulong(c)]), pm, pe);
                     }
                     biorth_p[ulong(i) * ulong(kv_dim) + hoff + ulong(c)] = (pm != 0.0f) ? msl_ldexp_2e_ftz_safe(pm, pe) : 0.0f;
@@ -9279,10 +9285,10 @@ kernel void k_qw4_scache_mh_step(
         ring_v[r_row + ulong(c)] = msl_sanitize_f32(v_raw[c]);
     }
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
-    uint rval_now = (rval < sp.ring_len) ? (rval + 1u) : sp.ring_len;
+    uint rval_now = (rval < rl) ? (rval + 1u) : rl;
     if (tid == 0u) {
         ring_sal[rpos] = surp;
-        d_sc_meta[0] = (rpos + 1u) % sp.ring_len;
+        d_sc_meta[0] = (rpos + 1u) % rl;
         d_sc_meta[1] = rval_now;
         d_sc_meta[2] = bcnt;
         d_sc_meta[3] = as_type<uint>(surp);
@@ -9727,7 +9733,7 @@ kernel void k_qw4_tsallis15_sample(
     /* Apply anti-loop penalty over O(1) recent_tokens ring */
     if (sp.anti_loop_pen > 0.0f && sp.recent_len > 0u) {
         if (tid == 0u) {
-            uint rlen = min(sp.recent_len, 64u);
+            uint rlen = min(sp.recent_len, SCAR_QW4_RECENT_RING_CAP);
             for (uint r = 0u; r < rlen; ++r) {
                 uint rt = recent_tokens[r];
                 if (rt < V) logits_work[rt] = msl_sanitize_f32(logits_work[rt] - sp.anti_loop_pen);

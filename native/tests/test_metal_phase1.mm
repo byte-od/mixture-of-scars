@@ -5557,7 +5557,57 @@ int main(void) {
                                 if (cf) scar_qw4_cpu_close(cf);
                             }
                         }
-                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok);
+
+                        /* Gate 27e: ring_len=512 CPU==Metal parity + scar_qw4_metal_clear_recent_tokens */
+                        bool r512_clr_ok = false;
+                        {
+                            ScarQw4EngineConfig r512_b = cfg27;
+                            r512_b.ring_len      = SCAR_QW4_MAX_RING_LEN;
+                            r512_b.inv_temp      = 0.01f;
+                            r512_b.anti_loop_pen = 0.0f;
+                            ScarQw4EngineConfig r512_a = r512_b;
+                            r512_a.anti_loop_pen = 50.0f;
+
+                            ScarQw4CpuEngine*   c_clr  = nullptr;
+                            ScarQw4MetalEngine* m_base = nullptr;
+                            ScarQw4MetalEngine* m_keep = nullptr;
+                            ScarQw4MetalEngine* m_clr  = nullptr;
+                            if (scar_qw4_metal_clear_recent_tokens(nullptr) != 0 &&
+                                scar_qw4_cpu_open(f_mod.path, f_eng.path, f_bpe.path, nullptr, &r512_a, &c_clr) == 0 &&
+                                scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, nullptr, &r512_b, &m_base) == 0 &&
+                                scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, nullptr, &r512_a, &m_keep) == 0 &&
+                                scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, nullptr, &r512_a, &m_clr) == 0) {
+                                uint64_t sb0 = scar_qw4_metal_state_bytes(m_clr);
+                                ScarQw4StepMetrics sc0 = {}, sb_m0 = {}, sk_m0 = {}, scl_m0 = {};
+                                ScarQw4StepMetrics sc1 = {}, sb_m1 = {}, sk_m1 = {}, scl_m1 = {};
+                                std::vector<float> lc1(128u, 0.0f), lmb1(128u, 0.0f), lmc1(128u, 0.0f);
+                                if (scar_qw4_cpu_step_token(c_clr,   10u, nullptr, &sc0)    == 0 &&
+                                    scar_qw4_metal_step_token(m_base, 10u, nullptr, &sb_m0) == 0 &&
+                                    scar_qw4_metal_step_token(m_keep, 10u, nullptr, &sk_m0) == 0 &&
+                                    scar_qw4_metal_step_token(m_clr,  10u, nullptr, &scl_m0)== 0 &&
+                                    scar_qw4_cpu_clear_recent_tokens(c_clr)   == 0 &&
+                                    scar_qw4_metal_clear_recent_tokens(m_clr) == 0 &&
+                                    scar_qw4_metal_state_bytes(m_clr) == sb0 &&
+                                    scar_qw4_cpu_step_token(c_clr,    11u, lc1.data(),  &sc1)    == 0 &&
+                                    scar_qw4_metal_step_token(m_base, 11u, lmb1.data(), &sb_m1)  == 0 &&
+                                    scar_qw4_metal_step_token(m_keep, 11u, nullptr,     &sk_m1)  == 0 &&
+                                    scar_qw4_metal_step_token(m_clr,  11u, lmc1.data(), &scl_m1) == 0 &&
+                                    scl_m1.step_idx == 1u && scl_m1.delta_bytes == 0 &&
+                                    scl_m1.scache_innovation == 0.0f &&
+                                    sb_m1.support_size == 128u && scl_m1.support_size == 127u &&
+                                    sk_m1.support_size == 126u && sc1.support_size == 127u &&
+                                    sc1.chosen_token == scl_m1.chosen_token &&
+                                    memcmp(lmb1.data(), lmc1.data(), 128u * sizeof(float)) == 0 &&
+                                    scar_test_cos_strict_f64(lc1.data(), lmc1.data(), 128u) > 0.99999) {
+                                    r512_clr_ok = true;
+                                }
+                            }
+                            if (m_clr)  scar_qw4_metal_close(m_clr);
+                            if (m_keep) scar_qw4_metal_close(m_keep);
+                            if (m_base) scar_qw4_metal_close(m_base);
+                            if (c_clr)  scar_qw4_cpu_close(c_clr);
+                        }
+                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok);
                     }
                     if (m27) scar_qw4_metal_close(m27);
                     if (c27) scar_qw4_cpu_close(c27);

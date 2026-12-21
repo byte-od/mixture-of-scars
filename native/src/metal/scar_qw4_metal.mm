@@ -309,7 +309,7 @@ struct ScarQw4MetalEngine {
 
     /* Strictly O(1) persistent global state */
     id<MTLBuffer>         d_h_state       = nil; /* [hc_count * D] */
-    id<MTLBuffer>         d_recent_tokens = nil; /* [64] uint32_t */
+    id<MTLBuffer>         d_recent_tokens = nil; /* [SCAR_QW4_RECENT_RING_CAP] uint32_t */
     uint32_t              recent_pos      = 0u;
     uint32_t              recent_len      = 0u;
     uint32_t              ple_tok_hist[3] = {0u, 0u, 0u};
@@ -337,7 +337,7 @@ struct ScarQw4MetalEngine {
     id<MTLBuffer>         d_work_c    = nil;
     id<MTLBuffer>         d_work_d    = nil;
     id<MTLBuffer>         d_work_e    = nil;
-    id<MTLBuffer>         d_work_sc   = nil; /* [D + 2*max_sc_kv_out + max_sc_hd + 8192] */
+    id<MTLBuffer>         d_work_sc   = nil; /* [D + 2*max_sc_kv_out + max_sc_hd + 2*SCAR_QW4_MAX_BIORTH_SLOTS^2] */
     id<MTLBuffer>         d_uscar_tmp = nil; /* [D] */
     id<MTLBuffer>         d_uscar_hits = nil; /* [1] uint32_t */
     id<MTLBuffer>         d_engram_cat = nil; /* [e_dim] */
@@ -1443,7 +1443,8 @@ int scar_qw4_metal_open(
         eng->d_work_c  = [eng->device newBufferWithLength:(NSUInteger)((size_t)max_work_dim * sizeof(float)) options:shr];
         eng->d_work_d  = [eng->device newBufferWithLength:(NSUInteger)((size_t)max_work_dim * sizeof(float)) options:shr];
         eng->d_work_e  = [eng->device newBufferWithLength:(NSUInteger)((size_t)max_work_dim * sizeof(float)) options:shr];
-        size_t sc_work_elems = (size_t)D + 2u * (size_t)max_sc_kv_out + (size_t)max_sc_hd + 8192u;
+        size_t sc_work_elems = (size_t)D + 2u * (size_t)max_sc_kv_out + (size_t)max_sc_hd +
+                               2u * (size_t)SCAR_QW4_MAX_BIORTH_SLOTS * (size_t)SCAR_QW4_MAX_BIORTH_SLOTS;
         size_t sc_work_bytes = 0u;
         if (scar_checked_mul_sz(sc_work_elems, sizeof(float), &sc_work_bytes) != 0) goto fail;
         eng->d_work_sc = [eng->device newBufferWithLength:(NSUInteger)sc_work_bytes options:shr];
@@ -1557,16 +1558,26 @@ int scar_qw4_metal_reset_state(ScarQw4MetalEngine* eng) {
             ly.ple_conv_pos = 0u;
         }
         memset([eng->d_h_state contents], 0, [eng->d_h_state length]);
-        memset([eng->d_recent_tokens contents], 0, [eng->d_recent_tokens length]);
     }
-    eng->recent_pos = 0u;
-    eng->recent_len = 0u;
+    (void)scar_qw4_metal_clear_recent_tokens(eng);
     uint32_t ple_pad_id = scar_qw4_ple_pad_token_id(
         eng->has_bpe ? 1 : 0, eng->has_bpe ? eng->bpe_view.hdr.eos_id : 0u, eng->info.vocab_size);
     eng->ple_tok_hist[0] = ple_pad_id;
     eng->ple_tok_hist[1] = ple_pad_id;
     eng->ple_tok_hist[2] = ple_pad_id;
     eng->step_idx = 0ULL;
+    return 0;
+}
+
+int scar_qw4_metal_clear_recent_tokens(ScarQw4MetalEngine* eng) {
+    if (eng == nullptr) return -1;
+    @autoreleasepool {
+        if (eng->d_recent_tokens != nil) {
+            memset([eng->d_recent_tokens contents], 0, [eng->d_recent_tokens length]);
+        }
+    }
+    eng->recent_pos = 0u;
+    eng->recent_len = 0u;
     return 0;
 }
 

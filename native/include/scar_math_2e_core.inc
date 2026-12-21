@@ -2734,6 +2734,12 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
     return (r > (SCAR_M2E_U64)0xFFFFFFFFu) ? (SCAR_M2E_U32)0u : (SCAR_M2E_U32)r;
 }
 
+/* Single-source Route-1 Qw4 SCache & recent-ring capacities (shared across C11 / C++20 / CUDA / Metal MSL). */
+#define SCAR_QW4_RECENT_RING_CAP   64u
+#define SCAR_QW4_MIN_RING_LEN       4u
+#define SCAR_QW4_MAX_RING_LEN     512u
+#define SCAR_QW4_MAX_BIORTH_SLOTS  64u
+
 /* Natural zero-preserving spherical saturation radius sigma_0 = 1e-3 for Route-1 Qw4 2^E norms
  * (smoothly damps silent DeltaNet/QSA/HC heads with RMS ~ 1e-5 instead of amplifying noise by 60,000x). */
 #define SCAR_QW4_SAT_RADIUS_F32 1.0e-3f

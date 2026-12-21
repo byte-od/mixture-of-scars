@@ -1367,14 +1367,20 @@ int scar_qw4_cpu_reset_state(ScarQw4CpuEngine* eng) {
         ly->ple_conv_pos = 0u;
     }
     eng->step_idx   = 0u;
-    eng->recent_len = 0u;
-    eng->recent_pos = 0u;
-    memset(eng->recent_tokens, 0, sizeof(eng->recent_tokens));
+    (void)scar_qw4_cpu_clear_recent_tokens(eng);
     uint32_t ple_pad_id = scar_qw4_ple_pad_token_id(
         eng->has_bpe, eng->has_bpe ? eng->bpe_view.hdr.eos_id : 0u, eng->info.vocab_size);
     eng->ple_tok_hist[0] = ple_pad_id;
     eng->ple_tok_hist[1] = ple_pad_id;
     eng->ple_tok_hist[2] = ple_pad_id;
+    return 0;
+}
+
+int scar_qw4_cpu_clear_recent_tokens(ScarQw4CpuEngine* eng) {
+    if (eng == NULL) return -1;
+    eng->recent_len = 0u;
+    eng->recent_pos = 0u;
+    memset(eng->recent_tokens, 0, sizeof(eng->recent_tokens));
     return 0;
 }
 
