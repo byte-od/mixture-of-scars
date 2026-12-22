@@ -505,7 +505,7 @@ int  scar_qw4_metal_step_token(
     float* out_logits_opt,
     ScarQw4StepMetrics* out_metrics
 );
-/* Batched prompt prefill on Apple Metal (chunks of B <= SCAR_QW4_PREFILL_MAX_BATCH = 32,
+/* Batched prompt prefill on Apple Metal (chunks of B <= SCAR_QW4_PREFILL_MAX_BATCH = 64,
  * weight-reusing Block-GEMM + SRAM-resident DeltaNet + grouped MoE; strictly O(1) delta_bytes == 0). */
 int  scar_qw4_metal_prefill_tokens(
     ScarQw4MetalEngine* eng,

@@ -2870,10 +2870,17 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 #define SCAR_QW4_SAMP_NUM_TGS           64u
 #define SCAR_QW4_SAMP_MAX_CANDS       1024u
 #define SCAR_QW4_SAMP_FILTER_MARGIN_F32 2.0001f
-#define SCAR_QW4_PREFILL_MAX_BATCH      32u
+#define SCAR_QW4_PREFILL_MAX_BATCH      64u
 #define SCAR_QW4_GEMM_TM                 8u
-#define SCAR_QW4_RAW_GEMM_TM             4u
-#define SCAR_QW4_MOE_MAX_ASSIGN        256u
+#define SCAR_QW4_RAW_GEMM_TM             8u
+#define SCAR_QW4_MOE_MAX_ASSIGN        (SCAR_QW4_PREFILL_MAX_BATCH * SCAR_MOE_MAX_TOPK)
+#define SCAR_QW4_MOE_SORT_EID_SHIFT      9u
+#define SCAR_QW4_FAST_TILE_E_SPAN       64
+#define SCAR_QW4_FAST_BS_MIN_BITS       0x38800000u /* 2^-14 (normal FP16 scale floor) */
+#define SCAR_QW4_FAST_PDOT_MIN_BITS     0x33800000u /* 2^-24 (guarantees |term| >= 2^-102, ULP >= 2^-125 > 2^-126 -> 0 AGX FTZ even on 24b cancel!) */
+#define SCAR_QW4_FAST_PDOT_MAX_BITS     0x67800000u /* 2^+80 (guarantees |pdot*bs| < 2^96 << 2^128 even for unnormalized FWHT_WIDE) */
+#define SCAR_QW4_RAW_FAST_ABS_LO_BITS   0x2B800000u /* 2^-40 */
+#define SCAR_QW4_RAW_FAST_ABS_HI_BITS   0x53800000u /* 2^+40 (guarantees |w*x| in [2^-64,2^56], ULP >= 2^-87) */
 #define SCAR_QW4_MOE_IND_PREP_GU         0u
 #define SCAR_QW4_MOE_IND_SCAR_GU         1u
 #define SCAR_QW4_MOE_IND_GU              2u

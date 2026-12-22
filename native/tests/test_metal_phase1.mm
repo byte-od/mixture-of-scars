@@ -6239,13 +6239,13 @@ int main(void) {
                             waveb_ok = (g27_b1_ok && g27_b2_ok && g27_b4_ok && g27_b36_ok);
                         }
 
-                        /* Gate 27h (Wave C): Batched Prompt Prefill (B <= 32, weight-reusing GEMM, Zero-Sync GPU MoE sort/indirect,
+                        /* Gate 27h (Wave C/B1): Batched Prompt Prefill (B <= 64, weight-reusing GEMM, Zero-Sync GPU MoE sort/indirect,
                          *   pin-safe LRU sub-waves U > pool_slots, Law-7 per-token 2^E isolation, atomic fail-closed):
-                         *   (27h-1) Full ZC + C99 parity across ragged counts {1,7,13,32,33,70} (>64 recent ring + anti_loop=0.3),
+                         *   (27h-1) Full ZC + C99 parity across ragged counts {1,7,13,B_max,B_max+1,B_max+6} (>64 recent ring + anti_loop=0.3),
                          *           mid-batch EOS, post-eviction SCache (ring_len=6, surp_thresh=0), .uscar v2 hits, + 4 decode steps
-                         *   (27h-2) Budgeted MoE LRU sub-waves (U > pool_slots=2) on mixed has_shared=1/0 fixture (count=35 + 4 decode steps)
-                         *   (27h-3) Direct Law-7 cross-token 2^E isolation on k_qw4_block_gemm (TM=8, INT4+E8MS) & k_qw4_raw_f16_gemm (TM=4, 128 & 5)
-                         *   (27h-4) Atomic fail-closed rejections (count=0, NULL, bad flags, OOB at idx 35/40 leaves state untouched) & SKIP_READOUT */
+                         *   (27h-2) Budgeted MoE LRU sub-waves (U > pool_slots=2) on mixed has_shared=1/0 fixture (count=B_max+3 + 4 decode steps)
+                         *   (27h-3) Direct Law-7 cross-token 2^E isolation on k_qw4_block_gemm (TM=8, INT4+E8MS) & k_qw4_raw_f16_gemm (TM=8, 128 & 5)
+                         *   (27h-4) Atomic fail-closed rejections (count=0, NULL, bad flags, OOB in Chunk 1 leaves state untouched) & SKIP_READOUT */
                         bool wavec_ok = false;
                         {
                             /* 27h-1: Full ZC + C99 parity across ragged batches + mid-batch EOS + anti-loop >64 + post-prefill continuation */
@@ -6265,7 +6265,7 @@ int main(void) {
                                     scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, f_usc.path, &cfg_c, &m_seq) == 0) {
                                     const ScarBpeView* bv = scar_qw4_metal_get_bpe(m_pre);
                                     const uint32_t eos_t = (bv != nullptr && bv->hdr.eos_id < 128u) ? bv->hdr.eos_id : 2u;
-                                    const uint32_t counts[6] = { 1u, 7u, 13u, SCAR_QW4_PREFILL_MAX_BATCH, SCAR_QW4_PREFILL_MAX_BATCH + 1u, 70u };
+                                    const uint32_t counts[6] = { 1u, 7u, 13u, SCAR_QW4_PREFILL_MAX_BATCH, SCAR_QW4_PREFILL_MAX_BATCH + 1u, SCAR_QW4_PREFILL_MAX_BATCH + 6u };
                                     std::vector<float> lc_p(128u), lc_s(128u), lm_p(128u), lm_s(128u);
                                     for (uint32_t ci = 0u; g27_c1_ok && ci < 6u; ++ci) {
                                         const uint32_t cnt = counts[ci];
@@ -6348,7 +6348,7 @@ int main(void) {
                                         ScarQw4MetalLruStats st_wl = {};
                                         bool ok_l = (scar_qw4_metal_get_lru_stats(ml, &st_wl) == 0 &&
                                                      st_wl.enabled == 1u && st_wl.pool_slots == 2u);
-                                        const uint32_t cnt_l = 35u;
+                                        const uint32_t cnt_l = SCAR_QW4_PREFILL_MAX_BATCH + 3u;
                                         std::vector<uint32_t> ltoks(cnt_l);
                                         for (uint32_t k = 0u; k < cnt_l; ++k) ltoks[k] = (uint32_t)((k * 13u + 5u) % 128u);
                                         std::vector<float> lc_l(128u), lm_l(128u);
@@ -6383,7 +6383,7 @@ int main(void) {
                                 }
                             }
 
-                            /* 27h-3: Direct Law-7 cross-token 2^E isolation on k_qw4_block_gemm (TM=8) & k_qw4_raw_f16_gemm (TM=4) */
+                            /* 27h-3: Direct Law-7 cross-token 2^E isolation on k_qw4_block_gemm (TM=8) & k_qw4_raw_f16_gemm (TM=8) */
                             bool g27_c3_ok = false;
                             {
                                 id<MTLDevice> dev_c = MTLCreateSystemDefaultDevice();
@@ -6547,7 +6547,7 @@ int main(void) {
                                         free(cblob);
                                     }
 
-                                    /* Direct k_qw4_raw_f16_gemm (TM=4) Law-7 cross-token test: cols=128 (vec4) + cols=5 (odd scalar) */
+                                    /* Direct k_qw4_raw_f16_gemm (TM=8) Law-7 cross-token test: cols=128 (vec4 hybrid fast+slow) + cols=5 (odd scalar) */
                                     bool rg_ok = false;
                                     {
                                         const uint32_t B4 = SCAR_QW4_RAW_GEMM_TM;
@@ -6557,25 +6557,38 @@ int main(void) {
                                         w128[128u + 4u]  = 0x0001u; /* +FP16 subnormal */
                                         w128[256u + 4u]  = 0x8001u; /* -FP16 subnormal */
                                         std::vector<float> x4(B4 * 128u, 0.0f);
-                                        x4[0u * 128u + 0u] = 1.0e35f;  x4[0u * 128u + 4u] = 1.0e30f; /* tok 0: huge */
-                                        x4[1u * 128u + 0u] = 1.0e35f;  x4[1u * 128u + 4u] = 1.0e-25f;/* tok 1: tiny isolated! */
-                                        /* tok 2: all-zero */
+                                        x4[0u * 128u + 0u] = 1.0e35f;  x4[0u * 128u + 4u] = 1.0e30f; /* tok 0: huge (slow) */
+                                        x4[1u * 128u + 0u] = 1.0e35f;  x4[1u * 128u + 4u] = 1.0e-25f;/* tok 1: tiny isolated (slow) */
+                                        /* tok 2: all-zero (fast) */
                                         x4[3u * 128u + 0u] = static_cast<float>(NAN);
-                                        x4[3u * 128u + 4u] = 1.0e-10f;
+                                        x4[3u * 128u + 4u] = 1.0e-10f; /* tok 3: NaN sanitized (slow) */
+                                        if (B4 >= 8u) {
+                                            x4[4u * 128u + 4u] = 2.5f;     /* tok 4: normal fast-path + FP16 subnormal weights */
+                                            x4[5u * 128u + 4u] = -3.75f;   /* tok 5: negative normal fast-path */
+                                            x4[6u * 128u + 4u] = 1.0e-35f; /* tok 6: extreme tiny (slow) */
+                                            x4[7u * 128u + 0u] = static_cast<float>(INFINITY);
+                                            x4[7u * 128u + 4u] = 4.0f;     /* tok 7: 0*Inf sanitized (slow) */
+                                        }
                                         id<MTLBuffer> bw128 = [dev_c newBufferWithBytes:w128.data() length:w128.size() * sizeof(uint16_t) options:shr];
                                         id<MTLBuffer> bx4   = [dev_c newBufferWithBytes:x4.data()   length:x4.size() * sizeof(float)     options:shr];
                                         id<MTLBuffer> by4   = [dev_c newBufferWithLength:B4 * 4u * sizeof(float) options:shr]; /* explicit y_stride=4 */
 
                                         const uint16_t w5[2u * 5u] = { 0x3C00u, 0x4000u, 0x0000u, 0x3C00u, 0xBC00u,
                                                                        0x3C00u, 0x0000u, 0x3C00u, 0x0000u, 0x4000u };
-                                        const float x5b[4u * 5u] = {
+                                        std::vector<float> x5b(B4 * 5u, 0.0f);
+                                        const float x5_seed[4u * 5u] = {
                                             1.0e20f, 2.0e20f, 3.0e20f, 4.0e20f, 5.0e20f,
                                             1.0e-20f, 2.0e-20f, 3.0e-20f, 4.0e-20f, 5.0e-20f,
                                             0.0f, 0.0f, 0.0f, 0.0f, 0.0f,
                                             1.0f, 2.0f, 3.0f, 4.0f, 5.0f
                                         };
+                                        memcpy(x5b.data(), x5_seed, sizeof(x5_seed));
+                                        for (uint32_t t = 4u; t < B4; ++t) {
+                                            const float s = (t & 1u) ? -2.0f : 2.0f;
+                                            for (uint32_t j = 0u; j < 5u; ++j) x5b[t * 5u + j] = s * (float)(j + 1u);
+                                        }
                                         id<MTLBuffer> bw5  = [dev_c newBufferWithBytes:w5  length:sizeof(w5)  options:shr];
-                                        id<MTLBuffer> bx5  = [dev_c newBufferWithBytes:x5b length:sizeof(x5b) options:shr];
+                                        id<MTLBuffer> bx5  = [dev_c newBufferWithBytes:x5b.data() length:x5b.size() * sizeof(float) options:shr];
                                         id<MTLBuffer> by5  = [dev_c newBufferWithLength:B4 * 2u * sizeof(float) options:shr];
 
                                         id<MTLCommandBuffer> cbr = [q_c commandBuffer];
@@ -6612,6 +6625,18 @@ int main(void) {
                                                      y5[2u * 2u + 0u] == 0.0f &&
                                                      fabsf(y5[3u * 2u + 0u] - 4.0f)  <= 1.0e-5f &&
                                                      fabsf(y5[3u * 2u + 1u] - 14.0f) <= 1.0e-5f);
+                                            if (rg_ok && B4 >= 8u) {
+                                                rg_ok = (fabsf(y4[4u * 4u + 0u] - 2.5f) <= 1.0e-5f &&
+                                                         fabsf(y4[4u * 4u + 1u] - sub * 2.5f) <= sub * 1.0e-4f &&
+                                                         fabsf(y4[4u * 4u + 2u] + sub * 2.5f) <= sub * 1.0e-4f &&
+                                                         fabsf(y4[5u * 4u + 0u] + 3.75f) <= 1.0e-5f &&
+                                                         fabsf(y4[6u * 4u + 0u] - 1.0e-35f) <= 1.0e-39f &&
+                                                         fabsf(y4[7u * 4u + 0u] - 4.0f) <= 1.0e-5f &&
+                                                         fabsf(y5[4u * 2u + 0u] - 8.0f)  <= 1.0e-5f &&
+                                                         fabsf(y5[4u * 2u + 1u] - 28.0f) <= 1.0e-5f &&
+                                                         fabsf(y5[5u * 2u + 0u] + 8.0f)  <= 1.0e-5f &&
+                                                         fabsf(y5[5u * 2u + 1u] + 28.0f) <= 1.0e-5f);
+                                            }
                                         }
                                     }
                                     g27_c3_ok = (bg_both_ok && rg_ok);
@@ -6626,26 +6651,27 @@ int main(void) {
                                 if (scar_qw4_cpu_open(f_mod.path, f_eng.path, f_bpe.path, f_usc.path, &cfg27, &c_fc) == 0 &&
                                     scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, f_usc.path, &cfg27, &m_fc) == 0) {
                                     std::vector<float> dummy_l(128u), lc_ref(128u), lm_ref(128u), lc_after(128u), lm_after(128u);
-                                    uint32_t bad_oob[40];
-                                    for (uint32_t k = 0u; k < 40u; ++k) bad_oob[k] = k % 128u;
-                                    bad_oob[35] = 128u; /* OOB in Chunk 1 (> SCAR_QW4_PREFILL_MAX_BATCH=32) */
+                                    const uint32_t bad_oob_len = SCAR_QW4_PREFILL_MAX_BATCH + 8u;
+                                    std::vector<uint32_t> bad_oob(bad_oob_len);
+                                    for (uint32_t k = 0u; k < bad_oob_len; ++k) bad_oob[k] = k % 128u;
+                                    bad_oob[SCAR_QW4_PREFILL_MAX_BATCH + 3u] = 128u; /* OOB in Chunk 1 (> SCAR_QW4_PREFILL_MAX_BATCH) */
                                     ScarQw4StepMetrics m_ref_c = {}, m_ref_m = {}, m_aft_c = {}, m_aft_m = {};
                                     bool ref_ok = (scar_qw4_cpu_step_token(c_fc, 9u, lc_ref.data(), &m_ref_c) == 0 &&
                                                    scar_qw4_metal_step_token(m_fc, 9u, lm_ref.data(), &m_ref_m) == 0 &&
                                                    scar_qw4_cpu_reset_state(c_fc) == 0 &&
                                                    scar_qw4_metal_reset_state(m_fc) == 0);
                                     bool rej_ok = ref_ok &&
-                                        (scar_qw4_cpu_prefill_tokens(c_fc, bad_oob, 0u, 0u, nullptr, nullptr) != 0) &&
-                                        (scar_qw4_metal_prefill_tokens(m_fc, bad_oob, 0u, 0u, nullptr, nullptr) != 0) &&
+                                        (scar_qw4_cpu_prefill_tokens(c_fc, bad_oob.data(), 0u, 0u, nullptr, nullptr) != 0) &&
+                                        (scar_qw4_metal_prefill_tokens(m_fc, bad_oob.data(), 0u, 0u, nullptr, nullptr) != 0) &&
                                         (scar_qw4_cpu_prefill_tokens(c_fc, nullptr, 4u, 0u, nullptr, nullptr) != 0) &&
                                         (scar_qw4_metal_prefill_tokens(m_fc, nullptr, 4u, 0u, nullptr, nullptr) != 0) &&
-                                        (scar_qw4_cpu_prefill_tokens(c_fc, bad_oob, 4u, SCAR_QW4_STEP_SKIP_READOUT, dummy_l.data(), nullptr) != 0) &&
-                                        (scar_qw4_metal_prefill_tokens(m_fc, bad_oob, 4u, SCAR_QW4_STEP_SKIP_READOUT, dummy_l.data(), nullptr) != 0) &&
-                                        (scar_qw4_cpu_prefill_tokens(c_fc, bad_oob, 4u, 0x2u, nullptr, nullptr) != 0) &&
-                                        (scar_qw4_metal_prefill_tokens(m_fc, bad_oob, 4u, 0x2u, nullptr, nullptr) != 0) &&
-                                        (scar_qw4_cpu_prefill_tokens(c_fc, bad_oob, 40u, 0u, nullptr, nullptr) != 0) &&
-                                        (scar_qw4_metal_prefill_tokens(m_fc, bad_oob, 40u, 0u, nullptr, nullptr) != 0);
-                                    /* Atomic guarantee: rejected 40-token OOB MUST NOT have mutated state via Chunk 0! */
+                                        (scar_qw4_cpu_prefill_tokens(c_fc, bad_oob.data(), 4u, SCAR_QW4_STEP_SKIP_READOUT, dummy_l.data(), nullptr) != 0) &&
+                                        (scar_qw4_metal_prefill_tokens(m_fc, bad_oob.data(), 4u, SCAR_QW4_STEP_SKIP_READOUT, dummy_l.data(), nullptr) != 0) &&
+                                        (scar_qw4_cpu_prefill_tokens(c_fc, bad_oob.data(), 4u, 0x2u, nullptr, nullptr) != 0) &&
+                                        (scar_qw4_metal_prefill_tokens(m_fc, bad_oob.data(), 4u, 0x2u, nullptr, nullptr) != 0) &&
+                                        (scar_qw4_cpu_prefill_tokens(c_fc, bad_oob.data(), bad_oob_len, 0u, nullptr, nullptr) != 0) &&
+                                        (scar_qw4_metal_prefill_tokens(m_fc, bad_oob.data(), bad_oob_len, 0u, nullptr, nullptr) != 0);
+                                    /* Atomic guarantee: rejected multi-chunk OOB MUST NOT have mutated state via Chunk 0! */
                                     bool atom_ok = rej_ok &&
                                         (scar_qw4_cpu_step_token(c_fc, 9u, lc_after.data(), &m_aft_c) == 0) &&
                                         (scar_qw4_metal_step_token(m_fc, 9u, lm_after.data(), &m_aft_m) == 0) &&
@@ -7114,11 +7140,375 @@ int main(void) {
                             if (ma1) scar_qw4_metal_close(ma1);
                             if (ca1) scar_qw4_cpu_close(ca1);
                         }
-                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok && wavel1_ok && wavea1_ok);
+                        /* 27m (Wave B1): Zero-SRAM prep_tiles_blk64 0-ULP parity, hybrid 2^E fast+Law-7 fallback (subnormal FP16 scale & FP32 scale),
+                         * and Budgeted MoE LRU Hit-Wave / Miss-Wave 1 GPU/CPU overlap (pool_slots=3 & pool_slots=4)! */
+                        bool waveb1_ok = false;
+                        {
+                            /* 27m-1 & 27m-2: Direct Metal kernel tests (prep_tiles_blk64 0-ULP + hybrid 2^E block_gemm/gemv) */
+                            bool b1_prep_ok = false;
+                            bool b1_hyb_ok  = false;
+                            id<MTLDevice> dev_b1 = MTLCreateSystemDefaultDevice();
+                            id<MTLCommandQueue> q_b1 = (dev_b1 != nil) ? [dev_b1 newCommandQueue] : nil;
+                            NSArray<NSString*>* req_b1 = @[
+                                @"k_qw4_gemv_prep_tiles",
+                                @"k_qw4_gemv_prep_tiles_blk64",
+                                @"k_qw4_block_gemv",
+                                @"k_qw4_block_gemm"
+                            ];
+                            id<MTLLibrary> lib_b1 = (dev_b1 != nil)
+                                ? scar_metal_load_library_common(dev_b1, (const void*)&scar_metal_engine_load_zero_copy, "Gate27m", req_b1)
+                                : nil;
+                            id<MTLComputePipelineState> p_pt  = (lib_b1 != nil) ? scar_metal_make_pso_common(dev_b1, lib_b1, "k_qw4_gemv_prep_tiles", "Gate27m") : nil;
+                            id<MTLComputePipelineState> p_pt64= (lib_b1 != nil) ? scar_metal_make_pso_common(dev_b1, lib_b1, "k_qw4_gemv_prep_tiles_blk64", "Gate27m") : nil;
+                            id<MTLComputePipelineState> p_bgv = (lib_b1 != nil) ? scar_metal_make_pso_common(dev_b1, lib_b1, "k_qw4_block_gemv", "Gate27m") : nil;
+                            id<MTLComputePipelineState> p_bgm = (lib_b1 != nil) ? scar_metal_make_pso_common(dev_b1, lib_b1, "k_qw4_block_gemm", "Gate27m") : nil;
+
+                            if (q_b1 != nil && p_pt != nil && p_pt64 != nil && p_bgv != nil && p_bgm != nil) {
+                                MTLResourceOptions shr = MTLResourceStorageModeShared;
+                                /* 27m-1: Odd cols=135 (3 tiles, padded tail 135..191), empty middle tile, scar_rank=2 */
+                                const uint32_t R1 = 16u, C1 = 135u, PC1 = 192u, NT1 = 3u;
+                                size_t blen1 = 0u;
+                                uint8_t* blob1 = scar_test_qw4_encode_mat(
+                                    R1, C1, SCAR_SCI2D_CODEC_INT4_BLK64, 1, 0, 2u, 0, 0, 0u, 9101u, 0.35f, &blen1);
+                                ScarBlockViewV6 bv1 = {};
+                                ScarGpuBlockGemvParams gp1 = {};
+                                if (blob1 != nullptr &&
+                                    scar_block_view_v6_bind(blob1, blen1, 1, &bv1) == 0 &&
+                                    scar_sci2d_build_block_gemv_params(&bv1, &gp1) == 0) {
+                                    std::vector<float> x1(C1, 0.0f);
+                                    for (uint32_t c = 0u; c < 64u; ++c) x1[c] = ((c & 1u) ? -1.0f : 1.0f) * (float)(c + 1u) * 0.125f;
+                                    x1[5] = static_cast<float>(NAN);
+                                    x1[7] = -static_cast<float>(INFINITY);
+                                    /* Tile 1 (64..127) stays strictly all-zero -> empty sentinel -1000000! */
+                                    for (uint32_t c = 128u; c < C1; ++c) x1[c] = (c == 130u) ? 1.0e-42f : 1.0e30f;
+
+                                    id<MTLBuffer> b_blob = [dev_b1 newBufferWithBytes:blob1 length:(NSUInteger)blen1 options:shr];
+                                    id<MTLBuffer> b_x    = [dev_b1 newBufferWithBytes:x1.data() length:(NSUInteger)(C1 * sizeof(float)) options:shr];
+                                    id<MTLBuffer> b_dum  = [dev_b1 newBufferWithLength:64u options:shr];
+                                    id<MTLBuffer> b_s64  = [dev_b1 newBufferWithBytes:scar_sci_get_default_signs64() length:64u * sizeof(float) options:shr];
+                                    id<MTLBuffer> cm_a   = [dev_b1 newBufferWithLength:PC1 * sizeof(float) options:shr];
+                                    id<MTLBuffer> ce_a   = [dev_b1 newBufferWithLength:PC1 * sizeof(int32_t) options:shr];
+                                    id<MTLBuffer> xr_a   = [dev_b1 newBufferWithLength:PC1 * sizeof(float) options:shr];
+                                    id<MTLBuffer> te_a   = [dev_b1 newBufferWithLength:NT1 * sizeof(int32_t) options:shr];
+                                    id<MTLBuffer> cm_b   = [dev_b1 newBufferWithLength:PC1 * sizeof(float) options:shr];
+                                    id<MTLBuffer> ce_b   = [dev_b1 newBufferWithLength:PC1 * sizeof(int32_t) options:shr];
+                                    id<MTLBuffer> xr_b   = [dev_b1 newBufferWithLength:PC1 * sizeof(float) options:shr];
+                                    id<MTLBuffer> te_b   = [dev_b1 newBufferWithLength:NT1 * sizeof(int32_t) options:shr];
+                                    /* Pre-poison buffers to prove blk64 overwrites padded tail [135..191] with 0.0f / -1000000! */
+                                    memset([xr_b contents], 0x5A, PC1 * sizeof(float));
+                                    memset([cm_b contents], 0x5A, PC1 * sizeof(float));
+                                    memset([ce_b contents], 0x5A, PC1 * sizeof(int32_t));
+                                    memset([te_b contents], 0x5A, NT1 * sizeof(int32_t));
+
+                                    ScarGpuQw4ElemParams ep1 = {};
+                                    ep1.dim = PC1; ep1.group_dim = NT1; ep1.mode = 0u; ep1.aux1 = C1;
+                                    id<MTLCommandBuffer> cb1 = [q_b1 commandBuffer];
+                                    id<MTLComputeCommandEncoder> ec1 = [cb1 computeCommandEncoder];
+                                    [ec1 setComputePipelineState:p_pt];
+                                    [ec1 setBytes:&gp1 length:sizeof(gp1) atIndex:0];
+                                    [ec1 setBuffer:b_blob offset:0 atIndex:1];
+                                    [ec1 setBuffer:b_dum offset:0 atIndex:2];
+                                    [ec1 setBuffer:b_dum offset:0 atIndex:3];
+                                    [ec1 setBuffer:b_x offset:0 atIndex:4];
+                                    [ec1 setBuffer:b_s64 offset:0 atIndex:5];
+                                    [ec1 setBuffer:cm_a offset:0 atIndex:6];
+                                    [ec1 setBuffer:ce_a offset:0 atIndex:7];
+                                    [ec1 setBuffer:xr_a offset:0 atIndex:8];
+                                    [ec1 setBuffer:te_a offset:0 atIndex:9];
+                                    [ec1 setBytes:&ep1 length:sizeof(ep1) atIndex:10];
+                                    [ec1 setBuffer:b_dum offset:0 atIndex:11];
+                                    [ec1 setBuffer:b_dum offset:0 atIndex:12];
+                                    [ec1 setBuffer:b_dum offset:0 atIndex:14];
+                                    [ec1 setBuffer:b_dum offset:0 atIndex:15];
+                                    [ec1 setBuffer:b_dum offset:0 atIndex:16];
+                                    [ec1 dispatchThreadgroups:MTLSizeMake(NT1, 1, 1) threadsPerThreadgroup:MTLSizeMake(64, 1, 1)];
+
+                                    [ec1 setComputePipelineState:p_pt64];
+                                    [ec1 setBuffer:cm_b offset:0 atIndex:6];
+                                    [ec1 setBuffer:ce_b offset:0 atIndex:7];
+                                    [ec1 setBuffer:xr_b offset:0 atIndex:8];
+                                    [ec1 setBuffer:te_b offset:0 atIndex:9];
+                                    [ec1 dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                    [ec1 endEncoding];
+                                    if (scar_metal_commit_and_wait_common(cb1, -1) == 0) {
+                                        const int32_t* te_bp = static_cast<const int32_t*>([te_b contents]);
+                                        const float*   xr_bp = static_cast<const float*>([xr_b contents]);
+                                        bool tail_zero = true;
+                                        for (uint32_t c = C1; c < PC1; ++c) {
+                                            if (xr_bp[c] != 0.0f) { tail_zero = false; break; }
+                                        }
+                                        b1_prep_ok = (tail_zero &&
+                                                      te_bp[1] == -1000000 &&
+                                                      memcmp([xr_a contents], [xr_b contents], PC1 * sizeof(float)) == 0 &&
+                                                      memcmp([te_a contents], [te_b contents], NT1 * sizeof(int32_t)) == 0 &&
+                                                      memcmp([cm_a contents], [cm_b contents], PC1 * sizeof(float)) == 0 &&
+                                                      memcmp([ce_a contents], [ce_b contents], PC1 * sizeof(int32_t)) == 0);
+                                    }
+                                }
+                                free(blob1);
+
+                                /* 27m-2: Hybrid fast_2e vs Law-7 extremes on BOTH FP16 scales (incl. injected 0x0001 subnormal!) & FP32 scales */
+                                b1_hyb_ok = true;
+                                for (uint32_t smode = 0u; b1_hyb_ok && smode < 2u; ++smode) {
+                                    const uint32_t R2 = 16u, C2 = 192u, NT2 = 3u, B8 = SCAR_QW4_GEMM_TM;
+                                    size_t blen2 = 0u;
+                                    uint8_t* blob2 = scar_test_qw4_encode_mat(
+                                        R2, C2, SCAR_SCI2D_CODEC_INT4_BLK64, (smode == 0u) ? 1 : 0, 0,
+                                        0u, 0, 0, 0u, 9201u + smode, 0.35f, &blen2);
+                                    ScarBlockViewV6 bv2 = {};
+                                    ScarGpuBlockGemvParams gp2 = {};
+                                    if (blob2 == nullptr) {
+                                        b1_hyb_ok = false; break;
+                                    }
+                                    if (smode == 0u) {
+                                        /* Inject FP16 subnormal scale 0x0001 into row 0 block 1, AND set row 1 block 1 to 2^-14 (0x0400)
+                                         * with blocks 0/2 zeroed, cols {0,64,65,80} Ruiz cm=1.0/ce2=0, and only cols 65 (sub4=0) & 80 (sub4=1)
+                                         * active (+1) so tok 5 drives exact span=64 & unguarded residual 2^-134 < 2^-126 (AGX FTZ cancel test)! */
+                                        ScarBlockViewV6 tmp_bv = {};
+                                        ScarGpuBlockGemvParams tmp_gp = {};
+                                        if (scar_block_view_v6_bind(blob2, blen2, 0, &tmp_bv) == 0 &&
+                                            scar_sci2d_build_block_gemv_params(&tmp_bv, &tmp_gp) == 0) {
+                                            const uint16_t sub_sc  = 0x0001u;
+                                            const uint16_t zero_sc = 0x0000u;
+                                            const uint16_t min_sc  = 0x0400u; /* 2^-14 normal FP16 floor */
+                                            const uint16_t one_h   = SCAR_FP16_ONE_BITS;
+                                            const int16_t  zero_e  = 0;
+                                            const size_t sc_off  = (size_t)tmp_gp.scales_offset;
+                                            const size_t cm_base = (size_t)tmp_gp.deq_offset + (size_t)R2 * 4u;
+                                            const size_t ce_base = cm_base + (size_t)C2 * 2u;
+                                            const uint32_t norm_cols[4] = { 0u, 64u, 65u, 80u };
+                                            for (uint32_t ci = 0u; ci < 4u; ++ci) {
+                                                const uint32_t nc = norm_cols[ci];
+                                                memcpy(blob2 + cm_base + (size_t)nc * 2u, &one_h,  sizeof(one_h));
+                                                memcpy(blob2 + ce_base + (size_t)nc * 2u, &zero_e, sizeof(zero_e));
+                                            }
+                                            memcpy(blob2 + sc_off + 1u * sizeof(uint16_t), &sub_sc, sizeof(sub_sc));
+                                            memcpy(blob2 + sc_off + (1u * NT2 + 0u) * sizeof(uint16_t), &zero_sc, sizeof(zero_sc));
+                                            memcpy(blob2 + sc_off + (1u * NT2 + 1u) * sizeof(uint16_t), &min_sc,  sizeof(min_sc));
+                                            memcpy(blob2 + sc_off + (1u * NT2 + 2u) * sizeof(uint16_t), &zero_sc, sizeof(zero_sc));
+                                            uint8_t* r1b1 = blob2 + (size_t)tmp_gp.codes_offset + (size_t)(1u * NT2 + 1u) * 32u;
+                                            memset(r1b1, 0, 32u);
+                                            r1b1[0] = 0x10u; /* col 65 (sub4=0): +1 */
+                                            r1b1[8] = 0x01u; /* col 80 (sub4=1): +1 */
+                                        }
+                                    }
+                                    if (scar_block_view_v6_bind(blob2, blen2, 0, &bv2) != 0 ||
+                                        scar_sci2d_build_block_gemv_params(&bv2, &gp2) != 0) {
+                                        free(blob2); b1_hyb_ok = false; break;
+                                    }
+                                    std::vector<float> X8(B8 * C2, 0.0f);
+                                    for (uint32_t c = 0u; c < C2; ++c) {
+                                        X8[0u * C2 + c] = ((c & 1u) ? -1.0f : 1.0f) * (0.25f + (float)(c % 17u) * 0.1f); /* tok 0: normal fast */
+                                        X8[2u * C2 + c] = ((c & 1u) ? 1.0f : -1.0f) * 1.0e-42f; /* tok 2: subnormal */
+                                        X8[3u * C2 + c] = 1.0e35f; /* tok 3: huge + NaN */
+                                        X8[6u * C2 + c] = -((float)(c % 13u) + 1.0f) * 0.5f; /* tok 6: negative normal */
+                                        X8[7u * C2 + c] = ((c & 1u) ? 1.0f : -1.0f) * 1.0e30f; /* tok 7: huge alternating */
+                                    }
+                                    X8[1u * C2 + 0u]   = 1.0e35f;
+                                    X8[1u * C2 + 128u] = 1.0e-25f; /* tok 1: 60-decade cross-tile contrast -> slow fallback */
+                                    X8[3u * C2 + 3u]   = static_cast<float>(NAN);
+                                    X8[3u * C2 + 9u]   = static_cast<float>(INFINITY);
+                                    /* tok 4: all-zero */
+                                    /* tok 5: exact span=64 (fast_ok=true) + 20-bit cross-lane cancellation -> unguarded residual 2^-134 < 2^-126! */
+                                    X8[5u * C2 + 0u]  = ldexpf(1.0f, 64);
+                                    X8[5u * C2 + 64u] = 1.0f;
+                                    X8[5u * C2 + 65u] = ldexpf(1.0f, -35);
+                                    X8[5u * C2 + 80u] = -ldexpf(1.0f - ldexpf(1.0f, -20), -35);
+
+                                    id<MTLBuffer> b_blob = [dev_b1 newBufferWithBytes:blob2 length:(NSUInteger)blen2 options:shr];
+                                    id<MTLBuffer> b_x8   = [dev_b1 newBufferWithBytes:X8.data() length:(NSUInteger)(X8.size() * sizeof(float)) options:shr];
+                                    id<MTLBuffer> b_y8   = [dev_b1 newBufferWithLength:(NSUInteger)(B8 * R2 * sizeof(float)) options:shr];
+                                    id<MTLBuffer> b_y0   = [dev_b1 newBufferWithLength:(NSUInteger)(R2 * sizeof(float)) options:shr];
+                                    id<MTLBuffer> b_dum  = [dev_b1 newBufferWithLength:64u options:shr];
+                                    id<MTLBuffer> b_s64  = [dev_b1 newBufferWithBytes:scar_sci_get_default_signs64() length:64u * sizeof(float) options:shr];
+                                    id<MTLBuffer> b_e8   = [dev_b1 newBufferWithBytes:scar_get_canonical_e8_lut() length:256u * 8u * sizeof(float) options:shr];
+                                    id<MTLBuffer> b_d4   = [dev_b1 newBufferWithBytes:scar_sci_get_default_d4_lut() length:256u * 4u * sizeof(float) options:shr];
+                                    id<MTLBuffer> b_cm   = [dev_b1 newBufferWithLength:B8 * C2 * sizeof(float) options:shr];
+                                    id<MTLBuffer> b_ce   = [dev_b1 newBufferWithLength:B8 * C2 * sizeof(int32_t) options:shr];
+                                    id<MTLBuffer> b_xr   = [dev_b1 newBufferWithLength:B8 * C2 * sizeof(float) options:shr];
+                                    id<MTLBuffer> b_te   = [dev_b1 newBufferWithLength:B8 * NT2 * sizeof(int32_t) options:shr];
+                                    id<MTLBuffer> b_zs   = [dev_b1 newBufferWithLength:B8 * 64u * sizeof(float) options:shr];
+                                    id<MTLBuffer> b_ze   = [dev_b1 newBufferWithLength:B8 * 64u * sizeof(int32_t) options:shr];
+
+                                    ScarGpuQw4ElemParams ep2 = {};
+                                    ep2.dim = C2; ep2.group_dim = NT2; ep2.mode = 0u; ep2.aux0 = B8; ep2.aux1 = C2;
+                                    id<MTLCommandBuffer> cb2 = [q_b1 commandBuffer];
+                                    id<MTLComputeCommandEncoder> ec2 = [cb2 computeCommandEncoder];
+                                    [ec2 setComputePipelineState:p_pt64];
+                                    [ec2 setBytes:&gp2 length:sizeof(gp2) atIndex:0];
+                                    [ec2 setBuffer:b_blob offset:0 atIndex:1];
+                                    [ec2 setBuffer:b_dum offset:0 atIndex:2];
+                                    [ec2 setBuffer:b_dum offset:0 atIndex:3];
+                                    [ec2 setBuffer:b_x8 offset:0 atIndex:4];
+                                    [ec2 setBuffer:b_s64 offset:0 atIndex:5];
+                                    [ec2 setBuffer:b_cm offset:0 atIndex:6];
+                                    [ec2 setBuffer:b_ce offset:0 atIndex:7];
+                                    [ec2 setBuffer:b_xr offset:0 atIndex:8];
+                                    [ec2 setBuffer:b_te offset:0 atIndex:9];
+                                    [ec2 setBytes:&ep2 length:sizeof(ep2) atIndex:10];
+                                    [ec2 setBuffer:b_dum offset:0 atIndex:11];
+                                    [ec2 setBuffer:b_dum offset:0 atIndex:12];
+                                    [ec2 setBuffer:b_dum offset:0 atIndex:14];
+                                    [ec2 setBuffer:b_dum offset:0 atIndex:15];
+                                    [ec2 setBuffer:b_dum offset:0 atIndex:16];
+                                    [ec2 dispatchThreadgroups:MTLSizeMake(1, B8, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                                    ep2.aux1 = R2;
+                                    [ec2 setComputePipelineState:p_bgm];
+                                    [ec2 setBytes:&gp2 length:sizeof(gp2) atIndex:0];
+                                    [ec2 setBuffer:b_blob offset:0 atIndex:1];
+                                    [ec2 setBuffer:b_dum offset:0 atIndex:2];
+                                    [ec2 setBuffer:b_dum offset:0 atIndex:3];
+                                    [ec2 setBuffer:b_cm offset:0 atIndex:4];
+                                    [ec2 setBuffer:b_ce offset:0 atIndex:5];
+                                    [ec2 setBuffer:b_xr offset:0 atIndex:6];
+                                    [ec2 setBuffer:b_te offset:0 atIndex:7];
+                                    [ec2 setBuffer:b_zs offset:0 atIndex:8];
+                                    [ec2 setBuffer:b_ze offset:0 atIndex:9];
+                                    [ec2 setBuffer:b_e8 offset:0 atIndex:10];
+                                    [ec2 setBuffer:b_d4 offset:0 atIndex:11];
+                                    [ec2 setBuffer:b_y8 offset:0 atIndex:12];
+                                    [ec2 setBytes:&ep2 length:sizeof(ep2) atIndex:13];
+                                    [ec2 setBuffer:b_dum offset:0 atIndex:14];
+                                    [ec2 setBuffer:b_dum offset:0 atIndex:15];
+                                    [ec2 setBuffer:b_dum offset:0 atIndex:16];
+                                    [ec2 setBuffer:b_dum offset:0 atIndex:17];
+                                    [ec2 setBuffer:b_dum offset:0 atIndex:18];
+                                    [ec2 dispatchThreadgroups:MTLSizeMake((R2 + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+
+                                    /* Also verify k_qw4_block_gemv on tok 0! */
+                                    [ec2 setComputePipelineState:p_bgv];
+                                    [ec2 setBuffer:b_y0 offset:0 atIndex:12];
+                                    [ec2 dispatchThreadgroups:MTLSizeMake((R2 + 3u) / 4u, 1, 1) threadsPerThreadgroup:MTLSizeMake(128, 1, 1)];
+                                    [ec2 endEncoding];
+
+                                    if (scar_metal_commit_and_wait_common(cb2, -1) != 0) {
+                                        b1_hyb_ok = false;
+                                    } else {
+                                        const float* ym8 = static_cast<const float*>([b_y8 contents]);
+                                        const float* ym0 = static_cast<const float*>([b_y0 contents]);
+                                        std::vector<float> yc(R2);
+                                        for (uint32_t t = 0u; b1_hyb_ok && t < B8; ++t) {
+                                            if (scar_qw4_cpu_block_gemv_f32(&bv2, X8.data() + t * C2, yc.data()) != 0) {
+                                                b1_hyb_ok = false; break;
+                                            }
+                                            double e2 = 0.0, r2 = 0.0;
+                                            for (uint32_t r = 0u; r < R2; ++r) {
+                                                float mv = ym8[t * R2 + r];
+                                                if (!scar_isfinite_f32(mv)) { b1_hyb_ok = false; break; }
+                                                double d = (double)mv - (double)yc[r];
+                                                e2 += d * d; r2 += (double)yc[r] * (double)yc[r];
+                                            }
+                                            if (t == 4u) {
+                                                if (e2 != 0.0) b1_hyb_ok = false;
+                                            } else {
+                                                double rel = (r2 > 0.0) ? sqrt(e2 / r2) : sqrt(e2);
+                                                if (!(r2 > 0.0) || !(rel < 1.0e-4)) b1_hyb_ok = false;
+                                                /* Explicit non-zero FTZ-immunity check on row 1 of tok 5 (64-bit span + 20-bit cancel -> unguarded 2^-134 < 2^-126!) */
+                                                if (smode == 0u && t == 5u) {
+                                                    const float r1_got = ym8[t * R2 + 1u];
+                                                    const float r1_ref = yc[1];
+                                                    if (r1_ref == 0.0f || r1_got == 0.0f ||
+                                                        !(fabs((double)r1_got - (double)r1_ref) <= 1.0e-4 * fabs((double)r1_ref))) {
+                                                        b1_hyb_ok = false;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        if (b1_hyb_ok && memcmp(ym0, ym8, R2 * sizeof(float)) != 0) {
+                                            b1_hyb_ok = false;
+                                        }
+                                    }
+                                    free(blob2);
+                                }
+                            }
+
+                            /* 27m-3: Budgeted MoE LRU Hit-Wave / Miss-Wave 1 GPU/CPU Overlap (pool_slots=3 & pool_slots=4, E=4, K=2) */
+                            bool b1_ovl_ok = true;
+                            {
+                                ScopedTempFile f_ovl("g27m_ovl", ".qw4.scar");
+                                if (scar_test_qw4_build_full_fixture_custom(
+                                        f_ovl.path, nullptr, nullptr, nullptr, nullptr, 0, 64u, 2u, 2) == 0) {
+                                    const char* slot_cfgs[2] = { "3", "4" };
+                                    for (uint32_t si = 0u; b1_ovl_ok && si < 2u; ++si) {
+                                        ScarQw4EngineConfig cfg_ov = cfg27;
+                                        cfg_ov.ring_len    = 6u;
+                                        cfg_ov.surp_thresh = 0.0f;
+                                        setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", "1", 1);
+                                        setenv("SCAR_METAL_MOE_LRU_MAX_SLOTS", slot_cfgs[si], 1);
+                                        ScarQw4CpuEngine*   co = nullptr;
+                                        ScarQw4MetalEngine* mo = nullptr;
+                                        int rc_co = scar_qw4_cpu_open(f_ovl.path, nullptr, nullptr, nullptr, &cfg_ov, &co);
+                                        int rc_mo = scar_qw4_metal_open(f_ovl.path, nullptr, nullptr, nullptr, &cfg_ov, &mo);
+                                        unsetenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
+                                        unsetenv("SCAR_METAL_MOE_LRU_MAX_SLOTS");
+                                        if (rc_co == 0 && rc_mo == 0 && co != nullptr && mo != nullptr) {
+                                            /* Warm 2 experts first, then run a 69-token multi-chunk prefill triggering Hit-Wave + Overlapped Miss-Wave 1 (+ Wave 2 for slots=3)! */
+                                            const uint32_t warm_toks[2] = { 3u, 17u };
+                                            const uint32_t p_cnt = SCAR_QW4_PREFILL_MAX_BATCH + 5u;
+                                            std::vector<uint32_t> ptoks(p_cnt);
+                                            for (uint32_t k = 0u; k < p_cnt; ++k) ptoks[k] = (uint32_t)((k * 19u + 7u) % 128u);
+                                            std::vector<float> lc_o(128u), lm_o(128u);
+                                            ScarQw4StepMetrics mco = {}, mmo = {};
+                                            for (uint32_t k = 0u; b1_ovl_ok && k < 2u; ++k) {
+                                                if (scar_qw4_cpu_step_token_ex(co, warm_toks[k], SCAR_QW4_STEP_SKIP_READOUT, nullptr, &mco) != 0 ||
+                                                    scar_qw4_metal_step_token_ex(mo, warm_toks[k], SCAR_QW4_STEP_SKIP_READOUT, nullptr, &mmo) != 0) {
+                                                    b1_ovl_ok = false;
+                                                }
+                                            }
+                                            ScarQw4MetalLruStats st_pre = {};
+                                            if (b1_ovl_ok && scar_qw4_metal_get_lru_stats(mo, &st_pre) != 0) b1_ovl_ok = false;
+                                            for (uint32_t k = 0u; b1_ovl_ok && k < p_cnt; ++k) {
+                                                const uint32_t fl = (k + 1u < p_cnt) ? SCAR_QW4_STEP_SKIP_READOUT : 0u;
+                                                if (scar_qw4_cpu_step_token_ex(co, ptoks[k], fl, (fl == 0u) ? lc_o.data() : nullptr, &mco) != 0) b1_ovl_ok = false;
+                                            }
+                                            if (b1_ovl_ok) {
+                                                ScarQw4MetalLruStats st_ov = {};
+                                                const uint32_t exp_slots = (si == 0u) ? 3u : 4u;
+                                                if (scar_qw4_metal_prefill_tokens(mo, ptoks.data(), p_cnt, 0u, lm_o.data(), &mmo) != 0 ||
+                                                    mmo.delta_bytes != 0 || mmo.chosen_token != mco.chosen_token ||
+                                                    mmo.step_idx != 2u + p_cnt - 1u ||
+                                                    scar_qw4_metal_get_lru_stats(mo, &st_ov) != 0 ||
+                                                    st_ov.enabled != 1u || st_ov.pool_slots != exp_slots ||
+                                                    st_ov.cache_hits <= st_pre.cache_hits ||
+                                                    st_ov.cache_misses <= st_pre.cache_misses ||
+                                                    !(scar_test_cos_strict_f64(lc_o.data(), lm_o.data(), 128u) > 0.9999)) {
+                                                    b1_ovl_ok = false;
+                                                }
+                                            }
+                                            /* 4 post-overlap decode steps */
+                                            uint32_t nt = mco.chosen_token;
+                                            for (uint32_t d = 0u; b1_ovl_ok && d < 4u; ++d) {
+                                                if (nt >= 128u) nt = (d + 9u) % 128u;
+                                                if (scar_qw4_cpu_step_token(co, nt, lc_o.data(), &mco) != 0 ||
+                                                    scar_qw4_metal_step_token(mo, nt, lm_o.data(), &mmo) != 0 ||
+                                                    mmo.delta_bytes != 0 || mmo.chosen_token != mco.chosen_token ||
+                                                    !(scar_test_cos_strict_f64(lc_o.data(), lm_o.data(), 128u) > 0.9999)) {
+                                                    b1_ovl_ok = false;
+                                                }
+                                                nt = mco.chosen_token;
+                                            }
+                                        } else {
+                                            b1_ovl_ok = false;
+                                        }
+                                        if (mo) scar_qw4_metal_close(mo);
+                                        if (co) scar_qw4_cpu_close(co);
+                                    }
+                                } else {
+                                    b1_ovl_ok = false;
+                                }
+                            }
+                            waveb1_ok = (b1_prep_ok && b1_hyb_ok && b1_ovl_ok);
+                            if (!waveb1_ok) {
+                                fprintf(stderr, "  [Gate 27m Wave B1 detail] prep=%d hyb=%d ovl=%d\n",
+                                        b1_prep_ok?1:0, b1_hyb_ok?1:0, b1_ovl_ok?1:0);
+                            }
+                        }
+                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok && wavel1_ok && wavea1_ok && waveb1_ok);
                         if (!ok_27c) {
-                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d wavel1=%d wavea1=%d\n",
+                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d wavel1=%d wavea1=%d waveb1=%d\n",
                                     wipe_ok?1:0, vac_ok?1:0, al_ok?1:0, fhc_ok?1:0, r512_clr_ok?1:0,
-                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0, wavel1_ok?1:0, wavea1_ok?1:0);
+                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0, wavel1_ok?1:0, wavea1_ok?1:0, waveb1_ok?1:0);
                         }
                     }
                     if (m27) scar_qw4_metal_close(m27);

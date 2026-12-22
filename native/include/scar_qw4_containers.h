@@ -505,7 +505,8 @@ int  scar_safetensors_read_i64(
 #define SCAR_QW4_STATE_LAYER_KNOWN_MASK 0x0007u
 #define SCAR_QW4_STATE_RECENT_OFFSET    128ULL
 #define SCAR_QW4_STATE_DESCS_OFFSET     384ULL
-#define SCAR_QW4_STATE_MAX_STEP_IDX     ((uint64_t)UINT32_MAX - (uint64_t)SCAR_QW4_PREFILL_MAX_BATCH)
+/* Fixed v1 wire upper bound on step_idx (decoupled from SCAR_QW4_PREFILL_MAX_BATCH so raising B_max never breaks SCARQW4S v1). */
+#define SCAR_QW4_STATE_MAX_STEP_IDX     ((uint64_t)UINT32_MAX - 32ULL)
 
 typedef struct {
     char     magic[8];           /* "SCARQW4S" */
