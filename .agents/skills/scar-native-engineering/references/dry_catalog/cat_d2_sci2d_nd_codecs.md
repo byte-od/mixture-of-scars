@@ -1,6 +1,6 @@
 # Categoria D2 — Codecs Científicos (`SC2DSCAR v2/v3`, `SCARNDv1`, `SZR6 v2`, Ruiz Bilateral & GPU Encode/Decode/Gather)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D2`** · **`82` Estado 1 + `12` Estado 2 = `94` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D2`** · **`83` Estado 1 + `12` Estado 2 = `95` símbolos (`0` Estado 3)**
 
 ## Categoria D2 — Codecs Científicos (`SC2DSCAR v2/v3`, `SCARNDv1`, `SZR6 v2`, Ruiz Bilateral & GPU Encode/Decode/Gather)
 
@@ -88,7 +88,8 @@
 | `scar_sci2d_encode_extended_to_buf` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Codificador estendido streaming `SC2DSCAR v2` com Ruiz FP64, `FWHT-Wide`, `COL_SPIKE_FP16` e `INT4_SCAR` |
 | `scar_quantize_block64_direct_f32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Quantizador raw-domain `E8`/`E8-MS`/`D4` sem `FWHT-64` interno (`apply_fwht64=0`) para tiles pré-rotacionados `FWHT_WIDE` |
 | `scar_core_int4_unpack_nibble_i32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Desempacotador de nibble signed 4-bit simétrico `[-7..+7]` (`scar_scientific_2d.c` + `scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal`) |
-| `scar_sci2d_build_block_gemv_params` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Construtor fail-closed de `ScarGpuBlockGemvParams` a partir de `ScarBlockViewV6` (C99 + Metal Marco 3) |
+| `scar_sci2d_build_block_gemv_params` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Construtor fail-closed de `ScarGpuBlockGemvParams` a partir de `ScarBlockViewV6` (C99 + Metal + CUDA) |
+| `scar_core_qw4_gemv_num_tiles` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Contagem exata de tiles `FWHT-64/512/1024` de um `ScarGpuBlockGemvParams` (`Metal` + `CUDA` + `scar_qw4_internal.h`, Step 2B) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

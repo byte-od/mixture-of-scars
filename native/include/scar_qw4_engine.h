@@ -382,6 +382,29 @@ static inline int scar_qw4_validate_prefill_args(
     return 0;
 }
 
+/* Single-source fail-closed validator for Online RRR uscar_remember_tokens across C99, Metal & CUDA. */
+static inline int scar_qw4_validate_uscar_remember_args(
+    uint64_t cartridge_hash,
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint32_t vocab_size,
+    float ridge_lambda,
+    float horizon_kappa
+) {
+    if (cartridge_hash == 0ULL || token_ids == NULL || count == 0u ||
+        count > SCAR_QW4_USCAR_REMEMBER_MAX_TOKENS || vocab_size == 0u) {
+        return -1;
+    }
+    if (!scar_isfinite_f32(ridge_lambda) || ridge_lambda < 0.0f ||
+        !scar_isfinite_f32(horizon_kappa) || horizon_kappa < -1.0f || horizon_kappa >= 1.0f) {
+        return -1;
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (token_ids[i] >= vocab_size) return -1;
+    }
+    return 0;
+}
+
 /* Executes 1 token step through all layers (DeltaNet + transplanted SCache MH O(1) + MoE + PLE)
  * and optional sovereign Tsallis-1.5 + Noble-8 QMC + epistemic vacuum readout.
  * Pass step_flags = SCAR_QW4_STEP_SKIP_READOUT on non-final prefill tokens to skip lm_head + sampler
@@ -624,6 +647,118 @@ int    scar_qw4_metal_load_state_mem(
 );
 int    scar_qw4_metal_save_state_file(const ScarQw4MetalEngine* eng, const char* path);
 int    scar_qw4_metal_load_state_file(ScarQw4MetalEngine* eng, const char* path, int verify_crc);
+
+/* ============================================================================
+ * 4. NVIDIA CUDA Engine (Linux/Colab 24–96 GB GPUs: sm_80 / sm_89 / sm_90 / sm_120)
+ *    - Full HBM-Resident Mode (~19.65 GiB total for Qwen4-35B INT4 T2):
+ *      Single contiguous cudaMalloc weight buffer, 1 non-blocking cudaStream_t,
+ *      100% Zero-Sync hot paths, hardware-FP64 BiorthogonalDualWheel, CPU O(1) mmap
+ *      SCARENG1 PLE, surgical <1 ms GDPR 0x00 VRAM mirror wipe, and bit-exact
+ *      cross-backend SCARQW4S v1 state snapshots (CPU <-> Metal <-> CUDA).
+ * ============================================================================ */
+
+typedef struct ScarQw4CudaEngine ScarQw4CudaEngine;
+
+typedef struct ScarQw4CudaStats {
+    int      device_id;          /* Active CUDA device ordinal */
+    int      cc_major;           /* Compute capability major (e.g., 8, 9, 12) */
+    int      cc_minor;           /* Compute capability minor */
+    uint32_t pad0;
+    uint64_t file_bytes;         /* Total SCARQW41 file size uploaded to HBM */
+    uint64_t vram_weights_bytes; /* Persistent GPU weight buffer bytes */
+    uint64_t vram_state_bytes;   /* Persistent O(1) SCache/DeltaNet/PLE state bytes */
+    uint64_t vram_free_bytes;    /* cudaMemGetInfo free bytes post-open */
+    uint64_t vram_total_bytes;   /* cudaMemGetInfo total bytes */
+} ScarQw4CudaStats;
+
+int  scar_qw4_cuda_is_available(void);
+int  scar_qw4_cuda_block_gemv_f32(
+    const ScarBlockViewV6* view,
+    const float* in_x,
+    float* out_y
+);
+int  scar_qw4_cuda_open(
+    const char* qw4_path,
+    const char* engram_path_opt,
+    const char* bpe_path_opt,
+    const char* uscar_path_opt,
+    const ScarQw4EngineConfig* cfg_opt,
+    ScarQw4CudaEngine** out_eng
+);
+void scar_qw4_cuda_close(ScarQw4CudaEngine* eng);
+int  scar_qw4_cuda_reset_state(ScarQw4CudaEngine* eng);
+/* Clears ONLY the O(1) recent-token repulsion ring (preserves SCache, DeltaNet, PLE, step_idx, state_bytes). */
+int  scar_qw4_cuda_clear_recent_tokens(ScarQw4CudaEngine* eng);
+int  scar_qw4_cuda_get_info(const ScarQw4CudaEngine* eng, ScarQw4ModelInfo* out_info);
+uint64_t scar_qw4_cuda_state_bytes(const ScarQw4CudaEngine* eng);
+int      scar_qw4_cuda_get_stats(const ScarQw4CudaEngine* eng, ScarQw4CudaStats* out_stats);
+const ScarBpeView* scar_qw4_cuda_get_bpe(const ScarQw4CudaEngine* eng);
+
+int  scar_qw4_cuda_step_token_ex(
+    ScarQw4CudaEngine* eng,
+    uint32_t token_id,
+    uint32_t step_flags,
+    float* out_logits_opt,
+    ScarQw4StepMetrics* out_metrics
+);
+int  scar_qw4_cuda_step_token(
+    ScarQw4CudaEngine* eng,
+    uint32_t token_id,
+    float* out_logits_opt,
+    ScarQw4StepMetrics* out_metrics
+);
+int  scar_qw4_cuda_prefill_tokens(
+    ScarQw4CudaEngine* eng,
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint32_t step_flags,
+    float* out_last_logits_opt,
+    ScarQw4StepMetrics* out_last_metrics
+);
+
+int  scar_qw4_cuda_gdpr_wipe_0x00(ScarQw4CudaEngine* eng, uint64_t cartridge_hash);
+int  scar_qw4_cuda_uscar_remember_tokens(
+    ScarQw4CudaEngine* eng,
+    uint64_t cartridge_hash,
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint16_t r_eff,
+    float ridge_lambda,
+    float horizon_kappa,
+    uint32_t* out_n_obs_opt
+);
+int  scar_qw4_cuda_uscar_drain_biorth(
+    ScarQw4CudaEngine* eng,
+    uint32_t min_batch,
+    uint32_t* out_drained_opt,
+    uint64_t* out_hash_opt
+);
+int  scar_qw4_cuda_uscar_get_stats(const ScarQw4CudaEngine* eng, UScarStatsV2* out_stats);
+
+int  scar_qw4_cuda_set_readout_params(
+    ScarQw4CudaEngine* eng,
+    float inv_temp,
+    float vacuum_kappa,
+    float anti_loop_pen
+);
+
+uint64_t scar_qw4_cuda_state_geom_hash(const ScarQw4CudaEngine* eng);
+uint64_t scar_qw4_cuda_uscar_fingerprint(const ScarQw4CudaEngine* eng);
+size_t scar_qw4_cuda_state_snapshot_bytes(const ScarQw4CudaEngine* eng);
+int    scar_qw4_cuda_save_state_mem(
+    const ScarQw4CudaEngine* eng,
+    uint8_t* dst,
+    size_t dst_cap,
+    size_t* out_written
+);
+int    scar_qw4_cuda_load_state_mem(
+    ScarQw4CudaEngine* eng,
+    const uint8_t* src,
+    size_t src_len,
+    int verify_crc
+);
+int    scar_qw4_cuda_save_state_file(const ScarQw4CudaEngine* eng, const char* path);
+int    scar_qw4_cuda_load_state_file(ScarQw4CudaEngine* eng, const char* path, int verify_crc);
 
 #ifdef __cplusplus
 }

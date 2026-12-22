@@ -3122,3 +3122,103 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_rrr_drain_rec_floats(SCAR_M2E_U32 hd) {
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_uscar_cap_row_floats(SCAR_M2E_U32 d_model) {
     return (SCAR_M2E_U32)2u * d_model + (SCAR_M2E_U32)SCAR_QW4_USCAR_CAP_ROW_PAD_FLOATS;
 }
+
+/* Step 2B: Single-source QW4 cross-backend constants, ABI modes & stateless 2^E helpers (C11 + C++20 + CUDA + Metal MSL) */
+#define SCAR_QW4_EMPTY_EXP_SENTINEL         (-1000000)
+#define SCAR_QW4_EMPTY_EXP_FLOOR            (-999999)
+#define SCAR_QW4_WFAST_LR_F32               0.25f
+#define SCAR_QW4_HC4_MEAN_SCALE_F32         0.25f
+
+/* Raw FP16 GEMV/GEMM C^1 activation modes */
+#define SCAR_QW4_RAW_ACT_NONE               0u
+#define SCAR_QW4_RAW_ACT_C1_LOGISTIC        1u
+#define SCAR_QW4_RAW_ACT_C1_X_LOGISTIC      2u
+#define SCAR_QW4_RAW_ACT_TWO_C1_LOGISTIC    3u
+
+/* ScarGpuQw4ElemParams.mode canonical dispatch modes */
+#define SCAR_QW4_ELEM_MODE_RMS_2E           0u
+#define SCAR_QW4_ELEM_MODE_C1_GATE_MUL      1u
+#define SCAR_QW4_ELEM_MODE_RES_ADD          2u
+#define SCAR_QW4_ELEM_MODE_MOE_ACCUM        3u
+#define SCAR_QW4_ELEM_MODE_HC_COLLAPSE      4u
+#define SCAR_QW4_ELEM_MODE_SCACHE_FINISH    5u
+#define SCAR_QW4_ELEM_MODE_HC_CONTRACT      6u
+#define SCAR_QW4_ELEM_MODE_QSA_DEINTERLEAVE 7u
+#define SCAR_QW4_ELEM_MODE_USCAR_CAP_OBS    8u
+
+/* ScarGpuEngramFuseParams.flags bitmask (exact bit order: bit0=CONV, bit1=NORM_KEY, bit2=NORM_QUERY, bit3=NORM_CONV) */
+#define SCAR_QW4_ENGRAM_FLAG_HAS_CONV       0x01u
+#define SCAR_QW4_ENGRAM_FLAG_HAS_NORM_KEY   0x02u
+#define SCAR_QW4_ENGRAM_FLAG_HAS_NORM_QUERY 0x04u
+#define SCAR_QW4_ENGRAM_FLAG_HAS_NORM_CONV  0x08u
+
+SCAR_M2E_FN int scar_core_f32_bits_is_pos_finite(SCAR_M2E_U32 u) {
+    return ((u & (SCAR_M2E_U32)0x80000000u) == (SCAR_M2E_U32)0u &&
+            u != (SCAR_M2E_U32)0u &&
+            (u & (SCAR_M2E_U32)0x7F800000u) != (SCAR_M2E_U32)0x7F800000u) ? 1 : 0;
+}
+
+SCAR_M2E_FN int scar_core_f32_bits_is_nonzero_finite(SCAR_M2E_U32 u) {
+    SCAR_M2E_U32 ax = u & (SCAR_M2E_U32)0x7FFFFFFFu;
+    return (ax != (SCAR_M2E_U32)0u && (ax & (SCAR_M2E_U32)0x7F800000u) != (SCAR_M2E_U32)0x7F800000u) ? 1 : 0;
+}
+
+SCAR_M2E_FN float scar_core_qw4_fwht_inv_sqrt_f32(SCAR_M2E_U32 n) {
+    if (n == (SCAR_M2E_U32)64u)   return 0.125f;
+    if (n == (SCAR_M2E_U32)512u)  return 0.044194173824159216f;
+    if (n == (SCAR_M2E_U32)1024u) return 0.03125f;
+    return (n > (SCAR_M2E_U32)0u) ? (1.0f / SCAR_M2E_SQRTF((float)n)) : 0.0f;
+}
+
+SCAR_M2E_FN float scar_core_qw4_apply_raw_act_f32(float x, SCAR_M2E_U32 act_mode) {
+    float res = scar_core_sanitize_f32(x);
+    if (act_mode == (SCAR_M2E_U32)SCAR_QW4_RAW_ACT_C1_LOGISTIC)      return scar_core_c1_logistic_f32(res);
+    if (act_mode == (SCAR_M2E_U32)SCAR_QW4_RAW_ACT_C1_X_LOGISTIC)    return scar_core_c1_x_logistic_f32(res);
+    if (act_mode == (SCAR_M2E_U32)SCAR_QW4_RAW_ACT_TWO_C1_LOGISTIC)  return 2.0f * scar_core_c1_logistic_f32(res);
+    return res;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_gemv_num_tiles(
+    SCAR_M2E_U32 blocks_per_row,
+    SCAR_M2E_U32 subflags2d,
+    SCAR_M2E_U32 fwht_width
+) {
+    SCAR_M2E_U32 tw = scar_core_qw4_gemv_tile_w(subflags2d, fwht_width);
+    if (tw == (SCAR_M2E_U32)0u) return (SCAR_M2E_U32)0u;
+    SCAR_M2E_U64 pc = (SCAR_M2E_U64)blocks_per_row << 6;
+    if ((pc % (SCAR_M2E_U64)tw) != (SCAR_M2E_U64)0u) return (SCAR_M2E_U32)0u;
+    SCAR_M2E_U64 nt = pc / (SCAR_M2E_U64)tw;
+    return (nt > (SCAR_M2E_U64)0xFFFFFFFFu) ? (SCAR_M2E_U32)0u : (SCAR_M2E_U32)nt;
+}
+
+SCAR_M2E_FN float scar_core_qw4_biorth_sal_ema_f32(float s_base, float prev_ema) {
+    float dec = prev_ema * SCAR_QW4_BIORTH_SPAN_MOM_F32;
+    float v = (s_base > dec) ? s_base : dec;
+    if (!scar_core_isfinite_f32(v) || v < 0.0f) return 0.0f;
+    return (v > SCAR_QW4_BIORTH_SAL_CAP_F32) ? SCAR_QW4_BIORTH_SAL_CAP_F32 : v;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_ring_age_u32(
+    SCAR_M2E_U32 cur_slot,
+    SCAR_M2E_U32 slot,
+    SCAR_M2E_U32 ring_len
+) {
+    if (ring_len == (SCAR_M2E_U32)0u) return (SCAR_M2E_U32)0u;
+    return (cur_slot >= slot) ? (cur_slot - slot) : (cur_slot + ring_len - slot);
+}
+
+SCAR_M2E_FN void scar_core_qw4_deltanet_gates_f32(
+    float a_log_v,
+    float dt_bias_v,
+    float a_raw_v,
+    float b_raw_v,
+    SCAR_M2E_THR_PTR(float) out_alpha,
+    SCAR_M2E_THR_PTR(float) out_beta
+) {
+    float al   = scar_core_sanitize_f32(a_log_v);
+    float dt   = scar_core_sanitize_f32(dt_bias_v);
+    float sp   = scar_core_c1_softpos_f32(scar_core_sanitize_f32(a_raw_v) + dt);
+    float rate = scar_core_c1_exp_rate_f32(al) * sp;
+    *out_alpha = scar_core_c1_decay_f32(rate);
+    *out_beta  = scar_core_c1_logistic_f32(scar_core_sanitize_f32(b_raw_v));
+}

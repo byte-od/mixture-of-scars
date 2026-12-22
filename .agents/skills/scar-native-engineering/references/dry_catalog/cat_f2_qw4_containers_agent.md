@@ -1,6 +1,6 @@
 # Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`), `Safetensors`, `ScarJsonCursor` & Camada Agêntica
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`179` Estado 1 + `24` Estado 2 = `203` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`191` Estado 1 + `18` Estado 2 = `209` símbolos (`0` Estado 3)**
 
 ## Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`), `Safetensors`, `ScarJsonCursor` & Camada Agêntica
 
@@ -186,6 +186,18 @@
 | `SCAR_QW4_ADMIN_SMALL_MAX_BODY_BYTES` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Teto `4096u` de corpo JSON admin wipe/cache-clear (`scar_qw4_agent.c` + `serve`, Wave D1) |
 | `scar_qw4_build_sse_chunk_json` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Serializador de chunk SSE OpenAI (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30, Wave A1/2A) |
 | `scar_qw4_build_sse_usage_chunk_json` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Serializador de chunk final SSE `stream_options.include_usage` (`"choices":[]` + `ScarQw4UsageMetrics`; `scar_qw4_agent.c` + `serve` + Gate 30, Wave 2A) |
+| `SCAR_QW4_HC4_MEAN_SCALE_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Fator `0.25f` de média de 4 streams HC (`C99` + `MSL` + `CUDA`, Step 2B) |
+| `scar_qw4_validate_raw_tensor_bytes` | `native/include/scar_qw4_containers.h` | C11 / C++20 / CUDA | Validador fail-closed de tensores brutos FP32/FP16/I64 (`C99` + `Metal` + `CUDA`, Step 2B) |
+| `scar_qw4_validate_uscar_remember_args` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Validador fail-closed de `uscar_remember_tokens` (`C99` + `Metal` + `CUDA`, Step 2B) |
+| `ScarQw4ScacheLayerSizes` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Tamanhos overflow-safe de buffers O(1) `SCache MH` (`C99` + `Metal` + `CUDA`, Step 2B) |
+| `scar_qw4_calc_scache_layer_sizes` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Calculador único de buffers O(1) `SCache MH` (`C99` + `Metal` + `CUDA`, Step 2B) |
+| `scar_qw4_state_bind_init_common` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Inicializador único de `ScarQw4StateEngineBind` (`C99` + `Metal` + `CUDA`, Step 2B) |
+| `SCAR_QW4_SAMP_FILTER_MARGIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Margem `2.0001f` do filtro exato `Tsallis-1.5` (`MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_FAST_TILE_E_SPAN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Amplitude binária `64` em `2^E` do fast-path GEMV (`MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_FAST_BS_MIN_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `0x38800000u` (`2^-14`) de escala FP16 normal (`MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_FAST_PDOT_MAX_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `0x67800000u` (`2^+80`) anti-overflow `FWHT_WIDE` (`MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_RAW_FAST_ABS_LO_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `0x2B800000u` (`2^-40`) fast-path FP16 (`MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_RAW_FAST_ABS_HI_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `0x53800000u` (`2^+40`) fast-path FP16 (`MSL` + `CUDA`, Step 2B) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -193,13 +205,7 @@
 | `ScarQw4SubId` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (enum canônico de sub-IDs `SCARQW41`) |
 | `scar_json_parse_i64` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (parser overflow-safe JSON `int64_t` em `scar_safetensors.c`; promover no 2º chamador direto) |
 | `SCAR_QW4_STEP_KNOWN_MASK` | `native/include/scar_qw4_engine.h` | Já em `scar_qw4_engine.h` (máscara `0x0003u` usada por `scar_qw4_validate_step_flags`, Wave D1) |
-| `SCAR_QW4_SAMP_FILTER_MARGIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (margem `2.0001f` do filtro exato `(z - zmax) >= -2.0001f` em `k_qw4_tsallis15_stage2`) |
 | `SCAR_QW4_MOE_IND_COUNT` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (contagem canônica `7u` de slots `ScarGpuIndirectArgs` em `scar_qw4_metal.mm`) |
-| `SCAR_QW4_FAST_TILE_E_SPAN` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (amplitude binária máxima `64` em expoentes `2^E` usada em `msl_qw4_scan_tile_e_span`, Wave B1) |
-| `SCAR_QW4_FAST_BS_MIN_BITS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (piso `0x38800000u` = `2^-14` de escala FP16 normal usado em `msl_qw4_block_accum_hybrid`, Wave B1) |
-| `SCAR_QW4_FAST_PDOT_MAX_BITS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (teto `0x67800000u` = `2^+80` anti-overflow `FWHT_WIDE` usado em `msl_qw4_block_accum_hybrid`, Wave B1) |
-| `SCAR_QW4_RAW_FAST_ABS_LO_BITS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (piso `0x2B800000u` = `2^-40` usado em `msl_qw4_f32x4_is_fast_normal`, Wave B1/B2) |
-| `SCAR_QW4_RAW_FAST_ABS_HI_BITS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (teto `0x53800000u` = `2^+40` usado em `msl_qw4_f32x4_is_fast_normal`, Wave B1/B2) |
 | `scar_qw4_cpu_set_readout_params` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (`scar_qw4_engine.h`; ligado via `scar_qw4_agent.c`, promover no 2º chamador direto) |
 | `scar_qw4_metal_set_readout_params` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (`scar_qw4_engine.h`; ligado via `scar_qw4_agent.h`, promover no 2º chamador direto) |
 | `scar_qw4_metal_save_state_file` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (`scar_qw4_engine.h`; ligado via `scar_qw4_agent.h`, promover no 2º chamador direto) |

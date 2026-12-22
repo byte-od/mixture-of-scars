@@ -129,6 +129,24 @@ static inline cudaError_t scar_cuda_free_async(void* ptr, cudaStream_t stream) {
 #endif
 }
 
+/* Stateless async upload of SC2DSCAR / Route-1 LUTs (canonical E8 + scientific D4/signs64; zero VRAM globals). */
+static inline cudaError_t scar_cuda_upload_sci_luts_async(
+    float* d_e8_lut,
+    float* d_d4_lut,
+    float* d_signs64,
+    cudaStream_t stream
+) {
+    if (!d_e8_lut || !d_d4_lut || !d_signs64) return cudaErrorInvalidValue;
+    const float (*h_e8)[8] = scar_get_canonical_e8_lut();
+    const float (*h_d4)[4] = scar_sci_get_default_d4_lut();
+    const float*  h_sg     = scar_sci_get_default_signs64();
+    cudaError_t err = cudaMemcpyAsync(d_e8_lut, h_e8, 256u * 8u * sizeof(float), cudaMemcpyHostToDevice, stream);
+    if (err != cudaSuccess) return err;
+    err = cudaMemcpyAsync(d_d4_lut, h_d4, 256u * 4u * sizeof(float), cudaMemcpyHostToDevice, stream);
+    if (err != cudaSuccess) return err;
+    return cudaMemcpyAsync(d_signs64, h_sg, 64u * sizeof(float), cudaMemcpyHostToDevice, stream);
+}
+
 #define SCAR_FULL_WARP_MASK 0xffffffffu
 
 /* Canonical UVV Sub-Voronoi Vernier Radii & Nested 16:1 Dyadic Step Sizes (0.0-ULP 4->8 Upshift!)
@@ -964,6 +982,74 @@ SCAR_DEV float scar_dev_coop256_reduce_max_f32(float val, int warp, int lane) {
     float m1 = fmaxf(fmaxf(s_coop256_smax_f32[4], s_coop256_smax_f32[5]),
                      fmaxf(s_coop256_smax_f32[6], s_coop256_smax_f32[7]));
     float gm = fmaxf(m0, m1);
+    __syncthreads();
+    return gm;
+}
+
+SCAR_DEV uint32_t scar_dev_coop128_reduce_max_u32(uint32_t val, int warp, int lane) {
+    __shared__ uint32_t s_coop128_max_u32[4];
+    for (int off = 16; off > 0; off >>= 1) {
+        uint32_t o = __shfl_xor_sync(SCAR_FULL_WARP_MASK, val, off);
+        if (o > val) val = o;
+    }
+    if (lane == 0) s_coop128_max_u32[warp] = val;
+    __syncthreads();
+    uint32_t m0 = (s_coop128_max_u32[0] > s_coop128_max_u32[1]) ? s_coop128_max_u32[0] : s_coop128_max_u32[1];
+    uint32_t m1 = (s_coop128_max_u32[2] > s_coop128_max_u32[3]) ? s_coop128_max_u32[2] : s_coop128_max_u32[3];
+    uint32_t gm = (m0 > m1) ? m0 : m1;
+    __syncthreads();
+    return gm;
+}
+
+SCAR_DEV int scar_dev_coop128_reduce_max_i32(int val, int warp, int lane) {
+    __shared__ int s_coop128_max_i32[4];
+    for (int off = 16; off > 0; off >>= 1) {
+        int o = __shfl_xor_sync(SCAR_FULL_WARP_MASK, val, off);
+        if (o > val) val = o;
+    }
+    if (lane == 0) s_coop128_max_i32[warp] = val;
+    __syncthreads();
+    int m0 = (s_coop128_max_i32[0] > s_coop128_max_i32[1]) ? s_coop128_max_i32[0] : s_coop128_max_i32[1];
+    int m1 = (s_coop128_max_i32[2] > s_coop128_max_i32[3]) ? s_coop128_max_i32[2] : s_coop128_max_i32[3];
+    int gm = (m0 > m1) ? m0 : m1;
+    __syncthreads();
+    return gm;
+}
+
+SCAR_DEV uint32_t scar_dev_coop256_reduce_max_u32(uint32_t val, int warp, int lane) {
+    __shared__ uint32_t s_coop256_max_u32[8];
+    for (int off = 16; off > 0; off >>= 1) {
+        uint32_t o = __shfl_xor_sync(SCAR_FULL_WARP_MASK, val, off);
+        if (o > val) val = o;
+    }
+    if (lane == 0) s_coop256_max_u32[warp] = val;
+    __syncthreads();
+    uint32_t m0 = (s_coop256_max_u32[0] > s_coop256_max_u32[1]) ? s_coop256_max_u32[0] : s_coop256_max_u32[1];
+    uint32_t m1 = (s_coop256_max_u32[2] > s_coop256_max_u32[3]) ? s_coop256_max_u32[2] : s_coop256_max_u32[3];
+    uint32_t m2 = (s_coop256_max_u32[4] > s_coop256_max_u32[5]) ? s_coop256_max_u32[4] : s_coop256_max_u32[5];
+    uint32_t m3 = (s_coop256_max_u32[6] > s_coop256_max_u32[7]) ? s_coop256_max_u32[6] : s_coop256_max_u32[7];
+    uint32_t m01 = (m0 > m1) ? m0 : m1;
+    uint32_t m23 = (m2 > m3) ? m2 : m3;
+    uint32_t gm  = (m01 > m23) ? m01 : m23;
+    __syncthreads();
+    return gm;
+}
+
+SCAR_DEV int scar_dev_coop256_reduce_max_i32(int val, int warp, int lane) {
+    __shared__ int s_coop256_max_i32[8];
+    for (int off = 16; off > 0; off >>= 1) {
+        int o = __shfl_xor_sync(SCAR_FULL_WARP_MASK, val, off);
+        if (o > val) val = o;
+    }
+    if (lane == 0) s_coop256_max_i32[warp] = val;
+    __syncthreads();
+    int m0 = (s_coop256_max_i32[0] > s_coop256_max_i32[1]) ? s_coop256_max_i32[0] : s_coop256_max_i32[1];
+    int m1 = (s_coop256_max_i32[2] > s_coop256_max_i32[3]) ? s_coop256_max_i32[2] : s_coop256_max_i32[3];
+    int m2 = (s_coop256_max_i32[4] > s_coop256_max_i32[5]) ? s_coop256_max_i32[4] : s_coop256_max_i32[5];
+    int m3 = (s_coop256_max_i32[6] > s_coop256_max_i32[7]) ? s_coop256_max_i32[6] : s_coop256_max_i32[7];
+    int m01 = (m0 > m1) ? m0 : m1;
+    int m23 = (m2 > m3) ? m2 : m3;
+    int gm  = (m01 > m23) ? m01 : m23;
     __syncthreads();
     return gm;
 }

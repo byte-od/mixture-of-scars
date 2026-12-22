@@ -33,13 +33,15 @@ if [[ "$(uname -s)" == "Darwin" ]]; then
     -Wall -Wextra -Wconversion -Wshadow -Werror -ffp-contract=off -fsyntax-only src/metal/scar_metal_loader.h
 fi
 
-if [[ ! -f src/cuda/scar_scientific_cuda.cu || -L src/cuda/scar_scientific_cuda.cu ]]; then
-  echo "[FAIL] Gate 2 missing required regular CUDA file: src/cuda/scar_scientific_cuda.cu!" >&2
-  exit 1
-fi
+for req_cu in src/cuda/scar_scientific_cuda.cu src/cuda/scar_qw4_cuda.cu; do
+  if [[ ! -f "$req_cu" || -L "$req_cu" ]]; then
+    echo "[FAIL] Gate 2 missing required regular CUDA file: ${req_cu}!" >&2
+    exit 1
+  fi
+done
 CU_FILES=( src/cuda/*.cu(N.) tests/*.cu(N.) )
-if [[ "${#CU_FILES[@]}" -lt 1 ]]; then
-  echo "[FAIL] Gate 2 expected >= 1 CUDA .cu translation unit (found ${#CU_FILES[@]})!" >&2
+if [[ "${#CU_FILES[@]}" -lt 2 ]]; then
+  echo "[FAIL] Gate 2 expected >= 2 CUDA .cu translation units (found ${#CU_FILES[@]})!" >&2
   exit 1
 fi
 CUDA_ARCHS=( sm_80 sm_89 )
@@ -1026,6 +1028,16 @@ for gpu_arch in "${CUDA_ARCHS[@]}"; do
       -I"${CUDA_STUB}" -Iinclude -Isrc/cuda -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only "$cu"
   done
   echo "[OK] CUDA ${gpu_arch} verified (${#CU_FILES[@]}/${#CU_FILES[@]} TUs clean, 0 mixed .shared/non-.shared LLVM IR phi/select/calls)."
+done
+clang -std=c11 -DSCAR_HAS_CUDA=1 -Iinclude -Itools -Wall -Wextra -Wconversion -Wshadow -Werror -x c-header -fsyntax-only tools/scar_qw4_tool_common.h
+clang++ -std=c++20 -DSCAR_HAS_CUDA=1 -Iinclude -Itools -Wall -Wextra -Wconversion -Wshadow -Werror -x c++-header -fsyntax-only tools/scar_qw4_tool_common.h
+for c_cuda_tu in tools/scar_qw4_infer.c tools/scar_qw4_serve.c tests/test_qw4_cuda.c; do
+  if [[ ! -f "$c_cuda_tu" || -L "$c_cuda_tu" ]]; then
+    echo "[FAIL] Gate 2 missing required regular CUDA C11 TU: ${c_cuda_tu}!" >&2
+    exit 1
+  fi
+  clang -std=c11 -DSCAR_HAS_CUDA=1 -Iinclude -Itools -Itests \
+    -Wall -Wextra -Wno-unused-parameter -Werror -fsyntax-only "$c_cuda_tu"
 done
 
 echo "=== [Gate 3/5] Static Sovereignty Audit (Zero-Autograd / Zero-Gaussian / Zero-Legacy) ==="

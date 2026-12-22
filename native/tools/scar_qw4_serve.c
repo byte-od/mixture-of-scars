@@ -62,7 +62,7 @@ static void serve_print_usage(void) {
         "  --uscar-create          Create empty .uscar v2 at --uscar if missing (Law-10 O_EXCL)\n"
         "  --auto-rrr              Enable automatic post-turn BiorthogonalDualWheel -> .uscar v2 RRR drain (opt-in)\n"
         "  --no-auto-rrr           Disable automatic post-turn BiorthogonalDualWheel -> .uscar v2 RRR drain (default)\n"
-        "  --backend auto|metal|cpu Execution backend (default: auto)\n"
+        "  --backend auto|metal|cuda|cpu Execution backend (default: auto)\n"
         "  --host <ipv4>           Bind IPv4 address (default: 127.0.0.1)\n"
         "  --port <1..65535>       TCP listen port (default: 8080)\n"
         "  --model-name <id>       Advertised /v1/models ID (default: qwen4-35b-scache)\n"

@@ -1,6 +1,6 @@
 # Categoria D1 — `Gosset E8`, `D4 VQ4`, `FWHT-64`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D1`** · **`179` Estado 1 + `77` Estado 2 = `256` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D1`** · **`181` Estado 1 + `75` Estado 2 = `256` símbolos (`0` Estado 3)**
 
 ## Categoria D1 — `Gosset E8`, `D4 VQ4`, `FWHT-64`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
@@ -186,6 +186,8 @@
 | `scar_p3d_terminal_ot_loss_and_grad_f32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Perda terminal suave `Tsallis-1.5` OT + gradiente exato de `PointScarFlow 3D` (zero `argmax`, `Lean/CUDA`) |
 | `scar_dev_warp32_fwht64_norm_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | `FWHT-64` ortogonal FP32 em registradores warp-32 (0 SMEM, 0 `.local`, Lei 6 pura) |
 | `scar_dev_warp32_fwht64_norm_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | `FWHT-64` ortogonal FP64 em registradores warp-32 (0 SMEM, 0 `.local`, Lei 6 pura) |
+| `scar_core_rademacher0_sign` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Sinal Rademacher determinístico $\pm 1$ para `FWHT-512/1024` (`MSL` + `CUDA`, Step 2B) |
+| `scar_dev_warp32_fwht64_signed_prescaled_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | `FWHT-64` assinado pré-escalado warp-32 em registradores (`.uscar v2` `scar_qw4_cuda.cu`, Step 2B) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -195,7 +197,6 @@
 | `SCAR_QUANT_E8_PEAK_DIV_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`2.25f`, `1×` interno em `scar_core_quant_build_cands3`) |
 | `SCAR_QUANT_E8_RMS_GAIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1.15f`, `1×` interno em `scar_core_quant_build_cands3`) |
 | `SCAR_QUANT_E8_RMS_LO_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.75f`, `1×` interno em `scar_core_quant_build_cands3`) |
-| `scar_core_rademacher0_sign` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_infer_shaders.metal`) |
 | `scar_ternary_byte_has_invalid_11` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`1×` em `scar_operator_core.c`) |
 | `scar_encode_e8_vec8` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (oráculo de referência 8D exercitado em `test_c99_phase0.c`/`test_titan_cuda.cu`) |
 | `scar_encode_d4_vec4` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (oráculo 4D delegando a `scar_encode_d4_vec4_soa`, `0` chamadores de produção — exercitado em `test_c99_phase0.c`) |
@@ -248,7 +249,6 @@
 | `scar_dev_ternary_inv_sigma_f32` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_uvv_joint_e8_vernier4_min_mse` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_uvv_joint_e8_ms_vernier4_min_mse` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
-| `scar_dev_warp32_fwht64_signed_prescaled_f32` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_CAYLEY_SCHUR_MAX_SCALE_F32` | `native/include/scar_math_2e_core.inc` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_E8_MS_L8_DITHER_MAX_F32` | `native/include/scar_math_2e_core.inc` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_core_conway_sloane_encode_vec8_ms_fast_f32_ex` | `native/include/scar_math_2e_core.inc` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |

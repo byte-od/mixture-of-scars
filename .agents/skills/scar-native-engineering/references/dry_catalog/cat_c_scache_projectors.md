@@ -1,6 +1,6 @@
 # Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`150` Estado 1 + `78` Estado 2 = `228` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`153` Estado 1 + `78` Estado 2 = `231` símbolos (`0` Estado 3)**
 
 ## Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
@@ -74,7 +74,6 @@
 | `SCAR_QW4_MAX_SINK_LEN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto canônico `8u` de attention sinks fixados na Wave L1 (`scar_qw4_engine.h` + `scar_infer_shaders.metal` + `scar_qw4_infer.c`) |
 | `SCAR_QW4_MAX_JOINT_SLOTS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `776u` (`512+8+256`) do simplex conjunto competitivo `Tsallis-1.5` (`scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal`) |
 | `SCAR_QW4_BIORTH_SAL_CAP_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `1.50f` de saliência estrutural `Biorth` Wave L1 (`scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal`) |
-| `SCAR_QW4_BIORTH_SPAN_MOM_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Momento causal FIR `0.70f` de coesão de span multi-token (`scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal`) |
 | `SCAR_QW4_BIORTH_RECALL_BOOST_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Reforço suave `0.05f` de saliência em hit de recall `Biorth` (`scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal`) |
 | `SCAR_QW4_RING_ATTN_MIN_AGE` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Idade mínima `16u` no `SlidingRing` para acumular atenção `Q15` não-local (`scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal`) |
 | `SCAR_QW4_Q15_BASE_SCALE_U32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Escala inteira base `32768u` (`Q15`) para acumulação determinística de atenção |
@@ -156,11 +155,16 @@
 | `SCAR_QW4_USCAR_REMEMBER_MAX_TOKENS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `1024u` de tokens em `remember_tokens` (C99 + Metal + `serve`, Wave D1) |
 | `scar_core_qw4_rrr_drain_rec_floats` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Stride único `2*hd + 2` de registro do anel drain Biorth (C99 + Metal + MSL, Wave D1) |
 | `scar_core_qw4_uscar_cap_row_floats` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Stride único `2*D + 4` de linha de captura Online RRR (Metal + MSL, Wave D1) |
-| `scar_qw4_drain_biorth_ring_to_uscar` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Helper único de drain Biorth -> `.uscar v2` + proteção full-store (`scar_qw4_containers.c` + C99 + Metal, Wave D1) |
+| `scar_qw4_drain_biorth_ring_to_uscar` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Helper único de drain Biorth -> `.uscar v2` + proteção full-store (`scar_qw4_containers.c` + C99 + Metal + CUDA, Wave D1/2B) |
+| `SCAR_QW4_WFAST_LR_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Taxa fixa `0.25f` de atualização `W_fast` em `SCache MH` (`C99` + `MSL` + `CUDA`, Step 2B) |
+| `scar_core_qw4_biorth_sal_ema_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | EMA canônico de saliência `BiorthogonalDualWheel` (`C99` + `MSL` + `CUDA`, Step 2B) |
+| `scar_core_qw4_ring_age_u32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Idade circular exata de slot no `SlidingRing` (`C99` + `MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_BIORTH_WOODBURY_REFRESH_PERIOD` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Período `64u` de refresh Cholesky anti-drift de `G_inv` (`MSL` + `CUDA`, promovido Step 2B) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
+| `SCAR_QW4_BIORTH_SPAN_MOM_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (momento causal FIR `0.70f`, `1×` interno em `scar_core_qw4_biorth_sal_ema_f32`; promover no 2º uso direto) |
 | `SCAR_BEHRENS_CALIB_GRAM_RIDGE_F64` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`1×` em `uvv_titan_engine.cu`; promover no 2º calibrador) |
 | `scar_wy_subspace_row_from_channel` | `native/include/scar_model_layout.h` | Já em `scar_model_layout.h` (oráculo exclusivo de teste `test_c99_phase0.c`, `0` chamadores de produção) |
 | `scar_dev_scache_ring_weights128_f32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (wrapper fino `128T` sobre `scar_dev_scache_ring_weights_warp_f32<128>`, `1×` em `uvv_titan_engine.cu` Ghost-Jump) |
@@ -233,7 +237,6 @@
 | `scar_scache_use_split_rb_fast` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_biorth_hash_bucket` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_QW4_WF_UNCERT_GAIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.08f`, `1×` em `scar_core_qw4_wfast_gate_f32`; promover no 2º consumidor direto) |
-| `SCAR_QW4_BIORTH_WOODBURY_REFRESH_PERIOD` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`64u`, `1×` em `k_qw4_scache_mh_biorth_update` para refresh anti-drift de `G_inv`; promover no 2º consumidor CUDA/C99) |
 | `SCAR_QW4_BIORTH_WOODBURY_ALPHA_MIN_RATIO_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.25f`, `1×` em `scar_core_qw4_biorth_woodbury_alpha_ok_f32`) |
 | `SCAR_QW4_BIORTH_DD_ABS_MAX_BITS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0x49742400u` = `1e6f`, `1×` em `scar_core_qw4_biorth_dd_is_normal_f32`) |
 | `SCAR_QW4_RRR_DRAIN_REC_META_FLOATS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`2u`, `1×` em `scar_core_qw4_rrr_drain_rec_floats`, Wave D1) |

@@ -1,6 +1,6 @@
 # Categoria E1 — Reduções Cooperativas, Primitivas & Helpers `CUDA` (`scar_cuda_common.cuh`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E1`** · **`85` Estado 1 + `134` Estado 2 = `219` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E1`** · **`93` Estado 1 + `131` Estado 2 = `224` símbolos (`0` Estado 3)**
 
 ## Categoria E1 — Reduções Cooperativas, Primitivas & Helpers `CUDA` (`scar_cuda_common.cuh`)
 
@@ -92,6 +92,14 @@
 | `SCAR_E8_EPI_MAX_RFAST` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Teto `r_fast = 16` do staging low-rank em SMEM (`64x64` & `128x128`) |
 | `SCAR_E8_EPI_XA_LDM` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Stride `33` (`r_tot + 1`) bank-conflict-free de `xa_ep` em SMEM |
 | `SCAR_E8_EPI_B_U8_MAX` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Largura `8` bytes (`r_s/4`) de `b_u8` em SMEM |
+| `scar_cuda_upload_sci_luts_async` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Upload assíncrono stateless de LUTs canônicas `E8`/`D4`/`signs64` (zero globais em VRAM; `scar_scientific_cuda.cu` + `scar_qw4_cuda.cu`, Step 2B) |
+| `scar_dev_coop256_reduce_max_u32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Redução cooperativa `max_u32` 256T em `.shared` puro Law-6 (`scar_qw4_cuda.cu`, Step 2B) |
+| `scar_dev_coop128_reduce_max_u32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Redução cooperativa `max_u32` 128T em `.shared` puro Law-6 (`scar_qw4_cuda.cu`, Step 2B) |
+| `scar_dev_coop256_reduce_max_i32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Redução cooperativa `max_i32` 256T em `.shared` puro Law-6 (`scar_qw4_cuda.cu`, Step 2B) |
+| `scar_dev_coop256_reduce_max_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Redução cooperativa `max_f32` 256T em `.shared` puro Law-6 (`scar_qw4_cuda.cu`, Step 2B) |
+| `scar_dev_coop256_reduce_sum_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Redução cooperativa `sum_f32` 256T em `.shared` puro Law-6 (`scar_qw4_cuda.cu`, Step 2B) |
+| `scar_dev_coop256_reduce_amax_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Redução cooperativa `amax_f32` 256T em `.shared` puro Law-6 (`scar_qw4_cuda.cu`, Step 2B) |
+| `scar_dev_coop_tsallis15_select_qmc_u32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA | Seleção determinística `Tsallis-1.5 + Noble-8 QMC` cooperativa em `.shared` puro (`scar_qw4_cuda.cu`, Step 2B) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -130,10 +138,9 @@
 | `scar_cuda_ptr_is_device_or_managed` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` interno em `scar_cuda_ptr_is_device_aligned`; promover para Estado 1 no 2º uso direto) |
 | `scar_dev_coop128_reduce_max_f32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` em `uvv_titan_engine.cu`; promover para Estado 1 no 2º consumidor) |
 | `scar_dev_coop128_reduce_max_f64` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` em `uvv_titan_engine.cu`; promover para Estado 1 no 2º consumidor) |
-| `scar_dev_coop256_reduce_max_f32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`1×` em `frontend_f2_scouts.cu`; promover para Estado 1 no 2º consumidor) |
+| `scar_dev_coop128_reduce_max_i32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (redução cooperativa `max_i32` 128T em `.shared` puro Law-6, `1×` em `scar_qw4_cuda.cu`) |
 | `scar_dev_coop64_reduce_amax_f64` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (pré-alocado em `.shared` puro para novos kernels 64T) |
 | `scar_dev_coop64_reduce_max_f64` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (pré-alocado em `.shared` puro para novos kernels 64T) |
-| `scar_dev_coop256_reduce_sum_f32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (pré-alocado em `.shared` puro para novos kernels 256T) |
 | `scar_dev_coop256_reduce_max_f64` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (pré-alocado em `.shared` puro para novos kernels 256T) |
 | `scar_dev_coop256_reduce_amax_f64` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (pré-alocado em `.shared` puro para novos kernels 256T) |
 | `SCAR_MUON_TRUST_REGION_REF_F32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (`0.05f`, escala de referência da região de confiança por norma de gradiente no `Riemannian Muon`, `1×` em `e8_substrate.cu`) |
@@ -152,7 +159,6 @@
 | `SCAR_CUDA_FP32_FAST_AMIN_F32` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_atomic_grad_cap_f64` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_coop128_reduce_amax_f32` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
-| `scar_dev_coop256_reduce_amax_f32` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_coop_tsallis15_bisect_f64` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_coop128_mgs2_row_orthonormalize_f32` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_UVV_SCALARS_COUNT` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
@@ -179,7 +185,6 @@
 | `SCAR_NS_SPLITK_MAX_PARTS` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_coop256_extract_top8_f64` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_decode_tri_pair` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
-| `scar_dev_coop_tsallis15_select_qmc_u32` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `cuda_mos_grouped_2bit_bwd_accum` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_zero_tile_256t` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_e8_tile_has_ext` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |

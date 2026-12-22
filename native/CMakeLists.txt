@@ -17,7 +17,7 @@ else()
     set(_SCAR_LIB_INSTALL_RPATH "$ORIGIN")
 endif()
 
-option(SCAR_ENABLE_CUDA  "Build libscar_scientific_cuda (NVIDIA CUDA Scientific ScarCodec)" OFF)
+option(SCAR_ENABLE_CUDA  "Build libscar_scientific_cuda and libscar_qw4_cuda (NVIDIA CUDA Scientific ScarCodec & Qwen4 Inference)" OFF)
 if(APPLE)
     option(SCAR_ENABLE_METAL "Build libscar_metal_infer (Apple Silicon Metal Zero-Copy)" ON)
 else()
@@ -254,6 +254,8 @@ if(SCAR_ENABLE_CUDA)
     target_compile_options(scar_scientific_cuda PRIVATE
         "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-O3>"
         "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>"
+        "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>"
+        "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>"
     )
     set_target_properties(scar_scientific_cuda PROPERTIES
         VERSION ${PROJECT_VERSION}
@@ -261,6 +263,50 @@ if(SCAR_ENABLE_CUDA)
         INSTALL_RPATH "${_SCAR_LIB_INSTALL_RPATH}"
     )
     target_link_libraries(scar_scientific_cuda PRIVATE scar_codec)
+
+    add_library(scar_qw4_cuda SHARED
+        src/cuda/scar_qw4_cuda.cu
+    )
+    target_compile_options(scar_qw4_cuda PRIVATE
+        "$<$<AND:$<COMPILE_LANGUAGE:CUDA>,$<NOT:$<CONFIG:Debug>>>:-O3>"
+        "$<$<COMPILE_LANGUAGE:CUDA>:--expt-relaxed-constexpr>"
+        "$<$<COMPILE_LANGUAGE:CUDA>:--fmad=false>"
+        "$<$<COMPILE_LANGUAGE:CUDA>:-Xcompiler=-ffp-contract=off>"
+    )
+    set_target_properties(scar_qw4_cuda PROPERTIES
+        VERSION ${PROJECT_VERSION}
+        SOVERSION ${PROJECT_VERSION_MAJOR}
+        INSTALL_RPATH "${_SCAR_LIB_INSTALL_RPATH}"
+    )
+    target_link_libraries(scar_qw4_cuda PRIVATE scar_codec)
+
+    add_executable(scar-qw4-infer_cuda tools/scar_qw4_infer.c)
+    set_target_properties(scar-qw4-infer_cuda PROPERTIES INSTALL_RPATH "${_SCAR_EXE_INSTALL_RPATH}")
+    target_compile_options(scar-qw4-infer_cuda PRIVATE ${SCAR_SIMD_FLAGS})
+    target_compile_definitions(scar-qw4-infer_cuda PRIVATE SCAR_HAS_CUDA=1)
+    target_link_libraries(scar-qw4-infer_cuda PRIVATE scar_qw4_cuda scar_codec m)
+
+    add_executable(scar-qw4-serve_cuda tools/scar_qw4_serve.c)
+    set_target_properties(scar-qw4-serve_cuda PROPERTIES INSTALL_RPATH "${_SCAR_EXE_INSTALL_RPATH}")
+    target_compile_options(scar-qw4-serve_cuda PRIVATE ${SCAR_SIMD_FLAGS})
+    target_compile_definitions(scar-qw4-serve_cuda PRIVATE SCAR_HAS_CUDA=1)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(scar-qw4-serve_cuda PRIVATE scar_qw4_cuda scar_codec m pthread)
+    else()
+        target_link_libraries(scar-qw4-serve_cuda PRIVATE scar_qw4_cuda scar_codec m)
+    endif()
+
+    add_executable(test_qw4_cuda tests/test_qw4_cuda.c)
+    target_compile_options(test_qw4_cuda PRIVATE ${SCAR_SIMD_FLAGS})
+    target_compile_definitions(test_qw4_cuda PRIVATE SCAR_HAS_CUDA=1)
+    if(UNIX AND NOT APPLE)
+        target_link_libraries(test_qw4_cuda PRIVATE scar_qw4_cuda scar_codec m pthread)
+    else()
+        target_link_libraries(test_qw4_cuda PRIVATE scar_qw4_cuda scar_codec m)
+    endif()
+    add_dependencies(test_qw4_cuda scar-qw4-infer_cuda scar-qw4-serve_cuda)
+    add_test(NAME test_qw4_cuda COMMAND test_qw4_cuda WORKING_DIRECTORY ${CMAKE_CURRENT_SOURCE_DIR})
+    set_tests_properties(test_qw4_cuda PROPERTIES ENVIRONMENT "SCAR_TEST_BIN_DIR=$<TARGET_FILE_DIR:scar-qw4-infer_cuda>")
 endif()
 
 # 4. Standard System Installation & pkg-config (Public Header Closure Only; Excludes Internal Headers)
@@ -284,7 +330,7 @@ if(APPLE AND SCAR_ENABLE_METAL)
     list(APPEND _SCAR_INSTALL_TARGETS scar_metal_infer)
 endif()
 if(SCAR_ENABLE_CUDA)
-    list(APPEND _SCAR_INSTALL_TARGETS scar_scientific_cuda)
+    list(APPEND _SCAR_INSTALL_TARGETS scar_scientific_cuda scar_qw4_cuda scar-qw4-infer_cuda scar-qw4-serve_cuda)
 endif()
 
 install(TARGETS ${_SCAR_INSTALL_TARGETS}

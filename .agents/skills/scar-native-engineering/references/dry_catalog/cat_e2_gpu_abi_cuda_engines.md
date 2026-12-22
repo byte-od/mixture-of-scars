@@ -1,6 +1,6 @@
 # Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`37` Estado 1 + `20` Estado 2 = `57` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`79` Estado 1 + `20` Estado 2 = `99` símbolos (`0` Estado 3)**
 
 ## Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
@@ -43,7 +43,49 @@
 | `ScarGpuQw4ScacheParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `80B` passo `SCache MH` $\mathcal{O}(1)$ transplantado (`W_fast` + `SlidingRing` + `Pinned Sinks` + `BiorthDualWheel` LOO + fase `SO(2)` + `ring_beta`, `scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
 | `ScarGpuQw4ElemParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `32B` unificada para `2^E` RMS, porta $C^1$, residual, acumulação MoE e acabamento SCache (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
 | `ScarGpuMoeGemmChunk` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `16B` descritor de micro-chunk MoE (`slot_idx`, `start_assign`, `t_cnt`, `flags`) emitido por `k_qw4_moe_group_sort` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
-| `ScarGpuMoeGroupSortParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `48B` parâmetros de agrupamento bitônico GPU-side + geração de `ScarGpuIndirectArgs[7]` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `ScarGpuMoeGroupSortParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `48B` parâmetros de agrupamento bitônico GPU-side + geração de `ScarGpuIndirectArgs[7]` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm` + `scar_qw4_cuda.cu`) |
+| `SCAR_QW4_ELEM_MODE_RMS_2E` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `0u` de `k_qw4_elem_op` (`2^E` RMS, `MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_ELEM_MODE_C1_GATE_MUL` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `1u` de `k_qw4_elem_op` (porta $C^1$ MoE, `MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_ELEM_MODE_RES_ADD` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `2u` de `k_qw4_elem_op` (soma residual HC, `MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_ELEM_MODE_MOE_ACCUM` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `3u` de `k_qw4_elem_op` (acumulação Top-K + shared, `MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_ELEM_MODE_HC_COLLAPSE` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `4u` de `k_qw4_elem_op` (colapso médio HC, `MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_ELEM_MODE_SCACHE_FINISH` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `5u` de `k_qw4_elem_op` (injeção `.uscar` + porta Q, `MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_ELEM_MODE_HC_CONTRACT` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `6u` de `k_qw4_elem_op` (contração $2^E$ HC, `MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_ELEM_MODE_QSA_DEINTERLEAVE` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `7u` de `k_qw4_elem_op` (deinterleave Q+gate, `MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_ELEM_MODE_USCAR_CAP_OBS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `8u` de `k_qw4_elem_op` (captura Online RRR, `MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_ENGRAM_FLAG_HAS_CONV` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x01u` de `ScarGpuEngramFuseParams.flags` (`Metal` + `MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_ENGRAM_FLAG_HAS_NORM_KEY` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x02u` de `ScarGpuEngramFuseParams.flags` (`Metal` + `MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_ENGRAM_FLAG_HAS_NORM_QUERY` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x04u` de `ScarGpuEngramFuseParams.flags` (`Metal` + `MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_ENGRAM_FLAG_HAS_NORM_CONV` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x08u` de `ScarGpuEngramFuseParams.flags` (`Metal` + `MSL` + `CUDA`, Step 2B) |
+| `scar_qw4_validate_and_build_routed_slot` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Validador Law-1 e construtor único de `ScarGpuMoeExpertSlot` (`Metal` + `CUDA`, Step 2B) |
+| `ScarQw4CudaEngine` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Handle opaco do motor NVIDIA CUDA residente em HBM (Step 2B) |
+| `ScarQw4CudaStats` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Telemetria de dispositivo/VRAM do motor CUDA (Step 2B) |
+| `scar_qw4_backend_init_cuda` | `native/include/scar_qw4_agent.h` | C11 / C++20 / CUDA | Inicializador de vtable `ScarQw4BackendOps` para `ScarQw4CudaEngine` (Step 2B) |
+| `scar_qw4_cuda_is_available` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Sondagem de dispositivo NVIDIA CUDA ativo (Step 2B) |
+| `scar_qw4_cuda_block_gemv_f32` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Block-GEMV `SC2DSCAR v2` standalone em CUDA (Step 2B) |
+| `scar_qw4_cuda_open` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Abertura fail-closed + upload HBM em chunks 64 MiB (Step 2B) |
+| `scar_qw4_cuda_close` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Liberação completa de buffers CUDA, pinned host & mmaps (Step 2B) |
+| `scar_qw4_cuda_reset_state` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Reset O(1) de estado recorrente CUDA (Step 2B) |
+| `scar_qw4_cuda_clear_recent_tokens` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Limpeza exclusiva do anel anti-loop em CUDA (Step 2B) |
+| `scar_qw4_cuda_get_info` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Consulta `ScarQw4ModelInfo` do motor CUDA (Step 2B) |
+| `scar_qw4_cuda_state_bytes` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Bytes persistentes O(1) do motor CUDA (Step 2B) |
+| `scar_qw4_cuda_get_stats` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Consulta `ScarQw4CudaStats` (Step 2B) |
+| `scar_qw4_cuda_get_bpe` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | View `SCARBPE1` associada ao motor CUDA (Step 2B) |
+| `scar_qw4_cuda_step_token_ex` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Passo single-token Zero-Sync com flags em CUDA (Step 2B) |
+| `scar_qw4_cuda_step_token` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Passo single-token padrão em CUDA (Step 2B) |
+| `scar_qw4_cuda_prefill_tokens` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Prefill em lotes `B <= 128` Zero-Sync em CUDA (Step 2B) |
+| `scar_qw4_cuda_gdpr_wipe_0x00` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Apagamento cirúrgico `< 1 ms` GDPR `0x00` host+VRAM (Step 2B) |
+| `scar_qw4_cuda_uscar_remember_tokens` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Cunhagem Online RRR `.uscar v2` + sync HBM em CUDA (Step 2B) |
+| `scar_qw4_cuda_uscar_drain_biorth` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Drain Biorth -> `.uscar v2` + sync HBM em CUDA (Step 2B) |
+| `scar_qw4_cuda_uscar_get_stats` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Estatísticas `.uscar v2` no motor CUDA (Step 2B) |
+| `scar_qw4_cuda_set_readout_params` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Ajuste dinâmico de `inv_temp`/`vacuum_kappa`/`anti_loop_pen` CUDA (Step 2B) |
+| `scar_qw4_cuda_state_geom_hash` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Hash geométrico cross-backend `SCARQW4S v1` em CUDA (Step 2B) |
+| `scar_qw4_cuda_uscar_fingerprint` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Fingerprint `.uscar v2` em CUDA (Step 2B) |
+| `scar_qw4_cuda_state_snapshot_bytes` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Tamanho exato de snapshot `SCARQW4S v1` em CUDA (Step 2B) |
+| `scar_qw4_cuda_save_state_mem` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Snapshot binário `SCARQW4S v1` em RAM via D2H staging (Step 2B) |
+| `scar_qw4_cuda_load_state_mem` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Restauração transacional `SCARQW4S v1` em RAM via H2D staging (Step 2B) |
+| `scar_qw4_cuda_save_state_file` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Snapshot binário atômico `SCARQW4S v1` em disco em CUDA (Step 2B) |
+| `scar_qw4_cuda_load_state_file` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Restauração transacional `SCARQW4S v1` de disco em CUDA (Step 2B) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

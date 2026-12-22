@@ -17,7 +17,7 @@ CUDA_ARCH_FLAGS   ?= -gencode arch=compute_75,code=sm_75 -gencode arch=compute_8
 # Phase 2b (9dc8068): splitting monolithic Stage-8A QKV bwd eliminated the CUDA 13.0 ptxas sm_120 -O3 R_odd->RZ bug
 # (118/118 bare PASS + 0-hazard racecheck + 3.07x speedup on RTX PRO 6000 Blackwell). Override with PTXAS_SM120_FLAGS='-Xptxas -O0' only for debug.
 PTXAS_SM120_FLAGS ?=
-NVCCFLAGS := -std=c++20 -O3 --expt-relaxed-constexpr $(CUDA_ARCH_FLAGS) $(PTXAS_SM120_FLAGS) $(INCLUDES)
+NVCCFLAGS := -std=c++20 -O3 --expt-relaxed-constexpr --fmad=false $(CUDA_ARCH_FLAGS) $(PTXAS_SM120_FLAGS) $(INCLUDES)
 
 ifeq ($(UNAME_M),x86_64)
     CFLAGS_BASE += -mavx2 -mfma
@@ -59,6 +59,9 @@ C99_SRCS := \
 CUDA_SRCS := \
     src/cuda/scar_scientific_cuda.cu
 
+QW4_CUDA_SRCS := \
+    src/cuda/scar_qw4_cuda.cu
+
 C99_HDRS   := $(wildcard include/*.h include/*.inc)
 TEST_HDRS  := $(C99_HDRS) tests/scar_test_common.h tests/scar_qw4_test_fixture.h
 METAL_HDRS := $(C99_HDRS) src/metal/scar_metal_loader.h
@@ -93,10 +96,16 @@ endif
 CUDA_TARGETS := \
     $(BUILD)/libscar_scientific_cuda.so
 
+QW4_CUDA_TARGETS := \
+    $(BUILD)/libscar_qw4_cuda.so \
+    $(BUILD)/scar-qw4-infer_cuda \
+    $(BUILD)/scar-qw4-serve_cuda \
+    $(BUILD)/test_qw4_cuda
+
 # Atomic fresh-inode executable installation (prevents XNU arm64 SIGKILL / Linux ETXTBSY)
 INSTALL_BIN_ATOMIC = if ! cmp -s $(1) $(2) 2>/dev/null; then cp -p $(1) $(2).tmp.$$$$ && mv -f $(2).tmp.$$$$ $(2); fi
 
-.PHONY: all c99 metal cuda test_c99 test_metal test_cuda clean
+.PHONY: all c99 metal cuda qw4-cuda test_c99 test_metal test_cuda test_qw4_cuda clean
 
 ifeq ($(UNAME_S),Darwin)
 all: metal
@@ -203,9 +212,23 @@ endif
 endif
 
 $(BUILD)/libscar_scientific_cuda.so: $(CUDA_SRCS) $(CUDA_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
-	$(NVCC) $(NVCCFLAGS) --compiler-options '-fPIC' -shared $(CUDA_SRCS) -L$(BUILD) -lscar_codec -Xlinker -soname -Xlinker libscar_scientific_cuda.so -Xlinker -rpath -Xlinker '$$ORIGIN' -o $@
+	$(NVCC) $(NVCCFLAGS) --compiler-options '-fPIC -ffp-contract=off' -shared $(CUDA_SRCS) -L$(BUILD) -lscar_codec -Xlinker -soname -Xlinker libscar_scientific_cuda.so -Xlinker -rpath -Xlinker '$$ORIGIN' -o $@
 
-cuda: $(C99_TARGETS) $(CUDA_TARGETS)
+$(BUILD)/libscar_qw4_cuda.so: $(QW4_CUDA_SRCS) $(CUDA_HDRS) $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(NVCC) $(NVCCFLAGS) --compiler-options '-fPIC -ffp-contract=off' -shared $(QW4_CUDA_SRCS) -L$(BUILD) -lscar_codec -Xlinker -soname -Xlinker libscar_qw4_cuda.so -Xlinker -rpath -Xlinker '$$ORIGIN' -o $@
+
+$(BUILD)/scar-qw4-infer_cuda: tools/scar_qw4_infer.c tools/scar_qw4_tool_common.h $(C99_HDRS) $(BUILD)/libscar_qw4_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_CUDA=1 tools/scar_qw4_infer.c $(BUILD)/libscar_qw4_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+
+$(BUILD)/scar-qw4-serve_cuda: tools/scar_qw4_serve.c tools/scar_qw4_tool_common.h $(C99_HDRS) $(BUILD)/libscar_qw4_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_CUDA=1 tools/scar_qw4_serve.c $(BUILD)/libscar_qw4_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+
+$(BUILD)/test_qw4_cuda: tests/test_qw4_cuda.c $(TEST_HDRS) $(BUILD)/libscar_qw4_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) | $(BUILD)
+	$(CC) $(CFLAGS_BASE) -DSCAR_HAS_CUDA=1 tests/test_qw4_cuda.c $(BUILD)/libscar_qw4_cuda.so $(BUILD)/libscar_codec.$(SHARED_EXT) $(RPATH_FLAG) -o $@ $(HOST_LIBS)
+
+qw4-cuda: $(BUILD)/libscar_codec.$(SHARED_EXT) $(QW4_CUDA_TARGETS)
+
+cuda: $(C99_TARGETS) $(CUDA_TARGETS) $(QW4_CUDA_TARGETS)
 	@$(call INSTALL_BIN_ATOMIC,$(BUILD)/scar_lean_cpu,$(BUILD)/scar_lean)
 
 ifeq ($(UNAME_S),Darwin)
@@ -225,8 +248,13 @@ test_metal: metal
 	/usr/bin/lockf -k /tmp/scar_mps_gpu.lock $(BUILD)/test_metal_phase1
 	/usr/bin/lockf -k /tmp/scar_mps_gpu.lock $(BUILD)/test_scar_scientific_adversarial
 
-test_cuda: cuda
-	@echo "[INFO] Built libscar_scientific_cuda.so (Open-Core Scientific ScarCodec CUDA)."
+test_qw4_cuda: qw4-cuda
+	SCAR_TEST_BIN_DIR=$(BUILD) $(BUILD)/test_qw4_cuda
+	$(BUILD)/scar-qw4-infer_cuda --self-test
+	$(BUILD)/scar-qw4-serve_cuda --self-test
+
+test_cuda: cuda test_qw4_cuda
+	@echo "[INFO] Verified libscar_scientific_cuda.so + libscar_qw4_cuda.so (Open-Core CUDA)."
 
 clean:
 	rm -rf $(BUILD)

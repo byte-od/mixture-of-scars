@@ -198,6 +198,7 @@ size_t scar_qw4_pack_moe_slab_to_buf(
 );
 
 int scar_qw4_validate_moe_slab(const uint8_t* slab_ptr, size_t slab_len, ScarMoeSlabHeaderV1* out_hdr);
+int scar_qw4_validate_raw_tensor_bytes(const uint8_t* ptr, size_t byte_len, uint32_t rows, uint32_t cols, uint32_t kind);
 int scar_qw4_view_bind(const uint8_t* base, size_t byte_len, int verify_crc, ScarQw4View* out_view);
 int scar_qw4_view_get_desc(const ScarQw4View* view, uint32_t idx, ScarQw4TensorDescV1* out_desc);
 int scar_qw4_view_find_tensor(const ScarQw4View* view, uint32_t tensor_id, ScarQw4TensorDescV1* out_desc);

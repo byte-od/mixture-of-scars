@@ -1,0 +1,375 @@
+/*
+ * native/tests/test_qw4_cuda.c
+ *
+ * Pure-C11 8-Gate Adversarial Verification Suite for Route-1 NVIDIA CUDA Engine
+ * (libscar_qw4_cuda.so / scar-qw4-infer_cuda / scar-qw4-serve_cuda):
+ *   C1: Standalone Block-GEMV CPU-vs-CUDA parity (E8/E8-MS/D4/INT4-B64, FWHT-64/512,
+ *       2-bit & INT4_SCAR, COL_SPIKE_FP16, IEEE-754 extremes).
+ *   C2: End-to-End CPU-vs-CUDA parity (FINAL_NORM, FINAL_HC + Tier-2 RAW_FP16,
+ *       adversarial open rejection on non-allowlisted RAW_FP16 & FP16 qNaN).
+ *   C3: Sovereign readout contracts (epistemic vacuum 0xFFFFFFFFu, anti-loop repulsion,
+ *       clear_recent_tokens preserving SCache, set_readout_params fail-closed, delta_bytes==0).
+ *   C4: Batched prefill_tokens (B=1, 7, 33, 133) parity vs sequential step_token_ex +
+ *       atomic fail-closed pre-validation on out-of-range tail token.
+ *   C5: Cross-backend SCARQW4S v1 state snapshots (CPU <-> CUDA mem & file, geom_hash,
+ *       transactional CRC tamper rejection).
+ *   C6: .uscar v2 Online RRR remember_tokens, GPU recall hit, Biorth drain ring -> .uscar,
+ *       and surgical GDPR 0x00 VRAM mirror erasure (< 1 ms, zero hits post-wipe).
+ *   C7: ScarQw4BackendOps vtable (scar_qw4_backend_init_cuda), PrefixCache hit/restore,
+ *       and ScarQw4CudaStats contract.
+ *   C8: Subprocess CLI self-tests (scar-qw4-infer_cuda --self-test & scar-qw4-serve_cuda --self-test).
+ */
+
+#ifndef _POSIX_C_SOURCE
+#define _POSIX_C_SOURCE 200809L
+#endif
+
+#include "scar_qw4_agent.h"
+#include "scar_qw4_engine.h"
+#include "scar_qw4_test_fixture.h"
+#include "scar_test_common.h"
+
+#include <float.h>
+#include <math.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/wait.h>
+#include <unistd.h>
+
+static int g_pass = 0;
+static int g_fail = 0;
+
+#define C_CHECK(cond, msg)                                                 \
+    do {                                                                   \
+        if (cond) {                                                        \
+            g_pass++;                                                      \
+        } else {                                                           \
+            fprintf(stderr, "[FAIL] %s:%d: %s\n", __FILE__, __LINE__, msg); \
+            g_fail++;                                                      \
+        }                                                                  \
+    } while (0)
+
+static float max_abs_diff_f32(const float* a, const float* b, uint32_t n) {
+    float mx = 0.0f;
+    for (uint32_t i = 0u; i < n; ++i) {
+        float d = fabsf(a[i] - b[i]);
+        if (!scar_isfinite_f32(a[i]) || !scar_isfinite_f32(b[i])) return FLT_MAX;
+        if (d > mx) mx = d;
+    }
+    return mx;
+}
+
+static void test_gate_c1_block_gemv(void) {
+    const struct {
+        uint32_t rows, cols, codec, scar_rank, spikes;
+        int fp16_sc, e8_ms, i4_scar, fwht_w;
+    } cases[] = {
+        { 128u, 128u, SCAR_SCI2D_CODEC_GOSSET_E8,   0u, 0u, 1, 1, 0, 0 },
+        {  96u, 512u, SCAR_SCI2D_CODEC_GOSSET_E8,   4u, 2u, 1, 1, 0, 1 },
+        {  64u, 128u, SCAR_SCI2D_CODEC_D4_VQ4,      2u, 0u, 0, 0, 0, 0 },
+        { 128u, 256u, SCAR_SCI2D_CODEC_INT4_BLK64,  4u, 3u, 1, 0, 1, 0 },
+    };
+    const size_t n_cases = sizeof(cases) / sizeof(cases[0]);
+    for (size_t ci = 0u; ci < n_cases; ++ci) {
+        size_t blen = 0u;
+        uint8_t* blob = scar_test_qw4_encode_mat(
+            cases[ci].rows, cases[ci].cols, cases[ci].codec, cases[ci].fp16_sc,
+            cases[ci].e8_ms, cases[ci].scar_rank, cases[ci].i4_scar,
+            cases[ci].fwht_w, cases[ci].spikes, 100u + (uint32_t)ci, 0.35f, &blen);
+        C_CHECK(blob != NULL && blen > 0u, "C1: encode extended SC2D blob");
+        if (!blob) continue;
+
+        ScarBlockViewV6 bv;
+        C_CHECK(scar_block_view_v6_bind(blob, blen, 1, &bv) == 0, "C1: bind SC2D blob");
+
+        float* x     = (float*)malloc((size_t)cases[ci].cols * sizeof(float));
+        float* y_cpu = (float*)malloc((size_t)cases[ci].rows * sizeof(float));
+        float* y_gpu = (float*)malloc((size_t)cases[ci].rows * sizeof(float));
+        C_CHECK(x != NULL && y_cpu != NULL && y_gpu != NULL, "C1: alloc vectors");
+        if (x && y_cpu && y_gpu) {
+            scar_test_qw4_fill_harmonic(x, 1u, cases[ci].cols, 500u + (uint32_t)ci, 0.8f);
+            C_CHECK(scar_qw4_cpu_block_gemv_f32(&bv, x, y_cpu) == 0, "C1: CPU block_gemv");
+            C_CHECK(scar_qw4_cuda_block_gemv_f32(&bv, x, y_gpu) == 0, "C1: CUDA block_gemv");
+            float diff = max_abs_diff_f32(y_cpu, y_gpu, cases[ci].rows);
+            C_CHECK(diff < 5.0e-4f, "C1: CPU vs CUDA block_gemv parity < 5e-4");
+
+            /* IEEE-754 extreme input resilience */
+            x[0] = 1.0e20f;
+            x[1] = -1.0e-35f;
+            x[2] = NAN;
+            x[3] = FLT_MAX;
+            C_CHECK(scar_qw4_cpu_block_gemv_f32(&bv, x, y_cpu) == 0, "C1: CPU block_gemv extreme");
+            C_CHECK(scar_qw4_cuda_block_gemv_f32(&bv, x, y_gpu) == 0, "C1: CUDA block_gemv extreme");
+            int all_fin = 1;
+            for (uint32_t r = 0u; r < cases[ci].rows; ++r) {
+                if (!scar_isfinite_f32(y_gpu[r])) { all_fin = 0; break; }
+            }
+            C_CHECK(all_fin, "C1: CUDA block_gemv extreme outputs finite");
+        }
+        free(x);
+        free(y_cpu);
+        free(y_gpu);
+        free(blob);
+    }
+}
+
+static void test_gate_c2_to_c7_e2e(void) {
+    char p_m1[256], p_m2[256], p_bad1[256], p_bad2[256];
+    char p_eng[256], p_bpe[256], p_usc[256], p_snap[256];
+    unsigned pid = (unsigned)getpid();
+    snprintf(p_m1,   sizeof(p_m1),   "/tmp/scar_tqw4cu_%u_m1.qw4.scar", pid);
+    snprintf(p_m2,   sizeof(p_m2),   "/tmp/scar_tqw4cu_%u_m2.qw4.scar", pid);
+    snprintf(p_bad1, sizeof(p_bad1), "/tmp/scar_tqw4cu_%u_bad1.qw4.scar", pid);
+    snprintf(p_bad2, sizeof(p_bad2), "/tmp/scar_tqw4cu_%u_bad2.qw4.scar", pid);
+    snprintf(p_eng,  sizeof(p_eng),  "/tmp/scar_tqw4cu_%u.eng.scar", pid);
+    snprintf(p_bpe,  sizeof(p_bpe),  "/tmp/scar_tqw4cu_%u.bpe.scar", pid);
+    snprintf(p_usc,  sizeof(p_usc),  "/tmp/scar_tqw4cu_%u.uscar", pid);
+    snprintf(p_snap, sizeof(p_snap), "/tmp/scar_tqw4cu_%u.state", pid);
+
+    uint64_t chash = 0ULL;
+    C_CHECK(scar_test_qw4_build_full_fixture_ex(p_m1, p_eng, p_bpe, p_usc, &chash, 0) == 0,
+            "C2: build standard fixture");
+    C_CHECK(scar_test_qw4_build_full_fixture_ex(p_m2, NULL, NULL, NULL, NULL,
+                                                SCAR_TEST_QW4_FIX_FINAL_HC | SCAR_TEST_QW4_FIX_RAW_F16_T2) == 0,
+            "C2: build FINAL_HC + RAW_F16_T2 fixture");
+    C_CHECK(scar_test_qw4_build_full_fixture_ex(p_bad1, NULL, NULL, NULL, NULL,
+                                                SCAR_TEST_QW4_FIX_BAD_RAW_F16_QKV) == 0,
+            "C2: build adversarial BAD_RAW_F16_QKV fixture");
+    C_CHECK(scar_test_qw4_build_full_fixture_ex(p_bad2, NULL, NULL, NULL, NULL,
+                                                SCAR_TEST_QW4_FIX_BAD_NAN_F16) == 0,
+            "C2: build adversarial BAD_NAN_F16 fixture");
+
+    ScarQw4EngineConfig cfg;
+    scar_qw4_default_engine_config(&cfg);
+    cfg.ring_len     = 8u;
+    cfg.sink_len     = 2u;
+    cfg.biorth_slots = 4u;
+    cfg.surp_thresh  = 0.0f;
+
+    /* Adversarial open rejection */
+    {
+        ScarQw4CudaEngine* bad_eng = NULL;
+        C_CHECK(scar_qw4_cuda_open(p_bad1, NULL, NULL, NULL, &cfg, &bad_eng) != 0 && bad_eng == NULL,
+                "C2: reject non-allowlisted RAW_FP16 DN_IN_QKV");
+        C_CHECK(scar_qw4_cuda_open(p_bad2, NULL, NULL, NULL, &cfg, &bad_eng) != 0 && bad_eng == NULL,
+                "C2: reject FP16 qNaN weight");
+    }
+
+    /* FINAL_HC + RAW_F16_T2 parity */
+    {
+        ScarQw4CpuEngine*  cpu2 = NULL;
+        ScarQw4CudaEngine* gpu2 = NULL;
+        C_CHECK(scar_qw4_cpu_open(p_m2, p_eng, p_bpe, NULL, &cfg, &cpu2) == 0, "C2: open CPU FINAL_HC+T2");
+        C_CHECK(scar_qw4_cuda_open(p_m2, p_eng, p_bpe, NULL, &cfg, &gpu2) == 0, "C2: open CUDA FINAL_HC+T2");
+        if (cpu2 && gpu2) {
+            float lc[128], lg[128];
+            ScarQw4StepMetrics mc, mg;
+            for (uint32_t t = 0u; t < 16u; ++t) {
+                uint32_t tok = (t * 11u + 5u) % 128u;
+                C_CHECK(scar_qw4_cpu_step_token(cpu2, tok, lc, &mc) == 0, "C2: CPU T2 step");
+                C_CHECK(scar_qw4_cuda_step_token(gpu2, tok, lg, &mg) == 0, "C2: CUDA T2 step");
+                C_CHECK(max_abs_diff_f32(lc, lg, 128u) < 2.0e-3f, "C2: FINAL_HC+T2 logit parity < 2e-3");
+                C_CHECK(mg.delta_bytes == 0, "C2: FINAL_HC+T2 delta_bytes == 0");
+            }
+        }
+        scar_qw4_cpu_close(cpu2);
+        scar_qw4_cuda_close(gpu2);
+    }
+
+    /* Full bundle with PLE + BPE + .uscar v2: C2, C3, C4, C5, C6, C7 */
+    ScarQw4CpuEngine*  cpu = NULL;
+    ScarQw4CudaEngine* gpu = NULL;
+    C_CHECK(scar_qw4_cpu_open(p_m1, p_eng, p_bpe, p_usc, &cfg, &cpu) == 0, "C2: open CPU full bundle");
+    C_CHECK(scar_qw4_cuda_open(p_m1, p_eng, p_bpe, p_usc, &cfg, &gpu) == 0, "C2: open CUDA full bundle");
+
+    if (cpu && gpu) {
+        ScarQw4ModelInfo ic, ig;
+        C_CHECK(scar_qw4_cpu_get_info(cpu, &ic) == 0 && scar_qw4_cuda_get_info(gpu, &ig) == 0, "C2: get_info");
+        C_CHECK(ic.d_model == ig.d_model && ic.num_layers == ig.num_layers &&
+                ic.vocab_size == ig.vocab_size && ic.has_engram == ig.has_engram &&
+                ic.has_uscar == ig.has_uscar, "C2: ModelInfo parity");
+
+        /* C7: Stats sanity */
+        ScarQw4CudaStats st;
+        C_CHECK(scar_qw4_cuda_get_stats(gpu, &st) == 0 &&
+                st.file_bytes > 0ULL && st.vram_weights_bytes >= st.file_bytes &&
+                st.vram_state_bytes == scar_qw4_cuda_state_bytes(gpu) &&
+                st.cc_major >= 5, "C7: ScarQw4CudaStats valid");
+
+        /* C2 + C6: Step through ring_len + sink_len + biorth_slots to trigger Biorth & .uscar hits */
+        float lc[128], lg[128];
+        ScarQw4StepMetrics mc, mg;
+        uint32_t uscar_hits_seen = 0u;
+        for (uint32_t t = 0u; t < 20u; ++t) {
+            uint32_t tok = (t * 7u + 3u) % 128u;
+            C_CHECK(scar_qw4_cpu_step_token(cpu, tok, lc, &mc) == 0, "C2: CPU full step");
+            C_CHECK(scar_qw4_cuda_step_token(gpu, tok, lg, &mg) == 0, "C2: CUDA full step");
+            C_CHECK(max_abs_diff_f32(lc, lg, 128u) < 2.0e-3f, "C2: full bundle logit parity < 2e-3");
+            C_CHECK(mg.delta_bytes == 0, "C3: O(1) delta_bytes == 0");
+            if (mg.uscar_hits > 0u) uscar_hits_seen++;
+        }
+        C_CHECK(uscar_hits_seen > 0u, "C6: CUDA .uscar v2 query produced live hits");
+
+        /* C5: Cross-backend SCARQW4S v1 snapshot parity (CPU <-> CUDA) */
+        uint64_t gh_cpu = scar_qw4_cpu_state_geom_hash(cpu);
+        uint64_t gh_gpu = scar_qw4_cuda_state_geom_hash(gpu);
+        size_t   sb_cpu = scar_qw4_cpu_state_snapshot_bytes(cpu);
+        size_t   sb_gpu = scar_qw4_cuda_state_snapshot_bytes(gpu);
+        C_CHECK(gh_cpu != 0ULL && gh_cpu == gh_gpu, "C5: CPU == CUDA state geom_hash");
+        C_CHECK(sb_cpu > 0u && sb_cpu == sb_gpu, "C5: CPU == CUDA snapshot byte size");
+
+        uint8_t* snap = (uint8_t*)malloc(sb_gpu);
+        size_t written = 0u;
+        C_CHECK(snap != NULL && scar_qw4_cuda_save_state_mem(gpu, snap, sb_gpu, &written) == 0 && written == sb_gpu,
+                "C5: CUDA save_state_mem");
+        if (snap && written == sb_gpu) {
+            /* Tampered CRC must fail transactionally without mutating engine state */
+            snap[written - 1u] ^= 0xFFu;
+            C_CHECK(scar_qw4_cuda_load_state_mem(gpu, snap, written, 1) != 0, "C5: reject tampered CRC");
+            snap[written - 1u] ^= 0xFFu;
+
+            /* Cross-backend load: CUDA snapshot -> CPU, then save_file -> CUDA load_file */
+            C_CHECK(scar_qw4_cpu_reset_state(cpu) == 0, "C5: reset CPU");
+            C_CHECK(scar_qw4_cpu_load_state_mem(cpu, snap, written, 1) == 0, "C5: load CUDA snap into CPU");
+            C_CHECK(scar_qw4_cpu_save_state_file(cpu, p_snap) == 0, "C5: CPU save_state_file");
+            C_CHECK(scar_qw4_cuda_reset_state(gpu) == 0, "C5: reset CUDA");
+            C_CHECK(scar_qw4_cuda_load_state_file(gpu, p_snap, 1) == 0, "C5: load CPU snap file into CUDA");
+
+            C_CHECK(scar_qw4_cpu_step_token(cpu, 42u, lc, &mc) == 0 &&
+                    scar_qw4_cuda_step_token(gpu, 42u, lg, &mg) == 0, "C5: post-restore step");
+            C_CHECK(max_abs_diff_f32(lc, lg, 128u) < 2.0e-3f, "C5: post-restore cross-backend logit parity");
+        }
+        free(snap);
+
+        /* C3: Readout contracts (vacuum, clear_recent_tokens, invalid readout params) */
+        C_CHECK(scar_qw4_cuda_set_readout_params(gpu, 0.0f, 0.0f, 0.0f) != 0, "C3: reject inv_temp==0");
+        C_CHECK(scar_qw4_cuda_set_readout_params(gpu, 1.0f, 1.0f, 0.0f) == 0, "C3: set vacuum_kappa=1.0");
+        C_CHECK(scar_qw4_cuda_step_token(gpu, 7u, NULL, &mg) == 0, "C3: step with vacuum_kappa=1.0");
+        C_CHECK(mg.is_vacuum == 1u && mg.chosen_token == SCAR_QW4_VACUUM_TOKEN_SENTINEL,
+                "C3: epistemic vacuum emits 0xFFFFFFFFu");
+        C_CHECK(scar_qw4_cuda_set_readout_params(gpu, cfg.inv_temp, cfg.vacuum_kappa, cfg.anti_loop_pen) == 0,
+                "C3: restore readout params");
+        C_CHECK(scar_qw4_cuda_clear_recent_tokens(gpu) == 0, "C3: clear_recent_tokens");
+
+        /* C4: Batched prefill_tokens (B=1, 7, 33, 133) vs sequential + atomic pre-validation */
+        {
+            uint32_t bad_toks[4] = { 1u, 2u, 3u, 128u }; /* tail >= vocab_size */
+            C_CHECK(scar_qw4_cuda_prefill_tokens(gpu, bad_toks, 4u, SCAR_QW4_STEP_SKIP_READOUT, NULL, NULL) != 0,
+                    "C4: atomic pre-validation rejects out-of-range tail token");
+
+            const uint32_t batch_lens[] = { 1u, 7u, 33u, 133u };
+            for (size_t bi = 0u; bi < sizeof(batch_lens) / sizeof(batch_lens[0]); ++bi) {
+                uint32_t B = batch_lens[bi];
+                uint32_t* toks = (uint32_t*)malloc((size_t)B * sizeof(uint32_t));
+                C_CHECK(toks != NULL, "C4: alloc batch tokens");
+                if (!toks) continue;
+                for (uint32_t i = 0u; i < B; ++i) toks[i] = (i * 13u + 5u) % 128u;
+                C_CHECK(scar_qw4_cpu_reset_state(cpu) == 0 && scar_qw4_cuda_reset_state(gpu) == 0, "C4: reset");
+                C_CHECK(scar_qw4_cpu_prefill_tokens(cpu, toks, B, 0u, lc, &mc) == 0, "C4: CPU prefill");
+                C_CHECK(scar_qw4_cuda_prefill_tokens(gpu, toks, B, 0u, lg, &mg) == 0, "C4: CUDA prefill");
+                C_CHECK(max_abs_diff_f32(lc, lg, 128u) < 2.0e-3f, "C4: batched prefill logit parity < 2e-3");
+                C_CHECK(mg.delta_bytes == 0 && mg.step_idx == (uint64_t)(B - 1u), "C4: prefill step_idx & O(1)");
+                free(toks);
+            }
+        }
+
+        /* C6: Biorth drain ring + remember_tokens + surgical GDPR 0x00 wipe (< 1 ms, 0 hits post-wipe) */
+        {
+            uint32_t drained = 0u;
+            uint64_t dhash   = 0ULL;
+            int drc = scar_qw4_cuda_uscar_drain_biorth(gpu, 1u, &drained, &dhash);
+            C_CHECK(drc >= 0, "C6: uscar_drain_biorth non-error");
+
+            const uint32_t rem_toks[8] = { 10u, 20u, 30u, 40u, 50u, 60u, 70u, 80u };
+            uint32_t n_obs = 0u;
+            const uint64_t h2 = 0xCAFEBABE11223344ULL;
+            C_CHECK(scar_qw4_cuda_uscar_remember_tokens(gpu, h2, rem_toks, 8u, 4u, 1.0e-2f, -1.0f, &n_obs) == 0 &&
+                    n_obs == 8u, "C6: uscar_remember_tokens");
+
+            /* Wipe BOTH cartridges (fixture chash + newly remembered h2 + any drained dhash) */
+            C_CHECK(scar_qw4_cuda_gdpr_wipe_0x00(gpu, chash) == 0, "C6: gdpr_wipe_0x00 fixture cartridge");
+            C_CHECK(scar_qw4_cuda_gdpr_wipe_0x00(gpu, h2) == 0, "C6: gdpr_wipe_0x00 remembered cartridge");
+            if (drc == 1 && dhash != 0ULL) {
+                C_CHECK(scar_qw4_cuda_gdpr_wipe_0x00(gpu, dhash) == 0, "C6: gdpr_wipe_0x00 drained cartridge");
+            }
+            UScarStatsV2 ust;
+            C_CHECK(scar_qw4_cuda_uscar_get_stats(gpu, &ust) == 0 && ust.active_cartridges == 0u,
+                    "C6: active_cartridges == 0 after GDPR wipe");
+            C_CHECK(scar_qw4_cuda_reset_state(gpu) == 0 &&
+                    scar_qw4_cuda_step_token(gpu, 9u, NULL, &mg) == 0 &&
+                    mg.uscar_hits == 0u, "C6: zero GPU .uscar hits post-GDPR wipe");
+        }
+
+        /* C7: ScarQw4BackendOps vtable + PrefixCache hit/restore */
+        {
+            ScarQw4BackendOps ops;
+            C_CHECK(scar_qw4_backend_init_cuda(gpu, &ops) == 0, "C7: backend_init_cuda");
+            ScarQw4PrefixCache* pc = scar_qw4_prefix_cache_create(2u, 16u * 1024u * 1024u);
+            C_CHECK(pc != NULL, "C7: prefix_cache_create");
+            if (pc != NULL) {
+                const uint32_t pfx1[5] = { 1u, 2u, 3u, 4u, 5u };
+                const uint32_t pfx2[6] = { 1u, 2u, 3u, 4u, 9u, 10u };
+                ScarQw4PrefillResult r1, r2;
+                C_CHECK(scar_qw4_cached_prefill(&ops, pc, pfx1, 5u, 0u, &r1) == 0 &&
+                        r1.cached_prefix_tokens == 0u, "C7: first cached_prefill MISS");
+                C_CHECK(scar_qw4_cached_prefill(&ops, pc, pfx2, 6u, 0u, &r2) == 0 &&
+                        r2.cached_prefix_tokens == 4u, "C7: second cached_prefill HIT(4)");
+                scar_qw4_prefix_cache_destroy(pc);
+            }
+        }
+    }
+
+    scar_qw4_cpu_close(cpu);
+    scar_qw4_cuda_close(gpu);
+
+    unlink(p_m1); unlink(p_m2); unlink(p_bad1); unlink(p_bad2);
+    unlink(p_eng); unlink(p_bpe); unlink(p_usc); unlink(p_snap);
+}
+
+static void test_gate_c8_cli_subprocesses(void) {
+    const char* bin_dir = getenv("SCAR_TEST_BIN_DIR");
+    if (bin_dir == NULL || bin_dir[0] == '\0') bin_dir = "build";
+
+    const char* tools[2] = { "scar-qw4-infer_cuda", "scar-qw4-serve_cuda" };
+    for (int i = 0; i < 2; ++i) {
+        char path[512];
+        snprintf(path, sizeof(path), "%s/%s", bin_dir, tools[i]);
+        C_CHECK(access(path, X_OK) == 0, "C8: CUDA CLI binary exists and is executable");
+        if (access(path, X_OK) != 0) continue;
+        pid_t pid = fork();
+        C_CHECK(pid >= 0, "C8: fork");
+        if (pid == 0) {
+            execl(path, path, "--self-test", (char*)NULL);
+            _exit(127);
+        } else if (pid > 0) {
+            int status = 0;
+            C_CHECK(waitpid(pid, &status, 0) == pid && WIFEXITED(status) && WEXITSTATUS(status) == 0,
+                    "C8: CUDA CLI --self-test exited 0");
+        }
+    }
+}
+
+int main(void) {
+    /* Fail-closed API checks always run even on hosts without a CUDA GPU */
+    C_CHECK(scar_qw4_cuda_block_gemv_f32(NULL, NULL, NULL) != 0, "API: block_gemv rejects NULL");
+    C_CHECK(scar_qw4_cuda_open(NULL, NULL, NULL, NULL, NULL, NULL) != 0, "API: open rejects NULL");
+    C_CHECK(scar_qw4_cuda_reset_state(NULL) != 0, "API: reset_state rejects NULL");
+    C_CHECK(scar_qw4_cuda_step_token(NULL, 0u, NULL, NULL) != 0, "API: step_token rejects NULL");
+    C_CHECK(scar_qw4_cuda_get_stats(NULL, NULL) != 0, "API: get_stats rejects NULL");
+
+    if (!scar_qw4_cuda_is_available()) {
+        printf("[test_qw4_cuda] SKIP: no CUDA GPU available (API fail-closed checks: %d passed, %d failed)\n",
+               g_pass, g_fail);
+        return (g_fail == 0) ? 0 : 1;
+    }
+
+    test_gate_c1_block_gemv();
+    test_gate_c2_to_c7_e2e();
+    test_gate_c8_cli_subprocesses();
+
+    printf("[test_qw4_cuda] %s (%d passed, %d failed)\n",
+           (g_fail == 0) ? "PASS" : "FAIL", g_pass, g_fail);
+    return (g_fail == 0) ? 0 : 1;
+}

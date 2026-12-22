@@ -1,6 +1,6 @@
 # Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`156` Estado 1 + `25` Estado 2 = `181` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`167` Estado 1 + `25` Estado 2 = `192` símbolos (`0` Estado 3)**
 
 ## Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
@@ -163,6 +163,17 @@
 | `scar_core_qw4_scache_alpha_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Decaimento multi-escala $C^1$ por cabeça `h/H` do `SCache MH` (`scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal`) |
 | `scar_core_qw4_sat_inv_rms_2e_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Inverso da norma esférica $2^E$ com saturação zero-preserving (`sigma_0=1e-3`, FTZ/overflow-imune, C99 + Metal MSL Qw4) |
 | `scar_core_qw4_clamp_sal_decay_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Clamp canônico `[0.9f, 0.99999f]` de `sal_decay` Qw4 (`scar_qw4_validate_engine_config` + `scar_core_qw4_biorth_age_factor_f32`) |
+| `SCAR_QW4_EMPTY_EXP_SENTINEL` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Sentinela `-1000000` de expoente vazio em Block-GEMV/GEMM `2^E` (`Metal MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_EMPTY_EXP_FLOOR` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `-999999` separando expoentes reais de sentinela vazio (`Metal MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_RAW_ACT_NONE` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `0u` sem ativação em GEMV/GEMM FP16 bruto (`MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_RAW_ACT_C1_LOGISTIC` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `1u` ativação logística $C^1$ em GEMV/GEMM FP16 bruto (`MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_RAW_ACT_C1_X_LOGISTIC` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `2u` ativação $x \cdot \sigma_{C^1}(x)$ em GEMV/GEMM FP16 bruto (`MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_RAW_ACT_TWO_C1_LOGISTIC` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `3u` ativação $2 \cdot \sigma_{C^1}(x)$ em GEMV/GEMM FP16 bruto (`MSL` + `CUDA`, Step 2B) |
+| `scar_core_f32_bits_is_pos_finite` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Predicado IEEE-754 de float positivo finito (`>0 && finite`, `MSL` + `CUDA`, Step 2B) |
+| `scar_core_f32_bits_is_nonzero_finite` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Predicado IEEE-754 de float não-nulo finito (`!=0 && finite`, `MSL` + `CUDA`, Step 2B) |
+| `scar_core_qw4_fwht_inv_sqrt_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Fator exato $1/\sqrt{N}$ para FWHT-64/512/1024 (`MSL` + `CUDA`, Step 2B) |
+| `scar_core_qw4_apply_raw_act_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Aplicador único de ativação `SCAR_QW4_RAW_ACT_*` (`MSL` + `CUDA`, Step 2B) |
+| `scar_core_qw4_deltanet_gates_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Portas `DeltaNet` `alpha`/`beta` $C^1$ zero-`exp` (`C99` + `MSL` + `CUDA`, Step 2B) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

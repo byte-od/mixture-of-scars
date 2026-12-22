@@ -142,6 +142,71 @@ static inline int scar_qw4_backend_init_metal(ScarQw4MetalEngine* eng, ScarQw4Ba
     return 0;
 }
 
+/* Header-only CUDA vtable wrappers so libscar_codec stays 100% free of CUDA runtime deps. */
+static inline int scar_qw4_cuda_wrap_reset(void* c) { return scar_qw4_cuda_reset_state((ScarQw4CudaEngine*)c); }
+static inline int scar_qw4_cuda_wrap_clear_rec(void* c) { return scar_qw4_cuda_clear_recent_tokens((ScarQw4CudaEngine*)c); }
+static inline int scar_qw4_cuda_wrap_info(const void* c, ScarQw4ModelInfo* i) { return scar_qw4_cuda_get_info((const ScarQw4CudaEngine*)c, i); }
+static inline uint64_t scar_qw4_cuda_wrap_sbytes(const void* c) { return scar_qw4_cuda_state_bytes((const ScarQw4CudaEngine*)c); }
+static inline const ScarBpeView* scar_qw4_cuda_wrap_bpe(const void* c) { return scar_qw4_cuda_get_bpe((const ScarQw4CudaEngine*)c); }
+static inline int scar_qw4_cuda_wrap_step(void* c, uint32_t t, uint32_t f, float* l, ScarQw4StepMetrics* m) {
+    return scar_qw4_cuda_step_token_ex((ScarQw4CudaEngine*)c, t, f, l, m);
+}
+static inline int scar_qw4_cuda_wrap_prefill(void* c, const uint32_t* ids, uint32_t n, uint32_t f, float* l, ScarQw4StepMetrics* m) {
+    return scar_qw4_cuda_prefill_tokens((ScarQw4CudaEngine*)c, ids, n, f, l, m);
+}
+static inline int scar_qw4_cuda_wrap_readout(void* c, float it, float vk, float al) {
+    return scar_qw4_cuda_set_readout_params((ScarQw4CudaEngine*)c, it, vk, al);
+}
+static inline int scar_qw4_cuda_wrap_wipe(void* c, uint64_t h) { return scar_qw4_cuda_gdpr_wipe_0x00((ScarQw4CudaEngine*)c, h); }
+static inline int scar_qw4_cuda_wrap_remember(void* c, uint64_t h, const uint32_t* ids, uint32_t n,
+                                              uint16_t r, float lam, float kap, uint32_t* out_n) {
+    return scar_qw4_cuda_uscar_remember_tokens((ScarQw4CudaEngine*)c, h, ids, n, r, lam, kap, out_n);
+}
+static inline int scar_qw4_cuda_wrap_drain(void* c, uint32_t mb, uint32_t* out_d, uint64_t* out_h) {
+    return scar_qw4_cuda_uscar_drain_biorth((ScarQw4CudaEngine*)c, mb, out_d, out_h);
+}
+static inline int scar_qw4_cuda_wrap_uscar_stats(const void* c, UScarStatsV2* st) {
+    return scar_qw4_cuda_uscar_get_stats((const ScarQw4CudaEngine*)c, st);
+}
+static inline size_t scar_qw4_cuda_wrap_snap_sz(const void* c) { return scar_qw4_cuda_state_snapshot_bytes((const ScarQw4CudaEngine*)c); }
+static inline int scar_qw4_cuda_wrap_save_m(const void* c, uint8_t* d, size_t cap, size_t* w) {
+    return scar_qw4_cuda_save_state_mem((const ScarQw4CudaEngine*)c, d, cap, w);
+}
+static inline int scar_qw4_cuda_wrap_load_m(void* c, const uint8_t* s, size_t len, int vc) {
+    return scar_qw4_cuda_load_state_mem((ScarQw4CudaEngine*)c, s, len, vc);
+}
+static inline int scar_qw4_cuda_wrap_save_f(const void* c, const char* p) { return scar_qw4_cuda_save_state_file((const ScarQw4CudaEngine*)c, p); }
+static inline int scar_qw4_cuda_wrap_load_f(void* c, const char* p, int vc) { return scar_qw4_cuda_load_state_file((ScarQw4CudaEngine*)c, p, vc); }
+static inline uint64_t scar_qw4_cuda_wrap_geom_hash(const void* c) { return scar_qw4_cuda_state_geom_hash((const ScarQw4CudaEngine*)c); }
+static inline uint64_t scar_qw4_cuda_wrap_uscar_fp(const void* c) { return scar_qw4_cuda_uscar_fingerprint((const ScarQw4CudaEngine*)c); }
+
+static inline int scar_qw4_backend_init_cuda(ScarQw4CudaEngine* eng, ScarQw4BackendOps* out_ops) {
+    if (eng == NULL || out_ops == NULL) return -1;
+    memset(out_ops, 0, sizeof(*out_ops));
+    out_ops->ctx                  = eng;
+    out_ops->backend_name         = "cuda";
+    out_ops->reset_state          = scar_qw4_cuda_wrap_reset;
+    out_ops->clear_recent_tokens  = scar_qw4_cuda_wrap_clear_rec;
+    out_ops->get_info             = scar_qw4_cuda_wrap_info;
+    out_ops->state_bytes          = scar_qw4_cuda_wrap_sbytes;
+    out_ops->get_bpe              = scar_qw4_cuda_wrap_bpe;
+    out_ops->step_token_ex        = scar_qw4_cuda_wrap_step;
+    out_ops->prefill_tokens       = scar_qw4_cuda_wrap_prefill;
+    out_ops->set_readout_params   = scar_qw4_cuda_wrap_readout;
+    out_ops->gdpr_wipe_0x00       = scar_qw4_cuda_wrap_wipe;
+    out_ops->uscar_remember_tokens= scar_qw4_cuda_wrap_remember;
+    out_ops->uscar_drain_biorth   = scar_qw4_cuda_wrap_drain;
+    out_ops->uscar_get_stats      = scar_qw4_cuda_wrap_uscar_stats;
+    out_ops->state_snapshot_bytes = scar_qw4_cuda_wrap_snap_sz;
+    out_ops->save_state_mem       = scar_qw4_cuda_wrap_save_m;
+    out_ops->load_state_mem       = scar_qw4_cuda_wrap_load_m;
+    out_ops->save_state_file      = scar_qw4_cuda_wrap_save_f;
+    out_ops->load_state_file      = scar_qw4_cuda_wrap_load_f;
+    out_ops->state_geom_hash      = scar_qw4_cuda_wrap_geom_hash;
+    out_ops->uscar_fingerprint    = scar_qw4_cuda_wrap_uscar_fp;
+    return 0;
+}
+
 /* ============================================================================
  * 2. Bounded In-RAM O(1) SCARQW4S Prefix Snapshot Cache (LRU)
  * ============================================================================ */

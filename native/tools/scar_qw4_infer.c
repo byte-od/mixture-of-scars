@@ -161,6 +161,8 @@ static int qw4_run_self_test(void) {
         goto cleanup;
     }
 
+    int gpu_selftest_ran = 0;
+
     /* Verify Metal Zero-Copy parity when compiled with SCAR_HAS_METAL */
 #ifdef SCAR_HAS_METAL
     if (scar_qw4_metal_is_available()) {
@@ -221,9 +223,54 @@ static int qw4_run_self_test(void) {
         if (wrc != 0) { scar_qw4_cpu_close(cpu); goto cleanup; }
         printf("[scar-qw4-infer --self-test] PASS (CPU+Metal Zero-Copy cos=%.6f, delta_bytes=0, vacuum=0xFFFFFFFF, gdpr_wipe=%.3f ms)\n",
                cos_sim, w_ms);
-    } else
+        gpu_selftest_ran = 1;
+    }
 #endif
-    {
+
+    /* Verify NVIDIA CUDA parity when compiled with SCAR_HAS_CUDA */
+#ifdef SCAR_HAS_CUDA
+    if (!gpu_selftest_ran && scar_qw4_cuda_is_available()) {
+        ScarQw4CudaEngine* cu = NULL;
+        if (scar_qw4_cuda_open(p_model, NULL, NULL, p_uscar, &cfg, &cu) != 0) {
+            scar_qw4_cpu_close(cpu);
+            goto cleanup;
+        }
+        scar_qw4_cpu_reset_state(cpu);
+        float l_cpu[128], l_cu[128];
+        double min_cos = 1.0;
+        uint32_t ctok = 7u;
+        for (uint32_t st = 0u; st < 8u; ++st) {
+            ScarQw4StepMetrics mc, mg;
+            if (scar_qw4_cpu_step_token(cpu, ctok, l_cpu, &mc) != 0 ||
+                scar_qw4_cuda_step_token(cu, ctok, l_cu, &mg) != 0 ||
+                mg.delta_bytes != 0 ||
+                mc.chosen_token != mg.chosen_token) {
+                scar_qw4_cuda_close(cu);
+                scar_qw4_cpu_close(cpu);
+                goto cleanup;
+            }
+            double cs = scar_cosine_similarity_f32_f64(l_cpu, l_cu, (size_t)V);
+            if (cs < min_cos) min_cos = cs;
+            ctok = mc.chosen_token;
+        }
+        if (!(min_cos > 0.9999)) {
+            fprintf(stderr, "scar-qw4-infer --self-test: CUDA vs CPU 8-step min cosine %.6f < 0.9999\n", min_cos);
+            scar_qw4_cuda_close(cu);
+            scar_qw4_cpu_close(cpu);
+            goto cleanup;
+        }
+        double t0 = scar_monotonic_ms();
+        int wrc = scar_qw4_cuda_gdpr_wipe_0x00(cu, test_hash);
+        double w_ms = scar_monotonic_ms() - t0;
+        scar_qw4_cuda_close(cu);
+        if (wrc != 0) { scar_qw4_cpu_close(cpu); goto cleanup; }
+        printf("[scar-qw4-infer --self-test] PASS (CPU+CUDA HBM-Resident cos=%.6f, delta_bytes=0, vacuum=0xFFFFFFFF, gdpr_wipe=%.3f ms)\n",
+               min_cos, w_ms);
+        gpu_selftest_ran = 1;
+    }
+#endif
+
+    if (!gpu_selftest_ran) {
         double t0 = scar_monotonic_ms();
         int wrc = scar_qw4_cpu_gdpr_wipe_0x00(cpu, test_hash);
         double w_ms = scar_monotonic_ms() - t0;
@@ -279,7 +326,7 @@ static void qw4_print_usage(void) {
         "  --anti-loop <f32>        Generation-only presence repulsion penalty >= 0 (default: 0.0)\n"
         "  --so2-phase <u32>        Component-5 planar SO(2) phase dim: 0 or multiple of 64 (default: 64)\n"
         "  --ring-beta <f32>        SCache SlidingRing Tsallis-1.5 scale in (0,4] (default: 0.5)\n"
-        "  --backend <auto|metal|cpu> Execution backend (default: auto)\n"
+        "  --backend <auto|metal|cuda|cpu> Execution backend (default: auto)\n"
         "  --no-verify-crc          Skip full payload CRC32 at open (Law-1 checks remain)\n"
         "  --bench-o1 <steps>       Run N-step O(1) streaming benchmark (verifies delta_bytes==0)\n"
         "  --bench-prefill <tokens> Run N-token batched prompt prefill benchmark (verifies delta_bytes==0)\n"
@@ -354,6 +401,7 @@ int main(int argc, char** argv) {
     (void)te.ops.get_info(te.ops.ctx, &info);
     const ScarBpeView* bpe = te.ops.get_bpe(te.ops.ctx);
 
+    int banner_printed = 0;
 #ifdef SCAR_HAS_METAL
     if (te.use_metal) {
         ScarQw4MetalLruStats lru_st;
@@ -379,9 +427,27 @@ int main(int argc, char** argv) {
                    (unsigned long long)te.ops.state_bytes(te.ops.ctx));
         }
         (void)fflush(stdout);
-    } else
+        banner_printed = 1;
+    }
 #endif
-    {
+#ifdef SCAR_HAS_CUDA
+    if (!banner_printed && te.use_cuda) {
+        ScarQw4CudaStats cu_st;
+        memset(&cu_st, 0, sizeof(cu_st));
+        (void)scar_qw4_cuda_get_stats(te.cuda_eng, &cu_st);
+        printf("[scar-qw4-infer] backend=cuda dev=%d sm_%d%d weights_mb=%.1f vram_free_mb=%.1f/%.1f d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u sink=%u state_bytes=%llu\n",
+               cu_st.device_id, cu_st.cc_major, cu_st.cc_minor,
+               (double)cu_st.vram_weights_bytes / (1024.0 * 1024.0),
+               (double)cu_st.vram_free_bytes / (1024.0 * 1024.0),
+               (double)cu_st.vram_total_bytes / (1024.0 * 1024.0),
+               info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
+               info.moe_layers, info.hc_count, info.vocab_size, opts.cfg.ring_len, opts.cfg.biorth_slots, opts.cfg.sink_len,
+               (unsigned long long)te.ops.state_bytes(te.ops.ctx));
+        (void)fflush(stdout);
+        banner_printed = 1;
+    }
+#endif
+    if (!banner_printed) {
         printf("[scar-qw4-infer] backend=c99 d_model=%u layers=%u (dn=%u scache=%u moe=%u hc=%u) vocab=%u ring_len=%u biorth=%u sink=%u state_bytes=%llu\n",
                info.d_model, info.num_layers, info.deltanet_layers, info.scache_layers,
                info.moe_layers, info.hc_count, info.vocab_size, opts.cfg.ring_len, opts.cfg.biorth_slots, opts.cfg.sink_len,

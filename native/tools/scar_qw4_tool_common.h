@@ -86,8 +86,9 @@ static inline int scar_qw4_tool_parse_common_opt(
         o->backend_str = argv[*io_idx];
         if (strcmp(o->backend_str, "auto") != 0 &&
             strcmp(o->backend_str, "metal") != 0 &&
+            strcmp(o->backend_str, "cuda") != 0 &&
             strcmp(o->backend_str, "cpu") != 0) {
-            fprintf(stderr, "%s --backend must be auto|metal|cpu (got '%s')\n", prog_tag, o->backend_str);
+            fprintf(stderr, "%s --backend must be auto|metal|cuda|cpu (got '%s')\n", prog_tag, o->backend_str);
             return -1;
         }
         return 1;
@@ -153,8 +154,10 @@ static inline int scar_qw4_tool_parse_common_opt(
 
 typedef struct {
     int                 use_metal;
+    int                 use_cuda;
     ScarQw4CpuEngine*   cpu_eng;
     ScarQw4MetalEngine* mtl_eng;
+    ScarQw4CudaEngine*  cuda_eng;
     ScarQw4BackendOps   ops;
 } ScarQw4ToolEngine;
 
@@ -164,6 +167,12 @@ static inline void scar_qw4_tool_close_engine(ScarQw4ToolEngine* te) {
     if (te->mtl_eng != NULL) {
         scar_qw4_metal_close(te->mtl_eng);
         te->mtl_eng = NULL;
+    }
+#endif
+#ifdef SCAR_HAS_CUDA
+    if (te->cuda_eng != NULL) {
+        scar_qw4_cuda_close(te->cuda_eng);
+        te->cuda_eng = NULL;
     }
 #endif
     if (te->cpu_eng != NULL) {
@@ -239,6 +248,7 @@ static inline int scar_qw4_tool_open_engine(
     }
 
     int use_metal = 0;
+    int use_cuda  = 0;
 #ifdef SCAR_HAS_METAL
     if (strcmp(o->backend_str, "metal") == 0) {
         if (!scar_qw4_metal_is_available()) {
@@ -256,13 +266,42 @@ static inline int scar_qw4_tool_open_engine(
     }
 #endif
 
+#ifdef SCAR_HAS_CUDA
+    if (strcmp(o->backend_str, "cuda") == 0) {
+        if (!scar_qw4_cuda_is_available()) {
+            fprintf(stderr, "%s CUDA backend requested but no NVIDIA GPU available\n", prog_tag);
+            return -1;
+        }
+        use_cuda  = 1;
+        use_metal = 0;
+    } else if (strcmp(o->backend_str, "auto") == 0 && !use_metal) {
+        use_cuda = scar_qw4_cuda_is_available() ? 1 : 0;
+    }
+#else
+    if (strcmp(o->backend_str, "cuda") == 0) {
+        fprintf(stderr, "%s CUDA backend not compiled into this binary\n", prog_tag);
+        return -1;
+    }
+#endif
+
     out_te->use_metal = use_metal;
+    out_te->use_cuda  = use_cuda;
     if (use_metal) {
 #ifdef SCAR_HAS_METAL
         if (scar_qw4_metal_open(o->model_path, o->engram_path, o->bpe_path, o->uscar_path,
                                 &cfg, &out_te->mtl_eng) != 0 ||
             scar_qw4_backend_init_metal(out_te->mtl_eng, &out_te->ops) != 0) {
             fprintf(stderr, "%s failed to open Metal engine on '%s'\n", prog_tag, o->model_path);
+            scar_qw4_tool_close_engine(out_te);
+            return -1;
+        }
+#endif
+    } else if (use_cuda) {
+#ifdef SCAR_HAS_CUDA
+        if (scar_qw4_cuda_open(o->model_path, o->engram_path, o->bpe_path, o->uscar_path,
+                               &cfg, &out_te->cuda_eng) != 0 ||
+            scar_qw4_backend_init_cuda(out_te->cuda_eng, &out_te->ops) != 0) {
+            fprintf(stderr, "%s failed to open CUDA engine on '%s'\n", prog_tag, o->model_path);
             scar_qw4_tool_close_engine(out_te);
             return -1;
         }

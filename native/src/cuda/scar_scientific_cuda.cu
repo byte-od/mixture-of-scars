@@ -1113,9 +1113,6 @@ static int ensure_cuda_dev_luts(cudaStream_t stream, CudaSciDevLuts** out_slot) 
     std::lock_guard<std::mutex> lock(g_cuda_lut_mtx);
     CudaSciDevLuts* slot = &g_cuda_luts[dev_id];
     if (!slot->ready) {
-        const float (*h_e8)[8] = scar_get_canonical_e8_lut();
-        const float (*h_d4)[4] = scar_sci_get_default_d4_lut();
-        const float*  h_sg     = scar_sci_get_default_signs64();
         const size_t e8_bytes = 256u * 8u * sizeof(float);
         const size_t d4_bytes = 256u * 4u * sizeof(float);
         const size_t sg_bytes = 64u * sizeof(float);
@@ -1127,9 +1124,7 @@ static int ensure_cuda_dev_luts(cudaStream_t stream, CudaSciDevLuts** out_slot) 
             cudaMalloc(&t_d4, d4_bytes) != cudaSuccess ||
             cudaMalloc(&t_sg, sg_bytes) != cudaSuccess ||
             cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess ||
-            cudaMemcpyAsync(t_e8, h_e8, e8_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-            cudaMemcpyAsync(t_d4, h_d4, d4_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
-            cudaMemcpyAsync(t_sg, h_sg, sg_bytes, cudaMemcpyHostToDevice, stream) != cudaSuccess ||
+            scar_cuda_upload_sci_luts_async(t_e8, t_d4, t_sg, stream) != cudaSuccess ||
             cudaEventRecord(ev, stream) != cudaSuccess) {
             if (t_e8) cudaFree(t_e8);
             if (t_d4) cudaFree(t_d4);

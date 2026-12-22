@@ -3477,3 +3477,39 @@ int scar_qw4_drain_biorth_ring_to_uscar(
     free(y_mat);
     return rc;
 }
+
+/* Single-source Law-1 raw tensor byte-size + IEEE-754 finiteness validator (RAW_FP32 / RAW_FP16 / RAW_I64). */
+int scar_qw4_validate_raw_tensor_bytes(
+    const uint8_t* ptr,
+    size_t byte_len,
+    uint32_t rows,
+    uint32_t cols,
+    uint32_t kind
+) {
+    if (ptr == NULL || rows == 0u || cols == 0u) return -1;
+    uint64_t elem_bytes = 0ULL;
+    if (kind == SCAR_QW4_TKIND_RAW_FP32)      elem_bytes = 4ULL;
+    else if (kind == SCAR_QW4_TKIND_RAW_FP16) elem_bytes = 2ULL;
+    else if (kind == SCAR_QW4_TKIND_RAW_I64)  elem_bytes = 8ULL;
+    else return -1;
+
+    uint64_t rc = 0ULL, need = 0ULL;
+    if (scar_checked_mul_u64((uint64_t)rows, (uint64_t)cols, &rc) != 0 ||
+        scar_checked_mul_u64(rc, elem_bytes, &need) != 0 ||
+        !scar_u64_fits_size_t(need) ||
+        byte_len != (size_t)need) {
+        return -1;
+    }
+    if (kind == SCAR_QW4_TKIND_RAW_FP32) {
+        for (uint64_t i = 0ULL; i < rc; ++i) {
+            float v = scar_bits_to_f32(scar_ld_le32(ptr + (size_t)(i * 4ULL)));
+            if (!scar_isfinite_f32(v)) return -1;
+        }
+    } else if (kind == SCAR_QW4_TKIND_RAW_FP16) {
+        for (uint64_t i = 0ULL; i < rc; ++i) {
+            uint16_t h = scar_ld_le16(ptr + (size_t)(i * 2ULL));
+            if ((h & 0x7C00u) == 0x7C00u) return -1;
+        }
+    }
+    return 0;
+}
