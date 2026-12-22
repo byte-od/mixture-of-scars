@@ -1,6 +1,6 @@
 # Categoria F1 — Containers Core `mmap`, Validadores Lei 1, `.sfield.scar v9`/`SCARFD10`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F1`** · **`110` Estado 1 + `27` Estado 2 = `137` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F1`** · **`111` Estado 1 + `27` Estado 2 = `138` símbolos (`0` Estado 3)**
 
 ## Categoria F1 — Containers Core `mmap`, Validadores Lei 1, `.sfield.scar v9`/`SCARFD10`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
@@ -117,6 +117,7 @@
 | `scar_sfield_v9_reconcile_mh_presence` | `native/include/scar_operator_core.h` | C11 / C++20 / CUDA | Reconciliador fail-closed 1:1 de `SCAR_SFIELD_FLAG_SCACHE_MH` + geometria `d_bus==d_key==64*G` + `CYCLE_MEM_QKV(m)` (`M5.14b`, alignment-safe) |
 | `scar_promote_and_grow_v9_ex` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Expansão/promoção geodésica isométrica 7-eixos com `target_num_mem_stages` (`Gate Iso-MH4`, `M5.14b`) |
 | `scar_bv6_block_scale` | `native/include/scar_scientific_codec.h` | C11 / C++20 / CUDA | Leitor alignment-safe de escala por bloco `SC2DSCAR v2` (`FP16_SCALES` ou `FP32`, `scar_scientific_2d.c` + testes) |
+| `uscar_v2_compute_state_fingerprint` | `native/include/scar_api.h` | C11 / C++20 | Fingerprint 64-bit ao vivo sobre `UScarHeaderV2` + diretórios de buckets + metas (muda em todo wipe GDPR `0x00`/mint; `scar_uscar_v2.c` + C99 + Metal) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

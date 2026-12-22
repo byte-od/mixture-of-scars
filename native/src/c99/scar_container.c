@@ -141,6 +141,121 @@ uint32_t scar_crc32_compute(const void* data, size_t len, uint32_t seed) {
  * 2. POSIX Zero-Copy Mmap Helper
  * ============================================================================ */
 
+int scar_dst_path_reject_nonreg(const char* dst_path) {
+    if (dst_path == NULL || dst_path[0] == '\0') return -1;
+    struct stat st;
+    if (lstat(dst_path, &st) == 0 && !S_ISREG(st.st_mode)) {
+        return -1; /* Reject existing symlinks, directories, FIFOs before atomic writes (Law 10) */
+    }
+    return 0;
+}
+
+int scar_read_exact_fd(int fd, void* dst, size_t len) {
+    if (fd < 0 || (len > 0u && dst == NULL)) return -1;
+    uint8_t* p = (uint8_t*)dst;
+    size_t got = 0u;
+    while (got < len) {
+        ssize_t n = read(fd, p + got, len - got);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (n == 0) return -1; /* unexpected EOF */
+        got += (size_t)n;
+    }
+    return 0;
+}
+
+int scar_verify_eof_fd(int fd) {
+    if (fd < 0) return -1;
+    uint8_t extra = 0u;
+    ssize_t eof_r = 0;
+    do {
+        eof_r = read(fd, &extra, 1u);
+    } while (eof_r < 0 && errno == EINTR);
+    return (eof_r == 0) ? 0 : -1;
+}
+
+int scar_open_regular_nofollow_at_fd(
+    int dir_fd,
+    const char* rel_name,
+    int require_single_link,
+    uint64_t* out_size
+) {
+    if (out_size != NULL) *out_size = 0ULL;
+    if (rel_name == NULL || rel_name[0] == '\0') return -1;
+    struct stat lst;
+    if (fstatat(dir_fd, rel_name, &lst, AT_SYMLINK_NOFOLLOW) != 0 || !S_ISREG(lst.st_mode)) return -1;
+    if (require_single_link && lst.st_nlink != 1) return -1;
+    int oflags = O_RDONLY | O_NONBLOCK;
+#ifdef O_NOFOLLOW
+    oflags |= O_NOFOLLOW;
+#endif
+#ifdef O_CLOEXEC
+    oflags |= O_CLOEXEC;
+#endif
+    int fd = openat(dir_fd, rel_name, oflags);
+    if (fd < 0) return -1;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
+        st.st_dev != lst.st_dev || st.st_ino != lst.st_ino || st.st_size < 0 ||
+        (require_single_link && st.st_nlink != 1)) {
+        close(fd);
+        return -1;
+    }
+    int cur_fl = fcntl(fd, F_GETFL);
+    if (cur_fl < 0 || fcntl(fd, F_SETFL, cur_fl & ~O_NONBLOCK) != 0) {
+        close(fd);
+        return -1;
+    }
+    if (out_size != NULL) *out_size = (uint64_t)st.st_size;
+    return fd;
+}
+
+int scar_open_regular_nofollow_fd(const char* path, uint64_t* out_size) {
+    return scar_open_regular_nofollow_at_fd(AT_FDCWD, path, 0, out_size);
+}
+
+int scar_read_regular_file_bounded(
+    const char* path,
+    size_t min_bytes,
+    size_t max_bytes,
+    uint8_t** out_buf,
+    size_t* out_len
+) {
+    if (out_buf != NULL) *out_buf = NULL;
+    if (out_len != NULL) *out_len = 0u;
+    if (path == NULL || out_buf == NULL || out_len == NULL || min_bytes > max_bytes) return -1;
+    uint64_t sz64 = 0ULL;
+    int fd = scar_open_regular_nofollow_fd(path, &sz64);
+    if (fd < 0) return -1;
+    if (!scar_u64_fits_size_t(sz64) || sz64 < (uint64_t)min_bytes || sz64 > (uint64_t)max_bytes) {
+        close(fd);
+        return -1;
+    }
+    size_t sz = (size_t)sz64;
+    uint8_t* buf = (uint8_t*)malloc(sz > 0u ? sz : 1u);
+    if (buf == NULL) {
+        close(fd);
+        return -1;
+    }
+    if (sz > 0u && scar_read_exact_fd(fd, buf, sz) != 0) {
+        free(buf);
+        close(fd);
+        return -1;
+    }
+    /* Reject concurrent file growth: verify EOF immediately after expected bytes */
+    int eof_ok = scar_verify_eof_fd(fd);
+    close(fd);
+    if (eof_ok != 0) {
+        free(buf);
+        return -1;
+    }
+    *out_buf = buf;
+    *out_len = sz;
+    return 0;
+}
+
 int scar_open_regular_fd(const char* path, int writable, uint64_t* out_size) {
     if (out_size != NULL) {
         *out_size = 0ULL;

@@ -67,6 +67,7 @@ typedef struct {
     uint64_t state_bytes;      /* Total persistent O(1) state bytes allocated */
     int64_t  delta_bytes;      /* Change in persistent state bytes vs init (MUST == 0!) */
     uint64_t step_idx;         /* Monotonic token step index */
+    uint64_t batch_uscar_hits; /* Total .uscar v2 recall hits across all tokens in prefill batch (or == uscar_hits on 1-token step) */
 } ScarQw4StepMetrics;
 
 static inline void scar_qw4_default_engine_config(ScarQw4EngineConfig* cfg) {
@@ -420,6 +421,8 @@ int  scar_qw4_cpu_set_readout_params(
 );
 
 /* Strictly O(1) cross-backend binary state snapshot / restore (SCARQW4S v1, Law 1, transactional). */
+uint64_t scar_qw4_cpu_state_geom_hash(const ScarQw4CpuEngine* eng);
+uint64_t scar_qw4_cpu_uscar_fingerprint(const ScarQw4CpuEngine* eng);
 size_t scar_qw4_cpu_state_snapshot_bytes(const ScarQw4CpuEngine* eng);
 int    scar_qw4_cpu_save_state_mem(
     const ScarQw4CpuEngine* eng,
@@ -524,6 +527,8 @@ int  scar_qw4_metal_set_readout_params(
 );
 
 /* Strictly O(1) cross-backend binary state snapshot / restore (SCARQW4S v1, Law 1, transactional). */
+uint64_t scar_qw4_metal_state_geom_hash(const ScarQw4MetalEngine* eng);
+uint64_t scar_qw4_metal_uscar_fingerprint(const ScarQw4MetalEngine* eng);
 size_t scar_qw4_metal_state_snapshot_bytes(const ScarQw4MetalEngine* eng);
 int    scar_qw4_metal_save_state_mem(
     const ScarQw4MetalEngine* eng,

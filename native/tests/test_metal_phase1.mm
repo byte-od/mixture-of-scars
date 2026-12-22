@@ -7087,13 +7087,20 @@ int main(void) {
                                     }
                                 }
 
-                                /* 4. Metal backend vtable + ScarQw4PrefixCache hit check */
+                                /* 4. Metal backend vtable + ScarQw4PrefixCache hit + Wave A2 cross-backend geom/uscar_fp parity */
                                 bool pc_ok = ref_ok;
                                 if (pc_ok) {
+                                    uint64_t m_gh = scar_qw4_metal_state_geom_hash(ma1);
+                                    uint64_t c_gh = scar_qw4_cpu_state_geom_hash(ca1);
+                                    uint64_t m_fp = scar_qw4_metal_uscar_fingerprint(ma1);
+                                    uint64_t c_fp = scar_qw4_cpu_uscar_fingerprint(ca1);
                                     ScarQw4BackendOps mops;
                                     ScarQw4PrefixCache* mpc = scar_qw4_prefix_cache_create(2u, (uint64_t)m_sz * 2ULL);
                                     ScarQw4PrefillResult pf_a = {}, pf_b = {};
-                                    if (mpc == nullptr || scar_qw4_backend_init_metal(ma1, &mops) != 0 ||
+                                    if (m_gh == 0ULL || m_gh != c_gh || m_fp == 0ULL || m_fp != c_fp ||
+                                        mpc == nullptr || scar_qw4_backend_init_metal(ma1, &mops) != 0 ||
+                                        mops.state_geom_hash(mops.ctx) != m_gh ||
+                                        mops.uscar_fingerprint(mops.ctx) != m_fp ||
                                         scar_qw4_cached_prefill(&mops, mpc, a1_toks, 28u, 16u, &pf_a) != 0 ||
                                         pf_a.cached_prefix_tokens != 0u ||
                                         scar_qw4_cached_prefill(&mops, mpc, a1_toks, 32u, 16u, &pf_b) != 0 ||

@@ -23,19 +23,21 @@
 
 #include <stddef.h>
 #include <stdint.h>
+#include <string.h>
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define SCAR_QW4_PREFIX_CACHE_MAX_ENTRIES   16u
-#define SCAR_QW4_PREFIX_CACHE_MAX_TOKENS    65536u
-#define SCAR_QW4_AGENT_MAX_MESSAGES         128u
-#define SCAR_QW4_AGENT_MAX_TOOL_CALLS       32u
-#define SCAR_QW4_AGENT_MAX_STOP_STRINGS     8u
-#define SCAR_QW4_AGENT_DEFAULT_MAX_TOKENS   512u
-#define SCAR_QW4_AGENT_HARD_MAX_TOKENS      16384u
-#define SCAR_QW4_ZERO_TEMP_INV_TEMP_F32     16.0f /* High finite Tsallis-1.5 inv_temp (zero argmax!) */
+#define SCAR_QW4_PREFIX_CACHE_MAX_ENTRIES      16u
+#define SCAR_QW4_DISK_PREFIX_CACHE_MAX_ENTRIES 64u
+#define SCAR_QW4_DISK_PREFIX_CACHE_MAX_MB      16384u
+#define SCAR_QW4_AGENT_MAX_MESSAGES            128u
+#define SCAR_QW4_AGENT_MAX_TOOL_CALLS          32u
+#define SCAR_QW4_AGENT_MAX_STOP_STRINGS        8u
+#define SCAR_QW4_AGENT_DEFAULT_MAX_TOKENS      512u
+#define SCAR_QW4_AGENT_HARD_MAX_TOKENS         16384u
+#define SCAR_QW4_ZERO_TEMP_INV_TEMP_F32        16.0f /* High finite Tsallis-1.5 inv_temp (zero argmax!) */
 
 /* ============================================================================
  * 1. Backend-Agnostic Vtable (Zero #ifdef SCAR_HAS_METAL Sprawl in Consumers)
@@ -61,6 +63,8 @@ typedef struct {
     int      (*load_state_mem)(void* ctx, const uint8_t* src, size_t src_len, int verify_crc);
     int      (*save_state_file)(const void* ctx, const char* path);
     int      (*load_state_file)(void* ctx, const char* path, int verify_crc);
+    uint64_t (*state_geom_hash)(const void* ctx);
+    uint64_t (*uscar_fingerprint)(const void* ctx);
 } ScarQw4BackendOps;
 
 int scar_qw4_backend_init_cpu(ScarQw4CpuEngine* eng, ScarQw4BackendOps* out_ops);
@@ -90,9 +94,12 @@ static inline int scar_qw4_mtl_wrap_load_m(void* c, const uint8_t* s, size_t len
 }
 static inline int scar_qw4_mtl_wrap_save_f(const void* c, const char* p) { return scar_qw4_metal_save_state_file((const ScarQw4MetalEngine*)c, p); }
 static inline int scar_qw4_mtl_wrap_load_f(void* c, const char* p, int vc) { return scar_qw4_metal_load_state_file((ScarQw4MetalEngine*)c, p, vc); }
+static inline uint64_t scar_qw4_mtl_wrap_geom_hash(const void* c) { return scar_qw4_metal_state_geom_hash((const ScarQw4MetalEngine*)c); }
+static inline uint64_t scar_qw4_mtl_wrap_uscar_fp(const void* c) { return scar_qw4_metal_uscar_fingerprint((const ScarQw4MetalEngine*)c); }
 
 static inline int scar_qw4_backend_init_metal(ScarQw4MetalEngine* eng, ScarQw4BackendOps* out_ops) {
     if (eng == NULL || out_ops == NULL) return -1;
+    memset(out_ops, 0, sizeof(*out_ops));
     out_ops->ctx                  = eng;
     out_ops->backend_name         = "metal";
     out_ops->reset_state          = scar_qw4_mtl_wrap_reset;
@@ -109,6 +116,8 @@ static inline int scar_qw4_backend_init_metal(ScarQw4MetalEngine* eng, ScarQw4Ba
     out_ops->load_state_mem       = scar_qw4_mtl_wrap_load_m;
     out_ops->save_state_file      = scar_qw4_mtl_wrap_save_f;
     out_ops->load_state_file      = scar_qw4_mtl_wrap_load_f;
+    out_ops->state_geom_hash      = scar_qw4_mtl_wrap_geom_hash;
+    out_ops->uscar_fingerprint    = scar_qw4_mtl_wrap_uscar_fp;
     return 0;
 }
 
@@ -127,6 +136,12 @@ typedef struct {
     uint64_t misses;
     uint64_t evictions;
     uint64_t uscar_epoch;
+    uint32_t disk_max_entries;
+    uint32_t disk_active_entries;
+    uint64_t disk_max_bytes;
+    uint64_t disk_cur_bytes;
+    uint64_t disk_hits;
+    uint64_t disk_evictions;
 } ScarQw4PrefixCacheStats;
 
 typedef struct {
@@ -135,12 +150,32 @@ typedef struct {
     double   restore_ms;
     double   prefill_ms;
     ScarQw4StepMetrics last_metrics;
+    uint64_t total_uscar_hits;
 } ScarQw4PrefillResult;
 
 ScarQw4PrefixCache* scar_qw4_prefix_cache_create(uint32_t max_entries, uint64_t max_total_bytes);
 void scar_qw4_prefix_cache_destroy(ScarQw4PrefixCache* cache);
 void scar_qw4_prefix_cache_clear(ScarQw4PrefixCache* cache);
 void scar_qw4_prefix_cache_bump_uscar_epoch(ScarQw4PrefixCache* cache);
+int  scar_qw4_prefix_cache_attach_disk_dir(
+    ScarQw4PrefixCache* cache,
+    const char* dir_path,
+    uint32_t max_disk_entries,
+    uint64_t max_disk_bytes,
+    uint64_t expected_model_geom_hash,
+    uint64_t expected_uscar_fingerprint,
+    size_t expected_snap_len
+);
+/* Zeroizes & frees RAM snapshots + unlinks all persisted .qw4pfx & orphan .qw4tmp files in attached disk dir.
+ * Optionally bumps uscar_epoch and atomically updates expected_model_geom_hash & expected_uscar_fingerprint (post GDPR 0x00 wipe).
+ * Returns 0 on full erasure, -1 if any disk unlink failed or update_identity passed 0 geom_hash with disk attached. */
+int  scar_qw4_prefix_cache_purge(
+    ScarQw4PrefixCache* cache,
+    int bump_epoch,
+    int update_identity,
+    uint64_t new_model_geom_hash,
+    uint64_t new_uscar_fp
+);
 int  scar_qw4_prefix_cache_get_stats(const ScarQw4PrefixCache* cache, ScarQw4PrefixCacheStats* out_stats);
 
 /* Inserts or refreshes a verified SCARQW4S snapshot for exact token sequence tokens[0..n_tokens-1]. */
@@ -190,21 +225,30 @@ typedef struct {
     char* tool_calls_raw; /* Optional raw JSON array of assistant tool_calls */
 } ScarQw4ChatMessage;
 
+typedef enum {
+    SCAR_QW4_TOOL_CHOICE_AUTO     = 0,
+    SCAR_QW4_TOOL_CHOICE_NONE     = 1,
+    SCAR_QW4_TOOL_CHOICE_REQUIRED = 2,
+    SCAR_QW4_TOOL_CHOICE_NAMED    = 3
+} ScarQw4ToolChoiceMode;
+
 typedef struct {
-    ScarQw4ChatMessage* messages;
-    uint32_t            num_messages;
-    char*               tools_raw_json;   /* Optional raw JSON array from request "tools" */
-    char*               stop_strings[SCAR_QW4_AGENT_MAX_STOP_STRINGS];
-    uint32_t            num_stop_strings;
-    uint32_t            max_tokens;
-    int                 stream;
-    int                 enable_thinking;
-    int                 has_temperature;
-    float               temperature;
-    int                 has_vacuum_kappa;
-    float               vacuum_kappa;
-    int                 has_anti_loop;
-    float               anti_loop_pen;
+    ScarQw4ChatMessage*   messages;
+    uint32_t              num_messages;
+    char*                 tools_raw_json;   /* Optional raw JSON array from request "tools" */
+    ScarQw4ToolChoiceMode tool_choice_mode;
+    char*                 tool_choice_name; /* Non-NULL iff tool_choice_mode == SCAR_QW4_TOOL_CHOICE_NAMED */
+    char*                 stop_strings[SCAR_QW4_AGENT_MAX_STOP_STRINGS];
+    uint32_t              num_stop_strings;
+    uint32_t              max_tokens;
+    int                   stream;
+    int                   enable_thinking;
+    int                   has_temperature;
+    float                 temperature;
+    int                   has_vacuum_kappa;
+    float                 vacuum_kappa;
+    int                   has_anti_loop;
+    float                 anti_loop_pen;
 } ScarQw4ChatRequest;
 
 typedef struct {
@@ -237,6 +281,16 @@ int scar_qw4_parse_chat_request_json(
     size_t err_cap
 );
 
+/* Strictly parses POST /v1/scar/uscar/wipe JSON body: {"cartridge_hash": "0x..." | u64 (> 0)}.
+ * Rejects unknown/duplicate keys, 0, floats/exponents, overflow, and trailing bytes fail-closed. */
+int scar_qw4_parse_uscar_wipe_request_json(
+    const uint8_t* body,
+    size_t body_len,
+    uint64_t* out_cartridge_hash,
+    char* err_msg_opt,
+    size_t err_cap
+);
+
 /* Formats a ScarQw4ChatRequest into canonical Qwen4 ChatML UTF-8 prompt bytes (caller free()s *out_prompt).
  * If out_sys_prefix_bytes_opt != NULL, outputs byte offset right after the initial system(+tools) turn so
  * callers can tokenize & snapshot the shared system+tools prefix independently of user turns! */
@@ -245,6 +299,15 @@ int scar_qw4_format_chat_prompt(
     char** out_prompt,
     size_t* out_prompt_len,
     size_t* out_sys_prefix_bytes_opt
+);
+
+/* Full-control parser allowing callers (e.g. tool_choice == "none") to disable <tool_call> extraction. */
+int scar_qw4_parse_assistant_output_opts(
+    const char* raw_text,
+    size_t raw_len,
+    const char* tools_raw_json_opt,
+    int allow_tool_calls,
+    ScarQw4ParsedOutput* out_parsed
 );
 
 /* Parses raw assistant generation text into reasoning_content (<think>), structured tool_calls (<tool_call>,
@@ -282,6 +345,7 @@ typedef int (*ScarQw4StreamEmitFn)(
 typedef struct {
     int     in_think;
     int     in_tool_call;
+    int     ignore_tool_calls;
     uint8_t utf8_hold[4];
     size_t  utf8_hold_len;
     char    tag_hold[32];
@@ -289,6 +353,7 @@ typedef struct {
 } ScarQw4StreamDecoder;
 
 void scar_qw4_stream_decoder_init(ScarQw4StreamDecoder* dec, int starts_in_think);
+void scar_qw4_stream_decoder_init_ex(ScarQw4StreamDecoder* dec, int starts_in_think, int ignore_tool_calls);
 int  scar_qw4_stream_decoder_feed(
     ScarQw4StreamDecoder* dec,
     const uint8_t* raw_bytes,
@@ -305,7 +370,31 @@ int  scar_qw4_stream_decoder_finish(
 /* Maps an OpenAI temperature >= 0 onto a strictly finite positive Tsallis-1.5 inv_temp (zero argmax!). */
 float scar_qw4_map_temp_to_tsallis_inv_temp(float temperature);
 
-/* Builds complete OpenAI-compatible JSON response body (caller free()s *out_json). */
+typedef struct {
+    uint32_t prompt_tokens;
+    uint32_t cached_prefix_tokens;
+    uint32_t completion_tokens;
+    double   restore_ms;
+    double   prefill_ms;
+    double   decode_tps;
+    uint64_t scache_state_bytes;
+    int64_t  delta_bytes;
+    uint64_t uscar_hits;
+} ScarQw4UsageMetrics;
+
+/* Builds complete OpenAI-compatible JSON response body with full sovereign telemetry (caller free()s *out_json). */
+int scar_qw4_build_chat_response_json_ex(
+    const char* req_id,
+    const char* model_name,
+    uint64_t created_ts,
+    const ScarQw4ParsedOutput* parsed,
+    const char* finish_reason,
+    const ScarQw4UsageMetrics* usage,
+    char** out_json,
+    size_t* out_len
+);
+
+/* Legacy positional wrapper delegating to scar_qw4_build_chat_response_json_ex (uscar_hits = 0). */
 int scar_qw4_build_chat_response_json(
     const char* req_id,
     const char* model_name,

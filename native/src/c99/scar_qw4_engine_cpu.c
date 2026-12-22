@@ -1617,6 +1617,7 @@ static int qw4_cpu_build_state_bind(
         out_eb->eng_hdr_crc32     = eng->eng_view.hdr.hdr_crc32;
         out_eb->eng_payload_crc32 = eng->eng_view.hdr.payload_crc32;
     }
+    out_eb->uscar_fingerprint   = scar_qw4_cpu_uscar_fingerprint(eng);
     out_eb->dn_state_transposed = 1; /* C99 stores [nv, vd, kd] */
     out_eb->step_idx_ptr        = &eng->step_idx;
     out_eb->recent_len_ptr      = &eng->recent_len;
@@ -1676,6 +1677,26 @@ static int qw4_cpu_build_state_bind(
     }
     *out_layers = lbs;
     return 0;
+}
+
+uint64_t scar_qw4_cpu_uscar_fingerprint(const ScarQw4CpuEngine* eng) {
+    if (eng == NULL || !eng->has_uscar || eng->uscar_mm.base_ptr == NULL) return 0ULL;
+    uint64_t fp = 0ULL;
+    if (uscar_v2_compute_state_fingerprint(
+            (const uint8_t*)eng->uscar_mm.base_ptr, eng->uscar_mm.byte_len, &fp) != 0) {
+        return 0ULL;
+    }
+    return fp;
+}
+
+uint64_t scar_qw4_cpu_state_geom_hash(const ScarQw4CpuEngine* eng) {
+    if (eng == NULL) return 0ULL;
+    ScarQw4StateEngineBind eb;
+    ScarQw4StateLayerBind* lbs = NULL;
+    if (qw4_cpu_build_state_bind((ScarQw4CpuEngine*)eng, &eb, &lbs) != 0) return 0ULL;
+    uint64_t h = scar_qw4_state_compute_geom_hash(&eb);
+    free(lbs);
+    return h;
 }
 
 size_t scar_qw4_cpu_state_snapshot_bytes(const ScarQw4CpuEngine* eng) {
@@ -2745,6 +2766,7 @@ int scar_qw4_cpu_step_token_ex(
         out_metrics->state_bytes       = eng->cur_state_bytes;
         out_metrics->delta_bytes       = (int64_t)(eng->cur_state_bytes - eng->init_state_bytes);
         out_metrics->step_idx          = eng->step_idx;
+        out_metrics->batch_uscar_hits  = (uint64_t)uscar_hits;
     }
     eng->step_idx++;
     return 0;
@@ -2774,15 +2796,24 @@ int scar_qw4_cpu_prefill_tokens(
     if (scar_qw4_validate_prefill_args(token_ids, count, eng->info.vocab_size, step_flags, out_last_logits_opt) != 0) {
         return -1;
     }
+    uint64_t batch_hits = 0ULL;
     for (uint32_t i = 0u; i < count; ++i) {
         const int is_last = (i + 1u == count) ? 1 : 0;
         const uint32_t f = is_last ? step_flags : SCAR_QW4_STEP_SKIP_READOUT;
+        ScarQw4StepMetrics step_m;
+        ScarQw4StepMetrics* mp = is_last ? out_last_metrics : (out_last_metrics != NULL ? &step_m : NULL);
         if (scar_qw4_cpu_step_token_ex(
                 eng, token_ids[i], f,
                 is_last ? out_last_logits_opt : NULL,
-                is_last ? out_last_metrics : NULL) != 0) {
+                mp) != 0) {
             return -1;
         }
+        if (mp != NULL) {
+            batch_hits += (uint64_t)mp->uscar_hits;
+        }
+    }
+    if (out_last_metrics != NULL) {
+        out_last_metrics->batch_uscar_hits = batch_hits;
     }
     return 0;
 }

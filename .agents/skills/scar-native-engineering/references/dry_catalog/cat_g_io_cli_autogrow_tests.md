@@ -1,6 +1,6 @@
 # Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`131` Estado 1 + `28` Estado 2 = `159` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`137` Estado 1 + `28` Estado 2 = `165` símbolos (`0` Estado 3)**
 
 ## Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
@@ -138,6 +138,12 @@
 | `SCAR_TEST_QW4_FIX_BAD_RAW_F16_QKV` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Bitmask flag `4` adversarial: força `RAW_FP16` em `DN_IN_QKV` fora da allowlist (deve ser rejeitado fail-closed) |
 | `SCAR_TEST_QW4_FIX_BAD_NAN_F16` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Bitmask flag `8` adversarial: injeta `0x7E00` (`qNaN`) em `DN_IN_A` `RAW_FP16` (deve ser rejeitado fail-closed) |
 | `scar_test_qw4_build_full_fixture_custom` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Construtor parametrizado (`SCAR_TEST_QW4_FIX_*` bitmask, `moe_inter`, `top_k`, `include_moe`) compartilhado por `scar_qw4_test_fixture.h`, Gate 29 (`test_c99_phase0.c`) e Gate 27 (`test_metal_phase1.mm`) |
+| `scar_dst_path_reject_nonreg` | `native/include/scar_codec_internal.h` | C11 / C++20 | Guarda Law-10 `lstat(!S_ISREG)` contra symlinks/diretórios/FIFOs antes de escrita atômica (`scar_container.c` + `scar_qw4_containers.c` 3×) |
+| `scar_open_regular_nofollow_at_fd` | `native/include/scar_codec_internal.h` | C11 / C++20 | Abertura segura `fstatat(S_ISREG)` + `openat(O_NOFOLLOW|O_NONBLOCK|O_CLOEXEC)` + `fstat(dev/ino)` + `st_nlink==1` opcional (`scar_container.c` + `scar_qw4_agent.c`) |
+| `scar_open_regular_nofollow_fd` | `native/include/scar_codec_internal.h` | C11 / C++20 | Wrapper `AT_FDCWD` sobre `scar_open_regular_nofollow_at_fd` (`scar_container.c`) |
+| `scar_read_exact_fd` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitor exato EINTR-safe em descritor POSIX compartilhado por `scar_container.c` e `scar_qw4_agent.c` (`SCARQW4P v1`) |
+| `scar_verify_eof_fd` | `native/include/scar_codec_internal.h` | C11 / C++20 | Sonda EOF EINTR-safe contra crescimento concorrente de arquivo (`scar_container.c` + `scar_qw4_agent.c`) |
+| `scar_read_regular_file_bounded` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitor `O_NOFOLLOW` + bounds `[min, max]` + `scar_verify_eof_fd` (`scar_container.c` + `scar_qw4_containers.c`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

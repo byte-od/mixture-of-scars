@@ -12904,6 +12904,252 @@ static int test_gate30_wavea1_state_snapshot_and_agent(void) {
             free(hp);
             scar_qw4_chat_request_free(&hreq);
         }
+
+        /* Wave A2: SCARQW4P v1 Disk Persistence, Warm Restart, Offline/Online GDPR Fingerprint,
+         * tool_choice ("none"/"required"/named), role:"developer", and Wipe JSON Parser */
+        {
+            char p_dir[512], p_dir_sym[512];
+            CHECK_TRUE(scar_fmt_tmp_path(p_dir, sizeof(p_dir), "scar_g30_a2_dir_%lu", (unsigned long)getpid()) == 0 &&
+                       scar_fmt_tmp_path(p_dir_sym, sizeof(p_dir_sym), "scar_g30_a2_sym_%lu", (unsigned long)getpid()) == 0,
+                       "Gate 30 A2: format temp dir paths");
+            (void)unlink(p_dir_sym);
+            (void)rmdir(p_dir);
+
+            /* 1. SCARQW4P v1 pack / validate / tamper tests */
+            uint32_t a2_toks[12] = { 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u, 19u, 20u, 21u };
+            ScarQw4StepMetrics a2_m;
+            size_t a2_written = 0u;
+            CHECK_TRUE(scar_qw4_cpu_reset_state(eng) == 0 &&
+                       scar_qw4_cpu_prefill_tokens(eng, a2_toks, 8u, SCAR_QW4_STEP_SKIP_READOUT, NULL, &a2_m) == 0 &&
+                       scar_qw4_cpu_save_state_mem(eng, snap, snap_sz, &a2_written) == 0 && a2_written == snap_sz,
+                       "Gate 30 A2: prepare 8-token SCARQW4S snapshot");
+            uint64_t ghash0 = scar_qw4_cpu_state_geom_hash(eng);
+            uint64_t ufp0   = scar_qw4_cpu_uscar_fingerprint(eng);
+            CHECK_TRUE(ghash0 != 0ULL && ufp0 != 0ULL, "Gate 30 A2: live geom_hash & uscar_fingerprint non-zero");
+
+            size_t pfx_sz = scar_qw4_disk_prefix_calc_total_bytes(8u, snap_sz);
+            CHECK_TRUE(pfx_sz > snap_sz && (pfx_sz & 63u) == 0u &&
+                       scar_qw4_disk_prefix_calc_total_bytes(0u, snap_sz) == 0u,
+                       "Gate 30 A2: SCARQW4P total size 64B-aligned & rejects n_tokens=0");
+            uint8_t* pfx_buf = (uint8_t*)malloc(pfx_sz);
+            CHECK_TRUE(pfx_buf != NULL, "Gate 30 A2: alloc SCARQW4P buffer");
+            size_t pfx_w = 0u;
+            ScarQw4DiskPrefixHeaderV1 dh;
+            ScarQw4StateHeaderV1 sh;
+            CHECK_TRUE(scar_qw4_disk_prefix_pack_buf(a2_toks, 8u, snap, snap_sz, ufp0, pfx_buf, pfx_sz, &pfx_w) == 0 &&
+                       pfx_w == pfx_sz &&
+                       scar_qw4_disk_prefix_validate_buf(pfx_buf, pfx_sz, 1, &dh, &sh) == 0 &&
+                       dh.n_tokens == 8u && dh.model_geom_hash == ghash0 && dh.uscar_fingerprint == ufp0 &&
+                       sh.step_idx == 8ULL,
+                       "Gate 30 A2: SCARQW4P pack & Law-1 validate round-trip");
+            /* Tamper payload bit, header bit, and mismatched step_idx -> fail-closed */
+            pfx_buf[sizeof(ScarQw4DiskPrefixHeaderV1)] ^= 0x01u;
+            CHECK_TRUE(scar_qw4_disk_prefix_validate_buf(pfx_buf, pfx_sz, 1, NULL, NULL) != 0,
+                       "Gate 30 A2: SCARQW4P rejects tampered token/payload CRC32");
+            pfx_buf[sizeof(ScarQw4DiskPrefixHeaderV1)] ^= 0x01u;
+            pfx_buf[0] ^= 0x01u;
+            CHECK_TRUE(scar_qw4_disk_prefix_validate_header(pfx_buf, pfx_sz, (uint64_t)pfx_sz, NULL) != 0,
+                       "Gate 30 A2: SCARQW4P rejects tampered header magic/CRC32");
+            pfx_buf[0] ^= 0x01u;
+            /* Inner SCARQW4S.payload_crc32 forged with recomputed valid outer SCARQW4P CRCs -> MUST fail closed! */
+            {
+                ScarQw4StateHeaderV1 sh_bad;
+                memcpy(&sh_bad, pfx_buf + (size_t)dh.snap_offset, sizeof(sh_bad));
+                sh_bad.payload_crc32 ^= 0x00FF00FFu;
+                sh_bad.hdr_crc32 = scar_crc32_compute(&sh_bad, offsetof(ScarQw4StateHeaderV1, hdr_crc32), 0u);
+                memcpy(pfx_buf + (size_t)dh.snap_offset, &sh_bad, sizeof(sh_bad));
+                ScarQw4DiskPrefixHeaderV1 dh_re = dh;
+                scar_seal_header64_crc32(pfx_buf, pfx_sz, &dh_re, &dh_re.payload_crc32, &dh_re.hdr_crc32);
+                CHECK_TRUE(scar_qw4_disk_prefix_validate_buf(pfx_buf, pfx_sz, 1, NULL, NULL) != 0,
+                           "Gate 30 A2: SCARQW4P rejects forged inner SCARQW4S.payload_crc32");
+            }
+            CHECK_TRUE(scar_qw4_disk_prefix_pack_buf(a2_toks, 7u, snap, snap_sz, ufp0, pfx_buf, pfx_sz, &pfx_w) != 0,
+                       "Gate 30 A2: SCARQW4P rejects n_tokens != step_idx");
+            free(pfx_buf);
+
+            /* 2. Hybrid RAM+Disk PrefixCache + Warm Restart + Disk-Only Mode + Symlink Rejection */
+            ScarQw4BackendOps a2_ops;
+            CHECK_TRUE(scar_qw4_backend_init_cpu(eng, &a2_ops) == 0 &&
+                       a2_ops.state_geom_hash(a2_ops.ctx) == ghash0 &&
+                       a2_ops.uscar_fingerprint(a2_ops.ctx) == ufp0,
+                       "Gate 30 A2: backend vtable geom_hash & uscar_fingerprint");
+            ScarQw4PrefixCache* dc1 = scar_qw4_prefix_cache_create(2u, (uint64_t)snap_sz * 4ULL);
+            CHECK_TRUE(dc1 != NULL &&
+                       scar_qw4_prefix_cache_attach_disk_dir(dc1, p_dir, 4u, (uint64_t)pfx_sz * 8ULL,
+                                                             ghash0, ufp0, snap_sz) == 0,
+                       "Gate 30 A2: attach persistent disk dir");
+            /* Symlinked directory MUST be rejected fail-closed! */
+            CHECK_TRUE(symlink(p_dir, p_dir_sym) == 0, "Gate 30 A2: create symlink dir");
+            ScarQw4PrefixCache* dc_sym = scar_qw4_prefix_cache_create(1u, (uint64_t)snap_sz * 2ULL);
+            CHECK_TRUE(dc_sym != NULL &&
+                       scar_qw4_prefix_cache_attach_disk_dir(dc_sym, p_dir_sym, 2u, (uint64_t)pfx_sz * 4ULL,
+                                                             ghash0, ufp0, snap_sz) != 0,
+                       "Gate 30 A2: symlinked --state-dir rejected fail-closed");
+            scar_qw4_prefix_cache_destroy(dc_sym);
+            (void)unlink(p_dir_sym);
+
+            ScarQw4PrefillResult pf1, pf2, pf3;
+            CHECK_TRUE(scar_qw4_cached_prefill(&a2_ops, dc1, a2_toks, 10u, 4u, &pf1) == 0 &&
+                       pf1.cached_prefix_tokens == 0u,
+                       "Gate 30 A2: cold prefill populates RAM+disk SCARQW4P files");
+            ScarQw4PrefixCacheStats st1;
+            CHECK_TRUE(scar_qw4_prefix_cache_get_stats(dc1, &st1) == 0 && st1.disk_active_entries == 2u,
+                       "Gate 30 A2: 2 SCARQW4P files persisted (sys_prefix=4 & pre_end=9)");
+            /* Destroy MUST preserve disk files across restart! */
+            scar_qw4_prefix_cache_destroy(dc1);
+
+            /* Warm restart in disk-only mode (0 RAM slots!) -> MUST hit disk for 9 tokens! */
+            ScarQw4PrefixCache* dc2 = scar_qw4_prefix_cache_create(0u, 0ULL);
+            CHECK_TRUE(dc2 != NULL &&
+                       scar_qw4_prefix_cache_attach_disk_dir(dc2, p_dir, 4u, (uint64_t)pfx_sz * 8ULL,
+                                                             ghash0, ufp0, snap_sz) == 0 &&
+                       scar_qw4_cached_prefill(&a2_ops, dc2, a2_toks, 12u, 4u, &pf2) == 0 &&
+                       pf2.cached_prefix_tokens == 9u,
+                       "Gate 30 A2: warm restart in disk-only mode hits 9-token SCARQW4P");
+            ScarQw4PrefixCacheStats st2;
+            CHECK_TRUE(scar_qw4_prefix_cache_get_stats(dc2, &st2) == 0 && st2.disk_hits == 1u &&
+                       st2.disk_active_entries == 3u,
+                       "Gate 30 A2: disk_hits == 1 & 11-token prefix persisted");
+            scar_qw4_prefix_cache_destroy(dc2);
+
+            /* 3. Offline GDPR 0x00 Wipe -> fingerprint & geom_hash change -> pre-wipe SCARQW4S rejected & stale disk files unlinked! */
+            CHECK_TRUE(scar_qw4_cpu_gdpr_wipe_0x00(eng, chash) == 0,
+                       "Gate 30 A2: live GDPR 0x00 wipe on .uscar v2");
+            uint64_t ghash1 = scar_qw4_cpu_state_geom_hash(eng);
+            uint64_t ufp1   = scar_qw4_cpu_uscar_fingerprint(eng);
+            CHECK_TRUE(ufp1 != 0ULL && ufp1 != ufp0 && ghash1 != ghash0 &&
+                       scar_qw4_cpu_load_state_mem(eng, snap, snap_sz, 1) != 0,
+                       "Gate 30 A2: post-GDPR fingerprint/geom_hash changed & pre-wipe SCARQW4S rejected");
+
+            /* Seed an orphan .tmp_*.qw4tmp crash artifact & verify attach_disk_dir cleans it + stale pre-wipe files */
+            {
+                char orphan_p[600];
+                CHECK_TRUE(snprintf(orphan_p, sizeof(orphan_p), "%s/.tmp_0123456789abcdef.qw4tmp", p_dir) > 0,
+                           "Gate 30 A2: format orphan tmp path");
+                ScarAtomicFile oaf;
+                CHECK_TRUE(scar_atomic_file_open(&oaf, orphan_p, "wb") == 0 &&
+                           scar_atomic_file_commit(&oaf) == 0,
+                           "Gate 30 A2: seed orphan .qw4tmp");
+            }
+            ScarQw4PrefixCache* dc3 = scar_qw4_prefix_cache_create(2u, (uint64_t)snap_sz * 4ULL);
+            CHECK_TRUE(dc3 != NULL &&
+                       scar_qw4_prefix_cache_attach_disk_dir(dc3, p_dir, 4u, (uint64_t)pfx_sz * 8ULL,
+                                                             ghash1, ufp1, snap_sz) == 0,
+                       "Gate 30 A2: post-GDPR attach_disk_dir auto-unlinks stale pre-wipe .qw4pfx & orphan .qw4tmp");
+            ScarQw4PrefixCacheStats st3;
+            CHECK_TRUE(scar_qw4_prefix_cache_get_stats(dc3, &st3) == 0 && st3.disk_active_entries == 0u &&
+                       scar_qw4_cached_prefill(&a2_ops, dc3, a2_toks, 12u, 4u, &pf3) == 0 &&
+                       pf3.cached_prefix_tokens == 0u,
+                       "Gate 30 A2: zero pre-wipe GDPR resurrection after restart");
+            /* Live purge with updated (ghash1, ufp1) MUST allow subsequent disk persistence & hit on SAME cache! */
+            CHECK_TRUE(scar_qw4_prefix_cache_purge(dc3, 1, 1, 0ULL, ufp1) != 0,
+                       "Gate 30 A2: purge update_identity rejects geom_hash==0 fail-closed");
+            CHECK_TRUE(scar_qw4_prefix_cache_purge(dc3, 1, 1, ghash1, ufp1) == 0 &&
+                       scar_qw4_cached_prefill(&a2_ops, dc3, a2_toks, 10u, 4u, &pf3) == 0 &&
+                       scar_qw4_prefix_cache_get_stats(dc3, &st3) == 0 && st3.disk_active_entries == 2u,
+                       "Gate 30 A2: live post-GDPR purge keeps disk persistence alive with updated geom_hash");
+            CHECK_TRUE(scar_qw4_prefix_cache_purge(dc3, 0, 0, 0ULL, 0ULL) == 0,
+                       "Gate 30 A2: explicit purge succeeds cleanly");
+            scar_qw4_prefix_cache_destroy(dc3);
+            CHECK_TRUE(rmdir(p_dir) == 0, "Gate 30 A2: disk dir empty & cleanly removed after purge");
+
+            /* 4. scar_qw4_parse_uscar_wipe_request_json happy + adversarial */
+            uint64_t wh = 0ULL;
+            CHECK_TRUE(scar_qw4_parse_uscar_wipe_request_json((const uint8_t*)"{\"cartridge_hash\":\"0xCAFEBABE12345678\"}", 39u, &wh, NULL, 0u) == 0 &&
+                       wh == 0xCAFEBABE12345678ULL, "Gate 30 A2: parse 0xHEX cartridge_hash");
+            CHECK_TRUE(scar_qw4_parse_uscar_wipe_request_json((const uint8_t*)"{\"cartridge_hash\":18446744073709551615}", 39u, &wh, NULL, 0u) == 0 &&
+                       wh == UINT64_MAX, "Gate 30 A2: parse exact UINT64_MAX cartridge_hash");
+            const char* bad_wh[8] = {
+                "{}", "{\"cartridge_hash\":0}", "{\"cartridge_hash\":\"0x0\"}",
+                "{\"cartridge_hash\":\"0x12345678901234567\"}", "{\"cartridge_hash\":12.5}",
+                "{\"cartridge_hash\":1e5}", "{\"cartridge_hash\":1,\"extra\":2}",
+                "{\"cartridge_hash\":1,\"cartridge_hash\":2}"
+            };
+            for (int wi = 0; wi < 8; ++wi) {
+                CHECK_TRUE(scar_qw4_parse_uscar_wipe_request_json((const uint8_t*)bad_wh[wi], strlen(bad_wh[wi]), &wh, NULL, 0u) != 0,
+                           "Gate 30 A2: adversarial wipe JSON rejected fail-closed");
+            }
+
+            /* 5. role:"developer" coalescing, tools:[], tool_choice (none/required/named), SSE parity, usage_ex */
+            const char* dev_req =
+                "{\"messages\":[{\"role\":\"system\",\"content\":\"SysA\"},"
+                "{\"role\":\"developer\",\"content\":\"DevB\"},"
+                "{\"role\":\"user\",\"content\":\"Hi\"},"
+                "{\"role\":\"developer\",\"content\":\"MidDev\"}],"
+                "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\"}}},"
+                "{\"type\":\"function\",\"function\":{\"name\":\"edit_file\",\"parameters\":{\"type\":\"object\"}}}],"
+                "\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"edit_file\"}}}";
+            ScarQw4ChatRequest dreq;
+            char* dp = NULL;
+            size_t dpl = 0u, dsys = 0u;
+            CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)dev_req, strlen(dev_req), 64u, &dreq, NULL, 0u) == 0 &&
+                       dreq.tool_choice_mode == SCAR_QW4_TOOL_CHOICE_NAMED &&
+                       strcmp(dreq.tool_choice_name, "edit_file") == 0 &&
+                       scar_qw4_format_chat_prompt(&dreq, &dp, &dpl, &dsys) == 0 && dp != NULL &&
+                       strstr(dp, "<|im_start|>system\nSysA\n\nDevB\n\n# Tools") != NULL &&
+                       strstr(dp, "\"name\":\"edit_file\"") != NULL &&
+                       strstr(dp, "\"name\":\"read_file\"") == NULL &&
+                       strstr(dp, "You MUST call the function edit_file") != NULL &&
+                       strstr(dp, "<|im_start|>system\nMidDev<|im_end|>\n") != NULL &&
+                       dsys > 0u && dsys < dpl,
+                       "Gate 30 A2: developer coalescing + named tool_choice filtering");
+            free(dp);
+            scar_qw4_chat_request_free(&dreq);
+
+            /* tool_choice:"none" suppresses <tools>, skips <tool_call> parse, AND passes through SSE! */
+            const char* none_req =
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"Hi\"}],"
+                "\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"parameters\":{\"type\":\"object\"}}}],"
+                "\"tool_choice\":\"none\"}";
+            CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)none_req, strlen(none_req), 64u, &dreq, NULL, 0u) == 0 &&
+                       dreq.tool_choice_mode == SCAR_QW4_TOOL_CHOICE_NONE &&
+                       scar_qw4_format_chat_prompt(&dreq, &dp, &dpl, NULL) == 0 &&
+                       strstr(dp, "<tools>") == NULL,
+                       "Gate 30 A2: tool_choice:none suppresses <tools>");
+            free(dp);
+            scar_qw4_chat_request_free(&dreq);
+
+            const char* hall_tc = "Text <tool_call><function=read_file><parameter=p>a</parameter></function></tool_call>";
+            CHECK_TRUE(scar_qw4_parse_assistant_output_opts(hall_tc, strlen(hall_tc), NULL, 0, &po) == 0 &&
+                       po.num_tool_calls == 0u && strstr(po.content, "<tool_call>") != NULL,
+                       "Gate 30 A2: allow_tool_calls=0 keeps literal <tool_call> in content");
+            scar_qw4_parsed_output_free(&po);
+
+            ScarQw4StreamDecoder dec_ntc;
+            TestStreamSink cap_ntc;
+            memset(&cap_ntc, 0, sizeof(cap_ntc));
+            scar_qw4_stream_decoder_init_ex(&dec_ntc, 0, 1);
+            CHECK_TRUE(scar_qw4_stream_decoder_feed(&dec_ntc, (const uint8_t*)hall_tc, strlen(hall_tc), test_gate30_stream_cb, &cap_ntc) == 0 &&
+                       scar_qw4_stream_decoder_finish(&dec_ntc, test_gate30_stream_cb, &cap_ntc) == 0 &&
+                       strcmp(cap_ntc.content, hall_tc) == 0,
+                       "Gate 30 A2: SSE ignore_tool_calls=1 matches non-streaming parity");
+
+            /* Adversarial tool_choice & logit_bias rejections */
+            const char* bad_tcs[5] = {
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[],\"tool_choice\":\"required\"}",
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tools\":[{\"type\":\"function\",\"function\":{\"name\":\"a\"}}],\"tool_choice\":{\"type\":\"function\",\"function\":{\"name\":\"b\"}}}",
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":\"bogus\"}",
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"logit_bias\":{\"1\":10}}",
+                "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"tool_choice\":\"auto\",\"tool_choice\":\"none\"}"
+            };
+            for (int bi = 0; bi < 5; ++bi) {
+                CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)bad_tcs[bi], strlen(bad_tcs[bi]), 64u, &dreq, NULL, 0u) != 0,
+                           "Gate 30 A2: adversarial tool_choice/logit_bias rejected fail-closed");
+            }
+
+            /* scar_qw4_build_chat_response_json_ex includes uscar_hits */
+            ScarQw4UsageMetrics um;
+            memset(&um, 0, sizeof(um));
+            um.prompt_tokens = 10u; um.completion_tokens = 2u; um.uscar_hits = 7ULL;
+            ScarQw4ParsedOutput po_min;
+            memset(&po_min, 0, sizeof(po_min));
+            po_min.content = (char*)"ok"; po_min.content_len = 2u;
+            char* rj = NULL; size_t rjl = 0u;
+            CHECK_TRUE(scar_qw4_build_chat_response_json_ex("id1", "m1", 1ULL, &po_min, "stop", &um, &rj, &rjl) == 0 &&
+                       rj != NULL && strstr(rj, "\"uscar_hits\":7") != NULL,
+                       "Gate 30 A2: build_chat_response_json_ex serializes uscar_hits");
+            free(rj);
+        }
     }
 
     /* 5. scar-qw4-serve binary --self-test & adversarial CLI rejections */
@@ -12921,6 +13167,8 @@ static int test_gate30_wavea1_state_snapshot_and_agent(void) {
         CHECK_TRUE(system(cmd) == 0, "Gate 30: scar-qw4-serve --self-test failed");
         snprintf(cmd, sizeof(cmd), "%s --port 99999 >/dev/null 2>&1", srv_bin);
         CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 30: serve --port 99999 not rejected");
+        snprintf(cmd, sizeof(cmd), "%s --disk-cache-entries 999 >/dev/null 2>&1", srv_bin);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 30: serve --disk-cache-entries 999 not rejected");
     }
 
     free(snap);

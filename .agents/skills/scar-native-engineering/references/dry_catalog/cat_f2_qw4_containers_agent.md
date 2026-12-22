@@ -1,6 +1,6 @@
 # Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`), `Safetensors`, `ScarJsonCursor` & Camada Agêntica
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`140` Estado 1 + `15` Estado 2 = `155` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`160` Estado 1 + `14` Estado 2 = `174` símbolos (`0` Estado 3)**
 
 ## Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`), `Safetensors`, `ScarJsonCursor` & Camada Agêntica
 
@@ -147,6 +147,26 @@
 | `scar_qw4_tool_close_engine` | `native/tools/scar_qw4_tool_common.h` | C11 / C++20 | Fechamento seguro de `ScarQw4ToolEngine` compartilhado por `scar-qw4-infer` e `scar-qw4-serve` |
 | `scar_qw4_tool_build_mini_fixture` | `native/tools/scar_qw4_tool_common.h` | C11 / C++20 | Construtor único de fixture sintético `SCARQW41` + `SCARBPE1` + `.uscar v2` compartilhado por `scar-qw4-infer` e `scar-qw4-serve` |
 | `scar_test_qw4_reseal_state_crcs` | `native/tests/scar_qw4_test_fixture.h` | C11 / C++20 | Helper único de resselagem dual CRC32 `SCARQW4S` compartilhado por Gate 30 (C99) e Gate 27l (Metal) |
+| `scar_qw4_state_compute_geom_hash` | `native/include/scar_codec_internal.h` | C11 / C++20 | Fingerprint FNV1a-64 de pesos + geometria + dinâmica + `uscar_fingerprint` (`scar_qw4_containers.c` + C99 + Metal) |
+| `ScarQw4DiskPrefixHeaderV1` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Cabeçalho binário 64B Law-1 `SCARQW4P v1` de prefixo persistente em disco com `tokens_crc32`, `model_geom_hash` e `uscar_fingerprint` |
+| `scar_qw4_disk_prefix_calc_total_bytes` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Calculadora 64B-alinhada overflow-safe do tamanho total `SCARQW4P v1` (`scar_qw4_containers.c` + `scar_qw4_agent.c` + Gate 30) |
+| `scar_qw4_disk_prefix_pack_buf` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Empacotador auto-validado `SCARQW4P v1` (`tokens` + pad 64B + `SCARQW4S` + dual CRC32; `scar_qw4_containers.c` + `scar_qw4_agent.c` + Gate 30) |
+| `scar_qw4_disk_prefix_validate_header` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Validador Law-1 de cabeçalho 64B `SCARQW4P v1` + disjunção de 3 spans (`scar_qw4_containers.c` + `scar_qw4_agent.c` + Gate 30) |
+| `scar_qw4_disk_prefix_validate_buf` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Validador completo Law-1 + CRC32 + coerência `step_idx == n_tokens` de buffer `SCARQW4P v1` (`scar_qw4_containers.c` + `scar_qw4_agent.c` + Gate 30) |
+| `scar_qw4_cpu_state_geom_hash` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Consulta ao vivo do `model_geom_hash` (incl. `.uscar v2`) no motor C99 (`scar_qw4_engine_cpu.c` + `scar_qw4_agent.c` + Gate 30 + Gate 27l) |
+| `scar_qw4_cpu_uscar_fingerprint` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Consulta ao vivo do fingerprint 64-bit `.uscar v2` no motor C99 (`scar_qw4_engine_cpu.c` + `scar_qw4_agent.c` + Gate 30 + Gate 27l) |
+| `scar_qw4_metal_state_geom_hash` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Consulta ao vivo do `model_geom_hash` (incl. `.uscar v2`) no motor Metal (`scar_qw4_metal.mm` + `scar_qw4_agent.h` + Gate 27l) |
+| `scar_qw4_metal_uscar_fingerprint` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Consulta ao vivo do fingerprint 64-bit `.uscar v2` no motor Metal (`scar_qw4_metal.mm` + `scar_qw4_agent.h` + Gate 27l) |
+| `SCAR_QW4_DISK_PREFIX_CACHE_MAX_ENTRIES` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Teto canônico `64u` de entradas persistentes `SCARQW4P v1` em `--state-dir` (`scar_qw4_agent.h` + `.c` + `scar_qw4_serve.c`) |
+| `scar_qw4_prefix_cache_attach_disk_dir` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Anexação `dir_fd` `O_DIRECTORY|O_NOFOLLOW` + scan leve + auto-unlink GDPR de `--state-dir` (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30) |
+| `scar_qw4_prefix_cache_purge` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Purga completa com zeroização RAM + `unlinkat()` de `.qw4pfx` em disco + atualização de `uscar_fingerprint` (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30) |
+| `scar_qw4_prefix_cache_get_stats` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Consulta de estatísticas híbridas RAM + disco de `ScarQw4PrefixCache` (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30) |
+| `ScarQw4ToolChoiceMode` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Enum canônico de modo `tool_choice` (`AUTO`/`NONE`/`REQUIRED`/`NAMED`, zero logit masking; `scar_qw4_agent.h` + `.c`) |
+| `scar_qw4_parse_uscar_wipe_request_json` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Parser estrito allowlist de `POST /v1/scar/uscar/wipe` (`0xHEX` ou `u64 > 0`; `scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30) |
+| `scar_qw4_parse_assistant_output_opts` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Parser de saída assistente com controle `allow_tool_calls` para `tool_choice: "none"` (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30) |
+| `scar_qw4_stream_decoder_init_ex` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Inicializador SSE com `ignore_tool_calls` para paridade com `tool_choice: "none"` (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30) |
+| `ScarQw4UsageMetrics` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Struct de telemetria unificada `/v1/chat/completions` incl. `uscar_hits` (`scar_qw4_agent.h` + `.c` + `scar_qw4_serve.c` + Gate 30) |
+| `scar_qw4_build_chat_response_json_ex` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Serializador JSON OpenAI com `ScarQw4UsageMetrics` + `uscar_hits` (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -156,15 +176,14 @@
 | `SCAR_QW4_STEP_KNOWN_MASK` | `native/include/scar_qw4_engine.h` | Já em `scar_qw4_engine.h` (máscara `0x0001u` usada exclusivamente por `scar_qw4_validate_step_flags`) |
 | `SCAR_QW4_SAMP_FILTER_MARGIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (margem `2.0001f` do filtro exato `(z - zmax) >= -2.0001f` em `k_qw4_tsallis15_stage2`) |
 | `SCAR_QW4_MOE_IND_COUNT` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (contagem canônica `7u` de slots `ScarGpuIndirectArgs` em `scar_qw4_metal.mm`) |
-| `scar_qw4_state_compute_geom_hash` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (fingerprint FNV1a-64 de pesos+geometria+dinâmica usado em `scar_qw4_containers.c`) |
 | `scar_qw4_cpu_set_readout_params` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (`scar_qw4_engine.h`; ligado via `scar_qw4_agent.c`, promover no 2º chamador direto) |
 | `scar_qw4_metal_set_readout_params` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (`scar_qw4_engine.h`; ligado via `scar_qw4_agent.h`, promover no 2º chamador direto) |
 | `scar_qw4_metal_save_state_file` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (`scar_qw4_engine.h`; ligado via `scar_qw4_agent.h`, promover no 2º chamador direto) |
 | `scar_qw4_metal_load_state_file` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (`scar_qw4_engine.h`; ligado via `scar_qw4_agent.h`, promover no 2º chamador direto) |
-| `scar_qw4_prefix_cache_clear` | `native/include/scar_qw4_agent.h` | Já na C ABI pública (`scar_qw4_agent.h`; limpeza total de slots RAM, chamado por `destroy` e `bump_uscar_epoch`) |
-| `scar_qw4_prefix_cache_bump_uscar_epoch` | `native/include/scar_qw4_agent.h` | Já na C ABI pública (`scar_qw4_agent.h`; invalidação GDPR pós-wipe `.uscar v2`, testado em Gate 30) |
-| `scar_qw4_prefix_cache_get_stats` | `native/include/scar_qw4_agent.h` | Já na C ABI pública (`scar_qw4_agent.h`; telemetria `/health` em `scar_qw4_serve.c`) |
-| `scar_qw4_prefix_cache_put` | `native/include/scar_qw4_agent.h` | Já na C ABI pública (`scar_qw4_agent.h`; inserção LRU chamada por `scar_qw4_cached_prefill`) |
+| `scar_qw4_prefix_cache_clear` | `native/include/scar_qw4_agent.h` | Já na C ABI pública (`scar_qw4_agent.h`; wrapper sobre `scar_qw4_prefix_cache_purge`) |
+| `scar_qw4_prefix_cache_bump_uscar_epoch` | `native/include/scar_qw4_agent.h` | Já na C ABI pública (`scar_qw4_agent.h`; wrapper GDPR sobre `scar_qw4_prefix_cache_purge`, testado em Gate 30) |
+| `scar_qw4_prefix_cache_put` | `native/include/scar_qw4_agent.h` | Já na C ABI pública (`scar_qw4_agent.h`; inserção LRU RAM+disco chamada por `scar_qw4_cached_prefill`) |
+| `SCAR_QW4_DISK_PREFIX_CACHE_MAX_MB` | `native/include/scar_qw4_agent.h` | Já em `scar_qw4_agent.h` (teto CLI `16384u` MiB para `--disk-cache-mb` em `scar_qw4_serve.c`) |
 | `scar_qw4_build_sse_chunk_json` | `native/include/scar_qw4_agent.h` | Já na C ABI pública (`scar_qw4_agent.h`; serializador de chunk SSE em `scar_qw4_serve.c`) |
 
 ### Estado 3 — Dívida DRY Aberta

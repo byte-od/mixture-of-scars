@@ -571,6 +571,57 @@ int scar_qw4_state_validate_buf(
     ScarQw4StateHeaderV1* out_hdr_opt
 );
 
+/* ============================================================================
+ * 6. SCARQW4P — 64B-Aligned Self-Contained Disk Prefix Snapshot Container (Law 1)
+ *    Atomically pairs exact uint32_t token prefix + embedded SCARQW4S v1 state +
+ *    live .uscar v2 state fingerprint for instant (< 50 ms) warm restarts and
+ *    offline/online GDPR 0x00 invalidation.
+ * ============================================================================ */
+
+#define SCAR_QW4_PREFIX_CACHE_MAX_TOKENS 65536u
+#define SCAR_QW4_DISK_PREFIX_MAGIC       "SCARQW4P"
+#define SCAR_QW4_DISK_PREFIX_VERSION     1u
+
+typedef struct {
+    char     magic[8];          /* "SCARQW4P" (off 0) */
+    uint32_t version;           /* 1 (off 8) */
+    uint32_t tokens_crc32;      /* CRC32 over raw LE uint32_t tokens[0..n_tokens-1] (off 12) */
+    uint32_t n_tokens;          /* 1..SCAR_QW4_PREFIX_CACHE_MAX_TOKENS (off 16) */
+    uint32_t snap_offset;       /* Exact 64B-aligned offset of embedded SCARQW4S v1 payload (off 20) */
+    uint64_t tok_hash;          /* scar_hash_bytes_fnv1a64(tokens_le, n_tokens*4) (off 24) */
+    uint64_t model_geom_hash;   /* Matches inner SCARQW4S model_geom_hash (off 32) */
+    uint64_t uscar_fingerprint; /* 0 if detached; live uscar_v2_compute_state_fingerprint (off 40) */
+    uint64_t snap_len;          /* Exact inner SCARQW4S total_bytes (64B-aligned) (off 48) */
+    uint32_t payload_crc32;     /* CRC32 over bytes [64 .. total_bytes) (off 56) */
+    uint32_t hdr_crc32;         /* CRC32 over bytes [0 .. 60) (off 60) */
+} ScarQw4DiskPrefixHeaderV1;
+typedef char scar_assert_qw4_disk_pfx_hdr_64b[(sizeof(ScarQw4DiskPrefixHeaderV1) == 64) ? 1 : -1];
+
+size_t scar_qw4_disk_prefix_calc_total_bytes(uint32_t n_tokens, size_t snap_len);
+int    scar_qw4_disk_prefix_pack_buf(
+    const uint32_t* tokens,
+    uint32_t n_tokens,
+    const uint8_t* snap_buf,
+    size_t snap_len,
+    uint64_t uscar_fingerprint,
+    uint8_t* dst,
+    size_t dst_cap,
+    size_t* out_written
+);
+int    scar_qw4_disk_prefix_validate_header(
+    const uint8_t* hdr_buf,
+    size_t hdr_len,
+    uint64_t total_file_len,
+    ScarQw4DiskPrefixHeaderV1* out_hdr
+);
+int    scar_qw4_disk_prefix_validate_buf(
+    const uint8_t* buf,
+    size_t byte_len,
+    int verify_crc,
+    ScarQw4DiskPrefixHeaderV1* out_hdr_opt,
+    ScarQw4StateHeaderV1* out_state_hdr_opt
+);
+
 #ifdef __cplusplus
 }
 #endif

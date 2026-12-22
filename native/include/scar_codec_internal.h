@@ -654,7 +654,19 @@ size_t scar_zarr3_nd_decode_f32_contiguous_internal(
  * ============================================================================ */
 
 int scar_write_all_fd(int fd, const void* buf, size_t len);
+int scar_read_exact_fd(int fd, void* dst, size_t len);
+int scar_verify_eof_fd(int fd);
+int scar_dst_path_reject_nonreg(const char* dst_path);
 int scar_open_regular_fd(const char* path, int writable, uint64_t* out_size);
+int scar_open_regular_nofollow_at_fd(int dir_fd, const char* rel_name, int require_single_link, uint64_t* out_size);
+int scar_open_regular_nofollow_fd(const char* path, uint64_t* out_size);
+int scar_read_regular_file_bounded(
+    const char* path,
+    size_t min_bytes,
+    size_t max_bytes,
+    uint8_t** out_buf,
+    size_t* out_len
+);
 FILE* scar_fopen_regular_ro(const char* path);
 int scar_file_is_absent_enoent(const char* path);
 int scar_paths_may_alias(const char* a, const char* b);
@@ -1161,6 +1173,7 @@ typedef struct {
     uint32_t  qw4_num_descriptors;
     uint32_t  eng_hdr_crc32;
     uint32_t  eng_payload_crc32;
+    uint64_t  uscar_fingerprint;   /* 0 when detached; live uscar_v2_compute_state_fingerprint when mounted */
     int       dn_state_transposed; /* 1 on C99 ([nv,vd,kd]); 0 on Metal ([nv,kd,vd]) */
     uint64_t* step_idx_ptr;
     uint32_t* recent_len_ptr;

@@ -27,14 +27,6 @@
 
 typedef char scar_assert_qw4_off_t_64b[(sizeof(off_t) >= 8) ? 1 : -1];
 
-static int scar_dst_path_reject_nonreg(const char* dst_path) {
-    struct stat st;
-    if (lstat(dst_path, &st) == 0 && !S_ISREG(st.st_mode)) {
-        return -1; /* Reject existing symlinks, directories, FIFOs before writing gigabytes (Law 10) */
-    }
-    return 0;
-}
-
 static int scar_fd_write_zeros_crc32(int fd, uint64_t count, uint32_t* io_crc_opt) {
     static const uint8_t zbuf[4096] = {0};
     while (count > 0ULL) {
@@ -2304,6 +2296,7 @@ uint64_t scar_qw4_state_compute_geom_hash(const ScarQw4StateEngineBind* eb) {
         qw4_state_fnv_feed_u32(&h, eb->eng_hdr_crc32);
         qw4_state_fnv_feed_u32(&h, eb->eng_payload_crc32);
     }
+    qw4_state_fnv_feed_u64(&h, eb->uscar_fingerprint);
     qw4_state_fnv_feed_u32(&h, eb->ring_len);
     qw4_state_fnv_feed_u32(&h, eb->biorth_slots);
     qw4_state_fnv_feed_u32(&h, eb->sink_len);
@@ -3037,60 +3030,181 @@ int scar_qw4_state_load_file_bind(const ScarQw4StateEngineBind* eb, const char* 
     size_t expected = scar_qw4_state_calc_total_bytes(eb);
     if (expected == 0u) return -1;
 
-    /* Strict POSIX anti-symlink check (works even when O_NOFOLLOW is hidden under strict _POSIX_C_SOURCE) */
-    struct stat lst;
-    if (lstat(path, &lst) != 0 || !S_ISREG(lst.st_mode)) return -1;
-
-    int flags = O_RDONLY | O_NONBLOCK;
-#ifdef O_NOFOLLOW
-    flags |= O_NOFOLLOW;
-#endif
-    int fd = open(path, flags);
-    if (fd < 0) return -1;
-
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode) ||
-        st.st_dev != lst.st_dev || st.st_ino != lst.st_ino ||
-        st.st_size < 0 || (uint64_t)st.st_size != (uint64_t)expected) {
-        close(fd);
-        return -1;
-    }
-
-    uint8_t* buf = (uint8_t*)malloc(expected);
-    if (buf == NULL) {
-        close(fd);
-        return -1;
-    }
-
+    uint8_t* buf = NULL;
     size_t got = 0u;
-    while (got < expected) {
-        ssize_t n = read(fd, buf + got, expected - got);
-        if (n < 0) {
-            if (errno == EINTR) continue;
-            free(buf);
-            close(fd);
-            return -1;
-        }
-        if (n == 0) {
-            free(buf);
-            close(fd);
-            return -1;
-        }
-        got += (size_t)n;
-    }
-    /* Reject concurrent file growth: verify EOF immediately after expected bytes */
-    uint8_t extra = 0u;
-    ssize_t eof_r = 0;
-    do {
-        eof_r = read(fd, &extra, 1u);
-    } while (eof_r < 0 && errno == EINTR);
-    close(fd);
-    if (eof_r != 0) {
-        free(buf);
+    if (scar_read_regular_file_bounded(path, expected, expected, &buf, &got) != 0) {
         return -1;
     }
-
-    int rc = scar_qw4_state_unpack_mem(eb, buf, expected, verify_crc);
+    int rc = scar_qw4_state_unpack_mem(eb, buf, got, verify_crc);
     free(buf);
     return rc;
+}
+
+/* ============================================================================
+ * 6. SCARQW4P v1 — 64B-Aligned Self-Contained Disk Prefix Snapshot Container
+ * ============================================================================ */
+
+size_t scar_qw4_disk_prefix_calc_total_bytes(uint32_t n_tokens, size_t snap_len) {
+    if (n_tokens == 0u || n_tokens > SCAR_QW4_PREFIX_CACHE_MAX_TOKENS) return 0u;
+    if (snap_len < (size_t)SCAR_QW4_STATE_DESCS_OFFSET || (snap_len & 63u) != 0u) return 0u;
+    uint64_t tok_bytes = 0ULL;
+    if (scar_checked_mul_u64((uint64_t)n_tokens, 4ULL, &tok_bytes) != 0) return 0u;
+    uint64_t hdr_plus_tok = 0ULL;
+    if (scar_checked_add_u64(&hdr_plus_tok, (uint64_t)sizeof(ScarQw4DiskPrefixHeaderV1)) != 0 ||
+        scar_checked_add_u64(&hdr_plus_tok, tok_bytes) != 0) {
+        return 0u;
+    }
+    uint64_t snap_off = 0ULL;
+    if (scar_checked_align_pow2_u64(hdr_plus_tok, 64ULL, &snap_off) != 0 || snap_off > (uint64_t)UINT32_MAX) {
+        return 0u;
+    }
+    uint64_t total = snap_off;
+    if (scar_checked_add_u64(&total, (uint64_t)snap_len) != 0 || !scar_u64_fits_size_t(total)) {
+        return 0u;
+    }
+    return (size_t)total;
+}
+
+int scar_qw4_disk_prefix_validate_header(
+    const uint8_t* hdr_buf,
+    size_t hdr_len,
+    uint64_t total_file_len,
+    ScarQw4DiskPrefixHeaderV1* out_hdr
+) {
+    if (hdr_buf == NULL || hdr_len < sizeof(ScarQw4DiskPrefixHeaderV1)) return -1;
+    ScarQw4DiskPrefixHeaderV1 h;
+    memcpy(&h, hdr_buf, sizeof(h));
+    /* Law 1 Step 1: magic & version */
+    if (memcmp(h.magic, SCAR_QW4_DISK_PREFIX_MAGIC, 8u) != 0 ||
+        h.version != SCAR_QW4_DISK_PREFIX_VERSION) {
+        return -1;
+    }
+    /* Law 1 Step 2: header CRC32 BEFORE trusting any offset/count/length */
+    uint32_t want_hcrc = scar_crc32_compute(&h, offsetof(ScarQw4DiskPrefixHeaderV1, hdr_crc32), 0u);
+    if (h.hdr_crc32 != want_hcrc) return -1;
+    /* Law 1 Step 3: alignment & overflow-safe bounds */
+    if (h.n_tokens == 0u || h.n_tokens > SCAR_QW4_PREFIX_CACHE_MAX_TOKENS) return -1;
+    if ((h.snap_offset & 63u) != 0u || h.snap_len < SCAR_QW4_STATE_DESCS_OFFSET || (h.snap_len & 63ULL) != 0ULL) {
+        return -1;
+    }
+    uint64_t tok_bytes = 0ULL;
+    if (scar_checked_mul_u64((uint64_t)h.n_tokens, 4ULL, &tok_bytes) != 0) return -1;
+    uint64_t expected_snap_off = 0ULL;
+    if (scar_checked_align_pow2_u64((uint64_t)sizeof(ScarQw4DiskPrefixHeaderV1) + tok_bytes, 64ULL, &expected_snap_off) != 0 ||
+        (uint64_t)h.snap_offset != expected_snap_off) {
+        return -1;
+    }
+    uint64_t expected_total = (uint64_t)h.snap_offset;
+    if (scar_checked_add_u64(&expected_total, h.snap_len) != 0 ||
+        !scar_u64_fits_size_t(expected_total) ||
+        (total_file_len != 0ULL && expected_total != total_file_len)) {
+        return -1;
+    }
+    /* Law 1 Step 4: global span disjointness ([lo, hi) intervals; returns 1 on valid disjoint) */
+    ScarSpan64 spans[3] = {
+        { 0ULL, (uint64_t)sizeof(ScarQw4DiskPrefixHeaderV1) },
+        { (uint64_t)sizeof(ScarQw4DiskPrefixHeaderV1), (uint64_t)sizeof(ScarQw4DiskPrefixHeaderV1) + tok_bytes },
+        { (uint64_t)h.snap_offset, expected_total }
+    };
+    if (!scar_spans64_verify_disjoint(spans, 3u)) return -1;
+    if (out_hdr != NULL) *out_hdr = h;
+    return 0;
+}
+
+int scar_qw4_disk_prefix_pack_buf(
+    const uint32_t* tokens,
+    uint32_t n_tokens,
+    const uint8_t* snap_buf,
+    size_t snap_len,
+    uint64_t uscar_fingerprint,
+    uint8_t* dst,
+    size_t dst_cap,
+    size_t* out_written
+) {
+    if (out_written != NULL) *out_written = 0u;
+    if (tokens == NULL || snap_buf == NULL || dst == NULL) return -1;
+    size_t total = scar_qw4_disk_prefix_calc_total_bytes(n_tokens, snap_len);
+    if (total == 0u || dst_cap < total) return -1;
+
+    /* Validate inner SCARQW4S header + causal step_idx == n_tokens + token range BEFORE packing */
+    ScarQw4StateHeaderV1 shdr;
+    if (scar_qw4_state_validate_buf(snap_buf, snap_len, 1, &shdr) != 0) return -1;
+    if (shdr.step_idx != (uint64_t)n_tokens || shdr.vocab_size == 0u) return -1;
+    for (uint32_t i = 0u; i < n_tokens; ++i) {
+        if (tokens[i] >= shdr.vocab_size) return -1;
+    }
+
+    size_t tok_bytes = (size_t)n_tokens * 4u;
+    size_t snap_off  = total - snap_len;
+    memset(dst, 0, snap_off);
+    for (uint32_t i = 0u; i < n_tokens; ++i) {
+        uint8_t* tp = dst + sizeof(ScarQw4DiskPrefixHeaderV1) + (size_t)i * 4u;
+        uint32_t v = tokens[i];
+        tp[0] = (uint8_t)(v & 0xFFu);
+        tp[1] = (uint8_t)((v >> 8) & 0xFFu);
+        tp[2] = (uint8_t)((v >> 16) & 0xFFu);
+        tp[3] = (uint8_t)((v >> 24) & 0xFFu);
+    }
+    memcpy(dst + snap_off, snap_buf, snap_len);
+
+    const uint8_t* tok_ptr = dst + sizeof(ScarQw4DiskPrefixHeaderV1);
+    ScarQw4DiskPrefixHeaderV1 h;
+    memset(&h, 0, sizeof(h));
+    memcpy(h.magic, SCAR_QW4_DISK_PREFIX_MAGIC, 8u);
+    h.version           = SCAR_QW4_DISK_PREFIX_VERSION;
+    h.tokens_crc32      = scar_crc32_compute(tok_ptr, tok_bytes, 0u);
+    h.n_tokens          = n_tokens;
+    h.snap_offset       = (uint32_t)snap_off;
+    h.tok_hash          = scar_hash_bytes_fnv1a64(tok_ptr, tok_bytes);
+    h.model_geom_hash   = shdr.model_geom_hash;
+    h.uscar_fingerprint = uscar_fingerprint;
+    h.snap_len          = (uint64_t)snap_len;
+    scar_seal_header64_crc32(dst, total, &h, &h.payload_crc32, &h.hdr_crc32);
+
+    if (out_written != NULL) *out_written = total;
+    return 0;
+}
+
+int scar_qw4_disk_prefix_validate_buf(
+    const uint8_t* buf,
+    size_t byte_len,
+    int verify_crc,
+    ScarQw4DiskPrefixHeaderV1* out_hdr_opt,
+    ScarQw4StateHeaderV1* out_state_hdr_opt
+) {
+    if (buf == NULL || byte_len < sizeof(ScarQw4DiskPrefixHeaderV1)) return -1;
+    ScarQw4DiskPrefixHeaderV1 h;
+    if (scar_qw4_disk_prefix_validate_header(buf, byte_len, (uint64_t)byte_len, &h) != 0) return -1;
+
+    const uint8_t* tok_ptr = buf + sizeof(ScarQw4DiskPrefixHeaderV1);
+    size_t tok_bytes = (size_t)h.n_tokens * 4u;
+    if (verify_crc) {
+        uint32_t tcrc = scar_crc32_compute(tok_ptr, tok_bytes, 0u);
+        if (tcrc != h.tokens_crc32) return -1;
+        uint32_t pcrc = scar_crc32_compute(
+            buf + sizeof(ScarQw4DiskPrefixHeaderV1),
+            byte_len - sizeof(ScarQw4DiskPrefixHeaderV1),
+            0u
+        );
+        if (pcrc != h.payload_crc32) return -1;
+    }
+    if (scar_hash_bytes_fnv1a64(tok_ptr, tok_bytes) != h.tok_hash) return -1;
+
+    /* Validate inner SCARQW4S v1 structure AND inner payload_crc32 when verify_crc != 0 (prevents inner-CRC bypass!) */
+    ScarQw4StateHeaderV1 shdr;
+    if (scar_qw4_state_validate_buf(buf + (size_t)h.snap_offset, (size_t)h.snap_len, verify_crc, &shdr) != 0) {
+        return -1;
+    }
+    if (shdr.model_geom_hash != h.model_geom_hash ||
+        shdr.step_idx != (uint64_t)h.n_tokens ||
+        shdr.vocab_size == 0u) {
+        return -1;
+    }
+    for (uint32_t i = 0u; i < h.n_tokens; ++i) {
+        uint32_t tid = scar_ld_le32(tok_ptr + (size_t)i * 4u);
+        if (tid >= shdr.vocab_size) return -1;
+    }
+    if (out_hdr_opt != NULL) *out_hdr_opt = h;
+    if (out_state_hdr_opt != NULL) *out_state_hdr_opt = shdr;
+    return 0;
 }

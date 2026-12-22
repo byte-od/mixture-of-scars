@@ -37,6 +37,7 @@
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/mman.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
@@ -1350,6 +1351,34 @@ int uscar_v2_mint_rrr_cartridge(
     return 0;
 }
 
+int uscar_v2_compute_state_fingerprint(const uint8_t* base, size_t byte_len, uint64_t* out_fp) {
+    if (out_fp != NULL) *out_fp = 0ULL;
+    if (base == NULL || out_fp == NULL || byte_len < sizeof(UScarHeaderV2)) return -1;
+    UScarHeaderV2 hdr;
+    if (uscar_v2_verify_header_crc(base, byte_len, &hdr) != 0 ||
+        uscar_v2_verify_layout_disjoint(base, byte_len, &hdr, 1) != 0) {
+        return -1;
+    }
+    /* 64-bit domain-separated FNV1a-64 + splitmix64 over live 64B header + bucket dirs + cartridge metas.
+     * Strictly changes on every GDPR 0x00 wipe (active_count decrements & meta.flags sets WIPED_0X00),
+     * every RRR mint, or cartridge store swap. Guaranteed non-zero when attached (0ULL == detached). */
+    uint64_t h = scar_hash_bytes_fnv1a64((const uint8_t*)"USCARV2_STATE_FP1", 17u);
+    h ^= scar_hash_bytes_fnv1a64(base, sizeof(UScarHeaderV2));
+    h  = scar_core_splitmix64(h ^ (uint64_t)byte_len);
+    if (hdr.num_buckets > 0u) {
+        size_t bkt_bytes = (size_t)hdr.num_buckets * sizeof(UScarBucketDirEntry);
+        h ^= scar_hash_bytes_fnv1a64(base + (size_t)hdr.dir_offset, bkt_bytes);
+        h  = scar_core_splitmix64(h);
+    }
+    if (hdr.num_cartridges > 0u) {
+        size_t meta_bytes = (size_t)hdr.num_cartridges * sizeof(UScarCartridgeMeta);
+        h ^= scar_hash_bytes_fnv1a64(base + (size_t)hdr.meta_offset, meta_bytes);
+        h  = scar_core_splitmix64(h);
+    }
+    *out_fp = (h != 0ULL) ? h : 1ULL;
+    return 0;
+}
+
 int uscar_v2_wipe_gdpr_0x00(ScarMmapView* store_mmap, uint64_t cartridge_hash) {
     if (store_mmap == NULL || store_mmap->base_ptr == NULL || !store_mmap->writable ||
         ((uintptr_t)store_mmap->base_ptr & 7u) != 0u ||
@@ -1365,7 +1394,12 @@ int uscar_v2_wipe_gdpr_0x00(ScarMmapView* store_mmap, uint64_t cartridge_hash) {
     }
 
     int n_wiped = uscar_wipe_matching_except(base, file_len, &hdr, cartridge_hash, UINT32_MAX);
-    return (n_wiped > 0) ? 0 : -1;
+    if (n_wiped <= 0) return -1;
+    /* Persist wiped 0x00 MAP_SHARED pages to backing storage before returning success (fail-closed GDPR durability). */
+    if (store_mmap->fd >= 0 && msync(base, file_len, MS_SYNC) != 0) {
+        return -1;
+    }
+    return 0;
 }
 
 void uscar_v2_query_o1_cpu(

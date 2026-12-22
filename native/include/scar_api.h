@@ -296,6 +296,7 @@ size_t scar_zarr3_decode_f32(const uint8_t* src, size_t src_len, float* dst, siz
 /* USCARv2 Store O(1) Gosset E8 Lookup, Online RRR Minting, and <1ms GDPR 0x00 Wipe */
 int uscar_v2_create_file(const char* path, uint32_t d_world, uint32_t d_bus, uint32_t num_buckets, uint32_t max_leaf_cap, uint16_t max_rank);
 int uscar_v2_verify_full_bytes(const uint8_t* base, size_t byte_len);
+int uscar_v2_compute_state_fingerprint(const uint8_t* base, size_t byte_len, uint64_t* out_fp);
 int uscar_v2_mint_rrr_cartridge(
     ScarMmapView* store_mmap,
     uint64_t cartridge_hash,
