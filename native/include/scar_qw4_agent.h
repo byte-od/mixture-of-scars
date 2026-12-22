@@ -37,6 +37,9 @@ extern "C" {
 #define SCAR_QW4_AGENT_MAX_STOP_STRINGS        8u
 #define SCAR_QW4_AGENT_DEFAULT_MAX_TOKENS      512u
 #define SCAR_QW4_AGENT_HARD_MAX_TOKENS         16384u
+#define SCAR_QW4_AGENT_MAX_STRBUF              (16u * 1024u * 1024u)
+#define SCAR_QW4_USCAR_REMEMBER_MAX_BODY_BYTES 65536u
+#define SCAR_QW4_ADMIN_SMALL_MAX_BODY_BYTES    4096u
 #define SCAR_QW4_ZERO_TEMP_INV_TEMP_F32        16.0f /* High finite Tsallis-1.5 inv_temp (zero argmax!) */
 
 /* ============================================================================
@@ -58,6 +61,11 @@ typedef struct {
                                ScarQw4StepMetrics* out_last_metrics);
     int      (*set_readout_params)(void* ctx, float inv_temp, float vacuum_kappa, float anti_loop_pen);
     int      (*gdpr_wipe_0x00)(void* ctx, uint64_t cartridge_hash);
+    int      (*uscar_remember_tokens)(void* ctx, uint64_t cartridge_hash, const uint32_t* token_ids,
+                                      uint32_t count, uint16_t r_eff, float ridge_lambda,
+                                      float horizon_kappa, uint32_t* out_n_obs_opt);
+    int      (*uscar_drain_biorth)(void* ctx, uint32_t min_batch, uint32_t* out_drained_opt, uint64_t* out_hash_opt);
+    int      (*uscar_get_stats)(const void* ctx, UScarStatsV2* out_stats);
     size_t   (*state_snapshot_bytes)(const void* ctx);
     int      (*save_state_mem)(const void* ctx, uint8_t* dst, size_t dst_cap, size_t* out_written);
     int      (*load_state_mem)(void* ctx, const uint8_t* src, size_t src_len, int verify_crc);
@@ -85,6 +93,16 @@ static inline int scar_qw4_mtl_wrap_readout(void* c, float it, float vk, float a
     return scar_qw4_metal_set_readout_params((ScarQw4MetalEngine*)c, it, vk, al);
 }
 static inline int scar_qw4_mtl_wrap_wipe(void* c, uint64_t h) { return scar_qw4_metal_gdpr_wipe_0x00((ScarQw4MetalEngine*)c, h); }
+static inline int scar_qw4_mtl_wrap_remember(void* c, uint64_t h, const uint32_t* ids, uint32_t n,
+                                             uint16_t r, float lam, float kap, uint32_t* out_n) {
+    return scar_qw4_metal_uscar_remember_tokens((ScarQw4MetalEngine*)c, h, ids, n, r, lam, kap, out_n);
+}
+static inline int scar_qw4_mtl_wrap_drain(void* c, uint32_t mb, uint32_t* out_d, uint64_t* out_h) {
+    return scar_qw4_metal_uscar_drain_biorth((ScarQw4MetalEngine*)c, mb, out_d, out_h);
+}
+static inline int scar_qw4_mtl_wrap_uscar_stats(const void* c, UScarStatsV2* st) {
+    return scar_qw4_metal_uscar_get_stats((const ScarQw4MetalEngine*)c, st);
+}
 static inline size_t scar_qw4_mtl_wrap_snap_sz(const void* c) { return scar_qw4_metal_state_snapshot_bytes((const ScarQw4MetalEngine*)c); }
 static inline int scar_qw4_mtl_wrap_save_m(const void* c, uint8_t* d, size_t cap, size_t* w) {
     return scar_qw4_metal_save_state_mem((const ScarQw4MetalEngine*)c, d, cap, w);
@@ -111,6 +129,9 @@ static inline int scar_qw4_backend_init_metal(ScarQw4MetalEngine* eng, ScarQw4Ba
     out_ops->prefill_tokens       = scar_qw4_mtl_wrap_prefill;
     out_ops->set_readout_params   = scar_qw4_mtl_wrap_readout;
     out_ops->gdpr_wipe_0x00       = scar_qw4_mtl_wrap_wipe;
+    out_ops->uscar_remember_tokens= scar_qw4_mtl_wrap_remember;
+    out_ops->uscar_drain_biorth   = scar_qw4_mtl_wrap_drain;
+    out_ops->uscar_get_stats      = scar_qw4_mtl_wrap_uscar_stats;
     out_ops->state_snapshot_bytes = scar_qw4_mtl_wrap_snap_sz;
     out_ops->save_state_mem       = scar_qw4_mtl_wrap_save_m;
     out_ops->load_state_mem       = scar_qw4_mtl_wrap_load_m;
@@ -308,6 +329,33 @@ typedef struct {
 void scar_qw4_chat_request_free(ScarQw4ChatRequest* req);
 void scar_qw4_parsed_output_free(ScarQw4ParsedOutput* out);
 
+/* Wave 1A: Max single-turn canonical reconciliation tokens in Regime B post-turn PrefixCache capture. */
+#define SCAR_QW4_POST_TURN_RECONCILE_MAX_TOKENS 2048u
+
+/* Wave 1A: Exact 0.0-ULP post-turn PrefixCache capture matching Turn k+1 ChatML wire history verbatim.
+ *   - Regime A (Live-State Fast Path): if canonical turn tokens share the entire stepped prefix, steps only the
+ *     exact canonical suffix (typically "<|im_end|>\n") without resetting state.
+ *   - Regime B (Bounded 1-Turn Reconcile): when qw4_trim_span, non-canonical BPE merges, tool_calls, stop strings,
+ *     or enable_thinking=true diverge from the raw live stream, restores the longest cached prefix >= turn_prefix_toks
+ *     (without polluting /health hit/miss counters), batch-prefills the canonical turn (<= 2048 tok), and captures.
+ * Returns 1 if cached, 0 if skipped (ineligible/empty/over cap), -1 on engine error (state reset for poison safety). */
+int scar_qw4_cache_capture_post_turn_ex(
+    const ScarQw4BackendOps* ops,
+    ScarQw4PrefixCache* cache,
+    const ScarBpeView* bpe,
+    const uint32_t* prompt_toks,
+    uint32_t n_prompt,
+    uint32_t turn_prefix_toks,
+    const uint32_t* gen_toks,
+    uint32_t n_gen,
+    uint32_t stepped_gen,
+    int enable_thinking,
+    const char* wire_content_opt,
+    size_t wire_content_len,
+    const ScarQw4ToolCall* tool_calls_opt,
+    uint32_t num_tool_calls
+);
+
 /* Parses an OpenAI-compatible POST /v1/chat/completions JSON body using ScarJsonCursor.
  * Rejects unsupported Transformer options (n != 1, logprobs: true, negative/NaN temperature, empty messages).
  * Returns 0 on success, -1 on malformed/unsupported request. */
@@ -326,6 +374,28 @@ int scar_qw4_parse_uscar_wipe_request_json(
     const uint8_t* body,
     size_t body_len,
     uint64_t* out_cartridge_hash,
+    char* err_msg_opt,
+    size_t err_cap
+);
+
+/* Wave D1: Strictly parses POST /v1/scar/uscar/remember JSON body:
+ * {"cartridge_hash":"0x..."|u64, "text":"...", "rank"?:1..16, "kappa"?:-0.5..0.99, "ridge_lambda"?:1e-5..10.0}.
+ * Rejects 0ULL and reserved auto-RRR drain hash range [SCAR_QW4_RRR_DRAIN_HASH_BASE..+7]. */
+typedef struct {
+    uint64_t cartridge_hash;
+    char*    text;
+    size_t   text_len;
+    uint16_t rank;
+    float    kappa;
+    float    ridge_lambda;
+} ScarQw4UscarRememberRequest;
+
+void scar_qw4_uscar_remember_request_free(ScarQw4UscarRememberRequest* req);
+
+int scar_qw4_parse_uscar_remember_request_json(
+    const uint8_t* body,
+    size_t body_len,
+    ScarQw4UscarRememberRequest* out_req,
     char* err_msg_opt,
     size_t err_cap
 );

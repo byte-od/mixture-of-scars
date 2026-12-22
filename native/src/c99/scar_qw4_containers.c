@@ -15,6 +15,7 @@
 #endif
 
 #include "scar_qw4_containers.h"
+#include "scar_qw4_engine.h"
 #include "scar_codec_internal.h"
 #include <errno.h>
 #include <fcntl.h>
@@ -3207,4 +3208,272 @@ int scar_qw4_disk_prefix_validate_buf(
     if (out_hdr_opt != NULL) *out_hdr_opt = h;
     if (out_state_hdr_opt != NULL) *out_state_hdr_opt = shdr;
     return 0;
+}
+
+/* ============================================================================
+ * 6. Wave D1 Single-Source Online RRR Target Synthesis & GQA-Adjoint Lift
+ *    Shared identically by C99 and Apple Metal engines (zero Softmax/exp!).
+ * ============================================================================ */
+
+int scar_qw4_build_causal_fact_targets_f32(
+    const float* q_obs,
+    const float* y_obs,
+    const float* innov_opt,
+    uint32_t n_obs,
+    uint32_t d_model,
+    float gain,
+    float* out_y_tgt
+) {
+    (void)q_obs;
+    if (y_obs == NULL || out_y_tgt == NULL || n_obs == 0u ||
+        d_model < 64u || (d_model & 63u) != 0u || d_model > 65536u) {
+        return -1;
+    }
+    if (!scar_isfinite_f32(gain) || !(gain > 0.0f) || gain > 1.0f) return -1;
+    size_t tot_elems = 0u, tot_bytes = 0u, d_f64_bytes = 0u, innov_bytes = 0u;
+    if (scar_checked_mul_sz((size_t)n_obs, (size_t)d_model, &tot_elems) != 0 ||
+        scar_checked_mul_sz(tot_elems, sizeof(float), &tot_bytes) != 0 ||
+        scar_checked_mul_sz((size_t)d_model, sizeof(double), &d_f64_bytes) != 0 ||
+        scar_checked_mul_sz((size_t)n_obs, sizeof(float), &innov_bytes) != 0 ||
+        scar_byte_ranges_overlap(y_obs, tot_bytes, out_y_tgt, tot_bytes) ||
+        (innov_opt != NULL && scar_byte_ranges_overlap(innov_opt, innov_bytes, out_y_tgt, tot_bytes))) {
+        return -1;
+    }
+
+    double* acc_y = (double*)calloc(1u, d_f64_bytes);
+    double* raw_t = (double*)malloc(d_f64_bytes);
+    if (acc_y == NULL || raw_t == NULL) {
+        free(acc_y);
+        free(raw_t);
+        return -1;
+    }
+
+    double acc_w = 0.0;
+    const double inv_d = 1.0 / (double)d_model;
+    for (uint32_t rev = 0u; rev < n_obs; ++rev) {
+        const uint32_t t = n_obs - 1u - rev;
+        const float* yt = y_obs + (size_t)t * (size_t)d_model;
+        float* dst_t    = out_y_tgt + (size_t)t * (size_t)d_model;
+
+        double ref_sq = 0.0;
+        double raw_sq = 0.0;
+        const double inv_w = (acc_w > 0.0) ? (1.0 / acc_w) : 0.0;
+        for (uint32_t c = 0u; c < d_model; ++c) {
+            double yc = (double)scar_core_sanitize_f32(yt[c]);
+            ref_sq += yc * yc;
+            double tr = (rev == 0u) ? yc : (acc_y[c] * inv_w - yc);
+            if (!scar_isfinite_f64(tr)) tr = 0.0;
+            raw_t[c] = tr;
+            raw_sq += tr * tr;
+        }
+        double rms_ref = sqrt(ref_sq * inv_d);
+        double rms_raw = sqrt(raw_sq * inv_d);
+        double scale = 0.0;
+        if (scar_isfinite_f64(rms_ref) && scar_isfinite_f64(rms_raw) && rms_ref > 0.0 && rms_raw > 0.0) {
+            double cap_ratio = ((double)gain * rms_ref) / rms_raw;
+            scale = (cap_ratio < 1.0) ? cap_ratio : 1.0;
+        }
+        for (uint32_t c = 0u; c < d_model; ++c) {
+            double v = raw_t[c] * scale;
+            dst_t[c] = scar_isfinite_f64(v) ? scar_clamp_f64_to_f32(v) : 0.0f;
+        }
+
+        double wt = 0.5 + 0.5 * (double)scar_core_clamp_unit_f32((innov_opt != NULL) ? innov_opt[t] : 0.0f);
+        for (uint32_t c = 0u; c < d_model; ++c) {
+            acc_y[c] += wt * (double)scar_core_sanitize_f32(yt[c]);
+        }
+        acc_w += wt;
+    }
+
+    free(acc_y);
+    free(raw_t);
+    return 0;
+}
+
+int scar_qw4_gqa_lift_kv_to_d_f32(
+    const float* k_ev,
+    const float* v_ev,
+    uint32_t hkv,
+    uint32_t n_kv,
+    uint32_t n_q,
+    uint32_t hd,
+    uint32_t d_model,
+    float gain,
+    float* out_q_d,
+    float* out_y_d
+) {
+    if (k_ev == NULL || v_ev == NULL || out_q_d == NULL || out_y_d == NULL) return -1;
+    if (n_kv == 0u || n_q < n_kv || (n_q % n_kv) != 0u || hkv >= n_kv || hd == 0u ||
+        d_model < 64u || (d_model & 63u) != 0u || d_model > 65536u) {
+        return -1;
+    }
+    if (!scar_isfinite_f32(gain) || !(gain > 0.0f) || gain > 1.0f) return -1;
+    size_t d_f64_bytes = 0u, d_f32_bytes = 0u;
+    if (scar_checked_mul_sz((size_t)d_model, sizeof(double), &d_f64_bytes) != 0 ||
+        scar_checked_mul_sz((size_t)d_model, sizeof(float), &d_f32_bytes) != 0 ||
+        scar_byte_ranges_overlap(out_q_d, d_f32_bytes, out_y_d, d_f32_bytes)) {
+        return -1;
+    }
+    uint64_t o_in64 = (uint64_t)n_q * (uint64_t)hd;
+    if (o_in64 < (uint64_t)d_model || (o_in64 % (uint64_t)d_model) != 0ULL) return -1;
+    uint64_t q_fold64 = o_in64 / (uint64_t)d_model;
+    if (q_fold64 == 0ULL) return -1;
+
+    double q_stack[4096];
+    double v_stack[4096];
+    double* q_acc = (d_model <= 4096u) ? q_stack : (double*)malloc(d_f64_bytes);
+    double* v_acc = (d_model <= 4096u) ? v_stack : (double*)malloc(d_f64_bytes);
+    if (q_acc == NULL || v_acc == NULL) {
+        if (q_acc && q_acc != q_stack) free(q_acc);
+        if (v_acc && v_acc != v_stack) free(v_acc);
+        return -1;
+    }
+    memset(q_acc, 0, d_f64_bytes);
+    memset(v_acc, 0, d_f64_bytes);
+
+    const uint32_t gqa_rep = n_q / n_kv;
+    const uint32_t hq0 = hkv * gqa_rep;
+    for (uint32_t r = 0u; r < gqa_rep; ++r) {
+        const uint64_t base_idx = (uint64_t)(hq0 + r) * (uint64_t)hd;
+        for (uint32_t c = 0u; c < hd; ++c) {
+            const uint32_t d = (uint32_t)((base_idx + (uint64_t)c) % (uint64_t)d_model);
+            q_acc[d] += (double)scar_core_sanitize_f32(k_ev[c]);
+            v_acc[d] += (double)scar_core_sanitize_f32(v_ev[c]);
+        }
+    }
+
+    const double inv_qf = 1.0 / (double)q_fold64;
+    for (uint32_t d = 0u; d < d_model; ++d) {
+        out_q_d[d] = scar_clamp_f64_to_f32(q_acc[d] * inv_qf);
+        out_y_d[d] = scar_clamp_f64_to_f32(v_acc[d] * inv_qf * (double)gain);
+    }
+    if (q_acc != q_stack) free(q_acc);
+    if (v_acc != v_stack) free(v_acc);
+
+    float qn = scar_unit_row_2e_f32(out_q_d, out_q_d, (int)d_model, SCAR_UNIT_NORM_EPS_F32);
+    if (!(qn > 0.0f)) {
+        memset(out_q_d, 0, d_f32_bytes);
+        memset(out_y_d, 0, d_f32_bytes);
+        return -1;
+    }
+    return 0;
+}
+
+int scar_qw4_drain_biorth_ring_to_uscar(
+    ScarMmapView* uscar_mm,
+    const float* drain_buf,
+    const uint32_t* drain_meta,
+    uint32_t n_kv,
+    uint32_t n_q,
+    uint32_t hd,
+    uint32_t d_model,
+    uint32_t min_batch,
+    uint32_t* io_rr_idx,
+    int* out_should_clear_ring,
+    uint32_t* out_drained_opt,
+    uint64_t* out_hash_opt
+) {
+    if (out_should_clear_ring != NULL) *out_should_clear_ring = 0;
+    if (out_drained_opt != NULL) *out_drained_opt = 0u;
+    if (out_hash_opt != NULL) *out_hash_opt = 0ULL;
+    if (uscar_mm == NULL || drain_buf == NULL || drain_meta == NULL || io_rr_idx == NULL ||
+        out_should_clear_ring == NULL || n_kv == 0u || n_q < n_kv || (n_q % n_kv) != 0u ||
+        hd == 0u || hd > SCAR_QW4_MAX_HEAD_DIM ||
+        d_model < 64u || (d_model & 63u) != 0u || d_model > 65536u) {
+        return -1;
+    }
+    uint64_t o_in64 = (uint64_t)n_q * (uint64_t)hd;
+    if (o_in64 < (uint64_t)d_model || (o_in64 % (uint64_t)d_model) != 0ULL) {
+        return -1;
+    }
+
+    const uint32_t eff_min = (min_batch == 0u) ? SCAR_QW4_RRR_DRAIN_MIN_BATCH : min_batch;
+    const size_t rec_floats = (size_t)scar_core_qw4_rrr_drain_rec_floats(hd);
+    size_t dr_tot_floats = 0u, dr_tot_bytes = 0u;
+    if (scar_checked_mul3_sz((size_t)n_kv, (size_t)SCAR_QW4_RRR_DRAIN_RING_CAP, rec_floats, &dr_tot_floats) != 0 ||
+        scar_checked_mul_sz(dr_tot_floats, sizeof(float), &dr_tot_bytes) != 0) {
+        return -1;
+    }
+
+    uint64_t total = 0ULL;
+    for (uint32_t hkv = 0u; hkv < n_kv; ++hkv) {
+        uint32_t c = drain_meta[hkv];
+        if (c > SCAR_QW4_RRR_DRAIN_RING_CAP) c = SCAR_QW4_RRR_DRAIN_RING_CAP;
+        total += (uint64_t)c;
+    }
+    if (total < (uint64_t)eff_min) return 0;
+
+    const uint64_t stride = (total + (uint64_t)SCAR_QW4_USCAR_MAX_OBS - 1ULL) / (uint64_t)SCAR_QW4_USCAR_MAX_OBS;
+    const uint32_t cap_n  = (total < (uint64_t)SCAR_QW4_USCAR_MAX_OBS) ? (uint32_t)total : SCAR_QW4_USCAR_MAX_OBS;
+    size_t mat_bytes = 0u;
+    if (scar_checked_mul3_sz((size_t)cap_n, (size_t)d_model, sizeof(float), &mat_bytes) != 0) {
+        return -1;
+    }
+    float* q_mat = (float*)calloc(1u, mat_bytes);
+    float* y_mat = (float*)calloc(1u, mat_bytes);
+    if (!q_mat || !y_mat) {
+        free(q_mat);
+        free(y_mat);
+        return -1;
+    }
+
+    uint64_t seen = 0ULL;
+    uint32_t valid = 0u;
+    for (uint32_t hkv = 0u; hkv < n_kv && valid < cap_n; ++hkv) {
+        uint32_t cnt = drain_meta[hkv];
+        if (cnt > SCAR_QW4_RRR_DRAIN_RING_CAP) cnt = SCAR_QW4_RRR_DRAIN_RING_CAP;
+        for (uint32_t s = 0u; s < cnt && valid < cap_n; ++s) {
+            if ((seen % stride) == 0ULL) {
+                const float* rec = drain_buf +
+                    ((size_t)hkv * (size_t)SCAR_QW4_RRR_DRAIN_RING_CAP + (size_t)s) * rec_floats;
+                if (scar_qw4_gqa_lift_kv_to_d_f32(
+                        rec, rec + (size_t)hd, hkv, n_kv, n_q, hd, d_model,
+                        SCAR_QW4_USCAR_DRAIN_GAIN_F32,
+                        q_mat + (size_t)valid * (size_t)d_model,
+                        y_mat + (size_t)valid * (size_t)d_model) == 0) {
+                    valid++;
+                }
+            }
+            seen++;
+        }
+    }
+
+    int rc = 0;
+    if (valid > 0u) {
+        UScarStatsV2 st_pre;
+        int has_pre = (uscar_v2_get_stats(uscar_mm, &st_pre) == 0) ? 1 : 0;
+        uint64_t chash = SCAR_QW4_RRR_DRAIN_HASH_BASE +
+                         (uint64_t)(*io_rr_idx % SCAR_QW4_RRR_DRAIN_RING_HASHES);
+        int mrc = uscar_v2_mint_rrr_cartridge(
+            uscar_mm, chash, q_mat, y_mat, (int)valid,
+            (uint16_t)SCAR_QW4_USCAR_DEFAULT_RANK,
+            SCAR_QW4_USCAR_RIDGE_LAMBDA_F32,
+            SCAR_QW4_USCAR_REMEMBER_KAPPA_F32);
+        if (mrc != 0) {
+            /* If the store was already full (0 free slots, no in-memory mutation), clear the ring to prevent a
+             * per-turn retry storm while preserving error propagation on real I/O or msync failures. */
+            UScarStatsV2 st_post;
+            if (has_pre && uscar_v2_get_stats(uscar_mm, &st_post) == 0 &&
+                st_post.state_fp == st_pre.state_fp && st_post.free_slots == 0u) {
+                *out_should_clear_ring = 1;
+                rc = 0;
+            } else {
+                rc = -1;
+            }
+        } else {
+            *io_rr_idx = (*io_rr_idx + 1u) % SCAR_QW4_RRR_DRAIN_RING_HASHES;
+            *out_should_clear_ring = 1;
+            if (out_drained_opt != NULL) *out_drained_opt = valid;
+            if (out_hash_opt != NULL) *out_hash_opt = chash;
+            rc = 1;
+        }
+    } else {
+        *out_should_clear_ring = 1;
+    }
+
+    memset(q_mat, 0, mat_bytes);
+    memset(y_mat, 0, mat_bytes);
+    free(q_mat);
+    free(y_mat);
+    return rc;
 }

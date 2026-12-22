@@ -606,6 +606,8 @@ typedef struct {
     uint32_t*    sc_biorth_attn_q15;/* [qsa_n_kv * biorth_slots] per-step Q15 hit accumulator */
     uint32_t*    sc_biorth_count;   /* [qsa_n_kv] independent slot count per KV head */
     float*       sc_span_ema;       /* [qsa_n_kv] causal FIR span momentum per KV head */
+    float*       sc_drain_buf;      /* [qsa_n_kv * SCAR_QW4_RRR_DRAIN_RING_CAP * (2*qsa_hd + 2)] anchor-only RRR drain ring */
+    uint32_t*    sc_drain_meta;     /* [qsa_n_kv] per-KV-head saturating count in [0..SCAR_QW4_RRR_DRAIN_RING_CAP] */
 
     float*       ple_conv_ring;   /* [ple_conv_ring_len * ple_proj_rows] */
     uint32_t     ple_conv_pos;
@@ -628,6 +630,16 @@ struct ScarQw4CpuEngine {
 
     int                 has_uscar;
     ScarMmapView        uscar_mm;
+    uint32_t            uscar_anchor_layer; /* UINT32_MAX if no SCache layers */
+    uint32_t            uscar_drain_rr_idx; /* Round-robin drain hash slot [0..SCAR_QW4_RRR_DRAIN_RING_HASHES-1] */
+    /* Transient Online-RRR capture pointers (NULL outside scar_qw4_cpu_uscar_remember_tokens) */
+    float*              cap_q_obs;
+    float*              cap_y_obs;
+    float*              cap_innov;
+    uint32_t            cap_max_obs;
+    uint32_t            cap_cur_obs;
+    uint32_t            cap_stride_tokens;
+    uint32_t            cap_step_counter;
 
     /* Root tensors */
     Qw4MatSlot          embed_tokens;
@@ -905,6 +917,8 @@ void scar_qw4_cpu_close(ScarQw4CpuEngine* eng) {
             free(ly->sc_biorth_attn_q15);
             free(ly->sc_biorth_count);
             free(ly->sc_span_ema);
+            free(ly->sc_drain_buf);
+            free(ly->sc_drain_meta);
             free(ly->ple_conv_ring);
         }
         free(eng->layers);
@@ -1376,6 +1390,34 @@ int scar_qw4_cpu_open(
         }
     }
 
+    /* Wave D1: Identify canonical 3/4-depth anchor SCache layer & pre-allocate fixed O(1) Biorth drain ring */
+    eng->uscar_anchor_layer = UINT32_MAX;
+    if (eng->info.scache_layers > 0u) {
+        const uint32_t anchor_ord = scar_core_qw4_uscar_anchor_sc_ord(eng->info.scache_layers);
+        uint32_t cur_ord = 0u;
+        for (uint32_t l = 0u; l < h->num_layers; ++l) {
+            Qw4CpuLayer* ly = &eng->layers[l];
+            if (!ly->has_scache) continue;
+            if (cur_ord == anchor_ord) {
+                eng->uscar_anchor_layer = l;
+                if (eng->has_uscar) {
+                    size_t rec_floats = (size_t)scar_core_qw4_rrr_drain_rec_floats(ly->qsa_hd);
+                    size_t dr_slots = 0u, dr_floats = 0u;
+                    if (scar_checked_mul_sz((size_t)ly->qsa_n_kv, (size_t)SCAR_QW4_RRR_DRAIN_RING_CAP, &dr_slots) != 0 ||
+                        scar_checked_mul_sz(dr_slots, rec_floats, &dr_floats) != 0) {
+                        goto fail;
+                    }
+                    ly->sc_drain_buf  = (float*)calloc(dr_floats, sizeof(float));
+                    ly->sc_drain_meta = (uint32_t*)calloc((size_t)ly->qsa_n_kv, sizeof(uint32_t));
+                    if (!ly->sc_drain_buf || !ly->sc_drain_meta) goto fail;
+                    state_bytes += (uint64_t)dr_floats * sizeof(float) + (uint64_t)ly->qsa_n_kv * sizeof(uint32_t);
+                }
+                break;
+            }
+            cur_ord++;
+        }
+    }
+
     /* Validate root hyper_connection_mixer (FINAL_HC) vs final_norm AFTER hc_count is finalized! */
     if (scar_qw4_validate_final_hc(
             D, eng->info.hc_count, eng->final_norm.present,
@@ -1489,6 +1531,19 @@ fail:
     return -1;
 }
 
+static void qw4_cpu_clear_drain_ring(ScarQw4CpuEngine* eng) {
+    if (eng == NULL || eng->uscar_anchor_layer >= eng->info.num_layers) return;
+    Qw4CpuLayer* ly = &eng->layers[eng->uscar_anchor_layer];
+    if (ly->sc_drain_buf != NULL) {
+        size_t dr_floats = (size_t)ly->qsa_n_kv * (size_t)SCAR_QW4_RRR_DRAIN_RING_CAP *
+                           (size_t)scar_core_qw4_rrr_drain_rec_floats(ly->qsa_hd);
+        memset(ly->sc_drain_buf, 0, dr_floats * sizeof(float));
+    }
+    if (ly->sc_drain_meta != NULL) {
+        memset(ly->sc_drain_meta, 0, (size_t)ly->qsa_n_kv * sizeof(uint32_t));
+    }
+}
+
 int scar_qw4_cpu_reset_state(ScarQw4CpuEngine* eng) {
     if (eng == NULL) return -1;
     for (uint32_t l = 0u; l < eng->info.num_layers; ++l) {
@@ -1536,6 +1591,7 @@ int scar_qw4_cpu_reset_state(ScarQw4CpuEngine* eng) {
     eng->ple_tok_hist[0] = ple_pad_id;
     eng->ple_tok_hist[1] = ple_pad_id;
     eng->ple_tok_hist[2] = ple_pad_id;
+    qw4_cpu_clear_drain_ring(eng);
     return 0;
 }
 
@@ -1563,7 +1619,117 @@ const ScarBpeView* scar_qw4_cpu_get_bpe(const ScarQw4CpuEngine* eng) {
 
 int scar_qw4_cpu_gdpr_wipe_0x00(ScarQw4CpuEngine* eng, uint64_t cartridge_hash) {
     if (eng == NULL || !eng->has_uscar) return -1;
-    return uscar_v2_wipe_gdpr_0x00(&eng->uscar_mm, cartridge_hash);
+    int rc = uscar_v2_wipe_gdpr_0x00(&eng->uscar_mm, cartridge_hash);
+    if (rc == 0) qw4_cpu_clear_drain_ring(eng);
+    return rc;
+}
+
+int scar_qw4_cpu_uscar_get_stats(const ScarQw4CpuEngine* eng, UScarStatsV2* out_stats) {
+    if (out_stats != NULL) memset(out_stats, 0, sizeof(*out_stats));
+    if (eng == NULL || !eng->has_uscar || out_stats == NULL) return -1;
+    return uscar_v2_get_stats(&eng->uscar_mm, out_stats);
+}
+
+int scar_qw4_cpu_uscar_remember_tokens(
+    ScarQw4CpuEngine* eng,
+    uint64_t cartridge_hash,
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint16_t r_eff,
+    float ridge_lambda,
+    float horizon_kappa,
+    uint32_t* out_n_obs_opt
+) {
+    if (out_n_obs_opt != NULL) *out_n_obs_opt = 0u;
+    if (eng == NULL || !eng->has_uscar || eng->uscar_anchor_layer >= eng->info.num_layers ||
+        cartridge_hash == 0ULL || token_ids == NULL || count == 0u || count > SCAR_QW4_USCAR_REMEMBER_MAX_TOKENS) {
+        return -1;
+    }
+    if (!scar_isfinite_f32(ridge_lambda) || ridge_lambda < 0.0f ||
+        !scar_isfinite_f32(horizon_kappa) || horizon_kappa < -1.0f || horizon_kappa >= 1.0f) {
+        return -1;
+    }
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (token_ids[i] >= eng->info.vocab_size) return -1;
+    }
+    const uint32_t D = eng->info.d_model;
+    const uint16_t r_use = (r_eff == 0u) ? (uint16_t)SCAR_QW4_USCAR_DEFAULT_RANK : r_eff;
+    const uint32_t max_obs = (count < SCAR_QW4_USCAR_MAX_OBS) ? count : SCAR_QW4_USCAR_MAX_OBS;
+    const uint32_t stride  = (count + SCAR_QW4_USCAR_MAX_OBS - 1u) / SCAR_QW4_USCAR_MAX_OBS;
+
+    float* q_obs = (float*)calloc((size_t)max_obs * (size_t)D, sizeof(float));
+    float* y_obs = (float*)calloc((size_t)max_obs * (size_t)D, sizeof(float));
+    float* y_tgt = (float*)calloc((size_t)max_obs * (size_t)D, sizeof(float));
+    float* innov = (float*)calloc((size_t)max_obs, sizeof(float));
+    if (!q_obs || !y_obs || !y_tgt || !innov) {
+        free(q_obs); free(y_obs); free(y_tgt); free(innov);
+        return -1;
+    }
+
+    int rc = -1;
+    uint32_t n_obs = 0u;
+    if (scar_qw4_cpu_reset_state(eng) == 0) {
+        eng->cap_q_obs         = q_obs;
+        eng->cap_y_obs         = y_obs;
+        eng->cap_innov         = innov;
+        eng->cap_max_obs       = max_obs;
+        eng->cap_cur_obs       = 0u;
+        eng->cap_stride_tokens = stride;
+        eng->cap_step_counter  = 0u;
+
+        int prc = scar_qw4_cpu_prefill_tokens(
+            eng, token_ids, count,
+            SCAR_QW4_STEP_SKIP_READOUT | SCAR_QW4_STEP_MUTE_USCAR,
+            NULL, NULL);
+        n_obs = eng->cap_cur_obs;
+
+        eng->cap_q_obs         = NULL;
+        eng->cap_y_obs         = NULL;
+        eng->cap_innov         = NULL;
+        eng->cap_max_obs       = 0u;
+        eng->cap_cur_obs       = 0u;
+        eng->cap_stride_tokens = 1u;
+        eng->cap_step_counter  = 0u;
+        (void)scar_qw4_cpu_reset_state(eng);
+
+        if (prc == 0 && n_obs > 0u &&
+            scar_qw4_build_causal_fact_targets_f32(
+                q_obs, y_obs, innov, n_obs, D, SCAR_QW4_USCAR_TARGET_GAIN_F32, y_tgt) == 0) {
+            rc = uscar_v2_mint_rrr_cartridge(
+                &eng->uscar_mm, cartridge_hash, q_obs, y_tgt, (int)n_obs,
+                r_use, ridge_lambda, horizon_kappa);
+        }
+    }
+
+    memset(q_obs, 0, (size_t)max_obs * (size_t)D * sizeof(float));
+    memset(y_obs, 0, (size_t)max_obs * (size_t)D * sizeof(float));
+    memset(y_tgt, 0, (size_t)max_obs * (size_t)D * sizeof(float));
+    memset(innov, 0, (size_t)max_obs * sizeof(float));
+    free(q_obs); free(y_obs); free(y_tgt); free(innov);
+    if (rc == 0 && out_n_obs_opt != NULL) *out_n_obs_opt = n_obs;
+    return rc;
+}
+
+int scar_qw4_cpu_uscar_drain_biorth(
+    ScarQw4CpuEngine* eng,
+    uint32_t min_batch,
+    uint32_t* out_drained_opt,
+    uint64_t* out_hash_opt
+) {
+    if (out_drained_opt != NULL) *out_drained_opt = 0u;
+    if (out_hash_opt != NULL) *out_hash_opt = 0ULL;
+    if (eng == NULL || !eng->has_uscar || eng->uscar_anchor_layer >= eng->info.num_layers) return -1;
+    Qw4CpuLayer* ly = &eng->layers[eng->uscar_anchor_layer];
+    if (ly->sc_drain_buf == NULL || ly->sc_drain_meta == NULL) return -1;
+
+    int should_clear = 0;
+    int rc = scar_qw4_drain_biorth_ring_to_uscar(
+        &eng->uscar_mm, ly->sc_drain_buf, ly->sc_drain_meta,
+        ly->qsa_n_kv, ly->qsa_n_q, ly->qsa_hd, eng->info.d_model,
+        min_batch, &eng->uscar_drain_rr_idx, &should_clear,
+        out_drained_opt, out_hash_opt);
+    if (should_clear) qw4_cpu_clear_drain_ring(eng);
+    return rc;
 }
 
 int scar_qw4_cpu_set_readout_params(
@@ -1740,6 +1906,7 @@ int scar_qw4_cpu_load_state_mem(
     if (rc == 0 && eng->h_state != NULL) {
         memset(eng->h_state, 0, (size_t)eng->info.hc_count * (size_t)eng->info.d_model * sizeof(float));
     }
+    if (rc == 0) qw4_cpu_clear_drain_ring(eng);
     return rc;
 }
 
@@ -1763,6 +1930,7 @@ int scar_qw4_cpu_load_state_file(ScarQw4CpuEngine* eng, const char* path, int ve
     if (rc == 0 && eng->h_state != NULL) {
         memset(eng->h_state, 0, (size_t)eng->info.hc_count * (size_t)eng->info.d_model * sizeof(float));
     }
+    if (rc == 0) qw4_cpu_clear_drain_ring(eng);
     return rc;
 }
 
@@ -1825,6 +1993,8 @@ static void qw4_biorth_recompute_poles_head(
 static int qw4_run_scache_mh_layer(
     ScarQw4CpuEngine* eng,
     Qw4CpuLayer* ly,
+    uint32_t step_flags,
+    int is_anchor_layer,
     const float* x_norm,
     float* out_y,
     float* out_innov,
@@ -2017,6 +2187,8 @@ static int qw4_run_scache_mh_layer(
                 const float* k_rot_h = k_old_rot + (size_t)hkv * (size_t)hd;
                 const float* v_old_h = v_old     + (size_t)hkv * (size_t)hd;
                 int modified = 0;
+                int displaced_full = 0;
+                float displaced_score = 0.0f;
                 uint32_t target_slot = UINT32_MAX;
 
                 if (dup_slot != UINT32_MAX) {
@@ -2044,6 +2216,8 @@ static int qw4_run_scache_mh_layer(
                             }
                             if (cand_score > min_score) {
                                 target_slot = min_slot;
+                                displaced_full = 1;
+                                displaced_score = min_score;
                                 modified = 1;
                             }
                         }
@@ -2051,6 +2225,22 @@ static int qw4_run_scache_mh_layer(
                 }
 
                 if (modified && target_slot < bmax) {
+                    /* Wave D1: Record evicted full-slot Biorth entry BEFORE overwriting (saturating ring, anchor only) */
+                    if (displaced_full && is_anchor_layer && eng->has_uscar &&
+                        (step_flags & SCAR_QW4_STEP_MUTE_USCAR) == 0u &&
+                        ly->sc_drain_buf != NULL && ly->sc_drain_meta != NULL) {
+                        uint32_t dcnt = ly->sc_drain_meta[hkv];
+                        if (dcnt < SCAR_QW4_RRR_DRAIN_RING_CAP) {
+                            const size_t rec_floats = (size_t)scar_core_qw4_rrr_drain_rec_floats(hd);
+                            float* drec = ly->sc_drain_buf +
+                                ((size_t)hkv * (size_t)SCAR_QW4_RRR_DRAIN_RING_CAP + (size_t)dcnt) * rec_floats;
+                            memcpy(drec,            bk_h + (size_t)target_slot * (size_t)hd, (size_t)hd * sizeof(float));
+                            memcpy(drec + (size_t)hd, bv_h + (size_t)target_slot * (size_t)hd, (size_t)hd * sizeof(float));
+                            drec[2u * (size_t)hd]      = (float)bb_h[target_slot];
+                            drec[2u * (size_t)hd + 1u] = displaced_score;
+                            ly->sc_drain_meta[hkv] = dcnt + 1u;
+                        }
+                    }
                     memcpy(bk_h  + (size_t)target_slot * (size_t)hd, ku_h,    (size_t)hd * sizeof(float));
                     memcpy(bkr_h + (size_t)target_slot * (size_t)hd, k_rot_h, (size_t)hd * sizeof(float));
                     float* bv_dst = bv_h + (size_t)target_slot * (size_t)hd;
@@ -2188,9 +2378,11 @@ static int qw4_run_scache_mh_layer(
         }
     }
 
-    /* 5. Optional .uscar v2 O(1) associative memory query in D-dim (GDPR-wipeable, live from t=0) */
+    /* 5. Optional .uscar v2 O(1) associative memory query & anchor-layer Online-RRR capture in D-dim */
     const uint32_t q_fold = o_in / D;
-    if (eng->has_uscar) {
+    const int mute_uscar  = ((step_flags & SCAR_QW4_STEP_MUTE_USCAR) != 0u) ? 1 : 0;
+    const int do_capture  = (is_anchor_layer && eng->cap_q_obs != NULL && eng->cap_y_obs != NULL) ? 1 : 0;
+    if (eng->has_uscar && (!mute_uscar || do_capture)) {
         double inv_qf = 1.0 / (double)q_fold;
         for (uint32_t c = 0u; c < D; ++c) {
             double acc = 0.0;
@@ -2198,17 +2390,37 @@ static int qw4_run_scache_mh_layer(
             qu_D[c] = scar_clamp_f64_to_f32(acc * inv_qf);
         }
         (void)scar_unit_row_2e_f32(qu_D, qu_D, (int)D, 0.0f);
-        memset(eng->uscar_tmp, 0, (size_t)D * sizeof(float));
-        float max_res = 0.0f;
-        uscar_v2_query_o1_cpu(&eng->uscar_mm, qu_D, 1, eng->uscar_tmp, &max_res);
-        double u2 = 0.0;
-        for (uint32_t c = 0u; c < D; ++c) u2 += (double)eng->uscar_tmp[c] * (double)eng->uscar_tmp[c];
-        if (u2 > 1.0e-12) {
-            if (io_uscar_hits != NULL) (*io_uscar_hits)++;
-            for (uint32_t f = 0u; f < q_fold; ++f) {
+        if (do_capture) {
+            if ((eng->cap_step_counter % eng->cap_stride_tokens) == 0u && eng->cap_cur_obs < eng->cap_max_obs) {
+                const uint32_t oi = eng->cap_cur_obs;
+                memcpy(eng->cap_q_obs + (size_t)oi * (size_t)D, qu_D, (size_t)D * sizeof(float));
+                float* yd = eng->cap_y_obs + (size_t)oi * (size_t)D;
                 for (uint32_t c = 0u; c < D; ++c) {
-                    size_t idx = (size_t)f * (size_t)D + (size_t)c;
-                    y_o_in[idx] = scar_clamp_f64_to_f32((double)y_o_in[idx] + 0.5 * (double)eng->uscar_tmp[c]);
+                    double acc_y = 0.0;
+                    for (uint32_t f = 0u; f < q_fold; ++f) {
+                        acc_y += (double)scar_core_sanitize_f32(y_o_in[(size_t)f * (size_t)D + c]);
+                    }
+                    yd[c] = scar_clamp_f64_to_f32(acc_y * inv_qf);
+                }
+                if (eng->cap_innov != NULL) eng->cap_innov[oi] = surp;
+                eng->cap_cur_obs = oi + 1u;
+            }
+            eng->cap_step_counter++;
+        }
+        if (!mute_uscar) {
+            memset(eng->uscar_tmp, 0, (size_t)D * sizeof(float));
+            float max_res = 0.0f;
+            uscar_v2_query_o1_cpu(&eng->uscar_mm, qu_D, 1, eng->uscar_tmp, &max_res);
+            double u2 = 0.0;
+            for (uint32_t c = 0u; c < D; ++c) u2 += (double)eng->uscar_tmp[c] * (double)eng->uscar_tmp[c];
+            if (u2 > 1.0e-12) {
+                if (io_uscar_hits != NULL) (*io_uscar_hits)++;
+                for (uint32_t f = 0u; f < q_fold; ++f) {
+                    for (uint32_t c = 0u; c < D; ++c) {
+                        size_t idx = (size_t)f * (size_t)D + (size_t)c;
+                        y_o_in[idx] = scar_clamp_f64_to_f32(
+                            (double)y_o_in[idx] + (double)SCAR_QW4_USCAR_INJ_SCALE_F32 * (double)eng->uscar_tmp[c]);
+                    }
                 }
             }
         }
@@ -2612,7 +2824,8 @@ int scar_qw4_cpu_step_token_ex(
                 if (qw4_run_deltanet_layer(eng, ly, eng->x_norm, eng->sub_out) != 0) return -1;
             } else {
                 float inv = 0.0f;
-                if (qw4_run_scache_mh_layer(eng, ly, eng->x_norm, eng->sub_out, &inv, &uscar_hits) != 0) return -1;
+                int is_anc = (l == eng->uscar_anchor_layer) ? 1 : 0;
+                if (qw4_run_scache_mh_layer(eng, ly, step_flags, is_anc, eng->x_norm, eng->sub_out, &inv, &uscar_hits) != 0) return -1;
                 innov_sum += (double)inv;
                 innov_cnt++;
             }
@@ -2799,7 +3012,7 @@ int scar_qw4_cpu_prefill_tokens(
     uint64_t batch_hits = 0ULL;
     for (uint32_t i = 0u; i < count; ++i) {
         const int is_last = (i + 1u == count) ? 1 : 0;
-        const uint32_t f = is_last ? step_flags : SCAR_QW4_STEP_SKIP_READOUT;
+        const uint32_t f = is_last ? step_flags : (step_flags | SCAR_QW4_STEP_SKIP_READOUT);
         ScarQw4StepMetrics step_m;
         ScarQw4StepMetrics* mp = is_last ? out_last_metrics : (out_last_metrics != NULL ? &step_m : NULL);
         if (scar_qw4_cpu_step_token_ex(

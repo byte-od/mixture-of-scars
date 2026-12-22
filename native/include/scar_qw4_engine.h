@@ -355,7 +355,8 @@ const ScarBpeView* scar_qw4_cpu_get_bpe(const ScarQw4CpuEngine* eng);
 
 /* Step execution flags for scar_qw4_{cpu,metal}_step_token_ex(). */
 #define SCAR_QW4_STEP_SKIP_READOUT 0x0001u
-#define SCAR_QW4_STEP_KNOWN_MASK   SCAR_QW4_STEP_SKIP_READOUT
+#define SCAR_QW4_STEP_MUTE_USCAR   0x0002u
+#define SCAR_QW4_STEP_KNOWN_MASK   (SCAR_QW4_STEP_SKIP_READOUT | SCAR_QW4_STEP_MUTE_USCAR)
 
 /* Single-source fail-closed validator for step_flags + out_logits_opt across C99 & Metal. */
 static inline int scar_qw4_validate_step_flags(uint32_t step_flags, const float* out_logits_opt) {
@@ -409,8 +410,68 @@ int  scar_qw4_cpu_prefill_tokens(
     ScarQw4StepMetrics* out_last_metrics
 );
 
+/* Wave D1: Single-source causal fact target synthesis (salience-weighted backward suffix-mean, zero Softmax/exp)
+ * and exact GQA-adjoint KV-to-D lift shared by C99 and Apple Metal Online RRR minting. */
+int scar_qw4_build_causal_fact_targets_f32(
+    const float* q_obs,
+    const float* y_obs,
+    const float* innov_opt,
+    uint32_t n_obs,
+    uint32_t d_model,
+    float gain,
+    float* out_y_tgt
+);
+int scar_qw4_gqa_lift_kv_to_d_f32(
+    const float* k_ev,
+    const float* v_ev,
+    uint32_t hkv,
+    uint32_t n_kv,
+    uint32_t n_q,
+    uint32_t hd,
+    uint32_t d_model,
+    float gain,
+    float* out_q_d,
+    float* out_y_d
+);
+/* Wave D1 DRY: Single-source Biorth drain ring -> .uscar v2 Online RRR helper shared by CPU & Metal.
+ * Returns 1 if minted, 0 if below min_batch or benign skip (all slots zero/full store), -1 on error. */
+int scar_qw4_drain_biorth_ring_to_uscar(
+    ScarMmapView* uscar_mm,
+    const float* drain_buf,
+    const uint32_t* drain_meta,
+    uint32_t n_kv,
+    uint32_t n_q,
+    uint32_t hd,
+    uint32_t d_model,
+    uint32_t min_batch,
+    uint32_t* io_rr_idx,
+    int* out_should_clear_ring,
+    uint32_t* out_drained_opt,
+    uint64_t* out_hash_opt
+);
+
 /* Direct GDPR 0x00 surgical wipe on attached .uscar v2 cartridge (< 1 ms) */
 int  scar_qw4_cpu_gdpr_wipe_0x00(ScarQw4CpuEngine* eng, uint64_t cartridge_hash);
+/* Wave D1: Online RRR fact minting (resets recurrent state on entry & exit; mutes .uscar during capture) */
+int  scar_qw4_cpu_uscar_remember_tokens(
+    ScarQw4CpuEngine* eng,
+    uint64_t cartridge_hash,
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint16_t r_eff,
+    float ridge_lambda,
+    float horizon_kappa,
+    uint32_t* out_n_obs_opt
+);
+/* Wave D1: Drain evicted anchor-layer BiorthogonalDualWheel entries into .uscar v2 via Online RRR.
+ * Returns 1 if a cartridge was minted, 0 if below min_batch, -1 on error. */
+int  scar_qw4_cpu_uscar_drain_biorth(
+    ScarQw4CpuEngine* eng,
+    uint32_t min_batch,
+    uint32_t* out_drained_opt,
+    uint64_t* out_hash_opt
+);
+int  scar_qw4_cpu_uscar_get_stats(const ScarQw4CpuEngine* eng, UScarStatsV2* out_stats);
 
 /* Readout-only Tsallis-1.5 / vacuum / anti-loop parameter update (never alters baked SCache dynamics). */
 int  scar_qw4_cpu_set_readout_params(
@@ -519,6 +580,23 @@ int  scar_qw4_metal_prefill_tokens(
 );
 
 int  scar_qw4_metal_gdpr_wipe_0x00(ScarQw4MetalEngine* eng, uint64_t cartridge_hash);
+int  scar_qw4_metal_uscar_remember_tokens(
+    ScarQw4MetalEngine* eng,
+    uint64_t cartridge_hash,
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint16_t r_eff,
+    float ridge_lambda,
+    float horizon_kappa,
+    uint32_t* out_n_obs_opt
+);
+int  scar_qw4_metal_uscar_drain_biorth(
+    ScarQw4MetalEngine* eng,
+    uint32_t min_batch,
+    uint32_t* out_drained_opt,
+    uint64_t* out_hash_opt
+);
+int  scar_qw4_metal_uscar_get_stats(const ScarQw4MetalEngine* eng, UScarStatsV2* out_stats);
 
 /* Readout-only Tsallis-1.5 / vacuum / anti-loop parameter update (never alters baked SCache dynamics). */
 int  scar_qw4_metal_set_readout_params(

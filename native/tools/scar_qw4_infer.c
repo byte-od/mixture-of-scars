@@ -265,6 +265,7 @@ static void qw4_print_usage(void) {
         "  --engram <path>          Optional SCARENG1 PLE/Engram O(1) mmap table\n"
         "  --bpe <path>             Optional SCARBPE1 binary tokenizer (zero JSON)\n"
         "  --uscar <path>           Optional .uscar v2 associative cartridge store\n"
+        "  --uscar-create           Create empty .uscar v2 at --uscar if missing (Law-10 O_EXCL)\n"
         "  --load-state <path>      Optional SCARQW4S O(1) state snapshot to load before stepping\n"
         "  --save-state <path>      Optional SCARQW4S O(1) state snapshot to save atomically on clean exit\n"
         "  --prompt <utf8>          Prompt text (encoded via SCARBPE1 or byte fallback)\n"

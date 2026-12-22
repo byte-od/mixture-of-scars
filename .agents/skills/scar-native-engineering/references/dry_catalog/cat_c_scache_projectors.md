@@ -1,6 +1,6 @@
 # Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`128` Estado 1 + `75` Estado 2 = `203` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`150` Estado 1 + `78` Estado 2 = `228` símbolos (`0` Estado 3)**
 
 ## Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
@@ -135,6 +135,28 @@
 | `scar_core_wy_bus_channel_ex` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Mapeamento único `(g, s) -> canal` contíguo (`g*64+s`) em MH vs intercalado em legado (`M5.14b`) |
 | `scar_core_ring_should_write_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Predicado unificado de escrita no `SlidingRing` (`M5.14b`, C99/Metal/CUDA) |
 | `scar_wy_bus_channel_ex` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Wrapper C/C++/CUDA de `scar_core_wy_bus_channel_ex` (`M5.14b`) |
+| `SCAR_QW4_USCAR_INJ_SCALE_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Escala de injeção `.uscar v2` (`0.5f`) compartilhada entre C99 (`scar_qw4_engine_cpu.c`) e Metal (`k_qw4_elem_op` `mode==5u`, Wave D1) |
+| `SCAR_QW4_USCAR_TARGET_GAIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto trust-region RMS (`0.25f`) de alvos causais `remember_tokens` (C99 + Metal, Wave D1) |
+| `SCAR_QW4_USCAR_REMEMBER_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limiar cosseno padrão (`0.25f`) de cartuchos Online RRR (`scar_qw4_agent.c` + C99 + Metal, Wave D1) |
+| `SCAR_QW4_USCAR_RIDGE_LAMBDA_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Regularização ridge padrão (`0.05f`) de cartuchos Online RRR (`scar_qw4_agent.c` + C99 + Metal, Wave D1) |
+| `SCAR_QW4_USCAR_MAX_OBS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `64u` de observações Online RRR garantindo caminho Dual Thin-QR `< 3 ms` em `D=2048` (C99 + Metal, Wave D1) |
+| `SCAR_QW4_USCAR_DEFAULT_RANK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Posto padrão `8u` de cartuchos `.uscar v2` (`scar_qw4_agent.c` + `tool_common.h` + C99 + Metal, Wave D1) |
+| `SCAR_QW4_SC_USCAR_BIT_QUERY` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `1u` de `ScarGpuQw4ScacheParams.has_uscar` habilitando cálculo `qu_D` (MSL + Metal, Wave D1) |
+| `SCAR_QW4_SC_USCAR_BIT_DRAIN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `2u` de `ScarGpuQw4ScacheParams.has_uscar` habilitando gravação Zero-Sync de evicções Biorth (MSL + Metal, Wave D1) |
+| `SCAR_QW4_RRR_DRAIN_RING_CAP` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Capacidade saturante por cabeça KV (`64u`) do anel de drain `Biorth -> .uscar v2` (C99 + MSL + Metal, Wave D1) |
+| `SCAR_QW4_RRR_DRAIN_MIN_BATCH` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Lote mínimo padrão (`8u`) para disparo de drain Online RRR (C99 + Metal + `scar_qw4_serve.c`, Wave D1) |
+| `SCAR_QW4_RRR_DRAIN_RING_HASHES` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Número de hashes rotativos (`8u`) do anel de drain automático (C99 + Metal, Wave D1) |
+| `SCAR_QW4_RRR_DRAIN_HASH_BASE` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Base reservada `0x5252524452414940ULL` de cartuchos auto-RRR (C99 + Metal + `scar_qw4_agent.c` + testes, Wave D1) |
+| `SCAR_QW4_RRR_DRAIN_HASH_MASK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Máscara `0xFFFFFFFFFFFFFFF8ULL` de proteção do namespace reservado auto-RRR (`scar_qw4_agent.c` + testes, Wave D1) |
+| `scar_core_qw4_uscar_anchor_sc_ord` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Camada âncora canônica a `3/4` de profundidade (`(3*(N-1))/4`, C99 + Metal, Wave D1) |
+| `UScarStatsV2` | `native/include/scar_api.h` | C11 / C++20 | Struct de estatísticas Law-1 verificadas de store `.uscar v2` (`scar_uscar_v2.c` + C99 + Metal + `serve` + testes, Wave D1) |
+| `uscar_v2_get_stats` | `native/include/scar_api.h` | C11 / C++20 | Consulta fail-closed de `UScarStatsV2` + `state_fp` (`scar_uscar_v2.c` + C99 + Metal + testes, Wave D1) |
+| `scar_qw4_build_causal_fact_targets_f32` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Síntese causal de alvos por média-sufixo linear + teto RMS trust-region (zero Softmax/exp; `scar_qw4_containers.c` + C99 + Metal + testes, Wave D1) |
+| `scar_qw4_gqa_lift_kv_to_d_f32` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Elevação adjunta GQA `(k_ev, v_ev) -> (q_D, y_D)` normalizada `2^E` (`scar_qw4_containers.c` + Gate 30, Wave D1) |
+| `SCAR_QW4_USCAR_REMEMBER_MAX_TOKENS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `1024u` de tokens em `remember_tokens` (C99 + Metal + `serve`, Wave D1) |
+| `scar_core_qw4_rrr_drain_rec_floats` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Stride único `2*hd + 2` de registro do anel drain Biorth (C99 + Metal + MSL, Wave D1) |
+| `scar_core_qw4_uscar_cap_row_floats` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Stride único `2*D + 4` de linha de captura Online RRR (Metal + MSL, Wave D1) |
+| `scar_qw4_drain_biorth_ring_to_uscar` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Helper único de drain Biorth -> `.uscar v2` + proteção full-store (`scar_qw4_containers.c` + C99 + Metal, Wave D1) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -214,6 +236,9 @@
 | `SCAR_QW4_BIORTH_WOODBURY_REFRESH_PERIOD` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`64u`, `1×` em `k_qw4_scache_mh_biorth_update` para refresh anti-drift de `G_inv`; promover no 2º consumidor CUDA/C99) |
 | `SCAR_QW4_BIORTH_WOODBURY_ALPHA_MIN_RATIO_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.25f`, `1×` em `scar_core_qw4_biorth_woodbury_alpha_ok_f32`) |
 | `SCAR_QW4_BIORTH_DD_ABS_MAX_BITS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0x49742400u` = `1e6f`, `1×` em `scar_core_qw4_biorth_dd_is_normal_f32`) |
+| `SCAR_QW4_RRR_DRAIN_REC_META_FLOATS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`2u`, `1×` em `scar_core_qw4_rrr_drain_rec_floats`, Wave D1) |
+| `SCAR_QW4_USCAR_CAP_ROW_PAD_FLOATS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`4u`, `1×` em `scar_core_qw4_uscar_cap_row_floats`, Wave D1) |
+| `SCAR_QW4_USCAR_DRAIN_GAIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.20f`, `1×` em `scar_qw4_drain_biorth_ring_to_uscar`, Wave D1) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

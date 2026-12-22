@@ -1,6 +1,6 @@
 # Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`), `Safetensors`, `ScarJsonCursor` & Camada Agêntica
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`168` Estado 1 + `19` Estado 2 = `187` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`177` Estado 1 + `25` Estado 2 = `202` símbolos (`0` Estado 3)**
 
 ## Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`), `Safetensors`, `ScarJsonCursor` & Camada Agêntica
 
@@ -174,14 +174,23 @@
 | `scar_qw4_format_chat_prompt_ex` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Formatador ChatML Qwen4 estendido expondo `out_sys_prefix_bytes_opt` + `out_turn_prefix_bytes_opt` e alinhamento `<think>\n\n</think>\n\n` (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30, Wave B3) |
 | `scar_qw4_resolve_prefix_token_len` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Resolvedor $\mathcal{O}(n)$ sem reconstrução de HT BPE com verificação de barreira especial + fallback exato `memcmp` (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30, Wave B3) |
 | `scar_qw4_cached_prefill_ex` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Prefill cacheado com checkpoint BPE-invariante `save_prefix_len_opt` e tag `is_root` em `sys_prefix` (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30, Wave B3) |
-| `scar_qw4_cache_capture_post_turn` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Captura pós-geração fechada de turno (`[gen_tail, <|im_end|>\n]`, `0.0-ULP` + `clear_recent_tokens`) pós-flush HTTP/SSE (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30, Wave B3) |
+| `scar_qw4_cache_capture_post_turn` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Captura pós-geração fechada de turno (`[gen_tail, <|im_end|>\n]`, `0.0-ULP`) pós-flush HTTP/SSE (`scar_qw4_agent.c` + Gate 30, Wave B3) |
+| `SCAR_QW4_STEP_MUTE_USCAR` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Flag `0x0002u` que silencia `.uscar v2` durante captura Online RRR (C99 + Metal + testes, Wave D1) |
+| `SCAR_QW4_AGENT_MAX_STRBUF` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Teto `16 MiB` de buffer de string ChatML/SSE (`scar_qw4_agent.c` + `scar_qw4_serve.c`, Wave 1A) |
+| `SCAR_QW4_POST_TURN_RECONCILE_MAX_TOKENS` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Teto `2048u` de reconciliação pós-turno Regime B (`scar_qw4_agent.c` + testes, Wave 1A) |
+| `scar_qw4_cache_capture_post_turn_ex` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Captura exata Regime A/B (`0.0-ULP` + `tool_calls` + `enable_thinking` + sem poluir hits; `scar_qw4_agent.c` + `serve` + Gate 30, Wave 1A) |
+| `ScarQw4UscarRememberRequest` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Struct de `POST /v1/scar/uscar/remember` (`scar_qw4_agent.c` + `serve` + Gate 30, Wave D1) |
+| `scar_qw4_uscar_remember_request_free` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Liberação com zeroização segura de `ScarQw4UscarRememberRequest` (`scar_qw4_agent.c` + `serve` + Gate 30, Wave D1) |
+| `scar_qw4_parse_uscar_remember_request_json` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Parser estrito allowlist de `/v1/scar/uscar/remember` rejeitando namespace auto-RRR (`scar_qw4_agent.c` + `serve` + Gate 30, Wave D1) |
+| `SCAR_QW4_USCAR_REMEMBER_MAX_BODY_BYTES` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Teto `65536u` de corpo JSON `/v1/scar/uscar/remember` (`scar_qw4_agent.c` + `serve`, Wave D1) |
+| `SCAR_QW4_ADMIN_SMALL_MAX_BODY_BYTES` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Teto `4096u` de corpo JSON admin wipe/cache-clear (`scar_qw4_agent.c` + `serve`, Wave D1) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
 | `ScarQw4SubId` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (enum canônico de sub-IDs `SCARQW41`) |
 | `scar_json_parse_i64` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (parser overflow-safe JSON `int64_t` em `scar_safetensors.c`; promover no 2º chamador direto) |
-| `SCAR_QW4_STEP_KNOWN_MASK` | `native/include/scar_qw4_engine.h` | Já em `scar_qw4_engine.h` (máscara `0x0001u` usada exclusivamente por `scar_qw4_validate_step_flags`) |
+| `SCAR_QW4_STEP_KNOWN_MASK` | `native/include/scar_qw4_engine.h` | Já em `scar_qw4_engine.h` (máscara `0x0003u` usada por `scar_qw4_validate_step_flags`, Wave D1) |
 | `SCAR_QW4_SAMP_FILTER_MARGIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (margem `2.0001f` do filtro exato `(z - zmax) >= -2.0001f` em `k_qw4_tsallis15_stage2`) |
 | `SCAR_QW4_MOE_IND_COUNT` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (contagem canônica `7u` de slots `ScarGpuIndirectArgs` em `scar_qw4_metal.mm`) |
 | `SCAR_QW4_FAST_TILE_E_SPAN` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (amplitude binária máxima `64` em expoentes `2^E` usada em `msl_qw4_scan_tile_e_span`, Wave B1) |
@@ -198,6 +207,12 @@
 | `scar_qw4_prefix_cache_put` | `native/include/scar_qw4_agent.h` | Já na C ABI pública (`scar_qw4_agent.h`; inserção LRU RAM+disco `is_root=0`, testada em Gate 30; promover no 2º chamador externo) |
 | `SCAR_QW4_DISK_PREFIX_CACHE_MAX_MB` | `native/include/scar_qw4_agent.h` | Já em `scar_qw4_agent.h` (teto CLI `16384u` MiB para `--disk-cache-mb` em `scar_qw4_serve.c`) |
 | `scar_qw4_build_sse_chunk_json` | `native/include/scar_qw4_agent.h` | Já na C ABI pública (`scar_qw4_agent.h`; serializador de chunk SSE em `scar_qw4_serve.c`) |
+| `scar_qw4_cpu_uscar_remember_tokens` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (ligado via `scar_qw4_agent.c` + Gate 30, Wave D1) |
+| `scar_qw4_cpu_uscar_drain_biorth` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (ligado via `scar_qw4_agent.c` + Gate 30, Wave D1) |
+| `scar_qw4_cpu_uscar_get_stats` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (ligado via `scar_qw4_agent.c` + Gate 30, Wave D1) |
+| `scar_qw4_metal_uscar_remember_tokens` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (ligado via `scar_qw4_agent.h` + Gate 27p, Wave D1) |
+| `scar_qw4_metal_uscar_drain_biorth` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (ligado via `scar_qw4_agent.h` + Gate 27p, Wave D1) |
+| `scar_qw4_metal_uscar_get_stats` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (ligado via `scar_qw4_agent.h` + Gate 27p, Wave D1) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

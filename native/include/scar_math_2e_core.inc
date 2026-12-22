@@ -3085,3 +3085,40 @@ SCAR_M2E_FN float scar_core_qw4_sat_inv_rms_2e_f32(float mean_sq_y, int scale_ex
     float r = SCAR_M2E_SQRTF(den);
     return (r > 0.0f && scar_core_isfinite_f32(r)) ? scar_core_sanitize_f32(1.0f / r) : 0.0f;
 }
+
+/* Wave D1: Single-source Qw4 <-> .uscar v2 Online RRR & Zero-Sync Biorth Drain constants (C11 + CUDA + Metal MSL) */
+#define SCAR_QW4_USCAR_INJ_SCALE_F32        0.5f
+#define SCAR_QW4_USCAR_TARGET_GAIN_F32      0.25f
+#define SCAR_QW4_USCAR_DRAIN_GAIN_F32       0.20f
+#define SCAR_QW4_USCAR_REMEMBER_KAPPA_F32   0.25f
+#define SCAR_QW4_USCAR_RIDGE_LAMBDA_F32     0.05f
+#define SCAR_QW4_USCAR_MAX_OBS              64u
+#define SCAR_QW4_USCAR_DEFAULT_RANK         8u
+#define SCAR_QW4_USCAR_REMEMBER_MAX_TOKENS  1024u
+#define SCAR_QW4_RRR_DRAIN_REC_META_FLOATS  2u
+#define SCAR_QW4_USCAR_CAP_ROW_PAD_FLOATS   4u
+
+#define SCAR_QW4_SC_USCAR_BIT_QUERY         1u
+#define SCAR_QW4_SC_USCAR_BIT_DRAIN         2u
+
+#define SCAR_QW4_RRR_DRAIN_RING_CAP         64u
+#define SCAR_QW4_RRR_DRAIN_MIN_BATCH        8u
+#define SCAR_QW4_RRR_DRAIN_RING_HASHES      8u
+#define SCAR_QW4_RRR_DRAIN_HASH_BASE        0x5252524452414940ULL
+#define SCAR_QW4_RRR_DRAIN_HASH_MASK        0xFFFFFFFFFFFFFFF8ULL
+
+/* Canonical anchor SCache ordinal (3/4 depth): l_anchor = 27 on 35B (10 SCache layers -> ord 6 -> layer 27),
+ * or ord 0 on 1-SCache fixtures, always invariant across CPU and Metal. */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_uscar_anchor_sc_ord(SCAR_M2E_U32 num_sc_layers) {
+    return (num_sc_layers > (SCAR_M2E_U32)1u)
+        ? (((SCAR_M2E_U32)3u * (num_sc_layers - (SCAR_M2E_U32)1u)) / (SCAR_M2E_U32)4u)
+        : (SCAR_M2E_U32)0u;
+}
+/* Single-source Biorth drain record float stride: [k_ev(hd), v_ev(hd), birth, score] */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_rrr_drain_rec_floats(SCAR_M2E_U32 hd) {
+    return (SCAR_M2E_U32)2u * hd + (SCAR_M2E_U32)SCAR_QW4_RRR_DRAIN_REC_META_FLOATS;
+}
+/* Single-source Metal Online-RRR capture row float stride: [qu_D(D), y_fold(D), innov, pad(3)] */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_uscar_cap_row_floats(SCAR_M2E_U32 d_model) {
+    return (SCAR_M2E_U32)2u * d_model + (SCAR_M2E_U32)SCAR_QW4_USCAR_CAP_ROW_PAD_FLOATS;
+}

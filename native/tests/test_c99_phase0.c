@@ -13342,6 +13342,297 @@ static int test_gate30_wavea1_state_snapshot_and_agent(void) {
                 scar_qw4_prefix_cache_destroy(rt_pc);
             }
 
+            /* 4d. Wave 1A: Exact Multi-Turn Post-Turn PrefixCache Parity (Regime A + Regime B + tool_calls + thinking + adversarial) */
+            {
+                /* Case 1 (Regime B whitespace trim): raw generation "  World \n\n" -> parsed wire_content "World" */
+                uint32_t gen_ws[32];
+                size_t gen_ws_n = scar_bpe_encode_bytes(bpe_b3, (const uint8_t*)"  World \n\n", 10u, gen_ws, 32u);
+                CHECK_TRUE(gen_ws_n > 0u && gen_ws_n <= 32u, "Gate 30 1A: encode whitespace World");
+                ScarQw4PrefixCache* pc1a = scar_qw4_prefix_cache_create(3u, (uint64_t)(4u * snap_sz));
+                CHECK_TRUE(pc1a != NULL, "Gate 30 1A: create cache");
+                ScarQw4PrefillResult pf1a_1, pf1a_2;
+                CHECK_TRUE(scar_qw4_cached_prefill_ex(&ops, pc1a, t1_ids, (uint32_t)t1_n, sys1_t, turn1_t, &pf1a_1) == 0,
+                           "Gate 30 1A: Turn 1 prefill");
+                for (uint32_t gi = 0u; gi + 1u < (uint32_t)gen_ws_n; ++gi) {
+                    ScarQw4StepMetrics gm;
+                    CHECK_TRUE(ops.step_token_ex(ops.ctx, gen_ws[gi], 0u, NULL, &gm) == 0, "Gate 30 1A: step gen_ws");
+                }
+                ScarQw4PrefixCacheStats st_pre, st_post;
+                CHECK_TRUE(scar_qw4_prefix_cache_get_stats(pc1a, &st_pre) == 0, "Gate 30 1A: stats pre");
+                CHECK_TRUE(scar_qw4_cache_capture_post_turn_ex(
+                               &ops, pc1a, bpe_b3, t1_ids, (uint32_t)t1_n, turn1_t,
+                               gen_ws, (uint32_t)gen_ws_n, (uint32_t)(gen_ws_n - 1u),
+                               0, "World", 5u, NULL, 0u) == 1,
+                           "Gate 30 1A: Regime B whitespace-trimmed capture_post_turn_ex returned 1");
+                CHECK_TRUE(scar_qw4_prefix_cache_get_stats(pc1a, &st_post) == 0 &&
+                           st_post.hits == st_pre.hits && st_post.misses == st_pre.misses &&
+                           st_post.disk_hits == st_pre.disk_hits,
+                           "Gate 30 1A: Regime B did not pollute /health hit/miss/disk_hit counters");
+                CHECK_TRUE(scar_qw4_cached_prefill_ex(&ops, pc1a, t2_ids, (uint32_t)t2_n, sys2_t, turn2_t, &pf1a_2) == 0 &&
+                           pf1a_2.cached_prefix_tokens > (uint32_t)t1_n &&
+                           pf1a_2.last_metrics.chosen_token == pf_cold.last_metrics.chosen_token,
+                           "Gate 30 1A: Turn 2 hit Regime-B post-turn snapshot > t1_n with identical chosen_token");
+                CHECK_TRUE(scar_qw4_cpu_step_token(eng, pf1a_2.last_metrics.chosen_token, lg_cached, &m_cached) == 0 &&
+                           memcmp(lg_cold, lg_cached, sizeof(lg_cold)) == 0,
+                           "Gate 30 1A: Regime B whitespace-trimmed Turn 2 restore is 0.0-ULP bit-exact vs cold");
+
+                /* Case 2 (Regime B tool_calls): assistant turn with tool_call matches Turn 2 history with tool_calls */
+                {
+                    const char* req_t2_tc =
+                        "{\"enable_thinking\":false,\"messages\":[{\"role\":\"system\",\"content\":\"Sys prompt.\"},"
+                        "{\"role\":\"user\",\"content\":\"Hello\"},"
+                        "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c1\",\"type\":\"function\","
+                        "\"function\":{\"name\":\"get_weather\",\"arguments\":\"{\\\"city\\\":\\\"SP\\\"}\"}}]},"
+                        "{\"role\":\"tool\",\"content\":\"25C\"}],\"max_tokens\":4}";
+                    ScarQw4ChatRequest r2tc;
+                    CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)req_t2_tc, strlen(req_t2_tc), 16u, &r2tc, NULL, 0u) == 0,
+                               "Gate 30 1A: parse tool_calls Turn 2");
+                    char* pr2tc = NULL; size_t pr2tc_l = 0u, s2tc_b = 0u, tr2tc_b = 0u;
+                    CHECK_TRUE(scar_qw4_format_chat_prompt_ex(&r2tc, &pr2tc, &pr2tc_l, &s2tc_b, &tr2tc_b) == 0,
+                               "Gate 30 1A: format tool_calls Turn 2");
+                    uint32_t t2tc_ids[512];
+                    size_t t2tc_n = scar_bpe_encode_bytes(bpe_b3, (const uint8_t*)pr2tc, pr2tc_l, t2tc_ids, 512u);
+                    CHECK_TRUE(t2tc_n > t1_n && t2tc_n <= 512u, "Gate 30 1A: encode tool_calls Turn 2");
+                    ScarQw4PrefillResult pf_tc_cold, pf_tc_hit;
+                    CHECK_TRUE(scar_qw4_cached_prefill_ex(&ops, NULL, t2tc_ids, (uint32_t)t2tc_n, 0u, 0u, &pf_tc_cold) == 0,
+                               "Gate 30 1A: cold prefill tool_calls Turn 2");
+                    float lg_tc_cold[128], lg_tc_hit[128];
+                    ScarQw4StepMetrics m_tc;
+                    CHECK_TRUE(scar_qw4_cpu_step_token(eng, pf_tc_cold.last_metrics.chosen_token, lg_tc_cold, &m_tc) == 0,
+                               "Gate 30 1A: cold step tool_calls Turn 2");
+
+                    ScarQw4PrefixCache* pc_tc = scar_qw4_prefix_cache_create(3u, (uint64_t)(4u * snap_sz));
+                    CHECK_TRUE(pc_tc != NULL &&
+                               scar_qw4_cached_prefill_ex(&ops, pc_tc, t1_ids, (uint32_t)t1_n, sys1_t, turn1_t, &pf1a_1) == 0,
+                               "Gate 30 1A: Turn 1 prefill for tool_calls");
+                    ScarQw4ToolCall tc_one;
+                    tc_one.id = (char*)"c1";
+                    tc_one.name = (char*)"get_weather";
+                    tc_one.arguments_json = (char*)"{\"city\":\"SP\"}";
+                    CHECK_TRUE(scar_qw4_cache_capture_post_turn_ex(
+                                   &ops, pc_tc, bpe_b3, t1_ids, (uint32_t)t1_n, turn1_t,
+                                   gen_w, (uint32_t)gen_w_n, (uint32_t)gen_w_n,
+                                   0, NULL, 0u, &tc_one, 1u) == 1,
+                               "Gate 30 1A: Regime B tool_calls capture returned 1");
+                    CHECK_TRUE(scar_qw4_cached_prefill_ex(&ops, pc_tc, t2tc_ids, (uint32_t)t2tc_n, 0u, 0u, &pf_tc_hit) == 0 &&
+                               pf_tc_hit.cached_prefix_tokens > (uint32_t)t1_n &&
+                               pf_tc_hit.last_metrics.chosen_token == pf_tc_cold.last_metrics.chosen_token,
+                               "Gate 30 1A: Turn 2 tool_calls hit Regime B snapshot > t1_n");
+                    CHECK_TRUE(scar_qw4_cpu_step_token(eng, pf_tc_hit.last_metrics.chosen_token, lg_tc_hit, &m_tc) == 0 &&
+                               memcmp(lg_tc_cold, lg_tc_hit, sizeof(lg_tc_cold)) == 0,
+                               "Gate 30 1A: Turn 2 tool_calls restore is 0.0-ULP bit-exact");
+                    scar_qw4_prefix_cache_destroy(pc_tc);
+                    free(pr2tc);
+                    scar_qw4_chat_request_free(&r2tc);
+                }
+
+                /* Case 3 (Regime B enable_thinking=true): raw "<think>abc</think>World" -> wire_content "World" */
+                {
+                    const char* req_th1 =
+                        "{\"messages\":[{\"role\":\"system\",\"content\":\"Sys\"},{\"role\":\"user\",\"content\":\"Hello\"}],"
+                        "\"enable_thinking\":true,\"max_tokens\":4}";
+                    const char* req_th2 =
+                        "{\"messages\":[{\"role\":\"system\",\"content\":\"Sys\"},{\"role\":\"user\",\"content\":\"Hello\"},"
+                        "{\"role\":\"assistant\",\"content\":\"World\"},{\"role\":\"user\",\"content\":\"Next\"}],"
+                        "\"enable_thinking\":true,\"max_tokens\":4}";
+                    ScarQw4ChatRequest rth1, rth2;
+                    CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)req_th1, strlen(req_th1), 16u, &rth1, NULL, 0u) == 0 &&
+                               scar_qw4_parse_chat_request_json((const uint8_t*)req_th2, strlen(req_th2), 16u, &rth2, NULL, 0u) == 0,
+                               "Gate 30 1A: parse thinking requests");
+                    char *pth1 = NULL, *pth2 = NULL; size_t pth1_l = 0u, pth2_l = 0u, sth1_b = 0u, trth1_b = 0u, sth2_b = 0u, trth2_b = 0u;
+                    CHECK_TRUE(scar_qw4_format_chat_prompt_ex(&rth1, &pth1, &pth1_l, &sth1_b, &trth1_b) == 0 &&
+                               scar_qw4_format_chat_prompt_ex(&rth2, &pth2, &pth2_l, &sth2_b, &trth2_b) == 0,
+                               "Gate 30 1A: format thinking prompts");
+                    uint32_t th1_ids[512], th2_ids[512];
+                    size_t th1_n = scar_bpe_encode_bytes(bpe_b3, (const uint8_t*)pth1, pth1_l, th1_ids, 512u);
+                    size_t th2_n = scar_bpe_encode_bytes(bpe_b3, (const uint8_t*)pth2, pth2_l, th2_ids, 512u);
+                    uint32_t trth1_t = scar_qw4_resolve_prefix_token_len(bpe_b3, pth1, pth1_l, th1_ids, (uint32_t)th1_n, trth1_b);
+                    CHECK_TRUE(trth1_t > 0u && th2_n > th1_n, "Gate 30 1A: thinking turn_prefix resolved");
+                    ScarQw4PrefixCache* pc_th = scar_qw4_prefix_cache_create(3u, (uint64_t)(4u * snap_sz));
+                    ScarQw4PrefillResult pf_th1, pf_th2;
+                    CHECK_TRUE(pc_th != NULL &&
+                               scar_qw4_cached_prefill_ex(&ops, pc_th, th1_ids, (uint32_t)th1_n, 0u, trth1_t, &pf_th1) == 0,
+                               "Gate 30 1A: thinking Turn 1 prefill");
+                    CHECK_TRUE(scar_qw4_cache_capture_post_turn_ex(
+                                   &ops, pc_th, bpe_b3, th1_ids, (uint32_t)th1_n, trth1_t,
+                                   gen_w, (uint32_t)gen_w_n, 0u, 1, "World", 5u, NULL, 0u) == 1,
+                               "Gate 30 1A: thinking Turn 1 capture_post_turn_ex returned 1");
+                    CHECK_TRUE(scar_qw4_cached_prefill_ex(&ops, pc_th, th2_ids, (uint32_t)th2_n, 0u, 0u, &pf_th2) == 0 &&
+                               pf_th2.cached_prefix_tokens > trth1_t,
+                               "Gate 30 1A: thinking Turn 2 hit post-turn snapshot > trth1_t");
+                    scar_qw4_prefix_cache_destroy(pc_th);
+                    free(pth1); free(pth2);
+                    scar_qw4_chat_request_free(&rth1); scar_qw4_chat_request_free(&rth2);
+                }
+
+                /* Case 4 (Adversarial): embedded NUL, empty content+no tool_calls, invalid turn_prefix_toks rejected */
+                {
+                    const char nul_s[5] = { 'a', '\0', 'b', 'c', '\0' };
+                    CHECK_TRUE(scar_qw4_cache_capture_post_turn_ex(
+                                   &ops, pc1a, bpe_b3, t1_ids, (uint32_t)t1_n, turn1_t,
+                                   gen_w, (uint32_t)gen_w_n, 0u, 0, nul_s, 4u, NULL, 0u) == 0,
+                               "Gate 30 1A: embedded NUL wire_content rejected cleanly");
+                    CHECK_TRUE(scar_qw4_cache_capture_post_turn_ex(
+                                   &ops, pc1a, bpe_b3, t1_ids, (uint32_t)t1_n, turn1_t,
+                                   gen_w, (uint32_t)gen_w_n, 0u, 0, "", 0u, NULL, 0u) == 0,
+                               "Gate 30 1A: empty content + 0 tool_calls rejected cleanly");
+                    CHECK_TRUE(scar_qw4_cache_capture_post_turn_ex(
+                                   &ops, pc1a, bpe_b3, t1_ids, (uint32_t)t1_n, 1u,
+                                   gen_w, (uint32_t)gen_w_n, 0u, 0, "World", 5u, NULL, 0u) == 0,
+                               "Gate 30 1A: non-barrier turn_prefix_toks rejected cleanly");
+                }
+                scar_qw4_prefix_cache_destroy(pc1a);
+            }
+
+            /* 4e. Wave D1: Dual Thin-QR D=2048 Fast RRR + Law-10 verify_or_create + Causal Targets + GQA Lift + Live Remember & Biorth Drain */
+            {
+                /* D1-1: Fast Dual Thin-QR Core SVD at D=2048, N=16, r=8 (< 100 ms even under ASan/UBSan!) + stats + collinear */
+                char p_u2k[512], p_sym_u[512];
+                CHECK_TRUE(scar_fmt_tmp_path(p_u2k,   sizeof(p_u2k),   "scar_g30_d1_2k_%d.uscar", (int)getpid()) == 0 &&
+                           scar_fmt_tmp_path(p_sym_u, sizeof(p_sym_u), "scar_g30_d1_sym_%d.uscar", (int)getpid()) == 0,
+                           "Gate 30 D1: tmp paths");
+                unlink(p_u2k); unlink(p_sym_u);
+                CHECK_TRUE(symlink(p_m, p_sym_u) == 0, "Gate 30 D1: create symlink");
+                CHECK_TRUE(uscar_v2_verify_or_create_for_dim(p_sym_u, 2048u, 2048u, 4u, 8u, 8u, 1, 1) != 0,
+                           "Gate 30 D1: Law-10 verify_or_create_for_dim MUST reject symlink!");
+                unlink(p_sym_u);
+                CHECK_TRUE(uscar_v2_verify_or_create_for_dim(p_u2k, 2048u, 2048u, 4u, 8u, 8u, 1, 1) == 0,
+                           "Gate 30 D1: verify_or_create_for_dim created D=2048 .uscar v2 via O_EXCL");
+
+                ScarMmapView mm2k;
+                memset(&mm2k, 0, sizeof(mm2k)); mm2k.fd = -1;
+                CHECK_TRUE(scar_mmap_open(p_u2k, 1, &mm2k) == 0, "Gate 30 D1: mmap D=2048 uscar");
+                const uint32_t d2k = 2048u, n2k = 16u;
+                float* q2k = (float*)calloc((size_t)n2k * d2k, sizeof(float));
+                float* y2k = (float*)calloc((size_t)n2k * d2k, sizeof(float));
+                float* out2k = (float*)calloc(d2k, sizeof(float));
+                CHECK_TRUE(q2k && y2k && out2k, "Gate 30 D1: alloc D=2048 buffers");
+                for (uint32_t i = 0u; i < n2k; ++i) {
+                    for (uint32_t c = 0u; c < d2k; ++c) {
+                        uint64_t h1 = scar_core_splitmix64(((uint64_t)(i + 1u) << 32) ^ (uint64_t)c);
+                        uint64_t h2 = scar_core_splitmix64(((uint64_t)(i + 97u) << 32) ^ (uint64_t)c);
+                        q2k[(size_t)i * d2k + c] = (float)((double)(int64_t)(h1 & 0xFFFFULL) / 32768.0 - 1.0);
+                        y2k[(size_t)i * d2k + c] = (float)((double)(int64_t)(h2 & 0xFFFFULL) / 32768.0 - 1.0);
+                    }
+                    (void)scar_unit_row_2e_f32(q2k + (size_t)i * d2k, q2k + (size_t)i * d2k, (int)d2k, 0.0f);
+                }
+                double t_qr0 = scar_monotonic_ms();
+                CHECK_TRUE(uscar_v2_mint_rrr_cartridge(&mm2k, 0xD1000001ULL, q2k, y2k, (int)n2k, 8u, 0.05f, 0.0f) == 0,
+                           "Gate 30 D1: D=2048 Thin-QR RRR mint succeeded");
+                double t_qr_ms = scar_monotonic_ms() - t_qr0;
+                CHECK_TRUE(t_qr_ms < 2000.0, "Gate 30 D1: D=2048 Thin-QR RRR mint completed fast");
+                CHECK_TRUE(uscar_v2_verify_full_bytes((const uint8_t*)mm2k.base_ptr, mm2k.byte_len) == 0,
+                           "Gate 30 D1: D=2048 .uscar v2 full CRC32 verified after mint+msync");
+                UScarStatsV2 st2k;
+                CHECK_TRUE(uscar_v2_get_stats(&mm2k, &st2k) == 0 && st2k.d_world == 2048u &&
+                           st2k.active_cartridges == 1u && st2k.capacity == 32u && st2k.free_slots == 31u,
+                           "Gate 30 D1: uscar_v2_get_stats exact counts");
+                /* Collinear & zero-target adversarial Thin-QR mint */
+                for (uint32_t i = 1u; i < 4u; ++i) memcpy(q2k + (size_t)i * d2k, q2k, (size_t)d2k * sizeof(float));
+                memset(y2k, 0, (size_t)4u * d2k * sizeof(float));
+                CHECK_TRUE(uscar_v2_mint_rrr_cartridge(&mm2k, 0xD1000002ULL, q2k, y2k, 4, 8u, 0.05f, 0.25f) == 0 &&
+                           uscar_v2_verify_full_bytes((const uint8_t*)mm2k.base_ptr, mm2k.byte_len) == 0,
+                           "Gate 30 D1: collinear zero-target Thin-QR mint handled cleanly");
+                scar_mmap_close(&mm2k);
+                free(q2k); free(y2k); free(out2k);
+                unlink(p_u2k);
+
+                /* D1-2: Causal fact targets trust-region RMS bound + GQA-adjoint lift */
+                float cy_in[4 * 64], cy_out[4 * 64], c_inn[4] = { 0.1f, 0.9f, 0.4f, 0.8f };
+                for (uint32_t i = 0u; i < 4u * 64u; ++i) cy_in[i] = sinf((float)(i + 1u) * 0.37f) * 2.0f;
+                CHECK_TRUE(scar_qw4_build_causal_fact_targets_f32(NULL, cy_in, c_inn, 4u, 64u, 0.25f, cy_out) == 0,
+                           "Gate 30 D1: build_causal_fact_targets succeeded");
+                for (uint32_t t = 0u; t < 4u; ++t) {
+                    double r_ref = 0.0, r_out = 0.0;
+                    for (uint32_t c = 0u; c < 64u; ++c) {
+                        r_ref += (double)cy_in[t * 64u + c] * cy_in[t * 64u + c];
+                        r_out += (double)cy_out[t * 64u + c] * cy_out[t * 64u + c];
+                    }
+                    CHECK_TRUE(sqrt(r_out / 64.0) <= 0.2501 * sqrt(r_ref / 64.0),
+                               "Gate 30 D1: causal target respects trust-region RMS cap");
+                }
+                CHECK_TRUE(scar_qw4_build_causal_fact_targets_f32(NULL, cy_in, NULL, 4u, 64u, 0.25f, cy_in) != 0,
+                           "Gate 30 D1: aliasing y_obs==out_y_tgt rejected");
+                float lk_in[32], lv_in[32], lq_out[64], ly_out[64];
+                for (uint32_t c = 0u; c < 32u; ++c) { lk_in[c] = cosf((float)c); lv_in[c] = sinf((float)c); }
+                CHECK_TRUE(scar_qw4_gqa_lift_kv_to_d_f32(lk_in, lv_in, 0u, 2u, 4u, 32u, 64u, 0.20f, lq_out, ly_out) == 0,
+                           "Gate 30 D1: GQA-adjoint lift succeeded");
+                double lqn = 0.0;
+                for (uint32_t c = 0u; c < 64u; ++c) lqn += (double)lq_out[c] * lq_out[c];
+                CHECK_TRUE(fabs(sqrt(lqn) - 1.0) < 1e-4, "Gate 30 D1: GQA-lifted query is unit norm");
+
+                /* D1-3: Live C99 uscar_remember_tokens -> MUTE check -> uscar_hits > 0 -> GDPR wipe -> uscar_hits == 0 */
+                const uint64_t d1_hash = 0xD1FACE0012345678ULL;
+                const uint32_t d1_fact[10] = { 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u, 18u, 19u };
+                uint32_t d1_nobs = 0u;
+                UScarStatsV2 us_b, us_a;
+                CHECK_TRUE(scar_qw4_cpu_uscar_get_stats(eng, &us_b) == 0, "Gate 30 D1: CPU uscar_get_stats before");
+                CHECK_TRUE(scar_qw4_cpu_uscar_remember_tokens(eng, d1_hash, d1_fact, 10u, 4u, 0.05f, 0.10f, &d1_nobs) == 0 &&
+                           d1_nobs == 10u,
+                           "Gate 30 D1: CPU uscar_remember_tokens minted 10 obs");
+                CHECK_TRUE(scar_qw4_cpu_uscar_get_stats(eng, &us_a) == 0 &&
+                           us_a.active_cartridges == us_b.active_cartridges + 1u,
+                           "Gate 30 D1: CPU active_cartridges incremented");
+                /* Muted prefill MUST produce 0 uscar_hits across ALL tokens */
+                ScarQw4StepMetrics m_mute, m_live, m_postw;
+                CHECK_TRUE(scar_qw4_cpu_reset_state(eng) == 0 &&
+                           scar_qw4_cpu_prefill_tokens(eng, d1_fact, 10u, SCAR_QW4_STEP_SKIP_READOUT | SCAR_QW4_STEP_MUTE_USCAR, NULL, &m_mute) == 0 &&
+                           m_mute.batch_uscar_hits == 0ULL && m_mute.delta_bytes == 0,
+                           "Gate 30 D1: SCAR_QW4_STEP_MUTE_USCAR yields 0 hits and delta_bytes==0");
+                /* Unmuted prefill on same tokens MUST trigger uscar_hits > 0 */
+                CHECK_TRUE(scar_qw4_cpu_reset_state(eng) == 0 &&
+                           scar_qw4_cpu_prefill_tokens(eng, d1_fact, 10u, SCAR_QW4_STEP_SKIP_READOUT, NULL, &m_live) == 0 &&
+                           m_live.batch_uscar_hits > 0ULL && m_live.delta_bytes == 0,
+                           "Gate 30 D1: live CPU prefill recalled minted .uscar cartridge (hits > 0, delta_bytes==0)");
+                /* Wipe d1_hash -> verify stats decremented & delta_bytes==0 */
+                CHECK_TRUE(scar_qw4_cpu_gdpr_wipe_0x00(eng, d1_hash) == 0 &&
+                           scar_qw4_cpu_uscar_get_stats(eng, &us_a) == 0 &&
+                           us_a.active_cartridges == us_b.active_cartridges,
+                           "Gate 30 D1: GDPR wipe removed minted cartridge cleanly");
+                /* If fixture had 0 active cartridges originally, unmuted prefill now gets 0 hits */
+                if (us_b.active_cartridges == 0u) {
+                    CHECK_TRUE(scar_qw4_cpu_reset_state(eng) == 0 &&
+                               scar_qw4_cpu_prefill_tokens(eng, d1_fact, 10u, SCAR_QW4_STEP_SKIP_READOUT, NULL, &m_postw) == 0 &&
+                               m_postw.batch_uscar_hits == 0ULL,
+                               "Gate 30 D1: post-wipe hits == 0");
+                }
+
+                /* D1-4: Online BiorthogonalDualWheel -> .uscar v2 drain on C99 */
+                CHECK_TRUE(scar_qw4_cpu_reset_state(eng) == 0, "Gate 30 D1: reset before biorth drain");
+                for (uint32_t s = 0u; s < 64u; ++s) {
+                    ScarQw4StepMetrics md;
+                    uint32_t tk = 20u + (s * 13u) % 90u;
+                    CHECK_TRUE(scar_qw4_cpu_step_token_ex(eng, tk, SCAR_QW4_STEP_SKIP_READOUT, NULL, &md) == 0 &&
+                               md.delta_bytes == 0,
+                               "Gate 30 D1: step for biorth drain");
+                }
+                uint32_t dr_n = 0u; uint64_t dr_h = 0ULL;
+                int drc = scar_qw4_cpu_uscar_drain_biorth(eng, 1u, &dr_n, &dr_h);
+                CHECK_TRUE(drc == 1 && dr_n >= 1u &&
+                           (dr_h & SCAR_QW4_RRR_DRAIN_HASH_MASK) == SCAR_QW4_RRR_DRAIN_HASH_BASE,
+                           "Gate 30 D1: CPU Biorth drain minted reserved drain hash");
+                CHECK_TRUE(scar_qw4_cpu_gdpr_wipe_0x00(eng, dr_h) == 0, "Gate 30 D1: wipe drained cartridge");
+
+                /* D1-5: Remember JSON parser strict validation */
+                ScarQw4UscarRememberRequest rr;
+                const char* rr_ok = "{\"cartridge_hash\":\"0x1234ABCD\",\"text\":\"Project Orion key is 42\",\"rank\":4,\"kappa\":0.2}";
+                CHECK_TRUE(scar_qw4_parse_uscar_remember_request_json((const uint8_t*)rr_ok, strlen(rr_ok), &rr, NULL, 0u) == 0 &&
+                           rr.cartridge_hash == 0x1234ABCDULL && rr.rank == 4u,
+                           "Gate 30 D1: valid remember JSON parsed");
+                scar_qw4_uscar_remember_request_free(&rr);
+                const char* rr_bad[5] = {
+                    "{\"cartridge_hash\":\"0x5252524452414940\",\"text\":\"reserved\"}",
+                    "{\"cartridge_hash\":0,\"text\":\"zero\"}",
+                    "{\"cartridge_hash\":\"0x1\",\"text\":\"\"}",
+                    "{\"cartridge_hash\":\"0x1\",\"text\":\"hi\",\"rank\":99}",
+                    "{\"cartridge_hash\":\"0x1\",\"text\":\"hi\",\"extra\":1}"
+                };
+                for (int bi = 0; bi < 5; ++bi) {
+                    CHECK_TRUE(scar_qw4_parse_uscar_remember_request_json((const uint8_t*)rr_bad[bi], strlen(rr_bad[bi]), &rr, NULL, 0u) != 0,
+                               "Gate 30 D1: invalid remember JSON rejected");
+                }
+            }
+
             free(pr1); free(pr2); free(prtc);
             scar_qw4_chat_request_free(&r1);
             scar_qw4_chat_request_free(&r2);

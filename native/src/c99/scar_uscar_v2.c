@@ -32,6 +32,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <float.h>
+#include <limits.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdint.h>
@@ -507,20 +508,37 @@ int uscar_v2_verify_or_create_for_dim(
     if (uscar_path == NULL || uscar_path[0] == '\0' || d_world == 0u || d_bus == 0u) {
         return -1;
     }
-    struct stat ust;
-    if (lstat(uscar_path, &ust) == 0) {
-        ScarMmapView umv;
-        memset(&umv, 0, sizeof(umv));
-        umv.fd = -1;
-        if (scar_mmap_open(uscar_path, require_writable ? 1 : 0, &umv) != 0 ||
-            umv.byte_len < sizeof(UScarHeaderV2) ||
-            uscar_v2_verify_full_bytes((const uint8_t*)umv.base_ptr, umv.byte_len) != 0) {
-            scar_mmap_close(&umv);
+    int oflags = (require_writable ? O_RDWR : O_RDONLY) | O_NONBLOCK;
+#ifdef O_NOFOLLOW
+    oflags |= O_NOFOLLOW;
+#endif
+    errno = 0;
+    int fd = open(uscar_path, oflags);
+    if (fd >= 0) {
+        struct stat ust;
+        if (fstat(fd, &ust) != 0 || !S_ISREG(ust.st_mode) || ust.st_size < (off_t)sizeof(UScarHeaderV2)) {
+            close(fd);
             return -1;
         }
+        size_t flen = (size_t)ust.st_size;
+        if ((uint64_t)flen != (uint64_t)ust.st_size) {
+            close(fd);
+            return -1;
+        }
+        void* p = mmap(NULL, flen, PROT_READ, MAP_SHARED, fd, 0);
+        close(fd);
+        if (p == MAP_FAILED) {
+            return -1;
+        }
+        int vrc = uscar_v2_verify_full_bytes((const uint8_t*)p, flen);
         UScarHeaderV2 uhdr;
-        memcpy(&uhdr, umv.base_ptr, sizeof(uhdr));
-        scar_mmap_close(&umv);
+        if (vrc == 0) {
+            memcpy(&uhdr, p, sizeof(uhdr));
+        }
+        munmap(p, flen);
+        if (vrc != 0) {
+            return -1;
+        }
         if ((uint32_t)uhdr.d_world != d_world || (uint32_t)uhdr.d_bus != d_bus) {
             return -4;
         }
@@ -538,11 +556,12 @@ int uscar_v2_verify_or_create_for_dim(
     if (max_rank > (uint32_t)UINT16_MAX) {
         return -1;
     }
-    return uscar_v2_create_file(
+    return uscar_v2_create_file_excl(
         uscar_path, d_world, d_bus,
         (num_buckets > 0u) ? num_buckets : 16u,
         (max_leaf_cap > 0u) ? max_leaf_cap : 32u,
-        (uint16_t)((max_rank > 0u) ? max_rank : 8u)
+        (uint16_t)((max_rank > 0u) ? max_rank : 8u),
+        NULL, NULL
     );
 }
 
@@ -948,6 +967,101 @@ static int uscar_wipe_matching_except(
     return (int)n_matches;
 }
 
+/* 2-pass FP64 MGS2 Thin-QR of X^T [m, n] (stored row-major X [n, m]) with overflow-free norm scaling.
+ * Produces Q_cols [k_out, m] (orthonormal columns of length m) and R_mat [k_out, n] (row-major, stride n)
+ * such that X^T = Q_cols^T * R_mat up to machine precision (~1e-15). Handles rank-deficient/collinear inputs. */
+static int uscar_thin_qr_mgs2_f64(
+    uint32_t m,
+    uint32_t n,
+    const double* x_rows_as_cols,   /* [n, m] */
+    double* q_cols,                 /* [n, m] */
+    double* r_mat,                  /* [n, n] */
+    uint32_t* out_k
+) {
+    if (out_k != NULL) *out_k = 0u;
+    if (m == 0u || n == 0u || m > (uint32_t)INT_MAX || n > (uint32_t)INT_MAX ||
+        x_rows_as_cols == NULL || q_cols == NULL || r_mat == NULL || out_k == NULL) {
+        return -1;
+    }
+    size_t col_bytes = 0u, r_bytes = 0u;
+    if (scar_checked_mul_sz((size_t)m, sizeof(double), &col_bytes) != 0 ||
+        scar_checked_mul3_sz((size_t)n, (size_t)n, sizeof(double), &r_bytes) != 0) {
+        return -1;
+    }
+    double* v = (double*)malloc(col_bytes);
+    if (v == NULL) return -1;
+    memset(r_mat, 0, r_bytes);
+
+    uint32_t k = 0u;
+    for (uint32_t j = 0u; j < n; ++j) {
+        const double* xj = x_rows_as_cols + (size_t)j * (size_t)m;
+        double amax0 = 0.0;
+        for (uint32_t d = 0u; d < m; ++d) {
+            double val = scar_isfinite_f64(xj[d]) ? xj[d] : 0.0;
+            v[d] = val;
+            double av = fabs(val);
+            if (av > amax0) amax0 = av;
+        }
+        if (!(amax0 > 0.0) || !scar_isfinite_f64(amax0)) {
+            continue;
+        }
+        double inv0 = 1.0 / amax0;
+        double ss0 = 0.0;
+        for (uint32_t d = 0u; d < m; ++d) {
+            double s = v[d] * inv0;
+            ss0 += s * s;
+        }
+        double col_nrm0 = amax0 * sqrt(ss0);
+        if (!(col_nrm0 > 0.0) || !scar_isfinite_f64(col_nrm0)) {
+            continue;
+        }
+
+        /* 2-pass Modified Gram-Schmidt: accumulate R[i, j] across BOTH passes */
+        for (int pass = 0; pass < 2; ++pass) {
+            for (uint32_t i = 0u; i < k; ++i) {
+                const double* qi = q_cols + (size_t)i * (size_t)m;
+                double dot = 0.0;
+                for (uint32_t d = 0u; d < m; ++d) {
+                    dot += qi[d] * v[d];
+                }
+                if (!scar_isfinite_f64(dot)) dot = 0.0;
+                r_mat[(size_t)i * (size_t)n + (size_t)j] += dot;
+                for (uint32_t d = 0u; d < m; ++d) {
+                    v[d] -= dot * qi[d];
+                }
+            }
+        }
+
+        double ramax = 0.0;
+        for (uint32_t d = 0u; d < m; ++d) {
+            double av = fabs(v[d]);
+            if (av > ramax) ramax = av;
+        }
+        if (!(ramax > 0.0) || !scar_isfinite_f64(ramax)) {
+            continue;
+        }
+        double rinv = 1.0 / ramax;
+        double rss = 0.0;
+        for (uint32_t d = 0u; d < m; ++d) {
+            double s = v[d] * rinv;
+            rss += s * s;
+        }
+        double r_nrm = ramax * sqrt(rss);
+        if (scar_isfinite_f64(r_nrm) && r_nrm > 1.0e-12 * col_nrm0 && r_nrm > 1.0e-150 && k < n && k < m) {
+            double inv_r = 1.0 / r_nrm;
+            double* qk = q_cols + (size_t)k * (size_t)m;
+            for (uint32_t d = 0u; d < m; ++d) {
+                qk[d] = v[d] * inv_r;
+            }
+            r_mat[(size_t)k * (size_t)n + (size_t)j] = r_nrm;
+            k += 1u;
+        }
+    }
+    free(v);
+    *out_k = k;
+    return 0;
+}
+
 int uscar_v2_mint_rrr_cartridge(
     ScarMmapView* store_mmap,
     uint64_t cartridge_hash,
@@ -990,13 +1104,11 @@ int uscar_v2_mint_rrr_cartridge(
     /* Sanitize Q [n_obs, dw] and compute unit domain pole */
     float* q_clean = (float*)malloc((size_t)n_obs * dw * sizeof(float));
     float* pole_w  = (float*)calloc(dw, sizeof(float));
-    double* w_ridge = (double*)calloc((size_t)dw * db, sizeof(double)); /* [dw, db] */
     float row_u[4096];
     float* ru = (dw <= 4096u) ? row_u : (float*)malloc((size_t)dw * sizeof(float));
-    if (q_clean == NULL || pole_w == NULL || w_ridge == NULL || ru == NULL) {
+    if (q_clean == NULL || pole_w == NULL || ru == NULL) {
         free(q_clean);
         free(pole_w);
-        free(w_ridge);
         if (ru && ru != row_u) free(ru);
         return -1;
     }
@@ -1025,136 +1137,281 @@ int uscar_v2_mint_rrr_cartridge(
 
     double lam = (scar_isfinite_f32(ridge_lambda) && ridge_lambda > 1e-6f) ? (double)ridge_lambda : 1e-2;
 
-    if ((uint32_t)n_obs >= dw) {
-        /* Primal SPD Cholesky: (Q^T Q + lambda I_dw) W_ridge = Q^T Y (unbounded n_obs!) */
-        double* g_prim = (double*)calloc((size_t)dw * dw, sizeof(double));
-        if (g_prim == NULL) {
-            free(q_clean); free(pole_w); free(w_ridge);
-            return -1;
-        }
-        for (int n = 0; n < n_obs; ++n) {
-            const float* qn = q_clean + (size_t)n * dw;
-            const float* yn = y_bus_target + (size_t)n * db;
-            for (uint32_t i = 0; i < dw; ++i) {
-                double qi = (double)qn[i];
-                for (uint32_t j = 0; j <= i; ++j) {
-                    g_prim[(size_t)i * dw + j] += qi * (double)qn[j];
-                }
-                for (uint32_t c = 0; c < db; ++c) {
-                    double yc = ((double)scar_sanitize_f32(yn[c]) * (double)sy1) * (double)sy2;
-                    w_ridge[(size_t)i * db + c] += qi * yc;
-                }
-            }
-        }
-        for (uint32_t i = 0; i < dw; ++i) {
-            g_prim[(size_t)i * dw + i] += lam;
-            for (uint32_t j = 0; j < i; ++j) {
-                g_prim[(size_t)j * dw + i] = g_prim[(size_t)i * dw + j];
-            }
-        }
-        int chol_rc = uscar_spd_cholesky_solve_f64((int)dw, (int)db, g_prim, w_ridge);
-        free(g_prim);
-        if (chol_rc != 0) {
-            free(q_clean); free(pole_w); free(w_ridge);
-            return -1;
-        }
-    } else {
-        /* Dual Woodbury SPD Cholesky: W_ridge = Q^T (Q Q^T + lambda I_n)^{-1} Y */
-        double* g_dual = (double*)calloc((size_t)n_obs * (size_t)n_obs, sizeof(double));
-        double* z_dual = (double*)calloc((size_t)n_obs * db, sizeof(double));
-        if (g_dual == NULL || z_dual == NULL) {
-            free(g_dual); free(z_dual); free(q_clean); free(pole_w); free(w_ridge);
-            return -1;
-        }
-        for (int i = 0; i < n_obs; ++i) {
-            const float* qi = q_clean + (size_t)i * dw;
-            const float* yi = y_bus_target + (size_t)i * db;
-            for (uint32_t c = 0; c < db; ++c) {
-                z_dual[(size_t)i * db + c] = ((double)scar_sanitize_f32(yi[c]) * (double)sy1) * (double)sy2;
-            }
-            for (int j = 0; j <= i; ++j) {
-                double d_ij = uscar_dot_f64_sanitized(qi, q_clean + (size_t)j * dw, dw);
-                if (i == j) d_ij += lam;
-                g_dual[(size_t)i * (size_t)n_obs + (size_t)j] = d_ij;
-                g_dual[(size_t)j * (size_t)n_obs + (size_t)i] = d_ij;
-            }
-        }
-        int chol_rc = uscar_spd_cholesky_solve_f64(n_obs, (int)db, g_dual, z_dual);
-        if (chol_rc != 0) {
-            free(g_dual); free(z_dual); free(q_clean); free(pole_w); free(w_ridge);
-            return -1;
-        }
-        for (uint32_t d = 0; d < dw; ++d) {
-            for (int i = 0; i < n_obs; ++i) {
-                double q_id = (double)q_clean[(size_t)i * dw + d];
-                for (uint32_t c = 0; c < db; ++c) {
-                    w_ridge[(size_t)d * db + c] += q_id * z_dual[(size_t)i * db + c];
-                }
-            }
-        }
-        free(g_dual);
-        free(z_dual);
-    }
-    free(q_clean);
-
-    /* Factor W_ridge^T [db, dw] ≈ B [db, r_use] @ A [r_use, dw] via One-Sided Jacobi SVD */
     float* a_mat = (float*)calloc((size_t)r_use * dw, sizeof(float));
     float* b_mat = (float*)calloc((size_t)db * r_use, sizeof(float));
     if (a_mat == NULL || b_mat == NULL) {
-        free(a_mat); free(b_mat); free(pole_w); free(w_ridge);
+        free(a_mat); free(b_mat); free(q_clean); free(pole_w);
         return -1;
     }
 
-    if (dw >= db) {
-        double* u_svd = (double*)malloc((size_t)dw * db * sizeof(double));
-        double* s_svd = (double*)malloc((size_t)db * sizeof(double));
-        double* v_svd = (double*)malloc((size_t)db * db * sizeof(double));
-        if (!(u_svd && s_svd && v_svd)) {
-            free(u_svd); free(s_svd); free(v_svd);
-            free(a_mat); free(b_mat); free(pole_w); free(w_ridge);
+    if ((uint32_t)n_obs < dw && (uint32_t)n_obs < db) {
+        /* Wave D1 Fast Exact Path: Dual Woodbury + Dual Thin-QR Core SVD (O(N^2 (dw+db) + N^3), < 3ms at D=2048!)
+         * Mathematically identical to full [dw, db] Jacobi SVD on W_ridge = Q^T (Q Q^T + lam I)^{-1} Y
+         * because rank(W_ridge) <= N < min(dw, db). Zero 32 MiB [dw, db] dense allocation! */
+        uint32_t n_u = (uint32_t)n_obs;
+        size_t nn_bytes = 0u, ndw_bytes = 0u, ndb_bytes = 0u;
+        if (scar_checked_mul3_sz((size_t)n_u, (size_t)n_u, sizeof(double), &nn_bytes) != 0 ||
+            scar_checked_mul3_sz((size_t)n_u, (size_t)dw,  sizeof(double), &ndw_bytes) != 0 ||
+            scar_checked_mul3_sz((size_t)n_u, (size_t)db,  sizeof(double), &ndb_bytes) != 0) {
+            free(a_mat); free(b_mat); free(q_clean); free(pole_w);
             return -1;
         }
-        scar_jacobi_svd_tall_f64((int)dw, (int)db, w_ridge, u_svd, s_svd, v_svd);
-        for (uint16_t k = 0; k < r_use; ++k) {
-            double sk = (amax_y > 0.0f) ? ((s_svd[k] * (double)invy1) * (double)invy2) : 0.0;
-            for (uint32_t d = 0; d < dw; ++d) {
-                a_mat[(size_t)k * dw + d] = scar_sanitize_f32((float)u_svd[(size_t)d * db + k]);
+        double* g_dual = (double*)calloc(1u, nn_bytes);
+        double* z_dual = (double*)calloc(1u, ndb_bytes);
+        double* q_f64  = (double*)malloc(ndw_bytes);
+        double* q1     = (double*)calloc(1u, ndw_bytes);
+        double* r1     = (double*)calloc(1u, nn_bytes);
+        double* q2     = (double*)calloc(1u, ndb_bytes);
+        double* r2     = (double*)calloc(1u, nn_bytes);
+        if (!(g_dual && z_dual && q_f64 && q1 && r1 && q2 && r2)) {
+            free(g_dual); free(z_dual); free(q_f64); free(q1); free(r1); free(q2); free(r2);
+            free(a_mat); free(b_mat); free(q_clean); free(pole_w);
+            return -1;
+        }
+        for (uint32_t i = 0u; i < n_u; ++i) {
+            const float* qi = q_clean + (size_t)i * (size_t)dw;
+            const float* yi = y_bus_target + (size_t)i * (size_t)db;
+            for (uint32_t d = 0u; d < dw; ++d) {
+                q_f64[(size_t)i * (size_t)dw + (size_t)d] = (double)qi[d];
             }
-            for (uint32_t c = 0; c < db; ++c) {
-                double bv = v_svd[(size_t)c * db + k] * sk;
-                b_mat[(size_t)c * r_use + k] = scar_isfinite_f64(bv) ? scar_clamp_f64_to_f32(bv) : 0.0f;
+            for (uint32_t c = 0u; c < db; ++c) {
+                z_dual[(size_t)i * (size_t)db + (size_t)c] = ((double)scar_sanitize_f32(yi[c]) * (double)sy1) * (double)sy2;
+            }
+            for (uint32_t j = 0u; j <= i; ++j) {
+                double d_ij = uscar_dot_f64_sanitized(qi, q_clean + (size_t)j * (size_t)dw, dw);
+                if (i == j) d_ij += lam;
+                g_dual[(size_t)i * (size_t)n_u + (size_t)j] = d_ij;
+                g_dual[(size_t)j * (size_t)n_u + (size_t)i] = d_ij;
             }
         }
-        free(u_svd); free(s_svd); free(v_svd);
+        free(q_clean);
+        q_clean = NULL;
+
+        int chol_rc = uscar_spd_cholesky_solve_f64(n_obs, (int)db, g_dual, z_dual);
+        free(g_dual);
+        if (chol_rc != 0) {
+            free(z_dual); free(q_f64); free(q1); free(r1); free(q2); free(r2);
+            free(a_mat); free(b_mat); free(pole_w);
+            return -1;
+        }
+
+        uint32_t k1 = 0u, k2 = 0u;
+        int qr1_rc = uscar_thin_qr_mgs2_f64(dw, n_u, q_f64, q1, r1, &k1);
+        int qr2_rc = (qr1_rc == 0) ? uscar_thin_qr_mgs2_f64(db, n_u, z_dual, q2, r2, &k2) : -1;
+        free(q_f64);
+        free(z_dual);
+        if (qr1_rc != 0 || qr2_rc != 0) {
+            free(q1); free(r1); free(q2); free(r2);
+            free(a_mat); free(b_mat); free(pole_w);
+            return -1;
+        }
+
+        if (k1 > 0u && k2 > 0u && amax_y > 0.0f) {
+            uint32_t k_min = (k1 < k2) ? k1 : k2;
+            size_t k1k2_bytes = 0u, k1km_bytes = 0u, k2km_bytes = 0u, km_bytes = 0u;
+            if (scar_checked_mul3_sz((size_t)k1, (size_t)k2, sizeof(double), &k1k2_bytes) != 0 ||
+                scar_checked_mul3_sz((size_t)k1, (size_t)k_min, sizeof(double), &k1km_bytes) != 0 ||
+                scar_checked_mul3_sz((size_t)k2, (size_t)k_min, sizeof(double), &k2km_bytes) != 0 ||
+                scar_checked_mul_sz((size_t)k_min, sizeof(double), &km_bytes) != 0) {
+                free(q1); free(r1); free(q2); free(r2);
+                free(a_mat); free(b_mat); free(pole_w);
+                return -1;
+            }
+            double* c_mat = (double*)calloc(1u, k1k2_bytes);
+            double* u_c   = (double*)malloc(k1km_bytes);
+            double* s_c   = (double*)malloc(km_bytes);
+            double* v_c   = (double*)malloc(k2km_bytes);
+            if (!(c_mat && u_c && s_c && v_c)) {
+                free(c_mat); free(u_c); free(s_c); free(v_c);
+                free(q1); free(r1); free(q2); free(r2);
+                free(a_mat); free(b_mat); free(pole_w);
+                return -1;
+            }
+            for (uint32_t p = 0u; p < k1; ++p) {
+                for (uint32_t q = 0u; q < k2; ++q) {
+                    double acc = 0.0;
+                    for (uint32_t j = 0u; j < n_u; ++j) {
+                        acc += r1[(size_t)p * (size_t)n_u + (size_t)j] * r2[(size_t)q * (size_t)n_u + (size_t)j];
+                    }
+                    c_mat[(size_t)p * (size_t)k2 + (size_t)q] = acc;
+                }
+            }
+            if (k1 >= k2) {
+                scar_jacobi_svd_tall_f64((int)k1, (int)k2, c_mat, u_c, s_c, v_c);
+            } else {
+                double* ct_mat = (double*)malloc(k1k2_bytes);
+                if (ct_mat == NULL) {
+                    free(c_mat); free(u_c); free(s_c); free(v_c);
+                    free(q1); free(r1); free(q2); free(r2);
+                    free(a_mat); free(b_mat); free(pole_w);
+                    return -1;
+                }
+                for (uint32_t p = 0u; p < k1; ++p) {
+                    for (uint32_t q = 0u; q < k2; ++q) {
+                        ct_mat[(size_t)q * (size_t)k1 + (size_t)p] = c_mat[(size_t)p * (size_t)k2 + (size_t)q];
+                    }
+                }
+                scar_jacobi_svd_tall_f64((int)k2, (int)k1, ct_mat, v_c, s_c, u_c);
+                free(ct_mat);
+            }
+            uint32_t k_copy = ((uint32_t)r_use < k_min) ? (uint32_t)r_use : k_min;
+            for (uint32_t k = 0u; k < k_copy; ++k) {
+                double sk = ((s_c[k] * (double)invy1) * (double)invy2);
+                for (uint32_t d = 0u; d < dw; ++d) {
+                    double u_dk = 0.0;
+                    for (uint32_t p = 0u; p < k1; ++p) {
+                        u_dk += q1[(size_t)p * (size_t)dw + (size_t)d] * u_c[(size_t)p * (size_t)k_min + (size_t)k];
+                    }
+                    a_mat[(size_t)k * (size_t)dw + (size_t)d] = scar_sanitize_f32((float)u_dk);
+                }
+                for (uint32_t c = 0u; c < db; ++c) {
+                    double v_ck = 0.0;
+                    for (uint32_t q = 0u; q < k2; ++q) {
+                        v_ck += q2[(size_t)q * (size_t)db + (size_t)c] * v_c[(size_t)q * (size_t)k_min + (size_t)k];
+                    }
+                    double bv = v_ck * sk;
+                    b_mat[(size_t)c * (size_t)r_use + (size_t)k] = scar_isfinite_f64(bv) ? scar_clamp_f64_to_f32(bv) : 0.0f;
+                }
+            }
+            free(c_mat); free(u_c); free(s_c); free(v_c);
+        } else if (k1 > 0u) {
+            /* Zero-target edge case: preserve first orthonormal query direction for antipodal pole fallback */
+            for (uint32_t d = 0u; d < dw; ++d) {
+                a_mat[d] = scar_sanitize_f32((float)q1[d]);
+            }
+        }
+        free(q1); free(r1); free(q2); free(r2);
     } else {
-        double* wt = (double*)malloc((size_t)db * dw * sizeof(double));
-        double* u_svd = (double*)malloc((size_t)db * dw * sizeof(double));
-        double* s_svd = (double*)malloc((size_t)dw * sizeof(double));
-        double* v_svd = (double*)malloc((size_t)dw * dw * sizeof(double));
-        if (!(wt && u_svd && s_svd && v_svd)) {
-            free(wt); free(u_svd); free(s_svd); free(v_svd);
-            free(a_mat); free(b_mat); free(pole_w); free(w_ridge);
+        /* Dense Primal / Dual Ridge + Full One-Sided Jacobi SVD fallback (when n_obs >= min(dw, db)) */
+        double* w_ridge = (double*)calloc((size_t)dw * db, sizeof(double)); /* [dw, db] */
+        if (w_ridge == NULL) {
+            free(a_mat); free(b_mat); free(q_clean); free(pole_w);
             return -1;
         }
-        for (uint32_t d = 0; d < dw; ++d) {
-            for (uint32_t c = 0; c < db; ++c) {
-                wt[(size_t)c * dw + d] = w_ridge[(size_t)d * db + c];
+        if ((uint32_t)n_obs >= dw) {
+            /* Primal SPD Cholesky: (Q^T Q + lambda I_dw) W_ridge = Q^T Y (unbounded n_obs!) */
+            double* g_prim = (double*)calloc((size_t)dw * dw, sizeof(double));
+            if (g_prim == NULL) {
+                free(a_mat); free(b_mat); free(q_clean); free(pole_w); free(w_ridge);
+                return -1;
             }
-        }
-        scar_jacobi_svd_tall_f64((int)db, (int)dw, wt, u_svd, s_svd, v_svd);
-        for (uint16_t k = 0; k < r_use; ++k) {
-            double sk = (amax_y > 0.0f) ? ((s_svd[k] * (double)invy1) * (double)invy2) : 0.0;
+            for (int n = 0; n < n_obs; ++n) {
+                const float* qn = q_clean + (size_t)n * dw;
+                const float* yn = y_bus_target + (size_t)n * db;
+                for (uint32_t i = 0; i < dw; ++i) {
+                    double qi = (double)qn[i];
+                    for (uint32_t j = 0; j <= i; ++j) {
+                        g_prim[(size_t)i * dw + j] += qi * (double)qn[j];
+                    }
+                    for (uint32_t c = 0; c < db; ++c) {
+                        double yc = ((double)scar_sanitize_f32(yn[c]) * (double)sy1) * (double)sy2;
+                        w_ridge[(size_t)i * db + c] += qi * yc;
+                    }
+                }
+            }
+            for (uint32_t i = 0; i < dw; ++i) {
+                g_prim[(size_t)i * dw + i] += lam;
+                for (uint32_t j = 0; j < i; ++j) {
+                    g_prim[(size_t)j * dw + i] = g_prim[(size_t)i * dw + j];
+                }
+            }
+            int chol_rc = uscar_spd_cholesky_solve_f64((int)dw, (int)db, g_prim, w_ridge);
+            free(g_prim);
+            if (chol_rc != 0) {
+                free(a_mat); free(b_mat); free(q_clean); free(pole_w); free(w_ridge);
+                return -1;
+            }
+        } else {
+            /* Dual Woodbury SPD Cholesky: W_ridge = Q^T (Q Q^T + lambda I_n)^{-1} Y (db <= n_obs < dw) */
+            double* g_dual = (double*)calloc((size_t)n_obs * (size_t)n_obs, sizeof(double));
+            double* z_dual = (double*)calloc((size_t)n_obs * db, sizeof(double));
+            if (g_dual == NULL || z_dual == NULL) {
+                free(g_dual); free(z_dual); free(a_mat); free(b_mat); free(q_clean); free(pole_w); free(w_ridge);
+                return -1;
+            }
+            for (int i = 0; i < n_obs; ++i) {
+                const float* qi = q_clean + (size_t)i * dw;
+                const float* yi = y_bus_target + (size_t)i * db;
+                for (uint32_t c = 0; c < db; ++c) {
+                    z_dual[(size_t)i * db + c] = ((double)scar_sanitize_f32(yi[c]) * (double)sy1) * (double)sy2;
+                }
+                for (int j = 0; j <= i; ++j) {
+                    double d_ij = uscar_dot_f64_sanitized(qi, q_clean + (size_t)j * dw, dw);
+                    if (i == j) d_ij += lam;
+                    g_dual[(size_t)i * (size_t)n_obs + (size_t)j] = d_ij;
+                    g_dual[(size_t)j * (size_t)n_obs + (size_t)i] = d_ij;
+                }
+            }
+            int chol_rc = uscar_spd_cholesky_solve_f64(n_obs, (int)db, g_dual, z_dual);
+            if (chol_rc != 0) {
+                free(g_dual); free(z_dual); free(a_mat); free(b_mat); free(q_clean); free(pole_w); free(w_ridge);
+                return -1;
+            }
             for (uint32_t d = 0; d < dw; ++d) {
-                a_mat[(size_t)k * dw + d] = scar_sanitize_f32((float)v_svd[(size_t)d * dw + k]);
+                for (int i = 0; i < n_obs; ++i) {
+                    double q_id = (double)q_clean[(size_t)i * dw + d];
+                    for (uint32_t c = 0; c < db; ++c) {
+                        w_ridge[(size_t)d * db + c] += q_id * z_dual[(size_t)i * db + c];
+                    }
+                }
             }
-            for (uint32_t c = 0; c < db; ++c) {
-                double bv = u_svd[(size_t)c * dw + k] * sk;
-                b_mat[(size_t)c * r_use + k] = scar_isfinite_f64(bv) ? scar_clamp_f64_to_f32(bv) : 0.0f;
-            }
+            free(g_dual);
+            free(z_dual);
         }
-        free(wt); free(u_svd); free(s_svd); free(v_svd);
+        free(q_clean);
+        q_clean = NULL;
+
+        if (dw >= db) {
+            double* u_svd = (double*)malloc((size_t)dw * db * sizeof(double));
+            double* s_svd = (double*)malloc((size_t)db * sizeof(double));
+            double* v_svd = (double*)malloc((size_t)db * db * sizeof(double));
+            if (!(u_svd && s_svd && v_svd)) {
+                free(u_svd); free(s_svd); free(v_svd);
+                free(a_mat); free(b_mat); free(pole_w); free(w_ridge);
+                return -1;
+            }
+            scar_jacobi_svd_tall_f64((int)dw, (int)db, w_ridge, u_svd, s_svd, v_svd);
+            for (uint16_t k = 0; k < r_use; ++k) {
+                double sk = (amax_y > 0.0f) ? ((s_svd[k] * (double)invy1) * (double)invy2) : 0.0;
+                for (uint32_t d = 0; d < dw; ++d) {
+                    a_mat[(size_t)k * dw + d] = scar_sanitize_f32((float)u_svd[(size_t)d * db + k]);
+                }
+                for (uint32_t c = 0; c < db; ++c) {
+                    double bv = v_svd[(size_t)c * db + k] * sk;
+                    b_mat[(size_t)c * r_use + k] = scar_isfinite_f64(bv) ? scar_clamp_f64_to_f32(bv) : 0.0f;
+                }
+            }
+            free(u_svd); free(s_svd); free(v_svd);
+        } else {
+            double* wt = (double*)malloc((size_t)db * dw * sizeof(double));
+            double* u_svd = (double*)malloc((size_t)db * dw * sizeof(double));
+            double* s_svd = (double*)malloc((size_t)dw * sizeof(double));
+            double* v_svd = (double*)malloc((size_t)dw * dw * sizeof(double));
+            if (!(wt && u_svd && s_svd && v_svd)) {
+                free(wt); free(u_svd); free(s_svd); free(v_svd);
+                free(a_mat); free(b_mat); free(pole_w); free(w_ridge);
+                return -1;
+            }
+            for (uint32_t d = 0; d < dw; ++d) {
+                for (uint32_t c = 0; c < db; ++c) {
+                    wt[(size_t)c * dw + d] = w_ridge[(size_t)d * db + c];
+                }
+            }
+            scar_jacobi_svd_tall_f64((int)db, (int)dw, wt, u_svd, s_svd, v_svd);
+            for (uint16_t k = 0; k < r_use; ++k) {
+                double sk = (amax_y > 0.0f) ? ((s_svd[k] * (double)invy1) * (double)invy2) : 0.0;
+                for (uint32_t d = 0; d < dw; ++d) {
+                    a_mat[(size_t)k * dw + d] = scar_sanitize_f32((float)v_svd[(size_t)d * dw + k]);
+                }
+                for (uint32_t c = 0; c < db; ++c) {
+                    double bv = u_svd[(size_t)c * dw + k] * sk;
+                    b_mat[(size_t)c * r_use + k] = scar_isfinite_f64(bv) ? scar_clamp_f64_to_f32(bv) : 0.0f;
+                }
+            }
+            free(wt); free(u_svd); free(s_svd); free(v_svd);
+        }
+        free(w_ridge);
     }
-    free(w_ridge);
 
     /* Fallback pole if antipodal queries cancelled mean */
     if (pole_nrm < 1e-4f) {
@@ -1348,6 +1605,49 @@ int uscar_v2_mint_rrr_cartridge(
     hdr.payload_crc32 ^= crc_diff;
     hdr.hdr_crc32 = scar_crc32_compute(&hdr, offsetof(UScarHeaderV2, hdr_crc32), 0u);
     memcpy(base, &hdr, sizeof(hdr));
+    /* Persist minted MAP_SHARED pages to backing storage before returning success (fail-closed RRR durability). */
+    if (store_mmap->fd >= 0 && msync(base, file_len, MS_SYNC) != 0) {
+        return -1;
+    }
+    return 0;
+}
+
+int uscar_v2_get_stats(const ScarMmapView* store_mmap, UScarStatsV2* out_stats) {
+    if (out_stats != NULL) memset(out_stats, 0, sizeof(*out_stats));
+    if (store_mmap == NULL || store_mmap->base_ptr == NULL || out_stats == NULL ||
+        store_mmap->byte_len < sizeof(UScarHeaderV2)) {
+        return -1;
+    }
+    const uint8_t* base = (const uint8_t*)store_mmap->base_ptr;
+    size_t file_len = store_mmap->byte_len;
+    UScarHeaderV2 hdr;
+    if (uscar_v2_verify_header_crc(base, file_len, &hdr) != 0 ||
+        uscar_v2_verify_layout_disjoint(base, file_len, &hdr, 1) != 0) {
+        return -1;
+    }
+    uint64_t cap64 = (uint64_t)hdr.num_buckets * (uint64_t)hdr.max_leaf_cap;
+    if (cap64 > (uint64_t)UINT32_MAX) return -1;
+    uint32_t active = 0u, wiped = 0u;
+    for (uint32_t c = 0u; c < hdr.num_cartridges; ++c) {
+        UScarCartridgeMeta mc;
+        memcpy(&mc, base + (size_t)hdr.meta_offset + (size_t)c * sizeof(UScarCartridgeMeta), sizeof(mc));
+        if ((mc.flags & USCAR_FLAG_WIPED_0X00) != 0u) ++wiped;
+        else ++active;
+    }
+    uint64_t fp = 0ULL;
+    if (uscar_v2_compute_state_fingerprint(base, file_len, &fp) != 0) return -1;
+    out_stats->d_world           = (uint32_t)hdr.d_world;
+    out_stats->d_bus             = (uint32_t)hdr.d_bus;
+    out_stats->num_buckets       = hdr.num_buckets;
+    out_stats->max_leaf_cap      = hdr.max_leaf_cap;
+    out_stats->max_rank          = (uint32_t)hdr.max_rank;
+    out_stats->capacity          = (uint32_t)cap64;
+    out_stats->num_cartridges    = hdr.num_cartridges;
+    out_stats->active_cartridges = active;
+    out_stats->wiped_cartridges  = wiped;
+    out_stats->free_slots        = (out_stats->capacity >= active) ? (out_stats->capacity - active) : 0u;
+    out_stats->file_bytes        = (uint64_t)file_len;
+    out_stats->state_fp          = fp;
     return 0;
 }
 

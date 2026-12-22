@@ -11132,6 +11132,29 @@ inline void msl_qw4_biorth_woodbury_update(
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 }
 
+/* Single-source 2^E FTZ-safe fold mean across q_fold tiles of stride D (Law 1 / Law 7 immune to +-FLT_MAX & 1e-42f) */
+static inline float msl_qw4_fold_mean_2e(
+    device const float* src,
+    uint c,
+    uint D,
+    uint o_in,
+    uint q_fold
+) {
+    if (q_fold <= 1u) {
+        return msl_sanitize_f32(src[ulong(c)]);
+    }
+    uint inv_qf_u = as_type<uint>(1.0f / float(q_fold));
+    float ym = 0.0f;
+    int   ye = 0;
+    for (uint f = 0u; f < q_fold; ++f) {
+        ulong src_i = ulong(f) * ulong(D) + ulong(c);
+        if (src_i < ulong(o_in)) {
+            msl_qw4_fma_2e_bits(as_type<uint>(msl_sanitize_f32(src[src_i])), inv_qf_u, ym, ye);
+        }
+    }
+    return (ym != 0.0f) ? msl_ldexp_2e_ftz_safe(ym, ye) : 0.0f;
+}
+
 /* Kernel QW4-6a: Wave L1/B3 Transplanted Sovereign Native GQA SCache MH State Prep & Ring/W_fast Update
  * (Per-head 2^E Q/K norms + Disjoint Pinned Sinks + W_fast + Eviction Stash for Multi-TG 6b + Ring + gated qu_D).
  * Grid = (1, 1, 1), tg_size = 256 (<= 512 B SRAM; paired with Grid=(n_kv,1,1) k_qw4_scache_mh_biorth_update & k_qw4_scache_mh_recall). */
@@ -11366,22 +11389,11 @@ kernel void k_qw4_scache_mh_update(
         d_sc_meta[SCAR_QW4_SC_META_BIORTH_EVICT_IDX] = biorth_evict_flag;
     }
 
-    /* 4. Compute full D-dim unit-normalized qu_D at d_work_sc[0..D-1] ONLY when .uscar v2 is attached */
-    if (sp.has_uscar != 0u) {
+    /* 4. Compute full D-dim unit-normalized qu_D at d_work_sc[0..D-1] ONLY when query or remember capture needs it */
+    if ((sp.has_uscar & SCAR_QW4_SC_USCAR_BIT_QUERY) != 0u) {
         uint q_fold = max(o_in / D, 1u);
-        uint inv_qf_u = as_type<uint>(1.0f / float(q_fold));
         for (uint c = tid; c < D; c += tg_size) {
-            if (q_fold == 1u) {
-                qu_D[c] = msl_sanitize_f32(q_raw[c]);
-            } else {
-                float qm = 0.0f;
-                int   qe = 0;
-                for (uint f = 0u; f < q_fold; ++f) {
-                    msl_qw4_fma_2e_bits(as_type<uint>(msl_sanitize_f32(q_raw[ulong(f) * ulong(D) + ulong(c)])),
-                                        inv_qf_u, qm, qe);
-                }
-                qu_D[c] = (qm != 0.0f) ? msl_ldexp_2e_ftz_safe(qm, qe) : 0.0f;
-            }
+            qu_D[c] = msl_qw4_fold_mean_2e(q_raw, c, D, o_in, q_fold);
         }
         threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
         (void)msl_qw4_unit_row_2e_generic<true>(qu_D, D, s_red, s_ured, tid, tg_size);
@@ -11404,6 +11416,8 @@ kernel void k_qw4_scache_mh_biorth_update(
     device float*       biorth_u_loo    [[buffer(9)]],  /* [n_kv * bmax] */
     device uint*        biorth_attn_q15 [[buffer(10)]], /* [n_kv * bmax] */
     device float*       biorth_ginv     [[buffer(11)]], /* [n_kv * bmax * bmax] persistent G^{-1} */
+    device float*       d_drain_buf     [[buffer(12)]], /* anchor-only [n_kv * CAP * (2*hd + 2)] (d_dummy otherwise) */
+    device uint*        d_drain_meta    [[buffer(13)]], /* anchor-only [n_kv] saturating counts (d_dummy otherwise) */
     uint hkv     [[threadgroup_position_in_grid]],
     uint tid     [[thread_index_in_threadgroup]],
     uint tg_size [[threads_per_threadgroup]]
@@ -11459,6 +11473,9 @@ kernel void k_qw4_scache_mh_biorth_update(
     threadgroup uint  s_do_write;
     threadgroup uint  s_wb_ok;
     threadgroup uint  s_chol_ok;
+    threadgroup uint  s_drain_slot;
+    threadgroup uint  s_evict_birth;
+    threadgroup float s_evict_score;
 
     /* 1. Drain previous step's Biorth Q15 recall hits into salience for this KV head */
     if (bc > 0u) {
@@ -11582,6 +11599,9 @@ kernel void k_qw4_scache_mh_biorth_update(
         uint slot = 0u;
         uint new_cnt = bc;
         uint dw = 0u;
+        uint drain_slot = 0xFFFFFFFFu;
+        uint ev_birth = 0u;
+        float ev_score = 0.0f;
         if (dup_slot != 0xFFFFFFFFu) {
             if (s_eff > bsal_h[dup_slot]) {
                 slot = dup_slot;
@@ -11606,6 +11626,14 @@ kernel void k_qw4_scache_mh_biorth_update(
                     if (cand_score > min_score) {
                         slot = min_slot;
                         dw = 1u;
+                        if ((sp.has_uscar & SCAR_QW4_SC_USCAR_BIT_DRAIN) != 0u) {
+                            uint dcnt = d_drain_meta[hkv];
+                            if (dcnt < SCAR_QW4_RRR_DRAIN_RING_CAP) {
+                                drain_slot = dcnt;
+                                ev_birth   = bb_h[min_slot];
+                                ev_score   = min_score;
+                            }
+                        }
                     }
                 }
             }
@@ -11619,6 +11647,9 @@ kernel void k_qw4_scache_mh_biorth_update(
         s_slot = slot;
         s_new_cnt = new_cnt;
         s_do_write = dw;
+        s_drain_slot = drain_slot;
+        s_evict_birth = ev_birth;
+        s_evict_score = ev_score;
     }
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
@@ -11630,6 +11661,22 @@ kernel void k_qw4_scache_mh_biorth_update(
         device const float* k_rot_h = k_old_rot   + ulong(hkv) * ulong(hd);
         device const float* v_old_h = v_old_stash + ulong(hkv) * ulong(hd);
         ulong b_row = ulong(slot) * ulong(hd);
+        /* Wave D1: Zero-Sync saturating drain of displaced full-slot (bk_h, bv_h) BEFORE overwriting (zero WAR race!) */
+        if (s_drain_slot < SCAR_QW4_RRR_DRAIN_RING_CAP) {
+            const ulong rec_stride = ulong(scar_core_qw4_rrr_drain_rec_floats(hd));
+            device float* dst_rec = d_drain_buf +
+                (ulong(hkv) * ulong(SCAR_QW4_RRR_DRAIN_RING_CAP) + ulong(s_drain_slot)) * rec_stride;
+            for (uint c = tid; c < hd; c += tg_size) {
+                dst_rec[ulong(c)]             = bk_h[b_row + ulong(c)];
+                dst_rec[ulong(hd) + ulong(c)] = bv_h[b_row + ulong(c)];
+            }
+            if (tid == 0u) {
+                dst_rec[2UL * ulong(hd)]       = float(s_evict_birth);
+                dst_rec[2UL * ulong(hd) + 1UL] = s_evict_score;
+                d_drain_meta[hkv]              = s_drain_slot + 1u;
+            }
+            threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+        }
         for (uint c = tid; c < hd; c += tg_size) {
             bk_h[b_row + ulong(c)]  = s_ku[c];
             bkr_h[b_row + ulong(c)] = k_rot_h[c];
@@ -12089,7 +12136,7 @@ kernel void k_qw4_elem_op(
             uint c = idx % D;
             ulong o_off = ulong(b) * ulong(o_in) + ulong(idx);
             float v = msl_sanitize_f32(buf_a[o_off]);
-            if (ep.aux0 != 0u) v = msl_sanitize_f32(v + 0.5f * msl_sanitize_f32(buf_b[ulong(b) * ulong(D) + ulong(c)]));
+            if (ep.aux0 != 0u) v = msl_sanitize_f32(v + SCAR_QW4_USCAR_INJ_SCALE_F32 * msl_sanitize_f32(buf_b[ulong(b) * ulong(D) + ulong(c)]));
             if (ep.aux1 != 0u) {
                 ulong g_off = ulong(b) * (2UL * ulong(o_in)) + ulong(o_in) + ulong(idx);
                 v = msl_sanitize_f32(v * scar_core_c1_logistic_f32(msl_sanitize_f32(buf_c[g_off])));
@@ -12137,6 +12184,24 @@ kernel void k_qw4_elem_op(
             ulong src_base = b_off + ulong(h_i) * (2UL * ulong(hd)) + ulong(d_i);
             buf_out[b_off + ulong(idx)]                    = msl_sanitize_f32(buf_a[src_base]);
             buf_out[b_off + ulong(o_in) + ulong(idx)]      = msl_sanitize_f32(buf_a[src_base + ulong(hd)]);
+        }
+    } else if (ep.mode == 8u) {
+        /* Wave D1: Anchor-layer Online-RRR observation capture into buf_out[obs_idx * (2*D + 4)]:
+         *   [0..D-1]   = qu_D (from buf_a = d_work_sc)
+         *   [D..2*D-1] = folded mean of y_sc (from buf_b = d_work_e + o_off, length o_in = ep.group_dim)
+         *   [2*D]      = surp/innov (from aux_meta[SCAR_QW4_SC_META_INNOV_IDX]) */
+        uint D      = ep.dim;
+        uint o_in   = max(ep.group_dim, D);
+        uint q_fold = max(ep.aux0, 1u);
+        uint obs_i  = ep.aux1;
+        uint c      = tg_pos.x * tg_size + tid;
+        if (c < D) {
+            ulong dst_base = ulong(obs_i) * ulong(scar_core_qw4_uscar_cap_row_floats(D));
+            buf_out[dst_base + ulong(c)] = msl_sanitize_f32(buf_a[ulong(c)]);
+            buf_out[dst_base + ulong(D) + ulong(c)] = msl_qw4_fold_mean_2e(buf_b, c, D, o_in, q_fold);
+            if (c == 0u) {
+                buf_out[dst_base + 2UL * ulong(D)] = msl_sanitize_f32(as_type<float>(aux_meta[SCAR_QW4_SC_META_INNOV_IDX]));
+            }
         }
     }
 }

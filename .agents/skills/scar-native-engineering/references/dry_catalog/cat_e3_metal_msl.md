@@ -1,6 +1,6 @@
 # Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`110` Estado 1 + `66` Estado 2 = `176` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`111` Estado 1 + `68` Estado 2 = `179` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
@@ -117,6 +117,7 @@
 | `msl_qw4_f32x4_is_fast_normal` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Predicado vetorial único de faixa normal `|x| ∈ {0} ∪ [2^-40, 2^40]` compartilhado por `msl_qw4_simd32_dot_2e_tg_dev`, `msl_qw4_raw_f16_vec4_chunk_step`, `k_qw4_raw_f16_gemv`, `k_qw4_raw_f16_gemm` e `k_qw4_scache_mh_update` (Wave B2/B3) |
 | `msl_qw4_raw_f16_vec4_chunk_step` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Passo híbrido 128-col normal-range / Law-7 `2^E` (usando `simd_min`, zero `simd_all`) compartilhado por `k_qw4_raw_f16_gemv` e `k_qw4_raw_f16_gemm` (Wave B1/B2) |
 | `msl_qw4_raw_f16_vec4_finalize` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Finalizador único de fusão `fast_acc + (row_m, row_e)` compartilhado por `k_qw4_raw_f16_gemv` e `k_qw4_raw_f16_gemm` (Wave B1) |
+| `msl_qw4_fold_mean_2e` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Média dobrada `2^E` FTZ-imune (`msl_qw4_fma_2e_bits` + `msl_ldexp_2e_ftz_safe`) compartilhada por `k_qw4_scache_mh_update` e `k_qw4_elem_op` `mode==8u` (Wave D1) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -186,7 +187,9 @@
 | `qw4_encode_moe_decode_wave` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (encoder único de onda MoE decode `gate_up -> elem_op -> down @ exp_out_off`, `4×` local em `scar_qw4_metal.mm`) |
 | `qw4_commit_and_wait_moe_shared_event` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (helper único de overlap `MTLSharedEvent` com spin-yield Law-10 + fence acquire + fallback `notifyListener`, `2×` local em `scar_qw4_metal.mm`) |
 | `qw4_populate_moe_wave_staging` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (preenchedor único de staging MoE double-buffered `[0/1]`, local em `scar_qw4_metal.mm`) |
-| `qw4_metal_post_load_state_cleanup` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (helper único pós-`load_state_{mem,file}` zerando `d_h_state` e `sc_biorth_ginv` com higiene GDPR, `2×` local em `scar_qw4_metal.mm`, Wave B3) |
+| `qw4_metal_post_load_state_cleanup` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (helper único pós-`load_state_{mem,file}` zerando `d_h_state`, `sc_biorth_ginv` e `sc_drain_*` com higiene GDPR, `2×` local em `scar_qw4_metal.mm`, Wave B3/D1) |
+| `qw4_metal_clear_drain_ring` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (zeroização GDPR de `sc_drain_buf`/`sc_drain_meta` no anchor, local em `scar_qw4_metal.mm`, Wave D1) |
+| `qw4_metal_refresh_uscar_hdr` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (coerência CRC32 de `eng->uscar_hdr` pós-mutação `MAP_SHARED`, local em `scar_qw4_metal.mm`, Wave D1) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

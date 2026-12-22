@@ -31,7 +31,7 @@
  * 1. Growable Bounded String Builder & Timing Helper
  * ============================================================================ */
 
-#define SCAR_QW4_AGENT_MAX_STRBUF (16u * 1024u * 1024u)
+/* SCAR_QW4_AGENT_MAX_STRBUF is single-source in scar_qw4_agent.h */
 
 /* Single-source Qwen4 ChatML & non-thinking delimiter literals (0.0-ULP multi-turn PrefixCache parity) */
 #define QW4_CHATML_IM_START        "<|im_start|>"
@@ -174,6 +174,16 @@ static int qw4_cpu_wrap_readout(void* c, float it, float vk, float al) {
     return scar_qw4_cpu_set_readout_params((ScarQw4CpuEngine*)c, it, vk, al);
 }
 static int qw4_cpu_wrap_wipe(void* c, uint64_t h) { return scar_qw4_cpu_gdpr_wipe_0x00((ScarQw4CpuEngine*)c, h); }
+static int qw4_cpu_wrap_remember(void* c, uint64_t h, const uint32_t* ids, uint32_t n,
+                                 uint16_t r, float lam, float kap, uint32_t* out_n) {
+    return scar_qw4_cpu_uscar_remember_tokens((ScarQw4CpuEngine*)c, h, ids, n, r, lam, kap, out_n);
+}
+static int qw4_cpu_wrap_drain(void* c, uint32_t mb, uint32_t* out_d, uint64_t* out_h) {
+    return scar_qw4_cpu_uscar_drain_biorth((ScarQw4CpuEngine*)c, mb, out_d, out_h);
+}
+static int qw4_cpu_wrap_uscar_stats(const void* c, UScarStatsV2* st) {
+    return scar_qw4_cpu_uscar_get_stats((const ScarQw4CpuEngine*)c, st);
+}
 static size_t qw4_cpu_wrap_snap_sz(const void* c) { return scar_qw4_cpu_state_snapshot_bytes((const ScarQw4CpuEngine*)c); }
 static int qw4_cpu_wrap_save_m(const void* c, uint8_t* d, size_t cap, size_t* w) {
     return scar_qw4_cpu_save_state_mem((const ScarQw4CpuEngine*)c, d, cap, w);
@@ -200,6 +210,9 @@ int scar_qw4_backend_init_cpu(ScarQw4CpuEngine* eng, ScarQw4BackendOps* out_ops)
     out_ops->prefill_tokens       = qw4_cpu_wrap_prefill;
     out_ops->set_readout_params   = qw4_cpu_wrap_readout;
     out_ops->gdpr_wipe_0x00       = qw4_cpu_wrap_wipe;
+    out_ops->uscar_remember_tokens= qw4_cpu_wrap_remember;
+    out_ops->uscar_drain_biorth   = qw4_cpu_wrap_drain;
+    out_ops->uscar_get_stats      = qw4_cpu_wrap_uscar_stats;
     out_ops->state_snapshot_bytes = qw4_cpu_wrap_snap_sz;
     out_ops->save_state_mem       = qw4_cpu_wrap_save_m;
     out_ops->load_state_mem       = qw4_cpu_wrap_load_m;
@@ -1152,10 +1165,11 @@ static int qw4_disk_load_validated_slot(
     return 0;
 }
 
-uint32_t scar_qw4_prefix_cache_find_longest(
+static uint32_t qw4_prefix_cache_find_longest_internal(
     ScarQw4PrefixCache* cache,
     const uint32_t* query_tokens,
     uint32_t query_len,
+    int count_stats,
     const uint8_t** out_snap_ptr,
     size_t* out_snap_len
 ) {
@@ -1163,7 +1177,7 @@ uint32_t scar_qw4_prefix_cache_find_longest(
     if (out_snap_len != NULL) *out_snap_len = 0u;
     if (cache != NULL) qw4_prefix_clear_borrow(cache);
     if (cache == NULL || query_tokens == NULL || query_len <= 1u) {
-        if (cache != NULL) cache->misses++;
+        if (cache != NULL && count_stats) cache->misses++;
         return 0u;
     }
 
@@ -1204,8 +1218,10 @@ uint32_t scar_qw4_prefix_cache_find_longest(
             size_t snap_len = 0u;
             int lrc = qw4_disk_load_validated_slot(cache, ds, query_tokens, &snap, &snap_len);
             if (lrc == 0 && snap != NULL) {
-                cache->hits++;
-                cache->disk_hits++;
+                if (count_stats) {
+                    cache->hits++;
+                    cache->disk_hits++;
+                }
                 ds->meta.lru_tick = ++cache->tick;
                 /* Promote cleanly into RAM slot if RAM budget permits (no duplicate buffers!) */
                 int ram_slot = -1;
@@ -1235,16 +1251,26 @@ uint32_t scar_qw4_prefix_cache_find_longest(
         }
 
         if (best_ram_idx >= 0) {
-            cache->hits++;
+            if (count_stats) cache->hits++;
             cache->slots[best_ram_idx].meta.lru_tick = ++cache->tick;
             if (out_snap_ptr != NULL) *out_snap_ptr = cache->slots[best_ram_idx].snap_buf;
             if (out_snap_len != NULL) *out_snap_len = cache->slots[best_ram_idx].snap_len;
             return best_ram_len;
         }
 
-        cache->misses++;
+        if (count_stats) cache->misses++;
         return 0u;
     }
+}
+
+uint32_t scar_qw4_prefix_cache_find_longest(
+    ScarQw4PrefixCache* cache,
+    const uint32_t* query_tokens,
+    uint32_t query_len,
+    const uint8_t** out_snap_ptr,
+    size_t* out_snap_len
+) {
+    return qw4_prefix_cache_find_longest_internal(cache, query_tokens, query_len, 1, out_snap_ptr, out_snap_len);
 }
 
 static int qw4_cache_snapshot_fits(
@@ -1301,6 +1327,37 @@ static int qw4_cache_capture_snapshot(
     return stored;
 }
 
+/* Single-source atomic ChatML special-token barrier check (<|im_start|> or <|im_end|>). */
+static int qw4_bpe_is_barrier_token(
+    const ScarBpeView* bpe,
+    uint32_t tok_id,
+    int* out_is_im_start_opt,
+    const uint8_t** out_ptr_opt,
+    uint32_t* out_len_opt
+) {
+    if (out_is_im_start_opt != NULL) *out_is_im_start_opt = 0;
+    if (out_ptr_opt != NULL) *out_ptr_opt = NULL;
+    if (out_len_opt != NULL) *out_len_opt = 0u;
+    if (bpe == NULL) return 0;
+    const uint8_t* np = NULL;
+    uint32_t nlen = 0u;
+    if (scar_bpe_token_bytes(bpe, tok_id, &np, &nlen) != 0 || np == NULL) return 0;
+    const size_t ims_len = sizeof(QW4_CHATML_IM_START) - 1u;
+    const size_t ime_len = sizeof(QW4_CHATML_IM_END) - 1u;
+    if ((size_t)nlen == ims_len && memcmp(np, QW4_CHATML_IM_START, ims_len) == 0) {
+        if (out_is_im_start_opt != NULL) *out_is_im_start_opt = 1;
+        if (out_ptr_opt != NULL) *out_ptr_opt = np;
+        if (out_len_opt != NULL) *out_len_opt = nlen;
+        return 1;
+    }
+    if ((size_t)nlen == ime_len && memcmp(np, QW4_CHATML_IM_END, ime_len) == 0) {
+        if (out_ptr_opt != NULL) *out_ptr_opt = np;
+        if (out_len_opt != NULL) *out_len_opt = nlen;
+        return 1;
+    }
+    return 0;
+}
+
 uint32_t scar_qw4_resolve_prefix_token_len(
     const ScarBpeView* bpe,
     const char* prompt,
@@ -1332,13 +1389,9 @@ uint32_t scar_qw4_resolve_prefix_token_len(
     if (fast_ok && acc == boundary_bytes && k > 0u && k < n_toks) {
         const uint8_t* np = NULL;
         uint32_t nlen = 0u;
-        const size_t ims_len = sizeof(QW4_CHATML_IM_START) - 1u;
-        const size_t ime_len = sizeof(QW4_CHATML_IM_END) - 1u;
-        if (scar_bpe_token_bytes(bpe, ptoks[k], &np, &nlen) == 0 && np != NULL &&
+        if (qw4_bpe_is_barrier_token(bpe, ptoks[k], NULL, &np, &nlen) &&
             (size_t)nlen <= prompt_len - acc &&
-            memcmp(prompt + acc, np, (size_t)nlen) == 0 &&
-            (((size_t)nlen == ims_len && memcmp(np, QW4_CHATML_IM_START, ims_len) == 0) ||
-             ((size_t)nlen == ime_len && memcmp(np, QW4_CHATML_IM_END, ime_len) == 0))) {
+            memcmp(prompt + acc, np, (size_t)nlen) == 0) {
             return k;
         }
     }
@@ -1525,9 +1578,13 @@ int scar_qw4_cache_capture_post_turn(
     ScarQw4StepMetrics tm;
     memset(&tm, 0, sizeof(tm));
     if (ops->prefill_tokens(ops->ctx, tail_toks, tail_n, SCAR_QW4_STEP_SKIP_READOUT, NULL, &tm) != 0) {
+        (void)ops->reset_state(ops->ctx);
         return -1;
     }
-    if (ops->clear_recent_tokens(ops->ctx) != 0) return -1;
+    if (ops->clear_recent_tokens(ops->ctx) != 0) {
+        (void)ops->reset_state(ops->ctx);
+        return -1;
+    }
     if (tm.step_idx + 1ULL != total_u64) return 0;
 
     uint32_t* full_toks = (uint32_t*)malloc((size_t)total * sizeof(uint32_t));
@@ -1594,13 +1651,19 @@ void scar_qw4_parsed_output_free(ScarQw4ParsedOutput* out) {
     memset(out, 0, sizeof(*out));
 }
 
-static int qw4_json_read_alloc_string(ScarJsonCursor* j, char** out_str) {
+static int qw4_json_read_alloc_string_bounded(
+    ScarJsonCursor* j,
+    size_t max_len,
+    char** out_str,
+    size_t* out_len_opt
+) {
     if (out_str == NULL) return -1;
     *out_str = NULL;
+    if (out_len_opt != NULL) *out_len_opt = 0u;
     ScarJsonCursor probe = *j;
     size_t slen = 0u;
     if (scar_json_parse_string(&probe, NULL, 0u, &slen, 0) != 0) return -1;
-    if (slen > SCAR_QW4_AGENT_MAX_STRBUF) return -1;
+    if (slen > max_len) return -1;
     char* buf = (char*)malloc(slen + 1u);
     if (buf == NULL) return -1;
     if (scar_json_parse_string(j, buf, slen + 1u, NULL, 0) != 0) {
@@ -1608,7 +1671,12 @@ static int qw4_json_read_alloc_string(ScarJsonCursor* j, char** out_str) {
         return -1;
     }
     *out_str = buf;
+    if (out_len_opt != NULL) *out_len_opt = slen;
     return 0;
+}
+
+static int qw4_json_read_alloc_string(ScarJsonCursor* j, char** out_str) {
+    return qw4_json_read_alloc_string_bounded(j, SCAR_QW4_AGENT_MAX_STRBUF, out_str, NULL);
 }
 
 static int qw4_parse_single_message(ScarJsonCursor* j, ScarQw4ChatMessage* out_m) {
@@ -2240,6 +2308,39 @@ static int qw4_parse_u64_strict_str(const char* s, size_t n, uint64_t* out_v) {
     return 0;
 }
 
+static int qw4_json_parse_nonzero_hash_u64(
+    ScarJsonCursor* j,
+    uint64_t* out_hash,
+    char* err_msg_opt,
+    size_t err_cap
+) {
+    uint64_t parsed_hash = 0ULL;
+    if (j->pos < j->len && j->ptr[j->pos] == '"') {
+        char hs[32];
+        size_t hslen = 0u;
+        if (scar_json_parse_string(j, hs, sizeof(hs), &hslen, 0) != 0 ||
+            qw4_parse_u64_strict_str(hs, hslen, &parsed_hash) != 0) {
+            qw4_set_err(err_msg_opt, err_cap, "invalid 'cartridge_hash' string (expect non-zero 0xHEX or u64)");
+            return -1;
+        }
+    } else if (j->pos < j->len && j->ptr[j->pos] >= '0' && j->ptr[j->pos] <= '9') {
+        if (scar_json_parse_u64(j, &parsed_hash) != 0 || parsed_hash == 0ULL) {
+            qw4_set_err(err_msg_opt, err_cap, "invalid 'cartridge_hash' integer (must be non-zero u64)");
+            return -1;
+        }
+        /* Strictly reject floats/exponents like 123.45 or 1e5 right after scar_json_parse_u64 */
+        if (j->pos < j->len && (j->ptr[j->pos] == '.' || j->ptr[j->pos] == 'e' || j->ptr[j->pos] == 'E')) {
+            qw4_set_err(err_msg_opt, err_cap, "'cartridge_hash' must be an exact integer or hex string");
+            return -1;
+        }
+    } else {
+        qw4_set_err(err_msg_opt, err_cap, "'cartridge_hash' must be a non-zero integer or 0xHEX string");
+        return -1;
+    }
+    *out_hash = parsed_hash;
+    return 0;
+}
+
 int scar_qw4_parse_uscar_wipe_request_json(
     const uint8_t* body,
     size_t body_len,
@@ -2248,7 +2349,7 @@ int scar_qw4_parse_uscar_wipe_request_json(
     size_t err_cap
 ) {
     if (out_cartridge_hash != NULL) *out_cartridge_hash = 0ULL;
-    if (body == NULL || body_len == 0u || body_len > 4096u || out_cartridge_hash == NULL) {
+    if (body == NULL || body_len == 0u || body_len > SCAR_QW4_ADMIN_SMALL_MAX_BODY_BYTES || out_cartridge_hash == NULL) {
         qw4_set_err(err_msg_opt, err_cap, "empty or oversized wipe request body");
         return -1;
     }
@@ -2288,26 +2389,7 @@ int scar_qw4_parse_uscar_wipe_request_json(
             qw4_set_err(err_msg_opt, err_cap, "duplicate 'cartridge_hash'");
             return -1;
         }
-        if (j.pos < j.len && j.ptr[j.pos] == '"') {
-            char hs[32];
-            size_t hslen = 0u;
-            if (scar_json_parse_string(&j, hs, sizeof(hs), &hslen, 0) != 0 ||
-                qw4_parse_u64_strict_str(hs, hslen, &parsed_hash) != 0) {
-                qw4_set_err(err_msg_opt, err_cap, "invalid 'cartridge_hash' string (expect non-zero 0xHEX or u64)");
-                return -1;
-            }
-        } else if (j.pos < j.len && j.ptr[j.pos] >= '0' && j.ptr[j.pos] <= '9') {
-            if (scar_json_parse_u64(&j, &parsed_hash) != 0 || parsed_hash == 0ULL) {
-                qw4_set_err(err_msg_opt, err_cap, "invalid 'cartridge_hash' integer (must be non-zero u64)");
-                return -1;
-            }
-            /* Strictly reject floats/exponents like 123.45 or 1e5 right after scar_json_parse_u64 */
-            if (j.pos < j.len && (j.ptr[j.pos] == '.' || j.ptr[j.pos] == 'e' || j.ptr[j.pos] == 'E')) {
-                qw4_set_err(err_msg_opt, err_cap, "'cartridge_hash' must be an exact integer or hex string");
-                return -1;
-            }
-        } else {
-            qw4_set_err(err_msg_opt, err_cap, "'cartridge_hash' must be a non-zero integer or 0xHEX string");
+        if (qw4_json_parse_nonzero_hash_u64(&j, &parsed_hash, err_msg_opt, err_cap) != 0) {
             return -1;
         }
         seen_hash = 1;
@@ -2324,6 +2406,129 @@ int scar_qw4_parse_uscar_wipe_request_json(
     }
     *out_cartridge_hash = parsed_hash;
     return 0;
+}
+
+void scar_qw4_uscar_remember_request_free(ScarQw4UscarRememberRequest* req) {
+    if (req == NULL) return;
+    if (req->text != NULL) {
+        qw4_secure_zero(req->text, req->text_len);
+        free(req->text);
+    }
+    memset(req, 0, sizeof(*req));
+}
+
+int scar_qw4_parse_uscar_remember_request_json(
+    const uint8_t* body,
+    size_t body_len,
+    ScarQw4UscarRememberRequest* out_req,
+    char* err_msg_opt,
+    size_t err_cap
+) {
+    if (out_req != NULL) memset(out_req, 0, sizeof(*out_req));
+    if (body == NULL || body_len == 0u || body_len > SCAR_QW4_USCAR_REMEMBER_MAX_BODY_BYTES || out_req == NULL) {
+        qw4_set_err(err_msg_opt, err_cap, "empty or oversized remember request body");
+        return -1;
+    }
+    out_req->rank         = (uint16_t)SCAR_QW4_USCAR_DEFAULT_RANK;
+    out_req->kappa        = SCAR_QW4_USCAR_REMEMBER_KAPPA_F32;
+    out_req->ridge_lambda = SCAR_QW4_USCAR_RIDGE_LAMBDA_F32;
+
+    ScarJsonCursor j = { body, body_len, 0u };
+    scar_json_skip_ws(&j);
+    if (j.pos >= j.len || j.ptr[j.pos] != '{') {
+        qw4_set_err(err_msg_opt, err_cap, "remember request body must be a JSON object");
+        return -1;
+    }
+    j.pos++;
+    scar_json_skip_ws(&j);
+    if (j.pos >= j.len || j.ptr[j.pos] == '}') {
+        qw4_set_err(err_msg_opt, err_cap, "missing required 'cartridge_hash' and 'text'");
+        return -1;
+    }
+
+    int seen_hash = 0, seen_text = 0, seen_rank = 0, seen_kappa = 0, seen_lam = 0;
+    for (;;) {
+        char k[32];
+        if (scar_json_parse_string(&j, k, sizeof(k), NULL, 0) != 0) {
+            qw4_set_err(err_msg_opt, err_cap, "malformed JSON key");
+            goto fail;
+        }
+        scar_json_skip_ws(&j);
+        if (j.pos >= j.len || j.ptr[j.pos] != ':') {
+            qw4_set_err(err_msg_opt, err_cap, "expected ':'");
+            goto fail;
+        }
+        j.pos++;
+        scar_json_skip_ws(&j);
+
+        if (strcmp(k, "cartridge_hash") == 0) {
+            if (seen_hash) { qw4_set_err(err_msg_opt, err_cap, "duplicate 'cartridge_hash'"); goto fail; }
+            if (qw4_json_parse_nonzero_hash_u64(&j, &out_req->cartridge_hash, err_msg_opt, err_cap) != 0) goto fail;
+            if ((out_req->cartridge_hash & SCAR_QW4_RRR_DRAIN_HASH_MASK) == SCAR_QW4_RRR_DRAIN_HASH_BASE) {
+                qw4_set_err(err_msg_opt, err_cap, "'cartridge_hash' is in reserved auto-RRR drain range");
+                goto fail;
+            }
+            seen_hash = 1;
+        } else if (strcmp(k, "text") == 0) {
+            if (seen_text) { qw4_set_err(err_msg_opt, err_cap, "duplicate 'text'"); goto fail; }
+            if (j.pos >= j.len || j.ptr[j.pos] != '"' ||
+                qw4_json_read_alloc_string_bounded(&j, 32768u, &out_req->text, &out_req->text_len) != 0 ||
+                out_req->text_len == 0u ||
+                memchr(out_req->text, '\0', out_req->text_len) != NULL) {
+                qw4_set_err(err_msg_opt, err_cap, "'text' must be a non-empty UTF-8 string <= 32768 bytes");
+                goto fail;
+            }
+            seen_text = 1;
+        } else if (strcmp(k, "rank") == 0) {
+            if (seen_rank) { qw4_set_err(err_msg_opt, err_cap, "duplicate 'rank'"); goto fail; }
+            uint64_t rv = 0ULL;
+            if (scar_json_parse_u64(&j, &rv) != 0 || rv < 1ULL || rv > 16ULL ||
+                (j.pos < j.len && (j.ptr[j.pos] == '.' || j.ptr[j.pos] == 'e' || j.ptr[j.pos] == 'E'))) {
+                qw4_set_err(err_msg_opt, err_cap, "'rank' must be an integer in [1, 16]");
+                goto fail;
+            }
+            out_req->rank = (uint16_t)rv;
+            seen_rank = 1;
+        } else if (strcmp(k, "kappa") == 0) {
+            if (seen_kappa) { qw4_set_err(err_msg_opt, err_cap, "duplicate 'kappa'"); goto fail; }
+            double kv = 0.0;
+            if (scar_json_parse_f64(&j, &kv) != 0 || !scar_isfinite_f64(kv) || kv < -0.5 || kv > 0.99) {
+                qw4_set_err(err_msg_opt, err_cap, "'kappa' must be finite in [-0.5, 0.99]");
+                goto fail;
+            }
+            out_req->kappa = (float)kv;
+            seen_kappa = 1;
+        } else if (strcmp(k, "ridge_lambda") == 0) {
+            if (seen_lam) { qw4_set_err(err_msg_opt, err_cap, "duplicate 'ridge_lambda'"); goto fail; }
+            double lv = 0.0;
+            if (scar_json_parse_f64(&j, &lv) != 0 || !scar_isfinite_f64(lv) || lv < 1.0e-5 || lv > 10.0) {
+                qw4_set_err(err_msg_opt, err_cap, "'ridge_lambda' must be finite in [1e-5, 10.0]");
+                goto fail;
+            }
+            out_req->ridge_lambda = (float)lv;
+            seen_lam = 1;
+        } else {
+            qw4_set_err(err_msg_opt, err_cap, "unknown field in remember request");
+            goto fail;
+        }
+
+        scar_json_skip_ws(&j);
+        if (j.pos < j.len && j.ptr[j.pos] == ',') { j.pos++; scar_json_skip_ws(&j); continue; }
+        if (j.pos < j.len && j.ptr[j.pos] == '}') { j.pos++; break; }
+        qw4_set_err(err_msg_opt, err_cap, "malformed remember request JSON");
+        goto fail;
+    }
+
+    scar_json_skip_ws(&j);
+    if (j.pos != j.len || !seen_hash || !seen_text) {
+        qw4_set_err(err_msg_opt, err_cap, "trailing data or missing required 'cartridge_hash'/'text'");
+        goto fail;
+    }
+    return 0;
+
+fail:
+    scar_qw4_uscar_remember_request_free(out_req);
+    return -1;
 }
 
 enum {
@@ -2577,6 +2782,221 @@ static int qw4_role_is_sys_or_dev(const char* role) {
     return (role != NULL && (strcmp(role, "system") == 0 || strcmp(role, "developer") == 0)) ? 1 : 0;
 }
 
+/* Wave 1A: Single-source canonical assistant turn header + content + tool_call renderers shared identically
+ * between scar_qw4_format_chat_prompt_ex (Turn k+1 history) and scar_qw4_cache_capture_post_turn_ex (Turn k capture). */
+static void qw4_append_assistant_turn_head(
+    Qw4StrBuf* sb,
+    int enable_thinking,
+    const char* content_opt,
+    size_t content_len
+) {
+    sb_append_str(sb, QW4_CHATML_IM_START "assistant\n");
+    const size_t think_len = sizeof(QW4_CHATML_THINK_OPEN) - 1u;
+    if (!enable_thinking &&
+        !(content_opt != NULL && content_len >= think_len &&
+          memcmp(content_opt, QW4_CHATML_THINK_OPEN, think_len) == 0)) {
+        sb_append_str(sb, QW4_CHATML_NO_THINK_PRIMER);
+    }
+    if (content_opt != NULL && content_len > 0u) {
+        sb_append_mem(sb, content_opt, content_len);
+    }
+}
+
+static int qw4_append_assistant_tool_call_item(
+    Qw4StrBuf* sb,
+    const char* content_opt,
+    size_t content_len,
+    uint32_t tc_emitted,
+    const char* fn_name,
+    const char* fn_args
+) {
+    if (fn_name == NULL || fn_name[0] == '\0') return 0;
+    if (tc_emitted > 0u || (content_opt != NULL && content_len > 0u && content_opt[content_len - 1u] != '\n')) {
+        sb_append_mem(sb, "\n", 1u);
+    }
+    if (qw4_try_append_tool_call_xml(sb, fn_name, fn_args) != 0) {
+        qw4_append_tool_call_json_fallback(sb, fn_name, fn_args);
+    }
+    return 1;
+}
+
+int scar_qw4_cache_capture_post_turn_ex(
+    const ScarQw4BackendOps* ops,
+    ScarQw4PrefixCache* cache,
+    const ScarBpeView* bpe,
+    const uint32_t* prompt_toks,
+    uint32_t n_prompt,
+    uint32_t turn_prefix_toks,
+    const uint32_t* gen_toks,
+    uint32_t n_gen,
+    uint32_t stepped_gen,
+    int enable_thinking,
+    const char* wire_content_opt,
+    size_t wire_content_len,
+    const ScarQw4ToolCall* tool_calls_opt,
+    uint32_t num_tool_calls
+) {
+    if (ops == NULL || ops->ctx == NULL || cache == NULL || bpe == NULL ||
+        prompt_toks == NULL || n_prompt == 0u ||
+        turn_prefix_toks == 0u || turn_prefix_toks >= n_prompt ||
+        stepped_gen > n_gen || (n_gen > 0u && gen_toks == NULL)) {
+        return 0;
+    }
+    if (wire_content_len == 0u && num_tool_calls == 0u) return 0;
+    if (wire_content_len > 0u) {
+        if (wire_content_opt == NULL || wire_content_len > SCAR_QW4_AGENT_MAX_STRBUF ||
+            memchr(wire_content_opt, '\0', wire_content_len) != NULL) {
+            return 0;
+        }
+    }
+    if (num_tool_calls > 0u && tool_calls_opt == NULL) return 0;
+
+    /* Verify exact assistant turn header ("<|im_start|>assistant\n") at turn_prefix_toks (handles both
+     * atomic special-token BPE like Qwen4-35B and byte-level BPE, rejecting cross-boundary merges & bad offsets). */
+    const char* asst_hdr = QW4_CHATML_IM_START "assistant\n";
+    const size_t asst_hdr_len = sizeof(QW4_CHATML_IM_START "assistant\n") - 1u;
+    uint32_t hdr_toks[32];
+    size_t hdr_n = scar_bpe_encode_bytes(bpe, (const uint8_t*)asst_hdr, asst_hdr_len, hdr_toks, 32u);
+    if (hdr_n == 0u || hdr_n > 32u || hdr_n > (size_t)(n_prompt - turn_prefix_toks) ||
+        memcmp(prompt_toks + turn_prefix_toks, hdr_toks, hdr_n * sizeof(uint32_t)) != 0) {
+        return 0;
+    }
+
+    Qw4StrBuf sb;
+    sb_init(&sb);
+    qw4_append_assistant_turn_head(&sb, enable_thinking, wire_content_opt, wire_content_len);
+    uint32_t tc_emitted = 0u;
+    for (uint32_t i = 0u; i < num_tool_calls; ++i) {
+        tc_emitted += (uint32_t)qw4_append_assistant_tool_call_item(
+            &sb, wire_content_opt, wire_content_len, tc_emitted,
+            tool_calls_opt[i].name, tool_calls_opt[i].arguments_json);
+    }
+    sb_append_str(&sb, QW4_CHATML_TURN_CLOSE);
+    if (sb.err || sb.data == NULL || sb.len == 0u) {
+        sb_free(&sb);
+        return 0;
+    }
+
+    size_t canon_sz = scar_bpe_encode_bytes(bpe, (const uint8_t*)sb.data, sb.len, NULL, 0u);
+    if (canon_sz == 0u || canon_sz > (size_t)SCAR_QW4_PREFIX_CACHE_MAX_TOKENS) {
+        sb_free(&sb);
+        return 0;
+    }
+    uint32_t canon_n = (uint32_t)canon_sz;
+    uint64_t total_u64 = (uint64_t)turn_prefix_toks + (uint64_t)canon_n;
+    if (total_u64 > (uint64_t)SCAR_QW4_PREFIX_CACHE_MAX_TOKENS || total_u64 > SCAR_QW4_STATE_MAX_STEP_IDX) {
+        sb_free(&sb);
+        return 0;
+    }
+    uint32_t total = (uint32_t)total_u64;
+    if (!qw4_cache_snapshot_fits(ops, cache, total, NULL)) {
+        sb_free(&sb);
+        return 0;
+    }
+
+    uint32_t* canon_toks = (uint32_t*)malloc(canon_sz * sizeof(uint32_t));
+    if (canon_toks == NULL) {
+        sb_free(&sb);
+        return 0;
+    }
+    if (scar_bpe_encode_bytes(bpe, (const uint8_t*)sb.data, sb.len, canon_toks, canon_sz) != canon_sz) {
+        free(canon_toks);
+        sb_free(&sb);
+        return 0;
+    }
+    sb_free(&sb);
+
+    /* Guarantee zero cross-boundary BPE merge across turn_prefix_toks (full assistant header identity) */
+    if (canon_sz < hdr_n || memcmp(canon_toks, hdr_toks, hdr_n * sizeof(uint32_t)) != 0) {
+        free(canon_toks);
+        return 0;
+    }
+
+    uint32_t prompt_tail = n_prompt - turn_prefix_toks;
+    uint64_t actual_stepped64 = (uint64_t)prompt_tail + (uint64_t)stepped_gen;
+    uint32_t cmp_lim = (actual_stepped64 < (uint64_t)canon_n) ? (uint32_t)actual_stepped64 : canon_n;
+    uint32_t lcp = 0u;
+    while (lcp < cmp_lim) {
+        uint32_t live_tok = (lcp < prompt_tail) ? prompt_toks[turn_prefix_toks + lcp] : gen_toks[lcp - prompt_tail];
+        if (canon_toks[lcp] != live_tok) break;
+        lcp++;
+    }
+
+    const size_t think_len = sizeof(QW4_CHATML_THINK_OPEN) - 1u;
+    int non_think_raw_tag = (!enable_thinking && wire_content_opt != NULL && wire_content_len >= think_len &&
+                             memcmp(wire_content_opt, QW4_CHATML_THINK_OPEN, think_len) == 0) ? 1 : 0;
+
+    uint32_t* full_canon_toks = (uint32_t*)malloc((size_t)total * sizeof(uint32_t));
+    if (full_canon_toks == NULL) {
+        free(canon_toks);
+        return 0;
+    }
+    memcpy(full_canon_toks, prompt_toks, (size_t)turn_prefix_toks * sizeof(uint32_t));
+    memcpy(full_canon_toks + turn_prefix_toks, canon_toks, (size_t)canon_n * sizeof(uint32_t));
+    free(canon_toks);
+
+    /* Regime A: Live-State Fast Path (zero restore, steps only unstepped tail + "<|im_end|>\n") */
+    int live_dirty = 0;
+    if (!non_think_raw_tag && (uint64_t)lcp == actual_stepped64 && actual_stepped64 < (uint64_t)canon_n) {
+        uint32_t rem = canon_n - lcp;
+        if (rem <= SCAR_QW4_POST_TURN_RECONCILE_MAX_TOKENS) {
+            ScarQw4StepMetrics tm;
+            memset(&tm, 0, sizeof(tm));
+            if (ops->prefill_tokens(ops->ctx, full_canon_toks + turn_prefix_toks + lcp, rem,
+                                    SCAR_QW4_STEP_SKIP_READOUT, NULL, &tm) != 0 ||
+                ops->clear_recent_tokens(ops->ctx) != 0) {
+                (void)ops->reset_state(ops->ctx);
+                free(full_canon_toks);
+                return -1;
+            }
+            if (tm.step_idx + 1ULL == total_u64) {
+                int cached = qw4_cache_capture_snapshot(ops, cache, full_canon_toks, total, 0);
+                free(full_canon_toks);
+                return cached;
+            }
+            /* Live engine step_idx diverged from expected total: fall through cleanly to Regime B! */
+            live_dirty = 1;
+        }
+    }
+
+    /* Regime B: Bounded 1-Turn Canonical Reconcile from cached prefix >= turn_prefix_toks (no stat pollution!) */
+    const uint8_t* base_snap = NULL;
+    size_t base_len = 0u;
+    uint32_t base_m = qw4_prefix_cache_find_longest_internal(
+        cache, full_canon_toks, total, /*count_stats=*/0, &base_snap, &base_len);
+    if (base_m < turn_prefix_toks || base_m >= total || base_snap == NULL || base_len == 0u ||
+        (total - base_m) > SCAR_QW4_POST_TURN_RECONCILE_MAX_TOKENS) {
+        qw4_prefix_clear_borrow(cache);
+        if (live_dirty) (void)ops->reset_state(ops->ctx);
+        free(full_canon_toks);
+        return 0;
+    }
+
+    int lrc = ops->load_state_mem(ops->ctx, base_snap, base_len, 1);
+    /* Immediately release any disk-borrow buffer BEFORE prefill & snapshot capture (zero UAF / double-RAM spike!) */
+    qw4_prefix_clear_borrow(cache);
+    if (lrc != 0) {
+        (void)ops->reset_state(ops->ctx);
+        free(full_canon_toks);
+        return -1;
+    }
+
+    ScarQw4StepMetrics tm;
+    memset(&tm, 0, sizeof(tm));
+    if (ops->prefill_tokens(ops->ctx, full_canon_toks + base_m, total - base_m,
+                            SCAR_QW4_STEP_SKIP_READOUT, NULL, &tm) != 0 ||
+        ops->clear_recent_tokens(ops->ctx) != 0) {
+        (void)ops->reset_state(ops->ctx);
+        free(full_canon_toks);
+        return -1;
+    }
+    int cached = (tm.step_idx + 1ULL == total_u64)
+        ? qw4_cache_capture_snapshot(ops, cache, full_canon_toks, total, 0)
+        : 0;
+    free(full_canon_toks);
+    return cached;
+}
+
 int scar_qw4_format_chat_prompt_ex(
     const ScarQw4ChatRequest* req,
     char** out_prompt,
@@ -2642,15 +3062,9 @@ int scar_qw4_format_chat_prompt_ex(
             sb_append_str(&sb, "\n</tool_response>");
             if (!next_is_tool) sb_append_str(&sb, QW4_CHATML_TURN_CLOSE);
         } else if (strcmp(m->role, "assistant") == 0) {
-            sb_append_str(&sb, QW4_CHATML_IM_START "assistant\n");
             size_t content_len = (m->content != NULL) ? strlen(m->content) : 0u;
-            /* Wave B3: Align historical assistant turns with non-thinking primer <think>\n\n</think>\n\n so post-turn
-             * PrefixCache snapshots match Turn k+1 100% verbatim (0.0-ULP); untouched when enable_thinking == 1! */
-            const size_t think_len = sizeof(QW4_CHATML_THINK_OPEN) - 1u;
-            if (!req->enable_thinking && !(content_len >= think_len && memcmp(m->content, QW4_CHATML_THINK_OPEN, think_len) == 0)) {
-                sb_append_str(&sb, QW4_CHATML_NO_THINK_PRIMER);
-            }
-            if (content_len > 0u) sb_append_mem(&sb, m->content, content_len);
+            /* Wave B3/1A: Single-source canonical assistant turn head shared with scar_qw4_cache_capture_post_turn_ex */
+            qw4_append_assistant_turn_head(&sb, req->enable_thinking, m->content, content_len);
             if (m->tool_calls_raw != NULL && m->tool_calls_raw[0] != '\0') {
                 /* Render assistant historical OpenAI tool_calls as <tool_call> blocks with exact single-LF separation */
                 uint32_t tc_emitted = 0u;
@@ -2715,15 +3129,8 @@ int scar_qw4_format_chat_prompt_ex(
                                 break;
                             }
                         }
-                        if (fn_name != NULL && fn_name[0] != '\0') {
-                            if (tc_emitted > 0u || (content_len > 0u && m->content[content_len - 1u] != '\n')) {
-                                sb_append_mem(&sb, "\n", 1u);
-                            }
-                            if (qw4_try_append_tool_call_xml(&sb, fn_name, fn_args) != 0) {
-                                qw4_append_tool_call_json_fallback(&sb, fn_name, fn_args);
-                            }
-                            tc_emitted++;
-                        }
+                        tc_emitted += (uint32_t)qw4_append_assistant_tool_call_item(
+                            &sb, m->content, content_len, tc_emitted, fn_name, fn_args);
                         free(fn_name);
                         free(fn_args);
                         scar_json_skip_ws(&tj);

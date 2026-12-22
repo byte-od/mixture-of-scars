@@ -15,11 +15,14 @@
 #include "scar_cli_args.h"
 #include "scar_codec_internal.h"
 
+#include <errno.h>
 #include <math.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 typedef struct {
     const char*         model_path;
@@ -32,6 +35,7 @@ typedef struct {
     ScarQw4EngineConfig cfg;
     float               temp;
     int                 do_self_test;
+    int                 uscar_create;
 } ScarQw4ToolOpts;
 
 static inline void scar_qw4_tool_opts_init(ScarQw4ToolOpts* o) {
@@ -64,6 +68,9 @@ static inline int scar_qw4_tool_parse_common_opt(
         return (scar_cli_parse_path_arg(prog_tag, "--bpe", argc, argv, io_idx, &o->bpe_path) == 0) ? 1 : -1;
     } else if (strcmp(a, "--uscar") == 0) {
         return (scar_cli_parse_path_arg(prog_tag, "--uscar", argc, argv, io_idx, &o->uscar_path) == 0) ? 1 : -1;
+    } else if (strcmp(a, "--uscar-create") == 0) {
+        o->uscar_create = 1;
+        return 1;
     } else if (strcmp(a, "--load-state") == 0) {
         return (scar_cli_parse_path_arg(prog_tag, "--load-state", argc, argv, io_idx, &o->load_state_path) == 0) ? 1 : -1;
     } else if (strcmp(a, "--save-state") == 0) {
@@ -174,6 +181,58 @@ static inline int scar_qw4_tool_open_engine(
     if (scar_qw4_validate_engine_config(&cfg, &cfg) != 0) {
         fprintf(stderr, "%s invalid engine configuration (check --ring-len/--sink-len/--temp)\n", prog_tag);
         return -1;
+    }
+
+    /* Centralized Law-10 pairwise anti-aliasing across writable (--uscar, --save-state) and read-only inputs */
+    {
+        const char* out_names[2] = { "--uscar", "--save-state" };
+        const char* out_paths[2] = { o->uscar_path, o->save_state_path };
+        const char* in_names[4]  = { "--model", "--engram", "--bpe", "--load-state" };
+        const char* in_paths[4]  = { o->model_path, o->engram_path, o->bpe_path, o->load_state_path };
+        if (scar_cli_check_path_aliasing(prog_tag, out_names, out_paths, 2u, in_names, in_paths, 4u) != 0) {
+            return -1;
+        }
+    }
+
+    /* Wave D1: Law-10 fail-closed --uscar-create (reads model d_model, rejects symlinks, O_EXCL create on ENOENT) */
+    if (o->uscar_create) {
+        if (o->uscar_path == NULL || o->uscar_path[0] == '\0') {
+            fprintf(stderr, "%s --uscar-create requires --uscar <path>\n", prog_tag);
+            return -1;
+        }
+        if (o->model_path == NULL || o->model_path[0] == '\0') {
+            fprintf(stderr, "%s --uscar-create requires --model <path>\n", prog_tag);
+            return -1;
+        }
+        uint64_t msz64 = 0ULL;
+        int mfd = scar_open_regular_fd(o->model_path, 0, &msz64);
+        if (mfd < 0 || msz64 < (uint64_t)sizeof(ScarQw4HeaderV1)) {
+            if (mfd >= 0) close(mfd);
+            fprintf(stderr, "%s --uscar-create failed to read SCARQW41 header from '%s'\n", prog_tag, o->model_path);
+            return -1;
+        }
+        ScarQw4HeaderV1 mhdr;
+        int hrc = scar_read_exact_fd(mfd, &mhdr, sizeof(mhdr));
+        close(mfd);
+        if (hrc != 0 || memcmp(mhdr.magic, SCAR_QW4_MAGIC, 8u) != 0 || mhdr.version != SCAR_QW4_VERSION ||
+            mhdr.d_model < 64u || (mhdr.d_model & 63u) != 0u || mhdr.d_model > 65536u ||
+            scar_crc32_compute(&mhdr, offsetof(ScarQw4HeaderV1, hdr_crc32), 0u) != mhdr.hdr_crc32) {
+            fprintf(stderr, "%s --uscar-create: invalid SCARQW41 header in '%s'\n", prog_tag, o->model_path);
+            return -1;
+        }
+        int vrc = uscar_v2_verify_or_create_for_dim(
+            o->uscar_path, mhdr.d_model, mhdr.d_model,
+            16u, 16u, SCAR_QW4_USCAR_DEFAULT_RANK, 1, 1);
+        if (vrc == -4) {
+            fprintf(stderr, "%s --uscar-create: existing '%s' has mismatched d_world/d_bus (expected %u)\n",
+                    prog_tag, o->uscar_path, mhdr.d_model);
+            return -1;
+        }
+        if (vrc != 0) {
+            fprintf(stderr, "%s --uscar-create failed to verify/create regular .uscar v2 '%s' (d=%u)\n",
+                    prog_tag, o->uscar_path, mhdr.d_model);
+            return -1;
+        }
     }
 
     int use_metal = 0;
