@@ -184,11 +184,13 @@ static inline int scar_test_qw4_append_mat_t2(
  *   bit 0 (1): emit FINAL_HC instead of FINAL_NORM
  *   bit 1 (2): emit Tier-2 promoted {DN_IN_A, DN_IN_B, QSA_K_PROJ, QSA_V_PROJ} as RAW_FP16
  *   bit 2 (4): adversarial — emit non-allowlisted DN_IN_QKV as RAW_FP16 (must be rejected!)
- *   bit 3 (8): adversarial — poison 1 FP16 element of DN_IN_A with 0x7E00 (qNaN, must be rejected!) */
+ *   bit 3 (8): adversarial — poison 1 FP16 element of DN_IN_A with 0x7E00 (qNaN, must be rejected!)
+ *   bit 4 (16): non-contiguous MOESLAB1 — pack all gate_up blobs before all down blobs (exercises Split-Blob parallel pread!) */
 #define SCAR_TEST_QW4_FIX_FINAL_HC        1
 #define SCAR_TEST_QW4_FIX_RAW_F16_T2      2
 #define SCAR_TEST_QW4_FIX_BAD_RAW_F16_QKV 4
 #define SCAR_TEST_QW4_FIX_BAD_NAN_F16     8
+#define SCAR_TEST_QW4_FIX_SPLIT_MOE_BLOB  16
 
 static inline int scar_test_qw4_build_full_fixture_custom(
     const char* p_model,
@@ -205,6 +207,7 @@ static inline int scar_test_qw4_build_full_fixture_custom(
     const int flag_raw_t2   = (use_final_hc_only & SCAR_TEST_QW4_FIX_RAW_F16_T2) != 0;
     const int flag_bad_qkv  = (use_final_hc_only & SCAR_TEST_QW4_FIX_BAD_RAW_F16_QKV) != 0;
     const int flag_bad_nan  = (use_final_hc_only & SCAR_TEST_QW4_FIX_BAD_NAN_F16) != 0;
+    const int flag_split_moe = (use_final_hc_only & SCAR_TEST_QW4_FIX_SPLIT_MOE_BLOB) != 0;
     const uint32_t D = 64u, V = 128u, HC = 4u, HC_LR = 16u;
     const uint32_t E = include_moe ? 4u : 0u;
     const uint32_t K = include_moe ? ((top_k_override > 0u && top_k_override <= 4u) ? top_k_override : 2u) : 0u;
@@ -334,15 +337,18 @@ static inline int scar_test_qw4_build_full_fixture_custom(
         memset(eblobs, 0, sizeof(eblobs));
         uint32_t idx = 0u;
         int e_ok = 1;
-        for (uint32_t e = 0u; e < E; ++e) {
-            uint32_t cm = (e == 0u) ? SCAR_SCI2D_CODEC_GOSSET_E8 : ((e == 1u) ? SCAR_SCI2D_CODEC_D4_VQ4 : SCAR_SCI2D_CODEC_INT4_BLK64);
-            eblobs[idx] = scar_test_qw4_encode_mat(2u * INTER, D, cm, 1, 1, (e & 1u) ? 2u : 0u, (e == 3u) ? 1 : 0, 0, 0u, 600u + l * 100u + e * 2u, 0.15f, &elens[idx]);
+        /* Single DRY loop for both contiguous (gu0,dn0,gu1,dn1,...) and Split-Blob (gu0..gu{E-1}, dn0..dn{E-1}) layouts. */
+        for (uint32_t step = 0u; e_ok && step < 2u * E; ++step) {
+            const uint32_t e  = flag_split_moe ? (step % E) : (step >> 1);
+            const uint32_t pk = flag_split_moe ? (step / E) : (step & 1u);
+            const uint32_t cm = (e == 0u) ? SCAR_SCI2D_CODEC_GOSSET_E8 : ((e == 1u) ? SCAR_SCI2D_CODEC_D4_VQ4 : SCAR_SCI2D_CODEC_INT4_BLK64);
+            if (pk == 0u) {
+                eblobs[idx] = scar_test_qw4_encode_mat(2u * INTER, D, cm, 1, 1, (e & 1u) ? 2u : 0u, (e == 3u) ? 1 : 0, 0, 0u, 600u + l * 100u + e * 2u, 0.15f, &elens[idx]);
+            } else {
+                eblobs[idx] = scar_test_qw4_encode_mat(D, INTER, cm, 1, 1, 0u, 0, 0, 0u, 601u + l * 100u + e * 2u, 0.15f, &elens[idx]);
+            }
             if (!eblobs[idx]) { e_ok = 0; break; }
-            ents[idx].expert_id = e; ents[idx].proj_kind = 0u; ents[idx].blob = eblobs[idx]; ents[idx].byte_len = (uint32_t)elens[idx];
-            idx++;
-            eblobs[idx] = scar_test_qw4_encode_mat(D, INTER, cm, 1, 1, 0u, 0, 0, 0u, 601u + l * 100u + e * 2u, 0.15f, &elens[idx]);
-            if (!eblobs[idx]) { e_ok = 0; break; }
-            ents[idx].expert_id = e; ents[idx].proj_kind = 1u; ents[idx].blob = eblobs[idx]; ents[idx].byte_len = (uint32_t)elens[idx];
+            ents[idx].expert_id = e; ents[idx].proj_kind = pk; ents[idx].blob = eblobs[idx]; ents[idx].byte_len = (uint32_t)elens[idx];
             idx++;
         }
         if (e_ok && layer_has_shared != 0u) {
