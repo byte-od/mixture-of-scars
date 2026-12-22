@@ -1,6 +1,6 @@
 # Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`), `Safetensors`, `ScarJsonCursor` & Camada Agêntica
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`177` Estado 1 + `25` Estado 2 = `202` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`179` Estado 1 + `24` Estado 2 = `203` símbolos (`0` Estado 3)**
 
 ## Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`), `Safetensors`, `ScarJsonCursor` & Camada Agêntica
 
@@ -184,6 +184,8 @@
 | `scar_qw4_parse_uscar_remember_request_json` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Parser estrito allowlist de `/v1/scar/uscar/remember` rejeitando namespace auto-RRR (`scar_qw4_agent.c` + `serve` + Gate 30, Wave D1) |
 | `SCAR_QW4_USCAR_REMEMBER_MAX_BODY_BYTES` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Teto `65536u` de corpo JSON `/v1/scar/uscar/remember` (`scar_qw4_agent.c` + `serve`, Wave D1) |
 | `SCAR_QW4_ADMIN_SMALL_MAX_BODY_BYTES` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Teto `4096u` de corpo JSON admin wipe/cache-clear (`scar_qw4_agent.c` + `serve`, Wave D1) |
+| `scar_qw4_build_sse_chunk_json` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Serializador de chunk SSE OpenAI (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30, Wave A1/2A) |
+| `scar_qw4_build_sse_usage_chunk_json` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Serializador de chunk final SSE `stream_options.include_usage` (`"choices":[]` + `ScarQw4UsageMetrics`; `scar_qw4_agent.c` + `serve` + Gate 30, Wave 2A) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -206,7 +208,6 @@
 | `scar_qw4_prefix_cache_bump_uscar_epoch` | `native/include/scar_qw4_agent.h` | Já na C ABI pública (`scar_qw4_agent.h`; wrapper GDPR sobre `scar_qw4_prefix_cache_purge`, testado em Gate 30) |
 | `scar_qw4_prefix_cache_put` | `native/include/scar_qw4_agent.h` | Já na C ABI pública (`scar_qw4_agent.h`; inserção LRU RAM+disco `is_root=0`, testada em Gate 30; promover no 2º chamador externo) |
 | `SCAR_QW4_DISK_PREFIX_CACHE_MAX_MB` | `native/include/scar_qw4_agent.h` | Já em `scar_qw4_agent.h` (teto CLI `16384u` MiB para `--disk-cache-mb` em `scar_qw4_serve.c`) |
-| `scar_qw4_build_sse_chunk_json` | `native/include/scar_qw4_agent.h` | Já na C ABI pública (`scar_qw4_agent.h`; serializador de chunk SSE em `scar_qw4_serve.c`) |
 | `scar_qw4_cpu_uscar_remember_tokens` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (ligado via `scar_qw4_agent.c` + Gate 30, Wave D1) |
 | `scar_qw4_cpu_uscar_drain_biorth` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (ligado via `scar_qw4_agent.c` + Gate 30, Wave D1) |
 | `scar_qw4_cpu_uscar_get_stats` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (ligado via `scar_qw4_agent.c` + Gate 30, Wave D1) |

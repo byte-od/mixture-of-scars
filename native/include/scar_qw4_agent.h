@@ -32,7 +32,7 @@ extern "C" {
 #define SCAR_QW4_PREFIX_CACHE_MAX_ENTRIES      16u
 #define SCAR_QW4_DISK_PREFIX_CACHE_MAX_ENTRIES 64u
 #define SCAR_QW4_DISK_PREFIX_CACHE_MAX_MB      16384u
-#define SCAR_QW4_AGENT_MAX_MESSAGES            128u
+#define SCAR_QW4_AGENT_MAX_MESSAGES            512u
 #define SCAR_QW4_AGENT_MAX_TOOL_CALLS          32u
 #define SCAR_QW4_AGENT_MAX_STOP_STRINGS        8u
 #define SCAR_QW4_AGENT_DEFAULT_MAX_TOKENS      512u
@@ -302,6 +302,7 @@ typedef struct {
     uint32_t              num_stop_strings;
     uint32_t              max_tokens;
     int                   stream;
+    int                   stream_include_usage;
     int                   enable_thinking;
     int                   has_temperature;
     float                 temperature;
@@ -467,6 +468,9 @@ typedef struct {
     size_t  utf8_hold_len;
     char    tag_hold[32];
     size_t  tag_hold_len;
+    uint8_t pending_ws[64];
+    uint8_t pending_ws_len;
+    uint8_t saw_content;
 } ScarQw4StreamDecoder;
 
 void scar_qw4_stream_decoder_init(ScarQw4StreamDecoder* dec, int starts_in_think);
@@ -531,7 +535,7 @@ int scar_qw4_build_chat_response_json(
 );
 
 /* Builds one OpenAI-compatible SSE chunk JSON line payload (without "data: " / "\n\n", caller free()s).
- * Set finish_reason_opt != NULL for the final chunk (may include parsed tool_calls + usage). */
+ * Set finish_reason_opt != NULL for the terminal choice chunk. */
 int scar_qw4_build_sse_chunk_json(
     const char* req_id,
     const char* model_name,
@@ -543,6 +547,16 @@ int scar_qw4_build_sse_chunk_json(
     const ScarQw4ToolCall* tool_calls_opt,
     uint32_t num_tool_calls,
     const char* finish_reason_opt,
+    char** out_json,
+    size_t* out_len
+);
+
+/* Builds final OpenAI-compatible SSE usage chunk ("choices":[], "usage":{...}) for stream_options.include_usage. */
+int scar_qw4_build_sse_usage_chunk_json(
+    const char* req_id,
+    const char* model_name,
+    uint64_t created_ts,
+    const ScarQw4UsageMetrics* usage,
     char** out_json,
     size_t* out_len
 );

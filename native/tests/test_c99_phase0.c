@@ -13633,6 +13633,133 @@ static int test_gate30_wavea1_state_snapshot_and_agent(void) {
                 }
             }
 
+            /* 4f. Step 2A: Agentic SSE inter-tag WS parity, include_usage, chat_template_kwargs, nullable string schema,
+             *     strict Hermes arguments & shortest-ancestor PrefixCache eviction */
+            {
+                /* 2A-1: Stream decoder inter-tag WS suppression + >64-space lossless flush + tag_hold ordering */
+                const char* tc_ws = "<think>plan</think>\n\n<tool_call>{\"name\":\"f\",\"arguments\":{}}</tool_call>\n"
+                                    "<tool_call>{\"name\":\"g\",\"arguments\":{}}</tool_call>\n";
+                TestStreamSink sb1; memset(&sb1, 0, sizeof(sb1));
+                ScarQw4StreamDecoder d1;
+                scar_qw4_stream_decoder_init(&d1, 0);
+                for (size_t bi = 0u; bi < strlen(tc_ws); ++bi) {
+                    CHECK_TRUE(scar_qw4_stream_decoder_feed(&d1, (const uint8_t*)(tc_ws + bi), 1u, test_gate30_stream_cb, &sb1) == 0,
+                               "Gate 30 2A: feed tc_ws");
+                }
+                CHECK_TRUE(scar_qw4_stream_decoder_finish(&d1, test_gate30_stream_cb, &sb1) == 0, "Gate 30 2A: finish tc_ws");
+                CHECK_TRUE(sb1.content[0] == '\0' && strcmp(sb1.reasoning, "plan") == 0,
+                           "Gate 30 2A: zero leaked WS after </think> and between parallel <tool_call>");
+
+                const char* mid_ws = "Hello   <tool_call>{\"name\":\"f\",\"arguments\":{}}</tool_call>World\n\n";
+                TestStreamSink sb2; memset(&sb2, 0, sizeof(sb2));
+                ScarQw4StreamDecoder d2;
+                scar_qw4_stream_decoder_init(&d2, 0);
+                CHECK_TRUE(scar_qw4_stream_decoder_feed(&d2, (const uint8_t*)mid_ws, strlen(mid_ws), test_gate30_stream_cb, &sb2) == 0 &&
+                           scar_qw4_stream_decoder_finish(&d2, test_gate30_stream_cb, &sb2) == 0 &&
+                           strcmp(sb2.content, "Hello   World") == 0,
+                           "Gate 30 2A: internal WS preserved across <tool_call> & trailing WS trimmed");
+
+                char long_ws[96];
+                long_ws[0] = 'a';
+                memset(long_ws + 1, ' ', 70u);
+                memcpy(long_ws + 71, "b  ", 4u);
+                TestStreamSink sb3; memset(&sb3, 0, sizeof(sb3));
+                ScarQw4StreamDecoder d3;
+                scar_qw4_stream_decoder_init(&d3, 0);
+                CHECK_TRUE(scar_qw4_stream_decoder_feed(&d3, (const uint8_t*)long_ws, 74u, test_gate30_stream_cb, &sb3) == 0 &&
+                           scar_qw4_stream_decoder_finish(&d3, test_gate30_stream_cb, &sb3) == 0 &&
+                           strlen(sb3.content) == 72u && sb3.content[0] == 'a' && sb3.content[71] == 'b',
+                           "Gate 30 2A: >64 consecutive spaces flushed losslessly");
+
+                const char* tag_ws = "Hello   <table";
+                TestStreamSink sb4; memset(&sb4, 0, sizeof(sb4));
+                ScarQw4StreamDecoder d4;
+                scar_qw4_stream_decoder_init(&d4, 0);
+                CHECK_TRUE(scar_qw4_stream_decoder_feed(&d4, (const uint8_t*)tag_ws, strlen(tag_ws), test_gate30_stream_cb, &sb4) == 0 &&
+                           scar_qw4_stream_decoder_finish(&d4, test_gate30_stream_cb, &sb4) == 0 &&
+                           strcmp(sb4.content, "Hello   <table") == 0,
+                           "Gate 30 2A: tag_hold flushes pending_ws before non-tag '<'");
+
+                /* 2A-2: SSE chunk & SSE usage chunk builders */
+                ScarQw4UsageMetrics u2a;
+                memset(&u2a, 0, sizeof(u2a));
+                u2a.prompt_tokens = 12u; u2a.cached_prefix_tokens = 8u; u2a.completion_tokens = 4u;
+                u2a.scache_state_bytes = 4096ULL; u2a.delta_bytes = 0; u2a.uscar_hits = 7ULL;
+                char* ch_j = NULL; size_t ch_l = 0u;
+                CHECK_TRUE(scar_qw4_build_sse_chunk_json("id1", "m1", 100ULL, 1, SCAR_QW4_STREAM_CONTENT,
+                                                         "hi", 2u, NULL, 0u, NULL, &ch_j, &ch_l) == 0 &&
+                           strstr(ch_j, "\"content\":\"hi\"") != NULL && strstr(ch_j, "\"finish_reason\":null") != NULL,
+                           "Gate 30 2A: scar_qw4_build_sse_chunk_json");
+                free(ch_j);
+                char* us_j = NULL; size_t us_l = 0u;
+                CHECK_TRUE(scar_qw4_build_sse_usage_chunk_json("id1", "m1", 100ULL, &u2a, &us_j, &us_l) == 0 &&
+                           strstr(us_j, "\"choices\":[]") != NULL &&
+                           strstr(us_j, "\"cached_prefix_tokens\":8") != NULL &&
+                           strstr(us_j, "\"delta_bytes\":0") != NULL &&
+                           strstr(us_j, "\"uscar_hits\":7") != NULL,
+                           "Gate 30 2A: scar_qw4_build_sse_usage_chunk_json");
+                free(us_j);
+
+                /* 2A-3: stream_options.include_usage & chat_template_kwargs.enable_thinking precedence */
+                ScarQw4ChatRequest r2a;
+                const char* req_2a =
+                    "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream\":true,"
+                    "\"stream_options\":{\"include_usage\":true,\"unknown_opt\":123},"
+                    "\"chat_template_kwargs\":{\"enable_thinking\":false}}";
+                CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)req_2a, strlen(req_2a), 64u, &r2a, NULL, 0u) == 0 &&
+                           r2a.stream == 1 && r2a.stream_include_usage == 1 && r2a.enable_thinking == 0,
+                           "Gate 30 2A: stream_options + chat_template_kwargs parsed");
+                scar_qw4_chat_request_free(&r2a);
+                const char* req_prec =
+                    "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],"
+                    "\"enable_thinking\":true,\"chat_template_kwargs\":{\"enable_thinking\":false}}";
+                CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)req_prec, strlen(req_prec), 64u, &r2a, NULL, 0u) == 0 &&
+                           r2a.enable_thinking == 1,
+                           "Gate 30 2A: top-level enable_thinking takes precedence regardless of key order");
+                scar_qw4_chat_request_free(&r2a);
+                const char* req_bad_so = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}],\"stream_options\":123}";
+                CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)req_bad_so, strlen(req_bad_so), 64u, &r2a, NULL, 0u) != 0,
+                           "Gate 30 2A: non-object stream_options rejected");
+
+                /* 2A-4: Nullable ["string","null"] schema + strict Hermes arguments validation */
+                const char* ns_tools =
+                    "[{\"type\":\"function\",\"function\":{\"name\":\"edit\",\"parameters\":{\"type\":\"object\","
+                    "\"properties\":{\"a\":{\"type\":[\"string\",\"null\"]},\"b\":{\"type\":[\"string\",\"null\"]},"
+                    "\"c\":{\"type\":[\"string\",\"integer\"]}}}}}]";
+                const char* ns_xml =
+                    "<tool_call>\n<function=edit>\n<parameter=a>true</parameter>\n"
+                    "<parameter=b>null</parameter>\n<parameter=c>42</parameter>\n</function>\n</tool_call>";
+                ScarQw4ParsedOutput po2a;
+                CHECK_TRUE(scar_qw4_parse_assistant_output_ex(ns_xml, strlen(ns_xml), ns_tools, &po2a) == 0 &&
+                           po2a.num_tool_calls == 1u &&
+                           strstr(po2a.tool_calls[0].arguments_json, "\"a\":\"true\"") != NULL &&
+                           strstr(po2a.tool_calls[0].arguments_json, "\"b\":null") != NULL &&
+                           strstr(po2a.tool_calls[0].arguments_json, "\"c\":42") != NULL,
+                           "Gate 30 2A: nullable ['string','null'] keeps string & raw null, non-string union stays typed");
+                scar_qw4_parsed_output_free(&po2a);
+
+                const char* bad_hermes = "<tool_call>{\"name\":\"f\",\"arguments\":\"\"}</tool_call>";
+                CHECK_TRUE(scar_qw4_parse_assistant_output(bad_hermes, strlen(bad_hermes), &po2a) == 0 &&
+                           po2a.num_tool_calls == 0u && strstr(po2a.content, "<tool_call>") != NULL,
+                           "Gate 30 2A: empty Hermes arguments string rejected to visible content");
+                scar_qw4_parsed_output_free(&po2a);
+
+                /* 2A-5: Shortest-ancestor eviction keeps newest T_k(len=6) & A_k(len=8), evicting shortest obsolete U0(len=2) */
+                ScarQw4PrefixCache* pc2a = scar_qw4_prefix_cache_create(3u, (uint64_t)(4u * snap_sz));
+                CHECK_TRUE(pc2a != NULL, "Gate 30 2A: create 3-slot cache");
+                const uint32_t seq2a[8] = { 10u, 11u, 12u, 13u, 14u, 15u, 16u, 17u };
+                CHECK_TRUE(scar_qw4_prefix_cache_put(pc2a, seq2a, 2u, snap, snap_sz) == 0 && /* U0 */
+                           scar_qw4_prefix_cache_put(pc2a, seq2a, 4u, snap, snap_sz) == 0 && /* U1 */
+                           scar_qw4_prefix_cache_put(pc2a, seq2a, 6u, snap, snap_sz) == 0 && /* T2 */
+                           scar_qw4_prefix_cache_put(pc2a, seq2a, 8u, snap, snap_sz) == 0,   /* A2 -> evicts U0! */
+                           "Gate 30 2A: shortest-ancestor eviction puts");
+                const uint8_t* sp_hit = NULL; size_t sl_hit = 0u;
+                const uint32_t q_div[7] = { 10u, 11u, 12u, 13u, 14u, 15u, 99u }; /* diverges after T2(len=6) */
+                CHECK_TRUE(scar_qw4_prefix_cache_find_longest(pc2a, q_div, 7u, &sp_hit, &sl_hit) == 6u,
+                           "Gate 30 2A: T2(len=6) survived while shortest obsolete ancestor U0(len=2) was evicted");
+                scar_qw4_prefix_cache_destroy(pc2a);
+            }
+
             free(pr1); free(pr2); free(prtc);
             scar_qw4_chat_request_free(&r1);
             scar_qw4_chat_request_free(&r2);

@@ -60,21 +60,22 @@ static void serve_print_usage(void) {
         "  --engram <path>         Optional SCARENG1 PLE/Engram container\n"
         "  --uscar <path>          Optional .uscar v2 long-term memory cartridge\n"
         "  --uscar-create          Create empty .uscar v2 at --uscar if missing (Law-10 O_EXCL)\n"
-        "  --no-auto-rrr           Disable automatic post-turn BiorthogonalDualWheel -> .uscar v2 RRR drain\n"
+        "  --auto-rrr              Enable automatic post-turn BiorthogonalDualWheel -> .uscar v2 RRR drain (opt-in)\n"
+        "  --no-auto-rrr           Disable automatic post-turn BiorthogonalDualWheel -> .uscar v2 RRR drain (default)\n"
         "  --backend auto|metal|cpu Execution backend (default: auto)\n"
         "  --host <ipv4>           Bind IPv4 address (default: 127.0.0.1)\n"
         "  --port <1..65535>       TCP listen port (default: 8080)\n"
         "  --model-name <id>       Advertised /v1/models ID (default: qwen4-35b-scache)\n"
         "  --cache-entries <0..16> In-RAM SCARQW4S prefix snapshot LRU slots (default: 3)\n"
-        "  --cache-mb <0..4096>    In-RAM prefix snapshot cache byte budget in MiB (default: 384)\n"
+        "  --cache-mb <0..4096>    In-RAM prefix snapshot cache byte budget in MiB (default: 512)\n"
         "  --state-dir <dir>       Optional persistent SCARQW4P v1 disk prefix cache directory\n"
         "  --disk-cache-entries <N> Max persisted disk prefix entries in [0..64] (default: 8)\n"
         "  --disk-cache-mb <N>     Max persisted disk prefix bytes in MiB [0..16384] (default: 2048)\n"
         "  --allow-remote-admin    Allow non-loopback clients on /v1/scar/* admin endpoints\n"
         "  --max-tokens <1..16384> Default max_tokens if omitted by client (default: 512)\n"
         "  --max-body-bytes <N>    Max HTTP request body bytes (default: 4194304)\n"
-        "  --ring-len <4..512>     SCache sliding ring length (default: 32)\n"
-        "  --biorth-slots <4..256> Biorthogonal dual-wheel slots (default: 32)\n"
+        "  --ring-len <4..512>     SCache sliding ring length (default: 512)\n"
+        "  --biorth-slots <4..256> Biorthogonal dual-wheel slots (default: 256)\n"
         "  --sink-len <0..8>       Pinned attention sink slots (default: 4)\n"
         "  --temp <float>          Default Tsallis-1.5 temperature >= 0 (default: 1.0)\n"
         "  --vacuum-kappa <0..1>   Epistemic vacuum threshold (default: 0.0)\n"
@@ -1112,46 +1113,103 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     }
     free(raw_out);
 
+    /* Stamp monotonic globally unique tool_call.id across multi-turn sessions (OOM-safe before freeing old id) */
+    for (uint32_t ti = 0u; ti < parsed.num_tool_calls && parsed.tool_calls != NULL; ++ti) {
+        char id_buf[64];
+        int id_n = snprintf(id_buf, sizeof(id_buf), "call_scar_%llu_%u",
+                            (unsigned long long)rnum, (unsigned)ti);
+        if (id_n > 0 && (size_t)id_n < sizeof(id_buf)) {
+            char* new_id = (char*)malloc((size_t)id_n + 1u);
+            if (new_id != NULL) {
+                memcpy(new_id, id_buf, (size_t)id_n + 1u);
+                free(parsed.tool_calls[ti].id);
+                parsed.tool_calls[ti].id = new_id;
+            }
+        }
+    }
+
     if (strcmp(finish_reason, "vacuum") != 0 && allow_tc && parsed.num_tool_calls > 0u) {
         finish_reason = "tool_calls";
     }
+
+    ScarQw4UsageMetrics um;
+    memset(&um, 0, sizeof(um));
+    um.prompt_tokens        = pf.prompt_tokens;
+    um.cached_prefix_tokens = pf.cached_prefix_tokens;
+    um.completion_tokens    = gen_tokens;
+    um.restore_ms           = pf.restore_ms;
+    um.prefill_ms           = pf.prefill_ms;
+    um.decode_tps           = dec_tps;
+    um.scache_state_bytes   = m.state_bytes;
+    um.delta_bytes          = m.delta_bytes;
+    um.uscar_hits           = total_uscar_hits;
 
     int rc = 0;
     if (req.stream) {
         if (!sse.io_err) {
             (void)scar_qw4_stream_decoder_finish(&sdec, serve_sse_emit_cb, &sse);
-            char* final_j = NULL;
-            size_t final_len = 0u;
-            if (!sse.io_err &&
-                scar_qw4_build_sse_chunk_json(
-                    req_id, st->model_name, now_ts,
-                    sse.sent_role ? 0 : 1, SCAR_QW4_STREAM_CONTENT,
-                    NULL, 0u,
-                    parsed.tool_calls, parsed.num_tool_calls,
-                    finish_reason, &final_j, &final_len) == 0) {
-                rc = serve_sse_send_chunk(cfd, final_j, final_len);
-                free(final_j);
-                if (rc == 0) rc = serve_send_all(cfd, "data: [DONE]\n\n", 14u);
+            /* Zero-duplication SSE fallback for truncated/malformed <tool_call> (preserving vacuum precedence) */
+            if (!sse.io_err && !sse.wire_oom &&
+                !(strcmp(finish_reason, "vacuum") == 0 && gen_tokens == 0u) &&
+                parsed.content != NULL && parsed.content_len > sse.wire_len &&
+                (sse.wire_len == 0u || memcmp(parsed.content, sse.wire_content, sse.wire_len) == 0)) {
+                if (serve_sse_emit_cb(SCAR_QW4_STREAM_CONTENT,
+                                      parsed.content + sse.wire_len,
+                                      parsed.content_len - sse.wire_len, &sse) != 0) {
+                    sse.io_err = 1;
+                }
+            }
+            /* Standard OpenAI SSE: emit delta.tool_calls with finish_reason=null BEFORE terminal finish_reason chunk */
+            if (!sse.io_err && parsed.num_tool_calls > 0u && parsed.tool_calls != NULL) {
+                char* tc_j = NULL;
+                size_t tc_len = 0u;
+                if (scar_qw4_build_sse_chunk_json(
+                        req_id, st->model_name, now_ts,
+                        sse.sent_role ? 0 : 1, SCAR_QW4_STREAM_CONTENT,
+                        NULL, 0u,
+                        parsed.tool_calls, parsed.num_tool_calls,
+                        NULL, &tc_j, &tc_len) == 0) {
+                    rc = serve_sse_send_chunk(cfd, tc_j, tc_len);
+                    free(tc_j);
+                    if (rc == 0) sse.sent_role = 1;
+                } else {
+                    rc = -1;
+                }
+            }
+            if (rc == 0 && !sse.io_err) {
+                char* final_j = NULL;
+                size_t final_len = 0u;
+                if (scar_qw4_build_sse_chunk_json(
+                        req_id, st->model_name, now_ts,
+                        sse.sent_role ? 0 : 1, SCAR_QW4_STREAM_CONTENT,
+                        NULL, 0u, NULL, 0u,
+                        finish_reason, &final_j, &final_len) == 0) {
+                    rc = serve_sse_send_chunk(cfd, final_j, final_len);
+                    free(final_j);
+                } else {
+                    rc = -1;
+                }
             } else {
                 rc = -1;
             }
+            if (rc == 0 && req.stream_include_usage) {
+                char* usage_j = NULL;
+                size_t usage_len = 0u;
+                if (scar_qw4_build_sse_usage_chunk_json(
+                        req_id, st->model_name, now_ts, &um, &usage_j, &usage_len) == 0) {
+                    rc = serve_sse_send_chunk(cfd, usage_j, usage_len);
+                    free(usage_j);
+                } else {
+                    rc = -1;
+                }
+            }
+            if (rc == 0) rc = serve_send_all(cfd, "data: [DONE]\n\n", 14u);
         } else {
             rc = -1;
         }
     } else {
         char* resp_json = NULL;
         size_t resp_len = 0u;
-        ScarQw4UsageMetrics um;
-        memset(&um, 0, sizeof(um));
-        um.prompt_tokens        = pf.prompt_tokens;
-        um.cached_prefix_tokens = pf.cached_prefix_tokens;
-        um.completion_tokens    = gen_tokens;
-        um.restore_ms           = pf.restore_ms;
-        um.prefill_ms           = pf.prefill_ms;
-        um.decode_tps           = dec_tps;
-        um.scache_state_bytes   = m.state_bytes;
-        um.delta_bytes          = m.delta_bytes;
-        um.uscar_hits           = total_uscar_hits;
         if (scar_qw4_build_chat_response_json_ex(
                 req_id, st->model_name, now_ts, &parsed, finish_reason, &um,
                 &resp_json, &resp_len) != 0) {
@@ -1625,7 +1683,7 @@ static void* serve_selftest_client_thread(void* arg) {
         goto st_fail;
     }
 
-    /* 7. Sovereign epistemic vacuum over HTTP (vacuum_kappa=0.99999 -> finish_reason="vacuum") */
+    /* 7. Sovereign epistemic vacuum over HTTP (vacuum_kappa=0.99999 -> finish_reason="vacuum", JSON + SSE include_usage) */
     const char* vac_j = "{\"messages\":[{\"role\":\"user\",\"content\":\"abstain\"}],\"max_tokens\":4,\"vacuum_kappa\":0.99999}";
     char req_vac[384];
     (void)snprintf(req_vac, sizeof(req_vac),
@@ -1634,6 +1692,22 @@ static void* serve_selftest_client_thread(void* arg) {
     if (st_http_roundtrip(ca->port, req_vac, resp, sizeof(resp)) != 0 ||
         strstr(resp, "200 OK") == NULL || strstr(resp, "\"finish_reason\":\"vacuum\"") == NULL) {
         fprintf(stderr, "scar-qw4-serve --self-test: epistemic vacuum over HTTP failed: %s\n", resp);
+        goto st_fail;
+    }
+    const char* vac_sse_j =
+        "{\"messages\":[{\"role\":\"user\",\"content\":\"abstain\"}],\"max_tokens\":4,"
+        "\"vacuum_kappa\":0.99999,\"stream\":true,\"stream_options\":{\"include_usage\":true}}";
+    char req_vac_sse[512];
+    (void)snprintf(req_vac_sse, sizeof(req_vac_sse),
+                   "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: %zu\r\n\r\n%s",
+                   strlen(vac_sse_j), vac_sse_j);
+    if (st_http_roundtrip(ca->port, req_vac_sse, resp, sizeof(resp)) != 0 ||
+        strstr(resp, "text/event-stream") == NULL ||
+        strstr(resp, "\"finish_reason\":\"vacuum\"") == NULL ||
+        strstr(resp, "\"choices\":[]") == NULL ||
+        strstr(resp, "\"delta_bytes\":0") == NULL ||
+        strstr(resp, "data: [DONE]") == NULL) {
+        fprintf(stderr, "scar-qw4-serve --self-test: SSE vacuum + include_usage failed: %s\n", resp);
         goto st_fail;
     }
 
@@ -1851,12 +1925,12 @@ int main(int argc, char** argv) {
     uint32_t port_u32         = 8080u;
     const char* model_name    = "qwen4-35b-scache";
     uint32_t cache_entries    = 3u;
-    uint32_t cache_mb         = 384u;
+    uint32_t cache_mb         = 512u;
     const char* state_dir     = NULL;
     uint32_t disk_entries     = 8u;
     uint32_t disk_mb          = 2048u;
     int      allow_remote_adm = 0;
-    int      auto_rrr_drain   = 1;
+    int      auto_rrr_drain   = 0;
     uint32_t max_tokens       = SCAR_QW4_AGENT_DEFAULT_MAX_TOKENS;
     uint32_t max_body         = SCAR_SERVE_DEFAULT_MAX_BODY;
 
@@ -1915,6 +1989,8 @@ int main(int argc, char** argv) {
             }
         } else if (strcmp(a, "--allow-remote-admin") == 0) {
             allow_remote_adm = 1;
+        } else if (strcmp(a, "--auto-rrr") == 0) {
+            auto_rrr_drain = 1;
         } else if (strcmp(a, "--no-auto-rrr") == 0) {
             auto_rrr_drain = 0;
         } else if (strcmp(a, "--max-tokens") == 0) {

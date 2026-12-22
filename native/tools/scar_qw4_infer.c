@@ -292,9 +292,6 @@ static void qw4_print_usage(void) {
 int main(int argc, char** argv) {
     ScarQw4ToolOpts opts;
     scar_qw4_tool_opts_init(&opts);
-    /* Preserve scar-qw4-infer's high-horizon default SCache capacities */
-    opts.cfg.ring_len     = SCAR_QW4_MAX_RING_LEN;
-    opts.cfg.biorth_slots = SCAR_QW4_MAX_BIORTH_SLOTS;
 
     const char* prompt_str  = NULL;
     const char* prompt_csv  = NULL;
