@@ -63,7 +63,7 @@ static void serve_print_usage(void) {
         "  --host <ipv4>           Bind IPv4 address (default: 127.0.0.1)\n"
         "  --port <1..65535>       TCP listen port (default: 8080)\n"
         "  --model-name <id>       Advertised /v1/models ID (default: qwen4-35b-scache)\n"
-        "  --cache-entries <0..16> In-RAM SCARQW4S prefix snapshot LRU slots (default: 2)\n"
+        "  --cache-entries <0..16> In-RAM SCARQW4S prefix snapshot LRU slots (default: 3)\n"
         "  --cache-mb <0..4096>    In-RAM prefix snapshot cache byte budget in MiB (default: 384)\n"
         "  --state-dir <dir>       Optional persistent SCARQW4P v1 disk prefix cache directory\n"
         "  --disk-cache-entries <N> Max persisted disk prefix entries in [0..64] (default: 8)\n"
@@ -723,7 +723,8 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     char* prompt = NULL;
     size_t prompt_len = 0u;
     size_t sys_prefix_bytes = 0u;
-    if (scar_qw4_format_chat_prompt(&req, &prompt, &prompt_len, &sys_prefix_bytes) != 0) {
+    size_t turn_prefix_bytes = 0u;
+    if (scar_qw4_format_chat_prompt_ex(&req, &prompt, &prompt_len, &sys_prefix_bytes, &turn_prefix_bytes) != 0) {
         (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
         scar_qw4_chat_request_free(&req);
         return serve_send_error(cfd, 400, "Bad Request", "failed to format ChatML prompt");
@@ -752,30 +753,23 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
         return serve_send_error(cfd, 500, "Internal Server Error", "BPE encode mismatch");
     }
 
-    /* Optional exact system+tools prefix token count for multi-turn snapshot sharing */
-    uint32_t sys_prefix_toks = 0u;
-    if (st->cache != NULL && sys_prefix_bytes > 0u && sys_prefix_bytes < prompt_len) {
-        size_t sp_sz = scar_bpe_encode_bytes(st->bpe, (const uint8_t*)prompt, sys_prefix_bytes, NULL, 0u);
-        if (sp_sz > 0u && sp_sz < n_tok_sz) {
-            uint32_t* sp_ids = (uint32_t*)malloc(sp_sz * sizeof(uint32_t));
-            if (sp_ids != NULL &&
-                scar_bpe_encode_bytes(st->bpe, (const uint8_t*)prompt, sys_prefix_bytes, sp_ids, sp_sz) == sp_sz &&
-                memcmp(sp_ids, ptoks, sp_sz * sizeof(uint32_t)) == 0) {
-                sys_prefix_toks = (uint32_t)sp_sz;
-            }
-            free(sp_ids);
-        }
-    }
+    /* Wave B3: O(n) zero-rebuild prefix token resolvers for system+tools root & BPE-invariant turn_prefix (<|im_end|>\n) */
+    uint32_t sys_prefix_toks  = (st->cache != NULL)
+        ? scar_qw4_resolve_prefix_token_len(st->bpe, prompt, prompt_len, ptoks, (uint32_t)n_tok_sz, sys_prefix_bytes)
+        : 0u;
+    uint32_t turn_prefix_toks = (st->cache != NULL)
+        ? scar_qw4_resolve_prefix_token_len(st->bpe, prompt, prompt_len, ptoks, (uint32_t)n_tok_sz, turn_prefix_bytes)
+        : 0u;
     free(prompt);
 
     ScarQw4PrefillResult pf;
-    if (scar_qw4_cached_prefill(&st->ops, st->cache, ptoks, (uint32_t)n_tok_sz, sys_prefix_toks, &pf) != 0) {
+    if (scar_qw4_cached_prefill_ex(&st->ops, st->cache, ptoks, (uint32_t)n_tok_sz,
+                                   sys_prefix_toks, turn_prefix_toks, &pf) != 0) {
         free(ptoks);
         (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
         scar_qw4_chat_request_free(&req);
         return serve_send_error(cfd, 500, "Internal Server Error", "engine prefill failed");
     }
-    free(ptoks);
 
     char req_id[48];
     uint64_t rnum = ++st->req_counter;
@@ -795,6 +789,7 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
             "Connection: close\r\n"
             "\r\n";
         if (serve_send_all(cfd, sse_hdr, strlen(sse_hdr)) != 0) {
+            free(ptoks);
             (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
             scar_qw4_chat_request_free(&req);
             return -1;
@@ -809,16 +804,23 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     size_t raw_len = 0u;
     char*  raw_out = (char*)malloc(raw_cap);
     if (raw_out == NULL) {
+        free(ptoks);
         (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
         scar_qw4_chat_request_free(&req);
         return req.stream ? -1 : serve_send_error(cfd, 500, "Internal Server Error", "OOM");
     }
     raw_out[0] = '\0';
 
+    uint32_t* gen_toks = (st->cache != NULL && req.max_tokens > 0u)
+        ? (uint32_t*)malloc((size_t)req.max_tokens * sizeof(uint32_t))
+        : NULL;
+
     ScarQw4StepMetrics m = pf.last_metrics;
     uint64_t total_uscar_hits = pf.total_uscar_hits;
     const char* finish_reason = "length";
     uint32_t gen_tokens = 0u;
+    uint32_t stepped_gen = 0u;
+    int step_err = 0;
     int oom_err = 0;
     size_t max_stop_len = 0u;
     for (uint32_t si = 0u; si < req.num_stop_strings; ++si) {
@@ -851,6 +853,9 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
             }
 
             uint32_t tok = m.chosen_token;
+            if (gen_toks != NULL && gen_tokens < req.max_tokens) {
+                gen_toks[gen_tokens] = tok;
+            }
             gen_tokens++;
 
             size_t prev_raw_len = raw_len;
@@ -903,9 +908,11 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
 
             if (g + 1u < req.max_tokens) {
                 if (st->ops.step_token_ex(st->ops.ctx, tok, 0u, NULL, &m) != 0) {
+                    step_err = 1;
                     finish_reason = "stop";
                     break;
                 }
+                stepped_gen++;
                 total_uscar_hits += (uint64_t)m.uscar_hits;
             }
         }
@@ -917,11 +924,15 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
 
     if (g_serve_stop) {
+        free(gen_toks);
+        free(ptoks);
         free(raw_out);
         scar_qw4_chat_request_free(&req);
         return -1;
     }
     if (oom_err) {
+        free(gen_toks);
+        free(ptoks);
         free(raw_out);
         scar_qw4_chat_request_free(&req);
         return req.stream ? -1 : serve_send_error(cfd, 500, "Internal Server Error", "OOM during generation");
@@ -939,10 +950,16 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     ScarQw4ParsedOutput parsed;
     int allow_tc = (req.tool_choice_mode != SCAR_QW4_TOOL_CHOICE_NONE) ? 1 : 0;
     if (scar_qw4_parse_assistant_output_opts(raw_out, raw_len, req.tools_raw_json, allow_tc, &parsed) != 0) {
+        free(gen_toks);
+        free(ptoks);
         free(raw_out);
         scar_qw4_chat_request_free(&req);
         return req.stream ? -1 : serve_send_error(cfd, 500, "Internal Server Error", "output parse failed");
     }
+    int exact_raw_parity = (parsed.reasoning_content == NULL && parsed.num_tool_calls == 0u &&
+                            raw_len == parsed.content_len &&
+                            (raw_len == 0u || (parsed.content != NULL && memcmp(raw_out, parsed.content, raw_len) == 0)))
+                           ? 1 : 0;
     free(raw_out);
 
     if (strcmp(finish_reason, "vacuum") != 0 && allow_tc && parsed.num_tool_calls > 0u) {
@@ -995,6 +1012,16 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
         }
     }
 
+    /* Wave B3: Capture turn-closed post-generation snapshot AFTER flushing HTTP/SSE (0.0 ms client latency, 0.0-ULP exact) */
+    if (rc == 0 && st->cache != NULL && !g_serve_stop && !oom_err && !step_err && !hit_stop_str &&
+        !sse.io_err && gen_tokens > 0u && strcmp(finish_reason, "vacuum") != 0 &&
+        exact_raw_parity && gen_toks != NULL) {
+        (void)scar_qw4_cache_capture_post_turn(
+            &st->ops, st->cache, st->bpe, ptoks, (uint32_t)n_tok_sz, gen_toks, gen_tokens, stepped_gen);
+    }
+
+    free(gen_toks);
+    free(ptoks);
     scar_qw4_parsed_output_free(&parsed);
     scar_qw4_chat_request_free(&req);
     return rc;
@@ -1554,7 +1581,7 @@ int main(int argc, char** argv) {
     const char* host_str      = "127.0.0.1";
     uint32_t port_u32         = 8080u;
     const char* model_name    = "qwen4-35b-scache";
-    uint32_t cache_entries    = 2u;
+    uint32_t cache_entries    = 3u;
     uint32_t cache_mb         = 384u;
     const char* state_dir     = NULL;
     uint32_t disk_entries     = 8u;

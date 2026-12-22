@@ -2904,6 +2904,48 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 #define SCAR_QW4_SC_META_HDR_LEN         8u
 #define SCAR_QW4_SC_META_PER_KV          4u
 #define SCAR_QW4_SC_META_INNOV_IDX       3u
+#define SCAR_QW4_SC_META_BIORTH_EVICT_IDX    5u
+#define SCAR_QW4_SC_META_KV_BCNT_OFF         0u
+#define SCAR_QW4_SC_META_KV_SEMA_OFF         1u
+#define SCAR_QW4_SC_META_KV_GINV_VALID_OFF   2u
+#define SCAR_QW4_SC_META_KV_GINV_WRITES_OFF  3u
+#define SCAR_QW4_BIORTH_WOODBURY_REFRESH_PERIOD       64u
+#define SCAR_QW4_BIORTH_WOODBURY_ALPHA_MIN_RATIO_F32  0.25f
+#define SCAR_QW4_BIORTH_WOODBURY_DIAG_MAX_RATIO_F32   1.25f
+#define SCAR_QW4_BIORTH_DD_ABS_MAX_BITS               0x49742400u /* 1e6f (Law-7 48-bit DD normal ceiling for unit Biorth keys & G^{-1}) */
+
+/* Wave B3: Law-7 normal-range predicate ([2^-24, 1e6] U {0}) for 48-bit double-float Biorth Gram/Poles fast path. */
+SCAR_M2E_FN int scar_core_qw4_biorth_dd_is_normal_f32(float x) {
+    SCAR_M2E_U32 u = SCAR_M2E_F32_BITS(x) & (SCAR_M2E_U32)0x7FFFFFFFu;
+    return (u == (SCAR_M2E_U32)0u ||
+            (u >= (SCAR_M2E_U32)SCAR_QW4_FAST_PDOT_MIN_BITS &&
+             u <= (SCAR_M2E_U32)SCAR_QW4_BIORTH_DD_ABS_MAX_BITS)) ? 1 : 0;
+}
+
+/* Wave B3: Fail-closed Schur-Woodbury pivot health check (exact math guarantees alpha >= lam and alpha <= gamma; Law-7 FTZ/overflow-safe). */
+SCAR_M2E_FN int scar_core_qw4_biorth_woodbury_alpha_ok_f32(float alpha, float lam, float gamma) {
+    if (!scar_core_isfinite_f32(alpha) || !scar_core_isfinite_f32(lam) || !scar_core_isfinite_f32(gamma)) return 0;
+    if (!(lam > 0.0f) || !(gamma > 0.0f)) return 0;
+    float min_a = SCAR_QW4_BIORTH_WOODBURY_ALPHA_MIN_RATIO_F32 * lam;
+    if (!(min_a > 0.0f) || !(alpha > SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F32) || !(alpha >= min_a)) return 0;
+    return ((alpha <= gamma) || ((alpha - gamma) <= min_a)) ? 1 : 0;
+}
+
+/* Wave B3: Fail-closed Schur-Woodbury G^{-1} diagonal health check (exact math guarantees 0 < (G + lam I)^{-1}_{mm} <= 1/lam; Law-7 safe). */
+SCAR_M2E_FN int scar_core_qw4_biorth_woodbury_diag_ok_f32(float d, float lam) {
+    if (!scar_core_isfinite_f32(d) || !scar_core_isfinite_f32(lam) || !(lam > 0.0f)) return 0;
+    float max_d = SCAR_QW4_BIORTH_WOODBURY_DIAG_MAX_RATIO_F32 / lam;
+    if (!scar_core_isfinite_f32(max_d)) return 0;
+    return (d > SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F32 && d <= max_d) ? 1 : 0;
+}
+
+/* Wave B3: Fail-closed Schur-Woodbury G^{-1} off-diagonal SPD Cauchy-Schwarz bound (|G^{-1}_{ij}| <= sqrt(d_i * d_j) <= 1/lam; Law-7 safe). */
+SCAR_M2E_FN int scar_core_qw4_biorth_woodbury_offdiag_ok_f32(float v, float lam) {
+    if (!scar_core_isfinite_f32(v) || !scar_core_isfinite_f32(lam) || !(lam > 0.0f)) return 0;
+    float max_d = SCAR_QW4_BIORTH_WOODBURY_DIAG_MAX_RATIO_F32 / lam;
+    if (!scar_core_isfinite_f32(max_d)) return 0;
+    return (scar_core_abs_f32(v) <= max_d) ? 1 : 0;
+}
 
 /* Wave L1: Overflow-safe deterministic Q15 attention quantum per GQA ratio (512 * gqa_rep * unit <= 2^30 << UINT32_MAX). */
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_q15_unit_u32(SCAR_M2E_U32 gqa_rep) {

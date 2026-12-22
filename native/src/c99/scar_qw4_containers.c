@@ -2768,8 +2768,8 @@ int scar_qw4_state_pack_mem(
                 ld.sc_evicted    = lb->sc_meta_buf[4];
                 for (uint32_t hkv = 0u; hkv < lb->qsa_n_kv; ++hkv) {
                     uint32_t mh = SCAR_QW4_SC_META_HDR_LEN + SCAR_QW4_SC_META_PER_KV * hkv;
-                    scar_st_u32(lbase + (size_t)lay.sc_bcnt_off + (size_t)hkv * 4u, lb->sc_meta_buf[mh]);
-                    scar_st_u32(lbase + (size_t)lay.sc_sema_off + (size_t)hkv * 4u, lb->sc_meta_buf[mh + 1u]);
+                    scar_st_u32(lbase + (size_t)lay.sc_bcnt_off + (size_t)hkv * 4u, lb->sc_meta_buf[mh + SCAR_QW4_SC_META_KV_BCNT_OFF]);
+                    scar_st_u32(lbase + (size_t)lay.sc_sema_off + (size_t)hkv * 4u, lb->sc_meta_buf[mh + SCAR_QW4_SC_META_KV_SEMA_OFF]);
                 }
             } else {
                 if (lb->sc_ring_pos_ptr == NULL || lb->sc_ring_valid_ptr == NULL ||
@@ -2978,12 +2978,12 @@ int scar_qw4_state_unpack_mem(
                 lb->sc_meta_buf[0] = ld.sc_ring_pos;
                 lb->sc_meta_buf[1] = ld.sc_ring_valid;
                 lb->sc_meta_buf[2] = ld.sc_sink_count;
-                lb->sc_meta_buf[3] = 0u; /* deterministic clear of transient innov_bits */
+                lb->sc_meta_buf[SCAR_QW4_SC_META_INNOV_IDX] = 0u; /* deterministic clear of transient innov_bits */
                 lb->sc_meta_buf[4] = ld.sc_evicted;
                 for (uint32_t hkv = 0u; hkv < lb->qsa_n_kv; ++hkv) {
                     uint32_t mh = SCAR_QW4_SC_META_HDR_LEN + SCAR_QW4_SC_META_PER_KV * hkv;
-                    lb->sc_meta_buf[mh]      = scar_ld_le32(lbase + (size_t)lay.sc_bcnt_off + (size_t)hkv * 4u);
-                    lb->sc_meta_buf[mh + 1u] = scar_ld_le32(lbase + (size_t)lay.sc_sema_off + (size_t)hkv * 4u);
+                    lb->sc_meta_buf[mh + SCAR_QW4_SC_META_KV_BCNT_OFF] = scar_ld_le32(lbase + (size_t)lay.sc_bcnt_off + (size_t)hkv * 4u);
+                    lb->sc_meta_buf[mh + SCAR_QW4_SC_META_KV_SEMA_OFF] = scar_ld_le32(lbase + (size_t)lay.sc_sema_off + (size_t)hkv * 4u);
                 }
             } else {
                 *lb->sc_ring_pos_ptr   = ld.sc_ring_pos;

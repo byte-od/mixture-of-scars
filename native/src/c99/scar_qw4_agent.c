@@ -33,6 +33,13 @@
 
 #define SCAR_QW4_AGENT_MAX_STRBUF (16u * 1024u * 1024u)
 
+/* Single-source Qwen4 ChatML & non-thinking delimiter literals (0.0-ULP multi-turn PrefixCache parity) */
+#define QW4_CHATML_IM_START        "<|im_start|>"
+#define QW4_CHATML_IM_END          "<|im_end|>"
+#define QW4_CHATML_TURN_CLOSE      "<|im_end|>\n"
+#define QW4_CHATML_THINK_OPEN      "<think>"
+#define QW4_CHATML_NO_THINK_PRIMER "<think>\n\n</think>\n\n"
+
 typedef struct {
     char*  data;
     size_t len;
@@ -215,25 +222,25 @@ static void qw4_secure_zero(void* p, size_t n) {
 
 typedef struct {
     int       occupied;
+    int       is_root;
     uint32_t* tokens;
     uint32_t  n_tokens;
     uint64_t  tok_hash;
     uint64_t  uscar_epoch;
     uint64_t  lru_tick;
-    uint8_t*  snap_buf;
-    size_t    snap_len;
+} Qw4PrefixSlotMeta;
+
+typedef struct {
+    Qw4PrefixSlotMeta meta;
+    uint8_t*          snap_buf;
+    size_t            snap_len;
 } Qw4PrefixSlot;
 
 typedef struct {
-    int       occupied;
-    uint32_t* tokens;
-    uint32_t  n_tokens;
-    uint64_t  tok_hash;
-    uint64_t  uscar_epoch;
-    uint64_t  lru_tick;
-    size_t    snap_len;
-    size_t    file_bytes;
-    char      fname[80];
+    Qw4PrefixSlotMeta meta;
+    size_t            snap_len;
+    size_t            file_bytes;
+    char              fname[80];
 } Qw4DiskPrefixSlot;
 
 struct ScarQw4PrefixCache {
@@ -361,26 +368,26 @@ static int qw4_disk_write_file_atomic(
 }
 
 static void qw4_prefix_slot_free(ScarQw4PrefixCache* c, Qw4PrefixSlot* s) {
-    if (!s->occupied) return;
+    if (!s->meta.occupied) return;
     if (c->cur_total_bytes >= (uint64_t)s->snap_len) {
         c->cur_total_bytes -= (uint64_t)s->snap_len;
     } else {
         c->cur_total_bytes = 0ULL;
     }
     qw4_secure_zero(s->snap_buf, s->snap_len);
-    free(s->tokens);
+    free(s->meta.tokens);
     free(s->snap_buf);
     memset(s, 0, sizeof(*s));
 }
 
 static void qw4_disk_slot_free_meta(ScarQw4PrefixCache* c, Qw4DiskPrefixSlot* ds) {
-    if (!ds->occupied) return;
+    if (!ds->meta.occupied) return;
     if (c->disk_cur_bytes >= (uint64_t)ds->file_bytes) {
         c->disk_cur_bytes -= (uint64_t)ds->file_bytes;
     } else {
         c->disk_cur_bytes = 0ULL;
     }
-    free(ds->tokens);
+    free(ds->meta.tokens);
     memset(ds, 0, sizeof(*ds));
 }
 
@@ -405,7 +412,7 @@ static int qw4_prefix_unlink_all_disk(ScarQw4PrefixCache* cache) {
     if (cache == NULL || cache->disk_dir_fd < 0) return 0;
     int err = 0;
     for (uint32_t i = 0u; i < cache->disk_max_entries; ++i) {
-        if (cache->disk_slots[i].occupied) {
+        if (cache->disk_slots[i].meta.occupied) {
             if (qw4_disk_unlink_file(cache->disk_dir_fd, cache->disk_slots[i].fname) != 0) err = -1;
             qw4_disk_slot_free_meta(cache, &cache->disk_slots[i]);
         }
@@ -505,18 +512,62 @@ void scar_qw4_prefix_cache_destroy(ScarQw4PrefixCache* cache) {
     free(cache);
 }
 
-static int qw4_disk_evict_lru_one(ScarQw4PrefixCache* cache) {
-    int lru_i = -1;
-    uint64_t min_t = UINT64_MAX;
-    for (uint32_t i = 0u; i < cache->disk_max_entries; ++i) {
-        if (cache->disk_slots[i].occupied && cache->disk_slots[i].lru_tick < min_t) {
-            min_t = cache->disk_slots[i].lru_tick;
-            lru_i = (int)i;
+/* Wave B3: Single-source strict-prefix ancestor-supersession victim picker (shared by RAM & Disk tiers).
+ * Priority 1: longest occupied non-root strict prefix of new_tokens matching uscar_epoch (protects sys_prefix).
+ * Priority 2: global LRU across ALL occupied slots (including is_root, preventing attacker root-pinning). */
+static int qw4_prefix_pick_evict_victim(
+    const void* slots,
+    size_t stride,
+    uint32_t count,
+    uint64_t uscar_epoch,
+    const uint32_t* new_tokens_opt,
+    uint32_t new_n_tokens
+) {
+    if (slots == NULL || count == 0u) return -1;
+    const uint8_t* base = (const uint8_t*)slots;
+    int victim = -1;
+    if (new_tokens_opt != NULL && new_n_tokens > 0u) {
+        uint32_t best_len = 0u;
+        uint64_t best_t   = UINT64_MAX;
+        for (uint32_t i = 0u; i < count; ++i) {
+            const Qw4PrefixSlotMeta* m = (const Qw4PrefixSlotMeta*)(base + (size_t)i * stride);
+            if (!m->occupied || m->is_root || m->uscar_epoch != uscar_epoch ||
+                m->n_tokens == 0u || m->n_tokens >= new_n_tokens) {
+                continue;
+            }
+            if (memcmp(m->tokens, new_tokens_opt, (size_t)m->n_tokens * sizeof(uint32_t)) == 0) {
+                if (m->n_tokens > best_len || (m->n_tokens == best_len && m->lru_tick < best_t)) {
+                    best_len = m->n_tokens;
+                    best_t   = m->lru_tick;
+                    victim   = (int)i;
+                }
+            }
         }
     }
-    if (lru_i < 0) return -1;
-    (void)qw4_disk_unlink_file(cache->disk_dir_fd, cache->disk_slots[lru_i].fname);
-    qw4_disk_slot_free_meta(cache, &cache->disk_slots[lru_i]);
+    if (victim < 0) {
+        uint64_t min_t = UINT64_MAX;
+        for (uint32_t i = 0u; i < count; ++i) {
+            const Qw4PrefixSlotMeta* m = (const Qw4PrefixSlotMeta*)(base + (size_t)i * stride);
+            if (m->occupied && m->lru_tick < min_t) {
+                min_t  = m->lru_tick;
+                victim = (int)i;
+            }
+        }
+    }
+    return victim;
+}
+
+static int qw4_disk_evict_lru_one(
+    ScarQw4PrefixCache* cache,
+    const uint32_t* new_tokens_opt,
+    uint32_t new_n_tokens
+) {
+    int victim = qw4_prefix_pick_evict_victim(
+        cache->disk_slots, sizeof(Qw4DiskPrefixSlot), cache->disk_max_entries,
+        cache->uscar_epoch, new_tokens_opt, new_n_tokens);
+    if (victim < 0) return -1;
+    (void)qw4_disk_unlink_file(cache->disk_dir_fd, cache->disk_slots[victim].fname);
+    qw4_disk_slot_free_meta(cache, &cache->disk_slots[victim]);
     cache->disk_evictions++;
     return 0;
 }
@@ -678,8 +729,8 @@ int scar_qw4_prefix_cache_attach_disk_dir(
         int dup_slot = -1;
         for (uint32_t i = 0u; i < max_disk_entries; ++i) {
             Qw4DiskPrefixSlot* ds = &cache->disk_slots[i];
-            if (ds->occupied && ds->n_tokens == dh.n_tokens && ds->tok_hash == dh.tok_hash &&
-                memcmp(ds->tokens, toks, (size_t)dh.n_tokens * sizeof(uint32_t)) == 0) {
+            if (ds->meta.occupied && ds->meta.n_tokens == dh.n_tokens && ds->meta.tok_hash == dh.tok_hash &&
+                memcmp(ds->meta.tokens, toks, (size_t)dh.n_tokens * sizeof(uint32_t)) == 0) {
                 dup_slot = (int)i;
                 break;
             }
@@ -699,18 +750,18 @@ int scar_qw4_prefix_cache_attach_disk_dir(
         size_t fsz = (size_t)fsz64;
         while (cache->disk_cur_bytes > cache->disk_max_bytes ||
                (uint64_t)fsz > cache->disk_max_bytes - cache->disk_cur_bytes) {
-            if (qw4_disk_evict_lru_one(cache) != 0) break;
+            if (qw4_disk_evict_lru_one(cache, NULL, 0u) != 0) break;
             any_unlinked = 1;
         }
         int target = -1;
         for (uint32_t i = 0u; i < max_disk_entries; ++i) {
-            if (!cache->disk_slots[i].occupied) { target = (int)i; break; }
+            if (!cache->disk_slots[i].meta.occupied) { target = (int)i; break; }
         }
         if (target < 0) {
-            if (qw4_disk_evict_lru_one(cache) == 0) {
+            if (qw4_disk_evict_lru_one(cache, NULL, 0u) == 0) {
                 any_unlinked = 1;
                 for (uint32_t i = 0u; i < max_disk_entries; ++i) {
-                    if (!cache->disk_slots[i].occupied) { target = (int)i; break; }
+                    if (!cache->disk_slots[i].meta.occupied) { target = (int)i; break; }
                 }
             }
         }
@@ -720,14 +771,15 @@ int scar_qw4_prefix_cache_attach_disk_dir(
         }
 
         Qw4DiskPrefixSlot* ds = &cache->disk_slots[target];
-        ds->occupied    = 1;
-        ds->tokens      = toks;
-        ds->n_tokens    = dh.n_tokens;
-        ds->tok_hash    = dh.tok_hash;
-        ds->uscar_epoch = cache->uscar_epoch;
-        ds->lru_tick    = ++cache->tick;
-        ds->snap_len    = (size_t)dh.snap_len;
-        ds->file_bytes  = fsz;
+        ds->meta.occupied    = 1;
+        ds->meta.is_root     = 0;
+        ds->meta.tokens      = toks;
+        ds->meta.n_tokens    = dh.n_tokens;
+        ds->meta.tok_hash    = dh.tok_hash;
+        ds->meta.uscar_epoch = cache->uscar_epoch;
+        ds->meta.lru_tick    = ++cache->tick;
+        ds->snap_len         = (size_t)dh.snap_len;
+        ds->file_bytes       = fsz;
         memcpy(ds->fname, ent->d_name, strlen(ent->d_name) + 1u);
         cache->disk_cur_bytes += (uint64_t)fsz;
     }
@@ -759,11 +811,11 @@ int scar_qw4_prefix_cache_get_stats(const ScarQw4PrefixCache* cache, ScarQw4Pref
     memset(out_stats, 0, sizeof(*out_stats));
     uint32_t act = 0u;
     for (uint32_t i = 0u; i < cache->max_entries; ++i) {
-        if (cache->slots[i].occupied) act++;
+        if (cache->slots[i].meta.occupied) act++;
     }
     uint32_t dact = 0u;
     for (uint32_t i = 0u; i < cache->disk_max_entries; ++i) {
-        if (cache->disk_slots[i].occupied) dact++;
+        if (cache->disk_slots[i].meta.occupied) dact++;
     }
     out_stats->max_entries         = cache->max_entries;
     out_stats->active_entries      = act;
@@ -782,6 +834,29 @@ int scar_qw4_prefix_cache_get_stats(const ScarQw4PrefixCache* cache, ScarQw4Pref
     return 0;
 }
 
+/* Single-source exact-slot lookup over Qw4PrefixSlot / Qw4DiskPrefixSlot arrays (shared by RAM put, Disk put & mark_root). */
+static int qw4_prefix_find_exact_slot(
+    const void* slots,
+    size_t stride,
+    uint32_t count,
+    uint64_t uscar_epoch,
+    const uint32_t* tokens,
+    uint32_t n_tokens,
+    uint64_t th
+) {
+    if (slots == NULL || count == 0u || tokens == NULL || n_tokens == 0u) return -1;
+    const uint8_t* base = (const uint8_t*)slots;
+    for (uint32_t i = 0u; i < count; ++i) {
+        const Qw4PrefixSlotMeta* m = (const Qw4PrefixSlotMeta*)(base + (size_t)i * stride);
+        if (m->occupied && m->uscar_epoch == uscar_epoch &&
+            m->n_tokens == n_tokens && m->tok_hash == th &&
+            memcmp(m->tokens, tokens, (size_t)n_tokens * sizeof(uint32_t)) == 0) {
+            return (int)i;
+        }
+    }
+    return -1;
+}
+
 static int qw4_prefix_cache_put_ram(
     ScarQw4PrefixCache* cache,
     const uint32_t* tokens,
@@ -789,54 +864,40 @@ static int qw4_prefix_cache_put_ram(
     uint64_t th,
     const uint8_t* snap_buf,
     size_t snap_len,
+    int is_root,
     int* out_slot_opt
 ) {
     if (out_slot_opt != NULL) *out_slot_opt = -1;
+    if (tokens == NULL || n_tokens == 0u || n_tokens > SCAR_QW4_PREFIX_CACHE_MAX_TOKENS) return -1;
     if (cache->max_entries == 0u || (uint64_t)snap_len > cache->max_total_bytes) return 0;
 
-    int target = -1;
-    for (uint32_t i = 0u; i < cache->max_entries; ++i) {
-        Qw4PrefixSlot* s = &cache->slots[i];
-        if (s->occupied && s->uscar_epoch == cache->uscar_epoch &&
-            s->n_tokens == n_tokens && s->tok_hash == th &&
-            memcmp(s->tokens, tokens, (size_t)n_tokens * sizeof(uint32_t)) == 0) {
-            target = (int)i;
-            break;
-        }
-    }
+    int target = qw4_prefix_find_exact_slot(
+        cache->slots, sizeof(Qw4PrefixSlot), cache->max_entries, cache->uscar_epoch, tokens, n_tokens, th);
+    int prev_root = (target >= 0) ? cache->slots[target].meta.is_root : 0;
     if (target >= 0) {
         qw4_prefix_slot_free(cache, &cache->slots[target]);
     }
 
     while (cache->cur_total_bytes > cache->max_total_bytes ||
            (uint64_t)snap_len > cache->max_total_bytes - cache->cur_total_bytes) {
-        int lru_i = -1;
-        uint64_t min_t = UINT64_MAX;
-        for (uint32_t i = 0u; i < cache->max_entries; ++i) {
-            if (cache->slots[i].occupied && cache->slots[i].lru_tick < min_t) {
-                min_t = cache->slots[i].lru_tick;
-                lru_i = (int)i;
-            }
-        }
-        if (lru_i < 0) break;
-        qw4_prefix_slot_free(cache, &cache->slots[lru_i]);
+        int vic = qw4_prefix_pick_evict_victim(
+            cache->slots, sizeof(Qw4PrefixSlot), cache->max_entries,
+            cache->uscar_epoch, tokens, n_tokens);
+        if (vic < 0) break;
+        qw4_prefix_slot_free(cache, &cache->slots[vic]);
         cache->evictions++;
     }
 
     if (target < 0) {
         for (uint32_t i = 0u; i < cache->max_entries; ++i) {
-            if (!cache->slots[i].occupied) { target = (int)i; break; }
+            if (!cache->slots[i].meta.occupied) { target = (int)i; break; }
         }
     }
     if (target < 0) {
-        uint64_t min_t = UINT64_MAX;
-        for (uint32_t i = 0u; i < cache->max_entries; ++i) {
-            if (cache->slots[i].lru_tick < min_t) {
-                min_t  = cache->slots[i].lru_tick;
-                target = (int)i;
-            }
-        }
-        if (target >= 0 && cache->slots[target].occupied) {
+        target = qw4_prefix_pick_evict_victim(
+            cache->slots, sizeof(Qw4PrefixSlot), cache->max_entries,
+            cache->uscar_epoch, tokens, n_tokens);
+        if (target >= 0 && cache->slots[target].meta.occupied) {
             qw4_prefix_slot_free(cache, &cache->slots[target]);
             cache->evictions++;
         }
@@ -854,46 +915,40 @@ static int qw4_prefix_cache_put_ram(
     memcpy(scopy, snap_buf, snap_len);
 
     Qw4PrefixSlot* dst = &cache->slots[target];
-    dst->occupied    = 1;
-    dst->tokens      = tcopy;
-    dst->n_tokens    = n_tokens;
-    dst->tok_hash    = th;
-    dst->uscar_epoch = cache->uscar_epoch;
-    dst->lru_tick    = ++cache->tick;
-    dst->snap_buf    = scopy;
-    dst->snap_len    = snap_len;
+    dst->meta.occupied    = 1;
+    dst->meta.is_root     = (is_root || prev_root) ? 1 : 0;
+    dst->meta.tokens      = tcopy;
+    dst->meta.n_tokens    = n_tokens;
+    dst->meta.tok_hash    = th;
+    dst->meta.uscar_epoch = cache->uscar_epoch;
+    dst->meta.lru_tick    = ++cache->tick;
+    dst->snap_buf         = scopy;
+    dst->snap_len         = snap_len;
     cache->cur_total_bytes += (uint64_t)snap_len;
     if (out_slot_opt != NULL) *out_slot_opt = target;
     return 0;
 }
 
-static void qw4_prefix_cache_put_disk(
+static int qw4_prefix_cache_put_disk(
     ScarQw4PrefixCache* cache,
     const uint32_t* tokens,
     uint32_t n_tokens,
     uint64_t th,
     const uint8_t* snap_buf,
-    size_t snap_len
+    size_t snap_len,
+    int is_root
 ) {
-    if (cache->disk_dir_fd < 0 || cache->disk_max_entries == 0u || cache->disk_max_bytes == 0ULL) return;
-    if (cache->disk_file_seq >= qw4_disk_file_seq_max) return;
-    if (snap_len != cache->disk_expected_snap_len) return;
+    if (cache->disk_dir_fd < 0 || cache->disk_max_entries == 0u || cache->disk_max_bytes == 0ULL) return 0;
+    if (cache->disk_file_seq >= qw4_disk_file_seq_max) return 0;
+    if (snap_len != cache->disk_expected_snap_len) return 0;
     size_t total_disk = scar_qw4_disk_prefix_calc_total_bytes(n_tokens, snap_len);
-    if (total_disk == 0u || (uint64_t)total_disk > cache->disk_max_bytes) return;
+    if (total_disk == 0u || (uint64_t)total_disk > cache->disk_max_bytes) return 0;
 
-    int existing_idx = -1;
-    for (uint32_t i = 0u; i < cache->disk_max_entries; ++i) {
-        Qw4DiskPrefixSlot* ds = &cache->disk_slots[i];
-        if (ds->occupied && ds->uscar_epoch == cache->uscar_epoch &&
-            ds->n_tokens == n_tokens && ds->tok_hash == th &&
-            memcmp(ds->tokens, tokens, (size_t)n_tokens * sizeof(uint32_t)) == 0) {
-            existing_idx = (int)i;
-            break;
-        }
-    }
+    int existing_idx = qw4_prefix_find_exact_slot(
+        cache->disk_slots, sizeof(Qw4DiskPrefixSlot), cache->disk_max_entries, cache->uscar_epoch, tokens, n_tokens, th);
 
     uint8_t* pfx_buf = (uint8_t*)malloc(total_disk);
-    if (pfx_buf == NULL) return;
+    if (pfx_buf == NULL) return 0;
     size_t written = 0u;
     if (scar_qw4_disk_prefix_pack_buf(
             tokens, n_tokens, snap_buf, snap_len,
@@ -901,7 +956,7 @@ static void qw4_prefix_cache_put_disk(
         written != total_disk) {
         qw4_secure_zero(pfx_buf, total_disk);
         free(pfx_buf);
-        return;
+        return 0;
     }
 
     /* Check model_geom_hash matches expected engine geometry before persisting */
@@ -910,11 +965,12 @@ static void qw4_prefix_cache_put_disk(
     if (dh.model_geom_hash != cache->disk_expected_geom_hash) {
         qw4_secure_zero(pfx_buf, total_disk);
         free(pfx_buf);
-        return;
+        return 0;
     }
 
     /* In-place atomic replacement when exact same (tokens, uscar_epoch) already exists on disk! */
     if (existing_idx >= 0) {
+        int ok = 0;
         Qw4DiskPrefixSlot* ds = &cache->disk_slots[existing_idx];
         uint64_t seq = ++cache->disk_file_seq;
         char fname[80];
@@ -929,39 +985,41 @@ static void qw4_prefix_cache_put_disk(
             } else {
                 cache->disk_cur_bytes = 0ULL;
             }
-            ds->snap_len   = snap_len;
-            ds->file_bytes = total_disk;
-            ds->lru_tick   = ++cache->tick;
+            if (is_root) ds->meta.is_root = 1;
+            ds->snap_len      = snap_len;
+            ds->file_bytes    = total_disk;
+            ds->meta.lru_tick = ++cache->tick;
             memcpy(ds->fname, fname, (size_t)fn + 1u);
             cache->disk_cur_bytes += (uint64_t)total_disk;
             if (strcmp(old_fname, fname) != 0) {
                 (void)qw4_disk_unlink_file(cache->disk_dir_fd, old_fname);
             }
+            ok = 1;
         }
         qw4_secure_zero(pfx_buf, total_disk);
         free(pfx_buf);
-        return;
+        return ok;
     }
 
     while (cache->disk_cur_bytes > cache->disk_max_bytes ||
            (uint64_t)total_disk > cache->disk_max_bytes - cache->disk_cur_bytes) {
-        if (qw4_disk_evict_lru_one(cache) != 0) break;
+        if (qw4_disk_evict_lru_one(cache, tokens, n_tokens) != 0) break;
     }
     int target = -1;
     for (uint32_t i = 0u; i < cache->disk_max_entries; ++i) {
-        if (!cache->disk_slots[i].occupied) { target = (int)i; break; }
+        if (!cache->disk_slots[i].meta.occupied) { target = (int)i; break; }
     }
     if (target < 0) {
-        if (qw4_disk_evict_lru_one(cache) == 0) {
+        if (qw4_disk_evict_lru_one(cache, tokens, n_tokens) == 0) {
             for (uint32_t i = 0u; i < cache->disk_max_entries; ++i) {
-                if (!cache->disk_slots[i].occupied) { target = (int)i; break; }
+                if (!cache->disk_slots[i].meta.occupied) { target = (int)i; break; }
             }
         }
     }
     if (target < 0) {
         qw4_secure_zero(pfx_buf, total_disk);
         free(pfx_buf);
-        return;
+        return 0;
     }
 
     uint64_t seq = ++cache->disk_file_seq;
@@ -971,13 +1029,13 @@ static void qw4_prefix_cache_put_disk(
     if (fn <= 0 || (size_t)fn >= sizeof(fname)) {
         qw4_secure_zero(pfx_buf, total_disk);
         free(pfx_buf);
-        return;
+        return 0;
     }
     uint32_t* tcopy = (uint32_t*)malloc((size_t)n_tokens * sizeof(uint32_t));
     if (tcopy == NULL) {
         qw4_secure_zero(pfx_buf, total_disk);
         free(pfx_buf);
-        return;
+        return 0;
     }
     memcpy(tcopy, tokens, (size_t)n_tokens * sizeof(uint32_t));
 
@@ -985,22 +1043,24 @@ static void qw4_prefix_cache_put_disk(
         free(tcopy);
         qw4_secure_zero(pfx_buf, total_disk);
         free(pfx_buf);
-        return;
+        return 0;
     }
     qw4_secure_zero(pfx_buf, total_disk);
     free(pfx_buf);
 
     Qw4DiskPrefixSlot* ds = &cache->disk_slots[target];
-    ds->occupied    = 1;
-    ds->tokens      = tcopy;
-    ds->n_tokens    = n_tokens;
-    ds->tok_hash    = th;
-    ds->uscar_epoch = cache->uscar_epoch;
-    ds->lru_tick    = ++cache->tick;
-    ds->snap_len    = snap_len;
-    ds->file_bytes  = total_disk;
+    ds->meta.occupied    = 1;
+    ds->meta.is_root     = is_root ? 1 : 0;
+    ds->meta.tokens      = tcopy;
+    ds->meta.n_tokens    = n_tokens;
+    ds->meta.tok_hash    = th;
+    ds->meta.uscar_epoch = cache->uscar_epoch;
+    ds->meta.lru_tick    = ++cache->tick;
+    ds->snap_len         = snap_len;
+    ds->file_bytes       = total_disk;
     memcpy(ds->fname, fname, (size_t)fn + 1u);
     cache->disk_cur_bytes += (uint64_t)total_disk;
+    return 1;
 }
 
 int scar_qw4_prefix_cache_put(
@@ -1015,8 +1075,8 @@ int scar_qw4_prefix_cache_put(
     if (n_tokens == 0u || n_tokens > SCAR_QW4_PREFIX_CACHE_MAX_TOKENS || snap_len == 0u) return -1;
 
     uint64_t th = scar_hash_bytes_fnv1a64((const uint8_t*)tokens, (size_t)n_tokens * sizeof(uint32_t));
-    int rc = qw4_prefix_cache_put_ram(cache, tokens, n_tokens, th, snap_buf, snap_len, NULL);
-    qw4_prefix_cache_put_disk(cache, tokens, n_tokens, th, snap_buf, snap_len);
+    int rc = qw4_prefix_cache_put_ram(cache, tokens, n_tokens, th, snap_buf, snap_len, 0, NULL);
+    (void)qw4_prefix_cache_put_disk(cache, tokens, n_tokens, th, snap_buf, snap_len, 0);
     return rc;
 }
 
@@ -1030,7 +1090,7 @@ static int qw4_disk_load_validated_slot(
 ) {
     *out_snap_copy = NULL;
     *out_snap_len  = 0u;
-    if (cache->disk_dir_fd < 0 || !ds->occupied) return -1;
+    if (cache->disk_dir_fd < 0 || !ds->meta.occupied) return -1;
     uint64_t fsz64 = 0ULL;
     int fd = scar_open_regular_nofollow_at_fd(cache->disk_dir_fd, ds->fname, 1, &fsz64);
     if (fd < 0) return -1;
@@ -1060,7 +1120,7 @@ static int qw4_disk_load_validated_slot(
     ScarQw4DiskPrefixHeaderV1 dh;
     ScarQw4StateHeaderV1 sh;
     if (scar_qw4_disk_prefix_validate_buf(raw, ds->file_bytes, 1, &dh, &sh) != 0 ||
-        dh.n_tokens != ds->n_tokens ||
+        dh.n_tokens != ds->meta.n_tokens ||
         dh.snap_len != (uint64_t)ds->snap_len ||
         dh.model_geom_hash != cache->disk_expected_geom_hash ||
         dh.uscar_fingerprint != cache->disk_expected_uscar_fp) {
@@ -1112,12 +1172,12 @@ uint32_t scar_qw4_prefix_cache_find_longest(
         uint32_t best_ram_len = 0u;
         for (uint32_t i = 0u; i < cache->max_entries; ++i) {
             const Qw4PrefixSlot* s = &cache->slots[i];
-            if (!s->occupied || s->uscar_epoch != cache->uscar_epoch ||
-                s->n_tokens == 0u || s->n_tokens >= query_len || s->n_tokens <= best_ram_len) {
+            if (!s->meta.occupied || s->meta.uscar_epoch != cache->uscar_epoch ||
+                s->meta.n_tokens == 0u || s->meta.n_tokens >= query_len || s->meta.n_tokens <= best_ram_len) {
                 continue;
             }
-            if (memcmp(s->tokens, query_tokens, (size_t)s->n_tokens * sizeof(uint32_t)) == 0) {
-                best_ram_len = s->n_tokens;
+            if (memcmp(s->meta.tokens, query_tokens, (size_t)s->meta.n_tokens * sizeof(uint32_t)) == 0) {
+                best_ram_len = s->meta.n_tokens;
                 best_ram_idx = (int)i;
             }
         }
@@ -1127,12 +1187,12 @@ uint32_t scar_qw4_prefix_cache_find_longest(
         if (cache->disk_dir_fd >= 0 && cache->disk_slots != NULL) {
             for (uint32_t i = 0u; i < cache->disk_max_entries; ++i) {
                 const Qw4DiskPrefixSlot* ds = &cache->disk_slots[i];
-                if (!ds->occupied || ds->uscar_epoch != cache->uscar_epoch ||
-                    ds->n_tokens == 0u || ds->n_tokens >= query_len || ds->n_tokens <= best_disk_len) {
+                if (!ds->meta.occupied || ds->meta.uscar_epoch != cache->uscar_epoch ||
+                    ds->meta.n_tokens == 0u || ds->meta.n_tokens >= query_len || ds->meta.n_tokens <= best_disk_len) {
                     continue;
                 }
-                if (memcmp(ds->tokens, query_tokens, (size_t)ds->n_tokens * sizeof(uint32_t)) == 0) {
-                    best_disk_len = ds->n_tokens;
+                if (memcmp(ds->meta.tokens, query_tokens, (size_t)ds->meta.n_tokens * sizeof(uint32_t)) == 0) {
+                    best_disk_len = ds->meta.n_tokens;
                     best_disk_idx = (int)i;
                 }
             }
@@ -1146,12 +1206,12 @@ uint32_t scar_qw4_prefix_cache_find_longest(
             if (lrc == 0 && snap != NULL) {
                 cache->hits++;
                 cache->disk_hits++;
-                ds->lru_tick = ++cache->tick;
+                ds->meta.lru_tick = ++cache->tick;
                 /* Promote cleanly into RAM slot if RAM budget permits (no duplicate buffers!) */
                 int ram_slot = -1;
                 if (cache->max_entries > 0u && (uint64_t)snap_len <= cache->max_total_bytes &&
-                    qw4_prefix_cache_put_ram(cache, query_tokens, best_disk_len, ds->tok_hash,
-                                             snap, snap_len, &ram_slot) == 0 && ram_slot >= 0) {
+                    qw4_prefix_cache_put_ram(cache, query_tokens, best_disk_len, ds->meta.tok_hash,
+                                             snap, snap_len, ds->meta.is_root, &ram_slot) == 0 && ram_slot >= 0) {
                     qw4_secure_zero(snap, snap_len);
                     free(snap);
                     if (out_snap_ptr != NULL) *out_snap_ptr = cache->slots[ram_slot].snap_buf;
@@ -1176,7 +1236,7 @@ uint32_t scar_qw4_prefix_cache_find_longest(
 
         if (best_ram_idx >= 0) {
             cache->hits++;
-            cache->slots[best_ram_idx].lru_tick = ++cache->tick;
+            cache->slots[best_ram_idx].meta.lru_tick = ++cache->tick;
             if (out_snap_ptr != NULL) *out_snap_ptr = cache->slots[best_ram_idx].snap_buf;
             if (out_snap_len != NULL) *out_snap_len = cache->slots[best_ram_idx].snap_len;
             return best_ram_len;
@@ -1187,41 +1247,160 @@ uint32_t scar_qw4_prefix_cache_find_longest(
     }
 }
 
-static void qw4_cache_capture_snapshot(
+static int qw4_cache_snapshot_fits(
+    const ScarQw4BackendOps* ops,
+    const ScarQw4PrefixCache* cache,
+    uint32_t prefix_len,
+    size_t* out_sz
+) {
+    if (out_sz != NULL) *out_sz = 0u;
+    if (ops == NULL || cache == NULL || prefix_len == 0u ||
+        prefix_len > SCAR_QW4_PREFIX_CACHE_MAX_TOKENS) {
+        return 0;
+    }
+    if (cache->max_entries == 0u && cache->disk_dir_fd < 0) return 0;
+    size_t sz = ops->state_snapshot_bytes(ops->ctx);
+    if (sz == 0u) return 0;
+    int fits_ram = (cache->max_entries > 0u && (uint64_t)sz <= cache->max_total_bytes) ? 1 : 0;
+    size_t d_sz  = (cache->disk_dir_fd >= 0 && sz == cache->disk_expected_snap_len)
+                 ? scar_qw4_disk_prefix_calc_total_bytes(prefix_len, sz) : 0u;
+    int fits_disk = (cache->disk_dir_fd >= 0 && cache->disk_max_entries > 0u &&
+                     d_sz > 0u && (uint64_t)d_sz <= cache->disk_max_bytes) ? 1 : 0;
+    if (!fits_ram && !fits_disk) return 0;
+    if (out_sz != NULL) *out_sz = sz;
+    return 1;
+}
+
+static int qw4_cache_capture_snapshot(
     const ScarQw4BackendOps* ops,
     ScarQw4PrefixCache* cache,
     const uint32_t* tokens,
-    uint32_t prefix_len
+    uint32_t prefix_len,
+    int is_root
 ) {
-    if (ops == NULL || cache == NULL || prefix_len == 0u) return;
-    if (cache->max_entries == 0u && cache->disk_dir_fd < 0) return;
-    size_t sz = ops->state_snapshot_bytes(ops->ctx);
-    if (sz == 0u) return;
-    int fits_ram  = (cache->max_entries > 0u && (uint64_t)sz <= cache->max_total_bytes) ? 1 : 0;
-    size_t d_sz   = (cache->disk_dir_fd >= 0) ? scar_qw4_disk_prefix_calc_total_bytes(prefix_len, sz) : 0u;
-    int fits_disk = (cache->disk_dir_fd >= 0 && d_sz > 0u && (uint64_t)d_sz <= cache->disk_max_bytes) ? 1 : 0;
-    if (!fits_ram && !fits_disk) return;
+    size_t sz = 0u;
+    if (!qw4_cache_snapshot_fits(ops, cache, prefix_len, &sz)) return 0;
     uint8_t* tmp = (uint8_t*)malloc(sz);
-    if (tmp == NULL) return;
+    if (tmp == NULL) return 0;
+    int stored = 0;
     size_t written = 0u;
-    if (ops->save_state_mem(ops->ctx, tmp, sz, &written) == 0 && written == sz) {
-        (void)scar_qw4_prefix_cache_put(cache, tokens, prefix_len, tmp, written);
+    if (ops->save_state_mem(ops->ctx, tmp, sz, &written) == 0 && written == sz &&
+        written >= sizeof(ScarQw4StateHeaderV1)) {
+        ScarQw4StateHeaderV1 sh;
+        memcpy(&sh, tmp, sizeof(sh));
+        if (sh.step_idx == (uint64_t)prefix_len) {
+            uint64_t th = scar_hash_bytes_fnv1a64((const uint8_t*)tokens, (size_t)prefix_len * sizeof(uint32_t));
+            int ram_slot = -1;
+            int ram_ok  = (qw4_prefix_cache_put_ram(cache, tokens, prefix_len, th, tmp, written, is_root, &ram_slot) == 0 && ram_slot >= 0) ? 1 : 0;
+            int disk_ok = qw4_prefix_cache_put_disk(cache, tokens, prefix_len, th, tmp, written, is_root);
+            stored = (ram_ok || disk_ok) ? 1 : 0;
+        }
     }
     qw4_secure_zero(tmp, sz);
     free(tmp);
+    return stored;
 }
 
-int scar_qw4_cached_prefill(
+uint32_t scar_qw4_resolve_prefix_token_len(
+    const ScarBpeView* bpe,
+    const char* prompt,
+    size_t prompt_len,
+    const uint32_t* ptoks,
+    uint32_t n_toks,
+    size_t boundary_bytes
+) {
+    if (bpe == NULL || prompt == NULL || ptoks == NULL || n_toks <= 1u ||
+        boundary_bytes == 0u || boundary_bytes >= prompt_len) {
+        return 0u;
+    }
+    /* Fast O(k) barrier path: valid ONLY if prefix bytes match verbatim AND ptoks[k] is an atomic special-token barrier
+     * (<|im_start|> or <|im_end|>) that also matches prompt[boundary_bytes..], guaranteeing zero cross-boundary BPE merges! */
+    size_t acc = 0u;
+    int fast_ok = 1;
+    uint32_t k = 0u;
+    while (k < n_toks && acc < boundary_bytes) {
+        const uint8_t* tp = NULL;
+        uint32_t tlen = 0u;
+        if (scar_bpe_token_bytes(bpe, ptoks[k], &tp, &tlen) != 0 || tp == NULL || tlen == 0u ||
+            (size_t)tlen > boundary_bytes - acc || memcmp(prompt + acc, tp, (size_t)tlen) != 0) {
+            fast_ok = 0;
+            break;
+        }
+        acc += (size_t)tlen;
+        k++;
+    }
+    if (fast_ok && acc == boundary_bytes && k > 0u && k < n_toks) {
+        const uint8_t* np = NULL;
+        uint32_t nlen = 0u;
+        const size_t ims_len = sizeof(QW4_CHATML_IM_START) - 1u;
+        const size_t ime_len = sizeof(QW4_CHATML_IM_END) - 1u;
+        if (scar_bpe_token_bytes(bpe, ptoks[k], &np, &nlen) == 0 && np != NULL &&
+            (size_t)nlen <= prompt_len - acc &&
+            memcmp(prompt + acc, np, (size_t)nlen) == 0 &&
+            (((size_t)nlen == ims_len && memcmp(np, QW4_CHATML_IM_START, ims_len) == 0) ||
+             ((size_t)nlen == ime_len && memcmp(np, QW4_CHATML_IM_END, ime_len) == 0))) {
+            return k;
+        }
+    }
+    /* Exact fallback: re-encode prompt[0..boundary_bytes) and verify memcmp against ptoks */
+    size_t sp_sz = scar_bpe_encode_bytes(bpe, (const uint8_t*)prompt, boundary_bytes, NULL, 0u);
+    if (sp_sz == 0u || sp_sz >= (size_t)n_toks) return 0u;
+    uint32_t* sp_ids = (uint32_t*)malloc(sp_sz * sizeof(uint32_t));
+    if (sp_ids == NULL) return 0u;
+    uint32_t res = 0u;
+    if (scar_bpe_encode_bytes(bpe, (const uint8_t*)prompt, boundary_bytes, sp_ids, sp_sz) == sp_sz &&
+        memcmp(sp_ids, ptoks, sp_sz * sizeof(uint32_t)) == 0) {
+        res = (uint32_t)sp_sz;
+    }
+    free(sp_ids);
+    return res;
+}
+
+static void qw4_prefix_cache_mark_root_in_array(
+    void* slots,
+    size_t stride,
+    uint32_t count,
+    uint64_t uscar_epoch,
+    const uint32_t* tokens,
+    uint32_t n_tokens,
+    uint64_t th
+) {
+    int idx = qw4_prefix_find_exact_slot(slots, stride, count, uscar_epoch, tokens, n_tokens, th);
+    if (idx >= 0) {
+        Qw4PrefixSlotMeta* m = (Qw4PrefixSlotMeta*)((uint8_t*)slots + (size_t)idx * stride);
+        m->is_root = 1;
+    }
+}
+
+static void qw4_prefix_cache_mark_root(
+    ScarQw4PrefixCache* cache,
+    const uint32_t* tokens,
+    uint32_t n_tokens
+) {
+    if (cache == NULL || tokens == NULL || n_tokens == 0u || n_tokens > SCAR_QW4_PREFIX_CACHE_MAX_TOKENS) return;
+    uint64_t th = scar_hash_bytes_fnv1a64((const uint8_t*)tokens, (size_t)n_tokens * sizeof(uint32_t));
+    qw4_prefix_cache_mark_root_in_array(cache->slots, sizeof(Qw4PrefixSlot), cache->max_entries,
+                                        cache->uscar_epoch, tokens, n_tokens, th);
+    if (cache->disk_dir_fd >= 0 && cache->disk_slots != NULL) {
+        qw4_prefix_cache_mark_root_in_array(cache->disk_slots, sizeof(Qw4DiskPrefixSlot), cache->disk_max_entries,
+                                            cache->uscar_epoch, tokens, n_tokens, th);
+    }
+}
+
+int scar_qw4_cached_prefill_ex(
     const ScarQw4BackendOps* ops,
     ScarQw4PrefixCache* cache_opt,
     const uint32_t* tokens,
     uint32_t n_tokens,
     uint32_t sys_prefix_len_opt,
+    uint32_t save_prefix_len_opt,
     ScarQw4PrefillResult* out_res
 ) {
     if (ops == NULL || ops->ctx == NULL || tokens == NULL || n_tokens == 0u || out_res == NULL) return -1;
     memset(out_res, 0, sizeof(*out_res));
-    out_res->prompt_tokens = n_tokens;
+    ScarQw4PrefillResult res;
+    memset(&res, 0, sizeof(res));
+    res.prompt_tokens = n_tokens;
 
     uint32_t start_pos = 0u;
     const uint8_t* snap_ptr = NULL;
@@ -1231,9 +1410,9 @@ int scar_qw4_cached_prefill(
         if (hit_len > 0u && snap_ptr != NULL && snap_len > 0u) {
             double t0 = scar_monotonic_ms();
             if (ops->load_state_mem(ops->ctx, snap_ptr, snap_len, 1) == 0) {
-                out_res->restore_ms           = scar_monotonic_ms() - t0;
-                out_res->cached_prefix_tokens = hit_len;
-                start_pos                     = hit_len;
+                res.restore_ms           = scar_monotonic_ms() - t0;
+                res.cached_prefix_tokens = hit_len;
+                start_pos                = hit_len;
             }
         }
         qw4_prefix_clear_borrow(cache_opt);
@@ -1244,40 +1423,122 @@ int scar_qw4_cached_prefill(
 
     double tp0 = scar_monotonic_ms();
     uint32_t pre_end = n_tokens - 1u;
+    uint32_t save_at = (save_prefix_len_opt > 0u && save_prefix_len_opt < pre_end) ? save_prefix_len_opt : pre_end;
 
-    /* Optional intermediate system+tools prefix snapshot capture (reusable across unrelated user prompts!) */
-    if (cache_opt != NULL && sys_prefix_len_opt > start_pos && sys_prefix_len_opt < pre_end) {
+    /* Optional intermediate system+tools root prefix snapshot capture (reusable across unrelated user prompts!) */
+    if (cache_opt != NULL && sys_prefix_len_opt > 0u && start_pos >= sys_prefix_len_opt) {
+        /* Re-assert root hint on reloaded/pre-populated sys_prefix slots so Priority 1 ancestor-supersession preserves it! */
+        qw4_prefix_cache_mark_root(cache_opt, tokens, sys_prefix_len_opt);
+    }
+    if (cache_opt != NULL && sys_prefix_len_opt > start_pos && sys_prefix_len_opt < save_at) {
         if (ops->prefill_tokens(ops->ctx, tokens + start_pos, sys_prefix_len_opt - start_pos,
-                                SCAR_QW4_STEP_SKIP_READOUT, NULL, &out_res->last_metrics) != 0) {
+                                SCAR_QW4_STEP_SKIP_READOUT, NULL, &res.last_metrics) != 0) {
             return -1;
         }
-        out_res->total_uscar_hits += out_res->last_metrics.batch_uscar_hits;
+        res.total_uscar_hits += res.last_metrics.batch_uscar_hits;
         start_pos = sys_prefix_len_opt;
-        qw4_cache_capture_snapshot(ops, cache_opt, tokens, start_pos);
+        (void)qw4_cache_capture_snapshot(ops, cache_opt, tokens, start_pos, 1);
     }
 
-    if (pre_end > start_pos) {
-        if (ops->prefill_tokens(ops->ctx, tokens + start_pos, pre_end - start_pos,
-                                SCAR_QW4_STEP_SKIP_READOUT, NULL, &out_res->last_metrics) != 0) {
+    /* Optional BPE-invariant turn_prefix checkpoint BEFORE ephemeral generation header (<|im_start|>assistant\n<think>...) */
+    if (save_at > start_pos) {
+        if (ops->prefill_tokens(ops->ctx, tokens + start_pos, save_at - start_pos,
+                                SCAR_QW4_STEP_SKIP_READOUT, NULL, &res.last_metrics) != 0) {
             return -1;
         }
-        out_res->total_uscar_hits += out_res->last_metrics.batch_uscar_hits;
-        start_pos = pre_end;
-        if (cache_opt != NULL && pre_end > out_res->cached_prefix_tokens) {
-            qw4_cache_capture_snapshot(ops, cache_opt, tokens, pre_end);
+        res.total_uscar_hits += res.last_metrics.batch_uscar_hits;
+        start_pos = save_at;
+        if (cache_opt != NULL && save_at > res.cached_prefix_tokens) {
+            int is_sys_root = (sys_prefix_len_opt > 0u && save_at == sys_prefix_len_opt) ? 1 : 0;
+            (void)qw4_cache_capture_snapshot(ops, cache_opt, tokens, save_at, is_sys_root);
         }
+    }
+
+    /* Prefill any remaining ephemeral generation header tokens [save_at .. pre_end - 1] without wasting a snapshot slot */
+    if (pre_end > start_pos) {
+        if (ops->prefill_tokens(ops->ctx, tokens + start_pos, pre_end - start_pos,
+                                SCAR_QW4_STEP_SKIP_READOUT, NULL, &res.last_metrics) != 0) {
+            return -1;
+        }
+        res.total_uscar_hits += res.last_metrics.batch_uscar_hits;
+        start_pos = pre_end;
     }
 
     /* Generation-only anti-loop ring discipline (matches scar-qw4-infer exactly!) */
     if (ops->clear_recent_tokens(ops->ctx) != 0) return -1;
-    if (ops->step_token_ex(ops->ctx, tokens[n_tokens - 1u], 0u, NULL, &out_res->last_metrics) != 0) {
+    if (ops->step_token_ex(ops->ctx, tokens[n_tokens - 1u], 0u, NULL, &res.last_metrics) != 0) {
         return -1;
     }
-    out_res->total_uscar_hits += (uint64_t)out_res->last_metrics.uscar_hits;
+    res.total_uscar_hits += (uint64_t)res.last_metrics.uscar_hits;
     if (ops->clear_recent_tokens(ops->ctx) != 0) return -1;
 
-    out_res->prefill_ms = scar_monotonic_ms() - tp0;
+    res.prefill_ms = scar_monotonic_ms() - tp0;
+    *out_res = res;
     return 0;
+}
+
+int scar_qw4_cached_prefill(
+    const ScarQw4BackendOps* ops,
+    ScarQw4PrefixCache* cache_opt,
+    const uint32_t* tokens,
+    uint32_t n_tokens,
+    uint32_t sys_prefix_len_opt,
+    ScarQw4PrefillResult* out_res
+) {
+    return scar_qw4_cached_prefill_ex(ops, cache_opt, tokens, n_tokens, sys_prefix_len_opt, 0u, out_res);
+}
+
+int scar_qw4_cache_capture_post_turn(
+    const ScarQw4BackendOps* ops,
+    ScarQw4PrefixCache* cache,
+    const ScarBpeView* bpe,
+    const uint32_t* prompt_toks,
+    uint32_t n_prompt,
+    const uint32_t* gen_toks,
+    uint32_t n_gen,
+    uint32_t stepped_gen
+) {
+    if (ops == NULL || ops->ctx == NULL || cache == NULL || bpe == NULL ||
+        prompt_toks == NULL || n_prompt == 0u || gen_toks == NULL || n_gen == 0u || stepped_gen > n_gen) {
+        return 0;
+    }
+
+    uint32_t close_toks[16];
+    size_t close_n = scar_bpe_encode_bytes(
+        bpe, (const uint8_t*)QW4_CHATML_TURN_CLOSE, sizeof(QW4_CHATML_TURN_CLOSE) - 1u, close_toks, 16u);
+    if (close_n == 0u || close_n > 16u) return 0;
+
+    uint32_t unstepped = n_gen - stepped_gen;
+    if (unstepped > 16u) return 0;
+    uint64_t total_u64 = (uint64_t)n_prompt + (uint64_t)n_gen + (uint64_t)close_n;
+    if (total_u64 > (uint64_t)SCAR_QW4_PREFIX_CACHE_MAX_TOKENS || total_u64 > SCAR_QW4_STATE_MAX_STEP_IDX) {
+        return 0;
+    }
+    uint32_t total = (uint32_t)total_u64;
+    if (!qw4_cache_snapshot_fits(ops, cache, total, NULL)) return 0;
+
+    uint32_t tail_toks[32];
+    uint32_t tail_n = 0u;
+    for (uint32_t i = 0u; i < unstepped; ++i) tail_toks[tail_n++] = gen_toks[stepped_gen + i];
+    for (size_t i = 0u; i < close_n; ++i)    tail_toks[tail_n++] = close_toks[i];
+
+    ScarQw4StepMetrics tm;
+    memset(&tm, 0, sizeof(tm));
+    if (ops->prefill_tokens(ops->ctx, tail_toks, tail_n, SCAR_QW4_STEP_SKIP_READOUT, NULL, &tm) != 0) {
+        return -1;
+    }
+    if (ops->clear_recent_tokens(ops->ctx) != 0) return -1;
+    if (tm.step_idx + 1ULL != total_u64) return 0;
+
+    uint32_t* full_toks = (uint32_t*)malloc((size_t)total * sizeof(uint32_t));
+    if (full_toks == NULL) return 0;
+    memcpy(full_toks, prompt_toks, (size_t)n_prompt * sizeof(uint32_t));
+    memcpy(full_toks + n_prompt, gen_toks, (size_t)n_gen * sizeof(uint32_t));
+    memcpy(full_toks + n_prompt + n_gen, close_toks, close_n * sizeof(uint32_t));
+
+    int cached = qw4_cache_capture_snapshot(ops, cache, full_toks, total, 0);
+    free(full_toks);
+    return cached;
 }
 
 int scar_qw4_is_stop_token(const ScarBpeView* bpe, uint32_t token_id) {
@@ -1287,7 +1548,8 @@ int scar_qw4_is_stop_token(const ScarBpeView* bpe, uint32_t token_id) {
     const uint8_t* ptr = NULL;
     uint32_t len = 0u;
     if (scar_bpe_token_bytes(bpe, token_id, &ptr, &len) == 0 && ptr != NULL) {
-        if ((len == 10u && memcmp(ptr, "<|im_end|>", 10u) == 0) ||
+        const size_t ime_len = sizeof(QW4_CHATML_IM_END) - 1u;
+        if (((size_t)len == ime_len && memcmp(ptr, QW4_CHATML_IM_END, ime_len) == 0) ||
             (len == 13u && memcmp(ptr, "<|endoftext|>", 13u) == 0)) {
             return 1;
         }
@@ -2158,8 +2420,8 @@ static int qw4_try_append_tool_call_xml(Qw4StrBuf* dst, const char* fn_name, con
                     { "<tool_call>",     11u }, { "</tool_call>",     12u },
                     { "<tool_response>", 15u }, { "</tool_response>", 16u },
                     { "<tools>",          7u }, { "</tools>",          8u },
-                    { "<think>",          7u }, { "</think>",          8u },
-                    { "<|im_start|>",    12u }, { "<|im_end|>",       10u },
+                    { QW4_CHATML_THINK_OPEN, sizeof(QW4_CHATML_THINK_OPEN) - 1u }, { "</think>",          8u },
+                    { QW4_CHATML_IM_START,   sizeof(QW4_CHATML_IM_START)   - 1u }, { QW4_CHATML_IM_END, sizeof(QW4_CHATML_IM_END) - 1u },
                     { "<|endoftext|>",   13u }
                 };
                 int has_forbidden = 0;
@@ -2315,15 +2577,17 @@ static int qw4_role_is_sys_or_dev(const char* role) {
     return (role != NULL && (strcmp(role, "system") == 0 || strcmp(role, "developer") == 0)) ? 1 : 0;
 }
 
-int scar_qw4_format_chat_prompt(
+int scar_qw4_format_chat_prompt_ex(
     const ScarQw4ChatRequest* req,
     char** out_prompt,
     size_t* out_prompt_len,
-    size_t* out_sys_prefix_bytes_opt
+    size_t* out_sys_prefix_bytes_opt,
+    size_t* out_turn_prefix_bytes_opt
 ) {
     if (out_prompt != NULL) *out_prompt = NULL;
     if (out_prompt_len != NULL) *out_prompt_len = 0u;
     if (out_sys_prefix_bytes_opt != NULL) *out_sys_prefix_bytes_opt = 0u;
+    if (out_turn_prefix_bytes_opt != NULL) *out_turn_prefix_bytes_opt = 0u;
     if (req == NULL || req->messages == NULL || req->num_messages == 0u ||
         out_prompt == NULL || out_prompt_len == NULL) {
         return -1;
@@ -2335,13 +2599,15 @@ int scar_qw4_format_chat_prompt(
     Qw4StrBuf sb;
     sb_init(&sb);
 
+    size_t sys_prefix_b  = 0u;
+    size_t turn_prefix_b = 0u;
     uint32_t start_idx = 0u;
     int has_tools = (req->tool_choice_mode != SCAR_QW4_TOOL_CHOICE_NONE &&
                      qw4_tools_json_has_entries(req->tools_raw_json)) ? 1 : 0;
     int has_lead_sys = qw4_role_is_sys_or_dev(req->messages[0].role);
 
     if (has_lead_sys || has_tools) {
-        sb_append_str(&sb, "<|im_start|>system\n");
+        sb_append_str(&sb, QW4_CHATML_IM_START "system\n");
         if (has_lead_sys) {
             int emitted_any = 0;
             while (start_idx < req->num_messages && qw4_role_is_sys_or_dev(req->messages[start_idx].role)) {
@@ -2359,8 +2625,8 @@ int scar_qw4_format_chat_prompt(
         if (has_tools) {
             qw4_append_tools_system_block(&sb, req->tools_raw_json, req->tool_choice_mode, req->tool_choice_name);
         }
-        sb_append_str(&sb, "<|im_end|>\n");
-        if (out_sys_prefix_bytes_opt != NULL) *out_sys_prefix_bytes_opt = sb.len;
+        sb_append_str(&sb, QW4_CHATML_TURN_CLOSE);
+        sys_prefix_b = sb.len;
     }
 
     for (uint32_t i = start_idx; i < req->num_messages; ++i) {
@@ -2369,15 +2635,21 @@ int scar_qw4_format_chat_prompt(
             /* Qwen4/Qwen3 ChatML wraps consecutive tool responses inside a single user turn */
             int prev_is_tool = (i > start_idx && strcmp(req->messages[i - 1u].role, "tool") == 0);
             int next_is_tool = (i + 1u < req->num_messages && strcmp(req->messages[i + 1u].role, "tool") == 0);
-            if (!prev_is_tool) sb_append_str(&sb, "<|im_start|>user\n");
+            if (!prev_is_tool) sb_append_str(&sb, QW4_CHATML_IM_START "user\n");
             else               sb_append_mem(&sb, "\n", 1u);
             sb_append_str(&sb, "<tool_response>\n");
             sb_append_str(&sb, m->content);
             sb_append_str(&sb, "\n</tool_response>");
-            if (!next_is_tool) sb_append_str(&sb, "<|im_end|>\n");
+            if (!next_is_tool) sb_append_str(&sb, QW4_CHATML_TURN_CLOSE);
         } else if (strcmp(m->role, "assistant") == 0) {
-            sb_append_str(&sb, "<|im_start|>assistant\n");
+            sb_append_str(&sb, QW4_CHATML_IM_START "assistant\n");
             size_t content_len = (m->content != NULL) ? strlen(m->content) : 0u;
+            /* Wave B3: Align historical assistant turns with non-thinking primer <think>\n\n</think>\n\n so post-turn
+             * PrefixCache snapshots match Turn k+1 100% verbatim (0.0-ULP); untouched when enable_thinking == 1! */
+            const size_t think_len = sizeof(QW4_CHATML_THINK_OPEN) - 1u;
+            if (!req->enable_thinking && !(content_len >= think_len && memcmp(m->content, QW4_CHATML_THINK_OPEN, think_len) == 0)) {
+                sb_append_str(&sb, QW4_CHATML_NO_THINK_PRIMER);
+            }
             if (content_len > 0u) sb_append_mem(&sb, m->content, content_len);
             if (m->tool_calls_raw != NULL && m->tool_calls_raw[0] != '\0') {
                 /* Render assistant historical OpenAI tool_calls as <tool_call> blocks with exact single-LF separation */
@@ -2459,28 +2731,40 @@ int scar_qw4_format_chat_prompt(
                     }
                 }
             }
-            sb_append_str(&sb, "<|im_end|>\n");
+            sb_append_str(&sb, QW4_CHATML_TURN_CLOSE);
         } else {
             const char* wire_role = qw4_role_is_sys_or_dev(m->role) ? "system" : m->role;
-            sb_append_str(&sb, "<|im_start|>");
+            sb_append_str(&sb, QW4_CHATML_IM_START);
             sb_append_str(&sb, wire_role);
             sb_append_mem(&sb, "\n", 1u);
             sb_append_str(&sb, m->content);
-            sb_append_str(&sb, "<|im_end|>\n");
+            sb_append_str(&sb, QW4_CHATML_TURN_CLOSE);
         }
     }
 
-    sb_append_str(&sb, "<|im_start|>assistant\n");
+    turn_prefix_b = sb.len;
+    sb_append_str(&sb, QW4_CHATML_IM_START "assistant\n");
     if (!req->enable_thinking) {
-        sb_append_str(&sb, "<think>\n\n</think>\n");
+        sb_append_str(&sb, QW4_CHATML_NO_THINK_PRIMER);
     }
     if (sb.err || sb.data == NULL) {
         sb_free(&sb);
         return -1;
     }
+    if (out_sys_prefix_bytes_opt  != NULL) *out_sys_prefix_bytes_opt  = sys_prefix_b;
+    if (out_turn_prefix_bytes_opt != NULL) *out_turn_prefix_bytes_opt = turn_prefix_b;
     *out_prompt     = sb.data;
     *out_prompt_len = sb.len;
     return 0;
+}
+
+int scar_qw4_format_chat_prompt(
+    const ScarQw4ChatRequest* req,
+    char** out_prompt,
+    size_t* out_prompt_len,
+    size_t* out_sys_prefix_bytes_opt
+) {
+    return scar_qw4_format_chat_prompt_ex(req, out_prompt, out_prompt_len, out_sys_prefix_bytes_opt, NULL);
 }
 
 /* ============================================================================
@@ -2850,7 +3134,8 @@ static int qw4_xml_val_has_function_smuggling(const char* val_start, const char*
             const char* after = fc + 11u;
             while (after < close_tag && qw4_is_ascii_ws((uint8_t)*after)) after++;
             if (((size_t)(close_tag - after) >= 11u && memcmp(after, "</function>", 11u) == 0) ||
-                ((size_t)(close_tag - after) >=  7u && memcmp(after, "<think>",      7u) == 0)) {
+                ((size_t)(close_tag - after) >= sizeof(QW4_CHATML_THINK_OPEN) - 1u &&
+                 memcmp(after, QW4_CHATML_THINK_OPEN, sizeof(QW4_CHATML_THINK_OPEN) - 1u) == 0)) {
                 return 1;
             }
             scan = after;
@@ -2872,7 +3157,8 @@ static int qw4_xml_val_has_function_smuggling(const char* val_start, const char*
             if (pc == NULL) break;
             const char* after = pc + 12u;
             while (after < close_tag && qw4_is_ascii_ws((uint8_t)*after)) after++;
-            if ((size_t)(close_tag - after) >= 7u && memcmp(after, "<think>", 7u) == 0) {
+            if ((size_t)(close_tag - after) >= sizeof(QW4_CHATML_THINK_OPEN) - 1u &&
+                memcmp(after, QW4_CHATML_THINK_OPEN, sizeof(QW4_CHATML_THINK_OPEN) - 1u) == 0) {
                 return 1;
             }
             pscan = after;
@@ -3135,7 +3421,7 @@ int scar_qw4_parse_assistant_output_opts(
     int tc_done = (allow_tool_calls == 0) ? 1 : 0;
     while (rem > 0u) {
         if (!t_done && (next_t == NULL || next_t < cur)) {
-            next_t = qw4_memmem(cur, rem, "<think>", 7u);
+            next_t = qw4_memmem(cur, rem, QW4_CHATML_THINK_OPEN, sizeof(QW4_CHATML_THINK_OPEN) - 1u);
             if (next_t == NULL) t_done = 1;
         }
         if (!tc_done && (next_tc == NULL || next_tc < cur)) {
@@ -3308,7 +3594,7 @@ static int qw4_stream_emit_tag_filtered(
     ScarQw4StreamEmitFn emit_fn,
     void* user_ctx
 ) {
-    static const char* kTags[4] = { "<think>", "</think>", "<tool_call>", "</tool_call>" };
+    static const char* kTags[4] = { QW4_CHATML_THINK_OPEN, "</think>", "<tool_call>", "</tool_call>" };
     static const size_t kLens[4] = { 7u, 8u, 11u, 12u };
 
     size_t pos = 0u;

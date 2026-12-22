@@ -197,11 +197,21 @@ uint32_t scar_qw4_prefix_cache_find_longest(
     size_t* out_snap_len
 );
 
-/* Single-source cached prefill pipeline:
- *   1. Looks up longest strict prefix (m < n_tokens) in cache_opt and restores SCARQW4S (< 30 ms) or resets state.
- *   2. Prefills delta tokens [m .. n_tokens - 2] with SKIP_READOUT; optionally snapshots at sys_prefix_len_opt and n_tokens - 1.
- *   3. Clears recent_tokens ring before final readout token (n_tokens - 1) and again right after (generation-only anti-loop).
- *   4. Executes final readout step via Tsallis-1.5 + Noble-8 QMC + epistemic vacuum. */
+/* Wave B3: Single-source cached prefill pipeline with optional BPE-invariant checkpoint length:
+ *   - save_prefix_len_opt == 0u: snapshots at pre_end = n_tokens - 1 (legacy scar_qw4_cached_prefill behavior).
+ *   - save_prefix_len_opt in (0, n_tokens): snapshots at save_prefix_len_opt (e.g. turn_prefix after last <|im_end|>\n)
+ *     instead of caching an ephemeral generation suffix (<think>\n\n</think>\n\n). */
+int scar_qw4_cached_prefill_ex(
+    const ScarQw4BackendOps* ops,
+    ScarQw4PrefixCache* cache_opt,
+    const uint32_t* tokens,
+    uint32_t n_tokens,
+    uint32_t sys_prefix_len_opt,
+    uint32_t save_prefix_len_opt,
+    ScarQw4PrefillResult* out_res
+);
+
+/* Single-source cached prefill pipeline (delegates to scar_qw4_cached_prefill_ex with save_prefix_len_opt=0). */
 int scar_qw4_cached_prefill(
     const ScarQw4BackendOps* ops,
     ScarQw4PrefixCache* cache_opt,
@@ -209,6 +219,35 @@ int scar_qw4_cached_prefill(
     uint32_t n_tokens,
     uint32_t sys_prefix_len_opt,
     ScarQw4PrefillResult* out_res
+);
+
+/* Wave B3: O(n) exact prefix token-length resolver for a byte boundary in a formatted prompt.
+ * Walks ptoks via scar_bpe_token_bytes; takes O(k) fast-path ONLY when byte_acc == boundary_bytes,
+ * every prefix token matches prompt bytes, 0 < k < n_toks, AND ptoks[k] is an atomic special-token barrier
+ * (<|im_start|> / <|im_end|>). Otherwise falls back to exact scar_bpe_encode_bytes + memcmp (returns 0 on mismatch). */
+uint32_t scar_qw4_resolve_prefix_token_len(
+    const ScarBpeView* bpe,
+    const char* prompt,
+    size_t prompt_len,
+    const uint32_t* ptoks,
+    uint32_t n_toks,
+    size_t boundary_bytes
+);
+
+/* Wave B3: Captures a 0.0-ULP turn-closed post-generation snapshot into cache (called AFTER flushing HTTP/SSE).
+ * Steps any unstepped generated tail token (gen_toks[stepped_gen..n_gen-1]) plus encoded "<|im_end|>\n"
+ * with SCAR_QW4_STEP_SKIP_READOUT, clears recent_tokens (generation-only anti-loop hygiene), saves SCARQW4S,
+ * and inserts exact full_toks[0..n_prompt+n_gen+close_n-1] (step_idx == total tokens).
+ * Returns 1 if cached, 0 if skipped (ineligible/over cap/empty close), -1 on engine error. */
+int scar_qw4_cache_capture_post_turn(
+    const ScarQw4BackendOps* ops,
+    ScarQw4PrefixCache* cache,
+    const ScarBpeView* bpe,
+    const uint32_t* prompt_toks,
+    uint32_t n_prompt,
+    const uint32_t* gen_toks,
+    uint32_t n_gen,
+    uint32_t stepped_gen
 );
 
 /* Single-source stop-token predicate (ALWAYS check metrics.is_vacuum != 0u BEFORE calling!).
@@ -291,9 +330,17 @@ int scar_qw4_parse_uscar_wipe_request_json(
     size_t err_cap
 );
 
-/* Formats a ScarQw4ChatRequest into canonical Qwen4 ChatML UTF-8 prompt bytes (caller free()s *out_prompt).
- * If out_sys_prefix_bytes_opt != NULL, outputs byte offset right after the initial system(+tools) turn so
- * callers can tokenize & snapshot the shared system+tools prefix independently of user turns! */
+/* Wave B3: Extended Qwen4 ChatML formatter exposing BOTH out_sys_prefix_bytes_opt (after initial system+tools)
+ * AND out_turn_prefix_bytes_opt (right after the last completed message's <|im_end|>\n, before <|im_start|>assistant\n). */
+int scar_qw4_format_chat_prompt_ex(
+    const ScarQw4ChatRequest* req,
+    char** out_prompt,
+    size_t* out_prompt_len,
+    size_t* out_sys_prefix_bytes_opt,
+    size_t* out_turn_prefix_bytes_opt
+);
+
+/* Formats a ScarQw4ChatRequest into canonical Qwen4 ChatML UTF-8 prompt bytes (delegates to _ex). */
 int scar_qw4_format_chat_prompt(
     const ScarQw4ChatRequest* req,
     char** out_prompt,

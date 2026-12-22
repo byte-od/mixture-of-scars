@@ -1,6 +1,6 @@
 # Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`117` Estado 1 + `73` Estado 2 = `190` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C`** · **`128` Estado 1 + `75` Estado 2 = `203` símbolos (`0` Estado 3)**
 
 ## Categoria C — `SCache` $\mathcal{O}(1)$, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
@@ -90,6 +90,17 @@
 | `scar_core_qw4_wfast_gate_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Portão complementar epistêmico `0.08 * (1 - p_max)` de `W_fast` (`C99` + `Metal MSL` + testes) |
 | `scar_core_qw4_biorth_ridge_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Ridge adaptativo de Gram Cholesky (`5e-3f` quando `bcnt > hd`, else `1e-3f`; `C99` + `Metal MSL` + testes) |
 | `scar_core_qw4_sc_meta_len` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Tamanho `8 + 4 * n_kv` do buffer `d_sc_meta` (`scar_qw4_metal.mm` + testes) |
+| `SCAR_QW4_SC_META_BIORTH_EVICT_IDX` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Índice de cabeçalho `5u` de `d_sc_meta` sinalizando `evict_flag` entre 6a (`k_qw4_scache_mh_update`) e 6b (`k_qw4_scache_mh_biorth_update`) |
+| `SCAR_QW4_SC_META_KV_BCNT_OFF` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset `0u` de `bcnt` no bloco por cabeça KV de `d_sc_meta` (`scar_qw4_containers.c` + `scar_infer_shaders.metal`) |
+| `SCAR_QW4_SC_META_KV_SEMA_OFF` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset `1u` de `surp_ema` (bits f32) no bloco por cabeça KV de `d_sc_meta` (`scar_qw4_containers.c` + `scar_infer_shaders.metal`) |
+| `SCAR_QW4_SC_META_KV_GINV_VALID_OFF` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset `2u` da flag de validade de `G_inv` (`0` = reconstruir via Cholesky, `1` = Woodbury pronto; zerado em `SCARQW4S` load) |
+| `SCAR_QW4_SC_META_KV_GINV_WRITES_OFF` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset `3u` do contador de escritas Woodbury de `G_inv` (dispara refresh periódico Cholesky a cada `64` escritas) |
+| `scar_core_qw4_biorth_woodbury_alpha_ok_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Predicado canônico fail-closed do denominador de Schur `alpha >= 0.25 * lam` para atualização Woodbury $\mathcal{O}(M^2)$ (`Metal MSL` + `test_metal_phase1.mm`) |
+| `scar_core_qw4_biorth_woodbury_diag_ok_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Predicado canônico fail-closed da diagonal `(G_inv)_{ii} in (0, 1.25 / lam]` para saúde de Woodbury (`Metal MSL` + `test_metal_phase1.mm`) |
+| `scar_core_qw4_biorth_woodbury_offdiag_ok_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Predicado canônico fail-closed Cauchy–Schwarz SPD fora da diagonal `|(G_inv)_{ij}| <= 1.25 / lam` para saúde de Woodbury (`Metal MSL` + `test_metal_phase1.mm`) |
+| `SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `1e-12f` de diagonal quadrática Cholesky/Woodbury em FP32 (`scar_math_2e_core.inc` + `scar_infer_shaders.metal`) |
+| `SCAR_QW4_BIORTH_WOODBURY_DIAG_MAX_RATIO_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Fator de margem `1.25f` sobre `1/lam` nos predicados SPD diagonal e fora-da-diagonal de Woodbury (`scar_core_qw4_biorth_woodbury_{diag,offdiag}_ok_f32`) |
+| `scar_core_qw4_biorth_dd_is_normal_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Predicado canônico Law-7 `[2^-24, 1e6] U {0}` para caminho rápido 48-bit DD de Gram/Polos Biorth (`Metal MSL` + `test_metal_phase1.mm`) |
 | `SCAR_PROPER_TIME_BASE_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Base de frequência `1000.0f` do tempo próprio planar `SO(2)` (`scar_core_so2_inv_freq_base_f32` + `scar_core_proper_time_inv_freq_f32`) |
 | `scar_core_ghost_clamp_penalty_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Clamp de penalidade anti-loop do `Ghost-Jump` |
 | `scar_core_ghost_temp_denom_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Denominador seguro de temperatura no `Ghost-Jump` |
@@ -135,7 +146,6 @@
 | `scar_sc2_uscar_slot_obs_cos` | `native/src/c99/scar_scientific_scache_proj.c` | `native/include/scar_codec_internal.h` (se recall parcial mascarado `.uscar v2` for usado fora do módulo científico) |
 | `scar_lean_wy_advance_chunk_f32` | `native/src/c99/scar_lean_cpu.c` | `native/include/scar_operator_core.h` (avanço de chunk `Chunkwise WY` para checkpointing $\mathcal{O}(1)$ 12-slots, local em `scar_lean_cpu.c`) |
 | `SCAR_WY_BETA_BASE_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.15f`, `1×` em `scar_core_wy_beta_f32`) |
-| `SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1e-12f`, `2×` em `scar_infer_shaders.metal`) |
 | `SCAR_BIORTH_CHOL_DIAG_MIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1e-6f`, `1×` em `scar_codec_simd.c`) |
 | `SCAR_BEHRENS_INIT_DAMP_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_container.c`) |
 | `SCAR_USCAR_DEFAULT_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `scar_uscar_v2.c`) |
@@ -201,6 +211,9 @@
 | `scar_scache_use_split_rb_fast` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_biorth_hash_bucket` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `SCAR_QW4_WF_UNCERT_GAIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.08f`, `1×` em `scar_core_qw4_wfast_gate_f32`; promover no 2º consumidor direto) |
+| `SCAR_QW4_BIORTH_WOODBURY_REFRESH_PERIOD` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`64u`, `1×` em `k_qw4_scache_mh_biorth_update` para refresh anti-drift de `G_inv`; promover no 2º consumidor CUDA/C99) |
+| `SCAR_QW4_BIORTH_WOODBURY_ALPHA_MIN_RATIO_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.25f`, `1×` em `scar_core_qw4_biorth_woodbury_alpha_ok_f32`) |
+| `SCAR_QW4_BIORTH_DD_ABS_MAX_BITS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0x49742400u` = `1e6f`, `1×` em `scar_core_qw4_biorth_dd_is_normal_f32`) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

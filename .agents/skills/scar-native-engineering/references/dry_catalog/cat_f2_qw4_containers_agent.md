@@ -1,6 +1,6 @@
 # Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`), `Safetensors`, `ScarJsonCursor` & Camada Agêntica
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`163` Estado 1 + `20` Estado 2 = `183` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`168` Estado 1 + `19` Estado 2 = `187` símbolos (`0` Estado 3)**
 
 ## Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`), `Safetensors`, `ScarJsonCursor` & Camada Agêntica
 
@@ -77,6 +77,7 @@
 | `scar_hash_bytes_fnv1a64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Hash FNV-1a 64-bit + `scar_core_splitmix64` compartilhado por `SCARBPE1`, `SCARQW4S`, `ScarQw4PrefixCache` e `scar-qw4-convert` |
 | `scar_core_engram_ngram_hash_u64` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Hash determinístico 64-bit de N-grama PLE/Engram (`scar_qw4_engine_cpu.c` + `scar_qw4_metal.mm` + `test_c99_phase0.c`) |
 | `scar_qw4_view_get_desc` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Leitor indexado alignment-safe de descritor `SCARQW41` (`scar_qw4_engine_cpu.c` + `scar_qw4_metal.mm` + `test_c99_phase0.c`) |
+| `SCAR_QW4_FAST_PDOT_MIN_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `0x33800000u` (`2^-24`) Law-7 anti-FTZ compartilhado por `msl_qw4_block_accum_hybrid` (`scar_infer_shaders.metal`) e `scar_core_qw4_biorth_dd_is_normal_f32` (`scar_math_2e_core.inc`) |
 | `ScarQw4StateHeaderV1` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Cabeçalho binário 128B Law-1 `SCARQW4S` de snapshot $\mathcal{O}(1)$ cross-backend C99 $\leftrightarrow$ Metal |
 | `SCAR_QW4_STATE_MAX_STEP_IDX` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Teto causal fixo v1 `UINT32_MAX - 32ULL` de `step_idx` impedindo wraparound uint32 em snapshots `SCARQW4S` sem quebrar ABI v1 (`scar_qw4_containers.c` + C99 + Metal + Gate 30) |
 | `ScarQw4StateLayerDescV1` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Descritor binário 128B por camada do container `SCARQW4S` (DeltaNet + SCache + PLE) |
@@ -170,6 +171,10 @@
 | `scar_qw4_stream_decoder_init_ex` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Inicializador SSE com `ignore_tool_calls` para paridade com `tool_choice: "none"` (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30) |
 | `ScarQw4UsageMetrics` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Struct de telemetria unificada `/v1/chat/completions` incl. `uscar_hits` (`scar_qw4_agent.h` + `.c` + `scar_qw4_serve.c` + Gate 30) |
 | `scar_qw4_build_chat_response_json_ex` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Serializador JSON OpenAI com `ScarQw4UsageMetrics` + `uscar_hits` (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30) |
+| `scar_qw4_format_chat_prompt_ex` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Formatador ChatML Qwen4 estendido expondo `out_sys_prefix_bytes_opt` + `out_turn_prefix_bytes_opt` e alinhamento `<think>\n\n</think>\n\n` (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30, Wave B3) |
+| `scar_qw4_resolve_prefix_token_len` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Resolvedor $\mathcal{O}(n)$ sem reconstrução de HT BPE com verificação de barreira especial + fallback exato `memcmp` (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30, Wave B3) |
+| `scar_qw4_cached_prefill_ex` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Prefill cacheado com checkpoint BPE-invariante `save_prefix_len_opt` e tag `is_root` em `sys_prefix` (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30, Wave B3) |
+| `scar_qw4_cache_capture_post_turn` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Captura pós-geração fechada de turno (`[gen_tail, <|im_end|>\n]`, `0.0-ULP` + `clear_recent_tokens`) pós-flush HTTP/SSE (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30, Wave B3) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -181,7 +186,6 @@
 | `SCAR_QW4_MOE_IND_COUNT` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (contagem canônica `7u` de slots `ScarGpuIndirectArgs` em `scar_qw4_metal.mm`) |
 | `SCAR_QW4_FAST_TILE_E_SPAN` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (amplitude binária máxima `64` em expoentes `2^E` usada em `msl_qw4_scan_tile_e_span`, Wave B1) |
 | `SCAR_QW4_FAST_BS_MIN_BITS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (piso `0x38800000u` = `2^-14` de escala FP16 normal usado em `msl_qw4_block_accum_hybrid`, Wave B1) |
-| `SCAR_QW4_FAST_PDOT_MIN_BITS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (piso `0x33800000u` = `2^-24` garantindo `ULP >= 2^-125 > 2^-126` zero-FTZ usado em `msl_qw4_block_accum_hybrid`, Wave B1) |
 | `SCAR_QW4_FAST_PDOT_MAX_BITS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (teto `0x67800000u` = `2^+80` anti-overflow `FWHT_WIDE` usado em `msl_qw4_block_accum_hybrid`, Wave B1) |
 | `SCAR_QW4_RAW_FAST_ABS_LO_BITS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (piso `0x2B800000u` = `2^-40` usado em `msl_qw4_f32x4_is_fast_normal`, Wave B1/B2) |
 | `SCAR_QW4_RAW_FAST_ABS_HI_BITS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (teto `0x53800000u` = `2^+40` usado em `msl_qw4_f32x4_is_fast_normal`, Wave B1/B2) |
@@ -191,7 +195,7 @@
 | `scar_qw4_metal_load_state_file` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (`scar_qw4_engine.h`; ligado via `scar_qw4_agent.h`, promover no 2º chamador direto) |
 | `scar_qw4_prefix_cache_clear` | `native/include/scar_qw4_agent.h` | Já na C ABI pública (`scar_qw4_agent.h`; wrapper sobre `scar_qw4_prefix_cache_purge`) |
 | `scar_qw4_prefix_cache_bump_uscar_epoch` | `native/include/scar_qw4_agent.h` | Já na C ABI pública (`scar_qw4_agent.h`; wrapper GDPR sobre `scar_qw4_prefix_cache_purge`, testado em Gate 30) |
-| `scar_qw4_prefix_cache_put` | `native/include/scar_qw4_agent.h` | Já na C ABI pública (`scar_qw4_agent.h`; inserção LRU RAM+disco chamada por `scar_qw4_cached_prefill`) |
+| `scar_qw4_prefix_cache_put` | `native/include/scar_qw4_agent.h` | Já na C ABI pública (`scar_qw4_agent.h`; inserção LRU RAM+disco `is_root=0`, testada em Gate 30; promover no 2º chamador externo) |
 | `SCAR_QW4_DISK_PREFIX_CACHE_MAX_MB` | `native/include/scar_qw4_agent.h` | Já em `scar_qw4_agent.h` (teto CLI `16384u` MiB para `--disk-cache-mb` em `scar_qw4_serve.c`) |
 | `scar_qw4_build_sse_chunk_json` | `native/include/scar_qw4_agent.h` | Já na C ABI pública (`scar_qw4_agent.h`; serializador de chunk SSE em `scar_qw4_serve.c`) |
 

@@ -13150,6 +13150,203 @@ static int test_gate30_wavea1_state_snapshot_and_agent(void) {
                        "Gate 30 A2: build_chat_response_json_ex serializes uscar_hits");
             free(rj);
         }
+
+        /* 4c. Wave B3: Multi-Turn PrefixCache (format_chat_prompt_ex, resolve_prefix_token_len, cached_prefill_ex,
+         *     cache_capture_post_turn 0.0-ULP for both stop & length, & strict-prefix ancestor-supersession eviction) */
+        {
+            ScarQw4BackendOps ops;
+            CHECK_TRUE(scar_qw4_backend_init_cpu(eng, &ops) == 0, "Gate 30 B3: init CPU backend ops");
+            const ScarBpeView* bpe_b3 = ops.get_bpe(ops.ctx);
+            CHECK_TRUE(bpe_b3 != NULL, "Gate 30 B3: BPE view unavailable");
+
+            /* Format check: enable_thinking=0 emits <think>\n\n</think>\n\n on both suffix & historical assistant (incl. tool_calls) */
+            const char* mt_j1 =
+                "{\"enable_thinking\":false,\"messages\":["
+                "{\"role\":\"system\",\"content\":\"Sys prompt.\"},"
+                "{\"role\":\"user\",\"content\":\"Hello\"}]}";
+            const char* mt_j2 =
+                "{\"enable_thinking\":false,\"messages\":["
+                "{\"role\":\"system\",\"content\":\"Sys prompt.\"},"
+                "{\"role\":\"user\",\"content\":\"Hello\"},"
+                "{\"role\":\"assistant\",\"content\":\"World\"},"
+                "{\"role\":\"user\",\"content\":\"Next?\"}]}";
+            const char* mt_j_tc =
+                "{\"enable_thinking\":false,\"messages\":["
+                "{\"role\":\"system\",\"content\":\"Sys.\"},"
+                "{\"role\":\"user\",\"content\":\"Run\"},"
+                "{\"role\":\"assistant\",\"content\":\"\",\"tool_calls\":[{\"id\":\"c0\",\"type\":\"function\",\"function\":{\"name\":\"ls\",\"arguments\":\"{}\"}}]},"
+                "{\"role\":\"user\",\"content\":\"Done\"}]}";
+            ScarQw4ChatRequest r1, r2, rtc;
+            char *pr1 = NULL, *pr2 = NULL, *prtc = NULL;
+            size_t pr1_l = 0u, pr2_l = 0u, prtc_l = 0u, sys1_b = 0u, turn1_b = 0u, sys2_b = 0u, turn2_b = 0u;
+            CHECK_TRUE(scar_qw4_parse_chat_request_json((const uint8_t*)mt_j1, strlen(mt_j1), 64u, &r1, NULL, 0u) == 0 &&
+                       scar_qw4_parse_chat_request_json((const uint8_t*)mt_j2, strlen(mt_j2), 64u, &r2, NULL, 0u) == 0 &&
+                       scar_qw4_parse_chat_request_json((const uint8_t*)mt_j_tc, strlen(mt_j_tc), 64u, &rtc, NULL, 0u) == 0 &&
+                       scar_qw4_format_chat_prompt_ex(&r1, &pr1, &pr1_l, &sys1_b, &turn1_b) == 0 &&
+                       scar_qw4_format_chat_prompt_ex(&r2, &pr2, &pr2_l, &sys2_b, &turn2_b) == 0 &&
+                       scar_qw4_format_chat_prompt_ex(&rtc, &prtc, &prtc_l, NULL, NULL) == 0,
+                       "Gate 30 B3: format_chat_prompt_ex parse/format");
+            CHECK_TRUE(sys1_b > 0u && turn1_b > sys1_b && turn1_b < pr1_l &&
+                       sys2_b == sys1_b && turn2_b > pr1_l &&
+                       memcmp(pr1, pr2, pr1_l) == 0 &&
+                       strstr(pr1, "<think>\n\n</think>\n\n") != NULL &&
+                       strstr(prtc, "<|im_start|>assistant\n<think>\n\n</think>\n\n<tool_call>") != NULL,
+                       "Gate 30 B3: Turn 1 prompt is exact prefix of Turn 2 (incl. <think>\\n\\n</think>\\n\\n & tool_calls)");
+
+            /* Tokenize Turn 1 & Turn 2, verify scar_qw4_resolve_prefix_token_len (fast barrier + fallback) */
+            uint32_t t1_ids[512], t2_ids[512];
+            size_t t1_n = scar_bpe_encode_bytes(bpe_b3, (const uint8_t*)pr1, pr1_l, t1_ids, 512u);
+            size_t t2_n = scar_bpe_encode_bytes(bpe_b3, (const uint8_t*)pr2, pr2_l, t2_ids, 512u);
+            CHECK_TRUE(t1_n > 4u && t1_n <= 512u && t2_n > t1_n && t2_n <= 512u, "Gate 30 B3: Turn 1/2 tokenize");
+            uint32_t sys1_t  = scar_qw4_resolve_prefix_token_len(bpe_b3, pr1, pr1_l, t1_ids, (uint32_t)t1_n, sys1_b);
+            uint32_t turn1_t = scar_qw4_resolve_prefix_token_len(bpe_b3, pr1, pr1_l, t1_ids, (uint32_t)t1_n, turn1_b);
+            uint32_t sys2_t  = scar_qw4_resolve_prefix_token_len(bpe_b3, pr2, pr2_l, t2_ids, (uint32_t)t2_n, sys2_b);
+            uint32_t turn2_t = scar_qw4_resolve_prefix_token_len(bpe_b3, pr2, pr2_l, t2_ids, (uint32_t)t2_n, turn2_b);
+            CHECK_TRUE(sys1_t > 0u && sys1_t + 6u <= 64u && turn1_t > sys1_t && turn1_t < (uint32_t)t1_n &&
+                       sys2_t == sys1_t && turn2_t > (uint32_t)t1_n && turn2_t < (uint32_t)t2_n,
+                       "Gate 30 B3: resolve_prefix_token_len exact boundaries");
+
+            /* Cold reference logits for Turn 2 */
+            ScarQw4PrefillResult pf_cold, pf_t1, pf_t2_stop, pf_t2_len;
+            CHECK_TRUE(scar_qw4_cached_prefill_ex(&ops, NULL, t2_ids, (uint32_t)t2_n, 0u, 0u, &pf_cold) == 0,
+                       "Gate 30 B3: cold Turn 2 reference");
+            float lg_cold[128], lg_cached[128];
+            ScarQw4StepMetrics m_cold, m_cached;
+            CHECK_TRUE(scar_qw4_cpu_step_token(eng, pf_cold.last_metrics.chosen_token, lg_cold, &m_cold) == 0,
+                       "Gate 30 B3: cold Turn 2 probe step");
+
+            /* Cached Turn 1 -> post-turn capture (both length [unstepped last] and stop) -> Turn 2 0.0-ULP HIT > t1_n! */
+            uint32_t gen_w[32];
+            size_t gen_w_n = scar_bpe_encode_bytes(bpe_b3, (const uint8_t*)"World", 5u, gen_w, 32u);
+            CHECK_TRUE(gen_w_n > 0u && gen_w_n <= 32u, "Gate 30 B3: encode World");
+
+            for (int mode = 0; mode < 2; ++mode) {
+                /* mode 0: finish_reason=length (last gen token unstepped -> stepped_gen = gen_w_n - 1)
+                 * mode 1: finish_reason=stop   (all gen tokens stepped   -> stepped_gen = gen_w_n) */
+                ScarQw4PrefixCache* mt_pc = scar_qw4_prefix_cache_create(3u, (uint64_t)(4u * snap_sz));
+                CHECK_TRUE(mt_pc != NULL, "Gate 30 B3: create 3-slot cache");
+                CHECK_TRUE(scar_qw4_cached_prefill_ex(&ops, mt_pc, t1_ids, (uint32_t)t1_n, sys1_t, turn1_t, &pf_t1) == 0,
+                           "Gate 30 B3: Turn 1 cached_prefill_ex");
+                uint32_t step_cnt = (mode == 0) ? (uint32_t)(gen_w_n - 1u) : (uint32_t)gen_w_n;
+                for (uint32_t gi = 0u; gi < step_cnt; ++gi) {
+                    ScarQw4StepMetrics gm;
+                    CHECK_TRUE(ops.step_token_ex(ops.ctx, gen_w[gi], 0u, NULL, &gm) == 0, "Gate 30 B3: step gen_w");
+                }
+                CHECK_TRUE(scar_qw4_cache_capture_post_turn(&ops, mt_pc, bpe_b3, t1_ids, (uint32_t)t1_n,
+                                                            gen_w, (uint32_t)gen_w_n, step_cnt) == 1,
+                           "Gate 30 B3: capture_post_turn");
+
+                ScarQw4PrefillResult* pfr = (mode == 0) ? &pf_t2_len : &pf_t2_stop;
+                CHECK_TRUE(scar_qw4_cached_prefill_ex(&ops, mt_pc, t2_ids, (uint32_t)t2_n, sys2_t, turn2_t, pfr) == 0,
+                           "Gate 30 B3: Turn 2 cached_prefill_ex");
+                CHECK_TRUE(pfr->cached_prefix_tokens > (uint32_t)t1_n &&
+                           pfr->last_metrics.chosen_token == pf_cold.last_metrics.chosen_token,
+                           "Gate 30 B3: Turn 2 hit post-turn snapshot > t1_n with identical chosen_token");
+                CHECK_TRUE(scar_qw4_cpu_step_token(eng, pfr->last_metrics.chosen_token, lg_cached, &m_cached) == 0 &&
+                           memcmp(lg_cold, lg_cached, sizeof(lg_cold)) == 0,
+                           "Gate 30 B3: Turn 2 post-turn restore is 0.0-ULP bit-exact vs cold prefill");
+                scar_qw4_prefix_cache_destroy(mt_pc);
+            }
+
+            /* Ancestor-supersession in tight 2-slot cache: protects sys_root across turns, yet still evicts root on unrelated LRU */
+            {
+                ScarQw4PrefixCache* anc_pc = scar_qw4_prefix_cache_create(2u, (uint64_t)(3u * snap_sz));
+                CHECK_TRUE(anc_pc != NULL, "Gate 30 B3: create 2-slot ancestor cache");
+                ScarQw4PrefillResult pfa;
+                CHECK_TRUE(scar_qw4_cached_prefill_ex(&ops, anc_pc, t1_ids, (uint32_t)t1_n, sys1_t, turn1_t, &pfa) == 0,
+                           "Gate 30 B3: anc Turn 1 (stores sys_root + turn1)");
+                CHECK_TRUE(scar_qw4_cached_prefill_ex(&ops, anc_pc, t2_ids, (uint32_t)t2_n, sys2_t, turn2_t, &pfa) == 0 &&
+                           pfa.cached_prefix_tokens == turn1_t,
+                           "Gate 30 B3: anc Turn 2 hits turn1_t and supersedes turn1_t while keeping sys_root!");
+                /* Unrelated prompt sharing ONLY sys_root MUST still hit sys_root (sys1_t)! */
+                uint32_t t_alt[64];
+                memcpy(t_alt, t1_ids, (size_t)sys1_t * sizeof(uint32_t));
+                for (uint32_t k = sys1_t; k < sys1_t + 6u; ++k) t_alt[k] = (k * 7u + 3u) % 120u;
+                const uint8_t* sp_p = NULL; size_t sp_l = 0u;
+                uint32_t h_sys = scar_qw4_prefix_cache_find_longest(anc_pc, t_alt, sys1_t + 6u, &sp_p, &sp_l);
+                CHECK_TRUE(h_sys == sys1_t, "Gate 30 B3: sys_root survived ancestor supersession in 2-slot cache");
+                /* Unrelated prompts with distinct roots MUST still be able to evict sys_root via global LRU (zero root-pinning DoS!) */
+                uint32_t u_a[4] = { 101u, 102u, 103u, 104u };
+                uint32_t u_b[4] = { 105u, 106u, 107u, 108u };
+                CHECK_TRUE(scar_qw4_prefix_cache_put(anc_pc, u_a, 4u, snap, snap_sz) == 0 &&
+                           scar_qw4_prefix_cache_put(anc_pc, u_b, 4u, snap, snap_sz) == 0,
+                           "Gate 30 B3: unrelated puts succeed cleanly without root-pinning deadlock");
+                CHECK_TRUE(scar_qw4_prefix_cache_find_longest(anc_pc, t_alt, sys1_t + 6u, &sp_p, &sp_l) == 0u,
+                           "Gate 30 B3: global LRU evicted sys_root when displaced by unrelated prompts");
+                scar_qw4_prefix_cache_destroy(anc_pc);
+            }
+
+            /* Adversarial R1 checks: over-cap capture_post_turn returns 0 without mutating engine,
+             * mismatched step_idx returns 0 without poisoning cache, and resolve_prefix_token_len verifies barrier bytes */
+            {
+                ScarQw4PrefixCache* tiny_pc = scar_qw4_prefix_cache_create(2u, (uint64_t)(snap_sz - 1u));
+                CHECK_TRUE(tiny_pc != NULL, "Gate 30 B3: create sub-snapshot tiny cache");
+                CHECK_TRUE(scar_qw4_cached_prefill_ex(&ops, tiny_pc, t1_ids, (uint32_t)t1_n, sys1_t, turn1_t, &pf_t1) == 0,
+                           "Gate 30 B3: tiny cache prefill");
+                CHECK_TRUE(scar_qw4_cache_capture_post_turn(&ops, tiny_pc, bpe_b3, t1_ids, (uint32_t)t1_n,
+                                                            gen_w, (uint32_t)gen_w_n, (uint32_t)gen_w_n) == 0,
+                           "Gate 30 B3: over-cap capture_post_turn returns 0 (skipped, no false-positive 1)");
+                scar_qw4_prefix_cache_destroy(tiny_pc);
+
+                /* Stale engine step_idx (reset to 0 before capture_post_turn) MUST return 0 and NOT store poisoned snapshot */
+                ScarQw4PrefixCache* mis_pc = scar_qw4_prefix_cache_create(2u, (uint64_t)(3u * snap_sz));
+                CHECK_TRUE(mis_pc != NULL && ops.reset_state(ops.ctx) == 0, "Gate 30 B3: reset for mismatch test");
+                CHECK_TRUE(scar_qw4_cache_capture_post_turn(&ops, mis_pc, bpe_b3, t1_ids, (uint32_t)t1_n,
+                                                            gen_w, (uint32_t)gen_w_n, (uint32_t)gen_w_n) == 0,
+                           "Gate 30 B3: step_idx-misaligned capture_post_turn returns 0 & refuses to poison cache");
+                ScarQw4PrefixCacheStats mis_st;
+                CHECK_TRUE(scar_qw4_prefix_cache_get_stats(mis_pc, &mis_st) == 0 && mis_st.active_entries == 0u,
+                           "Gate 30 B3: misaligned capture left 0 entries in cache");
+                scar_qw4_prefix_cache_destroy(mis_pc);
+
+                /* Forged prompt where boundary_bytes is followed by 'X' (broken barrier) exercises exact fallback path */
+                char forged_pr[4096];
+                CHECK_TRUE(pr1_l < sizeof(forged_pr) && sys1_b < pr1_l && t1_n <= 512u, "Gate 30 B3: forged_pr bounds");
+                memcpy(forged_pr, pr1, pr1_l);
+                forged_pr[sys1_b] = 'X';
+                uint32_t f_ids_real[512];
+                size_t f_real_n = scar_bpe_encode_bytes(bpe_b3, (const uint8_t*)forged_pr, pr1_l, f_ids_real, 512u);
+                CHECK_TRUE(f_real_n > sys1_t && f_real_n <= 512u &&
+                           scar_qw4_resolve_prefix_token_len(bpe_b3, forged_pr, pr1_l, f_ids_real, (uint32_t)f_real_n, sys1_b) == sys1_t,
+                           "Gate 30 B3: resolve_prefix_token_len falls back cleanly when barrier is broken");
+                uint32_t bad_toks[512];
+                memcpy(bad_toks, t1_ids, t1_n * sizeof(uint32_t));
+                bad_toks[0] = (bad_toks[0] + 1u) % 120u;
+                CHECK_TRUE(scar_qw4_resolve_prefix_token_len(bpe_b3, forged_pr, pr1_l, bad_toks, (uint32_t)t1_n, sys1_b) == 0u,
+                           "Gate 30 B3: resolve_prefix_token_len rejects corrupted prefix/barrier");
+
+                /* Pre-populated sys_prefix (is_root=0 via public put) MUST be promoted to root on hit in cached_prefill_ex
+                 * so Priority 1 ancestor-supersession does NOT evict sys_prefix in favor of an unrelated older entry! */
+                ScarQw4PrefixCache* rt_pc = scar_qw4_prefix_cache_create(2u, (uint64_t)(3u * snap_sz));
+                CHECK_TRUE(rt_pc != NULL, "Gate 30 B3: create root-promotion cache");
+                uint32_t u_old[4] = { 101u, 102u, 103u, 104u };
+                CHECK_TRUE(scar_qw4_prefix_cache_put(rt_pc, u_old, 4u, snap, snap_sz) == 0,
+                           "Gate 30 B3: seed unrelated older entry");
+                CHECK_TRUE(ops.reset_state(ops.ctx) == 0 &&
+                           ops.prefill_tokens(ops.ctx, t1_ids, sys1_t, SCAR_QW4_STEP_SKIP_READOUT, NULL, &m_cached) == 0,
+                           "Gate 30 B3: prefill sys1_t");
+                size_t sw_rt = 0u;
+                CHECK_TRUE(ops.save_state_mem(ops.ctx, snap, snap_sz, &sw_rt) == 0 && sw_rt == snap_sz &&
+                           scar_qw4_prefix_cache_put(rt_pc, t1_ids, sys1_t, snap, snap_sz) == 0,
+                           "Gate 30 B3: insert sys1_t with is_root=0 via public put");
+                ScarQw4PrefillResult pf_rt;
+                CHECK_TRUE(scar_qw4_cached_prefill_ex(&ops, rt_pc, t1_ids, (uint32_t)t1_n, sys1_t, turn1_t, &pf_rt) == 0 &&
+                           pf_rt.cached_prefix_tokens == sys1_t,
+                           "Gate 30 B3: cached_prefill_ex hits sys1_t and promotes is_root=1");
+                const uint8_t* rt_sp = NULL; size_t rt_sl = 0u;
+                uint32_t rt_probe[64];
+                memcpy(rt_probe, t1_ids, (size_t)sys1_t * sizeof(uint32_t));
+                rt_probe[sys1_t] = 119u;
+                CHECK_TRUE(scar_qw4_prefix_cache_find_longest(rt_pc, rt_probe, sys1_t + 1u, &rt_sp, &rt_sl) == sys1_t,
+                           "Gate 30 B3: promoted sys_root survived turn1_t insertion (u_old evicted instead)");
+                scar_qw4_prefix_cache_destroy(rt_pc);
+            }
+
+            free(pr1); free(pr2); free(prtc);
+            scar_qw4_chat_request_free(&r1);
+            scar_qw4_chat_request_free(&r2);
+            scar_qw4_chat_request_free(&rtc);
+        }
     }
 
     /* 5. scar-qw4-serve binary --self-test & adversarial CLI rejections */

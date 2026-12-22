@@ -443,10 +443,12 @@ int    scar_qw4_cpu_load_state_file(ScarQw4CpuEngine* eng, const char* path, int
  * 3. Apple Metal Engine (macOS Apple Silicon)
  *    - Full Zero-Copy Mode (default when file <= 75% recommendedMaxWorkingSetSize):
  *      1 MTLCommandBuffer/token, 100% Zero-Sync, entire SCARQW41 bytesNoCopy.
- *    - Budgeted MoE Expert LRU Mode (auto-enabled on 16 GB Macs for >12 GB MoE
- *      models, or via SCAR_METAL_MOE_LRU_BUDGET_MB): dense + shared weights stay
- *      Zero-Copy bytesNoCopy while routed Top-K MoE experts stream through a
- *      fixed pre-allocated 64B-aligned GPU LRU pool (zero per-token malloc,
+ *    - Budgeted MoE Expert LRU/S3-FIFO Mode (auto-enabled when file_len > 75%
+ *      recommendedMaxWorkingSetSize, e.g. >9 GiB on 16 GB Macs, or via
+ *      SCAR_METAL_MOE_LRU_BUDGET_MB): auto-sizes the GPU pool to 55% RWSS minus
+ *      fixed GPU buffers & min(512 MiB, RWSS/16) headroom (capped at 4 x 2 GiB =
+ *      8 GiB), keeping dense + shared weights bytesNoCopy while routed Top-K MoE
+ *      experts stream through a fixed 64B-aligned pool (zero per-token malloc,
  *      strictly O(1) SCache delta_bytes == 0).
  * ============================================================================ */
 
