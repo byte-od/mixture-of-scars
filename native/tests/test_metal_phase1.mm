@@ -9001,11 +9001,133 @@ int main(void) {
                             if (m_e2) scar_qw4_metal_close(m_e2);
                         }
 
-                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok && wavel1_ok && wavea1_ok && waveb1_ok && waveb2_ok && waveb3_ok && waved1_ok && wave2d0_ok && wave2d2_ok && wave2d3_ok && wave2d4_ok && wave2e2_ok);
+                        /* Gate 27v (Wave 2E-3): Layer-First Super-Chunked Metal Prefill (B_super=128 vs 2048, 0.0-ULP memcmp==0,
+                         * S3-FIFO active-layer pinned_layer_idx reducing cache_misses, pool_slots<E fallback, norm_in_off, env fail-closed). */
+                        bool wave2e3_ok = false;
+                        {
+                            ScarQw4ModelInfo info2e3 = {};
+                            (void)scar_qw4_metal_get_info(m27, &info2e3);
+                            const uint32_t v2e3 = info2e3.vocab_size;
+                            const uint32_t cnt257 = 257u; /* 128 + 128 + 1: exercises multi-micro-chunk offsets + B_m=1 tail */
+                            std::vector<uint32_t> p257(cnt257);
+                            for (uint32_t i = 0u; i < cnt257; ++i) {
+                                uint64_t h = scar_core_splitmix64((uint64_t)(i + 31u) * 0x9E3779B97F4A7C15ULL);
+                                p257[i] = 2u + (uint32_t)(h % ((v2e3 > 66u) ? 64u : (v2e3 - 2u)));
+                            }
+                            ScarQw4EngineConfig c_lf = cfg27;
+                            c_lf.ring_len       = 64u;
+                            c_lf.sink_len       = 2u;
+                            c_lf.biorth_slots   = 32u;
+                            c_lf.biorth_buckets = 4u;
+                            c_lf.ring_fp16      = 1;
+                            c_lf.surp_thresh    = 0.01f;
+
+                            auto check_super_pair = [&](const char* mod_p, const char* eng_p, const char* bpe_p,
+                                                        const char* usc_p, int lru_budget_mb, int lru_max_slots,
+                                                        bool require_fewer_misses, uint64_t* out_m128, uint64_t* out_m2048) -> bool {
+                                ScarQw4MetalEngine *m128 = nullptr, *m2048 = nullptr;
+                                if (lru_budget_mb > 0) {
+                                    char bbuf[16], sbuf[16];
+                                    snprintf(bbuf, sizeof(bbuf), "%d", lru_budget_mb);
+                                    setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", bbuf, 1);
+                                    if (lru_max_slots > 0) {
+                                        snprintf(sbuf, sizeof(sbuf), "%d", lru_max_slots);
+                                        setenv("SCAR_METAL_MOE_LRU_MAX_SLOTS", sbuf, 1);
+                                    } else {
+                                        unsetenv("SCAR_METAL_MOE_LRU_MAX_SLOTS");
+                                    }
+                                } else {
+                                    unsetenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
+                                    unsetenv("SCAR_METAL_MOE_LRU_MAX_SLOTS");
+                                }
+                                setenv("SCAR_METAL_PREFILL_SUPER_BATCH", "128", 1);
+                                int rc1 = scar_qw4_metal_open(mod_p, eng_p, bpe_p, usc_p, &c_lf, &m128);
+                                setenv("SCAR_METAL_PREFILL_SUPER_BATCH", "2048", 1);
+                                int rc2 = scar_qw4_metal_open(mod_p, eng_p, bpe_p, usc_p, &c_lf, &m2048);
+                                unsetenv("SCAR_METAL_PREFILL_SUPER_BATCH");
+                                unsetenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
+                                unsetenv("SCAR_METAL_MOE_LRU_MAX_SLOTS");
+
+                                bool ok_p = false;
+                                if (rc1 == 0 && rc2 == 0 && m128 != nullptr && m2048 != nullptr) {
+                                    std::vector<float> l128(v2e3, 0.0f), l2048(v2e3, 0.0f);
+                                    std::vector<float> d128(v2e3, 0.0f), d2048(v2e3, 0.0f);
+                                    ScarQw4StepMetrics sm1 = {}, sm2 = {}, dm1 = {}, dm2 = {};
+                                    ScarQw4MetalLruStats ls1 = {}, ls2 = {};
+                                    if (scar_qw4_metal_prefill_tokens(m128,  p257.data(), cnt257, 0u, l128.data(),  &sm1) == 0 &&
+                                        scar_qw4_metal_prefill_tokens(m2048, p257.data(), cnt257, 0u, l2048.data(), &sm2) == 0 &&
+                                        scar_qw4_metal_get_lru_stats(m128, &ls1) == 0 &&
+                                        scar_qw4_metal_get_lru_stats(m2048, &ls2) == 0 &&
+                                        sm1.delta_bytes == 0 && sm2.delta_bytes == 0 &&
+                                        sm1.step_idx == cnt257 - 1u && sm2.step_idx == cnt257 - 1u &&
+                                        sm1.chosen_token == sm2.chosen_token &&
+                                        sm1.uscar_hits == sm2.uscar_hits &&
+                                        sm1.batch_uscar_hits == sm2.batch_uscar_hits &&
+                                        memcmp(l128.data(), l2048.data(), (size_t)v2e3 * sizeof(float)) == 0 &&
+                                        scar_qw4_metal_step_token(m128,  p257[7], d128.data(),  &dm1) == 0 &&
+                                        scar_qw4_metal_step_token(m2048, p257[7], d2048.data(), &dm2) == 0 &&
+                                        dm1.delta_bytes == 0 && dm2.delta_bytes == 0 &&
+                                        dm1.chosen_token == dm2.chosen_token &&
+                                        memcmp(d128.data(), d2048.data(), (size_t)v2e3 * sizeof(float)) == 0) {
+                                        if (out_m128)  *out_m128  = ls1.cache_misses;
+                                        if (out_m2048) *out_m2048 = ls2.cache_misses;
+                                        ok_p = !require_fewer_misses || (ls2.enabled == 1u && ls2.cache_misses < ls1.cache_misses);
+                                    }
+                                }
+                                if (m2048) scar_qw4_metal_close(m2048);
+                                if (m128)  scar_qw4_metal_close(m128);
+                                return ok_p;
+                            };
+
+                            uint64_t m128_lru = 0ULL, m2048_lru = 0ULL;
+                            /* 27v-1: Full Zero-Copy (with HC + PLE/Engram + .uscar v2) 0.0-ULP memcmp == 0 */
+                            bool ok_zc   = (v2e3 > 4u) && check_super_pair(f_mod.path, f_eng.path, f_bpe.path, f_usc.path, 0, 0, false, nullptr, nullptr);
+                            /* 27v-2: Budgeted MoE LRU (pool_slots=5 -> s_cap=1 < E=4 & < 2*E=8): 0.0-ULP AND strictly fewer misses! */
+                            bool ok_lru5 = ok_zc && check_super_pair(f_mod.path, f_eng.path, f_bpe.path, f_usc.path, 1, 5, true, &m128_lru, &m2048_lru);
+                            /* 27v-3: Tight Budgeted MoE LRU fallback (pool_slots=2 < E=4, s_cap=0): 0.0-ULP zero-deadlock fallback */
+                            bool ok_lru2 = ok_lru5 && check_super_pair(f_mod.path, f_eng.path, f_bpe.path, f_usc.path, 1, 2, false, nullptr, nullptr);
+
+                            /* 27v-4: Norm-less + HC-less fixture (norm_in == d_batch_h_state @ norm_in_off > 0) in Full-ZC + MoE LRU */
+                            bool ok_nohcn = false;
+                            if (ok_lru2) {
+                                ScopedTempFile f_nh_m("g27v_nh", ".qw4.scar");
+                                ScopedTempFile f_nh_e("g27v_nh", ".eng.scar");
+                                ScopedTempFile f_nh_b("g27v_nh", ".bpe.scar");
+                                if (scar_test_qw4_build_full_fixture_custom(
+                                        f_nh_m.path, f_nh_e.path, f_nh_b.path, nullptr, nullptr,
+                                        SCAR_TEST_QW4_FIX_NO_HC_NO_NORM, 64u, 2u, 2) == 0) {
+                                    ok_nohcn =
+                                        check_super_pair(f_nh_m.path, f_nh_e.path, f_nh_b.path, nullptr, 0, 0, false, nullptr, nullptr) &&
+                                        check_super_pair(f_nh_m.path, f_nh_e.path, f_nh_b.path, nullptr, 1, 5, true, nullptr, nullptr);
+                                }
+                            }
+
+                            /* 27v-5: Fail-closed invalid SCAR_METAL_PREFILL_SUPER_BATCH env values */
+                            bool ok_env = ok_nohcn;
+                            const char* bad_sb[5] = { "0", "64", "130", "4096", "abc" };
+                            for (int bi = 0; ok_env && bi < 5; ++bi) {
+                                setenv("SCAR_METAL_PREFILL_SUPER_BATCH", bad_sb[bi], 1);
+                                ScarQw4MetalEngine* mbad = nullptr;
+                                int rcb = scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, nullptr, &c_lf, &mbad);
+                                unsetenv("SCAR_METAL_PREFILL_SUPER_BATCH");
+                                if (mbad) scar_qw4_metal_close(mbad);
+                                if (rcb == 0) ok_env = false;
+                            }
+                            unsetenv("SCAR_METAL_PREFILL_SUPER_BATCH");
+
+                            wave2e3_ok = (ok_zc && ok_lru5 && ok_lru2 && ok_nohcn && ok_env);
+                            if (!wave2e3_ok) {
+                                fprintf(stderr, "  [Gate 27v Wave 2E-3 Metal detail] zc=%d lru5=%d(m128=%llu m2048=%llu) lru2=%d nohcn=%d env=%d\n",
+                                        ok_zc?1:0, ok_lru5?1:0, (unsigned long long)m128_lru, (unsigned long long)m2048_lru,
+                                        ok_lru2?1:0, ok_nohcn?1:0, ok_env?1:0);
+                            }
+                        }
+
+                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok && wavel1_ok && wavea1_ok && waveb1_ok && waveb2_ok && waveb3_ok && waved1_ok && wave2d0_ok && wave2d2_ok && wave2d3_ok && wave2d4_ok && wave2e2_ok && wave2e3_ok);
                         if (!ok_27c) {
-                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d wavel1=%d wavea1=%d waveb1=%d waveb2=%d waveb3=%d waved1=%d wave2d0=%d wave2d2=%d wave2d3=%d wave2d4=%d wave2e2=%d\n",
+                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d wavel1=%d wavea1=%d waveb1=%d waveb2=%d waveb3=%d waved1=%d wave2d0=%d wave2d2=%d wave2d3=%d wave2d4=%d wave2e2=%d wave2e3=%d\n",
                                     wipe_ok?1:0, vac_ok?1:0, al_ok?1:0, fhc_ok?1:0, r512_clr_ok?1:0,
-                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0, wavel1_ok?1:0, wavea1_ok?1:0, waveb1_ok?1:0, waveb2_ok?1:0, waveb3_ok?1:0, waved1_ok?1:0, wave2d0_ok?1:0, wave2d2_ok?1:0, wave2d3_ok?1:0, wave2d4_ok?1:0, wave2e2_ok?1:0);
+                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0, wavel1_ok?1:0, wavea1_ok?1:0, waveb1_ok?1:0, waveb2_ok?1:0, waveb3_ok?1:0, waved1_ok?1:0, wave2d0_ok?1:0, wave2d2_ok?1:0, wave2d3_ok?1:0, wave2d4_ok?1:0, wave2e2_ok?1:0, wave2e3_ok?1:0);
                         }
                     }
                     if (m27) scar_qw4_metal_close(m27);

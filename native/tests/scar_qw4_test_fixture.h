@@ -185,12 +185,14 @@ static inline int scar_test_qw4_append_mat_t2(
  *   bit 1 (2): emit Tier-2 promoted {DN_IN_A, DN_IN_B, QSA_K_PROJ, QSA_V_PROJ} as RAW_FP16
  *   bit 2 (4): adversarial — emit non-allowlisted DN_IN_QKV as RAW_FP16 (must be rejected!)
  *   bit 3 (8): adversarial — poison 1 FP16 element of DN_IN_A with 0x7E00 (qNaN, must be rejected!)
- *   bit 4 (16): non-contiguous MOESLAB1 — pack all gate_up blobs before all down blobs (exercises Split-Blob parallel pread!) */
+ *   bit 4 (16): non-contiguous MOESLAB1 — pack all gate_up blobs before all down blobs (exercises Split-Blob parallel pread!)
+ *   bit 5 (32): omit HC + INPUT_NORM + POST_ATTN_NORM on all layers (exercises norm_in == d_batch_h_state @ norm_in_off!) */
 #define SCAR_TEST_QW4_FIX_FINAL_HC        1
 #define SCAR_TEST_QW4_FIX_RAW_F16_T2      2
 #define SCAR_TEST_QW4_FIX_BAD_RAW_F16_QKV 4
 #define SCAR_TEST_QW4_FIX_BAD_NAN_F16     8
 #define SCAR_TEST_QW4_FIX_SPLIT_MOE_BLOB  16
+#define SCAR_TEST_QW4_FIX_NO_HC_NO_NORM   32
 
 static inline int scar_test_qw4_build_full_fixture_custom(
     const char* p_model,
@@ -203,12 +205,13 @@ static inline int scar_test_qw4_build_full_fixture_custom(
     uint32_t top_k_override,
     int include_moe
 ) {
-    const int flag_fhc      = (use_final_hc_only & SCAR_TEST_QW4_FIX_FINAL_HC) != 0;
-    const int flag_raw_t2   = (use_final_hc_only & SCAR_TEST_QW4_FIX_RAW_F16_T2) != 0;
-    const int flag_bad_qkv  = (use_final_hc_only & SCAR_TEST_QW4_FIX_BAD_RAW_F16_QKV) != 0;
-    const int flag_bad_nan  = (use_final_hc_only & SCAR_TEST_QW4_FIX_BAD_NAN_F16) != 0;
+    const int flag_fhc       = (use_final_hc_only & SCAR_TEST_QW4_FIX_FINAL_HC) != 0;
+    const int flag_raw_t2    = (use_final_hc_only & SCAR_TEST_QW4_FIX_RAW_F16_T2) != 0;
+    const int flag_bad_qkv   = (use_final_hc_only & SCAR_TEST_QW4_FIX_BAD_RAW_F16_QKV) != 0;
+    const int flag_bad_nan   = (use_final_hc_only & SCAR_TEST_QW4_FIX_BAD_NAN_F16) != 0;
     const int flag_split_moe = (use_final_hc_only & SCAR_TEST_QW4_FIX_SPLIT_MOE_BLOB) != 0;
-    const uint32_t D = 64u, V = 128u, HC = 4u, HC_LR = 16u;
+    const int flag_no_hcn    = (use_final_hc_only & SCAR_TEST_QW4_FIX_NO_HC_NO_NORM) != 0;
+    const uint32_t D = 64u, V = 128u, HC = flag_no_hcn ? 1u : 4u, HC_LR = 16u;
     const uint32_t E = include_moe ? 4u : 0u;
     const uint32_t K = include_moe ? ((top_k_override > 0u && top_k_override <= 4u) ? top_k_override : 2u) : 0u;
     const uint32_t INTER = (moe_inter_override >= 64u && (moe_inter_override & 63u) == 0u) ? moe_inter_override : 64u;
@@ -257,8 +260,8 @@ static inline int scar_test_qw4_build_full_fixture_custom(
     } else {
         dn_a_rc = scar_test_qw4_append_mat_t2(&wr, 0u, SCAR_QW4_SUB_DN_IN_A, 2u, D, SCAR_SCI2D_CODEC_D4_VQ4, 0, 0u, 0, 0u, 23u, 0.1f, flag_raw_t2);
     }
-    if (scar_test_qw4_append_f32(&wr, 0u, SCAR_QW4_SUB_INPUT_NORM, D, 0.1f) != 0 ||
-        scar_test_qw4_append_f32(&wr, 0u, SCAR_QW4_SUB_POST_ATTN_NORM, D, 0.1f) != 0 ||
+    if ((!flag_no_hcn && scar_test_qw4_append_f32(&wr, 0u, SCAR_QW4_SUB_INPUT_NORM, D, 0.1f) != 0) ||
+        (!flag_no_hcn && scar_test_qw4_append_f32(&wr, 0u, SCAR_QW4_SUB_POST_ATTN_NORM, D, 0.1f) != 0) ||
         (flag_bad_qkv
             ? scar_test_qw4_append_f16(&wr, 0u, SCAR_QW4_SUB_DN_IN_QKV, 2u * D, D, 21u, 0.2f)
             : scar_test_qw4_append_mat_t2(&wr, 0u, SCAR_QW4_SUB_DN_IN_QKV, 2u * D, D, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 2u, 0, 0u, 21u, 0.2f, flag_raw_t2)) != 0 ||
@@ -278,8 +281,8 @@ static inline int scar_test_qw4_build_full_fixture_custom(
     const int64_t ple_mults[3] = { 1315423911LL, 2654435761LL, 1000003LL };
     const int64_t ple_hoff[4]  = { 0LL, 16LL, 32LL, 48LL };
     const int64_t ple_hvoc[4]  = { 16LL, 16LL, 16LL, 16LL };
-    if (scar_test_qw4_append_f32(&wr, 1u, SCAR_QW4_SUB_INPUT_NORM, D, 0.1f) != 0 ||
-        scar_test_qw4_append_f32(&wr, 1u, SCAR_QW4_SUB_POST_ATTN_NORM, D, 0.1f) != 0 ||
+    if ((!flag_no_hcn && scar_test_qw4_append_f32(&wr, 1u, SCAR_QW4_SUB_INPUT_NORM, D, 0.1f) != 0) ||
+        (!flag_no_hcn && scar_test_qw4_append_f32(&wr, 1u, SCAR_QW4_SUB_POST_ATTN_NORM, D, 0.1f) != 0) ||
         scar_test_qw4_append_mat(&wr, 1u, SCAR_QW4_SUB_PLE_KEY_PROJ, HC * D, ENG_DIM, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 0u, 0, 0u, 30u, 0.15f) != 0 ||
         scar_test_qw4_append_mat(&wr, 1u, SCAR_QW4_SUB_PLE_VALUE_PROJ, D, ENG_DIM, SCAR_SCI2D_CODEC_GOSSET_E8, 1, 0u, 0, 0u, 31u, 0.15f) != 0 ||
         scar_test_qw4_append_f32(&wr, 1u, SCAR_QW4_SUB_PLE_NORM_KEY, HC * D, 0.1f) != 0 ||
@@ -306,16 +309,17 @@ static inline int scar_test_qw4_build_full_fixture_custom(
         return -1;
     }
 
-    /* Hyper-Connections (hc_count=4) + optional MoE on both layers */
+    /* Hyper-Connections (hc_count=4 unless flag_no_hcn) + optional MoE on both layers */
     for (uint32_t l = 0u; l < NUM_LAYERS; ++l) {
-        if (scar_test_qw4_append_f32(&wr, l, SCAR_QW4_SUB_HC_ATTN_NORM, HC * D, 0.1f) != 0 ||
-            scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_ATTN_DOWN, HC_LR, HC * D, 40u + l * 10u, 0.1f) != 0 ||
-            scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_ATTN_UP, HC * D, HC_LR, 41u + l * 10u, 0.1f) != 0 ||
-            scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_ATTN_INJECT, HC, HC * D, 42u + l * 10u, 0.1f) != 0 ||
-            scar_test_qw4_append_f32(&wr, l, SCAR_QW4_SUB_HC_MLP_NORM, HC * D, 0.1f) != 0 ||
-            scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_MLP_DOWN, HC_LR, HC * D, 43u + l * 10u, 0.1f) != 0 ||
-            scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_MLP_UP, HC * D, HC_LR, 44u + l * 10u, 0.1f) != 0 ||
-            scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_MLP_INJECT, HC, HC * D, 45u + l * 10u, 0.1f) != 0) {
+        if (!flag_no_hcn &&
+            (scar_test_qw4_append_f32(&wr, l, SCAR_QW4_SUB_HC_ATTN_NORM, HC * D, 0.1f) != 0 ||
+             scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_ATTN_DOWN, HC_LR, HC * D, 40u + l * 10u, 0.1f) != 0 ||
+             scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_ATTN_UP, HC * D, HC_LR, 41u + l * 10u, 0.1f) != 0 ||
+             scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_ATTN_INJECT, HC, HC * D, 42u + l * 10u, 0.1f) != 0 ||
+             scar_test_qw4_append_f32(&wr, l, SCAR_QW4_SUB_HC_MLP_NORM, HC * D, 0.1f) != 0 ||
+             scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_MLP_DOWN, HC_LR, HC * D, 43u + l * 10u, 0.1f) != 0 ||
+             scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_MLP_UP, HC * D, HC_LR, 44u + l * 10u, 0.1f) != 0 ||
+             scar_test_qw4_append_f16(&wr, l, SCAR_QW4_SUB_HC_MLP_INJECT, HC, HC * D, 45u + l * 10u, 0.1f) != 0)) {
             scar_qw4_writer_abort(&wr);
             return -1;
         }

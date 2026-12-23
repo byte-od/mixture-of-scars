@@ -1,6 +1,6 @@
 # Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`137` Estado 1 + `29` Estado 2 = `166` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`137` Estado 1 + `30` Estado 2 = `167` símbolos (`0` Estado 3)**
 
 ## Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
@@ -154,6 +154,7 @@
 | `fits_parse_hdu` | `native/src/physics/scar_physics_io.c` | `native/include/scar_physics_lab.h` (parser de HDU FITS 4.0 Primary + MEF local a `scar_physics_io.c`) |
 | `scar_canonical_eval_print_summary` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (`1×` em `scar_train_main.cu`; promover para Estado 1 no 2º chamador) |
 | `SCAR_TEST_QW4_FIX_SPLIT_MOE_BLOB` | `native/tests/scar_qw4_test_fixture.h` | Já em `scar_qw4_test_fixture.h` (bitmask `16`: empacota `MOESLAB1` não-contíguo `gate_up` antes de `down` para exercitar Split-Blob `pread` em Gate 27n; promover para Estado 1 no 2º consumidor) |
+| `SCAR_TEST_QW4_FIX_NO_HC_NO_NORM` | `native/tests/scar_qw4_test_fixture.h` | Já em `scar_qw4_test_fixture.h` (bitmask `32`: omite `HC` + `INPUT_NORM` + `POST_ATTN_NORM` para exercitar `norm_in == d_batch_h_state @ norm_in_off > 0` em Gate 27v; promover para Estado 1 no 2º consumidor) |
 | `scar_cli_parse_f64_nonneg` | `native/include/scar_cli_args.h` | Já em `scar_cli_args.h` (`1×` em `scar_cli.c` via `cli_parse_common_sci_flag` compartilhado por `compress` e `bench-file`; promover para Estado 1 no 2º chamador) |
 | `SCAR_BENCH_MAX_ELEMS` | `native/tools/scar_physics_bench.c` | `native/include/scar_cli_args.h` (teto `67108864u` de elementos em `codec-bench`/`gather-bench`, `2×` local em `scar_physics_bench.c`) |
 | `bench_ligo_detector` | `native/tools/scar_physics_bench.c` | `native/include/scar_physics_lab.h` (se surgir 2ª ferramenta de benchmark físico; parametrizado por janela de merger para GW150914/GW230529/GW200129) |

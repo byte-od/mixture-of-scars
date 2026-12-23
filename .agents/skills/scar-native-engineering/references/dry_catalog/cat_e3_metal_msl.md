@@ -1,6 +1,6 @@
 # Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`119` Estado 1 + `69` Estado 2 = `188` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`119` Estado 1 + `71` Estado 2 = `190` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
@@ -199,6 +199,8 @@
 | `qw4_metal_post_load_state_cleanup` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (helper único pós-`load_state_{mem,file}` zerando `d_h_state`, `sc_biorth_ginv` e `sc_drain_*` com higiene GDPR, `2×` local em `scar_qw4_metal.mm`, Wave B3/D1) |
 | `qw4_metal_clear_drain_ring` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (zeroização GDPR de `sc_drain_buf`/`sc_drain_meta` no anchor, local em `scar_qw4_metal.mm`, Wave D1) |
 | `qw4_metal_refresh_uscar_hdr` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (coerência CRC32 de `eng->uscar_hdr` pós-mutação `MAP_SHARED`, local em `scar_qw4_metal.mm`, Wave D1) |
+| `qw4_metal_encode_layer_batch` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (encoder único de micro-chunk `B_m <= 128` por camada com `h_off`/`sub_in_off`/`norm_in_off` e `Qw4PrefillCbState`, local em `scar_qw4_metal.mm`, Wave 2E-3) |
+| `qw4_metal_prefill_super_chunk` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (orquestrador Layer-First super-chunked `S <= 2048` com soft-pin `pinned_layer_idx` S3-FIFO e `0.0-ULP`, local em `scar_qw4_metal.mm`, Wave 2E-3) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**
