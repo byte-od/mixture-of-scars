@@ -723,7 +723,7 @@ struct ScarQw4MetalEngine {
     id<MTLBuffer>         d_work_c    = nil; /* [B_max * max_work_dim] */
     id<MTLBuffer>         d_work_d    = nil; /* [B_max * max_work_dim] */
     id<MTLBuffer>         d_work_e    = nil; /* [B_max * max_work_dim] */
-    id<MTLBuffer>         d_work_sc   = nil; /* [D + 3*max_sc_kv_out + max_sc_n_kv + max_sc_n_kv * biorth_slots^2] */
+    id<MTLBuffer>         d_work_sc   = nil; /* [D + 3*max_sc_kv_out + 2*max_sc_n_kv + max_sc_n_kv * b_sub^2] */
     id<MTLBuffer>         d_uscar_tmp = nil; /* [B_max * D] */
     id<MTLBuffer>         d_uscar_hits = nil; /* 32B: [0] last-step hits, [4] (@16B) prefill non-last hits */
     id<MTLBuffer>         d_engram_cat = nil; /* [B_max * max_e_dim] */
@@ -3360,12 +3360,8 @@ int scar_qw4_metal_open(
                 if (cur_ord == anchor_ord) {
                     eng->uscar_anchor_layer = l;
                     if (eng->has_uscar) {
-                        size_t rec_floats = (size_t)scar_core_qw4_rrr_drain_rec_floats(ly.qsa_hd);
-                        size_t dr_slots = 0u, dr_sz = 0u, dm_sz = 0u;
-                        if (scar_checked_mul_sz((size_t)ly.qsa_n_kv, (size_t)SCAR_QW4_RRR_DRAIN_RING_CAP, &dr_slots) != 0 ||
-                            scar_checked_mul3_sz(dr_slots, rec_floats, sizeof(float), &dr_sz) != 0 ||
-                            scar_checked_mul_sz((size_t)ly.qsa_n_kv, sizeof(uint32_t), &dm_sz) != 0 ||
-                            dr_sz > max_sc_buf || dm_sz > max_sc_buf) {
+                        size_t dr_sz = 0u, dm_sz = 0u;
+                        if (scar_qw4_calc_drain_ring_sizes(ly.qsa_n_kv, ly.qsa_hd, max_sc_buf, &dr_sz, &dm_sz) != 0) {
                             goto fail;
                         }
                         ly.sc_drain_buf  = [eng->device newBufferWithLength:(NSUInteger)dr_sz options:shr];
@@ -3474,18 +3470,8 @@ int scar_qw4_metal_open(
         eng->d_work_e  = alloc_scratch(sz_wk);
         const uint32_t sc_kb   = (cfg.biorth_buckets > 0u) ? cfg.biorth_buckets : 1u;
         const uint32_t sc_bsub = (cfg.biorth_slots > 0u) ? (cfg.biorth_slots / sc_kb) : 0u;
-        size_t sc_bmax_sq = 0u, sc_dl_elems = 0u, sc_work_elems = 0u, sc_work_bytes = 0u;
-        size_t sc_kv3 = 0u;
-        if (scar_checked_mul_sz((size_t)sc_bsub, (size_t)sc_bsub, &sc_bmax_sq) != 0 ||
-            scar_checked_mul_sz((size_t)max_sc_n_kv, sc_bmax_sq, &sc_dl_elems) != 0 ||
-            scar_checked_mul_sz(3u, (size_t)max_sc_kv_out, &sc_kv3) != 0) {
-            goto fail;
-        }
-        sc_work_elems = (size_t)D;
-        if (scar_checked_add_sz(sc_work_elems, sc_kv3, &sc_work_elems) != 0 ||
-            scar_checked_add_sz(sc_work_elems, (size_t)max_sc_n_kv, &sc_work_elems) != 0 ||
-            scar_checked_add_sz(sc_work_elems, sc_dl_elems, &sc_work_elems) != 0 ||
-            scar_checked_mul_sz(sc_work_elems, sizeof(float), &sc_work_bytes) != 0) {
+        size_t sc_work_bytes = 0u;
+        if (scar_qw4_calc_work_sc_bytes(D, max_sc_kv_out, max_sc_n_kv, sc_bsub, 1, &sc_work_bytes) != 0) {
             goto fail;
         }
         eng->d_work_sc    = alloc_scratch(sc_work_bytes);
@@ -4390,7 +4376,7 @@ static void qw4_encode_scache_mh_step(
     NSUInteger uscar_hit_off
 ) {
     const bool want_capture = is_anchor_layer && (eng->d_cap_qy != nil);
-    const bool want_qu      = eng->has_uscar && (!mute_uscar || want_capture);
+    const bool want_qu      = eng->has_uscar && is_anchor_layer && (!mute_uscar || want_capture);
     const bool want_drain   = eng->has_uscar && !mute_uscar && is_anchor_layer && (ly.sc_drain_buf != nil) && (ly.sc_drain_meta != nil);
     const uint32_t nb       = (eng->cfg.num_ring_banks > 0u) ? eng->cfg.num_ring_banks : 1u;
     const uint32_t wb       = (nb >= 2u) ? scar_qw4_step_flags_route_bank(step_flags) : 0u;
@@ -4517,7 +4503,7 @@ static void qw4_encode_scache_mh_step(
         eng->cap_step_counter++;
     }
 
-    if (eng->has_uscar && !mute_uscar) {
+    if (eng->has_uscar && is_anchor_layer && !mute_uscar) {
         ScarGpuUscarQueryParams up = {};
         up.n_rows               = 1u;
         up.d_world              = eng->uscar_hdr.d_world;
@@ -4646,34 +4632,17 @@ static void qw4_populate_step_metrics(
     for (const Qw4MtlLayer& ly : eng->layers) {
         if (ly.has_scache && ly.sc_meta_buf != nil) {
             const uint32_t* lm = static_cast<const uint32_t*>([ly.sc_meta_buf contents]);
-            float iv = scar_bits_to_f32(lm[SCAR_QW4_SC_META_INNOV_IDX]);
-            innov_sum += (double)iv;
+            innov_sum += (double)scar_bits_to_f32(lm[SCAR_QW4_SC_META_INNOV_IDX]);
             innov_cnt++;
         }
     }
-    if (skip_readout) {
-        out_metrics->chosen_token  = SCAR_QW4_VACUUM_TOKEN_SENTINEL;
-        out_metrics->is_vacuum     = 0u;
-        out_metrics->support_size  = 0u;
-        out_metrics->max_prob      = 0.0f;
-        out_metrics->cap_margin_m8 = 0.0f;
-    } else {
-        const uint32_t* sm = static_cast<const uint32_t*>([eng->d_sample_meta contents]);
-        out_metrics->chosen_token  = sm[0];
-        out_metrics->is_vacuum     = sm[1];
-        out_metrics->support_size  = sm[2];
-        out_metrics->max_prob      = scar_bits_to_f32(sm[3]);
-        out_metrics->cap_margin_m8 = scar_bits_to_f32(sm[4]);
-    }
-    const uint32_t* uh = static_cast<const uint32_t*>([eng->d_uscar_hits contents]);
-    out_metrics->uscar_hits         = uh[SCAR_QW4_HIT_BUF_USCAR_OFF];
-    out_metrics->scache_innovation  = (innov_cnt > 0u) ? (float)(innov_sum / (double)innov_cnt) : 0.0f;
-    out_metrics->state_bytes        = eng->state_bytes;
-    out_metrics->delta_bytes        = (int64_t)eng->state_bytes - (int64_t)eng->init_state_bytes;
-    out_metrics->step_idx           = reported_step_idx;
-    out_metrics->batch_uscar_hits   = (uint64_t)uh[SCAR_QW4_HIT_BUF_USCAR_OFF] +
-                                      (uint64_t)uh[SCAR_QW4_HIT_BUF_STRIDE + SCAR_QW4_HIT_BUF_USCAR_OFF];
-    out_metrics->hier_pruned_blocks = uh[SCAR_QW4_HIT_BUF_PRUNED_OFF];
+    const uint32_t* sm = (!skip_readout && eng->d_sample_meta != nil)
+        ? static_cast<const uint32_t*>([eng->d_sample_meta contents]) : nullptr;
+    const uint32_t* uh = (eng->d_uscar_hits != nil)
+        ? static_cast<const uint32_t*>([eng->d_uscar_hits contents]) : nullptr;
+    scar_qw4_populate_gpu_step_metrics(
+        skip_readout ? 1 : 0, sm, uh, innov_sum, innov_cnt,
+        eng->state_bytes, eng->init_state_bytes, reported_step_idx, out_metrics);
 }
 
 int scar_qw4_metal_step_token_ex(
@@ -4891,7 +4860,7 @@ int scar_qw4_metal_step_token_ex(
                         ep.dim       = ly.qsa_o_in;
                         ep.group_dim = D;
                         ep.mode      = SCAR_QW4_ELEM_MODE_SCACHE_FINISH;
-                        ep.aux0      = (eng->has_uscar && !mute_uscar) ? 1u : 0u;
+                        ep.aux0      = (eng->has_uscar && is_anc && !mute_uscar) ? 1u : 0u;
                         ep.aux1      = ly.qsa_has_gate;
                         NSUInteger e_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
                         [enc setComputePipelineState:eng->pso_elem_op];
@@ -5436,7 +5405,7 @@ static int qw4_metal_prefill_chunk(
                         ep.dim       = ly.qsa_o_in;
                         ep.group_dim = D;
                         ep.mode      = SCAR_QW4_ELEM_MODE_SCACHE_FINISH;
-                        ep.aux0      = (eng->has_uscar && !mute_uscar) ? 1u : 0u;
+                        ep.aux0      = (eng->has_uscar && is_anc && !mute_uscar) ? 1u : 0u;
                         ep.aux1      = ly.qsa_has_gate;
                         NSUInteger e_tg = scar_metal_clamped_tg_256(eng->pso_elem_op);
                         [enc setComputePipelineState:eng->pso_elem_op];

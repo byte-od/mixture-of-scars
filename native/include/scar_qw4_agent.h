@@ -540,7 +540,7 @@ int scar_qw4_parse_uscar_wipe_request_json(
 
 /* Wave D1: Strictly parses POST /v1/scar/uscar/remember JSON body:
  * {"cartridge_hash":"0x..."|u64, "text":"...", "rank"?:1..16, "kappa"?:-0.5..0.99, "ridge_lambda"?:1e-5..10.0}.
- * Rejects 0ULL and reserved auto-RRR drain hash range [SCAR_QW4_RRR_DRAIN_HASH_BASE..+7]. */
+ * Rejects 0ULL and reserved auto-RRR drain hash range [SCAR_QW4_RRR_DRAIN_HASH_BASE..+63]. */
 typedef struct {
     uint64_t cartridge_hash;
     char*    text;

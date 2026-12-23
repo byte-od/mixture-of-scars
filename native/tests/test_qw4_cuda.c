@@ -293,6 +293,10 @@ static void test_gate_c2_to_c7_e2e(void) {
             C_CHECK(scar_qw4_cuda_gdpr_wipe_0x00(gpu, h2) == 0, "C6: gdpr_wipe_0x00 remembered cartridge");
             if (drc == 1 && dhash != 0ULL) {
                 C_CHECK(scar_qw4_cuda_gdpr_wipe_0x00(gpu, dhash) == 0, "C6: gdpr_wipe_0x00 drained cartridge");
+                for (uint64_t rri = 0ULL; rri < (uint64_t)SCAR_QW4_RRR_DRAIN_RING_HASHES; ++rri) {
+                    uint64_t rh = SCAR_QW4_RRR_DRAIN_HASH_BASE + rri;
+                    if (rh != dhash) (void)scar_qw4_cuda_gdpr_wipe_0x00(gpu, rh);
+                }
             }
             UScarStatsV2 ust;
             C_CHECK(scar_qw4_cuda_uscar_get_stats(gpu, &ust) == 0 && ust.active_cartridges == 0u,

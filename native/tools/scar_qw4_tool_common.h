@@ -122,8 +122,9 @@ static inline int scar_qw4_tool_parse_common_opt(
                                        1u, SCAR_QW4_MAX_BIORTH_BUCKETS, &o->cfg.biorth_buckets) != 0) {
             return -1;
         }
-        if (o->cfg.biorth_buckets != 1u && o->cfg.biorth_buckets != 2u && o->cfg.biorth_buckets != 4u) {
-            fprintf(stderr, "%s --biorth-buckets must be 1, 2, or 4 (got %u)\n", prog_tag, o->cfg.biorth_buckets);
+        if (o->cfg.biorth_buckets != 1u && o->cfg.biorth_buckets != 2u &&
+            o->cfg.biorth_buckets != 4u && o->cfg.biorth_buckets != 8u) {
+            fprintf(stderr, "%s --biorth-buckets must be 1, 2, 4, or 8 (got %u)\n", prog_tag, o->cfg.biorth_buckets);
             return -1;
         }
         return 1;

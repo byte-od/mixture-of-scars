@@ -691,6 +691,108 @@ static inline void scar_qw4_hier_rebuild_all_host(
     }
 }
 
+/* Wave 2E-2 DRY: Single-source overflow-safe anchor Biorth -> .uscar v2 drain ring sizing
+ * (shared across C99 CPU open/clear, Apple Metal open, NVIDIA CUDA open, and scar_qw4_drain_biorth_ring_to_uscar). */
+static inline int scar_qw4_calc_drain_ring_sizes(
+    uint32_t n_kv,
+    uint32_t hd,
+    size_t max_single_buf,
+    size_t* out_buf_bytes,
+    size_t* out_meta_bytes
+) {
+    if (out_buf_bytes != NULL)  *out_buf_bytes  = 0u;
+    if (out_meta_bytes != NULL) *out_meta_bytes = 0u;
+    if (n_kv == 0u || hd == 0u || hd > SCAR_QW4_MAX_HEAD_DIM ||
+        out_buf_bytes == NULL || out_meta_bytes == NULL) {
+        return -1;
+    }
+    const size_t rec_floats = (size_t)scar_core_qw4_rrr_drain_rec_floats(hd);
+    size_t dr_slots = 0u, buf_sz = 0u, meta_sz = 0u;
+    if (scar_checked_mul_sz((size_t)n_kv, (size_t)SCAR_QW4_RRR_DRAIN_RING_CAP, &dr_slots) != 0 ||
+        scar_checked_mul3_sz(dr_slots, rec_floats, sizeof(float), &buf_sz) != 0 ||
+        scar_checked_mul_sz((size_t)n_kv, sizeof(uint32_t), &meta_sz) != 0) {
+        return -1;
+    }
+    if (max_single_buf > 0u && (buf_sz > max_single_buf || meta_sz > max_single_buf)) {
+        return -1;
+    }
+    *out_buf_bytes  = buf_sz;
+    *out_meta_bytes = meta_sz;
+    return 0;
+}
+
+/* Wave 2E-2 DRY: Single-source GPU d_work_sc layout sizing shared by Apple Metal (include_f32_chol_L=1) & NVIDIA CUDA (0).
+ * Layout: [qu_D(D) | k_phase0(kv_out) | k_old_rot(kv_out) | v_old_stash(kv_out) | s_attn_stash(n_kv) | surp_stash(n_kv) | (optional d_L_h)]. */
+static inline int scar_qw4_calc_work_sc_bytes(
+    uint32_t d_model,
+    uint32_t max_sc_kv_out,
+    uint32_t max_sc_n_kv,
+    uint32_t b_sub,
+    int include_f32_chol_L,
+    size_t* out_bytes
+) {
+    if (out_bytes != NULL) *out_bytes = 0u;
+    if (d_model == 0u || out_bytes == NULL) return -1;
+    size_t sc_kv3 = 0u, sc_nkv2 = 0u, sc_dl_elems = 0u, elems = (size_t)d_model, bytes = 0u;
+    if (scar_checked_mul_sz(3u, (size_t)max_sc_kv_out, &sc_kv3) != 0 ||
+        scar_checked_mul_sz(2u, (size_t)max_sc_n_kv, &sc_nkv2) != 0) {
+        return -1;
+    }
+    if (include_f32_chol_L != 0) {
+        size_t bsub_sq = 0u;
+        if (scar_checked_mul_sz((size_t)b_sub, (size_t)b_sub, &bsub_sq) != 0 ||
+            scar_checked_mul_sz((size_t)max_sc_n_kv, bsub_sq, &sc_dl_elems) != 0) {
+            return -1;
+        }
+    }
+    if (scar_checked_add_sz(elems, sc_kv3, &elems) != 0 ||
+        scar_checked_add_sz(elems, sc_nkv2, &elems) != 0 ||
+        scar_checked_add_sz(elems, sc_dl_elems, &elems) != 0 ||
+        scar_checked_mul_sz(elems, sizeof(float), &bytes) != 0) {
+        return -1;
+    }
+    *out_bytes = bytes;
+    return 0;
+}
+
+/* Wave 2E-2 DRY: Single-source ScarQw4StepMetrics population from GPU telemetry buffers (shared by Apple Metal & NVIDIA CUDA). */
+static inline void scar_qw4_populate_gpu_step_metrics(
+    int skip_readout,
+    const uint32_t* sample_meta_opt,
+    const uint32_t* hit_buf,
+    double innov_sum,
+    uint32_t innov_cnt,
+    uint64_t state_bytes,
+    uint64_t init_state_bytes,
+    uint64_t reported_step_idx,
+    ScarQw4StepMetrics* out_metrics
+) {
+    if (out_metrics == NULL) return;
+    if (skip_readout != 0 || sample_meta_opt == NULL) {
+        out_metrics->chosen_token  = SCAR_QW4_VACUUM_TOKEN_SENTINEL;
+        out_metrics->is_vacuum     = 0u;
+        out_metrics->support_size  = 0u;
+        out_metrics->max_prob      = 0.0f;
+        out_metrics->cap_margin_m8 = 0.0f;
+    } else {
+        out_metrics->chosen_token  = sample_meta_opt[0];
+        out_metrics->is_vacuum     = sample_meta_opt[1];
+        out_metrics->support_size  = sample_meta_opt[2];
+        out_metrics->max_prob      = scar_bits_to_f32(sample_meta_opt[3]);
+        out_metrics->cap_margin_m8 = scar_bits_to_f32(sample_meta_opt[4]);
+    }
+    uint32_t h_cur  = (hit_buf != NULL) ? hit_buf[SCAR_QW4_HIT_BUF_USCAR_OFF] : 0u;
+    uint32_t h_acc  = (hit_buf != NULL) ? hit_buf[SCAR_QW4_HIT_BUF_STRIDE + SCAR_QW4_HIT_BUF_USCAR_OFF] : 0u;
+    uint32_t pruned = (hit_buf != NULL) ? hit_buf[SCAR_QW4_HIT_BUF_PRUNED_OFF] : 0u;
+    out_metrics->uscar_hits         = h_cur;
+    out_metrics->scache_innovation  = (innov_cnt > 0u) ? (float)(innov_sum / (double)innov_cnt) : 0.0f;
+    out_metrics->state_bytes        = state_bytes;
+    out_metrics->delta_bytes        = (int64_t)state_bytes - (int64_t)init_state_bytes;
+    out_metrics->step_idx           = reported_step_idx;
+    out_metrics->batch_uscar_hits   = (uint64_t)h_cur + (uint64_t)h_acc;
+    out_metrics->hier_pruned_blocks = pruned;
+}
+
 #ifdef __cplusplus
 }
 #endif

@@ -80,7 +80,7 @@ static void serve_print_usage(void) {
         "  --ring-elastic          Enable 2-Zone Elastic Bank-0 retention (protected 25%% tail + attn head)\n"
         "  --hier-prune            Enable 2-Level MasterCtrlRing exact 0.0-ULP Cauchy-Schwarz block pruning\n"
         "  --biorth-slots <4..512> Biorthogonal dual-wheel total slots (default: 256)\n"
-        "  --biorth-buckets <1|2|4> Walsh-Rademacher orthogonal Biorth buckets (default: 1)\n"
+        "  --biorth-buckets <1|2|4|8> Walsh-Rademacher orthogonal Biorth buckets (default: 1)\n"
         "  --sink-len <0..8>       Pinned attention sink slots (default: 4)\n"
         "  --sal-decay <float>     Biorth/Ring salience decay in [0.9,0.99999] (default: 0.9995)\n"
         "  --surp-thresh <float>   Biorth admission surprise threshold in [0,1] (default: 0.05)\n"
@@ -1738,21 +1738,21 @@ static void* serve_selftest_client_thread(void* arg) {
     }
 
     if (ca->phase == 3) {
-        /* Phase 3 (Step 2C): Live --auto-rrr post-turn Biorth -> .uscar v2 drain + stats + GDPR 0x00 wipe */
-        char txt3[320];
+        /* Phase 3 (Step 2C/2E-2): Live --auto-rrr post-turn Biorth -> .uscar v2 multi-window drain + stats + GDPR 0x00 wipe */
+        char txt3[1088];
         uint64_t seed3 = 0x2C5CA4123456789BULL;
-        for (size_t k = 0u; k < 280u; ++k) {
+        for (size_t k = 0u; k < 1024u; ++k) {
             seed3 = scar_core_splitmix64(seed3 + (uint64_t)k + 1ULL);
             uint32_t ch = 0x23u + (uint32_t)(seed3 % 91u);
             if (ch == '\\') ch = '_';
             txt3[k] = (char)ch;
         }
-        txt3[280] = '\0';
-        char body3[1024];
+        txt3[1024] = '\0';
+        char body3[1536];
         int bl3 = snprintf(body3, sizeof(body3),
                            "{\"messages\":[{\"role\":\"user\",\"content\":\"%s\"}],\"max_tokens\":2,\"stream\":false}",
                            txt3);
-        char req3[1536];
+        char req3[2048];
         if (bl3 <= 0 || (size_t)bl3 >= sizeof(body3)) { ca->done = 1; return NULL; }
         (void)snprintf(req3, sizeof(req3),
                        "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
@@ -1767,26 +1767,44 @@ static void* serve_selftest_client_thread(void* arg) {
         if (st_http_roundtrip(ca->port, "GET /v1/scar/uscar/stats HTTP/1.1\r\nHost: localhost\r\n\r\n", resp, sizeof(resp)) != 0 ||
             strstr(resp, "200 OK") == NULL ||
             strstr(resp, "\"uscar_drain_mints\":1") == NULL ||
-            strstr(resp, "\"active_cartridges\":1") == NULL ||
-            strstr(resp, "\"last_drain_hash\":\"0x5252524452414940\"") == NULL ||
+            strstr(resp, "\"active_cartridges\":0") != NULL ||
+            strstr(resp, "\"last_drain_hash\":\"0x52525244524149") == NULL ||
             strstr(resp, "\"last_drain_obs\":0") != NULL ||
             strstr(resp, "\"delta_bytes\":0") == NULL) {
             fprintf(stderr, "scar-qw4-serve --self-test: Phase 3 auto-rrr stats failed: %s\n", resp);
             ca->done = 1;
             return NULL;
         }
-        const char* w_dr = "{\"cartridge_hash\":\"0x5252524452414940\"}";
-        char req_w3[512];
-        (void)snprintf(req_w3, sizeof(req_w3),
-                       "POST /v1/scar/uscar/wipe HTTP/1.1\r\nHost: localhost\r\n"
-                       "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
-                       strlen(w_dr), w_dr);
-        if (st_http_roundtrip(ca->port, req_w3, resp, sizeof(resp)) != 0 ||
-            strstr(resp, "200 OK") == NULL || strstr(resp, "\"status\":\"wiped\"") == NULL ||
-            strstr(resp, "\"delta_bytes\":0") == NULL) {
-            fprintf(stderr, "scar-qw4-serve --self-test: Phase 3 GDPR wipe of drained hash failed: %s\n", resp);
+        const char* hp = strstr(resp, "\"last_drain_hash\":\"0x");
+        unsigned long long last_h_ull = 0ULL;
+        if (hp == NULL || sscanf(hp + 21, "%16llx", &last_h_ull) != 1) {
+            fprintf(stderr, "scar-qw4-serve --self-test: Phase 3 invalid last_drain_hash: %s\n", resp);
             ca->done = 1;
             return NULL;
+        }
+        uint64_t last_h = (uint64_t)last_h_ull;
+        if ((last_h & SCAR_QW4_RRR_DRAIN_HASH_MASK) != SCAR_QW4_RRR_DRAIN_HASH_BASE) {
+            fprintf(stderr, "scar-qw4-serve --self-test: Phase 3 out-of-range last_drain_hash: %s\n", resp);
+            ca->done = 1;
+            return NULL;
+        }
+        for (uint64_t wh = SCAR_QW4_RRR_DRAIN_HASH_BASE; wh <= last_h; ++wh) {
+            char w_dr[96];
+            int wl = snprintf(w_dr, sizeof(w_dr), "{\"cartridge_hash\":\"0x%016llx\"}", (unsigned long long)wh);
+            char req_w3[512];
+            if (wl <= 0 || (size_t)wl >= sizeof(w_dr)) { ca->done = 1; return NULL; }
+            (void)snprintf(req_w3, sizeof(req_w3),
+                           "POST /v1/scar/uscar/wipe HTTP/1.1\r\nHost: localhost\r\n"
+                           "Content-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+                           wl, w_dr);
+            if (st_http_roundtrip(ca->port, req_w3, resp, sizeof(resp)) != 0 ||
+                strstr(resp, "200 OK") == NULL || strstr(resp, "\"status\":\"wiped\"") == NULL ||
+                strstr(resp, "\"delta_bytes\":0") == NULL) {
+                fprintf(stderr, "scar-qw4-serve --self-test: Phase 3 GDPR wipe of drained hash 0x%016llx failed: %s\n",
+                        (unsigned long long)wh, resp);
+                ca->done = 1;
+                return NULL;
+            }
         }
         if (st_http_roundtrip(ca->port, "GET /v1/scar/uscar/stats HTTP/1.1\r\nHost: localhost\r\n\r\n", resp, sizeof(resp)) != 0 ||
             strstr(resp, "200 OK") == NULL || strstr(resp, "\"active_cartridges\":0") == NULL ||

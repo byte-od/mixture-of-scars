@@ -313,7 +313,7 @@ static void qw4_print_usage(void) {
         "  --bpe <path>             Optional SCARBPE1 binary tokenizer (zero JSON)\n"
         "  --uscar <path>           Optional .uscar v2 associative cartridge store\n"
         "  --uscar-create           Create empty .uscar v2 at --uscar if missing (Law-10 O_EXCL)\n"
-        "  --auto-rrr               Drain BiorthogonalDualWheel -> .uscar v2 on clean exit (opt-in)\n"
+        "  --auto-rrr               Drain Biorth -> .uscar v2 every 2048 prefill toks & on exit (opt-in)\n"
         "  --no-auto-rrr            Disable automatic BiorthogonalDualWheel -> .uscar v2 drain (default)\n"
         "  --load-state <path>      Optional SCARQW4S O(1) state snapshot to load before stepping\n"
         "  --save-state <path>      Optional SCARQW4S O(1) state snapshot to save atomically on clean exit\n"
@@ -327,7 +327,7 @@ static void qw4_print_usage(void) {
         "  --ring-elastic           Enable 2-Zone Elastic Bank-0 retention (protected 25%% tail + attn head)\n"
         "  --hier-prune             Enable 2-Level MasterCtrlRing exact 0.0-ULP Cauchy-Schwarz block pruning\n"
         "  --biorth-slots <u32>     Per-KV-head BiorthogonalDualWheel total slots in [4,512] (default: 256)\n"
-        "  --biorth-buckets <1|2|4> Walsh-Rademacher orthogonal Biorth buckets (default: 1)\n"
+        "  --biorth-buckets <1|2|4|8> Walsh-Rademacher orthogonal Biorth buckets (default: 1)\n"
         "  --sink-len <u32>         Pinned attention sink slots in [0,8] (default: 4)\n"
         "  --sal-decay <f32>        Biorth/Ring salience decay in [0.9,0.99999] (default: 0.9995)\n"
         "  --surp-thresh <f32>      Biorth admission surprise threshold in [0,1] (default: 0.05)\n"
@@ -672,14 +672,17 @@ int main(int argc, char** argv) {
         ScarQw4StepMetrics last_m;
         memset(&last_m, 0, sizeof(last_m));
         double t_prefill0 = scar_monotonic_ms();
-        /* Wave C: Batched prefill for prompt[0..prompt_len-2] with SKIP_READOUT, then clear recent_tokens
-         * and readout final prompt token prompt[prompt_len-1] so generation-only --anti-loop & --max-tokens 0 match 100%. */
+        /* Wave C/2E-2: Batched prefill for prompt[0..prompt_len-2] with SKIP_READOUT; when --auto-rrr is active,
+         * chunk at SCAR_QW4_AUTO_RRR_PREFILL_STRIDE (2048) tokens and drain displaced Biorth facts into .uscar v2
+         * host-side between chunks (zero per-token GPU sync, zero ring saturation on 16K-64K+ prompts!). */
         if (prompt_len > 1u) {
             size_t prefix_done = 0u;
             const size_t prefix_total = prompt_len - 1u;
+            const int mid_prefill_rrr = (opts.auto_rrr_drain && info.has_uscar && te.ops.uscar_drain_biorth != NULL) ? 1 : 0;
+            const size_t chunk_cap = mid_prefill_rrr ? (size_t)SCAR_QW4_AUTO_RRR_PREFILL_STRIDE : 65536u;
             while (prefix_done < prefix_total) {
                 size_t rem = prefix_total - prefix_done;
-                uint32_t chunk_len = (rem > 65536u) ? 65536u : (uint32_t)rem;
+                uint32_t chunk_len = (rem > chunk_cap) ? (uint32_t)chunk_cap : (uint32_t)rem;
                 if (te.ops.prefill_tokens(te.ops.ctx, prompt_ids + prefix_done, chunk_len,
                                           SCAR_QW4_STEP_SKIP_READOUT, NULL, NULL) != 0) {
                     free(prompt_ids);
@@ -687,6 +690,24 @@ int main(int argc, char** argv) {
                     goto done;
                 }
                 prefix_done += (size_t)chunk_len;
+                if (mid_prefill_rrr &&
+                    (prefix_done < prefix_total || prefix_total >= (size_t)SCAR_QW4_AUTO_RRR_PREFILL_STRIDE)) {
+                    uint32_t mid_obs = 0u;
+                    uint64_t mid_hash = 0ULL;
+                    int mdrc = te.ops.uscar_drain_biorth(
+                        te.ops.ctx, SCAR_QW4_RRR_DRAIN_MIN_BATCH, &mid_obs, &mid_hash);
+                    if (mdrc < 0) {
+                        fprintf(stderr, "scar-qw4-infer: mid-prefill --auto-rrr Biorth -> .uscar v2 drain failed at tok %zu\n",
+                                prefix_done);
+                        free(prompt_ids);
+                        exit_code = 1;
+                        goto done;
+                    } else if (mdrc > 0) {
+                        printf("[scar-qw4-infer] auto_rrr_prefill_drain tok=%zu hash=0x%016llx obs=%u\n",
+                               prefix_done, (unsigned long long)mid_hash, mid_obs);
+                        (void)fflush(stdout);
+                    }
+                }
             }
         }
         /* Generation-only anti-loop: clear prompt-prefix history before sampling token #1 */

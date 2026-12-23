@@ -1,6 +1,6 @@
 # Categoria F3 — Motor Qwen4-SCache (`scar_qw4_engine.h`, `scar_qw4_internal.h`), Camada Agêntica (`scar_qw4_agent.h`) & Ferramentas
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`156` Estado 1 + `19` Estado 2 = `175` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`159` Estado 1 + `19` Estado 2 = `178` símbolos (`0` Estado 3)**
 
 ## Categoria F3 — Motor Qwen4-SCache (`scar_qw4_engine.h`, `scar_qw4_internal.h`), Camada Agêntica (`scar_qw4_agent.h`) & Ferramentas
 
@@ -163,6 +163,9 @@
 | `scar_qw4_hier_invalidate_bank_host` | `native/include/scar_qw4_internal.h` | C11 / C++20 | Invalidador O(1) de bolas `MasterCtrlRing` sobrepostas a um banco em `bank_clear_mask`/`bank_set_tag` (`C99` + `Metal UMA`, Wave 2D-4) |
 | `scar_qw4_hier_seal_block_host` | `native/include/scar_qw4_internal.h` | C11 / C++20 | Selador exato FP64 de bloco 32-slots `MasterCtrlRing` com guarda `ring_fp16` (`scar_qw4_internal.h` + `C99`, Wave 2D-4) |
 | `scar_qw4_hier_rebuild_all_host` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Reconstrutor lazy pós-`load_state` zerando resíduos `EPHEMERAL` e selando blocos cheios (`C99` + `Metal` + `CUDA`, Wave 2D-4) |
+| `scar_qw4_calc_drain_ring_sizes` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Calculadora overflow-safe única de tamanho do anel drain `Biorth -> .uscar v2` (`C99` + `Metal` + `CUDA` + `scar_qw4_containers.c` + Gate 37, Wave 2E-2) |
+| `scar_qw4_calc_work_sc_bytes` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Calculadora overflow-safe única de `d_work_sc` (incl. `s_attn_stash` + `surp_stash` + `d_L_h`; `Metal` + `CUDA`, Wave 2E-2) |
+| `scar_qw4_populate_gpu_step_metrics` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Preenchedor único de `ScarQw4StepMetrics` a partir dos buffers de telemetria GPU (`Metal` + `CUDA`, Wave 2E-2) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
