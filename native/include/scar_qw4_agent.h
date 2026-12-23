@@ -51,6 +51,7 @@ typedef struct {
     const char* backend_name;
     int      (*reset_state)(void* ctx);
     int      (*clear_recent_tokens)(void* ctx);
+    int      (*bank_clear_mask)(void* ctx, uint32_t bank_mask);
     int      (*get_info)(const void* ctx, ScarQw4ModelInfo* out_info);
     uint64_t (*state_bytes)(const void* ctx);
     const ScarBpeView* (*get_bpe)(const void* ctx);
@@ -80,6 +81,7 @@ int scar_qw4_backend_init_cpu(ScarQw4CpuEngine* eng, ScarQw4BackendOps* out_ops)
 /* Header-only Metal vtable wrappers so libscar_codec stays 100% free of Metal framework deps. */
 static inline int scar_qw4_mtl_wrap_reset(void* c) { return scar_qw4_metal_reset_state((ScarQw4MetalEngine*)c); }
 static inline int scar_qw4_mtl_wrap_clear_rec(void* c) { return scar_qw4_metal_clear_recent_tokens((ScarQw4MetalEngine*)c); }
+static inline int scar_qw4_mtl_wrap_bank_clr(void* c, uint32_t m) { return scar_qw4_metal_bank_clear_mask((ScarQw4MetalEngine*)c, m); }
 static inline int scar_qw4_mtl_wrap_info(const void* c, ScarQw4ModelInfo* i) { return scar_qw4_metal_get_info((const ScarQw4MetalEngine*)c, i); }
 static inline uint64_t scar_qw4_mtl_wrap_sbytes(const void* c) { return scar_qw4_metal_state_bytes((const ScarQw4MetalEngine*)c); }
 static inline const ScarBpeView* scar_qw4_mtl_wrap_bpe(const void* c) { return scar_qw4_metal_get_bpe((const ScarQw4MetalEngine*)c); }
@@ -122,6 +124,7 @@ static inline int scar_qw4_backend_init_metal(ScarQw4MetalEngine* eng, ScarQw4Ba
     out_ops->backend_name         = "metal";
     out_ops->reset_state          = scar_qw4_mtl_wrap_reset;
     out_ops->clear_recent_tokens  = scar_qw4_mtl_wrap_clear_rec;
+    out_ops->bank_clear_mask      = scar_qw4_mtl_wrap_bank_clr;
     out_ops->get_info             = scar_qw4_mtl_wrap_info;
     out_ops->state_bytes          = scar_qw4_mtl_wrap_sbytes;
     out_ops->get_bpe              = scar_qw4_mtl_wrap_bpe;
@@ -145,6 +148,7 @@ static inline int scar_qw4_backend_init_metal(ScarQw4MetalEngine* eng, ScarQw4Ba
 /* Header-only CUDA vtable wrappers so libscar_codec stays 100% free of CUDA runtime deps. */
 static inline int scar_qw4_cuda_wrap_reset(void* c) { return scar_qw4_cuda_reset_state((ScarQw4CudaEngine*)c); }
 static inline int scar_qw4_cuda_wrap_clear_rec(void* c) { return scar_qw4_cuda_clear_recent_tokens((ScarQw4CudaEngine*)c); }
+static inline int scar_qw4_cuda_wrap_bank_clr(void* c, uint32_t m) { return scar_qw4_cuda_bank_clear_mask((ScarQw4CudaEngine*)c, m); }
 static inline int scar_qw4_cuda_wrap_info(const void* c, ScarQw4ModelInfo* i) { return scar_qw4_cuda_get_info((const ScarQw4CudaEngine*)c, i); }
 static inline uint64_t scar_qw4_cuda_wrap_sbytes(const void* c) { return scar_qw4_cuda_state_bytes((const ScarQw4CudaEngine*)c); }
 static inline const ScarBpeView* scar_qw4_cuda_wrap_bpe(const void* c) { return scar_qw4_cuda_get_bpe((const ScarQw4CudaEngine*)c); }
@@ -187,6 +191,7 @@ static inline int scar_qw4_backend_init_cuda(ScarQw4CudaEngine* eng, ScarQw4Back
     out_ops->backend_name         = "cuda";
     out_ops->reset_state          = scar_qw4_cuda_wrap_reset;
     out_ops->clear_recent_tokens  = scar_qw4_cuda_wrap_clear_rec;
+    out_ops->bank_clear_mask      = scar_qw4_cuda_wrap_bank_clr;
     out_ops->get_info             = scar_qw4_cuda_wrap_info;
     out_ops->state_bytes          = scar_qw4_cuda_wrap_sbytes;
     out_ops->get_bpe              = scar_qw4_cuda_wrap_bpe;

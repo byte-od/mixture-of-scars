@@ -466,14 +466,23 @@ typedef struct ScarGpuMoeExpertSlot {
 } ScarGpuMoeExpertSlot;
 SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuMoeExpertSlot) == 80, "ScarGpuMoeExpertSlot must be 80 bytes");
 
-/* Route 1 Transplanted QSA -> Sovereign Native GQA SCache MH O(1) GPU step parameters (80B). */
+/* Wave 2D-0: Single-source ScarRingBank descriptor (16B, shared across C11 / C++20 / CUDA / Metal MSL). */
+typedef struct ScarQw4RingBankSpec {
+    SCAR_ABI_U32 offset;       /* Start slot in flat ring arena [0..ring_len) */
+    SCAR_ABI_U32 cap;          /* Slot count (>= SCAR_QW4_MIN_RING_LEN); contiguous disjoint partition */
+    SCAR_ABI_U32 policy_flags; /* SCAR_QW4_BANK_* (EPHEMERAL, PROMOTE, ELASTIC, SUPERSEDE, FREEZE_ONCE) */
+    SCAR_ABI_U32 pad0;         /* Reserved (must be 0) */
+} ScarQw4RingBankSpec;
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarQw4RingBankSpec) == 16, "ScarQw4RingBankSpec must be 16 bytes");
+
+/* Route 1 Transplanted QSA -> Sovereign Native GQA SCache MH O(1) GPU step parameters (96B, Wave 2D future-proof). */
 typedef struct ScarGpuQw4ScacheParams {
     SCAR_ABI_U32 d_model;          /* d_bus == d_key == d_model (multiple of 64) */
     SCAR_ABI_U32 h_kv_sub;         /* kv_in_dim / sub_d (number of W_fast sub_d x sub_d blocks) */
     SCAR_ABI_U32 q_in_dim;         /* o_proj.cols (e.g. 4096 or D) */
     SCAR_ABI_U32 kv_in_dim;        /* k_proj.rows (e.g. 512 or D) */
-    SCAR_ABI_U32 ring_len;         /* Fixed SlidingRing capacity (<= SCAR_QW4_MAX_RING_LEN = 512) */
-    SCAR_ABI_U32 biorth_slots;     /* Fixed per-KV-head BiorthogonalDualWheel capacity (<= SCAR_QW4_MAX_BIORTH_SLOTS = 256) */
+    SCAR_ABI_U32 ring_len;         /* Fixed SlidingRing capacity (<= SCAR_QW4_MAX_RING_LEN = 2048) */
+    SCAR_ABI_U32 biorth_slots;     /* Fixed per-KV-head BiorthogonalDualWheel capacity (<= SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS) */
     SCAR_ABI_U32 sub_d;            /* W_fast block dim in [1..64] dividing head_dim */
     SCAR_ABI_U32 q_norm_dim;       /* 0 if absent, else head_dim */
     SCAR_ABI_U32 k_norm_dim;       /* 0 if absent, else head_dim */
@@ -488,8 +497,12 @@ typedef struct ScarGpuQw4ScacheParams {
     float        so2_base_freq;    /* Component-5 planar SO(2) base frequency (default 1e7) */
     float        ring_beta;        /* SlidingRing Tsallis-1.5 curvature scale (default 0.5) */
     SCAR_ABI_U32 sink_len;         /* Wave L1 pinned attention sink capacity in [0..SCAR_QW4_MAX_SINK_LEN] */
+    SCAR_ABI_U32 bank_cfg;         /* scar_core_qw4_pack_bank_cfg(num_banks, write_bank, read_mask, biorth_buckets) */
+    SCAR_ABI_U32 bank_ctrl_flags;  /* Reserved per-step bank control flags (0 in 2D-0; FP16/ELASTIC/HIER in 2D-2..4) */
+    SCAR_ABI_U32 write_tag;        /* Stage 2D-2 ArtifactRing FNV1a-32 tag (0 in 2D-0..1) */
+    SCAR_ABI_U32 hier_block_sz;    /* Stage 2D-4 MasterCtrlRing sealed block size (0 in 2D-0..3) */
 } ScarGpuQw4ScacheParams;
-SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuQw4ScacheParams) == 80, "ScarGpuQw4ScacheParams must be 80 bytes");
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuQw4ScacheParams) == 96, "ScarGpuQw4ScacheParams must be 96 bytes");
 
 /* Unified Qw4 elementwise / 2^E RMS / C1-gate / residual kernel parameters (32B). */
 typedef struct ScarGpuQw4ElemParams {

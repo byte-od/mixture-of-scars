@@ -496,18 +496,32 @@ int  scar_safetensors_read_i64(
  *    and explicit exclusion of external .uscar v2 (preserves GDPR 0x00 wipe).
  * ============================================================================ */
 
-#define SCAR_QW4_STATE_MAGIC            "SCARQW4S"
-#define SCAR_QW4_STATE_VERSION          1u
-#define SCAR_QW4_STATE_FLAG_HAS_ENGRAM  0x0001u
-#define SCAR_QW4_STATE_FLAG_KNOWN_MASK  0x0001u
-#define SCAR_QW4_STATE_LAYER_DN         0x0001u
-#define SCAR_QW4_STATE_LAYER_SCACHE     0x0002u
-#define SCAR_QW4_STATE_LAYER_PLE        0x0004u
-#define SCAR_QW4_STATE_LAYER_KNOWN_MASK 0x0007u
-#define SCAR_QW4_STATE_RECENT_OFFSET    128ULL
-#define SCAR_QW4_STATE_DESCS_OFFSET     384ULL
-/* Fixed v1 wire upper bound on step_idx (decoupled from SCAR_QW4_PREFILL_MAX_BATCH so raising B_max never breaks SCARQW4S v1). */
-#define SCAR_QW4_STATE_MAX_STEP_IDX     ((uint64_t)UINT32_MAX - 32ULL)
+#define SCAR_QW4_STATE_MAGIC               "SCARQW4S"
+#define SCAR_QW4_STATE_VERSION             1u
+#define SCAR_QW4_STATE_VERSION_V2          2u
+#define SCAR_QW4_STATE_FLAG_HAS_ENGRAM     0x0001u
+#define SCAR_QW4_STATE_FLAG_KNOWN_MASK     0x0001u
+#define SCAR_QW4_STATE_FLAG_RING_FP16      0x0002u /* v2 only (Stage 2D-2): 2^E-equilibrated FP16 Ring K/V */
+#define SCAR_QW4_STATE_FLAG_RING_ELASTIC   0x0004u /* v2 only (Stage 2D-3): 2-Zone elastic eviction + ring_wseq */
+#define SCAR_QW4_STATE_FLAG_HAS_RING_TAG   0x0008u /* v2 only (Stage 2D-2): ArtifactRing ring_tag[persisted] */
+#define SCAR_QW4_STATE_FLAG_V2_KNOWN_MASK  0x000Fu
+#define SCAR_QW4_STATE_LAYER_DN            0x0001u
+#define SCAR_QW4_STATE_LAYER_SCACHE        0x0002u
+#define SCAR_QW4_STATE_LAYER_PLE           0x0004u
+#define SCAR_QW4_STATE_LAYER_KNOWN_MASK    0x0007u
+#define SCAR_QW4_STATE_RECENT_OFFSET       128ULL
+#define SCAR_QW4_STATE_DESCS_OFFSET        384ULL
+/* Fixed v1/v2 wire upper bound on step_idx (decoupled from SCAR_QW4_PREFILL_MAX_BATCH so raising B_max never breaks SCARQW4S). */
+#define SCAR_QW4_STATE_MAX_STEP_IDX        ((uint64_t)UINT32_MAX - 32ULL)
+
+/* Wave 2D-0: SCARQW4S v2 keeps the exact 128B header layout [0..111] & [120..127] as v1 so SCARQW4P v1 & PrefixCache
+ * read step_idx / model_geom_hash seamlessly. v2 packs bank metadata into reserved[0] and bank_spec_offset into reserved[1]. */
+static inline uint32_t scar_qw4_state_v2_pack_rsv0(uint32_t num_banks, uint32_t persisted_slots, uint32_t biorth_buckets) {
+    return (num_banks & 0xFFu) | ((persisted_slots & 0xFFFFu) << 8) | ((biorth_buckets & 0xFFu) << 24);
+}
+static inline uint32_t scar_qw4_state_v2_num_banks(uint32_t rsv0) { return rsv0 & 0xFFu; }
+static inline uint32_t scar_qw4_state_v2_persisted_slots(uint32_t rsv0) { return (rsv0 >> 8) & 0xFFFFu; }
+static inline uint32_t scar_qw4_state_v2_biorth_buckets(uint32_t rsv0) { return (rsv0 >> 24) & 0xFFu; }
 
 typedef struct {
     char     magic[8];           /* "SCARQW4S" */

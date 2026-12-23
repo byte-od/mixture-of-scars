@@ -41,9 +41,9 @@ typedef struct {
 static inline void scar_qw4_tool_opts_init(ScarQw4ToolOpts* o) {
     memset(o, 0, sizeof(*o));
     scar_qw4_default_engine_config(&o->cfg);
-    /* Single-source high-horizon SCache CLI defaults shared by scar-qw4-infer and scar-qw4-serve */
-    o->cfg.ring_len     = SCAR_QW4_MAX_RING_LEN;
-    o->cfg.biorth_slots = SCAR_QW4_MAX_BIORTH_SLOTS;
+    /* Single-source high-horizon SCache CLI defaults (pinned at 512/256 for K=1 0.0-ULP compatibility) */
+    o->cfg.ring_len     = SCAR_QW4_DEFAULT_CLI_RING_LEN;
+    o->cfg.biorth_slots = SCAR_QW4_DEFAULT_CLI_BIORTH_SLOTS;
     o->backend_str      = "auto";
     o->temp             = 1.0f;
 }

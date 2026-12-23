@@ -1125,7 +1125,9 @@ typedef struct {
     float*    sc_w_fast;         /* [qsa_kv_out * qsa_sub_d] */
     float*    sc_ring_k;         /* [ring_len * qsa_kv_out] */
     float*    sc_ring_v;         /* [ring_len * qsa_kv_out] */
-    uint32_t* sc_ring_attn_q15;  /* [qsa_n_kv * ring_len] */
+    uint32_t* sc_ring_attn_q15;  /* [qsa_n_kv * ring_len] (on GPU K>=2, tail holds sc_ring_birth) */
+    uint32_t* sc_ring_birth;     /* [ring_len] when num_ring_banks >= 2 (else NULL) */
+    uint32_t* sc_bank_state;     /* CPU direct [4 * num_ring_banks]: (rpos,rval,wc,flags) when K>=2 & sc_meta_buf==NULL */
     float*    sc_sink_k;         /* [sink_len * qsa_kv_out] or NULL when sink_len == 0 */
     float*    sc_sink_v;         /* [sink_len * qsa_kv_out] or NULL when sink_len == 0 */
     float*    sc_biorth_k;       /* [biorth_slots * qsa_kv_out] */
@@ -1162,6 +1164,10 @@ typedef struct {
     uint32_t  ring_len;
     uint32_t  biorth_slots;
     uint32_t  sink_len;
+    uint32_t  num_ring_banks;    /* 1 => SCARQW4S v1; 2..8 => SCARQW4S v2 */
+    uint32_t  biorth_buckets;    /* 1 in 2D-0..2; 1|2|4 in 2D-3 */
+    uint32_t  state_v2_flags;    /* 0 in 2D-0..1; SCAR_QW4_STATE_FLAG_{RING_FP16,RING_ELASTIC,HAS_RING_TAG} */
+    ScarQw4RingBankSpec ring_banks[SCAR_QW4_MAX_RING_BANKS];
     uint32_t  so2_phase_dim;
     float     so2_base_freq;
     float     scache_ring_beta;
@@ -1182,6 +1188,20 @@ typedef struct {
     uint32_t* ple_tok_hist;      /* [3] */
     const ScarQw4StateLayerBind* layers; /* [num_layers] */
 } ScarQw4StateEngineBind;
+
+/* Wave 2D-0 DRY: Copy ScarQw4RingBankSpec[0..num_banks-1] directly into GPU d_sc_meta bank_spec tail
+ * (ScarQw4RingBankSpec is static_assert'd to 16B == SCAR_QW4_SC_META_BANK_WORDS * sizeof(uint32_t)). */
+static inline void scar_qw4_write_bank_specs_to_meta(
+    uint32_t* meta_buf,
+    uint32_t n_kv,
+    uint32_t num_buckets,
+    const ScarQw4RingBankSpec* banks,
+    uint32_t num_banks
+) {
+    if (meta_buf == NULL || banks == NULL || num_banks < 2u || num_banks > SCAR_QW4_MAX_RING_BANKS) return;
+    uint32_t so = scar_core_qw4_sc_meta_bank_spec_off(n_kv, num_buckets, num_banks, 0u);
+    memcpy(meta_buf + so, banks, (size_t)num_banks * sizeof(ScarQw4RingBankSpec));
+}
 
 uint64_t scar_qw4_state_compute_geom_hash(const ScarQw4StateEngineBind* eb);
 size_t   scar_qw4_state_calc_total_bytes(const ScarQw4StateEngineBind* eb);

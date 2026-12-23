@@ -23,9 +23,9 @@ extern "C" {
 #endif
 
 /* Single-source capacities SCAR_QW4_RECENT_RING_CAP (64u), SCAR_QW4_MIN_RING_LEN (4u),
- * SCAR_QW4_MAX_RING_LEN (512u), SCAR_QW4_MIN_BIORTH_SLOTS (4u), SCAR_QW4_MAX_BIORTH_SLOTS (256u),
- * SCAR_QW4_MAX_SINK_LEN (8u), SCAR_QW4_MAX_JOINT_SLOTS (776u) are defined in scar_math_2e_core.inc
- * (shared across C11 / C++20 / Metal MSL). */
+ * SCAR_QW4_MAX_RING_LEN (2048u), SCAR_QW4_MIN_BIORTH_SLOTS (4u), SCAR_QW4_MAX_BIORTH_SLOTS (256u),
+ * SCAR_QW4_MAX_SINK_LEN (8u), SCAR_QW4_MAX_RING_BANKS (8u), SCAR_QW4_MAX_JOINT_SLOTS (2568u)
+ * are defined in scar_math_2e_core.inc (shared across C11 / C++20 / CUDA / Metal MSL). */
 
 typedef struct {
     int      verify_crc;     /* 1 = full payload CRC32 at open (default fail-closed), 0 = hdr + Law-1 layout only */
@@ -40,6 +40,8 @@ typedef struct {
     uint32_t so2_phase_dim;  /* Component-5 planar SO(2) phase dim (0 or multiple of 64 <= 1024), default 64 */
     float    so2_base_freq;  /* Component-5 planar SO(2) base frequency in [10.0f, 1e12f], default 1e7f */
     float    scache_ring_beta;/* Joint Tsallis-1.5 curvature scale in (0.0f, 4.0f], default 0.5f */
+    uint32_t num_ring_banks; /* Wave 2D-0: 0 or 1 = legacy K=1 single bank (0.0-ULP); 2..8 = ScarRingBank */
+    ScarQw4RingBankSpec ring_banks[SCAR_QW4_MAX_RING_BANKS];
 } ScarQw4EngineConfig;
 
 typedef struct {
@@ -54,7 +56,8 @@ typedef struct {
     uint32_t moe_layers;
     uint32_t has_engram;
     uint32_t has_uscar;
-    uint32_t pad0;
+    uint32_t num_ring_banks;   /* Active bank count in [1..SCAR_QW4_MAX_RING_BANKS] */
+    ScarQw4RingBankSpec ring_banks[SCAR_QW4_MAX_RING_BANKS];
 } ScarQw4ModelInfo;
 
 typedef struct {
@@ -72,6 +75,7 @@ typedef struct {
 
 static inline void scar_qw4_default_engine_config(ScarQw4EngineConfig* cfg) {
     if (cfg == NULL) return;
+    memset(cfg, 0, sizeof(*cfg));
     cfg->verify_crc       = 1;
     cfg->ring_len         = 32u;
     cfg->biorth_slots     = 32u;
@@ -84,6 +88,7 @@ static inline void scar_qw4_default_engine_config(ScarQw4EngineConfig* cfg) {
     cfg->so2_phase_dim    = SCAR_PROPER_TIME_BLOCK_DIM;
     cfg->so2_base_freq    = SCAR_QW4_SO2_BASE_FREQ_F32;
     cfg->scache_ring_beta = SCAR_QW4_SCACHE_RING_BETA_F32;
+    cfg->num_ring_banks   = 0u; /* Canonicalized to 1 single bank on validate */
 }
 
 /* Single-source fail-closed readout-only parameter validator (Tsallis-1.5 inv_temp > 0, vacuum_kappa in [0,1], anti_loop_pen >= 0). */
@@ -96,6 +101,68 @@ static inline int scar_qw4_validate_readout_params(
     if (!scar_isfinite_f32(vacuum_kappa) || vacuum_kappa < 0.0f || vacuum_kappa > 1.0f) return -1;
     if (!scar_isfinite_f32(anti_loop_pen) || anti_loop_pen < 0.0f) return -1;
     return 0;
+}
+
+/* Wave 2D-0 DRY: Single-source ScarRingBank partition validator shared by scar_qw4_validate_engine_config
+ * and SCARQW4S v2 (scar_qw4_containers.c). Enforces disjoint contiguous partition [0..ring_len),
+ * canonical persisted-before-ephemeral order, Bank 0 persisted + sink_len <= cap_0, EPHEMERAL forbids PROMOTE,
+ * and K == 1 requires exact SCAR_QW4_BANK_PROMOTE (matching SCARQW4S v1 & single-bank kernels). */
+static inline int scar_qw4_validate_ring_banks(
+    const ScarQw4RingBankSpec* banks,
+    uint32_t num_banks,
+    uint32_t ring_len,
+    uint32_t sink_len,
+    uint32_t allowed_policy_mask,
+    uint32_t* out_persisted_slots_opt,
+    uint32_t* out_min_promote_cap_opt,
+    uint32_t* out_min_promote_evict_step_opt
+) {
+    if (banks == NULL || num_banks == 0u || num_banks > SCAR_QW4_MAX_RING_BANKS) return -1;
+    if (ring_len < SCAR_QW4_MIN_RING_LEN || ring_len > SCAR_QW4_MAX_RING_LEN) return -1;
+    if (sink_len > SCAR_QW4_MAX_SINK_LEN || sink_len > ring_len) return -1;
+    uint32_t cur_off = 0u;
+    uint32_t persisted = 0u;
+    uint32_t min_prom_cap = 0u;
+    uint32_t min_prom_evict = 0u;
+    int seen_ephemeral = 0;
+    for (uint32_t b = 0u; b < num_banks; ++b) {
+        const ScarQw4RingBankSpec* bs = &banks[b];
+        if (bs->pad0 != 0u || (bs->policy_flags & ~allowed_policy_mask) != 0u) return -1;
+        if (bs->offset != cur_off || bs->cap < SCAR_QW4_MIN_RING_LEN || bs->cap > ring_len - cur_off) {
+            return -1;
+        }
+        int is_eph  = ((bs->policy_flags & SCAR_QW4_BANK_EPHEMERAL) != 0u) ? 1 : 0;
+        int is_prom = ((bs->policy_flags & SCAR_QW4_BANK_PROMOTE) != 0u) ? 1 : 0;
+        if (num_banks == 1u && bs->policy_flags != SCAR_QW4_BANK_PROMOTE) return -1;
+        if (b == 0u && (is_eph || sink_len > bs->cap)) return -1;
+        if (is_eph && is_prom) return -1;
+        if (is_eph) {
+            seen_ephemeral = 1;
+        } else {
+            if (seen_ephemeral) return -1; /* Canonical order: all persisted banks precede all ephemeral banks */
+            persisted += bs->cap;
+        }
+        if (is_prom) {
+            uint32_t ev_step = bs->cap + ((b == 0u) ? sink_len : 0u);
+            if (min_prom_cap == 0u || bs->cap < min_prom_cap) min_prom_cap = bs->cap;
+            if (min_prom_evict == 0u || ev_step < min_prom_evict) min_prom_evict = ev_step;
+        }
+        cur_off += bs->cap;
+    }
+    if (cur_off != ring_len || persisted < SCAR_QW4_MIN_RING_LEN || persisted > ring_len) return -1;
+    if (out_persisted_slots_opt != NULL)        *out_persisted_slots_opt        = persisted;
+    if (out_min_promote_cap_opt != NULL)        *out_min_promote_cap_opt        = min_prom_cap;
+    if (out_min_promote_evict_step_opt != NULL) *out_min_promote_evict_step_opt = min_prom_evict;
+    return 0;
+}
+
+/* Wave 2D-0 DRY: Fail-closed validator for selective bank_clear_mask across C99 / Metal / CUDA.
+ * K == 1 rejects non-zero bank_mask so SCARQW4S v1 immutable step_idx causality is never violated (use reset_state). */
+static inline int scar_qw4_validate_bank_clear_mask(uint32_t bank_mask, uint32_t num_banks) {
+    if (bank_mask == 0u) return 0;
+    if (num_banks < 2u || num_banks > SCAR_QW4_MAX_RING_BANKS) return -1;
+    uint32_t valid_mask = (1u << num_banks) - 1u;
+    return ((bank_mask & ~valid_mask) != 0u) ? -1 : 0;
 }
 
 /* Single-source fail-closed ScarQw4EngineConfig validator (shared by C99 & Apple Metal). */
@@ -125,6 +192,24 @@ static inline int scar_qw4_validate_engine_config(
     if (!scar_isfinite_f32(out_cfg->scache_ring_beta) ||
         !(out_cfg->scache_ring_beta > 0.0f) || out_cfg->scache_ring_beta > SCAR_QW4_SCACHE_RING_BETA_MAX_F32) {
         return -1;
+    }
+    /* Wave 2D-0: Validate & canonicalize ScarRingBank partition (persisted banks strictly before ephemeral banks). */
+    if (out_cfg->num_ring_banks == 0u) {
+        memset(out_cfg->ring_banks, 0, sizeof(out_cfg->ring_banks));
+        out_cfg->num_ring_banks              = 1u;
+        out_cfg->ring_banks[0].offset        = 0u;
+        out_cfg->ring_banks[0].cap           = out_cfg->ring_len;
+        out_cfg->ring_banks[0].policy_flags  = SCAR_QW4_BANK_PROMOTE;
+        out_cfg->ring_banks[0].pad0          = 0u;
+    } else {
+        if (scar_qw4_validate_ring_banks(out_cfg->ring_banks, out_cfg->num_ring_banks,
+                                         out_cfg->ring_len, out_cfg->sink_len,
+                                         SCAR_QW4_BANK_ACTIVE_MASK, NULL, NULL, NULL) != 0) {
+            return -1;
+        }
+        for (uint32_t b = out_cfg->num_ring_banks; b < SCAR_QW4_MAX_RING_BANKS; ++b) {
+            memset(&out_cfg->ring_banks[b], 0, sizeof(out_cfg->ring_banks[b]));
+        }
     }
     return 0;
 }
@@ -349,24 +434,54 @@ void scar_qw4_cpu_close(ScarQw4CpuEngine* eng);
 int  scar_qw4_cpu_reset_state(ScarQw4CpuEngine* eng);
 /* Clears ONLY the O(1) recent-token repulsion ring (preserves SCache, DeltaNet, PLE, step_idx, state_bytes). */
 int  scar_qw4_cpu_clear_recent_tokens(ScarQw4CpuEngine* eng);
+/* Wave 2D-0: Clears selected ScarRingBank(s) by bitmask (bit b -> bank b) in O(1) without touching other banks/Biorth/W_fast/step_idx. */
+int  scar_qw4_cpu_bank_clear_mask(ScarQw4CpuEngine* eng, uint32_t bank_mask);
 int  scar_qw4_cpu_get_info(const ScarQw4CpuEngine* eng, ScarQw4ModelInfo* out_info);
 uint64_t scar_qw4_cpu_state_bytes(const ScarQw4CpuEngine* eng);
 const ScarBpeView* scar_qw4_cpu_get_bpe(const ScarQw4CpuEngine* eng);
 
-/* Step execution flags for scar_qw4_{cpu,metal}_step_token_ex(). */
+/* Step execution flags for scar_qw4_{cpu,metal,cuda}_step_token_ex(). */
 #define SCAR_QW4_STEP_SKIP_READOUT 0x0001u
 #define SCAR_QW4_STEP_MUTE_USCAR   0x0002u
-#define SCAR_QW4_STEP_KNOWN_MASK   (SCAR_QW4_STEP_SKIP_READOUT | SCAR_QW4_STEP_MUTE_USCAR)
+#define SCAR_QW4_STEP_ROUTE_SHIFT  8u
+#define SCAR_QW4_STEP_ROUTE_MASK   0x0F00u
+#define SCAR_QW4_STEP_KNOWN_MASK   (SCAR_QW4_STEP_SKIP_READOUT | SCAR_QW4_STEP_MUTE_USCAR | SCAR_QW4_STEP_ROUTE_MASK)
 
-/* Single-source fail-closed validator for step_flags + out_logits_opt across C99 & Metal. */
-static inline int scar_qw4_validate_step_flags(uint32_t step_flags, const float* out_logits_opt) {
+static inline uint32_t scar_qw4_step_flags_route_bank(uint32_t step_flags) {
+    return (step_flags & SCAR_QW4_STEP_ROUTE_MASK) >> SCAR_QW4_STEP_ROUTE_SHIFT;
+}
+
+/* Single-source fail-closed validator for step_flags + write_bank < num_banks + out_logits_opt across C99, Metal & CUDA. */
+static inline int scar_qw4_validate_step_flags_ex(uint32_t step_flags, uint32_t num_banks, const float* out_logits_opt) {
+    uint32_t nb = (num_banks > 0u) ? num_banks : 1u;
     if ((step_flags & ~SCAR_QW4_STEP_KNOWN_MASK) != 0u) return -1;
     if ((step_flags & SCAR_QW4_STEP_SKIP_READOUT) != 0u && out_logits_opt != NULL) return -1;
+    if (scar_qw4_step_flags_route_bank(step_flags) >= nb) return -1;
     return 0;
 }
 
-/* Single-source atomic fail-closed pre-validator for batched prefill_tokens across C99 & Metal.
+static inline int scar_qw4_validate_step_flags(uint32_t step_flags, const float* out_logits_opt) {
+    return scar_qw4_validate_step_flags_ex(step_flags, 1u, out_logits_opt);
+}
+
+/* Single-source atomic fail-closed pre-validator for batched prefill_tokens across C99, Metal & CUDA.
  * Pre-scans ALL token_ids[0..count-1] < vocab_size BEFORE any recurrent state mutation! */
+static inline int scar_qw4_validate_prefill_args_ex(
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint32_t vocab_size,
+    uint32_t step_flags,
+    uint32_t num_banks,
+    const float* out_last_logits_opt
+) {
+    if (token_ids == NULL || count == 0u || vocab_size == 0u) return -1;
+    if (scar_qw4_validate_step_flags_ex(step_flags, num_banks, out_last_logits_opt) != 0) return -1;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (token_ids[i] >= vocab_size) return -1;
+    }
+    return 0;
+}
+
 static inline int scar_qw4_validate_prefill_args(
     const uint32_t* token_ids,
     uint32_t count,
@@ -374,12 +489,7 @@ static inline int scar_qw4_validate_prefill_args(
     uint32_t step_flags,
     const float* out_last_logits_opt
 ) {
-    if (token_ids == NULL || count == 0u || vocab_size == 0u) return -1;
-    if (scar_qw4_validate_step_flags(step_flags, out_last_logits_opt) != 0) return -1;
-    for (uint32_t i = 0u; i < count; ++i) {
-        if (token_ids[i] >= vocab_size) return -1;
-    }
-    return 0;
+    return scar_qw4_validate_prefill_args_ex(token_ids, count, vocab_size, step_flags, 1u, out_last_logits_opt);
 }
 
 /* Single-source fail-closed validator for Online RRR uscar_remember_tokens across C99, Metal & CUDA. */
@@ -570,6 +680,7 @@ void scar_qw4_metal_close(ScarQw4MetalEngine* eng);
 int  scar_qw4_metal_reset_state(ScarQw4MetalEngine* eng);
 /* Clears ONLY the O(1) recent-token repulsion ring (preserves SCache, DeltaNet, PLE, step_idx, state_bytes). */
 int  scar_qw4_metal_clear_recent_tokens(ScarQw4MetalEngine* eng);
+int  scar_qw4_metal_bank_clear_mask(ScarQw4MetalEngine* eng, uint32_t bank_mask);
 int  scar_qw4_metal_get_info(const ScarQw4MetalEngine* eng, ScarQw4ModelInfo* out_info);
 uint64_t scar_qw4_metal_state_bytes(const ScarQw4MetalEngine* eng);
 size_t   scar_qw4_metal_window_count(const ScarQw4MetalEngine* eng);
@@ -689,6 +800,7 @@ void scar_qw4_cuda_close(ScarQw4CudaEngine* eng);
 int  scar_qw4_cuda_reset_state(ScarQw4CudaEngine* eng);
 /* Clears ONLY the O(1) recent-token repulsion ring (preserves SCache, DeltaNet, PLE, step_idx, state_bytes). */
 int  scar_qw4_cuda_clear_recent_tokens(ScarQw4CudaEngine* eng);
+int  scar_qw4_cuda_bank_clear_mask(ScarQw4CudaEngine* eng, uint32_t bank_mask);
 int  scar_qw4_cuda_get_info(const ScarQw4CudaEngine* eng, ScarQw4ModelInfo* out_info);
 uint64_t scar_qw4_cuda_state_bytes(const ScarQw4CudaEngine* eng);
 int      scar_qw4_cuda_get_stats(const ScarQw4CudaEngine* eng, ScarQw4CudaStats* out_stats);

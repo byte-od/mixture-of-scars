@@ -33,6 +33,7 @@
 #include "scar_scientific_codec.h"
 #include "scar_qw4_containers.h"
 #include "scar_qw4_agent.h"
+#include "scar_qw4_internal.h"
 #include "scar_qw4_test_fixture.h"
 
 #include <errno.h>
@@ -11931,16 +11932,17 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
                "Gate 29: immediate 1-step anti-loop repulsion failed");
     scar_qw4_cpu_close(al_eng);
 
-    /* ring_len up to SCAR_QW4_MAX_RING_LEN (512u) + bounds fail-closed + clear_recent_tokens */
+    /* ring_len up to SCAR_QW4_MAX_RING_LEN (2048u) + CLI default 512u + bounds fail-closed + clear_recent_tokens */
     {
         ScarQw4EngineConfig bcfg = cfg, vout;
-        CHECK_TRUE(SCAR_QW4_MAX_RING_LEN == 512u, "Gate 29: SCAR_QW4_MAX_RING_LEN must be 512u");
+        CHECK_TRUE(SCAR_QW4_MAX_RING_LEN == 2048u && SCAR_QW4_DEFAULT_CLI_RING_LEN == 512u,
+                   "Gate 29: SCAR_QW4_MAX_RING_LEN must be 2048u and CLI default 512u");
         bcfg.ring_len = SCAR_QW4_MIN_RING_LEN - 1u;
         CHECK_TRUE(scar_qw4_validate_engine_config(&bcfg, &vout) != 0,
                    "Gate 29: ring_len < 4 must be rejected");
         bcfg.ring_len = SCAR_QW4_MAX_RING_LEN + 1u;
         CHECK_TRUE(scar_qw4_validate_engine_config(&bcfg, &vout) != 0,
-                   "Gate 29: ring_len > 512 must be rejected");
+                   "Gate 29: ring_len > 2048 must be rejected");
         CHECK_TRUE(scar_qw4_cpu_clear_recent_tokens(NULL) != 0,
                    "Gate 29: clear_recent_tokens(NULL) must fail");
 
@@ -13842,6 +13844,411 @@ static int test_gate30_wavea1_state_snapshot_and_agent(void) {
     return 0;
 }
 
+static int test_gate31_wave2d0_ring_banks_and_v2(void) {
+    const unsigned long pid = (unsigned long)getpid();
+    char p_m[512], p_e[512], p_b[512], p_u[512];
+    CHECK_TRUE(scar_fmt_tmp_path(p_m, sizeof(p_m), "scar_g31_%lu.qw4.scar", pid) == 0, "Gate 31: tmp model path");
+    CHECK_TRUE(scar_fmt_tmp_path(p_e, sizeof(p_e), "scar_g31_%lu.eng.scar", pid) == 0, "Gate 31: tmp engram path");
+    CHECK_TRUE(scar_fmt_tmp_path(p_b, sizeof(p_b), "scar_g31_%lu.bpe.scar", pid) == 0, "Gate 31: tmp bpe path");
+    CHECK_TRUE(scar_fmt_tmp_path(p_u, sizeof(p_u), "scar_g31_%lu.uscar",    pid) == 0, "Gate 31: tmp uscar path");
+    (void)unlink(p_m); (void)unlink(p_e); (void)unlink(p_b); (void)unlink(p_u);
+
+    uint64_t chash = 0ULL;
+    CHECK_TRUE(scar_test_qw4_build_full_fixture(p_m, p_e, p_b, p_u, &chash) == 0, "Gate 31: fixture build failed");
+
+    /* 1. Stateless DRY helpers: Q15 saturation & birth-age & bank_cfg packing */
+    CHECK_TRUE(scar_core_qw4_q15_sat_add_u32(SCAR_QW4_STATE_MAX_ATTN_Q15 - 5u, 100u) == SCAR_QW4_STATE_MAX_ATTN_Q15 &&
+               scar_core_qw4_q15_sat_add_u32(SCAR_QW4_STATE_MAX_ATTN_Q15, 1u) == SCAR_QW4_STATE_MAX_ATTN_Q15 &&
+               scar_core_qw4_q15_sat_add_u32(10u, UINT32_MAX) == SCAR_QW4_STATE_MAX_ATTN_Q15 &&
+               scar_core_qw4_q15_sat_add_u32(100u, 250u) == 350u,
+               "Gate 31: Q15 saturation helper must be exact and overflow-free");
+    CHECK_TRUE(scar_core_qw4_ring_birth_age_u32(100u, 40u) == 60u &&
+               scar_core_qw4_ring_birth_age_u32(10u, 40u) == 0u,
+               "Gate 31: ring_birth_age helper must be underflow-safe");
+    {
+        uint32_t bc = scar_core_qw4_pack_bank_cfg(3u, 2u, 0x05u, 1u);
+        CHECK_TRUE(scar_core_qw4_bank_cfg_num_banks(bc) == 3u &&
+                   scar_core_qw4_bank_cfg_write_bank(bc) == 2u &&
+                   scar_core_qw4_bank_cfg_read_mask(bc) == 0x05u &&
+                   scar_core_qw4_bank_cfg_biorth_buckets(bc) == 1u,
+                   "Gate 31: bank_cfg pack/unpack round-trip");
+    }
+
+    /* 2. Config & step_flags fail-closed validation for ScarRingBank */
+    {
+        ScarQw4EngineConfig cfg, out_cfg;
+        scar_qw4_default_engine_config(&cfg);
+        cfg.ring_len = 24u;
+        cfg.sink_len = 2u;
+        cfg.num_ring_banks = 3u;
+        cfg.ring_banks[0] = (ScarQw4RingBankSpec){  0u, 8u, SCAR_QW4_BANK_PROMOTE,   0u };
+        cfg.ring_banks[1] = (ScarQw4RingBankSpec){  8u, 8u, SCAR_QW4_BANK_PROMOTE,   0u };
+        cfg.ring_banks[2] = (ScarQw4RingBankSpec){ 16u, 8u, SCAR_QW4_BANK_EPHEMERAL, 0u };
+        uint32_t persisted = 0u, min_cap = 0u, min_ev = 0u;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&cfg, &out_cfg) == 0 &&
+                   out_cfg.num_ring_banks == 3u &&
+                   scar_qw4_validate_ring_banks(out_cfg.ring_banks, out_cfg.num_ring_banks,
+                                                out_cfg.ring_len, out_cfg.sink_len,
+                                                SCAR_QW4_BANK_ACTIVE_MASK,
+                                                &persisted, &min_cap, &min_ev) == 0 &&
+                   persisted == 16u && min_cap == 8u && min_ev == 8u,
+                   "Gate 31: valid K=3 bank partition accepted");
+
+        /* Explicit K=1 with policy_flags==0 must fail closed (must carry PROMOTE for v1 parity) */
+        ScarQw4EngineConfig bad = cfg;
+        bad.num_ring_banks = 1u;
+        bad.ring_banks[0] = (ScarQw4RingBankSpec){ 0u, 24u, 0u, 0u };
+        CHECK_TRUE(scar_qw4_validate_engine_config(&bad, &out_cfg) != 0,
+                   "Gate 31: explicit K=1 policy_flags=0 must fail");
+
+        /* Future Stage 2D-2/2D-3 policy flags must fail closed in Stage 2D-0 */
+        bad = cfg;
+        bad.ring_banks[0].policy_flags = SCAR_QW4_BANK_PROMOTE | SCAR_QW4_BANK_ELASTIC;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&bad, &out_cfg) != 0,
+                   "Gate 31: unimplemented ELASTIC flag must fail in 2D-0");
+
+        /* Non-canonical: ephemeral before persisted */
+        bad = cfg;
+        bad.ring_banks[1].policy_flags = SCAR_QW4_BANK_EPHEMERAL;
+        bad.ring_banks[2].policy_flags = SCAR_QW4_BANK_PROMOTE;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&bad, &out_cfg) != 0,
+                   "Gate 31: ephemeral before persisted must fail");
+
+        /* EPHEMERAL + PROMOTE forbidden */
+        bad = cfg;
+        bad.ring_banks[2].policy_flags = SCAR_QW4_BANK_EPHEMERAL | SCAR_QW4_BANK_PROMOTE;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&bad, &out_cfg) != 0,
+                   "Gate 31: EPHEMERAL|PROMOTE must fail");
+
+        /* Bank 0 EPHEMERAL forbidden */
+        bad = cfg;
+        bad.ring_banks[0].policy_flags = SCAR_QW4_BANK_EPHEMERAL;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&bad, &out_cfg) != 0,
+                   "Gate 31: Bank 0 EPHEMERAL must fail");
+
+        /* sink_len > cap_0 forbidden */
+        bad = cfg;
+        bad.sink_len = 8u;
+        bad.ring_banks[0].cap = 4u;
+        bad.ring_banks[1].offset = 4u;
+        bad.ring_banks[1].cap = 12u;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&bad, &out_cfg) != 0,
+                   "Gate 31: sink_len > cap_0 must fail");
+
+        /* Discontinuous offset forbidden */
+        bad = cfg;
+        bad.ring_banks[1].offset = 9u;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&bad, &out_cfg) != 0,
+                   "Gate 31: discontinuous bank offset must fail");
+
+        /* step_flags route_bank >= num_banks forbidden */
+        CHECK_TRUE(scar_qw4_validate_step_flags_ex(2u << SCAR_QW4_STEP_ROUTE_SHIFT, 3u, NULL) == 0 &&
+                   scar_qw4_validate_step_flags_ex(3u << SCAR_QW4_STEP_ROUTE_SHIFT, 3u, NULL) != 0 &&
+                   scar_qw4_validate_step_flags_ex(1u << SCAR_QW4_STEP_ROUTE_SHIFT, 1u, NULL) != 0,
+                   "Gate 31: step_flags route_bank bounds check");
+    }
+
+    /* 3. K=1 emits exact SCARQW4S v1 (0.0-ULP backwards compatibility) & R=2048 O(1) works cleanly */
+    {
+        ScarQw4EngineConfig cfg1;
+        scar_qw4_default_engine_config(&cfg1);
+        cfg1.ring_len     = SCAR_QW4_MAX_RING_LEN; /* 2048u */
+        cfg1.biorth_slots = 8u;
+        cfg1.sink_len     = 4u;
+        ScarQw4CpuEngine* e1 = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &cfg1, &e1) == 0 && e1 != NULL,
+                   "Gate 31: R=2048 K=1 C99 open failed");
+        ScarQw4ModelInfo info1;
+        CHECK_TRUE(scar_qw4_cpu_get_info(e1, &info1) == 0 && info1.num_ring_banks == 1u,
+                   "Gate 31: K=1 get_info num_ring_banks==1");
+        ScarQw4StepMetrics m1;
+        CHECK_TRUE(scar_qw4_cpu_bank_clear_mask(e1, 0u) == 0 &&
+                   scar_qw4_cpu_bank_clear_mask(e1, 1u) != 0,
+                   "Gate 31: K=1 must reject non-zero bank_clear_mask to preserve SCARQW4S v1 invariants");
+        CHECK_TRUE(scar_qw4_cpu_step_token(e1, 5u, NULL, &m1) == 0 && m1.delta_bytes == 0,
+                   "Gate 31: R=2048 K=1 step failed");
+        size_t ssz1 = scar_qw4_cpu_state_snapshot_bytes(e1);
+        uint8_t* sb1 = (uint8_t*)malloc(ssz1);
+        size_t wr1 = 0u;
+        CHECK_TRUE(sb1 != NULL && scar_qw4_cpu_save_state_mem(e1, sb1, ssz1, &wr1) == 0 && wr1 == ssz1,
+                   "Gate 31: K=1 save_state_mem failed");
+        ScarQw4StateHeaderV1 h1;
+        CHECK_TRUE(scar_qw4_state_validate_buf(sb1, wr1, 1, &h1) == 0 &&
+                   h1.version == SCAR_QW4_STATE_VERSION &&
+                   h1.reserved[0] == 0u && h1.reserved[1] == 0u &&
+                   h1.layer_descs_offset == SCAR_QW4_STATE_DESCS_OFFSET,
+                   "Gate 31: K=1 must emit verbatim SCARQW4S v1 header");
+        free(sb1);
+        scar_qw4_cpu_close(e1);
+    }
+
+    /* 4. K=3 ScarRingBank routing, ephemeral isolation, bank_clear_mask, SCARQW4S v2 round-trip & forged v2 rejections */
+    {
+        ScarQw4EngineConfig cfg3;
+        scar_qw4_default_engine_config(&cfg3);
+        cfg3.ring_len       = 24u;
+        cfg3.biorth_slots   = 8u;
+        cfg3.sink_len       = 2u;
+        cfg3.num_ring_banks = 3u;
+        cfg3.ring_banks[0]  = (ScarQw4RingBankSpec){  0u, 8u, SCAR_QW4_BANK_PROMOTE,   0u }; /* Ctx */
+        cfg3.ring_banks[1]  = (ScarQw4RingBankSpec){  8u, 8u, SCAR_QW4_BANK_PROMOTE,   0u }; /* Tool */
+        cfg3.ring_banks[2]  = (ScarQw4RingBankSpec){ 16u, 8u, SCAR_QW4_BANK_EPHEMERAL, 0u }; /* Think */
+
+        ScarQw4CpuEngine* e3 = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &cfg3, &e3) == 0 && e3 != NULL,
+                   "Gate 31: K=3 C99 open failed");
+        CHECK_TRUE(scar_qw4_cpu_bank_clear_mask(NULL, 1u) != 0 &&
+                   scar_qw4_cpu_bank_clear_mask(e3, 1u << 3) != 0 &&
+                   scar_qw4_cpu_bank_clear_mask(e3, 0u) == 0,
+                   "Gate 31: bank_clear_mask fail-closed checks");
+
+        /* Step 12 tokens into ephemeral Bank 2 FIRST (> cap_2=8): must NOT trigger sc_evicted or Biorth promotion! */
+        for (uint32_t i = 0u; i < 12u; ++i) {
+            ScarQw4StepMetrics sm;
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e3, 3u + (i % 60u),
+                                                  (2u << SCAR_QW4_STEP_ROUTE_SHIFT) | SCAR_QW4_STEP_SKIP_READOUT,
+                                                  NULL, &sm) == 0 && sm.delta_bytes == 0,
+                       "Gate 31: ephemeral Bank 2 wrap step failed");
+        }
+        /* Save v2 right after ephemeral wrap: sc_evicted MUST be 0 (validated inside pack/validate) */
+        size_t ssz3 = scar_qw4_cpu_state_snapshot_bytes(e3);
+        uint8_t* snap3 = (uint8_t*)malloc(ssz3);
+        size_t wr3 = 0u;
+        CHECK_TRUE(snap3 != NULL && scar_qw4_cpu_save_state_mem(e3, snap3, ssz3, &wr3) == 0 && wr3 == ssz3,
+                   "Gate 31: K=3 v2 save after ephemeral-only writes failed");
+        ScarQw4StateHeaderV1 h3;
+        CHECK_TRUE(scar_qw4_state_validate_buf(snap3, wr3, 1, &h3) == 0 &&
+                   h3.version == SCAR_QW4_STATE_VERSION_V2 &&
+                   scar_qw4_state_v2_num_banks(h3.reserved[0]) == 3u &&
+                   scar_qw4_state_v2_persisted_slots(h3.reserved[0]) == 16u &&
+                   h3.reserved[1] == (uint32_t)SCAR_QW4_STATE_DESCS_OFFSET &&
+                   h3.layer_descs_offset == SCAR_QW4_STATE_DESCS_OFFSET + 64ULL,
+                   "Gate 31: SCARQW4S v2 header metadata mismatch");
+
+        /* Now populate Bank 0 (14 tokens -> fills Sinks + promotes to W_fast/Biorth), Bank 1 (10 tokens -> promotes), Bank 2 (6 tokens) */
+        for (uint32_t i = 0u; i < 14u; ++i) {
+            ScarQw4StepMetrics sm;
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e3, 10u + ((i * 7u) % 90u),
+                                                  (0u << SCAR_QW4_STEP_ROUTE_SHIFT) | SCAR_QW4_STEP_SKIP_READOUT,
+                                                  NULL, &sm) == 0,
+                       "Gate 31: Bank 0 step failed");
+        }
+        for (uint32_t i = 0u; i < 10u; ++i) {
+            ScarQw4StepMetrics sm;
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e3, 20u + ((i * 5u) % 80u),
+                                                  (1u << SCAR_QW4_STEP_ROUTE_SHIFT) | SCAR_QW4_STEP_SKIP_READOUT,
+                                                  NULL, &sm) == 0,
+                       "Gate 31: Bank 1 step failed");
+        }
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            ScarQw4StepMetrics sm;
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e3, 30u + ((i * 3u) % 70u),
+                                                  (2u << SCAR_QW4_STEP_ROUTE_SHIFT) | SCAR_QW4_STEP_SKIP_READOUT,
+                                                  NULL, &sm) == 0,
+                       "Gate 31: Bank 2 step failed");
+        }
+
+        /* Save v2 (omits ephemeral Bank 2); clear Bank 2 on live engine -> next step MUST be 0.0-ULP identical to loaded v2! */
+        CHECK_TRUE(scar_qw4_cpu_save_state_mem(e3, snap3, ssz3, &wr3) == 0 && wr3 == ssz3,
+                   "Gate 31: K=3 v2 save after multi-bank promotion failed");
+        CHECK_TRUE(scar_qw4_cpu_bank_clear_mask(e3, 1u << 2) == 0,
+                   "Gate 31: bank_clear_mask(Bank 2) failed");
+
+        float lg_live[128], lg_load[128];
+        ScarQw4StepMetrics m_live, m_load;
+        CHECK_TRUE(scar_qw4_cpu_step_token_ex(e3, 42u, 0u << SCAR_QW4_STEP_ROUTE_SHIFT, lg_live, &m_live) == 0,
+                   "Gate 31: live post-clear step failed");
+
+        /* Reset + load v2 -> must reproduce exact 0.0-ULP logits */
+        CHECK_TRUE(scar_qw4_cpu_reset_state(e3) == 0 &&
+                   scar_qw4_cpu_load_state_mem(e3, snap3, wr3, 1) == 0 &&
+                   scar_qw4_cpu_step_token_ex(e3, 42u, 0u << SCAR_QW4_STEP_ROUTE_SHIFT, lg_load, &m_load) == 0 &&
+                   memcmp(lg_live, lg_load, sizeof(lg_live)) == 0 &&
+                   m_live.chosen_token == m_load.chosen_token,
+                   "Gate 31: SCARQW4S v2 round-trip must be 0.0-ULP bit-identical after ephemeral Bank 2 clear");
+
+        /* Forged SCARQW4S v2 Law-1 adversarial rejections */
+        uint8_t* bad_buf = (uint8_t*)malloc(wr3);
+        CHECK_TRUE(bad_buf != NULL, "Gate 31: alloc bad_buf");
+
+        /* (a) Non-zero padding byte in bank_specs 64B tail */
+        memcpy(bad_buf, snap3, wr3);
+        bad_buf[SCAR_QW4_STATE_DESCS_OFFSET + 3u * sizeof(ScarQw4RingBankSpec)] = 0x01u;
+        scar_test_qw4_reseal_state_crcs(bad_buf, wr3);
+        CHECK_TRUE(scar_qw4_state_validate_buf(bad_buf, wr3, 1, NULL) != 0,
+                   "Gate 31: forged v2 non-zero bank_specs tail pad must fail");
+
+        /* (b) Unsupported version 3 */
+        memcpy(bad_buf, snap3, wr3);
+        {
+            ScarQw4StateHeaderV1 bh;
+            memcpy(&bh, bad_buf, sizeof(bh));
+            bh.version = 3u;
+            memcpy(bad_buf, &bh, sizeof(bh));
+            scar_test_qw4_reseal_state_crcs(bad_buf, wr3);
+        }
+        CHECK_TRUE(scar_qw4_state_validate_buf(bad_buf, wr3, 1, NULL) != 0,
+                   "Gate 31: forged v2 version=3 must fail");
+
+        /* (c) Ephemeral bank with EPHEMERAL|PROMOTE in bank_specs */
+        memcpy(bad_buf, snap3, wr3);
+        {
+            ScarQw4RingBankSpec b2;
+            memcpy(&b2, bad_buf + SCAR_QW4_STATE_DESCS_OFFSET + 2u * sizeof(b2), sizeof(b2));
+            b2.policy_flags |= SCAR_QW4_BANK_PROMOTE;
+            memcpy(bad_buf + SCAR_QW4_STATE_DESCS_OFFSET + 2u * sizeof(b2), &b2, sizeof(b2));
+            scar_test_qw4_reseal_state_crcs(bad_buf, wr3);
+        }
+        CHECK_TRUE(scar_qw4_state_validate_buf(bad_buf, wr3, 1, NULL) != 0,
+                   "Gate 31: forged v2 EPHEMERAL|PROMOTE bank_spec must fail");
+
+        /* (c2) Unimplemented Stage 2D-3 ELASTIC policy flag in forged v2 bank_specs */
+        memcpy(bad_buf, snap3, wr3);
+        {
+            ScarQw4RingBankSpec b0;
+            memcpy(&b0, bad_buf + SCAR_QW4_STATE_DESCS_OFFSET, sizeof(b0));
+            b0.policy_flags |= SCAR_QW4_BANK_ELASTIC;
+            memcpy(bad_buf + SCAR_QW4_STATE_DESCS_OFFSET, &b0, sizeof(b0));
+            scar_test_qw4_reseal_state_crcs(bad_buf, wr3);
+        }
+        CHECK_TRUE(scar_qw4_state_validate_buf(bad_buf, wr3, 1, NULL) != 0,
+                   "Gate 31: forged v2 unimplemented ELASTIC policy flag must fail");
+
+        /* (d) Non-zero ephemeral bank_state word inside SCache layer payload */
+        memcpy(bad_buf, snap3, wr3);
+        {
+            ScarQw4StateHeaderV1 bh;
+            memcpy(&bh, bad_buf, sizeof(bh));
+            /* Last 64B block of SCache layer (layer 1 in fixture) holds sc_bstate[3 * 16B]; corrupt bank 2 rval */
+            ScarQw4StateLayerDescV1 ld1;
+            memcpy(&ld1, bad_buf + (size_t)bh.layer_descs_offset + sizeof(ld1), sizeof(ld1));
+            CHECK_TRUE((ld1.layer_flags & SCAR_QW4_STATE_LAYER_SCACHE) != 0u, "Gate 31: fixture layer 1 is SCache");
+            uint64_t ple_aligned = 0ULL;
+            if ((ld1.layer_flags & SCAR_QW4_STATE_LAYER_PLE) != 0u) {
+                uint64_t ple_raw = (uint64_t)ld1.ple_conv_ring_len * (uint64_t)ld1.ple_proj_rows * 4ULL;
+                CHECK_TRUE(scar_checked_align_pow2_u64(ple_raw, 64ULL, &ple_aligned) == 0, "Gate 31: ple align");
+            }
+            size_t b2_rval_off = (size_t)(ld1.payload_offset + ld1.payload_bytes - ple_aligned - 64ULL)
+                               + (2u * SCAR_QW4_SC_META_BANK_WORDS + SCAR_QW4_SC_META_BANK_RVAL_OFF) * 4u;
+            scar_st_u32(bad_buf + b2_rval_off, 1u);
+            scar_test_qw4_reseal_state_crcs(bad_buf, wr3);
+        }
+        CHECK_TRUE(scar_qw4_state_validate_buf(bad_buf, wr3, 1, NULL) != 0,
+                   "Gate 31: forged v2 non-zero ephemeral bank_state must fail");
+
+        /* (f) Forged non-monotonic sc_ring_birth on full Bank 0 (would poison next-step save_state_mem) */
+        memcpy(bad_buf, snap3, wr3);
+        {
+            ScarQw4StateHeaderV1 bh;
+            memcpy(&bh, bad_buf, sizeof(bh));
+            ScarQw4StateLayerDescV1 ld1;
+            memcpy(&ld1, bad_buf + (size_t)bh.layer_descs_offset + sizeof(ld1), sizeof(ld1));
+            uint64_t ple_aligned = 0ULL;
+            if ((ld1.layer_flags & SCAR_QW4_STATE_LAYER_PLE) != 0u) {
+                uint64_t ple_raw = (uint64_t)ld1.ple_conv_ring_len * (uint64_t)ld1.ple_proj_rows * 4ULL;
+                CHECK_TRUE(scar_checked_align_pow2_u64(ple_raw, 64ULL, &ple_aligned) == 0, "Gate 31: ple align f");
+            }
+            /* sc_bstate = 64B aligned, sc_rbirth = 16*4B = 64B aligned right before sc_bstate */
+            size_t rbirth_off = (size_t)(ld1.payload_offset + ld1.payload_bytes - ple_aligned - 128ULL);
+            scar_st_u32(bad_buf + rbirth_off + (size_t)ld1.sc_ring_pos * 4u, (uint32_t)(bh.step_idx - 1ULL));
+            scar_test_qw4_reseal_state_crcs(bad_buf, wr3);
+        }
+        CHECK_TRUE(scar_qw4_state_validate_buf(bad_buf, wr3, 1, NULL) != 0,
+                   "Gate 31: forged non-monotonic sc_ring_birth must fail");
+
+        /* (g) Forged biorth_birth violating bstep + min_promote_cap < hdr->step_idx */
+        memcpy(bad_buf, snap3, wr3);
+        {
+            ScarQw4StateHeaderV1 bh;
+            memcpy(&bh, bad_buf, sizeof(bh));
+            ScarQw4StateLayerDescV1 ld1;
+            memcpy(&ld1, bad_buf + (size_t)bh.layer_descs_offset + sizeof(ld1), sizeof(ld1));
+            uint64_t ple_aligned = 0ULL, nk_al = 0ULL, bs_al = 0ULL;
+            if ((ld1.layer_flags & SCAR_QW4_STATE_LAYER_PLE) != 0u) {
+                uint64_t ple_raw = (uint64_t)ld1.ple_conv_ring_len * (uint64_t)ld1.ple_proj_rows * 4ULL;
+                CHECK_TRUE(scar_checked_align_pow2_u64(ple_raw, 64ULL, &ple_aligned) == 0, "Gate 31: ple align g");
+            }
+            CHECK_TRUE(scar_checked_align_pow2_u64((uint64_t)ld1.qsa_n_kv * 4ULL, 64ULL, &nk_al) == 0 &&
+                       scar_checked_align_pow2_u64((uint64_t)ld1.qsa_n_kv * (uint64_t)bh.biorth_slots * 4ULL, 64ULL, &bs_al) == 0,
+                       "Gate 31: biorth align g");
+            uint64_t rbirth_off = ld1.payload_offset + ld1.payload_bytes - ple_aligned - 128ULL;
+            uint64_t bcnt_off   = rbirth_off - 2ULL * nk_al;
+            uint64_t bbirth_off = bcnt_off - 3ULL * bs_al;
+            if (scar_ld_le32(bad_buf + (size_t)bcnt_off) == 0u) {
+                scar_st_u32(bad_buf + (size_t)bcnt_off, 1u);
+            }
+            scar_st_u32(bad_buf + (size_t)bbirth_off, (uint32_t)(bh.step_idx - 8ULL));
+            scar_test_qw4_reseal_state_crcs(bad_buf, wr3);
+        }
+        CHECK_TRUE(scar_qw4_state_validate_buf(bad_buf, wr3, 1, NULL) != 0,
+                   "Gate 31: forged biorth_birth with bstep + min_promote_cap >= step_idx must fail");
+
+        /* (h) Clearing Bank 0 post-sinks/post-promotion (b0_wc==0 with sc_sink_count>0 && sc_evicted==1) + v2 round-trip */
+        {
+            CHECK_TRUE(scar_qw4_cpu_bank_clear_mask(e3, 1u << 0) == 0,
+                       "Gate 31: bank_clear_mask(Bank 0) post-promotion failed");
+            ScarQw4StepMetrics sm_c;
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e3, 19u, (0u << SCAR_QW4_STEP_ROUTE_SHIFT) | SCAR_QW4_STEP_SKIP_READOUT,
+                                                  NULL, &sm_c) == 0,
+                       "Gate 31: step after Bank 0 clear failed");
+            size_t wr_c = 0u;
+            CHECK_TRUE(scar_qw4_cpu_save_state_mem(e3, bad_buf, ssz3, &wr_c) == 0 && wr_c == ssz3,
+                       "Gate 31: save_state_mem after Bank 0 clear failed");
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e3, 21u, 0u << SCAR_QW4_STEP_ROUTE_SHIFT, lg_live, &m_live) == 0 &&
+                       scar_qw4_cpu_reset_state(e3) == 0 &&
+                       scar_qw4_cpu_load_state_mem(e3, bad_buf, wr_c, 1) == 0 &&
+                       scar_qw4_cpu_step_token_ex(e3, 21u, 0u << SCAR_QW4_STEP_ROUTE_SHIFT, lg_load, &m_load) == 0 &&
+                       memcmp(lg_live, lg_load, sizeof(lg_live)) == 0,
+                       "Gate 31: SCARQW4S v2 round-trip after Bank 0 clear must be 0.0-ULP identical");
+        }
+
+        /* (e) Bank-0-only promote: forged sc_evicted=1 when step_idx == cap_0 + sink_len must fail */
+        {
+            ScarQw4EngineConfig cfg2;
+            scar_qw4_default_engine_config(&cfg2);
+            cfg2.ring_len       = 16u;
+            cfg2.biorth_slots   = 8u;
+            cfg2.sink_len       = 2u;
+            cfg2.num_ring_banks = 2u;
+            cfg2.ring_banks[0]  = (ScarQw4RingBankSpec){ 0u, 8u, SCAR_QW4_BANK_PROMOTE,   0u };
+            cfg2.ring_banks[1]  = (ScarQw4RingBankSpec){ 8u, 8u, SCAR_QW4_BANK_EPHEMERAL, 0u };
+            ScarQw4CpuEngine* e2 = NULL;
+            CHECK_TRUE(scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &cfg2, &e2) == 0 && e2 != NULL,
+                       "Gate 31: K=2 Bank-0-only promote open failed");
+            for (uint32_t i = 0u; i < 10u; ++i) { /* step_idx == 10 == cap_0 + sink_len */
+                ScarQw4StepMetrics sm;
+                CHECK_TRUE(scar_qw4_cpu_step_token_ex(e2, 4u + i, SCAR_QW4_STEP_SKIP_READOUT, NULL, &sm) == 0,
+                           "Gate 31: K=2 Bank-0 step failed");
+            }
+            size_t ssz2 = scar_qw4_cpu_state_snapshot_bytes(e2);
+            uint8_t* snap2 = (uint8_t*)malloc(ssz2);
+            size_t wr2 = 0u;
+            CHECK_TRUE(snap2 != NULL && scar_qw4_cpu_save_state_mem(e2, snap2, ssz2, &wr2) == 0 && wr2 == ssz2,
+                       "Gate 31: K=2 Bank-0 save failed");
+            ScarQw4StateHeaderV1 h2;
+            memcpy(&h2, snap2, sizeof(h2));
+            ScarQw4StateLayerDescV1 ld1;
+            memcpy(&ld1, snap2 + (size_t)h2.layer_descs_offset + sizeof(ld1), sizeof(ld1));
+            CHECK_TRUE(ld1.sc_evicted == 0u && h2.step_idx == 10ULL, "Gate 31: K=2 sc_evicted must be 0 at cap_0+sink_len");
+            ld1.sc_evicted = 1u;
+            memcpy(snap2 + (size_t)h2.layer_descs_offset + sizeof(ld1), &ld1, sizeof(ld1));
+            scar_test_qw4_reseal_state_crcs(snap2, wr2);
+            CHECK_TRUE(scar_qw4_state_validate_buf(snap2, wr2, 1, NULL) != 0,
+                       "Gate 31: forged sc_evicted=1 at step_idx <= cap_0+sink_len must fail");
+            free(snap2);
+            scar_qw4_cpu_close(e2);
+        }
+
+        free(bad_buf);
+        free(snap3);
+        scar_qw4_cpu_close(e3);
+    }
+
+    (void)unlink(p_m); (void)unlink(p_e); (void)unlink(p_b); (void)unlink(p_u);
+    printf("[PASS] Gate 31: Wave 2D-0 ScarRingBank Foundation (R=2048, K=3 Routing, Q15 Sat, bank_clear_mask & SCARQW4S v2)\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -13874,6 +14281,7 @@ int main(void) {
     if (test_gate28_marco2_qw4_streaming_and_cli() != 0) return 1;
     if (test_gate29_marco3_qw4_c99_engine_and_cli() != 0) return 1;
     if (test_gate30_wavea1_state_snapshot_and_agent() != 0) return 1;
-    printf("=== ALL 30 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate31_wave2d0_ring_banks_and_v2() != 0) return 1;
+    printf("=== ALL 31 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

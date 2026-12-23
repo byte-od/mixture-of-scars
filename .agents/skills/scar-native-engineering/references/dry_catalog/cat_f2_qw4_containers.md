@@ -1,0 +1,120 @@
+# Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`/`SCARQW4P`), `Safetensors` & `ScarJsonCursor`
+
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`96` Estado 1 + `8` Estado 2 = `104` símbolos (`0` Estado 3)**
+
+## Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`/`SCARQW4P`), `Safetensors` & `ScarJsonCursor`
+
+### Estado 1 — Canônico Compartilhado (Reuso Obrigatório, Zero Bypass)
+| Símbolo Canônico | Fonte Única | Alvos | Contrato / Papel |
+| :--- | :--- | :--- | :--- |
+| `SCAR_MOE_MAX_TOPK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto canônico `8u` de MoE Top-K para PoC externa (`SCAR_MOS_MAX_TOPK = 4u` soberano intocado) |
+| `SCAR_QW4_VACUUM_TOKEN_SENTINEL` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Sentinela `0xFFFFFFFFu` de vácuo/abstenção epistêmica em vocabulários `uint32_t` (`V=248320`) |
+| `SCAR_QW4_RECENT_RING_CAP` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Capacidade fixa `64u` do anel anti-loop recente de tokens Qw4 (`scar_qw4_engine_cpu.c` + `scar_qw4_metal.mm` + `scar_infer_shaders.metal`) |
+| `SCAR_QW4_SAMP_NUM_TGS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Grade canônica `64u` TGs para estágios paralelos 1–2 do sampler `Tsallis-1.5` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm` + testes) |
+| `SCAR_QW4_SAMP_MAX_CANDS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Capacidade SRAM `1024u` de candidatos filtrados no sampler `Tsallis-1.5` com fallback full-vocab (`scar_infer_shaders.metal` + `scar_qw4_metal.mm` + testes) |
+| `SCAR_QW4_PREFILL_MAX_BATCH` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto canônico `128u` de lote de prompt prefill Wave C/B2 (`scar_infer_shaders.metal` + `scar_qw4_metal.mm` + testes) |
+| `SCAR_QW4_GEMM_TM` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura de micro-tile de tokens `8u` para `k_qw4_block_gemm` + `k_qw4_moe_group_sort` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm` + testes) |
+| `SCAR_QW4_RAW_GEMM_TM` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura de micro-tile de tokens `8u` para `k_qw4_raw_f16_gemm` Wave B1/B2 (`scar_infer_shaders.metal` + `scar_qw4_metal.mm` + testes) |
+| `SCAR_QW4_GEMV_ROWS_PER_TG` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura canônica `8u` linhas/TG (`2` linhas/SIMDgroup) para `k_qw4_block_gemv` e `k_qw4_raw_f16_gemv` (Wave B2, MSL + host + testes) |
+| `SCAR_QW4_GEMM_ROWS_PER_TG` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura canônica `4u` linhas/TG (`1` linha/SIMDgroup) para `k_qw4_block_gemm` e `k_qw4_raw_f16_gemm` (Wave B2, MSL + host + testes) |
+| `SCAR_QW4_MOE_MAX_ASSIGN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Capacidade fixa `1024u` (`128 * 8`) de atribuições MoE por lote (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `SCAR_QW4_MOE_SORT_EID_SHIFT` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Deslocamento `10u` (`log2(SCAR_QW4_MOE_MAX_ASSIGN)`) para empacotamento `(eid << 10) \| (b << 3) \| k` em `k_qw4_moe_group_sort` + `static_assert` em `scar_qw4_metal.mm` (Wave B2) |
+| `SCAR_QW4_MOE_IND_PREP_GU` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Índice indireto `0u` de `k_qw4_gemv_prep_tiles` MoE `gate_up` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `SCAR_QW4_MOE_IND_SCAR_GU` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Índice indireto `1u` de `k_qw4_gemv_prep_scar` MoE `gate_up` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `SCAR_QW4_MOE_IND_GU` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Índice indireto `2u` de `k_qw4_block_gemm` MoE `gate_up` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `SCAR_QW4_MOE_IND_ACT` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Índice indireto `3u` de `k_qw4_elem_op` porta $C^1$ MoE (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `SCAR_QW4_MOE_IND_PREP_DN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Índice indireto `4u` de `k_qw4_gemv_prep_tiles` MoE `down` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `SCAR_QW4_MOE_IND_SCAR_DN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Índice indireto `5u` de `k_qw4_gemv_prep_scar` MoE `down` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `SCAR_QW4_MOE_IND_DN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Índice indireto `6u` de `k_qw4_block_gemm` MoE `down` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `scar_core_qw4_gemv_tile_w` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura canônica de tile Block-GEMV (`64` ou `fwht_width` em `FWHT_WIDE`, `scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `scar_qw4_validate_moe_slab` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Validador Law-1 de `LayerMoESlab` contíguo (`< 2 GiB`, spans disjuntos, sem `(expert_id, proj_kind)` duplicado) |
+| `scar_qw4_view_bind` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Binder fail-closed Law-1 + dual CRC32 + alinhamento 16 KiB do container `SCARQW41` |
+| `scar_qw4_view_find_tensor` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Busca alignment-safe por `tensor_id` em `ScarQw4View` |
+| `scar_qw4_writer_begin` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Abertura atômica (`scar_open_unique_tmp_fd`, `O_EXCL`/`O_NOFOLLOW`) do escritor streaming `SCARQW41` |
+| `scar_qw4_writer_append_tensor` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Append 64B-alinhado com CRC32 incremental e validação `LayerMoESlab` no escritor `SCARQW41` |
+| `scar_qw4_writer_commit` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Selagem 16 KiB + `hdr_crc32` + `fsync` + `rename` atômico do escritor `SCARQW41` |
+| `scar_engram_view_bind` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Binder fail-closed 64-bit Law-1 do container `SCARENG1` (`E8` `20 B/row` / `E8-MS` `24 B/row`, zero `% 0`) |
+| `scar_engram_encode_row_f32` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Codificador Block-64 `E8`/`E8-MS` + `signs64` + escala `FP16` de linha `SCARENG1` |
+| `scar_engram_decode_row_o1_f32` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Decodificador O(1) alignment-safe Law-8 (`scar_ld_u16`, `FWHT-64` normalizado + `signs64`) de `SCARENG1` |
+| `scar_engram_pack_to_buf` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Empacotador fail-closed com dual CRC32 e auto-validação do container `SCARENG1` |
+| `scar_bpe_pack_to_buf` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Empacotador 64B-alinhado `uint32_t` com dual CRC32 do container `SCARBPE1` |
+| `scar_bpe_view_bind` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Binder Law-1 de `SCARBPE1` (offsets não-decrescentes com suporte a lacunas finais, rejeita tokens vazios em merges, self-loop e pares duplicados) |
+| `scar_bpe_decode_tokens` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Decodificador overflow-safe `uint32_t[] -> bytes` sobre `ScarBpeView` |
+| `scar_bpe_encode_bytes` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Codificador determinístico `bytes -> uint32_t[]` com tabela hash de merges sobre `ScarBpeView` |
+| `scar_safetensors_bind` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Parser puro C11 RFC-8259 (profundidade `<= 32`, `<= 64 MiB`) + Law-1 disjunção de `safetensors` |
+| `scar_safetensors_open_mmap` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Abertura `mmap` segura (`scar_mmap_open`) + bind de arquivo `.safetensors` |
+| `scar_safetensors_close` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Liberação segura de `ScarSafetensorsView` (`tensors` + `munmap`) |
+| `scar_safetensors_find` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Busca exata por nome de tensor em `ScarSafetensorsView` |
+| `scar_safetensors_read_f32` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Leitor Law-8 alignment-safe para `BF16`/`F16`/`F32`/`F64`/`F8_E4M3`/`F8_E5M2`/`I64`..`BOOL` |
+| `scar_qw4_writer_abort` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Limpeza segura + `unlink` de tmp em falha do escritor `SCARQW41` (`scar_qw4_containers.c` + `scar-qw4-convert`) |
+| `scar_bpe_token_bytes` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Consulta O(1) de bytes por `token_id` em `ScarBpeView` (`scar_qw4_containers.c` + `scar-qw4-convert` + testes) |
+| `scar_safetensors_dtype_bytes` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Largura em bytes dos dtypes `safetensors` (`scar_safetensors.c` + testes) |
+| `scar_qw4_make_tensor_id` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Mapeamento bijetivo não-nulo `(layer_idx, sub_id) -> uint32_t tensor_id` |
+| `scar_qw4_sub_allows_raw_f16_mat` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Allowlist canônica fail-closed dos 4 `sub_id` (`DN_IN_{A,B}`, `QSA_{K,V}_PROJ`) elegíveis a `RAW_FP16` dual (`scar-qw4-convert` + C99 + Metal + testes) |
+| `ScarMoeSlabEntryInput` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Entrada de blob `SC2DSCAR v2` para empacotamento em `LayerMoESlab` contíguo |
+| `scar_qw4_pack_moe_slab_to_buf` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Empacotador `< 2 GiB` 64B-alinhado + auto-validador de `LayerMoESlab` (`scar_qw4_containers.c` + `scar-qw4-convert` + testes) |
+| `ScarEngramStreamWriter` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Escritor streaming atômico 64-bit `SCARENG1` (`O_EXCL`/`O_NOFOLLOW` + CRC32 incremental + `fsync` + `rename`) |
+| `scar_engram_writer_begin` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Inicialização atômica do escritor streaming `SCARENG1` (metadados 64B-alinhados + `lstat` anti-symlink) |
+| `scar_engram_writer_append_rows_f32` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Append paralelo (`scar_parallel_chunks_run`) em blocos de 1024 linhas `E8`/`E8-MS` + CRC32 incremental |
+| `scar_engram_writer_commit` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Selagem fail-closed (`rows_written == num_entries`, pad 64B, dual CRC32, `lseek(0)`, `fsync`, `rename`) |
+| `scar_engram_writer_abort` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Limpeza segura + `unlink` de tmp em falha do escritor streaming `SCARENG1` |
+| `scar_bpe_convert_hf_tokenizer_json` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Conversor offline `tokenizer.json -> SCARBPE1` (GPT-2 inverse `U+0100->0x00`, `added_tokens` raw UTF-8, `["a","b"]` & `"a b"`, lacunas) |
+| `scar_safetensors_read_slice_f32` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Leitor alignment-safe de fatia arbitrária `[elem_offset .. +elem_count)` em `ScarSafetensorsView` (`scar_safetensors.c` + `scar-qw4-convert` + testes) |
+| `scar_safetensors_read_i64` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Leitor exato 64-bit `I64` (`> 2^24` sem perda FP32, `scar_ld_le_i64`, fail-closed fora de `SCAR_ST_DT_I64`) |
+| `ScarJsonCursor` | `native/include/scar_codec_internal.h` | C11 / C++20 | Cursor do micro-lexer RFC-8259 compartilhado por `safetensors`, `tokenizer.json`, `scar-qw4-convert` e `scar_qw4_agent.c` |
+| `scar_json_skip_ws` | `native/include/scar_codec_internal.h` | C11 / C++20 | Avanço de espaços RFC-8259 sobre `ScarJsonCursor` |
+| `scar_json_parse_string` | `native/include/scar_codec_internal.h` | C11 / C++20 | Parser de string JSON com decodificação UTF-8/surrogates e modo NUL-safe (`allow_nul`) |
+| `scar_json_parse_u64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Parser overflow-safe de inteiro JSON `uint64_t` |
+| `scar_json_parse_f64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Parser finito RFC-8259 `double` sobre `ScarJsonCursor` (`scar_safetensors.c` + `scar_qw4_agent.c`) |
+| `scar_json_parse_bool` | `native/include/scar_codec_internal.h` | C11 / C++20 | Parser de booleano JSON (`true`/`false`) |
+| `scar_json_parse_null` | `native/include/scar_codec_internal.h` | C11 / C++20 | Parser de literal JSON `null` sobre `ScarJsonCursor` (`scar_safetensors.c` + `scar_qw4_agent.c`) |
+| `scar_json_skip_value` | `native/include/scar_codec_internal.h` | C11 / C++20 | Skipper recursivo com limite de profundidade `<= 32` sobre `ScarJsonCursor` |
+| `scar_json_escape_bytes` | `native/include/scar_codec_internal.h` | C11 / C++20 | Escapador RFC-8259 de bytes UTF-8 para interior de string JSON (`scar_safetensors.c` + `scar_qw4_agent.c` + `scar_qw4_serve.c`) |
+| `scar_hash_bytes_fnv1a64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Hash FNV-1a 64-bit + `scar_core_splitmix64` compartilhado por `SCARBPE1`, `SCARQW4S`, `ScarQw4PrefixCache` e `scar-qw4-convert` |
+| `scar_core_engram_ngram_hash_u64` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Hash determinístico 64-bit de N-grama PLE/Engram (`scar_qw4_engine_cpu.c` + `scar_qw4_metal.mm` + `test_c99_phase0.c`) |
+| `scar_qw4_view_get_desc` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Leitor indexado alignment-safe de descritor `SCARQW41` (`scar_qw4_engine_cpu.c` + `scar_qw4_metal.mm` + `test_c99_phase0.c`) |
+| `SCAR_QW4_FAST_PDOT_MIN_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `0x33800000u` (`2^-24`) Law-7 anti-FTZ compartilhado por `msl_qw4_block_accum_hybrid` (`scar_infer_shaders.metal`) e `scar_core_qw4_biorth_dd_is_normal_f32` (`scar_math_2e_core.inc`) |
+| `ScarQw4StateHeaderV1` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Cabeçalho binário 128B Law-1 `SCARQW4S` de snapshot $\mathcal{O}(1)$ cross-backend C99 $\leftrightarrow$ Metal |
+| `SCAR_QW4_STATE_MAX_STEP_IDX` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Teto causal fixo v1 `UINT32_MAX - 32ULL` de `step_idx` impedindo wraparound uint32 em snapshots `SCARQW4S` sem quebrar ABI v1 (`scar_qw4_containers.c` + C99 + Metal + Gate 30) |
+| `ScarQw4StateLayerDescV1` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Descritor binário 128B por camada do container `SCARQW4S` (DeltaNet + SCache + PLE) |
+| `scar_qw4_state_validate_buf` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Validador standalone Law-1 + causal `step_idx` + finitude de buffer `SCARQW4S` |
+| `ScarQw4StateLayerBind` | `native/include/scar_codec_internal.h` | C11 / C++20 | Adapter interno de ponteiros por camada compartilhado por C99 e Metal para pack/unpack `SCARQW4S` |
+| `ScarQw4StateEngineBind` | `native/include/scar_codec_internal.h` | C11 / C++20 | Adapter interno de estado global compartilhado por C99 (`dn_state_transposed=1`) e Metal (`0`) |
+| `scar_qw4_state_calc_total_bytes` | `native/include/scar_codec_internal.h` | C11 / C++20 | Calculadora 64B-alinhada overflow-safe do tamanho exato de snapshot `SCARQW4S` (`scar_qw4_containers.c` + C99 + Metal) |
+| `scar_qw4_state_pack_mem` | `native/include/scar_codec_internal.h` | C11 / C++20 | Serializador único `SCARQW4S` com transposição `[nv,vd,kd]->[nv,kd,vd]` e auto-validação (C99 + Metal) |
+| `scar_qw4_state_unpack_mem` | `native/include/scar_codec_internal.h` | C11 / C++20 | Desserializador único transacional 2-fases fail-closed `SCARQW4S` (C99 + Metal) |
+| `scar_qw4_state_save_file_bind` | `native/include/scar_codec_internal.h` | C11 / C++20 | Escritor atômico (`scar_write_buffer_atomic`, zero `O_TRUNC`) de arquivo `.qw4state` (C99 + Metal) |
+| `scar_qw4_state_load_file_bind` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitor `O_NOFOLLOW` + `S_ISREG` + `read()` exato (zero `SIGBUS`) de arquivo `.qw4state` (C99 + Metal) |
+| `scar_qw4_state_compute_geom_hash` | `native/include/scar_codec_internal.h` | C11 / C++20 | Fingerprint FNV1a-64 de pesos + geometria + dinâmica + `uscar_fingerprint` (`scar_qw4_containers.c` + C99 + Metal) |
+| `ScarQw4DiskPrefixHeaderV1` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Cabeçalho binário 64B Law-1 `SCARQW4P v1` de prefixo persistente em disco com `tokens_crc32`, `model_geom_hash` e `uscar_fingerprint` |
+| `scar_qw4_disk_prefix_calc_total_bytes` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Calculadora 64B-alinhada overflow-safe do tamanho total `SCARQW4P v1` (`scar_qw4_containers.c` + `scar_qw4_agent.c` + Gate 30) |
+| `scar_qw4_disk_prefix_pack_buf` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Empacotador auto-validado `SCARQW4P v1` (`tokens` + pad 64B + `SCARQW4S` + dual CRC32; `scar_qw4_containers.c` + `scar_qw4_agent.c` + Gate 30) |
+| `scar_qw4_disk_prefix_validate_header` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Validador Law-1 de cabeçalho 64B `SCARQW4P v1` + disjunção de 3 spans (`scar_qw4_containers.c` + `scar_qw4_agent.c` + Gate 30) |
+| `scar_qw4_disk_prefix_validate_buf` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Validador completo Law-1 + CRC32 + coerência `step_idx == n_tokens` de buffer `SCARQW4P v1` (`scar_qw4_containers.c` + `scar_qw4_agent.c` + Gate 30) |
+| `SCAR_QW4_HC4_MEAN_SCALE_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Fator `0.25f` de média de 4 streams HC (`C99` + `MSL` + `CUDA`, Step 2B) |
+| `scar_qw4_validate_raw_tensor_bytes` | `native/include/scar_qw4_containers.h` | C11 / C++20 / CUDA | Validador fail-closed de tensores brutos FP32/FP16/I64 (`C99` + `Metal` + `CUDA`, Step 2B) |
+| `SCAR_QW4_SAMP_FILTER_MARGIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Margem `2.0001f` do filtro exato `Tsallis-1.5` (`MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_FAST_TILE_E_SPAN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Amplitude binária `64` em `2^E` do fast-path GEMV (`MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_FAST_BS_MIN_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `0x38800000u` (`2^-14`) de escala FP16 normal (`MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_FAST_PDOT_MAX_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `0x67800000u` (`2^+80`) anti-overflow `FWHT_WIDE` (`MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_RAW_FAST_ABS_LO_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `0x2B800000u` (`2^-40`) fast-path FP16 (`MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_RAW_FAST_ABS_HI_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `0x53800000u` (`2^+40`) fast-path FP16 (`MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_STATE_VERSION_V2` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Versão `2u` do container `SCARQW4S` com `ScarRingBank` particionado e omissão de bancos efêmeros (`scar_qw4_containers.c` + Gate 31, Wave 2D-0) |
+| `scar_qw4_state_v2_num_banks` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Extrator de `num_banks` de `hdr.reserved[0]` em `SCARQW4S v2` (`scar_qw4_containers.c` + Gate 31, Wave 2D-0) |
+| `scar_qw4_state_v2_persisted_slots` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Extrator de `persisted_slots` de `hdr.reserved[0]` em `SCARQW4S v2` (`scar_qw4_containers.c` + Gate 31, Wave 2D-0) |
+| `scar_qw4_state_v2_biorth_buckets` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Extrator de `biorth_buckets` de `hdr.reserved[0]` em `SCARQW4S v2` (`scar_qw4_containers.c`, Wave 2D-0) |
+
+### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
+| Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
+| :--- | :--- | :--- |
+| `ScarQw4SubId` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (enum canônico de sub-IDs `SCARQW41`) |
+| `scar_json_parse_i64` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (parser overflow-safe JSON `int64_t` em `scar_safetensors.c`; promover no 2º chamador direto) |
+| `SCAR_QW4_MOE_IND_COUNT` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (contagem canônica `7u` de slots `ScarGpuIndirectArgs` em `scar_qw4_metal.mm`) |
+| `scar_qw4_state_v2_pack_rsv0` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (empacotador `reserved[0]` v2, `1×` em `scar_qw4_state_pack_mem`, Wave 2D-0) |
+| `SCAR_QW4_STATE_FLAG_RING_FP16` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (flag v2 `0x02u` para `Ring K/V FP16`, promovida na Etapa 2D-2) |
+| `SCAR_QW4_STATE_FLAG_RING_ELASTIC` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (flag v2 `0x04u` para 2-Zonas elástico, promovida na Etapa 2D-3) |
+| `SCAR_QW4_STATE_FLAG_HAS_RING_TAG` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (flag v2 `0x08u` para `ArtifactRing ring_tag`, promovida na Etapa 2D-2) |
+| `SCAR_QW4_STATE_FLAG_V2_KNOWN_MASK` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (máscara `0x0Fu` de flags v2, promovida na Etapa 2D-2) |
+
+### Estado 3 — Dívida DRY Aberta
+- **0 itens.**

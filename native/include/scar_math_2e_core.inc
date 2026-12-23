@@ -2859,14 +2859,28 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 }
 
 /* Single-source Route-1 Qw4 SCache, recent-ring, sampler & batched prefill capacities (shared across C11 / C++20 / CUDA / Metal MSL). */
-#define SCAR_QW4_RECENT_RING_CAP        64u
-#define SCAR_QW4_MIN_RING_LEN            4u
-#define SCAR_QW4_MAX_RING_LEN          512u
-#define SCAR_QW4_MIN_BIORTH_SLOTS        4u
-#define SCAR_QW4_MAX_BIORTH_SLOTS      256u
-#define SCAR_QW4_MAX_SINK_LEN            8u
-#define SCAR_QW4_MAX_JOINT_SLOTS       (SCAR_QW4_MAX_RING_LEN + SCAR_QW4_MAX_SINK_LEN + SCAR_QW4_MAX_BIORTH_SLOTS)
-#define SCAR_QW4_MAX_HEAD_DIM         1024u
+#define SCAR_QW4_RECENT_RING_CAP          64u
+#define SCAR_QW4_MIN_RING_LEN              4u
+#define SCAR_QW4_DEFAULT_CLI_RING_LEN    512u
+#define SCAR_QW4_MAX_RING_LEN           2048u
+#define SCAR_QW4_MIN_BIORTH_SLOTS          4u
+#define SCAR_QW4_DEFAULT_CLI_BIORTH_SLOTS 256u
+#define SCAR_QW4_MAX_BIORTH_BUCKET_SLOTS 256u
+#define SCAR_QW4_MAX_BIORTH_SLOTS        256u
+#define SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS  512u
+#define SCAR_QW4_MAX_SINK_LEN              8u
+#define SCAR_QW4_MAX_RING_BANKS            8u
+#define SCAR_QW4_MAX_BIORTH_BUCKETS        4u
+#define SCAR_QW4_MAX_JOINT_SLOTS         (SCAR_QW4_MAX_RING_LEN + SCAR_QW4_MAX_SINK_LEN + SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS)
+#define SCAR_QW4_STATE_MAX_ATTN_Q15      (1u << 30)
+#define SCAR_QW4_BANK_EPHEMERAL          0x01u /* 0 = persisted in SCARQW4S v2; 1 = 0B on wire, cleared on unpack */
+#define SCAR_QW4_BANK_PROMOTE            0x02u /* 1 = eviction runs W_fast + Biorth + RRR drain; 0 = pure ring overwrite */
+#define SCAR_QW4_BANK_ELASTIC            0x04u /* Stage 2D-3: 2-Zone min-attention elastic eviction outside FIFO tail */
+#define SCAR_QW4_BANK_SUPERSEDE          0x08u /* Stage 2D-2: ArtifactRing hole-free tag supersede */
+#define SCAR_QW4_BANK_FREEZE_ONCE        0x10u /* Stage 2D-2: GoalPin write-once bank */
+#define SCAR_QW4_BANK_ACTIVE_MASK        (SCAR_QW4_BANK_EPHEMERAL | SCAR_QW4_BANK_PROMOTE) /* Stage 2D-0 active policies */
+#define SCAR_QW4_BANK_KNOWN_MASK         0x1Fu
+#define SCAR_QW4_MAX_HEAD_DIM           1024u
 #define SCAR_QW4_SAMP_NUM_TGS           64u
 #define SCAR_QW4_SAMP_MAX_CANDS       1024u
 #define SCAR_QW4_SAMP_FILTER_MARGIN_F32 2.0001f
@@ -2905,10 +2919,21 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 #define SCAR_QW4_SC_META_PER_KV          4u
 #define SCAR_QW4_SC_META_INNOV_IDX       3u
 #define SCAR_QW4_SC_META_BIORTH_EVICT_IDX    5u
+#define SCAR_QW4_SC_META_EVICT_STEP_IDX      6u
+#define SCAR_QW4_SC_META_EVICT_BANK_IDX      7u
 #define SCAR_QW4_SC_META_KV_BCNT_OFF         0u
 #define SCAR_QW4_SC_META_KV_SEMA_OFF         1u
 #define SCAR_QW4_SC_META_KV_GINV_VALID_OFF   2u
 #define SCAR_QW4_SC_META_KV_GINV_WRITES_OFF  3u
+#define SCAR_QW4_SC_META_BANK_WORDS          4u
+#define SCAR_QW4_SC_META_BANK_RPOS_OFF       0u
+#define SCAR_QW4_SC_META_BANK_RVAL_OFF       1u
+#define SCAR_QW4_SC_META_BANK_WC_OFF         2u
+#define SCAR_QW4_SC_META_BANK_FLAGS_OFF      3u
+#define SCAR_QW4_SC_META_BSPEC_OFFSET_OFF    0u
+#define SCAR_QW4_SC_META_BSPEC_CAP_OFF       1u
+#define SCAR_QW4_SC_META_BSPEC_POL_OFF       2u
+#define SCAR_QW4_SC_META_BSPEC_PAD_OFF       3u
 #define SCAR_QW4_BIORTH_WOODBURY_REFRESH_PERIOD       64u
 #define SCAR_QW4_BIORTH_WOODBURY_ALPHA_MIN_RATIO_F32  0.25f
 #define SCAR_QW4_BIORTH_WOODBURY_DIAG_MAX_RATIO_F32   1.25f
@@ -3036,11 +3061,96 @@ SCAR_M2E_FN float scar_core_qw4_biorth_ridge_f32(SCAR_M2E_U32 bcnt, SCAR_M2E_U32
     return (bcnt > head_dim) ? 5.0e-3f : SCAR_BIORTH_LAMBDA_DEFAULT_F32;
 }
 
+/* Wave 2D-0 DRY: Future-proof unified GPU d_sc_meta layout across ScarRingBank (K<=8) & Multi-Bucket Biorth (K_b<=4):
+ * [0..7]: global hdr | [8 .. 8 + 4*n_kv*K_b): per-(hkv,bkt) | (when K>=2): bank_state[4*K] + bank_spec[4*K].
+ * Bit-identical to scar_core_qw4_sc_meta_len(n_kv) when num_banks <= 1 && num_buckets <= 1. */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_sc_meta_kv_off(SCAR_M2E_U32 hkv, SCAR_M2E_U32 bkt, SCAR_M2E_U32 num_buckets) {
+    SCAR_M2E_U32 kb = (num_buckets > (SCAR_M2E_U32)0u) ? num_buckets : (SCAR_M2E_U32)1u;
+    return (SCAR_M2E_U32)SCAR_QW4_SC_META_HDR_LEN + (SCAR_M2E_U32)SCAR_QW4_SC_META_PER_KV * (hkv * kb + bkt);
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_sc_meta_bank_state_off(SCAR_M2E_U32 n_kv, SCAR_M2E_U32 num_buckets, SCAR_M2E_U32 bank) {
+    SCAR_M2E_U32 nk = (n_kv > (SCAR_M2E_U32)0u) ? n_kv : (SCAR_M2E_U32)1u;
+    SCAR_M2E_U32 kb = (num_buckets > (SCAR_M2E_U32)0u) ? num_buckets : (SCAR_M2E_U32)1u;
+    return (SCAR_M2E_U32)SCAR_QW4_SC_META_HDR_LEN + (SCAR_M2E_U32)SCAR_QW4_SC_META_PER_KV * nk * kb +
+           (SCAR_M2E_U32)SCAR_QW4_SC_META_BANK_WORDS * bank;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_sc_meta_bank_spec_off(
+    SCAR_M2E_U32 n_kv,
+    SCAR_M2E_U32 num_buckets,
+    SCAR_M2E_U32 num_banks,
+    SCAR_M2E_U32 bank
+) {
+    SCAR_M2E_U32 nk = (n_kv > (SCAR_M2E_U32)0u) ? n_kv : (SCAR_M2E_U32)1u;
+    SCAR_M2E_U32 kb = (num_buckets > (SCAR_M2E_U32)0u) ? num_buckets : (SCAR_M2E_U32)1u;
+    SCAR_M2E_U32 nb = (num_banks > (SCAR_M2E_U32)0u) ? num_banks : (SCAR_M2E_U32)1u;
+    return (SCAR_M2E_U32)SCAR_QW4_SC_META_HDR_LEN + (SCAR_M2E_U32)SCAR_QW4_SC_META_PER_KV * nk * kb +
+           (SCAR_M2E_U32)SCAR_QW4_SC_META_BANK_WORDS * (nb + bank);
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_sc_meta_len_ex(SCAR_M2E_U32 n_kv, SCAR_M2E_U32 num_banks, SCAR_M2E_U32 num_buckets) {
+    SCAR_M2E_U32 nk = (n_kv > (SCAR_M2E_U32)0u) ? n_kv : (SCAR_M2E_U32)1u;
+    SCAR_M2E_U32 nb = (num_banks > (SCAR_M2E_U32)0u) ? num_banks : (SCAR_M2E_U32)1u;
+    SCAR_M2E_U32 kb = (num_buckets > (SCAR_M2E_U32)0u) ? num_buckets : (SCAR_M2E_U32)1u;
+    SCAR_M2E_U64 r  = (SCAR_M2E_U64)SCAR_QW4_SC_META_HDR_LEN +
+                      (SCAR_M2E_U64)SCAR_QW4_SC_META_PER_KV * (SCAR_M2E_U64)nk * (SCAR_M2E_U64)kb;
+    if (nb >= (SCAR_M2E_U32)2u) {
+        r += (SCAR_M2E_U64)SCAR_QW4_SC_META_BANK_WORDS * (SCAR_M2E_U64)nb * (SCAR_M2E_U64)2u;
+    }
+    return (r > (SCAR_M2E_U64)0xFFFFFFFFu) ? (SCAR_M2E_U32)0u : (SCAR_M2E_U32)r;
+}
+
 /* Wave L1: Single-source uint32 element count of per-layer GPU SCache metadata buffer [8 + 4 * n_kv] (0 on u32 overflow). */
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_sc_meta_len(SCAR_M2E_U32 n_kv) {
-    SCAR_M2E_U32 nk = (n_kv > (SCAR_M2E_U32)0u) ? n_kv : (SCAR_M2E_U32)1u;
-    SCAR_M2E_U64 r = (SCAR_M2E_U64)SCAR_QW4_SC_META_HDR_LEN + (SCAR_M2E_U64)SCAR_QW4_SC_META_PER_KV * (SCAR_M2E_U64)nk;
-    return (r > (SCAR_M2E_U64)0xFFFFFFFFu) ? (SCAR_M2E_U32)0u : (SCAR_M2E_U32)r;
+    return scar_core_qw4_sc_meta_len_ex(n_kv, (SCAR_M2E_U32)1u, (SCAR_M2E_U32)1u);
+}
+
+/* Wave 2D-0 DRY: Bit-packed ScarGpuQw4ScacheParams.bank_cfg ([0..7]=num_banks, [8..15]=write_bank, [16..23]=read_mask, [24..31]=biorth_buckets). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_pack_bank_cfg(
+    SCAR_M2E_U32 num_banks,
+    SCAR_M2E_U32 write_bank,
+    SCAR_M2E_U32 read_mask,
+    SCAR_M2E_U32 biorth_buckets
+) {
+    SCAR_M2E_U32 nb = (num_banks > (SCAR_M2E_U32)0u) ? (num_banks & (SCAR_M2E_U32)0xFFu) : (SCAR_M2E_U32)1u;
+    SCAR_M2E_U32 wb = write_bank & (SCAR_M2E_U32)0xFFu;
+    SCAR_M2E_U32 rm = read_mask & (SCAR_M2E_U32)0xFFu;
+    SCAR_M2E_U32 kb = (biorth_buckets > (SCAR_M2E_U32)0u) ? (biorth_buckets & (SCAR_M2E_U32)0xFFu) : (SCAR_M2E_U32)1u;
+    return nb | (wb << (SCAR_M2E_U32)8u) | (rm << (SCAR_M2E_U32)16u) | (kb << (SCAR_M2E_U32)24u);
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_bank_cfg_num_banks(SCAR_M2E_U32 bank_cfg) {
+    SCAR_M2E_U32 nb = bank_cfg & (SCAR_M2E_U32)0xFFu;
+    return (nb > (SCAR_M2E_U32)0u) ? nb : (SCAR_M2E_U32)1u;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_bank_cfg_write_bank(SCAR_M2E_U32 bank_cfg) {
+    return (bank_cfg >> (SCAR_M2E_U32)8u) & (SCAR_M2E_U32)0xFFu;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_bank_cfg_read_mask(SCAR_M2E_U32 bank_cfg) {
+    SCAR_M2E_U32 rm = (bank_cfg >> (SCAR_M2E_U32)16u) & (SCAR_M2E_U32)0xFFu;
+    return (rm != (SCAR_M2E_U32)0u) ? rm : (SCAR_M2E_U32)0xFFu;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_bank_cfg_biorth_buckets(SCAR_M2E_U32 bank_cfg) {
+    SCAR_M2E_U32 kb = (bank_cfg >> (SCAR_M2E_U32)24u) & (SCAR_M2E_U32)0xFFu;
+    return (kb > (SCAR_M2E_U32)0u) ? kb : (SCAR_M2E_U32)1u;
+}
+
+/* Wave 2D-0 DRY: Overflow-free saturating Q15 addition strictly clamped to SCAR_QW4_STATE_MAX_ATTN_Q15 (1u<<30).
+ * Commutative & associative across threads (fixes uint32 wrap at R=2048, gqa_rep=64 and long-lived banks). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_q15_sat_add_u32(SCAR_M2E_U32 cur, SCAR_M2E_U32 add) {
+    SCAR_M2E_U32 cap = (SCAR_M2E_U32)SCAR_QW4_STATE_MAX_ATTN_Q15;
+    if (cur >= cap) return cap;
+    SCAR_M2E_U32 rem = cap - cur;
+    return (add >= rem) ? cap : (cur + add);
+}
+
+/* Wave 2D-0 DRY: Exact global slot age from persisted ring_birth[gslot] (valid across non-consecutive multi-bank writes). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_ring_birth_age_u32(SCAR_M2E_U32 step_idx, SCAR_M2E_U32 birth_step) {
+    return (step_idx >= birth_step) ? (step_idx - birth_step) : (SCAR_M2E_U32)0u;
 }
 
 /* Tsallis-1.5 K-simplex centroid curvature alignment (1 / sqrt(K) for K >= 2, else 1.0). */

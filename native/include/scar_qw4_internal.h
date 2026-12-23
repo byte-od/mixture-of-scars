@@ -23,6 +23,7 @@ typedef struct {
     size_t   w_fast_bytes;
     size_t   ring_kv_bytes;
     size_t   ring_attn_bytes;
+    size_t   ring_aux_bytes;     /* ring_attn_bytes + (K>=2 ? ring_len*4 : 0) co-located in 1 GPU buffer -> 0 extra bindings */
     size_t   sink_kv_bytes;
     size_t   biorth_kv_bytes;
     size_t   biorth_scalar_bytes;
@@ -43,7 +44,8 @@ static inline int scar_qw4_calc_scache_layer_sizes(
 ) {
     if (cfg == NULL || out_sz == NULL || kv_out == 0u || n_kv == 0u || sub_d == 0u) return -1;
     memset(out_sz, 0, sizeof(*out_sz));
-    const uint32_t meta_u32_len = scar_core_qw4_sc_meta_len(n_kv);
+    const uint32_t nb = (cfg->num_ring_banks > 0u) ? cfg->num_ring_banks : 1u;
+    const uint32_t meta_u32_len = scar_core_qw4_sc_meta_len_ex(n_kv, nb, 1u);
     size_t bmax_sq = 0u;
     if (meta_u32_len == 0u ||
         scar_checked_mul_sz((size_t)cfg->biorth_slots, (size_t)cfg->biorth_slots, &bmax_sq) != 0 ||
@@ -58,10 +60,22 @@ static inline int scar_qw4_calc_scache_layer_sizes(
         memset(out_sz, 0, sizeof(*out_sz));
         return -1;
     }
+    size_t ring_birth_bytes = 0u;
+    if (nb >= 2u) {
+        if (scar_checked_mul_sz((size_t)cfg->ring_len, sizeof(uint32_t), &ring_birth_bytes) != 0) {
+            memset(out_sz, 0, sizeof(*out_sz));
+            return -1;
+        }
+    }
+    if (out_sz->ring_attn_bytes > SIZE_MAX - ring_birth_bytes) {
+        memset(out_sz, 0, sizeof(*out_sz));
+        return -1;
+    }
+    out_sz->ring_aux_bytes = out_sz->ring_attn_bytes + ring_birth_bytes;
     if (max_single_buf > 0u &&
         (out_sz->w_fast_bytes > max_single_buf ||
          out_sz->ring_kv_bytes > max_single_buf ||
-         out_sz->ring_attn_bytes > max_single_buf ||
+         out_sz->ring_aux_bytes > max_single_buf ||
          out_sz->sink_kv_bytes > max_single_buf ||
          out_sz->biorth_kv_bytes > max_single_buf ||
          out_sz->biorth_scalar_bytes > max_single_buf ||
@@ -74,7 +88,7 @@ static inline int scar_qw4_calc_scache_layer_sizes(
     if (scar_checked_add_u64(&tot, (uint64_t)out_sz->w_fast_bytes) != 0 ||
         scar_checked_add_u64(&tot, (uint64_t)out_sz->ring_kv_bytes) != 0 ||
         scar_checked_add_u64(&tot, (uint64_t)out_sz->ring_kv_bytes) != 0 ||
-        scar_checked_add_u64(&tot, (uint64_t)out_sz->ring_attn_bytes) != 0 ||
+        scar_checked_add_u64(&tot, (uint64_t)out_sz->ring_aux_bytes) != 0 ||
         scar_checked_add_u64(&tot, (uint64_t)out_sz->sink_kv_bytes) != 0 ||
         scar_checked_add_u64(&tot, (uint64_t)out_sz->sink_kv_bytes) != 0 ||
         scar_checked_add_u64(&tot, (uint64_t)out_sz->biorth_kv_bytes) != 0 ||
@@ -95,8 +109,48 @@ static inline int scar_qw4_calc_scache_layer_sizes(
     return 0;
 }
 
+/* Single-source host/UMA O(1) ScarRingBank selective clear for one SCache layer (shared by C99 CPU & Apple Metal UMA). */
+static inline void scar_qw4_scache_clear_banks_host(
+    const ScarQw4RingBankSpec* banks,
+    uint32_t num_banks,
+    uint32_t bank_mask,
+    uint32_t ring_len,
+    uint32_t kv_out,
+    uint32_t n_kv,
+    float* ring_k,
+    float* ring_v,
+    uint32_t* ring_attn_q15,
+    uint32_t* ring_birth_opt,
+    uint32_t* bank_state_base_opt,
+    uint32_t* legacy_rpos_opt,
+    uint32_t* legacy_rval_opt
+) {
+    if (banks == NULL || bank_mask == 0u || ring_k == NULL || ring_v == NULL || ring_attn_q15 == NULL) return;
+    for (uint32_t b = 0u; b < num_banks; ++b) {
+        if ((bank_mask & (1u << b)) == 0u) continue;
+        const uint32_t off = banks[b].offset;
+        const uint32_t cap = banks[b].cap;
+        memset(ring_k + (size_t)off * (size_t)kv_out, 0, (size_t)cap * (size_t)kv_out * sizeof(float));
+        memset(ring_v + (size_t)off * (size_t)kv_out, 0, (size_t)cap * (size_t)kv_out * sizeof(float));
+        for (uint32_t hkv = 0u; hkv < n_kv; ++hkv) {
+            memset(ring_attn_q15 + (size_t)hkv * (size_t)ring_len + (size_t)off, 0, (size_t)cap * sizeof(uint32_t));
+        }
+        if (ring_birth_opt != NULL) {
+            memset(ring_birth_opt + (size_t)off, 0, (size_t)cap * sizeof(uint32_t));
+        }
+        if (bank_state_base_opt != NULL) {
+            memset(bank_state_base_opt + (size_t)b * SCAR_QW4_SC_META_BANK_WORDS, 0,
+                   SCAR_QW4_SC_META_BANK_WORDS * sizeof(uint32_t));
+        }
+        if (b == 0u) {
+            if (legacy_rpos_opt != NULL) *legacy_rpos_opt = 0u;
+            if (legacy_rval_opt != NULL) *legacy_rval_opt = 0u;
+        }
+    }
+}
+
 /* Single-source common ScarQw4StateEngineBind header/config/CRC initializer
- * (shared across C99 CPU, Apple Metal, and NVIDIA CUDA for exact SCARQW4S v1 parity). */
+ * (shared across C99 CPU, Apple Metal, and NVIDIA CUDA for exact SCARQW4S v1/v2 parity). */
 static inline void scar_qw4_state_bind_init_common(
     ScarQw4StateEngineBind* eb,
     const ScarQw4ModelInfo* info,
@@ -132,6 +186,16 @@ static inline void scar_qw4_state_bind_init_common(
     eb->ring_len            = cfg->ring_len;
     eb->biorth_slots        = cfg->biorth_slots;
     eb->sink_len            = cfg->sink_len;
+    eb->num_ring_banks      = (cfg->num_ring_banks > 0u) ? cfg->num_ring_banks : 1u;
+    eb->biorth_buckets      = 1u;
+    eb->state_v2_flags      = 0u;
+    memcpy(eb->ring_banks, cfg->ring_banks, sizeof(eb->ring_banks));
+    if (cfg->num_ring_banks == 0u) {
+        eb->ring_banks[0].offset       = 0u;
+        eb->ring_banks[0].cap          = cfg->ring_len;
+        eb->ring_banks[0].policy_flags = SCAR_QW4_BANK_PROMOTE;
+        eb->ring_banks[0].pad0         = 0u;
+    }
     eb->so2_phase_dim       = cfg->so2_phase_dim;
     eb->so2_base_freq       = cfg->so2_base_freq;
     eb->scache_ring_beta    = cfg->scache_ring_beta;

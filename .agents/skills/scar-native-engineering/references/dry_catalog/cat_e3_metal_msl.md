@@ -1,6 +1,6 @@
 # Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`111` Estado 1 + `68` Estado 2 = `179` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`113` Estado 1 + `68` Estado 2 = `181` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
@@ -118,6 +118,8 @@
 | `msl_qw4_raw_f16_vec4_chunk_step` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Passo híbrido 128-col normal-range / Law-7 `2^E` (usando `simd_min`, zero `simd_all`) compartilhado por `k_qw4_raw_f16_gemv` e `k_qw4_raw_f16_gemm` (Wave B1/B2) |
 | `msl_qw4_raw_f16_vec4_finalize` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Finalizador único de fusão `fast_acc + (row_m, row_e)` compartilhado por `k_qw4_raw_f16_gemv` e `k_qw4_raw_f16_gemm` (Wave B1) |
 | `msl_qw4_fold_mean_2e` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Média dobrada `2^E` FTZ-imune (`msl_qw4_fma_2e_bits` + `msl_ldexp_2e_ftz_safe`) compartilhada por `k_qw4_scache_mh_update` e `k_qw4_elem_op` `mode==8u` (Wave D1) |
+| `msl_atomic_sat_add_q15_u32` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Acumulador CAS lock-free saturado Q15 `<= 1u << 30` (`ring_attn_q15` + `biorth_attn_q15` em `k_qw4_scache_mh_recall`, Wave 2D-0) |
+| `msl_qw4_map_ring_slot` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Mapeador único índice lógico -> slot global `ScarRingBank` nos 3 pontos de `k_qw4_scache_mh_recall` (Wave 2D-0) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -166,7 +168,7 @@
 | `k_qw4_deltanet_recur` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel de recorrência matricial $\mathcal{O}(1)$ DeltaNet + `2^E` RMS zero-`eps`, ligado em `scar_qw4_metal.mm`) |
 | `k_qw4_scache_mh_update` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (estágio 6a 1-TG de atualização `SCache MH` $\mathcal{O}(1)$: normas `2^E`, `W_fast` hoisted, stash de evicção, anel, `qu_D` condicional, ligado em `scar_qw4_metal.mm`) |
 | `k_qw4_scache_mh_biorth_update` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (estágio 6b multi-TG `Grid=(n_kv,1,1)` de admissão SIMD sem barreiras + Schur–Woodbury $\mathcal{O}(M^2+M\cdot d)$ + refresh Cholesky em `scar_qw4_metal.mm`, Wave B3) |
-| `k_qw4_scache_mh_recall` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (estágio 6c multi-TG `Grid=(n_q,1,1)` de recall GQA paralelo com 8 SIMDgroups + `msl_qw4_simd32_dot_2e_tg_dev` híbrido `float4` + compactação esparsa `Tsallis-1.5`, ligado em `scar_qw4_metal.mm`) |
+| `k_qw4_scache_mh_recall` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (estágio 6c multi-TG `Grid=(n_q,1,1)` de recall GQA paralelo `< 16 KiB` SRAM até `N_joint=2568` + compactação paralela + CAS Q15 sat, ligado em `scar_qw4_metal.mm`) |
 | `k_qw4_engram_fuse` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel de fusão Layer-1 PLE/Engram `SCARENG1` com conv1d + porta $C^1$, ligado em `scar_qw4_metal.mm`) |
 | `k_qw4_elem_op` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel unificado de `2^E` RMS, porta $C^1$, residual, acumulação MoE e acabamento SCache, ligado em `scar_qw4_metal.mm`) |
 | `k_qw4_tsallis15_stage1` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (estágio 1 paralelo `64-TG` do sampler `Tsallis-1.5`: `any_finite` pré-sanitize, `inv_temp`, anti-loop exato via bloom SRAM, `zmax`, ligado em `scar_qw4_metal.mm`) |

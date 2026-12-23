@@ -324,6 +324,55 @@ static void test_gate_c2_to_c7_e2e(void) {
     scar_qw4_cpu_close(cpu);
     scar_qw4_cuda_close(gpu);
 
+    /* C9 (Wave 2D-0): K=3 ScarRingBank routing parity (CUDA == CPU) + bank_clear_mask + cross-backend SCARQW4S v2 */
+    {
+        ScarQw4EngineConfig c3;
+        scar_qw4_default_engine_config(&c3);
+        c3.ring_len       = 24u;
+        c3.biorth_slots   = 8u;
+        c3.sink_len       = 2u;
+        c3.num_ring_banks = 3u;
+        c3.ring_banks[0]  = (ScarQw4RingBankSpec){  0u, 8u, SCAR_QW4_BANK_PROMOTE,   0u };
+        c3.ring_banks[1]  = (ScarQw4RingBankSpec){  8u, 8u, SCAR_QW4_BANK_PROMOTE,   0u };
+        c3.ring_banks[2]  = (ScarQw4RingBankSpec){ 16u, 8u, SCAR_QW4_BANK_EPHEMERAL, 0u };
+        ScarQw4CpuEngine*  c3_cpu = NULL;
+        ScarQw4CudaEngine* c3_gpu = NULL;
+        C_CHECK(scar_qw4_cpu_open(p_m1, p_eng, p_bpe, NULL, &c3, &c3_cpu) == 0 && c3_cpu != NULL, "C9: K=3 CPU open");
+        C_CHECK(scar_qw4_cuda_open(p_m1, p_eng, p_bpe, NULL, &c3, &c3_gpu) == 0 && c3_gpu != NULL, "C9: K=3 CUDA open");
+        if (c3_cpu != NULL && c3_gpu != NULL) {
+            C_CHECK(scar_qw4_cuda_bank_clear_mask(c3_gpu, 1u << 3) != 0, "C9: bank_clear_mask OOB fails");
+            float lc[128], lg[128];
+            double min_cos = 1.0;
+            for (uint32_t i = 0u; i < 34u; ++i) {
+                uint32_t bank = (i < 10u) ? 2u : ((i < 24u) ? 0u : 1u);
+                uint32_t flg  = (bank << SCAR_QW4_STEP_ROUTE_SHIFT);
+                uint32_t tok  = 5u + ((i * 11u) % 95u);
+                ScarQw4StepMetrics mc, mg;
+                C_CHECK(scar_qw4_cpu_step_token_ex(c3_cpu, tok, flg, lc, &mc) == 0, "C9: CPU step");
+                C_CHECK(scar_qw4_cuda_step_token_ex(c3_gpu, tok, flg, lg, &mg) == 0 && mg.delta_bytes == 0, "C9: CUDA step");
+                double cs = scar_test_cos_strict_f64(lc, lg, 128u);
+                if (cs < min_cos) min_cos = cs;
+            }
+            C_CHECK(min_cos > 0.9999, "C9: K=3 CUDA vs CPU cosine > 0.9999");
+            C_CHECK(scar_qw4_cpu_bank_clear_mask(c3_cpu, 1u << 2) == 0 &&
+                    scar_qw4_cuda_bank_clear_mask(c3_gpu, 1u << 2) == 0, "C9: bank_clear_mask(Bank 2)");
+            size_t ssz = scar_qw4_cuda_state_snapshot_bytes(c3_gpu);
+            uint8_t* sg = (uint8_t*)malloc(ssz);
+            size_t wr = 0u;
+            C_CHECK(sg != NULL && scar_qw4_cuda_save_state_mem(c3_gpu, sg, ssz, &wr) == 0 && wr == ssz, "C9: CUDA v2 save");
+            C_CHECK(scar_qw4_cpu_reset_state(c3_cpu) == 0 &&
+                    scar_qw4_cpu_load_state_mem(c3_cpu, sg, wr, 1) == 0, "C9: CPU load CUDA v2");
+            ScarQw4StepMetrics mc2, mg2;
+            C_CHECK(scar_qw4_cpu_step_token_ex(c3_cpu, 41u, 0u, lc, &mc2) == 0 &&
+                    scar_qw4_cuda_step_token_ex(c3_gpu, 41u, 0u, lg, &mg2) == 0 &&
+                    scar_test_cos_strict_f64(lc, lg, 128u) > 0.9999,
+                    "C9: cross-backend SCARQW4S v2 continuation parity");
+            free(sg);
+        }
+        if (c3_gpu) scar_qw4_cuda_close(c3_gpu);
+        if (c3_cpu) scar_qw4_cpu_close(c3_cpu);
+    }
+
     unlink(p_m1); unlink(p_m2); unlink(p_bad1); unlink(p_bad2);
     unlink(p_eng); unlink(p_bpe); unlink(p_usc); unlink(p_snap);
 }
@@ -356,6 +405,7 @@ int main(void) {
     C_CHECK(scar_qw4_cuda_block_gemv_f32(NULL, NULL, NULL) != 0, "API: block_gemv rejects NULL");
     C_CHECK(scar_qw4_cuda_open(NULL, NULL, NULL, NULL, NULL, NULL) != 0, "API: open rejects NULL");
     C_CHECK(scar_qw4_cuda_reset_state(NULL) != 0, "API: reset_state rejects NULL");
+    C_CHECK(scar_qw4_cuda_bank_clear_mask(NULL, 1u) != 0, "API: bank_clear_mask rejects NULL");
     C_CHECK(scar_qw4_cuda_step_token(NULL, 0u, NULL, NULL) != 0, "API: step_token rejects NULL");
     C_CHECK(scar_qw4_cuda_get_stats(NULL, NULL) != 0, "API: get_stats rejects NULL");
 

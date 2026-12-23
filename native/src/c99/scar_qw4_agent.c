@@ -161,6 +161,7 @@ static char* qw4_dup_mem(const char* s, size_t n) {
 
 static int qw4_cpu_wrap_reset(void* c) { return scar_qw4_cpu_reset_state((ScarQw4CpuEngine*)c); }
 static int qw4_cpu_wrap_clear_rec(void* c) { return scar_qw4_cpu_clear_recent_tokens((ScarQw4CpuEngine*)c); }
+static int qw4_cpu_wrap_bank_clr(void* c, uint32_t m) { return scar_qw4_cpu_bank_clear_mask((ScarQw4CpuEngine*)c, m); }
 static int qw4_cpu_wrap_info(const void* c, ScarQw4ModelInfo* i) { return scar_qw4_cpu_get_info((const ScarQw4CpuEngine*)c, i); }
 static uint64_t qw4_cpu_wrap_sbytes(const void* c) { return scar_qw4_cpu_state_bytes((const ScarQw4CpuEngine*)c); }
 static const ScarBpeView* qw4_cpu_wrap_bpe(const void* c) { return scar_qw4_cpu_get_bpe((const ScarQw4CpuEngine*)c); }
@@ -203,6 +204,7 @@ int scar_qw4_backend_init_cpu(ScarQw4CpuEngine* eng, ScarQw4BackendOps* out_ops)
     out_ops->backend_name         = "cpu";
     out_ops->reset_state          = qw4_cpu_wrap_reset;
     out_ops->clear_recent_tokens  = qw4_cpu_wrap_clear_rec;
+    out_ops->bank_clear_mask      = qw4_cpu_wrap_bank_clr;
     out_ops->get_info             = qw4_cpu_wrap_info;
     out_ops->state_bytes          = qw4_cpu_wrap_sbytes;
     out_ops->get_bpe              = qw4_cpu_wrap_bpe;

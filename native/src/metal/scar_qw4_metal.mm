@@ -2642,7 +2642,9 @@ int scar_qw4_metal_open(
         eng->info.vocab_size  = h->vocab_size;
         eng->info.num_experts = h->num_experts;
         eng->info.moe_top_k   = h->moe_top_k;
-        eng->info.hc_count    = 1u;
+        eng->info.hc_count       = 1u;
+        eng->info.num_ring_banks = cfg.num_ring_banks;
+        memcpy(eng->info.ring_banks, cfg.ring_banks, sizeof(eng->info.ring_banks));
 
         /* 2. Optional CPU-only SCARENG1 (posix_madvise RANDOM, never mapped to Metal!) */
         if (engram_path_opt != nullptr && engram_path_opt[0] != '\0') {
@@ -3219,7 +3221,7 @@ int scar_qw4_metal_open(
                 }
                 const size_t wf_sz = sc_sz.w_fast_bytes;
                 const size_t rk_sz = sc_sz.ring_kv_bytes;
-                const size_t ra_sz = sc_sz.ring_attn_bytes;
+                const size_t ra_sz = sc_sz.ring_aux_bytes;
                 const size_t sk_sz = sc_sz.sink_kv_bytes;
                 const size_t bk_sz = sc_sz.biorth_kv_bytes;
                 const size_t bs_sz = sc_sz.biorth_scalar_bytes;
@@ -3266,6 +3268,8 @@ int scar_qw4_metal_open(
                 memset([ly.sc_biorth_attn_q15 contents], 0, bs_sz);
                 memset([ly.sc_biorth_ginv contents], 0, gi_sz);
                 memset([ly.sc_meta_buf contents], 0, mt_sz);
+                scar_qw4_write_bank_specs_to_meta(
+                    static_cast<uint32_t*>([ly.sc_meta_buf contents]), n_kv, 1u, cfg.ring_banks, cfg.num_ring_banks);
                 state_bytes += (uint64_t)(wf_sz + 2u * rk_sz + ra_sz + 2u * sk_sz + 4u * bk_sz + 4u * bs_sz + gi_sz + mt_sz);
                 if (q_out > max_work_dim) max_work_dim = q_out;
                 if (o_in > max_work_dim) max_work_dim = o_in;
@@ -3792,7 +3796,12 @@ int scar_qw4_metal_reset_state(ScarQw4MetalEngine* eng) {
             if (ly.sc_biorth_u_loo)    memset([ly.sc_biorth_u_loo contents], 0, [ly.sc_biorth_u_loo length]);
             if (ly.sc_biorth_attn_q15) memset([ly.sc_biorth_attn_q15 contents], 0, [ly.sc_biorth_attn_q15 length]);
             if (ly.sc_biorth_ginv)     memset([ly.sc_biorth_ginv contents], 0, [ly.sc_biorth_ginv length]);
-            if (ly.sc_meta_buf)        memset([ly.sc_meta_buf contents], 0, [ly.sc_meta_buf length]);
+            if (ly.sc_meta_buf) {
+                memset([ly.sc_meta_buf contents], 0, [ly.sc_meta_buf length]);
+                scar_qw4_write_bank_specs_to_meta(
+                    static_cast<uint32_t*>([ly.sc_meta_buf contents]), ly.qsa_n_kv, 1u,
+                    eng->cfg.ring_banks, eng->cfg.num_ring_banks);
+            }
             if (ly.sc_drain_buf)       memset([ly.sc_drain_buf contents], 0, [ly.sc_drain_buf length]);
             if (ly.sc_drain_meta)      memset([ly.sc_drain_meta contents], 0, [ly.sc_drain_meta length]);
             if (ly.ple_conv_ring) memset([ly.ple_conv_ring contents], 0, [ly.ple_conv_ring length]);
@@ -3820,6 +3829,33 @@ int scar_qw4_metal_clear_recent_tokens(ScarQw4MetalEngine* eng) {
     }
     eng->recent_pos = 0u;
     eng->recent_len = 0u;
+    return 0;
+}
+
+int scar_qw4_metal_bank_clear_mask(ScarQw4MetalEngine* eng, uint32_t bank_mask) {
+    if (eng == nullptr || eng->state_poisoned) return -1;
+    const uint32_t nb = (eng->cfg.num_ring_banks > 0u) ? eng->cfg.num_ring_banks : 1u;
+    if (scar_qw4_validate_bank_clear_mask(bank_mask, nb) != 0) return -1;
+    if (bank_mask == 0u) return 0;
+    @autoreleasepool {
+        const uint32_t rl = eng->cfg.ring_len;
+        for (const Qw4MtlLayer& ly : eng->layers) {
+            if (!ly.has_scache || ly.sc_ring_k == nil || ly.sc_ring_v == nil ||
+                ly.sc_ring_attn_q15 == nil || ly.sc_meta_buf == nil) {
+                continue;
+            }
+            uint32_t* ra   = static_cast<uint32_t*>([ly.sc_ring_attn_q15 contents]);
+            uint32_t* meta = static_cast<uint32_t*>([ly.sc_meta_buf contents]);
+            scar_qw4_scache_clear_banks_host(
+                eng->cfg.ring_banks, nb, bank_mask, rl, ly.qsa_kv_out, ly.qsa_n_kv,
+                static_cast<float*>([ly.sc_ring_k contents]),
+                static_cast<float*>([ly.sc_ring_v contents]),
+                ra,
+                ra + (size_t)ly.qsa_n_kv * (size_t)rl,
+                meta + scar_core_qw4_sc_meta_bank_state_off(ly.qsa_n_kv, 1u, 0u),
+                &meta[0], &meta[1]);
+        }
+    }
     return 0;
 }
 
@@ -4080,6 +4116,9 @@ static int qw4_metal_build_state_bind(
             lb.sc_ring_k          = (ly.sc_ring_k          != nil) ? static_cast<float*>   ([ly.sc_ring_k contents])          : nullptr;
             lb.sc_ring_v          = (ly.sc_ring_v          != nil) ? static_cast<float*>   ([ly.sc_ring_v contents])          : nullptr;
             lb.sc_ring_attn_q15   = (ly.sc_ring_attn_q15   != nil) ? static_cast<uint32_t*>([ly.sc_ring_attn_q15 contents])   : nullptr;
+            lb.sc_ring_birth      = (eng->cfg.num_ring_banks >= 2u && ly.sc_ring_attn_q15 != nil)
+                ? (static_cast<uint32_t*>([ly.sc_ring_attn_q15 contents]) + (size_t)ly.qsa_n_kv * (size_t)eng->cfg.ring_len)
+                : nullptr;
             lb.sc_sink_k          = (ly.sc_sink_k          != nil) ? static_cast<float*>   ([ly.sc_sink_k contents])          : nullptr;
             lb.sc_sink_v          = (ly.sc_sink_v          != nil) ? static_cast<float*>   ([ly.sc_sink_v contents])          : nullptr;
             lb.sc_biorth_k        = (ly.sc_biorth_k        != nil) ? static_cast<float*>   ([ly.sc_biorth_k contents])        : nullptr;
@@ -4225,6 +4264,7 @@ static void qw4_encode_scache_mh_step(
     id<MTLComputeCommandEncoder> enc,
     const Qw4MtlLayer& ly,
     uint64_t step_idx,
+    uint32_t step_flags,
     bool is_anchor_layer,
     bool mute_uscar,
     NSUInteger q_off,
@@ -4237,29 +4277,35 @@ static void qw4_encode_scache_mh_step(
     const bool want_capture = is_anchor_layer && (eng->d_cap_qy != nil);
     const bool want_qu      = eng->has_uscar && (!mute_uscar || want_capture);
     const bool want_drain   = eng->has_uscar && !mute_uscar && is_anchor_layer && (ly.sc_drain_buf != nil) && (ly.sc_drain_meta != nil);
+    const uint32_t nb       = (eng->cfg.num_ring_banks > 0u) ? eng->cfg.num_ring_banks : 1u;
+    const uint32_t wb       = (nb >= 2u) ? scar_qw4_step_flags_route_bank(step_flags) : 0u;
 
     ScarGpuQw4ScacheParams sp = {};
-    sp.d_model       = eng->info.d_model;
-    sp.h_kv_sub      = ly.qsa_h_kv_sub;
-    sp.q_in_dim      = ly.qsa_o_in;
-    sp.kv_in_dim     = ly.qsa_kv_out;
-    sp.ring_len      = eng->cfg.ring_len;
-    sp.biorth_slots  = eng->cfg.biorth_slots;
-    sp.sub_d         = ly.qsa_sub_d;
-    sp.q_norm_dim    = ly.qsa_q_norm.present ? ly.qsa_hd : 0u;
-    sp.k_norm_dim    = ly.qsa_k_norm.present ? ly.qsa_hd : 0u;
-    sp.has_uscar     = (want_qu ? SCAR_QW4_SC_USCAR_BIT_QUERY : 0u) |
-                       (want_drain ? SCAR_QW4_SC_USCAR_BIT_DRAIN : 0u);
-    sp.head_dim      = ly.qsa_hd;
-    sp.n_q_heads     = ly.qsa_n_q;
-    sp.step_idx      = (uint32_t)step_idx;
-    sp.n_kv_heads    = ly.qsa_n_kv;
-    sp.sal_decay     = eng->cfg.sal_decay;
-    sp.surp_thresh   = eng->cfg.surp_thresh;
-    sp.so2_phase_dim = eng->cfg.so2_phase_dim;
-    sp.so2_base_freq = eng->cfg.so2_base_freq;
-    sp.ring_beta     = eng->cfg.scache_ring_beta;
-    sp.sink_len      = eng->cfg.sink_len;
+    sp.d_model         = eng->info.d_model;
+    sp.h_kv_sub        = ly.qsa_h_kv_sub;
+    sp.q_in_dim        = ly.qsa_o_in;
+    sp.kv_in_dim       = ly.qsa_kv_out;
+    sp.ring_len        = eng->cfg.ring_len;
+    sp.biorth_slots    = eng->cfg.biorth_slots;
+    sp.sub_d           = ly.qsa_sub_d;
+    sp.q_norm_dim      = ly.qsa_q_norm.present ? ly.qsa_hd : 0u;
+    sp.k_norm_dim      = ly.qsa_k_norm.present ? ly.qsa_hd : 0u;
+    sp.has_uscar       = (want_qu ? SCAR_QW4_SC_USCAR_BIT_QUERY : 0u) |
+                         (want_drain ? SCAR_QW4_SC_USCAR_BIT_DRAIN : 0u);
+    sp.head_dim        = ly.qsa_hd;
+    sp.n_q_heads       = ly.qsa_n_q;
+    sp.step_idx        = (uint32_t)step_idx;
+    sp.n_kv_heads      = ly.qsa_n_kv;
+    sp.sal_decay       = eng->cfg.sal_decay;
+    sp.surp_thresh     = eng->cfg.surp_thresh;
+    sp.so2_phase_dim   = eng->cfg.so2_phase_dim;
+    sp.so2_base_freq   = eng->cfg.so2_base_freq;
+    sp.ring_beta       = eng->cfg.scache_ring_beta;
+    sp.sink_len        = eng->cfg.sink_len;
+    sp.bank_cfg        = scar_core_qw4_pack_bank_cfg(nb, wb, 0xFFu, 1u);
+    sp.bank_ctrl_flags = 0u;
+    sp.write_tag       = 0u;
+    sp.hier_block_sz   = 0u;
 
     id<MTLBuffer> sink_k_buf = (ly.sc_sink_k != nil) ? ly.sc_sink_k : eng->d_dummy;
     id<MTLBuffer> sink_v_buf = (ly.sc_sink_v != nil) ? ly.sc_sink_v : eng->d_dummy;
@@ -4284,9 +4330,12 @@ static void qw4_encode_scache_mh_step(
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_scache_update), 1, 1)];
 
-    /* Wave B3: Multi-TG parallel Per-KV-Head BiorthogonalDualWheel Woodbury update (skipped at zero cost while step_idx < ring_len + eff_sink_len) */
+    /* Wave B3/2D-0: Multi-TG parallel Per-KV-Head BiorthogonalDualWheel Woodbury update (skipped for non-promoting banks & before wb's first eviction) */
     const uint32_t eff_sink_len = std::min(eng->cfg.sink_len, std::min((uint32_t)SCAR_QW4_MAX_SINK_LEN, eng->cfg.ring_len));
-    if (step_idx >= (uint64_t)eng->cfg.ring_len + (uint64_t)eff_sink_len && eng->cfg.biorth_slots > 0u) {
+    const bool wb_promotes = (nb <= 1u) || ((eng->cfg.ring_banks[wb].policy_flags & SCAR_QW4_BANK_PROMOTE) != 0u);
+    const uint64_t wb_cap = (nb <= 1u) ? (uint64_t)eng->cfg.ring_len : (uint64_t)eng->cfg.ring_banks[wb].cap;
+    const uint64_t min_evict_step = wb_cap + ((wb == 0u) ? (uint64_t)eff_sink_len : 0ULL);
+    if (wb_promotes && step_idx >= min_evict_step && eng->cfg.biorth_slots > 0u) {
         NSUInteger raw_tg = scar_metal_clamped_tg_256(eng->pso_scache_biorth);
         NSUInteger bio_tg = (raw_tg >= 32u) ? (raw_tg & ~(NSUInteger)31u) : raw_tg;
         [enc setComputePipelineState:eng->pso_scache_biorth];
@@ -4322,8 +4371,10 @@ static void qw4_encode_scache_mh_step(
     [enc setBuffer:sink_v_buf offset:0 atIndex:10];
     [enc setBuffer:ly.sc_ring_attn_q15 offset:0 atIndex:11];
     [enc setBuffer:ly.sc_biorth_attn_q15 offset:0 atIndex:12];
+    const NSUInteger raw_rec_tg = scar_metal_clamped_tg_256(eng->pso_scache_recall);
+    const NSUInteger rec_tg     = (raw_rec_tg >= 32u) ? (raw_rec_tg & ~(NSUInteger)31u) : raw_rec_tg;
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)std::max(ly.qsa_n_q, 1u), 1, 1)
-        threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_scache_recall), 1, 1)];
+        threadsPerThreadgroup:MTLSizeMake(rec_tg, 1, 1)];
 
     if (want_capture) {
         if ((eng->cap_step_counter % eng->cap_stride_tokens) == 0u && eng->cap_cur_obs < eng->cap_max_obs) {
@@ -4519,7 +4570,7 @@ int scar_qw4_metal_step_token_ex(
         eng->step_idx >= SCAR_QW4_STATE_MAX_STEP_IDX) {
         return -1;
     }
-    if (scar_qw4_validate_step_flags(step_flags, out_logits_opt) != 0) return -1;
+    if (scar_qw4_validate_step_flags_ex(step_flags, eng->cfg.num_ring_banks, out_logits_opt) != 0) return -1;
     const bool skip_readout = ((step_flags & SCAR_QW4_STEP_SKIP_READOUT) != 0u);
     const uint32_t D = eng->info.d_model;
     const uint32_t V = eng->info.vocab_size;
@@ -4716,7 +4767,7 @@ int scar_qw4_metal_step_token_ex(
 
                     const bool mute_uscar = ((step_flags & SCAR_QW4_STEP_MUTE_USCAR) != 0u);
                     const bool is_anc     = (l == eng->uscar_anchor_layer);
-                    qw4_encode_scache_mh_step(eng, enc, ly, eng->step_idx, is_anc, mute_uscar, 0u, 0u, 0u, 0u, 1u, 0u);
+                    qw4_encode_scache_mh_step(eng, enc, ly, eng->step_idx, step_flags, is_anc, mute_uscar, 0u, 0u, 0u, 0u, 1u, 0u);
 
                     /* SCache finish: y_sc[o_in] + optional 0.5*uscar_tmp[idx % D] + optional C^1 Q-gate -> d_work_d[o_in] */
                     {
@@ -5259,7 +5310,7 @@ static int qw4_metal_prefill_chunk(
                         const NSUInteger o_off  = (NSUInteger)((size_t)b * (size_t)ly.qsa_o_in * sizeof(float));
                         const NSUInteger u_off  = (NSUInteger)((size_t)b * (size_t)D * sizeof(float));
                         qw4_encode_scache_mh_step(eng, enc, ly, base_step + (uint64_t)b,
-                                                  is_anc, mute_uscar,
+                                                  step_flags, is_anc, mute_uscar,
                                                   q_off, kv_off, o_off, u_off,
                                                   1u, (is_last_chunk && b + 1u == B) ? 0u : 16u);
                     }
@@ -5640,7 +5691,7 @@ int scar_qw4_metal_prefill_tokens(
         (uint64_t)count > (SCAR_QW4_STATE_MAX_STEP_IDX - eng->step_idx)) {
         return -1;
     }
-    if (scar_qw4_validate_prefill_args(token_ids, count, eng->info.vocab_size, step_flags, out_last_logits_opt) != 0) {
+    if (scar_qw4_validate_prefill_args_ex(token_ids, count, eng->info.vocab_size, step_flags, eng->cfg.num_ring_banks, out_last_logits_opt) != 0) {
         return -1;
     }
     uint64_t batch_nonlast_hits = 0ULL;
