@@ -1,6 +1,6 @@
 # Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`/`SCARQW4P`), `Safetensors` & `ScarJsonCursor`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`109` Estado 1 + `6` Estado 2 = `115` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`111` Estado 1 + `6` Estado 2 = `117` símbolos (`0` Estado 3)**
 
 ## Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`/`SCARQW4P`), `Safetensors` & `ScarJsonCursor`
 
@@ -94,6 +94,7 @@
 | `scar_qw4_disk_prefix_validate_buf` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Validador completo Law-1 + CRC32 + coerência `step_idx == n_tokens` de buffer `SCARQW4P v1` (`scar_qw4_containers.c` + `scar_qw4_agent.c` + Gate 30) |
 | `SCAR_QW4_HC4_MEAN_SCALE_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Fator `0.25f` de média de 4 streams HC (`C99` + `MSL` + `CUDA`, Step 2B) |
 | `scar_qw4_validate_raw_tensor_bytes` | `native/include/scar_qw4_containers.h` | C11 / C++20 / CUDA | Validador fail-closed de tensores brutos FP32/FP16/I64 (`C99` + `Metal` + `CUDA`, Step 2B) |
+| `SCAR_QW4_SAMP_META_WORDS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Contagem canônica `5u` de palavras `uint32_t` de `d_sample_meta` (`chosen, is_vac, supp, max_p, cap_m8`; `scar_qw4_metal.mm` + `scar_qw4_cuda.cu` + `test_metal_phase1.mm`, Wave 2D-3) |
 | `SCAR_QW4_SAMP_FILTER_MARGIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Margem `2.0001f` do filtro exato `Tsallis-1.5` (`MSL` + `CUDA`, Step 2B) |
 | `SCAR_QW4_FAST_TILE_E_SPAN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Amplitude binária `64` em `2^E` do fast-path GEMV (`MSL` + `CUDA`, Step 2B) |
 | `SCAR_QW4_FAST_BS_MIN_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `0x38800000u` (`2^-14`) de escala FP16 normal (`MSL` + `CUDA`, Step 2B) |
@@ -109,8 +110,9 @@
 | `scar_qw4_disk_prefix_calc_total_bytes_ex` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Calculadora 64B-alinhada overflow-safe `SCARQW4P v1/v2/v3` (`scar_qw4_containers.c` + `scar_qw4_agent.c` + Gates 32/33, Wave 2D-1/2D-2) |
 | `scar_qw4_disk_prefix_pack_buf_ex` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Empacotador auto-validado `SCARQW4P v1/v2/v3` com `route_ids_opt` + `route_tags_opt` e simulador causal (`scar_qw4_containers.c` + `scar_qw4_agent.c` + Gates 32/33, Wave 2D-1/2D-2) |
 | `SCAR_QW4_STATE_FLAG_RING_FP16` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Flag `0x02u` de `SCARQW4S v2` ativando `Ring K/V FP16` + `sc_rkvexp` (`scar_qw4_internal.h` + `scar_qw4_containers.c` + `scar_qw4_agent.c`, Wave 2D-2) |
+| `SCAR_QW4_STATE_FLAG_RING_ELASTIC` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Flag `0x04u` de `SCARQW4S v2` ativando `Bank 0` elástico 2-Zonas + `sc_rbirth` mesmo em `nb==1` (`scar_qw4_internal.h` + `scar_qw4_containers.c` + Gate 34, Wave 2D-3) |
 | `SCAR_QW4_STATE_FLAG_HAS_RING_TAG` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Flag `0x08u` de `SCARQW4S v2` ativando `sc_rtag` (`ArtifactRing` `SUPERSEDE`; `scar_qw4_internal.h` + `scar_qw4_containers.c` + `scar_qw4_agent.c`, Wave 2D-2) |
-| `SCAR_QW4_STATE_FLAG_V2_ACTIVE_MASK` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Máscara ativa `HAS_ENGRAM \| RING_FP16 \| HAS_RING_TAG` (`scar_qw4_state_calc_layer_layout` + `scar_qw4_state_validate_buf` em `scar_qw4_containers.c`, Wave 2D-2) |
+| `SCAR_QW4_STATE_FLAG_V2_ACTIVE_MASK` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Máscara ativa `HAS_ENGRAM \| RING_FP16 \| RING_ELASTIC \| HAS_RING_TAG` (`scar_qw4_state_calc_layer_layout` + `scar_qw4_state_validate_buf`, Wave 2D-3) |
 | `SCAR_QW4_DISK_PREFIX_VERSION_V3` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Versão `3u` de `SCARQW4P` (`(tokens, route_ids, route_tags)` pareado com `SCARQW4S v2 HAS_RING_TAG`, Wave 2D-2) |
 | `scar_qw4_disk_prefix_expected_version` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Mapeador bijetivo `const ScarQw4StateHeaderV1* -> v1/v2/v3` (`scar_qw4_containers.c` + `scar_qw4_agent.c`, Wave 2D-2) |
 | `scar_qw4_disk_prefix_key_bytes_u64` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Calculadora 64-bit overflow-safe de bytes de chave `4*n`/`5*n`/`9*n` (`scar_qw4_containers.c` + `scar_qw4_agent.c` + `scar_test_qw4_reseal_disk_prefix_crcs` em Gates 32/33, Wave 2D-2) |
@@ -123,9 +125,9 @@
 | `ScarQw4SubId` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (enum canônico de sub-IDs `SCARQW41`) |
 | `scar_json_parse_i64` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (parser overflow-safe JSON `int64_t` em `scar_safetensors.c`; promover no 2º chamador direto) |
 | `SCAR_QW4_MOE_IND_COUNT` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (contagem canônica `7u` de slots `ScarGpuIndirectArgs` em `scar_qw4_metal.mm`) |
-| `SCAR_QW4_STATE_FLAG_RING_ELASTIC` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (flag v2 `0x04u` para 2-Zonas elástico, promovida na Etapa 2D-3) |
-| `SCAR_QW4_STATE_FLAG_V2_KNOWN_MASK` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (máscara `0x0Fu` de flags v2, promovida na Etapa 2D-3) |
+| `SCAR_QW4_STATE_FLAG_V2_KNOWN_MASK` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (máscara `0x0Fu` de flags v2) |
 | `scar_hash_bytes_fnv1a32_nonzero` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (hash FNV-1a 32-bit `0 -> 1u` para tags `ArtifactRing`, `1×` em `qw4_extract_artifact_path_tag`, Wave 2D-2) |
+| `qw4_state_load_sorted_unique_births` | `native/src/c99/scar_qw4_containers.c` | Já em `scar_qw4_containers.c` (leitor/ordenador `qsort` + unicidade estrita de `ring_birth` elástico, `3×` local em `SCARQW4S v2` e `SCARQW4P v2/v3`, Wave 2D-3) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

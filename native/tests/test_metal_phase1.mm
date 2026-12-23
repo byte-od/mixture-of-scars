@@ -6093,7 +6093,7 @@ int main(void) {
                                     id<MTLBuffer> b_cnt  = [dev_b newBufferWithLength:sizeof(uint32_t) options:shr];
                                     id<MTLBuffer> b_cidx = [dev_b newBufferWithLength:SCAR_QW4_SAMP_MAX_CANDS * sizeof(uint32_t) options:shr];
                                     id<MTLBuffer> b_cval = [dev_b newBufferWithLength:SCAR_QW4_SAMP_MAX_CANDS * sizeof(float) options:shr];
-                                    id<MTLBuffer> b_meta = [dev_b newBufferWithLength:4u * sizeof(uint32_t) options:shr];
+                                    id<MTLBuffer> b_meta = [dev_b newBufferWithLength:SCAR_QW4_SAMP_META_WORDS * sizeof(uint32_t) options:shr];
 
                                     auto run_samp3 = [&](const std::vector<float>& logits, const uint32_t* rec, uint32_t rlen,
                                                          float pen, float u_qmc, float vkap, uint32_t out_m[4]) -> bool {
@@ -8616,11 +8616,124 @@ int main(void) {
                             }
                         }
 
-                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok && wavel1_ok && wavea1_ok && waveb1_ok && waveb2_ok && waveb3_ok && waved1_ok && wave2d0_ok && wave2d2_ok);
+                        /* Gate 27s (Wave 2D-3): Metal vs CPU parity for 2-Zone Elastic Bank-0 + Multi-Bucket Biorth (kb=2,4)
+                         * + Zero-Sync m_8 Auto-Temp + Reactive Anti-Loop + cross-backend SCARQW4S v2 round-trip! */
+                        bool wave2d3_ok = false;
+                        {
+                            double cos_el_ap = 0.0, cos_el_v2 = 0.0, cos_el_k1 = 0.0;
+                            float m8_cpu = 0.0f, m8_mtl = 0.0f;
+                            ScarQw4ModelInfo info2d3 = {};
+                            (void)scar_qw4_metal_get_info(m27, &info2d3);
+                            const size_t v2d3 = (size_t)info2d3.vocab_size;
+
+                            /* (a) agent-pro (K=5) + ring_fp16 + ring_elastic + biorth_buckets=2 + auto_cap_gain=1.5 + reactive */
+                            bool ok_ap = false;
+                            ScarQw4EngineConfig c3 = cfg27;
+                            c3.ring_len           = 64u;
+                            c3.biorth_slots       = 16u;
+                            c3.biorth_buckets     = 2u;
+                            c3.sink_len           = 2u;
+                            c3.ring_fp16          = 1;
+                            c3.ring_elastic       = 1;
+                            c3.auto_cap_gain      = 1.5f;
+                            c3.reactive_anti_loop = 1;
+                            if (v2d3 > 0u && scar_qw4_apply_ring_profile(&c3, SCAR_QW4_RING_PROFILE_AGENT_PRO) == 0) {
+                                ScarQw4CpuEngine*   ce3 = nullptr;
+                                ScarQw4MetalEngine* me3 = nullptr;
+                                if (scar_qw4_cpu_open(f_mod.path, f_eng.path, f_bpe.path, nullptr, &c3, &ce3) == 0 &&
+                                    scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, nullptr, &c3, &me3) == 0) {
+                                    std::vector<float> cl(v2d3), ml(v2d3);
+                                    ScarQw4StepMetrics cm = {}, mm = {};
+                                    bool steps_ok = true;
+                                    /* 42 steps triggering sinks + elastic Bank-0 evictions + multi-bucket Biorth + reactive cycle */
+                                    for (uint32_t i = 0u; i < 42u && steps_ok; ++i) {
+                                        uint32_t tok = (i >= 36u) ? (10u + (i & 1u)) : (6u + ((i * 7u) % 80u));
+                                        uint32_t sf  = (i < 4u) ? (3u << SCAR_QW4_STEP_ROUTE_SHIFT) : 0u;
+                                        if (scar_qw4_cpu_step_token_ex(ce3, tok, sf, (i == 41u) ? cl.data() : nullptr, &cm) != 0 ||
+                                            scar_qw4_metal_step_token_ex(me3, tok, sf, (i == 41u) ? ml.data() : nullptr, &mm) != 0 ||
+                                            mm.delta_bytes != 0 || !scar_isfinite_f32(mm.cap_margin_m8) || mm.cap_margin_m8 < 0.0f) {
+                                            steps_ok = false;
+                                        }
+                                    }
+                                    if (steps_ok) {
+                                        m8_cpu = cm.cap_margin_m8;
+                                        m8_mtl = mm.cap_margin_m8;
+                                        cos_el_ap = scar_test_cos_strict_f64(cl.data(), ml.data(), v2d3);
+                                        steps_ok = (scar_isfinite_f64(cos_el_ap) && cos_el_ap > 0.9999 &&
+                                                    fabsf(m8_cpu - m8_mtl) <= 1.0e-3f);
+                                    }
+                                    if (steps_ok) {
+                                        size_t ssz = scar_qw4_metal_state_snapshot_bytes(me3);
+                                        std::vector<uint8_t> sm(ssz, 0u), sc(ssz, 0u);
+                                        size_t wrm = 0u, wrc = 0u;
+                                        std::vector<float> lm_r(v2d3), lm_l(v2d3), lc_l(v2d3);
+                                        if (ssz == scar_qw4_cpu_state_snapshot_bytes(ce3) &&
+                                            scar_qw4_metal_save_state_mem(me3, sm.data(), ssz, &wrm) == 0 && wrm == ssz &&
+                                            scar_qw4_cpu_save_state_mem(ce3, sc.data(), ssz, &wrc) == 0 && wrc == ssz &&
+                                            scar_qw4_metal_step_token_ex(me3, 51u, 0u, lm_r.data(), &mm) == 0 &&
+                                            scar_qw4_metal_reset_state(me3) == 0 &&
+                                            scar_qw4_metal_load_state_mem(me3, sc.data(), wrc, 1) == 0 &&
+                                            scar_qw4_metal_step_token_ex(me3, 51u, 0u, lm_l.data(), &mm) == 0 &&
+                                            scar_qw4_cpu_reset_state(ce3) == 0 &&
+                                            scar_qw4_cpu_load_state_mem(ce3, sm.data(), wrm, 1) == 0 &&
+                                            scar_qw4_cpu_step_token_ex(ce3, 51u, 0u, lc_l.data(), &cm) == 0) {
+                                            cos_el_v2 = scar_test_cos_strict_f64(lm_r.data(), lc_l.data(), v2d3);
+                                            double c_ml = scar_test_cos_strict_f64(lm_r.data(), lm_l.data(), v2d3);
+                                            ok_ap = (scar_isfinite_f64(cos_el_v2) && cos_el_v2 > 0.9999 &&
+                                                     scar_isfinite_f64(c_ml) && c_ml > 0.9999);
+                                        }
+                                    }
+                                }
+                                if (me3) scar_qw4_metal_close(me3);
+                                if (ce3) scar_qw4_cpu_close(ce3);
+                            }
+
+                            /* (b) Single-bank (nb=1) --ring-elastic + --biorth-buckets 4 parity */
+                            bool ok_k1 = false;
+                            if (ok_ap) {
+                                ScarQw4EngineConfig ck1 = cfg27;
+                                ck1.ring_len       = 24u;
+                                ck1.biorth_slots   = 16u;
+                                ck1.biorth_buckets = 4u;
+                                ck1.sink_len       = 2u;
+                                ck1.ring_elastic   = 1;
+                                ck1.auto_cap_gain  = 0.0f;
+                                ScarQw4CpuEngine*   cek = nullptr;
+                                ScarQw4MetalEngine* mek = nullptr;
+                                if (scar_qw4_cpu_open(f_mod.path, f_eng.path, f_bpe.path, nullptr, &ck1, &cek) == 0 &&
+                                    scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, nullptr, &ck1, &mek) == 0) {
+                                    std::vector<float> cl(v2d3), ml(v2d3);
+                                    ScarQw4StepMetrics cm = {}, mm = {};
+                                    bool st_ok = true;
+                                    for (uint32_t i = 0u; i < 40u && st_ok; ++i) {
+                                        uint32_t tok = 5u + ((i * 13u) % 85u);
+                                        if (scar_qw4_cpu_step_token_ex(cek, tok, 0u, (i == 39u) ? cl.data() : nullptr, &cm) != 0 ||
+                                            scar_qw4_metal_step_token_ex(mek, tok, 0u, (i == 39u) ? ml.data() : nullptr, &mm) != 0 ||
+                                            mm.delta_bytes != 0 || mm.cap_margin_m8 != 0.0f) {
+                                            st_ok = false;
+                                        }
+                                    }
+                                    if (st_ok) {
+                                        cos_el_k1 = scar_test_cos_strict_f64(cl.data(), ml.data(), v2d3);
+                                        ok_k1 = (scar_isfinite_f64(cos_el_k1) && cos_el_k1 > 0.9999);
+                                    }
+                                }
+                                if (mek) scar_qw4_metal_close(mek);
+                                if (cek) scar_qw4_cpu_close(cek);
+                            }
+
+                            wave2d3_ok = (ok_ap && ok_k1);
+                            if (!wave2d3_ok) {
+                                fprintf(stderr, "  [Gate 27s Wave 2D-3 Metal detail] ap=%.6f v2=%.6f k1=%.6f m8=(%.4f vs %.4f)\n",
+                                        cos_el_ap, cos_el_v2, cos_el_k1, m8_cpu, m8_mtl);
+                            }
+                        }
+
+                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok && wavel1_ok && wavea1_ok && waveb1_ok && waveb2_ok && waveb3_ok && waved1_ok && wave2d0_ok && wave2d2_ok && wave2d3_ok);
                         if (!ok_27c) {
-                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d wavel1=%d wavea1=%d waveb1=%d waveb2=%d waveb3=%d waved1=%d wave2d0=%d wave2d2=%d\n",
+                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d wavel1=%d wavea1=%d waveb1=%d waveb2=%d waveb3=%d waved1=%d wave2d0=%d wave2d2=%d wave2d3=%d\n",
                                     wipe_ok?1:0, vac_ok?1:0, al_ok?1:0, fhc_ok?1:0, r512_clr_ok?1:0,
-                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0, wavel1_ok?1:0, wavea1_ok?1:0, waveb1_ok?1:0, waveb2_ok?1:0, waveb3_ok?1:0, waved1_ok?1:0, wave2d0_ok?1:0, wave2d2_ok?1:0);
+                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0, wavel1_ok?1:0, wavea1_ok?1:0, waveb1_ok?1:0, waveb2_ok?1:0, waveb3_ok?1:0, waved1_ok?1:0, wave2d0_ok?1:0, wave2d2_ok?1:0, wave2d3_ok?1:0);
                         }
                     }
                     if (m27) scar_qw4_metal_close(m27);

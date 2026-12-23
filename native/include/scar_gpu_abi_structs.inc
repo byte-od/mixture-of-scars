@@ -453,8 +453,12 @@ typedef struct ScarGpuQw4SampleParams {
     float        anti_loop_pen;
     SCAR_ABI_U32 recent_len;       /* Active length of recent_tokens ring (<= 64) */
     SCAR_ABI_U32 flags;            /* Reserved (0) */
+    float        cap_gain;         /* Stage 2D-3: m_8 adaptive inverse-temp gain in [0, 4] (0 = off, 0.0-ULP) */
+    float        reactive_pen;     /* Stage 2D-3: reactive cycle repulsion penalty (>= 0; 0 = no active cycle) */
+    SCAR_ABI_U32 cycle_meta;       /* scar_core_qw4_pack_samp_cycle_meta(recent_pos, cycle_period) */
+    SCAR_ABI_U32 loop_next_tok;    /* Predicted next repeating token ID (or SCAR_QW4_VACUUM_TOKEN_SENTINEL) */
 } ScarGpuQw4SampleParams;
-SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuQw4SampleParams) == 32, "ScarGpuQw4SampleParams must be 32 bytes");
+SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuQw4SampleParams) == 48, "ScarGpuQw4SampleParams must be 48 bytes");
 
 /* Pre-indexed per-expert GPU descriptor table entry inside LayerMoESlab or Multi-Pool MoE LRU (80B). */
 typedef struct ScarGpuMoeExpertSlot {
@@ -498,7 +502,7 @@ typedef struct ScarGpuQw4ScacheParams {
     float        ring_beta;        /* SlidingRing Tsallis-1.5 curvature scale (default 0.5) */
     SCAR_ABI_U32 sink_len;         /* Wave L1 pinned attention sink capacity in [0..SCAR_QW4_MAX_SINK_LEN] */
     SCAR_ABI_U32 bank_cfg;         /* scar_core_qw4_pack_bank_cfg(num_banks, write_bank, read_mask, biorth_buckets) */
-    SCAR_ABI_U32 bank_ctrl_flags;  /* Reserved per-step bank control flags (0 in 2D-0; FP16/ELASTIC/HIER in 2D-2..4) */
+    SCAR_ABI_U32 bank_ctrl_flags;  /* scar_core_qw4_pack_bank_ctrl(ring_fp16, has_tag, ring_elastic, clear_mask) */
     SCAR_ABI_U32 write_tag;        /* Stage 2D-2 ArtifactRing FNV1a-32 tag (0 in 2D-0..1) */
     SCAR_ABI_U32 hier_block_sz;    /* Stage 2D-4 MasterCtrlRing sealed block size (0 in 2D-0..3) */
 } ScarGpuQw4ScacheParams;

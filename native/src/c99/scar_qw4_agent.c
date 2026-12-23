@@ -1201,24 +1201,46 @@ static int qw4_validate_snap_route_pairing(
     memcpy(&sh, snap_buf, sizeof(sh));
     if (memcmp(sh.magic, SCAR_QW4_STATE_MAGIC, 8u) != 0) return -1;
     if (sh.version == SCAR_QW4_STATE_VERSION) {
+        if ((sh.flags & ~SCAR_QW4_STATE_FLAG_KNOWN_MASK) != 0u ||
+            sh.reserved[0] != 0u || sh.reserved[1] != 0u ||
+            sh.biorth_slots < SCAR_QW4_MIN_BIORTH_SLOTS || sh.biorth_slots > SCAR_QW4_MAX_BIORTH_SLOTS) {
+            return -1;
+        }
         return scar_qw4_validate_route_ids_ex(route_ids_opt, route_tags_opt, n_tokens, 1u, NULL);
     }
     if (sh.version == SCAR_QW4_STATE_VERSION_V2) {
-        uint32_t nb = scar_qw4_state_v2_num_banks(sh.reserved[0]);
-        if (nb == 1u) {
-            if ((sh.flags & SCAR_QW4_STATE_FLAG_RING_FP16) == 0u ||
-                (sh.flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) {
-                return -1;
-            }
-            return scar_qw4_validate_route_ids_ex(route_ids_opt, route_tags_opt, n_tokens, 1u, NULL);
+        if ((sh.flags & ~SCAR_QW4_STATE_FLAG_V2_ACTIVE_MASK) != 0u ||
+            (uint64_t)sh.reserved[1] != SCAR_QW4_STATE_DESCS_OFFSET) {
+            return -1;
         }
-        if (nb < 2u || nb > SCAR_QW4_MAX_RING_BANKS) return -1;
+        uint32_t nb   = scar_qw4_state_v2_num_banks(sh.reserved[0]);
+        uint32_t pers = scar_qw4_state_v2_persisted_slots(sh.reserved[0]);
+        uint32_t kb   = scar_qw4_state_v2_biorth_buckets(sh.reserved[0]);
+        if (nb == 0u || nb > SCAR_QW4_MAX_RING_BANKS ||
+            !scar_core_qw4_biorth_geom_valid(sh.biorth_slots, kb, SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS)) {
+            return -1;
+        }
         if (snap_len < (size_t)SCAR_QW4_STATE_DESCS_OFFSET + (size_t)nb * sizeof(ScarQw4RingBankSpec)) return -1;
         ScarQw4RingBankSpec banks[SCAR_QW4_MAX_RING_BANKS];
         memcpy(banks, snap_buf + (size_t)SCAR_QW4_STATE_DESCS_OFFSET, (size_t)nb * sizeof(ScarQw4RingBankSpec));
-        int hdr_has_tag = ((sh.flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
+        uint32_t calc_pers = 0u;
+        if (scar_qw4_validate_ring_banks(banks, nb, sh.ring_len, sh.sink_len,
+                                         SCAR_QW4_BANK_ACTIVE_MASK, &calc_pers, NULL, NULL) != 0 ||
+            calc_pers != pers) {
+            return -1;
+        }
+        const int hdr_el      = ((sh.flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
+        const int b0_el       = ((banks[0].policy_flags & SCAR_QW4_BANK_ELASTIC) != 0u) ? 1 : 0;
+        const int hdr_has_tag = ((sh.flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
+        const int has_sup     = (nb >= 2u && scar_qw4_banks_have_flag(banks, nb, SCAR_QW4_BANK_SUPERSEDE)) ? 1 : 0;
+        if (hdr_el != b0_el || hdr_has_tag != has_sup) return -1;
+        if (nb == 1u &&
+            (sh.flags & (SCAR_QW4_STATE_FLAG_RING_FP16 | SCAR_QW4_STATE_FLAG_RING_ELASTIC)) == 0u &&
+            kb == 1u) {
+            return -1;
+        }
         if ((route_tags_opt != NULL ? 1 : 0) != hdr_has_tag) return -1;
-        return scar_qw4_validate_route_ids_ex(route_ids_opt, route_tags_opt, n_tokens, nb, banks);
+        return scar_qw4_validate_route_ids_ex(route_ids_opt, route_tags_opt, n_tokens, nb, (nb >= 2u) ? banks : NULL);
     }
     return -1;
 }

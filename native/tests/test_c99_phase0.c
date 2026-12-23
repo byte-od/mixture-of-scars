@@ -15120,10 +15120,10 @@ static int test_gate33_wave2d2_agent_pro_supersede_ring_fp16_and_v3_prefix_cache
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: forged version");
             bh = sh5; bh.version = SCAR_QW4_STATE_VERSION; bh.reserved[0] = 0u; bh.reserved[1] = 0u;
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: v1 with RING_FP16");
-            bh = sh5; bh.flags |= SCAR_QW4_STATE_FLAG_RING_ELASTIC;
+            bh = sh5; bh.flags |= 0x0010u;
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: v2 unknown/inactive flag");
-            bh = sh5; bh.reserved[0] = scar_qw4_state_v2_pack_rsv0(5u, 28u, 2u);
-            CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: v2 kb!=1");
+            bh = sh5; bh.reserved[0] = scar_qw4_state_v2_pack_rsv0(5u, 28u, 3u);
+            CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: v2 invalid kb=3");
             bh = sh5; bh.flags = 0u; bh.reserved[0] = scar_qw4_state_v2_pack_rsv0(1u, bh.ring_len, 1u);
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: v2 nb==1 !FP16");
             bh = sh5; bh.ring_len = 0u; bld = ld5_open; bld.layer_flags = 0u;
@@ -15449,6 +15449,485 @@ static int test_gate33_wave2d2_agent_pro_supersede_ring_fp16_and_v3_prefix_cache
     return 0;
 }
 
+static int test_gate34_wave2d3_elastic_biorth_m8_reactive_brake(void) {
+    /* 1. Math & validation unit tests: elastic tail, Walsh-Rademacher buckets, m_8 top-8 margin, reactive cycle */
+    {
+        CHECK_TRUE(scar_core_qw4_elastic_tail_len(16u) == 4u &&
+                   scar_core_qw4_elastic_tail_len(64u) == 16u &&
+                   scar_core_qw4_elastic_tail_len(512u) == 128u,
+                   "Gate 34: elastic_tail_len exact 25%%");
+        CHECK_TRUE(scar_core_qw4_biorth_bucket_from_proj( 1.0f,  1.0f, 1u) == 0u &&
+                   scar_core_qw4_biorth_bucket_from_proj(-1.0f,  1.0f, 2u) == 0u &&
+                   scar_core_qw4_biorth_bucket_from_proj( 1.0f,  1.0f, 2u) == 1u &&
+                   scar_core_qw4_biorth_bucket_from_proj(-1.0f, -1.0f, 4u) == 0u &&
+                   scar_core_qw4_biorth_bucket_from_proj( 1.0f, -1.0f, 4u) == 1u &&
+                   scar_core_qw4_biorth_bucket_from_proj(-1.0f,  1.0f, 4u) == 2u &&
+                   scar_core_qw4_biorth_bucket_from_proj( 1.0f,  1.0f, 4u) == 3u &&
+                   scar_core_qw4_walsh_sign0_f32(0u) == 1.0f && scar_core_qw4_walsh_sign0_f32(1u) == -1.0f &&
+                   scar_core_qw4_walsh_sign1_f32(0u) == 1.0f && scar_core_qw4_walsh_sign1_f32(2u) == -1.0f,
+                   "Gate 34: Walsh-Rademacher orthogonal bucket routing");
+
+        /* Overflow-safe m_8 margin & adaptive inv_temp under extreme +-FLT_MAX / NaN / 0 */
+        float h_ext = scar_core_qw4_top8_margin_term_f32(FLT_MAX, -FLT_MAX, 8u);
+        float m_ext = scar_core_qw4_top8_margin_finish_f32(h_ext);
+        float m_nan = scar_core_qw4_top8_margin_finish_f32((float)NAN);
+        CHECK_TRUE(scar_isfinite_f32(m_ext) && m_ext > 0.0f && m_nan == 0.0f,
+                   "Gate 34: m_8 top8_margin extreme +-FLT_MAX & NaN immunity");
+        float g_flat  = scar_core_qw4_adaptive_inv_temp_f32(1.0f, 2.0f, 0.0f);
+        float g_sharp = scar_core_qw4_adaptive_inv_temp_f32(1.0f, 2.0f, 5.0f);
+        float g_off   = scar_core_qw4_adaptive_inv_temp_f32(1.0f, 0.0f, 0.0f);
+        CHECK_TRUE(g_off == 1.0f && g_flat == 3.0f && g_sharp > 1.0f && g_sharp < g_flat,
+                   "Gate 34: adaptive_inv_temp monotonic sharper on flat logits & exact identity at gain==0");
+
+        /* Reactive cycle detector on wrapped ring buffer (period 1, 2, 3, non-periodic) */
+        uint32_t ring_buf[SCAR_QW4_RECENT_RING_CAP];
+        memset(ring_buf, 0, sizeof(ring_buf));
+        uint32_t lnext = SCAR_QW4_VACUUM_TOKEN_SENTINEL;
+        /* Period 2: [10, 20, 10, 20] wrapped across index 62, 63, 0, 1 -> rlen=64, rpos=2 */
+        for (uint32_t i = 0u; i < 60u; ++i) ring_buf[(2u + i) & 63u] = 100u + i;
+        ring_buf[62] = 10u; ring_buf[63] = 20u; ring_buf[0] = 10u; ring_buf[1] = 20u;
+        CHECK_TRUE(scar_qw4_detect_recent_cycle(ring_buf, 64u, 2u, &lnext) == 2u && lnext == 10u,
+                   "Gate 34: wrapped period-2 cycle detection + exact loop_next_tok");
+        /* Period 3: [7, 8, 9, 7, 8, 9] at rlen=6, rpos=6 */
+        uint32_t r3[6] = { 7u, 8u, 9u, 7u, 8u, 9u };
+        CHECK_TRUE(scar_qw4_detect_recent_cycle(r3, 6u, 6u, &lnext) == 3u && lnext == 7u,
+                   "Gate 34: period-3 cycle detection");
+        /* Non-periodic */
+        uint32_t r_np[6] = { 1u, 2u, 3u, 4u, 5u, 6u };
+        CHECK_TRUE(scar_qw4_detect_recent_cycle(r_np, 6u, 6u, &lnext) == 0u && lnext == SCAR_QW4_VACUUM_TOKEN_SENTINEL,
+                   "Gate 34: non-periodic returns 0");
+        CHECK_TRUE(scar_qw4_reactive_pen_f32(0, 2u, 0.0f) == 0.0f &&
+                   scar_qw4_reactive_pen_f32(1, 0u, 0.5f) == 0.0f &&
+                   scar_qw4_reactive_pen_f32(1, 2u, 0.0f) == SCAR_QW4_REACTIVE_DEFAULT_PEN_F32 &&
+                   scar_qw4_reactive_pen_f32(1, 2u, 2.0f) == 4.0f,
+                   "Gate 34: reactive_pen_f32 scaling & clamping");
+
+        /* Config validation fail-closed checks */
+        ScarQw4EngineConfig c_ok;
+        scar_qw4_default_engine_config(&c_ok);
+        c_ok.ring_len = 24u; c_ok.sink_len = 2u; c_ok.biorth_slots = 512u; c_ok.biorth_buckets = 2u;
+        c_ok.ring_elastic = 1; c_ok.auto_cap_gain = 1.5f; c_ok.reactive_anti_loop = 1;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&c_ok, &c_ok) == 0,
+                   "Gate 34: valid elastic + kb=2 + b_tot=512 (b_sub=256) + auto_cap_gain + reactive");
+
+        ScarQw4EngineConfig c_bad = c_ok; c_bad.biorth_buckets = 3u;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&c_bad, &c_bad) != 0, "Gate 34: kb=3 must fail");
+        c_bad = c_ok; c_bad.biorth_buckets = 1u; c_bad.biorth_slots = 512u;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&c_bad, &c_bad) != 0, "Gate 34: kb=1 b_tot=512 (b_sub=512>256) must fail");
+        c_bad = c_ok; c_bad.biorth_slots = 10u; c_bad.biorth_buckets = 4u;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&c_bad, &c_bad) != 0, "Gate 34: biorth_slots % kb != 0 must fail");
+        c_bad = c_ok; c_bad.ring_len = 8u; c_bad.sink_len = 2u; c_bad.biorth_slots = 8u; c_bad.biorth_buckets = 2u;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&c_bad, &c_bad) != 0, "Gate 34: elastic ring_len=8 < 16 must fail");
+        c_bad = c_ok; c_bad.auto_cap_gain = -0.1f;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&c_bad, &c_bad) != 0, "Gate 34: negative auto_cap_gain must fail");
+        c_bad = c_ok; c_bad.auto_cap_gain = 5.0f;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&c_bad, &c_bad) != 0, "Gate 34: auto_cap_gain > 4 must fail");
+        c_bad = c_ok; c_bad.auto_cap_gain = (float)NAN;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&c_bad, &c_bad) != 0, "Gate 34: NaN auto_cap_gain must fail");
+        c_bad = c_ok; c_bad.reactive_anti_loop = 2;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&c_bad, &c_bad) != 0, "Gate 34: reactive_anti_loop==2 must fail");
+        /* Bank > 0 with ELASTIC must fail */
+        ScarQw4EngineConfig c_ap;
+        scar_qw4_default_engine_config(&c_ap);
+        c_ap.ring_len = 64u; c_ap.sink_len = 2u; c_ap.ring_elastic = 1;
+        CHECK_TRUE(scar_qw4_apply_ring_profile(&c_ap, SCAR_QW4_RING_PROFILE_AGENT_PRO) == 0 &&
+                   (c_ap.ring_banks[0].policy_flags & SCAR_QW4_BANK_ELASTIC) != 0u &&
+                   c_ap.ring_banks[0].cap >= SCAR_QW4_ELASTIC_MIN_CAP &&
+                   strcmp(scar_qw4_ring_profile_name_from_banks(c_ap.num_ring_banks, c_ap.ring_banks), "agent-pro") == 0,
+                   "Gate 34: agent-pro + ring_elastic sets ELASTIC on Bank 0 and preserves profile name");
+        c_bad = c_ap; c_bad.ring_banks[1].policy_flags |= SCAR_QW4_BANK_ELASTIC;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&c_bad, &c_bad) != 0, "Gate 34: ELASTIC on bank > 0 must fail");
+    }
+
+    const unsigned long pid = (unsigned long)getpid();
+    char p_m[512], p_e[512], p_b[512], p_u[512], p_sdir[512];
+    CHECK_TRUE(scar_fmt_tmp_path(p_m,    sizeof(p_m),    "scar_g34_%lu.qw4.scar", pid) == 0 &&
+               scar_fmt_tmp_path(p_e,    sizeof(p_e),    "scar_g34_%lu.eng.scar", pid) == 0 &&
+               scar_fmt_tmp_path(p_b,    sizeof(p_b),    "scar_g34_%lu.bpe.scar", pid) == 0 &&
+               scar_fmt_tmp_path(p_u,    sizeof(p_u),    "scar_g34_%lu.uscar",    pid) == 0 &&
+               scar_fmt_tmp_path(p_sdir, sizeof(p_sdir), "scar_g34_dir_%lu",      pid) == 0,
+               "Gate 34: tmp paths");
+    (void)unlink(p_m); (void)unlink(p_e); (void)unlink(p_b); (void)unlink(p_u); (void)rmdir(p_sdir);
+    uint64_t chash34 = 0ULL;
+    CHECK_TRUE(scar_test_qw4_build_full_fixture(p_m, p_e, p_b, p_u, &chash34) == 0, "Gate 34: build full fixture");
+
+    /* 2. Single-bank --ring-elastic + --biorth-buckets 2: 0-ULP SCARQW4S v2 round-trip + Law-1 adversarial forgeries */
+    {
+        ScarQw4EngineConfig ce;
+        scar_qw4_default_engine_config(&ce);
+        ce.ring_len           = 16u;
+        ce.sink_len           = 2u;
+        ce.biorth_slots       = 16u;
+        ce.biorth_buckets     = 2u;
+        ce.ring_elastic       = 1;
+        ce.auto_cap_gain      = 1.5f;
+        ce.reactive_anti_loop = 1;
+        ScarQw4CpuEngine* eng = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &ce, &eng) == 0, "Gate 34: open single elastic kb=2");
+        ScarQw4ModelInfo inf;
+        CHECK_TRUE(scar_qw4_cpu_get_info(eng, &inf) == 0 && inf.ring_elastic == 1u && inf.biorth_buckets == 2u,
+                   "Gate 34: info reflects ring_elastic & biorth_buckets");
+
+        uint32_t seq[48];
+        ScarQw4StepMetrics m;
+        for (uint32_t i = 0u; i < 48u; ++i) {
+            seq[i] = 6u + ((i * 7u) % 90u);
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(eng, seq[i], 0u, NULL, &m) == 0 &&
+                       m.delta_bytes == 0 && scar_isfinite_f32(m.cap_margin_m8) && m.cap_margin_m8 >= 0.0f,
+                       "Gate 34: elastic kb=2 step & m_8 metric");
+        }
+        size_t ssz = scar_qw4_cpu_state_snapshot_bytes(eng);
+        uint8_t* sbuf = (uint8_t*)malloc(ssz);
+        uint8_t* bad  = (uint8_t*)malloc(ssz);
+        size_t swr = 0u;
+        CHECK_TRUE(sbuf && bad &&
+                   scar_qw4_cpu_save_state_mem(eng, sbuf, ssz, &swr) == 0 && swr == ssz &&
+                   scar_qw4_state_validate_buf(sbuf, swr, 1, NULL) == 0,
+                   "Gate 34: elastic kb=2 SCARQW4S v2 save & validate");
+        float lg_ref[264], lg_rel[264];
+        memset(lg_ref, 0, sizeof(lg_ref));
+        memset(lg_rel, 0, sizeof(lg_rel));
+        CHECK_TRUE(inf.vocab_size <= 264u &&
+                   scar_qw4_cpu_step_token_ex(eng, 33u, 0u, lg_ref, &m) == 0 &&
+                   scar_qw4_cpu_reset_state(eng) == 0 &&
+                   scar_qw4_cpu_load_state_mem(eng, sbuf, swr, 1) == 0 &&
+                   scar_qw4_cpu_step_token_ex(eng, 33u, 0u, lg_rel, &m) == 0 &&
+                   memcmp(lg_ref, lg_rel, (size_t)inf.vocab_size * sizeof(float)) == 0,
+                   "Gate 34: elastic kb=2 SCARQW4S v2 reload 0.0-ULP parity");
+
+        /* Law-1 Forged Elastic SCARQW4S v2 rejections */
+        ScarQw4StateHeaderV1 sh;
+        memcpy(&sh, sbuf, sizeof(sh));
+        CHECK_TRUE(sh.version == SCAR_QW4_STATE_VERSION_V2 &&
+                   (sh.flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u &&
+                   scar_qw4_state_v2_biorth_buckets(sh.reserved[0]) == 2u,
+                   "Gate 34: v2 header encodes RING_ELASTIC and kb=2");
+        uint32_t sc_l = UINT32_MAX;
+        ScarQw4StateLayerDescV1 sld;
+        memset(&sld, 0, sizeof(sld));
+        for (uint32_t l = 0u; l < sh.num_layers; ++l) {
+            memcpy(&sld, sbuf + (size_t)sh.layer_descs_offset + (size_t)l * sizeof(sld), sizeof(sld));
+            if ((sld.layer_flags & SCAR_QW4_STATE_LAYER_SCACHE) != 0u) { sc_l = l; break; }
+        }
+        CHECK_TRUE(sc_l != UINT32_MAX, "Gate 34: find scache layer in v2");
+        ScarQw4StateLayerLayout lo;
+        CHECK_TRUE(scar_qw4_state_calc_layer_layout(&sh, &sld, &lo) == 0 && lo.sc_rbirth_bytes == 16u * 4u,
+                   "Gate 34: calc_layer_layout for nb=1 RING_ELASTIC has sc_rbirth");
+        /* (a) Duplicate rbirth */
+        memcpy(bad, sbuf, swr);
+        uint32_t rb0 = scar_ld_u32(bad + (size_t)sld.payload_offset + lo.sc_rbirth_off);
+        scar_st_u32(bad + (size_t)sld.payload_offset + lo.sc_rbirth_off + 4u, rb0);
+        scar_test_qw4_reseal_state_crcs(bad, swr);
+        CHECK_TRUE(scar_qw4_state_validate_buf(bad, swr, 1, NULL) != 0,
+                   "Gate 34: forged duplicate rbirth in elastic Bank 0 MUST fail");
+        /* (b) Corrupt protected FIFO tail (replace step_idx-1 with 10u) */
+        memcpy(bad, sbuf, swr);
+        for (uint32_t s = 0u; s < 16u; ++s) {
+            uint32_t rb = scar_ld_u32(bad + (size_t)sld.payload_offset + lo.sc_rbirth_off + (size_t)s * 4u);
+            if (rb == (uint32_t)(sh.step_idx - 1ULL)) {
+                scar_st_u32(bad + (size_t)sld.payload_offset + lo.sc_rbirth_off + (size_t)s * 4u, 2u);
+                break;
+            }
+        }
+        scar_test_qw4_reseal_state_crcs(bad, swr);
+        CHECK_TRUE(scar_qw4_state_validate_buf(bad, swr, 1, NULL) != 0,
+                   "Gate 34: forged missing protected elastic tail MUST fail");
+        /* (c) sorted_rb[0] < sink_count (0u < 2u) */
+        memcpy(bad, sbuf, swr);
+        uint32_t min_s = 0u, min_v = UINT32_MAX;
+        for (uint32_t s = 0u; s < 16u; ++s) {
+            uint32_t rb = scar_ld_u32(bad + (size_t)sld.payload_offset + lo.sc_rbirth_off + (size_t)s * 4u);
+            if (rb < min_v) { min_v = rb; min_s = s; }
+        }
+        scar_st_u32(bad + (size_t)sld.payload_offset + lo.sc_rbirth_off + (size_t)min_s * 4u, 0u);
+        scar_test_qw4_reseal_state_crcs(bad, swr);
+        CHECK_TRUE(scar_qw4_state_validate_buf(bad, swr, 1, NULL) != 0,
+                   "Gate 34: forged rbirth < sink_count in nb=1 elastic MUST fail");
+        /* (d) Forged kb=3 in reserved[0] */
+        memcpy(bad, sbuf, swr);
+        ScarQw4StateHeaderV1 sh_bad = sh;
+        sh_bad.reserved[0] = scar_qw4_state_v2_pack_rsv0(1u, 16u, 3u);
+        memcpy(bad, &sh_bad, sizeof(sh_bad));
+        scar_test_qw4_reseal_state_crcs(bad, swr);
+        CHECK_TRUE(scar_qw4_state_validate_buf(bad, swr, 1, NULL) != 0,
+                   "Gate 34: forged kb=3 in SCARQW4S v2 MUST fail");
+        /* (e) SCARQW4P v1 pack & validate + ScarQw4PrefixCache RAM & disk hit on nb=1 elastic FP32 snapshot */
+        size_t p1_sz = scar_qw4_disk_prefix_calc_total_bytes_ex(48u, 0, 0, swr);
+        uint8_t* p1 = (uint8_t*)malloc(p1_sz);
+        size_t p1_wr = 0u;
+        CHECK_TRUE(p1 &&
+                   scar_qw4_disk_prefix_pack_buf_ex(seq, NULL, NULL, 48u, sbuf, swr,
+                                                    scar_qw4_cpu_uscar_fingerprint(eng), p1, p1_sz, &p1_wr) == 0 &&
+                   scar_qw4_disk_prefix_validate_buf(p1, p1_wr, 1, NULL, NULL) == 0,
+                   "Gate 34: nb=1 elastic SCARQW4P v1 pack & validate");
+        {
+            ScarQw4BackendOps ops1;
+            CHECK_TRUE(scar_qw4_backend_init_cpu(eng, &ops1) == 0, "Gate 34: backend_init_cpu single elastic");
+            ScarQw4PrefixCache* pc1 = scar_qw4_prefix_cache_create(4u, 64ULL * 1024ULL * 1024ULL);
+            ScarQw4PrefillResult pf1a, pf1b;
+            ScarQw4PrefixCacheStats st1;
+            CHECK_TRUE(pc1 &&
+                       scar_qw4_prefix_cache_attach_disk_dir(
+                           pc1, p_sdir, 4u, 64ULL * 1024ULL * 1024ULL,
+                           ops1.state_geom_hash(ops1.ctx), ops1.uscar_fingerprint(ops1.ctx),
+                           ops1.state_snapshot_bytes(ops1.ctx)) == 0 &&
+                       scar_qw4_cached_prefill_routed(&ops1, pc1, seq, NULL, NULL, 48u, 8u, 40u, &pf1a) == 0,
+                       "Gate 34: nb=1 elastic FP32 PrefixCache put & disk persist");
+            scar_qw4_prefix_cache_destroy(pc1);
+            pc1 = scar_qw4_prefix_cache_create(4u, 64ULL * 1024ULL * 1024ULL);
+            CHECK_TRUE(pc1 &&
+                       scar_qw4_prefix_cache_attach_disk_dir(
+                           pc1, p_sdir, 4u, 64ULL * 1024ULL * 1024ULL,
+                           ops1.state_geom_hash(ops1.ctx), ops1.uscar_fingerprint(ops1.ctx),
+                           ops1.state_snapshot_bytes(ops1.ctx)) == 0 &&
+                       scar_qw4_cached_prefill_routed(&ops1, pc1, seq, NULL, NULL, 48u, 8u, 40u, &pf1b) == 0 &&
+                       pf1b.cached_prefix_tokens == 40u &&
+                       scar_qw4_prefix_cache_get_stats(pc1, &st1) == 0 && st1.disk_hits == 1ULL,
+                       "Gate 34: nb=1 elastic FP32 PrefixCache SCARQW4P v1 warm hit");
+            (void)scar_qw4_prefix_cache_purge(pc1, 0, 0, 0ULL, 0ULL);
+            scar_qw4_prefix_cache_destroy(pc1);
+        }
+        /* (f) Pre-elastic slot-swap forgery while sinks are unfilled (step_idx=17, sc_sink_count=1 < 4) MUST fail! */
+        {
+            ScarQw4EngineConfig cpre = ce;
+            cpre.sink_len = 4u;
+            ScarQw4CpuEngine* epre = NULL;
+            CHECK_TRUE(scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &cpre, &epre) == 0, "Gate 34: open pre-elastic sink=4");
+            for (uint32_t i = 0u; i < 17u; ++i) {
+                CHECK_TRUE(scar_qw4_cpu_step_token_ex(epre, 6u + (i % 70u), 0u, NULL, &m) == 0,
+                           "Gate 34: pre-elastic step");
+            }
+            size_t psz = scar_qw4_cpu_state_snapshot_bytes(epre);
+            uint8_t* pbuf = (uint8_t*)malloc(psz);
+            size_t pwr = 0u;
+            CHECK_TRUE(pbuf && scar_qw4_cpu_save_state_mem(epre, pbuf, psz, &pwr) == 0 && pwr == psz &&
+                       scar_qw4_state_validate_buf(pbuf, pwr, 1, NULL) == 0,
+                       "Gate 34: pre-elastic save & validate");
+            ScarQw4StateHeaderV1 ph;
+            memcpy(&ph, pbuf, sizeof(ph));
+            ScarQw4StateLayerDescV1 pld;
+            memset(&pld, 0, sizeof(pld));
+            for (uint32_t l = 0u; l < ph.num_layers; ++l) {
+                memcpy(&pld, pbuf + (size_t)ph.layer_descs_offset + (size_t)l * sizeof(pld), sizeof(pld));
+                if ((pld.layer_flags & SCAR_QW4_STATE_LAYER_SCACHE) != 0u) break;
+            }
+            ScarQw4StateLayerLayout plo;
+            CHECK_TRUE(scar_qw4_state_calc_layer_layout(&ph, &pld, &plo) == 0, "Gate 34: pre-elastic layout");
+            uint32_t b1 = scar_ld_u32(pbuf + (size_t)pld.payload_offset + (size_t)plo.sc_rbirth_off + 4u);
+            uint32_t b2 = scar_ld_u32(pbuf + (size_t)pld.payload_offset + (size_t)plo.sc_rbirth_off + 8u);
+            scar_st_u32(pbuf + (size_t)pld.payload_offset + (size_t)plo.sc_rbirth_off + 4u, b2);
+            scar_st_u32(pbuf + (size_t)pld.payload_offset + (size_t)plo.sc_rbirth_off + 8u, b1);
+            scar_test_qw4_reseal_state_crcs(pbuf, pwr);
+            CHECK_TRUE(scar_qw4_state_validate_buf(pbuf, pwr, 1, NULL) != 0,
+                       "Gate 34: forged pre-elastic slot-swap while sinks unfilled MUST fail");
+            free(pbuf);
+            scar_qw4_cpu_close(epre);
+        }
+        free(p1); free(bad); free(sbuf);
+        scar_qw4_cpu_close(eng);
+    }
+
+    /* 2b. nb>=2 (think) elastic Bank 0 Law-1 forgeries: sorted_rb[0] < sink_count AND missing tail when b0_wc == step_idx */
+    {
+        ScarQw4EngineConfig ct;
+        scar_qw4_default_engine_config(&ct);
+        ct.ring_len       = 32u;
+        ct.sink_len       = 2u;
+        ct.biorth_slots   = 16u;
+        ct.biorth_buckets = 2u;
+        ct.ring_elastic   = 1;
+        CHECK_TRUE(scar_qw4_apply_ring_profile(&ct, SCAR_QW4_RING_PROFILE_THINK) == 0,
+                   "Gate 34: apply think + elastic");
+        ScarQw4CpuEngine* et = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &ct, &et) == 0, "Gate 34: open think elastic");
+        ScarQw4StepMetrics mt;
+        for (uint32_t i = 0u; i < 36u; ++i) {
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(et, 8u + (i % 70u), 0u, NULL, &mt) == 0,
+                       "Gate 34: think elastic step Bank 0");
+        }
+        size_t tsz = scar_qw4_cpu_state_snapshot_bytes(et);
+        uint8_t* tbuf = (uint8_t*)malloc(tsz);
+        uint8_t* tbad = (uint8_t*)malloc(tsz);
+        size_t twr = 0u;
+        CHECK_TRUE(tbuf && tbad &&
+                   scar_qw4_cpu_save_state_mem(et, tbuf, tsz, &twr) == 0 && twr == tsz &&
+                   scar_qw4_state_validate_buf(tbuf, twr, 1, NULL) == 0,
+                   "Gate 34: think elastic SCARQW4S v2 save & validate");
+        ScarQw4StateHeaderV1 th;
+        memcpy(&th, tbuf, sizeof(th));
+        ScarQw4RingBankSpec tb0;
+        memcpy(&tb0, tbuf + (size_t)SCAR_QW4_STATE_DESCS_OFFSET, sizeof(tb0));
+        ScarQw4StateLayerDescV1 tld;
+        memset(&tld, 0, sizeof(tld));
+        for (uint32_t l = 0u; l < th.num_layers; ++l) {
+            memcpy(&tld, tbuf + (size_t)th.layer_descs_offset + (size_t)l * sizeof(tld), sizeof(tld));
+            if ((tld.layer_flags & SCAR_QW4_STATE_LAYER_SCACHE) != 0u) break;
+        }
+        ScarQw4StateLayerLayout tlo;
+        CHECK_TRUE(scar_qw4_state_calc_layer_layout(&th, &tld, &tlo) == 0, "Gate 34: think elastic layout");
+        /* Forgery A: sorted_rb[0] < sc_sink_count */
+        memcpy(tbad, tbuf, twr);
+        uint32_t min_s = 0u, min_v = UINT32_MAX;
+        for (uint32_t s = 0u; s < tb0.cap; ++s) {
+            uint32_t rb = scar_ld_u32(tbad + (size_t)tld.payload_offset + (size_t)tlo.sc_rbirth_off + (size_t)(tb0.offset + s) * 4u);
+            if (rb < min_v) { min_v = rb; min_s = s; }
+        }
+        scar_st_u32(tbad + (size_t)tld.payload_offset + (size_t)tlo.sc_rbirth_off + (size_t)(tb0.offset + min_s) * 4u, 0u);
+        scar_test_qw4_reseal_state_crcs(tbad, twr);
+        CHECK_TRUE(scar_qw4_state_validate_buf(tbad, twr, 1, NULL) != 0,
+                   "Gate 34: forged nb>=2 elastic rbirth < sink_count MUST fail");
+        /* Forgery B: missing protected FIFO tail when b0_wc == step_idx */
+        memcpy(tbad, tbuf, twr);
+        for (uint32_t s = 0u; s < tb0.cap; ++s) {
+            scar_st_u32(tbad + (size_t)tld.payload_offset + (size_t)tlo.sc_rbirth_off + (size_t)(tb0.offset + s) * 4u, 2u + s);
+        }
+        scar_test_qw4_reseal_state_crcs(tbad, twr);
+        CHECK_TRUE(scar_qw4_state_validate_buf(tbad, twr, 1, NULL) != 0,
+                   "Gate 34: forged nb>=2 elastic missing FIFO tail when b0_wc==step_idx MUST fail");
+        /* Forgery C: nb>=2 elastic at exact step == b0_cap + sink_len (sc_evicted == 0) slot-swap MUST fail! */
+        {
+            CHECK_TRUE(scar_qw4_cpu_reset_state(et) == 0, "Gate 34: reset think elastic for pre-elastic check");
+            const uint32_t exact_sink_steps = tb0.cap + ct.sink_len;
+            for (uint32_t i = 0u; i < exact_sink_steps; ++i) {
+                CHECK_TRUE(scar_qw4_cpu_step_token_ex(et, 9u + (i % 70u), 0u, NULL, &mt) == 0,
+                           "Gate 34: think pre-elastic step");
+            }
+            CHECK_TRUE(scar_qw4_cpu_save_state_mem(et, tbuf, tsz, &twr) == 0 && twr == tsz &&
+                       scar_qw4_state_validate_buf(tbuf, twr, 1, NULL) == 0,
+                       "Gate 34: think pre-elastic save & validate");
+            memcpy(tbad, tbuf, twr);
+            uint32_t rb_a = scar_ld_u32(tbad + (size_t)tld.payload_offset + (size_t)tlo.sc_rbirth_off + (size_t)(tb0.offset + 2u) * 4u);
+            uint32_t rb_b = scar_ld_u32(tbad + (size_t)tld.payload_offset + (size_t)tlo.sc_rbirth_off + (size_t)(tb0.offset + 3u) * 4u);
+            scar_st_u32(tbad + (size_t)tld.payload_offset + (size_t)tlo.sc_rbirth_off + (size_t)(tb0.offset + 2u) * 4u, rb_b);
+            scar_st_u32(tbad + (size_t)tld.payload_offset + (size_t)tlo.sc_rbirth_off + (size_t)(tb0.offset + 3u) * 4u, rb_a);
+            scar_test_qw4_reseal_state_crcs(tbad, twr);
+            CHECK_TRUE(scar_qw4_state_validate_buf(tbad, twr, 1, NULL) != 0,
+                       "Gate 34: forged nb>=2 elastic slot-swap at wc==cap+sink_len (sc_evicted==0) MUST fail");
+        }
+        free(tbad); free(tbuf);
+        scar_qw4_cpu_close(et);
+    }
+
+    /* 3. agent-pro (K=5) + --ring-fp16 + --ring-elastic + --biorth-buckets 4 (b_tot=32, b_sub=8) + SCARQW4P v3 warm restart */
+    {
+        ScarQw4EngineConfig c5;
+        scar_qw4_default_engine_config(&c5);
+        c5.ring_len           = 64u;
+        c5.sink_len           = 2u;
+        c5.biorth_slots       = 32u;
+        c5.biorth_buckets     = 4u;
+        c5.ring_fp16          = 1;
+        c5.ring_elastic       = 1;
+        c5.auto_cap_gain      = 0.0f;
+        CHECK_TRUE(scar_qw4_apply_ring_profile(&c5, SCAR_QW4_RING_PROFILE_AGENT_PRO) == 0,
+                   "Gate 34: apply agent-pro + elastic + kb=4");
+        ScarQw4CpuEngine* e5 = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &c5, &e5) == 0, "Gate 34: open agent-pro kb=4");
+        ScarQw4BackendOps ops5;
+        CHECK_TRUE(scar_qw4_backend_init_cpu(e5, &ops5) == 0, "Gate 34: backend_init_cpu kb=4");
+        uint32_t rtoks[44];
+        uint8_t  rids[44];
+        uint32_t rtags[44];
+        for (uint32_t i = 0u; i < 44u; ++i) {
+            rtoks[i] = 5u + ((i * 11u) % 90u);
+            rids[i]  = 0u;
+            rtags[i] = 0u;
+        }
+        for (uint32_t i = 0u; i < 4u; ++i)   rids[i] = 3u; /* GoalPin */
+        for (uint32_t i = 30u; i < 36u; ++i) { rids[i] = (uint8_t)(1u | (i == 30u ? SCAR_QW4_ROUTE_SUPERSEDE_BEFORE : 0u)); rtags[i] = 0x12345678u; }
+        ScarQw4PrefillResult pf_c, pf_w1, pf_w2;
+        CHECK_TRUE(scar_qw4_cached_prefill_routed(&ops5, NULL, rtoks, rids, rtags, 44u, 0u, 0u, &pf_c) == 0,
+                   "Gate 34: cold agent-pro elastic kb=4 prefill");
+        ScarQw4ModelInfo info5;
+        CHECK_TRUE(ops5.get_info(ops5.ctx, &info5) == 0 && info5.vocab_size <= 264u,
+                   "Gate 34: get_info agent-pro kb=4");
+        float lc_cold[264], lc_warm[264];
+        memset(lc_cold, 0, sizeof(lc_cold));
+        memset(lc_warm, 0, sizeof(lc_warm));
+        ScarQw4StepMetrics mp;
+        CHECK_TRUE(ops5.step_token_ex(ops5.ctx, 77u, 0u, lc_cold, &mp) == 0 && mp.delta_bytes == 0 && mp.cap_margin_m8 == 0.0f,
+                   "Gate 34: cold probe & cap_margin_m8==0 when gain==0");
+
+        ScarQw4PrefixCache* pc = scar_qw4_prefix_cache_create(4u, 64ULL * 1024ULL * 1024ULL);
+        CHECK_TRUE(pc &&
+                   scar_qw4_prefix_cache_attach_disk_dir(
+                       pc, p_sdir, 4u, 64ULL * 1024ULL * 1024ULL,
+                       ops5.state_geom_hash(ops5.ctx), ops5.uscar_fingerprint(ops5.ctx),
+                       ops5.state_snapshot_bytes(ops5.ctx)) == 0 &&
+                   scar_qw4_cached_prefill_routed(&ops5, pc, rtoks, rids, rtags, 44u, 4u, 40u, &pf_w1) == 0,
+                   "Gate 34: populate SCARQW4P v3 elastic kb=4");
+        scar_qw4_prefix_cache_destroy(pc);
+        pc = scar_qw4_prefix_cache_create(4u, 64ULL * 1024ULL * 1024ULL);
+        ScarQw4PrefixCacheStats pst;
+        CHECK_TRUE(pc &&
+                   scar_qw4_prefix_cache_attach_disk_dir(
+                       pc, p_sdir, 4u, 64ULL * 1024ULL * 1024ULL,
+                       ops5.state_geom_hash(ops5.ctx), ops5.uscar_fingerprint(ops5.ctx),
+                       ops5.state_snapshot_bytes(ops5.ctx)) == 0 &&
+                   scar_qw4_cached_prefill_routed(&ops5, pc, rtoks, rids, rtags, 44u, 4u, 40u, &pf_w2) == 0 &&
+                   pf_w2.cached_prefix_tokens == 40u &&
+                   scar_qw4_prefix_cache_get_stats(pc, &pst) == 0 && pst.disk_hits == 1ULL &&
+                   ops5.step_token_ex(ops5.ctx, 77u, 0u, lc_warm, &mp) == 0 &&
+                   memcmp(lc_cold, lc_warm, (size_t)info5.vocab_size * sizeof(float)) == 0,
+                   "Gate 34: SCARQW4P v3 elastic kb=4 warm restart 0.0-ULP parity");
+        (void)scar_qw4_prefix_cache_purge(pc, 0, 0, 0ULL, 0ULL);
+        scar_qw4_prefix_cache_destroy(pc);
+        scar_qw4_cpu_close(e5);
+    }
+
+    /* 4. LiveThinkRouter budget & circular <think> brake on BOTH single (think_bank==NONE) and think profiles */
+    {
+        ScarQw4EngineConfig cs;
+        scar_qw4_default_engine_config(&cs);
+        cs.ring_len = 16u; cs.sink_len = 2u; cs.biorth_slots = 8u;
+        ScarQw4CpuEngine* es = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &cs, &es) == 0, "Gate 34: open single for brake");
+        ScarQw4BackendOps ops_s;
+        CHECK_TRUE(scar_qw4_backend_init_cpu(es, &ops_s) == 0, "Gate 34: init ops single");
+        ScarQw4ModelInfo infos;
+        CHECK_TRUE(ops_s.get_info(ops_s.ctx, &infos) == 0, "Gate 34: get_info single");
+        const ScarBpeView* bpe = ops_s.get_bpe(ops_s.ctx);
+        ScarQw4RingBankRoles r_single;
+        scar_qw4_ring_bank_roles(infos.num_ring_banks, infos.ring_banks, &r_single);
+        CHECK_TRUE(r_single.think_bank == SCAR_QW4_BANK_NONE, "Gate 34: single has think_bank==NONE");
+
+        /* (a) Budget brake on single profile */
+        ScarQw4LiveThinkRouter rt;
+        scar_qw4_live_think_router_init(&rt, &r_single, 1);
+        scar_qw4_live_think_router_configure_brake(&rt, 2u, 0, 1);
+        const char* open_tag = "<think>";
+        ScarQw4StepMetrics mb;
+        CHECK_TRUE(scar_qw4_live_think_router_step_token(&rt, &ops_s, 10u, (const uint8_t*)open_tag, 7u, &mb) == 0 &&
+                   rt.sdec.in_think != 0 &&
+                   scar_qw4_live_think_router_check_brake(&rt, 10u) == 0 &&
+                   scar_qw4_live_think_router_step_token(&rt, &ops_s, 11u, (const uint8_t*)"a", 1u, &mb) == 0 &&
+                   scar_qw4_live_think_router_check_brake(&rt, 11u) == 1,
+                   "Gate 34: single-profile think_budget=2 triggers exact brake");
+        uint32_t ctoks[SCAR_QW4_THINK_CLOSE_MAX_TOKS];
+        uint32_t nc = 0u;
+        int frc = scar_qw4_live_think_router_force_close_think(&rt, &ops_s, bpe, 1u, ctoks, &nc, &mb);
+        CHECK_TRUE(frc >= 0 && ((frc == 0 && nc == 0u) || (frc == 1 && nc == 1u)) &&
+                   rt.think_closed == 1u && rt.think_brake_fired == 1u && mb.delta_bytes == 0,
+                   "Gate 34: force_close_think never truncates mid-tag under max_emit_toks=1");
+
+        /* (b) Circular cycle brake on single profile (budget=0, cycle_brake=1) */
+        scar_qw4_live_think_router_init(&rt, &r_single, 1);
+        scar_qw4_live_think_router_configure_brake(&rt, 0u, 1, 1);
+        CHECK_TRUE(scar_qw4_live_think_router_step_token(&rt, &ops_s, 10u, (const uint8_t*)open_tag, 7u, &mb) == 0 &&
+                   scar_qw4_live_think_router_check_brake(&rt, 10u) == 0 &&
+                   scar_qw4_live_think_router_check_brake(&rt, 12u) == 0 &&
+                   scar_qw4_live_think_router_check_brake(&rt, 10u) == 0 &&
+                   scar_qw4_live_think_router_check_brake(&rt, 12u) == 1,
+                   "Gate 34: circular period-2 <think> brake triggers deterministically");
+        scar_qw4_cpu_close(es);
+    }
+
+    (void)rmdir(p_sdir);
+    (void)unlink(p_m); (void)unlink(p_e); (void)unlink(p_b); (void)unlink(p_u);
+    printf("[PASS] Gate 34: Wave 2D-3 2-Zone Elastic Bank-0 + Multi-Bucket Biorth (kb=2,4) + Zero-Sync m_8 Auto-Temp + Reactive Cycle & <think> Brake\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -15484,6 +15963,7 @@ int main(void) {
     if (test_gate31_wave2d0_ring_banks_and_v2() != 0) return 1;
     if (test_gate32_wave2d1_profiles_routing_and_v2_prefix_cache() != 0) return 1;
     if (test_gate33_wave2d2_agent_pro_supersede_ring_fp16_and_v3_prefix_cache() != 0) return 1;
-    printf("=== ALL 33 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate34_wave2d3_elastic_biorth_m8_reactive_brake() != 0) return 1;
+    printf("=== ALL 34 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

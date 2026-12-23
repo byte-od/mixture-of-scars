@@ -1,6 +1,6 @@
 # Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`79` Estado 1 + `28` Estado 2 = `107` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`79` Estado 1 + `30` Estado 2 = `109` símbolos (`0` Estado 3)**
 
 ## Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
@@ -38,7 +38,7 @@
 | `ScarGpuMoeRouteParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `32B` roteamento MoE Top-K `<= 8` `Tsallis-1.5` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
 | `ScarGpuDeltaNetStepParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `48B` passo recorrente `Gated DeltaNet` $\mathcal{O}(1)$ zero-`eps` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
 | `ScarGpuEngramFuseParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `32B` fusão Layer-1 PLE/Engram `SCARENG1` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
-| `ScarGpuQw4SampleParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `32B` amostragem `Tsallis-1.5` + `0xFFFFFFFFu` vácuo + `Noble-8 QMC` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
+| `ScarGpuQw4SampleParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `48B` amostragem `Tsallis-1.5` + `m_8` auto-temp + reativo + `0xFFFFFFFFu` vácuo + `Noble-8 QMC` (`scar_qw4_internal.h` + `scar_infer_shaders.metal` + `scar_qw4_metal.mm` + `scar_qw4_cuda.cu`, Wave 2D-3) |
 | `ScarGpuMoeExpertSlot` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `80B` slot pré-indexado de especialista (`pool_idx` multi-pool `0..3`) em `LayerMoESlab` para despacho GPU-only Zero-Sync (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
 | `ScarGpuQw4ScacheParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `96B` passo `SCache MH` $\mathcal{O}(1)$ (`W_fast` + `ScarRingBank` + `Pinned Sinks` + `BiorthDualWheel` LOO + fase `SO(2)` + `bank_cfg`, `scar_infer_shaders.metal` + `scar_qw4_metal.mm` + `scar_qw4_cuda.cu`, Wave 2D-0) |
 | `ScarGpuQw4ElemParams` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | ABI `32B` unificada para `2^E` RMS, porta $C^1$, residual, acumulação MoE e acabamento SCache (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
@@ -112,6 +112,8 @@
 | `cuda_nd_decode_2d_hook` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (hook CUDA de decode 2D de eigenmaps 3D `SCARNDv1`, `1×` local) |
 | `qw4_cu_atomic_sat_add_q15` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (CAS lock-free saturado Q15 `<= 1u << 30`, `2×` local em `k_qw4_scache_mh_recall`, Wave 2D-0) |
 | `qw4_cu_map_ring_slot` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (mapeador `.shared` puro índice lógico -> slot global `ScarRingBank`, `3×` local em `k_qw4_scache_mh_recall`, Wave 2D-0) |
+| `qw4_cu_map_biorth_slot` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (mapeador `.shared` puro índice linear -> `(bk, lm)` multi-bucket Biorth, `3×` local em `k_qw4_scache_mh_recall`, Wave 2D-3) |
+| `qw4_cu_top8_margin_256` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (delegador 14-linhas para `scar_dev_top8_insert_f32` + `scar_dev_coop256_extract_top8_f64` em `k_qw4_tsallis15_stage3`, `3×` local, Wave 2D-3) |
 | `k_qw4_scache_bank_clear` | `native/src/cuda/scar_qw4_cuda.cu` | Já em `scar_qw4_cuda.cu` (kernel O(1) zero-barrier de limpeza seletiva `bank_mask` em VRAM CUDA, Wave 2D-0/2D-2) |
 | `k_qw4_scache_bank_compact_tag` | `native/src/cuda/scar_qw4_cuda.cu` | Já em `scar_qw4_cuda.cu` (kernel Zero-Sync 3-reversões de compactação `SUPERSEDE` por `ring_tag`, 4 B `.shared`, Wave 2D-2) |
 | `qw4_cu_fma_2e_bits_exp` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (acumulador FMA `2^E` com offset de expoente `extra_e` para `Ring FP16`, local em `scar_qw4_cuda.cu`, Wave 2D-2) |

@@ -1,6 +1,6 @@
 # Categoria F3 — Motor Qwen4-SCache (`scar_qw4_engine.h`, `scar_qw4_internal.h`), Camada Agêntica (`scar_qw4_agent.h`) & Ferramentas
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`146` Estado 1 + `19` Estado 2 = `165` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`153` Estado 1 + `19` Estado 2 = `172` símbolos (`0` Estado 3)**
 
 ## Categoria F3 — Motor Qwen4-SCache (`scar_qw4_engine.h`, `scar_qw4_internal.h`), Camada Agêntica (`scar_qw4_agent.h`) & Ferramentas
 
@@ -153,6 +153,13 @@
 | `SCAR_QW4_SPAN_OPT_SPECIALIZE` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Flag `0x01u` habilitando classificação estrutural `ARTIFACT`/`DIAG` (`scar_qw4_agent.h/.c` + `serve` + Gate 33, Wave 2D-2) |
 | `SCAR_QW4_SPAN_OPT_GOAL` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Flag `0x02u` habilitando emissão de span `GOAL` em `user[0]` (`scar_qw4_agent.h/.c` + `serve` + Gate 33, Wave 2D-2) |
 | `scar_qw4_format_chat_prompt_spans_ex` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Formatador ChatML com correlação `tool_call_id`/`name` e emissão de `GOAL`/`ARTIFACT`/`DIAG` (`scar_qw4_agent.c` + `serve` + Gate 33, Wave 2D-2) |
+| `scar_qw4_detect_recent_cycle` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Detector determinístico de período de ciclo `1..16` no anel circular `recent_tokens` + `loop_next_tok` (`C99` + `Metal` + `CUDA` + `scar_qw4_agent.h` + Gate 34, Wave 2D-3) |
+| `scar_qw4_reactive_pen_f32` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Calculadora única de penalidade de repulsão reativa em ciclo (`C99` + `Metal` + `CUDA` + Gate 34, Wave 2D-3) |
+| `scar_qw4_live_think_router_configure_brake` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Configurador de freio de orçamento `--think-budget` e ciclo circular `<think>` inclusive em `single` (`serve` + `infer` + Gate 34, Wave 2D-3) |
+| `scar_qw4_live_think_router_check_brake` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Detector de disparo de freio `<think>` por orçamento ou ciclo (`serve` + `infer` + Gate 34, Wave 2D-3) |
+| `SCAR_QW4_THINK_CLOSE_MAX_TOKS` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Teto canônico `16u` de tokens injetados ao fechar `</think>\n\n` (`scar_qw4_agent.h` + `serve` + `infer` + Gate 34, Wave 2D-3) |
+| `scar_qw4_init_gpu_sample_params` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Construtor único de `ScarGpuQw4SampleParams` (incl. `auto_cap_gain` + detecção reativa de ciclo; `scar_qw4_metal.mm` + `scar_qw4_cuda.cu`, Wave 2D-3) |
+| `scar_qw4_live_think_router_force_close_think` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Injetor determinístico de `</think>\n\n` (fallback `</think>`) com `max_emit_toks` + `batch_uscar_hits` + reset `recent_tokens` (`serve` + `infer` + Gate 34, Wave 2D-3) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

@@ -1,6 +1,6 @@
 # Categoria C2 — `SCache MH` Qwen4-SCache (`ScarRingBank`, `BiorthogonalDualWheel`, `Online RRR` & Poda)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C2`** · **`105` Estado 1 + `16` Estado 2 = `121` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C2`** · **`125` Estado 1 + `15` Estado 2 = `140` símbolos (`0` Estado 3)**
 
 ## Categoria C2 — `SCache MH` Qwen4-SCache (`ScarRingBank`, `BiorthogonalDualWheel`, `Online RRR` & Poda)
 
@@ -73,7 +73,27 @@
 | `SCAR_QW4_STATE_MAX_ATTN_Q15` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto saturante `1u << 30` de atenção Q15 anti-wrap (`scar_qw4_containers.c` + `MSL` + `CUDA` + Gate 31, Wave 2D-0) |
 | `SCAR_QW4_BANK_EPHEMERAL` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Flag `0x01u` de banco efêmero (`0 B` em `SCARQW4S v2`, proíbe `PROMOTE`, Wave 2D-0) |
 | `SCAR_QW4_BANK_PROMOTE` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Flag `0x02u` habilitando promoção de evicção do banco para `W_fast`/`Biorth`/`.uscar` (`C99` + `MSL` + `CUDA`, Wave 2D-0) |
-| `SCAR_QW4_BANK_ACTIVE_MASK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Máscara `EPHEMERAL \| PROMOTE \| SUPERSEDE \| FREEZE_ONCE` de políticas ativas fail-closed (Wave 2D-2) |
+| `SCAR_QW4_BANK_ACTIVE_MASK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Máscara `EPHEMERAL \| PROMOTE \| ELASTIC \| SUPERSEDE \| FREEZE_ONCE` de políticas ativas fail-closed (Wave 2D-3) |
+| `SCAR_QW4_BANK_ELASTIC` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Flag `0x04u` de evicção elástica 2-Zonas em Bank 0 (`C99` + `MSL` + `CUDA` + `scar_qw4_containers.c` + Gate 34, Wave 2D-3) |
+| `SCAR_QW4_ELASTIC_MIN_CAP` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Capacidade mínima `16u` de Bank 0 para modo elástico 2-Zonas (`scar_qw4_engine.h` + `scar_qw4_containers.c` + Gate 34, Wave 2D-3) |
+| `SCAR_QW4_MAX_BIORTH_BUCKET_SLOTS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `256u` por balde Biorth mantendo `6b <= 16 KiB` (`scar_math_2e_core.inc` + `MSL` + `CUDA`, Wave 2D-3) |
+| `SCAR_QW4_MAX_BIORTH_BUCKETS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `4u` baldes ortogonais Walsh–Rademacher Biorth (`C99` + `MSL` + `CUDA` + `tool_common.h`, Wave 2D-3) |
+| `SCAR_QW4_SC_CTRL_RING_ELASTIC` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x04u` de `bank_ctrl_flags` sinalizando 2-Zonas elástico Bank 0 (`scar_math_2e_core.inc`, Wave 2D-3) |
+| `scar_core_qw4_bank_ctrl_elastic` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `ring_elastic` de `bank_ctrl_flags` (`MSL` + `CUDA`, Wave 2D-3) |
+| `scar_core_qw4_ring_aux_has_birth` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Predicado único `(nb >= 2 \|\| is_elastic)` de alocação/leitura de `ring_birth` (`C99` + `Metal` + `MSL` + `CUDA`, Wave 2D-3) |
+| `scar_core_qw4_biorth_geom_valid` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Validador único `kb ∈ {1,2,4}` + `biorth_slots % kb == 0` + `b_sub ∈ [4,256]` (`scar_qw4_{engine,internal}.h` + `scar_qw4_{containers,agent}.c`, Wave 2D-3) |
+| `scar_core_qw4_elastic_tail_len` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Cauda FIFO protegida exata `(cap >= 16) ? (cap >> 2) : 0u` do modo elástico 2-Zonas (`C99` + `MSL` + `CUDA` + `scar_qw4_containers.c` + Gate 34, Wave 2D-3) |
+| `scar_core_qw4_walsh_sign0_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Sinal Walsh–Rademacher ortogonal 0 (`+1/-1`) para particionamento de balde Biorth (`C99` + `MSL` + `CUDA` + Gate 34, Wave 2D-3) |
+| `scar_core_qw4_walsh_sign1_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Sinal Walsh–Rademacher ortogonal 1 (`+1/-1`) para particionamento 4-baldes Biorth (`C99` + `MSL` + `CUDA` + Gate 34, Wave 2D-3) |
+| `scar_core_qw4_biorth_bucket_from_proj` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Mapeador determinístico `(p0, p1, kb) -> bk` sem PRNG (`C99` + `MSL` + `CUDA` + Gate 34, Wave 2D-3) |
+| `SCAR_QW4_REACTIVE_MAX_PERIOD` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Período máximo `16u` de detecção de ciclo reativo (`scar_qw4_engine.h` + `C99` + `MSL` + `CUDA`, Wave 2D-3) |
+| `SCAR_QW4_REACTIVE_DEFAULT_PEN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Penalidade padrão `0.35f` do anti-loop reativo quando `anti_loop_pen == 0` (`scar_qw4_engine.h` + Gate 34, Wave 2D-3) |
+| `scar_core_qw4_top8_margin_term_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Termo overflow-safe `0.5*(z0 - zk)/k_cap` da margem `m_8` (`MSL` + Gate 34, Wave 2D-3) |
+| `scar_core_qw4_top8_margin_finish_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Finalizador `2.0 * half_acc` da margem `m_8` (`MSL` + Gate 34, Wave 2D-3) |
+| `scar_core_qw4_adaptive_inv_temp_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Multiplicador Zero-Sync `1 + gain / (1 + 6 * m_8)` de auto-temperatura (`C99` + `MSL` + `CUDA` + Gate 34, Wave 2D-3) |
+| `scar_core_qw4_samp_cycle_rpos` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `rpos` de `ScarGpuQw4SampleParams.cycle_meta` (`MSL` + `CUDA`, Wave 2D-3) |
+| `scar_core_qw4_samp_cycle_period` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `cyc_period` de `ScarGpuQw4SampleParams.cycle_meta` (`MSL` + `CUDA`, Wave 2D-3) |
+| `scar_core_qw4_recent_chron_idx` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Índice cronológico `0..rlen-1` no anel circular `recent_tokens` (`scar_qw4_engine.h` + `C99` + `MSL` + `CUDA`, Wave 2D-3) |
 | `SCAR_QW4_BANK_SUPERSEDE` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Flag `0x08u` de `ArtifactRing` com compactação cronológica sem buracos por `ring_tag` (`C99` + `MSL` + `CUDA` + `scar_qw4_containers.c`, Wave 2D-2) |
 | `SCAR_QW4_BANK_FREEZE_ONCE` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Flag `0x10u` de `GoalPin` write-once com transbordo transparente para Bank 0 (`C99` + `MSL` + `CUDA` + `scar_qw4_containers.c`, Wave 2D-2) |
 | `SCAR_QW4_ROUTE_BANK_MASK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Máscara `0x07u` de banco em `route_ids[]` (`scar_qw4_engine.h` + `scar_qw4_containers.c` + `scar_qw4_agent.c`, Wave 2D-2) |
@@ -82,7 +102,7 @@
 | `SCAR_QW4_SC_CTRL_RING_FP16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x01u` de `bank_ctrl_flags` habilitando `Ring K/V FP16` (`scar_math_2e_core.inc`, Wave 2D-2) |
 | `SCAR_QW4_SC_CTRL_HAS_RING_TAG` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x02u` de `bank_ctrl_flags` sinalizando `ring_tag` em `ring_aux` (`scar_math_2e_core.inc`, Wave 2D-2) |
 | `SCAR_QW4_SC_CTRL_CLEAR_SHIFT` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Shift `8u` da máscara `clear_mask` em `bank_ctrl_flags` (`scar_math_2e_core.inc`, Wave 2D-2) |
-| `scar_core_qw4_pack_bank_ctrl` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Empacotador `(ring_fp16, has_tag, clear_mask)` -> `ScarGpuQw4ScacheParams.bank_ctrl_flags` (`Metal` + `CUDA`, Wave 2D-2) |
+| `scar_core_qw4_pack_bank_ctrl` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Empacotador `(ring_fp16, has_tag, ring_elastic, clear_mask)` -> `ScarGpuQw4ScacheParams.bank_ctrl_flags` (`Metal` + `CUDA`, Wave 2D-2/2D-3) |
 | `scar_core_qw4_bank_ctrl_ring_fp16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `ring_fp16` de `bank_ctrl_flags` (`MSL` + `CUDA`, Wave 2D-2) |
 | `scar_core_qw4_bank_ctrl_has_tag` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `has_tag` de `bank_ctrl_flags` (`MSL` + `CUDA`, Wave 2D-2) |
 | `scar_core_qw4_ring_aux_birth_off` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset único de `ring_birth` dentro de `ring_aux` (`Metal` + `MSL` + `CUDA`, Wave 2D-2) |
@@ -125,13 +145,12 @@
 | `SCAR_QW4_USCAR_CAP_ROW_PAD_FLOATS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`4u`, `1×` em `scar_core_qw4_uscar_cap_row_floats`, Wave D1) |
 | `SCAR_QW4_USCAR_DRAIN_GAIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.20f`, `1×` em `scar_qw4_drain_biorth_ring_to_uscar`, Wave D1) |
 | `SCAR_QW4_DEFAULT_CLI_BIORTH_SLOTS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (padrão CLI `256u`, Wave 2D-0) |
-| `SCAR_QW4_MAX_BIORTH_BUCKET_SLOTS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (teto `256u` por balde Biorth mantendo `6b <= 16 KiB`, promovido na Etapa 2D-3) |
-| `SCAR_QW4_MAX_BIORTH_BUCKETS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (teto `4u` baldes Biorth, promovido na Etapa 2D-3) |
-| `SCAR_QW4_BANK_ELASTIC` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (flag `0x04u` de evicção elástica 2-Zonas, promovida na Etapa 2D-3) |
-| `SCAR_QW4_BANK_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (máscara completa reservada `0x1Fu` de políticas `ScarRingBank` para Etapas 2D-2/2D-3) |
+| `SCAR_QW4_BANK_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (máscara completa `0x1Fu` de políticas `ScarRingBank`) |
+| `SCAR_QW4_REACTIVE_MAX_PEN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (teto `8.0f` de penalidade reativa, `1×` em `scar_qw4_reactive_pen_f32`, Wave 2D-3) |
 | `SCAR_QW4_SC_META_BSPEC_PAD_OFF` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (offset `3u` de `pad0` no espelho `bank_spec` de `d_sc_meta`, reservado para Etapas 2D-2/2D-3) |
 | `SCAR_QW4_ROUTE_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (máscara `0xC7u` de bits válidos em `route_ids[]`, `1×` em `scar_qw4_validate_route_step`, Wave 2D-2) |
 | `scar_core_qw4_bank_ctrl_clear_mask` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (extrator `clear_mask` de `bank_ctrl_flags`, `1×` em `k_qw4_scache_bank_clear` CUDA, Wave 2D-2) |
+| `scar_core_qw4_pack_samp_cycle_meta` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (empacotador `(rpos, cyc_period)` em `ScarGpuQw4SampleParams.cycle_meta`, `1×` em `scar_qw4_init_gpu_sample_params`, Wave 2D-3) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

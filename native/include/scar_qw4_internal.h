@@ -32,11 +32,12 @@ typedef struct {
     uint64_t total_layer_bytes;
 } ScarQw4ScacheLayerSizes;
 
-/* Wave 2D-2 DRY: Single-source state_v2_flags resolver shared by C99, Metal, CUDA & state_bind_init_common. */
+/* Wave 2D-2/2D-3 DRY: Single-source state_v2_flags resolver shared by C99, Metal, CUDA & state_bind_init_common. */
 static inline uint32_t scar_qw4_state_v2_flags_from_cfg(const ScarQw4EngineConfig* cfg) {
     if (cfg == NULL) return 0u;
     uint32_t f = 0u;
-    if (cfg->ring_fp16 != 0) f |= SCAR_QW4_STATE_FLAG_RING_FP16;
+    if (cfg->ring_fp16    != 0) f |= SCAR_QW4_STATE_FLAG_RING_FP16;
+    if (cfg->ring_elastic != 0) f |= SCAR_QW4_STATE_FLAG_RING_ELASTIC;
     if (cfg->num_ring_banks >= 2u &&
         scar_qw4_banks_have_flag(cfg->ring_banks, cfg->num_ring_banks, SCAR_QW4_BANK_SUPERSEDE)) {
         f |= SCAR_QW4_STATE_FLAG_HAS_RING_TAG;
@@ -85,15 +86,21 @@ static inline int scar_qw4_calc_scache_layer_sizes(
 ) {
     if (cfg == NULL || out_sz == NULL || kv_out == 0u || n_kv == 0u || sub_d == 0u) return -1;
     memset(out_sz, 0, sizeof(*out_sz));
-    const uint32_t nb = (cfg->num_ring_banks > 0u) ? cfg->num_ring_banks : 1u;
-    const int has_tag = (nb >= 2u && scar_qw4_banks_have_flag(cfg->ring_banks, nb, SCAR_QW4_BANK_SUPERSEDE)) ? 1 : 0;
-    const int is_fp16 = (cfg->ring_fp16 != 0) ? 1 : 0;
-    const size_t ring_elem_bytes = is_fp16 ? sizeof(uint16_t) : sizeof(float);
-    const uint32_t aux_rows      = scar_core_qw4_ring_aux_rows(n_kv, nb, has_tag, is_fp16);
-    const uint32_t meta_u32_len  = scar_core_qw4_sc_meta_len_ex(n_kv, nb, 1u);
-    size_t bmax_sq = 0u;
+    const uint32_t nb        = (cfg->num_ring_banks > 0u) ? cfg->num_ring_banks : 1u;
+    const uint32_t kb        = (cfg->biorth_buckets > 0u) ? cfg->biorth_buckets : 1u;
+    if (!scar_core_qw4_biorth_geom_valid(cfg->biorth_slots, kb, SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS)) return -1;
+    const uint32_t b_sub     = cfg->biorth_slots / kb;
+    const int      is_el     = (cfg->ring_elastic != 0) ? 1 : 0;
+    const int      has_birth = scar_core_qw4_ring_aux_has_birth(nb, is_el);
+    const int      has_tag   = (nb >= 2u && scar_qw4_banks_have_flag(cfg->ring_banks, nb, SCAR_QW4_BANK_SUPERSEDE)) ? 1 : 0;
+    const int      is_fp16   = (cfg->ring_fp16 != 0) ? 1 : 0;
+    const size_t   ring_elem_bytes = is_fp16 ? sizeof(uint16_t) : sizeof(float);
+    const uint32_t aux_rows        = scar_core_qw4_ring_aux_rows(n_kv, has_birth, has_tag, is_fp16);
+    const uint32_t meta_u32_len    = scar_core_qw4_sc_meta_len_ex(n_kv, nb, kb);
+    size_t bsub_sq = 0u, n_kv_kb = 0u;
     if (meta_u32_len == 0u ||
-        scar_checked_mul_sz((size_t)cfg->biorth_slots, (size_t)cfg->biorth_slots, &bmax_sq) != 0 ||
+        scar_checked_mul_sz((size_t)b_sub, (size_t)b_sub, &bsub_sq) != 0 ||
+        scar_checked_mul_sz((size_t)n_kv, (size_t)kb, &n_kv_kb) != 0 ||
         scar_checked_mul3_sz((size_t)kv_out, (size_t)sub_d, sizeof(float), &out_sz->w_fast_bytes) != 0 ||
         scar_checked_mul3_sz((size_t)cfg->ring_len, (size_t)kv_out, ring_elem_bytes, &out_sz->ring_kv_bytes) != 0 ||
         scar_checked_mul3_sz((size_t)n_kv, (size_t)cfg->ring_len, sizeof(uint32_t), &out_sz->ring_attn_bytes) != 0 ||
@@ -101,7 +108,7 @@ static inline int scar_qw4_calc_scache_layer_sizes(
         scar_checked_mul3_sz((size_t)cfg->sink_len, (size_t)kv_out, sizeof(float), &out_sz->sink_kv_bytes) != 0 ||
         scar_checked_mul3_sz((size_t)cfg->biorth_slots, (size_t)kv_out, sizeof(float), &out_sz->biorth_kv_bytes) != 0 ||
         scar_checked_mul3_sz((size_t)n_kv, (size_t)cfg->biorth_slots, sizeof(float), &out_sz->biorth_scalar_bytes) != 0 ||
-        scar_checked_mul3_sz((size_t)n_kv, bmax_sq, sizeof(float), &out_sz->biorth_ginv_bytes) != 0 ||
+        scar_checked_mul3_sz(n_kv_kb, bsub_sq, sizeof(float), &out_sz->biorth_ginv_bytes) != 0 ||
         scar_checked_mul_sz((size_t)meta_u32_len, sizeof(uint32_t), &out_sz->meta_bytes) != 0) {
         memset(out_sz, 0, sizeof(*out_sz));
         return -1;
@@ -407,13 +414,14 @@ static inline void scar_qw4_state_bind_init_common(
     eb->biorth_slots        = cfg->biorth_slots;
     eb->sink_len            = cfg->sink_len;
     eb->num_ring_banks      = (cfg->num_ring_banks > 0u) ? cfg->num_ring_banks : 1u;
-    eb->biorth_buckets      = 1u;
+    eb->biorth_buckets      = (cfg->biorth_buckets > 0u) ? cfg->biorth_buckets : 1u;
     eb->state_v2_flags      = scar_qw4_state_v2_flags_from_cfg(cfg);
     memcpy(eb->ring_banks, cfg->ring_banks, sizeof(eb->ring_banks));
     if (cfg->num_ring_banks == 0u) {
         eb->ring_banks[0].offset       = 0u;
         eb->ring_banks[0].cap          = cfg->ring_len;
-        eb->ring_banks[0].policy_flags = SCAR_QW4_BANK_PROMOTE;
+        eb->ring_banks[0].policy_flags = SCAR_QW4_BANK_PROMOTE |
+                                         (cfg->ring_elastic ? SCAR_QW4_BANK_ELASTIC : 0u);
         eb->ring_banks[0].pad0         = 0u;
     }
     eb->so2_phase_dim       = cfg->so2_phase_dim;
@@ -486,6 +494,40 @@ static inline int scar_qw4_validate_and_build_routed_slot(
     out_slot->pool_idx        = pool_idx;
     out_slot->gemv            = gp;
     return 0;
+}
+
+static inline void scar_qw4_init_gpu_sample_params(
+    ScarGpuQw4SampleParams* sp,
+    uint32_t vocab_size,
+    const ScarQw4EngineConfig* cfg,
+    uint32_t recent_len,
+    uint32_t recent_pos,
+    const uint32_t* recent_tokens,
+    uint64_t readout_step_idx
+) {
+    memset(sp, 0, sizeof(*sp));
+    sp->vocab_size    = vocab_size;
+    sp->step_idx      = (uint32_t)readout_step_idx;
+    sp->inv_temp      = cfg->inv_temp;
+    sp->vacuum_kappa  = cfg->vacuum_kappa;
+    sp->u_qmc         = scar_core_noble8_qmc_u01_f32(readout_step_idx, 0, 0);
+    sp->anti_loop_pen = cfg->anti_loop_pen;
+    sp->recent_len    = recent_len;
+    sp->flags         = 0u;
+    sp->cap_gain      = cfg->auto_cap_gain;
+    sp->reactive_pen  = 0.0f;
+    sp->cycle_meta    = 0u;
+    sp->loop_next_tok = SCAR_QW4_VACUUM_TOKEN_SENTINEL;
+    if (cfg->reactive_anti_loop != 0 && recent_tokens != NULL) {
+        uint32_t loop_next = SCAR_QW4_VACUUM_TOKEN_SENTINEL;
+        uint32_t cyc_p = scar_qw4_detect_recent_cycle(recent_tokens, recent_len, recent_pos, &loop_next);
+        float r_pen = scar_qw4_reactive_pen_f32(cfg->reactive_anti_loop, cyc_p, cfg->anti_loop_pen);
+        if (r_pen > 0.0f) {
+            sp->reactive_pen  = r_pen;
+            sp->cycle_meta    = scar_core_qw4_pack_samp_cycle_meta(recent_pos, cyc_p);
+            sp->loop_next_tok = loop_next;
+        }
+    }
 }
 
 #ifdef __cplusplus

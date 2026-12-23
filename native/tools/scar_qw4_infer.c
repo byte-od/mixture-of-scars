@@ -321,11 +321,16 @@ static void qw4_print_usage(void) {
         "  --ring-len <u32>         SCache SlidingRing capacity in [4,2048] (default: 512)\n"
         "  --ring-profile <mode>    ScarRingBank profile: single|think|agent|agent-pro (default: single)\n"
         "  --ring-fp16              Store SCache Ring K/V in 2^E-equilibrated FP16 (-50%% ring RAM/BW)\n"
-        "  --biorth-slots <u32>     Per-KV-head BiorthogonalDualWheel slots in [4,256] (default: 256)\n"
+        "  --ring-elastic           Enable 2-Zone Elastic Bank-0 retention (protected 25%% tail + attn head)\n"
+        "  --biorth-slots <u32>     Per-KV-head BiorthogonalDualWheel total slots in [4,512] (default: 256)\n"
+        "  --biorth-buckets <1|2|4> Walsh-Rademacher orthogonal Biorth buckets (default: 1)\n"
         "  --sink-len <u32>         Pinned attention sink slots in [0,8] (default: 4)\n"
         "  --temp <f32>             Non-negative Tsallis-1.5 temperature (0 => inv_temp=16, default: 1.0)\n"
+        "  --auto-cap-gain <f32>    Zero-Sync m_8 adaptive cap gain in [0,4] (default: 0.0)\n"
         "  --vacuum-kappa <f32>     Epistemic abstention floor in [0,1] (default: 0.0)\n"
         "  --anti-loop <f32>        Generation-only presence repulsion penalty >= 0 (default: 0.0)\n"
+        "  --reactive-anti-loop     Enable reactive cycle repulsion & circular <think> brake\n"
+        "  --think-budget <u32>     Hard token budget for <think> before deterministic </think> close (0=off)\n"
         "  --so2-phase <u32>        Component-5 planar SO(2) phase dim: 0 or multiple of 64 (default: 64)\n"
         "  --ring-beta <f32>        SCache SlidingRing Tsallis-1.5 scale in (0,4] (default: 0.5)\n"
         "  --backend <auto|metal|cuda|cpu> Execution backend (default: auto)\n"
@@ -336,6 +341,33 @@ static void qw4_print_usage(void) {
         "  --self-test              Run full synthetic end-to-end verification\n"
         "  -h, --help               Show this help\n"
     );
+}
+
+static void infer_emit_bpe_token(
+    const ScarBpeView* bpe,
+    uint32_t tok,
+    int print_fallback_id,
+    uint8_t* gen_audit,
+    size_t gen_audit_cap,
+    size_t* io_gen_audit_len,
+    const uint8_t** out_ptr_opt,
+    uint32_t* out_len_opt
+) {
+    const uint8_t* ptr = NULL;
+    uint32_t tlen = 0u;
+    if (scar_bpe_token_bytes(bpe, tok, &ptr, &tlen) == 0 && ptr != NULL) {
+        (void)fwrite(ptr, 1u, tlen, stdout);
+        if (*io_gen_audit_len < gen_audit_cap) {
+            size_t cpy = (tlen < gen_audit_cap - *io_gen_audit_len)
+                             ? (size_t)tlen : (gen_audit_cap - *io_gen_audit_len);
+            memcpy(gen_audit + *io_gen_audit_len, ptr, cpy);
+            *io_gen_audit_len += cpy;
+        }
+    } else if (print_fallback_id) {
+        printf(" [%u]", tok);
+    }
+    if (out_ptr_opt != NULL) *out_ptr_opt = ptr;
+    if (out_len_opt != NULL) *out_len_opt = tlen;
 }
 
 int main(int argc, char** argv) {
@@ -633,7 +665,8 @@ int main(int argc, char** argv) {
         scar_qw4_ring_bank_roles(info.num_ring_banks, info.ring_banks, &infer_roles);
         ScarQw4LiveThinkRouter infer_think_rt;
         scar_qw4_live_think_router_init(&infer_think_rt, &infer_roles, (bpe != NULL) ? 1 : 0);
-        if (bpe != NULL && infer_roles.think_bank != SCAR_QW4_BANK_NONE && prompt_str != NULL) {
+        scar_qw4_live_think_router_configure_brake(&infer_think_rt, opts.think_budget, opts.cfg.reactive_anti_loop, (bpe != NULL) ? 1 : 0);
+        if (bpe != NULL && !infer_think_rt.think_closed && prompt_str != NULL) {
             /* Sync router directly over an unclosed assistant header tail (preserves partial tag_hold/utf8_hold) */
             const char* marker = "<|im_start|>assistant\n";
             const char* tail = NULL;
@@ -643,7 +676,8 @@ int main(int argc, char** argv) {
                 infer_think_rt.live_think_touched = 0u; /* Prompt prefill wrote to Bank 0, not ThinkRing */
             }
         }
-        for (uint32_t g = 0u; g < max_tokens; ++g) {
+        uint32_t gen_tokens = 0u;
+        while (gen_tokens < max_tokens) {
             if (cur_vac != 0u || cur_tok == SCAR_QW4_VACUUM_TOKEN_SENTINEL) {
                 printf(" <VACUUM:0xFFFFFFFF>");
                 (void)fflush(stdout);
@@ -652,17 +686,7 @@ int main(int argc, char** argv) {
             const uint8_t* ptr = NULL;
             uint32_t tlen = 0u;
             if (bpe != NULL) {
-                if (scar_bpe_token_bytes(bpe, cur_tok, &ptr, &tlen) == 0 && ptr != NULL) {
-                    (void)fwrite(ptr, 1u, tlen, stdout);
-                    if (gen_audit_len < sizeof(gen_audit)) {
-                        size_t cpy = (tlen < sizeof(gen_audit) - gen_audit_len)
-                                         ? (size_t)tlen : (sizeof(gen_audit) - gen_audit_len);
-                        memcpy(gen_audit + gen_audit_len, ptr, cpy);
-                        gen_audit_len += cpy;
-                    }
-                } else {
-                    printf(" [%u]", cur_tok);
-                }
+                infer_emit_bpe_token(bpe, cur_tok, 1, gen_audit, sizeof(gen_audit), &gen_audit_len, &ptr, &tlen);
                 (void)fflush(stdout);
                 if (scar_qw4_is_stop_token(bpe, cur_tok)) break;
             } else {
@@ -672,12 +696,33 @@ int main(int argc, char** argv) {
                     gen_audit[gen_audit_len++] = (uint8_t)(cur_tok & 0xFFu);
                 }
             }
-            if (g + 1u < max_tokens) {
+            gen_tokens++;
+            if (gen_tokens < max_tokens) {
                 if (scar_qw4_live_think_router_step_token(&infer_think_rt, &te.ops, cur_tok, ptr, (size_t)tlen, &last_m) != 0) {
                     scar_qw4_live_think_router_wipe_ephemeral(&infer_think_rt, &te.ops);
                     free(prompt_ids);
                     exit_code = 1;
                     goto done;
+                }
+                if (bpe != NULL && scar_qw4_live_think_router_check_brake(&infer_think_rt, cur_tok)) {
+                    uint32_t close_toks[SCAR_QW4_THINK_CLOSE_MAX_TOKS];
+                    uint32_t n_close = 0u;
+                    uint32_t rem_budget = max_tokens - gen_tokens;
+                    int brc = scar_qw4_live_think_router_force_close_think(
+                        &infer_think_rt, &te.ops, bpe, rem_budget, close_toks, &n_close, &last_m);
+                    if (brc < 0) {
+                        scar_qw4_live_think_router_wipe_ephemeral(&infer_think_rt, &te.ops);
+                        free(prompt_ids);
+                        exit_code = 1;
+                        goto done;
+                    }
+                    if (brc > 0) {
+                        for (uint32_t ci = 0u; ci < n_close; ++ci) {
+                            infer_emit_bpe_token(bpe, close_toks[ci], 0, gen_audit, sizeof(gen_audit), &gen_audit_len, NULL, NULL);
+                            gen_tokens++;
+                        }
+                        (void)fflush(stdout);
+                    }
                 }
                 cur_tok = last_m.chosen_token;
                 cur_vac = last_m.is_vacuum;
@@ -691,8 +736,8 @@ int main(int argc, char** argv) {
         uint32_t lcs_self = (half_g > 0u)
             ? scar_forensic_longest_common_substring_c99(gen_audit, half_g, gen_audit + half_g, gen_audit_len - half_g)
             : 0u;
-        printf("\n[scar-qw4-infer] done delta_bytes=%lld support=%u max_prob=%.4f uscar_hits=%u lcs_prompt=%u lcs_self=%u prefill_tok=%zu prefill_ms=%.1f prefill_tps=%.2f",
-               (long long)last_m.delta_bytes, last_m.support_size, last_m.max_prob,
+        printf("\n[scar-qw4-infer] done delta_bytes=%lld support=%u max_prob=%.4f m8=%.4f uscar_hits=%u lcs_prompt=%u lcs_self=%u prefill_tok=%zu prefill_ms=%.1f prefill_tps=%.2f",
+               (long long)last_m.delta_bytes, last_m.support_size, last_m.max_prob, last_m.cap_margin_m8,
                last_m.uscar_hits, lcs_prompt, lcs_self, prompt_len, prefill_ms, prefill_tps);
 #ifdef SCAR_HAS_METAL
         if (te.use_metal) qw4_print_metal_lru_suffix(te.mtl_eng);

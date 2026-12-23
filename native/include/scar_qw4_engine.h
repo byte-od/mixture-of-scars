@@ -30,7 +30,7 @@ extern "C" {
 typedef struct {
     int      verify_crc;     /* 1 = full payload CRC32 at open (default fail-closed), 0 = hdr + Law-1 layout only */
     uint32_t ring_len;       /* SlidingRing capacity in [SCAR_QW4_MIN_RING_LEN..SCAR_QW4_MAX_RING_LEN], default 32 */
-    uint32_t biorth_slots;   /* Per-KV-head BiorthogonalDualWheel capacity in [4..SCAR_QW4_MAX_BIORTH_SLOTS], default 32 */
+    uint32_t biorth_slots;   /* Per-KV-head total BiorthogonalDualWheel capacity in [4..SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS] (per-bucket <= 256), default 32 */
     uint32_t sink_len;       /* Pinned attention sink capacity in [0..min(SCAR_QW4_MAX_SINK_LEN, ring_len)], default 4 */
     float    sal_decay;      /* Non-rotting C1 rational age decay in [0.9f, 0.99999f], default 0.9995f */
     float    surp_thresh;    /* Salience/novelty threshold for Biorth admission in [0.0f, 1.0f], default 0.05f */
@@ -43,6 +43,10 @@ typedef struct {
     uint32_t num_ring_banks; /* Wave 2D-0: 0 or 1 = legacy K=1 single bank (0.0-ULP); 2..8 = ScarRingBank */
     ScarQw4RingBankSpec ring_banks[SCAR_QW4_MAX_RING_BANKS];
     int      ring_fp16;      /* Wave 2D-2: 0 = FP32 Ring K/V (default 0.0-ULP); 1 = 2^E-equilibrated FP16 Ring K/V (-50% RAM/BW) */
+    uint32_t biorth_buckets; /* Wave 2D-3: Multi-Bucket Biorth count in {1, 2, 4} (0 canonicalized to 1; biorth_slots <= 512, b_sub <= 256) */
+    int      ring_elastic;   /* Wave 2D-3: 0 = FIFO Bank 0 (default 0.0-ULP); 1 = 2-Zone Elastic Bank 0 (cap_0 >= 16) */
+    float    auto_cap_gain;  /* Wave 2D-3: Component-7 m_8 adaptive inv_temp gain in [0.0f, 4.0f] (0 = off, 0.0-ULP) */
+    int      reactive_anti_loop; /* Wave 2D-3: 0 = off; 1 = reactive exact suffix-cycle repulsion on recent_tokens */
 } ScarQw4EngineConfig;
 
 typedef struct {
@@ -60,6 +64,8 @@ typedef struct {
     uint32_t num_ring_banks;   /* Active bank count in [1..SCAR_QW4_MAX_RING_BANKS] */
     ScarQw4RingBankSpec ring_banks[SCAR_QW4_MAX_RING_BANKS];
     uint32_t ring_fp16;        /* 1 iff 2^E-equilibrated FP16 Ring K/V is active */
+    uint32_t biorth_buckets;   /* Active Multi-Bucket Biorth count in {1, 2, 4} */
+    uint32_t ring_elastic;     /* 1 iff 2-Zone Elastic Bank-0 eviction is active */
 } ScarQw4ModelInfo;
 
 typedef struct {
@@ -73,6 +79,7 @@ typedef struct {
     int64_t  delta_bytes;      /* Change in persistent state bytes vs init (MUST == 0!) */
     uint64_t step_idx;         /* Monotonic token step index */
     uint64_t batch_uscar_hits; /* Total .uscar v2 recall hits across all tokens in prefill batch (or == uscar_hits on 1-token step) */
+    float    cap_margin_m8;    /* Wave 2D-3: Exact top-8 Tsallis cap margin m_8 when auto_cap_gain > 0, else 0.0f */
 } ScarQw4StepMetrics;
 
 static inline void scar_qw4_default_engine_config(ScarQw4EngineConfig* cfg) {
@@ -91,6 +98,7 @@ static inline void scar_qw4_default_engine_config(ScarQw4EngineConfig* cfg) {
     cfg->so2_base_freq    = SCAR_QW4_SO2_BASE_FREQ_F32;
     cfg->scache_ring_beta = SCAR_QW4_SCACHE_RING_BETA_F32;
     cfg->num_ring_banks   = 0u; /* Canonicalized to 1 single bank on validate */
+    cfg->biorth_buckets   = 1u;
 }
 
 /* Single-source fail-closed readout-only parameter validator (Tsallis-1.5 inv_temp > 0, vacuum_kappa in [0,1], anti_loop_pen >= 0). */
@@ -135,10 +143,16 @@ static inline int scar_qw4_validate_ring_banks(
         }
         int is_eph  = ((bs->policy_flags & SCAR_QW4_BANK_EPHEMERAL) != 0u) ? 1 : 0;
         int is_prom = ((bs->policy_flags & SCAR_QW4_BANK_PROMOTE) != 0u) ? 1 : 0;
+        int is_el   = ((bs->policy_flags & SCAR_QW4_BANK_ELASTIC) != 0u) ? 1 : 0;
         int is_sup  = ((bs->policy_flags & SCAR_QW4_BANK_SUPERSEDE) != 0u) ? 1 : 0;
         int is_frz  = ((bs->policy_flags & SCAR_QW4_BANK_FREEZE_ONCE) != 0u) ? 1 : 0;
-        if (num_banks == 1u && bs->policy_flags != SCAR_QW4_BANK_PROMOTE) return -1;
+        if (num_banks == 1u &&
+            bs->policy_flags != SCAR_QW4_BANK_PROMOTE &&
+            bs->policy_flags != (SCAR_QW4_BANK_PROMOTE | SCAR_QW4_BANK_ELASTIC)) {
+            return -1;
+        }
         if (b == 0u && (is_eph || is_sup || is_frz || sink_len > bs->cap)) return -1;
+        if (is_el && (b != 0u || !is_prom || bs->cap < SCAR_QW4_ELASTIC_MIN_CAP)) return -1;
         if (is_eph && (is_prom || is_sup || is_frz)) return -1;
         if (is_frz && (is_prom || is_sup)) return -1;
         if (is_eph) {
@@ -148,8 +162,9 @@ static inline int scar_qw4_validate_ring_banks(
             persisted += bs->cap;
         }
         if (is_prom) {
-            uint32_t ev_step = bs->cap + ((b == 0u) ? sink_len : 0u);
-            if (min_prom_cap == 0u || bs->cap < min_prom_cap) min_prom_cap = bs->cap;
+            uint32_t eff_age_cap = is_el ? scar_core_qw4_elastic_tail_len(bs->cap) : bs->cap;
+            uint32_t ev_step     = bs->cap + ((b == 0u) ? sink_len : 0u);
+            if (min_prom_cap == 0u || eff_age_cap < min_prom_cap) min_prom_cap = eff_age_cap;
             if (min_prom_evict == 0u || ev_step < min_prom_evict) min_prom_evict = ev_step;
         }
         cur_off += bs->cap;
@@ -239,6 +254,11 @@ static inline int scar_qw4_parse_ring_profile_str(const char* s, ScarQw4RingProf
 static inline int scar_qw4_apply_ring_profile(ScarQw4EngineConfig* cfg, ScarQw4RingProfile profile) {
     if (cfg == NULL) return -1;
     if (profile == SCAR_QW4_RING_PROFILE_SINGLE) {
+        if (cfg->ring_elastic != 0 &&
+            (cfg->ring_len < SCAR_QW4_ELASTIC_MIN_CAP || cfg->ring_len > SCAR_QW4_MAX_RING_LEN ||
+             cfg->sink_len > SCAR_QW4_MAX_SINK_LEN || cfg->sink_len > cfg->ring_len)) {
+            return -1;
+        }
         memset(cfg->ring_banks, 0, sizeof(cfg->ring_banks));
         cfg->num_ring_banks = 0u; /* Canonical K=1 materialized by scar_qw4_validate_engine_config */
         return 0;
@@ -270,12 +290,14 @@ static inline int scar_qw4_apply_ring_profile(ScarQw4EngineConfig* cfg, ScarQw4R
     } else {
         return -1;
     }
+    if (cfg->ring_elastic != 0) pol[0] |= SCAR_QW4_BANK_ELASTIC;
     if (cfg->ring_len < SCAR_QW4_MIN_RING_LEN || cfg->ring_len > SCAR_QW4_MAX_RING_LEN ||
         cfg->sink_len > SCAR_QW4_MAX_SINK_LEN || cfg->sink_len > cfg->ring_len) {
         return -1;
     }
     uint32_t min_c[SCAR_QW4_MAX_RING_BANKS];
     min_c[0] = (cfg->sink_len > SCAR_QW4_MIN_RING_LEN) ? cfg->sink_len : SCAR_QW4_MIN_RING_LEN;
+    if (cfg->ring_elastic != 0 && min_c[0] < SCAR_QW4_ELASTIC_MIN_CAP) min_c[0] = SCAR_QW4_ELASTIC_MIN_CAP;
     for (uint32_t b = 1u; b < k; ++b) min_c[b] = SCAR_QW4_MIN_RING_LEN;
     const uint32_t sum_min = min_c[0] + (k - 1u) * SCAR_QW4_MIN_RING_LEN;
     if (cfg->ring_len < sum_min) return -1;
@@ -417,19 +439,20 @@ static inline const char* scar_qw4_ring_profile_name_from_banks(
     const ScarQw4RingBankSpec* banks
 ) {
     if (num_banks <= 1u || banks == NULL) return "single";
+    const uint32_t p0 = banks[0].policy_flags & ~SCAR_QW4_BANK_ELASTIC;
     if (num_banks == 2u &&
-        banks[0].policy_flags == SCAR_QW4_BANK_PROMOTE &&
+        p0 == SCAR_QW4_BANK_PROMOTE &&
         banks[1].policy_flags == SCAR_QW4_BANK_EPHEMERAL) {
         return "think";
     }
     if (num_banks == 3u &&
-        banks[0].policy_flags == SCAR_QW4_BANK_PROMOTE &&
+        p0 == SCAR_QW4_BANK_PROMOTE &&
         banks[1].policy_flags == SCAR_QW4_BANK_PROMOTE &&
         banks[2].policy_flags == SCAR_QW4_BANK_EPHEMERAL) {
         return "agent";
     }
     if (num_banks == 5u &&
-        banks[0].policy_flags == SCAR_QW4_BANK_PROMOTE &&
+        p0 == SCAR_QW4_BANK_PROMOTE &&
         banks[1].policy_flags == (SCAR_QW4_BANK_PROMOTE | SCAR_QW4_BANK_SUPERSEDE) &&
         banks[2].policy_flags == 0u &&
         banks[3].policy_flags == SCAR_QW4_BANK_FREEZE_ONCE &&
@@ -439,7 +462,58 @@ static inline const char* scar_qw4_ring_profile_name_from_banks(
     return "custom";
 }
 
-/* Single-source fail-closed ScarQw4EngineConfig validator (shared by C99 & Apple Metal). */
+/* Stage 2D-3 DRY: Deterministic exact suffix-cycle detector over recent_tokens[64] circular ring
+ * (shared across C99 CPU, Apple Metal, NVIDIA CUDA & ScarQw4LiveThinkRouter).
+ * Period p == 1 requires 3 identical consecutive tokens; p in [2..16] requires 2 consecutive repetitions.
+ * Returns detected period p (0 if no cycle) and sets *out_next_tok_opt to the predicted repeating token. */
+static inline uint32_t scar_qw4_detect_recent_cycle(
+    const uint32_t* recent_ring,
+    uint32_t recent_len,
+    uint32_t recent_pos,
+    uint32_t* out_next_tok_opt
+) {
+    if (out_next_tok_opt != NULL) *out_next_tok_opt = SCAR_QW4_VACUUM_TOKEN_SENTINEL;
+    if (recent_ring == NULL || recent_len < 3u || recent_len > SCAR_QW4_RECENT_RING_CAP) return 0u;
+    if (recent_pos >= SCAR_QW4_RECENT_RING_CAP) return 0u;
+    {
+        uint32_t t0 = recent_ring[scar_core_qw4_recent_chron_idx(recent_len, recent_pos, 0u)];
+        uint32_t t1 = recent_ring[scar_core_qw4_recent_chron_idx(recent_len, recent_pos, 1u)];
+        uint32_t t2 = recent_ring[scar_core_qw4_recent_chron_idx(recent_len, recent_pos, 2u)];
+        if (t0 == t1 && t1 == t2) {
+            if (out_next_tok_opt != NULL) *out_next_tok_opt = t0;
+            return 1u;
+        }
+    }
+    uint32_t max_p = recent_len >> 1;
+    if (max_p > SCAR_QW4_REACTIVE_MAX_PERIOD) max_p = SCAR_QW4_REACTIVE_MAX_PERIOD;
+    for (uint32_t p = 2u; p <= max_p; ++p) {
+        int match = 1;
+        for (uint32_t k = 0u; k < p; ++k) {
+            uint32_t a = recent_ring[scar_core_qw4_recent_chron_idx(recent_len, recent_pos, k)];
+            uint32_t b = recent_ring[scar_core_qw4_recent_chron_idx(recent_len, recent_pos, k + p)];
+            if (a != b) { match = 0; break; }
+        }
+        if (match) {
+            if (out_next_tok_opt != NULL) {
+                *out_next_tok_opt = recent_ring[scar_core_qw4_recent_chron_idx(recent_len, recent_pos, p - 1u)];
+            }
+            return p;
+        }
+    }
+    return 0u;
+}
+
+/* Stage 2D-3 DRY: Single-source reactive cycle repulsion penalty (0.0f when disabled or no active cycle). */
+static inline float scar_qw4_reactive_pen_f32(int reactive_enabled, uint32_t cycle_period, float anti_loop_pen) {
+    if (reactive_enabled == 0 || cycle_period == 0u) return 0.0f;
+    float base = (scar_isfinite_f32(anti_loop_pen) && anti_loop_pen > 0.0f)
+        ? (anti_loop_pen * 2.0f)
+        : SCAR_QW4_REACTIVE_DEFAULT_PEN_F32;
+    if (!scar_isfinite_f32(base) || base > SCAR_QW4_REACTIVE_MAX_PEN_F32) base = SCAR_QW4_REACTIVE_MAX_PEN_F32;
+    return base;
+}
+
+/* Single-source fail-closed ScarQw4EngineConfig validator (shared by C99, Apple Metal & NVIDIA CUDA). */
 static inline int scar_qw4_validate_engine_config(
     const ScarQw4EngineConfig* cfg_opt,
     ScarQw4EngineConfig* out_cfg
@@ -448,7 +522,11 @@ static inline int scar_qw4_validate_engine_config(
     if (cfg_opt != NULL) *out_cfg = *cfg_opt;
     else scar_qw4_default_engine_config(out_cfg);
     if (out_cfg->ring_len < SCAR_QW4_MIN_RING_LEN || out_cfg->ring_len > SCAR_QW4_MAX_RING_LEN) return -1;
-    if (out_cfg->biorth_slots < SCAR_QW4_MIN_BIORTH_SLOTS || out_cfg->biorth_slots > SCAR_QW4_MAX_BIORTH_SLOTS) return -1;
+    if (out_cfg->biorth_buckets == 0u) out_cfg->biorth_buckets = 1u;
+    if (!scar_core_qw4_biorth_geom_valid(
+            out_cfg->biorth_slots, out_cfg->biorth_buckets, SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS)) {
+        return -1;
+    }
     if (out_cfg->sink_len > SCAR_QW4_MAX_SINK_LEN || out_cfg->sink_len > out_cfg->ring_len) return -1;
     if (!scar_isfinite_f32(out_cfg->sal_decay) || out_cfg->sal_decay < 0.9f || out_cfg->sal_decay > 0.99999f) return -1;
     out_cfg->sal_decay = scar_core_qw4_clamp_sal_decay_f32(out_cfg->sal_decay);
@@ -468,23 +546,35 @@ static inline int scar_qw4_validate_engine_config(
         return -1;
     }
     if (out_cfg->ring_fp16 != 0 && out_cfg->ring_fp16 != 1) return -1;
-    /* Wave 2D-0: Validate & canonicalize ScarRingBank partition (persisted banks strictly before ephemeral banks). */
+    if (out_cfg->ring_elastic != 0 && out_cfg->ring_elastic != 1) return -1;
+    if (!scar_isfinite_f32(out_cfg->auto_cap_gain) ||
+        out_cfg->auto_cap_gain < 0.0f || out_cfg->auto_cap_gain > SCAR_CAP_GAIN_MAX_F32) {
+        return -1;
+    }
+    if (out_cfg->reactive_anti_loop != 0 && out_cfg->reactive_anti_loop != 1) return -1;
+    /* Wave 2D-0/2D-3: Validate & canonicalize ScarRingBank partition (persisted banks strictly before ephemeral banks). */
     if (out_cfg->num_ring_banks == 0u) {
         memset(out_cfg->ring_banks, 0, sizeof(out_cfg->ring_banks));
         out_cfg->num_ring_banks              = 1u;
         out_cfg->ring_banks[0].offset        = 0u;
         out_cfg->ring_banks[0].cap           = out_cfg->ring_len;
-        out_cfg->ring_banks[0].policy_flags  = SCAR_QW4_BANK_PROMOTE;
+        out_cfg->ring_banks[0].policy_flags  = SCAR_QW4_BANK_PROMOTE |
+                                               (out_cfg->ring_elastic ? SCAR_QW4_BANK_ELASTIC : 0u);
         out_cfg->ring_banks[0].pad0          = 0u;
     } else {
-        if (scar_qw4_validate_ring_banks(out_cfg->ring_banks, out_cfg->num_ring_banks,
-                                         out_cfg->ring_len, out_cfg->sink_len,
-                                         SCAR_QW4_BANK_ACTIVE_MASK, NULL, NULL, NULL) != 0) {
-            return -1;
+        if ((out_cfg->ring_banks[0].policy_flags & SCAR_QW4_BANK_ELASTIC) != 0u) {
+            out_cfg->ring_elastic = 1;
+        } else if (out_cfg->ring_elastic != 0) {
+            out_cfg->ring_banks[0].policy_flags |= SCAR_QW4_BANK_ELASTIC;
         }
         for (uint32_t b = out_cfg->num_ring_banks; b < SCAR_QW4_MAX_RING_BANKS; ++b) {
             memset(&out_cfg->ring_banks[b], 0, sizeof(out_cfg->ring_banks[b]));
         }
+    }
+    if (scar_qw4_validate_ring_banks(out_cfg->ring_banks, out_cfg->num_ring_banks,
+                                     out_cfg->ring_len, out_cfg->sink_len,
+                                     SCAR_QW4_BANK_ACTIVE_MASK, NULL, NULL, NULL) != 0) {
+        return -1;
     }
     return 0;
 }

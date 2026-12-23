@@ -696,10 +696,17 @@ int  scar_qw4_stream_decoder_finish(
  *   On the exact closing </think> token, clears recent_tokens BEFORE and AFTER step_token_ex. */
 typedef struct {
     ScarQw4StreamDecoder sdec;
-    uint8_t ctx_bank;
-    uint8_t think_bank;
-    uint8_t think_closed;
-    uint8_t live_think_touched;
+    uint8_t  ctx_bank;
+    uint8_t  think_bank;
+    uint8_t  think_closed;
+    uint8_t  live_think_touched;
+    uint8_t  enable_think_cycle_brake;
+    uint8_t  think_brake_fired;
+    uint8_t  think_rlen;
+    uint8_t  think_rpos;
+    uint32_t think_budget; /* Stage 2D-3: 0 = unlimited; > 0 = max tokens inside <think> before forced </think>\n\n */
+    uint32_t think_toks;
+    uint32_t think_recent[SCAR_QW4_RECENT_RING_CAP];
 } ScarQw4LiveThinkRouter;
 
 static inline int scar_qw4_think_route_probe_cb(
@@ -733,6 +740,25 @@ static inline void scar_qw4_live_think_router_init(
     }
 }
 
+/* Stage 2D-3: Enables <think> budget & circular-loop brake on ALL profiles (including single where think_bank == NONE). */
+static inline void scar_qw4_live_think_router_configure_brake(
+    ScarQw4LiveThinkRouter* rt,
+    uint32_t think_budget,
+    int enable_cycle_brake,
+    int enable_thinking
+) {
+    if (rt == NULL) return;
+    rt->think_budget             = think_budget;
+    rt->enable_think_cycle_brake = (enable_cycle_brake != 0) ? 1u : 0u;
+    if (enable_thinking != 0 && rt->think_closed != 0u &&
+        (think_budget > 0u || enable_cycle_brake != 0)) {
+        scar_qw4_stream_decoder_init_ex(&rt->sdec, 0, 1);
+        rt->think_closed = 0u;
+    }
+}
+
+#define SCAR_QW4_THINK_CLOSE_MAX_TOKS 16u
+
 static inline uint8_t scar_qw4_live_think_router_advance(
     ScarQw4LiveThinkRouter* rt,
     const uint8_t* tok_bytes,
@@ -743,34 +769,34 @@ static inline uint8_t scar_qw4_live_think_router_advance(
     if (rt == NULL || rt->think_closed) {
         return (rt != NULL) ? rt->ctx_bank : 0u;
     }
-    if (tok_bytes == NULL || tok_len == 0u) {
-        if (rt->sdec.in_think != 0) {
-            rt->live_think_touched = 1u;
-            return rt->think_bank;
-        }
-        return rt->ctx_bank;
-    }
+    const int has_think_bank = (rt->think_bank != (uint8_t)SCAR_QW4_BANK_NONE) ? 1 : 0;
+    int route_think = (rt->sdec.in_think != 0) ? 1 : 0;
 
-    const size_t step = (tok_len > 1u &&
-                         (rt->sdec.tag_hold_len > 0u || memchr(tok_bytes, '<', tok_len) != NULL))
-                            ? 1u : tok_len;
-    for (size_t i = 0u; i < tok_len; i += step) {
-        int prev_in_think = rt->sdec.in_think;
-        uint8_t emitted_prose = 0u;
-        (void)scar_qw4_stream_decoder_feed(
-            &rt->sdec, tok_bytes + i, step, scar_qw4_think_route_probe_cb, &emitted_prose);
-        if (emitted_prose != 0u && !prev_in_think) {
-            rt->think_closed = 1u;
-            return rt->ctx_bank;
+    if (tok_bytes != NULL && tok_len > 0u) {
+        const size_t step = (tok_len > 1u &&
+                             (rt->sdec.tag_hold_len > 0u || memchr(tok_bytes, '<', tok_len) != NULL))
+                                ? 1u : tok_len;
+        for (size_t i = 0u; i < tok_len; i += step) {
+            int prev_in_think = rt->sdec.in_think;
+            uint8_t emitted_prose = 0u;
+            (void)scar_qw4_stream_decoder_feed(
+                &rt->sdec, tok_bytes + i, step, scar_qw4_think_route_probe_cb, &emitted_prose);
+            if (emitted_prose != 0u && !prev_in_think) {
+                rt->think_closed = 1u;
+                return rt->ctx_bank;
+            }
+            if (prev_in_think && rt->sdec.in_think == 0) {
+                rt->think_closed = 1u;
+                if (out_clear_recent_around_step != NULL) *out_clear_recent_around_step = 1;
+                route_think = 1;
+                break;
+            }
         }
-        if (prev_in_think && rt->sdec.in_think == 0) {
-            rt->think_closed       = 1u;
-            rt->live_think_touched = 1u;
-            if (out_clear_recent_around_step != NULL) *out_clear_recent_around_step = 1;
-            return rt->think_bank;
+        if (!rt->think_closed) {
+            route_think = (rt->sdec.in_think != 0) ? 1 : 0;
         }
     }
-    if (rt->sdec.in_think != 0) {
+    if (route_think && has_think_bank) {
         rt->live_think_touched = 1u;
         return rt->think_bank;
     }
@@ -797,6 +823,97 @@ static inline int scar_qw4_live_think_router_step_token(
         (void)ops->clear_recent_tokens(ops->ctx);
     }
     return 0;
+}
+
+/* Stage 2D-3: Call AFTER step_token while more generation tokens remain. Returns 1 iff <think> budget
+ * or circular <think> loop fired and caller should invoke scar_qw4_live_think_router_force_close_think. */
+static inline int scar_qw4_live_think_router_check_brake(
+    ScarQw4LiveThinkRouter* rt,
+    uint32_t token_id
+) {
+    if (rt == NULL || rt->think_closed != 0u || rt->sdec.in_think == 0 || rt->think_brake_fired != 0u) return 0;
+    if (rt->think_budget == 0u && rt->enable_think_cycle_brake == 0u) return 0;
+    rt->think_toks++;
+    if (rt->think_budget > 0u && rt->think_toks >= rt->think_budget) return 1;
+    if (rt->enable_think_cycle_brake != 0u) {
+        rt->think_recent[rt->think_rpos] = token_id;
+        rt->think_rpos = (uint8_t)((rt->think_rpos + 1u) & (SCAR_QW4_RECENT_RING_CAP - 1u));
+        if (rt->think_rlen < SCAR_QW4_RECENT_RING_CAP) rt->think_rlen++;
+        if (scar_qw4_detect_recent_cycle(rt->think_recent, (uint32_t)rt->think_rlen, (uint32_t)rt->think_rpos, NULL) > 0u) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+/* Stage 2D-3: Deterministically steps "</think>\n\n" (fallback "</think>") into the active think bank (or ctx_bank
+ * on single), bounded by max_emit_toks (0 => SCAR_QW4_THINK_CLOSE_MAX_TOKS), clears recent_tokens before & after,
+ * accumulates all step uscar_hits into out_metrics->batch_uscar_hits, and locks think_closed = think_brake_fired = 1.
+ * Returns 1 if injected (*out_n_close in [1..max_emit]), 0 if BPE cannot round-trip "</think>", -1 on engine error. */
+static inline int scar_qw4_live_think_router_force_close_think(
+    ScarQw4LiveThinkRouter* rt,
+    const ScarQw4BackendOps* ops,
+    const ScarBpeView* bpe,
+    uint32_t max_emit_toks,
+    uint32_t out_close_toks[SCAR_QW4_THINK_CLOSE_MAX_TOKS],
+    uint32_t* out_n_close,
+    ScarQw4StepMetrics* out_metrics
+) {
+    if (out_n_close != NULL) *out_n_close = 0u;
+    if (rt == NULL || ops == NULL || ops->ctx == NULL || ops->step_token_ex == NULL ||
+        bpe == NULL || out_close_toks == NULL || out_n_close == NULL) {
+        return -1;
+    }
+    if (rt->think_closed != 0u || rt->think_brake_fired != 0u) return 0;
+
+    const uint32_t emit_lim = (max_emit_toks == 0u || max_emit_toks > SCAR_QW4_THINK_CLOSE_MAX_TOKS)
+        ? SCAR_QW4_THINK_CLOSE_MAX_TOKS : max_emit_toks;
+    static const char* const k_cands[2] = { "</think>\n\n", "</think>" };
+    uint32_t n_close = 0u;
+    for (int ci = 0; ci < 2; ++ci) {
+        const size_t clen = strlen(k_cands[ci]);
+        uint32_t tmp_ids[SCAR_QW4_THINK_CLOSE_MAX_TOKS];
+        size_t n = scar_bpe_encode_bytes(bpe, (const uint8_t*)k_cands[ci], clen, tmp_ids, SCAR_QW4_THINK_CLOSE_MAX_TOKS);
+        if (n == 0u || n > (size_t)emit_lim) continue;
+        uint8_t dec_buf[64];
+        size_t dn = scar_bpe_decode_tokens(bpe, tmp_ids, n, dec_buf, sizeof(dec_buf) - 1u);
+        if (dn >= 8u && dn < sizeof(dec_buf)) {
+            dec_buf[dn] = 0u;
+            if (strstr((const char*)dec_buf, "</think>") != NULL) {
+                memcpy(out_close_toks, tmp_ids, n * sizeof(uint32_t));
+                n_close = (uint32_t)n;
+                break;
+            }
+        }
+    }
+    if (n_close == 0u) {
+        /* Fixture BPE lacks "</think>": mark fired cleanly without corrupting stream. */
+        rt->think_closed      = 1u;
+        rt->think_brake_fired = 1u;
+        return 0;
+    }
+
+    const int has_think_bank = (rt->think_bank != (uint8_t)SCAR_QW4_BANK_NONE) ? 1 : 0;
+    const uint8_t wbank      = has_think_bank ? rt->think_bank : rt->ctx_bank;
+    const uint32_t base_fl   = (((uint32_t)wbank << SCAR_QW4_STEP_ROUTE_SHIFT) & SCAR_QW4_STEP_ROUTE_MASK);
+
+    if (ops->clear_recent_tokens != NULL) (void)ops->clear_recent_tokens(ops->ctx);
+    uint64_t sum_hits = 0ULL;
+    for (uint32_t i = 0u; i < n_close; ++i) {
+        uint32_t sf = base_fl | ((i + 1u < n_close) ? SCAR_QW4_STEP_SKIP_READOUT : 0u);
+        ScarQw4StepMetrics sm;
+        ScarQw4StepMetrics* mp = (i + 1u == n_close && out_metrics != NULL) ? out_metrics : &sm;
+        if (ops->step_token_ex(ops->ctx, out_close_toks[i], sf, NULL, mp) != 0) return -1;
+        sum_hits += (uint64_t)mp->uscar_hits;
+    }
+    if (out_metrics != NULL) out_metrics->batch_uscar_hits = sum_hits;
+    if (ops->clear_recent_tokens != NULL) (void)ops->clear_recent_tokens(ops->ctx);
+
+    rt->think_closed      = 1u;
+    rt->think_brake_fired = 1u;
+    if (has_think_bank) rt->live_think_touched = 1u;
+    *out_n_close = n_close;
+    return 1;
 }
 
 static inline void scar_qw4_live_think_router_wipe_ephemeral(

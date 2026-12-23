@@ -1,6 +1,6 @@
 # Categoria B — Frontend (`ByteShockFrontEnd`), Ondas, `F2 CSR`, `HEAD_SCALARS` & `Tsallis-1.5`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `B`** · **`75` Estado 1 + `22` Estado 2 = `97` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `B`** · **`76` Estado 1 + `22` Estado 2 = `98` símbolos (`0` Estado 3)**
 
 ## Categoria B — Frontend (`ByteShockFrontEnd`), Ondas, `F2 CSR`, `HEAD_SCALARS` & `Tsallis-1.5`
 
@@ -62,6 +62,7 @@
 | `scar_validate_and_clamp_exec_thresholds` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Validador/clamp único de limiares `F2`/`S1`/`S2`/`vacuum_kappa` |
 | `scar_vocab_token_to_nonvac_byte` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Projeção segura de token `v` para byte UTF-8 não-vácuo (`!= 0x00`) |
 | `scar_is_delimiter_byte` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Predicado único de delimitador de morfema UTF-8 |
+| `scar_top8_cap_margin_zmax_f32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Margem FP64 overflow-safe `m_8` top-1 vs top-8 com saída opcional `zmax` (`scar_math_2e.h` + `scar_qw4_engine_cpu.c`, Wave 2D-3) |
 | `scar_top8_cap_margin_f32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Margem `m_8` top-1 vs top-8 para ganho adaptativo |
 | `scar_adaptive_cap_temp_f64` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Temperatura adaptativa `T_eff` + derivadas exatas em FP64 |
 | `scar_tsallis15_probs_f32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Projeção `Tsallis-1.5` shift-invariante com fallback uniforme em empate |

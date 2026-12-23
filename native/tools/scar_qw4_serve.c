@@ -77,11 +77,16 @@ static void serve_print_usage(void) {
         "  --ring-len <4..2048>    SCache sliding ring length (default: 512)\n"
         "  --ring-profile <mode>   ScarRingBank profile: single|think|agent|agent-pro (default: single)\n"
         "  --ring-fp16             Store SCache Ring K/V in 2^E-equilibrated FP16 (-50%% ring RAM/BW)\n"
-        "  --biorth-slots <4..256> Biorthogonal dual-wheel slots (default: 256)\n"
+        "  --ring-elastic          Enable 2-Zone Elastic Bank-0 retention (protected 25%% tail + attn head)\n"
+        "  --biorth-slots <4..512> Biorthogonal dual-wheel total slots (default: 256)\n"
+        "  --biorth-buckets <1|2|4> Walsh-Rademacher orthogonal Biorth buckets (default: 1)\n"
         "  --sink-len <0..8>       Pinned attention sink slots (default: 4)\n"
         "  --temp <float>          Default Tsallis-1.5 temperature >= 0 (default: 1.0)\n"
+        "  --auto-cap-gain <0..4>  Zero-Sync m_8 adaptive cap gain (default: 0.0)\n"
         "  --vacuum-kappa <0..1>   Epistemic vacuum threshold (default: 0.0)\n"
         "  --anti-loop <float>     Generation-only recent-token repulsion (default: 0.0)\n"
+        "  --reactive-anti-loop    Enable reactive cycle repulsion & circular <think> brake\n"
+        "  --think-budget <0..16384> Hard token budget for <think> before deterministic </think> close (0=off)\n"
         "  --so2-phase <0|mult64>  Proper-time SO(2) phase dim (default: 64)\n"
         "  --ring-beta <float>     SCache sliding ring inverse-temp beta\n"
         "  --load-state <path>     Optional initial SCARQW4S snapshot to load at startup\n"
@@ -458,6 +463,9 @@ typedef struct {
     float               base_inv_temp;
     float               base_vacuum_kappa;
     float               base_anti_loop;
+    float               auto_cap_gain;
+    uint32_t            think_budget;
+    int                 reactive_anti_loop;
     uint64_t            init_state_bytes;
     uint64_t            uscar_epoch;
     uint64_t            uscar_drain_mints;
@@ -590,6 +598,8 @@ static int serve_handle_health(int cfd, ServeState* st) {
         "{\"status\":\"ok\",\"backend\":\"%s\",\"model\":\"%s\","
         "\"d_model\":%u,\"num_layers\":%u,\"vocab_size\":%u,"
         "\"ring_profile\":\"%s\",\"num_ring_banks\":%u,\"ring_fp16\":%s,"
+        "\"ring_elastic\":%s,\"biorth_buckets\":%u,\"auto_cap_gain\":%.3f,"
+        "\"reactive_anti_loop\":%s,\"think_budget\":%u,"
         "\"has_uscar\":%s,\"uscar_epoch\":%llu,"
         "\"uscar_active_cartridges\":%u,\"uscar_capacity\":%u,\"uscar_drain_mints\":%llu,"
         "\"scache_state_bytes\":%llu,\"delta_bytes\":%lld,"
@@ -600,6 +610,8 @@ static int serve_handle_health(int cfd, ServeState* st) {
         st->ops.backend_name, esc_name,
         st->info.d_model, st->info.num_layers, st->info.vocab_size,
         rprof, st->info.num_ring_banks, st->info.ring_fp16 ? "true" : "false",
+        st->info.ring_elastic ? "true" : "false", st->info.biorth_buckets, (double)st->auto_cap_gain,
+        st->reactive_anti_loop ? "true" : "false", st->think_budget,
         st->info.has_uscar ? "true" : "false", (unsigned long long)eff_epoch,
         us.active_cartridges, us.capacity, (unsigned long long)st->uscar_drain_mints,
         (unsigned long long)sb, (long long)delta_b,
@@ -882,6 +894,90 @@ static int serve_check_stop_strings(
     return hit;
 }
 
+/* Single-source token emission helper shared by main decode loop and <think> brake injection:
+ * records token ID, appends BPE bytes to raw_out, checks stop strings before SSE, and streams safe bytes.
+ * Returns: 0 = continue, 1 = hit stop string, -1 = OOM or SSE I/O error. */
+static int serve_emit_decoded_token(
+    const ScarBpeView* bpe,
+    const ScarQw4ChatRequest* req,
+    uint32_t tok,
+    uint32_t* gen_toks,
+    uint32_t gen_toks_cap,
+    uint32_t* io_gen_tokens,
+    char** io_raw_out,
+    size_t* io_raw_len,
+    size_t* io_raw_cap,
+    size_t stop_hold,
+    size_t* io_stream_emitted,
+    ScarQw4StreamDecoder* sdec,
+    ServeSseCtx* sse,
+    const char** io_finish_reason,
+    int* io_hit_stop_str,
+    int* io_oom_err,
+    const uint8_t** out_tptr_opt,
+    uint32_t* out_tlen_opt
+) {
+    if (gen_toks != NULL && *io_gen_tokens < gen_toks_cap) {
+        gen_toks[*io_gen_tokens] = tok;
+    }
+    (*io_gen_tokens)++;
+
+    size_t prev_raw_len = *io_raw_len;
+    const uint8_t* tptr = NULL;
+    uint32_t tlen = 0u;
+    if (scar_bpe_token_bytes(bpe, tok, &tptr, &tlen) == 0 && tptr != NULL && tlen > 0u) {
+        if (*io_raw_len + (size_t)tlen + 1u > *io_raw_cap) {
+            size_t ncap = (*io_raw_cap) * 2u;
+            while (ncap < *io_raw_len + (size_t)tlen + 1u) ncap *= 2u;
+            char* np = (char*)realloc(*io_raw_out, ncap);
+            if (np == NULL) {
+                *io_oom_err = 1;
+                sse->io_err = 1;
+                return -1;
+            }
+            *io_raw_out = np;
+            *io_raw_cap = ncap;
+        }
+        memcpy(*io_raw_out + *io_raw_len, tptr, tlen);
+        *io_raw_len += tlen;
+        (*io_raw_out)[*io_raw_len] = '\0';
+    }
+    if (out_tptr_opt != NULL) *out_tptr_opt = tptr;
+    if (out_tlen_opt != NULL) *out_tlen_opt = tlen;
+
+    /* Check stop strings BEFORE feeding SSE so stop strings & suffixes NEVER leak! */
+    size_t trimmed_len = *io_raw_len;
+    if (serve_check_stop_strings(req, *io_raw_out, prev_raw_len, *io_raw_len, &trimmed_len)) {
+        *io_raw_len = trimmed_len;
+        (*io_raw_out)[*io_raw_len] = '\0';
+        *io_finish_reason = "stop";
+        *io_hit_stop_str = 1;
+        if (req->stream && *io_raw_len > *io_stream_emitted) {
+            if (scar_qw4_stream_decoder_feed(
+                    sdec, (const uint8_t*)(*io_raw_out + *io_stream_emitted),
+                    *io_raw_len - *io_stream_emitted, serve_sse_emit_cb, sse) != 0) {
+                sse->io_err = 1;
+            }
+            *io_stream_emitted = *io_raw_len;
+        }
+        return 1;
+    }
+
+    if (req->stream && *io_raw_len > stop_hold) {
+        size_t safe_end = *io_raw_len - stop_hold;
+        if (safe_end > *io_stream_emitted) {
+            if (scar_qw4_stream_decoder_feed(
+                    sdec, (const uint8_t*)(*io_raw_out + *io_stream_emitted),
+                    safe_end - *io_stream_emitted, serve_sse_emit_cb, sse) != 0) {
+                sse->io_err = 1;
+                return -1;
+            }
+            *io_stream_emitted = safe_end;
+        }
+    }
+    return 0;
+}
+
 static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHttpReq* hreq) {
     if (st->bpe == NULL) {
         return serve_send_error(cfd, 503, "Service Unavailable", "SCARBPE1 tokenizer not loaded (pass --bpe)");
@@ -995,6 +1091,7 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     scar_qw4_stream_decoder_init_ex(&sdec, 0, (req.tool_choice_mode == SCAR_QW4_TOOL_CHOICE_NONE) ? 1 : 0);
     ScarQw4LiveThinkRouter think_rt;
     scar_qw4_live_think_router_init(&think_rt, &roles, req.enable_thinking);
+    scar_qw4_live_think_router_configure_brake(&think_rt, st->think_budget, st->reactive_anti_loop, req.enable_thinking);
 
     if (req.stream) {
         const char* sse_hdr =
@@ -1030,8 +1127,9 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     }
     raw_out[0] = '\0';
 
-    uint32_t* gen_toks = (st->cache != NULL && req.max_tokens > 0u)
-        ? (uint32_t*)malloc((size_t)req.max_tokens * sizeof(uint32_t))
+    const uint32_t gen_toks_cap = req.max_tokens;
+    uint32_t* gen_toks = (st->cache != NULL && gen_toks_cap > 0u)
+        ? (uint32_t*)malloc((size_t)gen_toks_cap * sizeof(uint32_t))
         : NULL;
 
     ScarQw4StepMetrics m = pf.last_metrics;
@@ -1053,86 +1151,68 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     int hit_stop_str = 0;
     double t_dec0 = scar_monotonic_ms();
 
-    if (req.max_tokens == 0u) {
-        finish_reason = "length";
-    } else {
-        for (uint32_t g = 0u; g < req.max_tokens; ++g) {
-            if (g_serve_stop) {
-                sse.io_err = 1;
-                break;
-            }
-            /* Strictly check sovereign epistemic vacuum BEFORE stop-token or BPE decode! */
-            if (m.is_vacuum != 0u || m.chosen_token == SCAR_QW4_VACUUM_TOKEN_SENTINEL) {
-                finish_reason = "vacuum";
-                break;
-            }
-            if (scar_qw4_is_stop_token(st->bpe, m.chosen_token)) {
+    while (gen_tokens < req.max_tokens) {
+        if (g_serve_stop) {
+            sse.io_err = 1;
+            break;
+        }
+        /* Strictly check sovereign epistemic vacuum BEFORE stop-token or BPE decode! */
+        if (m.is_vacuum != 0u || m.chosen_token == SCAR_QW4_VACUUM_TOKEN_SENTINEL) {
+            finish_reason = "vacuum";
+            break;
+        }
+        if (scar_qw4_is_stop_token(st->bpe, m.chosen_token)) {
+            finish_reason = "stop";
+            break;
+        }
+
+        uint32_t tok = m.chosen_token;
+        const uint8_t* tptr = NULL;
+        uint32_t tlen = 0u;
+        if (serve_emit_decoded_token(
+                st->bpe, &req, tok, gen_toks, gen_toks_cap, &gen_tokens,
+                &raw_out, &raw_len, &raw_cap, stop_hold, &stream_emitted,
+                &sdec, &sse, &finish_reason, &hit_stop_str, &oom_err, &tptr, &tlen) != 0) {
+            break;
+        }
+
+        if (gen_tokens < req.max_tokens) {
+            if (scar_qw4_live_think_router_step_token(&think_rt, &st->ops, tok, tptr, (size_t)tlen, &m) != 0) {
+                step_err = 1;
                 finish_reason = "stop";
                 break;
             }
-
-            uint32_t tok = m.chosen_token;
-            if (gen_toks != NULL && gen_tokens < req.max_tokens) {
-                gen_toks[gen_tokens] = tok;
-            }
-            gen_tokens++;
-
-            size_t prev_raw_len = raw_len;
-            const uint8_t* tptr = NULL;
-            uint32_t tlen = 0u;
-            if (scar_bpe_token_bytes(st->bpe, tok, &tptr, &tlen) == 0 && tptr != NULL && tlen > 0u) {
-                if (raw_len + (size_t)tlen + 1u > raw_cap) {
-                    size_t ncap = raw_cap * 2u;
-                    while (ncap < raw_len + (size_t)tlen + 1u) ncap *= 2u;
-                    char* np = (char*)realloc(raw_out, ncap);
-                    if (np == NULL) { oom_err = 1; sse.io_err = 1; break; }
-                    raw_out = np;
-                    raw_cap = ncap;
-                }
-                memcpy(raw_out + raw_len, tptr, tlen);
-                raw_len += tlen;
-                raw_out[raw_len] = '\0';
-            }
-
-            /* Check stop strings BEFORE feeding SSE so stop strings & suffixes NEVER leak! */
-            size_t trimmed_len = raw_len;
-            if (serve_check_stop_strings(&req, raw_out, prev_raw_len, raw_len, &trimmed_len)) {
-                raw_len = trimmed_len;
-                raw_out[raw_len] = '\0';
-                finish_reason = "stop";
-                hit_stop_str = 1;
-                if (req.stream && raw_len > stream_emitted) {
-                    if (scar_qw4_stream_decoder_feed(
-                            &sdec, (const uint8_t*)(raw_out + stream_emitted),
-                            raw_len - stream_emitted, serve_sse_emit_cb, &sse) != 0) {
-                        sse.io_err = 1;
-                    }
-                    stream_emitted = raw_len;
-                }
-                break;
-            }
-
-            if (req.stream && raw_len > stop_hold) {
-                size_t safe_end = raw_len - stop_hold;
-                if (safe_end > stream_emitted) {
-                    if (scar_qw4_stream_decoder_feed(
-                            &sdec, (const uint8_t*)(raw_out + stream_emitted),
-                            safe_end - stream_emitted, serve_sse_emit_cb, &sse) != 0) {
-                        sse.io_err = 1;
-                        break;
-                    }
-                    stream_emitted = safe_end;
-                }
-            }
-
-            if (g + 1u < req.max_tokens) {
-                if (scar_qw4_live_think_router_step_token(&think_rt, &st->ops, tok, tptr, (size_t)tlen, &m) != 0) {
+            stepped_gen++;
+            total_uscar_hits += (uint64_t)m.uscar_hits;
+            if (scar_qw4_live_think_router_check_brake(&think_rt, tok)) {
+                uint32_t close_toks[SCAR_QW4_THINK_CLOSE_MAX_TOKS];
+                uint32_t n_close = 0u;
+                uint32_t rem_budget = req.max_tokens - gen_tokens;
+                int brc = scar_qw4_live_think_router_force_close_think(
+                    &think_rt, &st->ops, st->bpe, rem_budget, close_toks, &n_close, &m);
+                if (brc < 0) {
                     step_err = 1;
                     finish_reason = "stop";
                     break;
                 }
-                stepped_gen++;
-                total_uscar_hits += (uint64_t)m.uscar_hits;
+                if (brc > 0 && n_close > 0u) {
+                    stepped_gen += n_close;
+                    total_uscar_hits += m.batch_uscar_hits;
+                    int brake_stop = 0;
+                    for (uint32_t ci = 0u; ci < n_close; ++ci) {
+                        if (serve_emit_decoded_token(
+                                st->bpe, &req, close_toks[ci], gen_toks, gen_toks_cap, &gen_tokens,
+                                &raw_out, &raw_len, &raw_cap, stop_hold, &stream_emitted,
+                                &sdec, &sse, &finish_reason, &hit_stop_str, &oom_err, NULL, NULL) != 0) {
+                            brake_stop = 1;
+                            break;
+                        }
+                    }
+                    if (brake_stop) {
+                        if (stepped_gen > gen_tokens) stepped_gen = gen_tokens;
+                        break;
+                    }
+                }
             }
         }
     }
@@ -1338,7 +1418,9 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
         size_t      cap_len     = req.stream ? sse.wire_len     : parsed.content_len;
         (void)scar_qw4_cache_capture_post_turn_routed(
             &st->ops, st->cache, st->bpe, ptoks, route_ids, route_tags, (uint32_t)n_tok_sz, turn_prefix_toks,
-            gen_toks, gen_tokens, stepped_gen, (int)think_rt.live_think_touched, req.enable_thinking,
+            gen_toks, gen_tokens, stepped_gen,
+            (int)(think_rt.live_think_touched != 0u || think_rt.think_brake_fired != 0u),
+            req.enable_thinking,
             cap_content, cap_len, parsed.tool_calls, parsed.num_tool_calls);
     }
 
@@ -1637,6 +1719,36 @@ static void* serve_selftest_client_thread(void* arg) {
             strstr(resp, "\"ring_profile\":\"agent-pro\"") == NULL ||
             strstr(resp, "\"ring_fp16\":true") == NULL) {
             fprintf(stderr, "scar-qw4-serve --self-test: Phase 7 expected disk_cache_hits==1: %s\n", resp);
+            ca->done = 1;
+            return NULL;
+        }
+        ca->passed = 1;
+        ca->done = 1;
+        return NULL;
+    }
+
+    if (ca->phase == 8) {
+        /* Phase 8 (Wave 2D-3): Elastic Bank-0 + Multi-Bucket Biorth (kb=2) + m_8 Auto-Temp + Reactive Brake */
+        if (st_http_roundtrip(ca->port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", resp, sizeof(resp)) != 0 ||
+            strstr(resp, "\"ring_elastic\":true") == NULL ||
+            strstr(resp, "\"biorth_buckets\":2") == NULL ||
+            strstr(resp, "\"reactive_anti_loop\":true") == NULL ||
+            strstr(resp, "\"think_budget\":2") == NULL) {
+            fprintf(stderr, "scar-qw4-serve --self-test: Phase 8 /health mismatch: %s\n", resp);
+            ca->done = 1;
+            return NULL;
+        }
+        const char* p8_body =
+            "{\"messages\":[{\"role\":\"user\",\"content\":\"Check elastic biorth brake.\"}],"
+            "\"max_tokens\":6,\"stream\":false,\"enable_thinking\":true}";
+        char req_p8[1024];
+        (void)snprintf(req_p8, sizeof(req_p8),
+                       "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                       "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                       strlen(p8_body), p8_body);
+        if (st_http_roundtrip(ca->port, req_p8, resp, sizeof(resp)) != 0 ||
+            strstr(resp, "200 OK") == NULL || strstr(resp, "\"delta_bytes\":0") == NULL) {
+            fprintf(stderr, "scar-qw4-serve --self-test: Phase 8 completion failed: %s\n", resp);
             ca->done = 1;
             return NULL;
         }
@@ -2351,8 +2463,46 @@ static int serve_run_self_test(void) {
         goto cleanup;
     }
     /* Phase 6 & 7 (Wave 2D-2): --ring-profile agent-pro (K=5) + --ring-fp16 + SCARQW4P v3 warm restart */
-    ok = serve_selftest_run_profile_pair(lfd, port, p_model, p_bpe, p_sdir6,
-                                         SCAR_QW4_RING_PROFILE_AGENT_PRO, 1, 32u, 6, 7);
+    if (!serve_selftest_run_profile_pair(lfd, port, p_model, p_bpe, p_sdir6,
+                                         SCAR_QW4_RING_PROFILE_AGENT_PRO, 1, 32u, 6, 7)) {
+        goto cleanup;
+    }
+    /* Phase 8 (Wave 2D-3): Elastic Bank-0 + Multi-Bucket Biorth (kb=2) + m_8 Auto-Temp + Reactive Brake */
+    {
+        ScarQw4ToolEngine te8;
+        memset(&te8, 0, sizeof(te8));
+        ScarQw4ToolOpts opts8;
+        scar_qw4_tool_opts_init(&opts8);
+        opts8.model_path             = p_model;
+        opts8.bpe_path               = p_bpe;
+        opts8.ring_profile           = SCAR_QW4_RING_PROFILE_AGENT_PRO;
+        opts8.cfg.ring_fp16          = 1;
+        opts8.cfg.ring_elastic       = 1;
+        opts8.cfg.ring_len           = 64u;
+        opts8.cfg.biorth_slots       = 16u;
+        opts8.cfg.biorth_buckets     = 2u;
+        opts8.cfg.sink_len           = 2u;
+        opts8.cfg.auto_cap_gain      = 1.5f;
+        opts8.cfg.reactive_anti_loop = 1;
+        opts8.think_budget           = 2u;
+        if (scar_qw4_tool_open_engine("scar-qw4-serve:", &opts8, &te8) == 0) {
+            ServeState st8;
+            memset(&st8, 0, sizeof(st8));
+            st8.ops                = te8.ops;
+            (void)st8.ops.get_info(st8.ops.ctx, &st8.info);
+            st8.bpe                = st8.ops.get_bpe(st8.ops.ctx);
+            st8.model_name         = "qwen4-selftest";
+            st8.default_max_tokens = 16u;
+            st8.max_body_bytes     = 65536u;
+            st8.base_inv_temp      = 1.0f;
+            st8.auto_cap_gain      = opts8.cfg.auto_cap_gain;
+            st8.reactive_anti_loop = opts8.cfg.reactive_anti_loop;
+            st8.think_budget       = opts8.think_budget;
+            st8.init_state_bytes   = st8.ops.state_bytes(st8.ops.ctx);
+            ok = serve_selftest_run_phase(lfd, port, &st8, 8);
+            scar_qw4_tool_close_engine(&te8);
+        }
+    }
 
 cleanup:
     if (lfd >= 0) close(lfd);
@@ -2370,7 +2520,7 @@ cleanup:
     (void)unlink(p_uscar);
     (void)unlink(p_uscar3);
     if (!ok) return 1;
-    printf("[scar-qw4-serve] --self-test PASS (HTTP/1.1 + SSE + SCARQW4P v1/v2/v3 warm-restart + K=3/K=5 agent-pro + ring-fp16 + auto-RRR + GDPR <1ms wipe)\n");
+    printf("[scar-qw4-serve] --self-test PASS (HTTP/1.1 + SSE + SCARQW4P v1/v2/v3 warm-restart + K=3/K=5 agent-pro + ring-fp16 + elastic/biorth-kb2/m8/brake + auto-RRR + GDPR <1ms wipe)\n");
     return 0;
 }
 
@@ -2552,6 +2702,9 @@ int main(int argc, char** argv) {
     st.base_inv_temp      = scar_qw4_map_temp_to_tsallis_inv_temp(opts.temp);
     st.base_vacuum_kappa  = opts.cfg.vacuum_kappa;
     st.base_anti_loop     = opts.cfg.anti_loop_pen;
+    st.auto_cap_gain      = opts.cfg.auto_cap_gain;
+    st.think_budget       = opts.think_budget;
+    st.reactive_anti_loop = opts.cfg.reactive_anti_loop;
     st.init_state_bytes   = st.ops.state_bytes(st.ops.ctx);
     st.allow_remote_admin = allow_remote_adm;
     st.auto_rrr_drain     = auto_rrr_drain;
@@ -2585,12 +2738,13 @@ int main(int argc, char** argv) {
     (void)sigaction(SIGTERM, &sigact, NULL);
 
     printf("[scar-qw4-serve] listening on http://%s:%u | backend=%s | model=%s | d=%u L=%u V=%u | "
-           "profile=%s (K=%u, ring_fp16=%u) | SCache=%.2f MiB (O(1) delta_bytes=0) | snap=%.2f MiB | ram_cache=%u (%u MiB) | "
+           "profile=%s (K=%u, ring_fp16=%u, elastic=%u, kb=%u, cap_gain=%.2f, react=%u, tbud=%u) | SCache=%.2f MiB (O(1) delta_bytes=0) | snap=%.2f MiB | ram_cache=%u (%u MiB) | "
            "disk_cache=%u (%u MiB, dir=%s) | uscar=%s\n",
            host_str, port_u32, st.ops.backend_name, model_name,
            st.info.d_model, st.info.num_layers, st.info.vocab_size,
            scar_qw4_ring_profile_name_from_banks(st.info.num_ring_banks, st.info.ring_banks),
-           st.info.num_ring_banks, st.info.ring_fp16,
+           st.info.num_ring_banks, st.info.ring_fp16, st.info.ring_elastic, st.info.biorth_buckets,
+           (double)st.auto_cap_gain, st.reactive_anti_loop ? 1u : 0u, st.think_budget,
            (double)st.ops.state_bytes(st.ops.ctx) / (1024.0 * 1024.0),
            (double)st.ops.state_snapshot_bytes(st.ops.ctx) / (1024.0 * 1024.0),
            want_ram_cache ? cache_entries : 0u, want_ram_cache ? cache_mb : 0u,

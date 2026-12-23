@@ -604,9 +604,15 @@ SCAR_HD int scar_is_delimiter_byte(uint8_t b) {
 }
 
 /* Epistemic top-8 spherical-cap margin m_8 = max(0, c_(1) - mean_{j=1..min(8,V)} c_(j))
- * over unscaled combined anchor cosines comb_scores[0..V-1] (canonical scar_field cap_adapt_gain). */
-SCAR_HD float scar_top8_cap_margin_f32(const float* comb_scores, uint32_t V) {
-    if (comb_scores == NULL || V <= 1u) return 0.0f;
+ * over unscaled combined anchor cosines comb_scores[0..V-1] (canonical scar_field cap_adapt_gain).
+ * Optionally outputs zmax = top8[0] in *out_zmax_opt for zero-duplicate readout rescaling. */
+SCAR_HD float scar_top8_cap_margin_zmax_f32(const float* comb_scores, uint32_t V, float* out_zmax_opt) {
+    if (out_zmax_opt != NULL) *out_zmax_opt = 0.0f;
+    if (comb_scores == NULL || V == 0u) return 0.0f;
+    if (V == 1u) {
+        if (out_zmax_opt != NULL) *out_zmax_opt = scar_sanitize_f32(comb_scores[0]);
+        return 0.0f;
+    }
     uint32_t k_cap = (V < SCAR_CAP_MARGIN_TOP_K) ? V : SCAR_CAP_MARGIN_TOP_K;
     float top8[SCAR_CAP_MARGIN_TOP_K];
     for (uint32_t j = 0u; j < k_cap; ++j) {
@@ -623,12 +629,17 @@ SCAR_HD float scar_top8_cap_margin_f32(const float* comb_scores, uint32_t V) {
             top8[pos] = cv;
         }
     }
+    if (out_zmax_opt != NULL) *out_zmax_opt = top8[0];
     double sum_k = 0.0;
     for (uint32_t j = 0u; j < k_cap; ++j) {
         sum_k += (double)top8[j];
     }
     double m8 = (double)top8[0] - (sum_k / (double)k_cap);
     return (m8 > 0.0) ? scar_clamp_f64_to_f32(m8) : 0.0f;
+}
+
+SCAR_HD float scar_top8_cap_margin_f32(const float* comb_scores, uint32_t V) {
+    return scar_top8_cap_margin_zmax_f32(comb_scores, V, NULL);
 }
 
 /* Epistemic spherical-cap adaptive readout temperature:

@@ -1,6 +1,6 @@
 # Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`115` Estado 1 + `69` Estado 2 = `184` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`117` Estado 1 + `69` Estado 2 = `186` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
@@ -120,6 +120,8 @@
 | `msl_qw4_fold_mean_2e` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Média dobrada `2^E` FTZ-imune (`msl_qw4_fma_2e_bits` + `msl_ldexp_2e_ftz_safe`) compartilhada por `k_qw4_scache_mh_update` e `k_qw4_elem_op` `mode==8u` (Wave D1) |
 | `msl_atomic_sat_add_q15_u32` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Acumulador CAS lock-free saturado Q15 `<= 1u << 30` (`ring_attn_q15` + `biorth_attn_q15` em `k_qw4_scache_mh_recall`, Wave 2D-0) |
 | `msl_qw4_map_ring_slot` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Mapeador único índice lógico -> slot global `ScarRingBank` nos 3 pontos de `k_qw4_scache_mh_recall` (Wave 2D-0) |
+| `msl_qw4_map_biorth_slot` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Mapeador único índice linear -> `(bk, lm)` multi-bucket Biorth nos 3 pontos de `k_qw4_scache_mh_recall` (Wave 2D-3) |
+| `msl_top8_margin_generic` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Redutor cooperativo overflow-safe Top-8 `m_8` (sem `loc_idx[8]`) compartilhado por `msl_apply_cap_gain_and_zmax_dev` e `k_qw4_tsallis15_stage3` (Wave 2D-3) |
 | `msl_qw4_fma_2e_bits_exp` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Acumulador FMA `2^E` bit-level FTZ-imune com offset inteiro `extra_e` compartilhado por `msl_qw4_fma_2e_bits` e `k_qw4_scache_mh_recall` (Wave 2D-2) |
 | `msl_qw4_ring_load_f32` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Leitor unificado FP32/FP16 `2^E` de `ring_k`/`ring_v` (`8×` em `k_qw4_scache_mh_update`, Wave 2D-2) |
 
