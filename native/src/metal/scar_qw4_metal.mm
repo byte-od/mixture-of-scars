@@ -186,6 +186,7 @@ struct Qw4MtlLayer {
     id<MTLBuffer> sc_meta_buf        = nil; /* uint32_t[8 + 4*n_kv]: rpos,rval,sink_cnt,innov,evicted,biorth_evict + per-KV [bcnt,sema,ginv_valid,ginv_writes] */
     id<MTLBuffer> sc_drain_buf       = nil; /* anchor-only float[n_kv * CAP * (2*hd + 2)] Zero-Sync Biorth drain ring */
     id<MTLBuffer> sc_drain_meta      = nil; /* anchor-only uint32_t[n_kv] saturating drain counts */
+    id<MTLBuffer> sc_hier_balls      = nil; /* Stage 2D-4 float[n_kv * n_hblk * (hd + 4)] MasterCtrlRing balls */
 
     id<MTLBuffer> ple_conv_ring = nil;
     uint32_t      ple_conv_pos  = 0u;
@@ -214,6 +215,7 @@ struct Qw4MtlLayer {
         sc_meta_buf = nil;
         sc_drain_buf = nil;
         sc_drain_meta = nil;
+        sc_hier_balls = nil;
         ple_conv_ring = nil;
     }
 };
@@ -2649,6 +2651,7 @@ int scar_qw4_metal_open(
         eng->info.ring_fp16      = cfg.ring_fp16 ? 1u : 0u;
         eng->info.biorth_buckets = (cfg.biorth_buckets > 0u) ? cfg.biorth_buckets : 1u;
         eng->info.ring_elastic   = cfg.ring_elastic ? 1u : 0u;
+        eng->info.hier_prune     = (cfg.hier_prune != 0 && scar_core_qw4_hier_num_blocks(cfg.ring_len) > 0u) ? 1u : 0u;
 
         /* 2. Optional CPU-only SCARENG1 (posix_madvise RANDOM, never mapped to Metal!) */
         if (engram_path_opt != nullptr && engram_path_opt[0] != '\0') {
@@ -3231,6 +3234,7 @@ int scar_qw4_metal_open(
                 const size_t bs_sz = sc_sz.biorth_scalar_bytes;
                 const size_t gi_sz = sc_sz.biorth_ginv_bytes;
                 const size_t mt_sz = sc_sz.meta_bytes;
+                const size_t hb_sz = sc_sz.hier_balls_bytes;
                 ly.sc_w_fast          = [eng->device newBufferWithLength:(NSUInteger)wf_sz options:shr];
                 ly.sc_ring_k          = [eng->device newBufferWithLength:(NSUInteger)rk_sz options:shr];
                 ly.sc_ring_v          = [eng->device newBufferWithLength:(NSUInteger)rk_sz options:shr];
@@ -3249,8 +3253,12 @@ int scar_qw4_metal_open(
                 ly.sc_biorth_attn_q15 = [eng->device newBufferWithLength:(NSUInteger)bs_sz options:shr];
                 ly.sc_biorth_ginv     = [eng->device newBufferWithLength:(NSUInteger)gi_sz options:shr];
                 ly.sc_meta_buf        = [eng->device newBufferWithLength:(NSUInteger)mt_sz options:shr];
+                if (hb_sz > 0u) {
+                    ly.sc_hier_balls  = [eng->device newBufferWithLength:(NSUInteger)hb_sz options:shr];
+                }
                 if (!ly.sc_w_fast || !ly.sc_ring_k || !ly.sc_ring_v || !ly.sc_ring_attn_q15 ||
                     (sk_sz > 0u && (!ly.sc_sink_k || !ly.sc_sink_v)) ||
+                    (hb_sz > 0u && !ly.sc_hier_balls) ||
                     !ly.sc_biorth_k || !ly.sc_biorth_k_rot || !ly.sc_biorth_v || !ly.sc_biorth_p ||
                     !ly.sc_biorth_sal || !ly.sc_biorth_birth || !ly.sc_biorth_u_loo ||
                     !ly.sc_biorth_attn_q15 || !ly.sc_biorth_ginv || !ly.sc_meta_buf) {
@@ -3262,6 +3270,7 @@ int scar_qw4_metal_open(
                 memset([ly.sc_ring_attn_q15 contents], 0, ra_sz);
                 if (ly.sc_sink_k) memset([ly.sc_sink_k contents], 0, sk_sz);
                 if (ly.sc_sink_v) memset([ly.sc_sink_v contents], 0, sk_sz);
+                if (ly.sc_hier_balls) memset([ly.sc_hier_balls contents], 0, hb_sz);
                 memset([ly.sc_biorth_k contents], 0, bk_sz);
                 memset([ly.sc_biorth_k_rot contents], 0, bk_sz);
                 memset([ly.sc_biorth_v contents], 0, bk_sz);
@@ -3276,7 +3285,7 @@ int scar_qw4_metal_open(
                     static_cast<uint32_t*>([ly.sc_meta_buf contents]), n_kv,
                     (cfg.biorth_buckets > 0u) ? cfg.biorth_buckets : 1u,
                     cfg.ring_banks, cfg.num_ring_banks);
-                state_bytes += (uint64_t)(wf_sz + 2u * rk_sz + ra_sz + 2u * sk_sz + 4u * bk_sz + 4u * bs_sz + gi_sz + mt_sz);
+                state_bytes += (uint64_t)sc_sz.total_layer_bytes;
                 if (q_out > max_work_dim) max_work_dim = q_out;
                 if (o_in > max_work_dim) max_work_dim = o_in;
                 if (kv_out > max_work_dim) max_work_dim = kv_out;
@@ -3481,7 +3490,7 @@ int scar_qw4_metal_open(
         }
         eng->d_work_sc    = alloc_scratch(sc_work_bytes);
         eng->d_uscar_tmp  = alloc_scratch(sz_d);
-        eng->d_uscar_hits = alloc_scratch(32u); /* [0]: last-step hits, [4] (@16B): prefill non-last hits */
+        eng->d_uscar_hits = alloc_scratch(SCAR_QW4_HIT_BUF_WORDS * sizeof(uint32_t));
         eng->d_engram_cat = alloc_scratch(sz_eng);
 
         eng->d_moe_scores     = alloc_scratch(sz_msc);
@@ -3813,6 +3822,7 @@ int scar_qw4_metal_reset_state(ScarQw4MetalEngine* eng) {
             }
             if (ly.sc_drain_buf)       memset([ly.sc_drain_buf contents], 0, [ly.sc_drain_buf length]);
             if (ly.sc_drain_meta)      memset([ly.sc_drain_meta contents], 0, [ly.sc_drain_meta length]);
+            if (ly.sc_hier_balls)      memset([ly.sc_hier_balls contents], 0, [ly.sc_hier_balls length]);
             if (ly.ple_conv_ring) memset([ly.ple_conv_ring contents], 0, [ly.ple_conv_ring length]);
             ly.ple_conv_pos = 0u;
         }
@@ -3872,6 +3882,17 @@ int scar_qw4_metal_bank_clear_mask(ScarQw4MetalEngine* eng, uint32_t bank_mask) 
                 ra, rbirth, rtag, rkvexp,
                 meta + scar_core_qw4_sc_meta_bank_state_off(ly.qsa_n_kv, kb, 0u),
                 &meta[0], &meta[1]);
+            if (ly.sc_hier_balls != nil) {
+                const uint32_t n_blk = scar_core_qw4_hier_num_blocks(rl);
+                float* hb = static_cast<float*>([ly.sc_hier_balls contents]);
+                for (uint32_t b = 0u; b < nb; ++b) {
+                    if ((bank_mask & (1u << b)) != 0u) {
+                        scar_qw4_hier_invalidate_bank_host(
+                            hb, ly.qsa_n_kv, n_blk, ly.qsa_hd,
+                            eng->cfg.ring_banks[b].offset, eng->cfg.ring_banks[b].cap);
+                    }
+                }
+            }
         }
     }
     return 0;
@@ -3887,6 +3908,7 @@ int scar_qw4_metal_bank_set_tag(ScarQw4MetalEngine* eng, uint32_t bank, uint32_t
         const int has_birth = scar_core_qw4_ring_aux_has_birth(nb, eng->cfg.ring_elastic ? 1 : 0);
         @autoreleasepool {
             const uint32_t rl = eng->cfg.ring_len;
+            const uint32_t n_blk = scar_core_qw4_hier_num_blocks(rl);
             for (const Qw4MtlLayer& ly : eng->layers) {
                 if (!ly.has_scache || ly.sc_ring_k == nil || ly.sc_ring_v == nil ||
                     ly.sc_ring_attn_q15 == nil || ly.sc_meta_buf == nil) {
@@ -3902,6 +3924,11 @@ int scar_qw4_metal_bank_set_tag(ScarQw4MetalEngine* eng, uint32_t bank, uint32_t
                     is_fp16, [ly.sc_ring_k contents], [ly.sc_ring_v contents],
                     ra, rbirth, rtag, rkvexp,
                     meta + scar_core_qw4_sc_meta_bank_state_off(ly.qsa_n_kv, kb, 0u));
+                if (ly.sc_hier_balls != nil) {
+                    scar_qw4_hier_invalidate_bank_host(
+                        static_cast<float*>([ly.sc_hier_balls contents]), ly.qsa_n_kv, n_blk, ly.qsa_hd,
+                        eng->cfg.ring_banks[bank].offset, eng->cfg.ring_banks[bank].cap);
+                }
             }
         }
     }
@@ -4262,10 +4289,37 @@ static void qw4_metal_post_load_state_cleanup(ScarQw4MetalEngine* eng) {
     if (eng->d_h_state != nil) {
         memset([eng->d_h_state contents], 0, [eng->d_h_state length]);
     }
-    /* Zero non-persisted sc_biorth_ginv on load_state (GDPR / cross-session hygiene; sc_meta_buf[mh+2] is already 0). */
+    /* Zero non-persisted sc_biorth_ginv and lazily rebuild Stage 2D-4 sc_hier_balls on load_state. */
+    const uint32_t nb = (eng->cfg.num_ring_banks > 0u) ? eng->cfg.num_ring_banks : 1u;
+    const uint32_t kb = (eng->cfg.biorth_buckets > 0u) ? eng->cfg.biorth_buckets : 1u;
+    const int has_tag = (nb >= 2u && scar_qw4_banks_have_flag(eng->cfg.ring_banks, nb, SCAR_QW4_BANK_SUPERSEDE)) ? 1 : 0;
+    const int is_fp16 = (eng->cfg.ring_fp16 != 0) ? 1 : 0;
+    const int has_birth = scar_core_qw4_ring_aux_has_birth(nb, eng->cfg.ring_elastic ? 1 : 0);
     for (Qw4MtlLayer& ly : eng->layers) {
         if (ly.sc_biorth_ginv != nil) {
             memset([ly.sc_biorth_ginv contents], 0, [ly.sc_biorth_ginv length]);
+        }
+        if (ly.has_scache && ly.sc_hier_balls != nil && ly.sc_ring_k != nil &&
+            ly.sc_ring_attn_q15 != nil && ly.sc_meta_buf != nil) {
+            const uint32_t* meta = static_cast<const uint32_t*>([ly.sc_meta_buf contents]);
+            const uint32_t* ra   = static_cast<const uint32_t*>([ly.sc_ring_attn_q15 contents]);
+            uint32_t brvals[SCAR_QW4_MAX_RING_BANKS] = {};
+            if (nb >= 2u) {
+                const uint32_t* bst = meta + scar_core_qw4_sc_meta_bank_state_off(ly.qsa_n_kv, kb, 0u);
+                for (uint32_t b = 0u; b < nb; ++b) {
+                    brvals[b] = bst[(size_t)b * SCAR_QW4_SC_META_BANK_WORDS + SCAR_QW4_SC_META_BANK_RVAL_OFF];
+                }
+            } else {
+                brvals[0] = meta[1];
+            }
+            const uint32_t* rkvexp = is_fp16
+                ? (ra + scar_core_qw4_ring_aux_kvexp_off(ly.qsa_n_kv, eng->cfg.ring_len, has_birth, has_tag))
+                : nullptr;
+            const uint32_t rot_dim = scar_core_qw4_so2_eff_dim(eng->cfg.so2_phase_dim, ly.qsa_hd);
+            scar_qw4_hier_rebuild_all_host(
+                static_cast<float*>([ly.sc_hier_balls contents]), ly.qsa_n_kv, eng->cfg.ring_len,
+                ly.qsa_hd, rot_dim, is_fp16, nb, eng->cfg.ring_banks, brvals,
+                [ly.sc_ring_k contents], rkvexp, ly.qsa_kv_out);
         }
     }
     memset(eng->bank_write_tags, 0, sizeof(eng->bank_write_tags));
@@ -4368,10 +4422,11 @@ static void qw4_encode_scache_mh_step(
     sp.bank_cfg        = scar_core_qw4_pack_bank_cfg(nb, wb, 0xFFu, kb);
     sp.bank_ctrl_flags = scar_core_qw4_pack_bank_ctrl(eng->cfg.ring_fp16, has_tag, eng->cfg.ring_elastic, 0u);
     sp.write_tag       = (wb < SCAR_QW4_MAX_RING_BANKS) ? eng->bank_write_tags[wb] : 0u;
-    sp.hier_block_sz   = 0u;
+    sp.hier_block_sz   = (eng->info.hier_prune != 0u && ly.sc_hier_balls != nil) ? SCAR_QW4_HIER_BLOCK_SIZE : 0u;
 
     id<MTLBuffer> sink_k_buf = (ly.sc_sink_k != nil) ? ly.sc_sink_k : eng->d_dummy;
     id<MTLBuffer> sink_v_buf = (ly.sc_sink_v != nil) ? ly.sc_sink_v : eng->d_dummy;
+    id<MTLBuffer> hier_buf   = (ly.sc_hier_balls != nil) ? ly.sc_hier_balls : eng->d_dummy;
 
     [enc setComputePipelineState:eng->pso_scache_update];
     [enc setBytes:&sp length:sizeof(sp) atIndex:0];
@@ -4390,6 +4445,7 @@ static void qw4_encode_scache_mh_step(
     [enc setBuffer:ly.sc_meta_buf offset:0 atIndex:11];
     [enc setBuffer:sink_k_buf offset:0 atIndex:12];
     [enc setBuffer:sink_v_buf offset:0 atIndex:13];
+    [enc setBuffer:hier_buf offset:0 atIndex:14];
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_scache_update), 1, 1)];
 
@@ -4430,6 +4486,8 @@ static void qw4_encode_scache_mh_step(
     [enc setBuffer:sink_v_buf offset:0 atIndex:10];
     [enc setBuffer:ly.sc_ring_attn_q15 offset:0 atIndex:11];
     [enc setBuffer:ly.sc_biorth_attn_q15 offset:0 atIndex:12];
+    [enc setBuffer:hier_buf offset:0 atIndex:13];
+    [enc setBuffer:eng->d_uscar_hits offset:uscar_hit_off atIndex:14];
     const NSUInteger raw_rec_tg = scar_metal_clamped_tg_256(eng->pso_scache_recall);
     const NSUInteger rec_tg     = (raw_rec_tg >= 32u) ? (raw_rec_tg & ~(NSUInteger)31u) : raw_rec_tg;
     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)std::max(ly.qsa_n_q, 1u), 1, 1)
@@ -4608,12 +4666,14 @@ static void qw4_populate_step_metrics(
         out_metrics->cap_margin_m8 = scar_bits_to_f32(sm[4]);
     }
     const uint32_t* uh = static_cast<const uint32_t*>([eng->d_uscar_hits contents]);
-    out_metrics->uscar_hits        = uh[0];
-    out_metrics->scache_innovation = (innov_cnt > 0u) ? (float)(innov_sum / (double)innov_cnt) : 0.0f;
-    out_metrics->state_bytes       = eng->state_bytes;
-    out_metrics->delta_bytes       = (int64_t)eng->state_bytes - (int64_t)eng->init_state_bytes;
-    out_metrics->step_idx          = reported_step_idx;
-    out_metrics->batch_uscar_hits  = (uint64_t)uh[0] + (uint64_t)uh[4];
+    out_metrics->uscar_hits         = uh[SCAR_QW4_HIT_BUF_USCAR_OFF];
+    out_metrics->scache_innovation  = (innov_cnt > 0u) ? (float)(innov_sum / (double)innov_cnt) : 0.0f;
+    out_metrics->state_bytes        = eng->state_bytes;
+    out_metrics->delta_bytes        = (int64_t)eng->state_bytes - (int64_t)eng->init_state_bytes;
+    out_metrics->step_idx           = reported_step_idx;
+    out_metrics->batch_uscar_hits   = (uint64_t)uh[SCAR_QW4_HIT_BUF_USCAR_OFF] +
+                                      (uint64_t)uh[SCAR_QW4_HIT_BUF_STRIDE + SCAR_QW4_HIT_BUF_USCAR_OFF];
+    out_metrics->hier_pruned_blocks = uh[SCAR_QW4_HIT_BUF_PRUNED_OFF];
 }
 
 int scar_qw4_metal_step_token_ex(
@@ -4662,8 +4722,7 @@ int scar_qw4_metal_step_token_ex(
         if (eng->recent_len < SCAR_QW4_RECENT_RING_CAP) eng->recent_len++;
 
         uint32_t* uh = static_cast<uint32_t*>([eng->d_uscar_hits contents]);
-        uh[0] = 0u;
-        uh[4] = 0u;
+        memset(uh, 0, SCAR_QW4_HIT_BUF_WORDS * sizeof(uint32_t));
 
         /* Full Zero-Copy: SINGLE MTLCommandBuffer/token (100% Zero-Sync).
          * Budgeted MoE LRU: signals MTLSharedEvent after router+shared_gate, overlapping GPU shared body + Hit-Wave with CPU pread. */
@@ -5369,7 +5428,7 @@ static int qw4_metal_prefill_chunk(
                         qw4_encode_scache_mh_step(eng, enc, ly, base_step + (uint64_t)b,
                                                   step_flags, is_anc, mute_uscar,
                                                   q_off, kv_off, o_off, u_off,
-                                                  1u, (is_last_chunk && b + 1u == B) ? 0u : 16u);
+                                                  1u, (is_last_chunk && b + 1u == B) ? 0u : (NSUInteger)(SCAR_QW4_HIT_BUF_STRIDE * sizeof(uint32_t)));
                     }
 
                     {
@@ -5758,8 +5817,7 @@ int scar_qw4_metal_prefill_tokens(
         const bool is_last_chunk = (pos + B >= count);
         @autoreleasepool {
             uint32_t* uh = static_cast<uint32_t*>([eng->d_uscar_hits contents]);
-            uh[0] = 0u;
-            uh[4] = 0u;
+            memset(uh, 0, SCAR_QW4_HIT_BUF_WORDS * sizeof(uint32_t));
         }
         if (qw4_metal_prefill_chunk(
                 eng, token_ids + pos, B, is_last_chunk, step_flags,
@@ -5771,7 +5829,7 @@ int scar_qw4_metal_prefill_tokens(
         if (!is_last_chunk) {
             @autoreleasepool {
                 const uint32_t* uh = static_cast<const uint32_t*>([eng->d_uscar_hits contents]);
-                batch_nonlast_hits += (uint64_t)uh[4];
+                batch_nonlast_hits += (uint64_t)uh[SCAR_QW4_HIT_BUF_STRIDE + SCAR_QW4_HIT_BUF_USCAR_OFF];
             }
         } else if (out_last_metrics != nullptr) {
             out_last_metrics->batch_uscar_hits += batch_nonlast_hits;

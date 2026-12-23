@@ -1,6 +1,6 @@
 # Categoria C2 — `SCache MH` Qwen4-SCache (`ScarRingBank`, `BiorthogonalDualWheel`, `Online RRR` & Poda)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C2`** · **`125` Estado 1 + `15` Estado 2 = `140` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C2`** · **`147` Estado 1 + `16` Estado 2 = `163` símbolos (`0` Estado 3)**
 
 ## Categoria C2 — `SCache MH` Qwen4-SCache (`ScarRingBank`, `BiorthogonalDualWheel`, `Online RRR` & Poda)
 
@@ -132,6 +132,28 @@
 | `scar_core_qw4_q15_sat_add_u32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Soma Q15 saturada overflow-free `<= 1u << 30`, comutativa/associativa (`C99` + `MSL` + `CUDA` + Gate 31, Wave 2D-0) |
 | `scar_core_qw4_ring_birth_age_u32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Idade global exata via `ring_birth[gslot]` para bancos não-consecutivos (`C99` + `MSL` + `CUDA` + Gate 31, Wave 2D-0) |
 | `ScarQw4RingBankSpec` | `native/include/scar_gpu_abi_structs.inc` | C11 / C++20 / CUDA / MSL | Descritor ABI 16B de `ScarRingBank` (`offset, cap, policy_flags, pad0`) compartilhado em todos os backends e `SCARQW4S v2` (Wave 2D-0) |
+| `SCAR_QW4_HIER_BLOCK_SHIFT` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Shift `5u` (`32` slots/bloco) da hierarquia `MasterCtrlRing` (`C99` + `MSL` + `CUDA` + `scar_qw4_internal.h`, Wave 2D-4) |
+| `SCAR_QW4_HIER_BLOCK_SIZE` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Tamanho fixo `32u` slots por bloco selado `MasterCtrlRing` (`C99` + `Metal` + `MSL` + `CUDA`, Wave 2D-4) |
+| `SCAR_QW4_HIER_BLOCK_MASK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Máscara `31u` de fronteira de selagem de bloco `MasterCtrlRing` (`C99` + `MSL` + `CUDA`, Wave 2D-4) |
+| `SCAR_QW4_HIER_MAX_BLOCKS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `64u` blocos selados (`2048/32`) para `s_blk_elig`/`s_blk_pruned` (`C99` + `MSL` + `CUDA`, Wave 2D-4) |
+| `SCAR_QW4_HIER_BALL_META_FLOATS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Cabeçalho 16B (`4u` floats: `r_rot, r_nope, valid_f32, c_norm`) alinhando `c_B` a `float4` (`C99` + `MSL` + `CUDA`, Wave 2D-4) |
+| `SCAR_QW4_HIER_BALL_R_ROT_OFF` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset `0u` de `r_rot` no cabeçalho de bola `MasterCtrlRing` (`scar_qw4_internal.h` + `C99` + `MSL` + `CUDA`, Wave 2D-4) |
+| `SCAR_QW4_HIER_BALL_R_NOPE_OFF` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset `1u` de `r_nope` no cabeçalho de bola `MasterCtrlRing` (`scar_qw4_internal.h` + `C99` + `MSL` + `CUDA`, Wave 2D-4) |
+| `SCAR_QW4_HIER_BALL_VALID_OFF` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset `2u` de `valid_f32` (`0.0f`/`1.0f`) no cabeçalho de bola (`scar_qw4_internal.h` + `C99` + `MSL` + `CUDA`, Wave 2D-4) |
+| `SCAR_QW4_HIER_BALL_CNORM_OFF` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset `3u` de `c_norm` no cabeçalho de bola `MasterCtrlRing` (`scar_qw4_internal.h` + `C99` + `MSL` + `CUDA`, Wave 2D-4) |
+| `SCAR_QW4_HIER_INV_BLOCK_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Fator exato `2^-5 = 0.03125f` de pré-escala do centroide de 32 slots (`scar_qw4_internal.h` + `MSL` + `CUDA`, Wave 2D-4) |
+| `SCAR_QW4_HIER_FP16_EXP_LIMIT` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limite `100` de `k_exp` FTZ-imune em selagem `ring_fp16` (`scar_qw4_internal.h` + `MSL` + `CUDA`, Wave 2D-4) |
+| `SCAR_QW4_HIER_MIN_NORM_BITS_U32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso normal `2^-100` (`0x0D800000u`) AGX-FTZ-imune para selagem FP32 (`scar_qw4_internal.h` + `MSL` + `CUDA`, Wave 2D-4) |
+| `SCAR_QW4_HIT_BUF_WORDS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Tamanho `8u` words (`32B`) do buffer `d_uscar_hits` (`Metal` + `CUDA` + `test_metal_phase1.mm`, Wave 2D-4) |
+| `SCAR_QW4_HIT_BUF_STRIDE` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Stride `4u` words (`16B`) entre passo final e acumulador prefill em `d_uscar_hits` (`Metal` + `CUDA`, Wave 2D-4) |
+| `SCAR_QW4_HIT_BUF_USCAR_OFF` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset `0u` de hits `.uscar v2` em `d_uscar_hits` (`Metal` + `CUDA`, Wave 2D-4) |
+| `SCAR_QW4_HIT_BUF_PRUNED_OFF` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset `1u` de blocos podados `hier_pruned_blocks` em `d_uscar_hits` (`MSL` + `Metal` + `CUDA`, Wave 2D-4) |
+| `SCAR_CS_BALL_EPS_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Margem relativa `1e-4f` de cota Cauchy-Schwarz e poda `Tsallis-1.5` (`scar_math_2e_core.inc`, Wave 2D-4) |
+| `SCAR_CS_SAT_CEIL_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto finito anti-saturação `1.0e37f` em selagem e cota Cauchy-Schwarz (`scar_math_2e_core.inc` + `scar_qw4_internal.h` + `C99` + `MSL` + `CUDA` + `ScarPhysicalSCacheO1`, Wave 2D-4) |
+| `scar_core_qw4_hier_num_blocks` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Contagem de blocos seláveis `ring_len >> 5` (`scar_qw4_internal.h` + `C99` + `Metal` + `MSL` + `CUDA`, Wave 2D-4) |
+| `scar_core_qw4_hier_ball_stride` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Stride `hd + 4u` floats por bola `MasterCtrlRing` (`scar_qw4_internal.h` + `C99` + `MSL` + `CUDA`, Wave 2D-4) |
+| `scar_core_cs_ball_upper_bound_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Cota superior fail-closed Cauchy-Schwarz com guarda `c_norm` anti-cancelamento (`Qw4 C99/MSL/CUDA` + `ScarPhysicalSCacheO1` + Gate 35, Wave 2D-4) |
+| `scar_core_tsallis15_can_prune_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Predicado exato fail-closed de poda `Tsallis-1.5` `0.0-ULP` (`Qw4 C99/MSL/CUDA` + `ScarPhysicalSCacheO1` + Gate 35, Wave 2D-4) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -151,6 +173,7 @@
 | `SCAR_QW4_ROUTE_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (máscara `0xC7u` de bits válidos em `route_ids[]`, `1×` em `scar_qw4_validate_route_step`, Wave 2D-2) |
 | `scar_core_qw4_bank_ctrl_clear_mask` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (extrator `clear_mask` de `bank_ctrl_flags`, `1×` em `k_qw4_scache_bank_clear` CUDA, Wave 2D-2) |
 | `scar_core_qw4_pack_samp_cycle_meta` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (empacotador `(rpos, cyc_period)` em `ScarGpuQw4SampleParams.cycle_meta`, `1×` em `scar_qw4_init_gpu_sample_params`, Wave 2D-3) |
+| `SCAR_CS_PRUNE_MARGIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (margem absoluta `1e-3f` em `scar_core_tsallis15_can_prune_f32`, Wave 2D-4) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

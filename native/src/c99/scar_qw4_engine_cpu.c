@@ -613,6 +613,7 @@ typedef struct {
     float*       sc_span_ema;       /* [qsa_n_kv] causal FIR span momentum per KV head */
     float*       sc_drain_buf;      /* [qsa_n_kv * SCAR_QW4_RRR_DRAIN_RING_CAP * (2*qsa_hd + 2)] anchor-only RRR drain ring */
     uint32_t*    sc_drain_meta;     /* [qsa_n_kv] per-KV-head saturating count in [0..SCAR_QW4_RRR_DRAIN_RING_CAP] */
+    float*       sc_hier_balls;     /* [qsa_n_kv * n_blk * (qsa_hd + 4)] Stage 2D-4 transient MasterCtrlRing balls */
 
     float*       ple_conv_ring;   /* [ple_conv_ring_len * ple_proj_rows] */
     uint32_t     ple_conv_pos;
@@ -919,6 +920,7 @@ void scar_qw4_cpu_close(ScarQw4CpuEngine* eng) {
             free(ly->sc_span_ema);
             free(ly->sc_drain_buf);
             free(ly->sc_drain_meta);
+            free(ly->sc_hier_balls);
             free(ly->ple_conv_ring);
         }
         free(eng->layers);
@@ -978,6 +980,7 @@ int scar_qw4_cpu_open(
     eng->info.ring_fp16      = cfg.ring_fp16 ? 1u : 0u;
     eng->info.biorth_buckets = cfg.biorth_buckets;
     eng->info.ring_elastic   = cfg.ring_elastic ? 1u : 0u;
+    eng->info.hier_prune     = (cfg.hier_prune != 0 && scar_core_qw4_hier_num_blocks(cfg.ring_len) > 0u) ? 1u : 0u;
 
     /* Optional SCARENG1 (CPU-only O(1) mmap with MADV_RANDOM) */
     if (engram_path_opt != NULL && engram_path_opt[0] != '\0') {
@@ -1348,6 +1351,9 @@ int scar_qw4_cpu_open(
             ly->sc_biorth_attn_q15 = (uint32_t*)calloc(bs_n, sizeof(uint32_t));
             ly->sc_biorth_count    = (uint32_t*)calloc(nkv_kb, sizeof(uint32_t));
             ly->sc_span_ema        = (float*)calloc(nkv_kb, sizeof(float));
+            if (sc_sz.hier_balls_bytes > 0u) {
+                ly->sc_hier_balls  = (float*)calloc(sc_sz.hier_balls_bytes / sizeof(float), sizeof(float));
+            }
             if (!ly->sc_w_fast || !ly->sc_ring_attn_q15 ||
                 (cfg.ring_fp16 ? (!ly->sc_ring_k_f16 || !ly->sc_ring_v_f16 || !ly->sc_ring_kv_exp)
                                : (!ly->sc_ring_k || !ly->sc_ring_v)) ||
@@ -1355,6 +1361,7 @@ int scar_qw4_cpu_open(
                 (cfg.num_ring_banks >= 2u && !ly->sc_bank_state) ||
                 (has_tag && !ly->sc_ring_tag) ||
                 (sk_n > 0u && (!ly->sc_sink_k || !ly->sc_sink_v)) ||
+                (sc_sz.hier_balls_bytes > 0u && !ly->sc_hier_balls) ||
                 !ly->sc_biorth_k || !ly->sc_biorth_k_rot || !ly->sc_biorth_v || !ly->sc_biorth_poles ||
                 !ly->sc_biorth_sal || !ly->sc_biorth_birth || !ly->sc_biorth_u_loo ||
                 !ly->sc_biorth_attn_q15 || !ly->sc_biorth_count || !ly->sc_span_ema) {
@@ -1363,6 +1370,7 @@ int scar_qw4_cpu_open(
             state_bytes += (uint64_t)sc_sz.w_fast_bytes + 2ULL * (uint64_t)sc_sz.ring_kv_bytes +
                            (uint64_t)sc_sz.ring_aux_bytes + 2ULL * (uint64_t)sc_sz.sink_kv_bytes +
                            4ULL * (uint64_t)sc_sz.biorth_kv_bytes + 4ULL * (uint64_t)sc_sz.biorth_scalar_bytes +
+                           (uint64_t)sc_sz.hier_balls_bytes +
                            (uint64_t)nkv_kb * (sizeof(float) + sizeof(uint32_t));
             if (cfg.num_ring_banks >= 2u) {
                 state_bytes += (uint64_t)cfg.num_ring_banks * (uint64_t)SCAR_QW4_SC_META_BANK_WORDS * sizeof(uint32_t);
@@ -1621,6 +1629,12 @@ int scar_qw4_cpu_reset_state(ScarQw4CpuEngine* eng) {
             memset(ly->sc_biorth_attn_q15, 0, bs_n * sizeof(uint32_t));
             memset(ly->sc_biorth_count, 0, (size_t)ly->qsa_n_kv * (size_t)eng->cfg.biorth_buckets * sizeof(uint32_t));
             memset(ly->sc_span_ema, 0, (size_t)ly->qsa_n_kv * (size_t)eng->cfg.biorth_buckets * sizeof(float));
+            if (ly->sc_hier_balls) {
+                const uint32_t n_blk = scar_core_qw4_hier_num_blocks(eng->cfg.ring_len);
+                const uint32_t b_str = scar_core_qw4_hier_ball_stride(ly->qsa_hd);
+                memset(ly->sc_hier_balls, 0,
+                       (size_t)ly->qsa_n_kv * (size_t)n_blk * (size_t)b_str * sizeof(float));
+            }
         }
         ly->sc_sink_count = 0u;
         ly->sc_ring_pos = 0u;
@@ -1669,6 +1683,16 @@ int scar_qw4_cpu_bank_clear_mask(ScarQw4CpuEngine* eng, uint32_t bank_mask) {
             eng->cfg.ring_fp16, rk_p, rv_p, ly->sc_ring_attn_q15, ly->sc_ring_birth,
             ly->sc_ring_tag, ly->sc_ring_kv_exp,
             ly->sc_bank_state, &ly->sc_ring_pos, &ly->sc_ring_valid);
+        if (ly->sc_hier_balls != NULL) {
+            const uint32_t n_blk = scar_core_qw4_hier_num_blocks(eng->cfg.ring_len);
+            for (uint32_t b = 0u; b < nb; ++b) {
+                if ((bank_mask & (1u << b)) != 0u) {
+                    scar_qw4_hier_invalidate_bank_host(
+                        ly->sc_hier_balls, ly->qsa_n_kv, n_blk, ly->qsa_hd,
+                        eng->cfg.ring_banks[b].offset, eng->cfg.ring_banks[b].cap);
+                }
+            }
+        }
     }
     return 0;
 }
@@ -1678,6 +1702,7 @@ int scar_qw4_cpu_bank_set_tag(ScarQw4CpuEngine* eng, uint32_t bank, uint32_t tag
     const uint32_t nb = (eng->cfg.num_ring_banks > 0u) ? eng->cfg.num_ring_banks : 1u;
     if (scar_qw4_validate_bank_set_tag(bank, tag, supersede_before, nb, eng->cfg.ring_banks) != 0) return -1;
     if (supersede_before != 0) {
+        const uint32_t n_blk = scar_core_qw4_hier_num_blocks(eng->cfg.ring_len);
         for (uint32_t l = 0u; l < eng->info.num_layers; ++l) {
             Qw4CpuLayer* ly = &eng->layers[l];
             void* rk_p = eng->cfg.ring_fp16 ? (void*)ly->sc_ring_k_f16 : (void*)ly->sc_ring_k;
@@ -1687,6 +1712,11 @@ int scar_qw4_cpu_bank_set_tag(ScarQw4CpuEngine* eng, uint32_t bank, uint32_t tag
                 eng->cfg.ring_banks, nb, bank, tag, eng->cfg.ring_len, ly->qsa_kv_out, ly->qsa_n_kv,
                 eng->cfg.ring_fp16, rk_p, rv_p, ly->sc_ring_attn_q15, ly->sc_ring_birth,
                 ly->sc_ring_tag, ly->sc_ring_kv_exp, ly->sc_bank_state);
+            if (ly->sc_hier_balls != NULL) {
+                scar_qw4_hier_invalidate_bank_host(
+                    ly->sc_hier_balls, ly->qsa_n_kv, n_blk, ly->qsa_hd,
+                    eng->cfg.ring_banks[bank].offset, eng->cfg.ring_banks[bank].cap);
+            }
         }
     }
     eng->bank_write_tags[bank] = tag;
@@ -1954,6 +1984,29 @@ int scar_qw4_cpu_save_state_mem(
     return rc;
 }
 
+static void qw4_cpu_rebuild_hier_balls(ScarQw4CpuEngine* eng) {
+    if (eng == NULL || !eng->info.hier_prune) return;
+    const uint32_t nb = (eng->cfg.num_ring_banks > 0u) ? eng->cfg.num_ring_banks : 1u;
+    for (uint32_t l = 0u; l < eng->info.num_layers; ++l) {
+        Qw4CpuLayer* ly = &eng->layers[l];
+        if (!ly->has_scache || ly->sc_hier_balls == NULL) continue;
+        uint32_t brvals[SCAR_QW4_MAX_RING_BANKS];
+        memset(brvals, 0, sizeof(brvals));
+        if (nb >= 2u && ly->sc_bank_state != NULL) {
+            for (uint32_t b = 0u; b < nb; ++b) {
+                brvals[b] = ly->sc_bank_state[(size_t)b * SCAR_QW4_SC_META_BANK_WORDS + SCAR_QW4_SC_META_BANK_RVAL_OFF];
+            }
+        } else {
+            brvals[0] = ly->sc_ring_valid;
+        }
+        const uint32_t rot_dim = scar_core_qw4_so2_eff_dim(eng->cfg.so2_phase_dim, ly->qsa_hd);
+        const void* rk_p = eng->cfg.ring_fp16 ? (const void*)ly->sc_ring_k_f16 : (const void*)ly->sc_ring_k;
+        scar_qw4_hier_rebuild_all_host(
+            ly->sc_hier_balls, ly->qsa_n_kv, eng->cfg.ring_len, ly->qsa_hd, rot_dim,
+            eng->cfg.ring_fp16, nb, eng->cfg.ring_banks, brvals, rk_p, ly->sc_ring_kv_exp, ly->qsa_kv_out);
+    }
+}
+
 int scar_qw4_cpu_load_state_mem(
     ScarQw4CpuEngine* eng,
     const uint8_t* src,
@@ -1972,6 +2025,7 @@ int scar_qw4_cpu_load_state_mem(
     if (rc == 0) {
         memset(eng->bank_write_tags, 0, sizeof(eng->bank_write_tags));
         qw4_cpu_clear_drain_ring(eng);
+        qw4_cpu_rebuild_hier_balls(eng);
     }
     return rc;
 }
@@ -1999,6 +2053,7 @@ int scar_qw4_cpu_load_state_file(ScarQw4CpuEngine* eng, const char* path, int ve
     if (rc == 0) {
         memset(eng->bank_write_tags, 0, sizeof(eng->bank_write_tags));
         qw4_cpu_clear_drain_ring(eng);
+        qw4_cpu_rebuild_hier_balls(eng);
     }
     return rc;
 }
@@ -2059,6 +2114,34 @@ static void qw4_biorth_recompute_poles_head(
     }
 }
 
+/* Single-source ring-slot Tsallis-1.5 score helper (shared by Stage 1 & Stage 2 for 0.0-ULP parity) */
+static inline float qw4_cpu_ring_slot_score_f32(
+    const Qw4CpuLayer* ly,
+    const float* q_tmp,
+    uint32_t gs,
+    uint32_t hkv,
+    uint32_t hd,
+    uint32_t kv_out,
+    uint32_t rl,
+    int is_fp16,
+    double ring_scale
+) {
+    const size_t kv_hoff = (size_t)hkv * (size_t)hd;
+    double d = 0.0;
+    if (!is_fp16) {
+        const float* rks = ly->sc_ring_k + (size_t)gs * (size_t)kv_out + kv_hoff;
+        for (uint32_t c = 0u; c < hd; ++c) d += (double)q_tmp[c] * (double)rks[c];
+    } else {
+        const uint16_t* rkh = ly->sc_ring_k_f16 + (size_t)gs * (size_t)kv_out + kv_hoff;
+        int ke = scar_core_qw4_ring_fp16_unpack_k_exp(ly->sc_ring_kv_exp[(size_t)hkv * (size_t)rl + gs]);
+        for (uint32_t c = 0u; c < hd; ++c) {
+            d += (double)q_tmp[c] * (double)scar_core_f16_bits_to_f32(rkh[c]);
+        }
+        d = ldexp(d, ke);
+    }
+    return scar_clamp_f64_to_f32(d * ring_scale);
+}
+
 static int qw4_run_scache_mh_layer(
     ScarQw4CpuEngine* eng,
     Qw4CpuLayer* ly,
@@ -2067,7 +2150,8 @@ static int qw4_run_scache_mh_layer(
     const float* x_norm,
     float* out_y,
     float* out_innov,
-    uint32_t* io_uscar_hits
+    uint32_t* io_uscar_hits,
+    uint32_t* io_pruned_blocks
 ) {
     const uint32_t D        = eng->info.d_model;
     const uint32_t o_in     = ly->qsa_o_in;
@@ -2153,8 +2237,9 @@ static int qw4_run_scache_mh_layer(
     const uint32_t rot_dim   = scar_core_qw4_so2_eff_dim(eng->cfg.so2_phase_dim, hd);
     const float    so2_base  = eng->cfg.so2_base_freq;
     const int evicting_now   = (rval >= b_cap) ? 1 : 0;
+    const int elastic_evict  = (evicting_now && wb == 0u && is_el && ly->sc_sink_count >= sink_len) ? 1 : 0;
     uint32_t vslot = rpos;
-    if (evicting_now && wb == 0u && is_el && ly->sc_sink_count >= sink_len) {
+    if (elastic_evict) {
         const uint32_t tail_len = scar_core_qw4_elastic_tail_len(b_cap);
         uint32_t tail_birth_floor = 0u;
         if (nb <= 1u) {
@@ -2482,18 +2567,46 @@ static int qw4_run_scache_mh_layer(
         ly->sc_ring_valid = rval_now_b;
     }
 
+    /* 3b. Stage 2D-4: MasterCtrlRing bounding-ball invalidation & exact sealing */
+    const uint32_t n_hier_blk = (ly->sc_hier_balls != NULL) ? scar_core_qw4_hier_num_blocks(rl) : 0u;
+    const uint32_t hier_stride = scar_core_qw4_hier_ball_stride(hd);
+    if (n_hier_blk > 0u) {
+        const uint32_t w_blk = gslot >> SCAR_QW4_HIER_BLOCK_SHIFT;
+        if (w_blk < n_hier_blk) {
+            for (uint32_t hkv = 0u; hkv < n_kv; ++hkv) {
+                ly->sc_hier_balls[((size_t)hkv * (size_t)n_hier_blk + (size_t)w_blk) * (size_t)hier_stride + SCAR_QW4_HIER_BALL_VALID_OFF] = 0.0f;
+            }
+            const uint32_t s_lo = w_blk << SCAR_QW4_HIER_BLOCK_SHIFT;
+            const uint32_t s_hi = s_lo + SCAR_QW4_HIER_BLOCK_SIZE;
+            if (((gslot & SCAR_QW4_HIER_BLOCK_MASK) == SCAR_QW4_HIER_BLOCK_MASK || elastic_evict) &&
+                s_lo >= b_off && s_hi <= b_off + rval_now_b) {
+                const void* rk_p = is_fp16 ? (const void*)ly->sc_ring_k_f16 : (const void*)ly->sc_ring_k;
+                for (uint32_t hkv = 0u; hkv < n_kv; ++hkv) {
+                    scar_qw4_hier_seal_block_host(
+                        ly->sc_hier_balls, hkv, w_blk, n_hier_blk, hd, rot_dim, is_fp16,
+                        rk_p, ly->sc_ring_kv_exp, kv_out, rl);
+                }
+            }
+        }
+    }
+
     /* 4. Native GQA Joint Competitive Tsallis-1.5 Causal Recall over [Active Banks + Pinned Sinks + Biorth] */
     uint16_t active_slots[SCAR_QW4_MAX_RING_LEN];
     uint32_t rval_tot = rval_now_b;
+    uint32_t bank_rvals[SCAR_QW4_MAX_RING_BANKS];
+    memset(bank_rvals, 0, sizeof(bank_rvals));
     if (nb >= 2u) {
         rval_tot = 0u;
         for (uint32_t b = 0u; b < nb; ++b) {
             const uint32_t boff = eng->cfg.ring_banks[b].offset;
             const uint32_t brv  = ly->sc_bank_state[(size_t)b * SCAR_QW4_SC_META_BANK_WORDS + SCAR_QW4_SC_META_BANK_RVAL_OFF];
+            bank_rvals[b] = brv;
             for (uint32_t j = 0u; j < brv; ++j) {
                 active_slots[rval_tot++] = (uint16_t)(boff + j);
             }
         }
+    } else {
+        bank_rvals[0] = rval_now_b;
     }
     const double ring_scale = (double)eng->cfg.scache_ring_beta / sqrt((double)hd);
     const uint32_t sink_cnt = ly->sc_sink_count;
@@ -2518,27 +2631,62 @@ static int qw4_run_scache_mh_layer(
         if (rot_dim >= 2u) {
             qw4_so2_rotate_head_u32_f32(q_tmp, rot_dim, step_u32, 0, so2_base);
         }
+
+        /* Stage 2D-4: Check eligible sealed 32-slot blocks wholly inside a single active bank */
+        uint8_t blk_elig[SCAR_QW4_HIER_MAX_BLOCKS];
+        uint8_t blk_pruned[SCAR_QW4_HIER_MAX_BLOCKS];
+        uint32_t n_elig_blks = 0u;
+        uint32_t top_elig_blk = 0u;
+        if (n_hier_blk > 0u && n_tot > 1u) {
+            memset(blk_elig, 0, sizeof(blk_elig));
+            memset(blk_pruned, 0, sizeof(blk_pruned));
+            const float* h_balls = ly->sc_hier_balls + (size_t)hkv * (size_t)n_hier_blk * (size_t)hier_stride;
+            for (uint32_t blk = 0u; blk < n_hier_blk; ++blk) {
+                if (h_balls[(size_t)blk * (size_t)hier_stride + SCAR_QW4_HIER_BALL_VALID_OFF] != 1.0f) continue;
+                const uint32_t s_lo = blk << SCAR_QW4_HIER_BLOCK_SHIFT;
+                const uint32_t s_hi = s_lo + SCAR_QW4_HIER_BLOCK_SIZE;
+                int inside_one_bank = 0;
+                for (uint32_t b = 0u; b < nb; ++b) {
+                    const uint32_t bo = (nb >= 2u) ? eng->cfg.ring_banks[b].offset : 0u;
+                    if (s_lo >= bo && s_hi <= bo + bank_rvals[b]) {
+                        inside_one_bank = 1;
+                        break;
+                    }
+                }
+                if (inside_one_bank) {
+                    blk_elig[blk] = 1u;
+                    top_elig_blk  = blk;
+                    n_elig_blks++;
+                }
+            }
+            /* Guarantee |S_eval| >= 32 when every ring slot would be eligible and no sinks/biorth exist */
+            if (n_elig_blks > 0u &&
+                n_elig_blks * SCAR_QW4_HIER_BLOCK_SIZE == rval_tot &&
+                sink_cnt == 0u && bc_tot == 0u) {
+                blk_elig[top_elig_blk] = 0u;
+                n_elig_blks--;
+            }
+        }
+
+        float zmax_eval = -SCAR_FLT_MAX_F32;
         for (uint32_t s = 0u; s < rval_tot; ++s) {
             const uint32_t gs = (nb >= 2u) ? (uint32_t)active_slots[s] : s;
-            double d = 0.0;
-            if (!is_fp16) {
-                const float* rks = ly->sc_ring_k + (size_t)gs * (size_t)kv_out + kv_hoff;
-                for (uint32_t c = 0u; c < hd; ++c) d += (double)q_tmp[c] * (double)rks[c];
-            } else {
-                const uint16_t* rkh = ly->sc_ring_k_f16 + (size_t)gs * (size_t)kv_out + kv_hoff;
-                int ke = scar_core_qw4_ring_fp16_unpack_k_exp(ly->sc_ring_kv_exp[(size_t)hkv * (size_t)rl + gs]);
-                for (uint32_t c = 0u; c < hd; ++c) {
-                    d += (double)q_tmp[c] * (double)scar_core_f16_bits_to_f32(rkh[c]);
-                }
-                d = ldexp(d, ke);
+            const uint32_t blk = gs >> SCAR_QW4_HIER_BLOCK_SHIFT;
+            if (n_elig_blks > 0u && blk < n_hier_blk && blk_elig[blk]) {
+                rscores[s] = -SCAR_FLT_MAX_F32;
+                continue;
             }
-            rscores[s] = scar_clamp_f64_to_f32(d * ring_scale);
+            float sc_v = qw4_cpu_ring_slot_score_f32(ly, q_tmp, gs, hkv, hd, kv_out, rl, is_fp16, ring_scale);
+            rscores[s] = sc_v;
+            if (sc_v > zmax_eval) zmax_eval = sc_v;
         }
         for (uint32_t k = 0u; k < sink_cnt; ++k) {
             const float* sk = ly->sc_sink_k + (size_t)k * (size_t)kv_out + kv_hoff;
             double d = 0.0;
             for (uint32_t c = 0u; c < hd; ++c) d += (double)q_tmp[c] * (double)sk[c];
-            rscores[rval_tot + k] = scar_clamp_f64_to_f32(d * ring_scale);
+            float sc_v = scar_clamp_f64_to_f32(d * ring_scale);
+            rscores[rval_tot + k] = sc_v;
+            if (sc_v > zmax_eval) zmax_eval = sc_v;
         }
         const float* bkr_h = ly->sc_biorth_k_rot + b_vbase;
         uint32_t m_lin = 0u;
@@ -2548,7 +2696,9 @@ static int qw4_run_scache_mh_layer(
                 const float* bkm = bkr_h + (size_t)m_phys * (size_t)hd;
                 double d = 0.0;
                 for (uint32_t c = 0u; c < hd; ++c) d += (double)q_tmp[c] * (double)bkm[c];
-                rscores[rval_tot + sink_cnt + m_lin] = scar_clamp_f64_to_f32(d * ring_scale);
+                float sc_v = scar_clamp_f64_to_f32(d * ring_scale);
+                rscores[rval_tot + sink_cnt + m_lin] = sc_v;
+                if (sc_v > zmax_eval) zmax_eval = sc_v;
                 m_lin++;
             }
         }
@@ -2556,8 +2706,58 @@ static int qw4_run_scache_mh_layer(
         if (n_tot == 1u) {
             rprobs[0] = 1.0f;
         } else if (n_tot > 1u) {
-            float r_lam = 0.0f;
-            scar_tsallis15_probs_f32(rscores, rprobs, &r_lam, (int)n_tot);
+            uint32_t pruned_h = 0u;
+            int need_stage2_bisect = 1;
+            if (n_elig_blks > 0u) {
+                if (scar_isfinite_f32(zmax_eval) && zmax_eval > -SCAR_CS_SAT_CEIL_F32) {
+                    float tau_sub = 0.0f;
+                    scar_tsallis15_probs_f32(rscores, rprobs, &tau_sub, (int)n_tot);
+                    double qn2_rot = 0.0, qn2_nope = 0.0;
+                    for (uint32_t c = 0u; c < hd; ++c) {
+                        double qv = (double)q_tmp[c];
+                        if (c < rot_dim) qn2_rot  += qv * qv;
+                        else             qn2_nope += qv * qv;
+                    }
+                    float q_rot_n  = (float)sqrt(qn2_rot);
+                    float q_nope_n = (float)sqrt(qn2_nope);
+                    if (scar_isfinite_f32(q_rot_n) && scar_isfinite_f32(q_nope_n)) {
+                        const float* h_balls = ly->sc_hier_balls + (size_t)hkv * (size_t)n_hier_blk * (size_t)hier_stride;
+                        for (uint32_t blk = 0u; blk < n_hier_blk; ++blk) {
+                            if (!blk_elig[blk]) continue;
+                            const float* ball = h_balls + (size_t)blk * (size_t)hier_stride;
+                            const float* cb = ball + SCAR_QW4_HIER_BALL_META_FLOATS;
+                            double dc = 0.0;
+                            for (uint32_t c = 0u; c < hd; ++c) dc += (double)q_tmp[c] * (double)cb[c];
+                            if (!scar_isfinite_f64(dc)) continue;
+                            float ub = scar_core_cs_ball_upper_bound_f32(
+                                scar_clamp_f64_to_f32(dc), q_nope_n,
+                                ball[SCAR_QW4_HIER_BALL_R_NOPE_OFF], q_rot_n,
+                                ball[SCAR_QW4_HIER_BALL_R_ROT_OFF], ball[SCAR_QW4_HIER_BALL_CNORM_OFF],
+                                (float)ring_scale);
+                            if (scar_core_tsallis15_can_prune_f32(ub, tau_sub)) {
+                                blk_pruned[blk] = 1u;
+                                pruned_h++;
+                            }
+                        }
+                    }
+                    if (pruned_h == n_elig_blks) {
+                        need_stage2_bisect = 0; /* All eligible blocks pruned: Stage-1 rprobs is 0.0-ULP exact! */
+                    }
+                }
+                if (io_pruned_blocks != NULL) *io_pruned_blocks += pruned_h;
+                if (pruned_h < n_elig_blks) {
+                    for (uint32_t s = 0u; s < rval_tot; ++s) {
+                        const uint32_t gs = (nb >= 2u) ? (uint32_t)active_slots[s] : s;
+                        const uint32_t blk = gs >> SCAR_QW4_HIER_BLOCK_SHIFT;
+                        if (blk >= n_hier_blk || !blk_elig[blk] || blk_pruned[blk]) continue;
+                        rscores[s] = qw4_cpu_ring_slot_score_f32(ly, q_tmp, gs, hkv, hd, kv_out, rl, is_fp16, ring_scale);
+                    }
+                }
+            }
+            if (need_stage2_bisect) {
+                float r_lam = 0.0f;
+                scar_tsallis15_probs_f32(rscores, rprobs, &r_lam, (int)n_tot);
+            }
         }
 
         float p_max = 0.0f;
@@ -3067,6 +3267,7 @@ int scar_qw4_cpu_step_token_ex(
     double innov_sum = 0.0;
     uint32_t innov_cnt = 0u;
     uint32_t uscar_hits = 0u;
+    uint32_t hier_pruned_blocks = 0u;
 
     for (uint32_t l = 0u; l < eng->info.num_layers; ++l) {
         Qw4CpuLayer* ly = &eng->layers[l];
@@ -3092,7 +3293,8 @@ int scar_qw4_cpu_step_token_ex(
             } else {
                 float inv = 0.0f;
                 int is_anc = (l == eng->uscar_anchor_layer) ? 1 : 0;
-                if (qw4_run_scache_mh_layer(eng, ly, step_flags, is_anc, eng->x_norm, eng->sub_out, &inv, &uscar_hits) != 0) return -1;
+                if (qw4_run_scache_mh_layer(eng, ly, step_flags, is_anc, eng->x_norm, eng->sub_out,
+                                            &inv, &uscar_hits, &hier_pruned_blocks) != 0) return -1;
                 innov_sum += (double)inv;
                 innov_cnt++;
             }
@@ -3283,8 +3485,9 @@ int scar_qw4_cpu_step_token_ex(
         out_metrics->state_bytes       = eng->cur_state_bytes;
         out_metrics->delta_bytes       = (int64_t)(eng->cur_state_bytes - eng->init_state_bytes);
         out_metrics->step_idx          = eng->step_idx;
-        out_metrics->batch_uscar_hits  = (uint64_t)uscar_hits;
-        out_metrics->cap_margin_m8     = cap_m8;
+        out_metrics->batch_uscar_hits    = (uint64_t)uscar_hits;
+        out_metrics->cap_margin_m8       = cap_m8;
+        out_metrics->hier_pruned_blocks  = hier_pruned_blocks;
     }
     eng->step_idx++;
     return 0;

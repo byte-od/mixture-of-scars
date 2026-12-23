@@ -3206,6 +3206,94 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_bank_ctrl_clear_mask(SCAR_M2E_U32 bank_ct
     return (bank_ctrl_flags >> (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_CLEAR_SHIFT) & (SCAR_M2E_U32)0xFFu;
 }
 
+/* Wave 2D-4 DRY: MasterCtrlRing -> SubRouteBank 2-Level Hierarchy & Cauchy-Schwarz exact pruning constants */
+#define SCAR_QW4_HIER_BLOCK_SHIFT           5u
+#define SCAR_QW4_HIER_BLOCK_SIZE            32u
+#define SCAR_QW4_HIER_BLOCK_MASK            31u
+#define SCAR_QW4_HIER_MAX_BLOCKS            64u    /* SCAR_QW4_MAX_RING_LEN / 32 */
+#define SCAR_QW4_HIER_BALL_META_FLOATS      4u     /* [0]=r_rot, [1]=r_nope, [2]=valid_f32 (0.0f|1.0f), [3]=c_norm; [4..hd+3]=c_B */
+#define SCAR_QW4_HIER_BALL_R_ROT_OFF        0u
+#define SCAR_QW4_HIER_BALL_R_NOPE_OFF       1u
+#define SCAR_QW4_HIER_BALL_VALID_OFF        2u
+#define SCAR_QW4_HIER_BALL_CNORM_OFF        3u
+#define SCAR_QW4_HIER_INV_BLOCK_F32         0.03125f /* Exact 2^-5 prescale for 32-slot centroid */
+#define SCAR_QW4_HIER_FP16_EXP_LIMIT        100    /* AGX-FTZ-immune ring_fp16 seal exponent bound: 2^-24 * 2^-100 = 2^-124 > 2^-126 */
+#define SCAR_QW4_HIER_MIN_NORM_BITS_U32     0x0D800000u /* 2^-100 AGX-FTZ-immune normal bit floor for FP32 ring seal */
+#define SCAR_QW4_HIT_BUF_WORDS              8u     /* [0..3]=last step, [4..7]=prefill accum; 16B-aligned stride */
+#define SCAR_QW4_HIT_BUF_STRIDE             4u
+#define SCAR_QW4_HIT_BUF_USCAR_OFF          0u
+#define SCAR_QW4_HIT_BUF_PRUNED_OFF         1u
+#define SCAR_CS_BALL_EPS_F32                1.0e-4f
+#define SCAR_CS_PRUNE_MARGIN_F32            1.0e-3f
+#define SCAR_CS_SAT_CEIL_F32                1.0e37f
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_hier_num_blocks(SCAR_M2E_U32 ring_len) {
+    if (ring_len < (SCAR_M2E_U32)SCAR_QW4_HIER_BLOCK_SIZE) return (SCAR_M2E_U32)0u;
+    SCAR_M2E_U32 nb = ring_len >> (SCAR_M2E_U32)SCAR_QW4_HIER_BLOCK_SHIFT;
+    return (nb > (SCAR_M2E_U32)SCAR_QW4_HIER_MAX_BLOCKS) ? (SCAR_M2E_U32)SCAR_QW4_HIER_MAX_BLOCKS : nb;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_hier_ball_stride(SCAR_M2E_U32 hd) {
+    return hd + (SCAR_M2E_U32)SCAR_QW4_HIER_BALL_META_FLOATS;
+}
+
+/* Wave 2D-4 DRY: Provably 0.0-ULP fail-closed Cauchy-Schwarz upper bound on scale * <q, k_j> for k_j in ball(c, r_nope, r_rot).
+ * Includes c_norm anti-cancellation error guard, rejects saturated dot >= 1e37, and rejects subnormal operands (AGX FTZ safety). */
+SCAR_M2E_FN float scar_core_cs_ball_upper_bound_f32(
+    float dot_q_c,
+    float q_nope_norm,
+    float r_nope,
+    float q_rot_norm,
+    float r_rot,
+    float c_norm,
+    float scale
+) {
+    float pos_inf = SCAR_M2E_BITS_F32((SCAR_M2E_U32)0x7F800000u);
+    SCAR_M2E_U32 b_dc = SCAR_M2E_F32_BITS(dot_q_c)     & (SCAR_M2E_U32)0x7FFFFFFFu;
+    SCAR_M2E_U32 b_qn = SCAR_M2E_F32_BITS(q_nope_norm) & (SCAR_M2E_U32)0x7FFFFFFFu;
+    SCAR_M2E_U32 b_rn = SCAR_M2E_F32_BITS(r_nope)      & (SCAR_M2E_U32)0x7FFFFFFFu;
+    SCAR_M2E_U32 b_qr = SCAR_M2E_F32_BITS(q_rot_norm)  & (SCAR_M2E_U32)0x7FFFFFFFu;
+    SCAR_M2E_U32 b_rr = SCAR_M2E_F32_BITS(r_rot)       & (SCAR_M2E_U32)0x7FFFFFFFu;
+    SCAR_M2E_U32 b_cn = SCAR_M2E_F32_BITS(c_norm)      & (SCAR_M2E_U32)0x7FFFFFFFu;
+    SCAR_M2E_U32 b_sc = SCAR_M2E_F32_BITS(scale)       & (SCAR_M2E_U32)0x7FFFFFFFu;
+    const SCAR_M2E_U32 sub_lim = (SCAR_M2E_U32)0x00800000u;
+    if ((b_dc != 0u && b_dc < sub_lim) || (b_qn != 0u && b_qn < sub_lim) ||
+        (b_rn != 0u && b_rn < sub_lim) || (b_qr != 0u && b_qr < sub_lim) ||
+        (b_rr != 0u && b_rr < sub_lim) || (b_cn != 0u && b_cn < sub_lim) ||
+        (b_sc != 0u && b_sc < sub_lim)) {
+        return pos_inf;
+    }
+    if (!scar_core_isfinite_f32(dot_q_c)     || scar_core_abs_f32(dot_q_c) >= SCAR_CS_SAT_CEIL_F32 ||
+        !scar_core_isfinite_f32(q_nope_norm) || q_nope_norm < 0.0f ||
+        !scar_core_isfinite_f32(r_nope)      || r_nope      < 0.0f ||
+        !scar_core_isfinite_f32(q_rot_norm)  || q_rot_norm  < 0.0f ||
+        !scar_core_isfinite_f32(r_rot)       || r_rot       < 0.0f ||
+        !scar_core_isfinite_f32(c_norm)      || c_norm      < 0.0f ||
+        !scar_core_isfinite_f32(scale)       || !(scale     > 0.0f)) {
+        return pos_inf;
+    }
+    float q_norm_ub = q_nope_norm + q_rot_norm;
+    float rad_term  = q_nope_norm * r_nope + q_rot_norm * r_rot;
+    float err_term  = SCAR_CS_BALL_EPS_F32 * (scar_core_abs_f32(dot_q_c) + q_norm_ub * c_norm + 1.0f);
+    float raw_ub    = dot_q_c + rad_term * (1.0f + SCAR_CS_BALL_EPS_F32) + err_term;
+    float ub        = raw_ub * scale;
+    return scar_core_isfinite_f32(ub) ? ub : pos_inf;
+}
+
+/* Wave 2D-4 DRY: Fail-closed exact Tsallis-1.5 block pruning predicate (shared by Qw4 SCache & ScarPhysicalSCacheO1).
+ * Returns 1 iff upper_bound + (1e-3 + 1e-4 * max(|upper_bound|, |tau_lb|)) < tau_lb (guaranteeing p_j == 0.0f for all j in B). */
+SCAR_M2E_FN int scar_core_tsallis15_can_prune_f32(float upper_bound, float tau_lb) {
+    if (!scar_core_isfinite_f32(upper_bound) || !scar_core_isfinite_f32(tau_lb)) return 0;
+    float abs_u = scar_core_abs_f32(upper_bound);
+    float abs_t = scar_core_abs_f32(tau_lb);
+    float mag   = (abs_u >= abs_t) ? abs_u : abs_t;
+    float mrg   = SCAR_CS_PRUNE_MARGIN_F32 + SCAR_CS_BALL_EPS_F32 * mag;
+    if (!scar_core_isfinite_f32(mrg)) return 0;
+    float lim   = upper_bound + mrg;
+    if (!scar_core_isfinite_f32(lim)) return 0;
+    return (lim < tau_lb) ? 1 : 0;
+}
+
 /* Wave 2D-2/2D-3 DRY: Single-source co-located ring_aux (ring_attn_q15 GPU buffer) row counts & offsets (0 extra GPU bindings!).
  * Layout of uint32_t rows (each of length ring_len), with has_birth = (nb >= 2 || is_elastic):
  *   [0 .. n_kv)                            : ring_attn_q15[n_kv, rl]

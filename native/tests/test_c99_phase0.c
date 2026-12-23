@@ -15928,6 +15928,224 @@ static int test_gate34_wave2d3_elastic_biorth_m8_reactive_brake(void) {
     return 0;
 }
 
+/* ============================================================================
+ * Gate 35: Wave 2D-4 2-Level MasterCtrlRing Cauchy-Schwarz Exact 0.0-ULP Pruning
+ * ============================================================================ */
+static int test_gate35_wave2d4_hier_prune_exact(void) {
+    /* 1. Adversarial IEEE-754 checks on scar_core_cs_ball_upper_bound_f32 & scar_core_tsallis15_can_prune_f32 */
+    const float f_nan = (float)NAN;
+    const float f_inf = (float)INFINITY;
+    CHECK_TRUE(!scar_isfinite_f32(scar_core_cs_ball_upper_bound_f32(f_nan, 1.0f, 0.1f, 1.0f, 0.1f, 1.0f, 1.0f)) &&
+               !scar_isfinite_f32(scar_core_cs_ball_upper_bound_f32(f_inf, 1.0f, 0.1f, 1.0f, 0.1f, 1.0f, 1.0f)) &&
+               !scar_isfinite_f32(scar_core_cs_ball_upper_bound_f32(-1.0e38f, 1.0f, 0.1f, 1.0f, 0.1f, 1.0f, 1.0f)) &&
+               !scar_isfinite_f32(scar_core_cs_ball_upper_bound_f32(1.0f, -0.1f, 0.1f, 0.0f, 0.0f, 1.0f, 1.0f)) &&
+               !scar_isfinite_f32(scar_core_cs_ball_upper_bound_f32(1.0f, 1.0f, -0.1f, 0.0f, 0.0f, 1.0f, 1.0f)) &&
+               !scar_isfinite_f32(scar_core_cs_ball_upper_bound_f32(1.0f, 1.0f, 0.1f, 0.0f, 0.0f, -1.0f, 1.0f)) &&
+               !scar_isfinite_f32(scar_core_cs_ball_upper_bound_f32(1.0f, 1.0f, 0.1f, 0.0f, 0.0f, 1.0f, 0.0f)) &&
+               !scar_isfinite_f32(scar_core_cs_ball_upper_bound_f32(1.0f, 1.0e30f, 0.1f, 0.0f, 0.0f, 1.0e30f, 1.0f)) &&
+               !scar_isfinite_f32(scar_core_cs_ball_upper_bound_f32(1.0f, 1.1e-38f, 1.0f, 0.0f, 0.0f, 1.0f, 1.0f)) &&
+               !scar_isfinite_f32(scar_core_cs_ball_upper_bound_f32(1.0f, 1.0f, 1.1e-38f, 0.0f, 0.0f, 1.0f, 1.0f)),
+               "Gate 35: cs_ball_upper_bound fail-closed +Inf on NaN/Inf/neg/saturated/overflow/subnormal");
+    CHECK_TRUE(scar_core_tsallis15_can_prune_f32(f_inf, 10.0f) == 0 &&
+               scar_core_tsallis15_can_prune_f32(f_nan, 10.0f) == 0 &&
+               scar_core_tsallis15_can_prune_f32(-5.0f, f_nan) == 0 &&
+               scar_core_tsallis15_can_prune_f32(-5.0f, -f_inf) == 0 &&
+               scar_core_tsallis15_can_prune_f32(0.9995f, 1.0f) == 0 &&
+               scar_core_tsallis15_can_prune_f32(0.90f, 1.0f) == 1,
+               "Gate 35: tsallis15_can_prune margin and non-finite guards");
+    {
+        ScarQw4EngineConfig cbad, cout;
+        scar_qw4_default_engine_config(&cbad);
+        cbad.hier_prune = 2;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&cbad, &cout) != 0, "Gate 35: reject hier_prune=2");
+        cbad.hier_prune = -1;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&cbad, &cout) != 0, "Gate 35: reject hier_prune=-1");
+        cbad.hier_prune = 1;
+        CHECK_TRUE(scar_qw4_validate_engine_config(&cbad, &cout) == 0 && cout.hier_prune == 1,
+                   "Gate 35: accept hier_prune=1");
+    }
+
+    const unsigned long pid = (unsigned long)getpid();
+    char p_m[512], p_e[512], p_b[512], p_u[512];
+    CHECK_TRUE(scar_fmt_tmp_path(p_m, sizeof(p_m), "scar_g35_%lu.qw4.scar", pid) == 0 &&
+               scar_fmt_tmp_path(p_e, sizeof(p_e), "scar_g35_%lu.eng.scar", pid) == 0 &&
+               scar_fmt_tmp_path(p_b, sizeof(p_b), "scar_g35_%lu.bpe.scar", pid) == 0 &&
+               scar_fmt_tmp_path(p_u, sizeof(p_u), "scar_g35_%lu.uscar",    pid) == 0,
+               "Gate 35: tmp paths");
+    (void)unlink(p_m); (void)unlink(p_e); (void)unlink(p_b); (void)unlink(p_u);
+    uint64_t chash35 = 0ULL;
+    CHECK_TRUE(scar_test_qw4_build_full_fixture(p_m, p_e, p_b, p_u, &chash35) == 0,
+               "Gate 35: build full fixture");
+
+    /* 2. 0.0-ULP bit-exact memcmp==0 pruned vs unpruned across 3 regimes + cross-load SCARQW4S v2 */
+    const uint32_t V_MAX = 264u;
+    float lg0[264], lg1[264];
+
+    /* Regime A: K=1 single, ring_len=128, coherent 32-slot topic blocks + SCARQW4S v2 cross-load
+     * (so2_phase_dim=0 models the dominant NoPE geometry of Qwen4 hd=256/rot=64 on the d=64 fixture so
+     * sealed blocks have tight radii r_B and Cauchy-Schwarz genuinely prunes; Regimes B & C test rot_dim>0!) */
+    {
+        ScarQw4EngineConfig c0, c1;
+        scar_qw4_default_engine_config(&c0);
+        c0.ring_len = 128u; c0.sink_len = 4u; c0.biorth_slots = 16u;
+        c0.so2_phase_dim = 0u; c0.scache_ring_beta = 4.0f; c0.hier_prune = 0;
+        c1 = c0; c1.hier_prune = 1;
+        ScarQw4CpuEngine *e0 = NULL, *e1 = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &c0, &e0) == 0 &&
+                   scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &c1, &e1) == 0,
+                   "Gate 35A: open single hier 0 & 1");
+        ScarQw4ModelInfo i0, i1;
+        CHECK_TRUE(scar_qw4_cpu_get_info(e0, &i0) == 0 && scar_qw4_cpu_get_info(e1, &i1) == 0 &&
+                   i0.vocab_size <= V_MAX && i0.hier_prune == 0u && i1.hier_prune == 1u &&
+                   scar_qw4_cpu_state_geom_hash(e0) == scar_qw4_cpu_state_geom_hash(e1) &&
+                   scar_qw4_cpu_state_snapshot_bytes(e0) == scar_qw4_cpu_state_snapshot_bytes(e1),
+                   "Gate 35A: zero wire-format change (identical geom_hash & snapshot bytes)");
+        uint64_t tot_pruned = 0ULL;
+        ScarQw4StepMetrics m0, m1;
+        memset(lg0, 0, sizeof(lg0)); memset(lg1, 0, sizeof(lg1));
+        for (uint32_t s = 0u; s < 140u; ++s) {
+            uint32_t blk_id = (s >> 5u) & 3u;
+            uint32_t tok = (blk_id == 0u) ? 7u : ((blk_id == 1u) ? 29u : ((blk_id == 2u) ? 67u : 101u));
+            int need_lg = (s == 95u || s == 139u) ? 1 : 0;
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e0, tok, 0u, need_lg ? lg0 : NULL, &m0) == 0 &&
+                       scar_qw4_cpu_step_token_ex(e1, tok, 0u, need_lg ? lg1 : NULL, &m1) == 0 &&
+                       m0.delta_bytes == 0 && m1.delta_bytes == 0 &&
+                       m0.hier_pruned_blocks == 0u && m0.chosen_token == m1.chosen_token,
+                       "Gate 35A: step exact parity & delta_bytes==0");
+            if (need_lg) {
+                CHECK_TRUE(memcmp(lg0, lg1, (size_t)i0.vocab_size * sizeof(float)) == 0,
+                           "Gate 35A: 0.0-ULP bit-exact logits memcmp==0");
+            }
+            tot_pruned += (uint64_t)m1.hier_pruned_blocks;
+        }
+        CHECK_TRUE(tot_pruned > 0ULL, "Gate 35A: Cauchy-Schwarz genuinely pruned sealed blocks (>0)");
+
+        /* Cross-load SCARQW4S v2 from hier=0 -> hier=1 (triggers lazy rebuild) and hier=1 -> hier=0 */
+        size_t ssz = scar_qw4_cpu_state_snapshot_bytes(e0);
+        uint8_t* snap0 = (uint8_t*)malloc(ssz);
+        uint8_t* snap1 = (uint8_t*)malloc(ssz);
+        size_t w0 = 0u, w1 = 0u;
+        CHECK_TRUE(snap0 && snap1 &&
+                   scar_qw4_cpu_save_state_mem(e0, snap0, ssz, &w0) == 0 && w0 == ssz &&
+                   scar_qw4_cpu_save_state_mem(e1, snap1, ssz, &w1) == 0 && w1 == ssz &&
+                   memcmp(snap0, snap1, ssz) == 0,
+                   "Gate 35A: SCARQW4S snapshots bit-identical between hier=0 and hier=1");
+        CHECK_TRUE(scar_qw4_cpu_reset_state(e1) == 0 &&
+                   scar_qw4_cpu_load_state_mem(e1, snap0, w0, 1) == 0 &&
+                   scar_qw4_cpu_step_token_ex(e0, 29u, 0u, lg0, &m0) == 0 &&
+                   scar_qw4_cpu_step_token_ex(e1, 29u, 0u, lg1, &m1) == 0 &&
+                   memcmp(lg0, lg1, (size_t)i0.vocab_size * sizeof(float)) == 0 &&
+                   m1.delta_bytes == 0,
+                   "Gate 35A: cross-load hier=0->1 lazy rebuild 0.0-ULP exact");
+        free(snap0); free(snap1);
+        scar_qw4_cpu_close(e0); scar_qw4_cpu_close(e1);
+    }
+
+    /* Regime B: ring_fp16 + ring_elastic (non-FIFO elastic evictions & re-seals) */
+    {
+        ScarQw4EngineConfig c0, c1;
+        scar_qw4_default_engine_config(&c0);
+        c0.ring_len = 96u; c0.sink_len = 4u; c0.biorth_slots = 16u;
+        c0.ring_fp16 = 1; c0.ring_elastic = 1; c0.scache_ring_beta = 3.0f; c0.hier_prune = 0;
+        c1 = c0; c1.hier_prune = 1;
+        ScarQw4CpuEngine *e0 = NULL, *e1 = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &c0, &e0) == 0 &&
+                   scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &c1, &e1) == 0,
+                   "Gate 35B: open fp16+elastic hier 0 & 1");
+        ScarQw4ModelInfo i0;
+        CHECK_TRUE(scar_qw4_cpu_get_info(e0, &i0) == 0, "Gate 35B: info");
+        ScarQw4StepMetrics m0, m1;
+        memset(lg0, 0, sizeof(lg0)); memset(lg1, 0, sizeof(lg1));
+        for (uint32_t s = 0u; s < 120u; ++s) {
+            uint32_t tok = 3u + ((s * 11u) % (i0.vocab_size - 6u));
+            int need_lg = (s == 119u) ? 1 : 0;
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e0, tok, 0u, need_lg ? lg0 : NULL, &m0) == 0 &&
+                       scar_qw4_cpu_step_token_ex(e1, tok, 0u, need_lg ? lg1 : NULL, &m1) == 0 &&
+                       m1.delta_bytes == 0,
+                       "Gate 35B: fp16+elastic step");
+        }
+        CHECK_TRUE(memcmp(lg0, lg1, (size_t)i0.vocab_size * sizeof(float)) == 0,
+                   "Gate 35B: ring_fp16 + ring_elastic 0.0-ULP bit-exact memcmp==0");
+        scar_qw4_cpu_close(e0); scar_qw4_cpu_close(e1);
+    }
+
+    /* Regime C: agent-pro (K=5) + ring_fp16 + ring_elastic + kb=2 + SUPERSEDE + CLEAR + FREEZE_ONCE */
+    {
+        ScarQw4EngineConfig c0, c1;
+        scar_qw4_default_engine_config(&c0);
+        c0.ring_len = 160u; c0.sink_len = 4u; c0.biorth_slots = 16u; c0.biorth_buckets = 2u;
+        c0.ring_fp16 = 1; c0.ring_elastic = 1; c0.scache_ring_beta = 3.0f; c0.hier_prune = 0;
+        CHECK_TRUE(scar_qw4_apply_ring_profile(&c0, SCAR_QW4_RING_PROFILE_AGENT_PRO) == 0,
+                   "Gate 35C: apply agent-pro");
+        c1 = c0; c1.hier_prune = 1;
+        ScarQw4CpuEngine *e0 = NULL, *e1 = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &c0, &e0) == 0 &&
+                   scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &c1, &e1) == 0,
+                   "Gate 35C: open agent-pro hier 0 & 1");
+        ScarQw4ModelInfo i0;
+        CHECK_TRUE(scar_qw4_cpu_get_info(e0, &i0) == 0, "Gate 35C: info");
+        ScarQw4StepMetrics m0, m1;
+        memset(lg0, 0, sizeof(lg0)); memset(lg1, 0, sizeof(lg1));
+        CHECK_TRUE(scar_qw4_cpu_bank_set_tag(e0, 1u, 0xA1u, 0) == 0 &&
+                   scar_qw4_cpu_bank_set_tag(e1, 1u, 0xA1u, 0) == 0, "Gate 35C: set tag A1");
+        for (uint32_t s = 0u; s < 110u; ++s) {
+            uint32_t bank = (s < 36u) ? 1u : ((s < 56u) ? 2u : ((s < 76u) ? 3u : 0u));
+            if (s == 36u) {
+                CHECK_TRUE(scar_qw4_cpu_bank_set_tag(e0, 1u, 0xA1u, 1) == 0 &&
+                           scar_qw4_cpu_bank_set_tag(e1, 1u, 0xA1u, 1) == 0, "Gate 35C: supersede A1");
+            }
+            if (s == 56u) {
+                CHECK_TRUE(scar_qw4_cpu_bank_clear_mask(e0, 1u << 2) == 0 &&
+                           scar_qw4_cpu_bank_clear_mask(e1, 1u << 2) == 0, "Gate 35C: clear bank 2");
+            }
+            uint32_t tok = 5u + ((s * 13u) % (i0.vocab_size - 8u));
+            uint32_t sf  = bank << SCAR_QW4_STEP_ROUTE_SHIFT;
+            int need_lg  = (s == 109u) ? 1 : 0;
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e0, tok, sf, need_lg ? lg0 : NULL, &m0) == 0 &&
+                       scar_qw4_cpu_step_token_ex(e1, tok, sf, need_lg ? lg1 : NULL, &m1) == 0 &&
+                       m1.delta_bytes == 0,
+                       "Gate 35C: agent-pro step");
+        }
+        CHECK_TRUE(memcmp(lg0, lg1, (size_t)i0.vocab_size * sizeof(float)) == 0,
+                   "Gate 35C: agent-pro + SUPERSEDE + CLEAR + FREEZE_ONCE 0.0-ULP memcmp==0");
+        scar_qw4_cpu_close(e0); scar_qw4_cpu_close(e1);
+    }
+
+    /* Regime D (R1-P0 regression): non-multiple-of-32 ring_len=48 (tail slots 32..47 have blk == n_hier_blk!) */
+    {
+        ScarQw4EngineConfig c0, c1;
+        scar_qw4_default_engine_config(&c0);
+        c0.ring_len = 48u; c0.sink_len = 2u; c0.biorth_slots = 8u;
+        c0.so2_phase_dim = 0u; c0.scache_ring_beta = 4.0f; c0.hier_prune = 0;
+        c1 = c0; c1.hier_prune = 1;
+        ScarQw4CpuEngine *e0 = NULL, *e1 = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &c0, &e0) == 0 &&
+                   scar_qw4_cpu_open(p_m, p_e, p_b, NULL, &c1, &e1) == 0,
+                   "Gate 35D: open non-mult32 ring_len=48 hier 0 & 1");
+        ScarQw4ModelInfo i0;
+        CHECK_TRUE(scar_qw4_cpu_get_info(e0, &i0) == 0, "Gate 35D: info");
+        ScarQw4StepMetrics m0, m1;
+        memset(lg0, 0, sizeof(lg0)); memset(lg1, 0, sizeof(lg1));
+        for (uint32_t s = 0u; s < 64u; ++s) {
+            uint32_t tok = (s < 32u) ? 7u : 101u;
+            int need_lg = (s == 47u || s == 63u) ? 1 : 0;
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(e0, tok, 0u, need_lg ? lg0 : NULL, &m0) == 0 &&
+                       scar_qw4_cpu_step_token_ex(e1, tok, 0u, need_lg ? lg1 : NULL, &m1) == 0 &&
+                       m1.delta_bytes == 0,
+                       "Gate 35D: non-mult32 ring_len=48 step");
+            if (need_lg) {
+                CHECK_TRUE(memcmp(lg0, lg1, (size_t)i0.vocab_size * sizeof(float)) == 0,
+                           "Gate 35D: non-mult32 ring_len=48 0.0-ULP memcmp==0");
+            }
+        }
+        scar_qw4_cpu_close(e0); scar_qw4_cpu_close(e1);
+    }
+
+    (void)unlink(p_m); (void)unlink(p_e); (void)unlink(p_b); (void)unlink(p_u);
+    printf("[PASS] Gate 35: Wave 2D-4 2-Level MasterCtrlRing Cauchy-Schwarz 0.0-ULP Exact Pruning & Cross-Load\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -15964,6 +16182,7 @@ int main(void) {
     if (test_gate32_wave2d1_profiles_routing_and_v2_prefix_cache() != 0) return 1;
     if (test_gate33_wave2d2_agent_pro_supersede_ring_fp16_and_v3_prefix_cache() != 0) return 1;
     if (test_gate34_wave2d3_elastic_biorth_m8_reactive_brake() != 0) return 1;
-    printf("=== ALL 34 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate35_wave2d4_hier_prune_exact() != 0) return 1;
+    printf("=== ALL 35 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

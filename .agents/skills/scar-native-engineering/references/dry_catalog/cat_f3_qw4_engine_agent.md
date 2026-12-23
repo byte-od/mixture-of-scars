@@ -1,6 +1,6 @@
 # Categoria F3 — Motor Qwen4-SCache (`scar_qw4_engine.h`, `scar_qw4_internal.h`), Camada Agêntica (`scar_qw4_agent.h`) & Ferramentas
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`153` Estado 1 + `19` Estado 2 = `172` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`156` Estado 1 + `19` Estado 2 = `175` símbolos (`0` Estado 3)**
 
 ## Categoria F3 — Motor Qwen4-SCache (`scar_qw4_engine.h`, `scar_qw4_internal.h`), Camada Agêntica (`scar_qw4_agent.h`) & Ferramentas
 
@@ -160,6 +160,9 @@
 | `SCAR_QW4_THINK_CLOSE_MAX_TOKS` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Teto canônico `16u` de tokens injetados ao fechar `</think>\n\n` (`scar_qw4_agent.h` + `serve` + `infer` + Gate 34, Wave 2D-3) |
 | `scar_qw4_init_gpu_sample_params` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Construtor único de `ScarGpuQw4SampleParams` (incl. `auto_cap_gain` + detecção reativa de ciclo; `scar_qw4_metal.mm` + `scar_qw4_cuda.cu`, Wave 2D-3) |
 | `scar_qw4_live_think_router_force_close_think` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Injetor determinístico de `</think>\n\n` (fallback `</think>`) com `max_emit_toks` + `batch_uscar_hits` + reset `recent_tokens` (`serve` + `infer` + Gate 34, Wave 2D-3) |
+| `scar_qw4_hier_invalidate_bank_host` | `native/include/scar_qw4_internal.h` | C11 / C++20 | Invalidador O(1) de bolas `MasterCtrlRing` sobrepostas a um banco em `bank_clear_mask`/`bank_set_tag` (`C99` + `Metal UMA`, Wave 2D-4) |
+| `scar_qw4_hier_seal_block_host` | `native/include/scar_qw4_internal.h` | C11 / C++20 | Selador exato FP64 de bloco 32-slots `MasterCtrlRing` com guarda `ring_fp16` (`scar_qw4_internal.h` + `C99`, Wave 2D-4) |
+| `scar_qw4_hier_rebuild_all_host` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Reconstrutor lazy pós-`load_state` zerando resíduos `EPHEMERAL` e selando blocos cheios (`C99` + `Metal` + `CUDA`, Wave 2D-4) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

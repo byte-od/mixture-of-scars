@@ -322,6 +322,7 @@ static void qw4_print_usage(void) {
         "  --ring-profile <mode>    ScarRingBank profile: single|think|agent|agent-pro (default: single)\n"
         "  --ring-fp16              Store SCache Ring K/V in 2^E-equilibrated FP16 (-50%% ring RAM/BW)\n"
         "  --ring-elastic           Enable 2-Zone Elastic Bank-0 retention (protected 25%% tail + attn head)\n"
+        "  --hier-prune             Enable 2-Level MasterCtrlRing exact 0.0-ULP Cauchy-Schwarz block pruning\n"
         "  --biorth-slots <u32>     Per-KV-head BiorthogonalDualWheel total slots in [4,512] (default: 256)\n"
         "  --biorth-buckets <1|2|4> Walsh-Rademacher orthogonal Biorth buckets (default: 1)\n"
         "  --sink-len <u32>         Pinned attention sink slots in [0,8] (default: 4)\n"
@@ -736,9 +737,9 @@ int main(int argc, char** argv) {
         uint32_t lcs_self = (half_g > 0u)
             ? scar_forensic_longest_common_substring_c99(gen_audit, half_g, gen_audit + half_g, gen_audit_len - half_g)
             : 0u;
-        printf("\n[scar-qw4-infer] done delta_bytes=%lld support=%u max_prob=%.4f m8=%.4f uscar_hits=%u lcs_prompt=%u lcs_self=%u prefill_tok=%zu prefill_ms=%.1f prefill_tps=%.2f",
+        printf("\n[scar-qw4-infer] done delta_bytes=%lld support=%u max_prob=%.4f m8=%.4f pruned=%u uscar_hits=%u lcs_prompt=%u lcs_self=%u prefill_tok=%zu prefill_ms=%.1f prefill_tps=%.2f",
                (long long)last_m.delta_bytes, last_m.support_size, last_m.max_prob, last_m.cap_margin_m8,
-               last_m.uscar_hits, lcs_prompt, lcs_self, prompt_len, prefill_ms, prefill_tps);
+               last_m.hier_pruned_blocks, last_m.uscar_hits, lcs_prompt, lcs_self, prompt_len, prefill_ms, prefill_tps);
 #ifdef SCAR_HAS_METAL
         if (te.use_metal) qw4_print_metal_lru_suffix(te.mtl_eng);
 #endif

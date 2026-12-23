@@ -1565,6 +1565,40 @@ int scar_phys_scache_recall_partial_uscar_f32(
     float* out_reconstructed_c
 );
 
+/* Wave 2D-4 DRY Synergy: Exact 0.0-ULP Cauchy-Schwarz sealed block pruning over ScarPhysicalSCacheO1
+ * (zero struct ABI change to ScarPhysicalSCacheO1; automatic staleness rejection via snapshot metadata). */
+typedef struct {
+    float    r_ball;
+    float    c_norm;
+    uint32_t valid;
+    uint32_t slot_lo;
+    uint32_t slot_hi;
+    uint32_t snap_channels;
+    uint32_t snap_slots;
+    uint32_t pad0;
+    uint64_t snap_anomalies;
+} ScarPhysCsBall;
+
+int scar_phys_scache_build_cs_balls(
+    const ScarPhysicalSCacheO1* sc,
+    uint32_t block_size,
+    ScarPhysCsBall* out_balls,
+    float* out_centroids,          /* [max_blocks, sc->cfg.channels] row-major */
+    uint32_t max_blocks,
+    uint32_t* out_num_blocks
+);
+
+int scar_phys_scache_recall_full_tsallis15_pruned_f32(
+    ScarPhysicalSCacheO1* sc,
+    const float* cue_c,
+    float beta,
+    const ScarPhysCsBall* balls_opt,
+    const float* centroids_opt,
+    uint32_t num_blocks,
+    float* out_reconstructed_c,
+    uint32_t* out_pruned_blocks_opt
+);
+
 /* ============================================================================
  * 7. Bifurcated Fail-Safe Behrens-Scharf & GoldenSlice Projector (MIG-06, Quebra 2)
  * ============================================================================ */

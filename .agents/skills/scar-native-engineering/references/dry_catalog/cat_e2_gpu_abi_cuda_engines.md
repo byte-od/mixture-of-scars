@@ -1,6 +1,6 @@
 # Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`79` Estado 1 + `30` Estado 2 = `109` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`79` Estado 1 + `32` Estado 2 = `111` símbolos (`0` Estado 3)**
 
 ## Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
@@ -120,6 +120,8 @@
 | `qw4_cu_ring_load_f32` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (leitor unificado FP32/FP16 `2^E` de `ring_k`/`ring_v`, local em `scar_qw4_cuda.cu`, Wave 2D-2) |
 | `qw4_cu_zero_ring_slots` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (zerador cooperativo 256T FP32/FP16 + `n_aux_rows` compartilhado por `bank_clear` e `bank_compact_tag`, `3×` local em `scar_qw4_cuda.cu`, Wave 2D-2) |
 | `qw4_cu_upload_bank_specs_async` | `native/src/cuda/scar_qw4_cuda.cu` | Já em `scar_qw4_cuda.cu` (upload assíncrono único `cfg.ring_banks -> d_sc_meta_buf` em `open` + `reset_state`, Wave 2D-0) |
+| `qw4_cu_hier_invalidate_bank_dev` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (invalidador cooperativo 256T de bolas `MasterCtrlRing` compartilhado por `bank_clear` e `bank_compact_tag`, 1-TU local em `scar_qw4_cuda.cu`, Wave 2D-4) |
+| `qw4_cu_ring_slot_score_warp` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (score warp 2^E FP32/FP16 em `.shared` puro compartilhado por Stage 1 & Stage 2 de `k_qw4_scache_mh_recall`, 1-TU local em `scar_qw4_cuda.cu`, Wave 2D-4) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

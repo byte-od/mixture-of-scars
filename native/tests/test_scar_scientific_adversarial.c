@@ -9209,6 +9209,128 @@ static int test_t24_sc2dscar_v2_extended_encoder(void) {
     return 0;
 }
 
+/* ============================================================================
+ * T25: Wave 2D-4 DRY Synergy — ScarPhysicalSCacheO1 Exact 0.0-ULP Cauchy-Schwarz Pruning
+ * ============================================================================ */
+static int test_t25_phys_scache_cs_pruning(void) {
+    const uint32_t C = 32u;
+    const uint32_t M = 64u;
+    const uint32_t BLK = 8u;
+    ScarPhysicalSCacheConfig cfg;
+    scar_phys_scache_default_config(&cfg, C, M);
+    cfg.grassmann_merge_cos = 0.9999f; /* Keep distinct anomaly clusters in separate slots */
+    cfg.warmup_steps = 8u;
+
+    ScarPhysicalSCacheO1 sc;
+    CHECK(scar_phys_scache_init(&sc, &cfg) == 0, "T25 phys_scache_init");
+    const size_t init_bytes = scar_phys_scache_physical_bytes(&sc);
+    CHECK(init_bytes > 0u, "T25 init_bytes > 0");
+
+    /* Calm LIGO-scale warmup (1e-26) so 1e-22, 1.0, and 1e+20 anomalies are ALL captured! */
+    float frame[32];
+    for (uint32_t t = 0u; t < 10u; ++t) {
+        for (uint32_t c = 0u; c < C; ++c) frame[c] = 1.0e-26f * sinf(0.3f * (float)(t + c));
+        (void)scar_phys_scache_ingest_f32(&sc, frame, (int64_t)t, NULL);
+    }
+
+    /* Ingest 48 anomalies grouped into 6 physical regime clusters across 42+ decades (1e-22 .. 1e+20),
+     * planting an orthogonal needle at a==44 inside block 5 (forcing block 5 radius to expand: 0 false negatives!) */
+    float needle[32];
+    for (uint32_t c = 0u; c < C; ++c) {
+        needle[c] = (c < 4u) ? ((c & 1u) ? -1.0e+20f : 1.0e+20f) : 0.0f;
+    }
+    for (uint32_t a = 0u; a < 48u; ++a) {
+        float scale = (a < 16u) ? 1.0e-22f : ((a < 32u) ? 1.0f : 1.0e+20f);
+        if (a == 44u) {
+            memcpy(frame, needle, sizeof(needle));
+        } else {
+            uint32_t cl  = a / BLK;
+            uint32_t loc = a % BLK;
+            uint32_t ch0 = 4u + (cl * 4u) % (C - 4u);
+            uint32_t ch1 = 4u + ((cl * 4u + 1u + (loc % 3u)) % (C - 4u));
+            for (uint32_t c = 0u; c < C; ++c) frame[c] = 0.0f;
+            frame[ch0] = scale;
+            frame[ch1] = scale * (0.04f * (float)(loc + 1u));
+        }
+        (void)scar_phys_scache_ingest_f32(&sc, frame, (int64_t)(100u + a), NULL);
+    }
+    CHECK(sc.anomalies_captured == 48u, "T25 all 48 multi-decade anomalies captured");
+    CHECK(scar_phys_scache_physical_bytes(&sc) == init_bytes, "T25 delta_bytes == 0 after ingest");
+
+    ScarPhysCsBall balls[16];
+    float centroids[16 * 32];
+    uint32_t n_blk = 0u;
+    CHECK(scar_phys_scache_build_cs_balls(&sc, BLK, balls, centroids, 16u, &n_blk) == 0 && n_blk == 8u,
+          "T25 build_cs_balls ok (8 blocks)");
+
+    /* (a) General query matching cluster 0 at beta=8.0f: 0.0-ULP memcmp==0 & pruned_blocks > 0 */
+    float cue[32], rec_ref[32], rec_pr[32];
+    memset(cue, 0, sizeof(cue));
+    cue[4u] = 1.0e+15f; cue[5u] = 0.08e+15f;
+    uint32_t pruned = 0u;
+    CHECK(scar_phys_scache_recall_full_tsallis15_pruned_f32(&sc, cue, 8.0f, NULL, NULL, 0u, rec_ref, NULL) == 0 &&
+          scar_phys_scache_recall_full_tsallis15_pruned_f32(&sc, cue, 8.0f, balls, centroids, n_blk, rec_pr, &pruned) == 0 &&
+          memcmp(rec_ref, rec_pr, sizeof(rec_ref)) == 0 &&
+          pruned > 0u,
+          "T25(a) 0.0-ULP bit-exact memcmp==0 pruned vs unpruned with pruned_blocks > 0");
+
+    /* (b) Needle-in-far-block query: zero false-negative pruning & 0.0-ULP memcmp==0 */
+    uint32_t pruned_n = 0u;
+    CHECK(scar_phys_scache_recall_full_tsallis15_pruned_f32(&sc, needle, 8.0f, NULL, NULL, 0u, rec_ref, NULL) == 0 &&
+          scar_phys_scache_recall_full_tsallis15_pruned_f32(&sc, needle, 8.0f, balls, centroids, n_blk, rec_pr, &pruned_n) == 0 &&
+          memcmp(rec_ref, rec_pr, sizeof(rec_ref)) == 0 &&
+          pruned_n > 0u && fabsf(rec_pr[0] - 1.0e+20f) <= 1.0e+18f,
+          "T25(b) needle-in-far-block zero false negatives & 0.0-ULP exact");
+
+    /* (b2) R1-P1/P2 adversarial: NaN/Inf corrupted centroids_opt (zero false-negative pruning) & UINT32_MAX block_size */
+    {
+        float bad_cent[16 * 32];
+        memcpy(bad_cent, centroids, sizeof(bad_cent));
+        bad_cent[5u * C + 0u] = (float)NAN;
+        bad_cent[5u * C + 1u] = (float)INFINITY;
+        uint32_t pruned_bad = 0u;
+        CHECK(scar_phys_scache_recall_full_tsallis15_pruned_f32(&sc, needle, 8.0f, NULL, NULL, 0u, rec_ref, NULL) == 0 &&
+              scar_phys_scache_recall_full_tsallis15_pruned_f32(&sc, needle, 8.0f, balls, bad_cent, n_blk, rec_pr, &pruned_bad) == 0 &&
+              memcmp(rec_ref, rec_pr, sizeof(rec_ref)) == 0 &&
+              fabsf(rec_pr[0] - 1.0e+20f) <= 1.0e+18f,
+              "T25(b2) NaN/Inf corrupted centroids_opt never false-negative prunes needle (0.0-ULP)");
+        ScarPhysCsBall one_ball[1];
+        float one_cent[32];
+        uint32_t nb_max = 0u;
+        CHECK(scar_phys_scache_build_cs_balls(&sc, UINT32_MAX, one_ball, one_cent, 1u, &nb_max) == 0 &&
+              nb_max == 1u && one_ball[0].slot_lo == 0u && one_ball[0].slot_hi == M,
+              "T25(b2) UINT32_MAX block_size wrap-safe -> n_blk==1");
+    }
+
+    /* (c) Stale ball auto-rejection after 1 new anomaly mutation */
+    memset(frame, 0, sizeof(frame));
+    frame[5u] = 5.0e+24f;
+    (void)scar_phys_scache_ingest_f32(&sc, frame, 999, NULL);
+    CHECK(sc.anomalies_captured == 49u, "T25(c) staleness mutation captured");
+    uint32_t pruned_stale = 99u;
+    CHECK(scar_phys_scache_recall_full_tsallis15_pruned_f32(&sc, cue, 8.0f, NULL, NULL, 0u, rec_ref, NULL) == 0 &&
+          scar_phys_scache_recall_full_tsallis15_pruned_f32(&sc, cue, 8.0f, balls, centroids, n_blk, rec_pr, &pruned_stale) == 0 &&
+          pruned_stale == 0u &&
+          memcmp(rec_ref, rec_pr, sizeof(rec_ref)) == 0,
+          "T25(c) stale balls auto-rejected fail-closed with 0.0-ULP parity");
+
+    /* (d) Adversarial NaN / Inf / all-zero cue & invalid beta fail-closed */
+    float bad_cue[32];
+    for (uint32_t c = 0u; c < C; ++c) bad_cue[c] = (c == 0u) ? (float)NAN : 0.0f;
+    CHECK(scar_phys_scache_recall_full_tsallis15_pruned_f32(&sc, bad_cue, 4.0f, balls, centroids, n_blk, rec_pr, &pruned) == 0 &&
+          rec_pr[0] == 0.0f && pruned == 0u,
+          "T25(d) NaN-only cue returns exact 0x00 vacuum abstention");
+    CHECK(scar_phys_scache_recall_full_tsallis15_pruned_f32(&sc, cue, 0.0f, balls, centroids, n_blk, rec_pr, &pruned) != 0 &&
+          scar_phys_scache_recall_full_tsallis15_pruned_f32(&sc, cue, (float)NAN, balls, centroids, n_blk, rec_pr, &pruned) != 0 &&
+          scar_phys_scache_recall_full_tsallis15_pruned_f32(&sc, cue, (float)INFINITY, balls, centroids, n_blk, rec_pr, &pruned) != 0,
+          "T25(d) invalid beta (0/NaN/Inf) rejected fail-closed");
+    CHECK(scar_phys_scache_physical_bytes(&sc) == init_bytes, "T25 final delta_bytes == 0");
+
+    scar_phys_scache_free(&sc);
+    printf("[PASS] T25: Wave 2D-4 ScarPhysicalSCacheO1 Exact 0.0-ULP Cauchy-Schwarz Pruning & Staleness Guard\n");
+    return 0;
+}
+
 int main(void) {
 #if defined(SCAR_HAS_METAL) && SCAR_HAS_METAL
     if (!scar_metal_is_available()) {
@@ -9245,6 +9367,7 @@ int main(void) {
     if (test_t22_upgrades_ab_nan3d_and_blkmean() != 0) return 1;
     if (test_t23_sc2dscar_v2_extended_modes() != 0) return 1;
     if (test_t24_sc2dscar_v2_extended_encoder() != 0) return 1;
-    printf("=== ALL 24 ADVERSARIAL GATES PASSED (%d assertions, 0 failures) ===\n", g_checks_passed);
+    if (test_t25_phys_scache_cs_pruning() != 0) return 1;
+    printf("=== ALL 25 ADVERSARIAL GATES PASSED (%d assertions, 0 failures) ===\n", g_checks_passed);
     return 0;
 }

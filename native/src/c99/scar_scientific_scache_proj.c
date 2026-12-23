@@ -1176,6 +1176,297 @@ int scar_phys_scache_recall_partial_f32(
     );
 }
 
+/* Wave 2D-4 DRY Synergy: Exact 2^E-unitized FP16 slot mantissa helper (scale-invariant across 1e-300..1e+300). */
+static int scar_phys_slot_unit_f32(const ScarPhysicalSCacheO1* sc, uint32_t m, float* out_u) {
+    const uint32_t C = sc->cfg.channels;
+    const uint16_t* s_f16 = sc->slot_vals_f16 + (size_t)m * (size_t)C;
+    double n2 = 0.0;
+    for (uint32_t c = 0u; c < C; ++c) {
+        double v = (double)scar_f16_bits_to_f32(s_f16[c]);
+        n2 += v * v;
+    }
+    if (!(n2 > 0.0) || !scar_isfinite_f64(n2)) {
+        memset(out_u, 0, (size_t)C * sizeof(float));
+        return 0;
+    }
+    double inv_n = 1.0 / sqrt(n2);
+    for (uint32_t c = 0u; c < C; ++c) {
+        out_u[c] = (float)((double)scar_f16_bits_to_f32(s_f16[c]) * inv_n);
+    }
+    return 1;
+}
+
+int scar_phys_scache_build_cs_balls(
+    const ScarPhysicalSCacheO1* sc,
+    uint32_t block_size,
+    ScarPhysCsBall* out_balls,
+    float* out_centroids,
+    uint32_t max_blocks,
+    uint32_t* out_num_blocks
+) {
+    if (out_num_blocks != NULL) *out_num_blocks = 0u;
+    if (sc == NULL || sc->arena_ptr == NULL || block_size == 0u ||
+        out_balls == NULL || out_centroids == NULL || out_num_blocks == NULL) {
+        return -1;
+    }
+    const uint32_t C = sc->cfg.channels;
+    const uint32_t M = sc->cfg.num_slots;
+    if (C == 0u || M == 0u) return -1;
+    const uint32_t n_blk = 1u + (M - 1u) / block_size;
+    if (n_blk == 0u || n_blk > max_blocks) return -1;
+    size_t cent_bytes = 0u;
+    if (scar_checked_mul3_sz((size_t)n_blk, (size_t)C, sizeof(float), &cent_bytes) != 0) return -1;
+
+    memset(out_balls, 0, (size_t)n_blk * sizeof(ScarPhysCsBall));
+    memset(out_centroids, 0, cent_bytes);
+
+    float  u_stack[256];
+    double c_stack[256];
+    float*  u_buf = (C <= 256u) ? u_stack : (float*)malloc((size_t)C * sizeof(float));
+    double* c_acc = (C <= 256u) ? c_stack : (double*)malloc((size_t)C * sizeof(double));
+    if (u_buf == NULL || c_acc == NULL) {
+        if (C > 256u) { free(u_buf); free(c_acc); }
+        return -1;
+    }
+
+    for (uint32_t b = 0u; b < n_blk; ++b) {
+        const uint32_t lo = b * block_size;
+        const uint32_t hi = (block_size <= M - lo) ? (lo + block_size) : M;
+        ScarPhysCsBall* ball = &out_balls[b];
+        float* c_dst = out_centroids + (size_t)b * (size_t)C;
+        ball->slot_lo        = lo;
+        ball->slot_hi        = hi;
+        ball->snap_channels  = C;
+        ball->snap_slots     = M;
+        ball->snap_anomalies = sc->anomalies_captured;
+        ball->valid          = 0u;
+
+        memset(c_acc, 0, (size_t)C * sizeof(double));
+        uint32_t cnt = 0u;
+        for (uint32_t m = lo; m < hi; ++m) {
+            if (sc->slot_hits[m] == 0u) continue;
+            if (!scar_phys_slot_unit_f32(sc, m, u_buf)) continue;
+            for (uint32_t c = 0u; c < C; ++c) c_acc[c] += (double)u_buf[c];
+            cnt++;
+        }
+        if (cnt == 0u) continue;
+
+        const double inv_cnt = 1.0 / (double)cnt;
+        double c_n2 = 0.0;
+        int ok = 1;
+        for (uint32_t c = 0u; c < C; ++c) {
+            float cf = (float)(c_acc[c] * inv_cnt);
+            if (!scar_isfinite_f32(cf)) { ok = 0; break; }
+            c_dst[c] = cf;
+            c_n2 += (double)cf * (double)cf;
+        }
+        if (!ok) continue;
+        float c_norm = (float)sqrt(c_n2);
+        if (!scar_isfinite_f32(c_norm)) continue;
+
+        double max_r2 = 0.0;
+        for (uint32_t m = lo; m < hi; ++m) {
+            if (sc->slot_hits[m] == 0u) continue;
+            if (!scar_phys_slot_unit_f32(sc, m, u_buf)) continue;
+            double d2 = 0.0;
+            for (uint32_t c = 0u; c < C; ++c) {
+                double diff = (double)u_buf[c] - (double)c_dst[c];
+                d2 += diff * diff;
+            }
+            if (d2 > max_r2) max_r2 = d2;
+        }
+        float r_ball = (float)sqrt(max_r2);
+        if (!scar_isfinite_f32(r_ball)) continue;
+
+        ball->r_ball = r_ball;
+        ball->c_norm = c_norm;
+        ball->valid  = 1u;
+    }
+
+    if (C > 256u) { free(u_buf); free(c_acc); }
+    *out_num_blocks = n_blk;
+    return 0;
+}
+
+int scar_phys_scache_recall_full_tsallis15_pruned_f32(
+    ScarPhysicalSCacheO1* sc,
+    const float* cue_c,
+    float beta,
+    const ScarPhysCsBall* balls_opt,
+    const float* centroids_opt,
+    uint32_t num_blocks,
+    float* out_reconstructed_c,
+    uint32_t* out_pruned_blocks_opt
+) {
+    if (out_pruned_blocks_opt != NULL) *out_pruned_blocks_opt = 0u;
+    if (sc == NULL || sc->arena_ptr == NULL || cue_c == NULL || out_reconstructed_c == NULL) return -1;
+    if (!scar_isfinite_f32(beta) || !(beta > 0.0f)) return -1;
+    const uint32_t C = sc->cfg.channels;
+    const uint32_t M = sc->cfg.num_slots;
+    if (C == 0u || M == 0u) return -1;
+    memset(out_reconstructed_c, 0, (size_t)C * sizeof(float));
+
+    /* Strictly 0-malloc partition inside pre-allocated sc->recall_scratch (delta_bytes == 0!) */
+    const size_t tail_off = (size_t)M * (size_t)M + (size_t)M + (size_t)M * (size_t)C;
+    double* cue_d    = sc->recall_scratch + tail_off;                          /* [C] */
+    float*  q_unit   = (float*)(sc->recall_scratch + tail_off + (size_t)C);    /* [C] (2*C floats available!) */
+    float*  u_slot   = q_unit + (size_t)C;                                     /* [C] */
+    double* rec_acc  = sc->recall_scratch + tail_off + 2u * (size_t)C;         /* [C] */
+    int32_t* slot_bk = (int32_t*)(sc->recall_scratch + tail_off + 4u * (size_t)C);               /* [M] */
+    uint8_t* bk_elig = (uint8_t*)(sc->recall_scratch + tail_off + 4u * (size_t)C + (size_t)M);   /* [M] */
+    uint8_t* bk_prun = (uint8_t*)(sc->recall_scratch + tail_off + 4u * (size_t)C + 2u * (size_t)M); /* [M] */
+    float* ts_scores = (float*)(sc->recall_scratch + tail_off + 4u * (size_t)C + 3u * (size_t)M);/* [M] */
+    float* ts_probs  = ts_scores + (size_t)M;                                  /* [M] */
+    double* bk_dc    = sc->recall_scratch + tail_off + 4u * (size_t)C + 4u * (size_t)M; /* [M] cached q . c_b */
+
+    for (uint32_t c = 0u; c < C; ++c) cue_d[c] = (double)scar_sanitize_f32(cue_c[c]);
+    if (!scar_phys_unitize_2e_f64(cue_d, C, cue_d)) {
+        return 0; /* All-zero / NaN cue -> epistemic 0x00 vacuum abstention */
+    }
+    double q_n2 = 0.0;
+    for (uint32_t c = 0u; c < C; ++c) {
+        q_unit[c] = (float)cue_d[c];
+        q_n2 += (double)q_unit[c] * (double)q_unit[c];
+    }
+    float q_norm = (float)sqrt(q_n2);
+    if (!scar_isfinite_f32(q_norm) || !(q_norm > 0.0f)) return 0;
+
+    uint32_t n_act = 0u;
+    for (uint32_t m = 0u; m < M; ++m) {
+        slot_bk[m] = -1;
+        if (sc->slot_hits[m] > 0u) n_act++;
+    }
+    if (n_act == 0u) return 0;
+
+    /* Fail-closed staleness & disjointness validation on optional Cauchy-Schwarz balls */
+    uint32_t n_elig = 0u;
+    uint32_t last_elig = 0u;
+    if (balls_opt != NULL && centroids_opt != NULL && num_blocks > 0u && num_blocks <= M) {
+        memset(bk_elig, 0, num_blocks);
+        memset(bk_prun, 0, num_blocks);
+        int overlap = 0;
+        uint32_t covered_act = 0u;
+        for (uint32_t b = 0u; b < num_blocks; ++b) {
+            const ScarPhysCsBall* bl = &balls_opt[b];
+            if (bl->valid != 1u ||
+                bl->snap_anomalies != sc->anomalies_captured ||
+                bl->snap_channels != C ||
+                bl->snap_slots != M ||
+                bl->slot_lo >= bl->slot_hi || bl->slot_hi > M) {
+                continue;
+            }
+            uint32_t blk_act = 0u;
+            for (uint32_t m = bl->slot_lo; m < bl->slot_hi; ++m) {
+                if (slot_bk[m] != -1) { overlap = 1; break; }
+                slot_bk[m] = (int32_t)b;
+                if (sc->slot_hits[m] > 0u) {
+                    blk_act++;
+                    covered_act++;
+                }
+            }
+            if (overlap) break;
+            if (blk_act == 0u) continue;
+            bk_elig[b] = 1u;
+            last_elig  = b;
+            n_elig++;
+        }
+        if (overlap) {
+            n_elig = 0u;
+        } else if (n_elig > 0u) {
+            /* Compute q_unit . c_b once for all eligible blocks; when all active slots are covered,
+             * seed S_eval with the strongest finite centroid match (tightest tau_sub, 0.0-ULP exact). */
+            uint32_t seed_blk = last_elig;
+            double best_dc = -1.0e300;
+            for (uint32_t b = 0u; b < num_blocks; ++b) {
+                if (!bk_elig[b]) continue;
+                const float* cb = centroids_opt + (size_t)b * (size_t)C;
+                double dc = 0.0;
+                for (uint32_t c = 0u; c < C; ++c) dc += (double)q_unit[c] * (double)cb[c];
+                bk_dc[b] = dc;
+                if (covered_act == n_act && scar_isfinite_f64(dc) && dc > best_dc) {
+                    best_dc  = dc;
+                    seed_blk = b;
+                }
+            }
+            if (covered_act == n_act) {
+                bk_elig[seed_blk] = 0u;
+                n_elig--;
+            }
+        }
+    }
+
+    /* Stage 1: Exact scores on S_eval (slots outside eligible balls) */
+    float zmax_eval = -SCAR_FLT_MAX_F32;
+    for (uint32_t m = 0u; m < M; ++m) {
+        ts_scores[m] = -SCAR_FLT_MAX_F32;
+        if (sc->slot_hits[m] == 0u) continue;
+        int32_t sb = slot_bk[m];
+        if (n_elig > 0u && sb >= 0 && bk_elig[sb]) continue;
+        if (!scar_phys_slot_unit_f32(sc, m, u_slot)) continue;
+        double dot = 0.0;
+        for (uint32_t c = 0u; c < C; ++c) dot += (double)q_unit[c] * (double)u_slot[c];
+        float sc_v = scar_clamp_f64_to_f32((double)beta * dot);
+        ts_scores[m] = sc_v;
+        if (sc_v > zmax_eval) zmax_eval = sc_v;
+    }
+
+    uint32_t pruned_cnt = 0u;
+    int need_stage2_bisect = 1;
+    if (n_elig > 0u) {
+        if (scar_isfinite_f32(zmax_eval) && zmax_eval > -SCAR_CS_SAT_CEIL_F32) {
+            float tau_sub = 0.0f;
+            scar_tsallis15_probs_f32(ts_scores, ts_probs, &tau_sub, (int)M);
+            for (uint32_t b = 0u; b < num_blocks; ++b) {
+                if (!bk_elig[b]) continue;
+                double dc = bk_dc[b];
+                if (!scar_isfinite_f64(dc)) continue;
+                float ub = scar_core_cs_ball_upper_bound_f32(
+                    scar_clamp_f64_to_f32(dc), q_norm, balls_opt[b].r_ball,
+                    0.0f, 0.0f, balls_opt[b].c_norm, beta);
+                if (scar_core_tsallis15_can_prune_f32(ub, tau_sub)) {
+                    bk_prun[b] = 1u;
+                    pruned_cnt++;
+                }
+            }
+            if (pruned_cnt == n_elig) {
+                need_stage2_bisect = 0; /* All eligible balls pruned -> Stage-1 ts_probs is 0.0-ULP exact! */
+            }
+        }
+        if (pruned_cnt < n_elig) {
+            for (uint32_t m = 0u; m < M; ++m) {
+                if (sc->slot_hits[m] == 0u) continue;
+                int32_t sb = slot_bk[m];
+                if (sb < 0 || !bk_elig[sb] || bk_prun[sb]) continue;
+                if (!scar_phys_slot_unit_f32(sc, m, u_slot)) continue;
+                double dot = 0.0;
+                for (uint32_t c = 0u; c < C; ++c) dot += (double)q_unit[c] * (double)u_slot[c];
+                ts_scores[m] = scar_clamp_f64_to_f32((double)beta * dot);
+            }
+        }
+    }
+    if (need_stage2_bisect) {
+        scar_tsallis15_probs_f32(ts_scores, ts_probs, NULL, (int)M);
+    }
+
+    memset(rec_acc, 0, (size_t)C * sizeof(double));
+    for (uint32_t m = 0u; m < M; ++m) {
+        if (sc->slot_hits[m] == 0u) continue;
+        float pr = ts_probs[m];
+        if (!(pr > 0.0f)) continue;
+        int exp_i = (int)sc->slot_exp2[m];
+        const uint16_t* s_f16 = sc->slot_vals_f16 + (size_t)m * (size_t)C;
+        for (uint32_t c = 0u; c < C; ++c) {
+            double v = ldexp((double)scar_f16_bits_to_f32(s_f16[c]), exp_i);
+            rec_acc[c] = scar_clamp_f64_1e150(rec_acc[c] + (double)pr * v);
+        }
+    }
+    for (uint32_t c = 0u; c < C; ++c) {
+        out_reconstructed_c[c] = scar_clamp_f64_to_f32(rec_acc[c]);
+    }
+    if (out_pruned_blocks_opt != NULL) *out_pruned_blocks_opt = pruned_cnt;
+    return 0;
+}
+
 /* ============================================================================
  * 3. Bifurcated Fail-Safe Behrens-Scharf & GoldenSlice Projector (MIG-06, Quebra 2)
  * ============================================================================ */

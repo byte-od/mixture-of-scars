@@ -1,6 +1,6 @@
 # Categoria C1 — `SCache` $\mathcal{O}(1)$ Core, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C1`** · **`92` Estado 1 + `71` Estado 2 = `163` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C1`** · **`95` Estado 1 + `72` Estado 2 = `167` símbolos (`0` Estado 3)**
 
 ## Categoria C1 — `SCache` $\mathcal{O}(1)$ Core, `Chunkwise WY`, `Biorthogonal`, Projetores & `Ghost-Jump`
 
@@ -99,6 +99,9 @@
 | `scar_core_wy_bus_channel_ex` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Mapeamento único `(g, s) -> canal` contíguo (`g*64+s`) em MH vs intercalado em legado (`M5.14b`) |
 | `scar_core_ring_should_write_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Predicado unificado de escrita no `SlidingRing` (`M5.14b`, C99/Metal/CUDA) |
 | `scar_wy_bus_channel_ex` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Wrapper C/C++/CUDA de `scar_core_wy_bus_channel_ex` (`M5.14b`) |
+| `ScarPhysCsBall` | `native/include/scar_scientific_codec.h` | C11 (`libscar_codec`) | Descritor selado Cauchy-Schwarz de bloco imutável com metadados de staleness para `ScarPhysicalSCacheO1` (Wave 2D-4) |
+| `scar_phys_scache_build_cs_balls` | `native/include/scar_scientific_codec.h` | C11 (`libscar_codec`) | Construtor FP64-exato de bolas Cauchy-Schwarz sobre slots de `ScarPhysicalSCacheO1` (Wave 2D-4) |
+| `scar_phys_scache_recall_full_tsallis15_pruned_f32` | `native/include/scar_scientific_codec.h` | C11 (`libscar_codec`) | Recall `Tsallis-1.5` `0.0-ULP` com poda Cauchy-Schwarz 0-malloc em `sc->recall_scratch` (Wave 2D-4) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -108,6 +111,7 @@
 | `scar_dev_scache_ring_weights128_f32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (wrapper fino `128T` sobre `scar_dev_scache_ring_weights_warp_f32<128>`, `1×` em `uvv_titan_engine.cu` Ghost-Jump) |
 | `scar_dev_scache_biorth_weights128_f32` | `native/src/cuda/scar_cuda_common.cuh` | Já em `.cuh` (wrapper fino `128T` sobre `scar_dev_scache_biorth_weights_warp_f32<128>`, `1×` em `uvv_titan_engine.cu` Ghost-Jump) |
 | `scar_sc2_uscar_slot_obs_cos` | `native/src/c99/scar_scientific_scache_proj.c` | `native/include/scar_codec_internal.h` (se recall parcial mascarado `.uscar v2` for usado fora do módulo científico) |
+| `scar_phys_slot_unit_f32` | `native/src/c99/scar_scientific_scache_proj.c` | `native/include/scar_codec_internal.h` (normalizador unitário 2^E de slot FP16 em `ScarPhysicalSCacheO1`, 1-TU local em `build_cs_balls`/`recall_full_tsallis15_pruned`, Wave 2D-4) |
 | `scar_lean_wy_advance_chunk_f32` | `native/src/c99/scar_lean_cpu.c` | `native/include/scar_operator_core.h` (avanço de chunk `Chunkwise WY` para checkpointing $\mathcal{O}(1)$ 12-slots, local em `scar_lean_cpu.c`) |
 | `SCAR_WY_BETA_BASE_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.15f`, `1×` em `scar_core_wy_beta_f32`) |
 | `SCAR_BIORTH_CHOL_DIAG_MIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1e-6f`, `1×` em `scar_codec_simd.c`) |

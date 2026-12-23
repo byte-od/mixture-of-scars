@@ -1,6 +1,6 @@
 # Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`117` Estado 1 + `69` Estado 2 = `186` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`119` Estado 1 + `69` Estado 2 = `188` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
@@ -124,6 +124,8 @@
 | `msl_top8_margin_generic` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Redutor cooperativo overflow-safe Top-8 `m_8` (sem `loc_idx[8]`) compartilhado por `msl_apply_cap_gain_and_zmax_dev` e `k_qw4_tsallis15_stage3` (Wave 2D-3) |
 | `msl_qw4_fma_2e_bits_exp` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Acumulador FMA `2^E` bit-level FTZ-imune com offset inteiro `extra_e` compartilhado por `msl_qw4_fma_2e_bits` e `k_qw4_scache_mh_recall` (Wave 2D-2) |
 | `msl_qw4_ring_load_f32` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Leitor unificado FP32/FP16 `2^E` de `ring_k`/`ring_v` (`8×` em `k_qw4_scache_mh_update`, Wave 2D-2) |
+| `msl_tsallis15_probs_from_tau_generic` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template único de emissão de probabilidades `Tsallis-1.5` a partir de $\tau^*$ pré-bisseccionado (`msl_tsallis15_probs_generic` + `k_qw4_scache_mh_recall` Stage 2D-4) |
+| `msl_qw4_ring_slot_score_sg` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Score SIMDgroup `2^E` FP32/FP16 de slot do `ScarRingBank` compartilhado por Stage 1 & Stage 2 de `k_qw4_scache_mh_recall` (Wave 2D-4) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

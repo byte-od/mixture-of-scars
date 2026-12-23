@@ -175,6 +175,9 @@ static inline int scar_qw4_tool_parse_common_opt(
     } else if (strcmp(a, "--ring-elastic") == 0) {
         o->cfg.ring_elastic = 1;
         return 1;
+    } else if (strcmp(a, "--hier-prune") == 0) {
+        o->cfg.hier_prune = 1;
+        return 1;
     } else if (strcmp(a, "--auto-cap-gain") == 0) {
         if (++(*io_idx) >= argc ||
             scar_cli_parse_f32_bounded(prog_tag, "--auto-cap-gain", argv[*io_idx],
