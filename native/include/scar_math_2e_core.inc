@@ -2914,6 +2914,13 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 #define SCAR_QW4_RAW_GEMM_TM             8u
 #define SCAR_QW4_GEMV_ROWS_PER_TG        8u
 #define SCAR_QW4_GEMM_ROWS_PER_TG        4u
+/* Stage 2F-2: Apple7+ simdgroup_matrix<half,8,8> SRAM-tiled prefill GEMM constants (4 SGs x 16x16 = 32x32/TG). */
+#define SCAR_QW4_SGM_TM                 32u
+#define SCAR_QW4_SGM_ROWS_PER_TG        32u
+#define SCAR_QW4_SGM_RAW_MIN_ROWS        8u
+#define SCAR_QW4_SGM_MAX_EXP_SPAN        8
+#define SCAR_QW4_SGM_F16_SCALE_EXP_MIN   1u /* 2^-14: since |q|>=1, |q*bs|>=2^-14 (strictly normal FP16) */
+#define SCAR_QW4_SGM_F16_SCALE_EXP_MAX  26u /* 2^+11 (<2^12): guarantees |8*bs| < 32768 < 65504 (zero FP16 overflow) */
 #define SCAR_QW4_MOE_MAX_ASSIGN        (SCAR_QW4_PREFILL_MAX_BATCH * SCAR_MOE_MAX_TOPK)
 #define SCAR_QW4_MOE_SORT_EID_SHIFT     10u
 #define SCAR_QW4_FAST_TILE_E_SPAN       64

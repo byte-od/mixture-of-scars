@@ -189,6 +189,9 @@ static inline id<MTLLibrary> scar_metal_load_library_common(
     }
 
     MTLCompileOptions* opts = [[MTLCompileOptions alloc] init];
+    opts.preprocessorMacros = @{
+        @"SCAR_MSL_ENABLE_SGM": ([device supportsFamily:MTLGPUFamilyApple7] ? @1 : @0)
+    };
 #if defined(__MAC_15_0) && __MAC_OS_X_VERSION_MAX_ALLOWED >= __MAC_15_0
     if (@available(macOS 15.0, *)) {
         opts.mathMode = MTLMathModeSafe; /* Mandatory FTZ-immune IEEE-754 subnormal / FLT_MAX / NaN parity! */

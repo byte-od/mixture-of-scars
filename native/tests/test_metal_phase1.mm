@@ -9197,11 +9197,452 @@ int main(void) {
                             }
                         }
 
-                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok && wavel1_ok && wavea1_ok && waveb1_ok && waveb2_ok && waveb3_ok && waved1_ok && wave2d0_ok && wave2d2_ok && wave2d3_ok && wave2d4_ok && wave2e2_ok && wave2e3_ok && wave2f1_ok);
+                        /* Gate 27x (Wave 2F-2): Apple7+ simdgroup_matrix<half,8,8> prefill GEMM fast paths
+                         * (k_qw4_block_gemm_i4_sgm, k_qw4_raw_f16_gemm_sgm, k_qw4_moe_group_sort chunk_tm=0/32)
+                         * covering FWHT_WIDE=512 + COL_SPIKE_FP16 + odd rows/cols/B + non-default y_stride +
+                         * Law-7 extremes (+-FLT_MAX, 1e20, 1e-20, 1e-42, NaN, +-Inf, -0.0, [1.0,1e-10] Holder,
+                         * subnormal/huge/G0/NaN/Inf FP16 scales, subnormal/NaN/Inf w_f16, modes 0..3 + alpha). */
+                        bool wave2f2_ok = false;
+                        if (wave2f1_ok) {
+                            id<MTLDevice> dev_x = MTLCreateSystemDefaultDevice();
+                            id<MTLCommandQueue> q_x = (dev_x != nil) ? [dev_x newCommandQueue] : nil;
+                            const bool hw_sgm = (dev_x != nil && [dev_x supportsFamily:MTLGPUFamilyApple7]);
+                            NSMutableArray<NSString*>* req_x = [NSMutableArray arrayWithObjects:
+                                @"k_qw4_gemv_prep_tiles", @"k_qw4_block_gemm",
+                                @"k_qw4_raw_f16_gemm", @"k_qw4_moe_group_sort", nil];
+                            if (hw_sgm) {
+                                [req_x addObject:@"k_qw4_block_gemm_i4_sgm"];
+                                [req_x addObject:@"k_qw4_raw_f16_gemm_sgm"];
+                            }
+                            id<MTLLibrary> lib_x = (dev_x != nil) ? scar_metal_load_library_common(
+                                dev_x, (const void*)&scar_metal_engine_load_zero_copy, "Gate27x", req_x) : nil;
+                            id<MTLComputePipelineState> p_pt  = (lib_x != nil) ? scar_metal_make_pso_common(dev_x, lib_x, "k_qw4_gemv_prep_tiles", "Gate27x") : nil;
+                            id<MTLComputePipelineState> p_bg  = (lib_x != nil) ? scar_metal_make_pso_common(dev_x, lib_x, "k_qw4_block_gemm", "Gate27x") : nil;
+                            id<MTLComputePipelineState> p_rg  = (lib_x != nil) ? scar_metal_make_pso_common(dev_x, lib_x, "k_qw4_raw_f16_gemm", "Gate27x") : nil;
+                            id<MTLComputePipelineState> p_ms  = (lib_x != nil) ? scar_metal_make_pso_common(dev_x, lib_x, "k_qw4_moe_group_sort", "Gate27x") : nil;
+                            id<MTLComputePipelineState> p_i4s = (hw_sgm && lib_x != nil) ? scar_metal_make_pso_common(dev_x, lib_x, "k_qw4_block_gemm_i4_sgm", "Gate27x") : nil;
+                            id<MTLComputePipelineState> p_f16s = (hw_sgm && lib_x != nil) ? scar_metal_make_pso_common(dev_x, lib_x, "k_qw4_raw_f16_gemm_sgm", "Gate27x") : nil;
+
+                            bool ok_x1 = false, ok_x2 = false, ok_x3 = false, ok_x4 = false, ok_x5 = false;
+                            if (q_x != nil && p_pt != nil && p_bg != nil && p_rg != nil && p_ms != nil &&
+                                (!hw_sgm || (p_i4s != nil && p_f16s != nil))) {
+                                MTLResourceOptions shr = MTLResourceStorageModeShared;
+                                id<MTLBuffer> b_dum = [dev_x newBufferWithLength:4096u options:shr];
+                                memset([b_dum contents], 0, 4096u);
+                                scar_ensure_global_luts();
+                                id<MTLBuffer> b_e8  = [dev_x newBufferWithBytes:scar_get_canonical_e8_lut()    length:256u * 8u * sizeof(float) options:shr];
+                                id<MTLBuffer> b_d4  = [dev_x newBufferWithBytes:scar_sci_get_default_d4_lut()  length:256u * 4u * sizeof(float) options:shr];
+                                id<MTLBuffer> b_s64 = [dev_x newBufferWithBytes:scar_sci_get_default_signs64() length:64u * sizeof(float)       options:shr];
+
+                                auto run_i4_pair = [&](const std::vector<uint8_t>& blob, const ScarGpuBlockGemvParams& gp,
+                                                       const std::vector<float>& x_in, uint32_t B_cur, uint32_t y_stride,
+                                                       std::vector<float>& y_ref, std::vector<float>& y_sgm) -> bool {
+                                    uint32_t pcols = gp.blocks_per_row << 6;
+                                    uint32_t tw = scar_core_qw4_gemv_tile_w(gp.subflags2d, gp.fwht_width);
+                                    uint32_t nt = pcols / tw;
+                                    id<MTLBuffer> b_bl = [dev_x newBufferWithBytes:blob.data() length:blob.size() options:shr];
+                                    id<MTLBuffer> b_x  = [dev_x newBufferWithBytes:x_in.data() length:x_in.size() * sizeof(float) options:shr];
+                                    id<MTLBuffer> b_xm = [dev_x newBufferWithLength:(size_t)B_cur * pcols * sizeof(float) options:shr];
+                                    id<MTLBuffer> b_xe = [dev_x newBufferWithLength:(size_t)B_cur * pcols * sizeof(int32_t) options:shr];
+                                    id<MTLBuffer> b_xr = [dev_x newBufferWithLength:(size_t)B_cur * pcols * sizeof(float) options:shr];
+                                    id<MTLBuffer> b_te = [dev_x newBufferWithLength:(size_t)B_cur * nt * sizeof(int32_t) options:shr];
+                                    id<MTLBuffer> b_yr = [dev_x newBufferWithLength:(size_t)B_cur * y_stride * sizeof(float) options:shr];
+                                    id<MTLBuffer> b_ys = [dev_x newBufferWithLength:(size_t)B_cur * y_stride * sizeof(float) options:shr];
+                                    memset([b_yr contents], 0, (size_t)B_cur * y_stride * sizeof(float));
+                                    memset([b_ys contents], 0, (size_t)B_cur * y_stride * sizeof(float));
+
+                                    id<MTLCommandBuffer> cb = [q_x commandBuffer];
+                                    id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                                    ScarGpuQw4ElemParams ep = {};
+                                    ep.dim = pcols; ep.group_dim = nt; ep.mode = 0u; ep.aux0 = B_cur; ep.aux1 = gp.cols;
+                                    [enc setComputePipelineState:p_pt];
+                                    [enc setBytes:&gp length:sizeof(gp) atIndex:0];
+                                    [enc setBuffer:b_bl offset:0 atIndex:1];
+                                    [enc setBuffer:b_dum offset:0 atIndex:2];
+                                    [enc setBuffer:b_dum offset:0 atIndex:3];
+                                    [enc setBuffer:b_x offset:0 atIndex:4];
+                                    [enc setBuffer:b_s64 offset:0 atIndex:5];
+                                    [enc setBuffer:b_xm offset:0 atIndex:6];
+                                    [enc setBuffer:b_xe offset:0 atIndex:7];
+                                    [enc setBuffer:b_xr offset:0 atIndex:8];
+                                    [enc setBuffer:b_te offset:0 atIndex:9];
+                                    [enc setBytes:&ep length:sizeof(ep) atIndex:10];
+                                    [enc setBuffer:b_dum offset:0 atIndex:11];
+                                    [enc setBuffer:b_dum offset:0 atIndex:12];
+                                    [enc setBuffer:b_dum offset:0 atIndex:14];
+                                    [enc setBuffer:b_dum offset:0 atIndex:15];
+                                    [enc setBuffer:b_dum offset:0 atIndex:16];
+                                    [enc dispatchThreadgroups:MTLSizeMake(nt, B_cur, 1) threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
+
+                                    ep.aux1 = y_stride;
+                                    auto enc_one = [&](id<MTLComputePipelineState> pso, uint32_t rpt, uint32_t tm, id<MTLBuffer> yb) {
+                                        [enc setComputePipelineState:pso];
+                                        [enc setBytes:&gp length:sizeof(gp) atIndex:0];
+                                        [enc setBuffer:b_bl offset:0 atIndex:1];
+                                        [enc setBuffer:b_dum offset:0 atIndex:2];
+                                        [enc setBuffer:b_dum offset:0 atIndex:3];
+                                        [enc setBuffer:b_xm offset:0 atIndex:4];
+                                        [enc setBuffer:b_xe offset:0 atIndex:5];
+                                        [enc setBuffer:b_xr offset:0 atIndex:6];
+                                        [enc setBuffer:b_te offset:0 atIndex:7];
+                                        [enc setBuffer:b_dum offset:0 atIndex:8];
+                                        [enc setBuffer:b_dum offset:0 atIndex:9];
+                                        [enc setBuffer:b_e8 offset:0 atIndex:10];
+                                        [enc setBuffer:b_d4 offset:0 atIndex:11];
+                                        [enc setBuffer:yb offset:0 atIndex:12];
+                                        [enc setBytes:&ep length:sizeof(ep) atIndex:13];
+                                        [enc setBuffer:b_dum offset:0 atIndex:14];
+                                        [enc setBuffer:b_dum offset:0 atIndex:15];
+                                        [enc setBuffer:b_dum offset:0 atIndex:16];
+                                        [enc setBuffer:b_dum offset:0 atIndex:17];
+                                        [enc setBuffer:b_dum offset:0 atIndex:18];
+                                        uint32_t gx = (gp.rows + rpt - 1u) / rpt;
+                                        uint32_t gy = (B_cur + tm - 1u) / tm;
+                                        [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
+                                    };
+                                    enc_one(p_bg, SCAR_QW4_GEMM_ROWS_PER_TG, SCAR_QW4_GEMM_TM, b_yr);
+                                    enc_one(hw_sgm ? p_i4s : p_bg,
+                                            hw_sgm ? SCAR_QW4_SGM_ROWS_PER_TG : SCAR_QW4_GEMM_ROWS_PER_TG,
+                                            hw_sgm ? SCAR_QW4_SGM_TM : SCAR_QW4_GEMM_TM, b_ys);
+                                    [enc endEncoding];
+                                    if (scar_metal_commit_and_wait_common(cb, -1) != 0) return false;
+                                    y_ref.assign((const float*)[b_yr contents], (const float*)[b_yr contents] + (size_t)B_cur * y_stride);
+                                    y_sgm.assign((const float*)[b_ys contents], (const float*)[b_ys contents] + (size_t)B_cur * y_stride);
+                                    return true;
+                                };
+
+                                /* 27x-1: FWHT_WIDE=512 + 4 COL_SPIKE_FP16 + odd rows=33, B=37, y_stride=40 */
+                                {
+                                    const uint32_t R1 = 33u, C1 = 512u, B1 = 37u, YS1 = 40u;
+                                    std::vector<float> w1(R1 * C1);
+                                    for (size_t i = 0u; i < w1.size(); ++i) {
+                                        float v = 0.08f * sinf((float)((i * 17u) % 251u)) + 0.03f * cosf((float)((i * 31u) % 199u));
+                                        if ((i % C1) == 13u || (i % C1) == 211u) v *= 10.0f;
+                                        w1[i] = v;
+                                    }
+                                    ScarSci2DExtConfig ec1;
+                                    scar_sci2d_default_ext_config(&ec1, SCAR_SCI2D_CODEC_INT4_BLK64);
+                                    ec1.use_fp16_scales = 1u; ec1.use_fwht_wide = 1u; ec1.num_col_spikes = 4u;
+                                    size_t need1 = scar_sci2d_encode_extended_to_buf(w1.data(), R1, C1, &ec1, nullptr, 0u);
+                                    std::vector<uint8_t> bl1(need1);
+                                    ScarBlockViewV6 bv1;
+                                    if (need1 > 0u &&
+                                        scar_sci2d_encode_extended_to_buf(w1.data(), R1, C1, &ec1, bl1.data(), need1) == need1 &&
+                                        scar_block_view_v6_bind(bl1.data(), bl1.size(), 0, &bv1) == 0) {
+                                        ScarGpuBlockGemvParams gp1 = {};
+                                        gp1.rows = R1; gp1.cols = C1; gp1.blocks_per_row = bv1.blocks_per_row;
+                                        gp1.codec_mode = bv1.hdr.codec_mode; gp1.subflags2d = bv1.subflags2d;
+                                        gp1.fwht_width = bv1.fwht_width; gp1.num_col_spikes = ec1.num_col_spikes;
+                                        gp1.codes_offset  = (uint32_t)(bv1.codes_u8 - bl1.data());
+                                        gp1.scales_offset = (uint32_t)(bv1.block_scales - bl1.data());
+                                        gp1.deq_offset    = (uint32_t)(bv1.row_m_f16 - bl1.data());
+                                        gp1.spikes_offset = (uint32_t)(bv1.col_spike_ids - bl1.data());
+                                        std::vector<float> x1(B1 * C1);
+                                        for (size_t i = 0u; i < x1.size(); ++i) x1[i] = 0.5f * cosf((float)((i * 23u) % 307u));
+                                        std::vector<float> yr1, ys1;
+                                        if (run_i4_pair(bl1, gp1, x1, B1, YS1, yr1, ys1)) {
+                                            bool pad_zero = true, fin = true;
+                                            std::vector<float> cr, cs;
+                                            for (uint32_t b = 0u; b < B1; ++b) {
+                                                for (uint32_t r = 0u; r < R1; ++r) {
+                                                    float a = yr1[b * YS1 + r], d = ys1[b * YS1 + r];
+                                                    if (!isfinite(a) || !isfinite(d)) fin = false;
+                                                    cr.push_back(a); cs.push_back(d);
+                                                }
+                                                for (uint32_t r = R1; r < YS1; ++r) {
+                                                    if (ys1[b * YS1 + r] != 0.0f) pad_zero = false;
+                                                }
+                                            }
+                                            ok_x1 = fin && pad_zero && (scar_test_cos_strict_f64(cr.data(), cs.data(), cr.size()) > 0.99999);
+                                        }
+                                    }
+                                }
+
+                                /* 27x-2 & 27x-3: Law-7 mixed adversarial chunk (B=32: +-FLT_MAX, 1e20, 1e-20, 1e-42, NaN, +-Inf, -0.0,
+                                 * cross-tile 1e20/1e-20, [1.0,1e-10] Holder attack) + adversarial FP16_SCALES (subnorm, 65504, G0 -1, NaN, Inf, -0.0) */
+                                {
+                                    const uint32_t R2 = 33u, C2 = 128u, B2 = 32u;
+                                    std::vector<float> w2(R2 * C2, 0.0f);
+                                    for (uint32_t r = 0u; r < R2; ++r) {
+                                        for (uint32_t c = 0u; c < C2; ++c) {
+                                            w2[r * C2 + c] = 0.25f * sinf((float)((r * 13u + c * 7u + 1u) % 97u));
+                                        }
+                                    }
+                                    /* Row 0: w[0,0]=0, w[0,1]=+1.0 (for [1.0, 1e-10] Holder attack!) */
+                                    for (uint32_t c = 0u; c < C2; ++c) w2[0u * C2 + c] = (c == 1u) ? 1.0f : 0.0f;
+                                    ScarSci2DExtConfig ec2;
+                                    scar_sci2d_default_ext_config(&ec2, SCAR_SCI2D_CODEC_INT4_BLK64);
+                                    ec2.use_fp16_scales = 1u; ec2.use_fwht_wide = 0u; ec2.num_col_spikes = 2u;
+                                    size_t need2 = scar_sci2d_encode_extended_to_buf(w2.data(), R2, C2, &ec2, nullptr, 0u);
+                                    std::vector<uint8_t> bl2(need2);
+                                    ScarBlockViewV6 bv2;
+                                    if (need2 > 0u &&
+                                        scar_sci2d_encode_extended_to_buf(w2.data(), R2, C2, &ec2, bl2.data(), need2) == need2 &&
+                                        scar_block_view_v6_bind(bl2.data(), bl2.size(), 0, &bv2) == 0) {
+                                        ScarGpuBlockGemvParams gp2 = {};
+                                        gp2.rows = R2; gp2.cols = C2; gp2.blocks_per_row = bv2.blocks_per_row;
+                                        gp2.codec_mode = bv2.hdr.codec_mode; gp2.subflags2d = bv2.subflags2d;
+                                        gp2.fwht_width = bv2.fwht_width; gp2.num_col_spikes = ec2.num_col_spikes;
+                                        gp2.codes_offset  = (uint32_t)(bv2.codes_u8 - bl2.data());
+                                        gp2.scales_offset = (uint32_t)(bv2.block_scales - bl2.data());
+                                        gp2.deq_offset    = (uint32_t)(bv2.row_m_f16 - bl2.data());
+                                        gp2.spikes_offset = (uint32_t)(bv2.col_spike_ids - bl2.data());
+
+                                        std::vector<float> x2(B2 * C2, 0.0f);
+                                        for (uint32_t b = 0u; b < B2; ++b) {
+                                            for (uint32_t c = 0u; c < C2; ++c) x2[b * C2 + c] = 0.3f * cosf((float)(b * 11u + c * 5u));
+                                        }
+                                        /* Token 0: Holder attack [1.0, 1e-10, 0..] */
+                                        for (uint32_t c = 0u; c < C2; ++c) x2[0u * C2 + c] = 0.0f;
+                                        x2[0u * C2 + 0u] = 1.0f; x2[0u * C2 + 1u] = 1.0e-10f;
+                                        /* Token 1: cross-tile 1e20 vs 1e-20 */
+                                        for (uint32_t c = 0u; c < 64u; ++c) x2[1u * C2 + c] = 1.0e20f * ((c & 1u) ? -1.0f : 1.0f);
+                                        for (uint32_t c = 64u; c < C2; ++c) x2[1u * C2 + c] = 1.0e-20f;
+                                        /* Token 2: subnormal 1e-42 */
+                                        for (uint32_t c = 0u; c < C2; ++c) x2[2u * C2 + c] = 1.0e-42f;
+                                        /* Token 3: +-FLT_MAX */
+                                        for (uint32_t c = 0u; c < C2; ++c) x2[3u * C2 + c] = (c & 1u) ? -FLT_MAX : FLT_MAX;
+                                        /* Token 4: NaN / +-Inf / -0.0 */
+                                        x2[4u * C2 + 0u] = NAN; x2[4u * C2 + 1u] = INFINITY;
+                                        x2[4u * C2 + 2u] = -INFINITY; x2[4u * C2 + 3u] = -0.0f;
+                                        /* Token 5: all-zero */
+                                        for (uint32_t c = 0u; c < C2; ++c) x2[5u * C2 + c] = 0.0f;
+                                        /* Token 6 (Blocker-3): [1.0, 2.682209e-7] = 4.5 * 2^-24 (FP16 subnormal 11.1% trap) */
+                                        for (uint32_t c = 0u; c < C2; ++c) x2[6u * C2 + c] = 0.0f;
+                                        x2[6u * C2 + 0u] = 1.0f; x2[6u * C2 + 1u] = 2.682209e-7f;
+                                        /* Token 7 (Blocker-2): [1e30, 1e-16] FP32 post-scale underflow trap */
+                                        for (uint32_t c = 0u; c < C2; ++c) x2[7u * C2 + c] = 0.0f;
+                                        x2[7u * C2 + 0u] = 1.0e30f; x2[7u * C2 + 1u] = 1.0e-16f;
+                                        /* Token 8 (Blocker-2): [1e20, 1e-20] AGX FTZ trap */
+                                        for (uint32_t c = 0u; c < C2; ++c) x2[8u * C2 + c] = 0.0f;
+                                        x2[8u * C2 + 0u] = 1.0e20f; x2[8u * C2 + 1u] = 1.0e-20f;
+
+                                        auto check_i4_per_tok = [&](const std::vector<float>& yr, const std::vector<float>& ys) -> bool {
+                                            for (uint32_t b = 0u; b < B2; ++b) {
+                                                double sum_r2 = 0.0, max_d = 0.0;
+                                                for (uint32_t r = 0u; r < R2; ++r) {
+                                                    float a = yr[b * R2 + r], d = ys[b * R2 + r];
+                                                    if (!isfinite(a) || !isfinite(d)) return false;
+                                                    double da = (double)a, dd = fabs((double)a - (double)d);
+                                                    sum_r2 += da * da;
+                                                    if (dd > max_d) max_d = dd;
+                                                }
+                                                double rms = sqrt(sum_r2 / (double)R2);
+                                                if (rms == 0.0) {
+                                                    if (max_d != 0.0) return false;
+                                                } else if (rms < 1e-6) {
+                                                    /* Cold 2^E path (subnormals 1e-42 & Holder [1.0,1e-10]): exact match (<= 2 subnormal ULPs)! */
+                                                    if (max_d > 1e-3 * rms + 2.0 * (double)FLT_TRUE_MIN) return false;
+                                                } else {
+                                                    /* Normal / +-FLT_MAX / 1e20: strict per-token cosine & RMS-normalized L_inf */
+                                                    double c_tok = scar_test_cos_strict_f64(yr.data() + b * R2, ys.data() + b * R2, R2);
+                                                    if (!(c_tok > 0.9999) || max_d > 1.5e-2 * rms) return false;
+                                                }
+                                            }
+                                            return true;
+                                        };
+                                        std::vector<float> yr2, ys2;
+                                        if (run_i4_pair(bl2, gp2, x2, B2, R2, yr2, ys2)) {
+                                            bool all_ok = check_i4_per_tok(yr2, ys2);
+                                            /* Verify Holder attack [1.0, 1e-10] & Blocker-3 [1.0, 2.682e-7] on row 0 are exact! */
+                                            if (!(fabsf(yr2[0]) > 1e-12f && fabsf(ys2[0] - yr2[0]) <= 1e-5f * fabsf(yr2[0]))) all_ok = false;
+                                            if (!(fabsf(yr2[6u * R2]) > 1e-8f && fabsf(ys2[6u * R2] - yr2[6u * R2]) <= 1e-4f * fabsf(yr2[6u * R2]))) all_ok = false;
+                                            ok_x2 = all_ok;
+                                        }
+
+                                        /* 27x-3: Patch adversarial FP16 scales into bl2 copy (subnormal, 65504, G0 -1.0, NaN, +Inf, -0.0) */
+                                        std::vector<uint8_t> bl3 = bl2;
+                                        const uint16_t adv_sc[6] = { 0x0001u, 0x7BFFu, 0xBC00u, 0x7E00u, 0x7C00u, 0x8000u };
+                                        for (uint32_t r = 0u; r < 6u; ++r) {
+                                            size_t off_s = (size_t)gp2.scales_offset + (size_t)(r * gp2.blocks_per_row) * 2u;
+                                            memcpy(bl3.data() + off_s, &adv_sc[r], 2u);
+                                        }
+                                        std::vector<float> yr3, ys3;
+                                        if (run_i4_pair(bl3, gp2, x2, B2, R2, yr3, ys3)) {
+                                            ok_x3 = check_i4_per_tok(yr3, ys3);
+                                        }
+                                    }
+                                }
+
+                                /* 27x-4: k_qw4_raw_f16_gemm_sgm across modes 0..3 + use_alpha + odd rows/cols + subnorm/NaN/Inf w_f16 + Law-7 x */
+                                {
+                                    bool f16_ok = true;
+                                    const uint32_t test_rc[3][2] = { {1u, 4u}, {5u, 12u}, {33u, 36u} };
+                                    for (int tc = 0; tc < 3 && f16_ok; ++tc) {
+                                        const uint32_t Rf = test_rc[tc][0], Cf = test_rc[tc][1], Bf = 35u, YSf = Rf + 5u;
+                                        std::vector<uint16_t> wf(Rf * Cf);
+                                        for (size_t i = 0u; i < wf.size(); ++i) {
+                                            wf[i] = scar_f32_to_f16_bits(0.15f * sinf((float)(i * 7u + 3u)));
+                                        }
+                                        /* Inject FP16 subnormal (0x0001), NaN (0x7E00), +Inf (0x7C00), [0, 1.0] Holder row & isolated subnorm row */
+                                        if (Cf >= 4u) {
+                                            wf[0] = 0x0000u; wf[1] = 0x3C00u; /* row 0: [0, 1.0, ...] */
+                                            wf[2] = 0x7E00u; wf[3] = 0x7C00u; /* NaN & +Inf -> must sanitize to 0 */
+                                            for (uint32_t c = 4u; c < Cf; ++c) wf[c] = 0x0000u;
+                                            if (Rf > 1u) {
+                                                /* Row 1: isolated all-subnormal-weight row [0x0001u, 0, ...] */
+                                                for (uint32_t c = 0u; c < Cf; ++c) wf[Cf + c] = (c == 0u) ? 0x0001u : 0x0000u;
+                                            }
+                                        }
+                                        std::vector<float> xf(Bf * Cf, 0.0f);
+                                        for (size_t i = 0u; i < xf.size(); ++i) xf[i] = 0.4f * cosf((float)(i * 13u + 1u));
+                                        /* Token 0: Holder attack [1.0, 1e-10, 0..] */
+                                        for (uint32_t c = 0u; c < Cf; ++c) xf[0u * Cf + c] = 0.0f;
+                                        xf[0u * Cf + 0u] = 1.0f; xf[0u * Cf + 1u] = 1.0e-10f;
+                                        /* Token 1: 1e-42 subnormal; Token 2: +-FLT_MAX; Token 3: NaN/Inf */
+                                        for (uint32_t c = 0u; c < Cf; ++c) xf[1u * Cf + c] = 1.0e-42f;
+                                        for (uint32_t c = 0u; c < Cf; ++c) xf[2u * Cf + c] = (c & 1u) ? -FLT_MAX : FLT_MAX;
+                                        xf[3u * Cf + 0u] = NAN; xf[3u * Cf + 1u] = INFINITY;
+                                        /* Token 4 (Blocker-3): [1.0, 2.682209e-7] (4.5 * 2^-24 subnormal rounding trap) */
+                                        for (uint32_t c = 0u; c < Cf; ++c) xf[4u * Cf + c] = 0.0f;
+                                        xf[4u * Cf + 0u] = 1.0f; xf[4u * Cf + 1u] = 2.682209e-7f;
+                                        /* Token 5 (Blocker-2): [1e30, 1e-16] FP32 underflow trap */
+                                        for (uint32_t c = 0u; c < Cf; ++c) xf[5u * Cf + c] = 0.0f;
+                                        xf[5u * Cf + 0u] = 1.0e30f; xf[5u * Cf + 1u] = 1.0e-16f;
+                                        /* Token 6 (Blocker-2): [1e20, 1e-20] AGX FTZ trap */
+                                        for (uint32_t c = 0u; c < Cf; ++c) xf[6u * Cf + c] = 0.0f;
+                                        xf[6u * Cf + 0u] = 1.0e20f; xf[6u * Cf + 1u] = 1.0e-20f;
+
+                                        id<MTLBuffer> b_wf = [dev_x newBufferWithBytes:wf.data() length:wf.size() * 2u options:shr];
+                                        id<MTLBuffer> b_xf = [dev_x newBufferWithBytes:xf.data() length:xf.size() * 4u options:shr];
+                                        id<MTLBuffer> b_yr = [dev_x newBufferWithLength:(size_t)Bf * YSf * 4u options:shr];
+                                        id<MTLBuffer> b_ys = [dev_x newBufferWithLength:(size_t)Bf * YSf * 4u options:shr];
+                                        for (uint32_t m = 0u; m < 4u && f16_ok; ++m) {
+                                            memset([b_yr contents], 0, (size_t)Bf * YSf * 4u);
+                                            memset([b_ys contents], 0, (size_t)Bf * YSf * 4u);
+                                            ScarGpuQw4ElemParams epf = {};
+                                            epf.dim = Rf; epf.group_dim = Cf; epf.num_groups = Bf;
+                                            epf.mode = m; epf.aux0 = (m == 1u ? 1u : 0u) | 2u;
+                                            epf.aux1 = YSf; epf.alpha = (m == 1u) ? 2.5f : 1.0f;
+                                            id<MTLCommandBuffer> cb = [q_x commandBuffer];
+                                            id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                                            [enc setComputePipelineState:p_rg];
+                                            [enc setBuffer:b_wf offset:0 atIndex:0];
+                                            [enc setBuffer:b_xf offset:0 atIndex:1];
+                                            [enc setBuffer:b_yr offset:0 atIndex:2];
+                                            [enc setBytes:&epf length:sizeof(epf) atIndex:3];
+                                            [enc dispatchThreadgroups:MTLSizeMake((Rf + SCAR_QW4_GEMM_ROWS_PER_TG - 1u) / SCAR_QW4_GEMM_ROWS_PER_TG,
+                                                                                 (Bf + SCAR_QW4_RAW_GEMM_TM - 1u) / SCAR_QW4_RAW_GEMM_TM, 1)
+                                                threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
+
+                                            [enc setComputePipelineState:(hw_sgm ? p_f16s : p_rg)];
+                                            [enc setBuffer:b_wf offset:0 atIndex:0];
+                                            [enc setBuffer:b_xf offset:0 atIndex:1];
+                                            [enc setBuffer:b_ys offset:0 atIndex:2];
+                                            [enc setBytes:&epf length:sizeof(epf) atIndex:3];
+                                            uint32_t rpt_f = hw_sgm ? (uint32_t)SCAR_QW4_SGM_ROWS_PER_TG : (uint32_t)SCAR_QW4_GEMM_ROWS_PER_TG;
+                                            uint32_t tm_f  = hw_sgm ? (uint32_t)SCAR_QW4_SGM_TM : (uint32_t)SCAR_QW4_RAW_GEMM_TM;
+                                            uint32_t gx = (Rf + rpt_f - 1u) / rpt_f;
+                                            uint32_t gy = (Bf + tm_f - 1u) / tm_f;
+                                            [enc dispatchThreadgroups:MTLSizeMake(gx, gy, 1) threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
+                                            [enc endEncoding];
+                                            if (scar_metal_commit_and_wait_common(cb, -1) != 0) { f16_ok = false; break; }
+                                            const float* pr = (const float*)[b_yr contents];
+                                            const float* ps = (const float*)[b_ys contents];
+                                            for (uint32_t b = 0u; b < Bf && f16_ok; ++b) {
+                                                double sum_r2 = 0.0, max_d = 0.0;
+                                                for (uint32_t r = 0u; r < Rf; ++r) {
+                                                    float a = pr[b * YSf + r], d = ps[b * YSf + r];
+                                                    if (!isfinite(a) || !isfinite(d)) { f16_ok = false; break; }
+                                                    double da = (double)a, dd = fabs((double)a - (double)d);
+                                                    sum_r2 += da * da;
+                                                    if (dd > max_d) max_d = dd;
+                                                }
+                                                if (!f16_ok) break;
+                                                double rms = sqrt(sum_r2 / (double)Rf);
+                                                if (rms == 0.0) {
+                                                    if (max_d != 0.0) f16_ok = false;
+                                                } else if (rms < 1e-6) {
+                                                    if (max_d > 1e-3 * rms + 2.0 * (double)FLT_TRUE_MIN) f16_ok = false;
+                                                } else {
+                                                    double c_tok = scar_test_cos_strict_f64(pr + b * YSf, ps + b * YSf, Rf);
+                                                    if (!(c_tok > 0.9999) || max_d > 5e-3 * rms) f16_ok = false;
+                                                }
+                                                for (uint32_t r = Rf; r < YSf; ++r) {
+                                                    if (ps[b * YSf + r] != 0.0f) { f16_ok = false; break; }
+                                                }
+                                            }
+                                            if (m == 0u) {
+                                                /* Verify Holder [1.0,1e-10], Blocker-3 [1.0,2.682e-7], Blocker-2 [1e30,1e-16] & [1e20,1e-20], and isolated subnorm weight row! */
+                                                const uint32_t check_toks[4] = { 0u, 4u, 5u, 6u };
+                                                for (int ci = 0; ci < 4; ++ci) {
+                                                    uint32_t tb = check_toks[ci];
+                                                    float a0 = pr[tb * YSf], d0 = ps[tb * YSf];
+                                                    if (!(fabsf(a0) > 1e-22f && fabsf(d0 - a0) <= 1e-4f * fabsf(a0))) f16_ok = false;
+                                                }
+                                                if (Rf > 1u) {
+                                                    float a1 = pr[7u * YSf + 1u], d1 = ps[7u * YSf + 1u];
+                                                    if (!(fabsf(a1) > 1e-10f && fabsf(d1 - a1) <= 1e-3f * fabsf(a1))) f16_ok = false;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    ok_x4 = f16_ok;
+                                }
+
+                                /* 27x-5: k_qw4_moe_group_sort chunk_tm==0 (legacy 8) vs chunk_tm==32 (SGM) */
+                                {
+                                    const uint32_t Bm = 32u, Km = 2u;
+                                    std::vector<uint32_t> tids(Bm * SCAR_MOE_MAX_TOPK, 0u);
+                                    std::vector<float>    twts(Bm * SCAR_MOE_MAX_TOPK, 0.0f);
+                                    for (uint32_t b = 0u; b < Bm; ++b) {
+                                        tids[b * SCAR_MOE_MAX_TOPK + 0u] = 0u; twts[b * SCAR_MOE_MAX_TOPK + 0u] = 0.6f;
+                                        tids[b * SCAR_MOE_MAX_TOPK + 1u] = 1u; twts[b * SCAR_MOE_MAX_TOPK + 1u] = 0.4f;
+                                    }
+                                    id<MTLBuffer> b_ti = [dev_x newBufferWithBytes:tids.data() length:tids.size() * 4u options:shr];
+                                    id<MTLBuffer> b_tw = [dev_x newBufferWithBytes:twts.data() length:twts.size() * 4u options:shr];
+                                    id<MTLBuffer> b_ae = [dev_x newBufferWithLength:SCAR_QW4_MOE_MAX_ASSIGN * 4u options:shr];
+                                    id<MTLBuffer> b_at = [dev_x newBufferWithLength:SCAR_QW4_MOE_MAX_ASSIGN * 4u options:shr];
+                                    id<MTLBuffer> b_ad = [dev_x newBufferWithLength:SCAR_QW4_MOE_MAX_ASSIGN * 4u options:shr];
+                                    id<MTLBuffer> b_ch = [dev_x newBufferWithLength:SCAR_QW4_MOE_MAX_ASSIGN * sizeof(ScarGpuMoeGemmChunk) options:shr];
+                                    id<MTLBuffer> b_mt = [dev_x newBufferWithLength:8u options:shr];
+                                    id<MTLBuffer> b_ia = [dev_x newBufferWithLength:SCAR_QW4_MOE_IND_COUNT * sizeof(ScarGpuIndirectArgs) options:shr];
+
+                                    auto test_sort = [&](uint32_t ctm, uint32_t exp_chunks, uint32_t exp_tcnt) -> bool {
+                                        ScarGpuMoeGroupSortParams sp = {};
+                                        sp.batch_size = Bm; sp.top_k = Km; sp.num_experts = 4u;
+                                        sp.max_tiles_gu = 2u; sp.row_tgs_gu = 2u; sp.act_tgs = 2u;
+                                        sp.max_tiles_dn = 2u; sp.row_tgs_dn = 2u; sp.chunk_tm = ctm;
+                                        id<MTLCommandBuffer> cb = [q_x commandBuffer];
+                                        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
+                                        [enc setComputePipelineState:p_ms];
+                                        [enc setBytes:&sp length:sizeof(sp) atIndex:0];
+                                        [enc setBuffer:b_ti offset:0 atIndex:1];
+                                        [enc setBuffer:b_tw offset:0 atIndex:2];
+                                        [enc setBuffer:b_ae offset:0 atIndex:3];
+                                        [enc setBuffer:b_at offset:0 atIndex:4];
+                                        [enc setBuffer:b_ad offset:0 atIndex:5];
+                                        [enc setBuffer:b_ch offset:0 atIndex:6];
+                                        [enc setBuffer:b_mt offset:0 atIndex:7];
+                                        [enc setBuffer:b_ia offset:0 atIndex:8];
+                                        [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(256u, 1, 1)];
+                                        [enc endEncoding];
+                                        if (scar_metal_commit_and_wait_common(cb, -1) != 0) return false;
+                                        const uint32_t* mt = (const uint32_t*)[b_mt contents];
+                                        const ScarGpuMoeGemmChunk* ch = (const ScarGpuMoeGemmChunk*)[b_ch contents];
+                                        const ScarGpuIndirectArgs* ia = (const ScarGpuIndirectArgs*)[b_ia contents];
+                                        if (mt[0] != Bm * Km || mt[1] != exp_chunks) return false;
+                                        if (ia[SCAR_QW4_MOE_IND_GU].threadgroupsPerGrid[1] != exp_chunks) return false;
+                                        for (uint32_t i = 0u; i < exp_chunks; ++i) {
+                                            if (ch[i].t_cnt != exp_tcnt) return false;
+                                        }
+                                        return true;
+                                    };
+                                    ok_x5 = test_sort(0u, 8u, SCAR_QW4_GEMM_TM) && test_sort(SCAR_QW4_SGM_TM, 2u, SCAR_QW4_SGM_TM);
+                                }
+                            }
+                            wave2f2_ok = (ok_x1 && ok_x2 && ok_x3 && ok_x4 && ok_x5);
+                            if (!wave2f2_ok) {
+                                fprintf(stderr, "  [Gate 27x Wave 2F-2 Metal detail] x1=%d x2=%d x3=%d x4=%d x5=%d\n",
+                                        ok_x1?1:0, ok_x2?1:0, ok_x3?1:0, ok_x4?1:0, ok_x5?1:0);
+                            }
+                        }
+
+                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok && wavel1_ok && wavea1_ok && waveb1_ok && waveb2_ok && waveb3_ok && waved1_ok && wave2d0_ok && wave2d2_ok && wave2d3_ok && wave2d4_ok && wave2e2_ok && wave2e3_ok && wave2f1_ok && wave2f2_ok);
                         if (!ok_27c) {
-                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d wavel1=%d wavea1=%d waveb1=%d waveb2=%d waveb3=%d waved1=%d wave2d0=%d wave2d2=%d wave2d3=%d wave2d4=%d wave2e2=%d wave2e3=%d wave2f1=%d\n",
+                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d wavel1=%d wavea1=%d waveb1=%d waveb2=%d waveb3=%d waved1=%d wave2d0=%d wave2d2=%d wave2d3=%d wave2d4=%d wave2e2=%d wave2e3=%d wave2f1=%d wave2f2=%d\n",
                                     wipe_ok?1:0, vac_ok?1:0, al_ok?1:0, fhc_ok?1:0, r512_clr_ok?1:0,
-                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0, wavel1_ok?1:0, wavea1_ok?1:0, waveb1_ok?1:0, waveb2_ok?1:0, waveb3_ok?1:0, waved1_ok?1:0, wave2d0_ok?1:0, wave2d2_ok?1:0, wave2d3_ok?1:0, wave2d4_ok?1:0, wave2e2_ok?1:0, wave2e3_ok?1:0, wave2f1_ok?1:0);
+                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0, wavel1_ok?1:0, wavea1_ok?1:0, waveb1_ok?1:0, waveb2_ok?1:0, waveb3_ok?1:0, waved1_ok?1:0, wave2d0_ok?1:0, wave2d2_ok?1:0, wave2d3_ok?1:0, wave2d4_ok?1:0, wave2e2_ok?1:0, wave2e3_ok?1:0, wave2f1_ok?1:0, wave2f2_ok?1:0);
                         }
                     }
                     if (m27) scar_qw4_metal_close(m27);

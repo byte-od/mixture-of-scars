@@ -521,16 +521,16 @@ typedef struct ScarGpuQw4ElemParams {
 } ScarGpuQw4ElemParams;
 SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuQw4ElemParams) == 32, "ScarGpuQw4ElemParams must be 32 bytes");
 
-/* Wave C: Grouped MoE batched GEMM chunk descriptor (16B: maps 1 TG.y tile to <= 8 tokens on 1 expert). */
+/* Wave C / 2F-2: Grouped MoE batched GEMM chunk descriptor (16B: maps 1 TG.y tile to <= 32 tokens on 1 expert). */
 typedef struct ScarGpuMoeGemmChunk {
     SCAR_ABI_U32 slot_idx;         /* Expert ID in Full ZC, or local active index in Budgeted MoE LRU wave */
     SCAR_ABI_U32 start_assign;     /* Start offset inside sorted assignments [0..total_assign-1] */
-    SCAR_ABI_U32 t_cnt;            /* Number of tokens in this chunk, strictly in [1..SCAR_QW4_GEMM_TM] */
+    SCAR_ABI_U32 t_cnt;            /* Number of tokens in this chunk, strictly in [1..SCAR_QW4_SGM_TM] */
     SCAR_ABI_U32 flags;            /* Reserved (0) */
 } ScarGpuMoeGemmChunk;
 SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuMoeGemmChunk) == 16, "ScarGpuMoeGemmChunk must be 16 bytes");
 
-/* Wave C: Full Zero-Copy GPU-only MoE group sort & indirect dispatch builder parameters (48B). */
+/* Wave C / 2F-2: Full Zero-Copy GPU-only MoE group sort & indirect dispatch builder parameters (48B). */
 typedef struct ScarGpuMoeGroupSortParams {
     SCAR_ABI_U32 batch_size;
     SCAR_ABI_U32 top_k;
@@ -542,7 +542,7 @@ typedef struct ScarGpuMoeGroupSortParams {
     SCAR_ABI_U32 max_tiles_dn;
     SCAR_ABI_U32 max_scar_dn;
     SCAR_ABI_U32 row_tgs_dn;
-    SCAR_ABI_U32 pad0;
+    SCAR_ABI_U32 chunk_tm;         /* 0 -> SCAR_QW4_GEMM_TM (8u); SCAR_QW4_SGM_TM (32u) iff both gu & dn use SGM */
     SCAR_ABI_U32 pad1;
 } ScarGpuMoeGroupSortParams;
 SCAR_ABI_STATIC_ASSERT(sizeof(ScarGpuMoeGroupSortParams) == 48, "ScarGpuMoeGroupSortParams must be 48 bytes");

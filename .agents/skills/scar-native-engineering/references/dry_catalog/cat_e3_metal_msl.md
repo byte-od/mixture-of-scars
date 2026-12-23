@@ -1,6 +1,6 @@
 # Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`119` Estado 1 + `72` Estado 2 = `191` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`125` Estado 1 + `77` Estado 2 = `202` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
@@ -126,6 +126,12 @@
 | `msl_qw4_ring_load_f32` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Leitor unificado FP32/FP16 `2^E` de `ring_k`/`ring_v` (`8×` em `k_qw4_scache_mh_update`, Wave 2D-2) |
 | `msl_tsallis15_probs_from_tau_generic` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template único de emissão de probabilidades `Tsallis-1.5` a partir de $\tau^*$ pré-bisseccionado (`msl_tsallis15_probs_generic` + `k_qw4_scache_mh_recall` Stage 2D-4) |
 | `msl_qw4_ring_slot_score_sg` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Score SIMDgroup `2^E` FP32/FP16 de slot do `ScarRingBank` compartilhado por Stage 1 & Stage 2 de `k_qw4_scache_mh_recall` (Wave 2D-4) |
+| `msl_qw4_resolve_gemm_chunk` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Resolvedor único de chunk/slot `ep.mode 0/1/2` (`k_qw4_block_gemm` + `k_qw4_block_gemm_i4_sgm`, Wave 2F-2) |
+| `msl_qw4_col_spike_term_2e` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Acumulador `2^E` `COL_SPIKE_FP16` (`k_qw4_block_gemm` + `k_qw4_block_gemm_i4_sgm` hot/cold, Wave 2F-2) |
+| `msl_qw4_raw_f16_row_exact_2e` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Dot SIMD32 `2^E` exato FP16 bruto (`k_qw4_raw_f16_gemm` + `k_qw4_raw_f16_gemm_sgm` cold, Wave 2F-2) |
+| `msl_qw4_sgm_mma_step_16x16` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Micro-step `4-SG 16x16` `simdgroup_matrix` (`i4_sgm` + `raw_f16_gemm_sgm`, Wave 2F-2) |
+| `msl_qw4_sgm_subhalf_err` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Erro exato sub-half pré-scale FTZ-imune (`i4_sgm` + `raw_f16_gemm_sgm`, Wave 2F-2) |
+| `msl_qw4_sgm_store_16x16` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Store SRAM `4-SG 16x16` `simdgroup_float8x8` (`i4_sgm` + `raw_f16_gemm_sgm`, Wave 2F-2) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -202,6 +208,11 @@
 | `qw4_metal_encode_layer_batch` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (encoder único de micro-chunk `B_m <= 128` por camada com `h_off`/`sub_in_off`/`norm_in_off` e `Qw4PrefillCbState`, local em `scar_qw4_metal.mm`, Wave 2E-3) |
 | `qw4_metal_prefill_super_chunk` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (orquestrador Layer-First super-chunked `S <= 2048` com soft-pin `pinned_layer_idx` S3-FIFO e `0.0-ULP`, local em `scar_qw4_metal.mm`, Wave 2E-3) |
 | `qw4_engram_batch_dispatch_fn` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (worker `dispatch_apply_f` plain-C zero-ARC de decodificação paralela `SCARENG1` em lote `S >= 16`, local em `scar_qw4_metal.mm`, Wave 2F-1) |
+| `k_qw4_block_gemm_i4_sgm` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel Apple7+ `simdgroup_matrix 32x32` `INT4_BLK64` + Hölder + fallback `2^E`, Wave 2F-2) |
+| `k_qw4_raw_f16_gemm_sgm` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel Apple7+ `simdgroup_matrix 32x32` FP16 bruto + `2^E` + Hölder + fallback `2^E`, Wave 2F-2) |
+| `qw4_gp_can_use_i4_sgm` | `native/src/metal/scar_qw4_metal.mm` | `scar_metal_loader.h` (predicado `INT4_BLK64 + FP16_SCALES + scar_rank==0` SGM, Wave 2F-2) |
+| `qw4_can_use_i4_sgm_batch` | `native/src/metal/scar_qw4_metal.mm` | `scar_metal_loader.h` (gate único `supports_sgm && B>=8 && gp_ok` `5×` local, Wave 2F-2) |
+| `qw4_can_use_raw_f16_sgm` | `native/src/metal/scar_qw4_metal.mm` | `scar_metal_loader.h` (predicado `RAW_F16` SGM `B>=8, rows>=8`, Wave 2F-2) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**
