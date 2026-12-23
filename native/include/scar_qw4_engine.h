@@ -1032,7 +1032,7 @@ typedef struct ScarQw4MetalLruStats {
     uint64_t cache_misses;    /* Routed Top-K expert cache misses (pread -> pool copies) */
     uint64_t cache_evictions; /* Occupied slots evicted to admit misses */
     uint32_t num_pools;       /* Number of GPU pool MTLBuffers allocated (0 in Full ZC, 1..4 in LRU) */
-    uint32_t pad0;
+    uint32_t direct_io_active;/* 1 if dedicated F_NOCACHE moe_io_fd is active in LRU mode, 0 otherwise */
 } ScarQw4MetalLruStats;
 
 int  scar_qw4_metal_is_available(void);

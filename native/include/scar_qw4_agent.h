@@ -30,8 +30,11 @@ extern "C" {
 #endif
 
 #define SCAR_QW4_PREFIX_CACHE_MAX_ENTRIES      16u
+#define SCAR_QW4_PREFIX_CACHE_MAX_MB           4096u
 #define SCAR_QW4_DISK_PREFIX_CACHE_MAX_ENTRIES 64u
 #define SCAR_QW4_DISK_PREFIX_CACHE_MAX_MB      16384u
+#define SCAR_QW4_MIN_PREFIX_STRIDE             16u
+#define SCAR_QW4_DEFAULT_PREFIX_STRIDE         4096u
 #define SCAR_QW4_AGENT_MAX_MESSAGES            512u
 #define SCAR_QW4_AGENT_MAX_TOOL_CALLS          32u
 #define SCAR_QW4_AGENT_MAX_STOP_STRINGS        8u
@@ -257,6 +260,9 @@ ScarQw4PrefixCache* scar_qw4_prefix_cache_create(uint32_t max_entries, uint64_t 
 void scar_qw4_prefix_cache_destroy(ScarQw4PrefixCache* cache);
 void scar_qw4_prefix_cache_clear(ScarQw4PrefixCache* cache);
 void scar_qw4_prefix_cache_bump_uscar_epoch(ScarQw4PrefixCache* cache);
+/* Configures intermediate disk-only stride checkpoint interval inside scar_qw4_cached_prefill_routed().
+ * Accepts 0 (disabled, default on create) or [SCAR_QW4_MIN_PREFIX_STRIDE, SCAR_QW4_PREFIX_CACHE_MAX_TOKENS]. */
+int  scar_qw4_prefix_cache_set_stride(ScarQw4PrefixCache* cache, uint32_t stride_tokens);
 int  scar_qw4_prefix_cache_attach_disk_dir(
     ScarQw4PrefixCache* cache,
     const char* dir_path,

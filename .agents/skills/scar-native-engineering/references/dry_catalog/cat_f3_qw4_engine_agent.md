@@ -1,6 +1,6 @@
 # Categoria F3 — Motor Qwen4-SCache (`scar_qw4_engine.h`, `scar_qw4_internal.h`), Camada Agêntica (`scar_qw4_agent.h`) & Ferramentas
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`159` Estado 1 + `19` Estado 2 = `178` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`163` Estado 1 + `20` Estado 2 = `183` símbolos (`0` Estado 3)**
 
 ## Categoria F3 — Motor Qwen4-SCache (`scar_qw4_engine.h`, `scar_qw4_internal.h`), Camada Agêntica (`scar_qw4_agent.h`) & Ferramentas
 
@@ -75,7 +75,7 @@
 | `scar_qw4_cpu_uscar_fingerprint` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Consulta ao vivo do fingerprint 64-bit `.uscar v2` no motor C99 (`scar_qw4_engine_cpu.c` + `scar_qw4_agent.c` + Gate 30 + Gate 27l) |
 | `scar_qw4_metal_state_geom_hash` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Consulta ao vivo do `model_geom_hash` (incl. `.uscar v2`) no motor Metal (`scar_qw4_metal.mm` + `scar_qw4_agent.h` + Gate 27l) |
 | `scar_qw4_metal_uscar_fingerprint` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Consulta ao vivo do fingerprint 64-bit `.uscar v2` no motor Metal (`scar_qw4_metal.mm` + `scar_qw4_agent.h` + Gate 27l) |
-| `SCAR_QW4_DISK_PREFIX_CACHE_MAX_ENTRIES` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Teto canônico `64u` de entradas persistentes `SCARQW4P v1` em `--state-dir` (`scar_qw4_agent.h` + `.c` + `scar_qw4_serve.c`) |
+| `SCAR_QW4_DISK_PREFIX_CACHE_MAX_ENTRIES` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Teto canônico `64u` de entradas persistentes `SCARQW4P v1` em `--state-dir` (`scar_qw4_agent.h` + `.c` + `scar_qw4_tool_common.h`) |
 | `scar_qw4_prefix_cache_attach_disk_dir` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Anexação `dir_fd` `O_DIRECTORY|O_NOFOLLOW` + scan leve + auto-unlink GDPR de `--state-dir` (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30) |
 | `scar_qw4_prefix_cache_purge` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Purga completa com zeroização RAM + `unlinkat()` de `.qw4pfx` em disco + atualização de `uscar_fingerprint` (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30) |
 | `scar_qw4_prefix_cache_get_stats` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Consulta de estatísticas híbridas RAM + disco de `ScarQw4PrefixCache` (`scar_qw4_agent.c` + `scar_qw4_serve.c` + Gate 30) |
@@ -166,6 +166,10 @@
 | `scar_qw4_calc_drain_ring_sizes` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Calculadora overflow-safe única de tamanho do anel drain `Biorth -> .uscar v2` (`C99` + `Metal` + `CUDA` + `scar_qw4_containers.c` + Gate 37, Wave 2E-2) |
 | `scar_qw4_calc_work_sc_bytes` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Calculadora overflow-safe única de `d_work_sc` (incl. `s_attn_stash` + `surp_stash` + `d_L_h`; `Metal` + `CUDA`, Wave 2E-2) |
 | `scar_qw4_populate_gpu_step_metrics` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Preenchedor único de `ScarQw4StepMetrics` a partir dos buffers de telemetria GPU (`Metal` + `CUDA`, Wave 2E-2) |
+| `SCAR_QW4_MIN_PREFIX_STRIDE` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Piso canônico `16u` de stride para checkpoints intermediários `SCARQW4P` em disco (`scar_qw4_agent.c` + `scar_qw4_tool_common.h` + Gate 30, Wave 2F-1) |
+| `SCAR_QW4_DEFAULT_PREFIX_STRIDE` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Stride padrão `4096u` de checkpoints intermediários `SCARQW4P` em disco (`scar_qw4_tool_common.h` + Gate 30, Wave 2F-1) |
+| `scar_qw4_prefix_cache_set_stride` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Configurador fail-closed de stride disk-only em `ScarQw4PrefixCache` (`scar_qw4_agent.c` + `scar_qw4_tool_common.h` + Gate 30, Wave 2F-1) |
+| `scar_qw4_tool_open_prefix_cache` | `native/tools/scar_qw4_tool_common.h` | C11 / C++20 | Abertura/anexação única de `ScarQw4PrefixCache` (RAM + disco `--state-dir` + stride) compartilhada por `scar-qw4-serve` e `scar-qw4-infer` (Wave 2F-1) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -179,7 +183,7 @@
 | `scar_qw4_prefix_cache_put` | `native/include/scar_qw4_agent.h` | Já na C ABI pública (`scar_qw4_agent.h`; inserção LRU RAM+disco `is_root=0`, testada em Gate 30; promover no 2º chamador externo) |
 | `scar_qw4_validate_step_flags` | `native/include/scar_qw4_engine.h` | Já em `scar_qw4_engine.h` (wrapper `K=1` sobre `scar_qw4_validate_step_flags_ex`, Wave 2D-0) |
 | `scar_qw4_validate_prefill_args` | `native/include/scar_qw4_engine.h` | Já em `scar_qw4_engine.h` (wrapper `K=1` sobre `scar_qw4_validate_prefill_args_ex`, Wave 2D-0) |
-| `SCAR_QW4_DISK_PREFIX_CACHE_MAX_MB` | `native/include/scar_qw4_agent.h` | Já em `scar_qw4_agent.h` (teto CLI `16384u` MiB para `--disk-cache-mb` em `scar_qw4_serve.c`) |
+| `SCAR_QW4_DISK_PREFIX_CACHE_MAX_MB` | `native/include/scar_qw4_agent.h` | Já em `scar_qw4_agent.h` (teto CLI `16384u` MiB para `--disk-cache-mb` em `scar_qw4_tool_common.h`) |
 | `scar_qw4_cpu_uscar_remember_tokens` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (ligado via `scar_qw4_agent.c` + Gate 30, Wave D1) |
 | `scar_qw4_cpu_uscar_drain_biorth` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (ligado via `scar_qw4_agent.c` + Gate 30, Wave D1) |
 | `scar_qw4_cpu_uscar_get_stats` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (ligado via `scar_qw4_agent.c` + Gate 30, Wave D1) |
@@ -189,6 +193,7 @@
 | `scar_qw4_think_route_probe_cb` | `native/include/scar_qw4_agent.h` | Já em `scar_qw4_agent.h` (callback probe 1× de `scar_qw4_live_think_router_advance`, Wave 2D-1) |
 | `scar_qw4_scache_swap_slot_host` | `native/include/scar_qw4_internal.h` | Já em `scar_qw4_internal.h` (swap in-place FP32/FP16 + aux de dois slots `ScarRingBank`, `1×` em `scar_qw4_scache_reverse_range_host`, Wave 2D-2) |
 | `scar_qw4_state_v2_flags_from_cfg` | `native/include/scar_qw4_internal.h` | Já em `scar_qw4_internal.h` (derivador `1×` em `scar_qw4_state_bind_init_common`, Wave 2D-2) |
+| `SCAR_QW4_PREFIX_CACHE_MAX_MB` | `native/include/scar_qw4_agent.h` | Já em `scar_qw4_agent.h` (teto CLI `4096u` MiB para `--cache-mb` em `scar_qw4_serve.c`, Wave 2F-1) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

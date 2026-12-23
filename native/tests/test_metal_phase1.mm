@@ -9123,11 +9123,85 @@ int main(void) {
                             }
                         }
 
-                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok && wavel1_ok && wavea1_ok && waveb1_ok && waveb2_ok && waveb3_ok && waved1_ok && wave2d0_ok && wave2d2_ok && wave2d3_ok && wave2d4_ok && wave2e2_ok && wave2e3_ok);
+                        /* Gate 27w (Wave 2F-1): Default F_NOCACHE direct_io_active==1 vs SCAR_METAL_MOE_DIRECT_IO=0,
+                         * offset-sorted split-blob read tasks 0.0-ULP parity, & parallel Engram decode (S=32 >= 16) 0.0-ULP! */
+                        bool wave2f1_ok = false;
+                        if (wave2e3_ok) {
+                            ScarQw4EngineConfig c_2f1;
+                            scar_qw4_default_engine_config(&c_2f1);
+                            c_2f1.ring_len     = 32u;
+                            c_2f1.biorth_slots = 8u;
+                            c_2f1.sink_len     = 2u;
+                            c_2f1.verify_crc   = 0;
+
+                            ScopedTempFile f_sp_m("g27w_sp", ".qw4.scar");
+                            ScopedTempFile f_sp_e("g27w_sp", ".eng.scar");
+                            ScopedTempFile f_sp_b("g27w_sp", ".bpe.scar");
+                            bool ok_sp = (scar_test_qw4_build_full_fixture_custom(
+                                              f_sp_m.path, f_sp_e.path, f_sp_b.path, nullptr, nullptr,
+                                              SCAR_TEST_QW4_FIX_SPLIT_MOE_BLOB, 64u, 2u, 2) == 0);
+                            bool ok_dio_def = false, ok_dio_off = false, ok_par_eng = false;
+                            if (ok_sp) {
+                                /* 27w-1: Unset SCAR_METAL_MOE_DIRECT_IO -> direct_io_active == 1u; =0 -> direct_io_active == 0u;
+                                 * S=32 (>= 16 triggers parallel Engram dispatch_apply_f) -> 0.0-ULP memcmp == 0 between both & CPU! */
+                                unsetenv("SCAR_METAL_MOE_DIRECT_IO");
+                                setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", "1", 1);
+                                setenv("SCAR_METAL_MOE_LRU_MAX_SLOTS", "5", 1);
+                                ScarQw4MetalEngine* m_def = nullptr;
+                                int rc_def = scar_qw4_metal_open(f_sp_m.path, f_sp_e.path, f_sp_b.path, nullptr, &c_2f1, &m_def);
+
+                                setenv("SCAR_METAL_MOE_DIRECT_IO", "0", 1);
+                                ScarQw4MetalEngine* m_off = nullptr;
+                                int rc_off = scar_qw4_metal_open(f_sp_m.path, f_sp_e.path, f_sp_b.path, nullptr, &c_2f1, &m_off);
+                                unsetenv("SCAR_METAL_MOE_DIRECT_IO");
+                                unsetenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
+                                unsetenv("SCAR_METAL_MOE_LRU_MAX_SLOTS");
+
+                                ScarQw4CpuEngine* c_ref = nullptr;
+                                int rc_cpu = scar_qw4_cpu_open(f_sp_m.path, f_sp_e.path, f_sp_b.path, nullptr, &c_2f1, &c_ref);
+
+                                if (rc_def == 0 && rc_off == 0 && rc_cpu == 0 &&
+                                    m_def != nullptr && m_off != nullptr && c_ref != nullptr) {
+                                    ScarQw4MetalLruStats st_def = {}, st_off = {};
+                                    ScarQw4ModelInfo info_2f1 = {};
+                                    (void)scar_qw4_metal_get_info(m_def, &info_2f1);
+                                    uint32_t v2f1 = info_2f1.vocab_size;
+                                    ok_dio_def = (scar_qw4_metal_get_lru_stats(m_def, &st_def) == 0 &&
+                                                  st_def.enabled == 1u && st_def.direct_io_active == 1u);
+                                    ok_dio_off = (scar_qw4_metal_get_lru_stats(m_off, &st_off) == 0 &&
+                                                  st_off.enabled == 1u && st_off.direct_io_active == 0u);
+                                    if (ok_dio_def && ok_dio_off && v2f1 > 4u) {
+                                        uint32_t toks32[32];
+                                        for (uint32_t ti = 0u; ti < 32u; ++ti) toks32[ti] = 3u + (ti * 7u) % (v2f1 - 4u);
+                                        std::vector<float> l_def(v2f1, 0.0f), l_off(v2f1, 0.0f), l_cpu(v2f1, 0.0f);
+                                        ScarQw4StepMetrics md = {}, mo = {}, mc = {};
+                                        if (scar_qw4_metal_prefill_tokens(m_def, toks32, 32u, 0u, l_def.data(), &md) == 0 &&
+                                            scar_qw4_metal_prefill_tokens(m_off, toks32, 32u, 0u, l_off.data(), &mo) == 0 &&
+                                            scar_qw4_cpu_prefill_tokens(c_ref, toks32, 32u, 0u, l_cpu.data(), &mc) == 0 &&
+                                            md.delta_bytes == 0 && mo.delta_bytes == 0 &&
+                                            md.chosen_token == mo.chosen_token && md.chosen_token == mc.chosen_token &&
+                                            memcmp(l_def.data(), l_off.data(), (size_t)v2f1 * sizeof(float)) == 0 &&
+                                            scar_test_cos_strict_f64(l_def.data(), l_cpu.data(), v2f1) > 0.9999) {
+                                            ok_par_eng = true;
+                                        }
+                                    }
+                                }
+                                if (c_ref) scar_qw4_cpu_close(c_ref);
+                                if (m_off) scar_qw4_metal_close(m_off);
+                                if (m_def) scar_qw4_metal_close(m_def);
+                            }
+                            wave2f1_ok = (ok_sp && ok_dio_def && ok_dio_off && ok_par_eng);
+                            if (!wave2f1_ok) {
+                                fprintf(stderr, "  [Gate 27w Wave 2F-1 Metal detail] sp=%d dio_def=%d dio_off=%d par_eng=%d\n",
+                                        ok_sp?1:0, ok_dio_def?1:0, ok_dio_off?1:0, ok_par_eng?1:0);
+                            }
+                        }
+
+                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok && wavel1_ok && wavea1_ok && waveb1_ok && waveb2_ok && waveb3_ok && waved1_ok && wave2d0_ok && wave2d2_ok && wave2d3_ok && wave2d4_ok && wave2e2_ok && wave2e3_ok && wave2f1_ok);
                         if (!ok_27c) {
-                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d wavel1=%d wavea1=%d waveb1=%d waveb2=%d waveb3=%d waved1=%d wave2d0=%d wave2d2=%d wave2d3=%d wave2d4=%d wave2e2=%d wave2e3=%d\n",
+                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d wavel1=%d wavea1=%d waveb1=%d waveb2=%d waveb3=%d waved1=%d wave2d0=%d wave2d2=%d wave2d3=%d wave2d4=%d wave2e2=%d wave2e3=%d wave2f1=%d\n",
                                     wipe_ok?1:0, vac_ok?1:0, al_ok?1:0, fhc_ok?1:0, r512_clr_ok?1:0,
-                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0, wavel1_ok?1:0, wavea1_ok?1:0, waveb1_ok?1:0, waveb2_ok?1:0, waveb3_ok?1:0, waved1_ok?1:0, wave2d0_ok?1:0, wave2d2_ok?1:0, wave2d3_ok?1:0, wave2d4_ok?1:0, wave2e2_ok?1:0, wave2e3_ok?1:0);
+                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0, wavel1_ok?1:0, wavea1_ok?1:0, waveb1_ok?1:0, waveb2_ok?1:0, waveb3_ok?1:0, waved1_ok?1:0, wave2d0_ok?1:0, wave2d2_ok?1:0, wave2d3_ok?1:0, wave2d4_ok?1:0, wave2e2_ok?1:0, wave2e3_ok?1:0, wave2f1_ok?1:0);
                         }
                     }
                     if (m27) scar_qw4_metal_close(m27);

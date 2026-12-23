@@ -69,8 +69,9 @@ static void serve_print_usage(void) {
         "  --cache-entries <0..16> In-RAM SCARQW4S prefix snapshot LRU slots (default: 3)\n"
         "  --cache-mb <0..4096>    In-RAM prefix snapshot cache byte budget in MiB (default: 512)\n"
         "  --state-dir <dir>       Optional persistent SCARQW4P v1/v2/v3 disk prefix cache directory\n"
-        "  --disk-cache-entries <N> Max persisted disk prefix entries in [0..64] (default: 8)\n"
-        "  --disk-cache-mb <N>     Max persisted disk prefix bytes in MiB [0..16384] (default: 2048)\n"
+        "  --disk-cache-entries <N> Max persisted disk prefix entries in [0..64] (default: 16)\n"
+        "  --disk-cache-mb <N>     Max persisted disk prefix bytes in MiB [0..16384] (default: 4096)\n"
+        "  --prefix-stride <N>     Disk-only intermediate prefix checkpoint stride (0=off, default: 4096)\n"
         "  --allow-remote-admin    Allow non-loopback clients on /v1/scar/* admin endpoints\n"
         "  --max-tokens <1..16384> Default max_tokens if omitted by client (default: 512)\n"
         "  --max-body-bytes <N>    Max HTTP request body bytes (default: 4194304)\n"
@@ -94,7 +95,8 @@ static void serve_print_usage(void) {
         "  --ring-beta <float>     SCache sliding ring inverse-temp beta\n"
         "  --load-state <path>     Optional initial SCARQW4S snapshot to load at startup\n"
         "  --save-state <path>     Optional path to save SCARQW4S snapshot on clean shutdown\n"
-        "  --no-verify-crc         Skip full container CRC32 on open (faster startup)\n"
+        "  --verify-crc            Verify full multi-GB container payload CRC32 at open (opt-in; Law-1 always on)\n"
+        "  --no-verify-crc         Skip full container payload CRC32 on open (default; Law-1 checks remain)\n"
         "  --self-test             Run loopback HTTP/1.1 + SSE + prefix-cache + error self-test\n"
     );
 }
@@ -2537,9 +2539,6 @@ int main(int argc, char** argv) {
     const char* model_name    = "qwen4-35b-scache";
     uint32_t cache_entries    = 3u;
     uint32_t cache_mb         = 512u;
-    const char* state_dir     = NULL;
-    uint32_t disk_entries     = 8u;
-    uint32_t disk_mb          = 2048u;
     int      allow_remote_adm = 0;
     uint32_t max_tokens       = SCAR_QW4_AGENT_DEFAULT_MAX_TOKENS;
     uint32_t max_body         = SCAR_SERVE_DEFAULT_MAX_BODY;
@@ -2578,23 +2577,8 @@ int main(int argc, char** argv) {
             }
         } else if (strcmp(a, "--cache-mb") == 0) {
             if (++i >= argc ||
-                scar_cli_parse_u32_bounded("scar-qw4-serve:", "--cache-mb", argv[i], 0u, 4096u, &cache_mb) != 0) {
-                return 1;
-            }
-        } else if (strcmp(a, "--state-dir") == 0) {
-            if (scar_cli_parse_path_arg("scar-qw4-serve:", "--state-dir", argc, argv, &i, &state_dir) != 0) {
-                return 1;
-            }
-        } else if (strcmp(a, "--disk-cache-entries") == 0) {
-            if (++i >= argc ||
-                scar_cli_parse_u32_bounded("scar-qw4-serve:", "--disk-cache-entries", argv[i], 0u,
-                                           SCAR_QW4_DISK_PREFIX_CACHE_MAX_ENTRIES, &disk_entries) != 0) {
-                return 1;
-            }
-        } else if (strcmp(a, "--disk-cache-mb") == 0) {
-            if (++i >= argc ||
-                scar_cli_parse_u32_bounded("scar-qw4-serve:", "--disk-cache-mb", argv[i], 0u,
-                                           SCAR_QW4_DISK_PREFIX_CACHE_MAX_MB, &disk_mb) != 0) {
+                scar_cli_parse_u32_bounded("scar-qw4-serve:", "--cache-mb", argv[i], 0u,
+                                           SCAR_QW4_PREFIX_CACHE_MAX_MB, &cache_mb) != 0) {
                 return 1;
             }
         } else if (strcmp(a, "--allow-remote-admin") == 0) {
@@ -2640,48 +2624,17 @@ int main(int argc, char** argv) {
                 host_str, allow_remote_adm ? "ENABLED remotely" : "restricted to loopback");
     }
 
-    if (state_dir != NULL) {
-        if (scar_path_in_dir_may_alias(opts.model_path, state_dir) ||
-            scar_path_in_dir_may_alias(opts.bpe_path, state_dir) ||
-            (opts.engram_path != NULL && scar_path_in_dir_may_alias(opts.engram_path, state_dir)) ||
-            (opts.uscar_path != NULL && scar_path_in_dir_may_alias(opts.uscar_path, state_dir)) ||
-            (opts.load_state_path != NULL && scar_path_in_dir_may_alias(opts.load_state_path, state_dir)) ||
-            (opts.save_state_path != NULL && scar_path_in_dir_may_alias(opts.save_state_path, state_dir))) {
-            fprintf(stderr, "scar-qw4-serve: --state-dir must not alias model/bpe/eng/uscar/save-state paths\n");
-            return 1;
-        }
-    }
-
     ScarQw4ToolEngine te;
     if (scar_qw4_tool_open_engine("scar-qw4-serve:", &opts, &te) != 0) {
         return 1;
     }
 
     int want_ram_cache  = (cache_entries > 0u && cache_mb > 0u) ? 1 : 0;
-    int want_disk_cache = (state_dir != NULL && disk_entries > 0u && disk_mb > 0u) ? 1 : 0;
+    int want_disk_cache = (opts.state_dir != NULL && opts.disk_cache_entries > 0u && opts.disk_cache_mb > 0u) ? 1 : 0;
     ScarQw4PrefixCache* cache = NULL;
-    if (want_ram_cache || want_disk_cache) {
-        cache = scar_qw4_prefix_cache_create(
-            want_ram_cache ? cache_entries : 0u,
-            want_ram_cache ? ((uint64_t)cache_mb * 1024ULL * 1024ULL) : 0ULL);
-        if (cache == NULL) {
-            fprintf(stderr, "scar-qw4-serve: failed to allocate prefix snapshot cache\n");
-            scar_qw4_tool_close_engine(&te);
-            return 1;
-        }
-        if (want_disk_cache) {
-            if (scar_qw4_prefix_cache_attach_disk_dir(
-                    cache, state_dir, disk_entries,
-                    (uint64_t)disk_mb * 1024ULL * 1024ULL,
-                    te.ops.state_geom_hash(te.ops.ctx),
-                    te.ops.uscar_fingerprint(te.ops.ctx),
-                    te.ops.state_snapshot_bytes(te.ops.ctx)) != 0) {
-                fprintf(stderr, "scar-qw4-serve: failed to attach persistent --state-dir '%s'\n", state_dir);
-                scar_qw4_prefix_cache_destroy(cache);
-                scar_qw4_tool_close_engine(&te);
-                return 1;
-            }
-        }
+    if (scar_qw4_tool_open_prefix_cache("scar-qw4-serve:", &opts, &te, cache_entries, cache_mb, &cache) != 0) {
+        scar_qw4_tool_close_engine(&te);
+        return 1;
     }
 
     ServeState st;
@@ -2742,8 +2695,8 @@ int main(int argc, char** argv) {
            (double)st.ops.state_bytes(st.ops.ctx) / (1024.0 * 1024.0),
            (double)st.ops.state_snapshot_bytes(st.ops.ctx) / (1024.0 * 1024.0),
            want_ram_cache ? cache_entries : 0u, want_ram_cache ? cache_mb : 0u,
-           want_disk_cache ? disk_entries : 0u, want_disk_cache ? disk_mb : 0u,
-           want_disk_cache ? state_dir : "off",
+           want_disk_cache ? opts.disk_cache_entries : 0u, want_disk_cache ? opts.disk_cache_mb : 0u,
+           want_disk_cache ? opts.state_dir : "off",
            st.info.has_uscar ? "attached" : "none");
     fflush(stdout);
 

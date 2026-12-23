@@ -317,6 +317,10 @@ static void qw4_print_usage(void) {
         "  --no-auto-rrr            Disable automatic BiorthogonalDualWheel -> .uscar v2 drain (default)\n"
         "  --load-state <path>      Optional SCARQW4S O(1) state snapshot to load before stepping\n"
         "  --save-state <path>      Optional SCARQW4S O(1) state snapshot to save atomically on clean exit\n"
+        "  --state-dir <dir>        Optional persistent SCARQW4P disk prefix cache directory (disk-only)\n"
+        "  --disk-cache-entries <N> Max persisted disk prefix entries in [0..64] (default: 16)\n"
+        "  --disk-cache-mb <N>      Max persisted disk prefix bytes in MiB [0..16384] (default: 4096)\n"
+        "  --prefix-stride <N>      Disk-only intermediate prefix checkpoint stride (0=off, default: 4096)\n"
         "  --prompt <utf8>          Prompt text (encoded via SCARBPE1 or byte fallback)\n"
         "  --prompt-file <path>     Read UTF-8 prompt from regular file [1B..16MiB] (Law-10 O_NOFOLLOW)\n"
         "  --prompt-tokens <csv>    Explicit comma-separated uint32 token IDs\n"
@@ -340,7 +344,8 @@ static void qw4_print_usage(void) {
         "  --so2-phase <u32>        Component-5 planar SO(2) phase dim: 0 or multiple of 64 (default: 64)\n"
         "  --ring-beta <f32>        SCache SlidingRing Tsallis-1.5 scale in (0,4] (default: 0.5)\n"
         "  --backend <auto|metal|cuda|cpu> Execution backend (default: auto)\n"
-        "  --no-verify-crc          Skip full payload CRC32 at open (Law-1 checks remain)\n"
+        "  --verify-crc             Verify full multi-GB payload CRC32 at open (opt-in; Law-1 always on)\n"
+        "  --no-verify-crc          Skip full payload CRC32 at open (default; Law-1 checks remain)\n"
         "  --bench-o1 <steps>       Run N-step O(1) streaming benchmark (verifies delta_bytes==0)\n"
         "  --bench-prefill <tokens> Run N-token batched prompt prefill benchmark (verifies delta_bytes==0)\n"
         "  --gdpr-wipe <hex64>      Execute live <1 ms GDPR 0x00 wipe on attached .uscar v2\n"
@@ -445,6 +450,20 @@ int main(int argc, char** argv) {
         fprintf(stderr, "scar-qw4-infer: --auto-rrr cannot be combined with synthetic --bench-o1/--bench-prefill\n");
         return 1;
     }
+    if (opts.state_dir != NULL) {
+        if (opts.load_state_path != NULL) {
+            fprintf(stderr, "scar-qw4-infer: --state-dir cannot be combined with --load-state\n");
+            return 1;
+        }
+        if (opts.auto_rrr_drain) {
+            fprintf(stderr, "scar-qw4-infer: --state-dir cannot be combined with --auto-rrr\n");
+            return 1;
+        }
+        if (bench_steps > 0u || bench_prefill > 0u) {
+            fprintf(stderr, "scar-qw4-infer: --state-dir cannot be combined with --bench-o1/--bench-prefill\n");
+            return 1;
+        }
+    }
     if (opts.model_path == NULL) {
         fprintf(stderr, "scar-qw4-infer: --model <path> is required (or pass --self-test)\n");
         return 1;
@@ -534,6 +553,7 @@ int main(int argc, char** argv) {
     }
 
     int exit_code = 0;
+    ScarQw4PrefixCache* prefix_cache = NULL;
 
     if (do_gdpr_wipe) {
         double t0 = scar_monotonic_ms();
@@ -546,6 +566,15 @@ int main(int argc, char** argv) {
         }
         printf("[scar-qw4-infer] gdpr_wipe_0x00 hash=0x%016llx elapsed=%.3f ms\n",
                (unsigned long long)gdpr_hash, w_ms);
+    }
+
+    /* Open persistent disk-only SCARQW4P prefix cache AFTER --gdpr-wipe so stale pre-wipe .qw4pfx
+     * files are swept automatically via uscar_fingerprint check (zero RAM cache bloat in single-shot CLI!). */
+    if (opts.state_dir != NULL) {
+        if (scar_qw4_tool_open_prefix_cache("scar-qw4-infer:", &opts, &te, 0u, 0u, &prefix_cache) != 0) {
+            exit_code = 1;
+            goto done;
+        }
     }
 
     if (bench_steps > 0u) {
@@ -671,54 +700,96 @@ int main(int argc, char** argv) {
     if (prompt_len > 0u) {
         ScarQw4StepMetrics last_m;
         memset(&last_m, 0, sizeof(last_m));
-        double t_prefill0 = scar_monotonic_ms();
-        /* Wave C/2E-2: Batched prefill for prompt[0..prompt_len-2] with SKIP_READOUT; when --auto-rrr is active,
-         * chunk at SCAR_QW4_AUTO_RRR_PREFILL_STRIDE (2048) tokens and drain displaced Biorth facts into .uscar v2
-         * host-side between chunks (zero per-token GPU sync, zero ring saturation on 16K-64K+ prompts!). */
-        if (prompt_len > 1u) {
-            size_t prefix_done = 0u;
-            const size_t prefix_total = prompt_len - 1u;
-            const int mid_prefill_rrr = (opts.auto_rrr_drain && info.has_uscar && te.ops.uscar_drain_biorth != NULL) ? 1 : 0;
-            const size_t chunk_cap = mid_prefill_rrr ? (size_t)SCAR_QW4_AUTO_RRR_PREFILL_STRIDE : 65536u;
-            while (prefix_done < prefix_total) {
-                size_t rem = prefix_total - prefix_done;
-                uint32_t chunk_len = (rem > chunk_cap) ? (uint32_t)chunk_cap : (uint32_t)rem;
-                if (te.ops.prefill_tokens(te.ops.ctx, prompt_ids + prefix_done, chunk_len,
-                                          SCAR_QW4_STEP_SKIP_READOUT, NULL, NULL) != 0) {
-                    free(prompt_ids);
-                    exit_code = 1;
-                    goto done;
-                }
-                prefix_done += (size_t)chunk_len;
-                if (mid_prefill_rrr &&
-                    (prefix_done < prefix_total || prefix_total >= (size_t)SCAR_QW4_AUTO_RRR_PREFILL_STRIDE)) {
-                    uint32_t mid_obs = 0u;
-                    uint64_t mid_hash = 0ULL;
-                    int mdrc = te.ops.uscar_drain_biorth(
-                        te.ops.ctx, SCAR_QW4_RRR_DRAIN_MIN_BATCH, &mid_obs, &mid_hash);
-                    if (mdrc < 0) {
-                        fprintf(stderr, "scar-qw4-infer: mid-prefill --auto-rrr Biorth -> .uscar v2 drain failed at tok %zu\n",
-                                prefix_done);
+        double prefill_ms = 0.0;
+        uint32_t cached_prefix_toks = 0u;
+        double restore_ms = 0.0;
+
+        if (prefix_cache != NULL) {
+            if (prompt_len > (size_t)SCAR_QW4_STATE_MAX_STEP_IDX) {
+                fprintf(stderr, "scar-qw4-infer: prompt length %zu exceeds SCARQW4S step bound\n", prompt_len);
+                free(prompt_ids);
+                exit_code = 1;
+                goto done;
+            }
+            const int need_routes = (info.num_ring_banks >= 2u) ? 1 : 0;
+            const int need_tags   = (need_routes &&
+                                     scar_qw4_banks_have_flag(info.ring_banks, info.num_ring_banks,
+                                                              SCAR_QW4_BANK_SUPERSEDE)) ? 1 : 0;
+            uint8_t*  p_routes = need_routes ? (uint8_t*)calloc(prompt_len, 1u) : NULL;
+            uint32_t* p_tags   = need_tags   ? (uint32_t*)calloc(prompt_len, sizeof(uint32_t)) : NULL;
+            if ((need_routes && p_routes == NULL) || (need_tags && p_tags == NULL)) {
+                free(p_routes);
+                free(p_tags);
+                free(prompt_ids);
+                exit_code = 1;
+                goto done;
+            }
+            ScarQw4PrefillResult pf_res;
+            int pf_rc = scar_qw4_cached_prefill_routed(
+                &te.ops, prefix_cache, prompt_ids, p_routes, p_tags,
+                (uint32_t)prompt_len, 0u, 0u, &pf_res);
+            free(p_routes);
+            free(p_tags);
+            if (pf_rc != 0) {
+                fprintf(stderr, "scar-qw4-infer: cached prefill failed\n");
+                free(prompt_ids);
+                exit_code = 1;
+                goto done;
+            }
+            last_m             = pf_res.last_metrics;
+            cached_prefix_toks = pf_res.cached_prefix_tokens;
+            restore_ms         = pf_res.restore_ms;
+            prefill_ms         = pf_res.restore_ms + pf_res.prefill_ms;
+        } else {
+            double t_prefill0 = scar_monotonic_ms();
+            /* Wave C/2E-2: Batched prefill for prompt[0..prompt_len-2] with SKIP_READOUT; when --auto-rrr is active,
+             * chunk at SCAR_QW4_AUTO_RRR_PREFILL_STRIDE (2048) tokens and drain displaced Biorth facts into .uscar v2
+             * host-side between chunks (zero per-token GPU sync, zero ring saturation on 16K-64K+ prompts!). */
+            if (prompt_len > 1u) {
+                size_t prefix_done = 0u;
+                const size_t prefix_total = prompt_len - 1u;
+                const int mid_prefill_rrr = (opts.auto_rrr_drain && info.has_uscar && te.ops.uscar_drain_biorth != NULL) ? 1 : 0;
+                const size_t chunk_cap = mid_prefill_rrr ? (size_t)SCAR_QW4_AUTO_RRR_PREFILL_STRIDE : 65536u;
+                while (prefix_done < prefix_total) {
+                    size_t rem = prefix_total - prefix_done;
+                    uint32_t chunk_len = (rem > chunk_cap) ? (uint32_t)chunk_cap : (uint32_t)rem;
+                    if (te.ops.prefill_tokens(te.ops.ctx, prompt_ids + prefix_done, chunk_len,
+                                              SCAR_QW4_STEP_SKIP_READOUT, NULL, NULL) != 0) {
                         free(prompt_ids);
                         exit_code = 1;
                         goto done;
-                    } else if (mdrc > 0) {
-                        printf("[scar-qw4-infer] auto_rrr_prefill_drain tok=%zu hash=0x%016llx obs=%u\n",
-                               prefix_done, (unsigned long long)mid_hash, mid_obs);
-                        (void)fflush(stdout);
+                    }
+                    prefix_done += (size_t)chunk_len;
+                    if (mid_prefill_rrr &&
+                        (prefix_done < prefix_total || prefix_total >= (size_t)SCAR_QW4_AUTO_RRR_PREFILL_STRIDE)) {
+                        uint32_t mid_obs = 0u;
+                        uint64_t mid_hash = 0ULL;
+                        int mdrc = te.ops.uscar_drain_biorth(
+                            te.ops.ctx, SCAR_QW4_RRR_DRAIN_MIN_BATCH, &mid_obs, &mid_hash);
+                        if (mdrc < 0) {
+                            fprintf(stderr, "scar-qw4-infer: mid-prefill --auto-rrr Biorth -> .uscar v2 drain failed at tok %zu\n",
+                                    prefix_done);
+                            free(prompt_ids);
+                            exit_code = 1;
+                            goto done;
+                        } else if (mdrc > 0) {
+                            printf("[scar-qw4-infer] auto_rrr_prefill_drain tok=%zu hash=0x%016llx obs=%u\n",
+                                   prefix_done, (unsigned long long)mid_hash, mid_obs);
+                            (void)fflush(stdout);
+                        }
                     }
                 }
             }
+            /* Generation-only anti-loop: clear prompt-prefix history before sampling token #1 */
+            if (te.ops.clear_recent_tokens(te.ops.ctx) != 0 ||
+                te.ops.step_token_ex(te.ops.ctx, prompt_ids[prompt_len - 1u], 0u, NULL, &last_m) != 0 ||
+                te.ops.clear_recent_tokens(te.ops.ctx) != 0) {
+                free(prompt_ids);
+                exit_code = 1;
+                goto done;
+            }
+            prefill_ms = scar_monotonic_ms() - t_prefill0;
         }
-        /* Generation-only anti-loop: clear prompt-prefix history before sampling token #1 */
-        if (te.ops.clear_recent_tokens(te.ops.ctx) != 0 ||
-            te.ops.step_token_ex(te.ops.ctx, prompt_ids[prompt_len - 1u], 0u, NULL, &last_m) != 0 ||
-            te.ops.clear_recent_tokens(te.ops.ctx) != 0) {
-            free(prompt_ids);
-            exit_code = 1;
-            goto done;
-        }
-        double prefill_ms = scar_monotonic_ms() - t_prefill0;
         double prefill_tps = (prefill_ms > 0.0) ? ((double)prompt_len / (prefill_ms / 1000.0)) : 0.0;
         printf("output:");
         (void)fflush(stdout);
@@ -832,6 +903,9 @@ int main(int argc, char** argv) {
         printf("\n[scar-qw4-infer] done delta_bytes=%lld support=%u max_prob=%.4f m8=%.4f pruned=%u uscar_hits=%u lcs_prompt=%u lcs_self=%u prefill_tok=%zu prefill_ms=%.1f prefill_tps=%.2f",
                (long long)last_m.delta_bytes, last_m.support_size, last_m.max_prob, last_m.cap_margin_m8,
                last_m.hier_pruned_blocks, last_m.uscar_hits, lcs_prompt, lcs_self, prompt_len, prefill_ms, prefill_tps);
+        if (prefix_cache != NULL) {
+            printf(" cached_prefix=%u restore_ms=%.1f", cached_prefix_toks, restore_ms);
+        }
 #ifdef SCAR_HAS_METAL
         if (te.use_metal) qw4_print_metal_lru_suffix(te.mtl_eng);
 #endif
@@ -840,6 +914,7 @@ int main(int argc, char** argv) {
     }
 
 done:
+    scar_qw4_prefix_cache_destroy(prefix_cache);
     free(prompt_file_buf);
     if (exit_code == 0 && opts.auto_rrr_drain) {
         if (!info.has_uscar || te.ops.uscar_drain_biorth == NULL) {

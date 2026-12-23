@@ -713,7 +713,9 @@ struct ScarQw4MetalEngine {
     std::vector<Qw4MoeMissJob>  moe_miss_jobs;      /* Pre-allocated once at open() (zero per-call heap alloc!) */
     std::vector<Qw4MoeReadTask> moe_read_tasks;     /* Pre-allocated [2 * W_max] once at open() for split-blob parallel pread */
     std::unique_ptr<Qw4MoeBatchPlan> moe_batch_plan; /* Heap-allocated once at open() when moe_lru_enabled (zero stack pressure!) */
-    int                   moe_io_fd          = -1;  /* Companion direct-I/O fd if SCAR_METAL_MOE_DIRECT_IO=1, else -1 (reuses qw4_zc.fd) */
+    int                   moe_io_fd          = -1;  /* Dedicated F_NOCACHE fd in LRU mode (default ON; SCAR_METAL_MOE_DIRECT_IO=0 disables) */
+    bool                  moe_direct_io_active = false; /* True strictly when fcntl(moe_io_fd, F_NOCACHE, 1) succeeded */
+    std::vector<uint32_t> ple_step_hist_buf;        /* Pre-allocated [3 * prefill_super_batch] for parallel Engram decode (delta_bytes==0) */
     id<MTLSharedEvent>                    moe_shared_ev   = nil;
     MTLSharedEventListener*               moe_ev_listener = nil;
     dispatch_queue_t                      moe_ev_queue    = nil;
@@ -1943,6 +1945,14 @@ static int qw4_moe_lru_load_expert_set(
     if (num_tasks == 1u) {
         qw4_moe_read_task_one(&tasks[0]);
     } else if (num_tasks > 1u) {
+        /* Sort split/contiguous pread tasks monotonically by file offset (strict weak ordering; avoids ±276 MiB gu/dn bouncing). */
+        std::sort(tasks, tasks + num_tasks, [](const Qw4MoeReadTask& a, const Qw4MoeReadTask& b) {
+            const size_t oa = (a.kind == 2u) ? a.job->dn_off : a.job->gu_off;
+            const size_t ob = (b.kind == 2u) ? b.job->dn_off : b.job->gu_off;
+            if (oa != ob) return oa < ob;
+            if (a.job->eid != b.job->eid) return a.job->eid < b.job->eid;
+            return a.kind < b.kind;
+        });
         dispatch_apply_f(num_tasks,
                          dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
                          tasks, qw4_moe_read_dispatch_fn);
@@ -2642,12 +2652,11 @@ int scar_qw4_metal_open(
             eng->moe_lru_enabled = true;
             /* Advise MADV_RANDOM on interior non-window routed pages BEFORE e=0 probe in Pass 2 */
             qw4_madvise_routed_slabs_random(&eng->qw4_zc, routed_slab_spans);
-            /* Configure pread() fd: reuse qw4_zc.fd (zero TOCTOU!) with F_RDAHEAD=0, or open F_NOCACHE fd if requested */
+            /* Configure pread() fd: dedicated F_NOCACHE=1 + F_RDAHEAD=0 fd by default (keeps qw4_zc.fd dense mmap
+             * read-ahead intact and prevents MoE reads from thrashing macOS UBC!). SCAR_METAL_MOE_DIRECT_IO=0 falls back. */
             if (eng->qw4_zc.fd < 0) goto fail;
-#ifdef F_RDAHEAD
-            (void)fcntl(eng->qw4_zc.fd, F_RDAHEAD, 0);
-#endif
-            if (direct_io_rc == 1 && direct_io_ov == 1ULL) {
+            const bool use_direct_io = (direct_io_rc == 1) ? (direct_io_ov != 0ULL) : true;
+            if (use_direct_io) {
                 uint64_t io_sz64 = 0ULL;
                 int io_fd = scar_open_regular_fd(qw4_path, 0, &io_sz64);
                 if (io_fd < 0) goto fail;
@@ -2662,9 +2671,13 @@ int scar_qw4_metal_open(
                 (void)fcntl(io_fd, F_RDAHEAD, 0);
 #endif
 #ifdef F_NOCACHE
-                (void)fcntl(io_fd, F_NOCACHE, 1);
+                eng->moe_direct_io_active = (fcntl(io_fd, F_NOCACHE, 1) == 0);
 #endif
                 eng->moe_io_fd = io_fd;
+            } else {
+#ifdef F_RDAHEAD
+                (void)fcntl(eng->qw4_zc.fd, F_RDAHEAD, 0);
+#endif
             }
         } else {
             if (scar_metal_zc_attach_windows(eng->device, &eng->qw4_zc,
@@ -3472,6 +3485,11 @@ int scar_qw4_metal_open(
         }
         eng->prefill_super_batch = B_super;
         const uint32_t B_eng = eng->any_ple ? B_super : B_max;
+        if (eng->has_engram && eng->any_ple) {
+            size_t ple_hist_elems = 0u;
+            if (scar_checked_mul_sz((size_t)B_super, 3u, &ple_hist_elems) != 0) goto fail;
+            eng->ple_step_hist_buf.assign(ple_hist_elems, 0u);
+        }
 
         uint32_t k_max = std::max(h->moe_top_k, 1u);
         if (k_max > SCAR_MOE_MAX_TOPK) k_max = SCAR_MOE_MAX_TOPK;
@@ -3824,6 +3842,8 @@ void scar_qw4_metal_close(ScarQw4MetalEngine* eng) {
         ::close(eng->moe_io_fd);
         eng->moe_io_fd = -1;
     }
+    eng->moe_direct_io_active = false;
+    eng->ple_step_hist_buf.clear();
     eng->qw4_zc.release_all();
     scar_mmap_close(&eng->bpe_mm);
     scar_mmap_close(&eng->eng_mm);
@@ -4010,8 +4030,8 @@ int scar_qw4_metal_get_lru_stats(const ScarQw4MetalEngine* eng, ScarQw4MetalLruS
         out_stats->cache_hits      = eng->moe_lru.cache_hits;
         out_stats->cache_misses    = eng->moe_lru.cache_misses;
         out_stats->cache_evictions = eng->moe_lru.cache_evictions;
-        out_stats->num_pools       = eng->moe_lru.num_pools;
-        out_stats->pad0            = 0u;
+        out_stats->num_pools        = eng->moe_lru.num_pools;
+        out_stats->direct_io_active = eng->moe_direct_io_active ? 1u : 0u;
     }
     return 0;
 }
@@ -5696,6 +5716,24 @@ static int qw4_metal_encode_layer_batch(
  *   - Budgeted MoE LRU: processes all micro-chunks m=0..M-1 of Layer l while Layer l's <= E experts stay pinned,
  *     eliminating 9x-11.5x redundant SSD preads across micro-chunks (hit rate ~40% -> ~93-95% on 16 GB Macs!)
  *   - Strictly O(1) persistent state (delta_bytes == 0), zero per-prefill buffer allocations! */
+/* Plain-C parallel Engram batch decode context for dispatch_apply_f (zero ObjC/ARC inside workers!). */
+struct Qw4EngramBatchCtx {
+    const ScarEngramView* eng_view;
+    const uint32_t*       hist_triples;
+    float*                dst_cat;
+    uint32_t              e_dim;
+    std::atomic<int>*     err_flag;
+};
+
+static void qw4_engram_batch_dispatch_fn(void* ctx, size_t idx) {
+    const Qw4EngramBatchCtx* c = static_cast<const Qw4EngramBatchCtx*>(ctx);
+    if (c->err_flag->load(std::memory_order_relaxed) != 0) return;
+    if (scar_qw4_decode_engram_step_f32(c->eng_view, c->hist_triples + idx * 3u,
+                                        c->dst_cat + idx * (size_t)c->e_dim) != 0) {
+        c->err_flag->store(1, std::memory_order_relaxed);
+    }
+}
+
 static int qw4_metal_prefill_super_chunk(
     ScarQw4MetalEngine* eng,
     const uint32_t* chunk_tokens,
@@ -5729,15 +5767,31 @@ static int qw4_metal_prefill_super_chunk(
 
     @autoreleasepool {
         if (eng->has_engram && eng->any_ple) {
+            if (eng->ple_step_hist_buf.size() < 3u * (size_t)S) return -1;
             const uint32_t e_dim = eng->eng_view.hdr.num_heads * eng->eng_view.hdr.row_dim;
             float* dst_cat = static_cast<float*>([eng->d_engram_cat contents]);
+            if (dst_cat == nullptr) return -1;
+            uint32_t* hbuf = eng->ple_step_hist_buf.data();
             for (uint32_t b = 0u; b < S; ++b) {
-                uint32_t step_h[3], next_h[3];
-                scar_qw4_ple_step_hist(cur_ple_hist, chunk_tokens[b], has_bpe_i, eos_id, V, step_h, next_h);
-                if (scar_qw4_decode_engram_step_f32(&eng->eng_view, step_h, dst_cat + (size_t)b * (size_t)e_dim) != 0) {
-                    return -1;
-                }
+                uint32_t next_h[3];
+                scar_qw4_ple_step_hist(cur_ple_hist, chunk_tokens[b], has_bpe_i, eos_id, V,
+                                       hbuf + (size_t)b * 3u, next_h);
                 memcpy(cur_ple_hist, next_h, sizeof(cur_ple_hist));
+            }
+            if (S >= 16u) {
+                std::atomic<int> eng_err{0};
+                Qw4EngramBatchCtx ectx = { &eng->eng_view, hbuf, dst_cat, e_dim, &eng_err };
+                dispatch_apply_f((size_t)S,
+                                 dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0),
+                                 &ectx, qw4_engram_batch_dispatch_fn);
+                if (eng_err.load(std::memory_order_relaxed) != 0) return -1;
+            } else {
+                for (uint32_t b = 0u; b < S; ++b) {
+                    if (scar_qw4_decode_engram_step_f32(&eng->eng_view, hbuf + (size_t)b * 3u,
+                                                        dst_cat + (size_t)b * (size_t)e_dim) != 0) {
+                        return -1;
+                    }
+                }
             }
         } else {
             for (uint32_t b = 0u; b < S; ++b) {

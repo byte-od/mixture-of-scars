@@ -33,9 +33,13 @@ typedef struct {
     const char*         load_state_path;
     const char*         save_state_path;
     const char*         prompt_file_path;
+    const char*         state_dir;
     ScarQw4EngineConfig cfg;
     ScarQw4RingProfile  ring_profile;
     uint32_t            think_budget;
+    uint32_t            disk_cache_entries;
+    uint32_t            disk_cache_mb;
+    uint32_t            prefix_stride;
     float               temp;
     int                 do_self_test;
     int                 uscar_create;
@@ -45,11 +49,16 @@ typedef struct {
 static inline void scar_qw4_tool_opts_init(ScarQw4ToolOpts* o) {
     memset(o, 0, sizeof(*o));
     scar_qw4_default_engine_config(&o->cfg);
-    /* Single-source high-horizon SCache CLI defaults (pinned at 512/256 for K=1 0.0-ULP compatibility) */
-    o->cfg.ring_len     = SCAR_QW4_DEFAULT_CLI_RING_LEN;
-    o->cfg.biorth_slots = SCAR_QW4_DEFAULT_CLI_BIORTH_SLOTS;
-    o->backend_str      = "auto";
-    o->temp             = 1.0f;
+    /* Single-source CLI defaults: fast header/Law-1 open (full multi-GB payload CRC opt-in via --verify-crc)
+     * and high-horizon SCache + persistent SCARQW4P stride defaults (library defaults remain untouched). */
+    o->cfg.verify_crc     = 0;
+    o->cfg.ring_len       = SCAR_QW4_DEFAULT_CLI_RING_LEN;
+    o->cfg.biorth_slots   = SCAR_QW4_DEFAULT_CLI_BIORTH_SLOTS;
+    o->backend_str        = "auto";
+    o->disk_cache_entries = 16u;
+    o->disk_cache_mb      = 4096u;
+    o->prefix_stride      = SCAR_QW4_DEFAULT_PREFIX_STRIDE;
+    o->temp               = 1.0f;
 }
 
 /* Returns 1 if flag matched & parsed, 0 if not a common flag, -1 on parse error. */
@@ -64,8 +73,40 @@ static inline int scar_qw4_tool_parse_common_opt(
     if (strcmp(a, "--self-test") == 0) {
         o->do_self_test = 1;
         return 1;
+    } else if (strcmp(a, "--verify-crc") == 0) {
+        o->cfg.verify_crc = 1;
+        return 1;
     } else if (strcmp(a, "--no-verify-crc") == 0) {
         o->cfg.verify_crc = 0;
+        return 1;
+    } else if (strcmp(a, "--state-dir") == 0) {
+        return (scar_cli_parse_path_arg(prog_tag, "--state-dir", argc, argv, io_idx, &o->state_dir) == 0) ? 1 : -1;
+    } else if (strcmp(a, "--disk-cache-entries") == 0) {
+        if (++(*io_idx) >= argc ||
+            scar_cli_parse_u32_bounded(prog_tag, "--disk-cache-entries", argv[*io_idx], 0u,
+                                       SCAR_QW4_DISK_PREFIX_CACHE_MAX_ENTRIES, &o->disk_cache_entries) != 0) {
+            return -1;
+        }
+        return 1;
+    } else if (strcmp(a, "--disk-cache-mb") == 0) {
+        if (++(*io_idx) >= argc ||
+            scar_cli_parse_u32_bounded(prog_tag, "--disk-cache-mb", argv[*io_idx], 0u,
+                                       SCAR_QW4_DISK_PREFIX_CACHE_MAX_MB, &o->disk_cache_mb) != 0) {
+            return -1;
+        }
+        return 1;
+    } else if (strcmp(a, "--prefix-stride") == 0) {
+        if (++(*io_idx) >= argc ||
+            scar_cli_parse_u32_bounded(prog_tag, "--prefix-stride", argv[*io_idx], 0u,
+                                       SCAR_QW4_PREFIX_CACHE_MAX_TOKENS, &o->prefix_stride) != 0) {
+            return -1;
+        }
+        if (o->prefix_stride != 0u && o->prefix_stride < SCAR_QW4_MIN_PREFIX_STRIDE) {
+            fprintf(stderr, "%s --prefix-stride must be 0 or in [%u..%u] (got %u)\n",
+                    prog_tag, (unsigned)SCAR_QW4_MIN_PREFIX_STRIDE,
+                    (unsigned)SCAR_QW4_PREFIX_CACHE_MAX_TOKENS, o->prefix_stride);
+            return -1;
+        }
         return 1;
     } else if (strcmp(a, "--model") == 0) {
         return (scar_cli_parse_path_arg(prog_tag, "--model", argc, argv, io_idx, &o->model_path) == 0) ? 1 : -1;
@@ -283,6 +324,24 @@ static inline int scar_qw4_tool_open_engine(
             return -1;
         }
     }
+    /* Centralized NULL-safe Law-10 --state-dir validation & anti-aliasing across ALL 7 model/IO paths
+     * BEFORE --uscar-create, engine open, or --gdpr-wipe (zero disk side effects on invalid CLI pair!). */
+    if (o->state_dir != NULL) {
+        if (o->disk_cache_entries == 0u || o->disk_cache_mb == 0u) {
+            fprintf(stderr, "%s --state-dir requires --disk-cache-entries >= 1 and --disk-cache-mb >= 1\n", prog_tag);
+            return -1;
+        }
+        const char* all_paths[7] = {
+            o->model_path, o->bpe_path, o->engram_path, o->uscar_path,
+            o->load_state_path, o->save_state_path, o->prompt_file_path
+        };
+        for (size_t pi = 0u; pi < 7u; ++pi) {
+            if (all_paths[pi] != NULL && scar_path_in_dir_may_alias(all_paths[pi], o->state_dir)) {
+                fprintf(stderr, "%s --state-dir must not alias model/bpe/eng/uscar/state/prompt paths\n", prog_tag);
+                return -1;
+            }
+        }
+    }
 
     /* Centralized Law-10 fail-closed --auto-rrr validation (symmetrical across infer & serve) */
     if (o->auto_rrr_drain && (o->uscar_path == NULL || o->uscar_path[0] == '\0')) {
@@ -401,12 +460,64 @@ static inline int scar_qw4_tool_open_engine(
     }
 
     if (o->load_state_path != NULL) {
-        if (out_te->ops.load_state_file(out_te->ops.ctx, o->load_state_path, cfg.verify_crc) != 0) {
+        /* Law-1: ALWAYS verify full payload_crc32 on mutable SCARQW4S snapshots regardless of weight --verify-crc flag */
+        if (out_te->ops.load_state_file(out_te->ops.ctx, o->load_state_path, 1) != 0) {
             fprintf(stderr, "%s failed to load SCARQW4S state snapshot '%s'\n", prog_tag, o->load_state_path);
             scar_qw4_tool_close_engine(out_te);
             return -1;
         }
     }
+    return 0;
+}
+
+/* Single-source RAM + persistent disk SCARQW4P prefix cache opener shared by scar-qw4-serve & scar-qw4-infer.
+ * Pass ram_entries=0, ram_mb=0 for disk-only single-shot CLI mode (scar-qw4-infer --state-dir). */
+static inline int scar_qw4_tool_open_prefix_cache(
+    const char* prog_tag,
+    const ScarQw4ToolOpts* o,
+    const ScarQw4ToolEngine* te,
+    uint32_t ram_entries,
+    uint32_t ram_mb,
+    ScarQw4PrefixCache** out_cache
+) {
+    if (out_cache == NULL) return -1;
+    *out_cache = NULL;
+    if (o == NULL || te == NULL) return -1;
+
+    if (o->state_dir != NULL && (o->disk_cache_entries == 0u || o->disk_cache_mb == 0u)) {
+        fprintf(stderr, "%s --state-dir requires --disk-cache-entries >= 1 and --disk-cache-mb >= 1\n", prog_tag);
+        return -1;
+    }
+
+    const int want_ram  = (ram_entries > 0u && ram_mb > 0u) ? 1 : 0;
+    const int want_disk = (o->state_dir != NULL && o->disk_cache_entries > 0u && o->disk_cache_mb > 0u) ? 1 : 0;
+    if (!want_ram && !want_disk) return 0;
+
+    ScarQw4PrefixCache* cache = scar_qw4_prefix_cache_create(
+        want_ram ? ram_entries : 0u,
+        want_ram ? ((uint64_t)ram_mb * 1024ULL * 1024ULL) : 0ULL);
+    if (cache == NULL) {
+        fprintf(stderr, "%s failed to allocate prefix snapshot cache\n", prog_tag);
+        return -1;
+    }
+    if (scar_qw4_prefix_cache_set_stride(cache, o->prefix_stride) != 0) {
+        fprintf(stderr, "%s invalid --prefix-stride %u\n", prog_tag, o->prefix_stride);
+        scar_qw4_prefix_cache_destroy(cache);
+        return -1;
+    }
+    if (want_disk) {
+        if (scar_qw4_prefix_cache_attach_disk_dir(
+                cache, o->state_dir, o->disk_cache_entries,
+                (uint64_t)o->disk_cache_mb * 1024ULL * 1024ULL,
+                te->ops.state_geom_hash(te->ops.ctx),
+                te->ops.uscar_fingerprint(te->ops.ctx),
+                te->ops.state_snapshot_bytes(te->ops.ctx)) != 0) {
+            fprintf(stderr, "%s failed to attach persistent --state-dir '%s'\n", prog_tag, o->state_dir);
+            scar_qw4_prefix_cache_destroy(cache);
+            return -1;
+        }
+    }
+    *out_cache = cache;
     return 0;
 }
 

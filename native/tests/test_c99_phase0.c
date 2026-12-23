@@ -13845,6 +13845,212 @@ static int test_gate30_wavea1_state_snapshot_and_agent(void) {
         CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 30: serve --disk-cache-entries 999 not rejected");
     }
 
+    /* 6. Wave 2F-1: SCARQW4P Disk-Only Stride Checkpoints + scar-qw4-infer --state-dir + Fail-Closed Guards */
+    {
+        char p_sdir2f[512], p_pf2f[512];
+        CHECK_TRUE(scar_fmt_tmp_path(p_sdir2f, sizeof(p_sdir2f), "scar_g30_2f1_%lu_dir", pid) == 0 &&
+                   scar_fmt_tmp_path(p_pf2f,   sizeof(p_pf2f),   "scar_g30_2f1_%lu_prompt.txt", pid) == 0,
+                   "Gate 30 2F-1: tmp paths");
+        (void)unlink(p_pf2f);
+
+        ScarQw4PrefixCache* pc2f = scar_qw4_prefix_cache_create(2u, (uint64_t)(2u * snap_sz));
+        CHECK_TRUE(pc2f != NULL, "Gate 30 2F-1: create cache");
+        /* Fail-closed stride bounds */
+        CHECK_TRUE(scar_qw4_prefix_cache_set_stride(NULL, 16u) != 0 &&
+                   scar_qw4_prefix_cache_set_stride(pc2f, 1u) != 0 &&
+                   scar_qw4_prefix_cache_set_stride(pc2f, SCAR_QW4_MIN_PREFIX_STRIDE - 1u) != 0 &&
+                   scar_qw4_prefix_cache_set_stride(pc2f, SCAR_QW4_PREFIX_CACHE_MAX_TOKENS + 1u) != 0 &&
+                   scar_qw4_prefix_cache_set_stride(pc2f, SCAR_QW4_DEFAULT_PREFIX_STRIDE) == 0 &&
+                   scar_qw4_prefix_cache_set_stride(pc2f, 0u) == 0 &&
+                   scar_qw4_prefix_cache_set_stride(pc2f, 16u) == 0,
+                   "Gate 30 2F-1: set_stride bounds validation");
+
+        uint64_t gh2f = scar_qw4_cpu_state_geom_hash(eng);
+        uint64_t fp2f = scar_qw4_cpu_uscar_fingerprint(eng);
+        CHECK_TRUE(scar_qw4_prefix_cache_attach_disk_dir(
+                       pc2f, p_sdir2f, 8u, (uint64_t)(16u * snap_sz + 65536u), gh2f, fp2f, snap_sz) == 0,
+                   "Gate 30 2F-1: attach disk dir");
+
+        ScarQw4BackendOps ops2f;
+        CHECK_TRUE(scar_qw4_backend_init_cpu(eng, &ops2f) == 0, "Gate 30 2F-1: init cpu backend ops");
+        /* Run a 48-token prompt with stride=16: disk captures [16, 32, 47] while RAM holds ONLY [47] (stride is disk-only!) */
+        uint32_t seq48[48];
+        for (uint32_t i = 0u; i < 48u; ++i) seq48[i] = 10u + (i % 97u);
+        ScarQw4PrefillResult r_cold;
+        CHECK_TRUE(scar_qw4_cached_prefill_ex(&ops2f, pc2f, seq48, 48u, 0u, 0u, &r_cold) == 0 &&
+                   r_cold.cached_prefix_tokens == 0u,
+                   "Gate 30 2F-1: cold 48-tok stride prefill");
+        ScarQw4PrefixCacheStats st2f;
+        CHECK_TRUE(scar_qw4_prefix_cache_get_stats(pc2f, &st2f) == 0 &&
+                   st2f.active_entries == 1u &&
+                   st2f.disk_active_entries == 3u,
+                   "Gate 30 2F-1: RAM must keep only final (1) while disk captures stride [16, 32, 47] (3)");
+
+        /* Edited prompt diverging at token 34 MUST restore stride checkpoint 32 from disk with 0.0-ULP parity! */
+        uint32_t seq48_edit[48];
+        memcpy(seq48_edit, seq48, sizeof(seq48));
+        seq48_edit[34] = 123u;
+        ScarQw4PrefillResult r_edit;
+        CHECK_TRUE(scar_qw4_cached_prefill_ex(&ops2f, pc2f, seq48_edit, 48u, 0u, 0u, &r_edit) == 0 &&
+                   r_edit.cached_prefix_tokens == 32u,
+                   "Gate 30 2F-1: partial edit at tok 34 must hit disk stride checkpoint 32");
+        float l_edit_cached[128], l_edit_fresh[128];
+        ScarQw4StepMetrics m_ec, m_ef;
+        CHECK_TRUE(scar_qw4_cpu_step_token(eng, 55u, l_edit_cached, &m_ec) == 0 &&
+                   scar_qw4_cpu_reset_state(eng) == 0 &&
+                   scar_qw4_cpu_prefill_tokens(eng, seq48_edit, 47u, SCAR_QW4_STEP_SKIP_READOUT, NULL, NULL) == 0 &&
+                   scar_qw4_cpu_clear_recent_tokens(eng) == 0 &&
+                   scar_qw4_cpu_step_token(eng, seq48_edit[47], NULL, NULL) == 0 &&
+                   scar_qw4_cpu_clear_recent_tokens(eng) == 0 &&
+                   scar_qw4_cpu_step_token(eng, 55u, l_edit_fresh, &m_ef) == 0 &&
+                   m_ec.chosen_token == m_ef.chosen_token &&
+                   memcmp(l_edit_cached, l_edit_fresh, 128u * sizeof(float)) == 0,
+                   "Gate 30 2F-1: stride checkpoint restore must be 0.0-ULP exact vs fresh prefill");
+
+        CHECK_TRUE(scar_qw4_prefix_cache_purge(pc2f, 0, 0, 0ULL, 0ULL) == 0, "Gate 30 2F-1: purge disk dir");
+        scar_qw4_prefix_cache_destroy(pc2f);
+
+        /* CLI tests for scar-qw4-infer --state-dir (cold + warm hit + agent-pro K=5 + --verify-crc + fail-closed guards) */
+        const char* inf_cands[4] = { "build_san/scar-qw4-infer", "./scar-qw4-infer",
+                                     "build/scar-qw4-infer", "native/build/scar-qw4-infer" };
+        const char* inf_bin = scar_test_find_cli_bin(inf_cands, 4u);
+        CHECK_TRUE(inf_bin != NULL, "Gate 30 2F-1: scar-qw4-infer binary not found");
+        const char* ptxt = "hello world repeated prefix test for 2F-1 stride disk cache verification";
+        CHECK_TRUE(scar_write_buffer_atomic(p_pf2f, (const uint8_t*)ptxt, strlen(ptxt)) == 0,
+                   "Gate 30 2F-1: write tmp prompt file");
+        char cmd[4096], p_out[512];
+        CHECK_TRUE(scar_fmt_tmp_path(p_out, sizeof(p_out), "scar_g30_2f1_%lu_out.txt", pid) == 0,
+                   "Gate 30 2F-1: tmp out path");
+        /* Cold + Warm hit on --ring-profile agent-pro + --verify-crc */
+        snprintf(cmd, sizeof(cmd),
+                 "%s --backend cpu --model %s --bpe %s --ring-profile agent-pro --ring-len 32 --biorth-slots 8 --sink-len 2 "
+                 "--state-dir %s --prefix-stride 16 --verify-crc --prompt-file %s --max-tokens 2 > %s 2>&1",
+                 inf_bin, p_m, p_b, p_sdir2f, p_pf2f, p_out);
+        CHECK_TRUE(system(cmd) == 0, "Gate 30 2F-1: infer --state-dir agent-pro cold failed");
+        snprintf(cmd, sizeof(cmd),
+                 "%s --backend cpu --model %s --bpe %s --ring-profile agent-pro --ring-len 32 --biorth-slots 8 --sink-len 2 "
+                 "--state-dir %s --prefix-stride 16 --prompt-file %s --max-tokens 2 > %s 2>&1",
+                 inf_bin, p_m, p_b, p_sdir2f, p_pf2f, p_out);
+        CHECK_TRUE(system(cmd) == 0, "Gate 30 2F-1: infer --state-dir agent-pro warm failed");
+        uint8_t* obuf = NULL; size_t olen = 0u;
+        CHECK_TRUE(scar_read_regular_file_bounded(p_out, 1u, 65536u, &obuf, &olen) == 0 && obuf != NULL &&
+                   scar_find_bytes(obuf, olen, (const uint8_t*)"cached_prefix=", 14u) != NULL &&
+                   scar_find_bytes(obuf, olen, (const uint8_t*)"cached_prefix=0 ", 16u) == NULL,
+                   "Gate 30 2F-1: infer --state-dir warm run must report cached_prefix > 0");
+        free(obuf);
+
+        /* Fail-closed mutual-exclusion & bad stride / zero disk budget / prompt-file aliasing rejections */
+        snprintf(cmd, sizeof(cmd), "%s --backend cpu --model %s --state-dir %s --load-state %s >/dev/null 2>&1",
+                 inf_bin, p_m, p_sdir2f, p_st);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 30 2F-1: infer --state-dir + --load-state not rejected");
+        snprintf(cmd, sizeof(cmd), "%s --backend cpu --model %s --uscar %s --state-dir %s --auto-rrr >/dev/null 2>&1",
+                 inf_bin, p_m, p_u, p_sdir2f);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 30 2F-1: infer --state-dir + --auto-rrr not rejected");
+        snprintf(cmd, sizeof(cmd), "%s --backend cpu --model %s --state-dir %s --bench-prefill 8 >/dev/null 2>&1",
+                 inf_bin, p_m, p_sdir2f);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 30 2F-1: infer --state-dir + --bench-prefill not rejected");
+        snprintf(cmd, sizeof(cmd), "%s --backend cpu --model %s --state-dir %s --disk-cache-entries 0 --prompt hi >/dev/null 2>&1",
+                 inf_bin, p_m, p_sdir2f);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 30 2F-1: infer --state-dir + --disk-cache-entries 0 not rejected");
+        snprintf(cmd, sizeof(cmd), "%s --backend cpu --model %s --prefix-stride 1 --prompt hi >/dev/null 2>&1",
+                 inf_bin, p_m);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 30 2F-1: infer --prefix-stride 1 not rejected");
+
+        /* No-side-effect guarantee: --state-dir + --disk-cache-mb 0 MUST fail BEFORE --uscar-create creates file on disk! */
+        {
+            char p_noside[512];
+            CHECK_TRUE(scar_fmt_tmp_path(p_noside, sizeof(p_noside), "scar_g30_2f1_%lu_noside.uscar", pid) == 0,
+                       "Gate 30 2F-1: noside uscar path");
+            (void)unlink(p_noside);
+            snprintf(cmd, sizeof(cmd),
+                     "%s --backend cpu --model %s --uscar %s --uscar-create --state-dir %s --disk-cache-mb 0 --prompt hi >/dev/null 2>&1",
+                     inf_bin, p_m, p_noside, p_sdir2f);
+            struct stat st_ns;
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)) &&
+                       lstat(p_noside, &st_ns) != 0 && errno == ENOENT,
+                       "Gate 30 2F-1: invalid --state-dir + --disk-cache-mb 0 must fail before --uscar-create");
+            (void)unlink(p_noside);
+        }
+
+        /* Law-1 guarantee: --load-state MUST still verify full payload CRC32 even under default fast CLI open (no --verify-crc)! */
+        {
+            char p_badst[512];
+            CHECK_TRUE(scar_fmt_tmp_path(p_badst, sizeof(p_badst), "scar_g30_2f1_%lu_bad.qw4state", pid) == 0,
+                       "Gate 30 2F-1: bad state path");
+            uint8_t* bad_s = (uint8_t*)malloc(snap_sz);
+            CHECK_TRUE(bad_s != NULL, "Gate 30 2F-1: alloc bad_s");
+            memcpy(bad_s, snap, snap_sz);
+            bad_s[snap_sz - 1u] ^= 0x01u; /* flip 1 payload bit without updating payload_crc32 */
+            CHECK_TRUE(scar_write_buffer_atomic(p_badst, bad_s, snap_sz) == 0, "Gate 30 2F-1: write bad state");
+            free(bad_s);
+            snprintf(cmd, sizeof(cmd), "%s --backend cpu --model %s --load-state %s --prompt hi >/dev/null 2>&1",
+                     inf_bin, p_m, p_badst);
+            CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)),
+                       "Gate 30 2F-1: bit-flipped --load-state must be rejected even without --verify-crc");
+            (void)unlink(p_badst);
+        }
+
+        /* GDPR non-resurrection: --gdpr-wipe + --state-dir MUST sweep stale pre-wipe .qw4pfx files even with no prompt! */
+        {
+            char p_u2f[512], p_sdir_gdpr[512];
+            CHECK_TRUE(scar_fmt_tmp_path(p_u2f,       sizeof(p_u2f),       "scar_g30_2f1_%lu_gdpr.uscar", pid) == 0 &&
+                       scar_fmt_tmp_path(p_sdir_gdpr, sizeof(p_sdir_gdpr), "scar_g30_2f1_%lu_gdpr_dir",   pid) == 0,
+                       "Gate 30 2F-1: gdpr tmp paths");
+            (void)unlink(p_u2f);
+            CHECK_TRUE(scar_copy_file_atomic(p_u, p_u2f) == 0, "Gate 30 2F-1: copy uscar for gdpr test");
+            /* Mint a fresh cartridge in p_u2f (chash in p_u was already wiped earlier in Gate 30!) */
+            const uint64_t gdpr_h2f = 0x2F102F102F102F10ULL;
+            {
+                ScarMmapView um2f;
+                CHECK_TRUE(scar_mmap_open(p_u2f, 1, &um2f) == 0, "Gate 30 2F-1: mmap p_u2f");
+                float q_g[64], y_g[64];
+                for (uint32_t k = 0u; k < 64u; ++k) { q_g[k] = (k == 0u) ? 1.0f : 0.0f; y_g[k] = 0.25f; }
+                int mrc = uscar_v2_mint_rrr_cartridge(&um2f, gdpr_h2f, q_g, y_g, 1, 2u, 1.0e-2f, 0.0f);
+                scar_mmap_close(&um2f);
+                CHECK_TRUE(mrc == 0, "Gate 30 2F-1: mint fresh cartridge in p_u2f");
+            }
+            snprintf(cmd, sizeof(cmd),
+                     "%s --backend cpu --model %s --bpe %s --uscar %s --state-dir %s --prompt-file %s --max-tokens 1 >/dev/null 2>&1",
+                     inf_bin, p_m, p_b, p_u2f, p_sdir_gdpr, p_pf2f);
+            CHECK_TRUE(system(cmd) == 0, "Gate 30 2F-1: seed gdpr state-dir");
+            snprintf(cmd, sizeof(cmd),
+                     "%s --backend cpu --model %s --bpe %s --uscar %s --state-dir %s --gdpr-wipe 0x%016llx >/dev/null 2>&1",
+                     inf_bin, p_m, p_b, p_u2f, p_sdir_gdpr, (unsigned long long)gdpr_h2f);
+            CHECK_TRUE(system(cmd) == 0, "Gate 30 2F-1: infer --gdpr-wipe + --state-dir");
+            /* Subsequent run on same prompt MUST report cached_prefix=0 (all pre-wipe .qw4pfx swept!) */
+            snprintf(cmd, sizeof(cmd),
+                     "%s --backend cpu --model %s --bpe %s --uscar %s --state-dir %s --prompt-file %s --max-tokens 1 > %s 2>&1",
+                     inf_bin, p_m, p_b, p_u2f, p_sdir_gdpr, p_pf2f, p_out);
+            CHECK_TRUE(system(cmd) == 0, "Gate 30 2F-1: post-gdpr infer run");
+            uint8_t* gbuf = NULL; size_t glen = 0u;
+            CHECK_TRUE(scar_read_regular_file_bounded(p_out, 1u, 65536u, &gbuf, &glen) == 0 && gbuf != NULL &&
+                       scar_find_bytes(gbuf, glen, (const uint8_t*)"cached_prefix=0 ", 16u) != NULL,
+                       "Gate 30 2F-1: post-gdpr infer run must see cached_prefix=0 (stale snapshots swept)");
+            free(gbuf);
+            ScarQw4PrefixCache* pc_gclr = scar_qw4_prefix_cache_create(0u, 0ULL);
+            if (pc_gclr != NULL) {
+                (void)scar_qw4_prefix_cache_attach_disk_dir(pc_gclr, p_sdir_gdpr, 16u, (uint64_t)(32u * snap_sz + 65536u), 1ULL, 0ULL, snap_sz);
+                (void)scar_qw4_prefix_cache_purge(pc_gclr, 0, 0, 0ULL, 0ULL);
+                scar_qw4_prefix_cache_destroy(pc_gclr);
+            }
+            (void)unlink(p_u2f);
+            (void)rmdir(p_sdir_gdpr);
+        }
+
+        /* Clean up p_sdir2f .qw4pfx files via a quick attach+purge before rmdir */
+        {
+            ScarQw4PrefixCache* pc_clr = scar_qw4_prefix_cache_create(0u, 0ULL);
+            if (pc_clr != NULL) {
+                (void)scar_qw4_prefix_cache_attach_disk_dir(pc_clr, p_sdir2f, 16u, (uint64_t)(32u * snap_sz + 65536u), 1ULL, 0ULL, snap_sz);
+                (void)scar_qw4_prefix_cache_purge(pc_clr, 0, 0, 0ULL, 0ULL);
+                scar_qw4_prefix_cache_destroy(pc_clr);
+            }
+        }
+        (void)unlink(p_out);
+        (void)unlink(p_pf2f);
+        (void)rmdir(p_sdir2f);
+    }
+
     free(snap);
     scar_qw4_cpu_close(eng);
     (void)unlink(p_m); (void)unlink(p_e); (void)unlink(p_b); (void)unlink(p_u);

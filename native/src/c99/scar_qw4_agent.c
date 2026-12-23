@@ -304,6 +304,7 @@ struct ScarQw4PrefixCache {
     uint64_t           misses;
     uint64_t           evictions;
     uint64_t           uscar_epoch;
+    uint32_t           checkpoint_stride;
     Qw4PrefixSlot*     slots;
     /* Optional pinned-fd disk persistence tier (SCARQW4P v1, mode 0600, O_NOFOLLOW) */
     int                disk_dir_fd;
@@ -899,6 +900,16 @@ int scar_qw4_prefix_cache_attach_disk_dir(
         cache->disk_slots              = NULL;
         return -1;
     }
+    return 0;
+}
+
+int scar_qw4_prefix_cache_set_stride(ScarQw4PrefixCache* cache, uint32_t stride_tokens) {
+    if (cache == NULL) return -1;
+    if (stride_tokens != 0u &&
+        (stride_tokens < SCAR_QW4_MIN_PREFIX_STRIDE || stride_tokens > SCAR_QW4_PREFIX_CACHE_MAX_TOKENS)) {
+        return -1;
+    }
+    cache->checkpoint_stride = stride_tokens;
     return 0;
 }
 
@@ -1508,6 +1519,7 @@ static int qw4_cache_snapshot_fits(
     uint32_t prefix_len,
     int has_routes,
     int has_tags,
+    int disk_only,
     size_t* out_sz
 ) {
     if (out_sz != NULL) *out_sz = 0u;
@@ -1515,10 +1527,10 @@ static int qw4_cache_snapshot_fits(
         prefix_len > SCAR_QW4_PREFIX_CACHE_MAX_TOKENS) {
         return 0;
     }
-    if (cache->max_entries == 0u && cache->disk_dir_fd < 0) return 0;
+    if ((disk_only || cache->max_entries == 0u) && cache->disk_dir_fd < 0) return 0;
     size_t sz = ops->state_snapshot_bytes(ops->ctx);
     if (sz == 0u) return 0;
-    int fits_ram = (cache->max_entries > 0u && (uint64_t)sz <= cache->max_total_bytes) ? 1 : 0;
+    int fits_ram = (!disk_only && cache->max_entries > 0u && (uint64_t)sz <= cache->max_total_bytes) ? 1 : 0;
     size_t d_sz  = (cache->disk_dir_fd >= 0 && sz == cache->disk_expected_snap_len)
                  ? scar_qw4_disk_prefix_calc_total_bytes_ex(prefix_len, has_routes, has_tags, sz) : 0u;
     int fits_disk = (cache->disk_dir_fd >= 0 && cache->disk_max_entries > 0u &&
@@ -1535,12 +1547,13 @@ static int qw4_cache_capture_snapshot(
     const uint8_t* route_ids_opt,
     const uint32_t* route_tags_opt,
     uint32_t prefix_len,
-    int is_root
+    int is_root,
+    int disk_only
 ) {
     size_t sz = 0u;
     if (!qw4_cache_snapshot_fits(ops, cache, prefix_len,
                                  route_ids_opt != NULL ? 1 : 0,
-                                 route_tags_opt != NULL ? 1 : 0, &sz)) return 0;
+                                 route_tags_opt != NULL ? 1 : 0, disk_only, &sz)) return 0;
     uint8_t* tmp = (uint8_t*)malloc(sz);
     if (tmp == NULL) return 0;
     int stored = 0;
@@ -1552,10 +1565,13 @@ static int qw4_cache_capture_snapshot(
         memcpy(&sh, tmp, sizeof(sh));
         if (sh.step_idx == (uint64_t)prefix_len) {
             uint64_t th = qw4_prefix_hash_key(tokens, route_ids_opt, route_tags_opt, prefix_len);
-            int ram_slot = -1;
-            int ram_ok  = (qw4_prefix_cache_put_ram(cache, tokens, route_ids_opt, route_tags_opt,
-                                                    prefix_len, th, tmp, written, is_root, &ram_slot) == 0 &&
-                           ram_slot >= 0) ? 1 : 0;
+            int ram_ok = 0;
+            if (!disk_only) {
+                int ram_slot = -1;
+                ram_ok = (qw4_prefix_cache_put_ram(cache, tokens, route_ids_opt, route_tags_opt,
+                                                   prefix_len, th, tmp, written, is_root, &ram_slot) == 0 &&
+                          ram_slot >= 0) ? 1 : 0;
+            }
             int disk_ok = qw4_prefix_cache_put_disk(cache, tokens, route_ids_opt, route_tags_opt,
                                                     prefix_len, th, tmp, written, is_root);
             stored = (ram_ok || disk_ok) ? 1 : 0;
@@ -1823,51 +1839,48 @@ int scar_qw4_cached_prefill_routed(
     uint32_t save_at = (save_prefix_len_opt > 0u && save_prefix_len_opt < pre_end) ? save_prefix_len_opt : pre_end;
     uint32_t dirty_tag_mask = 0u;
 
-    /* Optional intermediate system+tools root prefix snapshot capture (reusable across unrelated user prompts!) */
+    /* Optional intermediate system+tools root prefix marker (reusable across unrelated user prompts!) */
     if (cache_opt != NULL && sys_prefix_len_opt > 0u && start_pos >= sys_prefix_len_opt) {
         qw4_prefix_cache_mark_root(cache_opt, tokens, route_ids_opt, route_tags_opt, sys_prefix_len_opt);
     }
-    if (cache_opt != NULL && sys_prefix_len_opt > start_pos && sys_prefix_len_opt < save_at) {
-        if (qw4_prefill_routed_span(ops, &info, tokens + start_pos,
-                                    route_ids_opt != NULL ? (route_ids_opt + start_pos) : NULL,
-                                    route_tags_opt != NULL ? (route_tags_opt + start_pos) : NULL,
-                                    sys_prefix_len_opt - start_pos, SCAR_QW4_STEP_SKIP_READOUT,
-                                    &dirty_tag_mask, &res.last_metrics, &res.total_uscar_hits) != 0) {
-            qw4_clear_dirty_bank_tags(ops, &dirty_tag_mask);
-            return -1;
-        }
-        start_pos = sys_prefix_len_opt;
-        (void)qw4_cache_capture_snapshot(ops, cache_opt, tokens, route_ids_opt, route_tags_opt, start_pos, 1);
-    }
 
-    /* Optional BPE-invariant turn_prefix checkpoint BEFORE ephemeral generation header (<|im_start|>assistant\n...) */
-    if (save_at > start_pos) {
+    /* Unified stop-loop covering sys_root, optional disk-only stride checkpoints (Wave 2F-1),
+     * BPE-invariant turn_prefix (save_at), and ephemeral generation header tail [save_at .. pre_end). */
+    const uint32_t stride = (cache_opt != NULL && cache_opt->disk_dir_fd >= 0 &&
+                             cache_opt->disk_max_entries > 0u) ? cache_opt->checkpoint_stride : 0u;
+    while (start_pos < pre_end) {
+        uint32_t next_stop = pre_end;
+        if (save_at > start_pos && save_at < next_stop) next_stop = save_at;
+        if (cache_opt != NULL && sys_prefix_len_opt > start_pos &&
+            sys_prefix_len_opt < save_at && sys_prefix_len_opt < next_stop) {
+            next_stop = sys_prefix_len_opt;
+        }
+        if (stride > 0u && start_pos < save_at) {
+            uint64_t next_s64 = ((uint64_t)(start_pos / stride) + 1ULL) * (uint64_t)stride;
+            if (next_s64 < (uint64_t)next_stop &&
+                next_s64 <= (uint64_t)SCAR_QW4_PREFIX_CACHE_MAX_TOKENS &&
+                ((uint64_t)next_stop - next_s64) >= (uint64_t)(stride >> 1) &&
+                qw4_cache_snapshot_fits(ops, cache_opt, (uint32_t)next_s64,
+                                        route_ids_opt != NULL ? 1 : 0,
+                                        route_tags_opt != NULL ? 1 : 0, 1, NULL)) {
+                next_stop = (uint32_t)next_s64;
+            }
+        }
         if (qw4_prefill_routed_span(ops, &info, tokens + start_pos,
                                     route_ids_opt != NULL ? (route_ids_opt + start_pos) : NULL,
                                     route_tags_opt != NULL ? (route_tags_opt + start_pos) : NULL,
-                                    save_at - start_pos, SCAR_QW4_STEP_SKIP_READOUT,
+                                    next_stop - start_pos, SCAR_QW4_STEP_SKIP_READOUT,
                                     &dirty_tag_mask, &res.last_metrics, &res.total_uscar_hits) != 0) {
             qw4_clear_dirty_bank_tags(ops, &dirty_tag_mask);
             return -1;
         }
-        start_pos = save_at;
-        if (cache_opt != NULL && save_at > res.cached_prefix_tokens) {
-            int is_sys_root = (sys_prefix_len_opt > 0u && save_at == sys_prefix_len_opt) ? 1 : 0;
-            (void)qw4_cache_capture_snapshot(ops, cache_opt, tokens, route_ids_opt, route_tags_opt, save_at, is_sys_root);
+        start_pos = next_stop;
+        if (cache_opt != NULL && start_pos <= save_at && start_pos > res.cached_prefix_tokens) {
+            int is_sys_root = (sys_prefix_len_opt > 0u && start_pos == sys_prefix_len_opt) ? 1 : 0;
+            int is_stride   = (!is_sys_root && start_pos != save_at) ? 1 : 0;
+            (void)qw4_cache_capture_snapshot(ops, cache_opt, tokens, route_ids_opt, route_tags_opt,
+                                             start_pos, is_sys_root, is_stride);
         }
-    }
-
-    /* Prefill any remaining ephemeral generation header tokens [save_at .. pre_end - 1] without wasting a snapshot slot */
-    if (pre_end > start_pos) {
-        if (qw4_prefill_routed_span(ops, &info, tokens + start_pos,
-                                    route_ids_opt != NULL ? (route_ids_opt + start_pos) : NULL,
-                                    route_tags_opt != NULL ? (route_tags_opt + start_pos) : NULL,
-                                    pre_end - start_pos, SCAR_QW4_STEP_SKIP_READOUT,
-                                    &dirty_tag_mask, &res.last_metrics, &res.total_uscar_hits) != 0) {
-            qw4_clear_dirty_bank_tags(ops, &dirty_tag_mask);
-            return -1;
-        }
-        start_pos = pre_end;
     }
 
     /* Generation-only anti-loop ring discipline + honor FULL route boundary on final token n_tokens - 1! */
@@ -1950,7 +1963,7 @@ int scar_qw4_cache_capture_post_turn(
         return 0;
     }
     uint32_t total = (uint32_t)total_u64;
-    if (!qw4_cache_snapshot_fits(ops, cache, total, 0, 0, NULL)) return 0;
+    if (!qw4_cache_snapshot_fits(ops, cache, total, 0, 0, 0, NULL)) return 0;
 
     uint32_t tail_toks[32];
     uint32_t tail_n = 0u;
@@ -1975,7 +1988,7 @@ int scar_qw4_cache_capture_post_turn(
     memcpy(full_toks + n_prompt, gen_toks, (size_t)n_gen * sizeof(uint32_t));
     memcpy(full_toks + n_prompt + n_gen, close_toks, close_n * sizeof(uint32_t));
 
-    int cached = qw4_cache_capture_snapshot(ops, cache, full_toks, NULL, NULL, total, 0);
+    int cached = qw4_cache_capture_snapshot(ops, cache, full_toks, NULL, NULL, total, 0, 0);
     free(full_toks);
     return cached;
 }
@@ -3383,7 +3396,7 @@ int scar_qw4_cache_capture_post_turn_routed(
     uint32_t total = (uint32_t)total_u64;
     if (!qw4_cache_snapshot_fits(ops, cache, total,
                                  prompt_route_ids_opt != NULL ? 1 : 0,
-                                 prompt_route_tags_opt != NULL ? 1 : 0, NULL)) {
+                                 prompt_route_tags_opt != NULL ? 1 : 0, 0, NULL)) {
         free(canon_toks);
         return 0;
     }
@@ -3460,7 +3473,7 @@ int scar_qw4_cache_capture_post_turn_routed(
             }
             if (tm.step_idx + 1ULL == total_u64) {
                 int cached = qw4_cache_capture_snapshot(
-                    ops, cache, full_canon_toks, full_canon_routes, full_canon_tags, total, 0);
+                    ops, cache, full_canon_toks, full_canon_routes, full_canon_tags, total, 0, 0);
                 free(full_canon_toks);
                 free(full_canon_routes);
                 free(full_canon_tags);
@@ -3512,7 +3525,7 @@ int scar_qw4_cache_capture_post_turn_routed(
     }
     qw4_clear_dirty_bank_tags(ops, &dirty_tag_mask);
     int cached = (tm.step_idx + 1ULL == total_u64)
-        ? qw4_cache_capture_snapshot(ops, cache, full_canon_toks, full_canon_routes, full_canon_tags, total, 0)
+        ? qw4_cache_capture_snapshot(ops, cache, full_canon_toks, full_canon_routes, full_canon_tags, total, 0, 0)
         : 0;
     free(full_canon_toks);
     free(full_canon_routes);
