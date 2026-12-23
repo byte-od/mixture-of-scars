@@ -1,6 +1,6 @@
 # Categoria F3 — Motor Qwen4-SCache (`scar_qw4_engine.h`, `scar_qw4_internal.h`), Camada Agêntica (`scar_qw4_agent.h`) & Ferramentas
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`131` Estado 1 + `17` Estado 2 = `148` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`146` Estado 1 + `19` Estado 2 = `165` símbolos (`0` Estado 3)**
 
 ## Categoria F3 — Motor Qwen4-SCache (`scar_qw4_engine.h`, `scar_qw4_internal.h`), Camada Agêntica (`scar_qw4_agent.h`) & Ferramentas
 
@@ -118,26 +118,41 @@
 | `scar_qw4_metal_bank_clear_mask` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Limpeza seletiva O(1) de bancos `ScarRingBank` Metal (`scar_qw4_metal.mm` + `scar_qw4_agent.h` + Gate 27q, Wave 2D-0) |
 | `scar_qw4_cuda_bank_clear_mask` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Limpeza seletiva O(1) de bancos `ScarRingBank` CUDA (`scar_qw4_cuda.cu` + `scar_qw4_agent.h` + Gate C9, Wave 2D-0) |
 | `SCAR_QW4_BANK_NONE` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Sentinela `0xFFu` de papel de banco ausente em `ScarQw4RingBankRoles` (`scar_qw4_engine.h` + `scar_qw4_agent.h/.c` + `serve` + `infer` + Gate 32, Wave 2D-1) |
-| `ScarQw4RingProfile` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Enum canônico de perfis `ScarRingBank` (`SINGLE`/`THINK`/`AGENT`, `scar_qw4_engine.h` + `scar_qw4_tool_common.h` + `serve` + Gate 32, Wave 2D-1) |
-| `ScarQw4RingBankRoles` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Papéis estruturais `{ctx_bank, tool_bank, think_bank}` derivados de `ScarQw4RingBankSpec[]` (`scar_qw4_engine.h` + `scar_qw4_agent.h/.c` + `serve` + `infer`, Wave 2D-1) |
-| `scar_qw4_parse_ring_profile_str` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Parser fail-closed de `--ring-profile single\|think\|agent` (`scar_qw4_engine.h` + `scar_qw4_tool_common.h` + Gate 32, Wave 2D-1) |
-| `scar_qw4_apply_ring_profile` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Aplicador transacional floor+slack-shave de partição `ScarRingBank` (`scar_qw4_engine.h` + `scar_qw4_tool_common.h` + Gate 32, Wave 2D-1) |
-| `scar_qw4_validate_route_ids` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Validador único fail-closed de `route_ids[]` (`K==1 <=> NULL`, bounds e `!EPHEMERAL`) compartilhado por `scar_qw4_agent.c` e `scar_qw4_containers.c` (Wave 2D-1) |
-| `scar_qw4_ring_bank_roles` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Resolvedor único de `ScarQw4RingBankRoles` (`scar_qw4_engine.h` + `serve` + `infer` + Gate 32, Wave 2D-1) |
-| `scar_qw4_ring_profile_name_from_banks` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Rotulador canônico `single\|think\|agent\|custom` para `/health` e banner (`scar_qw4_engine.h` + `serve` + Gate 32, Wave 2D-1) |
+| `ScarQw4RingProfile` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Enum canônico de perfis `ScarRingBank` (`SINGLE`/`THINK`/`AGENT`/`AGENT_PRO`, `scar_qw4_engine.h` + `scar_qw4_tool_common.h` + `serve` + Gates 32/33, Wave 2D-1/2D-2) |
+| `ScarQw4RingBankRoles` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Papéis estruturais `{ctx_bank, tool_bank, diag_bank, goal_bank, think_bank, has_supersede, goal_cap}` derivados de `ScarQw4RingBankSpec[]` (`scar_qw4_engine.h` + `scar_qw4_agent.h/.c` + `serve` + `infer`, Wave 2D-1/2D-2) |
+| `scar_qw4_parse_ring_profile_str` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Parser fail-closed de `--ring-profile single\|think\|agent\|agent-pro` (`scar_qw4_engine.h` + `scar_qw4_tool_common.h` + Gates 32/33, Wave 2D-1/2D-2) |
+| `scar_qw4_apply_ring_profile` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Aplicador transacional floor+slack-shave de partição `ScarRingBank` (`scar_qw4_engine.h` + `scar_qw4_tool_common.h` + Gates 32/33, Wave 2D-1/2D-2) |
+| `scar_qw4_ring_bank_roles` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Resolvedor único de `ScarQw4RingBankRoles` (`scar_qw4_engine.h` + `serve` + `infer` + Gates 32/33, Wave 2D-1/2D-2) |
+| `scar_qw4_ring_profile_name_from_banks` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Rotulador canônico `single\|think\|agent\|agent-pro\|custom` para `/health` e banner (`scar_qw4_engine.h` + `serve` + Gates 32/33, Wave 2D-1/2D-2) |
 | `SCAR_QW4_SPAN_ROLE_TOOL` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Papel estrutural `1u` de span `role=="tool"` em `ScarQw4PromptSpan` (`scar_qw4_agent.h` + `.c` + Gate 32, Wave 2D-1) |
-| `ScarQw4PromptSpan` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Span estrutural imune a injeção `{byte_lo, byte_hi, span_role}` (`scar_qw4_agent.h` + `.c` + `serve` + Gate 32, Wave 2D-1) |
-| `scar_qw4_prefix_cache_put_routed` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Inserção LRU RAM+disco em `ScarQw4PrefixCache` chaveada por `(tokens, route_ids_opt)` (`scar_qw4_agent.h` + `.c`, Wave 2D-1) |
-| `scar_qw4_prefix_cache_find_longest_routed` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Busca de maior prefixo estrito `memcmp` em `(tokens, route_ids_opt)` (`scar_qw4_agent.h` + `.c` + Gate 32, Wave 2D-1) |
-| `scar_qw4_cached_prefill_routed` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Pipeline único de prefill roteado por runs contíguos + `SCARQW4P v1/v2` (`scar_qw4_agent.h` + `.c` + `serve` + Gate 32 + Gate 27q, Wave 2D-1) |
-| `scar_qw4_cache_capture_post_turn_routed` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Captura pós-turno `0.0-ULP` com desvio obrigatório a Regime B quando `live_think_touched != 0` (`scar_qw4_agent.h` + `.c` + `serve` + Gate 32, Wave 2D-1) |
-| `scar_qw4_format_chat_prompt_spans` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Formatador ChatML Qwen4 emitindo `ScarQw4PromptSpan` estruturais imunes a spoofing (`scar_qw4_agent.h` + `.c` + `serve` + Gate 32, Wave 2D-1) |
-| `scar_qw4_map_spans_to_token_routes` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Mapeador $\mathcal{O}(n)$ fail-closed de `ScarQw4PromptSpan` para `route_ids[]` (`scar_qw4_agent.h` + `.c` + `serve` + Gate 32, Wave 2D-1) |
+| `ScarQw4PromptSpan` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Span estrutural imune a injeção `{byte_lo, byte_hi, span_role, tag}` (`scar_qw4_agent.h` + `.c` + `serve` + Gates 32/33, Wave 2D-1/2D-2) |
+| `scar_qw4_prefix_cache_put_routed` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Inserção LRU RAM+disco em `ScarQw4PrefixCache` chaveada por `(tokens, route_ids_opt, route_tags_opt)` (`scar_qw4_agent.h` + `.c`, Wave 2D-1/2D-2) |
+| `scar_qw4_prefix_cache_find_longest_routed` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Busca de maior prefixo estrito `memcmp` em `(tokens, route_ids_opt, route_tags_opt)` (`scar_qw4_agent.h` + `.c` + Gates 32/33, Wave 2D-1/2D-2) |
+| `scar_qw4_cached_prefill_routed` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Pipeline único de prefill roteado por runs contíguos + `CLEAR_BEFORE`/`SUPERSEDE_BEFORE` + `SCARQW4P v1/v2/v3` (`scar_qw4_agent.h` + `.c` + `serve` + Gates 32/33 + Gates 27q/27r, Wave 2D-1/2D-2) |
+| `scar_qw4_cache_capture_post_turn_routed` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Captura pós-turno `0.0-ULP` com `(route_ids_opt, route_tags_opt)` e desvio obrigatório a Regime B quando `live_think_touched != 0` (`scar_qw4_agent.h` + `.c` + `serve` + Gate 32, Wave 2D-1/2D-2) |
+| `scar_qw4_format_chat_prompt_spans` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Wrapper `span_flags=0` sobre `scar_qw4_format_chat_prompt_spans_ex` (`scar_qw4_agent.h` + `.c` + Gate 32, Wave 2D-1/2D-2) |
+| `scar_qw4_map_spans_to_token_routes` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Mapeador $\mathcal{O}(n)$ fail-closed de `ScarQw4PromptSpan` para `route_ids[]` + `out_route_tags_opt[]` (`CLEAR_BEFORE`/`SUPERSEDE_BEFORE` + teto `GOAL`; `scar_qw4_agent.h` + `.c` + `serve` + Gates 32/33, Wave 2D-1/2D-2) |
 | `ScarQw4LiveThinkRouter` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Roteador 2-fases zero-lag one-shot de `ThinkRing` ao vivo (multi-tag safe) compartilhado por `serve`, `infer` e Gate 32 (Wave 2D-1) |
 | `scar_qw4_live_think_router_init` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Inicializador padrão (`starts_in_think=0`) de `ScarQw4LiveThinkRouter` (`scar_qw4_agent.h` + `serve` + `infer` + Gate 32, Wave 2D-1) |
 | `scar_qw4_live_think_router_advance` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Avanço por token de `ScarQw4LiveThinkRouter` com sinalização `clear_recent_around_step` em `</think>` (`scar_qw4_agent.h` + `infer` + Gate 32, Wave 2D-1) |
 | `scar_qw4_live_think_router_step_token` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Passo roteado com limpeza pré/pós `recent_tokens` em `</think>` compartilhado por `serve` e `infer` (Wave 2D-1) |
 | `scar_qw4_live_think_router_wipe_ephemeral` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Limpeza condicional idempotente de `ThinkRing` efêmero compartilhada por `serve` e `infer` (Wave 2D-1) |
+| `scar_qw4_banks_have_flag` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Predicado único de presença de flag de política em `ScarQw4RingBankSpec[]` (`C99` + `Metal` + `CUDA` + `scar_qw4_containers.c`, Wave 2D-2) |
+| `scar_qw4_validate_bank_set_tag` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Validador único fail-closed de `bank_set_tag` (`C99` + `Metal` + `CUDA` + Gate 33, Wave 2D-2) |
+| `scar_qw4_validate_route_step` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Validador per-token fail-closed de `(raw_route, tag)` sem alocação (`scar_qw4_validate_route_ids_ex` + `qw4_disk_prefix_verify_v2_routes`, Wave 2D-2) |
+| `scar_qw4_validate_route_ids_ex` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Validador único fail-closed de `(route_ids, route_tags)` com fronteiras `CLEAR_BEFORE`/`SUPERSEDE_BEFORE` (`scar_qw4_agent.c` + Gate 33, Wave 2D-2) |
+| `scar_qw4_should_dispatch_biorth` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Guarda única de despacho `6b` cobrindo `PROMOTE` e transbordo `FREEZE_ONCE -> Bank 0` (`Metal` + `CUDA`, Wave 2D-2) |
+| `scar_qw4_scache_reverse_range_host` | `native/include/scar_qw4_internal.h` | C11 / C++20 | Reversor in-place zero-scratch de faixa de slots `ScarRingBank` (`3×` na rotação 3-reversões de `scar_qw4_scache_compact_remove_tag_host`, Wave 2D-2) |
+| `scar_qw4_scache_compact_remove_tag_host` | `native/include/scar_qw4_internal.h` | C11 / C++20 | Compactação cronológica zero-scratch 3-reversões por `ring_tag` compartilhada por C99 e Metal UMA (Wave 2D-2) |
+| `scar_qw4_cpu_bank_set_tag` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Setter/supersede O(1) de tag `ArtifactRing` C99 (`scar_qw4_engine_cpu.c` + `scar_qw4_agent.c` + Gate 33, Wave 2D-2) |
+| `scar_qw4_metal_bank_set_tag` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Setter/supersede O(1) de tag `ArtifactRing` Metal (`scar_qw4_metal.mm` + `scar_qw4_agent.h` + Gate 27r, Wave 2D-2) |
+| `scar_qw4_cuda_bank_set_tag` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Setter/supersede O(1) Zero-Sync de tag `ArtifactRing` CUDA (`scar_qw4_cuda.cu` + `scar_qw4_agent.h`, Wave 2D-2) |
+| `SCAR_QW4_SPAN_ROLE_ARTIFACT` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Papel estrutural `2u` de span de ferramenta de arquivo/artefato (`scar_qw4_agent.h/.c` + Gate 33, Wave 2D-2) |
+| `SCAR_QW4_SPAN_ROLE_DIAG` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Papel estrutural `3u` de span de ferramenta diagnóstica (`scar_qw4_agent.h/.c` + Gate 33, Wave 2D-2) |
+| `SCAR_QW4_SPAN_ROLE_GOAL` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Papel estrutural `4u` de span `user[0]` para `GoalPin` (`scar_qw4_agent.h/.c` + Gate 33, Wave 2D-2) |
+| `SCAR_QW4_SPAN_OPT_SPECIALIZE` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Flag `0x01u` habilitando classificação estrutural `ARTIFACT`/`DIAG` (`scar_qw4_agent.h/.c` + `serve` + Gate 33, Wave 2D-2) |
+| `SCAR_QW4_SPAN_OPT_GOAL` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Flag `0x02u` habilitando emissão de span `GOAL` em `user[0]` (`scar_qw4_agent.h/.c` + `serve` + Gate 33, Wave 2D-2) |
+| `scar_qw4_format_chat_prompt_spans_ex` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Formatador ChatML com correlação `tool_call_id`/`name` e emissão de `GOAL`/`ARTIFACT`/`DIAG` (`scar_qw4_agent.c` + `serve` + Gate 33, Wave 2D-2) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -159,6 +174,8 @@
 | `scar_qw4_metal_uscar_drain_biorth` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (ligado via `scar_qw4_agent.h` + Gate 27p, Wave D1) |
 | `scar_qw4_metal_uscar_get_stats` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (ligado via `scar_qw4_agent.h` + Gate 27p, Wave D1) |
 | `scar_qw4_think_route_probe_cb` | `native/include/scar_qw4_agent.h` | Já em `scar_qw4_agent.h` (callback probe 1× de `scar_qw4_live_think_router_advance`, Wave 2D-1) |
+| `scar_qw4_scache_swap_slot_host` | `native/include/scar_qw4_internal.h` | Já em `scar_qw4_internal.h` (swap in-place FP32/FP16 + aux de dois slots `ScarRingBank`, `1×` em `scar_qw4_scache_reverse_range_host`, Wave 2D-2) |
+| `scar_qw4_state_v2_flags_from_cfg` | `native/include/scar_qw4_internal.h` | Já em `scar_qw4_internal.h` (derivador `1×` em `scar_qw4_state_bind_init_common`, Wave 2D-2) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

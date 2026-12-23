@@ -42,6 +42,7 @@ typedef struct {
     float    scache_ring_beta;/* Joint Tsallis-1.5 curvature scale in (0.0f, 4.0f], default 0.5f */
     uint32_t num_ring_banks; /* Wave 2D-0: 0 or 1 = legacy K=1 single bank (0.0-ULP); 2..8 = ScarRingBank */
     ScarQw4RingBankSpec ring_banks[SCAR_QW4_MAX_RING_BANKS];
+    int      ring_fp16;      /* Wave 2D-2: 0 = FP32 Ring K/V (default 0.0-ULP); 1 = 2^E-equilibrated FP16 Ring K/V (-50% RAM/BW) */
 } ScarQw4EngineConfig;
 
 typedef struct {
@@ -58,6 +59,7 @@ typedef struct {
     uint32_t has_uscar;
     uint32_t num_ring_banks;   /* Active bank count in [1..SCAR_QW4_MAX_RING_BANKS] */
     ScarQw4RingBankSpec ring_banks[SCAR_QW4_MAX_RING_BANKS];
+    uint32_t ring_fp16;        /* 1 iff 2^E-equilibrated FP16 Ring K/V is active */
 } ScarQw4ModelInfo;
 
 typedef struct {
@@ -133,9 +135,12 @@ static inline int scar_qw4_validate_ring_banks(
         }
         int is_eph  = ((bs->policy_flags & SCAR_QW4_BANK_EPHEMERAL) != 0u) ? 1 : 0;
         int is_prom = ((bs->policy_flags & SCAR_QW4_BANK_PROMOTE) != 0u) ? 1 : 0;
+        int is_sup  = ((bs->policy_flags & SCAR_QW4_BANK_SUPERSEDE) != 0u) ? 1 : 0;
+        int is_frz  = ((bs->policy_flags & SCAR_QW4_BANK_FREEZE_ONCE) != 0u) ? 1 : 0;
         if (num_banks == 1u && bs->policy_flags != SCAR_QW4_BANK_PROMOTE) return -1;
-        if (b == 0u && (is_eph || sink_len > bs->cap)) return -1;
-        if (is_eph && is_prom) return -1;
+        if (b == 0u && (is_eph || is_sup || is_frz || sink_len > bs->cap)) return -1;
+        if (is_eph && (is_prom || is_sup || is_frz)) return -1;
+        if (is_frz && (is_prom || is_sup)) return -1;
         if (is_eph) {
             seen_ephemeral = 1;
         } else {
@@ -156,6 +161,19 @@ static inline int scar_qw4_validate_ring_banks(
     return 0;
 }
 
+/* Wave 2D-2 DRY: Single-source predicate checking whether any bank carries policy_flag (e.g. SUPERSEDE / FREEZE_ONCE). */
+static inline int scar_qw4_banks_have_flag(
+    const ScarQw4RingBankSpec* banks,
+    uint32_t num_banks,
+    uint32_t policy_flag
+) {
+    if (banks == NULL || num_banks == 0u || num_banks > SCAR_QW4_MAX_RING_BANKS) return 0;
+    for (uint32_t b = 0u; b < num_banks; ++b) {
+        if ((banks[b].policy_flags & policy_flag) != 0u) return 1;
+    }
+    return 0;
+}
+
 /* Wave 2D-0 DRY: Fail-closed validator for selective bank_clear_mask across C99 / Metal / CUDA.
  * K == 1 rejects non-zero bank_mask so SCARQW4S v1 immutable step_idx causality is never violated (use reset_state). */
 static inline int scar_qw4_validate_bank_clear_mask(uint32_t bank_mask, uint32_t num_banks) {
@@ -165,30 +183,56 @@ static inline int scar_qw4_validate_bank_clear_mask(uint32_t bank_mask, uint32_t
     return ((bank_mask & ~valid_mask) != 0u) ? -1 : 0;
 }
 
-/* Wave 2D-1 DRY: Single-source ScarRingBank profile presets & structural bank-role resolver.
- *   SINGLE (K=1): [0: Ctx(PROMOTE)] — verbatim SCARQW4S v1 + SCARQW4P v1 (0.0-ULP default).
- *   THINK  (K=2): [0: Ctx(PROMOTE, 75%), 1: Think(EPHEMERAL, 25%)].
- *   AGENT  (K=3): [0: Ctx(PROMOTE, 50%), 1: Tool(PROMOTE, 25%), 2: Think(EPHEMERAL, 25%)]. */
+/* Wave 2D-2 DRY: Fail-closed validator for bank_set_tag across C99 / Metal / CUDA.
+ * Requires bank < num_banks; any non-zero tag or supersede_before requires SCAR_QW4_BANK_SUPERSEDE on bank,
+ * and supersede_before != 0 requires tag != 0u. */
+static inline int scar_qw4_validate_bank_set_tag(
+    uint32_t bank,
+    uint32_t tag,
+    int supersede_before,
+    uint32_t num_banks,
+    const ScarQw4RingBankSpec* banks
+) {
+    if (banks == NULL || num_banks == 0u || num_banks > SCAR_QW4_MAX_RING_BANKS || bank >= num_banks) return -1;
+    if (supersede_before != 0 && tag == 0u) return -1;
+    if ((tag != 0u || supersede_before != 0) &&
+        (banks[bank].policy_flags & SCAR_QW4_BANK_SUPERSEDE) == 0u) {
+        return -1;
+    }
+    return 0;
+}
+
+/* Wave 2D-1/2D-2 DRY: Single-source ScarRingBank profile presets & structural bank-role resolver.
+ *   SINGLE    (K=1): [0: Ctx(PROMOTE)] — verbatim SCARQW4S v1 + SCARQW4P v1 (0.0-ULP default).
+ *   THINK     (K=2): [0: Ctx(PROMOTE, 75%), 1: Think(EPHEMERAL, 25%)].
+ *   AGENT     (K=3): [0: Ctx(PROMOTE, 50%), 1: Tool(PROMOTE, 25%), 2: Think(EPHEMERAL, 25%)].
+ *   AGENT_PRO (K=5): [0: Ctx(PROMOTE, 35%), 1: Artifact(PROMOTE|SUPERSEDE, 25%),
+ *                     2: Diag(persisted 0u, 15%), 3: GoalPin(FREEZE_ONCE, 10%), 4: Think(EPHEMERAL, 15%)]. */
 #define SCAR_QW4_BANK_NONE 0xFFu
 
 typedef enum {
-    SCAR_QW4_RING_PROFILE_SINGLE = 0,
-    SCAR_QW4_RING_PROFILE_THINK  = 1,
-    SCAR_QW4_RING_PROFILE_AGENT  = 2
+    SCAR_QW4_RING_PROFILE_SINGLE    = 0,
+    SCAR_QW4_RING_PROFILE_THINK     = 1,
+    SCAR_QW4_RING_PROFILE_AGENT     = 2,
+    SCAR_QW4_RING_PROFILE_AGENT_PRO = 3
 } ScarQw4RingProfile;
 
 typedef struct {
-    uint8_t ctx_bank;
-    uint8_t tool_bank;
-    uint8_t think_bank;
-    uint8_t pad0;
+    uint8_t  ctx_bank;
+    uint8_t  tool_bank;     /* ArtifactRing (SUPERSEDE) or generic Tool bank (agent K=3), else NONE */
+    uint8_t  diag_bank;     /* Persisted non-promoting DiagRing (policy == 0u, b >= 1), else NONE */
+    uint8_t  goal_bank;     /* Write-once GoalPin (FREEZE_ONCE, b >= 1), else NONE */
+    uint8_t  think_bank;    /* Ephemeral ThinkRing (EPHEMERAL), else NONE */
+    uint8_t  has_supersede; /* 1 iff tool_bank carries SCAR_QW4_BANK_SUPERSEDE */
+    uint16_t goal_cap;      /* Capacity of goal_bank (0 if NONE) */
 } ScarQw4RingBankRoles;
 
 static inline int scar_qw4_parse_ring_profile_str(const char* s, ScarQw4RingProfile* out_profile) {
     if (s == NULL || out_profile == NULL) return -1;
-    if (strcmp(s, "single") == 0) { *out_profile = SCAR_QW4_RING_PROFILE_SINGLE; return 0; }
-    if (strcmp(s, "think")  == 0) { *out_profile = SCAR_QW4_RING_PROFILE_THINK;  return 0; }
-    if (strcmp(s, "agent")  == 0) { *out_profile = SCAR_QW4_RING_PROFILE_AGENT;  return 0; }
+    if (strcmp(s, "single")    == 0) { *out_profile = SCAR_QW4_RING_PROFILE_SINGLE;    return 0; }
+    if (strcmp(s, "think")     == 0) { *out_profile = SCAR_QW4_RING_PROFILE_THINK;     return 0; }
+    if (strcmp(s, "agent")     == 0) { *out_profile = SCAR_QW4_RING_PROFILE_AGENT;     return 0; }
+    if (strcmp(s, "agent-pro") == 0) { *out_profile = SCAR_QW4_RING_PROFILE_AGENT_PRO; return 0; }
     return -1;
 }
 
@@ -200,8 +244,10 @@ static inline int scar_qw4_apply_ring_profile(ScarQw4EngineConfig* cfg, ScarQw4R
         return 0;
     }
     uint32_t k = 0u;
-    uint32_t w[3]   = { 0u, 0u, 0u };
-    uint32_t pol[3] = { 0u, 0u, 0u };
+    uint32_t w[SCAR_QW4_MAX_RING_BANKS];
+    uint32_t pol[SCAR_QW4_MAX_RING_BANKS];
+    memset(w, 0, sizeof(w));
+    memset(pol, 0, sizeof(pol));
     if (profile == SCAR_QW4_RING_PROFILE_THINK) {
         k = 2u;
         w[0] = 3u; w[1] = 1u;
@@ -213,6 +259,14 @@ static inline int scar_qw4_apply_ring_profile(ScarQw4EngineConfig* cfg, ScarQw4R
         pol[0] = SCAR_QW4_BANK_PROMOTE;
         pol[1] = SCAR_QW4_BANK_PROMOTE;
         pol[2] = SCAR_QW4_BANK_EPHEMERAL;
+    } else if (profile == SCAR_QW4_RING_PROFILE_AGENT_PRO) {
+        k = 5u;
+        w[0] = 7u; w[1] = 5u; w[2] = 3u; w[3] = 2u; w[4] = 3u;
+        pol[0] = SCAR_QW4_BANK_PROMOTE;
+        pol[1] = SCAR_QW4_BANK_PROMOTE | SCAR_QW4_BANK_SUPERSEDE;
+        pol[2] = 0u;
+        pol[3] = SCAR_QW4_BANK_FREEZE_ONCE;
+        pol[4] = SCAR_QW4_BANK_EPHEMERAL;
     } else {
         return -1;
     }
@@ -220,7 +274,7 @@ static inline int scar_qw4_apply_ring_profile(ScarQw4EngineConfig* cfg, ScarQw4R
         cfg->sink_len > SCAR_QW4_MAX_SINK_LEN || cfg->sink_len > cfg->ring_len) {
         return -1;
     }
-    uint32_t min_c[3];
+    uint32_t min_c[SCAR_QW4_MAX_RING_BANKS];
     min_c[0] = (cfg->sink_len > SCAR_QW4_MIN_RING_LEN) ? cfg->sink_len : SCAR_QW4_MIN_RING_LEN;
     for (uint32_t b = 1u; b < k; ++b) min_c[b] = SCAR_QW4_MIN_RING_LEN;
     const uint32_t sum_min = min_c[0] + (k - 1u) * SCAR_QW4_MIN_RING_LEN;
@@ -228,8 +282,9 @@ static inline int scar_qw4_apply_ring_profile(ScarQw4EngineConfig* cfg, ScarQw4R
 
     uint32_t sum_w = 0u;
     for (uint32_t b = 0u; b < k; ++b) sum_w += w[b];
-    uint32_t cap[3] = { 0u, 0u, 0u };
-    uint32_t sum_c  = 0u;
+    uint32_t cap[SCAR_QW4_MAX_RING_BANKS];
+    memset(cap, 0, sizeof(cap));
+    uint32_t sum_c = 0u;
     for (uint32_t b = 0u; b < k; ++b) {
         uint32_t c = (uint32_t)(((uint64_t)cfg->ring_len * (uint64_t)w[b]) / (uint64_t)sum_w);
         if (c < min_c[b]) c = min_c[b];
@@ -267,22 +322,46 @@ static inline int scar_qw4_apply_ring_profile(ScarQw4EngineConfig* cfg, ScarQw4R
     return 0;
 }
 
-/* Wave 2D-1 DRY: Single-source fail-closed validator for per-token route_ids[] across PrefixCache,
- * prefill, post-turn capture, and SCARQW4P v2 containers. Enforces (K==1 <=> route_ids==NULL),
- * every r < num_banks, and zero EPHEMERAL prefill/cached routes. */
-static inline int scar_qw4_validate_route_ids(
+/* Wave 2D-1/2D-2 DRY: Single-source per-token & array fail-closed validators for (route_ids[], route_tags[])
+ * across PrefixCache, prefill, post-turn capture, and SCARQW4P v2/v3 containers. Enforces (K==1 <=> route_ids==NULL),
+ * (has_supersede <=> route_tags!=NULL), known route bits, mutual exclusion of CLEAR_BEFORE|SUPERSEDE_BEFORE,
+ * every bank < num_banks, zero EPHEMERAL prefill routes, CLEAR_BEFORE only on DiagRing (b>0 && policy==0),
+ * SUPERSEDE_BEFORE only on SUPERSEDE bank with tag!=0, and tag!=0 only on SUPERSEDE bank. */
+static inline int scar_qw4_validate_route_step(
+    uint8_t raw,
+    uint32_t tag,
+    uint32_t num_banks,
+    const ScarQw4RingBankSpec* banks
+) {
+    if (banks == NULL || num_banks < 2u || num_banks > SCAR_QW4_MAX_RING_BANKS) return -1;
+    if ((raw & ~SCAR_QW4_ROUTE_KNOWN_MASK) != 0u) return -1;
+    uint8_t b = raw & SCAR_QW4_ROUTE_BANK_MASK;
+    int clr   = ((raw & SCAR_QW4_ROUTE_CLEAR_BEFORE) != 0u) ? 1 : 0;
+    int sup   = ((raw & SCAR_QW4_ROUTE_SUPERSEDE_BEFORE) != 0u) ? 1 : 0;
+    if ((uint32_t)b >= num_banks || (clr && sup)) return -1;
+    uint32_t pol = banks[b].policy_flags;
+    if ((pol & SCAR_QW4_BANK_EPHEMERAL) != 0u) return -1;
+    if (clr && (b == 0u || pol != 0u)) return -1;
+    if (sup && ((pol & SCAR_QW4_BANK_SUPERSEDE) == 0u || tag == 0u)) return -1;
+    if (tag != 0u && (pol & SCAR_QW4_BANK_SUPERSEDE) == 0u) return -1;
+    return 0;
+}
+
+static inline int scar_qw4_validate_route_ids_ex(
     const uint8_t* route_ids_opt,
+    const uint32_t* route_tags_opt,
     uint32_t n_tokens,
     uint32_t num_banks,
     const ScarQw4RingBankSpec* banks_opt
 ) {
-    if (num_banks <= 1u) return (route_ids_opt == NULL) ? 0 : -1;
+    if (num_banks <= 1u) return (route_ids_opt == NULL && route_tags_opt == NULL) ? 0 : -1;
     if (num_banks > SCAR_QW4_MAX_RING_BANKS || banks_opt == NULL || route_ids_opt == NULL) return -1;
+    int has_sup = scar_qw4_banks_have_flag(banks_opt, num_banks, SCAR_QW4_BANK_SUPERSEDE);
+    if (has_sup && route_tags_opt == NULL) return -1;
+    if (!has_sup && route_tags_opt != NULL) return -1;
     for (uint32_t i = 0u; i < n_tokens; ++i) {
-        uint8_t r = route_ids_opt[i];
-        if ((uint32_t)r >= num_banks || (banks_opt[r].policy_flags & SCAR_QW4_BANK_EPHEMERAL) != 0u) {
-            return -1;
-        }
+        uint32_t tg = (route_tags_opt != NULL) ? route_tags_opt[i] : 0u;
+        if (scar_qw4_validate_route_step(route_ids_opt[i], tg, num_banks, banks_opt) != 0) return -1;
     }
     return 0;
 }
@@ -293,16 +372,42 @@ static inline void scar_qw4_ring_bank_roles(
     ScarQw4RingBankRoles* out_roles
 ) {
     if (out_roles == NULL) return;
-    out_roles->ctx_bank   = 0u;
-    out_roles->tool_bank  = SCAR_QW4_BANK_NONE;
-    out_roles->think_bank = SCAR_QW4_BANK_NONE;
-    out_roles->pad0       = 0u;
+    out_roles->ctx_bank      = 0u;
+    out_roles->tool_bank     = SCAR_QW4_BANK_NONE;
+    out_roles->diag_bank     = SCAR_QW4_BANK_NONE;
+    out_roles->goal_bank     = SCAR_QW4_BANK_NONE;
+    out_roles->think_bank    = SCAR_QW4_BANK_NONE;
+    out_roles->has_supersede = 0u;
+    out_roles->goal_cap      = 0u;
     if (banks == NULL || num_banks < 2u || num_banks > SCAR_QW4_MAX_RING_BANKS) return;
+    /* Priority pass: match specialized policy flags first */
     for (uint32_t b = 1u; b < num_banks; ++b) {
-        if ((banks[b].policy_flags & SCAR_QW4_BANK_EPHEMERAL) != 0u) {
+        uint32_t pol = banks[b].policy_flags;
+        if ((pol & SCAR_QW4_BANK_SUPERSEDE) != 0u) {
+            if (out_roles->tool_bank == SCAR_QW4_BANK_NONE) {
+                out_roles->tool_bank     = (uint8_t)b;
+                out_roles->has_supersede = 1u;
+            }
+        } else if ((pol & SCAR_QW4_BANK_FREEZE_ONCE) != 0u) {
+            if (out_roles->goal_bank == SCAR_QW4_BANK_NONE) {
+                out_roles->goal_bank = (uint8_t)b;
+                out_roles->goal_cap  = (uint16_t)banks[b].cap;
+            }
+        } else if ((pol & SCAR_QW4_BANK_EPHEMERAL) != 0u) {
             if (out_roles->think_bank == SCAR_QW4_BANK_NONE) out_roles->think_bank = (uint8_t)b;
-        } else {
-            if (out_roles->tool_bank == SCAR_QW4_BANK_NONE) out_roles->tool_bank = (uint8_t)b;
+        } else if (pol == 0u) {
+            if (out_roles->diag_bank == SCAR_QW4_BANK_NONE) out_roles->diag_bank = (uint8_t)b;
+        }
+    }
+    /* Fallback pass: generic persisted PROMOTE bank (agent K=3) -> tool_bank */
+    if (out_roles->tool_bank == SCAR_QW4_BANK_NONE) {
+        for (uint32_t b = 1u; b < num_banks; ++b) {
+            uint32_t pol = banks[b].policy_flags;
+            if ((pol & SCAR_QW4_BANK_PROMOTE) != 0u &&
+                (pol & (SCAR_QW4_BANK_EPHEMERAL | SCAR_QW4_BANK_FREEZE_ONCE)) == 0u) {
+                out_roles->tool_bank = (uint8_t)b;
+                break;
+            }
         }
     }
 }
@@ -312,11 +417,24 @@ static inline const char* scar_qw4_ring_profile_name_from_banks(
     const ScarQw4RingBankSpec* banks
 ) {
     if (num_banks <= 1u || banks == NULL) return "single";
-    if (num_banks == 2u && (banks[1].policy_flags & SCAR_QW4_BANK_EPHEMERAL) != 0u) return "think";
+    if (num_banks == 2u &&
+        banks[0].policy_flags == SCAR_QW4_BANK_PROMOTE &&
+        banks[1].policy_flags == SCAR_QW4_BANK_EPHEMERAL) {
+        return "think";
+    }
     if (num_banks == 3u &&
-        (banks[1].policy_flags & SCAR_QW4_BANK_EPHEMERAL) == 0u &&
-        (banks[2].policy_flags & SCAR_QW4_BANK_EPHEMERAL) != 0u) {
+        banks[0].policy_flags == SCAR_QW4_BANK_PROMOTE &&
+        banks[1].policy_flags == SCAR_QW4_BANK_PROMOTE &&
+        banks[2].policy_flags == SCAR_QW4_BANK_EPHEMERAL) {
         return "agent";
+    }
+    if (num_banks == 5u &&
+        banks[0].policy_flags == SCAR_QW4_BANK_PROMOTE &&
+        banks[1].policy_flags == (SCAR_QW4_BANK_PROMOTE | SCAR_QW4_BANK_SUPERSEDE) &&
+        banks[2].policy_flags == 0u &&
+        banks[3].policy_flags == SCAR_QW4_BANK_FREEZE_ONCE &&
+        banks[4].policy_flags == SCAR_QW4_BANK_EPHEMERAL) {
+        return "agent-pro";
     }
     return "custom";
 }
@@ -349,6 +467,7 @@ static inline int scar_qw4_validate_engine_config(
         !(out_cfg->scache_ring_beta > 0.0f) || out_cfg->scache_ring_beta > SCAR_QW4_SCACHE_RING_BETA_MAX_F32) {
         return -1;
     }
+    if (out_cfg->ring_fp16 != 0 && out_cfg->ring_fp16 != 1) return -1;
     /* Wave 2D-0: Validate & canonicalize ScarRingBank partition (persisted banks strictly before ephemeral banks). */
     if (out_cfg->num_ring_banks == 0u) {
         memset(out_cfg->ring_banks, 0, sizeof(out_cfg->ring_banks));
@@ -592,6 +711,8 @@ int  scar_qw4_cpu_reset_state(ScarQw4CpuEngine* eng);
 int  scar_qw4_cpu_clear_recent_tokens(ScarQw4CpuEngine* eng);
 /* Wave 2D-0: Clears selected ScarRingBank(s) by bitmask (bit b -> bank b) in O(1) without touching other banks/Biorth/W_fast/step_idx. */
 int  scar_qw4_cpu_bank_clear_mask(ScarQw4CpuEngine* eng, uint32_t bank_mask);
+/* Wave 2D-2: Sets per-bank write_tag for a SCAR_QW4_BANK_SUPERSEDE bank and optionally compacts away prior slots with tag. */
+int  scar_qw4_cpu_bank_set_tag(ScarQw4CpuEngine* eng, uint32_t bank, uint32_t tag, int supersede_before);
 int  scar_qw4_cpu_get_info(const ScarQw4CpuEngine* eng, ScarQw4ModelInfo* out_info);
 uint64_t scar_qw4_cpu_state_bytes(const ScarQw4CpuEngine* eng);
 const ScarBpeView* scar_qw4_cpu_get_bpe(const ScarQw4CpuEngine* eng);
@@ -837,6 +958,7 @@ int  scar_qw4_metal_reset_state(ScarQw4MetalEngine* eng);
 /* Clears ONLY the O(1) recent-token repulsion ring (preserves SCache, DeltaNet, PLE, step_idx, state_bytes). */
 int  scar_qw4_metal_clear_recent_tokens(ScarQw4MetalEngine* eng);
 int  scar_qw4_metal_bank_clear_mask(ScarQw4MetalEngine* eng, uint32_t bank_mask);
+int  scar_qw4_metal_bank_set_tag(ScarQw4MetalEngine* eng, uint32_t bank, uint32_t tag, int supersede_before);
 int  scar_qw4_metal_get_info(const ScarQw4MetalEngine* eng, ScarQw4ModelInfo* out_info);
 uint64_t scar_qw4_metal_state_bytes(const ScarQw4MetalEngine* eng);
 size_t   scar_qw4_metal_window_count(const ScarQw4MetalEngine* eng);
@@ -957,6 +1079,7 @@ int  scar_qw4_cuda_reset_state(ScarQw4CudaEngine* eng);
 /* Clears ONLY the O(1) recent-token repulsion ring (preserves SCache, DeltaNet, PLE, step_idx, state_bytes). */
 int  scar_qw4_cuda_clear_recent_tokens(ScarQw4CudaEngine* eng);
 int  scar_qw4_cuda_bank_clear_mask(ScarQw4CudaEngine* eng, uint32_t bank_mask);
+int  scar_qw4_cuda_bank_set_tag(ScarQw4CudaEngine* eng, uint32_t bank, uint32_t tag, int supersede_before);
 int  scar_qw4_cuda_get_info(const ScarQw4CudaEngine* eng, ScarQw4ModelInfo* out_info);
 uint64_t scar_qw4_cuda_state_bytes(const ScarQw4CudaEngine* eng);
 int      scar_qw4_cuda_get_stats(const ScarQw4CudaEngine* eng, ScarQw4CudaStats* out_stats);

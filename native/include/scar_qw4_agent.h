@@ -52,6 +52,7 @@ typedef struct {
     int      (*reset_state)(void* ctx);
     int      (*clear_recent_tokens)(void* ctx);
     int      (*bank_clear_mask)(void* ctx, uint32_t bank_mask);
+    int      (*bank_set_tag)(void* ctx, uint32_t bank, uint32_t tag, int supersede_before);
     int      (*get_info)(const void* ctx, ScarQw4ModelInfo* out_info);
     uint64_t (*state_bytes)(const void* ctx);
     const ScarBpeView* (*get_bpe)(const void* ctx);
@@ -82,6 +83,9 @@ int scar_qw4_backend_init_cpu(ScarQw4CpuEngine* eng, ScarQw4BackendOps* out_ops)
 static inline int scar_qw4_mtl_wrap_reset(void* c) { return scar_qw4_metal_reset_state((ScarQw4MetalEngine*)c); }
 static inline int scar_qw4_mtl_wrap_clear_rec(void* c) { return scar_qw4_metal_clear_recent_tokens((ScarQw4MetalEngine*)c); }
 static inline int scar_qw4_mtl_wrap_bank_clr(void* c, uint32_t m) { return scar_qw4_metal_bank_clear_mask((ScarQw4MetalEngine*)c, m); }
+static inline int scar_qw4_mtl_wrap_bank_tag(void* c, uint32_t b, uint32_t t, int s) {
+    return scar_qw4_metal_bank_set_tag((ScarQw4MetalEngine*)c, b, t, s);
+}
 static inline int scar_qw4_mtl_wrap_info(const void* c, ScarQw4ModelInfo* i) { return scar_qw4_metal_get_info((const ScarQw4MetalEngine*)c, i); }
 static inline uint64_t scar_qw4_mtl_wrap_sbytes(const void* c) { return scar_qw4_metal_state_bytes((const ScarQw4MetalEngine*)c); }
 static inline const ScarBpeView* scar_qw4_mtl_wrap_bpe(const void* c) { return scar_qw4_metal_get_bpe((const ScarQw4MetalEngine*)c); }
@@ -125,6 +129,7 @@ static inline int scar_qw4_backend_init_metal(ScarQw4MetalEngine* eng, ScarQw4Ba
     out_ops->reset_state          = scar_qw4_mtl_wrap_reset;
     out_ops->clear_recent_tokens  = scar_qw4_mtl_wrap_clear_rec;
     out_ops->bank_clear_mask      = scar_qw4_mtl_wrap_bank_clr;
+    out_ops->bank_set_tag         = scar_qw4_mtl_wrap_bank_tag;
     out_ops->get_info             = scar_qw4_mtl_wrap_info;
     out_ops->state_bytes          = scar_qw4_mtl_wrap_sbytes;
     out_ops->get_bpe              = scar_qw4_mtl_wrap_bpe;
@@ -149,6 +154,9 @@ static inline int scar_qw4_backend_init_metal(ScarQw4MetalEngine* eng, ScarQw4Ba
 static inline int scar_qw4_cuda_wrap_reset(void* c) { return scar_qw4_cuda_reset_state((ScarQw4CudaEngine*)c); }
 static inline int scar_qw4_cuda_wrap_clear_rec(void* c) { return scar_qw4_cuda_clear_recent_tokens((ScarQw4CudaEngine*)c); }
 static inline int scar_qw4_cuda_wrap_bank_clr(void* c, uint32_t m) { return scar_qw4_cuda_bank_clear_mask((ScarQw4CudaEngine*)c, m); }
+static inline int scar_qw4_cuda_wrap_bank_tag(void* c, uint32_t b, uint32_t t, int s) {
+    return scar_qw4_cuda_bank_set_tag((ScarQw4CudaEngine*)c, b, t, s);
+}
 static inline int scar_qw4_cuda_wrap_info(const void* c, ScarQw4ModelInfo* i) { return scar_qw4_cuda_get_info((const ScarQw4CudaEngine*)c, i); }
 static inline uint64_t scar_qw4_cuda_wrap_sbytes(const void* c) { return scar_qw4_cuda_state_bytes((const ScarQw4CudaEngine*)c); }
 static inline const ScarBpeView* scar_qw4_cuda_wrap_bpe(const void* c) { return scar_qw4_cuda_get_bpe((const ScarQw4CudaEngine*)c); }
@@ -192,6 +200,7 @@ static inline int scar_qw4_backend_init_cuda(ScarQw4CudaEngine* eng, ScarQw4Back
     out_ops->reset_state          = scar_qw4_cuda_wrap_reset;
     out_ops->clear_recent_tokens  = scar_qw4_cuda_wrap_clear_rec;
     out_ops->bank_clear_mask      = scar_qw4_cuda_wrap_bank_clr;
+    out_ops->bank_set_tag         = scar_qw4_cuda_wrap_bank_tag;
     out_ops->get_info             = scar_qw4_cuda_wrap_info;
     out_ops->state_bytes          = scar_qw4_cuda_wrap_sbytes;
     out_ops->get_bpe              = scar_qw4_cuda_wrap_bpe;
@@ -269,27 +278,38 @@ int  scar_qw4_prefix_cache_purge(
 );
 int  scar_qw4_prefix_cache_get_stats(const ScarQw4PrefixCache* cache, ScarQw4PrefixCacheStats* out_stats);
 
-/* Wave 2D-1: Injection-proof structural prompt span emitted directly from ScarQw4ChatRequest.messages[i].role. */
-#define SCAR_QW4_SPAN_ROLE_TOOL 1u
+/* Wave 2D-1/2D-2: Injection-proof structural prompt spans emitted directly from ScarQw4ChatRequest.messages[]. */
+#define SCAR_QW4_SPAN_ROLE_TOOL     1u
+#define SCAR_QW4_SPAN_ROLE_ARTIFACT 2u
+#define SCAR_QW4_SPAN_ROLE_DIAG     3u
+#define SCAR_QW4_SPAN_ROLE_GOAL     4u
+
+#define SCAR_QW4_SPAN_OPT_SPECIALIZE 0x01u /* Classify role=="tool" into ARTIFACT (with tag) / DIAG / TOOL */
+#define SCAR_QW4_SPAN_OPT_GOAL       0x02u /* Emit GOAL span for user[0] content strictly post-sys_root */
 
 typedef struct {
-    size_t  byte_lo;
-    size_t  byte_hi;
-    uint8_t span_role;
+    size_t   byte_lo;
+    size_t   byte_hi;
+    uint8_t  span_role;
+    uint8_t  pad0[3];
+    uint32_t tag; /* Non-zero FNV1a-32 artifact path tag when ARTIFACT with path, else 0 */
 } ScarQw4PromptSpan;
 
-/* Inserts or refreshes a verified SCARQW4S v1/v2 snapshot for exact (tokens, route_ids_opt) key.
- * For SCARQW4S v1 (K==1), route_ids_opt MUST be NULL; for SCARQW4S v2 (K>=2), route_ids_opt MUST be non-NULL. */
+/* Inserts or refreshes a verified SCARQW4S v1/v2 snapshot for exact (tokens, route_ids_opt, route_tags_opt) key.
+ *   v1 (K==1): route_ids_opt == NULL && route_tags_opt == NULL
+ *   v2 (K>=2, !SUPERSEDE): route_ids_opt != NULL && route_tags_opt == NULL
+ *   v3 (K>=2, SUPERSEDE):  route_ids_opt != NULL && route_tags_opt != NULL */
 int  scar_qw4_prefix_cache_put_routed(
     ScarQw4PrefixCache* cache,
     const uint32_t* tokens,
     const uint8_t* route_ids_opt,
+    const uint32_t* route_tags_opt,
     uint32_t n_tokens,
     const uint8_t* snap_buf,
     size_t snap_len
 );
 
-/* Legacy K=1 wrapper delegating to scar_qw4_prefix_cache_put_routed(..., NULL, ...). */
+/* Legacy K=1 wrapper delegating to scar_qw4_prefix_cache_put_routed(..., NULL, NULL, ...). */
 int  scar_qw4_prefix_cache_put(
     ScarQw4PrefixCache* cache,
     const uint32_t* tokens,
@@ -298,18 +318,19 @@ int  scar_qw4_prefix_cache_put(
     size_t snap_len
 );
 
-/* Finds longest strict prefix (m < query_len) with exact memcmp equality on BOTH tokens and route_ids_opt.
+/* Finds longest strict prefix (m < query_len) with exact memcmp equality on tokens, route_ids_opt, and route_tags_opt.
  * Returns matched prefix length m (0 on miss) and borrows internal read-only snapshot pointer until next mutation. */
 uint32_t scar_qw4_prefix_cache_find_longest_routed(
     ScarQw4PrefixCache* cache,
     const uint32_t* query_tokens,
     const uint8_t* query_route_ids_opt,
+    const uint32_t* query_route_tags_opt,
     uint32_t query_len,
     const uint8_t** out_snap_ptr,
     size_t* out_snap_len
 );
 
-/* Legacy K=1 wrapper delegating to scar_qw4_prefix_cache_find_longest_routed(..., NULL, ...). */
+/* Legacy K=1 wrapper delegating to scar_qw4_prefix_cache_find_longest_routed(..., NULL, NULL, ...). */
 uint32_t scar_qw4_prefix_cache_find_longest(
     ScarQw4PrefixCache* cache,
     const uint32_t* query_tokens,
@@ -318,13 +339,15 @@ uint32_t scar_qw4_prefix_cache_find_longest(
     size_t* out_snap_len
 );
 
-/* Wave 2D-1: Single-source cached prefill pipeline with optional per-token ScarRingBank routing (route_ids_opt).
- * Splits contiguous same-bank runs into ops->prefill_tokens (0 vtable bloat) and honors route_ids[n_tokens-1]. */
+/* Wave 2D-1/2D-2: Single-source cached prefill pipeline with optional per-token ScarRingBank routing & artifact tags.
+ * Splits contiguous same-(bank, tag) runs into ops->prefill_tokens and applies CLEAR_BEFORE / SUPERSEDE_BEFORE /
+ * write_tag boundaries uniformly for both intermediate runs and the final token (n_tokens - 1). */
 int scar_qw4_cached_prefill_routed(
     const ScarQw4BackendOps* ops,
     ScarQw4PrefixCache* cache_opt,
     const uint32_t* tokens,
     const uint8_t* route_ids_opt,
+    const uint32_t* route_tags_opt,
     uint32_t n_tokens,
     uint32_t sys_prefix_len_opt,
     uint32_t save_prefix_len_opt,
@@ -393,6 +416,8 @@ typedef struct {
     char* role;           /* "system", "user", "assistant", "tool" */
     char* content;        /* UTF-8 text (may be empty) */
     char* tool_calls_raw; /* Optional raw JSON array of assistant tool_calls */
+    char* tool_call_id;   /* Optional OpenAI tool_call_id for structural tool correlation */
+    char* name;           /* Optional OpenAI tool name fallback */
 } ScarQw4ChatMessage;
 
 typedef enum {
@@ -459,6 +484,7 @@ int scar_qw4_cache_capture_post_turn_routed(
     const ScarBpeView* bpe,
     const uint32_t* prompt_toks,
     const uint8_t* prompt_route_ids_opt,
+    const uint32_t* prompt_route_tags_opt,
     uint32_t n_prompt,
     uint32_t turn_prefix_toks,
     const uint32_t* gen_toks,
@@ -534,9 +560,21 @@ int scar_qw4_parse_uscar_remember_request_json(
     size_t err_cap
 );
 
-/* Wave 2D-1: Single-source Qwen4 ChatML formatter emitting injection-proof structural byte spans
- * (role=="tool" <tool_response> blocks only; user/assistant/system text never spoofs routing).
+/* Wave 2D-2: Full-control Qwen4 ChatML formatter emitting injection-proof structural byte spans
+ * controlled by span_flags (SCAR_QW4_SPAN_OPT_SPECIALIZE | SCAR_QW4_SPAN_OPT_GOAL).
  * Caller free()s *out_prompt and (if requested) *out_spans_opt. */
+int scar_qw4_format_chat_prompt_spans_ex(
+    const ScarQw4ChatRequest* req,
+    uint32_t span_flags,
+    char** out_prompt,
+    size_t* out_prompt_len,
+    size_t* out_sys_prefix_bytes_opt,
+    size_t* out_turn_prefix_bytes_opt,
+    ScarQw4PromptSpan** out_spans_opt,
+    uint32_t* out_num_spans_opt
+);
+
+/* Wave 2D-1 compatible wrapper (span_flags = 0u: emits SCAR_QW4_SPAN_ROLE_TOOL for role=="tool" only). */
 int scar_qw4_format_chat_prompt_spans(
     const ScarQw4ChatRequest* req,
     char** out_prompt,
@@ -547,8 +585,9 @@ int scar_qw4_format_chat_prompt_spans(
     uint32_t* out_num_spans_opt
 );
 
-/* Maps structural byte spans -> per-token ScarRingBank IDs in O(n_toks) via scar_bpe_token_bytes.
- * Never routes any prefill token to an EPHEMERAL bank; all non-tool tokens route to roles->ctx_bank (0). */
+/* Maps structural byte spans -> per-token ScarRingBank IDs (& optional ArtifactRing tags) in O(n_toks).
+ * Stamps CLEAR_BEFORE on first overlapping token of each DIAG span and SUPERSEDE_BEFORE on first
+ * overlapping token of each tagged ARTIFACT span; caps GOAL tokens at roles->goal_cap. */
 int scar_qw4_map_spans_to_token_routes(
     const ScarBpeView* bpe,
     const char* prompt,
@@ -558,7 +597,8 @@ int scar_qw4_map_spans_to_token_routes(
     const ScarQw4PromptSpan* spans,
     uint32_t num_spans,
     const ScarQw4RingBankRoles* roles,
-    uint8_t* out_route_ids
+    uint8_t* out_route_ids,
+    uint32_t* out_route_tags_opt
 );
 
 /* Wave B3 wrapper delegating to scar_qw4_format_chat_prompt_spans(..., NULL, NULL). */

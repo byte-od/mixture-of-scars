@@ -1,6 +1,6 @@
 # Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`167` Estado 1 + `25` Estado 2 = `192` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`178` Estado 1 + `27` Estado 2 = `205` símbolos (`0` Estado 3)**
 
 ## Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
@@ -174,6 +174,17 @@
 | `scar_core_qw4_fwht_inv_sqrt_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Fator exato $1/\sqrt{N}$ para FWHT-64/512/1024 (`MSL` + `CUDA`, Step 2B) |
 | `scar_core_qw4_apply_raw_act_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Aplicador único de ativação `SCAR_QW4_RAW_ACT_*` (`MSL` + `CUDA`, Step 2B) |
 | `scar_core_qw4_deltanet_gates_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Portas `DeltaNet` `alpha`/`beta` $C^1$ zero-`exp` (`C99` + `MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_RING_FP16_EXP_MIN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `-161` de expoente `2^E` de `Ring K/V FP16` cobrindo subnormais `2^-149` (`scar_math_2e_core.inc` + `scar_qw4_containers.c` + Gate 33, Wave 2D-2) |
+| `SCAR_QW4_RING_FP16_EXP_MAX` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `115` de expoente `2^E` de `Ring K/V FP16` cobrindo `±FLT_MAX` (`scar_math_2e_core.inc` + `scar_qw4_containers.c` + Gate 33, Wave 2D-2) |
+| `SCAR_QW4_RING_FP16_CEIL_ABS_U16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `0x6FFFu` (`8188`) em `e_store==115` prevenindo carry RNE para `+Inf` em `±FLT_MAX` (`scar_math_2e_core.inc` + Gate 33, Wave 2D-2) |
+| `scar_core_qw4_ldexp_bits_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Escalonador puro-inteiro IEEE-754 `x * 2^e` com 0 multiplicações FP e imunidade DAZ/FTZ (`scar_math_2e_core.inc`, Wave 2D-2) |
+| `scar_core_qw4_ring_fp16_max_abs_u16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto exato `|h|` dependente de `e_store` (`0x6FFF` em `115`, `0x7000` em `<115`; `scar_math_2e_core.inc` + `scar_qw4_containers.c` + Gate 33, Wave 2D-2) |
+| `scar_core_qw4_ring_fp16_exp_from_amax_u32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator puro-bits de `e_store` por `(slot, hkv)` imune a DAZ/FTZ (`C99` + `MSL` + `CUDA` + Gate 33, Wave 2D-2) |
+| `scar_core_qw4_ring_fp16_encode_elem_u16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Codificador `2^E` FP16 de elemento de `Ring K/V` (`C99` + `MSL` + `CUDA` + Gate 33, Wave 2D-2) |
+| `scar_core_qw4_ring_fp16_decode_elem_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Decodificador `2^E` FP16 -> FP32 puro-inteiro (`C99` + `MSL` + `CUDA` + Gate 33, Wave 2D-2) |
+| `scar_core_qw4_ring_fp16_pack_exp_u32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Empacotador `(k_exp, v_exp)` 2×int16 -> `uint32_t` (`C99` + `MSL` + `CUDA` + Gate 33, Wave 2D-2) |
+| `scar_core_qw4_ring_fp16_unpack_k_exp` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator portátil com extensão de sinal de `k_exp` (`C99` + `MSL` + `CUDA` + `scar_qw4_containers.c` + Gate 33, Wave 2D-2) |
+| `scar_core_qw4_ring_fp16_unpack_v_exp` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator portátil com extensão de sinal de `v_exp` (`C99` + `MSL` + `CUDA` + `scar_qw4_containers.c` + Gate 33, Wave 2D-2) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -203,6 +214,8 @@
 | `SCAR_TRICOMPASS_SINGULAR_NORM_SQ_F64` | `native/include/scar_math_2e.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_f64_exponent` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_dev_noble8_kronecker_dither` | `native/src/cuda/scar_cuda_common.cuh` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
+| `SCAR_QW4_RING_FP16_EXP_SHIFT` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (shift `13` interno a `scar_core_qw4_ring_fp16_exp_from_amax_u32`, Wave 2D-2) |
+| `SCAR_QW4_RING_FP16_NORM_MAX_U16` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (teto normalizado `0x7000u` interno a `scar_core_qw4_ring_fp16_max_abs_u16`, Wave 2D-2) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

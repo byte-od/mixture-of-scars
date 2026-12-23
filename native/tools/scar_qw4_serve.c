@@ -68,14 +68,15 @@ static void serve_print_usage(void) {
         "  --model-name <id>       Advertised /v1/models ID (default: qwen4-35b-scache)\n"
         "  --cache-entries <0..16> In-RAM SCARQW4S prefix snapshot LRU slots (default: 3)\n"
         "  --cache-mb <0..4096>    In-RAM prefix snapshot cache byte budget in MiB (default: 512)\n"
-        "  --state-dir <dir>       Optional persistent SCARQW4P v1/v2 disk prefix cache directory\n"
+        "  --state-dir <dir>       Optional persistent SCARQW4P v1/v2/v3 disk prefix cache directory\n"
         "  --disk-cache-entries <N> Max persisted disk prefix entries in [0..64] (default: 8)\n"
         "  --disk-cache-mb <N>     Max persisted disk prefix bytes in MiB [0..16384] (default: 2048)\n"
         "  --allow-remote-admin    Allow non-loopback clients on /v1/scar/* admin endpoints\n"
         "  --max-tokens <1..16384> Default max_tokens if omitted by client (default: 512)\n"
         "  --max-body-bytes <N>    Max HTTP request body bytes (default: 4194304)\n"
         "  --ring-len <4..2048>    SCache sliding ring length (default: 512)\n"
-        "  --ring-profile <mode>   ScarRingBank profile: single|think|agent (default: single)\n"
+        "  --ring-profile <mode>   ScarRingBank profile: single|think|agent|agent-pro (default: single)\n"
+        "  --ring-fp16             Store SCache Ring K/V in 2^E-equilibrated FP16 (-50%% ring RAM/BW)\n"
         "  --biorth-slots <4..256> Biorthogonal dual-wheel slots (default: 256)\n"
         "  --sink-len <0..8>       Pinned attention sink slots (default: 4)\n"
         "  --temp <float>          Default Tsallis-1.5 temperature >= 0 (default: 1.0)\n"
@@ -588,7 +589,7 @@ static int serve_handle_health(int cfd, ServeState* st) {
         body, sizeof(body),
         "{\"status\":\"ok\",\"backend\":\"%s\",\"model\":\"%s\","
         "\"d_model\":%u,\"num_layers\":%u,\"vocab_size\":%u,"
-        "\"ring_profile\":\"%s\",\"num_ring_banks\":%u,"
+        "\"ring_profile\":\"%s\",\"num_ring_banks\":%u,\"ring_fp16\":%s,"
         "\"has_uscar\":%s,\"uscar_epoch\":%llu,"
         "\"uscar_active_cartridges\":%u,\"uscar_capacity\":%u,\"uscar_drain_mints\":%llu,"
         "\"scache_state_bytes\":%llu,\"delta_bytes\":%lld,"
@@ -598,7 +599,7 @@ static int serve_handle_health(int cfd, ServeState* st) {
         "\"disk_cache_bytes\":%llu,\"disk_cache_hits\":%llu}",
         st->ops.backend_name, esc_name,
         st->info.d_model, st->info.num_layers, st->info.vocab_size,
-        rprof, st->info.num_ring_banks,
+        rprof, st->info.num_ring_banks, st->info.ring_fp16 ? "true" : "false",
         st->info.has_uscar ? "true" : "false", (unsigned long long)eff_epoch,
         us.active_cartridges, us.capacity, (unsigned long long)st->uscar_drain_mints,
         (unsigned long long)sb, (long long)delta_b,
@@ -912,11 +913,17 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     ScarQw4RingBankRoles roles;
     scar_qw4_ring_bank_roles(st->info.num_ring_banks, st->info.ring_banks, &roles);
     int use_routed = (st->info.num_ring_banks >= 2u) ? 1 : 0;
-    int want_tool_spans = (roles.tool_bank != SCAR_QW4_BANK_NONE) ? 1 : 0;
+    int want_spans = (use_routed &&
+                      (roles.tool_bank != SCAR_QW4_BANK_NONE ||
+                       roles.diag_bank != SCAR_QW4_BANK_NONE ||
+                       roles.goal_bank != SCAR_QW4_BANK_NONE)) ? 1 : 0;
+    uint32_t span_flags = 0u;
+    if (roles.has_supersede || roles.diag_bank != SCAR_QW4_BANK_NONE) span_flags |= SCAR_QW4_SPAN_OPT_SPECIALIZE;
+    if (roles.goal_bank != SCAR_QW4_BANK_NONE) span_flags |= SCAR_QW4_SPAN_OPT_GOAL;
 
-    if (scar_qw4_format_chat_prompt_spans(
-            &req, &prompt, &prompt_len, &sys_prefix_bytes, &turn_prefix_bytes,
-            want_tool_spans ? &spans : NULL, want_tool_spans ? &num_spans : NULL) != 0) {
+    if (scar_qw4_format_chat_prompt_spans_ex(
+            &req, span_flags, &prompt, &prompt_len, &sys_prefix_bytes, &turn_prefix_bytes,
+            want_spans ? &spans : NULL, want_spans ? &num_spans : NULL) != 0) {
         (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
         scar_qw4_chat_request_free(&req);
         return serve_send_error(cfd, 400, "Bad Request", "failed to format ChatML prompt");
@@ -935,14 +942,17 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
         return serve_send_error(cfd, 400, "Bad Request", "prompt tokenization empty or exceeds token cap");
     }
 
-    /* Wave 2D-1: Injection-proof structural span -> per-token ScarRingBank route map (NULL for K=1 v1 parity) */
-    uint8_t* route_ids = NULL;
+    /* Wave 2D-1/2D-2: Injection-proof structural span -> per-token ScarRingBank route & tag map (NULL for K=1) */
+    uint8_t*  route_ids  = NULL;
+    uint32_t* route_tags = NULL;
     if (use_routed) {
         route_ids = (uint8_t*)malloc(n_tok_sz);
-        if (route_ids == NULL ||
+        if (roles.has_supersede) route_tags = (uint32_t*)malloc(n_tok_sz * sizeof(uint32_t));
+        if (route_ids == NULL || (roles.has_supersede && route_tags == NULL) ||
             scar_qw4_map_spans_to_token_routes(
                 st->bpe, prompt, prompt_len, ptoks, (uint32_t)n_tok_sz,
-                spans, num_spans, &roles, route_ids) != 0) {
+                spans, num_spans, &roles, route_ids, route_tags) != 0) {
+            free(route_tags);
             free(route_ids);
             free(spans);
             free(prompt);
@@ -964,8 +974,9 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     free(prompt);
 
     ScarQw4PrefillResult pf;
-    if (scar_qw4_cached_prefill_routed(&st->ops, st->cache, ptoks, route_ids, (uint32_t)n_tok_sz,
+    if (scar_qw4_cached_prefill_routed(&st->ops, st->cache, ptoks, route_ids, route_tags, (uint32_t)n_tok_sz,
                                        sys_prefix_toks, turn_prefix_toks, &pf) != 0) {
+        free(route_tags);
         free(route_ids);
         free(ptoks);
         (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
@@ -993,6 +1004,7 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
             "Connection: close\r\n"
             "\r\n";
         if (serve_send_all(cfd, sse_hdr, strlen(sse_hdr)) != 0) {
+            free(route_tags);
             free(route_ids);
             free(ptoks);
             (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
@@ -1009,6 +1021,7 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     size_t raw_len = 0u;
     char*  raw_out = (char*)malloc(raw_cap);
     if (raw_out == NULL) {
+        free(route_tags);
         free(route_ids);
         free(ptoks);
         (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
@@ -1133,6 +1146,7 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
         scar_qw4_live_think_router_wipe_ephemeral(&think_rt, &st->ops);
         free(sse.wire_content);
         free(gen_toks);
+        free(route_tags);
         free(route_ids);
         free(ptoks);
         free(raw_out);
@@ -1143,6 +1157,7 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
         scar_qw4_live_think_router_wipe_ephemeral(&think_rt, &st->ops);
         free(sse.wire_content);
         free(gen_toks);
+        free(route_tags);
         free(route_ids);
         free(ptoks);
         free(raw_out);
@@ -1165,6 +1180,7 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
         scar_qw4_live_think_router_wipe_ephemeral(&think_rt, &st->ops);
         free(sse.wire_content);
         free(gen_toks);
+        free(route_tags);
         free(route_ids);
         free(ptoks);
         free(raw_out);
@@ -1321,13 +1337,14 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
         const char* cap_content = req.stream ? sse.wire_content : parsed.content;
         size_t      cap_len     = req.stream ? sse.wire_len     : parsed.content_len;
         (void)scar_qw4_cache_capture_post_turn_routed(
-            &st->ops, st->cache, st->bpe, ptoks, route_ids, (uint32_t)n_tok_sz, turn_prefix_toks,
+            &st->ops, st->cache, st->bpe, ptoks, route_ids, route_tags, (uint32_t)n_tok_sz, turn_prefix_toks,
             gen_toks, gen_tokens, stepped_gen, (int)think_rt.live_think_touched, req.enable_thinking,
             cap_content, cap_len, parsed.tool_calls, parsed.num_tool_calls);
     }
 
     free(sse.wire_content);
     free(gen_toks);
+    free(route_tags);
     free(route_ids);
     free(ptoks);
     scar_qw4_parsed_output_free(&parsed);
@@ -1526,6 +1543,100 @@ static void* serve_selftest_client_thread(void* arg) {
             strstr(resp, "\"disk_cache_hits\":1") == NULL ||
             strstr(resp, "\"ring_profile\":\"agent\"") == NULL) {
             fprintf(stderr, "scar-qw4-serve --self-test: Phase 5 expected disk_cache_hits==1: %s\n", resp);
+            ca->done = 1;
+            return NULL;
+        }
+        ca->passed = 1;
+        ca->done = 1;
+        return NULL;
+    }
+
+    if (ca->phase == 6) {
+        /* Phase 6 (Wave 2D-2): --ring-profile agent-pro (K=5) + --ring-fp16 + Artifact supersede + Diag wipe + SCARQW4P v3 */
+        if (st_http_roundtrip(ca->port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", resp, sizeof(resp)) != 0 ||
+            strstr(resp, "200 OK") == NULL ||
+            strstr(resp, "\"ring_profile\":\"agent-pro\"") == NULL ||
+            strstr(resp, "\"num_ring_banks\":5") == NULL ||
+            strstr(resp, "\"ring_fp16\":true") == NULL ||
+            strstr(resp, "\"delta_bytes\":0") == NULL) {
+            fprintf(stderr, "scar-qw4-serve --self-test: Phase 6 agent-pro /health failed: %s\n", resp);
+            ca->done = 1;
+            return NULL;
+        }
+        const char* ap_b1 =
+            "{\"messages\":[{\"role\":\"system\",\"content\":\"AgentPro K5.\"},"
+            "{\"role\":\"user\",\"content\":\"Fix a.c and keep b.h.\"},"
+            "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":["
+            "{\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.c\\\"}\"}},"
+            "{\"id\":\"t2\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"b.h\\\"}\"}},"
+            "{\"id\":\"t3\",\"type\":\"function\",\"function\":{\"name\":\"run_command\",\"arguments\":\"{\\\"cmd\\\":\\\"make\\\"}\"}}]},"
+            "{\"role\":\"tool\",\"tool_call_id\":\"t1\",\"content\":\"int a = 1;\"},"
+            "{\"role\":\"tool\",\"tool_call_id\":\"t2\",\"content\":\"#define B 2\"},"
+            "{\"role\":\"tool\",\"tool_call_id\":\"t3\",\"content\":\"ERR1\"},"
+            "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":["
+            "{\"id\":\"t4\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.c\\\"}\"}},"
+            "{\"id\":\"t5\",\"type\":\"function\",\"function\":{\"name\":\"run_command\",\"arguments\":\"{\\\"cmd\\\":\\\"make\\\"}\"}}]},"
+            "{\"role\":\"tool\",\"tool_call_id\":\"t4\",\"content\":\"int a = 9;\"},"
+            "{\"role\":\"tool\",\"tool_call_id\":\"t5\",\"content\":\"OK\"}],"
+            "\"max_tokens\":4,\"stream\":false,\"enable_thinking\":true}";
+        char req_ap1[2560];
+        (void)snprintf(req_ap1, sizeof(req_ap1),
+                       "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                       "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                       strlen(ap_b1), ap_b1);
+        if (st_http_roundtrip(ca->port, req_ap1, resp, sizeof(resp)) != 0 ||
+            strstr(resp, "200 OK") == NULL || strstr(resp, "\"delta_bytes\":0") == NULL) {
+            fprintf(stderr, "scar-qw4-serve --self-test: Phase 6 agent-pro turn 1 failed: %s\n", resp);
+            ca->done = 1;
+            return NULL;
+        }
+        if (st_http_roundtrip(ca->port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", resp, sizeof(resp)) != 0 ||
+            strstr(resp, "\"disk_cache_entries\":0") != NULL) {
+            fprintf(stderr, "scar-qw4-serve --self-test: Phase 6 expected persisted SCARQW4P v3: %s\n", resp);
+            ca->done = 1;
+            return NULL;
+        }
+        ca->passed = 1;
+        ca->done = 1;
+        return NULL;
+    }
+
+    if (ca->phase == 7) {
+        /* Phase 7 (Wave 2D-2): Warm-restart SCARQW4P v3 disk hit on --ring-profile agent-pro --ring-fp16 */
+        const char* ap_warm =
+            "{\"messages\":[{\"role\":\"system\",\"content\":\"AgentPro K5.\"},"
+            "{\"role\":\"user\",\"content\":\"Fix a.c and keep b.h.\"},"
+            "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":["
+            "{\"id\":\"t1\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.c\\\"}\"}},"
+            "{\"id\":\"t2\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"b.h\\\"}\"}},"
+            "{\"id\":\"t3\",\"type\":\"function\",\"function\":{\"name\":\"run_command\",\"arguments\":\"{\\\"cmd\\\":\\\"make\\\"}\"}}]},"
+            "{\"role\":\"tool\",\"tool_call_id\":\"t1\",\"content\":\"int a = 1;\"},"
+            "{\"role\":\"tool\",\"tool_call_id\":\"t2\",\"content\":\"#define B 2\"},"
+            "{\"role\":\"tool\",\"tool_call_id\":\"t3\",\"content\":\"ERR1\"},"
+            "{\"role\":\"assistant\",\"content\":null,\"tool_calls\":["
+            "{\"id\":\"t4\",\"type\":\"function\",\"function\":{\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"a.c\\\"}\"}},"
+            "{\"id\":\"t5\",\"type\":\"function\",\"function\":{\"name\":\"run_command\",\"arguments\":\"{\\\"cmd\\\":\\\"make\\\"}\"}}]},"
+            "{\"role\":\"tool\",\"tool_call_id\":\"t4\",\"content\":\"int a = 9;\"},"
+            "{\"role\":\"tool\",\"tool_call_id\":\"t5\",\"content\":\"OK\"},"
+            "{\"role\":\"user\",\"content\":\"Done?\"}],"
+            "\"max_tokens\":4,\"stream\":false,\"enable_thinking\":true}";
+        char req_apw[2560];
+        (void)snprintf(req_apw, sizeof(req_apw),
+                       "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                       "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                       strlen(ap_warm), ap_warm);
+        if (st_http_roundtrip(ca->port, req_apw, resp, sizeof(resp)) != 0 ||
+            strstr(resp, "200 OK") == NULL || strstr(resp, "\"cached_prefix_tokens\":0") != NULL ||
+            strstr(resp, "\"delta_bytes\":0") == NULL) {
+            fprintf(stderr, "scar-qw4-serve --self-test: Phase 7 agent-pro SCARQW4P v3 warm hit failed: %s\n", resp);
+            ca->done = 1;
+            return NULL;
+        }
+        if (st_http_roundtrip(ca->port, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n", resp, sizeof(resp)) != 0 ||
+            strstr(resp, "\"disk_cache_hits\":1") == NULL ||
+            strstr(resp, "\"ring_profile\":\"agent-pro\"") == NULL ||
+            strstr(resp, "\"ring_fp16\":true") == NULL) {
+            fprintf(stderr, "scar-qw4-serve --self-test: Phase 7 expected disk_cache_hits==1: %s\n", resp);
             ca->done = 1;
             return NULL;
         }
@@ -2028,15 +2139,88 @@ static int serve_selftest_run_phase(int lfd, uint16_t port, ServeState* st, int 
     return carg.passed;
 }
 
+static int serve_selftest_run_profile_pair(
+    int lfd,
+    uint16_t port,
+    const char* p_model,
+    const char* p_bpe,
+    const char* p_sdir,
+    ScarQw4RingProfile profile,
+    int ring_fp16,
+    uint32_t ring_len,
+    int phase_cold,
+    int phase_warm
+) {
+    int pair_ok = 0;
+    ScarQw4ToolEngine te_p;
+    memset(&te_p, 0, sizeof(te_p));
+    ScarQw4PrefixCache* cache_p = NULL;
+    ScarQw4ToolOpts opts_p;
+    scar_qw4_tool_opts_init(&opts_p);
+    opts_p.model_path       = p_model;
+    opts_p.bpe_path         = p_bpe;
+    opts_p.ring_profile     = profile;
+    opts_p.cfg.ring_fp16    = ring_fp16;
+    opts_p.cfg.ring_len     = ring_len;
+    opts_p.cfg.biorth_slots = 8u;
+    opts_p.cfg.sink_len     = 2u;
+    if (scar_qw4_tool_open_engine("scar-qw4-serve:", &opts_p, &te_p) != 0) goto done;
+
+    cache_p = scar_qw4_prefix_cache_create(4u, 64ULL * 1024ULL * 1024ULL);
+    if (cache_p == NULL ||
+        scar_qw4_prefix_cache_attach_disk_dir(
+            cache_p, p_sdir, 8u, 128ULL * 1024ULL * 1024ULL,
+            te_p.ops.state_geom_hash(te_p.ops.ctx),
+            te_p.ops.uscar_fingerprint(te_p.ops.ctx),
+            te_p.ops.state_snapshot_bytes(te_p.ops.ctx)) != 0) {
+        goto done;
+    }
+    ServeState st_p;
+    memset(&st_p, 0, sizeof(st_p));
+    st_p.ops                = te_p.ops;
+    (void)st_p.ops.get_info(st_p.ops.ctx, &st_p.info);
+    st_p.bpe                = st_p.ops.get_bpe(st_p.ops.ctx);
+    st_p.cache              = cache_p;
+    st_p.model_name         = "qwen4-selftest";
+    st_p.default_max_tokens = 16u;
+    st_p.max_body_bytes     = 65536u;
+    st_p.base_inv_temp      = 1.0f;
+    st_p.base_vacuum_kappa  = 0.0f;
+    st_p.base_anti_loop     = 0.0f;
+    st_p.init_state_bytes   = st_p.ops.state_bytes(st_p.ops.ctx);
+    if (!serve_selftest_run_phase(lfd, port, &st_p, phase_cold)) goto done;
+
+    scar_qw4_prefix_cache_destroy(cache_p);
+    cache_p = scar_qw4_prefix_cache_create(4u, 64ULL * 1024ULL * 1024ULL);
+    if (cache_p == NULL ||
+        scar_qw4_prefix_cache_attach_disk_dir(
+            cache_p, p_sdir, 8u, 128ULL * 1024ULL * 1024ULL,
+            te_p.ops.state_geom_hash(te_p.ops.ctx),
+            te_p.ops.uscar_fingerprint(te_p.ops.ctx),
+            te_p.ops.state_snapshot_bytes(te_p.ops.ctx)) != 0) {
+        goto done;
+    }
+    st_p.cache = cache_p;
+    pair_ok = serve_selftest_run_phase(lfd, port, &st_p, phase_warm);
+done:
+    if (cache_p != NULL) {
+        (void)scar_qw4_prefix_cache_purge(cache_p, 0, 0, 0ULL, 0ULL);
+        scar_qw4_prefix_cache_destroy(cache_p);
+    }
+    scar_qw4_tool_close_engine(&te_p);
+    return pair_ok;
+}
+
 static int serve_run_self_test(void) {
     const unsigned long pid = (unsigned long)getpid();
-    char p_model[512], p_bpe[512], p_uscar[512], p_uscar3[512], p_sdir[512], p_sdir4[512];
+    char p_model[512], p_bpe[512], p_uscar[512], p_uscar3[512], p_sdir[512], p_sdir4[512], p_sdir6[512];
     if (scar_fmt_tmp_path(p_model,  sizeof(p_model),  "scar_qw4_serve_st_%lu.qw4.scar", pid) != 0 ||
         scar_fmt_tmp_path(p_bpe,    sizeof(p_bpe),    "scar_qw4_serve_st_%lu.bpe.scar", pid) != 0 ||
         scar_fmt_tmp_path(p_uscar,  sizeof(p_uscar),  "scar_qw4_serve_st_%lu.uscar",    pid) != 0 ||
         scar_fmt_tmp_path(p_uscar3, sizeof(p_uscar3), "scar_qw4_serve_st3_%lu.uscar",   pid) != 0 ||
         scar_fmt_tmp_path(p_sdir,   sizeof(p_sdir),   "scar_qw4_serve_st_dir_%lu",      pid) != 0 ||
-        scar_fmt_tmp_path(p_sdir4,  sizeof(p_sdir4),  "scar_qw4_serve_st_dir4_%lu",     pid) != 0) {
+        scar_fmt_tmp_path(p_sdir4,  sizeof(p_sdir4),  "scar_qw4_serve_st_dir4_%lu",     pid) != 0 ||
+        scar_fmt_tmp_path(p_sdir6,  sizeof(p_sdir6),  "scar_qw4_serve_st_dir6_%lu",     pid) != 0) {
         return 1;
     }
     (void)unlink(p_model);
@@ -2045,6 +2229,7 @@ static int serve_run_self_test(void) {
     (void)unlink(p_uscar3);
     (void)rmdir(p_sdir);
     (void)rmdir(p_sdir4);
+    (void)rmdir(p_sdir6);
 
     int ok = 0;
     int lfd = -1;
@@ -2052,10 +2237,7 @@ static int serve_run_self_test(void) {
     memset(&te, 0, sizeof(te));
     ScarQw4ToolEngine te3;
     memset(&te3, 0, sizeof(te3));
-    ScarQw4ToolEngine te4;
-    memset(&te4, 0, sizeof(te4));
     ScarQw4PrefixCache* cache = NULL;
-    ScarQw4PrefixCache* cache4 = NULL;
 
     if (scar_qw4_tool_build_mini_fixture(p_model, p_bpe, p_uscar, 264u) != 0) {
         fprintf(stderr, "scar-qw4-serve --self-test: fixture build failed\n");
@@ -2164,71 +2346,23 @@ static int serve_run_self_test(void) {
     }
 
     /* Phase 4 & 5 (Wave 2D-1): --ring-profile agent (K=3 [Ctx, Tool, Think]) + SCARQW4P v2 warm restart */
-    {
-        ScarQw4ToolOpts opts4;
-        scar_qw4_tool_opts_init(&opts4);
-        opts4.model_path       = p_model;
-        opts4.bpe_path         = p_bpe;
-        opts4.ring_profile     = SCAR_QW4_RING_PROFILE_AGENT;
-        opts4.cfg.ring_len     = 24u;
-        opts4.cfg.biorth_slots = 8u;
-        opts4.cfg.sink_len     = 2u;
-        if (scar_qw4_tool_open_engine("scar-qw4-serve:", &opts4, &te4) != 0) goto cleanup;
-
-        cache4 = scar_qw4_prefix_cache_create(4u, 64ULL * 1024ULL * 1024ULL);
-        if (cache4 == NULL ||
-            scar_qw4_prefix_cache_attach_disk_dir(
-                cache4, p_sdir4, 8u, 128ULL * 1024ULL * 1024ULL,
-                te4.ops.state_geom_hash(te4.ops.ctx),
-                te4.ops.uscar_fingerprint(te4.ops.ctx),
-                te4.ops.state_snapshot_bytes(te4.ops.ctx)) != 0) {
-            goto cleanup;
-        }
-
-        ServeState st4;
-        memset(&st4, 0, sizeof(st4));
-        st4.ops                = te4.ops;
-        (void)st4.ops.get_info(st4.ops.ctx, &st4.info);
-        st4.bpe                = st4.ops.get_bpe(st4.ops.ctx);
-        st4.cache              = cache4;
-        st4.model_name         = "qwen4-selftest";
-        st4.default_max_tokens = 16u;
-        st4.max_body_bytes     = 65536u;
-        st4.base_inv_temp      = 1.0f;
-        st4.base_vacuum_kappa  = 0.0f;
-        st4.base_anti_loop     = 0.0f;
-        st4.init_state_bytes   = st4.ops.state_bytes(st4.ops.ctx);
-
-        if (!serve_selftest_run_phase(lfd, port, &st4, 4)) goto cleanup;
-
-        /* Warm restart on K=3 SCARQW4P v2 disk directory */
-        scar_qw4_prefix_cache_destroy(cache4);
-        cache4 = scar_qw4_prefix_cache_create(4u, 64ULL * 1024ULL * 1024ULL);
-        if (cache4 == NULL ||
-            scar_qw4_prefix_cache_attach_disk_dir(
-                cache4, p_sdir4, 8u, 128ULL * 1024ULL * 1024ULL,
-                te4.ops.state_geom_hash(te4.ops.ctx),
-                te4.ops.uscar_fingerprint(te4.ops.ctx),
-                te4.ops.state_snapshot_bytes(te4.ops.ctx)) != 0) {
-            goto cleanup;
-        }
-        st4.cache = cache4;
-        ok = serve_selftest_run_phase(lfd, port, &st4, 5);
+    if (!serve_selftest_run_profile_pair(lfd, port, p_model, p_bpe, p_sdir4,
+                                         SCAR_QW4_RING_PROFILE_AGENT, 0, 24u, 4, 5)) {
+        goto cleanup;
     }
+    /* Phase 6 & 7 (Wave 2D-2): --ring-profile agent-pro (K=5) + --ring-fp16 + SCARQW4P v3 warm restart */
+    ok = serve_selftest_run_profile_pair(lfd, port, p_model, p_bpe, p_sdir6,
+                                         SCAR_QW4_RING_PROFILE_AGENT_PRO, 1, 32u, 6, 7);
 
 cleanup:
     if (lfd >= 0) close(lfd);
-    if (cache4 != NULL) {
-        (void)scar_qw4_prefix_cache_purge(cache4, 0, 0, 0ULL, 0ULL);
-        scar_qw4_prefix_cache_destroy(cache4);
-    }
     if (cache != NULL) {
         (void)scar_qw4_prefix_cache_purge(cache, 0, 0, 0ULL, 0ULL);
         scar_qw4_prefix_cache_destroy(cache);
     }
-    scar_qw4_tool_close_engine(&te4);
     scar_qw4_tool_close_engine(&te3);
     scar_qw4_tool_close_engine(&te);
+    (void)rmdir(p_sdir6);
     (void)rmdir(p_sdir4);
     (void)rmdir(p_sdir);
     (void)unlink(p_model);
@@ -2236,7 +2370,7 @@ cleanup:
     (void)unlink(p_uscar);
     (void)unlink(p_uscar3);
     if (!ok) return 1;
-    printf("[scar-qw4-serve] --self-test PASS (HTTP/1.1 + SSE + SCARQW4P v1/v2 warm-restart + K=3 agent + auto-RRR + GDPR <1ms wipe)\n");
+    printf("[scar-qw4-serve] --self-test PASS (HTTP/1.1 + SSE + SCARQW4P v1/v2/v3 warm-restart + K=3/K=5 agent-pro + ring-fp16 + auto-RRR + GDPR <1ms wipe)\n");
     return 0;
 }
 
@@ -2451,12 +2585,12 @@ int main(int argc, char** argv) {
     (void)sigaction(SIGTERM, &sigact, NULL);
 
     printf("[scar-qw4-serve] listening on http://%s:%u | backend=%s | model=%s | d=%u L=%u V=%u | "
-           "profile=%s (K=%u) | SCache=%.2f MiB (O(1) delta_bytes=0) | snap=%.2f MiB | ram_cache=%u (%u MiB) | "
+           "profile=%s (K=%u, ring_fp16=%u) | SCache=%.2f MiB (O(1) delta_bytes=0) | snap=%.2f MiB | ram_cache=%u (%u MiB) | "
            "disk_cache=%u (%u MiB, dir=%s) | uscar=%s\n",
            host_str, port_u32, st.ops.backend_name, model_name,
            st.info.d_model, st.info.num_layers, st.info.vocab_size,
            scar_qw4_ring_profile_name_from_banks(st.info.num_ring_banks, st.info.ring_banks),
-           st.info.num_ring_banks,
+           st.info.num_ring_banks, st.info.ring_fp16,
            (double)st.ops.state_bytes(st.ops.ctx) / (1024.0 * 1024.0),
            (double)st.ops.state_snapshot_bytes(st.ops.ctx) / (1024.0 * 1024.0),
            want_ram_cache ? cache_entries : 0u, want_ram_cache ? cache_mb : 0u,

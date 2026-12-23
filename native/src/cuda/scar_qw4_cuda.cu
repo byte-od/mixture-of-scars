@@ -135,18 +135,46 @@ SCAR_DEV void qw4_cu_add_scaled_2e_f32(
     *out_e = emax + fe;
 }
 
-SCAR_DEV void qw4_cu_fma_2e_bits(uint32_t au, uint32_t bu, float* acc_m, int* acc_e) {
+SCAR_DEV void qw4_cu_fma_2e_bits_exp(uint32_t au, uint32_t bu, int extra_e, float* acc_m, int* acc_e) {
     if (!scar_core_f32_bits_is_nonzero_finite(au) || !scar_core_f32_bits_is_nonzero_finite(bu)) return;
     int ae = 0, be = 0;
     float am = qw4_cu_frexp_ieee_bits(au, &ae);
     float bm = qw4_cu_frexp_ieee_bits(bu, &be);
     float pm = am * bm;
-    int pe = ae + be;
+    int pe = ae + be + extra_e;
     if (fabsf(pm) < 0.5f) {
         pm *= 2.0f;
         pe -= 1;
     }
     qw4_cu_add_scaled_2e_f32(*acc_m, *acc_e, pm, pe, acc_m, acc_e);
+}
+
+SCAR_DEV void qw4_cu_fma_2e_bits(uint32_t au, uint32_t bu, float* acc_m, int* acc_e) {
+    qw4_cu_fma_2e_bits_exp(au, bu, 0, acc_m, acc_e);
+}
+
+SCAR_DEV float qw4_cu_ring_load_f32(
+    const void* ring_buf,
+    const uint32_t* ring_aux,
+    uint32_t kv_exp_off,
+    uint32_t rl,
+    uint32_t gslot,
+    uint32_t kv_dim,
+    uint32_t hd,
+    uint32_t c,
+    int is_fp16,
+    int is_v
+) {
+    size_t elem = (size_t)gslot * (size_t)kv_dim + (size_t)c;
+    if (!is_fp16) {
+        return scar_dev_sanitize(((const float*)ring_buf)[elem]);
+    }
+    uint32_t hkv = c / hd;
+    uint32_t pk = ring_aux[(size_t)kv_exp_off + (size_t)hkv * (size_t)rl + (size_t)gslot];
+    int e_store = is_v ? scar_core_qw4_ring_fp16_unpack_v_exp(pk)
+                       : scar_core_qw4_ring_fp16_unpack_k_exp(pk);
+    uint16_t h16 = ((const uint16_t*)ring_buf)[elem];
+    return scar_core_qw4_ring_fp16_decode_elem_f32((uint32_t)h16, e_store);
 }
 
 SCAR_DEV float qw4_cu_unscale_bilateral_2e_f32(
@@ -2164,8 +2192,8 @@ __global__ void k_qw4_scache_mh_update(
     const float* q_norm_w,
     const float* k_norm_w,
     float* w_fast,
-    float* ring_k,
-    float* ring_v,
+    void* ring_k,
+    void* ring_v,
     uint32_t* ring_attn_q15,
     float* d_work_sc,
     uint32_t* d_sc_meta,
@@ -2218,6 +2246,11 @@ __global__ void k_qw4_scache_mh_update(
     uint32_t kb        = scar_core_qw4_bank_cfg_biorth_buckets(sp.bank_cfg);
     uint32_t wb        = (nb >= 2u) ? scar_core_qw4_bank_cfg_write_bank(sp.bank_cfg) : 0u;
     if (wb >= nb) wb = 0u;
+    int      is_fp16   = (int)scar_core_qw4_bank_ctrl_ring_fp16(sp.bank_ctrl_flags);
+    int      has_tag   = (int)scar_core_qw4_bank_ctrl_has_tag(sp.bank_ctrl_flags);
+    uint32_t birth_off = scar_core_qw4_ring_aux_birth_off(n_kv, rl);
+    uint32_t tag_off   = scar_core_qw4_ring_aux_tag_off(n_kv, rl, nb);
+    uint32_t kvexp_off = scar_core_qw4_ring_aux_kvexp_off(n_kv, rl, nb, has_tag);
     uint32_t b_off = 0u, b_cap = rl, b_pol = SCAR_QW4_BANK_PROMOTE;
     uint32_t rpos  = d_sc_meta[0];
     uint32_t rval  = d_sc_meta[1];
@@ -2232,6 +2265,17 @@ __global__ void k_qw4_scache_mh_update(
         rpos             = d_sc_meta[bst_off + SCAR_QW4_SC_META_BANK_RPOS_OFF];
         rval             = d_sc_meta[bst_off + SCAR_QW4_SC_META_BANK_RVAL_OFF];
         b_wc             = d_sc_meta[bst_off + SCAR_QW4_SC_META_BANK_WC_OFF];
+        if ((b_pol & SCAR_QW4_BANK_FREEZE_ONCE) != 0u && rval >= b_cap) {
+            wb      = 0u;
+            bsp_off = scar_core_qw4_sc_meta_bank_spec_off(n_kv, kb, nb, 0u);
+            bst_off = scar_core_qw4_sc_meta_bank_state_off(n_kv, kb, 0u);
+            b_off   = d_sc_meta[bsp_off + SCAR_QW4_SC_META_BSPEC_OFFSET_OFF];
+            b_cap   = qw4_cu_max_u32(d_sc_meta[bsp_off + SCAR_QW4_SC_META_BSPEC_CAP_OFF], 1u);
+            b_pol   = d_sc_meta[bsp_off + SCAR_QW4_SC_META_BSPEC_POL_OFF];
+            rpos    = d_sc_meta[bst_off + SCAR_QW4_SC_META_BANK_RPOS_OFF];
+            rval    = d_sc_meta[bst_off + SCAR_QW4_SC_META_BANK_RVAL_OFF];
+            b_wc    = d_sc_meta[bst_off + SCAR_QW4_SC_META_BANK_WC_OFF];
+        }
     }
     uint32_t sink_cnt  = qw4_cu_min_u32(d_sc_meta[2], sink_len);
     uint32_t evicted   = d_sc_meta[4];
@@ -2245,23 +2289,25 @@ __global__ void k_qw4_scache_mh_update(
     float surp = 0.0f;
 
     if (evicting_now) {
-        const float* k_old_rot = ring_k + (size_t)gslot * (size_t)kv_dim;
-        const float* v_old     = ring_v + (size_t)gslot * (size_t)kv_dim;
-
         if (wb == 0u && sink_cnt < sink_len) {
             size_t s_row = (size_t)sink_cnt * (size_t)kv_dim;
             for (uint32_t c = tid; c < kv_dim; c += 256u) {
-                sink_k[s_row + (size_t)c] = k_old_rot[c];
-                sink_v[s_row + (size_t)c] = v_old[c];
+                sink_k[s_row + (size_t)c] = qw4_cu_ring_load_f32(
+                    ring_k, ring_attn_q15, kvexp_off, rl, gslot, kv_dim, hd, c, is_fp16, 0);
+                sink_v[s_row + (size_t)c] = qw4_cu_ring_load_f32(
+                    ring_v, ring_attn_q15, kvexp_off, rl, gslot, kv_dim, hd, c, is_fp16, 1);
             }
             sink_cnt += 1u;
             __syncthreads();
         } else if ((b_pol & SCAR_QW4_BANK_PROMOTE) != 0u) {
             /* Read ring_birth strictly inside PROMOTE (followed by barriers before Step 3 writes ring_birth: zero WAR race!) */
             uint32_t evict_step = (nb >= 2u)
-                ? ring_attn_q15[(size_t)n_kv * (size_t)rl + (size_t)gslot]
+                ? ring_attn_q15[(size_t)birth_off + (size_t)gslot]
                 : (sp.step_idx - rl);
-            for (uint32_t c = tid; c < kv_dim; c += 256u) k_phase0[c] = scar_dev_sanitize(k_old_rot[c]);
+            for (uint32_t c = tid; c < kv_dim; c += 256u) {
+                k_phase0[c] = qw4_cu_ring_load_f32(
+                    ring_k, ring_attn_q15, kvexp_off, rl, gslot, kv_dim, hd, c, is_fp16, 0);
+            }
             __syncthreads();
             if (rot_dim >= 2u) {
                 for (uint32_t hkv = 0u; hkv < n_kv; ++hkv) {
@@ -2296,7 +2342,9 @@ __global__ void k_qw4_scache_mh_update(
                     p_c = qw4_cu_ldexp_2e_safe(dm * am, de + ae);
                 }
                 pred[c] = p_c;
-                uint32_t vu = __float_as_uint(scar_dev_sanitize(v_old[c])) & 0x7FFFFFFFu;
+                float v_old_c = qw4_cu_ring_load_f32(
+                    ring_v, ring_attn_q15, kvexp_off, rl, gslot, kv_dim, hd, c, is_fp16, 1);
+                uint32_t vu = __float_as_uint(v_old_c) & 0x7FFFFFFFu;
                 uint32_t pu = __float_as_uint(p_c) & 0x7FFFFFFFu;
                 if (vu > local_amax_u) local_amax_u = vu;
                 if (pu > local_amax_u) local_amax_u = pu;
@@ -2309,8 +2357,10 @@ __global__ void k_qw4_scache_mh_update(
                 (void)qw4_cu_frexp_ieee_bits(amax_u, &e_sc);
                 double err2_l = 0.0, vn2_l = 0.0;
                 for (uint32_t c = tid; c < kv_dim; c += 256u) {
-                    double vs = (double)qw4_cu_ldexp_2e_safe(scar_dev_sanitize(v_old[c]), -e_sc);
-                    double ps = (double)qw4_cu_ldexp_2e_safe(scar_dev_sanitize(pred[c]),  -e_sc);
+                    float v_old_c = qw4_cu_ring_load_f32(
+                        ring_v, ring_attn_q15, kvexp_off, rl, gslot, kv_dim, hd, c, is_fp16, 1);
+                    double vs = (double)qw4_cu_ldexp_2e_safe(v_old_c, -e_sc);
+                    double ps = (double)qw4_cu_ldexp_2e_safe(scar_dev_sanitize(pred[c]), -e_sc);
                     double ev_s = vs - ps;
                     err2_l += ev_s * ev_s;
                     vn2_l  += vs * vs;
@@ -2329,10 +2379,12 @@ __global__ void k_qw4_scache_mh_update(
             uint32_t qtr_pos_u = __float_as_uint(SCAR_QW4_WFAST_LR_F32);
             uint32_t qtr_neg_u = __float_as_uint(-SCAR_QW4_WFAST_LR_F32);
             for (uint32_t c = tid; c < kv_dim; c += 256u) {
+                float v_old_c = qw4_cu_ring_load_f32(
+                    ring_v, ring_attn_q15, kvexp_off, rl, gslot, kv_dim, hd, c, is_fp16, 1);
                 float sm = 0.0f;
                 int   se = 0;
-                qw4_cu_fma_2e_bits(qtr_pos_u, __float_as_uint(scar_dev_sanitize(v_old[c])), &sm, &se);
-                qw4_cu_fma_2e_bits(qtr_neg_u, __float_as_uint(scar_dev_sanitize(pred[c])),  &sm, &se);
+                qw4_cu_fma_2e_bits(qtr_pos_u, __float_as_uint(v_old_c), &sm, &se);
+                qw4_cu_fma_2e_bits(qtr_neg_u, __float_as_uint(scar_dev_sanitize(pred[c])), &sm, &se);
                 pred[c] = (sm != 0.0f) ? qw4_cu_ldexp_2e_safe(sm, se) : 0.0f;
             }
             __syncthreads();
@@ -2363,8 +2415,10 @@ __global__ void k_qw4_scache_mh_update(
             __syncthreads();
 
             for (uint32_t c = tid; c < kv_dim; c += 256u) {
-                ku_kv[c] = k_old_rot[c];
-                pred[c]  = scar_dev_sanitize(v_old[c]);
+                ku_kv[c] = qw4_cu_ring_load_f32(
+                    ring_k, ring_attn_q15, kvexp_off, rl, gslot, kv_dim, hd, c, is_fp16, 0);
+                pred[c]  = qw4_cu_ring_load_f32(
+                    ring_v, ring_attn_q15, kvexp_off, rl, gslot, kv_dim, hd, c, is_fp16, 1);
             }
             for (uint32_t hkv = tid; hkv < n_kv; hkv += 256u) {
                 s_attn_stash[hkv] = scar_core_qw4_attn_sat_sal_f32(
@@ -2378,23 +2432,72 @@ __global__ void k_qw4_scache_mh_update(
     }
 
     size_t r_row = (size_t)gslot * (size_t)kv_dim;
-    for (uint32_t c = tid; c < kv_dim; c += 256u) {
-        ring_k[r_row + (size_t)c] = scar_dev_sanitize(k_raw[c]);
-        ring_v[r_row + (size_t)c] = scar_dev_sanitize(v_raw[c]);
+    if (!is_fp16) {
+        float* rk32 = (float*)ring_k;
+        float* rv32 = (float*)ring_v;
+        for (uint32_t c = tid; c < kv_dim; c += 256u) {
+            rk32[r_row + (size_t)c] = scar_dev_sanitize(k_raw[c]);
+            rv32[r_row + (size_t)c] = scar_dev_sanitize(v_raw[c]);
+        }
+        __syncthreads();
+        if (rot_dim >= 2u) {
+            for (uint32_t hkv = 0u; hkv < n_kv; ++hkv) {
+                qw4_cu_so2_rotate_head_dev<256u>(rk32 + r_row + (size_t)hkv * (size_t)hd, rot_dim, sp.step_idx, 0, so2_base, tid);
+            }
+            __syncthreads();
+        }
+    } else {
+        /* Rotate k_raw in-place in FP32 (k_raw is dead after 6a; d_work_sc stays live for 6b!) */
+        for (uint32_t c = tid; c < kv_dim; c += 256u) {
+            k_raw[c] = scar_dev_sanitize(k_raw[c]);
+        }
+        __syncthreads();
+        if (rot_dim >= 2u) {
+            for (uint32_t hkv = 0u; hkv < n_kv; ++hkv) {
+                qw4_cu_so2_rotate_head_dev<256u>(k_raw + (size_t)hkv * (size_t)hd, rot_dim, sp.step_idx, 0, so2_base, tid);
+            }
+            __syncthreads();
+        }
+        uint16_t* rk16 = (uint16_t*)ring_k;
+        uint16_t* rv16 = (uint16_t*)ring_v;
+        #pragma unroll 1
+        for (uint32_t hkv = 0u; hkv < n_kv; ++hkv) {
+            size_t hbase = (size_t)hkv * (size_t)hd;
+            uint32_t l_kamax = 0u, l_vamax = 0u;
+            for (uint32_t d = tid; d < hd; d += 256u) {
+                uint32_t ku = __float_as_uint(scar_dev_sanitize(k_raw[hbase + (size_t)d])) & 0x7FFFFFFFu;
+                uint32_t vu = __float_as_uint(scar_dev_sanitize(v_raw[hbase + (size_t)d])) & 0x7FFFFFFFu;
+                if (ku > l_kamax) l_kamax = ku;
+                if (vu > l_vamax) l_vamax = vu;
+            }
+            uint32_t kamax = scar_dev_coop256_reduce_max_u32(l_kamax, warp, lane);
+            uint32_t vamax = scar_dev_coop256_reduce_max_u32(l_vamax, warp, lane);
+            int ke = scar_core_qw4_ring_fp16_exp_from_amax_u32(kamax);
+            int ve = scar_core_qw4_ring_fp16_exp_from_amax_u32(vamax);
+            for (uint32_t d = tid; d < hd; d += 256u) {
+                rk16[r_row + hbase + (size_t)d] =
+                    scar_core_qw4_ring_fp16_encode_elem_u16(k_raw[hbase + (size_t)d], ke);
+                rv16[r_row + hbase + (size_t)d] =
+                    scar_core_qw4_ring_fp16_encode_elem_u16(scar_dev_sanitize(v_raw[hbase + (size_t)d]), ve);
+            }
+            if (tid == 0u) {
+                ring_attn_q15[(size_t)kvexp_off + (size_t)hkv * (size_t)rl + (size_t)gslot] =
+                    scar_core_qw4_ring_fp16_pack_exp_u32(ke, ve);
+            }
+        }
+        __syncthreads();
     }
     for (uint32_t hkv = tid; hkv < n_kv; hkv += 256u) {
         ring_attn_q15[(size_t)hkv * (size_t)rl + (size_t)gslot] = 0u;
     }
     if (nb >= 2u && tid == 0u) {
-        ring_attn_q15[(size_t)n_kv * (size_t)rl + (size_t)gslot] = sp.step_idx;
+        ring_attn_q15[(size_t)birth_off + (size_t)gslot] = sp.step_idx;
+    }
+    if (has_tag && tid == 0u) {
+        ring_attn_q15[(size_t)tag_off + (size_t)gslot] =
+            ((b_pol & SCAR_QW4_BANK_SUPERSEDE) != 0u) ? sp.write_tag : 0u;
     }
     __syncthreads();
-    if (rot_dim >= 2u) {
-        for (uint32_t hkv = 0u; hkv < n_kv; ++hkv) {
-            qw4_cu_so2_rotate_head_dev<256u>(ring_k + r_row + (size_t)hkv * (size_t)hd, rot_dim, sp.step_idx, 0, so2_base, tid);
-        }
-        __syncthreads();
-    }
     uint32_t rpos_next = (rpos + 1u) % b_cap;
     uint32_t rval_now  = (rval < b_cap) ? (rval + 1u) : b_cap;
     if (tid == 0u) {
@@ -3052,8 +3155,8 @@ __global__ void k_qw4_scache_mh_recall(
     ScarGpuQw4ScacheParams sp,
     const float* q_raw,
     const float* w_fast,
-    const float* ring_k,
-    const float* ring_v,
+    const void* ring_k,
+    const void* ring_v,
     const float* biorth_k_rot,
     const float* biorth_v,
     const uint32_t* d_sc_meta,
@@ -3082,6 +3185,10 @@ __global__ void k_qw4_scache_mh_recall(
     uint32_t nb       = scar_core_qw4_bank_cfg_num_banks(sp.bank_cfg);
     uint32_t kb       = scar_core_qw4_bank_cfg_biorth_buckets(sp.bank_cfg);
     uint32_t rmask    = scar_core_qw4_bank_cfg_read_mask(sp.bank_cfg);
+    int      is_fp16  = (int)scar_core_qw4_bank_ctrl_ring_fp16(sp.bank_ctrl_flags);
+    int      has_tag  = (int)scar_core_qw4_bank_ctrl_has_tag(sp.bank_ctrl_flags);
+    uint32_t birth_off = scar_core_qw4_ring_aux_birth_off(n_kv, rl);
+    uint32_t kvexp_off = scar_core_qw4_ring_aux_kvexp_off(n_kv, rl, nb, has_tag);
     uint32_t sink_cnt = qw4_cu_min_u32(d_sc_meta[2], sink_len);
     uint32_t evicted  = d_sc_meta[4];
     uint32_t rot_dim  = scar_core_qw4_so2_eff_dim(sp.so2_phase_dim, hd);
@@ -3145,19 +3252,31 @@ __global__ void k_qw4_scache_mh_recall(
     const float* bkr_h = biorth_k_rot + b_vbase;
 
     for (uint32_t idx = (uint32_t)warp; idx < n_tot; idx += 8u) {
-        const float* kptr;
-        if (idx < rval_now) {
-            uint32_t gs = qw4_cu_map_ring_slot(idx, nb, s_boff, s_brval);
-            kptr = ring_k + (size_t)gs * (size_t)kv_dim + kv_hoff;
-        } else if (idx < rval_now + sink_cnt) {
-            kptr = sink_k + (size_t)(idx - rval_now) * (size_t)kv_dim + kv_hoff;
-        } else {
-            kptr = bkr_h + (size_t)(idx - rval_now - sink_cnt) * (size_t)hd;
-        }
         float lm = 0.0f;
         int   le = 0;
-        for (uint32_t c = (uint32_t)lane; c < hd; c += 32u) {
-            qw4_cu_fma_2e_bits(__float_as_uint(u_qnz.s_qtmp[c]), __float_as_uint(scar_dev_sanitize(kptr[c])), &lm, &le);
+        int   k_exp = 0;
+        if (idx < rval_now && is_fp16) {
+            uint32_t gs = qw4_cu_map_ring_slot(idx, nb, s_boff, s_brval);
+            const uint16_t* kptr16 = ((const uint16_t*)ring_k) + (size_t)gs * (size_t)kv_dim + kv_hoff;
+            k_exp = scar_core_qw4_ring_fp16_unpack_k_exp(
+                ring_attn_q15[(size_t)kvexp_off + (size_t)hkv * (size_t)rl + (size_t)gs]);
+            for (uint32_t c = (uint32_t)lane; c < hd; c += 32u) {
+                qw4_cu_fma_2e_bits(__float_as_uint(u_qnz.s_qtmp[c]),
+                                   __float_as_uint(qw4_cu_f16_to_f32_finite(kptr16[c])), &lm, &le);
+            }
+        } else {
+            const float* kptr;
+            if (idx < rval_now) {
+                uint32_t gs = qw4_cu_map_ring_slot(idx, nb, s_boff, s_brval);
+                kptr = ((const float*)ring_k) + (size_t)gs * (size_t)kv_dim + kv_hoff;
+            } else if (idx < rval_now + sink_cnt) {
+                kptr = sink_k + (size_t)(idx - rval_now) * (size_t)kv_dim + kv_hoff;
+            } else {
+                kptr = bkr_h + (size_t)(idx - rval_now - sink_cnt) * (size_t)hd;
+            }
+            for (uint32_t c = (uint32_t)lane; c < hd; c += 32u) {
+                qw4_cu_fma_2e_bits(__float_as_uint(u_qnz.s_qtmp[c]), __float_as_uint(scar_dev_sanitize(kptr[c])), &lm, &le);
+            }
         }
         int l_key = (lm != 0.0f) ? le : SCAR_QW4_EMPTY_EXP_SENTINEL;
         int max_ep = scar_warp_reduce_max_i32(l_key);
@@ -3168,7 +3287,7 @@ __global__ void k_qw4_scache_mh_recall(
             float dm = (max_ep > SCAR_QW4_EMPTY_EXP_FLOOR && dot_s != 0.0f)
                 ? qw4_cu_frexp_ieee_bits(__float_as_uint(scar_dev_sanitize(dot_s)), &de) : 0.0f;
             s_rscores[idx] = (max_ep > SCAR_QW4_EMPTY_EXP_FLOOR && dm != 0.0f)
-                ? qw4_cu_ldexp_2e_safe(dm * isd_m, max_ep + de + isd_e) : 0.0f;
+                ? qw4_cu_ldexp_2e_safe(dm * isd_m, max_ep + k_exp + de + isd_e) : 0.0f;
         }
     }
     __syncthreads();
@@ -3241,7 +3360,7 @@ __global__ void k_qw4_scache_mh_recall(
             if (j < rval_now) {
                 uint32_t gs = qw4_cu_map_ring_slot(j, nb, s_boff, s_brval);
                 uint32_t ring_age = (nb >= 2u)
-                    ? scar_core_qw4_ring_birth_age_u32(sp.step_idx, ring_attn_q15[(size_t)n_kv * (size_t)rl + (size_t)gs])
+                    ? scar_core_qw4_ring_birth_age_u32(sp.step_idx, ring_attn_q15[(size_t)birth_off + (size_t)gs])
                     : scar_core_qw4_ring_age_u32(cur_slot, gs, rl);
                 if (ring_age >= SCAR_QW4_RING_ATTN_MIN_AGE) {
                     qw4_cu_atomic_sat_add_q15(&ring_attn_q15[(size_t)hkv * (size_t)rl + (size_t)gs], qv);
@@ -3261,15 +3380,23 @@ __global__ void k_qw4_scache_mh_recall(
             uint32_t j = (uint32_t)u_qnz.s_nz_idx[k];
             float pr = s_rscores[j];
             float vv;
+            int   v_exp = 0;
             if (j < rval_now) {
                 uint32_t gs = qw4_cu_map_ring_slot(j, nb, s_boff, s_brval);
-                vv = ring_v[(size_t)gs * (size_t)kv_dim + kv_hoff + (size_t)c];
+                if (is_fp16) {
+                    vv = qw4_cu_f16_to_f32_finite(
+                        ((const uint16_t*)ring_v)[(size_t)gs * (size_t)kv_dim + kv_hoff + (size_t)c]);
+                    v_exp = scar_core_qw4_ring_fp16_unpack_v_exp(
+                        ring_attn_q15[(size_t)kvexp_off + (size_t)hkv * (size_t)rl + (size_t)gs]);
+                } else {
+                    vv = ((const float*)ring_v)[(size_t)gs * (size_t)kv_dim + kv_hoff + (size_t)c];
+                }
             } else if (j < rval_now + sink_cnt) {
                 vv = sink_v[(size_t)(j - rval_now) * (size_t)kv_dim + kv_hoff + (size_t)c];
             } else {
                 vv = bv_h[(size_t)(j - rval_now - sink_cnt) * (size_t)hd + (size_t)c];
             }
-            qw4_cu_fma_2e_bits(__float_as_uint(pr), __float_as_uint(vv), &ym, &ye);
+            qw4_cu_fma_2e_bits_exp(__float_as_uint(pr), __float_as_uint(vv), v_exp, &ym, &ye);
         }
         yh[c] = (ym != 0.0f) ? qw4_cu_ldexp_2e_safe(ym, ye) : 0.0f;
     }
@@ -3309,24 +3436,63 @@ __global__ void k_qw4_scache_mh_recall(
     }
 }
 
-/* Kernel 15b: Wave 2D-0 O(1) ScarRingBank Selective Clear (0 B SMEM, Grid=(1,1,1), 256 threads). */
+SCAR_DEV void qw4_cu_zero_ring_slots(
+    void* ring_k,
+    void* ring_v,
+    uint32_t* ring_attn_q15,
+    uint32_t slot_start,
+    uint32_t slot_count,
+    uint32_t kv_dim,
+    uint32_t rl,
+    uint32_t n_aux_rows,
+    int is_fp16,
+    uint32_t tid
+) {
+    size_t kv_base  = (size_t)slot_start * (size_t)kv_dim;
+    size_t kv_count = (size_t)slot_count * (size_t)kv_dim;
+    if (is_fp16) {
+        uint16_t* rk16 = (uint16_t*)ring_k;
+        uint16_t* rv16 = (uint16_t*)ring_v;
+        for (size_t i = (size_t)tid; i < kv_count; i += 256u) {
+            rk16[kv_base + i] = 0u;
+            rv16[kv_base + i] = 0u;
+        }
+    } else {
+        float* rk32 = (float*)ring_k;
+        float* rv32 = (float*)ring_v;
+        for (size_t i = (size_t)tid; i < kv_count; i += 256u) {
+            rk32[kv_base + i] = 0.0f;
+            rv32[kv_base + i] = 0.0f;
+        }
+    }
+    for (uint32_t r = 0u; r < n_aux_rows; ++r) {
+        size_t ra_base = (size_t)r * (size_t)rl + (size_t)slot_start;
+        for (uint32_t j = tid; j < slot_count; j += 256u) {
+            ring_attn_q15[ra_base + (size_t)j] = 0u;
+        }
+    }
+}
+
+/* Kernel 15b: Wave 2D-0/2D-2 O(1) ScarRingBank Selective Clear (0 B SMEM, Grid=(1,1,1), 256 threads). */
 __global__ void k_qw4_scache_bank_clear(
     ScarGpuQw4ScacheParams sp,
-    float* ring_k,
-    float* ring_v,
+    void* ring_k,
+    void* ring_v,
     uint32_t* ring_attn_q15,
     uint32_t* d_sc_meta
 ) {
-    uint32_t bank_mask = sp.bank_ctrl_flags;
+    uint32_t bank_mask = scar_core_qw4_bank_ctrl_clear_mask(sp.bank_ctrl_flags);
     if (bank_mask == 0u) return;
-    uint32_t tid    = threadIdx.x;
-    uint32_t kv_dim = sp.kv_in_dim;
-    uint32_t n_kv   = qw4_cu_max_u32(sp.n_kv_heads, 1u);
-    uint32_t rl     = qw4_cu_min_u32(qw4_cu_max_u32(sp.ring_len, 1u), SCAR_QW4_MAX_RING_LEN);
-    uint32_t nb     = scar_core_qw4_bank_cfg_num_banks(sp.bank_cfg);
-    uint32_t kb     = scar_core_qw4_bank_cfg_biorth_buckets(sp.bank_cfg);
+    int      is_fp16 = (int)scar_core_qw4_bank_ctrl_ring_fp16(sp.bank_ctrl_flags);
+    int      has_tag = (int)scar_core_qw4_bank_ctrl_has_tag(sp.bank_ctrl_flags);
+    uint32_t tid     = threadIdx.x;
+    uint32_t kv_dim  = sp.kv_in_dim;
+    uint32_t n_kv    = qw4_cu_max_u32(sp.n_kv_heads, 1u);
+    uint32_t rl      = qw4_cu_min_u32(qw4_cu_max_u32(sp.ring_len, 1u), SCAR_QW4_MAX_RING_LEN);
+    uint32_t nb      = scar_core_qw4_bank_cfg_num_banks(sp.bank_cfg);
+    uint32_t kb      = scar_core_qw4_bank_cfg_biorth_buckets(sp.bank_cfg);
 
-    uint32_t n_aux_rows = (nb >= 2u) ? (n_kv + 1u) : n_kv;
+    uint32_t n_aux_rows = scar_core_qw4_ring_aux_rows(n_kv, nb, has_tag, is_fp16);
     for (uint32_t b = 0u; b < nb; ++b) {
         if ((bank_mask & (1u << b)) == 0u) continue;
         uint32_t b_off = 0u, b_cap = rl;
@@ -3335,18 +3501,7 @@ __global__ void k_qw4_scache_bank_clear(
             b_off = d_sc_meta[bsp_off + SCAR_QW4_SC_META_BSPEC_OFFSET_OFF];
             b_cap = d_sc_meta[bsp_off + SCAR_QW4_SC_META_BSPEC_CAP_OFF];
         }
-        size_t kv_base  = (size_t)b_off * (size_t)kv_dim;
-        size_t kv_count = (size_t)b_cap * (size_t)kv_dim;
-        for (size_t i = (size_t)tid; i < kv_count; i += 256u) {
-            ring_k[kv_base + i] = 0.0f;
-            ring_v[kv_base + i] = 0.0f;
-        }
-        for (uint32_t r = 0u; r < n_aux_rows; ++r) {
-            size_t ra_base = (size_t)r * (size_t)rl + (size_t)b_off;
-            for (uint32_t j = tid; j < b_cap; j += 256u) {
-                ring_attn_q15[ra_base + (size_t)j] = 0u;
-            }
-        }
+        qw4_cu_zero_ring_slots(ring_k, ring_v, ring_attn_q15, b_off, b_cap, kv_dim, rl, n_aux_rows, is_fp16, tid);
         if (tid == 0u) {
             if (nb >= 2u) {
                 uint32_t bst_off = scar_core_qw4_sc_meta_bank_state_off(n_kv, kb, b);
@@ -3360,6 +3515,159 @@ __global__ void k_qw4_scache_bank_clear(
                 d_sc_meta[1] = 0u;
             }
         }
+    }
+}
+
+/* Kernel 15c: Wave 2D-2 Zero-Sync O(1)-Scratch 3-Reversal Hole-Free Tag Supersede Compaction
+ * (Grid=(1,1,1), 256 threads, 4 B pure .shared s_kept, Law-3 & Law-6 clean). */
+__global__ void k_qw4_scache_bank_compact_tag(
+    ScarGpuQw4ScacheParams sp,
+    void* ring_k,
+    void* ring_v,
+    uint32_t* ring_attn_q15,
+    uint32_t* d_sc_meta
+) {
+    uint32_t nb         = scar_core_qw4_bank_cfg_num_banks(sp.bank_cfg);
+    uint32_t kb         = scar_core_qw4_bank_cfg_biorth_buckets(sp.bank_cfg);
+    uint32_t wb         = scar_core_qw4_bank_cfg_write_bank(sp.bank_cfg);
+    int      is_fp16    = (int)scar_core_qw4_bank_ctrl_ring_fp16(sp.bank_ctrl_flags);
+    int      has_tag    = (int)scar_core_qw4_bank_ctrl_has_tag(sp.bank_ctrl_flags);
+    uint32_t target_tag = sp.write_tag;
+    if (nb < 2u || wb >= nb || !has_tag || target_tag == 0u) return;
+
+    uint32_t tid    = threadIdx.x;
+    uint32_t kv_dim = sp.kv_in_dim;
+    uint32_t n_kv   = qw4_cu_max_u32(sp.n_kv_heads, 1u);
+    uint32_t rl     = qw4_cu_min_u32(qw4_cu_max_u32(sp.ring_len, 1u), SCAR_QW4_MAX_RING_LEN);
+    uint32_t bsp_off = scar_core_qw4_sc_meta_bank_spec_off(n_kv, kb, nb, wb);
+    uint32_t bst_off = scar_core_qw4_sc_meta_bank_state_off(n_kv, kb, wb);
+    uint32_t b_off   = d_sc_meta[bsp_off + SCAR_QW4_SC_META_BSPEC_OFFSET_OFF];
+    uint32_t b_cap   = d_sc_meta[bsp_off + SCAR_QW4_SC_META_BSPEC_CAP_OFF];
+    uint32_t b_pol   = d_sc_meta[bsp_off + SCAR_QW4_SC_META_BSPEC_POL_OFF];
+    uint32_t rpos    = d_sc_meta[bst_off + SCAR_QW4_SC_META_BANK_RPOS_OFF];
+    uint32_t rval    = d_sc_meta[bst_off + SCAR_QW4_SC_META_BANK_RVAL_OFF];
+    if ((b_pol & SCAR_QW4_BANK_SUPERSEDE) == 0u || b_cap == 0u || rval == 0u) return;
+    if (rpos >= b_cap) rpos %= b_cap;
+    if (rval > b_cap)  rval = b_cap;
+
+    uint32_t tag_off    = scar_core_qw4_ring_aux_tag_off(n_kv, rl, nb);
+    uint32_t n_aux_rows = scar_core_qw4_ring_aux_rows(n_kv, nb, has_tag, is_fp16);
+
+    __shared__ uint32_t s_kept;
+    if (tid == 0u) {
+        uint32_t kcnt = 0u;
+        for (uint32_t j = 0u; j < rval; ++j) {
+            if (ring_attn_q15[(size_t)tag_off + (size_t)(b_off + j)] != target_tag) kcnt++;
+        }
+        s_kept = kcnt;
+    }
+    __syncthreads();
+    uint32_t kept = s_kept;
+    if (kept == rval) return;
+
+    if (kept == 0u) {
+        qw4_cu_zero_ring_slots(ring_k, ring_v, ring_attn_q15, b_off, b_cap, kv_dim, rl, n_aux_rows, is_fp16, tid);
+        if (tid == 0u) {
+            d_sc_meta[bst_off + SCAR_QW4_SC_META_BANK_RPOS_OFF]  = 0u;
+            d_sc_meta[bst_off + SCAR_QW4_SC_META_BANK_RVAL_OFF]  = 0u;
+            d_sc_meta[bst_off + SCAR_QW4_SC_META_BANK_WC_OFF]    = 0u;
+            d_sc_meta[bst_off + SCAR_QW4_SC_META_BANK_FLAGS_OFF] = 0u;
+        }
+        return;
+    }
+
+    /* Phase 1: Zero-scratch 3-reversal linearization when wrapped (rval == b_cap && rpos > 0) */
+    if (rval == b_cap && rpos > 0u) {
+        const uint32_t rev_lo[3] = { 0u,        rpos,       0u        };
+        const uint32_t rev_hi[3] = { rpos - 1u, b_cap - 1u, b_cap - 1u };
+        #pragma unroll 1
+        for (uint32_t pass = 0u; pass < 3u; ++pass) {
+            uint32_t lo = rev_lo[pass];
+            uint32_t hi = rev_hi[pass];
+            uint32_t span = (hi > lo) ? ((hi - lo + 1u) >> 1) : 0u;
+            for (uint32_t p = 0u; p < span; ++p) {
+                uint32_t sa = b_off + lo + p;
+                uint32_t sb = b_off + hi - p;
+                size_t ba = (size_t)sa * (size_t)kv_dim;
+                size_t bb = (size_t)sb * (size_t)kv_dim;
+                if (is_fp16) {
+                    uint16_t* rk16 = (uint16_t*)ring_k;
+                    uint16_t* rv16 = (uint16_t*)ring_v;
+                    for (uint32_t c = tid; c < kv_dim; c += 256u) {
+                        uint16_t tk = rk16[ba + (size_t)c];
+                        rk16[ba + (size_t)c] = rk16[bb + (size_t)c];
+                        rk16[bb + (size_t)c] = tk;
+                        uint16_t tv = rv16[ba + (size_t)c];
+                        rv16[ba + (size_t)c] = rv16[bb + (size_t)c];
+                        rv16[bb + (size_t)c] = tv;
+                    }
+                } else {
+                    float* rk32 = (float*)ring_k;
+                    float* rv32 = (float*)ring_v;
+                    for (uint32_t c = tid; c < kv_dim; c += 256u) {
+                        float tk = rk32[ba + (size_t)c];
+                        rk32[ba + (size_t)c] = rk32[bb + (size_t)c];
+                        rk32[bb + (size_t)c] = tk;
+                        float tv = rv32[ba + (size_t)c];
+                        rv32[ba + (size_t)c] = rv32[bb + (size_t)c];
+                        rv32[bb + (size_t)c] = tv;
+                    }
+                }
+                for (uint32_t r = tid; r < n_aux_rows; r += 256u) {
+                    size_t ra = (size_t)r * (size_t)rl;
+                    uint32_t ta = ring_attn_q15[ra + (size_t)sa];
+                    ring_attn_q15[ra + (size_t)sa] = ring_attn_q15[ra + (size_t)sb];
+                    ring_attn_q15[ra + (size_t)sb] = ta;
+                }
+            }
+            __syncthreads();
+        }
+    }
+
+    /* Phase 2: Forward hole-free compaction s = 0 .. rval-1 (unconditional CTA barrier per iteration
+     * prevents both intra-Phase-2 and Phase-2->Phase-3 WAR hazards and guarantees Law-3 uniformity). */
+    uint32_t dst = 0u;
+    #pragma unroll 1
+    for (uint32_t s = 0u; s < rval; ++s) {
+        uint32_t gs      = b_off + s;
+        uint32_t cur_tag = ring_attn_q15[(size_t)tag_off + (size_t)gs];
+        if (cur_tag != target_tag) {
+            if (dst != s) {
+                uint32_t gd = b_off + dst;
+                size_t bd = (size_t)gd * (size_t)kv_dim;
+                size_t bs = (size_t)gs * (size_t)kv_dim;
+                if (is_fp16) {
+                    uint16_t* rk16 = (uint16_t*)ring_k;
+                    uint16_t* rv16 = (uint16_t*)ring_v;
+                    for (uint32_t c = tid; c < kv_dim; c += 256u) {
+                        rk16[bd + (size_t)c] = rk16[bs + (size_t)c];
+                        rv16[bd + (size_t)c] = rv16[bs + (size_t)c];
+                    }
+                } else {
+                    float* rk32 = (float*)ring_k;
+                    float* rv32 = (float*)ring_v;
+                    for (uint32_t c = tid; c < kv_dim; c += 256u) {
+                        rk32[bd + (size_t)c] = rk32[bs + (size_t)c];
+                        rv32[bd + (size_t)c] = rv32[bs + (size_t)c];
+                    }
+                }
+                for (uint32_t r = tid; r < n_aux_rows; r += 256u) {
+                    size_t ra = (size_t)r * (size_t)rl;
+                    ring_attn_q15[ra + (size_t)gd] = ring_attn_q15[ra + (size_t)gs];
+                }
+            }
+            dst++;
+        }
+        __syncthreads();
+    }
+
+    /* Phase 3: Zero freed tail [kept .. rval-1] (kept < rval <= b_cap guaranteed) */
+    qw4_cu_zero_ring_slots(ring_k, ring_v, ring_attn_q15, b_off + kept, rval - kept, kv_dim, rl, n_aux_rows, is_fp16, tid);
+    if (tid == 0u) {
+        d_sc_meta[bst_off + SCAR_QW4_SC_META_BANK_RPOS_OFF]  = kept;
+        d_sc_meta[bst_off + SCAR_QW4_SC_META_BANK_RVAL_OFF]  = kept;
+        d_sc_meta[bst_off + SCAR_QW4_SC_META_BANK_WC_OFF]    = kept;
+        d_sc_meta[bst_off + SCAR_QW4_SC_META_BANK_FLAGS_OFF] = 0u;
     }
 }
 
@@ -4213,8 +4521,8 @@ struct Qw4CudaLayer {
     Qw4CudaRawSlot qsa_q_norm, qsa_k_norm;
     ScarQw4ScacheLayerSizes sc_sizes = {};
     float*         d_sc_w_fast          = nullptr;
-    float*         d_sc_ring_k          = nullptr;
-    float*         d_sc_ring_v          = nullptr;
+    void*          d_sc_ring_k          = nullptr;
+    void*          d_sc_ring_v          = nullptr;
     uint32_t*      d_sc_ring_attn_q15   = nullptr;
     float*         d_sc_sink_k          = nullptr;
     float*         d_sc_sink_v          = nullptr;
@@ -4323,6 +4631,7 @@ struct ScarQw4CudaEngine {
     uint32_t              recent_len      = 0u;
     uint32_t              ple_tok_hist[3] = {0u, 0u, 0u};
     uint64_t              step_idx        = 0ULL;
+    uint32_t              bank_write_tags[SCAR_QW4_MAX_RING_BANKS] = {};
     bool                  state_poisoned  = false;
     bool                  uscar_poisoned  = false;
 
@@ -4714,6 +5023,7 @@ static void qw4_cu_launch_scache_step(
                               (ly.d_sc_drain_buf != nullptr) && (ly.d_sc_drain_meta != nullptr);
     const uint32_t nb       = (eng->cfg.num_ring_banks > 0u) ? eng->cfg.num_ring_banks : 1u;
     const uint32_t wb       = (nb >= 2u) ? scar_qw4_step_flags_route_bank(step_flags) : 0u;
+    const int      has_tag  = scar_qw4_banks_have_flag(eng->cfg.ring_banks, nb, SCAR_QW4_BANK_SUPERSEDE);
 
     ScarGpuQw4ScacheParams sp = {};
     sp.d_model         = eng->info.d_model;
@@ -4738,8 +5048,9 @@ static void qw4_cu_launch_scache_step(
     sp.ring_beta       = eng->cfg.scache_ring_beta;
     sp.sink_len        = eng->cfg.sink_len;
     sp.bank_cfg        = scar_core_qw4_pack_bank_cfg(nb, wb, 0xFFu, 1u);
-    sp.bank_ctrl_flags = 0u;
-    sp.write_tag       = 0u;
+    sp.bank_ctrl_flags = scar_core_qw4_pack_bank_ctrl(eng->cfg.ring_fp16, has_tag, 0u);
+    sp.write_tag       = (has_tag && (eng->cfg.ring_banks[wb].policy_flags & SCAR_QW4_BANK_SUPERSEDE) != 0u)
+        ? eng->bank_write_tags[wb] : 0u;
     sp.hier_block_sz   = 0u;
 
     const float* qn_ptr = (sp.q_norm_dim > 0u) ? (const float*)ly.qsa_q_norm.d_ptr : (const float*)eng->d_dummy;
@@ -4752,12 +5063,9 @@ static void qw4_cu_launch_scache_step(
         ly.d_sc_w_fast, ly.d_sc_ring_k, ly.d_sc_ring_v, ly.d_sc_ring_attn_q15,
         eng->d_work_sc, ly.d_sc_meta_buf, sk_ptr, sv_ptr);
 
-    const uint32_t eff_sink_len = qw4_cu_host_min_u32(
-        eng->cfg.sink_len, qw4_cu_host_min_u32((uint32_t)SCAR_QW4_MAX_SINK_LEN, eng->cfg.ring_len));
-    const bool wb_promotes = (nb <= 1u) || ((eng->cfg.ring_banks[wb].policy_flags & SCAR_QW4_BANK_PROMOTE) != 0u);
-    const uint32_t wb_cap  = (nb <= 1u) ? eng->cfg.ring_len : eng->cfg.ring_banks[wb].cap;
-    const uint64_t min_evict_step = (uint64_t)wb_cap + ((wb == 0u) ? (uint64_t)eff_sink_len : 0ULL);
-    if (wb_promotes && step_idx >= min_evict_step && eng->cfg.biorth_slots > 0u) {
+    if (scar_qw4_should_dispatch_biorth(
+            eng->cfg.ring_banks, nb, wb, eng->cfg.ring_len, eng->cfg.sink_len,
+            eng->cfg.biorth_slots, step_idx) != 0) {
         k_qw4_scache_mh_biorth_update<<<qw4_cu_host_max_u32(ly.qsa_n_kv, 1u), 256u, 0, eng->stream>>>(
             sp, eng->d_work_sc, eng->d_work_sc_L, ly.d_sc_meta_buf,
             ly.d_sc_biorth_k, ly.d_sc_biorth_k_rot, ly.d_sc_biorth_v, ly.d_sc_biorth_p,
@@ -5000,6 +5308,8 @@ struct Qw4CudaStateStageLayer {
     std::vector<float>    sc_w_fast;
     std::vector<float>    sc_ring_k;
     std::vector<float>    sc_ring_v;
+    std::vector<uint16_t> sc_ring_k_f16;
+    std::vector<uint16_t> sc_ring_v_f16;
     std::vector<uint32_t> sc_ring_attn_q15;
     std::vector<float>    sc_sink_k;
     std::vector<float>    sc_sink_v;
@@ -5028,9 +5338,10 @@ struct Qw4CudaStateStage {
         memset(ple_tok_hist, 0, sizeof(ple_tok_hist));
         for (Qw4CudaStateStageLayer& sl : layers) {
             auto zf = [](std::vector<float>& v) { if (!v.empty()) memset(v.data(), 0, v.size() * sizeof(float)); };
+            auto z16 = [](std::vector<uint16_t>& v) { if (!v.empty()) memset(v.data(), 0, v.size() * sizeof(uint16_t)); };
             auto zu = [](std::vector<uint32_t>& v) { if (!v.empty()) memset(v.data(), 0, v.size() * sizeof(uint32_t)); };
             zf(sl.dn_conv_ring); zf(sl.dn_state_s); zf(sl.sc_w_fast);
-            zf(sl.sc_ring_k); zf(sl.sc_ring_v); zu(sl.sc_ring_attn_q15);
+            zf(sl.sc_ring_k); zf(sl.sc_ring_v); z16(sl.sc_ring_k_f16); z16(sl.sc_ring_v_f16); zu(sl.sc_ring_attn_q15);
             zf(sl.sc_sink_k); zf(sl.sc_sink_v);
             zf(sl.sc_biorth_k); zf(sl.sc_biorth_k_rot); zf(sl.sc_biorth_v); zf(sl.sc_biorth_p);
             zf(sl.sc_biorth_sal); zu(sl.sc_biorth_birth); zf(sl.sc_biorth_u_loo);
@@ -5137,9 +5448,16 @@ static int qw4_cu_alloc_stage_and_bind(
             lb.dn_state_s      = sl.dn_state_s.data();
         }
         if (ly.has_scache) {
+            const int has_tag = scar_qw4_banks_have_flag(
+                eng->cfg.ring_banks, eng->cfg.num_ring_banks, SCAR_QW4_BANK_SUPERSEDE);
             sl.sc_w_fast.assign(ly.sc_sizes.w_fast_bytes / sizeof(float), 0.0f);
-            sl.sc_ring_k.assign(ly.sc_sizes.ring_kv_bytes / sizeof(float), 0.0f);
-            sl.sc_ring_v.assign(ly.sc_sizes.ring_kv_bytes / sizeof(float), 0.0f);
+            if (eng->cfg.ring_fp16 != 0) {
+                sl.sc_ring_k_f16.assign(ly.sc_sizes.ring_kv_bytes / sizeof(uint16_t), 0u);
+                sl.sc_ring_v_f16.assign(ly.sc_sizes.ring_kv_bytes / sizeof(uint16_t), 0u);
+            } else {
+                sl.sc_ring_k.assign(ly.sc_sizes.ring_kv_bytes / sizeof(float), 0.0f);
+                sl.sc_ring_v.assign(ly.sc_sizes.ring_kv_bytes / sizeof(float), 0.0f);
+            }
             sl.sc_ring_attn_q15.assign(ly.sc_sizes.ring_aux_bytes / sizeof(uint32_t), 0u);
             if (ly.sc_sizes.sink_kv_bytes > 0u) {
                 sl.sc_sink_k.assign(ly.sc_sizes.sink_kv_bytes / sizeof(float), 0.0f);
@@ -5161,11 +5479,20 @@ static int qw4_cu_alloc_stage_and_bind(
             lb.qsa_hd             = ly.qsa_hd;
             lb.qsa_sub_d          = ly.qsa_sub_d;
             lb.sc_w_fast          = sl.sc_w_fast.data();
-            lb.sc_ring_k          = sl.sc_ring_k.data();
-            lb.sc_ring_v          = sl.sc_ring_v.data();
+            lb.sc_ring_k          = (eng->cfg.ring_fp16 == 0) ? sl.sc_ring_k.data() : nullptr;
+            lb.sc_ring_v          = (eng->cfg.ring_fp16 == 0) ? sl.sc_ring_v.data() : nullptr;
+            lb.sc_ring_k_f16      = (eng->cfg.ring_fp16 != 0) ? sl.sc_ring_k_f16.data() : nullptr;
+            lb.sc_ring_v_f16      = (eng->cfg.ring_fp16 != 0) ? sl.sc_ring_v_f16.data() : nullptr;
             lb.sc_ring_attn_q15   = sl.sc_ring_attn_q15.data();
             lb.sc_ring_birth      = (eng->cfg.num_ring_banks >= 2u)
-                ? (sl.sc_ring_attn_q15.data() + (size_t)ly.qsa_n_kv * (size_t)eng->cfg.ring_len)
+                ? (sl.sc_ring_attn_q15.data() + scar_core_qw4_ring_aux_birth_off(ly.qsa_n_kv, eng->cfg.ring_len))
+                : nullptr;
+            lb.sc_ring_tag        = has_tag
+                ? (sl.sc_ring_attn_q15.data() + scar_core_qw4_ring_aux_tag_off(ly.qsa_n_kv, eng->cfg.ring_len, eng->cfg.num_ring_banks))
+                : nullptr;
+            lb.sc_ring_kv_exp     = (eng->cfg.ring_fp16 != 0)
+                ? (sl.sc_ring_attn_q15.data() + scar_core_qw4_ring_aux_kvexp_off(
+                       ly.qsa_n_kv, eng->cfg.ring_len, eng->cfg.num_ring_banks, has_tag))
                 : nullptr;
             lb.sc_sink_k          = sl.sc_sink_k.empty() ? nullptr : sl.sc_sink_k.data();
             lb.sc_sink_v          = sl.sc_sink_v.empty() ? nullptr : sl.sc_sink_v.data();
@@ -5208,9 +5535,11 @@ static int qw4_cu_copy_state_d2h(const ScarQw4CudaEngine* eng, Qw4CudaStateStage
         }
         if (ly.has_scache) {
             const ScarQw4ScacheLayerSizes& sz = ly.sc_sizes;
+            void* rk_host = (eng->cfg.ring_fp16 != 0) ? (void*)sl.sc_ring_k_f16.data() : (void*)sl.sc_ring_k.data();
+            void* rv_host = (eng->cfg.ring_fp16 != 0) ? (void*)sl.sc_ring_v_f16.data() : (void*)sl.sc_ring_v.data();
             if (cudaMemcpyAsync(sl.sc_w_fast.data(), ly.d_sc_w_fast, sz.w_fast_bytes, cudaMemcpyDeviceToHost, eng->stream) != cudaSuccess ||
-                cudaMemcpyAsync(sl.sc_ring_k.data(), ly.d_sc_ring_k, sz.ring_kv_bytes, cudaMemcpyDeviceToHost, eng->stream) != cudaSuccess ||
-                cudaMemcpyAsync(sl.sc_ring_v.data(), ly.d_sc_ring_v, sz.ring_kv_bytes, cudaMemcpyDeviceToHost, eng->stream) != cudaSuccess ||
+                cudaMemcpyAsync(rk_host, ly.d_sc_ring_k, sz.ring_kv_bytes, cudaMemcpyDeviceToHost, eng->stream) != cudaSuccess ||
+                cudaMemcpyAsync(rv_host, ly.d_sc_ring_v, sz.ring_kv_bytes, cudaMemcpyDeviceToHost, eng->stream) != cudaSuccess ||
                 cudaMemcpyAsync(sl.sc_ring_attn_q15.data(), ly.d_sc_ring_attn_q15, sz.ring_aux_bytes, cudaMemcpyDeviceToHost, eng->stream) != cudaSuccess ||
                 (sz.sink_kv_bytes > 0u &&
                  (cudaMemcpyAsync(sl.sc_sink_k.data(), ly.d_sc_sink_k, sz.sink_kv_bytes, cudaMemcpyDeviceToHost, eng->stream) != cudaSuccess ||
@@ -5265,9 +5594,11 @@ static int qw4_cu_commit_stage_h2d(ScarQw4CudaEngine* eng, const Qw4CudaStateSta
         }
         if (ly.has_scache) {
             const ScarQw4ScacheLayerSizes& sz = ly.sc_sizes;
+            const void* rk_host = (eng->cfg.ring_fp16 != 0) ? (const void*)sl.sc_ring_k_f16.data() : (const void*)sl.sc_ring_k.data();
+            const void* rv_host = (eng->cfg.ring_fp16 != 0) ? (const void*)sl.sc_ring_v_f16.data() : (const void*)sl.sc_ring_v.data();
             if (cudaMemcpyAsync(ly.d_sc_w_fast, sl.sc_w_fast.data(), sz.w_fast_bytes, cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||
-                cudaMemcpyAsync(ly.d_sc_ring_k, sl.sc_ring_k.data(), sz.ring_kv_bytes, cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||
-                cudaMemcpyAsync(ly.d_sc_ring_v, sl.sc_ring_v.data(), sz.ring_kv_bytes, cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||
+                cudaMemcpyAsync(ly.d_sc_ring_k, rk_host, sz.ring_kv_bytes, cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||
+                cudaMemcpyAsync(ly.d_sc_ring_v, rv_host, sz.ring_kv_bytes, cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||
                 cudaMemcpyAsync(ly.d_sc_ring_attn_q15, sl.sc_ring_attn_q15.data(), sz.ring_aux_bytes, cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||
                 (sz.sink_kv_bytes > 0u &&
                  (cudaMemcpyAsync(ly.d_sc_sink_k, sl.sc_sink_k.data(), sz.sink_kv_bytes, cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||
@@ -5299,6 +5630,7 @@ static int qw4_cu_commit_stage_h2d(ScarQw4CudaEngine* eng, const Qw4CudaStateSta
     eng->step_idx   = st.step_idx;
     eng->recent_len = st.recent_len;
     eng->recent_pos = st.recent_pos;
+    memset(eng->bank_write_tags, 0, sizeof(eng->bank_write_tags));
     memcpy(eng->h_pin_recent, st.recent_tokens, sizeof(st.recent_tokens));
     memcpy(eng->ple_tok_hist, st.ple_tok_hist, sizeof(st.ple_tok_hist));
     for (uint32_t l = 0u; l < eng->info.num_layers; ++l) {
@@ -5495,6 +5827,7 @@ int scar_qw4_cuda_open(
         eng->info.moe_top_k      = h->moe_top_k;
         eng->info.hc_count       = 1u;
         eng->info.num_ring_banks = cfg.num_ring_banks;
+        eng->info.ring_fp16      = cfg.ring_fp16 ? 1u : 0u;
         memcpy(eng->info.ring_banks, cfg.ring_banks, sizeof(eng->info.ring_banks));
 
         /* 2. Optional CPU-only SCARENG1 (O(1) mmap with POSIX_MADV_RANDOM; saves 3.2 GiB VRAM!) */
@@ -6414,6 +6747,7 @@ int scar_qw4_cuda_reset_state(ScarQw4CudaEngine* eng) {
     eng->ple_tok_hist[1] = ple_pad_id;
     eng->ple_tok_hist[2] = ple_pad_id;
     eng->step_idx = 0ULL;
+    memset(eng->bank_write_tags, 0, sizeof(eng->bank_write_tags));
     eng->state_poisoned = false;
     return 0;
 }
@@ -6438,6 +6772,7 @@ int scar_qw4_cuda_bank_clear_mask(ScarQw4CudaEngine* eng, uint32_t bank_mask) {
     const uint32_t nb = (eng->cfg.num_ring_banks > 0u) ? eng->cfg.num_ring_banks : 1u;
     if (scar_qw4_validate_bank_clear_mask(bank_mask, nb) != 0) return -1;
     if (bank_mask == 0u) return 0;
+    const int has_tag = scar_qw4_banks_have_flag(eng->cfg.ring_banks, nb, SCAR_QW4_BANK_SUPERSEDE);
     for (const Qw4CudaLayer& ly : eng->layers) {
         if (!ly.has_scache || ly.d_sc_ring_k == nullptr || ly.d_sc_meta_buf == nullptr) continue;
         ScarGpuQw4ScacheParams sp = {};
@@ -6445,14 +6780,49 @@ int scar_qw4_cuda_bank_clear_mask(ScarQw4CudaEngine* eng, uint32_t bank_mask) {
         sp.ring_len        = eng->cfg.ring_len;
         sp.n_kv_heads      = ly.qsa_n_kv;
         sp.bank_cfg        = scar_core_qw4_pack_bank_cfg(nb, 0u, 0xFFu, 1u);
-        sp.bank_ctrl_flags = bank_mask;
+        sp.bank_ctrl_flags = scar_core_qw4_pack_bank_ctrl(eng->cfg.ring_fp16, has_tag, bank_mask);
         k_qw4_scache_bank_clear<<<1u, 256u, 0, eng->stream>>>(
             sp, ly.d_sc_ring_k, ly.d_sc_ring_v, ly.d_sc_ring_attn_q15, ly.d_sc_meta_buf);
     }
-    if (cudaStreamSynchronize(eng->stream) != cudaSuccess) {
+    if (cudaGetLastError() != cudaSuccess) {
         eng->state_poisoned = true;
         return -1;
     }
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if ((bank_mask & (1u << b)) != 0u) eng->bank_write_tags[b] = 0u;
+    }
+    return 0;
+}
+
+int scar_qw4_cuda_bank_set_tag(
+    ScarQw4CudaEngine* eng,
+    uint32_t bank,
+    uint32_t tag,
+    int supersede_before
+) {
+    if (eng == nullptr || eng->state_poisoned) return -1;
+    const uint32_t nb = (eng->cfg.num_ring_banks > 0u) ? eng->cfg.num_ring_banks : 1u;
+    if (scar_qw4_validate_bank_set_tag(bank, tag, supersede_before, nb, eng->cfg.ring_banks) != 0) return -1;
+    if (supersede_before != 0) {
+        const int has_tag = scar_qw4_banks_have_flag(eng->cfg.ring_banks, nb, SCAR_QW4_BANK_SUPERSEDE);
+        for (const Qw4CudaLayer& ly : eng->layers) {
+            if (!ly.has_scache || ly.d_sc_ring_k == nullptr || ly.d_sc_meta_buf == nullptr) continue;
+            ScarGpuQw4ScacheParams sp = {};
+            sp.kv_in_dim       = ly.qsa_kv_out;
+            sp.ring_len        = eng->cfg.ring_len;
+            sp.n_kv_heads      = ly.qsa_n_kv;
+            sp.bank_cfg        = scar_core_qw4_pack_bank_cfg(nb, bank, 0xFFu, 1u);
+            sp.bank_ctrl_flags = scar_core_qw4_pack_bank_ctrl(eng->cfg.ring_fp16, has_tag, 0u);
+            sp.write_tag       = tag;
+            k_qw4_scache_bank_compact_tag<<<1u, 256u, 0, eng->stream>>>(
+                sp, ly.d_sc_ring_k, ly.d_sc_ring_v, ly.d_sc_ring_attn_q15, ly.d_sc_meta_buf);
+        }
+        if (cudaGetLastError() != cudaSuccess) {
+            eng->state_poisoned = true;
+            return -1;
+        }
+    }
+    eng->bank_write_tags[bank] = tag;
     return 0;
 }
 

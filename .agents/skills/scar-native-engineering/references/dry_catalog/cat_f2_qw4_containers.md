@@ -1,6 +1,6 @@
 # Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`/`SCARQW4P`), `Safetensors` & `ScarJsonCursor`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`100` Estado 1 + `8` Estado 2 = `108` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`109` Estado 1 + `6` Estado 2 = `115` símbolos (`0` Estado 3)**
 
 ## Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`/`SCARQW4P`), `Safetensors` & `ScarJsonCursor`
 
@@ -71,7 +71,7 @@
 | `scar_json_skip_value` | `native/include/scar_codec_internal.h` | C11 / C++20 | Skipper recursivo com limite de profundidade `<= 32` sobre `ScarJsonCursor` |
 | `scar_json_escape_bytes` | `native/include/scar_codec_internal.h` | C11 / C++20 | Escapador RFC-8259 de bytes UTF-8 para interior de string JSON (`scar_safetensors.c` + `scar_qw4_agent.c` + `scar_qw4_serve.c`) |
 | `scar_hash_bytes_fnv1a64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Hash FNV-1a 64-bit + `scar_core_splitmix64` compartilhado por `SCARBPE1`, `SCARQW4S`, `ScarQw4PrefixCache` e `scar-qw4-convert` |
-| `scar_hash_bytes_fnv1a64_pair` | `native/include/scar_codec_internal.h` | C11 / C++20 | Hash FNV-1a 64-bit 2-buffers `a \|\| b` zero-copy compartilhado por `scar_hash_bytes_fnv1a64` e `qw4_prefix_hash_key` (Wave 2D-1) |
+| `scar_hash_bytes_fnv1a64_triple` | `native/include/scar_codec_internal.h` | C11 / C++20 | Hash FNV-1a 64-bit 3-buffers `a \|\| b \|\| c` zero-copy compartilhado por `SCARQW4P v1/v2/v3` e `PrefixCache` (Wave 2D-2) |
 | `scar_core_engram_ngram_hash_u64` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Hash determinístico 64-bit de N-grama PLE/Engram (`scar_qw4_engine_cpu.c` + `scar_qw4_metal.mm` + `test_c99_phase0.c`) |
 | `scar_qw4_view_get_desc` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Leitor indexado alignment-safe de descritor `SCARQW41` (`scar_qw4_engine_cpu.c` + `scar_qw4_metal.mm` + `test_c99_phase0.c`) |
 | `SCAR_QW4_FAST_PDOT_MIN_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `0x33800000u` (`2^-24`) Law-7 anti-FTZ compartilhado por `msl_qw4_block_accum_hybrid` (`scar_infer_shaders.metal`) e `scar_core_qw4_biorth_dd_is_normal_f32` (`scar_math_2e_core.inc`) |
@@ -101,12 +101,21 @@
 | `SCAR_QW4_RAW_FAST_ABS_LO_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `0x2B800000u` (`2^-40`) fast-path FP16 (`MSL` + `CUDA`, Step 2B) |
 | `SCAR_QW4_RAW_FAST_ABS_HI_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `0x53800000u` (`2^+40`) fast-path FP16 (`MSL` + `CUDA`, Step 2B) |
 | `SCAR_QW4_STATE_VERSION_V2` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Versão `2u` do container `SCARQW4S` com `ScarRingBank` particionado e omissão de bancos efêmeros (`scar_qw4_containers.c` + Gate 31, Wave 2D-0) |
+| `scar_qw4_state_v2_pack_rsv0` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Empacotador `reserved[0]` de `SCARQW4S v2` (`scar_qw4_containers.c` + Gate 33, Wave 2D-0/2D-2) |
 | `scar_qw4_state_v2_num_banks` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Extrator de `num_banks` de `hdr.reserved[0]` em `SCARQW4S v2` (`scar_qw4_containers.c` + Gate 31, Wave 2D-0) |
 | `scar_qw4_state_v2_persisted_slots` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Extrator de `persisted_slots` de `hdr.reserved[0]` em `SCARQW4S v2` (`scar_qw4_containers.c` + Gate 31, Wave 2D-0) |
 | `scar_qw4_state_v2_biorth_buckets` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Extrator de `biorth_buckets` de `hdr.reserved[0]` em `SCARQW4S v2` (`scar_qw4_containers.c`, Wave 2D-0) |
 | `SCAR_QW4_DISK_PREFIX_VERSION_V2` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Versão `2u` do container persistente `SCARQW4P v2` (`(tokens, route_ids)` + pareamento estrito `SCARQW4S v2`, `scar_qw4_containers.c` + Gate 32, Wave 2D-1) |
-| `scar_qw4_disk_prefix_calc_total_bytes_ex` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Calculadora 64B-alinhada overflow-safe `SCARQW4P v1/v2` (`scar_qw4_containers.c` + `scar_qw4_agent.c` + Gate 32, Wave 2D-1) |
-| `scar_qw4_disk_prefix_pack_buf_ex` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Empacotador auto-validado `SCARQW4P v1/v2` com `route_ids_opt` e checagem causal `exp_wc[b]` (`scar_qw4_containers.c` + `scar_qw4_agent.c` + Gate 32, Wave 2D-1) |
+| `scar_qw4_disk_prefix_calc_total_bytes_ex` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Calculadora 64B-alinhada overflow-safe `SCARQW4P v1/v2/v3` (`scar_qw4_containers.c` + `scar_qw4_agent.c` + Gates 32/33, Wave 2D-1/2D-2) |
+| `scar_qw4_disk_prefix_pack_buf_ex` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Empacotador auto-validado `SCARQW4P v1/v2/v3` com `route_ids_opt` + `route_tags_opt` e simulador causal (`scar_qw4_containers.c` + `scar_qw4_agent.c` + Gates 32/33, Wave 2D-1/2D-2) |
+| `SCAR_QW4_STATE_FLAG_RING_FP16` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Flag `0x02u` de `SCARQW4S v2` ativando `Ring K/V FP16` + `sc_rkvexp` (`scar_qw4_internal.h` + `scar_qw4_containers.c` + `scar_qw4_agent.c`, Wave 2D-2) |
+| `SCAR_QW4_STATE_FLAG_HAS_RING_TAG` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Flag `0x08u` de `SCARQW4S v2` ativando `sc_rtag` (`ArtifactRing` `SUPERSEDE`; `scar_qw4_internal.h` + `scar_qw4_containers.c` + `scar_qw4_agent.c`, Wave 2D-2) |
+| `SCAR_QW4_STATE_FLAG_V2_ACTIVE_MASK` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Máscara ativa `HAS_ENGRAM \| RING_FP16 \| HAS_RING_TAG` (`scar_qw4_state_calc_layer_layout` + `scar_qw4_state_validate_buf` em `scar_qw4_containers.c`, Wave 2D-2) |
+| `SCAR_QW4_DISK_PREFIX_VERSION_V3` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Versão `3u` de `SCARQW4P` (`(tokens, route_ids, route_tags)` pareado com `SCARQW4S v2 HAS_RING_TAG`, Wave 2D-2) |
+| `scar_qw4_disk_prefix_expected_version` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Mapeador bijetivo `const ScarQw4StateHeaderV1* -> v1/v2/v3` (`scar_qw4_containers.c` + `scar_qw4_agent.c`, Wave 2D-2) |
+| `scar_qw4_disk_prefix_key_bytes_u64` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Calculadora 64-bit overflow-safe de bytes de chave `4*n`/`5*n`/`9*n` (`scar_qw4_containers.c` + `scar_qw4_agent.c` + `scar_test_qw4_reseal_disk_prefix_crcs` em Gates 32/33, Wave 2D-2) |
+| `ScarQw4StateLayerLayout` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Layout canônico 64B-alinhado de todos os segmentos de camada `SCARQW4S v1/v2` (`scar_qw4_containers.c` + Gates 31/33, Wave 2D-2) |
+| `scar_qw4_state_calc_layer_layout` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Calculadora única de offsets/tamanhos de segmentos `SCARQW4S v1/v2` (`scar_qw4_containers.c` + Gates 31/33, Wave 2D-2) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -114,11 +123,9 @@
 | `ScarQw4SubId` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (enum canônico de sub-IDs `SCARQW41`) |
 | `scar_json_parse_i64` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (parser overflow-safe JSON `int64_t` em `scar_safetensors.c`; promover no 2º chamador direto) |
 | `SCAR_QW4_MOE_IND_COUNT` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (contagem canônica `7u` de slots `ScarGpuIndirectArgs` em `scar_qw4_metal.mm`) |
-| `scar_qw4_state_v2_pack_rsv0` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (empacotador `reserved[0]` v2, `1×` em `scar_qw4_state_pack_mem`, Wave 2D-0) |
-| `SCAR_QW4_STATE_FLAG_RING_FP16` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (flag v2 `0x02u` para `Ring K/V FP16`, promovida na Etapa 2D-2) |
 | `SCAR_QW4_STATE_FLAG_RING_ELASTIC` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (flag v2 `0x04u` para 2-Zonas elástico, promovida na Etapa 2D-3) |
-| `SCAR_QW4_STATE_FLAG_HAS_RING_TAG` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (flag v2 `0x08u` para `ArtifactRing ring_tag`, promovida na Etapa 2D-2) |
-| `SCAR_QW4_STATE_FLAG_V2_KNOWN_MASK` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (máscara `0x0Fu` de flags v2, promovida na Etapa 2D-2) |
+| `SCAR_QW4_STATE_FLAG_V2_KNOWN_MASK` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (máscara `0x0Fu` de flags v2, promovida na Etapa 2D-3) |
+| `scar_hash_bytes_fnv1a32_nonzero` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (hash FNV-1a 32-bit `0 -> 1u` para tags `ArtifactRing`, `1×` em `qw4_extract_artifact_path_tag`, Wave 2D-2) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

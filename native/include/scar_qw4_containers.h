@@ -504,6 +504,7 @@ int  scar_safetensors_read_i64(
 #define SCAR_QW4_STATE_FLAG_RING_FP16      0x0002u /* v2 only (Stage 2D-2): 2^E-equilibrated FP16 Ring K/V */
 #define SCAR_QW4_STATE_FLAG_RING_ELASTIC   0x0004u /* v2 only (Stage 2D-3): 2-Zone elastic eviction + ring_wseq */
 #define SCAR_QW4_STATE_FLAG_HAS_RING_TAG   0x0008u /* v2 only (Stage 2D-2): ArtifactRing ring_tag[persisted] */
+#define SCAR_QW4_STATE_FLAG_V2_ACTIVE_MASK (SCAR_QW4_STATE_FLAG_HAS_ENGRAM | SCAR_QW4_STATE_FLAG_RING_FP16 | SCAR_QW4_STATE_FLAG_HAS_RING_TAG)
 #define SCAR_QW4_STATE_FLAG_V2_KNOWN_MASK  0x000Fu
 #define SCAR_QW4_STATE_LAYER_DN            0x0001u
 #define SCAR_QW4_STATE_LAYER_SCACHE        0x0002u
@@ -577,6 +578,41 @@ typedef struct {
 } ScarQw4StateLayerDescV1;
 typedef char scar_assert_qw4_state_ldesc_128b[(sizeof(ScarQw4StateLayerDescV1) == 128) ? 1 : -1];
 
+/* Wave 2D-2 DRY: Single-source 64B-aligned per-layer segment layout inside a SCARQW4S v1/v2 payload
+ * (shared by pack, validate, load, SCARQW4P v2/v3 verification, and Law-1 adversarial tests). */
+typedef struct {
+    uint64_t dn_conv_off,     dn_conv_bytes;
+    uint64_t dn_state_off,    dn_state_bytes;
+    uint64_t sc_wfast_off,    sc_wfast_bytes;
+    uint64_t sc_rk_off,       sc_rk_bytes;
+    uint64_t sc_rv_off,       sc_rv_bytes;
+    uint64_t sc_ra_off,       sc_ra_bytes;
+    uint64_t sc_sk_off,       sc_sk_bytes;
+    uint64_t sc_sv_off,       sc_sv_bytes;
+    uint64_t sc_bk_off,       sc_bk_bytes;
+    uint64_t sc_bkr_off,      sc_bkr_bytes;
+    uint64_t sc_bv_off,       sc_bv_bytes;
+    uint64_t sc_bp_off,       sc_bp_bytes;
+    uint64_t sc_bsal_off,     sc_bsal_bytes;
+    uint64_t sc_bbirth_off,   sc_bbirth_bytes;
+    uint64_t sc_buloo_off,    sc_buloo_bytes;
+    uint64_t sc_battn_off,    sc_battn_bytes;
+    uint64_t sc_bcnt_off,     sc_bcnt_bytes;
+    uint64_t sc_sema_off,     sc_sema_bytes;
+    uint64_t sc_rbirth_off,   sc_rbirth_bytes;  /* v2 only when num_ring_banks >= 2: [persisted_slots] u32 */
+    uint64_t sc_bstate_off,   sc_bstate_bytes;  /* v2 only when num_ring_banks >= 2: [num_ring_banks * 4] u32 */
+    uint64_t sc_rtag_off,     sc_rtag_bytes;    /* v2 only when HAS_RING_TAG: [persisted_slots] u32 */
+    uint64_t sc_rkvexp_off,   sc_rkvexp_bytes;  /* v2 only when RING_FP16: [n_kv * persisted_slots] u32 */
+    uint64_t ple_conv_off,    ple_conv_bytes;
+    uint64_t total_layer_bytes;
+} ScarQw4StateLayerLayout;
+
+int scar_qw4_state_calc_layer_layout(
+    const ScarQw4StateHeaderV1* hdr,
+    const ScarQw4StateLayerDescV1* ld,
+    ScarQw4StateLayerLayout* out_lay
+);
+
 /* Standalone Law-1 fail-closed validator for a SCARQW4S v1 snapshot buffer.
  * Verifies magic, version, flags, reserved==0, hdr_crc32, total_bytes, 64B alignment,
  * disjoint layer payload spans, optional payload_crc32, and global/layer index bounds. */
@@ -598,11 +634,36 @@ int scar_qw4_state_validate_buf(
 #define SCAR_QW4_DISK_PREFIX_MAGIC       "SCARQW4P"
 #define SCAR_QW4_DISK_PREFIX_VERSION     1u
 #define SCAR_QW4_DISK_PREFIX_VERSION_V2  2u /* Wave 2D-1: pairs (tokens_le[4*n] || route_ids[n]) with SCARQW4S v2 */
+#define SCAR_QW4_DISK_PREFIX_VERSION_V3  3u /* Wave 2D-2: pairs (tokens_le[4*n] || route_ids[n] || route_tags_le[4*n]) with SCARQW4S v2 HAS_RING_TAG */
+
+/* Wave 2D-2 DRY: Single-source bijective SCARQW4S -> SCARQW4P version resolver & key-bytes calculator.
+ *   v1 (4*n): SCARQW4S v1, OR SCARQW4S v2 with num_banks == 1 && !HAS_RING_TAG (e.g. single + --ring-fp16)
+ *   v2 (5*n): SCARQW4S v2 with num_banks >= 2 && !HAS_RING_TAG
+ *   v3 (9*n): SCARQW4S v2 with num_banks >= 2 && HAS_RING_TAG */
+static inline uint32_t scar_qw4_disk_prefix_expected_version(const ScarQw4StateHeaderV1* shdr) {
+    if (shdr == NULL) return 0u;
+    if (shdr->version == SCAR_QW4_STATE_VERSION) return SCAR_QW4_DISK_PREFIX_VERSION;
+    if (shdr->version != SCAR_QW4_STATE_VERSION_V2) return 0u;
+    uint32_t nb = scar_qw4_state_v2_num_banks(shdr->reserved[0]);
+    int has_tag = ((shdr->flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
+    if (nb == 1u) return has_tag ? 0u : SCAR_QW4_DISK_PREFIX_VERSION;
+    if (nb >= 2u && nb <= SCAR_QW4_MAX_RING_BANKS) {
+        return has_tag ? SCAR_QW4_DISK_PREFIX_VERSION_V3 : SCAR_QW4_DISK_PREFIX_VERSION_V2;
+    }
+    return 0u;
+}
+
+static inline uint64_t scar_qw4_disk_prefix_key_bytes_u64(uint32_t version, uint32_t n_tokens) {
+    if (version == SCAR_QW4_DISK_PREFIX_VERSION)    return (uint64_t)n_tokens * 4ULL;
+    if (version == SCAR_QW4_DISK_PREFIX_VERSION_V2) return (uint64_t)n_tokens * 5ULL;
+    if (version == SCAR_QW4_DISK_PREFIX_VERSION_V3) return (uint64_t)n_tokens * 9ULL;
+    return 0ULL;
+}
 
 typedef struct {
     char     magic[8];          /* "SCARQW4P" (off 0) */
-    uint32_t version;           /* 1 (SCARQW4S v1) or 2 (tokens+route_ids + SCARQW4S v2) (off 8) */
-    uint32_t tokens_crc32;      /* CRC32 over raw key bytes: 4*n (v1) or 5*n (v2: tokens_le||route_ids) (off 12) */
+    uint32_t version;           /* 1 (4*n), 2 (5*n: tokens||routes), or 3 (9*n: tokens||routes||tags) (off 8) */
+    uint32_t tokens_crc32;      /* CRC32 over raw key bytes [64..64+key_bytes) (off 12) */
     uint32_t n_tokens;          /* 1..SCAR_QW4_PREFIX_CACHE_MAX_TOKENS (off 16) */
     uint32_t snap_offset;       /* Exact 64B-aligned offset of embedded SCARQW4S v1/v2 payload (off 20) */
     uint64_t tok_hash;          /* scar_hash_bytes_fnv1a64 over key bytes [64..64+key_bytes) (off 24) */
@@ -614,11 +675,12 @@ typedef struct {
 } ScarQw4DiskPrefixHeaderV1;
 typedef char scar_assert_qw4_disk_pfx_hdr_64b[(sizeof(ScarQw4DiskPrefixHeaderV1) == 64) ? 1 : -1];
 
-size_t scar_qw4_disk_prefix_calc_total_bytes_ex(uint32_t n_tokens, int has_routes, size_t snap_len);
+size_t scar_qw4_disk_prefix_calc_total_bytes_ex(uint32_t n_tokens, int has_routes, int has_tags, size_t snap_len);
 size_t scar_qw4_disk_prefix_calc_total_bytes(uint32_t n_tokens, size_t snap_len);
 int    scar_qw4_disk_prefix_pack_buf_ex(
     const uint32_t* tokens,
     const uint8_t* route_ids_opt,
+    const uint32_t* route_tags_opt,
     uint32_t n_tokens,
     const uint8_t* snap_buf,
     size_t snap_len,

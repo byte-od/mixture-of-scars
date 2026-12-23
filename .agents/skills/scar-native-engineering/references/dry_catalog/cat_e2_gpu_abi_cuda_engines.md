@@ -1,6 +1,6 @@
 # Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`79` Estado 1 + `24` Estado 2 = `103` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`79` Estado 1 + `28` Estado 2 = `107` símbolos (`0` Estado 3)**
 
 ## Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
@@ -112,7 +112,11 @@
 | `cuda_nd_decode_2d_hook` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (hook CUDA de decode 2D de eigenmaps 3D `SCARNDv1`, `1×` local) |
 | `qw4_cu_atomic_sat_add_q15` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (CAS lock-free saturado Q15 `<= 1u << 30`, `2×` local em `k_qw4_scache_mh_recall`, Wave 2D-0) |
 | `qw4_cu_map_ring_slot` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (mapeador `.shared` puro índice lógico -> slot global `ScarRingBank`, `3×` local em `k_qw4_scache_mh_recall`, Wave 2D-0) |
-| `k_qw4_scache_bank_clear` | `native/src/cuda/scar_qw4_cuda.cu` | Já em `scar_qw4_cuda.cu` (kernel O(1) zero-barrier de limpeza seletiva `bank_mask` em VRAM CUDA, Wave 2D-0) |
+| `k_qw4_scache_bank_clear` | `native/src/cuda/scar_qw4_cuda.cu` | Já em `scar_qw4_cuda.cu` (kernel O(1) zero-barrier de limpeza seletiva `bank_mask` em VRAM CUDA, Wave 2D-0/2D-2) |
+| `k_qw4_scache_bank_compact_tag` | `native/src/cuda/scar_qw4_cuda.cu` | Já em `scar_qw4_cuda.cu` (kernel Zero-Sync 3-reversões de compactação `SUPERSEDE` por `ring_tag`, 4 B `.shared`, Wave 2D-2) |
+| `qw4_cu_fma_2e_bits_exp` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (acumulador FMA `2^E` com offset de expoente `extra_e` para `Ring FP16`, local em `scar_qw4_cuda.cu`, Wave 2D-2) |
+| `qw4_cu_ring_load_f32` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (leitor unificado FP32/FP16 `2^E` de `ring_k`/`ring_v`, local em `scar_qw4_cuda.cu`, Wave 2D-2) |
+| `qw4_cu_zero_ring_slots` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (zerador cooperativo 256T FP32/FP16 + `n_aux_rows` compartilhado por `bank_clear` e `bank_compact_tag`, `3×` local em `scar_qw4_cuda.cu`, Wave 2D-2) |
 | `qw4_cu_upload_bank_specs_async` | `native/src/cuda/scar_qw4_cuda.cu` | Já em `scar_qw4_cuda.cu` (upload assíncrono único `cfg.ring_banks -> d_sc_meta_buf` em `open` + `reset_state`, Wave 2D-0) |
 
 ### Estado 3 — Dívida DRY Aberta

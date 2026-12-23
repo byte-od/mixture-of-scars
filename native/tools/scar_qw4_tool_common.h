@@ -152,10 +152,13 @@ static inline int scar_qw4_tool_parse_common_opt(
     } else if (strcmp(a, "--ring-profile") == 0) {
         if (++(*io_idx) >= argc ||
             scar_qw4_parse_ring_profile_str(argv[*io_idx], &o->ring_profile) != 0) {
-            fprintf(stderr, "%s --ring-profile must be single|think|agent (got '%s')\n",
+            fprintf(stderr, "%s --ring-profile must be single|think|agent|agent-pro (got '%s')\n",
                     prog_tag, (*io_idx < argc) ? argv[*io_idx] : "(missing)");
             return -1;
         }
+        return 1;
+    } else if (strcmp(a, "--ring-fp16") == 0) {
+        o->cfg.ring_fp16 = 1;
         return 1;
     }
     return 0;

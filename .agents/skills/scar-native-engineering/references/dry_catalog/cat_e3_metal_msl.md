@@ -1,6 +1,6 @@
 # Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`113` Estado 1 + `68` Estado 2 = `181` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3`** · **`115` Estado 1 + `69` Estado 2 = `184` símbolos (`0` Estado 3)**
 
 ## Categoria E3 — Shaders `Apple Metal MSL`, Loader AOT & Host Zero-Copy (`src/metal/*`)
 
@@ -120,6 +120,8 @@
 | `msl_qw4_fold_mean_2e` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Média dobrada `2^E` FTZ-imune (`msl_qw4_fma_2e_bits` + `msl_ldexp_2e_ftz_safe`) compartilhada por `k_qw4_scache_mh_update` e `k_qw4_elem_op` `mode==8u` (Wave D1) |
 | `msl_atomic_sat_add_q15_u32` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Acumulador CAS lock-free saturado Q15 `<= 1u << 30` (`ring_attn_q15` + `biorth_attn_q15` em `k_qw4_scache_mh_recall`, Wave 2D-0) |
 | `msl_qw4_map_ring_slot` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Mapeador único índice lógico -> slot global `ScarRingBank` nos 3 pontos de `k_qw4_scache_mh_recall` (Wave 2D-0) |
+| `msl_qw4_fma_2e_bits_exp` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Acumulador FMA `2^E` bit-level FTZ-imune com offset inteiro `extra_e` compartilhado por `msl_qw4_fma_2e_bits` e `k_qw4_scache_mh_recall` (Wave 2D-2) |
+| `msl_qw4_ring_load_f32` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Leitor unificado FP32/FP16 `2^E` de `ring_k`/`ring_v` (`8×` em `k_qw4_scache_mh_update`, Wave 2D-2) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -181,6 +183,7 @@
 | `msl_qw4_biorth_parallel_chol_trsm` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (Cholesky right-looking paralelo `b_stride=bmax` + fast-path DD Lei 7 + TRSM in-place em `ginv_h` + unicidade LOO Behrens–Scharf, `1×` em `k_qw4_scache_mh_biorth_update`) |
 | `msl_qw4_biorth_woodbury_update` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (atualização incremental Schur–Woodbury $\mathcal{O}(M^2+M\cdot d)$ de $G^{-1}$ bit-simétrica e polos duais $P$ para append/replace com deltas DD e guardas fail-closed, `1×` em `k_qw4_scache_mh_biorth_update`, Wave B3) |
 | `msl_qw4_simd32_dot_2e_tg_dev` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (produto interno SIMD32 híbrido normal-range `float4` Lei 7/8 / exato `2^E` `threadgroup x device`, `1×` no loop unificado de `k_qw4_scache_mh_recall`, Wave B3) |
+| `msl_qw4_simd32_dot_2e_tg_dev_f16` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (produto interno SIMD32 `ushort4` + `2^E` `e_store` FTZ-imune para `Ring FP16`, `1×` em `k_qw4_scache_mh_recall`, Wave 2D-2) |
 | `qw4_row_tgs` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (cálculo overflow-safe único de `row_tgs` para `SCAR_QW4_GEMV_ROWS_PER_TG`/`SCAR_QW4_GEMM_ROWS_PER_TG`, `9×` local em `scar_qw4_metal.mm`) |
 | `qw4_drain_cb` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (drenagem fail-closed ARC-safe de `MTLCommandBuffer` com guarda `NotEnqueued`, local em `scar_qw4_metal.mm`) |
 | `qw4_gp_can_use_prep_blk64` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (predicado de elegibilidade `INT4_BLK64` non-FWHT para `k_qw4_gemv_prep_tiles_blk64`, local em `scar_qw4_metal.mm`) |

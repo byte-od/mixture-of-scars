@@ -674,6 +674,7 @@ struct ScarQw4MetalEngine {
     uint32_t              recent_pos      = 0u;
     uint32_t              recent_len      = 0u;
     uint32_t              ple_tok_hist[3] = {0u, 0u, 0u};
+    uint32_t              bank_write_tags[SCAR_QW4_MAX_RING_BANKS] = {};
     uint64_t              step_idx        = 0ULL;
     uint64_t              state_bytes     = 0ULL;
     uint64_t              init_state_bytes = 0ULL;
@@ -2645,6 +2646,7 @@ int scar_qw4_metal_open(
         eng->info.hc_count       = 1u;
         eng->info.num_ring_banks = cfg.num_ring_banks;
         memcpy(eng->info.ring_banks, cfg.ring_banks, sizeof(eng->info.ring_banks));
+        eng->info.ring_fp16      = cfg.ring_fp16 ? 1u : 0u;
 
         /* 2. Optional CPU-only SCARENG1 (posix_madvise RANDOM, never mapped to Metal!) */
         if (engram_path_opt != nullptr && engram_path_opt[0] != '\0') {
@@ -3815,6 +3817,7 @@ int scar_qw4_metal_reset_state(ScarQw4MetalEngine* eng) {
     eng->ple_tok_hist[0] = ple_pad_id;
     eng->ple_tok_hist[1] = ple_pad_id;
     eng->ple_tok_hist[2] = ple_pad_id;
+    memset(eng->bank_write_tags, 0, sizeof(eng->bank_write_tags));
     eng->step_idx = 0ULL;
     eng->state_poisoned = false;
     return 0;
@@ -3837,6 +3840,11 @@ int scar_qw4_metal_bank_clear_mask(ScarQw4MetalEngine* eng, uint32_t bank_mask) 
     const uint32_t nb = (eng->cfg.num_ring_banks > 0u) ? eng->cfg.num_ring_banks : 1u;
     if (scar_qw4_validate_bank_clear_mask(bank_mask, nb) != 0) return -1;
     if (bank_mask == 0u) return 0;
+    for (uint32_t b = 0u; b < nb; ++b) {
+        if ((bank_mask & (1u << b)) != 0u) eng->bank_write_tags[b] = 0u;
+    }
+    const int has_tag = (nb >= 2u && scar_qw4_banks_have_flag(eng->cfg.ring_banks, nb, SCAR_QW4_BANK_SUPERSEDE)) ? 1 : 0;
+    const int is_fp16 = (eng->cfg.ring_fp16 != 0) ? 1 : 0;
     @autoreleasepool {
         const uint32_t rl = eng->cfg.ring_len;
         for (const Qw4MtlLayer& ly : eng->layers) {
@@ -3846,16 +3854,47 @@ int scar_qw4_metal_bank_clear_mask(ScarQw4MetalEngine* eng, uint32_t bank_mask) 
             }
             uint32_t* ra   = static_cast<uint32_t*>([ly.sc_ring_attn_q15 contents]);
             uint32_t* meta = static_cast<uint32_t*>([ly.sc_meta_buf contents]);
+            uint32_t* rbirth = (nb >= 2u) ? (ra + scar_core_qw4_ring_aux_birth_off(ly.qsa_n_kv, rl)) : nullptr;
+            uint32_t* rtag   = has_tag    ? (ra + scar_core_qw4_ring_aux_tag_off(ly.qsa_n_kv, rl, nb)) : nullptr;
+            uint32_t* rkvexp = is_fp16    ? (ra + scar_core_qw4_ring_aux_kvexp_off(ly.qsa_n_kv, rl, nb, has_tag)) : nullptr;
             scar_qw4_scache_clear_banks_host(
                 eng->cfg.ring_banks, nb, bank_mask, rl, ly.qsa_kv_out, ly.qsa_n_kv,
-                static_cast<float*>([ly.sc_ring_k contents]),
-                static_cast<float*>([ly.sc_ring_v contents]),
-                ra,
-                ra + (size_t)ly.qsa_n_kv * (size_t)rl,
+                is_fp16, [ly.sc_ring_k contents], [ly.sc_ring_v contents],
+                ra, rbirth, rtag, rkvexp,
                 meta + scar_core_qw4_sc_meta_bank_state_off(ly.qsa_n_kv, 1u, 0u),
                 &meta[0], &meta[1]);
         }
     }
+    return 0;
+}
+
+int scar_qw4_metal_bank_set_tag(ScarQw4MetalEngine* eng, uint32_t bank, uint32_t tag, int supersede_before) {
+    if (eng == nullptr || eng->state_poisoned) return -1;
+    const uint32_t nb = (eng->cfg.num_ring_banks > 0u) ? eng->cfg.num_ring_banks : 1u;
+    if (scar_qw4_validate_bank_set_tag(bank, tag, supersede_before, nb, eng->cfg.ring_banks) != 0) return -1;
+    if (supersede_before != 0) {
+        const int is_fp16 = (eng->cfg.ring_fp16 != 0) ? 1 : 0;
+        @autoreleasepool {
+            const uint32_t rl = eng->cfg.ring_len;
+            for (const Qw4MtlLayer& ly : eng->layers) {
+                if (!ly.has_scache || ly.sc_ring_k == nil || ly.sc_ring_v == nil ||
+                    ly.sc_ring_attn_q15 == nil || ly.sc_meta_buf == nil) {
+                    continue;
+                }
+                uint32_t* ra     = static_cast<uint32_t*>([ly.sc_ring_attn_q15 contents]);
+                uint32_t* meta   = static_cast<uint32_t*>([ly.sc_meta_buf contents]);
+                uint32_t* rbirth = ra + scar_core_qw4_ring_aux_birth_off(ly.qsa_n_kv, rl);
+                uint32_t* rtag   = ra + scar_core_qw4_ring_aux_tag_off(ly.qsa_n_kv, rl, nb);
+                uint32_t* rkvexp = is_fp16 ? (ra + scar_core_qw4_ring_aux_kvexp_off(ly.qsa_n_kv, rl, nb, 1)) : nullptr;
+                scar_qw4_scache_compact_remove_tag_host(
+                    eng->cfg.ring_banks, nb, bank, tag, rl, ly.qsa_kv_out, ly.qsa_n_kv,
+                    is_fp16, [ly.sc_ring_k contents], [ly.sc_ring_v contents],
+                    ra, rbirth, rtag, rkvexp,
+                    meta + scar_core_qw4_sc_meta_bank_state_off(ly.qsa_n_kv, 1u, 0u));
+            }
+        }
+    }
+    eng->bank_write_tags[bank] = tag;
     return 0;
 }
 
@@ -4107,18 +4146,27 @@ static int qw4_metal_build_state_bind(
             lb.dn_state_s      = (ly.dn_state_s   != nil) ? static_cast<float*>([ly.dn_state_s contents])   : nullptr;
         }
         if (ly.has_scache) {
+            const uint32_t nb = (eng->cfg.num_ring_banks > 0u) ? eng->cfg.num_ring_banks : 1u;
+            const int has_tag = (nb >= 2u && scar_qw4_banks_have_flag(eng->cfg.ring_banks, nb, SCAR_QW4_BANK_SUPERSEDE)) ? 1 : 0;
+            const int is_fp16 = (eng->cfg.ring_fp16 != 0) ? 1 : 0;
+            uint32_t* ra      = (ly.sc_ring_attn_q15 != nil) ? static_cast<uint32_t*>([ly.sc_ring_attn_q15 contents]) : nullptr;
             lb.has_scache         = 1u;
             lb.qsa_kv_out         = ly.qsa_kv_out;
             lb.qsa_n_kv           = ly.qsa_n_kv;
             lb.qsa_hd             = ly.qsa_hd;
             lb.qsa_sub_d          = ly.qsa_sub_d;
             lb.sc_w_fast          = (ly.sc_w_fast          != nil) ? static_cast<float*>   ([ly.sc_w_fast contents])          : nullptr;
-            lb.sc_ring_k          = (ly.sc_ring_k          != nil) ? static_cast<float*>   ([ly.sc_ring_k contents])          : nullptr;
-            lb.sc_ring_v          = (ly.sc_ring_v          != nil) ? static_cast<float*>   ([ly.sc_ring_v contents])          : nullptr;
-            lb.sc_ring_attn_q15   = (ly.sc_ring_attn_q15   != nil) ? static_cast<uint32_t*>([ly.sc_ring_attn_q15 contents])   : nullptr;
-            lb.sc_ring_birth      = (eng->cfg.num_ring_banks >= 2u && ly.sc_ring_attn_q15 != nil)
-                ? (static_cast<uint32_t*>([ly.sc_ring_attn_q15 contents]) + (size_t)ly.qsa_n_kv * (size_t)eng->cfg.ring_len)
-                : nullptr;
+            if (is_fp16) {
+                lb.sc_ring_k_f16  = (ly.sc_ring_k          != nil) ? static_cast<uint16_t*>([ly.sc_ring_k contents])          : nullptr;
+                lb.sc_ring_v_f16  = (ly.sc_ring_v          != nil) ? static_cast<uint16_t*>([ly.sc_ring_v contents])          : nullptr;
+            } else {
+                lb.sc_ring_k      = (ly.sc_ring_k          != nil) ? static_cast<float*>   ([ly.sc_ring_k contents])          : nullptr;
+                lb.sc_ring_v      = (ly.sc_ring_v          != nil) ? static_cast<float*>   ([ly.sc_ring_v contents])          : nullptr;
+            }
+            lb.sc_ring_attn_q15   = ra;
+            lb.sc_ring_birth      = (nb >= 2u && ra != nullptr) ? (ra + scar_core_qw4_ring_aux_birth_off(ly.qsa_n_kv, eng->cfg.ring_len)) : nullptr;
+            lb.sc_ring_tag        = (has_tag  && ra != nullptr) ? (ra + scar_core_qw4_ring_aux_tag_off(ly.qsa_n_kv, eng->cfg.ring_len, nb)) : nullptr;
+            lb.sc_ring_kv_exp     = (is_fp16  && ra != nullptr) ? (ra + scar_core_qw4_ring_aux_kvexp_off(ly.qsa_n_kv, eng->cfg.ring_len, nb, has_tag)) : nullptr;
             lb.sc_sink_k          = (ly.sc_sink_k          != nil) ? static_cast<float*>   ([ly.sc_sink_k contents])          : nullptr;
             lb.sc_sink_v          = (ly.sc_sink_v          != nil) ? static_cast<float*>   ([ly.sc_sink_v contents])          : nullptr;
             lb.sc_biorth_k        = (ly.sc_biorth_k        != nil) ? static_cast<float*>   ([ly.sc_biorth_k contents])        : nullptr;
@@ -4208,6 +4256,7 @@ static void qw4_metal_post_load_state_cleanup(ScarQw4MetalEngine* eng) {
             memset([ly.sc_biorth_ginv contents], 0, [ly.sc_biorth_ginv length]);
         }
     }
+    memset(eng->bank_write_tags, 0, sizeof(eng->bank_write_tags));
     qw4_metal_clear_drain_ring(eng);
     eng->state_poisoned = false;
 }
@@ -4302,9 +4351,10 @@ static void qw4_encode_scache_mh_step(
     sp.so2_base_freq   = eng->cfg.so2_base_freq;
     sp.ring_beta       = eng->cfg.scache_ring_beta;
     sp.sink_len        = eng->cfg.sink_len;
+    const int has_tag  = (nb >= 2u && scar_qw4_banks_have_flag(eng->cfg.ring_banks, nb, SCAR_QW4_BANK_SUPERSEDE)) ? 1 : 0;
     sp.bank_cfg        = scar_core_qw4_pack_bank_cfg(nb, wb, 0xFFu, 1u);
-    sp.bank_ctrl_flags = 0u;
-    sp.write_tag       = 0u;
+    sp.bank_ctrl_flags = scar_core_qw4_pack_bank_ctrl(eng->cfg.ring_fp16, has_tag, 0u);
+    sp.write_tag       = (wb < SCAR_QW4_MAX_RING_BANKS) ? eng->bank_write_tags[wb] : 0u;
     sp.hier_block_sz   = 0u;
 
     id<MTLBuffer> sink_k_buf = (ly.sc_sink_k != nil) ? ly.sc_sink_k : eng->d_dummy;
@@ -4330,12 +4380,8 @@ static void qw4_encode_scache_mh_step(
     [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1)
         threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_scache_update), 1, 1)];
 
-    /* Wave B3/2D-0: Multi-TG parallel Per-KV-Head BiorthogonalDualWheel Woodbury update (skipped for non-promoting banks & before wb's first eviction) */
-    const uint32_t eff_sink_len = std::min(eng->cfg.sink_len, std::min((uint32_t)SCAR_QW4_MAX_SINK_LEN, eng->cfg.ring_len));
-    const bool wb_promotes = (nb <= 1u) || ((eng->cfg.ring_banks[wb].policy_flags & SCAR_QW4_BANK_PROMOTE) != 0u);
-    const uint64_t wb_cap = (nb <= 1u) ? (uint64_t)eng->cfg.ring_len : (uint64_t)eng->cfg.ring_banks[wb].cap;
-    const uint64_t min_evict_step = wb_cap + ((wb == 0u) ? (uint64_t)eff_sink_len : 0ULL);
-    if (wb_promotes && step_idx >= min_evict_step && eng->cfg.biorth_slots > 0u) {
+    /* Wave B3/2D-0/2D-2: Multi-TG parallel Per-KV-Head BiorthogonalDualWheel Woodbury update (single-source FREEZE_ONCE-aware guard) */
+    if (scar_qw4_should_dispatch_biorth(eng->cfg.ring_banks, nb, wb, eng->cfg.ring_len, eng->cfg.sink_len, eng->cfg.biorth_slots, step_idx)) {
         NSUInteger raw_tg = scar_metal_clamped_tg_256(eng->pso_scache_biorth);
         NSUInteger bio_tg = (raw_tg >= 32u) ? (raw_tg & ~(NSUInteger)31u) : raw_tg;
         [enc setComputePipelineState:eng->pso_scache_biorth];

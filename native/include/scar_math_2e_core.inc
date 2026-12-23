@@ -2878,8 +2878,23 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 #define SCAR_QW4_BANK_ELASTIC            0x04u /* Stage 2D-3: 2-Zone min-attention elastic eviction outside FIFO tail */
 #define SCAR_QW4_BANK_SUPERSEDE          0x08u /* Stage 2D-2: ArtifactRing hole-free tag supersede */
 #define SCAR_QW4_BANK_FREEZE_ONCE        0x10u /* Stage 2D-2: GoalPin write-once bank */
-#define SCAR_QW4_BANK_ACTIVE_MASK        (SCAR_QW4_BANK_EPHEMERAL | SCAR_QW4_BANK_PROMOTE) /* Stage 2D-0 active policies */
+#define SCAR_QW4_BANK_ACTIVE_MASK        (SCAR_QW4_BANK_EPHEMERAL | SCAR_QW4_BANK_PROMOTE | SCAR_QW4_BANK_SUPERSEDE | SCAR_QW4_BANK_FREEZE_ONCE) /* Stage 2D-2 active policies */
 #define SCAR_QW4_BANK_KNOWN_MASK         0x1Fu
+/* Stage 2D-2: Per-token route_ids[] byte encoding (bits [0..2]=bank 0..7; bit6=SUPERSEDE_BEFORE; bit7=CLEAR_BEFORE). */
+#define SCAR_QW4_ROUTE_BANK_MASK         0x07u
+#define SCAR_QW4_ROUTE_SUPERSEDE_BEFORE  0x40u
+#define SCAR_QW4_ROUTE_CLEAR_BEFORE      0x80u
+#define SCAR_QW4_ROUTE_KNOWN_MASK        (SCAR_QW4_ROUTE_BANK_MASK | SCAR_QW4_ROUTE_SUPERSEDE_BEFORE | SCAR_QW4_ROUTE_CLEAR_BEFORE)
+/* Stage 2D-2: ScarGpuQw4ScacheParams.bank_ctrl_flags bit layout (bits [0..7]=mode flags; bits [8..15]=clear_mask). */
+#define SCAR_QW4_SC_CTRL_RING_FP16       0x01u
+#define SCAR_QW4_SC_CTRL_HAS_RING_TAG    0x02u
+#define SCAR_QW4_SC_CTRL_CLEAR_SHIFT     8u
+/* Stage 2D-2: Law-7 2^E-equilibrated per-(slot, hkv) Ring K/V FP16 exact constants (e_store = e_exp - 13 in [-161, +115]). */
+#define SCAR_QW4_RING_FP16_EXP_SHIFT     13
+#define SCAR_QW4_RING_FP16_EXP_MIN       (-161)
+#define SCAR_QW4_RING_FP16_EXP_MAX       115
+#define SCAR_QW4_RING_FP16_CEIL_ABS_U16  0x6FFFu /* 8188.0f: 8188 * 2^115 = 3.401e38 < FLT_MAX */
+#define SCAR_QW4_RING_FP16_NORM_MAX_U16  0x7000u /* 8192.0f: 8192 * 2^114 = 2^127 < FLT_MAX */
 #define SCAR_QW4_MAX_HEAD_DIM           1024u
 #define SCAR_QW4_SAMP_NUM_TGS           64u
 #define SCAR_QW4_SAMP_MAX_CANDS       1024u
@@ -3151,6 +3166,154 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_q15_sat_add_u32(SCAR_M2E_U32 cur, SCAR_M2
 /* Wave 2D-0 DRY: Exact global slot age from persisted ring_birth[gslot] (valid across non-consecutive multi-bank writes). */
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_ring_birth_age_u32(SCAR_M2E_U32 step_idx, SCAR_M2E_U32 birth_step) {
     return (step_idx >= birth_step) ? (step_idx - birth_step) : (SCAR_M2E_U32)0u;
+}
+
+/* Wave 2D-2 DRY: Single-source ScarGpuQw4ScacheParams.bank_ctrl_flags pack/unpack (C11 / C++20 / CUDA / Metal MSL). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_pack_bank_ctrl(int ring_fp16, int has_tag, SCAR_M2E_U32 clear_mask) {
+    SCAR_M2E_U32 f = (SCAR_M2E_U32)0u;
+    if (ring_fp16 != 0) f |= (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_RING_FP16;
+    if (has_tag   != 0) f |= (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_HAS_RING_TAG;
+    f |= ((clear_mask & (SCAR_M2E_U32)0xFFu) << (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_CLEAR_SHIFT);
+    return f;
+}
+
+SCAR_M2E_FN int scar_core_qw4_bank_ctrl_ring_fp16(SCAR_M2E_U32 bank_ctrl_flags) {
+    return ((bank_ctrl_flags & (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_RING_FP16) != (SCAR_M2E_U32)0u) ? 1 : 0;
+}
+
+SCAR_M2E_FN int scar_core_qw4_bank_ctrl_has_tag(SCAR_M2E_U32 bank_ctrl_flags) {
+    return ((bank_ctrl_flags & (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_HAS_RING_TAG) != (SCAR_M2E_U32)0u) ? 1 : 0;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_bank_ctrl_clear_mask(SCAR_M2E_U32 bank_ctrl_flags) {
+    return (bank_ctrl_flags >> (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_CLEAR_SHIFT) & (SCAR_M2E_U32)0xFFu;
+}
+
+/* Wave 2D-2 DRY: Single-source co-located ring_aux (ring_attn_q15 GPU buffer) row counts & offsets (0 extra GPU bindings!).
+ * Layout of uint32_t rows (each of length ring_len):
+ *   [0 .. n_kv)                      : ring_attn_q15[n_kv, rl]
+ *   [n_kv]                           : ring_birth[rl]           (iff nb >= 2)
+ *   [n_kv + (nb>=2)]                 : ring_tag[rl]             (iff has_tag != 0)
+ *   [n_kv + (nb>=2) + has_tag .. +n_kv) : ring_kv_exp[n_kv, rl] (iff ring_fp16 != 0) */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_ring_aux_birth_off(SCAR_M2E_U32 n_kv, SCAR_M2E_U32 rl) {
+    return n_kv * rl;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_ring_aux_tag_off(SCAR_M2E_U32 n_kv, SCAR_M2E_U32 rl, SCAR_M2E_U32 nb) {
+    return (n_kv + ((nb >= (SCAR_M2E_U32)2u) ? (SCAR_M2E_U32)1u : (SCAR_M2E_U32)0u)) * rl;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_ring_aux_kvexp_off(
+    SCAR_M2E_U32 n_kv,
+    SCAR_M2E_U32 rl,
+    SCAR_M2E_U32 nb,
+    int has_tag
+) {
+    SCAR_M2E_U32 r = n_kv + ((nb >= (SCAR_M2E_U32)2u) ? (SCAR_M2E_U32)1u : (SCAR_M2E_U32)0u)
+                          + ((has_tag != 0) ? (SCAR_M2E_U32)1u : (SCAR_M2E_U32)0u);
+    return r * rl;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_ring_aux_rows(
+    SCAR_M2E_U32 n_kv,
+    SCAR_M2E_U32 nb,
+    int has_tag,
+    int ring_fp16
+) {
+    SCAR_M2E_U32 r = n_kv;
+    if (nb >= (SCAR_M2E_U32)2u) r += (SCAR_M2E_U32)1u;
+    if (has_tag != 0)           r += (SCAR_M2E_U32)1u;
+    if (ring_fp16 != 0)         r += n_kv;
+    return r;
+}
+
+/* Wave 2D-2 DRY: Pure-integer-bit Law-7 IEEE-754 ldexp(x, e) (zero FP32 multiplies -> 100% Apple AGX DAZ/FTZ-immune
+ * across subnormals 2^-149 .. FLT_MAX; NaN -> +0.0f, overflow clamped to +-FLT_MAX, exact RNE subnormal rounding). */
+SCAR_M2E_FN float scar_core_qw4_ldexp_bits_f32(float x, int e) {
+    SCAR_M2E_U32 u    = SCAR_M2E_F32_BITS(x);
+    SCAR_M2E_U32 sign = u & (SCAR_M2E_U32)0x80000000u;
+    SCAR_M2E_U32 mag  = u & (SCAR_M2E_U32)0x7FFFFFFFu;
+    if (mag == (SCAR_M2E_U32)0u || mag > (SCAR_M2E_U32)0x7F800000u) return 0.0f;
+    if (mag == (SCAR_M2E_U32)0x7F800000u) return SCAR_M2E_BITS_F32(sign | (SCAR_M2E_U32)0x7F7FFFFFu);
+    int be = (int)(mag >> 23);
+    SCAR_M2E_U32 mant = mag & (SCAR_M2E_U32)0x007FFFFFu;
+    if (be == 0) {
+        int lz = (int)scar_core_clz32(mant); /* in [9..31] */
+        int sh = lz - 8;                     /* in [1..23] */
+        mant = (mant << sh) & (SCAR_M2E_U32)0x007FFFFFu;
+        be = 1 - sh;                         /* in [-22..0] */
+    }
+    if (e > 512)  return SCAR_M2E_BITS_F32(sign | (SCAR_M2E_U32)0x7F7FFFFFu);
+    if (e < -512) return 0.0f;
+    int nbe = be + e;
+    if (nbe >= 255) return SCAR_M2E_BITS_F32(sign | (SCAR_M2E_U32)0x7F7FFFFFu);
+    if (nbe >= 1)   return SCAR_M2E_BITS_F32(sign | ((SCAR_M2E_U32)nbe << 23) | mant);
+    int rsh = 1 - nbe; /* >= 1 */
+    if (rsh > 24) return 0.0f;
+    SCAR_M2E_U32 sig      = (SCAR_M2E_U32)0x00800000u | mant;
+    SCAR_M2E_U32 q        = sig >> rsh;
+    SCAR_M2E_U32 rem      = sig & (((SCAR_M2E_U32)1u << rsh) - (SCAR_M2E_U32)1u);
+    SCAR_M2E_U32 half_lsb = (SCAR_M2E_U32)1u << (rsh - 1);
+    if (rem > half_lsb || (rem == half_lsb && (q & (SCAR_M2E_U32)1u) != (SCAR_M2E_U32)0u)) q += (SCAR_M2E_U32)1u;
+    return (q != (SCAR_M2E_U32)0u) ? SCAR_M2E_BITS_F32(sign | q) : 0.0f;
+}
+
+SCAR_M2E_FN int scar_core_qw4_ring_fp16_exp_from_amax_u32(SCAR_M2E_U32 amax_bits) {
+    SCAR_M2E_U32 mag = amax_bits & (SCAR_M2E_U32)0x7FFFFFFFu;
+    if (mag == (SCAR_M2E_U32)0u || mag > (SCAR_M2E_U32)0x7F800000u) return 0;
+    if (mag == (SCAR_M2E_U32)0x7F800000u) mag = (SCAR_M2E_U32)0x7F7FFFFFu;
+    SCAR_M2E_U32 raw_exp = mag >> 23;
+    int e_exp = (raw_exp != (SCAR_M2E_U32)0u)
+        ? ((int)raw_exp - 126)
+        : (-117 - (int)scar_core_clz32(mag));
+    int e_store = e_exp - SCAR_QW4_RING_FP16_EXP_SHIFT;
+    if (e_store < SCAR_QW4_RING_FP16_EXP_MIN) e_store = SCAR_QW4_RING_FP16_EXP_MIN;
+    if (e_store > SCAR_QW4_RING_FP16_EXP_MAX) e_store = SCAR_QW4_RING_FP16_EXP_MAX;
+    return e_store;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_ring_fp16_max_abs_u16(int e_store) {
+    return (e_store >= SCAR_QW4_RING_FP16_EXP_MAX)
+        ? (SCAR_M2E_U32)SCAR_QW4_RING_FP16_CEIL_ABS_U16
+        : (SCAR_M2E_U32)SCAR_QW4_RING_FP16_NORM_MAX_U16;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_ring_fp16_encode_elem_u16(float x, int e_store) {
+    float xs = scar_core_sanitize_f32(x);
+    if ((SCAR_M2E_F32_BITS(xs) & (SCAR_M2E_U32)0x7FFFFFFFu) == (SCAR_M2E_U32)0u) return (SCAR_M2E_U32)0u;
+    float y = scar_core_qw4_ldexp_bits_f32(xs, -e_store);
+    SCAR_M2E_U32 h = scar_core_f32_to_f16_bits(y);
+    SCAR_M2E_U32 sign = h & (SCAR_M2E_U32)0x8000u;
+    SCAR_M2E_U32 mag  = h & (SCAR_M2E_U32)0x7FFFu;
+    SCAR_M2E_U32 cap  = scar_core_qw4_ring_fp16_max_abs_u16(e_store);
+    if (mag > cap) mag = cap;
+    return (mag == (SCAR_M2E_U32)0u) ? (SCAR_M2E_U32)0u : (sign | mag);
+}
+
+SCAR_M2E_FN float scar_core_qw4_ring_fp16_decode_elem_f32(SCAR_M2E_U32 h_u16, int e_store) {
+    if ((h_u16 & (SCAR_M2E_U32)0x7FFFu) == (SCAR_M2E_U32)0u) return 0.0f;
+    float f = scar_core_f16_bits_to_f32(h_u16 & (SCAR_M2E_U32)0xFFFFu);
+    return scar_core_qw4_ldexp_bits_f32(f, e_store);
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_ring_fp16_pack_exp_u32(int k_exp, int v_exp) {
+    if (k_exp < SCAR_QW4_RING_FP16_EXP_MIN) k_exp = SCAR_QW4_RING_FP16_EXP_MIN;
+    if (k_exp > SCAR_QW4_RING_FP16_EXP_MAX) k_exp = SCAR_QW4_RING_FP16_EXP_MAX;
+    if (v_exp < SCAR_QW4_RING_FP16_EXP_MIN) v_exp = SCAR_QW4_RING_FP16_EXP_MIN;
+    if (v_exp > SCAR_QW4_RING_FP16_EXP_MAX) v_exp = SCAR_QW4_RING_FP16_EXP_MAX;
+    SCAR_M2E_U32 lo = ((SCAR_M2E_U32)(k_exp + 65536)) & (SCAR_M2E_U32)0xFFFFu;
+    SCAR_M2E_U32 hi = ((SCAR_M2E_U32)(v_exp + 65536)) & (SCAR_M2E_U32)0xFFFFu;
+    return lo | (hi << 16);
+}
+
+SCAR_M2E_FN int scar_core_qw4_ring_fp16_unpack_k_exp(SCAR_M2E_U32 packed) {
+    SCAR_M2E_U32 lo = packed & (SCAR_M2E_U32)0xFFFFu;
+    return (lo >= (SCAR_M2E_U32)0x8000u) ? ((int)lo - 65536) : (int)lo;
+}
+
+SCAR_M2E_FN int scar_core_qw4_ring_fp16_unpack_v_exp(SCAR_M2E_U32 packed) {
+    SCAR_M2E_U32 hi = (packed >> 16) & (SCAR_M2E_U32)0xFFFFu;
+    return (hi >= (SCAR_M2E_U32)0x8000u) ? ((int)hi - 65536) : (int)hi;
 }
 
 /* Tsallis-1.5 K-simplex centroid curvature alignment (1 / sqrt(K) for K >= 2, else 1.0). */

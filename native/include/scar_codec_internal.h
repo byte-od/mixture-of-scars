@@ -63,12 +63,14 @@ static inline int scar_range_in_bounds_u64(uint64_t off, uint64_t len, uint64_t 
     return (off <= file_len && len <= (file_len - off)) ? 1 : 0;
 }
 
-/* Single-source FNV-1a 64-bit + splitmix64 byte-slice hash (pair-safe for zero-copy (tokens, route_ids) keys) */
-static inline uint64_t scar_hash_bytes_fnv1a64_pair(
+/* Single-source FNV-1a 64-bit + splitmix64 byte-slice hash (triple-safe for (tokens, route_ids, route_tags) keys) */
+static inline uint64_t scar_hash_bytes_fnv1a64_triple(
     const uint8_t* a,
     size_t alen,
     const uint8_t* b,
-    size_t blen
+    size_t blen,
+    const uint8_t* c,
+    size_t clen
 ) {
     uint64_t h = 0xCBF29CE484222325ULL;
     if (a != NULL) {
@@ -83,11 +85,25 @@ static inline uint64_t scar_hash_bytes_fnv1a64_pair(
             h *= 0x100000001B3ULL;
         }
     }
+    if (c != NULL) {
+        for (size_t i = 0u; i < clen; ++i) {
+            h ^= (uint64_t)c[i];
+            h *= 0x100000001B3ULL;
+        }
+    }
     return scar_core_splitmix64(h);
 }
 
 static inline uint64_t scar_hash_bytes_fnv1a64(const uint8_t* p, size_t len) {
-    return scar_hash_bytes_fnv1a64_pair(p, len, NULL, 0u);
+    return scar_hash_bytes_fnv1a64_triple(p, len, NULL, 0u, NULL, 0u);
+}
+
+/* Wave 2D-2 DRY: Deterministic non-zero 32-bit FNV1a tag for ArtifactRing file/path superseding. */
+static inline uint32_t scar_hash_bytes_fnv1a32_nonzero(const uint8_t* p, size_t len) {
+    if (p == NULL || len == 0u) return 0u;
+    uint64_t h = scar_hash_bytes_fnv1a64(p, len);
+    uint32_t t = (uint32_t)(h ^ (h >> 32));
+    return (t != 0u) ? t : 1u;
 }
 
 static inline int scar_checked_mul_sz(size_t a, size_t b, size_t* out) {
@@ -1138,10 +1154,14 @@ typedef struct {
     uint32_t* sc_sink_count_ptr;
     uint32_t* sc_evicted_ptr;
     float*    sc_w_fast;         /* [qsa_kv_out * qsa_sub_d] */
-    float*    sc_ring_k;         /* [ring_len * qsa_kv_out] */
-    float*    sc_ring_v;         /* [ring_len * qsa_kv_out] */
-    uint32_t* sc_ring_attn_q15;  /* [qsa_n_kv * ring_len] (on GPU K>=2, tail holds sc_ring_birth) */
+    float*    sc_ring_k;         /* [ring_len * qsa_kv_out] when !RING_FP16 (else NULL) */
+    float*    sc_ring_v;         /* [ring_len * qsa_kv_out] when !RING_FP16 (else NULL) */
+    uint16_t* sc_ring_k_f16;     /* [ring_len * qsa_kv_out] when RING_FP16 (Law-8 strict-aliasing safe, else NULL) */
+    uint16_t* sc_ring_v_f16;     /* [ring_len * qsa_kv_out] when RING_FP16 (Law-8 strict-aliasing safe, else NULL) */
+    uint32_t* sc_ring_attn_q15;  /* [qsa_n_kv * ring_len] (on GPU, tail holds birth/tag/kv_exp) */
     uint32_t* sc_ring_birth;     /* [ring_len] when num_ring_banks >= 2 (else NULL) */
+    uint32_t* sc_ring_tag;       /* [ring_len] when HAS_RING_TAG (else NULL) */
+    uint32_t* sc_ring_kv_exp;    /* [qsa_n_kv * ring_len] packed (k_exp,v_exp) when RING_FP16 (else NULL) */
     uint32_t* sc_bank_state;     /* CPU direct [4 * num_ring_banks]: (rpos,rval,wc,flags) when K>=2 & sc_meta_buf==NULL */
     float*    sc_sink_k;         /* [sink_len * qsa_kv_out] or NULL when sink_len == 0 */
     float*    sc_sink_v;         /* [sink_len * qsa_kv_out] or NULL when sink_len == 0 */
