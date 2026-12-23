@@ -502,7 +502,7 @@ typedef struct ScarGpuQw4ScacheParams {
     float        ring_beta;        /* SlidingRing Tsallis-1.5 curvature scale (default 0.5) */
     SCAR_ABI_U32 sink_len;         /* Wave L1 pinned attention sink capacity in [0..SCAR_QW4_MAX_SINK_LEN] */
     SCAR_ABI_U32 bank_cfg;         /* scar_core_qw4_pack_bank_cfg(num_banks, write_bank, read_mask, biorth_buckets) */
-    SCAR_ABI_U32 bank_ctrl_flags;  /* scar_core_qw4_pack_bank_ctrl(ring_fp16, has_tag, ring_elastic, clear_mask) */
+    SCAR_ABI_U32 bank_ctrl_flags;  /* scar_core_qw4_pack_bank_ctrl(...) | scar_core_qw4_pack_sc_pre_ctrl(...) */
     SCAR_ABI_U32 write_tag;        /* Stage 2D-2 ArtifactRing FNV1a-32 tag (0 in 2D-0..1) */
     SCAR_ABI_U32 hier_block_sz;    /* Stage 2D-4 MasterCtrlRing sealed block size (0 in 2D-0..3) */
 } ScarGpuQw4ScacheParams;
@@ -513,7 +513,7 @@ typedef struct ScarGpuQw4ElemParams {
     SCAR_ABI_U32 dim;
     SCAR_ABI_U32 num_groups;
     SCAR_ABI_U32 group_dim;
-    SCAR_ABI_U32 mode;             /* 0=rms_2e, 1=c1_gate_mul, 2=res_add, 3=moe_accum, 4=hc_collapse, 5=scache_finish, 6=hc_contract, 7=qsa_deinterleave, 8=uscar_capture_obs */
+    SCAR_ABI_U32 mode;             /* 0=rms_2e, 1=c1_gate_mul, 2=res_add, 3=moe_accum, 4=hc_collapse, 5=scache_finish, 6=hc_contract, 7=qsa_deinterleave, 8=uscar_capture_obs, 9=dn_prep_qk */
     SCAR_ABI_U32 aux0;
     SCAR_ABI_U32 aux1;
     float        alpha;

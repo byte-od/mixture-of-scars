@@ -3243,6 +3243,72 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_bank_ctrl_clear_mask(SCAR_M2E_U32 bank_ct
     return (bank_ctrl_flags >> (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_CLEAR_SHIFT) & (SCAR_M2E_U32)0xFFu;
 }
 
+/* Wave 2G-1 DRY: Upper bits [16..31] of ScarGpuQw4ScacheParams.bank_ctrl_flags for exact T_blk<=32 score precompute
+ * (0 ABI struct growth: bit 16 = pre_en, bits [17..22] = sub_b / t_blk in [0..63], bit 23 = q_has_gate). */
+#define SCAR_QW4_SC_PRE_BLK                 32u
+#define SCAR_QW4_SC_CTRL_PRE_EN_BIT         0x00010000u
+#define SCAR_QW4_SC_CTRL_PRE_SUB_SHIFT      17u
+#define SCAR_QW4_SC_CTRL_PRE_SUB_MASK       0x3Fu
+#define SCAR_QW4_SC_CTRL_PRE_QGATE_BIT      0x00800000u
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_pack_sc_pre_ctrl(
+    int pre_en,
+    SCAR_M2E_U32 sub_b_or_tblk,
+    int q_has_gate
+) {
+    SCAR_M2E_U32 f = (SCAR_M2E_U32)0u;
+    if (pre_en != 0) f |= (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_PRE_EN_BIT;
+    f |= ((sub_b_or_tblk & (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_PRE_SUB_MASK) << (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_PRE_SUB_SHIFT);
+    if (q_has_gate != 0) f |= (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_PRE_QGATE_BIT;
+    return f;
+}
+
+SCAR_M2E_FN int scar_core_qw4_sc_pre_ctrl_en(SCAR_M2E_U32 bank_ctrl_flags) {
+    return ((bank_ctrl_flags & (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_PRE_EN_BIT) != (SCAR_M2E_U32)0u) ? 1 : 0;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_sc_pre_ctrl_sub_b(SCAR_M2E_U32 bank_ctrl_flags) {
+    return (bank_ctrl_flags >> (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_PRE_SUB_SHIFT) & (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_PRE_SUB_MASK;
+}
+
+SCAR_M2E_FN int scar_core_qw4_sc_pre_ctrl_q_has_gate(SCAR_M2E_U32 bank_ctrl_flags) {
+    return ((bank_ctrl_flags & (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_PRE_QGATE_BIT) != (SCAR_M2E_U32)0u) ? 1 : 0;
+}
+
+/* Wave 2G-1 DRY: Exact dirty-slot bitset word counts for T_blk<=32 score precompute
+ * Layout: [0..ring_words-1] = physical ring slots; [ring_words + hkv*biorth_words ..] = physical biorth slots. */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_sc_dirty_ring_words(SCAR_M2E_U32 rl) {
+    return (rl + (SCAR_M2E_U32)31u) >> (SCAR_M2E_U32)5u;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_sc_dirty_biorth_words(SCAR_M2E_U32 bmax) {
+    return (bmax + (SCAR_M2E_U32)31u) >> (SCAR_M2E_U32)5u;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_sc_dirty_log_words(
+    SCAR_M2E_U32 rl,
+    SCAR_M2E_U32 n_kv,
+    SCAR_M2E_U32 bmax
+) {
+    return scar_core_qw4_sc_dirty_ring_words(rl) + n_kv * scar_core_qw4_sc_dirty_biorth_words(bmax);
+}
+
+/* Wave 2G-1 DRY: Single-source tile-geometry helpers shared between Metal host grid sizing, MSL kernels, and tests. */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_sc_pre_q_tile(SCAR_M2E_U32 hd) {
+    return (hd <= (SCAR_M2E_U32)256u) ? (SCAR_M2E_U32)8u
+         : ((hd <= (SCAR_M2E_U32)512u) ? (SCAR_M2E_U32)4u : (SCAR_M2E_U32)2u);
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_dn_v_tile(
+    SCAR_M2E_U32 kd,
+    SCAR_M2E_U32 vd,
+    SCAR_M2E_U32 tg_size
+) {
+    if (tg_size == (SCAR_M2E_U32)128u && kd <= (SCAR_M2E_U32)128u) return (SCAR_M2E_U32)8u;
+    if (tg_size == (SCAR_M2E_U32)128u && kd <= (SCAR_M2E_U32)256u) return (SCAR_M2E_U32)4u;
+    return (vd > (SCAR_M2E_U32)0u) ? vd : (SCAR_M2E_U32)1u;
+}
+
 /* Wave 2D-4 DRY: MasterCtrlRing -> SubRouteBank 2-Level Hierarchy & Cauchy-Schwarz exact pruning constants */
 #define SCAR_QW4_HIER_BLOCK_SHIFT           5u
 #define SCAR_QW4_HIER_BLOCK_SIZE            32u
@@ -3704,6 +3770,44 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_uscar_cap_row_floats(SCAR_M2E_U32 d_model
 #define SCAR_QW4_ELEM_MODE_HC_CONTRACT      6u
 #define SCAR_QW4_ELEM_MODE_QSA_DEINTERLEAVE 7u
 #define SCAR_QW4_ELEM_MODE_USCAR_CAP_OBS    8u
+#define SCAR_QW4_ELEM_MODE_DN_PREP_QK       9u
+
+/* Wave 2G-1 DRY: Backward-compatible ScarGpuQw4ElemParams.aux0 pack/unpack for SCAR_QW4_ELEM_MODE_RMS_2E
+ * (bit 0 = has_w, bit 1 = skip_rms, bit 2 = apply_z_gate, bits [3..31] = explicit row_stride; 0/1 match legacy has_w!). */
+#define SCAR_QW4_RMS_AUX0_HAS_W_BIT         0x01u
+#define SCAR_QW4_RMS_AUX0_SKIP_RMS_BIT      0x02u
+#define SCAR_QW4_RMS_AUX0_Z_GATE_BIT        0x04u
+#define SCAR_QW4_RMS_AUX0_STRIDE_SHIFT      3u
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_pack_rms_aux0(
+    int has_w,
+    int skip_rms,
+    int apply_z_gate,
+    SCAR_M2E_U32 row_stride
+) {
+    SCAR_M2E_U32 f = (SCAR_M2E_U32)0u;
+    if (has_w        != 0) f |= (SCAR_M2E_U32)SCAR_QW4_RMS_AUX0_HAS_W_BIT;
+    if (skip_rms     != 0) f |= (SCAR_M2E_U32)SCAR_QW4_RMS_AUX0_SKIP_RMS_BIT;
+    if (apply_z_gate != 0) f |= (SCAR_M2E_U32)SCAR_QW4_RMS_AUX0_Z_GATE_BIT;
+    f |= (row_stride << (SCAR_M2E_U32)SCAR_QW4_RMS_AUX0_STRIDE_SHIFT);
+    return f;
+}
+
+SCAR_M2E_FN int scar_core_qw4_rms_aux0_has_w(SCAR_M2E_U32 aux0) {
+    return ((aux0 & (SCAR_M2E_U32)SCAR_QW4_RMS_AUX0_HAS_W_BIT) != (SCAR_M2E_U32)0u) ? 1 : 0;
+}
+
+SCAR_M2E_FN int scar_core_qw4_rms_aux0_skip_rms(SCAR_M2E_U32 aux0) {
+    return ((aux0 & (SCAR_M2E_U32)SCAR_QW4_RMS_AUX0_SKIP_RMS_BIT) != (SCAR_M2E_U32)0u) ? 1 : 0;
+}
+
+SCAR_M2E_FN int scar_core_qw4_rms_aux0_apply_z_gate(SCAR_M2E_U32 aux0) {
+    return ((aux0 & (SCAR_M2E_U32)SCAR_QW4_RMS_AUX0_Z_GATE_BIT) != (SCAR_M2E_U32)0u) ? 1 : 0;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_rms_aux0_row_stride(SCAR_M2E_U32 aux0) {
+    return aux0 >> (SCAR_M2E_U32)SCAR_QW4_RMS_AUX0_STRIDE_SHIFT;
+}
 
 /* ScarGpuEngramFuseParams.flags bitmask (exact bit order: bit0=CONV, bit1=NORM_KEY, bit2=NORM_QUERY, bit3=NORM_CONV) */
 #define SCAR_QW4_ENGRAM_FLAG_HAS_CONV       0x01u

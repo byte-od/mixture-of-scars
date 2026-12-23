@@ -1,6 +1,6 @@
 # Categoria E3a — Shaders Core `Apple Metal MSL`, Loader AOT & Engines Core/Scientific (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3a`** · **`89` Estado 1 + `33` Estado 2 = `122` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3a`** · **`89` Estado 1 + `34` Estado 2 = `123` símbolos (`0` Estado 3)**
 
 ## Categoria E3a — Shaders Core `Apple Metal MSL`, Loader AOT & Engines Core/Scientific (`src/metal/*`)
 
@@ -101,6 +101,7 @@
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
 | `msl_solve_rxr` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (template `<KTile>` solver linear `r x r` com guarda NaN em threadgroup, `1×` em `msl_schur_solve_tile`) |
+| `msl_tg_reduce_sum_uint` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (redução cooperativa soma `uint` Law-3 uniforme para busca binária paralela `elastic_evict` em `k_qw4_scache_mh_update`, Wave 2G-1) |
 | `MslGhostPenalizedView` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (view indexável para bisseção unificada `msl_tsallis15_bisect_tau_generic` em `msl_tg_ghost_select_qmc_penalized_u32`) |
 | `msl_tg_ghost_select_qmc_penalized_u32` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`1×` em `k_gj_readout_step`; promover no 2º consumidor MSL) |
 | `msl_tsallis15_prob_at_generic` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`1×` em `msl_reflex_score_and_surprise_generic`) |

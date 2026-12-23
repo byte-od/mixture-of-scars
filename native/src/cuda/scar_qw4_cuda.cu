@@ -4518,10 +4518,24 @@ __global__ void k_qw4_elem_op(
         uint32_t g  = blockIdx.x;
         uint32_t b  = blockIdx.y;
         uint32_t ng = qw4_cu_max_u32(ep.num_groups, 1u);
-        size_t x_off = ((size_t)b * (size_t)ng + (size_t)g) * (size_t)ep.dim;
+        uint32_t rstride = scar_core_qw4_rms_aux0_row_stride(ep.aux0);
+        size_t tok_stride = (rstride != 0u) ? (size_t)rstride : ((size_t)ng * (size_t)ep.dim);
+        size_t x_off = (size_t)b * tok_stride + (size_t)g * (size_t)ep.dim;
         size_t w_off = (ep.group_dim != 0u) ? ((size_t)g * (size_t)ep.dim) : 0u;
-        qw4_cu_rms_norm_2e_dev_256(buf_a + x_off, buf_b + w_off, ep.aux0 != 0u ? 1 : 0,
-                                   ep.aux1 != 0u ? 1 : 0, ep.dim, buf_out + x_off, tid);
+        int has_w    = scar_core_qw4_rms_aux0_has_w(ep.aux0);
+        int skip_rms = scar_core_qw4_rms_aux0_skip_rms(ep.aux0);
+        int apply_z  = scar_core_qw4_rms_aux0_apply_z_gate(ep.aux0);
+        if (!skip_rms) {
+            qw4_cu_rms_norm_2e_dev_256(buf_a + x_off, buf_b + w_off, has_w,
+                                       ep.aux1 != 0u ? 1 : 0, ep.dim, buf_out + x_off, tid);
+        }
+        if (apply_z) {
+            for (uint32_t c = tid; c < ep.dim; c += 256u) {
+                float yv = skip_rms ? scar_dev_sanitize(buf_a[x_off + (size_t)c]) : buf_out[x_off + (size_t)c];
+                float zv = scar_dev_sanitize(buf_c[x_off + (size_t)c]);
+                buf_out[x_off + (size_t)c] = scar_dev_sanitize(yv * scar_core_c1_logistic_f32(zv));
+            }
+        }
     } else if (ep.mode == SCAR_QW4_ELEM_MODE_C1_GATE_MUL) {
         uint32_t slot_y = blockIdx.y;
         if (ep.num_groups != 0u && slot_y >= aux_meta[0]) return;
@@ -5524,7 +5538,7 @@ static void qw4_cu_launch_rms_2e(
     ep.num_groups = num_groups;
     ep.group_dim  = per_group_w;
     ep.mode       = SCAR_QW4_ELEM_MODE_RMS_2E;
-    ep.aux0       = (w_opt != nullptr && w_opt->present) ? 1u : 0u;
+    ep.aux0       = scar_core_qw4_pack_rms_aux0((w_opt != nullptr && w_opt->present) ? 1 : 0, 0, 0, 0u);
     ep.aux1       = add_one_w;
     const float* w_ptr = (ep.aux0 != 0u) ? (const float*)w_opt->d_ptr : (const float*)eng->d_dummy;
     k_qw4_elem_op<<<dim3(num_groups, batch_size, 1u), 256u, 0, eng->stream>>>(

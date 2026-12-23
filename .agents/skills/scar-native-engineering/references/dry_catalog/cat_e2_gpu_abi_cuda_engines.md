@@ -1,6 +1,6 @@
 # Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`79` Estado 1 + `32` Estado 2 = `111` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`85` Estado 1 + `36` Estado 2 = `121` símbolos (`0` Estado 3)**
 
 ## Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
@@ -53,6 +53,12 @@
 | `SCAR_QW4_ELEM_MODE_HC_CONTRACT` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `6u` de `k_qw4_elem_op` (contração $2^E$ HC, `MSL` + `CUDA`, Step 2B) |
 | `SCAR_QW4_ELEM_MODE_QSA_DEINTERLEAVE` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `7u` de `k_qw4_elem_op` (deinterleave Q+gate, `MSL` + `CUDA`, Step 2B) |
 | `SCAR_QW4_ELEM_MODE_USCAR_CAP_OBS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `8u` de `k_qw4_elem_op` (captura Online RRR, `MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_ELEM_MODE_DN_PREP_QK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `9u` de `k_qw4_elem_op` (normalização `SatL2` Q/K + `rsqrt(kd)` DeltaNet hoisted, `Metal` + `MSL`, Wave 2G-1) |
+| `scar_core_qw4_pack_rms_aux0` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Empacotador retrocompatível `(has_w, skip_rms, apply_z_gate, row_stride)` em `ep.aux0` (`Metal` + Gate 27z, Wave 2G-1) |
+| `scar_core_qw4_rms_aux0_has_w` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `has_w` de `ep.aux0` (`MSL` + `CUDA`, Wave 2G-1) |
+| `scar_core_qw4_rms_aux0_skip_rms` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `skip_rms` de `ep.aux0` (`MSL` + `CUDA`, Wave 2G-1) |
+| `scar_core_qw4_rms_aux0_apply_z_gate` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `apply_z_gate` de `ep.aux0` (`MSL` + `CUDA`, Wave 2G-1) |
+| `scar_core_qw4_rms_aux0_row_stride` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `row_stride` explícito por token de `ep.aux0` (`MSL` + `CUDA`, Wave 2G-1) |
 | `SCAR_QW4_ENGRAM_FLAG_HAS_CONV` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x01u` de `ScarGpuEngramFuseParams.flags` (`Metal` + `MSL` + `CUDA`, Step 2B) |
 | `SCAR_QW4_ENGRAM_FLAG_HAS_NORM_KEY` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x02u` de `ScarGpuEngramFuseParams.flags` (`Metal` + `MSL` + `CUDA`, Step 2B) |
 | `SCAR_QW4_ENGRAM_FLAG_HAS_NORM_QUERY` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x04u` de `ScarGpuEngramFuseParams.flags` (`Metal` + `MSL` + `CUDA`, Step 2B) |
@@ -122,6 +128,10 @@
 | `qw4_cu_upload_bank_specs_async` | `native/src/cuda/scar_qw4_cuda.cu` | Já em `scar_qw4_cuda.cu` (upload assíncrono único `cfg.ring_banks -> d_sc_meta_buf` em `open` + `reset_state`, Wave 2D-0) |
 | `qw4_cu_hier_invalidate_bank_dev` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (invalidador cooperativo 256T de bolas `MasterCtrlRing` compartilhado por `bank_clear` e `bank_compact_tag`, 1-TU local em `scar_qw4_cuda.cu`, Wave 2D-4) |
 | `qw4_cu_ring_slot_score_warp` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (score warp 2^E FP32/FP16 em `.shared` puro compartilhado por Stage 1 & Stage 2 de `k_qw4_scache_mh_recall`, 1-TU local em `scar_qw4_cuda.cu`, Wave 2D-4) |
+| `SCAR_QW4_RMS_AUX0_HAS_W_BIT` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (bit `0x01u` `has_w` em `ep.aux0`, Wave 2G-1) |
+| `SCAR_QW4_RMS_AUX0_SKIP_RMS_BIT` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (bit `0x02u` `skip_rms` em `ep.aux0`, Wave 2G-1) |
+| `SCAR_QW4_RMS_AUX0_Z_GATE_BIT` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (bit `0x04u` `apply_z_gate` em `ep.aux0`, Wave 2G-1) |
+| `SCAR_QW4_RMS_AUX0_STRIDE_SHIFT` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (shift `3u` de `row_stride` em `ep.aux0`, Wave 2G-1) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**
