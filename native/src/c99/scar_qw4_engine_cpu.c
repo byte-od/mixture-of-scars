@@ -2016,7 +2016,6 @@ static int qw4_run_scache_mh_layer(
     const uint32_t rot_dim  = scar_core_qw4_so2_eff_dim(eng->cfg.so2_phase_dim, hd);
     const float    so2_base = eng->cfg.so2_base_freq;
     const int evicting_now  = (rval >= rl) ? 1 : 0;
-    const float q15_inv_den = 1.0f / ((float)q15_unit * (float)gqa_rep);
 
     for (uint32_t hkv = 0u; hkv < n_kv; ++hkv) {
         uint32_t bc = ly->sc_biorth_count[hkv];
@@ -2024,9 +2023,8 @@ static int qw4_run_scache_mh_layer(
         for (uint32_t m = 0u; m < bc; ++m) {
             uint32_t qh_acc = ly->sc_biorth_attn_q15[base + m];
             if (qh_acc > 0u) {
-                float ns = ly->sc_biorth_sal[base + m] + SCAR_QW4_BIORTH_RECALL_BOOST_F32 * ((float)qh_acc * q15_inv_den);
-                if (!scar_isfinite_f32(ns) || ns > SCAR_QW4_BIORTH_SAL_CAP_F32) ns = SCAR_QW4_BIORTH_SAL_CAP_F32;
-                ly->sc_biorth_sal[base + m] = ns;
+                ly->sc_biorth_sal[base + m] = scar_core_qw4_biorth_recall_boost_f32(
+                    ly->sc_biorth_sal[base + m], qh_acc, gqa_rep);
                 ly->sc_biorth_attn_q15[base + m] = 0u;
             }
         }

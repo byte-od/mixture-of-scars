@@ -13613,6 +13613,53 @@ static int test_gate30_wavea1_state_snapshot_and_agent(void) {
                            "Gate 30 D1: CPU Biorth drain minted reserved drain hash");
                 CHECK_TRUE(scar_qw4_cpu_gdpr_wipe_0x00(eng, dr_h) == 0, "Gate 30 D1: wipe drained cartridge");
 
+                /* D1-4b (Step 2C): Law-7 adversarial IEEE-754 tests on scar_core_qw4_biorth_recall_boost_f32 + T=2048 drain saturation */
+                {
+                    const float pzero = 0.0f;
+                    uint32_t pz_bits = 0u, rb_bits = 0u;
+                    memcpy(&pz_bits, &pzero, sizeof(pz_bits));
+                    float r_nan0 = scar_core_qw4_biorth_recall_boost_f32(NAN, 0u, 8u);
+                    memcpy(&rb_bits, &r_nan0, sizeof(rb_bits));
+                    CHECK_TRUE(rb_bits == pz_bits, "Gate 30 2C: recall_boost(NaN, 0, 8) == +0.0f");
+                    float r_nan1 = scar_core_qw4_biorth_recall_boost_f32(NAN, 32768u * 8u, 8u);
+                    CHECK_TRUE(fabsf(r_nan1 - 0.05f) < 1e-6f, "Gate 30 2C: recall_boost(NaN, unit*rep, 8) == 0.05f (not immortal 1.50f)");
+                    float r_ninf = scar_core_qw4_biorth_recall_boost_f32(-INFINITY, 0u, 8u);
+                    memcpy(&rb_bits, &r_ninf, sizeof(rb_bits));
+                    CHECK_TRUE(rb_bits == pz_bits, "Gate 30 2C: recall_boost(-Inf, 0, 8) == +0.0f");
+                    float r_pinf = scar_core_qw4_biorth_recall_boost_f32(INFINITY, 0u, 8u);
+                    CHECK_TRUE(r_pinf == SCAR_QW4_BIORTH_SAL_CAP_F32, "Gate 30 2C: recall_boost(+Inf, 0, 8) == cap");
+                    float r_neg  = scar_core_qw4_biorth_recall_boost_f32(-5.0f, 0u, 8u);
+                    memcpy(&rb_bits, &r_neg, sizeof(rb_bits));
+                    CHECK_TRUE(rb_bits == pz_bits, "Gate 30 2C: recall_boost(-5.0f, 0, 8) == +0.0f");
+                    float r_nzero = scar_core_qw4_biorth_recall_boost_f32(-0.0f, 0u, 8u);
+                    memcpy(&rb_bits, &r_nzero, sizeof(rb_bits));
+                    CHECK_TRUE(rb_bits == pz_bits, "Gate 30 2C: recall_boost(-0.0f, 0, 8) == +0.0f (no -0.0f)");
+                    CHECK_TRUE(scar_core_qw4_biorth_recall_boost_f32(0.5f, 1000u, 0u) == 0.5f,
+                               "Gate 30 2C: recall_boost(0.5, 1000, gqa_rep=0) == 0.5f");
+                    CHECK_TRUE(fabsf(scar_core_qw4_biorth_recall_boost_f32(0.5f, 32768u * 8u, 8u) - 0.55f) < 1e-6f,
+                               "Gate 30 2C: recall_boost normal increment +0.05f");
+                    CHECK_TRUE(scar_core_qw4_biorth_recall_boost_f32(0.5f, UINT32_MAX, 8u) == SCAR_QW4_BIORTH_SAL_CAP_F32,
+                               "Gate 30 2C: recall_boost(0.5, UINT32_MAX, 8) clamps to cap");
+
+                    uint32_t* seq2k = (uint32_t*)malloc(2048u * sizeof(uint32_t));
+                    CHECK_TRUE(seq2k != NULL, "Gate 30 2C: alloc seq2k");
+                    for (uint32_t i = 0u; i < 2048u; ++i) {
+                        uint64_t h = scar_core_splitmix64((uint64_t)(i + 1u) * 0x9E3779B97F4A7C15ULL);
+                        seq2k[i] = 2u + (uint32_t)(h % 100u);
+                    }
+                    ScarQw4StepMetrics m2k;
+                    uint32_t dr_n2 = 0u; uint64_t dr_h2 = 0ULL;
+                    CHECK_TRUE(scar_qw4_cpu_reset_state(eng) == 0 &&
+                               scar_qw4_cpu_prefill_tokens(eng, seq2k, 2048u, SCAR_QW4_STEP_SKIP_READOUT, NULL, &m2k) == 0 &&
+                               m2k.delta_bytes == 0 &&
+                               scar_qw4_cpu_uscar_drain_biorth(eng, SCAR_QW4_RRR_DRAIN_MIN_BATCH, &dr_n2, &dr_h2) == 1 &&
+                               dr_n2 >= SCAR_QW4_RRR_DRAIN_MIN_BATCH &&
+                               (dr_h2 & SCAR_QW4_RRR_DRAIN_HASH_MASK) == SCAR_QW4_RRR_DRAIN_HASH_BASE &&
+                               scar_qw4_cpu_gdpr_wipe_0x00(eng, dr_h2) == 0,
+                               "Gate 30 2C: T=2048 C99 prefill saturates Biorth drain (>=8) with delta_bytes==0 & GDPR wipe");
+                    free(seq2k);
+                }
+
                 /* D1-5: Remember JSON parser strict validation */
                 ScarQw4UscarRememberRequest rr;
                 const char* rr_ok = "{\"cartridge_hash\":\"0x1234ABCD\",\"text\":\"Project Orion key is 42\",\"rank\":4,\"kappa\":0.2}";

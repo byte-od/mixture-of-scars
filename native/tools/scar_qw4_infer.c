@@ -507,6 +507,7 @@ int main(int argc, char** argv) {
         uint32_t chunk_buf[QW4_BENCH_PREFILL_CHUNK];
         double t0 = scar_monotonic_ms();
         int64_t max_delta = 0;
+        uint64_t total_uscar_hits = 0ULL;
         ScarQw4StepMetrics last_m;
         memset(&last_m, 0, sizeof(last_m));
         uint32_t done_toks = 0u;
@@ -524,14 +525,15 @@ int main(int argc, char** argv) {
                 goto done;
             }
             if (last_m.delta_bytes != 0) max_delta = last_m.delta_bytes;
+            total_uscar_hits += last_m.batch_uscar_hits;
             done_toks += chunk_len;
         }
         double elapsed_ms = scar_monotonic_ms() - t0;
         double elapsed_s  = elapsed_ms / 1000.0;
         double tps = (elapsed_s > 0.0) ? ((double)bench_prefill / elapsed_s) : 0.0;
-        printf("[scar-qw4-infer] bench_prefill tokens=%u prefill_tok_per_s=%.2f elapsed_ms=%.1f delta_bytes=%lld chosen=%u vacuum=%u uscar_hits=%u",
+        printf("[scar-qw4-infer] bench_prefill tokens=%u prefill_tok_per_s=%.2f elapsed_ms=%.1f delta_bytes=%lld chosen=%u vacuum=%u uscar_hits=%llu",
                bench_prefill, tps, elapsed_ms, (long long)max_delta,
-               last_m.chosen_token, last_m.is_vacuum, last_m.uscar_hits);
+               last_m.chosen_token, last_m.is_vacuum, (unsigned long long)total_uscar_hits);
 #ifdef SCAR_HAS_METAL
         if (te.use_metal) qw4_print_metal_lru_suffix(te.mtl_eng);
 #endif

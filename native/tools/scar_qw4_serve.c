@@ -459,10 +459,43 @@ typedef struct {
     uint64_t            init_state_bytes;
     uint64_t            uscar_epoch;
     uint64_t            uscar_drain_mints;
+    uint64_t            last_drain_hash;
+    uint32_t            last_drain_obs;
     uint64_t            req_counter;
     int                 allow_remote_admin;
     int                 auto_rrr_drain;
 } ServeState;
+
+/* Step 2C DRY: Single-pass bounded BPE tokenization shared by /v1/chat/completions & /v1/scar/uscar/remember.
+ * scar_bpe_encode_bytes guarantees total_out <= text_len and returns 0u if total_out > out_cap.
+ * Returns 0 on success (caller frees *out_toks), 1 on empty/cap-exceeded (400), -1 on OOM (500). */
+static int serve_bpe_encode_capped(
+    const ScarBpeView* bpe,
+    const char* text,
+    size_t text_len,
+    uint32_t max_toks,
+    uint32_t** out_toks,
+    size_t* out_n
+) {
+    if (out_toks != NULL) *out_toks = NULL;
+    if (out_n != NULL) *out_n = 0u;
+    if (bpe == NULL || text == NULL || text_len == 0u || max_toks == 0u ||
+        out_toks == NULL || out_n == NULL) {
+        return 1;
+    }
+    size_t cap = (text_len < (size_t)max_toks) ? text_len : (size_t)max_toks;
+    if (cap > SIZE_MAX / sizeof(uint32_t)) return -1;
+    uint32_t* buf = (uint32_t*)malloc(cap * sizeof(uint32_t));
+    if (buf == NULL) return -1;
+    size_t n_tok = scar_bpe_encode_bytes(bpe, (const uint8_t*)text, text_len, buf, cap);
+    if (n_tok == 0u || n_tok > cap) {
+        free(buf);
+        return 1;
+    }
+    *out_toks = buf;
+    *out_n    = n_tok;
+    return 0;
+}
 
 typedef struct {
     int         cfd;
@@ -699,20 +732,13 @@ static int serve_handle_uscar_remember(int cfd, ServeState* st, const ServeHttpR
         return serve_send_error(cfd, 400, "Bad Request", err_msg[0] ? err_msg : "invalid remember request");
     }
 
-    size_t n_tok = scar_bpe_encode_bytes(st->bpe, (const uint8_t*)rreq.text, rreq.text_len, NULL, 0u);
-    if (n_tok == 0u || n_tok > SCAR_QW4_USCAR_REMEMBER_MAX_TOKENS) {
+    uint32_t* toks = NULL;
+    size_t n_tok = 0u;
+    int bpe_rc = serve_bpe_encode_capped(st->bpe, rreq.text, rreq.text_len, SCAR_QW4_USCAR_REMEMBER_MAX_TOKENS, &toks, &n_tok);
+    if (bpe_rc != 0) {
         scar_qw4_uscar_remember_request_free(&rreq);
+        if (bpe_rc < 0) return serve_send_error(cfd, 500, "Internal Server Error", "OOM");
         return serve_send_error(cfd, 400, "Bad Request", "'text' token count must be in [1, 1024]");
-    }
-    uint32_t* toks = (uint32_t*)malloc(n_tok * sizeof(uint32_t));
-    if (toks == NULL) {
-        scar_qw4_uscar_remember_request_free(&rreq);
-        return serve_send_error(cfd, 500, "Internal Server Error", "OOM");
-    }
-    if (scar_bpe_encode_bytes(st->bpe, (const uint8_t*)rreq.text, rreq.text_len, toks, n_tok) != n_tok) {
-        free(toks);
-        scar_qw4_uscar_remember_request_free(&rreq);
-        return serve_send_error(cfd, 500, "Internal Server Error", "BPE encode mismatch");
     }
 
     uint64_t pre_fp = (st->ops.uscar_fingerprint != NULL) ? st->ops.uscar_fingerprint(st->ops.ctx) : 0ULL;
@@ -765,19 +791,20 @@ static int serve_handle_uscar_stats(int cfd, ServeState* st, const ServeHttpReq*
     }
     uint64_t sb = st->ops.state_bytes(st->ops.ctx);
     int64_t delta_b = (int64_t)sb - (int64_t)st->init_state_bytes;
-    char body[768];
+    char body[1024];
     int n = snprintf(
         body, sizeof(body),
         "{\"status\":\"ok\",\"d_world\":%u,\"d_bus\":%u,\"num_buckets\":%u,\"max_leaf_cap\":%u,"
         "\"max_rank\":%u,\"capacity\":%u,\"num_cartridges\":%u,\"active_cartridges\":%u,"
         "\"wiped_cartridges\":%u,\"free_slots\":%u,\"file_bytes\":%llu,"
         "\"state_fp\":\"0x%016llx\",\"uscar_epoch\":%llu,\"uscar_drain_mints\":%llu,"
-        "\"delta_bytes\":%lld}",
+        "\"last_drain_hash\":\"0x%016llx\",\"last_drain_obs\":%u,\"delta_bytes\":%lld}",
         us.d_world, us.d_bus, us.num_buckets, us.max_leaf_cap,
         us.max_rank, us.capacity, us.num_cartridges, us.active_cartridges,
         us.wiped_cartridges, us.free_slots, (unsigned long long)us.file_bytes,
         (unsigned long long)us.state_fp, (unsigned long long)st->uscar_epoch,
-        (unsigned long long)st->uscar_drain_mints, (long long)delta_b);
+        (unsigned long long)st->uscar_drain_mints,
+        (unsigned long long)st->last_drain_hash, st->last_drain_obs, (long long)delta_b);
     if (n <= 0 || (size_t)n >= sizeof(body)) {
         return serve_send_error(cfd, 500, "Internal Server Error", "format error");
     }
@@ -882,27 +909,16 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
         return serve_send_error(cfd, 400, "Bad Request", "failed to format ChatML prompt");
     }
 
-    /* Single BPE encode of entire prompt (scar_bpe_encode_bytes builds merge HT once) */
-    size_t n_tok_sz = scar_bpe_encode_bytes(st->bpe, (const uint8_t*)prompt, prompt_len, NULL, 0u);
-    if (n_tok_sz == 0u || n_tok_sz > (size_t)SCAR_QW4_PREFIX_CACHE_MAX_TOKENS) {
+    /* Single-pass bounded BPE encode of entire prompt (zero duplicate merge-HT build on 16-20 KB prompts!) */
+    uint32_t* ptoks = NULL;
+    size_t n_tok_sz = 0u;
+    int bpe_rc = serve_bpe_encode_capped(st->bpe, prompt, prompt_len, SCAR_QW4_PREFIX_CACHE_MAX_TOKENS, &ptoks, &n_tok_sz);
+    if (bpe_rc != 0) {
         free(prompt);
         (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
         scar_qw4_chat_request_free(&req);
+        if (bpe_rc < 0) return serve_send_error(cfd, 500, "Internal Server Error", "OOM");
         return serve_send_error(cfd, 400, "Bad Request", "prompt tokenization empty or exceeds token cap");
-    }
-    uint32_t* ptoks = (uint32_t*)malloc(n_tok_sz * sizeof(uint32_t));
-    if (ptoks == NULL) {
-        free(prompt);
-        (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
-        scar_qw4_chat_request_free(&req);
-        return serve_send_error(cfd, 500, "Internal Server Error", "OOM");
-    }
-    if (scar_bpe_encode_bytes(st->bpe, (const uint8_t*)prompt, prompt_len, ptoks, n_tok_sz) != n_tok_sz) {
-        free(ptoks);
-        free(prompt);
-        (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
-        scar_qw4_chat_request_free(&req);
-        return serve_send_error(cfd, 500, "Internal Server Error", "BPE encode mismatch");
     }
 
     /* Wave B3: O(n) zero-rebuild prefix token resolvers for system+tools root & BPE-invariant turn_prefix (<|im_end|>\n) */
@@ -1235,6 +1251,11 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
         int drc = st->ops.uscar_drain_biorth(st->ops.ctx, SCAR_QW4_RRR_DRAIN_MIN_BATCH, &drained_n, &drained_h);
         if (drc > 0) {
             st->uscar_drain_mints++;
+            st->last_drain_hash = drained_h;
+            st->last_drain_obs  = drained_n;
+            printf("[scar-qw4-serve] auto_rrr_drain hash=0x%016llx obs=%u mints=%llu\n",
+                   (unsigned long long)drained_h, drained_n, (unsigned long long)st->uscar_drain_mints);
+            fflush(stdout);
             drain_minted = 1;
             (void)serve_sync_after_uscar_mutation(st);
         } else if (drc < 0) {
@@ -1370,6 +1391,69 @@ static void* serve_selftest_client_thread(void* arg) {
     ServeSelfTestClientArg* ca = (ServeSelfTestClientArg*)arg;
     char resp[16384];
     ca->passed = 0;
+
+    if (ca->phase == 3) {
+        /* Phase 3 (Step 2C): Live --auto-rrr post-turn Biorth -> .uscar v2 drain + stats + GDPR 0x00 wipe */
+        char txt3[320];
+        uint64_t seed3 = 0x2C5CA4123456789BULL;
+        for (size_t k = 0u; k < 280u; ++k) {
+            seed3 = scar_core_splitmix64(seed3 + (uint64_t)k + 1ULL);
+            uint32_t ch = 0x23u + (uint32_t)(seed3 % 91u);
+            if (ch == '\\') ch = '_';
+            txt3[k] = (char)ch;
+        }
+        txt3[280] = '\0';
+        char body3[1024];
+        int bl3 = snprintf(body3, sizeof(body3),
+                           "{\"messages\":[{\"role\":\"user\",\"content\":\"%s\"}],\"max_tokens\":2,\"stream\":false}",
+                           txt3);
+        char req3[1536];
+        if (bl3 <= 0 || (size_t)bl3 >= sizeof(body3)) { ca->done = 1; return NULL; }
+        (void)snprintf(req3, sizeof(req3),
+                       "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\n"
+                       "Content-Type: application/json\r\nContent-Length: %d\r\n\r\n%s",
+                       bl3, body3);
+        if (st_http_roundtrip(ca->port, req3, resp, sizeof(resp)) != 0 ||
+            strstr(resp, "200 OK") == NULL || strstr(resp, "\"delta_bytes\":0") == NULL) {
+            fprintf(stderr, "scar-qw4-serve --self-test: Phase 3 auto-rrr chat failed: %s\n", resp);
+            ca->done = 1;
+            return NULL;
+        }
+        if (st_http_roundtrip(ca->port, "GET /v1/scar/uscar/stats HTTP/1.1\r\nHost: localhost\r\n\r\n", resp, sizeof(resp)) != 0 ||
+            strstr(resp, "200 OK") == NULL ||
+            strstr(resp, "\"uscar_drain_mints\":1") == NULL ||
+            strstr(resp, "\"active_cartridges\":1") == NULL ||
+            strstr(resp, "\"last_drain_hash\":\"0x5252524452414940\"") == NULL ||
+            strstr(resp, "\"last_drain_obs\":0") != NULL ||
+            strstr(resp, "\"delta_bytes\":0") == NULL) {
+            fprintf(stderr, "scar-qw4-serve --self-test: Phase 3 auto-rrr stats failed: %s\n", resp);
+            ca->done = 1;
+            return NULL;
+        }
+        const char* w_dr = "{\"cartridge_hash\":\"0x5252524452414940\"}";
+        char req_w3[512];
+        (void)snprintf(req_w3, sizeof(req_w3),
+                       "POST /v1/scar/uscar/wipe HTTP/1.1\r\nHost: localhost\r\n"
+                       "Content-Type: application/json\r\nContent-Length: %zu\r\n\r\n%s",
+                       strlen(w_dr), w_dr);
+        if (st_http_roundtrip(ca->port, req_w3, resp, sizeof(resp)) != 0 ||
+            strstr(resp, "200 OK") == NULL || strstr(resp, "\"status\":\"wiped\"") == NULL ||
+            strstr(resp, "\"delta_bytes\":0") == NULL) {
+            fprintf(stderr, "scar-qw4-serve --self-test: Phase 3 GDPR wipe of drained hash failed: %s\n", resp);
+            ca->done = 1;
+            return NULL;
+        }
+        if (st_http_roundtrip(ca->port, "GET /v1/scar/uscar/stats HTTP/1.1\r\nHost: localhost\r\n\r\n", resp, sizeof(resp)) != 0 ||
+            strstr(resp, "200 OK") == NULL || strstr(resp, "\"active_cartridges\":0") == NULL ||
+            strstr(resp, "\"delta_bytes\":0") == NULL) {
+            fprintf(stderr, "scar-qw4-serve --self-test: Phase 3 post-wipe stats failed: %s\n", resp);
+            ca->done = 1;
+            return NULL;
+        }
+        ca->passed = 1;
+        ca->done = 1;
+        return NULL;
+    }
 
     if (ca->phase == 2) {
         /* Phase 2 (Post-Restart): fresh server attached to same --state-dir MUST get disk_cache_hits == 1! */
@@ -1804,22 +1888,26 @@ static int serve_selftest_run_phase(int lfd, uint16_t port, ServeState* st, int 
 
 static int serve_run_self_test(void) {
     const unsigned long pid = (unsigned long)getpid();
-    char p_model[512], p_bpe[512], p_uscar[512], p_sdir[512];
-    if (scar_fmt_tmp_path(p_model, sizeof(p_model), "scar_qw4_serve_st_%lu.qw4.scar", pid) != 0 ||
-        scar_fmt_tmp_path(p_bpe,   sizeof(p_bpe),   "scar_qw4_serve_st_%lu.bpe.scar", pid) != 0 ||
-        scar_fmt_tmp_path(p_uscar, sizeof(p_uscar), "scar_qw4_serve_st_%lu.uscar",    pid) != 0 ||
-        scar_fmt_tmp_path(p_sdir,  sizeof(p_sdir),  "scar_qw4_serve_st_dir_%lu",      pid) != 0) {
+    char p_model[512], p_bpe[512], p_uscar[512], p_uscar3[512], p_sdir[512];
+    if (scar_fmt_tmp_path(p_model,  sizeof(p_model),  "scar_qw4_serve_st_%lu.qw4.scar", pid) != 0 ||
+        scar_fmt_tmp_path(p_bpe,    sizeof(p_bpe),    "scar_qw4_serve_st_%lu.bpe.scar", pid) != 0 ||
+        scar_fmt_tmp_path(p_uscar,  sizeof(p_uscar),  "scar_qw4_serve_st_%lu.uscar",    pid) != 0 ||
+        scar_fmt_tmp_path(p_uscar3, sizeof(p_uscar3), "scar_qw4_serve_st3_%lu.uscar",   pid) != 0 ||
+        scar_fmt_tmp_path(p_sdir,   sizeof(p_sdir),   "scar_qw4_serve_st_dir_%lu",      pid) != 0) {
         return 1;
     }
     (void)unlink(p_model);
     (void)unlink(p_bpe);
     (void)unlink(p_uscar);
+    (void)unlink(p_uscar3);
     (void)rmdir(p_sdir);
 
     int ok = 0;
     int lfd = -1;
     ScarQw4ToolEngine te;
     memset(&te, 0, sizeof(te));
+    ScarQw4ToolEngine te3;
+    memset(&te3, 0, sizeof(te3));
     ScarQw4PrefixCache* cache = NULL;
 
     if (scar_qw4_tool_build_mini_fixture(p_model, p_bpe, p_uscar, 264u) != 0) {
@@ -1894,7 +1982,39 @@ static int serve_run_self_test(void) {
     st.cache = cache;
 
     /* Phase 2: verifies warm disk_cache_hits==1 post-restart + CSRF/405/400 + live GDPR wipe + cache clear */
-    ok = serve_selftest_run_phase(lfd, port, &st, 2);
+    if (!serve_selftest_run_phase(lfd, port, &st, 2)) goto cleanup;
+
+    /* Phase 3 (Step 2C): Isolated --auto-rrr post-turn Biorth -> .uscar v2 drain + stats + GDPR 0x00 wipe */
+    {
+        ScarQw4ToolOpts opts3;
+        scar_qw4_tool_opts_init(&opts3);
+        opts3.model_path       = p_model;
+        opts3.bpe_path         = p_bpe;
+        opts3.uscar_path       = p_uscar3;
+        opts3.uscar_create     = 1;
+        opts3.cfg.ring_len     = 24u; /* >= SCAR_QW4_RING_ATTN_MIN_AGE (16) so ring tokens accumulate non-local Q15 salience */
+        opts3.cfg.biorth_slots = 4u;
+        opts3.cfg.sink_len     = 2u;
+        opts3.cfg.surp_thresh  = 0.0f;
+        if (scar_qw4_tool_open_engine("scar-qw4-serve:", &opts3, &te3) != 0) goto cleanup;
+
+        ServeState st3;
+        memset(&st3, 0, sizeof(st3));
+        st3.ops                = te3.ops;
+        (void)st3.ops.get_info(st3.ops.ctx, &st3.info);
+        st3.bpe                = st3.ops.get_bpe(st3.ops.ctx);
+        st3.cache              = NULL;
+        st3.model_name         = "qwen4-selftest";
+        st3.default_max_tokens = 16u;
+        st3.max_body_bytes     = 65536u;
+        st3.base_inv_temp      = 1.0f;
+        st3.base_vacuum_kappa  = 0.0f;
+        st3.base_anti_loop     = 0.0f;
+        st3.init_state_bytes   = st3.ops.state_bytes(st3.ops.ctx);
+        st3.auto_rrr_drain     = 1;
+
+        ok = serve_selftest_run_phase(lfd, port, &st3, 3);
+    }
 
 cleanup:
     if (lfd >= 0) close(lfd);
@@ -1902,13 +2022,15 @@ cleanup:
         (void)scar_qw4_prefix_cache_purge(cache, 0, 0, 0ULL, 0ULL);
         scar_qw4_prefix_cache_destroy(cache);
     }
+    scar_qw4_tool_close_engine(&te3);
     scar_qw4_tool_close_engine(&te);
     (void)rmdir(p_sdir);
     (void)unlink(p_model);
     (void)unlink(p_bpe);
     (void)unlink(p_uscar);
+    (void)unlink(p_uscar3);
     if (!ok) return 1;
-    printf("[scar-qw4-serve] --self-test PASS (HTTP/1.1 + SSE + SCARQW4P warm-restart disk hit + GDPR <1ms wipe + fail-closed)\n");
+    printf("[scar-qw4-serve] --self-test PASS (HTTP/1.1 + SSE + SCARQW4P warm-restart disk hit + auto-RRR drain + GDPR <1ms wipe + fail-closed)\n");
     return 0;
 }
 

@@ -2426,7 +2426,6 @@ SCAR_DEV void qw4_cu_biorth_cholesky_rebuild_256(
 ) {
     int warp = (int)(tid >> 5);
     int lane = (int)(tid & 31u);
-    __shared__ double s_tmp[SCAR_QW4_MAX_BIORTH_SLOTS];
     __shared__ uint32_t s_chol_ok;
 
     if (tid == 0u) s_chol_ok = 1u;
@@ -2474,7 +2473,7 @@ SCAR_DEV void qw4_cu_biorth_cholesky_rebuild_256(
                     sum += ljk * ljk;
                 }
                 double diag = L_h[(size_t)j * (size_t)M + (size_t)j] - sum;
-                if (!scar_isfinite_f64(diag) || !(diag > 1.0e-12)) {
+                if (!scar_isfinite_f64(diag) || !(diag > SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F64)) {
                     s_chol_ok = 0u;
                 } else {
                     L_h[(size_t)j * (size_t)M + (size_t)j] = sqrt(diag);
@@ -2507,39 +2506,46 @@ SCAR_DEV void qw4_cu_biorth_cholesky_rebuild_256(
         return;
     }
 
-    /* Invert L * L^T column-by-column -> ginv_h[M x bmax] (validating FP64->FP32 finitude) */
+    /* Parallel column-by-column TRSM: invert L * L^T -> ginv_h[M x bmax] across all 256 threads (zero s_tmp SMEM!) */
+    uint32_t local_bad = 0u;
     #pragma unroll 1
-    for (uint32_t col = 0u; col < M; ++col) {
-        if (tid == 0u) {
-            for (uint32_t i = 0u; i < M; ++i) s_tmp[i] = 0.0;
-            s_tmp[col] = 1.0 / L_h[(size_t)col * (size_t)M + (size_t)col];
-            for (uint32_t i = col + 1u; i < M; ++i) {
-                double sum = 0.0;
-                for (uint32_t k = col; k < i; ++k) sum += L_h[(size_t)i * (size_t)M + (size_t)k] * s_tmp[k];
-                s_tmp[i] = -sum / L_h[(size_t)i * (size_t)M + (size_t)i];
-            }
-            for (int ii = (int)M - 1; ii >= 0; --ii) {
-                uint32_t i = (uint32_t)ii;
-                double sum = s_tmp[i];
-                for (uint32_t k = i + 1u; k < M; ++k) sum -= L_h[(size_t)k * (size_t)M + (size_t)i] * s_tmp[k];
-                double val = sum / L_h[(size_t)i * (size_t)M + (size_t)i];
-                if (!scar_isfinite_f64(val) || !scar_core_isfinite_f32((float)val)) {
-                    s_chol_ok = 0u;
-                    break;
-                }
-                s_tmp[i] = val;
-            }
+    for (uint32_t col = tid; col < M; col += 256u) {
+        double y0 = 1.0 / L_h[(size_t)col * (size_t)M + (size_t)col];
+        if (!scar_isfinite_f64(y0) || !scar_core_isfinite_f32((float)y0)) {
+            local_bad = 1u;
+            break;
         }
-        __syncthreads();
-        chol_ok = s_chol_ok;
-        if (chol_ok == 0u) break;
-        for (uint32_t i = tid; i < M; i += 256u) {
-            ginv_h[(size_t)i * (size_t)bmax + (size_t)col] = (float)s_tmp[i];
+        ginv_h[(size_t)col * (size_t)bmax + (size_t)col] = (float)y0;
+        for (uint32_t i = col + 1u; i < M; ++i) {
+            double sum = 0.0;
+            for (uint32_t k = col; k < i; ++k) {
+                sum += L_h[(size_t)i * (size_t)M + (size_t)k] * (double)ginv_h[(size_t)k * (size_t)bmax + (size_t)col];
+            }
+            double yv = -sum / L_h[(size_t)i * (size_t)M + (size_t)i];
+            if (!scar_isfinite_f64(yv) || !scar_core_isfinite_f32((float)yv)) {
+                local_bad = 1u;
+                break;
+            }
+            ginv_h[(size_t)i * (size_t)bmax + (size_t)col] = (float)yv;
         }
-        __syncthreads();
+        if (local_bad != 0u) break;
+        for (int ii = (int)M - 1; ii >= 0; --ii) {
+            uint32_t i = (uint32_t)ii;
+            double sum = (i < col) ? 0.0 : (double)ginv_h[(size_t)i * (size_t)bmax + (size_t)col];
+            for (uint32_t k = i + 1u; k < M; ++k) {
+                sum -= L_h[(size_t)k * (size_t)M + (size_t)i] * (double)ginv_h[(size_t)k * (size_t)bmax + (size_t)col];
+            }
+            double val = sum / L_h[(size_t)i * (size_t)M + (size_t)i];
+            if (!scar_isfinite_f64(val) || !scar_core_isfinite_f32((float)val)) {
+                local_bad = 1u;
+                break;
+            }
+            ginv_h[(size_t)i * (size_t)bmax + (size_t)col] = (float)val;
+        }
+        if (local_bad != 0u) break;
     }
-
-    if (chol_ok == 0u) {
+    uint32_t any_bad = scar_dev_coop256_reduce_max_u32(local_bad, warp, lane);
+    if (any_bad != 0u) {
         qw4_cu_biorth_fail_closed_256(bk_h, bp_h, uloo_h, M, hd, out_ginv_valid, out_ginv_writes, tid);
         return;
     }
@@ -2609,15 +2615,12 @@ __global__ void k_qw4_scache_mh_biorth_update(
     __shared__ double   s_r[SCAR_QW4_MAX_BIORTH_SLOTS];
     __shared__ uint32_t s_plan[9]; /* slot, new_cnt, dw, drain_slot, ev_birth, as_uint(ev_score), as_uint(s_eff), wb_ok, d_cnt */
 
-    /* 1. Flush non-local attention reinforcement into bsal_h */
+    /* 1. Flush non-local attention reinforcement into bsal_h (canonical Step 2C helper: CPU == Metal == CUDA) */
     if (bc > 0u) {
         for (uint32_t m = tid; m < bc; m += 256u) {
             uint32_t aq = ba_h[m];
             if (aq > 0u) {
-                float add_s = scar_core_qw4_attn_sat_sal_f32(aq, gqa_rep);
-                float ns = scar_dev_sanitize(bsal_h[m]) + add_s;
-                if (!scar_core_isfinite_f32(ns) || ns > SCAR_QW4_BIORTH_SAL_CAP_F32) ns = SCAR_QW4_BIORTH_SAL_CAP_F32;
-                bsal_h[m] = ns;
+                bsal_h[m] = scar_core_qw4_biorth_recall_boost_f32(bsal_h[m], aq, gqa_rep);
                 ba_h[m]   = 0u;
             }
         }
@@ -2870,8 +2873,9 @@ __global__ void k_qw4_scache_mh_biorth_update(
             }
         } else {
             /* In-place rank-2 symmetric replacement of row/col `slot` via 2 sequential rank-1 Sherman-Morrison steps */
-            double g_ss = (double)ginv_h[(size_t)slot * (size_t)bmax + (size_t)slot];
-            if (!scar_isfinite_f64(g_ss) || !(g_ss > 1.0e-12)) {
+            float g_ss_f32 = ginv_h[(size_t)slot * (size_t)bmax + (size_t)slot];
+            double g_ss = (double)g_ss_f32;
+            if (!scar_isfinite_f64(g_ss) || !scar_core_qw4_biorth_woodbury_diag_ok_f32(g_ss_f32, lam_new)) {
                 wb_ok = 0;
             } else {
                 /* Step 1: Downdate old row/col `slot` -> restore G^{-1}_{-slot} in s_w / ginv */

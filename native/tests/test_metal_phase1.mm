@@ -8190,8 +8190,8 @@ int main(void) {
                         {
                             ScarQw4EngineConfig d1_cfg;
                             scar_qw4_default_engine_config(&d1_cfg);
-                            d1_cfg.ring_len     = 8u;
-                            d1_cfg.biorth_slots = 4u;
+                            d1_cfg.ring_len     = 24u; /* >= SCAR_QW4_RING_ATTN_MIN_AGE (16) for realistic Q15 salience */
+                            d1_cfg.biorth_slots = 16u; /* Realistic Gram competition vs hd=64 so Biorth slots churn under T=2048 */
                             d1_cfg.sink_len     = 2u;
                             d1_cfg.surp_thresh  = 0.0f;
                             ScarQw4ModelInfo info_d1;
@@ -8232,24 +8232,49 @@ int main(void) {
                                      mm_w.batch_uscar_hits == 0ULL && mm_w.delta_bytes == 0);
                                 /* Zero-Sync GPU Biorth -> sc_drain_buf/sc_drain_meta -> uscar_drain_biorth */
                                 bool step_drain = step_wipe;
+                                int d1_rc = -99, d2_rc = -99;
+                                uint32_t dr_cnt = 0u, dr_cnt2 = 0u;
                                 if (step_drain) {
-                                    uint32_t d_seq[48];
-                                    for (uint32_t i = 0u; i < 48u; ++i) d_seq[i] = 2u + ((i * 7u) % 60u);
+                                    uint32_t d_seq[96];
+                                    for (uint32_t i = 0u; i < 96u; ++i) d_seq[i] = 2u + ((i * 7u) % 100u);
                                     ScarQw4StepMetrics md_m;
-                                    uint32_t dr_cnt = 0u; uint64_t dr_hash = 0ULL;
+                                    uint64_t dr_hash = 0ULL;
+                                    if (scar_qw4_metal_reset_state(md1) == 0 &&
+                                        scar_qw4_metal_prefill_tokens(md1, d_seq, 96u, SCAR_QW4_STEP_SKIP_READOUT, nullptr, &md_m) == 0 &&
+                                        md_m.delta_bytes == 0) {
+                                        d1_rc = scar_qw4_metal_uscar_drain_biorth(md1, 1u, &dr_cnt, &dr_hash);
+                                    }
                                     step_drain =
-                                        (scar_qw4_metal_reset_state(md1) == 0 &&
-                                         scar_qw4_metal_prefill_tokens(md1, d_seq, 48u, SCAR_QW4_STEP_SKIP_READOUT, nullptr, &md_m) == 0 &&
-                                         md_m.delta_bytes == 0 &&
-                                         scar_qw4_metal_uscar_drain_biorth(md1, 1u, &dr_cnt, &dr_hash) == 1 &&
-                                         dr_cnt >= 1u &&
+                                        (d1_rc == 1 && dr_cnt >= 1u &&
                                          (dr_hash & SCAR_QW4_RRR_DRAIN_HASH_MASK) == SCAR_QW4_RRR_DRAIN_HASH_BASE &&
-                                         scar_qw4_metal_uscar_get_stats(md1, &ust2) == 0 && ust2.active_cartridges == 1u);
+                                         scar_qw4_metal_uscar_get_stats(md1, &ust2) == 0 && ust2.active_cartridges == 1u &&
+                                         scar_qw4_metal_gdpr_wipe_0x00(md1, dr_hash) == 0);
+                                    /* Step 2C: T=2048 Metal long-horizon drain saturation (>= SCAR_QW4_RRR_DRAIN_MIN_BATCH) + GDPR wipe */
+                                    if (step_drain) {
+                                        uint32_t seq2k[2048];
+                                        for (uint32_t i = 0u; i < 2048u; ++i) {
+                                            uint64_t h = scar_core_splitmix64((uint64_t)(i + 1u) * 0x9E3779B97F4A7C15ULL);
+                                            seq2k[i] = 2u + (uint32_t)(h % 100u);
+                                        }
+                                        ScarQw4StepMetrics md_2k;
+                                        uint64_t dr_hash2 = 0ULL;
+                                        if (scar_qw4_metal_reset_state(md1) == 0 &&
+                                            scar_qw4_metal_prefill_tokens(md1, seq2k, 2048u, SCAR_QW4_STEP_SKIP_READOUT, nullptr, &md_2k) == 0 &&
+                                            md_2k.delta_bytes == 0) {
+                                            d2_rc = scar_qw4_metal_uscar_drain_biorth(md1, SCAR_QW4_RRR_DRAIN_MIN_BATCH, &dr_cnt2, &dr_hash2);
+                                        }
+                                        step_drain =
+                                            (d2_rc == 1 && dr_cnt2 >= SCAR_QW4_RRR_DRAIN_MIN_BATCH &&
+                                             (dr_hash2 & SCAR_QW4_RRR_DRAIN_HASH_MASK) == SCAR_QW4_RRR_DRAIN_HASH_BASE &&
+                                             scar_qw4_metal_gdpr_wipe_0x00(md1, dr_hash2) == 0 &&
+                                             scar_qw4_metal_uscar_get_stats(md1, &ust2) == 0 && ust2.active_cartridges == 0u);
+                                    }
                                 }
                                 waved1_ok = step_drain;
                                 if (!waved1_ok) {
-                                    fprintf(stderr, "  [Gate 27p Wave D1 Metal detail] rem=%d mute=%d hit=%d wipe=%d drain=%d\n",
-                                            step_rem?1:0, step_mute?1:0, step_hit?1:0, step_wipe?1:0, step_drain?1:0);
+                                    fprintf(stderr, "  [Gate 27p Wave D1 Metal detail] rem=%d mute=%d hit=%d wipe=%d drain=%d d1=(%d,%u) d2=(%d,%u)\n",
+                                            step_rem?1:0, step_mute?1:0, step_hit?1:0, step_wipe?1:0, step_drain?1:0,
+                                            d1_rc, dr_cnt, d2_rc, dr_cnt2);
                                 }
                                 scar_qw4_metal_close(md1);
                             }

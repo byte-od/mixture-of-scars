@@ -2973,6 +2973,32 @@ SCAR_M2E_FN float scar_core_qw4_attn_sat_sal_f32(SCAR_M2E_U32 q15_sum, SCAR_M2E_
     return 0.80f + 0.55f * (a / (a + 1.0f));
 }
 
+/* Step 2C DRY: Law-7 fail-closed BiorthogonalDualWheel recall salience reinforcement (C99 == Metal MSL == CUDA).
+ * Sanitizes bsal into [+0.0f, SCAR_QW4_BIORTH_SAL_CAP_F32] first so NaN/-Inf cannot promote to immortal cap. */
+SCAR_M2E_FN float scar_core_qw4_biorth_recall_boost_f32(
+    float bsal,
+    SCAR_M2E_U32 qh_acc,
+    SCAR_M2E_U32 gqa_rep
+) {
+    float base = 0.0f;
+    if (scar_core_isfinite_f32(bsal)) {
+        if (bsal > SCAR_QW4_BIORTH_SAL_CAP_F32) base = SCAR_QW4_BIORTH_SAL_CAP_F32;
+        else if (bsal > 0.0f) base = bsal;
+    } else if (bsal > 0.0f) {
+        base = SCAR_QW4_BIORTH_SAL_CAP_F32;
+    }
+    if (qh_acc == (SCAR_M2E_U32)0u || gqa_rep == (SCAR_M2E_U32)0u) return base;
+    SCAR_M2E_U32 unit = scar_core_qw4_q15_unit_u32(gqa_rep);
+    if (unit == (SCAR_M2E_U32)0u) return base;
+    float den = (float)unit * (float)gqa_rep;
+    if (!scar_core_isfinite_f32(den) || !(den > 0.0f)) return base;
+    float boost = SCAR_QW4_BIORTH_RECALL_BOOST_F32 * ((float)qh_acc / den);
+    if (!scar_core_isfinite_f32(boost) || !(boost > 0.0f)) return base;
+    float ns = base + boost;
+    if (!scar_core_isfinite_f32(ns) || ns > SCAR_QW4_BIORTH_SAL_CAP_F32) ns = SCAR_QW4_BIORTH_SAL_CAP_F32;
+    return ns;
+}
+
 /* Wave L1: Geometric-first base salience combining non-local attention [0.80,1.35] with WY value surprise [0.60,1.00]. */
 SCAR_M2E_FN float scar_core_qw4_biorth_base_sal_f32(float s_attn, float surp) {
     float sa = scar_core_isfinite_f32(s_attn) ? s_attn : 0.80f;

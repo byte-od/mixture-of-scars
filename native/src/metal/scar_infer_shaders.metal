@@ -11428,7 +11428,6 @@ kernel void k_qw4_scache_mh_biorth_update(
     uint gqa_rep = max(n_q / n_kv, 1u);
     uint rl      = min(max(sp.ring_len, 1u), SCAR_QW4_MAX_RING_LEN);
     uint bmax    = min(max(sp.biorth_slots, 1u), SCAR_QW4_MAX_BIORTH_SLOTS);
-    uint q15_unit = scar_core_qw4_q15_unit_u32(gqa_rep);
     uint meta_h  = SCAR_QW4_SC_META_HDR_LEN + SCAR_QW4_SC_META_PER_KV * hkv;
     uint bc      = min(d_sc_meta[meta_h + SCAR_QW4_SC_META_KV_BCNT_OFF], bmax);
 
@@ -11472,13 +11471,10 @@ kernel void k_qw4_scache_mh_biorth_update(
 
     /* 1. Drain previous step's Biorth Q15 recall hits into salience for this KV head */
     if (bc > 0u) {
-        float q15_inv_den = 1.0f / (float(q15_unit) * float(gqa_rep));
         for (uint m = tid; m < bc; m += tg_size) {
             uint qh_acc = ba_h[m];
             if (qh_acc > 0u) {
-                float ns = bsal_h[m] + SCAR_QW4_BIORTH_RECALL_BOOST_F32 * (float(qh_acc) * q15_inv_den);
-                if (!scar_core_isfinite_f32(ns) || ns > SCAR_QW4_BIORTH_SAL_CAP_F32) ns = SCAR_QW4_BIORTH_SAL_CAP_F32;
-                bsal_h[m] = ns;
+                bsal_h[m] = scar_core_qw4_biorth_recall_boost_f32(bsal_h[m], qh_acc, gqa_rep);
                 ba_h[m] = 0u;
             }
         }

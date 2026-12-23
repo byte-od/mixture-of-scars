@@ -456,7 +456,7 @@ int scar_qw4_gqa_lift_kv_to_d_f32(
     float* out_q_d,
     float* out_y_d
 );
-/* Wave D1 DRY: Single-source Biorth drain ring -> .uscar v2 Online RRR helper shared by CPU & Metal.
+/* Wave D1 DRY: Single-source Biorth drain ring -> .uscar v2 Online RRR helper shared by CPU, Metal & CUDA.
  * Returns 1 if minted, 0 if below min_batch or benign skip (all slots zero/full store), -1 on error. */
 int scar_qw4_drain_biorth_ring_to_uscar(
     ScarMmapView* uscar_mm,
