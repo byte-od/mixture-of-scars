@@ -597,14 +597,15 @@ int scar_qw4_state_validate_buf(
 #define SCAR_QW4_PREFIX_CACHE_MAX_TOKENS 65536u
 #define SCAR_QW4_DISK_PREFIX_MAGIC       "SCARQW4P"
 #define SCAR_QW4_DISK_PREFIX_VERSION     1u
+#define SCAR_QW4_DISK_PREFIX_VERSION_V2  2u /* Wave 2D-1: pairs (tokens_le[4*n] || route_ids[n]) with SCARQW4S v2 */
 
 typedef struct {
     char     magic[8];          /* "SCARQW4P" (off 0) */
-    uint32_t version;           /* 1 (off 8) */
-    uint32_t tokens_crc32;      /* CRC32 over raw LE uint32_t tokens[0..n_tokens-1] (off 12) */
+    uint32_t version;           /* 1 (SCARQW4S v1) or 2 (tokens+route_ids + SCARQW4S v2) (off 8) */
+    uint32_t tokens_crc32;      /* CRC32 over raw key bytes: 4*n (v1) or 5*n (v2: tokens_le||route_ids) (off 12) */
     uint32_t n_tokens;          /* 1..SCAR_QW4_PREFIX_CACHE_MAX_TOKENS (off 16) */
-    uint32_t snap_offset;       /* Exact 64B-aligned offset of embedded SCARQW4S v1 payload (off 20) */
-    uint64_t tok_hash;          /* scar_hash_bytes_fnv1a64(tokens_le, n_tokens*4) (off 24) */
+    uint32_t snap_offset;       /* Exact 64B-aligned offset of embedded SCARQW4S v1/v2 payload (off 20) */
+    uint64_t tok_hash;          /* scar_hash_bytes_fnv1a64 over key bytes [64..64+key_bytes) (off 24) */
     uint64_t model_geom_hash;   /* Matches inner SCARQW4S model_geom_hash (off 32) */
     uint64_t uscar_fingerprint; /* 0 if detached; live uscar_v2_compute_state_fingerprint (off 40) */
     uint64_t snap_len;          /* Exact inner SCARQW4S total_bytes (64B-aligned) (off 48) */
@@ -613,7 +614,19 @@ typedef struct {
 } ScarQw4DiskPrefixHeaderV1;
 typedef char scar_assert_qw4_disk_pfx_hdr_64b[(sizeof(ScarQw4DiskPrefixHeaderV1) == 64) ? 1 : -1];
 
+size_t scar_qw4_disk_prefix_calc_total_bytes_ex(uint32_t n_tokens, int has_routes, size_t snap_len);
 size_t scar_qw4_disk_prefix_calc_total_bytes(uint32_t n_tokens, size_t snap_len);
+int    scar_qw4_disk_prefix_pack_buf_ex(
+    const uint32_t* tokens,
+    const uint8_t* route_ids_opt,
+    uint32_t n_tokens,
+    const uint8_t* snap_buf,
+    size_t snap_len,
+    uint64_t uscar_fingerprint,
+    uint8_t* dst,
+    size_t dst_cap,
+    size_t* out_written
+);
 int    scar_qw4_disk_prefix_pack_buf(
     const uint32_t* tokens,
     uint32_t n_tokens,

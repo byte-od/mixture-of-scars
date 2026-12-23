@@ -318,7 +318,8 @@ static void qw4_print_usage(void) {
         "  --prompt <utf8>          Prompt text (encoded via SCARBPE1 or byte fallback)\n"
         "  --prompt-tokens <csv>    Explicit comma-separated uint32 token IDs\n"
         "  --max-tokens <u32>       Maximum tokens to generate (default: 16)\n"
-        "  --ring-len <u32>         SCache SlidingRing capacity in [4,512] (default: 512)\n"
+        "  --ring-len <u32>         SCache SlidingRing capacity in [4,2048] (default: 512)\n"
+        "  --ring-profile <mode>    ScarRingBank profile: single|think|agent (default: single)\n"
         "  --biorth-slots <u32>     Per-KV-head BiorthogonalDualWheel slots in [4,256] (default: 256)\n"
         "  --sink-len <u32>         Pinned attention sink slots in [0,8] (default: 4)\n"
         "  --temp <f32>             Non-negative Tsallis-1.5 temperature (0 => inv_temp=16, default: 1.0)\n"
@@ -627,15 +628,29 @@ int main(int argc, char** argv) {
 
         uint32_t cur_tok = last_m.chosen_token;
         uint32_t cur_vac = last_m.is_vacuum;
+        ScarQw4RingBankRoles infer_roles;
+        scar_qw4_ring_bank_roles(info.num_ring_banks, info.ring_banks, &infer_roles);
+        ScarQw4LiveThinkRouter infer_think_rt;
+        scar_qw4_live_think_router_init(&infer_think_rt, &infer_roles, (bpe != NULL) ? 1 : 0);
+        if (bpe != NULL && infer_roles.think_bank != SCAR_QW4_BANK_NONE && prompt_str != NULL) {
+            /* Sync router directly over an unclosed assistant header tail (preserves partial tag_hold/utf8_hold) */
+            const char* marker = "<|im_start|>assistant\n";
+            const char* tail = NULL;
+            for (const char* p = prompt_str; (p = strstr(p, marker)) != NULL; p += 22) tail = p + 22;
+            if (tail != NULL && tail[0] != '\0' && strstr(tail, "<|im_end|>") == NULL) {
+                (void)scar_qw4_live_think_router_advance(&infer_think_rt, (const uint8_t*)tail, strlen(tail), NULL);
+                infer_think_rt.live_think_touched = 0u; /* Prompt prefill wrote to Bank 0, not ThinkRing */
+            }
+        }
         for (uint32_t g = 0u; g < max_tokens; ++g) {
             if (cur_vac != 0u || cur_tok == SCAR_QW4_VACUUM_TOKEN_SENTINEL) {
                 printf(" <VACUUM:0xFFFFFFFF>");
                 (void)fflush(stdout);
                 break;
             }
+            const uint8_t* ptr = NULL;
+            uint32_t tlen = 0u;
             if (bpe != NULL) {
-                const uint8_t* ptr = NULL;
-                uint32_t tlen = 0u;
                 if (scar_bpe_token_bytes(bpe, cur_tok, &ptr, &tlen) == 0 && ptr != NULL) {
                     (void)fwrite(ptr, 1u, tlen, stdout);
                     if (gen_audit_len < sizeof(gen_audit)) {
@@ -657,7 +672,8 @@ int main(int argc, char** argv) {
                 }
             }
             if (g + 1u < max_tokens) {
-                if (te.ops.step_token_ex(te.ops.ctx, cur_tok, 0u, NULL, &last_m) != 0) {
+                if (scar_qw4_live_think_router_step_token(&infer_think_rt, &te.ops, cur_tok, ptr, (size_t)tlen, &last_m) != 0) {
+                    scar_qw4_live_think_router_wipe_ephemeral(&infer_think_rt, &te.ops);
                     free(prompt_ids);
                     exit_code = 1;
                     goto done;
@@ -666,6 +682,7 @@ int main(int argc, char** argv) {
                 cur_vac = last_m.is_vacuum;
             }
         }
+        scar_qw4_live_think_router_wipe_ephemeral(&infer_think_rt, &te.ops);
         uint32_t lcs_prompt = (prompt_audit_len > 0u && gen_audit_len > 0u)
             ? scar_forensic_longest_common_substring_c99(prompt_audit, prompt_audit_len, gen_audit, gen_audit_len)
             : 0u;

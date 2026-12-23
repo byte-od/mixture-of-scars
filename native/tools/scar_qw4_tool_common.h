@@ -33,6 +33,7 @@ typedef struct {
     const char*         load_state_path;
     const char*         save_state_path;
     ScarQw4EngineConfig cfg;
+    ScarQw4RingProfile  ring_profile;
     float               temp;
     int                 do_self_test;
     int                 uscar_create;
@@ -148,6 +149,14 @@ static inline int scar_qw4_tool_parse_common_opt(
             return -1;
         }
         return 1;
+    } else if (strcmp(a, "--ring-profile") == 0) {
+        if (++(*io_idx) >= argc ||
+            scar_qw4_parse_ring_profile_str(argv[*io_idx], &o->ring_profile) != 0) {
+            fprintf(stderr, "%s --ring-profile must be single|think|agent (got '%s')\n",
+                    prog_tag, (*io_idx < argc) ? argv[*io_idx] : "(missing)");
+            return -1;
+        }
+        return 1;
     }
     return 0;
 }
@@ -189,6 +198,13 @@ static inline int scar_qw4_tool_open_engine(
 ) {
     memset(out_te, 0, sizeof(*out_te));
     ScarQw4EngineConfig cfg = o->cfg;
+    if (o->ring_profile != SCAR_QW4_RING_PROFILE_SINGLE) {
+        if (scar_qw4_apply_ring_profile(&cfg, o->ring_profile) != 0) {
+            fprintf(stderr, "%s --ring-profile incompatible with --ring-len=%u / --sink-len=%u\n",
+                    prog_tag, cfg.ring_len, cfg.sink_len);
+            return -1;
+        }
+    }
     cfg.inv_temp = scar_qw4_map_temp_to_tsallis_inv_temp(o->temp);
     if (scar_qw4_validate_engine_config(&cfg, &cfg) != 0) {
         fprintf(stderr, "%s invalid engine configuration (check --ring-len/--sink-len/--temp)\n", prog_tag);

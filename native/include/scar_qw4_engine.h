@@ -165,6 +165,162 @@ static inline int scar_qw4_validate_bank_clear_mask(uint32_t bank_mask, uint32_t
     return ((bank_mask & ~valid_mask) != 0u) ? -1 : 0;
 }
 
+/* Wave 2D-1 DRY: Single-source ScarRingBank profile presets & structural bank-role resolver.
+ *   SINGLE (K=1): [0: Ctx(PROMOTE)] — verbatim SCARQW4S v1 + SCARQW4P v1 (0.0-ULP default).
+ *   THINK  (K=2): [0: Ctx(PROMOTE, 75%), 1: Think(EPHEMERAL, 25%)].
+ *   AGENT  (K=3): [0: Ctx(PROMOTE, 50%), 1: Tool(PROMOTE, 25%), 2: Think(EPHEMERAL, 25%)]. */
+#define SCAR_QW4_BANK_NONE 0xFFu
+
+typedef enum {
+    SCAR_QW4_RING_PROFILE_SINGLE = 0,
+    SCAR_QW4_RING_PROFILE_THINK  = 1,
+    SCAR_QW4_RING_PROFILE_AGENT  = 2
+} ScarQw4RingProfile;
+
+typedef struct {
+    uint8_t ctx_bank;
+    uint8_t tool_bank;
+    uint8_t think_bank;
+    uint8_t pad0;
+} ScarQw4RingBankRoles;
+
+static inline int scar_qw4_parse_ring_profile_str(const char* s, ScarQw4RingProfile* out_profile) {
+    if (s == NULL || out_profile == NULL) return -1;
+    if (strcmp(s, "single") == 0) { *out_profile = SCAR_QW4_RING_PROFILE_SINGLE; return 0; }
+    if (strcmp(s, "think")  == 0) { *out_profile = SCAR_QW4_RING_PROFILE_THINK;  return 0; }
+    if (strcmp(s, "agent")  == 0) { *out_profile = SCAR_QW4_RING_PROFILE_AGENT;  return 0; }
+    return -1;
+}
+
+static inline int scar_qw4_apply_ring_profile(ScarQw4EngineConfig* cfg, ScarQw4RingProfile profile) {
+    if (cfg == NULL) return -1;
+    if (profile == SCAR_QW4_RING_PROFILE_SINGLE) {
+        memset(cfg->ring_banks, 0, sizeof(cfg->ring_banks));
+        cfg->num_ring_banks = 0u; /* Canonical K=1 materialized by scar_qw4_validate_engine_config */
+        return 0;
+    }
+    uint32_t k = 0u;
+    uint32_t w[3]   = { 0u, 0u, 0u };
+    uint32_t pol[3] = { 0u, 0u, 0u };
+    if (profile == SCAR_QW4_RING_PROFILE_THINK) {
+        k = 2u;
+        w[0] = 3u; w[1] = 1u;
+        pol[0] = SCAR_QW4_BANK_PROMOTE;
+        pol[1] = SCAR_QW4_BANK_EPHEMERAL;
+    } else if (profile == SCAR_QW4_RING_PROFILE_AGENT) {
+        k = 3u;
+        w[0] = 4u; w[1] = 2u; w[2] = 2u;
+        pol[0] = SCAR_QW4_BANK_PROMOTE;
+        pol[1] = SCAR_QW4_BANK_PROMOTE;
+        pol[2] = SCAR_QW4_BANK_EPHEMERAL;
+    } else {
+        return -1;
+    }
+    if (cfg->ring_len < SCAR_QW4_MIN_RING_LEN || cfg->ring_len > SCAR_QW4_MAX_RING_LEN ||
+        cfg->sink_len > SCAR_QW4_MAX_SINK_LEN || cfg->sink_len > cfg->ring_len) {
+        return -1;
+    }
+    uint32_t min_c[3];
+    min_c[0] = (cfg->sink_len > SCAR_QW4_MIN_RING_LEN) ? cfg->sink_len : SCAR_QW4_MIN_RING_LEN;
+    for (uint32_t b = 1u; b < k; ++b) min_c[b] = SCAR_QW4_MIN_RING_LEN;
+    const uint32_t sum_min = min_c[0] + (k - 1u) * SCAR_QW4_MIN_RING_LEN;
+    if (cfg->ring_len < sum_min) return -1;
+
+    uint32_t sum_w = 0u;
+    for (uint32_t b = 0u; b < k; ++b) sum_w += w[b];
+    uint32_t cap[3] = { 0u, 0u, 0u };
+    uint32_t sum_c  = 0u;
+    for (uint32_t b = 0u; b < k; ++b) {
+        uint32_t c = (uint32_t)(((uint64_t)cfg->ring_len * (uint64_t)w[b]) / (uint64_t)sum_w);
+        if (c < min_c[b]) c = min_c[b];
+        cap[b] = c;
+        sum_c += c;
+    }
+    while (sum_c > cfg->ring_len) {
+        uint32_t best = 0u, best_slack = 0u;
+        for (uint32_t b = 0u; b < k; ++b) {
+            uint32_t sl = cap[b] - min_c[b];
+            if (sl > best_slack) { best_slack = sl; best = b; }
+        }
+        if (best_slack == 0u) return -1;
+        cap[best] -= 1u;
+        sum_c     -= 1u;
+    }
+    if (sum_c < cfg->ring_len) cap[0] += (cfg->ring_len - sum_c);
+
+    ScarQw4RingBankSpec tmp_banks[SCAR_QW4_MAX_RING_BANKS];
+    memset(tmp_banks, 0, sizeof(tmp_banks));
+    uint32_t off = 0u;
+    for (uint32_t b = 0u; b < k; ++b) {
+        tmp_banks[b].offset       = off;
+        tmp_banks[b].cap          = cap[b];
+        tmp_banks[b].policy_flags = pol[b];
+        tmp_banks[b].pad0         = 0u;
+        off += cap[b];
+    }
+    if (scar_qw4_validate_ring_banks(tmp_banks, k, cfg->ring_len, cfg->sink_len,
+                                     SCAR_QW4_BANK_ACTIVE_MASK, NULL, NULL, NULL) != 0) {
+        return -1;
+    }
+    memcpy(cfg->ring_banks, tmp_banks, sizeof(tmp_banks));
+    cfg->num_ring_banks = k;
+    return 0;
+}
+
+/* Wave 2D-1 DRY: Single-source fail-closed validator for per-token route_ids[] across PrefixCache,
+ * prefill, post-turn capture, and SCARQW4P v2 containers. Enforces (K==1 <=> route_ids==NULL),
+ * every r < num_banks, and zero EPHEMERAL prefill/cached routes. */
+static inline int scar_qw4_validate_route_ids(
+    const uint8_t* route_ids_opt,
+    uint32_t n_tokens,
+    uint32_t num_banks,
+    const ScarQw4RingBankSpec* banks_opt
+) {
+    if (num_banks <= 1u) return (route_ids_opt == NULL) ? 0 : -1;
+    if (num_banks > SCAR_QW4_MAX_RING_BANKS || banks_opt == NULL || route_ids_opt == NULL) return -1;
+    for (uint32_t i = 0u; i < n_tokens; ++i) {
+        uint8_t r = route_ids_opt[i];
+        if ((uint32_t)r >= num_banks || (banks_opt[r].policy_flags & SCAR_QW4_BANK_EPHEMERAL) != 0u) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
+static inline void scar_qw4_ring_bank_roles(
+    uint32_t num_banks,
+    const ScarQw4RingBankSpec* banks,
+    ScarQw4RingBankRoles* out_roles
+) {
+    if (out_roles == NULL) return;
+    out_roles->ctx_bank   = 0u;
+    out_roles->tool_bank  = SCAR_QW4_BANK_NONE;
+    out_roles->think_bank = SCAR_QW4_BANK_NONE;
+    out_roles->pad0       = 0u;
+    if (banks == NULL || num_banks < 2u || num_banks > SCAR_QW4_MAX_RING_BANKS) return;
+    for (uint32_t b = 1u; b < num_banks; ++b) {
+        if ((banks[b].policy_flags & SCAR_QW4_BANK_EPHEMERAL) != 0u) {
+            if (out_roles->think_bank == SCAR_QW4_BANK_NONE) out_roles->think_bank = (uint8_t)b;
+        } else {
+            if (out_roles->tool_bank == SCAR_QW4_BANK_NONE) out_roles->tool_bank = (uint8_t)b;
+        }
+    }
+}
+
+static inline const char* scar_qw4_ring_profile_name_from_banks(
+    uint32_t num_banks,
+    const ScarQw4RingBankSpec* banks
+) {
+    if (num_banks <= 1u || banks == NULL) return "single";
+    if (num_banks == 2u && (banks[1].policy_flags & SCAR_QW4_BANK_EPHEMERAL) != 0u) return "think";
+    if (num_banks == 3u &&
+        (banks[1].policy_flags & SCAR_QW4_BANK_EPHEMERAL) == 0u &&
+        (banks[2].policy_flags & SCAR_QW4_BANK_EPHEMERAL) != 0u) {
+        return "agent";
+    }
+    return "custom";
+}
+
 /* Single-source fail-closed ScarQw4EngineConfig validator (shared by C99 & Apple Metal). */
 static inline int scar_qw4_validate_engine_config(
     const ScarQw4EngineConfig* cfg_opt,

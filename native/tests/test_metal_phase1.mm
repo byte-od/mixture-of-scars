@@ -8386,6 +8386,68 @@ int main(void) {
                                                         scar_isfinite_f64(c_ml) && c_ml > 0.9999);
                                         }
                                     }
+
+                                    /* (3) Wave 2D-1: Metal agent profile (K=3) routed cached prefill + SCARQW4P v2 disk hit parity */
+                                    if (k3_v2_ok) {
+                                        char p_m2d1_dir[512];
+                                        bool m2d1_ok = false;
+                                        if (scar_fmt_tmp_path(p_m2d1_dir, sizeof(p_m2d1_dir), "scar_g27q_2d1_%d", (int)getpid()) == 0) {
+                                            (void)rmdir(p_m2d1_dir);
+                                            ScarQw4BackendOps m_ops = {}, c_ops = {};
+                                            if (scar_qw4_backend_init_metal(me3, &m_ops) == 0 &&
+                                                scar_qw4_backend_init_cpu(ce3, &c_ops) == 0) {
+                                                uint32_t rtoks[28];
+                                                uint8_t  rids[28];
+                                                for (uint32_t i = 0u; i < 28u; ++i) {
+                                                    rtoks[i] = 6u + ((i * 9u) % 90u);
+                                                    rids[i]  = (i >= 10u && i < 20u) ? 1u : 0u;
+                                                }
+                                                ScarQw4PrefixCache* mpc = scar_qw4_prefix_cache_create(4u, 32ULL * 1024ULL * 1024ULL);
+                                                if (mpc != nullptr &&
+                                                    scar_qw4_prefix_cache_attach_disk_dir(
+                                                        mpc, p_m2d1_dir, 4u, 64ULL * 1024ULL * 1024ULL,
+                                                        m_ops.state_geom_hash(m_ops.ctx),
+                                                        m_ops.uscar_fingerprint(m_ops.ctx),
+                                                        m_ops.state_snapshot_bytes(m_ops.ctx)) == 0) {
+                                                    ScarQw4PrefillResult mpf1 = {}, mpf2 = {}, cpf1 = {};
+                                                    if (scar_qw4_cached_prefill_routed(&m_ops, mpc, rtoks, rids, 28u, 10u, 22u, &mpf1) == 0 &&
+                                                        scar_qw4_cached_prefill_routed(&c_ops, nullptr, rtoks, rids, 28u, 0u, 0u, &cpf1) == 0 &&
+                                                        mpf1.last_metrics.delta_bytes == 0) {
+                                                        /* Warm-restart Metal SCARQW4P v2 disk reload */
+                                                        scar_qw4_prefix_cache_destroy(mpc);
+                                                        mpc = scar_qw4_prefix_cache_create(4u, 32ULL * 1024ULL * 1024ULL);
+                                                        ScarQw4PrefixCacheStats mst = {};
+                                                        if (mpc != nullptr &&
+                                                            scar_qw4_prefix_cache_attach_disk_dir(
+                                                                mpc, p_m2d1_dir, 4u, 64ULL * 1024ULL * 1024ULL,
+                                                                m_ops.state_geom_hash(m_ops.ctx),
+                                                                m_ops.uscar_fingerprint(m_ops.ctx),
+                                                                m_ops.state_snapshot_bytes(m_ops.ctx)) == 0 &&
+                                                            scar_qw4_cached_prefill_routed(&m_ops, mpc, rtoks, rids, 28u, 10u, 22u, &mpf2) == 0 &&
+                                                            scar_qw4_prefix_cache_get_stats(mpc, &mst) == 0 &&
+                                                            mst.disk_hits == 1ULL &&
+                                                            mpf2.cached_prefix_tokens == 22u &&
+                                                            mpf2.last_metrics.chosen_token == mpf1.last_metrics.chosen_token &&
+                                                            mpf2.last_metrics.delta_bytes == 0) {
+                                                            std::vector<float> lm_k3(v2d0), lc_k3(v2d0);
+                                                            ScarQw4StepMetrics mm_k3 = {}, cm_k3 = {};
+                                                            if (scar_qw4_metal_step_token_ex(me3, 45u, 0u, lm_k3.data(), &mm_k3) == 0 &&
+                                                                scar_qw4_cpu_step_token_ex(ce3, 45u, 0u, lc_k3.data(), &cm_k3) == 0) {
+                                                                double c2d1 = scar_test_cos_strict_f64(lm_k3.data(), lc_k3.data(), v2d0);
+                                                                m2d1_ok = (scar_isfinite_f64(c2d1) && c2d1 > 0.9999);
+                                                            }
+                                                        }
+                                                    }
+                                                }
+                                                if (mpc != nullptr) {
+                                                    (void)scar_qw4_prefix_cache_purge(mpc, 0, 0, 0ULL, 0ULL);
+                                                    scar_qw4_prefix_cache_destroy(mpc);
+                                                }
+                                            }
+                                            (void)rmdir(p_m2d1_dir);
+                                        }
+                                        if (!m2d1_ok) k3_v2_ok = false;
+                                    }
                                 }
                                 if (me3) scar_qw4_metal_close(me3);
                                 if (ce3) scar_qw4_cpu_close(ce3);

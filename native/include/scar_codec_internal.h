@@ -63,16 +63,31 @@ static inline int scar_range_in_bounds_u64(uint64_t off, uint64_t len, uint64_t 
     return (off <= file_len && len <= (file_len - off)) ? 1 : 0;
 }
 
-/* Single-source FNV-1a 64-bit + splitmix64 byte-slice hash (shared by BPE & converter hash tables) */
-static inline uint64_t scar_hash_bytes_fnv1a64(const uint8_t* p, size_t len) {
+/* Single-source FNV-1a 64-bit + splitmix64 byte-slice hash (pair-safe for zero-copy (tokens, route_ids) keys) */
+static inline uint64_t scar_hash_bytes_fnv1a64_pair(
+    const uint8_t* a,
+    size_t alen,
+    const uint8_t* b,
+    size_t blen
+) {
     uint64_t h = 0xCBF29CE484222325ULL;
-    if (p != NULL) {
-        for (size_t i = 0u; i < len; ++i) {
-            h ^= (uint64_t)p[i];
+    if (a != NULL) {
+        for (size_t i = 0u; i < alen; ++i) {
+            h ^= (uint64_t)a[i];
+            h *= 0x100000001B3ULL;
+        }
+    }
+    if (b != NULL) {
+        for (size_t i = 0u; i < blen; ++i) {
+            h ^= (uint64_t)b[i];
             h *= 0x100000001B3ULL;
         }
     }
     return scar_core_splitmix64(h);
+}
+
+static inline uint64_t scar_hash_bytes_fnv1a64(const uint8_t* p, size_t len) {
+    return scar_hash_bytes_fnv1a64_pair(p, len, NULL, 0u);
 }
 
 static inline int scar_checked_mul_sz(size_t a, size_t b, size_t* out) {

@@ -269,7 +269,27 @@ int  scar_qw4_prefix_cache_purge(
 );
 int  scar_qw4_prefix_cache_get_stats(const ScarQw4PrefixCache* cache, ScarQw4PrefixCacheStats* out_stats);
 
-/* Inserts or refreshes a verified SCARQW4S snapshot for exact token sequence tokens[0..n_tokens-1]. */
+/* Wave 2D-1: Injection-proof structural prompt span emitted directly from ScarQw4ChatRequest.messages[i].role. */
+#define SCAR_QW4_SPAN_ROLE_TOOL 1u
+
+typedef struct {
+    size_t  byte_lo;
+    size_t  byte_hi;
+    uint8_t span_role;
+} ScarQw4PromptSpan;
+
+/* Inserts or refreshes a verified SCARQW4S v1/v2 snapshot for exact (tokens, route_ids_opt) key.
+ * For SCARQW4S v1 (K==1), route_ids_opt MUST be NULL; for SCARQW4S v2 (K>=2), route_ids_opt MUST be non-NULL. */
+int  scar_qw4_prefix_cache_put_routed(
+    ScarQw4PrefixCache* cache,
+    const uint32_t* tokens,
+    const uint8_t* route_ids_opt,
+    uint32_t n_tokens,
+    const uint8_t* snap_buf,
+    size_t snap_len
+);
+
+/* Legacy K=1 wrapper delegating to scar_qw4_prefix_cache_put_routed(..., NULL, ...). */
 int  scar_qw4_prefix_cache_put(
     ScarQw4PrefixCache* cache,
     const uint32_t* tokens,
@@ -278,8 +298,18 @@ int  scar_qw4_prefix_cache_put(
     size_t snap_len
 );
 
-/* Finds longest strict prefix (m < query_len) with exact memcmp token equality and matching uscar_epoch.
+/* Finds longest strict prefix (m < query_len) with exact memcmp equality on BOTH tokens and route_ids_opt.
  * Returns matched prefix length m (0 on miss) and borrows internal read-only snapshot pointer until next mutation. */
+uint32_t scar_qw4_prefix_cache_find_longest_routed(
+    ScarQw4PrefixCache* cache,
+    const uint32_t* query_tokens,
+    const uint8_t* query_route_ids_opt,
+    uint32_t query_len,
+    const uint8_t** out_snap_ptr,
+    size_t* out_snap_len
+);
+
+/* Legacy K=1 wrapper delegating to scar_qw4_prefix_cache_find_longest_routed(..., NULL, ...). */
 uint32_t scar_qw4_prefix_cache_find_longest(
     ScarQw4PrefixCache* cache,
     const uint32_t* query_tokens,
@@ -288,10 +318,20 @@ uint32_t scar_qw4_prefix_cache_find_longest(
     size_t* out_snap_len
 );
 
-/* Wave B3: Single-source cached prefill pipeline with optional BPE-invariant checkpoint length:
- *   - save_prefix_len_opt == 0u: snapshots at pre_end = n_tokens - 1 (legacy scar_qw4_cached_prefill behavior).
- *   - save_prefix_len_opt in (0, n_tokens): snapshots at save_prefix_len_opt (e.g. turn_prefix after last <|im_end|>\n)
- *     instead of caching an ephemeral generation suffix (<think>\n\n</think>\n\n). */
+/* Wave 2D-1: Single-source cached prefill pipeline with optional per-token ScarRingBank routing (route_ids_opt).
+ * Splits contiguous same-bank runs into ops->prefill_tokens (0 vtable bloat) and honors route_ids[n_tokens-1]. */
+int scar_qw4_cached_prefill_routed(
+    const ScarQw4BackendOps* ops,
+    ScarQw4PrefixCache* cache_opt,
+    const uint32_t* tokens,
+    const uint8_t* route_ids_opt,
+    uint32_t n_tokens,
+    uint32_t sys_prefix_len_opt,
+    uint32_t save_prefix_len_opt,
+    ScarQw4PrefillResult* out_res
+);
+
+/* Wave B3 wrapper delegating to scar_qw4_cached_prefill_routed(..., NULL, ...). */
 int scar_qw4_cached_prefill_ex(
     const ScarQw4BackendOps* ops,
     ScarQw4PrefixCache* cache_opt,
@@ -410,6 +450,29 @@ void scar_qw4_parsed_output_free(ScarQw4ParsedOutput* out);
  *     or enable_thinking=true diverge from the raw live stream, restores the longest cached prefix >= turn_prefix_toks
  *     (without polluting /health hit/miss counters), batch-prefills the canonical turn (<= 2048 tok), and captures.
  * Returns 1 if cached, 0 if skipped (ineligible/empty/over cap), -1 on engine error (state reset for poison safety). */
+/* Wave 2D-1: Routed post-turn PrefixCache capture (exact 0.0-ULP across K>=2 ScarRingBank + 30x DeltaNet).
+ * When live_think_touched != 0 (ephemeral ThinkRing was written during live decode), Regime A is strictly
+ * bypassed and Regime B reconciles canonical turn tokens into Bank 0 (CtxRing) from turn_prefix_toks. */
+int scar_qw4_cache_capture_post_turn_routed(
+    const ScarQw4BackendOps* ops,
+    ScarQw4PrefixCache* cache,
+    const ScarBpeView* bpe,
+    const uint32_t* prompt_toks,
+    const uint8_t* prompt_route_ids_opt,
+    uint32_t n_prompt,
+    uint32_t turn_prefix_toks,
+    const uint32_t* gen_toks,
+    uint32_t n_gen,
+    uint32_t stepped_gen,
+    int live_think_touched,
+    int enable_thinking,
+    const char* wire_content_opt,
+    size_t wire_content_len,
+    const ScarQw4ToolCall* tool_calls_opt,
+    uint32_t num_tool_calls
+);
+
+/* Wave 1A wrapper delegating to scar_qw4_cache_capture_post_turn_routed(..., NULL, ..., 0, ...). */
 int scar_qw4_cache_capture_post_turn_ex(
     const ScarQw4BackendOps* ops,
     ScarQw4PrefixCache* cache,
@@ -471,8 +534,34 @@ int scar_qw4_parse_uscar_remember_request_json(
     size_t err_cap
 );
 
-/* Wave B3: Extended Qwen4 ChatML formatter exposing BOTH out_sys_prefix_bytes_opt (after initial system+tools)
- * AND out_turn_prefix_bytes_opt (right after the last completed message's <|im_end|>\n, before <|im_start|>assistant\n). */
+/* Wave 2D-1: Single-source Qwen4 ChatML formatter emitting injection-proof structural byte spans
+ * (role=="tool" <tool_response> blocks only; user/assistant/system text never spoofs routing).
+ * Caller free()s *out_prompt and (if requested) *out_spans_opt. */
+int scar_qw4_format_chat_prompt_spans(
+    const ScarQw4ChatRequest* req,
+    char** out_prompt,
+    size_t* out_prompt_len,
+    size_t* out_sys_prefix_bytes_opt,
+    size_t* out_turn_prefix_bytes_opt,
+    ScarQw4PromptSpan** out_spans_opt,
+    uint32_t* out_num_spans_opt
+);
+
+/* Maps structural byte spans -> per-token ScarRingBank IDs in O(n_toks) via scar_bpe_token_bytes.
+ * Never routes any prefill token to an EPHEMERAL bank; all non-tool tokens route to roles->ctx_bank (0). */
+int scar_qw4_map_spans_to_token_routes(
+    const ScarBpeView* bpe,
+    const char* prompt,
+    size_t prompt_len,
+    const uint32_t* ptoks,
+    uint32_t n_toks,
+    const ScarQw4PromptSpan* spans,
+    uint32_t num_spans,
+    const ScarQw4RingBankRoles* roles,
+    uint8_t* out_route_ids
+);
+
+/* Wave B3 wrapper delegating to scar_qw4_format_chat_prompt_spans(..., NULL, NULL). */
 int scar_qw4_format_chat_prompt_ex(
     const ScarQw4ChatRequest* req,
     char** out_prompt,
@@ -557,6 +646,129 @@ int  scar_qw4_stream_decoder_finish(
     ScarQw4StreamEmitFn emit_fn,
     void* user_ctx
 );
+
+/* Wave 2D-1 DRY: Zero-lag one-shot 2-phase ThinkRing live-decode router shared by scar-qw4-serve & scar-qw4-infer.
+ *   Phase 1: <think> ... </think> -> routes to roles.think_bank (EPHEMERAL), sets live_think_touched = 1.
+ *   Phase 2: post-</think> (or direct visible prose without leading <think>) -> locks think_closed = 1 permanently
+ *            for the rest of the turn so quoted "<think>" in markdown/code/tool_calls never re-opens Phase 1.
+ *   Handles multi-tag single tokens ("<think></think>", "</think><think>", "<think>x</think>Hi") cleanly by
+ *   byte-stepping whenever a multi-byte token contains '<' or an active partial tag is held.
+ *   On the exact closing </think> token, clears recent_tokens BEFORE and AFTER step_token_ex. */
+typedef struct {
+    ScarQw4StreamDecoder sdec;
+    uint8_t ctx_bank;
+    uint8_t think_bank;
+    uint8_t think_closed;
+    uint8_t live_think_touched;
+} ScarQw4LiveThinkRouter;
+
+static inline int scar_qw4_think_route_probe_cb(
+    ScarQw4StreamChannel channel,
+    const char* utf8_chunk,
+    size_t chunk_len,
+    void* user_ctx
+) {
+    (void)utf8_chunk;
+    if (channel == SCAR_QW4_STREAM_CONTENT && chunk_len > 0u && user_ctx != NULL) {
+        *((uint8_t*)user_ctx) = 1u;
+    }
+    return 0;
+}
+
+static inline void scar_qw4_live_think_router_init(
+    ScarQw4LiveThinkRouter* rt,
+    const ScarQw4RingBankRoles* roles,
+    int enable_thinking
+) {
+    if (rt == NULL) return;
+    memset(rt, 0, sizeof(*rt));
+    rt->ctx_bank   = (roles != NULL) ? roles->ctx_bank : 0u;
+    rt->think_bank = (roles != NULL) ? roles->think_bank : (uint8_t)SCAR_QW4_BANK_NONE;
+    if (enable_thinking != 0 && rt->think_bank != (uint8_t)SCAR_QW4_BANK_NONE) {
+        /* ignore_tool_calls = 1 so direct <tool_call> counts as visible prose and locks Phase 2 one-shot */
+        scar_qw4_stream_decoder_init_ex(&rt->sdec, 0, 1);
+        rt->think_closed = 0u;
+    } else {
+        rt->think_closed = 1u;
+    }
+}
+
+static inline uint8_t scar_qw4_live_think_router_advance(
+    ScarQw4LiveThinkRouter* rt,
+    const uint8_t* tok_bytes,
+    size_t tok_len,
+    int* out_clear_recent_around_step
+) {
+    if (out_clear_recent_around_step != NULL) *out_clear_recent_around_step = 0;
+    if (rt == NULL || rt->think_closed) {
+        return (rt != NULL) ? rt->ctx_bank : 0u;
+    }
+    if (tok_bytes == NULL || tok_len == 0u) {
+        if (rt->sdec.in_think != 0) {
+            rt->live_think_touched = 1u;
+            return rt->think_bank;
+        }
+        return rt->ctx_bank;
+    }
+
+    const size_t step = (tok_len > 1u &&
+                         (rt->sdec.tag_hold_len > 0u || memchr(tok_bytes, '<', tok_len) != NULL))
+                            ? 1u : tok_len;
+    for (size_t i = 0u; i < tok_len; i += step) {
+        int prev_in_think = rt->sdec.in_think;
+        uint8_t emitted_prose = 0u;
+        (void)scar_qw4_stream_decoder_feed(
+            &rt->sdec, tok_bytes + i, step, scar_qw4_think_route_probe_cb, &emitted_prose);
+        if (emitted_prose != 0u && !prev_in_think) {
+            rt->think_closed = 1u;
+            return rt->ctx_bank;
+        }
+        if (prev_in_think && rt->sdec.in_think == 0) {
+            rt->think_closed       = 1u;
+            rt->live_think_touched = 1u;
+            if (out_clear_recent_around_step != NULL) *out_clear_recent_around_step = 1;
+            return rt->think_bank;
+        }
+    }
+    if (rt->sdec.in_think != 0) {
+        rt->live_think_touched = 1u;
+        return rt->think_bank;
+    }
+    return rt->ctx_bank;
+}
+
+static inline int scar_qw4_live_think_router_step_token(
+    ScarQw4LiveThinkRouter* rt,
+    const ScarQw4BackendOps* ops,
+    uint32_t token_id,
+    const uint8_t* tok_bytes,
+    size_t tok_len,
+    ScarQw4StepMetrics* out_metrics
+) {
+    if (ops == NULL || ops->ctx == NULL || ops->step_token_ex == NULL) return -1;
+    int clear_rec_around = 0;
+    uint8_t wbank = scar_qw4_live_think_router_advance(rt, tok_bytes, tok_len, &clear_rec_around);
+    uint32_t sflags = (((uint32_t)wbank << SCAR_QW4_STEP_ROUTE_SHIFT) & SCAR_QW4_STEP_ROUTE_MASK);
+    if (clear_rec_around && ops->clear_recent_tokens != NULL) {
+        (void)ops->clear_recent_tokens(ops->ctx);
+    }
+    if (ops->step_token_ex(ops->ctx, token_id, sflags, NULL, out_metrics) != 0) return -1;
+    if (clear_rec_around && ops->clear_recent_tokens != NULL) {
+        (void)ops->clear_recent_tokens(ops->ctx);
+    }
+    return 0;
+}
+
+static inline void scar_qw4_live_think_router_wipe_ephemeral(
+    const ScarQw4LiveThinkRouter* rt,
+    const ScarQw4BackendOps* ops
+) {
+    if (rt != NULL && ops != NULL && ops->ctx != NULL &&
+        rt->live_think_touched != 0u && rt->think_bank < SCAR_QW4_MAX_RING_BANKS &&
+        ops->bank_clear_mask != NULL) {
+        (void)ops->bank_clear_mask(ops->ctx, 1u << rt->think_bank);
+    }
+}
 
 /* Maps an OpenAI temperature >= 0 onto a strictly finite positive Tsallis-1.5 inv_temp (zero argmax!). */
 float scar_qw4_map_temp_to_tsallis_inv_temp(float temperature);

@@ -1,6 +1,6 @@
 # Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`/`SCARQW4P`), `Safetensors` & `ScarJsonCursor`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`96` Estado 1 + `8` Estado 2 = `104` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`100` Estado 1 + `8` Estado 2 = `108` símbolos (`0` Estado 3)**
 
 ## Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`/`SCARQW4P`), `Safetensors` & `ScarJsonCursor`
 
@@ -71,6 +71,7 @@
 | `scar_json_skip_value` | `native/include/scar_codec_internal.h` | C11 / C++20 | Skipper recursivo com limite de profundidade `<= 32` sobre `ScarJsonCursor` |
 | `scar_json_escape_bytes` | `native/include/scar_codec_internal.h` | C11 / C++20 | Escapador RFC-8259 de bytes UTF-8 para interior de string JSON (`scar_safetensors.c` + `scar_qw4_agent.c` + `scar_qw4_serve.c`) |
 | `scar_hash_bytes_fnv1a64` | `native/include/scar_codec_internal.h` | C11 / C++20 | Hash FNV-1a 64-bit + `scar_core_splitmix64` compartilhado por `SCARBPE1`, `SCARQW4S`, `ScarQw4PrefixCache` e `scar-qw4-convert` |
+| `scar_hash_bytes_fnv1a64_pair` | `native/include/scar_codec_internal.h` | C11 / C++20 | Hash FNV-1a 64-bit 2-buffers `a \|\| b` zero-copy compartilhado por `scar_hash_bytes_fnv1a64` e `qw4_prefix_hash_key` (Wave 2D-1) |
 | `scar_core_engram_ngram_hash_u64` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Hash determinístico 64-bit de N-grama PLE/Engram (`scar_qw4_engine_cpu.c` + `scar_qw4_metal.mm` + `test_c99_phase0.c`) |
 | `scar_qw4_view_get_desc` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Leitor indexado alignment-safe de descritor `SCARQW41` (`scar_qw4_engine_cpu.c` + `scar_qw4_metal.mm` + `test_c99_phase0.c`) |
 | `SCAR_QW4_FAST_PDOT_MIN_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `0x33800000u` (`2^-24`) Law-7 anti-FTZ compartilhado por `msl_qw4_block_accum_hybrid` (`scar_infer_shaders.metal`) e `scar_core_qw4_biorth_dd_is_normal_f32` (`scar_math_2e_core.inc`) |
@@ -103,6 +104,9 @@
 | `scar_qw4_state_v2_num_banks` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Extrator de `num_banks` de `hdr.reserved[0]` em `SCARQW4S v2` (`scar_qw4_containers.c` + Gate 31, Wave 2D-0) |
 | `scar_qw4_state_v2_persisted_slots` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Extrator de `persisted_slots` de `hdr.reserved[0]` em `SCARQW4S v2` (`scar_qw4_containers.c` + Gate 31, Wave 2D-0) |
 | `scar_qw4_state_v2_biorth_buckets` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Extrator de `biorth_buckets` de `hdr.reserved[0]` em `SCARQW4S v2` (`scar_qw4_containers.c`, Wave 2D-0) |
+| `SCAR_QW4_DISK_PREFIX_VERSION_V2` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Versão `2u` do container persistente `SCARQW4P v2` (`(tokens, route_ids)` + pareamento estrito `SCARQW4S v2`, `scar_qw4_containers.c` + Gate 32, Wave 2D-1) |
+| `scar_qw4_disk_prefix_calc_total_bytes_ex` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Calculadora 64B-alinhada overflow-safe `SCARQW4P v1/v2` (`scar_qw4_containers.c` + `scar_qw4_agent.c` + Gate 32, Wave 2D-1) |
+| `scar_qw4_disk_prefix_pack_buf_ex` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Empacotador auto-validado `SCARQW4P v1/v2` com `route_ids_opt` e checagem causal `exp_wc[b]` (`scar_qw4_containers.c` + `scar_qw4_agent.c` + Gate 32, Wave 2D-1) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

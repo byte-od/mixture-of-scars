@@ -11,7 +11,7 @@
 
 ---
 
-## 1. Índice Rápido por Categoria (`13` Shards · `1427` E1 + `524` E2 = `1951` Símbolos · `0` E3)
+## 1. Índice Rápido por Categoria (`13` Shards · `1452` E1 + `525` E2 = `1977` Símbolos · `0` E3)
 
 | Cat | Shard | E1 | E2 | E3 | Total | Escopo & Palavras-Chave |
 | :--- | :--- | :---: | :---: | :---: | :---: | :--- |
@@ -25,10 +25,10 @@
 | `E2` | [`dry_catalog/cat_e2_gpu_abi_cuda_engines.md`](./dry_catalog/cat_e2_gpu_abi_cuda_engines.md) | `79` | `24` | `0` | `103` | `scar_gpu_abi_structs.inc`, `scar_scientific_cuda.cu`, `e8_substrate.cu`, `scache_uscar_rrr.cu`, `cayley_mos_grouped.cu` |
 | `E3` | [`dry_catalog/cat_e3_metal_msl.md`](./dry_catalog/cat_e3_metal_msl.md) | `113` | `68` | `0` | `181` | `scar_infer_shaders.metal`, `scar_scientific_metal.mm`, `scar_metal_infer.mm`, `scar_metal_loader.h`, `MslDdExp`, `half4` E8 |
 | `F1` | [`dry_catalog/cat_f1_core_containers_law1.md`](./dry_catalog/cat_f1_core_containers_law1.md) | `111` | `27` | `0` | `138` | Containers Core `mmap`, Lei 1, `.scar v6`, `SCARFD10`, `.uscar v2`, `.stel`, `.scarshard`, `SZR6` |
-| `F2` | [`dry_catalog/cat_f2_qw4_containers.md`](./dry_catalog/cat_f2_qw4_containers.md) | `96` | `8` | `0` | `104` | `SCARQW41`, `SCARENG1`, `SCARBPE1`, `SCARQW4S v1/v2`, `SCARQW4P`, `Safetensors`, `ScarJsonCursor` |
-| `F3` | [`dry_catalog/cat_f3_qw4_engine_agent.md`](./dry_catalog/cat_f3_qw4_engine_agent.md) | `110` | `16` | `0` | `126` | `scar_qw4_engine.h`, `scar_qw4_internal.h`, `scar_qw4_agent.h`, `scar_qw4_tool_common.h`, `ScarRingBank` CLI |
+| `F2` | [`dry_catalog/cat_f2_qw4_containers.md`](./dry_catalog/cat_f2_qw4_containers.md) | `100` | `8` | `0` | `108` | `SCARQW41`, `SCARENG1`, `SCARBPE1`, `SCARQW4S v1/v2`, `SCARQW4P`, `Safetensors`, `ScarJsonCursor` |
+| `F3` | [`dry_catalog/cat_f3_qw4_engine_agent.md`](./dry_catalog/cat_f3_qw4_engine_agent.md) | `131` | `17` | `0` | `148` | `scar_qw4_engine.h`, `scar_qw4_internal.h`, `scar_qw4_agent.h`, `scar_qw4_tool_common.h`, `ScarRingBank` CLI |
 | `G` | [`dry_catalog/cat_g_io_cli_autogrow_tests.md`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) | `137` | `29` | `0` | `166` | I/O atômico `O_EXCL`, `scar_paths_may_alias`, alinhamento `64B`, overflow-safe, `scar_cli_args.h`, `Auto-Grow`, `scar_test_common.h` |
-| **Total** | **`13` shards em `./dry_catalog/`** | **`1427`** | **`524`** | **`0`** | **`1951`** | Todos `< 44 KiB` (leitura em 1 passo) |
+| **Total** | **`13` shards em `./dry_catalog/`** | **`1452`** | **`525`** | **`0`** | **`1977`** | Todos `< 44 KiB` (leitura em 1 passo) |
 
 ---
 
@@ -40,7 +40,7 @@ Ao editar qualquer arquivo em `native/`, abra diretamente o(s) shard(s) listado(
 | :--- | :--- | :---: |
 | `native/include/scar_api.h` | [`A`](./dry_catalog/cat_a_math_ieee754.md) (`0/1`), [`C2`](./dry_catalog/cat_c2_qw4_scache_banks.md) (`2/0`), [`D1`](./dry_catalog/cat_d1_e8_d4_ternary_cayley_mos.md) (`2/0`), [`F1`](./dry_catalog/cat_f1_core_containers_law1.md) (`8/6`), [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`3/0`) | `22` |
 | `native/include/scar_cli_args.h` | [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`15/2`) | `17` |
-| `native/include/scar_codec_internal.h` | [`A`](./dry_catalog/cat_a_math_ieee754.md) (`2/0`), [`B`](./dry_catalog/cat_b_frontend_tsallis.md) (`4/0`), [`C1`](./dry_catalog/cat_c1_scache_core.md) (`1/0`), [`D1`](./dry_catalog/cat_d1_e8_d4_ternary_cayley_mos.md) (`10/1`), [`D2`](./dry_catalog/cat_d2_sci2d_nd_codecs.md) (`11/0`), [`F1`](./dry_catalog/cat_f1_core_containers_law1.md) (`21/2`), [`F2`](./dry_catalog/cat_f2_qw4_containers.md) (`18/1`), [`F3`](./dry_catalog/cat_f3_qw4_engine_agent.md) (`1/0`), [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`61/1`) | `134` |
+| `native/include/scar_codec_internal.h` | [`A`](./dry_catalog/cat_a_math_ieee754.md) (`2/0`), [`B`](./dry_catalog/cat_b_frontend_tsallis.md) (`4/0`), [`C1`](./dry_catalog/cat_c1_scache_core.md) (`1/0`), [`D1`](./dry_catalog/cat_d1_e8_d4_ternary_cayley_mos.md) (`10/1`), [`D2`](./dry_catalog/cat_d2_sci2d_nd_codecs.md) (`11/0`), [`F1`](./dry_catalog/cat_f1_core_containers_law1.md) (`21/2`), [`F2`](./dry_catalog/cat_f2_qw4_containers.md) (`19/1`), [`F3`](./dry_catalog/cat_f3_qw4_engine_agent.md) (`1/0`), [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`61/1`) | `135` |
 | `native/include/scar_containers.h` | [`F1`](./dry_catalog/cat_f1_core_containers_law1.md) (`15/0`), [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`7/0`) | `22` |
 | `native/include/scar_gpu_abi_structs.inc` | [`C2`](./dry_catalog/cat_c2_qw4_scache_banks.md) (`1/0`), [`E2`](./dry_catalog/cat_e2_gpu_abi_cuda_engines.md) (`36/0`) | `37` |
 | `native/include/scar_math_2e.h` | [`A`](./dry_catalog/cat_a_math_ieee754.md) (`44/6`), [`B`](./dry_catalog/cat_b_frontend_tsallis.md) (`16/3`), [`C1`](./dry_catalog/cat_c1_scache_core.md) (`3/12`), [`D1`](./dry_catalog/cat_d1_e8_d4_ternary_cayley_mos.md) (`18/10`), [`F1`](./dry_catalog/cat_f1_core_containers_law1.md) (`5/0`) | `117` |
@@ -48,9 +48,9 @@ Ao editar qualquer arquivo em `native/`, abra diretamente o(s) shard(s) listado(
 | `native/include/scar_model_layout.h` | [`B`](./dry_catalog/cat_b_frontend_tsallis.md) (`4/1`), [`C1`](./dry_catalog/cat_c1_scache_core.md) (`3/1`), [`D1`](./dry_catalog/cat_d1_e8_d4_ternary_cayley_mos.md) (`27/16`), [`F1`](./dry_catalog/cat_f1_core_containers_law1.md) (`15/0`), [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`1/0`) | `68` |
 | `native/include/scar_operator_core.h` | [`A`](./dry_catalog/cat_a_math_ieee754.md) (`10/0`), [`B`](./dry_catalog/cat_b_frontend_tsallis.md) (`2/0`), [`C1`](./dry_catalog/cat_c1_scache_core.md) (`9/0`), [`D1`](./dry_catalog/cat_d1_e8_d4_ternary_cayley_mos.md) (`18/3`), [`D2`](./dry_catalog/cat_d2_sci2d_nd_codecs.md) (`4/0`), [`F1`](./dry_catalog/cat_f1_core_containers_law1.md) (`15/0`), [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`7/0`) | `68` |
 | `native/include/scar_physics_lab.h` | [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`7/0`) | `7` |
-| `native/include/scar_qw4_agent.h` | [`E2`](./dry_catalog/cat_e2_gpu_abi_cuda_engines.md) (`1/0`), [`F3`](./dry_catalog/cat_f3_qw4_engine_agent.md) (`44/4`) | `49` |
-| `native/include/scar_qw4_containers.h` | [`F2`](./dry_catalog/cat_f2_qw4_containers.md) (`49/6`) | `55` |
-| `native/include/scar_qw4_engine.h` | [`C2`](./dry_catalog/cat_c2_qw4_scache_banks.md) (`3/0`), [`E2`](./dry_catalog/cat_e2_gpu_abi_cuda_engines.md) (`27/0`), [`F3`](./dry_catalog/cat_f3_qw4_engine_agent.md) (`51/12`) | `93` |
+| `native/include/scar_qw4_agent.h` | [`E2`](./dry_catalog/cat_e2_gpu_abi_cuda_engines.md) (`1/0`), [`F3`](./dry_catalog/cat_f3_qw4_engine_agent.md) (`57/5`) | `63` |
+| `native/include/scar_qw4_containers.h` | [`F2`](./dry_catalog/cat_f2_qw4_containers.md) (`52/6`) | `58` |
+| `native/include/scar_qw4_engine.h` | [`C2`](./dry_catalog/cat_c2_qw4_scache_banks.md) (`3/0`), [`E2`](./dry_catalog/cat_e2_gpu_abi_cuda_engines.md) (`27/0`), [`F3`](./dry_catalog/cat_f3_qw4_engine_agent.md) (`59/12`) | `101` |
 | `native/include/scar_qw4_internal.h` | [`E2`](./dry_catalog/cat_e2_gpu_abi_cuda_engines.md) (`1/0`), [`F3`](./dry_catalog/cat_f3_qw4_engine_agent.md) (`4/0`) | `5` |
 | `native/include/scar_scientific_codec.h` | [`C1`](./dry_catalog/cat_c1_scache_core.md) (`1/0`), [`D2`](./dry_catalog/cat_d2_sci2d_nd_codecs.md) (`38/5`), [`E2`](./dry_catalog/cat_e2_gpu_abi_cuda_engines.md) (`1/0`), [`F1`](./dry_catalog/cat_f1_core_containers_law1.md) (`2/2`), [`G`](./dry_catalog/cat_g_io_cli_autogrow_tests.md) (`5/1`) | `55` |
 | `native/src/c99/scar_codec_simd.c` | [`D1`](./dry_catalog/cat_d1_e8_d4_ternary_cayley_mos.md) (`0/3`) | `3` |

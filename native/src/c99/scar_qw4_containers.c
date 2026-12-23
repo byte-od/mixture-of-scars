@@ -2592,10 +2592,15 @@ static int qw4_state_validate_layer_payload(
             const uint32_t max_sink = (hdr->step_idx > cap0)
                 ? (uint32_t)((hdr->step_idx - cap0 < (uint64_t)hdr->sink_len) ? (hdr->step_idx - cap0) : (uint64_t)hdr->sink_len)
                 : 0u;
-            if (ld->sc_sink_count < min_sink || ld->sc_sink_count > max_sink) return -1;
-            if (ld->sc_evicted > 1u) return -1;
-            if (exp_evict_min != 0u && ld->sc_evicted == 0u) return -1;
-            if (ld->sc_evicted != 0u && (min_promote_evict_step == 0u || hdr->step_idx <= (uint64_t)min_promote_evict_step)) return -1;
+            if (sum_wc == hdr->step_idx) {
+                /* Exact zero-clear / zero-ephemeral accounting (always true for SCARQW4P v2) */
+                if (ld->sc_sink_count != min_sink || ld->sc_evicted != exp_evict_min) return -1;
+            } else {
+                if (ld->sc_sink_count < min_sink || ld->sc_sink_count > max_sink) return -1;
+                if (ld->sc_evicted > 1u) return -1;
+                if (exp_evict_min != 0u && ld->sc_evicted == 0u) return -1;
+                if (ld->sc_evicted != 0u && (min_promote_evict_step == 0u || hdr->step_idx <= (uint64_t)min_promote_evict_step)) return -1;
+            }
         }
         const uint8_t* bcnt_p   = layer_base + (size_t)lay->sc_bcnt_off;
         const uint8_t* bbirth_p = layer_base + (size_t)lay->sc_bbirth_off;
@@ -3338,21 +3343,22 @@ int scar_qw4_state_load_file_bind(const ScarQw4StateEngineBind* eb, const char* 
 }
 
 /* ============================================================================
- * 6. SCARQW4P v1 — 64B-Aligned Self-Contained Disk Prefix Snapshot Container
+ * 6. SCARQW4P v1/v2 — 64B-Aligned Self-Contained Disk Prefix Snapshot Container
  * ============================================================================ */
 
-size_t scar_qw4_disk_prefix_calc_total_bytes(uint32_t n_tokens, size_t snap_len) {
+size_t scar_qw4_disk_prefix_calc_total_bytes_ex(uint32_t n_tokens, int has_routes, size_t snap_len) {
     if (n_tokens == 0u || n_tokens > SCAR_QW4_PREFIX_CACHE_MAX_TOKENS) return 0u;
     if (snap_len < (size_t)SCAR_QW4_STATE_DESCS_OFFSET || (snap_len & 63u) != 0u) return 0u;
-    uint64_t tok_bytes = 0ULL;
-    if (scar_checked_mul_u64((uint64_t)n_tokens, 4ULL, &tok_bytes) != 0) return 0u;
-    uint64_t hdr_plus_tok = 0ULL;
-    if (scar_checked_add_u64(&hdr_plus_tok, (uint64_t)sizeof(ScarQw4DiskPrefixHeaderV1)) != 0 ||
-        scar_checked_add_u64(&hdr_plus_tok, tok_bytes) != 0) {
+    uint64_t key_stride = has_routes ? 5ULL : 4ULL;
+    uint64_t key_bytes  = 0ULL;
+    if (scar_checked_mul_u64((uint64_t)n_tokens, key_stride, &key_bytes) != 0) return 0u;
+    uint64_t hdr_plus_key = 0ULL;
+    if (scar_checked_add_u64(&hdr_plus_key, (uint64_t)sizeof(ScarQw4DiskPrefixHeaderV1)) != 0 ||
+        scar_checked_add_u64(&hdr_plus_key, key_bytes) != 0) {
         return 0u;
     }
     uint64_t snap_off = 0ULL;
-    if (scar_checked_align_pow2_u64(hdr_plus_tok, 64ULL, &snap_off) != 0 || snap_off > (uint64_t)UINT32_MAX) {
+    if (scar_checked_align_pow2_u64(hdr_plus_key, 64ULL, &snap_off) != 0 || snap_off > (uint64_t)UINT32_MAX) {
         return 0u;
     }
     uint64_t total = snap_off;
@@ -3360,6 +3366,10 @@ size_t scar_qw4_disk_prefix_calc_total_bytes(uint32_t n_tokens, size_t snap_len)
         return 0u;
     }
     return (size_t)total;
+}
+
+size_t scar_qw4_disk_prefix_calc_total_bytes(uint32_t n_tokens, size_t snap_len) {
+    return scar_qw4_disk_prefix_calc_total_bytes_ex(n_tokens, 0, snap_len);
 }
 
 int scar_qw4_disk_prefix_validate_header(
@@ -3371,11 +3381,12 @@ int scar_qw4_disk_prefix_validate_header(
     if (hdr_buf == NULL || hdr_len < sizeof(ScarQw4DiskPrefixHeaderV1)) return -1;
     ScarQw4DiskPrefixHeaderV1 h;
     memcpy(&h, hdr_buf, sizeof(h));
-    /* Law 1 Step 1: magic & version */
+    /* Law 1 Step 1: magic & version (v1 = SCARQW4S v1; v2 = tokens+route_ids + SCARQW4S v2) */
     if (memcmp(h.magic, SCAR_QW4_DISK_PREFIX_MAGIC, 8u) != 0 ||
-        h.version != SCAR_QW4_DISK_PREFIX_VERSION) {
+        (h.version != SCAR_QW4_DISK_PREFIX_VERSION && h.version != SCAR_QW4_DISK_PREFIX_VERSION_V2)) {
         return -1;
     }
+    const int is_v2 = (h.version == SCAR_QW4_DISK_PREFIX_VERSION_V2) ? 1 : 0;
     /* Law 1 Step 2: header CRC32 BEFORE trusting any offset/count/length */
     uint32_t want_hcrc = scar_crc32_compute(&h, offsetof(ScarQw4DiskPrefixHeaderV1, hdr_crc32), 0u);
     if (h.hdr_crc32 != want_hcrc) return -1;
@@ -3384,10 +3395,12 @@ int scar_qw4_disk_prefix_validate_header(
     if ((h.snap_offset & 63u) != 0u || h.snap_len < SCAR_QW4_STATE_DESCS_OFFSET || (h.snap_len & 63ULL) != 0ULL) {
         return -1;
     }
-    uint64_t tok_bytes = 0ULL;
+    uint64_t tok_bytes = 0ULL, key_bytes = 0ULL;
     if (scar_checked_mul_u64((uint64_t)h.n_tokens, 4ULL, &tok_bytes) != 0) return -1;
+    key_bytes = tok_bytes;
+    if (is_v2 && scar_checked_add_u64(&key_bytes, (uint64_t)h.n_tokens) != 0) return -1;
     uint64_t expected_snap_off = 0ULL;
-    if (scar_checked_align_pow2_u64((uint64_t)sizeof(ScarQw4DiskPrefixHeaderV1) + tok_bytes, 64ULL, &expected_snap_off) != 0 ||
+    if (scar_checked_align_pow2_u64((uint64_t)sizeof(ScarQw4DiskPrefixHeaderV1) + key_bytes, 64ULL, &expected_snap_off) != 0 ||
         (uint64_t)h.snap_offset != expected_snap_off) {
         return -1;
     }
@@ -3397,14 +3410,143 @@ int scar_qw4_disk_prefix_validate_header(
         (total_file_len != 0ULL && expected_total != total_file_len)) {
         return -1;
     }
-    /* Law 1 Step 4: global span disjointness ([lo, hi) intervals; returns 1 on valid disjoint) */
-    ScarSpan64 spans[3] = {
-        { 0ULL, (uint64_t)sizeof(ScarQw4DiskPrefixHeaderV1) },
-        { (uint64_t)sizeof(ScarQw4DiskPrefixHeaderV1), (uint64_t)sizeof(ScarQw4DiskPrefixHeaderV1) + tok_bytes },
-        { (uint64_t)h.snap_offset, expected_total }
-    };
-    if (!scar_spans64_verify_disjoint(spans, 3u)) return -1;
+    /* Law 1 Step 4: global span disjointness (3 spans for v1; 4 spans for v2) */
+    const uint64_t hdr_end = (uint64_t)sizeof(ScarQw4DiskPrefixHeaderV1);
+    if (!is_v2) {
+        ScarSpan64 spans[3] = {
+            { 0ULL, hdr_end },
+            { hdr_end, hdr_end + tok_bytes },
+            { (uint64_t)h.snap_offset, expected_total }
+        };
+        if (!scar_spans64_verify_disjoint(spans, 3u)) return -1;
+    } else {
+        ScarSpan64 spans[4] = {
+            { 0ULL, hdr_end },
+            { hdr_end, hdr_end + tok_bytes },
+            { hdr_end + tok_bytes, hdr_end + key_bytes },
+            { (uint64_t)h.snap_offset, expected_total }
+        };
+        if (!scar_spans64_verify_disjoint(spans, 4u)) return -1;
+    }
     if (out_hdr != NULL) *out_hdr = h;
+    return 0;
+}
+
+/* Single-source SCARQW4P v2 route-table verifier shared by pack_buf_ex (pre-memcpy) and validate_buf:
+ *   1. Validates route_ids[0..n_tokens-1] bounds & !EPHEMERAL via scar_qw4_validate_route_ids.
+ *   2. Simulates exact causal per-bank write counts exp_wc[b] AND exact chronological persisted slot birth
+ *      steps exp_rbirth[0..persisted_slots-1] (closes route-permutation forgery under identical exp_wc[b]!).
+ *   3. Cross-checks BOTH sc_bstate[b].wc and sc_ring_birth[s] across every SCache layer in SCARQW4S v2. */
+static int qw4_disk_prefix_verify_v2_routes(
+    const uint8_t* snap_ptr,
+    const ScarQw4StateHeaderV1* shdr,
+    const uint8_t* rptr,
+    uint32_t n_tokens
+) {
+    const uint32_t nb = scar_qw4_state_v2_num_banks(shdr->reserved[0]);
+    const uint32_t persisted_slots = scar_qw4_state_v2_persisted_slots(shdr->reserved[0]);
+    if (nb < 2u || nb > SCAR_QW4_MAX_RING_BANKS ||
+        persisted_slots < SCAR_QW4_MIN_RING_LEN || persisted_slots > SCAR_QW4_MAX_RING_LEN) {
+        return -1;
+    }
+    ScarQw4RingBankSpec banks[SCAR_QW4_MAX_RING_BANKS];
+    memcpy(banks, snap_ptr + (size_t)SCAR_QW4_STATE_DESCS_OFFSET, (size_t)nb * sizeof(ScarQw4RingBankSpec));
+    if (scar_qw4_validate_route_ids(rptr, n_tokens, nb, banks) != 0) return -1;
+
+    uint32_t exp_wc[SCAR_QW4_MAX_RING_BANKS];
+    uint32_t exp_rbirth[SCAR_QW4_MAX_RING_LEN];
+    memset(exp_wc, 0, sizeof(exp_wc));
+    memset(exp_rbirth, 0, (size_t)persisted_slots * sizeof(uint32_t));
+    for (uint32_t i = 0u; i < n_tokens; ++i) {
+        uint8_t r = rptr[i];
+        uint32_t slot = banks[r].offset + (exp_wc[r] % banks[r].cap);
+        if (slot >= persisted_slots) return -1;
+        exp_rbirth[slot] = i;
+        exp_wc[r]++;
+    }
+    for (uint32_t l = 0u; l < shdr->num_layers; ++l) {
+        ScarQw4StateLayerDescV1 ld;
+        memcpy(&ld, snap_ptr + (size_t)shdr->layer_descs_offset + (size_t)l * sizeof(ld), sizeof(ld));
+        if ((ld.layer_flags & SCAR_QW4_STATE_LAYER_SCACHE) == 0u) continue;
+        Qw4StateLayerLayout lay;
+        if (qw4_state_compute_layer_layout(
+                ld.layer_flags, ld.dn_num_v_heads, ld.dn_k_dim, ld.dn_v_dim, ld.dn_conv_k, ld.dn_qkv_total,
+                ld.qsa_kv_out, ld.qsa_n_kv, ld.qsa_sub_d,
+                shdr->ring_len, persisted_slots, nb, shdr->biorth_slots, shdr->sink_len,
+                ld.ple_conv_ring_len, ld.ple_proj_rows, &lay) != 0) {
+            return -1;
+        }
+        const uint8_t* bst_p = snap_ptr + (size_t)ld.payload_offset + (size_t)lay.sc_bstate_off;
+        for (uint32_t b = 0u; b < nb; ++b) {
+            if ((banks[b].policy_flags & SCAR_QW4_BANK_EPHEMERAL) != 0u) continue;
+            uint32_t got_wc = scar_ld_le32(bst_p + ((size_t)b * SCAR_QW4_SC_META_BANK_WORDS + SCAR_QW4_SC_META_BANK_WC_OFF) * 4u);
+            if (got_wc != exp_wc[b]) return -1;
+        }
+        const uint8_t* rbi_p = snap_ptr + (size_t)ld.payload_offset + (size_t)lay.sc_rbirth_off;
+        for (uint32_t s = 0u; s < persisted_slots; ++s) {
+            if (scar_ld_le32(rbi_p + (size_t)s * 4u) != exp_rbirth[s]) return -1;
+        }
+    }
+    return 0;
+}
+
+int scar_qw4_disk_prefix_pack_buf_ex(
+    const uint32_t* tokens,
+    const uint8_t* route_ids_opt,
+    uint32_t n_tokens,
+    const uint8_t* snap_buf,
+    size_t snap_len,
+    uint64_t uscar_fingerprint,
+    uint8_t* dst,
+    size_t dst_cap,
+    size_t* out_written
+) {
+    if (out_written != NULL) *out_written = 0u;
+    if (tokens == NULL || snap_buf == NULL || dst == NULL) return -1;
+    const int is_v2 = (route_ids_opt != NULL) ? 1 : 0;
+    size_t total = scar_qw4_disk_prefix_calc_total_bytes_ex(n_tokens, is_v2, snap_len);
+    if (total == 0u || dst_cap < total) return -1;
+
+    /* Validate inner SCARQW4S header + strict v1<->v1 / v2<->v2 pairing + causal step_idx & routes BEFORE memcpy */
+    ScarQw4StateHeaderV1 shdr;
+    if (scar_qw4_state_validate_buf(snap_buf, snap_len, 1, &shdr) != 0) return -1;
+    const uint32_t want_sver = is_v2 ? SCAR_QW4_STATE_VERSION_V2 : SCAR_QW4_STATE_VERSION;
+    if (shdr.version != want_sver || shdr.step_idx != (uint64_t)n_tokens || shdr.vocab_size == 0u) return -1;
+    for (uint32_t i = 0u; i < n_tokens; ++i) {
+        if (tokens[i] >= shdr.vocab_size) return -1;
+    }
+    if (is_v2 && qw4_disk_prefix_verify_v2_routes(snap_buf, &shdr, route_ids_opt, n_tokens) != 0) {
+        return -1;
+    }
+
+    size_t tok_bytes = (size_t)n_tokens * 4u;
+    size_t key_bytes = tok_bytes + (is_v2 ? (size_t)n_tokens : 0u);
+    size_t snap_off  = total - snap_len;
+    memset(dst, 0, snap_off);
+    for (uint32_t i = 0u; i < n_tokens; ++i) {
+        uint8_t* tp = dst + sizeof(ScarQw4DiskPrefixHeaderV1) + (size_t)i * 4u;
+        scar_st_u32(tp, tokens[i]);
+    }
+    if (is_v2) {
+        memcpy(dst + sizeof(ScarQw4DiskPrefixHeaderV1) + tok_bytes, route_ids_opt, (size_t)n_tokens);
+    }
+    memcpy(dst + snap_off, snap_buf, snap_len);
+
+    const uint8_t* key_ptr = dst + sizeof(ScarQw4DiskPrefixHeaderV1);
+    ScarQw4DiskPrefixHeaderV1 h;
+    memset(&h, 0, sizeof(h));
+    memcpy(h.magic, SCAR_QW4_DISK_PREFIX_MAGIC, 8u);
+    h.version           = is_v2 ? SCAR_QW4_DISK_PREFIX_VERSION_V2 : SCAR_QW4_DISK_PREFIX_VERSION;
+    h.tokens_crc32      = scar_crc32_compute(key_ptr, key_bytes, 0u);
+    h.n_tokens          = n_tokens;
+    h.snap_offset       = (uint32_t)snap_off;
+    h.tok_hash          = scar_hash_bytes_fnv1a64(key_ptr, key_bytes);
+    h.model_geom_hash   = shdr.model_geom_hash;
+    h.uscar_fingerprint = uscar_fingerprint;
+    h.snap_len          = (uint64_t)snap_len;
+    scar_seal_header64_crc32(dst, total, &h, &h.payload_crc32, &h.hdr_crc32);
+
+    if (out_written != NULL) *out_written = total;
     return 0;
 }
 
@@ -3418,48 +3560,8 @@ int scar_qw4_disk_prefix_pack_buf(
     size_t dst_cap,
     size_t* out_written
 ) {
-    if (out_written != NULL) *out_written = 0u;
-    if (tokens == NULL || snap_buf == NULL || dst == NULL) return -1;
-    size_t total = scar_qw4_disk_prefix_calc_total_bytes(n_tokens, snap_len);
-    if (total == 0u || dst_cap < total) return -1;
-
-    /* Validate inner SCARQW4S header + causal step_idx == n_tokens + token range BEFORE packing */
-    ScarQw4StateHeaderV1 shdr;
-    if (scar_qw4_state_validate_buf(snap_buf, snap_len, 1, &shdr) != 0) return -1;
-    if (shdr.step_idx != (uint64_t)n_tokens || shdr.vocab_size == 0u) return -1;
-    for (uint32_t i = 0u; i < n_tokens; ++i) {
-        if (tokens[i] >= shdr.vocab_size) return -1;
-    }
-
-    size_t tok_bytes = (size_t)n_tokens * 4u;
-    size_t snap_off  = total - snap_len;
-    memset(dst, 0, snap_off);
-    for (uint32_t i = 0u; i < n_tokens; ++i) {
-        uint8_t* tp = dst + sizeof(ScarQw4DiskPrefixHeaderV1) + (size_t)i * 4u;
-        uint32_t v = tokens[i];
-        tp[0] = (uint8_t)(v & 0xFFu);
-        tp[1] = (uint8_t)((v >> 8) & 0xFFu);
-        tp[2] = (uint8_t)((v >> 16) & 0xFFu);
-        tp[3] = (uint8_t)((v >> 24) & 0xFFu);
-    }
-    memcpy(dst + snap_off, snap_buf, snap_len);
-
-    const uint8_t* tok_ptr = dst + sizeof(ScarQw4DiskPrefixHeaderV1);
-    ScarQw4DiskPrefixHeaderV1 h;
-    memset(&h, 0, sizeof(h));
-    memcpy(h.magic, SCAR_QW4_DISK_PREFIX_MAGIC, 8u);
-    h.version           = SCAR_QW4_DISK_PREFIX_VERSION;
-    h.tokens_crc32      = scar_crc32_compute(tok_ptr, tok_bytes, 0u);
-    h.n_tokens          = n_tokens;
-    h.snap_offset       = (uint32_t)snap_off;
-    h.tok_hash          = scar_hash_bytes_fnv1a64(tok_ptr, tok_bytes);
-    h.model_geom_hash   = shdr.model_geom_hash;
-    h.uscar_fingerprint = uscar_fingerprint;
-    h.snap_len          = (uint64_t)snap_len;
-    scar_seal_header64_crc32(dst, total, &h, &h.payload_crc32, &h.hdr_crc32);
-
-    if (out_written != NULL) *out_written = total;
-    return 0;
+    return scar_qw4_disk_prefix_pack_buf_ex(
+        tokens, NULL, n_tokens, snap_buf, snap_len, uscar_fingerprint, dst, dst_cap, out_written);
 }
 
 int scar_qw4_disk_prefix_validate_buf(
@@ -3473,10 +3575,17 @@ int scar_qw4_disk_prefix_validate_buf(
     ScarQw4DiskPrefixHeaderV1 h;
     if (scar_qw4_disk_prefix_validate_header(buf, byte_len, (uint64_t)byte_len, &h) != 0) return -1;
 
-    const uint8_t* tok_ptr = buf + sizeof(ScarQw4DiskPrefixHeaderV1);
+    const int is_v2 = (h.version == SCAR_QW4_DISK_PREFIX_VERSION_V2) ? 1 : 0;
+    const uint8_t* key_ptr = buf + sizeof(ScarQw4DiskPrefixHeaderV1);
     size_t tok_bytes = (size_t)h.n_tokens * 4u;
+    size_t key_bytes = tok_bytes + (is_v2 ? (size_t)h.n_tokens : 0u);
+
+    /* Verify alignment gap [64 + key_bytes .. snap_offset) is strictly zero */
+    for (size_t p = sizeof(ScarQw4DiskPrefixHeaderV1) + key_bytes; p < (size_t)h.snap_offset; ++p) {
+        if (buf[p] != 0u) return -1;
+    }
     if (verify_crc) {
-        uint32_t tcrc = scar_crc32_compute(tok_ptr, tok_bytes, 0u);
+        uint32_t tcrc = scar_crc32_compute(key_ptr, key_bytes, 0u);
         if (tcrc != h.tokens_crc32) return -1;
         uint32_t pcrc = scar_crc32_compute(
             buf + sizeof(ScarQw4DiskPrefixHeaderV1),
@@ -3485,21 +3594,27 @@ int scar_qw4_disk_prefix_validate_buf(
         );
         if (pcrc != h.payload_crc32) return -1;
     }
-    if (scar_hash_bytes_fnv1a64(tok_ptr, tok_bytes) != h.tok_hash) return -1;
+    if (scar_hash_bytes_fnv1a64(key_ptr, key_bytes) != h.tok_hash) return -1;
 
-    /* Validate inner SCARQW4S v1 structure AND inner payload_crc32 when verify_crc != 0 (prevents inner-CRC bypass!) */
+    /* Validate inner SCARQW4S structure AND strict 1-to-1 version pairing (v1<->v1, v2<->v2) */
+    const uint8_t* snap_ptr = buf + (size_t)h.snap_offset;
     ScarQw4StateHeaderV1 shdr;
-    if (scar_qw4_state_validate_buf(buf + (size_t)h.snap_offset, (size_t)h.snap_len, verify_crc, &shdr) != 0) {
+    if (scar_qw4_state_validate_buf(snap_ptr, (size_t)h.snap_len, verify_crc, &shdr) != 0) {
         return -1;
     }
-    if (shdr.model_geom_hash != h.model_geom_hash ||
+    const uint32_t want_sver = is_v2 ? SCAR_QW4_STATE_VERSION_V2 : SCAR_QW4_STATE_VERSION;
+    if (shdr.version != want_sver ||
+        shdr.model_geom_hash != h.model_geom_hash ||
         shdr.step_idx != (uint64_t)h.n_tokens ||
         shdr.vocab_size == 0u) {
         return -1;
     }
     for (uint32_t i = 0u; i < h.n_tokens; ++i) {
-        uint32_t tid = scar_ld_le32(tok_ptr + (size_t)i * 4u);
+        uint32_t tid = scar_ld_le32(key_ptr + (size_t)i * 4u);
         if (tid >= shdr.vocab_size) return -1;
+    }
+    if (is_v2 && qw4_disk_prefix_verify_v2_routes(snap_ptr, &shdr, key_ptr + tok_bytes, h.n_tokens) != 0) {
+        return -1;
     }
     if (out_hdr_opt != NULL) *out_hdr_opt = h;
     if (out_state_hdr_opt != NULL) *out_state_hdr_opt = shdr;
