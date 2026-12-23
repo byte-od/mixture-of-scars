@@ -82,6 +82,8 @@ static void serve_print_usage(void) {
         "  --biorth-slots <4..512> Biorthogonal dual-wheel total slots (default: 256)\n"
         "  --biorth-buckets <1|2|4> Walsh-Rademacher orthogonal Biorth buckets (default: 1)\n"
         "  --sink-len <0..8>       Pinned attention sink slots (default: 4)\n"
+        "  --sal-decay <float>     Biorth/Ring salience decay in [0.9,0.99999] (default: 0.9995)\n"
+        "  --surp-thresh <float>   Biorth admission surprise threshold in [0,1] (default: 0.05)\n"
         "  --temp <float>          Default Tsallis-1.5 temperature >= 0 (default: 1.0)\n"
         "  --auto-cap-gain <0..4>  Zero-Sync m_8 adaptive cap gain (default: 0.0)\n"
         "  --vacuum-kappa <0..1>   Epistemic vacuum threshold (default: 0.0)\n"
@@ -477,37 +479,6 @@ typedef struct {
     int                 auto_rrr_drain;
 } ServeState;
 
-/* Step 2C DRY: Single-pass bounded BPE tokenization shared by /v1/chat/completions & /v1/scar/uscar/remember.
- * scar_bpe_encode_bytes guarantees total_out <= text_len and returns 0u if total_out > out_cap.
- * Returns 0 on success (caller frees *out_toks), 1 on empty/cap-exceeded (400), -1 on OOM (500). */
-static int serve_bpe_encode_capped(
-    const ScarBpeView* bpe,
-    const char* text,
-    size_t text_len,
-    uint32_t max_toks,
-    uint32_t** out_toks,
-    size_t* out_n
-) {
-    if (out_toks != NULL) *out_toks = NULL;
-    if (out_n != NULL) *out_n = 0u;
-    if (bpe == NULL || text == NULL || text_len == 0u || max_toks == 0u ||
-        out_toks == NULL || out_n == NULL) {
-        return 1;
-    }
-    size_t cap = (text_len < (size_t)max_toks) ? text_len : (size_t)max_toks;
-    if (cap > SIZE_MAX / sizeof(uint32_t)) return -1;
-    uint32_t* buf = (uint32_t*)malloc(cap * sizeof(uint32_t));
-    if (buf == NULL) return -1;
-    size_t n_tok = scar_bpe_encode_bytes(bpe, (const uint8_t*)text, text_len, buf, cap);
-    if (n_tok == 0u || n_tok > cap) {
-        free(buf);
-        return 1;
-    }
-    *out_toks = buf;
-    *out_n    = n_tok;
-    return 0;
-}
-
 typedef struct {
     int         cfd;
     const char* req_id;
@@ -753,11 +724,14 @@ static int serve_handle_uscar_remember(int cfd, ServeState* st, const ServeHttpR
 
     uint32_t* toks = NULL;
     size_t n_tok = 0u;
-    int bpe_rc = serve_bpe_encode_capped(st->bpe, rreq.text, rreq.text_len, SCAR_QW4_USCAR_REMEMBER_MAX_TOKENS, &toks, &n_tok);
+    int bpe_rc = scar_bpe_encode_alloc_capped(
+        st->bpe, (const uint8_t*)rreq.text, rreq.text_len, SCAR_QW4_USCAR_REMEMBER_MAX_TOKENS, &toks, &n_tok);
     if (bpe_rc != 0) {
         scar_qw4_uscar_remember_request_free(&rreq);
-        if (bpe_rc < 0) return serve_send_error(cfd, 500, "Internal Server Error", "OOM");
-        return serve_send_error(cfd, 400, "Bad Request", "'text' token count must be in [1, 1024]");
+        if (bpe_rc == -2 || bpe_rc == -3) {
+            return serve_send_error(cfd, 400, "Bad Request", "'text' token count must be in [1, 1024]");
+        }
+        return serve_send_error(cfd, 500, "Internal Server Error", "OOM");
     }
 
     uint64_t pre_fp = (st->ops.uscar_fingerprint != NULL) ? st->ops.uscar_fingerprint(st->ops.ctx) : 0ULL;
@@ -882,13 +856,13 @@ static int serve_check_stop_strings(
         size_t sl = strlen(s);
         if (sl == 0u || raw_len < sl) continue;
         size_t scan_start = (prev_raw_len >= (sl - 1u)) ? (prev_raw_len - (sl - 1u)) : 0u;
-        for (size_t p = scan_start; p + sl <= raw_len; ++p) {
-            if (raw[p] == s[0] && memcmp(raw + p, s, sl) == 0) {
-                if (!hit || p < earliest) {
-                    earliest = p;
-                    hit = 1;
-                }
-                break;
+        if (scan_start > raw_len) continue;
+        const uint8_t* found = scar_find_bytes(raw + scan_start, raw_len - scan_start, s, sl);
+        if (found != NULL) {
+            size_t p = (size_t)(found - (const uint8_t*)raw);
+            if (!hit || p < earliest) {
+                earliest = p;
+                hit = 1;
             }
         }
     }
@@ -1030,14 +1004,17 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     /* Single-pass bounded BPE encode of entire prompt (zero duplicate merge-HT build on 16-20 KB prompts!) */
     uint32_t* ptoks = NULL;
     size_t n_tok_sz = 0u;
-    int bpe_rc = serve_bpe_encode_capped(st->bpe, prompt, prompt_len, SCAR_QW4_PREFIX_CACHE_MAX_TOKENS, &ptoks, &n_tok_sz);
+    int bpe_rc = scar_bpe_encode_alloc_capped(
+        st->bpe, (const uint8_t*)prompt, prompt_len, SCAR_QW4_PREFIX_CACHE_MAX_TOKENS, &ptoks, &n_tok_sz);
     if (bpe_rc != 0) {
         free(spans);
         free(prompt);
         (void)st->ops.set_readout_params(st->ops.ctx, st->base_inv_temp, st->base_vacuum_kappa, st->base_anti_loop);
         scar_qw4_chat_request_free(&req);
-        if (bpe_rc < 0) return serve_send_error(cfd, 500, "Internal Server Error", "OOM");
-        return serve_send_error(cfd, 400, "Bad Request", "prompt tokenization empty or exceeds token cap");
+        if (bpe_rc == -2 || bpe_rc == -3) {
+            return serve_send_error(cfd, 400, "Bad Request", "prompt tokenization empty or exceeds token cap");
+        }
+        return serve_send_error(cfd, 500, "Internal Server Error", "OOM");
     }
 
     /* Wave 2D-1/2D-2: Injection-proof structural span -> per-token ScarRingBank route & tag map (NULL for K=1) */
@@ -2546,7 +2523,6 @@ int main(int argc, char** argv) {
     uint32_t disk_entries     = 8u;
     uint32_t disk_mb          = 2048u;
     int      allow_remote_adm = 0;
-    int      auto_rrr_drain   = 0;
     uint32_t max_tokens       = SCAR_QW4_AGENT_DEFAULT_MAX_TOKENS;
     uint32_t max_body         = SCAR_SERVE_DEFAULT_MAX_BODY;
 
@@ -2605,10 +2581,6 @@ int main(int argc, char** argv) {
             }
         } else if (strcmp(a, "--allow-remote-admin") == 0) {
             allow_remote_adm = 1;
-        } else if (strcmp(a, "--auto-rrr") == 0) {
-            auto_rrr_drain = 1;
-        } else if (strcmp(a, "--no-auto-rrr") == 0) {
-            auto_rrr_drain = 0;
         } else if (strcmp(a, "--max-tokens") == 0) {
             if (++i >= argc ||
                 scar_cli_parse_u32_bounded("scar-qw4-serve:", "--max-tokens", argv[i], 1u,
@@ -2711,7 +2683,7 @@ int main(int argc, char** argv) {
     st.reactive_anti_loop = opts.cfg.reactive_anti_loop;
     st.init_state_bytes   = st.ops.state_bytes(st.ops.ctx);
     st.allow_remote_admin = allow_remote_adm;
-    st.auto_rrr_drain     = auto_rrr_drain;
+    st.auto_rrr_drain     = opts.auto_rrr_drain;
 
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0) {

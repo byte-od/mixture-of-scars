@@ -1634,13 +1634,16 @@ uint32_t scar_qw4_resolve_prefix_token_len(
             return k;
         }
     }
-    /* Exact fallback: re-encode prompt[0..boundary_bytes) and verify memcmp against ptoks */
-    size_t sp_sz = scar_bpe_encode_bytes(bpe, (const uint8_t*)prompt, boundary_bytes, NULL, 0u);
-    if (sp_sz == 0u || sp_sz >= (size_t)n_toks) return 0u;
-    uint32_t* sp_ids = (uint32_t*)malloc(sp_sz * sizeof(uint32_t));
-    if (sp_ids == NULL) return 0u;
+    /* Exact fallback: single-pass bounded re-encode of prompt[0..boundary_bytes) and memcmp against ptoks */
+    if (n_toks <= 1u) return 0u;
+    uint32_t* sp_ids = NULL;
+    size_t sp_sz = 0u;
+    if (scar_bpe_encode_alloc_capped(
+            bpe, (const uint8_t*)prompt, boundary_bytes, (size_t)(n_toks - 1u), &sp_ids, &sp_sz) != 0) {
+        return 0u;
+    }
     uint32_t res = 0u;
-    if (scar_bpe_encode_bytes(bpe, (const uint8_t*)prompt, boundary_bytes, sp_ids, sp_sz) == sp_sz &&
+    if (sp_sz > 0u && sp_sz < (size_t)n_toks &&
         memcmp(sp_ids, ptoks, sp_sz * sizeof(uint32_t)) == 0) {
         res = (uint32_t)sp_sz;
     }
@@ -3029,17 +3032,6 @@ static int qw4_xml_ident_valid(const char* p, size_t n) {
     return 1;
 }
 
-static const char* qw4_memmem(const char* hay, size_t hay_len, const char* needle, size_t needle_len) {
-    if (needle_len == 0u) return hay;
-    if (hay == NULL || needle == NULL || hay_len < needle_len) return NULL;
-    for (size_t i = 0u; i + needle_len <= hay_len; ++i) {
-        if (hay[i] == needle[0] && memcmp(hay + i, needle, needle_len) == 0) {
-            return hay + i;
-        }
-    }
-    return NULL;
-}
-
 /* Atomically formats historical OpenAI tool_call as Qwen4 native XML <function=...><parameter=...>...</parameter></function>.
  * Returns 0 on full success (appended to dst), or -1 on any schema/injection/parse issue (dst untouched, caller uses JSON). */
 static int qw4_try_append_tool_call_xml(Qw4StrBuf* dst, const char* fn_name, const char* fn_args) {
@@ -3110,7 +3102,7 @@ static int qw4_try_append_tool_call_xml(Qw4StrBuf* dst, const char* fn_name, con
                 };
                 int has_forbidden = 0;
                 for (size_t fi = 0u; fi < sizeof(kForbiddenFraming) / sizeof(kForbiddenFraming[0]); ++fi) {
-                    if (qw4_memmem(vp, vlen, kForbiddenFraming[fi].tag, kForbiddenFraming[fi].len) != NULL) {
+                    if ((const char*)scar_find_bytes(vp, vlen, kForbiddenFraming[fi].tag, kForbiddenFraming[fi].len) != NULL) {
                         has_forbidden = 1;
                         break;
                     }
@@ -3369,36 +3361,32 @@ int scar_qw4_cache_capture_post_turn_routed(
         return 0;
     }
 
-    size_t canon_sz = scar_bpe_encode_bytes(bpe, (const uint8_t*)sb.data, sb.len, NULL, 0u);
-    if (canon_sz == 0u || canon_sz > (size_t)SCAR_QW4_PREFIX_CACHE_MAX_TOKENS) {
+    if (turn_prefix_toks >= SCAR_QW4_PREFIX_CACHE_MAX_TOKENS) {
         sb_free(&sb);
         return 0;
     }
+    size_t max_canon = (size_t)(SCAR_QW4_PREFIX_CACHE_MAX_TOKENS - turn_prefix_toks);
+    uint32_t* canon_toks = NULL;
+    size_t canon_sz = 0u;
+    if (scar_bpe_encode_alloc_capped(
+            bpe, (const uint8_t*)sb.data, sb.len, max_canon, &canon_toks, &canon_sz) != 0) {
+        sb_free(&sb);
+        return 0;
+    }
+    sb_free(&sb);
     uint32_t canon_n = (uint32_t)canon_sz;
     uint64_t total_u64 = (uint64_t)turn_prefix_toks + (uint64_t)canon_n;
     if (total_u64 > (uint64_t)SCAR_QW4_PREFIX_CACHE_MAX_TOKENS || total_u64 > SCAR_QW4_STATE_MAX_STEP_IDX) {
-        sb_free(&sb);
+        free(canon_toks);
         return 0;
     }
     uint32_t total = (uint32_t)total_u64;
     if (!qw4_cache_snapshot_fits(ops, cache, total,
                                  prompt_route_ids_opt != NULL ? 1 : 0,
                                  prompt_route_tags_opt != NULL ? 1 : 0, NULL)) {
-        sb_free(&sb);
-        return 0;
-    }
-
-    uint32_t* canon_toks = (uint32_t*)malloc(canon_sz * sizeof(uint32_t));
-    if (canon_toks == NULL) {
-        sb_free(&sb);
-        return 0;
-    }
-    if (scar_bpe_encode_bytes(bpe, (const uint8_t*)sb.data, sb.len, canon_toks, canon_sz) != canon_sz) {
         free(canon_toks);
-        sb_free(&sb);
         return 0;
     }
-    sb_free(&sb);
 
     /* Guarantee zero cross-boundary BPE merge across turn_prefix_toks (full assistant header identity) */
     if (canon_sz < hdr_n || memcmp(canon_toks, hdr_toks, hdr_n * sizeof(uint32_t)) != 0) {
@@ -4446,7 +4434,7 @@ static const char* qw4_xml_find_ident_tag(
 ) {
     const char* cur = lo;
     while (cur < hi) {
-        const char* cand = qw4_memmem(cur, (size_t)(hi - cur), prefix, prefix_len);
+        const char* cand = (const char*)scar_find_bytes(cur, (size_t)(hi - cur), prefix, prefix_len);
         if (cand == NULL) return NULL;
         if (qw4_xml_has_ident_tag_at(cand, hi, prefix, prefix_len, out_after_gt_opt)) return cand;
         cur = cand + prefix_len;
@@ -4458,17 +4446,17 @@ static const char* qw4_xml_find_ident_tag(
  * while still allowing literal code strings such as `const char* s = "</parameter></function>";`. */
 static int qw4_xml_val_has_function_smuggling(const char* val_start, const char* close_tag) {
     /* Pass A: on first </function>, run tail scans ONCE (strictly O(N)); on each </function>, check immediate </function>/<think>. */
-    const char* first_fc = qw4_memmem(val_start, (size_t)(close_tag - val_start), "</function>", 11u);
+    const char* first_fc = (const char*)scar_find_bytes(val_start, (size_t)(close_tag - val_start), "</function>", 11u);
     if (first_fc != NULL) {
         const char* tail = first_fc + 11u;
-        if (qw4_memmem(tail, (size_t)(close_tag - tail), "<tool_call>", 11u) != NULL ||
+        if ((const char*)scar_find_bytes(tail, (size_t)(close_tag - tail), "<tool_call>", 11u) != NULL ||
             qw4_xml_find_ident_tag(tail, close_tag, "<function=",  10u, NULL) != NULL ||
             qw4_xml_find_ident_tag(tail, close_tag, "<parameter=", 11u, NULL) != NULL) {
             return 1;
         }
         const char* scan = first_fc;
         while (scan < close_tag) {
-            const char* fc = qw4_memmem(scan, (size_t)(close_tag - scan), "</function>", 11u);
+            const char* fc = (const char*)scar_find_bytes(scan, (size_t)(close_tag - scan), "</function>", 11u);
             if (fc == NULL) break;
             const char* after = fc + 11u;
             while (after < close_tag && qw4_is_ascii_ws((uint8_t)*after)) after++;
@@ -4483,16 +4471,16 @@ static int qw4_xml_val_has_function_smuggling(const char* val_start, const char*
 
     /* Pass B: on first inner </parameter>, run tail scans ONCE for <tool_call> / <function=ID> (omitted </function>,
      * including prose between calls), and check each </parameter> for immediate <think>. */
-    const char* first_pc = qw4_memmem(val_start, (size_t)(close_tag - val_start), "</parameter>", 12u);
+    const char* first_pc = (const char*)scar_find_bytes(val_start, (size_t)(close_tag - val_start), "</parameter>", 12u);
     if (first_pc != NULL) {
         const char* ptail = first_pc + 12u;
-        if (qw4_memmem(ptail, (size_t)(close_tag - ptail), "<tool_call>", 11u) != NULL ||
+        if ((const char*)scar_find_bytes(ptail, (size_t)(close_tag - ptail), "<tool_call>", 11u) != NULL ||
             qw4_xml_find_ident_tag(ptail, close_tag, "<function=", 10u, NULL) != NULL) {
             return 1;
         }
         const char* pscan = first_pc;
         while (pscan < close_tag) {
-            const char* pc = qw4_memmem(pscan, (size_t)(close_tag - pscan), "</parameter>", 12u);
+            const char* pc = (const char*)scar_find_bytes(pscan, (size_t)(close_tag - pscan), "</parameter>", 12u);
             if (pc == NULL) break;
             const char* after = pc + 12u;
             while (after < close_tag && qw4_is_ascii_ws((uint8_t)*after)) after++;
@@ -4505,7 +4493,7 @@ static int qw4_xml_val_has_function_smuggling(const char* val_start, const char*
     }
 
     /* Pass C: any inner <tool_call> followed anywhere before close_tag by <function=ID> (omitted </parameter></function>). */
-    const char* first_tc = qw4_memmem(val_start, (size_t)(close_tag - val_start), "<tool_call>", 11u);
+    const char* first_tc = (const char*)scar_find_bytes(val_start, (size_t)(close_tag - val_start), "<tool_call>", 11u);
     if (first_tc != NULL && qw4_xml_find_ident_tag(first_tc + 11u, close_tag, "<function=", 10u, NULL) != NULL) {
         return 1;
     }
@@ -4591,7 +4579,7 @@ static int qw4_parse_tool_call_qwen4_xml_block(
         const char* scan = val_start;
         const char* close_tag = NULL;
         while (scan < fn_end) {
-            const char* cand = qw4_memmem(scan, (size_t)(fn_end - scan), "</parameter>", 12u);
+            const char* cand = (const char*)scar_find_bytes(scan, (size_t)(fn_end - scan), "</parameter>", 12u);
             if (cand == NULL) break;
             const char* after = cand + 12u;
             while (after < fn_end && qw4_is_ascii_ws((uint8_t)*after)) after++;
@@ -4760,11 +4748,11 @@ int scar_qw4_parse_assistant_output_opts(
     int tc_done = (allow_tool_calls == 0) ? 1 : 0;
     while (rem > 0u) {
         if (!t_done && (next_t == NULL || next_t < cur)) {
-            next_t = qw4_memmem(cur, rem, QW4_CHATML_THINK_OPEN, sizeof(QW4_CHATML_THINK_OPEN) - 1u);
+            next_t = (const char*)scar_find_bytes(cur, rem, QW4_CHATML_THINK_OPEN, sizeof(QW4_CHATML_THINK_OPEN) - 1u);
             if (next_t == NULL) t_done = 1;
         }
         if (!tc_done && (next_tc == NULL || next_tc < cur)) {
-            next_tc = qw4_memmem(cur, rem, "<tool_call>", 11u);
+            next_tc = (const char*)scar_find_bytes(cur, rem, "<tool_call>", 11u);
             if (next_tc == NULL) tc_done = 1;
         }
         const char* t_open  = next_t;
@@ -4779,7 +4767,7 @@ int scar_qw4_parse_assistant_output_opts(
             }
             const char* after_open = t_open + 7u;
             size_t after_len = (size_t)((base + base_len) - after_open);
-            const char* t_close = qw4_memmem(after_open, after_len, "</think>", 8u);
+            const char* t_close = (const char*)scar_find_bytes(after_open, after_len, "</think>", 8u);
             const char* r_seg = after_open;
             size_t r_len = (t_close != NULL) ? (size_t)(t_close - after_open) : after_len;
             if (r_len > 0u) {
@@ -4797,7 +4785,7 @@ int scar_qw4_parse_assistant_output_opts(
             }
             const char* body_start = tc_open + 11u;
             size_t body_rem = (size_t)((base + base_len) - body_start);
-            const char* tc_close = qw4_memmem(body_start, body_rem, "</tool_call>", 12u);
+            const char* tc_close = (const char*)scar_find_bytes(body_start, body_rem, "</tool_call>", 12u);
             if (tc_close == NULL) {
                 /* Unclosed <tool_call>: preserve raw text in visible content without crashing */
                 sb_append_mem(&vis, tc_open, (size_t)((base + base_len) - tc_open));

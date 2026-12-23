@@ -16146,6 +16146,310 @@ static int test_gate35_wave2d4_hier_prune_exact(void) {
     return 0;
 }
 
+static size_t g36_bpe_ref_chunk_minrank(
+    const uint32_t byte_to_tok[256],
+    const ScarBpeMergeEntry* merges,
+    uint32_t num_merges,
+    const uint8_t* chunk,
+    size_t chunk_len,
+    uint32_t* out_seq
+) {
+    for (size_t i = 0u; i < chunk_len; ++i) out_seq[i] = byte_to_tok[chunk[i]];
+    size_t n = chunk_len;
+    while (n > 1u) {
+        uint32_t best_rank = UINT32_MAX;
+        size_t best_pos = 0u;
+        uint32_t best_m = 0u;
+        for (size_t i = 0u; i + 1u < n; ++i) {
+            for (uint32_t m = 0u; m < num_merges; ++m) {
+                if (merges[m].left_id == out_seq[i] && merges[m].right_id == out_seq[i + 1u]) {
+                    if (m < best_rank) {
+                        best_rank = m;
+                        best_pos  = i;
+                        best_m    = merges[m].merged_id;
+                    }
+                    break;
+                }
+            }
+        }
+        if (best_rank == UINT32_MAX) break;
+        out_seq[best_pos] = best_m;
+        memmove(out_seq + best_pos + 1u, out_seq + best_pos + 2u, (n - best_pos - 2u) * sizeof(uint32_t));
+        n--;
+    }
+    return n;
+}
+
+static int test_gate36_wave2e1_bpe_nlogn_prompt_file_and_256k_cap(void) {
+    /* 1. Build a rich SCARBPE1 fixture (256 bytes + 10 merges incl. chained & non-monotonic + 4 specials) */
+    const uint32_t V = 270u;
+    uint32_t offsets[271];
+    uint8_t strings[1024];
+    uint32_t sp = 0u;
+    uint32_t byte_to_tok[256];
+    for (uint32_t b = 0u; b < 256u; ++b) {
+        offsets[b] = sp;
+        strings[sp++] = (uint8_t)b;
+        byte_to_tok[b] = b;
+    }
+    const char* extra_toks[14] = {
+        "aa", "aaaa", "ab", "aba", "ababa", "  ", "th", "the", "in", "ing",
+        "<|im_start|>", "<|im_end|>", "<think>", "</think>"
+    };
+    for (uint32_t e = 0u; e < 14u; ++e) {
+        size_t l = strlen(extra_toks[e]);
+        offsets[256u + e] = sp;
+        memcpy(strings + sp, extra_toks[e], l);
+        sp += (uint32_t)l;
+    }
+    offsets[V] = sp;
+
+    /* Monotonic merge table */
+    const ScarBpeMergeEntry merges_ok[10] = {
+        { (uint32_t)'a', (uint32_t)'a', 256u }, /* 0: "a"+"a" -> "aa" */
+        { 256u,          256u,          257u }, /* 1: "aa"+"aa" -> "aaaa" */
+        { (uint32_t)'a', (uint32_t)'b', 258u }, /* 2: "a"+"b" -> "ab" */
+        { 258u,          (uint32_t)'a', 259u }, /* 3: "ab"+"a" -> "aba" */
+        { 258u,          259u,          260u }, /* 4: "ab"+"aba" -> "ababa" */
+        { (uint32_t)' ', (uint32_t)' ', 261u }, /* 5: " "+" " -> "  " */
+        { (uint32_t)'t', (uint32_t)'h', 262u }, /* 6: "t"+"h" -> "th" */
+        { 262u,          (uint32_t)'e', 263u }, /* 7: "th"+"e" -> "the" */
+        { (uint32_t)'i', (uint32_t)'n', 264u }, /* 8: "i"+"n" -> "in" */
+        { 264u,          (uint32_t)'g', 265u }, /* 9: "in"+"g" -> "ing" */
+    };
+
+    size_t bpe_sz = scar_bpe_pack_to_buf(V, 10u, 266u, 267u, offsets, strings, sp, merges_ok, NULL, 0u);
+    CHECK_TRUE(bpe_sz > 0u, "Gate 36A: bpe pack size");
+    uint8_t* bpe_buf = (uint8_t*)malloc(bpe_sz);
+    CHECK_TRUE(bpe_buf != NULL &&
+               scar_bpe_pack_to_buf(V, 10u, 266u, 267u, offsets, strings, sp, merges_ok, bpe_buf, bpe_sz) == bpe_sz,
+               "Gate 36A: bpe pack mono");
+    ScarBpeView bv;
+    CHECK_TRUE(scar_bpe_view_bind(bpe_buf, bpe_sz, 1, &bv) == 0, "Gate 36A: bpe bind mono");
+
+    /* Exact parity against brute-force reference across <=64 and >64 chunks */
+    const char* cases[6] = {
+        "a", "aaaaaa", "abababab", "the thinking thing in abababa",
+        "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzabababab",
+        "aaaaabbbbbabababaaaathetheingingingzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz"
+    };
+    for (size_t ci = 0u; ci < 6u; ++ci) {
+        size_t clen = strlen(cases[ci]);
+        uint32_t got[256], ref[256];
+        size_t gn = scar_bpe_encode_bytes(&bv, (const uint8_t*)cases[ci], clen, got, 256u);
+        size_t rn = g36_bpe_ref_chunk_minrank(byte_to_tok, merges_ok, 10u, (const uint8_t*)cases[ci], clen, ref);
+        CHECK_TRUE(gn > 0u && gn == rn && memcmp(got, ref, gn * sizeof(uint32_t)) == 0,
+                   "Gate 36A: O(L log L) exact parity vs brute-force reference");
+    }
+
+    /* Non-monotonic merge table (rank 0: "ab"+"a"->"aba", rank 1: "a"+"b"->"ab") verifying ZERO seam at L=64->65! */
+    {
+        ScarBpeMergeEntry merges_nm[2] = {
+            { 258u,          (uint32_t)'a', 259u }, /* rank 0: "ab"+"a" -> "aba" */
+            { (uint32_t)'a', (uint32_t)'b', 258u }, /* rank 1: "a"+"b"  -> "ab"  */
+        };
+        size_t nmsz = scar_bpe_pack_to_buf(V, 2u, 266u, 267u, offsets, strings, sp, merges_nm, NULL, 0u);
+        uint8_t* nmbuf = (uint8_t*)malloc(nmsz);
+        ScarBpeView nmv;
+        CHECK_TRUE(nmbuf != NULL &&
+                   scar_bpe_pack_to_buf(V, 2u, 266u, 267u, offsets, strings, sp, merges_nm, nmbuf, nmsz) == nmsz &&
+                   scar_bpe_view_bind(nmbuf, nmsz, 1, &nmv) == 0,
+                   "Gate 36A: non-monotonic BPE pack/bind");
+        char nm_long[80];
+        memset(nm_long, 'z', 65u);
+        memcpy(nm_long + 65u, "abab", 4u);
+        uint32_t short_toks[16], long_toks[80], ref_short[16], ref_long[80];
+        size_t sn = scar_bpe_encode_bytes(&nmv, (const uint8_t*)"abab", 4u, short_toks, 16u);
+        size_t ln = scar_bpe_encode_bytes(&nmv, (const uint8_t*)nm_long, 69u, long_toks, 80u);
+        size_t rsn = g36_bpe_ref_chunk_minrank(byte_to_tok, merges_nm, 2u, (const uint8_t*)"abab", 4u, ref_short);
+        size_t rln = g36_bpe_ref_chunk_minrank(byte_to_tok, merges_nm, 2u, (const uint8_t*)nm_long, 69u, ref_long);
+        CHECK_TRUE(sn == rsn && ln == rln &&
+                   memcmp(short_toks, ref_short, sn * sizeof(uint32_t)) == 0 &&
+                   memcmp(long_toks, ref_long, ln * sizeof(uint32_t)) == 0 &&
+                   ln == 65u + sn && memcmp(long_toks + 65u, short_toks, sn * sizeof(uint32_t)) == 0,
+                   "Gate 36A: non-monotonic zero-seam L<=64 vs L>64 parity");
+        free(nmbuf);
+    }
+
+    /* Special tokens + multi-space split + num_merges==0 fast-path + size-query mode */
+    {
+        const char* sstr = "<|im_start|>user\n   the    aaaa<think>aba</think><|im_end|>";
+        size_t slen = strlen(sstr);
+        size_t qn = scar_bpe_encode_bytes(&bv, (const uint8_t*)sstr, slen, NULL, 0u);
+        uint32_t* sids = NULL;
+        size_t sn = 0u;
+        CHECK_TRUE(qn > 0u &&
+                   scar_bpe_encode_alloc_capped(&bv, (const uint8_t*)sstr, slen, qn, &sids, &sn) == 0 &&
+                   sn == qn && sids != NULL && sids[0] == 266u && sids[sn - 1u] == 267u,
+                   "Gate 36A: special tokens + size-query + exact-fit alloc_capped");
+        uint8_t dec[128];
+        size_t dn = scar_bpe_decode_tokens(&bv, sids, sn, dec, sizeof(dec));
+        CHECK_TRUE(dn == slen && memcmp(dec, sstr, slen) == 0, "Gate 36A: special round-trip");
+        free(sids);
+
+        /* Error-code polarity: -2 over-cap, -3 empty, -1 invalid args */
+        uint32_t* err_ids = (uint32_t*)(uintptr_t)1u;
+        size_t err_n = 99u;
+        CHECK_TRUE(scar_bpe_encode_alloc_capped(&bv, (const uint8_t*)sstr, slen, qn - 1u, &err_ids, &err_n) == -2 &&
+                   err_ids == NULL && err_n == 0u,
+                   "Gate 36A: alloc_capped returns -2 when over max_tokens");
+        CHECK_TRUE(scar_bpe_encode_alloc_capped(&bv, (const uint8_t*)"", 0u, 16u, &err_ids, &err_n) == -3,
+                   "Gate 36A: alloc_capped returns -3 on empty input");
+        ScarBpeView bad_bv = bv;
+        bad_bv.hdr.vocab_size = 0u;
+        CHECK_TRUE(scar_bpe_encode_alloc_capped(&bad_bv, (const uint8_t*)"", 0u, 0u, &err_ids, &err_n) == -1,
+                   "Gate 36A: invalid view returns -1 even when text_len==0 and max_tokens==0");
+        CHECK_TRUE(scar_bpe_encode_alloc_capped(NULL, (const uint8_t*)"a", 1u, 16u, &err_ids, &err_n) == -1 &&
+                   scar_bpe_encode_alloc_capped(&bv, (const uint8_t*)"a", 1u, 16u, NULL, &err_n) == -1 &&
+                   scar_bpe_encode_alloc_capped(&bv, (const uint8_t*)"a", 1u, 0u, &err_ids, &err_n) == -2,
+                   "Gate 36A: alloc_capped -1/-2 edge codes");
+
+        /* num_merges == 0 fast path (skips is_merged & ht allocations) */
+        size_t zsz = scar_bpe_pack_to_buf(V, 0u, 266u, 267u, offsets, strings, sp, NULL, NULL, 0u);
+        uint8_t* zbuf = (uint8_t*)malloc(zsz);
+        ScarBpeView zv;
+        CHECK_TRUE(zbuf != NULL &&
+                   scar_bpe_pack_to_buf(V, 0u, 266u, 267u, offsets, strings, sp, NULL, zbuf, zsz) == zsz &&
+                   scar_bpe_view_bind(zbuf, zsz, 1, &zv) == 0,
+                   "Gate 36A: num_merges==0 pack/bind");
+        uint32_t* zids = NULL;
+        size_t zn = 0u;
+        CHECK_TRUE(scar_bpe_encode_alloc_capped(&zv, (const uint8_t*)"<think>hello</think>", 20u, 64u, &zids, &zn) == 0 &&
+                   zn == 7u && zids[0] == 268u && zids[6] == 269u,
+                   "Gate 36A: num_merges==0 special+byte encode");
+        free(zids);
+        free(zbuf);
+    }
+
+    /* 2. Gate 36B: 256 KB adversarial single-chunk stress test (O(L log L) speed + exact round-trip + tight cap) */
+    {
+        const size_t N256 = 262144u;
+        uint8_t* big_a = (uint8_t*)malloc(N256);
+        uint8_t* big_p = (uint8_t*)malloc(N256);
+        uint8_t* big_d = (uint8_t*)malloc(N256);
+        CHECK_TRUE(big_a != NULL && big_p != NULL && big_d != NULL, "Gate 36B: alloc 256KB stress");
+        memset(big_a, 'a', N256);
+        const char* pat = "the thinking thing in abababa ";
+        size_t pat_len = strlen(pat);
+        for (size_t i = 0u; i < N256; ++i) big_p[i] = (uint8_t)pat[i % pat_len];
+
+        double t0 = scar_monotonic_ms();
+        uint32_t* a_ids = NULL;
+        size_t a_n = 0u;
+        /* Pass tight max_tokens = N256/4 (65536) < text_len (262144) to exercise tmp_chunk cap path! */
+        CHECK_TRUE(scar_bpe_encode_alloc_capped(&bv, big_a, N256, N256 / 4u, &a_ids, &a_n) == 0 &&
+                   a_n == N256 / 4u,
+                   "Gate 36B: 256KB 'a'*N compresses 4x to exact tight cap");
+        for (size_t i = 0u; i < a_n; ++i) {
+            if (a_ids[i] != 257u) { CHECK_TRUE(0, "Gate 36B: expected 'aaaa' token 257"); }
+        }
+        uint32_t* p_ids = NULL;
+        size_t p_n = 0u;
+        CHECK_TRUE(scar_bpe_encode_alloc_capped(&bv, big_p, N256, N256, &p_ids, &p_n) == 0 &&
+                   p_n > 0u && p_n < N256,
+                   "Gate 36B: 256KB single-spaced prose encodes cleanly");
+        double ms = scar_monotonic_ms() - t0;
+        CHECK_TRUE(ms < 2500.0, "Gate 36B: 512KB total BPE O(L log L) finished well under 2.5s even under ASan");
+        size_t d_n = scar_bpe_decode_tokens(&bv, p_ids, p_n, big_d, N256);
+        CHECK_TRUE(d_n == N256 && memcmp(big_d, big_p, N256) == 0, "Gate 36B: 256KB prose exact round-trip");
+        free(a_ids);
+        free(p_ids);
+        free(big_a);
+        free(big_p);
+        free(big_d);
+    }
+    free(bpe_buf);
+
+    /* 3. Gate 36C: SCAR_QW4_PREFIX_CACHE_MAX_TOKENS == 262144u boundary checks */
+    {
+        CHECK_TRUE(SCAR_QW4_PREFIX_CACHE_MAX_TOKENS == 262144u, "Gate 36C: 256K prefix cache cap");
+        size_t b128k = scar_qw4_disk_prefix_calc_total_bytes(131072u, 1024u);
+        size_t b256k = scar_qw4_disk_prefix_calc_total_bytes(262144u, 1024u);
+        size_t bover = scar_qw4_disk_prefix_calc_total_bytes(262145u, 1024u);
+        size_t bv3_256k = scar_qw4_disk_prefix_calc_total_bytes_ex(262144u, 1, 1, 1024u);
+        CHECK_TRUE(b128k > 131072u * 4u && b256k > 262144u * 4u &&
+                   bv3_256k > 262144u * 9u && bover == 0u,
+                   "Gate 36C: SCARQW4P v1/v3 supports 128K..256K and rejects 262145");
+    }
+
+    /* 4. Gate 36D: scar-qw4-infer CLI --prompt-file + --sal-decay/--surp-thresh/--auto-rrr + Law-10 rejections */
+    {
+        const unsigned long pid = (unsigned long)getpid();
+        char p_m[512], p_e[512], p_b[512], p_u[512], p_pf[512], p_sym[512], p_nul[512], p_st[512];
+        CHECK_TRUE(scar_fmt_tmp_path(p_m,   sizeof(p_m),   "scar_g36_%lu.qw4.scar", pid) == 0 &&
+                   scar_fmt_tmp_path(p_e,   sizeof(p_e),   "scar_g36_%lu.eng.scar", pid) == 0 &&
+                   scar_fmt_tmp_path(p_b,   sizeof(p_b),   "scar_g36_%lu.bpe.scar", pid) == 0 &&
+                   scar_fmt_tmp_path(p_u,   sizeof(p_u),   "scar_g36_%lu.uscar",    pid) == 0 &&
+                   scar_fmt_tmp_path(p_pf,  sizeof(p_pf),  "scar_g36_%lu.prompt.txt", pid) == 0 &&
+                   scar_fmt_tmp_path(p_sym, sizeof(p_sym), "scar_g36_%lu.prompt.lnk", pid) == 0 &&
+                   scar_fmt_tmp_path(p_nul, sizeof(p_nul), "scar_g36_%lu.prompt.nul", pid) == 0 &&
+                   scar_fmt_tmp_path(p_st,  sizeof(p_st),  "scar_g36_%lu.state",      pid) == 0,
+                   "Gate 36D: tmp paths");
+        (void)unlink(p_m); (void)unlink(p_e); (void)unlink(p_b); (void)unlink(p_u);
+        (void)unlink(p_pf); (void)unlink(p_sym); (void)unlink(p_nul); (void)unlink(p_st);
+
+        uint64_t chash36 = 0ULL;
+        CHECK_TRUE(scar_test_qw4_build_full_fixture(p_m, p_e, p_b, p_u, &chash36) == 0,
+                   "Gate 36D: build full fixture");
+        const char* ptxt = "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>abc";
+        CHECK_TRUE(scar_write_buffer_atomic(p_pf, ptxt, strlen(ptxt)) == 0, "Gate 36D: write prompt file");
+        const uint8_t nul_bytes[5] = { 'h', 'i', 0u, '!', '\n' };
+        CHECK_TRUE(scar_write_buffer_atomic(p_nul, nul_bytes, sizeof(nul_bytes)) == 0, "Gate 36D: write nul file");
+        CHECK_TRUE(symlink(p_pf, p_sym) == 0, "Gate 36D: create prompt symlink");
+
+        const char* cli_cands[4] = { "build_san/scar-qw4-infer", "./scar-qw4-infer",
+                                     "build/scar-qw4-infer", "native/build/scar-qw4-infer" };
+        const char* cli_bin = scar_test_find_cli_bin(cli_cands, 4u);
+        CHECK_TRUE(cli_bin != NULL, "Gate 36D: scar-qw4-infer binary not found");
+        char cmd[4096];
+
+        /* Happy path with --prompt-file + --bpe + --sal-decay + --surp-thresh + --auto-rrr + --save-state */
+        snprintf(cmd, sizeof(cmd),
+                 "%s --backend cpu --model '%s' --bpe '%s' --uscar '%s' --prompt-file '%s' "
+                 "--ring-profile agent-pro --ring-len 32 --biorth-slots 8 --sink-len 2 "
+                 "--sal-decay 0.999 --surp-thresh 0.0 --auto-rrr --think-budget 2 "
+                 "--save-state '%s' --max-tokens 4 >/dev/null 2>&1",
+                 cli_bin, p_m, p_b, p_u, p_pf, p_st);
+        CHECK_TRUE(system(cmd) == 0, "Gate 36D: --prompt-file + --bpe + --auto-rrr + --sal-decay/--surp-thresh happy path");
+
+        /* Happy path byte-fallback (without --bpe) */
+        snprintf(cmd, sizeof(cmd),
+                 "%s --backend cpu --model '%s' --prompt-file '%s' --ring-len 16 --biorth-slots 4 --sink-len 2 --max-tokens 2 >/dev/null 2>&1",
+                 cli_bin, p_m, p_pf);
+        CHECK_TRUE(system(cmd) == 0, "Gate 36D: --prompt-file without --bpe byte-fallback happy path");
+
+        /* Adversarial rejections (fail-closed Law-10 & mutual exclusion) */
+        snprintf(cmd, sizeof(cmd), "%s --backend cpu --model '%s' --prompt 'hi' --prompt-file '%s' >/dev/null 2>&1", cli_bin, p_m, p_pf);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 36D: reject --prompt + --prompt-file");
+        snprintf(cmd, sizeof(cmd), "%s --backend cpu --model '%s' --prompt '' --prompt-file '%s' >/dev/null 2>&1", cli_bin, p_m, p_pf);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 36D: reject empty --prompt + --prompt-file");
+        snprintf(cmd, sizeof(cmd), "%s --backend cpu --model '%s' --prompt-file '%s' --prompt-tokens 1,2 >/dev/null 2>&1", cli_bin, p_m, p_pf);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 36D: reject --prompt-file + --prompt-tokens");
+        snprintf(cmd, sizeof(cmd), "%s --backend cpu --model '%s' --auto-rrr --prompt 'hi' >/dev/null 2>&1", cli_bin, p_m);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 36D: reject --auto-rrr without --uscar");
+        snprintf(cmd, sizeof(cmd), "%s --backend cpu --model '%s' --uscar '%s' --auto-rrr --bench-o1 4 >/dev/null 2>&1", cli_bin, p_m, p_u);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 36D: reject --auto-rrr + --bench-o1");
+        snprintf(cmd, sizeof(cmd), "%s --backend cpu --model '%s' --bench-o1 4 --prompt-file '%s' >/dev/null 2>&1", cli_bin, p_m, p_pf);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 36D: reject --bench-o1 + --prompt-file");
+        snprintf(cmd, sizeof(cmd), "%s --backend cpu --model '%s' --prompt-file '%s' >/dev/null 2>&1", cli_bin, p_m, p_sym);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 36D: Law-10 reject symlink --prompt-file");
+        snprintf(cmd, sizeof(cmd), "%s --backend cpu --model '%s' --prompt-file '%s' --save-state '%s' >/dev/null 2>&1", cli_bin, p_m, p_pf, p_pf);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 36D: Law-10 reject --prompt-file/--save-state aliasing");
+        snprintf(cmd, sizeof(cmd), "%s --backend cpu --model '%s' --prompt-file '%s' >/dev/null 2>&1", cli_bin, p_m, p_nul);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 36D: reject embedded NUL in --prompt-file");
+        snprintf(cmd, sizeof(cmd), "%s --backend cpu --model '%s' --sal-decay 0.5 >/dev/null 2>&1", cli_bin, p_m);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 36D: reject out-of-range --sal-decay");
+        snprintf(cmd, sizeof(cmd), "%s --backend cpu --model '%s' --surp-thresh 1.5 >/dev/null 2>&1", cli_bin, p_m);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 36D: reject out-of-range --surp-thresh");
+
+        (void)unlink(p_m); (void)unlink(p_e); (void)unlink(p_b); (void)unlink(p_u);
+        (void)unlink(p_pf); (void)unlink(p_sym); (void)unlink(p_nul); (void)unlink(p_st);
+    }
+
+    printf("[PASS] Gate 36: Wave 2E-1 O(N log N) SCARBPE1 + Law-10 --prompt-file + 256K Cap + Shared CLI Knobs\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -16183,6 +16487,7 @@ int main(void) {
     if (test_gate33_wave2d2_agent_pro_supersede_ring_fp16_and_v3_prefix_cache() != 0) return 1;
     if (test_gate34_wave2d3_elastic_biorth_m8_reactive_brake() != 0) return 1;
     if (test_gate35_wave2d4_hier_prune_exact() != 0) return 1;
-    printf("=== ALL 35 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate36_wave2e1_bpe_nlogn_prompt_file_and_256k_cap() != 0) return 1;
+    printf("=== ALL 36 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

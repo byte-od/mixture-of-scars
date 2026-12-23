@@ -1,6 +1,6 @@
 # Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`/`SCARQW4P`), `Safetensors` & `ScarJsonCursor`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`111` Estado 1 + `6` Estado 2 = `117` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`116` Estado 1 + `6` Estado 2 = `122` símbolos (`0` Estado 3)**
 
 ## Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`/`SCARQW4P`), `Safetensors` & `ScarJsonCursor`
 
@@ -118,6 +118,11 @@
 | `scar_qw4_disk_prefix_key_bytes_u64` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Calculadora 64-bit overflow-safe de bytes de chave `4*n`/`5*n`/`9*n` (`scar_qw4_containers.c` + `scar_qw4_agent.c` + `scar_test_qw4_reseal_disk_prefix_crcs` em Gates 32/33, Wave 2D-2) |
 | `ScarQw4StateLayerLayout` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Layout canônico 64B-alinhado de todos os segmentos de camada `SCARQW4S v1/v2` (`scar_qw4_containers.c` + Gates 31/33, Wave 2D-2) |
 | `scar_qw4_state_calc_layer_layout` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Calculadora única de offsets/tamanhos de segmentos `SCARQW4S v1/v2` (`scar_qw4_containers.c` + Gates 31/33, Wave 2D-2) |
+| `scar_bpe_encode_alloc_capped` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Codificador BPE `O(L log L)` single-pass com heap `uint64_t` (`2*L`) e cap estrito (`-2` over-cap, `-3` vazio/inencodável, `-1` OOM; `agent.c` + `infer.c` + `serve.c` + Gate 36, Wave 2E-1) |
+| `SCAR_QW4_PREFIX_CACHE_MAX_TOKENS` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Teto canônico `262144u` (`256K`) de tokens de prefixo `SCARQW4P v1/v2/v3` + `PrefixCache` + `serve` (Wave 2E-1) |
+| `SCAR_QW4_SAL_DECAY_MIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso canônico `0.9f` de `--sal-decay` (`scar_core_qw4_clamp_sal_decay_f32` + `scar_qw4_validate_engine_config` + `scar_qw4_tool_common.h`, Wave 2E-1) |
+| `SCAR_QW4_SAL_DECAY_MAX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto canônico `0.99999f` de `--sal-decay` (`scar_core_qw4_clamp_sal_decay_f32` + `scar_qw4_validate_engine_config` + `scar_qw4_tool_common.h`, Wave 2E-1) |
+| `scar_find_bytes` | `native/include/scar_codec_internal.h` | C11 / C++20 | Busca de subsequência de bytes limitada por comprimento (NUL-safe, zero `strstr`/`strlen`; `scar_qw4_agent.c` + `scar_qw4_infer.c` + `scar_qw4_serve.c`, Wave 2E-1) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

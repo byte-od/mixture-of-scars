@@ -32,12 +32,14 @@ typedef struct {
     const char*         backend_str;
     const char*         load_state_path;
     const char*         save_state_path;
+    const char*         prompt_file_path;
     ScarQw4EngineConfig cfg;
     ScarQw4RingProfile  ring_profile;
     uint32_t            think_budget;
     float               temp;
     int                 do_self_test;
     int                 uscar_create;
+    int                 auto_rrr_drain;
 } ScarQw4ToolOpts;
 
 static inline void scar_qw4_tool_opts_init(ScarQw4ToolOpts* o) {
@@ -75,6 +77,12 @@ static inline int scar_qw4_tool_parse_common_opt(
         return (scar_cli_parse_path_arg(prog_tag, "--uscar", argc, argv, io_idx, &o->uscar_path) == 0) ? 1 : -1;
     } else if (strcmp(a, "--uscar-create") == 0) {
         o->uscar_create = 1;
+        return 1;
+    } else if (strcmp(a, "--auto-rrr") == 0) {
+        o->auto_rrr_drain = 1;
+        return 1;
+    } else if (strcmp(a, "--no-auto-rrr") == 0) {
+        o->auto_rrr_drain = 0;
         return 1;
     } else if (strcmp(a, "--load-state") == 0) {
         return (scar_cli_parse_path_arg(prog_tag, "--load-state", argc, argv, io_idx, &o->load_state_path) == 0) ? 1 : -1;
@@ -123,6 +131,21 @@ static inline int scar_qw4_tool_parse_common_opt(
         if (++(*io_idx) >= argc ||
             scar_cli_parse_u32_bounded(prog_tag, "--sink-len", argv[*io_idx],
                                        0u, SCAR_QW4_MAX_SINK_LEN, &o->cfg.sink_len) != 0) {
+            return -1;
+        }
+        return 1;
+    } else if (strcmp(a, "--sal-decay") == 0) {
+        if (++(*io_idx) >= argc ||
+            scar_cli_parse_f32_bounded(prog_tag, "--sal-decay", argv[*io_idx],
+                                       SCAR_QW4_SAL_DECAY_MIN_F32, SCAR_QW4_SAL_DECAY_MAX_F32,
+                                       &o->cfg.sal_decay) != 0) {
+            return -1;
+        }
+        return 1;
+    } else if (strcmp(a, "--surp-thresh") == 0) {
+        if (++(*io_idx) >= argc ||
+            scar_cli_parse_f32_bounded(prog_tag, "--surp-thresh", argv[*io_idx],
+                                       0.0f, 1.0f, &o->cfg.surp_thresh) != 0) {
             return -1;
         }
         return 1;
@@ -245,7 +268,7 @@ static inline int scar_qw4_tool_open_engine(
     }
     cfg.inv_temp = scar_qw4_map_temp_to_tsallis_inv_temp(o->temp);
     if (scar_qw4_validate_engine_config(&cfg, &cfg) != 0) {
-        fprintf(stderr, "%s invalid engine configuration (check --ring-len/--sink-len/--biorth-slots/--biorth-buckets/--ring-elastic/--auto-cap-gain/--temp)\n", prog_tag);
+        fprintf(stderr, "%s invalid engine configuration (check --ring-len/--sink-len/--biorth-slots/--biorth-buckets/--sal-decay/--surp-thresh/--ring-elastic/--auto-cap-gain/--temp)\n", prog_tag);
         return -1;
     }
 
@@ -253,11 +276,17 @@ static inline int scar_qw4_tool_open_engine(
     {
         const char* out_names[2] = { "--uscar", "--save-state" };
         const char* out_paths[2] = { o->uscar_path, o->save_state_path };
-        const char* in_names[4]  = { "--model", "--engram", "--bpe", "--load-state" };
-        const char* in_paths[4]  = { o->model_path, o->engram_path, o->bpe_path, o->load_state_path };
-        if (scar_cli_check_path_aliasing(prog_tag, out_names, out_paths, 2u, in_names, in_paths, 4u) != 0) {
+        const char* in_names[5]  = { "--model", "--engram", "--bpe", "--load-state", "--prompt-file" };
+        const char* in_paths[5]  = { o->model_path, o->engram_path, o->bpe_path, o->load_state_path, o->prompt_file_path };
+        if (scar_cli_check_path_aliasing(prog_tag, out_names, out_paths, 2u, in_names, in_paths, 5u) != 0) {
             return -1;
         }
+    }
+
+    /* Centralized Law-10 fail-closed --auto-rrr validation (symmetrical across infer & serve) */
+    if (o->auto_rrr_drain && (o->uscar_path == NULL || o->uscar_path[0] == '\0')) {
+        fprintf(stderr, "%s --auto-rrr requires --uscar <path>\n", prog_tag);
+        return -1;
     }
 
     /* Wave D1: Law-10 fail-closed --uscar-create (reads model d_model, rejects symlinks, O_EXCL create on ENOENT) */

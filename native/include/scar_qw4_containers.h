@@ -399,6 +399,20 @@ size_t scar_bpe_encode_bytes(
     uint32_t* out_ids,
     size_t out_cap
 );
+/* Single-pass bounded BPE encode returning an owned uint32_t token buffer (caller free()s *out_ids).
+ * Returns:
+ *    0 : success (*out_ids allocated with 1 <= *out_len <= max_tokens)
+ *   -2 : encoded token count exceeds max_tokens
+ *   -3 : empty or unencodable input (text_len == 0 or missing single-byte token in SCARBPE1)
+ *   -1 : invalid view/output args, OOM, or overflow */
+int scar_bpe_encode_alloc_capped(
+    const ScarBpeView* view,
+    const uint8_t* text,
+    size_t text_len,
+    size_t max_tokens,
+    uint32_t** out_ids,
+    size_t* out_len
+);
 
 /* Offline HuggingFace tokenizer.json -> SCARBPE1 binary converter (zero JSON at runtime).
  * Supports both legacy "a b" and HF v0.20+ ["a","b"] merges, GPT-2 byte_to_unicode inverse on
@@ -630,7 +644,7 @@ int scar_qw4_state_validate_buf(
  *    offline/online GDPR 0x00 invalidation.
  * ============================================================================ */
 
-#define SCAR_QW4_PREFIX_CACHE_MAX_TOKENS 65536u
+#define SCAR_QW4_PREFIX_CACHE_MAX_TOKENS 262144u
 #define SCAR_QW4_DISK_PREFIX_MAGIC       "SCARQW4P"
 #define SCAR_QW4_DISK_PREFIX_VERSION     1u
 #define SCAR_QW4_DISK_PREFIX_VERSION_V2  2u /* Wave 2D-1: pairs (tokens_le[4*n] || route_ids[n]) with SCARQW4S v2 */

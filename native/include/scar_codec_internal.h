@@ -698,6 +698,26 @@ int scar_read_regular_file_bounded(
     uint8_t** out_buf,
     size_t* out_len
 );
+/* Length-bounded byte-substring search (safe on non-NUL-terminated buffers, zero strstr/strlen).
+ * Returns pointer to first match in [hay, hay + hay_len), or NULL if needle_len == 0 or not found. */
+static inline const uint8_t* scar_find_bytes(
+    const void* hay,
+    size_t hay_len,
+    const void* needle,
+    size_t needle_len
+) {
+    if (hay == NULL || needle == NULL || needle_len == 0u || hay_len < needle_len) return NULL;
+    const uint8_t* h = (const uint8_t*)hay;
+    const uint8_t* n = (const uint8_t*)needle;
+    size_t limit = hay_len - needle_len;
+    uint8_t first = n[0];
+    for (size_t i = 0u; i <= limit; ++i) {
+        if (h[i] == first && memcmp(h + i, n, needle_len) == 0) {
+            return h + i;
+        }
+    }
+    return NULL;
+}
 FILE* scar_fopen_regular_ro(const char* path);
 int scar_file_is_absent_enoent(const char* path);
 int scar_paths_may_alias(const char* a, const char* b);

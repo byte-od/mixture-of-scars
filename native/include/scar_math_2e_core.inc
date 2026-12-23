@@ -2829,11 +2829,14 @@ SCAR_M2E_FN float scar_core_c1_decay_f32(float rate) {
     return (d > 1.0f) ? 1.0f : d;
 }
 
-/* Canonical Qw4 SlidingRing/Biorth salience decay clamp in [0.9f, 0.99999f] (prevents FP32 freeze & preserves 128k). */
+/* Canonical Qw4 SlidingRing/Biorth salience decay bounds [0.9f, 0.99999f] (prevents FP32 freeze & preserves 128k+). */
+#define SCAR_QW4_SAL_DECAY_MIN_F32 0.9f
+#define SCAR_QW4_SAL_DECAY_MAX_F32 0.99999f
+
 SCAR_M2E_FN float scar_core_qw4_clamp_sal_decay_f32(float d) {
     if (!scar_core_isfinite_f32(d)) return 0.9995f;
-    if (d < 0.9f) return 0.9f;
-    if (d > 0.99999f) return 0.99999f;
+    if (d < SCAR_QW4_SAL_DECAY_MIN_F32) return SCAR_QW4_SAL_DECAY_MIN_F32;
+    if (d > SCAR_QW4_SAL_DECAY_MAX_F32) return SCAR_QW4_SAL_DECAY_MAX_F32;
     return d;
 }
 

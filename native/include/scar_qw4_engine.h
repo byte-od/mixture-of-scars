@@ -531,7 +531,9 @@ static inline int scar_qw4_validate_engine_config(
         return -1;
     }
     if (out_cfg->sink_len > SCAR_QW4_MAX_SINK_LEN || out_cfg->sink_len > out_cfg->ring_len) return -1;
-    if (!scar_isfinite_f32(out_cfg->sal_decay) || out_cfg->sal_decay < 0.9f || out_cfg->sal_decay > 0.99999f) return -1;
+    if (!scar_isfinite_f32(out_cfg->sal_decay) ||
+        out_cfg->sal_decay < SCAR_QW4_SAL_DECAY_MIN_F32 ||
+        out_cfg->sal_decay > SCAR_QW4_SAL_DECAY_MAX_F32) return -1;
     out_cfg->sal_decay = scar_core_qw4_clamp_sal_decay_f32(out_cfg->sal_decay);
     if (!scar_isfinite_f32(out_cfg->surp_thresh) || out_cfg->surp_thresh < 0.0f || out_cfg->surp_thresh > 1.0f) return -1;
     if (scar_qw4_validate_readout_params(out_cfg->inv_temp, out_cfg->vacuum_kappa, out_cfg->anti_loop_pen) != 0) return -1;

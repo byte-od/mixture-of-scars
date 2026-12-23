@@ -313,9 +313,12 @@ static void qw4_print_usage(void) {
         "  --bpe <path>             Optional SCARBPE1 binary tokenizer (zero JSON)\n"
         "  --uscar <path>           Optional .uscar v2 associative cartridge store\n"
         "  --uscar-create           Create empty .uscar v2 at --uscar if missing (Law-10 O_EXCL)\n"
+        "  --auto-rrr               Drain BiorthogonalDualWheel -> .uscar v2 on clean exit (opt-in)\n"
+        "  --no-auto-rrr            Disable automatic BiorthogonalDualWheel -> .uscar v2 drain (default)\n"
         "  --load-state <path>      Optional SCARQW4S O(1) state snapshot to load before stepping\n"
         "  --save-state <path>      Optional SCARQW4S O(1) state snapshot to save atomically on clean exit\n"
         "  --prompt <utf8>          Prompt text (encoded via SCARBPE1 or byte fallback)\n"
+        "  --prompt-file <path>     Read UTF-8 prompt from regular file [1B..16MiB] (Law-10 O_NOFOLLOW)\n"
         "  --prompt-tokens <csv>    Explicit comma-separated uint32 token IDs\n"
         "  --max-tokens <u32>       Maximum tokens to generate (default: 16)\n"
         "  --ring-len <u32>         SCache SlidingRing capacity in [4,2048] (default: 512)\n"
@@ -326,6 +329,8 @@ static void qw4_print_usage(void) {
         "  --biorth-slots <u32>     Per-KV-head BiorthogonalDualWheel total slots in [4,512] (default: 256)\n"
         "  --biorth-buckets <1|2|4> Walsh-Rademacher orthogonal Biorth buckets (default: 1)\n"
         "  --sink-len <u32>         Pinned attention sink slots in [0,8] (default: 4)\n"
+        "  --sal-decay <f32>        Biorth/Ring salience decay in [0.9,0.99999] (default: 0.9995)\n"
+        "  --surp-thresh <f32>      Biorth admission surprise threshold in [0,1] (default: 0.05)\n"
         "  --temp <f32>             Non-negative Tsallis-1.5 temperature (0 => inv_temp=16, default: 1.0)\n"
         "  --auto-cap-gain <f32>    Zero-Sync m_8 adaptive cap gain in [0,4] (default: 0.0)\n"
         "  --vacuum-kappa <f32>     Epistemic abstention floor in [0,1] (default: 0.0)\n"
@@ -396,6 +401,8 @@ int main(int argc, char** argv) {
         if (strcmp(a, "--prompt") == 0) {
             if (++i >= argc) { fprintf(stderr, "scar-qw4-infer: missing value for --prompt\n"); return 1; }
             prompt_str = argv[i];
+        } else if (strcmp(a, "--prompt-file") == 0) {
+            if (scar_cli_parse_path_arg("scar-qw4-infer:", "--prompt-file", argc, argv, &i, &opts.prompt_file_path) != 0) return 1;
         } else if (strcmp(a, "--prompt-tokens") == 0) {
             if (++i >= argc) { fprintf(stderr, "scar-qw4-infer: missing value for --prompt-tokens\n"); return 1; }
             prompt_csv = argv[i];
@@ -421,13 +428,50 @@ int main(int argc, char** argv) {
         fprintf(stderr, "scar-qw4-infer: --bench-o1 and --bench-prefill are mutually exclusive\n");
         return 1;
     }
+    {
+        int n_prompt_srcs = ((prompt_str != NULL) ? 1 : 0) +
+                            ((opts.prompt_file_path != NULL) ? 1 : 0) +
+                            ((prompt_csv != NULL) ? 1 : 0);
+        if (n_prompt_srcs > 1) {
+            fprintf(stderr, "scar-qw4-infer: --prompt, --prompt-file, and --prompt-tokens are mutually exclusive\n");
+            return 1;
+        }
+        if ((bench_steps > 0u || bench_prefill > 0u) && n_prompt_srcs > 0) {
+            fprintf(stderr, "scar-qw4-infer: --bench-o1/--bench-prefill cannot be combined with --prompt/--prompt-file/--prompt-tokens\n");
+            return 1;
+        }
+    }
+    if (opts.auto_rrr_drain && (bench_steps > 0u || bench_prefill > 0u)) {
+        fprintf(stderr, "scar-qw4-infer: --auto-rrr cannot be combined with synthetic --bench-o1/--bench-prefill\n");
+        return 1;
+    }
     if (opts.model_path == NULL) {
         fprintf(stderr, "scar-qw4-infer: --model <path> is required (or pass --self-test)\n");
         return 1;
     }
 
+    /* Validate & read --prompt-file BEFORE scar_qw4_tool_open_engine so bad inputs fail before
+     * any disk side effect (--uscar-create, --gdpr-wipe) or multi-GB weight load. */
+    uint8_t* prompt_file_buf = NULL;
+    size_t   prompt_file_len = 0u;
+    if (opts.prompt_file_path != NULL) {
+        if (scar_read_regular_file_bounded(
+                opts.prompt_file_path, 1u, (size_t)SCAR_QW4_AGENT_MAX_STRBUF,
+                &prompt_file_buf, &prompt_file_len) != 0) {
+            fprintf(stderr, "scar-qw4-infer: failed to read regular --prompt-file '%s' (must be [1B..%uB], no symlinks)\n",
+                    opts.prompt_file_path, (unsigned)SCAR_QW4_AGENT_MAX_STRBUF);
+            return 1;
+        }
+        if (memchr(prompt_file_buf, '\0', prompt_file_len) != NULL) {
+            fprintf(stderr, "scar-qw4-infer: --prompt-file '%s' contains embedded NUL byte\n", opts.prompt_file_path);
+            free(prompt_file_buf);
+            return 1;
+        }
+    }
+
     ScarQw4ToolEngine te;
     if (scar_qw4_tool_open_engine("scar-qw4-infer:", &opts, &te) != 0) {
+        free(prompt_file_buf);
         return 1;
     }
 
@@ -580,26 +624,42 @@ int main(int argc, char** argv) {
     /* Prompt prefill + generation */
     uint32_t* prompt_ids = NULL;
     size_t prompt_len = 0u;
+    const uint8_t* raw_prompt_bytes = NULL;
+    size_t raw_prompt_len = 0u;
     if (prompt_csv != NULL) {
         if (qw4_parse_token_csv(prompt_csv, info.vocab_size, &prompt_ids, &prompt_len) != 0) {
             exit_code = 1;
             goto done;
         }
-    } else if (prompt_str != NULL && prompt_str[0] != '\0') {
-        size_t slen = strlen(prompt_str);
-        prompt_ids = (uint32_t*)malloc((slen + 1u) * sizeof(uint32_t));
-        if (prompt_ids == NULL) { exit_code = 1; goto done; }
+    } else if (prompt_file_buf != NULL || (prompt_str != NULL && prompt_str[0] != '\0')) {
+        if (prompt_file_buf != NULL) {
+            raw_prompt_bytes = prompt_file_buf;
+            raw_prompt_len   = prompt_file_len;
+        } else {
+            raw_prompt_bytes = (const uint8_t*)prompt_str;
+            raw_prompt_len   = strlen(prompt_str);
+        }
         if (bpe != NULL) {
-            prompt_len = scar_bpe_encode_bytes(bpe, (const uint8_t*)prompt_str, slen, prompt_ids, slen + 1u);
-            if (prompt_len == 0u) {
-                fprintf(stderr, "scar-qw4-infer: SCARBPE1 encode failed for non-empty --prompt\n");
-                free(prompt_ids);
+            int brc = scar_bpe_encode_alloc_capped(
+                bpe, raw_prompt_bytes, raw_prompt_len,
+                (size_t)SCAR_QW4_STATE_MAX_STEP_IDX, &prompt_ids, &prompt_len);
+            if (brc != 0) {
+                fprintf(stderr, "scar-qw4-infer: SCARBPE1 encode failed for prompt (rc=%d)\n", brc);
                 exit_code = 1;
                 goto done;
             }
         } else {
-            for (size_t i = 0u; i < slen; ++i) prompt_ids[i] = (uint32_t)((unsigned char)prompt_str[i]) % info.vocab_size;
-            prompt_len = slen;
+            size_t pbytes = 0u;
+            if (scar_checked_mul_sz(raw_prompt_len, sizeof(uint32_t), &pbytes) != 0) {
+                exit_code = 1;
+                goto done;
+            }
+            prompt_ids = (uint32_t*)malloc(pbytes);
+            if (prompt_ids == NULL) { exit_code = 1; goto done; }
+            for (size_t i = 0u; i < raw_prompt_len; ++i) {
+                prompt_ids[i] = (uint32_t)raw_prompt_bytes[i] % info.vocab_size;
+            }
+            prompt_len = raw_prompt_len;
         }
     } else if (!do_gdpr_wipe) {
         prompt_ids = (uint32_t*)malloc(sizeof(uint32_t));
@@ -667,13 +727,24 @@ int main(int argc, char** argv) {
         ScarQw4LiveThinkRouter infer_think_rt;
         scar_qw4_live_think_router_init(&infer_think_rt, &infer_roles, (bpe != NULL) ? 1 : 0);
         scar_qw4_live_think_router_configure_brake(&infer_think_rt, opts.think_budget, opts.cfg.reactive_anti_loop, (bpe != NULL) ? 1 : 0);
-        if (bpe != NULL && !infer_think_rt.think_closed && prompt_str != NULL) {
-            /* Sync router directly over an unclosed assistant header tail (preserves partial tag_hold/utf8_hold) */
+        if (bpe != NULL && !infer_think_rt.think_closed && raw_prompt_bytes != NULL && raw_prompt_len > 0u) {
+            /* Length-bounded sync over an unclosed assistant header tail (works identically for --prompt & --prompt-file) */
             const char* marker = "<|im_start|>assistant\n";
-            const char* tail = NULL;
-            for (const char* p = prompt_str; (p = strstr(p, marker)) != NULL; p += 22) tail = p + 22;
-            if (tail != NULL && tail[0] != '\0' && strstr(tail, "<|im_end|>") == NULL) {
-                (void)scar_qw4_live_think_router_advance(&infer_think_rt, (const uint8_t*)tail, strlen(tail), NULL);
+            const size_t mlen = 22u;
+            const uint8_t* tail = NULL;
+            size_t tail_len = 0u;
+            size_t scan_off = 0u;
+            while (scan_off + mlen <= raw_prompt_len) {
+                const uint8_t* hit = scar_find_bytes(
+                    raw_prompt_bytes + scan_off, raw_prompt_len - scan_off, marker, mlen);
+                if (hit == NULL) break;
+                size_t next_off = (size_t)(hit - raw_prompt_bytes) + mlen;
+                tail = raw_prompt_bytes + next_off;
+                tail_len = raw_prompt_len - next_off;
+                scan_off = next_off;
+            }
+            if (tail != NULL && tail_len > 0u && scar_find_bytes(tail, tail_len, "<|im_end|>", 10u) == NULL) {
+                (void)scar_qw4_live_think_router_advance(&infer_think_rt, tail, tail_len, NULL);
                 infer_think_rt.live_think_touched = 0u; /* Prompt prefill wrote to Bank 0, not ThinkRing */
             }
         }
@@ -748,6 +819,25 @@ int main(int argc, char** argv) {
     }
 
 done:
+    free(prompt_file_buf);
+    if (exit_code == 0 && opts.auto_rrr_drain) {
+        if (!info.has_uscar || te.ops.uscar_drain_biorth == NULL) {
+            fprintf(stderr, "scar-qw4-infer: --auto-rrr requires an attached --uscar <path>\n");
+            exit_code = 1;
+        } else {
+            uint32_t drained_obs = 0u;
+            uint64_t drained_hash = 0ULL;
+            int drc = te.ops.uscar_drain_biorth(
+                te.ops.ctx, SCAR_QW4_RRR_DRAIN_MIN_BATCH, &drained_obs, &drained_hash);
+            if (drc < 0) {
+                fprintf(stderr, "scar-qw4-infer: --auto-rrr Biorth -> .uscar v2 drain failed\n");
+                exit_code = 1;
+            } else if (drc > 0) {
+                printf("[scar-qw4-infer] auto_rrr_drain hash=0x%016llx obs=%u\n",
+                       (unsigned long long)drained_hash, drained_obs);
+            }
+        }
+    }
     if (exit_code == 0 && opts.save_state_path != NULL) {
         if (te.ops.save_state_file(te.ops.ctx, opts.save_state_path) != 0) {
             fprintf(stderr, "scar-qw4-infer: failed to save SCARQW4S state snapshot to '%s'\n", opts.save_state_path);
