@@ -10973,19 +10973,20 @@ kernel void k_qw4_moe_route_tsallis15(
     }
 }
 
-/* Kernel QW4-4b (Wave C/B2): Full Zero-Copy 100% GPU-Side MoE Group Sort & Indirect Dispatch Builder.
- * Packs <= 1024 active (eid, b, k) pairs into 4 KiB SRAM, runs Law-3 tg_size-agnostic bitonic sort,
- * emits assign_{eid,tok,dst}, ScarGpuMoeGemmChunk[], moe_meta[2]={total_assign, num_chunks}, and
+/* Kernel QW4-4b (Wave C/B2/2F-3): 100% GPU-Side MoE Group Sort & Indirect Dispatch Builder.
+ *   - E <= SCAR_QW4_MOE_COUNT_SORT_MAX_E (1024): O(B*K + E) deterministic counting sort (B <= 512, A <= 4096).
+ *   - E > 1024: Law-3 tg_size-agnostic 1024-element bitonic fallback (B <= 128, A <= 1024, E up to 4M).
+ * Emits assign_{eid,tok,dst}, ScarGpuMoeGemmChunk[], moe_meta[2]={total_assign, num_chunks}, and
  * ScarGpuIndirectArgs[7] with all grid dims clamped >= 1u (zero {0,0,0} indirect dispatches!).
- * Grid = (1, 1, 1), tg_size = 256 (4 KiB SRAM, handles arbitrary E up to 4M!). */
+ * Grid = (1, 1, 1), tg_size = 256 (8 KiB SRAM total, Law-3/Law-7 safe). */
 kernel void k_qw4_moe_group_sort(
     constant ScarGpuMoeGroupSortParams& gp [[buffer(0)]],
     device const uint*        topk_ids     [[buffer(1)]], /* [B * 8] */
     device const float*       topk_w       [[buffer(2)]], /* [B * 8] */
-    device uint*              assign_eid   [[buffer(3)]], /* [SCAR_QW4_MOE_MAX_ASSIGN] */
-    device uint*              assign_tok   [[buffer(4)]], /* [SCAR_QW4_MOE_MAX_ASSIGN] */
-    device uint*              assign_dst   [[buffer(5)]], /* [SCAR_QW4_MOE_MAX_ASSIGN] */
-    device ScarGpuMoeGemmChunk* out_chunks [[buffer(6)]], /* [SCAR_QW4_MOE_MAX_ASSIGN] */
+    device uint*              assign_eid   [[buffer(3)]], /* [SCAR_QW4_MOE_GROUP_MAX_ASSIGN] */
+    device uint*              assign_tok   [[buffer(4)]], /* [SCAR_QW4_MOE_GROUP_MAX_ASSIGN] */
+    device uint*              assign_dst   [[buffer(5)]], /* [SCAR_QW4_MOE_GROUP_MAX_ASSIGN] */
+    device ScarGpuMoeGemmChunk* out_chunks [[buffer(6)]], /* [SCAR_QW4_MOE_GROUP_MAX_ASSIGN] */
     device uint*              moe_meta     [[buffer(7)]], /* [2]: total_assign, num_chunks */
     device ScarGpuIndirectArgs* ind_args   [[buffer(8)]], /* [SCAR_QW4_MOE_IND_COUNT = 7] */
     uint tid     [[thread_index_in_threadgroup]],
@@ -10993,91 +10994,160 @@ kernel void k_qw4_moe_group_sort(
 ) {
     static_assert((1u << SCAR_QW4_MOE_SORT_EID_SHIFT) == SCAR_QW4_MOE_MAX_ASSIGN,
                   "SCAR_QW4_MOE_SORT_EID_SHIFT must equal log2(SCAR_QW4_MOE_MAX_ASSIGN)");
-    threadgroup uint s_keys[SCAR_QW4_MOE_MAX_ASSIGN]; /* 4 KiB */
-    uint B = min(gp.batch_size, SCAR_QW4_PREFILL_MAX_BATCH);
-    uint K = min(gp.top_k, SCAR_MOE_MAX_TOPK);
-    uint E = gp.num_experts;
-    uint n_pairs = B * K;
-    const uint max_valid_eid = (1u << (32u - SCAR_QW4_MOE_SORT_EID_SHIFT)) - 1u;
+    static_assert(SCAR_QW4_MOE_GROUP_MAX_BATCH * SCAR_MOE_MAX_TOPK == SCAR_QW4_MOE_GROUP_MAX_ASSIGN,
+                  "SCAR_QW4_MOE_GROUP_MAX_ASSIGN must equal GROUP_MAX_BATCH * SCAR_MOE_MAX_TOPK");
+    threadgroup atomic_uint s_cnt[SCAR_QW4_MOE_COUNT_SORT_MAX_E]; /* 4 KiB */
+    threadgroup uint        s_keys[SCAR_QW4_MOE_MAX_ASSIGN];      /* 4 KiB */
 
-    for (uint idx = tid; idx < SCAR_QW4_MOE_MAX_ASSIGN; idx += tg_size) {
-        uint key = 0xFFFFFFFFu;
-        if (idx < n_pairs) {
-            uint b = idx / K;
-            uint k = idx - b * K;
-            uint eid = topk_ids[b * SCAR_MOE_MAX_TOPK + k];
-            float w  = topk_w[b * SCAR_MOE_MAX_TOPK + k];
-            if (eid < E && eid < max_valid_eid && scar_core_isfinite_f32(w) && w > 0.0f) {
-                key = (eid << SCAR_QW4_MOE_SORT_EID_SHIFT) | (b << 3) | k;
+    const uint K      = min(gp.top_k, SCAR_MOE_MAX_TOPK);
+    const uint E      = gp.num_experts;
+    const uint max_tm = (gp.chunk_tm > 0u) ? min(gp.chunk_tm, SCAR_QW4_SGM_TM) : SCAR_QW4_GEMM_TM;
+    uint total_a  = 0u;
+    uint n_chunks = 0u;
+
+    if (E <= SCAR_QW4_MOE_COUNT_SORT_MAX_E) {
+        /* TG-uniform fast deterministic counting sort: B <= 512, A <= 4096 */
+        const uint B       = min(gp.batch_size, SCAR_QW4_MOE_GROUP_MAX_BATCH);
+        const uint n_pairs = B * K;
+
+        for (uint e = tid; e < E; e += tg_size) {
+            atomic_store_explicit(&s_cnt[e], 0u, memory_order_relaxed);
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (K > 0u && E > 0u) {
+            for (uint idx = tid; idx < n_pairs; idx += tg_size) {
+                uint b   = idx / K;
+                uint k   = idx - b * K;
+                uint eid = topk_ids[b * SCAR_MOE_MAX_TOPK + k];
+                float w  = topk_w[b * SCAR_MOE_MAX_TOPK + k];
+                if (eid < E && scar_core_isfinite_f32(w) && w > 0.0f) {
+                    atomic_fetch_add_explicit(&s_cnt[eid], 1u, memory_order_relaxed);
+                }
             }
         }
-        s_keys[idx] = key;
-    }
-    threadgroup_barrier(mem_flags::mem_threadgroup);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    /* Law-3 tg_size-agnostic 1024-element parallel bitonic sort ascending by (eid, b, k) */
-    for (uint k = 2u; k <= SCAR_QW4_MOE_MAX_ASSIGN; k <<= 1) {
-        for (uint j = k >> 1; j > 0u; j >>= 1) {
-            for (uint i = tid; i < SCAR_QW4_MOE_MAX_ASSIGN; i += tg_size) {
-                uint ixj = i ^ j;
-                if (ixj > i) {
-                    bool asc = ((i & k) == 0u);
-                    uint ki = s_keys[i];
-                    uint kj = s_keys[ixj];
-                    if ((asc && ki > kj) || (!asc && ki < kj)) {
-                        s_keys[i]   = kj;
-                        s_keys[ixj] = ki;
+        if (tid == 0u) {
+            for (uint e = 0u; e < E; ++e) {
+                uint cnt = atomic_load_explicit(&s_cnt[e], memory_order_relaxed);
+                atomic_store_explicit(&s_cnt[e], total_a, memory_order_relaxed);
+                uint off = 0u;
+                while (off < cnt) {
+                    uint tc = min(max_tm, cnt - off);
+                    if (n_chunks < SCAR_QW4_MOE_GROUP_MAX_ASSIGN) {
+                        ScarGpuMoeGemmChunk ch;
+                        ch.slot_idx     = e;
+                        ch.start_assign = total_a + off;
+                        ch.t_cnt        = tc;
+                        ch.flags        = 0u;
+                        out_chunks[n_chunks++] = ch;
+                    }
+                    off += tc;
+                }
+                total_a += cnt;
+            }
+            if (K > 0u && E > 0u && total_a > 0u) {
+                for (uint idx = 0u; idx < n_pairs; ++idx) {
+                    uint b   = idx / K;
+                    uint k   = idx - b * K;
+                    uint eid = topk_ids[b * SCAR_MOE_MAX_TOPK + k];
+                    float w  = topk_w[b * SCAR_MOE_MAX_TOPK + k];
+                    if (eid < E && scar_core_isfinite_f32(w) && w > 0.0f) {
+                        uint pos = atomic_load_explicit(&s_cnt[eid], memory_order_relaxed);
+                        atomic_store_explicit(&s_cnt[eid], pos + 1u, memory_order_relaxed);
+                        if (pos < SCAR_QW4_MOE_GROUP_MAX_ASSIGN) {
+                            assign_eid[pos] = eid;
+                            assign_tok[pos] = b;
+                            assign_dst[pos] = b * K + k;
+                        }
                     }
                 }
             }
-            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    } else {
+        /* TG-uniform Law-3 1024-element bitonic fallback for E > 1024 (B <= 128, A <= 1024) */
+        const uint B             = min(gp.batch_size, SCAR_QW4_PREFILL_MAX_BATCH);
+        const uint n_pairs       = B * K;
+        const uint max_valid_eid = (1u << (32u - SCAR_QW4_MOE_SORT_EID_SHIFT)) - 1u;
+
+        for (uint idx = tid; idx < SCAR_QW4_MOE_MAX_ASSIGN; idx += tg_size) {
+            uint key = 0xFFFFFFFFu;
+            if (K > 0u && idx < n_pairs) {
+                uint b   = idx / K;
+                uint k   = idx - b * K;
+                uint eid = topk_ids[b * SCAR_MOE_MAX_TOPK + k];
+                float w  = topk_w[b * SCAR_MOE_MAX_TOPK + k];
+                if (eid < E && eid < max_valid_eid && scar_core_isfinite_f32(w) && w > 0.0f) {
+                    key = (eid << SCAR_QW4_MOE_SORT_EID_SHIFT) | (b << 3) | k;
+                }
+            }
+            s_keys[idx] = key;
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint k = 2u; k <= SCAR_QW4_MOE_MAX_ASSIGN; k <<= 1) {
+            for (uint j = k >> 1; j > 0u; j >>= 1) {
+                for (uint i = tid; i < SCAR_QW4_MOE_MAX_ASSIGN; i += tg_size) {
+                    uint ixj = i ^ j;
+                    if (ixj > i) {
+                        bool asc = ((i & k) == 0u);
+                        uint ki = s_keys[i];
+                        uint kj = s_keys[ixj];
+                        if ((asc && ki > kj) || (!asc && ki < kj)) {
+                            s_keys[i]   = kj;
+                            s_keys[ixj] = ki;
+                        }
+                    }
+                }
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+
+        if (tid == 0u) {
+            uint cur_eid   = 0xFFFFFFFFu;
+            uint run_start = 0u;
+            uint run_cnt   = 0u;
+
+            for (uint i = 0u; i < SCAR_QW4_MOE_MAX_ASSIGN; ++i) {
+                uint key = s_keys[i];
+                if (key == 0xFFFFFFFFu) break;
+                uint eid = key >> SCAR_QW4_MOE_SORT_EID_SHIFT;
+                uint b   = (key >> 3) & (SCAR_QW4_PREFILL_MAX_BATCH - 1u);
+                uint k   = key & (SCAR_MOE_MAX_TOPK - 1u);
+                assign_eid[total_a] = eid;
+                assign_tok[total_a] = b;
+                assign_dst[total_a] = b * K + k;
+
+                if (eid == cur_eid && run_cnt < max_tm) {
+                    run_cnt++;
+                } else {
+                    if (run_cnt > 0u) {
+                        ScarGpuMoeGemmChunk ch;
+                        ch.slot_idx     = cur_eid;
+                        ch.start_assign = run_start;
+                        ch.t_cnt        = run_cnt;
+                        ch.flags        = 0u;
+                        out_chunks[n_chunks++] = ch;
+                    }
+                    cur_eid   = eid;
+                    run_start = total_a;
+                    run_cnt   = 1u;
+                }
+                total_a++;
+            }
+            if (run_cnt > 0u) {
+                ScarGpuMoeGemmChunk ch;
+                ch.slot_idx     = cur_eid;
+                ch.start_assign = run_start;
+                ch.t_cnt        = run_cnt;
+                ch.flags        = 0u;
+                out_chunks[n_chunks++] = ch;
+            }
         }
     }
 
     if (tid == 0u) {
-        uint max_tm  = (gp.chunk_tm > 0u) ? min(gp.chunk_tm, SCAR_QW4_SGM_TM) : SCAR_QW4_GEMM_TM;
-        uint total_a = 0u;
-        uint n_chunks = 0u;
-        uint cur_eid = 0xFFFFFFFFu;
-        uint run_start = 0u;
-        uint run_cnt = 0u;
-
-        for (uint i = 0u; i < SCAR_QW4_MOE_MAX_ASSIGN; ++i) {
-            uint key = s_keys[i];
-            if (key == 0xFFFFFFFFu) break;
-            uint eid = key >> SCAR_QW4_MOE_SORT_EID_SHIFT;
-            uint b   = (key >> 3) & (SCAR_QW4_PREFILL_MAX_BATCH - 1u);
-            uint k   = key & (SCAR_MOE_MAX_TOPK - 1u);
-            assign_eid[total_a] = eid;
-            assign_tok[total_a] = b;
-            assign_dst[total_a] = b * K + k;
-
-            if (eid == cur_eid && run_cnt < max_tm) {
-                run_cnt++;
-            } else {
-                if (run_cnt > 0u) {
-                    ScarGpuMoeGemmChunk ch;
-                    ch.slot_idx     = cur_eid;
-                    ch.start_assign = run_start;
-                    ch.t_cnt        = run_cnt;
-                    ch.flags        = 0u;
-                    out_chunks[n_chunks++] = ch;
-                }
-                cur_eid   = eid;
-                run_start = total_a;
-                run_cnt   = 1u;
-            }
-            total_a++;
-        }
-        if (run_cnt > 0u) {
-            ScarGpuMoeGemmChunk ch;
-            ch.slot_idx     = cur_eid;
-            ch.start_assign = run_start;
-            ch.t_cnt        = run_cnt;
-            ch.flags        = 0u;
-            out_chunks[n_chunks++] = ch;
-        }
-
         moe_meta[0] = total_a;
         moe_meta[1] = n_chunks;
 

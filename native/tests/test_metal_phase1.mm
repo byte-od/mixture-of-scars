@@ -9104,7 +9104,7 @@ int main(void) {
 
                             /* 27v-5: Fail-closed invalid SCAR_METAL_PREFILL_SUPER_BATCH env values */
                             bool ok_env = ok_nohcn;
-                            const char* bad_sb[5] = { "0", "64", "130", "4096", "abc" };
+                            const char* bad_sb[5] = { "0", "64", "130", "8192", "abc" };
                             for (int bi = 0; ok_env && bi < 5; ++bi) {
                                 setenv("SCAR_METAL_PREFILL_SUPER_BATCH", bad_sb[bi], 1);
                                 ScarQw4MetalEngine* mbad = nullptr;
@@ -9638,11 +9638,385 @@ int main(void) {
                             }
                         }
 
-                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok && wavel1_ok && wavea1_ok && waveb1_ok && waveb2_ok && waveb3_ok && waved1_ok && wave2d0_ok && wave2d2_ok && wave2d3_ok && wave2d4_ok && wave2e2_ok && wave2e3_ok && wave2f1_ok && wave2f2_ok);
+                        /* Gate 27y (Wave 2F-3): Double-Buffered Async Contiguous LayerMoESlab Streaming +
+                         * Cross-Microbatch MoE (B_moe <= 512, counting sort <= 4096 & E > 1024 bitonic fallback) +
+                         * B_super <= 4096 + Decode-Friendly Top-K S3-FIFO Warm-Up (0 extra SSD reads) + Law-1 lazy reject. */
+                        bool wave2f3_ok = false;
+                        if (wave2f2_ok) {
+                            ScarQw4ModelInfo info2f3 = {};
+                            (void)scar_qw4_metal_get_info(m27, &info2f3);
+                            const uint32_t v2f3 = info2f3.vocab_size;
+                            ScarQw4EngineConfig c2f3 = cfg27;
+                            c2f3.ring_len       = 64u;
+                            c2f3.sink_len       = 2u;
+                            c2f3.biorth_slots   = 32u;
+                            c2f3.biorth_buckets = 4u;
+                            c2f3.ring_fp16      = 1;
+                            c2f3.verify_crc     = 0; /* exercises Law-1 lazy parallel slab validation! */
+
+                            const uint32_t cnt260 = SCAR_QW4_SLAB_STREAM_MIN_S + 4u;
+                            const uint32_t cnt520 = SCAR_QW4_MOE_GROUP_MAX_BATCH + 8u;
+                            std::vector<uint32_t> p520(cnt520);
+                            for (uint32_t i = 0u; i < cnt520; ++i) {
+                                uint64_t h = scar_core_splitmix64((uint64_t)(i + 73u) * 0x9E3779B97F4A7C15ULL);
+                                p520[i] = 2u + (uint32_t)(h % ((v2f3 > 66u) ? 64u : (v2f3 - 2u)));
+                            }
+
+                            bool ok_y1 = false, ok_y2 = false, ok_y3 = false, ok_y4 = false, ok_y5 = false;
+
+                            /* 27y-1 & 27y-2: Slab-Stream=1 vs Slab-Stream=0 (LRU) vs Full-ZC at S=260, B_super=4096 (0.0-ULP + 0 misses + warm decode hits!) */
+                            {
+                                ScarQw4MetalEngine *m_zc = nullptr, *m_ss = nullptr, *m_lr = nullptr;
+                                setenv("SCAR_METAL_PREFILL_SUPER_BATCH", "4096", 1);
+                                unsetenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
+                                unsetenv("SCAR_METAL_MOE_SLAB_STREAM");
+                                int r_zc = scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, f_usc.path, &c2f3, &m_zc);
+                                setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", "4", 1);
+                                setenv("SCAR_METAL_MOE_SLAB_STREAM", "1", 1);
+                                int r_ss = scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, f_usc.path, &c2f3, &m_ss);
+                                setenv("SCAR_METAL_MOE_SLAB_STREAM", "0", 1);
+                                int r_lr = scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, f_usc.path, &c2f3, &m_lr);
+                                unsetenv("SCAR_METAL_PREFILL_SUPER_BATCH");
+                                unsetenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
+                                unsetenv("SCAR_METAL_MOE_SLAB_STREAM");
+
+                                if (r_zc == 0 && r_ss == 0 && r_lr == 0 && m_zc && m_ss && m_lr) {
+                                    std::vector<float> l_zc(v2f3), l_ss(v2f3), l_lr(v2f3);
+                                    ScarQw4StepMetrics sm_zc = {}, sm_ss = {}, sm_lr = {};
+                                    ScarQw4MetalLruStats st_ss = {}, st_lr = {};
+                                    if (scar_qw4_metal_prefill_tokens(m_zc, p520.data(), cnt260, 0u, l_zc.data(), &sm_zc) == 0 &&
+                                        scar_qw4_metal_prefill_tokens(m_ss, p520.data(), cnt260, 0u, l_ss.data(), &sm_ss) == 0 &&
+                                        scar_qw4_metal_prefill_tokens(m_lr, p520.data(), cnt260, 0u, l_lr.data(), &sm_lr) == 0 &&
+                                        scar_qw4_metal_get_lru_stats(m_ss, &st_ss) == 0 &&
+                                        scar_qw4_metal_get_lru_stats(m_lr, &st_lr) == 0 &&
+                                        sm_zc.delta_bytes == 0 && sm_ss.delta_bytes == 0 && sm_lr.delta_bytes == 0 &&
+                                        scar_qw4_metal_is_zero_copy(m_ss) == 0 &&
+                                        st_ss.enabled == 1u && st_ss.cache_misses == 0ULL && st_ss.cache_hits == 0ULL &&
+                                        st_lr.enabled == 1u && st_lr.cache_misses > 0ULL &&
+                                        sm_zc.chosen_token == sm_ss.chosen_token && sm_ss.chosen_token == sm_lr.chosen_token &&
+                                        memcmp(l_zc.data(), l_ss.data(), (size_t)v2f3 * sizeof(float)) == 0 &&
+                                        memcmp(l_zc.data(), l_lr.data(), (size_t)v2f3 * sizeof(float)) == 0) {
+                                        ok_y1 = true;
+
+                                        /* 27y-2: Next decode token hits S3-FIFO warmed directly from ping-pong slab (0 extra SSD!)
+                                         * + SKIP_READOUT slab-stream drain & warm-up + fail-soft small-budget fallback */
+                                        std::vector<float> d_zc(v2f3), d_ss(v2f3);
+                                        ScarQw4StepMetrics dm_zc = {}, dm_ss = {};
+                                        ScarQw4MetalLruStats st_ss2 = {};
+                                        bool ok_warm = false, ok_skip_ro = false, ok_failsoft = false;
+                                        if (scar_qw4_metal_step_token(m_zc, p520[11], d_zc.data(), &dm_zc) == 0 &&
+                                            scar_qw4_metal_step_token(m_ss, p520[11], d_ss.data(), &dm_ss) == 0 &&
+                                            scar_qw4_metal_get_lru_stats(m_ss, &st_ss2) == 0 &&
+                                            dm_ss.delta_bytes == 0 &&
+                                            dm_zc.chosen_token == dm_ss.chosen_token &&
+                                            st_ss2.cache_hits > 0ULL &&
+                                            memcmp(d_zc.data(), d_ss.data(), (size_t)v2f3 * sizeof(float)) == 0) {
+                                            ok_warm = true;
+                                        }
+                                        if (ok_warm) {
+                                            /* Exercise SCAR_QW4_STEP_SKIP_READOUT under slab-stream (slab_cb drain + warm-up!) */
+                                            ScarQw4MetalEngine* m_sk = nullptr;
+                                            setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", "4", 1);
+                                            setenv("SCAR_METAL_MOE_SLAB_STREAM", "1", 1);
+                                            int r_sk = scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, f_usc.path, &c2f3, &m_sk);
+                                            unsetenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
+                                            unsetenv("SCAR_METAL_MOE_SLAB_STREAM");
+                                            if (r_sk == 0 && m_sk != nullptr) {
+                                                ScarQw4StepMetrics sm_sk = {}, dm_sk = {};
+                                                std::vector<float> d_sk(v2f3);
+                                                ScarQw4MetalLruStats st_sk1 = {}, st_sk2 = {};
+                                                if (scar_qw4_metal_prefill_tokens(m_sk, p520.data(), cnt260, SCAR_QW4_STEP_SKIP_READOUT, nullptr, &sm_sk) == 0 &&
+                                                    scar_qw4_metal_get_lru_stats(m_sk, &st_sk1) == 0 &&
+                                                    st_sk1.cache_misses == 0ULL &&
+                                                    scar_qw4_metal_step_token(m_sk, p520[11], d_sk.data(), &dm_sk) == 0 &&
+                                                    scar_qw4_metal_get_lru_stats(m_sk, &st_sk2) == 0 &&
+                                                    st_sk2.cache_hits > 0ULL &&
+                                                    memcmp(d_zc.data(), d_sk.data(), (size_t)v2f3 * sizeof(float)) == 0) {
+                                                    ok_skip_ro = true;
+                                                }
+                                                scar_qw4_metal_close(m_sk);
+                                            }
+                                            /* Fail-soft: tiny explicit budget (1 MiB, sufficient for LRU pool, tight vs 2x slabs if larger) */
+                                            ScarQw4MetalEngine* m_fs = nullptr;
+                                            setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", "1", 1);
+                                            setenv("SCAR_METAL_MOE_SLAB_STREAM", "1", 1);
+                                            int r_fs = scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, f_usc.path, &c2f3, &m_fs);
+                                            unsetenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
+                                            unsetenv("SCAR_METAL_MOE_SLAB_STREAM");
+                                            if (r_fs == 0 && m_fs != nullptr) {
+                                                std::vector<float> l_fs(v2f3);
+                                                ScarQw4StepMetrics sm_fs = {};
+                                                if (scar_qw4_metal_prefill_tokens(m_fs, p520.data(), cnt260, 0u, l_fs.data(), &sm_fs) == 0 &&
+                                                    sm_fs.delta_bytes == 0 &&
+                                                    memcmp(l_zc.data(), l_fs.data(), (size_t)v2f3 * sizeof(float)) == 0) {
+                                                    ok_failsoft = true;
+                                                }
+                                                scar_qw4_metal_close(m_fs);
+                                            }
+                                        }
+                                        ok_y2 = (ok_warm && ok_skip_ro && ok_failsoft);
+                                    }
+                                }
+                                if (m_lr) scar_qw4_metal_close(m_lr);
+                                if (m_ss) scar_qw4_metal_close(m_ss);
+                                if (m_zc) scar_qw4_metal_close(m_zc);
+                            }
+
+                            /* 27y-3: Cross-Microbatch S=520 (512 + 8 tail) + k_qw4_moe_group_sort counting/bitonic/E=0 + bad env */
+                            if (ok_y2) {
+                                bool ok_520 = false, ok_sort = false, ok_bad = true;
+                                {
+                                    ScarQw4MetalEngine *m_zc = nullptr, *m_ss = nullptr, *m_lr = nullptr;
+                                    setenv("SCAR_METAL_PREFILL_SUPER_BATCH", "4096", 1);
+                                    unsetenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
+                                    unsetenv("SCAR_METAL_MOE_SLAB_STREAM");
+                                    int r_zc = scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, nullptr, &c2f3, &m_zc);
+                                    setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", "4", 1);
+                                    setenv("SCAR_METAL_MOE_SLAB_STREAM", "1", 1);
+                                    int r_ss = scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, nullptr, &c2f3, &m_ss);
+                                    setenv("SCAR_METAL_MOE_SLAB_STREAM", "0", 1);
+                                    int r_lr = scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, nullptr, &c2f3, &m_lr);
+                                    unsetenv("SCAR_METAL_PREFILL_SUPER_BATCH");
+                                    unsetenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
+                                    unsetenv("SCAR_METAL_MOE_SLAB_STREAM");
+                                    if (r_zc == 0 && r_ss == 0 && r_lr == 0 && m_zc && m_ss && m_lr) {
+                                        std::vector<float> l_zc(v2f3), l_ss(v2f3), l_lr(v2f3);
+                                        ScarQw4StepMetrics sm_zc = {}, sm_ss = {}, sm_lr = {};
+                                        if (scar_qw4_metal_prefill_tokens(m_zc, p520.data(), cnt520, 0u, l_zc.data(), &sm_zc) == 0 &&
+                                            scar_qw4_metal_prefill_tokens(m_ss, p520.data(), cnt520, 0u, l_ss.data(), &sm_ss) == 0 &&
+                                            scar_qw4_metal_prefill_tokens(m_lr, p520.data(), cnt520, 0u, l_lr.data(), &sm_lr) == 0 &&
+                                            sm_zc.delta_bytes == 0 && sm_ss.delta_bytes == 0 &&
+                                            memcmp(l_zc.data(), l_ss.data(), (size_t)v2f3 * sizeof(float)) == 0 &&
+                                            memcmp(l_zc.data(), l_lr.data(), (size_t)v2f3 * sizeof(float)) == 0) {
+                                            ok_520 = true;
+                                        }
+                                    }
+                                    if (m_lr) scar_qw4_metal_close(m_lr);
+                                    if (m_ss) scar_qw4_metal_close(m_ss);
+                                    if (m_zc) scar_qw4_metal_close(m_zc);
+                                }
+                                {
+                                    id<MTLDevice> dev_y = MTLCreateSystemDefaultDevice();
+                                    id<MTLCommandQueue> q_y = (dev_y != nil) ? [dev_y newCommandQueue] : nil;
+                                    id<MTLLibrary> lib_y = (dev_y != nil) ? scar_metal_load_library_common(
+                                        dev_y, (const void*)&scar_metal_engine_load_zero_copy, "Gate27y", @[@"k_qw4_moe_group_sort"]) : nil;
+                                    id<MTLComputePipelineState> p_ms = (lib_y != nil) ? scar_metal_make_pso_common(dev_y, lib_y, "k_qw4_moe_group_sort", "Gate27y") : nil;
+                                    if (q_y != nil && p_ms != nil) {
+                                        MTLResourceOptions shr = MTLResourceStorageModeShared;
+                                        const uint32_t B512 = SCAR_QW4_MOE_GROUP_MAX_BATCH;
+                                        const uint32_t A4096 = SCAR_QW4_MOE_GROUP_MAX_ASSIGN;
+                                        std::vector<uint32_t> tids(B512 * SCAR_MOE_MAX_TOPK, 0u);
+                                        std::vector<float>    twts(B512 * SCAR_MOE_MAX_TOPK, 0.0f);
+                                        /* Adversarial: all 512 tokens route to expert 0 (k=0..5), k=6 NaN, k=7 -Inf -> 3072 valid! */
+                                        for (uint32_t b = 0u; b < B512; ++b) {
+                                            for (uint32_t k = 0u; k < 6u; ++k) {
+                                                tids[b * SCAR_MOE_MAX_TOPK + k] = 0u;
+                                                twts[b * SCAR_MOE_MAX_TOPK + k] = 0.1f;
+                                            }
+                                            tids[b * SCAR_MOE_MAX_TOPK + 6u] = 1u; twts[b * SCAR_MOE_MAX_TOPK + 6u] = NAN;
+                                            tids[b * SCAR_MOE_MAX_TOPK + 7u] = 2u; twts[b * SCAR_MOE_MAX_TOPK + 7u] = -INFINITY;
+                                        }
+                                        id<MTLBuffer> b_ti = [dev_y newBufferWithBytes:tids.data() length:tids.size() * 4u options:shr];
+                                        id<MTLBuffer> b_tw = [dev_y newBufferWithBytes:twts.data() length:twts.size() * 4u options:shr];
+                                        id<MTLBuffer> b_ae = [dev_y newBufferWithLength:A4096 * 4u options:shr];
+                                        id<MTLBuffer> b_at = [dev_y newBufferWithLength:A4096 * 4u options:shr];
+                                        id<MTLBuffer> b_ad = [dev_y newBufferWithLength:A4096 * 4u options:shr];
+                                        id<MTLBuffer> b_ch = [dev_y newBufferWithLength:A4096 * sizeof(ScarGpuMoeGemmChunk) options:shr];
+                                        id<MTLBuffer> b_mt = [dev_y newBufferWithLength:8u options:shr];
+                                        id<MTLBuffer> b_ia = [dev_y newBufferWithLength:SCAR_QW4_MOE_IND_COUNT * sizeof(ScarGpuIndirectArgs) options:shr];
+                                        const NSUInteger ms_tg = scar_metal_clamped_tg_256(p_ms);
+
+                                        if (b_ti && b_tw && b_ae && b_at && b_ad && b_ch && b_mt && b_ia) {
+                                            auto run_ms = [&](uint32_t Bm, uint32_t Km, uint32_t Em, uint32_t ctm,
+                                                              uint32_t exp_a, uint32_t exp_c, bool chk_order) -> bool {
+                                                ScarGpuMoeGroupSortParams sp = {};
+                                                sp.batch_size = Bm; sp.top_k = Km; sp.num_experts = Em;
+                                                sp.max_tiles_gu = 2u; sp.row_tgs_gu = 2u; sp.act_tgs = 2u;
+                                                sp.max_tiles_dn = 2u; sp.row_tgs_dn = 2u; sp.chunk_tm = ctm;
+                                                id<MTLCommandBuffer> cb = [q_y commandBuffer];
+                                                id<MTLComputeCommandEncoder> enc = (cb != nil) ? [cb computeCommandEncoder] : nil;
+                                                if (cb == nil || enc == nil) return false;
+                                                [enc setComputePipelineState:p_ms];
+                                                [enc setBytes:&sp length:sizeof(sp) atIndex:0];
+                                                [enc setBuffer:b_ti offset:0 atIndex:1];
+                                                [enc setBuffer:b_tw offset:0 atIndex:2];
+                                                [enc setBuffer:b_ae offset:0 atIndex:3];
+                                                [enc setBuffer:b_at offset:0 atIndex:4];
+                                                [enc setBuffer:b_ad offset:0 atIndex:5];
+                                                [enc setBuffer:b_ch offset:0 atIndex:6];
+                                                [enc setBuffer:b_mt offset:0 atIndex:7];
+                                                [enc setBuffer:b_ia offset:0 atIndex:8];
+                                                [enc dispatchThreadgroups:MTLSizeMake(1, 1, 1) threadsPerThreadgroup:MTLSizeMake(ms_tg, 1, 1)];
+                                                [enc endEncoding];
+                                                if (scar_metal_commit_and_wait_common(cb, -1) != 0) return false;
+                                                const uint32_t* mt = (const uint32_t*)[b_mt contents];
+                                                const uint32_t* at = (const uint32_t*)[b_at contents];
+                                                const uint32_t* ad = (const uint32_t*)[b_ad contents];
+                                                const ScarGpuIndirectArgs* ia = (const ScarGpuIndirectArgs*)[b_ia contents];
+                                                if (!mt || !at || !ad || !ia) return false;
+                                                if (mt[0] != exp_a || mt[1] != exp_c) return false;
+                                                for (uint32_t ii = 0u; ii < SCAR_QW4_MOE_IND_COUNT; ++ii) {
+                                                    if (ia[ii].threadgroupsPerGrid[0] < 1u || ia[ii].threadgroupsPerGrid[1] < 1u) return false;
+                                                }
+                                                if (chk_order && exp_a > 0u) {
+                                                    /* Verify deterministic full 9-bit b in [0..B512-1] ascending order */
+                                                    if (at[0] != 0u || at[exp_a - 1u] != (B512 - 1u) ||
+                                                        ad[exp_a - 1u] != (B512 - 1u) * SCAR_MOE_MAX_TOPK + 5u) return false;
+                                                }
+                                                return true;
+                                            };
+                                            /* Counting sort (B=512, E=4, all-to-e0=3072 -> 96 chunks @ 32), B=0, K=0, E=0 clamped >=1, E=1025 bitonic fallback */
+                                            ok_sort = run_ms(B512, SCAR_MOE_MAX_TOPK, 4u, SCAR_QW4_SGM_TM, 3072u, 96u, true) &&
+                                                      run_ms(0u, SCAR_MOE_MAX_TOPK, 4u, SCAR_QW4_SGM_TM, 0u, 0u, false) &&
+                                                      run_ms(8u, 0u, 4u, SCAR_QW4_SGM_TM, 0u, 0u, false) &&
+                                                      run_ms(8u, 2u, 0u, SCAR_QW4_SGM_TM, 0u, 0u, false) &&
+                                                      run_ms(SCAR_QW4_PREFILL_MAX_BATCH, 2u, SCAR_QW4_MOE_COUNT_SORT_MAX_E + 1u, SCAR_QW4_SGM_TM, 256u, 8u, false);
+                                            /* Adversarial full-capacity E==1024 (A==4096, including eid=1023) & all-NaN/all-zero weights (total_a==0) */
+                                            if (ok_sort) {
+                                                uint32_t* ti_p = (uint32_t*)[b_ti contents];
+                                                float*    tw_p = (float*)[b_tw contents];
+                                                const uint32_t* ae_p = (const uint32_t*)[b_ae contents];
+                                                if (!ti_p || !tw_p || !ae_p) {
+                                                    ok_sort = false;
+                                                } else {
+                                                    for (uint32_t b = 0u; b < B512; ++b) {
+                                                        for (uint32_t k = 0u; k < SCAR_MOE_MAX_TOPK; ++k) {
+                                                            ti_p[b * SCAR_MOE_MAX_TOPK + k] = (b * SCAR_MOE_MAX_TOPK + k) % SCAR_QW4_MOE_COUNT_SORT_MAX_E;
+                                                            tw_p[b * SCAR_MOE_MAX_TOPK + k] = 0.125f;
+                                                        }
+                                                    }
+                                                    const bool ok_e1024 = run_ms(B512, SCAR_MOE_MAX_TOPK, SCAR_QW4_MOE_COUNT_SORT_MAX_E,
+                                                                                 SCAR_QW4_SGM_TM, A4096, SCAR_QW4_MOE_COUNT_SORT_MAX_E, false);
+                                                    const bool ok_e1024_tail = ok_e1024 && (ae_p[0] == 0u) &&
+                                                        (ae_p[A4096 - 1u] == SCAR_QW4_MOE_COUNT_SORT_MAX_E - 1u);
+                                                    for (uint32_t b = 0u; b < 16u; ++b) {
+                                                        for (uint32_t k = 0u; k < SCAR_MOE_MAX_TOPK; ++k) {
+                                                            const uint32_t idx = b * SCAR_MOE_MAX_TOPK + k;
+                                                            ti_p[idx] = (b + k) & 3u;
+                                                            tw_p[idx] = ((idx & 1u) == 0u) ? NAN : 0.0f;
+                                                        }
+                                                    }
+                                                    const bool ok_all_zero = run_ms(16u, 4u, 4u, SCAR_QW4_SGM_TM, 0u, 0u, false);
+                                                    ok_sort = (ok_e1024_tail && ok_all_zero);
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                const char* bad_ss[2] = { "2", "abc" };
+                                for (int bi = 0; ok_bad && bi < 2; ++bi) {
+                                    setenv("SCAR_METAL_MOE_SLAB_STREAM", bad_ss[bi], 1);
+                                    ScarQw4MetalEngine* mb = nullptr;
+                                    int rcb = scar_qw4_metal_open(f_mod.path, f_eng.path, f_bpe.path, nullptr, &c2f3, &mb);
+                                    unsetenv("SCAR_METAL_MOE_SLAB_STREAM");
+                                    if (mb) scar_qw4_metal_close(mb);
+                                    if (rcb == 0) ok_bad = false;
+                                }
+                                ok_y3 = (ok_520 && ok_sort && ok_bad);
+                            }
+
+                            /* 27y-4: Split-blob non-contiguous slab + NO_HC_NO_NORM under B_moe=512 & Slab-Stream S=260 + warm-up! */
+                            if (ok_y3) {
+                                ScopedTempFile f_sp_m("g27y_sp", ".qw4.scar");
+                                ScopedTempFile f_sp_e("g27y_sp", ".eng.scar");
+                                ScopedTempFile f_sp_b("g27y_sp", ".bpe.scar");
+                                if (scar_test_qw4_build_full_fixture_custom(
+                                        f_sp_m.path, f_sp_e.path, f_sp_b.path, nullptr, nullptr,
+                                        SCAR_TEST_QW4_FIX_SPLIT_MOE_BLOB | SCAR_TEST_QW4_FIX_NO_HC_NO_NORM, 64u, 2u, 2) == 0) {
+                                    ScarQw4MetalEngine *m_zc = nullptr, *m_ss = nullptr;
+                                    setenv("SCAR_METAL_PREFILL_SUPER_BATCH", "4096", 1);
+                                    unsetenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
+                                    unsetenv("SCAR_METAL_MOE_SLAB_STREAM");
+                                    int r_zc = scar_qw4_metal_open(f_sp_m.path, f_sp_e.path, f_sp_b.path, nullptr, &c2f3, &m_zc);
+                                    setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", "4", 1);
+                                    setenv("SCAR_METAL_MOE_SLAB_STREAM", "1", 1);
+                                    int r_ss = scar_qw4_metal_open(f_sp_m.path, f_sp_e.path, f_sp_b.path, nullptr, &c2f3, &m_ss);
+                                    unsetenv("SCAR_METAL_PREFILL_SUPER_BATCH");
+                                    unsetenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
+                                    unsetenv("SCAR_METAL_MOE_SLAB_STREAM");
+                                    if (r_zc == 0 && r_ss == 0 && m_zc && m_ss) {
+                                        ScarQw4ModelInfo isp = {};
+                                        (void)scar_qw4_metal_get_info(m_zc, &isp);
+                                        std::vector<float> l_zc(isp.vocab_size), l_ss(isp.vocab_size), d_zc(isp.vocab_size), d_ss(isp.vocab_size);
+                                        ScarQw4StepMetrics sm_zc = {}, sm_ss = {}, dm_zc = {}, dm_ss = {};
+                                        ScarQw4MetalLruStats st_ss = {};
+                                        if (scar_qw4_metal_prefill_tokens(m_zc, p520.data(), cnt260, 0u, l_zc.data(), &sm_zc) == 0 &&
+                                            scar_qw4_metal_prefill_tokens(m_ss, p520.data(), cnt260, 0u, l_ss.data(), &sm_ss) == 0 &&
+                                            memcmp(l_zc.data(), l_ss.data(), (size_t)isp.vocab_size * sizeof(float)) == 0 &&
+                                            scar_qw4_metal_step_token(m_zc, p520[5], d_zc.data(), &dm_zc) == 0 &&
+                                            scar_qw4_metal_step_token(m_ss, p520[5], d_ss.data(), &dm_ss) == 0 &&
+                                            scar_qw4_metal_get_lru_stats(m_ss, &st_ss) == 0 &&
+                                            st_ss.cache_hits > 0ULL &&
+                                            memcmp(d_zc.data(), d_ss.data(), (size_t)isp.vocab_size * sizeof(float)) == 0) {
+                                            ok_y4 = true;
+                                        }
+                                    }
+                                    if (m_ss) scar_qw4_metal_close(m_ss);
+                                    if (m_zc) scar_qw4_metal_close(m_zc);
+                                }
+                            }
+
+                            /* 27y-5: Adversarial corrupt expert e==1 blob inside LayerMoESlab rejected fail-closed during lazy slab-stream! */
+                            if (ok_y4) {
+                                ScopedTempFile f_bad("g27y_bad", ".qw4.scar");
+                                ScarMmapView mm_src = {nullptr, 0u, -1, 0};
+                                if (scar_mmap_open(f_mod.path, 0, &mm_src) == 0) {
+                                    std::vector<uint8_t> raw(static_cast<const uint8_t*>(mm_src.base_ptr),
+                                                             static_cast<const uint8_t*>(mm_src.base_ptr) + mm_src.byte_len);
+                                    scar_mmap_close(&mm_src);
+                                    ScarQw4View qv = {};
+                                    bool patched = false;
+                                    if (scar_qw4_view_bind(raw.data(), raw.size(), 0, &qv) == 0) {
+                                        for (uint32_t di = 0u; di < qv.hdr.num_descriptors && !patched; ++di) {
+                                            ScarQw4TensorDescV1 td;
+                                            if (scar_qw4_view_get_desc(&qv, di, &td) == 0 &&
+                                                td.sub_id == SCAR_QW4_SUB_MOE_SLAB && td.kind == SCAR_QW4_TKIND_LAYER_MOE_SLAB) {
+                                                ScarMoeSlabHeaderV1 sh;
+                                                if (scar_qw4_validate_moe_slab(raw.data() + td.byte_offset, (size_t)td.byte_len, &sh) == 0) {
+                                                    const uint8_t* ep_tbl = raw.data() + td.byte_offset + sh.entries_offset;
+                                                    for (uint32_t ei = 0u; ei < sh.num_entries; ++ei) {
+                                                        ScarMoeExpertEntry ent;
+                                                        memcpy(&ent, ep_tbl + (size_t)ei * sizeof(ent), sizeof(ent));
+                                                        if (ent.expert_id == 1u && ent.proj_kind == 0u && ent.byte_len >= 8u) {
+                                                            raw[(size_t)td.byte_offset + (size_t)ent.rel_offset] ^= 0xFFu; /* corrupt SC2DSCAR magic */
+                                                            patched = true;
+                                                            break;
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                        }
+                                    }
+                                    if (patched && scar_write_buffer_atomic(f_bad.path, raw.data(), raw.size()) == 0) {
+                                        ScarQw4MetalEngine* m_bad = nullptr;
+                                        setenv("SCAR_METAL_MOE_LRU_BUDGET_MB", "4", 1);
+                                        setenv("SCAR_METAL_MOE_SLAB_STREAM", "1", 1);
+                                        int ro = scar_qw4_metal_open(f_bad.path, f_eng.path, f_bpe.path, nullptr, &c2f3, &m_bad);
+                                        unsetenv("SCAR_METAL_MOE_LRU_BUDGET_MB");
+                                        unsetenv("SCAR_METAL_MOE_SLAB_STREAM");
+                                        if (ro == 0 && m_bad != nullptr) {
+                                            std::vector<float> lb(v2f3);
+                                            ScarQw4StepMetrics mb = {};
+                                            int rp = scar_qw4_metal_prefill_tokens(m_bad, p520.data(), cnt260, 0u, lb.data(), &mb);
+                                            ok_y5 = (rp != 0);
+                                        }
+                                        if (m_bad) scar_qw4_metal_close(m_bad);
+                                    }
+                                }
+                            }
+
+                            wave2f3_ok = (ok_y1 && ok_y2 && ok_y3 && ok_y4 && ok_y5);
+                            if (!wave2f3_ok) {
+                                fprintf(stderr, "  [Gate 27y Wave 2F-3 Metal detail] y1=%d y2=%d y3=%d y4=%d y5=%d\n",
+                                        ok_y1?1:0, ok_y2?1:0, ok_y3?1:0, ok_y4?1:0, ok_y5?1:0);
+                            }
+                        }
+
+                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok && wavel1_ok && wavea1_ok && waveb1_ok && waveb2_ok && waveb3_ok && waved1_ok && wave2d0_ok && wave2d2_ok && wave2d3_ok && wave2d4_ok && wave2e2_ok && wave2e3_ok && wave2f1_ok && wave2f2_ok && wave2f3_ok);
                         if (!ok_27c) {
-                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d wavel1=%d wavea1=%d waveb1=%d waveb2=%d waveb3=%d waved1=%d wave2d0=%d wave2d2=%d wave2d3=%d wave2d4=%d wave2e2=%d wave2e3=%d wave2f1=%d wave2f2=%d\n",
+                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d wavel1=%d wavea1=%d waveb1=%d waveb2=%d waveb3=%d waved1=%d wave2d0=%d wave2d2=%d wave2d3=%d wave2d4=%d wave2e2=%d wave2e3=%d wave2f1=%d wave2f2=%d wave2f3=%d\n",
                                     wipe_ok?1:0, vac_ok?1:0, al_ok?1:0, fhc_ok?1:0, r512_clr_ok?1:0,
-                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0, wavel1_ok?1:0, wavea1_ok?1:0, waveb1_ok?1:0, waveb2_ok?1:0, waveb3_ok?1:0, waved1_ok?1:0, wave2d0_ok?1:0, wave2d2_ok?1:0, wave2d3_ok?1:0, wave2d4_ok?1:0, wave2e2_ok?1:0, wave2e3_ok?1:0, wave2f1_ok?1:0, wave2f2_ok?1:0);
+                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0, wavel1_ok?1:0, wavea1_ok?1:0, waveb1_ok?1:0, waveb2_ok?1:0, waveb3_ok?1:0, waved1_ok?1:0, wave2d0_ok?1:0, wave2d2_ok?1:0, wave2d3_ok?1:0, wave2d4_ok?1:0, wave2e2_ok?1:0, wave2e3_ok?1:0, wave2f1_ok?1:0, wave2f2_ok?1:0, wave2f3_ok?1:0);
                         }
                     }
                     if (m27) scar_qw4_metal_close(m27);

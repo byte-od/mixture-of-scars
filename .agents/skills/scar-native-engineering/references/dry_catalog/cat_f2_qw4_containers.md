@@ -1,6 +1,6 @@
 # Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`/`SCARQW4P`), `Safetensors` & `ScarJsonCursor`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`118` Estado 1 + `10` Estado 2 = `128` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`122` Estado 1 + `10` Estado 2 = `132` símbolos (`0` Estado 3)**
 
 ## Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`/`SCARQW4P`), `Safetensors` & `ScarJsonCursor`
 
@@ -125,6 +125,10 @@
 | `SCAR_QW4_SAL_DECAY_MIN_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso canônico `0.9f` de `--sal-decay` (`scar_core_qw4_clamp_sal_decay_f32` + `scar_qw4_validate_engine_config` + `scar_qw4_tool_common.h`, Wave 2E-1) |
 | `SCAR_QW4_SAL_DECAY_MAX_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto canônico `0.99999f` de `--sal-decay` (`scar_core_qw4_clamp_sal_decay_f32` + `scar_qw4_validate_engine_config` + `scar_qw4_tool_common.h`, Wave 2E-1) |
 | `scar_find_bytes` | `native/include/scar_codec_internal.h` | C11 / C++20 | Busca de subsequência de bytes limitada por comprimento (NUL-safe, zero `strstr`/`strlen`; `scar_qw4_agent.c` + `scar_qw4_infer.c` + `scar_qw4_serve.c`, Wave 2E-1) |
+| `SCAR_QW4_MOE_GROUP_MAX_BATCH` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Janela cross-microbatch MoE `512u` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm` + Gate `27y`, Wave 2F-3) |
+| `SCAR_QW4_MOE_GROUP_MAX_ASSIGN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Capacidade `4096u` (`512 * 8`) de atribuições MoE cross-microbatch (`scar_infer_shaders.metal` + `scar_qw4_metal.mm` + Gate `27y`, Wave 2F-3) |
+| `SCAR_QW4_MOE_COUNT_SORT_MAX_E` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `1024u` de especialistas para counting sort SRAM em `k_qw4_moe_group_sort` (`MSL` + `scar_qw4_metal.mm` + Gate `27y`, Wave 2F-3) |
+| `SCAR_QW4_SLAB_STREAM_MIN_S` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limiar `256u` de tokens para streaming assíncrono contíguo `LayerMoESlab` (`scar_qw4_metal.mm` + Gate `27y`, Wave 2F-3) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
