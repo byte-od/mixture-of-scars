@@ -689,8 +689,11 @@ struct ScarQw4CpuEngine {
     double*             sc_chol_sol;     /* [SCAR_QW4_MAX_BIORTH_SLOTS] */
     float*              sc_joint_scores; /* [SCAR_QW4_MAX_JOINT_SLOTS] */
     float*              sc_joint_probs;  /* [SCAR_QW4_MAX_JOINT_SLOTS] */
+    float*              dn_q_scratch;    /* [max_dn_kd] pre-allocated DeltaNet Q scratch (zero per-token malloc!) */
+    float*              dn_k_scratch;    /* [max_dn_kd] pre-allocated DeltaNet K scratch (zero per-token malloc!) */
     Qw4CpuGemvScratch   gemv_scratch; /* pre-allocated Block-GEMV scratch (zero per-token malloc!) */
     uint32_t            max_work;
+    uint32_t            max_dn_kd;
 };
 
 /* ============================================================================
@@ -931,6 +934,7 @@ void scar_qw4_cpu_close(ScarQw4CpuEngine* eng) {
     free(eng->logits_buf); free(eng->probs_buf); free(eng->uscar_tmp); free(eng->sc_work);
     free(eng->sc_chol_gram); free(eng->sc_chol_rhs); free(eng->sc_chol_sol);
     free(eng->sc_joint_scores); free(eng->sc_joint_probs);
+    free(eng->dn_q_scratch); free(eng->dn_k_scratch);
     qw4_cpu_gemv_scratch_free(&eng->gemv_scratch);
     scar_mmap_close(&eng->uscar_mm);
     scar_mmap_close(&eng->bpe_mm);
@@ -1191,6 +1195,7 @@ int scar_qw4_cpu_open(
     /* Validate per-layer topology & allocate strictly O(1) persistent state */
     const uint32_t D = h->d_model;
     uint32_t max_work = D * 4u;
+    uint32_t max_dn_kd     = 0u;
     uint32_t max_sc_kv_out = D;
     uint32_t max_sc_hd     = 64u;
     uint32_t max_sc_n_kv   = 1u;
@@ -1276,6 +1281,7 @@ int scar_qw4_cpu_open(
             }
             if (qkv_tot > max_work) max_work = qkv_tot;
             if (v_total > max_work) max_work = v_total;
+            if (kd > max_dn_kd) max_dn_kd = kd;
             if (nv > UINT32_MAX / 2u) goto fail;
             if (2u * nv > max_work) max_work = 2u * nv; /* work_c holds a_v[nv] + b_v[nv] */
         } else if (qs_any) {
@@ -1555,11 +1561,19 @@ int scar_qw4_cpu_open(
     eng->sc_chol_sol     = (double*)calloc(SCAR_QW4_MAX_BIORTH_SLOTS, sizeof(double));
     eng->sc_joint_scores = (float*)calloc(SCAR_QW4_MAX_JOINT_SLOTS, sizeof(float));
     eng->sc_joint_probs  = (float*)calloc(SCAR_QW4_MAX_JOINT_SLOTS, sizeof(float));
+    eng->max_dn_kd       = max_dn_kd;
+    if (max_dn_kd > 0u) {
+        size_t dn_qk_bytes = 0u;
+        if (scar_checked_mul_sz((size_t)max_dn_kd, sizeof(float), &dn_qk_bytes) != 0) goto fail;
+        eng->dn_q_scratch = (float*)calloc((size_t)max_dn_kd, sizeof(float));
+        eng->dn_k_scratch = (float*)calloc((size_t)max_dn_kd, sizeof(float));
+    }
     if (!eng->h_state || !eng->h_tmp || !eng->x_in || !eng->x_norm || !eng->sub_out ||
         !eng->work_a || !eng->work_b || !eng->work_c || !eng->work_d ||
         !eng->logits_buf || !eng->probs_buf || !eng->uscar_tmp || !eng->sc_work ||
         !eng->sc_chol_gram || !eng->sc_chol_rhs || !eng->sc_chol_sol ||
-        !eng->sc_joint_scores || !eng->sc_joint_probs) {
+        !eng->sc_joint_scores || !eng->sc_joint_probs ||
+        (max_dn_kd > 0u && (!eng->dn_q_scratch || !eng->dn_k_scratch))) {
         goto fail;
     }
 
@@ -1817,10 +1831,10 @@ int scar_qw4_cpu_uscar_remember_tokens(
         }
     }
 
-    memset(q_obs, 0, (size_t)max_obs * (size_t)D * sizeof(float));
-    memset(y_obs, 0, (size_t)max_obs * (size_t)D * sizeof(float));
-    memset(y_tgt, 0, (size_t)max_obs * (size_t)D * sizeof(float));
-    memset(innov, 0, (size_t)max_obs * sizeof(float));
+    scar_secure_zero_mem(q_obs, (size_t)max_obs * (size_t)D * sizeof(float));
+    scar_secure_zero_mem(y_obs, (size_t)max_obs * (size_t)D * sizeof(float));
+    scar_secure_zero_mem(y_tgt, (size_t)max_obs * (size_t)D * sizeof(float));
+    scar_secure_zero_mem(innov, (size_t)max_obs * sizeof(float));
     free(q_obs); free(y_obs); free(y_tgt); free(innov);
     if (rc == 0 && out_n_obs_opt != NULL) *out_n_obs_opt = n_obs;
     return rc;
@@ -2972,15 +2986,13 @@ static int qw4_run_deltanet_layer(
     const float* k_all = qkv + qk_tot;
     const float* v_all = qkv + 2u * qk_tot;
 
+    if (kd == 0u || kd > eng->max_dn_kd || eng->dn_q_scratch == NULL || eng->dn_k_scratch == NULL) {
+        return -1;
+    }
+    float* qp = eng->dn_q_scratch;
+    float* kp = eng->dn_k_scratch;
     for (uint32_t h = 0u; h < nv; ++h) {
         uint32_t kh_idx = h / rep;
-        float qh[256], kh[256];
-        float* qp = (kd <= 256u) ? qh : (float*)malloc((size_t)kd * sizeof(float));
-        float* kp = (kd <= 256u) ? kh : (float*)malloc((size_t)kd * sizeof(float));
-        if (!qp || !kp) {
-            if (kd > 256u) { free(qp); free(kp); }
-            return -1;
-        }
         qw4_sat_unit_row_2e_f32(q_all + (size_t)kh_idx * kd, qp, kd);
         qw4_sat_unit_row_2e_f32(k_all + (size_t)kh_idx * kd, kp, kd);
         float q_scale = 1.0f / sqrtf((float)kd);
@@ -3020,7 +3032,6 @@ static int qw4_run_deltanet_layer(
                 oh[i] = scar_clamp_f64_to_f32((double)oh[i] * (double)scar_core_c1_logistic_f32(zv));
             }
         }
-        if (kd > 256u) { free(qp); free(kp); }
     }
     return qw4_mat_gemv_f32(&ly->dn_out_proj, o_v, out_y, &eng->gemv_scratch);
 }

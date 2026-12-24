@@ -2,7 +2,7 @@
  * native/src/metal/scar_metal_loader.h
  *
  * Single-Source AOT scar.metallib + Runtime MSL JIT Loader (MTLMathModeSafe / fastMathEnabled=NO)
- * Shared between scar_metal_infer.mm and scar_scientific_metal.mm (PAIR-03 / AGENTS.md §4.1).
+ * Shared across scar_metal_infer.mm, scar_scientific_metal.mm, and scar_qw4_metal.mm (PAIR-03 / AGENTS.md §4.1).
  */
 
 #ifndef SCAR_METAL_LOADER_H
@@ -216,7 +216,7 @@ static inline id<MTLLibrary> scar_metal_load_library_common(
     return jit_lib;
 }
 
-/* Single-source Metal compute pipeline state builder shared across scar_metal_infer.mm & scar_scientific_metal.mm. */
+/* Single-source Metal compute pipeline state builder shared across scar_metal_infer.mm, scar_scientific_metal.mm & scar_qw4_metal.mm. */
 static inline id<MTLComputePipelineState> scar_metal_make_pso_common(
     id<MTLDevice> device,
     id<MTLLibrary> lib,
@@ -245,7 +245,7 @@ static inline id<MTLComputePipelineState> scar_metal_make_pso_common(
     return pso;
 }
 
-/* Single-source Metal command buffer commit/wait/status check (shared by scar_metal_infer.mm & scar_scientific_metal.mm). */
+/* Single-source Metal command buffer commit/wait/status check (shared by scar_metal_infer.mm, scar_scientific_metal.mm & scar_qw4_metal.mm). */
 static inline int scar_metal_commit_and_wait_common(
     id<MTLCommandBuffer> cmd,
     int err_code

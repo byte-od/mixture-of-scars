@@ -2,8 +2,9 @@
  * native/src/cuda/scar_cuda_common.cuh
  *
  * Sovereign C++20 / CUDA Primitives, IEEE-754 2^E Device Intrinsics,
- * Warp-Shuffle + 2-Stage SMEM FWHT-64 Rademacher, and Internal Cross-TU
- * Kernel Declarations for libscar_titan_cuda.
+ * Warp-Shuffle + 2-Stage SMEM FWHT-64 Rademacher, and Shared Cross-TU
+ * Declarations for Open-Core CUDA (scar_scientific_cuda.cu, scar_qw4_cuda.cu)
+ * and the private byte-od/scar_b2b Titan CUDA training overlay.
  *
  * Strictly Zero-PyTorch, Zero-Python, Zero-Autograd, Zero-Gaussian, Zero-Sync.
  */

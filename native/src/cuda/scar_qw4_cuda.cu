@@ -571,6 +571,10 @@ SCAR_DEV float qw4_cu_fold_mean_2e(const float* src, uint32_t c, uint32_t D, uin
  * ============================================================================ */
 
 /* Kernel 1: O(1) SC2DSCAR v2 embed_tokens lookup replicated to h_state[B * hc_count * D]. */
+struct Qw4BatchTokIds {
+    uint32_t ids[SCAR_QW4_PREFILL_MAX_BATCH];
+};
+
 __global__ void k_qw4_embed_lookup(
     ScarGpuBlockGemvParams gp,
     const uint8_t* blob,
@@ -579,12 +583,13 @@ __global__ void k_qw4_embed_lookup(
     const float* signs64,
     float* h_state,
     ScarGpuQw4ElemParams ep,
-    const uint32_t* token_ids
+    Qw4BatchTokIds batch_toks
 ) {
     uint32_t tg_x    = blockIdx.x;
     uint32_t batch_b = blockIdx.y;
     uint32_t tid     = threadIdx.x;
-    uint32_t row     = (ep.mode == 1u) ? token_ids[batch_b] : ep.aux0;
+    if (ep.mode == 1u && batch_b >= SCAR_QW4_PREFILL_MAX_BATCH) return;
+    uint32_t row     = (ep.mode == 1u) ? batch_toks.ids[batch_b] : ep.aux0;
     uint32_t hc_cnt  = qw4_cu_max_u32(ep.aux1, 1u);
     if (row >= gp.rows) return;
     int use_fwht_w  = ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) != 0u) ? 1 : 0;
@@ -5241,7 +5246,6 @@ struct ScarQw4CudaEngine {
     uint32_t              gemv_scratch_stride = 0u;
     uint32_t              gemv_tile_stride    = 0u;
     float*                d_batch_h_state   = nullptr;
-    uint32_t*             d_batch_token_ids = nullptr;
     float*                d_x_col_m         = nullptr;
     int32_t*              d_x_col_e         = nullptr;
     float*                d_x_rot           = nullptr;
@@ -5290,12 +5294,12 @@ struct ScarQw4CudaEngine {
     float*                d_samp_cand_val = nullptr;
 
     /* Pre-allocated pinned host staging buffers (ZERO stack-local cudaMemcpyAsync!) */
-    uint32_t*             h_pin_recent      = nullptr;
-    uint32_t*             h_pin_batch_toks  = nullptr;
-    float*                h_pin_engram_cat  = nullptr;
-    uint32_t*             h_pin_sample_meta = nullptr;
-    uint32_t*             h_pin_uscar_hits  = nullptr;
-    uint32_t*             h_pin_sc_innov    = nullptr;
+    uint32_t*             h_pin_recent        = nullptr;
+    float*                h_pin_engram_cat[2] = { nullptr, nullptr };
+    cudaEvent_t           engram_h2d_ev[2]    = { nullptr, nullptr };
+    uint32_t*             h_pin_sample_meta   = nullptr;
+    uint32_t*             h_pin_uscar_hits    = nullptr;
+    uint32_t*             h_pin_sc_innov      = nullptr;
 };
 
 static inline uint32_t qw4_cu_host_row_ctas(uint32_t rows, uint32_t rows_per_cta) {
@@ -7115,7 +7119,6 @@ int scar_qw4_cuda_open(
         const size_t sz_t_buf = (sz_t_dense > sz_t_moe) ? sz_t_dense : sz_t_moe;
 
         if (cudaMalloc((void**)&eng->d_batch_h_state,   sz_bh) != cudaSuccess ||
-            cudaMalloc((void**)&eng->d_batch_token_ids, (size_t)B_max * sizeof(uint32_t)) != cudaSuccess ||
             cudaMalloc((void**)&eng->d_x_col_m,         sz_x_buf) != cudaSuccess ||
             cudaMalloc((void**)&eng->d_x_col_e,         sz_x_buf) != cudaSuccess ||
             cudaMalloc((void**)&eng->d_x_rot,           sz_x_buf) != cudaSuccess ||
@@ -7163,12 +7166,14 @@ int scar_qw4_cuda_open(
         }
 
         const size_t n_sc_pin = (eng->info.scache_layers > 0u) ? (size_t)eng->info.scache_layers : 1u;
-        if (cudaHostAlloc((void**)&eng->h_pin_recent,      SCAR_QW4_RECENT_RING_CAP * sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess ||
-            cudaHostAlloc((void**)&eng->h_pin_batch_toks,  (size_t)B_max * sizeof(uint32_t),            cudaHostAllocDefault) != cudaSuccess ||
-            cudaHostAlloc((void**)&eng->h_pin_engram_cat,  sz_eng,                                      cudaHostAllocDefault) != cudaSuccess ||
-            cudaHostAlloc((void**)&eng->h_pin_sample_meta, (size_t)SCAR_QW4_SAMP_META_WORDS * sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess ||
-            cudaHostAlloc((void**)&eng->h_pin_uscar_hits,  SCAR_QW4_HIT_BUF_WORDS * sizeof(uint32_t),    cudaHostAllocDefault) != cudaSuccess ||
-            cudaHostAlloc((void**)&eng->h_pin_sc_innov,    n_sc_pin * sizeof(uint32_t),                 cudaHostAllocDefault) != cudaSuccess) {
+        if (cudaHostAlloc((void**)&eng->h_pin_recent,        SCAR_QW4_RECENT_RING_CAP * sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc((void**)&eng->h_pin_engram_cat[0], sz_eng,                                      cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc((void**)&eng->h_pin_engram_cat[1], sz_eng,                                      cudaHostAllocDefault) != cudaSuccess ||
+            cudaEventCreateWithFlags(&eng->engram_h2d_ev[0], cudaEventDisableTiming) != cudaSuccess ||
+            cudaEventCreateWithFlags(&eng->engram_h2d_ev[1], cudaEventDisableTiming) != cudaSuccess ||
+            cudaHostAlloc((void**)&eng->h_pin_sample_meta,   (size_t)SCAR_QW4_SAMP_META_WORDS * sizeof(uint32_t), cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc((void**)&eng->h_pin_uscar_hits,    SCAR_QW4_HIT_BUF_WORDS * sizeof(uint32_t),    cudaHostAllocDefault) != cudaSuccess ||
+            cudaHostAlloc((void**)&eng->h_pin_sc_innov,      n_sc_pin * sizeof(uint32_t),                 cudaHostAllocDefault) != cudaSuccess) {
             goto fail;
         }
         memset(eng->h_pin_recent, 0, SCAR_QW4_RECENT_RING_CAP * sizeof(uint32_t));
@@ -7241,7 +7246,6 @@ void scar_qw4_cuda_close(ScarQw4CudaEngine* eng) {
     if (eng->d_h_state)        (void)cudaFree(eng->d_h_state);
     if (eng->d_recent_tokens)  (void)cudaFree(eng->d_recent_tokens);
     if (eng->d_batch_h_state)  (void)cudaFree(eng->d_batch_h_state);
-    if (eng->d_batch_token_ids)(void)cudaFree(eng->d_batch_token_ids);
     if (eng->d_x_col_m)        (void)cudaFree(eng->d_x_col_m);
     if (eng->d_x_col_e)        (void)cudaFree(eng->d_x_col_e);
     if (eng->d_x_rot)          (void)cudaFree(eng->d_x_rot);
@@ -7286,13 +7290,15 @@ void scar_qw4_cuda_close(ScarQw4CudaEngine* eng) {
     if (eng->d_samp_cand_idx)  (void)cudaFree(eng->d_samp_cand_idx);
     if (eng->d_samp_cand_val)  (void)cudaFree(eng->d_samp_cand_val);
 
-    if (eng->h_pin_recent)      (void)cudaFreeHost(eng->h_pin_recent);
-    if (eng->h_pin_batch_toks)  (void)cudaFreeHost(eng->h_pin_batch_toks);
-    if (eng->h_pin_engram_cat)  (void)cudaFreeHost(eng->h_pin_engram_cat);
-    if (eng->h_pin_sample_meta) (void)cudaFreeHost(eng->h_pin_sample_meta);
-    if (eng->h_pin_uscar_hits)  (void)cudaFreeHost(eng->h_pin_uscar_hits);
-    if (eng->h_pin_sc_innov)    (void)cudaFreeHost(eng->h_pin_sc_innov);
-    if (eng->stream)            (void)cudaStreamDestroy(eng->stream);
+    if (eng->engram_h2d_ev[0])    (void)cudaEventDestroy(eng->engram_h2d_ev[0]);
+    if (eng->engram_h2d_ev[1])    (void)cudaEventDestroy(eng->engram_h2d_ev[1]);
+    if (eng->h_pin_recent)        (void)cudaFreeHost(eng->h_pin_recent);
+    if (eng->h_pin_engram_cat[0]) (void)cudaFreeHost(eng->h_pin_engram_cat[0]);
+    if (eng->h_pin_engram_cat[1]) (void)cudaFreeHost(eng->h_pin_engram_cat[1]);
+    if (eng->h_pin_sample_meta)   (void)cudaFreeHost(eng->h_pin_sample_meta);
+    if (eng->h_pin_uscar_hits)    (void)cudaFreeHost(eng->h_pin_uscar_hits);
+    if (eng->h_pin_sc_innov)      (void)cudaFreeHost(eng->h_pin_sc_innov);
+    if (eng->stream)              (void)cudaStreamDestroy(eng->stream);
 
     scar_mmap_close(&eng->uscar_rw_mm);
     scar_mmap_close(&eng->bpe_mm);
@@ -7518,11 +7524,11 @@ int scar_qw4_cuda_step_token_ex(
         step_ple_hist, commit_ple_hist);
 
     if (eng->has_engram && eng->any_ple) {
-        if (scar_qw4_decode_engram_step_f32(&eng->eng_view, step_ple_hist, eng->h_pin_engram_cat) != 0) {
+        if (scar_qw4_decode_engram_step_f32(&eng->eng_view, step_ple_hist, eng->h_pin_engram_cat[0]) != 0) {
             return -1;
         }
         size_t e_bytes = (size_t)eng->eng_view.hdr.num_heads * (size_t)eng->eng_view.hdr.row_dim * sizeof(float);
-        if (cudaMemcpyAsync(eng->d_engram_cat, eng->h_pin_engram_cat, e_bytes,
+        if (cudaMemcpyAsync(eng->d_engram_cat, eng->h_pin_engram_cat[0], e_bytes,
                             cudaMemcpyHostToDevice, eng->stream) != cudaSuccess) {
             return -1;
         }
@@ -7553,11 +7559,12 @@ int scar_qw4_cuda_step_token_ex(
         ep.mode = 0u;
         ep.aux0 = token_id;
         ep.aux1 = eng->info.hc_count;
+        Qw4BatchTokIds dummy_toks = {};
         uint32_t n_tiles = scar_core_qw4_gemv_num_tiles(
             eng->embed_tokens.gp.blocks_per_row, eng->embed_tokens.gp.subflags2d, eng->embed_tokens.gp.fwht_width);
         k_qw4_embed_lookup<<<dim3(n_tiles, 1u, 1u), 256u, 0, eng->stream>>>(
             eng->embed_tokens.gp, eng->embed_tokens.d_ptr, eng->d_e8_lut, eng->d_d4_lut,
-            eng->d_signs64, eng->d_h_state, ep, nullptr);
+            eng->d_signs64, eng->d_h_state, ep, dummy_toks);
     }
 
     /* 2. All layers on the SINGLE non-blocking stream (100% Zero-Sync!) */
@@ -7812,85 +7819,64 @@ int scar_qw4_cuda_step_token(
     return scar_qw4_cuda_step_token_ex(eng, token_id, 0u, out_logits_opt, out_metrics);
 }
 
-static int qw4_cu_prefill_chunk(
+static int qw4_cu_prefill_chunk_async(
     ScarQw4CudaEngine* eng,
     const uint32_t* chunk_tokens,
+    uint32_t chunk_offset,
     uint32_t B,
+    uint32_t engram_slot,
+    bool engram_ev_armed[2],
+    uint32_t cur_ple_hist[3],
     bool is_last_chunk,
     uint32_t step_flags,
-    float* out_last_logits_opt,
-    ScarQw4StepMetrics* out_last_metrics
+    float* out_last_logits_opt
 ) {
-    if (B == 1u) {
-        const uint32_t f = is_last_chunk ? step_flags : (step_flags | SCAR_QW4_STEP_SKIP_READOUT);
-        return scar_qw4_cuda_step_token_ex(
-            eng, chunk_tokens[0], f,
-            is_last_chunk ? out_last_logits_opt : nullptr,
-            is_last_chunk ? out_last_metrics : nullptr);
-    }
-
     const bool skip_readout = (!is_last_chunk || (step_flags & SCAR_QW4_STEP_SKIP_READOUT) != 0u);
     const bool mute_uscar   = ((step_flags & SCAR_QW4_STEP_MUTE_USCAR) != 0u);
     const uint32_t D  = eng->info.d_model;
     const uint32_t V  = eng->info.vocab_size;
     const uint32_t hc = eng->info.hc_count;
-    const uint64_t base_step = eng->step_idx;
+    const uint64_t base_step = eng->step_idx + (uint64_t)chunk_offset;
     const int has_bpe_i = eng->has_bpe ? 1 : 0;
     const uint32_t eos_id = eng->has_bpe ? eng->bpe_view.hdr.eos_id : 0u;
 
-    uint32_t cur_ple_hist[3];
-    memcpy(cur_ple_hist, eng->ple_tok_hist, sizeof(cur_ple_hist));
     if (eng->has_engram && eng->any_ple) {
+        /* Wait ONLY on the prior H2D copy of this ping-pong slot (never blocks GPU layer pipeline!) */
+        if (engram_ev_armed[engram_slot]) {
+            if (cudaEventSynchronize(eng->engram_h2d_ev[engram_slot]) != cudaSuccess) {
+                return -1;
+            }
+        }
         const uint32_t e_dim = eng->eng_view.hdr.num_heads * eng->eng_view.hdr.row_dim;
+        float* h_slot = eng->h_pin_engram_cat[engram_slot];
         for (uint32_t b = 0u; b < B; ++b) {
             uint32_t step_h[3], next_h[3];
             scar_qw4_ple_step_hist(cur_ple_hist, chunk_tokens[b], has_bpe_i, eos_id, V, step_h, next_h);
             if (scar_qw4_decode_engram_step_f32(&eng->eng_view, step_h,
-                                                eng->h_pin_engram_cat + (size_t)b * (size_t)e_dim) != 0) {
+                                                h_slot + (size_t)b * (size_t)e_dim) != 0) {
                 return -1;
             }
-            memcpy(cur_ple_hist, next_h, sizeof(cur_ple_hist));
+            memcpy(cur_ple_hist, next_h, 3u * sizeof(uint32_t));
         }
-        if (cudaMemcpyAsync(eng->d_engram_cat, eng->h_pin_engram_cat,
+        if (cudaMemcpyAsync(eng->d_engram_cat, h_slot,
                             (size_t)B * (size_t)e_dim * sizeof(float),
-                            cudaMemcpyHostToDevice, eng->stream) != cudaSuccess) {
+                            cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||
+            cudaEventRecord(eng->engram_h2d_ev[engram_slot], eng->stream) != cudaSuccess) {
             return -1;
         }
+        engram_ev_armed[engram_slot] = true;
     } else {
         for (uint32_t b = 0u; b < B; ++b) {
             uint32_t step_h[3], next_h[3];
             scar_qw4_ple_step_hist(cur_ple_hist, chunk_tokens[b], has_bpe_i, eos_id, V, step_h, next_h);
-            memcpy(cur_ple_hist, next_h, sizeof(cur_ple_hist));
+            memcpy(cur_ple_hist, next_h, 3u * sizeof(uint32_t));
         }
     }
 
-    uint32_t saved_recent[SCAR_QW4_RECENT_RING_CAP];
-    memcpy(saved_recent, eng->h_pin_recent, sizeof(saved_recent));
-    const uint32_t old_recent_pos = eng->recent_pos;
-    const uint32_t old_recent_len = eng->recent_len;
-    for (uint32_t b = 0u; b < B; ++b) {
-        eng->h_pin_recent[eng->recent_pos] = chunk_tokens[b];
-        eng->recent_pos = (eng->recent_pos + 1u) % SCAR_QW4_RECENT_RING_CAP;
-        if (eng->recent_len < SCAR_QW4_RECENT_RING_CAP) eng->recent_len++;
-    }
-    memcpy(eng->h_pin_batch_toks, chunk_tokens, (size_t)B * sizeof(uint32_t));
-
-    bool rec_h2d_ok = (cudaMemcpyAsync(eng->d_recent_tokens, eng->h_pin_recent,
-                                       SCAR_QW4_RECENT_RING_CAP * sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream) == cudaSuccess);
-    if (!rec_h2d_ok ||
-        cudaMemcpyAsync(eng->d_batch_token_ids, eng->h_pin_batch_toks,
-                        (size_t)B * sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream) != cudaSuccess ||
-        cudaMemsetAsync(eng->d_uscar_hits, 0, SCAR_QW4_HIT_BUF_WORDS * sizeof(uint32_t), eng->stream) != cudaSuccess) {
-        (void)cudaStreamSynchronize(eng->stream);
-        memcpy(eng->h_pin_recent, saved_recent, sizeof(saved_recent));
-        eng->recent_pos = old_recent_pos;
-        eng->recent_len = old_recent_len;
-        if (rec_h2d_ok) eng->state_poisoned = true;
-        return -1;
-    }
-
-    /* 1. Batched O(1) embed_tokens decode into d_batch_h_state[B * hc * D] */
+    /* 1. Batched O(1) embed_tokens decode into d_batch_h_state[B * hc * D] (512B POD by value, zero H2D!) */
     {
+        Qw4BatchTokIds batch_toks = {};
+        memcpy(batch_toks.ids, chunk_tokens, (size_t)B * sizeof(uint32_t));
         ScarGpuQw4ElemParams ep = {};
         ep.mode = 1u;
         ep.aux1 = hc;
@@ -7898,7 +7884,7 @@ static int qw4_cu_prefill_chunk(
             eng->embed_tokens.gp.blocks_per_row, eng->embed_tokens.gp.subflags2d, eng->embed_tokens.gp.fwht_width);
         k_qw4_embed_lookup<<<dim3(n_tiles, B, 1u), 256u, 0, eng->stream>>>(
             eng->embed_tokens.gp, eng->embed_tokens.d_ptr, eng->d_e8_lut, eng->d_d4_lut,
-            eng->d_signs64, eng->d_batch_h_state, ep, eng->d_batch_token_ids);
+            eng->d_signs64, eng->d_batch_h_state, ep, batch_toks);
     }
 
     /* 2. All layers batched across B tokens on the SINGLE stream (Zero-Sync!) */
@@ -7922,7 +7908,8 @@ static int qw4_cu_prefill_chunk(
             fp.conv_dilation = (ly.ple_conv_k > 0u && ly.ple_conv_dil > 0u) ? ly.ple_conv_dil : 1u;
             for (uint32_t b = 0u; b < B; ++b) {
                 fp.conv_pos = (ly.ple_conv_k > 0u && ly.ple_conv_ring_len > 0u)
-                    ? ((ly.ple_conv_pos + b) % ly.ple_conv_ring_len) : 0u;
+                    ? (uint32_t)(((uint64_t)ly.ple_conv_pos + (uint64_t)chunk_offset + (uint64_t)b) % (uint64_t)ly.ple_conv_ring_len)
+                    : 0u;
                 k_qw4_engram_fuse<<<1u, 256u, 0, eng->stream>>>(
                     fp, eng->d_work_b + (size_t)b * (size_t)pr, eng->d_work_c + (size_t)b * (size_t)D,
                     ly.ple_norm_key.present   ? (const float*)ly.ple_norm_key.d_ptr   : (const float*)eng->d_dummy,
@@ -7961,7 +7948,9 @@ static int qw4_cu_prefill_chunk(
                 dp.k_head_dim  = ly.dn_k_dim;
                 dp.v_head_dim  = ly.dn_v_dim;
                 dp.conv_kernel = ly.dn_conv_k;
-                dp.conv_pos    = ly.dn_conv_pos;
+                dp.conv_pos    = (ly.dn_conv_k > 0u)
+                    ? (uint32_t)(((uint64_t)ly.dn_conv_pos + (uint64_t)chunk_offset) % (uint64_t)ly.dn_conv_k)
+                    : 0u;
                 dp.batch_size  = B;
                 dp.has_norm    = ly.dn_norm.present ? 1u : 0u;
                 dp.has_z_gate  = ly.dn_in_z.present ? 1u : 0u;
@@ -8146,41 +8135,17 @@ static int qw4_cu_prefill_chunk(
         }
     }
 
-    bool chunk_ok = true;
     if (!skip_readout) {
         const float* d_h_last = eng->d_batch_h_state + (size_t)(B - 1u) * (size_t)hc * (size_t)D;
         qw4_cu_launch_final_readout(eng, d_h_last, base_step + (uint64_t)(B - 1u));
         if (out_last_logits_opt != nullptr) {
             if (cudaMemcpyAsync(out_last_logits_opt, eng->d_logits, (size_t)V * sizeof(float),
                                 cudaMemcpyDeviceToHost, eng->stream) != cudaSuccess) {
-                chunk_ok = false;
+                return -1;
             }
         }
     }
-
-    if (chunk_ok && (cudaGetLastError() != cudaSuccess ||
-                     qw4_cu_enqueue_telemetry_d2h(eng, skip_readout) != cudaSuccess)) {
-        chunk_ok = false;
-    }
-    if (cudaStreamSynchronize(eng->stream) != cudaSuccess) chunk_ok = false;
-    if (!chunk_ok) {
-        memcpy(eng->h_pin_recent, saved_recent, sizeof(saved_recent));
-        eng->recent_pos = old_recent_pos;
-        eng->recent_len = old_recent_len;
-        eng->state_poisoned = true;
-        return -1;
-    }
-
-    memcpy(eng->ple_tok_hist, cur_ple_hist, sizeof(eng->ple_tok_hist));
-    for (Qw4CudaLayer& ly : eng->layers) {
-        if (ly.has_ple && ly.ple_conv_ring_len > 0u) ly.ple_conv_pos = (ly.ple_conv_pos + B) % ly.ple_conv_ring_len;
-        if (ly.has_deltanet && ly.dn_conv_k > 0u)    ly.dn_conv_pos  = (ly.dn_conv_pos + B) % ly.dn_conv_k;
-    }
-    if (is_last_chunk && out_last_metrics != nullptr) {
-        qw4_cu_populate_metrics_from_pinned(eng, skip_readout, base_step + (uint64_t)(B - 1u), out_last_metrics);
-    }
-    eng->step_idx += (uint64_t)B;
-    return 0;
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -1;
 }
 
 int scar_qw4_cuda_prefill_tokens(
@@ -8198,25 +8163,81 @@ int scar_qw4_cuda_prefill_tokens(
     if (scar_qw4_validate_prefill_args_ex(token_ids, count, eng->info.vocab_size, step_flags, eng->cfg.num_ring_banks, out_last_logits_opt) != 0) {
         return -1;
     }
-    uint64_t batch_nonlast_hits = 0ULL;
+    if (count == 1u) {
+        return scar_qw4_cuda_step_token_ex(eng, token_ids[0], step_flags, out_last_logits_opt, out_last_metrics);
+    }
+
+    /* Update recent_tokens ONCE unconditionally & clear d_uscar_hits ONCE at prefill entry (100% Zero-Sync across chunks!) */
+    uint32_t saved_recent[SCAR_QW4_RECENT_RING_CAP];
+    memcpy(saved_recent, eng->h_pin_recent, sizeof(saved_recent));
+    const uint32_t old_recent_pos = eng->recent_pos;
+    const uint32_t old_recent_len = eng->recent_len;
+    for (uint32_t i = 0u; i < count; ++i) {
+        eng->h_pin_recent[eng->recent_pos] = token_ids[i];
+        eng->recent_pos = (eng->recent_pos + 1u) % SCAR_QW4_RECENT_RING_CAP;
+        if (eng->recent_len < SCAR_QW4_RECENT_RING_CAP) eng->recent_len++;
+    }
+
+    bool rec_h2d_ok = (cudaMemcpyAsync(eng->d_recent_tokens, eng->h_pin_recent,
+                                       SCAR_QW4_RECENT_RING_CAP * sizeof(uint32_t), cudaMemcpyHostToDevice, eng->stream) == cudaSuccess);
+    if (!rec_h2d_ok ||
+        cudaMemsetAsync(eng->d_uscar_hits, 0, SCAR_QW4_HIT_BUF_WORDS * sizeof(uint32_t), eng->stream) != cudaSuccess) {
+        (void)cudaStreamSynchronize(eng->stream);
+        memcpy(eng->h_pin_recent, saved_recent, sizeof(saved_recent));
+        eng->recent_pos = old_recent_pos;
+        eng->recent_len = old_recent_len;
+        if (rec_h2d_ok) eng->state_poisoned = true;
+        return -1;
+    }
+
+    const bool final_skip_readout = ((step_flags & SCAR_QW4_STEP_SKIP_READOUT) != 0u);
+    uint32_t cur_ple_hist[3];
+    memcpy(cur_ple_hist, eng->ple_tok_hist, sizeof(cur_ple_hist));
+    bool engram_ev_armed[2] = { false, false };
+    uint32_t chunk_idx = 0u;
     uint32_t pos = 0u;
+    bool ok = true;
     while (pos < count) {
         const uint32_t B = qw4_cu_host_min_u32((uint32_t)SCAR_QW4_PREFILL_MAX_BATCH, count - pos);
         const bool is_last_chunk = (pos + B >= count);
-        if (qw4_cu_prefill_chunk(
-                eng, token_ids + pos, B, is_last_chunk, step_flags,
-                is_last_chunk ? out_last_logits_opt : nullptr,
-                is_last_chunk ? out_last_metrics : nullptr) != 0) {
-            if (pos > 0u) eng->state_poisoned = true;
-            return -1;
-        }
-        if (!is_last_chunk) {
-            batch_nonlast_hits += (uint64_t)eng->h_pin_uscar_hits[SCAR_QW4_HIT_BUF_STRIDE + SCAR_QW4_HIT_BUF_USCAR_OFF];
-        } else if (out_last_metrics != nullptr) {
-            out_last_metrics->batch_uscar_hits += batch_nonlast_hits;
+        if (qw4_cu_prefill_chunk_async(
+                eng, token_ids + pos, pos, B, (chunk_idx & 1u), engram_ev_armed, cur_ple_hist,
+                is_last_chunk, step_flags, is_last_chunk ? out_last_logits_opt : nullptr) != 0) {
+            ok = false;
+            break;
         }
         pos += B;
+        chunk_idx++;
     }
+
+    if (ok && (cudaGetLastError() != cudaSuccess ||
+               qw4_cu_enqueue_telemetry_d2h(eng, final_skip_readout) != cudaSuccess)) {
+        ok = false;
+    }
+    /* Single prefill-boundary synchronization after all chunks finish on stream */
+    if (cudaStreamSynchronize(eng->stream) != cudaSuccess) ok = false;
+    if (!ok) {
+        memcpy(eng->h_pin_recent, saved_recent, sizeof(saved_recent));
+        eng->recent_pos = old_recent_pos;
+        eng->recent_len = old_recent_len;
+        eng->state_poisoned = true;
+        return -1;
+    }
+
+    memcpy(eng->ple_tok_hist, cur_ple_hist, sizeof(eng->ple_tok_hist));
+    for (Qw4CudaLayer& ly : eng->layers) {
+        if (ly.has_ple && ly.ple_conv_ring_len > 0u) {
+            ly.ple_conv_pos = (uint32_t)(((uint64_t)ly.ple_conv_pos + (uint64_t)count) % (uint64_t)ly.ple_conv_ring_len);
+        }
+        if (ly.has_deltanet && ly.dn_conv_k > 0u) {
+            ly.dn_conv_pos = (uint32_t)(((uint64_t)ly.dn_conv_pos + (uint64_t)count) % (uint64_t)ly.dn_conv_k);
+        }
+    }
+    const uint64_t last_step_idx = eng->step_idx + (uint64_t)(count - 1u);
+    if (out_last_metrics != nullptr) {
+        qw4_cu_populate_metrics_from_pinned(eng, final_skip_readout, last_step_idx, out_last_metrics);
+    }
+    eng->step_idx += (uint64_t)count;
     return 0;
 }
 
@@ -8441,12 +8462,12 @@ int scar_qw4_cuda_uscar_remember_tokens(
                     qw4_cu_poison_uscar_mirror(eng);
                 }
             }
-            memset(q_obs.data(), 0, q_obs.size() * sizeof(float));
-            memset(y_obs.data(), 0, y_obs.size() * sizeof(float));
-            memset(y_tgt.data(), 0, y_tgt.size() * sizeof(float));
-            memset(innov.data(), 0, innov.size() * sizeof(float));
+            scar_secure_zero_mem(q_obs.data(), q_obs.size() * sizeof(float));
+            scar_secure_zero_mem(y_obs.data(), y_obs.size() * sizeof(float));
+            scar_secure_zero_mem(y_tgt.data(), y_tgt.size() * sizeof(float));
+            scar_secure_zero_mem(innov.data(), innov.size() * sizeof(float));
         }
-        if (!h_cap.empty()) memset(h_cap.data(), 0, h_cap.size() * sizeof(float));
+        if (!h_cap.empty()) scar_secure_zero_mem(h_cap.data(), h_cap.size() * sizeof(float));
     }
 
     (void)cudaFree(d_cap);
@@ -8474,6 +8495,7 @@ int scar_qw4_cuda_uscar_drain_biorth(
         (cudaMemcpyAsync(h_dmeta.data(), ly.d_sc_drain_meta, ly.sc_drain_meta_bytes, cudaMemcpyDeviceToHost, eng->stream) == cudaSuccess) &&
         (cudaMemcpyAsync(h_dbuf.data(),  ly.d_sc_drain_buf,  ly.sc_drain_buf_bytes,  cudaMemcpyDeviceToHost, eng->stream) == cudaSuccess);
     if (cudaStreamSynchronize(eng->stream) != cudaSuccess || !drain_d2h_ok) {
+        if (!h_dbuf.empty()) scar_secure_zero_mem(h_dbuf.data(), h_dbuf.size() * sizeof(float));
         return -1;
     }
 
@@ -8486,7 +8508,7 @@ int scar_qw4_cuda_uscar_drain_biorth(
         min_batch, &eng->uscar_drain_rr_idx, &should_clear,
         out_drained_opt, out_hash_opt);
     qw4_cu_refresh_uscar_hdr(eng);
-    if (!h_dbuf.empty()) memset(h_dbuf.data(), 0, h_dbuf.size() * sizeof(float));
+    if (!h_dbuf.empty()) scar_secure_zero_mem(h_dbuf.data(), h_dbuf.size() * sizeof(float));
 
     if (rc == 1) {
         if (qw4_cu_sync_full_uscar_h2d(eng) != cudaSuccess) {

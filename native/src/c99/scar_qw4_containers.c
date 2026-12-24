@@ -4632,8 +4632,8 @@ int scar_qw4_drain_biorth_ring_to_uscar(
         }
     }
 
-    memset(q_mat, 0, mat_bytes);
-    memset(y_mat, 0, mat_bytes);
+    scar_secure_zero_mem(q_mat, mat_bytes);
+    scar_secure_zero_mem(y_mat, mat_bytes);
     free(refs);
     free(q_mat);
     free(y_mat);

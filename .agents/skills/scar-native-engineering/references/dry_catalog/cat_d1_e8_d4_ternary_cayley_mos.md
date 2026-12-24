@@ -1,6 +1,6 @@
 # Categoria D1 — `Gosset E8`, `D4 VQ4`, `FWHT-64`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D1`** · **`181` Estado 1 + `75` Estado 2 = `256` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D1`** · **`184` Estado 1 + `72` Estado 2 = `256` símbolos (`0` Estado 3)**
 
 ## Categoria D1 — `Gosset E8`, `D4 VQ4`, `FWHT-64`, Ternário $C^1$ `2-bit`, `UVV(8,16)`, `Cayley`, `MoS` & `PointScarFlow 3D`
 
@@ -188,24 +188,24 @@
 | `scar_dev_warp32_fwht64_norm_f64` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | `FWHT-64` ortogonal FP64 em registradores warp-32 (0 SMEM, 0 `.local`, Lei 6 pura) |
 | `scar_core_rademacher0_sign` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Sinal Rademacher determinístico $\pm 1$ para `FWHT-512/1024` (`MSL` + `CUDA`, Step 2B) |
 | `scar_dev_warp32_fwht64_signed_prescaled_f32` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | `FWHT-64` assinado pré-escalado warp-32 em registradores (`.uscar v2` `scar_qw4_cuda.cu`, Step 2B) |
+| `scar_encode_d4_vec4` | `native/include/scar_codec_internal.h` | C11 / C++20 | Quantizador 4D `D4 VQ4` delegando a `scar_encode_d4_vec4_soa` (`scar_codec_simd.c` + `test_c99_phase0.c`) |
+| `scar_eval_2d_ternary_scar_row_f32` | `native/include/scar_operator_core.h` | C11 / C++20 | Avaliador de linha inteira ternária 2D (`scar_operator_core.c` + `test_c99_phase0.c`) |
+| `scar_eval_2d_ternary_scar_row_ranks_f32` | `native/include/scar_operator_core.h` | C11 / C++20 | Avaliador de linha inteira ternária 2D per-rank (`scar_operator_core.c` + `test_c99_phase0.c`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
-| `scar_core_conway_sloane_encode_vec8_ms_fast_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` em `e8_substrate.cu`, wrapper `use_lm=0` de `scar_core_conway_sloane_encode_vec8_ms_fast_f32_ex`) |
+| `scar_core_conway_sloane_encode_vec8_ms_fast_f32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (wrapper `use_lm=0` de `scar_core_conway_sloane_encode_vec8_ms_fast_f32_ex`, overlay `scar_b2b`) |
 | `SCAR_BLOCK_CAYLEY_DET_EPS_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1×` interno em `scar_core_safe_inv_det_f32`) |
 | `SCAR_QUANT_E8_PEAK_DIV_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`2.25f`, `1×` interno em `scar_core_quant_build_cands3`) |
 | `SCAR_QUANT_E8_RMS_GAIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1.15f`, `1×` interno em `scar_core_quant_build_cands3`) |
 | `SCAR_QUANT_E8_RMS_LO_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.75f`, `1×` interno em `scar_core_quant_build_cands3`) |
 | `scar_ternary_byte_has_invalid_11` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`1×` em `scar_operator_core.c`) |
-| `scar_encode_e8_vec8` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (oráculo de referência 8D exercitado em `test_c99_phase0.c`/`test_titan_cuda.cu`) |
-| `scar_encode_d4_vec4` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (oráculo 4D delegando a `scar_encode_d4_vec4_soa`, `0` chamadores de produção — exercitado em `test_c99_phase0.c`) |
+| `scar_encode_e8_vec8` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (oráculo de referência 8D exercitado em `test_c99_phase0.c`/overlay `scar_b2b`) |
 | `scar_fit_2d_equilibrated_scar_f32` | `native/include/scar_operator_core.h` | Já em `scar_operator_core.h` (wrapper legado 1-eixo `SC2DSCAR v1`, `0` chamadores ativos) |
-| `scar_eval_2d_ternary_scar_row_f32` | `native/include/scar_operator_core.h` | Já em `scar_operator_core.h` (avaliador de linha inteira ternária 2D, `0` chamadores de produção — oráculo exercitado em `test_c99_phase0.c`) |
-| `scar_eval_2d_ternary_scar_row_ranks_f32` | `native/include/scar_operator_core.h` | Já em `scar_operator_core.h` (avaliador de linha inteira ternária 2D per-rank, `0` chamadores de produção — oráculo exercitado em `test_c99_phase0.c`) |
 | `kScarTernaryGridThresh` | `native/src/c99/scar_operator_core.c` | `native/include/scar_operator_core.h` (grade `{ 0.20, 0.35, 0.50, 0.65, 0.80 }` de busca de limiar ternário 2D, `4×` local em `scar_operator_core.c`) |
 | `scar_extract_2d_deflated_scratch_add_bytes` | `native/src/c99/scar_operator_core.c` | `native/include/scar_operator_core.h` (orçamento adicional de arena para deflação 2D, `2×` local em `scar_operator_core.c`) |
-| `scar_layer_rademacher_sign` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (oráculo exclusivo de teste `test_titan_cuda.cu`, `0` chamadores de produção) |
+| `scar_layer_rademacher_sign` | `native/src/cuda/scar_cuda_common.cuh` | Já em `scar_cuda_common.cuh` (oráculo exclusivo de teste overlay `scar_b2b`, `0` chamadores de produção) |
 | `scar_blocks_gather_bounded_common_f32` | `native/src/c99/scar_codec_simd.c` | `native/include/scar_codec_internal.h` (se outro gather SIMD E8/D4 surgir) |
 | `scar_quant_eval_cand_64` | `native/src/c99/scar_codec_simd.c` | `native/include/scar_codec_internal.h` (avaliador de candidato Block-64 `E8`/`E8-MS`/`D4` sobre `ScarD4LutSoA`, `4×` local em `scar_codec_simd.c`) |
 | `scar_quantize_block64_custom_soa_impl` | `native/src/c99/scar_codec_simd.c` | `native/include/scar_codec_internal.h` (núcleo único Block-64 compartilhado por `scar_quantize_block64_custom_soa_f32` e `scar_quantize_block64_e8_ms_f32`, `2×` local em `scar_codec_simd.c`) |
@@ -218,12 +218,12 @@
 | `SCAR_P3D_FREQ_SILVER` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`2.41421356f`, `1×` em `Point3D`) |
 | `SCAR_QMC_DITHER_LO` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`1e-4f`, `1×` em `scar_noble8_kronecker_dither`) |
 | `SCAR_QMC_DITHER_HI` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (`0.9999f`, `1×` em `scar_noble8_kronecker_dither`) |
-| `SCAR_TAU_UPDATE_LO_CUDA` | `native/include/scar_model_layout.h` | Já em `scar_model_layout.h` (`-4.0f`, `1×` em `e8_substrate.cu`) |
-| `SCAR_TAU_UPDATE_HI_CUDA` | `native/include/scar_model_layout.h` | Já em `scar_model_layout.h` (`4.0f`, `1×` em `e8_substrate.cu`) |
+| `SCAR_TAU_UPDATE_LO_CUDA` | `native/include/scar_model_layout.h` | Já em `scar_model_layout.h` (`-4.0f`, overlay `scar_b2b`) |
+| `SCAR_TAU_UPDATE_HI_CUDA` | `native/include/scar_model_layout.h` | Já em `scar_model_layout.h` (`4.0f`, overlay `scar_b2b`) |
 | `SCAR_INIT_TAU_BUS_QKV` | `native/include/scar_model_layout.h` | Já em `scar_model_layout.h` (`0.85f`, `1×` em `scar_container.c`) |
 | `SCAR_INIT_TAU_FLOW` | `native/include/scar_model_layout.h` | Já em `scar_model_layout.h` (`0.50f`, `1×` em `scar_container.c`) |
 | `scar_threshold_vec_ternary_i8` | `native/src/c99/scar_operator_core.c` | `native/include/scar_operator_core.h` (quantização ternária `{-1,0,+1}` de vetor FP64 por limiar, `4×` local em `scar_operator_core.c`) |
-| `SCAR_E8_MS_RADIAL_RMS_TARGET` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1.50`, alvo radial compressivo `E8-MultiShell`, `1×` em `e8_substrate.cu`) |
+| `SCAR_E8_MS_RADIAL_RMS_TARGET` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1.50`, alvo radial compressivo `E8-MultiShell`, overlay `scar_b2b`) |
 | `SCAR_E8_MS_GATE_KURT_MAX_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`3.2f`, `1×` em `scar_core_e8_ms_should_use_lm_block64`) |
 | `SCAR_E8_MS_GATE_PLOW_MAX_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.02f`, `1×` em `scar_core_e8_ms_should_use_lm_block64`) |
 | `SCAR_E8_MS_GATE_LOW_RMS_FRAC_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.30f`, `1×` em `scar_core_e8_ms_should_use_lm_block64`) |

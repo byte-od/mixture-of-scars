@@ -55,7 +55,7 @@
 | `scar_core_vocab_token_to_nonvac_byte` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Mapeamento canônico de token para byte UTF-8 não-vácuo (`!= 0x00`) |
 | `scar_core_is_delimiter_byte` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Classificador ASCII/controle de delimitador de morfema |
 | `scar_head_scalar_update_bounds` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Limites `(lo, hi, lr_mult)` de atualização de `HEAD_SCALARS[0..15]` |
-| `scar_head_scalar_step_f32` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Passo único sanitizado e clampado de atualização de `HEAD_SCALARS[idx]` (`scar_lean_cpu.c` + `uvv_titan_engine.cu` + testes) |
+| `scar_head_scalar_step_f32` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Passo único sanitizado e clampado de atualização de `HEAD_SCALARS[idx]` (`scar_lean_cpu.c` + overlay `scar_b2b` + testes) |
 | `SCAR_EXEC_F2_THETA_MAX_F32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Teto `1.0f` de `f2_coalesce_theta` compartilhado por `SCARFDv9`, `CUDA` e CLIs |
 | `SCAR_EXEC_GATE_THETA_MAX_F32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Teto `2.0f` de `s1_g0_theta` / `s2_surprise_theta` (`SCARFDv9`, `CUDA`, CLIs) |
 | `SCAR_EXEC_VACUUM_KAPPA_ABS_F32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Limite simétrico `±2.0f` de `vacuum_kappa` (`SCARFDv9`, validadores) |
@@ -73,13 +73,13 @@
 | `scar_encode_world_prompt_f32` | `native/include/scar_codec_internal.h` | C11 / C++20 | Codificação de prompt UTF-8 para vetor unitário `z_world` |
 | `scar_recent_bytes_push_u8` | `native/include/scar_operator_core.h` | C11 / C++20 | Atualizador único do anel causal `recent_bytes[SCAR_RECENT_BYTES_CAP]` (`4×` em CPU/Lean/tests) |
 | `scar_frontend_reconstruct_hist_tail_f32` | `native/include/scar_operator_core.h` | C11 / C++20 | Reconstrução causal `t = -1` de onda + `rep1..3` (`2×` em CPU/Lean) |
-| `scar_dev_rolled64_col` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Rotação intra-bloco-64 de coluna da onda causal em device (`frontend_f2_scouts.cu` + `.cuh`) |
+| `scar_dev_rolled64_col` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Rotação intra-bloco-64 de coluna da onda causal em device (`.cuh` + overlay `scar_b2b`) |
 | `scar_dev_fetch_causal_byte` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Leitor causal de byte sobre janela + `recent_bytes[<=64]` em device |
 | `ScarDevCausalWindow` | `native/src/cuda/scar_cuda_common.cuh` | CUDA `sm_75..120` | Janela causal extraída (`id0`, 6 lags, `rep1..3`, span de morfema; `2` `.cu`) |
 | `scar_core_vacuum_should_abstain_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Regra canônica única de abstenção epistêmica em vácuo `0x00` (`max_world_support < vacuum_kappa`) |
 | `scar_adaptive_cap_temp_dteff_dm8_f64` | `native/include/scar_math_2e.h` | C11 / CUDA | Derivada analítica exata `d(T_eff)/d(m_8)` acoplada (incluindo regime saturado `raw_cg > 4`) |
 | `scar_top8_clarke_m8_elem_f64` | `native/include/scar_math_2e.h` | C11 / CUDA | Elemento do subgradiente simétrico de Clarke `d(m_8)/d(c_v)` somando `0.0` sob empates arbitrários |
-| `scar_validate_exec_thresholds_strict` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Validador estrito fail-closed de limiares de execução (`uvv_titan_engine.cu` + `test_c99_phase0.c`) |
+| `scar_validate_exec_thresholds_strict` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Validador estrito fail-closed de limiares de execução (`test_c99_phase0.c` + overlay `scar_b2b`) |
 | `scar_core_noble8_qmc_u01_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Quantil determinístico `Noble-8 QMC` 128-bit em `(0, 1)` (zero PRNG/Gaussiana; C99 + CUDA + Metal MSL) |
 | `scar_tsallis15_select_qmc_u32` | `native/include/scar_math_2e.h` | C11 / C++20 / CUDA | Seletor pós-Transformer por inversão de CDF `Noble-8 QMC` sobre suporte esparso `Tsallis-1.5` (zero `argmax`; `scar_engine_cpu.c` + `test_c99_phase0.c`) |
 | `scar_core_tsallis15_simplex_inv_temp_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Alinhamento de curvatura $1/\sqrt{K}$ no centróide do $K$-simplex `Tsallis-1.5` para roteamento MoE Top-K (`scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal` + testes) |

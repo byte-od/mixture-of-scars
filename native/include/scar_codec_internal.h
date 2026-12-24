@@ -1110,10 +1110,11 @@ size_t scar_nd_encode_with_backend(
 );
 
 /* ============================================================================
- * 6. Bounded RFC-8259 Offline JSON Micro-Lexer (Strictly Offline Ingestion)
+ * 6. Bounded RFC-8259 JSON Micro-Lexer (External Ingestion & Wire Boundaries)
  *    Implemented in scar_safetensors.c; shared by safetensors headers,
- *    tokenizer.json -> SCARBPE1, and scar-qw4-convert (index.json / config.json).
- *    Zero JSON in runtime engines; zero coupling to Makefile.physics.
+ *    tokenizer.json -> SCARBPE1, scar-qw4-convert (index.json / config.json),
+ *    and the external OpenAI HTTP/1.1 wire adapter in scar_qw4_agent.c.
+ *    Zero JSON in core binary containers, inference engines, or Makefile.physics.
  * ============================================================================ */
 
 typedef struct {
@@ -1146,10 +1147,20 @@ size_t scar_json_escape_bytes(
     size_t dst_cap
 );
 
+/* Volatile-store memory wipe immune to -O3/LTO dead-store elimination (Law-8/10, NULL/0-safe). */
+static inline void scar_secure_zero_mem(void* p, size_t n) {
+    if (p == NULL || n == 0u) return;
+    volatile uint8_t* vp = (volatile uint8_t*)p;
+    for (size_t i = 0u; i < n; ++i) {
+        vp[i] = (uint8_t)0u;
+    }
+}
+
 /* ============================================================================
  * 7. Single-Source SCARQW4S O(1) State Snapshot Pack/Unpack Adapter
- *    Shared identically by C99 (scar_qw4_engine_cpu.c) and Apple Metal
- *    (scar_qw4_metal.mm). Canonical dn_state_s layout is [nv, kd, vd].
+ *    Shared identically by C99 (scar_qw4_engine_cpu.c), Apple Metal
+ *    (scar_qw4_metal.mm), and CUDA (scar_qw4_cuda.cu). Canonical dn_state_s
+ *    layout is [nv, kd, vd].
  * ============================================================================ */
 
 typedef struct {

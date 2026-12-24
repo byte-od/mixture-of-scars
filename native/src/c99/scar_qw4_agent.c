@@ -233,12 +233,6 @@ int scar_qw4_backend_init_cpu(ScarQw4CpuEngine* eng, ScarQw4BackendOps* out_ops)
  * 3. Bounded Hybrid RAM + Disk O(1) SCARQW4S/SCARQW4P Prefix Snapshot Cache (LRU)
  * ============================================================================ */
 
-static void qw4_secure_zero(void* p, size_t n) {
-    if (p == NULL || n == 0u) return;
-    volatile uint8_t* vp = (volatile uint8_t*)p;
-    for (size_t i = 0u; i < n; ++i) vp[i] = 0u;
-}
-
 typedef struct {
     int       occupied;
     int       is_root;
@@ -427,9 +421,9 @@ static void qw4_prefix_slot_free(ScarQw4PrefixCache* c, Qw4PrefixSlot* s) {
     } else {
         c->cur_total_bytes = 0ULL;
     }
-    qw4_secure_zero(s->snap_buf, s->snap_len);
-    if (s->meta.route_ids != NULL) qw4_secure_zero(s->meta.route_ids, (size_t)s->meta.n_tokens);
-    if (s->meta.route_tags != NULL) qw4_secure_zero(s->meta.route_tags, (size_t)s->meta.n_tokens * sizeof(uint32_t));
+    scar_secure_zero_mem(s->snap_buf, s->snap_len);
+    if (s->meta.route_ids != NULL) scar_secure_zero_mem(s->meta.route_ids, (size_t)s->meta.n_tokens);
+    if (s->meta.route_tags != NULL) scar_secure_zero_mem(s->meta.route_tags, (size_t)s->meta.n_tokens * sizeof(uint32_t));
     free(s->meta.tokens);
     free(s->meta.route_ids);
     free(s->meta.route_tags);
@@ -444,8 +438,8 @@ static void qw4_disk_slot_free_meta(ScarQw4PrefixCache* c, Qw4DiskPrefixSlot* ds
     } else {
         c->disk_cur_bytes = 0ULL;
     }
-    if (ds->meta.route_ids != NULL) qw4_secure_zero(ds->meta.route_ids, (size_t)ds->meta.n_tokens);
-    if (ds->meta.route_tags != NULL) qw4_secure_zero(ds->meta.route_tags, (size_t)ds->meta.n_tokens * sizeof(uint32_t));
+    if (ds->meta.route_ids != NULL) scar_secure_zero_mem(ds->meta.route_ids, (size_t)ds->meta.n_tokens);
+    if (ds->meta.route_tags != NULL) scar_secure_zero_mem(ds->meta.route_tags, (size_t)ds->meta.n_tokens * sizeof(uint32_t));
     free(ds->meta.tokens);
     free(ds->meta.route_ids);
     free(ds->meta.route_tags);
@@ -454,7 +448,7 @@ static void qw4_disk_slot_free_meta(ScarQw4PrefixCache* c, Qw4DiskPrefixSlot* ds
 
 static void qw4_prefix_clear_borrow(ScarQw4PrefixCache* c) {
     if (c == NULL || c->disk_borrow_buf == NULL) return;
-    qw4_secure_zero(c->disk_borrow_buf, c->disk_borrow_len);
+    scar_secure_zero_mem(c->disk_borrow_buf, c->disk_borrow_len);
     free(c->disk_borrow_buf);
     c->disk_borrow_buf = NULL;
     c->disk_borrow_len = 0u;
@@ -1079,7 +1073,7 @@ static int qw4_prefix_cache_put_disk(
             tokens, route_ids_opt, route_tags_opt, n_tokens, snap_buf, snap_len,
             cache->disk_expected_uscar_fp, pfx_buf, total_disk, &written) != 0 ||
         written != total_disk) {
-        qw4_secure_zero(pfx_buf, total_disk);
+        scar_secure_zero_mem(pfx_buf, total_disk);
         free(pfx_buf);
         return 0;
     }
@@ -1088,7 +1082,7 @@ static int qw4_prefix_cache_put_disk(
     ScarQw4DiskPrefixHeaderV1 dh;
     memcpy(&dh, pfx_buf, sizeof(dh));
     if (dh.model_geom_hash != cache->disk_expected_geom_hash) {
-        qw4_secure_zero(pfx_buf, total_disk);
+        scar_secure_zero_mem(pfx_buf, total_disk);
         free(pfx_buf);
         return 0;
     }
@@ -1121,7 +1115,7 @@ static int qw4_prefix_cache_put_disk(
             }
             ok = 1;
         }
-        qw4_secure_zero(pfx_buf, total_disk);
+        scar_secure_zero_mem(pfx_buf, total_disk);
         free(pfx_buf);
         return ok;
     }
@@ -1142,7 +1136,7 @@ static int qw4_prefix_cache_put_disk(
         }
     }
     if (target < 0) {
-        qw4_secure_zero(pfx_buf, total_disk);
+        scar_secure_zero_mem(pfx_buf, total_disk);
         free(pfx_buf);
         return 0;
     }
@@ -1152,7 +1146,7 @@ static int qw4_prefix_cache_put_disk(
     int fn = snprintf(fname, sizeof(fname), "pfx_%016llx_%u_%llu.qw4pfx",
                       (unsigned long long)th, n_tokens, (unsigned long long)seq);
     if (fn <= 0 || (size_t)fn >= sizeof(fname)) {
-        qw4_secure_zero(pfx_buf, total_disk);
+        scar_secure_zero_mem(pfx_buf, total_disk);
         free(pfx_buf);
         return 0;
     }
@@ -1164,7 +1158,7 @@ static int qw4_prefix_cache_put_disk(
         free(tcopy);
         free(rcopy);
         free(gcopy);
-        qw4_secure_zero(pfx_buf, total_disk);
+        scar_secure_zero_mem(pfx_buf, total_disk);
         free(pfx_buf);
         return 0;
     }
@@ -1176,11 +1170,11 @@ static int qw4_prefix_cache_put_disk(
         free(tcopy);
         free(rcopy);
         free(gcopy);
-        qw4_secure_zero(pfx_buf, total_disk);
+        scar_secure_zero_mem(pfx_buf, total_disk);
         free(pfx_buf);
         return 0;
     }
-    qw4_secure_zero(pfx_buf, total_disk);
+    scar_secure_zero_mem(pfx_buf, total_disk);
     free(pfx_buf);
 
     Qw4DiskPrefixSlot* ds = &cache->disk_slots[target];
@@ -1318,7 +1312,7 @@ static int qw4_disk_load_validated_slot(
         return -2;
     }
     if (scar_read_exact_fd(fd, raw, ds->file_bytes) != 0) {
-        qw4_secure_zero(raw, ds->file_bytes);
+        scar_secure_zero_mem(raw, ds->file_bytes);
         free(raw);
         close(fd);
         return -1;
@@ -1326,7 +1320,7 @@ static int qw4_disk_load_validated_slot(
     int eof_ok = scar_verify_eof_fd(fd);
     close(fd);
     if (eof_ok != 0) {
-        qw4_secure_zero(raw, ds->file_bytes);
+        scar_secure_zero_mem(raw, ds->file_bytes);
         free(raw);
         return -1;
     }
@@ -1340,7 +1334,7 @@ static int qw4_disk_load_validated_slot(
         dh.snap_len != (uint64_t)ds->snap_len ||
         dh.model_geom_hash != cache->disk_expected_geom_hash ||
         dh.uscar_fingerprint != cache->disk_expected_uscar_fp) {
-        qw4_secure_zero(raw, ds->file_bytes);
+        scar_secure_zero_mem(raw, ds->file_bytes);
         free(raw);
         return -1;
     }
@@ -1348,14 +1342,14 @@ static int qw4_disk_load_validated_slot(
     const uint8_t* tok_ptr = raw + sizeof(ScarQw4DiskPrefixHeaderV1);
     for (uint32_t i = 0u; i < dh.n_tokens; ++i) {
         if (scar_ld_le32(tok_ptr + (size_t)i * 4u) != query_tokens[i]) {
-            qw4_secure_zero(raw, ds->file_bytes);
+            scar_secure_zero_mem(raw, ds->file_bytes);
             free(raw);
             return -1;
         }
     }
     if (query_route_ids_opt != NULL &&
         memcmp(tok_ptr + (size_t)dh.n_tokens * 4u, query_route_ids_opt, (size_t)dh.n_tokens) != 0) {
-        qw4_secure_zero(raw, ds->file_bytes);
+        scar_secure_zero_mem(raw, ds->file_bytes);
         free(raw);
         return -1;
     }
@@ -1363,7 +1357,7 @@ static int qw4_disk_load_validated_slot(
         const uint8_t* tag_ptr = tok_ptr + (size_t)dh.n_tokens * 5u;
         for (uint32_t i = 0u; i < dh.n_tokens; ++i) {
             if (scar_ld_le32(tag_ptr + (size_t)i * 4u) != query_route_tags_opt[i]) {
-                qw4_secure_zero(raw, ds->file_bytes);
+                scar_secure_zero_mem(raw, ds->file_bytes);
                 free(raw);
                 return -1;
             }
@@ -1372,12 +1366,12 @@ static int qw4_disk_load_validated_slot(
 
     uint8_t* snap = (uint8_t*)malloc((size_t)dh.snap_len);
     if (snap == NULL) {
-        qw4_secure_zero(raw, ds->file_bytes);
+        scar_secure_zero_mem(raw, ds->file_bytes);
         free(raw);
         return -2;
     }
     memcpy(snap, raw + (size_t)dh.snap_offset, (size_t)dh.snap_len);
-    qw4_secure_zero(raw, ds->file_bytes);
+    scar_secure_zero_mem(raw, ds->file_bytes);
     free(raw);
     *out_snap_copy = snap;
     *out_snap_len  = (size_t)dh.snap_len;
@@ -1454,7 +1448,7 @@ static uint32_t qw4_prefix_cache_find_longest_internal(
                                              best_disk_len, ds->meta.tok_hash, snap, snap_len,
                                              ds->meta.is_root, &ram_slot) == 0 &&
                     ram_slot >= 0) {
-                    qw4_secure_zero(snap, snap_len);
+                    scar_secure_zero_mem(snap, snap_len);
                     free(snap);
                     if (out_snap_ptr != NULL) *out_snap_ptr = cache->slots[ram_slot].snap_buf;
                     if (out_snap_len != NULL) *out_snap_len = cache->slots[ram_slot].snap_len;
@@ -1577,7 +1571,7 @@ static int qw4_cache_capture_snapshot(
             stored = (ram_ok || disk_ok) ? 1 : 0;
         }
     }
-    qw4_secure_zero(tmp, sz);
+    scar_secure_zero_mem(tmp, sz);
     free(tmp);
     return stored;
 }
@@ -2906,7 +2900,7 @@ int scar_qw4_parse_uscar_wipe_request_json(
 void scar_qw4_uscar_remember_request_free(ScarQw4UscarRememberRequest* req) {
     if (req == NULL) return;
     if (req->text != NULL) {
-        qw4_secure_zero(req->text, req->text_len);
+        scar_secure_zero_mem(req->text, req->text_len);
         free(req->text);
     }
     memset(req, 0, sizeof(*req));

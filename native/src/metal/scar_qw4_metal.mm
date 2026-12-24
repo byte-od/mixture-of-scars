@@ -4890,12 +4890,12 @@ int scar_qw4_metal_uscar_remember_tokens(
                         (int)n_obs, r_use, ridge_lambda, horizon_kappa);
                     qw4_metal_refresh_uscar_hdr(eng);
                 }
-                memset(q_obs.data(), 0, q_obs.size() * sizeof(float));
-                memset(y_obs.data(), 0, y_obs.size() * sizeof(float));
-                memset(y_tgt.data(), 0, y_tgt.size() * sizeof(float));
-                memset(innov.data(), 0, innov.size() * sizeof(float));
+                scar_secure_zero_mem(q_obs.data(), q_obs.size() * sizeof(float));
+                scar_secure_zero_mem(y_obs.data(), y_obs.size() * sizeof(float));
+                scar_secure_zero_mem(y_tgt.data(), y_tgt.size() * sizeof(float));
+                scar_secure_zero_mem(innov.data(), innov.size() * sizeof(float));
             }
-            memset([cap_buf contents], 0, cap_sz);
+            scar_secure_zero_mem([cap_buf contents], cap_sz);
         } else {
             (void)scar_qw4_metal_reset_state(eng);
         }

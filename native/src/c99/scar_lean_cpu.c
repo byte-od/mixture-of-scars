@@ -2955,7 +2955,7 @@ int scar_lean_cpu_train_step_no_grad(
         uint32_t len_b = (p1 > p0) ? (p1 - p0) : 0u;
         uint32_t n_b_chunks = (len_b + c_sz - 1u) / c_sz;
 
-        /* Strictly O(1)-in-T 12-slot 2-level sqrt(N_chunks) checkpointing (matching CUDA scache_uscar_rrr.cu) */
+        /* Strictly O(1)-in-T 12-slot 2-level sqrt(N_chunks) checkpointing (matching Titan B2B CUDA Chunkwise WY) */
         const size_t mat_sz = (size_t)d_sub * (size_t)dk;
         float* w_cur_bg = w_ckpt_12;
         float* ckpts    = w_ckpt_12 + mat_sz;

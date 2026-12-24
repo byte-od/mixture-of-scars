@@ -1,6 +1,6 @@
 # Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`137` Estado 1 + `30` Estado 2 = `167` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `G`** · **`138` Estado 1 + `30` Estado 2 = `168` símbolos (`0` Estado 3)**
 
 ## Categoria G — I/O Atômico (`O_EXCL`), Alinhamento, Overflow-Safe, CLI, `Auto-Grow` & Testes
 
@@ -144,6 +144,7 @@
 | `scar_read_exact_fd` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitor exato EINTR-safe em descritor POSIX compartilhado por `scar_container.c` e `scar_qw4_agent.c` (`SCARQW4P v1`) |
 | `scar_verify_eof_fd` | `native/include/scar_codec_internal.h` | C11 / C++20 | Sonda EOF EINTR-safe contra crescimento concorrente de arquivo (`scar_container.c` + `scar_qw4_agent.c`) |
 | `scar_read_regular_file_bounded` | `native/include/scar_codec_internal.h` | C11 / C++20 | Leitor `O_NOFOLLOW` + bounds `[min, max]` + `scar_verify_eof_fd` (`scar_container.c` + `scar_qw4_containers.c`) |
+| `scar_secure_zero_mem` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Zeroização `volatile uint8_t*` anti-DSE compartilhada por `scar_qw4_agent.c`, `scar_qw4_containers.c`, `scar_qw4_engine_cpu.c`, `scar_qw4_metal.mm`, `scar_qw4_cuda.cu` e Gate 37 (Stage B-1) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -152,7 +153,7 @@
 | `parse_trimmed_f64_str` | `native/src/physics/scar_physics_io.c` | `native/include/scar_cli_args.h` (parser `strtod` com trim local em `scar_physics_io.c`, `2×` local) |
 | `parse_trimmed_i64_str` | `native/src/physics/scar_physics_io.c` | `native/include/scar_cli_args.h` (parser `strtoll` com trim local em `scar_physics_io.c`, `2×` local) |
 | `fits_parse_hdu` | `native/src/physics/scar_physics_io.c` | `native/include/scar_physics_lab.h` (parser de HDU FITS 4.0 Primary + MEF local a `scar_physics_io.c`) |
-| `scar_canonical_eval_print_summary` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (`1×` em `scar_train_main.cu`; promover para Estado 1 no 2º chamador) |
+| `scar_canonical_eval_print_summary` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (overlay `scar_b2b`; promover para Estado 1 no 2º chamador) |
 | `SCAR_TEST_QW4_FIX_SPLIT_MOE_BLOB` | `native/tests/scar_qw4_test_fixture.h` | Já em `scar_qw4_test_fixture.h` (bitmask `16`: empacota `MOESLAB1` não-contíguo `gate_up` antes de `down` para exercitar Split-Blob `pread` em Gate 27n; promover para Estado 1 no 2º consumidor) |
 | `SCAR_TEST_QW4_FIX_NO_HC_NO_NORM` | `native/tests/scar_qw4_test_fixture.h` | Já em `scar_qw4_test_fixture.h` (bitmask `32`: omite `HC` + `INPUT_NORM` + `POST_ATTN_NORM` para exercitar `norm_in == d_batch_h_state @ norm_in_off > 0` em Gate 27v; promover para Estado 1 no 2º consumidor) |
 | `scar_cli_parse_f64_nonneg` | `native/include/scar_cli_args.h` | Já em `scar_cli_args.h` (`1×` em `scar_cli.c` via `cli_parse_common_sci_flag` compartilhado por `compress` e `bench-file`; promover para Estado 1 no 2º chamador) |

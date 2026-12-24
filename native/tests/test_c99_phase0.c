@@ -16929,6 +16929,20 @@ static int test_gate37_wave2e2_biorth_kb8_squared_energy_and_coherent_drain(void
         (void)unlink(p_m); (void)unlink(p_e); (void)unlink(p_b); (void)unlink(p_u); (void)unlink(p_pf);
     }
 
+    /* Stage B-1: scar_secure_zero_mem NULL/0/non-null wipe verification */
+    {
+        scar_secure_zero_mem(NULL, 0u);
+        scar_secure_zero_mem(NULL, 16u);
+        uint8_t sec_buf[37];
+        for (size_t i = 0u; i < sizeof(sec_buf); ++i) sec_buf[i] = (uint8_t)(0xA5u ^ (uint8_t)i);
+        scar_secure_zero_mem(sec_buf, 0u);
+        CHECK_TRUE(sec_buf[0] == 0xA5u, "Stage B-1: scar_secure_zero_mem(buf, 0) must be no-op");
+        scar_secure_zero_mem(sec_buf, sizeof(sec_buf));
+        for (size_t i = 0u; i < sizeof(sec_buf); ++i) {
+            CHECK_TRUE(sec_buf[i] == 0u, "Stage B-1: scar_secure_zero_mem must zero all bytes");
+        }
+    }
+
     printf("[PASS] Gate 37: Wave 2E-2 Biorth Anti-Freeze (kb=8 H_4, Squared Behrens-Scharf, Per-Head surp_h, Anchor-Only & Coherent Drain)\n");
     return 0;
 }

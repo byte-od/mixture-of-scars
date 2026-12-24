@@ -1,6 +1,6 @@
 # Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`178` Estado 1 + `27` Estado 2 = `205` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`178` Estado 1 + `26` Estado 2 = `204` símbolos (`0` Estado 3)**
 
 ## Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
@@ -205,8 +205,7 @@
 | `msl_dd_fma_f32` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`1×` em `msl_oblique_pass2_elem_fast`; promover no 2º consumidor MSL) |
 | `msl_dd_exp_from_f32` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (`1×` em `msl_oblique_pass2_elem_dd_exp`; promover no 2º consumidor MSL) |
 | `msl_median_pair_f32_bits` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (média FTZ-imune `MslDdExp` de par mediano par em `scar_metal_sci2d_enc_classify_infill_amax_kernel`, `1×` local) |
-| `scar_scache_biorth_recall_unbounded_f32` | `native/include/scar_api.h` | Já na C ABI pública (`scar_api.h`; exercitada atualmente em `test_c99_phase0.c`, `0` chamadores de produção) |
-| `scar_algebraic_sigmoid_f32` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (oráculo exclusivo de teste em `test_c99_phase0.c`/`test_titan_cuda.cu`, `0` chamadores de produção) |
+| `scar_algebraic_sigmoid_f32` | `native/include/scar_math_2e.h` | Já em `scar_math_2e.h` (oráculo exclusivo de teste em `test_c99_phase0.c`/overlay `scar_b2b`, `0` chamadores de produção) |
 | `scar_sc2_gram_sym_f64` | `native/src/c99/scar_scientific_scache_proj.c` | `native/include/scar_operator_core.h` (se outro módulo C99 calcular Gram simétrico `C @ C^T`) |
 | `SCAR_QW4_SAT_RADIUS_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1.0e-3f`, `2×` interno em `scar_core_qw4_sat_inv_rms_2e_f32`; promover no 2º consumidor direto) |
 | `scar_cap_inv_norm_f64` | `native/include/scar_math_2e.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |

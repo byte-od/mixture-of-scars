@@ -1464,11 +1464,12 @@ if [[ "${#DRY_SRC_FILES[@]}" -eq 0 ]]; then
   echo "[FAIL] DRY catalog usage check found 0 native source files!" >&2
   exit 1
 fi
-# Single-pass AWK verifier: checks BOTH per-file active-code existence (Estado 1+2 drift)
-# AND global >= 3 active non-comment occurrences (Estado 1 under-use) across all native/ sources.
-if ! awk -v n_cat="${#DRY_CATALOG_SHARDS[@]}" '
+# Single-pass AWK verifier: checks per-file active-code existence (Estado 1+2 drift),
+# global >= 3 active non-comment occurrences (Estado 1 under-use), Estado 2 under-promotion,
+# and sovereign exact-identifier bans (zero Softmax/LayerNorm/RMSNorm/ReLU/GeLU/SiLU/RoPE/argmax/sync CUDA).
+if ! LC_ALL=C awk -v n_cat="${#DRY_CATALOG_SHARDS[@]}" '
   function is_ident_char(ch) { return (ch ~ /[A-Za-z0-9_]/) }
-  function scan_clean(line, dry_run,    n, i, c, c2, out, in_str, in_chr, in_num, prev_c, nxt_c, p, delim, loc_blk, loc_raw, loc_end, nt, toks, k, t, is_pp_guard) {
+  function scan_clean(line, dry_run,    n, i, c, c2, out, in_str, in_chr, in_num, prev_c, nxt_c, p, delim, loc_blk, loc_raw, loc_end, nt, toks, k, t, tl, is_pp_guard) {
     loc_blk = in_blk; loc_raw = in_raw; loc_end = raw_end
     n = length(line)
     if (!loc_blk && !loc_raw && line !~ /[\/"'\'']/) {
@@ -1525,8 +1526,29 @@ if ! awk -v n_cat="${#DRY_CATALOG_SHARDS[@]}" '
     nt = split(out, toks, /[^A-Za-z0-9_]+/)
     for (k = 1; k <= nt; ++k) {
       t = toks[k]
+      if (t == "") continue
+      if (is_prod) {
+        tl = tolower(t)
+        if (t == "cudaDeviceSynchronize" || tl == "softmax" || tl == "log_softmax" ||
+            tl == "cross_entropy" || tl == "layernorm" || tl == "rmsnorm" ||
+            tl == "relu" || tl == "gelu" || tl == "silu" || tl == "rope" || tl == "argmax") {
+          printf "[FAIL] Sovereign Gate 3 ban (%s:%d): forbidden identifier '\''%s'\'' in active production code!\n", cur_fn, cur_ln, t > "/dev/stderr"
+          sov_bad++
+        }
+        if (is_cuda_src && (t == "cudaMemcpy" || t == "cudaMemset")) {
+          printf "[FAIL] Sovereign Gate 3 Zero-Sync CUDA (%s:%d): blocking '\''%s'\'' forbidden in src/cuda/*.{cu,cuh} (use *Async)!\n", cur_fn, cur_ln, t > "/dev/stderr"
+          sov_bad++
+        }
+      }
       if (t in sym_rel && sym_rel[t] == cur_rel) found_in_rel[t] = 1
       if (!is_pp_guard && (t in s1)) cnt[t]++
+      if (!is_pp_guard && (t in s2)) {
+        s2_cnt[t]++
+        if (!((t SUBSEP cur_rel) in s2_fseen)) {
+          s2_fseen[t, cur_rel] = 1
+          s2_nf[t]++
+        }
+      }
     }
     return 0
   }
@@ -1539,8 +1561,12 @@ if ! awk -v n_cat="${#DRY_CATALOG_SHARDS[@]}" '
     } else {
       if (length(logical) > 0) { scan_clean(logical, 0); logical = "" }
       in_blk = 0; in_raw = 0; raw_end = ""; logical = ""
+      cur_fn = FILENAME
+      cur_ln = 0
       cur_rel = "native/" FILENAME
       allow_raw = (FILENAME ~ /\.c$/) ? 0 : 1
+      is_prod = (FILENAME !~ /^tests\//) ? 1 : 0
+      is_cuda_src = (FILENAME ~ /^src\/cuda\/.*\.(cu|cuh)$/) ? 1 : 0
     }
   }
   file_idx <= n_cat {
@@ -1558,11 +1584,16 @@ if ! awk -v n_cat="${#DRY_CATALOG_SHARDS[@]}" '
       if (st == 1) {
         s1[s] = 1
         cnt[s] = 0
+      } else {
+        s2[s] = r
+        s2_cnt[s] = 0
+        s2_nf[s] = 0
       }
     }
     next
   }
   {
+    cur_ln = FNR
     phys = $0
     sub(/\r$/, "", phys)
     if (in_raw) {
@@ -1588,7 +1619,7 @@ if ! awk -v n_cat="${#DRY_CATALOG_SHARDS[@]}" '
   }
   END {
     if (length(logical) > 0) scan_clean(logical, 0)
-    bad = 0
+    bad = sov_bad
     for (s in sym_rel) {
       if (!found_in_rel[s]) {
         printf "[FAIL] DRY catalog drift (%s Estado %d): symbol '\''%s'\'' not found in active code of '\''%s'\''!\n", sym_sh[s], sym_st[s], s, sym_rel[s] > "/dev/stderr"
@@ -1601,12 +1632,18 @@ if ! awk -v n_cat="${#DRY_CATALOG_SHARDS[@]}" '
         bad++
       }
     }
+    for (s in s2) {
+      if (s2_nf[s] >= 4 || (s2[s] ~ /\.inc$/ && s2_nf[s] >= 3 && s2_cnt[s] >= 3) || (s2[s] ~ /\.(h|cuh)$/ && s2_nf[s] >= 3 && s2_cnt[s] >= 4)) {
+        printf "[FAIL] DRY catalog Estado 2 under-promotion (%s): '\''%s'\'' is used across %d files (%d active occurrences; promote to Estado 1)!\n", sym_sh[s], s, s2_nf[s], s2_cnt[s] > "/dev/stderr"
+        bad++
+      }
+    }
     exit(bad == 0 ? 0 : 1)
   }
 ' "${DRY_CATALOG_SHARDS[@]}" "${DRY_SRC_FILES[@]}"; then
   exit 1
 fi
-echo "[OK] DRY Symbol Catalog verified (${#DRY_CATALOG_SHARDS[@]} shards, ${DRY_S1_CHECKED} Estado 1 + ${DRY_S2_CHECKED} Estado 2 = ${DRY_CHECKED} symbols matched, 0 E3 debt, 0 duplicates, 0 index drift, 0 Estado-1 under-use, 0 code drift)."
+echo "[OK] DRY Symbol Catalog & Sovereign Gate 3 verified (${#DRY_CATALOG_SHARDS[@]} shards, ${DRY_S1_CHECKED} Estado 1 + ${DRY_S2_CHECKED} Estado 2 = ${DRY_CHECKED} symbols matched, 0 E3 debt, 0 duplicates, 0 index drift, 0 Estado-1/2 misclassification, 0 sovereign violations, 0 code drift)."
 
 run_gpu_cmd() {
   if [[ "$(uname -s)" == "Darwin" ]]; then

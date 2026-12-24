@@ -1,6 +1,6 @@
 # Categoria F1 — Containers Core `mmap`, Validadores Lei 1, `.sfield.scar v9`/`SCARFD10`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F1`** · **`111` Estado 1 + `27` Estado 2 = `138` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F1`** · **`112` Estado 1 + `26` Estado 2 = `138` símbolos (`0` Estado 3)**
 
 ## Categoria F1 — Containers Core `mmap`, Validadores Lei 1, `.sfield.scar v9`/`SCARFD10`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
@@ -23,8 +23,8 @@
 | `scar_pack_sfield_bus_caps` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Empacotador de capacidades `ring_len`/`biorth_slots` em `HEAD_SCALARS` v9 |
 | `scar_unpack_sfield_bus_caps` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Desempacotador de capacidades `ring_len`/`biorth_slots` em `HEAD_SCALARS` v9 |
 | `scar_validate_biorth_buckets` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Validador único fail-closed de geometria `(biorth_slots, biorth_buckets)` em `scar_model_layout.h` |
-| `scar_validate_sfield_bus_caps` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Validador/canonicalizador único fail-closed de `(ring_len, biorth_slots, biorth_buckets)` v9 (`scar_operator_core.c` + `scar_container.c` + `uvv_titan_engine.cu` + `scar_train_main.cu`) |
-| `scar_pack_sfield_biorth_buckets` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Empacotador de `biorth_buckets` (`SCAR_SFIELD_BUS_CAPS_TAG \| bb`) em `SCAR_LID_OUT_BUS_ANCHORS.rank` v9 (`scar_container.c` + `uvv_titan_engine.cu`) |
+| `scar_validate_sfield_bus_caps` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Validador/canonicalizador único fail-closed de `(ring_len, biorth_slots, biorth_buckets)` v9 (`scar_operator_core.c` + `scar_container.c` + overlay `scar_b2b`) |
+| `scar_pack_sfield_biorth_buckets` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Empacotador de `biorth_buckets` (`SCAR_SFIELD_BUS_CAPS_TAG \| bb`) em `SCAR_LID_OUT_BUS_ANCHORS.rank` v9 (`scar_container.c` + overlay `scar_b2b`) |
 | `scar_unpack_sfield_biorth_buckets` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Desempacotador e validador fail-closed Lei 1 de `biorth_buckets` em `SCAR_LID_OUT_BUS_ANCHORS.rank` v9 (`scar_model_layout.h` + `test_c99_phase0.c`) |
 | `scar_unpack_sfield_scache_caps` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Desempacotador/validador único fail-closed de `(ring_len, biorth_slots, biorth_buckets)` v9 (`scar_operator_core.c` + `scar_container.c` ×2) |
 | `scar_sfield_v9_is_primary_e8_lid` | `native/include/scar_model_layout.h` | C11 / C++20 / CUDA | Predicado de camada `E8` primária obrigatória com `rank >= 1` |
@@ -118,13 +118,13 @@
 | `scar_promote_and_grow_v9_ex` | `native/include/scar_api.h` | C11 / C++20 / CUDA | Expansão/promoção geodésica isométrica 7-eixos com `target_num_mem_stages` (`Gate Iso-MH4`, `M5.14b`) |
 | `scar_bv6_block_scale` | `native/include/scar_scientific_codec.h` | C11 / C++20 / CUDA | Leitor alignment-safe de escala por bloco `SC2DSCAR v2` (`FP16_SCALES` ou `FP32`, `scar_scientific_2d.c` + testes) |
 | `uscar_v2_compute_state_fingerprint` | `native/include/scar_api.h` | C11 / C++20 | Fingerprint 64-bit ao vivo sobre `UScarHeaderV2` + diretórios de buckets + metas (muda em todo wipe GDPR `0x00`/mint; `scar_uscar_v2.c` + C99 + Metal) |
+| `uscar_v2_create_file_excl` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Criação atômica exclusiva (`O_EXCL`) de `.uscar v2` sem clobber `rename()` (`scar_uscar_v2.c` + `test_c99_phase0.c` + overlay `scar_b2b`) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
 | `scar_write_buffer_atomic_excl` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (`link(tmp, dst)` exclusivo com `(st_dev, st_ino)` pré-publicação, `1×` em `scar_uscar_v2.c`) |
-| `uscar_v2_create_file_excl` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (criação atômica exclusiva de `.uscar v2` sem clobber `rename()`, `1×` em `scar_train_main.cu`) |
-| `scar_titan_cuda_engine_get_uscar_caps` | `native/include/scar_api.h` | Já na C ABI pública (`scar_api.h` / `uvv_titan_engine.cu`; consulta TOCTOU-free de `num_buckets`/`max_leaf_cap` do `.uscar v2` mapeado, `1×` em `scar_train_main.cu`) |
+| `scar_titan_cuda_engine_get_uscar_caps` | `native/include/scar_api.h` | Já na C ABI pública (`scar_api.h` / overlay `scar_b2b`; consulta TOCTOU-free de `num_buckets`/`max_leaf_cap` do `.uscar v2` mapeado) |
 | `scar_v6_emit_raw_bypass_common` | `native/src/c99/scar_container.c` | `native/include/scar_codec_internal.h` (se `scar_scientific_2d.c` passar a emitir bypass `.scar v6` v3) |
 | `scar_v6_blk_geom` | `native/src/c99/scar_container.c` | `native/include/scar_codec_internal.h` (geometria de bloco-64 `.scar v6` 2D, `2×` local em `scar_container.c`) |
 | `scar_v6_eval_scar_blk64` | `native/src/c99/scar_container.c` | `native/include/scar_codec_internal.h` (avaliador de bloco-64 ternário `.scar v6` 2D v1/v3, `2×` local em `scar_container.c`) |
@@ -143,7 +143,7 @@
 | `scar_nd_synth_slice_worker` | `native/src/c99/scar_scientific_nd_zarr.c` | `native/include/scar_codec_internal.h` (worker paralelo de síntese espectral 3D `SCARNDv1`, `2×` local em encode/decode) |
 | `SCAR_ZND_FLAG_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (máscara `0x007Fu` de validação `SZR6 v2`; `1×` em `scar_scientific_nd_zarr.c`) |
 | `scar_bv6_u8_offset_or` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (helper interno de offset `uint8_t` bounds-checked de `ScarBlockViewV6`, `8×` interno em `scar_scientific_codec.h`) |
-| `scar_bv6_row_exp2` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (oráculo exclusivo de teste em `test_scar_scientific_adversarial.c`/`test_titan_cuda.cu`, `0` chamadores de produção) |
+| `scar_bv6_row_exp2` | `native/include/scar_scientific_codec.h` | Já em `scar_scientific_codec.h` (oráculo exclusivo de teste em `test_scar_scientific_adversarial.c`/overlay `scar_b2b`, `0` chamadores de produção) |
 | `scar_titan_cuda_engine_get_config` | `native/include/scar_api.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_titan_cuda_set_exec_thresholds` | `native/include/scar_api.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
 | `scar_titan_cuda_set_cycle_chunk_pulses` | `native/include/scar_api.h` | Núcleo aberto (`<=1` uso externo pós-separação Titan B2B) |
