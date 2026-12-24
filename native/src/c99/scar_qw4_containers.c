@@ -2365,8 +2365,7 @@ static int qw4_state_resolve_bind_v2(
         return -1;
     }
     const uint32_t allowed_v2_only =
-        SCAR_QW4_STATE_FLAG_RING_FP16 | SCAR_QW4_STATE_FLAG_RING_ELASTIC |
-        SCAR_QW4_STATE_FLAG_HAS_RING_TAG | SCAR_QW4_STATE_FLAG_BIORTH_SLIM;
+        SCAR_QW4_STATE_FLAG_V2_ACTIVE_MASK & ~SCAR_QW4_STATE_FLAG_HAS_ENGRAM;
     if ((eb->state_v2_flags & ~allowed_v2_only) != 0u ||
         (eb->state_v2_flags & SCAR_QW4_STATE_FLAG_BIORTH_SLIM) == 0u) {
         return -1;
@@ -2483,15 +2482,17 @@ static int qw4_state_compute_layer_layout(
         const int is_fp16   = ((state_flags & SCAR_QW4_STATE_FLAG_RING_FP16) != 0u) ? 1 : 0;
         const int is_el     = ((state_flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
         const int has_tag   = ((state_flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
+        const int is_bfp16  = ((state_flags & SCAR_QW4_STATE_FLAG_BIORTH_FP16) != 0u) ? 1 : 0;
         const int has_birth = scar_core_qw4_ring_aux_has_birth(num_ring_banks, is_el);
-        const uint64_t rk_elem_b = is_fp16 ? 2ULL : 4ULL;
+        const uint64_t rk_elem_b = is_fp16  ? 2ULL : 4ULL;
+        const uint64_t bk_elem_b = is_bfp16 ? 2ULL : 4ULL;
         uint64_t wf_b = 0ULL, rg_b = 0ULL, ra_b = 0ULL, sk_b = 0ULL, bo_b = 0ULL, bs_b = 0ULL, nk_b = 0ULL;
-        uint64_t rb_b = 0ULL, bst_b = 0ULL, rt_b = 0ULL, rke_b = 0ULL;
+        uint64_t rb_b = 0ULL, bst_b = 0ULL, rt_b = 0ULL, rke_b = 0ULL, bke_b = 0ULL;
         if (qw4_state_mul3_u64((uint64_t)qsa_kv_out,           (uint64_t)qsa_sub_d,    4ULL,      &wf_b) != 0 ||
             qw4_state_mul3_u64((uint64_t)persisted_ring_slots, (uint64_t)qsa_kv_out,   rk_elem_b, &rg_b) != 0 ||
             qw4_state_mul3_u64((uint64_t)qsa_n_kv,             (uint64_t)persisted_ring_slots, 4ULL, &ra_b) != 0 ||
             qw4_state_mul3_u64((uint64_t)sink_len,             (uint64_t)qsa_kv_out,   4ULL,      &sk_b) != 0 ||
-            qw4_state_mul3_u64((uint64_t)biorth_slots,         (uint64_t)qsa_kv_out,   4ULL,      &bo_b) != 0 ||
+            qw4_state_mul3_u64((uint64_t)biorth_slots,         (uint64_t)qsa_kv_out,   bk_elem_b, &bo_b) != 0 ||
             qw4_state_mul3_u64((uint64_t)qsa_n_kv,             (uint64_t)biorth_slots, 4ULL,      &bs_b) != 0 ||
             qw4_state_mul3_u64((uint64_t)qsa_n_kv,             (uint64_t)biorth_buckets, 4ULL,    &nk_b) != 0) {
             return -1;
@@ -2509,6 +2510,9 @@ static int qw4_state_compute_layer_layout(
         }
         if (is_fp16) {
             if (qw4_state_mul3_u64((uint64_t)qsa_n_kv, (uint64_t)persisted_ring_slots, 4ULL, &rke_b) != 0) return -1;
+        }
+        if (is_bfp16) {
+            bke_b = bs_b;
         }
         if (qw4_state_add_aligned_seg(&cur, wf_b,  &lay.sc_wfast_off,  &lay.sc_wfast_bytes)  != 0 ||
             qw4_state_add_aligned_seg(&cur, rg_b,  &lay.sc_rk_off,     &lay.sc_rk_bytes)     != 0 ||
@@ -2528,7 +2532,8 @@ static int qw4_state_compute_layer_layout(
             qw4_state_add_aligned_seg(&cur, rb_b,  &lay.sc_rbirth_off, &lay.sc_rbirth_bytes) != 0 ||
             qw4_state_add_aligned_seg(&cur, bst_b, &lay.sc_bstate_off, &lay.sc_bstate_bytes) != 0 ||
             qw4_state_add_aligned_seg(&cur, rt_b,  &lay.sc_rtag_off,   &lay.sc_rtag_bytes)   != 0 ||
-            qw4_state_add_aligned_seg(&cur, rke_b, &lay.sc_rkvexp_off, &lay.sc_rkvexp_bytes) != 0) {
+            qw4_state_add_aligned_seg(&cur, rke_b, &lay.sc_rkvexp_off, &lay.sc_rkvexp_bytes) != 0 ||
+            qw4_state_add_aligned_seg(&cur, bke_b, &lay.sc_bkvexp_off, &lay.sc_bkvexp_bytes) != 0) {
             return -1;
         }
     }
@@ -2799,6 +2804,31 @@ static int qw4_state_check_causal_invariants(
     return 0;
 }
 
+/* Wave 2H-2 DRY: Shared Law-1 validator for one 2^E-equilibrated FP16 (K, V) slot pair (Ring & Biorth). */
+static int qw4_state_validate_fp16_kv_slot_pair(
+    const uint8_t* k_slot,
+    const uint8_t* v_slot,
+    uint32_t hd,
+    uint32_t pk_exp
+) {
+    int ke = scar_core_qw4_ring_fp16_unpack_k_exp(pk_exp);
+    int ve = scar_core_qw4_ring_fp16_unpack_v_exp(pk_exp);
+    if (ke < SCAR_QW4_RING_FP16_EXP_MIN || ke > SCAR_QW4_RING_FP16_EXP_MAX ||
+        ve < SCAR_QW4_RING_FP16_EXP_MIN || ve > SCAR_QW4_RING_FP16_EXP_MAX) {
+        return -1;
+    }
+    uint32_t max_k = scar_core_qw4_ring_fp16_max_abs_u16(ke);
+    uint32_t max_v = scar_core_qw4_ring_fp16_max_abs_u16(ve);
+    for (uint32_t c = 0u; c < hd; ++c) {
+        uint16_t hk = scar_ld_le16(k_slot + (size_t)c * 2u);
+        uint16_t hv = scar_ld_le16(v_slot + (size_t)c * 2u);
+        if (((uint32_t)hk & 0x7FFFu) > max_k || ((uint32_t)hv & 0x7FFFu) > max_v) {
+            return -1;
+        }
+    }
+    return 0;
+}
+
 static int qw4_state_validate_layer_payload(
     const ScarQw4StateHeaderV1* hdr,
     const ScarQw4StateLayerDescV1* ld,
@@ -2821,9 +2851,10 @@ static int qw4_state_validate_layer_payload(
         }
     }
     if ((ld->layer_flags & SCAR_QW4_STATE_LAYER_SCACHE) != 0u) {
-        const int is_fp16 = ((hdr->flags & SCAR_QW4_STATE_FLAG_RING_FP16) != 0u) ? 1 : 0;
-        const int is_el   = ((hdr->flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
-        const int has_tag = ((hdr->flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
+        const int is_fp16  = ((hdr->flags & SCAR_QW4_STATE_FLAG_RING_FP16) != 0u) ? 1 : 0;
+        const int is_bfp16 = ((hdr->flags & SCAR_QW4_STATE_FLAG_BIORTH_FP16) != 0u) ? 1 : 0;
+        const int is_el    = ((hdr->flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
+        const int has_tag  = ((hdr->flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
         if (qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_wfast_off, lay->sc_wfast_bytes, 0, 0.0f, 0.0f) != 0 ||
             qw4_state_validate_u32_max  (layer_base + (size_t)lay->sc_ra_off,    lay->sc_ra_bytes,    SCAR_QW4_STATE_MAX_ATTN_Q15) != 0) {
             return -1;
@@ -2841,21 +2872,10 @@ static int qw4_state_validate_layer_payload(
             for (uint32_t s = 0u; s < persisted_slots; ++s) {
                 for (uint32_t hkv = 0u; hkv < ld->qsa_n_kv; ++hkv) {
                     uint32_t pk = scar_ld_le32(rke_p + ((size_t)hkv * (size_t)persisted_slots + (size_t)s) * 4u);
-                    int ke = scar_core_qw4_ring_fp16_unpack_k_exp(pk);
-                    int ve = scar_core_qw4_ring_fp16_unpack_v_exp(pk);
-                    if (ke < SCAR_QW4_RING_FP16_EXP_MIN || ke > SCAR_QW4_RING_FP16_EXP_MAX ||
-                        ve < SCAR_QW4_RING_FP16_EXP_MIN || ve > SCAR_QW4_RING_FP16_EXP_MAX) {
+                    size_t base_e = (size_t)s * (size_t)ld->qsa_kv_out + (size_t)hkv * (size_t)ld->qsa_hd;
+                    if (qw4_state_validate_fp16_kv_slot_pair(
+                            rk_p + base_e * 2u, rv_p + base_e * 2u, ld->qsa_hd, pk) != 0) {
                         return -1;
-                    }
-                    uint32_t max_k = scar_core_qw4_ring_fp16_max_abs_u16(ke);
-                    uint32_t max_v = scar_core_qw4_ring_fp16_max_abs_u16(ve);
-                    size_t base_e  = (size_t)s * (size_t)ld->qsa_kv_out + (size_t)hkv * (size_t)ld->qsa_hd;
-                    for (uint32_t c = 0u; c < ld->qsa_hd; ++c) {
-                        uint16_t hk = scar_ld_le16(rk_p + (base_e + (size_t)c) * 2u);
-                        uint16_t hv = scar_ld_le16(rv_p + (base_e + (size_t)c) * 2u);
-                        if (((uint32_t)hk & 0x7FFFu) > max_k || ((uint32_t)hv & 0x7FFFu) > max_v) {
-                            return -1;
-                        }
                     }
                 }
             }
@@ -2875,9 +2895,15 @@ static int qw4_state_validate_layer_payload(
                 return -1;
             }
         }
-        if (qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_bk_off,    lay->sc_bk_bytes,    0, 0.0f, 0.0f) != 0 ||
-            qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_bv_off,    lay->sc_bv_bytes,    0, 0.0f, 0.0f) != 0 ||
-            qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_bsal_off,  lay->sc_bsal_bytes,  1, 0.0f, SCAR_QW4_BIORTH_SAL_CAP_F32) != 0 ||
+        if (!is_bfp16) {
+            if (qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_bk_off, lay->sc_bk_bytes, 0, 0.0f, 0.0f) != 0 ||
+                qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_bv_off, lay->sc_bv_bytes, 0, 0.0f, 0.0f) != 0) {
+                return -1;
+            }
+        } else if (lay->sc_bkvexp_bytes == 0ULL) {
+            return -1;
+        }
+        if (qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_bsal_off,  lay->sc_bsal_bytes,  1, 0.0f, SCAR_QW4_BIORTH_SAL_CAP_F32) != 0 ||
             qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_buloo_off, lay->sc_buloo_bytes, 1, 0.0f, 1.0f) != 0 ||
             qw4_state_validate_u32_max  (layer_base + (size_t)lay->sc_battn_off, lay->sc_battn_bytes, SCAR_QW4_STATE_MAX_ATTN_Q15) != 0 ||
             qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_sema_off,  lay->sc_sema_bytes,  1, 0.0f, SCAR_QW4_BIORTH_SAL_CAP_F32) != 0) {
@@ -3039,6 +3065,9 @@ static int qw4_state_validate_layer_payload(
         const uint8_t* bcnt_p   = layer_base + (size_t)lay->sc_bcnt_off;
         const uint8_t* bbirth_p = layer_base + (size_t)lay->sc_bbirth_off;
         const uint8_t* bknorm_p = layer_base + (size_t)lay->sc_bknorm_off;
+        const uint8_t* bk_p     = is_bfp16 ? (layer_base + (size_t)lay->sc_bk_off) : NULL;
+        const uint8_t* bv_p     = is_bfp16 ? (layer_base + (size_t)lay->sc_bv_off) : NULL;
+        const uint8_t* bke_p    = is_bfp16 ? (layer_base + (size_t)lay->sc_bkvexp_off) : NULL;
         const uint32_t b_sub    = hdr->biorth_slots / biorth_buckets;
         const uint64_t min_age_for_biorth = (uint64_t)min_promote_cap;
         for (uint32_t hkv = 0u; hkv < ld->qsa_n_kv; ++hkv) {
@@ -3053,10 +3082,28 @@ static int qw4_state_validate_layer_payload(
                     if ((uint64_t)bstep + min_age_for_biorth >= hdr->step_idx) return -1;
                     uint32_t pk = scar_ld_le32(bknorm_p + sidx * 4u);
                     if (pk == 0u || !scar_core_qw4_knorm_valid_u32(pk)) return -1;
+                    if (is_bfp16) {
+                        uint32_t bke = scar_ld_le32(bke_p + sidx * 4u);
+                        if (qw4_state_validate_fp16_kv_slot_pair(
+                                bk_p + sidx * (size_t)ld->qsa_hd * 2u,
+                                bv_p + sidx * (size_t)ld->qsa_hd * 2u,
+                                ld->qsa_hd, bke) != 0) {
+                            return -1;
+                        }
+                    }
                 }
                 for (uint32_t m = bc; m < b_sub; ++m) {
                     size_t sidx = (size_t)hkv * (size_t)hdr->biorth_slots + (size_t)bk * (size_t)b_sub + (size_t)m;
                     if (scar_ld_le32(bknorm_p + sidx * 4u) != 0u) return -1;
+                    if (is_bfp16) {
+                        if (scar_ld_le32(bke_p + sidx * 4u) != 0u) return -1;
+                        if (qw4_state_validate_fp16_kv_slot_pair(
+                                bk_p + sidx * (size_t)ld->qsa_hd * 2u,
+                                bv_p + sidx * (size_t)ld->qsa_hd * 2u,
+                                ld->qsa_hd, 0u) != 0) {
+                            return -1;
+                        }
+                    }
                 }
             }
         }
@@ -3321,6 +3368,7 @@ int scar_qw4_state_pack_mem(
     memset(dst, 0, need);
 
     const int is_fp16   = ((eb->state_v2_flags & SCAR_QW4_STATE_FLAG_RING_FP16) != 0u) ? 1 : 0;
+    const int is_bfp16  = ((eb->state_v2_flags & SCAR_QW4_STATE_FLAG_BIORTH_FP16) != 0u) ? 1 : 0;
     const int is_el     = ((eb->state_v2_flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
     const int has_tag   = ((eb->state_v2_flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
     const int has_birth = scar_core_qw4_ring_aux_has_birth(nb, is_el);
@@ -3407,16 +3455,18 @@ int scar_qw4_state_pack_mem(
         }
 
         if ((lf & SCAR_QW4_STATE_LAYER_SCACHE) != 0u) {
-            const void* rk_src = is_fp16 ? (const void*)lb->sc_ring_k_f16 : (const void*)lb->sc_ring_k;
-            const void* rv_src = is_fp16 ? (const void*)lb->sc_ring_v_f16 : (const void*)lb->sc_ring_v;
+            const void* rk_src = is_fp16  ? (const void*)lb->sc_ring_k_f16   : (const void*)lb->sc_ring_k;
+            const void* rv_src = is_fp16  ? (const void*)lb->sc_ring_v_f16   : (const void*)lb->sc_ring_v;
+            const void* bk_src = is_bfp16 ? (const void*)lb->sc_biorth_k_f16 : (const void*)lb->sc_biorth_k;
+            const void* bv_src = is_bfp16 ? (const void*)lb->sc_biorth_v_f16 : (const void*)lb->sc_biorth_v;
             if (lb->sc_w_fast == NULL || rk_src == NULL || rv_src == NULL ||
                 lb->sc_ring_attn_q15 == NULL ||
                 (has_birth && lb->sc_ring_birth == NULL) ||
                 (has_tag && lb->sc_ring_tag == NULL) ||
                 (is_fp16 && lb->sc_ring_kv_exp == NULL) ||
                 (eb->sink_len > 0u && (lb->sc_sink_k == NULL || lb->sc_sink_v == NULL)) ||
-                lb->sc_biorth_k == NULL || lb->sc_biorth_knorm == NULL ||
-                lb->sc_biorth_v == NULL ||
+                bk_src == NULL || lb->sc_biorth_knorm == NULL ||
+                bv_src == NULL || (is_bfp16 && lb->sc_biorth_kv_exp == NULL) ||
                 lb->sc_biorth_sal == NULL || lb->sc_biorth_birth == NULL ||
                 lb->sc_biorth_u_loo == NULL || lb->sc_biorth_attn_q15 == NULL) {
                 return -1;
@@ -3512,9 +3562,12 @@ int scar_qw4_state_pack_mem(
                 qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_sk_off, lb->sc_sink_k, lay.sc_sk_bytes);
                 qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_sv_off, lb->sc_sink_v, lay.sc_sv_bytes);
             }
-            qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_bk_off,    lb->sc_biorth_k,     lay.sc_bk_bytes);
+            if (lay.sc_bk_bytes > 0ULL) memcpy(lbase + (size_t)lay.sc_bk_off, bk_src, (size_t)lay.sc_bk_bytes);
             memcpy(lbase + (size_t)lay.sc_bknorm_off, lb->sc_biorth_knorm, (size_t)lay.sc_bknorm_bytes);
-            qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_bv_off,    lb->sc_biorth_v,     lay.sc_bv_bytes);
+            if (lay.sc_bv_bytes > 0ULL) memcpy(lbase + (size_t)lay.sc_bv_off, bv_src, (size_t)lay.sc_bv_bytes);
+            if (is_bfp16) {
+                memcpy(lbase + (size_t)lay.sc_bkvexp_off, lb->sc_biorth_kv_exp, (size_t)lay.sc_bkvexp_bytes);
+            }
             qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_bsal_off,  lb->sc_biorth_sal,   lay.sc_bsal_bytes);
             memcpy(lbase + (size_t)lay.sc_bbirth_off, lb->sc_biorth_birth,    (size_t)lay.sc_bbirth_bytes);
             qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_buloo_off, lb->sc_biorth_u_loo, lay.sc_buloo_bytes);
@@ -3590,6 +3643,7 @@ int scar_qw4_state_unpack_mem(
         return -1;
     }
     const int is_fp16   = ((eb->state_v2_flags & SCAR_QW4_STATE_FLAG_RING_FP16) != 0u) ? 1 : 0;
+    const int is_bfp16  = ((eb->state_v2_flags & SCAR_QW4_STATE_FLAG_BIORTH_FP16) != 0u) ? 1 : 0;
     const int is_el     = ((eb->state_v2_flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
     const int has_tag   = ((eb->state_v2_flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
     const int has_birth = scar_core_qw4_ring_aux_has_birth(nb, is_el);
@@ -3618,8 +3672,10 @@ int scar_qw4_state_unpack_mem(
             }
         }
         if ((exp_lf & SCAR_QW4_STATE_LAYER_SCACHE) != 0u) {
-            void* rk_dst = is_fp16 ? (void*)lb->sc_ring_k_f16 : (void*)lb->sc_ring_k;
-            void* rv_dst = is_fp16 ? (void*)lb->sc_ring_v_f16 : (void*)lb->sc_ring_v;
+            void* rk_dst = is_fp16  ? (void*)lb->sc_ring_k_f16   : (void*)lb->sc_ring_k;
+            void* rv_dst = is_fp16  ? (void*)lb->sc_ring_v_f16   : (void*)lb->sc_ring_v;
+            void* bk_dst = is_bfp16 ? (void*)lb->sc_biorth_k_f16 : (void*)lb->sc_biorth_k;
+            void* bv_dst = is_bfp16 ? (void*)lb->sc_biorth_v_f16 : (void*)lb->sc_biorth_v;
             if (ld.qsa_kv_out != lb->qsa_kv_out || ld.qsa_n_kv != lb->qsa_n_kv ||
                 ld.qsa_hd != lb->qsa_hd || ld.qsa_sub_d != lb->qsa_sub_d ||
                 lb->sc_w_fast == NULL || rk_dst == NULL || rv_dst == NULL ||
@@ -3628,8 +3684,8 @@ int scar_qw4_state_unpack_mem(
                 (has_tag && lb->sc_ring_tag == NULL) ||
                 (is_fp16 && lb->sc_ring_kv_exp == NULL) ||
                 (eb->sink_len > 0u && (lb->sc_sink_k == NULL || lb->sc_sink_v == NULL)) ||
-                lb->sc_biorth_k == NULL || lb->sc_biorth_knorm == NULL ||
-                lb->sc_biorth_v == NULL ||
+                bk_dst == NULL || lb->sc_biorth_knorm == NULL ||
+                bv_dst == NULL || (is_bfp16 && lb->sc_biorth_kv_exp == NULL) ||
                 lb->sc_biorth_sal == NULL || lb->sc_biorth_birth == NULL ||
                 lb->sc_biorth_u_loo == NULL || lb->sc_biorth_attn_q15 == NULL) {
                 return -1;
@@ -3751,9 +3807,14 @@ int scar_qw4_state_unpack_mem(
                 qw4_state_copy_le_to_f32(lb->sc_sink_k, lbase + (size_t)lay.sc_sk_off, lay.sc_sk_bytes);
                 qw4_state_copy_le_to_f32(lb->sc_sink_v, lbase + (size_t)lay.sc_sv_off, lay.sc_sv_bytes);
             }
-            qw4_state_copy_le_to_f32(lb->sc_biorth_k,     lbase + (size_t)lay.sc_bk_off,    lay.sc_bk_bytes);
+            void* bk_dst_b = is_bfp16 ? (void*)lb->sc_biorth_k_f16 : (void*)lb->sc_biorth_k;
+            void* bv_dst_b = is_bfp16 ? (void*)lb->sc_biorth_v_f16 : (void*)lb->sc_biorth_v;
+            if (lay.sc_bk_bytes > 0ULL) memcpy(bk_dst_b, lbase + (size_t)lay.sc_bk_off, (size_t)lay.sc_bk_bytes);
             memcpy(lb->sc_biorth_knorm, lbase + (size_t)lay.sc_bknorm_off, (size_t)lay.sc_bknorm_bytes);
-            qw4_state_copy_le_to_f32(lb->sc_biorth_v,     lbase + (size_t)lay.sc_bv_off,    lay.sc_bv_bytes);
+            if (lay.sc_bv_bytes > 0ULL) memcpy(bv_dst_b, lbase + (size_t)lay.sc_bv_off, (size_t)lay.sc_bv_bytes);
+            if (is_bfp16) {
+                memcpy(lb->sc_biorth_kv_exp, lbase + (size_t)lay.sc_bkvexp_off, (size_t)lay.sc_bkvexp_bytes);
+            }
             qw4_state_copy_le_to_f32(lb->sc_biorth_sal,   lbase + (size_t)lay.sc_bsal_off,  lay.sc_bsal_bytes);
             memcpy(lb->sc_biorth_birth,    lbase + (size_t)lay.sc_bbirth_off, (size_t)lay.sc_bbirth_bytes);
             qw4_state_copy_le_to_f32(lb->sc_biorth_u_loo, lbase + (size_t)lay.sc_buloo_off, lay.sc_buloo_bytes);
@@ -4608,7 +4669,7 @@ int scar_qw4_drain_biorth_ring_to_uscar(
             uscar_mm, chash, q_mat, y_mat, (int)valid,
             (uint16_t)SCAR_QW4_USCAR_DEFAULT_RANK,
             SCAR_QW4_USCAR_RIDGE_LAMBDA_F32,
-            SCAR_QW4_USCAR_REMEMBER_KAPPA_F32);
+            SCAR_QW4_USCAR_DRAIN_KAPPA_F32);
         if (mrc != 0) {
             UScarStatsV2 st_post;
             if (has_pre && uscar_v2_get_stats(uscar_mm, &st_post) == 0 &&
@@ -4642,10 +4703,13 @@ int scar_qw4_drain_biorth_ring_to_uscar(
     return rc;
 }
 
-/* Wave 2H-1 DRY: Single-head FP64 Cholesky G^{-1} + exact ridge Behrens-Scharf u_loo recomputation
- * with strict FP32 range & Woodbury SPD envelope validation (shared by C99 CPU, Apple Metal, CUDA host). */
+/* Wave 2H-1/2H-2 DRY: Single-head FP64 Cholesky G^{-1} + exact ridge Behrens-Scharf u_loo recomputation
+ * with strict FP32 range & Woodbury SPD envelope validation (shared by C99 CPU, Apple Metal, CUDA host;
+ * supports both FP32 and 2^E-equilibrated FP16 Biorth keys). */
 int scar_qw4_biorth_recompute_ginv_head_f64(
-    const float* keys_h,
+    const void* keys_h,
+    int biorth_fp16,
+    const uint32_t* kv_exp_h_opt,
     uint32_t m_cnt,
     uint32_t b_sub,
     uint32_t hd,
@@ -4657,6 +4721,7 @@ int scar_qw4_biorth_recompute_ginv_head_f64(
 ) {
     if (keys_h == NULL || gram == NULL || rhs == NULL || sol == NULL ||
         ginv_h == NULL || u_loo_h == NULL ||
+        (biorth_fp16 != 0 && kv_exp_h_opt == NULL) ||
         m_cnt == 0u || m_cnt > b_sub || b_sub > SCAR_QW4_MAX_BIORTH_BUCKET_SLOTS || hd == 0u) {
         return 0;
     }
@@ -4664,15 +4729,37 @@ int scar_qw4_biorth_recompute_ginv_head_f64(
     const float  lam_f    = scar_core_qw4_biorth_ridge_f32(m_cnt, hd);
     const double lam      = (double)lam_f;
 
-    for (uint32_t i = 0u; i < m_cnt; ++i) {
-        const float* ki = keys_h + (size_t)i * (size_t)hd;
-        for (uint32_t j = 0u; j <= i; ++j) {
-            const float* kj = keys_h + (size_t)j * (size_t)hd;
-            double d = 0.0;
-            for (uint32_t c = 0u; c < hd; ++c) d += (double)ki[c] * (double)kj[c];
-            if (i == j) d += lam;
-            gram[(size_t)i * (size_t)m_cnt + (size_t)j] = d;
-            gram[(size_t)j * (size_t)m_cnt + (size_t)i] = d;
+    if (biorth_fp16 != 0) {
+        const uint16_t* k16 = (const uint16_t*)keys_h;
+        for (uint32_t i = 0u; i < m_cnt; ++i) {
+            const uint16_t* ki = k16 + (size_t)i * (size_t)hd;
+            int ke_i = scar_core_qw4_ring_fp16_unpack_k_exp(kv_exp_h_opt[i]);
+            for (uint32_t j = 0u; j <= i; ++j) {
+                const uint16_t* kj = k16 + (size_t)j * (size_t)hd;
+                int ke_j = scar_core_qw4_ring_fp16_unpack_k_exp(kv_exp_h_opt[j]);
+                double d = 0.0;
+                for (uint32_t c = 0u; c < hd; ++c) {
+                    float vi = scar_core_qw4_ring_fp16_decode_elem_f32((uint32_t)ki[c], ke_i);
+                    float vj = scar_core_qw4_ring_fp16_decode_elem_f32((uint32_t)kj[c], ke_j);
+                    d += (double)vi * (double)vj;
+                }
+                if (i == j) d += lam;
+                gram[(size_t)i * (size_t)m_cnt + (size_t)j] = d;
+                gram[(size_t)j * (size_t)m_cnt + (size_t)i] = d;
+            }
+        }
+    } else {
+        const float* k32 = (const float*)keys_h;
+        for (uint32_t i = 0u; i < m_cnt; ++i) {
+            const float* ki = k32 + (size_t)i * (size_t)hd;
+            for (uint32_t j = 0u; j <= i; ++j) {
+                const float* kj = k32 + (size_t)j * (size_t)hd;
+                double d = 0.0;
+                for (uint32_t c = 0u; c < hd; ++c) d += (double)ki[c] * (double)kj[c];
+                if (i == j) d += lam;
+                gram[(size_t)i * (size_t)m_cnt + (size_t)j] = d;
+                gram[(size_t)j * (size_t)m_cnt + (size_t)i] = d;
+            }
         }
     }
     int ok = (scar_spd_cholesky_factor_f64(gram, m_cnt, SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F64, 0) == 0) ? 1 : 0;
@@ -4712,9 +4799,11 @@ int scar_qw4_biorth_recompute_ginv_head_f64(
     return ok;
 }
 
-/* Wave 2H-1 DRY: Single-source host FP64 Cholesky rebuild of persistent Biorth G^{-1} and u_loo across all (hkv, bk). */
+/* Wave 2H-1/2H-2 DRY: Single-source host FP64 Cholesky rebuild of persistent Biorth G^{-1} and u_loo across all (hkv, bk). */
 int scar_qw4_biorth_rebuild_ginv_all_host(
-    const float* biorth_k,
+    const void* biorth_k,
+    int biorth_fp16,
+    const uint32_t* biorth_kv_exp_opt,
     uint32_t n_kv,
     uint32_t b_tot,
     uint32_t kb,
@@ -4726,6 +4815,7 @@ int scar_qw4_biorth_rebuild_ginv_all_host(
     uint8_t* ginv_valid_direct_opt
 ) {
     if (biorth_k == NULL || biorth_ginv == NULL || biorth_u_loo == NULL ||
+        (biorth_fp16 != 0 && biorth_kv_exp_opt == NULL) ||
         n_kv == 0u || b_tot == 0u || kb == 0u || (b_tot % kb) != 0u || hd == 0u ||
         (bcnt_direct_opt == NULL && sc_meta_buf_opt == NULL)) {
         return -1;
@@ -4747,6 +4837,8 @@ int scar_qw4_biorth_rebuild_ginv_all_host(
         return -1;
     }
 
+    const size_t elem_b = (biorth_fp16 != 0) ? sizeof(uint16_t) : sizeof(float);
+    const uint8_t* bk_bytes = (const uint8_t*)biorth_k;
     for (uint32_t hkv = 0u; hkv < n_kv; ++hkv) {
         for (uint32_t bk = 0u; bk < kb; ++bk) {
             const size_t hk_idx = (size_t)hkv * (size_t)kb + (size_t)bk;
@@ -4764,11 +4856,12 @@ int scar_qw4_biorth_rebuild_ginv_all_host(
             if (bc == 0u) continue;
 
             const size_t slot_base = (size_t)hkv * (size_t)b_tot + (size_t)bk * (size_t)b_sub;
-            const float* bk_h      = biorth_k + slot_base * (size_t)hd;
+            const void*  bk_h      = (const void*)(bk_bytes + slot_base * (size_t)hd * elem_b);
+            const uint32_t* bke_h  = (biorth_fp16 != 0) ? (biorth_kv_exp_opt + slot_base) : NULL;
             float*       ginv_h    = biorth_ginv + hk_idx * b_stride * b_stride;
             float*       uloo_h    = biorth_u_loo + slot_base;
             int ok = scar_qw4_biorth_recompute_ginv_head_f64(
-                bk_h, bc, b_sub, hd, gram, rhs, sol, ginv_h, uloo_h);
+                bk_h, biorth_fp16, bke_h, bc, b_sub, hd, gram, rhs, sol, ginv_h, uloo_h);
             if (sc_meta_buf_opt != NULL) {
                 sc_meta_buf_opt[mh + SCAR_QW4_SC_META_KV_GINV_VALID_OFF]  = ok ? 1u : 0u;
                 sc_meta_buf_opt[mh + SCAR_QW4_SC_META_KV_GINV_WRITES_OFF] = 0u;

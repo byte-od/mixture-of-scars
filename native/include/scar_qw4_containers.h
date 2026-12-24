@@ -519,8 +519,9 @@ int  scar_safetensors_read_i64(
 #define SCAR_QW4_STATE_FLAG_RING_ELASTIC   0x0004u /* v2 only (Stage 2D-3): 2-Zone elastic Bank-0 eviction (order via ring_birth) */
 #define SCAR_QW4_STATE_FLAG_HAS_RING_TAG   0x0008u /* v2 only (Stage 2D-2): ArtifactRing ring_tag[persisted] */
 #define SCAR_QW4_STATE_FLAG_BIORTH_SLIM    0x0010u /* v2 only (Wave 2H-1): packed uint32 sc_biorth_knorm, zero sc_bkr/sc_bp */
-#define SCAR_QW4_STATE_FLAG_V2_ACTIVE_MASK 0x001Fu
-#define SCAR_QW4_STATE_FLAG_V2_KNOWN_MASK  0x001Fu
+#define SCAR_QW4_STATE_FLAG_BIORTH_FP16    0x0020u /* v2 only (Wave 2H-2): 2^E-equilibrated FP16 Biorth K/V + sc_bkvexp */
+#define SCAR_QW4_STATE_FLAG_V2_ACTIVE_MASK 0x003Fu
+#define SCAR_QW4_STATE_FLAG_V2_KNOWN_MASK  0x003Fu
 #define SCAR_QW4_STATE_LAYER_DN            0x0001u
 #define SCAR_QW4_STATE_LAYER_SCACHE        0x0002u
 #define SCAR_QW4_STATE_LAYER_PLE           0x0004u
@@ -617,6 +618,7 @@ typedef struct {
     uint64_t sc_bstate_off,   sc_bstate_bytes;  /* v2 only when num_ring_banks >= 2: [num_ring_banks * 4] u32 */
     uint64_t sc_rtag_off,     sc_rtag_bytes;    /* v2 only when HAS_RING_TAG: [persisted_slots] u32 */
     uint64_t sc_rkvexp_off,   sc_rkvexp_bytes;  /* v2 only when RING_FP16: [n_kv * persisted_slots] u32 */
+    uint64_t sc_bkvexp_off,   sc_bkvexp_bytes;  /* v2 only when BIORTH_FP16: [n_kv * biorth_slots] u32 */
     uint64_t ple_conv_off,    ple_conv_bytes;
     uint64_t total_layer_bytes;
 } ScarQw4StateLayerLayout;

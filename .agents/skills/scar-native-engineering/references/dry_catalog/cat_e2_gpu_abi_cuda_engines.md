@@ -120,7 +120,7 @@
 | `cuda_nd_decode_2d_hook` | `native/src/cuda/scar_scientific_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (hook CUDA de decode 2D de eigenmaps 3D `SCARNDv1`, `1×` local) |
 | `qw4_cu_atomic_sat_add_q15` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (CAS lock-free saturado Q15 `<= 1u << 30`, `2×` local em `k_qw4_scache_mh_recall`, Wave 2D-0) |
 | `qw4_cu_map_ring_slot` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (mapeador `.shared` puro índice lógico -> slot global `ScarRingBank`, `3×` local em `k_qw4_scache_mh_recall`, Wave 2D-0) |
-| `qw4_cu_map_biorth_slot` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (mapeador `.shared` puro índice linear -> `(bk, lm)` multi-bucket Biorth, `3×` local em `k_qw4_scache_mh_recall`, Wave 2D-3) |
+| `qw4_cu_map_biorth_slot_pref` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (wrapper `.shared` puro delegando a `scar_core_qw4_map_biorth_slot_pref`, `3×` local em `k_qw4_scache_mh_recall`, Wave 2H-2) |
 | `qw4_cu_top8_margin_256` | `native/src/cuda/scar_qw4_cuda.cu` | `native/src/cuda/scar_cuda_common.cuh` (delegador 14-linhas para `scar_dev_top8_insert_f32` + `scar_dev_coop256_extract_top8_f64` em `k_qw4_tsallis15_stage3`, `3×` local, Wave 2D-3) |
 | `k_qw4_scache_bank_clear` | `native/src/cuda/scar_qw4_cuda.cu` | Já em `scar_qw4_cuda.cu` (kernel O(1) zero-barrier de limpeza seletiva `bank_mask` em VRAM CUDA, Wave 2D-0/2D-2) |
 | `k_qw4_scache_bank_compact_tag` | `native/src/cuda/scar_qw4_cuda.cu` | Já em `scar_qw4_cuda.cu` (kernel Zero-Sync 3-reversões de compactação `SUPERSEDE` por `ring_tag`, 4 B `.shared`, Wave 2D-2) |

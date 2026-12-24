@@ -1,6 +1,6 @@
 # Categoria E3b — Shaders Qw4 `Apple Metal MSL` & Motor `scar_qw4_metal.mm` (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3b`** · **`49` Estado 1 + `56` Estado 2 = `105` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3b`** · **`56` Estado 1 + `56` Estado 2 = `112` símbolos (`0` Estado 3)**
 
 ## Categoria E3b — Shaders Qw4 `Apple Metal MSL` & Motor `scar_qw4_metal.mm` (`src/metal/*`)
 
@@ -55,7 +55,14 @@
 | `msl_qw4_dn_recur_batch_reg` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template `<SubShift>` (`4u`/`5u`) de recorrência DeltaNet residente em registradores `0` barreiras no loop `b` (`k_qw4_deltanet_recur_batch`, Wave 2G-1) |
 | `msl_qw4_wfast_dot_2e` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template `<BPtr>` híbrido `float4` Lei 7/8 / exato `2^E` de produto interno `W_fast` (`k_qw4_scache_mh_update` + `k_qw4_scache_mh_recall`, Wave 2G-1) |
 | `msl_qw4_scache_load_v_elem` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Loader unificado Ring/Sink/Biorth de elemento `V` com `v_exp` compartilhado entre loops fast-normal e `2^E` em `k_qw4_scache_mh_recall` (Wave 2G-1) |
-| `msl_qw4_scache_read_score` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Leitor unificado de score (`d_pre` + `s_sink_scores` ou `d_work` denso) nos 3 passes de `k_qw4_scache_mh_recall` (Wave 2H-1) |
+| `msl_qw4_scache_read_score` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template `<ChunkEn>` leitor unificado de score (`6c` e 100% read-only `6c_chunk`, Wave 2H-1/2H-2) |
+| `msl_qw4_fp16_fast_scale_f32` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Escalador rápido `0.0-ULP` FTZ-imune de expoente `2^E` em `[-30, 30]` para FP16 finito (`msl_qw4_biorth_parallel_chol_trsm` + `k_qw4_scache_mh_biorth_update` + `msl_qw4_scache_accum_cand_tile` `8×`, Wave 2H-2) |
+| `msl_qw4_biorth_load_f32` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Leitor unificado FP32/`2^E`-FP16 de `biorth_k`/`biorth_v` com expoente hoisted (`msl_qw4_biorth_parallel_chol_trsm` + `k_qw4_scache_mh_biorth_update` `9×`, Wave 2H-2) |
+| `msl_qw4_biorth_parallel_chol_trsm` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Cholesky right-looking paralelo `b_stride=bmax` + fast-path DD Lei 7 + TRSM in-place em `ginv_h` + `BIORTH_FP16` (`bk_u16`/`bke_h` via `msl_qw4_biorth_load_f32`, `2×` em `k_qw4_scache_mh_biorth_update`, Wave 2H-2) |
+| `msl_qw4_scache_load_meta_prefix` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Loader unificado de metadados de bancos + prefix-sum Biorth in-place em `s_bpref` (`-512 B` SRAM, `6p` + `6c` + `6c_chunk`, Wave 2H-2) |
+| `msl_qw4_scache_load_active_set` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template `<ChunkEn>` carregador 1-passo (`n_tot<=4352`) / filtro exato 2-passos (`4352<n_tot<=10280`) em `r_sc[17]` (`6c` + `6c_chunk`, Wave 2H-2) |
+| `msl_qw4_scache_reg_tsallis15_accum` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Bisseção `Tsallis-1.5` residente em registradores + Q15 + compactação SIMD + acumulação V em tiles (`6c` + `6c_chunk`, Wave 2H-2) |
+| `msl_qw4_scache_apply_wfast_gist` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Epílogo único de gist associativo `W_fast` com porta epistêmica quadrática (`6c` + `6c_chunk`, Wave 2H-2) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -72,7 +79,8 @@
 | `k_qw4_scache_mh_update` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (estágio 6a 1-TG `<= 1 KiB` SRAM: normas `2^E`, `elastic_evict` SIMDgroup paralelo 3-tupla, `W_fast` `float4`/2^E, `d_sc_dirty_log`, stash de evicção e `qu_D`, Wave 2G-1) |
 | `k_qw4_scache_mh_biorth_update` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (estágio 6b multi-TG `Grid=(n_kv,1,1)` de admissão SIMD + Schur–Woodbury + dirty-log atômico em `scar_qw4_metal.mm`, Wave B3/2G-1) |
 | `k_qw4_scache_score_precomp` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (estágio 6p `4-SG GQA-8 simdgroup_matrix<half,8,8>` `tg_size=128` `~6.4 KiB` SRAM + guarda bilateral Hölder Law-7 + zeramento `d_sc_dirty_log` + `knorm` 32-bit, ligado em `scar_qw4_metal.mm`, Wave 2H-1) |
-| `k_qw4_scache_mh_recall` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (estágio 6c multi-TG `Grid=(n_q,1,1)` `~5.5 KiB <= 8 KiB` SRAM `4 TG/core` + dirty-bitset + `Tsallis-1.5` zero-DRAM residente em registradores `r_sc[17]` até `N_joint=4104` + fallback denso Law-3 + CAS Q15 sat, Wave 2H-1) |
+| `k_qw4_scache_mh_recall` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (estágio 6c multi-TG `Grid=(n_q,1,1)` `~6.24 KiB <= 8 KiB` SRAM `4 TG/core` + dirty-bitset + `Tsallis-1.5` zero-DRAM `r_sc[17]` + filtro ativo 2-passes `N_joint <= 10248` + `BIORTH_FP16`, Wave 2H-2) |
+| `k_qw4_scache_mh_recall_chunk` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (PSO dedicada 100% zero-write `Grid=(n_q,t_cnt,1)` `~5.97 KiB <= 8 KiB` SRAM `15` bindings + filtro ativo 2-passes + fallback streaming & frio Law-7 `2^E` zero-write + `BIORTH_FP16`, ligado em `scar_qw4_metal.mm`, Wave 2H-2) |
 | `k_qw4_engram_fuse` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel de fusão Layer-1 PLE/Engram `SCARENG1` com conv1d + porta $C^1$, ligado em `scar_qw4_metal.mm`) |
 | `k_qw4_elem_op` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel unificado de `2^E` RMS + `pack_rms_aux0` (`skip_rms`/`z_gate`/`row_stride`), `DN_PREP_QK` modo 9, `HC_CONTRACT` `hc==4` `float4`, porta $C^1$, residual e MoE/SCache, Wave 2G-1) |
 | `k_qw4_tsallis15_stage1` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (estágio 1 paralelo `64-TG` do sampler `Tsallis-1.5`: `any_finite` pré-sanitize, `inv_temp`, anti-loop exato via bloom SRAM, `zmax`, ligado em `scar_qw4_metal.mm`) |
@@ -84,7 +92,6 @@
 | `k_qw4_deltanet_recur_batch` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel Wave 2G-1 `Gated DeltaNet` em lote `B <= 128` residente em registradores `SIMD-16/32` `V_TILE=8/4` via `msl_qw4_dn_recur_batch_reg`, `1 KiB` SRAM, `0` barreiras no loop `b`, ligado em `scar_qw4_metal.mm`) |
 | `k_qw4_block_gemm_i4_sgm` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel Apple7+ `simdgroup_matrix 32x32` `INT4_BLK64` + Hölder + fallback `2^E`, Wave 2F-2) |
 | `k_qw4_raw_f16_gemm_sgm` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel Apple7+ `simdgroup_matrix 32x32` FP16 bruto + `2^E` + Hölder + fallback `2^E`, Wave 2F-2) |
-| `msl_qw4_biorth_parallel_chol_trsm` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (Cholesky right-looking paralelo `b_stride=bmax` + fast-path DD Lei 7 + TRSM in-place em `ginv_h` + unicidade LOO Behrens–Scharf, `1×` em `k_qw4_scache_mh_biorth_update`) |
 | `msl_qw4_biorth_woodbury_update` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (atualização incremental slim Schur–Woodbury $\mathcal{O}(M^2)$ de $G^{-1}$ e `u_loo`, zero polos duais, `1×` em `k_qw4_scache_mh_biorth_update`, Wave 2H-1) |
 | `msl_qw4_f16x4_is_fast_normal` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (predicado `ushort4` FP16 fast-normal, `1×` em `msl_qw4_simd32_dot_2e_tg_dev_f16`, Wave 2G-1/2H-1) |
 | `msl_qw4_simd32_dot_2e_tg_dev_f16` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (dot SIMD32 `ushort4` + `2^E` FTZ-imune para `Ring FP16`, `1×` em `msl_qw4_ring_slot_score_sg`, Wave 2G-1/2H-1) |

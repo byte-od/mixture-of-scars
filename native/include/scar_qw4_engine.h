@@ -24,8 +24,8 @@ extern "C" {
 
 /* Single-source capacities SCAR_QW4_RECENT_RING_CAP (64u), SCAR_QW4_MIN_RING_LEN (4u),
  * SCAR_QW4_MAX_RING_LEN (2048u), SCAR_QW4_MIN_BIORTH_SLOTS (4u), SCAR_QW4_MAX_BIORTH_SLOTS (256u),
- * SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS (2048u), SCAR_QW4_MAX_BIORTH_BUCKETS (32u),
- * SCAR_QW4_MAX_SINK_LEN (8u), SCAR_QW4_MAX_RING_BANKS (8u), SCAR_QW4_MAX_JOINT_SLOTS (4104u)
+ * SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS (8192u), SCAR_QW4_MAX_BIORTH_BUCKETS (128u),
+ * SCAR_QW4_MAX_SINK_LEN (8u), SCAR_QW4_MAX_RING_BANKS (8u), SCAR_QW4_MAX_JOINT_SLOTS (10248u)
  * are defined in scar_math_2e_core.inc (shared across C11 / C++20 / CUDA / Metal MSL). */
 
 typedef struct {
@@ -44,11 +44,12 @@ typedef struct {
     uint32_t num_ring_banks; /* Wave 2D-0: 0 or 1 = legacy K=1 single bank (0.0-ULP); 2..8 = ScarRingBank */
     ScarQw4RingBankSpec ring_banks[SCAR_QW4_MAX_RING_BANKS];
     int      ring_fp16;      /* Wave 2D-2: 0 = FP32 Ring K/V (default 0.0-ULP); 1 = 2^E-equilibrated FP16 Ring K/V (-50% RAM/BW) */
-    uint32_t biorth_buckets; /* Wave 2D-3/2E-2/2G-2: Multi-Bucket Biorth count in {1, 2, 4, 8, 16, 32} (0 canonicalized to 1; biorth_slots <= 2048, b_sub <= 256) */
+    uint32_t biorth_buckets; /* Wave 2D-3..2H-2: Multi-Bucket Biorth count in {1,2,4,8,16,32,64,128} (0->1; biorth_slots<=8192, b_sub<=256) */
     int      ring_elastic;   /* Wave 2D-3: 0 = FIFO Bank 0 (default 0.0-ULP); 1 = 2-Zone Elastic Bank 0 (cap_0 >= 16) */
     float    auto_cap_gain;  /* Wave 2D-3: Component-7 m_8 adaptive inv_temp gain in [0.0f, 4.0f] (0 = off, 0.0-ULP) */
     int      reactive_anti_loop; /* Wave 2D-3: 0 = off; 1 = reactive exact suffix-cycle repulsion on recent_tokens */
     int      hier_prune;     /* Wave 2D-4: 0 = off (default 0.0-ULP); 1 = 2-Level MasterCtrlRing Cauchy-Schwarz exact pruning */
+    int      biorth_fp16;    /* Wave 2H-2: 0 = FP32 Biorth K/V (default 0.0-ULP); 1 = 2^E-equilibrated FP16 Biorth K/V (-50% Biorth RAM/BW) */
 } ScarQw4EngineConfig;
 
 typedef struct {
@@ -66,9 +67,10 @@ typedef struct {
     uint32_t num_ring_banks;   /* Active bank count in [1..SCAR_QW4_MAX_RING_BANKS] */
     ScarQw4RingBankSpec ring_banks[SCAR_QW4_MAX_RING_BANKS];
     uint32_t ring_fp16;        /* 1 iff 2^E-equilibrated FP16 Ring K/V is active */
-    uint32_t biorth_buckets;   /* Active Multi-Bucket Biorth count in {1, 2, 4, 8, 16, 32} */
+    uint32_t biorth_buckets;   /* Active Multi-Bucket Biorth count in {1,2,4,8,16,32,64,128} */
     uint32_t ring_elastic;     /* 1 iff 2-Zone Elastic Bank-0 eviction is active */
     uint32_t hier_prune;       /* 1 iff 2-Level MasterCtrlRing Cauchy-Schwarz exact pruning is active */
+    uint32_t biorth_fp16;      /* 1 iff 2^E-equilibrated FP16 Biorth K/V is active */
 } ScarQw4ModelInfo;
 
 typedef struct {
@@ -225,8 +227,8 @@ static inline int scar_qw4_validate_bank_set_tag(
  *   SINGLE    (K=1): [0: Ctx(PROMOTE)] — verbatim SCARQW4S v1 + SCARQW4P v1 (0.0-ULP default).
  *   THINK     (K=2): [0: Ctx(PROMOTE, 75%), 1: Think(EPHEMERAL, 25%)].
  *   AGENT     (K=3): [0: Ctx(PROMOTE, 50%), 1: Tool(PROMOTE, 25%), 2: Think(EPHEMERAL, 25%)].
- *   AGENT_PRO (K=5): [0: Ctx(PROMOTE, 35%), 1: Artifact(PROMOTE|SUPERSEDE, 25%),
- *                     2: Diag(persisted 0u, 15%), 3: GoalPin(FREEZE_ONCE, 10%), 4: Think(EPHEMERAL, 15%)]. */
+ *   AGENT_PRO (K=5): [0: Ctx(PROMOTE, 50%), 1: Artifact(PROMOTE|SUPERSEDE, 20%),
+ *                     2: Diag(persisted 0u, 10%), 3: GoalPin(FREEZE_ONCE, 10%), 4: Think(EPHEMERAL, 10%)]. */
 #define SCAR_QW4_BANK_NONE 0xFFu
 
 typedef enum {
@@ -285,7 +287,7 @@ static inline int scar_qw4_apply_ring_profile(ScarQw4EngineConfig* cfg, ScarQw4R
         pol[2] = SCAR_QW4_BANK_EPHEMERAL;
     } else if (profile == SCAR_QW4_RING_PROFILE_AGENT_PRO) {
         k = 5u;
-        w[0] = 7u; w[1] = 5u; w[2] = 3u; w[3] = 2u; w[4] = 3u;
+        w[0] = 10u; w[1] = 4u; w[2] = 2u; w[3] = 2u; w[4] = 2u;
         pol[0] = SCAR_QW4_BANK_PROMOTE;
         pol[1] = SCAR_QW4_BANK_PROMOTE | SCAR_QW4_BANK_SUPERSEDE;
         pol[2] = 0u;
@@ -559,6 +561,7 @@ static inline int scar_qw4_validate_engine_config(
     }
     if (out_cfg->reactive_anti_loop != 0 && out_cfg->reactive_anti_loop != 1) return -1;
     if (out_cfg->hier_prune != 0 && out_cfg->hier_prune != 1) return -1;
+    if (out_cfg->biorth_fp16 != 0 && out_cfg->biorth_fp16 != 1) return -1;
     /* Wave 2D-0/2D-3: Validate & canonicalize ScarRingBank partition (persisted banks strictly before ephemeral banks). */
     if (out_cfg->num_ring_banks == 0u) {
         memset(out_cfg->ring_banks, 0, sizeof(out_cfg->ring_banks));

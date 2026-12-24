@@ -1196,9 +1196,12 @@ typedef struct {
     uint32_t* sc_bank_state;     /* CPU direct [4 * num_ring_banks]: (rpos,rval,wc,flags) when K>=2 & sc_meta_buf==NULL */
     float*    sc_sink_k;         /* [sink_len * qsa_kv_out] or NULL when sink_len == 0 */
     float*    sc_sink_v;         /* [sink_len * qsa_kv_out] or NULL when sink_len == 0 */
-    float*    sc_biorth_k;       /* [biorth_slots * qsa_kv_out] unit SO(2)-rotated keys */
-    uint32_t* sc_biorth_knorm;   /* [qsa_n_kv * biorth_slots] packed 2^E norm (Wave 2H-1) */
-    float*    sc_biorth_v;       /* [biorth_slots * qsa_kv_out] */
+    float*    sc_biorth_k;       /* [biorth_slots * qsa_kv_out] unit SO(2)-rotated keys when !BIORTH_FP16 (else NULL) */
+    uint16_t* sc_biorth_k_f16;   /* [biorth_slots * qsa_kv_out] when BIORTH_FP16 (Law-8 strict-aliasing safe, else NULL) */
+    uint32_t* sc_biorth_knorm;   /* [qsa_n_kv * biorth_slots] packed 2^E norm (Wave 2H-1; GPU tail holds kv_exp when BIORTH_FP16) */
+    uint32_t* sc_biorth_kv_exp;  /* [qsa_n_kv * biorth_slots] packed (k_exp,v_exp) when BIORTH_FP16 (else NULL) */
+    float*    sc_biorth_v;       /* [biorth_slots * qsa_kv_out] when !BIORTH_FP16 (else NULL) */
+    uint16_t* sc_biorth_v_f16;   /* [biorth_slots * qsa_kv_out] when BIORTH_FP16 (Law-8 strict-aliasing safe, else NULL) */
     float*    sc_biorth_sal;     /* [qsa_n_kv * biorth_slots] */
     uint32_t* sc_biorth_birth;   /* [qsa_n_kv * biorth_slots] */
     float*    sc_biorth_u_loo;   /* [qsa_n_kv * biorth_slots] */

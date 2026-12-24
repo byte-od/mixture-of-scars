@@ -328,10 +328,11 @@ static void qw4_print_usage(void) {
         "  --ring-len <u32>         SCache SlidingRing capacity in [4,2048] (default: 512)\n"
         "  --ring-profile <mode>    ScarRingBank profile: single|think|agent|agent-pro (default: single)\n"
         "  --ring-fp16              Store SCache Ring K/V in 2^E-equilibrated FP16 (-50%% ring RAM/BW)\n"
+        "  --biorth-fp16            Store SCache Biorth K/V in 2^E-equilibrated FP16 (-50%% Biorth RAM/BW)\n"
         "  --ring-elastic           Enable 2-Zone Elastic Bank-0 retention (protected 25%% tail + attn head)\n"
         "  --hier-prune             Enable 2-Level MasterCtrlRing exact 0.0-ULP Cauchy-Schwarz block pruning\n"
-        "  --biorth-slots <u32>     Per-KV-head BiorthogonalDualWheel total slots in [4,2048] (default: 256)\n"
-        "  --biorth-buckets <1..32> Power-of-2 Walsh-Rademacher orthogonal Biorth buckets in {1,2,4,8,16,32} (default: 1)\n"
+        "  --biorth-slots <u32>     Per-KV-head BiorthogonalDualWheel total slots in [4,8192] (default: 256)\n"
+        "  --biorth-buckets <1..128> Power-of-2 Walsh-Rademacher orthogonal Biorth buckets in {1..128} (default: 1)\n"
         "  --sink-len <u32>         Pinned attention sink slots in [0,8] (default: 4)\n"
         "  --sal-decay <f32>        Biorth/Ring salience decay in [0.9,0.99999] (default: 0.9995)\n"
         "  --surp-thresh <f32>      Biorth admission surprise threshold in [0,1] (default: 0.05)\n"
@@ -837,6 +838,9 @@ int main(int argc, char** argv) {
             }
         }
         uint32_t gen_tokens = 0u;
+        double   m8_sum     = (double)last_m.cap_margin_m8;
+        float    m8_min     = last_m.cap_margin_m8;
+        uint32_t m8_cnt     = 1u;
         while (gen_tokens < max_tokens) {
             if (cur_vac != 0u || cur_tok == SCAR_QW4_VACUUM_TOKEN_SENTINEL) {
                 printf(" <VACUUM:0xFFFFFFFF>");
@@ -884,6 +888,9 @@ int main(int argc, char** argv) {
                         (void)fflush(stdout);
                     }
                 }
+                if (last_m.cap_margin_m8 < m8_min) m8_min = last_m.cap_margin_m8;
+                m8_sum += (double)last_m.cap_margin_m8;
+                m8_cnt++;
                 cur_tok = last_m.chosen_token;
                 cur_vac = last_m.is_vacuum;
             }
@@ -896,9 +903,10 @@ int main(int argc, char** argv) {
         uint32_t lcs_self = (half_g > 0u)
             ? scar_forensic_longest_common_substring_c99(gen_audit, half_g, gen_audit + half_g, gen_audit_len - half_g)
             : 0u;
-        printf("\n[scar-qw4-infer] done delta_bytes=%lld support=%u max_prob=%.4f m8=%.4f pruned=%u uscar_hits=%u lcs_prompt=%u lcs_self=%u prefill_tok=%zu prefill_ms=%.1f prefill_tps=%.2f",
+        double m8_mean = (m8_cnt > 0u) ? (m8_sum / (double)m8_cnt) : 0.0;
+        printf("\n[scar-qw4-infer] done delta_bytes=%lld support=%u max_prob=%.4f m8=%.4f min_m8=%.4f mean_m8=%.4f pruned=%u uscar_hits=%u lcs_prompt=%u lcs_self=%u prefill_tok=%zu prefill_ms=%.1f prefill_tps=%.2f",
                (long long)last_m.delta_bytes, last_m.support_size, last_m.max_prob, last_m.cap_margin_m8,
-               last_m.hier_pruned_blocks, last_m.uscar_hits, lcs_prompt, lcs_self, prompt_len, prefill_ms, prefill_tps);
+               (double)m8_min, m8_mean, last_m.hier_pruned_blocks, last_m.uscar_hits, lcs_prompt, lcs_self, prompt_len, prefill_ms, prefill_tps);
         if (prefix_cache != NULL) {
             printf(" cached_prefix=%u restore_ms=%.1f", cached_prefix_toks, restore_ms);
         }

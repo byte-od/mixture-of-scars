@@ -1,6 +1,6 @@
 # Categoria C2a — `SCache MH` BiorthogonalDualWheel, `knorm`, `Online RRR`, `Score Precomp` & `W_fast`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C2a`** · **`93` Estado 1 + `14` Estado 2 = `107` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C2a`** · **`111` Estado 1 + `17` Estado 2 = `128` símbolos (`0` Estado 3)**
 
 ## Categoria C2a — `SCache MH` BiorthogonalDualWheel, `knorm`, `Online RRR`, `Score Precomp` & `W_fast`
 
@@ -16,10 +16,10 @@
 | `SCAR_QW4_BIORTH_DEDUP_VCOS_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limiar cosseno de valor `0.95f` para dedup guardado por valor no Biorth (`C99` + `MSL` + `CUDA`, Wave 2G-2) |
 | `SCAR_QW4_MIN_BIORTH_SLOTS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso canônico `4u` de slots da roda dupla biortogonal Qw4 (`scar_qw4_engine.h` + `scar_qw4_infer.c` + testes) |
 | `SCAR_QW4_MAX_SINK_LEN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto canônico `8u` de attention sinks fixados na Wave L1 (`scar_qw4_engine.h` + `scar_infer_shaders.metal` + `scar_qw4_infer.c`) |
-| `SCAR_QW4_MAX_JOINT_SLOTS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `4104u` (`2048+8+2048`) do simplex conjunto competitivo `Tsallis-1.5` (`scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal` + `scar_qw4_cuda.cu`, Wave 2D-0/2G-2) |
-| `SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto total `2048u` de slots Biorth agregados entre `<= 32` baldes (`scar_math_2e_core.inc` + `C99` + `MSL` + `CUDA`, Wave 2G-2) |
+| `SCAR_QW4_MAX_JOINT_SLOTS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `10248u` (`2048+8+8192`) do simplex conjunto competitivo `Tsallis-1.5` (`scar_qw4_engine_cpu.c` + `scar_infer_shaders.metal` + `scar_qw4_cuda.cu`, Wave 2H-2) |
+| `SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto total `8192u` de slots Biorth agregados entre `<= 128` baldes (`scar_math_2e_core.inc` + `C99` + `MSL` + `CUDA`, Wave 2H-2) |
 | `SCAR_QW4_MAX_BIORTH_BUCKET_SLOTS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `256u` por balde Biorth mantendo `6b <= 8 KiB` (`scar_math_2e_core.inc` + `MSL` + `CUDA`, Wave 2D-3/2H-1) |
-| `SCAR_QW4_MAX_BIORTH_BUCKETS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `32u` baldes ortogonais Walsh–Rademacher `H_8` Biorth (`C99` + `MSL` + `CUDA` + `tool_common.h`, Wave 2G-2) |
+| `SCAR_QW4_MAX_BIORTH_BUCKETS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `128u` baldes ortogonais Walsh–Rademacher `H_8` completos (`C99` + `MSL` + `CUDA` + `tool_common.h`, Wave 2H-2) |
 | `SCAR_QW4_BIORTH_SAL_CAP_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `1.50f` de saliência estrutural `Biorth` Wave L1 (`scar_math_2e_core.inc` + `scar_qw4_containers.c` + `test_c99_phase0.c`) |
 | `SCAR_QW4_BIORTH_RECALL_BOOST_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Reforço suave `0.01f` em hit de recall `Biorth` (`scar_core_qw4_biorth_recall_boost_f32` + Gate 30, Wave 2E-2) |
 | `SCAR_QW4_BIORTH_RECALL_CAP_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto anti-freeze `1.40f` de reforço por recall (`scar_core_qw4_biorth_recall_boost_f32` + Gates 30/37, Wave 2G-2) |
@@ -38,7 +38,7 @@
 | `scar_core_qw4_loo_uniqueness_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Unicidade ortogonal exata ridge Behrens–Scharf LOO `1 / sqrt((G+lambda I)^-1_mm)` em `[0, 1]` (`C99` + `Metal MSL` + testes) |
 | `scar_core_qw4_biorth_cand_score_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Pontuador de admissão por energia ortogonal quadrática `r_perp^2 * s_eff` (`C99` + `MSL` + `CUDA` + Gate 37, Wave 2E-2) |
 | `scar_core_qw4_biorth_slot_score_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Pontuador de evicção Behrens–Scharf `((u_loo * bsal) * u_loo) * age_f` FTZ/overflow-safe (`C99` + `MSL` + `CUDA` + Gate 37, Wave 2E-2) |
-| `scar_core_qw4_wfast_gate_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Portão complementar epistêmico `0.08 * (1 - p_max)` de `W_fast` (`C99` + `Metal MSL` + testes) |
+| `scar_core_qw4_wfast_gate_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Portão complementar epistêmico quadrático `0.08 * (1 - p_max)^2` de `W_fast` (`C99` + `Metal MSL` + `CUDA` + testes, Wave 2H-2) |
 | `SCAR_QW4_WFAST_LR_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Taxa fixa `0.25f` de atualização `W_fast` em `SCache MH` (`C99` + `MSL` + `CUDA`, Step 2B) |
 | `scar_core_qw4_biorth_ridge_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Ridge adaptativo de Gram Cholesky (`5e-3f` quando `bcnt > hd`, else `1e-3f`; `C99` + `Metal MSL` + testes) |
 | `SCAR_QW4_BIORTH_WOODBURY_REFRESH_PERIOD` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Período `64u` de refresh Cholesky anti-drift de `G_inv` (`MSL` + `CUDA`, Step 2B) |
@@ -60,9 +60,24 @@
 | `scar_core_qw4_walsh_sign1_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | 2º caráter Walsh–Rademacher `H_8` para particionamento multi-balde Biorth (`C99` + `MSL` + `CUDA` + Gate 34, Wave 2D-3) |
 | `scar_core_qw4_walsh_sign2_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | 3º caráter Walsh–Rademacher `H_8` (`0xFF`) ortogonal (`scar_core_qw4_biorth_route_bucket_f32` + Gate 37, Wave 2E-2/2G-2) |
 | `scar_core_qw4_walsh_sign3_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | 4º caráter Walsh–Rademacher `H_8` (`0x33`) ortogonal para `kb ∈ {16, 32}` (`scar_core_qw4_biorth_route_bucket_f32` + Gate 37, Wave 2G-2) |
-| `scar_core_qw4_walsh_sign4_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | 5º caráter Walsh–Rademacher `H_8` (`0x66`) ortogonal para `kb == 32` (`scar_core_qw4_biorth_route_bucket_f32` + Gate 37, Wave 2G-2) |
-| `scar_core_qw4_biorth_bucket_from_proj` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Mapeador determinístico `(p0..p4, kb) -> bk` sem PRNG para `kb ∈ {1,2,4,8,16,32}` (`C99` + `MSL` + `CUDA` + Gates 34/37, Wave 2G-2) |
-| `scar_core_qw4_biorth_route_bucket_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Roteador único `H_8` 5-caracteres para `kb <= 32` (`C99` + `MSL` + `CUDA` + Gate 37, Wave 2G-2) |
+| `scar_core_qw4_walsh_sign4_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | 5º caráter Walsh–Rademacher `H_8` (`0x66`) ortogonal para `kb >= 32` (`scar_core_qw4_biorth_route_bucket_f32` + Gate 37, Wave 2G-2) |
+| `scar_core_qw4_walsh_sign5_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | 6º caráter Walsh–Rademacher `H_8` (`0x11`) ortogonal para `kb >= 64` (`scar_core_qw4_biorth_route_bucket_f32` + Gate 37, Wave 2H-2) |
+| `scar_core_qw4_walsh_sign6_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | 7º caráter Walsh–Rademacher `H_8` (`0x44`) ortogonal completando todos os `128` baldes `H_8` (`scar_core_qw4_biorth_route_bucket_f32` + Gate 37, Wave 2H-2) |
+| `scar_core_qw4_biorth_bucket_from_proj` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Mapeador determinístico `(p0..p6, kb) -> bk` sem PRNG para `kb ∈ {1..128}` (`C99` + `MSL` + `CUDA` + Gates 34/37, Wave 2H-2) |
+| `scar_core_qw4_biorth_route_bucket_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Roteador único `H_8` completo 7-caracteres para `kb <= 128` (`C99` + `MSL` + `CUDA` + Gate 37, Wave 2H-2) |
+| `scar_core_qw4_map_biorth_slot_pref` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Busca binária $\mathcal{O}(\log_2 k_b)$ compartilhada sobre prefix-sum `bpref[kb+1]` para mapeamento linear -> `(bk, m_loc)` (`MSL` + `CUDA`, Wave 2H-2) |
+| `scar_core_qw4_vec_cos_2e_f32_f16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Cosseno `2^E` Law-7 FTZ/overflow-imune entre vetor FP32 e `BIORTH_FP16` (`C99` + `MSL` + `CUDA`, Wave 2H-2) |
+| `SCAR_QW4_SC_CTRL_BIORTH_FP16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x08u` de `bank_ctrl_flags` habilitando `BIORTH_FP16` (`MSL` + `Metal` + `CUDA` + Gate 27ab, Wave 2H-2) |
+| `SCAR_QW4_SC_CTRL_CHUNK_BIT` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x00800000u` de `bank_ctrl_flags` habilitando `SCache` chunked paralelo `T_chunk <= 32` (`Metal` + `MSL` + Gate 27ab, Wave 2H-2) |
+| `scar_core_qw4_bank_ctrl_biorth_fp16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `biorth_fp16` de `bank_ctrl_flags` (`MSL 6b/6p/6c/6c_chunk` + `CUDA`, Wave 2H-2) |
+| `scar_core_qw4_sc_pre_ctrl_chunk` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `chunk_en` de `bank_ctrl_flags` (`MSL 6a/6b`, Wave 2H-2) |
+| `scar_core_qw4_biorth_knorm_words` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Contagem de words `uint32` do buffer `sc_biorth_knorm` (+ `bkvexp` co-localizado sob `BIORTH_FP16`; `scar_qw4_internal.h` + `CUDA` + Gate 27ab, Wave 2H-2) |
+| `scar_core_qw4_biorth_bkvexp_off` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset em words `uint32` de `bkvexp` co-localizado dentro de `sc_biorth_knorm` (`Metal` + `MSL` + `CUDA` + Gate 27ab, Wave 2H-2) |
+| `scar_core_qw4_work_sc_dl_off` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset único em floats do scratch `d_L` de Cholesky dentro de `d_work_sc` (`scar_math_2e_core.inc` + `scar_qw4_internal.h` + `MSL`, Wave 2H-2) |
+| `scar_core_qw4_work_sc_chunk_rec_floats` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Stride único `2*kv_out + 3*n_kv + 1` de registro chunk `6a -> 6b` incluindo `evict_step` (`scar_qw4_internal.h` + `MSL` + Gate 27ab, Wave 2H-2) |
+| `scar_core_qw4_work_sc_chunk_off` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset único em floats do stash chunk `6a -> 6b` em `d_work_sc` (`MSL 6a/6b` + Gate 27ab, Wave 2H-2) |
+| `SCAR_QW4_USCAR_DRAIN_KAPPA_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limiar cosseno seletivo `0.60f` para drain automático `Biorth -> .uscar v2` (`scar_qw4_containers.c` + Gate 37, Wave 2H-2) |
+| `SCAR_QW4_STATE_FLAG_BIORTH_FP16` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Bit `0x0020u` de `SCARQW4S v2` sinalizando `BIORTH_FP16` com payload `sc_bkvexp` Law-1 validado (`scar_qw4_containers.c` + `scar_qw4_internal.h` + Gate 37, Wave 2H-2) |
 | `scar_core_f32_amax_exp_from_bits` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator de expoente `2^E` de `amax` por bits IEEE-754 subnormal-safe (`ring_fp16_exp` + `vec_cos_2e`, Wave 2G-2) |
 | `scar_core_qw4_vec_cos_2e_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Cosseno `2^E` Law-7 FTZ/overflow-imune para dedup guardado por valor (`C99` + `MSL` + `CUDA` + Gate 37, Wave 2G-2) |
 | `SCAR_QW4_USCAR_INJ_SCALE_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Escala de injeção `.uscar v2` (`0.5f`) compartilhada entre C99 e Metal (`k_qw4_elem_op` `mode==5u`, Wave D1) |
@@ -100,11 +115,17 @@
 | `scar_core_qw4_sc_dirty_biorth_words` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Contagem de words `uint32` por cabeça KV do bitset dirty Biorth (`scar_math_2e_core.inc` + `MSL 6b/6c`, Wave 2G-1) |
 | `scar_core_qw4_sc_dirty_log_words` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Tamanho total em words `uint32` do bitset dirty `Ring + n_kv*Biorth` (`Metal` + `MSL`, Wave 2G-1) |
 | `scar_core_qw4_dn_v_tile` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Geometria única `V_TILE` (`8/4/vd`) de `k_qw4_deltanet_recur_batch` compartilhada entre `Metal` e Gate `27z` (Wave 2G-1) |
+| `scar_core_qw4_chunk_meta_pack_u32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Empacotador único de metadado `valid|bucket` de handoff `6a -> 6b` em `chunk_stash` (`MSL 6a` + Gate 37A + Gate 27ab-3, Wave 2H-2) |
+| `scar_core_qw4_chunk_meta_valid` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator único de bit `valid` de metadado `chunk_stash` (`MSL 6b` + Gate 37A, Wave 2H-2) |
+| `scar_core_qw4_chunk_meta_bucket` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator único de índice de bucket `[0..127]` de metadado `chunk_stash` (`MSL 6b` + Gate 37A, Wave 2H-2) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
-| `SCAR_QW4_BIORTH_SPAN_MOM_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (momento causal FIR `0.85f`, `1×` interno em `scar_core_qw4_biorth_sal_ema_f32`) |
+| `SCAR_QW4_BIORTH_SPAN_MOM_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (momento causal FIR `0.65f` calibrado para horizonte longo, `1×` em `scar_core_qw4_biorth_sal_ema_f32` + Gate 37, Wave 2H-2) |
+| `SCAR_QW4_MAX_CHUNK_JOINT_SLOTS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`10280u` = `SCAR_QW4_MAX_JOINT_SLOTS + 32u`, `1×` em `k_qw4_scache_mh_recall_chunk`, Wave 2H-2) |
+| `SCAR_QW4_SC_CTRL_HAS_Q_GATE` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (bit `0x10u` de `bank_ctrl_flags` para `q_stride` em `6c_chunk`, Wave 2H-2) |
+| `scar_core_qw4_bank_ctrl_has_q_gate` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (extrator `has_q_gate` de `bank_ctrl_flags`, `1×` em `k_qw4_scache_mh_recall_chunk`, Wave 2H-2) |
 | `SCAR_QW4_BIORTH_AGE_SPAN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1.0f - SCAR_QW4_BIORTH_AGE_FLOOR_F32 = 0.15f`, `1×` em `scar_core_qw4_biorth_age_factor_f32`, Wave 2G-2) |
 | `SCAR_QW4_WF_UNCERT_GAIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.08f`, `1×` em `scar_core_qw4_wfast_gate_f32`) |
 | `SCAR_QW4_BIORTH_WOODBURY_ALPHA_MIN_RATIO_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`0.25f`, `1×` em `scar_core_qw4_biorth_woodbury_alpha_ok_f32`) |

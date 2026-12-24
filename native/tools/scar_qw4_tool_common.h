@@ -237,6 +237,9 @@ static inline int scar_qw4_tool_parse_common_opt(
     } else if (strcmp(a, "--ring-fp16") == 0) {
         o->cfg.ring_fp16 = 1;
         return 1;
+    } else if (strcmp(a, "--biorth-fp16") == 0) {
+        o->cfg.biorth_fp16 = 1;
+        return 1;
     } else if (strcmp(a, "--ring-elastic") == 0) {
         o->cfg.ring_elastic = 1;
         return 1;

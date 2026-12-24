@@ -78,10 +78,11 @@ static void serve_print_usage(void) {
         "  --ring-len <4..2048>    SCache sliding ring length (default: 512)\n"
         "  --ring-profile <mode>   ScarRingBank profile: single|think|agent|agent-pro (default: single)\n"
         "  --ring-fp16             Store SCache Ring K/V in 2^E-equilibrated FP16 (-50%% ring RAM/BW)\n"
+        "  --biorth-fp16           Store SCache Biorth K/V in 2^E-equilibrated FP16 (-50%% Biorth RAM/BW)\n"
         "  --ring-elastic          Enable 2-Zone Elastic Bank-0 retention (protected 25%% tail + attn head)\n"
         "  --hier-prune            Enable 2-Level MasterCtrlRing exact 0.0-ULP Cauchy-Schwarz block pruning\n"
-        "  --biorth-slots <4..2048> Biorthogonal dual-wheel total slots (default: 256)\n"
-        "  --biorth-buckets <1..32> Power-of-2 Walsh-Rademacher orthogonal Biorth buckets in {1,2,4,8,16,32} (default: 1)\n"
+        "  --biorth-slots <4..8192> Biorthogonal dual-wheel total slots (default: 256)\n"
+        "  --biorth-buckets <1..128> Power-of-2 Walsh-Rademacher orthogonal Biorth buckets in {1..128} (default: 1)\n"
         "  --sink-len <0..8>       Pinned attention sink slots (default: 4)\n"
         "  --sal-decay <float>     Biorth/Ring salience decay in [0.9,0.99999] (default: 0.9995)\n"
         "  --surp-thresh <float>   Biorth admission surprise threshold in [0,1] (default: 0.05)\n"
@@ -571,7 +572,7 @@ static int serve_handle_health(int cfd, ServeState* st) {
         body, sizeof(body),
         "{\"status\":\"ok\",\"backend\":\"%s\",\"model\":\"%s\","
         "\"d_model\":%u,\"num_layers\":%u,\"vocab_size\":%u,"
-        "\"ring_profile\":\"%s\",\"num_ring_banks\":%u,\"ring_fp16\":%s,"
+        "\"ring_profile\":\"%s\",\"num_ring_banks\":%u,\"ring_fp16\":%s,\"biorth_fp16\":%s,"
         "\"ring_elastic\":%s,\"hier_prune\":%s,\"biorth_buckets\":%u,\"auto_cap_gain\":%.3f,"
         "\"reactive_anti_loop\":%s,\"think_budget\":%u,"
         "\"has_uscar\":%s,\"uscar_epoch\":%llu,"
@@ -584,6 +585,7 @@ static int serve_handle_health(int cfd, ServeState* st) {
         st->ops.backend_name, esc_name,
         st->info.d_model, st->info.num_layers, st->info.vocab_size,
         rprof, st->info.num_ring_banks, st->info.ring_fp16 ? "true" : "false",
+        st->info.biorth_fp16 ? "true" : "false",
         st->info.ring_elastic ? "true" : "false", st->info.hier_prune ? "true" : "false",
         st->info.biorth_buckets, (double)st->auto_cap_gain,
         st->reactive_anti_loop ? "true" : "false", st->think_budget,
@@ -2675,12 +2677,12 @@ int main(int argc, char** argv) {
     (void)sigaction(SIGTERM, &sigact, NULL);
 
     printf("[scar-qw4-serve] listening on http://%s:%u | backend=%s | model=%s | d=%u L=%u V=%u | "
-           "profile=%s (K=%u, ring_fp16=%u, elastic=%u, hier=%u, kb=%u, cap_gain=%.2f, react=%u, tbud=%u) | SCache=%.2f MiB (O(1) delta_bytes=0) | snap=%.2f MiB | ram_cache=%u (%u MiB) | "
+           "profile=%s (K=%u, ring_fp16=%u, biorth_fp16=%u, elastic=%u, hier=%u, kb=%u, cap_gain=%.2f, react=%u, tbud=%u) | SCache=%.2f MiB (O(1) delta_bytes=0) | snap=%.2f MiB | ram_cache=%u (%u MiB) | "
            "disk_cache=%u (%u MiB, dir=%s) | uscar=%s\n",
            host_str, port_u32, st.ops.backend_name, model_name,
            st.info.d_model, st.info.num_layers, st.info.vocab_size,
            scar_qw4_ring_profile_name_from_banks(st.info.num_ring_banks, st.info.ring_banks),
-           st.info.num_ring_banks, st.info.ring_fp16, st.info.ring_elastic, st.info.hier_prune, st.info.biorth_buckets,
+           st.info.num_ring_banks, st.info.ring_fp16, st.info.biorth_fp16, st.info.ring_elastic, st.info.hier_prune, st.info.biorth_buckets,
            (double)st.auto_cap_gain, st.reactive_anti_loop ? 1u : 0u, st.think_budget,
            (double)st.ops.state_bytes(st.ops.ctx) / (1024.0 * 1024.0),
            (double)st.ops.state_snapshot_bytes(st.ops.ctx) / (1024.0 * 1024.0),

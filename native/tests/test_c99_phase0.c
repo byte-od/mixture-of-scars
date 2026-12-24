@@ -12066,11 +12066,11 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
                    scar_core_c1_logistic_f32(-FLT_MAX) == 0.0f &&
                    scar_core_c1_logistic_f32(FLT_MAX) == 1.0f &&
                    scar_core_c1_logistic_f32((float)NAN) == 0.5f &&
-                   /* UB-safe out-of-range h >= H and edge H in {0, 1, 2, 1024} for scar_core_qw4_scache_alpha_f32 (Wave 2G-2 tau in [64,16384]) */
+                   /* UB-safe out-of-range h >= H and edge H in {0, 1, 2, 1024} for scar_core_qw4_scache_alpha_f32 (Wave 2H-2 tau in [512,131072]) */
                    scar_core_qw4_scache_alpha_f32(UINT32_MAX, 2u) == scar_core_qw4_scache_alpha_f32(1u, 2u) &&
-                   scar_core_qw4_scache_alpha_f32(0u, 0u) > 0.98f &&
-                   scar_core_qw4_scache_alpha_f32(0u, 0u) < 0.99f &&
-                   scar_core_qw4_scache_alpha_f32(1u, 2u) > 0.9999f &&
+                   scar_core_qw4_scache_alpha_f32(0u, 0u) > 0.997f &&
+                   scar_core_qw4_scache_alpha_f32(0u, 0u) < 0.999f &&
+                   scar_core_qw4_scache_alpha_f32(1u, 2u) > 0.99998f &&
                    scar_core_qw4_scache_alpha_f32(1023u, 1024u) < 1.0f &&
                    scar_core_qw4_scache_alpha_f32(5u, 1u) == scar_core_qw4_scache_alpha_f32(0u, 1u) &&
                    /* Zero-preserving 2^E saturation inv-RMS (normal, silent head, boundary & IEEE-754 extremes) */
@@ -12220,6 +12220,7 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
                        scar_core_qw4_loo_uniqueness_f32(4.0f) == 0.5f &&
                        scar_core_qw4_wfast_gate_f32(1.0f) == 0.0f &&
                        scar_core_qw4_wfast_gate_f32(0.0f) > 0.07f &&
+                       fabsf(scar_core_qw4_wfast_gate_f32(0.5f) - 0.02f) < 1.0e-6f &&
                        scar_core_qw4_biorth_ridge_f32(128u, 64u) > SCAR_BIORTH_LAMBDA_DEFAULT_F32 &&
                        scar_core_qw4_sc_meta_len(2u) == 16u &&
                        scar_core_qw4_sc_meta_len(0x40000000u) == 0u,
@@ -15346,7 +15347,7 @@ static int test_gate33_wave2d2_agent_pro_supersede_ring_fp16_and_v3_prefix_cache
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: forged version");
             bh = sh5; bh.version = SCAR_QW4_STATE_VERSION; bh.reserved[0] = 0u; bh.reserved[1] = 0u;
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: v1 with RING_FP16");
-            bh = sh5; bh.flags |= 0x0020u;
+            bh = sh5; bh.flags |= (SCAR_QW4_STATE_FLAG_V2_KNOWN_MASK + 1u);
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: v2 unknown/inactive flag");
             bh = sh5; bh.flags = SCAR_QW4_STATE_FLAG_BIORTH_SLIM;
             bh.reserved[0] = scar_qw4_state_v2_pack_rsv0(1u, bh.ring_len, 1u);
@@ -15690,13 +15691,13 @@ static int test_gate34_wave2d3_elastic_biorth_m8_reactive_brake(void) {
                    scar_core_qw4_elastic_tail_len(64u) == 16u &&
                    scar_core_qw4_elastic_tail_len(512u) == 128u,
                    "Gate 34: elastic_tail_len exact 25%%");
-        CHECK_TRUE(scar_core_qw4_biorth_bucket_from_proj( 1.0f,  1.0f,  1.0f, 0.0f, 0.0f, 1u) == 0u &&
-                   scar_core_qw4_biorth_bucket_from_proj(-1.0f,  1.0f,  1.0f, 0.0f, 0.0f, 2u) == 0u &&
-                   scar_core_qw4_biorth_bucket_from_proj( 1.0f,  1.0f,  1.0f, 0.0f, 0.0f, 2u) == 1u &&
-                   scar_core_qw4_biorth_bucket_from_proj(-1.0f, -1.0f, -1.0f, 0.0f, 0.0f, 4u) == 0u &&
-                   scar_core_qw4_biorth_bucket_from_proj( 1.0f, -1.0f, -1.0f, 0.0f, 0.0f, 4u) == 1u &&
-                   scar_core_qw4_biorth_bucket_from_proj(-1.0f,  1.0f, -1.0f, 0.0f, 0.0f, 4u) == 2u &&
-                   scar_core_qw4_biorth_bucket_from_proj( 1.0f,  1.0f, -1.0f, 0.0f, 0.0f, 4u) == 3u &&
+        CHECK_TRUE(scar_core_qw4_biorth_bucket_from_proj( 1.0f,  1.0f,  1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1u) == 0u &&
+                   scar_core_qw4_biorth_bucket_from_proj(-1.0f,  1.0f,  1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2u) == 0u &&
+                   scar_core_qw4_biorth_bucket_from_proj( 1.0f,  1.0f,  1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 2u) == 1u &&
+                   scar_core_qw4_biorth_bucket_from_proj(-1.0f, -1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 4u) == 0u &&
+                   scar_core_qw4_biorth_bucket_from_proj( 1.0f, -1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 4u) == 1u &&
+                   scar_core_qw4_biorth_bucket_from_proj(-1.0f,  1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 4u) == 2u &&
+                   scar_core_qw4_biorth_bucket_from_proj( 1.0f,  1.0f, -1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 4u) == 3u &&
                    scar_core_qw4_walsh_sign0_f32(0u) == 1.0f && scar_core_qw4_walsh_sign0_f32(1u) == -1.0f &&
                    scar_core_qw4_walsh_sign1_f32(0u) == 1.0f && scar_core_qw4_walsh_sign1_f32(2u) == -1.0f,
                    "Gate 34: Walsh-Rademacher orthogonal bucket routing");
@@ -16700,57 +16701,67 @@ static int test_gate37_wave2e2_biorth_kb8_squared_energy_and_coherent_drain(void
                    dot01 == 0.0f && dot02 == 0.0f && dot12 == 0.0f,
                    "Gate 37A: Walsh H_4 signs 0/1/2 strictly zero-mean & pairwise orthogonal");
 
-        /* All 32 buckets reachable via (s0..s4) signs + 5 H_8 characters strictly zero-mean & pairwise orthogonal over hd=8,16,64,256 */
-        for (uint32_t bk = 0u; bk < 32u; ++bk) {
+        /* All 128 buckets reachable via complete 7-char H_8 (s0..s6) + all 7 characters zero-mean & pairwise orthogonal over hd=8,16,64,256 */
+        for (uint32_t bk = 0u; bk < 128u; ++bk) {
             float s0 = (bk & 1u)  ? 1.0f : -1.0f;
             float s1 = (bk & 2u)  ? 1.0f : -1.0f;
             float s2 = (bk & 4u)  ? 1.0f : -1.0f;
             float s3 = (bk & 8u)  ? 1.0f : -1.0f;
             float s4 = (bk & 16u) ? 1.0f : -1.0f;
-            CHECK_TRUE(scar_core_qw4_biorth_bucket_from_proj(s0, s1, s2, s3, s4, 32u) == bk,
-                       "Gate 37A/2G-2: kb=32 bijection across all 32 Walsh orthants");
+            float s5 = (bk & 32u) ? 1.0f : -1.0f;
+            float s6 = (bk & 64u) ? 1.0f : -1.0f;
+            CHECK_TRUE(scar_core_qw4_biorth_bucket_from_proj(s0, s1, s2, s3, s4, s5, s6, 128u) == bk,
+                       "Gate 37A/2H-2: kb=128 bijection across all 128 complete H_8 Walsh orthants");
+            if (bk < 32u) {
+                CHECK_TRUE(scar_core_qw4_biorth_bucket_from_proj(s0, s1, s2, s3, s4, s5, s6, 32u) == bk,
+                           "Gate 37A/2G-2: kb=32 bijection across all 32 Walsh orthants");
+            }
             if (bk < 8u) {
-                CHECK_TRUE(scar_core_qw4_biorth_bucket_from_proj(s0, s1, s2, s3, s4, 8u) == bk,
+                CHECK_TRUE(scar_core_qw4_biorth_bucket_from_proj(s0, s1, s2, s3, s4, s5, s6, 8u) == bk,
                            "Gate 37A: kb=8 bijection across all 8 octants");
             }
         }
         {
             const uint32_t hds[4] = { 8u, 16u, 64u, 256u };
             for (uint32_t hi = 0u; hi < 4u; ++hi) {
-                float wsum[5] = {0,0,0,0,0};
-                float gmat[5][5];
+                float wsum[7] = {0,0,0,0,0,0,0};
+                float gmat[7][7];
                 memset(gmat, 0, sizeof(gmat));
                 for (uint32_t c = 0u; c < hds[hi]; ++c) {
-                    float wv[5] = {
+                    float wv[7] = {
                         scar_core_qw4_walsh_sign0_f32(c), scar_core_qw4_walsh_sign1_f32(c),
                         scar_core_qw4_walsh_sign2_f32(c), scar_core_qw4_walsh_sign3_f32(c),
-                        scar_core_qw4_walsh_sign4_f32(c)
+                        scar_core_qw4_walsh_sign4_f32(c), scar_core_qw4_walsh_sign5_f32(c),
+                        scar_core_qw4_walsh_sign6_f32(c)
                     };
-                    for (int a = 0; a < 5; ++a) {
+                    for (int a = 0; a < 7; ++a) {
                         wsum[a] += wv[a];
-                        for (int b = 0; b < 5; ++b) gmat[a][b] += wv[a] * wv[b];
+                        for (int b = 0; b < 7; ++b) gmat[a][b] += wv[a] * wv[b];
                     }
                 }
-                for (int a = 0; a < 5; ++a) {
+                for (int a = 0; a < 7; ++a) {
                     CHECK_TRUE(wsum[a] == 0.0f && gmat[a][a] == (float)hds[hi],
-                               "Gate 37A/2G-2: H_8 Walsh sign0..4 zero-mean & unit-magnitude");
-                    for (int b = a + 1; b < 5; ++b) {
-                        CHECK_TRUE(gmat[a][b] == 0.0f, "Gate 37A/2G-2: H_8 Walsh sign0..4 pairwise orthogonal");
+                               "Gate 37A/2H-2: H_8 Walsh sign0..6 zero-mean & unit-magnitude");
+                    for (int b = a + 1; b < 7; ++b) {
+                        CHECK_TRUE(gmat[a][b] == 0.0f, "Gate 37A/2H-2: H_8 Walsh sign0..6 pairwise orthogonal");
                     }
                 }
             }
         }
-        CHECK_TRUE(SCAR_QW4_MAX_BIORTH_BUCKETS == 32u &&
-                   SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS == 2048u &&
-                   scar_core_qw4_biorth_geom_valid(512u,  8u,  2048u) == 1 &&
-                   scar_core_qw4_biorth_geom_valid(2048u, 32u, 2048u) == 1 &&
-                   scar_core_qw4_biorth_geom_valid(512u,  16u, 2048u) == 1 &&
-                   scar_core_qw4_biorth_geom_valid(32u,   8u,  2048u) == 1 &&
-                   scar_core_qw4_biorth_geom_valid(16u,   8u,  2048u) == 0 && /* b_sub=2 < 4 */
-                   scar_core_qw4_biorth_geom_valid(2048u, 64u, 2048u) == 0 &&
-                   scar_core_qw4_biorth_geom_valid(512u,  24u, 2048u) == 0 &&
-                   scar_core_qw4_biorth_geom_valid(40u,   8u,  2048u) == 1,
-                   "Gate 37A/2G-2: kb<=32 / biorth<=2048 geometry validation bounds");
+        CHECK_TRUE(SCAR_QW4_MAX_BIORTH_BUCKETS == 128u &&
+                   SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS == 8192u &&
+                   scar_core_qw4_chunk_meta_valid(0u) == 0 &&
+                   scar_core_qw4_chunk_meta_valid(scar_core_qw4_chunk_meta_pack_u32(127u)) == 1 &&
+                   scar_core_qw4_chunk_meta_bucket(scar_core_qw4_chunk_meta_pack_u32(127u)) == 127u &&
+                   scar_core_qw4_biorth_geom_valid(512u,  8u,   8192u) == 1 &&
+                   scar_core_qw4_biorth_geom_valid(8192u, 128u, 8192u) == 1 &&
+                   scar_core_qw4_biorth_geom_valid(4096u, 64u,  8192u) == 1 &&
+                   scar_core_qw4_biorth_geom_valid(32u,   8u,   8192u) == 1 &&
+                   scar_core_qw4_biorth_geom_valid(16u,   8u,   8192u) == 0 && /* b_sub=2 < 4 */
+                   scar_core_qw4_biorth_geom_valid(8192u, 256u, 8192u) == 0 &&
+                   scar_core_qw4_biorth_geom_valid(512u,  24u,  8192u) == 0 &&
+                   scar_core_qw4_biorth_geom_valid(40u,   8u,   8192u) == 1,
+                   "Gate 37A/2H-2: kb<=128 / biorth<=8192 geometry validation bounds");
 
         /* Law-7 2^E value-dedup cosine extremes (FLT_MAX, 1e-42, -0.0, 0/0, 0/nz, NaN) */
         {
@@ -16983,22 +16994,22 @@ static int test_gate37_wave2e2_biorth_kb8_squared_energy_and_coherent_drain(void
         free(sbuf);
         scar_qw4_cpu_close(e8);
 
-        /* CLI --biorth-buckets 32 + --auto-rrr + --prompt-file (rejects --biorth-buckets 64) */
+        /* CLI --biorth-buckets 128 + --biorth-fp16 + --auto-rrr + --prompt-file (rejects --biorth-buckets 256) */
         const char* cli_cands[4] = { "build_san/scar-qw4-infer", "./scar-qw4-infer",
                                      "build/scar-qw4-infer", "native/build/scar-qw4-infer" };
         const char* cli_bin = scar_test_find_cli_bin(cli_cands, 4u);
         CHECK_TRUE(cli_bin != NULL, "Gate 37C: scar-qw4-infer binary");
-        const char* ptxt = "Long-horizon kb=32 memory retention test prompt with auto-RRR.";
+        const char* ptxt = "Long-horizon kb=128 BIORTH_FP16 memory retention test prompt with auto-RRR.";
         CHECK_TRUE(scar_write_buffer_atomic(p_pf, ptxt, strlen(ptxt)) == 0, "Gate 37C: write prompt");
         char cmd[4096];
         snprintf(cmd, sizeof(cmd),
                  "%s --backend cpu --model '%s' --bpe '%s' --uscar '%s' --prompt-file '%s' "
-                 "--ring-len 32 --biorth-slots 256 --biorth-buckets 32 --sink-len 2 --auto-rrr --max-tokens 4 >/dev/null 2>&1",
+                 "--ring-len 32 --biorth-slots 512 --biorth-buckets 128 --biorth-fp16 --sink-len 2 --auto-rrr --max-tokens 4 >/dev/null 2>&1",
                  cli_bin, p_m, p_b, p_u, p_pf);
-        CHECK_TRUE(system(cmd) == 0, "Gate 37C/2G-2: scar-qw4-infer --biorth-buckets 32 --auto-rrr");
+        CHECK_TRUE(system(cmd) == 0, "Gate 37C/2H-2: scar-qw4-infer --biorth-buckets 128 --biorth-fp16 --auto-rrr");
         snprintf(cmd, sizeof(cmd),
-                 "%s --backend cpu --model '%s' --biorth-buckets 64 >/dev/null 2>&1", cli_bin, p_m);
-        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 37C/2G-2: reject --biorth-buckets 64");
+                 "%s --backend cpu --model '%s' --biorth-buckets 256 >/dev/null 2>&1", cli_bin, p_m);
+        CHECK_TRUE(scar_test_cli_rejected_cleanly(system(cmd)), "Gate 37C/2H-2: reject --biorth-buckets 256");
 
         (void)unlink(p_m); (void)unlink(p_e); (void)unlink(p_b); (void)unlink(p_u); (void)unlink(p_pf);
     }
@@ -17143,14 +17154,114 @@ static int test_gate37_wave2e2_biorth_kb8_squared_energy_and_coherent_drain(void
                 float kh[2u * 4u] = { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
                 double gram[4], rhs[2], sol[2];
                 float ginv[16], uloo[4];
-                int ok_spd = scar_qw4_biorth_recompute_ginv_head_f64(kh, 2u, 4u, 4u, gram, rhs, sol, ginv, uloo);
+                int ok_spd = scar_qw4_biorth_recompute_ginv_head_f64(kh, 0, NULL, 2u, 4u, 4u, gram, rhs, sol, ginv, uloo);
                 CHECK_TRUE(ok_spd == 1 && fabsf(ginv[0] - (1.0f / 1.001f)) < 1e-5f && fabsf(ginv[1]) < 1e-6f &&
                            uloo[0] > 0.99f && uloo[1] > 0.99f,
                            "Stage A-1: scar_qw4_biorth_recompute_ginv_head_f64 SPD success");
                 float kh_bad[2u * 4u] = { NAN, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
-                int ok_bad = scar_qw4_biorth_recompute_ginv_head_f64(kh_bad, 2u, 4u, 4u, gram, rhs, sol, ginv, uloo);
+                int ok_bad = scar_qw4_biorth_recompute_ginv_head_f64(kh_bad, 0, NULL, 2u, 4u, 4u, gram, rhs, sol, ginv, uloo);
                 CHECK_TRUE(ok_bad == 0 && ginv[0] == 0.0f && uloo[0] == 0.0f,
                            "Stage A-1: scar_qw4_biorth_recompute_ginv_head_f64 fail-closed on NaN");
+                /* Stage A-2 (Wave 2H-2): BIORTH_FP16 Gram rebuild + AGENT_PRO {10,4,2,2,2} + Law-1 forged bkvexp/unfilled */
+                int ke0 = scar_core_qw4_ring_fp16_exp_from_amax_u32(scar_f32_to_bits(1.0f));
+                uint16_t kh_f16[2u * 4u];
+                for (uint32_t i = 0u; i < 8u; ++i) kh_f16[i] = (uint16_t)scar_core_qw4_ring_fp16_encode_elem_u16(kh[i], ke0);
+                uint32_t kv_exp[2] = { scar_core_qw4_ring_fp16_pack_exp_u32(ke0, ke0),
+                                       scar_core_qw4_ring_fp16_pack_exp_u32(ke0, ke0) };
+                int ok_f16 = scar_qw4_biorth_recompute_ginv_head_f64(kh_f16, 1, kv_exp, 2u, 4u, 4u, gram, rhs, sol, ginv, uloo);
+                CHECK_TRUE(ok_f16 == 1 && fabsf(ginv[0] - (1.0f / 1.001f)) < 1e-4f && uloo[0] > 0.99f,
+                           "Stage A-2: scar_qw4_biorth_recompute_ginv_head_f64 BIORTH_FP16 SPD success");
+                ScarQw4EngineConfig cap_pro;
+                scar_qw4_default_engine_config(&cap_pro);
+                cap_pro.ring_len = 200u;
+                CHECK_TRUE(scar_qw4_apply_ring_profile(&cap_pro, SCAR_QW4_RING_PROFILE_AGENT_PRO) == 0 &&
+                           cap_pro.ring_banks[0].cap == 100u && cap_pro.ring_banks[1].cap == 40u &&
+                           cap_pro.ring_banks[2].cap == 20u && cap_pro.ring_banks[3].cap == 20u &&
+                           cap_pro.ring_banks[4].cap == 20u,
+                           "Stage A-2: AGENT_PRO {10,4,2,2,2} exact bank proportions");
+                CHECK_TRUE(SCAR_QW4_BIORTH_SPAN_MOM_F32 == 0.65f &&
+                           SCAR_QW4_USCAR_DRAIN_KAPPA_F32 == 0.60f &&
+                           SCAR_QW4_USCAR_REMEMBER_KAPPA_F32 == 0.25f,
+                           "Stage A-2: long-horizon calibration constants");
+                ScarQw4EngineConfig bfp_bad;
+                scar_qw4_default_engine_config(&bfp_bad);
+                bfp_bad.biorth_fp16 = 2;
+                CHECK_TRUE(scar_qw4_validate_engine_config(&bfp_bad, &bfp_bad) != 0,
+                           "Stage A-2: biorth_fp16==2 must fail");
+                /* Live C99 BIORTH_FP16 + SCARQW4S v2 round-trip + forged bkvexp/unfilled Law-1 rejection */
+                const unsigned long pid2 = (unsigned long)getpid();
+                char pm2[512], pe2[512], pb2[512], pu2[512];
+                uint64_t ch2 = 0ULL;
+                CHECK_TRUE(scar_fmt_tmp_path(pm2, sizeof(pm2), "scar_g37a2_%lu.qw4.scar", pid2) == 0 &&
+                           scar_fmt_tmp_path(pe2, sizeof(pe2), "scar_g37a2_%lu.eng.scar", pid2) == 0 &&
+                           scar_fmt_tmp_path(pb2, sizeof(pb2), "scar_g37a2_%lu.bpe.scar", pid2) == 0 &&
+                           scar_fmt_tmp_path(pu2, sizeof(pu2), "scar_g37a2_%lu.uscar",    pid2) == 0, "Stage A-2: tmp paths");
+                (void)unlink(pm2); (void)unlink(pe2); (void)unlink(pb2); (void)unlink(pu2);
+                CHECK_TRUE(scar_test_qw4_build_full_fixture(pm2, pe2, pb2, pu2, &ch2) == 0, "Stage A-2: fixture");
+                ScarQw4EngineConfig c_bfp;
+                scar_qw4_default_engine_config(&c_bfp);
+                c_bfp.ring_len = 16u; c_bfp.sink_len = 2u; c_bfp.biorth_slots = 32u; c_bfp.biorth_buckets = 8u;
+                c_bfp.ring_fp16 = 1; c_bfp.biorth_fp16 = 1; c_bfp.ring_elastic = 1; c_bfp.surp_thresh = 0.0f;
+                ScarQw4CpuEngine *eb1 = NULL, *eb2 = NULL;
+                ScarQw4ModelInfo info_bfp;
+                CHECK_TRUE(scar_qw4_cpu_open(pm2, pe2, pb2, NULL, &c_bfp, &eb1) == 0 &&
+                           scar_qw4_cpu_open(pm2, pe2, pb2, NULL, &c_bfp, &eb2) == 0 &&
+                           scar_qw4_cpu_get_info(eb1, &info_bfp) == 0 && info_bfp.biorth_fp16 == 1u,
+                           "Stage A-2: open BIORTH_FP16 CPU & model_info biorth_fp16==1");
+                for (uint32_t t = 0u; t < 48u; ++t) {
+                    ScarQw4StepMetrics ms;
+                    CHECK_TRUE(scar_qw4_cpu_step_token(eb1, (t * 7u + 3u) % 64u, NULL, &ms) == 0 && ms.delta_bytes == 0,
+                               "Stage A-2: BIORTH_FP16 step");
+                }
+                size_t ssz2 = scar_qw4_cpu_state_snapshot_bytes(eb1);
+                uint8_t* sb2 = (uint8_t*)malloc(ssz2);
+                size_t wr2 = 0u;
+                CHECK_TRUE(sb2 != NULL && scar_qw4_cpu_save_state_mem(eb1, sb2, ssz2, &wr2) == 0 && wr2 == ssz2,
+                           "Stage A-2: save BIORTH_FP16 SCARQW4S v2");
+                CHECK_TRUE(scar_qw4_cpu_load_state_mem(eb2, sb2, wr2, 1) == 0, "Stage A-2: load BIORTH_FP16 SCARQW4S v2");
+                float lg1[128], lg2[128];
+                ScarQw4StepMetrics ms1, ms2;
+                CHECK_TRUE(scar_qw4_cpu_step_token(eb1, 13u, lg1, &ms1) == 0 &&
+                           scar_qw4_cpu_step_token(eb2, 13u, lg2, &ms2) == 0 &&
+                           memcmp(lg1, lg2, 64u * sizeof(float)) == 0,
+                           "Stage A-2: BIORTH_FP16 SCARQW4S v2 0-ULP round-trip");
+                /* Forge out-of-range bkvexp in snapshot & recompute header+payload CRC -> Law-1 MUST reject! */
+                ScarQw4StateHeaderV1 sh2;
+                memcpy(&sh2, sb2, sizeof(sh2));
+                CHECK_TRUE((sh2.flags & SCAR_QW4_STATE_FLAG_BIORTH_FP16) != 0u, "Stage A-2: BIORTH_FP16 header flag set");
+                int tested_forged_bke = 0;
+                for (uint32_t l = 0u; l < sh2.num_layers; ++l) {
+                    ScarQw4StateLayerDescV1 ld;
+                    memcpy(&ld, sb2 + (size_t)sh2.layer_descs_offset + (size_t)l * sizeof(ld), sizeof(ld));
+                    if ((ld.layer_flags & SCAR_QW4_STATE_LAYER_SCACHE) == 0u) continue;
+                    ScarQw4StateLayerLayout ll;
+                    if (scar_qw4_state_calc_layer_layout(&sh2, &ld, &ll) == 0 && ll.sc_bkvexp_bytes >= 4u) {
+                        uint8_t* forged = (uint8_t*)malloc(wr2);
+                        CHECK_TRUE(forged != NULL, "Stage A-2: malloc forged");
+                        memcpy(forged, sb2, wr2);
+                        /* Write invalid exponent 0x0FFF0FFFu into first bkvexp word (active OR unfilled -> must fail!) */
+                        scar_st_u32(forged + (size_t)ld.payload_offset + (size_t)ll.sc_bkvexp_off, 0x0FFF0FFFu);
+                        ScarQw4StateHeaderV1 fh2;
+                        memcpy(&fh2, forged, sizeof(fh2));
+                        fh2.payload_crc32 = scar_crc32_compute(
+                            forged + (size_t)SCAR_QW4_STATE_RECENT_OFFSET,
+                            wr2 - (size_t)SCAR_QW4_STATE_RECENT_OFFSET, 0u);
+                        fh2.hdr_crc32 = 0u;
+                        memcpy(forged, &fh2, sizeof(fh2));
+                        fh2.hdr_crc32 = scar_crc32_compute(forged, offsetof(ScarQw4StateHeaderV1, hdr_crc32), 0u);
+                        memcpy(forged, &fh2, sizeof(fh2));
+                        CHECK_TRUE(scar_qw4_cpu_load_state_mem(eb2, forged, wr2, 1) != 0,
+                                   "Stage A-2: Law-1 must reject forged bkvexp in BIORTH_FP16 snapshot");
+                        free(forged);
+                        tested_forged_bke = 1;
+                        break;
+                    }
+                }
+                CHECK_TRUE(tested_forged_bke == 1, "Stage A-2: forged bkvexp test executed");
+                free(sb2);
+                scar_qw4_cpu_close(eb1);
+                scar_qw4_cpu_close(eb2);
+                (void)unlink(pm2); (void)unlink(pe2); (void)unlink(pb2); (void)unlink(pu2);
             }
 
             {
