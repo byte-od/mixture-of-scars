@@ -425,4 +425,28 @@
   - **`niah_16k` (`16.413` tok, `8192/128`):** `31,39 -> 37,61 tok/s` (`522,8 -> 436,36 s`, **`+19,8%` / `-86,4 s`**), **`MND-8834-SIERRA` 100% HIT verbatim** (`p = 1,0000`), `peak footprint = 4,093 GiB`;
   - **`niah_32k` (`32.865` tok, `8192/128`):** `29,74 -> 36,00 tok/s` (`1.105,0 -> 912,79 s`, **`+21,1%` / `-3m12s`**), **`VLT-5617-ORION` 100% HIT verbatim** (`p = 1,0000`), **`peak footprint = 4,109 GiB`** (`+0,00 GiB` vs `2H-2`!).
 
+---
+
+## 30. Onda de Fronteira PoC & Transferência 1:1 para Titan Soberano (`Onda 2J` — Em Andamento: Onda 1 `2J-1a` + `2J-1b` CONCLUÍDAS & VALIDADAS AO VIVO, `4/4 CLEAN_ZERO_BUGS`)
+
+> **Validação Prévia de Inteligência Real (Anti-NIAH, `5fc9a81`):** antes de abrir a Onda `2J`, o motor `Qwen4-35B-SCache` foi submetido a bateria adversária real além de NIAH: **H2H BF16 Logits** (`Top-1000 cos = 0,9668`, `Full-Vocab cos = 0,8818`, `4/4 Top-1`), **Multi-Hop 12,2K + Emenda Temporal** (PASS), **Caça a Bug C11 em Codebase 11,6K** (PASS) e **Recusa Epistêmica 5K** (PASS). Toda melhoria da Onda `2J` é projetada em **DRY-First** para transferir 1:1 ao **Titan Soberano (`SCARFD10`, `CUDA 80GB`)**.
+
+- **Onda 1 — Quick-Wins de Silício + Cognição (CONCLUÍDA — `8f5cdec` + `Wave 2J-1b`, `4/4 CLEAN_ZERO_BUGS` em ambas):**
+  - **`2J-1a` (Metal Silicon Quick-Wins, `8f5cdec`, Gate `27af`):** reclamação de **`~252 MiB`** VRAM em `d_x_col` (`lru_slots` `1.215 -> 1.354`, Peak RSS `-990 MiB`), `6p->6c_chunk` linear-packed (elimina `1,17B` buscas binárias/chunk, `0.0-ULP`), `6a` `s_alpha_b` hoistado + loop `W_fast` 32-bit, `6b` cache 48-bit DD `s_w = G^-1 g` (`-50%` matvecs Woodbury) e gist `W_fast` coalescido em half-warp `float4`. *(Item #6 `4 KiB` LUT SRAM em `k_qw4_block_gemv` descartado na revisão pré-impl para preservar ocupação `8 TG/core` em decode `INT4_BLK64`.)*
+  - **`2J-1b` (Cognitive Quick-Wins Beyond NIAH — Paridade `C99` == `Metal` == `CUDA`, Gate `29 L1` + `27ag`):**
+    1. Espectro completo `W_fast` por sub-bloco `scar_core_qw4_scache_alpha_f32(b, h_kv_sub)` + `evict_step` wrap-safe;
+    2. Portão `W_fast` por dispersão `Tsallis-1.5` sink-excluída (`scar_core_qw4_wfast_disp_gate_f32`, zero `log()`, AGX-FTZ imune, `0.0f` em hits NIAH);
+    3. Guarda exata pré-`cap_gain` de vácuo epistêmico em 1 passo (`scar_core_tsallis15_vac_{sqrt_k,term,allows_cap_gain}_f32`, acumulação `FP64` em C99/CUDA e `48-bit DD` em Metal eliminando absorção catastrófica em vocabulários `152K–262K`);
+    4. Superseding temporal semântico por chave NoPE fase-0 no `6b` (`s_mut_mask[SCAR_QW4_BIORTH_BUCKET_MASK_WORDS]` *in-place* em SRAM `7,32 KiB <= 8 KiB`, `0 B` `.local`, atenuação $2^{-2}$ em fatos substituídos e bloqueio total de drenagem `.uscar v2` prevenindo ressurreição zumbi).
+  - **Resultados Ao Vivo Consolidados (Apple M2 16 GB, `Qwen4-35B-A3B INT4 T2 + Engram`, `delta_bytes = 0`, `0 swaps`):**
+    - **H2H BF16 Logits:** `mean_top1000_cos = 0,966732`, `mean_full_cos = 0,881798`, **`4/4 Top-1 MATCH`** (`Peak RSS = 3,36 GiB`);
+    - **5K Recusa Epistêmica (`t4b_epistemic_4k`, `--auto-cap-gain 1.5`, `4096/64`):** PASS perfeito, **`44,96 tok/s`** (`112,0 s`), **`Peak RSS = 2,83 GiB`**, `lru_slots = 1.428`;
+    - **16K NIAH (`16.413` tok, `8192/128`):** **`MND-8834-SIERRA` 100% HIT**, **`41,37 tok/s`** (`396,7 s`, **`+10,0%` / `-39,6 s`** vs `2I-3`, **`+31,8%` / `-126,1 s`** vs `2H-2`), **`Peak RSS = 3,135 GiB`** (**`-980 MiB`** vs `2I-3`), `lru_slots = 1.354`, `peak footprint = 4,107 GiB`.
+
+- **Próximas Ondas Planejadas (`2J-2` .. `2J-4`, aguardando priorização):**
+  - **Onda 2 (`2J-2`):** `Flash-Tsallis-1.5` fundindo `6p + 6c_chunk` (elimina escrita/leitura de `d_sc_pre_scores`) + `64×64` SGM `INT4/E8/D4` (dobrando intensidade aritmética no prefill MoE).
+  - **Onda 3 (`2J-3`):** Aceleração de Decode Especulativo Soberano `Componente 11 (VirtualGhostJumpDelta)` + `Componente 12 (Suffix Automaton LCS)` em `K = 4..8` tokens/passo sem modelo auxiliar externo.
+  - **Onda 4 (`2J-4`):** Conversão/Calibração `E8-MultiShell + 2-bit` / `Compact 6,5 GiB` Zero-SSD (`100%` residente em RAM em Mac 16 GB $\to$ salto estrutural de decode `3,5 -> 15–25+ tok/s`).
+
+
 

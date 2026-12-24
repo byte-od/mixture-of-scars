@@ -2327,7 +2327,7 @@ static int qw4_run_scache_mh_layer(
             k_old_rot = k_ev_f32;
             v_old     = v_ev_f32;
         }
-        const uint32_t evict_step = has_birth ? ly->sc_ring_birth[gslot] : (step_u32 - rl);
+        const uint32_t evict_step = has_birth ? ly->sc_ring_birth[gslot] : ((step_u32 >= rl) ? (step_u32 - rl) : 0u);
 
         if (wb == 0u && ly->sc_sink_count < sink_len && ly->sc_sink_k != NULL && ly->sc_sink_v != NULL) {
             /* Pin verbatim SO(2)-rotated initial sink token from Bank 0 (disjoint from W_fast & Biorth; wrap-safe!) */
@@ -2365,13 +2365,13 @@ static int qw4_run_scache_mh_layer(
                                            ku_kv + (size_t)b * (size_t)sub_d, (int)sub_d, 0.0f);
             }
 
-            /* Multi-Timescale Algebraic WY prediction & per-KV-head surprise surp_h[hkv] (zero cross-head dilution!) */
+            /* Multi-Timescale Algebraic WY prediction & per-KV-head surprise surp_h[hkv] (Wave 2J-1b: full per-subblock h_kv_sub spectrum!) */
             double innov_sq = 0.0, v_sq = 0.0;
             for (uint32_t hkv = 0u; hkv < n_kv; ++hkv) {
-                float alpha_b = scar_core_qw4_scache_alpha_f32(hkv, n_kv);
                 double h_err_sq = 0.0, h_v_sq = 0.0;
                 for (uint32_t bi = 0u; bi < blk_per_h; ++bi) {
                     uint32_t b = hkv * blk_per_h + bi;
+                    float alpha_b = scar_core_qw4_scache_alpha_f32(b, h_kv_sub);
                     float* W = ly->sc_w_fast + (size_t)b * (size_t)sub_d * (size_t)sub_d;
                     const float* kb_v = ku_kv + (size_t)b * (size_t)sub_d;
                     const float* vb   = v_old + (size_t)b * (size_t)sub_d;
@@ -2456,19 +2456,40 @@ static int qw4_run_scache_mh_layer(
                 uint32_t dup_slot = UINT32_MAX;
                 float    best_cos = SCAR_SCACHE_COS_INIT_F32;
                 double   g_vec[SCAR_QW4_MAX_BIORTH_BUCKET_SLOTS];
+                uint32_t mut_mask[SCAR_QW4_BIORTH_BUCKET_MASK_WORDS] = { 0u };
+                const int nope_en = scar_core_qw4_biorth_nope_enabled(hd, rot_dim);
+                float ku_nope_n2 = 0.0f;
+                if (nope_en) {
+                    double n2d = 0.0;
+                    for (uint32_t c = rot_dim; c < hd; ++c) n2d += (double)ku_h[c] * (double)ku_h[c];
+                    ku_nope_n2 = (float)n2d;
+                }
                 for (uint32_t m = 0u; m < bc; ++m) {
-                    double dk = 0.0;
+                    double dk = 0.0, ndot = 0.0, mn2 = 0.0;
                     if (!is_bfp16) {
                         const float* km = bk_h + (size_t)m * (size_t)hd;
                         for (uint32_t c = 0u; c < hd; ++c) {
-                            dk += (double)ku_h[c] * (double)km[c];
+                            double kv = (double)km[c];
+                            dk += (double)ku_h[c] * kv;
+                            if (nope_en && c >= rot_dim) {
+                                ndot += (double)ku_h[c] * kv;
+                                mn2  += kv * kv;
+                            }
                         }
                     } else {
                         const uint16_t* km16 = bk_h16 + (size_t)m * (size_t)hd;
                         int ke_m = scar_core_qw4_ring_fp16_unpack_k_exp(bke_h[m]);
                         for (uint32_t c = 0u; c < hd; ++c) {
-                            dk += (double)ku_h[c] * (double)scar_core_qw4_ring_fp16_decode_elem_f32((uint32_t)km16[c], ke_m);
+                            double kv = (double)scar_core_qw4_ring_fp16_decode_elem_f32((uint32_t)km16[c], ke_m);
+                            dk += (double)ku_h[c] * kv;
+                            if (nope_en && c >= rot_dim) {
+                                ndot += (double)ku_h[c] * kv;
+                                mn2  += kv * kv;
+                            }
                         }
+                    }
+                    if (nope_en && scar_core_qw4_biorth_nope_cos_hit((float)ndot, ku_nope_n2, (float)mn2) != 0) {
+                        mut_mask[m >> 5u] |= (1u << (m & 31u));
                     }
                     g_vec[m] = dk;
                     float fc = (float)dk;
@@ -2536,6 +2557,30 @@ static int qw4_run_scache_mh_layer(
                 } else {
                     float cand_score = scar_core_qw4_biorth_cand_score_f32(r_perp_sq, s_eff);
                     if (r_perp_sq > 0.0f && cand_score >= eng->cfg.surp_thresh) {
+                        /* Wave 2J-1b: Phase-0 NoPE temporal override superseding (in-place mut_mask filter; never on rejected filler!) */
+                        int any_sup = 0;
+                        if (nope_en && bc > 0u) {
+                            for (uint32_t w = 0u; w < SCAR_QW4_BIORTH_BUCKET_MASK_WORDS; ++w) {
+                                uint32_t wm = mut_mask[w];
+                                uint32_t sm = 0u;
+                                while (wm != 0u) {
+                                    uint32_t bbit = (uint32_t)__builtin_ctz(wm);
+                                    wm &= (wm - 1u);
+                                    uint32_t m = (w << 5u) + bbit;
+                                    if (m < bc && evict_step > bb_h[m]) {
+                                        float cv = is_bfp16
+                                            ? scar_core_qw4_vec_cos_2e_f32_f16(v_old_h, bv_h16 + (size_t)m * (size_t)hd, hd)
+                                            : scar_core_qw4_vec_cos_2e_f32(v_old_h, bv_h + (size_t)m * (size_t)hd, hd);
+                                        if (cv < SCAR_QW4_BIORTH_MUT_VCOS_MAX_F32) {
+                                            sm |= (1u << bbit);
+                                            any_sup = 1;
+                                        }
+                                    }
+                                }
+                                mut_mask[w] = sm;
+                            }
+                        }
+                        const uint32_t bc_old = bc;
                         if (bc < b_sub) {
                             target_slot = bc;
                             bc++;
@@ -2543,20 +2588,38 @@ static int qw4_run_scache_mh_layer(
                             modified = 1;
                         } else {
                             uint32_t min_slot = 0u;
+                            float bs0 = (any_sup && ((mut_mask[0] & 1u) != 0u))
+                                ? scar_core_qw4_biorth_supersede_sal_f32(bsal_h[0]) : bsal_h[0];
                             float min_score = scar_core_qw4_biorth_slot_score_f32(
-                                uloo_h[0], bsal_h[0],
+                                uloo_h[0], bs0,
                                 scar_core_qw4_biorth_age_factor_f32(step_u32, bb_h[0], eng->cfg.sal_decay));
                             for (uint32_t m = 1u; m < b_sub; ++m) {
+                                float bsm = (any_sup && (((mut_mask[m >> 5u] >> (m & 31u)) & 1u) != 0u))
+                                    ? scar_core_qw4_biorth_supersede_sal_f32(bsal_h[m]) : bsal_h[m];
                                 float sc_m = scar_core_qw4_biorth_slot_score_f32(
-                                    uloo_h[m], bsal_h[m],
+                                    uloo_h[m], bsm,
                                     scar_core_qw4_biorth_age_factor_f32(step_u32, bb_h[m], eng->cfg.sal_decay));
                                 if (sc_m < min_score) { min_score = sc_m; min_slot = m; }
                             }
                             if (cand_score > min_score) {
                                 target_slot = min_slot;
-                                displaced_full = 1;
+                                /* Never drain an obsolete superseded slot into .uscar v2 (prevents zombie resurrection!) */
+                                displaced_full = (any_sup && (((mut_mask[min_slot >> 5u] >> (min_slot & 31u)) & 1u) != 0u)) ? 0 : 1;
                                 displaced_score = min_score;
                                 modified = 1;
+                            }
+                        }
+                        if (modified && any_sup) {
+                            for (uint32_t w = 0u; w < SCAR_QW4_BIORTH_BUCKET_MASK_WORDS; ++w) {
+                                uint32_t wm = mut_mask[w];
+                                while (wm != 0u) {
+                                    uint32_t bbit = (uint32_t)__builtin_ctz(wm);
+                                    wm &= (wm - 1u);
+                                    uint32_t m = (w << 5u) + bbit;
+                                    if (m < bc_old && m != target_slot) {
+                                        bsal_h[m] = scar_core_qw4_biorth_supersede_sal_f32(bsal_h[m]);
+                                    }
+                                }
                             }
                         }
                     }
@@ -2905,12 +2968,14 @@ static int qw4_run_scache_mh_layer(
             }
         }
 
-        float p_max = 0.0f;
+        float p_ns = 0.0f;
+        float p_ns_32 = 0.0f;
         const uint32_t cur_slot = (ly->sc_ring_pos == 0u) ? (rl - 1u) : (ly->sc_ring_pos - 1u);
-        for (uint32_t j = 0u; j < rval_tot + sink_cnt; ++j) {
+        for (uint32_t j = 0u; j < rval_tot; ++j) {
             float pr = rprobs[j];
-            if (pr > p_max) p_max = pr;
-            if (pr > 0.0f && j < rval_tot) {
+            if (pr > 0.0f) {
+                p_ns    += pr;
+                p_ns_32 += pr * sqrtf(pr);
                 uint32_t qv = scar_core_qw4_prob_to_q15_u32(pr, q15_unit);
                 const uint32_t gs = (nb >= 2u) ? (uint32_t)active_slots[j] : j;
                 uint32_t ring_age = has_birth
@@ -2926,8 +2991,9 @@ static int qw4_run_scache_mh_layer(
         for (uint32_t bk = 0u; bk < kb; ++bk) {
             for (uint32_t lm = 0u; lm < bcnt_bk[bk]; ++lm) {
                 float pr = rprobs[rval_tot + sink_cnt + m_lin];
-                if (pr > p_max) p_max = pr;
                 if (pr > 0.0f) {
+                    p_ns    += pr;
+                    p_ns_32 += pr * sqrtf(pr);
                     uint32_t qv = scar_core_qw4_prob_to_q15_u32(pr, q15_unit);
                     const uint32_t m_phys = bk * b_sub + lm;
                     uint32_t* dst_ba = &ly->sc_biorth_attn_q15[(size_t)hkv * (size_t)bmax + m_phys];
@@ -2978,9 +3044,9 @@ static int qw4_run_scache_mh_layer(
             yh[c] = scar_clamp_f64_to_f32(acc);
         }
 
-        /* 4b. Epistemic-uncertainty gated W_fast associative gist (silenced on sharp needle/sink hit p_max -> 1) */
+        /* 4b. Sink-excluded Tsallis-1.5 dispersion gated W_fast associative gist (0.0 on sharp needle hit, active on global summary/sink fallback) */
         if (ly->sc_evicted != 0u) {
-            float g_wf = scar_core_qw4_wfast_gate_f32(p_max);
+            float g_wf = scar_core_qw4_wfast_disp_gate_f32(p_ns, p_ns_32);
             if (g_wf > 0.0f) {
                 for (uint32_t bi = 0u; bi < blk_per_h; ++bi) {
                     const uint32_t b = hkv * blk_per_h + bi;
@@ -3583,6 +3649,19 @@ int scar_qw4_cpu_step_token_ex(
                 float zmax_f32 = 0.0f;
                 cap_m8 = scar_top8_cap_margin_zmax_f32(eng->logits_buf, V, &zmax_f32);
                 float gain = scar_core_qw4_adaptive_inv_temp_f32(1.0f, eng->cfg.auto_cap_gain, cap_m8);
+                /* Wave 2J-1b: Pre-cap_gain exact 1-pass Tsallis-1.5 vacuum guard (prevents noise sharpening from masking 0xFFFFFFFFu abstention!). */
+                if (gain != 1.0f && eng->cfg.vacuum_kappa > 0.0f) {
+                    if (eng->cfg.vacuum_kappa > 1.0f) {
+                        gain = 1.0f;
+                    } else {
+                        float sqrt_k = scar_core_tsallis15_vac_sqrt_k_f32(eng->cfg.vacuum_kappa);
+                        double s_vac = 0.0;
+                        for (uint32_t i = 0u; i < V; ++i) {
+                            s_vac += (double)scar_core_tsallis15_vac_term_f32(eng->logits_buf[i], zmax_f32, sqrt_k);
+                        }
+                        if (scar_core_tsallis15_vac_allows_cap_gain_f32((float)s_vac) == 0) gain = 1.0f;
+                    }
+                }
                 if (gain != 1.0f) {
                     double zmax = (double)zmax_f32;
                     for (uint32_t i = 0u; i < V; ++i) {

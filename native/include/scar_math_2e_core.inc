@@ -2981,7 +2981,14 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 #define SCAR_QW4_BIORTH_RECALL_BOOST_F32 0.01f
 #define SCAR_QW4_RING_ATTN_MIN_AGE       16u
 #define SCAR_QW4_Q15_BASE_SCALE_U32      32768u
-#define SCAR_QW4_WF_UNCERT_GAIN_F32      0.08f
+#define SCAR_QW4_WFAST_DISP_GAIN_F32     0.25f
+#define SCAR_TSALLIS15_VAC_SUM_CEIL_F32  (1.0f - 1.0e-5f)
+#define SCAR_QW4_BIORTH_BUCKET_MASK_WORDS ((SCAR_QW4_MAX_BIORTH_BUCKET_SLOTS + 31u) >> 5u)
+#define SCAR_QW4_BIORTH_MUT_MIN_NOPE_DIM 32u
+#define SCAR_QW4_BIORTH_MUT_NOPE_MIN_N2_F32 0.05f
+#define SCAR_QW4_BIORTH_MUT_NOPE_COS_F32 0.94f
+#define SCAR_QW4_BIORTH_MUT_VCOS_MAX_F32 0.80f
+#define SCAR_QW4_BIORTH_MUT_ATTEN_F32    0.25f
 #define SCAR_QW4_SC_META_HDR_LEN         8u
 #define SCAR_QW4_SC_META_PER_KV          4u
 #define SCAR_QW4_SC_META_INNOV_IDX       3u
@@ -3156,10 +3163,66 @@ SCAR_M2E_FN float scar_core_qw4_loo_uniqueness_f32(float inv_gram_diag) {
     return scar_core_clamp_unit_f32(1.0f / SCAR_M2E_SQRTF(inv_gram_diag));
 }
 
-/* Wave L1/2H-2: Quadratic epistemic-uncertainty complement gate for W_fast associative gist (0.0 on sharp needle/sink hit p_max -> 1). */
-SCAR_M2E_FN float scar_core_qw4_wfast_gate_f32(float p_max) {
-    float u = scar_core_clamp_unit_f32(1.0f - scar_core_clamp_unit_f32(p_max));
-    return SCAR_QW4_WF_UNCERT_GAIN_F32 * (u * u);
+/* Wave 2J-1b DRY: Sink-excluded Tsallis-1.5 dispersion gate for W_fast associative gist (zero log()! AGX-FTZ immune).
+ * p_ns = sum_{j not sink} p_j, p_ns_32 = sum_{j not sink} p_j * sqrt(p_j).
+ * Sharp single-needle hit (p_j* -> 1): conc -> 1 -> u_disp -> 0 -> 0.0f (0.0-ULP on NIAH!).
+ * Dispersed context or 100%-sink fallback (p_ns <= 1e-6f >> AGX FTZ 2^-84): u_disp -> 1 -> 0.25f. */
+SCAR_M2E_FN float scar_core_qw4_wfast_disp_gate_f32(float p_ns, float p_ns_32) {
+    if (!scar_core_isfinite_f32(p_ns) || !scar_core_isfinite_f32(p_ns_32)) return 0.0f;
+    float pc = scar_core_clamp_unit_f32(p_ns);
+    if (!(pc > 1.0e-6f)) return SCAR_QW4_WFAST_DISP_GAIN_F32;
+    float p32  = (p_ns_32 > 0.0f) ? p_ns_32 : 0.0f;
+    float den  = pc * SCAR_M2E_SQRTF(pc);
+    float conc = (den > 0.0f && scar_core_isfinite_f32(den)) ? scar_core_clamp_unit_f32(p32 / den) : 0.0f;
+    float u    = scar_core_clamp_unit_f32(1.0f - conc);
+    return SCAR_QW4_WFAST_DISP_GAIN_F32 * (u * u);
+}
+
+/* Wave 2J-1b DRY: Exact 1-pass closed-form Tsallis-1.5 pre-cap_gain epistemic vacuum helpers (28x cheaper than a 2nd bisection!).
+ * Identity: for shifted logits u_i = z_i - zmax <= 0 and kappa in (0, 1], p_max < kappa <=> tau* > -2*sqrt(kappa)
+ * <=> sum_i max(0.5*(z_i - zmax) + sqrt(kappa), 0)^2 > 1.0f. Uses 0.5*z - 0.5*zmax to prevent +-FLT_MAX overflow. */
+SCAR_M2E_FN float scar_core_tsallis15_vac_sqrt_k_f32(float vacuum_kappa) {
+    float vk = scar_core_sanitize_f32(vacuum_kappa);
+    SCAR_M2E_U32 vb = SCAR_M2E_F32_BITS(vk);
+    if ((vb & (SCAR_M2E_U32)0x7FFFFFFFu) == (SCAR_M2E_U32)0u ||
+        (vb & (SCAR_M2E_U32)0x80000000u) != (SCAR_M2E_U32)0u) return 0.0f;
+    if (vk > 1.0f) return 2.0f;
+    return scar_core_signed_sqrt_f32(vk);
+}
+
+SCAR_M2E_FN float scar_core_tsallis15_vac_term_f32(float z, float zmax, float sqrt_k) {
+    if (!scar_core_isfinite_f32(sqrt_k) || !(sqrt_k > 0.0f)) return 0.0f;
+    float u = (0.5f * z - 0.5f * zmax) + sqrt_k;
+    if (!(u > 0.0f)) return 0.0f;
+    if (u > 16.0f) u = 16.0f;
+    return u * u;
+}
+
+SCAR_M2E_FN int scar_core_tsallis15_vac_allows_cap_gain_f32(float s_vac) {
+    return (scar_core_isfinite_f32(s_vac) && s_vac <= SCAR_TSALLIS15_VAC_SUM_CEIL_F32) ? 1 : 0;
+}
+
+SCAR_M2E_FN int scar_core_qw4_biorth_nope_enabled(SCAR_M2E_U32 hd, SCAR_M2E_U32 rot_dim) {
+    return (hd > rot_dim && (hd - rot_dim) >= (SCAR_M2E_U32)SCAR_QW4_BIORTH_MUT_MIN_NOPE_DIM) ? 1 : 0;
+}
+
+/* Wave 2J-1b DRY: AGX-FTZ-immune & overflow-free (up to FLT_MAX) NoPE semantic override test (zero div; 0/0 -> 0, never 1.0!).
+ * Since ku_nope_n2, km_nope_n2 in [0.05, FLT_MAX], sqrtf() in [0.2236, 1.84467e19], and 0.94*sqrt(FLT_MAX)*sqrt(FLT_MAX) = 3.198e38 < FLT_MAX. */
+SCAR_M2E_FN int scar_core_qw4_biorth_nope_cos_hit(float nope_dot, float ku_nope_n2, float km_nope_n2) {
+    if (!scar_core_isfinite_f32(nope_dot) || !scar_core_isfinite_f32(ku_nope_n2) ||
+        !scar_core_isfinite_f32(km_nope_n2)) return 0;
+    if (!(nope_dot > 0.0f) || !(ku_nope_n2 >= SCAR_QW4_BIORTH_MUT_NOPE_MIN_N2_F32) ||
+        !(km_nope_n2 >= SCAR_QW4_BIORTH_MUT_NOPE_MIN_N2_F32)) return 0;
+    float rhs = (SCAR_QW4_BIORTH_MUT_NOPE_COS_F32 * SCAR_M2E_SQRTF(ku_nope_n2)) * SCAR_M2E_SQRTF(km_nope_n2);
+    return (nope_dot >= rhs) ? 1 : 0;
+}
+
+/* Wave 2J-1b DRY: Sanitized temporal-override salience attenuation (exact 2^-2 = 0.25x, clamped to SAL_CAP). */
+SCAR_M2E_FN float scar_core_qw4_biorth_supersede_sal_f32(float bsal_old) {
+    float s = scar_core_sanitize_f32(bsal_old);
+    if (!(s > 0.0f)) return 0.0f;
+    if (s > SCAR_QW4_BIORTH_SAL_CAP_F32) s = SCAR_QW4_BIORTH_SAL_CAP_F32;
+    return s * SCAR_QW4_BIORTH_MUT_ATTEN_F32;
 }
 
 /* Wave L1: Rank-aware Biorth Gram ridge (guards FP32 Cholesky when bcnt > head_dim; identical in C99 & Metal). */

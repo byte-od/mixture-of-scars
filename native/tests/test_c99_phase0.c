@@ -12218,13 +12218,50 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
                        scar_core_qw4_loo_uniqueness_f32(0.0f) == 0.0f &&
                        scar_core_qw4_loo_uniqueness_f32(1.0f) == 1.0f &&
                        scar_core_qw4_loo_uniqueness_f32(4.0f) == 0.5f &&
-                       scar_core_qw4_wfast_gate_f32(1.0f) == 0.0f &&
-                       scar_core_qw4_wfast_gate_f32(0.0f) > 0.07f &&
-                       fabsf(scar_core_qw4_wfast_gate_f32(0.5f) - 0.02f) < 1.0e-6f &&
+                       /* Wave 2J-1b: Sink-excluded Tsallis-1.5 dispersion W_fast gate (zero log(), AGX-FTZ immune) */
+                       scar_core_qw4_wfast_disp_gate_f32(1.0f, 1.0f) == 0.0f &&
+                       scar_core_qw4_wfast_disp_gate_f32(1.0f, 1.0001f) == 0.0f &&
+                       scar_core_qw4_wfast_disp_gate_f32(0.0f, 0.0f) == SCAR_QW4_WFAST_DISP_GAIN_F32 &&
+                       scar_core_qw4_wfast_disp_gate_f32(-0.0f, 0.0f) == SCAR_QW4_WFAST_DISP_GAIN_F32 &&
+                       scar_core_qw4_wfast_disp_gate_f32(1.0e-42f, 0.0f) == SCAR_QW4_WFAST_DISP_GAIN_F32 &&
+                       scar_core_qw4_wfast_disp_gate_f32((float)NAN, 0.5f) == 0.0f &&
+                       scar_core_qw4_wfast_disp_gate_f32((float)INFINITY, 0.5f) == 0.0f &&
+                       fabsf(scar_core_qw4_wfast_disp_gate_f32(1.0f, 0.25f) - (SCAR_QW4_WFAST_DISP_GAIN_F32 * 0.5625f)) < 1.0e-6f &&
+                       /* Wave 2J-1b: 1-pass pre-cap_gain Tsallis-1.5 epistemic vacuum helpers (FLT_MAX/NaN safe) */
+                       scar_core_tsallis15_vac_sqrt_k_f32(0.0f) == 0.0f &&
+                       scar_core_tsallis15_vac_sqrt_k_f32(-0.5f) == 0.0f &&
+                       scar_core_tsallis15_vac_sqrt_k_f32((float)NAN) == 0.0f &&
+                       scar_core_tsallis15_vac_sqrt_k_f32(1.0e-42f) > 0.0f &&
+                       scar_core_tsallis15_vac_sqrt_k_f32(1.5f) == 2.0f &&
+                       fabsf(scar_core_tsallis15_vac_sqrt_k_f32(0.25f) - 0.5f) < 1.0e-6f &&
+                       fabsf(scar_core_tsallis15_vac_term_f32(10.0f, 10.0f, 0.5f) - 0.25f) < 1.0e-6f &&
+                       scar_core_tsallis15_vac_term_f32(-FLT_MAX, FLT_MAX, 0.5f) == 0.0f &&
+                       scar_core_tsallis15_vac_term_f32(FLT_MAX, -FLT_MAX, 0.5f) == 256.0f &&
+                       scar_core_tsallis15_vac_term_f32((float)NAN, 0.0f, 0.5f) == 0.0f &&
+                       scar_core_tsallis15_vac_term_f32(0.0f, 0.0f, (float)NAN) == 0.0f &&
+                       scar_core_tsallis15_vac_allows_cap_gain_f32(0.9999f) == 1 &&
+                       scar_core_tsallis15_vac_allows_cap_gain_f32(1.0f) == 0 &&
+                       scar_core_tsallis15_vac_allows_cap_gain_f32((float)NAN) == 0 &&
+                       scar_core_tsallis15_vac_allows_cap_gain_f32((float)INFINITY) == 0 &&
+                       /* Wave 2J-1b: Phase-0 NoPE temporal override helpers (0/0 -> 0, FLT_MAX safe, exact 0.25x atten) */
+                       scar_core_qw4_biorth_nope_enabled(64u, 64u) == 0 &&
+                       scar_core_qw4_biorth_nope_enabled(32u, 64u) == 0 &&
+                       scar_core_qw4_biorth_nope_enabled(64u, 32u) == 1 &&
+                       scar_core_qw4_biorth_nope_cos_hit(0.0f, 0.0f, 0.0f) == 0 &&
+                       scar_core_qw4_biorth_nope_cos_hit(0.04f, 0.04f, 0.04f) == 0 &&
+                       scar_core_qw4_biorth_nope_cos_hit(0.50f, 0.50f, 0.50f) == 1 &&
+                       scar_core_qw4_biorth_nope_cos_hit(0.46f, 0.50f, 0.50f) == 0 &&
+                       scar_core_qw4_biorth_nope_cos_hit(1.0e20f, 1.0e25f, 1.0e25f) == 0 &&
+                       scar_core_qw4_biorth_nope_cos_hit(FLT_MAX, FLT_MAX, FLT_MAX) == 1 &&
+                       scar_core_qw4_biorth_nope_cos_hit((float)NAN, 0.5f, 0.5f) == 0 &&
+                       scar_core_qw4_biorth_supersede_sal_f32(1.2f) == 0.30f &&
+                       scar_core_qw4_biorth_supersede_sal_f32(5.0f) == (SCAR_QW4_BIORTH_SAL_CAP_F32 * 0.25f) &&
+                       scar_core_qw4_biorth_supersede_sal_f32((float)NAN) == 0.0f &&
+                       scar_core_qw4_biorth_supersede_sal_f32(-1.0f) == 0.0f &&
                        scar_core_qw4_biorth_ridge_f32(128u, 64u) > SCAR_BIORTH_LAMBDA_DEFAULT_F32 &&
                        scar_core_qw4_sc_meta_len(2u) == 16u &&
                        scar_core_qw4_sc_meta_len(0x40000000u) == 0u,
-                       "Gate 29 L1: Wave L1 helper contracts & IEEE-754 extremes failed");
+                       "Gate 29 L1: Wave L1 + 2J-1b helper contracts & IEEE-754 extremes failed");
             ScarQw4EngineConfig c_bad, c_val;
             scar_qw4_default_engine_config(&c_bad);
             c_bad.sink_len = SCAR_QW4_MAX_SINK_LEN + 1u;
