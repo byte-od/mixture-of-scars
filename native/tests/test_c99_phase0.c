@@ -12258,10 +12258,25 @@ static int test_gate29_marco3_qw4_c99_engine_and_cli(void) {
                        scar_core_qw4_biorth_supersede_sal_f32(5.0f) == (SCAR_QW4_BIORTH_SAL_CAP_F32 * 0.25f) &&
                        scar_core_qw4_biorth_supersede_sal_f32((float)NAN) == 0.0f &&
                        scar_core_qw4_biorth_supersede_sal_f32(-1.0f) == 0.0f &&
+                       scar_core_qw4_sgm_holder_fail_f32(1.0f, 2.0f, 0.0f) == 0 &&
+                       scar_core_qw4_sgm_holder_fail_f32(-0.0f, 0.0f, 1.0e-5f) == 0 &&
+                       scar_core_qw4_sgm_holder_fail_f32(1.0f, 0.0f, 1.0e-5f) == 1 &&
+                       scar_core_qw4_sgm_holder_fail_f32(0.0f, 1.0f, 1.0e-20f) == 1 &&
+                       scar_core_qw4_sgm_holder_fail_f32(1.0e-42f, 1.0f, 1.0e-42f) == 1 &&
+                       scar_core_qw4_sgm_holder_fail_f32(1.0f, -1.0e-42f, 1.0e-10f) == 1 &&
+                       scar_core_qw4_sgm_holder_fail_f32(1.0f, 1.0f, -1.0e-42f) == 1 &&
+                       scar_core_qw4_sgm_holder_fail_f32((float)NAN, 0.0f, 0.0f) == 1 &&
+                       scar_core_qw4_sgm_holder_fail_f32(1.0f, (float)INFINITY, 0.0f) == 1 &&
+                       scar_core_qw4_sgm_holder_fail_f32(FLT_MAX, FLT_MAX, 1.0e10f) == 1 &&
+                       scar_core_qw4_sgm_holder_fail_f32(scar_bits_to_f32(SCAR_QW4_SGM_HOLDER_MIN_ABS_BITS - 1u), 1.0f, 1.0e-38f) == 1 &&
+                       scar_core_qw4_sgm_holder_fail_f32(scar_bits_to_f32(SCAR_QW4_SGM_HOLDER_MIN_ABS_BITS), 1.0f, 1.0e-38f) == 0 &&
+                       scar_core_qw4_sgm_holder_fail_f32(1.0f, 1.0f, SCAR_QW4_SGM_HOLDER_REL_TOL_F32 * 0.99f) == 0 &&
+                       scar_core_qw4_sgm_holder_fail_f32(1.0f, 1.0f, SCAR_QW4_SGM_HOLDER_REL_TOL_F32 * 1.01f) == 1 &&
+                       scar_core_qw4_sgm_holder_fail_f32(260.0f * ldexpf(1.0f, -24), 1.0f, 0.5f * ldexpf(1.0f, -24)) == 1 &&
                        scar_core_qw4_biorth_ridge_f32(128u, 64u) > SCAR_BIORTH_LAMBDA_DEFAULT_F32 &&
                        scar_core_qw4_sc_meta_len(2u) == 16u &&
                        scar_core_qw4_sc_meta_len(0x40000000u) == 0u,
-                       "Gate 29 L1: Wave L1 + 2J-1b helper contracts & IEEE-754 extremes failed");
+                       "Gate 29 L1: Wave L1 + 2J-1b + 2J-2 helper contracts & IEEE-754 extremes failed");
             ScarQw4EngineConfig c_bad, c_val;
             scar_qw4_default_engine_config(&c_bad);
             c_bad.sink_len = SCAR_QW4_MAX_SINK_LEN + 1u;

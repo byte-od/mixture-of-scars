@@ -2940,13 +2940,19 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 #define SCAR_QW4_RAW_GEMM_TM             8u
 #define SCAR_QW4_GEMV_ROWS_PER_TG        8u
 #define SCAR_QW4_GEMM_ROWS_PER_TG        4u
-/* Stage 2F-2: Apple7+ simdgroup_matrix<half,8,8> SRAM-tiled prefill GEMM constants (4 SGs x 16x16 = 32x32/TG). */
-#define SCAR_QW4_SGM_TM                 32u
-#define SCAR_QW4_SGM_ROWS_PER_TG        32u
+/* Stage 2F-2 / Wave 2J-2: Apple7+ simdgroup_matrix<half,8,8> SRAM-tiled prefill GEMM constants.
+ * i4_sgm: 64x64 (4 SGs x 32x32 when t_cnt>32, 4x1 16x32 half-skip when t_cnt<=32, ~18.8 KiB <= 32 KiB).
+ * raw_f16_sgm: 32x32 x K_STEP=64 (4 SGs x 16x16, ~9.5 KiB <= 16 KiB, preserving 32 TGs on hc_down [256x8192]). */
+#define SCAR_QW4_SGM_TM                  64u
+#define SCAR_QW4_SGM_ROWS_PER_TG         64u
+#define SCAR_QW4_SGM_RAW_TM              32u
+#define SCAR_QW4_SGM_RAW_ROWS_PER_TG     32u
 #define SCAR_QW4_SGM_RAW_MIN_ROWS        8u
 #define SCAR_QW4_SGM_MAX_EXP_SPAN        8
 #define SCAR_QW4_SGM_F16_SCALE_EXP_MIN   1u /* 2^-14: since |q|>=1, |q*bs|>=2^-14 (strictly normal FP16) */
 #define SCAR_QW4_SGM_F16_SCALE_EXP_MAX  26u /* 2^+11 (<2^12): guarantees |8*bs| < 32768 < 65504 (zero FP16 overflow) */
+#define SCAR_QW4_SGM_HOLDER_REL_TOL_F32  5.0e-4f    /* ~2^-11 FP16 half-ULP: < 1e-3 Gate 27x bound, catches [2^-10, 260.5*2^-33] */
+#define SCAR_QW4_SGM_HOLDER_MIN_ABS_BITS 0x08800000u /* 2^-110: tol * 2^-110 > 2^-121 >> 2^-126 (100% AGX FTZ-immune) */
 /* Stage 2F-3 / Wave 2I-3: Cross-microbatch MoE grouping & double-buffered LayerMoESlab streaming thresholds. */
 #define SCAR_QW4_MOE_GROUP_MAX_BATCH   2048u
 #define SCAR_QW4_MOE_GROUP_MAX_ASSIGN  (SCAR_QW4_MOE_GROUP_MAX_BATCH * SCAR_MOE_MAX_TOPK)
@@ -4440,4 +4446,32 @@ SCAR_M2E_FN void scar_core_qw4_deltanet_gates_f32(
     float rate = scar_core_c1_exp_rate_f32(al) * sp;
     *out_alpha = scar_core_c1_decay_f32(rate);
     *out_beta  = scar_core_c1_logistic_f32(scar_core_sanitize_f32(b_raw_v));
+}
+
+/* Wave 2J-2: Per-cell Law-7 Holder sub-half guard shared by Metal SGM GEMMs, C99 tests & future CUDA WMMA.
+ * 100% IEEE-754 bit-level fail-closed & AGX-FTZ-immune:
+ *   - Rejects (returns 1) any NaN/Inf or negative non-zero row_max_w/sub_a (incl. -1e-42f).
+ *   - Accepts (returns 0) exact zero sub_a or all-zero weight row with raw_v == +-0.0f.
+ *   - Rejects |raw_v| < 2^-110 (catches +-0.0f, subnormals, [1.0,1e-10], [1e30,1e-16], [1e20,1e-20] and prevents FTZ on rhs).
+ *   - Since |raw_v| >= 2^-110 => rhs >= 2^-121 (normal, finite), lhs underflow (< 2^-126) is mathematically < rhs and lhs Inf fails closed. */
+SCAR_M2E_FN int scar_core_qw4_sgm_holder_fail_f32(float raw_v, float row_max_w, float sub_a) {
+    SCAR_M2E_U32 raw_u  = SCAR_M2E_F32_BITS(raw_v);
+    SCAR_M2E_U32 raw_ax = raw_u & (SCAR_M2E_U32)0x7FFFFFFFu;
+    SCAR_M2E_U32 w_u    = SCAR_M2E_F32_BITS(row_max_w);
+    SCAR_M2E_U32 w_ax   = w_u & (SCAR_M2E_U32)0x7FFFFFFFu;
+    SCAR_M2E_U32 s_u    = SCAR_M2E_F32_BITS(sub_a);
+    SCAR_M2E_U32 s_ax   = s_u & (SCAR_M2E_U32)0x7FFFFFFFu;
+    if (raw_ax >= (SCAR_M2E_U32)0x7F800000u ||
+        w_ax   >= (SCAR_M2E_U32)0x7F800000u ||
+        s_ax   >= (SCAR_M2E_U32)0x7F800000u ||
+        w_u    >  (SCAR_M2E_U32)0x80000000u ||
+        s_u    >  (SCAR_M2E_U32)0x80000000u) {
+        return 1;
+    }
+    if (s_ax == (SCAR_M2E_U32)0u) return 0;
+    if (w_ax == (SCAR_M2E_U32)0u) return (raw_ax == (SCAR_M2E_U32)0u) ? 0 : 1;
+    if (raw_ax < (SCAR_M2E_U32)SCAR_QW4_SGM_HOLDER_MIN_ABS_BITS) return 1;
+    float lhs = row_max_w * sub_a;
+    float rhs = SCAR_QW4_SGM_HOLDER_REL_TOL_F32 * scar_core_abs_f32(raw_v);
+    return (!scar_core_isfinite_f32(lhs) || lhs > rhs) ? 1 : 0;
 }

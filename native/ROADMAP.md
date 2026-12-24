@@ -427,7 +427,7 @@
 
 ---
 
-## 30. Onda de Fronteira PoC & Transferência 1:1 para Titan Soberano (`Onda 2J` — Em Andamento: Onda 1 `2J-1a` + `2J-1b` CONCLUÍDAS & VALIDADAS AO VIVO, `4/4 CLEAN_ZERO_BUGS`)
+## 30. Onda de Fronteira PoC & Transferência 1:1 para Titan Soberano (`Onda 2J` — Em Andamento: Ondas 1 `2J-1a`/`2J-1b` + Onda 2 `2J-2` CONCLUÍDAS & VALIDADAS AO VIVO, `4/4 CLEAN_ZERO_BUGS`)
 
 > **Validação Prévia de Inteligência Real (Anti-NIAH, `5fc9a81`):** antes de abrir a Onda `2J`, o motor `Qwen4-35B-SCache` foi submetido a bateria adversária real além de NIAH: **H2H BF16 Logits** (`Top-1000 cos = 0,9668`, `Full-Vocab cos = 0,8818`, `4/4 Top-1`), **Multi-Hop 12,2K + Emenda Temporal** (PASS), **Caça a Bug C11 em Codebase 11,6K** (PASS) e **Recusa Epistêmica 5K** (PASS). Toda melhoria da Onda `2J` é projetada em **DRY-First** para transferir 1:1 ao **Titan Soberano (`SCARFD10`, `CUDA 80GB`)**.
 
@@ -443,8 +443,19 @@
     - **5K Recusa Epistêmica (`t4b_epistemic_4k`, `--auto-cap-gain 1.5`, `4096/64`):** PASS perfeito, **`44,96 tok/s`** (`112,0 s`), **`Peak RSS = 2,83 GiB`**, `lru_slots = 1.428`;
     - **16K NIAH (`16.413` tok, `8192/128`):** **`MND-8834-SIERRA` 100% HIT**, **`41,37 tok/s`** (`396,7 s`, **`+10,0%` / `-39,6 s`** vs `2I-3`, **`+31,8%` / `-126,1 s`** vs `2H-2`), **`Peak RSS = 3,135 GiB`** (**`-980 MiB`** vs `2I-3`), `lru_slots = 1.354`, `peak footprint = 4,107 GiB`.
 
-- **Próximas Ondas Planejadas (`2J-2` .. `2J-4`, aguardando priorização):**
-  - **Onda 2 (`2J-2`):** `Flash-Tsallis-1.5` fundindo `6p + 6c_chunk` (elimina escrita/leitura de `d_sc_pre_scores`) + `64×64` SGM `INT4/E8/D4` (dobrando intensidade aritmética no prefill MoE).
+- **Onda 2 (`2J-2`) — Reorientada por Raio-X Empírico de Silício (CONCLUÍDA — `4/4 CLEAN_ZERO_BUGS` em R2, Gates `29 L1` & `27ah`):**
+  - **Descoberta do Raio-X GPU em Layer 0 (`S = 1024`, Apple M2 16 GB):** `6p + 6c_chunk` (`Flash-Tsallis-1.5`) custavam apenas `2,50 ms/tok` (`10,3%` em 16K), enquanto **`hc_down [256×8192] + hc_up [8192×256]` (`k_qw4_raw_f16_gemm_sgm`) consumiam `283,19 ms/L0` (`11,06 ms/tok` = `60,0%` do 35B!)** por queda espúria em lote para o `Step C` serial (`extra_cold |= 1<<t_l` sob `1.0e-4f`, `5,49×` mais lento que ativações limpas!) e `INT4_BLK64 SGM` (`32×32`) relia pesos `2×` com `1,53×–1,67×` de penalidade.
+  - **Implementação DRY-First (`scar_math_2e_core.inc` + `scar_infer_shaders.metal` + `scar_qw4_metal.mm`, `0` crescimento ABI, `SCAR_MSL_ENABLE_SGM=0` `70` funções):**
+    1. `scar_core_qw4_sgm_holder_fail_f32` (`SCAR_QW4_SGM_HOLDER_REL_TOL_F32 = 5.0e-4f`, piso `2^-110` AGX-FTZ-imune, bit-level fail-closed);
+    2. `k_qw4_raw_f16_gemm_sgm` `32×32 × K_STEP=64` (`SCAR_QW4_SGM_RAW_{TM,ROWS_PER_TG} = 32u`, `9,52 KiB <= 16 KiB`, `OUT_STRIDE=36`, Step A branchless `max_ax` + guarda AGX-DAZ `any_sub`, `ushort4`/`float4` Law-8 + `half4` SRAM, `loc_wmax_u` inteiro pós-loop, epílogo 1-pass coalescido + Step C per-cell `2^E` sem `s_row_cold` SRAM);
+    3. `k_qw4_block_gemm_i4_sgm` `64×64 × K_STEP=64` (`SCAR_QW4_SGM_{TM,ROWS_PER_TG} = 64u`, `18,80 KiB <= 32 KiB`, `OUT_STRIDE=68`, `msl_qw4_sgm_{mma_step,store}<MR,MT>` com streaming de `ma`, `4×1` half-skip `t_cnt<=32` vs `2×2`, `if (has_hi_t)` hoistado fora de `k<64`, `deq` hoistado `32×` menos leituras globais, epílogo 1-pass coalescido + Step C per-cell `2^E` e `k_qw4_moe_group_sort` `chunk_tm=64`).
+  - **Resultados Ao Vivo Validados (`Qwen4-35B-A3B INT4 T2 + Engram`, Apple M2 16 GB, `delta_bytes = 0`, `0 swaps`):**
+    - **H2H BF16 Logits (`4 × 248.320`):** **`mean_top1000_cos = 0,967076`** (acima de `0,966732` da `2J-1b`!), **`4/4 Top-1 MATCH`**, `Peak RSS = 3,33 GiB`;
+    - **`bench-prefill 2048` (`16/1`):** `49,25 -> 62,87 tok/s` (`41,58 -> 32,58 s`, **`+27,7%`**), `Peak RSS = 2,82 GiB`;
+    - **4K NIAH (`4.066` tok, `4096/64`):** **`BRZ-4192-KILO` 100% HIT**, `44,71 -> 80,53 tok/s` (`90,9 -> 50,49 s`, **`+80,1%` / `1,80×`**!), `Peak RSS = 2,94 GiB`;
+    - **16K NIAH (`16.413` tok, `8192/128`):** **`MND-8834-SIERRA` 100% HIT**, **`41,37 -> 70,19 tok/s`** (`396,7 -> 233,83 s = 3m53s`, **`+69,7%` / `-2m43s`** vs `2J-1b`, **`+123,5%` / `2,24×`** vs `2H-2`!), **`Peak RSS = 3,114 GiB`**, `peak footprint = 4,107 GiB`.
+
+- **Próximas Ondas Planejadas (`2J-3` .. `2J-4`, aguardando priorização):**
   - **Onda 3 (`2J-3`):** Aceleração de Decode Especulativo Soberano `Componente 11 (VirtualGhostJumpDelta)` + `Componente 12 (Suffix Automaton LCS)` em `K = 4..8` tokens/passo sem modelo auxiliar externo.
   - **Onda 4 (`2J-4`):** Conversão/Calibração `E8-MultiShell + 2-bit` / `Compact 6,5 GiB` Zero-SSD (`100%` residente em RAM em Mac 16 GB $\to$ salto estrutural de decode `3,5 -> 15–25+ tok/s`).
 

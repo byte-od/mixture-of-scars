@@ -1599,8 +1599,8 @@ static void qw4_encode_raw_f16_gemm(
     ep.aux0       = (use_alpha ? 1u : 0u) | (use_vec4 ? 2u : 0u);
     ep.aux1       = (y_stride > 0u) ? y_stride : w.rows;
     ep.alpha      = alpha;
-    const uint32_t row_tgs    = qw4_row_tgs(w.rows, use_sgm ? SCAR_QW4_SGM_ROWS_PER_TG : SCAR_QW4_GEMM_ROWS_PER_TG);
-    const uint32_t chunk_tm   = use_sgm ? (uint32_t)SCAR_QW4_SGM_TM : (uint32_t)SCAR_QW4_RAW_GEMM_TM;
+    const uint32_t row_tgs    = qw4_row_tgs(w.rows, use_sgm ? SCAR_QW4_SGM_RAW_ROWS_PER_TG : SCAR_QW4_GEMM_ROWS_PER_TG);
+    const uint32_t chunk_tm   = use_sgm ? (uint32_t)SCAR_QW4_SGM_RAW_TM : (uint32_t)SCAR_QW4_RAW_GEMM_TM;
     const uint32_t num_chunks = (batch_size + chunk_tm - 1u) / chunk_tm;
     [enc setComputePipelineState:(use_sgm ? eng->pso_raw_f16_gemm_sgm : eng->pso_raw_f16_gemm)];
     [enc setBuffer:w.buf offset:w.rel_off atIndex:0];

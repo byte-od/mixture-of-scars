@@ -1,6 +1,6 @@
 # Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`/`SCARQW4P`), `Safetensors` & `ScarJsonCursor`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`126` Estado 1 + `9` Estado 2 = `135` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`131` Estado 1 + `9` Estado 2 = `140` símbolos (`0` Estado 3)**
 
 ## Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`/`SCARQW4P`), `Safetensors` & `ScarJsonCursor`
 
@@ -17,8 +17,13 @@
 | `SCAR_QW4_RAW_GEMM_TM` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura de micro-tile de tokens `8u` para `k_qw4_raw_f16_gemm` Wave B1/B2 (`scar_infer_shaders.metal` + `scar_qw4_metal.mm` + testes) |
 | `SCAR_QW4_GEMV_ROWS_PER_TG` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura canônica `8u` linhas/TG (`2` linhas/SIMDgroup) para `k_qw4_block_gemv` e `k_qw4_raw_f16_gemv` (Wave B2, MSL + host + testes) |
 | `SCAR_QW4_GEMM_ROWS_PER_TG` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura canônica `4u` linhas/TG (`1` linha/SIMDgroup) para `k_qw4_block_gemm` e `k_qw4_raw_f16_gemm` (Wave B2, MSL + host + testes) |
-| `SCAR_QW4_SGM_TM` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura de tile `32u` tokens/TG dos kernels `simdgroup_matrix` (`k_qw4_block_gemm_i4_sgm`, `k_qw4_raw_f16_gemm_sgm`, `k_qw4_moe_group_sort`, `scar_qw4_metal.mm`, Gate 27x, Wave 2F-2) |
-| `SCAR_QW4_SGM_ROWS_PER_TG` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura `32u` linhas/TG (`4` SGs × `16x16`) dos kernels `simdgroup_matrix` (`scar_infer_shaders.metal`, `scar_qw4_metal.mm`, Gate 27x, Wave 2F-2) |
+| `SCAR_QW4_SGM_TM` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura de tile `64u` tokens/TG do kernel `k_qw4_block_gemm_i4_sgm` e `k_qw4_moe_group_sort` (`scar_qw4_metal.mm`, Gates 27x/27y/27ae/27ah, Wave 2F-2/2J-2) |
+| `SCAR_QW4_SGM_ROWS_PER_TG` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura `64u` linhas/TG (`4` SGs × `32x32` ou `4×1` `16x32` half-skip) de `k_qw4_block_gemm_i4_sgm` (`scar_infer_shaders.metal`, `scar_qw4_metal.mm`, Gates 27x/27ah, Wave 2F-2/2J-2) |
+| `SCAR_QW4_SGM_RAW_TM` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura de tile `32u` tokens/TG de `k_qw4_raw_f16_gemm_sgm` (`scar_infer_shaders.metal`, `scar_qw4_metal.mm`, Gates 27x/27ah, Wave 2J-2) |
+| `SCAR_QW4_SGM_RAW_ROWS_PER_TG` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura `32u` linhas/TG (`4` SGs × `16x16`, `<= 16 KiB` SRAM) de `k_qw4_raw_f16_gemm_sgm` preservando `32` TGs em `hc_down [256×8192]` (`scar_infer_shaders.metal`, `scar_qw4_metal.mm`, Gates 27x/27ah, Wave 2J-2) |
+| `SCAR_QW4_SGM_HOLDER_REL_TOL_F32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Tolerância relativa `5.0e-4f` (~meio-ULP FP16 `< 1e-3` Gate 27x) da guarda Hölder por célula (`scar_core_qw4_sgm_holder_fail_f32` + Gate 29 L1, Wave 2J-2) |
+| `SCAR_QW4_SGM_HOLDER_MIN_ABS_BITS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso `0x08800000u` (`2^-110`, FTZ-imune em Apple AGX) de `|raw_v|` na guarda Hölder por célula (`scar_core_qw4_sgm_holder_fail_f32` + Gate 29 L1, Wave 2J-2) |
+| `scar_core_qw4_sgm_holder_fail_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Guarda Hölder Law-7 por célula bit-level FTZ-imune (NaN/Inf/negativo/`±0.0`/subnormal/overflow) compartilhada por `k_qw4_block_gemm_i4_sgm`, `k_qw4_raw_f16_gemm_sgm` e Gate 29 L1 (Wave 2J-2) |
 | `SCAR_QW4_MOE_MAX_ASSIGN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Capacidade fixa `1024u` (`128 * 8`) de atribuições MoE por lote (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |
 | `SCAR_QW4_MOE_SORT_EID_SHIFT` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Deslocamento `10u` (`log2(SCAR_QW4_MOE_MAX_ASSIGN)`) para empacotamento `(eid << 10) \| (b << 3) \| k` em `k_qw4_moe_group_sort` + `static_assert` em `scar_qw4_metal.mm` (Wave B2) |
 | `SCAR_QW4_MOE_IND_PREP_GU` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Índice indireto `0u` de `k_qw4_gemv_prep_tiles` MoE `gate_up` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`) |

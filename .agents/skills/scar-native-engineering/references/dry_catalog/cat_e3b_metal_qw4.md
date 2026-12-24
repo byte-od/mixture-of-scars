@@ -1,6 +1,6 @@
 # Categoria E3b — Shaders Qw4 `Apple Metal MSL` & Motor `scar_qw4_metal.mm` (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3b`** · **`60` Estado 1 + `57` Estado 2 = `117` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3b`** · **`61` Estado 1 + `57` Estado 2 = `118` símbolos (`0` Estado 3)**
 
 ## Categoria E3b — Shaders Qw4 `Apple Metal MSL` & Motor `scar_qw4_metal.mm` (`src/metal/*`)
 
@@ -40,9 +40,10 @@
 | `msl_qw4_resolve_gemm_chunk` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Resolvedor único de chunk/slot `ep.mode 0/1/2` (`k_qw4_block_gemm` + `k_qw4_block_gemm_i4_sgm`, Wave 2F-2) |
 | `msl_qw4_col_spike_term_2e` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Acumulador `2^E` `COL_SPIKE_FP16` (`k_qw4_block_gemm` + `k_qw4_block_gemm_i4_sgm` hot/cold, Wave 2F-2) |
 | `msl_qw4_raw_f16_row_exact_2e` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Dot SIMD32 `2^E` exato FP16 bruto (`k_qw4_raw_f16_gemm` + `k_qw4_raw_f16_gemm_sgm` cold, Wave 2F-2) |
-| `msl_qw4_sgm_mma_step_16x16` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Micro-step `4-SG 16x16` `simdgroup_matrix` com strides `(a_stride, b_stride)` (`i4_sgm` + `raw_f16_gemm_sgm` + `6p`, Wave 2F-2/2I-1/2I-2) |
-| `msl_qw4_sgm_subhalf_err` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Erro exato sub-half pré-scale FTZ-imune hoisted acima de `SCAR_MSL_ENABLE_SGM` (`i4_sgm` + `raw_f16_gemm_sgm` + `SCACHE_PREP_Q_SO2` + `6p`, Wave 2F-2/2I-2) |
-| `msl_qw4_sgm_store_16x16` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Store SRAM `4-SG 16x16` `simdgroup_float8x8` (`i4_sgm` + `raw_f16_gemm_sgm`, Wave 2F-2) |
+| `msl_qw4_sgm_mma_step` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template único `<MR, MT, MR_CAP, MT_CAP>` micro-step `simdgroup_matrix` com streaming de `ma` (`MT+1` regs; `<2,2>` em `raw_f16_gemm_sgm` + `6p`, `<2,4,4,4>`/`<4,4,4,4>` em `i4_sgm`, Wave 2F-2/2J-2) |
+| `msl_qw4_sgm_subhalf_err` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Erro exato sub-half pré-scale FTZ-imune hoisted acima de `SCAR_MSL_ENABLE_SGM` (`msl_qw4_sgm_subhalf_err4` + `raw_f16_gemm_sgm` + `SCACHE_PREP_Q_SO2` + `6p`, Wave 2F-2/2I-2/2J-2) |
+| `msl_qw4_sgm_subhalf_err4` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Acumulador vetorial 4-lanes de erro sub-half hoisted acima de `SCAR_MSL_ENABLE_SGM` (`k_qw4_block_gemm_i4_sgm` + `k_qw4_raw_f16_gemm_sgm` `use_vec4`, Wave 2J-2) |
+| `msl_qw4_sgm_store` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template único `<MR, MT, MR_CAP, MT_CAP>` store SRAM `simdgroup_float8x8` (`<2,2>` em `raw_f16_gemm_sgm` + `6p`, `<2,4,4,4>`/`<4,4,4,4>` em `i4_sgm`, Wave 2F-2/2J-2) |
 | `msl_qw4_engram_fuse_stream` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Helper único por stream PLE/Engram (RMS + dot `2^E` + porta $C^1$ + `norm_conv`) compartilhado por `B <= 1` e `B > 1` em `k_qw4_engram_fuse` (Wave 2H-1) |
 | `msl_qw4_scache_add_q15_slot` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Helper único de reforço Q15 não-local (`Ring` + `Biorth`) compartilhado pelos caminhos registrador e denso em `k_qw4_scache_mh_recall` (Wave 2H-1) |
 | `msl_qw4_scache_accum_cand_tile` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Helper único de acumulação V em tiles de 64 com máscara Law-7 `2^E` compartilhado em `k_qw4_scache_mh_recall` (Wave 2H-1) |
@@ -94,8 +95,8 @@
 | `k_qw4_raw_f16_gemm` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel Wave C/B2 `4 rows x TM=8 tokens/TG` FP16 bruto com bitmask `x_norm_mask` por token e `y_stride`, ligado em `scar_qw4_metal.mm`) |
 | `k_qw4_moe_group_sort` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel Wave C/B2/2F-3/2I-3 `8 KiB` SRAM: counting sort determinístico `E<=1024 B<=2048 A<=16384` zero-div `(b,k)` + bitonic fallback `E>1024 B<=128` + `ScarGpuIndirectArgs[7]`, ligado em `scar_qw4_metal.mm`) |
 | `k_qw4_deltanet_recur_batch` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel Wave 2G-1 `Gated DeltaNet` em lote `B <= 128` residente em registradores `SIMD-16/32` `V_TILE=8/4` via `msl_qw4_dn_recur_batch_reg`, `1 KiB` SRAM, `0` barreiras no loop `b`, ligado em `scar_qw4_metal.mm`) |
-| `k_qw4_block_gemm_i4_sgm` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel Apple7+ `simdgroup_matrix 32x32` `INT4_BLK64` + Hölder + fallback `2^E`, Wave 2F-2) |
-| `k_qw4_raw_f16_gemm_sgm` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel Apple7+ `simdgroup_matrix 32x32` FP16 bruto + `2^E` + Hölder + fallback `2^E`, Wave 2F-2) |
+| `k_qw4_block_gemm_i4_sgm` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel Apple7+ `simdgroup_matrix 64x64` `INT4_BLK64` com `4x1` half-skip `t_cnt<=32`, `OUT_STRIDE=68`, epílogo 1-pass coalescido + Hölder por célula + Step C `2^E`, `18.8 KiB`, Wave 2F-2/2J-2) |
+| `k_qw4_raw_f16_gemm_sgm` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (kernel Apple7+ `simdgroup_matrix 32x32 x K_STEP=64` FP16 bruto `ushort4`/`float4` Law-8, Step A branchless `max_ax`, `OUT_STRIDE=36`, epílogo 1-pass coalescido + Hölder por célula + Step C `2^E`, `9.5 KiB <= 16 KiB`, Wave 2F-2/2J-2) |
 | `msl_qw4_biorth_woodbury_update` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (atualização incremental slim Schur–Woodbury $\mathcal{O}(M^2)$ de $G^{-1}$ e `u_loo`, zero polos duais, `1×` em `k_qw4_scache_mh_biorth_update`, Wave 2H-1) |
 | `msl_qw4_f16x4_is_fast_normal` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (predicado `ushort4` FP16 fast-normal, `1×` em `msl_qw4_simd32_dot_2e_tg_dev_f16`, Wave 2G-1/2H-1) |
 | `msl_qw4_simd32_dot_2e_tg_dev_f16` | `native/src/metal/scar_infer_shaders.metal` | Já em `scar_infer_shaders.metal` (dot SIMD32 `ushort4` + `2^E` FTZ-imune para `Ring FP16`, `1×` em `msl_qw4_ring_slot_score_sg`, Wave 2G-1/2H-1) |
