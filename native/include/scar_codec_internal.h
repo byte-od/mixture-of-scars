@@ -1196,10 +1196,9 @@ typedef struct {
     uint32_t* sc_bank_state;     /* CPU direct [4 * num_ring_banks]: (rpos,rval,wc,flags) when K>=2 & sc_meta_buf==NULL */
     float*    sc_sink_k;         /* [sink_len * qsa_kv_out] or NULL when sink_len == 0 */
     float*    sc_sink_v;         /* [sink_len * qsa_kv_out] or NULL when sink_len == 0 */
-    float*    sc_biorth_k;       /* [biorth_slots * qsa_kv_out] */
-    float*    sc_biorth_k_rot;   /* [biorth_slots * qsa_kv_out] */
+    float*    sc_biorth_k;       /* [biorth_slots * qsa_kv_out] unit SO(2)-rotated keys */
+    uint32_t* sc_biorth_knorm;   /* [qsa_n_kv * biorth_slots] packed 2^E norm (Wave 2H-1) */
     float*    sc_biorth_v;       /* [biorth_slots * qsa_kv_out] */
-    float*    sc_biorth_poles;   /* [biorth_slots * qsa_kv_out] */
     float*    sc_biorth_sal;     /* [qsa_n_kv * biorth_slots] */
     uint32_t* sc_biorth_birth;   /* [qsa_n_kv * biorth_slots] */
     float*    sc_biorth_u_loo;   /* [qsa_n_kv * biorth_slots] */
@@ -1230,9 +1229,9 @@ typedef struct {
     uint32_t  ring_len;
     uint32_t  biorth_slots;
     uint32_t  sink_len;
-    uint32_t  num_ring_banks;    /* 1 => SCARQW4S v1; 2..8 => SCARQW4S v2 */
+    uint32_t  num_ring_banks;    /* 1..8 (SCARQW4S v2 | BIORTH_SLIM mandatory from Wave 2H-1) */
     uint32_t  biorth_buckets;    /* 1 in 2D-0..2; 1|2|4 in 2D-3; 1|2|4|8 in 2E-2; 1|2|4|8|16|32 in 2G-2 */
-    uint32_t  state_v2_flags;    /* 0 in 2D-0..1; SCAR_QW4_STATE_FLAG_{RING_FP16,RING_ELASTIC,HAS_RING_TAG} */
+    uint32_t  state_v2_flags;    /* Wave 2H-1: BIORTH_SLIM mandatory + optional RING_FP16|RING_ELASTIC|HAS_RING_TAG */
     ScarQw4RingBankSpec ring_banks[SCAR_QW4_MAX_RING_BANKS];
     uint32_t  so2_phase_dim;
     float     so2_base_freq;

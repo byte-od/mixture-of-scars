@@ -2342,11 +2342,6 @@ cleanup:
 
 /* SCAR_QW4_STATE_MAX_ATTN_Q15 (1u << 30) is single-source in scar_math_2e_core.inc. */
 
-static int qw4_state_bind_is_v2(const ScarQw4StateEngineBind* eb) {
-    if (eb == NULL) return 0;
-    return (eb->num_ring_banks >= 2u || eb->biorth_buckets > 1u || eb->state_v2_flags != 0u) ? 1 : 0;
-}
-
 static uint64_t qw4_state_v2_bank_specs_aligned_bytes(uint32_t num_banks) {
     uint64_t raw = (uint64_t)num_banks * (uint64_t)sizeof(ScarQw4RingBankSpec);
     uint64_t aligned = 0ULL;
@@ -2356,40 +2351,37 @@ static uint64_t qw4_state_v2_bank_specs_aligned_bytes(uint32_t num_banks) {
 
 static int qw4_state_resolve_bind_v2(
     const ScarQw4StateEngineBind* eb,
-    int* out_is_v2,
     uint32_t* out_nb,
     uint32_t* out_kb,
     uint32_t* out_persisted,
     uint64_t* out_descs_off_opt
 ) {
-    const int is_v2   = qw4_state_bind_is_v2(eb);
+    if (eb == NULL) return -1;
     const uint32_t nb = (eb->num_ring_banks > 0u) ? eb->num_ring_banks : 1u;
     const uint32_t kb = (eb->biorth_buckets > 0u) ? eb->biorth_buckets : 1u;
     uint32_t persisted_slots = eb->ring_len;
     uint64_t descs_off = SCAR_QW4_STATE_DESCS_OFFSET;
-    if (!scar_core_qw4_biorth_geom_valid(
-            eb->biorth_slots, kb, is_v2 ? SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS : SCAR_QW4_MAX_BIORTH_SLOTS)) {
+    if (!scar_core_qw4_biorth_geom_valid(eb->biorth_slots, kb, SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS)) {
         return -1;
     }
-    if (is_v2) {
-        const uint32_t allowed_v2_only =
-            SCAR_QW4_STATE_FLAG_RING_FP16 | SCAR_QW4_STATE_FLAG_RING_ELASTIC | SCAR_QW4_STATE_FLAG_HAS_RING_TAG;
-        if ((eb->state_v2_flags & ~allowed_v2_only) != 0u) return -1;
-        if (scar_qw4_validate_ring_banks(eb->ring_banks, nb, eb->ring_len, eb->sink_len,
-                                         SCAR_QW4_BANK_ACTIVE_MASK, &persisted_slots, NULL, NULL) != 0) {
-            return -1;
-        }
-        const int is_fp16 = ((eb->state_v2_flags & SCAR_QW4_STATE_FLAG_RING_FP16) != 0u) ? 1 : 0;
-        const int is_el   = ((eb->state_v2_flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
-        const int b0_el   = ((eb->ring_banks[0].policy_flags & SCAR_QW4_BANK_ELASTIC) != 0u) ? 1 : 0;
-        const int has_tag = ((eb->state_v2_flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
-        const int has_sup = (nb >= 2u && scar_qw4_banks_have_flag(eb->ring_banks, nb, SCAR_QW4_BANK_SUPERSEDE)) ? 1 : 0;
-        if (is_el != b0_el || has_tag != has_sup) return -1;
-        if (nb == 1u && !is_fp16 && !is_el && kb == 1u) return -1;
-        uint64_t bspec_b = qw4_state_v2_bank_specs_aligned_bytes(nb);
-        if (bspec_b == 0ULL || scar_checked_add_u64(&descs_off, bspec_b) != 0) return -1;
+    const uint32_t allowed_v2_only =
+        SCAR_QW4_STATE_FLAG_RING_FP16 | SCAR_QW4_STATE_FLAG_RING_ELASTIC |
+        SCAR_QW4_STATE_FLAG_HAS_RING_TAG | SCAR_QW4_STATE_FLAG_BIORTH_SLIM;
+    if ((eb->state_v2_flags & ~allowed_v2_only) != 0u ||
+        (eb->state_v2_flags & SCAR_QW4_STATE_FLAG_BIORTH_SLIM) == 0u) {
+        return -1;
     }
-    *out_is_v2     = is_v2;
+    if (scar_qw4_validate_ring_banks(eb->ring_banks, nb, eb->ring_len, eb->sink_len,
+                                     SCAR_QW4_BANK_ACTIVE_MASK, &persisted_slots, NULL, NULL) != 0) {
+        return -1;
+    }
+    const int is_el   = ((eb->state_v2_flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
+    const int b0_el   = ((eb->ring_banks[0].policy_flags & SCAR_QW4_BANK_ELASTIC) != 0u) ? 1 : 0;
+    const int has_tag = ((eb->state_v2_flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
+    const int has_sup = (nb >= 2u && scar_qw4_banks_have_flag(eb->ring_banks, nb, SCAR_QW4_BANK_SUPERSEDE)) ? 1 : 0;
+    if (is_el != b0_el || has_tag != has_sup) return -1;
+    uint64_t bspec_b = qw4_state_v2_bank_specs_aligned_bytes(nb);
+    if (bspec_b == 0ULL || scar_checked_add_u64(&descs_off, bspec_b) != 0) return -1;
     *out_nb        = nb;
     *out_kb        = kb;
     *out_persisted = persisted_slots;
@@ -2525,9 +2517,8 @@ static int qw4_state_compute_layer_layout(
             qw4_state_add_aligned_seg(&cur, sk_b,  &lay.sc_sk_off,     &lay.sc_sk_bytes)     != 0 ||
             qw4_state_add_aligned_seg(&cur, sk_b,  &lay.sc_sv_off,     &lay.sc_sv_bytes)     != 0 ||
             qw4_state_add_aligned_seg(&cur, bo_b,  &lay.sc_bk_off,     &lay.sc_bk_bytes)     != 0 ||
-            qw4_state_add_aligned_seg(&cur, bo_b,  &lay.sc_bkr_off,    &lay.sc_bkr_bytes)    != 0 ||
+            qw4_state_add_aligned_seg(&cur, bs_b,  &lay.sc_bknorm_off, &lay.sc_bknorm_bytes) != 0 ||
             qw4_state_add_aligned_seg(&cur, bo_b,  &lay.sc_bv_off,     &lay.sc_bv_bytes)     != 0 ||
-            qw4_state_add_aligned_seg(&cur, bo_b,  &lay.sc_bp_off,     &lay.sc_bp_bytes)     != 0 ||
             qw4_state_add_aligned_seg(&cur, bs_b,  &lay.sc_bsal_off,   &lay.sc_bsal_bytes)   != 0 ||
             qw4_state_add_aligned_seg(&cur, bs_b,  &lay.sc_bbirth_off, &lay.sc_bbirth_bytes) != 0 ||
             qw4_state_add_aligned_seg(&cur, bs_b,  &lay.sc_buloo_off,  &lay.sc_buloo_bytes)  != 0 ||
@@ -2564,52 +2555,40 @@ int scar_qw4_state_calc_layer_layout(
     if (out_lay != NULL) memset(out_lay, 0, sizeof(*out_lay));
     if (hdr == NULL || ld == NULL || out_lay == NULL) return -1;
     if (memcmp(hdr->magic, SCAR_QW4_STATE_MAGIC, 8u) != 0) return -1;
-    if (hdr->version != SCAR_QW4_STATE_VERSION &&
-        hdr->version != SCAR_QW4_STATE_VERSION_V2) {
+    if (hdr->version != SCAR_QW4_STATE_VERSION_V2 ||
+        (hdr->flags & SCAR_QW4_STATE_FLAG_BIORTH_SLIM) == 0u) {
         return -1;
     }
-    const int is_v2 = (hdr->version == SCAR_QW4_STATE_VERSION_V2) ? 1 : 0;
     if (hdr->ring_len < SCAR_QW4_MIN_RING_LEN || hdr->ring_len > SCAR_QW4_MAX_RING_LEN ||
         hdr->biorth_slots < SCAR_QW4_MIN_BIORTH_SLOTS ||
-        hdr->biorth_slots > (is_v2 ? SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS : SCAR_QW4_MAX_BIORTH_SLOTS) ||
+        hdr->biorth_slots > SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS ||
         hdr->sink_len > SCAR_QW4_MAX_SINK_LEN || hdr->sink_len > hdr->ring_len) {
         return -1;
     }
-    const uint32_t allowed_flags = is_v2
-        ? SCAR_QW4_STATE_FLAG_V2_ACTIVE_MASK
-        : SCAR_QW4_STATE_FLAG_KNOWN_MASK;
-    if ((hdr->flags & ~allowed_flags) != 0u) return -1;
+    if ((hdr->flags & ~SCAR_QW4_STATE_FLAG_V2_ACTIVE_MASK) != 0u) return -1;
 
-    uint32_t nb   = 1u;
-    uint32_t kb   = 1u;
-    uint32_t pers = hdr->ring_len;
-    if (!is_v2) {
-        if (hdr->reserved[0] != 0u || hdr->reserved[1] != 0u) return -1;
+    if ((uint64_t)hdr->reserved[1] != SCAR_QW4_STATE_DESCS_OFFSET) return -1;
+    const uint32_t nb   = scar_qw4_state_v2_num_banks(hdr->reserved[0]);
+    const uint32_t pers = scar_qw4_state_v2_persisted_slots(hdr->reserved[0]);
+    const uint32_t kb   = scar_qw4_state_v2_biorth_buckets(hdr->reserved[0]);
+    const int is_el   = ((hdr->flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
+    const int has_tag = ((hdr->flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
+    if (nb == 0u || nb > SCAR_QW4_MAX_RING_BANKS) return -1;
+    if (!scar_core_qw4_biorth_geom_valid(hdr->biorth_slots, kb, SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS)) return -1;
+    if (pers < SCAR_QW4_MIN_RING_LEN || pers > hdr->ring_len) return -1;
+    if (nb == 1u) {
+        if (has_tag || pers != hdr->ring_len) return -1;
+        if (is_el && hdr->ring_len < SCAR_QW4_ELASTIC_MIN_CAP) return -1;
     } else {
-        if ((uint64_t)hdr->reserved[1] != SCAR_QW4_STATE_DESCS_OFFSET) return -1;
-        nb   = scar_qw4_state_v2_num_banks(hdr->reserved[0]);
-        pers = scar_qw4_state_v2_persisted_slots(hdr->reserved[0]);
-        kb   = scar_qw4_state_v2_biorth_buckets(hdr->reserved[0]);
-        const int is_fp16 = ((hdr->flags & SCAR_QW4_STATE_FLAG_RING_FP16) != 0u) ? 1 : 0;
-        const int is_el   = ((hdr->flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
-        const int has_tag = ((hdr->flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
-        if (nb == 0u || nb > SCAR_QW4_MAX_RING_BANKS) return -1;
-        if (!scar_core_qw4_biorth_geom_valid(hdr->biorth_slots, kb, SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS)) return -1;
-        if (pers < SCAR_QW4_MIN_RING_LEN || pers > hdr->ring_len) return -1;
-        if (nb == 1u) {
-            if ((!is_fp16 && !is_el && kb == 1u) || has_tag || pers != hdr->ring_len) return -1;
-            if (is_el && hdr->ring_len < SCAR_QW4_ELASTIC_MIN_CAP) return -1;
-        } else {
-            const uint32_t eph = hdr->ring_len - pers;
-            if (eph > 0u && eph < SCAR_QW4_MIN_RING_LEN) return -1;
-            const uint32_t max_eph_banks = eph / SCAR_QW4_MIN_RING_LEN;
-            uint32_t min_pers_banks = (nb > max_eph_banks) ? (nb - max_eph_banks) : 1u;
-            if (has_tag && min_pers_banks < 2u) min_pers_banks = 2u;
-            if (eph > 0u && min_pers_banks + 1u > nb) return -1;
-            uint32_t min_b0 = (hdr->sink_len > SCAR_QW4_MIN_RING_LEN) ? hdr->sink_len : SCAR_QW4_MIN_RING_LEN;
-            if (is_el && min_b0 < SCAR_QW4_ELASTIC_MIN_CAP) min_b0 = SCAR_QW4_ELASTIC_MIN_CAP;
-            if (pers < min_b0 + (min_pers_banks - 1u) * SCAR_QW4_MIN_RING_LEN) return -1;
-        }
+        const uint32_t eph = hdr->ring_len - pers;
+        if (eph > 0u && eph < SCAR_QW4_MIN_RING_LEN) return -1;
+        const uint32_t max_eph_banks = eph / SCAR_QW4_MIN_RING_LEN;
+        uint32_t min_pers_banks = (nb > max_eph_banks) ? (nb - max_eph_banks) : 1u;
+        if (has_tag && min_pers_banks < 2u) min_pers_banks = 2u;
+        if (eph > 0u && min_pers_banks + 1u > nb) return -1;
+        uint32_t min_b0 = (hdr->sink_len > SCAR_QW4_MIN_RING_LEN) ? hdr->sink_len : SCAR_QW4_MIN_RING_LEN;
+        if (is_el && min_b0 < SCAR_QW4_ELASTIC_MIN_CAP) min_b0 = SCAR_QW4_ELASTIC_MIN_CAP;
+        if (pers < min_b0 + (min_pers_banks - 1u) * SCAR_QW4_MIN_RING_LEN) return -1;
     }
     if (ld->reserved0 != 0u || ld->reserved[0] != 0ULL || ld->reserved[1] != 0ULL ||
         ld->reserved[2] != 0ULL || ld->reserved[3] != 0ULL ||
@@ -2715,8 +2694,7 @@ uint64_t scar_qw4_state_compute_geom_hash(const ScarQw4StateEngineBind* eb) {
             qw4_state_fnv_feed_u32(&h, lb->ple_proj_rows);
         }
     }
-    /* Wave 2D-0: K=1 / biorth_buckets=1 / state_v2_flags=0 preserves verbatim v1 geom_hash. */
-    if (qw4_state_bind_is_v2(eb)) {
+    if (eb->num_ring_banks >= 2u || eb->biorth_buckets > 1u || eb->state_v2_flags != 0u) {
         const uint32_t nb = (eb->num_ring_banks > 0u) ? eb->num_ring_banks : 1u;
         const uint32_t kb = (eb->biorth_buckets > 0u) ? eb->biorth_buckets : 1u;
         qw4_state_fnv_feed_u32(&h, 0x53435632u); /* "SCV2" */
@@ -2735,11 +2713,9 @@ uint64_t scar_qw4_state_compute_geom_hash(const ScarQw4StateEngineBind* eb) {
 
 size_t scar_qw4_state_calc_total_bytes(const ScarQw4StateEngineBind* eb) {
     if (eb == NULL || eb->layers == NULL || eb->num_layers == 0u || eb->num_layers > SCAR_QW4_MAX_TENSORS) return 0u;
-    int is_v2 = 0;
     uint32_t nb = 1u, kb = 1u, persisted_slots = 0u;
     uint64_t cur = 0ULL;
-    if (qw4_state_resolve_bind_v2(eb, &is_v2, &nb, &kb, &persisted_slots, &cur) != 0) return 0u;
-    (void)is_v2; (void)kb;
+    if (qw4_state_resolve_bind_v2(eb, &nb, &kb, &persisted_slots, &cur) != 0) return 0u;
     uint64_t descs_b = 0ULL;
     if (scar_checked_mul_u64((uint64_t)eb->num_layers, (uint64_t)sizeof(ScarQw4StateLayerDescV1), &descs_b) != 0) {
         return 0u;
@@ -2752,7 +2728,7 @@ size_t scar_qw4_state_calc_total_bytes(const ScarQw4StateEngineBind* eb) {
         if (qw4_state_compute_layer_layout(
                 lf, lb->dn_num_v_heads, lb->dn_k_dim, lb->dn_v_dim, lb->dn_conv_k, lb->dn_qkv_total,
                 lb->qsa_kv_out, lb->qsa_n_kv, lb->qsa_sub_d,
-                eb->ring_len, persisted_slots, nb, is_v2 ? eb->state_v2_flags : 0u, eb->biorth_slots, kb, eb->sink_len,
+                eb->ring_len, persisted_slots, nb, eb->state_v2_flags, eb->biorth_slots, kb, eb->sink_len,
                 lb->ple_conv_ring_len, lb->ple_proj_rows, &lay) != 0) {
             return 0u;
         }
@@ -2900,9 +2876,7 @@ static int qw4_state_validate_layer_payload(
             }
         }
         if (qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_bk_off,    lay->sc_bk_bytes,    0, 0.0f, 0.0f) != 0 ||
-            qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_bkr_off,   lay->sc_bkr_bytes,   0, 0.0f, 0.0f) != 0 ||
             qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_bv_off,    lay->sc_bv_bytes,    0, 0.0f, 0.0f) != 0 ||
-            qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_bp_off,    lay->sc_bp_bytes,    0, 0.0f, 0.0f) != 0 ||
             qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_bsal_off,  lay->sc_bsal_bytes,  1, 0.0f, SCAR_QW4_BIORTH_SAL_CAP_F32) != 0 ||
             qw4_state_validate_f32_slice(layer_base + (size_t)lay->sc_buloo_off, lay->sc_buloo_bytes, 1, 0.0f, 1.0f) != 0 ||
             qw4_state_validate_u32_max  (layer_base + (size_t)lay->sc_battn_off, lay->sc_battn_bytes, SCAR_QW4_STATE_MAX_ATTN_Q15) != 0 ||
@@ -3064,6 +3038,7 @@ static int qw4_state_validate_layer_payload(
         }
         const uint8_t* bcnt_p   = layer_base + (size_t)lay->sc_bcnt_off;
         const uint8_t* bbirth_p = layer_base + (size_t)lay->sc_bbirth_off;
+        const uint8_t* bknorm_p = layer_base + (size_t)lay->sc_bknorm_off;
         const uint32_t b_sub    = hdr->biorth_slots / biorth_buckets;
         const uint64_t min_age_for_biorth = (uint64_t)min_promote_cap;
         for (uint32_t hkv = 0u; hkv < ld->qsa_n_kv; ++hkv) {
@@ -3076,6 +3051,12 @@ static int qw4_state_validate_layer_payload(
                     size_t sidx = (size_t)hkv * (size_t)hdr->biorth_slots + (size_t)bk * (size_t)b_sub + (size_t)m;
                     uint32_t bstep = scar_ld_le32(bbirth_p + sidx * 4u);
                     if ((uint64_t)bstep + min_age_for_biorth >= hdr->step_idx) return -1;
+                    uint32_t pk = scar_ld_le32(bknorm_p + sidx * 4u);
+                    if (pk == 0u || !scar_core_qw4_knorm_valid_u32(pk)) return -1;
+                }
+                for (uint32_t m = bc; m < b_sub; ++m) {
+                    size_t sidx = (size_t)hkv * (size_t)hdr->biorth_slots + (size_t)bk * (size_t)b_sub + (size_t)m;
+                    if (scar_ld_le32(bknorm_p + sidx * 4u) != 0u) return -1;
                 }
             }
         }
@@ -3098,15 +3079,16 @@ int scar_qw4_state_validate_buf(
     ScarQw4StateHeaderV1 hdr;
     memcpy(&hdr, buf, sizeof(hdr));
     if (memcmp(hdr.magic, SCAR_QW4_STATE_MAGIC, 8u) != 0) return -1;
-    if (hdr.version != SCAR_QW4_STATE_VERSION && hdr.version != SCAR_QW4_STATE_VERSION_V2) return -1;
-    const int is_v2 = (hdr.version == SCAR_QW4_STATE_VERSION_V2) ? 1 : 0;
+    if (hdr.version != SCAR_QW4_STATE_VERSION_V2) return -1;
 
     /* Law 1: verify hdr_crc32 immediately after magic/version before trusting header fields */
     uint32_t exp_hcrc = scar_crc32_compute(buf, offsetof(ScarQw4StateHeaderV1, hdr_crc32), 0u);
     if (hdr.hdr_crc32 != exp_hcrc) return -1;
 
-    const uint32_t allowed_flags = is_v2 ? SCAR_QW4_STATE_FLAG_V2_ACTIVE_MASK : SCAR_QW4_STATE_FLAG_KNOWN_MASK;
-    if ((hdr.flags & ~allowed_flags) != 0u) return -1;
+    if ((hdr.flags & ~SCAR_QW4_STATE_FLAG_V2_ACTIVE_MASK) != 0u ||
+        (hdr.flags & SCAR_QW4_STATE_FLAG_BIORTH_SLIM) == 0u) {
+        return -1;
+    }
 
     if (hdr.d_model < 64u || (hdr.d_model & 63u) != 0u ||
         hdr.num_layers == 0u || hdr.num_layers > SCAR_QW4_MAX_TENSORS ||
@@ -3115,7 +3097,7 @@ int scar_qw4_state_validate_buf(
     }
     if (hdr.ring_len < SCAR_QW4_MIN_RING_LEN || hdr.ring_len > SCAR_QW4_MAX_RING_LEN ||
         hdr.biorth_slots < SCAR_QW4_MIN_BIORTH_SLOTS ||
-        hdr.biorth_slots > (is_v2 ? SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS : SCAR_QW4_MAX_BIORTH_SLOTS) ||
+        hdr.biorth_slots > SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS ||
         hdr.sink_len > SCAR_QW4_MAX_SINK_LEN || hdr.sink_len > hdr.ring_len) {
         return -1;
     }
@@ -3126,8 +3108,9 @@ int scar_qw4_state_validate_buf(
         if (hdr.ple_tok_hist[i] >= hdr.vocab_size) return -1;
     }
 
-    uint32_t num_ring_banks         = 1u;
-    uint32_t biorth_buckets         = 1u;
+    const uint32_t num_ring_banks = scar_qw4_state_v2_num_banks(hdr.reserved[0]);
+    const uint32_t hdr_persisted  = scar_qw4_state_v2_persisted_slots(hdr.reserved[0]);
+    const uint32_t biorth_buckets = scar_qw4_state_v2_biorth_buckets(hdr.reserved[0]);
     uint32_t persisted_slots        = hdr.ring_len;
     uint32_t min_promote_cap        = hdr.ring_len;
     uint32_t min_promote_evict_step = hdr.ring_len + hdr.sink_len;
@@ -3135,39 +3118,31 @@ int scar_qw4_state_validate_buf(
     memset(banks, 0, sizeof(banks));
     uint64_t exp_descs_off = SCAR_QW4_STATE_DESCS_OFFSET;
 
-    if (!is_v2) {
-        if (hdr.reserved[0] != 0u || hdr.reserved[1] != 0u) return -1;
-    } else {
-        num_ring_banks = scar_qw4_state_v2_num_banks(hdr.reserved[0]);
-        uint32_t hdr_persisted = scar_qw4_state_v2_persisted_slots(hdr.reserved[0]);
-        biorth_buckets         = scar_qw4_state_v2_biorth_buckets(hdr.reserved[0]);
-        const int is_fp16 = ((hdr.flags & SCAR_QW4_STATE_FLAG_RING_FP16) != 0u) ? 1 : 0;
-        const int is_el   = ((hdr.flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
-        const int has_tag = ((hdr.flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
-        if (num_ring_banks == 0u || num_ring_banks > SCAR_QW4_MAX_RING_BANKS) return -1;
-        if (!scar_core_qw4_biorth_geom_valid(hdr.biorth_slots, biorth_buckets, SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS)) {
-            return -1;
-        }
-        if (num_ring_banks == 1u && ((!is_fp16 && !is_el && biorth_buckets == 1u) || has_tag)) return -1;
-        if ((uint64_t)hdr.reserved[1] != SCAR_QW4_STATE_DESCS_OFFSET) return -1;
-        uint64_t bspec_aligned = qw4_state_v2_bank_specs_aligned_bytes(num_ring_banks);
-        if (bspec_aligned == 0ULL || scar_checked_add_u64(&exp_descs_off, bspec_aligned) != 0) return -1;
-        if ((uint64_t)byte_len < exp_descs_off) return -1;
-        uint64_t bspec_raw = (uint64_t)num_ring_banks * (uint64_t)sizeof(ScarQw4RingBankSpec);
-        memcpy(banks, buf + (size_t)SCAR_QW4_STATE_DESCS_OFFSET, (size_t)bspec_raw);
-        for (uint64_t p = bspec_raw; p < bspec_aligned; ++p) {
-            if (buf[(size_t)(SCAR_QW4_STATE_DESCS_OFFSET + p)] != 0u) return -1;
-        }
-        if (scar_qw4_validate_ring_banks(banks, num_ring_banks, hdr.ring_len, hdr.sink_len,
-                                         SCAR_QW4_BANK_ACTIVE_MASK,
-                                         &persisted_slots, &min_promote_cap, &min_promote_evict_step) != 0) {
-            return -1;
-        }
-        if (persisted_slots != hdr_persisted) return -1;
-        const int b0_el   = ((banks[0].policy_flags & SCAR_QW4_BANK_ELASTIC) != 0u) ? 1 : 0;
-        const int has_sup = (num_ring_banks >= 2u && scar_qw4_banks_have_flag(banks, num_ring_banks, SCAR_QW4_BANK_SUPERSEDE)) ? 1 : 0;
-        if (is_el != b0_el || has_tag != has_sup) return -1;
+    const int is_el   = ((hdr.flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
+    const int has_tag = ((hdr.flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
+    if (num_ring_banks == 0u || num_ring_banks > SCAR_QW4_MAX_RING_BANKS) return -1;
+    if (!scar_core_qw4_biorth_geom_valid(hdr.biorth_slots, biorth_buckets, SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS)) {
+        return -1;
     }
+    if (num_ring_banks == 1u && has_tag) return -1;
+    if ((uint64_t)hdr.reserved[1] != SCAR_QW4_STATE_DESCS_OFFSET) return -1;
+    uint64_t bspec_aligned = qw4_state_v2_bank_specs_aligned_bytes(num_ring_banks);
+    if (bspec_aligned == 0ULL || scar_checked_add_u64(&exp_descs_off, bspec_aligned) != 0) return -1;
+    if ((uint64_t)byte_len < exp_descs_off) return -1;
+    uint64_t bspec_raw = (uint64_t)num_ring_banks * (uint64_t)sizeof(ScarQw4RingBankSpec);
+    memcpy(banks, buf + (size_t)SCAR_QW4_STATE_DESCS_OFFSET, (size_t)bspec_raw);
+    for (uint64_t p = bspec_raw; p < bspec_aligned; ++p) {
+        if (buf[(size_t)(SCAR_QW4_STATE_DESCS_OFFSET + p)] != 0u) return -1;
+    }
+    if (scar_qw4_validate_ring_banks(banks, num_ring_banks, hdr.ring_len, hdr.sink_len,
+                                     SCAR_QW4_BANK_ACTIVE_MASK,
+                                     &persisted_slots, &min_promote_cap, &min_promote_evict_step) != 0) {
+        return -1;
+    }
+    if (persisted_slots != hdr_persisted) return -1;
+    const int b0_el   = ((banks[0].policy_flags & SCAR_QW4_BANK_ELASTIC) != 0u) ? 1 : 0;
+    const int has_sup = (num_ring_banks >= 2u && scar_qw4_banks_have_flag(banks, num_ring_banks, SCAR_QW4_BANK_SUPERSEDE)) ? 1 : 0;
+    if (is_el != b0_el || has_tag != has_sup) return -1;
 
     if (hdr.layer_descs_offset != exp_descs_off) return -1;
     uint64_t descs_bytes = 0ULL;
@@ -3184,18 +3159,16 @@ int scar_qw4_state_validate_buf(
 
     /* Law-1 Phase A: verify ALL header regions, layer descriptors, bounds & global span disjointness
      * BEFORE payload CRC32 or reading layer payloads! */
-    const size_t fixed_spans = is_v2 ? 3u : 2u; /* recent_tokens + [bank_specs] + layer_descs */
+    const size_t fixed_spans = 3u; /* recent_tokens + bank_specs + layer_descs */
     ScarSpan64* spans = (ScarSpan64*)malloc(((size_t)hdr.num_layers + fixed_spans) * sizeof(ScarSpan64));
     if (spans == NULL) return -1;
     size_t n_spans = 0u;
     spans[n_spans].lo = SCAR_QW4_STATE_RECENT_OFFSET;
     spans[n_spans].hi = SCAR_QW4_STATE_DESCS_OFFSET;
     n_spans++;
-    if (is_v2) {
-        spans[n_spans].lo = SCAR_QW4_STATE_DESCS_OFFSET;
-        spans[n_spans].hi = hdr.layer_descs_offset;
-        n_spans++;
-    }
+    spans[n_spans].lo = SCAR_QW4_STATE_DESCS_OFFSET;
+    spans[n_spans].hi = hdr.layer_descs_offset;
+    n_spans++;
     spans[n_spans].lo = hdr.layer_descs_offset;
     spans[n_spans].hi = hdr.payload_offset;
     n_spans++;
@@ -3282,7 +3255,7 @@ int scar_qw4_state_validate_buf(
         }
         if (qw4_state_validate_layer_payload(&hdr, &ld, &lay, buf + (size_t)ld.payload_offset,
                                              num_ring_banks, biorth_buckets, persisted_slots, min_promote_cap,
-                                             min_promote_evict_step, is_v2 ? banks : NULL) != 0) {
+                                             min_promote_evict_step, banks) != 0) {
             goto done;
         }
     }
@@ -3341,22 +3314,21 @@ int scar_qw4_state_pack_mem(
     if (need == 0u || dst_cap < need) return -1;
     if (*eb->step_idx_ptr > SCAR_QW4_STATE_MAX_STEP_IDX) return -1;
 
-    int is_v2 = 0;
     uint32_t nb = 1u, kb = 1u, persisted_slots = 0u;
     uint64_t descs_off = 0ULL;
-    if (qw4_state_resolve_bind_v2(eb, &is_v2, &nb, &kb, &persisted_slots, &descs_off) != 0) return -1;
+    if (qw4_state_resolve_bind_v2(eb, &nb, &kb, &persisted_slots, &descs_off) != 0) return -1;
 
     memset(dst, 0, need);
 
-    const int is_fp16   = (is_v2 && (eb->state_v2_flags & SCAR_QW4_STATE_FLAG_RING_FP16) != 0u) ? 1 : 0;
-    const int is_el     = (is_v2 && (eb->state_v2_flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
-    const int has_tag   = (is_v2 && (eb->state_v2_flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
+    const int is_fp16   = ((eb->state_v2_flags & SCAR_QW4_STATE_FLAG_RING_FP16) != 0u) ? 1 : 0;
+    const int is_el     = ((eb->state_v2_flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
+    const int has_tag   = ((eb->state_v2_flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
     const int has_birth = scar_core_qw4_ring_aux_has_birth(nb, is_el);
     ScarQw4StateHeaderV1 hdr;
     memset(&hdr, 0, sizeof(hdr));
     memcpy(hdr.magic, SCAR_QW4_STATE_MAGIC, 8u);
-    hdr.version            = is_v2 ? SCAR_QW4_STATE_VERSION_V2 : SCAR_QW4_STATE_VERSION;
-    hdr.flags              = (eb->has_engram ? SCAR_QW4_STATE_FLAG_HAS_ENGRAM : 0u) | (is_v2 ? eb->state_v2_flags : 0u);
+    hdr.version            = SCAR_QW4_STATE_VERSION_V2;
+    hdr.flags              = (eb->has_engram ? SCAR_QW4_STATE_FLAG_HAS_ENGRAM : 0u) | eb->state_v2_flags;
     hdr.d_model            = eb->d_model;
     hdr.num_layers         = eb->num_layers;
     hdr.vocab_size         = eb->vocab_size;
@@ -3376,12 +3348,10 @@ int scar_qw4_state_pack_mem(
     hdr.layer_descs_offset = descs_off;
     hdr.payload_offset     = descs_off + (uint64_t)eb->num_layers * (uint64_t)sizeof(ScarQw4StateLayerDescV1);
     hdr.total_bytes        = (uint64_t)need;
-    if (is_v2) {
-        hdr.reserved[0] = scar_qw4_state_v2_pack_rsv0(nb, persisted_slots, kb);
-        hdr.reserved[1] = (uint32_t)SCAR_QW4_STATE_DESCS_OFFSET;
-        memcpy(dst + (size_t)SCAR_QW4_STATE_DESCS_OFFSET, eb->ring_banks,
-               (size_t)nb * sizeof(ScarQw4RingBankSpec));
-    }
+    hdr.reserved[0]        = scar_qw4_state_v2_pack_rsv0(nb, persisted_slots, kb);
+    hdr.reserved[1]        = (uint32_t)SCAR_QW4_STATE_DESCS_OFFSET;
+    memcpy(dst + (size_t)SCAR_QW4_STATE_DESCS_OFFSET, eb->ring_banks,
+           (size_t)nb * sizeof(ScarQw4RingBankSpec));
 
     if (hdr.recent_len > SCAR_QW4_RECENT_RING_CAP || hdr.recent_pos >= SCAR_QW4_RECENT_RING_CAP) return -1;
     for (uint32_t i = 0u; i < hdr.recent_len; ++i) {
@@ -3445,8 +3415,8 @@ int scar_qw4_state_pack_mem(
                 (has_tag && lb->sc_ring_tag == NULL) ||
                 (is_fp16 && lb->sc_ring_kv_exp == NULL) ||
                 (eb->sink_len > 0u && (lb->sc_sink_k == NULL || lb->sc_sink_v == NULL)) ||
-                lb->sc_biorth_k == NULL || lb->sc_biorth_k_rot == NULL ||
-                lb->sc_biorth_v == NULL || lb->sc_biorth_poles == NULL ||
+                lb->sc_biorth_k == NULL || lb->sc_biorth_knorm == NULL ||
+                lb->sc_biorth_v == NULL ||
                 lb->sc_biorth_sal == NULL || lb->sc_biorth_birth == NULL ||
                 lb->sc_biorth_u_loo == NULL || lb->sc_biorth_attn_q15 == NULL) {
                 return -1;
@@ -3543,9 +3513,8 @@ int scar_qw4_state_pack_mem(
                 qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_sv_off, lb->sc_sink_v, lay.sc_sv_bytes);
             }
             qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_bk_off,    lb->sc_biorth_k,     lay.sc_bk_bytes);
-            qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_bkr_off,   lb->sc_biorth_k_rot, lay.sc_bkr_bytes);
+            memcpy(lbase + (size_t)lay.sc_bknorm_off, lb->sc_biorth_knorm, (size_t)lay.sc_bknorm_bytes);
             qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_bv_off,    lb->sc_biorth_v,     lay.sc_bv_bytes);
-            qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_bp_off,    lb->sc_biorth_poles, lay.sc_bp_bytes);
             qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_bsal_off,  lb->sc_biorth_sal,   lay.sc_bsal_bytes);
             memcpy(lbase + (size_t)lay.sc_bbirth_off, lb->sc_biorth_birth,    (size_t)lay.sc_bbirth_bytes);
             qw4_state_copy_f32_to_le(lbase + (size_t)lay.sc_buloo_off, lb->sc_biorth_u_loo, lay.sc_buloo_bytes);
@@ -3595,22 +3564,18 @@ int scar_qw4_state_unpack_mem(
     ScarQw4StateHeaderV1 hdr;
     if (scar_qw4_state_validate_buf(src, src_len, verify_crc, &hdr) != 0) return -1;
 
-    int is_v2 = 0;
     uint32_t nb = 1u, kb = 1u, persisted_slots = 0u;
-    if (qw4_state_resolve_bind_v2(eb, &is_v2, &nb, &kb, &persisted_slots, NULL) != 0) return -1;
-    const uint32_t exp_ver = is_v2 ? SCAR_QW4_STATE_VERSION_V2 : SCAR_QW4_STATE_VERSION;
-    if (hdr.version != exp_ver) return -1;
+    if (qw4_state_resolve_bind_v2(eb, &nb, &kb, &persisted_slots, NULL) != 0) return -1;
+    if (hdr.version != SCAR_QW4_STATE_VERSION_V2) return -1;
 
-    if (is_v2) {
-        if (scar_qw4_state_v2_num_banks(hdr.reserved[0]) != nb ||
-            scar_qw4_state_v2_persisted_slots(hdr.reserved[0]) != persisted_slots ||
-            scar_qw4_state_v2_biorth_buckets(hdr.reserved[0]) != kb) {
-            return -1;
-        }
-        if (memcmp(src + (size_t)SCAR_QW4_STATE_DESCS_OFFSET, eb->ring_banks,
-                   (size_t)nb * sizeof(ScarQw4RingBankSpec)) != 0) {
-            return -1;
-        }
+    if (scar_qw4_state_v2_num_banks(hdr.reserved[0]) != nb ||
+        scar_qw4_state_v2_persisted_slots(hdr.reserved[0]) != persisted_slots ||
+        scar_qw4_state_v2_biorth_buckets(hdr.reserved[0]) != kb) {
+        return -1;
+    }
+    if (memcmp(src + (size_t)SCAR_QW4_STATE_DESCS_OFFSET, eb->ring_banks,
+               (size_t)nb * sizeof(ScarQw4RingBankSpec)) != 0) {
+        return -1;
     }
 
     const uint64_t exp_hash = scar_qw4_state_compute_geom_hash(eb);
@@ -3624,11 +3589,11 @@ int scar_qw4_state_unpack_mem(
         hdr.sink_len != eb->sink_len) {
         return -1;
     }
-    const int is_fp16   = (is_v2 && (eb->state_v2_flags & SCAR_QW4_STATE_FLAG_RING_FP16) != 0u) ? 1 : 0;
-    const int is_el     = (is_v2 && (eb->state_v2_flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
-    const int has_tag   = (is_v2 && (eb->state_v2_flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
+    const int is_fp16   = ((eb->state_v2_flags & SCAR_QW4_STATE_FLAG_RING_FP16) != 0u) ? 1 : 0;
+    const int is_el     = ((eb->state_v2_flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
+    const int has_tag   = ((eb->state_v2_flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
     const int has_birth = scar_core_qw4_ring_aux_has_birth(nb, is_el);
-    uint32_t exp_flags = (eb->has_engram ? SCAR_QW4_STATE_FLAG_HAS_ENGRAM : 0u) | (is_v2 ? eb->state_v2_flags : 0u);
+    uint32_t exp_flags = (eb->has_engram ? SCAR_QW4_STATE_FLAG_HAS_ENGRAM : 0u) | eb->state_v2_flags;
     if (hdr.flags != exp_flags) return -1;
 
     /* Verify exact per-layer geometry match + pre-check transpose buffer capacity */
@@ -3663,8 +3628,8 @@ int scar_qw4_state_unpack_mem(
                 (has_tag && lb->sc_ring_tag == NULL) ||
                 (is_fp16 && lb->sc_ring_kv_exp == NULL) ||
                 (eb->sink_len > 0u && (lb->sc_sink_k == NULL || lb->sc_sink_v == NULL)) ||
-                lb->sc_biorth_k == NULL || lb->sc_biorth_k_rot == NULL ||
-                lb->sc_biorth_v == NULL || lb->sc_biorth_poles == NULL ||
+                lb->sc_biorth_k == NULL || lb->sc_biorth_knorm == NULL ||
+                lb->sc_biorth_v == NULL ||
                 lb->sc_biorth_sal == NULL || lb->sc_biorth_birth == NULL ||
                 lb->sc_biorth_u_loo == NULL || lb->sc_biorth_attn_q15 == NULL) {
                 return -1;
@@ -3787,9 +3752,8 @@ int scar_qw4_state_unpack_mem(
                 qw4_state_copy_le_to_f32(lb->sc_sink_v, lbase + (size_t)lay.sc_sv_off, lay.sc_sv_bytes);
             }
             qw4_state_copy_le_to_f32(lb->sc_biorth_k,     lbase + (size_t)lay.sc_bk_off,    lay.sc_bk_bytes);
-            qw4_state_copy_le_to_f32(lb->sc_biorth_k_rot, lbase + (size_t)lay.sc_bkr_off,   lay.sc_bkr_bytes);
+            memcpy(lb->sc_biorth_knorm, lbase + (size_t)lay.sc_bknorm_off, (size_t)lay.sc_bknorm_bytes);
             qw4_state_copy_le_to_f32(lb->sc_biorth_v,     lbase + (size_t)lay.sc_bv_off,    lay.sc_bv_bytes);
-            qw4_state_copy_le_to_f32(lb->sc_biorth_poles, lbase + (size_t)lay.sc_bp_off,    lay.sc_bp_bytes);
             qw4_state_copy_le_to_f32(lb->sc_biorth_sal,   lbase + (size_t)lay.sc_bsal_off,  lay.sc_bsal_bytes);
             memcpy(lb->sc_biorth_birth,    lbase + (size_t)lay.sc_bbirth_off, (size_t)lay.sc_bbirth_bytes);
             qw4_state_copy_le_to_f32(lb->sc_biorth_u_loo, lbase + (size_t)lay.sc_buloo_off, lay.sc_buloo_bytes);
@@ -4167,7 +4131,7 @@ static int qw4_disk_prefix_verify_v2_routes(
     return 0;
 }
 
-int scar_qw4_disk_prefix_pack_buf_ex(
+int scar_qw4_disk_prefix_prepare_preamble_ex(
     const uint32_t* tokens,
     const uint8_t* route_ids_opt,
     const uint32_t* route_tags_opt,
@@ -4175,21 +4139,25 @@ int scar_qw4_disk_prefix_pack_buf_ex(
     const uint8_t* snap_buf,
     size_t snap_len,
     uint64_t uscar_fingerprint,
-    uint8_t* dst,
-    size_t dst_cap,
-    size_t* out_written
+    uint8_t* preamble_dst,
+    size_t preamble_cap,
+    size_t* out_preamble_len,
+    ScarQw4DiskPrefixHeaderV1* out_hdr_opt
 ) {
-    if (out_written != NULL) *out_written = 0u;
-    if (tokens == NULL || snap_buf == NULL || dst == NULL) return -1;
+    if (out_preamble_len != NULL) *out_preamble_len = 0u;
+    if (out_hdr_opt != NULL) memset(out_hdr_opt, 0, sizeof(*out_hdr_opt));
+    if (tokens == NULL || snap_buf == NULL || preamble_dst == NULL) return -1;
     const int has_routes = (route_ids_opt != NULL) ? 1 : 0;
     const int has_tags   = (route_tags_opt != NULL) ? 1 : 0;
     if (has_tags && !has_routes) return -1;
     const uint32_t ver = has_tags ? SCAR_QW4_DISK_PREFIX_VERSION_V3
                                   : (has_routes ? SCAR_QW4_DISK_PREFIX_VERSION_V2 : SCAR_QW4_DISK_PREFIX_VERSION);
     size_t total = scar_qw4_disk_prefix_calc_total_bytes_ex(n_tokens, has_routes, has_tags, snap_len);
-    if (total == 0u || dst_cap < total) return -1;
+    if (total == 0u || total < snap_len) return -1;
+    size_t snap_off = total - snap_len;
+    if (preamble_cap < snap_off || snap_off < sizeof(ScarQw4DiskPrefixHeaderV1)) return -1;
 
-    /* Validate inner SCARQW4S header + strict bijective version pairing + causal step_idx & routes BEFORE touching dst */
+    /* Validate inner SCARQW4S header + strict bijective version pairing + causal step_idx & routes BEFORE touching preamble_dst */
     ScarQw4StateHeaderV1 shdr;
     if (scar_qw4_state_validate_buf(snap_buf, snap_len, 1, &shdr) != 0) return -1;
     if (scar_qw4_disk_prefix_expected_version(&shdr) != ver ||
@@ -4206,21 +4174,19 @@ int scar_qw4_disk_prefix_pack_buf_ex(
 
     size_t tok_bytes = (size_t)n_tokens * 4u;
     size_t key_bytes = (size_t)scar_qw4_disk_prefix_key_bytes_u64(ver, n_tokens);
-    size_t snap_off  = total - snap_len;
-    memset(dst, 0, snap_off);
+    memset(preamble_dst, 0, snap_off);
     for (uint32_t i = 0u; i < n_tokens; ++i) {
-        scar_st_u32(dst + sizeof(ScarQw4DiskPrefixHeaderV1) + (size_t)i * 4u, tokens[i]);
+        scar_st_u32(preamble_dst + sizeof(ScarQw4DiskPrefixHeaderV1) + (size_t)i * 4u, tokens[i]);
     }
     if (has_routes) {
-        memcpy(dst + sizeof(ScarQw4DiskPrefixHeaderV1) + tok_bytes, route_ids_opt, (size_t)n_tokens);
+        memcpy(preamble_dst + sizeof(ScarQw4DiskPrefixHeaderV1) + tok_bytes, route_ids_opt, (size_t)n_tokens);
     }
     if (has_tags) {
-        uint8_t* tdst = dst + sizeof(ScarQw4DiskPrefixHeaderV1) + tok_bytes + (size_t)n_tokens;
+        uint8_t* tdst = preamble_dst + sizeof(ScarQw4DiskPrefixHeaderV1) + tok_bytes + (size_t)n_tokens;
         for (uint32_t i = 0u; i < n_tokens; ++i) scar_st_u32(tdst + (size_t)i * 4u, route_tags_opt[i]);
     }
-    memcpy(dst + snap_off, snap_buf, snap_len);
 
-    const uint8_t* key_ptr = dst + sizeof(ScarQw4DiskPrefixHeaderV1);
+    const uint8_t* key_ptr = preamble_dst + sizeof(ScarQw4DiskPrefixHeaderV1);
     ScarQw4DiskPrefixHeaderV1 h;
     memset(&h, 0, sizeof(h));
     memcpy(h.magic, SCAR_QW4_DISK_PREFIX_MAGIC, 8u);
@@ -4232,8 +4198,43 @@ int scar_qw4_disk_prefix_pack_buf_ex(
     h.model_geom_hash   = shdr.model_geom_hash;
     h.uscar_fingerprint = uscar_fingerprint;
     h.snap_len          = (uint64_t)snap_len;
-    scar_seal_header64_crc32(dst, total, &h, &h.payload_crc32, &h.hdr_crc32);
+    /* Exact chained CRC32 over [64..snap_off) (keys + zero-pad) || snap_buf[0..snap_len) without copying snap_buf! */
+    uint32_t pre_crc = scar_crc32_compute(key_ptr, snap_off - sizeof(ScarQw4DiskPrefixHeaderV1), 0u);
+    h.payload_crc32  = scar_crc32_compute(snap_buf, snap_len, pre_crc);
+    h.hdr_crc32      = scar_crc32_compute(&h, offsetof(ScarQw4DiskPrefixHeaderV1, hdr_crc32), 0u);
+    memcpy(preamble_dst, &h, sizeof(h));
 
+    if (out_preamble_len != NULL) *out_preamble_len = snap_off;
+    if (out_hdr_opt != NULL) *out_hdr_opt = h;
+    return 0;
+}
+
+int scar_qw4_disk_prefix_pack_buf_ex(
+    const uint32_t* tokens,
+    const uint8_t* route_ids_opt,
+    const uint32_t* route_tags_opt,
+    uint32_t n_tokens,
+    const uint8_t* snap_buf,
+    size_t snap_len,
+    uint64_t uscar_fingerprint,
+    uint8_t* dst,
+    size_t dst_cap,
+    size_t* out_written
+) {
+    if (out_written != NULL) *out_written = 0u;
+    if (tokens == NULL || snap_buf == NULL || dst == NULL) return -1;
+    const int has_routes = (route_ids_opt != NULL) ? 1 : 0;
+    const int has_tags   = (route_tags_opt != NULL) ? 1 : 0;
+    size_t total = scar_qw4_disk_prefix_calc_total_bytes_ex(n_tokens, has_routes, has_tags, snap_len);
+    if (total == 0u || dst_cap < total) return -1;
+    size_t snap_off = 0u;
+    if (scar_qw4_disk_prefix_prepare_preamble_ex(
+            tokens, route_ids_opt, route_tags_opt, n_tokens, snap_buf, snap_len,
+            uscar_fingerprint, dst, total - snap_len, &snap_off, NULL) != 0 ||
+        snap_off != total - snap_len) {
+        return -1;
+    }
+    memcpy(dst + snap_off, snap_buf, snap_len);
     if (out_written != NULL) *out_written = total;
     return 0;
 }
@@ -4639,6 +4640,149 @@ int scar_qw4_drain_biorth_ring_to_uscar(
     free(q_mat);
     free(y_mat);
     return rc;
+}
+
+/* Wave 2H-1 DRY: Single-head FP64 Cholesky G^{-1} + exact ridge Behrens-Scharf u_loo recomputation
+ * with strict FP32 range & Woodbury SPD envelope validation (shared by C99 CPU, Apple Metal, CUDA host). */
+int scar_qw4_biorth_recompute_ginv_head_f64(
+    const float* keys_h,
+    uint32_t m_cnt,
+    uint32_t b_sub,
+    uint32_t hd,
+    double* gram,
+    double* rhs,
+    double* sol,
+    float* ginv_h,
+    float* u_loo_h
+) {
+    if (keys_h == NULL || gram == NULL || rhs == NULL || sol == NULL ||
+        ginv_h == NULL || u_loo_h == NULL ||
+        m_cnt == 0u || m_cnt > b_sub || b_sub > SCAR_QW4_MAX_BIORTH_BUCKET_SLOTS || hd == 0u) {
+        return 0;
+    }
+    const size_t b_stride = (size_t)b_sub;
+    const float  lam_f    = scar_core_qw4_biorth_ridge_f32(m_cnt, hd);
+    const double lam      = (double)lam_f;
+
+    for (uint32_t i = 0u; i < m_cnt; ++i) {
+        const float* ki = keys_h + (size_t)i * (size_t)hd;
+        for (uint32_t j = 0u; j <= i; ++j) {
+            const float* kj = keys_h + (size_t)j * (size_t)hd;
+            double d = 0.0;
+            for (uint32_t c = 0u; c < hd; ++c) d += (double)ki[c] * (double)kj[c];
+            if (i == j) d += lam;
+            gram[(size_t)i * (size_t)m_cnt + (size_t)j] = d;
+            gram[(size_t)j * (size_t)m_cnt + (size_t)i] = d;
+        }
+    }
+    int ok = (scar_spd_cholesky_factor_f64(gram, m_cnt, SCAR_BIORTH_CHOL_DIAG_SQ_MIN_F64, 0) == 0) ? 1 : 0;
+    if (ok) {
+        for (uint32_t i = 0u; i < m_cnt && ok; ++i) {
+            memset(rhs, 0, (size_t)m_cnt * sizeof(double));
+            rhs[i] = 1.0;
+            if (scar_spd_cholesky_solve_from_L_f64(gram, rhs, sol, m_cnt) != 0) {
+                ok = 0;
+                break;
+            }
+            for (uint32_t j = 0u; j < m_cnt; ++j) {
+                double sv = sol[j];
+                if (!scar_isfinite_f64(sv) || fabs(sv) > (double)SCAR_FLT_MAX_F32) {
+                    ok = 0;
+                    break;
+                }
+                float v = (float)sv;
+                int elem_ok = (i == j)
+                    ? scar_core_qw4_biorth_woodbury_diag_ok_f32(v, lam_f)
+                    : scar_core_qw4_biorth_woodbury_offdiag_ok_f32(v, lam_f);
+                if (!elem_ok) {
+                    ok = 0;
+                    break;
+                }
+                ginv_h[(size_t)i * b_stride + (size_t)j] = v;
+            }
+            if (ok) {
+                u_loo_h[i] = scar_core_qw4_loo_uniqueness_f32(ginv_h[(size_t)i * b_stride + (size_t)i]);
+            }
+        }
+    }
+    if (!ok) {
+        memset(ginv_h, 0, b_stride * b_stride * sizeof(float));
+        for (uint32_t i = 0u; i < m_cnt; ++i) u_loo_h[i] = 0.0f;
+    }
+    return ok;
+}
+
+/* Wave 2H-1 DRY: Single-source host FP64 Cholesky rebuild of persistent Biorth G^{-1} and u_loo across all (hkv, bk). */
+int scar_qw4_biorth_rebuild_ginv_all_host(
+    const float* biorth_k,
+    uint32_t n_kv,
+    uint32_t b_tot,
+    uint32_t kb,
+    uint32_t hd,
+    const uint32_t* bcnt_direct_opt,
+    uint32_t* sc_meta_buf_opt,
+    float* biorth_ginv,
+    float* biorth_u_loo,
+    uint8_t* ginv_valid_direct_opt
+) {
+    if (biorth_k == NULL || biorth_ginv == NULL || biorth_u_loo == NULL ||
+        n_kv == 0u || b_tot == 0u || kb == 0u || (b_tot % kb) != 0u || hd == 0u ||
+        (bcnt_direct_opt == NULL && sc_meta_buf_opt == NULL)) {
+        return -1;
+    }
+    const uint32_t b_sub = b_tot / kb;
+    if (b_sub == 0u || b_sub > SCAR_QW4_MAX_BIORTH_BUCKET_SLOTS) return -1;
+    const size_t b_stride = (size_t)b_sub;
+    const size_t g_elems  = (size_t)n_kv * (size_t)kb * b_stride * b_stride;
+    memset(biorth_ginv, 0, g_elems * sizeof(float));
+    if (ginv_valid_direct_opt != NULL) {
+        memset(ginv_valid_direct_opt, 0, (size_t)n_kv * (size_t)kb);
+    }
+
+    double* gram = (double*)malloc((size_t)b_sub * (size_t)b_sub * sizeof(double));
+    double* rhs  = (double*)malloc((size_t)b_sub * sizeof(double));
+    double* sol  = (double*)malloc((size_t)b_sub * sizeof(double));
+    if (gram == NULL || rhs == NULL || sol == NULL) {
+        free(gram); free(rhs); free(sol);
+        return -1;
+    }
+
+    for (uint32_t hkv = 0u; hkv < n_kv; ++hkv) {
+        for (uint32_t bk = 0u; bk < kb; ++bk) {
+            const size_t hk_idx = (size_t)hkv * (size_t)kb + (size_t)bk;
+            uint32_t bc = 0u;
+            uint32_t mh = 0u;
+            if (sc_meta_buf_opt != NULL) {
+                mh = scar_core_qw4_sc_meta_kv_off(hkv, bk, kb);
+                bc = sc_meta_buf_opt[mh + SCAR_QW4_SC_META_KV_BCNT_OFF];
+                sc_meta_buf_opt[mh + SCAR_QW4_SC_META_KV_GINV_VALID_OFF]  = 0u;
+                sc_meta_buf_opt[mh + SCAR_QW4_SC_META_KV_GINV_WRITES_OFF] = 0u;
+            } else {
+                bc = bcnt_direct_opt[hk_idx];
+            }
+            if (bc > b_sub) bc = b_sub;
+            if (bc == 0u) continue;
+
+            const size_t slot_base = (size_t)hkv * (size_t)b_tot + (size_t)bk * (size_t)b_sub;
+            const float* bk_h      = biorth_k + slot_base * (size_t)hd;
+            float*       ginv_h    = biorth_ginv + hk_idx * b_stride * b_stride;
+            float*       uloo_h    = biorth_u_loo + slot_base;
+            int ok = scar_qw4_biorth_recompute_ginv_head_f64(
+                bk_h, bc, b_sub, hd, gram, rhs, sol, ginv_h, uloo_h);
+            if (sc_meta_buf_opt != NULL) {
+                sc_meta_buf_opt[mh + SCAR_QW4_SC_META_KV_GINV_VALID_OFF]  = ok ? 1u : 0u;
+                sc_meta_buf_opt[mh + SCAR_QW4_SC_META_KV_GINV_WRITES_OFF] = 0u;
+            }
+            if (ginv_valid_direct_opt != NULL) {
+                ginv_valid_direct_opt[hk_idx] = ok ? 1u : 0u;
+            }
+        }
+    }
+
+    free(gram);
+    free(rhs);
+    free(sol);
+    return 0;
 }
 
 /* Stage B-2 DRY (H4c): Shared Metal + CUDA packed capture-row unpack -> causal target build -> RRR mint -> anti-DSE wipe. */

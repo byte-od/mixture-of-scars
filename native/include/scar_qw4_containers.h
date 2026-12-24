@@ -518,8 +518,9 @@ int  scar_safetensors_read_i64(
 #define SCAR_QW4_STATE_FLAG_RING_FP16      0x0002u /* v2 only (Stage 2D-2): 2^E-equilibrated FP16 Ring K/V */
 #define SCAR_QW4_STATE_FLAG_RING_ELASTIC   0x0004u /* v2 only (Stage 2D-3): 2-Zone elastic Bank-0 eviction (order via ring_birth) */
 #define SCAR_QW4_STATE_FLAG_HAS_RING_TAG   0x0008u /* v2 only (Stage 2D-2): ArtifactRing ring_tag[persisted] */
-#define SCAR_QW4_STATE_FLAG_V2_ACTIVE_MASK 0x000Fu
-#define SCAR_QW4_STATE_FLAG_V2_KNOWN_MASK  0x000Fu
+#define SCAR_QW4_STATE_FLAG_BIORTH_SLIM    0x0010u /* v2 only (Wave 2H-1): packed uint32 sc_biorth_knorm, zero sc_bkr/sc_bp */
+#define SCAR_QW4_STATE_FLAG_V2_ACTIVE_MASK 0x001Fu
+#define SCAR_QW4_STATE_FLAG_V2_KNOWN_MASK  0x001Fu
 #define SCAR_QW4_STATE_LAYER_DN            0x0001u
 #define SCAR_QW4_STATE_LAYER_SCACHE        0x0002u
 #define SCAR_QW4_STATE_LAYER_PLE           0x0004u
@@ -604,9 +605,8 @@ typedef struct {
     uint64_t sc_sk_off,       sc_sk_bytes;
     uint64_t sc_sv_off,       sc_sv_bytes;
     uint64_t sc_bk_off,       sc_bk_bytes;
-    uint64_t sc_bkr_off,      sc_bkr_bytes;
+    uint64_t sc_bknorm_off,   sc_bknorm_bytes;  /* Wave 2H-1 BIORTH_SLIM: [n_kv * biorth_slots] packed uint32 2^E norm */
     uint64_t sc_bv_off,       sc_bv_bytes;
-    uint64_t sc_bp_off,       sc_bp_bytes;
     uint64_t sc_bsal_off,     sc_bsal_bytes;
     uint64_t sc_bbirth_off,   sc_bbirth_bytes;
     uint64_t sc_buloo_off,    sc_buloo_bytes;
@@ -650,14 +650,16 @@ int scar_qw4_state_validate_buf(
 #define SCAR_QW4_DISK_PREFIX_VERSION_V2  2u /* Wave 2D-1: pairs (tokens_le[4*n] || route_ids[n]) with SCARQW4S v2 */
 #define SCAR_QW4_DISK_PREFIX_VERSION_V3  3u /* Wave 2D-2: pairs (tokens_le[4*n] || route_ids[n] || route_tags_le[4*n]) with SCARQW4S v2 HAS_RING_TAG */
 
-/* Wave 2D-2 DRY: Single-source bijective SCARQW4S -> SCARQW4P version resolver & key-bytes calculator.
- *   v1 (4*n): SCARQW4S v1, OR SCARQW4S v2 with num_banks == 1 && !HAS_RING_TAG (e.g. single + --ring-fp16)
- *   v2 (5*n): SCARQW4S v2 with num_banks >= 2 && !HAS_RING_TAG
- *   v3 (9*n): SCARQW4S v2 with num_banks >= 2 && HAS_RING_TAG */
+/* Wave 2D-2/2H-1 DRY: Single-source bijective SCARQW4S v2 (BIORTH_SLIM) -> SCARQW4P version resolver & key-bytes calculator.
+ *   v1 (4*n): SCARQW4S v2 | BIORTH_SLIM with num_banks == 1 && !HAS_RING_TAG
+ *   v2 (5*n): SCARQW4S v2 | BIORTH_SLIM with num_banks >= 2 && !HAS_RING_TAG
+ *   v3 (9*n): SCARQW4S v2 | BIORTH_SLIM with num_banks >= 2 && HAS_RING_TAG */
 static inline uint32_t scar_qw4_disk_prefix_expected_version(const ScarQw4StateHeaderV1* shdr) {
     if (shdr == NULL) return 0u;
-    if (shdr->version == SCAR_QW4_STATE_VERSION) return SCAR_QW4_DISK_PREFIX_VERSION;
-    if (shdr->version != SCAR_QW4_STATE_VERSION_V2) return 0u;
+    if (shdr->version != SCAR_QW4_STATE_VERSION_V2 ||
+        (shdr->flags & SCAR_QW4_STATE_FLAG_BIORTH_SLIM) == 0u) {
+        return 0u;
+    }
     uint32_t nb = scar_qw4_state_v2_num_banks(shdr->reserved[0]);
     int has_tag = ((shdr->flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
     if (nb == 1u) return has_tag ? 0u : SCAR_QW4_DISK_PREFIX_VERSION;
@@ -691,6 +693,20 @@ typedef char scar_assert_qw4_disk_pfx_hdr_64b[(sizeof(ScarQw4DiskPrefixHeaderV1)
 
 size_t scar_qw4_disk_prefix_calc_total_bytes_ex(uint32_t n_tokens, int has_routes, int has_tags, size_t snap_len);
 size_t scar_qw4_disk_prefix_calc_total_bytes(uint32_t n_tokens, size_t snap_len);
+/* Wave 2H-1 DRY: Zero-copy SCARQW4P preamble builder (64B header + key + zero-pad, incremental CRC32 over snap_buf). */
+int    scar_qw4_disk_prefix_prepare_preamble_ex(
+    const uint32_t* tokens,
+    const uint8_t* route_ids_opt,
+    const uint32_t* route_tags_opt,
+    uint32_t n_tokens,
+    const uint8_t* snap_buf,
+    size_t snap_len,
+    uint64_t uscar_fingerprint,
+    uint8_t* preamble_dst,
+    size_t preamble_cap,
+    size_t* out_preamble_len,
+    ScarQw4DiskPrefixHeaderV1* out_hdr_opt
+);
 int    scar_qw4_disk_prefix_pack_buf_ex(
     const uint32_t* tokens,
     const uint8_t* route_ids_opt,

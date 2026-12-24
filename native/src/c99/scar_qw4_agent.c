@@ -375,14 +375,19 @@ static int qw4_disk_unlink_file(int dir_fd, const char* fname) {
     return 0;
 }
 
-static int qw4_disk_write_file_atomic(
+static int qw4_disk_write_file_atomic_parts(
     int dir_fd,
     const char* final_name,
     uint64_t seq_tag,
-    const uint8_t* data,
-    size_t len
+    const uint8_t* p0,
+    size_t len0,
+    const uint8_t* p1,
+    size_t len1
 ) {
-    if (dir_fd < 0 || !qw4_disk_fname_valid(final_name, NULL) || data == NULL || len == 0u) return -1;
+    if (dir_fd < 0 || !qw4_disk_fname_valid(final_name, NULL) ||
+        p0 == NULL || len0 == 0u || p1 == NULL || len1 == 0u) {
+        return -1;
+    }
     char tmp_name[80];
     uint64_t mix = scar_core_splitmix64(seq_tag ^ ((uint64_t)getpid() << 32));
     int tn = snprintf(tmp_name, sizeof(tmp_name), ".tmp_%016llx.qw4tmp", (unsigned long long)mix);
@@ -397,7 +402,9 @@ static int qw4_disk_write_file_atomic(
 #endif
     int fd = openat(dir_fd, tmp_name, flags, 0600);
     if (fd < 0) return -1;
-    if (scar_write_all_fd(fd, data, len) != 0 || fsync(fd) != 0) {
+    if (scar_write_all_fd(fd, p0, len0) != 0 ||
+        scar_write_all_fd(fd, p1, len1) != 0 ||
+        fsync(fd) != 0) {
         (void)close(fd);
         (void)unlinkat(dir_fd, tmp_name, 0);
         return -1;
@@ -1060,30 +1067,25 @@ static int qw4_prefix_cache_put_disk(
     if (snap_len != cache->disk_expected_snap_len) return 0;
     size_t total_disk = scar_qw4_disk_prefix_calc_total_bytes_ex(
         n_tokens, route_ids_opt != NULL ? 1 : 0, route_tags_opt != NULL ? 1 : 0, snap_len);
-    if (total_disk == 0u || (uint64_t)total_disk > cache->disk_max_bytes) return 0;
+    if (total_disk == 0u || total_disk <= snap_len || (uint64_t)total_disk > cache->disk_max_bytes) return 0;
 
     int existing_idx = qw4_prefix_find_exact_slot(
         cache->disk_slots, sizeof(Qw4DiskPrefixSlot), cache->disk_max_entries, cache->uscar_epoch,
         tokens, route_ids_opt, route_tags_opt, n_tokens, th);
 
-    uint8_t* pfx_buf = (uint8_t*)malloc(total_disk);
-    if (pfx_buf == NULL) return 0;
-    size_t written = 0u;
-    if (scar_qw4_disk_prefix_pack_buf_ex(
-            tokens, route_ids_opt, route_tags_opt, n_tokens, snap_buf, snap_len,
-            cache->disk_expected_uscar_fp, pfx_buf, total_disk, &written) != 0 ||
-        written != total_disk) {
-        scar_secure_zero_mem(pfx_buf, total_disk);
-        free(pfx_buf);
-        return 0;
-    }
-
-    /* Check model_geom_hash matches expected engine geometry before persisting */
+    /* Wave 2H-1 zero-copy streaming SCARQW4P: allocate ONLY the tiny preamble (<~1 MiB), never duplicate snap_buf! */
+    const size_t preamble_len = total_disk - snap_len;
+    uint8_t* preamble = (uint8_t*)malloc(preamble_len);
+    if (preamble == NULL) return 0;
+    size_t got_pre = 0u;
     ScarQw4DiskPrefixHeaderV1 dh;
-    memcpy(&dh, pfx_buf, sizeof(dh));
-    if (dh.model_geom_hash != cache->disk_expected_geom_hash) {
-        scar_secure_zero_mem(pfx_buf, total_disk);
-        free(pfx_buf);
+    if (scar_qw4_disk_prefix_prepare_preamble_ex(
+            tokens, route_ids_opt, route_tags_opt, n_tokens, snap_buf, snap_len,
+            cache->disk_expected_uscar_fp, preamble, preamble_len, &got_pre, &dh) != 0 ||
+        got_pre != preamble_len ||
+        dh.model_geom_hash != cache->disk_expected_geom_hash) {
+        scar_secure_zero_mem(preamble, preamble_len);
+        free(preamble);
         return 0;
     }
 
@@ -1096,7 +1098,7 @@ static int qw4_prefix_cache_put_disk(
         int fn = snprintf(fname, sizeof(fname), "pfx_%016llx_%u_%llu.qw4pfx",
                           (unsigned long long)th, n_tokens, (unsigned long long)seq);
         if (fn > 0 && (size_t)fn < sizeof(fname) &&
-            qw4_disk_write_file_atomic(cache->disk_dir_fd, fname, seq, pfx_buf, total_disk) == 0) {
+            qw4_disk_write_file_atomic_parts(cache->disk_dir_fd, fname, seq, preamble, preamble_len, snap_buf, snap_len) == 0) {
             char old_fname[80];
             memcpy(old_fname, ds->fname, sizeof(old_fname));
             if (cache->disk_cur_bytes >= (uint64_t)ds->file_bytes) {
@@ -1115,8 +1117,8 @@ static int qw4_prefix_cache_put_disk(
             }
             ok = 1;
         }
-        scar_secure_zero_mem(pfx_buf, total_disk);
-        free(pfx_buf);
+        scar_secure_zero_mem(preamble, preamble_len);
+        free(preamble);
         return ok;
     }
 
@@ -1136,8 +1138,8 @@ static int qw4_prefix_cache_put_disk(
         }
     }
     if (target < 0) {
-        scar_secure_zero_mem(pfx_buf, total_disk);
-        free(pfx_buf);
+        scar_secure_zero_mem(preamble, preamble_len);
+        free(preamble);
         return 0;
     }
 
@@ -1146,8 +1148,8 @@ static int qw4_prefix_cache_put_disk(
     int fn = snprintf(fname, sizeof(fname), "pfx_%016llx_%u_%llu.qw4pfx",
                       (unsigned long long)th, n_tokens, (unsigned long long)seq);
     if (fn <= 0 || (size_t)fn >= sizeof(fname)) {
-        scar_secure_zero_mem(pfx_buf, total_disk);
-        free(pfx_buf);
+        scar_secure_zero_mem(preamble, preamble_len);
+        free(preamble);
         return 0;
     }
     uint32_t* tcopy = (uint32_t*)malloc((size_t)n_tokens * sizeof(uint32_t));
@@ -1158,24 +1160,24 @@ static int qw4_prefix_cache_put_disk(
         free(tcopy);
         free(rcopy);
         free(gcopy);
-        scar_secure_zero_mem(pfx_buf, total_disk);
-        free(pfx_buf);
+        scar_secure_zero_mem(preamble, preamble_len);
+        free(preamble);
         return 0;
     }
     memcpy(tcopy, tokens, (size_t)n_tokens * sizeof(uint32_t));
     if (rcopy != NULL) memcpy(rcopy, route_ids_opt, (size_t)n_tokens);
     if (gcopy != NULL) memcpy(gcopy, route_tags_opt, (size_t)n_tokens * sizeof(uint32_t));
 
-    if (qw4_disk_write_file_atomic(cache->disk_dir_fd, fname, seq, pfx_buf, total_disk) != 0) {
+    if (qw4_disk_write_file_atomic_parts(cache->disk_dir_fd, fname, seq, preamble, preamble_len, snap_buf, snap_len) != 0) {
         free(tcopy);
         free(rcopy);
         free(gcopy);
-        scar_secure_zero_mem(pfx_buf, total_disk);
-        free(pfx_buf);
+        scar_secure_zero_mem(preamble, preamble_len);
+        free(preamble);
         return 0;
     }
-    scar_secure_zero_mem(pfx_buf, total_disk);
-    free(pfx_buf);
+    scar_secure_zero_mem(preamble, preamble_len);
+    free(preamble);
 
     Qw4DiskPrefixSlot* ds = &cache->disk_slots[target];
     ds->meta.occupied    = 1;
@@ -1205,49 +1207,35 @@ static int qw4_validate_snap_route_pairing(
     ScarQw4StateHeaderV1 sh;
     memcpy(&sh, snap_buf, sizeof(sh));
     if (memcmp(sh.magic, SCAR_QW4_STATE_MAGIC, 8u) != 0) return -1;
-    if (sh.version == SCAR_QW4_STATE_VERSION) {
-        if ((sh.flags & ~SCAR_QW4_STATE_FLAG_KNOWN_MASK) != 0u ||
-            sh.reserved[0] != 0u || sh.reserved[1] != 0u ||
-            sh.biorth_slots < SCAR_QW4_MIN_BIORTH_SLOTS || sh.biorth_slots > SCAR_QW4_MAX_BIORTH_SLOTS) {
-            return -1;
-        }
-        return scar_qw4_validate_route_ids_ex(route_ids_opt, route_tags_opt, n_tokens, 1u, NULL);
+    if (sh.version != SCAR_QW4_STATE_VERSION_V2) return -1;
+    if ((sh.flags & ~SCAR_QW4_STATE_FLAG_V2_ACTIVE_MASK) != 0u ||
+        (sh.flags & SCAR_QW4_STATE_FLAG_BIORTH_SLIM) == 0u ||
+        (uint64_t)sh.reserved[1] != SCAR_QW4_STATE_DESCS_OFFSET) {
+        return -1;
     }
-    if (sh.version == SCAR_QW4_STATE_VERSION_V2) {
-        if ((sh.flags & ~SCAR_QW4_STATE_FLAG_V2_ACTIVE_MASK) != 0u ||
-            (uint64_t)sh.reserved[1] != SCAR_QW4_STATE_DESCS_OFFSET) {
-            return -1;
-        }
-        uint32_t nb   = scar_qw4_state_v2_num_banks(sh.reserved[0]);
-        uint32_t pers = scar_qw4_state_v2_persisted_slots(sh.reserved[0]);
-        uint32_t kb   = scar_qw4_state_v2_biorth_buckets(sh.reserved[0]);
-        if (nb == 0u || nb > SCAR_QW4_MAX_RING_BANKS ||
-            !scar_core_qw4_biorth_geom_valid(sh.biorth_slots, kb, SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS)) {
-            return -1;
-        }
-        if (snap_len < (size_t)SCAR_QW4_STATE_DESCS_OFFSET + (size_t)nb * sizeof(ScarQw4RingBankSpec)) return -1;
-        ScarQw4RingBankSpec banks[SCAR_QW4_MAX_RING_BANKS];
-        memcpy(banks, snap_buf + (size_t)SCAR_QW4_STATE_DESCS_OFFSET, (size_t)nb * sizeof(ScarQw4RingBankSpec));
-        uint32_t calc_pers = 0u;
-        if (scar_qw4_validate_ring_banks(banks, nb, sh.ring_len, sh.sink_len,
-                                         SCAR_QW4_BANK_ACTIVE_MASK, &calc_pers, NULL, NULL) != 0 ||
-            calc_pers != pers) {
-            return -1;
-        }
-        const int hdr_el      = ((sh.flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
-        const int b0_el       = ((banks[0].policy_flags & SCAR_QW4_BANK_ELASTIC) != 0u) ? 1 : 0;
-        const int hdr_has_tag = ((sh.flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
-        const int has_sup     = (nb >= 2u && scar_qw4_banks_have_flag(banks, nb, SCAR_QW4_BANK_SUPERSEDE)) ? 1 : 0;
-        if (hdr_el != b0_el || hdr_has_tag != has_sup) return -1;
-        if (nb == 1u &&
-            (sh.flags & (SCAR_QW4_STATE_FLAG_RING_FP16 | SCAR_QW4_STATE_FLAG_RING_ELASTIC)) == 0u &&
-            kb == 1u) {
-            return -1;
-        }
-        if ((route_tags_opt != NULL ? 1 : 0) != hdr_has_tag) return -1;
-        return scar_qw4_validate_route_ids_ex(route_ids_opt, route_tags_opt, n_tokens, nb, (nb >= 2u) ? banks : NULL);
+    uint32_t nb   = scar_qw4_state_v2_num_banks(sh.reserved[0]);
+    uint32_t pers = scar_qw4_state_v2_persisted_slots(sh.reserved[0]);
+    uint32_t kb   = scar_qw4_state_v2_biorth_buckets(sh.reserved[0]);
+    if (nb == 0u || nb > SCAR_QW4_MAX_RING_BANKS ||
+        !scar_core_qw4_biorth_geom_valid(sh.biorth_slots, kb, SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS)) {
+        return -1;
     }
-    return -1;
+    if (snap_len < (size_t)SCAR_QW4_STATE_DESCS_OFFSET + (size_t)nb * sizeof(ScarQw4RingBankSpec)) return -1;
+    ScarQw4RingBankSpec banks[SCAR_QW4_MAX_RING_BANKS];
+    memcpy(banks, snap_buf + (size_t)SCAR_QW4_STATE_DESCS_OFFSET, (size_t)nb * sizeof(ScarQw4RingBankSpec));
+    uint32_t calc_pers = 0u;
+    if (scar_qw4_validate_ring_banks(banks, nb, sh.ring_len, sh.sink_len,
+                                     SCAR_QW4_BANK_ACTIVE_MASK, &calc_pers, NULL, NULL) != 0 ||
+        calc_pers != pers) {
+        return -1;
+    }
+    const int hdr_el      = ((sh.flags & SCAR_QW4_STATE_FLAG_RING_ELASTIC) != 0u) ? 1 : 0;
+    const int b0_el       = ((banks[0].policy_flags & SCAR_QW4_BANK_ELASTIC) != 0u) ? 1 : 0;
+    const int hdr_has_tag = ((sh.flags & SCAR_QW4_STATE_FLAG_HAS_RING_TAG) != 0u) ? 1 : 0;
+    const int has_sup     = (nb >= 2u && scar_qw4_banks_have_flag(banks, nb, SCAR_QW4_BANK_SUPERSEDE)) ? 1 : 0;
+    if (hdr_el != b0_el || hdr_has_tag != has_sup) return -1;
+    if ((route_tags_opt != NULL ? 1 : 0) != hdr_has_tag) return -1;
+    return scar_qw4_validate_route_ids_ex(route_ids_opt, route_tags_opt, n_tokens, nb, (nb >= 2u) ? banks : NULL);
 }
 
 int scar_qw4_prefix_cache_put_routed(

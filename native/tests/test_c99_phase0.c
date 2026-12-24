@@ -12449,18 +12449,22 @@ static int test_gate30_wavea1_state_snapshot_and_agent(void) {
     /* 2e. Forged causal invariant (wrong dn_conv_pos with valid CRCs!) */
     memcpy(bad, snap, snap_sz);
     {
+        ScarQw4StateHeaderV1 sh0;
+        memcpy(&sh0, bad, sizeof(sh0));
         ScarQw4StateLayerDescV1 ld0;
-        memcpy(&ld0, bad + (size_t)SCAR_QW4_STATE_DESCS_OFFSET, sizeof(ld0));
+        memcpy(&ld0, bad + (size_t)sh0.layer_descs_offset, sizeof(ld0));
         ld0.dn_conv_pos = (ld0.dn_conv_pos + 1u) % ld0.dn_conv_k;
-        memcpy(bad + (size_t)SCAR_QW4_STATE_DESCS_OFFSET, &ld0, sizeof(ld0));
+        memcpy(bad + (size_t)sh0.layer_descs_offset, &ld0, sizeof(ld0));
         scar_test_qw4_reseal_state_crcs(bad, snap_sz);
         CHECK_TRUE(scar_qw4_cpu_load_state_mem(eng, bad, snap_sz, 1) != 0, "Gate 30: forged dn_conv_pos rejected");
     }
     /* 2f. Injected NaN in dn_state_s with valid CRCs! */
     memcpy(bad, snap, snap_sz);
     {
+        ScarQw4StateHeaderV1 sh0;
+        memcpy(&sh0, bad, sizeof(sh0));
         ScarQw4StateLayerDescV1 ld0;
-        memcpy(&ld0, bad + (size_t)SCAR_QW4_STATE_DESCS_OFFSET, sizeof(ld0));
+        memcpy(&ld0, bad + (size_t)sh0.layer_descs_offset, sizeof(ld0));
         uint32_t qnan = 0x7FC00000u;
         memcpy(bad + (size_t)ld0.payload_offset, &qnan, sizeof(qnan));
         scar_test_qw4_reseal_state_crcs(bad, snap_sz);
@@ -12493,7 +12497,7 @@ static int test_gate30_wavea1_state_snapshot_and_agent(void) {
         memcpy(bad, &sh, sizeof(sh));
         for (uint32_t l = 0u; l < sh.num_layers; ++l) {
             ScarQw4StateLayerDescV1 ld;
-            size_t loff = (size_t)SCAR_QW4_STATE_DESCS_OFFSET + (size_t)l * sizeof(ld);
+            size_t loff = (size_t)sh.layer_descs_offset + (size_t)l * sizeof(ld);
             memcpy(&ld, bad + loff, sizeof(ld));
             if ((ld.layer_flags & SCAR_QW4_STATE_LAYER_DN) != 0u && ld.dn_conv_k > 0u) {
                 ld.dn_conv_pos = (uint32_t)(sh.step_idx % (uint64_t)ld.dn_conv_k);
@@ -14195,10 +14199,11 @@ static int test_gate31_wave2d0_ring_banks_and_v2(void) {
                    "Gate 31: K=1 save_state_mem failed");
         ScarQw4StateHeaderV1 h1;
         CHECK_TRUE(scar_qw4_state_validate_buf(sb1, wr1, 1, &h1) == 0 &&
-                   h1.version == SCAR_QW4_STATE_VERSION &&
-                   h1.reserved[0] == 0u && h1.reserved[1] == 0u &&
-                   h1.layer_descs_offset == SCAR_QW4_STATE_DESCS_OFFSET,
-                   "Gate 31: K=1 must emit verbatim SCARQW4S v1 header");
+                   h1.version == SCAR_QW4_STATE_VERSION_V2 &&
+                   (h1.flags & SCAR_QW4_STATE_FLAG_BIORTH_SLIM) != 0u &&
+                   h1.reserved[1] == SCAR_QW4_STATE_DESCS_OFFSET &&
+                   h1.layer_descs_offset == SCAR_QW4_STATE_DESCS_OFFSET + 64ULL,
+                   "Gate 31: K=1 must emit slim SCARQW4S v2|BIORTH_SLIM header");
         free(sb1);
         scar_qw4_cpu_close(e1);
     }
@@ -15341,8 +15346,13 @@ static int test_gate33_wave2d2_agent_pro_supersede_ring_fp16_and_v3_prefix_cache
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: forged version");
             bh = sh5; bh.version = SCAR_QW4_STATE_VERSION; bh.reserved[0] = 0u; bh.reserved[1] = 0u;
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: v1 with RING_FP16");
-            bh = sh5; bh.flags |= 0x0010u;
+            bh = sh5; bh.flags |= 0x0020u;
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: v2 unknown/inactive flag");
+            bh = sh5; bh.flags = SCAR_QW4_STATE_FLAG_BIORTH_SLIM;
+            bh.reserved[0] = scar_qw4_state_v2_pack_rsv0(1u, bh.ring_len, 1u);
+            CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) == 0 &&
+                       tmp_lay.sc_bknorm_bytes > 0ULL,
+                       "Gate 33: v2 nb==1 BIORTH_SLIM accepted with sc_bknorm");
             bh = sh5; bh.reserved[0] = scar_qw4_state_v2_pack_rsv0(5u, 28u, 3u);
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: v2 invalid kb=3");
             bh = sh5; bh.flags = 0u; bh.reserved[0] = scar_qw4_state_v2_pack_rsv0(1u, bh.ring_len, 1u);
@@ -15354,25 +15364,28 @@ static int test_gate33_wave2d2_agent_pro_supersede_ring_fp16_and_v3_prefix_cache
             /* F1: forged v2 reserved[1] != SCAR_QW4_STATE_DESCS_OFFSET */
             bh = sh5; bh.reserved[1] = 0u;
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: v2 reserved[1]!=384");
-            /* F2: impossible v2 bank-partition geometry + tight-boundary positive controls */
-            bh = sh5; bh.flags = 0u; bh.ring_len = 8u; bh.reserved[0] = scar_qw4_state_v2_pack_rsv0(8u, 8u, 1u);
+            /* F2: impossible v2 bank-partition geometry + tight-boundary positive controls (all require BIORTH_SLIM!) */
+            bh = sh5; bh.flags = 0u; bh.ring_len = 32u; bh.sink_len = 4u;
+            bh.reserved[0] = scar_qw4_state_v2_pack_rsv0(2u, 4u, 1u);
+            CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: v2 missing BIORTH_SLIM rejected");
+            bh = sh5; bh.flags = SCAR_QW4_STATE_FLAG_BIORTH_SLIM; bh.ring_len = 8u; bh.reserved[0] = scar_qw4_state_v2_pack_rsv0(8u, 8u, 1u);
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: nb*4 > ring_len");
-            bh = sh5; bh.flags = 0u; bh.ring_len = 32u; bh.reserved[0] = scar_qw4_state_v2_pack_rsv0(2u, 31u, 1u);
+            bh = sh5; bh.flags = SCAR_QW4_STATE_FLAG_BIORTH_SLIM; bh.ring_len = 32u; bh.reserved[0] = scar_qw4_state_v2_pack_rsv0(2u, 31u, 1u);
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: eph tail < 4");
-            bh = sh5; bh.flags = 0u; bh.ring_len = 32u; bh.sink_len = 6u;
+            bh = sh5; bh.flags = SCAR_QW4_STATE_FLAG_BIORTH_SLIM; bh.ring_len = 32u; bh.sink_len = 6u;
             bh.reserved[0] = scar_qw4_state_v2_pack_rsv0(2u, 4u, 1u);
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: sink_len > pers");
             bh.sink_len = 4u;
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) == 0, "Gate 33: tight pos sink_len == pers");
-            bh = sh5; bh.flags = SCAR_QW4_STATE_FLAG_HAS_RING_TAG; bh.ring_len = 32u; bh.sink_len = 2u;
+            bh = sh5; bh.flags = SCAR_QW4_STATE_FLAG_HAS_RING_TAG | SCAR_QW4_STATE_FLAG_BIORTH_SLIM; bh.ring_len = 32u; bh.sink_len = 2u;
             bh.reserved[0] = scar_qw4_state_v2_pack_rsv0(2u, 4u, 1u);
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: HAS_RING_TAG pers<8");
-            bh = sh5; bh.flags = SCAR_QW4_STATE_FLAG_HAS_RING_TAG; bh.ring_len = 16u; bh.sink_len = 4u;
+            bh = sh5; bh.flags = SCAR_QW4_STATE_FLAG_HAS_RING_TAG | SCAR_QW4_STATE_FLAG_BIORTH_SLIM; bh.ring_len = 16u; bh.sink_len = 4u;
             bh.reserved[0] = scar_qw4_state_v2_pack_rsv0(2u, 12u, 1u);
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: HAS_RING_TAG nb=2 eph>0");
             bh.reserved[0] = scar_qw4_state_v2_pack_rsv0(2u, 16u, 1u);
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) == 0, "Gate 33: tight pos HAS_RING_TAG nb=2 eph=0");
-            bh = sh5; bh.flags = 0u; bh.ring_len = 12u; bh.sink_len = 0u;
+            bh = sh5; bh.flags = SCAR_QW4_STATE_FLAG_BIORTH_SLIM; bh.ring_len = 12u; bh.sink_len = 0u;
             bh.reserved[0] = scar_qw4_state_v2_pack_rsv0(3u, 6u, 1u);
             CHECK_TRUE(scar_qw4_state_calc_layer_layout(&bh, &ld5_open, &tmp_lay) != 0, "Gate 33: floor(6/4)+floor(6/4)<3");
             bh.reserved[0] = scar_qw4_state_v2_pack_rsv0(3u, 8u, 1u);
@@ -16906,6 +16919,67 @@ static int test_gate37_wave2e2_biorth_kb8_squared_energy_and_coherent_drain(void
                    scar_qw4_state_v2_biorth_buckets(sh8.reserved[0]) == 8u &&
                    scar_qw4_cpu_load_state_mem(e8, sbuf, swr, 1) == 0,
                    "Gate 37C: SCARQW4S v2 kb=8 save/validate/load round-trip");
+        /* Stage A-1: streaming SCARQW4P preamble vs monolithic pack_buf_ex 0.0-ULP parity on real SCARQW4S v2|BIORTH_SLIM */
+        {
+            uint64_t ufp = scar_qw4_cpu_uscar_fingerprint(e8);
+            size_t tot_p = scar_qw4_disk_prefix_calc_total_bytes_ex(160u, 0, 0, swr);
+            uint8_t* mono_p = (uint8_t*)malloc(tot_p);
+            uint8_t* pre_p  = (uint8_t*)malloc(tot_p);
+            size_t mono_wr = 0u, pre_wr = 0u;
+            ScarQw4DiskPrefixHeaderV1 phdr;
+            CHECK_TRUE(tot_p > swr && mono_p != NULL && pre_p != NULL &&
+                       scar_qw4_disk_prefix_pack_buf_ex(seq, NULL, NULL, 160u, sbuf, swr, ufp,
+                                                        mono_p, tot_p, &mono_wr) == 0 &&
+                       scar_qw4_disk_prefix_prepare_preamble_ex(seq, NULL, NULL, 160u, sbuf, swr, ufp,
+                                                                pre_p, tot_p, &pre_wr, &phdr) == 0 &&
+                       pre_wr + swr == mono_wr &&
+                       phdr.snap_len == (uint64_t)swr &&
+                       memcmp(mono_p, pre_p, pre_wr) == 0 &&
+                       memcmp(mono_p + pre_wr, sbuf, swr) == 0,
+                       "Stage A-1: streaming SCARQW4P preamble 0.0-ULP parity");
+            free(pre_p);
+            free(mono_p);
+        }
+        /* Stage A-1 Post-Review (AC-4): forged sc_bknorm == 0u on active Biorth slot (m < bc) MUST be rejected */
+        {
+            int tested_zero_bkn = 0;
+            for (uint32_t l = 0u; l < sh8.num_layers && !tested_zero_bkn; ++l) {
+                ScarQw4StateLayerDescV1 ld;
+                memcpy(&ld, sbuf + (size_t)sh8.layer_descs_offset + (size_t)l * sizeof(ld), sizeof(ld));
+                if ((ld.layer_flags & SCAR_QW4_STATE_LAYER_SCACHE) == 0u) continue;
+                ScarQw4StateLayerLayout lay;
+                CHECK_TRUE(scar_qw4_state_calc_layer_layout(&sh8, &ld, &lay) == 0, "Stage A-1 AC-4: calc layer layout");
+                uint8_t* lb = sbuf + (size_t)ld.payload_offset;
+                const uint32_t kb8 = scar_qw4_state_v2_biorth_buckets(sh8.reserved[0]);
+                const uint32_t b_sub8 = sh8.biorth_slots / kb8;
+                for (uint32_t hkv = 0u; hkv < ld.qsa_n_kv && !tested_zero_bkn; ++hkv) {
+                    for (uint32_t bk = 0u; bk < kb8 && !tested_zero_bkn; ++bk) {
+                        uint32_t bc = scar_ld_le32(lb + (size_t)lay.sc_bcnt_off + ((size_t)hkv * (size_t)kb8 + (size_t)bk) * 4u);
+                        if (bc == 0u) continue;
+                        size_t sidx = (size_t)hkv * (size_t)sh8.biorth_slots + (size_t)bk * (size_t)b_sub8;
+                        uint8_t* bad = (uint8_t*)malloc(swr);
+                        CHECK_TRUE(bad != NULL, "Stage A-1 AC-4: malloc bad");
+                        memcpy(bad, sbuf, swr);
+                        scar_st_u32(bad + (size_t)ld.payload_offset + (size_t)lay.sc_bknorm_off + sidx * 4u, 0u);
+                        uint32_t pcrc = scar_crc32_compute(
+                            bad + (size_t)SCAR_QW4_STATE_RECENT_OFFSET,
+                            swr - (size_t)SCAR_QW4_STATE_RECENT_OFFSET, 0u);
+                        ScarQw4StateHeaderV1 bh;
+                        memcpy(&bh, bad, sizeof(bh));
+                        bh.payload_crc32 = pcrc;
+                        bh.hdr_crc32 = 0u;
+                        memcpy(bad, &bh, sizeof(bh));
+                        bh.hdr_crc32 = scar_crc32_compute(bad, offsetof(ScarQw4StateHeaderV1, hdr_crc32), 0u);
+                        memcpy(bad, &bh, sizeof(bh));
+                        CHECK_TRUE(scar_qw4_state_validate_buf(bad, swr, 1, NULL) != 0,
+                                   "Stage A-1 AC-4: reject forged sc_bknorm == 0u on active Biorth slot");
+                        free(bad);
+                        tested_zero_bkn = 1;
+                    }
+                }
+            }
+            CHECK_TRUE(tested_zero_bkn == 1, "Stage A-1 AC-4: exercised active Biorth slot in Gate 37C");
+        }
         free(sbuf);
         scar_qw4_cpu_close(e8);
 
@@ -17009,6 +17083,104 @@ static int test_gate37_wave2e2_biorth_kb8_squared_energy_and_coherent_drain(void
         CHECK_TRUE(brv[0] == 17u && brv[1] == 9u && brv[2] == 0u, "Stage B-2: extract_bank_rvals K=2");
         scar_qw4_extract_bank_rvals(1u, NULL, 42u, brv);
         CHECK_TRUE(brv[0] == 42u && brv[1] == 0u, "Stage B-2: extract_bank_rvals K=1");
+
+        /* Stage A-1 (Wave 2H-1): packed 32-bit knorm + unit_row_2e_knorm extremes + biorth_all_full + streaming SCARQW4P */
+        {
+            CHECK_TRUE(scar_core_qw4_knorm_pack_u32(0.0f, 0) == 0u &&
+                       scar_core_qw4_knorm_pack_u32(NAN, 0) == 0u &&
+                       scar_core_qw4_knorm_pack_u32(INFINITY, 0) == 0u &&
+                       scar_core_qw4_knorm_valid_u32(0u) == 1 &&
+                       scar_core_qw4_knorm_valid_u32(1u) == 0 &&
+                       scar_core_qw4_knorm_valid_u32(107u << 23u) == 0 &&
+                       scar_core_qw4_knorm_valid_u32(393u << 23u) == 0,
+                       "Stage A-1: knorm fail-closed zero/NaN/Inf/OOB");
+            uint32_t pk1 = scar_core_qw4_knorm_pack_u32(0.75f, 12);
+            float um = 0.0f; int ue = 0;
+            scar_core_qw4_knorm_unpack_f32(pk1, &um, &ue);
+            CHECK_TRUE(scar_core_qw4_knorm_valid_u32(pk1) == 1 && um == 0.75f && ue == 12,
+                       "Stage A-1: knorm 0.0-ULP round-trip");
+            uint32_t pk_hi = scar_core_qw4_knorm_pack_u32(0.99999994f, 134);
+            uint32_t pk_lo = scar_core_qw4_knorm_pack_u32(0.5f, -148);
+            CHECK_TRUE(scar_core_qw4_knorm_valid_u32(pk_hi) == 1 && scar_core_qw4_knorm_valid_u32(pk_lo) == 1,
+                       "Stage A-1: knorm extreme exponent bounds [-148, +134]");
+
+            /* unit_row_2e_knorm on +-FLT_MAX, 1e-42 subnormal, NaN, and normal vectors */
+            float v_max[4] = { FLT_MAX, -FLT_MAX, 0.0f, 0.0f };
+            uint32_t kn_max = scar_qw4_unit_row_2e_knorm_f32(v_max, v_max, 4u);
+            scar_core_qw4_knorm_unpack_f32(kn_max, &um, &ue);
+            CHECK_TRUE(scar_core_qw4_knorm_valid_u32(kn_max) == 1 && ue >= 128 &&
+                       fabsf(v_max[0] - 0.70710677f) < 1e-5f && fabsf(v_max[1] + 0.70710677f) < 1e-5f,
+                       "Stage A-1: unit_row_2e_knorm +-FLT_MAX no overflow");
+
+            float v_sub[4] = { 1.0e-42f, 0.0f, -1.0e-42f, 0.0f };
+            uint32_t kn_sub = scar_qw4_unit_row_2e_knorm_f32(v_sub, v_sub, 4u);
+            scar_core_qw4_knorm_unpack_f32(kn_sub, &um, &ue);
+            CHECK_TRUE(scar_core_qw4_knorm_valid_u32(kn_sub) == 1 && ue < -130 &&
+                       fabsf(v_sub[0] - 0.70710677f) < 1e-4f,
+                       "Stage A-1: unit_row_2e_knorm 1e-42 subnormal FTZ-safe");
+
+            float v_zero[4] = { 0.0f, -0.0f, NAN, 0.0f };
+            CHECK_TRUE(scar_qw4_unit_row_2e_knorm_f32(v_zero, v_zero, 4u) == 0u,
+                       "Stage A-1: unit_row_2e_knorm zero+NaN returns 0u");
+
+            CHECK_TRUE(scar_core_qw4_biorth_all_full(2048u, 32u, 64u) == 1 &&
+                       scar_core_qw4_biorth_all_full(2047u, 32u, 64u) == 0 &&
+                       scar_core_qw4_biorth_all_full(0u, 32u, 64u) == 0,
+                       "Stage A-1: biorth_all_full predicate");
+
+            /* Stage A-1 Post-Review fixes: proj_sq_ok bounds, single-source recompute_ginv_head_f64,
+             * forged v1/non-slim v2 PrefixCache rejection, and active sc_bknorm == 0u rejection */
+            CHECK_TRUE(scar_core_qw4_biorth_proj_sq_ok_f32(0.0f) == 1 &&
+                       scar_core_qw4_biorth_proj_sq_ok_f32(-5.0e-5f) == 1 &&
+                       scar_core_qw4_biorth_proj_sq_ok_f32(1.005f) == 1 &&
+                       scar_core_qw4_biorth_proj_sq_ok_f32(-1.0e-3f) == 0 &&
+                       scar_core_qw4_biorth_proj_sq_ok_f32(1.02f) == 0 &&
+                       scar_core_qw4_biorth_proj_sq_ok_f32(NAN) == 0 &&
+                       scar_core_qw4_biorth_proj_sq_ok_f32(INFINITY) == 0,
+                       "Stage A-1: scar_core_qw4_biorth_proj_sq_ok_f32 bounds");
+
+            {
+                float kh[2u * 4u] = { 1.0f, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+                double gram[4], rhs[2], sol[2];
+                float ginv[16], uloo[4];
+                int ok_spd = scar_qw4_biorth_recompute_ginv_head_f64(kh, 2u, 4u, 4u, gram, rhs, sol, ginv, uloo);
+                CHECK_TRUE(ok_spd == 1 && fabsf(ginv[0] - (1.0f / 1.001f)) < 1e-5f && fabsf(ginv[1]) < 1e-6f &&
+                           uloo[0] > 0.99f && uloo[1] > 0.99f,
+                           "Stage A-1: scar_qw4_biorth_recompute_ginv_head_f64 SPD success");
+                float kh_bad[2u * 4u] = { NAN, 0.0f, 0.0f, 0.0f, 0.0f, 1.0f, 0.0f, 0.0f };
+                int ok_bad = scar_qw4_biorth_recompute_ginv_head_f64(kh_bad, 2u, 4u, 4u, gram, rhs, sol, ginv, uloo);
+                CHECK_TRUE(ok_bad == 0 && ginv[0] == 0.0f && uloo[0] == 0.0f,
+                           "Stage A-1: scar_qw4_biorth_recompute_ginv_head_f64 fail-closed on NaN");
+            }
+
+            {
+                ScarQw4PrefixCache* pc = scar_qw4_prefix_cache_create(4u, 1024u * 1024u);
+                CHECK_TRUE(pc != NULL, "Stage A-1: prefix cache create");
+                uint8_t fake_snap[512];
+                memset(fake_snap, 0, sizeof(fake_snap));
+                ScarQw4StateHeaderV1 fh;
+                memset(&fh, 0, sizeof(fh));
+                memcpy(fh.magic, SCAR_QW4_STATE_MAGIC, 8u);
+                fh.version = SCAR_QW4_STATE_VERSION; /* forged v1 */
+                fh.ring_len = 8u; fh.biorth_slots = 4u; fh.sink_len = 2u;
+                memcpy(fake_snap, &fh, sizeof(fh));
+                uint32_t tok1[2] = { 1u, 2u };
+                CHECK_TRUE(scar_qw4_prefix_cache_put_routed(pc, tok1, NULL, NULL, 2u, fake_snap, sizeof(fake_snap)) != 0,
+                           "Stage A-1: prefix_cache_put_routed rejects forged v1 snapshot");
+                fh.version = SCAR_QW4_STATE_VERSION_V2;
+                fh.flags   = SCAR_QW4_STATE_FLAG_RING_FP16; /* v2 missing BIORTH_SLIM */
+                fh.reserved[0] = scar_qw4_state_v2_pack_rsv0(1u, 8u, 1u);
+                fh.reserved[1] = (uint32_t)SCAR_QW4_STATE_DESCS_OFFSET;
+                memcpy(fake_snap, &fh, sizeof(fh));
+                ScarQw4RingBankSpec b0;
+                memset(&b0, 0, sizeof(b0));
+                b0.cap = 8u;
+                memcpy(fake_snap + (size_t)SCAR_QW4_STATE_DESCS_OFFSET, &b0, sizeof(b0));
+                CHECK_TRUE(scar_qw4_prefix_cache_put_routed(pc, tok1, NULL, NULL, 2u, fake_snap, sizeof(fake_snap)) != 0,
+                           "Stage A-1: prefix_cache_put_routed rejects non-BIORTH_SLIM v2 snapshot");
+                scar_qw4_prefix_cache_destroy(pc);
+            }
+        }
     }
 
     printf("[PASS] Gate 37: Wave 2E-2 Biorth Anti-Freeze (kb=8 H_4, Squared Behrens-Scharf, Per-Head surp_h, Anchor-Only & Coherent Drain)\n");

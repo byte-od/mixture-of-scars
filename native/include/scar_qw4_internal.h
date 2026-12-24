@@ -36,7 +36,7 @@ typedef struct {
 /* Wave 2D-2/2D-3 DRY: Single-source state_v2_flags resolver shared by C99, Metal, CUDA & state_bind_init_common. */
 static inline uint32_t scar_qw4_state_v2_flags_from_cfg(const ScarQw4EngineConfig* cfg) {
     if (cfg == NULL) return 0u;
-    uint32_t f = 0u;
+    uint32_t f = SCAR_QW4_STATE_FLAG_BIORTH_SLIM;
     if (cfg->ring_fp16    != 0) f |= SCAR_QW4_STATE_FLAG_RING_FP16;
     if (cfg->ring_elastic != 0) f |= SCAR_QW4_STATE_FLAG_RING_ELASTIC;
     if (cfg->num_ring_banks >= 2u &&
@@ -141,8 +141,7 @@ static inline int scar_qw4_calc_scache_layer_sizes(
         scar_checked_add_u64(&tot, (uint64_t)out_sz->sink_kv_bytes) != 0 ||
         scar_checked_add_u64(&tot, (uint64_t)out_sz->biorth_kv_bytes) != 0 ||
         scar_checked_add_u64(&tot, (uint64_t)out_sz->biorth_kv_bytes) != 0 ||
-        scar_checked_add_u64(&tot, (uint64_t)out_sz->biorth_kv_bytes) != 0 ||
-        scar_checked_add_u64(&tot, (uint64_t)out_sz->biorth_kv_bytes) != 0 ||
+        scar_checked_add_u64(&tot, (uint64_t)out_sz->biorth_scalar_bytes) != 0 ||
         scar_checked_add_u64(&tot, (uint64_t)out_sz->biorth_scalar_bytes) != 0 ||
         scar_checked_add_u64(&tot, (uint64_t)out_sz->biorth_scalar_bytes) != 0 ||
         scar_checked_add_u64(&tot, (uint64_t)out_sz->biorth_scalar_bytes) != 0 ||
@@ -843,6 +842,69 @@ static inline void scar_qw4_uscar_plan_capture(
                          (uint64_t)SCAR_QW4_USCAR_MAX_OBS);
     }
 }
+
+/* Wave 2H-1 DRY: Exact 2^E unit-row normalization returning packed uint32_t knorm (zero FLT_MAX clamp, zero FTZ). */
+static inline uint32_t scar_qw4_unit_row_2e_knorm_f32(const float* src, float* dst_unit, uint32_t n) {
+    uint32_t amax_u = 0u;
+    for (uint32_t i = 0u; i < n; ++i) {
+        uint32_t u = scar_f32_to_bits(scar_sanitize_f32(src[i])) & 0x7FFFFFFFu;
+        if (u > amax_u) amax_u = u;
+    }
+    if (amax_u == 0u) {
+        for (uint32_t i = 0u; i < n; ++i) dst_unit[i] = 0.0f;
+        return 0u;
+    }
+    int e_max = 0;
+    (void)scar_core_frexp_ieee_bits(amax_u, &e_max);
+    double sum_sq = 0.0;
+    for (uint32_t i = 0u; i < n; ++i) {
+        float xs = scar_core_qw4_ldexp_bits_f32(scar_sanitize_f32(src[i]), -e_max);
+        dst_unit[i] = xs;
+        sum_sq += (double)xs * (double)xs;
+    }
+    if (!(sum_sq > 0.0) || !isfinite(sum_sq)) {
+        for (uint32_t i = 0u; i < n; ++i) dst_unit[i] = 0.0f;
+        return 0u;
+    }
+    double nrm_d = sqrt(sum_sq);
+    double inv_d = 1.0 / nrm_d;
+    for (uint32_t i = 0u; i < n; ++i) {
+        dst_unit[i] = scar_sanitize_f32((float)((double)dst_unit[i] * inv_d));
+    }
+    return scar_core_qw4_knorm_pack_u32((float)nrm_d, e_max);
+}
+
+/* Wave 2H-1 DRY: Single-head FP64 Cholesky G^{-1} + exact ridge Behrens-Scharf u_loo recomputation
+ * with strict FP32 range & Woodbury SPD envelope validation (shared by scar_qw4_biorth_rebuild_ginv_all_host
+ * and C99 CPU SCache engine). Caller supplies scratch gram[m_cnt*m_cnt], rhs[m_cnt], sol[m_cnt].
+ * Returns 1 on SPD success, 0 on fail-closed failure (zeroing ginv_h[b_sub*b_sub] and u_loo_h[0..m_cnt-1]). */
+int scar_qw4_biorth_recompute_ginv_head_f64(
+    const float* keys_h,
+    uint32_t m_cnt,
+    uint32_t b_sub,
+    uint32_t hd,
+    double* gram,
+    double* rhs,
+    double* sol,
+    float* ginv_h,
+    float* u_loo_h
+);
+
+/* Wave 2H-1 DRY: Single-source host FP64 Cholesky rebuild of persistent Biorth G^{-1} and u_loo across all (hkv, bk)
+ * after load_state_mem/file (shared by C99 CPU, Apple Metal UMA, and NVIDIA CUDA before H2D upload).
+ * Sets meta_buf GINV_VALID_OFF=1, GINV_WRITES_OFF=0 (or valid_flags[hkv*kb+bk]=1) on SPD success, 0 on failure. */
+int scar_qw4_biorth_rebuild_ginv_all_host(
+    const float* biorth_k,
+    uint32_t n_kv,
+    uint32_t b_tot,
+    uint32_t kb,
+    uint32_t hd,
+    const uint32_t* bcnt_direct_opt,
+    uint32_t* sc_meta_buf_opt,
+    float* biorth_ginv,
+    float* biorth_u_loo,
+    uint8_t* ginv_valid_direct_opt
+);
 
 /* Stage B-2 DRY (H4c): Callback-free single-source de-interleave + causal fact target build + uscar_v2_mint_rrr_cartridge
  * + CRC32 hdr refresh + anti-DSE scar_secure_zero_mem of all 4 temporary buffers (shared by Apple Metal & NVIDIA CUDA).

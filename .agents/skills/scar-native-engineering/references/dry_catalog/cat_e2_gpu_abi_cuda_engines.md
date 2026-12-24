@@ -1,6 +1,6 @@
 # Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`85` Estado 1 + `35` Estado 2 = `120` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`87` Estado 1 + `35` Estado 2 = `122` símbolos (`0` Estado 3)**
 
 ## Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
@@ -54,6 +54,7 @@
 | `SCAR_QW4_ELEM_MODE_QSA_DEINTERLEAVE` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `7u` de `k_qw4_elem_op` (deinterleave Q+gate, `MSL` + `CUDA`, Step 2B) |
 | `SCAR_QW4_ELEM_MODE_USCAR_CAP_OBS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `8u` de `k_qw4_elem_op` (captura Online RRR, `MSL` + `CUDA`, Step 2B) |
 | `SCAR_QW4_ELEM_MODE_DN_PREP_QK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `9u` de `k_qw4_elem_op` (normalização `SatL2` Q/K + `rsqrt(kd)` DeltaNet hoisted, `Metal` + `MSL`, Wave 2G-1) |
+| `SCAR_QW4_ELEM_MODE_SCACHE_PREP_Q_SO2` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Modo `10u` de `k_qw4_elem_op` (empacotamento + rotação `SO(2)` de `Q` em `d_work_d` preservando `q_raw`, `Metal` + `MSL`, Wave 2H-1) |
 | `scar_core_qw4_pack_rms_aux0` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Empacotador retrocompatível `(has_w, skip_rms, apply_z_gate, row_stride)` em `ep.aux0` (`Metal` + Gate 27z, Wave 2G-1) |
 | `scar_core_qw4_rms_aux0_has_w` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `has_w` de `ep.aux0` (`MSL` + `CUDA`, Wave 2G-1) |
 | `scar_core_qw4_rms_aux0_skip_rms` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `skip_rms` de `ep.aux0` (`MSL` + `CUDA`, Wave 2G-1) |
@@ -63,6 +64,7 @@
 | `SCAR_QW4_ENGRAM_FLAG_HAS_NORM_KEY` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x02u` de `ScarGpuEngramFuseParams.flags` (`Metal` + `MSL` + `CUDA`, Step 2B) |
 | `SCAR_QW4_ENGRAM_FLAG_HAS_NORM_QUERY` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x04u` de `ScarGpuEngramFuseParams.flags` (`Metal` + `MSL` + `CUDA`, Step 2B) |
 | `SCAR_QW4_ENGRAM_FLAG_HAS_NORM_CONV` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x08u` de `ScarGpuEngramFuseParams.flags` (`Metal` + `MSL` + `CUDA`, Step 2B) |
+| `SCAR_QW4_ENGRAM_FLAG_BATCH_CONV_ONLY` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x10u` de `ScarGpuEngramFuseParams.flags` para Fase 2 causal stackless em lote `k_qw4_engram_fuse` (`Metal` + `MSL` + Gate 27aa, Wave 2H-1) |
 | `scar_qw4_validate_and_build_routed_slot` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Validador Law-1 e construtor único de `ScarGpuMoeExpertSlot` (`Metal` + `CUDA`, Step 2B) |
 | `ScarQw4CudaEngine` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Handle opaco do motor NVIDIA CUDA residente em HBM (Step 2B) |
 | `ScarQw4CudaStats` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Telemetria de dispositivo/VRAM do motor CUDA (Step 2B) |

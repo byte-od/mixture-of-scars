@@ -1,6 +1,6 @@
 # Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`/`SCARQW4P`), `Safetensors` & `ScarJsonCursor`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`123` Estado 1 + `9` Estado 2 = `132` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`126` Estado 1 + `9` Estado 2 = `135` símbolos (`0` Estado 3)**
 
 ## Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`/`SCARQW4P`), `Safetensors` & `ScarJsonCursor`
 
@@ -115,7 +115,10 @@
 | `SCAR_QW4_STATE_FLAG_RING_FP16` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Flag `0x02u` de `SCARQW4S v2` ativando `Ring K/V FP16` + `sc_rkvexp` (`scar_qw4_internal.h` + `scar_qw4_containers.c` + `scar_qw4_agent.c`, Wave 2D-2) |
 | `SCAR_QW4_STATE_FLAG_RING_ELASTIC` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Flag `0x04u` de `SCARQW4S v2` ativando `Bank 0` elástico 2-Zonas + `sc_rbirth` mesmo em `nb==1` (`scar_qw4_internal.h` + `scar_qw4_containers.c` + Gate 34, Wave 2D-3) |
 | `SCAR_QW4_STATE_FLAG_HAS_RING_TAG` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Flag `0x08u` de `SCARQW4S v2` ativando `sc_rtag` (`ArtifactRing` `SUPERSEDE`; `scar_qw4_internal.h` + `scar_qw4_containers.c` + `scar_qw4_agent.c`, Wave 2D-2) |
-| `SCAR_QW4_STATE_FLAG_V2_ACTIVE_MASK` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Máscara ativa `HAS_ENGRAM \| RING_FP16 \| RING_ELASTIC \| HAS_RING_TAG` (`scar_qw4_state_calc_layer_layout` + `scar_qw4_state_validate_buf`, Wave 2D-3) |
+| `SCAR_QW4_STATE_FLAG_BIORTH_SLIM` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Flag `0x10u` de `SCARQW4S v2` slim zero-poles com `sc_biorth_knorm` empacotado 32-bit (`scar_qw4_internal.h` + `scar_qw4_containers.c` + Gates 31/33, Wave 2H-1) |
+| `SCAR_QW4_STATE_FLAG_V2_ACTIVE_MASK` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Máscara ativa `0x1Fu` (`HAS_ENGRAM \| RING_FP16 \| RING_ELASTIC \| HAS_RING_TAG \| BIORTH_SLIM`, Wave 2H-1) |
+| `scar_qw4_biorth_recompute_ginv_head_f64` | `native/include/scar_qw4_internal.h` | C11 / C++20 | Solver Cholesky FP64 por cabeça `(G + lam I)^{-1}` + `u_loo` com guarda de envelope SPD Woodbury (`scar_qw4_containers.c` + `scar_qw4_engine_cpu.c` + Gate 37, Wave 2H-1) |
+| `scar_qw4_disk_prefix_prepare_preamble_ex` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Construtor zero-copy de preâmbulo `SCARQW4P v1/v2/v3` com CRC32 encadeado sem clonar `snap_buf` (`scar_qw4_containers.c` + `scar_qw4_agent.c` + Gate 37, Wave 2H-1) |
 | `SCAR_QW4_DISK_PREFIX_VERSION_V3` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Versão `3u` de `SCARQW4P` (`(tokens, route_ids, route_tags)` pareado com `SCARQW4S v2 HAS_RING_TAG`, Wave 2D-2) |
 | `scar_qw4_disk_prefix_expected_version` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Mapeador bijetivo `const ScarQw4StateHeaderV1* -> v1/v2/v3` (`scar_qw4_containers.c` + `scar_qw4_agent.c`, Wave 2D-2) |
 | `scar_qw4_disk_prefix_key_bytes_u64` | `native/include/scar_qw4_containers.h` | C11 / C++20 | Calculadora 64-bit overflow-safe de bytes de chave `4*n`/`5*n`/`9*n` (`scar_qw4_containers.c` + `scar_qw4_agent.c` + `scar_test_qw4_reseal_disk_prefix_crcs` em Gates 32/33, Wave 2D-2) |
@@ -129,14 +132,14 @@
 | `SCAR_QW4_MOE_GROUP_MAX_BATCH` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Janela cross-microbatch MoE `512u` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm` + Gate `27y`, Wave 2F-3) |
 | `SCAR_QW4_MOE_GROUP_MAX_ASSIGN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Capacidade `4096u` (`512 * 8`) de atribuições MoE cross-microbatch (`scar_infer_shaders.metal` + `scar_qw4_metal.mm` + Gate `27y`, Wave 2F-3) |
 | `SCAR_QW4_MOE_COUNT_SORT_MAX_E` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `1024u` de especialistas para counting sort SRAM em `k_qw4_moe_group_sort` (`MSL` + `scar_qw4_metal.mm` + Gate `27y`, Wave 2F-3) |
-| `SCAR_QW4_SLAB_STREAM_MIN_S` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limiar `256u` de tokens para streaming assíncrono contíguo `LayerMoESlab` (`scar_qw4_metal.mm` + Gate `27y`, Wave 2F-3) |
+| `SCAR_QW4_SLAB_STREAM_MIN_S` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limiar `128u` de tokens para streaming assíncrono contíguo `LayerMoESlab` (`scar_qw4_metal.mm` + Gate `27y`, Wave 2F-3/2H-1) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
 | `ScarQw4SubId` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (enum canônico de sub-IDs `SCARQW41`) |
 | `scar_json_parse_i64` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (parser overflow-safe JSON `int64_t` em `scar_safetensors.c`; promover no 2º chamador direto) |
-| `SCAR_QW4_STATE_FLAG_V2_KNOWN_MASK` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (máscara `0x0Fu` de flags v2) |
+| `SCAR_QW4_STATE_FLAG_V2_KNOWN_MASK` | `native/include/scar_qw4_containers.h` | Já em `scar_qw4_containers.h` (máscara `0x1Fu` de flags v2, Wave 2H-1) |
 | `scar_hash_bytes_fnv1a32_nonzero` | `native/include/scar_codec_internal.h` | Já em `scar_codec_internal.h` (hash FNV-1a 32-bit `0 -> 1u` para tags `ArtifactRing`, `1×` em `qw4_extract_artifact_path_tag`, Wave 2D-2) |
 | `qw4_state_load_sorted_unique_births` | `native/src/c99/scar_qw4_containers.c` | Já em `scar_qw4_containers.c` (leitor/ordenador `qsort` + unicidade estrita de `ring_birth` elástico, `3×` local em `SCARQW4S v2` e `SCARQW4P v2/v3`, Wave 2D-3) |
 | `SCAR_QW4_SGM_RAW_MIN_ROWS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (piso `8u` linhas para despacho `k_qw4_raw_f16_gemm_sgm`, `1×` em `scar_qw4_metal.mm`, Wave 2F-2) |

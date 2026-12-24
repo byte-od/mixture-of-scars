@@ -1,6 +1,6 @@
 # Categoria F3 — Motor Qwen4-SCache (`scar_qw4_engine.h`, `scar_qw4_internal.h`), Camada Agêntica (`scar_qw4_agent.h`) & Ferramentas
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`175` Estado 1 + `13` Estado 2 = `188` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`177` Estado 1 + `13` Estado 2 = `190` símbolos (`0` Estado 3)**
 
 ## Categoria F3 — Motor Qwen4-SCache (`scar_qw4_engine.h`, `scar_qw4_internal.h`), Camada Agêntica (`scar_qw4_agent.h`) & Ferramentas
 
@@ -182,6 +182,8 @@
 | `scar_qw4_uscar_refresh_hdr` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Atualização CRC32-verificada de `UScarHeaderV2` em `MAP_SHARED` (`scar_qw4_containers.c` + `Metal` + `CUDA`, Stage B-2) |
 | `scar_qw4_uscar_plan_capture` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Planejador único de captura Online RRR `(r_use, max_obs, stride)` (`C99` + `Metal` + `CUDA`, Stage B-2) |
 | `scar_qw4_uscar_mint_from_cap_rows` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Unpack + causal targets + `uscar_v2_mint_rrr_cartridge` + refresh + `scar_secure_zero_mem` (`scar_qw4_containers.c` + `Metal` + `CUDA`, Stage B-2) |
+| `scar_qw4_unit_row_2e_knorm_f32` | `native/include/scar_qw4_internal.h` | C11 / C++20 | Normalização unitária `2^E` host retornando `knorm_u32` empacotado 32-bit sem clamp `FLT_MAX` (`scar_qw4_engine_cpu.c` + Gate 37, Wave 2H-1) |
+| `scar_qw4_biorth_rebuild_ginv_all_host` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Reconstrutor único FP64 Cholesky de `sc_biorth_ginv` + `u_loo` pós-`load_state` (`scar_qw4_containers.c` + `C99` + `Metal` + `CUDA`, Wave 2H-1) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
