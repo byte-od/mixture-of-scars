@@ -159,6 +159,7 @@ struct Qw4MtlLayer {
     bool          moe_all_blk64_gu    = true;
     bool          moe_all_blk64_dn    = true;
     bool          moe_all_i4_sgm      = true;
+    bool          moe_any_needs_x_col = false;
 
     /* PLE / Engram (Layer 1) */
     Qw4MtlMatSlot ple_key_proj, ple_value_proj;
@@ -782,6 +783,10 @@ struct ScarQw4MetalEngine {
     uint32_t              gemv_tile_stride        = 0u;
     uint32_t              moe_gemm_scratch_stride = 0u;
     uint32_t              moe_gemm_tile_stride    = 0u;
+    size_t                x_col_buf_bytes         = 0u;
+    bool                  x_col_full_moe          = false;
+    uint32_t              prep_tg_64              = 64u;
+    uint32_t              prep_tg_256             = 256u;
     id<MTLBuffer>         d_batch_h_state   = nil; /* [prefill_super_batch * hc_count * D] transient prefill stream state */
     id<MTLBuffer>         d_batch_token_ids = nil; /* [prefill_super_batch] uint32_t */
     id<MTLBuffer>         d_x_col_m   = nil; /* [max(B_max*gemv_scr, assign_max*moe_scr)] */
@@ -889,6 +894,18 @@ static inline bool qw4_gp_can_use_prep_blk64(const ScarGpuBlockGemvParams& gp) {
     return ((gp.subflags2d & SCAR_SCI2D_SUBFLAG_FWHT_WIDE) == 0u) &&
            (gp.codec_mode == SCAR_SCI2D_CODEC_INT4_BLK64) &&
            (scar_core_qw4_gemv_tile_w(gp.subflags2d, gp.fwht_width) == 64u);
+}
+
+/* Wave 2J-1a: Exact match to k_qw4_gemv_prep_tiles need_col_out (scar_rank > 0 || num_col_spikes > 0 || !reg_fits). */
+static inline bool qw4_gp_needs_x_col(
+    const ScarGpuBlockGemvParams& gp,
+    uint32_t prep_tg_64,
+    uint32_t prep_tg_256
+) {
+    if (gp.scar_rank > 0u || gp.num_col_spikes > 0u) return true;
+    const uint32_t tile_w = scar_core_qw4_gemv_tile_w(gp.subflags2d, gp.fwht_width);
+    const uint32_t eff_tg = (tile_w <= 64u) ? prep_tg_64 : prep_tg_256;
+    return (eff_tg == 0u) || (tile_w > eff_tg * 4u);
 }
 
 /* Stage 2F-2: Single-source Apple7+ simdgroup_matrix eligibility for INT4_BLK64 (incl. FWHT_WIDE & COL_SPIKE_FP16). */
@@ -2558,7 +2575,7 @@ static int qw4_slab_commit_and_build_slots(
             }
         }
         uint32_t max_t_gu = 1u, max_t_dn = 1u, max_s_gu = 0u, max_s_dn = 0u;
-        bool all_b64_gu = true, all_b64_dn = true, all_sgm = true;
+        bool all_b64_gu = true, all_b64_dn = true, all_sgm = true, any_x_col = false;
         for (uint32_t e = 0u; e < ly.moe_num_experts; ++e) {
             const Qw4MtlLayer::Qw4MoeLruExpertMeta& meta = ly.moe_lru_experts[(size_t)e];
             const uint32_t nt_gu = qw4_gemv_num_tiles(meta.gu_slot.gemv);
@@ -2572,15 +2589,20 @@ static int qw4_slab_commit_and_build_slots(
             if (!qw4_gp_can_use_i4_sgm(meta.gu_slot.gemv) || !qw4_gp_can_use_i4_sgm(meta.dn_slot.gemv)) {
                 all_sgm = false;
             }
+            if (qw4_gp_needs_x_col(meta.gu_slot.gemv, eng->prep_tg_64, eng->prep_tg_256) ||
+                qw4_gp_needs_x_col(meta.dn_slot.gemv, eng->prep_tg_64, eng->prep_tg_256)) {
+                any_x_col = true;
+            }
         }
-        ly.moe_max_tiles_gu  = max_t_gu;
-        ly.moe_max_tiles_dn  = max_t_dn;
-        ly.moe_max_scar_gu   = max_s_gu;
-        ly.moe_max_scar_dn   = max_s_dn;
-        ly.moe_all_blk64_gu  = all_b64_gu;
-        ly.moe_all_blk64_dn  = all_b64_dn;
-        ly.moe_all_i4_sgm    = all_sgm;
-        ly.moe_all_validated = true;
+        ly.moe_max_tiles_gu    = max_t_gu;
+        ly.moe_max_tiles_dn    = max_t_dn;
+        ly.moe_max_scar_gu     = max_s_gu;
+        ly.moe_max_scar_dn     = max_s_dn;
+        ly.moe_all_blk64_gu    = all_b64_gu;
+        ly.moe_all_blk64_dn    = all_b64_dn;
+        ly.moe_all_i4_sgm      = all_sgm;
+        ly.moe_any_needs_x_col = any_x_col;
+        ly.moe_all_validated   = true;
     }
 
     ScarGpuMoeExpertSlot* sl_out = static_cast<ScarGpuMoeExpertSlot*>([eng->d_moe_slab_slots[slot] contents]);
@@ -3333,6 +3355,8 @@ int scar_qw4_metal_open(
 
         /* 6. Bind all model descriptors & build per-layer ScarGpuMoeExpertSlot[] / LRU metadata tables */
         eng->layers.resize(h->num_layers);
+        eng->prep_tg_64  = (uint32_t)scar_metal_clamped_tg(eng->pso_prep_tiles, 64u);
+        eng->prep_tg_256 = (uint32_t)scar_metal_clamped_tg_256(eng->pso_prep_tiles);
         const int vc = cfg.verify_crc ? 1 : 0;
         uint32_t max_padded_cols     = (uint32_t)SCAR_ALIGN64_U64(h->d_model);
         uint32_t max_tiles_any       = max_padded_cols >> 6;
@@ -3340,6 +3364,9 @@ int scar_qw4_metal_open(
         uint32_t max_moe_tiles_any   = max_tiles_any;
         uint32_t max_sh_padded_cols  = 0u;
         uint32_t max_sh_tiles        = 0u;
+        bool     any_moe_needs_x_col = false;
+        bool     any_sh_needs_x_col  = false;
+        bool     any_lazy_routed     = false;
         uint32_t max_work_dim        = h->d_model * 4u;
         uint32_t max_moe_inter       = 64u;
         uint32_t max_e_dim           = 64u;
@@ -3510,6 +3537,7 @@ int scar_qw4_metal_open(
                      * Shared experts (proj_kind 2..4) and expert_id == 0 are ALWAYS validated eagerly;
                      * e >= 1 are validated via scar_block_view_v6_bind in L2-hot pool/slab slots on first touch! */
                     const bool lazy_routed = (eng->moe_lru_enabled && vc == 0);
+                    if (lazy_routed) any_lazy_routed = true;
                     ly.moe_all_validated = !lazy_routed;
                     const uint8_t* slab_ptr = base_u8 + off;
                     const uint8_t* ep_tbl   = slab_ptr + sh_hdr.entries_offset;
@@ -3546,6 +3574,10 @@ int scar_qw4_metal_open(
                                 if (nt > max_moe_tiles_any) max_moe_tiles_any = nt;
                                 const bool is_blk64 = qw4_gp_can_use_prep_blk64(sl.gemv);
                                 if (!qw4_gp_can_use_i4_sgm(sl.gemv)) ly.moe_all_i4_sgm = false;
+                                if (qw4_gp_needs_x_col(sl.gemv, eng->prep_tg_64, eng->prep_tg_256)) {
+                                    ly.moe_any_needs_x_col = true;
+                                    any_moe_needs_x_col    = true;
+                                }
                                 if (ent.proj_kind == 0u) {
                                     if (nt > ly.moe_max_tiles_gu) ly.moe_max_tiles_gu = nt;
                                     if (sl.gemv.scar_rank > ly.moe_max_scar_gu) ly.moe_max_scar_gu = sl.gemv.scar_rank;
@@ -3592,6 +3624,7 @@ int scar_qw4_metal_open(
                             if (nt == 0u) goto fail;
                             if (nt > max_tiles_any) max_tiles_any = nt;
                             if (nt > max_sh_tiles) max_sh_tiles = nt;
+                            if (qw4_gp_needs_x_col(gp, eng->prep_tg_64, eng->prep_tg_256)) any_sh_needs_x_col = true;
                             if (sk < 2u) {
                                 if (bv.cols != h->d_model) goto fail;
                                 if (ly.moe_sh_inter == 0u) ly.moe_sh_inter = bv.rows;
@@ -4172,11 +4205,14 @@ int scar_qw4_metal_open(
         const uint64_t base_scratch_bytes = total_scratch_bytes;
 
         /* Precompute overflow-safe B_moe-dependent scratch plans (tiered 2048 -> 1024 -> 512 -> 128) BEFORE sizing slab-stream / S3-FIFO! */
+        static_assert(SCAR_MOE_MAX_TOPK <= SCAR_QW4_PREFILL_MAX_BATCH,
+                      "Single-token decode MoE slots (<=K) must fit within B_max dense d_x_col capacity");
         struct MoeScratchPlan {
             uint32_t b_moe;
             uint32_t sort_cap;
-            size_t sz_x_buf, sz_t_buf, sz_z, sz_d_moe, sz_hc_inj, sz_msc, sz_topk, sz_sh_gate;
+            size_t sz_x_rot_buf, sz_x_col_buf, sz_t_buf, sz_z, sz_d_moe, sz_hc_inj, sz_msc, sz_topk, sz_sh_gate;
             size_t sz_mgu, sz_mact, sz_mout, sz_chunks, sz_assign_u32, sz_meta, sz_ind;
+            bool   x_col_full_moe;
             uint64_t total_bytes;
         };
         auto compute_moe_scratch_plan = [&](uint32_t b_moe_cand, uint32_t sort_cap_cand, MoeScratchPlan* out) -> bool {
@@ -4184,9 +4220,12 @@ int scar_qw4_metal_open(
             out->b_moe    = b_moe_cand;
             out->sort_cap = sort_cap_cand;
             const uint32_t assign_c = b_moe_cand * k_max;
-            size_t sz_x_dense = 0u, sz_x_moe = 0u, sz_x_sh = 0u, sz_t_dense = 0u, sz_t_moe = 0u, sz_t_sh = 0u;
+            size_t sz_x_dense = 0u, sz_x_moe = 0u, sz_x_sh = 0u, sz_x_lru_worst = 0u;
+            size_t sz_t_dense = 0u, sz_t_moe = 0u, sz_t_sh = 0u;
             if (scar_checked_mul3_sz((size_t)B_max,         (size_t)max_padded_cols,     sizeof(float), &sz_x_dense) != 0 ||
                 scar_checked_mul3_sz((size_t)assign_c,      (size_t)max_moe_padded_cols, sizeof(float), &sz_x_moe)   != 0 ||
+                (any_lazy_routed &&
+                 scar_checked_mul3_sz((size_t)B_max * (size_t)k_max, (size_t)max_moe_padded_cols, sizeof(float), &sz_x_lru_worst) != 0) ||
                 (max_sh_padded_cols > 0u &&
                  scar_checked_mul3_sz((size_t)b_moe_cand,   (size_t)max_sh_padded_cols,  sizeof(float), &sz_x_sh)    != 0) ||
                 scar_checked_mul3_sz((size_t)B_max,         (size_t)max_tiles_any,       sizeof(int32_t), &sz_t_dense) != 0 ||
@@ -4206,12 +4245,23 @@ int scar_qw4_metal_open(
                 scar_checked_mul_sz((size_t)sort_cap_cand,  sizeof(uint32_t),            &out->sz_assign_u32) != 0) {
                 return false;
             }
-            out->sz_x_buf = std::max(std::max(sz_x_dense, sz_x_moe), sz_x_sh);
+            out->sz_x_rot_buf = std::max(std::max(sz_x_dense, sz_x_moe), sz_x_sh);
+            /* Wave 2J-1a: Reclaim ~252 MiB dead d_x_col_{m,e} VRAM when routed experts have scar_rank==0 && spikes==0 && reg_fits.
+             * Under lazy_routed, reserve sz_x_lru_worst (B_max*K*max_moe_padded_cols, ~8 MiB/buf, 0 pages faulted unless written)
+             * so S3-FIFO wave-LRU (B_m <= B_max) is unconditionally safe and Slab-Stream caps moe_win_max <= B_max if discovered! */
+            out->sz_x_col_buf = sz_x_dense;
+            if (any_sh_needs_x_col && sz_x_sh > out->sz_x_col_buf) out->sz_x_col_buf = sz_x_sh;
+            if (any_moe_needs_x_col) {
+                if (sz_x_moe > out->sz_x_col_buf) out->sz_x_col_buf = sz_x_moe;
+            } else if (any_lazy_routed) {
+                if (sz_x_lru_worst > out->sz_x_col_buf) out->sz_x_col_buf = sz_x_lru_worst;
+            }
+            out->x_col_full_moe = (out->sz_x_col_buf >= sz_x_moe);
             out->sz_t_buf = std::max(std::max(sz_t_dense, sz_t_moe), sz_t_sh);
             out->sz_meta  = 2u * sizeof(uint32_t);
             out->sz_ind   = (size_t)SCAR_ALIGN64_U64((uint64_t)SCAR_QW4_MOE_IND_COUNT * sizeof(ScarGpuIndirectArgs));
             const size_t bufs[] = {
-                out->sz_x_buf, out->sz_x_buf, out->sz_x_buf, out->sz_t_buf, out->sz_z, out->sz_z,
+                out->sz_x_col_buf, out->sz_x_col_buf, out->sz_x_rot_buf, out->sz_t_buf, out->sz_z, out->sz_z,
                 out->sz_d_moe, out->sz_d_moe, out->sz_hc_inj, out->sz_msc, out->sz_topk, out->sz_topk, out->sz_sh_gate,
                 out->sz_mgu, out->sz_mact, out->sz_mout, out->sz_d_moe,
                 out->sz_chunks, out->sz_chunks,
@@ -4230,6 +4280,7 @@ int scar_qw4_metal_open(
 
         auto release_moe_scratch = [&]() {
             eng->d_x_col_m = nil; eng->d_x_col_e = nil; eng->d_x_rot = nil;
+            eng->x_col_buf_bytes = 0u; eng->x_col_full_moe = false;
             eng->d_tile_e  = nil; eng->d_z_scar  = nil; eng->d_z_e   = nil;
             eng->d_x_norm  = nil; eng->d_sub_out = nil; eng->d_hc_inj = nil;
             eng->d_moe_scores = nil; eng->d_moe_topk_ids = nil; eng->d_moe_topk_w = nil; eng->d_moe_sh_gate = nil;
@@ -4247,9 +4298,11 @@ int scar_qw4_metal_open(
 
         auto alloc_moe_scratch_from_plan = [&](const MoeScratchPlan& mp) -> bool {
             release_moe_scratch();
-            eng->d_x_col_m      = alloc_scratch(mp.sz_x_buf);
-            eng->d_x_col_e      = alloc_scratch(mp.sz_x_buf);
-            eng->d_x_rot        = alloc_scratch(mp.sz_x_buf);
+            eng->d_x_col_m       = alloc_scratch(mp.sz_x_col_buf);
+            eng->d_x_col_e       = alloc_scratch(mp.sz_x_col_buf);
+            eng->x_col_buf_bytes = mp.sz_x_col_buf;
+            eng->x_col_full_moe  = mp.x_col_full_moe;
+            eng->d_x_rot         = alloc_scratch(mp.sz_x_rot_buf);
             eng->d_tile_e       = alloc_scratch(mp.sz_t_buf);
             eng->d_z_scar       = alloc_scratch(mp.sz_z);
             eng->d_z_e          = alloc_scratch(mp.sz_z);
@@ -6308,6 +6361,7 @@ static void qw4_metal_encode_layer_attn_batch(
                                           bfp16_bit |
                                           (ly.qsa_has_gate ? (uint32_t)SCAR_QW4_SC_CTRL_HAS_Q_GATE : 0u) |
                                           (use_q_pre_f16 ? (uint32_t)SCAR_QW4_SC_CTRL_Q_PRE_F16 : 0u) |
+                                          (use_chunk ? (uint32_t)SCAR_QW4_SC_CTRL_CHUNK_BIT : 0u) |
                                           scar_core_qw4_pack_sc_pre_ctrl(1, t_cnt);
                     psp.write_tag       = (wb < SCAR_QW4_MAX_RING_BANKS) ? eng->bank_write_tags[wb] : 0u;
                     [enc setComputePipelineState:eng->pso_scache_score_precomp];
@@ -6325,8 +6379,7 @@ static void qw4_metal_encode_layer_attn_batch(
                         threadsPerThreadgroup:MTLSizeMake(pre_tg, 1, 1)];
 
                     if (use_chunk) {
-                        /* Wave 2H-2: 4-Dispatch Chunked Parallel SCache (6p -> 6c_chunk -> 6a -> 6b bucket-parallel)! */
-                        psp.bank_ctrl_flags |= (uint32_t)SCAR_QW4_SC_CTRL_CHUNK_BIT;
+                        /* Wave 2H-2/2J-1a: 4-Dispatch Chunked Parallel SCache (linear-packed 6p -> 6c_chunk -> 6a -> 6b)! */
                         id<MTLBuffer> sink_k_buf = (ly.sc_sink_k != nil) ? ly.sc_sink_k : eng->d_dummy;
                         id<MTLBuffer> sink_v_buf = (ly.sc_sink_v != nil) ? ly.sc_sink_v : eng->d_dummy;
 
@@ -6892,9 +6945,21 @@ static int qw4_metal_prefill_super_chunk(
 
                 /* Phase 2B: Cross-microbatch GPU-only indirect MoE (Full-ZC or Double-Buffered Slab-Stream) */
                 if (ly.has_moe) {
-                    const uint32_t moe_win_max = (ly.moe_num_experts <= SCAR_QW4_MOE_COUNT_SORT_MAX_E)
-                        ? eng->moe_group_max_batch : B_max;
+                    const uint32_t K_ly = std::max(1u, std::min(eng->info.moe_top_k, std::min(ly.moe_num_experts, (uint32_t)SCAR_MOE_MAX_TOPK)));
+                    auto cap_moe_win_for_x_col = [&](uint32_t win_cand) -> uint32_t {
+                        if (!ly.moe_any_needs_x_col || eng->x_col_full_moe) return win_cand;
+                        const uint64_t gu_scr  = std::max((uint64_t)SCAR_ALIGN64_U64((uint64_t)D), (uint64_t)eng->moe_gemm_scratch_stride);
+                        const uint64_t dn_scr  = std::max((uint64_t)SCAR_ALIGN64_U64((uint64_t)ly.moe_inter), (uint64_t)eng->moe_gemm_scratch_stride);
+                        const uint64_t max_scr = std::max(gu_scr, dn_scr);
+                        const uint64_t denom   = max_scr * (uint64_t)sizeof(float) * (uint64_t)K_ly;
+                        if (denom == 0ULL) return 0u;
+                        const uint64_t cap_t = (uint64_t)eng->x_col_buf_bytes / denom;
+                        return (cap_t < (uint64_t)win_cand) ? (uint32_t)cap_t : win_cand;
+                    };
                     if (!eng->moe_lru_enabled) {
+                        const uint32_t moe_win_max = cap_moe_win_for_x_col(
+                            (ly.moe_num_experts <= SCAR_QW4_MOE_COUNT_SORT_MAX_E) ? eng->moe_group_max_batch : B_max);
+                        if (moe_win_max == 0u) goto chunk_fail;
                         for (uint32_t w_off = 0u; w_off < S; w_off += moe_win_max) {
                             const uint32_t B_w = std::min(moe_win_max, S - w_off);
                             qw4_metal_encode_layer_moe_indirect_window(
@@ -6905,10 +6970,13 @@ static int qw4_metal_prefill_super_chunk(
                         const uint32_t cur_slot  = moe_ord & 1u;
                         const uint32_t prev_slot = cur_slot ^ 1u;
 
-                        /* Wait for async prefetch of Layer l into cur_slot & commit Law-1 metadata + slots */
+                        /* Wait for async prefetch of Layer l into cur_slot & commit Law-1 metadata + slots BEFORE capping moe_win_max! */
                         dispatch_sync(eng->moe_prefetch_queue, ^{});
                         if (qw4_slab_commit_and_build_slots(eng, ly, cur_slot) != 0) goto chunk_fail;
 
+                        const uint32_t moe_win_max = cap_moe_win_for_x_col(
+                            (ly.moe_num_experts <= SCAR_QW4_MOE_COUNT_SORT_MAX_E) ? eng->moe_group_max_batch : B_max);
+                        if (moe_win_max == 0u) goto chunk_fail;
                         for (uint32_t w_off = 0u; w_off < S; w_off += moe_win_max) {
                             const uint32_t B_w = std::min(moe_win_max, S - w_off);
                             qw4_metal_encode_layer_moe_indirect_window(

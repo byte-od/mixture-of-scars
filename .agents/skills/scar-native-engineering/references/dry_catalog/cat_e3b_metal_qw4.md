@@ -1,6 +1,6 @@
 # Categoria E3b — Shaders Qw4 `Apple Metal MSL` & Motor `scar_qw4_metal.mm` (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3b`** · **`58` Estado 1 + `56` Estado 2 = `114` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3b`** · **`60` Estado 1 + `57` Estado 2 = `117` símbolos (`0` Estado 3)**
 
 ## Categoria E3b — Shaders Qw4 `Apple Metal MSL` & Motor `scar_qw4_metal.mm` (`src/metal/*`)
 
@@ -64,7 +64,9 @@
 | `msl_qw4_scache_load_meta_prefix` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Loader unificado de metadados de bancos + prefix-sum Biorth in-place em `s_bpref` (`-512 B` SRAM, `6p` + `6c` + `6c_chunk`, Wave 2H-2) |
 | `msl_qw4_scache_load_active_set` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template `<ChunkEn>` carregador 1-passo (`n_tot<=4352`) / filtro exato 2-passos (`4352<n_tot<=10312`) em `r_sc[17]` (`6c` + `6c_chunk`, Wave 2H-2/2I-1) |
 | `msl_qw4_scache_reg_tsallis15_accum` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Bisseção `Tsallis-1.5` residente em registradores + Q15 + compactação SIMD + acumulação V em tiles (`6c` + `6c_chunk`, Wave 2H-2) |
-| `msl_qw4_scache_apply_wfast_gist` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Epílogo único de gist associativo `W_fast` com porta epistêmica quadrática (`6c` + `6c_chunk`, Wave 2H-2) |
+| `msl_qw4_scache_apply_wfast_gist` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Epílogo único de gist associativo `W_fast` com `msl_qw4_simd32_unit_row_2e` + matvec coalescido half-warp 16-lane (`6c` + `6c_chunk`, Wave 2H-2/2J-1a) |
+| `msl_qw4_simd32_unit_row_2e` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template `<VecPtr>` normalização unitária `2^E` SIMD32 sem barreiras internas (AGX-FTZ & DD exato, `6a` + `msl_qw4_scache_apply_wfast_gist`, Wave 2J-1a) |
+| `msl_qw4_simd32_biorth_route_bucket_tg` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Roteamento Walsh–Rademacher `H_8` SIMD32 sem barreiras internas compartilhado por `6a` e `6b` (paridade exata chunked/single-token, Wave 2J-1a) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -100,6 +102,7 @@
 | `qw4_row_tgs` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (cálculo overflow-safe único de `row_tgs` para `SCAR_QW4_GEMV_ROWS_PER_TG`/`SCAR_QW4_GEMM_ROWS_PER_TG`, `9×` local em `scar_qw4_metal.mm`) |
 | `qw4_drain_cb` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (drenagem fail-closed ARC-safe de `MTLCommandBuffer` com guarda `NotEnqueued`, local em `scar_qw4_metal.mm`) |
 | `qw4_gp_can_use_prep_blk64` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (predicado de elegibilidade `INT4_BLK64` non-FWHT para `k_qw4_gemv_prep_tiles_blk64`, local em `scar_qw4_metal.mm`) |
+| `qw4_gp_needs_x_col` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (predicado exato de necessidade de `d_x_col_{m,e}` para recuperação de ~252 MiB VRAM morta, local em `scar_qw4_metal.mm`, Wave 2J-1a) |
 | `qw4_prep_blk64_params` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (geometria `tg_size`/`grid_x` segura para `k_qw4_gemv_prep_tiles_blk64`, local em `scar_qw4_metal.mm`) |
 | `qw4_encode_prep_tiles_dispatch` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (encoder único de prep-tiles blk64/fallback nos 5 pontos de despacho, local em `scar_qw4_metal.mm`) |
 | `qw4_encode_moe_decode_wave` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (encoder único de onda MoE decode `gate_up -> elem_op -> down @ exp_out_off`, `4×` local em `scar_qw4_metal.mm`) |
