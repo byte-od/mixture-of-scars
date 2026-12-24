@@ -6176,8 +6176,12 @@ static void qw4_metal_encode_layer_attn_batch(
                 }
             }
 
-            for (uint32_t b0 = 0u; b0 < B_m; b0 += SCAR_QW4_SC_PRE_BLK) {
-                const uint32_t t_cnt = std::min((uint32_t)SCAR_QW4_SC_PRE_BLK, B_m - b0);
+            const bool can_chunk_cfg = (eng->pso_scache_recall_chunk != nil) && !want_cap && !want_uscar;
+            const uint32_t eff_pre_blk = scar_core_qw4_sc_eff_pre_blk(b_cap_eff, can_chunk_cfg ? 1 : 0);
+            const NSUInteger we_len = [eng->d_work_e length];
+
+            for (uint32_t b0 = 0u; b0 < B_m; b0 += eff_pre_blk) {
+                const uint32_t t_cnt = std::min(eff_pre_blk, B_m - b0);
                 const uint64_t step0 = micro_base_step + (uint64_t)b0;
                 const bool use_pre = (t_cnt >= 4u) && (eng->info.hier_prune == 0u) &&
                                      (eng->d_sc_pre_scores != nil) && (eng->d_sc_dirty_log != nil) &&
@@ -6186,20 +6190,27 @@ static void qw4_metal_encode_layer_attn_batch(
                 const bool chunk_win_safe = wb_non_freeze ||
                                             (step0 + (uint64_t)t_cnt <= (uint64_t)b_cap_eff) ||
                                             (step0 >= (uint64_t)eng->cfg.ring_len + (uint64_t)eng->cfg.sink_len);
-                const bool use_chunk = use_pre && (eng->pso_scache_recall_chunk != nil) &&
-                                       !want_cap && !want_uscar &&
-                                       (b_cap_eff >= 4u * (uint32_t)SCAR_QW4_SC_PRE_BLK) && chunk_win_safe;
+                const bool use_chunk = use_pre && can_chunk_cfg &&
+                                       (b_cap_eff >= 4u * eff_pre_blk) && chunk_win_safe;
                 if (use_pre) {
                     const NSUInteger q0_off  = (NSUInteger)((size_t)b0 * (size_t)q_stride * sizeof(float));
                     const NSUInteger kv0_off = (NSUInteger)((size_t)b0 * (size_t)ly.qsa_kv_out * sizeof(float));
-                    /* Wave 2H-1/2H-2: Pack & SO(2)-rotate Q (and K when chunked) into dead d_work_d (phase-0 d_work_a/b untouched!) */
+                    const NSUInteger o0_off  = (NSUInteger)((size_t)b0 * (size_t)ly.qsa_o_in * sizeof(float));
+                    const uint64_t qpre_bytes = scar_core_qw4_q_pre_f16_bytes(t_cnt, ly.qsa_n_q, ly.qsa_hd);
+                    const bool use_q_pre_f16 = eng->supports_sgm && (pre_tg == 128u) &&
+                                               (ly.qsa_hd >= SCAR_QW4_Q_PRE_F16_MIN_HD) &&
+                                               (t_cnt <= (uint32_t)SCAR_QW4_SC_PRE_BLK) &&
+                                               (o0_off <= we_len) && (qpre_bytes <= (uint64_t)(we_len - o0_off));
+                    /* Wave 2H-1/2H-2/2I-2: Pack & SO(2)-rotate Q (and K when chunked) into dead d_work_d,
+                     * and optionally pre-quantize [q_meta | q_f16] into dead d_work_e + o0_off! */
                     ScarGpuQw4ElemParams qep = {};
                     qep.dim        = ly.qsa_hd;
                     qep.num_groups = ly.qsa_n_q;
                     qep.group_dim  = q_stride;
                     qep.mode       = SCAR_QW4_ELEM_MODE_SCACHE_PREP_Q_SO2;
                     qep.aux0       = (uint32_t)step0;
-                    qep.aux1       = scar_core_qw4_so2_eff_dim(eng->cfg.so2_phase_dim, ly.qsa_hd);
+                    qep.aux1       = scar_core_qw4_so2_eff_dim(eng->cfg.so2_phase_dim, ly.qsa_hd) |
+                                     (use_q_pre_f16 ? (uint32_t)SCAR_QW4_SO2_PREP_QPRE_F16_BIT : 0u);
                     qep.alpha      = eng->cfg.so2_base_freq;
                     [enc setComputePipelineState:eng->pso_elem_op];
                     [enc setBytes:&qep length:sizeof(qep) atIndex:0];
@@ -6207,7 +6218,7 @@ static void qw4_metal_encode_layer_attn_batch(
                     [enc setBuffer:(use_chunk ? eng->d_work_b : eng->d_dummy) offset:(use_chunk ? kv0_off : 0u) atIndex:2];
                     [enc setBuffer:eng->d_dummy offset:0 atIndex:3];
                     [enc setBuffer:eng->d_work_d offset:0 atIndex:4];
-                    [enc setBuffer:eng->d_dummy offset:0 atIndex:5];
+                    [enc setBuffer:(use_q_pre_f16 ? eng->d_work_e : eng->d_dummy) offset:(use_q_pre_f16 ? o0_off : 0u) atIndex:5];
                     [enc setBuffer:eng->d_dummy offset:0 atIndex:6];
                     const NSUInteger prep_gx = (NSUInteger)std::max(ly.qsa_n_q, 1u) +
                                                (use_chunk ? (NSUInteger)std::max(ly.qsa_n_kv, 1u) : 0u);
@@ -6236,6 +6247,7 @@ static void qw4_metal_encode_layer_attn_batch(
                     psp.bank_ctrl_flags = scar_core_qw4_pack_bank_ctrl(eng->cfg.ring_fp16, has_tag, eng->cfg.ring_elastic, 0u) |
                                           bfp16_bit |
                                           (ly.qsa_has_gate ? (uint32_t)SCAR_QW4_SC_CTRL_HAS_Q_GATE : 0u) |
+                                          (use_q_pre_f16 ? (uint32_t)SCAR_QW4_SC_CTRL_Q_PRE_F16 : 0u) |
                                           scar_core_qw4_pack_sc_pre_ctrl(1, t_cnt);
                     psp.write_tag       = (wb < SCAR_QW4_MAX_RING_BANKS) ? eng->bank_write_tags[wb] : 0u;
                     [enc setComputePipelineState:eng->pso_scache_score_precomp];
@@ -6248,13 +6260,13 @@ static void qw4_metal_encode_layer_attn_batch(
                     [enc setBuffer:eng->d_sc_pre_scores offset:0 atIndex:6];
                     [enc setBuffer:eng->d_sc_dirty_log offset:0 atIndex:7];
                     [enc setBuffer:ly.sc_biorth_knorm offset:0 atIndex:8];
+                    [enc setBuffer:(use_q_pre_f16 ? eng->d_work_e : eng->d_dummy) offset:(use_q_pre_f16 ? o0_off : 0u) atIndex:9];
                     [enc dispatchThreadgroups:MTLSizeMake((NSUInteger)std::max(ly.qsa_n_kv, 1u), k_tiles, 1)
                         threadsPerThreadgroup:MTLSizeMake(pre_tg, 1, 1)];
 
                     if (use_chunk) {
                         /* Wave 2H-2: 4-Dispatch Chunked Parallel SCache (6p -> 6c_chunk -> 6a -> 6b bucket-parallel)! */
                         psp.bank_ctrl_flags |= (uint32_t)SCAR_QW4_SC_CTRL_CHUNK_BIT;
-                        const NSUInteger o0_off = (NSUInteger)((size_t)b0 * (size_t)ly.qsa_o_in * sizeof(float));
                         id<MTLBuffer> sink_k_buf = (ly.sc_sink_k != nil) ? ly.sc_sink_k : eng->d_dummy;
                         id<MTLBuffer> sink_v_buf = (ly.sc_sink_v != nil) ? ly.sc_sink_v : eng->d_dummy;
 

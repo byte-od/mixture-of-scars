@@ -3298,14 +3298,18 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_bank_ctrl_clear_mask(SCAR_M2E_U32 bank_ct
     return (bank_ctrl_flags >> (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_CLEAR_SHIFT) & (SCAR_M2E_U32)0xFFu;
 }
 
-/* Wave 2G-1/2H-1/2H-2/2I-1 DRY: Upper bits [16..24] of ScarGpuQw4ScacheParams.bank_ctrl_flags for T_blk<=64 score precompute & chunked SCache
- * (0 ABI struct growth: bit 16 = pre_en, bits [17..23] = sub_b / t_blk in [0..127], bit 24 = chunk_en). */
+/* Wave 2G-1/2H-1/2H-2/2I-1/2I-2 DRY: Upper bits [16..25] of ScarGpuQw4ScacheParams.bank_ctrl_flags for T_blk<=64 score precompute,
+ * chunked SCache, and pre-quantized Q_rot FP16 (0 ABI struct growth: bit 16 = pre_en, bits [17..23] = sub_b / t_blk in [0..127],
+ * bit 24 = chunk_en, bit 25 = q_pre_f16). */
 #define SCAR_QW4_SC_PRE_BLK                 64u
 #define SCAR_QW4_MAX_CHUNK_JOINT_SLOTS      (SCAR_QW4_MAX_JOINT_SLOTS + SCAR_QW4_SC_PRE_BLK)
 #define SCAR_QW4_SC_CTRL_PRE_EN_BIT         0x00010000u
 #define SCAR_QW4_SC_CTRL_PRE_SUB_SHIFT      17u
 #define SCAR_QW4_SC_CTRL_PRE_SUB_MASK       0x7Fu
 #define SCAR_QW4_SC_CTRL_CHUNK_BIT          0x01000000u
+#define SCAR_QW4_SC_CTRL_Q_PRE_F16          0x02000000u
+#define SCAR_QW4_Q_PRE_F16_MIN_HD           4u
+#define SCAR_QW4_SO2_PREP_QPRE_F16_BIT      0x80000000u
 
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_pack_sc_pre_ctrl(
     int pre_en,
@@ -3327,6 +3331,39 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_sc_pre_ctrl_sub_b(SCAR_M2E_U32 bank_ctrl_
 
 SCAR_M2E_FN int scar_core_qw4_sc_pre_ctrl_chunk(SCAR_M2E_U32 bank_ctrl_flags) {
     return ((bank_ctrl_flags & (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_CHUNK_BIT) != (SCAR_M2E_U32)0u) ? 1 : 0;
+}
+
+SCAR_M2E_FN int scar_core_qw4_bank_ctrl_q_pre_f16(SCAR_M2E_U32 bank_ctrl_flags) {
+    return ((bank_ctrl_flags & (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_Q_PRE_F16) != (SCAR_M2E_U32)0u) ? 1 : 0;
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_so2_prep_rot_dim(SCAR_M2E_U32 aux1) {
+    return aux1 & ~(SCAR_M2E_U32)SCAR_QW4_SO2_PREP_QPRE_F16_BIT;
+}
+
+SCAR_M2E_FN int scar_core_qw4_so2_prep_qpre_f16(SCAR_M2E_U32 aux1) {
+    return ((aux1 & (SCAR_M2E_U32)SCAR_QW4_SO2_PREP_QPRE_F16_BIT) != (SCAR_M2E_U32)0u) ? 1 : 0;
+}
+
+/* Wave 2I-2 DRY: Adaptive SCache chunk block size so small rings (b_cap_eff in [128, 255]) keep 4-dispatch chunked SCache
+ * active (eff_pre_blk=32) while larger rings (>= 256) and non-chunked anchor layers stay at SCAR_QW4_SC_PRE_BLK=64. */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_sc_eff_pre_blk(SCAR_M2E_U32 b_cap_eff, int can_chunk) {
+    if (can_chunk != 0 &&
+        b_cap_eff >= (SCAR_M2E_U32)128u &&
+        b_cap_eff < (SCAR_M2E_U32)(4u * SCAR_QW4_SC_PRE_BLK)) {
+        return (SCAR_M2E_U32)32u;
+    }
+    return (SCAR_M2E_U32)SCAR_QW4_SC_PRE_BLK;
+}
+
+/* Wave 2I-2 DRY: Byte footprint of packed [q_meta(2*u32) | q_f16(hd*half)] per head inside dead d_work_e + o0_off
+ * (q_meta FIRST guarantees 8B alignment of q_f16 for half4 loads when hd%4==0 and fits <= 4*t_cnt*n_q*hd iff hd>=4). */
+SCAR_M2E_FN SCAR_M2E_U64 scar_core_qw4_q_pre_f16_bytes(
+    SCAR_M2E_U32 t_cnt,
+    SCAR_M2E_U32 n_q,
+    SCAR_M2E_U32 hd
+) {
+    return ((SCAR_M2E_U64)t_cnt * (SCAR_M2E_U64)n_q) * ((SCAR_M2E_U64)8ULL + (SCAR_M2E_U64)2ULL * (SCAR_M2E_U64)hd);
 }
 
 /* Wave 2H-2 DRY: Single-source co-located GPU sc_biorth_knorm uint32 layout (0 extra GPU bindings under BIORTH_FP16!).

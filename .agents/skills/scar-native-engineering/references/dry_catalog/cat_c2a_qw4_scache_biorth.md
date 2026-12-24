@@ -1,6 +1,6 @@
 # Categoria C2a — `SCache MH` BiorthogonalDualWheel, `knorm`, `Online RRR`, `Score Precomp` & `W_fast`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C2a`** · **`111` Estado 1 + `17` Estado 2 = `128` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C2a`** · **`119` Estado 1 + `17` Estado 2 = `136` símbolos (`0` Estado 3)**
 
 ## Categoria C2a — `SCache MH` BiorthogonalDualWheel, `knorm`, `Online RRR`, `Score Precomp` & `W_fast`
 
@@ -68,7 +68,15 @@
 | `scar_core_qw4_map_biorth_slot_pref` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Busca binária $\mathcal{O}(\log_2 k_b)$ compartilhada sobre prefix-sum `bpref[kb+1]` para mapeamento linear -> `(bk, m_loc)` (`MSL` + `CUDA`, Wave 2H-2) |
 | `scar_core_qw4_vec_cos_2e_f32_f16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Cosseno `2^E` Law-7 FTZ/overflow-imune entre vetor FP32 e `BIORTH_FP16` (`C99` + `MSL` + `CUDA`, Wave 2H-2) |
 | `SCAR_QW4_SC_CTRL_BIORTH_FP16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x08u` de `bank_ctrl_flags` habilitando `BIORTH_FP16` (`MSL` + `Metal` + `CUDA` + Gate 27ab, Wave 2H-2) |
-| `SCAR_QW4_SC_CTRL_CHUNK_BIT` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x01000000u` (bit 24) de `bank_ctrl_flags` habilitando `SCache` chunked paralelo `T_chunk <= 64` (`Metal` + `MSL` + Gate 27ab/27ac, Wave 2H-2/2I-1) |
+| `SCAR_QW4_SC_CTRL_CHUNK_BIT` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x01000000u` (bit 24) de `bank_ctrl_flags` habilitando `SCache` chunked paralelo `T_chunk <= 64` (`Metal` + `MSL` + Gate 27ab/27ac/27ad, Wave 2H-2/2I-1) |
+| `SCAR_QW4_SC_CTRL_Q_PRE_F16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x02000000u` (bit 25) de `bank_ctrl_flags` habilitando leitura de `[q_meta \| q_f16]` pré-quantizado em `6p` (`Metal` + `MSL` + Gate 27ad, Wave 2I-2) |
+| `SCAR_QW4_Q_PRE_F16_MIN_HD` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Piso exato `4u` de `head_dim` garantindo `[q_meta \| q_f16] <= 4*t_cnt*n_q*hd` dentro de `d_work_e + o0_off` (`Metal` + `MSL` + Gate 27ad, Wave 2I-2) |
+| `SCAR_QW4_SO2_PREP_QPRE_F16_BIT` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x80000000u` (bit 31) de `ScarGpuQw4ElemParams.aux1` habilitando pré-quantização `q_f16` fundida em `SCACHE_PREP_Q_SO2` (`Metal` + `MSL` + Gate 27ad, Wave 2I-2) |
+| `scar_core_qw4_bank_ctrl_q_pre_f16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator de `SCAR_QW4_SC_CTRL_Q_PRE_F16` em `bank_ctrl_flags` (`MSL 6p` + Gate 27ad, Wave 2I-2) |
+| `scar_core_qw4_so2_prep_rot_dim` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator mascarado `aux1 & ~BIT31` de `rot_dim` em `SCACHE_PREP_Q_SO2` protegendo ambos os ramos Q e K (`MSL` + Gate 27ad, Wave 2I-2) |
+| `scar_core_qw4_so2_prep_qpre_f16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator de `SCAR_QW4_SO2_PREP_QPRE_F16_BIT` em `SCACHE_PREP_Q_SO2` (`MSL` + Gate 27ad, Wave 2I-2) |
+| `scar_core_qw4_sc_eff_pre_blk` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Tamanho adaptativo de bloco SCache (`32u` para `b_cap_eff ∈ [128,255]` sob `can_chunk`, senão `64u`; `scar_qw4_metal.mm` + Gate 27ad, Wave 2I-2) |
+| `scar_core_qw4_q_pre_f16_bytes` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Footprint exato em bytes `t_cnt*n_q*(8 + 2*hd)` do payload `[q_meta \| q_f16]` em `d_work_e + o0_off` (`scar_qw4_metal.mm` + Gate 27ad, Wave 2I-2) |
 | `scar_core_qw4_bank_ctrl_biorth_fp16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `biorth_fp16` de `bank_ctrl_flags` (`MSL 6b/6p/6c/6c_chunk` + `CUDA`, Wave 2H-2) |
 | `scar_core_qw4_sc_pre_ctrl_chunk` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `chunk_en` de `bank_ctrl_flags` (`MSL 6a/6b`, Wave 2H-2) |
 | `scar_core_qw4_biorth_knorm_words` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Contagem de words `uint32` do buffer `sc_biorth_knorm` (+ `bkvexp` co-localizado sob `BIORTH_FP16`; `scar_qw4_internal.h` + `CUDA` + Gate 27ab, Wave 2H-2) |
