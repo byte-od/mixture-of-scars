@@ -2378,26 +2378,21 @@ static int qw4_run_scache_mh_layer(
             }
             surp = scar_core_clamp_unit_f32((float)(sqrt(innov_sq) / (sqrt(v_sq) + 1.0)));
 
-            /* Independent Per-(KV-Head, Walsh-Rademacher Bucket) Behrens-Scharf LOO BiorthogonalDualWheel admission & eviction */
+            /* Independent Per-(KV-Head, Walsh-Rademacher Bucket) Behrens-Scharf LOO BiorthogonalDualWheel admission & eviction
+             * Wave 2G-2: basis on unit(k_old_rot) (prevents repeated-digit SO(2) collision), per-hkv SEMA at bucket 0,
+             * multi-slot value-guarded dedup (cos_k>=0.985 && cos_v>=0.95), 5 orthogonal H_8 Walsh buckets (kb<=32),
+             * and exact inverse-SO(2) unrotation on .uscar v2 RRR drain (phase-0 alignment with qu_D). */
             for (uint32_t hkv = 0u; hkv < n_kv; ++hkv) {
+                const float* k_rot_h = k_old_rot + (size_t)hkv * (size_t)hd;
+                const float* v_old_h = v_old     + (size_t)hkv * (size_t)hd;
+                const size_t sema0   = (size_t)hkv * (size_t)kb;
                 float* ku_h = pred + (size_t)hkv * (size_t)hd;
-                float k_norm = scar_unit_row_2e_f32(k_phase0 + (size_t)hkv * (size_t)hd, ku_h, (int)hd, 0.0f);
+                float k_norm = scar_unit_row_2e_f32(k_rot_h, ku_h, (int)hd, 0.0f);
                 if (!(k_norm > 0.0f)) {
-                    size_t sema0 = (size_t)hkv * (size_t)kb;
                     ly->sc_span_ema[sema0] = scar_core_qw4_biorth_sal_ema_f32(0.0f, ly->sc_span_ema[sema0]);
                     continue;
                 }
-                uint32_t bk = 0u;
-                if (kb > 1u) {
-                    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f;
-                    for (uint32_t c = 0u; c < hd; ++c) {
-                        float kc = ku_h[c];
-                        s0 += kc * scar_core_qw4_walsh_sign0_f32(c);
-                        if (kb > 2u) s1 += kc * scar_core_qw4_walsh_sign1_f32(c);
-                        if (kb > 4u) s2 += kc * scar_core_qw4_walsh_sign2_f32(c);
-                    }
-                    bk = scar_core_qw4_biorth_bucket_from_proj(s0, s1, s2, kb);
-                }
+                uint32_t bk = scar_core_qw4_biorth_route_bucket_f32(ku_h, hd, kb);
 
                 const size_t hk_idx      = (size_t)hkv * (size_t)kb + (size_t)bk;
                 const size_t h_slot_base = (size_t)hkv * (size_t)bmax + (size_t)bk * (size_t)b_sub;
@@ -2426,8 +2421,11 @@ static int qw4_run_scache_mh_layer(
                     proj_sq += dp * dk;
                     float fc = (float)dk;
                     if (fc >= SCAR_QW4_BIORTH_DEDUP_COS_F32 && fc > best_cos) {
-                        best_cos = fc;
-                        dup_slot = m;
+                        float cv = scar_core_qw4_vec_cos_2e_f32(v_old_h, bv_h + (size_t)m * (size_t)hd, hd);
+                        if (cv >= SCAR_QW4_BIORTH_DEDUP_VCOS_F32) {
+                            best_cos = fc;
+                            dup_slot = m;
+                        }
                     }
                 }
                 float r_perp_sq = scar_isfinite_f64(proj_sq)
@@ -2436,11 +2434,9 @@ static int qw4_run_scache_mh_layer(
 
                 float s_attn = scar_core_qw4_attn_sat_sal_f32(ly->sc_ring_attn_q15[(size_t)hkv * (size_t)rl + gslot], gqa_rep);
                 float s_base = scar_core_qw4_biorth_base_sal_f32(s_attn, surp_h[hkv]);
-                float s_eff  = scar_core_qw4_biorth_sal_ema_f32(s_base, ly->sc_span_ema[hk_idx]);
-                ly->sc_span_ema[hk_idx] = s_eff;
+                float s_eff  = scar_core_qw4_biorth_sal_ema_f32(s_base, ly->sc_span_ema[sema0]);
+                ly->sc_span_ema[sema0] = s_eff;
 
-                const float* k_rot_h = k_old_rot + (size_t)hkv * (size_t)hd;
-                const float* v_old_h = v_old     + (size_t)hkv * (size_t)hd;
                 int modified = 0;
                 int displaced_full = 0;
                 float displaced_score = 0.0f;
@@ -2482,7 +2478,7 @@ static int qw4_run_scache_mh_layer(
                 }
 
                 if (modified && target_slot < b_sub) {
-                    /* Wave D1: Record evicted full-slot Biorth entry BEFORE overwriting (saturating ring, anchor only) */
+                    /* Wave D1/2G-2: Record evicted full-slot Biorth entry BEFORE overwriting (inverse-SO(2) -> phase-0 for .uscar v2!) */
                     if (displaced_full && is_anchor_layer && eng->has_uscar &&
                         (step_flags & SCAR_QW4_STEP_MUTE_USCAR) == 0u &&
                         ly->sc_drain_buf != NULL && ly->sc_drain_meta != NULL) {
@@ -2492,6 +2488,9 @@ static int qw4_run_scache_mh_layer(
                             float* drec = ly->sc_drain_buf +
                                 ((size_t)hkv * (size_t)SCAR_QW4_RRR_DRAIN_RING_CAP + (size_t)dcnt) * rec_floats;
                             memcpy(drec,            bk_h + (size_t)target_slot * (size_t)hd, (size_t)hd * sizeof(float));
+                            if (rot_dim >= 2u) {
+                                qw4_so2_rotate_head_u32_f32(drec, rot_dim, bb_h[target_slot], 1, so2_base);
+                            }
                             memcpy(drec + (size_t)hd, bv_h + (size_t)target_slot * (size_t)hd, (size_t)hd * sizeof(float));
                             drec[2u * (size_t)hd]      = (float)bb_h[target_slot];
                             drec[2u * (size_t)hd + 1u] = displaced_score;

@@ -24,7 +24,8 @@ extern "C" {
 
 /* Single-source capacities SCAR_QW4_RECENT_RING_CAP (64u), SCAR_QW4_MIN_RING_LEN (4u),
  * SCAR_QW4_MAX_RING_LEN (2048u), SCAR_QW4_MIN_BIORTH_SLOTS (4u), SCAR_QW4_MAX_BIORTH_SLOTS (256u),
- * SCAR_QW4_MAX_SINK_LEN (8u), SCAR_QW4_MAX_RING_BANKS (8u), SCAR_QW4_MAX_JOINT_SLOTS (2568u)
+ * SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS (2048u), SCAR_QW4_MAX_BIORTH_BUCKETS (32u),
+ * SCAR_QW4_MAX_SINK_LEN (8u), SCAR_QW4_MAX_RING_BANKS (8u), SCAR_QW4_MAX_JOINT_SLOTS (4104u)
  * are defined in scar_math_2e_core.inc (shared across C11 / C++20 / CUDA / Metal MSL). */
 
 typedef struct {
@@ -43,7 +44,7 @@ typedef struct {
     uint32_t num_ring_banks; /* Wave 2D-0: 0 or 1 = legacy K=1 single bank (0.0-ULP); 2..8 = ScarRingBank */
     ScarQw4RingBankSpec ring_banks[SCAR_QW4_MAX_RING_BANKS];
     int      ring_fp16;      /* Wave 2D-2: 0 = FP32 Ring K/V (default 0.0-ULP); 1 = 2^E-equilibrated FP16 Ring K/V (-50% RAM/BW) */
-    uint32_t biorth_buckets; /* Wave 2D-3/2E-2: Multi-Bucket Biorth count in {1, 2, 4, 8} (0 canonicalized to 1; biorth_slots <= 512, b_sub <= 256) */
+    uint32_t biorth_buckets; /* Wave 2D-3/2E-2/2G-2: Multi-Bucket Biorth count in {1, 2, 4, 8, 16, 32} (0 canonicalized to 1; biorth_slots <= 2048, b_sub <= 256) */
     int      ring_elastic;   /* Wave 2D-3: 0 = FIFO Bank 0 (default 0.0-ULP); 1 = 2-Zone Elastic Bank 0 (cap_0 >= 16) */
     float    auto_cap_gain;  /* Wave 2D-3: Component-7 m_8 adaptive inv_temp gain in [0.0f, 4.0f] (0 = off, 0.0-ULP) */
     int      reactive_anti_loop; /* Wave 2D-3: 0 = off; 1 = reactive exact suffix-cycle repulsion on recent_tokens */
@@ -65,7 +66,7 @@ typedef struct {
     uint32_t num_ring_banks;   /* Active bank count in [1..SCAR_QW4_MAX_RING_BANKS] */
     ScarQw4RingBankSpec ring_banks[SCAR_QW4_MAX_RING_BANKS];
     uint32_t ring_fp16;        /* 1 iff 2^E-equilibrated FP16 Ring K/V is active */
-    uint32_t biorth_buckets;   /* Active Multi-Bucket Biorth count in {1, 2, 4, 8} */
+    uint32_t biorth_buckets;   /* Active Multi-Bucket Biorth count in {1, 2, 4, 8, 16, 32} */
     uint32_t ring_elastic;     /* 1 iff 2-Zone Elastic Bank-0 eviction is active */
     uint32_t hier_prune;       /* 1 iff 2-Level MasterCtrlRing Cauchy-Schwarz exact pruning is active */
 } ScarQw4ModelInfo;

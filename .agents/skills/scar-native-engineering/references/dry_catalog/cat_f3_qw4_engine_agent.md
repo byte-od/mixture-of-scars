@@ -1,6 +1,6 @@
 # Categoria F3 — Motor Qwen4-SCache (`scar_qw4_engine.h`, `scar_qw4_internal.h`), Camada Agêntica (`scar_qw4_agent.h`) & Ferramentas
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`163` Estado 1 + `20` Estado 2 = `183` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`164` Estado 1 + `20` Estado 2 = `184` símbolos (`0` Estado 3)**
 
 ## Categoria F3 — Motor Qwen4-SCache (`scar_qw4_engine.h`, `scar_qw4_internal.h`), Camada Agêntica (`scar_qw4_agent.h`) & Ferramentas
 
@@ -170,6 +170,7 @@
 | `SCAR_QW4_DEFAULT_PREFIX_STRIDE` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Stride padrão `4096u` de checkpoints intermediários `SCARQW4P` em disco (`scar_qw4_tool_common.h` + Gate 30, Wave 2F-1) |
 | `scar_qw4_prefix_cache_set_stride` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Configurador fail-closed de stride disk-only em `ScarQw4PrefixCache` (`scar_qw4_agent.c` + `scar_qw4_tool_common.h` + Gate 30, Wave 2F-1) |
 | `scar_qw4_tool_open_prefix_cache` | `native/tools/scar_qw4_tool_common.h` | C11 / C++20 | Abertura/anexação única de `ScarQw4PrefixCache` (RAM + disco `--state-dir` + stride) compartilhada por `scar-qw4-serve` e `scar-qw4-infer` (Wave 2F-1) |
+| `scar_qw4_tool_sync_prefix_after_uscar` | `native/tools/scar_qw4_tool_common.h` | C11 / C++20 | Sincronização única pós-mutação `.uscar v2` (`purge` + `uscar_epoch` + `reset_engine_state` opcional) compartilhada por `scar-qw4-serve` e `scar-qw4-infer` (Wave 2G-2) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

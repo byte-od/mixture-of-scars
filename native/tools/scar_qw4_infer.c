@@ -330,8 +330,8 @@ static void qw4_print_usage(void) {
         "  --ring-fp16              Store SCache Ring K/V in 2^E-equilibrated FP16 (-50%% ring RAM/BW)\n"
         "  --ring-elastic           Enable 2-Zone Elastic Bank-0 retention (protected 25%% tail + attn head)\n"
         "  --hier-prune             Enable 2-Level MasterCtrlRing exact 0.0-ULP Cauchy-Schwarz block pruning\n"
-        "  --biorth-slots <u32>     Per-KV-head BiorthogonalDualWheel total slots in [4,512] (default: 256)\n"
-        "  --biorth-buckets <1|2|4|8> Walsh-Rademacher orthogonal Biorth buckets (default: 1)\n"
+        "  --biorth-slots <u32>     Per-KV-head BiorthogonalDualWheel total slots in [4,2048] (default: 256)\n"
+        "  --biorth-buckets <1..32> Power-of-2 Walsh-Rademacher orthogonal Biorth buckets in {1,2,4,8,16,32} (default: 1)\n"
         "  --sink-len <u32>         Pinned attention sink slots in [0,8] (default: 4)\n"
         "  --sal-decay <f32>        Biorth/Ring salience decay in [0.9,0.99999] (default: 0.9995)\n"
         "  --surp-thresh <f32>      Biorth admission surprise threshold in [0,1] (default: 0.05)\n"
@@ -453,10 +453,6 @@ int main(int argc, char** argv) {
     if (opts.state_dir != NULL) {
         if (opts.load_state_path != NULL) {
             fprintf(stderr, "scar-qw4-infer: --state-dir cannot be combined with --load-state\n");
-            return 1;
-        }
-        if (opts.auto_rrr_drain) {
-            fprintf(stderr, "scar-qw4-infer: --state-dir cannot be combined with --auto-rrr\n");
             return 1;
         }
         if (bench_steps > 0u || bench_prefill > 0u) {
@@ -914,26 +910,36 @@ int main(int argc, char** argv) {
     }
 
 done:
-    scar_qw4_prefix_cache_destroy(prefix_cache);
     free(prompt_file_buf);
     if (exit_code == 0 && opts.auto_rrr_drain) {
         if (!info.has_uscar || te.ops.uscar_drain_biorth == NULL) {
             fprintf(stderr, "scar-qw4-infer: --auto-rrr requires an attached --uscar <path>\n");
             exit_code = 1;
         } else {
+            uint64_t pre_fp = (te.ops.uscar_fingerprint != NULL) ? te.ops.uscar_fingerprint(te.ops.ctx) : 0ULL;
             uint32_t drained_obs = 0u;
             uint64_t drained_hash = 0ULL;
             int drc = te.ops.uscar_drain_biorth(
                 te.ops.ctx, SCAR_QW4_RRR_DRAIN_MIN_BATCH, &drained_obs, &drained_hash);
             if (drc < 0) {
+                uint64_t post_fp = (te.ops.uscar_fingerprint != NULL) ? te.ops.uscar_fingerprint(te.ops.ctx) : 0ULL;
+                if (prefix_cache != NULL && (post_fp == 0ULL || post_fp != pre_fp)) {
+                    (void)scar_qw4_tool_sync_prefix_after_uscar(&te.ops, prefix_cache, NULL, 0);
+                }
                 fprintf(stderr, "scar-qw4-infer: --auto-rrr Biorth -> .uscar v2 drain failed\n");
                 exit_code = 1;
             } else if (drc > 0) {
                 printf("[scar-qw4-infer] auto_rrr_drain hash=0x%016llx obs=%u\n",
                        (unsigned long long)drained_hash, drained_obs);
+                if (prefix_cache != NULL &&
+                    scar_qw4_tool_sync_prefix_after_uscar(&te.ops, prefix_cache, NULL, 0) != 0) {
+                    fprintf(stderr, "scar-qw4-infer: failed to sync --state-dir after --auto-rrr drain\n");
+                    exit_code = 1;
+                }
             }
         }
     }
+    scar_qw4_prefix_cache_destroy(prefix_cache);
     if (exit_code == 0 && opts.save_state_path != NULL) {
         if (te.ops.save_state_file(te.ops.ctx, opts.save_state_path) != 0) {
             fprintf(stderr, "scar-qw4-infer: failed to save SCARQW4S state snapshot to '%s'\n", opts.save_state_path);

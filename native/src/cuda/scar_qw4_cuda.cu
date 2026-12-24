@@ -2967,8 +2967,7 @@ __global__ void k_qw4_scache_mh_biorth_update(
     uint32_t b_sub   = qw4_cu_min_u32(qw4_cu_max_u32(b_tot / kb, 1u), SCAR_QW4_MAX_BIORTH_BUCKET_SLOTS);
     uint32_t rl      = qw4_cu_min_u32(qw4_cu_max_u32(sp.ring_len, 1u), SCAR_QW4_MAX_RING_LEN);
 
-    float* k_phase0     = d_work_sc + (size_t)D;
-    float* k_rot_stash  = k_phase0    + (size_t)kv_dim;
+    float* k_rot_stash  = d_work_sc + (size_t)D + (size_t)kv_dim;
     float* v_old_stash  = k_rot_stash  + (size_t)kv_dim;
     float* s_attn_stash = v_old_stash  + (size_t)kv_dim;
     float* surp_stash   = s_attn_stash + (size_t)n_kv;
@@ -3000,33 +2999,26 @@ __global__ void k_qw4_scache_mh_biorth_update(
     }
     __syncthreads();
 
-    /* 2. Unit-normalize phase-0 evicted key into s_ku (subnormal-safe: n2 > 0.0 via 2^E!) */
-    float* ku_h = k_phase0 + (size_t)hkv * (size_t)hd;
-    int k_nonzero = qw4_cu_unit_row_2e_dev_256(ku_h, hd, 0, tid);
+    /* 2. Wave 2G-2: Copy verbatim k_rot_stash into __shared__ s_ku & unit-normalize in SMEM (Law-6 pure .shared; k_rot_stash stays untouched for bkr_h!) */
+    uint32_t rot_dim = scar_core_qw4_so2_eff_dim(sp.so2_phase_dim, hd);
+    uint32_t meta0   = scar_core_qw4_sc_meta_kv_off(hkv, 0u, kb);
+    const float* kr_src = k_rot_stash + (size_t)hkv * (size_t)hd;
+    const float* vr_src = v_old_stash + (size_t)hkv * (size_t)hd;
+    for (uint32_t c = tid; c < hd; c += 256u) s_ku[c] = scar_dev_sanitize(kr_src[c]);
+    __syncthreads();
+    int k_nonzero = qw4_cu_unit_row_2e_smem<256u, false>(s_ku, hd, tid);
     if (!k_nonzero) {
         if (tid == 0u) {
-            uint32_t meta0 = scar_core_qw4_sc_meta_kv_off(hkv, 0u, kb);
             float prev_e = scar_dev_sanitize(__uint_as_float(d_sc_meta[meta0 + SCAR_QW4_SC_META_KV_SEMA_OFF]));
             d_sc_meta[meta0 + SCAR_QW4_SC_META_KV_SEMA_OFF] = __float_as_uint(scar_core_qw4_biorth_sal_ema_f32(0.0f, prev_e));
         }
         return;
     }
-    for (uint32_t c = tid; c < hd; c += 256u) s_ku[c] = ku_h[c];
-    __syncthreads();
 
-    /* 2b. Orthogonal Walsh-Rademacher bucket selection (0.0-ULP sequential order; zero barrier when kb == 1) */
+    /* 2b. Orthogonal H_8 Walsh-Rademacher bucket selection (kb <= 32, 0.0-ULP sequential order; zero barrier when kb == 1) */
     uint32_t bk = 0u;
     if (kb > 1u) {
-        if (tid == 0u) {
-            float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f;
-            for (uint32_t c = 0u; c < hd; ++c) {
-                float kc = s_ku[c];
-                p0 += kc * scar_core_qw4_walsh_sign0_f32(c);
-                if (kb > 2u) p1 += kc * scar_core_qw4_walsh_sign1_f32(c);
-                if (kb > 4u) p2 += kc * scar_core_qw4_walsh_sign2_f32(c);
-            }
-            s_plan[9] = scar_core_qw4_biorth_bucket_from_proj(p0, p1, p2, kb);
-        }
+        if (tid == 0u) s_plan[9] = scar_core_qw4_biorth_route_bucket_f32(s_ku, hd, kb);
         __syncthreads();
         bk = s_plan[9];
     }
@@ -3076,8 +3068,11 @@ __global__ void k_qw4_scache_mh_biorth_update(
             double dp = s_dp[m];
             proj_sq += dp * dk;
             if (dk >= (double)SCAR_QW4_BIORTH_DEDUP_COS_F32 && dk > best_cos) {
-                best_cos = dk;
-                dup_slot = m;
+                float cv = scar_core_qw4_vec_cos_2e_f32(vr_src, bv_h + (size_t)m * (size_t)hd, hd);
+                if (cv >= SCAR_QW4_BIORTH_DEDUP_VCOS_F32) {
+                    best_cos = dk;
+                    dup_slot = m;
+                }
             }
         }
         float r_perp_sq = scar_isfinite_f64(proj_sq)
@@ -3087,10 +3082,10 @@ __global__ void k_qw4_scache_mh_biorth_update(
         float surp     = scar_dev_sanitize(surp_stash[hkv]);
         float s_attn   = scar_dev_sanitize(s_attn_stash[hkv]);
         float s_base   = scar_core_qw4_biorth_base_sal_f32(s_attn, surp);
-        float prev_ema = scar_dev_sanitize(__uint_as_float(d_sc_meta[meta_h + SCAR_QW4_SC_META_KV_SEMA_OFF]));
+        float prev_ema = scar_dev_sanitize(__uint_as_float(d_sc_meta[meta0 + SCAR_QW4_SC_META_KV_SEMA_OFF]));
         if (prev_ema < 0.0f) prev_ema = 0.0f;
         float s_eff = scar_core_qw4_biorth_sal_ema_f32(s_base, prev_ema);
-        d_sc_meta[meta_h + SCAR_QW4_SC_META_KV_SEMA_OFF] = __float_as_uint(s_eff);
+        d_sc_meta[meta0 + SCAR_QW4_SC_META_KV_SEMA_OFF] = __float_as_uint(s_eff);
 
         uint32_t slot = 0u, new_cnt = bc, dw = 0u, drain_slot = 0xFFFFFFFFu, ev_birth = 0u;
         float ev_score = 0.0f;
@@ -3140,7 +3135,7 @@ __global__ void k_qw4_scache_mh_biorth_update(
     uint32_t drain_slot = s_plan[3];
     float    s_eff      = __uint_as_float(s_plan[6]);
 
-    /* 5. WAR-safe Zero-Sync drain of displaced pole BEFORE overwriting bk_h/bv_h */
+    /* 5. WAR-safe Zero-Sync drain of displaced pole (inverse-SO(2) unrotated -> phase-0 for .uscar v2!) BEFORE overwriting bk_h/bv_h */
     if (drain_slot != 0xFFFFFFFFu && (sp.has_uscar & SCAR_QW4_SC_USCAR_BIT_DRAIN) != 0u) {
         uint32_t d_cnt = s_plan[8];
         if (d_cnt < SCAR_QW4_RRR_DRAIN_RING_CAP) {
@@ -3153,6 +3148,10 @@ __global__ void k_qw4_scache_mh_biorth_update(
                 dst_rec[c]      = ev_k[c];
                 dst_rec[hd + c] = ev_v[c];
             }
+            if (rot_dim >= 2u) {
+                __syncthreads();
+                qw4_cu_so2_rotate_head_dev<256u>(dst_rec, rot_dim, s_plan[4], 1, sp.so2_base_freq, tid);
+            }
             if (tid == 0u) {
                 dst_rec[2u * hd + 0u] = (float)s_plan[4];
                 dst_rec[2u * hd + 1u] = __uint_as_float(s_plan[5]);
@@ -3163,8 +3162,6 @@ __global__ void k_qw4_scache_mh_biorth_update(
     }
 
     /* 6. Write new/replaced key, rotated key, value, salience, birth */
-    const float* kr_src = k_rot_stash + (size_t)hkv * (size_t)hd;
-    const float* vr_src = v_old_stash + (size_t)hkv * (size_t)hd;
     for (uint32_t c = tid; c < hd; c += 256u) {
         bk_h[(size_t)slot * (size_t)hd + (size_t)c]  = s_ku[c];
         bkr_h[(size_t)slot * (size_t)hd + (size_t)c] = kr_src[c];
@@ -3461,7 +3458,7 @@ SCAR_DEV float qw4_cu_ring_slot_score_warp(
 }
 
 /* Kernel 15: Joint Competitive Tsallis-1.5 SCache Recall [Active ScarRingBanks | Sinks | Biorth] +
- * < 16 KiB SMEM (15.20 KiB at N_joint=2568) + 256T Parallel Compaction + Lock-Free CAS Q15 Sat + W_fast. */
+ * 24.40 KiB SMEM at N_joint=4104 (<= 48 KiB) + 256T Parallel Compaction + Lock-Free CAS Q15 Sat + W_fast. */
 __global__ void k_qw4_scache_mh_recall(
     ScarGpuQw4ScacheParams sp,
     const float* q_raw,

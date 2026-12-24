@@ -2840,16 +2840,17 @@ SCAR_M2E_FN float scar_core_qw4_clamp_sal_decay_f32(float d) {
     return d;
 }
 
-/* Multi-timescale 2^E SCache head decay alpha_h in (0, 1] for head h in [0..H-1] (zero libm exp, UB-safe h>=H). */
+/* Multi-timescale 2^E SCache head decay alpha_h in (0, 1) for head h in [0..H-1] (zero libm exp, UB-safe h>=H).
+ * Wave 2G-2: tau_h = 64 * 2^{e_shift} with e_shift in [0..8] -> tau in [64, 16384] (fixes h=0 2.77-tok collapse on H=2). */
 SCAR_M2E_FN float scar_core_qw4_scache_alpha_f32(SCAR_M2E_U32 h, SCAR_M2E_U32 H) {
     if (H > (SCAR_M2E_U32)1u && h >= H) h = H - (SCAR_M2E_U32)1u;
     float frac = (H > (SCAR_M2E_U32)1u) ? ((float)h / (float)(H - (SCAR_M2E_U32)1u)) : 0.0f;
     if (frac < 0.0f) frac = 0.0f;
     if (frac > 1.0f) frac = 1.0f;
-    int e_shift = (int)(frac * 10.0f);
+    int e_shift = (int)(frac * 8.0f);
     if (e_shift < 0) e_shift = 0;
-    if (e_shift > 10) e_shift = 10;
-    float tau_h = 4.0f * scar_core_pow2_exact_f32(e_shift);
+    if (e_shift > 8) e_shift = 8;
+    float tau_h = 64.0f * scar_core_pow2_exact_f32(e_shift);
     return scar_core_c1_decay_f32(1.0f / tau_h);
 }
 
@@ -2871,10 +2872,10 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 #define SCAR_QW4_DEFAULT_CLI_BIORTH_SLOTS 256u
 #define SCAR_QW4_MAX_BIORTH_BUCKET_SLOTS 256u
 #define SCAR_QW4_MAX_BIORTH_SLOTS        256u
-#define SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS  512u
+#define SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS 2048u
 #define SCAR_QW4_MAX_SINK_LEN              8u
 #define SCAR_QW4_MAX_RING_BANKS            8u
-#define SCAR_QW4_MAX_BIORTH_BUCKETS        8u
+#define SCAR_QW4_MAX_BIORTH_BUCKETS       32u
 #define SCAR_QW4_MAX_JOINT_SLOTS         (SCAR_QW4_MAX_RING_LEN + SCAR_QW4_MAX_SINK_LEN + SCAR_QW4_MAX_BIORTH_TOTAL_SLOTS)
 #define SCAR_QW4_STATE_MAX_ATTN_Q15      (1u << 30)
 #define SCAR_QW4_BANK_EPHEMERAL          0x01u /* 0 = persisted in SCARQW4S v2; 1 = 0B on wire, cleared on unpack */
@@ -2945,8 +2946,12 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 #define SCAR_QW4_SO2_BASE_FREQ_F32       1.0e7f
 #define SCAR_QW4_SCACHE_RING_BETA_F32    0.5f
 #define SCAR_QW4_SCACHE_RING_BETA_MAX_F32 4.0f
-#define SCAR_QW4_BIORTH_DEDUP_COS_F32    0.96f
+#define SCAR_QW4_BIORTH_DEDUP_COS_F32    0.985f
+#define SCAR_QW4_BIORTH_DEDUP_VCOS_F32   0.95f
 #define SCAR_QW4_BIORTH_SAL_CAP_F32      1.50f
+#define SCAR_QW4_BIORTH_RECALL_CAP_F32   1.40f /* Wave 2G-2 anti-freeze cap: 1.40 * 0.85 = 1.19 < 1.3725 passive surp=0.95 needle */
+#define SCAR_QW4_BIORTH_AGE_FLOOR_F32    0.85f /* Wave 2G-2 non-rotting C1 rational age floor (keeps needles >= 85% forever) */
+#define SCAR_QW4_BIORTH_AGE_SPAN_F32     (1.0f - SCAR_QW4_BIORTH_AGE_FLOOR_F32) /* 0.15f decay span */
 #define SCAR_QW4_BIORTH_SPAN_MOM_F32     0.85f
 #define SCAR_QW4_BIORTH_RECALL_BOOST_F32 0.01f
 #define SCAR_QW4_RING_ATTN_MIN_AGE       16u
@@ -3035,8 +3040,10 @@ SCAR_M2E_FN float scar_core_qw4_attn_sat_sal_f32(SCAR_M2E_U32 q15_sum, SCAR_M2E_
     return 0.80f + 0.55f * (a / (a + 1.0f));
 }
 
-/* Step 2C DRY: Law-7 fail-closed BiorthogonalDualWheel recall salience reinforcement (C99 == Metal MSL == CUDA).
- * Sanitizes bsal into [+0.0f, SCAR_QW4_BIORTH_SAL_CAP_F32] first so NaN/-Inf cannot promote to immortal cap. */
+/* Step 2C / Wave 2G-2 DRY: Law-7 fail-closed BiorthogonalDualWheel recall salience reinforcement (C99 == Metal MSL == CUDA).
+ * Sanitizes bsal into [+0.0f, SCAR_QW4_BIORTH_SAL_CAP_F32] and caps recall-only reinforcement at
+ * max(base, SCAR_QW4_BIORTH_RECALL_CAP_F32 = 1.40f) so aged recall-saturated slots (1.40 * 0.85 = 1.19f)
+ * remain evictable by novel passive needles (s_attn=0.80, surp=0.95 -> 1.3725f) even under r_perp^2 < 1. */
 SCAR_M2E_FN float scar_core_qw4_biorth_recall_boost_f32(
     float bsal,
     SCAR_M2E_U32 qh_acc,
@@ -3056,14 +3063,15 @@ SCAR_M2E_FN float scar_core_qw4_biorth_recall_boost_f32(
     if (!scar_core_isfinite_f32(den) || !(den > 0.0f)) return base;
     float boost = SCAR_QW4_BIORTH_RECALL_BOOST_F32 * ((float)qh_acc / den);
     if (!scar_core_isfinite_f32(boost) || !(boost > 0.0f)) return base;
-    float ns = base + boost;
-    if (!scar_core_isfinite_f32(ns) || ns > SCAR_QW4_BIORTH_SAL_CAP_F32) ns = SCAR_QW4_BIORTH_SAL_CAP_F32;
+    float cap = (base > SCAR_QW4_BIORTH_RECALL_CAP_F32) ? base : SCAR_QW4_BIORTH_RECALL_CAP_F32;
+    float ns  = base + boost;
+    if (!scar_core_isfinite_f32(ns) || ns > cap) ns = cap;
     return ns;
 }
 
-/* Wave L1/2E-2: Anti-freeze surprise-prioritized base salience in [0, SCAR_QW4_BIORTH_SAL_CAP_F32].
+/* Wave L1/2E-2/2G-2: Anti-freeze surprise-prioritized base salience in [0, SCAR_QW4_BIORTH_SAL_CAP_F32].
  * Passive high-surprise needles (s_attn=0.80, surp=0.95 -> 1.3725) strictly outscore both popular low-surprise
- * filler (1.20, 0.10 -> 0.535) AND aged recall-saturated slots (1.50 * 0.90 = 1.35), preventing 16K-64K freeze. */
+ * filler (1.20, 0.10 -> 0.535) AND aged recall-saturated slots (1.40 * 0.85 = 1.19), preventing 16K-64K freeze. */
 SCAR_M2E_FN float scar_core_qw4_biorth_base_sal_f32(float s_attn, float surp) {
     float sa = scar_core_isfinite_f32(s_attn) ? s_attn : 0.80f;
     if (!(sa > 0.0f)) sa = 0.0f;
@@ -3091,7 +3099,9 @@ SCAR_M2E_FN float scar_core_qw4_biorth_slot_score_f32(float u_loo, float bsal, f
     return scar_core_sanitize_f32(((u * bs) * u) * af);
 }
 
-/* Wave L1: Non-rotting C1 rational age tie-breaker in (0.90, 1.00] parameterized by sal_decay (zero exp/log, wrap-safe). */
+/* Wave L1/2G-2: Non-rotting C1 rational age factor in (0.85, 1.00] parameterized by sal_decay (zero exp/log, wrap-safe).
+ * Keeps needles >= 85% salient forever (filler 0.535 can never evict), preserves anti-freeze under r_perp^2 < 1,
+ * and allows stale equal-salience filler to drain naturally into .uscar v2 via RRR. */
 SCAR_M2E_FN float scar_core_qw4_biorth_age_factor_f32(
     SCAR_M2E_U32 cur_step,
     SCAR_M2E_U32 birth_step,
@@ -3100,8 +3110,8 @@ SCAR_M2E_FN float scar_core_qw4_biorth_age_factor_f32(
     if (cur_step <= birth_step) return 1.0f;
     float d = scar_core_qw4_clamp_sal_decay_f32(sal_decay);
     float x = (float)(cur_step - birth_step) * (1.0f - d);
-    if (!scar_core_isfinite_f32(x) || x < 0.0f) return 0.90f;
-    return 0.90f + 0.10f / (1.0f + x);
+    if (!scar_core_isfinite_f32(x) || x < 0.0f) return SCAR_QW4_BIORTH_AGE_FLOOR_F32;
+    return SCAR_QW4_BIORTH_AGE_FLOOR_F32 + SCAR_QW4_BIORTH_AGE_SPAN_F32 / (1.0f + x);
 }
 
 /* Wave L1: Exact strictly-monotonic ridge Behrens-Scharf LOO uniqueness 1 / sqrt((G + lambda I)^{-1}_{mm}) in [0, 1]. */
@@ -3444,34 +3454,79 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_elastic_tail_len(SCAR_M2E_U32 cap_0) {
     return (cap_0 >= (SCAR_M2E_U32)SCAR_QW4_ELASTIC_MIN_CAP) ? (cap_0 >> (SCAR_M2E_U32)2u) : (SCAR_M2E_U32)0u;
 }
 
-/* Wave 2D-3/2E-2 DRY: Deterministic orthogonal Walsh-Rademacher router signs for Multi-Bucket Biorth (K_b in {1,2,4,8}).
- * sign0 uses even-bit parity (bits 0,2,4,6); sign1 uses odd-bit parity (bits 1,3,5,7); sign2 = sign0 * sign1 is the
- * 3rd non-trivial Walsh-Hadamard character of H_4 -> strictly balanced & pairwise orthogonal over every 4-element block
- * (zero PRNG, zero learnable router, 0.0-ULP identical across C99 / Metal / CUDA). */
+/* Wave 2D-3/2E-2/2G-2 DRY: Deterministic orthogonal Walsh-Rademacher router signs for Multi-Bucket Biorth
+ * (K_b in {1,2,4,8,16,32}). Masks {0x55, 0xAA, 0xFF, 0x33, 0x66} reduce mod 8 to {5, 2, 7, 3, 6} — 5 distinct
+ * non-zero H_8 characters, strictly zero-mean & pairwise orthogonal over every 8-element block (hd >= 8,
+ * zero PRNG, zero learnable router, 0.0-ULP identical across C99 / Metal / CUDA; kb <= 8 bit-identical to 2E-2). */
+SCAR_M2E_FN float scar_core_qw4_walsh_mask8_f32(SCAR_M2E_U32 c, SCAR_M2E_U32 mask8) {
+    SCAR_M2E_U32 v = c & mask8 & (SCAR_M2E_U32)0xFFu;
+    v ^= (v >> (SCAR_M2E_U32)4u);
+    v ^= (v >> (SCAR_M2E_U32)2u);
+    v ^= (v >> (SCAR_M2E_U32)1u);
+    return ((v & (SCAR_M2E_U32)1u) != (SCAR_M2E_U32)0u) ? -1.0f : 1.0f;
+}
+
 SCAR_M2E_FN float scar_core_qw4_walsh_sign0_f32(SCAR_M2E_U32 c) {
-    SCAR_M2E_U32 p = (c & (SCAR_M2E_U32)1u) ^ ((c >> (SCAR_M2E_U32)2u) & (SCAR_M2E_U32)1u) ^
-                     ((c >> (SCAR_M2E_U32)4u) & (SCAR_M2E_U32)1u) ^ ((c >> (SCAR_M2E_U32)6u) & (SCAR_M2E_U32)1u);
-    return (p != (SCAR_M2E_U32)0u) ? -1.0f : 1.0f;
+    return scar_core_qw4_walsh_mask8_f32(c, (SCAR_M2E_U32)0x55u);
 }
 
 SCAR_M2E_FN float scar_core_qw4_walsh_sign1_f32(SCAR_M2E_U32 c) {
-    SCAR_M2E_U32 p = ((c >> (SCAR_M2E_U32)1u) & (SCAR_M2E_U32)1u) ^ ((c >> (SCAR_M2E_U32)3u) & (SCAR_M2E_U32)1u) ^
-                     ((c >> (SCAR_M2E_U32)5u) & (SCAR_M2E_U32)1u) ^ ((c >> (SCAR_M2E_U32)7u) & (SCAR_M2E_U32)1u);
-    return (p != (SCAR_M2E_U32)0u) ? -1.0f : 1.0f;
+    return scar_core_qw4_walsh_mask8_f32(c, (SCAR_M2E_U32)0xAAu);
 }
 
 SCAR_M2E_FN float scar_core_qw4_walsh_sign2_f32(SCAR_M2E_U32 c) {
-    return scar_core_qw4_walsh_sign0_f32(c) * scar_core_qw4_walsh_sign1_f32(c);
+    return scar_core_qw4_walsh_mask8_f32(c, (SCAR_M2E_U32)0xFFu);
 }
 
-SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_biorth_bucket_from_proj(float s0, float s1, float s2, SCAR_M2E_U32 kb) {
+SCAR_M2E_FN float scar_core_qw4_walsh_sign3_f32(SCAR_M2E_U32 c) {
+    return scar_core_qw4_walsh_mask8_f32(c, (SCAR_M2E_U32)0x33u);
+}
+
+SCAR_M2E_FN float scar_core_qw4_walsh_sign4_f32(SCAR_M2E_U32 c) {
+    return scar_core_qw4_walsh_mask8_f32(c, (SCAR_M2E_U32)0x66u);
+}
+
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_biorth_bucket_from_proj(
+    float s0, float s1, float s2, float s3, float s4, SCAR_M2E_U32 kb
+) {
     if (kb <= (SCAR_M2E_U32)1u) return (SCAR_M2E_U32)0u;
     SCAR_M2E_U32 b0 = (scar_core_sanitize_f32(s0) >= 0.0f) ? (SCAR_M2E_U32)1u : (SCAR_M2E_U32)0u;
     if (kb == (SCAR_M2E_U32)2u) return b0;
     SCAR_M2E_U32 b1 = (scar_core_sanitize_f32(s1) >= 0.0f) ? (SCAR_M2E_U32)1u : (SCAR_M2E_U32)0u;
     if (kb <= (SCAR_M2E_U32)4u) return (b0 | (b1 << (SCAR_M2E_U32)1u)) % kb;
     SCAR_M2E_U32 b2 = (scar_core_sanitize_f32(s2) >= 0.0f) ? (SCAR_M2E_U32)1u : (SCAR_M2E_U32)0u;
-    return (b0 | (b1 << (SCAR_M2E_U32)1u) | (b2 << (SCAR_M2E_U32)2u)) % kb;
+    if (kb <= (SCAR_M2E_U32)8u) return (b0 | (b1 << (SCAR_M2E_U32)1u) | (b2 << (SCAR_M2E_U32)2u)) % kb;
+    SCAR_M2E_U32 b3 = (scar_core_sanitize_f32(s3) >= 0.0f) ? (SCAR_M2E_U32)1u : (SCAR_M2E_U32)0u;
+    if (kb <= (SCAR_M2E_U32)16u) {
+        return (b0 | (b1 << (SCAR_M2E_U32)1u) | (b2 << (SCAR_M2E_U32)2u) | (b3 << (SCAR_M2E_U32)3u)) % kb;
+    }
+    SCAR_M2E_U32 b4 = (scar_core_sanitize_f32(s4) >= 0.0f) ? (SCAR_M2E_U32)1u : (SCAR_M2E_U32)0u;
+    return (b0 | (b1 << (SCAR_M2E_U32)1u) | (b2 << (SCAR_M2E_U32)2u) |
+            (b3 << (SCAR_M2E_U32)3u) | (b4 << (SCAR_M2E_U32)4u)) % kb;
+}
+
+/* Wave 2G-2 DRY: Single-source 5-character H_8 Walsh-Rademacher bucket router (C99 == Metal MSL == CUDA).
+ * Short-circuits to bucket 0 when kb <= 1; sequential 0..hd-1 order guarantees 0.0-ULP cross-backend identity. */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_biorth_route_bucket_f32(
+#ifdef __METAL_VERSION__
+    threadgroup const float* ku,
+#else
+    const float* ku,
+#endif
+    SCAR_M2E_U32 hd,
+    SCAR_M2E_U32 kb
+) {
+    if (kb <= (SCAR_M2E_U32)1u) return (SCAR_M2E_U32)0u;
+    float s0 = 0.0f, s1 = 0.0f, s2 = 0.0f, s3 = 0.0f, s4 = 0.0f;
+    for (SCAR_M2E_U32 c = (SCAR_M2E_U32)0u; c < hd; ++c) {
+        float kc = ku[c];
+        s0 += kc * scar_core_qw4_walsh_sign0_f32(c);
+        if (kb > (SCAR_M2E_U32)2u)  s1 += kc * scar_core_qw4_walsh_sign1_f32(c);
+        if (kb > (SCAR_M2E_U32)4u)  s2 += kc * scar_core_qw4_walsh_sign2_f32(c);
+        if (kb > (SCAR_M2E_U32)8u)  s3 += kc * scar_core_qw4_walsh_sign3_f32(c);
+        if (kb > (SCAR_M2E_U32)16u) s4 += kc * scar_core_qw4_walsh_sign4_f32(c);
+    }
+    return scar_core_qw4_biorth_bucket_from_proj(s0, s1, s2, s3, s4, kb);
 }
 
 /* Wave 2D-3 DRY: Overflow-free Component-7 exact top-8 cap margin m_8 = top1 - mean(top1..top_k) (k <= 8)
@@ -3491,17 +3546,18 @@ SCAR_M2E_FN float scar_core_qw4_top8_margin_finish_f32(float half_avg_diff) {
     return scar_core_sanitize_f32(h * 2.0f);
 }
 
+SCAR_M2E_FN int scar_core_qw4_biorth_buckets_valid(SCAR_M2E_U32 biorth_buckets) {
+    return (biorth_buckets >= (SCAR_M2E_U32)1u &&
+            biorth_buckets <= (SCAR_M2E_U32)SCAR_QW4_MAX_BIORTH_BUCKETS &&
+            (biorth_buckets & (biorth_buckets - (SCAR_M2E_U32)1u)) == (SCAR_M2E_U32)0u) ? 1 : 0;
+}
+
 SCAR_M2E_FN int scar_core_qw4_biorth_geom_valid(
     SCAR_M2E_U32 biorth_slots,
     SCAR_M2E_U32 biorth_buckets,
     SCAR_M2E_U32 max_total_slots
 ) {
-    if (biorth_buckets != (SCAR_M2E_U32)1u &&
-        biorth_buckets != (SCAR_M2E_U32)2u &&
-        biorth_buckets != (SCAR_M2E_U32)4u &&
-        biorth_buckets != (SCAR_M2E_U32)8u) {
-        return 0;
-    }
+    if (!scar_core_qw4_biorth_buckets_valid(biorth_buckets)) return 0;
     if (biorth_slots < (SCAR_M2E_U32)SCAR_QW4_MIN_BIORTH_SLOTS ||
         biorth_slots > max_total_slots ||
         (biorth_slots % biorth_buckets) != (SCAR_M2E_U32)0u) {
@@ -3581,18 +3637,64 @@ SCAR_M2E_FN float scar_core_qw4_ldexp_bits_f32(float x, int e) {
     return (q != (SCAR_M2E_U32)0u) ? SCAR_M2E_BITS_F32(sign | q) : 0.0f;
 }
 
-SCAR_M2E_FN int scar_core_qw4_ring_fp16_exp_from_amax_u32(SCAR_M2E_U32 amax_bits) {
+SCAR_M2E_FN int scar_core_f32_amax_exp_from_bits(SCAR_M2E_U32 amax_bits) {
     SCAR_M2E_U32 mag = amax_bits & (SCAR_M2E_U32)0x7FFFFFFFu;
     if (mag == (SCAR_M2E_U32)0u || mag > (SCAR_M2E_U32)0x7F800000u) return 0;
     if (mag == (SCAR_M2E_U32)0x7F800000u) mag = (SCAR_M2E_U32)0x7F7FFFFFu;
     SCAR_M2E_U32 raw_exp = mag >> 23;
-    int e_exp = (raw_exp != (SCAR_M2E_U32)0u)
+    return (raw_exp != (SCAR_M2E_U32)0u)
         ? ((int)raw_exp - 126)
         : (-117 - (int)scar_core_clz32(mag));
+}
+
+SCAR_M2E_FN int scar_core_qw4_ring_fp16_exp_from_amax_u32(SCAR_M2E_U32 amax_bits) {
+    SCAR_M2E_U32 mag = amax_bits & (SCAR_M2E_U32)0x7FFFFFFFu;
+    if (mag == (SCAR_M2E_U32)0u || mag > (SCAR_M2E_U32)0x7F800000u) return 0;
+    int e_exp = scar_core_f32_amax_exp_from_bits(mag);
     int e_store = e_exp - SCAR_QW4_RING_FP16_EXP_SHIFT;
     if (e_store < SCAR_QW4_RING_FP16_EXP_MIN) e_store = SCAR_QW4_RING_FP16_EXP_MIN;
     if (e_store > SCAR_QW4_RING_FP16_EXP_MAX) e_store = SCAR_QW4_RING_FP16_EXP_MAX;
     return e_store;
+}
+
+/* Wave 2G-2 DRY: Law-7 AGX-FTZ/overflow-immune 2^E amax-prescaled cosine similarity for Biorth value-guarded dedup
+ * (shared verbatim across C11 / C++20 / CUDA / Metal MSL; both-zero -> 1.0f, one-zero -> 0.0f, NaN-sanitized). */
+SCAR_M2E_FN float scar_core_qw4_vec_cos_2e_f32(
+#ifdef __METAL_VERSION__
+    device const float* a,
+    device const float* b,
+#else
+    const float* a,
+    const float* b,
+#endif
+    SCAR_M2E_U32 len
+) {
+    SCAR_M2E_U32 ma = (SCAR_M2E_U32)0u, mb = (SCAR_M2E_U32)0u;
+    for (SCAR_M2E_U32 c = (SCAR_M2E_U32)0u; c < len; ++c) {
+        SCAR_M2E_U32 ua = SCAR_M2E_F32_BITS(scar_core_sanitize_f32(a[c])) & (SCAR_M2E_U32)0x7FFFFFFFu;
+        SCAR_M2E_U32 ub = SCAR_M2E_F32_BITS(scar_core_sanitize_f32(b[c])) & (SCAR_M2E_U32)0x7FFFFFFFu;
+        if (ua > ma) ma = ua;
+        if (ub > mb) mb = ub;
+    }
+    if (ma == (SCAR_M2E_U32)0u && mb == (SCAR_M2E_U32)0u) return 1.0f;
+    if (ma == (SCAR_M2E_U32)0u || mb == (SCAR_M2E_U32)0u) return 0.0f;
+    int ea = scar_core_f32_amax_exp_from_bits(ma);
+    int eb = scar_core_f32_amax_exp_from_bits(mb);
+    float dot = 0.0f, na2 = 0.0f, nb2 = 0.0f;
+    for (SCAR_M2E_U32 c = (SCAR_M2E_U32)0u; c < len; ++c) {
+        float sa = scar_core_qw4_ldexp_bits_f32(scar_core_sanitize_f32(a[c]), -ea);
+        float sb = scar_core_qw4_ldexp_bits_f32(scar_core_sanitize_f32(b[c]), -eb);
+        dot += sa * sb;
+        na2 += sa * sa;
+        nb2 += sb * sb;
+    }
+    float den = SCAR_M2E_SQRTF(na2) * SCAR_M2E_SQRTF(nb2);
+    if (!scar_core_isfinite_f32(den) || !(den > 0.0f)) return 0.0f;
+    float cs = dot / den;
+    if (!scar_core_isfinite_f32(cs)) return 0.0f;
+    if (cs > 1.0f) return 1.0f;
+    if (cs < -1.0f) return -1.0f;
+    return cs;
 }
 
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_ring_fp16_max_abs_u16(int e_store) {

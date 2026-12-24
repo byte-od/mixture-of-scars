@@ -1220,7 +1220,7 @@ typedef struct {
     uint32_t  biorth_slots;
     uint32_t  sink_len;
     uint32_t  num_ring_banks;    /* 1 => SCARQW4S v1; 2..8 => SCARQW4S v2 */
-    uint32_t  biorth_buckets;    /* 1 in 2D-0..2; 1|2|4 in 2D-3; 1|2|4|8 in 2E-2 */
+    uint32_t  biorth_buckets;    /* 1 in 2D-0..2; 1|2|4 in 2D-3; 1|2|4|8 in 2E-2; 1|2|4|8|16|32 in 2G-2 */
     uint32_t  state_v2_flags;    /* 0 in 2D-0..1; SCAR_QW4_STATE_FLAG_{RING_FP16,RING_ELASTIC,HAS_RING_TAG} */
     ScarQw4RingBankSpec ring_banks[SCAR_QW4_MAX_RING_BANKS];
     uint32_t  so2_phase_dim;

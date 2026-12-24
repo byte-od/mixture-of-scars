@@ -80,8 +80,8 @@ static void serve_print_usage(void) {
         "  --ring-fp16             Store SCache Ring K/V in 2^E-equilibrated FP16 (-50%% ring RAM/BW)\n"
         "  --ring-elastic          Enable 2-Zone Elastic Bank-0 retention (protected 25%% tail + attn head)\n"
         "  --hier-prune            Enable 2-Level MasterCtrlRing exact 0.0-ULP Cauchy-Schwarz block pruning\n"
-        "  --biorth-slots <4..512> Biorthogonal dual-wheel total slots (default: 256)\n"
-        "  --biorth-buckets <1|2|4|8> Walsh-Rademacher orthogonal Biorth buckets (default: 1)\n"
+        "  --biorth-slots <4..2048> Biorthogonal dual-wheel total slots (default: 256)\n"
+        "  --biorth-buckets <1..32> Power-of-2 Walsh-Rademacher orthogonal Biorth buckets in {1,2,4,8,16,32} (default: 1)\n"
         "  --sink-len <0..8>       Pinned attention sink slots (default: 4)\n"
         "  --sal-decay <float>     Biorth/Ring salience decay in [0.9,0.99999] (default: 0.9995)\n"
         "  --surp-thresh <float>   Biorth admission surprise threshold in [0,1] (default: 0.05)\n"
@@ -647,19 +647,9 @@ static int serve_check_admin_guard(
     return 0;
 }
 
-/* Wave D1 DRY: Single-source cache purge + epoch bump + state reset after any .uscar v2 mutation (wipe, remember, drain). */
+/* Wave D1/2G-2 DRY: Delegate cache purge + epoch bump + state reset to shared scar_qw4_tool_sync_prefix_after_uscar. */
 static int serve_sync_after_uscar_mutation(ServeState* st) {
-    uint64_t new_geom = (st->ops.state_geom_hash != NULL) ? st->ops.state_geom_hash(st->ops.ctx) : 0ULL;
-    uint64_t new_fp   = (st->ops.uscar_fingerprint != NULL) ? st->ops.uscar_fingerprint(st->ops.ctx) : 0ULL;
-    st->uscar_epoch++;
-    if (new_geom == 0ULL || new_fp == 0ULL) {
-        (void)scar_qw4_prefix_cache_purge(st->cache, 1, 0, 0ULL, 0ULL);
-        (void)st->ops.reset_state(st->ops.ctx);
-        return -1;
-    }
-    int prc = scar_qw4_prefix_cache_purge(st->cache, 1, 1, new_geom, new_fp);
-    int rrc = st->ops.reset_state(st->ops.ctx);
-    return (prc == 0 && rrc == 0) ? 0 : -1;
+    return scar_qw4_tool_sync_prefix_after_uscar(&st->ops, st->cache, &st->uscar_epoch, 1);
 }
 
 static int serve_handle_uscar_wipe(int cfd, ServeState* st, const ServeHttpReq* hreq) {
@@ -2434,7 +2424,7 @@ static int serve_run_self_test(void) {
         opts3.uscar_path       = p_uscar3;
         opts3.uscar_create     = 1;
         opts3.cfg.ring_len     = 24u; /* >= SCAR_QW4_RING_ATTN_MIN_AGE (16) so ring tokens accumulate non-local Q15 salience */
-        opts3.cfg.biorth_slots = 4u;
+        opts3.cfg.biorth_slots = 16u; /* Realistic Gram competition vs hd=16 (matching Gate 27p) under Wave 2G-2 non-rotting age_factor */
         opts3.cfg.sink_len     = 2u;
         opts3.cfg.surp_thresh  = 0.0f;
         if (scar_qw4_tool_open_engine("scar-qw4-serve:", &opts3, &te3) != 0) goto cleanup;

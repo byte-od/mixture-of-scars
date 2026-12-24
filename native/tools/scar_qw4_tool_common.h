@@ -163,9 +163,9 @@ static inline int scar_qw4_tool_parse_common_opt(
                                        1u, SCAR_QW4_MAX_BIORTH_BUCKETS, &o->cfg.biorth_buckets) != 0) {
             return -1;
         }
-        if (o->cfg.biorth_buckets != 1u && o->cfg.biorth_buckets != 2u &&
-            o->cfg.biorth_buckets != 4u && o->cfg.biorth_buckets != 8u) {
-            fprintf(stderr, "%s --biorth-buckets must be 1, 2, 4, or 8 (got %u)\n", prog_tag, o->cfg.biorth_buckets);
+        if (!scar_core_qw4_biorth_buckets_valid(o->cfg.biorth_buckets)) {
+            fprintf(stderr, "%s --biorth-buckets must be a power of 2 in [1, %u] (got %u)\n",
+                    prog_tag, (unsigned)SCAR_QW4_MAX_BIORTH_BUCKETS, o->cfg.biorth_buckets);
             return -1;
         }
         return 1;
@@ -519,6 +519,32 @@ static inline int scar_qw4_tool_open_prefix_cache(
     }
     *out_cache = cache;
     return 0;
+}
+
+/* Wave 2G-2 DRY: Single-source post-.uscar-mutation prefix-cache purge + epoch bump shared by serve & infer.
+ * Pass reset_engine_state=1 in long-lived servers (scar-qw4-serve) and 0 in single-shot CLI (scar-qw4-infer,
+ * so subsequent --save-state preserves the live post-generation engine state). */
+static inline int scar_qw4_tool_sync_prefix_after_uscar(
+    const ScarQw4BackendOps* ops,
+    ScarQw4PrefixCache* cache_opt,
+    uint64_t* io_uscar_epoch_opt,
+    int reset_engine_state
+) {
+    if (ops == NULL || ops->ctx == NULL) return -1;
+    uint64_t new_geom = (ops->state_geom_hash != NULL) ? ops->state_geom_hash(ops->ctx) : 0ULL;
+    uint64_t new_fp   = (ops->uscar_fingerprint != NULL) ? ops->uscar_fingerprint(ops->ctx) : 0ULL;
+    if (io_uscar_epoch_opt != NULL) (*io_uscar_epoch_opt)++;
+    if (new_geom == 0ULL || new_fp == 0ULL) {
+        if (cache_opt != NULL) (void)scar_qw4_prefix_cache_purge(cache_opt, 1, 0, 0ULL, 0ULL);
+        if (reset_engine_state && ops->reset_state != NULL) (void)ops->reset_state(ops->ctx);
+        return -1;
+    }
+    int prc = (cache_opt != NULL) ? scar_qw4_prefix_cache_purge(cache_opt, 1, 1, new_geom, new_fp) : 0;
+    int rrc = 0;
+    if (reset_engine_state) {
+        rrc = (ops->reset_state != NULL) ? ops->reset_state(ops->ctx) : -1;
+    }
+    return (prc == 0 && rrc == 0) ? 0 : -1;
 }
 
 /* ============================================================================

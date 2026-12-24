@@ -12755,7 +12755,7 @@ kernel void k_qw4_scache_mh_biorth_update(
     device float* d_L_h        = surp_stash   + ulong(n_kv) + ulong(hkv) * ulong(b_sub) * ulong(b_sub);
 
     /* 15.25 KiB TG SRAM (< 16 KiB, covers hd <= 1024 & b_sub <= 256!) */
-    threadgroup float s_ku[SCAR_QW4_MAX_HEAD_DIM];         /* 4 KiB: unit phase-0 evicted key */
+    threadgroup float s_ku[SCAR_QW4_MAX_HEAD_DIM];         /* 4 KiB: unit SO(2)-rotated evicted key (unit(k_old_rot)) */
     threadgroup float s_buf1[SCAR_QW4_MAX_HEAD_DIM];       /* 4 KiB: adm_dk[256] float2 during adm; s_bps[hd] during Woodbury */
     threadgroup float s_buf2[SCAR_QW4_MAX_HEAD_DIM];       /* 4 KiB: adm_dp[256] float2 during adm; s_r[hd] during Woodbury */
     threadgroup float s_g[SCAR_QW4_MAX_BIORTH_SLOTS];      /* 1 KiB: precomputed <bk_h[m], s_ku> */
@@ -12791,33 +12791,26 @@ kernel void k_qw4_scache_mh_biorth_update(
     }
     threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
 
-    /* 2. Unit-normalize phase-0 evicted key into s_ku[0..hd-1] */
-    device float* ku_h = k_phase0 + ulong(hkv) * ulong(hd);
-    bool k_nonzero = msl_qw4_unit_row_2e_generic<true>(ku_h, hd, s_red, s_ured, tid, tg_size);
+    /* 2. Wave 2G-2: Copy verbatim k_old_rot into s_ku and unit-normalize in SRAM (k_old_rot stays untouched for bkr_h!) */
+    uint rot_dim = scar_core_qw4_so2_eff_dim(sp.so2_phase_dim, hd);
+    uint meta0   = scar_core_qw4_sc_meta_kv_off(hkv, 0u, kb);
+    device const float* k_rot_h = k_old_rot   + ulong(hkv) * ulong(hd);
+    device const float* v_old_h = v_old_stash + ulong(hkv) * ulong(hd);
+    for (uint c = tid; c < hd; c += tg_size) s_ku[c] = msl_sanitize_f32(k_rot_h[c]);
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    bool k_nonzero = msl_qw4_unit_row_2e_generic<false>(s_ku, hd, s_red, s_ured, tid, tg_size);
     if (!k_nonzero) {
         if (tid == 0u) {
-            uint meta0 = scar_core_qw4_sc_meta_kv_off(hkv, 0u, kb);
             float prev_e = msl_sanitize_f32(as_type<float>(d_sc_meta[meta0 + SCAR_QW4_SC_META_KV_SEMA_OFF]));
             d_sc_meta[meta0 + SCAR_QW4_SC_META_KV_SEMA_OFF] = as_type<uint>(scar_core_qw4_biorth_sal_ema_f32(0.0f, prev_e));
         }
         return;
     }
-    for (uint c = tid; c < hd; c += tg_size) s_ku[c] = ku_h[c];
-    threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    /* 2b. Orthogonal Walsh-Rademacher bucket selection (0.0-ULP sequential order; zero barrier when kb == 1) */
+    /* 2b. Orthogonal H_8 Walsh-Rademacher bucket selection (kb <= 32, 0.0-ULP sequential order; zero barrier when kb == 1) */
     uint bk = 0u;
     if (kb > 1u) {
-        if (tid == 0u) {
-            float p0 = 0.0f, p1 = 0.0f, p2 = 0.0f;
-            for (uint c = 0u; c < hd; ++c) {
-                float kc = s_ku[c];
-                p0 += kc * scar_core_qw4_walsh_sign0_f32(c);
-                if (kb > 2u) p1 += kc * scar_core_qw4_walsh_sign1_f32(c);
-                if (kb > 4u) p2 += kc * scar_core_qw4_walsh_sign2_f32(c);
-            }
-            s_bk = scar_core_qw4_biorth_bucket_from_proj(p0, p1, p2, kb);
-        }
+        if (tid == 0u) s_bk = scar_core_qw4_biorth_route_bucket_f32(s_ku, hd, kb);
         threadgroup_barrier(mem_flags::mem_threadgroup);
         bk = s_bk;
     }
@@ -12906,8 +12899,11 @@ kernel void k_qw4_scache_mh_biorth_update(
             float  p_cross = msl_sanitize_f32(dp_dd.x * dk_dd.y + dp_dd.y * dk_dd.x);
             proj_dd = msl_dd_add(proj_dd, msl_dd_add(p_prod, float2(p_cross, 0.0f)));
             if (dk >= SCAR_QW4_BIORTH_DEDUP_COS_F32 && dk > best_cos) {
-                best_cos = dk;
-                dup_slot = m;
+                float cv = scar_core_qw4_vec_cos_2e_f32(v_old_h, bv_h + ulong(m) * ulong(hd), hd);
+                if (cv >= SCAR_QW4_BIORTH_DEDUP_VCOS_F32) {
+                    best_cos = dk;
+                    dup_slot = m;
+                }
             }
         }
         float proj_sq = proj_dd.x + proj_dd.y;
@@ -12918,10 +12914,10 @@ kernel void k_qw4_scache_mh_biorth_update(
         float surp     = msl_sanitize_f32(surp_stash[hkv]);
         float s_attn   = msl_sanitize_f32(s_attn_stash[hkv]);
         float s_base   = scar_core_qw4_biorth_base_sal_f32(s_attn, surp);
-        float prev_ema = msl_sanitize_f32(as_type<float>(d_sc_meta[meta_h + SCAR_QW4_SC_META_KV_SEMA_OFF]));
+        float prev_ema = msl_sanitize_f32(as_type<float>(d_sc_meta[meta0 + SCAR_QW4_SC_META_KV_SEMA_OFF]));
         if (prev_ema < 0.0f) prev_ema = 0.0f;
         float s_eff = scar_core_qw4_biorth_sal_ema_f32(s_base, prev_ema);
-        d_sc_meta[meta_h + SCAR_QW4_SC_META_KV_SEMA_OFF] = as_type<uint>(s_eff);
+        d_sc_meta[meta0 + SCAR_QW4_SC_META_KV_SEMA_OFF] = as_type<uint>(s_eff);
 
         uint slot = 0u;
         uint new_cnt = bc;
@@ -13000,10 +12996,8 @@ kernel void k_qw4_scache_mh_biorth_update(
                 }
             }
         }
-        device const float* k_rot_h = k_old_rot   + ulong(hkv) * ulong(hd);
-        device const float* v_old_h = v_old_stash + ulong(hkv) * ulong(hd);
         ulong b_row = ulong(slot) * ulong(hd);
-        /* Wave D1: Zero-Sync saturating drain of displaced full-slot (bk_h, bv_h) BEFORE overwriting (zero WAR race!) */
+        /* Wave D1/2G-2: Zero-Sync saturating drain of displaced full-slot (inverse-SO(2) unrotated bk_h -> phase-0, bv_h) BEFORE overwriting (zero WAR race!) */
         if (s_drain_slot < SCAR_QW4_RRR_DRAIN_RING_CAP) {
             const ulong rec_stride = ulong(scar_core_qw4_rrr_drain_rec_floats(hd));
             device float* dst_rec = d_drain_buf +
@@ -13011,6 +13005,10 @@ kernel void k_qw4_scache_mh_biorth_update(
             for (uint c = tid; c < hd; c += tg_size) {
                 dst_rec[ulong(c)]             = bk_h[b_row + ulong(c)];
                 dst_rec[ulong(hd) + ulong(c)] = bv_h[b_row + ulong(c)];
+            }
+            if (rot_dim >= 2u) {
+                threadgroup_barrier(mem_flags::mem_device | mem_flags::mem_threadgroup);
+                msl_qw4_so2_rotate_head_generic(dst_rec, rot_dim, s_evict_birth, 1, sp.so2_base_freq, tid, tg_size);
             }
             if (tid == 0u) {
                 dst_rec[2UL * ulong(hd)]       = float(s_evict_birth);
@@ -13092,8 +13090,8 @@ inline uint msl_qw4_map_biorth_slot(
 }
 
 /* Kernel QW4-6c: Wave 2D-0 Multi-TG Parallel Joint Competitive Tsallis-1.5 Recall
- * (1 TG per Q head hq; unified [Active ScarRingBanks + Pinned Sinks + Per-KV-Head Biorth] <= 2568 slots,
- *  15.36 KiB TG SRAM < 16 KiB preserving 2 TG/core on Apple AGX + 256T parallel compaction + CAS Q15 sat!). */
+ * (1 TG per Q head hq; unified [Active ScarRingBanks + Pinned Sinks + Per-KV-Head Biorth] <= 4104 slots,
+ *  24.62 KiB TG SRAM <= 32 KiB on Apple AGX + 256T parallel compaction + CAS Q15 sat!). */
 /* Single-source 2^E score scaler shared by msl_qw4_ring_slot_score_sg, k_qw4_scache_score_precomp & k_qw4_scache_mh_recall (0.0-ULP). */
 inline float msl_qw4_scale_dot_2e_f32(
     float dot_s,
@@ -13146,7 +13144,7 @@ inline float msl_qw4_ring_slot_score_sg(
 /* Kernel QW4-6p (Wave 2G-1): Exact 0.0-ULP 8-SG Q-Reuse Block Score Precompute for T_blk <= 32 prefill blocks.
  * Loads each Ring/Biorth K vector ONCE across Q_TILE <= 8 queries, writing physical-slot scores [0..rl-1 | rl..rl+bmax-1].
  * (hq==0, q_blk==0) zeroes d_sc_dirty_log so 6a/6b mark only mutated slots dirty -> 6c reads clean scores in 1 load!
- * Grid = (n_q, ceil(t_blk / Q_TILE), 1), tg_size = 256 (8.2 KiB SRAM, Law-3/7/8 exact). */
+ * Grid = (n_q, ceil(t_blk / Q_TILE), 1), tg_size = 256 (8.3 KiB SRAM, Law-3/7/8 exact). */
 kernel void k_qw4_scache_score_precomp(
     constant ScarGpuQw4ScacheParams& sp [[buffer(0)]],
     device const float* q_raw           [[buffer(1)]], /* [t_blk * q_stride] (pre-normalized Q) */
@@ -13201,7 +13199,7 @@ kernel void k_qw4_scache_score_precomp(
     threadgroup uint  s_ured[32];                          /* 128 B */
     threadgroup uint  s_boff[SCAR_QW4_MAX_RING_BANKS];     /* 32 B */
     threadgroup uint  s_brval[SCAR_QW4_MAX_RING_BANKS];    /* 32 B */
-    threadgroup uint  s_bcnt[SCAR_QW4_MAX_BIORTH_BUCKETS]; /* 32 B */
+    threadgroup uint  s_bcnt[SCAR_QW4_MAX_BIORTH_BUCKETS]; /* 128 B */
 
     uint rval_now = 0u;
     if (nb <= 1u) {
@@ -13434,17 +13432,17 @@ kernel void k_qw4_scache_mh_recall(
     uint rot_dim  = scar_core_qw4_so2_eff_dim(sp.so2_phase_dim, hd);
     uint q15_unit = scar_core_qw4_q15_unit_u32(gqa_rep);
 
-    /* 15.52 KiB TG SRAM (< 16 KiB at N_joint = 2568, kb <= 8, preserving 2 TG/core on Apple AGX!) */
-    threadgroup float s_rscores[SCAR_QW4_MAX_JOINT_SLOTS];  /* 10,272 B (in-place scores -> probs) */
+    /* 24.62 KiB TG SRAM (<= 32 KiB at N_joint = 4104, kb <= 32, biorth <= 2048; score_precomp runs at 8.3 KiB!) */
+    threadgroup float s_rscores[SCAR_QW4_MAX_JOINT_SLOTS];  /* 16,416 B (in-place scores -> probs) */
     threadgroup union {
         float  s_qtmp[SCAR_QW4_MAX_HEAD_DIM];               /* 4,096 B (Phase 1a SO(2) q & Phase 2 W_fast unit q) */
-        ushort s_nz_idx[SCAR_QW4_MAX_JOINT_SLOTS];          /* 5,136 B (Phase 1c sparse support indices) */
-    } u_qnz;                                                /* 5,136 B (strictly disjoint lifetimes!) */
+        ushort s_nz_idx[SCAR_QW4_MAX_JOINT_SLOTS];          /* 8,208 B (Phase 1c sparse support indices) */
+    } u_qnz;                                                /* 8,208 B (strictly disjoint lifetimes!) */
     threadgroup float s_red[32];                            /* 128 B */
     threadgroup uint  s_ured[32];                           /* 128 B */
     threadgroup uint  s_boff[SCAR_QW4_MAX_RING_BANKS];      /* 32 B */
     threadgroup uint  s_brval[SCAR_QW4_MAX_RING_BANKS];     /* 32 B */
-    threadgroup uint  s_bcnt[SCAR_QW4_MAX_BIORTH_BUCKETS];  /* 32 B */
+    threadgroup uint  s_bcnt[SCAR_QW4_MAX_BIORTH_BUCKETS];  /* 128 B */
     threadgroup uchar s_blk_elig[SCAR_QW4_HIER_MAX_BLOCKS];   /* 64 B (Stage 2D-4: 1 unique writer/byte -> 0 races) */
     threadgroup uchar s_blk_pruned[SCAR_QW4_HIER_MAX_BLOCKS]; /* 64 B */
     threadgroup uint  s_hier_meta[2];                         /* 8 B: [0]=n_elig_blks, [1]=n_pruned_blks */
