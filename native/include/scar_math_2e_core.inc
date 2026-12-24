@@ -2947,8 +2947,8 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 #define SCAR_QW4_SGM_MAX_EXP_SPAN        8
 #define SCAR_QW4_SGM_F16_SCALE_EXP_MIN   1u /* 2^-14: since |q|>=1, |q*bs|>=2^-14 (strictly normal FP16) */
 #define SCAR_QW4_SGM_F16_SCALE_EXP_MAX  26u /* 2^+11 (<2^12): guarantees |8*bs| < 32768 < 65504 (zero FP16 overflow) */
-/* Stage 2F-3: Cross-microbatch MoE grouping & double-buffered LayerMoESlab streaming thresholds. */
-#define SCAR_QW4_MOE_GROUP_MAX_BATCH   512u
+/* Stage 2F-3 / Wave 2I-3: Cross-microbatch MoE grouping & double-buffered LayerMoESlab streaming thresholds. */
+#define SCAR_QW4_MOE_GROUP_MAX_BATCH   2048u
 #define SCAR_QW4_MOE_GROUP_MAX_ASSIGN  (SCAR_QW4_MOE_GROUP_MAX_BATCH * SCAR_MOE_MAX_TOPK)
 #define SCAR_QW4_MOE_COUNT_SORT_MAX_E 1024u
 #define SCAR_QW4_SLAB_STREAM_MIN_S     128u

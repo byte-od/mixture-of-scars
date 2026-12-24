@@ -322,10 +322,19 @@ static int qw4_bind_mtl_mat_or_raw_f16(
     return -1;
 }
 
-static constexpr uint32_t kQw4LruEmpty              = 0xFFFFFFFFu;
-static constexpr uint32_t kQw4PrefillSuperBatchMax  = 4096u;
-static constexpr uint64_t kQw4PrefillHStateCapBytes = 128ULL << 20;
-static constexpr uint64_t kQw4PrefillEngramCapBytes = 32ULL << 20;
+static constexpr uint32_t kQw4LruEmpty                 = 0xFFFFFFFFu;
+static constexpr uint32_t kQw4PrefillSuperBatchMax     = 8192u;
+static constexpr uint64_t kQw4PrefillHStateCapBytes    = 256ULL << 20;
+static constexpr uint64_t kQw4PrefillHStateFloorBytes  = 64ULL << 20;
+static constexpr uint64_t kQw4PrefillEngramCapBytes    = 64ULL << 20;
+static constexpr uint64_t kQw4MoeLruAutoMinPoolBytes   = 512ULL << 20;
+static constexpr uint64_t kQw4MoeScratchCapBytes       = 1024ULL << 20;
+static constexpr uint32_t kQw4MoeGroupTiers[]          = {
+    (uint32_t)SCAR_QW4_MOE_GROUP_MAX_BATCH, 1024u, 512u
+};
+static_assert(SCAR_QW4_MOE_GROUP_MAX_BATCH >= 1024u &&
+              (SCAR_QW4_MOE_GROUP_MAX_BATCH % SCAR_QW4_PREFILL_MAX_BATCH) == 0u,
+              "SCAR_QW4_MOE_GROUP_MAX_BATCH must be a multiple of PREFILL_MAX_BATCH >= 1024");
 
 /* Pin-Safe S3-FIFO-MoE Cache (10% Small FIFO S + 90% Main Clock-FIFO M + O(1) Ghost Ring G).
  * Degenerates cleanly to 1-queue Clock-FIFO (s_cap=0, g_cap=0) when pool_slots < 4.
@@ -750,9 +759,9 @@ struct ScarQw4MetalEngine {
     std::unique_ptr<Qw4MoeBatchPlan> moe_batch_plan; /* Heap-allocated once at open() when moe_lru_enabled (zero stack pressure!) */
     int                   moe_io_fd          = -1;  /* Dedicated F_NOCACHE fd in LRU mode (default ON; SCAR_METAL_MOE_DIRECT_IO=0 disables) */
     bool                  moe_direct_io_active = false; /* True strictly when fcntl(moe_io_fd, F_NOCACHE, 1) succeeded */
-    bool                  moe_slab_stream_enabled = false; /* Stage 2F-3: Double-buffered async contiguous LayerMoESlab streaming (S >= 256) */
+    bool                  moe_slab_stream_enabled = false; /* Stage 2F-3/2H-1: Double-buffered async contiguous LayerMoESlab streaming (S >= SCAR_QW4_SLAB_STREAM_MIN_S) */
     size_t                moe_slab_stream_cap  = 0u;
-    id<MTLBuffer>         moe_slab_stream_bufs[2] = {nil, nil}; /* Ping-pong contiguous LayerMoESlab staging (lazy-faulted on S >= 256!) */
+    id<MTLBuffer>         moe_slab_stream_bufs[2] = {nil, nil}; /* Ping-pong contiguous LayerMoESlab staging (lazy-faulted on S >= 128!) */
     id<MTLBuffer>         d_moe_slab_slots[2]     = {nil, nil}; /* Ping-pong ScarGpuMoeExpertSlot[2 * E] */
     dispatch_queue_t      moe_prefetch_queue   = nil;
     std::atomic<int>      moe_prefetch_cancel{0};
@@ -765,7 +774,7 @@ struct ScarQw4MetalEngine {
     uint64_t                              moe_ev_val      = 0ULL;
     std::shared_ptr<Qw4SharedEventWaiter> moe_ev_waiter;
 
-    /* Pre-allocated fixed GPU scratch (ZERO per-token/per-prefill allocations! Micro-chunk B <= 128; MoE group <= 512; super-batch <= 4096) */
+    /* Pre-allocated fixed GPU scratch (ZERO per-token/per-prefill allocations! Micro-chunk B <= 128; MoE group <= 2048; super-batch <= 8192) */
     uint32_t              prefill_super_batch     = SCAR_QW4_PREFILL_MAX_BATCH;
     uint32_t              moe_group_max_batch     = SCAR_QW4_PREFILL_MAX_BATCH;
     uint32_t              moe_group_max_assign    = SCAR_QW4_MOE_MAX_ASSIGN;
@@ -4028,7 +4037,7 @@ int scar_qw4_metal_open(
             const uint64_t tok_h_bytes = (uint64_t)hc_tot * (uint64_t)sizeof(float);
             const uint64_t tok_e_bytes = (uint64_t)max_e_dim * (uint64_t)sizeof(float);
             const uint64_t h_cap = (rwss_bytes > 0ULL)
-                ? std::min<uint64_t>(kQw4PrefillHStateCapBytes, std::max<uint64_t>(64ULL << 20, rwss_bytes >> 6))
+                ? std::min<uint64_t>(kQw4PrefillHStateCapBytes, std::max<uint64_t>(kQw4PrefillHStateFloorBytes, rwss_bytes >> 5))
                 : kQw4PrefillHStateCapBytes;
             uint64_t cap = (uint64_t)kQw4PrefillSuperBatchMax;
             if (tok_h_bytes > 0ULL) cap = std::min<uint64_t>(cap, h_cap / tok_h_bytes);
@@ -4037,25 +4046,15 @@ int scar_qw4_metal_open(
             if (cap < (uint64_t)B_max) cap = (uint64_t)B_max;
             B_super = (uint32_t)cap;
         }
-        eng->prefill_super_batch = B_super;
-        const uint32_t B_eng = eng->any_ple ? B_super : B_max;
-        if (eng->has_engram && eng->any_ple) {
-            size_t ple_hist_elems = 0u;
-            if (scar_checked_mul_sz((size_t)B_super, 3u, &ple_hist_elems) != 0) goto fail;
-            eng->ple_step_hist_buf.assign(ple_hist_elems, 0u);
-        }
 
         uint32_t k_max = std::max(h->moe_top_k, 1u);
         if (k_max > SCAR_MOE_MAX_TOPK) k_max = SCAR_MOE_MAX_TOPK;
         const uint32_t E_cap = std::max(h->num_experts, 1u);
 
-        size_t sz_bh = 0u, sz_btok = 0u, sz_d = 0u, sz_4d = 0u, sz_wk = 0u, sz_eng = 0u;
-        if (scar_checked_mul3_sz((size_t)B_super, (size_t)hc_tot,       sizeof(float), &sz_bh)  != 0 ||
-            scar_checked_mul_sz((size_t)B_super,  sizeof(uint32_t),                    &sz_btok) != 0 ||
-            scar_checked_mul3_sz((size_t)B_max,   (size_t)D,            sizeof(float), &sz_d)   != 0 ||
+        size_t sz_d = 0u, sz_4d = 0u, sz_wk = 0u;
+        if (scar_checked_mul3_sz((size_t)B_max,   (size_t)D,            sizeof(float), &sz_d)   != 0 ||
             scar_checked_mul3_sz((size_t)B_max,   (size_t)(4u * D),     sizeof(float), &sz_4d)  != 0 ||
-            scar_checked_mul3_sz((size_t)B_max,   (size_t)max_work_dim, sizeof(float), &sz_wk)  != 0 ||
-            scar_checked_mul3_sz((size_t)B_eng,   (size_t)max_e_dim,    sizeof(float), &sz_eng) != 0) {
+            scar_checked_mul3_sz((size_t)B_max,   (size_t)max_work_dim, sizeof(float), &sz_wk)  != 0) {
             goto fail;
         }
         const uint32_t sc_kb   = (cfg.biorth_buckets > 0u) ? cfg.biorth_buckets : 1u;
@@ -4065,8 +4064,7 @@ int scar_qw4_metal_open(
             goto fail;
         }
 
-        eng->d_batch_h_state   = alloc_scratch(sz_bh);
-        eng->d_batch_token_ids = alloc_scratch(sz_btok);
+        /* 8a. Allocate non-negotiable B_max base scratch & SCache streaming buffers FIRST */
         eng->d_x_in            = alloc_scratch(sz_d);
         eng->d_h_tmp           = alloc_scratch(sz_4d);
         eng->d_work_a          = alloc_scratch(sz_wk);
@@ -4077,7 +4075,6 @@ int scar_qw4_metal_open(
         eng->d_work_sc         = alloc_scratch(sc_work_bytes);
         eng->d_uscar_tmp       = alloc_scratch(sz_d);
         eng->d_uscar_hits      = alloc_scratch(SCAR_QW4_HIT_BUF_WORDS * sizeof(uint32_t));
-        eng->d_engram_cat      = alloc_scratch(sz_eng);
         eng->d_logits          = alloc_scratch((size_t)h->vocab_size * sizeof(float));
         eng->d_logits_work     = alloc_scratch((size_t)h->vocab_size * sizeof(float));
         eng->d_probs_work      = alloc_scratch((size_t)h->vocab_size * sizeof(float));
@@ -4125,17 +4122,56 @@ int scar_qw4_metal_open(
             }
         }
 
-        if (!eng->d_batch_h_state || !eng->d_batch_token_ids || !eng->d_x_in || !eng->d_h_tmp ||
+        if (!eng->d_x_in || !eng->d_h_tmp ||
             !eng->d_work_a || !eng->d_work_b || !eng->d_work_c || !eng->d_work_d || !eng->d_work_e || !eng->d_work_sc ||
-            !eng->d_uscar_tmp || !eng->d_uscar_hits || !eng->d_engram_cat ||
+            !eng->d_uscar_tmp || !eng->d_uscar_hits ||
             !eng->d_logits || !eng->d_logits_work || !eng->d_probs_work || !eng->d_sample_meta ||
             !eng->d_samp_tg_fin || !eng->d_samp_tg_zmax || !eng->d_samp_cand_cnt ||
             !eng->d_samp_cand_idx || !eng->d_samp_cand_val) {
             goto fail;
         }
+
+        /* 8b. Wave 2I-3: Allocate B_super-dependent prefill buffers with auto-mode fail-soft halving (aligned to B_max=128)
+         * and clean total_scratch_bytes rollback; explicit SCAR_METAL_PREFILL_SUPER_BATCH remains strict fail-closed! */
+        {
+            const uint64_t pre_super_scratch = total_scratch_bytes;
+            uint32_t b_cand = B_super;
+            bool super_ok = false;
+            for (;;) {
+                const uint32_t B_eng = eng->any_ple ? b_cand : B_max;
+                size_t sz_bh = 0u, sz_btok = 0u, sz_eng = 0u;
+                bool sz_ok = (scar_checked_mul3_sz((size_t)b_cand, (size_t)hc_tot,    sizeof(float),    &sz_bh)   == 0 &&
+                              scar_checked_mul_sz ((size_t)b_cand,                    sizeof(uint32_t), &sz_btok) == 0 &&
+                              scar_checked_mul3_sz((size_t)B_eng,  (size_t)max_e_dim, sizeof(float),    &sz_eng)  == 0 &&
+                              sz_bh <= max_buf_len && sz_btok <= max_buf_len && sz_eng <= max_buf_len);
+                if (sz_ok) {
+                    eng->d_batch_h_state   = alloc_scratch(sz_bh);
+                    eng->d_batch_token_ids = alloc_scratch(sz_btok);
+                    eng->d_engram_cat      = alloc_scratch(sz_eng);
+                    if (eng->d_batch_h_state != nil && eng->d_batch_token_ids != nil && eng->d_engram_cat != nil) {
+                        super_ok = true;
+                        break;
+                    }
+                    eng->d_batch_h_state   = nil;
+                    eng->d_batch_token_ids = nil;
+                    eng->d_engram_cat      = nil;
+                    total_scratch_bytes    = pre_super_scratch;
+                }
+                if (super_batch_rc == 1 || b_cand <= B_max) break;
+                uint32_t next_b = ((b_cand >> 1) / B_max) * B_max;
+                b_cand = (next_b >= B_max) ? next_b : B_max;
+            }
+            if (!super_ok) goto fail;
+            eng->prefill_super_batch = b_cand;
+            if (eng->has_engram && eng->any_ple) {
+                size_t ple_hist_elems = 0u;
+                if (scar_checked_mul_sz((size_t)b_cand, 3u, &ple_hist_elems) != 0) goto fail;
+                eng->ple_step_hist_buf.assign(ple_hist_elems, 0u);
+            }
+        }
         const uint64_t base_scratch_bytes = total_scratch_bytes;
 
-        /* Precompute overflow-safe B_moe-dependent scratch plans (128 vs 512) BEFORE sizing slab-stream / S3-FIFO! */
+        /* Precompute overflow-safe B_moe-dependent scratch plans (tiered 2048 -> 1024 -> 512 -> 128) BEFORE sizing slab-stream / S3-FIFO! */
         struct MoeScratchPlan {
             uint32_t b_moe;
             uint32_t sort_cap;
@@ -4262,12 +4298,10 @@ int scar_qw4_metal_open(
             eng->moe_slab_stream_enabled = false;
         };
 
-        MoeScratchPlan plan_128 = {}, plan_512 = {};
+        MoeScratchPlan plan_128 = {};
         if (!compute_moe_scratch_plan(B_max, (uint32_t)SCAR_QW4_MOE_MAX_ASSIGN, &plan_128)) goto fail;
-        const bool can_plan_512 = (eng->info.moe_layers > 0u) &&
-            (h->num_experts <= SCAR_QW4_MOE_COUNT_SORT_MAX_E) &&
-            compute_moe_scratch_plan((uint32_t)SCAR_QW4_MOE_GROUP_MAX_BATCH,
-                                     (uint32_t)SCAR_QW4_MOE_GROUP_MAX_ASSIGN, &plan_512);
+        const bool can_group_moe = (eng->info.moe_layers > 0u) &&
+                                   (h->num_experts <= SCAR_QW4_MOE_COUNT_SORT_MAX_E);
 
         /* Single-source auto working-set availability (55% RWSS - wired - state - scratch - OS headroom) for 9a & 9c. */
         auto calc_auto_gpu_avail = [&](uint64_t scratch_bytes) -> uint64_t {
@@ -4338,9 +4372,9 @@ int scar_qw4_metal_open(
                         try_slab_stream = false;
                     }
                 } else {
-                    const uint64_t moe_scr_for_slab = can_plan_512 ? plan_512.total_bytes : plan_128.total_bytes;
+                    /* Wave 2I-3: Check Slab-Stream feasibility against minimum viable plan_128 so tight Macs never kill Slab-Stream! */
                     uint64_t scr_est = base_scratch_bytes;
-                    const uint64_t avail_est = (scar_checked_add_u64(&scr_est, moe_scr_for_slab) == 0)
+                    const uint64_t avail_est = (scar_checked_add_u64(&scr_est, plan_128.total_bytes) == 0)
                         ? calc_auto_gpu_avail(scr_est) : 0ULL;
                     if (avail_est <= slab_stream_total_bytes ||
                         (avail_est - slab_stream_total_bytes) < (uint64_t)min_pool_sz) {
@@ -4371,17 +4405,42 @@ int scar_qw4_metal_open(
             }
         }
 
-        /* 9b. Allocate B_moe-dependent scratch at exact active capacity (512 only when Full-ZC or Slab-Stream active; fail-soft to 128!) */
+        /* 9b. Wave 2I-3: Tiered fail-soft B_moe scratch allocation ({2048, 1024, 512, 128}, capped by prefill_super_batch
+         *     and RWSS/S3-FIFO headroom; preserves Slab-Stream across tier fallbacks, releasing only if plan_128 itself OOMs!). */
         {
-            bool use_moe_group_512 = can_plan_512 && (!eng->moe_lru_enabled || eng->moe_slab_stream_enabled);
-            if (use_moe_group_512 && !alloc_moe_scratch_from_plan(plan_512)) {
+            bool allocated_moe = false;
+            if (can_group_moe && (!eng->moe_lru_enabled || eng->moe_slab_stream_enabled)) {
+                const uint64_t scr_cap = (rwss_bytes > 0ULL)
+                    ? std::min<uint64_t>(kQw4MoeScratchCapBytes, rwss_bytes >> 3)
+                    : kQw4MoeScratchCapBytes;
+                for (uint32_t tier : kQw4MoeGroupTiers) {
+                    if (tier > eng->prefill_super_batch) continue;
+                    MoeScratchPlan plan_t = {};
+                    if (!compute_moe_scratch_plan(tier, tier * (uint32_t)SCAR_MOE_MAX_TOPK, &plan_t)) continue;
+                    if (plan_t.total_bytes > scr_cap) continue;
+                    if (eng->moe_lru_enabled && budget_rc != 1) {
+                        uint64_t scr_t = base_scratch_bytes;
+                        uint64_t req_after_scr = slab_stream_total_bytes;
+                        const uint64_t min_lru_keep = std::max<uint64_t>((uint64_t)min_pool_sz, kQw4MoeLruAutoMinPoolBytes);
+                        if (scar_checked_add_u64(&scr_t, plan_t.total_bytes) != 0 ||
+                            scar_checked_add_u64(&req_after_scr, min_lru_keep) != 0) {
+                            continue;
+                        }
+                        if (calc_auto_gpu_avail(scr_t) < req_after_scr) continue;
+                    }
+                    if (alloc_moe_scratch_from_plan(plan_t)) {
+                        allocated_moe = true;
+                        break;
+                    }
+                }
+            }
+            if (!allocated_moe && !alloc_moe_scratch_from_plan(plan_128)) {
                 if (eng->moe_lru_enabled && eng->moe_slab_stream_enabled) {
                     release_slab_stream();
+                    if (!alloc_moe_scratch_from_plan(plan_128)) goto fail;
+                } else {
+                    goto fail;
                 }
-                use_moe_group_512 = false;
-            }
-            if (!use_moe_group_512 && !alloc_moe_scratch_from_plan(plan_128)) {
-                goto fail;
             }
         }
 
@@ -4391,13 +4450,14 @@ int scar_qw4_metal_open(
             uint64_t target_bytes = 0ULL;
             if (budget_rc == 1) {
                 const uint64_t req_bytes = budget_mb << 20;
-                const uint64_t pool_req = (eng->moe_slab_stream_enabled && slab_stream_total_bytes <= req_bytes)
-                    ? (req_bytes - slab_stream_total_bytes) : req_bytes;
+                const uint64_t pool_req = eng->moe_slab_stream_enabled
+                    ? ((req_bytes > slab_stream_total_bytes) ? (req_bytes - slab_stream_total_bytes) : 0ULL)
+                    : req_bytes;
                 target_bytes = std::min<uint64_t>(std::max<uint64_t>(pool_req, (uint64_t)min_pool_sz), max_pool_total_bytes);
             } else {
                 uint64_t avail = calc_auto_gpu_avail(total_scratch_bytes);
-                if (eng->moe_slab_stream_enabled && avail > slab_stream_total_bytes) {
-                    avail -= slab_stream_total_bytes;
+                if (eng->moe_slab_stream_enabled) {
+                    avail = (avail > slab_stream_total_bytes) ? (avail - slab_stream_total_bytes) : 0ULL;
                 }
                 target_bytes = std::min<uint64_t>(std::max<uint64_t>(avail, (uint64_t)min_pool_sz), max_pool_total_bytes);
             }
@@ -6384,10 +6444,10 @@ static void qw4_metal_encode_layer_attn_batch(
     }
 }
 
-/* Stage 2F-3 / 2G-1 DRY: Unified 100% GPU-only cross-microbatch MoE window encoder (1 <= B_w <= 512)
+/* Stage 2F-3 / 2G-1 / 2I-3 DRY: Unified 100% GPU-only cross-microbatch MoE window encoder (1 <= B_w <= 2048)
  * shared verbatim by Full Zero-Copy and Double-Buffered Slab-Stream (zero mode branches!).
  * Runs hc_mix/rms in 128-token sub-chunks (keeping d_h_tmp/d_work_* at B=128), router/shared in B_full+B_tail
- * dispatches (1x at B_w=512!), then 1x GPU counting-sort + indirect grouped Block-GEMM + MOE_ACCUM + RES_ADD. */
+ * dispatches (1x at B_w=2048!), then 1x GPU counting-sort + indirect grouped Block-GEMM + MOE_ACCUM + RES_ADD. */
 static void qw4_metal_encode_layer_moe_indirect_window(
     ScarQw4MetalEngine* eng,
     const Qw4MtlLayer& ly,
@@ -6433,7 +6493,7 @@ static void qw4_metal_encode_layer_moe_indirect_window(
         }
     }
 
-    /* 1b. Wave 2G-1: Full-128-multiple B_full-wide router + shared gate/body (1 dispatch at B_w=512!)
+    /* 1b. Wave 2G-1/2I-3: Full-128-multiple B_full-wide router + shared gate/body (1 dispatch at B_w=2048!)
      *     plus exact ragged tail B_tail < 128 (preserves 0.0-ULP memcmp==0 parity with B_super=128 & Wave-LRU!). */
     const uint32_t B_full = (B_w / B_max) * B_max;
     const uint32_t B_tail = B_w - B_full;
@@ -6500,7 +6560,7 @@ static void qw4_metal_encode_layer_moe_indirect_window(
     qw4_encode_res_add(eng, enc, ly, eng->d_batch_h_state, win_h_off, B_w);
 }
 
-/* S3-FIFO wave-LRU MoE micro-batch encoder (1 <= B_m <= 128; used when S < 256 or slab-stream is disabled). */
+/* S3-FIFO wave-LRU MoE micro-batch encoder (1 <= B_m <= 128; used when S < SCAR_QW4_SLAB_STREAM_MIN_S or slab-stream is disabled). */
 static int qw4_metal_encode_layer_moe_lru_batch(
     ScarQw4MetalEngine* eng,
     uint32_t l,
@@ -6678,11 +6738,11 @@ static int qw4_metal_encode_layer_moe_lru_batch(
     return 0;
 }
 
-/* Wave C/B2/2E-3/2F-3: Layer-First Super-Chunked Batched Prompt Prefill (S <= prefill_super_batch <= 4096):
- *   - Full Zero-Copy: 1 MTLCommandBuffer per super-chunk (100% Zero-Sync, GPU-only counting-sort B_moe <= 512)
- *   - Budgeted MoE LRU (S >= 256): double-buffered async F_NOCACHE LayerMoESlab streaming + GPU-only B_moe <= 512
+/* Wave C/B2/2E-3/2F-3/2I-3: Layer-First Super-Chunked Batched Prompt Prefill (S <= prefill_super_batch <= 8192):
+ *   - Full Zero-Copy: 1 MTLCommandBuffer per super-chunk (100% Zero-Sync, GPU-only counting-sort B_moe <= 2048)
+ *   - Budgeted MoE LRU (S >= SCAR_QW4_SLAB_STREAM_MIN_S): double-buffered async F_NOCACHE LayerMoESlab streaming + GPU-only B_moe <= 2048
  *     (0 host router syncs, 0 LRU misses during prefill, 0-bubble overlap + Top-K S3-FIFO warm-up on is_last_super!)
- *   - Budgeted MoE LRU (S < 256 or slab-stream disabled): Layer-First S3-FIFO with active-layer soft-pin
+ *   - Budgeted MoE LRU (S < SCAR_QW4_SLAB_STREAM_MIN_S or slab-stream disabled): Layer-First S3-FIFO with active-layer soft-pin
  *   - Strictly O(1) persistent state (delta_bytes == 0), zero per-prefill buffer allocations! */
 /* Plain-C parallel Engram batch decode context for dispatch_apply_f (zero ObjC/ARC inside workers!). */
 struct Qw4EngramBatchCtx {
@@ -6817,7 +6877,7 @@ static int qw4_metal_prefill_super_chunk(
                 threadsPerThreadgroup:MTLSizeMake(scar_metal_clamped_tg_256(eng->pso_embed), 1, 1)];
         }
 
-        /* 2. Layer-First loop: Attention micro-chunks (<= 128) + Cross-Microbatch MoE (<= 512) / S3-FIFO LRU */
+        /* 2. Layer-First loop: Attention micro-chunks (<= 128) + Cross-Microbatch MoE (<= 2048) / S3-FIFO LRU */
         for (uint32_t l = 0u; l < eng->info.num_layers; ++l) {
             Qw4MtlLayer& ly = eng->layers[l];
             if (!eng->moe_lru_enabled || use_slab_stream) {
@@ -6887,7 +6947,7 @@ static int qw4_metal_prefill_super_chunk(
                     }
                 }
             } else {
-                /* S < 256 or slab-stream disabled: Layer-First S3-FIFO LRU with active-layer soft-pin */
+                /* S < SCAR_QW4_SLAB_STREAM_MIN_S or slab-stream disabled: Layer-First S3-FIFO LRU with active-layer soft-pin */
                 if (ly.has_moe) eng->moe_lru.pinned_layer_idx = l;
                 for (uint32_t m_tok_off = 0u; m_tok_off < S; m_tok_off += B_max) {
                     const uint32_t B_m = std::min(B_max, S - m_tok_off);

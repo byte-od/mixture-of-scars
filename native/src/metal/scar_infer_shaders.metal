@@ -10994,7 +10994,7 @@ kernel void k_qw4_moe_route_tsallis15(
 }
 
 /* Kernel QW4-4b (Wave C/B2/2F-3): 100% GPU-Side MoE Group Sort & Indirect Dispatch Builder.
- *   - E <= SCAR_QW4_MOE_COUNT_SORT_MAX_E (1024): O(B*K + E) deterministic counting sort (B <= 512, A <= 4096).
+ *   - E <= SCAR_QW4_MOE_COUNT_SORT_MAX_E (1024): O(B*K + E) deterministic counting sort (B <= 2048, A <= 16384).
  *   - E > 1024: Law-3 tg_size-agnostic 1024-element bitonic fallback (B <= 128, A <= 1024, E up to 4M).
  * Emits assign_{eid,tok,dst}, ScarGpuMoeGemmChunk[], moe_meta[2]={total_assign, num_chunks}, and
  * ScarGpuIndirectArgs[7] with all grid dims clamped >= 1u (zero {0,0,0} indirect dispatches!).
@@ -11026,7 +11026,7 @@ kernel void k_qw4_moe_group_sort(
     uint n_chunks = 0u;
 
     if (E <= SCAR_QW4_MOE_COUNT_SORT_MAX_E) {
-        /* TG-uniform fast deterministic counting sort: B <= 512, A <= 4096 */
+        /* TG-uniform fast deterministic counting sort: B <= 2048, A <= 16384 */
         const uint B       = min(gp.batch_size, SCAR_QW4_MOE_GROUP_MAX_BATCH);
         const uint n_pairs = B * K;
 
@@ -11068,18 +11068,20 @@ kernel void k_qw4_moe_group_sort(
                 total_a += cnt;
             }
             if (K > 0u && E > 0u && total_a > 0u) {
-                for (uint idx = 0u; idx < n_pairs; ++idx) {
-                    uint b   = idx / K;
-                    uint k   = idx - b * K;
-                    uint eid = topk_ids[b * SCAR_MOE_MAX_TOPK + k];
-                    float w  = topk_w[b * SCAR_MOE_MAX_TOPK + k];
-                    if (eid < E && scar_core_isfinite_f32(w) && w > 0.0f) {
-                        uint pos = atomic_load_explicit(&s_cnt[eid], memory_order_relaxed);
-                        atomic_store_explicit(&s_cnt[eid], pos + 1u, memory_order_relaxed);
-                        if (pos < SCAR_QW4_MOE_GROUP_MAX_ASSIGN) {
-                            assign_eid[pos] = eid;
-                            assign_tok[pos] = b;
-                            assign_dst[pos] = b * K + k;
+                for (uint b = 0u; b < B; ++b) {
+                    ulong row_off = ulong(b) * ulong(SCAR_MOE_MAX_TOPK);
+                    uint  dst_row = b * K;
+                    for (uint k = 0u; k < K; ++k) {
+                        uint  eid = topk_ids[row_off + ulong(k)];
+                        float w   = topk_w[row_off + ulong(k)];
+                        if (eid < E && scar_core_isfinite_f32(w) && w > 0.0f) {
+                            uint pos = atomic_load_explicit(&s_cnt[eid], memory_order_relaxed);
+                            atomic_store_explicit(&s_cnt[eid], pos + 1u, memory_order_relaxed);
+                            if (pos < SCAR_QW4_MOE_GROUP_MAX_ASSIGN) {
+                                assign_eid[pos] = eid;
+                                assign_tok[pos] = b;
+                                assign_dst[pos] = dst_row + k;
+                            }
                         }
                     }
                 }
