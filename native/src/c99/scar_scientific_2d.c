@@ -1855,7 +1855,7 @@ static int scar_validate_int4_blk64_slab(const uint8_t* slab, uint32_t rows, uin
     uint64_t bpr = ((uint64_t)dim + 63ULL) >> 6;
     uint64_t total_blks = (uint64_t)rows * bpr;
     uint64_t codes_bytes = total_blks * 32ULL;
-    uint64_t scales_off  = SCAR_ALIGN64_U64(codes_bytes);
+    uint64_t scales_off  = scar_core_int4_blk64_scales_off(rows, dim);
     for (uint64_t i = 0ULL; i < codes_bytes; ++i) {
         if (!scar_core_int4_byte_sym_valid(slab[i])) return -1;
     }
@@ -1884,8 +1884,8 @@ static void scar_eval_2d_int4_scar_slice_f32(
     memset(acc, 0, (size_t)valid * sizeof(double));
     uint64_t ta_bpr = ((uint64_t)cols + 63ULL) >> 6;
     uint64_t tb_bpr = ((uint64_t)rows + 63ULL) >> 6;
-    uint64_t ta_scales_off = SCAR_ALIGN64_U64((uint64_t)scar_rank * ta_bpr * 32ULL);
-    uint64_t tb_scales_off = SCAR_ALIGN64_U64((uint64_t)scar_rank * tb_bpr * 32ULL);
+    uint64_t ta_scales_off = scar_core_int4_blk64_scales_off(scar_rank, cols);
+    uint64_t tb_scales_off = scar_core_int4_blk64_scales_off(scar_rank, rows);
     uint32_t cb = c0 >> 6;
     uint32_t rb = row_idx >> 6;
     uint32_t r_in_blk = row_idx & 63u;
@@ -2006,7 +2006,7 @@ size_t scar_sci2d_pack_precomputed_to_buf(
     uint64_t col_vals_bytes64 = 0ULL;
     if (has_col_sp) {
         spikes_off64 = off64;
-        col_ids_aligned64 = SCAR_ALIGN64_U64((uint64_t)spec->num_col_spikes * 4ULL);
+        col_ids_aligned64 = scar_core_col_spike_vals_rel_off(spec->num_col_spikes);
         col_vals_bytes64 = (uint64_t)spec->num_col_spikes * (uint64_t)spec->rows * 2ULL;
         off64 += SCAR_ALIGN64_U64(col_ids_aligned64 + col_vals_bytes64);
     }
@@ -2241,7 +2241,7 @@ static void scar_ext_pack_int4_slab_row(
     float* out_rec_row
 ) {
     uint32_t bpr = (dim + 63u) >> 6;
-    uint64_t scales_off = SCAR_ALIGN64_U64((uint64_t)total_rows * (uint64_t)bpr * 32ULL);
+    uint64_t scales_off = scar_core_int4_blk64_scales_off(total_rows, dim);
     for (uint32_t cb = 0u; cb < bpr; ++cb) {
         uint32_t c0 = cb << 6;
         uint32_t valid = (c0 + 64u <= dim) ? 64u : (dim - c0);
@@ -3047,7 +3047,7 @@ int scar_block_view_v6_bind(
         spans[n_spans++] = (ScarSpan64){(uint64_t)soff, (uint64_t)soff + sp_bytes};
     } else if (has_col_spike) {
         if (hdr.spikes_offset != soff) return -1;
-        offs_aligned = SCAR_ALIGN64_U64((uint64_t)hdr.num_spikes * 4ULL);
+        offs_aligned = scar_core_col_spike_vals_rel_off(hdr.num_spikes);
         uint64_t vals_bytes = (uint64_t)hdr.num_spikes * (uint64_t)h2.rows * 2ULL;
         uint64_t sp_bytes = offs_aligned + vals_bytes;
         if ((soff & 63u) != 0u || !scar_range_in_bounds_u64((uint64_t)soff, sp_bytes, (uint64_t)byte_len)) return -1;

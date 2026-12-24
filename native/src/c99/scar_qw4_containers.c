@@ -20,6 +20,7 @@
 #include "scar_codec_internal.h"
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <math.h>
 #include <stddef.h>
 #include <stdlib.h>
@@ -4637,6 +4638,80 @@ int scar_qw4_drain_biorth_ring_to_uscar(
     free(refs);
     free(q_mat);
     free(y_mat);
+    return rc;
+}
+
+/* Stage B-2 DRY (H4c): Shared Metal + CUDA packed capture-row unpack -> causal target build -> RRR mint -> anti-DSE wipe. */
+int scar_qw4_uscar_mint_from_cap_rows(
+    ScarMmapView* rw_mm,
+    UScarHeaderV2* io_hdr,
+    const float* cap_rows,
+    uint32_t n_obs,
+    uint32_t d_model,
+    uint64_t cartridge_hash,
+    uint16_t r_use,
+    float ridge_lambda,
+    float horizon_kappa,
+    int* out_host_mutated_opt
+) {
+    if (out_host_mutated_opt != NULL) *out_host_mutated_opt = 0;
+    if (rw_mm == NULL || io_hdr == NULL || cap_rows == NULL ||
+        n_obs == 0u || n_obs > (uint32_t)INT_MAX ||
+        d_model == 0u || d_model > (UINT32_MAX - SCAR_QW4_USCAR_CAP_ROW_PAD_FLOATS) / 2u) {
+        return -1;
+    }
+    const size_t row_f = (size_t)scar_core_qw4_uscar_cap_row_floats(d_model);
+    size_t mat_bytes = 0u, innov_bytes = 0u;
+    if (scar_checked_mul3_sz((size_t)n_obs, (size_t)d_model, sizeof(float), &mat_bytes) != 0 ||
+        scar_checked_mul_sz((size_t)n_obs, sizeof(float), &innov_bytes) != 0) {
+        return -1;
+    }
+    float* q_obs = (float*)calloc(1u, mat_bytes);
+    float* y_obs = (float*)calloc(1u, mat_bytes);
+    float* y_tgt = (float*)calloc(1u, mat_bytes);
+    float* innov = (float*)calloc(1u, innov_bytes);
+    if (q_obs == NULL || y_obs == NULL || y_tgt == NULL || innov == NULL) {
+        free(q_obs); free(y_obs); free(y_tgt); free(innov);
+        return -1;
+    }
+
+    const size_t d_bytes = (size_t)d_model * sizeof(float);
+    for (uint32_t i = 0u; i < n_obs; ++i) {
+        const float* row = cap_rows + (size_t)i * row_f;
+        memcpy(q_obs + (size_t)i * (size_t)d_model, row, d_bytes);
+        memcpy(y_obs + (size_t)i * (size_t)d_model, row + (size_t)d_model, d_bytes);
+        innov[i] = row[2u * (size_t)d_model];
+    }
+
+    int rc = -1;
+    if (scar_qw4_build_causal_fact_targets_f32(
+            q_obs, y_obs, innov, n_obs, d_model, SCAR_QW4_USCAR_TARGET_GAIN_F32, y_tgt) == 0) {
+        uint64_t pre_fp = 0ULL;
+        const uint32_t pre_crc = io_hdr->payload_crc32;
+        if (out_host_mutated_opt != NULL) {
+            (void)uscar_v2_compute_state_fingerprint(rw_mm->base_ptr, rw_mm->byte_len, &pre_fp);
+        }
+        rc = uscar_v2_mint_rrr_cartridge(
+            rw_mm, cartridge_hash, q_obs, y_tgt,
+            (int)n_obs, r_use, ridge_lambda, horizon_kappa);
+        scar_qw4_uscar_refresh_hdr(rw_mm, io_hdr);
+        if (out_host_mutated_opt != NULL) {
+            uint64_t post_fp = 0ULL;
+            (void)uscar_v2_compute_state_fingerprint(rw_mm->base_ptr, rw_mm->byte_len, &post_fp);
+            if (post_fp != pre_fp || io_hdr->payload_crc32 != pre_crc) {
+                *out_host_mutated_opt = 1;
+            }
+        }
+    }
+
+    scar_secure_zero_mem(q_obs, mat_bytes);
+    scar_secure_zero_mem(y_obs, mat_bytes);
+    scar_secure_zero_mem(y_tgt, mat_bytes);
+    scar_secure_zero_mem(innov, innov_bytes);
+    free(q_obs);
+    free(y_obs);
+    free(y_tgt);
+    free(innov);
     return rc;
 }
 

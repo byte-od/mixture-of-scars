@@ -1,6 +1,6 @@
 # Categoria D2 — Codecs Científicos (`SC2DSCAR v2/v3`, `SCARNDv1`, `SZR6 v2`, Ruiz Bilateral & GPU Encode/Decode/Gather)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D2`** · **`84` Estado 1 + `11` Estado 2 = `95` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `D2`** · **`87` Estado 1 + `11` Estado 2 = `98` símbolos (`0` Estado 3)**
 
 ## Categoria D2 — Codecs Científicos (`SC2DSCAR v2/v3`, `SCARNDv1`, `SZR6 v2`, Ruiz Bilateral & GPU Encode/Decode/Gather)
 
@@ -91,6 +91,9 @@
 | `scar_sci2d_build_block_gemv_params` | `native/include/scar_scientific_codec.h` | C11 / C++20 | Construtor fail-closed de `ScarGpuBlockGemvParams` a partir de `ScarBlockViewV6` (C99 + Metal + CUDA) |
 | `scar_core_qw4_gemv_num_tiles` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Contagem exata de tiles `FWHT-64/512/1024` de um `ScarGpuBlockGemvParams` (`Metal` + `CUDA` + `scar_qw4_internal.h`, Step 2B) |
 | `scar_sci2d_is_legacy_v2_mode` | `native/include/scar_scientific_codec.h` | C11 / C++20 / CUDA | Guarda fail-closed impedindo kernels GPU legados de lerem modos estendidos (`scar_scientific_codec.h` + `scar_scientific_metal.mm` + `scar_scientific_cuda.cu`) |
+| `scar_core_align64_u64` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Alinhamento 64B em 64-bit unsigned imune a truncamento 32-bit (`scar_math_2e_core.inc` + `MSL`, Stage B-2) |
+| `scar_core_int4_blk64_scales_off` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset relativo 64B-alinhado de escalas FP16 em slab `INT4-B64` (`C99` + `MSL` + `CUDA` + Gate 37, Stage B-2) |
+| `scar_core_col_spike_vals_rel_off` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset relativo 64B-alinhado de valores FP16 em `COL_SPIKE_FP16` (`C99` + `MSL` + `CUDA` + Gate 37, Stage B-2) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

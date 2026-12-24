@@ -250,7 +250,7 @@ static void qw4_block_gemv_row_worker(size_t chunk_idx, size_t total_chunks, voi
         } else {
             /* INT4_SCAR: TB is transposed [scar_rank, rows] with co-located FP16 scales */
             uint64_t tb_bpr = ((uint64_t)rows + 63ULL) >> 6;
-            uint64_t tb_sc_off = SCAR_ALIGN64_U64((uint64_t)p->scar_rank * tb_bpr * 32ULL);
+            uint64_t tb_sc_off = scar_core_int4_blk64_scales_off(p->scar_rank, rows);
             uint32_t rblk = r >> 6;
             uint32_t rsub = r & 63u;
             for (uint32_t k = 0u; k < p->scar_rank; ++k) {
@@ -440,7 +440,7 @@ static int qw4_cpu_block_gemv_with_scratch_f32(
                 z_scar[k] = (double)gk * dot;
             }
         } else {
-            uint64_t ta_sc_off = SCAR_ALIGN64_U64((uint64_t)p.scar_rank * (uint64_t)bpr * 32ULL);
+            uint64_t ta_sc_off = scar_core_int4_blk64_scales_off(p.scar_rank, cols);
             for (uint32_t k = 0u; k < p.scar_rank; ++k) {
                 float gk = scar_bits_to_f32(scar_ld_u32(view->gamma_ranks + (size_t)k * 4u));
                 double dot = 0.0;
@@ -1783,9 +1783,9 @@ int scar_qw4_cpu_uscar_remember_tokens(
         return -1;
     }
     const uint32_t D = eng->info.d_model;
-    const uint16_t r_use = (r_eff == 0u) ? (uint16_t)SCAR_QW4_USCAR_DEFAULT_RANK : r_eff;
-    const uint32_t max_obs = (count < SCAR_QW4_USCAR_MAX_OBS) ? count : SCAR_QW4_USCAR_MAX_OBS;
-    const uint32_t stride  = (count + SCAR_QW4_USCAR_MAX_OBS - 1u) / SCAR_QW4_USCAR_MAX_OBS;
+    uint16_t r_use = 0u;
+    uint32_t max_obs = 0u, stride = 1u;
+    scar_qw4_uscar_plan_capture(count, r_eff, &r_use, &max_obs, &stride);
 
     float* q_obs = (float*)calloc((size_t)max_obs * (size_t)D, sizeof(float));
     float* y_obs = (float*)calloc((size_t)max_obs * (size_t)D, sizeof(float));
@@ -2007,14 +2007,7 @@ static void qw4_cpu_rebuild_hier_balls(ScarQw4CpuEngine* eng) {
         Qw4CpuLayer* ly = &eng->layers[l];
         if (!ly->has_scache || ly->sc_hier_balls == NULL) continue;
         uint32_t brvals[SCAR_QW4_MAX_RING_BANKS];
-        memset(brvals, 0, sizeof(brvals));
-        if (nb >= 2u && ly->sc_bank_state != NULL) {
-            for (uint32_t b = 0u; b < nb; ++b) {
-                brvals[b] = ly->sc_bank_state[(size_t)b * SCAR_QW4_SC_META_BANK_WORDS + SCAR_QW4_SC_META_BANK_RVAL_OFF];
-            }
-        } else {
-            brvals[0] = ly->sc_ring_valid;
-        }
+        scar_qw4_extract_bank_rvals(nb, ly->sc_bank_state, ly->sc_ring_valid, brvals);
         const uint32_t rot_dim = scar_core_qw4_so2_eff_dim(eng->cfg.so2_phase_dim, ly->qsa_hd);
         const void* rk_p = eng->cfg.ring_fp16 ? (const void*)ly->sc_ring_k_f16 : (const void*)ly->sc_ring_k;
         scar_qw4_hier_rebuild_all_host(

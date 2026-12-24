@@ -1,6 +1,6 @@
 # Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`178` Estado 1 + `26` Estado 2 = `204` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `A`** · **`184` Estado 1 + `26` Estado 2 = `210` símbolos (`0` Estado 3)**
 
 ## Categoria A — IEEE-754, Matemática `2^E` de Sterbenz–Dekker, Normas & Solvers Lineares
 
@@ -185,6 +185,12 @@
 | `scar_core_qw4_ring_fp16_pack_exp_u32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Empacotador `(k_exp, v_exp)` 2×int16 -> `uint32_t` (`C99` + `MSL` + `CUDA` + Gate 33, Wave 2D-2) |
 | `scar_core_qw4_ring_fp16_unpack_k_exp` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator portátil com extensão de sinal de `k_exp` (`C99` + `MSL` + `CUDA` + `scar_qw4_containers.c` + Gate 33, Wave 2D-2) |
 | `scar_core_qw4_ring_fp16_unpack_v_exp` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator portátil com extensão de sinal de `v_exp` (`C99` + `MSL` + `CUDA` + `scar_qw4_containers.c` + Gate 33, Wave 2D-2) |
+| `scar_core_frexp_ieee_bits` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | `frexp` puro-inteiro sNaN-safe e imune a AGX FTZ via `scar_core_clz32` (`MSL` + `CUDA` + Gate 37, Stage B-2) |
+| `scar_core_sat_add_i32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Soma saturante `int32` UB-free em `[INT32_MIN, INT32_MAX]` para expoentes `2^E` (`6×` em `scar_core_add_scaled_2e_f32`/`scar_core_fma_2e_bits_exp`, Stage B-2) |
+| `scar_core_add_scaled_2e_f32` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Adição normalizada em quadro de expoente `2^E` (`diff > 27`, sem overflow `int32` e sem `ldexpf`; `MSL` + `CUDA` + Gate 37, Stage B-2) |
+| `scar_core_fma_2e_bits_exp` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | FMA em quadro de expoente `2^E` com `extra_e` a partir de bits IEEE-754 (`MSL` + `CUDA`, Stage B-2) |
+| `scar_core_fma_2e_bits` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Wrapper `extra_e=0` de `scar_core_fma_2e_bits_exp` (`MSL` + `CUDA`, Stage B-2) |
+| `scar_core_f16_bits_to_f32_finite` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Decodificador sanitizado FP16->FP32 (`NaN`/`Inf` -> `0.0f`, subnormais AGX FTZ-imunes; `MSL` + `CUDA` + Gate 37, Stage B-2) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

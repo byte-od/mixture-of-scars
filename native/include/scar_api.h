@@ -16,6 +16,11 @@
 #include "scar_containers.h"
 #include "scar_math_2e.h"
 
+/* Compile-time ABI parity between UScarHeaderV2 (scar_containers.h) and GPU shader constants (scar_math_2e_core.inc) */
+typedef char scar_assert_uscar_dir_off[(offsetof(UScarHeaderV2, dir_offset) == SCAR_USCAR_HDR_DIR_OFFSET_BYTE) ? 1 : -1];
+typedef char scar_assert_uscar_meta_off[(offsetof(UScarHeaderV2, meta_offset) == SCAR_USCAR_HDR_META_OFFSET_BYTE) ? 1 : -1];
+typedef char scar_assert_uscar_wiped_flag[(USCAR_FLAG_WIPED_0X00 == SCAR_USCAR_FLAG_WIPED_0X00) ? 1 : -1];
+
 #ifdef __cplusplus
 extern "C" {
 #endif

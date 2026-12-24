@@ -1,6 +1,6 @@
 # Categoria E3a — Shaders Core `Apple Metal MSL`, Loader AOT & Engines Core/Scientific (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3a`** · **`89` Estado 1 + `34` Estado 2 = `123` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3a`** · **`88` Estado 1 + `34` Estado 2 = `122` símbolos (`0` Estado 3)**
 
 ## Categoria E3a — Shaders Core `Apple Metal MSL`, Loader AOT & Engines Core/Scientific (`src/metal/*`)
 
@@ -58,7 +58,6 @@
 | `MslObliqueTiledSmem` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Arena TG SRAM templated `<MaxR>` (`r16` `7.69 KiB` / `r64` `22.69 KiB`) do projetor oblíquo (`3×`) |
 | `msl_oblique_proj_apply_tiled32_impl` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Template único 32-frame coalescido do projetor oblíquo em MSL (`r16` e `r64`, `2×`) |
 | `scar_metal_commit_and_wait_common` | `native/src/metal/scar_metal_loader.h` | Apple Metal ObjC++ | Commit/wait/status `MTLCommandBufferStatusCompleted` único (`5×` em `scar_metal_infer.mm` + `scar_scientific_metal.mm`) |
-| `SCAR_MSL_USCAR_SROT_CAP` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Capacidade SRAM `4096u` do buffer `s_rot`/`s_scratch` em `.uscar v2` / `SCache` (`5×` em MSL) |
 | `msl_fwht64_load_norm_simd32` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Carga + Rademacher + `FWHT-64` normalizado SIMD32 em tile SRAM (`2×` em `msl_uscar_v2_query_row_o1`) |
 | `msl_e8_octad_dot8_generic` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Produto interno de octade `Gosset E8` templated `<SanitizeSrc, SrcPtr>` (`3×` em `msl_uscar_v2_query_row_o1`) |
 | `msl_simplex_head_mix_logits_generic` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Misturador SIMD-group 3-âncoras `<ComputeWorldSup, HfPtr>` (`k_head_tsallis15_readout` + `k_gj_readout_step`) |

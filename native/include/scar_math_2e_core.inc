@@ -25,6 +25,14 @@
  *   SCAR_M2E_CS_ABS(x)   : absolute value on SCAR_M2E_CS_REAL (fabs in C/CUDA, scar_core_abs_f32 in MSL)
  */
 
+/* Canonical .uscar v2 binary ABI header offsets, flags & rotation cap (verified via compile-time offsetof asserts in scar_api.h) */
+#ifndef SCAR_USCAR_HDR_DIR_OFFSET_BYTE
+#define SCAR_USCAR_HDR_DIR_OFFSET_BYTE        40u
+#define SCAR_USCAR_HDR_META_OFFSET_BYTE       48u
+#define SCAR_USCAR_FLAG_WIPED_0X00            0x80u
+#define SCAR_USCAR_SROT_CAP                   4096u
+#endif
+
 /* Canonical single-source IEEE-754, Sci2D, Frontend, SCache, Cayley, MoS & Point3D constants
  * (compile-time macros only — zero mutable VRAM globals; shared by C11, C++20, CUDA & Metal MSL) */
 #ifndef SCAR_IEEE_F32_QNAN_BITS
@@ -2700,18 +2708,33 @@ SCAR_M2E_FN int scar_core_int4_byte_sym_valid(SCAR_M2E_U8 packed) {
     return (lo != (SCAR_M2E_U32)0x08u && hi != (SCAR_M2E_U32)0x08u) ? 1 : 0;
 }
 
+/* 64-byte alignment helper in 64-bit unsigned arithmetic (safe across C11/C++20/CUDA/Metal MSL; zero 32-bit mask truncation). */
+SCAR_M2E_FN SCAR_M2E_U64 scar_core_align64_u64(SCAR_M2E_U64 n) {
+    return (n + (SCAR_M2E_U64)63ULL) & ~(SCAR_M2E_U64)63ULL;
+}
+
 /* Packed INT4 codes bytes per row for Block-64 padded dimension dim (32 B per 64-elem block). */
 SCAR_M2E_FN SCAR_M2E_U64 scar_core_int4_blk64_row_code_bytes(SCAR_M2E_U32 dim) {
     SCAR_M2E_U64 blks = ((SCAR_M2E_U64)dim + (SCAR_M2E_U64)63ULL) >> (SCAR_M2E_U64)6u;
     return blks * (SCAR_M2E_U64)32ULL;
 }
 
+/* Relative byte offset of co-located FP16 block scales inside an INT4-B64 slab [rows, dim]: align64(rows * blks * 32). */
+SCAR_M2E_FN SCAR_M2E_U64 scar_core_int4_blk64_scales_off(SCAR_M2E_U32 rows, SCAR_M2E_U32 dim) {
+    SCAR_M2E_U64 blks = ((SCAR_M2E_U64)dim + (SCAR_M2E_U64)63ULL) >> (SCAR_M2E_U64)6u;
+    return scar_core_align64_u64((SCAR_M2E_U64)rows * blks * (SCAR_M2E_U64)32ULL);
+}
+
 /* Co-located INT4-B64 slab bytes for [rows, dim]: align64(rows * blks * 32) + rows * blks * 2 (FP16 scales). */
 SCAR_M2E_FN SCAR_M2E_U64 scar_core_int4_blk64_slab_bytes(SCAR_M2E_U32 rows, SCAR_M2E_U32 dim) {
     SCAR_M2E_U64 blks = ((SCAR_M2E_U64)dim + (SCAR_M2E_U64)63ULL) >> (SCAR_M2E_U64)6u;
     SCAR_M2E_U64 total_blks = (SCAR_M2E_U64)rows * blks;
-    SCAR_M2E_U64 codes_aligned = ((total_blks * (SCAR_M2E_U64)32ULL) + (SCAR_M2E_U64)63ULL) & ~(SCAR_M2E_U64)63ULL;
-    return codes_aligned + total_blks * (SCAR_M2E_U64)2ULL;
+    return scar_core_int4_blk64_scales_off(rows, dim) + total_blks * (SCAR_M2E_U64)2ULL;
+}
+
+/* Relative byte offset of FP16 column values inside a COL_SPIKE_FP16 section: align64(num_col_spikes * 4). */
+SCAR_M2E_FN SCAR_M2E_U64 scar_core_col_spike_vals_rel_off(SCAR_M2E_U32 num_col_spikes) {
+    return scar_core_align64_u64((SCAR_M2E_U64)num_col_spikes * (SCAR_M2E_U64)4ULL);
 }
 
 /* Deterministic 64-bit prime-multiplier N-gram hash for PLE/Engram O(1) lookup (zero div-by-zero). */
@@ -3926,6 +3949,124 @@ SCAR_M2E_FN int scar_core_f32_bits_is_pos_finite(SCAR_M2E_U32 u) {
 SCAR_M2E_FN int scar_core_f32_bits_is_nonzero_finite(SCAR_M2E_U32 u) {
     SCAR_M2E_U32 ax = u & (SCAR_M2E_U32)0x7FFFFFFFu;
     return (ax != (SCAR_M2E_U32)0u && (ax & (SCAR_M2E_U32)0x7F800000u) != (SCAR_M2E_U32)0x7F800000u) ? 1 : 0;
+}
+
+/* Stage B-2 DRY (H1): Pure-integer sNaN-safe, AGX-FTZ-immune IEEE-754 frexp from binary32 bits.
+ * Returns m in (-1, -0.5] U [0.5, 1) with x = m * 2^(*out_e); returns 0.0f and *out_e = 0 on +-0/Inf/NaN. */
+SCAR_M2E_FN float scar_core_frexp_ieee_bits(SCAR_M2E_U32 u, SCAR_M2E_THR_PTR(int) out_e) {
+    SCAR_M2E_U32 sign = u & (SCAR_M2E_U32)0x80000000u;
+    SCAR_M2E_U32 mag  = u & (SCAR_M2E_U32)0x7FFFFFFFu;
+    SCAR_M2E_U32 raw_exp = mag >> (SCAR_M2E_U32)23u;
+    if (mag == (SCAR_M2E_U32)0u || raw_exp == (SCAR_M2E_U32)0xFFu) {
+        *out_e = 0;
+        return 0.0f;
+    }
+    SCAR_M2E_U32 mant = mag & (SCAR_M2E_U32)0x007FFFFFu;
+    if (raw_exp == (SCAR_M2E_U32)0u) {
+        SCAR_M2E_U32 lz = scar_core_clz32(mant); /* in [9..31] */
+        SCAR_M2E_U32 sh = lz - (SCAR_M2E_U32)8u; /* in [1..23] */
+        mant = (mant << sh) & (SCAR_M2E_U32)0x007FFFFFu;
+        *out_e = -117 - (int)lz;
+    } else {
+        *out_e = (int)raw_exp - 126;
+    }
+    return SCAR_M2E_BITS_F32(sign | (SCAR_M2E_U32)0x3F000000u | mant);
+}
+
+/* Stage B-2 DRY (H1): UB-free saturating signed 32-bit integer addition (C11/C++20/CUDA/Metal MSL). */
+SCAR_M2E_FN int scar_core_sat_add_i32(int a, int b) {
+    const int k_max = 2147483647;
+    const int k_min = (-2147483647 - 1);
+    if (b > 0 && a > k_max - b) return k_max;
+    if (b < 0 && a < k_min - b) return k_min;
+    return a + b;
+}
+
+/* Stage B-2 DRY (H1): Exponent-frame addition (a_m * 2^a_e) + (b_m * 2^b_e) with exact cutoff diff > 27,
+ * FTZ-immune scar_core_pow2_exact_f32(-diff), UB-free unsigned exponent diff, saturating int32 exponents,
+ * and full finite sanitization. */
+SCAR_M2E_FN void scar_core_add_scaled_2e_f32(
+    float a_m,
+    int a_e,
+    float b_m,
+    int b_e,
+    SCAR_M2E_THR_PTR(float) out_m,
+    SCAR_M2E_THR_PTR(int) out_e
+) {
+    int a_ok = scar_core_f32_bits_is_nonzero_finite(SCAR_M2E_F32_BITS(a_m));
+    int b_ok = scar_core_f32_bits_is_nonzero_finite(SCAR_M2E_F32_BITS(b_m));
+    if (!a_ok && !b_ok) {
+        *out_m = 0.0f;
+        *out_e = 0;
+        return;
+    }
+    if (!a_ok || !b_ok) {
+        float m = b_ok ? b_m : a_m;
+        int   e = b_ok ? b_e : a_e;
+        int fe = 0;
+        float fm = scar_core_frexp_ieee_bits(SCAR_M2E_F32_BITS(m), &fe);
+        *out_m = fm;
+        *out_e = (fm != 0.0f) ? scar_core_sat_add_i32(e, fe) : 0;
+        return;
+    }
+    int fa = 0, fb = 0;
+    a_m = scar_core_frexp_ieee_bits(SCAR_M2E_F32_BITS(a_m), &fa);
+    b_m = scar_core_frexp_ieee_bits(SCAR_M2E_F32_BITS(b_m), &fb);
+    a_e = scar_core_sat_add_i32(a_e, fa);
+    b_e = scar_core_sat_add_i32(b_e, fb);
+    if (b_e > a_e) {
+        float tm = a_m; a_m = b_m; b_m = tm;
+        int   te = a_e; a_e = b_e; b_e = te;
+    }
+    SCAR_M2E_U32 diff = (SCAR_M2E_U32)a_e - (SCAR_M2E_U32)b_e;
+    if (diff > (SCAR_M2E_U32)27u) {
+        *out_m = a_m;
+        *out_e = a_e;
+        return;
+    }
+    float sum = a_m + b_m * scar_core_pow2_exact_f32(-(int)diff);
+    int fe = 0;
+    float fm = scar_core_frexp_ieee_bits(SCAR_M2E_F32_BITS(sum), &fe);
+    *out_m = fm;
+    *out_e = (fm != 0.0f) ? scar_core_sat_add_i32(a_e, fe) : 0;
+}
+
+/* Stage B-2 DRY (H1): Exponent-frame FMA (acc_m * 2^acc_e) += (x_u * y_u) * 2^extra_e from raw f32 bits. */
+SCAR_M2E_FN void scar_core_fma_2e_bits_exp(
+    SCAR_M2E_U32 x_u,
+    SCAR_M2E_U32 y_u,
+    int extra_e,
+    SCAR_M2E_THR_PTR(float) acc_m,
+    SCAR_M2E_THR_PTR(int) acc_e
+) {
+    if (!scar_core_f32_bits_is_nonzero_finite(x_u) || !scar_core_f32_bits_is_nonzero_finite(y_u)) return;
+    int xe = 0, ye = 0;
+    float xm = scar_core_frexp_ieee_bits(x_u, &xe);
+    float ym = scar_core_frexp_ieee_bits(y_u, &ye);
+    float nm = 0.0f;
+    int ne = 0;
+    scar_core_add_scaled_2e_f32(*acc_m, *acc_e, xm * ym, scar_core_sat_add_i32(xe + ye, extra_e), &nm, &ne);
+    *acc_m = nm;
+    *acc_e = ne;
+}
+
+SCAR_M2E_FN void scar_core_fma_2e_bits(
+    SCAR_M2E_U32 x_u,
+    SCAR_M2E_U32 y_u,
+    SCAR_M2E_THR_PTR(float) acc_m,
+    SCAR_M2E_THR_PTR(int) acc_e
+) {
+    scar_core_fma_2e_bits_exp(x_u, y_u, 0, acc_m, acc_e);
+}
+
+/* Stage B-2 DRY (H1): Finite-sanitized FP16 -> FP32 decode (NaN/Inf -> 0.0f, AGX subnormal FTZ-immune). */
+SCAR_M2E_FN float scar_core_f16_bits_to_f32_finite(SCAR_M2E_U32 h_bits) {
+    SCAR_M2E_U32 h = h_bits & (SCAR_M2E_U32)0xFFFFu;
+    if ((h & (SCAR_M2E_U32)0x7C00u) == (SCAR_M2E_U32)0x7C00u) return 0.0f;
+#ifdef __METAL_VERSION__
+    if ((h & (SCAR_M2E_U32)0x7C00u) != (SCAR_M2E_U32)0u) return float(as_type<half>((ushort)h));
+#endif
+    return scar_core_f16_bits_to_f32(h);
 }
 
 SCAR_M2E_FN float scar_core_qw4_fwht_inv_sqrt_f32(SCAR_M2E_U32 n) {

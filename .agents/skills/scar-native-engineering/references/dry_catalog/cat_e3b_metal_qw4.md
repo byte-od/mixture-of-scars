@@ -1,6 +1,6 @@
 # Categoria E3b — Shaders Qw4 `Apple Metal MSL` & Motor `scar_qw4_metal.mm` (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3b`** · **`43` Estado 1 + `55` Estado 2 = `98` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3b`** · **`42` Estado 1 + `54` Estado 2 = `96` símbolos (`0` Estado 3)**
 
 ## Categoria E3b — Shaders Qw4 `Apple Metal MSL` & Motor `scar_qw4_metal.mm` (`src/metal/*`)
 
@@ -34,7 +34,6 @@
 | `msl_qw4_fold_mean_2e` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Média dobrada `2^E` FTZ-imune (`msl_qw4_fma_2e_bits` + `msl_ldexp_2e_ftz_safe`) compartilhada por `k_qw4_scache_mh_update` e `k_qw4_elem_op` `mode==8u` (Wave D1) |
 | `msl_qw4_map_ring_slot` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Mapeador único índice lógico -> slot global `ScarRingBank` nos 3 pontos de `k_qw4_scache_mh_recall` (Wave 2D-0) |
 | `msl_qw4_map_biorth_slot` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Mapeador único índice linear -> `(bk, lm)` multi-bucket Biorth nos 3 pontos de `k_qw4_scache_mh_recall` (Wave 2D-3) |
-| `msl_qw4_fma_2e_bits_exp` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Acumulador FMA `2^E` bit-level FTZ-imune com offset inteiro `extra_e` compartilhado por `msl_qw4_fma_2e_bits` e `k_qw4_scache_mh_recall` (Wave 2D-2) |
 | `msl_qw4_ring_load_f32` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Leitor unificado FP32/FP16 `2^E` de `ring_k`/`ring_v` (`8×` em `k_qw4_scache_mh_update`, Wave 2D-2) |
 | `msl_qw4_ring_slot_score_sg` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Score SIMDgroup `2^E` FP32/FP16 de slot do `ScarRingBank` compartilhado por Stage 1 & Stage 2 de `k_qw4_scache_mh_recall` (Wave 2D-4) |
 | `msl_qw4_resolve_gemm_chunk` | `native/src/metal/scar_infer_shaders.metal` | Apple Metal MSL | Resolvedor único de chunk/slot `ep.mode 0/1/2` (`k_qw4_block_gemm` + `k_qw4_block_gemm_i4_sgm`, Wave 2F-2) |
@@ -90,7 +89,6 @@
 | `qw4_populate_moe_wave_staging` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (preenchedor único de staging MoE double-buffered `[0/1]`, local em `scar_qw4_metal.mm`) |
 | `qw4_metal_post_load_state_cleanup` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (helper único pós-`load_state_{mem,file}` zerando `d_h_state`, `sc_biorth_ginv` e `sc_drain_*` com higiene GDPR, `2×` local em `scar_qw4_metal.mm`, Wave B3/D1) |
 | `qw4_metal_clear_drain_ring` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (zeroização GDPR de `sc_drain_buf`/`sc_drain_meta` no anchor, local em `scar_qw4_metal.mm`, Wave D1) |
-| `qw4_metal_refresh_uscar_hdr` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (coerência CRC32 de `eng->uscar_hdr` pós-mutação `MAP_SHARED`, local em `scar_qw4_metal.mm`, Wave D1) |
 | `qw4_encode_moe_route` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (encoder único de roteamento MoE `moe_gate` + `pso_moe_route` `Tsallis-1.5` Top-K, `3×` local em `scar_qw4_metal.mm`, Wave 2F-3) |
 | `qw4_encode_moe_accum` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (encoder único de acumulação ponderada MoE + shared expert, `3×` local em `scar_qw4_metal.mm`, Wave 2F-3) |
 | `qw4_encode_res_add` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (encoder único de residual add `SCAR_QW4_ELEM_MODE_RES_ADD`, `5×` local em `scar_qw4_metal.mm`, Wave 2F-3) |

@@ -649,6 +649,25 @@ static inline void scar_qw4_hier_seal_block_host(
     ball[SCAR_QW4_HIER_BALL_VALID_OFF]  = 1.0f;
 }
 
+/* Stage B-2 DRY (M4a): Single-source extraction of per-bank valid counts for scar_qw4_hier_rebuild_all_host
+ * (shared across C99 CPU, Apple Metal UMA, and NVIDIA CUDA). */
+static inline void scar_qw4_extract_bank_rvals(
+    uint32_t nb,
+    const uint32_t* bank_state_opt,
+    uint32_t single_rval,
+    uint32_t out_brvals[SCAR_QW4_MAX_RING_BANKS]
+) {
+    memset(out_brvals, 0, SCAR_QW4_MAX_RING_BANKS * sizeof(uint32_t));
+    if (nb >= 2u && bank_state_opt != NULL) {
+        const uint32_t lim = (nb <= SCAR_QW4_MAX_RING_BANKS) ? nb : SCAR_QW4_MAX_RING_BANKS;
+        for (uint32_t b = 0u; b < lim; ++b) {
+            out_brvals[b] = bank_state_opt[b * SCAR_QW4_SC_META_BANK_WORDS + SCAR_QW4_SC_META_BANK_RVAL_OFF];
+        }
+    } else {
+        out_brvals[0] = single_rval;
+    }
+}
+
 static inline void scar_qw4_hier_rebuild_all_host(
     float* balls,
     uint32_t n_kv,
@@ -792,6 +811,54 @@ static inline void scar_qw4_populate_gpu_step_metrics(
     out_metrics->batch_uscar_hits   = (uint64_t)h_cur + (uint64_t)h_acc;
     out_metrics->hier_pruned_blocks = pruned;
 }
+
+/* Stage B-2 DRY (H4b): Single-source CRC32-verified UScarHeaderV2 refresh from MAP_SHARED mmap (Metal + CUDA). */
+static inline void scar_qw4_uscar_refresh_hdr(const ScarMmapView* rw_mm, UScarHeaderV2* io_hdr) {
+    if (rw_mm == NULL || io_hdr == NULL || rw_mm->base_ptr == NULL ||
+        rw_mm->byte_len < sizeof(UScarHeaderV2)) {
+        return;
+    }
+    UScarHeaderV2 cand;
+    memcpy(&cand, rw_mm->base_ptr, sizeof(cand));
+    uint32_t crc = scar_crc32_compute(&cand, offsetof(UScarHeaderV2, hdr_crc32), 0u);
+    if (crc == cand.hdr_crc32) {
+        *io_hdr = cand;
+    }
+}
+
+/* Stage B-2 DRY (H4c): Single-source Online RRR capture plan (r_use, max_obs, stride) shared across C99/Metal/CUDA. */
+static inline void scar_qw4_uscar_plan_capture(
+    uint32_t count,
+    uint16_t r_eff,
+    uint16_t* out_r_use,
+    uint32_t* out_max_obs,
+    uint32_t* out_stride
+) {
+    if (out_r_use != NULL)   *out_r_use   = (r_eff == 0u) ? (uint16_t)SCAR_QW4_USCAR_DEFAULT_RANK : r_eff;
+    if (out_max_obs != NULL) *out_max_obs = (count < SCAR_QW4_USCAR_MAX_OBS) ? count : SCAR_QW4_USCAR_MAX_OBS;
+    if (out_stride != NULL) {
+        *out_stride = (count == 0u)
+            ? 1u
+            : (uint32_t)(((uint64_t)count + (uint64_t)SCAR_QW4_USCAR_MAX_OBS - 1ULL) /
+                         (uint64_t)SCAR_QW4_USCAR_MAX_OBS);
+    }
+}
+
+/* Stage B-2 DRY (H4c): Callback-free single-source de-interleave + causal fact target build + uscar_v2_mint_rrr_cartridge
+ * + CRC32 hdr refresh + anti-DSE scar_secure_zero_mem of all 4 temporary buffers (shared by Apple Metal & NVIDIA CUDA).
+ * Sets *out_host_mutated_opt = 1 if MAP_SHARED fingerprint or payload_crc32 changed even on non-zero return. */
+int scar_qw4_uscar_mint_from_cap_rows(
+    ScarMmapView* rw_mm,
+    UScarHeaderV2* io_hdr,
+    const float* cap_rows,
+    uint32_t n_obs,
+    uint32_t d_model,
+    uint64_t cartridge_hash,
+    uint16_t r_use,
+    float ridge_lambda,
+    float horizon_kappa,
+    int* out_host_mutated_opt
+);
 
 #ifdef __cplusplus
 }

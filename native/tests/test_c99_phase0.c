@@ -16943,6 +16943,74 @@ static int test_gate37_wave2e2_biorth_kb8_squared_energy_and_coherent_drain(void
         }
     }
 
+    /* Stage B-2: Cross-stack DRY foundation unit checks (H1 frexp/add_scaled/fma/f16_finite, M2 64-bit offsets, M4a bank_rvals) */
+    {
+        int fe = 99;
+        float fm = scar_core_frexp_ieee_bits(0x00000001u, &fe); /* 2^-149 min subnormal */
+        CHECK_TRUE(fm == 0.5f && fe == -148, "Stage B-2: frexp min subnormal");
+        fm = scar_core_frexp_ieee_bits(0x7F800000u, &fe); /* +Inf -> 0, 0 */
+        CHECK_TRUE(fm == 0.0f && fe == 0, "Stage B-2: frexp +Inf");
+        fm = scar_core_frexp_ieee_bits(0x7FC00001u, &fe); /* qNaN -> 0, 0 */
+        CHECK_TRUE(fm == 0.0f && fe == 0, "Stage B-2: frexp qNaN");
+
+        /* add_scaled_2e_f32: exact diff=25 opposite-sign step-down, diff=26 boundary & UB-free INT_MAX vs INT_MIN */
+        float om = 0.0f;
+        int oe = 0;
+        scar_core_add_scaled_2e_f32(0.5f, 0, -0.75f, -25, &om, &oe);
+        CHECK_TRUE(om == 0.99999994f && oe == -1, "Stage B-2: add_scaled diff=25 exact step-down");
+        scar_core_add_scaled_2e_f32(0.5f, 0, -0.99999994f, -26, &om, &oe);
+        CHECK_TRUE(om == 0.5f && oe == 0, "Stage B-2: add_scaled diff=26 RNE boundary");
+        scar_core_add_scaled_2e_f32(0.5f, INT32_MAX - 2, 0.5f, INT32_MIN + 2, &om, &oe);
+        CHECK_TRUE(om == 0.5f && oe == INT32_MAX - 2, "Stage B-2: add_scaled extreme int32 exponents");
+        scar_core_add_scaled_2e_f32(scar_bits_to_f32(0x7FC00000u), 10, 0.75f, 5, &om, &oe);
+        CHECK_TRUE(om == 0.75f && oe == 5, "Stage B-2: add_scaled NaN a_m sanitized");
+        /* Adversarial int32 saturating exponent boundaries (zero signed-int UB, zero sign-wrap inversion) */
+        scar_core_add_scaled_2e_f32(0.5f, INT32_MAX, 0.5f, INT32_MAX, &om, &oe);
+        CHECK_TRUE(om == 0.5f && oe == INT32_MAX, "Stage B-2: add_scaled INT32_MAX carry saturates");
+        scar_core_add_scaled_2e_f32(0.5f, INT32_MIN, -0.50000006f, INT32_MIN, &om, &oe);
+        CHECK_TRUE(om == -0.5f && oe == INT32_MIN, "Stage B-2: add_scaled INT32_MIN cancellation saturates");
+        scar_core_add_scaled_2e_f32(1.0f, INT32_MAX, 0.25f, INT32_MIN, &om, &oe);
+        CHECK_TRUE(om == 0.5f && oe == INT32_MAX, "Stage B-2: add_scaled INT32_MAX vs INT32_MIN no winner inversion");
+        om = 0.0f; oe = 0;
+        scar_core_fma_2e_bits_exp(scar_f32_to_bits(1.0f), scar_f32_to_bits(1.0f), INT32_MAX, &om, &oe);
+        CHECK_TRUE(om == 0.5f && oe == INT32_MAX - 1, "Stage B-2: fma_2e_bits_exp 1.0*1.0 INT32_MAX saturates");
+        om = 0.0f; oe = 0;
+        scar_core_fma_2e_bits_exp(scar_f32_to_bits(1.5f), scar_f32_to_bits(1.5f), INT32_MAX, &om, &oe);
+        CHECK_TRUE(om == 0.5625f && oe == INT32_MAX, "Stage B-2: fma_2e_bits_exp 1.5*1.5 INT32_MAX saturates");
+        {
+            uint16_t ru = 0u;
+            uint32_t mo = 0u, st = 0u;
+            scar_qw4_uscar_plan_capture(0u, 0u, &ru, &mo, &st);
+            CHECK_TRUE(ru == SCAR_QW4_USCAR_DEFAULT_RANK && mo == 0u && st == 1u,
+                       "Stage B-2: plan_capture count=0 safe stride=1");
+            scar_qw4_uscar_plan_capture(UINT32_MAX, 4u, &ru, &mo, &st);
+            CHECK_TRUE(ru == 4u && mo == SCAR_QW4_USCAR_MAX_OBS && st == 67108864u,
+                       "Stage B-2: plan_capture UINT32_MAX no wrap");
+        }
+
+        CHECK_TRUE(scar_core_f16_bits_to_f32_finite(0x7E00u) == 0.0f &&
+                   scar_core_f16_bits_to_f32_finite(0x7C00u) == 0.0f &&
+                   scar_core_f16_bits_to_f32_finite(0x0001u) > 0.0f,
+                   "Stage B-2: f16_bits_to_f32_finite NaN/Inf/subnormal");
+
+        /* M2 64-bit offsets > 4 GiB (must NOT truncate bits [32..63]!) */
+        uint64_t big_sc = scar_core_int4_blk64_scales_off(65536u, 131072u); /* 65536 * 2048 * 32 = 4 GiB exact */
+        CHECK_TRUE(big_sc == 4294967296ULL, "Stage B-2: int4_blk64_scales_off 64-bit >4GiB exact");
+        uint64_t big_sp = scar_core_col_spike_vals_rel_off(1073741825u); /* > 4 GiB */
+        CHECK_TRUE(big_sp == 4294967360ULL, "Stage B-2: col_spike_vals_rel_off 64-bit >4GiB exact");
+
+        /* M4a scar_qw4_extract_bank_rvals */
+        uint32_t bstate[2u * SCAR_QW4_SC_META_BANK_WORDS];
+        memset(bstate, 0, sizeof(bstate));
+        bstate[0u * SCAR_QW4_SC_META_BANK_WORDS + SCAR_QW4_SC_META_BANK_RVAL_OFF] = 17u;
+        bstate[1u * SCAR_QW4_SC_META_BANK_WORDS + SCAR_QW4_SC_META_BANK_RVAL_OFF] = 9u;
+        uint32_t brv[SCAR_QW4_MAX_RING_BANKS];
+        scar_qw4_extract_bank_rvals(2u, bstate, 99u, brv);
+        CHECK_TRUE(brv[0] == 17u && brv[1] == 9u && brv[2] == 0u, "Stage B-2: extract_bank_rvals K=2");
+        scar_qw4_extract_bank_rvals(1u, NULL, 42u, brv);
+        CHECK_TRUE(brv[0] == 42u && brv[1] == 0u, "Stage B-2: extract_bank_rvals K=1");
+    }
+
     printf("[PASS] Gate 37: Wave 2E-2 Biorth Anti-Freeze (kb=8 H_4, Squared Behrens-Scharf, Per-Head surp_h, Anchor-Only & Coherent Drain)\n");
     return 0;
 }

@@ -1104,8 +1104,8 @@ int uscar_v2_mint_rrr_cartridge(
     /* Sanitize Q [n_obs, dw] and compute unit domain pole */
     float* q_clean = (float*)malloc((size_t)n_obs * dw * sizeof(float));
     float* pole_w  = (float*)calloc(dw, sizeof(float));
-    float row_u[4096];
-    float* ru = (dw <= 4096u) ? row_u : (float*)malloc((size_t)dw * sizeof(float));
+    float row_u[SCAR_USCAR_SROT_CAP];
+    float* ru = (dw <= SCAR_USCAR_SROT_CAP) ? row_u : (float*)malloc((size_t)dw * sizeof(float));
     if (q_clean == NULL || pole_w == NULL || ru == NULL) {
         free(q_clean);
         free(pole_w);
@@ -1753,10 +1753,10 @@ void uscar_v2_query_o1_cpu(
     if (top_m > SCAR_USCAR_TOP_M_MAX) top_m = SCAR_USCAR_TOP_M_MAX;
     if (top_m > hdr.num_buckets) top_m = hdr.num_buckets;
 
-    float hw_u_stack[4096];
-    float hw_r_stack[4096];
-    float* hw_u = (dw <= 4096u) ? hw_u_stack : (float*)malloc(dw * sizeof(float));
-    float* hw_r = (dw <= 4096u) ? hw_r_stack : (float*)malloc(dw * sizeof(float));
+    float hw_u_stack[SCAR_USCAR_SROT_CAP];
+    float hw_r_stack[SCAR_USCAR_SROT_CAP];
+    float* hw_u = (dw <= SCAR_USCAR_SROT_CAP) ? hw_u_stack : (float*)malloc(dw * sizeof(float));
+    float* hw_r = (dw <= SCAR_USCAR_SROT_CAP) ? hw_r_stack : (float*)malloc(dw * sizeof(float));
     if (hw_u == NULL || hw_r == NULL) {
         if (hw_u && hw_u != hw_u_stack) free(hw_u);
         if (hw_r && hw_r != hw_r_stack) free(hw_r);

@@ -4791,24 +4791,11 @@ static void qw4_metal_clear_drain_ring(ScarQw4MetalEngine* eng) {
     if (ly.sc_drain_meta != nil) memset([ly.sc_drain_meta contents], 0, [ly.sc_drain_meta length]);
 }
 
-static void qw4_metal_refresh_uscar_hdr(ScarQw4MetalEngine* eng) {
-    if (eng == nullptr || !eng->has_uscar || eng->uscar_rw_mm.base_ptr == nullptr ||
-        eng->uscar_rw_mm.byte_len < sizeof(UScarHeaderV2)) {
-        return;
-    }
-    UScarHeaderV2 cand;
-    memcpy(&cand, eng->uscar_rw_mm.base_ptr, sizeof(cand));
-    uint32_t crc = scar_crc32_compute(&cand, offsetof(UScarHeaderV2, hdr_crc32), 0u);
-    if (crc == cand.hdr_crc32) {
-        eng->uscar_hdr = cand;
-    }
-}
-
 int scar_qw4_metal_gdpr_wipe_0x00(ScarQw4MetalEngine* eng, uint64_t cartridge_hash) {
     if (eng == nullptr || !eng->has_uscar) return -1;
     /* Because uscar_zc is MAP_SHARED on the same inode, in-place 0x00 wipe is coherent with GPU immediately! */
     int rc = uscar_v2_wipe_gdpr_0x00(&eng->uscar_rw_mm, cartridge_hash);
-    qw4_metal_refresh_uscar_hdr(eng);
+    scar_qw4_uscar_refresh_hdr(&eng->uscar_rw_mm, &eng->uscar_hdr);
     if (rc == 0) {
         @autoreleasepool { qw4_metal_clear_drain_ring(eng); }
     }
@@ -4838,10 +4825,10 @@ int scar_qw4_metal_uscar_remember_tokens(
         return -1;
     }
 
-    const uint32_t D       = eng->info.d_model;
-    const uint16_t r_use   = (r_eff == 0u) ? (uint16_t)SCAR_QW4_USCAR_DEFAULT_RANK : r_eff;
-    const uint32_t max_obs = (count < SCAR_QW4_USCAR_MAX_OBS) ? count : SCAR_QW4_USCAR_MAX_OBS;
-    const uint32_t stride  = (count + SCAR_QW4_USCAR_MAX_OBS - 1u) / SCAR_QW4_USCAR_MAX_OBS;
+    const uint32_t D = eng->info.d_model;
+    uint16_t r_use = 0u;
+    uint32_t max_obs = 0u, stride = 1u;
+    scar_qw4_uscar_plan_capture(count, r_eff, &r_use, &max_obs, &stride);
     const size_t   row_f   = (size_t)scar_core_qw4_uscar_cap_row_floats(D);
     const size_t   cap_sz  = (size_t)max_obs * row_f * sizeof(float);
 
@@ -4871,29 +4858,10 @@ int scar_qw4_metal_uscar_remember_tokens(
             (void)scar_qw4_metal_reset_state(eng);
 
             if (prc == 0 && n_obs > 0u) {
-                std::vector<float> q_obs((size_t)n_obs * (size_t)D, 0.0f);
-                std::vector<float> y_obs((size_t)n_obs * (size_t)D, 0.0f);
-                std::vector<float> y_tgt((size_t)n_obs * (size_t)D, 0.0f);
-                std::vector<float> innov((size_t)n_obs, 0.0f);
-                const float* src = static_cast<const float*>([cap_buf contents]);
-                for (uint32_t i = 0u; i < n_obs; ++i) {
-                    const float* row = src + (size_t)i * row_f;
-                    memcpy(q_obs.data() + (size_t)i * (size_t)D, row, (size_t)D * sizeof(float));
-                    memcpy(y_obs.data() + (size_t)i * (size_t)D, row + (size_t)D, (size_t)D * sizeof(float));
-                    innov[i] = row[2u * (size_t)D];
-                }
-                if (scar_qw4_build_causal_fact_targets_f32(
-                        q_obs.data(), y_obs.data(), innov.data(), n_obs, D,
-                        SCAR_QW4_USCAR_TARGET_GAIN_F32, y_tgt.data()) == 0) {
-                    rc = uscar_v2_mint_rrr_cartridge(
-                        &eng->uscar_rw_mm, cartridge_hash, q_obs.data(), y_tgt.data(),
-                        (int)n_obs, r_use, ridge_lambda, horizon_kappa);
-                    qw4_metal_refresh_uscar_hdr(eng);
-                }
-                scar_secure_zero_mem(q_obs.data(), q_obs.size() * sizeof(float));
-                scar_secure_zero_mem(y_obs.data(), y_obs.size() * sizeof(float));
-                scar_secure_zero_mem(y_tgt.data(), y_tgt.size() * sizeof(float));
-                scar_secure_zero_mem(innov.data(), innov.size() * sizeof(float));
+                rc = scar_qw4_uscar_mint_from_cap_rows(
+                    &eng->uscar_rw_mm, &eng->uscar_hdr,
+                    static_cast<const float*>([cap_buf contents]), n_obs, D,
+                    cartridge_hash, r_use, ridge_lambda, horizon_kappa, nullptr);
             }
             scar_secure_zero_mem([cap_buf contents], cap_sz);
         } else {
@@ -4929,7 +4897,7 @@ int scar_qw4_metal_uscar_drain_biorth(
             ly.qsa_n_kv, ly.qsa_n_q, ly.qsa_hd, eng->info.d_model,
             min_batch, &eng->uscar_drain_rr_idx, &should_clear,
             out_drained_opt, out_hash_opt);
-        qw4_metal_refresh_uscar_hdr(eng);
+        scar_qw4_uscar_refresh_hdr(&eng->uscar_rw_mm, &eng->uscar_hdr);
         if (should_clear) qw4_metal_clear_drain_ring(eng);
     }
     return rc;
@@ -5107,15 +5075,10 @@ static void qw4_metal_post_load_state_cleanup(ScarQw4MetalEngine* eng) {
             ly.sc_ring_attn_q15 != nil && ly.sc_meta_buf != nil) {
             const uint32_t* meta = static_cast<const uint32_t*>([ly.sc_meta_buf contents]);
             const uint32_t* ra   = static_cast<const uint32_t*>([ly.sc_ring_attn_q15 contents]);
-            uint32_t brvals[SCAR_QW4_MAX_RING_BANKS] = {};
-            if (nb >= 2u) {
-                const uint32_t* bst = meta + scar_core_qw4_sc_meta_bank_state_off(ly.qsa_n_kv, kb, 0u);
-                for (uint32_t b = 0u; b < nb; ++b) {
-                    brvals[b] = bst[(size_t)b * SCAR_QW4_SC_META_BANK_WORDS + SCAR_QW4_SC_META_BANK_RVAL_OFF];
-                }
-            } else {
-                brvals[0] = meta[1];
-            }
+            uint32_t brvals[SCAR_QW4_MAX_RING_BANKS];
+            scar_qw4_extract_bank_rvals(
+                nb, (nb >= 2u) ? (meta + scar_core_qw4_sc_meta_bank_state_off(ly.qsa_n_kv, kb, 0u)) : nullptr,
+                meta[1], brvals);
             const uint32_t* rkvexp = is_fp16
                 ? (ra + scar_core_qw4_ring_aux_kvexp_off(ly.qsa_n_kv, eng->cfg.ring_len, has_birth, has_tag))
                 : nullptr;

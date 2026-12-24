@@ -1,6 +1,6 @@
 # Categoria F1 — Containers Core `mmap`, Validadores Lei 1, `.sfield.scar v9`/`SCARFD10`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F1`** · **`112` Estado 1 + `26` Estado 2 = `138` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F1`** · **`116` Estado 1 + `26` Estado 2 = `142` símbolos (`0` Estado 3)**
 
 ## Categoria F1 — Containers Core `mmap`, Validadores Lei 1, `.sfield.scar v9`/`SCARFD10`, `.uscar v2`, `.stel`, `.scarshard` & `SZR6`
 
@@ -119,6 +119,10 @@
 | `scar_bv6_block_scale` | `native/include/scar_scientific_codec.h` | C11 / C++20 / CUDA | Leitor alignment-safe de escala por bloco `SC2DSCAR v2` (`FP16_SCALES` ou `FP32`, `scar_scientific_2d.c` + testes) |
 | `uscar_v2_compute_state_fingerprint` | `native/include/scar_api.h` | C11 / C++20 | Fingerprint 64-bit ao vivo sobre `UScarHeaderV2` + diretórios de buckets + metas (muda em todo wipe GDPR `0x00`/mint; `scar_uscar_v2.c` + C99 + Metal) |
 | `uscar_v2_create_file_excl` | `native/include/scar_codec_internal.h` | C11 / C++20 / CUDA | Criação atômica exclusiva (`O_EXCL`) de `.uscar v2` sem clobber `rename()` (`scar_uscar_v2.c` + `test_c99_phase0.c` + overlay `scar_b2b`) |
+| `SCAR_USCAR_HDR_DIR_OFFSET_BYTE` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset ABI `40u` de `UScarHeaderV2::dir_offset` verificado por `offsetof` em `scar_api.h` (`MSL` + `CUDA`, Stage B-2) |
+| `SCAR_USCAR_HDR_META_OFFSET_BYTE` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset ABI `48u` de `UScarHeaderV2::meta_offset` verificado por `offsetof` em `scar_api.h` (`MSL` + `CUDA`, Stage B-2) |
+| `SCAR_USCAR_FLAG_WIPED_0X00` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Flag `0x80u` de cartucho apagado GDPR `0x00` verificado em `scar_api.h` (`MSL` + `scar_containers.h`, Stage B-2) |
+| `SCAR_USCAR_SROT_CAP` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Capacidade canônica `4096u` do scratch rotacionado `.uscar v2` (`scar_uscar_v2.c` + `MSL` + `CUDA`, Stage B-2) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

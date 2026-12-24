@@ -1,6 +1,6 @@
 # Categoria F3 — Motor Qwen4-SCache (`scar_qw4_engine.h`, `scar_qw4_internal.h`), Camada Agêntica (`scar_qw4_agent.h`) & Ferramentas
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`171` Estado 1 + `13` Estado 2 = `184` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`175` Estado 1 + `13` Estado 2 = `188` símbolos (`0` Estado 3)**
 
 ## Categoria F3 — Motor Qwen4-SCache (`scar_qw4_engine.h`, `scar_qw4_internal.h`), Camada Agêntica (`scar_qw4_agent.h`) & Ferramentas
 
@@ -178,6 +178,10 @@
 | `scar_qw4_metal_uscar_remember_tokens` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Captura e gravação de cartucho `.uscar v2` Metal com zeroização `scar_secure_zero_mem` (`scar_qw4_metal.mm` + `scar_qw4_agent.h` + Gate 27p) |
 | `scar_qw4_metal_uscar_drain_biorth` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Drenagem Online RRR `Biorth -> .uscar v2` Metal (`scar_qw4_metal.mm` + `scar_qw4_agent.h` + Gate 27p) |
 | `scar_qw4_metal_uscar_get_stats` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Consulta de estatísticas `.uscar v2` Metal (`scar_qw4_metal.mm` + `scar_qw4_agent.h` + Gate 27p) |
+| `scar_qw4_extract_bank_rvals` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Extração canônica de `brvals[SCAR_QW4_MAX_RING_BANKS]` para `scar_qw4_hier_rebuild_all_host` (`C99` + `Metal` + `CUDA` + Gate 37, Stage B-2) |
+| `scar_qw4_uscar_refresh_hdr` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Atualização CRC32-verificada de `UScarHeaderV2` em `MAP_SHARED` (`scar_qw4_containers.c` + `Metal` + `CUDA`, Stage B-2) |
+| `scar_qw4_uscar_plan_capture` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Planejador único de captura Online RRR `(r_use, max_obs, stride)` (`C99` + `Metal` + `CUDA`, Stage B-2) |
+| `scar_qw4_uscar_mint_from_cap_rows` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Unpack + causal targets + `uscar_v2_mint_rrr_cartridge` + refresh + `scar_secure_zero_mem` (`scar_qw4_containers.c` + `Metal` + `CUDA`, Stage B-2) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
