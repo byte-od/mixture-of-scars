@@ -68,7 +68,7 @@
 | `scar_core_qw4_map_biorth_slot_pref` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Busca binária $\mathcal{O}(\log_2 k_b)$ compartilhada sobre prefix-sum `bpref[kb+1]` para mapeamento linear -> `(bk, m_loc)` (`MSL` + `CUDA`, Wave 2H-2) |
 | `scar_core_qw4_vec_cos_2e_f32_f16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Cosseno `2^E` Law-7 FTZ/overflow-imune entre vetor FP32 e `BIORTH_FP16` (`C99` + `MSL` + `CUDA`, Wave 2H-2) |
 | `SCAR_QW4_SC_CTRL_BIORTH_FP16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x08u` de `bank_ctrl_flags` habilitando `BIORTH_FP16` (`MSL` + `Metal` + `CUDA` + Gate 27ab, Wave 2H-2) |
-| `SCAR_QW4_SC_CTRL_CHUNK_BIT` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x00800000u` de `bank_ctrl_flags` habilitando `SCache` chunked paralelo `T_chunk <= 32` (`Metal` + `MSL` + Gate 27ab, Wave 2H-2) |
+| `SCAR_QW4_SC_CTRL_CHUNK_BIT` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x01000000u` (bit 24) de `bank_ctrl_flags` habilitando `SCache` chunked paralelo `T_chunk <= 64` (`Metal` + `MSL` + Gate 27ab/27ac, Wave 2H-2/2I-1) |
 | `scar_core_qw4_bank_ctrl_biorth_fp16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `biorth_fp16` de `bank_ctrl_flags` (`MSL 6b/6p/6c/6c_chunk` + `CUDA`, Wave 2H-2) |
 | `scar_core_qw4_sc_pre_ctrl_chunk` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `chunk_en` de `bank_ctrl_flags` (`MSL 6a/6b`, Wave 2H-2) |
 | `scar_core_qw4_biorth_knorm_words` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Contagem de words `uint32` do buffer `sc_biorth_knorm` (+ `bkvexp` co-localizado sob `BIORTH_FP16`; `scar_qw4_internal.h` + `CUDA` + Gate 27ab, Wave 2H-2) |
@@ -105,10 +105,10 @@
 | `scar_core_qw4_rrr_drain_rec_floats` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Stride único `2*hd + 2` de registro do anel drain Biorth (C99 + Metal + MSL, Wave D1) |
 | `scar_core_qw4_uscar_cap_row_floats` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Stride único `2*D + 4` de linha de captura Online RRR (Metal + MSL, Wave D1) |
 | `scar_qw4_drain_biorth_ring_to_uscar` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Helper único de drain Biorth -> `.uscar v2` + proteção full-store (`scar_qw4_containers.c` + C99 + Metal + CUDA, Wave D1/2B) |
-| `SCAR_QW4_SC_PRE_BLK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Tamanho de bloco `32u` tokens do pré-cálculo GQA-8 SGM de scores SCache (`scar_qw4_metal.mm` + `MSL` + Gate 27z, Wave 2G-1/2H-1) |
+| `SCAR_QW4_SC_PRE_BLK` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Tamanho de bloco `64u` tokens do pré-cálculo GQA-8 SGM de scores SCache (`scar_qw4_metal.mm` + `MSL` + Gate 27z/27ac, Wave 2G-1/2H-1/2I-1) |
 | `SCAR_QW4_SC_PRE_SGM_K_TILE` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Largura de tile `32u` chaves de `k_qw4_scache_score_precomp` GQA-8 SGM (`Metal` + `MSL`, Wave 2H-1) |
 | `SCAR_QW4_SC_RECALL_FAST_CANDS` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Capacidade SRAM `64u` do tile de compactação de candidatos e acumulação V em `k_qw4_scache_mh_recall` (`MSL`, Wave 2H-1) |
-| `scar_core_qw4_pack_sc_pre_ctrl` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Empacotador `(pre_en, sub_b_or_tblk)` nos bits `[16..22]` de `bank_ctrl_flags` (`scar_qw4_metal.mm` + Gate 27z/27aa, Wave 2G-1/2H-1) |
+| `scar_core_qw4_pack_sc_pre_ctrl` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Empacotador `(pre_en, sub_b_or_tblk)` nos bits `[16..23]` de `bank_ctrl_flags` (`scar_qw4_metal.mm` + Gate 27z/27aa/27ac, Wave 2G-1/2H-1/2I-1) |
 | `scar_core_qw4_sc_pre_ctrl_en` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `pre_en` dos bits superiores de `bank_ctrl_flags` (`MSL 6a/6b/6c`, Wave 2G-1) |
 | `scar_core_qw4_sc_pre_ctrl_sub_b` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `sub_b`/`t_blk` de `bank_ctrl_flags` (`MSL precomp/6c`, Wave 2G-1) |
 | `scar_core_qw4_sc_dirty_ring_words` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Contagem de words `uint32` do bitset dirty de slots físicos Ring (`scar_math_2e_core.inc` + `MSL 6b/6c`, Wave 2G-1) |
@@ -123,7 +123,7 @@
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
 | `SCAR_QW4_BIORTH_SPAN_MOM_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (momento causal FIR `0.65f` calibrado para horizonte longo, `1×` em `scar_core_qw4_biorth_sal_ema_f32` + Gate 37, Wave 2H-2) |
-| `SCAR_QW4_MAX_CHUNK_JOINT_SLOTS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`10280u` = `SCAR_QW4_MAX_JOINT_SLOTS + 32u`, `1×` em `k_qw4_scache_mh_recall_chunk`, Wave 2H-2) |
+| `SCAR_QW4_MAX_CHUNK_JOINT_SLOTS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`10312u` = `SCAR_QW4_MAX_JOINT_SLOTS + 64u`, `1×` em `k_qw4_scache_mh_recall_chunk`, Wave 2H-2/2I-1) |
 | `SCAR_QW4_SC_CTRL_HAS_Q_GATE` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (bit `0x10u` de `bank_ctrl_flags` para `q_stride` em `6c_chunk`, Wave 2H-2) |
 | `scar_core_qw4_bank_ctrl_has_q_gate` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (extrator `has_q_gate` de `bank_ctrl_flags`, `1×` em `k_qw4_scache_mh_recall_chunk`, Wave 2H-2) |
 | `SCAR_QW4_BIORTH_AGE_SPAN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (`1.0f - SCAR_QW4_BIORTH_AGE_FLOOR_F32 = 0.15f`, `1×` em `scar_core_qw4_biorth_age_factor_f32`, Wave 2G-2) |
@@ -138,7 +138,7 @@
 | `SCAR_QW4_DEFAULT_CLI_BIORTH_SLOTS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (padrão CLI `256u`, Wave 2D-0) |
 | `SCAR_QW4_SC_CTRL_PRE_EN_BIT` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (bit `0x00010000u` de `bank_ctrl_flags` para `pre_en`, Wave 2G-1) |
 | `SCAR_QW4_SC_CTRL_PRE_SUB_SHIFT` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (shift `17u` de `sub_b`/`t_blk` em `bank_ctrl_flags`, Wave 2G-1) |
-| `SCAR_QW4_SC_CTRL_PRE_SUB_MASK` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (máscara `0x3Fu` de `sub_b`/`t_blk` em `bank_ctrl_flags`, Wave 2G-1) |
+| `SCAR_QW4_SC_CTRL_PRE_SUB_MASK` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (máscara 7-bit `0x7Fu` de `sub_b`/`t_blk` em `[0..127]` em `bank_ctrl_flags`, Wave 2G-1/2I-1) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

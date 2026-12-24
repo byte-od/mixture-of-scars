@@ -1,6 +1,6 @@
 # Categoria C2b — `ScarRingBank`, Metadados `d_sc_meta`, `MasterCtrlRing` Cauchy–Schwarz & Poda
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C2b`** · **`87` Estado 1 + `7` Estado 2 = `94` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `C2b`** · **`88` Estado 1 + `6` Estado 2 = `94` símbolos (`0` Estado 3)**
 
 ## Categoria C2b — `ScarRingBank`, Metadados `d_sc_meta`, `MasterCtrlRing` Cauchy–Schwarz & Poda
 
@@ -46,6 +46,7 @@
 | `scar_core_qw4_pack_bank_ctrl` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Empacotador `(ring_fp16, has_tag, ring_elastic, clear_mask)` -> `ScarGpuQw4ScacheParams.bank_ctrl_flags` (`Metal` + `CUDA`, Wave 2D-2/2D-3) |
 | `scar_core_qw4_bank_ctrl_ring_fp16` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `ring_fp16` de `bank_ctrl_flags` (`MSL` + `CUDA`, Wave 2D-2) |
 | `scar_core_qw4_bank_ctrl_has_tag` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `has_tag` de `bank_ctrl_flags` (`MSL` + `CUDA`, Wave 2D-2) |
+| `scar_core_qw4_bank_ctrl_clear_mask` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Extrator `clear_mask` de `bank_ctrl_flags` (`CUDA` + `Gate 27ac`, Wave 2D-2/2I-1) |
 | `scar_core_qw4_ring_aux_birth_off` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset único de `ring_birth` dentro de `ring_aux` (`Metal` + `MSL` + `CUDA`, Wave 2D-2) |
 | `scar_core_qw4_ring_aux_tag_off` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset único de `ring_tag` dentro de `ring_aux` (`Metal` + `MSL` + `CUDA`, Wave 2D-2) |
 | `scar_core_qw4_ring_aux_kvexp_off` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Offset único de `ring_kv_exp` dentro de `ring_aux` (`Metal` + `MSL` + `CUDA`, Wave 2D-2) |
@@ -102,7 +103,6 @@
 | `SCAR_QW4_REACTIVE_MAX_PEN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (teto `8.0f` de penalidade reativa, `1×` em `scar_qw4_reactive_pen_f32`, Wave 2D-3) |
 | `SCAR_QW4_SC_META_BSPEC_PAD_OFF` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (offset `3u` de `pad0` no espelho `bank_spec` de `d_sc_meta`) |
 | `SCAR_QW4_ROUTE_KNOWN_MASK` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (máscara `0xC7u` de bits válidos em `route_ids[]`, `1×` em `scar_qw4_validate_route_step`, Wave 2D-2) |
-| `scar_core_qw4_bank_ctrl_clear_mask` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (extrator `clear_mask` de `bank_ctrl_flags`, `1×` em `k_qw4_scache_bank_clear` CUDA, Wave 2D-2) |
 | `scar_core_qw4_pack_samp_cycle_meta` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (empacotador `(rpos, cyc_period)` em `ScarGpuQw4SampleParams.cycle_meta`, `1×` em `scar_qw4_init_gpu_sample_params`, Wave 2D-3) |
 | `SCAR_CS_PRUNE_MARGIN_F32` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (margem absoluta `1e-3f` em `scar_core_tsallis15_can_prune_f32`, Wave 2D-4) |
 

@@ -10060,7 +10060,7 @@ int main(void) {
                         }
 
                         /* Gate 27z (Wave 2G-1): Exact GPU Speedup Verification:
-                         *   (27z-1) ring_len=4 multi-overwrite inside SCAR_QW4_SC_PRE_BLK=32 + Biorth + ring_fp16=1 + ring_elastic=0
+                         *   (27z-1) ring_len=4 multi-overwrite inside SCAR_QW4_SC_PRE_BLK + Biorth + ring_fp16=1 + ring_elastic=0
                          *           + SCARQW4S snapshot round-trip + delta_bytes==0
                          *   (27z-2) ring_len=48 multi-bank (nb=4, FREEZE_ONCE spill, parallel elastic, kb=8 Biorth, ring_fp16=1)
                          *           hier_prune=0 (precomp+dirty-bitset) vs hier_prune=1 (live) -> 0.0-ULP memcmp==0 + CPU parity
@@ -10075,7 +10075,7 @@ int main(void) {
                             const uint32_t v2g1 = i2g1.vocab_size;
                             bool ok_z1 = false, ok_z2 = false, ok_z3 = false;
 
-                            /* 27z-1: ring_len=4 multi-overwrite inside BLK=32 + ring_fp16=1 + ring_elastic=0 + SCARQW4S round-trip */
+                            /* 27z-1: ring_len=4 multi-overwrite inside SCAR_QW4_SC_PRE_BLK + ring_fp16=1 + ring_elastic=0 + SCARQW4S round-trip */
                             {
                                 ScarQw4EngineConfig cz1 = cfg27;
                                 cz1.ring_len       = 4u;
@@ -10764,17 +10764,17 @@ int main(void) {
                         }
 
                         /* Gate 27ab (Wave 2H-2 / Stage A-2):
-                         *   (27ab-1) Chunked Parallel SCache T_chunk=32 + BIORTH_FP16 + kb=128 (pre-evict parity, post-evict vs C99, SCARQW4S v2 round-trip)
+                         *   (27ab-1) Chunked Parallel SCache T_chunk=64 + BIORTH_FP16 + kb=128 (pre-evict parity, post-evict vs C99, SCARQW4S v2 round-trip)
                          *   (27ab-2) Direct k_qw4_scache_mh_recall_chunk at n_tot=6148 > 4352 (2-pass active-set filter + zero-write cold Law-7 2^E + tie overflow)
                          *   (27ab-3) Direct bucket-parallel k_qw4_scache_mh_biorth_update Grid=(n_kv,16,1) concurrent atomic CAS d_drain_meta + BIORTH_FP16 */
                         bool wave2h2_ok = false;
                         {
                             bool ok_ab1 = false, ok_ab2 = false, ok_ab3 = false;
-                            /* 27ab-1: End-to-end Chunked T_chunk=32 + BIORTH_FP16 + kb=128 + SCARQW4S v2 round-trip */
+                            /* 27ab-1: End-to-end Chunked T_chunk=64 + BIORTH_FP16 + kb=128 + SCARQW4S v2 round-trip */
                             {
                                 ScarQw4EngineConfig cab;
                                 scar_qw4_default_engine_config(&cab);
-                                cab.ring_len       = 128u;
+                                cab.ring_len       = 256u;
                                 cab.sink_len       = 4u;
                                 cab.biorth_slots   = 512u;
                                 cab.biorth_buckets = 128u;
@@ -10791,9 +10791,9 @@ int main(void) {
                                     ScarQw4ModelInfo info_ab = {};
                                     bool pre_ok = (scar_qw4_metal_get_info(m_chk, &info_ab) == 0 && info_ab.biorth_fp16 == 1u && info_ab.vocab_size > 0u);
                                     const uint32_t Vab = pre_ok ? info_ab.vocab_size : 1u;
-                                    std::vector<uint32_t> toks_pre(64u), toks_post(160u);
+                                    std::vector<uint32_t> toks_pre(64u), toks_post(320u);
                                     for (uint32_t i = 0u; i < 64u; ++i)  toks_pre[i]  = (i * 11u + 3u) % Vab;
-                                    for (uint32_t i = 0u; i < 160u; ++i) toks_post[i] = (i * 17u + 5u) % Vab;
+                                    for (uint32_t i = 0u; i < 320u; ++i) toks_post[i] = (i * 17u + 5u) % Vab;
                                     std::vector<float> lg_s(Vab, 0.0f), lg_c(Vab, 0.0f), lg_cpu(Vab, 0.0f), lg_r1(Vab, 0.0f), lg_r2(Vab, 0.0f);
                                     ScarQw4StepMetrics ms = {}, mc = {}, mr1 = {}, mr2 = {};
                                     for (uint32_t i = 0u; i < 64u && pre_ok; ++i) {
@@ -10811,10 +10811,10 @@ int main(void) {
                                         pre_ok = false;
                                     }
                                     bool post_ok = pre_ok;
-                                    for (uint32_t i = 0u; i < 160u && post_ok; ++i) {
-                                        if (scar_qw4_cpu_step_token(c_ref, toks_post[i], (i + 1u == 160u) ? lg_cpu.data() : nullptr, &ms) != 0) post_ok = false;
+                                    for (uint32_t i = 0u; i < 320u && post_ok; ++i) {
+                                        if (scar_qw4_cpu_step_token(c_ref, toks_post[i], (i + 1u == 320u) ? lg_cpu.data() : nullptr, &ms) != 0) post_ok = false;
                                     }
-                                    if (post_ok && scar_qw4_metal_prefill_tokens(m_chk, toks_post.data(), 160u, 0u, lg_c.data(), &mc) == 0 && mc.delta_bytes == 0) {
+                                    if (post_ok && scar_qw4_metal_prefill_tokens(m_chk, toks_post.data(), 320u, 0u, lg_c.data(), &mc) == 0 && mc.delta_bytes == 0) {
                                         double dot_v = 0.0, na = 0.0, nb2 = 0.0;
                                         for (uint32_t v = 0u; v < Vab; ++v) {
                                             if (!scar_isfinite_f32(lg_c[v])) { post_ok = false; break; }
@@ -11136,11 +11136,279 @@ int main(void) {
                             }
                         }
 
-                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok && wavel1_ok && wavea1_ok && waveb1_ok && waveb2_ok && waveb3_ok && waved1_ok && wave2d0_ok && wave2d2_ok && wave2d3_ok && wave2d4_ok && wave2e2_ok && wave2e3_ok && wave2f1_ok && wave2f2_ok && wave2f3_ok && wave2g1_ok && wave2h1_ok && wave2h2_ok);
+                        /* Gate 27ac (Wave 2I-1):
+                         *   - bank_ctrl_flags 7-bit t_cnt=64 + CHUNK_BIT roundtrip
+                         *   - Direct k_qw4_scache_score_precomp (6p):
+                         *     (ac1) hd=48 non-mult-32 cached (k_cnt < 32), mixed Ring-FP16 + Biorth-FP32 boundary tile
+                         *     (ac2) hd=288 > 256 streaming (Q_M=64 -> q0=0 & q0=32, both FP16 & FP32 K)
+                         *     (ac3) Law-7 adversarial FP16 K subnormals (0x0001, [0x6C00, 0x0001]),
+                         *           AGX-FTZ sentinel underflow (Q=[1e20,1e-20] vs K=[0,0x0001] @ k_exp=+90),
+                         *           subnormal Q (Q=[2^-101, 2^-127] vs K=[2^-12, 8192]), and NaN/Inf/-0.0h FP16 K */
+                        bool wave2i1_ok = false;
+                        @autoreleasepool {
+                            uint32_t cf64 = scar_core_qw4_pack_bank_ctrl(1, 0, 1, 0x5Au) |
+                                            SCAR_QW4_SC_CTRL_BIORTH_FP16 | SCAR_QW4_SC_CTRL_CHUNK_BIT |
+                                            scar_core_qw4_pack_sc_pre_ctrl(1, SCAR_QW4_SC_PRE_BLK);
+                            bool ok_cf = (scar_core_qw4_sc_pre_ctrl_en(cf64) == 1 &&
+                                          scar_core_qw4_sc_pre_ctrl_sub_b(cf64) == SCAR_QW4_SC_PRE_BLK &&
+                                          scar_core_qw4_sc_pre_ctrl_chunk(cf64) == 1 &&
+                                          scar_core_qw4_bank_ctrl_clear_mask(cf64) == 0x5Au &&
+                                          scar_core_qw4_bank_ctrl_biorth_fp16(cf64) == 1);
+                            bool ok_ac1 = false, ok_ac2 = false, ok_ac3 = false;
+                            id<MTLDevice> dev_ac = MTLCreateSystemDefaultDevice();
+                            id<MTLCommandQueue> q_ac = (dev_ac != nil) ? [dev_ac newCommandQueue] : nil;
+                            NSArray<NSString*>* req_ac = @[@"k_qw4_scache_score_precomp"];
+                            id<MTLLibrary> lib_ac = (dev_ac != nil) ? scar_metal_load_library_common(
+                                dev_ac, (const void*)&scar_metal_engine_load_zero_copy, "Gate27ac", req_ac) : nil;
+                            id<MTLComputePipelineState> p_6p = (lib_ac != nil)
+                                ? scar_metal_make_pso_common(dev_ac, lib_ac, "k_qw4_scache_score_precomp", "Gate27ac") : nil;
+
+                            auto run_6p_case = [&](uint32_t hd, uint32_t rl, uint32_t bmax, uint32_t t_blk, uint32_t n_q,
+                                                   int r_fp16, int b_fp16,
+                                                   const std::vector<float>& q_in,
+                                                   const std::vector<uint16_t>& rk16, const std::vector<float>& rk32, const std::vector<int>& r_kexp,
+                                                   const std::vector<uint16_t>& bk16, const std::vector<float>& bk32, const std::vector<int>& b_kexp,
+                                                   const std::vector<uint32_t>& b_knorm,
+                                                   std::vector<float>& out_scores) -> bool {
+                                if (q_ac == nil || p_6p == nil) return false;
+                                const uint32_t n_kv = 1u, kb = 1u, sink_len = 0u;
+                                const uint32_t slot_stride = rl + bmax + sink_len;
+                                const uint32_t meta_u32 = scar_core_qw4_sc_meta_len_ex(n_kv, 1u, kb);
+                                const uint32_t aux_rows = scar_core_qw4_ring_aux_rows(n_kv, 0, 0, r_fp16);
+                                const uint32_t kvexp_off = scar_core_qw4_ring_aux_kvexp_off(n_kv, rl, 0, 0);
+                                const uint32_t bkn_u32 = scar_core_qw4_biorth_knorm_words(n_kv, bmax, b_fp16);
+                                const uint32_t dwords  = scar_core_qw4_sc_dirty_log_words(rl, n_kv, bmax);
+                                MTLResourceOptions shr = MTLResourceStorageModeShared;
+                                id<MTLBuffer> b_q    = [dev_ac newBufferWithLength:q_in.size() * 4u options:shr];
+                                id<MTLBuffer> b_rk   = [dev_ac newBufferWithLength:std::max<size_t>(64u, (size_t)rl * hd * (r_fp16 ? 2u : 4u)) options:shr];
+                                id<MTLBuffer> b_bk   = [dev_ac newBufferWithLength:std::max<size_t>(64u, (size_t)bmax * hd * (b_fp16 ? 2u : 4u)) options:shr];
+                                id<MTLBuffer> b_meta = [dev_ac newBufferWithLength:meta_u32 * 4u options:shr];
+                                id<MTLBuffer> b_ra   = [dev_ac newBufferWithLength:std::max<size_t>(64u, (size_t)aux_rows * rl * 4u) options:shr];
+                                id<MTLBuffer> b_pre  = [dev_ac newBufferWithLength:(size_t)(t_blk + 1u) * n_q * slot_stride * 4u options:shr];
+                                id<MTLBuffer> b_dl   = [dev_ac newBufferWithLength:std::max<size_t>(64u, (size_t)dwords * 4u) options:shr];
+                                id<MTLBuffer> b_bkn  = [dev_ac newBufferWithLength:std::max<size_t>(64u, (size_t)bkn_u32 * 4u) options:shr];
+                                if (!b_q || !b_rk || !b_bk || !b_meta || !b_ra || !b_pre || !b_dl || !b_bkn) return false;
+                                memcpy([b_q contents], q_in.data(), q_in.size() * 4u);
+                                memset([b_rk contents], 0, [b_rk length]);
+                                memset([b_bk contents], 0, [b_bk length]);
+                                memset([b_meta contents], 0, [b_meta length]);
+                                memset([b_ra contents], 0, [b_ra length]);
+                                memset([b_pre contents], 0, [b_pre length]);
+                                memset([b_dl contents], 0xFF, [b_dl length]);
+                                memset([b_bkn contents], 0, [b_bkn length]);
+                                if (r_fp16 && !rk16.empty()) memcpy([b_rk contents], rk16.data(), rk16.size() * 2u);
+                                if (!r_fp16 && !rk32.empty()) memcpy([b_rk contents], rk32.data(), rk32.size() * 4u);
+                                if (b_fp16 && !bk16.empty()) memcpy([b_bk contents], bk16.data(), bk16.size() * 2u);
+                                if (!b_fp16 && !bk32.empty()) memcpy([b_bk contents], bk32.data(), bk32.size() * 4u);
+                                uint32_t* mp = static_cast<uint32_t*>([b_meta contents]);
+                                mp[0] = 0u; mp[1] = rl; mp[2] = 0u;
+                                mp[scar_core_qw4_sc_meta_kv_off(0u, 0u, kb) + SCAR_QW4_SC_META_KV_BCNT_OFF] = bmax;
+                                if (r_fp16) {
+                                    uint32_t* rap = static_cast<uint32_t*>([b_ra contents]);
+                                    for (uint32_t s = 0u; s < rl; ++s) {
+                                        rap[kvexp_off + s] = scar_core_qw4_ring_fp16_pack_exp_u32(r_kexp[s], 0);
+                                    }
+                                }
+                                uint32_t* bknp = static_cast<uint32_t*>([b_bkn contents]);
+                                for (uint32_t m = 0u; m < bmax; ++m) bknp[m] = b_knorm[m];
+                                if (b_fp16) {
+                                    uint32_t* bkep = bknp + scar_core_qw4_biorth_bkvexp_off(n_kv, bmax);
+                                    for (uint32_t m = 0u; m < bmax; ++m) bkep[m] = scar_core_qw4_ring_fp16_pack_exp_u32(b_kexp[m], 0);
+                                }
+                                ScarGpuQw4ScacheParams sp = {};
+                                sp.d_model = hd; sp.h_kv_sub = 1u; sp.q_in_dim = n_q * hd; sp.kv_in_dim = hd;
+                                sp.ring_len = rl; sp.biorth_slots = bmax; sp.sub_d = hd; sp.head_dim = hd;
+                                sp.n_q_heads = n_q; sp.n_kv_heads = n_kv; sp.ring_beta = 1.0f;
+                                sp.bank_cfg = scar_core_qw4_pack_bank_cfg(1u, 0u, 0xFFu, kb);
+                                sp.bank_ctrl_flags = scar_core_qw4_pack_bank_ctrl(r_fp16, 0, 0, 0u) |
+                                                     (b_fp16 ? (uint32_t)SCAR_QW4_SC_CTRL_BIORTH_FP16 : 0u) |
+                                                     scar_core_qw4_pack_sc_pre_ctrl(1, t_blk);
+                                NSUInteger k_tiles = ((NSUInteger)rl + (NSUInteger)bmax + (NSUInteger)SCAR_QW4_SC_PRE_SGM_K_TILE - 1u) /
+                                                     (NSUInteger)SCAR_QW4_SC_PRE_SGM_K_TILE;
+                                id<MTLCommandBuffer> cb = [q_ac commandBuffer];
+                                id<MTLComputeCommandEncoder> ec = (cb != nil) ? [cb computeCommandEncoder] : nil;
+                                if (cb == nil || ec == nil) return false;
+                                [ec setComputePipelineState:p_6p];
+                                [ec setBytes:&sp length:sizeof(sp) atIndex:0];
+                                [ec setBuffer:b_q    offset:0 atIndex:1];
+                                [ec setBuffer:b_rk   offset:0 atIndex:2];
+                                [ec setBuffer:b_bk   offset:0 atIndex:3];
+                                [ec setBuffer:b_meta offset:0 atIndex:4];
+                                [ec setBuffer:b_ra   offset:0 atIndex:5];
+                                [ec setBuffer:b_pre  offset:0 atIndex:6];
+                                [ec setBuffer:b_dl   offset:0 atIndex:7];
+                                [ec setBuffer:b_bkn  offset:0 atIndex:8];
+                                [ec dispatchThreadgroups:MTLSizeMake(n_kv, k_tiles, 1) threadsPerThreadgroup:MTLSizeMake(128u, 1, 1)];
+                                [ec endEncoding];
+                                if (scar_metal_commit_and_wait_common(cb, -1) != 0) return false;
+                                out_scores.resize((size_t)t_blk * n_q * slot_stride);
+                                memcpy(out_scores.data(), [b_pre contents], out_scores.size() * 4u);
+                                return true;
+                            };
+
+                            /* ac1: hd=48 (non-mult-32 tail) cached + mixed Ring-FP16 (17) + Biorth-FP32 (9) -> k_cnt=26 < 32 */
+                            if (ok_cf && p_6p != nil) {
+                                const uint32_t hd = 48u, rl = 17u, bmax = 9u, t_blk = 64u, n_q = 2u;
+                                std::vector<float> q_in((size_t)t_blk * n_q * hd);
+                                for (size_t i = 0u; i < q_in.size(); ++i) q_in[i] = 0.25f * sinf((float)(i + 1u) * 0.37f);
+                                std::vector<uint16_t> rk16((size_t)rl * hd), bk16;
+                                std::vector<float> rk32, bk32((size_t)bmax * hd);
+                                std::vector<int> r_kexp(rl, 0), b_kexp(bmax, 0);
+                                std::vector<uint32_t> b_knorm(bmax, scar_core_qw4_knorm_pack_u32(1.5f, 0));
+                                for (uint32_t s = 0u; s < rl; ++s) {
+                                    float am = 0.0f;
+                                    for (uint32_t c = 0u; c < hd; ++c) {
+                                        float v = 0.5f * cosf((float)(s * hd + c + 3u) * 0.29f);
+                                        if (fabsf(v) > am) am = fabsf(v);
+                                    }
+                                    int ke = scar_core_qw4_ring_fp16_exp_from_amax_u32(scar_f32_to_bits(am));
+                                    r_kexp[s] = ke;
+                                    for (uint32_t c = 0u; c < hd; ++c) {
+                                        float v = 0.5f * cosf((float)(s * hd + c + 3u) * 0.29f);
+                                        rk16[s * hd + c] = (uint16_t)scar_core_qw4_ring_fp16_encode_elem_u16(v, ke);
+                                    }
+                                }
+                                for (uint32_t m = 0u; m < bmax; ++m) {
+                                    for (uint32_t c = 0u; c < hd; ++c) bk32[m * hd + c] = 0.3f * sinf((float)(m * hd + c + 7u) * 0.41f);
+                                }
+                                std::vector<float> sc;
+                                if (run_6p_case(hd, rl, bmax, t_blk, n_q, 1, 0, q_in, rk16, rk32, r_kexp, bk16, bk32, b_kexp, b_knorm, sc)) {
+                                    const double isd = 1.0 / sqrt((double)hd);
+                                    ok_ac1 = true;
+                                    for (uint32_t sb = 0u; sb < t_blk && ok_ac1; ++sb) {
+                                        for (uint32_t hq = 0u; hq < n_q && ok_ac1; ++hq) {
+                                            const float* qp = &q_in[(sb * n_q + hq) * hd];
+                                            const float* sp_row = &sc[(sb * n_q + hq) * (rl + bmax)];
+                                            for (uint32_t s = 0u; s < rl; ++s) {
+                                                double dot = 0.0;
+                                                for (uint32_t c = 0u; c < hd; ++c) {
+                                                    dot += (double)qp[c] * (double)scar_core_qw4_ring_fp16_decode_elem_f32(rk16[s * hd + c], r_kexp[s]);
+                                                }
+                                                float ref = (float)(dot * isd);
+                                                if (!scar_isfinite_f32(sp_row[s]) || fabsf(sp_row[s] - ref) > 5.0e-3f) { ok_ac1 = false; break; }
+                                            }
+                                            for (uint32_t m = 0u; m < bmax && ok_ac1; ++m) {
+                                                double dot = 0.0;
+                                                for (uint32_t c = 0u; c < hd; ++c) dot += (double)qp[c] * (double)bk32[m * hd + c];
+                                                float ref = (float)(dot * 1.5 * isd);
+                                                if (!scar_isfinite_f32(sp_row[rl + m]) || fabsf(sp_row[rl + m] - ref) > 5.0e-3f) { ok_ac1 = false; break; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            /* ac2: hd=288 > 256 streaming path across q0=0 & q0=32 (Q_M=64) with mixed Ring-FP16 + Biorth-FP32 */
+                            if (ok_ac1) {
+                                const uint32_t hd = 288u, rl = 8u, bmax = 8u, t_blk = 32u, n_q = 2u;
+                                std::vector<float> q_in((size_t)t_blk * n_q * hd);
+                                for (size_t i = 0u; i < q_in.size(); ++i) q_in[i] = 0.2f * cosf((float)(i + 5u) * 0.19f);
+                                std::vector<uint16_t> rk16((size_t)rl * hd), bk16;
+                                std::vector<float> rk32, bk32((size_t)bmax * hd);
+                                std::vector<int> r_kexp(rl, -13), b_kexp(bmax, 0);
+                                std::vector<uint32_t> b_knorm(bmax, scar_core_qw4_knorm_pack_u32(1.0f, 0));
+                                for (uint32_t s = 0u; s < rl; ++s) {
+                                    for (uint32_t c = 0u; c < hd; ++c) {
+                                        rk16[s * hd + c] = (uint16_t)scar_core_qw4_ring_fp16_encode_elem_u16(0.4f * sinf((float)(s * hd + c + 1u) * 0.17f), -13);
+                                    }
+                                }
+                                for (uint32_t m = 0u; m < bmax; ++m) {
+                                    for (uint32_t c = 0u; c < hd; ++c) bk32[m * hd + c] = 0.25f * cosf((float)(m * hd + c + 11u) * 0.23f);
+                                }
+                                std::vector<float> sc;
+                                if (run_6p_case(hd, rl, bmax, t_blk, n_q, 1, 0, q_in, rk16, rk32, r_kexp, bk16, bk32, b_kexp, b_knorm, sc)) {
+                                    const double isd = 1.0 / sqrt((double)hd);
+                                    ok_ac2 = true;
+                                    for (uint32_t sb : {0u, 15u, 16u, 31u}) {
+                                        for (uint32_t hq = 0u; hq < n_q && ok_ac2; ++hq) {
+                                            const float* qp = &q_in[(sb * n_q + hq) * hd];
+                                            const float* sp_row = &sc[(sb * n_q + hq) * (rl + bmax)];
+                                            for (uint32_t s = 0u; s < rl; ++s) {
+                                                double dot = 0.0;
+                                                for (uint32_t c = 0u; c < hd; ++c) {
+                                                    dot += (double)qp[c] * (double)scar_core_qw4_ring_fp16_decode_elem_f32(rk16[s * hd + c], -13);
+                                                }
+                                                float ref = (float)(dot * isd);
+                                                if (!scar_isfinite_f32(sp_row[s]) || fabsf(sp_row[s] - ref) > 1.0e-2f) { ok_ac2 = false; break; }
+                                            }
+                                            for (uint32_t m = 0u; m < bmax && ok_ac2; ++m) {
+                                                double dot = 0.0;
+                                                for (uint32_t c = 0u; c < hd; ++c) dot += (double)qp[c] * (double)bk32[m * hd + c];
+                                                float ref = (float)(dot * isd);
+                                                if (!scar_isfinite_f32(sp_row[rl + m]) || fabsf(sp_row[rl + m] - ref) > 1.0e-2f) { ok_ac2 = false; break; }
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            /* ac3: Law-7 adversarial FP16 K subnormals + AGX-FTZ sentinel (2^-120 * 2^-24) + subnormal Q + NaN/Inf/-0.0h */
+                            if (ok_ac2) {
+                                const uint32_t hd = 32u, rl = 5u, bmax = 1u, t_blk = 4u, n_q = 1u;
+                                std::vector<float> q_in((size_t)t_blk * hd, 0.0f);
+                                /* sb=0: q = [1, 0] (tests pure subnormal K=0x0001 & NaN/Inf/-0.0h K) */
+                                q_in[0 * hd + 0] = 1.0f;
+                                /* sb=1: q = [0, 1] (tests [0x6C00, 0x0001] subnormal-only active lane) */
+                                q_in[1 * hd + 1] = 1.0f;
+                                /* sb=2: q = [1e20, 1e-20] (triggers s_q_sub=2^-120 vs K=[0, 0x0001] @ k_exp=+90) */
+                                q_in[2 * hd + 0] = 1.0e20f;
+                                q_in[2 * hd + 1] = 1.0e-20f;
+                                /* sb=3: q = [2^-101, 2^-127] (subnormal Q lane vs K=[2^-12, 8192]) */
+                                q_in[3 * hd + 0] = ldexpf(1.0f, -101);
+                                q_in[3 * hd + 1] = ldexpf(1.0f, -127);
+
+                                std::vector<uint16_t> rk16((size_t)rl * hd, 0u), bk16((size_t)bmax * hd, 0u);
+                                std::vector<float> rk32, bk32;
+                                std::vector<int> r_kexp = {24, 24, 90, 0, 0}, b_kexp = {0};
+                                std::vector<uint32_t> b_knorm = {scar_core_qw4_knorm_pack_u32(1.0f, 0)};
+                                /* slot 0: pure subnormal [0x0001 (2^-24), 0] with k_exp=+24 -> effective 1.0 */
+                                rk16[0 * hd + 0] = 0x0001u;
+                                /* slot 1: mixed [0x6C00 (4096), 0x0001 (2^-24)] with k_exp=+24 */
+                                rk16[1 * hd + 0] = 0x6C00u;
+                                rk16[1 * hd + 1] = 0x0001u;
+                                /* slot 2: [0, 0x0001 (2^-24)] with k_exp=+90 -> q[2]*k = 1e-20 * 2^66 = 0.73786976 */
+                                rk16[2 * hd + 1] = 0x0001u;
+                                /* slot 3: [0x0C00 (2^-12), 0x7000 (8192)] with k_exp=0 -> q[3]*k = 2^-113 + 2^-114 = 1.5*2^-114 */
+                                rk16[3 * hd + 0] = 0x0C00u;
+                                rk16[3 * hd + 1] = 0x7000u;
+                                /* slot 4: [0x7C00 (+Inf), 0x7E00 (NaN), 0x8000 (-0.0h), 0xFC00 (-Inf)] -> exact 0.0f */
+                                rk16[4 * hd + 0] = 0x7C00u;
+                                rk16[4 * hd + 1] = 0x7E00u;
+                                rk16[4 * hd + 2] = 0x8000u;
+                                rk16[4 * hd + 3] = 0xFC00u;
+
+                                std::vector<float> sc;
+                                if (run_6p_case(hd, rl, bmax, t_blk, n_q, 1, 1, q_in, rk16, rk32, r_kexp, bk16, bk32, b_kexp, b_knorm, sc)) {
+                                    const uint32_t stride = rl + bmax;
+                                    const float isd = 1.0f / sqrtf((float)hd);
+                                    const float exp0 = 1.0f * isd;
+                                    const float exp1 = 1.0f * isd;
+                                    const float exp2 = (float)(1.0e-20 * ldexp(1.0, 66) * (double)isd);
+                                    const float exp3 = (float)((ldexp(1.0, -113) + ldexp(1.0, -114)) * (double)isd);
+                                    float g0 = sc[0 * stride + 0];
+                                    float g1 = sc[1 * stride + 1];
+                                    float g2 = sc[2 * stride + 2];
+                                    float g3 = sc[3 * stride + 3];
+                                    float g4 = sc[0 * stride + 4];
+                                    ok_ac3 = (scar_isfinite_f32(g0) && fabsf(g0 - exp0) <= 1.0e-4f * exp0 &&
+                                              scar_isfinite_f32(g1) && fabsf(g1 - exp1) <= 1.0e-4f * exp1 &&
+                                              scar_isfinite_f32(g2) && fabsf(g2 - exp2) <= 1.0e-3f * exp2 &&
+                                              scar_isfinite_f32(g3) && fabsf(g3 - exp3) <= 1.0e-3f * exp3 &&
+                                              g4 == 0.0f);
+                                }
+                            }
+                            wave2i1_ok = (ok_cf && ok_ac1 && ok_ac2 && ok_ac3);
+                            if (!wave2i1_ok) {
+                                fprintf(stderr, "  [Gate 27ac Wave 2I-1 Metal detail] cf=%d ac1=%d ac2=%d ac3=%d\n",
+                                        ok_cf?1:0, ok_ac1?1:0, ok_ac2?1:0, ok_ac3?1:0);
+                            }
+                        }
+
+                        ok_27c = (wipe_ok && vac_ok && al_ok && fhc_ok && r512_clr_ok && lru_ok && waveb_ok && wavec_ok && waveq_ok && wavet2_ok && wavel1_ok && wavea1_ok && waveb1_ok && waveb2_ok && waveb3_ok && waved1_ok && wave2d0_ok && wave2d2_ok && wave2d3_ok && wave2d4_ok && wave2e2_ok && wave2e3_ok && wave2f1_ok && wave2f2_ok && wave2f3_ok && wave2g1_ok && wave2h1_ok && wave2h2_ok && wave2i1_ok);
                         if (!ok_27c) {
-                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d wavel1=%d wavea1=%d waveb1=%d waveb2=%d waveb3=%d waved1=%d wave2d0=%d wave2d2=%d wave2d3=%d wave2d4=%d wave2e2=%d wave2e3=%d wave2f1=%d wave2f2=%d wave2f3=%d wave2g1=%d wave2h1=%d wave2h2=%d\n",
+                            fprintf(stderr, "  [Gate 27c detail] wipe=%d vac=%d al=%d fhc=%d r512=%d lru=%d waveb=%d wavec=%d waveq=%d wavet2=%d wavel1=%d wavea1=%d waveb1=%d waveb2=%d waveb3=%d waved1=%d wave2d0=%d wave2d2=%d wave2d3=%d wave2d4=%d wave2e2=%d wave2e3=%d wave2f1=%d wave2f2=%d wave2f3=%d wave2g1=%d wave2h1=%d wave2h2=%d wave2i1=%d\n",
                                     wipe_ok?1:0, vac_ok?1:0, al_ok?1:0, fhc_ok?1:0, r512_clr_ok?1:0,
-                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0, wavel1_ok?1:0, wavea1_ok?1:0, waveb1_ok?1:0, waveb2_ok?1:0, waveb3_ok?1:0, waved1_ok?1:0, wave2d0_ok?1:0, wave2d2_ok?1:0, wave2d3_ok?1:0, wave2d4_ok?1:0, wave2e2_ok?1:0, wave2e3_ok?1:0, wave2f1_ok?1:0, wave2f2_ok?1:0, wave2f3_ok?1:0, wave2g1_ok?1:0, wave2h1_ok?1:0, wave2h2_ok?1:0);
+                                    lru_ok?1:0, waveb_ok?1:0, wavec_ok?1:0, waveq_ok?1:0, wavet2_ok?1:0, wavel1_ok?1:0, wavea1_ok?1:0, waveb1_ok?1:0, waveb2_ok?1:0, waveb3_ok?1:0, waved1_ok?1:0, wave2d0_ok?1:0, wave2d2_ok?1:0, wave2d3_ok?1:0, wave2d4_ok?1:0, wave2e2_ok?1:0, wave2e3_ok?1:0, wave2f1_ok?1:0, wave2f2_ok?1:0, wave2f3_ok?1:0, wave2g1_ok?1:0, wave2h1_ok?1:0, wave2h2_ok?1:0, wave2i1_ok?1:0);
                         }
                     }
                     if (m27) scar_qw4_metal_close(m27);

@@ -3298,14 +3298,14 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_bank_ctrl_clear_mask(SCAR_M2E_U32 bank_ct
     return (bank_ctrl_flags >> (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_CLEAR_SHIFT) & (SCAR_M2E_U32)0xFFu;
 }
 
-/* Wave 2G-1/2H-1/2H-2 DRY: Upper bits [16..23] of ScarGpuQw4ScacheParams.bank_ctrl_flags for T_blk<=32 score precompute & chunked SCache
- * (0 ABI struct growth: bit 16 = pre_en, bits [17..22] = sub_b / t_blk in [0..63], bit 23 = chunk_en). */
-#define SCAR_QW4_SC_PRE_BLK                 32u
+/* Wave 2G-1/2H-1/2H-2/2I-1 DRY: Upper bits [16..24] of ScarGpuQw4ScacheParams.bank_ctrl_flags for T_blk<=64 score precompute & chunked SCache
+ * (0 ABI struct growth: bit 16 = pre_en, bits [17..23] = sub_b / t_blk in [0..127], bit 24 = chunk_en). */
+#define SCAR_QW4_SC_PRE_BLK                 64u
 #define SCAR_QW4_MAX_CHUNK_JOINT_SLOTS      (SCAR_QW4_MAX_JOINT_SLOTS + SCAR_QW4_SC_PRE_BLK)
 #define SCAR_QW4_SC_CTRL_PRE_EN_BIT         0x00010000u
 #define SCAR_QW4_SC_CTRL_PRE_SUB_SHIFT      17u
-#define SCAR_QW4_SC_CTRL_PRE_SUB_MASK       0x3Fu
-#define SCAR_QW4_SC_CTRL_CHUNK_BIT          0x00800000u
+#define SCAR_QW4_SC_CTRL_PRE_SUB_MASK       0x7Fu
+#define SCAR_QW4_SC_CTRL_CHUNK_BIT          0x01000000u
 
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_pack_sc_pre_ctrl(
     int pre_en,
@@ -3383,7 +3383,7 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_work_sc_chunk_off(
     return scar_core_qw4_work_sc_dl_off(d_model, kv_out, n_kv) + n_kv * kb * b_sub * b_sub;
 }
 
-/* Wave 2G-1 DRY: Exact dirty-slot bitset word counts for T_blk<=32 score precompute
+/* Wave 2G-1/2I-1 DRY: Exact dirty-slot bitset word counts for T_blk<=64 score precompute
  * Layout: [0..ring_words-1] = physical ring slots; [ring_words + hkv*biorth_words ..] = physical biorth slots. */
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_sc_dirty_ring_words(SCAR_M2E_U32 rl) {
     return (rl + (SCAR_M2E_U32)31u) >> (SCAR_M2E_U32)5u;

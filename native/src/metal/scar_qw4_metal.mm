@@ -6112,7 +6112,7 @@ static void qw4_metal_encode_layer_attn_batch(
 
             qw4_encode_block_gemm(eng, enc, ly.dn_out_proj, eng->d_work_a, 0u, eng->d_sub_out, 0u, B_m, D);
         } else {
-            /* Transplanted Sovereign Native GQA SCache MH O(1): batched Q/K/V/O GEMMs + hoisted Q/K norm + T_blk<=32 exact score precomp */
+            /* Transplanted Sovereign Native GQA SCache MH O(1): batched Q/K/V/O GEMMs + hoisted Q/K norm + T_blk<=64 exact score precomp */
             const uint32_t q_stride = (ly.qsa_has_gate != 0u) ? (2u * ly.qsa_o_in) : ly.qsa_o_in;
             if (ly.qsa_has_gate != 0u) {
                 qw4_encode_block_gemm(eng, enc, ly.qsa_q, norm_in, norm_in_off, eng->d_work_e, 0u, B_m, q_stride);
@@ -6167,10 +6167,12 @@ static void qw4_metal_encode_layer_attn_batch(
                     (NSUInteger)SCAR_QW4_SC_PRE_SGM_K_TILE);
             const NSUInteger qprep_tg   = scar_metal_clamped_tg_256(eng->pso_elem_op);
             uint32_t b_cap_eff = eng->cfg.ring_len;
+            bool wb_non_freeze = (wb != 0u);
             if (nb >= 2u && wb < nb) {
                 b_cap_eff = eng->cfg.ring_banks[wb].cap;
                 if ((eng->cfg.ring_banks[wb].policy_flags & SCAR_QW4_BANK_FREEZE_ONCE) != 0u) {
                     b_cap_eff = std::min(b_cap_eff, eng->cfg.ring_banks[0].cap);
+                    wb_non_freeze = false;
                 }
             }
 
@@ -6181,11 +6183,12 @@ static void qw4_metal_encode_layer_attn_batch(
                                      (eng->d_sc_pre_scores != nil) && (eng->d_sc_dirty_log != nil) &&
                                      (ly.qsa_hd <= SCAR_QW4_MAX_HEAD_DIM) && (pre_tg >= 32u) &&
                                      (ly.qsa_n_kv > 0u) && ((ly.qsa_n_q % ly.qsa_n_kv) == 0u);
-                const bool chunk_win_safe = (wb != 0u) ||
+                const bool chunk_win_safe = wb_non_freeze ||
                                             (step0 + (uint64_t)t_cnt <= (uint64_t)b_cap_eff) ||
                                             (step0 >= (uint64_t)eng->cfg.ring_len + (uint64_t)eng->cfg.sink_len);
                 const bool use_chunk = use_pre && (eng->pso_scache_recall_chunk != nil) &&
-                                       !want_cap && !want_uscar && (b_cap_eff >= 128u) && chunk_win_safe;
+                                       !want_cap && !want_uscar &&
+                                       (b_cap_eff >= 4u * (uint32_t)SCAR_QW4_SC_PRE_BLK) && chunk_win_safe;
                 if (use_pre) {
                     const NSUInteger q0_off  = (NSUInteger)((size_t)b0 * (size_t)q_stride * sizeof(float));
                     const NSUInteger kv0_off = (NSUInteger)((size_t)b0 * (size_t)ly.qsa_kv_out * sizeof(float));

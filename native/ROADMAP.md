@@ -406,3 +406,24 @@
      - **`ScarPhysicalSCacheO1` (`MIG-05`, `scar_scientific_scache_proj.c` — Reuso Direto Futuro):** pode reutilizar a mesma arena plana DRY `ScarRingBank` para isolar regimes físicos (**Rota 0 `Nominal/Calibration`** vs. **Rota 1 `Transient/Burst`** vs. **Rota 2 `Fault 18-sigma`**), aplicar poda exata `0.0-ULP` via bolas delimitadoras Cauchy–Schwarz ao escalar assinaturas de sensores (zero falso-negativo) e usar `.uscar v2` etiquetado (`flags[11:8]`/`pad1`, `0 B` de quebra ABI) para wipe seletivo `< 1 ms` por campanha/sensor.
      - **Núcleo DRY (`scar_math_2e_core.inc`) & Snapshots Frios em SSD:** primitivas compartilhadas (`ScarRingBankSpec`, mapeamento compacto `R_val`, bolas Cauchy–Schwarz e `scar_core_tsallis15_vjp_small_f32`) ficam em fonte única em `libscar_codec`; opcionalmente, `SZR6` lossless (para `0.0-ULP`) ou `SC2DSCAR v2` (modo aproximado explícito) pode comprimir snapshots frios `SCARQW4S` gravados em `--state-dir` no SSD.
 
+---
+
+## 29. Próxima Onda de Velocidade Cold Prefill (`Onda 2I`, Pós-`2H-2` `d27096e`): Rumo ao Piso Físico do Apple M2 Base (`64K–128K` em `~48–55 tok/s` Cold)
+
+> **Estado de Base Validado (`Onda 2H-2` / `d27096e`):** `7/7` (`100%`) HIT verbatim até `65.770` tokens (`64K`) no `Qwen4-35B-A3B INT4 T2 + Engram` em Apple M2 16 GB com `peak memory footprint = 4,11 GiB` constante (`+3,67 MiB` de `4K` a `64K`), `delta_bytes = 0` e `0 swaps`. Prefill cold: `49,44 tok/s` (`20,2 ms/tok`, `1K` sem Biorth), `38,43 tok/s` (`4K`), `31,39 tok/s` (`16K` `8192/128`), `29,74 tok/s` (`32K`) e `28,38 tok/s` (`35,2 ms/tok`, `64K`).
+> **Decomposição Empírica do Custo em `64K–128K` (`35,2 ms/tok`):** `15,0 ms/tok` (`42,6%`) são exclusivamente `SCache` saturado (`8192/128`), `~5–7 ms/tok` são as `30` camadas `Gated DeltaNet` escalares token-a-token, e `~13–15 ms/tok` (`~65–75 tok/s`) representam o piso físico do M2 base (`40` camadas densas + MoE `top-8` `3B` ativos + streaming SSD).
+
+- **Alavanca `2I-1` (Maior ROI / Baixo Risco) — `6p` `1×` Leitura de `K` (Zero `9×` Reload) + `SCAR_QW4_SC_PRE_BLK = 64`:**
+  - **Gargalo identificado (`scar_infer_shaders.metal` — `k_qw4_scache_score_precomp`):** hoje Pass 1 lê todos os `10.248` vetores `K` para `s_k_exp[ki]` e Pass 2 relê `K[32][256]` da DRAM em todas as `8` iterações de `q0` (`for q0 = 0..255 step 32`), somando **`9×` leituras de `K` da DRAM por chunk** + `msl_ldexp_2e_ftz_safe` repetido.
+  - **Solução DRY & Lei 7:** (1) cachear o tile `K[32][256]` em `16 KiB` de SRAM (`<= 32 KiB` AGX) ou inverter o tiling (`d0` externo a `q0`) para ler `K` **1 única vez (`-89%` tráfego DRAM de `K`)**; (2) para `RING_FP16`/`BIORTH_FP16` (já `2^E`-equilibrados em `amax ∈ [4096, 8192]`), eliminar o Pass 1 e o `ldexp` por elemento; (3) elevar `SCAR_QW4_SC_PRE_BLK` de `32 -> 64` (`2 * 64 == SCAR_QW4_PREFILL_MAX_BATCH = 128`, `0 B` extras em `d_work_d`, `+21 MiB` em `d_sc_pre_scores`, `+128 B` SRAM em `6c_chunk` mantendo `6,10 KiB <= 8 KiB` -> `4 TG/core`, cortando `2×` os despachos de `6p`/`6a`/`6b`).
+  - **Alvo:** cortar SCache de `15,0 -> ~4–5 ms/tok`, elevando `64K/128K` cold de `28,4 -> ~40–42 tok/s` (`128K` cold: `~78 -> ~52 min`).
+
+- **Alavanca `2I-2` (Reuso Canônico Componente 8 + Sinergia Direta com o Titan Soberano) — `Gated DeltaNet Chunkwise WY` com `simdgroup_matrix<half,8,8>` (`30` camadas):**
+  - Substituir o loop escalar FP32 `for (b = 0..127)` em `msl_qw4_dn_recur_batch_reg` (que faz `2` shuffles por token e relê `Q`/`K` `16×` nos `v_tgs`) pela formulação matricial **Chunkwise WY exata** em blocos `C = 32..64`: $A_{ij} = \beta_i e^{G_i - G_j}\langle k_i, k_j\rangle$ ($i > j$), inversão triangular em SRAM $T = (I + A)^{-1}$, $W = T(\operatorname{diag}(\beta e^G)K)$, $U = T(\operatorname{diag}(\beta)V)$, e atualização $V_{\text{new}} = U - W S_0$, $O = (\operatorname{diag}(e^G)Q)S_0 + \operatorname{tril}(QK^T \odot \Gamma)V_{\text{new}}$, $S_{\text{next}} = e^{G_C} S_0 + (\operatorname{diag}(e^{G_C - G})K)^T V_{\text{new}}$ via **`simdgroup_matrix<half,8,8>`**.
+  - **Guarda Lei 7 obrigatória:** sob decaimento acumulado agressivo ($\prod \alpha_b < 2^{-10}$) ou extremos IEEE-754, fallback automático e determinístico para `msl_qw4_dn_recur_batch_reg` (`0.0-ULP` seguro).
+  - **Alvo:** `3×–4×` no miolo DeltaNet (`-4 a -5 ms/tok`), somando com `2I-1` para **`~48–52 tok/s`** em `64K/128K` (`16K` em `~5 min`, `128K` cold em `~42–45 min`).
+
+- **Alavanca `2I-3` (Complementar I/O para `64K+`) — `B_super = 8192` Fail-Soft:**
+  - Cortar pela metade as passadas de `16,5 GiB` de MoE no SSD (`32 -> 16` em `128K`: `528 -> 264 GiB`) ao custo de `+128 MiB` em `d_batch_h_state` (`4,11 -> ~4,24 GiB`, mantendo `delta_bytes == 0` e `0 swaps`), aproximando o throughput sustentado de **`~50–55 tok/s`** (próximo ao piso físico de `~65–75 tok/s` do M2 base).
+
+
