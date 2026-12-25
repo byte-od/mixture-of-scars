@@ -8760,4 +8760,37 @@ int scar_qw4_cuda_load_state_file(ScarQw4CudaEngine* eng, const char* path, int 
     return rc;
 }
 
+static int qw4_cu_spec_step_cb(
+    void* ctx,
+    uint32_t token_id,
+    uint32_t step_flags,
+    float* out_logits_opt,
+    ScarQw4StepMetrics* out_metrics
+) {
+    return scar_qw4_cuda_step_token_ex((ScarQw4CudaEngine*)ctx, token_id, step_flags, out_logits_opt, out_metrics);
+}
+
+int scar_qw4_cuda_spec_verify_tokens(
+    ScarQw4CudaEngine* eng,
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint32_t step_flags,
+    ScarQw4StepMetrics* out_metrics,
+    uint32_t* out_n_accepted
+) {
+    if (out_n_accepted != nullptr) *out_n_accepted = 0u;
+    if (eng == nullptr || eng->state_poisoned || eng->uscar_poisoned ||
+        eng->step_idx > SCAR_QW4_STATE_MAX_STEP_IDX ||
+        (uint64_t)count > (SCAR_QW4_STATE_MAX_STEP_IDX - eng->step_idx)) {
+        return -1;
+    }
+    if (scar_qw4_validate_spec_verify_args(
+            token_ids, count, eng->info.vocab_size, step_flags,
+            eng->cfg.num_ring_banks, out_metrics, out_n_accepted) != 0) {
+        return -1;
+    }
+    return scar_qw4_spec_verify_seq_cb(
+        eng, qw4_cu_spec_step_cb, token_ids, count, step_flags, out_metrics, out_n_accepted);
+}
+
 } /* extern "C" */

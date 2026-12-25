@@ -1,6 +1,6 @@
 # Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`87` Estado 1 + `35` Estado 2 = `122` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E2`** · **`88` Estado 1 + `35` Estado 2 = `123` símbolos (`0` Estado 3)**
 
 ## Categoria E2 — Structs ABI GPU (`scar_gpu_abi_structs.inc`) & Motores/Kernels `CUDA` (`src/cuda/*.cu`)
 
@@ -94,6 +94,7 @@
 | `scar_qw4_cuda_load_state_mem` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Restauração transacional `SCARQW4S v1/v2` em RAM via H2D staging (Step 2B / Wave 2D-0) |
 | `scar_qw4_cuda_save_state_file` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Snapshot binário atômico `SCARQW4S v1/v2` em disco em CUDA (Step 2B / Wave 2D-0) |
 | `scar_qw4_cuda_load_state_file` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Restauração transacional `SCARQW4S v1/v2` de disco em CUDA (Step 2B / Wave 2D-0) |
+| `scar_qw4_cuda_spec_verify_tokens` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Verificação especulativa sequencial early-exit em CUDA delegando a `scar_qw4_spec_verify_seq_cb` (Wave 2J-3) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |

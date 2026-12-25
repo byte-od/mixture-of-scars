@@ -342,6 +342,7 @@ static void qw4_print_usage(void) {
         "  --anti-loop <f32>        Generation-only presence repulsion penalty >= 0 (default: 0.0)\n"
         "  --reactive-anti-loop     Enable reactive cycle repulsion & circular <think> brake\n"
         "  --think-budget <u32>     Hard token budget for <think> before deterministic </think> close (0=off)\n"
+        "  --spec-draft <0..8>      Sovereign bounded O(1) speculative draft horizon (0=off, lossless Metal GPU verify)\n"
         "  --so2-phase <u32>        Component-5 planar SO(2) phase dim: 0 or multiple of 64 (default: 64)\n"
         "  --ring-beta <f32>        SCache SlidingRing Tsallis-1.5 scale in (0,4] (default: 0.5)\n"
         "  --backend <auto|metal|cuda|cpu> Execution backend (default: auto)\n"
@@ -449,6 +450,10 @@ int main(int argc, char** argv) {
     }
     if (opts.auto_rrr_drain && (bench_steps > 0u || bench_prefill > 0u)) {
         fprintf(stderr, "scar-qw4-infer: --auto-rrr cannot be combined with synthetic --bench-o1/--bench-prefill\n");
+        return 1;
+    }
+    if (opts.spec_draft > 0u && (bench_steps > 0u || bench_prefill > 0u)) {
+        fprintf(stderr, "scar-qw4-infer: --spec-draft cannot be combined with synthetic --bench-o1/--bench-prefill\n");
         return 1;
     }
     if (opts.state_dir != NULL) {
@@ -837,10 +842,24 @@ int main(int argc, char** argv) {
                 infer_think_rt.live_think_touched = 0u; /* Prompt prefill wrote to Bank 0, not ThinkRing */
             }
         }
+        ScarQw4TokenDrafter* drafter = NULL;
+        ScarQw4SpecStats     spec_stats;
+        memset(&spec_stats, 0, sizeof(spec_stats));
+        if (opts.spec_draft > 0u) {
+            drafter = scar_qw4_token_drafter_create();
+            if (drafter == NULL) {
+                scar_qw4_live_think_router_wipe_ephemeral(&infer_think_rt, &te.ops);
+                free(prompt_ids);
+                exit_code = 1;
+                goto done;
+            }
+            scar_qw4_token_drafter_push_batch(drafter, prompt_ids, prompt_len);
+        }
         uint32_t gen_tokens = 0u;
         double   m8_sum     = (double)last_m.cap_margin_m8;
         float    m8_min     = last_m.cap_margin_m8;
         uint32_t m8_cnt     = 1u;
+        double   t_dec0     = scar_monotonic_ms();
         while (gen_tokens < max_tokens) {
             if (cur_vac != 0u || cur_tok == SCAR_QW4_VACUUM_TOKEN_SENTINEL) {
                 printf(" <VACUUM:0xFFFFFFFF>");
@@ -860,21 +879,52 @@ int main(int argc, char** argv) {
                     gen_audit[gen_audit_len++] = (uint8_t)(cur_tok & 0xFFu);
                 }
             }
+            if (drafter != NULL) scar_qw4_token_drafter_push(drafter, cur_tok);
             gen_tokens++;
             if (gen_tokens < max_tokens) {
-                if (scar_qw4_live_think_router_step_token(&infer_think_rt, &te.ops, cur_tok, ptr, (size_t)tlen, &last_m) != 0) {
+                uint32_t           stepped_toks[SCAR_QW4_SPEC_MAX_BATCH];
+                ScarQw4StepMetrics stepped_m[SCAR_QW4_SPEC_MAX_BATCH];
+                uint32_t           n_stepped = 0u;
+                if (scar_qw4_live_think_router_step_spec(
+                        &infer_think_rt, &te.ops, bpe, drafter, opts.spec_draft,
+                        max_tokens - gen_tokens, cur_tok, ptr, (size_t)tlen, &last_m,
+                        stepped_toks, stepped_m, &n_stepped, &spec_stats) != 0 || n_stepped == 0u) {
+                    scar_qw4_token_drafter_destroy(drafter);
                     scar_qw4_live_think_router_wipe_ephemeral(&infer_think_rt, &te.ops);
                     free(prompt_ids);
                     exit_code = 1;
                     goto done;
                 }
-                if (bpe != NULL && scar_qw4_live_think_router_check_brake(&infer_think_rt, cur_tok)) {
+                for (uint32_t si = 0u; si < n_stepped; ++si) {
+                    if (stepped_m[si].cap_margin_m8 < m8_min) m8_min = stepped_m[si].cap_margin_m8;
+                    m8_sum += (double)stepped_m[si].cap_margin_m8;
+                    m8_cnt++;
+                }
+                /* Emit verified speculative draft tokens [1..n_stepped-1] (guaranteed non-stop, non-vacuum, within max_tokens!) */
+                for (uint32_t si = 1u; si < n_stepped && gen_tokens < max_tokens; ++si) {
+                    uint32_t dtok = stepped_toks[si];
+                    if (bpe != NULL) {
+                        infer_emit_bpe_token(bpe, dtok, 1, gen_audit, sizeof(gen_audit), &gen_audit_len, NULL, NULL);
+                    } else {
+                        printf(" %u", dtok);
+                        if (gen_audit_len < sizeof(gen_audit)) {
+                            gen_audit[gen_audit_len++] = (uint8_t)(dtok & 0xFFu);
+                        }
+                    }
+                    if (drafter != NULL) scar_qw4_token_drafter_push(drafter, dtok);
+                    gen_tokens++;
+                }
+                if (n_stepped > 1u) (void)fflush(stdout);
+                last_m = stepped_m[n_stepped - 1u];
+                uint32_t last_stepped_tok = stepped_toks[n_stepped - 1u];
+                if (bpe != NULL && scar_qw4_live_think_router_check_brake(&infer_think_rt, last_stepped_tok)) {
                     uint32_t close_toks[SCAR_QW4_THINK_CLOSE_MAX_TOKS];
                     uint32_t n_close = 0u;
                     uint32_t rem_budget = max_tokens - gen_tokens;
                     int brc = scar_qw4_live_think_router_force_close_think(
                         &infer_think_rt, &te.ops, bpe, rem_budget, close_toks, &n_close, &last_m);
                     if (brc < 0) {
+                        scar_qw4_token_drafter_destroy(drafter);
                         scar_qw4_live_think_router_wipe_ephemeral(&infer_think_rt, &te.ops);
                         free(prompt_ids);
                         exit_code = 1;
@@ -883,18 +933,19 @@ int main(int argc, char** argv) {
                     if (brc > 0) {
                         for (uint32_t ci = 0u; ci < n_close; ++ci) {
                             infer_emit_bpe_token(bpe, close_toks[ci], 0, gen_audit, sizeof(gen_audit), &gen_audit_len, NULL, NULL);
+                            if (drafter != NULL) scar_qw4_token_drafter_push(drafter, close_toks[ci]);
                             gen_tokens++;
                         }
                         (void)fflush(stdout);
                     }
                 }
-                if (last_m.cap_margin_m8 < m8_min) m8_min = last_m.cap_margin_m8;
-                m8_sum += (double)last_m.cap_margin_m8;
-                m8_cnt++;
                 cur_tok = last_m.chosen_token;
                 cur_vac = last_m.is_vacuum;
             }
         }
+        double dec_ms  = scar_monotonic_ms() - t_dec0;
+        double dec_tps = (gen_tokens > 0u && dec_ms > 0.0) ? ((double)gen_tokens * 1000.0 / dec_ms) : 0.0;
+        scar_qw4_token_drafter_destroy(drafter);
         scar_qw4_live_think_router_wipe_ephemeral(&infer_think_rt, &te.ops);
         uint32_t lcs_prompt = (prompt_audit_len > 0u && gen_audit_len > 0u)
             ? scar_forensic_longest_common_substring_c99(prompt_audit, prompt_audit_len, gen_audit, gen_audit_len)
@@ -904,9 +955,20 @@ int main(int argc, char** argv) {
             ? scar_forensic_longest_common_substring_c99(gen_audit, half_g, gen_audit + half_g, gen_audit_len - half_g)
             : 0u;
         double m8_mean = (m8_cnt > 0u) ? (m8_sum / (double)m8_cnt) : 0.0;
-        printf("\n[scar-qw4-infer] done delta_bytes=%lld support=%u max_prob=%.4f m8=%.4f min_m8=%.4f mean_m8=%.4f pruned=%u uscar_hits=%u lcs_prompt=%u lcs_self=%u prefill_tok=%zu prefill_ms=%.1f prefill_tps=%.2f",
+        printf("\n[scar-qw4-infer] done delta_bytes=%lld support=%u max_prob=%.4f m8=%.4f min_m8=%.4f mean_m8=%.4f pruned=%u uscar_hits=%u lcs_prompt=%u lcs_self=%u prefill_tok=%zu prefill_ms=%.1f prefill_tps=%.2f decode_tok=%u decode_ms=%.1f decode_tps=%.2f",
                (long long)last_m.delta_bytes, last_m.support_size, last_m.max_prob, last_m.cap_margin_m8,
-               (double)m8_min, m8_mean, last_m.hier_pruned_blocks, last_m.uscar_hits, lcs_prompt, lcs_self, prompt_len, prefill_ms, prefill_tps);
+               (double)m8_min, m8_mean, last_m.hier_pruned_blocks, last_m.uscar_hits, lcs_prompt, lcs_self, prompt_len, prefill_ms, prefill_tps,
+               gen_tokens, dec_ms, dec_tps);
+        if (opts.spec_draft > 0u) {
+            double acc_pct = (spec_stats.drafted_tokens > 0ULL)
+                ? (100.0 * (double)spec_stats.accepted_drafts / (double)spec_stats.drafted_tokens) : 0.0;
+            printf(" spec(rounds=%llu drafted=%llu accepted=%llu rate=%.1f%% fallback=%llu)",
+                   (unsigned long long)spec_stats.spec_rounds,
+                   (unsigned long long)spec_stats.drafted_tokens,
+                   (unsigned long long)spec_stats.accepted_drafts,
+                   acc_pct,
+                   (unsigned long long)spec_stats.fallback_steps);
+        }
         if (prefix_cache != NULL) {
             printf(" cached_prefix=%u restore_ms=%.1f", cached_prefix_toks, restore_ms);
         }

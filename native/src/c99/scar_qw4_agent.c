@@ -174,6 +174,9 @@ static int qw4_cpu_wrap_step(void* c, uint32_t t, uint32_t f, float* l, ScarQw4S
 static int qw4_cpu_wrap_prefill(void* c, const uint32_t* ids, uint32_t n, uint32_t f, float* l, ScarQw4StepMetrics* m) {
     return scar_qw4_cpu_prefill_tokens((ScarQw4CpuEngine*)c, ids, n, f, l, m);
 }
+static int qw4_cpu_wrap_spec_verify(void* c, const uint32_t* ids, uint32_t n, uint32_t f, ScarQw4StepMetrics* m, uint32_t* out_acc) {
+    return scar_qw4_cpu_spec_verify_tokens((ScarQw4CpuEngine*)c, ids, n, f, m, out_acc);
+}
 static int qw4_cpu_wrap_readout(void* c, float it, float vk, float al) {
     return scar_qw4_cpu_set_readout_params((ScarQw4CpuEngine*)c, it, vk, al);
 }
@@ -214,6 +217,7 @@ int scar_qw4_backend_init_cpu(ScarQw4CpuEngine* eng, ScarQw4BackendOps* out_ops)
     out_ops->get_bpe              = qw4_cpu_wrap_bpe;
     out_ops->step_token_ex        = qw4_cpu_wrap_step;
     out_ops->prefill_tokens       = qw4_cpu_wrap_prefill;
+    out_ops->spec_verify_tokens   = qw4_cpu_wrap_spec_verify;
     out_ops->set_readout_params   = qw4_cpu_wrap_readout;
     out_ops->gdpr_wipe_0x00       = qw4_cpu_wrap_wipe;
     out_ops->uscar_remember_tokens= qw4_cpu_wrap_remember;
@@ -5380,5 +5384,290 @@ int scar_qw4_build_sse_usage_chunk_json(
     }
     *out_json = sb.data;
     *out_len  = sb.len;
+    return 0;
+}
+
+/* ============================================================================
+ * 8. Wave 2J-3: Sovereign Bounded O(1) Dual-Hash Token Drafter & Router-Safe
+ *    Speculative Decode Helper (768 KiB fixed arena, zero rebuilds)
+ * ============================================================================ */
+
+struct ScarQw4TokenDrafter {
+    uint32_t ring[SCAR_QW4_SPEC_RING_CAP];
+    uint32_t prev2[SCAR_QW4_SPEC_RING_CAP];
+    uint32_t head2[SCAR_QW4_SPEC_H2_SIZE];
+    uint32_t head4[SCAR_QW4_SPEC_H4_SIZE];
+    uint64_t total_pushed;
+    uint32_t last_prev4; /* 1-based strictly-earlier 4-gram match saved right before latest head4 update */
+    uint32_t pad0;
+};
+
+static inline uint32_t qw4_spec_hash2(uint32_t t0, uint32_t t1) {
+    uint64_t k = ((uint64_t)t0 << 32) | (uint64_t)t1;
+    return (uint32_t)(scar_core_splitmix64(k ^ 0x9E3779B97F4A7C15ULL) & (uint64_t)(SCAR_QW4_SPEC_H2_SIZE - 1u));
+}
+
+static inline uint32_t qw4_spec_hash4(uint32_t t0, uint32_t t1, uint32_t t2, uint32_t t3) {
+    uint64_t h0 = scar_core_splitmix64(((uint64_t)t0 << 32) | (uint64_t)t1);
+    uint64_t h1 = scar_core_splitmix64(((uint64_t)t2 << 32) | (uint64_t)t3);
+    return (uint32_t)(scar_core_splitmix64(h0 ^ (h1 * 0xBF58476D1CE4E5B9ULL)) & (uint64_t)(SCAR_QW4_SPEC_H4_SIZE - 1u));
+}
+
+ScarQw4TokenDrafter* scar_qw4_token_drafter_create(void) {
+    return (ScarQw4TokenDrafter*)calloc(1u, sizeof(ScarQw4TokenDrafter));
+}
+
+void scar_qw4_token_drafter_destroy(ScarQw4TokenDrafter* d) {
+    free(d);
+}
+
+void scar_qw4_token_drafter_reset(ScarQw4TokenDrafter* d) {
+    if (d == NULL) return;
+    memset(d, 0, sizeof(*d));
+}
+
+void scar_qw4_token_drafter_push(ScarQw4TokenDrafter* d, uint32_t tok) {
+    if (d == NULL) return;
+    if (d->total_pushed >= (uint64_t)(UINT32_MAX - 1u)) {
+        scar_qw4_token_drafter_reset(d);
+    }
+    const uint32_t mask = SCAR_QW4_SPEC_RING_CAP - 1u;
+    const uint32_t idx  = (uint32_t)(d->total_pushed & (uint64_t)mask);
+    d->ring[idx] = tok;
+    d->total_pushed++;
+    const uint32_t abs_pos = (uint32_t)d->total_pushed; /* 1-based */
+    d->last_prev4 = 0u;
+    if (abs_pos >= 2u) {
+        const uint32_t t_prev = d->ring[(abs_pos - 2u) & mask];
+        const uint32_t h2     = qw4_spec_hash2(t_prev, tok);
+        d->prev2[idx] = d->head2[h2];
+        d->head2[h2]  = abs_pos;
+    } else {
+        d->prev2[idx] = 0u;
+    }
+    if (abs_pos >= 4u) {
+        const uint32_t t0 = d->ring[(abs_pos - 4u) & mask];
+        const uint32_t t1 = d->ring[(abs_pos - 3u) & mask];
+        const uint32_t t2 = d->ring[(abs_pos - 2u) & mask];
+        const uint32_t h4 = qw4_spec_hash4(t0, t1, t2, tok);
+        d->last_prev4 = d->head4[h4];
+        d->head4[h4]  = abs_pos;
+    }
+}
+
+void scar_qw4_token_drafter_push_batch(ScarQw4TokenDrafter* d, const uint32_t* toks, size_t count) {
+    if (d == NULL || toks == NULL || count == 0u) return;
+    /* Only the trailing SCAR_QW4_SPEC_RING_CAP tokens can remain live in the bounded ring. */
+    size_t start = (count > (size_t)SCAR_QW4_SPEC_RING_CAP) ? (count - (size_t)SCAR_QW4_SPEC_RING_CAP) : 0u;
+    for (size_t i = start; i < count; ++i) {
+        scar_qw4_token_drafter_push(d, toks[i]);
+    }
+}
+
+static uint32_t qw4_spec_match_backward(
+    const ScarQw4TokenDrafter* d,
+    uint32_t cand_abs,
+    uint32_t cur_abs,
+    uint32_t min_valid_abs,
+    uint32_t init_len
+) {
+    const uint32_t mask = SCAR_QW4_SPEC_RING_CAP - 1u;
+    uint32_t max_ext = SCAR_QW4_SPEC_MAX_MATCH_EXT;
+    uint32_t c_avail = cand_abs - min_valid_abs + 1u;
+    uint32_t t_avail = cur_abs - min_valid_abs + 1u;
+    if (c_avail < max_ext) max_ext = c_avail;
+    if (t_avail < max_ext) max_ext = t_avail;
+    uint32_t mlen = init_len;
+    while (mlen < max_ext) {
+        if (d->ring[(cand_abs - 1u - mlen) & mask] != d->ring[(cur_abs - 1u - mlen) & mask]) break;
+        mlen++;
+    }
+    return mlen;
+}
+
+uint32_t scar_qw4_token_drafter_propose(
+    const ScarQw4TokenDrafter* d,
+    uint32_t max_draft,
+    const ScarQw4StepMetrics* last_metrics_opt,
+    uint32_t* out_drafts,
+    uint32_t* out_match_len_opt
+) {
+    if (out_match_len_opt != NULL) *out_match_len_opt = 0u;
+    if (d == NULL || out_drafts == NULL || max_draft == 0u || d->total_pushed < 2ULL) {
+        return 0u;
+    }
+    const uint32_t mask          = SCAR_QW4_SPEC_RING_CAP - 1u;
+    const uint32_t cur_abs       = (uint32_t)d->total_pushed;
+    const uint32_t min_valid_abs = (cur_abs > SCAR_QW4_SPEC_RING_CAP)
+        ? (cur_abs - SCAR_QW4_SPEC_RING_CAP + 1u) : 1u;
+    const uint32_t cur_idx       = (cur_abs - 1u) & mask;
+    const uint32_t t_cur         = d->ring[cur_idx];
+    const uint32_t t_prev        = d->ring[(cur_abs - 2u) & mask];
+
+    uint32_t best_len = 0u;
+    uint32_t best_pos = 0u;
+
+    /* 1. Fast O(1) direct 4-gram candidate (catches long matches even when trailing bigram is ultra-common) */
+    if (cur_abs >= 4u && d->last_prev4 > 0u && d->last_prev4 < cur_abs &&
+        d->last_prev4 >= min_valid_abs + 3u) {
+        const uint32_t c4 = d->last_prev4;
+        if (d->ring[(c4 - 1u) & mask] == t_cur &&
+            d->ring[(c4 - 2u) & mask] == t_prev &&
+            d->ring[(c4 - 3u) & mask] == d->ring[(cur_abs - 3u) & mask] &&
+            d->ring[(c4 - 4u) & mask] == d->ring[(cur_abs - 4u) & mask]) {
+            best_len = qw4_spec_match_backward(d, c4, cur_abs, min_valid_abs, 4u);
+            best_pos = c4;
+        }
+    }
+
+    /* 2. Bounded <= 16-hop reverse-chronological 2-gram chain (strictly decreasing abs_pos) */
+    uint32_t cand = d->prev2[cur_idx];
+    for (uint32_t hop = 0u; hop < SCAR_QW4_SPEC_MAX_HOPS && cand > 0u; ++hop) {
+        if (cand >= cur_abs || cand < min_valid_abs + 1u) break;
+        if (d->ring[(cand - 1u) & mask] == t_cur && d->ring[(cand - 2u) & mask] == t_prev) {
+            uint32_t mlen = qw4_spec_match_backward(d, cand, cur_abs, min_valid_abs, 2u);
+            if (mlen > best_len || (mlen == best_len && cand > best_pos)) {
+                best_len = mlen;
+                best_pos = cand;
+            }
+        }
+        uint32_t next_c = d->prev2[(cand - 1u) & mask];
+        if (next_c >= cand) break;
+        cand = next_c;
+    }
+
+    if (out_match_len_opt != NULL) *out_match_len_opt = best_len;
+    if (best_len < 2u || best_pos == 0u || best_pos >= cur_abs) return 0u;
+
+    const float    l_mp   = (last_metrics_opt != NULL) ? last_metrics_opt->max_prob      : 0.0f;
+    const uint32_t l_supp = (last_metrics_opt != NULL) ? last_metrics_opt->support_size  : 0u;
+    const float    l_m8   = (last_metrics_opt != NULL) ? last_metrics_opt->cap_margin_m8 : 0.0f;
+    const uint32_t l_vac  = (last_metrics_opt != NULL) ? last_metrics_opt->is_vacuum     : 0u;
+    uint32_t h = scar_core_qw4_spec_draft_horizon(best_len, max_draft, l_mp, l_supp, l_m8, l_vac);
+    uint32_t avail = cur_abs - best_pos;
+    if (h > avail) h = avail;
+    for (uint32_t k = 0u; k < h; ++k) {
+        out_drafts[k] = d->ring[(best_pos + k) & mask];
+    }
+    return h;
+}
+
+int scar_qw4_live_think_router_step_spec(
+    ScarQw4LiveThinkRouter* rt,
+    const ScarQw4BackendOps* ops,
+    const ScarBpeView* bpe_opt,
+    ScarQw4TokenDrafter* drafter_opt,
+    uint32_t max_draft,
+    uint32_t rem_gen_budget,
+    uint32_t cur_tok,
+    const uint8_t* cur_tok_bytes_opt,
+    size_t cur_tok_len,
+    const ScarQw4StepMetrics* prev_metrics_opt,
+    uint32_t out_stepped_toks[SCAR_QW4_SPEC_MAX_BATCH],
+    ScarQw4StepMetrics out_step_metrics[SCAR_QW4_SPEC_MAX_BATCH],
+    uint32_t* out_n_stepped,
+    ScarQw4SpecStats* io_stats_opt
+) {
+    if (out_n_stepped != NULL) *out_n_stepped = 0u;
+    if (rt == NULL || ops == NULL || ops->ctx == NULL || ops->step_token_ex == NULL ||
+        out_stepped_toks == NULL || out_step_metrics == NULL || out_n_stepped == NULL) {
+        return -1;
+    }
+
+    uint32_t batch_toks[SCAR_QW4_SPEC_MAX_BATCH];
+    batch_toks[0] = cur_tok;
+    uint32_t k_safe = 0u;
+    uint8_t  base_wbank = rt->ctx_bank;
+
+    if (drafter_opt != NULL && max_draft > 0u && rem_gen_budget > 1u && ops->spec_verify_tokens != NULL) {
+        uint32_t eff_max = max_draft;
+        if (eff_max > SCAR_QW4_SPEC_MAX_DRAFT) eff_max = SCAR_QW4_SPEC_MAX_DRAFT;
+        if (eff_max > rem_gen_budget - 1u)     eff_max = rem_gen_budget - 1u;
+
+        /* Dry-run stack copy of POD ScarQw4LiveThinkRouter on cur_tok first */
+        ScarQw4LiveThinkRouter probe = *rt;
+        int cur_clear = 0;
+        base_wbank = scar_qw4_live_think_router_advance(&probe, cur_tok_bytes_opt, cur_tok_len, &cur_clear);
+        int cur_brake = (bpe_opt != NULL) ? scar_qw4_live_think_router_check_brake(&probe, cur_tok) : 0;
+        int cur_unsafe = (cur_clear != 0 || cur_brake != 0 ||
+                          (probe.think_closed == 0u &&
+                           (bpe_opt == NULL ||
+                            probe.sdec.tag_hold_len > 0u ||
+                            (cur_tok_bytes_opt != NULL && cur_tok_len > 0u &&
+                             memchr(cur_tok_bytes_opt, '<', cur_tok_len) != NULL))));
+        if (!cur_unsafe) {
+            uint32_t raw_drafts[SCAR_QW4_SPEC_MAX_DRAFT];
+            uint32_t n_raw = scar_qw4_token_drafter_propose(drafter_opt, eff_max, prev_metrics_opt, raw_drafts, NULL);
+            for (uint32_t i = 0u; i < n_raw; ++i) {
+                uint32_t dt = raw_drafts[i];
+                const uint8_t* dptr = NULL;
+                uint32_t dlen = 0u;
+                if (bpe_opt != NULL) {
+                    if (scar_qw4_is_stop_token(bpe_opt, dt)) break;
+                    (void)scar_bpe_token_bytes(bpe_opt, dt, &dptr, &dlen);
+                    if (probe.think_closed == 0u && dptr != NULL && dlen > 0u &&
+                        memchr(dptr, '<', (size_t)dlen) != NULL) {
+                        break;
+                    }
+                }
+                ScarQw4LiveThinkRouter next_probe = probe;
+                int d_clear = 0;
+                uint8_t d_wb = scar_qw4_live_think_router_advance(&next_probe, dptr, (size_t)dlen, &d_clear);
+                if (d_wb != base_wbank || d_clear != 0 ||
+                    (next_probe.think_closed == 0u && next_probe.sdec.tag_hold_len > 0u)) {
+                    break;
+                }
+                if (bpe_opt != NULL && scar_qw4_live_think_router_check_brake(&next_probe, dt) != 0) {
+                    break;
+                }
+                probe = next_probe;
+                batch_toks[1u + k_safe] = dt;
+                k_safe++;
+            }
+        }
+    }
+
+    if (k_safe == 0u) {
+        if (scar_qw4_live_think_router_step_token(
+                rt, ops, cur_tok, cur_tok_bytes_opt, cur_tok_len, &out_step_metrics[0]) != 0) {
+            return -1;
+        }
+        out_stepped_toks[0] = cur_tok;
+        *out_n_stepped      = 1u;
+        if (io_stats_opt != NULL) io_stats_opt->fallback_steps++;
+        return 0;
+    }
+
+    uint32_t step_flags = ((uint32_t)base_wbank << SCAR_QW4_STEP_ROUTE_SHIFT) & SCAR_QW4_STEP_ROUTE_MASK;
+    uint32_t n_acc = 0u;
+    if (ops->spec_verify_tokens(ops->ctx, batch_toks, 1u + k_safe, step_flags, out_step_metrics, &n_acc) != 0 ||
+        n_acc == 0u || n_acc > 1u + k_safe) {
+        return -1;
+    }
+
+    /* Commit the real ScarQw4LiveThinkRouter strictly for the n_acc verified inputs.
+     * Note: advance + check_brake are guaranteed non-triggering for 0..n_acc-1 by dry-run above;
+     * leave check_brake on the last stepped token to the caller so brake accounting stays uniform! */
+    for (uint32_t i = 0u; i < n_acc; ++i) {
+        const uint8_t* ptr = (i == 0u) ? cur_tok_bytes_opt : NULL;
+        size_t         len = (i == 0u) ? cur_tok_len       : 0u;
+        if (i > 0u && bpe_opt != NULL) {
+            uint32_t blen = 0u;
+            (void)scar_bpe_token_bytes(bpe_opt, batch_toks[i], &ptr, &blen);
+            len = (size_t)blen;
+        }
+        (void)scar_qw4_live_think_router_advance(rt, ptr, len, NULL);
+        if (i + 1u < n_acc && bpe_opt != NULL) {
+            (void)scar_qw4_live_think_router_check_brake(rt, batch_toks[i]);
+        }
+        out_stepped_toks[i] = batch_toks[i];
+    }
+
+    *out_n_stepped = n_acc;
+    if (io_stats_opt != NULL) {
+        io_stats_opt->spec_rounds++;
+        io_stats_opt->drafted_tokens  += (uint64_t)k_safe;
+        io_stats_opt->accepted_drafts += (uint64_t)(n_acc - 1u);
+    }
     return 0;
 }

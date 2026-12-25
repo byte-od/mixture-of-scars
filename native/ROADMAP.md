@@ -427,7 +427,7 @@
 
 ---
 
-## 30. Onda de Fronteira PoC & Transferência 1:1 para Titan Soberano (`Onda 2J` — Em Andamento: Ondas 1 `2J-1a`/`2J-1b` + Onda 2 `2J-2` CONCLUÍDAS & VALIDADAS AO VIVO, `4/4 CLEAN_ZERO_BUGS`)
+## 30. Onda de Fronteira PoC & Transferência 1:1 para Titan Soberano (`Onda 2J` — Em Andamento: Ondas 1 `2J-1a`/`2J-1b` + Onda 2 `2J-2` + Onda 3 `2J-3` CONCLUÍDAS & VALIDADAS AO VIVO, `4/4 CLEAN_ZERO_BUGS`)
 
 > **Validação Prévia de Inteligência Real (Anti-NIAH, `5fc9a81`):** antes de abrir a Onda `2J`, o motor `Qwen4-35B-SCache` foi submetido a bateria adversária real além de NIAH: **H2H BF16 Logits** (`Top-1000 cos = 0,9668`, `Full-Vocab cos = 0,8818`, `4/4 Top-1`), **Multi-Hop 12,2K + Emenda Temporal** (PASS), **Caça a Bug C11 em Codebase 11,6K** (PASS) e **Recusa Epistêmica 5K** (PASS). Toda melhoria da Onda `2J` é projetada em **DRY-First** para transferir 1:1 ao **Titan Soberano (`SCARFD10`, `CUDA 80GB`)**.
 
@@ -455,9 +455,19 @@
     - **4K NIAH (`4.066` tok, `4096/64`):** **`BRZ-4192-KILO` 100% HIT**, `44,71 -> 80,53 tok/s` (`90,9 -> 50,49 s`, **`+80,1%` / `1,80×`**!), `Peak RSS = 2,94 GiB`;
     - **16K NIAH (`16.413` tok, `8192/128`):** **`MND-8834-SIERRA` 100% HIT**, **`41,37 -> 70,19 tok/s`** (`396,7 -> 233,83 s = 3m53s`, **`+69,7%` / `-2m43s`** vs `2J-1b`, **`+123,5%` / `2,24×`** vs `2H-2`!), **`Peak RSS = 3,114 GiB`**, `peak footprint = 4,107 GiB`.
 
-- **Próximas Ondas Planejadas (`2J-3` .. `2J-4`, aguardando priorização):**
-  - **Onda 3 (`2J-3`):** Aceleração de Decode Especulativo Soberano `Componente 11 (VirtualGhostJumpDelta)` + `Componente 12 (Suffix Automaton LCS)` em `K = 4..8` tokens/passo sem modelo auxiliar externo.
-  - **Onda 4 (`2J-4`):** Conversão/Calibração `E8-MultiShell + 2-bit` / `Compact 6,5 GiB` Zero-SSD (`100%` residente em RAM em Mac 16 GB $\to$ salto estrutural de decode `3,5 -> 15–25+ tok/s`).
+- **Onda 3 (`2J-3`) — Decode Especulativo Soberano Lossless (`ScarQw4TokenDrafter` `O(1)` `768 KiB` + Zero-SCache-Clone GPU-Shadow Verify + `SCAR_QW4_SGM_MIN_BATCH = 4u`, CONCLUÍDA — `4/4 CLEAN_ZERO_BUGS` em R3, Gates `38` & `27ai`):**
+  - **Arquitetura 100% Soberana (Zero Modelo Auxiliar Externo, Zero `argmax` Guloso, Zero Clone de `SCache`):**
+    1. `ScarQw4TokenDrafter` (`768 KiB` fixo `O(1)` dual-hash rolling ring 4-gram/2-gram em `scar_qw4_agent.c`, `0 B` com `--spec-draft 0`, `<= 16` hops, zero rebuilds);
+    2. `SCAR_QW4_SGM_MIN_BATCH = 4u` desbloqueando `simdgroup_matrix` já em `B = 4..7` (**`-38,2%` latência em `B = 4`:** `636 -> 393,2 ms`, mais rápido que `B = 3` em `420,1 ms`; `B = 9` em `501,2 ms` = `2,19×` o custo de 1 token -> teto `17,96 tok/s`);
+    3. Zero-SCache-Clone GPU-Shadow Verify em `scar_qw4_metal.mm` (`Qw4MtlSpecArena` lazy fora de `state_bytes` -> `delta_bytes = 0`, `SCAR_QW4_SC_CTRL_Q15_ONLY_SB0` bit 26 em `k_qw4_scache_mh_recall_chunk` bloqueando poluição Q15 em `sb != 0`, projeções direto para stashes sem troca Blit↔Compute, rollback seletivo só de DeltaNet/PLE se `n_acc < B`, commit SCache `6a+6b` estritamente para `n_acc` tokens, `qw4_metal_spec_verify_eligible` lendo `sc_meta_buf` vivo);
+    4. `scar_qw4_live_think_router_step_spec` + `--spec-draft <0..8>` compartilhados entre `scar-qw4-infer` e `scar-qw4-serve` (dry-run POD de `<think>`/bancos/freio/stop-tokens/`rem_budget`, proteção `spec_overstepped` no prefix cache, paridade exata `Tsallis-1.5 + Noble-8 QMC + 0x00 vácuo`).
+  - **Resultados Empíricos Ao Vivo (`Qwen4-35B-A3B INT4 T2 + Engram`, Apple M2 16 GB, `--spec-draft 0` vs `--spec-draft 8`, `delta_bytes = 0`, `0 swaps`):**
+    - **Paridade Lossless:** **`4/4` workloads com `100,0%` paridade byte-a-byte exata** (`w1_code_edit` `731 B`, `w2_niah_4k` `91 B`, `w3_bugfix_8k` `431 B`, `w4_logic_5d` `466 B`);
+    - **Refatoração C11 (`w1_code_edit`, `220` tok):** **`2,92 -> 4,57 tok/s` (`+56,5%` / `1,57×`!)**, `29` rodadas, `189/218` rascunhos aceitos (**`86,7%`**, `7,59 tok/rodada`), `Peak RSS = 2,82 GiB`;
+    - **Achado Científico (Taxa de Miss SSD em MoE-LRU vs Onda 4):** em prosa pura (`w4_logic_5d`, `26,1%` aceitos, `3,54 -> 2,95 tok/s`) e diagnóstico 8K (`w3_bugfix_8k`, `17,6%` aceitos, `3,13 -> 2,31 tok/s`), falsos positivos 2-gram elevam misses SSD do MoE (`+48%..+70%`) no arquivo `18 GiB`; por isso `--spec-draft 0` é o default seguro em streaming SSD e `--spec-draft 8` acelera edição/refatoração/código em **`+56,5%`** hoje — e multiplicará livremente sem penalidade de SSD na **Onda 4 (`Compact 6,5 GiB` Zero-SSD)**.
+
+- **Próxima Onda Planejada (`2J-4`, aguardando priorização):**
+  - **Onda 4 (`2J-4`):** Conversão/Calibração `E8-MultiShell + 2-bit` / `Compact 6,5 GiB` Zero-SSD (`100%` residente em RAM em Mac 16 GB $\to$ salto estrutural de decode `3,5 -> 15–25+ tok/s`, amplificado por `2J-3` especulativo sem misses SSD).
 
 
 

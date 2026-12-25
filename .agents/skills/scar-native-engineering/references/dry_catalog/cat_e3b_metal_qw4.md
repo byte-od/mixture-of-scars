@@ -1,6 +1,6 @@
 # Categoria E3b — Shaders Qw4 `Apple Metal MSL` & Motor `scar_qw4_metal.mm` (`src/metal/*`)
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3b`** · **`61` Estado 1 + `57` Estado 2 = `118` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `E3b`** · **`61` Estado 1 + `67` Estado 2 = `128` símbolos (`0` Estado 3)**
 
 ## Categoria E3b — Shaders Qw4 `Apple Metal MSL` & Motor `scar_qw4_metal.mm` (`src/metal/*`)
 
@@ -127,8 +127,18 @@
 | `qw4_metal_prefill_super_chunk` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (orquestrador Layer-First super-chunked `S <= 8192` com double-buffered Slab-Stream + `B_moe <= 2048` escalonado fail-soft + S3-FIFO warm-up, local em `scar_qw4_metal.mm`, Wave 2E-3/2F-3/2I-3) |
 | `qw4_engram_batch_dispatch_fn` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (worker `dispatch_apply_f` plain-C zero-ARC de decodificação paralela `SCARENG1` em lote `S >= 16`, local em `scar_qw4_metal.mm`, Wave 2F-1) |
 | `qw4_gp_can_use_i4_sgm` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (predicado `INT4_BLK64 + FP16_SCALES + scar_rank==0` SGM, Wave 2F-2) |
-| `qw4_can_use_i4_sgm_batch` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (gate único `supports_sgm && B>=8 && gp_ok` `5×` local, Wave 2F-2) |
-| `qw4_can_use_raw_f16_sgm` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (predicado `RAW_F16` SGM `B>=8, rows>=8`, Wave 2F-2) |
+| `qw4_can_use_i4_sgm_batch` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (gate único `supports_sgm && B>=SCAR_QW4_SGM_MIN_BATCH(4u) && gp_ok` `5×` local, Wave 2F-2/2J-3) |
+| `qw4_can_use_raw_f16_sgm` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (predicado `RAW_F16` SGM `B>=SCAR_QW4_SGM_MIN_BATCH(4u), rows>=8`, Wave 2F-2/2J-3) |
+| `qw4_encode_final_logits_batch` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (encoder único `FINAL_HC`/`HC_COLLAPSE`+`final_norm`+`lm_head` para `B==1` GEMV e `B>1` SGM, `2×` local, Wave 2J-3) |
+| `qw4_encode_sample_one` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (encoder único de readout `Tsallis-1.5` 3-estágios com offsets, `2×` local, Wave 2J-3) |
+| `qw4_collect_scache_innov` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (coletor único de inovação `SCache` nas camadas, `2×` local, Wave 2J-3) |
+| `qw4_cap_moe_win_for_x_col` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (limitador único de janela MoE por `x_col_buf_bytes`, `2×` local em `prefill_super_chunk` e `spec_verify_eligible`, Wave 2J-3) |
+| `qw4_encode_embed_batch` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (encoder único de `embed_tokens` em lote `O(1)`, `2×` local, Wave 2J-3) |
+| `qw4_encode_deltanet_recur_batch` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (encoder único 3-kernels DeltaNet `conv1d -> DN_PREP_QK -> recur_batch`, `2×` local, Wave 2J-3) |
+| `qw4_init_scache_chunk_params` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (inicializador único de `ScarGpuQw4ScacheParams` em lote chunked, `2×` local, Wave 2J-3) |
+| `qw4_encode_scache_chunk_commit` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (encoder único `6a` Ring/W_fast + `6b` Biorth condicional, `2×` local, Wave 2J-3) |
+| `qw4_metal_ensure_spec_arena` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (alocador lazy O(1) fail-soft da arena shadow/stash especulativa, local em `scar_qw4_metal.mm`, Wave 2J-3) |
+| `qw4_metal_spec_verify_eligible` | `native/src/metal/scar_qw4_metal.mm` | `native/src/metal/scar_metal_loader.h` (validador único de elegibilidade Zero-SCache-Clone lendo `sc_meta_buf` vivo, local em `scar_qw4_metal.mm`, Wave 2J-3) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

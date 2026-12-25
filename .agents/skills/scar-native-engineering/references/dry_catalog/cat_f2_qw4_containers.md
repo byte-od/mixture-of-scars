@@ -1,6 +1,6 @@
 # Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`/`SCARQW4P`), `Safetensors` & `ScarJsonCursor`
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`131` Estado 1 + `9` Estado 2 = `140` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F2`** · **`138` Estado 1 + `14` Estado 2 = `152` símbolos (`0` Estado 3)**
 
 ## Categoria F2 — Containers Qwen4-SCache (`SCARQW41`/`SCARENG1`/`SCARBPE1`/`SCARQW4S`/`SCARQW4P`), `Safetensors` & `ScarJsonCursor`
 
@@ -138,6 +138,13 @@
 | `SCAR_QW4_MOE_GROUP_MAX_ASSIGN` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Capacidade `16384u` (`2048 * 8`) de atribuições MoE cross-microbatch (`scar_infer_shaders.metal` + `scar_qw4_metal.mm` + Gates `27y`/`27ae`, Wave 2F-3/2I-3) |
 | `SCAR_QW4_MOE_COUNT_SORT_MAX_E` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Teto `1024u` de especialistas para counting sort SRAM em `k_qw4_moe_group_sort` (`MSL` + `scar_qw4_metal.mm` + Gate `27y`, Wave 2F-3) |
 | `SCAR_QW4_SLAB_STREAM_MIN_S` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limiar `128u` de tokens para streaming assíncrono contíguo `LayerMoESlab` (`scar_qw4_metal.mm` + Gate `27y`, Wave 2F-3/2H-1) |
+| `SCAR_QW4_SGM_MIN_BATCH` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Limiar mínimo `4u` de batch para SGM Apple7+ (`qw4_can_use_i4_sgm_batch` + `qw4_can_use_raw_f16_sgm` + Gate `27ai`, Wave 2J-3) |
+| `SCAR_QW4_SPEC_MAX_DRAFT` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Horizonte máximo `8u` de rascunho especulativo (`scar_qw4_agent.c` + `scar_qw4_tool_common.h` + Gate `38`, Wave 2J-3) |
+| `SCAR_QW4_SPEC_MAX_BATCH` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Lote máximo `9u` (`1 + MAX_DRAFT`) de verificação especulativa (`engine.h` + `agent.h` + `metal.mm` + `infer.c` + `serve.c` + Gates `38`/`27ai`, Wave 2J-3) |
+| `SCAR_QW4_SPEC_RING_CAP` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Janela circular `O(1)` `32768u` do rascunhador `ScarQw4TokenDrafter` (`scar_qw4_agent.c` + Gate `38`, Wave 2J-3) |
+| `scar_core_qw4_spec_draft_horizon` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Seletor adaptativo de horizonte especulativo via `match_len` + `m_8`/`max_prob` + vácuo (`scar_qw4_agent.c` + Gate `38`, Wave 2J-3) |
+| `scar_core_qw4_spec_accept_match` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Predicado único lossless de aceite especulativo (`scar_qw4_engine_cpu.c` + `scar_qw4_metal.mm` + Gate `38`, Wave 2J-3) |
+| `SCAR_QW4_SC_CTRL_Q15_ONLY_SB0` | `native/include/scar_math_2e_core.inc` | C11 / C++20 / CUDA / MSL | Bit `0x04000000u` restringindo reforço Q15 em `6c_chunk` ao token garantido `sb==0` (`scar_infer_shaders.metal` + `scar_qw4_metal.mm`, Wave 2J-3) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
@@ -151,6 +158,11 @@
 | `SCAR_QW4_SGM_MAX_EXP_SPAN` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (span máximo `8` de `tile_e` para `k_qw4_block_gemm_i4_sgm`, `1×` em MSL, Wave 2F-2) |
 | `SCAR_QW4_SGM_F16_SCALE_EXP_MIN` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (piso `1u` `2^-14` de expoente FP16 normal de `block_scale`, `1×` em MSL, Wave 2F-2) |
 | `SCAR_QW4_SGM_F16_SCALE_EXP_MAX` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (teto `26u` `2^12` anti-overflow de `8*bs` em `half`, `1×` em MSL, Wave 2F-2) |
+| `SCAR_QW4_SPEC_H2_SIZE` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (tabela 2-gram `65536u` em `ScarQw4TokenDrafter`, Wave 2J-3) |
+| `SCAR_QW4_SPEC_H4_SIZE` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (tabela 4-gram `65536u` em `ScarQw4TokenDrafter`, Wave 2J-3) |
+| `SCAR_QW4_SPEC_MAX_HOPS` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (limite `16u` saltos na cadeia 2-gram `O(1)` em `scar_qw4_agent.c`, Wave 2J-3) |
+| `SCAR_QW4_SPEC_MAX_MATCH_EXT` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (extensão reversa máxima `16u` tokens em `scar_qw4_agent.c`, Wave 2J-3) |
+| `scar_core_qw4_bank_ctrl_q15_only_sb0` | `native/include/scar_math_2e_core.inc` | Já em `scar_math_2e_core.inc` (extrator bit 26 `Q15_ONLY_SB0` em `k_qw4_scache_mh_recall_chunk`, Wave 2J-3) |
 
 ### Estado 3 — Dívida DRY Aberta
 - **0 itens.**

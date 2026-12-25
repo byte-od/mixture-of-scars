@@ -17350,6 +17350,210 @@ static int test_gate37_wave2e2_biorth_kb8_squared_energy_and_coherent_drain(void
     return 0;
 }
 
+/* ============================================================================
+ * Gate 38: Wave 2J-3 Sovereign Speculative Decode (Bounded Dual-Hash Drafter,
+ *          Fail-Closed Validators, C99 Spec Verify Parity & Router Guards)
+ * ============================================================================ */
+static int test_gate38_wave2j3_speculative_decode_c99(void) {
+    /* 38a: scar_core_qw4_spec_draft_horizon & scar_core_qw4_spec_accept_match edge cases */
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(0u, 8u, 0.9f, 2u, 0.5f, 0u) == 0u, "Gate 38a: match<2 -> 0");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(1u, 8u, 0.9f, 2u, 0.5f, 0u) == 0u, "Gate 38a: match==1 -> 0");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(2u, 8u, 0.9f, 2u, 0.5f, 0u) == 4u, "Gate 38a: match==2 -> 4");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(3u, 8u, 0.9f, 2u, 0.5f, 0u) == 6u, "Gate 38a: match==3 -> 6");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(4u, 8u, 0.9f, 2u, 0.5f, 0u) == 8u, "Gate 38a: match>=4 -> 8");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 99u, 0.9f, 2u, 0.5f, 0u) == SCAR_QW4_SPEC_MAX_DRAFT, "Gate 38a: cap max_draft");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 8u, 0.9f, 2u, 0.5f, 1u) == 0u, "Gate 38a: vacuum -> 0");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 8u, 0.9f, 2u, 0.02f, 0u) == 4u, "Gate 38a: low m8 throttles <= 4");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 8u, 0.25f, 12u, 0.0f, 0u) == 4u, "Gate 38a: m8==0 uncertain throttles <= 4");
+    CHECK_TRUE(scar_core_qw4_spec_draft_horizon(8u, 8u, (float)NAN, 2u, (float)NAN, 0u) == 8u, "Gate 38a: NaN sanitize safe");
+    CHECK_TRUE(scar_core_qw4_spec_accept_match(0u, 42u, 42u) == 1 &&
+               scar_core_qw4_spec_accept_match(0u, 42u, 43u) == 0 &&
+               scar_core_qw4_spec_accept_match(1u, 42u, 42u) == 0 &&
+               scar_core_qw4_spec_accept_match(0u, SCAR_QW4_VACUUM_TOKEN_SENTINEL, SCAR_QW4_VACUUM_TOKEN_SENTINEL) == 0,
+               "Gate 38a: accept_match semantics");
+
+    /* 38b: scar_qw4_validate_spec_verify_args fail-closed checks */
+    {
+        uint32_t tids[SCAR_QW4_SPEC_MAX_BATCH] = { 1u, 2u, 3u, 4u, 5u, 6u, 7u, 8u, 9u };
+        ScarQw4StepMetrics ms[SCAR_QW4_SPEC_MAX_BATCH];
+        uint32_t nacc = 0u;
+        CHECK_TRUE(scar_qw4_validate_spec_verify_args(tids, 4u, 64u, 0u, 1u, ms, &nacc) == 0, "Gate 38b: valid args");
+        CHECK_TRUE(scar_qw4_validate_spec_verify_args(NULL, 4u, 64u, 0u, 1u, ms, &nacc) != 0, "Gate 38b: NULL ids");
+        CHECK_TRUE(scar_qw4_validate_spec_verify_args(tids, 0u, 64u, 0u, 1u, ms, &nacc) != 0, "Gate 38b: count==0");
+        CHECK_TRUE(scar_qw4_validate_spec_verify_args(tids, SCAR_QW4_SPEC_MAX_BATCH + 1u, 64u, 0u, 1u, ms, &nacc) != 0,
+                   "Gate 38b: count > MAX_BATCH");
+        CHECK_TRUE(scar_qw4_validate_spec_verify_args(tids, 4u, 64u, SCAR_QW4_STEP_SKIP_READOUT, 1u, ms, &nacc) != 0,
+                   "Gate 38b: SKIP_READOUT must be rejected");
+        CHECK_TRUE(scar_qw4_validate_spec_verify_args(tids, 4u, 4u, 0u, 1u, ms, &nacc) != 0,
+                   "Gate 38b: token >= vocab_size rejected");
+        CHECK_TRUE(scar_qw4_validate_spec_verify_args(tids, 4u, 64u, (1u << SCAR_QW4_STEP_ROUTE_SHIFT), 1u, ms, &nacc) != 0,
+                   "Gate 38b: invalid route bank rejected");
+    }
+
+    /* 38c: ScarQw4TokenDrafter exact 4-gram direct hit, recency tie-break, ring wrap (>32768), and A^40000 O(1) immunity */
+    {
+        ScarQw4TokenDrafter* d = scar_qw4_token_drafter_create();
+        CHECK_TRUE(d != NULL, "Gate 38c: create drafter");
+        uint32_t out_d[SCAR_QW4_SPEC_MAX_DRAFT];
+        uint32_t mlen = 0u;
+        CHECK_TRUE(scar_qw4_token_drafter_propose(d, 8u, NULL, out_d, &mlen) == 0u, "Gate 38c: empty propose -> 0");
+
+        /* Push [10, 20, 30, 40, 101, 102, 103, 104, 105, 106, 107, 108], then 40 intervening occurrences of (30, 40, 999),
+         * then [10, 20, 30, 40] -> direct 4-gram table MUST find [101..108] despite >16 intervening 2-gram hits! */
+        const uint32_t seq1[12] = { 10u, 20u, 30u, 40u, 101u, 102u, 103u, 104u, 105u, 106u, 107u, 108u };
+        scar_qw4_token_drafter_push_batch(d, seq1, 12u);
+        for (uint32_t r = 0u; r < 40u; ++r) {
+            const uint32_t noise[3] = { 30u, 40u, 900u + r };
+            scar_qw4_token_drafter_push_batch(d, noise, 3u);
+        }
+        const uint32_t query4[4] = { 10u, 20u, 30u, 40u };
+        scar_qw4_token_drafter_push_batch(d, query4, 4u);
+        uint32_t nd = scar_qw4_token_drafter_propose(d, 8u, NULL, out_d, &mlen);
+        CHECK_TRUE(nd == 8u && mlen == 4u &&
+                   out_d[0] == 101u && out_d[7] == 108u,
+                   "Gate 38c: 4-gram direct hit failed past 40 intervening 2-gram hits");
+
+        /* Recency tie-break: push two identical 2-grams (50, 60) -> [71, 72] then (50, 60) -> [81, 82], then (50, 60) */
+        const uint32_t rec_seq[10] = { 50u, 60u, 71u, 72u, 50u, 60u, 81u, 82u, 50u, 60u };
+        scar_qw4_token_drafter_push_batch(d, rec_seq, 10u);
+        nd = scar_qw4_token_drafter_propose(d, 8u, NULL, out_d, &mlen);
+        CHECK_TRUE(nd == 4u && mlen == 2u && out_d[0] == 81u && out_d[1] == 82u,
+                   "Gate 38c: recency tie-break did not pick latest match");
+
+        /* Ring wrap past SCAR_QW4_SPEC_RING_CAP (32768) + pathological A^40000 O(1) bounded push/propose */
+        scar_qw4_token_drafter_reset(d);
+        for (uint32_t i = 0u; i < 40000u; ++i) {
+            scar_qw4_token_drafter_push(d, 7u);
+        }
+        nd = scar_qw4_token_drafter_propose(d, 8u, NULL, out_d, &mlen);
+        CHECK_TRUE(nd >= 1u && out_d[0] == 7u, "Gate 38c: wrapped A^40000 repeat failed");
+
+        /* Eviction test: push old unique pattern at pos 0, push 33000 distinct tokens -> old pattern MUST be expired! */
+        scar_qw4_token_drafter_reset(d);
+        const uint32_t old_pat[6] = { 50001u, 50002u, 50003u, 50004u, 50005u, 50006u };
+        scar_qw4_token_drafter_push_batch(d, old_pat, 6u);
+        for (uint32_t i = 0u; i < 33000u; ++i) {
+            scar_qw4_token_drafter_push(d, 60000u + i);
+        }
+        scar_qw4_token_drafter_push_batch(d, old_pat, 4u);
+        nd = scar_qw4_token_drafter_propose(d, 8u, NULL, out_d, &mlen);
+        CHECK_TRUE(nd == 0u, "Gate 38c: expired pre-wrap pattern must not produce stale match");
+        scar_qw4_token_drafter_destroy(d);
+    }
+
+    /* 38d: End-to-end C99 scar_qw4_cpu_spec_verify_tokens & scar_qw4_live_think_router_step_spec parity + snapshot match */
+    {
+        char pm[512], pe[512], pb[512], pu[512];
+        int pid = (int)getpid();
+        (void)scar_fmt_tmp_path(pm, sizeof(pm), "scar_g38_m_%d.qw4.scar", pid);
+        (void)scar_fmt_tmp_path(pe, sizeof(pe), "scar_g38_e_%d.eng.scar", pid);
+        (void)scar_fmt_tmp_path(pb, sizeof(pb), "scar_g38_b_%d.bpe.scar", pid);
+        (void)scar_fmt_tmp_path(pu, sizeof(pu), "scar_g38_u_%d.uscar",    pid);
+        uint64_t ch38 = 0ULL;
+        (void)unlink(pm); (void)unlink(pe); (void)unlink(pb); (void)unlink(pu);
+        CHECK_TRUE(scar_test_qw4_build_full_fixture(pm, pe, pb, pu, &ch38) == 0, "Gate 38d: build synth fixture");
+
+        ScarQw4EngineConfig cfg;
+        scar_qw4_default_engine_config(&cfg);
+        cfg.verify_crc = 0;
+        cfg.ring_len   = 32u;
+        cfg.biorth_slots = 16u;
+        cfg.sink_len   = 2u;
+        cfg.anti_loop_pen = 0.25f;
+        cfg.reactive_anti_loop = 1;
+        cfg.auto_cap_gain = 1.0f;
+
+        ScarQw4CpuEngine *c_seq = NULL, *c_spec = NULL;
+        CHECK_TRUE(scar_qw4_cpu_open(pm, pe, pb, NULL, &cfg, &c_seq) == 0 &&
+                   scar_qw4_cpu_open(pm, pe, pb, NULL, &cfg, &c_spec) == 0,
+                   "Gate 38d: open CPU engines");
+        ScarQw4ModelInfo info;
+        CHECK_TRUE(scar_qw4_cpu_get_info(c_seq, &info) == 0, "Gate 38d: get info");
+
+        /* Generate 6-token sequential ground truth */
+        uint32_t gt_in[6];
+        ScarQw4StepMetrics gt_m[6];
+        gt_in[0] = 3u % info.vocab_size;
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(c_seq, gt_in[i], 0u, NULL, &gt_m[i]) == 0, "Gate 38d: seq step");
+            if (i + 1u < 6u) gt_in[i + 1u] = gt_m[i].chosen_token;
+        }
+
+        /* Full accept (n_acc == 6) + exact snapshot equality */
+        ScarQw4StepMetrics sp_m[SCAR_QW4_SPEC_MAX_BATCH];
+        uint32_t n_acc = 0u;
+        CHECK_TRUE(scar_qw4_cpu_spec_verify_tokens(c_spec, gt_in, 6u, 0u, sp_m, &n_acc) == 0 &&
+                   n_acc == 6u, "Gate 38d: CPU full accept n_acc==6");
+        for (uint32_t i = 0u; i < 6u; ++i) {
+            CHECK_TRUE(sp_m[i].chosen_token == gt_m[i].chosen_token && sp_m[i].delta_bytes == 0,
+                       "Gate 38d: CPU full accept metrics match");
+        }
+        size_t ssz = scar_qw4_cpu_state_snapshot_bytes(c_seq);
+        uint8_t* s1 = (uint8_t*)malloc(ssz);
+        uint8_t* s2 = (uint8_t*)malloc(ssz);
+        size_t w1 = 0u, w2 = 0u;
+        CHECK_TRUE(s1 && s2 &&
+                   scar_qw4_cpu_save_state_mem(c_seq, s1, ssz, &w1) == 0 &&
+                   scar_qw4_cpu_save_state_mem(c_spec, s2, ssz, &w2) == 0 &&
+                   w1 == w2 && memcmp(s1, s2, w1) == 0,
+                   "Gate 38d: CPU full accept 0-ULP snapshot parity");
+
+        /* Partial accept (tamper gt_in[3] -> n_acc == 3) + router_step_spec with rem_gen_budget==1 fallback */
+        CHECK_TRUE(scar_qw4_cpu_reset_state(c_seq) == 0 && scar_qw4_cpu_reset_state(c_spec) == 0, "Gate 38d: reset");
+        uint32_t bad_in[6];
+        memcpy(bad_in, gt_in, sizeof(bad_in));
+        bad_in[3] = (bad_in[3] + 1u) % info.vocab_size;
+        CHECK_TRUE(scar_qw4_cpu_spec_verify_tokens(c_spec, bad_in, 6u, 0u, sp_m, &n_acc) == 0 &&
+                   n_acc == 3u, "Gate 38d: CPU partial accept n_acc==3");
+        for (uint32_t i = 0u; i < 3u; ++i) {
+            ScarQw4StepMetrics sm;
+            CHECK_TRUE(scar_qw4_cpu_step_token_ex(c_seq, bad_in[i], 0u, NULL, &sm) == 0, "Gate 38d: seq3");
+        }
+        CHECK_TRUE(scar_qw4_cpu_save_state_mem(c_seq, s1, ssz, &w1) == 0 &&
+                   scar_qw4_cpu_save_state_mem(c_spec, s2, ssz, &w2) == 0 &&
+                   w1 == w2 && memcmp(s1, s2, w1) == 0,
+                   "Gate 38d: CPU partial accept 0-ULP snapshot parity");
+
+        /* Router step_spec with Drafter seeded on gt_in -> verifies spec_rounds > 0 and budget guard */
+        CHECK_TRUE(scar_qw4_cpu_reset_state(c_spec) == 0, "Gate 38d: reset for router");
+        ScarQw4BackendOps ops;
+        CHECK_TRUE(scar_qw4_backend_init_cpu(c_spec, &ops) == 0 && ops.spec_verify_tokens != NULL, "Gate 38d: init ops");
+        ScarQw4RingBankRoles roles;
+        scar_qw4_ring_bank_roles(info.num_ring_banks, info.ring_banks, &roles);
+        ScarQw4LiveThinkRouter rt;
+        scar_qw4_live_think_router_init(&rt, &roles, 0);
+        ScarQw4TokenDrafter* dr = scar_qw4_token_drafter_create();
+        CHECK_TRUE(dr != NULL, "Gate 38d: create router drafter");
+        const uint32_t seed_toks[8] = { 1u, gt_in[0], gt_in[1], gt_in[2], gt_in[3], gt_in[4], 1u, gt_in[0] };
+        scar_qw4_token_drafter_push_batch(dr, seed_toks, 8u);
+        uint32_t stepped_toks[SCAR_QW4_SPEC_MAX_BATCH];
+        ScarQw4StepMetrics stepped_m[SCAR_QW4_SPEC_MAX_BATCH];
+        uint32_t n_st = 0u;
+        ScarQw4SpecStats st_s;
+        memset(&st_s, 0, sizeof(st_s));
+        CHECK_TRUE(scar_qw4_live_think_router_step_spec(
+                       &rt, &ops, ops.get_bpe(ops.ctx), dr, 4u, 6u, gt_in[0], NULL, 0u, NULL,
+                       stepped_toks, stepped_m, &n_st, &st_s) == 0 &&
+                   n_st >= 2u && st_s.spec_rounds == 1ULL && st_s.accepted_drafts == (uint64_t)(n_st - 1u),
+                   "Gate 38d: router_step_spec accepted drafted tokens");
+        /* rem_gen_budget == 1 MUST fall back to 1-token step (never overstep max_tokens!) */
+        CHECK_TRUE(scar_qw4_live_think_router_step_spec(
+                       &rt, &ops, ops.get_bpe(ops.ctx), dr, 4u, 1u, stepped_m[n_st - 1u].chosen_token,
+                       NULL, 0u, &stepped_m[n_st - 1u], stepped_toks, stepped_m, &n_st, &st_s) == 0 &&
+                   n_st == 1u && st_s.fallback_steps == 1ULL,
+                   "Gate 38d: rem_gen_budget==1 must fall back to 1-token step");
+
+        scar_qw4_token_drafter_destroy(dr);
+        free(s1); free(s2);
+        scar_qw4_cpu_close(c_seq);
+        scar_qw4_cpu_close(c_spec);
+        (void)unlink(pm); (void)unlink(pe); (void)unlink(pb); (void)unlink(pu);
+    }
+
+    printf("[PASS] Gate 38: Wave 2J-3 Sovereign Speculative Decode (Bounded Dual-Hash Drafter, Fail-Closed Validators & C99 Router Parity)\n");
+    return 0;
+}
+
 int main(void) {
     printf("=== Sovereign Native C99/C11 Phase 0 & Phase 4 Verification Suite ===\n");
     if (test_gate1_math_2e_and_tsallis() != 0) return 1;
@@ -17389,6 +17593,7 @@ int main(void) {
     if (test_gate35_wave2d4_hier_prune_exact() != 0) return 1;
     if (test_gate36_wave2e1_bpe_nlogn_prompt_file_and_256k_cap() != 0) return 1;
     if (test_gate37_wave2e2_biorth_kb8_squared_energy_and_coherent_drain() != 0) return 1;
-    printf("=== ALL 37 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
+    if (test_gate38_wave2j3_speculative_decode_c99() != 0) return 1;
+    printf("=== ALL 38 SOVEREIGN C99 PHASE 0 & PHASE 4 GATES PASSED 100%% ===\n");
     return 0;
 }

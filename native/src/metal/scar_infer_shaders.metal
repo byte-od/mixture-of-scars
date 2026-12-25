@@ -15248,6 +15248,9 @@ kernel void k_qw4_scache_mh_recall_chunk(
     uint sink_cnt  = min(d_sc_meta[2], sink_len);
     uint evicted   = d_sc_meta[4];
     uint q15_unit  = scar_core_qw4_q15_unit_u32(gqa_rep);
+    if (scar_core_qw4_bank_ctrl_q15_only_sb0(sp.bank_ctrl_flags) != 0 && sb != 0u) {
+        q15_unit = 0u;
+    }
     uint q_stride  = has_qgate ? (2u * o_in) : o_in;
 
     /* ~6.10 KiB TG SRAM (<= 8 KiB -> 4 TG/core occupancy on Apple AGX!) */

@@ -1,6 +1,6 @@
 # Categoria F3 — Motor Qwen4-SCache (`scar_qw4_engine.h`, `scar_qw4_internal.h`), Camada Agêntica (`scar_qw4_agent.h`) & Ferramentas
 
-> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`177` Estado 1 + `13` Estado 2 = `190` símbolos (`0` Estado 3)**
+> [← Voltar ao Índice Principal do Catálogo DRY](../dry_symbol_catalog.md) · **Categoria `F3`** · **`191` Estado 1 + `12` Estado 2 = `203` símbolos (`0` Estado 3)**
 
 ## Categoria F3 — Motor Qwen4-SCache (`scar_qw4_engine.h`, `scar_qw4_internal.h`), Camada Agêntica (`scar_qw4_agent.h`) & Ferramentas
 
@@ -184,12 +184,25 @@
 | `scar_qw4_uscar_mint_from_cap_rows` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Unpack + causal targets + `uscar_v2_mint_rrr_cartridge` + refresh + `scar_secure_zero_mem` (`scar_qw4_containers.c` + `Metal` + `CUDA`, Stage B-2) |
 | `scar_qw4_unit_row_2e_knorm_f32` | `native/include/scar_qw4_internal.h` | C11 / C++20 | Normalização unitária `2^E` host retornando `knorm_u32` empacotado 32-bit sem clamp `FLT_MAX` (`scar_qw4_engine_cpu.c` + Gate 37, Wave 2H-1) |
 | `scar_qw4_biorth_rebuild_ginv_all_host` | `native/include/scar_qw4_internal.h` | C11 / C++20 / CUDA | Reconstrutor único FP64 Cholesky de `sc_biorth_ginv` + `u_loo` pós-`load_state` (`scar_qw4_containers.c` + `C99` + `Metal` + `CUDA`, Wave 2H-1) |
+| `scar_qw4_validate_spec_verify_args` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Validador fail-closed de `spec_verify_tokens` rejeitando `SKIP_READOUT` (`C99` + `Metal` + `CUDA` + Gate 38, Wave 2J-3) |
+| `scar_qw4_spec_verify_seq_cb` | `native/include/scar_qw4_engine.h` | C11 / C++20 / CUDA | Verificador sequencial early-exit único (`C99` + `CUDA` + fallback `Metal`, Wave 2J-3) |
+| `scar_qw4_cpu_spec_verify_tokens` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Verificação especulativa C99 (`engine_cpu.c` + `agent.c` + Gate 38, Wave 2J-3) |
+| `scar_qw4_metal_spec_verify_tokens` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Verificação especulativa Zero-SCache-Clone Metal (`metal.mm` + `agent.h` + Gate 27ai, Wave 2J-3) |
+| `scar_qw4_metal_set_readout_params` | `native/include/scar_qw4_engine.h` | C11 / C++20 | Atualização readout-only `Tsallis-1.5`/vácuo/anti-loop em Metal (`metal.mm` + `agent.h` + Gate 27ai) |
+| `ScarQw4TokenDrafter` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Índice rolling dual-hash `O(1)` (`768 KiB`) sem modelo draft (`agent.c` + `infer.c` + `serve.c` + Gates 38/27ai, Wave 2J-3) |
+| `ScarQw4SpecStats` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Telemetria especulativa (`agent.c` + `infer.c` + Gates 38/27ai, Wave 2J-3) |
+| `scar_qw4_token_drafter_create` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Alocador `768 KiB` `ScarQw4TokenDrafter` (`agent.c` + `infer.c` + `serve.c` + Gates 38/27ai, Wave 2J-3) |
+| `scar_qw4_token_drafter_destroy` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Liberador `ScarQw4TokenDrafter` (`agent.c` + `infer.c` + `serve.c` + Gates 38/27ai, Wave 2J-3) |
+| `scar_qw4_token_drafter_reset` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Reset `O(1)` de `ScarQw4TokenDrafter` (`agent.c` + `serve.c` + Gate 38, Wave 2J-3) |
+| `scar_qw4_token_drafter_push` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Inserção `O(1)` 2-gram+4-gram (`agent.c` + `infer.c` + `serve.c` + Gates 38/27ai, Wave 2J-3) |
+| `scar_qw4_token_drafter_push_batch` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Seed em lote de `ScarQw4TokenDrafter` (`agent.c` + `infer.c` + `serve.c` + Gates 38/27ai, Wave 2J-3) |
+| `scar_qw4_token_drafter_propose` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Proposta determinística de continuações (`agent.c` + Gate 38, Wave 2J-3) |
+| `scar_qw4_live_think_router_step_spec` | `native/include/scar_qw4_agent.h` | C11 / C++20 | Passo especulativo router-safe com dry-run de bancos/freio (`agent.c` + `infer.c` + `serve.c` + Gates 38/27ai, Wave 2J-3) |
 
 ### Estado 2 — Uso Único (`<= 1` uso direto ou `1` TU local, Alvo de Promoção Definido)
 | Símbolo (`<= 1` / Local) | Local Atual | Alvo de Promoção no 2º Consumidor |
 | :--- | :--- | :--- |
 | `scar_qw4_cpu_set_readout_params` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (`scar_qw4_engine.h`; ligado via `scar_qw4_agent.c`, promover no 2º chamador direto) |
-| `scar_qw4_metal_set_readout_params` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (`scar_qw4_engine.h`; ligado via `scar_qw4_agent.h`, promover no 2º chamador direto) |
 | `scar_qw4_metal_save_state_file` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (`scar_qw4_engine.h`; ligado via `scar_qw4_agent.h`, promover no 2º chamador direto) |
 | `scar_qw4_metal_load_state_file` | `native/include/scar_qw4_engine.h` | Já na C ABI pública (`scar_qw4_engine.h`; ligado via `scar_qw4_agent.h`, promover no 2º chamador direto) |
 | `scar_qw4_prefix_cache_clear` | `native/include/scar_qw4_agent.h` | Já na C ABI pública (`scar_qw4_agent.h`; wrapper sobre `scar_qw4_prefix_cache_purge`) |

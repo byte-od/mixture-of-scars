@@ -869,6 +869,49 @@ static inline int scar_qw4_validate_prefill_args(
     return scar_qw4_validate_prefill_args_ex(token_ids, count, vocab_size, step_flags, 1u, out_last_logits_opt);
 }
 
+/* Wave 2J-3 DRY: Single-source fail-closed validator for speculative batch verification across C99, Metal & CUDA.
+ * Explicitly rejects SCAR_QW4_STEP_SKIP_READOUT (speculative verification requires exact Tsallis-1.5 readout). */
+static inline int scar_qw4_validate_spec_verify_args(
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint32_t vocab_size,
+    uint32_t step_flags,
+    uint32_t num_banks,
+    const ScarQw4StepMetrics* out_metrics,
+    const uint32_t* out_n_accepted
+) {
+    if (token_ids == NULL || out_metrics == NULL || out_n_accepted == NULL ||
+        count == 0u || count > SCAR_QW4_SPEC_MAX_BATCH || vocab_size == 0u) {
+        return -1;
+    }
+    if ((step_flags & SCAR_QW4_STEP_SKIP_READOUT) != 0u) return -1;
+    if (scar_qw4_validate_step_flags_ex(step_flags, num_banks, NULL) != 0) return -1;
+    for (uint32_t i = 0u; i < count; ++i) {
+        if (token_ids[i] >= vocab_size) return -1;
+    }
+    return 0;
+}
+
+/* Wave 2J-3 DRY: Single-source sequential early-exit speculative verify helper shared by CPU, CUDA & Metal fallback.
+ * Commits 1..count input tokens (always >= 1), stopping at the first mismatch or epistemic vacuum. */
+typedef int (*ScarQw4StepTokenExFn)(
+    void* ctx,
+    uint32_t token_id,
+    uint32_t step_flags,
+    float* out_logits_opt,
+    ScarQw4StepMetrics* out_metrics
+);
+
+int scar_qw4_spec_verify_seq_cb(
+    void* ctx,
+    ScarQw4StepTokenExFn step_fn,
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint32_t step_flags,
+    ScarQw4StepMetrics* out_metrics,
+    uint32_t* out_n_accepted
+);
+
 /* Single-source fail-closed validator for Online RRR uscar_remember_tokens across C99, Metal & CUDA. */
 static inline int scar_qw4_validate_uscar_remember_args(
     uint64_t cartridge_hash,
@@ -918,6 +961,15 @@ int  scar_qw4_cpu_prefill_tokens(
     uint32_t step_flags,
     float* out_last_logits_opt,
     ScarQw4StepMetrics* out_last_metrics
+);
+/* Wave 2J-3: Speculative batch verification (C99 exact sequential early-exit reference; *out_n_accepted in [1..count]). */
+int  scar_qw4_cpu_spec_verify_tokens(
+    ScarQw4CpuEngine* eng,
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint32_t step_flags,
+    ScarQw4StepMetrics* out_metrics,
+    uint32_t* out_n_accepted
 );
 
 /* Wave D1: Single-source causal fact target synthesis (salience-weighted backward suffix-mean, zero Softmax/exp)
@@ -1090,6 +1142,17 @@ int  scar_qw4_metal_prefill_tokens(
     float* out_last_logits_opt,
     ScarQw4StepMetrics* out_last_metrics
 );
+/* Wave 2J-3: Zero-SCache-Clone GPU-Shadow speculative batch verification (1 <= count <= SCAR_QW4_SPEC_MAX_BATCH).
+ * Exact vs sequential when rval+count <= b_cap (up to SGM FP16 tolerance); matches Wave 2H-2 chunked SCache when evicting;
+ * transparently falls back to sequential early-exit step_token_ex when ineligible (uscar, hier_prune, small bank, sink-fill, OOM). */
+int  scar_qw4_metal_spec_verify_tokens(
+    ScarQw4MetalEngine* eng,
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint32_t step_flags,
+    ScarQw4StepMetrics* out_metrics,
+    uint32_t* out_n_accepted
+);
 
 int  scar_qw4_metal_gdpr_wipe_0x00(ScarQw4MetalEngine* eng, uint64_t cartridge_hash);
 int  scar_qw4_metal_uscar_remember_tokens(
@@ -1205,6 +1268,15 @@ int  scar_qw4_cuda_prefill_tokens(
     uint32_t step_flags,
     float* out_last_logits_opt,
     ScarQw4StepMetrics* out_last_metrics
+);
+/* Wave 2J-3: Speculative batch verification (CUDA sequential early-exit parity wrapper; *out_n_accepted in [1..count]). */
+int  scar_qw4_cuda_spec_verify_tokens(
+    ScarQw4CudaEngine* eng,
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint32_t step_flags,
+    ScarQw4StepMetrics* out_metrics,
+    uint32_t* out_n_accepted
 );
 
 int  scar_qw4_cuda_gdpr_wipe_0x00(ScarQw4CudaEngine* eng, uint64_t cartridge_hash);

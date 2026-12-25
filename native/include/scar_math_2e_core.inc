@@ -2948,6 +2948,15 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_ple_conv_ring_len(SCAR_M2E_U32 conv_k, SCAR_M
 #define SCAR_QW4_SGM_RAW_TM              32u
 #define SCAR_QW4_SGM_RAW_ROWS_PER_TG     32u
 #define SCAR_QW4_SGM_RAW_MIN_ROWS        8u
+#define SCAR_QW4_SGM_MIN_BATCH           4u
+/* Wave 2J-3: Sovereign Speculative Decode bounded O(1) constants (C11 / C++20 / CUDA / Metal MSL). */
+#define SCAR_QW4_SPEC_MAX_DRAFT          8u
+#define SCAR_QW4_SPEC_MAX_BATCH          (1u + SCAR_QW4_SPEC_MAX_DRAFT)
+#define SCAR_QW4_SPEC_RING_CAP           32768u
+#define SCAR_QW4_SPEC_H2_SIZE            65536u
+#define SCAR_QW4_SPEC_H4_SIZE            65536u
+#define SCAR_QW4_SPEC_MAX_HOPS           16u
+#define SCAR_QW4_SPEC_MAX_MATCH_EXT      16u
 #define SCAR_QW4_SGM_MAX_EXP_SPAN        8
 #define SCAR_QW4_SGM_F16_SCALE_EXP_MIN   1u /* 2^-14: since |q|>=1, |q*bs|>=2^-14 (strictly normal FP16) */
 #define SCAR_QW4_SGM_F16_SCALE_EXP_MAX  26u /* 2^+11 (<2^12): guarantees |8*bs| < 32768 < 65504 (zero FP16 overflow) */
@@ -3367,9 +3376,9 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_bank_ctrl_clear_mask(SCAR_M2E_U32 bank_ct
     return (bank_ctrl_flags >> (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_CLEAR_SHIFT) & (SCAR_M2E_U32)0xFFu;
 }
 
-/* Wave 2G-1/2H-1/2H-2/2I-1/2I-2 DRY: Upper bits [16..25] of ScarGpuQw4ScacheParams.bank_ctrl_flags for T_blk<=64 score precompute,
- * chunked SCache, and pre-quantized Q_rot FP16 (0 ABI struct growth: bit 16 = pre_en, bits [17..23] = sub_b / t_blk in [0..127],
- * bit 24 = chunk_en, bit 25 = q_pre_f16). */
+/* Wave 2G-1/2H-1/2H-2/2I-1/2I-2/2J-3 DRY: Upper bits [16..26] of ScarGpuQw4ScacheParams.bank_ctrl_flags for T_blk<=64 score precompute,
+ * chunked SCache, pre-quantized Q_rot FP16, and sb==0-only Q15 reinforcement (0 ABI struct growth: bit 16 = pre_en,
+ * bits [17..23] = sub_b / t_blk in [0..127], bit 24 = chunk_en, bit 25 = q_pre_f16, bit 26 = q15_only_sb0). */
 #define SCAR_QW4_SC_PRE_BLK                 64u
 #define SCAR_QW4_MAX_CHUNK_JOINT_SLOTS      (SCAR_QW4_MAX_JOINT_SLOTS + SCAR_QW4_SC_PRE_BLK)
 #define SCAR_QW4_SC_CTRL_PRE_EN_BIT         0x00010000u
@@ -3377,6 +3386,7 @@ SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_bank_ctrl_clear_mask(SCAR_M2E_U32 bank_ct
 #define SCAR_QW4_SC_CTRL_PRE_SUB_MASK       0x7Fu
 #define SCAR_QW4_SC_CTRL_CHUNK_BIT          0x01000000u
 #define SCAR_QW4_SC_CTRL_Q_PRE_F16          0x02000000u
+#define SCAR_QW4_SC_CTRL_Q15_ONLY_SB0       0x04000000u
 #define SCAR_QW4_Q_PRE_F16_MIN_HD           4u
 #define SCAR_QW4_SO2_PREP_QPRE_F16_BIT      0x80000000u
 
@@ -3404,6 +3414,45 @@ SCAR_M2E_FN int scar_core_qw4_sc_pre_ctrl_chunk(SCAR_M2E_U32 bank_ctrl_flags) {
 
 SCAR_M2E_FN int scar_core_qw4_bank_ctrl_q_pre_f16(SCAR_M2E_U32 bank_ctrl_flags) {
     return ((bank_ctrl_flags & (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_Q_PRE_F16) != (SCAR_M2E_U32)0u) ? 1 : 0;
+}
+
+SCAR_M2E_FN int scar_core_qw4_bank_ctrl_q15_only_sb0(SCAR_M2E_U32 bank_ctrl_flags) {
+    return ((bank_ctrl_flags & (SCAR_M2E_U32)SCAR_QW4_SC_CTRL_Q15_ONLY_SB0) != (SCAR_M2E_U32)0u) ? 1 : 0;
+}
+
+/* Wave 2J-3 DRY: Single-source speculative draft horizon selector (Component 7 m_8 / max_prob + vacuum guard). */
+SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_spec_draft_horizon(
+    SCAR_M2E_U32 match_len,
+    SCAR_M2E_U32 max_draft,
+    float last_max_prob,
+    SCAR_M2E_U32 last_support_size,
+    float last_cap_margin_m8,
+    SCAR_M2E_U32 last_is_vac
+) {
+    if (last_is_vac != (SCAR_M2E_U32)0u || match_len < (SCAR_M2E_U32)2u || max_draft == (SCAR_M2E_U32)0u) {
+        return (SCAR_M2E_U32)0u;
+    }
+    SCAR_M2E_U32 cap = (max_draft > (SCAR_M2E_U32)SCAR_QW4_SPEC_MAX_DRAFT)
+        ? (SCAR_M2E_U32)SCAR_QW4_SPEC_MAX_DRAFT : max_draft;
+    SCAR_M2E_U32 h = (match_len >= (SCAR_M2E_U32)4u) ? (SCAR_M2E_U32)8u
+                   : ((match_len == (SCAR_M2E_U32)3u) ? (SCAR_M2E_U32)6u : (SCAR_M2E_U32)4u);
+    float m8 = scar_core_sanitize_f32(last_cap_margin_m8);
+    float mp = scar_core_sanitize_f32(last_max_prob);
+    if ((m8 > 0.0f && m8 < 0.05f) ||
+        (m8 <= 0.0f && last_support_size > (SCAR_M2E_U32)8u && mp > 0.0f && mp < 0.35f)) {
+        if (h > (SCAR_M2E_U32)4u) h = (SCAR_M2E_U32)4u;
+    }
+    return (h < cap) ? h : cap;
+}
+
+/* Wave 2J-3 DRY: Single-source lossless speculative token acceptance predicate (C99 / Metal / CUDA). */
+SCAR_M2E_FN int scar_core_qw4_spec_accept_match(
+    SCAR_M2E_U32 is_vacuum,
+    SCAR_M2E_U32 chosen_token,
+    SCAR_M2E_U32 draft_token
+) {
+    if (is_vacuum != (SCAR_M2E_U32)0u || chosen_token == (SCAR_M2E_U32)SCAR_QW4_VACUUM_TOKEN_SENTINEL) return 0;
+    return (chosen_token == draft_token) ? 1 : 0;
 }
 
 SCAR_M2E_FN SCAR_M2E_U32 scar_core_qw4_so2_prep_rot_dim(SCAR_M2E_U32 aux1) {

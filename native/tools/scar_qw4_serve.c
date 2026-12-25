@@ -92,6 +92,7 @@ static void serve_print_usage(void) {
         "  --anti-loop <float>     Generation-only recent-token repulsion (default: 0.0)\n"
         "  --reactive-anti-loop    Enable reactive cycle repulsion & circular <think> brake\n"
         "  --think-budget <0..16384> Hard token budget for <think> before deterministic </think> close (0=off)\n"
+        "  --spec-draft <0..8>     Sovereign bounded O(1) speculative draft horizon (0=off, lossless Metal GPU verify)\n"
         "  --so2-phase <0|mult64>  Proper-time SO(2) phase dim (default: 64)\n"
         "  --ring-beta <float>     SCache sliding ring inverse-temp beta\n"
         "  --load-state <path>     Optional initial SCARQW4S snapshot to load at startup\n"
@@ -471,6 +472,8 @@ typedef struct {
     float               base_anti_loop;
     float               auto_cap_gain;
     uint32_t            think_budget;
+    uint32_t            spec_draft;
+    ScarQw4TokenDrafter* drafter;
     int                 reactive_anti_loop;
     uint64_t            init_state_bytes;
     uint64_t            uscar_epoch;
@@ -574,7 +577,7 @@ static int serve_handle_health(int cfd, ServeState* st) {
         "\"d_model\":%u,\"num_layers\":%u,\"vocab_size\":%u,"
         "\"ring_profile\":\"%s\",\"num_ring_banks\":%u,\"ring_fp16\":%s,\"biorth_fp16\":%s,"
         "\"ring_elastic\":%s,\"hier_prune\":%s,\"biorth_buckets\":%u,\"auto_cap_gain\":%.3f,"
-        "\"reactive_anti_loop\":%s,\"think_budget\":%u,"
+        "\"reactive_anti_loop\":%s,\"think_budget\":%u,\"spec_draft\":%u,"
         "\"has_uscar\":%s,\"uscar_epoch\":%llu,"
         "\"uscar_active_cartridges\":%u,\"uscar_capacity\":%u,\"uscar_drain_mints\":%llu,"
         "\"scache_state_bytes\":%llu,\"delta_bytes\":%lld,"
@@ -588,7 +591,7 @@ static int serve_handle_health(int cfd, ServeState* st) {
         st->info.biorth_fp16 ? "true" : "false",
         st->info.ring_elastic ? "true" : "false", st->info.hier_prune ? "true" : "false",
         st->info.biorth_buckets, (double)st->auto_cap_gain,
-        st->reactive_anti_loop ? "true" : "false", st->think_budget,
+        st->reactive_anti_loop ? "true" : "false", st->think_budget, st->spec_draft,
         st->info.has_uscar ? "true" : "false", (unsigned long long)eff_epoch,
         us.active_cartridges, us.capacity, (unsigned long long)st->uscar_drain_mints,
         (unsigned long long)sb, (long long)delta_b,
@@ -1122,6 +1125,11 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
     const size_t stop_hold = (max_stop_len > 1u) ? (max_stop_len - 1u) : 0u;
     size_t stream_emitted = 0u;
     int hit_stop_str = 0;
+    int spec_overstepped = 0;
+    if (st->drafter != NULL && st->spec_draft > 0u) {
+        scar_qw4_token_drafter_reset(st->drafter);
+        scar_qw4_token_drafter_push_batch(st->drafter, ptoks, n_tok_sz);
+    }
     double t_dec0 = scar_monotonic_ms();
 
     while (gen_tokens < req.max_tokens) {
@@ -1148,16 +1156,43 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
                 &sdec, &sse, &finish_reason, &hit_stop_str, &oom_err, &tptr, &tlen) != 0) {
             break;
         }
+        if (st->drafter != NULL) scar_qw4_token_drafter_push(st->drafter, tok);
 
         if (gen_tokens < req.max_tokens) {
-            if (scar_qw4_live_think_router_step_token(&think_rt, &st->ops, tok, tptr, (size_t)tlen, &m) != 0) {
+            uint32_t           stepped_toks[SCAR_QW4_SPEC_MAX_BATCH];
+            ScarQw4StepMetrics stepped_m[SCAR_QW4_SPEC_MAX_BATCH];
+            uint32_t           n_stepped = 0u;
+            if (scar_qw4_live_think_router_step_spec(
+                    &think_rt, &st->ops, st->bpe, st->drafter, st->spec_draft,
+                    req.max_tokens - gen_tokens, tok, tptr, (size_t)tlen, &m,
+                    stepped_toks, stepped_m, &n_stepped, NULL) != 0 || n_stepped == 0u) {
                 step_err = 1;
                 finish_reason = "stop";
                 break;
             }
-            stepped_gen++;
-            total_uscar_hits += (uint64_t)m.uscar_hits;
-            if (scar_qw4_live_think_router_check_brake(&think_rt, tok)) {
+            stepped_gen += n_stepped;
+            for (uint32_t si = 0u; si < n_stepped; ++si) {
+                total_uscar_hits += (uint64_t)stepped_m[si].uscar_hits;
+            }
+            int draft_stop = 0;
+            for (uint32_t si = 1u; si < n_stepped && gen_tokens < req.max_tokens; ++si) {
+                if (serve_emit_decoded_token(
+                        st->bpe, &req, stepped_toks[si], gen_toks, gen_toks_cap, &gen_tokens,
+                        &raw_out, &raw_len, &raw_cap, stop_hold, &stream_emitted,
+                        &sdec, &sse, &finish_reason, &hit_stop_str, &oom_err, NULL, NULL) != 0) {
+                    if (si + 1u < n_stepped) spec_overstepped = 1;
+                    draft_stop = 1;
+                    break;
+                }
+                if (st->drafter != NULL) scar_qw4_token_drafter_push(st->drafter, stepped_toks[si]);
+            }
+            if (draft_stop) {
+                if (stepped_gen > gen_tokens) stepped_gen = gen_tokens;
+                break;
+            }
+            m = stepped_m[n_stepped - 1u];
+            uint32_t last_stepped_tok = stepped_toks[n_stepped - 1u];
+            if (scar_qw4_live_think_router_check_brake(&think_rt, last_stepped_tok)) {
                 uint32_t close_toks[SCAR_QW4_THINK_CLOSE_MAX_TOKS];
                 uint32_t n_close = 0u;
                 uint32_t rem_budget = req.max_tokens - gen_tokens;
@@ -1180,6 +1215,7 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
                             brake_stop = 1;
                             break;
                         }
+                        if (st->drafter != NULL) scar_qw4_token_drafter_push(st->drafter, close_toks[ci]);
                     }
                     if (brake_stop) {
                         if (stepped_gen > gen_tokens) stepped_gen = gen_tokens;
@@ -1383,8 +1419,8 @@ static int serve_handle_chat_completions(int cfd, ServeState* st, const ServeHtt
         }
     }
 
-    /* Wave 1A / 2D-1: Capture exact turn-closed post-generation snapshot (skipped if auto-RRR drain just mutated .uscar!) */
-    if (rc == 0 && !drain_minted && st->cache != NULL && !g_serve_stop && !oom_err && !step_err &&
+    /* Wave 1A / 2D-1 / 2J-3: Capture exact turn-closed post-generation snapshot (skipped if auto-RRR drain or mid-batch stop-string overstep!) */
+    if (rc == 0 && !drain_minted && !spec_overstepped && st->cache != NULL && !g_serve_stop && !oom_err && !step_err &&
         !sse.io_err && !(req.stream && sse.wire_oom) && gen_tokens > 0u && turn_prefix_toks > 0u &&
         strcmp(finish_reason, "vacuum") != 0 && gen_toks != NULL) {
         const char* cap_content = req.stream ? sse.wire_content : parsed.content;
@@ -2643,6 +2679,14 @@ int main(int argc, char** argv) {
     st.base_anti_loop     = opts.cfg.anti_loop_pen;
     st.auto_cap_gain      = opts.cfg.auto_cap_gain;
     st.think_budget       = opts.think_budget;
+    st.spec_draft         = opts.spec_draft;
+    st.drafter            = (opts.spec_draft > 0u) ? scar_qw4_token_drafter_create() : NULL;
+    if (opts.spec_draft > 0u && st.drafter == NULL) {
+        fprintf(stderr, "scar-qw4-serve: OOM allocating speculative drafter\n");
+        scar_qw4_prefix_cache_destroy(cache);
+        scar_qw4_tool_close_engine(&te);
+        return 1;
+    }
     st.reactive_anti_loop = opts.cfg.reactive_anti_loop;
     st.init_state_bytes   = st.ops.state_bytes(st.ops.ctx);
     st.allow_remote_admin = allow_remote_adm;
@@ -2651,6 +2695,7 @@ int main(int argc, char** argv) {
     int lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0) {
         perror("scar-qw4-serve: socket");
+        scar_qw4_token_drafter_destroy(st.drafter);
         scar_qw4_prefix_cache_destroy(cache);
         scar_qw4_tool_close_engine(&te);
         return 1;
@@ -2665,6 +2710,7 @@ int main(int argc, char** argv) {
     if (bind(lfd, (struct sockaddr*)&sa, sizeof(sa)) != 0 || listen(lfd, 16) != 0) {
         perror("scar-qw4-serve: bind/listen");
         close(lfd);
+        scar_qw4_token_drafter_destroy(st.drafter);
         scar_qw4_prefix_cache_destroy(cache);
         scar_qw4_tool_close_engine(&te);
         return 1;
@@ -2715,6 +2761,7 @@ int main(int argc, char** argv) {
             fprintf(stderr, "scar-qw4-serve: warning: failed to save state snapshot to '%s'\n", opts.save_state_path);
         }
     }
+    scar_qw4_token_drafter_destroy(st.drafter);
     scar_qw4_prefix_cache_destroy(cache);
     scar_qw4_tool_close_engine(&te);
     return 0;

@@ -3766,3 +3766,66 @@ int scar_qw4_cpu_prefill_tokens(
     }
     return 0;
 }
+
+int scar_qw4_spec_verify_seq_cb(
+    void* ctx,
+    ScarQw4StepTokenExFn step_fn,
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint32_t step_flags,
+    ScarQw4StepMetrics* out_metrics,
+    uint32_t* out_n_accepted
+) {
+    if (out_n_accepted != NULL) *out_n_accepted = 0u;
+    if (ctx == NULL || step_fn == NULL || token_ids == NULL || out_metrics == NULL ||
+        out_n_accepted == NULL || count == 0u || count > SCAR_QW4_SPEC_MAX_BATCH) {
+        return -1;
+    }
+    uint32_t n_acc = 0u;
+    for (uint32_t b = 0u; b < count; ++b) {
+        if (step_fn(ctx, token_ids[b], step_flags, NULL, &out_metrics[b]) != 0) {
+            return -1;
+        }
+        n_acc = b + 1u;
+        if (b + 1u < count) {
+            if (!scar_core_qw4_spec_accept_match(
+                    out_metrics[b].is_vacuum, out_metrics[b].chosen_token, token_ids[b + 1u])) {
+                break;
+            }
+        }
+    }
+    *out_n_accepted = n_acc;
+    return 0;
+}
+
+static int qw4_cpu_spec_step_cb(
+    void* ctx,
+    uint32_t token_id,
+    uint32_t step_flags,
+    float* out_logits_opt,
+    ScarQw4StepMetrics* out_metrics
+) {
+    return scar_qw4_cpu_step_token_ex((ScarQw4CpuEngine*)ctx, token_id, step_flags, out_logits_opt, out_metrics);
+}
+
+int scar_qw4_cpu_spec_verify_tokens(
+    ScarQw4CpuEngine* eng,
+    const uint32_t* token_ids,
+    uint32_t count,
+    uint32_t step_flags,
+    ScarQw4StepMetrics* out_metrics,
+    uint32_t* out_n_accepted
+) {
+    if (out_n_accepted != NULL) *out_n_accepted = 0u;
+    if (eng == NULL || eng->step_idx > SCAR_QW4_STATE_MAX_STEP_IDX ||
+        (uint64_t)count > (SCAR_QW4_STATE_MAX_STEP_IDX - eng->step_idx)) {
+        return -1;
+    }
+    if (scar_qw4_validate_spec_verify_args(
+            token_ids, count, eng->info.vocab_size, step_flags,
+            eng->cfg.num_ring_banks, out_metrics, out_n_accepted) != 0) {
+        return -1;
+    }
+    return scar_qw4_spec_verify_seq_cb(
+        eng, qw4_cpu_spec_step_cb, token_ids, count, step_flags, out_metrics, out_n_accepted);
+}

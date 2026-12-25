@@ -64,6 +64,9 @@ typedef struct {
     int      (*prefill_tokens)(void* ctx, const uint32_t* token_ids, uint32_t count,
                                uint32_t step_flags, float* out_last_logits_opt,
                                ScarQw4StepMetrics* out_last_metrics);
+    int      (*spec_verify_tokens)(void* ctx, const uint32_t* token_ids, uint32_t count,
+                                   uint32_t step_flags, ScarQw4StepMetrics* out_metrics,
+                                   uint32_t* out_n_accepted);
     int      (*set_readout_params)(void* ctx, float inv_temp, float vacuum_kappa, float anti_loop_pen);
     int      (*gdpr_wipe_0x00)(void* ctx, uint64_t cartridge_hash);
     int      (*uscar_remember_tokens)(void* ctx, uint64_t cartridge_hash, const uint32_t* token_ids,
@@ -97,6 +100,9 @@ static inline int scar_qw4_mtl_wrap_step(void* c, uint32_t t, uint32_t f, float*
 }
 static inline int scar_qw4_mtl_wrap_prefill(void* c, const uint32_t* ids, uint32_t n, uint32_t f, float* l, ScarQw4StepMetrics* m) {
     return scar_qw4_metal_prefill_tokens((ScarQw4MetalEngine*)c, ids, n, f, l, m);
+}
+static inline int scar_qw4_mtl_wrap_spec_verify(void* c, const uint32_t* ids, uint32_t n, uint32_t f, ScarQw4StepMetrics* m, uint32_t* out_acc) {
+    return scar_qw4_metal_spec_verify_tokens((ScarQw4MetalEngine*)c, ids, n, f, m, out_acc);
 }
 static inline int scar_qw4_mtl_wrap_readout(void* c, float it, float vk, float al) {
     return scar_qw4_metal_set_readout_params((ScarQw4MetalEngine*)c, it, vk, al);
@@ -138,6 +144,7 @@ static inline int scar_qw4_backend_init_metal(ScarQw4MetalEngine* eng, ScarQw4Ba
     out_ops->get_bpe              = scar_qw4_mtl_wrap_bpe;
     out_ops->step_token_ex        = scar_qw4_mtl_wrap_step;
     out_ops->prefill_tokens       = scar_qw4_mtl_wrap_prefill;
+    out_ops->spec_verify_tokens   = scar_qw4_mtl_wrap_spec_verify;
     out_ops->set_readout_params   = scar_qw4_mtl_wrap_readout;
     out_ops->gdpr_wipe_0x00       = scar_qw4_mtl_wrap_wipe;
     out_ops->uscar_remember_tokens= scar_qw4_mtl_wrap_remember;
@@ -168,6 +175,9 @@ static inline int scar_qw4_cuda_wrap_step(void* c, uint32_t t, uint32_t f, float
 }
 static inline int scar_qw4_cuda_wrap_prefill(void* c, const uint32_t* ids, uint32_t n, uint32_t f, float* l, ScarQw4StepMetrics* m) {
     return scar_qw4_cuda_prefill_tokens((ScarQw4CudaEngine*)c, ids, n, f, l, m);
+}
+static inline int scar_qw4_cuda_wrap_spec_verify(void* c, const uint32_t* ids, uint32_t n, uint32_t f, ScarQw4StepMetrics* m, uint32_t* out_acc) {
+    return scar_qw4_cuda_spec_verify_tokens((ScarQw4CudaEngine*)c, ids, n, f, m, out_acc);
 }
 static inline int scar_qw4_cuda_wrap_readout(void* c, float it, float vk, float al) {
     return scar_qw4_cuda_set_readout_params((ScarQw4CudaEngine*)c, it, vk, al);
@@ -209,6 +219,7 @@ static inline int scar_qw4_backend_init_cuda(ScarQw4CudaEngine* eng, ScarQw4Back
     out_ops->get_bpe              = scar_qw4_cuda_wrap_bpe;
     out_ops->step_token_ex        = scar_qw4_cuda_wrap_step;
     out_ops->prefill_tokens       = scar_qw4_cuda_wrap_prefill;
+    out_ops->spec_verify_tokens   = scar_qw4_cuda_wrap_spec_verify;
     out_ops->set_readout_params   = scar_qw4_cuda_wrap_readout;
     out_ops->gdpr_wipe_0x00       = scar_qw4_cuda_wrap_wipe;
     out_ops->uscar_remember_tokens= scar_qw4_cuda_wrap_remember;
@@ -932,6 +943,60 @@ static inline void scar_qw4_live_think_router_wipe_ephemeral(
         (void)ops->bank_clear_mask(ops->ctx, 1u << rt->think_bank);
     }
 }
+
+/* ============================================================================
+ * 6b. Wave 2J-3: Sovereign Bounded O(1) Dual-Hash Token Drafter & Speculative
+ *     Decode Helper (768 KiB fixed arena, zero rebuilds, zero external draft model)
+ * ============================================================================ */
+
+typedef struct ScarQw4TokenDrafter ScarQw4TokenDrafter;
+
+typedef struct {
+    uint64_t spec_rounds;      /* Number of speculative multi-token rounds (K >= 1) executed */
+    uint64_t fallback_steps;   /* Number of 1-token rounds (K == 0) executed */
+    uint64_t drafted_tokens;   /* Total draft tokens proposed across all spec rounds */
+    uint64_t accepted_drafts;  /* Total draft tokens verified & accepted (excluding guaranteed cur_tok) */
+} ScarQw4SpecStats;
+
+ScarQw4TokenDrafter* scar_qw4_token_drafter_create(void);
+void scar_qw4_token_drafter_destroy(ScarQw4TokenDrafter* d);
+void scar_qw4_token_drafter_reset(ScarQw4TokenDrafter* d);
+void scar_qw4_token_drafter_push(ScarQw4TokenDrafter* d, uint32_t tok);
+void scar_qw4_token_drafter_push_batch(ScarQw4TokenDrafter* d, const uint32_t* toks, size_t count);
+/* Proposes up to min(max_draft, SCAR_QW4_SPEC_MAX_DRAFT) continuation tokens matching the most recent
+ * strictly earlier suffix (4-gram direct + bounded 16-hop 2-gram chain extended up to 16 tokens).
+ * Returns count of drafted tokens written to out_drafts, and optionally writes *out_match_len_opt. */
+uint32_t scar_qw4_token_drafter_propose(
+    const ScarQw4TokenDrafter* d,
+    uint32_t max_draft,
+    const ScarQw4StepMetrics* last_metrics_opt,
+    uint32_t* out_drafts,
+    uint32_t* out_match_len_opt
+);
+
+/* Single-source router-safe speculative decode step shared by scar-qw4-infer and scar-qw4-serve.
+ * Dry-runs a stack copy of *rt across [cur_tok, drafts...] to truncate before any bank switch,
+ * </think> clear_recent, partial '<' tag, stop token, think_budget, cycle brake, or rem_budget;
+ * invokes ops->spec_verify_tokens when K_safe >= 1 (else scar_qw4_live_think_router_step_token),
+ * advances *rt strictly for the verified accepted tokens (1..count), updates *io_stats_opt,
+ * and returns the accepted input batch [cur_tok, verified_drafts...] in out_stepped_toks[0..*out_n_stepped-1]
+ * plus their corresponding target predictions in out_step_metrics[0..*out_n_stepped-1]. */
+int scar_qw4_live_think_router_step_spec(
+    ScarQw4LiveThinkRouter* rt,
+    const ScarQw4BackendOps* ops,
+    const ScarBpeView* bpe_opt,
+    ScarQw4TokenDrafter* drafter_opt,
+    uint32_t max_draft,
+    uint32_t rem_gen_budget,
+    uint32_t cur_tok,
+    const uint8_t* cur_tok_bytes_opt,
+    size_t cur_tok_len,
+    const ScarQw4StepMetrics* prev_metrics_opt,
+    uint32_t out_stepped_toks[SCAR_QW4_SPEC_MAX_BATCH],
+    ScarQw4StepMetrics out_step_metrics[SCAR_QW4_SPEC_MAX_BATCH],
+    uint32_t* out_n_stepped,
+    ScarQw4SpecStats* io_stats_opt
+);
 
 /* Maps an OpenAI temperature >= 0 onto a strictly finite positive Tsallis-1.5 inv_temp (zero argmax!). */
 float scar_qw4_map_temp_to_tsallis_inv_temp(float temperature);

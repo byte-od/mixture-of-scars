@@ -37,6 +37,7 @@ typedef struct {
     ScarQw4EngineConfig cfg;
     ScarQw4RingProfile  ring_profile;
     uint32_t            think_budget;
+    uint32_t            spec_draft;
     uint32_t            disk_cache_entries;
     uint32_t            disk_cache_mb;
     uint32_t            prefix_stride;
@@ -260,6 +261,13 @@ static inline int scar_qw4_tool_parse_common_opt(
         if (++(*io_idx) >= argc ||
             scar_cli_parse_u32_bounded(prog_tag, "--think-budget", argv[*io_idx],
                                        0u, SCAR_QW4_AGENT_HARD_MAX_TOKENS, &o->think_budget) != 0) {
+            return -1;
+        }
+        return 1;
+    } else if (strcmp(a, "--spec-draft") == 0) {
+        if (++(*io_idx) >= argc ||
+            scar_cli_parse_u32_bounded(prog_tag, "--spec-draft", argv[*io_idx],
+                                       0u, SCAR_QW4_SPEC_MAX_DRAFT, &o->spec_draft) != 0) {
             return -1;
         }
         return 1;
